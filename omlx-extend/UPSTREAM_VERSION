@@ -1,4 +1,0 @@
-UPSTREAM_REPO=https://github.com/jundot/omlx
-UPSTREAM_TAG=v0.8.4
-UPSTREAM_COMMIT=bc55984ab090682c2ea90876f5e64afe5cfd67a4
-EXTEND_BRANCH=tags/v0.8.4
