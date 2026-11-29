@@ -19,6 +19,7 @@ enum class PrefillLinearMode : std::uint8_t {
   BFloat16 = 0, // "bf16"
   W4A8 = 1,     // "w4a8"
   W4A4 = 2,     // "w4a4" (MXFP4-only)
+  Auto = 3,     // "auto" (w4a8 on mivfp4/mivfp4e, bf16 on oQ4e/MXFP4/BF16)
 };
 
 enum class PrefillAttentionMode : std::uint8_t {
@@ -61,6 +62,8 @@ prefill_linear_mode_to_string(PrefillLinearMode mode) noexcept {
     return "w4a8";
   case PrefillLinearMode::W4A4:
     return "w4a4";
+  case PrefillLinearMode::Auto:
+    return "auto";
   }
   return "bf16";
 }
@@ -108,6 +111,9 @@ to_string(PrefillAneMode mode) noexcept {
 
 [[nodiscard]] constexpr std::optional<PrefillLinearMode>
 try_parse_prefill_linear_mode(std::string_view value) noexcept {
+  if (detail::ascii_iequals(value, "auto")) {
+    return PrefillLinearMode::Auto;
+  }
   if (detail::ascii_iequals(value, "bf16")) {
     return PrefillLinearMode::BFloat16;
   }
@@ -126,7 +132,7 @@ parse_prefill_linear_mode(std::string_view value) {
     return *parsed;
   }
   throw std::invalid_argument(
-      "prefill_linear_mode must be 'bf16', 'w4a8', or 'w4a4', got: " +
+      "prefill_linear_mode must be 'auto', 'bf16', 'w4a8', or 'w4a4', got: " +
       std::string(value));
 }
 

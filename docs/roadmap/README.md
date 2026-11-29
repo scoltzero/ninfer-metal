@@ -4,7 +4,16 @@
 
 Shipped baseline: **`ninfer-metal` `miv-v0.01`** (with native C++20 `ninfer-metal-serve`) + **`oMLX-extend` `omlx-extend-v0.8.3`** (see [Release Notes](../releases/miv-v0.01-changelog.md)).
 
-Planned engineering work beyond `miv-v0.01` runs across four tracks:
+Planned engineering work beyond `miv-v0.01` runs across five tracks:
+
+---
+
+## 0. `v0.05+` Native `mivfp4` / `mivfp4e` Hardware Co-Design, Tri-State Kernels & Dual-ANE 2.0
+
+Full encoding contract, SpinQuant + W4A8 calibration stack, Canonical Pad-on-Pack `.miv` v2.1 rules, Dual-ANE 2.0 co-execution, and Milestones M1–M4 live in **[`v0.05-mivfp4-native-plan.md`](v0.05-mivfp4-native-plan.md)**.
+
+- **Dual-Mode 4-Bit Encoding (`mivfp4_{e2m1,gauss}_g64_s16_v1`, `4.50 bpw`)**: Folds `G=16` 4-bit integer sub-scales (`u_0..u_3`) into symmetric `int8_t` register products (`[-120,120]` for `E2M1_X2`, `[-126,126]` for `MIV_GAUSS_I8`) under a single `BF16` super-scale per `G=64` block, cutting NAX threadgroup SRAM to `8.50 KiB` (`3 TGs/core`) and enabling lossless `MXFP4`/`NVFP4` transcoding alongside native `mivfp4e` (`~4.7 bpw` mixed `q8_lane_v2`).
+- **Tri-State Metal 4 Execution + Dual-ANE 2.0**: Single `.miv` resident copy routes `M=1..2` to coalesced `SIMD QMV`, `M=4..16` speculative verify to `0-ULP` `BM=8 W4A16` NAX, and `M>=32` prefill to `165–170+ TFLOPS` back-to-back `INT8×INT8` NAX + Dual-ANE 2.0 (`80c` wave trimming, `gdn_z` async overlap, and MoE `shared_expert` offload).
 
 ---
 

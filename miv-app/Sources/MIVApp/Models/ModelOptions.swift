@@ -82,11 +82,11 @@ struct ModelField: Identifiable {
     static let miv = [
         ModelField("artifact","主模型权重文件","覆盖自动发现的 model.miv 或 model.omlxm5。",.file),
         ModelField("metallib_dir","Metal 着色器目录","选择此模型加载的预编译 Metal 内核目录。",.directory),
-        ModelField("prefill_linear_mode","预填充线性计算","W4A8 在预填充阶段量化激活，解码保持原线性计算路径。",.choice([("bf16","BF16 精确计算"),("w4a8","W4A8 激活量化")])),
+        ModelField("prefill_linear_mode","预填充线性计算","自动模式在 MIVFP4 上启用 W4A8 激活量化，解码保持精确 W4A16。",.choice([("auto","自动选择（MIVFP4 启用 W4A8）"),("bf16","BF16 精确计算"),("w4a8","W4A8 激活量化")])),
         ModelField("prefill_attention_mode","预填充注意力","精确 NAX 使用原计算；Sage2 使用低位宽 QK 和 FP16 PV。",.choice([("exact_nax","精确 NAX"),("sage2","Sage2 低位注意力")])),
         ModelField("prefill_sparse_minference","MInference 稀疏注意力","配合 Sage2 跳过低权重的 KV 块，可改变输出。",switchValues),
         ModelField("prefill_cache_blend","CacheBlend 分段复用","尝试复用提示中分散匹配的 KV 和 GDN 状态。",switchValues),
-        ModelField(MIVANEMode.key, "ANE 协同模式", "自动模式按模型和硬件选择。也可指定紧凑 INT8 或 Ultra FP16 SwiGLU；重新加载模型后生效。", .choice(MIVANEMode.allCases.map { ($0.rawValue, $0.label) })),
+        ModelField(MIVANEMode.key, "ANE 协同模式", "自动模式按硬件在稠密模型（80 核波次对齐 + gdn_z 异步隐藏）与 MoE（共享专家双核卸载）上协同加速；重新加载模型后生效。", .choice(MIVANEMode.allCases.map { ($0.rawValue, $0.label) })),
         ModelField("batch_mode","批处理","允许核心将兼容的并发请求组合到同一批次。",.choice([("on","开启"),("off","关闭")])),
         ModelField("sampling_contract","推测采样契约","位置耦合在 GPU 上校验；旧版拒绝采样用于对照调试。",.choice([("position_coupled_v1","位置耦合 v1"),("legacy_rejection_v1","旧版拒绝采样 v1")]))
     ]

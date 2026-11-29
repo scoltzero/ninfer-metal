@@ -759,32 +759,88 @@ void QwenProgram::install_autoregressive_executor(
     }
     return *found;
   };
-  if (impl_->plan.quant_profile == QwenQuantProfile::oq_affine) {
-    const auto &codes =
-        weight_plane(embedding_weight.format.find("_q8_") != std::string::npos
-                         ? "code"
-                         : "base_code");
-    const auto &scales = weight_plane("scale");
-    const auto &biases = weight_plane("bias");
+  if (embedding_weight.format == "mivfp4_e2m1_g64_s16_v1" ||
+      embedding_weight.format == "mivfp4_gauss_g64_s16_v1") {
+    const bool pretiled = embedding_weight.layout == "mivfp4_nax_lane_g64_v2";
+    const auto &codes = weight_plane(pretiled ? "nax_codes" : "codes");
+    const auto &ms = weight_plane(pretiled ? "nax_ms" : "ms");
     executor->weight_codes = codes.buffer;
     executor->weight_codes_offset = codes.offset;
-    executor->weight_scales = scales.buffer;
-    executor->weight_scales_offset = scales.offset;
-    executor->weight_biases = biases.buffer;
-    executor->weight_biases_offset = biases.offset;
-    const auto code = std::to_integer<std::uint8_t>(
-                          codes.buffer->read(codes.offset, 1).front()) &
-                      0x0FU;
-    const auto scale_bytes = scales.buffer->read(scales.offset, 2);
-    const auto bias_bytes = biases.buffer->read(biases.offset, 2);
-    std::uint16_t scale_bits = 0;
-    std::uint16_t bias_bits = 0;
-    std::memcpy(&scale_bits, scale_bytes.data(), sizeof(scale_bits));
-    std::memcpy(&bias_bits, bias_bytes.data(), sizeof(bias_bits));
-    executor->weight_factor =
-        (static_cast<float>(code) * decode_bf16(scale_bits) +
-         decode_bf16(bias_bits)) *
-        (1.0F / 16.0F);
+    executor->weight_scales = ms.buffer;
+    executor->weight_scales_offset = ms.offset;
+    executor->weight_biases = ms.buffer;
+    executor->weight_biases_offset = ms.offset;
+    const auto nib = std::to_integer<std::uint8_t>(
+                         codes.buffer->read(codes.offset, 1).front()) &
+                     0x0FU;
+    const auto ms_bytes = ms.buffer->read(ms.offset, 4);
+    std::uint32_t ms_word = 0;
+    std::memcpy(&ms_word, ms_bytes.data(), sizeof(ms_word));
+    const float sg = decode_bf16(static_cast<std::uint16_t>(ms_word & 0xFFFFU));
+    const float us = static_cast<float>((ms_word >> 16U) & 0x0FU);
+    executor->weight_factor = decode_e2m1(nib) * 2.0F * us * sg;
+  } else if (embedding_weight.format.starts_with("direct_")) {
+    const auto &data = weight_plane("data");
+    executor->weight_codes = data.buffer;
+    executor->weight_codes_offset = data.offset;
+    executor->weight_scales = data.buffer;
+    executor->weight_scales_offset = data.offset;
+    executor->weight_biases = data.buffer;
+    executor->weight_biases_offset = data.offset;
+    const auto dbytes = data.buffer->read(data.offset, 2);
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, dbytes.data(), sizeof(bits));
+    executor->weight_factor = decode_bf16(bits);
+  } else if (impl_->plan.quant_profile == QwenQuantProfile::oq_affine ||
+             embedding_weight.format.starts_with("oq_affine_")) {
+    const bool is_nax = embedding_weight.layout.starts_with("oq_nax_");
+    if (is_nax) {
+      const auto &codes = weight_plane("nax_codes");
+      const auto &sb = weight_plane("nax_sb");
+      executor->weight_codes = codes.buffer;
+      executor->weight_codes_offset = codes.offset;
+      executor->weight_scales = sb.buffer;
+      executor->weight_scales_offset = sb.offset;
+      executor->weight_biases = sb.buffer;
+      executor->weight_biases_offset = sb.offset;
+      const auto code = std::to_integer<std::uint8_t>(
+                            codes.buffer->read(codes.offset, 1).front()) &
+                        0x0FU;
+      const auto sb_bytes = sb.buffer->read(sb.offset, 4);
+      std::uint32_t sb_word = 0;
+      std::memcpy(&sb_word, sb_bytes.data(), sizeof(sb_word));
+      executor->weight_factor =
+          (static_cast<float>(code) *
+               decode_bf16(static_cast<std::uint16_t>(sb_word & 0xFFFFU)) +
+           decode_bf16(static_cast<std::uint16_t>(sb_word >> 16U))) *
+          (1.0F / 16.0F);
+    } else {
+      const auto &codes =
+          weight_plane(embedding_weight.format.find("_q8_") != std::string::npos
+                           ? "code"
+                           : "base_code");
+      const auto &scales = weight_plane("scale");
+      const auto &biases = weight_plane("bias");
+      executor->weight_codes = codes.buffer;
+      executor->weight_codes_offset = codes.offset;
+      executor->weight_scales = scales.buffer;
+      executor->weight_scales_offset = scales.offset;
+      executor->weight_biases = biases.buffer;
+      executor->weight_biases_offset = biases.offset;
+      const auto code = std::to_integer<std::uint8_t>(
+                            codes.buffer->read(codes.offset, 1).front()) &
+                        0x0FU;
+      const auto scale_bytes = scales.buffer->read(scales.offset, 2);
+      const auto bias_bytes = biases.buffer->read(biases.offset, 2);
+      std::uint16_t scale_bits = 0;
+      std::uint16_t bias_bits = 0;
+      std::memcpy(&scale_bits, scale_bytes.data(), sizeof(scale_bits));
+      std::memcpy(&bias_bits, bias_bytes.data(), sizeof(bias_bits));
+      executor->weight_factor =
+          (static_cast<float>(code) * decode_bf16(scale_bits) +
+           decode_bf16(bias_bits)) *
+          (1.0F / 16.0F);
+    }
   } else {
     const auto &codes = weight_plane("data");
     const auto &scales = weight_plane("scale");

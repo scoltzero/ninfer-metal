@@ -115,12 +115,54 @@ inline bool moe_nax_affine_parse(std::string_view format, U32 &bits_out,
          (group_out == 64u || group_out == 128u);
 }
 
+inline constexpr bool is_moe_mivfp4_format(std::string_view format) noexcept {
+  return format == "mivfp4_e2m1_g64_s16_v1" ||
+         format == "mivfp4_gauss_g64_s16_v1";
+}
+
+inline constexpr bool is_moe_mivfp4_pretiled_layout(
+    std::string_view layout) noexcept {
+  return layout == "mivfp4_expert_nax_lane_g64_v2";
+}
+
+inline constexpr bool is_moe_mivfp4_untiled_layout(
+    std::string_view layout) noexcept {
+  return layout == "mivfp4_expert_rowsplit_g64_v1" ||
+         layout == "mivfp4_rowsplit_g64_v1";
+}
+
+inline std::string moe_mivfp4_prefix(const MaterializedWeightView &w) {
+  const std::string base = (w.format == "mivfp4_gauss_g64_s16_v1")
+                               ? "mivfp4_gauss"
+                               : "mivfp4_e2m1";
+  return is_moe_mivfp4_pretiled_layout(w.layout) ? base : (base + "_untiled");
+}
+
+inline Ref moe_mivfp4_codes_plane(const MaterializedWeightView &w) {
+  return plane(w, is_moe_mivfp4_pretiled_layout(w.layout) ? "nax_codes" : "codes");
+}
+
+inline Ref moe_mivfp4_ms_plane(const MaterializedWeightView &w) {
+  return plane(w, is_moe_mivfp4_pretiled_layout(w.layout) ? "nax_ms" : "ms");
+}
+
 inline bool moe_nax_weight_eligible(const MaterializedWeightView &gw,
                                     const MaterializedWeightView &uw,
                                     const MaterializedWeightView &dw, U32 h,
                                     U32 f) {
-  if (gw.format != uw.format || gw.padded_k != uw.padded_k) {
+  if (gw.format != uw.format || gw.padded_k != uw.padded_k ||
+      gw.layout != uw.layout) {
     return false;
+  }
+  if (is_moe_mivfp4_format(gw.format) && is_moe_mivfp4_format(dw.format)) {
+    const bool g_ok = is_moe_mivfp4_pretiled_layout(gw.layout) ||
+                      is_moe_mivfp4_untiled_layout(gw.layout);
+    const bool d_ok = is_moe_mivfp4_pretiled_layout(dw.layout) ||
+                      is_moe_mivfp4_untiled_layout(dw.layout);
+    return g_ok && d_ok && (h % 64u) == 0u && (f % 64u) == 0u &&
+           (f % 16u) == 0u && (h % 16u) == 0u && h >= 64u && f >= 64u &&
+           gw.padded_k >= h && (gw.padded_k % 64u) == 0u &&
+           dw.padded_k >= f && (dw.padded_k % 64u) == 0u;
   }
   if (gw.format == "mxfp4_e2m1_g32_e8m0_v1" &&
       dw.format == "mxfp4_e2m1_g32_e8m0_v1") {
@@ -262,8 +304,93 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
     e.dynamic(sched, 5, words({t, top_k, h, max_tiles}), tok_w0);
   }
 
-  if (gw.format == "mxfp4_e2m1_g32_e8m0_v1" &&
-      dw.format == "mxfp4_e2m1_g32_e8m0_v1") {
+  if (is_moe_mivfp4_format(gw.format) && is_moe_mivfp4_format(dw.format)) {
+    const std::string up_pfx = moe_mivfp4_prefix(gw);
+    const std::string dn_pfx = moe_mivfp4_prefix(dw);
+    if (use_wide) {
+      const char *wide_sfx =
+          use_wide_bm64 ? "_bm64_bn64_sk1" : "_bm32_bn64_sk1";
+      const std::string up_fn =
+          "omlx_m5_moe_" + up_pfx + "_nax_swiglu" + wide_sfx;
+      const char *up_tag = use_wide_bm64 ? "moe_mivfp4_nax_swiglu_bm64_sk1_v1"
+                                         : "moe_mivfp4_nax_swiglu_wide_sk1_v1";
+      const U32 up_x_tiles = (f + 31u) / 32u;
+      auto &up_nax = e.emit(
+          "moe_nax", up_fn, make_wide_grid(up_x_tiles, 128u), {.width = 128u},
+          {norm, ws.tile_assign, ws.tile_expert, ws.tile_valid_rows,
+           ws.total_tiles, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
+           moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw), ws.mid_f16});
+      e.dynamic(up_nax, 10,
+                words({f, h, U32(gw.padded_k), gemm_max_tiles_word}));
+      e.record_weight(gw, f, h, "moe_nax_m5_v1", up_tag, {}, "legacy_route_v1",
+                      {}, false, explicit_t);
+      e.record_weight(uw, f, h, "moe_nax_m5_v1", up_tag, {}, "legacy_route_v1",
+                      {}, false, explicit_t);
+
+      if (dw.has_fwht64()) {
+        auto &mid_rot = e.emit(
+            "moe_nax", "omlx_m5_moe_nax_mid_fwht64_bf16",
+            {.width = U64(f / 64u) * 32u, .height = U64(max_tiles) * 8u},
+            {.width = 32u}, {ws.mid_f16, ws.total_tiles});
+        e.dynamic(mid_rot, 2, words({t, top_k, f, max_tiles}), tok_w0);
+      }
+
+      const std::string dn_fn =
+          "omlx_m5_moe_" + dn_pfx + "_nax_down_scatter" + wide_sfx;
+      const char *dn_tag = use_wide_bm64 ? "moe_mivfp4_nax_down_bm64_sk1_v1"
+                                         : "moe_mivfp4_nax_down_wide_sk1_v1";
+      const U32 dn_x_tiles = (h + 63u) / 64u;
+      auto &dn_nax = e.emit(
+          "moe_nax", dn_fn, make_wide_grid(dn_x_tiles, 128u), {.width = 128u},
+          {ws.mid_f16, ws.tile_expert, ws.tile_valid_rows, ws.tile_assign,
+           ws.total_tiles, route_scores, moe_mivfp4_codes_plane(dw),
+           moe_mivfp4_ms_plane(dw), expert_output});
+      e.dynamic(dn_nax, 9,
+                words({h, f, U32(dw.padded_k), gemm_max_tiles_word}));
+      e.record_weight(dw, h, f, "moe_nax_m5_v1", dn_tag, {}, "legacy_route_v1",
+                      {}, false, explicit_t);
+    } else {
+      const std::string up_fn = "omlx_m5_moe_" + up_pfx + "_nax_swiglu_n16_sk4";
+      const U32 up_x_tiles = (f + 15u) / 16u;
+      auto &up_nax = e.emit(
+          "moe_nax", up_fn,
+          {.width = U64(up_x_tiles) * 128u, .height = max_tiles},
+          {.width = 128u},
+          {norm, ws.tile_assign, ws.tile_expert, ws.tile_valid_rows,
+           ws.total_tiles, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
+           moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw), ws.mid_f16});
+      e.dynamic(up_nax, 10, words({f, h, U32(gw.padded_k), max_tiles}));
+      e.record_weight(gw, f, h, "moe_nax_m5_v1", "moe_mivfp4_nax_swiglu_v1", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+      e.record_weight(uw, f, h, "moe_nax_m5_v1", "moe_mivfp4_nax_swiglu_v1", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+
+      if (dw.has_fwht64()) {
+        auto &mid_rot = e.emit(
+            "moe_nax", "omlx_m5_moe_nax_mid_fwht64_bf16",
+            {.width = U64(f / 64u) * 32u, .height = U64(max_tiles) * 8u},
+            {.width = 32u}, {ws.mid_f16, ws.total_tiles});
+        e.dynamic(mid_rot, 2, words({t, top_k, f, max_tiles}), tok_w0);
+      }
+
+      const U32 dn_sk = ((f / 64u) >= 4u) ? 4u : 2u;
+      const std::string dn_fn = "omlx_m5_moe_" + dn_pfx +
+                                "_nax_down_scatter_n32_sk" +
+                                std::to_string(dn_sk);
+      const U32 dn_x_tiles = (h + 31u) / 32u;
+      auto &dn_nax = e.emit(
+          "moe_nax", dn_fn,
+          {.width = U64(dn_x_tiles) * 32u * dn_sk, .height = max_tiles},
+          {.width = 32u * dn_sk},
+          {ws.mid_f16, ws.tile_expert, ws.tile_valid_rows, ws.tile_assign,
+           ws.total_tiles, route_scores, moe_mivfp4_codes_plane(dw),
+           moe_mivfp4_ms_plane(dw), expert_output});
+      e.dynamic(dn_nax, 9, words({h, f, U32(dw.padded_k), max_tiles}));
+      e.record_weight(dw, h, f, "moe_nax_m5_v1", "moe_mivfp4_nax_down_v1", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+    }
+  } else if (gw.format == "mxfp4_e2m1_g32_e8m0_v1" &&
+             dw.format == "mxfp4_e2m1_g32_e8m0_v1") {
     if (use_wide) {
       const char *up_fn = eff_out64
                               ? "omlx_m5_moe_mxfp4_nax_swiglu_bm64_out64_sk1"
@@ -565,7 +692,9 @@ inline bool emit_moe_w4a8_nax_ffn(
   }
   const bool is_mxfp4 = (gw.format == "mxfp4_e2m1_g32_e8m0_v1" &&
                          dw.format == "mxfp4_e2m1_g32_e8m0_v1");
-  if (!is_mxfp4 && a8_ra.buffer == nullptr) {
+  const bool is_mivfp4 =
+      is_moe_mivfp4_format(gw.format) && is_moe_mivfp4_format(dw.format);
+  if (!is_mxfp4 && !is_mivfp4 && a8_ra.buffer == nullptr) {
     return false;
   }
 
@@ -580,9 +709,11 @@ inline bool emit_moe_w4a8_nax_ffn(
   const bool use_w4a8_down =
       (dw.has_fwht64() || w4a8_down_proj) && ((f % 64u) == 0u) &&
       (ws.mid_qa.buffer != nullptr) && (ws.mid_sa.buffer != nullptr) &&
-      (ws.mid_ra.buffer != nullptr) && (ws.max_rows >= max_tiles * 8u);
+      (ws.mid_ra.buffer != nullptr || is_mivfp4) &&
+      (ws.max_rows >= max_tiles * 8u);
   const U32 mid_reserved =
-      ws.max_rows | (dw.has_fwht64() ? 0u : 0x80000000u);
+      ws.max_rows | (dw.has_fwht64() ? 0u : 0x80000000u) |
+      (is_mivfp4 ? 0x40000000u : 0u);
   auto make_wide_grid = [&](U32 n_col_tiles, U32 tptg) -> MetalDispatchSize {
     if (use_gx32) {
       return {.width = 32ULL * U64(tptg),
@@ -610,7 +741,86 @@ inline bool emit_moe_w4a8_nax_ffn(
   const U32 up_x_tiles_64 = (f + 63u) / 64u;
   const U32 up_x_tiles_32 = (f + 31u) / 32u;
   const U32 dn_x_tiles = (h + 63u) / 64u;
-  if (is_mxfp4) {
+  if (is_mivfp4) {
+    const std::string up_pfx = moe_mivfp4_prefix(gw);
+    const std::string dn_pfx = moe_mivfp4_prefix(dw);
+    const Ref eff_mid_ra =
+        (ws.mid_ra.buffer != nullptr) ? ws.mid_ra : ws.mid_sa;
+    if (use_w4a8_down) {
+      const std::string up_fn = "omlx_m5_moe_" + up_pfx +
+                                "_w4a8_nax_swiglu_bm64_out64_sk1_fwht64_a8";
+      auto &up_nax = e.emit(
+          "w4a8_moe_nax", up_fn, make_wide_grid(up_x_tiles_64, 128u),
+          {.width = 128u},
+          {a8_qa, a8_sa, ws.tile_assign, ws.tile_expert, ws.tile_valid_rows,
+           ws.total_tiles, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
+           moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw), ws.mid_qa,
+           ws.mid_sa, eff_mid_ra});
+      e.dynamic(up_nax, 13,
+                words({f, h, U32(gw.padded_k), gemm_max_tiles_word, a8_mp,
+                       mid_reserved}));
+      e.record_weight(gw, f, h, "moe_w4a8_nax_m5_v2",
+                      "moe_mivfp4_w4a8_swiglu_bm64_out64_sk1_fwht64_a8_v2", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+      e.record_weight(uw, f, h, "moe_w4a8_nax_m5_v2",
+                      "moe_mivfp4_w4a8_swiglu_bm64_out64_sk1_fwht64_a8_v2", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+
+      const std::string dn_fn = "omlx_m5_moe_" + dn_pfx +
+                                "_w4a8_nax_down_scatter_bm64_bn64_sk1";
+      auto &dn_nax = e.emit(
+          "w4a8_moe_nax", dn_fn, make_wide_grid(dn_x_tiles, 128u),
+          {.width = 128u},
+          {ws.mid_qa, ws.mid_sa, ws.tile_expert, ws.tile_valid_rows,
+           ws.tile_assign, ws.total_tiles, route_scores,
+           moe_mivfp4_codes_plane(dw), moe_mivfp4_ms_plane(dw), expert_output});
+      e.dynamic(dn_nax, 10,
+                words({h, f, U32(dw.padded_k), gemm_max_tiles_word, ws.max_rows,
+                       0u}));
+      e.record_weight(dw, h, f, "moe_w4a8_nax_m5_v2",
+                      "moe_mivfp4_w4a8_down_bm64_bn64_sk1_v2", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+    } else {
+      const std::string up_fn =
+          "omlx_m5_moe_" + up_pfx + "_w4a8_nax_swiglu_bm64_out64_sk1";
+      auto &up_nax = e.emit(
+          "w4a8_moe_nax", up_fn, make_wide_grid(up_x_tiles_32, 128u),
+          {.width = 128u},
+          {a8_qa, a8_sa, ws.tile_assign, ws.tile_expert, ws.tile_valid_rows,
+           ws.total_tiles, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
+           moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw), ws.mid_f16});
+      e.dynamic(up_nax, 11,
+                words({f, h, U32(gw.padded_k), gemm_max_tiles_word, a8_mp,
+                       0u}));
+      e.record_weight(gw, f, h, "moe_w4a8_nax_m5_v1",
+                      "moe_mivfp4_w4a8_swiglu_bm64_out64_sk1_v1", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+      e.record_weight(uw, f, h, "moe_w4a8_nax_m5_v1",
+                      "moe_mivfp4_w4a8_swiglu_bm64_out64_sk1_v1", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+
+      if (dw.has_fwht64()) {
+        auto &mid_rot = e.emit(
+            "moe_nax", "omlx_m5_moe_nax_mid_fwht64_bf16",
+            {.width = U64(f / 64u) * 32u, .height = U64(max_tiles) * 8u},
+            {.width = 32u}, {ws.mid_f16, ws.total_tiles});
+        e.dynamic(mid_rot, 2, words({t, top_k, f, max_tiles}), tok_w0);
+      }
+
+      const std::string dn_fn =
+          "omlx_m5_moe_" + dn_pfx + "_nax_down_scatter_bm64_bn64_sk1";
+      auto &dn_nax = e.emit(
+          "moe_nax", dn_fn, make_wide_grid(dn_x_tiles, 128u), {.width = 128u},
+          {ws.mid_f16, ws.tile_expert, ws.tile_valid_rows, ws.tile_assign,
+           ws.total_tiles, route_scores, moe_mivfp4_codes_plane(dw),
+           moe_mivfp4_ms_plane(dw), expert_output});
+      e.dynamic(dn_nax, 9,
+                words({h, f, U32(dw.padded_k), gemm_max_tiles_word}));
+      e.record_weight(dw, h, f, "moe_nax_m5_v1",
+                      "moe_mivfp4_nax_down_bm64_sk1_v1", {}, "legacy_route_v1",
+                      {}, false, explicit_t);
+    }
+  } else if (is_mxfp4) {
     if (use_w4a8_down) {
       auto &up_nax = e.emit(
           "w4a8_moe_nax",
@@ -1595,7 +1805,7 @@ inline bool emit_moe9_router_fused_top8_bt(
   }
   if (prologue_norm &&
       (h > 16384u || !rms_w.buffer || !rms_sq_buf.buffer ||
-       rms_sq_buf.bytes < U64(sq_slot * 8u + rows) * 4ULL ||
+       rms_sq_buf.bytes < U64(sq_slot * 8u + rows) * 8ULL ||
        !norm_out.buffer || norm_out.bytes < U64(rows) * U64(h) * 2ULL)) {
     return false;
   }
@@ -1797,7 +2007,7 @@ inline bool emit_moe9_mxfp4_add_sq_bt(
     Ref hidden_inout, Ref rms_sq_buf, U32 rows, U32 h, U32 f, U32 sq_slot,
     std::optional<U32> explicit_t = {}) {
   if (!rms_sq_buf.buffer ||
-      rms_sq_buf.bytes < U64(sq_slot * 8u + rows) * 4ULL ||
+      rms_sq_buf.bytes < U64(sq_slot * 8u + rows) * 8ULL ||
       !can_moe9_mxfp4_bt(ws, gw, uw, dw, shared_gw, shared_uw, shared_dw,
                          mxfp4_cache, rows, h, f, f, 8u, 256u)) {
     return false;
@@ -1855,6 +2065,221 @@ inline bool emit_moe9_mxfp4_add_sq_bt(
                   "legacy_route_v1", {}, false, explicit_t);
   e.record_weight(shared_dw, h, f, "moe9_bt_v1", "moe9_mxfp4_down_add_sq_bt_v1",
                   {}, "legacy_route_v1", {}, false, explicit_t);
+  return true;
+}
+
+inline bool moe9_resolve_shared_mivfp4_or_q8(
+    const MaterializedWeightView &w, U32 routed_cb,
+    const AffineNaxCache *affine_cache, U32 n, U32 k, Ref *out_codes,
+    Ref *out_ms, U32 *out_mode, U32 *out_pad_k) {
+  if (w.parent_shape.size() != 2u || w.row_count != n || w.in_features != k ||
+      n >= 65536u || k < 64u || (k % 64u) != 0u) {
+    return false;
+  }
+  const U32 bits = affine_nax_bits(w.format);
+  if (bits == 40u || bits == 41u) {
+    const U32 w_cb = (bits == 41u) ? 1u : 0u;
+    if (affine_cache != nullptr) {
+      if (const auto *tw = affine_cache->find(w.object_id);
+          tw != nullptr && tw->bn == 16u && tw->n == n && tw->k == k) {
+        if (out_codes) *out_codes = tw->codes;
+        if (out_ms) *out_ms = tw->sb;
+        if (out_mode) *out_mode = (w_cb == routed_cb) ? 1u : 2u;
+        if (out_pad_k) *out_pad_k = k;
+        return true;
+      }
+    }
+    if (w.layout == "mivfp4_nax_lane_g64_v2") {
+      if (out_codes) *out_codes = plane(w, "nax_codes");
+      if (out_ms) *out_ms = plane(w, "nax_ms");
+      if (out_mode) *out_mode = (w_cb == routed_cb) ? 1u : 2u;
+      if (out_pad_k) *out_pad_k = k;
+      return true;
+    }
+    if (w.layout == "mivfp4_rowsplit_g64_v1" && w_cb == routed_cb &&
+        w.padded_k >= k && (w.padded_k % 64u) == 0u) {
+      if (out_codes) *out_codes = plane(w, "codes");
+      if (out_ms) *out_ms = plane(w, "ms");
+      if (out_mode) *out_mode = 0u;
+      if (out_pad_k) *out_pad_k = U32(w.padded_k);
+      return true;
+    }
+    return false;
+  }
+  if (bits == 8u && affine_nax_group_size(w.format) == 64u) {
+    if (affine_cache != nullptr) {
+      if (const auto *tw = affine_cache->find(w.object_id);
+          tw != nullptr && tw->bits == 8u && tw->bn == 16u && tw->n == n &&
+          tw->k == k) {
+        if (out_codes) *out_codes = tw->codes;
+        if (out_ms) *out_ms = tw->sb;
+        if (out_mode) *out_mode = 3u;
+        if (out_pad_k) *out_pad_k = k;
+        return true;
+      }
+    }
+    if (w.layout == "oq_nax_lane_g64_v2") {
+      if (out_codes) *out_codes = plane(w, "nax_codes");
+      if (out_ms) *out_ms = plane(w, "nax_sb");
+      if (out_mode) *out_mode = 3u;
+      if (out_pad_k) *out_pad_k = k;
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool can_moe9_mivfp4(
+    const MoeNaxWorkspace &ws, const MaterializedWeightView &gw,
+    const MaterializedWeightView &uw, const MaterializedWeightView &dw,
+    const MaterializedWeightView &shared_gw,
+    const MaterializedWeightView &shared_uw,
+    const MaterializedWeightView &shared_dw, const AffineNaxCache *affine_cache,
+    U32 t, U32 h, U32 f, U32 shared_f, U32 top_k = 8u, U32 num_experts = 256u) {
+  if (!moe9_t1_enabled() || (t >= 2u && !moe9_bt_enabled()) || !ws.active ||
+      t < 1u || t > 8u || top_k != 8u || num_experts != 256u || shared_f != f ||
+      gw.has_fwht64() != shared_gw.has_fwht64() ||
+      uw.has_fwht64() != shared_uw.has_fwht64() ||
+      gw.has_fwht64() != uw.has_fwht64()) {
+    return false;
+  }
+  if (h < 64u || (h % 64u) != 0u || (h % 8u) != 0u || f < 64u ||
+      (f % 64u) != 0u || (f % 16u) != 0u) {
+    return false;
+  }
+  if (!is_moe_mivfp4_format(gw.format) || gw.format != uw.format ||
+      gw.layout != uw.layout || !is_moe_mivfp4_format(dw.format) ||
+      !(is_moe_mivfp4_pretiled_layout(gw.layout) ||
+        is_moe_mivfp4_untiled_layout(gw.layout)) ||
+      !(is_moe_mivfp4_pretiled_layout(dw.layout) ||
+        is_moe_mivfp4_untiled_layout(dw.layout)) ||
+      gw.padded_k != uw.padded_k || gw.padded_k < h ||
+      (gw.padded_k % 64u) != 0u || dw.padded_k < f ||
+      (dw.padded_k % 64u) != 0u) {
+    return false;
+  }
+  const U32 up_cb = (gw.format == "mivfp4_gauss_g64_s16_v1") ? 1u : 0u;
+  const U32 dn_cb = (dw.format == "mivfp4_gauss_g64_s16_v1") ? 1u : 0u;
+  U32 gm = 0u, um = 0u, dm = 0u, gpk = 0u, upk = 0u, dpk = 0u;
+  if (!moe9_resolve_shared_mivfp4_or_q8(shared_gw, up_cb, affine_cache, f, h,
+                                        nullptr, nullptr, &gm, &gpk) ||
+      !moe9_resolve_shared_mivfp4_or_q8(shared_uw, up_cb, affine_cache, f, h,
+                                        nullptr, nullptr, &um, &upk) ||
+      !moe9_resolve_shared_mivfp4_or_q8(shared_dw, dn_cb, affine_cache, h, f,
+                                        nullptr, nullptr, &dm, &dpk)) {
+    return false;
+  }
+  if (gm != um || gpk != upk) {
+    return false;
+  }
+  return ws.mid_f16.bytes >= U64(t) * U64(top_k + 1u) * U64(f) * 2ULL;
+}
+
+inline bool emit_moe9_mivfp4_bt(
+    Encoder &e, const MoeNaxWorkspace &ws, const MaterializedWeightView &gw,
+    const MaterializedWeightView &uw, const MaterializedWeightView &dw,
+    const MaterializedWeightView &shared_gw,
+    const MaterializedWeightView &shared_uw,
+    const MaterializedWeightView &shared_dw, const AffineNaxCache *affine_cache,
+    Ref norm, Ref route_ids, Ref route_scores, Ref shared_gate_logit,
+    Ref delta_out, U32 rows, U32 h, U32 f, std::optional<U32> explicit_t = {},
+    Ref residual_add_in = {}, Ref rms_sq_buf = {}, U32 sq_slot = 0u,
+    bool fuse_add_sq = false) {
+  if (!can_moe9_mivfp4(ws, gw, uw, dw, shared_gw, shared_uw, shared_dw,
+                       affine_cache, rows, h, f, f, 8u, 256u)) {
+    return false;
+  }
+  if (!norm.buffer || norm.bytes < U64(rows) * U64(h) * 2ULL ||
+      !route_ids.buffer || route_ids.bytes < U64(rows) * 8ULL * 4ULL ||
+      !route_scores.buffer || route_scores.bytes < U64(rows) * 8ULL * 2ULL ||
+      !shared_gate_logit.buffer ||
+      shared_gate_logit.bytes < U64(rows) * 2ULL || !delta_out.buffer ||
+      delta_out.bytes < U64(rows) * U64(h) * 2ULL) {
+    return false;
+  }
+  if (fuse_add_sq &&
+      (!rms_sq_buf.buffer ||
+       rms_sq_buf.bytes < U64(sq_slot * 8u + rows) * 8ULL)) {
+    return false;
+  }
+  const bool add_res = (!fuse_add_sq && residual_add_in.buffer != nullptr);
+  if (add_res && residual_add_in.bytes < U64(rows) * U64(h) * 2ULL) {
+    return false;
+  }
+
+  const U32 up_cb = (gw.format == "mivfp4_gauss_g64_s16_v1") ? 1u : 0u;
+  const U32 dn_cb = (dw.format == "mivfp4_gauss_g64_s16_v1") ? 1u : 0u;
+  Ref sgc{}, sgs{}, suc{}, sus{}, sdc{}, sds{};
+  U32 up_smode = 0u, u_smode = 0u, dn_smode = 0u;
+  U32 up_spad = h, u_spad = h, dn_spad = f;
+  (void)moe9_resolve_shared_mivfp4_or_q8(shared_gw, up_cb, affine_cache, f, h,
+                                         &sgc, &sgs, &up_smode, &up_spad);
+  (void)moe9_resolve_shared_mivfp4_or_q8(shared_uw, up_cb, affine_cache, f, h,
+                                         &suc, &sus, &u_smode, &u_spad);
+  (void)moe9_resolve_shared_mivfp4_or_q8(shared_dw, dn_cb, affine_cache, h, f,
+                                         &sdc, &sds, &dn_smode, &dn_spad);
+
+  const std::string up_fn =
+      "omlx_m5_moe9_" + moe_mivfp4_prefix(gw) + "_swiglu_bt";
+  auto &up_d = e.emit(
+      "moe_nax", up_fn,
+      {.width = U64((f + 3u) / 4u) * 64u, .height = U64(rows) * 9ULL},
+      {.width = 64u},
+      {norm, route_ids, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
+       moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw), sgc, sgs, suc, sus,
+       ws.mid_f16});
+  e.dynamic(up_d, 11,
+            words({f, h, U32(gw.padded_k), up_spad, up_smode, 256u, 8u, 0u,
+                   rows}));
+  e.record_weight(gw, f, h, "moe9_bt_v1", "moe9_mivfp4_swiglu_bt_v1", {},
+                  "legacy_route_v1", {}, false, explicit_t);
+  e.record_weight(uw, f, h, "moe9_bt_v1", "moe9_mivfp4_swiglu_bt_v1", {},
+                  "legacy_route_v1", {}, false, explicit_t);
+  e.record_weight(shared_gw, f, h, "moe9_bt_v1", "moe9_mivfp4_swiglu_bt_v1", {},
+                  "legacy_route_v1", {}, false, explicit_t);
+  e.record_weight(shared_uw, f, h, "moe9_bt_v1", "moe9_mivfp4_swiglu_bt_v1", {},
+                  "legacy_route_v1", {}, false, explicit_t);
+
+  if (fuse_add_sq) {
+    const std::string dn_fn =
+        "omlx_m5_moe9_" + moe_mivfp4_prefix(dw) + "_down_sk3_r8_add_sq_bt";
+    const U32 dn_flags = (sq_slot << 8u) | (dw.has_fwht64() ? 4u : 0u) |
+                         (shared_dw.has_fwht64() ? 8u : 0u);
+    auto &dn_d = e.emit(
+        "moe_nax", dn_fn,
+        {.width = U64((h + 7u) / 8u) * 96u, .height = rows}, {.width = 96u},
+        {ws.mid_f16, route_ids, route_scores, shared_gate_logit, norm,
+         moe_mivfp4_codes_plane(dw), moe_mivfp4_ms_plane(dw), sdc, sds,
+         delta_out, rms_sq_buf});
+    e.dynamic(dn_d, 11,
+              words({f, h, U32(dw.padded_k), dn_spad, dn_smode, 256u, 8u,
+                     dn_flags, rows}));
+    e.record_weight(dw, h, f, "moe9_bt_v1",
+                    "moe9_mivfp4_down_add_sq_bt_v1", {}, "legacy_route_v1", {},
+                    false, explicit_t);
+    e.record_weight(shared_dw, h, f, "moe9_bt_v1",
+                    "moe9_mivfp4_down_add_sq_bt_v1", {}, "legacy_route_v1", {},
+                    false, explicit_t);
+  } else {
+    const std::string dn_fn =
+        "omlx_m5_moe9_" + moe_mivfp4_prefix(dw) + "_down_sk3_r8_bt";
+    const Ref norm_or_res = add_res ? residual_add_in : norm;
+    const U32 dn_flags = (add_res ? 2u : 0u) | (dw.has_fwht64() ? 4u : 0u) |
+                         (shared_dw.has_fwht64() ? 8u : 0u);
+    auto &dn_d = e.emit(
+        "moe_nax", dn_fn,
+        {.width = U64((h + 7u) / 8u) * 96u, .height = rows}, {.width = 96u},
+        {ws.mid_f16, route_ids, route_scores, shared_gate_logit, norm_or_res,
+         moe_mivfp4_codes_plane(dw), moe_mivfp4_ms_plane(dw), sdc, sds,
+         delta_out});
+    e.dynamic(dn_d, 10,
+              words({f, h, U32(dw.padded_k), dn_spad, dn_smode, 256u, 8u,
+                     dn_flags, rows}));
+    e.record_weight(dw, h, f, "moe9_bt_v1", "moe9_mivfp4_down_bt_v1", {},
+                    "legacy_route_v1", {}, false, explicit_t);
+    e.record_weight(shared_dw, h, f, "moe9_bt_v1", "moe9_mivfp4_down_bt_v1", {},
+                    "legacy_route_v1", {}, false, explicit_t);
+  }
   return true;
 }
 

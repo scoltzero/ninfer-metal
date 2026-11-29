@@ -14,6 +14,7 @@ class ArtifactModel;
 enum class LayerType {
   linear_attention,
   full_attention,
+  mla_attention,
 };
 
 struct QuantizationSpec {
@@ -29,9 +30,22 @@ struct QwenModelConfig {
   std::int32_t hidden_size = 0;
   std::int32_t num_hidden_layers = 0;
   std::int32_t intermediate_size = 0;
+  std::int32_t dense_intermediate_size = 0;
+  std::int32_t first_k_dense_replace = 0;
   std::int32_t num_experts = 0;
   std::int32_t num_experts_per_token = 0;
   std::int32_t shared_expert_intermediate_size = 0;
+  std::string moe_scoring_func = "softmax";
+  std::int32_t moe_n_group = 1;
+  std::int32_t moe_topk_group = 1;
+  double routed_scaling_factor = 1.0;
+  bool norm_topk_prob = true;
+  bool is_mla = false;
+  std::int32_t kv_lora_rank = 0;
+  std::int32_t q_lora_rank = 0;
+  std::int32_t qk_nope_head_dim = 0;
+  std::int32_t qk_rope_head_dim = 0;
+  std::int32_t v_head_dim = 0;
   std::int32_t vocab_size = 0;
   std::int32_t num_attention_heads = 0;
   std::int32_t num_key_value_heads = 0;
@@ -60,6 +74,7 @@ struct QwenModelConfig {
   quantization_for(std::string_view module_name) const;
   [[nodiscard]] std::int32_t full_attention_layers() const;
   [[nodiscard]] std::int32_t linear_attention_layers() const;
+  [[nodiscard]] std::int32_t mla_attention_layers() const;
 };
 
 [[nodiscard]] QwenModelConfig

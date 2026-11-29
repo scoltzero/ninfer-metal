@@ -66,6 +66,28 @@ constexpr bool is_affine_nax_v2_layout(std::string_view layout) noexcept {
   return layout == "oq_nax_lane_g64_v2" || layout == "oq_nax_lane_g128_v2";
 }
 
+struct Mivfp4FormatSpec {
+  std::string_view id;
+  std::uint32_t codebook;
+  std::uint32_t max_sub_scale;
+  std::array<std::int32_t, 8> unit_mag;
+};
+
+const Mivfp4FormatSpec *mivfp4_format(std::string_view id) noexcept {
+  static constexpr std::array<Mivfp4FormatSpec, 2> kSpecs = {{
+      {"mivfp4_e2m1_g64_s16_v1", 0U, 10U, {0, 1, 2, 3, 4, 6, 8, 12}},
+      {"mivfp4_gauss_g64_s16_v1", 1U, 7U, {0, 1, 3, 5, 7, 10, 13, 18}},
+  }};
+  const auto found = std::ranges::find(kSpecs, id, &Mivfp4FormatSpec::id);
+  return found == kSpecs.end() ? nullptr : &*found;
+}
+
+std::int32_t decode_mivfp4_unit_i8(const Mivfp4FormatSpec &spec,
+                                   std::uint8_t nib) noexcept {
+  const std::int32_t mag = spec.unit_mag[nib & 0x07U];
+  return (nib & 0x08U) != 0U ? -mag : mag;
+}
+
 constexpr std::uint64_t pi64_slot(std::uint64_t off) noexcept {
   return ((off & 12ULL) << 2U) | ((off >> 2U) & 12ULL) | (off & 3ULL);
 }
@@ -286,13 +308,25 @@ void validate_format_contract(const ArtifactObject &object,
     throw std::runtime_error("unsupported artifact input_transform: " +
                              object.input_transform);
   }
+  const auto *mivfp4 = mivfp4_format(object.format);
+  const bool is_v21_pad64_layout =
+      mivfp4 != nullptr || object.layout == "oq_nax_lane_g64_v2";
   if (object.input_transform == "fwht64") {
     if (container_version < kVersionV2) {
       throw std::runtime_error(
           "artifact input_transform=fwht64 requires container version 2");
     }
     if (object.format.starts_with("direct_") || object.shape.size() < 2 ||
-        object.shape.back() < 64 || (object.shape.back() % 64) != 0) {
+        object.shape.back() == 0) {
+      throw std::runtime_error(
+          "artifact input_transform=fwht64 requires quantized weight");
+    }
+    if (is_v21_pad64_layout) {
+      if (object.padded_k < 64 || (object.padded_k % 64) != 0) {
+        throw std::runtime_error(
+            "artifact input_transform=fwht64 requires padded_k >= 64 and padded_k % 64 == 0");
+      }
+    } else if (object.shape.back() < 64 || (object.shape.back() % 64) != 0) {
       throw std::runtime_error(
           "artifact input_transform=fwht64 requires quantized weight with K >= 64 and K % 64 == 0");
     }
@@ -343,12 +377,68 @@ void validate_format_contract(const ArtifactObject &object,
     }
     return;
   }
+  const std::uint64_t required_k_align = is_v21_pad64_layout ? 64ULL : 128ULL;
   if (object.shape.size() < 2 || object.shape.back() == 0 ||
-      object.padded_k < object.shape.back() || object.padded_k % 128 != 0) {
+      object.padded_k < align_up(object.shape.back(), required_k_align, "padded_k") ||
+      (object.padded_k % required_k_align) != 0) {
     throw std::runtime_error("artifact quantized geometry is invalid");
   }
   const auto rows = flattened_rows(object);
   const auto padded_k = object.padded_k;
+  if (mivfp4 != nullptr) {
+    if (container_version < kVersionV2) {
+      throw std::runtime_error("artifact mivfp4 format requires container version 2");
+    }
+    if (object.planes.size() != 2) {
+      throw std::runtime_error("artifact mivfp4 plane count mismatch");
+    }
+    if (object.layout == "mivfp4_nax_lane_g64_v2") {
+      if (object.shape.size() != 2) {
+        throw std::runtime_error("artifact mivfp4 2D NAX geometry mismatch");
+      }
+      const std::uint64_t bn = rows >= 65536 ? 32 : 16;
+      const auto padded_n = ((rows + bn - 1) / bn) * bn;
+      static_cast<void>(require_plane(
+          object, 0, "nax_codes",
+          checked_multiply(padded_n, padded_k / 2, "mivfp4 NAX codes")));
+      static_cast<void>(require_plane(
+          object, 1, "nax_ms",
+          checked_multiply(padded_n, (padded_k / 64) * 4, "mivfp4 NAX ms")));
+      return;
+    }
+    if (object.layout == "mivfp4_expert_nax_lane_g64_v2") {
+      if (object.shape.size() != 3) {
+        throw std::runtime_error("artifact mivfp4 3D expert NAX geometry mismatch");
+      }
+      const auto experts = object.shape[0];
+      const auto expert_rows = object.shape[1];
+      const auto padded_n = ((expert_rows + 15) / 16) * 16;
+      const auto total_padded_rows =
+          checked_multiply(experts, padded_n, "mivfp4 expert padded rows");
+      static_cast<void>(require_plane(
+          object, 0, "nax_codes",
+          checked_multiply(total_padded_rows, padded_k / 2,
+                           "mivfp4 expert NAX codes")));
+      static_cast<void>(require_plane(
+          object, 1, "nax_ms",
+          checked_multiply(total_padded_rows, (padded_k / 64) * 4,
+                           "mivfp4 expert NAX ms")));
+      return;
+    }
+    const auto expected_layout = object.shape.size() == 2
+                                     ? "mivfp4_rowsplit_g64_v1"
+                                     : "mivfp4_expert_rowsplit_g64_v1";
+    if (object.layout != expected_layout) {
+      throw std::runtime_error("artifact mivfp4 layout contract mismatch");
+    }
+    static_cast<void>(require_plane(
+        object, 0, "codes",
+        checked_multiply(rows, padded_k / 2, "mivfp4 rowsplit codes")));
+    static_cast<void>(require_plane(
+        object, 1, "ms",
+        checked_multiply(rows, (padded_k / 64) * 4, "mivfp4 rowsplit ms")));
+    return;
+  }
   if (const auto *affine = affine_format(object.format); affine != nullptr) {
     const bool is_nax_v1 = (object.layout == "oq_nax_tiled_g64_v1");
     const bool is_nax_v2 = is_affine_nax_v2_layout(object.layout);
@@ -361,15 +451,20 @@ void validate_format_contract(const ArtifactObject &object,
           !is_nax_v2 ||
           (object.layout == "oq_nax_lane_g64_v2" && affine->group_size == 64) ||
           (object.layout == "oq_nax_lane_g128_v2" && affine->group_size == 128);
+      const bool allow_pad64 = (object.layout == "oq_nax_lane_g64_v2");
+      const auto k = allow_pad64
+                         ? align_up(object.shape.back(), 64ULL, "affine k_phys")
+                         : object.shape.back();
       if (!v2_gs_ok || object.shape.size() != 2 ||
           (affine->group_size != 64 && affine->group_size != 128) ||
           (affine->bits != 3 && affine->bits != 4 && affine->bits != 5 &&
            affine->bits != 6 && affine->bits != 8) ||
-          object.shape.back() < 512 ||
-          (object.shape.back() % affine->group_size) != 0) {
+          (!allow_pad64 && object.shape.back() < 512) ||
+          (k % affine->group_size) != 0 ||
+          (allow_pad64 && object.shape.back() != k &&
+           object.padded_k != k)) {
         throw std::runtime_error("artifact affine NAX tiled geometry mismatch");
       }
-      const auto k = object.shape.back();
       const std::uint64_t bn = rows >= 65536 ? 32 : 16;
       const auto padded_n = ((rows + bn - 1) / bn) * bn;
       std::size_t index = 0;
@@ -873,6 +968,36 @@ ArtifactModel ArtifactModel::open(const std::filesystem::path &path,
       .container_magic = detected_magic,
       .manifest_schema = manifest_schema,
   };
+  if (manifest.contains("format_features") &&
+      manifest.at("format_features").is_object()) {
+    const auto &ff = manifest.at("format_features");
+    if (ff.contains("spinquant_r1") && ff.at("spinquant_r1").is_boolean()) {
+      impl->summary.spinquant_r1 = ff.at("spinquant_r1").get<bool>();
+    }
+    if (ff.contains("spinquant_mtp_unrotated") &&
+        ff.at("spinquant_mtp_unrotated").is_boolean()) {
+      impl->summary.spinquant_mtp_unrotated =
+          ff.at("spinquant_mtp_unrotated").get<bool>();
+    }
+    if (ff.contains("spinquant_r2_layers") &&
+        ff.at("spinquant_r2_layers").is_number_unsigned()) {
+      impl->summary.spinquant_r2_layers =
+          ff.at("spinquant_r2_layers").get<std::uint32_t>();
+    }
+    if (ff.contains("awq_smoothing") && ff.at("awq_smoothing").is_boolean()) {
+      impl->summary.awq_smoothing = ff.at("awq_smoothing").get<bool>();
+    }
+    if (ff.contains("rotation_basis_file") &&
+        ff.at("rotation_basis_file").is_string()) {
+      impl->summary.rotation_basis_file =
+          ff.at("rotation_basis_file").get<std::string>();
+    }
+    if (ff.contains("rotation_basis_sha256") &&
+        ff.at("rotation_basis_sha256").is_string()) {
+      impl->summary.rotation_basis_sha256 =
+          ff.at("rotation_basis_sha256").get<std::string>();
+    }
+  }
   if (verify_payload) {
     impl->file.advise_sequential(true);
   }
@@ -1143,15 +1268,22 @@ ArtifactModel::decode_weight_row(const ArtifactObject &selected_object,
     return {};
   }
   const bool unrotate = logical_unrotated && selected_object.has_fwht64();
+  const auto *mivfp4 = mivfp4_format(selected_object.format);
+  const bool allow_pad64_fwht =
+      mivfp4 != nullptr || selected_object.layout == "oq_nax_lane_g64_v2";
   std::uint64_t decode_start = start;
   std::uint64_t decode_count = count;
   if (unrotate) {
-    if (logical_k < 64 || (logical_k % 64) != 0) {
+    if (!allow_pad64_fwht && (logical_k < 64 || (logical_k % 64) != 0)) {
       throw std::runtime_error(
           "artifact fwht64 decode requires K >= 64 and divisible by 64");
     }
     decode_start = (start / 64ULL) * 64ULL;
     const auto decode_end = ((start + count + 63ULL) / 64ULL) * 64ULL;
+    if (decode_end > selected_object.padded_k) {
+      throw std::runtime_error(
+          "artifact fwht64 decode exceeds padded_k boundary");
+    }
     decode_count = decode_end - decode_start;
   }
   const auto finalize_row = [&](std::vector<float> raw) -> std::vector<float> {
@@ -1170,13 +1302,111 @@ ArtifactModel::decode_weight_row(const ArtifactObject &selected_object,
   std::vector<float> result;
   result.reserve(static_cast<std::size_t>(decode_count));
 
+  if (mivfp4 != nullptr) {
+    const auto groups = padded_k / 64;
+    if (selected_object.layout == "mivfp4_nax_lane_g64_v2") {
+      const std::uint64_t bn = rows >= 65536 ? 32 : 16;
+      const auto padded_n = ((rows + bn - 1) / bn) * bn;
+      const auto codes =
+          plane_bytes(selected_object, plane(selected_object, "nax_codes"));
+      const auto ms =
+          plane_bytes(selected_object, plane(selected_object, "nax_ms"));
+      const auto rn = row % bn;
+      const auto tile_row = row / bn;
+      for (std::uint64_t column = decode_start;
+           column < decode_start + decode_count; ++column) {
+        const auto g = column / 64;
+        const auto col_in_g = column % 64;
+        const auto slot = pi64_slot(col_in_g);
+        const auto sub = col_in_g / 16;
+        const auto tile_idx = tile_row * groups + g;
+        const auto c_byte = static_cast<std::uint8_t>(
+            codes[tile_idx * (bn * 32) + rn * 32 + slot / 2]);
+        const auto nib =
+            static_cast<std::uint8_t>((c_byte >> ((slot & 1U) * 4U)) & 0x0FU);
+        std::uint32_t ms_u = 0;
+        std::memcpy(&ms_u, ms.data() + (g * padded_n + row) * 4, 4);
+        const auto super_scale =
+            bf16_to_float(static_cast<std::uint16_t>(ms_u & 0xFFFFU));
+        const auto u_sub = static_cast<std::int32_t>(
+            (ms_u >> (16U + static_cast<std::uint32_t>(sub) * 4U)) & 0x0FU);
+        const auto prod_i8 = decode_mivfp4_unit_i8(*mivfp4, nib) * u_sub;
+        result.push_back(super_scale * static_cast<float>(prod_i8));
+      }
+      return finalize_row(std::move(result));
+    }
+    if (selected_object.layout == "mivfp4_expert_nax_lane_g64_v2") {
+      const auto expert_rows = selected_object.shape[1];
+      const auto expert_idx = row / expert_rows;
+      const auto row_in_e = row % expert_rows;
+      constexpr std::uint64_t bn = 16;
+      const auto padded_n = ((expert_rows + bn - 1) / bn) * bn;
+      const auto n_tiles = padded_n / bn;
+      const auto codes =
+          plane_bytes(selected_object, plane(selected_object, "nax_codes"));
+      const auto ms =
+          plane_bytes(selected_object, plane(selected_object, "nax_ms"));
+      const auto e_codes_base = expert_idx * n_tiles * groups * (bn * 32);
+      const auto e_ms_base = expert_idx * groups * padded_n * 4;
+      const auto rn = row_in_e % bn;
+      const auto tile_row = row_in_e / bn;
+      for (std::uint64_t column = decode_start;
+           column < decode_start + decode_count; ++column) {
+        const auto g = column / 64;
+        const auto col_in_g = column % 64;
+        const auto slot = pi64_slot(col_in_g);
+        const auto sub = col_in_g / 16;
+        const auto tile_idx = tile_row * groups + g;
+        const auto c_byte = static_cast<std::uint8_t>(
+            codes[e_codes_base + tile_idx * (bn * 32) + rn * 32 + slot / 2]);
+        const auto nib =
+            static_cast<std::uint8_t>((c_byte >> ((slot & 1U) * 4U)) & 0x0FU);
+        std::uint32_t ms_u = 0;
+        std::memcpy(&ms_u,
+                    ms.data() + e_ms_base + (g * padded_n + row_in_e) * 4, 4);
+        const auto super_scale =
+            bf16_to_float(static_cast<std::uint16_t>(ms_u & 0xFFFFU));
+        const auto u_sub = static_cast<std::int32_t>(
+            (ms_u >> (16U + static_cast<std::uint32_t>(sub) * 4U)) & 0x0FU);
+        const auto prod_i8 = decode_mivfp4_unit_i8(*mivfp4, nib) * u_sub;
+        result.push_back(super_scale * static_cast<float>(prod_i8));
+      }
+      return finalize_row(std::move(result));
+    }
+    const auto codes =
+        plane_bytes(selected_object, plane(selected_object, "codes"));
+    const auto ms = plane_bytes(selected_object, plane(selected_object, "ms"));
+    const auto code_row = padded_k / 2;
+    for (std::uint64_t column = decode_start;
+         column < decode_start + decode_count; ++column) {
+      const auto g = column / 64;
+      const auto sub = (column % 64) / 16;
+      const auto c_byte =
+          static_cast<std::uint8_t>(codes[row * code_row + column / 2]);
+      const auto nib =
+          static_cast<std::uint8_t>((c_byte >> ((column & 1U) * 4U)) & 0x0FU);
+      std::uint32_t ms_u = 0;
+      std::memcpy(&ms_u, ms.data() + (row * groups + g) * 4, 4);
+      const auto super_scale =
+          bf16_to_float(static_cast<std::uint16_t>(ms_u & 0xFFFFU));
+      const auto u_sub = static_cast<std::int32_t>(
+          (ms_u >> (16U + static_cast<std::uint32_t>(sub) * 4U)) & 0x0FU);
+      const auto prod_i8 = decode_mivfp4_unit_i8(*mivfp4, nib) * u_sub;
+      result.push_back(super_scale * static_cast<float>(prod_i8));
+    }
+    return finalize_row(std::move(result));
+  }
+
   if (const auto *affine = affine_format(selected_object.format);
       affine != nullptr) {
     const bool is_nax_v2 = is_affine_nax_v2_layout(selected_object.layout);
     if (selected_object.layout == "oq_nax_tiled_g64_v1" || is_nax_v2) {
       const std::uint64_t bn = rows >= 65536 ? 32 : 16;
       const auto padded_n = ((rows + bn - 1) / bn) * bn;
-      const auto groups = logical_k / 64;
+      const auto k_phys = selected_object.layout == "oq_nax_lane_g64_v2"
+                              ? align_up(logical_k, 64ULL, "affine decode k_phys")
+                              : logical_k;
+      const auto groups = k_phys / 64;
       const auto codes =
           plane_bytes(selected_object, plane(selected_object, "nax_codes"));
       const auto sb =

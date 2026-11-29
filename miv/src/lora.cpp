@@ -146,6 +146,7 @@ struct ParsedAdapterSpec {
   std::vector<std::string> fan_in_fan_out_modules;
   std::map<std::string, std::uint32_t> rank_pattern;
   std::map<std::string, double> alpha_pattern;
+  std::optional<std::string> miv_rotation_basis_sha256;
   std::string config_canonical;
 };
 
@@ -222,6 +223,13 @@ ParsedAdapterSpec read_adapter_spec(const std::filesystem::path &dir) {
 
   ParsedAdapterSpec spec;
   spec.config_canonical = config.dump();
+  if (config.contains("miv_rotation_basis_sha256") &&
+      config.at("miv_rotation_basis_sha256").is_string()) {
+    const auto s = config.at("miv_rotation_basis_sha256").get<std::string>();
+    if (!s.empty()) {
+      spec.miv_rotation_basis_sha256 = s;
+    }
+  }
 
   if (config.contains("peft_type")) {
     const std::string peft_type =
@@ -372,6 +380,14 @@ ParsedAdapterSpec read_adapter_spec(const std::filesystem::path &dir) {
     }
     if (lp.contains("fan_in_fan_out")) {
       parse_fan_in_fan_out(lp.at("fan_in_fan_out"), spec);
+    }
+    if (!spec.miv_rotation_basis_sha256.has_value() &&
+        lp.contains("miv_rotation_basis_sha256") &&
+        lp.at("miv_rotation_basis_sha256").is_string()) {
+      const auto s = lp.at("miv_rotation_basis_sha256").get<std::string>();
+      if (!s.empty()) {
+        spec.miv_rotation_basis_sha256 = s;
+      }
     }
     parse_pattern_tables(lp, spec);
   }
@@ -881,16 +897,36 @@ load_lora_adapter_for_qwen(const std::filesystem::path &adapter_dir,
 
     auto emit_direct = [&](std::string role, std::uint32_t exp_n,
                            std::uint32_t exp_k) {
-      auto cf = canonicalize_factors(spec, raw_mod, norm_mod, ta, tb, exp_n,
-                                     exp_k, fifo);
+      std::uint32_t eff_n = exp_n;
+      std::uint32_t eff_k = exp_k;
+      // Native mivfp4 QLoRA adapters trained on Pad64-packed weights may use align_up(dim, 64).
+      if (spec.miv_rotation_basis_sha256.has_value()) {
+        const auto align64 = [](std::uint32_t v) -> std::uint32_t {
+          return ((v + 63U) / 64U) * 64U;
+        };
+        const auto a0 = static_cast<std::uint32_t>(ta.info->shape[0]);
+        const auto a1 = static_cast<std::uint32_t>(ta.info->shape[1]);
+        const auto b0 = static_cast<std::uint32_t>(tb.info->shape[0]);
+        const auto b1 = static_cast<std::uint32_t>(tb.info->shape[1]);
+        const auto obs_k = (spec.format == LoraFormat::mlx && !fifo) ? a0 : a1;
+        const auto obs_n = (spec.format == LoraFormat::mlx && !fifo) ? b1 : b0;
+        if (obs_n != exp_n && obs_n == align64(exp_n)) {
+          eff_n = obs_n;
+        }
+        if (obs_k != exp_k && obs_k == align64(exp_k)) {
+          eff_k = obs_k;
+        }
+      }
+      auto cf = canonicalize_factors(spec, raw_mod, norm_mod, ta, tb, eff_n,
+                                     eff_k, fifo);
       const float sc = compute_lora_scale(spec, raw_mod, norm_mod, cf.rank);
       register_update(LoraProjectionUpdate{
           .target =
               {.is_global = false, .layer_index = layer_idx, .role = std::move(role)},
           .source_module = norm_mod,
           .rank = cf.rank,
-          .out_features = exp_n,
-          .in_features = exp_k,
+          .out_features = eff_n,
+          .in_features = eff_k,
           .scale = sc,
           .a_f32 = std::move(cf.a_rk),
           .b_f32 = std::move(cf.b_nr),
@@ -898,6 +934,44 @@ load_lora_adapter_for_qwen(const std::filesystem::path &adapter_dir,
     };
 
     if (sub.starts_with("self_attn.")) {
+      if (ltype == LayerType::mla_attention) {
+        const auto proj = sub.substr(10);
+        const std::uint32_t mla_q =
+            static_cast<std::uint32_t>(config.num_attention_heads) *
+            static_cast<std::uint32_t>(config.qk_nope_head_dim +
+                                       config.qk_rope_head_dim);
+        const std::uint32_t mla_v =
+            static_cast<std::uint32_t>(config.num_attention_heads) *
+            static_cast<std::uint32_t>(config.v_head_dim);
+        const std::uint32_t mla_kv_b_out =
+            static_cast<std::uint32_t>(config.num_attention_heads) *
+            static_cast<std::uint32_t>(config.qk_nope_head_dim +
+                                       config.v_head_dim);
+        if (proj == "q_a_proj" && config.q_lora_rank > 0) {
+          emit_direct("mla_q_a", static_cast<std::uint32_t>(config.q_lora_rank),
+                      h);
+        } else if (proj == "q_b_proj" && config.q_lora_rank > 0) {
+          emit_direct("mla_q_b", mla_q,
+                      static_cast<std::uint32_t>(config.q_lora_rank));
+        } else if (proj == "q_proj" && config.q_lora_rank == 0) {
+          emit_direct("attention_q", mla_q, h);
+        } else if (proj == "kv_a_proj_with_mqa") {
+          emit_direct("mla_kv_a",
+                      static_cast<std::uint32_t>(config.kv_lora_rank +
+                                                 config.qk_rope_head_dim),
+                      h);
+        } else if (proj == "kv_b_proj") {
+          emit_direct("mla_kv_b", mla_kv_b_out,
+                      static_cast<std::uint32_t>(config.kv_lora_rank));
+        } else if (proj == "o_proj") {
+          emit_direct("attention_o", h, mla_v);
+        } else {
+          throw std::invalid_argument(
+              "the MLA layer has no supported self_attn projection '" +
+              std::string(proj) + "'");
+        }
+        continue;
+      }
       if (ltype != LayerType::full_attention) {
         throw std::invalid_argument("layer " + std::to_string(layer_idx) +
                                     " is GDN linear_attn, not self_attn (" +
@@ -1112,23 +1186,33 @@ load_lora_adapter_for_qwen(const std::filesystem::path &adapter_dir,
           std::string(sub) +
           " is a MoE router or expert bank, which is not supported");
     }
-    if (config.num_experts == 0) {
+    const bool is_dense_layer =
+        (config.num_experts == 0) ||
+        (static_cast<std::int32_t>(layer_idx) < config.first_k_dense_replace);
+    if (is_dense_layer) {
+      const std::uint32_t dense_f =
+          config.dense_intermediate_size > 0
+              ? static_cast<std::uint32_t>(config.dense_intermediate_size)
+              : f;
       if (mlp_sub == "gate_proj") {
-        emit_direct("mlp_gate", f, h);
+        emit_direct("mlp_gate", dense_f, h);
       } else if (mlp_sub == "up_proj") {
-        emit_direct("mlp_up", f, h);
+        emit_direct("mlp_up", dense_f, h);
       } else if (mlp_sub == "down_proj") {
-        emit_direct("mlp_down", h, f);
+        emit_direct("mlp_down", h, dense_f);
       } else {
         throw std::invalid_argument("the dense MLP layer has no projection '" +
                                     std::string(sub) + "'");
       }
     } else {
-      if (mlp_sub == "shared_expert.gate_proj") {
+      if (mlp_sub == "shared_expert.gate_proj" ||
+          mlp_sub == "shared_experts.gate_proj") {
         emit_direct("moe_shared_mlp_gate", shared_f, h);
-      } else if (mlp_sub == "shared_expert.up_proj") {
+      } else if (mlp_sub == "shared_expert.up_proj" ||
+                 mlp_sub == "shared_experts.up_proj") {
         emit_direct("moe_shared_mlp_up", shared_f, h);
-      } else if (mlp_sub == "shared_expert.down_proj") {
+      } else if (mlp_sub == "shared_expert.down_proj" ||
+                 mlp_sub == "shared_experts.down_proj") {
         emit_direct("moe_shared_mlp_down", h, shared_f);
       } else if (mlp_sub == "shared_expert_gate") {
         emit_direct("moe_shared_gate", 1U, h);
@@ -1258,8 +1342,412 @@ load_lora_adapter_for_qwen(const std::filesystem::path &adapter_dir,
       .fingerprint = fp_hex.substr(0, 16),
       .adapted_layers = static_cast<std::uint32_t>(
           adapted_decoder_layers.size() + (adapted_lm_head ? 1U : 0U)),
+      .miv_rotation_basis_sha256 = std::move(spec.miv_rotation_basis_sha256),
+      .rotation_aligned = false,
       .updates = std::move(updates),
   };
+}
+
+namespace {
+
+std::vector<float> decode_basis_tensor_f32(const SafeTensorModel &st,
+                                           std::string_view name) {
+  const TensorView tv = st.tensor(name);
+  if (tv.info == nullptr || tv.data == nullptr) {
+    throw std::runtime_error("null rotation basis tensor view: " +
+                             std::string(name));
+  }
+  std::uint64_t count = 1;
+  for (std::uint64_t d : tv.info->shape) {
+    count *= d;
+  }
+  std::vector<float> out(static_cast<std::size_t>(count));
+  switch (tv.info->dtype) {
+  case TensorDType::f32:
+    std::memcpy(out.data(), tv.data, static_cast<std::size_t>(count) * 4U);
+    break;
+  case TensorDType::bf16:
+    for (std::uint64_t i = 0; i < count; ++i) {
+      std::uint16_t bits = 0;
+      std::memcpy(&bits, tv.data + i * 2U, 2U);
+      out[static_cast<std::size_t>(i)] = lora_bf16_to_float(bits);
+    }
+    break;
+  case TensorDType::f16:
+    for (std::uint64_t i = 0; i < count; ++i) {
+      std::uint16_t bits = 0;
+      std::memcpy(&bits, tv.data + i * 2U, 2U);
+      out[static_cast<std::size_t>(i)] = fp16_to_float(bits);
+    }
+    break;
+  default:
+    throw std::runtime_error("unsupported rotation basis tensor dtype on '" +
+                             std::string(name) + "'");
+  }
+  return out;
+}
+
+std::string sha256_file_hex(const std::filesystem::path &path) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) {
+    throw std::runtime_error("unable to read rotation basis file: " +
+                             path.string());
+  }
+  const auto sz = in.tellg();
+  if (sz <= 0) {
+    throw std::runtime_error("empty rotation basis file: " + path.string());
+  }
+  std::vector<std::byte> buf(static_cast<std::size_t>(sz));
+  in.seekg(0, std::ios::beg);
+  in.read(reinterpret_cast<char *>(buf.data()), sz);
+  if (!in) {
+    throw std::runtime_error("failed reading rotation basis file: " +
+                             path.string());
+  }
+  return artifact_sha256_hex(buf);
+}
+
+// Compute A' = (A * diag(gamma_opt)) @ R1 where A is [r, h], R1 is [h, h].
+std::vector<float> transform_a_gamma_r1(std::span<const float> a_rh,
+                                        std::uint32_t r, std::uint32_t h,
+                                        const std::vector<float> *gamma_h,
+                                        const std::vector<float> *r1_hh) {
+  std::vector<float> scaled(a_rh.begin(), a_rh.end());
+  if (gamma_h != nullptr) {
+    if (gamma_h->size() != h) {
+      throw std::runtime_error("rotation basis gamma length mismatch");
+    }
+    for (std::uint32_t ri = 0; ri < r; ++ri) {
+      float *row = scaled.data() + static_cast<std::size_t>(ri) * h;
+      for (std::uint32_t c = 0; c < h; ++c) {
+        row[c] *= (*gamma_h)[c];
+      }
+    }
+  }
+  if (r1_hh == nullptr) {
+    return scaled;
+  }
+  if (r1_hh->size() != static_cast<std::size_t>(h) * h) {
+    throw std::runtime_error("rotation basis spinquant.r1 shape mismatch");
+  }
+  std::vector<float> out(static_cast<std::size_t>(r) * h, 0.0F);
+  for (std::uint32_t ri = 0; ri < r; ++ri) {
+    const float *src_row = scaled.data() + static_cast<std::size_t>(ri) * h;
+    float *dst_row = out.data() + static_cast<std::size_t>(ri) * h;
+    for (std::uint32_t k = 0; k < h; ++k) {
+      const double a_rk = static_cast<double>(src_row[k]);
+      if (a_rk == 0.0) {
+        continue;
+      }
+      const float *r1_row = r1_hh->data() + static_cast<std::size_t>(k) * h;
+      for (std::uint32_t c = 0; c < h; ++c) {
+        dst_row[c] += static_cast<float>(a_rk * static_cast<double>(r1_row[c]));
+      }
+    }
+  }
+  return out;
+}
+
+// Compute B' = R1^T @ B where B is [h, r], R1 is [h, h]:
+// B'[c, j] = sum_i R1[i, c] * B[i, j].
+std::vector<float> transform_b_r1t(std::span<const float> b_hr,
+                                   std::uint32_t h, std::uint32_t r,
+                                   const std::vector<float> &r1_hh) {
+  if (r1_hh.size() != static_cast<std::size_t>(h) * h) {
+    throw std::runtime_error("rotation basis spinquant.r1 shape mismatch");
+  }
+  std::vector<double> acc(static_cast<std::size_t>(h) * r, 0.0);
+  for (std::uint32_t i = 0; i < h; ++i) {
+    const float *r1_row = r1_hh.data() + static_cast<std::size_t>(i) * h;
+    const float *b_row = b_hr.data() + static_cast<std::size_t>(i) * r;
+    for (std::uint32_t c = 0; c < h; ++c) {
+      const double r_ic = static_cast<double>(r1_row[c]);
+      if (r_ic == 0.0) {
+        continue;
+      }
+      double *dst_row = acc.data() + static_cast<std::size_t>(c) * r;
+      for (std::uint32_t j = 0; j < r; ++j) {
+        dst_row[j] += r_ic * static_cast<double>(b_row[j]);
+      }
+    }
+  }
+  std::vector<float> out(acc.size());
+  for (std::size_t idx = 0; idx < acc.size(); ++idx) {
+    out[idx] = static_cast<float>(acc[idx]);
+  }
+  return out;
+}
+
+// Per-head B' = blkdiag(R2^T) @ B for v_proj: B is [kv_heads * d, r], R2 is [d, d].
+std::vector<float> transform_b_r2t_per_head(std::span<const float> b_nr,
+                                            std::uint32_t kv_heads,
+                                            std::uint32_t d, std::uint32_t r,
+                                            const std::vector<float> &r2_dd) {
+  std::vector<float> out(b_nr.size(), 0.0F);
+  for (std::uint32_t kh = 0; kh < kv_heads; ++kh) {
+    for (std::uint32_t c = 0; c < d; ++c) {
+      float *dst = out.data() + static_cast<std::size_t>(kh * d + c) * r;
+      for (std::uint32_t j = 0; j < r; ++j) {
+        double sum = 0.0;
+        for (std::uint32_t di = 0; di < d; ++di) {
+          sum += static_cast<double>(r2_dd[static_cast<std::size_t>(di) * d + c]) *
+                 static_cast<double>(
+                     b_nr[static_cast<std::size_t>(kh * d + di) * r + j]);
+        }
+        dst[j] = static_cast<float>(sum);
+      }
+    }
+  }
+  return out;
+}
+
+// Per-head A' = A @ blkdiag(R2) for o_proj: A is [r, q_heads * d], R2 is [d, d].
+std::vector<float> transform_a_r2_per_head(std::span<const float> a_rk,
+                                           std::uint32_t r,
+                                           std::uint32_t q_heads,
+                                           std::uint32_t d,
+                                           const std::vector<float> &r2_dd) {
+  const std::uint32_t k = q_heads * d;
+  std::vector<float> out(a_rk.size(), 0.0F);
+  for (std::uint32_t ri = 0; ri < r; ++ri) {
+    for (std::uint32_t qh = 0; qh < q_heads; ++qh) {
+      const float *src =
+          a_rk.data() + static_cast<std::size_t>(ri) * k + qh * d;
+      float *dst = out.data() + static_cast<std::size_t>(ri) * k + qh * d;
+      for (std::uint32_t c = 0; c < d; ++c) {
+        double sum = 0.0;
+        for (std::uint32_t di = 0; di < d; ++di) {
+          sum += static_cast<double>(src[di]) *
+                 static_cast<double>(r2_dd[static_cast<std::size_t>(di) * d + c]);
+        }
+        dst[c] = static_cast<float>(sum);
+      }
+    }
+  }
+  return out;
+}
+
+} // namespace
+
+void align_lora_adapter_to_artifact(LoadedLoraAdapter &adapter,
+                                    const std::filesystem::path &artifact_path,
+                                    const ArtifactSummary &summary,
+                                    const QwenModelConfig &config) {
+  if (adapter.rotation_aligned) {
+    return;
+  }
+  const bool needs_basis = summary.spinquant_r1 ||
+                           summary.spinquant_r2_layers > 0U ||
+                           summary.awq_smoothing;
+  const bool adapter_has_basis_hash =
+      adapter.miv_rotation_basis_sha256.has_value() &&
+      !adapter.miv_rotation_basis_sha256->empty();
+
+  if (!needs_basis) {
+    if (adapter_has_basis_hash) {
+      throw std::invalid_argument(
+          "[miv_rotation_basis_mismatch] LoRA adapter carries "
+          "miv_rotation_basis_sha256='" +
+          *adapter.miv_rotation_basis_sha256 +
+          "' (trained on a rotated mivfp4 base), but target artifact is "
+          "unrotated.");
+    }
+    adapter.rotation_aligned = true;
+    return;
+  }
+
+  // Case 1: Native mivfp4 QLoRA adapter trained directly in the artifact's
+  // rotated coordinate space -> zero-transform direct load on exact SHA-256 match!
+  if (adapter_has_basis_hash) {
+    if (!summary.rotation_basis_sha256.empty() &&
+        *adapter.miv_rotation_basis_sha256 == summary.rotation_basis_sha256) {
+      adapter.rotation_aligned = true;
+      return;
+    }
+    throw std::invalid_argument(
+        "[miv_rotation_basis_mismatch] LoRA adapter miv_rotation_basis_sha256='" +
+        *adapter.miv_rotation_basis_sha256 +
+        "' does not match base artifact rotation_basis_sha256='" +
+        summary.rotation_basis_sha256 + "'.");
+  }
+
+  // Case 2: External standard HF PEFT / MLX LoRA -> auto-project using sibling
+  // miv_rotation_basis.safetensors (fail explicitly if missing or corrupted!).
+  const std::string basis_filename = summary.rotation_basis_file.empty()
+                                         ? std::string("miv_rotation_basis.safetensors")
+                                         : summary.rotation_basis_file;
+  const auto basis_path = artifact_path.parent_path() / basis_filename;
+  if (!std::filesystem::is_regular_file(basis_path)) {
+    throw std::runtime_error(
+        "[miv_rotation_basis_missing] Base artifact uses SpinQuant/AWQ "
+        "coordinates, but required rotation basis file is missing: " +
+        basis_path.string() +
+        ". Refusing to apply unrotated external LoRA silently.");
+  }
+  const std::string actual_sha = sha256_file_hex(basis_path);
+  if (!summary.rotation_basis_sha256.empty() &&
+      actual_sha != summary.rotation_basis_sha256) {
+    throw std::runtime_error(
+        "[miv_rotation_basis_sha256_mismatch] Rotation basis file '" +
+        basis_path.string() + "' SHA-256 (" + actual_sha +
+        ") does not match artifact manifest (" + summary.rotation_basis_sha256 +
+        ").");
+  }
+
+  const SafeTensorModel basis = SafeTensorModel::open_file(basis_path);
+  const auto basis_name_vec = basis.tensor_names();
+  const std::set<std::string> basis_names(basis_name_vec.begin(),
+                                          basis_name_vec.end());
+  const auto h = static_cast<std::uint32_t>(config.hidden_size);
+  const auto q_heads = static_cast<std::uint32_t>(config.num_attention_heads);
+  const auto kv_heads = static_cast<std::uint32_t>(config.num_key_value_heads);
+  const auto head_dim = static_cast<std::uint32_t>(config.head_dim);
+
+  std::optional<std::vector<float>> r1;
+  if (summary.spinquant_r1) {
+    if (!basis_names.contains("spinquant.r1")) {
+      throw std::runtime_error(
+          "[miv_rotation_basis_incomplete] spinquant.r1 is missing from " +
+          basis_path.string());
+    }
+    r1 = decode_basis_tensor_f32(basis, "spinquant.r1");
+  }
+
+  std::unordered_map<std::string, std::vector<float>> vec_cache;
+  auto load_opt_vec = [&](const std::string &key) -> const std::vector<float> * {
+    if (const auto it = vec_cache.find(key); it != vec_cache.end()) {
+      return &it->second;
+    }
+    if (!basis_names.contains(key)) {
+      return nullptr;
+    }
+    auto [it, _] = vec_cache.emplace(key, decode_basis_tensor_f32(basis, key));
+    return &it->second;
+  };
+
+  for (auto &u : adapter.updates) {
+    const std::string &role = u.target.role;
+    const std::uint32_t l = u.target.layer_index;
+    const std::vector<float> *r1_ptr = r1.has_value() ? &*r1 : nullptr;
+
+    if (u.target.is_global && role == "lm_head") {
+      const auto *g_fin = load_opt_vec("norm.final");
+      if (g_fin != nullptr || r1_ptr != nullptr) {
+        u.a_f32 = transform_a_gamma_r1(u.a_f32, u.rank, h, g_fin, r1_ptr);
+      }
+      continue;
+    }
+
+    if (role == "attention_q" || role == "attention_k" ||
+        role == "attention_v" || role == "gdn_qkv" || role == "gdn_z" ||
+        role == "gdn_a" || role == "gdn_b" || role == "mla_q_a" ||
+        role == "mla_kv_a") {
+      const auto *g_in =
+          load_opt_vec("norm.layer." + std::to_string(l) + ".input_layernorm");
+      if (g_in != nullptr || r1_ptr != nullptr) {
+        u.a_f32 = transform_a_gamma_r1(u.a_f32, u.rank, h, g_in, r1_ptr);
+      }
+      if (role == "attention_v") {
+        const auto *r2 =
+            load_opt_vec("spinquant.r2.layer." + std::to_string(l));
+        if (r2 != nullptr && u.out_features == kv_heads * head_dim) {
+          u.b_f32 = transform_b_r2t_per_head(u.b_f32, kv_heads, head_dim,
+                                             u.rank, *r2);
+        }
+      }
+      continue;
+    }
+
+    if (role == "attention_o") {
+      const auto *r2 = load_opt_vec("spinquant.r2.layer." + std::to_string(l));
+      if (r2 != nullptr && u.in_features == q_heads * head_dim) {
+        u.a_f32 =
+            transform_a_r2_per_head(u.a_f32, u.rank, q_heads, head_dim, *r2);
+      }
+      if (r1_ptr != nullptr) {
+        u.b_f32 = transform_b_r1t(u.b_f32, h, u.rank, *r1_ptr);
+      }
+      continue;
+    }
+
+    if (role == "gdn_out") {
+      const auto *s_gdn =
+          load_opt_vec("awq.layer." + std::to_string(l) + ".gdn_out");
+      if (s_gdn != nullptr && !s_gdn->empty() &&
+          (u.in_features % static_cast<std::uint32_t>(s_gdn->size())) == 0U) {
+        const auto dv = static_cast<std::uint32_t>(s_gdn->size());
+        for (std::uint32_t ri = 0; ri < u.rank; ++ri) {
+          float *row = u.a_f32.data() + static_cast<std::size_t>(ri) * u.in_features;
+          for (std::uint32_t c = 0; c < u.in_features; ++c) {
+            row[c] *= (*s_gdn)[c % dv];
+          }
+        }
+      }
+      if (r1_ptr != nullptr) {
+        u.b_f32 = transform_b_r1t(u.b_f32, h, u.rank, *r1_ptr);
+      }
+      continue;
+    }
+
+    if (role == "mlp_gate" || role == "mlp_up" ||
+        role == "moe_shared_mlp_gate" || role == "moe_shared_mlp_up" ||
+        role == "moe_shared_gate") {
+      const auto *g_post = load_opt_vec("norm.layer." + std::to_string(l) +
+                                        ".post_attention_layernorm");
+      if (g_post != nullptr || r1_ptr != nullptr) {
+        u.a_f32 = transform_a_gamma_r1(u.a_f32, u.rank, h, g_post, r1_ptr);
+      }
+      if (role == "mlp_up" || role == "moe_shared_mlp_up") {
+        const std::string awq_k =
+            "awq.layer." + std::to_string(l) +
+            (role == "mlp_up" ? ".mlp_down" : ".moe_shared_mlp_down");
+        const auto *s_awq = load_opt_vec(awq_k);
+        if (s_awq != nullptr) {
+          const std::uint32_t lim =
+              std::min<std::uint32_t>(u.out_features,
+                                      static_cast<std::uint32_t>(s_awq->size()));
+          for (std::uint32_t row_i = 0; row_i < lim; ++row_i) {
+            const float inv_s = 1.0F / (*s_awq)[row_i];
+            float *brow =
+                u.b_f32.data() + static_cast<std::size_t>(row_i) * u.rank;
+            for (std::uint32_t ri = 0; ri < u.rank; ++ri) {
+              brow[ri] *= inv_s;
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (role == "mlp_down" || role == "moe_shared_mlp_down") {
+      const std::string awq_k =
+          "awq.layer." + std::to_string(l) +
+          (role == "mlp_down" ? ".mlp_down" : ".moe_shared_mlp_down");
+      const auto *s_awq = load_opt_vec(awq_k);
+      if (s_awq != nullptr) {
+        const std::uint32_t lim =
+            std::min<std::uint32_t>(u.in_features,
+                                    static_cast<std::uint32_t>(s_awq->size()));
+        for (std::uint32_t ri = 0; ri < u.rank; ++ri) {
+          float *arow =
+              u.a_f32.data() + static_cast<std::size_t>(ri) * u.in_features;
+          for (std::uint32_t c = 0; c < lim; ++c) {
+            arow[c] *= (*s_awq)[c];
+          }
+        }
+      }
+      if (r1_ptr != nullptr) {
+        u.b_f32 = transform_b_r1t(u.b_f32, h, u.rank, *r1_ptr);
+      }
+      continue;
+    }
+  }
+
+  adapter.rotation_aligned = true;
+  const std::string mix = adapter.fingerprint + "|rot:" + actual_sha;
+  adapter.fingerprint =
+      artifact_sha256_hex(std::as_bytes(std::span(mix.data(), mix.size())))
+          .substr(0, 16);
 }
 
 } // namespace omlx::m5

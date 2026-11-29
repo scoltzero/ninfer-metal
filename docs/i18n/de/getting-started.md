@@ -2,7 +2,7 @@
 
 # Einstieg & Konfiguration
 
-Dieser Leitfaden beschreibt den Build des MLX-freien `ninfer-metal`-Kerns (`miv/`), die Konvertierung von Gewichten nach `.miv`, den Ein-Befehl-Start des eigenständigen C++20-OpenAI-Servers (`ninfer-metal-serve`), die Integration von **`miv Core Backend`** in `oMLX-extend`, die Anpassung von `ninfer-metal.toml` sowie den direkten Aufruf der Low-Level-CLI- und Daemon-Binaries. Wenn du die `oMLX`-macOS-App nutzt, beginne mit dem **[Visuellen Leitfaden zu `oMLX-extend`](omlx-extend-guide.md)** für eine 5-Schritte-Tour mit Screenshots.
+Dieser Leitfaden beschreibt den MLX-freien Build des `miv/`-Kerns und des eigenständigen `serve/`-Servers, das Prüfen und Packen von Gewichten mit `packer/`, das Kodieren von `mivfp4`/`mivfp4e`-Checkpoints mit `encoder/`, das Erstellen der eigenständigen macOS-App `MIV.app` (`miv-app/`), die Integration von **`miv Core Backend`** in `oMLX-extend`, das Anpassen von `serve/config/ninfer-metal.toml` sowie den Aufruf der Low-Level-CLI- und Daemon-Binaries. Wenn du die `oMLX`-macOS-App nutzt, findest du im **[Visuellen Leitfaden zu `oMLX-extend`](omlx-extend-guide.md)** eine 5-Schritte-Tour mit Screenshots.
 
 ---
 
@@ -10,296 +10,239 @@ Dieser Leitfaden beschreibt den Build des MLX-freien `ninfer-metal`-Kerns (`miv/
 
 | Modus | Hardware | Betriebssystem & Toolchain |
 |---|---|---|
-| **Laufzeit (vorkompiliertes Bundle)** | Apple M5 / M5 Pro / M5 Max / M5 Ultra (`MTLGPUFamilyApple10+`) | `macOS 27+` (keine Abhängigkeiten zu Xcode, Python, MLX oder Homebrew) |
-| **Build aus dem Quellcode** | Apple Silicon (`arm64`) | `macOS 27+`, `Xcode 27+` (macOS 27 SDK), `CMake 3.27+`, `Ninja` |
+| **Laufzeit (vorgebautes Bundle / `MIV.app`)** | Apple M5 / M5 Pro / M5 Max / M5 Ultra (`MTLGPUFamilyApple10+`) | `macOS 27+` (keine Xcode-, Python-, MLX- oder Homebrew-Laufzeitabhängigkeiten für `miv/` & `serve/`) |
+| **Build aus dem Quellcode** | Apple Silicon (`arm64`) | `macOS 27+`, `Xcode 27+` (macOS-27-SDK), `CMake 3.27+`, `Ninja` (`uv` zusätzlich für `miv-app/`) |
 
 ---
 
-## 1. `ninfer-metal` bauen (`miv/`, ohne MLX / ohne Python)
+## 1. `miv/`-Kern & `serve/`-Server bauen (Ohne MLX / Ohne Python)
+
+Die oberste [`CMakeLists.txt`](../../../CMakeLists.txt) kompiliert `miv/` (Laufzeitbibliothek, vorkompilierte Metal-4-`.metallib`-Shader, `mseries_backendd`, `m5rt_runner`, Probes) und `serve/` (`ninfer-metal-serve` mit eingebetteter Web-UI unter `/`) sauber in getrennte Build-Unterverzeichnisse:
 
 ```bash
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-# Configure and compile all 38 pure Metal 4 .metallib shaders and 16 binaries
-cmake -S . -B build/miv-v001 -G Ninja \
+cmake -S . -B build/release -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DOMLX_M5_BUILD_NAX_METALLIB=ON \
   -DOMLX_M5_BUILD_MLX_LEGACY_SMOKE=OFF \
   -DOMLX_M5_BUILD_PROBES=ON \
   -DOMLX_M5_BUILD_PYTHON=OFF
-cmake --build build/miv-v001
+cmake --build build/release
 
-# Verify version identity for both standalone server and sidecar daemon
-./build/miv-v001/miv/ninfer-metal-serve --version
-# ninfer-metal-serve miv-v0.01 (codename=miv semver=0.0.1 core_abi=1)
+# Eigenständigen Server und Sidecar-Daemon überprüfen
+./build/release/serve/ninfer-metal-serve --version
+./build/release/miv/mseries_backendd --version
 
-./build/miv-v001/miv/mseries_backendd --version
-# mseries-backendd miv-v0.01 (codename=miv semver=0.0.1 core_abi=1) protocol=2
-
-# Run the CTest suite
-ctest --test-dir build/miv-v001 --output-on-failure
+# CTest-Verifikationssuite ausführen
+ctest --test-dir build/release --output-on-failure
 ```
 
-Um zusätzlich die optionale Python-Erweiterung `omlx_m5_native` zu bauen, ergänze `-DOMLX_M5_BUILD_PYTHON=ON -DPython_EXECUTABLE=<path-to-python-with-nanobind>`. Sämtliche Entwicklungs-Presets liegen in [`CMakePresets.json`](../../../CMakePresets.json).
+Um das optionale Python-Binding `omlx_m5_native` zu bauen, übergib `-DOMLX_M5_BUILD_PYTHON=ON -DPython_EXECUTABLE=<path-to-python-with-nanobind>`. Entwicklungs-Presets sind in [`CMakePresets.json`](../../../CMakePresets.json) hinterlegt.
 
 ---
 
-## 2. Paketieren & Gewichte konvertieren
+## 2. Gewichte prüfen, packen (`packer/`) und kodieren (`encoder/`)
 
-### Release-Bundle für saubere Macs
+### 2.1 Kompatibilitätsdetektor (`packer/m5_artifact.py inspect-source`)
 
-```bash
-python3 miv/tools/build_m5_release.py \
-  --build-dir build/miv-v001 \
-  --version miv-v0.01 \
-  --output-dir dist \
-  --allow-no-python
-```
-
-Der Befehl erzeugt `dist/ninfer-metal-miv-v0.01-macos27-arm64.tar.gz` (samt `.sha256`, `provider.json` und `latest.json`) und prüft alle 16 Mach-O-Binaries (`ninfer-metal-serve`, `mseries_backendd`, `m5rt_runner` sowie 13 Hardware-/Kalibrierungs-Probes) mit `otool -L`, um sicherzustellen, dass sie ausschließlich gegen Apple-System-Frameworks gelinkt sind (`/System/Library/Frameworks/{CoreFoundation,Foundation,IOKit,Metal}.framework` und `/usr/lib/{libc++.1,libSystem.B,libobjc.A}.dylib`).
-
-Entpacke das Archiv auf einem beliebigen Apple-M5+-Mac mit macOS 27+ und führe `install.sh` aus (kopiert die Standard-`ninfer-metal.toml`, ohne bestehende Nutzeränderungen zu überschreiben), um unter folgendem Pfad zu installieren:
-
-```text
-~/Library/Application Support/oMLX/Providers/io.ninfer.metal/
-├── current -> versions/miv-v0.01/     # Atomic symlink for hot-update & rollback
-└── versions/
-    └── miv-v0.01/
-        ├── provider.json
-        ├── RELEASE-MANIFEST.json
-        ├── bin/                       # ninfer-metal-serve, mseries_backendd, m5rt_runner, probes
-        ├── config/ninfer-metal.toml   # Ready-to-run shared M5+ defaults
-        ├── scripts/start_ninfer_serve.sh
-        ├── metallib/                  # 38 precompiled Metal 4 .metallib files
-        ├── calibrations/              # SKU-isolated JSON profiles (64-GPU, 80-GPU)
-        └── tools/
-```
-
-### Modell nach `.miv` konvertieren
-
-Offline-NAX-Pre-Tiling packt `MXFP4`- (`E2M1 × UE8M0`) oder `oQ`-Affine-Gewichte (`q3–q8`, `g64/g128`) einmalig so vor, dass Prefill, `T=1`-AR-Decode und spekulative Verifikation dieselbe residente Speicherkopie nutzen:
+Führe vor der Konvertierung eines Checkpoints eine rein Header-basierte Prüfung in `< 5 ms` aus:
 
 ```bash
-python3 miv/tools/m5_artifact.py convert \
+python3 packer/m5_artifact.py inspect-source --source /path/to/model --json
+```
+
+Der Detektor durchläuft Schicht 1 (Graph-Topologie- & Geometrieprüfung) sowie Schicht 2 (Per-Tensor-Quantisierungsplaner + Entfernen von Nicht-Text-VLM-Komponenten) und liefert `"eligible": true` oder einen exakten `blocker_code`.
+
+### 2.2 Vorhandene Checkpoints packen & vor-kacheln (`packer/m5_artifact.py convert`)
+
+Packt `oQ` Affine (`q3–q8`, `g64/g128`), `MXFP4` (`E2M1 × UE8M0`), `BF16`/`FP16`, `DFlash2` und eingebettetes `MTP` in Single-Copy-`.miv`-v2-Container (`--nax-pretile`):
+
+```bash
+python3 packer/m5_artifact.py convert \
   --source <model_dir> \
   --output <model_dir>/model.miv \
   --source-repo <repo_id> \
   --nax-pretile
 ```
 
+### 2.3 `MXFP4` / `NVFP4` transkodieren oder `BF16` / `FP16` / `FP8` quantisieren (`encoder/`)
+
+- **`MXFP4` / `NVFP4` → `mivfp4_e2m1` (`4.50 bpw`, schnelle verlustfreie/hochpräzise Transkodierung)**:
+  ```bash
+  python3 packer/m5_artifact.py transcode-mivfp4 \
+    --source <mxfp4_or_nvfp4_dir> \
+    --output <output_dir>/model.miv \
+    --source-repo <repo_id>
+  ```
+- **`BF16` / `FP16` / `FP8` → `mivfp4e` (`~4.7 bpw`, empfohlen) oder `mivfp4` (`4.50 bpw`)**:
+  ```bash
+  python3 encoder/m5_mivfp4_quantize.py \
+    --source <bf16_fp16_or_fp8_dir> \
+    --output-dir <output_dir> \
+    --tier mivfp4e \
+    --preset balanced
+  ```
+- **`oQ`-Serie (`oQ3–oQ8` / `oQ4e`)**: Eine verlustbehaftete Sekundärkonvertierung nach `mivfp4` ist gesperrt (`[oq_requant_forbidden]`); packe diese direkt mit `packer/m5_artifact.py convert --nax-pretile`, damit sie nativ auf `oq_nax_lane_g64_v2` mit `161–167 TF` laufen.
+
+> Schlanke Weiterleitungs-Shims zur Abwärtskompatibilität bleiben unter `miv/tools/m5_artifact.py` und `miv/tools/m5_mivfp4_quantize.py` bestehen.
+
 ---
 
-## 3. Eigenständiger Betrieb mit `ninfer-metal-serve` (Natives C++)
-
-`ninfer-metal-serve` ist ein einzelnes C++20-Binary, das direkt gegen `libomlx_m5_core_runtime.a` gelinkt ist. Es bündelt POSIX-HTTP/SSE, Laden von `ninfer-metal.toml`, einen C++-BPE-Tokenizer (`tokenizer.json`), Jinja-Chat-Templates (`chat_template.jinja` / `tokenizer_config.json` / ChatML-Fallback), `<think>`-Reasoning-Splitting und Qwen-XML/JSON-`<tool_call>`-Parsing — komplett ohne Python und MLX.
-
-### 1-Klick-Start (gemeinsame Standardkonfiguration ohne Bearbeitung)
-
-Starte `ninfer-metal-serve` direkt, ohne eine Konfigurationsdatei von Hand zu schreiben. Das Startskript findet `ninfer-metal-serve` automatisch und lädt [`omlx-extend/config/ninfer-metal.toml`](../../../omlx-extend/config/ninfer-metal.toml) — exakt dieselbe Standarddatei, die auch `oMLX-extend` verwendet (`max_concurrency = 4`, `max_context = 65536`, `kv_dtype = "affine4_g128"`, `rolling_prefix_cache = true`, `prefix_cache_gb = 4.0`, `speculative.backend = "auto"`, `providers_dir = ["~/Library/Application Support/oMLX/Providers"]`):
+## 3. Clean-Mac-Release-Bundle
 
 ```bash
-# 1-Klick-Start mit einem bestimmten Modellverzeichnis (Standardport 8080, getrennt von oMLX-Port 8000)
-./omlx-extend/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B
-
-# Oder das Modellverzeichnis weglassen, um automatisch das erste .miv-Modell in ./models oder im oMLX-Modellordner zu wählen
-./omlx-extend/scripts/start_ninfer_serve.sh
-
-# Zusätzliche CLI-Flags übergeben, um die gemeinsame Standardkonfiguration zu überschreiben
-./omlx-extend/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B --port 8081 --kv-dtype bf16
+python3 miv/tools/build_m5_release.py \
+  --build-dir build/release \
+  --version miv-v0.05 \
+  --output-dir dist \
+  --allow-no-python
 ```
 
-### Direkte CLI-Überschreibungen oder eigene `ninfer-metal.toml`
+Erzeugt `dist/ninfer-metal-miv-v0.05-macos27-arm64.tar.gz` (samt `.sha256`, `provider.json` und `latest.json`), prüft jedes Mach-O-Binary mittels `otool -L` auf reine Apple-System-Frameworks und installiert nach:
 
-Auch beim direkten Aufruf von `ninfer-metal-serve` wird automatisch die gemeinsame Standard-`ninfer-metal.toml` geladen, sofern weder `--config` noch `--no-default-config` übergeben wird; CLI-Flags überschreiben TOML-Werte immer:
+```text
+~/Library/Application Support/oMLX/Providers/io.ninfer.metal/
+├── current -> versions/miv-v0.05/     # Atomarer Symlink für Hot-Update & Rollback
+└── versions/
+    └── miv-v0.05/
+        ├── provider.json
+        ├── RELEASE-MANIFEST.json
+        ├── bin/                       # ninfer-metal-serve, mseries_backendd, m5rt_runner, Probes
+        ├── config/ninfer-metal.toml   # Sofort nutzbare gemeinsame M5+-Standardwerte
+        ├── scripts/start_ninfer_serve.sh
+        ├── metallib/                  # Vorkompilierte Metal-4-.metallib-Dateien
+        ├── calibrations/              # SKU-isolierte JSON-Profile (64-GPU, 80-GPU)
+        └── tools/                     # m5_artifact.py, m5_mivfp4_quantize.py, Silicon-Probes
+```
+
+---
+
+## 4. Eigenständiger Betrieb mit `serve/` (`ninfer-metal-serve`)
+
+`ninfer-metal-serve` linkt `libomlx_m5_core_runtime.a` direkt, bedient OpenAI-HTTP/SSE-Endpunkte samt eingebetteter Offline-Webkonsole unter `/` und hostet sowohl In-Process-`miv`-Modelle als auch externe Pfad-B-SPI-v2-Microkernel über einen einzigen Port.
+
+### 1-Klick-Start
 
 ```bash
-# Direkter CLI-Start mit expliziten Überschreibungen
-./build/miv-v001/miv/ninfer-metal-serve \
-  --model-dir /path/to/Qwen3.8-27B \
-  --host 127.0.0.1 \
+# Standardport 8080 (getrennt von oMLX auf 8000), lädt automatisch serve/config/ninfer-metal.toml
+./serve/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B
+
+# Wählt automatisch das erste .miv-Modell in ./models oder im oMLX-Modellordner
+./serve/scripts/start_ninfer_serve.sh
+
+# Beliebige Prefill-, KV-, Spekulations- oder LoRA-Schalter per Kommandozeile überschreiben
+./serve/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B \
   --port 8080 \
-  --max-concurrency 4 \
-  --max-context 65536 \
+  --max-context 262144 \
   --kv-dtype affine4_g128 \
-  --rolling-prefix-cache on \
-  --prefix-cache-gb 4.0
-
-# Start mit expliziter DFlash2-Spekulationsdekodierung (oder auf speculative.backend = "auto" verlassen)
-./build/miv-v001/miv/ninfer-metal-serve \
-  --model-dir /path/to/Qwen3.8-27B \
-  --spec-backend dflash2 \
-  --draft-dir /path/to/Qwen3.8-27B-DFlash2 \
-  --draft-tokens 7 \
-  --kv-dtype affine4_g128
-
-# Eine bestimmte Konfigurationsdatei laden (CLI-Flags überschreiben TOML-Werte)
-./build/miv-v001/miv/ninfer-metal-serve --config ~/.config/ninfer-metal/ninfer-metal.toml
+  --prefill-linear-mode auto \
+  --prefill-attention-mode sage2 \
+  --prefill-sparse-minference on \
+  --prefill-ane-mode auto \
+  --lora /path/to/adapter --lora-mode merge
 ```
 
-### Mehrere Microkernel parallel hosten (`--providers-dir` / `[[models]]`)
-
-Ein einzelner `ninfer-metal-serve`-Port hostet parallel In-Process-`miv`-Modelle (Pfad A) und externe SPI-v2-Microkernel-Sidecars (Pfad B). Wiederhole `--model-dir` auf der Kommandozeile oder definiere `[[models]]`-Einträge in `ninfer-metal.toml`:
+### Multi-Microkernel-Hosting (`--providers-dir` / `[[models]]`)
 
 ```bash
-# CLI: host Path A (inproc miv) + Path B SPI v2 sidecar models on one port
-./build/miv-v001/miv/ninfer-metal-serve \
+./build/release/serve/ninfer-metal-serve \
+  --providers-dir "$HOME/Library/Application Support/oMLX/Providers" \
   --model-dir /path/to/Qwen3.8-27B \
   --model-dir /path/to/Llama-3.3-70B-Instruct \
-  --providers-dir "~/Library/Application Support/oMLX/Providers" \
-  --memory-budget-gb 48.0 \
-  --port 8080
+  --memory-budget-gb 128
 ```
 
-```toml
-# ninfer-metal.toml: per-model settings with unified UMA budget arbitration
-[server]
-providers_dir = "~/Library/Application Support/oMLX/Providers"
-memory_budget_gb = 48.0
-
-[[models]]
-id = "Qwen3.8-27B"
-model_dir = "/path/to/Qwen3.8-27B"
-provider = "auto"          # in-process miv (io.ninfer.metal)
-kv_dtype = "affine4_g128"
-
-[[models]]
-id = "Llama-3.3-70B-Instruct"
-model_dir = "/path/to/Llama-3.3-70B-Instruct"
-provider = "auto"          # auto-routed via Providers/*/current/provider.json
-```
-
-### Clients verbinden (Open WebUI, Cursor, Cline, NewAPI, OpenAI SDK)
-
-Verbinde beliebige OpenAI-kompatible Clients mit `http://127.0.0.1:8080/v1`:
-
-```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $API_KEY" \
-  -d '{
-    "model": "Qwen3.8-27B",
-    "messages": [{"role": "user", "content": "Write a quicksort in C++20."}],
-    "stream": true,
-    "stream_options": {"include_usage": true}
-  }'
-```
-
-### HTTP-Endpunkte (`miv-v0.01`)
+### HTTP-Endpunkte
 
 | Endpunkt | Verhalten |
 |---|---|
-| `GET /health` | Readiness-JSON (`status`, `model`, `models[]`, `gpu_contended`, `memory_budget_bytes`, `version`) |
-| `GET /metrics` | Prometheus-Textausgabe (Gesamtmetriken sowie Serien pro Modell mit Labels `model`, `provider`, `backend_mode`) |
-| `GET /v1/models`, `GET /v1/models/:id` | OpenAI-Modellliste mit `max_model_len`, `provider_id` und `backend_mode` |
-| `POST /v1/chat/completions` | Routing über JSON-Feld `"model"` (`404 model_not_found` bei unbekanntem Modell; im Einzelmodellbetrieb optional), synchrones JSON und SSE-Streaming (`chat.completion.chunk`), `<think>...</think>` nach `reasoning_content`, Qwen-XML- und JSON-`<tool_call>`-Parsing, `stop`-Strings, `usage`, `stream_options.include_usage`, `[DONE]` |
-| `POST /v1/completions` | Rohtext-Completion (Routing per `"model"`, synchrones JSON, SSE-Streaming, `usage`, `[DONE]`) |
-
-Optionale Bearer-Authentifizierung (`--api-key`) liefert bei Abweichung `401`; CORS-Preflight (`OPTIONS`) ist standardmäßig aktiv.
-
-### CLI-Flags von `ninfer-metal-serve`
-
-Wird `--config` weggelassen, lädt `ninfer-metal-serve` automatisch [`omlx-extend/config/ninfer-metal.toml`](../../../omlx-extend/config/ninfer-metal.toml) (`max_concurrency = 4`, `max_context = 65536`, `kv_dtype = "affine4_g128"`, `rolling_prefix_cache = true`, `prefix_cache_gb = 4.0`, `speculative.backend = "auto"`). Übergib `--no-default-config`, um mit den unten aufgeführten reinen Kompilier-Standardwerten zu starten; die vollständig kommentierte Referenz steht in [`ninfer-metal.toml.example`](../../../omlx-extend/config/ninfer-metal.toml.example).
-
-| Flag | Reiner CLI-Standard / Werte | Beschreibung |
-|---|---|---|
-| `--config PATH` | automatisch erkannt | Lädt eine explizite `ninfer-metal.toml` (`[server]`, `[model]`, `[[models]]`, `[engine]`, `[speculative]`); CLI-Flags überschreiben TOML-Werte |
-| `--no-default-config` | aus | Überspringt die automatische Suche nach `ninfer-metal.toml` und startet mit den reinen Kompilier-Standardwerten |
-| `--model-dir PATH` | erforderlich (oder via TOML) | Modellverzeichnis mit `config.json`, `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja` und `model.miv`. Wiederholbar für paralleles Multi-Modell-Hosting auf einem Port |
-| `--providers-dir PATH` | automatisch (`$OMLX_PROVIDERS_DIR`, `~/Library/Application Support/oMLX/Providers`) | Wurzelverzeichnis für Pfad-B-SPI-v2-Microkernel-Sidecars (wiederholbar); durchsucht `<dir>/*/current/provider.json` (Fallback `<dir>/*/provider.json`) |
-| `--provider MODE` | `auto` (`auto` \| `inproc` \| `<provider_id>`) | Backend-Auswahl: O(1)-Auto-Routing (`auto`), In-Process-`miv` (`inproc`) oder explizite SPI-v2-`<provider_id>` |
-| `--metallib-dir PATH` (Alias `--kernel-dir`) | automatisch erkannt | Verzeichnis kompilierter Metal-4-/NAX-`.metallib`-Shader (`$OMLX_M5_METALLIB_DIR` -> `<exe>/../metallib` -> `<exe>/metallib`). Verweist auf Metal-Shader, nicht auf SPI-v2-Microkernel-Provider |
-| `--artifact PATH` | automatisch erkannt | Expliziter Pfad zum Ziel-Artefakt `.miv` (oder Provider-Artefakt) |
-| `--draft-dir PATH`, `--draft-artifact PATH`, `--mtp-artifact PATH` | — | Draft-Modellverzeichnis oder `.miv`-Artefakt für `dflash2` / `mtp` |
-| `--chat-template PATH`, `--model-id NAME` | auto | Überschreibt die Jinja-Chat-Template-Datei oder die angekündigte Modell-ID |
-| `--host ADDR`, `--port PORT` | `127.0.0.1`, `8080` | HTTP-Bind-Adresse und Port |
-| `--api-key KEY`, `--cors` / `--no-cors` | `""`, aktiviert | Erzwingt `Authorization: Bearer <KEY>`; steuert CORS-Header |
-| `--memory-budget-gb FLOAT` | automatisch (`81%` des physischen RAM) | Serverweites UMA-Speicherbudget in GiB, modellübergreifend koordiniert durch `MultiModelHost` |
-| `--max-concurrency N` (`-c`, `-b`) | `1` (`1..8`) | Parallele Multi-User-Batch-Slots (`B`/`C`) |
-| `--max-context N` | `32768` | Kontextfensterlänge (`L`) |
-| `--kv-dtype MODE` | `bf16` (`bf16` \| `affine4_g128`) | Speicherformat des KV-Caches |
-| `--spec-backend MODE` | `none` (`auto` \| `none` \| `mtp` \| `dflash2`) | Backend für spekulatives Dekodieren (`auto` aktiviert `dflash2` bei vorhandenem Begleit-`dflash2/`, sonst `mtp`, sonst `none`) |
-| `--draft-tokens N` | `0` (auto; `1..7` bei Angabe) | Draft-Tokens pro Verifikationsrunde (`0` = automatisch) |
-| `--rolling-prefix-cache on\|off` | Laufzeit-Standard | Rollierende UMA-Präfix-Wiederverwendung über mehrere Turns mit `1×`-Vorgänger-Ersetzung |
-| `--prefix-cache-gb FLOAT` | Laufzeit-Standard (`0..128`) | Budget für Präfix-Cache und UMA-Checkpoint-Pool (GiB) |
-| `--sampling-contract NAME` | `legacy_rejection_v1` | Sampling-Vertrag für spekulative Verifikation (`legacy_rejection_v1` \| `position_coupled_v1`) |
-| `--version`, `--help` | — | Gibt strukturierte Versionskennung oder Kurzübersicht der Optionen aus |
+| `GET /` | Eingebettete Offline-MIV-Webkonsole |
+| `GET /health` | Bereitschafts-JSON (`status`, `model`, `models[]`, `gpu_contended`, `memory_budget_bytes`, `version`) |
+| `GET /metrics` | Prometheus-Metriken (aggregiert + pro `model`/`provider`/`backend_mode`, UMA- & Cache-Statistiken) |
+| `GET /v1/models`, `GET /v1/models/:id` | OpenAI-Modellkatalog mit `max_model_len`, `provider_id`, `backend_mode`, LoRA- & Prefill-Telemetrie |
+| `POST /v1/chat/completions` | Synchrones JSON + SSE-Streaming, `<think>`-Trennung in `reasoning_content`, Qwen-XML- & JSON-`<tool_call>`-Parsing, `stop`, `usage` |
+| `POST /v1/completions` | Rohe Textvervollständigung (synchrones JSON & SSE-Streaming) |
 
 ---
 
-## 4. Betrieb mit `oMLX-extend` (Sidecar-Koexistenz)
+## 5. Eigenständige `MIV.app` bauen & starten (`miv-app/`)
 
-Dieses Monorepo führt den gepatchten `omlx/`-Host direkt neben `omlx-extend/` (synchronisiert mit Upstream `jundot/omlx` über [`omlx-extend/patches/`](../../../omlx-extend/patches/)).
+`miv-app/` erzeugt eine in sich geschlossene macOS-SwiftUI-Desktop-App mit gebündeltem `ninfer-metal-serve`, kompilierten `.metallib`-Shadern, Modell-Downloader, Quantisierungsstudio für `oQ` + `MIVFP4`/`MIVFP4e` sowie isolierten Genauigkeits- und Kontext-Benchmarks:
 
 ```bash
-# Check the Provider SPI patch against a separate clean checkout of the pinned upstream tag
-./omlx-extend/scripts/apply_spi_patch.sh --omlx-dir /path/to/upstream-omlx --check-only
-
-# Sync the vendored ./omlx tree to the latest upstream jundot/omlx release
-./omlx-extend/scripts/sync_omlx.sh
+./miv-app/build-app.sh
+open dist/MIV.app
 ```
 
-Sobald `io.ninfer.metal/current/` installiert ist, findet `oMLX-extend` **`miv Core Backend`** (`mseries_backendd`, Fallback auf `com.omlx.mseries/current/`, `PATH` oder `build/*/miv/`) automatisch und zeigt installierte Pfad-A- und Pfad-B-Microkernel unter **`Integrations → External Engines`** an. Jedes Modellverzeichnis mit `model.miv` / `model.omlxm5`, `model_pack.json` oder `omlxm5-manifest.json` wird bei Bedarf an **`miv Core Backend`** geroutet; unangepasste Modelle bleiben unverändert auf Stock MLX. Schalte **`Use External Engine`** in **`Model Settings → Advanced Settings`** aus (schreibt `external_engine: "stock"`), um für ein angepasstes Modell Stock MLX zu erzwingen.
-
-Für eine bebilderte Tour durch die `oMLX`-macOS-App siehe den **[Visuellen Leitfaden zu `oMLX-extend`](omlx-extend-guide.md)**. Details zu den Host-Interna und UI-Einstellungszuordnungen stehen in [`omlx-extend/README.md`](../../../omlx-extend/README.md).
+Wähle unter **Server Settings** dein Modellverzeichnis oder die gemeinsame `ninfer-metal.toml`, um den gebündelten Kern zu starten, oder verbinde dich mit einer laufenden `ninfer-metal-serve`-Instanz. Mit dem 1-Klick-Preset **Full Speed (GPU + ANE)** in den Modelleinstellungen aktivierst du `W4A8` (`auto`) + `Sage2` + `MInference` + Dual-ANE `auto`.
 
 ---
 
-## 5. `ninfer-metal.toml` konfigurieren
+## 6. Betrieb neben `oMLX-extend` (`omlx-extend/` + `omlx/`)
 
-Sowohl das eigenständige `ninfer-metal-serve` als auch `oMLX-extend` nutzen dieselbe sofort lauffähige Standardkonfiguration ([`omlx-extend/config/ninfer-metal.toml`](../../../omlx-extend/config/ninfer-metal.toml)) ohne manuelle Bearbeitung. Ohne `--config` prüfen beide Hosts dieselben Pfade in absteigender Priorität (die erste vorhandene Datei gewinnt):
+```bash
+# Provider-SPI-v2-Patch sauber gegen das gepinnte Upstream-jundot/omlx v0.8.4 prüfen
+./omlx-extend/scripts/apply_spi_patch.sh --omlx-dir ./omlx --check-only
+
+# Eingebundenes ./omlx per 3-Wege-Merge mit Upstream-Releases synchronisieren
+./omlx-extend/scripts/sync_omlx.sh
+
+# Drag-to-Install-macOS-DMG für oMLX-extend erstellen
+./omlx-extend/scripts/build_omlx_extend_dmg.sh
+```
+
+Sobald `io.ninfer.metal/current/` installiert ist, erkennt `oMLX-extend` automatisch **`miv Core Backend`** (`mseries_backendd`), routet angepasste `.miv`-Modelle in O(1), belässt unangepasste Modelle unverändert auf Stock MLX und stellt den 4-stufigen `prefill_ane_mode`, `W4A8`/`Sage2`/`MInference`/`CacheBlend`, den `MIVFP4`-Quantisierer-Tab sowie das 1-Klick-Preset **Full Speed (GPU + ANE)** bereit.
+
+---
+
+## 7. Gemeinsame Konfiguration (`serve/config/ninfer-metal.toml`)
+
+Sowohl das eigenständige `ninfer-metal-serve` als auch `oMLX-extend` teilen sich [`serve/config/ninfer-metal.toml`](../../../serve/config/ninfer-metal.toml) (von `omlx-extend/config/ninfer-metal.toml` ohne Duplikat verlinkt). Reihenfolge der automatischen Erkennung:
 
 1. `$NINFER_METAL_CONFIG`
 2. `./ninfer-metal.toml`
 3. `~/.config/ninfer-metal/ninfer-metal.toml`
 4. `~/Library/Application Support/oMLX/Providers/io.ninfer.metal/current/config/ninfer-metal.toml`
-5. `<exe_dir>/../config/ninfer-metal.toml` (verschiebbares Release-Bundle)
-6. `<repo_root>/omlx-extend/config/ninfer-metal.toml`
+5. `<exe_dir>/../config/ninfer-metal.toml`
+6. `<repo_root>/serve/config/ninfer-metal.toml`
 
-Um eigene Standardwerte über Updates hinweg zu behalten, kopiere die Standardkonfiguration (oder die kommentierte [`ninfer-metal.toml.example`](../../../omlx-extend/config/ninfer-metal.toml.example)) nach `~/.config/ninfer-metal/`:
+### Wichtige Konfigurationsoptionen
 
-```bash
-mkdir -p ~/.config/ninfer-metal
-cp omlx-extend/config/ninfer-metal.toml ~/.config/ninfer-metal/ninfer-metal.toml
-```
-
-Im `oMLX-extend`-Sidecar-Modus überschreiben modellbezogene UI-Einstellungen (`external_engine_options["ninfer-metal"]`) die Einträge `[sidecar.models."<name>"]` in der TOML-Datei, die wiederum die gemeinsamen `[engine]`- / `[speculative]`-Standardwerte überschreiben. Im eigenständigen `ninfer-metal-serve` überschreiben CLI-Flags TOML-Werte immer.
-
-### Zentrale Parameter
-
-| Schlüssel | Abschnitt | Werte (`miv-v0.01`) | Hinweise |
+| Schlüssel | Abschnitt | Werte | Beschreibung |
 |---|---|---|---|
-| `host` / `port` / `api_key` | `[server]` | `"127.0.0.1"`, `8080`, `""` | Einstellungen für eigenständiges `ninfer-metal-serve` (im AF_UNIX-Sidecar von `oMLX-extend` ignoriert). |
-| `providers_dir` / `memory_budget_gb` | `[server]` | Pfad (String oder Array), GiB-Fließkomma | Suchverzeichnisse für Pfad-B-SPI-v2-Provider sowie serverweites UMA-Budgetlimit (Standard: `81%` des physischen RAM). |
-| `model_dir` / `artifact` (oder `artifact_path`) | `[model]` / `[[models]]` | Pfade | Modellverzeichnis im Standalone-Modus und optionaler expliziter `.miv`-Pfad (`artifact` und `artifact_path` werden beide akzeptiert, ebenso `draft_artifact`/`draft_artifact_path` und `metallib_dir`). Nutze `[[models]]` für paralleles Multi-Modell-Hosting. |
-| `max_concurrency` | `[engine]` | `1..8` (CLI-Standard `1`, TOML-Vorlage `4`) | Parallele Multi-User-Batch-Slots (**`B`** in `miv`-Docs, **`C`** im Upstream-`ninfer`). Erbt `max_concurrent_requests` von oMLX, wenn im Sidecar-Modus nicht gesetzt. |
-| `max_context` | `[engine]` | `32768`–`262144+` (CLI-Standard `32768`) | Kontextfensterlänge (**`L`**). Übernimmt `max_context_window` von oMLX im Sidecar-Modus. |
-| `kv_dtype` | `[engine]` | `"bf16"` \| `"affine4_g128"` | `affine4_g128` benötigt `0.5625 B/val` bei verifizierter `0-ULP`-Parität ab `64K+`. `int8_g64` existiert in `miv-v0.01` nicht. |
-| `rolling_prefix_cache` | `[engine]` | `true` \| `false` | Aktiviert rollierende Multi-Turn-UMA-Präfix-Wiederverwendung mit In-Place-`1×`-Vorgänger-Ersetzung. |
-| `prefix_cache_gb` | `[engine]` | `0`–`128` (TOML-Vorlage `4.0`) | Budget für Präfix-Cache und UMA-Checkpoint-Pool (GiB). |
-| `backend` / `draft_tokens` | `[speculative]` | `"auto"` \| `"none"` \| `"mtp"` \| `"dflash2"`, `0` (auto) oder `1..7` | `"auto"` aktiviert `dflash2` bei vorhandenem Begleit-`dflash2/`, sonst `mtp`, sonst `none`. Übernimmt die oMLX-Acceleration-Schalter (`mtp_*`, `dflash_*`) im Sidecar-Modus. |
-| `sampling_contract` | `[engine]` | `"legacy_rejection_v1"` \| `"position_coupled_v1"` | Sampling-Vertrag für die spekulative Verifikation (CLI-Standard `"legacy_rejection_v1"`, TOML-Vorlage `"position_coupled_v1"`). |
-| `prefill_engine` | `[engine]` | `"auto"` \| `"nax"` \| `"nax_ane"` | Auswahl des Prefill-Ausführungs-Backends. |
+| `host` / `port` / `api_key` | `[server]` | `"127.0.0.1"`, `8080`, `""` | Einstellungen des eigenständigen HTTP/SSE-Servers (im AF_UNIX-Sidecar-Modus ignoriert) |
+| `providers_dir` / `memory_budget_gb` | `[server]` | Pfad(e), Float (GiB) | Wurzelverzeichnis(se) für Pfad-B-SPI-v2-Provider und gesamtes UMA-Limit (Standard `81%` RAM) |
+| `max_concurrency` | `[engine]` | `1..8` (Vorlage `4`) | Gleichzeitige Multi-User-Batch-Slots (`B`/`C`) |
+| `max_context` | `[engine]` | `1024..1048576` (Vorlage `262144`) | Kontextfensterlänge (`L`, unterstützt `256K+`) |
+| `kv_dtype` | `[engine]` | `"bf16"` \| `"affine4_g128"` | KV-Cache-Speicherformat (`affine4_g128` = `0.5625 B/val`, `0-ULP`-verifiziert) |
+| `prefill_linear_mode` | `[engine]` | `"auto"` \| `"bf16"` \| `"w4a8"` | Linearpfad im Prefill (`auto` aktiviert `W4A8` für `mivfp4`/`mivfp4e`, `BF16` für `oQ`/`MXFP4`; Decode bleibt stets exaktes `W4A16`) |
+| `prefill_attention_mode` | `[engine]` | `"exact_nax"` \| `"sage2"` | Prefill-Attention (`sage2` = `INT8`-QK + `FP16`-PV) |
+| `prefill_sparse_minference` | `[engine]` | `true` \| `false` | Dynamische Vertical-Slash-Block-Sparsity auf Basis von `sage2` |
+| `prefill_cache_blend` | `[engine]` | `true` \| `false` | Selektive Neuberechnung von Nicht-Präfix-RAG-KV (`CacheBlend`) |
+| `prefill_ane_mode` | `[engine]` | `"off"` \| `"auto"` \| `"compact_int8"` \| `"ultra_fp16_swiglu"` | Dual-ANE-2.0-Koausführung (`auto` aktiviert 80-Core-Wave-Trimming + asynchrones `gdn_z` bei Dense, `shared_expert`-Offload bei MoE samt Canary-Bypass-Schutz) |
+| `rolling_prefix_cache` / `prefix_cache_gb` | `[engine]` | `bool`, `0..128` | Rollierende Multi-Turn-UMA-Präfix-Wiederverwendung + `<think>`-Anker-Wiederherstellung |
+| `lora_adapter` / `lora_mode` | `[engine]` | Pfad, `"merge"` \| `"bypass"` | Natives PEFT-/ `mlx-lm`-LoRA (`merge` = UMA-Fusion zur Ladezeit, `bypass` = `BF16`-Hot-Swap zur Laufzeit) |
+| `backend` / `draft_tokens` | `[speculative]` | `"auto"` \| `"none"` \| `"mtp"` \| `"dflash2"`, `0..7` | Spekulatives Backend (`auto` bevorzugt `dflash2`, dann `mtp`, sonst `none`) |
+| `sampling_contract` | `[engine]` | `"position_coupled_v1"` \| `"legacy_rejection_v1"` | GPU-Verifikation ohne Readback (`position_coupled_v1` als Standard) |
 
-Standardkonfiguration: [`omlx-extend/config/ninfer-metal.toml`](../../../omlx-extend/config/ninfer-metal.toml) · Vollständig kommentierte Vorlage: [`omlx-extend/config/ninfer-metal.toml.example`](../../../omlx-extend/config/ninfer-metal.toml.example).
+Vollständig kommentierte Referenz: [`serve/config/ninfer-metal.toml.example`](../../../serve/config/ninfer-metal.toml.example).
 
 ---
 
-## 6. Low-Level-CLI, Daemon & C++-Bibliothek
+## 8. Low-Level-CLI, Daemon & C++-Bibliothek (`miv/`)
 
-Über `ninfer-metal-serve` und `oMLX-extend` hinaus bietet `miv/` vier Low-Level-Schnittstellen:
-
-1. **`m5rt_runner` (Token-ID-CLI)** — Führt Single-Stream-, Batch- (`--batch-mode on --max-concurrency 4`) oder spekulative DFlash2-Inferenz auf Basis ganzzahliger Token-IDs aus und gibt Metriken/Tokens als NDJSON aus:
+1. **`m5rt_runner`** — Direkter Token-ID-CLI-Runner (Single-Stream, `B=1..8`-Batch, `DFlash2`/`MTP`, NDJSON-Ausgabe):
    ```bash
-   ./build/miv-v001/miv/m5rt_runner \
+   ./build/release/miv/m5rt_runner \
      --artifact /path/to/model.miv \
      --config /path/to/config.json \
      --prompt 151644,8948,198,2610,525,264 \
-     --max-context 8192 \
-     --max-new-tokens 128
+     --max-context 8192 --max-new-tokens 128
    ```
-2. **`mseries_backendd` (AF_UNIX-NDJSON-RPC-v2-Daemon)** — Persistenter Token-ID-Engine-Server mit Unterstützung für `hello`, `load`, `submit`, `cancel`, `subscribe_events`, `trim_cache`, `set_scheduler_hint` und `shutdown`:
+2. **`mseries_backendd`** — AF_UNIX-NDJSON-RPC-v2-Sidecar-Daemon (`--describe`, `hello`, `load`, `submit`, `cancel`, `reload_lora`, `trim_cache`, `set_scheduler_hint`, `shutdown`):
    ```bash
-   ./build/miv-v001/miv/mseries_backendd --socket /tmp/ninfer-metal.sock --exit-on-disconnect
+   ./build/release/miv/mseries_backendd --socket /tmp/ninfer-metal.sock --exit-on-disconnect
    ```
-3. **`libomlx_m5_core_runtime.a` (statische C++20-Bibliothek)** — Bindet `omlx::m5::Engine` direkt über [`miv/include/omlx_m5/engine.h`](../../../miv/include/omlx_m5/engine.h) ein.
-4. **`omlx_m5_native` (optionales Python-Modul)** — Nanobind-Bindings bei Build mit `-DOMLX_M5_BUILD_PYTHON=ON`.
+3. **`libomlx_m5_core_runtime.a`** — Direkte Einbettung von `omlx::m5::Engine` über [`miv/include/omlx_m5/engine.h`](../../../miv/include/omlx_m5/engine.h).
+4. **`omlx_m5_native`** — Optionales Nanobind-Python-Modul (`-DOMLX_M5_BUILD_PYTHON=ON`).

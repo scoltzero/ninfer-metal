@@ -282,6 +282,24 @@ QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &artifact,
   const auto attention_state = checked_multiply(
       checked_multiply(kv_pages, kv_page_tokens, "KV capacity"),
       checked_multiply(kv_width, 4, "KV K/V BF16"), "attention state");
+  const bool has_mla = config.mla_attention_layers() > 0;
+  const auto mla_latent_width =
+      has_mla
+          ? static_cast<std::uint64_t>(config.kv_lora_rank +
+                                       config.qk_rope_head_dim)
+          : 0ULL;
+  const auto mla_state =
+      has_mla ? checked_multiply(max_context,
+                                 checked_multiply(mla_latent_width, 2ULL,
+                                                  "MLA latent BF16"),
+                                 "MLA latent cache")
+              : 0ULL;
+  const auto mla_q_width =
+      has_mla
+          ? checked_multiply(config.num_attention_heads,
+                             config.qk_nope_head_dim + config.qk_rope_head_dim,
+                             "MLA query width")
+          : 0ULL;
   const auto gdn_state =
       has_gdn ? (checked_multiply(gdn_value_width,
                                   config.linear_key_head_dim * 4ULL,
@@ -290,13 +308,19 @@ QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &artifact,
                      static_cast<std::uint64_t>(config.linear_conv_kernel_dim - 1),
                      gdn_conv_width * 2ULL, "GDN history"))
               : 0ULL;
+  const auto dense_inter =
+      (config.dense_intermediate_size > 0) ? config.dense_intermediate_size
+                                           : config.intermediate_size;
 
   for (std::uint32_t index = 0;
        index < static_cast<std::uint32_t>(config.num_hidden_layers); ++index) {
+    const bool is_moe_layer =
+        (config.num_experts > 0) &&
+        (static_cast<std::int32_t>(index) >= config.first_k_dense_replace);
     QwenLayerSchedule layer{
         .layer = index,
         .type = config.layer_types[index],
-        .moe = config.num_experts > 0,
+        .moe = is_moe_layer,
         .prefix = layer_prefix(artifact, index),
     };
     add_object_stage(layer, resolver, LayerStageKind::normalization,
@@ -319,6 +343,27 @@ QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &artifact,
                        query_out_width * 2, attention_state);
       add_linear(layer, resolver, "attention_o", attention + ".o_proj");
       ++catalog.stats_.full_attention_layers;
+    } else if (layer.type == LayerType::mla_attention) {
+      const auto attention = layer.prefix + ".self_attn";
+      if (config.q_lora_rank > 0 && resolver.has(attention + ".q_a_proj")) {
+        add_linear(layer, resolver, "mla_q_a", attention + ".q_a_proj");
+        add_object_stage(layer, resolver, LayerStageKind::normalization,
+                         "mla_q_a_norm", attention + ".q_a_layernorm.weight",
+                         1);
+        add_linear(layer, resolver, "mla_q_b", attention + ".q_b_proj");
+      } else {
+        add_linear(layer, resolver, "attention_q", attention + ".q_proj");
+      }
+      add_linear(layer, resolver, "mla_kv_a",
+                 attention + ".kv_a_proj_with_mqa");
+      add_object_stage(layer, resolver, LayerStageKind::attention_postprocess,
+                       "mla_kv_a_norm", attention + ".kv_a_layernorm.weight",
+                       1);
+      add_linear(layer, resolver, "mla_kv_b", attention + ".kv_b_proj");
+      add_kernel_stage(layer, LayerStageKind::attention, "mla_attention", 3,
+                       mla_q_width * 2ULL, mla_state);
+      add_linear(layer, resolver, "attention_o", attention + ".o_proj");
+      ++catalog.stats_.mla_attention_layers;
     } else {
       const auto gdn = layer.prefix + ".linear_attn";
       add_linear(layer, resolver, "gdn_qkv", gdn + ".in_proj_qkv");
@@ -345,7 +390,7 @@ QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &artifact,
       add_linear(layer, resolver, "mlp_gate", mlp + ".gate_proj");
       add_linear(layer, resolver, "mlp_up", mlp + ".up_proj");
       add_kernel_stage(layer, LayerStageKind::swiglu, "mlp_swiglu", 1,
-                       config.intermediate_size * 2ULL);
+                       static_cast<std::uint64_t>(dense_inter) * 2ULL);
       add_linear(layer, resolver, "mlp_down", mlp + ".down_proj");
       ++catalog.stats_.dense_mlp_layers;
     } else {
@@ -356,6 +401,11 @@ QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &artifact,
           static_cast<std::uint64_t>(config.num_experts_per_token);
       const auto mlp = layer.prefix + ".mlp";
       add_linear(layer, resolver, "moe_router", mlp + ".gate");
+      if (resolver.has(mlp + ".gate.e_score_correction_bias")) {
+        add_object_stage(layer, resolver, LayerStageKind::router,
+                         "moe_router_bias",
+                         mlp + ".gate.e_score_correction_bias", 0);
+      }
       add_kernel_stage(layer, LayerStageKind::router, "moe_top8", 1);
       const auto expert = resolver.has(mlp + ".switch_mlp.gate_proj")
                               ? (mlp + ".switch_mlp")

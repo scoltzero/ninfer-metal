@@ -318,7 +318,8 @@ inline void emit_gdn_recurrent_verify(
     U32 gpu_cores = 80U, Ref a8_qa = {}, Ref a8_sa = {}, Ref a8_ra = {},
     U32 a8_mp = 0U, bool a8_write_bf16 = false, float norm_eps = 1.0e-6f,
     Ref a4_codes = {}, Ref a4_scales = {}, U32 a4_mp = 0U,
-    bool a4_write_bf16 = false) {
+    bool a4_write_bf16 = false, bool a8_fwht64 = false,
+    bool a8_skip_ra = false) {
   if (!allow_chunk_nax || gdn_chunk_ws.buffer == nullptr ||
       !gdn_chunk_nax_enabled() || capacity < gdn_chunk_nax_min_tokens() ||
       key_dim != 128U || value_dim != 128U || key_heads == 0U ||
@@ -366,7 +367,7 @@ inline void emit_gdn_recurrent_verify(
       (!out_f16 && a4_codes.buffer != nullptr && a4_scales.buffer != nullptr);
   const bool use_w4a8_stage3 =
       (!out_f16 && !use_w4a4_stage3 && a8_qa.buffer != nullptr &&
-       a8_sa.buffer != nullptr && a8_ra.buffer != nullptr);
+       a8_sa.buffer != nullptr && (a8_ra.buffer != nullptr || a8_skip_ra));
   if (use_w4a4_stage3) {
     const U32 mp = a4_mp ? a4_mp : (((capacity + 63U) / 64U) * 64U);
     const U64 ng_heads = U64(mp) * U64(value_heads);
@@ -381,13 +382,16 @@ inline void emit_gdn_recurrent_verify(
   } else if (use_w4a8_stage3) {
     const U32 mp = a8_mp ? a8_mp : (((capacity + 63U) / 64U) * 64U);
     const U64 ng_heads = U64(mp) * U64(value_heads);
+    const U32 a8_flags = (a8_write_bf16 ? 1U : 0U) | (a8_fwht64 ? 2U : 0U) |
+                         (a8_skip_ra ? 4U : 0U);
+    const Ref eff_ra = (a8_ra.buffer != nullptr) ? a8_ra : a8_sa;
     auto &ng = e.emit(
         "w4a8_nax", "omlx_m5_gdn_chunk_norm_gate_inplace_a8_g64_c64",
         {.width = 128U, .height = (ng_heads + 3U) / 4U}, {.width = 128U},
-        {dst_out, z, norm_weight, a8_qa, a8_sa, a8_ra});
+        {dst_out, z, norm_weight, a8_qa, a8_sa, eff_ra});
     e.dynamic(ng, 6,
               words({key_heads, value_heads, 128U, 128U, conv_width, 4U,
-                     capacity, word(norm_eps), mp, a8_write_bf16 ? 1U : 0U}),
+                     capacity, word(norm_eps), mp, a8_flags}),
               tok_word);
   } else {
     const U64 ng_rows =

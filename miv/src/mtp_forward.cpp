@@ -7,6 +7,7 @@
 #include "moe_nax.h"
 #include "mxfp4_nax_cache.h"
 #include "silicon_tuning.h"
+#include "spinquant_r1_cache.h"
 #include "omlx_m5/kv_page_pool.h"
 
 #include <algorithm>
@@ -142,8 +143,9 @@ public:
     std::vector<PendingSbItem> sb_items;
     for (const auto &w : candidates) {
       const U32 bits = affine_nax_bits(w.format);
+      const U32 min_k = is_mivfp4_bits(bits) ? 64U : 512U;
       if (bits == 0U || w.parent_shape.size() != 2U || w.row_count == 0U ||
-          w.in_features < 512U || (w.in_features % 64U) != 0U) {
+          w.in_features < min_k || (w.in_features % 64U) != 0U) {
         continue;
       }
       const U32 bn = affine_nax_bn(U32(w.row_count));
@@ -176,7 +178,8 @@ public:
         if (!(tw && tw->sb_tiled.buffer)) {
           const U32 groups = U32(w.in_features) / 64U;
           const U64 sb_bytes = mul(mul(padded_n, groups), 4U);
-          const Ref src_sb = plane(w, "nax_sb");
+          const Ref src_sb =
+              plane(w, is_mivfp4_bits(bits) ? "nax_ms" : "nax_sb");
           if (src_sb.buffer && src_sb.bytes >= sb_bytes) {
             sb_items.push_back(
                 {w.object_id, src_sb, padded_n, groups, bn,
@@ -1116,7 +1119,8 @@ public:
 
   struct SaveTrunkProfile {
     Profile profile;
-    U64 save_params_offset = 0; // word 1 = src_row
+    U64 save_params_offset = 0; // word src_row_word = src_row
+    U32 src_row_word = 1U;
   };
 
   struct PrimingProfile {
@@ -1126,6 +1130,8 @@ public:
     bool uses_delegated_trunk = false;
     U64 embed_offset = 0;       // word 5 = tokens
     U64 stem_offset = 0;        // word 1 = rows
+    bool has_trunk_slice = false;
+    U64 trunk_slice_offset = 0; // word 0 = rows, word 2 = trunk_row_base
     bool has_fc_dual = false;
     U64 fc_dual_offset = 0;     // word 2 = rows
     StepPatchOffsets attn_patches{};
@@ -1156,7 +1162,8 @@ public:
        std::string_view kv_dtype, const QwenLayerCatalog *tgt_catalog,
        const MaterializedModel *tgt_weights,
        const MetalBuffer *shared_pf_trunk, const Impl *shared_kv_primary,
-       U32 shared_kv_pages)
+       U32 shared_kv_pages,
+       std::optional<std::filesystem::path> tgt_rot_basis_path = std::nullopt)
       : context(ctx), mtp_weights(mtp_w), config(std::move(cfg)),
         max_context(max_ctx), embedding(emb), head(hd_w),
         target_final_norm(tgt_final_norm),
@@ -1314,6 +1321,33 @@ public:
     const_cast<MetalBuffer *>(get("zero").buffer)
         ->write(std::vector<std::byte>(256));
 
+    if (tgt_rot_basis_path.has_value() &&
+        std::filesystem::is_regular_file(*tgt_rot_basis_path)) {
+      spinquant_r1_cache = SpinQuantR1Cache::acquire(
+          *tgt_rot_basis_path, context, libraries, get("zero"), h);
+      if (spinquant_r1_cache) {
+        if (spinquant_r1_cache->has_norm_final) {
+          norm_offsets = repair_legacy_head_norms(
+              mtp_weights, mtp_prefix, config, target_norm_offset,
+              &spinquant_r1_cache->norm_final_w, anc_in, anc_post, anc_q,
+              anc_k);
+        }
+        const U32 sq_max_rows = std::max<U32>(priming_cap, 40U);
+        const U64 sq_rows_bytes = mul(mul(sq_max_rows, h), 2U);
+        const U64 sq_head_bytes = mul(mul(8U, h), 2U);
+        auto add_sq_buf = [&](std::string nm, U64 bytes) {
+          auto b = std::make_unique<MetalBuffer>(
+              context.make_private_buffer(std::max<U64>(16ULL, bytes)));
+          refs.emplace(std::move(nm), Ref{b.get(), 0, bytes});
+          buffers.push_back(std::move(b));
+        };
+        add_sq_buf("spinquant_emb_rot", sq_rows_bytes);
+        add_sq_buf("spinquant_trunk_rot", sq_rows_bytes);
+        add_sq_buf("spinquant_trunk_unrot", sq_rows_bytes);
+        add_sq_buf("spinquant_head_rot", sq_head_bytes);
+      }
+    }
+
     if (shared_kv) {
       mtp_kv_pool = std::make_shared<KvPagePool>(
           context, max_context, 64U, shared_kv->allocator, kv_format);
@@ -1438,7 +1472,8 @@ public:
 
     if (affine_nax_runtime_eligible(context, libraries) &&
         (linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
-         any_pretiled_oq || kl32_enabled)) {
+         any_pretiled_oq || kl32_enabled ||
+         (spinquant_r1_cache && spinquant_r1_cache->nax_active()))) {
       if (linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
           is_oq_nax_pretiled_layout(head.layout) || kl32_enabled) {
         head_affine_cache = AffineNaxCache::acquire(
@@ -1456,8 +1491,9 @@ public:
             c.build(context, libraries, get("zero"));
           });
       if ((head_affine_cache && head_affine_cache->active()) ||
-          (mtp_affine_cache && mtp_affine_cache->active())) {
-        const U32 max_mp = affine_nax_mp(priming_cap);
+          (mtp_affine_cache && mtp_affine_cache->active()) ||
+          (spinquant_r1_cache && spinquant_r1_cache->nax_active())) {
+        const U32 max_mp = affine_nax_mp(std::max<U32>(priming_cap, 40U));
         const U32 max_k = std::max({2U * h, f, q, shared_f});
         const U64 xs_bytes = mul(mul(max_mp, std::max(1U, max_k / 64U)), 4U);
         auto xs_buf = std::make_unique<MetalBuffer>(
@@ -1650,8 +1686,8 @@ public:
   }
 
   static U32 pretiled_k_flags(U32 k, bool lane_v2, bool fwht64) noexcept {
-    return (k & 0x3FFFFFFFU) | (lane_v2 ? 0x40000000U : 0U) |
-           (fwht64 ? 0x80000000U : 0U);
+    return (k & 0x1FFFFFFFU) | (mivfp4_direct_ms_enabled() ? 0x20000000U : 0U) |
+           (lane_v2 ? 0x40000000U : 0U) | (fwht64 ? 0x80000000U : 0U);
   }
 
   bool resolve_pretiled_affine_t1(const MaterializedWeightView &w, U32 t,
@@ -1660,19 +1696,23 @@ public:
                                   Ref *out_sb = nullptr,
                                   bool *out_lane_v2 = nullptr) const {
     const U32 bits = affine_nax_bits(w.format);
-    if (!(kl32_enabled && t == 1U && bits != 0U && h >= 512U &&
+    const U32 min_k = is_mivfp4_bits(bits) ? 64U : 512U;
+    if (!(kl32_enabled && t == 1U && bits != 0U && h >= min_k &&
           w.parent_shape.size() == 2U && w.row_count > 0U &&
-          w.in_features >= 512U && (w.in_features % 64U) == 0U)) {
+          w.in_features >= min_k && (w.in_features % 64U) == 0U)) {
       return false;
     }
     const Ref *q5_h1 = (bits == 5U) ? find_q5_high1(w) : nullptr;
     if (bits == 5U && q5_h1 == nullptr) {
       return false;
     }
+    const bool direct_ms = is_mivfp4_bits(bits) && mivfp4_direct_ms_enabled();
     if (const auto *tw = find_affine_nax(w)) {
       const U32 exp_bn = affine_nax_bn(U32(w.row_count));
       if (tw->n == w.row_count && tw->k == w.in_features && tw->bn == exp_bn &&
-          tw->bits == bits && tw->sb_tiled.buffer) {
+          tw->bits == bits &&
+          (direct_ms ? (tw->sb.buffer != nullptr)
+                     : (tw->sb_tiled.buffer != nullptr))) {
         if (out_codes)
           *out_codes = tw->codes;
         if (out_high)
@@ -1681,23 +1721,32 @@ public:
                           : (affine_nax_has_high_plane(bits) ? tw->high2
                                                              : get("zero"));
         if (out_sb)
-          *out_sb = tw->sb_tiled;
+          *out_sb = direct_ms ? tw->sb : tw->sb_tiled;
         if (out_lane_v2)
           *out_lane_v2 = true;
         return true;
       }
     }
     if (is_oq_nax_pretiled_layout(w.layout)) {
-      const Ref *sb_tl = find_sb_tiled_fallback(w);
-      if (!sb_tl || !sb_tl->buffer) {
-        return false;
+      Ref sb_use{};
+      if (direct_ms) {
+        sb_use = plane(w, "nax_ms");
+        if (!sb_use.buffer) {
+          return false;
+        }
+      } else {
+        const Ref *sb_tl = find_sb_tiled_fallback(w);
+        if (!sb_tl || !sb_tl->buffer) {
+          return false;
+        }
+        sb_use = *sb_tl;
       }
       if (out_codes)
         *out_codes = plane(w, "nax_codes");
       if (out_high)
         *out_high = (bits == 5U) ? *q5_h1 : affine_high_plane(w, bits);
       if (out_sb)
-        *out_sb = *sb_tl;
+        *out_sb = sb_use;
       if (out_lane_v2)
         *out_lane_v2 = is_oq_nax_lane_v2_layout(w.layout);
       return true;
@@ -1730,7 +1779,7 @@ public:
   std::vector<std::byte> fused_norm_params(U32 n0, U32 n1, U32 n2, U32 n3,
                                            U32 k_in, U32 bits_packed,
                                            U32 sq_slot, float w_off) const {
-    const U32 k_eff = k_in & 0x3FFFFFFFU;
+    const U32 k_eff = k_in & 0x1FFFFFFFU;
     return words({n0, n1, n2, n3, k_in, bits_packed, sq_slot,
                   word(1.0F / float(k_eff)), word(float(config.rms_norm_eps)),
                   word(w_off)});
@@ -1765,15 +1814,19 @@ public:
     if (resolve_pretiled_mxfp4_t1(w, 1U, &mx_c, &mx_s)) {
       const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
       const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
-      const char *fn = (n >= 2048U)
-                           ? "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_add_sq_t1"
-                           : "omlx_m5_pretiled_qmv_mxfp4_bn16_r2_add_sq_t1";
+      const bool fwht = w.has_fwht64();
+      const char *fn =
+          fwht ? ((n >= 2048U)
+                      ? "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_fwht_add_sq_t1"
+                      : "omlx_m5_pretiled_qmv_mxfp4_bn16_r2_fwht_add_sq_t1")
+               : ((n >= 2048U) ? "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_add_sq_t1"
+                               : "omlx_m5_pretiled_qmv_mxfp4_bn16_r2_add_sq_t1");
       auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U},
                        {.width = 64U},
                        {x, mx_c, mx_s, hidden_io, get("rms_sq")});
       e.dynamic(d, 5,
                 fused_norm_params(n, 0U, 0U, 0U,
-                                  pretiled_k_flags(k, false, w.has_fwht64()),
+                                  pretiled_k_flags(k, false, fwht),
                                   0U, sq_slot, 0.0F));
       e.record_weight(w, n, k, "pretiled_qmv_t1",
                       "pretiled_mxfp4_qmv_add_sq_t1_v4", {}, "legacy_route_v1",
@@ -1784,10 +1837,25 @@ public:
     bool lane_v2 = false;
     if (resolve_pretiled_affine_t1(w, 1U, &aff_c, &aff_h, &aff_sb, &lane_v2)) {
       const U32 bits = affine_nax_bits(w.format);
+      const bool fwht = w.has_fwht64();
       const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
       const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
       const char *fn = "omlx_m5_pretiled_qmv_affine_add_sq_t1";
-      if (n >= 2048U) {
+      if (bits == 40U) {
+        if (!fwht)
+          fn = (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_add_sq_t1"
+                            : "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_add_sq_t1";
+        else if (n >= 2048U)
+          fn = "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_fwht_add_sq_t1";
+      } else if (bits == 41U) {
+        if (!fwht)
+          fn = (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_add_sq_t1"
+                            : "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_add_sq_t1";
+        else if (n >= 2048U)
+          fn = "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_fwht_add_sq_t1";
+      } else if (fwht && bits == 8U && n >= 2048U) {
+        fn = "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_fwht_add_sq_t1";
+      } else if (!fwht && n >= 2048U) {
         if (bits == 4U)
           fn = "omlx_m5_pretiled_qmv_affine_q4_bn16_r4_add_sq_t1";
         else if (bits == 5U)
@@ -1819,7 +1887,7 @@ public:
       return false;
     }
     Ref mx_c{}, mx_s{};
-    if (resolve_pretiled_mxfp4_t1(w, 1U, &mx_c, &mx_s)) {
+    if (!w.has_fwht64() && resolve_pretiled_mxfp4_t1(w, 1U, &mx_c, &mx_s)) {
       const Ref nw_ref = direct(norm_w, k);
       const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
       const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
@@ -1832,7 +1900,7 @@ public:
                        {hidden_in, nw_ref, get("rms_sq"), mx_c, mx_s, y});
       e.dynamic(d, 6,
                 fused_norm_params(n, 0U, 0U, 0U,
-                                  pretiled_k_flags(k, false, w.has_fwht64()),
+                                  pretiled_k_flags(k, false, false),
                                   0U, sq_slot, w_off));
       e.record_weight(w, n, k, "pretiled_qmv_t1",
                       "pretiled_mxfp4_qmv_norm_t1_v4", {}, "legacy_route_v1",
@@ -1844,10 +1912,29 @@ public:
     if (resolve_pretiled_affine_t1(w, 1U, &aff_c, &aff_h, &aff_sb, &lane_v2)) {
       const Ref nw_ref = direct(norm_w, k);
       const U32 bits = affine_nax_bits(w.format);
+      const bool fwht = w.has_fwht64();
       const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
       const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
       const char *fn = "omlx_m5_pretiled_qmv_affine_norm_t1";
-      if (n >= 65536U) {
+      if (bits == 40U) {
+        if (!fwht)
+          fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_norm_t1"
+               : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_norm_t1"
+                              : "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_norm_t1";
+        else if (n >= 65536U)
+          fn = "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_fwht_norm_t1";
+        else if (n >= 2048U)
+          fn = "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_fwht_norm_t1";
+      } else if (bits == 41U) {
+        if (!fwht)
+          fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r4_norm_t1"
+               : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_norm_t1"
+                              : "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_norm_t1";
+        else if (n >= 65536U)
+          fn = "omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r4_fwht_norm_t1";
+        else if (n >= 2048U)
+          fn = "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_fwht_norm_t1";
+      } else if (!fwht && n >= 65536U) {
         if (bits == 4U)
           fn = "omlx_m5_pretiled_qmv_affine_q4_bn32_r4_norm_t1";
         else if (bits == 5U)
@@ -1856,7 +1943,7 @@ public:
           fn = "omlx_m5_pretiled_qmv_affine_q6_bn32_r4_norm_t1";
         else if (bits == 8U)
           fn = "omlx_m5_pretiled_qmv_affine_q8_bn32_r4_norm_t1";
-      } else if (n >= 2048U) {
+      } else if (!fwht && n >= 2048U) {
         if (bits == 4U)
           fn = "omlx_m5_pretiled_qmv_affine_q4_bn16_r4_norm_t1";
         else if (bits == 5U)
@@ -1893,7 +1980,8 @@ public:
       return false;
     }
     Ref gc{}, gs{}, uc{}, us{};
-    if (resolve_pretiled_mxfp4_t1(gate_w, 1U, &gc, &gs) &&
+    if (!gate_w.has_fwht64() && !up_w.has_fwht64() &&
+        resolve_pretiled_mxfp4_t1(gate_w, 1U, &gc, &gs) &&
         resolve_pretiled_mxfp4_t1(up_w, 1U, &uc, &us)) {
       const Ref nw_ref = direct(norm_w, k);
       const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
@@ -1921,11 +2009,20 @@ public:
       const Ref nw_ref = direct(norm_w, k);
       const U32 g_bits = affine_nax_bits(gate_w.format);
       const U32 u_bits = affine_nax_bits(up_w.format);
-      const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
+      const bool fwht = gate_w.has_fwht64();
+      const bool miv_same = (g_bits == u_bits) && (g_bits == 40U || g_bits == 41U);
+      const U32 rows_per_tg = miv_same ? 4U : ((n >= 2048U) ? 8U : 4U);
       const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
       const U32 packed_bits = g_bits | (u_bits << 8U);
       const char *fn = "omlx_m5_pretiled_qmv_affine_swiglu_norm_t1";
-      if (g_bits == u_bits && n >= 2048U) {
+      if (miv_same) {
+        if (g_bits == 40U)
+          fn = fwht ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_swiglu_r2_fwht_norm_t1"
+                    : "omlx_m5_pretiled_qmv_mivfp4_e2m1_swiglu_r2_norm_t1";
+        else
+          fn = fwht ? "omlx_m5_pretiled_qmv_mivfp4_gauss_swiglu_r2_fwht_norm_t1"
+                    : "omlx_m5_pretiled_qmv_mivfp4_gauss_swiglu_r2_norm_t1";
+      } else if (!fwht && g_bits == u_bits && n >= 2048U) {
         if (g_bits == 4U)
           fn = "omlx_m5_pretiled_qmv_affine_swiglu_q4_r4_norm_t1";
         else if (g_bits == 5U)
@@ -1966,7 +2063,8 @@ public:
     const U32 t = explicit_t.value_or(e.profile.capacity);
     if (explicit_t.has_value() && *explicit_t == 1U) {
       Ref gc{}, gs{}, uc{}, us{};
-      if (resolve_pretiled_mxfp4_t1(gate_w, 1U, &gc, &gs) &&
+      if (!gate_w.has_fwht64() && !up_w.has_fwht64() &&
+          resolve_pretiled_mxfp4_t1(gate_w, 1U, &gc, &gs) &&
           resolve_pretiled_mxfp4_t1(up_w, 1U, &uc, &us)) {
         const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
         const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
@@ -1992,11 +2090,22 @@ public:
           g_v2 == u_v2 && gate_w.has_fwht64() == up_w.has_fwht64()) {
         const U32 g_bits = affine_nax_bits(gate_w.format);
         const U32 u_bits = affine_nax_bits(up_w.format);
-        const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
+        const bool fwht = gate_w.has_fwht64();
+        const bool miv_same =
+            (g_bits == u_bits) && (g_bits == 40U || g_bits == 41U) && n < 65536U;
+        const U32 rows_per_tg = miv_same ? 4U : ((n >= 2048U) ? 8U : 4U);
         const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
         const U32 packed_bits = g_bits | (u_bits << 8U);
         const char *fn = "omlx_m5_pretiled_qmv_affine_swiglu_t1";
-        if (g_bits == u_bits && n < 65536U) {
+        if (miv_same) {
+          if (g_bits == 40U) {
+            fn = fwht ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_swiglu_r2_fwht_t1"
+                      : "omlx_m5_pretiled_qmv_mivfp4_e2m1_swiglu_r2_t1";
+          } else {
+            fn = fwht ? "omlx_m5_pretiled_qmv_mivfp4_gauss_swiglu_r2_fwht_t1"
+                      : "omlx_m5_pretiled_qmv_mivfp4_gauss_swiglu_r2_t1";
+          }
+        } else if (!fwht && g_bits == u_bits && n < 65536U) {
           if (g_bits == 4U) {
             fn = (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_swiglu_q4_r4_t1"
                               : "omlx_m5_pretiled_qmv_affine_swiglu_q4_r2_t1";
@@ -2027,13 +2136,20 @@ public:
       }
     }
     if (gate_w.format != up_w.format ||
+        gate_w.has_fwht64() != up_w.has_fwht64() ||
         (explicit_t.has_value() && t > e.profile.capacity)) {
       return false;
     }
     if (gate_w.format == "direct_bf16_v1" && bf16_nax_enabled &&
         bf16_nax_weight_eligible(gate_w, n, k) &&
         bf16_nax_weight_eligible(up_w, n, k)) {
-      linear_bf16_nax_swiglu(e, gate_w, up_w, x, y, n, k, gpu_cores, explicit_t);
+      Ref x_in = x;
+      if (gate_w.has_fwht64()) {
+        detail::forward::emit_fwht64_bf16(e, x, fwht_scratch, k, explicit_t);
+        x_in = fwht_scratch;
+      }
+      linear_bf16_nax_swiglu(e, gate_w, up_w, x_in, y, n, k, gpu_cores,
+                             explicit_t);
       return true;
     }
     if (use_mxfp4_nax(gate_w) && use_mxfp4_nax(up_w)) {
@@ -2042,8 +2158,13 @@ public:
       if (gw && uw && gw->bn == 16U && uw->bn == 16U && gw->n == n &&
           gw->k == k && uw->n == n && uw->k == k &&
           gw->split_k == uw->split_k) {
-        linear_mxfp4_nax_swiglu(e, *gw, *uw, x, f16_scratch, f16_row_scale, y,
-                                gpu_cores, explicit_t);
+        Ref x_in = x;
+        if (gate_w.has_fwht64()) {
+          detail::forward::emit_fwht64_bf16(e, x, fwht_scratch, k, explicit_t);
+          x_in = fwht_scratch;
+        }
+        linear_mxfp4_nax_swiglu(e, *gw, *uw, x_in, f16_scratch, f16_row_scale,
+                                y, gpu_cores, explicit_t);
         const std::string grp =
             mxfp4_nax_group(e, *gw, explicit_t, gpu_cores, true);
         e.record_weight(gate_w, n, k, "mxfp4_nax_m5_v1", "mxfp4_nax_m5_v1", {},
@@ -2059,7 +2180,12 @@ public:
       if (gw && uw && gw->bits == uw->bits && gw->bn == 16U && uw->bn == 16U &&
           gw->n == n && gw->k == k && uw->n == n && uw->k == k &&
           gw->split_k == uw->split_k) {
-        linear_affine_nax_swiglu(e, *gw, *uw, x, affine_nax_xs, y, gpu_cores,
+        Ref x_in = x;
+        if (gate_w.has_fwht64()) {
+          detail::forward::emit_fwht64_bf16(e, x, fwht_scratch, k, explicit_t);
+          x_in = fwht_scratch;
+        }
+        linear_affine_nax_swiglu(e, *gw, *uw, x_in, affine_nax_xs, y, gpu_cores,
                                  explicit_t);
         const std::string grp =
             affine_nax_group(e, *gw, explicit_t, gpu_cores, uw->group_size);
@@ -2110,11 +2236,15 @@ public:
     if (resolve_pretiled_affine_t1(q_proj, 1U, &d0, &h0, &s0, &lv0) &&
         resolve_pretiled_affine_t1(k_proj, 1U, &d1, &h1, &s1, &lv1) &&
         resolve_pretiled_affine_t1(v_proj, 1U, &d2, &h2, &s2, &lv2) &&
-        lv0 == lv1 && lv1 == lv2) {
+        lv0 == lv1 && lv1 == lv2 &&
+        q_proj.has_fwht64() == k_proj.has_fwht64() &&
+        k_proj.has_fwht64() == v_proj.has_fwht64()) {
       const U32 b0 = affine_nax_bits(q_proj.format);
       const U32 b1 = affine_nax_bits(k_proj.format);
       const U32 b2 = affine_nax_bits(v_proj.format);
       const U32 packed_bits = b0 | (b1 << 8U) | (b2 << 16U);
+      const bool fwht = q_proj.has_fwht64();
+      const bool miv_same = (b0 == b1 && b1 == b2 && (b0 == 40U || b0 == 41U));
       const bool use_r4 = ((2U * q + 2U * kv) >= 2048U);
       const U32 rows_per_tg = use_r4 ? 8U : 4U;
       const U32 tgs = ((2U * q + rows_per_tg - 1U) / rows_per_tg) +
@@ -2122,12 +2252,23 @@ public:
       const bool all_q456 = (b0 >= 4U && b0 <= 6U) && (b1 >= 4U && b1 <= 6U) &&
                             (b2 >= 4U && b2 <= 6U);
       const char *fn = "omlx_m5_pretiled_qmv_affine_concat3_t1";
-      if (use_r4 && b0 == b1 && b1 == b2 &&
-          (b0 == 4U || b0 == 5U || b0 == 6U)) {
+      if (miv_same && !fwht) {
+        fn = use_r4 ? ((b0 == 40U)
+                           ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat3_r4_t1"
+                           : "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_r4_t1")
+                    : ((b0 == 40U)
+                           ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat3_r2_t1"
+                           : "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_r2_t1");
+      } else if (miv_same && fwht && use_r4) {
+        fn = (b0 == 40U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat3_r4_fwht_t1"
+                         : "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_r4_fwht_t1";
+      } else if (!fwht && use_r4 && b0 == b1 && b1 == b2 &&
+                 (b0 == 4U || b0 == 5U || b0 == 6U || b0 == 8U)) {
         fn = (b0 == 5U)   ? "omlx_m5_pretiled_qmv_affine_concat3_q5_r4_t1"
              : (b0 == 4U) ? "omlx_m5_pretiled_qmv_affine_concat3_q4_r4_t1"
+             : (b0 == 8U) ? "omlx_m5_pretiled_qmv_affine_concat3_q8_r4_t1"
                           : "omlx_m5_pretiled_qmv_affine_concat3_q6_r4_t1";
-      } else if (all_q456) {
+      } else if (!fwht && all_q456) {
         fn = use_r4 ? "omlx_m5_pretiled_qmv_affine_concat3_q456_r4_t1"
                     : "omlx_m5_pretiled_qmv_affine_concat3_q456_r2_t1";
       }
@@ -2136,7 +2277,8 @@ public:
                        {get("norm"), d0, h0, s0, d1, h1, s1, d2, h2, s2,
                         get("query"), get("key"), get("value")});
       e.dynamic(d, 13,
-                words({2U * q, kv, kv, pretiled_k_flags(h, lv0, false),
+                words({2U * q, kv, kv,
+                       pretiled_k_flags(h, lv0, q_proj.has_fwht64()),
                        packed_bits}));
       for (std::size_t i = 0; i < 3; ++i) {
         e.record_weight(parts[i], part_ns[i], h, "pretiled_qmv_t1",
@@ -2149,6 +2291,10 @@ public:
   }
 
   bool try_concat_qkv_nax(Encoder &e, std::optional<U32> explicit_t) {
+    if (q_proj.has_fwht64() != k_proj.has_fwht64() ||
+        k_proj.has_fwht64() != v_proj.has_fwht64()) {
+      return false;
+    }
     const U32 total_n = 2U * q + 2U * kv;
     const std::array<MaterializedWeightView, 3> parts{q_proj, k_proj, v_proj};
     const std::array<U32, 3> part_ns{2U * q, kv, kv};
@@ -2156,7 +2302,8 @@ public:
       if (const auto *tw = mtp_mxfp4_cache->find(kMtpConcatQkvId);
           tw && tw->n == total_n && tw->k == h) {
         linear_mxfp4_nax(e, *tw, get("norm"), get("qkv_concat"), f16_scratch,
-                         f16_row_scale, explicit_t, gpu_cores);
+                         f16_row_scale, explicit_t, gpu_cores, 0u, 0u, 0u,
+                         q_proj.has_fwht64());
         const std::string grp = mxfp4_nax_group(e, *tw, explicit_t, gpu_cores);
         for (std::size_t i = 0; i < 3; ++i) {
           e.record_weight(parts[i], part_ns[i], h, "mxfp4_nax_m5_v1",
@@ -2169,8 +2316,14 @@ public:
     if (use_affine_nax(q_proj) && mtp_affine_cache) {
       if (const auto *tw = mtp_affine_cache->find(kMtpConcatQkvId);
           tw && tw->n == total_n && tw->k == h) {
-        linear_affine_nax(e, *tw, get("norm"), affine_nax_xs, get("qkv_concat"),
-                          explicit_t, gpu_cores);
+        if (q_proj.has_fwht64()) {
+          linear_affine_nax_fwht64(e, *tw, get("norm"), fwht_scratch,
+                                   affine_nax_xs, get("qkv_concat"), explicit_t,
+                                   gpu_cores);
+        } else {
+          linear_affine_nax(e, *tw, get("norm"), affine_nax_xs,
+                            get("qkv_concat"), explicit_t, gpu_cores);
+        }
         const std::string grp = affine_nax_group(e, *tw, explicit_t, gpu_cores);
         for (std::size_t i = 0; i < 3; ++i) {
           e.record_weight(parts[i], part_ns[i], h, "affine_nax_m5_v1",
@@ -2201,17 +2354,21 @@ public:
     if (explicit_t.has_value() && *explicit_t == 1U && w.row_count == n &&
         w.in_features == k) {
       Ref mx_c{}, mx_s{};
-      if (resolve_pretiled_mxfp4_t1(w, 1U, &mx_c, &mx_s)) {
+      if (resolve_pretiled_mxfp4_t1(w, 1U, &mx_c, &mx_s) &&
+          (!w.has_fwht64() || n < 65536U)) {
         const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
         const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
+        const bool fwht = w.has_fwht64();
         const char *fn =
-            (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mxfp4_bn32_r4_t1"
-            : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_t1"
-                           : "omlx_m5_pretiled_qmv_mxfp4_bn16_r2_t1";
+            fwht ? ((n >= 2048U) ? "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_fwht_t1"
+                                 : "omlx_m5_pretiled_qmv_mxfp4_bn16_r2_fwht_t1")
+                 : ((n >= 65536U)  ? "omlx_m5_pretiled_qmv_mxfp4_bn32_r4_t1"
+                    : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_t1"
+                                   : "omlx_m5_pretiled_qmv_mxfp4_bn16_r2_t1");
         auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U},
                          {.width = 64U}, {x, mx_c, mx_s, y});
         e.dynamic(d, 4,
-                  words({n, pretiled_k_flags(k, false, w.has_fwht64()),
+                  words({n, pretiled_k_flags(k, false, fwht),
                          U32(w.padded_k), 1U}));
         e.record_weight(w, n, k, "pretiled_qmv_t1", "pretiled_mxfp4_qmv_t1_v3",
                         {}, "legacy_route_v1", {}, false, explicit_t);
@@ -2221,25 +2378,46 @@ public:
       bool lane_v2 = false;
       if (resolve_pretiled_affine_t1(w, 1U, &aff_c, &aff_h, &aff_sb, &lane_v2)) {
         const U32 bits = affine_nax_bits(w.format);
+        const bool fwht = w.has_fwht64();
         const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
         const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
         const char *fn = "omlx_m5_pretiled_qmv_affine_t1";
-        if (bits == 4U) {
+        if (!fwht && bits == 4U) {
           fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q4_bn32_r4_t1"
                : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q4_bn16_r4_t1"
                               : "omlx_m5_pretiled_qmv_affine_q4_bn16_r2_t1";
-        } else if (bits == 5U) {
+        } else if (!fwht && bits == 5U) {
           fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q5_bn32_r4_t1"
                : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q5_bn16_r4_t1"
                               : "omlx_m5_pretiled_qmv_affine_q5_bn16_r2_t1";
-        } else if (bits == 6U) {
+        } else if (!fwht && bits == 6U) {
           fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q6_bn32_r4_t1"
                : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q6_bn16_r4_t1"
                               : "omlx_m5_pretiled_qmv_affine_q6_bn16_r2_t1";
-        } else if (bits == 8U) {
+        } else if (!fwht && bits == 8U) {
           fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q8_bn32_r4_t1"
                : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_t1"
                               : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1";
+        } else if (bits == 40U) {
+          if (fwht) {
+            fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_fwht_t1"
+                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_fwht_t1"
+                                : "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_fwht_t1";
+          } else {
+            fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_t1"
+                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_t1"
+                                : "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_t1";
+          }
+        } else if (bits == 41U) {
+          if (fwht) {
+            fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r4_fwht_t1"
+                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_fwht_t1"
+                                : "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_fwht_t1";
+          } else {
+            fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r4_t1"
+                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_t1"
+                                : "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_t1";
+          }
         }
         auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U},
                          {.width = 64U}, {x, aff_c, aff_h, aff_sb, y});
@@ -2610,10 +2788,21 @@ public:
 
     emit_linear(e, moe_router, get("norm"), get("router"), 256U, h, explicit_t);
 
+    if (moe_gate.has_fwht64() != moe_up.has_fwht64()) {
+      throw std::invalid_argument(
+          "MTP MoE gate_proj and up_proj must share identical fwht64 state");
+    }
+    Ref moe_in = get("norm");
+    if (moe_gate.has_fwht64()) {
+      detail::forward::emit_fwht64_bf16(e, get("norm"), fwht_scratch, h,
+                                        explicit_t);
+      moe_in = fwht_scratch;
+    }
+
     bool handled = false;
     bool wrote_expert_output = false;
     if (moe_nax_ws.active &&
-        emit_moe_nax_ffn(e, moe_nax_ws, moe_gate, moe_up, moe_down, get("norm"),
+        emit_moe_nax_ffn(e, moe_nax_ws, moe_gate, moe_up, moe_down, moe_in,
                          get("route_ids"), get("route_scores"),
                          get("expert_output"), get("routed"), rows, h, f, 8U,
                          256U, gpu_cores, explicit_t, get("router"),
@@ -2636,7 +2825,7 @@ public:
       auto &d1 = e.emit("moe", "omlx_m5_mxfp4_moe_w4a16_swiglu_grouped",
                         {.width = U64(rows) * 8U * ((f + 3U) / 4U) * 128U},
                         {.width = 128U},
-                        {get("norm"), get("route_ids"), plane(moe_gate, "data"),
+                        {moe_in, get("route_ids"), plane(moe_gate, "data"),
                          plane(moe_gate, "scale"), plane(moe_up, "data"),
                          plane(moe_up, "scale"), get("product")});
       e.dynamic(d1, 7, up_params, tok_w5);
@@ -2650,6 +2839,45 @@ public:
                         {get("product"), get("route_ids"), get("route_scores"),
                          plane(moe_down, "data"), plane(moe_down, "scale"),
                          get("routed")});
+      e.dynamic(d2, 6, down_params, tok_w5);
+      handled = true;
+    }
+    if (!handled && is_moe_mivfp4_format(moe_gate.format) &&
+        is_moe_mivfp4_format(moe_down.format) &&
+        moe_gate.format == moe_up.format &&
+        is_moe_mivfp4_untiled_layout(moe_gate.layout) &&
+        is_moe_mivfp4_untiled_layout(moe_up.layout) &&
+        is_moe_mivfp4_untiled_layout(moe_down.layout)) {
+      const char *up_tag = (moe_gate.format == "mivfp4_e2m1_g64_s16_v1")
+                               ? "e2m1"
+                               : "gauss";
+      const char *down_tag = (moe_down.format == "mivfp4_e2m1_g64_s16_v1")
+                                 ? "e2m1"
+                                 : "gauss";
+      const auto up_params =
+          words({256U, 8U, f, h, U32(moe_gate.padded_k), rows, 0U, 0U});
+      const auto down_params =
+          words({256U, 8U, h, f, U32(moe_down.padded_k), rows, 1U, 1U});
+      auto &d1 = e.emit(
+          "moe",
+          std::string("omlx_m5_mivfp4_") + up_tag +
+              "_moe_w4a16_swiglu_grouped",
+          {.width = U64(rows) * 8U * ((f + 3U) / 4U) * 128U}, {.width = 128U},
+          {moe_in, get("route_ids"), moe_mivfp4_codes_plane(moe_gate),
+           moe_mivfp4_ms_plane(moe_gate), moe_mivfp4_codes_plane(moe_up),
+           moe_mivfp4_ms_plane(moe_up), get("product")});
+      e.dynamic(d1, 7, up_params, tok_w5);
+      if (moe_down.has_fwht64()) {
+        detail::forward::emit_fwht64_bf16(e, get("product"), get("product"), f,
+                                          explicit_t, 8U);
+      }
+      auto &d2 = e.emit(
+          "moe",
+          std::string("omlx_m5_mivfp4_") + down_tag + "_moe_w4a16_down_reduce",
+          {.width = U64(rows) * ((h + 7U) / 8U) * 256U}, {.width = 256U},
+          {get("product"), get("route_ids"), get("route_scores"),
+           moe_mivfp4_codes_plane(moe_down), moe_mivfp4_ms_plane(moe_down),
+           get("routed")});
       e.dynamic(d2, 6, down_params, tok_w5);
       handled = true;
     }
@@ -2678,14 +2906,14 @@ public:
         auto &s1 =
             e.emit("moe", "omlx_m5_moe_group_sum_g" + std::to_string(u_group),
                    {.width = U64(rows) * (h / u_group) * 32U}, {.width = 32U},
-                   {get("norm"), get("sums")});
+                   {moe_in, get("sums")});
         e.dynamic(s1, 2, up_params, tok_w5);
         auto &d1 = e.emit(
             "moe",
             "omlx_m5_oq_q" + std::to_string(u_bits) + "_g" +
                 std::to_string(u_group) + "_moe_swiglu_grouped",
             {.width = U64(rows) * 8U * ((f + 3U) / 4U) * 128U}, {.width = 128U},
-            {get("norm"), get("route_ids"),
+            {moe_in, get("route_ids"),
              plane(moe_gate, u_bits == 8U ? "code" : "base_code"), g_high,
              plane(moe_gate, "scale"), plane(moe_gate, "bias"),
              plane(moe_up, u_bits == 8U ? "code" : "base_code"), u_high,
@@ -2767,8 +2995,48 @@ public:
     return true;
   }
 
+  Ref effective_target_norm_ref() const {
+    return spinquant_r1_cache ? spinquant_r1_cache->norm_final_ref
+                              : direct(target_final_norm, h);
+  }
+
+  float effective_target_norm_offset() const noexcept {
+    return spinquant_r1_cache ? 0.0F : target_norm_offset;
+  }
+
+  void linear_spinquant_r1(Encoder &e, const MaterializedWeightView &w,
+                           const TiledAffineWeight *tw, Ref x, Ref y,
+                           std::optional<U32> explicit_t) {
+    if (explicit_t.has_value() && *explicit_t == 1U && kl32_enabled &&
+        tw != nullptr && tw->sb_tiled.buffer != nullptr && tw->bits == 8U &&
+        tw->bn == 16U && tw->n == h && tw->k == h) {
+      const U32 rows_per_tg = (h >= 2048U) ? 8U : 4U;
+      const U32 tgs = (h + rows_per_tg - 1U) / rows_per_tg;
+      const char *fn = (h >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_t1"
+                                    : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1";
+      auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U},
+                       {.width = 64U}, {x, tw->codes, get("zero"), tw->sb_tiled, y});
+      e.dynamic(d, 5, words({h, 1U, 0U, pretiled_k_flags(h, true, false), 8U}));
+      e.record_weight(w, h, h, "pretiled_qmv_t1", "pretiled_affine_qmv_t1_v3",
+                      {}, "legacy_route_v1", {}, false, 1U);
+      return;
+    }
+    if (tw != nullptr && affine_nax_xs.buffer != nullptr && tw->n == h &&
+        tw->k == h) {
+      linear_affine_nax(e, *tw, x, affine_nax_xs, y, explicit_t, gpu_cores);
+      e.record_weight(w, h, h, "affine_nax_m5_v1", "affine_nax_m5_v1", {},
+                      "linear_row_exact_portable_v1",
+                      affine_nax_group(e, *tw, explicit_t, gpu_cores), true,
+                      explicit_t);
+      return;
+    }
+    emit_linear(e, w, x, y, h, h, explicit_t);
+  }
+
   void emit_embedding_only(Encoder &e, Ref tok_buf, U32 rows, bool dynamic_rows,
                            U64 *out_embed_off = nullptr) {
+    Ref emb_dst =
+        spinquant_r1_cache ? get("spinquant_emb_rot") : get("embed_out");
     std::string emb_fn = "omlx_m5_embedding_";
     auto emb_params =
         words({v, 0U, v, h, U32(embedding.padded_k), rows, 0U, 0U});
@@ -2778,14 +3046,27 @@ public:
     if (embedding.format == "direct_bf16_v1") {
       auto &d = e.emit("vocab", emb_fn + "bf16", {.width = U64(rows) * h},
                        {.width = 256U},
-                       {tok_buf, plane(embedding, "data"), get("embed_out")});
+                       {tok_buf, plane(embedding, "data"), emb_dst});
       emb_off = e.dynamic(d, 3, emb_params, emb_tok_patch);
     } else if (embedding.format == "mxfp4_e2m1_g32_e8m0_v1") {
       auto &d = e.emit("vocab", emb_fn + "mxfp4", {.width = U64(rows) * h},
                        {.width = 256U},
                        {tok_buf, plane(embedding, "data"),
-                        plane(embedding, "scale"), get("embed_out")});
+                        plane(embedding, "scale"), emb_dst});
       emb_off = e.dynamic(d, 4, emb_params, emb_tok_patch);
+    } else if (embedding.format == "mivfp4_e2m1_g64_s16_v1" ||
+               embedding.format == "mivfp4_gauss_g64_s16_v1") {
+      const bool nax_lane = (embedding.layout == "mivfp4_nax_lane_g64_v2");
+      auto miv_params = words({v, 0U, v, h, U32(embedding.padded_k), rows,
+                               nax_lane ? 1U : 0U, 0U});
+      const char *cb_tag = (embedding.format == "mivfp4_e2m1_g64_s16_v1")
+                               ? "mivfp4_e2m1"
+                               : "mivfp4_gauss";
+      auto &d = e.emit(
+          "vocab", emb_fn + cb_tag, {.width = U64(rows) * h}, {.width = 256U},
+          {tok_buf, plane(embedding, nax_lane ? "nax_codes" : "codes"),
+           plane(embedding, nax_lane ? "nax_ms" : "ms"), emb_dst});
+      emb_off = e.dynamic(d, 4, miv_params, emb_tok_patch);
     } else if (embedding.format.starts_with("oq_affine_q")) {
       const U32 bits = U32(std::stoul(embedding.format.substr(11)));
       const U32 group = U32(std::stoul(
@@ -2797,7 +3078,7 @@ public:
                    {.width = U64(rows) * h}, {.width = 256U},
                    {tok_buf, plane(embedding, "low_2bit"),
                     plane(embedding, "high_bit"), plane(embedding, "scale"),
-                    plane(embedding, "bias"), get("embed_out")});
+                    plane(embedding, "bias"), emb_dst});
         emb_off = e.dynamic(d, 6, emb_params, emb_tok_patch);
       } else {
         Ref high = bits == 5U   ? plane(embedding, "high_bit")
@@ -2808,13 +3089,18 @@ public:
             emb_fn + "q" + std::to_string(bits) + "_g" + std::to_string(group),
             {.width = U64(rows) * h}, {.width = 256U},
             {tok_buf, plane(embedding, bits == 8U ? "code" : "base_code"), high,
-             plane(embedding, "scale"), plane(embedding, "bias"),
-             get("embed_out")});
+             plane(embedding, "scale"), plane(embedding, "bias"), emb_dst});
         emb_off = e.dynamic(d, 6, emb_params, emb_tok_patch);
       }
     } else {
       throw std::invalid_argument("Unsupported MTP shared embedding format: " +
                                   embedding.format);
+    }
+    if (spinquant_r1_cache) {
+      linear_spinquant_r1(
+          e, spinquant_r1_cache->emb_unrot_w, spinquant_r1_cache->emb_unrot_tw,
+          get("spinquant_emb_rot"), get("embed_out"),
+          dynamic_rows ? std::nullopt : std::optional<U32>(rows));
     }
     if (out_embed_off) {
       *out_embed_off = emb_off;
@@ -2863,8 +3149,43 @@ public:
                  U32 cond_mode, bool dynamic_rows, U64 *out_embed_off = nullptr,
                  U64 *out_stem_off = nullptr, bool *out_has_fc_dual = nullptr,
                  U64 *out_fc_dual_off = nullptr,
-                 Ref chain_hidden_override = {}) {
+                 Ref chain_hidden_override = {},
+                 bool *out_has_trunk_slice = nullptr,
+                 U64 *out_trunk_slice_off = nullptr) {
     emit_embedding_only(e, tok_buf, rows, dynamic_rows, out_embed_off);
+
+    Ref eff_trunk_buf = trunk_buf;
+    if (out_has_trunk_slice) {
+      *out_has_trunk_slice = false;
+    }
+    if (spinquant_r1_cache && cond_mode != 2U) {
+      if (dynamic_rows) {
+        auto &sl = e.emit("qwen_forward", "omlx_m5_forward_slice_rows",
+                          {.width = U64(rows) * h}, {.width = 128U},
+                          {trunk_buf, get("spinquant_trunk_rot")});
+        const U64 sl_off = e.dynamic(sl, 2, words({rows, h, 0U}));
+        if (out_has_trunk_slice) {
+          *out_has_trunk_slice = true;
+        }
+        if (out_trunk_slice_off) {
+          *out_trunk_slice_off = sl_off;
+        }
+        linear_spinquant_r1(e, spinquant_r1_cache->emb_unrot_w,
+                            spinquant_r1_cache->emb_unrot_tw,
+                            get("spinquant_trunk_rot"),
+                            get("spinquant_trunk_unrot"), std::nullopt);
+        eff_trunk_buf = get("spinquant_trunk_unrot");
+      } else {
+        const U32 unrot_rows = (cond_mode == 1U) ? (rows > 0U ? rows - 1U : 0U)
+                                                 : rows;
+        if (unrot_rows > 0U) {
+          linear_spinquant_r1(e, spinquant_r1_cache->emb_unrot_w,
+                              spinquant_r1_cache->emb_unrot_tw, trunk_buf,
+                              get("spinquant_trunk_unrot"), unrot_rows);
+          eff_trunk_buf = get("spinquant_trunk_unrot");
+        }
+      }
+    }
 
     // 2. Fused stem RMSNorms (pre_fc_norm_embedding + target_final_norm/pre_fc_norm_hidden).
     const bool dual_fc = use_fc_dual_bf16(rows);
@@ -2875,7 +3196,7 @@ public:
         .write_concat = dual_fc ? 0U : 1U,
         .trunk_row_base = 0U,
         .epsilon = float(config.rms_norm_eps),
-        .target_norm_offset = target_norm_offset,
+        .target_norm_offset = effective_target_norm_offset(),
         .emb_norm_offset = norm_offsets.pre_fc_norm_embedding,
         .hid_norm_offset = norm_offsets.pre_fc_norm_hidden,
     };
@@ -2884,8 +3205,9 @@ public:
     auto &sn = e.emit("mtp_forward", "omlx_m5_mtp_stem_norms",
                       {.width = 128U, .height = rows, .depth = 2U},
                       {.width = 128U, .height = 1U, .depth = 1U},
-                      {get("embed_out"), trunk_buf, get("pending_trunk_normed"),
-                       chain_ref, direct(target_final_norm, h),
+                      {get("embed_out"), eff_trunk_buf,
+                       get("pending_trunk_normed"), chain_ref,
+                       effective_target_norm_ref(),
                        direct(pre_fc_norm_embedding, h),
                        direct(pre_fc_norm_hidden, h), get("stem_e"),
                        get("stem_h"), get("stem_concat")});
@@ -2950,6 +3272,12 @@ public:
     sig.u64(f16_scratch.bytes);
     sig.u64(affine_nax_xs.bytes);
     sig.u64(U64(word(target_norm_offset)));
+    sig.u64(spinquant_r1_cache ? 1ULL : 0ULL);
+    if (spinquant_r1_cache) {
+      add_w(spinquant_r1_cache->emb_unrot_w);
+      add_w(spinquant_r1_cache->head_rot_w);
+      sig.u64(spinquant_r1_cache->nax_active() ? 1ULL : 0ULL);
+    }
     sig.u64(U64(word(norm_offsets.pre_fc_norm_embedding)));
     sig.u64(U64(word(norm_offsets.pre_fc_norm_hidden)));
     sig.u64(U64(word(norm_offsets.input_layernorm)));
@@ -2972,6 +3300,31 @@ public:
     Encoder e(context, libraries, 1U,
               "mtp.save_trunk." + std::string(tag) + plan_key_suffix());
     e.begin_stage("save_trunk");
+    if (spinquant_r1_cache) {
+      auto &sl = e.emit("qwen_forward", "omlx_m5_forward_slice_rows",
+                        {.width = h}, {.width = 128U},
+                        {trunk_buf, get("spinquant_trunk_rot")});
+      out.save_params_offset = e.dynamic(sl, 2, words({1U, h, 0U}));
+      out.src_row_word = 2U;
+      linear_spinquant_r1(e, spinquant_r1_cache->emb_unrot_w,
+                          spinquant_r1_cache->emb_unrot_tw,
+                          get("spinquant_trunk_rot"),
+                          get("spinquant_trunk_unrot"), 1U);
+      const MtpSaveTrunkParamsHost p{
+          .hidden = h,
+          .src_row = 0U,
+          .epsilon = float(config.rms_norm_eps),
+          .weight_offset = 0.0F,
+      };
+      auto &d = e.emit("mtp_forward", "omlx_m5_mtp_save_trunk_row",
+                       {.width = 128U, .height = 1U}, {.width = 128U},
+                       {get("spinquant_trunk_unrot"),
+                        spinquant_r1_cache->norm_final_ref,
+                        get("pending_trunk_normed")});
+      (void)e.dynamic(d, 3, struct_bytes(p));
+      out.profile = e.finish(true);
+      return out;
+    }
     const MtpSaveTrunkParamsHost p{
         .hidden = h,
         .src_row = 0U,
@@ -2983,6 +3336,7 @@ public:
                      {trunk_buf, direct(target_final_norm, h),
                       get("pending_trunk_normed")});
     out.save_params_offset = e.dynamic(d, 3, struct_bytes(p));
+    out.src_row_word = 1U;
     out.profile = e.finish(true);
     return out;
   }
@@ -2999,7 +3353,8 @@ public:
     e.begin_stage("prime_stem");
     emit_stem(e, get("fold_tokens"), trunk_buf, cap, cond_mode, true,
               &out.embed_offset, &out.stem_offset, &out.has_fc_dual,
-              &out.fc_dual_offset);
+              &out.fc_dual_offset, {}, &out.has_trunk_slice,
+              &out.trunk_slice_offset);
     e.begin_stage("prime_layer0");
     out.attn_patches = emit_mtp_layer0(e, cap, true);
     out.profile = e.finish(true);
@@ -3046,7 +3401,7 @@ public:
       bool deferred_final_norm = false;
       Ref step_attn_pos{get("mtp_attn_pos").buffer, U64(d) * 64ULL, 64ULL};
       out.steps[d] = emit_mtp_layer0(e, step_rows, false,
-                                     /*defer_final_norm=*/true,
+                                     /*defer_final_norm=*/!spinquant_r1_cache,
                                      &deferred_final_norm, step_attn_pos);
 
       e.begin_stage("chain.d" + std::to_string(d) + ".head_sample");
@@ -3066,6 +3421,12 @@ public:
           head_in = get("last_norm");
         } else {
           head_in = Ref{get("norm").buffer, 0, mul(h, 2U)};
+        }
+        if (spinquant_r1_cache) {
+          linear_spinquant_r1(e, spinquant_r1_cache->head_rot_w,
+                              spinquant_r1_cache->head_rot_tw, head_in,
+                              get("spinquant_head_rot"), 1U);
+          head_in = get("spinquant_head_rot");
         }
         emit_linear(e, head, head_in, get("logits"), v, h, 1U);
       }
@@ -3237,6 +3598,10 @@ public:
     add_pb("pb_compact_scores", U64(kMaxDraftTokens) * 8ULL * 64ULL * 4ULL);
     add_pb("pb_proposal_out", 8ULL * 8ULL * 4ULL);
     add_pb("pb_attn_pos", U64(kMaxDraftTokens) * 8ULL * 64ULL);
+    if (spinquant_r1_cache) {
+      add_pb("pb_slot_trunk_unrot", mul(mul(max_fold, h), 2U));
+      add_pb("pb_spinquant_head", mul(mul(8ULL, h), 2U));
+    }
   }
 
   StepPatchOffsets emit_slot_attention_only(Encoder &e, const Impl &sp,
@@ -3282,6 +3647,16 @@ public:
     out.d0_stem_offsets.resize(B);
     for (U32 b = 0U; b < B; ++b) {
       const auto &sp = *skey.slots[b];
+      Ref slot_trunk_ref = sp.local_trunk_ref;
+      if (spinquant_r1_cache) {
+        Ref dst_slot = mtp_row_slice_ref(
+            pb_get("pb_slot_trunk_unrot"), b * kMaxFoldTokens, kMaxFoldTokens,
+            h);
+        linear_spinquant_r1(e, spinquant_r1_cache->emb_unrot_w,
+                            spinquant_r1_cache->emb_unrot_tw,
+                            sp.local_trunk_ref, dst_slot, kMaxFoldTokens);
+        slot_trunk_ref = dst_slot;
+      }
       const MtpStemNormsOffsetParamsHost stem_p{
           .hidden = h,
           .rows = 1U,
@@ -3290,7 +3665,7 @@ public:
           .trunk_row_base = 0U,
           .io_row_base = 0xFF000000U | b,
           .epsilon = float(config.rms_norm_eps),
-          .target_norm_offset = target_norm_offset,
+          .target_norm_offset = effective_target_norm_offset(),
           .emb_norm_offset = norm_offsets.pre_fc_norm_embedding,
           .hid_norm_offset = norm_offsets.pre_fc_norm_hidden,
       };
@@ -3298,9 +3673,9 @@ public:
           "mtp_forward", "omlx_m5_mtp_stem_norms_offset",
           {.width = 128U, .height = kMaxFoldTokens, .depth = 2U},
           {.width = 128U, .height = 1U, .depth = 1U},
-          {get("embed_out"), sp.local_trunk_ref,
+          {get("embed_out"), slot_trunk_ref,
            sp.get("pending_trunk_normed"), pb_get("pb_chain_hidden"),
-           direct(target_final_norm, h), direct(pre_fc_norm_embedding, h),
+           effective_target_norm_ref(), direct(pre_fc_norm_embedding, h),
            direct(pre_fc_norm_hidden, h), get("stem_e"), get("stem_h"),
            get("stem_concat")});
       out.d0_stem_offsets[b] = e.dynamic(sn, 10, struct_bytes(stem_p));
@@ -3379,7 +3754,14 @@ public:
       e.begin_stage("packed.d" + std::to_string(d) + ".head_sample");
       e.profile.capacity = B;
       e.clear_dynamic_parameter_cache();
-      emit_linear(e, head, head_in, pb_get("pb_logits"), v, h, B);
+      Ref head_proj_in = head_in;
+      if (spinquant_r1_cache) {
+        linear_spinquant_r1(e, spinquant_r1_cache->head_rot_w,
+                            spinquant_r1_cache->head_rot_tw, head_in,
+                            pb_get("pb_spinquant_head"), B);
+        head_proj_in = pb_get("pb_spinquant_head");
+      }
+      emit_linear(e, head, head_proj_in, pb_get("pb_logits"), v, h, B);
 
       Ref step_sampled{pb_get("pb_sampled").buffer, U64(d) * B * 8ULL,
                        U64(B) * 8ULL};
@@ -3566,6 +3948,7 @@ public:
   std::shared_ptr<Mxfp4NaxCache> head_mxfp4_cache, mtp_mxfp4_cache;
   std::shared_ptr<AffineNaxCache> head_affine_cache, mtp_affine_cache;
   std::shared_ptr<MtpQ5High1Cache> head_q5_cache, mtp_q5_cache;
+  std::shared_ptr<SpinQuantR1Cache> spinquant_r1_cache;
   Ref f16_scratch{}, f16_row_scale{}, affine_nax_xs{}, fwht_scratch{};
 
   SaveTrunkProfile save_local_trunk;
@@ -3600,14 +3983,15 @@ MtpForward::MtpForward(
     std::string_view kv_dtype, const QwenLayerCatalog *target_catalog,
     const MaterializedModel *target_weights,
     const MetalBuffer *shared_prefill_trunk, const MtpForward *shared_kv_primary,
-    std::uint32_t shared_kv_pages)
+    std::uint32_t shared_kv_pages,
+    std::optional<std::filesystem::path> target_rotation_basis_path)
     : impl_(std::make_unique<Impl>(
           context, mtp_weights, std::move(config), max_context, embedding, head,
           target_final_norm, target_trunk_hidden, target_norm_offset, libraries,
           enable_m4_short_routes, linear_policy, sampling_contract, kv_dtype,
           target_catalog, target_weights, shared_prefill_trunk,
           shared_kv_primary ? shared_kv_primary->impl_.get() : nullptr,
-          shared_kv_pages)) {}
+          shared_kv_pages, std::move(target_rotation_basis_path))) {}
 
 MtpForward::~MtpForward() = default;
 MtpForward::MtpForward(MtpForward &&) noexcept = default;
@@ -3879,7 +4263,15 @@ MtpForward::prime_prefill_chunk(std::span<const std::uint32_t> chunk_tokens,
     }
     Impl::patch_u32(prof, it->embed_offset, 5U, sub_len);
     Impl::patch_u32(prof, it->stem_offset, 1U, sub_len);
-    Impl::patch_u32(prof, it->stem_offset, 4U, trunk_row_base);
+    if (it->has_trunk_slice) {
+      const U32 slice_rows =
+          (cond_mode == 1U) ? (sub_len > 0U ? sub_len - 1U : 0U) : sub_len;
+      Impl::patch_u32(prof, it->trunk_slice_offset, 0U, slice_rows);
+      Impl::patch_u32(prof, it->trunk_slice_offset, 2U, trunk_row_base);
+      Impl::patch_u32(prof, it->stem_offset, 4U, 0U);
+    } else {
+      Impl::patch_u32(prof, it->stem_offset, 4U, trunk_row_base);
+    }
     if (it->has_fc_dual) {
       Impl::patch_u32(prof, it->fc_dual_offset, 2U, sub_len);
     }
@@ -3903,7 +4295,7 @@ MtpForward::prime_prefill_chunk(std::span<const std::uint32_t> chunk_tokens,
   // Latch pending_trunk_normed = norm(trunk[trunk_row_offset + chunk_len - 1])
   // for the next chunk or Cycle 1.
   auto &sv = use_delegated ? *p.save_delegated_trunk : p.save_local_trunk;
-  Impl::patch_u32(sv.profile, sv.save_params_offset, 1U,
+  Impl::patch_u32(sv.profile, sv.save_params_offset, sv.src_row_word,
                   trunk_row_offset + chunk_len - 1U);
   sv.profile.parameters.write("step", sv.profile.parameter_data);
   if (use_icb && sv.profile.icb) {
@@ -4000,7 +4392,18 @@ std::optional<MtpPreparedPrime> MtpForward::prepare_prime_prefill_chunk(
     }
     Impl::patch_u32(prof, prime_entry->embed_offset, 5U, fold_total);
     Impl::patch_u32(prof, prime_entry->stem_offset, 1U, fold_total);
-    Impl::patch_u32(prof, prime_entry->stem_offset, 4U, trunk_row_offset);
+    if (prime_entry->has_trunk_slice) {
+      const U32 slice_rows =
+          (prime_entry->cond_mode == 1U)
+              ? (fold_total > 0U ? fold_total - 1U : 0U)
+              : fold_total;
+      Impl::patch_u32(prof, prime_entry->trunk_slice_offset, 0U, slice_rows);
+      Impl::patch_u32(prof, prime_entry->trunk_slice_offset, 2U,
+                      trunk_row_offset);
+      Impl::patch_u32(prof, prime_entry->stem_offset, 4U, 0U);
+    } else {
+      Impl::patch_u32(prof, prime_entry->stem_offset, 4U, trunk_row_offset);
+    }
     if (prime_entry->has_fc_dual) {
       Impl::patch_u32(prof, prime_entry->fc_dual_offset, 2U, fold_total);
     }
@@ -4011,7 +4414,7 @@ std::optional<MtpPreparedPrime> MtpForward::prepare_prime_prefill_chunk(
     prime_icb = &(*prof.icb);
   }
 
-  Impl::patch_u32(sv.profile, sv.save_params_offset, 1U,
+  Impl::patch_u32(sv.profile, sv.save_params_offset, sv.src_row_word,
                   trunk_row_offset + chunk_len - 1U);
   sv.profile.parameters.write("step", sv.profile.parameter_data);
   p.pending_trunk_valid = true;
@@ -4378,7 +4781,7 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
         .trunk_row_base = 0U,
         .io_row_base = fold_offsets[b],
         .epsilon = float(p.config.rms_norm_eps),
-        .target_norm_offset = p.target_norm_offset,
+        .target_norm_offset = p.effective_target_norm_offset(),
         .emb_norm_offset = p.norm_offsets.pre_fc_norm_embedding,
         .hid_norm_offset = p.norm_offsets.pre_fc_norm_hidden,
     };

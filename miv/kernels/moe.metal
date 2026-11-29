@@ -1004,3 +1004,295 @@ DEFINE_MX_MOE_A16(grouped, 4)
 DEFINE_MX_MOE_A16(fallback, 1)
 DEFINE_MX_MOE_A4(grouped, 4)
 DEFINE_MX_MOE_A4(fallback, 1)
+
+inline uint moe_mivfp4_pi64_slot(uint col_in_g) {
+  return ((col_in_g & 12u) << 2u) | ((col_in_g >> 2u) & 12u) | (col_in_g & 3u);
+}
+
+template <uint Codebook, bool PreTiled>
+inline float moe_mivfp4_dot_row(device const bfloat *in_row,
+                                device const uchar *weight_codes,
+                                device const uint *weight_ms,
+                                uint expert, uint row, uint output_features,
+                                uint input_features, uint padded_input_features,
+                                uint lane) {
+  const uint groups = (input_features + 63u) / 64u;
+  const ulong groups_per_row = padded_input_features / 64u;
+  const uint col_in_g = PreTiled ? moe_mivfp4_pi64_slot(lane * 2u) : (lane * 2u);
+  const uint s_idx = PreTiled ? ((lane >> 1u) & 3u) : (lane >> 3u);
+  const ulong flattened_row = ulong(expert) * output_features + row;
+  const ulong code_row_bytes = padded_input_features / 2u;
+  const uint padded_n = (output_features + 15u) & ~15u;
+  const ulong n_tiles = padded_n >> 4u;
+  const ulong e_codes_base = ulong(expert) * n_tiles * groups_per_row * 512ul;
+  const ulong e_ms_base = ulong(expert) * groups_per_row * ulong(padded_n);
+  const ulong tile_row = row >> 4u;
+  const ulong rn = row & 15u;
+
+  float acc = 0.0f;
+  for (uint group = 0; group < groups; ++group) {
+    const uint col0 = group * 64u + col_in_g;
+    const uchar b = PreTiled
+                        ? weight_codes[e_codes_base +
+                                       (tile_row * groups_per_row + group) * 512ul +
+                                       rn * 32ul + lane]
+                        : weight_codes[flattened_row * code_row_bytes +
+                                       ulong(group) * 32ul + lane];
+    const uint ms_u =
+        PreTiled ? weight_ms[e_ms_base + ulong(group) * ulong(padded_n) + row]
+                 : weight_ms[flattened_row * groups_per_row + group];
+    const float eff_s = omlx_m5_mivfp4_super_scale_f32(ms_u) *
+                        float(omlx_m5_mivfp4_sub_scale_i8(ms_u, s_idx));
+    const float w0 =
+        float(omlx_m5_mivfp4_decode_unit_i8<Codebook>(uint(b) & 0x0fu)) * eff_s;
+    const float w1 =
+        float(omlx_m5_mivfp4_decode_unit_i8<Codebook>(uint(b) >> 4u)) * eff_s;
+    if (col0 + 1u < input_features) {
+      const bfloat2 xv =
+          reinterpret_cast<device const bfloat2 *>(in_row + col0)[0];
+      acc = fma(float(xv.x), w0, acc);
+      acc = fma(float(xv.y), w1, acc);
+    } else if (col0 < input_features) {
+      acc = fma(float(in_row[col0]), w0, acc);
+    }
+  }
+  return simd_sum(acc);
+}
+
+template <uint Codebook, bool PreTiled, uint RowsPerThreadgroup>
+inline void moe_mivfp4_w4a16_assignment(device const bfloat *input,
+                                        device const uint *indices,
+                                        device const bfloat *route_scores,
+                                        device const uchar *weight_codes,
+                                        device const uint *weight_ms,
+                                        device bfloat *output,
+                                        constant MoeParams &params, uint lane,
+                                        uint simdgroup,
+                                        uint threadgroup_index) {
+  const uint linear = threadgroup_index * RowsPerThreadgroup + simdgroup;
+  const uint assignments = params.tokens * params.top_k;
+  const ulong total_rows = ulong(assignments) * params.output_features;
+  if (ulong(linear) >= total_rows) {
+    return;
+  }
+  const uint assignment = linear / params.output_features;
+  const uint row = linear - assignment * params.output_features;
+  const uint token = assignment / params.top_k;
+  const uint input_row = params.assignment_input != 0 ? assignment : token;
+  const uint expert = indices[assignment];
+  if (expert >= params.experts) {
+    if (lane == 0) {
+      output[linear] = bfloat(0.0f);
+    }
+    return;
+  }
+  float result = moe_mivfp4_dot_row<Codebook, PreTiled>(
+      input + ulong(input_row) * params.input_features, weight_codes, weight_ms,
+      expert, row, params.output_features, params.input_features,
+      params.padded_input_features, lane);
+  if (lane == 0) {
+    if (params.apply_scores != 0) {
+      result *= float(route_scores[assignment]);
+    }
+    output[linear] = bfloat(result);
+  }
+}
+
+template <uint Codebook, bool PreTiled>
+inline void moe_mivfp4_swiglu_grouped_impl(
+    device const bfloat *input, device const uint *indices,
+    device const uchar *g_codes, device const uint *g_ms,
+    device const uchar *u_codes, device const uint *u_ms,
+    device bfloat *output, constant MoeParams &params,
+    uint lane, uint simdgroup, uint tg_x) {
+  const uint tiles_per_assign = (params.output_features + 15u) / 16u;
+  const uint assignments = params.tokens * params.top_k;
+  if (tiles_per_assign == 0u ||
+      ulong(tg_x) >= ulong(assignments) * tiles_per_assign) {
+    return;
+  }
+  const uint assignment = tg_x / tiles_per_assign;
+  const uint tile = tg_x - assignment * tiles_per_assign;
+  const uint row_base = tile * 16u + simdgroup * 4u;
+  if (row_base >= params.output_features) {
+    return;
+  }
+  const uint valid_r = min(4u, params.output_features - row_base);
+  const ulong out_base = ulong(assignment) * params.output_features + row_base;
+  const uint expert = indices[assignment];
+  if (expert >= params.experts) {
+    if (lane < valid_r) {
+      output[out_base + lane] = bfloat(0.0f);
+    }
+    return;
+  }
+  const uint token = assignment / params.top_k;
+  device const bfloat *in_row = input + ulong(token) * params.input_features;
+  const ulong flattened_base = ulong(expert) * params.output_features + row_base;
+  const ulong code_row_bytes = params.padded_input_features / 2u;
+  const ulong groups_per_row = params.padded_input_features / 64u;
+  const uint groups = (params.input_features + 63u) / 64u;
+  const uint col_in_g = PreTiled ? moe_mivfp4_pi64_slot(lane * 2u) : (lane * 2u);
+  const uint s_idx = PreTiled ? ((lane >> 1u) & 3u) : (lane >> 3u);
+  const uint padded_n = (params.output_features + 15u) & ~15u;
+  const ulong n_tiles = padded_n >> 4u;
+  const ulong e_codes_base = ulong(expert) * n_tiles * groups_per_row * 512ul;
+  const ulong e_ms_base = ulong(expert) * groups_per_row * ulong(padded_n);
+  const ulong tile_row = tile;
+  const ulong rn_base = simdgroup * 4u;
+
+  float g_dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float u_dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint group = 0; group < groups; ++group) {
+    const uint col0 = group * 64u + col_in_g;
+    float x0 = 0.0f, x1 = 0.0f;
+    if (col0 + 1u < params.input_features) {
+      const bfloat2 xv =
+          reinterpret_cast<device const bfloat2 *>(in_row + col0)[0];
+      x0 = float(xv.x);
+      x1 = float(xv.y);
+    } else if (col0 < params.input_features) {
+      x0 = float(in_row[col0]);
+    }
+    const ulong pt_tile_off =
+        e_codes_base + (tile_row * groups_per_row + group) * 512ul;
+    const ulong pt_ms_off = e_ms_base + ulong(group) * ulong(padded_n) + row_base;
+    for (uint r = 0; r < valid_r; ++r) {
+      const ulong frow = flattened_base + r;
+      const uchar gb = PreTiled
+                           ? g_codes[pt_tile_off + (rn_base + r) * 32ul + lane]
+                           : g_codes[frow * code_row_bytes + ulong(group) * 32ul + lane];
+      const uchar ub = PreTiled
+                           ? u_codes[pt_tile_off + (rn_base + r) * 32ul + lane]
+                           : u_codes[frow * code_row_bytes + ulong(group) * 32ul + lane];
+      const uint gms = PreTiled ? g_ms[pt_ms_off + r]
+                                : g_ms[frow * groups_per_row + group];
+      const uint ums = PreTiled ? u_ms[pt_ms_off + r]
+                                : u_ms[frow * groups_per_row + group];
+      const float geff = omlx_m5_mivfp4_super_scale_f32(gms) *
+                         float(omlx_m5_mivfp4_sub_scale_i8(gms, s_idx));
+      const float ueff = omlx_m5_mivfp4_super_scale_f32(ums) *
+                         float(omlx_m5_mivfp4_sub_scale_i8(ums, s_idx));
+      g_dot[r] = fma(x0, float(omlx_m5_mivfp4_decode_unit_i8<Codebook>(uint(gb) & 0x0fu)) * geff, g_dot[r]);
+      g_dot[r] = fma(x1, float(omlx_m5_mivfp4_decode_unit_i8<Codebook>(uint(gb) >> 4u)) * geff, g_dot[r]);
+      u_dot[r] = fma(x0, float(omlx_m5_mivfp4_decode_unit_i8<Codebook>(uint(ub) & 0x0fu)) * ueff, u_dot[r]);
+      u_dot[r] = fma(x1, float(omlx_m5_mivfp4_decode_unit_i8<Codebook>(uint(ub) >> 4u)) * ueff, u_dot[r]);
+    }
+  }
+  const float rg =
+      moe_simd_reduce4_at_lane(g_dot[0], g_dot[1], g_dot[2], g_dot[3], lane);
+  const float ru =
+      moe_simd_reduce4_at_lane(u_dot[0], u_dot[1], u_dot[2], u_dot[3], lane);
+  if (lane < valid_r) {
+    const float gv = float(bfloat(rg));
+    const float uv = float(bfloat(ru));
+    output[out_base + lane] = bfloat((gv / (1.0f + exp(-gv))) * uv);
+  }
+}
+
+template <uint Codebook, bool PreTiled>
+inline void moe_mivfp4_down_reduce_impl(
+    device const bfloat *input, device const uint *indices,
+    device const bfloat *route_scores, device const uchar *codes,
+    device const uint *ms, device bfloat *output, constant MoeParams &params,
+    threadgroup float *partials, uint lane, uint simdgroup, uint tg_x) {
+  const uint out_idx = tg_x;
+  const ulong total_out = ulong(params.tokens) * params.output_features;
+  if (ulong(out_idx) >= total_out)
+    return;
+  const uint token = out_idx / params.output_features;
+  const uint row = out_idx - token * params.output_features;
+  const uint k_slot = simdgroup;
+  float val = 0.0f;
+  if (k_slot < params.top_k) {
+    const uint assignment = token * params.top_k + k_slot;
+    const uint expert = indices[assignment];
+    if (expert < params.experts) {
+      const float dot = moe_mivfp4_dot_row<Codebook, PreTiled>(
+          input + ulong(assignment) * params.input_features, codes, ms, expert,
+          row, params.output_features, params.input_features,
+          params.padded_input_features, lane);
+      if (lane == 0) {
+        val = float(bfloat(dot * float(route_scores[assignment])));
+      }
+    }
+  }
+  if (lane == 0 && k_slot < 8u)
+    partials[k_slot] = val;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simdgroup == 0 && lane == 0) {
+    float total = 0.0f;
+    for (uint k = 0; k < params.top_k; ++k)
+      total += partials[k];
+    output[out_idx] = bfloat(total);
+  }
+}
+
+#define DEFINE_MIVFP4_MOE_SET(tag, codebook, pretiled)                         \
+  kernel void omlx_m5_mivfp4_##tag##_moe_w4a16_grouped(                        \
+      device const bfloat *input [[buffer(0)]],                                \
+      device const uint *indices [[buffer(1)]],                                \
+      device const bfloat *route_scores [[buffer(2)]],                         \
+      device const uchar *weight_codes [[buffer(3)]],                          \
+      device const uint *weight_ms [[buffer(4)]],                              \
+      device bfloat *output [[buffer(5)]],                                     \
+      constant MoeParams &params [[buffer(6)]],                                \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint simdgroup [[simdgroup_index_in_threadgroup]],                       \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                    \
+    moe_mivfp4_w4a16_assignment<codebook, pretiled, 4>(                        \
+        input, indices, route_scores, weight_codes, weight_ms, output, params, \
+        lane, simdgroup, tg_position.x);                                       \
+  }                                                                            \
+  kernel void omlx_m5_mivfp4_##tag##_moe_w4a16_fallback(                       \
+      device const bfloat *input [[buffer(0)]],                                \
+      device const uint *indices [[buffer(1)]],                                \
+      device const bfloat *route_scores [[buffer(2)]],                         \
+      device const uchar *weight_codes [[buffer(3)]],                          \
+      device const uint *weight_ms [[buffer(4)]],                              \
+      device bfloat *output [[buffer(5)]],                                     \
+      constant MoeParams &params [[buffer(6)]],                                \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint simdgroup [[simdgroup_index_in_threadgroup]],                       \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                    \
+    moe_mivfp4_w4a16_assignment<codebook, pretiled, 1>(                        \
+        input, indices, route_scores, weight_codes, weight_ms, output, params, \
+        lane, simdgroup, tg_position.x);                                       \
+  }                                                                            \
+  kernel void omlx_m5_mivfp4_##tag##_moe_w4a16_swiglu_grouped(                 \
+      device const bfloat *input [[buffer(0)]],                                \
+      device const uint *indices [[buffer(1)]],                                \
+      device const uchar *g_codes [[buffer(2)]],                               \
+      device const uint *g_ms [[buffer(3)]],                                   \
+      device const uchar *u_codes [[buffer(4)]],                               \
+      device const uint *u_ms [[buffer(5)]],                                   \
+      device bfloat *output [[buffer(6)]],                                     \
+      constant MoeParams &params [[buffer(7)]],                                \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint simdgroup [[simdgroup_index_in_threadgroup]],                       \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                    \
+    moe_mivfp4_swiglu_grouped_impl<codebook, pretiled>(                        \
+        input, indices, g_codes, g_ms, u_codes, u_ms, output, params, lane,    \
+        simdgroup, tg_position.x);                                             \
+  }                                                                            \
+  kernel void omlx_m5_mivfp4_##tag##_moe_w4a16_down_reduce(                    \
+      device const bfloat *input [[buffer(0)]],                                \
+      device const uint *indices [[buffer(1)]],                                \
+      device const bfloat *route_scores [[buffer(2)]],                         \
+      device const uchar *codes [[buffer(3)]],                                 \
+      device const uint *ms [[buffer(4)]],                                     \
+      device bfloat *output [[buffer(5)]],                                     \
+      constant MoeParams &params [[buffer(6)]],                                \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint simdgroup [[simdgroup_index_in_threadgroup]],                       \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                    \
+    threadgroup float partials[8];                                             \
+    moe_mivfp4_down_reduce_impl<codebook, pretiled>(                           \
+        input, indices, route_scores, codes, ms, output, params, partials,     \
+        lane, simdgroup, tg_position.x);                                       \
+  }
+
+DEFINE_MIVFP4_MOE_SET(e2m1, 0u, false)
+DEFINE_MIVFP4_MOE_SET(gauss, 1u, false)
+DEFINE_MIVFP4_MOE_SET(e2m1_pretiled, 0u, true)
+DEFINE_MIVFP4_MOE_SET(gauss_pretiled, 1u, true)

@@ -439,6 +439,15 @@ float decode_e8m0(std::uint8_t code) noexcept {
   return std::ldexp(1.0f, static_cast<int>(code) - 127);
 }
 
+std::int8_t decode_mivfp4_unit_i8(std::uint8_t nib, bool is_gauss) noexcept {
+  static constexpr std::array<std::int8_t, 8> kE2m1 = {
+      0, 1, 2, 3, 4, 6, 8, 12};
+  static constexpr std::array<std::int8_t, 8> kGauss = {
+      0, 1, 3, 5, 7, 10, 13, 18};
+  const std::int8_t mag = is_gauss ? kGauss[nib & 0x07u] : kE2m1[nib & 0x07u];
+  return (nib & 0x08u) != 0u ? static_cast<std::int8_t>(-mag) : mag;
+}
+
 const MaterializedPlaneView &require_view_plane(
     const MaterializedWeightView &w, std::string_view kind) {
   for (const auto &p : w.planes) {
@@ -556,8 +565,10 @@ constexpr std::uint32_t kBlobDtypeInt8 = 4u;
 
 struct MilProcedureOffsets {
   bool fused_swiglu = false;
+  bool fused_shared_ffn = false;
   bool fp16_weights = false;
   std::uint32_t in_features = 0;
+  std::uint32_t mid_features = 0;
   std::uint32_t out_features = 0;
   std::uint64_t w0_data_off = 0;
   std::uint64_t w0_scale_off = 0;
@@ -565,11 +576,15 @@ struct MilProcedureOffsets {
   std::uint64_t w1_data_off = 0;
   std::uint64_t w1_scale_off = 0;
   std::uint64_t w1_offset_off = 0;
+  std::uint64_t w2_data_off = 0;
+  std::uint64_t w2_scale_off = 0;
+  std::uint64_t w2_offset_off = 0;
 };
 
 // Emit multi-procedure MIL program(1.3) using either direct FP16 weights or
 // 2D G=64 constexpr_blockwise_shift_scale + reshape to 4D conv weight, with
-// fused silu(gate)*up for MlpGateUpSwiGlu!
+// fused silu(gate)*up for MlpGateUpSwiGlu and full gate+up+SwiGLU+down_slice
+// for MoeSharedExpertFfn!
 NSString *build_g64_bank_mil(std::span<const MilProcedureOffsets> procs,
                              std::uint32_t chunk_tokens) {
   NSMutableString *mil = [NSMutableString
@@ -580,9 +595,87 @@ NSString *build_g64_bank_mil(std::span<const MilProcedureOffsets> procs,
   for (std::size_t idx = 0; idx < procs.size(); ++idx) {
     const auto &p = procs[idx];
     const std::uint32_t K = p.in_features;
+    const std::uint32_t M = p.mid_features;
     const std::uint32_t N = p.out_features;
     const std::uint32_t ng = K / kAneGroupSize;
-    if (!p.fused_swiglu) {
+    const std::uint32_t ng_mid = M / kAneGroupSize;
+    if (p.fused_shared_ffn) {
+      if (p.fp16_weights) {
+        [mil appendFormat:
+                 @"  func procedure%03zu<ios18>(tensor<fp16, [1, %u, 1, %u]> x) {\n"
+                  "    tensor<fp16, [%u, %u, 1, 1]> gw = const()[name=string(\"gw\"), val=tensor<fp16, [%u, %u, 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+                  "    tensor<fp16, [%u, %u, 1, 1]> uw = const()[name=string(\"uw\"), val=tensor<fp16, [%u, %u, 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+                  "    tensor<fp16, [%u, %u, 1, 1]> dw = const()[name=string(\"dw\"), val=tensor<fp16, [%u, %u, 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+                  "    string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n"
+                  "    tensor<int32, [2]> st = const()[name=string(\"st\"), val=tensor<int32, [2]>([1,1])];\n"
+                  "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), val=tensor<int32, [4]>([0,0,0,0])];\n"
+                  "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), val=tensor<int32, [2]>([1,1])];\n"
+                  "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
+                  "    tensor<fp16, [1, %u, 1, %u]> gate = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=gw, x=x)[name=string(\"gate\")];\n"
+                  "    tensor<fp16, [1, %u, 1, %u]> up = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=uw, x=x)[name=string(\"up\")];\n"
+                  "    tensor<fp16, [1, %u, 1, %u]> silu_out = silu(x=gate)[name=string(\"silu\")];\n"
+                  "    tensor<fp16, [1, %u, 1, %u]> mid = mul(x=silu_out, y=up)[name=string(\"swiglu\")];\n"
+                  "    tensor<fp16, [1, %u, 1, %u]> y = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=dw, x=mid)[name=string(\"down\")];\n"
+                  "  } -> (y);\n",
+             idx, K, chunk_tokens,
+             M, K, M, K, static_cast<unsigned long long>(p.w0_data_off),
+             M, K, M, K, static_cast<unsigned long long>(p.w1_data_off),
+             N, M, N, M, static_cast<unsigned long long>(p.w2_data_off),
+             M, chunk_tokens, M, chunk_tokens, M, chunk_tokens, M, chunk_tokens,
+             N, chunk_tokens];
+      } else {
+        [mil appendFormat:
+                 @"  func procedure%03zu<ios18>(tensor<fp16, [1, %u, 1, %u]> x) {\n"
+                  "    tensor<fp16, [%u, %u]> gw2 = constexpr_blockwise_shift_scale("
+                  "data=tensor<int8, [%u, %u]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu))), "
+                  "scale=tensor<fp16, [%u, %u]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu))), "
+                  "offset=tensor<int8, [%u, %u]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu))))"
+                  "[name=string(\"dqg\")];\n"
+                  "    tensor<fp16, [%u, %u]> uw2 = constexpr_blockwise_shift_scale("
+                  "data=tensor<int8, [%u, %u]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu))), "
+                  "scale=tensor<fp16, [%u, %u]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu))), "
+                  "offset=tensor<int8, [%u, %u]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu))))"
+                  "[name=string(\"dqu\")];\n"
+                  "    tensor<fp16, [%u, %u]> dw2 = constexpr_blockwise_shift_scale("
+                  "data=tensor<int8, [%u, %u]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu))), "
+                  "scale=tensor<fp16, [%u, %u]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu))), "
+                  "offset=tensor<int8, [%u, %u]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu))))"
+                  "[name=string(\"dqd\")];\n"
+                  "    tensor<int32, [4]> wsh_gu = const()[name=string(\"wsh_gu\"), val=tensor<int32, [4]>([%u, %u, 1, 1])];\n"
+                  "    tensor<int32, [4]> wsh_d = const()[name=string(\"wsh_d\"), val=tensor<int32, [4]>([%u, %u, 1, 1])];\n"
+                  "    tensor<fp16, [%u, %u, 1, 1]> gw = reshape(shape=wsh_gu, x=gw2)[name=string(\"gw4\")];\n"
+                  "    tensor<fp16, [%u, %u, 1, 1]> uw = reshape(shape=wsh_gu, x=uw2)[name=string(\"uw4\")];\n"
+                  "    tensor<fp16, [%u, %u, 1, 1]> dw = reshape(shape=wsh_d, x=dw2)[name=string(\"dw4\")];\n"
+                  "    string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n"
+                  "    tensor<int32, [2]> st = const()[name=string(\"st\"), val=tensor<int32, [2]>([1,1])];\n"
+                  "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), val=tensor<int32, [4]>([0,0,0,0])];\n"
+                  "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), val=tensor<int32, [2]>([1,1])];\n"
+                  "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
+                  "    tensor<fp16, [1, %u, 1, %u]> gate = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=gw, x=x)[name=string(\"gate\")];\n"
+                  "    tensor<fp16, [1, %u, 1, %u]> up = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=uw, x=x)[name=string(\"up\")];\n"
+                  "    tensor<fp16, [1, %u, 1, %u]> silu_out = silu(x=gate)[name=string(\"silu\")];\n"
+                  "    tensor<fp16, [1, %u, 1, %u]> mid = mul(x=silu_out, y=up)[name=string(\"swiglu\")];\n"
+                  "    tensor<fp16, [1, %u, 1, %u]> y = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=dw, x=mid)[name=string(\"down\")];\n"
+                  "  } -> (y);\n",
+             idx, K, chunk_tokens,
+             M, K,
+             M, K, static_cast<unsigned long long>(p.w0_data_off),
+             M, ng, static_cast<unsigned long long>(p.w0_scale_off),
+             M, ng, static_cast<unsigned long long>(p.w0_offset_off),
+             M, K,
+             M, K, static_cast<unsigned long long>(p.w1_data_off),
+             M, ng, static_cast<unsigned long long>(p.w1_scale_off),
+             M, ng, static_cast<unsigned long long>(p.w1_offset_off),
+             N, M,
+             N, M, static_cast<unsigned long long>(p.w2_data_off),
+             N, ng_mid, static_cast<unsigned long long>(p.w2_scale_off),
+             N, ng_mid, static_cast<unsigned long long>(p.w2_offset_off),
+             M, K, N, M,
+             M, K, M, K, N, M,
+             M, chunk_tokens, M, chunk_tokens, M, chunk_tokens, M, chunk_tokens,
+             N, chunk_tokens];
+      }
+    } else if (!p.fused_swiglu) {
       if (p.fp16_weights) {
         [mil appendFormat:
                  @"  func procedure%03zu<ios18>(tensor<fp16, [1, %u, 1, %u]> x) {\n"
@@ -980,55 +1073,84 @@ std::unique_ptr<CompiledAneBank> compile_or_load_bank(
 
         MilProcedureOffsets off{};
         off.fused_swiglu = (spec.role == AneProjectionRole::MlpGateUpSwiGlu);
+        off.fused_shared_ffn =
+            (spec.role == AneProjectionRole::MoeSharedExpertFfn);
         off.fp16_weights = use_fp16_weights;
         off.in_features = info.in_features;
+        off.mid_features =
+            off.fused_shared_ffn
+                ? static_cast<std::uint32_t>(spec.weight.row_count)
+                : 0u;
         off.out_features = info.split.die_rows;
 
         if (use_fp16_weights) {
-          auto pack_fp16 = [&](const MaterializedWeightView &w) {
-            const auto fp16 =
-                extract_miv_weight_slice_fp16(w, row_start, row_count);
+          auto pack_fp16 = [&](const MaterializedWeightView &w,
+                               std::uint64_t r0, std::uint64_t rc) {
+            const auto fp16 = extract_miv_weight_slice_fp16(w, r0, rc);
             return append_mil_blob_chunk(mutable_blob, fp16.data(),
                                          fp16.size() * sizeof(std::uint16_t),
                                          kBlobDtypeFp16);
           };
-          off.w0_data_off = pack_fp16(spec.weight);
-          total_chunks += 1u;
-          if (off.fused_swiglu) {
-            if (!spec.up_weight.has_value()) {
+          if (off.fused_shared_ffn) {
+            if (!spec.up_weight.has_value() || !spec.down_weight.has_value()) {
               throw std::invalid_argument(
-                  "MlpGateUpSwiGlu requires both gate and up weights");
+                  "MoeSharedExpertFfn requires gate, up, and down weights");
             }
-            off.w1_data_off = pack_fp16(*spec.up_weight);
+            const std::uint64_t full_mid = spec.weight.row_count;
+            off.w0_data_off = pack_fp16(spec.weight, 0u, full_mid);
+            off.w1_data_off = pack_fp16(*spec.up_weight, 0u, full_mid);
+            off.w2_data_off = pack_fp16(*spec.down_weight, row_start, row_count);
+            total_chunks += 3u;
+          } else {
+            off.w0_data_off = pack_fp16(spec.weight, row_start, row_count);
             total_chunks += 1u;
+            if (off.fused_swiglu) {
+              if (!spec.up_weight.has_value()) {
+                throw std::invalid_argument(
+                    "MlpGateUpSwiGlu requires both gate and up weights");
+              }
+              off.w1_data_off = pack_fp16(*spec.up_weight, row_start, row_count);
+              total_chunks += 1u;
+            }
           }
         } else {
-          const auto q0 =
-              extract_miv_weight_slice_g64_int8(spec.weight, row_start, row_count);
-          off.w0_data_off = append_mil_blob_chunk(
-              mutable_blob, q0.data.data(), q0.data.size(), kBlobDtypeInt8);
-          off.w0_scale_off = append_mil_blob_chunk(
-              mutable_blob, q0.scale.data(),
-              q0.scale.size() * sizeof(std::uint16_t), kBlobDtypeFp16);
-          off.w0_offset_off = append_mil_blob_chunk(
-              mutable_blob, q0.offset.data(), q0.offset.size(), kBlobDtypeInt8);
-          total_chunks += 3u;
-
-          if (off.fused_swiglu) {
-            if (!spec.up_weight.has_value()) {
-              throw std::invalid_argument(
-                  "MlpGateUpSwiGlu requires both gate and up weights");
-            }
-            const auto q1 = extract_miv_weight_slice_g64_int8(
-                *spec.up_weight, row_start, row_count);
-            off.w1_data_off = append_mil_blob_chunk(
-                mutable_blob, q1.data.data(), q1.data.size(), kBlobDtypeInt8);
-            off.w1_scale_off = append_mil_blob_chunk(
-                mutable_blob, q1.scale.data(),
-                q1.scale.size() * sizeof(std::uint16_t), kBlobDtypeFp16);
-            off.w1_offset_off = append_mil_blob_chunk(
-                mutable_blob, q1.offset.data(), q1.offset.size(), kBlobDtypeInt8);
+          auto pack_g64 = [&](const MaterializedWeightView &w,
+                              std::uint64_t r0, std::uint64_t rc,
+                              std::uint64_t &d_off, std::uint64_t &s_off,
+                              std::uint64_t &o_off) {
+            const auto q = extract_miv_weight_slice_g64_int8(w, r0, rc);
+            d_off = append_mil_blob_chunk(
+                mutable_blob, q.data.data(), q.data.size(), kBlobDtypeInt8);
+            s_off = append_mil_blob_chunk(
+                mutable_blob, q.scale.data(),
+                q.scale.size() * sizeof(std::uint16_t), kBlobDtypeFp16);
+            o_off = append_mil_blob_chunk(
+                mutable_blob, q.offset.data(), q.offset.size(), kBlobDtypeInt8);
             total_chunks += 3u;
+          };
+          if (off.fused_shared_ffn) {
+            if (!spec.up_weight.has_value() || !spec.down_weight.has_value()) {
+              throw std::invalid_argument(
+                  "MoeSharedExpertFfn requires gate, up, and down weights");
+            }
+            const std::uint64_t full_mid = spec.weight.row_count;
+            pack_g64(spec.weight, 0u, full_mid, off.w0_data_off,
+                     off.w0_scale_off, off.w0_offset_off);
+            pack_g64(*spec.up_weight, 0u, full_mid, off.w1_data_off,
+                     off.w1_scale_off, off.w1_offset_off);
+            pack_g64(*spec.down_weight, row_start, row_count, off.w2_data_off,
+                     off.w2_scale_off, off.w2_offset_off);
+          } else {
+            pack_g64(spec.weight, row_start, row_count, off.w0_data_off,
+                     off.w0_scale_off, off.w0_offset_off);
+            if (off.fused_swiglu) {
+              if (!spec.up_weight.has_value()) {
+                throw std::invalid_argument(
+                    "MlpGateUpSwiGlu requires both gate and up weights");
+              }
+              pack_g64(*spec.up_weight, row_start, row_count, off.w1_data_off,
+                       off.w1_scale_off, off.w1_offset_off);
+            }
           }
         }
         proc_offsets.push_back(off);
@@ -1183,6 +1305,8 @@ std::string_view to_string(AneProjectionRole role) noexcept {
     return "gdn_out";
   case AneProjectionRole::AttnOProj:
     return "attention_o";
+  case AneProjectionRole::MoeSharedExpertFfn:
+    return "moe_shared_expert_ffn";
   }
   return "unknown";
 }
@@ -1200,8 +1324,9 @@ std::string_view to_string(AneLinearRoute route) noexcept {
 }
 
 bool ane_stage_role_eligible(std::string_view role_or_name) noexcept {
-  // Explicit hard denylist for GDN recurrent projections, Attn QKV, MoE, & embeddings.
-  constexpr std::array<std::string_view, 16> kDeniedSubstrings = {{
+  // Explicit hard denylist for GDN recurrent projections, Attn QKV, MoE routed
+  // experts / router / shared_expert_gate, & embeddings.
+  constexpr std::array<std::string_view, 19> kDeniedSubstrings = {{
       "in_proj_qkv",
       "gdn_qkv",
       "in_proj_a",
@@ -1217,7 +1342,10 @@ bool ane_stage_role_eligible(std::string_view role_or_name) noexcept {
       "lm_head",
       "embed_tokens",
       "switch_mlp",
-      "moe_",
+      "moe_expert_",
+      "moe_router",
+      "moe_shared_gate",
+      "shared_expert_gate",
   }};
   for (const auto denied : kDeniedSubstrings) {
     if (role_or_name.find(denied) != std::string_view::npos) {
@@ -1234,14 +1362,20 @@ bool ane_stage_role_eligible(std::string_view role_or_name) noexcept {
   if (normalized == "mlp_gate" || normalized == "mlp_up" ||
       normalized == "mlp_gate_up_swiglu" || normalized == "mlp_down" ||
       normalized == "gdn_z" || normalized == "gdn_out" ||
-      normalized == "attention_o") {
+      normalized == "attention_o" || normalized == "moe_shared_mlp_gate" ||
+      normalized == "moe_shared_mlp_up" ||
+      normalized == "moe_shared_mlp_down" ||
+      normalized == "moe_shared_expert_ffn") {
     return true;
   }
 
-  // Tensor-name suffix allowlist (non-recurrent projections only).
+  // Tensor-name suffix allowlist (non-recurrent projections & MoE shared_expert).
   if (normalized.ends_with(".mlp.gate_proj") ||
       normalized.ends_with(".mlp.up_proj") ||
       normalized.ends_with(".mlp.down_proj") ||
+      normalized.ends_with(".mlp.shared_expert.gate_proj") ||
+      normalized.ends_with(".mlp.shared_expert.up_proj") ||
+      normalized.ends_with(".mlp.shared_expert.down_proj") ||
       normalized.ends_with(".linear_attn.in_proj_z") ||
       normalized.ends_with(".linear_attn.out_proj") ||
       normalized.ends_with(".self_attn.o_proj")) {
@@ -1338,10 +1472,51 @@ AneChannelSplit compute_ane_channel_split(std::uint32_t out_features,
   return split;
 }
 
+double compute_ane_wave_snapped_alpha(std::uint32_t out_features,
+                                      std::uint32_t gpu_cores,
+                                      std::uint32_t active_dies,
+                                      double max_alpha) noexcept {
+  if (out_features == 0u || gpu_cores == 0u || active_dies == 0u ||
+      max_alpha <= 0.0) {
+    return 0.0;
+  }
+  // Apple10 NAX sustains 3 resident BM=16 x BN=64 W4A8/W4A16 TGs/core = 192 cols/core/wave.
+  const std::uint64_t wave_cols =
+      static_cast<std::uint64_t>(gpu_cores) * 192ULL;
+  if (wave_cols == 0ULL || wave_cols >= out_features) {
+    return 0.0;
+  }
+  const std::uint64_t die_align =
+      static_cast<std::uint64_t>(active_dies) * kAneRowAlign;
+  const std::uint64_t max_waves = (out_features - 1ULL) / wave_cols;
+  const double clamped_max = std::clamp(max_alpha, 0.0, 0.95);
+  for (std::uint64_t w = max_waves; w >= 1ULL; --w) {
+    const std::uint64_t gpu_target = w * wave_cols;
+    const std::uint64_t rem = out_features - gpu_target;
+    const std::uint64_t ane_rows =
+        ((rem + die_align - 1ULL) / die_align) * die_align;
+    if (ane_rows == 0ULL || ane_rows + kAneRowAlign > out_features) {
+      continue;
+    }
+    const double alpha =
+        static_cast<double>(ane_rows) / static_cast<double>(out_features);
+    if (alpha <= clamped_max) {
+      return alpha;
+    }
+  }
+  return 0.0;
+}
+
 bool ane_weight_view_supported(const MaterializedWeightView &w) noexcept {
   if (w.parent_shape.size() != 2 || w.row_count == 0 || w.in_features == 0 ||
       (w.in_features % kAneGroupSize) != 0) {
     return false;
+  }
+  if (w.format == "mivfp4_e2m1_g64_s16_v1" ||
+      w.format == "mivfp4_gauss_g64_s16_v1") {
+    return (w.layout == "mivfp4_nax_lane_g64_v2" ||
+            w.layout == "mivfp4_rowsplit_g64_v1") &&
+           w.padded_k >= w.in_features && (w.padded_k % 64u) == 0;
   }
   if (w.format == "mxfp4_e2m1_g32_e8m0_v1") {
     return (w.layout == "mx_rowsplit_k128_v1" ||
@@ -1354,7 +1529,7 @@ bool ane_weight_view_supported(const MaterializedWeightView &w) noexcept {
             w.layout == "oq_nax_tiled_g128_v1" ||
             w.layout == "oq_nax_lane_g64_v2" ||
             w.layout == "oq_nax_lane_g128_v2") &&
-           w.padded_k >= w.in_features && (w.padded_k % 128u) == 0;
+           w.padded_k >= w.in_features && (w.padded_k % af->group_size) == 0;
   }
   if (w.format == "direct_bf16_v1" || w.format == "direct_f16_v1" ||
       w.format == "direct_f32_v1") {
@@ -1485,6 +1660,72 @@ void dequantize_miv_weight_rows_f32_into(
         }
       }
     }
+  } else if (w.format == "mivfp4_e2m1_g64_s16_v1" ||
+             w.format == "mivfp4_gauss_g64_s16_v1") {
+    const bool is_gauss = (w.format == "mivfp4_gauss_g64_s16_v1");
+    const std::uint64_t groups_k = K / 64u;
+    const std::uint64_t groups_phys = padded_k / 64u;
+    if (w.layout == "mivfp4_nax_lane_g64_v2") {
+      const std::uint64_t bn = total_parent_rows >= 65536u ? 32u : 16u;
+      const std::uint64_t padded_n = ((total_parent_rows + bn - 1u) / bn) * bn;
+      const auto codes = plane_span(require_view_plane(w, "nax_codes"));
+      const auto ms = plane_span(require_view_plane(w, "nax_ms"));
+      for (std::uint64_t lr = 0; lr < row_count; ++lr) {
+        const std::uint64_t r = w.row_start + row_start + lr;
+        const std::uint64_t rn = r % bn;
+        const std::uint64_t row_tile_base = (r / bn) * groups_phys;
+        float *dst = out_ptr + static_cast<std::size_t>(lr * K);
+        for (std::uint64_t g = 0; g < groups_k; ++g) {
+          const std::uint64_t tile_idx = row_tile_base + g;
+          const std::uint32_t ms_u =
+              load_u32_le(ms.data() + (g * padded_n + r) * 4u);
+          const float super_sc =
+              bf16_to_float(static_cast<std::uint16_t>(ms_u & 0xFFFFu));
+          const auto *cp = reinterpret_cast<const std::uint8_t *>(
+              codes.data() + tile_idx * (bn * 32u) + rn * 32u);
+          float *g_out = dst + g * 64u;
+          for (std::uint64_t c = 0; c < 64u; ++c) {
+            const std::uint64_t slot = ane_pi64(c);
+            const auto nib = static_cast<std::uint8_t>(
+                (cp[slot / 2u] >> ((slot & 1u) * 4u)) & 0x0Fu);
+            const std::uint32_t u_s = (ms_u >> (16u + (c / 16u) * 4u)) & 0x0Fu;
+            const int q_i8 =
+                static_cast<int>(decode_mivfp4_unit_i8(nib, is_gauss)) *
+                static_cast<int>(u_s);
+            g_out[c] = static_cast<float>(q_i8) * super_sc;
+          }
+        }
+      }
+    } else {
+      // Untiled mivfp4_rowsplit_g64_v1
+      const auto codes = plane_span(require_view_plane(w, "codes"));
+      const auto ms = plane_span(require_view_plane(w, "ms"));
+      const std::uint64_t code_row = padded_k / 2u;
+      const std::uint64_t ms_row = groups_phys * 4u;
+      for (std::uint64_t lr = 0; lr < row_count; ++lr) {
+        const std::uint64_t r = w.row_start + row_start + lr;
+        const auto *c_row =
+            reinterpret_cast<const std::uint8_t *>(codes.data() + r * code_row);
+        const auto *m_row = ms.data() + r * ms_row;
+        float *dst = out_ptr + static_cast<std::size_t>(lr * K);
+        for (std::uint64_t g = 0; g < groups_k; ++g) {
+          const std::uint32_t ms_u = load_u32_le(m_row + g * 4u);
+          const float super_sc =
+              bf16_to_float(static_cast<std::uint16_t>(ms_u & 0xFFFFu));
+          float *g_out = dst + g * 64u;
+          for (std::uint64_t i = 0; i < 64u; ++i) {
+            const std::uint64_t c = g * 64u + i;
+            const auto nib = static_cast<std::uint8_t>(
+                (c_row[c / 2u] >> ((c & 1u) * 4u)) & 0x0Fu);
+            const std::uint32_t u_s = (ms_u >> (16u + (i / 16u) * 4u)) & 0x0Fu;
+            const int q_i8 =
+                static_cast<int>(decode_mivfp4_unit_i8(nib, is_gauss)) *
+                static_cast<int>(u_s);
+            g_out[i] = static_cast<float>(q_i8) * super_sc;
+          }
+        }
+      }
+    }
   } else {
     // 3. oQ Affine (q3/q4/q5/q6/q8, g64/g128) — untiled, v1 tiled, and v2 lane-permuted
     const auto af = parse_affine_format(w.format);
@@ -1501,6 +1742,7 @@ void dequantize_miv_weight_rows_f32_into(
       const std::uint64_t bn = total_parent_rows >= 65536u ? 32u : 16u;
       const std::uint64_t padded_n = ((total_parent_rows + bn - 1u) / bn) * bn;
       const std::uint64_t groups64 = K / 64u;
+      const std::uint64_t groups_phys = padded_k / 64u;
       const auto codes = plane_span(require_view_plane(w, "nax_codes"));
       const auto sb = plane_span(require_view_plane(w, "nax_sb"));
       std::span<const std::byte> high{};
@@ -1513,7 +1755,7 @@ void dequantize_miv_weight_rows_f32_into(
       for (std::uint64_t lr = 0; lr < row_count; ++lr) {
         const std::uint64_t r = w.row_start + row_start + lr;
         const std::uint64_t rn = r % bn;
-        const std::uint64_t row_tile_base = (r / bn) * groups64;
+        const std::uint64_t row_tile_base = (r / bn) * groups_phys;
         float *dst = out_ptr + static_cast<std::size_t>(lr * K);
         for (std::uint64_t g = 0; g < groups64; ++g) {
           const std::uint64_t tile_idx = row_tile_base + g;
@@ -1921,6 +2163,133 @@ AneGroup64Int8Weight quantize_f32_to_g64_int8(std::span<const float> weights,
 AneGroup64Int8Weight extract_miv_weight_slice_g64_int8(
     const MaterializedWeightView &weight, std::uint64_t row_start,
     std::uint64_t row_count) {
+  // Zero-requantization symmetric G=64 INT8 fast path for unrotated mivfp4:
+  // unit_i8 * u_s already lies in [-126, +126] with zero-point = 0!
+  if ((weight.format == "mivfp4_e2m1_g64_s16_v1" ||
+       weight.format == "mivfp4_gauss_g64_s16_v1") &&
+      !weight.has_fwht64()) {
+    if (!ane_weight_view_supported(weight)) {
+      throw std::invalid_argument(
+          "unsupported .miv weight view for ANE: " + weight.name);
+    }
+    if (row_count == 0 || row_start > weight.row_count ||
+        row_count > weight.row_count - row_start) {
+      throw std::out_of_range("ANE weight extraction row range out of bounds: " +
+                              weight.name);
+    }
+    const bool is_gauss = (weight.format == "mivfp4_gauss_g64_s16_v1");
+    const std::uint64_t K = weight.in_features;
+    const std::uint64_t ng = K / kAneGroupSize;
+    const std::uint64_t groups_phys = weight.padded_k / kAneGroupSize;
+    const std::uint64_t total_parent_rows = weight.parent_shape[0];
+
+    AneGroup64Int8Weight q;
+    q.rows = static_cast<std::uint32_t>(row_count);
+    q.in_features = static_cast<std::uint32_t>(K);
+    q.group_size = kAneGroupSize;
+    q.data.resize(static_cast<std::size_t>(row_count * K));
+    q.scale.resize(static_cast<std::size_t>(row_count * ng));
+    q.offset.assign(static_cast<std::size_t>(row_count * ng), 0);
+
+    bool exact_fp16_scales = true;
+    auto check_and_encode_scale = [&](float sc, std::uint16_t &out_h) -> bool {
+      if (!std::isfinite(sc)) {
+        return false;
+      }
+      if (sc == 0.0f) {
+        out_h = float_to_f16_bits(1.0f);
+        return true;
+      }
+      const float a = std::abs(sc);
+      if (a < 6.103515625e-5f || a > 65504.0f) {
+        return false;
+      }
+      out_h = float_to_f16_bits(sc);
+      return true;
+    };
+
+    if (weight.layout == "mivfp4_nax_lane_g64_v2") {
+      const std::uint64_t bn = total_parent_rows >= 65536u ? 32u : 16u;
+      const std::uint64_t padded_n = ((total_parent_rows + bn - 1u) / bn) * bn;
+      const auto codes = plane_span(require_view_plane(weight, "nax_codes"));
+      const auto ms = plane_span(require_view_plane(weight, "nax_ms"));
+      for (std::uint64_t lr = 0; lr < row_count && exact_fp16_scales; ++lr) {
+        const std::uint64_t r = weight.row_start + row_start + lr;
+        const std::uint64_t rn = r % bn;
+        const std::uint64_t row_tile_base = (r / bn) * groups_phys;
+        for (std::uint64_t g = 0; g < ng; ++g) {
+          const std::uint32_t ms_u =
+              load_u32_le(ms.data() + (g * padded_n + r) * 4u);
+          const float super_sc =
+              bf16_to_float(static_cast<std::uint16_t>(ms_u & 0xFFFFu));
+          std::uint16_t sc_h = 0u;
+          if (!check_and_encode_scale(super_sc, sc_h)) {
+            exact_fp16_scales = false;
+            break;
+          }
+          q.scale[static_cast<std::size_t>(lr * ng + g)] = sc_h;
+          std::int8_t *q_dst =
+              q.data.data() + static_cast<std::size_t>(lr * K + g * 64u);
+          if (super_sc == 0.0f) {
+            std::memset(q_dst, 0, 64u);
+            continue;
+          }
+          const std::uint64_t tile_idx = row_tile_base + g;
+          const auto *cp = reinterpret_cast<const std::uint8_t *>(
+              codes.data() + tile_idx * (bn * 32u) + rn * 32u);
+          for (std::uint64_t c = 0; c < 64u; ++c) {
+            const std::uint64_t slot = ane_pi64(c);
+            const auto nib = static_cast<std::uint8_t>(
+                (cp[slot / 2u] >> ((slot & 1u) * 4u)) & 0x0Fu);
+            const std::uint32_t u_s = (ms_u >> (16u + (c / 16u) * 4u)) & 0x0Fu;
+            q_dst[c] = static_cast<std::int8_t>(
+                static_cast<int>(decode_mivfp4_unit_i8(nib, is_gauss)) *
+                static_cast<int>(u_s));
+          }
+        }
+      }
+    } else {
+      const auto codes = plane_span(require_view_plane(weight, "codes"));
+      const auto ms = plane_span(require_view_plane(weight, "ms"));
+      const std::uint64_t code_row = weight.padded_k / 2u;
+      const std::uint64_t ms_row = groups_phys * 4u;
+      for (std::uint64_t lr = 0; lr < row_count && exact_fp16_scales; ++lr) {
+        const std::uint64_t r = weight.row_start + row_start + lr;
+        const auto *c_row =
+            reinterpret_cast<const std::uint8_t *>(codes.data() + r * code_row);
+        const auto *m_row = ms.data() + r * ms_row;
+        for (std::uint64_t g = 0; g < ng; ++g) {
+          const std::uint32_t ms_u = load_u32_le(m_row + g * 4u);
+          const float super_sc =
+              bf16_to_float(static_cast<std::uint16_t>(ms_u & 0xFFFFu));
+          std::uint16_t sc_h = 0u;
+          if (!check_and_encode_scale(super_sc, sc_h)) {
+            exact_fp16_scales = false;
+            break;
+          }
+          q.scale[static_cast<std::size_t>(lr * ng + g)] = sc_h;
+          std::int8_t *q_dst =
+              q.data.data() + static_cast<std::size_t>(lr * K + g * 64u);
+          if (super_sc == 0.0f) {
+            std::memset(q_dst, 0, 64u);
+            continue;
+          }
+          for (std::uint64_t i = 0; i < 64u; ++i) {
+            const std::uint64_t c = g * 64u + i;
+            const auto nib = static_cast<std::uint8_t>(
+                (c_row[c / 2u] >> ((c & 1u) * 4u)) & 0x0Fu);
+            const std::uint32_t u_s = (ms_u >> (16u + (i / 16u) * 4u)) & 0x0Fu;
+            q_dst[i] = static_cast<std::int8_t>(
+                static_cast<int>(decode_mivfp4_unit_i8(nib, is_gauss)) *
+                static_cast<int>(u_s));
+          }
+        }
+      }
+    }
+    if (exact_fp16_scales) {
+      return q;
+    }
+  }
   const auto f32 = dequantize_miv_weight_slice_f32(weight, row_start, row_count);
   return quantize_f32_to_g64_int8(
       f32, static_cast<std::uint32_t>(row_count),
@@ -2385,10 +2754,10 @@ public:
                  threadsPerThreadgroup:MTLSizeMake(8u, 32u, 1u)];
     } else if (target.mode == AneUnpackMode::Fwht64A8) {
       if (target.primary_buf == nullptr || target.aux0_buf == nullptr ||
-          target.aux1_buf == nullptr) {
+          (!target.skip_ra && target.aux1_buf == nullptr)) {
         [unpack_enc endEncoding];
         throw std::invalid_argument(
-            "ANE Fwht64A8 unpack requires qa, sa, and ra buffers");
+            "ANE Fwht64A8 unpack requires qa, sa, and (unless skip_ra) ra buffers");
       }
       if ((info.split.ane_total_rows % 64u) != 0u || (out_stride % 64u) != 0u ||
           (target.dst_col_offset % 64u) != 0u) {
@@ -2398,7 +2767,10 @@ public:
       }
       id<MTLBuffer> qa_buf = (__bridge id<MTLBuffer>)target.primary_buf;
       id<MTLBuffer> sa_buf = (__bridge id<MTLBuffer>)target.aux0_buf;
-      id<MTLBuffer> ra_buf = (__bridge id<MTLBuffer>)target.aux1_buf;
+      id<MTLBuffer> ra_buf =
+          target.skip_ra ? qa_buf : (__bridge id<MTLBuffer>)target.aux1_buf;
+      const std::uint64_t ra_offset =
+          target.skip_ra ? target.primary_offset : target.aux1_offset;
       const AneUnpackQuantParamsHost unpack_p{
           T,
           eff_mp,
@@ -2406,7 +2778,7 @@ public:
           dual ? info.split.die_rows : 0u,
           out_stride,
           target.dst_col_offset,
-          0u,
+          target.skip_ra ? 1u : 0u,
           0u,
       };
       if (dual) {
@@ -2415,14 +2787,14 @@ public:
         [unpack_enc setBuffer:bind1.out_bufs[slot] offset:0 atIndex:1];
         [unpack_enc setBuffer:qa_buf offset:target.primary_offset atIndex:2];
         [unpack_enc setBuffer:sa_buf offset:target.aux0_offset atIndex:3];
-        [unpack_enc setBuffer:ra_buf offset:target.aux1_offset atIndex:4];
+        [unpack_enc setBuffer:ra_buf offset:ra_offset atIndex:4];
         [unpack_enc setBytes:&unpack_p length:sizeof(unpack_p) atIndex:5];
       } else {
         [unpack_enc setComputePipelineState:unpack_a8_single_pso_];
         [unpack_enc setBuffer:bind0.out_bufs[slot] offset:0 atIndex:0];
         [unpack_enc setBuffer:qa_buf offset:target.primary_offset atIndex:1];
         [unpack_enc setBuffer:sa_buf offset:target.aux0_offset atIndex:2];
-        [unpack_enc setBuffer:ra_buf offset:target.aux1_offset atIndex:3];
+        [unpack_enc setBuffer:ra_buf offset:ra_offset atIndex:3];
         [unpack_enc setBytes:&unpack_p length:sizeof(unpack_p) atIndex:4];
       }
       const MTLSize unpack_tg =
@@ -2909,6 +3281,10 @@ std::string AneDualOffloadEngine::compute_cache_key(
       oss << "+" << s.up_weight->object_id << ":" << s.up_weight->format
           << ":" << s.up_weight->input_transform;
     }
+    if (s.down_weight.has_value()) {
+      oss << "+" << s.down_weight->object_id << ":" << s.down_weight->format
+          << ":" << s.down_weight->input_transform;
+    }
   }
   return sha256_hex_string(oss.str());
 }
@@ -2937,10 +3313,11 @@ std::unique_ptr<AneDualOffloadEngine> AneDualOffloadEngine::build(
           "Strict GDN recurrence exclusion violated by ANE weight tensor: " +
           spec.weight.name);
     }
-    if (spec.role == AneProjectionRole::MlpGateUpSwiGlu) {
+    if (spec.role == AneProjectionRole::MlpGateUpSwiGlu ||
+        spec.role == AneProjectionRole::MoeSharedExpertFfn) {
       if (!spec.up_weight.has_value()) {
         throw std::invalid_argument(
-            "MlpGateUpSwiGlu spec missing up_weight: " + spec.name);
+            "Fused SwiGLU / SharedExpert spec missing up_weight: " + spec.name);
       }
       if (!spec.up_weight->name.empty() &&
           !ane_stage_role_eligible(spec.up_weight->name)) {
@@ -2951,7 +3328,23 @@ std::unique_ptr<AneDualOffloadEngine> AneDualOffloadEngine::build(
       if (spec.up_weight->row_count != spec.weight.row_count ||
           spec.up_weight->in_features != spec.weight.in_features) {
         throw std::invalid_argument(
-            "MlpGateUpSwiGlu gate/up shape mismatch: " + spec.name);
+            "Fused SwiGLU / SharedExpert gate/up shape mismatch: " + spec.name);
+      }
+    }
+    if (spec.role == AneProjectionRole::MoeSharedExpertFfn) {
+      if (!spec.down_weight.has_value()) {
+        throw std::invalid_argument(
+            "MoeSharedExpertFfn spec missing down_weight: " + spec.name);
+      }
+      if (!spec.down_weight->name.empty() &&
+          !ane_stage_role_eligible(spec.down_weight->name)) {
+        throw std::invalid_argument(
+            "Strict GDN recurrence exclusion violated by ANE down_weight tensor: " +
+            spec.down_weight->name);
+      }
+      if (spec.down_weight->in_features != spec.weight.row_count) {
+        throw std::invalid_argument(
+            "MoeSharedExpertFfn down_weight in_features mismatch: " + spec.name);
       }
     }
   }
@@ -2999,37 +3392,88 @@ std::unique_ptr<AneDualOffloadEngine> AneDualOffloadEngine::build(
 
   for (const auto &spec : specs) {
     if (config.mlp_swiglu_only &&
-        spec.role != AneProjectionRole::MlpGateUpSwiGlu) {
+        spec.role != AneProjectionRole::MlpGateUpSwiGlu &&
+        spec.role != AneProjectionRole::MoeSharedExpertFfn) {
       continue;
     }
     if (!ane_weight_view_supported(spec.weight)) {
       continue;
     }
-    if (spec.role == AneProjectionRole::MlpGateUpSwiGlu &&
+    if ((spec.role == AneProjectionRole::MlpGateUpSwiGlu ||
+         spec.role == AneProjectionRole::MoeSharedExpertFfn) &&
         !ane_weight_view_supported(*spec.up_weight)) {
       continue;
     }
-    const auto out_features = static_cast<std::uint32_t>(spec.weight.row_count);
-    const auto in_features =
-        static_cast<std::uint32_t>(spec.weight.in_features);
-    if (config.max_in_features > 0u && in_features > config.max_in_features) {
-      continue;
-    }
-    const AneChannelSplit split = compute_ane_channel_split(
-        out_features, target_alpha, active_dies, config.max_alpha);
-    if (!split.enabled()) {
+    if (spec.role == AneProjectionRole::MoeSharedExpertFfn &&
+        !ane_weight_view_supported(*spec.down_weight)) {
       continue;
     }
 
-    const std::uint32_t mult =
-        (spec.role == AneProjectionRole::MlpGateUpSwiGlu) ? 2u : 1u;
-    const std::uint64_t ng = in_features / kAneGroupSize;
-    const std::uint64_t single_w_bytes =
-        config.use_fp16_weights
-            ? (static_cast<std::uint64_t>(split.die_rows) * in_features * 2u + 128u)
-            : (static_cast<std::uint64_t>(split.die_rows) * in_features +
-               static_cast<std::uint64_t>(split.die_rows) * ng * 3u + 3u * 128u);
-    const std::uint64_t op_bytes = single_w_bytes * mult;
+    const auto in_features =
+        static_cast<std::uint32_t>(spec.weight.in_features);
+    AneChannelSplit split{};
+    std::uint64_t op_bytes = 0u;
+
+    if (spec.role == AneProjectionRole::MoeSharedExpertFfn) {
+      const auto shared_f = static_cast<std::uint32_t>(spec.weight.row_count);
+      const auto total_out =
+          static_cast<std::uint32_t>(spec.down_weight->row_count);
+      if ((shared_f % kAneGroupSize) != 0u ||
+          total_out < active_dies * kAneRowAlign ||
+          (total_out % (active_dies * kAneRowAlign)) != 0u) {
+        continue;
+      }
+      if (config.max_in_features > 0u &&
+          (in_features > config.max_in_features ||
+           shared_f > config.max_in_features)) {
+        continue;
+      }
+      split.total_out_features = total_out;
+      split.active_dies = active_dies;
+      split.die_rows = total_out / active_dies;
+      split.ane_total_rows = total_out;
+      split.gpu_row_offset = total_out;
+      split.gpu_rows = 0u;
+      split.effective_alpha = 1.0;
+
+      const std::uint64_t ng_in = in_features / kAneGroupSize;
+      const std::uint64_t ng_mid = shared_f / kAneGroupSize;
+      const std::uint64_t gu_bytes =
+          config.use_fp16_weights
+              ? (static_cast<std::uint64_t>(shared_f) * in_features * 2u + 128u)
+              : (static_cast<std::uint64_t>(shared_f) * in_features +
+                 static_cast<std::uint64_t>(shared_f) * ng_in * 3u + 3u * 128u);
+      const std::uint64_t dn_bytes =
+          config.use_fp16_weights
+              ? (static_cast<std::uint64_t>(split.die_rows) * shared_f * 2u +
+                 128u)
+              : (static_cast<std::uint64_t>(split.die_rows) * shared_f +
+                 static_cast<std::uint64_t>(split.die_rows) * ng_mid * 3u +
+                 3u * 128u);
+      op_bytes = gu_bytes * 2u + dn_bytes;
+    } else {
+      const auto out_features =
+          static_cast<std::uint32_t>(spec.weight.row_count);
+      if (config.max_in_features > 0u && in_features > config.max_in_features) {
+        continue;
+      }
+      split = compute_ane_channel_split(
+          out_features, target_alpha, active_dies, config.max_alpha);
+      if (!split.enabled()) {
+        continue;
+      }
+      const std::uint32_t mult =
+          (spec.role == AneProjectionRole::MlpGateUpSwiGlu) ? 2u : 1u;
+      const std::uint64_t ng = in_features / kAneGroupSize;
+      const std::uint64_t single_w_bytes =
+          config.use_fp16_weights
+              ? (static_cast<std::uint64_t>(split.die_rows) * in_features * 2u +
+                 128u)
+              : (static_cast<std::uint64_t>(split.die_rows) * in_features +
+                 static_cast<std::uint64_t>(split.die_rows) * ng * 3u +
+                 3u * 128u);
+      op_bytes = single_w_bytes * mult;
+    }
 
     // Respect per-die total resident cap (< 4.0 GiB ANE address window).
     if (total_per_die_bytes + op_bytes > config.max_total_bytes_per_die) {
@@ -3132,12 +3576,26 @@ std::unique_ptr<AneDualOffloadEngine> AneDualOffloadEngine::build(
       impl->stats_.active_die_count = 1u;
       for (auto &info : impl->ops_) {
         info.split.active_dies = 1u;
-        info.split.ane_total_rows = info.split.die_rows;
-        info.split.gpu_row_offset = info.split.die_rows;
-        info.split.gpu_rows = info.split.total_out_features - info.split.die_rows;
-        info.split.effective_alpha =
-            static_cast<double>(info.split.ane_total_rows) /
-            static_cast<double>(info.split.total_out_features);
+        if (info.role == AneProjectionRole::MoeSharedExpertFfn) {
+          info.split.die_rows = info.split.total_out_features;
+          info.split.ane_total_rows = info.split.total_out_features;
+          info.split.gpu_row_offset = info.split.total_out_features;
+          info.split.gpu_rows = 0u;
+          info.split.effective_alpha = 1.0;
+        } else {
+          info.split.ane_total_rows = info.split.die_rows;
+          info.split.gpu_row_offset = info.split.die_rows;
+          info.split.gpu_rows =
+              info.split.total_out_features - info.split.die_rows;
+          info.split.effective_alpha =
+              static_cast<double>(info.split.ane_total_rows) /
+              static_cast<double>(info.split.total_out_features);
+        }
+      }
+      for (auto &sh : shards) {
+        for (auto &sinfo : sh.infos) {
+          sinfo = impl->ops_[sinfo.op_id];
+        }
       }
       compile_all_dies(1u, false);
       impl->stats_.status_message =
@@ -3175,6 +3633,9 @@ std::unique_ptr<AneDualOffloadEngine> AneDualOffloadEngine::build_from_model(
     const LayerStageRecord *mlp_gate = nullptr;
     const LayerStageRecord *mlp_up = nullptr;
     const LayerStageRecord *mlp_down = nullptr;
+    const LayerStageRecord *moe_shared_gate = nullptr;
+    const LayerStageRecord *moe_shared_up = nullptr;
+    const LayerStageRecord *moe_shared_down = nullptr;
     const LayerStageRecord *gdn_z = nullptr;
     const LayerStageRecord *gdn_out = nullptr;
     const LayerStageRecord *attn_o = nullptr;
@@ -3198,6 +3659,14 @@ std::unique_ptr<AneDualOffloadEngine> AneDualOffloadEngine::build_from_model(
         } else if (stage.role == "mlp_down") {
           mlp_down = &stage;
         }
+      } else {
+        if (stage.role == "moe_shared_mlp_gate") {
+          moe_shared_gate = &stage;
+        } else if (stage.role == "moe_shared_mlp_up") {
+          moe_shared_up = &stage;
+        } else if (stage.role == "moe_shared_mlp_down") {
+          moe_shared_down = &stage;
+        }
       }
       if (layer.type == LayerType::linear_attention) {
         if (stage.role == "gdn_z") {
@@ -3212,7 +3681,7 @@ std::unique_ptr<AneDualOffloadEngine> AneDualOffloadEngine::build_from_model(
       }
     }
 
-    // Add ONLY the 5 eligible non-recurrent projections in execution order.
+    // Add ONLY the eligible non-recurrent projections in execution order.
     if (gdn_z != nullptr) {
       specs.push_back(AneOffloadOpSpec{
           .layer_index = layer.layer,
@@ -3252,6 +3721,17 @@ std::unique_ptr<AneDualOffloadEngine> AneDualOffloadEngine::build_from_model(
           .role = AneProjectionRole::MlpDown,
           .name = mlp_down->object_name,
           .weight = model.parent_view(mlp_down->object_id),
+      });
+    }
+    if (moe_shared_gate != nullptr && moe_shared_up != nullptr &&
+        moe_shared_down != nullptr) {
+      specs.push_back(AneOffloadOpSpec{
+          .layer_index = layer.layer,
+          .role = AneProjectionRole::MoeSharedExpertFfn,
+          .name = "moe_shared_expert_ffn",
+          .weight = model.parent_view(moe_shared_gate->object_id),
+          .up_weight = model.parent_view(moe_shared_up->object_id),
+          .down_weight = model.parent_view(moe_shared_down->object_id),
       });
     }
   }

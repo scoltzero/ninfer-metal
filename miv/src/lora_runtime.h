@@ -113,6 +113,32 @@ using detail::forward::words;
 
 inline U64 align_256(U64 v) noexcept { return (v + 255ULL) & ~255ULL; }
 inline U32 align_16(U32 v) noexcept { return ((v + 15U) / 16U) * 16U; }
+inline U32 align_64(U32 v) noexcept { return ((v + 63U) / 64U) * 64U; }
+
+inline std::vector<float> pad_lora_a_cols(std::span<const float> a_src,
+                                          U32 rank, U32 src_k, U32 dst_k) {
+  if (src_k == dst_k) {
+    return std::vector<float>(a_src.begin(), a_src.end());
+  }
+  std::vector<float> out(std::size_t(rank) * dst_k, 0.0F);
+  for (U32 ri = 0U; ri < rank; ++ri) {
+    std::memcpy(out.data() + std::size_t(ri) * dst_k,
+                a_src.data() + std::size_t(ri) * src_k,
+                std::size_t(src_k) * sizeof(float));
+  }
+  return out;
+}
+
+inline std::vector<float> pad_lora_b_rows(std::span<const float> b_src,
+                                          U32 src_n, U32 dst_n, U32 rank) {
+  if (src_n == dst_n) {
+    return std::vector<float>(b_src.begin(), b_src.end());
+  }
+  std::vector<float> out(std::size_t(dst_n) * rank, 0.0F);
+  std::memcpy(out.data(), b_src.data(),
+              std::size_t(src_n) * rank * sizeof(float));
+  return out;
+}
 
 // Normalized involutive FWHT-64 (H_64 = (1/8) * H_tilde_64, H_64^2 = I_64) along
 // each 64-element block of rows in a row-major [rows, k] FP32 matrix.
@@ -250,41 +276,47 @@ inline std::shared_ptr<QwenMergedLoraOverrides> build_merged_lora_overrides(
   for (const auto &u : adapter.updates) {
     const U32 obj_id = resolve_target_object_id(catalog, u.target);
     MaterializedWeightView bw = weights.parent_view(obj_id);
-    if (bw.parent_shape.size() != 2 || bw.row_count != u.out_features ||
-        bw.in_features != u.in_features) {
+    const bool n_ok =
+        (bw.row_count == u.out_features) ||
+        (bw.row_count > u.out_features && bw.row_count == align_64(u.out_features));
+    const bool k_ok =
+        (bw.in_features == u.in_features) ||
+        (bw.in_features > u.in_features && bw.in_features == align_64(u.in_features));
+    if (bw.parent_shape.size() != 2 || !n_ok || !k_ok) {
       throw std::invalid_argument("LoRA target geometry mismatch against "
                                   "materialized weight '" +
                                   bw.name + "'");
     }
-    if ((u.in_features % 64U) != 0U) {
+    const U32 n = static_cast<U32>(bw.row_count);
+    const U32 k = static_cast<U32>(bw.in_features);
+    const U32 k_merge = align_64(k);
+    if (k_merge != k && bw.padded_k < k_merge) {
       throw std::invalid_argument(
-          "LoRA merge mode requires projection in_features divisible by 64 (" +
+          "LoRA merge mode requires projection padded_k divisible by 64 (" +
           bw.name + ")");
     }
-    const U32 n = u.out_features;
-    const U32 k = u.in_features;
     const U32 bn = (n >= 65536U) ? 32U : 16U;
     const U32 padded_n = ((n + bn - 1U) / bn) * bn;
-    const bool use_nax_tiled = nax_eligible && k >= 512U;
-    const U32 dst_padded_k = ((k + 127U) / 128U) * 128U;
+    const bool use_nax_tiled = nax_eligible && k_merge >= 512U && (k % 64U) == 0U;
+    const U32 dst_padded_k = ((k_merge + 127U) / 128U) * 128U;
     const U64 code_bytes =
-        use_nax_tiled ? mul(padded_n, k) : mul(n, dst_padded_k);
+        use_nax_tiled ? mul(padded_n, k_merge) : mul(n, dst_padded_k);
     const U64 sb_bytes = use_nax_tiled
-                             ? mul(mul(padded_n, k / 64U), 4U)
+                             ? mul(mul(padded_n, k_merge / 64U), 4U)
                              : mul(mul(n, dst_padded_k / 64U), 2U);
 
     const U64 a_off = align_256(staging_bytes);
-    const U64 a_bytes = U64(u.a_f32.size()) * sizeof(float);
+    const U64 a_bytes = mul(mul(u.rank, k_merge), sizeof(float));
     staging_bytes = a_off + a_bytes;
     const U64 b_off = align_256(staging_bytes);
-    const U64 b_bytes = U64(u.b_f32.size()) * sizeof(float);
+    const U64 b_bytes = mul(mul(n, u.rank), sizeof(float));
     staging_bytes = b_off + b_bytes;
 
     jobs.push_back(MergeJob{
         .upd = &u,
         .base_w = std::move(bw),
         .n = n,
-        .k = k,
+        .k = k_merge,
         .bn = bn,
         .padded_n = padded_n,
         .use_nax_tiled = use_nax_tiled,
@@ -308,19 +340,18 @@ inline std::shared_ptr<QwenMergedLoraOverrides> build_merged_lora_overrides(
   MetalBuffer staging = ctx.make_buffer(align_256(staging_bytes));
   staging.zero();
   for (const auto &job : jobs) {
+    std::vector<float> a_pad = pad_lora_a_cols(
+        job.upd->a_f32, job.upd->rank, job.upd->in_features, job.k);
     if (job.base_w.has_fwht64()) {
-      std::vector<float> a_rot = job.upd->a_f32;
-      fwht64_inplace_rows_f32(a_rot.data(), job.upd->rank, job.k);
-      ctx.upload_into(staging,
-                      std::as_bytes(std::span<const float>(a_rot)),
-                      job.a_off);
-    } else {
-      ctx.upload_into(staging,
-                      std::as_bytes(std::span<const float>(job.upd->a_f32)),
-                      job.a_off);
+      fwht64_inplace_rows_f32(a_pad.data(), job.upd->rank, job.k);
     }
     ctx.upload_into(staging,
-                    std::as_bytes(std::span<const float>(job.upd->b_f32)),
+                    std::as_bytes(std::span<const float>(a_pad)),
+                    job.a_off);
+    std::vector<float> b_pad = pad_lora_b_rows(
+        job.upd->b_f32, job.upd->out_features, job.n, job.upd->rank);
+    ctx.upload_into(staging,
+                    std::as_bytes(std::span<const float>(b_pad)),
                     job.b_off);
   }
   const Ref zero_ref{&staging, 0, 256ULL};
@@ -349,6 +380,19 @@ inline std::shared_ptr<QwenMergedLoraOverrides> build_merged_lora_overrides(
         base_kind = 1U;
         p0 = plane(bw, "data");
         p2 = plane(bw, "scale");
+      }
+    } else if (bw.format == "mivfp4_e2m1_g64_s16_v1" ||
+               bw.format == "mivfp4_gauss_g64_s16_v1") {
+      base_bits = (bw.format == "mivfp4_gauss_g64_s16_v1") ? 1U : 0U;
+      base_gs = 64U;
+      if (bw.layout == "mivfp4_nax_lane_g64_v2") {
+        base_kind = 7U;
+        p0 = plane(bw, "nax_codes");
+        p2 = plane(bw, "nax_ms");
+      } else {
+        base_kind = 6U;
+        p0 = plane(bw, "codes");
+        p2 = plane(bw, "ms");
       }
     } else if (const U32 abits = detail::forward::affine_nax_bits(bw.format);
                abits != 0U) {
@@ -528,6 +572,8 @@ inline std::shared_ptr<QwenBypassLoraRuntime> build_bypass_lora_runtime(
   struct ResolvedUpdate {
     const LoraProjectionUpdate *upd = nullptr;
     U32 object_id = 0;
+    U32 eff_n = 0;
+    U32 eff_k = 0;
     U32 r_slot = 16;
     U32 n_pad = 16;
     std::optional<QwenBypassGroupKind> group_kind;
@@ -543,16 +589,25 @@ inline std::shared_ptr<QwenBypassLoraRuntime> build_bypass_lora_runtime(
   for (const auto &u : adapter.updates) {
     const U32 obj_id = resolve_target_object_id(catalog, u.target);
     const auto bw = weights.parent_view(obj_id);
-    if (bw.parent_shape.size() != 2 || bw.row_count != u.out_features ||
-        bw.in_features != u.in_features) {
+    const bool n_ok =
+        (bw.row_count == u.out_features) ||
+        (bw.row_count > u.out_features && bw.row_count == align_64(u.out_features));
+    const bool k_ok =
+        (bw.in_features == u.in_features) ||
+        (bw.in_features > u.in_features && bw.in_features == align_64(u.in_features));
+    if (bw.parent_shape.size() != 2 || !n_ok || !k_ok) {
       throw std::invalid_argument("LoRA bypass target geometry mismatch on '" +
                                   bw.name + "'");
     }
+    const U32 eff_n = static_cast<U32>(bw.row_count);
+    const U32 eff_k = static_cast<U32>(bw.in_features);
     ResolvedUpdate item{
         .upd = &u,
         .object_id = obj_id,
+        .eff_n = eff_n,
+        .eff_k = eff_k,
         .r_slot = std::max<U32>(16U, align_16(u.rank)),
-        .n_pad = std::max<U32>(16U, align_16(u.out_features)),
+        .n_pad = std::max<U32>(16U, align_16(eff_n)),
     };
     if (!u.target.is_global) {
       const auto &role = u.target.role;
@@ -633,7 +688,7 @@ inline std::shared_ptr<QwenBypassLoraRuntime> build_bypass_lora_runtime(
       active_gkey = cur_gkey;
     }
     it.a_off = cursor;
-    it.a_bytes = mul(mul(it.r_slot, it.upd->in_features), 2U);
+    it.a_bytes = mul(mul(it.r_slot, it.eff_k), 2U);
     cursor += it.a_bytes;
     rt->max_r_slot = std::max(rt->max_r_slot, it.r_slot);
   }
@@ -653,17 +708,18 @@ inline std::shared_ptr<QwenBypassLoraRuntime> build_bypass_lora_runtime(
   for (const auto &it : items) {
     const auto &u = *it.upd;
     const U32 r = u.rank;
-    const U32 k = u.in_features;
-    const U32 n = u.out_features;
+    const U32 src_k = u.in_features;
+    const U32 dst_k = it.eff_k;
+    const U32 src_n = u.out_features;
     auto *a_dst = reinterpret_cast<std::uint16_t *>(host_slab.data() + it.a_off);
     for (U32 ri = 0; ri < r; ++ri) {
-      for (U32 ci = 0; ci < k; ++ci) {
-        a_dst[std::size_t(ri) * k + ci] =
-            lora_float_to_bf16_rne(u.a_f32[std::size_t(ri) * k + ci]);
+      for (U32 ci = 0; ci < src_k; ++ci) {
+        a_dst[std::size_t(ri) * dst_k + ci] =
+            lora_float_to_bf16_rne(u.a_f32[std::size_t(ri) * src_k + ci]);
       }
     }
     auto *b_dst = reinterpret_cast<std::uint16_t *>(host_slab.data() + it.b_off);
-    for (U32 ni = 0; ni < n; ++ni) {
+    for (U32 ni = 0; ni < src_n; ++ni) {
       for (U32 ri = 0; ri < r; ++ri) {
         b_dst[std::size_t(ni) * it.r_slot + ri] =
             lora_float_to_bf16_rne(u.b_f32[std::size_t(ni) * r + ri]);
@@ -685,8 +741,8 @@ inline std::shared_ptr<QwenBypassLoraRuntime> build_bypass_lora_runtime(
         it.object_id,
         QwenBypassLoraEntry{
             .object_id = it.object_id,
-            .n = u.out_features,
-            .k = u.in_features,
+            .n = it.eff_n,
+            .k = it.eff_k,
             .r_valid = u.rank,
             .r_slot = it.r_slot,
             .scale = u.scale,
@@ -698,7 +754,7 @@ inline std::shared_ptr<QwenBypassLoraRuntime> build_bypass_lora_runtime(
                        static_cast<U32>(*it.group_kind);
       auto &grp = rt->sibling_groups[gkey];
       if (grp.slices.empty()) {
-        grp.k = u.in_features;
+        grp.k = it.eff_k;
         grp.concat_a_ref = Ref{rt->weight_slab.get(), it.a_off, 0};
       }
       const U32 r_off = grp.total_r_slot;
@@ -707,7 +763,7 @@ inline std::shared_ptr<QwenBypassLoraRuntime> build_bypass_lora_runtime(
       grp.slices.push_back(QwenBypassSiblingSlice{
           .object_id = it.object_id,
           .part_index = it.part_index,
-          .n = u.out_features,
+          .n = it.eff_n,
           .r_valid = u.rank,
           .r_slot = it.r_slot,
           .r_slot_offset = r_off,

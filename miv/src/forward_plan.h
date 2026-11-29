@@ -544,6 +544,10 @@ public:
     return std::move(profile);
   }
 
+  [[nodiscard]] const MetalContext &metal_context() const noexcept {
+    return context;
+  }
+
   Profile profile;
   bool delegated_prefill = false;
 
@@ -689,6 +693,20 @@ select_linear_route(std::string_view format, U32 n, U32 k, U32 t,
     }
     return route;
   }
+  if (format == "mivfp4_e2m1_g64_s16_v1" ||
+      format == "mivfp4_gauss_g64_s16_v1") {
+    route.bits = (format == "mivfp4_gauss_g64_s16_v1") ? 41 : 40;
+    route.group = 64;
+    route.library = "row_exact";
+    route.function = (route.bits == 41) ? "omlx_m5_row_exact_mivfp4_gauss"
+                                        : "omlx_m5_row_exact_mivfp4_e2m1";
+    route.family = "row_exact_portable";
+    route.row_exact = true;
+    route.numeric_contract_id = "linear_row_exact_portable_v1";
+    route.row_exact_group =
+        "mivfp4.simd32.groupdot_scale_fma.v1/" + std::string(format);
+    return route;
+  }
   if (!format.starts_with("oq_affine_q"))
     throw std::invalid_argument("Qwen Linear format unsupported: " +
                                 std::string(format));
@@ -759,7 +777,7 @@ inline ForwardLinearSelection select_row_exact_linear_route(
     std::string_view format, U32 n, U32 k, U32 capacity) {
   // Validate the same physical format/geometry as the production selector.
   auto route = select_linear_route(format, n, k, capacity);
-  if (route.bits == 3)
+  if (route.bits == 3 || route.bits == 40 || route.bits == 41)
     return route;
   route.library = "row_exact";
   route.family = "row_exact_portable";
@@ -859,6 +877,10 @@ inline ForwardLinearDecision resolve_linear_route(
 inline std::string select_grouped_expert_kernel(std::string_view format) {
   if (format == "mxfp4_e2m1_g32_e8m0_v1")
     return "omlx_m5_mxfp4_moe_w4a16_grouped";
+  if (format == "mivfp4_e2m1_g64_s16_v1")
+    return "omlx_m5_mivfp4_e2m1_moe_w4a16_grouped";
+  if (format == "mivfp4_gauss_g64_s16_v1")
+    return "omlx_m5_mivfp4_gauss_moe_w4a16_grouped";
   if (!format.starts_with("oq_affine_q"))
     throw std::invalid_argument("Qwen expert format unsupported");
   const auto group_offset = format.find("_g");
@@ -899,6 +921,26 @@ inline void linear(Encoder &e, const MaterializedWeightView &w, Ref x, Ref y,
     const U32 pk_flags =
         U32(w.padded_k) | (w.has_fwht64() ? (1u << 31u) : 0u);
     e.dynamic(d, 4, words({n, k, pk_flags, t}), tokens_patch);
+    return;
+  }
+  if (w.layout == "mivfp4_nax_lane_g64_v2") {
+    const U32 padded_k = ((k + 63u) / 64u) * 64u;
+    const U32 bn = (n >= 65536u) ? 32u : 16u;
+    const U32 padded_n = ((n + bn - 1u) / bn) * bn;
+    const Ref ms = plane(w, "nax_ms");
+    if (ms.bytes < mul(mul(U64(padded_n), padded_k / 64u), 4u)) {
+      throw std::invalid_argument(
+          "Qwen pre-tiled mivfp4 nax_ms plane is smaller than required");
+    }
+    const U32 miv_bits =
+        (w.format == "mivfp4_gauss_g64_s16_v1") ? 41u : 40u;
+    const U32 bits_flags =
+        miv_bits | (1u << 30u) | (w.has_fwht64() ? (1u << 31u) : 0u);
+    const MetalDispatchSize pgrid{.width = U64((n + 3) / 4) * 128, .height = t};
+    auto &d = e.emit("qwen_forward", "omlx_m5_forward_pretiled_affine_linear",
+                     pgrid, {.width = 128},
+                     {x, plane(w, "nax_codes"), zero, ms, y});
+    e.dynamic(d, 5, words({n, k, bits_flags, t, 64u}), tokens_patch);
     return;
   }
   if (w.layout == "oq_nax_tiled_g64_v1" ||
@@ -968,6 +1010,12 @@ inline void linear(Encoder &e, const MaterializedWeightView &w, Ref x, Ref y,
     }
     return;
   }
+  if (route.bits == 40 || route.bits == 41) {
+    auto &d = e.emit(route.library, route.function, grid, {.width = 128},
+                     {x, plane(w, "codes"), plane(w, "ms"), y});
+    e.dynamic(d, 4, std::move(params), tokens_patch);
+    return;
+  }
   if (route.bits == 3) {
     auto &d = e.emit(route.library, route.function, grid, {.width = 128},
                      {x, plane(w, "low_2bit"), plane(w, "high_bit"),
@@ -1034,6 +1082,7 @@ inline void linear_swiglu(Encoder &e, const MaterializedWeightView &gate_w,
     throw std::invalid_argument("Qwen fused SwiGLU Linear geometry mismatch");
   }
   if (gate_w.layout == "mx_nax_tiled_bk128_v1" ||
+      gate_w.layout == "mivfp4_nax_lane_g64_v2" ||
       gate_w.layout == "oq_nax_tiled_g64_v1" ||
       gate_w.layout == "oq_nax_tiled_g128_v1" ||
       gate_w.layout == "oq_nax_lane_g64_v2" ||
@@ -1045,6 +1094,13 @@ inline void linear_swiglu(Encoder &e, const MaterializedWeightView &gate_w,
   auto params = words({n, k, U32(gate_w.padded_k), t});
   const MetalDispatchSize grid = linear_grid(route, gate_w.format, n, t);
   const std::string fn = route.function + "_swiglu";
+  if (route.bits == 40 || route.bits == 41) {
+    auto &d = e.emit(route.library, fn, grid, {.width = 128},
+                     {x, plane(gate_w, "codes"), plane(gate_w, "ms"),
+                      plane(up_w, "codes"), plane(up_w, "ms"), y});
+    e.dynamic(d, 6, std::move(params), 3);
+    return;
+  }
   if (gate_w.format == "mxfp4_e2m1_g32_e8m0_v1") {
     auto &d = e.emit(route.library, fn, grid, {.width = 128},
                      {x, plane(gate_w, "data"), plane(gate_w, "scale"),
@@ -1112,6 +1168,19 @@ inline void embedding_lookup(Encoder &e,
                      {token_ids, plane(embedding, "data"),
                       plane(embedding, "scale"), hidden});
     e.dynamic(d, 4, embed_params, tok_word);
+  } else if (embedding.format == "mivfp4_e2m1_g64_s16_v1" ||
+             embedding.format == "mivfp4_gauss_g64_s16_v1") {
+    const bool is_pretiled = (embedding.layout == "mivfp4_nax_lane_g64_v2");
+    std::vector<std::byte> miv_embed_params = words(
+        {v, 0, v, h, U32(embedding.padded_k), t, is_pretiled ? 1u : 0u, 0u});
+    const char *miv_fn = (embedding.format == "mivfp4_gauss_g64_s16_v1")
+                             ? "omlx_m5_embedding_mivfp4_gauss"
+                             : "omlx_m5_embedding_mivfp4_e2m1";
+    auto &d = e.emit(
+        "vocab", miv_fn, {.width = U64(t) * h}, {.width = 256},
+        {token_ids, plane(embedding, is_pretiled ? "nax_codes" : "codes"),
+         plane(embedding, is_pretiled ? "nax_ms" : "ms"), hidden});
+    e.dynamic(d, 4, miv_embed_params, tok_word);
   } else if (embedding.format.starts_with("oq_affine_q")) {
     U32 bits = std::stoul(embedding.format.substr(11));
     U32 group =

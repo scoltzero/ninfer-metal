@@ -18,12 +18,17 @@ final class QuantizationScreenVM {
     var imatrixStrict: Bool = false
     var advancedOpen: Bool = false
 
+    // MIVFP4 state (strictly 2 UI controls: target tier + SpinQuant+W4A8 closed-loop toggle)
+    var mivfp4Tier: String = "mivfp4e"
+    var mivfp4ClosedLoop: Bool = true
+
     // Server state
     private(set) var models: [OQModelInfo] = []
     private(set) var allModels: [OQModelInfo] = []
     private(set) var modelsLoaded: Bool = false
     private(set) var tasks: [OQTaskDTO] = []
     private(set) var estimate: OQEstimateResponse?
+    private(set) var mivfp4Estimate: MIVFP4EstimateResponse?
 
     // Upload state — covers the sheet + the Upload Tasks section. The token
     // is hydrated from Keychain on `start()` and re-written after a
@@ -42,6 +47,7 @@ final class QuantizationScreenVM {
 
     // UI state
     private(set) var isStarting: Bool = false
+    private(set) var isStartingMivfp4: Bool = false
     var lastError: String?
     var lastSuccess: String?
 
@@ -52,6 +58,8 @@ final class QuantizationScreenVM {
     @ObservationIgnored
     private var estimateDebounceTask: Task<Void, Never>?
     @ObservationIgnored
+    private var mivfp4EstimateDebounceTask: Task<Void, Never>?
+    @ObservationIgnored
     private var successClearTask: Task<Void, Never>?
 
     // Settings (no Codable persistence — form lives only while screen is open).
@@ -59,11 +67,65 @@ final class QuantizationScreenVM {
 
     // MARK: Derived
 
+    /// Unified source models shown in the Source dropdown: includes oQ full-precision
+    /// models plus FP8, MXFP4/NVFP4 (for lossless MIVFP4 transcode), and oQ4e (shown
+    /// so selecting it surfaces the explicit secondary-quantization guardrail).
+    var selectableSourceModels: [OQModelInfo] {
+        var seen = Set(models.map(\.path))
+        var combined = models
+        for item in allModels where !seen.contains(item.path) {
+            if let kind = item.mivfp4SourceKind,
+               ["fp8", "mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8", "oq_affine"].contains(kind) {
+                seen.insert(item.path)
+                combined.append(item)
+            }
+        }
+        return combined
+    }
+
+    var selectedSourceInfo: OQModelInfo? {
+        models.first(where: { $0.path == selectedModelPath })
+            ?? allModels.first(where: { $0.path == selectedModelPath })
+    }
+
+    var selectedSourceIsOQQuantizable: Bool {
+        models.contains(where: { $0.path == selectedModelPath })
+    }
+
+    var selectedMivfp4SourceKind: String {
+        if let kind = selectedSourceInfo?.mivfp4SourceKind, !kind.isEmpty {
+            return kind
+        }
+        return selectedSourceIsOQQuantizable ? "full_precision" : ""
+    }
+
+    var mivfp4IsOQAffineBlocked: Bool {
+        selectedMivfp4SourceKind == "oq_affine"
+    }
+
+    var mivfp4CanStart: Bool {
+        guard !selectedModelPath.isEmpty, !isStartingMivfp4, !mivfp4IsOQAffineBlocked else {
+            return false
+        }
+        let kind = selectedMivfp4SourceKind
+        if mivfp4Tier == "transcode" {
+            return ["mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8"].contains(kind)
+        }
+        return kind == "full_precision" || kind == "fp8"
+    }
+
+    var mivfp4SummaryText: String {
+        guard let est = mivfp4Estimate else { return "" }
+        let mem = est.memoryStreamingFormatted.map { " · 内存 ~\($0)" } ?? ""
+        return String(format: "预计 %.2f bpw · 产物 ~%@%@", est.effectiveBpw, est.outputSizeFormatted, mem)
+    }
+
     /// True iff the source model offers sensible sensitivity candidates
     /// (same model family at lower precision, etc.). The HTML hides the
     /// dropdown entirely when this is empty.
     var sensitivityCandidates: [OQModelInfo] {
-        guard let source = models.first(where: { $0.path == selectedModelPath })
+        guard let source = selectedSourceInfo,
+              ["full_precision", "fp8"].contains(selectedMivfp4SourceKind)
         else { return [] }
         return allModels.filter { m in
             m.path != selectedModelPath
@@ -73,7 +135,7 @@ final class QuantizationScreenVM {
     }
 
     var selectedIsVLM: Bool {
-        models.first(where: { $0.path == selectedModelPath })?.isVlm ?? false
+        selectedSourceInfo?.isVlm ?? false
     }
 
     var selectedSupportsOqh: Bool {
@@ -94,11 +156,11 @@ final class QuantizationScreenVM {
     }
 
     var selectedHasMTP: Bool {
-        models.first(where: { $0.path == selectedModelPath })?.hasMtpHeads ?? false
+        selectedSourceInfo?.hasMtpHeads ?? false
     }
 
     var selectedHasEngram: Bool {
-        models.first(where: { $0.path == selectedModelPath })?.modelType == "deepseek_v41"
+        selectedSourceInfo?.modelType == "deepseek_v41"
     }
 
     /// Estimate strip — memory pill. Mirrors `oqEstimatedMemory` in JS:
@@ -146,7 +208,20 @@ final class QuantizationScreenVM {
     func stop() {
         pollTask?.cancel(); pollTask = nil
         estimateDebounceTask?.cancel(); estimateDebounceTask = nil
+        mivfp4EstimateDebounceTask?.cancel(); mivfp4EstimateDebounceTask = nil
         successClearTask?.cancel(); successClearTask = nil
+    }
+
+    func handleSourceSelectionChanged(client: ModelToolsClient) {
+        sensitivityModelPath = ""
+        let kind = selectedMivfp4SourceKind
+        if ["mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8"].contains(kind) {
+            mivfp4Tier = "transcode"
+        } else if (kind == "full_precision" || kind == "fp8") && mivfp4Tier == "transcode" {
+            mivfp4Tier = "mivfp4e"
+        }
+        scheduleEstimateRefresh(client: client)
+        scheduleMivfp4EstimateRefresh(client: client)
     }
 
     // MARK: Loaders
@@ -247,7 +322,7 @@ final class QuantizationScreenVM {
     func scheduleEstimateRefresh(client: ModelToolsClient) {
         estimateDebounceTask?.cancel()
         estimate = nil
-        guard !selectedModelPath.isEmpty else { return }
+        guard !selectedModelPath.isEmpty, selectedSourceIsOQQuantizable else { return }
         let path = selectedModelPath
         let level = oqLevel
         let preserve = selectedHasMTP && preserveMtp
@@ -277,7 +352,78 @@ final class QuantizationScreenVM {
         }
     }
 
+    func scheduleMivfp4EstimateRefresh(client: ModelToolsClient) {
+        mivfp4EstimateDebounceTask?.cancel()
+        mivfp4Estimate = nil
+        guard mivfp4CanStart else { return }
+        let path = selectedModelPath
+        let tier = mivfp4Tier
+        let closedLoop = mivfp4ClosedLoop
+        let preserve = selectedHasMTP && preserveMtp
+        let sens = sensitivityModelPath
+        mivfp4EstimateDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            if Task.isCancelled { return }
+            do {
+                let est = try await client.estimateMIVFP4(
+                    modelPath: path,
+                    tier: tier,
+                    closedLoop: closedLoop,
+                    preserveMtp: preserve,
+                    sensitivityModelPath: sens
+                )
+                guard let self, !Task.isCancelled, self.selectedModelPath == path else { return }
+                self.mivfp4Estimate = est
+            } catch {
+                // Silent fallback while debouncing.
+            }
+        }
+    }
+
     // MARK: Actions
+
+    func startMivfp4Quantization(client: ModelToolsClient) {
+        guard mivfp4CanStart else { return }
+        isStartingMivfp4 = true
+        lastError = nil
+        lastSuccess = nil
+        let sourceInfo = selectedSourceInfo
+        let body = MIVFP4StartRequest(
+            modelPath: selectedModelPath,
+            tier: mivfp4Tier,
+            closedLoop: mivfp4ClosedLoop,
+            preserveMtp: selectedHasMTP && preserveMtp,
+            sensitivityModelPath: sensitivityModelPath,
+            dflash2ModelPath: sourceInfo?.dflash2CompanionPath ?? ""
+        )
+        let displayName = sourceInfo?.name ?? selectedModelPath
+        let tierLabel = mivfp4Tier == "transcode" ? "MIVFP4 (无损转码)" : mivfp4Tier.uppercased()
+        Task { [weak self] in
+            defer { Task { @MainActor [weak self] in self?.isStartingMivfp4 = false } }
+            do {
+                let resp = try await client.startMIVFP4Quantization(body)
+                await MainActor.run {
+                    guard let self else { return }
+                    if resp.success {
+                        self.lastSuccess = "已启动转换：\(displayName) → \(tierLabel)"
+                        self.scheduleSuccessClear()
+                    } else {
+                        self.lastError = String(localized: "quant.error.server_refused",
+                                                defaultValue: "Server refused the request",
+                                                comment: "Banner error when the server returned success=false for a quant start")
+                    }
+                }
+                await self?.loadTasks()
+                self?.startPollingIfNeeded()
+            } catch {
+                await MainActor.run {
+                    self?.lastError = String(localized: "quant.error.start_failed",
+                                             defaultValue: "Failed to start: \(error)",
+                                             comment: "Banner error when starting a quant job throws. Placeholder is the underlying error")
+                }
+            }
+        }
+    }
 
     func startQuantization(client: ModelToolsClient) {
         guard !selectedModelPath.isEmpty, !isStarting else { return }

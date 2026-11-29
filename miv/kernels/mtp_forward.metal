@@ -899,7 +899,7 @@ kernel void omlx_m5_mtp_latch_chain_step(
     device const uint *sampled_raw [[buffer(0)]],
     device const bfloat *norm_src [[buffer(1)]],
     device const bfloat *final_norm_w [[buffer(2)]],
-    device const float *rms_sq_buf [[buffer(3)]],
+    device const uint *rms_sq_buf [[buffer(3)]],
     device uint *proposal_out [[buffer(4)]],
     device uint *chain_token [[buffer(5)]],
     device bfloat *chain_hidden [[buffer(6)]],
@@ -920,8 +920,10 @@ kernel void omlx_m5_mtp_latch_chain_step(
   }
   if (params.write_chain != 0u && tid < params.hidden) {
     if (params.norm_from_sq != 0u) {
-      const float inv =
-          rsqrt(rms_sq_buf[params.sq_slot] * params.inv_k + params.eps);
+      const float sq_sum =
+          fma(float(rms_sq_buf[params.sq_slot * 2u + 1u]), 256.0f,
+              float(rms_sq_buf[params.sq_slot * 2u]) * 5.9604644775390625e-8f);
+      const float inv = rsqrt(sq_sum * params.inv_k + params.eps);
       const float v =
           float(norm_src[ulong(params.src_row) * params.hidden + tid]);
       const float w = float(final_norm_w[tid]) + params.w_off;

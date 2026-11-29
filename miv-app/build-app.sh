@@ -3,7 +3,7 @@
 set -euo pipefail
 
 project=$(cd "$(dirname "$0")" && pwd)
-repo=$(cd "$project/../.." && pwd)
+repo=$(cd "$project/.." && pwd)
 build="$repo/build/miv-app"
 dist="$repo/dist"
 runtime="${MIV_PYTHON_RUNTIME:-$repo/build/miv-python}"
@@ -25,7 +25,11 @@ licenses="$res/Licenses"
 icons="$stage/AppIcon.iconset"
 mkdir -p "$app/Contents/MacOS" "$core/bin" "$core/metallib" "$core/config" "$licenses" "$icons"
 install -m 755 "$swift_bin/MIVApp" "$app/Contents/MacOS/MIVApp"
-install -m 755 "$build/miv/ninfer-metal-serve" "$core/bin/ninfer-metal-serve"
+if [[ -f "$build/serve/ninfer-metal-serve" ]]; then
+    install -m 755 "$build/serve/ninfer-metal-serve" "$core/bin/ninfer-metal-serve"
+else
+    install -m 755 "$build/miv/ninfer-metal-serve" "$core/bin/ninfer-metal-serve"
+fi
 cp "$build/miv/metallib/"*.metallib "$core/metallib/"
 cp "$project/Packaging/Core/ninfer-metal.toml" "$core/config/"
 cp -R "$project/Packaging/Localizations/"*.lproj "$res/"

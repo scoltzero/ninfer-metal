@@ -116,8 +116,36 @@ inline float lora_unpack_base_elem(
     const float bi = lora_bf16_bits_to_float(biases[g_idx]);
     return fma(sc, float(code), bi);
   }
+  if (p.base_kind == 6u) {
+    // Untiled mivfp4_rowsplit_g64_v1 (base_bits: 0 = e2m1, 1 = gauss)
+    const ulong c_row = ulong(p.src_padded_k / 2u);
+    const ulong m_row = ulong(p.src_padded_k / 64u);
+    const uchar packed = p0[ulong(row) * c_row + (col >> 1u)];
+    const uint nib = (uint(packed) >> ((col & 1u) * 4u)) & 0xFu;
+    device const uint *ms = reinterpret_cast<device const uint *>(p2);
+    const uint ms_u = ms[ulong(row) * m_row + (col >> 6u)];
+    return omlx_m5_mivfp4_dequant_dyn_f32(nib, ms_u, (col >> 4u) & 3u,
+                                          p.base_bits);
+  }
+  if (p.base_kind == 7u) {
+    // Pre-tiled mivfp4_nax_lane_g64_v2 (base_bits: 0 = e2m1, 1 = gauss)
+    const uint groups = p.src_padded_k / 64u;
+    const uint g = col / 64u;
+    const uint off = col % 64u;
+    const uint slot = omlx_m5_pi64(off);
+    const uint rn = row % p.bn;
+    const ulong tile_idx = ulong(row / p.bn) * groups + g;
+    const uchar cb =
+        p0[tile_idx * (ulong(p.bn) * 32ul) + ulong(rn) * 32ul + slot / 2u];
+    const uint nib = (uint(cb) >> ((slot & 1u) * 4u)) & 0xFu;
+    device const uint *nax_ms = reinterpret_cast<device const uint *>(p2);
+    const uint ms_u = nax_ms[ulong(g) * p.padded_n + row];
+    return omlx_m5_mivfp4_dequant_dyn_f32(nib, ms_u, (off >> 4u) & 3u,
+                                          p.base_bits);
+  }
   // Tiled oq_nax_tiled_g{64,128}_v1 (base_kind == 4) or oq_nax_lane_g{64,128}_v2 (base_kind == 5)
-  const uint groups = p.k / 64u;
+  const uint phys_k = (p.src_padded_k >= p.k) ? p.src_padded_k : p.k;
+  const uint groups = phys_k / 64u;
   const uint g = col / 64u;
   const uint off = col % 64u;
   const uint slot = (p.base_kind == 5u) ? omlx_m5_pi64(off) : off;

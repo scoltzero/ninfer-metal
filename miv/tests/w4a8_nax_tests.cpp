@@ -2565,7 +2565,7 @@ Json test_miv2_fwht64_and_all_runtime_consumers(const MetalContext &ctx,
       {
         Encoder e(ctx, libs, 1u, "miv2.6f.mx.t1");
         e.begin_stage("qmv_t1");
-        auto &d = e.emit("row_exact", "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_t1",
+        auto &d = e.emit("row_exact", "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_fwht_t1",
                          {.width = U64((kN + 7u) / 8u) * 64u}, {.width = 64u},
                          {x_ref, Ref{pl->codes.buffer, pl->codes.offset, pl->codes.bytes},
                           Ref{pl->scales.buffer, pl->scales.offset, pl->scales.bytes}, y_a_ref});
@@ -2581,7 +2581,7 @@ Json test_miv2_fwht64_and_all_runtime_consumers(const MetalContext &ctx,
       {
         Encoder e(ctx, libs, 2u, "miv2.6f.mx.m2");
         e.begin_stage("qmv_m2");
-        auto &d = e.emit("row_exact", "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_m2",
+        auto &d = e.emit("row_exact", "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_fwht_m2",
                          {.width = U64((kN + 7u) / 8u) * 64u}, {.width = 64u},
                          {x_ref, Ref{pl->codes.buffer, pl->codes.offset, pl->codes.bytes},
                           Ref{pl->scales.buffer, pl->scales.offset, pl->scales.bytes}, y_a_ref});

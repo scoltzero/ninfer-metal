@@ -71,6 +71,8 @@ struct AneUnpackTarget {
   std::uint32_t dst_col_offset = 0;
   // Padded rows for Fwht64A8 / Fwht64A4 (0 => ((T + 63) / 64) * 64).
   std::uint32_t mp = 0;
+  // When true in Fwht64A8 mode (zero-mean mivfp4 consumer), skips simd_sum & ra_out writes.
+  bool skip_ra = false;
 };
 
 // Strictly allowlisted non-recurrent prefill projections eligible for Dual-ANE
@@ -81,11 +83,12 @@ struct AneUnpackTarget {
 //   self_attn.{q_proj, k_proj, v_proj} are NEVER represented here and are
 //   explicitly rejected by ane_stage_role_eligible().
 enum class AneProjectionRole : std::uint8_t {
-  MlpGateUpSwiGlu = 0, // Fused SiLU(gate_slice) * up_slice inside MIL procedure
-  MlpDown = 1,         // mlp.down_proj
-  GdnInProjZ = 2,      // linear_attn.in_proj_z (token-local output gate only)
-  GdnOutProj = 3,      // linear_attn.out_proj
-  AttnOProj = 4,       // self_attn.o_proj
+  MlpGateUpSwiGlu = 0,    // Fused SiLU(gate_slice) * up_slice inside MIL procedure
+  MlpDown = 1,            // mlp.down_proj
+  GdnInProjZ = 2,         // linear_attn.in_proj_z (token-local output gate only)
+  GdnOutProj = 3,         // linear_attn.out_proj
+  AttnOProj = 4,          // self_attn.o_proj
+  MoeSharedExpertFfn = 5, // Fused MoE shared_expert (gate + up + SwiGLU + down_slice)
 };
 
 [[nodiscard]] std::string_view to_string(AneProjectionRole role) noexcept;
@@ -133,6 +136,12 @@ struct AneChannelSplit {
     std::uint32_t out_features, double target_alpha, std::uint32_t active_dies,
     double max_alpha = kAneMaxAlpha,
     std::uint32_t min_gpu_rows = kAneRowAlign) noexcept;
+
+// Computes an 80-core NAX wave-snapped split ratio (where GPU rows align to whole
+// `gpu_cores * 3 * 64` resident waves and ANE trims the partial tail wave).
+[[nodiscard]] double compute_ane_wave_snapped_alpha(
+    std::uint32_t out_features, std::uint32_t gpu_cores,
+    std::uint32_t active_dies, double max_alpha = kAneMaxAlpha) noexcept;
 
 // Groupwise G=64 asymmetric INT8 weight representation consumed by MIL
 // constexpr_blockwise_shift_scale(data=int8[N,K], scale=fp16[N,K/64], offset=int8[N,K/64]).
@@ -185,10 +194,12 @@ struct AneOffloadOpSpec {
   std::uint32_t layer_index = 0;
   AneProjectionRole role = AneProjectionRole::MlpDown;
   std::string name;
-  // Primary weight (or gate_proj when role == MlpGateUpSwiGlu).
+  // Primary weight (or gate_proj when role == MlpGateUpSwiGlu / MoeSharedExpertFfn).
   MaterializedWeightView weight;
-  // Secondary weight (required iff role == MlpGateUpSwiGlu, holds up_proj).
-  std::optional<MaterializedWeightView> up_weight;
+  // Secondary weight (required iff role == MlpGateUpSwiGlu or MoeSharedExpertFfn, holds up_proj).
+  std::optional<MaterializedWeightView> up_weight = std::nullopt;
+  // Tertiary weight (required iff role == MoeSharedExpertFfn, holds shared_expert.down_proj).
+  std::optional<MaterializedWeightView> down_weight = std::nullopt;
 };
 
 // Resolved plan entry after 128-row alignment and bank sharding.

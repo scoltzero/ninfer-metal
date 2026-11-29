@@ -283,6 +283,10 @@ discover_serve_binary() {
   fi
   candidates+=(
     "${PROVIDERS_DEFAULT_DIR}/io.ninfer.metal/current/bin/ninfer-metal-serve"
+    "${REPO_ROOT}/build/release/serve/ninfer-metal-serve"
+    "./build/release/serve/ninfer-metal-serve"
+    "${REPO_ROOT}/build/miv-v001/serve/ninfer-metal-serve"
+    "./build/miv-v001/serve/ninfer-metal-serve"
     "${REPO_ROOT}/build/release/miv/ninfer-metal-serve"
     "./build/release/miv/ninfer-metal-serve"
     "${REPO_ROOT}/build/miv-v001/miv/ninfer-metal-serve"
@@ -339,6 +343,7 @@ discover_config_file() {
     "${PROVIDERS_DEFAULT_DIR}/io.ninfer.metal/current/config/ninfer-metal.toml"
     "${PARENT_DIR}/config/ninfer-metal.toml"
     "${BUNDLED_PROVIDERS_DIR}/io.ninfer.metal/current/config/ninfer-metal.toml"
+    "${REPO_ROOT}/serve/config/ninfer-metal.toml"
     "${REPO_ROOT}/omlx-extend/config/ninfer-metal.toml"
   )
   for cand in "${candidates[@]}"; do

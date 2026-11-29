@@ -20,6 +20,7 @@ enum class QwenArchitecture : std::uint8_t {
 enum class QwenQuantProfile : std::uint8_t {
   oq_affine,
   mxfp4,
+  mivfp4,
 };
 
 enum class TopologyProfileMode : std::uint8_t {

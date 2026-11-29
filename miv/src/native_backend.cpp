@@ -787,6 +787,17 @@ public:
     std::optional<ArtifactModel> artifact(
         ArtifactModel::open(artifact_path, false));
     reconcile_qwen_config_with_artifact(config, *artifact);
+    std::optional<std::filesystem::path> slot_target_rotation_basis_path;
+    if (artifact->summary().spinquant_r1) {
+      const std::string bname =
+          artifact->summary().rotation_basis_file.empty()
+              ? std::string("miv_rotation_basis.safetensors")
+              : artifact->summary().rotation_basis_file;
+      const auto basis_cand = artifact_path.parent_path() / bname;
+      if (std::filesystem::is_regular_file(basis_cand)) {
+        slot_target_rotation_basis_path = basis_cand;
+      }
+    }
     if (std::string cfg_reason;
         !QwenForward::supports_config(config, &cfg_reason)) {
       throw std::invalid_argument("Unsupported model config: " + cfg_reason);
@@ -949,6 +960,7 @@ public:
     // Classify trunk linear quantization family and resolve W4A4 safe
     // auto-fallback BEFORE planning prefill workspaces / execution hashes.
     {
+      std::size_t mivfp4_count = 0;
       std::size_t mxfp4_count = 0;
       std::size_t oq_affine_count = 0;
       std::size_t bf16_count = 0;
@@ -965,7 +977,10 @@ public:
             continue;
           }
           const auto &obj = artifact->object(st.object_id);
-          if (obj.format == "mxfp4_e2m1_g32_e8m0_v1") {
+          if (obj.format == "mivfp4_e2m1_g64_s16_v1" ||
+              obj.format == "mivfp4_gauss_g64_s16_v1") {
+            ++mivfp4_count;
+          } else if (obj.format == "mxfp4_e2m1_g32_e8m0_v1") {
             ++mxfp4_count;
           } else if (obj.format.starts_with("oq_affine_")) {
             ++oq_affine_count;
@@ -982,23 +997,33 @@ public:
           }
         }
       }
-      if (mxfp4_count > 0 && oq_affine_count == 0 && bf16_count == 0 &&
-          other_count == 0) {
-        model_quant_format = "mxfp4";
-      } else if (oq_affine_count > 0 && mxfp4_count == 0 && other_count == 0) {
-        model_quant_format = "oq_affine";
-      } else if (bf16_count > 0 && mxfp4_count == 0 && oq_affine_count == 0 &&
+      if (mivfp4_count > 0 && oq_affine_count == 0 && mxfp4_count == 0 &&
+          bf16_count == 0 && other_count == 0) {
+        model_quant_format = "mivfp4";
+      } else if (mivfp4_count > 0 && oq_affine_count > 0 && mxfp4_count == 0 &&
                  other_count == 0) {
+        model_quant_format = "mivfp4e";
+      } else if (mivfp4_count > 0 && oq_affine_count == 0 && mxfp4_count == 0 &&
+                 other_count == 0) {
+        model_quant_format = "mivfp4";
+      } else if (mxfp4_count > 0 && mivfp4_count == 0 && oq_affine_count == 0 &&
+                 bf16_count == 0 && other_count == 0) {
+        model_quant_format = "mxfp4";
+      } else if (oq_affine_count > 0 && mivfp4_count == 0 && mxfp4_count == 0 &&
+                 other_count == 0) {
+        model_quant_format = "oq_affine";
+      } else if (bf16_count > 0 && mivfp4_count == 0 && mxfp4_count == 0 &&
+                 oq_affine_count == 0 && other_count == 0) {
         model_quant_format = "bf16";
-      } else if (mxfp4_count > 0 || oq_affine_count > 0 || bf16_count > 0 ||
-                 other_count > 0) {
+      } else if (mivfp4_count > 0 || mxfp4_count > 0 || oq_affine_count > 0 ||
+                 bf16_count > 0 || other_count > 0) {
         model_quant_format = "mixed";
       } else {
         model_quant_format.clear();
       }
 
       const bool has_quantized_trunk =
-          (mxfp4_count > 0 || oq_affine_count > 0);
+          (mivfp4_count > 0 || mxfp4_count > 0 || oq_affine_count > 0);
       const bool force_apple10 = [] {
         const char *env = std::getenv("OMLX_M5_FORCE_NAX_APPLE10");
         return env != nullptr && std::string_view(env) == "1";
@@ -1032,7 +1057,11 @@ public:
       effective_linear_mode = options.prefill_linear_mode;
       prefill_linear_fallback = false;
       prefill_linear_fallback_reason.clear();
-      if (options.prefill_linear_mode == PrefillLinearMode::W4A4) {
+      if (options.prefill_linear_mode == PrefillLinearMode::Auto) {
+        effective_linear_mode = (mivfp4_count > 0 && w4a8_runtime_ok)
+                                    ? PrefillLinearMode::W4A8
+                                    : PrefillLinearMode::BFloat16;
+      } else if (options.prefill_linear_mode == PrefillLinearMode::W4A4) {
         if (model_quant_format != "mxfp4") {
           effective_linear_mode = (has_quantized_trunk && w4a8_runtime_ok)
                                       ? PrefillLinearMode::W4A8
@@ -1059,6 +1088,8 @@ public:
     if (!options.lora_adapter.empty()) {
       loaded_lora = load_lora_adapter_for_qwen(options.lora_adapter, config,
                                                lm_head_tied);
+      align_lora_adapter_to_artifact(*loaded_lora, artifact->path(),
+                                     artifact->summary(), config);
       if (shared_head_enabled) {
         for (const auto &u : loaded_lora->updates) {
           if (u.target.is_global && u.target.role == "lm_head") {
@@ -1368,6 +1399,8 @@ public:
     weights =
         materialize_model(*artifact, std::move(materialization), context);
     const auto model_digest = execution_artifact_digest(*artifact);
+    artifact_file_path = artifact->path();
+    artifact_summary = artifact->summary();
     artifact.reset();
 
     if (loaded_lora.has_value()) {
@@ -1442,7 +1475,7 @@ public:
           context, draft_weights, draft_config, max_context,
           program->embedding_weight(), program->head_weight(),
           program->feature_history(), draft_libraries, enable_m4_short_routes,
-          lin_policy, sampling_contract);
+          lin_policy, sampling_contract, slot_target_rotation_basis_path);
       sync_draft_target_ring(*draft, program->feature_ring_rows());
       route_table_id += apple9_or_newer
                             ? "+dflash-forward-v1:selector-gpu-" +
@@ -1478,13 +1511,20 @@ public:
       }
       const MaterializedModel &active_mtp_weights =
           mtp_external_weights.valid() ? mtp_external_weights : weights;
+      const std::optional<std::filesystem::path> mtp_rotation_basis =
+          (artifact_summary.spinquant_r1 &&
+           (artifact_summary.spinquant_mtp_unrotated ||
+            mtp_external_weights.valid()))
+              ? slot_target_rotation_basis_path
+              : std::nullopt;
       mtp = std::make_unique<MtpForward>(
           context, active_mtp_weights, config, max_context,
           program->embedding_weight(), program->head_weight(),
           program->final_norm_weight(), program->trunk_hidden_buffer(),
           program->normalization_weight_offset(), libraries,
           enable_m4_short_routes, lin_policy, sampling_contract, slot_kv_dtype,
-          &layers, &weights, nullptr, nullptr, mtp_shared_kv_pages);
+          &layers, &weights, nullptr, nullptr, mtp_shared_kv_pages,
+          mtp_rotation_basis);
       route_table_id += "+mtp-forward-v1:k" + std::to_string(mtp_draft_tokens);
       route_table_id += gpu_verifier
                             ? ":verify-gpu-" + gpu_family_tag
@@ -1520,7 +1560,8 @@ public:
             context, draft_weights, slot_draft_config, max_context,
             slot.program->embedding_weight(), slot.program->head_weight(),
             slot.program->feature_history(), slot_draft_libraries,
-            slot_short_routes, lin_policy, sampling_contract);
+            slot_short_routes, lin_policy, sampling_contract,
+            slot_target_rotation_basis_path);
         sync_draft_target_ring(*slot.draft, slot.program->feature_ring_rows());
       } else if (slot_mtp_enabled) {
         if (slot_gpu_verify) {
@@ -1531,6 +1572,12 @@ public:
         }
         const MaterializedModel &active_mtp_weights =
             mtp_external_weights.valid() ? mtp_external_weights : weights;
+        const std::optional<std::filesystem::path> slot_mtp_rotation_basis =
+            (artifact_summary.spinquant_r1 &&
+             (artifact_summary.spinquant_mtp_unrotated ||
+              mtp_external_weights.valid()))
+                ? slot_target_rotation_basis_path
+                : std::nullopt;
         slot.mtp = std::make_unique<MtpForward>(
             context, active_mtp_weights, config, max_context,
             slot.program->embedding_weight(), slot.program->head_weight(),
@@ -1539,7 +1586,8 @@ public:
             slot.program->normalization_weight_offset(), slot_libraries,
             slot_short_routes, lin_policy, sampling_contract, slot_kv_dtype,
             &layers, &weights, &program->trunk_hidden_buffer(),
-            mtp_shared_kv_pages != 0U ? mtp.get() : nullptr);
+            mtp_shared_kv_pages != 0U ? mtp.get() : nullptr, 0U,
+            slot_mtp_rotation_basis);
       }
     }
 
@@ -1842,6 +1890,8 @@ public:
   bool prefill_linear_fallback = false;
   std::string prefill_linear_fallback_reason;
   std::string model_quant_format;
+  std::filesystem::path artifact_file_path;
+  ArtifactSummary artifact_summary;
   std::string lora_adapter_path;
   std::string lora_mode_active;
   std::uint64_t lora_buffer_bytes = 0;
@@ -5911,6 +5961,8 @@ bool NativeBackend::reload_lora(const std::string &lora_adapter,
     if (!lora_adapter.empty()) {
       LoadedLoraAdapter loaded = load_lora_adapter_for_qwen(
           lora_adapter, owner.config, owner.lm_head_tied);
+      align_lora_adapter_to_artifact(loaded, owner.artifact_file_path,
+                                     owner.artifact_summary, owner.config);
       if (owner.shared_head_enabled) {
         for (const auto &u : loaded.updates) {
           if (u.target.is_global && u.target.role == "lm_head") {

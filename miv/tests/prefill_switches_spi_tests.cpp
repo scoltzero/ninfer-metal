@@ -77,6 +77,8 @@ ServeConfig parse_args(std::vector<std::string> args) {
 }
 
 void test_enum_helpers_and_runtime_stats_fields() {
+  check(std::string(to_string(PrefillLinearMode::Auto)) == "auto",
+        "Linear Auto string mismatch");
   check(std::string(to_string(PrefillLinearMode::BFloat16)) == "bf16",
         "BFloat16 string mismatch");
   check(std::string(to_string(PrefillLinearMode::W4A8)) == "w4a8",
@@ -97,6 +99,10 @@ void test_enum_helpers_and_runtime_stats_fields() {
             "ultra_fp16_swiglu",
         "Ane UltraFp16SwiGlu string mismatch");
 
+  check(parse_prefill_linear_mode("auto") == PrefillLinearMode::Auto,
+        "parse linear auto failed");
+  check(parse_prefill_linear_mode("AUTO") == PrefillLinearMode::Auto,
+        "parse linear AUTO failed");
   check(parse_prefill_linear_mode("bf16") == PrefillLinearMode::BFloat16,
         "parse bf16 failed");
   check(parse_prefill_linear_mode("W4A8") == PrefillLinearMode::W4A8,
@@ -293,6 +299,20 @@ void test_all_96_orthogonal_combinations_and_hash_isolation() {
     check(execution_identity_digest(fallback_fields) ==
               execution_identity_digest(w4a8_fields),
           "w4a4->w4a8 fallback execution digest must match w4a8 digest");
+
+    LoadOptions req_auto;
+    req_auto.prefill_linear_mode = PrefillLinearMode::Auto;
+    ExecutionIdentityFields auto_w4a8_fields = baseline_fields;
+    append_prefill_execution_identity_fields(req_auto, auto_w4a8_fields,
+                                             PrefillLinearMode::W4A8);
+    check(execution_identity_digest(auto_w4a8_fields) ==
+              execution_identity_digest(w4a8_fields),
+          "auto->w4a8 effective execution digest must match w4a8 digest");
+    ExecutionIdentityFields auto_bf16_fields = baseline_fields;
+    append_prefill_execution_identity_fields(req_auto, auto_bf16_fields,
+                                             PrefillLinearMode::BFloat16);
+    check(execution_identity_digest(auto_bf16_fields) == baseline_digest,
+          "auto->bf16 effective execution digest must match baseline digest");
   }
 
   std::cout << "[spi] PASS: all 96 orthogonal combinations & 36-way hash "
@@ -595,7 +615,7 @@ void test_sidecar_daemon_describe_and_96_modes(const std::string &daemon_path) {
   check(schema.contains("prefill_linear_mode") &&
             schema.at("prefill_linear_mode").at("default") == "bf16" &&
             schema.at("prefill_linear_mode").at("options") ==
-                Json::array({"bf16", "w4a8"}),
+                Json::array({"auto", "bf16", "w4a8"}),
         "options_schema.prefill_linear_mode mismatch");
   check(schema.contains("prefill_attention_mode") &&
             schema.at("prefill_attention_mode").at("default") == "exact_nax" &&
@@ -653,7 +673,7 @@ void test_sidecar_daemon_describe_and_96_modes(const std::string &daemon_path) {
           "hello and --describe options_schema diverged");
 
     int rpc_combos = 0;
-    for (const std::string &lm : {"bf16", "w4a8", "w4a4"}) {
+    for (const std::string &lm : {"auto", "bf16", "w4a8", "w4a4"}) {
       for (const std::string &am : {"exact_nax", "sage2"}) {
         for (bool sp : {false, true}) {
           for (bool cb : {false, true}) {
@@ -714,7 +734,7 @@ void test_sidecar_daemon_describe_and_96_modes(const std::string &daemon_path) {
         }
       }
     }
-    check(rpc_combos == 96, "expected 96 daemon RPC combinations");
+    check(rpc_combos == 128, "expected 128 daemon RPC combinations");
 
     // Legacy prefill_engine = "nax_ane" shim over RPC
     {

@@ -116,6 +116,32 @@ class Workspace:
                 return {"success": True, "task": task.to_dict()}
             if op == "cancel" and await manager.cancel_quantization(tail[0]):
                 return {"success": True}
+        elif group == "mivfp4":
+            if self.quantizer is None:
+                from omlx.admin.oq_manager import OQManager
+                self.quantizer = OQManager(self.roots)
+            manager = self.quantizer
+            if op == "estimate":
+                return await asyncio.to_thread(
+                    manager.estimate_mivfp4,
+                    model_path=params["model_path"],
+                    tier=params.get("tier", "mivfp4e"),
+                    closed_loop=str(params.get("closed_loop", "true")).lower() != "false",
+                    preserve_mtp=str(params.get("preserve_mtp", "false")).lower() == "true",
+                    sensitivity_model_path=params.get("sensitivity_model_path", ""),
+                )
+            if op == "start":
+                task = await manager.start_mivfp4_quantization(
+                    model_path=params["model_path"],
+                    tier=params.get("tier", "mivfp4e"),
+                    closed_loop=bool(params.get("closed_loop", True)),
+                    preserve_mtp=bool(params.get("preserve_mtp", False)),
+                    sensitivity_model_path=params.get("sensitivity_model_path", ""),
+                    dflash2_model_path=params.get("dflash2_model_path", ""),
+                )
+                return {"success": True, "task": task.to_dict()}
+            if op == "cancel" and await manager.cancel_quantization(tail[0]):
+                return {"success": True}
         elif group == "upload":
             if self.uploader is None:
                 from omlx.admin.hf_uploader import HFUploader

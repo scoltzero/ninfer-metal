@@ -287,6 +287,7 @@ inline void ane_unpack_fp16_planar_to_fwht64_a8_impl(
   const uint lane = tid & 31u;  // 0..31 (2 channels per lane -> 64 channels)
   const uint g_col = (p.dst_col_offset + c_base) / 64u;
   const uint base_t = sg * 8u;
+  const bool skip_ra = (p.reserved0 & 1u) != 0u;
 
   #pragma clang loop unroll(disable)
   for (uint rr = 0u; rr < 8u; ++rr) {
@@ -301,14 +302,21 @@ inline void ane_unpack_fp16_planar_to_fwht64_a8_impl(
       float v0 = float(tile[t_local][lane * 2u + 0u]);
       float v1 = float(tile[t_local][lane * 2u + 1u]);
       omlx_m5_fwht64_sg32(v0, v1, lane);
-      omlx_m5_quantize_pair_g64_f32(
-          v0, v1, lane, qa_out + q_off, sa_out + s_off, ra_out + s_off);
+      if (skip_ra) {
+        omlx_m5_quantize_pair_g64_f32_opt_ra<false>(
+            v0, v1, lane, qa_out + q_off, sa_out + s_off, ra_out);
+      } else {
+        omlx_m5_quantize_pair_g64_f32_opt_ra<true>(
+            v0, v1, lane, qa_out + q_off, sa_out + s_off, ra_out + s_off);
+      }
     } else {
       qa_out[q_off + lane * 2u + 0u] = int8_t(0);
       qa_out[q_off + lane * 2u + 1u] = int8_t(0);
       if (lane == 0u) {
         sa_out[s_off] = 0.0f;
-        ra_out[s_off] = 0.0f;
+        if (!skip_ra) {
+          ra_out[s_off] = 0.0f;
+        }
       }
     }
   }

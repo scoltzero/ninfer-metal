@@ -33,6 +33,14 @@ struct OQModelInfo: Codable, Equatable, Sendable, Identifiable {
     let numExperts: Int?
     let memoryStreaming: OQMemoryEstimate?
 
+    // MIVFP4 source classification & companion DFlash2 metadata.
+    let mivfp4SourceKind: String?
+    let mivfp4RecommendedTier: String?
+    let mivfp4AllowQuantize: Bool?
+    let mivfp4AllowTranscode: Bool?
+    let mivfp4Reason: String?
+    let dflash2CompanionPath: String?
+
     var id: String { path }
 }
 
@@ -82,6 +90,26 @@ struct OQStartRequest: Encodable, Sendable {
 struct OQStartResponse: Decodable, Sendable {
     let success: Bool
     let task: OQTaskDTO?
+}
+
+struct MIVFP4EstimateResponse: Codable, Equatable, Sendable {
+    let sourceKind: String
+    let recommendedTier: String
+    let effectiveTier: String
+    let effectiveBpw: Double
+    let outputSizeBytes: Int64
+    let outputSizeFormatted: String
+    let memoryStreamingBytes: Int64?
+    let memoryStreamingFormatted: String?
+}
+
+struct MIVFP4StartRequest: Encodable, Sendable {
+    let modelPath: String
+    let tier: String
+    let closedLoop: Bool
+    let preserveMtp: Bool
+    let sensitivityModelPath: String
+    let dflash2ModelPath: String
 }
 
 // MARK: - Tasks

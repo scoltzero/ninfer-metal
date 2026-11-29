@@ -14,7 +14,7 @@
 
 namespace omlx::m5::detail::forward {
 
-inline constexpr U32 kW4A8DefaultMinTokens = 32U;
+inline constexpr U32 kW4A8DefaultMinTokens = 48U;
 
 [[nodiscard]] inline U32 w4a8_nax_mp(U32 t) noexcept {
   return ((t + 63u) / 64u) * 64u;
@@ -85,7 +85,9 @@ inline void emit_rmsnorm_a8_g64(Encoder &e, Ref input, Ref weight,
                                 Ref ra_out, U32 k, float eps,
                                 float weight_offset, bool write_bf16 = false,
                                 std::optional<U32> explicit_t = {},
-                                std::optional<U32> mp_override = {}) {
+                                std::optional<U32> mp_override = {},
+                                bool fwht64 = false,
+                                bool skip_ra = false) {
   if ((k % 64u) != 0u || k == 0u) {
     throw std::invalid_argument("emit_rmsnorm_a8_g64 requires k % 64 == 0");
   }
@@ -93,12 +95,13 @@ inline void emit_rmsnorm_a8_g64(Encoder &e, Ref input, Ref weight,
   const U32 mp = mp_override.value_or(w4a8_nax_mp(t));
   const std::optional<U32> tokens_patch =
       explicit_t.has_value() || t == 1u ? std::nullopt : std::optional<U32>(1u);
+  const U32 flags =
+      (write_bf16 ? 1u : 0u) | (fwht64 ? 2u : 0u) | (skip_ra ? 4u : 0u);
   auto &d = e.emit("w4a8_nax", "omlx_m5_rmsnorm_a8_g64",
                    {.width = 128u, .height = mp}, {.width = 128u},
                    {input, weight, opt_out_bf16, qa_out, sa_out, ra_out});
   e.dynamic(d, 6,
-            words({k, t, mp, word(eps), word(weight_offset),
-                   write_bf16 ? 1u : 0u}),
+            words({k, t, mp, word(eps), word(weight_offset), flags}),
             tokens_patch);
 }
 
@@ -109,7 +112,9 @@ inline void emit_add_rmsnorm_a8_g64(Encoder &e, Ref hidden, Ref delta,
                                     float weight_offset,
                                     bool write_bf16 = false,
                                     std::optional<U32> explicit_t = {},
-                                    std::optional<U32> mp_override = {}) {
+                                    std::optional<U32> mp_override = {},
+                                    bool fwht64 = false,
+                                    bool skip_ra = false) {
   if ((k % 64u) != 0u || k == 0u) {
     throw std::invalid_argument("emit_add_rmsnorm_a8_g64 requires k % 64 == 0");
   }
@@ -117,13 +122,14 @@ inline void emit_add_rmsnorm_a8_g64(Encoder &e, Ref hidden, Ref delta,
   const U32 mp = mp_override.value_or(w4a8_nax_mp(t));
   const std::optional<U32> tokens_patch =
       explicit_t.has_value() || t == 1u ? std::nullopt : std::optional<U32>(1u);
+  const U32 flags =
+      (write_bf16 ? 1u : 0u) | (fwht64 ? 2u : 0u) | (skip_ra ? 4u : 0u);
   auto &d = e.emit("w4a8_nax", "omlx_m5_add_rmsnorm_a8_g64",
                    {.width = 128u, .height = mp}, {.width = 128u},
                    {hidden, delta, weight, opt_out_bf16, qa_out, sa_out,
                     ra_out});
   e.dynamic(d, 7,
-            words({k, t, mp, word(eps), word(weight_offset),
-                   write_bf16 ? 1u : 0u}),
+            words({k, t, mp, word(eps), word(weight_offset), flags}),
             tokens_patch);
 }
 
@@ -153,18 +159,21 @@ inline void emit_gdn_norm_gate_inplace_a8_g64(
     Encoder &e, U32 capacity, U32 key_heads, U32 value_heads, U32 conv_width,
     Ref inout_bf16, Ref z, Ref norm_weight, Ref qa_out, Ref sa_out, Ref ra_out,
     float eps, bool write_bf16 = false, bool dynamic_tokens = true,
-    std::optional<U32> mp_override = {}) {
+    std::optional<U32> mp_override = {}, bool fwht64 = false,
+    bool skip_ra = false) {
   const U32 mp = mp_override.value_or(w4a8_nax_mp(capacity));
   const U64 total_heads = U64(mp) * U64(value_heads);
   const std::optional<U32> tok_word =
       dynamic_tokens ? std::optional<U32>{6U} : std::optional<U32>{};
+  const U32 flags =
+      (write_bf16 ? 1u : 0u) | (fwht64 ? 2u : 0u) | (skip_ra ? 4u : 0u);
   auto &d = e.emit(
       "w4a8_nax", "omlx_m5_gdn_chunk_norm_gate_inplace_a8_g64_c64",
       {.width = 128u, .height = (total_heads + 3u) / 4u}, {.width = 128u},
       {inout_bf16, z, norm_weight, qa_out, sa_out, ra_out});
   e.dynamic(d, 6,
             words({key_heads, value_heads, 128u, 128u, conv_width, 4u, capacity,
-                   word(eps), mp, write_bf16 ? 1u : 0u}),
+                   word(eps), mp, flags}),
             tok_word);
 }
 
@@ -213,6 +222,56 @@ inline void linear_affine_w4a8_nax(Encoder &e, const TiledAffineWeight &tw,
               words({eff_n, tw.k, mp, t, tw.padded_n, row_offset, eff_stride, 0u}),
               tokens_patch);
   }
+}
+
+// Zero-copy 2- or 3-way sibling concat W4A8 Linear for homogeneous mivfp4
+// (bn=16, each part n % 64 == 0, k % 64 == 0). Reads original materialized
+// nax_codes/nax_ms planes with 0 B extra UMA.
+inline void linear_mivfp4_w4a8_nax_concat3(
+    Encoder &e, std::span<const TiledAffineWeight *const> parts, Ref qa, Ref sa,
+    Ref y, std::optional<U32> explicit_t = {},
+    std::optional<U32> mp_override = {}) {
+  if (parts.size() < 2u || parts.size() > 3u) {
+    throw std::invalid_argument(
+        "linear_mivfp4_w4a8_nax_concat3 requires 2..3 parts");
+  }
+  const auto &p0 = *parts[0];
+  const U32 k = p0.k;
+  const U32 bits = p0.bits;
+  if (!is_mivfp4_bits(bits) || (k % 64u) != 0u) {
+    throw std::invalid_argument(
+        "linear_mivfp4_w4a8_nax_concat3 requires mivfp4 and k % 64 == 0");
+  }
+  U32 ns[3] = {0u, 0u, 0u};
+  U32 total_n = 0u;
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    const auto &pw = *parts[i];
+    if (pw.bits != bits || pw.k != k || pw.bn != 16u || (pw.n % 64u) != 0u ||
+        pw.padded_n != pw.n) {
+      throw std::invalid_argument(
+          "linear_mivfp4_w4a8_nax_concat3 requires homogeneous mivfp4 bn=16 n%64==0 parts");
+    }
+    ns[i] = pw.n;
+    total_n += pw.n;
+  }
+  const U32 t = explicit_t.value_or(e.profile.capacity);
+  const U32 mp = mp_override.value_or(w4a8_nax_mp(t));
+  const std::string tag = affine_nax_mode_tag(bits);
+  const std::string fn = "omlx_m5_affine_w4a8_nax_" + tag +
+                         "_g64_concat3_bm64_bn64_bns16_sk1";
+  const U32 x_tiles = total_n / 64u;
+  const U32 y_tiles = (t + 63u) / 64u;
+  const MetalDispatchSize grid{.width = U64(x_tiles) * 128u, .height = y_tiles};
+  const MetalDispatchSize threads{.width = 128u};
+  const std::optional<U32> tokens_patch =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>(5u);
+  const auto &p1 = *parts[1];
+  const auto &p2 = (parts.size() >= 3u) ? *parts[2] : p0;
+  auto &d = e.emit("w4a8_nax", fn, grid, threads,
+                   {qa, sa, p0.codes, p0.sb, p1.codes, p1.sb, p2.codes, p2.sb,
+                    y});
+  e.dynamic(d, 9, words({ns[0], ns[1], ns[2], k, mp, t, total_n, 0u}),
+            tokens_patch);
 }
 
 // Dense Affine W4A8 Fused Gate + Up + SwiGLU (BM=64, BN_out=64, BK=64, Dual-ANE row_offset).
@@ -282,7 +341,7 @@ inline void linear_affine_w4a8_nax_swiglu_fwht64_a8(
     Ref qa, Ref sa, Ref ra, Ref qa_out, Ref sa_out, Ref ra_out, Ref opt_y_bf16,
     bool also_write_bf16, std::optional<U32> explicit_t = {},
     U32 row_offset = 0u, U32 out_stride = 0u, U32 slice_n = 0u,
-    std::optional<U32> mp_override = {}) {
+    std::optional<U32> mp_override = {}, bool skip_ra_out = false) {
   if (gw.n != uw.n || gw.k != uw.k || gw.bn != 16u || uw.bn != 16u ||
       (gw.k % 64u) != 0u || (gw.n % 64u) != 0u || (row_offset % 64u) != 0u ||
       row_offset >= gw.n) {
@@ -317,7 +376,7 @@ inline void linear_affine_w4a8_nax_swiglu_fwht64_a8(
   const MetalDispatchSize threads{.width = 128u};
   const std::optional<U32> tokens_patch =
       explicit_t.has_value() ? std::nullopt : std::optional<U32>(3u);
-  const U32 flags = also_write_bf16 ? 1u : 0u;
+  const U32 flags = (also_write_bf16 ? 1u : 0u) | (skip_ra_out ? 2u : 0u);
   if (!affine_nax_has_high_plane(gw.bits) &&
       !affine_nax_has_high_plane(uw.bits)) {
     auto &d = e.emit("w4a8_nax", fn, grid, threads,

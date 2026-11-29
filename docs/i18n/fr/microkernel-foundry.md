@@ -2,75 +2,63 @@
 
 # Microkernel Foundry
 
-`ninfer-metal` (`miv-v0.01`) délivre une inférence Metal 4 NAX directe sur silicium sur Apple M5+ pour les modèles hybrides Qwen3.5, Qwen3.6 et Qwen3.8. **Microkernel Foundry** ouvre ce même substrat d'exécution, ses frontends de service, ses outils de calibration et sa chaîne de certification aux contributeurs et agents de code qui ajoutent de nouvelles familles de modèles via des pull requests mainline ou des sidecars parallèles.
+`ninfer-metal` (`miv/`) offre une inférence Metal 4 NAX et Dual-ANE au plus près du silicium sur Apple M5+ pour les modèles **Qwen3.5 / Qwen3.6 / Qwen3.8 Hybrides (GDN 3:1 + GQA)** ainsi que les familles généralisées **Attention pure GQA + SwiGLU Dense & MoE** (Qwen2.5/Qwen3, Llama 3/3.1/3.2/3.3, Mistral/Mixtral). **Microkernel Foundry** ouvre ce même substrat runtime, l'outillage `packer/`/`encoder/`, la façade `serve/`, la suite de calibration et le pipeline de certification aux contributeurs humains et aux agents de code qui ajoutent des architectures dotées d'opérateurs spécialisés.
 
-Les familles cibles incluent **Llama, Qwen3 Pure-Attention, DeepSeek (MLA), Gemma, GLM, MiniMax** ainsi que les dérivés communautaires quantifiés tels que [`scoltzero/heretic-mlx`](https://github.com/scoltzero/heretic-mlx).
+Les familles ouvertes prioritaires incluent **DeepSeek (MLA)**, **Gemma (GeGLU + Logit Softcap)**, **GLM**, **MiniMax** ainsi que les dérivés communautaires quantifiés spécialisés tels que [`scoltzero/heretic-mlx`](https://github.com/scoltzero/heretic-mlx).
 
 ---
 
 ## Deux façons de contribuer
 
-### Voie A : PR Mainline → Crédit contributeur (recommandée)
+### Voie A : PR Mainline → Crédit contributeur (recommandé)
 
-Fusionne le microkernel de ta famille de modèles directement dans `ninfer-metal` au-dessus du runtime partagé **`libninfer_metal_substrate`**.
+Fusionnez directement le microkernel de votre famille de modèles dans `miv/` au-dessus du substrat partagé Metal 4 NAX **`libomlx_m5_core_runtime`**.
 
-**Fourni par le substrat partagé :**
-- Runtime d'exécution Metal 4 (`MetalContext`, `MTL4CommandQueue`, double tampon `ar_pipe_[2]`, encodeur Compute ICB `< 2 GiB`, réflexion des barrières `read_write`).
-- Mémoire partagée KV paginée et de préfixes (`KvPagePool`, `SharedKvArenaPool`, comptage de références CoW, `SharedPrefixCache`, `UmaCheckpointPool`).
-- Primitives génériques NAX et de décodage (`mxfp4_nax`, `affine_nax`, `bf16_nax`, `moe_nax`, QMV sans `uitofp`, `Argmax` parallèle à deux étages, `Split-KV` / `Flash-NAX`).
-- Chargeur de conteneurs `.miv` (compatible `.omlxm5`), convertisseur intégré de réagencement des poids (`tools/m5_artifact.py`), `ExecutionIdentityFields`, compteurs matériels `24 MHz`, serveur OpenAI natif autonome (`ninfer-metal-serve`) et démon Provider SPI v2 (`mseries_backendd`).
+**Fourni par le substrat partagé (`miv/` + `serve/` + `packer/` + `encoder/`) :**
+- Runtime d'exécution Metal 4 (`MetalContext`, `MTL4CommandQueue`, double tampon `ar_pipe_[2]`, encodeur Compute ICB `< 2 GiB`, réflexion de barrières `read_write`, coordinateur `Dual-ANE 2.0`).
+- Mémoire partagée de cache KV paginé et de préfixes (`KvPagePool`, `SharedKvArenaPool`, comptage de références CoW, `SharedPrefixCache`, ancres `<think>`, `UmaCheckpointPool`, `CacheBlend`).
+- Primitives NAX tri-état et de décodage (`mivfp4_nax`, `mxfp4_nax`, `affine_nax`, `bf16_nax`, `moe_nax`, `w4a8_nax` zéro-LUT/zéro-DRAM, `SIMD QMV` coalescé, `Split-KV` / `Flash-NAX`, `Sage2 + MInference`, `gdn_chunk_nax`, `LoRA` bimode).
+- Chargeur de conteneurs `.miv` v2/v2.1, détecteur à deux couches et reconditionneur ([`packer/m5_artifact.py`](../../../packer/README.md)), encodeur 5 étapes `mivfp4`/`mivfp4e` ([`encoder/m5_mivfp4_quantize.py`](../../../encoder/README.md)), compteurs matériels `24 MHz`, serveur OpenAI autonome ([`serve/`](../../../serve/README.md)), `MIV.app` ([`miv-app/`](../../../miv-app/README.md)) et démon SPI v2 (`mseries_backendd`).
 
-**Ce qu'ajoute ta PR et périmètre d'exécution :** Ajoute le graphe de couches de ton architecture, le mapping des poids, la règle de conversion `.safetensors → .miv` et les kernels spécifiques (par exemple MLA, GeGLU, Softcap ou routeurs MoE dédiés) qui dépassent les primitives génériques d'au moins **`>= +10%–12%`** sur micro-sondes en DRAM froide. Partager `libninfer_metal_substrate` évite toute duplication de code et de mémoire résidente entre architectures, exécute le modèle nativement dans le serveur autonome `ninfer-metal-serve` comme dans `oMLX-extend` (avec conversion automatique au premier `Load` à côté des poids d'origine), et inscrit ta contribution dans le tableau [Modèles pris en charge](README.md) avec crédit contributeur.
+**Ce qu'ajoute votre PR :** le graphe de couches et le parseur de configuration de l'architecture cible, les règles de correspondance des poids dans `packer/m5_artifact.py` ainsi que les noyaux spécifiques à l'architecture (ex. compression/décompression latente MLA, GeGLU, Softcap, puits à fenêtre glissante ou routeurs MoE personnalisés) apportant un gain net **`>= +10%–12%`** sur micro-sondes DRAM à froid. Votre famille fonctionne automatiquement dans `serve/`, `MIV.app` et `oMLX-extend`, et est référencée avec crédit contributeur dans le tableau des [Modèles pris en charge](README.md).
 
-### Voie B : Sidecar parallèle → PR ou Issue → Lien vers le dépôt d'origine
+### Voie B : Sidecar parallèle → PR ou Issue → Attribution au dépôt d'origine
 
-Pour les architectures expérimentales, les schémas de quantification personnalisés ou un calendrier de publication indépendant, empaquette ton cœur comme bundle Sidecar SPI v2 autonome sous :
+Pour les architectures expérimentales, les formats de poids sur mesure ou les cadences de release indépendantes, publiez un bundle Sidecar SPI v2 isolé sous :
 
 ```text
 ~/Library/Application Support/oMLX/Providers/<provider_id>/versions/<vA.B.C>/
 ```
 
-Expose un lien symbolique atomique `current` accompagné d'un `provider.json` déclarant `supported_topologies`, `supported_model_types`, `artifact_extensions` ainsi qu'un `converter` embarqué (`--source <dir> --output <file> --source-repo <id>`). Dès qu'il est prêt, soumets une PR ou ouvre une Issue : les mainteneurs l'inscrivent dans [`omlx-extend/registry/microkernels.json`](../../../omlx-extend/registry/microkernels.json) afin que les utilisateurs l'installent et le mettent à jour via [`./omlx-extend/scripts/sync_microkernels.sh`](../../../omlx-extend/scripts/sync_microkernels.sh), et le listent dans [Modèles pris en charge](README.md) avec un lien direct vers ton dépôt d'origine.
+Exposez un lien symbolique atomique `current` contenant `provider.json` qui déclare `supported_topologies`, `supported_model_types`, `artifact_extensions` et un point d'entrée `converter` embarqué (`--source <dir> --output <file> --source-repo <id>`). Soumettez une PR ou une Issue pour l'inscrire dans [`omlx-extend/registry/microkernels.json`](../../../omlx-extend/registry/microkernels.json) (`sync_microkernels.sh`) et référencer votre dépôt dans le catalogue des [Modèles pris en charge](README.md). Aussi bien `oMLX-extend` que le serveur autonome `serve/ninfer-metal-serve --providers-dir` découvrent et hébergent les sidecars Voie B aux côtés de `miv` sous arbitrage UMA unifié.
 
-**Hébergement multi-microkernel unifié :** **`oMLX-extend` comme le serveur autonome `ninfer-metal-serve --providers-dir`** découvrent nativement `Providers/*/current/provider.json` et exécutent plusieurs microkernels Voie A (**`miv Core Backend`**) et Voie B en parallèle sur un même port sous arbitrage unifié du budget UMA et ordonnancement `gpu_contended` (aux côtés de Stock MLX dans `oMLX-extend`). Dans l'application macOS `oMLX`, les microkernels Voie B installés apparaissent automatiquement sous forme de cartes dans **`Integrations → External Engines`** et affichent des badges de moteur actif dans **`Models`** (voir le [Guide visuel d'`oMLX-extend`](omlx-extend-guide.md)). Les auteurs de microkernels n'écrivent que le cœur Metal 4 et le démon Sidecar SPI v2 ; le service HTTP/SSE, la tokenisation, les templates de chat et l'ordonnancement multi-modèles sont pris en charge par les deux hôtes.
-
-**Licence :** Les PR de la **Voie A** sont liées à `miv` et distribuées sous **[GPL-3.0](../../../LICENSE)** (les contributeurs peuvent soumettre du code GPL-3.0, Apache-2.0 ou MIT) ; les sidecars parallèles de la **Voie B** communiquent via AF_UNIX Sidecar SPI v2 en tant que processus distincts et peuvent utiliser n'importe quelle licence.
+**Licence :** Les PR Mainline **Voie A** se lient dans `miv/` sous **[GPL-3.0](../../../LICENSE)** (soumissions GPL-3.0, Apache-2.0 ou MIT acceptées) ; les sidecars parallèles **Voie B** communiquent via `AF_UNIX` SPI v2 et peuvent utiliser n'importe quelle licence.
 
 ---
 
-## Registre des familles de modèles
+## Catalogue des familles de modèles
 
-| Famille d'architecture | Exemples cibles | Statut | Voie recommandée |
+| Famille d'architecture | Modèles représentatifs | Statut | Voie |
 |---|---|---|---|
-| **Qwen Hybrid (3:1 GDN + GQA)** | Qwen3.5 / 3.6 / 3.8 Dense (0.8B – 27B) et 35B-A3B MoE | Livré (`miv-v0.01`) | Voie A (Mainline, `miv/`) |
-| **Pure-Attention GQA** | Llama-3.3-70B, Qwen3-32B, Gemma | Ouvert aux PR | Voie A |
-| **Multi-Head Latent Attention (MLA)** | Famille DeepSeek V3 / R1 | Ouvert aux PR | Voie A / Voie B |
-| **MoE et quantifications communautaires** | GLM, MiniMax, dérivés `heretic-mlx` | Ouvert aux PR | Voie A / Voie B |
+| **Qwen Hybride (GDN 3:1 + GQA)** | Qwen3.5 / 3.6 / 3.8 Dense (`0.8B–27B`) & MoE (`35B-A3B`, `122B-A10B`) + `DFlash2` / `MTP` | **Livré** (`miv/`) | Voie A (Mainline) |
+| **Attention pure GQA + SwiGLU (Dense & MoE)** | Qwen2.5 / Qwen3, Llama 3 / 3.1 / 3.2 / 3.3, Mistral / Mixtral (`head_dim` 64/128/256, QK-norm et porte de sortie optionnelles, `2..256` experts) | **Livré** (`miv/`, vérifié via `packer/ inspect-source`) | Voie A (Mainline) |
+| **Multi-Head Latent Attention (MLA)** | Famille DeepSeek V3 / R1 / V3.2 | Ouvert aux PR | Voie A / Voie B |
+| **GeGLU / Softcap / Fenêtre glissante** | Famille Gemma 2 / 3 / 4 | Ouvert aux PR | Voie A |
+| **Architectures MoE personnalisées / Hybrides** | GLM-4/5, MiniMax, Mamba-2, dérivés communautaires quantifiés (`heretic-mlx`) | Ouvert aux PR | Voie A / Voie B |
 
 ---
 
-## Concevoir et certifier un microkernel
+## Boucle de développement et de certification en quatre étapes
 
-Ingénieurs humains et agents de code suivent la même boucle reproductible en quatre étapes :
-
-1. **Calibrer le Mac cible (`Stage B: H0 + H1`)**
-   Lance les balayages DMA matériels `H0` (`MTLBlitPassDescriptor`, `4–512+ MiB`) pour mesurer $B_{\text{DRAM}}$, $C_{\text{SLC}}$, $P_{\text{NAX}}$ et $I_{\text{ridge}}$ de ta puce, suivis des balayages d'opérateurs `H1`. Chaque seuil d'acceptation est normalisé par rapport à ces constantes mesurées.
-2. **Micro-sonde DRAM froide d'abord (`~50–100` lignes)**
-   Avant de générer une nouvelle famille de kernels, benchmarke une sonde autonome en DRAM froide (`working set >= 3–4 × C_SLC`, `>= 30` médianes avec barrière série) face aux références NAX/matérielles à fonction fixe. Conserve les kernels offrant un gain net **`>= +10%–12%`** ; supprime les PSO expérimentaux non retenus avant d'ouvrir la PR.
-3. **Boucle rapide de sous-couches `< 10 s` et audit de spills**
-   Profile la répartition GPU par sous-couche (`mlp/moe`, `attn`, `lm_head`, `sampling`) avec `omlx_m5_hw_counter_probe --mode model` (compteurs `24 MHz`) et audite les shaders avec `metal-objdump -d` (`0 alloca` spills, `<= 104` VGPR sur prefill large, `0 uitofp` sur QMV pré-tuilé `T=1`).
-4. **Soumettre le dossier de preuves machine-readable en 5 fichiers**
-   Exécute le banc isolé Dim A–F (`miv/tools/bench_omlx_vs_m5rt.py`) et joins `certification-evidence/<core-id>-<version>-<sku>/` :
-   - `h0-capability.json` — Constantes `H0` sur silicium direct et test canari ICB à 10,000 étapes
-   - `h1-calibration-<sku>.json` — Calibration `H1` isolée par SKU et `prior_vs_measured_diff`
-   - `dim-a-f-bench.json` — Résultats propres Dim A–F et `phys_footprint`
-   - `parity-report.json` — Parité `0-ULP`, PPL/KL par rapport à la source, rappel NIAH/RULER, `0 NaN/Inf`
-   - `otool-audit.txt` — Audit `otool -L` limité aux frameworks Apple, audit `0 alloca`, test d'endurance de 100 tours et sortie CTest
+1. **Calibrer le Mac cible (`Stage B: H0 + H1`)** : Mesurez $B_{\text{DRAM}}$, $C_{\text{SLC}}$, $P_{\text{NAX}}$ et $I_{\text{ridge}}$ via `omlx_m5_probe` / balayages DMA `H0` et balayages d'opérateurs `H1` ; normalisez tous les seuils d'acceptation aux constantes silicium mesurées.
+2. **Commencer par une micro-sonde DRAM à froid (`~50–100` lignes)** : Mesurez des sondes autonomes en DRAM froide (`working set >= 3–4 × C_SLC`, `>= 30` médianes à barrière série). Ne conservez que les noyaux apportant **`>= +10%–12%`** de gain net et supprimez les PSO perdants avant d'ouvrir une PR.
+3. **Profilage des sous-couches et audit Apple10 zéro-spill à 4 couches** : Profilez les sous-couches GPU via `omlx_m5_hw_counter_probe` et exécutez `python3 scripts/verify_apple10_sram_spills.py --all` (`<= 16 KiB` de SRAM TG globale, `<= 10 KiB` de SRAM TG W4A8, **`0 B` de spills de registres AGX**, validation propre `MTL_SHADER_VALIDATION=1`).
+4. **Soumettre le dossier de preuves lisible par machine en 5 fichiers** : Joignez `certification-evidence/<core-id>-<version>-<sku>/` contenant `h0-capability.json`, `h1-calibration-<sku>.json`, `dim-a-f-bench.json`, `parity-report.json` (`0-ULP` + PPL + Multi-Needle NIAH) et `otool-audit.txt` (frameworks système Apple uniquement + sortie CTest).
 
 ---
 
-## Lectures requises pour contributeurs et agents
+## Lectures indispensables pour contributeurs et agents
 
-- **[Silicon-Squeeze Core-Authoring Skill](../../dim-guides/qwen-mxfp4-oq4e-silicon-squeeze-skill.md)** — Méthodologie complète sur silicium direct M5+ (`MTLGPUFamilyApple10+`), prête à être chargée dans les agents de code.
-- **[Standard de certification du cœur](../../standards/core-certification-standard.md)** — Critères exacts des Gates 1–4, contrat Provider SPI v2, seuils Roofline et badges de certification Tier 1 / Tier 2.
-- **[Manuel d'optimisation Apple M5 Series](../../silicon-guides/m5-series-optimization-playbook.md)** — Calcul d'occupation des threadgroups `32 KiB`, équations d'admission en mémoire unifiée et passage à l'échelle Base / Pro / Max / Ultra.
+- **[Silicon-Squeeze Core-Authoring Skill](../../dim-guides/qwen-mxfp4-oq4e-silicon-squeeze-skill.md)** — Méthodologie bare-silicon `MTLGPUFamilyApple10+` prête à être chargée dans des agents de code.
+- **[Standard de certification des cœurs](../../standards/core-certification-standard.md)** — Critères exacts des portes 1 à 4, contrat Provider SPI v2, seuils Roofline et règles de certification Tier 1 / Tier 2.
+- **[Guide d'optimisation Apple série M5](../../silicon-guides/m5-series-optimization-playbook.md)** — Calculs d'occupation de threadgroup `32 KiB`, équations d'admission mémoire unifiée et passage à l'échelle Base / Pro / Max / Ultra.

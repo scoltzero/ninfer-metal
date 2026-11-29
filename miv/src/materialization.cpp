@@ -363,14 +363,27 @@ public:
         stride = plane.bytes / rows;
       }
       if (sliced) {
-        if (stride == 0) {
-          throw std::runtime_error(
-              "materialized plane has no integral row stride");
+        if (object_record.layout == "mivfp4_expert_nax_lane_g64_v2" &&
+            object_record.shape.size() == 3 &&
+            row_count == object_record.shape[1] &&
+            (row_start % row_count) == 0 &&
+            (plane.bytes % object_record.shape[0]) == 0) {
+          const auto expert = row_start / row_count;
+          const auto expert_bytes = plane.bytes / object_record.shape[0];
+          offset = checked_add(
+              offset, checked_multiply(expert, expert_bytes, "expert plane offset"),
+              "expert plane view offset");
+          bytes = expert_bytes;
+        } else {
+          if (stride == 0) {
+            throw std::runtime_error(
+                "materialized plane has no integral row stride");
+          }
+          offset = checked_add(
+              offset, checked_multiply(row_start, stride, "plane row offset"),
+              "plane view offset");
+          bytes = checked_multiply(row_count, stride, "plane view bytes");
         }
-        offset = checked_add(
-            offset, checked_multiply(row_start, stride, "plane row offset"),
-            "plane view offset");
-        bytes = checked_multiply(row_count, stride, "plane view bytes");
       }
       result.planes.push_back({
           .kind = plane.kind,

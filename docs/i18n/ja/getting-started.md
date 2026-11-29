@@ -2,304 +2,247 @@
 
 # クイックスタートと設定
 
-ゼロ MLX の `ninfer-metal` コア（`miv/`）のビルド、`.miv` へのウェイト変換、単体 C++20 OpenAI サーバー（`ninfer-metal-serve`）のワンクリック起動、**`miv Core Backend`** の `oMLX-extend` 連携、`ninfer-metal.toml` のカスタマイズ、および低レベル CLI・デーモンの呼び出し手順をまとめる。`oMLX` macOS アプリを利用する場合は、まず 5 ステップの画面ガイドである **[`oMLX-extend` ビジュアルガイド](omlx-extend-guide.md)** から参照されたい。
+本ガイドでは、ゼロ MLX の `miv/` コアと単体 `serve/` サーバーのビルド、`packer/` によるウェイト検査・パッキング、`encoder/` による `mivfp4`/`mivfp4e` チェックポイントのエンコード、単体 macOS アプリ `MIV.app`（`miv-app/`）のビルド、`oMLX-extend` への **`miv Core Backend`** 統合、`serve/config/ninfer-metal.toml` のカスタマイズ、および低レベル CLI／デーモンバイナリの呼び出し方法を解説する。macOS 版 `oMLX` アプリを利用する場合は、5 ステップの画面付き手順をまとめた **[`oMLX-extend` ビジュアルガイド](omlx-extend-guide.md)** を参照。
 
 ---
 
 ## 動作要件
 
-| モード | ハードウェア | OS・ツールチェーン |
+| モード | ハードウェア | OS & ツールチェーン |
 |---|---|---|
-| **ランタイム（ビルド済みバンドル）** | Apple M5 / M5 Pro / M5 Max / M5 Ultra（`MTLGPUFamilyApple10+`） | `macOS 27+`（Xcode・Python・MLX・Homebrew 非依存） |
-| **ソースからビルド** | Apple Silicon（`arm64`） | `macOS 27+`、`Xcode 27+`（macOS 27 SDK）、`CMake 3.27+`、`Ninja` |
+| **実行時（ビルド済みバンドル / `MIV.app`）** | Apple M5 / M5 Pro / M5 Max / M5 Ultra（`MTLGPUFamilyApple10+`） | `macOS 27+`（`miv/` & `serve/` の実行時に Xcode・Python・MLX・Homebrew への依存なし） |
+| **ソースからのビルド** | Apple Silicon（`arm64`） | `macOS 27+`、`Xcode 27+`（macOS 27 SDK）、`CMake 3.27+`、`Ninja`（`miv-app/` には追加で `uv`） |
 
 ---
 
-## 1. `ninfer-metal` のビルド（`miv/`、ゼロ MLX / ゼロ Python）
+## 1. `miv/` コア & `serve/` サーバーのビルド（MLX 非依存 / Python 非依存）
+
+ルートの [`CMakeLists.txt`](../../../CMakeLists.txt) は、`miv/`（ランタイムライブラリ、事前コンパイル済み Metal 4 `.metallib` シェーダ、`mseries_backendd`、`m5rt_runner`、各種プローブ）と `serve/`（`/` にオフライン Web UI を内蔵した `ninfer-metal-serve`）をそれぞれのビルドサブディレクトリへクリーンにコンパイルする：
 
 ```bash
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-# Configure and compile all 38 pure Metal 4 .metallib shaders and 16 binaries
-cmake -S . -B build/miv-v001 -G Ninja \
+cmake -S . -B build/release -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DOMLX_M5_BUILD_NAX_METALLIB=ON \
   -DOMLX_M5_BUILD_MLX_LEGACY_SMOKE=OFF \
   -DOMLX_M5_BUILD_PROBES=ON \
   -DOMLX_M5_BUILD_PYTHON=OFF
-cmake --build build/miv-v001
+cmake --build build/release
 
-# Verify version identity for both standalone server and sidecar daemon
-./build/miv-v001/miv/ninfer-metal-serve --version
-# ninfer-metal-serve miv-v0.01 (codename=miv semver=0.0.1 core_abi=1)
+# 単体サーバーとサイドカーデーモンの双方を確認
+./build/release/serve/ninfer-metal-serve --version
+./build/release/miv/mseries_backendd --version
 
-./build/miv-v001/miv/mseries_backendd --version
-# mseries-backendd miv-v0.01 (codename=miv semver=0.0.1 core_abi=1) protocol=2
-
-# Run the CTest suite
-ctest --test-dir build/miv-v001 --output-on-failure
+# CTest 検証スイートを実行
+ctest --test-dir build/release --output-on-failure
 ```
 
-オプションの Python 拡張 `omlx_m5_native` も同時にビルドする場合は、`-DOMLX_M5_BUILD_PYTHON=ON -DPython_EXECUTABLE=<path-to-python-with-nanobind>` を指定する。開発用プリセット一式は [`CMakePresets.json`](../../../CMakePresets.json) にある。
+オプションの `omlx_m5_native` Python バインディングをビルドするには、`-DOMLX_M5_BUILD_PYTHON=ON -DPython_EXECUTABLE=<path-to-python-with-nanobind>` を指定する。開発用プリセットは [`CMakePresets.json`](../../../CMakePresets.json) に定義されている。
 
 ---
 
-## 2. パッケージ化とウェイト変換
+## 2. ウェイトの検査・パッキング（`packer/`）とエンコード（`encoder/`）
 
-### クリーン Mac 向けリリースバンドル
+### 2.1 互換性判定器（`packer/m5_artifact.py inspect-source`）
 
-```bash
-python3 miv/tools/build_m5_release.py \
-  --build-dir build/miv-v001 \
-  --version miv-v0.01 \
-  --output-dir dist \
-  --allow-no-python
-```
-
-このコマンドは `dist/ninfer-metal-miv-v0.01-macos27-arm64.tar.gz`（および `.sha256`、`provider.json`、`latest.json`）を生成し、全 16 本の Mach-O バイナリ（`ninfer-metal-serve`、`mseries_backendd`、`m5rt_runner`、13 本のハードウェア／キャリブレーションプローブ）に対して `otool -L` を実行し、Apple システムフレームワーク（`/System/Library/Frameworks/{CoreFoundation,Foundation,IOKit,Metal}.framework` および `/usr/lib/{libc++.1,libSystem.B,libobjc.A}.dylib`）のみにリンクしていることを検証する。
-
-macOS 27+ を搭載した Apple M5+ Mac でアーカイブを展開し、`install.sh`（既存のユーザー編集を上書きせずにデフォルトの `ninfer-metal.toml` をコピー）を実行すると以下に配置される：
-
-```text
-~/Library/Application Support/oMLX/Providers/io.ninfer.metal/
-├── current -> versions/miv-v0.01/     # Atomic symlink for hot-update & rollback
-└── versions/
-    └── miv-v0.01/
-        ├── provider.json
-        ├── RELEASE-MANIFEST.json
-        ├── bin/                       # ninfer-metal-serve, mseries_backendd, m5rt_runner, probes
-        ├── config/ninfer-metal.toml   # Ready-to-run shared M5+ defaults
-        ├── scripts/start_ninfer_serve.sh
-        ├── metallib/                  # 38 precompiled Metal 4 .metallib files
-        ├── calibrations/              # SKU-isolated JSON profiles (64-GPU, 80-GPU)
-        └── tools/
-```
-
-### モデルの `.miv` 変換
-
-オフライン NAX プリタイリングにより、`MXFP4`（`E2M1 × UE8M0`）または `oQ` Affine（`q3–q8`、`g64/g128`）ウェイトを一度だけパックする。Prefill・`T=1` AR デコード・投機検証が単一の常駐メモリコピーを共有する。
+チェックポイントを変換する前に、`< 5 ms` のヘッダ専用チェックを実行する：
 
 ```bash
-python3 miv/tools/m5_artifact.py convert \
+python3 packer/m5_artifact.py inspect-source --source /path/to/model --json
+```
+
+判定器は Layer 1（グラフトポロジ & ジオメトリ検証）および Layer 2（テンソル単位量子化計画器 + 非テキスト VLM 除去）を実行し、`"eligible": true` または正確な `blocker_code` を返す。
+
+### 2.2 既存チェックポイントのパッキング & プリタイリング（`packer/m5_artifact.py convert`）
+
+`oQ` Affine（`q3–q8`、`g64/g128`）、`MXFP4`（`E2M1 × UE8M0`）、`BF16`/`FP16`、`DFlash2`、内蔵 `MTP` を単一常駐 `.miv` v2 コンテナへパックする（`--nax-pretile`）：
+
+```bash
+python3 packer/m5_artifact.py convert \
   --source <model_dir> \
   --output <model_dir>/model.miv \
   --source-repo <repo_id> \
   --nax-pretile
 ```
 
+### 2.3 `MXFP4` / `NVFP4` のトランスコードまたは `BF16` / `FP16` / `FP8` の量子化（`encoder/`）
+
+- **`MXFP4` / `NVFP4` → `mivfp4_e2m1`（`4.50 bpw`、高速ロスレス／高精度トランスコード）**:
+  ```bash
+  python3 packer/m5_artifact.py transcode-mivfp4 \
+    --source <mxfp4_or_nvfp4_dir> \
+    --output <output_dir>/model.miv \
+    --source-repo <repo_id>
+  ```
+- **`BF16` / `FP16` / `FP8` → `mivfp4e`（`~4.7 bpw`、推奨）または `mivfp4`（`4.50 bpw`）**:
+  ```bash
+  python3 encoder/m5_mivfp4_quantize.py \
+    --source <bf16_fp16_or_fp8_dir> \
+    --output-dir <output_dir> \
+    --tier mivfp4e \
+    --preset balanced
+  ```
+- **`oQ` 系列（`oQ3–oQ8` / `oQ4e`）**: `mivfp4` への劣化を伴う二次変換は禁止されている（`[oq_requant_forbidden]`）。`packer/m5_artifact.py convert --nax-pretile` で直接パックし、`oq_nax_lane_g64_v2` 上で `161–167 TF` のネイティブ実行を行うこと。
+
+> 互換性維持のための軽量フォワーディングシムが `miv/tools/m5_artifact.py` および `miv/tools/m5_mivfp4_quantize.py` に残されている。
+
 ---
 
-## 3. `ninfer-metal-serve` による単体起動（ネイティブ C++）
-
-`ninfer-metal-serve` は `libomlx_m5_core_runtime.a` に直接リンクされた単一 C++20 バイナリである。POSIX HTTP/SSE、`ninfer-metal.toml` 読み込み、C++ BPE トークナイザ（`tokenizer.json`）、Jinja チャットテンプレート（`chat_template.jinja` / `tokenizer_config.json` / ChatML フォールバック）、`<think>` 推論出力分離、Qwen XML/JSON `<tool_call>` パーサを Python 非依存・MLX 非依存で内蔵する。
-
-### ワンクリック起動（編集不要の共有設定）
-
-設定ファイルを手書きせずに `ninfer-metal-serve` をすぐ起動できる。ランチャースクリプトは `ninfer-metal-serve` を自動検出し、`oMLX-extend` と共有するデフォルト設定 [`omlx-extend/config/ninfer-metal.toml`](../../../omlx-extend/config/ninfer-metal.toml)（`max_concurrency = 4`、`max_context = 65536`、`kv_dtype = "affine4_g128"`、`rolling_prefix_cache = true`、`prefix_cache_gb = 4.0`、`speculative.backend = "auto"`、`providers_dir = ["~/Library/Application Support/oMLX/Providers"]`）を読み込む：
+## 3. クリーン Mac 向けリリースバンドル
 
 ```bash
-# 特定のモデルディレクトリを指定してワンクリック起動（デフォルトポート 8080、oMLX のポート 8000 と分離）
-./omlx-extend/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B
-
-# モデルディレクトリを省略すると ./models または oMLX のモデルフォルダ内の最初の .miv モデルを自動選択
-./omlx-extend/scripts/start_ninfer_serve.sh
-
-# 任意の CLI フラグを追加して共有デフォルト設定を上書き
-./omlx-extend/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B --port 8081 --kv-dtype bf16
+python3 miv/tools/build_m5_release.py \
+  --build-dir build/release \
+  --version miv-v0.05 \
+  --output-dir dist \
+  --allow-no-python
 ```
 
-### 直接 CLI 上書きまたはカスタム `ninfer-metal.toml`
+`dist/ninfer-metal-miv-v0.05-macos27-arm64.tar.gz`（および `.sha256`、`provider.json`、`latest.json`）を生成し、すべての Mach-O バイナリに対して `otool -L` 監査を実施して Apple システムフレームワークのみへのリンクを保証した上で、以下へインストールする：
 
-`ninfer-metal-serve` を直接起動した場合も、`--config` または `--no-default-config` を指定しない限り共有デフォルトの `ninfer-metal.toml` が自動読み込みされる。CLI フラグは常に TOML 値を上書きする：
+```text
+~/Library/Application Support/oMLX/Providers/io.ninfer.metal/
+├── current -> versions/miv-v0.05/     # ホットアップデート & ロールバック用アトミック symlink
+└── versions/
+    └── miv-v0.05/
+        ├── provider.json
+        ├── RELEASE-MANIFEST.json
+        ├── bin/                       # ninfer-metal-serve, mseries_backendd, m5rt_runner, probes
+        ├── config/ninfer-metal.toml   # そのまま使える M5+ 共有デフォルト設定
+        ├── scripts/start_ninfer_serve.sh
+        ├── metallib/                  # 事前コンパイル済み Metal 4 .metallib ファイル群
+        ├── calibrations/              # SKU 分離済み JSON プロファイル（64-GPU, 80-GPU）
+        └── tools/                     # m5_artifact.py, m5_mivfp4_quantize.py, silicon probes
+```
+
+---
+
+## 4. `serve/` による単体起動（`ninfer-metal-serve`）
+
+`ninfer-metal-serve` は `libomlx_m5_core_runtime.a` を直接リンクし、`/` の内蔵オフライン Web コンソールとともに OpenAI HTTP/SSE エンドポイントを提供する。インプロセス `miv` モデルと外部ルート B SPI v2 マイクロカーネルの両方を 1 つのポートでホストできる。
+
+### ワンクリック起動
 
 ```bash
-# 明示的な上書き付きの直接 CLI 起動
-./build/miv-v001/miv/ninfer-metal-serve \
-  --model-dir /path/to/Qwen3.8-27B \
-  --host 127.0.0.1 \
+# デフォルトポート 8080（oMLX の 8000 と分離）、serve/config/ninfer-metal.toml を自動読み込み
+./serve/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B
+
+# ./models または oMLX の models フォルダ内にある最初の .miv モデルを自動選択
+./serve/scripts/start_ninfer_serve.sh
+
+# コマンドラインから Prefill・KV・投機実行・LoRA スイッチを任意に上書き
+./serve/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B \
   --port 8080 \
-  --max-concurrency 4 \
-  --max-context 65536 \
+  --max-context 262144 \
   --kv-dtype affine4_g128 \
-  --rolling-prefix-cache on \
-  --prefix-cache-gb 4.0
-
-# DFlash2 投機デコードを明示指定して起動（または speculative.backend = "auto" を利用）
-./build/miv-v001/miv/ninfer-metal-serve \
-  --model-dir /path/to/Qwen3.8-27B \
-  --spec-backend dflash2 \
-  --draft-dir /path/to/Qwen3.8-27B-DFlash2 \
-  --draft-tokens 7 \
-  --kv-dtype affine4_g128
-
-# 指定した設定ファイルを読み込む（CLI フラグが TOML 値を上書き）
-./build/miv-v001/miv/ninfer-metal-serve --config ~/.config/ninfer-metal/ninfer-metal.toml
+  --prefill-linear-mode auto \
+  --prefill-attention-mode sage2 \
+  --prefill-sparse-minference on \
+  --prefill-ane-mode auto \
+  --lora /path/to/adapter --lora-mode merge
 ```
 
-### 複数マイクロカーネルの並列ホスト（`--providers-dir` / `[[models]]`）
-
-単一の `ninfer-metal-serve` ポート上で、インプロセス `miv`（ルート A）と外部 SPI v2 マイクロカーネルサイドカー（ルート B）を並列実行できる。`--model-dir` を複数回指定するか、TOML の `[[models]]` でモデルを列挙する：
+### マルチマイクロカーネル・ホスティング（`--providers-dir` / `[[models]]`）
 
 ```bash
-# CLI: host Path A (inproc miv) + Path B SPI v2 sidecar models on one port
-./build/miv-v001/miv/ninfer-metal-serve \
+./build/release/serve/ninfer-metal-serve \
+  --providers-dir "$HOME/Library/Application Support/oMLX/Providers" \
   --model-dir /path/to/Qwen3.8-27B \
   --model-dir /path/to/Llama-3.3-70B-Instruct \
-  --providers-dir "~/Library/Application Support/oMLX/Providers" \
-  --memory-budget-gb 48.0 \
-  --port 8080
+  --memory-budget-gb 128
 ```
 
-```toml
-# ninfer-metal.toml: per-model settings with unified UMA budget arbitration
-[server]
-providers_dir = "~/Library/Application Support/oMLX/Providers"
-memory_budget_gb = 48.0
-
-[[models]]
-id = "Qwen3.8-27B"
-model_dir = "/path/to/Qwen3.8-27B"
-provider = "auto"          # in-process miv (io.ninfer.metal)
-kv_dtype = "affine4_g128"
-
-[[models]]
-id = "Llama-3.3-70B-Instruct"
-model_dir = "/path/to/Llama-3.3-70B-Instruct"
-provider = "auto"          # auto-routed via Providers/*/current/provider.json
-```
-
-### クライアント接続（Open WebUI、Cursor、Cline、NewAPI、OpenAI SDK）
-
-OpenAI 互換クライアントのエンドポイントを `http://127.0.0.1:8080/v1` に設定する：
-
-```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $API_KEY" \
-  -d '{
-    "model": "Qwen3.8-27B",
-    "messages": [{"role": "user", "content": "Write a quicksort in C++20."}],
-    "stream": true,
-    "stream_options": {"include_usage": true}
-  }'
-```
-
-### HTTP エンドポイント（`miv-v0.01`）
+### HTTP エンドポイント
 
 | エンドポイント | 動作 |
 |---|---|
-| `GET /health` | 準備完了状態 JSON（`status`、`model`、`models[]`、`gpu_contended`、`memory_budget_bytes`、`version`） |
-| `GET /metrics` | Prometheus テキスト出力（全体集計および `model`、`provider`、`backend_mode` ラベル別のメトリクス） |
-| `GET /v1/models`、`GET /v1/models/:id` | `max_model_len`、`provider_id`、`backend_mode` 付き OpenAI モデル一覧 |
-| `POST /v1/chat/completions` | JSON `"model"` によるルーティング（不明モデルは `404 model_not_found`、単一モデル時は省略可）、同期 JSON・ストリーミング SSE（`chat.completion.chunk`）、`<think>...</think>` の `reasoning_content` 分離、Qwen XML / JSON `<tool_call>` 解析、`stop`、`usage`、`stream_options.include_usage`、`[DONE]` |
-| `POST /v1/completions` | 生テキスト補完（JSON `"model"` ルーティング、同期 JSON、ストリーミング SSE、`usage`、`[DONE]`） |
-
-任意の Bearer 認証（`--api-key`）は不一致時に `401` を返す。CORS プリフライト（`OPTIONS`）はデフォルトで有効である。
-
-### `ninfer-metal-serve` CLI フラグ
-
-`--config` を省略した場合、`ninfer-metal-serve` は [`omlx-extend/config/ninfer-metal.toml`](../../../omlx-extend/config/ninfer-metal.toml)（`max_concurrency = 4`、`max_context = 65536`、`kv_dtype = "affine4_g128"`、`rolling_prefix_cache = true`、`prefix_cache_gb = 4.0`、`speculative.backend = "auto"`）を自動読み込みする。以下の素のコンパイル時デフォルトから開始する場合は `--no-default-config` を渡す。コメント付き完全リファレンスは [`ninfer-metal.toml.example`](../../../omlx-extend/config/ninfer-metal.toml.example) を参照。
-
-| フラグ | 素の CLI デフォルト / 値 | 説明 |
-|---|---|---|
-| `--config PATH` | 自動検出 | 明示的な `ninfer-metal.toml`（`[server]`、`[model]`、`[[models]]`、`[engine]`、`[speculative]`）を読み込む。CLI フラグが TOML 値を上書きする |
-| `--no-default-config` | オフ | `ninfer-metal.toml` の自動検出をスキップし、素のコンパイル時デフォルトから起動する |
-| `--model-dir PATH` | 必須（または TOML 指定） | `config.json`、`tokenizer.json`、`tokenizer_config.json`、`chat_template.jinja`、`model.miv` を含むモデルディレクトリ。複数回指定で単一ポート並列ホスト |
-| `--providers-dir PATH` | 自動（`$OMLX_PROVIDERS_DIR`、`~/Library/Application Support/oMLX/Providers`） | ルート B SPI v2 マイクロカーネルサイドカーの検索ルート（複数回指定可）。`<dir>/*/current/provider.json`（フォールバック `<dir>/*/provider.json`）を走査する |
-| `--provider MODE` | `auto`（`auto` \| `inproc` \| `<provider_id>`） | バックエンド選択：O(1) 自動ルーティング（`auto`）、インプロセス `miv`（`inproc`）、または明示 SPI v2 `<provider_id>` |
-| `--metallib-dir PATH`（エイリアス：`--kernel-dir`） | 自動検出 | Metal 4 / NAX コンパイル済み `.metallib` シェーダディレクトリ（`$OMLX_M5_METALLIB_DIR` -> `<exe>/../metallib` -> `<exe>/metallib`）。Metal シェーダ用であり、SPI v2 マイクロカーネルプロバイダではない |
-| `--artifact PATH` | 自動検出 | 対象 `.miv`（またはプロバイダ成果物）の明示パス |
-| `--draft-dir PATH`、`--draft-artifact PATH`、`--mtp-artifact PATH` | — | `dflash2` / `mtp` 用ドラフトモデルディレクトリまたは `.miv` アーティファクト |
-| `--chat-template PATH`、`--model-id NAME` | 自動 | Jinja チャットテンプレートファイルまたは公開モデル ID の上書き |
-| `--host ADDR`、`--port PORT` | `127.0.0.1`、`8080` | HTTP バインドアドレスおよびポート |
-| `--api-key KEY`、`--cors` / `--no-cors` | `""`、有効 | `Authorization: Bearer <KEY>` の要求、CORS ヘッダ制御 |
-| `--memory-budget-gb FLOAT` | 自動（物理 RAM の `81%`） | `MultiModelHost` が全モデル間で調停するサーバー全体の UMA メモリ予算上限（GiB） |
-| `--max-concurrency N`（`-c`、`-b`） | `1`（`1..8`） | マルチユーザー同時バッチスロット数（`B`/`C`） |
-| `--max-context N` | `32768` | コンテキストウィンドウ長（`L`） |
-| `--kv-dtype MODE` | `bf16`（`bf16` \| `affine4_g128`） | KV キャッシュ格納形式 |
-| `--spec-backend MODE` | `none`（`auto` \| `none` \| `mtp` \| `dflash2`） | 投機デコードバックエンド（`auto` は付属 `dflash2/` があれば `dflash2`、なければ `mtp`、それもなければ `none` を有効化） |
-| `--draft-tokens N` | `0`（自動、明示指定時は `1..7`） | 検証ラウンドあたりのドラフトトークン数（`0` = 自動） |
-| `--rolling-prefix-cache on\|off` | ランタイム既定 | `1×` 祖先置換を伴うマルチターン・ローリング UMA プレフィックス再利用 |
-| `--prefix-cache-gb FLOAT` | ランタイム既定（`0..128`） | プレフィックスキャッシュおよび UMA チェックポイントプール予算（GiB） |
-| `--sampling-contract NAME` | `legacy_rejection_v1` | 投機検証サンプリング契約（`legacy_rejection_v1` \| `position_coupled_v1`） |
-| `--version`、`--help` | — | 構造化バージョン文字列または使用方法の出力 |
+| `GET /` | 内蔵オフライン MIV Web コンソール |
+| `GET /health` | 稼働確認 JSON（`status`, `model`, `models[]`, `gpu_contended`, `memory_budget_bytes`, `version`） |
+| `GET /metrics` | Prometheus メトリクス（全体集計 + `model`/`provider`/`backend_mode` 単位、UMA & キャッシュ統計） |
+| `GET /v1/models`, `GET /v1/models/:id` | `max_model_len`、`provider_id`、`backend_mode`、LoRA & Prefill テレメトリ付き OpenAI モデルカタログ |
+| `POST /v1/chat/completions` | 同期 JSON + SSE ストリーミング、`<think>` の `reasoning_content` 分離、Qwen XML & JSON `<tool_call>` 解析、`stop`、`usage` |
+| `POST /v1/completions` | 生テキスト補完（同期 JSON & SSE ストリーミング） |
 
 ---
 
-## 4. `oMLX-extend` での実行（サイドカー共存）
+## 5. 単体 `MIV.app` のビルド & 起動（`miv-app/`）
 
-本モノレポは、パッチ適用済みの `omlx/` ホストを `omlx-extend/` と並置して追跡する（[`omlx-extend/patches/`](../../../omlx-extend/patches/) 経由でアップストリーム `jundot/omlx` と同期）。
+`miv-app/` は、`ninfer-metal-serve`、コンパイル済み `.metallib` シェーダ、モデルダウンローダ、oQ + `MIVFP4`/`MIVFP4e` 量子化スタジオ、サンドボックス化された精度／コンテキストベンチマークを 1 つにまとめた自己完結型 macOS SwiftUI デスクトップアプリをビルドする：
 
 ```bash
-# Check the Provider SPI patch against a separate clean checkout of the pinned upstream tag
-./omlx-extend/scripts/apply_spi_patch.sh --omlx-dir /path/to/upstream-omlx --check-only
-
-# Sync the vendored ./omlx tree to the latest upstream jundot/omlx release
-./omlx-extend/scripts/sync_omlx.sh
+./miv-app/build-app.sh
+open dist/MIV.app
 ```
 
-`io.ninfer.metal/current/` がインストール済みであれば、`oMLX-extend` は **`miv Core Backend`**（`mseries_backendd`、フォールバック先：`com.omlx.mseries/current/`、`PATH`、`build/*/miv/`）を自動検出し、導入済みのルート A およびルート B マイクロカーネルを **`Integrations → External Engines`** に表示する。`model.miv` / `model.omlxm5`、`model_pack.json`、または `omlxm5-manifest.json` を含むモデルディレクトリは初回リクエスト時に遅延で **`miv Core Backend`** へルーティングされ、未変換モデルは Stock MLX のまま動作する。変換済みモデルに対して Stock MLX を強制する場合は、**`Model Settings → Advanced Settings`** で **`Use External Engine`** をオフにする（`external_engine: "stock"` を書き込む）。
-
-`oMLX` macOS アプリの画面付きガイドは **[`oMLX-extend` ビジュアルガイド](omlx-extend-guide.md)** を参照。ホスト内部構造および UI 設定マッピングの詳細は [`omlx-extend/README.md`](../../../omlx-extend/README.md) を参照。
+**Server Settings** でモデルディレクトリまたは共有 `ninfer-metal.toml` を選択して内蔵コアを起動するか、既存の `ninfer-metal-serve` インスタンスへ接続できる。モデル設定のワンクリック **Full Speed (GPU + ANE)** プリセットを使うと、`W4A8`（`auto`）+ `Sage2` + `MInference` + Dual-ANE `auto` が一括有効化される。
 
 ---
 
-## 5. `ninfer-metal.toml` の設定
+## 6. `oMLX-extend` との併用（`omlx-extend/` + `omlx/`）
 
-単体 `ninfer-metal-serve` と `oMLX-extend` は、編集不要の同一デフォルト設定（[`omlx-extend/config/ninfer-metal.toml`](../../../omlx-extend/config/ninfer-metal.toml)）を共有する。`--config` を指定しない場合、双方のホストが同じ優先順（最初に見つかったファイルを採用）で探索する：
+```bash
+# 固定版アップストリーム jundot/omlx v0.8.4 に対して Provider SPI v2 パッチを検証
+./omlx-extend/scripts/apply_spi_patch.sh --omlx-dir ./omlx --check-only
+
+# ベンダー済み ./omlx をアップストリームリリースと 3-way マージ同期
+./omlx-extend/scripts/sync_omlx.sh
+
+# ドラッグ＆ドロップでインストール可能な oMLX-extend macOS DMG をビルド
+./omlx-extend/scripts/build_omlx_extend_dmg.sh
+```
+
+`io.ninfer.metal/current/` がインストールされると、`oMLX-extend` は **`miv Core Backend`**（`mseries_backendd`）を自動検出し、変換済み `.miv` モデルを O(1) で自動ルーティングし、未変換モデルは Stock MLX 上でそのまま保持する。さらに 4 段階の `prefill_ane_mode`、`W4A8`/`Sage2`/`MInference`/`CacheBlend`、`MIVFP4` 量子化タブ、およびワンクリック **Full Speed (GPU + ANE)** プリセットを提供する。
+
+---
+
+## 7. 共有設定ファイル（`serve/config/ninfer-metal.toml`）
+
+単体 `ninfer-metal-serve` と `oMLX-extend` の双方が [`serve/config/ninfer-metal.toml`](../../../serve/config/ninfer-metal.toml) を共有する（重複排除のため `omlx-extend/config/ninfer-metal.toml` からシンボリックリンクされている）。自動検出の優先順位は以下の通り：
 
 1. `$NINFER_METAL_CONFIG`
 2. `./ninfer-metal.toml`
 3. `~/.config/ninfer-metal/ninfer-metal.toml`
 4. `~/Library/Application Support/oMLX/Providers/io.ninfer.metal/current/config/ninfer-metal.toml`
-5. `<exe_dir>/../config/ninfer-metal.toml`（リロケータブル・リリースバンドル）
-6. `<repo_root>/omlx-extend/config/ninfer-metal.toml`
+5. `<exe_dir>/../config/ninfer-metal.toml`
+6. `<repo_root>/serve/config/ninfer-metal.toml`
 
-アップデート後も独自のデフォルト設定を維持するには、デフォルト設定（またはコメント付きの [`ninfer-metal.toml.example`](../../../omlx-extend/config/ninfer-metal.toml.example)）を `~/.config/ninfer-metal/` へコピーする：
+### 主な設定項目
 
-```bash
-mkdir -p ~/.config/ninfer-metal
-cp omlx-extend/config/ninfer-metal.toml ~/.config/ninfer-metal/ninfer-metal.toml
-```
-
-`oMLX-extend` サイドカーモードでは、モデル別の UI 設定（`external_engine_options["ninfer-metal"]`）が TOML の `[sidecar.models."<name>"]` を上書きし、それがさらに共有の `[engine]` / `[speculative]` デフォルトを上書きする。単体 `ninfer-metal-serve` では CLI フラグが常に TOML 値を上書きする。
-
-### 主要設定項目
-
-| キー | セクション | 値（`miv-v0.01`） | 備考 |
+| キー | セクション | 設定値 | 説明 |
 |---|---|---|---|
-| `host` / `port` / `api_key` | `[server]` | `"127.0.0.1"`、`8080`、`""` | 単体 `ninfer-metal-serve` 専用設定（`oMLX-extend` AF_UNIX サイドカーでは無視） |
-| `providers_dir` / `memory_budget_gb` | `[server]` | パス（文字列または配列）、GiB 浮動小数 | ルート B SPI v2 プロバイダ検索ディレクトリおよびサーバー全体の UMA 予算上限（デフォルト：物理 RAM の `81%`） |
-| `model_dir` / `artifact`（または `artifact_path`） | `[model]` / `[[models]]` | パス | 単体起動時のモデルディレクトリおよび任意の明示 `.miv` パス（`artifact` / `artifact_path`、`draft_artifact` / `draft_artifact_path`、`metallib_dir` の双方を受理）。`[[models]]` 配列で複数モデルを並列定義 |
-| `max_concurrency` | `[engine]` | `1..8`（素の CLI 既定 `1`、TOML テンプレート `4`） | マルチユーザー同時バッチスロット数（`miv` 文書では **`B`**、アップストリーム `ninfer` では **`C`**）。サイドカーモードで省略時は oMLX の `max_concurrent_requests` を継承 |
-| `max_context` | `[engine]` | `32768`–`262144+`（素の CLI 既定 `32768`） | コンテキストウィンドウ長（**`L`**）。サイドカーモードでは oMLX の `max_context_window` からマッピング |
-| `kv_dtype` | `[engine]` | `"bf16"` \| `"affine4_g128"` | `affine4_g128` は `0.5625 B/val` で格納し `64K+` で `0-ULP` 一致を検証済み。`miv-v0.01` に `int8_g64` は未搭載 |
-| `rolling_prefix_cache` | `[engine]` | `true` \| `false` | `1×` インプレース祖先置換を伴うマルチターン・ローリング UMA プレフィックス再利用を有効化 |
-| `prefix_cache_gb` | `[engine]` | `0`–`128`（TOML テンプレート `4.0`） | プレフィックスキャッシュおよび UMA チェックポイントプール予算（GiB） |
-| `backend` / `draft_tokens` | `[speculative]` | `"auto"` \| `"none"` \| `"mtp"` \| `"dflash2"`、`0`（自動）または `1..7` | `"auto"` は付属 `dflash2/` があれば `dflash2`、なければ `mtp`、それもなければ `none` を有効化。サイドカーモードでは oMLX Acceleration トグル（`mtp_*`、`dflash_*`）からマッピング |
-| `sampling_contract` | `[engine]` | `"legacy_rejection_v1"` \| `"position_coupled_v1"` | 投機検証サンプリング契約（素の CLI 既定 `"legacy_rejection_v1"`、TOML テンプレート `"position_coupled_v1"`） |
-| `prefill_engine` | `[engine]` | `"auto"` \| `"nax"` \| `"nax_ane"` | Prefill 実行バックエンド選択 |
+| `host` / `port` / `api_key` | `[server]` | `"127.0.0.1"`, `8080`, `""` | 単体 HTTP/SSE サーバー設定（AF_UNIX サイドカーモードでは無視） |
+| `providers_dir` / `memory_budget_gb` | `[server]` | パス（複数可）, 浮動小数（GiB） | ルート B SPI v2 プロバイダルートと総 UMA 上限（デフォルトは RAM の `81%`） |
+| `max_concurrency` | `[engine]` | `1..8`（テンプレート `4`） | マルチユーザー同時バッチスロット数（`B`/`C`） |
+| `max_context` | `[engine]` | `1024..1048576`（テンプレート `262144`） | コンテキストウィンドウ長（`L`、`256K+` 対応） |
+| `kv_dtype` | `[engine]` | `"bf16"` \| `"affine4_g128"` | KV キャッシュ格納形式（`affine4_g128` = `0.5625 B/val`、`0-ULP` 検証済み） |
+| `prefill_linear_mode` | `[engine]` | `"auto"` \| `"bf16"` \| `"w4a8"` | Prefill 線形層ルート（`auto` は `mivfp4`/`mivfp4e` で `W4A8`、`oQ`/`MXFP4` で `BF16` を選択；デコードは常に厳密 `W4A16`） |
+| `prefill_attention_mode` | `[engine]` | `"exact_nax"` \| `"sage2"` | Prefill アテンション方式（`sage2` = `INT8` QK + `FP16` PV） |
+| `prefill_sparse_minference` | `[engine]` | `true` \| `false` | `sage2` 上での動的 Vertical-Slash ブロックスパース性 |
+| `prefill_cache_blend` | `[engine]` | `true` \| `false` | 非プレフィックス RAG 向け選択的 KV 再計算（`CacheBlend`） |
+| `prefill_ane_mode` | `[engine]` | `"off"` \| `"auto"` \| `"compact_int8"` \| `"ultra_fp16_swiglu"` | Dual-ANE 2.0 協調実行（`auto` は Dense で 80 コアウェーブ調整 + 非同期 `gdn_z`、MoE で `shared_expert` オフロードをカナリアバイパス保護付きで有効化） |
+| `rolling_prefix_cache` / `prefix_cache_gb` | `[engine]` | `bool`, `0..128` | マルチターン・ローリング UMA プレフィックス再利用 + `<think>` アンカー復元 |
+| `lora_adapter` / `lora_mode` | `[engine]` | パス, `"merge"` \| `"bypass"` | ネイティブ PEFT / `mlx-lm` LoRA（`merge` = ロード時 UMA 融合、`bypass` = 実行時 `BF16` ホットスワップ） |
+| `backend` / `draft_tokens` | `[speculative]` | `"auto"` \| `"none"` \| `"mtp"` \| `"dflash2"`, `0..7` | 投機デコードバックエンド（`auto` は `dflash2` → `mtp` → `none` の順に選択） |
+| `sampling_contract` | `[engine]` | `"position_coupled_v1"` \| `"legacy_rejection_v1"` | GPU ゼロリードバック検証規約（デフォルトは `position_coupled_v1`） |
 
-デフォルト設定：[`omlx-extend/config/ninfer-metal.toml`](../../../omlx-extend/config/ninfer-metal.toml) · コメント付き完全テンプレート：[`omlx-extend/config/ninfer-metal.toml.example`](../../../omlx-extend/config/ninfer-metal.toml.example)。
+コメント付きの全項目リファレンスは [`serve/config/ninfer-metal.toml.example`](../../../serve/config/ninfer-metal.toml.example) を参照。
 
 ---
 
-## 6. 低レベル CLI・デーモン・C++ ライブラリ
+## 8. 低レベル CLI・デーモン & C++ ライブラリ（`miv/`）
 
-`ninfer-metal-serve` と `oMLX-extend` に加え、`miv/` は 4 つの低レベル統合インターフェースを提供する：
-
-1. **`m5rt_runner`（トークン ID CLI）** — 整数トークン ID 入力からシングルストリーム、バッチ（`--batch-mode on --max-concurrency 4`）、または DFlash2 投機推論を実行し、NDJSON 形式でメトリクスとトークンを出力する：
+1. **`m5rt_runner`** — 直接トークン ID 入力の CLI ランナー（シングルストリーム、`B=1..8` バッチ、`DFlash2`/`MTP`、NDJSON 出力）：
    ```bash
-   ./build/miv-v001/miv/m5rt_runner \
+   ./build/release/miv/m5rt_runner \
      --artifact /path/to/model.miv \
      --config /path/to/config.json \
      --prompt 151644,8948,198,2610,525,264 \
-     --max-context 8192 \
-     --max-new-tokens 128
+     --max-context 8192 --max-new-tokens 128
    ```
-2. **`mseries_backendd`（AF_UNIX NDJSON RPC v2 デーモン）** — `hello`、`load`、`submit`、`cancel`、`subscribe_events`、`trim_cache`、`set_scheduler_hint`、`shutdown` に対応する常駐トークン ID エンジンサーバー：
+2. **`mseries_backendd`** — AF_UNIX NDJSON RPC v2 サイドカーデーモン（`--describe`, `hello`, `load`, `submit`, `cancel`, `reload_lora`, `trim_cache`, `set_scheduler_hint`, `shutdown`）：
    ```bash
-   ./build/miv-v001/miv/mseries_backendd --socket /tmp/ninfer-metal.sock --exit-on-disconnect
+   ./build/release/miv/mseries_backendd --socket /tmp/ninfer-metal.sock --exit-on-disconnect
    ```
-3. **`libomlx_m5_core_runtime.a`（C++20 静的ライブラリ）** — [`miv/include/omlx_m5/engine.h`](../../../miv/include/omlx_m5/engine.h) 経由で `omlx::m5::Engine` を直接組み込む。
-4. **`omlx_m5_native`（オプション Python モジュール）** — `-DOMLX_M5_BUILD_PYTHON=ON` 指定時にビルドされる Nanobind バインディング。
+3. **`libomlx_m5_core_runtime.a`** — [`miv/include/omlx_m5/engine.h`](../../../miv/include/omlx_m5/engine.h) を通じて `omlx::m5::Engine` を直接組み込み可能。
+4. **`omlx_m5_native`** — オプションの Nanobind Python モジュール（`-DOMLX_M5_BUILD_PYTHON=ON`）。

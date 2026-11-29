@@ -503,7 +503,7 @@ kernel void
 omlx_m5_rmsnorm_a16_init_zero_t1(device const bfloat *input [[buffer(0)]],
                                  device const bfloat *weight [[buffer(1)]],
                                  device bfloat *output_a16 [[buffer(2)]],
-                                 device float *rms_sq_buf [[buffer(3)]],
+                                 device uint *rms_sq_buf [[buffer(3)]],
                                  device uint *moe_tg_done_buf [[buffer(4)]],
                                  constant RmsNormInitZeroParams &params [[buffer(5)]],
                                  uint thread_index [[thread_index_in_threadgroup]],
@@ -511,7 +511,8 @@ omlx_m5_rmsnorm_a16_init_zero_t1(device const bfloat *input [[buffer(0)]],
                                  uint simdgroup [[simdgroup_index_in_threadgroup]]) {
   constexpr uint threads = 128;
   for (uint i = thread_index; i < params.num_sq_words; i += threads) {
-    rms_sq_buf[i] = 0.0f;
+    rms_sq_buf[i * 2u] = 0u;
+    rms_sq_buf[i * 2u + 1u] = 0u;
   }
   for (uint i = thread_index; i < params.num_moe_words; i += threads) {
     moe_tg_done_buf[i] = 0u;

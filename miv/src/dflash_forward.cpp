@@ -4,10 +4,15 @@
 #include "forward_plan.h"
 #include "mxfp4_nax_cache.h"
 #include "silicon_tuning.h"
+#include "spinquant_r1_cache.h"
 
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <deque>
+#include <mutex>
 #include <numeric>
+#include <set>
 
 namespace omlx::m5 {
 using namespace detail::forward;
@@ -321,6 +326,8 @@ QwenForwardMemoryPlan plan_dflash_forward_memory(const DFlash2ModelConfig &c,
   return plan;
 }
 
+using DFlashSpinQuantR1Cache = SpinQuantR1Cache;
+
 class DFlashForward::Impl {
 public:
   struct ContextProfile {
@@ -339,7 +346,9 @@ public:
        DFlash2ModelConfig c, U32 max, const MaterializedWeightView &emb,
        const MaterializedWeightView &head, const MetalBuffer &features,
        const std::filesystem::path &directory, bool enable_m4_short_routes,
-       LinearNumericPolicy linear_policy, SamplingContract sampling_contract)
+       LinearNumericPolicy linear_policy, SamplingContract sampling_contract,
+       std::optional<std::filesystem::path> target_rotation_basis_path =
+           std::nullopt)
       : context(ctx), weights(w), config(std::move(c)), max_context(max),
         embedding(emb), head(head), features{&features, 0, features.size()},
         directory(directory), m4_short_routes(enable_m4_short_routes),
@@ -386,6 +395,18 @@ public:
     if (bf16_nax_enabled && h >= 256u) {
       dflash_qkv_cache =
           DFlashBf16QkvCache::acquire(&weights, context, directory, weights, cfg);
+    }
+    if (target_rotation_basis_path.has_value() &&
+        std::filesystem::is_regular_file(*target_rotation_basis_path)) {
+      spinquant_r1_cache = DFlashSpinQuantR1Cache::acquire(
+          *target_rotation_basis_path, context, directory, get("zero"), h);
+      if (spinquant_r1_cache) {
+        const U64 sq_bytes = mul(8ULL, mul(U64(h), 2ULL));
+        auto sq_buf = std::make_unique<MetalBuffer>(context.make_buffer(sq_bytes));
+        sq_buf->zero();
+        refs.emplace("spinquant_tmp", Ref{sq_buf.get(), 0, sq_bytes});
+        buffers.push_back(std::move(sq_buf));
+      }
     }
     if (linear_policy == LinearNumericPolicy::RowExactPortableV1 &&
         mxfp4_nax_runtime_eligible(context, directory)) {
@@ -442,14 +463,15 @@ public:
               : static_cast<const void *>(head.planes.front().buffer);
       affine_nax_head_cache = AffineNaxCache::acquire(
           head_key, context, directory, get("zero"), {head});
-      if (affine_nax_head_cache && affine_nax_head_cache->active()) {
-        const U32 max_mp = affine_nax_mp(std::min(max_context, 1024U));
-        const U64 xs_bytes = mul(mul(max_mp, h / 64u), 4u);
-        auto xs_buf = std::make_unique<MetalBuffer>(
-            context.make_private_buffer(xs_bytes));
-        affine_nax_xs = Ref{xs_buf.get(), 0, xs_bytes};
-        buffers.push_back(std::move(xs_buf));
-      }
+    }
+    if ((affine_nax_head_cache && affine_nax_head_cache->active()) ||
+        (spinquant_r1_cache && spinquant_r1_cache->nax_active())) {
+      const U32 max_mp = affine_nax_mp(std::max<U32>(std::min(max_context, 1024U), 64U));
+      const U64 xs_bytes = mul(mul(max_mp, h / 64u), 4u);
+      auto xs_buf = std::make_unique<MetalBuffer>(
+          context.make_private_buffer(xs_bytes));
+      affine_nax_xs = Ref{xs_buf.get(), 0, xs_bytes};
+      buffers.push_back(std::move(xs_buf));
     }
     const auto install_icb = [&](Profile &installed) {
       if (context.capabilities().profile.compute_icb_eligible)
@@ -546,6 +568,12 @@ public:
         embedding.planes.front().buffer == head.planes.front().buffer &&
         embedding.planes.front().offset == head.planes.front().offset;
     fnv1a_val(wsig, tied_head);
+    fnv1a_val(wsig, spinquant_r1_cache != nullptr);
+    if (spinquant_r1_cache) {
+      fnv_weight(wsig, spinquant_r1_cache->emb_unrot_w);
+      fnv_weight(wsig, spinquant_r1_cache->head_rot_w);
+      fnv1a_val(wsig, spinquant_r1_cache->nax_active());
+    }
     fnv_weight(wsig, weight("fc.weight"));
     fnv_weight(wsig, weight("hidden_norm.weight"));
     fnv_weight(wsig, weight("norm.weight"));
@@ -665,6 +693,50 @@ public:
       e.record_weight(pw, pn, k, "bf16_nax_m5_v1", "bf16_nax_m5_v1", {},
                       "linear_row_exact_portable_v1", grp, true);
     }
+  }
+  void linear_weight_with_sums(Encoder &e, const MaterializedWeightView &w,
+                               Ref x, Ref y, U32 n, U32 k, Ref sums_ref) {
+    if (bf16_nax_enabled && bf16_nax_weight_eligible(w, n, k)) {
+      linear_bf16_nax(e, w, x, y, n, k, std::nullopt, gpu_cores);
+      return;
+    }
+    const auto decision = resolve_linear_route(
+        w, n, k, e.profile.capacity, context.capabilities().device_name,
+        m4_short_routes, {}, linear_policy,
+        context.capabilities().profile.probe.apple_gpu_family);
+    detail::forward::linear(e, w, x, y, n, k, sums_ref, get("zero"),
+                            decision.route);
+    e.record_weight(w, n, k, decision.route.family, decision.source,
+                    decision.fallback_reason, decision.route.numeric_contract_id,
+                    decision.route.row_exact_group, decision.route.row_exact);
+  }
+  void linear_spinquant_r1(Encoder &e, const MaterializedWeightView &w,
+                           const TiledAffineWeight *tw, Ref x, Ref y, U32 n,
+                           U32 k, Ref sums_ref,
+                           std::optional<U32> explicit_t = {}) {
+    if (tw != nullptr && affine_nax_xs.buffer != nullptr && tw->n == n &&
+        tw->k == k) {
+      linear_affine_nax(e, *tw, x, affine_nax_xs, y, explicit_t, gpu_cores);
+      e.record_weight(w, n, k, "affine_nax_m5_v1", "affine_nax_m5_v1", {},
+                      "linear_row_exact_portable_v1",
+                      affine_nax_group(e, *tw, explicit_t, gpu_cores), true,
+                      explicit_t);
+      return;
+    }
+    if (bf16_nax_enabled && bf16_nax_weight_eligible(w, n, k)) {
+      linear_bf16_nax(e, w, x, y, n, k, explicit_t, gpu_cores);
+      return;
+    }
+    const U32 t = explicit_t.value_or(e.profile.capacity);
+    const auto decision = resolve_linear_route(
+        w, n, k, t, context.capabilities().device_name, m4_short_routes, {},
+        linear_policy, context.capabilities().profile.probe.apple_gpu_family);
+    detail::forward::linear(e, w, x, y, n, k, sums_ref, get("zero"),
+                            decision.route, explicit_t);
+    e.record_weight(w, n, k, decision.route.family, decision.source,
+                    decision.fallback_reason, decision.route.numeric_contract_id,
+                    decision.route.row_exact_group, decision.route.row_exact,
+                    explicit_t);
   }
   void linear_with_sums(Encoder &e, const std::string &name, Ref x, Ref y,
                         U32 n, U32 k, Ref sums_ref) {
@@ -821,8 +893,17 @@ public:
   }
   U64 encode_backbone_body(Encoder &e, bool gpu_selector) {
     e.begin_stage("draft_backbone");
-    embedding_lookup(e, embedding, get("tokens"), get("hidden"), get("zero"),
-                     config.vocabulary_size, h);
+    if (spinquant_r1_cache) {
+      embedding_lookup(e, embedding, get("tokens"), get("spinquant_tmp"),
+                       get("zero"), config.vocabulary_size, h);
+      linear_spinquant_r1(e, spinquant_r1_cache->emb_unrot_w,
+                          spinquant_r1_cache->emb_unrot_tw,
+                          get("spinquant_tmp"), get("hidden"), h, h,
+                          get("sums"));
+    } else {
+      embedding_lookup(e, embedding, get("tokens"), get("hidden"), get("zero"),
+                       config.vocabulary_size, h);
+    }
     if (config.layer_count > 0) {
       norm(e, "layers.0.input_layernorm.weight", get("hidden"), get("norm"));
     } else {
@@ -992,13 +1073,20 @@ public:
       conv_add_norm(e, p + "mlp_conv", next_norm_name, get("projected"),
                     get("hidden"), get("norm"));
     }
+    Ref head_in = get("norm");
+    if (spinquant_r1_cache) {
+      linear_spinquant_r1(e, spinquant_r1_cache->head_rot_w,
+                          spinquant_r1_cache->head_rot_tw, get("norm"),
+                          get("spinquant_tmp"), h, h, get("sums"));
+      head_in = get("spinquant_tmp");
+    }
     bool did_nax_head = false;
     if (!did_nax_head &&
         linear_policy == LinearNumericPolicy::RowExactPortableV1 &&
         mxfp4_nax_active()) {
       if (const auto *tw = mxfp4_nax_cache->find(head.object_id);
           tw && tw->n == config.vocabulary_size && tw->k == h) {
-        linear_mxfp4_nax(e, *tw, get("norm"), get("logits"), f16_scratch,
+        linear_mxfp4_nax(e, *tw, head_in, get("logits"), f16_scratch,
                          f16_row_scale);
         e.record_weight(
             head, config.vocabulary_size, h, "mxfp4_nax_m5_v1",
@@ -1015,23 +1103,27 @@ public:
         affine_nax_head_cache && affine_nax_head_cache->active()) {
       if (const auto *tw = affine_nax_head_cache->find(head.object_id);
           tw && tw->n == config.vocabulary_size && tw->k == h) {
-        linear_affine_nax(e, *tw, get("norm"), affine_nax_xs, get("logits"));
+        linear_affine_nax(e, *tw, head_in, affine_nax_xs, get("logits"));
         e.record_weight(
             head, config.vocabulary_size, h, "affine_nax_m5_v1",
             "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1",
-            "oq.nax.q" + std::to_string(tw->bits) + "_g64.n" +
-                std::to_string(tw->bn) + ".sk" + std::to_string(tw->split_k) +
-                ".v1",
+            affine_nax_group(e, *tw, std::nullopt, gpu_cores),
             true);
         did_nax_head = true;
       }
+    }
+    if (!did_nax_head && bf16_nax_enabled && !head.has_fwht64() &&
+        bf16_nax_weight_eligible(head, config.vocabulary_size, h)) {
+      linear_bf16_nax(e, head, head_in, get("logits"), config.vocabulary_size,
+                      h, std::nullopt, gpu_cores);
+      did_nax_head = true;
     }
     if (!did_nax_head) {
       const auto head_route = resolve_linear_route(
           head, config.vocabulary_size, h, e.profile.capacity,
           context.capabilities().device_name, m4_short_routes, {},
           linear_policy, context.capabilities().profile.probe.apple_gpu_family);
-      detail::forward::linear(e, head, get("norm"), get("logits"),
+      detail::forward::linear(e, head, head_in, get("logits"),
                               config.vocabulary_size, h, get("sums"),
                               get("zero"), head_route.route);
       e.record_weight(head, config.vocabulary_size, h, head_route.route.family,
@@ -1231,6 +1323,9 @@ public:
     const U64 feat_w = U64(h) * U64(config.target_layer_ids.size());
     add_pb("pb_tokens", rows, 1, 4);
     add_pb("pb_hidden", rows, h);
+    if (spinquant_r1_cache) {
+      add_pb("pb_spinquant_tmp", rows, h);
+    }
     add_pb("pb_norm", rows, h);
     add_pb("pb_dynamic", rows, 4ULL * h / config.conv_group_size);
     add_pb("pb_prepared", rows, h);
@@ -1393,8 +1488,18 @@ public:
     // Stage B: Packed [8*B, H] 5-layer backbone + shared target lm_head + selector.
     e.profile.capacity = total_rows;
     e.begin_stage("packed_draft_backbone");
-    embedding_lookup(e, embedding, pb_get("pb_tokens"), pb_get("pb_hidden"),
-                     get("zero"), config.vocabulary_size, h);
+    if (spinquant_r1_cache) {
+      embedding_lookup(e, embedding, pb_get("pb_tokens"),
+                       pb_get("pb_spinquant_tmp"), get("zero"),
+                       config.vocabulary_size, h);
+      linear_spinquant_r1(e, spinquant_r1_cache->emb_unrot_w,
+                          spinquant_r1_cache->emb_unrot_tw,
+                          pb_get("pb_spinquant_tmp"), pb_get("pb_hidden"), h, h,
+                          sums_ref, total_rows);
+    } else {
+      embedding_lookup(e, embedding, pb_get("pb_tokens"), pb_get("pb_hidden"),
+                       get("zero"), config.vocabulary_size, h);
+    }
     if (config.layer_count > 0) {
       norm(e, "layers.0.input_layernorm.weight", pb_get("pb_hidden"),
            pb_get("pb_norm"));
@@ -1666,13 +1771,21 @@ public:
     }
 
     // Shared target lm_head over all [8*B, H] rows in ONE weight read!
+    Ref pb_head_in = pb_get("pb_norm");
+    if (spinquant_r1_cache) {
+      linear_spinquant_r1(e, spinquant_r1_cache->head_rot_w,
+                          spinquant_r1_cache->head_rot_tw, pb_get("pb_norm"),
+                          pb_get("pb_spinquant_tmp"), h, h, sums_ref,
+                          total_rows);
+      pb_head_in = pb_get("pb_spinquant_tmp");
+    }
     bool did_nax_head = false;
     if (!did_nax_head &&
         linear_policy == LinearNumericPolicy::RowExactPortableV1 &&
         mxfp4_nax_active()) {
       if (const auto *tw = mxfp4_nax_cache->find(head.object_id);
           tw && tw->n == config.vocabulary_size && tw->k == h) {
-        linear_mxfp4_nax(e, *tw, pb_get("pb_norm"), pb_get("pb_logits"),
+        linear_mxfp4_nax(e, *tw, pb_head_in, pb_get("pb_logits"),
                          f16_scratch, f16_row_scale, total_rows, gpu_cores);
         e.record_weight(
             head, config.vocabulary_size, h, "mxfp4_nax_m5_v1",
@@ -1689,7 +1802,7 @@ public:
         affine_nax_head_cache && affine_nax_head_cache->active()) {
       if (const auto *tw = affine_nax_head_cache->find(head.object_id);
           tw && tw->n == config.vocabulary_size && tw->k == h) {
-        linear_affine_nax(e, *tw, pb_get("pb_norm"), affine_nax_xs,
+        linear_affine_nax(e, *tw, pb_head_in, affine_nax_xs,
                           pb_get("pb_logits"), total_rows, gpu_cores);
         e.record_weight(
             head, config.vocabulary_size, h, "affine_nax_m5_v1",
@@ -1701,12 +1814,18 @@ public:
         did_nax_head = true;
       }
     }
+    if (!did_nax_head && bf16_nax_enabled && !head.has_fwht64() &&
+        bf16_nax_weight_eligible(head, config.vocabulary_size, h)) {
+      linear_bf16_nax(e, head, pb_head_in, pb_get("pb_logits"),
+                      config.vocabulary_size, h, total_rows, gpu_cores);
+      did_nax_head = true;
+    }
     if (!did_nax_head) {
       const auto head_route = resolve_linear_route(
           head, config.vocabulary_size, h, total_rows,
           context.capabilities().device_name, m4_short_routes, {},
           linear_policy, context.capabilities().profile.probe.apple_gpu_family);
-      detail::forward::linear(e, head, pb_get("pb_norm"), pb_get("pb_logits"),
+      detail::forward::linear(e, head, pb_head_in, pb_get("pb_logits"),
                               config.vocabulary_size, h, sums_ref, get("zero"),
                               head_route.route, total_rows);
       e.record_weight(head, config.vocabulary_size, h, head_route.route.family,
@@ -1870,22 +1989,22 @@ public:
   Ref f16_scratch, f16_mid, f16_row_scale, f16_ones_scale;
   std::shared_ptr<AffineNaxCache> affine_nax_head_cache;
   Ref affine_nax_xs;
+  std::shared_ptr<DFlashSpinQuantR1Cache> spinquant_r1_cache;
 };
 std::atomic<U64> DFlashForward::Impl::next_owner_id_{1ULL};
-DFlashForward::DFlashForward(const MetalContext &context,
-                             const MaterializedModel &weights,
-                             DFlash2ModelConfig config, U32 max_context,
-                             const MaterializedWeightView &embedding,
-                             const MaterializedWeightView &head,
-                             const MetalBuffer &features,
-                             const std::filesystem::path &directory,
-                             bool enable_m4_short_routes,
-                             LinearNumericPolicy linear_policy,
-                             SamplingContract sampling_contract)
+DFlashForward::DFlashForward(
+    const MetalContext &context, const MaterializedModel &weights,
+    DFlash2ModelConfig config, U32 max_context,
+    const MaterializedWeightView &embedding, const MaterializedWeightView &head,
+    const MetalBuffer &features, const std::filesystem::path &directory,
+    bool enable_m4_short_routes, LinearNumericPolicy linear_policy,
+    SamplingContract sampling_contract,
+    std::optional<std::filesystem::path> target_rotation_basis_path)
     : impl_(std::make_unique<Impl>(context, weights, std::move(config),
                                    max_context, embedding, head, features,
                                    directory, enable_m4_short_routes,
-                                   linear_policy, sampling_contract)) {}
+                                   linear_policy, sampling_contract,
+                                   std::move(target_rotation_basis_path))) {}
 DFlashForward::~DFlashForward() = default;
 const DFlash2ModelConfig &DFlashForward::config() const {
   return impl_->config;

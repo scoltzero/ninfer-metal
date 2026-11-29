@@ -127,7 +127,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for bin in build/release/miv/mseries_backendd build/release/miv/m5rt_runner; do
+          for bin in build/release/miv/mseries_backendd build/release/serve/ninfer-metal-serve build/release/miv/m5rt_runner; do
             echo "=== otool -L ${bin} ==="
             otool -L "${bin}"
             if otool -L "${bin}" | grep -E "(/opt/homebrew/|/usr/local/|/Applications/Xcode|/Users/|libmlx)"; then
@@ -136,6 +136,7 @@ jobs:
             fi
           done
           build/release/miv/mseries_backendd --version
+          build/release/serve/ninfer-metal-serve --version
 
       - name: Assemble clean-Mac release tarball, SHA-256, provider.json, and latest.json
         id: package

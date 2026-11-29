@@ -215,6 +215,17 @@ private struct MIVModelSettings: View {
                     }
                 }
                 if let running { PrefillRuntimeSection(model: running) }
+                ListGroup {
+                    Row(label: "预填充加速预设", sublabel: "一键启用自动 W4A8 线性加速、Sage2 + MInference 稀疏注意力与 Dual-ANE 2.0 协同。", isLast: true) {
+                        Button("全速预填（GPU + ANE）") {
+                            draft.engine["prefill_linear_mode"] = "auto"
+                            draft.engine["prefill_attention_mode"] = "sage2"
+                            draft.engine["prefill_sparse_minference"] = "true"
+                            draft.engine[MIVANEMode.key] = MIVANEMode.auto.rawValue
+                            message = "已填入全速预填（GPU + ANE）预设，保存并重新加载后生效。"
+                        }
+                    }
+                }
                 fields(ModelField.miv, title: "MIV 核心参数")
             case .profiles:
                 SectionHeader("生成配置", subtitle: "配置按此模型单独保存。应用配置后请保存设置并重新加载。")

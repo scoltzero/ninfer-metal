@@ -54,7 +54,9 @@ public:
                 bool enable_m4_short_routes = false,
                 LinearNumericPolicy linear_policy = LinearNumericPolicy::Legacy,
                 SamplingContract sampling_contract =
-                    SamplingContract::LegacyRejectionV1);
+                    SamplingContract::LegacyRejectionV1,
+                std::optional<std::filesystem::path> target_rotation_basis_path =
+                    std::nullopt);
   ~DFlashForward();
   [[nodiscard]] DFlash2DraftResult
   propose(std::uint32_t anchor, std::uint32_t context_tokens,

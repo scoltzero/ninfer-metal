@@ -24,6 +24,8 @@ private enum ModelToolsAPI {
     static let oqTasks         = "/oq/tasks"
     static func oqCancel(_ taskId: String) -> String { "/oq/cancel/\(taskId)" }
     static func oqTask(_ taskId: String) -> String   { "/oq/task/\(taskId)" }
+    static let mivfp4Estimate  = "/mivfp4/estimate"
+    static let mivfp4Start     = "/mivfp4/start"
     static let uploadValidateToken = "/upload/validate-token"
     static let uploadModels        = "/upload/oq-models"
     static let uploadStart         = "/upload/start"
@@ -166,6 +168,26 @@ extension ModelToolsClient {
 
     func startOQQuantization(_ body: OQStartRequest) async throws -> OQStartResponse {
         try await post(ModelToolsAPI.oqStart, body: body)
+    }
+
+    func estimateMIVFP4(
+        modelPath: String,
+        tier: String,
+        closedLoop: Bool,
+        preserveMtp: Bool = false,
+        sensitivityModelPath: String = ""
+    ) async throws -> MIVFP4EstimateResponse {
+        try await get(ModelToolsAPI.mivfp4Estimate, query: [
+            URLQueryItem(name: "model_path", value: modelPath),
+            URLQueryItem(name: "tier", value: tier),
+            URLQueryItem(name: "closed_loop", value: closedLoop ? "true" : "false"),
+            URLQueryItem(name: "preserve_mtp", value: preserveMtp ? "true" : "false"),
+            URLQueryItem(name: "sensitivity_model_path", value: sensitivityModelPath),
+        ])
+    }
+
+    func startMIVFP4Quantization(_ body: MIVFP4StartRequest) async throws -> OQStartResponse {
+        try await post(ModelToolsAPI.mivfp4Start, body: body)
     }
 
     func listOQTasks() async throws -> OQTasksResponse {

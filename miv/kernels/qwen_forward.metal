@@ -1,3 +1,4 @@
+#include "fp4_codec.h"
 #include <metal_simdgroup>
 #include <metal_stdlib>
 using namespace metal;
@@ -731,21 +732,47 @@ kernel void omlx_m5_forward_pretiled_affine_linear(
   if (row >= p.n || token >= p.tokens)
     return;
   const uint bits = p.bits & 0xFFu;
+  const bool is_mivfp4 = (bits == 40u || bits == 41u);
+  const uint miv_cb = (bits == 41u) ? 1u : 0u;
   const bool is_lane_v2 = ((p.bits & (1u << 30u)) != 0u);
   const bool fwht64 = ((p.bits & (1u << 31u)) != 0u);
   const uint bn = (p.n >= 65536u) ? 32u : 16u;
   const uint padded_n = ((p.n + bn - 1u) / bn) * bn;
-  const uint groups = p.k / 64u;
+  const uint groups = (p.k + 63u) / 64u;
   const uint rn = row % bn;
   const uint tile_row = row / bn;
 
   float total = 0.0f;
   for (uint g = 0; g < groups; ++g) {
     const ulong tile_idx = ulong(tile_row) * groups + g;
-    float v0 = float(x[ulong(token) * p.k + g * 64u + lane * 2u + 0u]);
-    float v1 = float(x[ulong(token) * p.k + g * 64u + lane * 2u + 1u]);
+    const uint c0 = g * 64u + lane * 2u + 0u;
+    const uint c1 = c0 + 1u;
+    float v0 = (c0 < p.k) ? float(x[ulong(token) * p.k + c0]) : 0.0f;
+    float v1 = (c1 < p.k) ? float(x[ulong(token) * p.k + c1]) : 0.0f;
     if (fwht64) {
       omlx_m5_fwht64_sg32(v0, v1, lane);
+    }
+    if (is_mivfp4) {
+      const uint ms_u = nax_sb[ulong(g) * padded_n + row];
+      const int sub_s = int(omlx_m5_mivfp4_sub_scale_i8(ms_u, lane >> 3u));
+      float g_dot = 0.0f;
+      #pragma clang loop unroll(full)
+      for (uint e = 0u; e < 2u; ++e) {
+        const uint off = lane * 2u + e;
+        const uint slot = is_lane_v2 ? omlx_m5_pi64(off) : off;
+        const float xv = (e == 0u) ? v0 : v1;
+        const uchar cb =
+            nax_codes[tile_idx * (ulong(bn) * 32ul) + ulong(rn) * 32ul + slot / 2u];
+        const uint nib = (uint(cb) >> ((slot & 1u) * 4u)) & 0xFu;
+        const int prod =
+            int(omlx_m5_mivfp4_decode_unit_i8_dyn(nib, miv_cb)) * sub_s;
+        g_dot = fma(xv, float(prod), g_dot);
+      }
+      g_dot = simd_sum(g_dot);
+      if (lane == 0u) {
+        total = fma(omlx_m5_mivfp4_super_scale_f32(ms_u), g_dot, total);
+      }
+      continue;
     }
     float g_dot = 0.0f;
     float g_xsum = v0 + v1;
@@ -1112,6 +1139,208 @@ kernel void omlx_m5_forward_paged_causal_attention_affine4_exact(
       output[(ulong(token) * p.query_heads + qh) * p.head_dim + d] =
           bfloat(out_val);
     }
+  }
+}
+
+struct ForwardRmsNormWidthParams {
+  uint width;
+  uint rows; // word 1 (dynamic token patch)
+  float epsilon;
+  float weight_offset;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_forward_rmsnorm_width(
+    device const bfloat *src [[buffer(0)]],
+    device const bfloat *weight [[buffer(1)]],
+    device bfloat *dst [[buffer(2)]],
+    constant ForwardRmsNormWidthParams &p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint row = tg.y;
+  if (row >= p.rows || p.width == 0u) {
+    return;
+  }
+  device const bfloat *x = src + ulong(row) * p.width;
+  device bfloat *y = dst + ulong(row) * p.width;
+  float sq_sum = 0.0f;
+  for (uint c = lane; c < p.width; c += 32u) {
+    const float v = float(x[c]);
+    sq_sum = fma(v, v, sq_sum);
+  }
+  const float inv_rms = rsqrt(simd_sum(sq_sum) / float(p.width) + p.epsilon);
+  for (uint c = lane; c < p.width; c += 32u) {
+    y[c] = bfloat(float(x[c]) * inv_rms * (float(weight[c]) + p.weight_offset));
+  }
+}
+
+struct DeepSeekRouterParams {
+  uint rows; // word 0 (dynamic token patch)
+  uint num_experts;
+  uint top_k;
+  uint n_group;
+  uint topk_group;
+  uint has_bias;
+  uint norm_topk_prob;
+  float routed_scaling_factor;
+};
+
+// DeepSeek-V3/V4 Sigmoid + e_score_correction_bias + Grouped Top-K Router.
+// Uses 2 KiB threadgroup SRAM (tg_s[256] + tg_c[256]) and writes the exact same
+// route_ids / route_scores buffers consumed by moe_nax and mlp.metal.
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_forward_router_deepseek_sigmoid_grouped(
+    device const bfloat *logits [[buffer(0)]],
+    device const float *bias [[buffer(1)]],
+    device uint *indices [[buffer(2)]],
+    device bfloat *scores [[buffer(3)]],
+    constant DeepSeekRouterParams &p [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 group [[threadgroup_position_in_grid]]) {
+  const uint row = group.y;
+  if (row >= p.rows || p.num_experts == 0u || p.num_experts > 256u ||
+      p.top_k == 0u || p.top_k > 8u) {
+    return;
+  }
+  threadgroup float tg_s[256];
+  threadgroup float tg_c[256];
+  device const bfloat *row_logits = logits + ulong(row) * p.num_experts;
+  for (uint e = lane; e < p.num_experts; e += 32u) {
+    const float lv = float(row_logits[e]);
+    const float sv = 1.0f / (1.0f + exp(-lv));
+    const float cv = (p.has_bias != 0u) ? (sv + bias[e]) : sv;
+    tg_s[e] = sv;
+    tg_c[e] = isnan(cv) ? -INFINITY : cv;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (lane == 0u) {
+    if (p.n_group > 1u && p.topk_group > 0u && p.topk_group < p.n_group &&
+        (p.num_experts % p.n_group) == 0u && p.n_group <= 32u) {
+      const uint gsize = p.num_experts / p.n_group;
+      float g_scores[32];
+      bool g_keep[32];
+      for (uint g = 0u; g < p.n_group; ++g) {
+        g_keep[g] = false;
+        float m1 = -INFINITY;
+        float m2 = -INFINITY;
+        const uint base = g * gsize;
+        for (uint j = 0u; j < gsize; ++j) {
+          const float v = tg_c[base + j];
+          if (v > m1) {
+            m2 = m1;
+            m1 = v;
+          } else if (v > m2) {
+            m2 = v;
+          }
+        }
+        g_scores[g] = (gsize >= 2u) ? (m1 + m2) : m1;
+      }
+      for (uint kg = 0u; kg < p.topk_group; ++kg) {
+        uint best_g = 0u;
+        float best_v = -INFINITY;
+        for (uint g = 0u; g < p.n_group; ++g) {
+          if (!g_keep[g] && g_scores[g] > best_v) {
+            best_v = g_scores[g];
+            best_g = g;
+          }
+        }
+        g_keep[best_g] = true;
+      }
+      for (uint g = 0u; g < p.n_group; ++g) {
+        if (!g_keep[g]) {
+          const uint base = g * gsize;
+          for (uint j = 0u; j < gsize; ++j) {
+            tg_c[base + j] = -INFINITY;
+          }
+        }
+      }
+    }
+
+    const uint top_k = min(p.top_k, p.num_experts);
+    uint win_ids[8];
+    float win_s[8];
+    float sum_s = 0.0f;
+    for (uint k = 0u; k < top_k; ++k) {
+      uint best_e = 0u;
+      float best_v = -INFINITY;
+      for (uint e = 0u; e < p.num_experts; ++e) {
+        const float v = tg_c[e];
+        if (v > best_v) {
+          best_v = v;
+          best_e = e;
+        }
+      }
+      tg_c[best_e] = -INFINITY;
+      win_ids[k] = best_e;
+      win_s[k] = tg_s[best_e];
+      sum_s += win_s[k];
+    }
+    const float denom =
+        (p.norm_topk_prob != 0u && top_k > 1u) ? (sum_s + 1.0e-20f) : 1.0f;
+    for (uint k = 0u; k < p.top_k; ++k) {
+      if (k < top_k) {
+        indices[ulong(row) * p.top_k + k] = win_ids[k];
+        scores[ulong(row) * p.top_k + k] =
+            bfloat((win_s[k] / denom) * p.routed_scaling_factor);
+      } else {
+        indices[ulong(row) * p.top_k + k] = 0u;
+        scores[ulong(row) * p.top_k + k] = bfloat(0.0f);
+      }
+    }
+  }
+}
+
+struct DirectBf16ExpertParams {
+  uint num_experts;
+  uint top_k;
+  uint n;
+  uint k;
+  uint padded_k;
+  uint tokens; // word 5 (dynamic token patch)
+  uint down;
+  uint scale_out;
+};
+
+// Direct BF16 3D MoE expert linear ([num_experts, n, k]) supporting DeepSeek/Qwen direct_bf16 artifacts.
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_forward_bf16_expert_linear(
+    device const bfloat *x [[buffer(0)]],
+    device const uint *route_ids [[buffer(1)]],
+    device const bfloat *route_scores [[buffer(2)]],
+    device const bfloat *weights [[buffer(3)]],
+    device bfloat *y [[buffer(4)]],
+    constant DirectBf16ExpertParams &p [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 group [[threadgroup_position_in_grid]]) {
+  const uint row = group.x * 4u + sg;
+  const uint assignment = group.y;
+  if (row >= p.n || assignment >= p.tokens * p.top_k) {
+    return;
+  }
+  const uint expert = route_ids[assignment];
+  if (expert >= p.num_experts) {
+    if (lane == 0u) {
+      y[ulong(assignment) * p.n + row] = bfloat(0.0f);
+    }
+    return;
+  }
+  const uint x_row = (p.down != 0u) ? assignment : (assignment / p.top_k);
+  const ulong w_stride = ulong(p.padded_k ? p.padded_k : p.k);
+  device const bfloat *xp = x + ulong(x_row) * p.k;
+  device const bfloat *wp =
+      weights + (ulong(expert) * p.n + row) * w_stride;
+  float acc = 0.0f;
+  for (uint c = lane; c < p.k; c += 32u) {
+    acc = fma(float(xp[c]), float(wp[c]), acc);
+  }
+  acc = simd_sum(acc);
+  if (lane == 0u) {
+    if (p.scale_out != 0u) {
+      acc *= float(route_scores[assignment]);
+    }
+    y[ulong(assignment) * p.n + row] = bfloat(acc);
   }
 }
 

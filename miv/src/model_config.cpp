@@ -76,6 +76,20 @@ QuantizationSpec parse_quantization_spec(const Json &value,
     if (!has_group) {
       result.group_size = 32;
     }
+  } else if (result.mode == "mivfp4" || result.mode == "mivfp4e") {
+    if (!has_bits) {
+      result.bits = 4;
+    }
+    if (!has_group) {
+      result.group_size = 64;
+    }
+  } else if (result.mode == "nvfp4" || result.mode == "compressed-tensors") {
+    if (!has_bits) {
+      result.bits = 4;
+    }
+    if (!has_group) {
+      result.group_size = 16;
+    }
   } else if (result.mode == "affine" && !has_group &&
              result.group_size != 64 && result.group_size != 128) {
     result.group_size = 64;
@@ -87,7 +101,12 @@ QuantizationSpec parse_quantization_spec(const Json &value,
                       (result.group_size == 64 || result.group_size == 128);
   const bool mxfp4 =
       result.mode == "mxfp4" && result.bits == 4 && result.group_size == 32;
-  if (!affine && !mxfp4) {
+  const bool mivfp4 = (result.mode == "mivfp4" || result.mode == "mivfp4e") &&
+                      result.bits == 4 && result.group_size == 64;
+  const bool nvfp4 =
+      (result.mode == "nvfp4" || result.mode == "compressed-tensors") &&
+      result.bits == 4 && (result.group_size == 16 || result.group_size == 32);
+  if (!affine && !mxfp4 && !mivfp4 && !nvfp4) {
     throw std::runtime_error("unsupported Qwen quantization specification");
   }
   return result;
@@ -220,6 +239,11 @@ std::int32_t QwenModelConfig::linear_attention_layers() const {
       std::ranges::count(layer_types, LayerType::linear_attention));
 }
 
+std::int32_t QwenModelConfig::mla_attention_layers() const {
+  return static_cast<std::int32_t>(
+      std::ranges::count(layer_types, LayerType::mla_attention));
+}
+
 QwenModelConfig
 load_qwen_model_config(const std::filesystem::path &config_path) {
   std::ifstream input(config_path);
@@ -268,6 +292,37 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
         optional_i32_fallback(text, root, "num_experts_per_token", 0));
     config.shared_expert_intermediate_size =
         optional_i32_fallback(text, root, "shared_expert_intermediate_size", 0);
+    config.first_k_dense_replace =
+        optional_i32_fallback(text, root, "first_k_dense_replace", 0);
+    if (config.first_k_dense_replace < 0) {
+      throw std::runtime_error("first_k_dense_replace cannot be negative");
+    }
+    config.kv_lora_rank = optional_i32_fallback(text, root, "kv_lora_rank", 0);
+    config.q_lora_rank = optional_i32_fallback(text, root, "q_lora_rank", 0);
+    config.qk_nope_head_dim =
+        optional_i32_fallback(text, root, "qk_nope_head_dim", 0);
+    config.qk_rope_head_dim =
+        optional_i32_fallback(text, root, "qk_rope_head_dim", 0);
+    config.v_head_dim = optional_i32_fallback(text, root, "v_head_dim", 0);
+    config.is_mla = (config.kv_lora_rank > 0);
+    if (config.is_mla &&
+        (config.qk_nope_head_dim <= 0 || config.qk_rope_head_dim <= 0 ||
+         config.v_head_dim <= 0 || config.q_lora_rank < 0)) {
+      throw std::runtime_error("invalid DeepSeek MLA geometry");
+    }
+    const std::string default_scoring = config.is_mla ? "sigmoid" : "softmax";
+    config.moe_scoring_func =
+        optional_string(text, "scoring_func")
+            .value_or(optional_string(root, "scoring_func")
+                          .value_or(optional_string(text, "score_func")
+                                        .value_or(optional_string(root, "score_func")
+                                                      .value_or(default_scoring))));
+    config.moe_n_group = optional_i32_fallback(text, root, "n_group", 1);
+    config.moe_topk_group = optional_i32_fallback(text, root, "topk_group", 1);
+    config.routed_scaling_factor =
+        optional_double_fallback(text, root, "routed_scaling_factor", 1.0);
+    config.norm_topk_prob =
+        optional_bool_fallback(text, root, "norm_topk_prob", true);
     if (config.num_experts < 0 || config.num_experts_per_token < 0 ||
         config.shared_expert_intermediate_size < 0) {
       throw std::runtime_error("invalid MoE model geometry");
@@ -277,6 +332,7 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
       config.intermediate_size = optional_i32_fallback(
           text, root, "intermediate_size",
           optional_i32_fallback(text, root, "moe_intermediate_size", 0));
+      config.dense_intermediate_size = config.intermediate_size;
     } else if (config.num_experts < 2 || config.num_experts > 256 ||
                config.num_experts_per_token < 1 ||
                config.num_experts_per_token > 8 ||
@@ -286,6 +342,16 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
       config.intermediate_size = optional_i32_fallback(
           text, root, "moe_intermediate_size",
           optional_i32_fallback(text, root, "intermediate_size", 0));
+      config.dense_intermediate_size = optional_i32_fallback(
+          text, root, "intermediate_size", config.intermediate_size);
+      if (config.shared_expert_intermediate_size == 0) {
+        const std::int32_t n_shared =
+            optional_i32_fallback(text, root, "n_shared_experts", 0);
+        if (n_shared > 0 && config.intermediate_size > 0) {
+          config.shared_expert_intermediate_size =
+              n_shared * config.intermediate_size;
+        }
+      }
     }
     if (config.intermediate_size <= 0) {
       throw std::runtime_error(
@@ -305,6 +371,8 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
     }
     if (find_nonnull_field(text, root, "head_dim") != nullptr) {
       config.head_dim = required_positive_i32_fallback(text, root, "head_dim");
+    } else if (config.is_mla) {
+      config.head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim;
     } else {
       if (config.hidden_size % config.num_attention_heads != 0) {
         throw std::runtime_error(
@@ -330,6 +398,9 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
           config.layer_types.push_back(LayerType::linear_attention);
         } else if (layer_type == "full_attention") {
           config.layer_types.push_back(LayerType::full_attention);
+        } else if (layer_type == "mla_attention") {
+          config.layer_types.push_back(LayerType::mla_attention);
+          config.is_mla = true;
         } else {
           throw std::runtime_error("unsupported Qwen layer type: " +
                                    layer_type);
@@ -338,7 +409,7 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
     } else {
       config.layer_types.assign(
           static_cast<std::size_t>(config.num_hidden_layers),
-          LayerType::full_attention);
+          config.is_mla ? LayerType::mla_attention : LayerType::full_attention);
     }
 
     config.linear_num_key_heads =
@@ -427,6 +498,9 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
       throw std::runtime_error("invalid RoPE parameters");
     }
 
+    config.rope_interleaved =
+        optional_bool_fallback(text, root, "rope_interleaved",
+                               config.rope_interleaved);
     config.tie_word_embeddings =
         optional_bool_fallback(text, root, "tie_word_embeddings", false);
     if (const Json *gate_f =
@@ -447,11 +521,13 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
       }
       config.has_attn_output_gate = gate_alt->get<bool>();
       config.has_attn_output_gate_explicit = true;
+    } else if (config.is_mla) {
+      config.has_attn_output_gate = false;
     }
     config.has_qk_norm =
-        optional_bool_fallback(text, root, "has_qk_norm", true);
-    config.has_shared_expert_gate =
-        optional_bool_fallback(text, root, "has_shared_expert_gate", true);
+        optional_bool_fallback(text, root, "has_qk_norm", !config.is_mla);
+    config.has_shared_expert_gate = optional_bool_fallback(
+        text, root, "has_shared_expert_gate", !config.is_mla);
 
     const Json *quant_ptr = find_nonnull_field(root, text, "quantization");
     if (quant_ptr == nullptr) {
@@ -520,7 +596,15 @@ void reconcile_qwen_config_with_artifact(QwenModelConfig &config,
     if (find_text_suffix("layers." + std::to_string(layer) +
                          ".linear_attn.in_proj_qkv") != nullptr) {
       config.layer_types[layer] = LayerType::linear_attention;
+    } else if (find_text_suffix("layers." + std::to_string(layer) +
+                                ".self_attn.kv_a_proj_with_mqa") != nullptr) {
+      config.layer_types[layer] = LayerType::mla_attention;
+      config.is_mla = true;
     }
+  }
+  if (config.is_mla) {
+    config.has_attn_output_gate = false;
+    config.has_qk_norm = false;
   }
 
   for (std::size_t layer = 0; layer < config.layer_types.size(); ++layer) {
@@ -561,7 +645,17 @@ void reconcile_qwen_config_with_artifact(QwenModelConfig &config,
     }
   }
 
-  if (config.num_experts > 0) {
+  if (config.num_experts == 0) {
+    const ArtifactObject *mlp_gate = find_text_suffix(".mlp.gate_proj");
+    if (mlp_gate == nullptr) {
+      mlp_gate = find_text_suffix("layers.0.mlp.gate_proj");
+    }
+    if (mlp_gate != nullptr && mlp_gate->shape.size() == 2 &&
+        mlp_gate->shape[0] > 0) {
+      config.intermediate_size =
+          static_cast<std::int32_t>(mlp_gate->shape[0]);
+    }
+  } else if (config.num_experts > 0) {
     const ArtifactObject *exp_gate =
         find_text_suffix(".mlp.switch_mlp.gate_proj");
     if (exp_gate == nullptr) {
@@ -578,6 +672,15 @@ void reconcile_qwen_config_with_artifact(QwenModelConfig &config,
       config.intermediate_size =
           static_cast<std::int32_t>(exp_gate->shape[1]);
     }
+    if (config.first_k_dense_replace > 0) {
+      const ArtifactObject *dense_gate =
+          find_text_suffix("layers.0.mlp.gate_proj");
+      if (dense_gate != nullptr && dense_gate->shape.size() == 2 &&
+          dense_gate->shape[0] > 0) {
+        config.dense_intermediate_size =
+            static_cast<std::int32_t>(dense_gate->shape[0]);
+      }
+    }
     const ArtifactObject *sh_gate_proj =
         find_text_suffix(".mlp.shared_expert.gate_proj");
     if (sh_gate_proj == nullptr) {
@@ -593,8 +696,7 @@ void reconcile_qwen_config_with_artifact(QwenModelConfig &config,
       config.shared_expert_intermediate_size = 0;
       config.has_shared_expert_gate = false;
     } else {
-      if (config.shared_expert_intermediate_size <= 0 &&
-          !sh_gate_proj->shape.empty()) {
+      if (sh_gate_proj->shape.size() == 2 && sh_gate_proj->shape[0] > 0) {
         config.shared_expert_intermediate_size =
             static_cast<std::int32_t>(sh_gate_proj->shape[0]);
       }

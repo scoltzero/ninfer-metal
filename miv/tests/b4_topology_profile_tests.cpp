@@ -240,7 +240,8 @@ void append_u64(std::vector<std::byte> &out, std::uint64_t v) {
 
 void write_synthetic_artifact(const std::filesystem::path &path,
                               const std::string &source_profile,
-                              const std::vector<SyntheticObjectSpec> &specs) {
+                              const std::vector<SyntheticObjectSpec> &specs,
+                              std::uint32_t container_ver = 1U) {
   struct PlaneSpec {
     std::string kind;
     std::uint64_t offset;
@@ -315,6 +316,23 @@ void write_synthetic_artifact(const std::filesystem::path &path,
       append_plane(planes, "base_code", rows * (pk / 2ULL));
       append_plane(planes, "scale", rows * (pk / 64ULL) * 2ULL);
       append_plane(planes, "bias", rows * (pk / 64ULL) * 2ULL);
+    } else if ((s.format == "mivfp4_gauss_g64_s16_v1" ||
+                s.format == "mivfp4_e2m1_g64_s16_v1") &&
+               s.layout == "mivfp4_nax_lane_g64_v2") {
+      const std::uint64_t rows = s.shape[0];
+      const std::uint64_t pk = s.padded_k;
+      const std::uint64_t bn = rows >= 65536ULL ? 32ULL : 16ULL;
+      const std::uint64_t pn = ((rows + bn - 1ULL) / bn) * bn;
+      append_plane(planes, "nax_codes", pn * (pk / 2ULL));
+      append_plane(planes, "nax_ms", pn * ((pk / 64ULL) * 4ULL));
+    } else if (s.format == "oq_affine_q8_g64_bf16_v1" &&
+               s.layout == "oq_nax_lane_g64_v2") {
+      const std::uint64_t rows = s.shape[0];
+      const std::uint64_t pk = s.padded_k;
+      const std::uint64_t bn = rows >= 65536ULL ? 32ULL : 16ULL;
+      const std::uint64_t pn = ((rows + bn - 1ULL) / bn) * bn;
+      append_plane(planes, "nax_codes", pn * pk);
+      append_plane(planes, "nax_sb", pn * ((pk / 64ULL) * 4ULL));
     } else {
       throw std::invalid_argument("unsupported synthetic object spec");
     }
@@ -349,7 +367,8 @@ void write_synthetic_artifact(const std::filesystem::path &path,
          << ",\"out_features\":" << obj.spec.shape[obj.spec.shape.size() - 2]
          << ",\"use\":\"" << obj.spec.binding_use << "\"}";
   }
-  json << "],\"container_version\":1,\"model\":{\"source_profile\":\""
+  json << "],\"container_version\":" << container_ver
+       << ",\"model\":{\"source_profile\":\""
        << source_profile
        << "\",\"source_repo\":\"test/synth\",\"source_revision\":\"r1\"},"
        << "\"objects\":[";
@@ -386,8 +405,10 @@ void write_synthetic_artifact(const std::filesystem::path &path,
     }
     json << "],\"source_tensors\":[\"" << obj.spec.name << "\"]}";
   }
-  json << "],\"payload_bytes\":" << payload.size()
-       << ",\"schema\":\"" << omlx::m5::kArtifactSchemaV1 << "\",\"views\":[]}";
+  json << "],\"payload_bytes\":" << payload.size() << ",\"schema\":\""
+       << (container_ver >= 2U ? omlx::m5::kArtifactSchemaV2
+                               : omlx::m5::kArtifactSchemaV1)
+       << "\",\"views\":[]}";
 
   const auto manifest_str = json.str();
   const auto manifest_bytes =
@@ -401,7 +422,7 @@ void write_synthetic_artifact(const std::filesystem::path &path,
   for (char c : omlx::m5::kArtifactMagic) {
     file.push_back(static_cast<std::byte>(c));
   }
-  append_u32(file, 1U);
+  append_u32(file, container_ver);
   append_u32(file, 64U);
   append_u64(file, 64ULL);
   append_u64(file, manifest_bytes.size());
@@ -412,7 +433,7 @@ void write_synthetic_artifact(const std::filesystem::path &path,
   const std::uint32_t header_crc =
       omlx::m5::artifact_crc32(std::span<const std::byte>(file.data(), 56));
   append_u32(file, header_crc);
-  append_u32(file, 0U);
+  append_u32(file, container_ver >= 2U ? omlx::m5::kArtifactFlagNaxLaneV2 : 0U);
   file.insert(file.end(), manifest_bytes.begin(), manifest_bytes.end());
   file.resize(static_cast<std::size_t>(payload_offset), std::byte{0});
   file.insert(file.end(), payload.begin(), payload.end());
@@ -589,6 +610,31 @@ void test_bundled_companions_and_q3_pretiled() {
     auto table = build_qwen_program_dispatch_table(artifact, catalog, profiles);
     expect(table.stats().candidate_count > 0,
            "dispatch table empty for mixed MXFP4 + Q3 text artifact");
+  }
+
+  // 4. mivfp4 / mivfp4e (mixed mivfp4_gauss + q8_lane_v2) classifies as mivfp4.
+  {
+    auto specs = make_text_layer0_specs(
+        "mivfp4_gauss_g64_s16_v1", "mivfp4_nax_lane_g64_v2", "A16Only");
+    for (auto &s : specs) {
+      if (s.name == "language_model.model.layers.0.mlp.down_proj" ||
+          s.name == "language_model.lm_head") {
+        s.format = "oq_affine_q8_g64_bf16_v1";
+        s.layout = "oq_nax_lane_g64_v2";
+        s.activation_policy = "A16Only";
+      }
+    }
+    const auto path = dir / "mixed_mivfp4e.omlxm5";
+    write_synthetic_artifact(path, "mivfp4e", specs, 2U);
+    auto artifact = ArtifactModel::open(path, true);
+    auto catalog = build_qwen_layer_catalog(artifact, cfg, 1024, 64);
+    auto desc = describe_qwen_topology(artifact, cfg, catalog, 1024, 64);
+    expect(desc.quant_profile == QwenQuantProfile::mivfp4,
+           "mivfp4e mixed topology did not classify as mivfp4");
+    auto profiles = compile_topology_profiles(desc);
+    auto table = build_qwen_program_dispatch_table(artifact, catalog, profiles);
+    expect(table.stats().candidate_count > 0,
+           "dispatch table empty for mivfp4e mixed artifact");
   }
 
   std::filesystem::remove_all(dir);

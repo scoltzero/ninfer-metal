@@ -1916,14 +1916,15 @@ void test_default_config_auto_discovery_tilde_and_auto_spec() {
           "--no-default-config did not preserve bare compiled defaults");
   }
 
-  // 2) Auto-discovery falls back to <repo_root>/omlx-extend/config/ninfer-metal.toml
-  //    when no higher-priority config exists, and expands ~/ providers_dir!
+  // 2) Auto-discovery falls back to <repo_root>/serve/config/ninfer-metal.toml
+  //    (or legacy omlx-extend/config/ninfer-metal.toml) when no higher-priority config exists.
   {
     const auto auto_cfg = parse_args({"ninfer-metal-serve"});
     check(auto_cfg.config_auto_discovered,
           "expected repo default ninfer-metal.toml to be auto-discovered");
-    check(auto_cfg.config_path.ends_with("omlx-extend/config/ninfer-metal.toml"),
-          "expected repo omlx-extend/config/ninfer-metal.toml, got: " +
+    check(auto_cfg.config_path.ends_with("serve/config/ninfer-metal.toml") ||
+              auto_cfg.config_path.ends_with("omlx-extend/config/ninfer-metal.toml"),
+          "expected repo serve/config/ninfer-metal.toml, got: " +
               auto_cfg.config_path);
     check(auto_cfg.host == "127.0.0.1" && auto_cfg.port == 8080 &&
               auto_cfg.cors == true && auto_cfg.max_concurrency == 4 &&

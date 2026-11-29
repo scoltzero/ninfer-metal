@@ -158,6 +158,74 @@ kernel void omlx_m5_embedding_mxfp4(device const uint *token_ids [[buffer(0)]],
                  scales[row * groups_per_row + ulong(feature / 32u)]));
 }
 
+template <uint Codebook>
+inline void embedding_mivfp4(device const uint *token_ids,
+                             device const uchar *codes,
+                             device const uint *ms,
+                             device bfloat *output,
+                             constant EmbeddingParams &params,
+                             uint gid) {
+  const ulong values = ulong(params.tokens) * ulong(params.hidden_size);
+  const ulong ugid = ulong(gid);
+  if (ugid >= values) {
+    return;
+  }
+  const ulong token = ugid / ulong(params.hidden_size);
+  const uint feature = uint(ugid - token * ulong(params.hidden_size));
+  const uint id = token_ids[token];
+  if (id < params.row_start || (id - params.row_start) >= params.row_count) {
+    output[ugid] = bfloat(0.0f);
+    return;
+  }
+  const ulong row = ulong(id - params.row_start);
+  const ulong padded = ulong(params.padded_hidden_size);
+  const ulong groups = padded / 64ul;
+  const uint g = feature / 64u;
+  const uint off = feature & 63u;
+  const uint s = (off >> 4u) & 3u;
+  uint nib = 0u;
+  uint ms_u = 0u;
+  if (params.reserved0 != 0u) {
+    // mivfp4_nax_lane_g64_v2
+    const uint bn = (params.row_count >= 65536u) ? 32u : 16u;
+    const ulong padded_n = ulong(((params.row_count + bn - 1u) / bn) * bn);
+    const ulong tile_idx = (row / ulong(bn)) * groups + ulong(g);
+    const ulong rn = row % ulong(bn);
+    const uint slot =
+        (off & 3u) + ((off >> 4u) << 2u) + (((off >> 2u) & 3u) << 4u);
+    const uchar cb = codes[tile_idx * (ulong(bn) * 32ul) + rn * 32ul + ulong(slot >> 1u)];
+    nib = (uint(cb) >> ((slot & 1u) * 4u)) & 0x0fu;
+    ms_u = ms[ulong(g) * padded_n + row];
+  } else {
+    // mivfp4_rowsplit_g64_v1
+    const ulong code_row_bytes = padded / 2ul;
+    const uchar cb = codes[row * code_row_bytes + ulong(feature >> 1u)];
+    nib = (uint(cb) >> ((feature & 1u) * 4u)) & 0x0fu;
+    ms_u = ms[row * groups + ulong(g)];
+  }
+  output[ugid] = bfloat(omlx_m5_mivfp4_dequant_f32<Codebook>(nib, ms_u, s));
+}
+
+kernel void omlx_m5_embedding_mivfp4_e2m1(
+    device const uint *token_ids [[buffer(0)]],
+    device const uchar *codes [[buffer(1)]],
+    device const uint *ms [[buffer(2)]],
+    device bfloat *output [[buffer(3)]],
+    constant EmbeddingParams &params [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+  embedding_mivfp4<0u>(token_ids, codes, ms, output, params, gid);
+}
+
+kernel void omlx_m5_embedding_mivfp4_gauss(
+    device const uint *token_ids [[buffer(0)]],
+    device const uchar *codes [[buffer(1)]],
+    device const uint *ms [[buffer(2)]],
+    device bfloat *output [[buffer(3)]],
+    constant EmbeddingParams &params [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+  embedding_mivfp4<1u>(token_ids, codes, ms, output, params, gid);
+}
+
 inline ulong sampling_bits(ulong seed, ulong stream, ulong position) {
   ulong value = seed ^ (stream + 0x9E3779B97F4A7C15ul) ^
                 (position * 0xD2B74407B1CE6E93ul);

@@ -226,6 +226,36 @@ class SyntheticArtifactBuilder {
 public:
   std::map<std::string, std::vector<float>> ref_weights;
 
+  U32 add_bf16_from_f32(std::string name, std::vector<U64> shape,
+                        const std::vector<float> &vals,
+                        std::string binding_use = "") {
+    U64 count = 1;
+    for (U64 d : shape) {
+      count *= d;
+    }
+    require(vals.size() == count, "add_bf16_from_f32 element count mismatch");
+    std::vector<std::uint16_t> bf(count);
+    std::vector<float> ref(count);
+    for (U64 i = 0; i < count; ++i) {
+      bf[i] = f32_to_bf16(vals[i]);
+      ref[i] = bf16_to_f32(bf[i]);
+    }
+    ref_weights[name] = std::move(ref);
+    const auto raw = std::as_bytes(std::span<const std::uint16_t>(bf));
+    BuiltObject obj{
+        .id = static_cast<U32>(objects_.size()),
+        .name = std::move(name),
+        .format = "direct_bf16_v1",
+        .layout = "contiguous_le_v1",
+        .shape = std::move(shape),
+        .planes = {{.kind = "data", .bytes = {raw.begin(), raw.end()}}},
+        .binding_use = std::move(binding_use),
+        .activation_policy = "A16Only",
+    };
+    objects_.push_back(std::move(obj));
+    return objects_.back().id;
+  }
+
   U32 add_bf16_1d_or_nd(std::string name, std::vector<U64> shape, U32 seed,
                         float base_bias = 0.0F, float amp = 0.05F,
                         std::string binding_use = "") {
@@ -478,7 +508,8 @@ public:
 
   std::vector<std::byte> serialize(std::string_view source_profile = "oq_mixed",
                                    std::string_view source_repo = "test/qwen-lora",
-                                   std::string_view source_rev = "rev1") const {
+                                   std::string_view source_rev = "rev1",
+                                   const Json *format_features = nullptr) const {
     std::vector<std::byte> payload;
     const auto align_payload = [&](std::size_t align) {
       while ((payload.size() % align) != 0U) {
@@ -543,18 +574,23 @@ public:
       }
     }
 
+    const U32 cver = (format_features != nullptr) ? 2U : 1U;
     Json manifest = {
         {"bindings", std::move(j_bindings)},
-        {"container_version", 1},
+        {"container_version", cver},
         {"model",
          {{"source_profile", source_profile},
           {"source_repo", source_repo},
           {"source_revision", source_rev}}},
         {"objects", std::move(j_objects)},
         {"payload_bytes", payload.size()},
-        {"schema", std::string(kArtifactSchemaV1)},
+        {"schema",
+         std::string(cver == 2U ? kArtifactSchemaV2 : kArtifactSchemaV1)},
         {"views", Json::array()},
     };
+    if (format_features != nullptr) {
+      manifest["format_features"] = *format_features;
+    }
     const std::string manifest_str = manifest.dump();
     const auto manifest_bytes =
         std::as_bytes(std::span<const char>(manifest_str.data(), manifest_str.size()));
@@ -566,7 +602,7 @@ public:
     for (char c : kArtifactMagic) {
       file.push_back(static_cast<std::byte>(c));
     }
-    append_u32(file, 1U);
+    append_u32(file, cver);
     append_u32(file, 64U);
     append_u64(file, 64ULL);
     append_u64(file, manifest_bytes.size());
@@ -2143,12 +2179,573 @@ void test_speculative_mtp_and_dflash_lora(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Test 6: Stage 2 — SpinQuant (R_1 + R_2 + norm absorption) + AWQ Rotation Basis
+//         External Standard LoRA Parity (merge & bypass) + Native Match + Missing Guardrail
+// ---------------------------------------------------------------------------
+void test_spinquant_awq_rotation_basis_external_lora_parity(
+    const std::filesystem::path &root_dir,
+    const std::filesystem::path &metallib_dir) {
+  std::cout << "[6/6] Stage 2: SpinQuant+AWQ rotation basis external LoRA parity (merge & bypass) & missing-basis guardrail...\n";
+
+  constexpr U32 kH = 128U;
+  constexpr U32 kInter = 256U;
+  constexpr U32 kVocab = 128U;
+  constexpr U32 kQHeads = 4U;
+  constexpr U32 kKVHeads = 2U;
+  constexpr U32 kHeadDim = 32U;
+
+  // Build exact Sylvester-Hadamard orthogonal R1 in SO(128) and R2 in SO(32) with random signs.
+  auto make_signed_hadamard = [](U32 n, U32 seed) {
+    std::vector<float> mat(std::size_t(n) * n, 0.0F);
+    const float inv_s = 1.0F / std::sqrt(static_cast<float>(n));
+    for (U32 r = 0; r < n; ++r) {
+      const float sgn = ((seed + r * 7U) % 3U == 0U) ? -1.0F : 1.0F;
+      for (U32 c = 0; c < n; ++c) {
+        const bool odd = (__builtin_popcount(r & c) & 1) != 0;
+        mat[std::size_t(r) * n + c] = (odd ? -inv_s : inv_s) * sgn;
+      }
+    }
+    return mat;
+  };
+  const auto r1 = make_signed_hadamard(kH, 11U);
+  const auto r2 = make_signed_hadamard(kHeadDim, 29U);
+
+  auto mm = [](const std::vector<float> &a, U32 m, U32 k,
+               const std::vector<float> &b, U32 n) {
+    std::vector<float> c(std::size_t(m) * n, 0.0F);
+    for (U32 i = 0; i < m; ++i) {
+      for (U32 p = 0; p < k; ++p) {
+        const double av = a[std::size_t(i) * k + p];
+        for (U32 j = 0; j < n; ++j) {
+          c[std::size_t(i) * n + j] += static_cast<float>(av * b[std::size_t(p) * n + j]);
+        }
+      }
+    }
+    return c;
+  };
+  auto transpose = [](const std::vector<float> &a, U32 m, U32 n) {
+    std::vector<float> t(a.size());
+    for (U32 i = 0; i < m; ++i) {
+      for (U32 j = 0; j < n; ++j) {
+        t[std::size_t(j) * m + i] = a[std::size_t(i) * n + j];
+      }
+    }
+    return t;
+  };
+  const auto r1_t = transpose(r1, kH, kH);
+
+  auto make_mat = [](U32 rows, U32 cols, U32 seed, float amp = 0.07F) {
+    std::vector<float> v(std::size_t(rows) * cols);
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      v[i] = det_val(seed, i, amp);
+    }
+    return v;
+  };
+  auto make_vec = [](U32 len, U32 seed, float lo, float hi) {
+    std::vector<float> v(len);
+    for (U32 i = 0; i < len; ++i) {
+      const float t = 0.5F + 0.5F * det_val(seed, i, 1.0F);
+      v[i] = lo + (hi - lo) * t;
+    }
+    return v;
+  };
+
+  // Original unrotated weights
+  const auto emb = make_mat(kVocab, kH, 101U, 0.12F);
+  const auto lm = make_mat(kVocab, kH, 102U, 0.10F);
+  const auto g_in = make_vec(kH, 103U, 0.7F, 1.5F);
+  const auto g_post = make_vec(kH, 104U, 0.7F, 1.5F);
+  const auto g_fin = make_vec(kH, 105U, 0.7F, 1.5F);
+  const auto s_awq = make_vec(kInter, 106U, 0.6F, 1.8F);
+  const auto wq = make_mat(kQHeads * kHeadDim, kH, 107U);
+  const auto wk = make_mat(kKVHeads * kHeadDim, kH, 108U);
+  const auto wv = make_mat(kKVHeads * kHeadDim, kH, 109U);
+  const auto wo = make_mat(kH, kQHeads * kHeadDim, 110U);
+  const auto wg = make_mat(kInter, kH, 111U);
+  const auto wu = make_mat(kInter, kH, 112U);
+  const auto wd = make_mat(kH, kInter, 113U);
+
+  auto scale_cols = [](std::vector<float> w, U32 rows, U32 cols,
+                       const std::vector<float> &s) {
+    for (U32 r = 0; r < rows; ++r) {
+      for (U32 c = 0; c < cols; ++c) {
+        w[std::size_t(r) * cols + c] *= s[c];
+      }
+    }
+    return w;
+  };
+  auto div_rows = [](std::vector<float> w, U32 rows, U32 cols,
+                     const std::vector<float> &s) {
+    for (U32 r = 0; r < rows; ++r) {
+      for (U32 c = 0; c < cols; ++c) {
+        w[std::size_t(r) * cols + c] /= s[r];
+      }
+    }
+    return w;
+  };
+
+  // Transform weights with SpinQuant (R1 + R2 + norm absorption) + AWQ coupled FFN smoothing!
+  const auto emb_rot = mm(emb, kVocab, kH, r1, kH);
+  const auto lm_rot = mm(scale_cols(lm, kVocab, kH, g_fin), kVocab, kH, r1, kH);
+  const auto wq_rot = mm(scale_cols(wq, kQHeads * kHeadDim, kH, g_in), kQHeads * kHeadDim, kH, r1, kH);
+  const auto wk_rot = mm(scale_cols(wk, kKVHeads * kHeadDim, kH, g_in), kKVHeads * kHeadDim, kH, r1, kH);
+  auto wv_r1 = mm(scale_cols(wv, kKVHeads * kHeadDim, kH, g_in), kKVHeads * kHeadDim, kH, r1, kH);
+  // Per-head R2^T on wv rows: wv_rot[k, c, :] = sum_d R2[d, c] * wv_r1[k, d, :]
+  std::vector<float> wv_rot(wv_r1.size(), 0.0F);
+  for (U32 kh = 0; kh < kKVHeads; ++kh) {
+    for (U32 c = 0; c < kHeadDim; ++c) {
+      for (U32 col = 0; col < kH; ++col) {
+        double sum = 0.0;
+        for (U32 d = 0; d < kHeadDim; ++d) {
+          sum += double(r2[std::size_t(d) * kHeadDim + c]) *
+                 double(wv_r1[std::size_t(kh * kHeadDim + d) * kH + col]);
+        }
+        wv_rot[std::size_t(kh * kHeadDim + c) * kH + col] = static_cast<float>(sum);
+      }
+    }
+  }
+  // Per-head R2 on wo cols then R1^T on wo rows
+  std::vector<float> wo_r2(wo.size(), 0.0F);
+  for (U32 r = 0; r < kH; ++r) {
+    for (U32 qh = 0; qh < kQHeads; ++qh) {
+      for (U32 c = 0; c < kHeadDim; ++c) {
+        double sum = 0.0;
+        for (U32 d = 0; d < kHeadDim; ++d) {
+          sum += double(wo[std::size_t(r) * (kQHeads * kHeadDim) + qh * kHeadDim + d]) *
+                 double(r2[std::size_t(d) * kHeadDim + c]);
+        }
+        wo_r2[std::size_t(r) * (kQHeads * kHeadDim) + qh * kHeadDim + c] = static_cast<float>(sum);
+      }
+    }
+  }
+  const auto wo_rot = mm(r1_t, kH, kH, wo_r2, kQHeads * kHeadDim);
+  const auto wg_rot = mm(scale_cols(wg, kInter, kH, g_post), kInter, kH, r1, kH);
+  const auto wu_rot = div_rows(mm(scale_cols(wu, kInter, kH, g_post), kInter, kH, r1, kH), kInter, kH, s_awq);
+  const auto wd_rot = scale_cols(mm(r1_t, kH, kH, wd, kInter), kH, kInter, s_awq);
+
+  Json cfg_json = {
+      {"model_type", "qwen3"},
+      {"hidden_size", kH},
+      {"intermediate_size", kInter},
+      {"num_hidden_layers", 1},
+      {"vocab_size", kVocab},
+      {"num_attention_heads", kQHeads},
+      {"num_key_value_heads", kKVHeads},
+      {"head_dim", kHeadDim},
+      {"rms_norm_eps", 1e-6},
+      {"tie_word_embeddings", false},
+      {"rope_parameters", {{"rope_theta", 10000.0}, {"partial_rotary_factor", 1.0}}},
+  };
+  const std::string cfg_str = cfg_json.dump(2) + "\n";
+
+  // 1) Write unrotated BF16 artifact
+  const auto bf16_dir = root_dir / "stage2_bf16";
+  std::filesystem::create_directories(bf16_dir);
+  write_text_file(bf16_dir / "config.json", cfg_str);
+  {
+    SyntheticArtifactBuilder b;
+    b.add_bf16_from_f32("model.embed_tokens.weight", {kVocab, kH}, emb, "embedding");
+    b.add_bf16_from_f32("model.norm.weight", {kH}, g_fin);
+    b.add_bf16_from_f32("lm_head.weight", {kVocab, kH}, lm, "lm_head");
+    b.add_bf16_from_f32("model.layers.0.input_layernorm.weight", {kH}, g_in);
+    b.add_bf16_from_f32("model.layers.0.post_attention_layernorm.weight", {kH}, g_post);
+    b.add_bf16_from_f32("model.layers.0.self_attn.q_proj.weight", {kQHeads * kHeadDim, kH}, wq, "attention_q");
+    b.add_bf16_from_f32("model.layers.0.self_attn.k_proj.weight", {kKVHeads * kHeadDim, kH}, wk, "attention_k");
+    b.add_bf16_from_f32("model.layers.0.self_attn.v_proj.weight", {kKVHeads * kHeadDim, kH}, wv, "attention_v");
+    b.add_bf16_from_f32("model.layers.0.self_attn.o_proj.weight", {kH, kQHeads * kHeadDim}, wo, "attention_o");
+    b.add_bf16_from_f32("model.layers.0.mlp.gate_proj.weight", {kInter, kH}, wg, "mlp_gate");
+    b.add_bf16_from_f32("model.layers.0.mlp.up_proj.weight", {kInter, kH}, wu, "mlp_up");
+    b.add_bf16_from_f32("model.layers.0.mlp.down_proj.weight", {kH, kInter}, wd, "mlp_down");
+    write_binary_file(bf16_dir / "model.miv", b.serialize("direct_bf16", "test/stage2-bf16", "rev0"));
+  }
+
+  // 2) Write SpinQuant+AWQ rotated artifact + miv_rotation_basis.safetensors
+  const auto rot_dir = root_dir / "stage2_rot";
+  std::filesystem::create_directories(rot_dir);
+  write_text_file(rot_dir / "config.json", cfg_str);
+  const auto basis_path = rot_dir / "miv_rotation_basis.safetensors";
+  const std::vector<StTensorSpec> basis_specs = {
+      {"spinquant.r1", "F32", {kH, kH}, r1},
+      {"spinquant.r2.layer.0", "F32", {kHeadDim, kHeadDim}, r2},
+      {"norm.layer.0.input_layernorm", "F32", {kH}, g_in},
+      {"norm.layer.0.post_attention_layernorm", "F32", {kH}, g_post},
+      {"norm.final", "F32", {kH}, g_fin},
+      {"awq.layer.0.mlp_down", "F32", {kInter}, s_awq},
+  };
+  write_safetensors_file(basis_path, basis_specs);
+  std::string basis_sha;
+  {
+    std::ifstream in(basis_path, std::ios::binary | std::ios::ate);
+    const auto sz = in.tellg();
+    std::vector<std::byte> buf(static_cast<std::size_t>(sz));
+    in.seekg(0);
+    in.read(reinterpret_cast<char *>(buf.data()), sz);
+    basis_sha = artifact_sha256_hex(buf);
+  }
+  const Json rot_ff = {
+      {"spinquant_r1", true},
+      {"spinquant_r2_layers", 1},
+      {"awq_smoothing", true},
+      {"rotation_basis_file", "miv_rotation_basis.safetensors"},
+      {"rotation_basis_sha256", basis_sha},
+  };
+  {
+    const std::vector<float> ones_h(kH, 1.0F);
+    SyntheticArtifactBuilder b;
+    b.add_bf16_from_f32("model.embed_tokens.weight", {kVocab, kH}, emb_rot, "embedding");
+    b.add_bf16_from_f32("model.norm.weight", {kH}, ones_h);
+    b.add_bf16_from_f32("lm_head.weight", {kVocab, kH}, lm_rot, "lm_head");
+    b.add_bf16_from_f32("model.layers.0.input_layernorm.weight", {kH}, ones_h);
+    b.add_bf16_from_f32("model.layers.0.post_attention_layernorm.weight", {kH}, ones_h);
+    b.add_bf16_from_f32("model.layers.0.self_attn.q_proj.weight", {kQHeads * kHeadDim, kH}, wq_rot, "attention_q");
+    b.add_bf16_from_f32("model.layers.0.self_attn.k_proj.weight", {kKVHeads * kHeadDim, kH}, wk_rot, "attention_k");
+    b.add_bf16_from_f32("model.layers.0.self_attn.v_proj.weight", {kKVHeads * kHeadDim, kH}, wv_rot, "attention_v");
+    b.add_bf16_from_f32("model.layers.0.self_attn.o_proj.weight", {kH, kQHeads * kHeadDim}, wo_rot, "attention_o");
+    b.add_bf16_from_f32("model.layers.0.mlp.gate_proj.weight", {kInter, kH}, wg_rot, "mlp_gate");
+    b.add_bf16_from_f32("model.layers.0.mlp.up_proj.weight", {kInter, kH}, wu_rot, "mlp_up");
+    b.add_bf16_from_f32("model.layers.0.mlp.down_proj.weight", {kH, kInter}, wd_rot, "mlp_down");
+    write_binary_file(rot_dir / "model.miv", b.serialize("mivfp4e", "test/stage2-rot", "rev0", &rot_ff));
+  }
+
+  // 3) Create external standard HF PEFT LoRA targeting q/v/o/up/down/lm_head!
+  const auto ext_lora_dir = root_dir / "stage2_ext_peft_lora";
+  std::filesystem::create_directories(ext_lora_dir);
+  constexpr U32 kR = 8U;
+  write_text_file(
+      ext_lora_dir / "adapter_config.json",
+      Json({{"peft_type", "LORA"}, {"r", kR}, {"lora_alpha", 16.0}}).dump(2) + "\n");
+  const std::vector<StTensorSpec> lora_specs = {
+      {"base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight", "F32", {kR, kH}, make_mat(kR, kH, 201U, 0.15F)},
+      {"base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight", "F32", {kQHeads * kHeadDim, kR}, make_mat(kQHeads * kHeadDim, kR, 202U, 0.15F)},
+      {"base_model.model.model.layers.0.self_attn.v_proj.lora_A.weight", "F32", {kR, kH}, make_mat(kR, kH, 203U, 0.15F)},
+      {"base_model.model.model.layers.0.self_attn.v_proj.lora_B.weight", "F32", {kKVHeads * kHeadDim, kR}, make_mat(kKVHeads * kHeadDim, kR, 204U, 0.15F)},
+      {"base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight", "F32", {kR, kQHeads * kHeadDim}, make_mat(kR, kQHeads * kHeadDim, 205U, 0.15F)},
+      {"base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight", "F32", {kH, kR}, make_mat(kH, kR, 206U, 0.15F)},
+      {"base_model.model.model.layers.0.mlp.up_proj.lora_A.weight", "F32", {kR, kH}, make_mat(kR, kH, 207U, 0.15F)},
+      {"base_model.model.model.layers.0.mlp.up_proj.lora_B.weight", "F32", {kInter, kR}, make_mat(kInter, kR, 208U, 0.15F)},
+      {"base_model.model.model.layers.0.mlp.down_proj.lora_A.weight", "F32", {kR, kInter}, make_mat(kR, kInter, 209U, 0.15F)},
+      {"base_model.model.model.layers.0.mlp.down_proj.lora_B.weight", "F32", {kH, kR}, make_mat(kH, kR, 210U, 0.15F)},
+      {"base_model.model.lm_head.lora_A.weight", "F32", {kR, kH}, make_mat(kR, kH, 211U, 0.15F)},
+      {"base_model.model.lm_head.lora_B.weight", "F32", {kVocab, kR}, make_mat(kVocab, kR, 212U, 0.15F)},
+  };
+  write_safetensors_file(ext_lora_dir / "adapter_model.safetensors", lora_specs);
+
+  // 4) Run QwenForward on GPU: unrotated BF16 + LoRA vs SpinQuant+AWQ + aligned LoRA (merge & bypass!)
+  auto ctx = MetalContext::create();
+  auto cfg = load_qwen_model_config(bf16_dir / "config.json");
+  const auto art_bf16 = ArtifactModel::open(bf16_dir / "model.miv", true);
+  const auto art_rot = ArtifactModel::open(rot_dir / "model.miv", true);
+  reconcile_qwen_config_with_artifact(cfg, art_bf16);
+  require(art_rot.summary().spinquant_r1 && art_rot.summary().spinquant_r2_layers == 1U &&
+              art_rot.summary().awq_smoothing &&
+              art_rot.summary().rotation_basis_sha256 == basis_sha,
+          "ArtifactSummary failed to parse rotation basis format_features");
+
+  const auto cat_bf16 = build_qwen_layer_catalog(art_bf16, cfg, 256U, 64U);
+  const auto cat_rot = build_qwen_layer_catalog(art_rot, cfg, 256U, 64U);
+  auto mplan_bf16 = plan_model_materialization(art_bf16, ctx, {.require_verified_payload = true});
+  auto mplan_rot = plan_model_materialization(art_rot, ctx, {.require_verified_payload = true});
+  const auto w_bf16 = materialize_model(art_bf16, std::move(mplan_bf16), ctx);
+  const auto w_rot = materialize_model(art_rot, std::move(mplan_rot), ctx);
+
+  auto lora_bf16 = load_lora_adapter_for_qwen(ext_lora_dir, cfg, false);
+  align_lora_adapter_to_artifact(lora_bf16, art_bf16.path(), art_bf16.summary(), cfg);
+
+  auto lora_rot = load_lora_adapter_for_qwen(ext_lora_dir, cfg, false);
+  align_lora_adapter_to_artifact(lora_rot, art_rot.path(), art_rot.summary(), cfg);
+  require(lora_rot.rotation_aligned, "external LoRA should be marked rotation_aligned");
+
+  const std::vector<U32> prompt{3U, 17U, 42U, 91U, 108U, 7U};
+  GpuSamplingOptions samp{.temperature = 0.0F,
+                          .top_k = 1U,
+                          .top_p = 1.0F,
+                          .contract = SamplingContract::PositionCoupledV1};
+  auto run_logits = [&](const MaterializedModel &w, const QwenLayerCatalog &cat,
+                        std::shared_ptr<QwenMergedLoraOverrides> merged,
+                        std::shared_ptr<QwenBypassLoraRuntime> bypass) {
+    QwenForward fwd(ctx, w, cat, cfg, 256U, metallib_dir, {}, false, false,
+                    false, std::nullopt, false, false, std::nullopt,
+                    LinearNumericPolicy::RowExactPortableV1,
+                    SamplingContract::PositionCoupledV1,
+                    AttentionNumericPolicy::RowExactV1, true, "bf16", nullptr,
+                    false, 0U, std::move(merged), std::move(bypass));
+    return fwd.run(prompt, samp, true).logits;
+  };
+
+  auto bf16_bypass = detail::lora_rt::build_bypass_lora_runtime(ctx, w_bf16, cat_bf16, lora_bf16);
+  const auto ref_logits = run_logits(w_bf16, cat_bf16, nullptr, bf16_bypass);
+
+  auto rot_merged = detail::lora_rt::build_merged_lora_overrides(ctx, metallib_dir, w_rot, cat_rot, lora_rot);
+  const auto got_merge = run_logits(w_rot, cat_rot, rot_merged, nullptr);
+
+  auto rot_bypass = detail::lora_rt::build_bypass_lora_runtime(ctx, w_rot, cat_rot, lora_rot);
+  const auto got_bypass = run_logits(w_rot, cat_rot, nullptr, rot_bypass);
+
+  auto check_parity = [&](const std::vector<float> &got, std::string_view label) {
+    require(got.size() == ref_logits.size(), std::string(label) + " logit size mismatch");
+    double dot = 0.0, na = 0.0, nb = 0.0, max_err = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      dot += double(got[i]) * double(ref_logits[i]);
+      na += double(got[i]) * double(got[i]);
+      nb += double(ref_logits[i]) * double(ref_logits[i]);
+      max_err = std::max(max_err, std::abs(double(got[i]) - double(ref_logits[i])));
+    }
+    const double cos_sim = dot / std::sqrt(std::max(na * nb, 1e-24));
+    require(cos_sim > 0.9995 && max_err < 0.08,
+            std::string(label) + " parity failed: cos=" + std::to_string(cos_sim) +
+                " max_err=" + std::to_string(max_err));
+  };
+  check_parity(got_merge, "SpinQuant+AWQ external LoRA merge");
+  check_parity(got_bypass, "SpinQuant+AWQ external LoRA bypass");
+
+  // 5) Verify native LoRA carrying matching miv_rotation_basis_sha256 loads with ZERO transform!
+  const auto native_dir = root_dir / "stage2_native_lora";
+  std::filesystem::create_directories(native_dir);
+  write_text_file(
+      native_dir / "adapter_config.json",
+      Json({{"peft_type", "LORA"},
+            {"r", kR},
+            {"lora_alpha", 16.0},
+            {"miv_rotation_basis_sha256", basis_sha}})
+              .dump(2) +
+          "\n");
+  std::vector<StTensorSpec> native_specs;
+  for (const auto &u : lora_rot.updates) {
+    const std::string pfx = u.target.is_global
+                                ? "base_model.model.lm_head"
+                                : ("base_model.model.model." + u.source_module);
+    native_specs.push_back({pfx + ".lora_A.weight", "F32", {u.rank, u.in_features}, u.a_f32});
+    native_specs.push_back({pfx + ".lora_B.weight", "F32", {u.out_features, u.rank}, u.b_f32});
+  }
+  write_safetensors_file(native_dir / "adapter_model.safetensors", native_specs);
+  auto native_lora = load_lora_adapter_for_qwen(native_dir, cfg, false);
+  const auto a0_before = native_lora.updates.front().a_f32;
+  align_lora_adapter_to_artifact(native_lora, art_rot.path(), art_rot.summary(), cfg);
+  require(native_lora.updates.front().a_f32 == a0_before,
+          "native hash-matched LoRA must load with zero transform");
+
+  // 6) Missing basis file MUST throw explicitly (NEVER silently apply unrotated LoRA!)
+  std::filesystem::remove(basis_path);
+  bool threw_missing = false;
+  try {
+    auto unaligned = load_lora_adapter_for_qwen(ext_lora_dir, cfg, false);
+    align_lora_adapter_to_artifact(unaligned, art_rot.path(), art_rot.summary(), cfg);
+  } catch (const std::runtime_error &ex) {
+    threw_missing =
+        std::string(ex.what()).find("miv_rotation_basis_missing") != std::string::npos;
+  }
+  require(threw_missing,
+          "missing miv_rotation_basis.safetensors must throw [miv_rotation_basis_missing]");
+
+  // 7) Native LoRA with wrong hash MUST throw explicitly!
+  bool threw_mismatch = false;
+  try {
+    auto wrong_lora = load_lora_adapter_for_qwen(native_dir, cfg, false);
+    wrong_lora.miv_rotation_basis_sha256 = "0000000000000000000000000000000000000000000000000000000000000000";
+    align_lora_adapter_to_artifact(wrong_lora, art_rot.path(), art_rot.summary(), cfg);
+  } catch (const std::invalid_argument &ex) {
+    threw_mismatch =
+        std::string(ex.what()).find("miv_rotation_basis_mismatch") != std::string::npos;
+  }
+  require(threw_mismatch,
+          "mismatched miv_rotation_basis_sha256 must throw [miv_rotation_basis_mismatch]");
+}
+
+void run_verify_e2e_cli(const std::filesystem::path &metallib_dir,
+                        const std::filesystem::path &model_dir,
+                        const std::filesystem::path &native_lora_dir,
+                        const std::filesystem::path &std_lora_dir) {
+  auto ctx = MetalContext::create();
+  auto cfg = load_qwen_model_config(model_dir / "config.json");
+  const auto art = ArtifactModel::open(model_dir / "model.miv", true);
+  reconcile_qwen_config_with_artifact(cfg, art);
+  const auto cat = build_qwen_layer_catalog(art, cfg, 256U, 64U);
+  auto mplan =
+      plan_model_materialization(art, ctx, {.require_verified_payload = true});
+  const auto weights = materialize_model(art, std::move(mplan), ctx);
+
+  // 1) Load native QLoRA adapter (must match rotation_basis_sha256 -> zero transform!)
+  auto native_lora =
+      load_lora_adapter_for_qwen(native_lora_dir, cfg, cfg.tie_word_embeddings);
+  require(!native_lora.updates.empty(), "native LoRA has no updates");
+  if (art.summary().spinquant_r1 || art.summary().spinquant_r2_layers > 0U ||
+      art.summary().awq_smoothing) {
+    require(native_lora.miv_rotation_basis_sha256.has_value() &&
+                *native_lora.miv_rotation_basis_sha256 ==
+                    art.summary().rotation_basis_sha256,
+            "native LoRA missing or mismatched miv_rotation_basis_sha256");
+  }
+  const auto native_a0_before = native_lora.updates.front().a_f32;
+  align_lora_adapter_to_artifact(native_lora, art.path(), art.summary(), cfg);
+  require(native_lora.updates.front().a_f32 == native_a0_before,
+          "native LoRA unexpectedly modified during zero-transform alignment");
+
+  // 2) Load exported standard HF PEFT LoRA (no basis hash -> auto-projected!)
+  auto std_lora =
+      load_lora_adapter_for_qwen(std_lora_dir, cfg, cfg.tie_word_embeddings);
+  require(!std_lora.updates.empty(), "standard LoRA has no updates");
+  require(!std_lora.miv_rotation_basis_sha256.has_value(),
+          "standard HF PEFT LoRA must not carry miv_rotation_basis_sha256");
+  align_lora_adapter_to_artifact(std_lora, art.path(), art.summary(), cfg);
+  require(std_lora.rotation_aligned, "standard LoRA failed rotation alignment");
+
+  const U32 vocab = static_cast<U32>(cfg.vocab_size);
+  const std::vector<U32> prompt{1U % vocab,  5U % vocab, 12U % vocab,
+                                23U % vocab, 7U % vocab, 3U % vocab};
+  GpuSamplingOptions samp{.temperature = 0.0F,
+                          .top_k = 1U,
+                          .top_p = 1.0F,
+                          .contract = SamplingContract::PositionCoupledV1};
+  auto run_fwd = [&](std::shared_ptr<QwenMergedLoraOverrides> merged,
+                     std::shared_ptr<QwenBypassLoraRuntime> bypass) {
+    QwenForward fwd(ctx, weights, cat, cfg, 256U, metallib_dir, {}, false,
+                    false, false, std::nullopt, false, false, std::nullopt,
+                    LinearNumericPolicy::RowExactPortableV1,
+                    SamplingContract::PositionCoupledV1,
+                    AttentionNumericPolicy::RowExactV1, true, "bf16", nullptr,
+                    false, 0U, std::move(merged), std::move(bypass));
+    return fwd.run(prompt, samp, true).logits;
+  };
+
+  const auto base_logits = run_fwd(nullptr, nullptr);
+
+  auto native_bypass =
+      detail::lora_rt::build_bypass_lora_runtime(ctx, weights, cat, native_lora);
+  const auto nat_byp_logits = run_fwd(nullptr, native_bypass);
+
+  auto native_merge = detail::lora_rt::build_merged_lora_overrides(
+      ctx, metallib_dir, weights, cat, native_lora);
+  const auto nat_mrg_logits = run_fwd(native_merge, nullptr);
+
+  auto std_bypass =
+      detail::lora_rt::build_bypass_lora_runtime(ctx, weights, cat, std_lora);
+  const auto std_byp_logits = run_fwd(nullptr, std_bypass);
+
+  auto std_merge = detail::lora_rt::build_merged_lora_overrides(
+      ctx, metallib_dir, weights, cat, std_lora);
+  const auto std_mrg_logits = run_fwd(std_merge, nullptr);
+
+  auto metrics = [](const std::vector<float> &a, const std::vector<float> &b) {
+    require(a.size() == b.size() && !a.empty(), "logit size mismatch");
+    double dot = 0.0, na = 0.0, nb = 0.0, max_err = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      dot += double(a[i]) * double(b[i]);
+      na += double(a[i]) * double(a[i]);
+      nb += double(b[i]) * double(b[i]);
+      max_err = std::max(max_err, std::abs(double(a[i]) - double(b[i])));
+    }
+    const double cos_sim = dot / std::sqrt(std::max(na * nb, 1e-24));
+    return std::pair<double, double>{cos_sim, max_err};
+  };
+
+  double min_proj_cos = 1.0;
+  for (const auto &nu : native_lora.updates) {
+    for (const auto &su : std_lora.updates) {
+      if (nu.target.is_global == su.target.is_global &&
+          nu.target.layer_index == su.target.layer_index &&
+          nu.target.role == su.target.role) {
+        const auto [ca, ea] = metrics(nu.a_f32, su.a_f32);
+        const auto [cb, eb] = metrics(nu.b_f32, su.b_f32);
+        min_proj_cos = std::min(min_proj_cos, std::min(ca, cb));
+        require(ca > 0.998 && cb > 0.998,
+                "per-projection rotation alignment mismatch on layer " +
+                    std::to_string(nu.target.layer_index) + " role " +
+                    nu.target.role + " cosA=" + std::to_string(ca) +
+                    " cosB=" + std::to_string(cb) + " errA=" +
+                    std::to_string(ea) + " errB=" + std::to_string(eb));
+      }
+    }
+  }
+
+  const auto pos_argmax = [&](const std::vector<float> &logits,
+                              std::size_t pos) -> std::pair<U32, float> {
+    const std::size_t off = pos * vocab;
+    U32 best = 0U;
+    float best_v = logits[off];
+    float second_v = -1e30F;
+    for (U32 i = 1U; i < vocab; ++i) {
+      const float v = logits[off + i];
+      if (v > best_v) {
+        second_v = best_v;
+        best_v = v;
+        best = i;
+      } else if (v > second_v) {
+        second_v = v;
+      }
+    }
+    return {best, best_v - second_v};
+  };
+
+  const auto [cos_base, diff_base] = metrics(nat_byp_logits, base_logits);
+  const auto [cos_byp, err_byp] = metrics(nat_byp_logits, std_byp_logits);
+  const auto [cos_mrg, err_mrg] = metrics(nat_mrg_logits, std_mrg_logits);
+  const auto [cos_bm, err_bm] = metrics(nat_byp_logits, nat_mrg_logits);
+  const std::size_t n_pos = nat_byp_logits.size() / vocab;
+  U32 exact_pos_matches = 0U;
+  for (std::size_t p = 0; p < n_pos; ++p) {
+    const auto [tnb, mnb] = pos_argmax(nat_byp_logits, p);
+    const auto [tnm, mnm] = pos_argmax(nat_mrg_logits, p);
+    const auto [tsb, msb] = pos_argmax(std_byp_logits, p);
+    const auto [tsm, msm] = pos_argmax(std_mrg_logits, p);
+    const float min_margin = std::min({mnb, mnm, msb, msm});
+    if (tnb == tsb && tnb == tnm && tnb == tsm) {
+      ++exact_pos_matches;
+    } else if (min_margin > 0.15F) {
+      throw std::runtime_error(
+          "LORA-DUAL-MODE TEST FAIL: decisive argmax mismatch at pos=" +
+          std::to_string(p) + " nb=" + std::to_string(tnb) + " nm=" +
+          std::to_string(tnm) + " sb=" + std::to_string(tsb) + " sm=" +
+          std::to_string(tsm) + " min_margin=" + std::to_string(min_margin));
+    }
+  }
+  const auto [top_nb, _last_margin] = pos_argmax(nat_byp_logits, n_pos - 1U);
+  (void)_last_margin;
+
+  require(diff_base > 1e-3,
+          "trained LoRA had negligible effect vs base model (max_diff=" +
+              std::to_string(diff_base) + ")");
+  require(cos_byp > 0.997,
+          "native vs standard bypass cosine too low: " + std::to_string(cos_byp));
+  require(cos_mrg > 0.999,
+          "native vs standard merge cosine too low: " + std::to_string(cos_mrg));
+  require(cos_bm > 0.997,
+          "native bypass vs merge cosine too low: " + std::to_string(cos_bm));
+  require(exact_pos_matches + 1U >= n_pos,
+          "too many argmax mismatches across LoRA modes: " +
+              std::to_string(exact_pos_matches) + "/" + std::to_string(n_pos));
+
+  Json rep = {
+      {"min_proj_cos", min_proj_cos},
+      {"cos_vs_base", cos_base},
+      {"max_diff_vs_base", diff_base},
+      {"cos_native_vs_std_bypass", cos_byp},
+      {"max_err_native_vs_std_bypass", err_byp},
+      {"cos_native_vs_std_merge", cos_mrg},
+      {"max_err_native_vs_std_merge", err_mrg},
+      {"cos_native_bypass_vs_merge", cos_bm},
+      {"max_err_native_bypass_vs_merge", err_bm},
+      {"exact_pos_matches", exact_pos_matches},
+      {"total_positions", n_pos},
+      {"argmax_last", top_nb},
+      {"native_updates", native_lora.updates.size()},
+      {"standard_updates", std_lora.updates.size()},
+  };
+  std::cout << "VERIFY_E2E_OK " << rep.dump() << '\n';
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
     require(argc >= 2, "usage: omlx_m5_lora_dual_mode_tests <metallib_dir>");
     const std::filesystem::path metallib_dir(argv[1]);
+    if (argc >= 6 && std::string_view(argv[2]) == "--verify-e2e") {
+      run_verify_e2e_cli(metallib_dir, std::filesystem::path(argv[3]),
+                         std::filesystem::path(argv[4]),
+                         std::filesystem::path(argv[5]));
+      return 0;
+    }
     const auto tmp_dir = std::filesystem::temp_directory_path() /
                          ("omlx-m5-lora-dual-" + std::to_string(::getpid()));
     std::filesystem::remove_all(tmp_dir);
@@ -2165,6 +2762,7 @@ int main(int argc, char **argv) {
     test_merge_and_bypass_exact_parity(tmp_dir, metallib_dir);
     test_engine_hotswap_and_budget(tmp_dir, metallib_dir);
     test_speculative_mtp_and_dflash_lora(tmp_dir, metallib_dir);
+    test_spinquant_awq_rotation_basis_external_lora_parity(tmp_dir, metallib_dir);
 
     std::cout << "ALL LORA DUAL-MODE & AFFINE8 C++ TESTS PASSED!\n";
     return 0;

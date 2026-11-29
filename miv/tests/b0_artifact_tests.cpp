@@ -1095,6 +1095,282 @@ void test_dual_magic_and_schema_interop() {
   expect_open_fail(p_bad_schema, "v1 accepted unknown schema");
 }
 
+void test_mivfp4_v21_pad64_2d_and_3d_expert_contract() {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       ("omlx-m5-b0-mivfp4-" + std::to_string(::getpid()));
+  std::filesystem::create_directories(tmp_dir);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() { std::filesystem::remove_all(dir); }
+  } cleanup{tmp_dir};
+
+  const auto write_bytes = [](const std::filesystem::path &p,
+                              const std::vector<std::byte> &data) {
+    std::ofstream out(p, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+  };
+
+  auto ctx = omlx::m5::MetalContext::create();
+
+  // Object 0: 2D mivfp4_gauss_g64_s16_v1 with unaligned N=19, K=96 (padded_k=128 < 512!) + fwht64
+  // Object 1: 3D MoE mivfp4_e2m1_g64_s16_v1 with E=3, N=19 (padded_n=32), K=96 (padded_k=128)
+  constexpr std::uint32_t kN2d = 19U;
+  constexpr std::uint32_t kK = 96U;
+  constexpr std::uint32_t kPaddedK = 128U;
+  constexpr std::uint32_t kGroups = kPaddedK / 64U;
+  constexpr std::uint32_t kBn = 16U;
+  constexpr std::uint32_t kPaddedN2d = 32U;
+  constexpr std::array<int, 8> kGaussMag = {0, 1, 3, 5, 7, 10, 13, 18};
+  constexpr std::array<int, 8> kE2m1Mag = {0, 1, 2, 3, 4, 6, 8, 12};
+
+  std::vector<std::byte> codes_2d(std::size_t(kPaddedN2d) * (kPaddedK / 2U),
+                                  std::byte{0});
+  std::vector<std::byte> ms_2d(std::size_t(kGroups) * kPaddedN2d * 4U,
+                               std::byte{0});
+  std::vector<float> ref_2d_raw(std::size_t(kN2d) * kPaddedK, 0.0F);
+  std::vector<float> ref_2d_unrot(std::size_t(kN2d) * kK, 0.0F);
+
+  for (std::uint32_t r = 0; r < kN2d; ++r) {
+    const std::uint32_t tn = r / kBn;
+    const std::uint32_t rn = r % kBn;
+    for (std::uint32_t g = 0; g < kGroups; ++g) {
+      const std::uint16_t sg_bf = float_to_bf16_bits(0.015625F * float(g + 1U));
+      const float sg = bf16_bits_to_float(sg_bf);
+      const std::uint32_t u0 = (r + g + 1U) % 7U + 1U;
+      const std::uint32_t u1 = (r + g + 2U) % 7U + 1U;
+      const std::uint32_t u2 = (r + g + 3U) % 7U + 1U;
+      const std::uint32_t u3 = (g == 1U) ? 0U : ((r + 4U) % 7U + 1U);
+      const std::uint32_t ms_u =
+          static_cast<std::uint32_t>(sg_bf) | (u0 << 16U) | (u1 << 20U) |
+          (u2 << 24U) | (u3 << 28U);
+      std::memcpy(ms_2d.data() + (std::size_t(g) * kPaddedN2d + r) * 4U, &ms_u,
+                  4U);
+      const std::array<std::uint32_t, 4> us = {u0, u1, u2, u3};
+      for (std::uint32_t off = 0; off < 64U; ++off) {
+        const std::uint32_t nib = (r * 13U + g * 7U + off) & 0x0FU;
+        const std::uint32_t slot = pi64_ref(off);
+        const std::size_t tile_idx = std::size_t(tn) * kGroups + g;
+        auto &cb = codes_2d[tile_idx * (std::size_t(kBn) * 32U) +
+                            std::size_t(rn) * 32U + slot / 2U];
+        cb = static_cast<std::byte>(
+            static_cast<std::uint8_t>(cb) |
+            static_cast<std::uint8_t>(nib << ((slot & 1U) * 4U)));
+        const int mag = kGaussMag[nib & 7U];
+        const int unit = (nib & 8U) != 0U ? -mag : mag;
+        ref_2d_raw[std::size_t(r) * kPaddedK + g * 64U + off] =
+            sg * float(unit * static_cast<int>(us[off / 16U]));
+      }
+    }
+    std::vector<float> row_unrot(
+        ref_2d_raw.begin() + std::ptrdiff_t(r * kPaddedK),
+        ref_2d_raw.begin() + std::ptrdiff_t((r + 1U) * kPaddedK));
+    fwht64_ref(row_unrot);
+    std::copy(row_unrot.begin(), row_unrot.begin() + std::ptrdiff_t(kK),
+              ref_2d_unrot.begin() + std::ptrdiff_t(r * kK));
+  }
+
+  constexpr std::uint32_t kE = 3U;
+  constexpr std::uint32_t kNe = 19U;
+  constexpr std::uint32_t kPaddedNe = 32U;
+  std::vector<std::byte> codes_3d(
+      std::size_t(kE) * kPaddedNe * (kPaddedK / 2U), std::byte{0});
+  std::vector<std::byte> ms_3d(
+      std::size_t(kE) * kGroups * kPaddedNe * 4U, std::byte{0});
+  std::vector<float> ref_3d(std::size_t(kE) * kNe * kK, 0.0F);
+  for (std::uint32_t e = 0; e < kE; ++e) {
+    for (std::uint32_t r = 0; r < kNe; ++r) {
+      const std::uint32_t tn = r / kBn;
+      const std::uint32_t rn = r % kBn;
+      for (std::uint32_t g = 0; g < kGroups; ++g) {
+        const std::uint16_t sg_bf =
+            float_to_bf16_bits(0.03125F * float(e + g + 1U));
+        const float sg = bf16_bits_to_float(sg_bf);
+        const std::uint32_t u0 = (e + r + 1U) % 10U + 1U;
+        const std::uint32_t u1 = (e + r + 3U) % 10U + 1U;
+        const std::uint32_t u2 = (g == 0U) ? ((r + 2U) % 10U + 1U) : 4U;
+        const std::uint32_t u3 = (g == 0U) ? ((e + 5U) % 10U + 1U) : 0U;
+        const std::uint32_t ms_u =
+            static_cast<std::uint32_t>(sg_bf) | (u0 << 16U) | (u1 << 20U) |
+            (u2 << 24U) | (u3 << 28U);
+        std::memcpy(ms_3d.data() +
+                        ((std::size_t(e) * kGroups + g) * kPaddedNe + r) * 4U,
+                    &ms_u, 4U);
+        const std::array<std::uint32_t, 4> us = {u0, u1, u2, u3};
+        for (std::uint32_t off = 0; off < 64U; ++off) {
+          const std::uint32_t col = g * 64U + off;
+          const std::uint32_t nib =
+              col < kK ? ((e * 11U + r * 5U + col) & 0x0FU) : 0U;
+          const std::uint32_t slot = pi64_ref(off);
+          const std::size_t e_base =
+              std::size_t(e) * (kPaddedNe / kBn) * kGroups * (kBn * 32U);
+          const std::size_t tile_idx = std::size_t(tn) * kGroups + g;
+          auto &cb = codes_3d[e_base + tile_idx * (std::size_t(kBn) * 32U) +
+                              std::size_t(rn) * 32U + slot / 2U];
+          cb = static_cast<std::byte>(
+              static_cast<std::uint8_t>(cb) |
+              static_cast<std::uint8_t>(nib << ((slot & 1U) * 4U)));
+          if (col < kK) {
+            const int mag = kE2m1Mag[nib & 7U];
+            const int unit = (nib & 8U) != 0U ? -mag : mag;
+            ref_3d[(std::size_t(e) * kNe + r) * kK + col] =
+                sg * float(unit * static_cast<int>(us[off / 16U]));
+          }
+        }
+      }
+    }
+  }
+
+  std::vector<std::byte> payload;
+  const auto align_payload = [&](std::size_t alignment) {
+    while (payload.size() % alignment != 0U) {
+      payload.push_back(std::byte{0});
+    }
+  };
+  const std::uint64_t o0_off = 0U;
+  const std::uint64_t o0_p0 = payload.size();
+  payload.insert(payload.end(), codes_2d.begin(), codes_2d.end());
+  align_payload(256U);
+  const std::uint64_t o0_p1 = payload.size();
+  payload.insert(payload.end(), ms_2d.begin(), ms_2d.end());
+  const std::uint64_t o0_bytes = payload.size() - o0_off;
+  const auto o0_sha = omlx::m5::artifact_sha256_hex(
+      std::span<const std::byte>(payload).subspan(o0_off, o0_bytes));
+
+  align_payload(256U);
+  const std::uint64_t o1_off = payload.size();
+  const std::uint64_t o1_p0 = payload.size();
+  payload.insert(payload.end(), codes_3d.begin(), codes_3d.end());
+  align_payload(256U);
+  const std::uint64_t o1_p1 = payload.size();
+  payload.insert(payload.end(), ms_3d.begin(), ms_3d.end());
+  const std::uint64_t o1_bytes = payload.size() - o1_off;
+  const auto o1_sha = omlx::m5::artifact_sha256_hex(
+      std::span<const std::byte>(payload).subspan(o1_off, o1_bytes));
+
+  std::ostringstream json;
+  json << "{\"bindings\":["
+       << "{\"activation_policy\":\"A16Only\","
+       << "\"format\":\"mivfp4_gauss_g64_s16_v1\",\"in_features\":" << kK
+       << ",\"leading_shape\":[],\"name\":\"model.layers.0.mlp.down_proj\","
+       << "\"object_id\":0,\"out_features\":" << kN2d << ",\"use\":\"mlp_down\"},"
+       << "{\"activation_policy\":\"A16Only\","
+       << "\"format\":\"mivfp4_e2m1_g64_s16_v1\",\"in_features\":" << kK
+       << ",\"leading_shape\":[" << kE
+       << "],\"name\":\"model.layers.0.mlp.switch_mlp.gate_proj\","
+       << "\"object_id\":1,\"out_features\":" << kNe
+       << ",\"use\":\"moe_expert_gate\"}"
+       << "],\"container_version\":2,"
+       << "\"format_features\":{\"canonical_pad64\":true,"
+       << "\"fwht64_prerotated\":true,\"fwht64_targets\":[\"mlp_down\"],"
+       << "\"mivfp4_formats\":[\"mivfp4_e2m1_g64_s16_v1\",\"mivfp4_gauss_g64_s16_v1\"],"
+       << "\"nax_lane_layout\":\"pi64_quartet_v2\"},"
+       << "\"model\":{\"source_profile\":\"nvfp4\","
+       << "\"source_repo\":\"test/mivfp4\",\"source_revision\":\"v21\"},"
+       << "\"objects\":["
+       << "{\"format\":\"mivfp4_gauss_g64_s16_v1\",\"id\":0,"
+       << "\"input_transform\":\"fwht64\","
+       << "\"layout\":\"mivfp4_nax_lane_g64_v2\","
+       << "\"name\":\"model.layers.0.mlp.down_proj\","
+       << "\"object_bytes\":" << o0_bytes << ",\"object_offset\":" << o0_off
+       << ",\"object_sha256\":\"" << o0_sha << "\",\"padded_k\":" << kPaddedK
+       << ",\"planes\":["
+       << "{\"alignment\":256,\"bytes\":" << codes_2d.size() << ",\"crc32\":\""
+       << hex_crc32(omlx::m5::artifact_crc32(codes_2d))
+       << "\",\"kind\":\"nax_codes\",\"offset\":" << o0_p0 << ",\"sha256\":\""
+       << omlx::m5::artifact_sha256_hex(codes_2d) << "\"},"
+       << "{\"alignment\":256,\"bytes\":" << ms_2d.size() << ",\"crc32\":\""
+       << hex_crc32(omlx::m5::artifact_crc32(ms_2d))
+       << "\",\"kind\":\"nax_ms\",\"offset\":" << o0_p1 << ",\"sha256\":\""
+       << omlx::m5::artifact_sha256_hex(ms_2d) << "\"}]"
+       << ",\"shape\":[" << kN2d << "," << kK
+       << "],\"source_tensors\":[\"down_proj.weight\"]},"
+       << "{\"format\":\"mivfp4_e2m1_g64_s16_v1\",\"id\":1,"
+       << "\"layout\":\"mivfp4_expert_nax_lane_g64_v2\","
+       << "\"name\":\"model.layers.0.mlp.switch_mlp.gate_proj\","
+       << "\"object_bytes\":" << o1_bytes << ",\"object_offset\":" << o1_off
+       << ",\"object_sha256\":\"" << o1_sha << "\",\"padded_k\":" << kPaddedK
+       << ",\"planes\":["
+       << "{\"alignment\":256,\"bytes\":" << codes_3d.size() << ",\"crc32\":\""
+       << hex_crc32(omlx::m5::artifact_crc32(codes_3d))
+       << "\",\"kind\":\"nax_codes\",\"offset\":" << o1_p0 << ",\"sha256\":\""
+       << omlx::m5::artifact_sha256_hex(codes_3d) << "\"},"
+       << "{\"alignment\":256,\"bytes\":" << ms_3d.size() << ",\"crc32\":\""
+       << hex_crc32(omlx::m5::artifact_crc32(ms_3d))
+       << "\",\"kind\":\"nax_ms\",\"offset\":" << o1_p1 << ",\"sha256\":\""
+       << omlx::m5::artifact_sha256_hex(ms_3d) << "\"}]"
+       << ",\"shape\":[" << kE << "," << kNe << "," << kK
+       << "],\"source_tensors\":[\"gate_proj.weight\"]}"
+       << "],\"payload_bytes\":" << payload.size() << ",\"schema\":\""
+       << omlx::m5::kArtifactSchemaV2 << "\",\"views\":[]}";
+
+  const auto manifest_str = json.str();
+  const auto manifest_bytes =
+      std::as_bytes(std::span(manifest_str.data(), manifest_str.size()));
+  const std::uint64_t payload_offset =
+      (64ULL + manifest_bytes.size() + 16383ULL) & ~16383ULL;
+  const std::uint32_t manifest_crc = omlx::m5::artifact_crc32(manifest_bytes);
+  const std::uint32_t flags =
+      omlx::m5::kArtifactFlagFwht64 | omlx::m5::kArtifactFlagNaxLaneV2;
+
+  std::vector<std::byte> file;
+  for (char c : omlx::m5::kArtifactMagic) {
+    file.push_back(static_cast<std::byte>(c));
+  }
+  append_u32(file, 2U);
+  append_u32(file, 64U);
+  append_u64(file, 64ULL);
+  append_u64(file, manifest_bytes.size());
+  append_u64(file, payload_offset);
+  append_u64(file, payload.size());
+  append_u32(file, 2U);
+  append_u32(file, manifest_crc);
+  append_u32(file,
+             omlx::m5::artifact_crc32(std::span<const std::byte>(file.data(), 56U)));
+  append_u32(file, flags);
+  file.insert(file.end(), manifest_bytes.begin(), manifest_bytes.end());
+  file.resize(static_cast<std::size_t>(payload_offset), std::byte{0});
+  file.insert(file.end(), payload.begin(), payload.end());
+
+  const auto p_miv = tmp_dir / "mivfp4_v21.miv";
+  write_bytes(p_miv, file);
+  const auto art = omlx::m5::ArtifactModel::open(p_miv, true);
+  expect(art.objects().size() == 2U, "mivfp4 object count mismatch");
+
+  for (const std::uint32_t r : {0U, 15U, 16U, 18U}) {
+    const auto dec_u = art.decode_weight_row(art.object(0U), r, 0U, kK, true);
+    const auto dec_r = art.decode_weight_row(art.object(0U), r, 0U, kK, false);
+    for (std::uint32_t c = 0; c < kK; ++c) {
+      expect(dec_u[c] == ref_2d_unrot[std::size_t(r) * kK + c],
+             "mivfp4 2D pad64 fwht64 logical decode 0-ULP mismatch");
+      expect(dec_r[c] == ref_2d_raw[std::size_t(r) * kPaddedK + c],
+             "mivfp4 2D pad64 raw decode 0-ULP mismatch");
+    }
+  }
+  for (std::uint32_t e = 0; e < kE; ++e) {
+    for (const std::uint32_t r : {0U, 15U, 16U, 18U}) {
+      const auto dec =
+          art.decode_weight_row(art.object(1U), e * kNe + r, 0U, kK, true);
+      for (std::uint32_t c = 0; c < kK; ++c) {
+        expect(dec[c] == ref_3d[(std::size_t(e) * kNe + r) * kK + c],
+               "mivfp4 3D expert NAX decode 0-ULP mismatch");
+      }
+    }
+  }
+
+  auto plan = omlx::m5::plan_model_materialization(
+      art, ctx, {.require_verified_payload = true});
+  auto mat = omlx::m5::materialize_model(art, std::move(plan), ctx);
+  for (std::uint32_t e = 0; e < kE; ++e) {
+    const auto ev = mat.expert_view(1U, e);
+    expect(ev.layout == "mivfp4_expert_nax_lane_g64_v2" &&
+               ev.planes.size() == 2U &&
+               ev.planes[0].bytes == std::size_t(kPaddedNe) * (kPaddedK / 2U) &&
+               ev.planes[1].bytes == std::size_t(kGroups) * kPaddedNe * 4U,
+           "MaterializedModel::expert_view failed on non-16-aligned N=19");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1104,6 +1380,7 @@ int main() {
     test_affine8_nax_pretile_contract_and_decode();
     test_v2_artifact_pi64_fwht64_and_materialization();
     test_dual_magic_and_schema_interop();
+    test_mivfp4_v21_pad64_2d_and_3d_expert_contract();
     std::cout << "b0 artifact native tests passed\n";
     return 0;
   } catch (const std::exception &error) {

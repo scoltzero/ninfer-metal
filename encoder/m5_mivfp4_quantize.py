@@ -1,0 +1,3400 @@
+#!/usr/bin/env python3
+"""M2: Native Apple M5 Ultra mivfp4 / mivfp4e 5-Stage Offline Quantizer & Closed-Loop Calibrator.
+
+Implements Section 3 & Section 6.2 of `docs/roadmap/v0.05-mivfp4-native-plan.md`:
+  - Stage 1: SpinQuant Cayley-SGD orthogonal rotations R_1 in SO(d_model) + ungated GQA R_2 in SO(d_head)
+             with exact RMSNorm gamma absorption and companion MTP (`mtp.fc`) + DFlash2 (`dflash2.fc` /
+             `dflash2.embed_tokens`) synchronous orthogonal absorption (0.00 ms runtime overhead).
+  - Stage 2: AWQ / DuQuant exact channel smoothing on coupled `up_proj <-> down_proj` & `gdn_norm <-> out_proj`.
+  - Stage 3: Canonical Pad-on-Pack (`align_up(K, 64)` & coupled FFN `align_up(N, 64)`) + full-projection `FWHT-64`.
+  - Stage 4: Rotated-domain damped Cholesky GPTQ / LDLQ cross-group Hessian error propagation onto `MIV_GAUSS_I8`.
+  - Stage 5: Simulated-A8 (`INT8 G=64`) `MACaQ` discrete coordinate flip (`nibble +- 1, u_s +- 1` + BF16 S_g refit)
+             minimizing ||X_hat_A8 @ W_hat^T - X_fp @ W_fp^T||_F^2, plus `mivfp4e` (~4.65-4.75 bpw) mixed precision
+             retaining `lm_head`, `moe_router`, `moe_shared_gate`, and top-K Hessian-sensitive layers in
+             `oq_affine_q8_g64_bf16_v1` (`oq_nax_lane_g64_v2`).
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import gc
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable
+
+import numpy as np
+
+_HERE = Path(__file__).resolve().parent
+for _packer_cand in (_HERE, _HERE.parent / "packer", _HERE.parent / "miv" / "tools"):
+    if (_packer_cand / "m5_artifact.py").is_file() and str(_packer_cand) not in sys.path:
+        sys.path.insert(0, str(_packer_cand))
+        break
+import m5_artifact as ma
+
+ProgressCallback = Callable[[str, float, str, dict[str, Any] | None], None]
+
+_TOKENIZER_SIDE_FILES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "chat_template.jinja",
+    "chat_template.json",
+    "generation_config.json",
+    "merges.txt",
+    "vocab.json",
+    "tokenizer.model",
+    "tiktoken.model",
+    "preprocessor_config.json",
+    "processor_config.json",
+)
+
+
+@dataclass(frozen=True)
+class SourceClassification:
+    kind: str  # "full_precision" | "fp8" | "mxfp4" | "nvfp4" | "mxfp4_fp8" | "nvfp4_fp8" | "oq_affine" | "miv" | "unsupported"
+    recommended_tier: str  # "mivfp4e" | "transcode" | "blocked"
+    allow_mivfp4: bool
+    allow_transcode: bool
+    allow_as_sensitivity: bool
+    reason: str = ""
+
+
+def classify_mivfp4_source(model_dir: Path | str) -> SourceClassification:
+    """O(1) (< 5 ms) header-only source classifier & guardrail for MIVFP4 UI and CLI."""
+    mdir = Path(model_dir).expanduser()
+    if not mdir.is_dir() or not (mdir / "config.json").is_file():
+        return SourceClassification(
+            kind="unsupported",
+            recommended_tier="blocked",
+            allow_mivfp4=False,
+            allow_transcode=False,
+            allow_as_sensitivity=False,
+            reason=f"Missing config.json in '{mdir}'",
+        )
+
+    has_st = any(
+        f.is_file() and f.suffix.lower() == ".safetensors" and not f.name.startswith(".")
+        for f in mdir.iterdir()
+    )
+    has_miv = any(
+        f.is_file()
+        and f.suffix.lower() in (".miv", ".omlxm5")
+        and f.name.lower() not in ("mtp.miv", "mtp.omlxm5")
+        for f in mdir.iterdir()
+    )
+    if has_miv and not has_st:
+        return SourceClassification(
+            kind="miv",
+            recommended_tier="blocked",
+            allow_mivfp4=False,
+            allow_transcode=False,
+            allow_as_sensitivity=False,
+            reason="Model is already packed in native .miv format.",
+        )
+
+    try:
+        src = ma.SafeTensorSource(mdir, None)
+    except Exception as exc:
+        return SourceClassification(
+            kind="unsupported",
+            recommended_tier="blocked",
+            allow_mivfp4=False,
+            allow_transcode=False,
+            allow_as_sensitivity=False,
+            reason=str(exc),
+        )
+
+    try:
+        cfg = src.config
+        tensors = src.tensors
+        qspec = ma.quant_spec(cfg, "")
+        qmode = str(qspec.get("mode") or qspec.get("quant_method") or "").lower()
+        has_packed = any(n.endswith(".weight_packed") for n in tensors)
+        has_biases = any(n.endswith(".biases") for n in tensors)
+        has_u8_4bit = any(
+            n.endswith(".weight")
+            and info.dtype in ("U8", "I8", "U32")
+            and (
+                (n[: -len(".weight")] + ".scales") in tensors
+                or (n[: -len(".weight")] + ".weight_scale") in tensors
+            )
+            and (n[: -len(".weight")] + ".biases") not in tensors
+            for n, info in tensors.items()
+        )
+        has_fp8_weights = any(
+            n.endswith(".weight") and info.dtype in ma._FP8_DTYPES
+            for n, info in tensors.items()
+        )
+
+        # 1) Guardrail: oQ / MLX affine checkpoints are forbidden from secondary 4-bit re-quantization
+        if has_biases or qmode == "affine":
+            return SourceClassification(
+                kind="oq_affine",
+                recommended_tier="blocked",
+                allow_mivfp4=False,
+                allow_transcode=False,
+                allow_as_sensitivity=True,
+                reason=(
+                    "[oq_requant_forbidden] oQ4e / MLX affine checkpoints already run natively at 163+ TFLOPS "
+                    "INT8xINT8 via oq_nax_lane_g64_v2; secondary 4-bit re-quantization to MIVFP4 is forbidden. "
+                    "Load directly or select as a 4x-lower-memory Sensitivity model."
+                ),
+            )
+
+        # 2) MXFP4 / NVFP4 (including mixed NVFP4+FP8 / MXFP4+FP8 checkpoints!) MUST be checked BEFORE pure FP8
+        if has_packed or has_u8_4bit or qmode in ("mxfp4", "nvfp4", "compressed-tensors"):
+            is_nv = (
+                qmode == "nvfp4"
+                or any(
+                    n.endswith((".scales", ".weight_scale")) and info.dtype in ma._FP8_DTYPES
+                    for n, info in tensors.items()
+                )
+                or any(
+                    n.endswith(".weight_packed")
+                    and (n[: -len(".weight_packed")] + ".weight_scale") in tensors
+                    and int(tensors[n[: -len(".weight_packed")] + ".weight_scale"].shape[-1]) * 16
+                    == int(tensors[n].shape[-1]) * 2
+                    for n in tensors
+                )
+            )
+            base_kind = "nvfp4" if is_nv else "mxfp4"
+            if has_fp8_weights:
+                kind = f"{base_kind}_fp8"
+                return SourceClassification(
+                    kind=kind,
+                    recommended_tier="transcode",
+                    allow_mivfp4=False,
+                    allow_transcode=True,
+                    allow_as_sensitivity=True,
+                    reason=(
+                        f"Mixed {base_kind.upper()} + FP8 source -> 4-bit layers transcode to "
+                        "mivfp4_e2m1_g64_s16_v1 and FP8 sensitive layers promote to isomorphic "
+                        "oq_affine_q8_g64_bf16_v1 (oq_nax_lane_g64_v2)."
+                    ),
+                )
+            return SourceClassification(
+                kind=base_kind,
+                recommended_tier="transcode",
+                allow_mivfp4=False,
+                allow_transcode=True,
+                allow_as_sensitivity=True,
+                reason=f"{base_kind.upper()} source -> eligible for fast lossless transcoding to mivfp4_e2m1_g64_s16_v1.",
+            )
+
+        # 3) Pure FP8 (blockwise / per-channel / per-tensor, E4M3FN / E4M3FNUZ / E5M2 / E5M2FNUZ)
+        if has_fp8_weights or qmode in ("fp8", "fbgemm_fp8", "finegrained_fp8", "quark"):
+            return SourceClassification(
+                kind="fp8",
+                recommended_tier="mivfp4e",
+                allow_mivfp4=True,
+                allow_transcode=False,
+                allow_as_sensitivity=True,
+                reason="FP8 source checkpoint -> eligible for MIVFP4e / MIVFP4 SpinQuant+W4A8 quantization.",
+            )
+
+        has_float = any(
+            n.endswith(".weight") and info.dtype in ("BF16", "F16", "F32")
+            for n, info in tensors.items()
+        )
+        if has_float:
+            return SourceClassification(
+                kind="full_precision",
+                recommended_tier="mivfp4e",
+                allow_mivfp4=True,
+                allow_transcode=False,
+                allow_as_sensitivity=False,
+                reason="Full-precision source -> eligible for MIVFP4e / MIVFP4 SpinQuant+W4A8 quantization.",
+            )
+        return SourceClassification(
+            kind="unsupported",
+            recommended_tier="blocked",
+            allow_mivfp4=False,
+            allow_transcode=False,
+            allow_as_sensitivity=False,
+            reason="Unrecognized weight tensor dtypes in source checkpoint.",
+        )
+    finally:
+        src.close()
+
+
+def simulate_apple10_a8_g64(x_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact software model of Apple10 runtime symmetric INT8 G=64 activation quantizer.
+
+    Matches `omlx_m5_quantize_a8_g64` / `omlx_m5_fwht64_quantize_a8_g64`:
+      sa_g = amax(|x_g|) / 127.0f
+      qa_i = clamp(rint(x_i / sa_g), -127, 127)
+      x_hat_i = sa_g * float(qa_i)
+
+    Returns (x_hat_f32 [..., padded_k], qa_i8 [..., padded_k], sa_f32 [..., padded_k // 64]).
+    """
+    arr = np.asarray(x_f32, dtype=np.float32)
+    leading = arr.shape[:-1]
+    k = int(arr.shape[-1])
+    padded_k = ma.align_up(k, 64)
+    rows = ma.product(leading)
+    x2d = arr.reshape(rows, k)
+    if padded_k != k:
+        pad = np.zeros((rows, padded_k), dtype=np.float32)
+        pad[:, :k] = x2d
+        x2d = pad
+    g64 = padded_k // 64
+    xg = x2d.reshape(rows, g64, 64)
+    amax = np.max(np.abs(xg), axis=2)
+    sa = amax * np.float32(1.0 / 127.0)
+    pos = sa > np.float32(0.0)
+    inv_sa = np.where(pos, np.float32(1.0) / np.where(pos, sa, np.float32(1.0)), np.float32(0.0))
+    qa = np.clip(np.rint(xg * inv_sa[:, :, None]), -127.0, 127.0).astype(np.int8)
+    x_hat = (qa.astype(np.float32) * sa[:, :, None]).reshape(*leading, padded_k)
+    return x_hat, qa.reshape(*leading, padded_k), sa.reshape(*leading, g64)
+
+
+def _sylvester_hadamard(n: int) -> np.ndarray:
+    """Normalized n x n Sylvester Walsh-Hadamard matrix (n must be power of 2)."""
+    if n <= 0 or (n & (n - 1)) != 0:
+        raise ValueError(f"Sylvester Hadamard requires power-of-2 size, got {n}")
+    h = np.array([[1.0]], dtype=np.float32)
+    while h.shape[0] < n:
+        h = np.block([[h, h], [h, -h]])
+    return h * np.float32(1.0 / math.sqrt(float(n)))
+
+
+def _initial_so_matrix(dim: int, rng: np.random.Generator) -> np.ndarray:
+    """Construct an outlier-dispersing initial R_0 in SO(dim) (R_0^T R_0 = I, det(R_0) = +1) without O(dim^3) slogdet."""
+    signs = rng.choice(np.array([-1.0, 1.0], dtype=np.float64), size=dim)
+    neg_parity = int(np.sum(signs < 0.0)) % 2
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        pow2 = dim & -dim
+        if pow2 == dim and dim >= 2:
+            # det(H_2) = -1; det(H_{2^k}) = +1 for all k >= 2 (Sylvester Kronecker product).
+            base_neg = 1 if dim == 2 else 0
+            if (neg_parity ^ base_neg) != 0:
+                signs[-1] = -signs[-1]
+            q = _sylvester_hadamard(dim).astype(np.float64) * signs[:, None]
+        elif pow2 >= 16 and dim // pow2 <= 64:
+            # det(q_small kron H_{pow2}) = det(q_small)^{pow2} * det(H_{pow2})^{blocks} = (+-1)^{even} * (+1) = +1.
+            if neg_parity != 0:
+                signs[-1] = -signs[-1]
+            blocks = dim // pow2
+            h_blk = _sylvester_hadamard(pow2).astype(np.float64)
+            q_small, r_small = np.linalg.qr(rng.standard_normal((blocks, blocks)))
+            diag_s = np.where(np.diag(r_small) >= 0.0, 1.0, -1.0)
+            q_small = q_small * diag_s[None, :]
+            q = np.kron(q_small, h_blk) * signs[:, None]
+        else:
+            z = rng.standard_normal((dim, dim))
+            q, r = np.linalg.qr(z)
+            diag_s = np.where(np.diag(r) >= 0.0, 1.0, -1.0)
+            q = (q * diag_s[None, :]) * signs[:, None]
+            sign_det, _ = np.linalg.slogdet(q)
+            if sign_det < 0.0:
+                q[:, -1] = -q[:, -1]
+    return np.ascontiguousarray(q, dtype=np.float64)
+
+
+def _group_kurtosis_loss_and_dy(
+    y_f64: np.ndarray, group_size: int
+) -> tuple[float, np.ndarray]:
+    """Normalized group-L4 kurtosis objective and dL/dY [M, dim] evaluated directly on Y = X @ R."""
+    m, dim = y_f64.shape
+    gw = min(group_size, dim)
+    while dim % gw != 0 and gw > 1:
+        gw //= 2
+    if gw <= 1:
+        return 0.0, np.zeros_like(y_f64)
+    g_cnt = dim // gw
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        yg = y_f64.reshape(m, g_cnt, gw)
+        y2 = yg * yg
+        y4 = y2 * y2
+        eps = 1e-8
+        u = np.mean(y4, axis=2)  # [M, G]
+        v = np.mean(y2, axis=2) + eps  # [M, G]
+        inv_v2 = 1.0 / (v * v)
+        loss = float(np.mean(u * inv_v2))
+        scale = 4.0 / float(m * g_cnt * gw)
+        dy_g = scale * inv_v2[:, :, None] * (yg * y2 - (u / v)[:, :, None] * yg)
+    return loss, dy_g.reshape(m, dim)
+
+
+def _group_kurtosis_loss_and_grad(
+    x_f64: np.ndarray, r_f64: np.ndarray, group_size: int
+) -> tuple[float, np.ndarray]:
+    """Normalized group-L4 kurtosis objective and analytical Euclidean gradient dL/dR."""
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        y = x_f64 @ r_f64  # [M, dim]
+        loss, dy = _group_kurtosis_loss_and_dy(y, group_size)
+        grad_r = x_f64.T @ dy
+    return loss, grad_r
+
+
+def _newton_schulz_orthogonalize(
+    r_f64: np.ndarray, *, max_iters: int = 6, tol: float = 1e-6
+) -> tuple[np.ndarray, float]:
+    """Fast GEMM-only Newton-Schulz orthogonal reprojection R <- 0.5 * R @ (3I - R^T R) preserving det=+1."""
+    dim = int(r_f64.shape[0])
+    r = r_f64
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        gram = r.T @ r
+        gram.flat[:: dim + 1] -= 1.0
+        ortho_err = float(np.max(np.abs(gram)))
+        for _ in range(max_iters):
+            if not math.isfinite(ortho_err) or ortho_err <= tol:
+                break
+            # gram currently holds (R^T R - I), so (3I - R^T R) = 2I - (R^T R - I) = -gram + 2I
+            m_ns = -gram
+            m_ns.flat[:: dim + 1] += 2.0
+            r = 0.5 * (r @ m_ns)
+            gram = r.T @ r
+            gram.flat[:: dim + 1] -= 1.0
+            ortho_err = float(np.max(np.abs(gram)))
+        if not math.isfinite(ortho_err) or ortho_err > 1e-4:
+            # Rare fallback only if Newton-Schulz diverges
+            u_svd, _, vt_svd = np.linalg.svd(r, full_matrices=False)
+            r = u_svd @ vt_svd
+            if np.linalg.slogdet(r)[0] < 0.0:
+                u_svd[:, -1] = -u_svd[:, -1]
+                r = u_svd @ vt_svd
+            gram = r.T @ r
+            gram.flat[:: dim + 1] -= 1.0
+            ortho_err = float(np.max(np.abs(gram)))
+    return r, ortho_err
+
+
+def learn_spinquant_orthogonal_cayley(
+    samples_f32: np.ndarray,
+    *,
+    steps: int = 20,
+    lr: float = 0.18,
+    group_size: int = 64,
+    seed: int = 20261128,
+    progress_cb: ProgressCallback | None = None,
+    progress_range: tuple[float, float] = (30.0, 34.0),
+    label: str = "SpinQuant R_1",
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Learn SpinQuant orthogonal rotation R in SO(dim) via low-rank Sherman-Morrison-Woodbury Cayley-SGD.
+
+    Exploits rank(grad_r = X^T dY) <= M <= 512 so rank(A_skew = grad_r R^T - R grad_r^T) <= 2M:
+      A_skew = U V^T,  U = [X^T, R dY^T] in R^{h x 2M},  V = [R dY^T, -X^T] in R^{h x 2M}
+      (I + tau U V^T)^{-1} (I - tau U V^T) R = R - 2 tau U (I_{2M} + tau V^T U)^{-1} (V^T R)
+    reducing linear solves from O(h^3) to O((2M)^3) + O(h^2 M), and finishes with GEMM-only
+    Newton-Schulz orthogonal reprojection (avoiding h x h dense solve & SVD bottlenecks).
+    """
+    x = np.asarray(samples_f32, dtype=np.float64)
+    if x.ndim != 2 or x.shape[1] < 2:
+        raise ValueError(f"samples_f32 must be 2D with dim >= 2, got {x.shape}")
+    if x.shape[0] > 512:
+        idx = np.linspace(0, x.shape[0] - 1, 512, dtype=np.int64)
+        x = x[idx]
+    row_rms = np.sqrt(np.mean(x * x, axis=1, keepdims=True) + 1e-12)
+    x_norm = np.ascontiguousarray(x / np.maximum(row_rms, 1e-8), dtype=np.float64)
+
+    m, dim = int(x_norm.shape[0]), int(x_norm.shape[1])
+    total_steps = max(0, int(steps))
+    rng = np.random.default_rng(seed)
+    p0, p1 = float(progress_range[0]), float(progress_range[1])
+
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        eye_loss, _ = _group_kurtosis_loss_and_dy(x_norm, group_size)
+        r_cur = _initial_so_matrix(dim, rng)
+        y_cur = x_norm @ r_cur
+        cur_loss, dy = _group_kurtosis_loss_and_dy(y_cur, group_size)
+        init_loss = cur_loss
+
+        use_woodbury = (2 * m) < dim
+        if use_woodbury:
+            p_mat = np.ascontiguousarray(x_norm.T)  # [dim, m]
+            c_xx = x_norm @ p_mat  # [m, m]
+            eye_2m = np.eye(2 * m, dtype=np.float64)
+            w_mat = np.empty((2 * m, 2 * m), dtype=np.float64)
+            for step_i in range(total_steps):
+                if progress_cb is not None:
+                    pct = p0 + (p1 - p0) * (step_i / max(total_steps, 1))
+                    progress_cb(
+                        "imatrix",
+                        pct,
+                        f"{label} SO({dim}) Cayley step {step_i + 1}/{total_steps} (kurt={cur_loss:.3f})",
+                        None,
+                    )
+                q_mat = r_cur @ dy.T  # [dim, m]
+                c_xq = y_cur @ dy.T  # [m, m] == X @ Q
+                c_qq = q_mat.T @ q_mat  # [m, m]
+                # W = V^T @ U = [[Q^T P, Q^T Q], [-P^T P, -P^T Q]]
+                w_mat[:m, :m] = c_xq.T
+                w_mat[:m, m:] = c_qq
+                w_mat[m:, :m] = -c_xx
+                w_mat[m:, m:] = -c_xq
+                frob_sq = float(-np.sum(w_mat * w_mat.T))
+                if not math.isfinite(frob_sq) or frob_sq <= 1e-24:
+                    break
+                frob = math.sqrt(frob_sq)
+
+                vr = np.empty((2 * m, dim), dtype=np.float64)
+                vr[:m, :] = q_mat.T @ r_cur
+                vr[m:, :] = -y_cur
+                xu = np.empty((m, 2 * m), dtype=np.float64)
+                xu[:, :m] = c_xx
+                xu[:, m:] = c_xq
+
+                accepted = False
+                step_eta = float(lr)
+                for _bt in range(4):
+                    tau = 0.5 * step_eta / frob
+                    m_sys = eye_2m + tau * w_mat  # [2m, 2m]
+                    try:
+                        # Evaluate Y_cand = Y - 2*tau * (XU @ inv(I + tau W)) @ VR without touching R!
+                        k_mat = np.linalg.solve(m_sys.T, xu.T).T  # [m, 2m]
+                    except np.linalg.LinAlgError:
+                        step_eta *= 0.4
+                        continue
+                    y_cand = y_cur - (2.0 * tau) * (k_mat @ vr)
+                    cand_loss, cand_dy = _group_kurtosis_loss_and_dy(y_cand, group_size)
+                    if math.isfinite(cand_loss) and cand_loss <= cur_loss:
+                        z_mat = np.linalg.solve(m_sys, vr)  # [2m, dim]
+                        r_cur -= (2.0 * tau) * (p_mat @ z_mat[:m, :] + q_mat @ z_mat[m:, :])
+                        y_cur = y_cand
+                        cur_loss = cand_loss
+                        dy = cand_dy
+                        accepted = True
+                        break
+                    step_eta *= 0.4
+                if not accepted:
+                    lr *= 0.5
+                    if lr < 1e-4:
+                        break
+        else:
+            eye = np.eye(dim, dtype=np.float64)
+            grad_r = x_norm.T @ dy
+            for step_i in range(total_steps):
+                if progress_cb is not None:
+                    pct = p0 + (p1 - p0) * (step_i / max(total_steps, 1))
+                    progress_cb(
+                        "imatrix",
+                        pct,
+                        f"{label} SO({dim}) Cayley step {step_i + 1}/{total_steps} (kurt={cur_loss:.3f})",
+                        None,
+                    )
+                a_skew = grad_r @ r_cur.T - r_cur @ grad_r.T
+                a_skew = 0.5 * (a_skew - a_skew.T)
+                frob = float(np.linalg.norm(a_skew))
+                if not math.isfinite(frob) or frob < 1e-12:
+                    break
+                a_unit = a_skew / frob
+                accepted = False
+                step_eta = float(lr)
+                for _bt in range(4):
+                    half_eta = 0.5 * step_eta
+                    lhs = eye + half_eta * a_unit
+                    rhs = (eye - half_eta * a_unit) @ r_cur
+                    r_cand = np.linalg.solve(lhs, rhs)
+                    cand_loss, cand_grad = _group_kurtosis_loss_and_grad(x_norm, r_cand, group_size)
+                    if math.isfinite(cand_loss) and cand_loss <= cur_loss:
+                        r_cur = r_cand
+                        cur_loss = cand_loss
+                        grad_r = cand_grad
+                        accepted = True
+                        break
+                    step_eta *= 0.4
+                if not accepted:
+                    lr *= 0.5
+                    if lr < 1e-4:
+                        break
+
+        r_cur, ortho_err = _newton_schulz_orthogonalize(r_cur, max_iters=6, tol=1e-6)
+        if progress_cb is not None:
+            progress_cb(
+                "imatrix",
+                p1,
+                f"{label} SO({dim}) complete (kurt {eye_loss:.3f} -> {cur_loss:.3f}, ortho={ortho_err:.1e})",
+                None,
+            )
+
+    if not np.all(np.isfinite(r_cur)):
+        raise RuntimeError("SpinQuant Cayley-SGD produced non-finite rotation matrix")
+    return np.ascontiguousarray(r_cur, dtype=np.float32), {
+        "unrotated_kurtosis": eye_loss,
+        "init_rotated_kurtosis": init_loss,
+        "final_rotated_kurtosis": cur_loss,
+        "orthogonality_max_err": ortho_err,
+        "solver": "woodbury_lowrank" if use_woodbury else "dense_small",
+    }
+
+
+def absorb_r1_into_dflash2_arrays(
+    fc_weight_f32: np.ndarray,
+    r1_f32: np.ndarray,
+    *,
+    embed_weight_f32: np.ndarray | None = None,
+    rotate_embed: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Synchronously absorb backbone SpinQuant R_1 into companion DFlash2 weights.
+
+    `fc_weight_f32` has shape [h, K * h] (e.g. K = 5 target_layer_ids -> 5*h -> h).
+    Right-multiplying by blkdiag(R_1, ..., R_1) maps rotated target hidden states
+    [x_l1 R_1, ..., x_lK R_1] back to the exact original `context_raw` with 0.00 ms runtime cost:
+      (x_li R_1) @ (W_fc,i R_1)^T = x_li R_1 R_1^T W_fc,i^T = x_li W_fc,i^T.
+    Optionally also right-multiplies `embed_weight_f32` ([vocab, h]) by R_1 when requested.
+    """
+    fc = np.asarray(fc_weight_f32, dtype=np.float32)
+    r1 = np.asarray(r1_f32, dtype=np.float32)
+    h = int(r1.shape[0])
+    if fc.ndim != 2 or fc.shape[0] != h or fc.shape[1] % h != 0:
+        raise ValueError(f"dflash2.fc shape {fc.shape} incompatible with R_1 dim {h}")
+    num_tap = fc.shape[1] // h
+    fc_rot = (fc.reshape(h, num_tap, h) @ r1).reshape(h, num_tap * h)
+    emb_rot: np.ndarray | None = None
+    if embed_weight_f32 is not None:
+        emb = np.asarray(embed_weight_f32, dtype=np.float32)
+        emb_rot = np.ascontiguousarray(emb @ r1, dtype=np.float32) if rotate_embed else emb.copy()
+    return np.ascontiguousarray(fc_rot, dtype=np.float32), emb_rot
+
+
+def absorb_r1_into_mtp_fc(
+    fc_weight_f32: np.ndarray,
+    r1_f32: np.ndarray,
+    *,
+    gamma_emb_f32: np.ndarray | None = None,
+    gamma_hid_f32: np.ndarray | None = None,
+    left_unrotate_output: bool = True,
+) -> np.ndarray:
+    """Synchronously absorb SpinQuant blkdiag(R_1, R_1) (and optional stem norms) into `mtp.fc` ([h, 2*h])."""
+    fc = np.asarray(fc_weight_f32, dtype=np.float32).copy()
+    r1 = np.asarray(r1_f32, dtype=np.float32)
+    h = int(r1.shape[0])
+    if fc.shape != (h, 2 * h):
+        raise ValueError(f"mtp.fc shape {fc.shape} != ({h}, {2 * h})")
+    left_half = fc[:, :h]
+    right_half = fc[:, h:]
+    if gamma_emb_f32 is not None:
+        left_half = left_half * np.asarray(gamma_emb_f32, dtype=np.float32)[None, :]
+    if gamma_hid_f32 is not None:
+        right_half = right_half * np.asarray(gamma_hid_f32, dtype=np.float32)[None, :]
+    out = np.concatenate([left_half @ r1, right_half @ r1], axis=1)
+    if left_unrotate_output:
+        out = r1.T @ out
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def apply_awq_coupled_smoothing(
+    up_w_f32: np.ndarray,
+    down_w_f32: np.ndarray,
+    act_swiglu_f32: np.ndarray | None = None,
+    *,
+    alpha: float = 0.5,
+    max_ratio: float = 4.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Stage 2: Exact AWQ / DuQuant channel smoothing on coupled `up_proj <-> down_proj`.
+
+    For SwiGLU FFN `y = (SiLU(x @ W_gate^T) * (x @ W_up^T)) @ W_down^T`, scaling rows of `W_up`
+    by `1 / s` and columns of `W_down` by `s` is a 100% algebraic identity even across nonlinear SiLU!
+    Supports both 2D `[f, h]` / `[h, f]` and 3D MoE `[E, f, h]` / `[E, h, f]`.
+    """
+    up = np.asarray(up_w_f32, dtype=np.float32)
+    down = np.asarray(down_w_f32, dtype=np.float32)
+    eps = np.float32(1e-6)
+    if up.ndim == 2:
+        w_rms = np.sqrt(np.mean(down * down, axis=0) + eps)  # [f]
+        if act_swiglu_f32 is not None and act_swiglu_f32.size > 0:
+            a_rms = np.sqrt(np.mean(act_swiglu_f32.astype(np.float32) ** 2, axis=0) + eps)
+        else:
+            a_rms = np.sqrt(np.mean(up * up, axis=1) + eps)
+        raw_s = np.power(np.maximum(a_rms, eps) / np.maximum(w_rms, eps), np.float32(alpha))
+        med = np.median(raw_s)
+        if med > 0:
+            raw_s = raw_s / med
+        scales = ma._snap_bf16_f32(np.clip(raw_s, np.float32(1.0 / max_ratio), np.float32(max_ratio)))
+        scales = np.where(scales > np.float32(0.0), scales, np.float32(1.0))
+        return (
+            np.ascontiguousarray(up / scales[:, None], dtype=np.float32),
+            np.ascontiguousarray(down * scales[None, :], dtype=np.float32),
+            scales,
+        )
+    if up.ndim == 3:
+        w_rms = np.sqrt(np.mean(down * down, axis=1) + eps)  # [E, f]
+        a_rms = np.sqrt(np.mean(up * up, axis=2) + eps)  # [E, f]
+        raw_s = np.power(np.maximum(a_rms, eps) / np.maximum(w_rms, eps), np.float32(alpha))
+        med = np.median(raw_s, axis=1, keepdims=True)
+        raw_s = raw_s / np.maximum(med, eps)
+        scales = ma._snap_bf16_f32(np.clip(raw_s, np.float32(1.0 / max_ratio), np.float32(max_ratio)))
+        scales = np.where(scales > np.float32(0.0), scales, np.float32(1.0))
+        return (
+            np.ascontiguousarray(up / scales[:, :, None], dtype=np.float32),
+            np.ascontiguousarray(down * scales[:, None, :], dtype=np.float32),
+            scales,
+        )
+    raise ValueError(f"Unsupported coupled FFN rank: up={up.shape}, down={down.shape}")
+
+
+def gptq_mivfp4_quantize_2d(
+    w_rot_f32: np.ndarray,
+    gram_rot_f32: np.ndarray | None,
+    *,
+    x_rot_f32: np.ndarray | None = None,
+    codebook: str = "gauss",
+    damp_ratio: float = 0.015,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Stage 4: Rotated-domain damped Block-64 Cholesky GPTQ / LDLQ onto `mivfp4_*_g64_s16_v1`.
+
+    When low-rank calibration activations `x_rot_f32` (`T < padded_k`) are provided, runs an exact
+    Woodbury low-rank Schur-complement block-64 GPTQ (`O(K * T^2)` instead of `O(K^3)`), which is
+    mathematically identical to full dense Cholesky GPTQ while eliminating multi-GB Hessian buffers
+    and 400x faster on `K = 17,408` FFN projections.
+    """
+    w_orig = np.asarray(w_rot_f32, dtype=np.float32)
+    rows, logical_k = int(w_orig.shape[0]), int(w_orig.shape[1])
+    padded_k = ma.align_up(logical_k, 64)
+    sig_sq = ma._f64_sq_sum(w_orig)
+
+    if x_rot_f32 is None and gram_rot_f32 is None:
+        return ma.quantize_mivfp4_f32(w_orig, codebook=codebook)
+
+    w_work = np.zeros((rows, padded_k), dtype=np.float32)
+    w_work[:, :logical_k] = w_orig
+    g64 = padded_k // 64
+    out_codes = np.empty((rows, padded_k), dtype=np.uint8)
+    out_ms = np.empty((rows, g64), dtype=np.uint32)
+
+    # Fast exact Woodbury low-rank block-64 GPTQ when H = (1/T) X^T X + damp * I with T < padded_k!
+    if x_rot_f32 is not None and x_rot_f32.ndim == 2 and 0 < x_rot_f32.shape[0] < padded_k:
+        t_rows = int(x_rot_f32.shape[0])
+        k_x = min(logical_k, int(x_rot_f32.shape[1]))
+        z_f64 = np.zeros((t_rows, padded_k), dtype=np.float64)
+        z_f64[:, :k_x] = np.asarray(x_rot_f32[:, :k_x], dtype=np.float64) * (1.0 / math.sqrt(float(t_rows)))
+        col_diag = np.sum(z_f64 * z_f64, axis=0)
+        diag_mean = float(np.mean(col_diag[:k_x])) if k_x > 0 else 1.0
+        if not math.isfinite(diag_mean) or diag_mean <= 1e-12:
+            return ma.quantize_mivfp4_f32(w_orig, codebook=codebook)
+        damp = max(damp_ratio * diag_mean, 1e-7)
+        inv_d = 1.0 / damp
+        inv_d2 = inv_d * inv_d
+        h_diag_f32 = np.maximum((col_diag + damp).astype(np.float32), np.float32(1e-6))
+        z_f32 = np.ascontiguousarray(z_f64, dtype=np.float32)
+        try:
+            k_tt = np.eye(t_rows, dtype=np.float64) + inv_d * (z_f64 @ z_f64.T)
+            l_tt = np.linalg.cholesky(0.5 * (k_tt + k_tt.T))
+            m_mat = np.linalg.solve(l_tt.T, np.linalg.solve(l_tt, np.eye(t_rows, dtype=np.float64)))
+            m_mat = 0.5 * (m_mat + m_mat.T)
+            eye64 = np.eye(64, dtype=np.float64)
+            # Lazy low-rank error accumulator: W_cur[:, c0:c1] == w_work[:, c0:c1] + acc_c @ Z[:, c0:c1]
+            # Exact mathematical identity to full Cholesky GPTQ with O(K * T * rows) instead of O(K^2 * T * rows)!
+            acc_c = np.zeros((rows, t_rows), dtype=np.float32)
+            for g in range(g64):
+                c0 = g * 64
+                c1 = c0 + 64
+                if g > 0:
+                    w_blk = w_work[:, c0:c1] + acc_c @ z_f32[:, c0:c1]
+                else:
+                    w_blk = w_work[:, c0:c1]
+                c_blk, m_blk, _, _ = ma.quantize_mivfp4_f32(
+                    w_blk, codebook=codebook, hessian_diag=h_diag_f32[c0:c1], wls_iters=1, chunk_rows=rows
+                )
+                q_blk = ma.decode_mivfp4_arrays_f32(c_blk, m_blk, codebook)
+                out_codes[:, c0:c1] = c_blk
+                out_ms[:, g] = m_blk[:, 0]
+                if c1 < padded_k:
+                    z_g = z_f64[:, c0:c1]  # [T, 64]
+                    p_g = m_mat @ z_g  # [T, 64]
+                    hinv_gg = inv_d * eye64 - inv_d2 * (z_g.T @ p_g)
+                    hinv_gg = 0.5 * (hinv_gg + hinv_gg.T)
+                    l_gg = np.linalg.cholesky(hinv_gg)
+                    err_blk = (w_blk - q_blk).astype(np.float64)  # [rows, 64]
+                    s_err = np.linalg.solve(l_gg.T, np.linalg.solve(l_gg, err_blk.T)).T  # [rows, 64]
+                    # Accumulate rank-T error update lazily (5 MB vs 356 MB per block!)
+                    acc_c += (s_err @ p_g.T * inv_d2).astype(np.float32)
+                    # Exact Schur complement update on T x T core matrix M!
+                    v_g = np.linalg.solve(l_gg, p_g.T)  # [64, T]
+                    m_mat = m_mat + inv_d2 * (v_g.T @ v_g)
+                    m_mat = 0.5 * (m_mat + m_mat.T)
+            recon = ma.decode_mivfp4_arrays_f32(out_codes, out_ms, codebook)[:, :logical_k]
+            sse = ma._f64_sq_sum(recon - w_orig)
+            return out_codes, out_ms, sse, sig_sq
+        except np.linalg.LinAlgError:
+            return ma.quantize_mivfp4_f32(w_work[:, :logical_k], codebook=codebook, hessian_diag=h_diag_f32[:logical_k])
+
+    # Fallback dense Cholesky GPTQ when an explicit dense Gram matrix is provided directly
+    h_mat = np.zeros((padded_k, padded_k), dtype=np.float64)
+    g_in = (
+        np.asarray(gram_rot_f32, dtype=np.float64)
+        if gram_rot_f32 is not None
+        else _gram_from_acts(x_rot_f32).astype(np.float64)
+    )
+    k_g = min(logical_k, g_in.shape[0])
+    h_mat[:k_g, :k_g] = 0.5 * (g_in[:k_g, :k_g] + g_in[:k_g, :k_g].T)
+    diag_mean = float(np.mean(np.diag(h_mat)[:k_g])) if k_g > 0 else 1.0
+    if not math.isfinite(diag_mean) or diag_mean <= 1e-12:
+        return ma.quantize_mivfp4_f32(w_orig, codebook=codebook)
+
+    damp = max(damp_ratio * diag_mean, 1e-7)
+    idx_diag = np.arange(padded_k)
+    h_mat[idx_diag, idx_diag] += damp
+    if padded_k > k_g:
+        h_mat[k_g:, k_g:] = np.eye(padded_k - k_g, dtype=np.float64) * diag_mean
+
+    try:
+        l_chol = np.linalg.cholesky(h_mat)
+        h_inv = np.linalg.solve(l_chol.T, np.linalg.solve(l_chol, np.eye(padded_k, dtype=np.float64)))
+        # Upper Cholesky of H^-1: U^T @ U == H^-1 (classic GPTQ factor)
+        u_inv = np.linalg.cholesky(0.5 * (h_inv + h_inv.T)).T
+    except np.linalg.LinAlgError:
+        h_diag = np.maximum(np.diag(h_mat).astype(np.float32), np.float32(1e-6))
+        return ma.quantize_mivfp4_f32(w_work[:, :logical_k], codebook=codebook, hessian_diag=h_diag[:logical_k])
+
+    h_diag_f32 = np.maximum(np.diag(h_mat).astype(np.float32), np.float32(1e-6))
+
+    for g in range(g64):
+        c0 = g * 64
+        c1 = c0 + 64
+        w_blk = w_work[:, c0:c1]
+        c_blk, m_blk, _, _ = ma.quantize_mivfp4_f32(
+            w_blk, codebook=codebook, hessian_diag=h_diag_f32[c0:c1], wls_iters=1, chunk_rows=rows
+        )
+        q_blk = ma.decode_mivfp4_arrays_f32(c_blk, m_blk, codebook)
+        out_codes[:, c0:c1] = c_blk
+        out_ms[:, g] = m_blk[:, 0]
+        if c1 < padded_k:
+            err_blk = (w_blk - q_blk).astype(np.float64)
+            # Propagate block quantization error to remaining columns via U_inv[c0:c1, c1:]
+            u_gg = u_inv[c0:c1, c0:c1]
+            u_gr = u_inv[c0:c1, c1:]
+            solved = np.linalg.solve(u_gg.T, err_blk.T).T  # err_blk @ inv(u_gg)
+            w_work[:, c1:] -= (solved @ u_gr).astype(np.float32)
+
+    recon = ma.decode_mivfp4_arrays_f32(out_codes, out_ms, codebook)[:, :logical_k]
+    sse = ma._f64_sq_sum(recon - w_orig)
+    return out_codes, out_ms, sse, sig_sq
+
+
+def macaq_simulated_a8_refine_2d(
+    w_rot_f32: np.ndarray,
+    codes_u8: np.ndarray,
+    ms_u32: np.ndarray,
+    x_rot_fp_f32: np.ndarray | None,
+    *,
+    codebook: str = "gauss",
+    passes: int = 2,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Stage 5: Simulated-A8 (`INT8 G=64`) `MACaQ` discrete flip + BF16 S_g refit.
+
+    Uses exact Block-64 Gram-projected residual updates (`grad_g = X_g^T @ R`, `G_g = X_g^T @ X_g`,
+    single BLAS `R += X_g @ dW_g^T` per 64-col block) to eliminate per-column `[T, rows]` traffic
+    while performing the exact coordinate-descent `(nibble +- 1, u_s +- 1, BF16 S_g)` minimization of:
+      || X_hat_A8 @ W_hat^T - X_fp @ W_fp^T ||_F^2
+    """
+    if x_rot_fp_f32 is None or x_rot_fp_f32.shape[0] == 0:
+        recon0 = ma.decode_mivfp4_arrays_f32(codes_u8, ms_u32, codebook)[:, : w_rot_f32.shape[1]]
+        err0 = ma._f64_sq_sum(recon0 - w_rot_f32)
+        return codes_u8, ms_u32, err0, err0
+
+    _, unit_mag_i32, _, max_u, _ = ma._mivfp4_codebook_spec(codebook)
+    pos_mags = unit_mag_i32[1:].astype(np.float32)
+    levels_15 = np.concatenate([-pos_mags[::-1], np.array([0.0], dtype=np.float32), pos_mags])
+    nib_to_lvl = np.array([7, 8, 9, 10, 11, 12, 13, 14, 7, 6, 5, 4, 3, 2, 1, 0], dtype=np.int32)
+    lvl_to_nib = np.array([15, 14, 13, 12, 11, 10, 9, 0, 1, 2, 3, 4, 5, 6, 7], dtype=np.uint8)
+
+    w_fp = np.asarray(w_rot_f32, dtype=np.float32)
+    rows, logical_k = int(w_fp.shape[0]), int(w_fp.shape[1])
+    padded_k = int(codes_u8.shape[1])
+    g64 = padded_k // 64
+
+    x_fp_pad = np.zeros((x_rot_fp_f32.shape[0], padded_k), dtype=np.float32)
+    k_use = min(logical_k, x_rot_fp_f32.shape[1])
+    x_fp_pad[:, :k_use] = x_rot_fp_f32[:, :k_use]
+    x_a8, _, _ = simulate_apple10_a8_g64(x_fp_pad)  # [T, padded_k]
+
+    w_fp_pad = np.zeros((rows, padded_k), dtype=np.float32)
+    w_fp_pad[:, :logical_k] = w_fp
+
+    y_fp = x_fp_pad @ w_fp_pad.T
+    cur_codes = np.array(codes_u8, dtype=np.uint8, copy=True)
+    cur_ms = np.array(ms_u32, dtype=np.uint32, copy=True)
+
+    w_cur = ma.decode_mivfp4_arrays_f32(cur_codes, cur_ms, codebook)
+    res = (x_a8 @ w_cur.T - y_fp).astype(np.float32)  # [T, rows]
+    loss_before = ma._f64_sq_sum(res)
+
+    lvl_idx = nib_to_lvl[cur_codes]  # [rows, padded_k]
+    sg_f32 = ((cur_ms & np.uint32(0xFFFF)) << np.uint32(16)).view(np.float32)  # [rows, g64]
+    u_sub = np.stack(
+        [((cur_ms >> np.uint32(16 + 4 * s)) & np.uint32(0x0F)).astype(np.int32) for s in range(4)],
+        axis=2,
+    )  # [rows, g64, 4]
+
+    # Precompute tiny 64x64 block Gram matrices once for all passes
+    g_blks = [x_a8[:, g * 64 : (g + 1) * 64].T @ x_a8[:, g * 64 : (g + 1) * 64] for g in range(g64)]
+
+    for _ in range(max(1, int(passes))):
+        for g in range(g64):
+            c0 = g * 64
+            c1 = c0 + 64
+            x_g = x_a8[:, c0:c1]  # [T, 64]
+            gram_g = g_blks[g]  # [64, 64]
+            # Exact initial gradient for all 64 cols in one BLAS call: grad_g = X_g^T @ R [64, rows]
+            grad_g = x_g.T @ res
+            sg_col = sg_f32[:, g].copy()
+            u_g = u_sub[:, g, :].copy()  # [rows, 4]
+            lvl_g = lvl_idx[:, c0:c1].copy()  # [rows, 64]
+
+            w_old_g = (
+                levels_15[lvl_g].reshape(rows, 4, 16)
+                * (sg_col[:, None] * u_g.astype(np.float32))[:, :, None]
+            ).reshape(rows, 64)
+            dirty = False
+
+            # 1) Exact coordinate nibble +-1 flips using 64x64 Gram projection
+            for s in range(4):
+                eff_scale = sg_col * u_g[:, s].astype(np.float32)
+                s_base = s * 16
+                for off in range(16):
+                    k_loc = s_base + off
+                    cn2 = gram_g[k_loc, k_loc]
+                    if cn2 <= np.float32(1e-20):
+                        continue
+                    cur_l = lvl_g[:, k_loc]
+                    cur_w = levels_15[cur_l] * eff_scale
+                    grad_r = grad_g[k_loc]
+                    dw_acc = np.zeros(rows, dtype=np.float32)
+                    changed = False
+                    for step_dir in (-1, 1):
+                        cand_l = np.clip(cur_l + step_dir, 0, 14)
+                        cand_w = levels_15[cand_l] * eff_scale
+                        dw = cand_w - cur_w
+                        delta_obj = np.float32(2.0) * dw * grad_r + (dw * dw) * cn2
+                        take = (cand_l != cur_l) & (delta_obj < np.float32(-1e-12))
+                        if np.any(take):
+                            dw_take = np.where(take, dw, np.float32(0.0))
+                            grad_r = grad_r + cn2 * dw_take
+                            dw_acc += dw_take
+                            cur_l = np.where(take, cand_l, cur_l)
+                            cur_w = np.where(take, cand_w, cur_w)
+                            changed = True
+                    if changed:
+                        lvl_g[:, k_loc] = cur_l
+                        grad_g += gram_g[:, k_loc : k_loc + 1] * dw_acc[None, :]
+                        dirty = True
+
+            # 2) Sub-block u_s +-1 discrete flips (zero [T, rows] materialization!)
+            for s in range(4):
+                s0 = s * 16
+                s1 = s0 + 16
+                unit_sub = levels_15[lvl_g[:, s0:s1]]  # [rows, 16]
+                g_sub = gram_g[s0:s1, s0:s1]  # [16, 16]
+                v_norm2 = np.sum((unit_sub @ g_sub) * unit_sub, axis=1, dtype=np.float32)
+                cur_u = u_g[:, s]
+                ds_acc = np.zeros(rows, dtype=np.float32)
+                changed_u = False
+                for du in (-1, 1):
+                    cand_u = np.clip(cur_u + du, 0, max_u)
+                    ds_scale = sg_col * (cand_u - cur_u).astype(np.float32)
+                    vr_dot = np.sum(unit_sub * grad_g[s0:s1].T, axis=1, dtype=np.float32)
+                    delta_obj = np.float32(2.0) * ds_scale * vr_dot + (ds_scale * ds_scale) * v_norm2
+                    take = (cand_u != cur_u) & (delta_obj < np.float32(-1e-12))
+                    if np.any(take):
+                        ds_take = np.where(take, ds_scale, np.float32(0.0))
+                        grad_g[s0:s1] += (g_sub @ unit_sub.T) * ds_take[None, :]
+                        ds_acc += ds_take
+                        cur_u = np.where(take, cand_u, cur_u)
+                        changed_u = True
+                if changed_u:
+                    u_g[:, s] = cur_u
+                    # Propagate u_s change to the OTHER 3 sub-blocks in grad_g
+                    if s0 > 0:
+                        grad_g[:s0] += (gram_g[:s0, s0:s1] @ unit_sub.T) * ds_acc[None, :]
+                    if s1 < 64:
+                        grad_g[s1:] += (gram_g[s1:, s0:s1] @ unit_sub.T) * ds_acc[None, :]
+                    dirty = True
+
+            # 3) Closed-form BF16 S_g refit on full 64-col super-block (zero [T, rows] materialization!)
+            prod_g = (
+                levels_15[lvl_g].reshape(rows, 4, 16) * u_g[:, :, None].astype(np.float32)
+            ).reshape(rows, 64)
+            vg_norm2 = np.sum((prod_g @ gram_g) * prod_g, axis=1, dtype=np.float32)
+            vg_res = np.sum(prod_g * grad_g.T, axis=1, dtype=np.float32)
+            valid = vg_norm2 > np.float32(1e-18)
+            sg_opt = ma._snap_bf16_f32(
+                np.maximum(
+                    sg_col - np.where(valid, vg_res / np.where(valid, vg_norm2, np.float32(1.0)), np.float32(0.0)),
+                    np.float32(0.0),
+                )
+            )
+            dsg = sg_opt - sg_col
+            delta_sg = np.float32(2.0) * dsg * vg_res + (dsg * dsg) * vg_norm2
+            take_sg = valid & (delta_sg < np.float32(-1e-12))
+            if np.any(take_sg):
+                sg_col = np.where(take_sg, sg_opt, sg_col)
+                dirty = True
+
+            if dirty:
+                lvl_idx[:, c0:c1] = lvl_g
+                u_sub[:, g, :] = u_g
+                sg_f32[:, g] = sg_col
+                w_new_g = (
+                    levels_15[lvl_g].reshape(rows, 4, 16)
+                    * (sg_col[:, None] * u_g.astype(np.float32))[:, :, None]
+                ).reshape(rows, 64)
+                # ONE single BLAS GEMM residual update for all 64 columns!
+                res += x_g @ (w_new_g - w_old_g).T
+
+    out_codes = lvl_to_nib[lvl_idx]
+    sg_u16 = (sg_f32.view(np.uint32) >> np.uint32(16)).astype(np.uint32)
+    out_ms = (
+        sg_u16
+        | (u_sub[:, :, 0].astype(np.uint32) << np.uint32(16))
+        | (u_sub[:, :, 1].astype(np.uint32) << np.uint32(20))
+        | (u_sub[:, :, 2].astype(np.uint32) << np.uint32(24))
+        | (u_sub[:, :, 3].astype(np.uint32) << np.uint32(28))
+    )
+    loss_after = ma._f64_sq_sum(res)
+    if loss_after > loss_before:
+        return codes_u8, ms_u32, loss_before, loss_before
+    return out_codes, out_ms, loss_before, loss_after
+
+
+def _load_tensor_f32(
+    source: ma.SafeTensorSource,
+    name: str,
+    *,
+    scale_inv_name: str | None = None,
+    scale_name: str | None = None,
+) -> np.ndarray:
+    """Decode BF16 / F16 / F32 / FP8 (all 4 OCP/FNUZ LUTs + blockwise/channel/tensor scales) into float32."""
+    return ma.decode_fp8_tensor_f32(
+        source,
+        name,
+        scale_inv_name=scale_inv_name,
+        scale_name=scale_name,
+    )
+
+
+def _detect_backbone_norm_offset(source: ma.SafeTensorSource, text_cfg: dict[str, Any]) -> float:
+    """Match `qwen_forward.cpp` lines 705-788 exact RMSNorm weight_offset (+1.0 vs +0.0) detection."""
+    for name, info in source.tensors.items():
+        if name.endswith("linear_attn.conv1d.weight") and len(info.shape) == 3:
+            if info.shape[1] == 1:
+                return 1.0
+            if info.shape[2] == 1:
+                return 0.0
+    mtype = str(text_cfg.get("model_type") or source.config.get("model_type") or "").lower()
+    is_delta = mtype.startswith(("qwen3_5", "qwen3_6", "qwen3_8", "qwen3.5", "qwen3.6", "qwen3.8"))
+    if mtype and not is_delta:
+        return 0.0
+    for cand in ("model.norm.weight", "model.language_model.norm.weight"):
+        if cand in source.tensors:
+            w = _load_tensor_f32(source, cand)
+            mean_v = float(np.mean(w, dtype=np.float64))
+            return 1.0 if abs(mean_v) < abs(mean_v - 1.0) else 0.0
+    return 0.0
+
+
+def _load_calibration_token_batches(
+    model_dir: Path,
+    vocab_size: int,
+    *,
+    num_samples: int = 16,
+    seq_len: int = 128,
+    seed: int = 20261128,
+) -> np.ndarray:
+    """Load real tokenized calibration sequences when tokenizer.json is available, else deterministic tokens."""
+    tok_json = model_dir / "tokenizer.json"
+    repo_root = Path(__file__).resolve().parents[1]
+    cal_candidates = [
+        repo_root / "miv-app" / "ModelTools" / "Snapshot" / "omlx" / "oq_calibration_data.json",
+        repo_root / "omlx" / "oq_calibration_data.json",  # MIV.app bundled ModelTools/omlx/
+        repo_root / "omlx" / "omlx" / "oq_calibration_data.json",
+        repo_root / "omlx-extend" / "omlx" / "oq_calibration_data.json",
+        Path(__file__).resolve().parent / "oq_calibration_data.json",
+    ]
+    texts: list[str] = []
+    for cp in cal_candidates:
+        if cp.is_file():
+            try:
+                raw = json.loads(cp.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for bucket in raw.values():
+                        if isinstance(bucket, list):
+                            texts.extend(str(t) for t in bucket if isinstance(t, str) and t.strip())
+                elif isinstance(raw, list):
+                    texts.extend(str(t) for t in raw if isinstance(t, str) and t.strip())
+                break
+            except Exception:
+                pass
+
+    if tok_json.is_file() and texts:
+        try:
+            from tokenizers import Tokenizer  # type: ignore
+
+            tok = Tokenizer.from_file(str(tok_json))
+            flat_ids: list[int] = []
+            for txt in texts[: max(num_samples * 2, 16)]:
+                ids = tok.encode(txt).ids
+                flat_ids.extend(int(i) % vocab_size for i in ids)
+                if len(flat_ids) >= num_samples * seq_len:
+                    break
+            if len(flat_ids) >= seq_len:
+                need = num_samples * seq_len
+                while len(flat_ids) < need:
+                    flat_ids.extend(flat_ids[: need - len(flat_ids)])
+                return np.asarray(flat_ids[:need], dtype=np.int32).reshape(num_samples, seq_len)
+        except Exception:
+            pass
+
+    rng = np.random.default_rng(seed)
+    # Structured Zipf-like token distribution so embedding & attention statistics remain realistic in unit fixtures
+    probs = 1.0 / np.power(np.arange(1, vocab_size + 1, dtype=np.float64), 0.85)
+    probs /= np.sum(probs)
+    return rng.choice(vocab_size, size=(num_samples, seq_len), p=probs).astype(np.int32)
+
+
+def _rms_norm_f32(x: np.ndarray, gamma: np.ndarray, eps: float) -> np.ndarray:
+    x64 = x.astype(np.float64)
+    inv = 1.0 / np.sqrt(np.mean(x64 * x64, axis=-1, keepdims=True) + eps)
+    return (x64 * inv * gamma.astype(np.float64)).astype(np.float32)
+
+
+def _silu_f32(x: np.ndarray) -> np.ndarray:
+    x_clip = np.clip(x, -40.0, 40.0)
+    return (x / (1.0 + np.exp(-x_clip))).astype(np.float32)
+
+
+def _sigmoid_f32(x: np.ndarray) -> np.ndarray:
+    x_clip = np.clip(x, -40.0, 40.0)
+    return (1.0 / (1.0 + np.exp(-x_clip))).astype(np.float32)
+
+
+def _apply_rope_partial(
+    x: np.ndarray, rotary_dim: int, theta: float
+) -> np.ndarray:
+    """Apply standard half-split RoPE to [B, S, H, D] on leading `rotary_dim` channels."""
+    if rotary_dim <= 0:
+        return x
+    half = rotary_dim // 2
+    seq = x.shape[1]
+    pos = np.arange(seq, dtype=np.float32)[:, None]
+    freqs = pos / np.power(np.float32(theta), np.arange(0, rotary_dim, 2, dtype=np.float32) / np.float32(rotary_dim))
+    cos = np.cos(freqs)[None, :, None, :]
+    sin = np.sin(freqs)[None, :, None, :]
+    out = x.copy()
+    x1 = x[..., :half]
+    x2 = x[..., half:rotary_dim]
+    out[..., :half] = x1 * cos - x2 * sin
+    out[..., half:rotary_dim] = x1 * sin + x2 * cos
+    return out
+
+
+def _read_any_module_f32(
+    src: ma.SafeTensorSource,
+    text_cfg: dict[str, Any],
+    module: str,
+    *,
+    moe_groups: dict[str, dict[str, Any]] | None = None,
+) -> np.ndarray:
+    """Decode any linear/embedding weight from float/FP8, normalized HF MoE experts, or sensitivity quantized source."""
+    if moe_groups is not None and module in moe_groups:
+        grp = moe_groups[module]
+        gmode = grp["mode"]
+        gpart = grp["part"]
+        if gmode == "unstacked":
+            return np.ascontiguousarray(
+                np.stack([_read_any_module_f32(src, text_cfg, em) for em in grp["expert_modules"]], axis=0),
+                dtype=np.float32,
+            )
+        if gmode == "unstacked_fused_gate_up":
+            slices = []
+            for em in grp["expert_modules"]:
+                full_gu = _read_any_module_f32(src, text_cfg, em)
+                hn = full_gu.shape[0] // 2
+                slices.append(full_gu[:hn] if gpart == "gate" else full_gu[hn:])
+            return np.ascontiguousarray(np.stack(slices, axis=0), dtype=np.float32)
+        if gmode == "stacked_fused_gate_up":
+            full_gu = _read_any_module_f32(src, text_cfg, grp["expert_modules"][0])
+            hn = full_gu.shape[1] // 2
+            return np.ascontiguousarray(
+                full_gu[:, :hn, :] if gpart == "gate" else full_gu[:, hn:, :], dtype=np.float32
+            )
+        return _read_any_module_f32(src, text_cfg, grp["expert_modules"][0])
+
+    w_name = module + ".weight"
+    if (module + ".weight_packed") in src.tensors:
+        p_t = src.tensors[module + ".weight_packed"]
+        s_t = src.tensors[module + ".weight_scale"]
+        rows = ma.product(p_t.shape[:-1])
+        k = int(p_t.shape[-1]) * 2
+        pv = src.view(module + ".weight_packed")
+        sv = src.view(module + ".weight_scale")
+        try:
+            pu8 = np.frombuffer(pv, dtype=np.uint8).reshape(rows, k // 2).copy()
+            su8 = np.frombuffer(sv, dtype=np.uint8).copy()
+        finally:
+            pv.release()
+            sv.release()
+        if s_t.dtype in ma._FP8_DTYPES or int(s_t.shape[-1]) * 16 == k:
+            gscale = 1.0
+            if (module + ".weight_scale_2") in src.tensors:
+                gscale *= float(ma._read_raw_float_or_fp8_f32(src, module + ".weight_scale_2").reshape(-1)[0])
+            if (module + ".weight_global_scale") in src.tensors:
+                denom = float(ma._read_raw_float_or_fp8_f32(src, module + ".weight_global_scale").reshape(-1)[0])
+                if denom != 0.0:
+                    gscale /= denom
+            return ma._dequantize_nvfp4_u8_f32(
+                pu8, su8.reshape(rows, k // 16), global_scale=gscale, scale_dtype=s_t.dtype
+            ).reshape(*p_t.shape[:-1], k)
+        return ma._dequantize_mxfp4_u8_f32(pu8, su8.reshape(rows, k // 32)).reshape(*p_t.shape[:-1], k)
+
+    if w_name not in src.tensors:
+        raise KeyError(f"Module weight not found: {module}")
+    s_name = (
+        module + ".scales"
+        if (module + ".scales") in src.tensors
+        else (module + ".weight_scale" if (module + ".weight_scale") in src.tensors else "")
+    )
+    if s_name and (module + ".biases") in src.tensors:
+        wt = src.tensors[w_name]
+        st = src.tensors[s_name]
+        bt = src.tensors[module + ".biases"]
+        bits, gs, k = ma._infer_module_affine_spec(src.config, text_cfg, module, wt, st, bt)
+        rows = ma.product(st.shape[:-1])
+        wv = src.view(w_name)
+        sv = src.view(s_name)
+        bv = src.view(module + ".biases")
+        try:
+            raw_u8 = np.frombuffer(wv, dtype=np.uint8).reshape(rows, k * bits // 8)
+            codes = ma._unpack_packed_affine_codes_u8(raw_u8, k, bits)
+            sc = (
+                np.frombuffer(sv, dtype="<f2").astype(np.float32)
+                if st.dtype == "F16"
+                else ma._bf16_u16_to_float32(np.frombuffer(sv, dtype=np.uint16))
+            ).reshape(rows, k // gs)
+            bi = (
+                np.frombuffer(bv, dtype="<f2").astype(np.float32)
+                if bt.dtype == "F16"
+                else ma._bf16_u16_to_float32(np.frombuffer(bv, dtype=np.uint16))
+            ).reshape(rows, k // gs)
+        finally:
+            wv.release()
+            sv.release()
+            bv.release()
+        out = (codes.astype(np.float32).reshape(rows, k // gs, gs) * sc[:, :, None] + bi[:, :, None]).reshape(
+            *st.shape[:-1], k
+        )
+        return np.ascontiguousarray(out, dtype=np.float32)
+
+    if s_name and src.tensors[w_name].dtype in ("U8", "I8", "U32"):
+        wt = src.tensors[w_name]
+        st = src.tensors[s_name]
+        k = int(wt.shape[-1]) * (8 if wt.dtype == "U32" else 2)
+        rows = ma.product(wt.shape[:-1])
+        wv = src.view(w_name)
+        sv = src.view(s_name)
+        try:
+            pu8 = np.frombuffer(wv, dtype=np.uint8).reshape(rows, k // 2).copy()
+            su8 = np.frombuffer(sv, dtype=np.uint8).copy()
+        finally:
+            wv.release()
+            sv.release()
+        if st.dtype in ma._FP8_DTYPES or int(st.shape[-1]) * 16 == k:
+            gscale = 1.0
+            if (module + ".weight_scale_2") in src.tensors:
+                gscale *= float(ma._read_raw_float_or_fp8_f32(src, module + ".weight_scale_2").reshape(-1)[0])
+            if (module + ".weight_global_scale") in src.tensors:
+                denom = float(ma._read_raw_float_or_fp8_f32(src, module + ".weight_global_scale").reshape(-1)[0])
+                if denom != 0.0:
+                    gscale /= denom
+            return ma._dequantize_nvfp4_u8_f32(
+                pu8, su8.reshape(rows, k // 16), global_scale=gscale, scale_dtype=st.dtype
+            ).reshape(*wt.shape[:-1], k)
+        return ma._dequantize_mxfp4_u8_f32(pu8, su8.reshape(rows, k // 32)).reshape(*wt.shape[:-1], k)
+
+    return _load_tensor_f32(
+        src,
+        w_name,
+        scale_inv_name=module + ".weight_scale_inv",
+        scale_name=module + ".weight_scale",
+    )
+
+
+def _detect_model_prefix(tensors: dict[str, Any]) -> str:
+    for p in ("model.language_model.", "language_model.model.", "model."):
+        if (p + "embed_tokens.weight") in tensors or (p + "layers.0.input_layernorm.weight") in tensors:
+            return p
+    return "model."
+
+
+def _collect_streaming_calibration_activations(
+    cal_src: ma.SafeTensorSource,
+    token_batches: np.ndarray,
+    *,
+    progress_cb: ProgressCallback | None = None,
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Stream 1 layer at a time to collect true per-projection activations & residual stream samples."""
+    text_cfg, _ = ma._normalize_model_config(cal_src.config)
+    norm_off = _detect_backbone_norm_offset(cal_src, text_cfg)
+    prefix = _detect_model_prefix(cal_src.tensors)
+    eps = float(text_cfg.get("rms_norm_eps", 1e-6))
+    num_layers = int(text_cfg.get("num_hidden_layers", 0))
+    h = int(text_cfg.get("hidden_size", 0))
+    q_heads = int(text_cfg.get("num_attention_heads", 1))
+    kv_heads = int(text_cfg.get("num_key_value_heads", q_heads))
+    head_dim = int(text_cfg.get("head_dim") or (h // max(q_heads, 1)))
+    rope_cfg = text_cfg.get("rope_parameters") or {}
+    theta = float(rope_cfg.get("rope_theta", text_cfg.get("rope_theta", 10000.0)))
+    prf = float(rope_cfg.get("partial_rotary_factor", text_cfg.get("partial_rotary_factor", 1.0)))
+    rotary_dim = int(round(head_dim * prf)) // 2 * 2
+    layer_types = text_cfg.get("layer_types") or ["full_attention"] * num_layers
+    num_experts = int(
+        text_cfg.get("num_experts")
+        or text_cfg.get("n_routed_experts")
+        or text_cfg.get("num_local_experts")
+        or 0
+    )
+    top_k = int(text_cfg.get("num_experts_per_tok") or text_cfg.get("top_k") or 8)
+    first_k_dense_replace = int(text_cfg.get("first_k_dense_replace") or 0)
+    is_mla = (text_cfg.get("kv_lora_rank") is not None) or any(
+        ".kv_a_proj_with_mqa." in ("." + n) for n in cal_src.tensors
+    )
+    kv_lora_rank = int(text_cfg.get("kv_lora_rank") or 0)
+    q_lora_rank = int(text_cfg.get("q_lora_rank") or 0)
+    qk_nope_head_dim = int(text_cfg.get("qk_nope_head_dim") or 0)
+    qk_rope_head_dim = int(text_cfg.get("qk_rope_head_dim") or 0)
+    v_head_dim = int(text_cfg.get("v_head_dim") or 0)
+    scoring_func = str(text_cfg.get("scoring_func") or text_cfg.get("score_func") or ("sigmoid" if is_mla else "softmax")).lower()
+    n_group = int(text_cfg.get("n_group") or 1)
+    topk_group = int(text_cfg.get("topk_group") or 1)
+    routed_scaling_factor = float(text_cfg.get("routed_scaling_factor") or text_cfg.get("route_scale") or 1.0)
+    norm_topk_prob = bool(text_cfg.get("norm_topk_prob", True))
+    cal_moe_groups = ma.discover_moe_expert_groups(cal_src.tensors)
+
+    emb_w = _read_any_module_f32(cal_src, text_cfg, prefix + "embed_tokens")
+    bsz, seq = token_batches.shape
+    x = np.ascontiguousarray(emb_w[np.clip(token_batches, 0, emb_w.shape[0] - 1)], dtype=np.float32)  # [B, S, h]
+    del emb_w
+    total_tok = bsz * seq
+    max_keep = min(total_tok, 512)
+    keep_idx = np.linspace(0, total_tok - 1, max_keep, dtype=np.int64)
+    # Keep bounded residual samples per layer so 64-layer 27B/122B calibration stays < 50 MB RAM
+    res_per_tap = min(max_keep, max(16, 1024 // max(num_layers * 2 + 1, 1)))
+    res_idx = np.linspace(0, total_tok - 1, res_per_tap, dtype=np.int64)
+
+    res_samples: list[np.ndarray] = [x.reshape(total_tok, h)[res_idx].copy()]
+    act_map: dict[str, np.ndarray] = {}
+
+    for l_idx in range(num_layers):
+        if progress_cb is not None:
+            progress_cb(
+                "imatrix",
+                8.0 + 20.0 * (l_idx / max(num_layers, 1)),
+                f"Streaming calibration layer {l_idx + 1}/{num_layers}",
+                None,
+            )
+        lp = f"{prefix}layers.{l_idx}."
+        in_norm_w = _load_tensor_f32(cal_src, lp + "input_layernorm.weight") + np.float32(norm_off)
+        # Store unit-normalized pre-gamma input (since SpinQuant absorbs gamma into W_in!)
+        x_in_unit = _rms_norm_f32(x, np.ones(h, dtype=np.float32), eps)
+        act_map[f"layer.{l_idx}.in_unit"] = x_in_unit.reshape(total_tok, h)[keep_idx].copy()
+        x_in = (x_in_unit * in_norm_w[None, None, :]).astype(np.float32)
+        del x_in_unit, in_norm_w
+
+        l_kind = str(layer_types[l_idx]) if l_idx < len(layer_types) else ("mla_attention" if is_mla else "full_attention")
+        if is_mla or (lp + "self_attn.kv_a_proj_with_mqa.weight") in cal_src.tensors or (
+            lp + "self_attn.kv_a_proj_with_mqa.weight_packed"
+        ) in cal_src.tensors:
+            ap = lp + "self_attn."
+            if q_lora_rank > 0 and ((ap + "q_a_proj.weight") in cal_src.tensors or (ap + "q_a_proj.weight_packed") in cal_src.tensors):
+                w_qa = _read_any_module_f32(cal_src, text_cfg, ap + "q_a_proj")
+                g_qa = _load_tensor_f32(cal_src, ap + "q_a_layernorm.weight") + np.float32(norm_off)
+                w_qb = _read_any_module_f32(cal_src, text_cfg, ap + "q_b_proj")
+                q_lat = _rms_norm_f32(x_in @ w_qa.T, g_qa, eps)
+                act_map[ap + "q_b_proj"] = q_lat.reshape(total_tok, q_lora_rank)[keep_idx].copy()
+                q_full = (q_lat @ w_qb.T).reshape(bsz, seq, q_heads, qk_nope_head_dim + qk_rope_head_dim)
+                del w_qa, g_qa, w_qb, q_lat
+            else:
+                wq = _read_any_module_f32(cal_src, text_cfg, ap + "q_proj")
+                q_full = (x_in @ wq.T).reshape(bsz, seq, q_heads, qk_nope_head_dim + qk_rope_head_dim)
+                del wq
+            w_kva = _read_any_module_f32(cal_src, text_cfg, ap + "kv_a_proj_with_mqa")
+            g_kva = _load_tensor_f32(cal_src, ap + "kv_a_layernorm.weight") + np.float32(norm_off)
+            w_kvb = _read_any_module_f32(cal_src, text_cfg, ap + "kv_b_proj")
+            wo = _read_any_module_f32(cal_src, text_cfg, ap + "o_proj")
+
+            kv_a = x_in @ w_kva.T
+            c_kv = _rms_norm_f32(kv_a[..., :kv_lora_rank], g_kva, eps)
+            k_pe = kv_a[..., kv_lora_rank:].reshape(bsz, seq, 1, qk_rope_head_dim)
+            act_map[ap + "kv_b_proj"] = c_kv.reshape(total_tok, kv_lora_rank)[keep_idx].copy()
+            kv_b = (c_kv @ w_kvb.T).reshape(bsz, seq, q_heads, qk_nope_head_dim + v_head_dim)
+            k_nope = kv_b[..., :qk_nope_head_dim]
+            v_t = kv_b[..., qk_nope_head_dim:]
+            q_nope = q_full[..., :qk_nope_head_dim]
+            q_pe = _apply_rope_partial(q_full[..., qk_nope_head_dim:], qk_rope_head_dim, theta)
+            k_pe = _apply_rope_partial(k_pe, qk_rope_head_dim, theta)
+            k_pe_rep = np.broadcast_to(k_pe, (bsz, seq, q_heads, qk_rope_head_dim))
+
+            # Full MLA attention (skip v_heads R_2 registration to preserve W_UK/W_UV matrix absorption!)
+            q_cat = np.concatenate([q_nope, q_pe], axis=-1).transpose(0, 2, 1, 3)
+            k_cat = np.concatenate([k_nope, k_pe_rep], axis=-1).transpose(0, 2, 1, 3)
+            vh = v_t.transpose(0, 2, 1, 3)
+            scores = (q_cat @ k_cat.transpose(0, 1, 3, 2)) * np.float32(
+                1.0 / math.sqrt(float(qk_nope_head_dim + qk_rope_head_dim))
+            )
+            causal = np.triu(np.ones((seq, seq), dtype=bool), k=1)
+            scores = np.where(causal[None, None, :, :], np.float32(-1e9), scores)
+            scores = scores - np.max(scores, axis=-1, keepdims=True)
+            probs = np.exp(scores)
+            probs /= np.maximum(np.sum(probs, axis=-1, keepdims=True), np.float32(1e-12))
+            attn_flat = (probs @ vh).transpose(0, 2, 1, 3).reshape(total_tok, q_heads * v_head_dim)
+            act_map[ap + "o_proj"] = attn_flat[keep_idx].copy()
+            delta = (attn_flat @ wo.T).reshape(bsz, seq, h)
+            del w_kva, g_kva, w_kvb, wo, kv_a, c_kv, k_pe, kv_b, k_nope, v_t, q_full, q_nope, q_pe, q_cat, k_cat, vh, scores, probs, attn_flat
+        elif l_kind == "full_attention" or (lp + "self_attn.q_proj.weight") in cal_src.tensors or (
+            lp + "self_attn.q_proj.weight_packed"
+        ) in cal_src.tensors:
+            ap = lp + "self_attn."
+            wq = _read_any_module_f32(cal_src, text_cfg, ap + "q_proj")
+            wk = _read_any_module_f32(cal_src, text_cfg, ap + "k_proj")
+            wv = _read_any_module_f32(cal_src, text_cfg, ap + "v_proj")
+            wo = _read_any_module_f32(cal_src, text_cfg, ap + "o_proj")
+
+            q_raw = x_in @ wq.T
+            gated_q = q_raw.shape[-1] == 2 * q_heads * head_dim
+            if gated_q:
+                qg = q_raw.reshape(bsz, seq, q_heads, 2, head_dim)
+                q_t, q_gate = qg[:, :, :, 0, :], qg[:, :, :, 1, :]
+            else:
+                q_t = q_raw.reshape(bsz, seq, q_heads, head_dim)
+                q_gate = None
+            k_t = (x_in @ wk.T).reshape(bsz, seq, kv_heads, head_dim)
+            v_t = (x_in @ wv.T).reshape(bsz, seq, kv_heads, head_dim)
+            del wq, wk, wv, q_raw
+
+            if (ap + "q_norm.weight") in cal_src.tensors:
+                qn = _load_tensor_f32(cal_src, ap + "q_norm.weight") + np.float32(norm_off)
+                kn = _load_tensor_f32(cal_src, ap + "k_norm.weight") + np.float32(norm_off)
+                q_t = _rms_norm_f32(q_t, qn, eps)
+                k_t = _rms_norm_f32(k_t, kn, eps)
+            q_t = _apply_rope_partial(q_t, rotary_dim, theta)
+            k_t = _apply_rope_partial(k_t, rotary_dim, theta)
+
+            if not gated_q:
+                act_map[f"layer.{l_idx}.v_heads"] = v_t.reshape(-1, head_dim)[: min(512, max_keep * 2)].copy()
+
+            gqa_rep = max(1, q_heads // max(kv_heads, 1))
+            k_rep = np.repeat(k_t, gqa_rep, axis=2) if gqa_rep > 1 else k_t
+            v_rep = np.repeat(v_t, gqa_rep, axis=2) if gqa_rep > 1 else v_t
+            # [B, H, S, D]
+            qh = q_t.transpose(0, 2, 1, 3)
+            kh = k_rep.transpose(0, 2, 1, 3)
+            vh = v_rep.transpose(0, 2, 1, 3)
+            scores = (qh @ kh.transpose(0, 1, 3, 2)) * np.float32(1.0 / math.sqrt(float(head_dim)))
+            causal = np.triu(np.ones((seq, seq), dtype=bool), k=1)
+            scores = np.where(causal[None, None, :, :], np.float32(-1e9), scores)
+            scores = scores - np.max(scores, axis=-1, keepdims=True)
+            probs = np.exp(scores)
+            probs /= np.maximum(np.sum(probs, axis=-1, keepdims=True), np.float32(1e-12))
+            attn_out = (probs @ vh).transpose(0, 2, 1, 3)  # [B, S, H, D]
+            if q_gate is not None:
+                attn_out = attn_out * _sigmoid_f32(q_gate)
+            attn_flat = attn_out.reshape(total_tok, q_heads * head_dim)
+            act_map[ap + "o_proj"] = attn_flat[keep_idx].copy()
+            delta = (attn_flat @ wo.T).reshape(bsz, seq, h)
+            del wo, q_t, k_t, v_t, k_rep, v_rep, qh, kh, vh, scores, probs, attn_out, attn_flat
+        else:
+            gp = lp + "linear_attn."
+            hk = int(text_cfg.get("linear_num_key_heads", 1))
+            hv = int(text_cfg.get("linear_num_value_heads", 1))
+            dk = int(text_cfg.get("linear_key_head_dim", 64))
+            dv = int(text_cfg.get("linear_value_head_dim", 64))
+            kern = int(text_cfg.get("linear_conv_kernel_dim", 4))
+            wqkv = _read_any_module_f32(cal_src, text_cfg, gp + "in_proj_qkv")
+            wz = _read_any_module_f32(cal_src, text_cfg, gp + "in_proj_z")
+            wa = _read_any_module_f32(cal_src, text_cfg, gp + "in_proj_a")
+            wb = _read_any_module_f32(cal_src, text_cfg, gp + "in_proj_b")
+            wout = _read_any_module_f32(cal_src, text_cfg, gp + "out_proj")
+            conv_w = _load_tensor_f32(cal_src, gp + "conv1d.weight").reshape(-1, kern)
+            dt_bias = _load_tensor_f32(cal_src, gp + "dt_bias")
+            a_log = _load_tensor_f32(cal_src, gp + "A_log")
+            gnorm = _load_tensor_f32(cal_src, gp + "norm.weight")
+
+            qkv = x_in @ wqkv.T  # [B, S, C]
+            z = (x_in @ wz.T).reshape(bsz, seq, hv, dv)
+            a_proj = x_in @ wa.T
+            b_proj = x_in @ wb.T
+            del wqkv, wz, wa, wb
+            qkv_pad = np.pad(qkv, ((0, 0), (kern - 1, 0), (0, 0)))
+            conv_out = sum(qkv_pad[:, k_i : k_i + seq, :] * conv_w[:, k_i][None, None, :] for k_i in range(kern))
+            conv_act = _silu_f32(conv_out)
+            q_g = _rms_norm_f32(conv_act[:, :, : hk * dk].reshape(bsz, seq, hk, dk), np.ones(dk, dtype=np.float32), 1e-6) / np.float32(dk)
+            k_g = _rms_norm_f32(
+                conv_act[:, :, hk * dk : 2 * hk * dk].reshape(bsz, seq, hk, dk),
+                np.ones(dk, dtype=np.float32),
+                1e-6,
+            ) / np.float32(math.sqrt(float(dk)))
+            v_g = conv_act[:, :, 2 * hk * dk :].reshape(bsz, seq, hv, dv)
+            g_rep = max(1, hv // max(hk, 1))
+            q_gv = np.repeat(q_g, g_rep, axis=2) if g_rep > 1 else q_g
+            k_gv = np.repeat(k_g, g_rep, axis=2) if g_rep > 1 else k_g
+            state = np.zeros((bsz, hv, dv, dk), dtype=np.float32)
+            rec = np.empty((bsz, seq, hv, dv), dtype=np.float32)
+            exp_a = np.exp(a_log.astype(np.float32))
+            for t_i in range(seq):
+                act_t = a_proj[:, t_i, :] + dt_bias[None, :]
+                decay = np.exp(-exp_a[None, :] * np.logaddexp(np.float32(0.0), act_t)).astype(np.float32)
+                state = state * decay[:, :, None, None]
+                kv_pred = np.einsum("bhvk,bhk->bhv", state, k_gv[:, t_i, :, :])
+                beta = _sigmoid_f32(b_proj[:, t_i, :])
+                upd = (v_g[:, t_i, :, :] - kv_pred) * beta[:, :, None]
+                state = state + upd[:, :, :, None] * k_gv[:, t_i, :, None, :]
+                rec[:, t_i, :, :] = np.einsum("bhvk,bhk->bhv", state, q_gv[:, t_i, :, :])
+            gdn_pre = (_rms_norm_f32(rec, gnorm, eps) * _silu_f32(z)).reshape(total_tok, hv * dv)
+            act_map[gp + "out_proj"] = gdn_pre[keep_idx].copy()
+            delta = (gdn_pre @ wout.T).reshape(bsz, seq, h)
+            del wout, qkv, z, a_proj, b_proj, qkv_pad, conv_out, conv_act, q_g, k_g, v_g, q_gv, k_gv, state, rec, gdn_pre
+
+        x = x + delta
+        del delta, x_in
+        res_samples.append(x.reshape(total_tok, h)[res_idx].copy())
+
+        post_norm_w = _load_tensor_f32(cal_src, lp + "post_attention_layernorm.weight") + np.float32(norm_off)
+        x_post_unit = _rms_norm_f32(x, np.ones(h, dtype=np.float32), eps)
+        act_map[f"layer.{l_idx}.post_unit"] = x_post_unit.reshape(total_tok, h)[keep_idx].copy()
+        x_post = (x_post_unit * post_norm_w[None, None, :]).astype(np.float32)
+        del x_post_unit, post_norm_w
+        mp = lp + "mlp."
+
+        is_dense_mlp = (
+            num_experts == 0
+            or l_idx < first_k_dense_replace
+            or (mp + "gate_proj.weight") in cal_src.tensors
+            or (mp + "gate_proj.weight_packed") in cal_src.tensors
+        )
+        if is_dense_mlp:
+            wg = _read_any_module_f32(cal_src, text_cfg, mp + "gate_proj")
+            wu = _read_any_module_f32(cal_src, text_cfg, mp + "up_proj")
+            wd = _read_any_module_f32(cal_src, text_cfg, mp + "down_proj")
+            prod = _silu_f32(x_post @ wg.T) * (x_post @ wu.T)
+            prod_flat = prod.reshape(total_tok, -1)
+            act_map[mp + "down_proj"] = prod_flat[keep_idx].copy()
+            mlp_out = (prod_flat @ wd.T).reshape(bsz, seq, h)
+            del wg, wu, wd, prod, prod_flat
+        else:
+            w_router = _read_any_module_f32(cal_src, text_cfg, mp + "gate")
+            w_eg = _read_any_module_f32(cal_src, text_cfg, mp + "switch_mlp.gate_proj", moe_groups=cal_moe_groups)
+            w_eu = _read_any_module_f32(cal_src, text_cfg, mp + "switch_mlp.up_proj", moe_groups=cal_moe_groups)
+            w_ed = _read_any_module_f32(cal_src, text_cfg, mp + "switch_mlp.down_proj", moe_groups=cal_moe_groups)
+            xp_flat = x_post.reshape(total_tok, h)
+            r_logits = xp_flat @ w_router.T  # [T, E]
+            k_eff = min(top_k, r_logits.shape[1])
+            corr_bias_key = mp + "gate.e_score_correction_bias"
+            if scoring_func == "sigmoid" or corr_bias_key in cal_src.tensors:
+                r_scores = _sigmoid_f32(r_logits)
+                if corr_bias_key in cal_src.tensors:
+                    e_bias = _load_tensor_f32(cal_src, corr_bias_key)
+                    choice_scores = r_scores + e_bias[None, :]
+                else:
+                    choice_scores = r_scores
+                if n_group > 1 and 0 < topk_group < n_group and (r_scores.shape[1] % n_group) == 0:
+                    eg = r_scores.shape[1] // n_group
+                    g_view = choice_scores.reshape(total_tok, n_group, eg)
+                    if eg >= 2:
+                        top2 = np.partition(g_view, kth=eg - 2, axis=2)[:, :, -2:]
+                        g_scores = np.sum(top2, axis=2)
+                    else:
+                        g_scores = g_view[:, :, 0]
+                    keep_g = np.argpartition(-g_scores, kth=topk_group - 1, axis=1)[:, :topk_group]
+                    g_mask = np.zeros((total_tok, n_group), dtype=bool)
+                    np.put_along_axis(g_mask, keep_g, True, axis=1)
+                    masked_choice = np.where(np.repeat(g_mask, eg, axis=1), choice_scores, np.float32(-1e9))
+                else:
+                    masked_choice = choice_scores
+                top_idx = np.argpartition(-masked_choice, kth=k_eff - 1, axis=1)[:, :k_eff]
+                top_sc = np.take_along_axis(r_scores, top_idx, axis=1)
+                if norm_topk_prob and k_eff > 1:
+                    top_sc = top_sc / np.maximum(np.sum(top_sc, axis=1, keepdims=True), np.float32(1e-12))
+                top_sc = (top_sc * np.float32(routed_scaling_factor)).astype(np.float32)
+            else:
+                top_idx = np.argpartition(-r_logits, kth=k_eff - 1, axis=1)[:, :k_eff]
+                top_val = np.take_along_axis(r_logits, top_idx, axis=1)
+                top_exp = np.exp(top_val - np.max(top_val, axis=1, keepdims=True))
+                top_sc = top_exp / np.maximum(np.sum(top_exp, axis=1, keepdims=True), np.float32(1e-12))
+            routed_out = np.zeros((total_tok, h), dtype=np.float32)
+            for e_id in range(w_eg.shape[0]):
+                hit_tok, hit_slot = np.nonzero(top_idx == e_id)
+                if hit_tok.size == 0:
+                    continue
+                xe = xp_flat[hit_tok]
+                pe = _silu_f32(xe @ w_eg[e_id].T) * (xe @ w_eu[e_id].T)
+                routed_out[hit_tok] += (pe @ w_ed[e_id].T) * top_sc[hit_tok, hit_slot][:, None]
+            del w_router, w_eg, w_eu, w_ed
+            for sh_pfx in ("shared_expert", "shared_experts"):
+                if (mp + f"{sh_pfx}.gate_proj.weight") in cal_src.tensors or (
+                    mp + f"{sh_pfx}.gate_proj.weight_packed"
+                ) in cal_src.tensors:
+                    w_sg = _read_any_module_f32(cal_src, text_cfg, mp + f"{sh_pfx}.gate_proj")
+                    w_su = _read_any_module_f32(cal_src, text_cfg, mp + f"{sh_pfx}.up_proj")
+                    w_sd = _read_any_module_f32(cal_src, text_cfg, mp + f"{sh_pfx}.down_proj")
+                    s_prod = _silu_f32(xp_flat @ w_sg.T) * (xp_flat @ w_su.T)
+                    act_map[mp + f"{sh_pfx}.down_proj"] = s_prod[keep_idx].copy()
+                    sh_out = s_prod @ w_sd.T
+                    del w_sg, w_su, w_sd, s_prod
+                    if (mp + "shared_expert_gate.weight") in cal_src.tensors or (
+                        mp + "shared_expert_gate.weight_packed"
+                    ) in cal_src.tensors:
+                        w_seg = _read_any_module_f32(cal_src, text_cfg, mp + "shared_expert_gate")
+                        sh_out = sh_out * _sigmoid_f32(xp_flat @ w_seg.T)
+                        del w_seg
+                    routed_out += sh_out
+                    del sh_out
+                    break
+            mlp_out = routed_out.reshape(bsz, seq, h)
+            del routed_out
+
+        x = x + mlp_out
+        del mlp_out, x_post
+        res_samples.append(x.reshape(total_tok, h)[res_idx].copy())
+        if (l_idx + 1) % 4 == 0:
+            gc.collect()
+
+    x_final_unit = _rms_norm_f32(x, np.ones(h, dtype=np.float32), eps)
+    act_map["final_unit"] = x_final_unit.reshape(total_tok, h)[keep_idx].copy()
+    del x, x_final_unit
+    return np.concatenate(res_samples, axis=0), act_map
+
+
+def _gram_from_acts(x_f32: np.ndarray | None) -> np.ndarray | None:
+    if x_f32 is None or x_f32.ndim != 2 or x_f32.shape[0] == 0:
+        return None
+    x64 = x_f32.astype(np.float64)
+    return ((x64.T @ x64) * (2.0 / float(x64.shape[0]))).astype(np.float32)
+
+
+def _rotate_fwht64_gram(gram: np.ndarray | None, padded_k: int) -> np.ndarray | None:
+    if gram is None:
+        return None
+    k0 = min(padded_k, int(gram.shape[0]))
+    g_pad = np.zeros((padded_k, padded_k), dtype=np.float32)
+    g_pad[:k0, :k0] = gram[:k0, :k0]
+    ma.fwht64_f32_inplace(g_pad)
+    g_t = np.ascontiguousarray(g_pad.T, dtype=np.float32)
+    ma.fwht64_f32_inplace(g_t)
+    return (0.5 * (g_t + g_t.T)).astype(np.float32)
+
+
+def rotate_companion_dflash2_checkpoint(
+    dflash2_dir: Path | str,
+    output_artifact: Path | str,
+    r1_f32: np.ndarray,
+    *,
+    source_repo: str = "local/dflash2-r1",
+    rotate_embed_tokens: bool = False,
+) -> dict[str, Any]:
+    """Rotate companion DFlash2 checkpoint (`dflash2.fc` blkdiag(R_1 x K) + optional `embed_tokens`) and pack `.miv`."""
+    df_dir = Path(dflash2_dir).expanduser().resolve()
+    out_art = Path(output_artifact).expanduser().resolve()
+    src = ma.SafeTensorSource(df_dir, None)
+    try:
+        with tempfile.TemporaryDirectory(prefix="miv_dflash2_r1_") as tmp_s:
+            tmp_d = Path(tmp_s)
+            tensors_out: dict[str, tuple[str, list[int], bytes]] = {}
+            for name in sorted(src.tensors):
+                info = src.tensors[name]
+                if name in ("fc.weight", "model.fc.weight", "dflash2.fc.weight"):
+                    fc_f32 = _load_tensor_f32(src, name)
+                    fc_rot, _ = absorb_r1_into_dflash2_arrays(fc_f32, r1_f32)
+                    bf16_b = ma._float32_to_bf16_u16(fc_rot).tobytes(order="C")
+                    tensors_out[name] = ("BF16", list(fc_rot.shape), bf16_b)
+                elif rotate_embed_tokens and name in (
+                    "shared_embedding.weight",
+                    "model.embed_tokens.weight",
+                    "embed_tokens.weight",
+                ):
+                    emb_f32 = _load_tensor_f32(src, name)
+                    emb_rot = np.ascontiguousarray(emb_f32 @ np.asarray(r1_f32, dtype=np.float32), dtype=np.float32)
+                    bf16_b = ma._float32_to_bf16_u16(emb_rot).tobytes(order="C")
+                    tensors_out[name] = ("BF16", list(emb_rot.shape), bf16_b)
+                else:
+                    v = src.view(name)
+                    try:
+                        raw = bytes(v)
+                    finally:
+                        v.release()
+                    tensors_out[name] = (info.dtype, list(info.shape), raw)
+
+            header: dict[str, Any] = {}
+            off = 0
+            for tname, (dt, shp, raw_b) in tensors_out.items():
+                header[tname] = {"dtype": dt, "shape": shp, "data_offsets": [off, off + len(raw_b)]}
+                off += len(raw_b)
+            hdr_b = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            hdr_b += b" " * (-len(hdr_b) % 8)
+            with (tmp_d / "model.safetensors").open("wb") as fh:
+                fh.write(ma.struct.pack("<Q", len(hdr_b)))
+                fh.write(hdr_b)
+                for _, (_, _, raw_b) in tensors_out.items():
+                    fh.write(raw_b)
+            (tmp_d / "config.json").write_text(
+                json.dumps(src.config, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            (tmp_d / "REVISION").write_text(src.revision + "\n", encoding="utf-8")
+            rot_src = ma.SafeTensorSource(tmp_d, src.revision)
+            try:
+                rep = ma.write_artifact(rot_src, out_art, source_repo, "dflash2_bf16")
+            finally:
+                rot_src.close()
+            if out_art.name == "model.miv":
+                (out_art.parent / "config.json").write_text(
+                    json.dumps(src.config, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                )
+                (out_art.parent / "REVISION").write_text(src.revision + "\n", encoding="utf-8")
+            return rep
+    finally:
+        src.close()
+
+
+def estimate_mivfp4_job(
+    model_path: str | Path,
+    *,
+    tier: str = "mivfp4e",
+    closed_loop: bool = True,
+    preserve_mtp: bool = False,
+    sensitivity_model_path: str = "",
+) -> dict[str, Any]:
+    """Fast header-only bpw, disk size & peak memory estimator for MIVFP4 UI and Web dashboard."""
+    mdir = Path(model_path).expanduser()
+    cls = classify_mivfp4_source(mdir)
+    if cls.kind == "oq_affine":
+        raise ValueError(cls.reason)
+    if cls.kind not in ("full_precision", "fp8", "mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8"):
+        raise ValueError(cls.reason or f"Unsupported source checkpoint '{mdir}'")
+
+    is_transcode = cls.kind in ("mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8")
+    eff_tier = "transcode" if is_transcode else tier
+    src = ma.SafeTensorSource(mdir, None)
+    try:
+        fixed_bytes = 0
+        quant_weights = 0
+        q8_prot_weights = 0
+        for name, info in src.tensors.items():
+            if ma._is_non_text_tensor_name(name):
+                continue
+            if not preserve_mtp and ma._is_mtp_object_name(name):
+                continue
+            if name.endswith(
+                (
+                    ".scales",
+                    ".biases",
+                    ".weight_scale",
+                    ".weight_scale_inv",
+                    ".weight_scale_2",
+                    ".weight_global_scale",
+                    ".weight_shape",
+                    *ma._IGNORED_RUNTIME_SCALE_SUFFIXES,
+                )
+            ):
+                continue
+            if name.endswith((".weight", ".weight_packed")) and len(info.shape) >= 2 and ".conv1d." not in name:
+                mod = name[: -len(".weight_packed")] if name.endswith(".weight_packed") else name[: -len(".weight")]
+                use = ma.infer_weight_use(mod)
+                k = int(info.shape[-1]) * (2 if name.endswith(".weight_packed") or info.dtype in ("U8", "I8") else 1)
+                n_w = ma.product(info.shape[:-1]) * ma.align_up(k, 64)
+                if use == "embedding":
+                    if k >= 64:
+                        quant_weights += n_w
+                    else:
+                        fixed_bytes += n_w * 2
+                elif (
+                    eff_tier == "mivfp4e"
+                    and use in ("moe_router", "moe_shared_gate", "mla_q_a", "mla_kv_a")
+                ) or (
+                    cls.kind in ("mxfp4_fp8", "nvfp4_fp8") and info.dtype in ma._FP8_DTYPES
+                ):
+                    q8_prot_weights += n_w
+                    quant_weights += n_w
+                else:
+                    quant_weights += n_w
+            else:
+                fixed_bytes += ma.product(info.shape) * 2
+    finally:
+        src.close()
+
+    if quant_weights <= 0:
+        eff_bpw = 4.50
+        out_bytes = fixed_bytes
+    elif eff_tier == "mivfp4e":
+        # Base 4.50 bpw + protected Q8 (8.50 bpw) + top-K non-concat sensitive layers (~4.56 bpw)
+        base_bpw = (
+            (quant_weights - q8_prot_weights) * 4.50 + q8_prot_weights * 8.50
+        ) / float(quant_weights)
+        eff_bpw = max(base_bpw, 4.56)
+        out_bytes = fixed_bytes + int(round(quant_weights * eff_bpw / 8.0))
+    elif q8_prot_weights > 0:
+        eff_bpw = (
+            (quant_weights - q8_prot_weights) * 4.50 + q8_prot_weights * 8.50
+        ) / float(quant_weights)
+        out_bytes = fixed_bytes + int(round(quant_weights * eff_bpw / 8.0))
+    else:
+        eff_bpw = 4.50
+        out_bytes = fixed_bytes + int(round(quant_weights * 4.50 / 8.0))
+
+    raw_disk = sum(f.stat().st_size for f in mdir.glob("*.safetensors") if f.is_file())
+    # True layer-by-layer streaming keeps peak RAM bounded to ~1 layer + SpinQuant workspace!
+    if eff_tier == "transcode":
+        peak_mem = min(int(raw_disk * 0.20) + (1 << 30), 6 << 30)
+    elif sensitivity_model_path and Path(sensitivity_model_path).is_dir():
+        peak_mem = min(int(raw_disk * 0.12) + (2 << 30), 8 << 30)
+    else:
+        peak_mem = min(int(raw_disk * (0.14 if closed_loop else 0.10)) + (2 << 30), 10 << 30)
+
+    def _fmt(b: int) -> str:
+        if b >= (1 << 30):
+            return f"{b / float(1 << 30):.1f} GB"
+        if b >= (1 << 20):
+            return f"{b / float(1 << 20):.1f} MB"
+        return f"{max(b, 0)} B"
+
+    return {
+        "source_kind": cls.kind,
+        "recommended_tier": cls.recommended_tier,
+        "effective_tier": eff_tier,
+        "effective_bpw": round(eff_bpw, 2),
+        "output_size_bytes": out_bytes,
+        "output_size_formatted": _fmt(out_bytes),
+        "memory_streaming_bytes": peak_mem,
+        "memory_streaming_formatted": _fmt(peak_mem),
+    }
+
+
+def quantize_to_mivfp4(
+    source_dir: Path | str,
+    output_path: Path | str,
+    source_repo: str = "local/mivfp4",
+    *,
+    tier: str = "mivfp4e",
+    closed_loop: bool = True,
+    target_bpw: float = 4.52,
+    preserve_mtp: bool | None = None,
+    sensitivity_model_path: str | Path | None = None,
+    dflash2_dir: Path | str | None = None,
+    dflash2_output: Path | str | None = None,
+    dflash2_rotate_embed: bool = False,
+    fwht64: bool | None = None,
+    fwht64_o_proj: bool = True,
+    fwht64_gdn_out: bool = False,
+    nax_pretile: bool = True,
+    calibration_samples: int = 12,
+    calibration_seq_len: int = 96,
+    spinquant_steps: int = 18,
+    force_requant_mivfp4: bool = False,
+    jobs: int = ma.DEFAULT_JOBS,
+    progress_cb: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Run full 5-stage MIVFP4 / MIVFP4e pipeline (or fast lossless transcode) and write `.miv` or model dir."""
+    t0 = time.monotonic()
+    src_dir = Path(source_dir).expanduser().resolve()
+    out_target = Path(output_path).expanduser().resolve()
+    emit_model_dir = out_target.suffix.lower() not in (".miv", ".omlxm5")
+    art_out = (out_target / "model.miv") if emit_model_dir else out_target
+
+    cls = classify_mivfp4_source(src_dir)
+    if cls.kind == "oq_affine" and not force_requant_mivfp4:
+        raise ValueError(cls.reason)
+    if cls.kind not in ("full_precision", "fp8", "mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8") and not (
+        cls.kind == "oq_affine" and force_requant_mivfp4
+    ):
+        raise ValueError(cls.reason or f"Unsupported source checkpoint '{src_dir}'")
+
+    if tier not in ("mivfp4e", "mivfp4", "transcode"):
+        raise ValueError(f"Invalid MIVFP4 tier {tier!r}; expected 'mivfp4e', 'mivfp4', or 'transcode'")
+
+    # Fast lossless transcode route for MXFP4 / NVFP4 (and mixed MXFP4+FP8 / NVFP4+FP8)
+    is_transcode_src = cls.kind in ("mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8")
+    if is_transcode_src or tier == "transcode":
+        if not is_transcode_src and not force_requant_mivfp4:
+            raise ValueError(
+                f"Fast lossless transcoding requires an MXFP4 / NVFP4 (or mixed +FP8) source, got {cls.kind!r}."
+            )
+        # Preserve exact 0-ULP MXFP4 / 36-40 dB NVFP4 lattice by default (no lossy 4-bit FWHT re-quant)
+        eff_fwht64_transcode = False if fwht64 is None else bool(fwht64)
+        if progress_cb is not None:
+            progress_cb(
+                "quantizing",
+                25.0,
+                f"Transcoding {cls.kind.upper()} -> mivfp4_e2m1_g64_s16_v1"
+                + (" (+ Q8 for FP8 sensitive layers)" if cls.kind.endswith("_fp8") else ""),
+                None,
+            )
+        if emit_model_dir:
+            out_target.mkdir(parents=True, exist_ok=True)
+        rep = ma.transcode_to_mivfp4(
+            src_dir,
+            art_out,
+            source_repo,
+            nax_pretile=nax_pretile,
+            fwht64=eff_fwht64_transcode,
+            fwht64_o_proj=fwht64_o_proj,
+            fwht64_gdn_out=fwht64_gdn_out,
+            force_requant_mivfp4=force_requant_mivfp4,
+            jobs=jobs,
+        )
+        if emit_model_dir:
+            is_mixed_fp8 = cls.kind.endswith("_fp8")
+            tier_lbl = "mivfp4e" if is_mixed_fp8 else "mivfp4"
+            _populate_miv_model_directory(
+                src_dir,
+                out_target,
+                tier_label=tier_lbl,
+                effective_bpw=float(rep.get("effective_bpw", 4.70 if is_mixed_fp8 else 4.50)),
+            )
+        if progress_cb is not None:
+            progress_cb("saving", 100.0, "Completed MIVFP4 transcode", None)
+        return rep
+
+    eff_fwht64 = True if fwht64 is None else bool(fwht64)
+
+    # Run BLAS/LAPACK-heavy pipeline with Accelerate speculative SIMD FP-flag noise suppressed
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        return _quantize_to_mivfp4_body(
+            src_dir=src_dir,
+            out_target=out_target,
+            art_out=art_out,
+            emit_model_dir=emit_model_dir,
+            source_repo=source_repo,
+            tier=tier,
+            closed_loop=closed_loop,
+            target_bpw=target_bpw,
+            preserve_mtp=preserve_mtp,
+            sensitivity_model_path=sensitivity_model_path,
+            dflash2_dir=dflash2_dir,
+            dflash2_output=dflash2_output,
+            dflash2_rotate_embed=dflash2_rotate_embed,
+            fwht64=eff_fwht64,
+            fwht64_o_proj=fwht64_o_proj,
+            fwht64_gdn_out=fwht64_gdn_out,
+            nax_pretile=nax_pretile,
+            calibration_samples=calibration_samples,
+            calibration_seq_len=calibration_seq_len,
+            spinquant_steps=spinquant_steps,
+            jobs=jobs,
+            progress_cb=progress_cb,
+            t0=t0,
+        )
+
+
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
+def _write_rotation_basis_safetensors(
+    basis_path: Path,
+    *,
+    h: int,
+    num_layers: int,
+    norm_off: float,
+    r1_f32: np.ndarray | None,
+    r2_by_layer: dict[int, np.ndarray],
+    in_gammas: dict[int, np.ndarray],
+    post_gammas: dict[int, np.ndarray],
+    final_gamma: np.ndarray | None,
+    layer_awq_scales: dict[str, np.ndarray],
+    layer_gdn_scales: dict[str, np.ndarray],
+    coupled_pad_map: dict[str, tuple[str, int, int]],
+    linear_specs: dict[str, dict[str, Any]],
+) -> tuple[Path, str] | None:
+    """Persist read-only `miv_rotation_basis.safetensors` alongside `.miv` (0 B GPU inference overhead).
+
+    Stores SpinQuant R_1/R_2, absorbed RMSNorm gammas, AWQ smoothing vectors, and Pad64 raw shapes so
+    external standard HF PEFT / MLX LoRA adapters can be projected into exact rotated coordinates at load time,
+    and QLoRA fine-tuned adapters can be inverse-rotated back to standard HF/MLX coordinates.
+    """
+    tensors: dict[str, np.ndarray] = {}
+    if r1_f32 is not None:
+        tensors["spinquant.r1"] = np.ascontiguousarray(r1_f32, dtype="<f4")
+    for l_idx, r2_l in sorted(r2_by_layer.items()):
+        tensors[f"spinquant.r2.layer.{l_idx}"] = np.ascontiguousarray(r2_l, dtype="<f4")
+    for l_idx, g_in in sorted(in_gammas.items()):
+        tensors[f"norm.layer.{l_idx}.input_layernorm"] = np.ascontiguousarray(g_in, dtype="<f4")
+    for l_idx, g_post in sorted(post_gammas.items()):
+        tensors[f"norm.layer.{l_idx}.post_attention_layernorm"] = np.ascontiguousarray(g_post, dtype="<f4")
+    if final_gamma is not None:
+        tensors["norm.final"] = np.ascontiguousarray(final_gamma, dtype="<f4")
+
+    for dk, sc in sorted(layer_awq_scales.items()):
+        m = _LAYER_IDX_RE.search(dk)
+        if m is None:
+            continue
+        l_idx = int(m.group(1))
+        if dk.endswith(".mlp.down_proj"):
+            tensors[f"awq.layer.{l_idx}.mlp_down"] = np.ascontiguousarray(sc, dtype="<f4")
+        elif dk.endswith((".mlp.shared_expert.down_proj", ".mlp.shared_experts.down_proj")):
+            tensors[f"awq.layer.{l_idx}.moe_shared_mlp_down"] = np.ascontiguousarray(sc, dtype="<f4")
+        elif dk.endswith(".mlp.switch_mlp.down_proj"):
+            tensors[f"awq.layer.{l_idx}.moe_switch_mlp_down"] = np.ascontiguousarray(sc, dtype="<f4")
+
+    for go_k, s_gdn in sorted(layer_gdn_scales.items()):
+        m = _LAYER_IDX_RE.search(go_k)
+        if m is None:
+            continue
+        l_idx = int(m.group(1))
+        tensors[f"awq.layer.{l_idx}.gdn_out"] = np.ascontiguousarray(s_gdn, dtype="<f4")
+
+    if not tensors:
+        return None
+
+    pad_meta = {
+        mod: [int(d) for d in linear_specs[mod]["raw_shape"]]
+        for mod in sorted(coupled_pad_map)
+        if mod in linear_specs
+    }
+    header: dict[str, Any] = {
+        "__metadata__": {
+            "schema": "miv-rotation-basis-v1",
+            "hidden_size": str(h),
+            "num_layers": str(num_layers),
+            "norm_offset": f"{norm_off:.6f}",
+            "pad64_raw_shapes": json.dumps(pad_meta, separators=(",", ":"), sort_keys=True),
+        }
+    }
+    sorted_keys = sorted(tensors.keys())
+    raw_chunks: list[bytes] = []
+    off = 0
+    for k in sorted_keys:
+        arr = tensors[k]
+        raw_b = arr.tobytes(order="C")
+        header[k] = {
+            "dtype": "F32",
+            "shape": [int(d) for d in arr.shape],
+            "data_offsets": [off, off + len(raw_b)],
+        }
+        raw_chunks.append(raw_b)
+        off += len(raw_b)
+
+    hdr_b = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    hdr_b += b" " * (-len(hdr_b) % 8)
+    basis_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = basis_path.with_name(basis_path.name + ".tmp")
+    hasher = hashlib.sha256()
+    prefix_b = ma.struct.pack("<Q", len(hdr_b))
+    with tmp_path.open("wb") as fh:
+        fh.write(prefix_b)
+        hasher.update(prefix_b)
+        fh.write(hdr_b)
+        hasher.update(hdr_b)
+        for chunk in raw_chunks:
+            fh.write(chunk)
+            hasher.update(chunk)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, basis_path)
+    return basis_path, hasher.hexdigest()
+
+
+def _task_group_key(name: str) -> str:
+    if ma._is_mtp_object_name(name):
+        return "mtp"
+    m = _LAYER_IDX_RE.search(name)
+    if m is not None:
+        return f"layer.{int(m.group(1))}"
+    return "global"
+
+
+def _quantize_to_mivfp4_body(
+    *,
+    src_dir: Path,
+    out_target: Path,
+    art_out: Path,
+    emit_model_dir: bool,
+    source_repo: str,
+    tier: str,
+    closed_loop: bool,
+    target_bpw: float,
+    preserve_mtp: bool | None,
+    sensitivity_model_path: str | Path | None,
+    dflash2_dir: Path | str | None,
+    dflash2_output: Path | str | None,
+    dflash2_rotate_embed: bool,
+    fwht64: bool,
+    fwht64_o_proj: bool,
+    fwht64_gdn_out: bool,
+    nax_pretile: bool,
+    calibration_samples: int,
+    calibration_seq_len: int,
+    spinquant_steps: int,
+    jobs: int,
+    progress_cb: ProgressCallback | None,
+    t0: float,
+) -> dict[str, Any]:
+    # Full 5-stage pipeline on BF16 / FP16 / F32 / FP8 source using TRUE two-pass layer-by-layer streaming
+    # (peak RAM bounded to ~1 single transformer layer + SpinQuant workspace instead of full FP32 model).
+    source = ma.SafeTensorSource(src_dir, None)
+    cal_source: ma.SafeTensorSource | None = None
+    try:
+        text_cfg, _ = ma._normalize_model_config(source.config)
+        prefix = _detect_model_prefix(source.tensors)
+        h = int(text_cfg.get("hidden_size", 0))
+        vocab = int(text_cfg.get("vocab_size", 0))
+        num_layers = int(text_cfg.get("num_hidden_layers", 0))
+        q_heads = int(text_cfg.get("num_attention_heads", 1))
+        kv_heads = int(text_cfg.get("num_key_value_heads", q_heads))
+        head_dim = int(text_cfg.get("head_dim") or (h // max(q_heads, 1)))
+        norm_off = _detect_backbone_norm_offset(source, text_cfg)
+        unit_norm_stored = np.float32(1.0 - norm_off)
+        r1_will_apply = bool(closed_loop and h >= 16 and num_layers > 0 and vocab > 0)
+
+        # ------------------------------------------------------------------
+        # PASS 0: Header-only metadata inventory (0 bytes of weights in RAM)
+        # ------------------------------------------------------------------
+        has_full_cfg = ma._has_full_model_arch_config(source.config)
+        eff_preserve_mtp = (
+            any(ma._is_mtp_object_name(n) for n in source.tensors)
+            if preserve_mtp is None
+            else bool(preserve_mtp)
+        )
+        active_names = [
+            n
+            for n in sorted(source.tensors)
+            if not (has_full_cfg and ma._is_non_text_tensor_name(n))
+            and (eff_preserve_mtp or not ma._is_mtp_object_name(n))
+        ]
+        active_set = set(active_names)
+        consumed: set[str] = set()
+        for n in active_names:
+            if n.endswith(ma._IGNORED_RUNTIME_SCALE_SUFFIXES):
+                consumed.add(n)
+
+        active_tensor_map = {n: source.tensors[n] for n in active_names}
+        moe_groups = ma.discover_moe_expert_groups(active_tensor_map)
+
+        linear_specs: dict[str, dict[str, Any]] = {}
+        direct_specs: dict[str, dict[str, Any]] = {}
+        src_tensors_map: dict[str, list[str]] = {}
+
+        for canon_mod, grp in sorted(moe_groups.items()):
+            consumed.update(grp["source_tensors"])
+            linear_specs[canon_mod] = {
+                "kind": "expert_group",
+                "raw_shape": tuple(int(d) for d in grp["raw_shape"]),
+                "expert_group": grp,
+                "source_tensors": list(grp["source_tensors"]),
+            }
+            src_tensors_map[canon_mod] = list(grp["source_tensors"])
+
+        _COMPANION_SCALE_SUFS = (
+            ".weight_scale_inv",
+            ".weight_scale",
+            ".weight_scale_2",
+            ".weight_global_scale",
+            ".scales",
+            ".biases",
+            ".weight_shape",
+        )
+        for name in active_names:
+            if name in consumed or name.endswith(_COMPANION_SCALE_SUFS):
+                continue
+            info = source.tensors[name]
+            if name.endswith(".weight") and len(info.shape) >= 2 and ".conv1d." not in name:
+                mod = name[: -len(".weight")]
+                use = ma.infer_weight_use(mod)
+                used_list = [name]
+                for suf in (
+                    ".weight_scale_inv",
+                    ".weight_scale",
+                    ".weight_scale_2",
+                    ".weight_global_scale",
+                    ".scales",
+                    *ma._IGNORED_RUNTIME_SCALE_SUFFIXES,
+                ):
+                    if (mod + suf) in active_set:
+                        used_list.append(mod + suf)
+                consumed.update(used_list)
+                raw_shp = tuple(int(d) for d in info.shape)
+                if use == "embedding":
+                    direct_specs[name] = {
+                        "raw_shape": raw_shp,
+                        "src_dtype": info.dtype,
+                        "is_embed": True,
+                        "source_tensors": used_list,
+                    }
+                    src_tensors_map[name] = used_list
+                    if (
+                        r1_will_apply
+                        and not ma._is_mtp_object_name(name)
+                        and raw_shp[-1] == h
+                        and bool(text_cfg.get("tie_word_embeddings"))
+                        and ("lm_head.weight" not in active_set)
+                        and (prefix + "lm_head.weight" not in active_set)
+                    ):
+                        linear_specs["lm_head"] = {
+                            "kind": "tied_embed",
+                            "raw_shape": raw_shp,
+                            "weight_tensor": name,
+                            "source_tensors": [name],
+                        }
+                        src_tensors_map["lm_head"] = [name]
+                else:
+                    linear_specs[mod] = {
+                        "kind": "tensor",
+                        "raw_shape": raw_shp,
+                        "weight_tensor": name,
+                        "source_tensors": used_list,
+                    }
+                    src_tensors_map[mod] = used_list
+            else:
+                consumed.add(name)
+                direct_specs[name] = {
+                    "raw_shape": tuple(int(d) for d in info.shape),
+                    "src_dtype": info.dtype,
+                    "is_embed": False,
+                    "source_tensors": [name],
+                }
+                src_tensors_map[name] = [name]
+
+        has_qk_norm_meta = any(k.endswith(".q_norm.weight") for k in direct_specs)
+        has_shared_expert_meta = any(
+            "shared_expert." in k or "shared_experts." in k for k in linear_specs
+        )
+        is_mla_meta = (text_cfg.get("kv_lora_rank") is not None) or any(
+            k.endswith(".self_attn.kv_a_proj_with_mqa") for k in linear_specs
+        )
+        has_attn_output_gate_meta = any(
+            k.endswith("self_attn.q_proj") and linear_specs[k]["raw_shape"][0] == 2 * q_heads * head_dim
+            for k in linear_specs
+        )
+
+        # ------------------------------------------------------------------
+        # PASS 1: Streaming Calibration + Low-Rank Woodbury SpinQuant R_1/R_2
+        # ------------------------------------------------------------------
+        r1_f32: np.ndarray | None = None
+        r2_by_layer: dict[int, np.ndarray] = {}
+        act_map: dict[str, np.ndarray] = {}
+        spinquant_stats: dict[str, Any] = {"enabled": bool(closed_loop)}
+
+        if r1_will_apply:
+            if progress_cb is not None:
+                progress_cb("imatrix", 5.0, "Collecting calibration activations (streaming)...", None)
+            if sensitivity_model_path and Path(sensitivity_model_path).is_dir():
+                cal_source = ma.SafeTensorSource(Path(sensitivity_model_path), None)
+            tok_batches = _load_calibration_token_batches(
+                src_dir, vocab, num_samples=calibration_samples, seq_len=calibration_seq_len
+            )
+            res_samples, act_map = _collect_streaming_calibration_activations(
+                cal_source if cal_source is not None else source,
+                tok_batches,
+                progress_cb=progress_cb,
+            )
+            if cal_source is not None:
+                cal_source.close()
+                cal_source = None
+            gc.collect()
+
+            if progress_cb is not None:
+                progress_cb("imatrix", 28.0, f"Learning SpinQuant R_1 in SO({h}) via low-rank Woodbury Cayley-SGD...", None)
+            r1_f32, r1_meta = learn_spinquant_orthogonal_cayley(
+                res_samples,
+                steps=spinquant_steps,
+                seed=20261128,
+                progress_cb=progress_cb,
+                progress_range=(28.0, 33.0),
+                label="SpinQuant R_1",
+            )
+            del res_samples
+            spinquant_stats.update(r1_meta)
+
+            # Rotate pre-collected residual unit activations by R_1 so Stage 4/5 Grams & MACaQ match rotated inputs!
+            for k_act in list(act_map.keys()):
+                if k_act.endswith((".in_unit", ".post_unit")) or k_act == "final_unit":
+                    act_map[k_act] = np.ascontiguousarray(act_map[k_act] @ r1_f32, dtype=np.float32)
+
+            # Learn head-internal R_2 in SO(head_dim) for ungated GQA layers
+            r2_candidates = [l_idx for l_idx in range(num_layers) if f"layer.{l_idx}.v_heads" in act_map and head_dim >= 8]
+            for r2_i, l_idx in enumerate(r2_candidates):
+                vh_key = f"layer.{l_idx}.v_heads"
+                r2_l, _ = learn_spinquant_orthogonal_cayley(
+                    act_map.pop(vh_key),
+                    steps=12,
+                    group_size=min(64, head_dim),
+                    seed=20261128 + l_idx + 1,
+                    progress_cb=progress_cb if len(r2_candidates) <= 8 else None,
+                    progress_range=(
+                        33.0 + 2.0 * (r2_i / max(len(r2_candidates), 1)),
+                        33.0 + 2.0 * ((r2_i + 1) / max(len(r2_candidates), 1)),
+                    ),
+                    label=f"SpinQuant R_2 L{l_idx}",
+                )
+                r2_by_layer[l_idx] = r2_l
+                ap_o = f"{prefix}layers.{l_idx}.self_attn.o_proj"
+                if ap_o in act_map:
+                    ao = act_map[ap_o].reshape(-1, q_heads, head_dim)
+                    act_map[ap_o] = (ao @ r2_l).reshape(-1, q_heads * head_dim)
+            spinquant_stats["r2_layers"] = len(r2_by_layer)
+
+        # Load tiny 1D RMSNorm gammas (< 2 MB across 64 layers) when SpinQuant R_1 is active
+        in_gammas: dict[int, np.ndarray] = {}
+        post_gammas: dict[int, np.ndarray] = {}
+        final_gamma: np.ndarray | None = None
+        if r1_f32 is not None:
+            for l_idx in range(num_layers):
+                lp = f"{prefix}layers.{l_idx}."
+                if (lp + "input_layernorm.weight") in source.tensors:
+                    in_gammas[l_idx] = _load_tensor_f32(source, lp + "input_layernorm.weight") + np.float32(norm_off)
+                if (lp + "post_attention_layernorm.weight") in source.tensors:
+                    post_gammas[l_idx] = _load_tensor_f32(source, lp + "post_attention_layernorm.weight") + np.float32(norm_off)
+            fn_name = prefix + "norm.weight"
+            if fn_name in source.tensors:
+                final_gamma = _load_tensor_f32(source, fn_name) + np.float32(norm_off)
+
+        # Index linear modules by group key for O(1) layerwise streaming
+        linears_by_group: dict[str, list[str]] = {}
+        for mod in sorted(linear_specs):
+            linears_by_group.setdefault(_task_group_key(mod), []).append(mod)
+
+        def _load_linear_raw_f32(mod: str) -> np.ndarray:
+            spec = linear_specs[mod]
+            kind = spec["kind"]
+            if kind == "expert_group":
+                return _read_any_module_f32(source, text_cfg, mod, moe_groups=moe_groups)
+            w_name = spec["weight_tensor"]
+            if kind == "tied_embed":
+                return _load_tensor_f32(
+                    source,
+                    w_name,
+                    scale_inv_name=w_name[: -len(".weight")] + ".weight_scale_inv",
+                    scale_name=w_name[: -len(".weight")] + ".weight_scale",
+                )
+            return _load_tensor_f32(
+                source,
+                w_name,
+                scale_inv_name=mod + ".weight_scale_inv",
+                scale_name=mod + ".weight_scale",
+            )
+
+        # Saved tiny 1D AWQ smoothing vectors (so Pass 1 sensitivity & Pass 2 streaming stay 100% consistent)
+        layer_awq_scales: dict[str, np.ndarray] = {}
+        layer_gdn_scales: dict[str, np.ndarray] = {}
+        awq_applied_layers: set[int] = set()
+
+        def _prepare_layer_tensors(l_idx: int) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+            """Load ONLY layer `l_idx` into FP32, apply Stage 1 (R1/R2/gamma) + Stage 2 (AWQ), and return dicts."""
+            lp = f"{prefix}layers.{l_idx}."
+            layer_lin: dict[str, np.ndarray] = {}
+            layer_dir: dict[str, np.ndarray] = {}
+            for mod in linears_by_group.get(f"layer.{l_idx}", ()):
+                layer_lin[mod] = _load_linear_raw_f32(mod)
+
+            if r1_f32 is not None:
+                g_in = in_gammas.get(l_idx)
+                g_post = post_gammas.get(l_idx)
+                if (lp + "input_layernorm.weight") in direct_specs:
+                    layer_dir[lp + "input_layernorm.weight"] = np.full(h, unit_norm_stored, dtype=np.float32)
+                if (lp + "post_attention_layernorm.weight") in direct_specs:
+                    layer_dir[lp + "post_attention_layernorm.weight"] = np.full(h, unit_norm_stored, dtype=np.float32)
+
+                for in_suf in (
+                    "self_attn.q_proj",
+                    "self_attn.k_proj",
+                    "self_attn.v_proj",
+                    "self_attn.q_a_proj",
+                    "self_attn.kv_a_proj_with_mqa",
+                    "linear_attn.in_proj_qkv",
+                    "linear_attn.in_proj_z",
+                    "linear_attn.in_proj_a",
+                    "linear_attn.in_proj_b",
+                ):
+                    m_key = lp + in_suf
+                    if m_key in layer_lin:
+                        w_m = layer_lin[m_key]
+                        if g_in is not None:
+                            w_m = w_m * g_in[None, :]
+                        layer_lin[m_key] = np.ascontiguousarray(w_m @ r1_f32, dtype=np.float32)
+
+                if l_idx in r2_by_layer:
+                    r2 = r2_by_layer[l_idx]
+                    v_key = lp + "self_attn.v_proj"
+                    o_key = lp + "self_attn.o_proj"
+                    if v_key in layer_lin and o_key in layer_lin:
+                        wv = layer_lin[v_key].reshape(kv_heads, head_dim, h)
+                        layer_lin[v_key] = np.ascontiguousarray(
+                            np.einsum("dc,kdh->kch", r2, wv).reshape(kv_heads * head_dim, h),
+                            dtype=np.float32,
+                        )
+                        wo = layer_lin[o_key].reshape(h, q_heads, head_dim)
+                        layer_lin[o_key] = np.ascontiguousarray(
+                            (wo @ r2).reshape(h, q_heads * head_dim), dtype=np.float32
+                        )
+
+                for post_suf in (
+                    "mlp.gate_proj",
+                    "mlp.up_proj",
+                    "mlp.gate",
+                    "mlp.shared_expert_gate",
+                    "mlp.shared_expert.gate_proj",
+                    "mlp.shared_expert.up_proj",
+                    "mlp.shared_experts.gate_proj",
+                    "mlp.shared_experts.up_proj",
+                    "mlp.switch_mlp.gate_proj",
+                    "mlp.switch_mlp.up_proj",
+                ):
+                    m_key = lp + post_suf
+                    if m_key in layer_lin:
+                        w_m = layer_lin[m_key]
+                        if g_post is not None:
+                            w_m = w_m * g_post[..., None, :] if w_m.ndim == 3 else w_m * g_post[None, :]
+                        layer_lin[m_key] = np.ascontiguousarray(w_m @ r1_f32, dtype=np.float32)
+
+                for out_suf in (
+                    "self_attn.o_proj",
+                    "linear_attn.out_proj",
+                    "mlp.down_proj",
+                    "mlp.shared_expert.down_proj",
+                    "mlp.shared_experts.down_proj",
+                    "mlp.switch_mlp.down_proj",
+                ):
+                    m_key = lp + out_suf
+                    if m_key in layer_lin:
+                        w_m = layer_lin[m_key]
+                        if w_m.ndim == 2:
+                            layer_lin[m_key] = np.ascontiguousarray(r1_f32.T @ w_m, dtype=np.float32)
+                        elif w_m.ndim == 3:
+                            layer_lin[m_key] = np.ascontiguousarray(
+                                np.einsum("oi,eif->eof", r1_f32, w_m), dtype=np.float32
+                            )
+
+            if closed_loop:
+                already_awq = l_idx in awq_applied_layers
+                for up_s, dn_s in (
+                    ("mlp.up_proj", "mlp.down_proj"),
+                    ("mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj"),
+                    ("mlp.shared_experts.up_proj", "mlp.shared_experts.down_proj"),
+                    ("mlp.switch_mlp.up_proj", "mlp.switch_mlp.down_proj"),
+                ):
+                    uk, dk = lp + up_s, lp + dn_s
+                    if uk in layer_lin and dk in layer_lin:
+                        if already_awq and dk in layer_awq_scales:
+                            scales = layer_awq_scales[dk]
+                            if layer_lin[uk].ndim == 2:
+                                layer_lin[uk] = np.ascontiguousarray(layer_lin[uk] / scales[:, None], dtype=np.float32)
+                                layer_lin[dk] = np.ascontiguousarray(layer_lin[dk] * scales[None, :], dtype=np.float32)
+                            else:
+                                layer_lin[uk] = np.ascontiguousarray(layer_lin[uk] / scales[:, :, None], dtype=np.float32)
+                                layer_lin[dk] = np.ascontiguousarray(layer_lin[dk] * scales[:, None, :], dtype=np.float32)
+                        else:
+                            a_swi = act_map.get(dk)
+                            up_sm, dn_sm, scales = apply_awq_coupled_smoothing(
+                                layer_lin[uk], layer_lin[dk], a_swi
+                            )
+                            layer_lin[uk] = up_sm
+                            layer_lin[dk] = dn_sm
+                            layer_awq_scales[dk] = scales
+                            if a_swi is not None and scales.ndim == 1:
+                                act_map[dk] = np.ascontiguousarray(a_swi / scales[None, :], dtype=np.float32)
+
+                gn_k = lp + "linear_attn.norm.weight"
+                go_k = lp + "linear_attn.out_proj"
+                if gn_k in direct_specs and go_k in layer_lin:
+                    gn_w = _load_tensor_f32(source, gn_k)
+                    go_w = layer_lin[go_k]
+                    dv = int(gn_w.shape[0])
+                    if dv > 0 and go_w.shape[1] % dv == 0:
+                        hv = go_w.shape[1] // dv
+                        if already_awq and go_k in layer_gdn_scales:
+                            s_gdn = layer_gdn_scales[go_k]
+                        else:
+                            w_col_rms = np.sqrt(np.mean(go_w.reshape(go_w.shape[0], hv, dv) ** 2, axis=(0, 1)) + 1e-6)
+                            s_gdn = ma._snap_bf16_f32(
+                                np.clip(np.power(1.0 / np.maximum(w_col_rms, 1e-4), 0.35), 0.5, 2.0)
+                            )
+                            layer_gdn_scales[go_k] = s_gdn
+                            if go_k in act_map:
+                                s_rep0 = np.tile(s_gdn, hv)
+                                act_map[go_k] = np.ascontiguousarray(act_map[go_k] / s_rep0[None, :], dtype=np.float32)
+                        s_rep = np.tile(s_gdn, hv)
+                        layer_dir[gn_k] = np.ascontiguousarray(gn_w / s_gdn, dtype=np.float32)
+                        layer_lin[go_k] = np.ascontiguousarray(go_w * s_rep[None, :], dtype=np.float32)
+                awq_applied_layers.add(l_idx)
+
+            return layer_lin, layer_dir
+
+        def _acts_for_module(mod: str) -> np.ndarray | None:
+            if mod in act_map:
+                return act_map[mod]
+            if mod in ("lm_head", prefix + "lm_head"):
+                return act_map.get("final_unit")
+            m = _LAYER_IDX_RE.search(mod)
+            if m is not None and not ma._is_mtp_object_name(mod):
+                l_idx = int(m.group(1))
+                lp = f"{prefix}layers.{l_idx}."
+                if mod.startswith(lp + "self_attn.") or mod.startswith(lp + "linear_attn.in_proj"):
+                    return act_map.get(f"layer.{l_idx}.in_unit")
+                if mod.startswith(lp + "mlp."):
+                    return act_map.get(f"layer.{l_idx}.post_unit")
+            return None
+
+        def _score_candidate_module(mod: str, w_arr: np.ndarray) -> tuple[float, str, int]:
+            use = ma.infer_weight_use(mod)
+            w_cnt = int(w_arr.shape[0]) * ma.align_up(int(w_arr.shape[1]), 64)
+            extra_bits = w_cnt * 4.0  # 8.50 - 4.50 = +4.0 bpw
+            x_act = _acts_for_module(mod)
+            role_boost = (
+                2.4
+                if use in ("attention_v", "attention_o", "gdn_out")
+                else (1.6 if use in ("mlp_down", "moe_shared_down") else 1.0)
+            )
+            for b_l in (0, 1, max(0, num_layers - 2), max(0, num_layers - 1)):
+                if f"layers.{b_l}." in mod:
+                    role_boost *= 1.35
+                    break
+            sample_rows = min(int(w_arr.shape[0]), 64)
+            w_sub = w_arr[:sample_rows].copy()
+            pk_s = ma.align_up(int(w_sub.shape[1]), 64)
+            if pk_s != w_sub.shape[1]:
+                wp = np.zeros((sample_rows, pk_s), dtype=np.float32)
+                wp[:, : w_sub.shape[1]] = w_sub
+                w_sub = wp
+            ma.fwht64_f32_inplace(w_sub)
+            c_s, m_s, sse_s, _ = ma.quantize_mivfp4_f32(w_sub, codebook="gauss", wls_iters=1)
+            if x_act is not None and x_act.shape[0] > 0:
+                xa_pad = np.zeros((min(64, x_act.shape[0]), pk_s), dtype=np.float32)
+                kc = min(int(w_arr.shape[1]), x_act.shape[1])
+                xa_pad[:, :kc] = x_act[: xa_pad.shape[0], :kc]
+                ma.fwht64_f32_inplace(xa_pad)
+                xa_q, _, _ = simulate_apple10_a8_g64(xa_pad)
+                w_rec = ma.decode_mivfp4_arrays_f32(c_s, m_s, "gauss")
+                diff_y = xa_q @ (w_rec - w_sub).T
+                emp_err = ma._f64_sq_sum(diff_y) * (float(w_arr.shape[0]) / float(sample_rows))
+            else:
+                emp_err = sse_s * (float(w_arr.shape[0]) / float(sample_rows))
+            score = (emp_err * role_boost) / max(extra_bits, 1.0)
+            return (score, mod, int(extra_bits))
+
+        # Stage 5a: Streaming `mivfp4e` mixed-precision Q8 selection (1 layer in RAM at a time!)
+        # P3 Compact Head + Hybrid Sibling Protection:
+        #   - Keep `lm_head` in compact 4.5-bpw `oq_affine_q4_g64_bf16_v1` (matching oQ4e 4-bit
+        #     head bandwidth & 0-ULP AR/Verify parity: -0.60 ms AR, -2.0 ms MTP draft, -0.59 GiB UMA).
+        #   - Allow tiny high-sensitivity `gdn_a`, `gdn_b`, and `attention_v` projections (~27 MB
+        #     total on 27B, fused natively by hybrid concat3/concat4 T=1 kernels) to promote to Q8,
+        #     while keeping huge QKV/GDN/SwiGLU projections in homogeneous 4-bit mivfp4_gauss.
+        #   - Keep MTP layers in 4-bit mivfp4_gauss for minimal draft latency.
+        _Q8_EXCLUDED_USES = frozenset(
+            {
+                "lm_head",
+                "embedding",
+                "attention_q",
+                "attention_k",
+                "gdn_qkv",
+                "gdn_z",
+                "mlp_gate",
+                "mlp_up",
+                "moe_expert_gate",
+                "moe_expert_up",
+                "moe_shared_expert_gate",
+                "moe_shared_expert_up",
+            }
+        )
+        q8_modules: set[str] = set()
+        total_quant_weights = sum(
+            ma.product(spec["raw_shape"][:-1]) * ma.align_up(int(spec["raw_shape"][-1]), 64)
+            for spec in linear_specs.values()
+        )
+        if tier == "mivfp4e" and total_quant_weights > 0:
+            for mod, spec in linear_specs.items():
+                use = ma.infer_weight_use(mod)
+                if (
+                    use in ("moe_router", "moe_shared_gate", "mla_q_a", "mla_kv_a")
+                    and len(spec["raw_shape"]) == 2
+                ):
+                    q8_modules.add(mod)
+
+            cur_q_bits = sum(
+                ma.product(spec["raw_shape"][:-1])
+                * ma.align_up(int(spec["raw_shape"][-1]), 64)
+                * (8.50 if mod in q8_modules else 4.50)
+                for mod, spec in linear_specs.items()
+            )
+            budget_bits = float(total_quant_weights) * float(target_bpw)
+
+            if cur_q_bits < budget_bits:
+                sens_candidates: list[tuple[float, str, int]] = []
+                for l_idx in range(num_layers):
+                    if progress_cb is not None:
+                        progress_cb(
+                            "imatrix",
+                            35.0 + 5.0 * (l_idx / max(num_layers, 1)),
+                            f"Scoring mivfp4e layer sensitivity {l_idx + 1}/{num_layers}",
+                            None,
+                        )
+                    layer_lin, _ = _prepare_layer_tensors(l_idx)
+                    for mod, w_arr in layer_lin.items():
+                        if (
+                            mod in q8_modules
+                            or w_arr.ndim != 2
+                            or ma._is_mtp_object_name(mod)
+                            or ma.infer_weight_use(mod) in _Q8_EXCLUDED_USES
+                        ):
+                            continue
+                        sens_candidates.append(_score_candidate_module(mod, w_arr))
+                    del layer_lin
+                    if (l_idx + 1) % 4 == 0:
+                        gc.collect()
+
+                # Score any non-layer 2D candidates (excluding lm_head & MTP) one tensor at a time
+                for g_key, g_mods in linears_by_group.items():
+                    if g_key.startswith("layer.") or g_key == "mtp":
+                        continue
+                    for mod in g_mods:
+                        if (
+                            mod in q8_modules
+                            or len(linear_specs[mod]["raw_shape"]) != 2
+                            or ma._is_mtp_object_name(mod)
+                            or ma.infer_weight_use(mod) in _Q8_EXCLUDED_USES
+                        ):
+                            continue
+                        w_arr = _load_linear_raw_f32(mod)
+                        sens_candidates.append(_score_candidate_module(mod, w_arr))
+                        del w_arr
+
+                sens_candidates.sort(key=lambda item: item[0], reverse=True)
+                for _, mod_c, add_b in sens_candidates:
+                    if cur_q_bits + add_b <= budget_bits:
+                        q8_modules.add(mod_c)
+                        cur_q_bits += add_b
+                gc.collect()
+
+        # ------------------------------------------------------------------
+        # PASS 2: Plan offsets from headers -> Stream group-by-group & pwrite
+        # ------------------------------------------------------------------
+        coupled_pad_map = ma._discover_coupled_ffn_pad64_map(
+            {m: spec["raw_shape"] for m, spec in linear_specs.items()}
+        )
+
+        all_items: list[tuple[str, str]] = [("direct", k) for k in direct_specs] + [
+            ("linear", k) for k in linear_specs
+        ]
+        all_items.sort(key=lambda pair: pair[1])
+
+        planned_tasks: list[dict[str, Any]] = []
+        cursor = 0
+        pretiled_count = 0
+        for oid, (item_kind, name) in enumerate(all_items):
+            if item_kind == "direct":
+                dspec = direct_specs[name]
+                eff_shape = dspec["raw_shape"]
+                src_dt = str(dspec["src_dtype"])
+                if dspec.get("is_embed") and len(eff_shape) == 2 and int(eff_shape[-1]) >= 64:
+                    # P3 Compact Embedding: quantize embed_tokens (post-R1) to
+                    # mivfp4_gauss_g64_s16_v1 in rowsplit layout (-1.70 GiB UMA, 0 sb_tiled).
+                    fmt_id = "mivfp4_gauss_g64_s16_v1"
+                    target_layout = "mivfp4_rowsplit_g64_v1"
+                    padded_k = ma.align_up(int(eff_shape[-1]), 64)
+                    plane_sizes = ma._plan_plane_specs(fmt_id, target_layout, eff_shape, padded_k)
+                    do_rot = False
+                    pad_rule = None
+                else:
+                    if src_dt in ("BF16", "F16") or (
+                        src_dt == "F32" and name.endswith("norm.weight") and len(eff_shape) == 1
+                    ):
+                        keep_f32 = (
+                            src_dt == "F32"
+                            and not name.endswith("layernorm.weight")
+                            and name != (prefix + "norm.weight")
+                        )
+                    else:
+                        keep_f32 = src_dt == "F32"
+                    fmt_id = "direct_f32_v1" if keep_f32 else "direct_bf16_v1"
+                    nbytes = ma.product(eff_shape) * (4 if keep_f32 else 2)
+                    plane_sizes = [("data", nbytes)]
+                    target_layout = "contiguous_le_v1"
+                    padded_k = None
+                    do_rot = False
+                    pad_rule = None
+            else:
+                raw_shape = linear_specs[name]["raw_shape"]
+                pad_rule = coupled_pad_map.get(name)
+                if pad_rule is not None:
+                    axis_role, _, f_pad = pad_rule
+                    eff_shape = (
+                        (*raw_shape[:-2], f_pad, raw_shape[-1])
+                        if axis_role == "out"
+                        else (*raw_shape[:-1], f_pad)
+                    )
+                else:
+                    eff_shape = raw_shape
+
+                is_q8 = name in q8_modules
+                is_lm_head_q4 = (
+                    not is_q8
+                    and ma.infer_weight_use(name) == "lm_head"
+                    and len(eff_shape) == 2
+                    and (int(eff_shape[-1]) % 64) == 0
+                )
+                if is_q8 or is_lm_head_q4:
+                    fmt_id = "oq_affine_q8_g64_bf16_v1" if is_q8 else "oq_affine_q4_g64_bf16_v1"
+                    base_lay = "oq_rowsplit_k128_v1"
+                    target_layout, did_pt = ma._target_layout_for_object(
+                        name,
+                        fmt_id,
+                        base_lay,
+                        eff_shape,
+                        nax_pretile=nax_pretile,
+                        artifact_version=ma.VERSION_V2,
+                        is_embedding=False,
+                    )
+                    if (
+                        target_layout == base_lay
+                        and nax_pretile
+                        and len(eff_shape) == 2
+                        and ma.infer_weight_use(name) not in ("moe_router", "moe_shared_gate")
+                    ):
+                        target_layout, did_pt = "oq_nax_lane_g64_v2", True
+                    if did_pt:
+                        pretiled_count += 1
+                    padded_k = (
+                        ma.align_up(int(eff_shape[-1]), 64)
+                        if target_layout == "oq_nax_lane_g64_v2"
+                        else ma.align_up(int(eff_shape[-1]), 128)
+                    )
+                    do_rot = ma.is_fwht64_eligible(
+                        name,
+                        eff_shape,
+                        fmt_id,
+                        profile="oq_affine",
+                        fwht64=fwht64,
+                        fwht64_o_proj=fwht64_o_proj,
+                        fwht64_gdn_out=fwht64_gdn_out,
+                        allow_pad64=(target_layout == "oq_nax_lane_g64_v2"),
+                    )
+                else:
+                    fmt_id = "mivfp4_gauss_g64_s16_v1"
+                    base_lay = (
+                        "mivfp4_rowsplit_g64_v1"
+                        if len(eff_shape) == 2
+                        else "mivfp4_expert_rowsplit_g64_v1"
+                    )
+                    target_layout, did_pt = ma._target_layout_for_object(
+                        name,
+                        fmt_id,
+                        base_lay,
+                        eff_shape,
+                        nax_pretile=nax_pretile,
+                        artifact_version=ma.VERSION_V2,
+                        is_embedding=False,
+                    )
+                    if did_pt:
+                        pretiled_count += 1
+                    padded_k = ma.align_up(int(eff_shape[-1]), 64)
+                    do_rot = ma.is_fwht64_eligible(
+                        name,
+                        eff_shape,
+                        fmt_id,
+                        profile="oq_affine",
+                        fwht64=fwht64,
+                        fwht64_o_proj=fwht64_o_proj,
+                        fwht64_gdn_out=fwht64_gdn_out,
+                        allow_pad64=True,
+                    )
+                plane_sizes = ma._plan_plane_specs(fmt_id, target_layout, eff_shape, padded_k)
+
+            cursor = ma.align_up(cursor, ma.OBJECT_ALIGNMENT)
+            obj_begin = cursor
+            plane_layouts: list[tuple[str, int, int, int]] = []
+            for p_kind, p_bytes in plane_sizes:
+                cursor = ma.align_up(cursor, ma.PLANE_ALIGNMENT)
+                plane_layouts.append((p_kind, cursor, p_bytes, ma.PLANE_ALIGNMENT))
+                cursor += p_bytes
+            planned_tasks.append(
+                {
+                    "object_id": oid,
+                    "item_kind": item_kind,
+                    "group_key": _task_group_key(name),
+                    "name": name,
+                    "eff_shape": eff_shape,
+                    "pad_rule": pad_rule,
+                    "format_id": fmt_id,
+                    "target_layout": target_layout,
+                    "padded_k": padded_k,
+                    "do_rot": do_rot,
+                    "input_transform": "fwht64" if do_rot else "none",
+                    "object_begin": obj_begin,
+                    "object_bytes": cursor - obj_begin,
+                    "plane_layouts": plane_layouts,
+                }
+            )
+        payload_bytes = cursor
+
+        if emit_model_dir:
+            out_target.mkdir(parents=True, exist_ok=True)
+        else:
+            art_out.parent.mkdir(parents=True, exist_ok=True)
+
+        payload_fd, payload_name = tempfile.mkstemp(
+            prefix=art_out.name + ".payload.", dir=art_out.parent
+        )
+        try:
+            os.ftruncate(payload_fd, payload_bytes)
+            records_by_id: dict[int, dict[str, Any]] = {}
+            bindings_by_id: dict[int, dict[str, Any]] = {}
+            total_sse = 0.0
+            total_sig_sq = 0.0
+            fwht64_count = 0
+            n_linear = max(1, sum(1 for t in planned_tasks if t["item_kind"] == "linear"))
+            done_linear = 0
+            emit_lock = threading.Lock()
+            layer_workers = min(max(1, int(jobs)), 8)
+
+            def _emit_task(task: dict[str, Any], arr: np.ndarray) -> None:
+                nonlocal total_sse, total_sig_sq, fwht64_count, done_linear
+                oid = task["object_id"]
+                name = task["name"]
+                eff_shape = task["eff_shape"]
+                fmt_id = task["format_id"]
+                target_layout = task["target_layout"]
+                padded_k = task["padded_k"]
+                do_rot = bool(task["do_rot"])
+                plane_layouts = task["plane_layouts"]
+                writers = {
+                    p_kind: ma._IncrementalPlaneWriter(payload_fd, p_kind, off, nb, align)
+                    for p_kind, off, nb, align in plane_layouts
+                }
+                sse_val = 0.0
+                sig_sq_val = 0.0
+
+                if task["item_kind"] == "direct":
+                    if fmt_id == "mivfp4_gauss_g64_s16_v1":
+                        assert padded_k is not None
+                        raw_rows, raw_k = int(arr.shape[0]), int(arr.shape[1])
+                        codes_u8 = np.empty((raw_rows, padded_k), dtype=np.uint8)
+                        ms_u32 = np.empty((raw_rows, padded_k // 64), dtype=np.uint32)
+                        chunk_r = 16384
+                        for r0 in range(0, raw_rows, chunk_r):
+                            r1 = min(raw_rows, r0 + chunk_r)
+                            if raw_k == padded_k:
+                                w_c = np.ascontiguousarray(arr[r0:r1], dtype=np.float32)
+                            else:
+                                w_c = np.zeros((r1 - r0, padded_k), dtype=np.float32)
+                                w_c[:, :raw_k] = arr[r0:r1]
+                            c_c, m_c, s_c, sq_c = ma.quantize_mivfp4_f32(w_c, codebook="gauss")
+                            codes_u8[r0:r1] = c_c
+                            ms_u32[r0:r1] = m_c
+                            sse_val += s_c
+                            sig_sq_val += sq_c
+                        for p_kind, arr_p in ma._pack_mivfp4_planes(
+                            codes_u8, ms_u32, eff_shape, padded_k, target_layout
+                        ):
+                            writers[p_kind].write(arr_p)
+                        del codes_u8, ms_u32
+                    elif fmt_id == "direct_f32_v1":
+                        writers["data"].write(np.ascontiguousarray(arr, dtype="<f4"))
+                    else:
+                        writers["data"].write(ma._float32_to_bf16_u16(arr))
+                    plane_records = [writers[k_p].finish(name) for k_p, _, _, _ in plane_layouts]
+                    obj_sha = ma._sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+                else:
+                    with emit_lock:
+                        done_linear += 1
+                        cur_done = done_linear
+                        if progress_cb is not None and (cur_done == 1 or cur_done % 2 == 0 or cur_done == n_linear):
+                            pct = 40.0 + 53.0 * (cur_done / float(n_linear))
+                            progress_cb(
+                                "quantizing",
+                                pct,
+                                f"Quantizing {name} ({cur_done}/{n_linear})",
+                                None,
+                            )
+                    raw_shape = arr.shape
+                    raw_rows = ma.product(raw_shape[:-1])
+                    raw_k = int(raw_shape[-1])
+                    assert padded_k is not None
+
+                    w_work = np.zeros((raw_rows, padded_k), dtype=np.float32)
+                    w_work[:, :raw_k] = arr.reshape(raw_rows, raw_k)
+
+                    x_act = _acts_for_module(name) if (closed_loop and arr.ndim == 2) else None
+                    x_rot: np.ndarray | None = None
+                    if x_act is not None and x_act.shape[0] > 0:
+                        x_rot = np.zeros((x_act.shape[0], padded_k), dtype=np.float32)
+                        kc = min(raw_k, x_act.shape[1])
+                        x_rot[:, :kc] = x_act[:, :kc]
+                        if do_rot:
+                            ma.fwht64_f32_inplace(x_rot)
+
+                    if do_rot:
+                        ma.fwht64_f32_inplace(w_work)
+
+                    if fmt_id in ("oq_affine_q8_g64_bf16_v1", "oq_affine_q4_g64_bf16_v1"):
+                        aff_bits = 8 if fmt_id == "oq_affine_q8_g64_bf16_v1" else 4
+                        eff_rows = ma.product(eff_shape[:-1])
+                        if eff_rows > raw_rows:
+                            w_q8 = np.zeros((eff_rows, padded_k), dtype=np.float32)
+                            w_q8[:raw_rows] = w_work
+                        else:
+                            w_q8 = w_work
+                        h_diag = (
+                            np.mean(x_rot * x_rot, axis=0, dtype=np.float32)
+                            if x_rot is not None
+                            else None
+                        )
+                        if eff_rows > 32768:
+                            codes_use = np.empty((eff_rows, padded_k), dtype=np.uint8)
+                            sc_use = np.empty((eff_rows, padded_k // 64), dtype=np.uint16)
+                            bi_use = np.empty((eff_rows, padded_k // 64), dtype=np.uint16)
+                            sse = 0.0
+                            sig_sq = ma._f64_sq_sum(arr)
+                            for r0 in range(0, eff_rows, 16384):
+                                r1 = min(eff_rows, r0 + 16384)
+                                sub = np.ascontiguousarray(w_q8[r0:r1], dtype=np.float32)
+                                if h_diag is not None and closed_loop:
+                                    c_c, s_c, b_c, e_c = ma.quantize_affine_oqe(sub, aff_bits, 64, h_diag)
+                                else:
+                                    c_c, s_c, b_c, e_c, _ = ma.quantize_oq_affine_f32(sub, aff_bits, 64)
+                                codes_use[r0:r1] = c_c
+                                sc_use[r0:r1] = s_c
+                                bi_use[r0:r1] = b_c
+                                sse += float(e_c)
+                        elif h_diag is not None and closed_loop:
+                            codes_use, sc_use, bi_use, sse = ma.quantize_affine_oqe(
+                                w_q8, aff_bits, 64, h_diag
+                            )
+                            sig_sq = ma._f64_sq_sum(arr)
+                        else:
+                            codes_use, sc_use, bi_use, sse, sig_sq = ma.quantize_oq_affine_f32(
+                                w_q8, aff_bits, 64
+                            )
+                        if target_layout == "oq_nax_lane_g64_v2":
+                            bn = 32 if eff_rows >= 65536 else 16
+                            padded_n = ma.align_up(eff_rows, bn)
+                            if padded_n > eff_rows:
+                                c_pad = np.zeros((padded_n, padded_k), dtype=np.uint8)
+                                c_pad[:eff_rows] = codes_use
+                                codes_p = c_pad
+                            else:
+                                codes_p = codes_use
+                            for p_kind, arr_p in ma._pack_nax_affine_code_tiles(codes_p, aff_bits, bn, True):
+                                writers[p_kind].write(arr_p)
+                            sb_buf = np.zeros((padded_k // 64, padded_n), dtype=np.uint32)
+                            sb_buf[:, :eff_rows] = (
+                                sc_use.astype(np.uint32) | (bi_use.astype(np.uint32) << np.uint32(16))
+                            ).T
+                            writers["nax_sb"].write(sb_buf)
+                        else:
+                            for p_kind, arr_p in ma._pack_rowsplit_affine_planes_from_codes(
+                                codes_use, aff_bits, padded_k
+                            ):
+                                writers[p_kind].write(arr_p)
+                            writers["scale"].write(sc_use)
+                            writers["bias"].write(bi_use)
+                    else:
+                        if closed_loop and x_rot is not None and arr.ndim == 2:
+                            if raw_rows > 32768:
+                                codes_u8 = np.empty((raw_rows, padded_k), dtype=np.uint8)
+                                ms_u32 = np.empty((raw_rows, padded_k // 64), dtype=np.uint32)
+                                sse = 0.0
+                                sig_sq = ma._f64_sq_sum(arr)
+                                chunk_r = 16384
+                                ranges = [
+                                    (r0, min(raw_rows, r0 + chunk_r))
+                                    for r0 in range(0, raw_rows, chunk_r)
+                                ]
+
+                                def _quant_row_chunk(bounds: tuple[int, int]) -> float:
+                                    r0, r1 = bounds
+                                    w_c = np.ascontiguousarray(w_work[r0:r1], dtype=np.float32)
+                                    c_c, m_c, _, _ = gptq_mivfp4_quantize_2d(
+                                        w_c, None, x_rot_f32=x_rot, codebook="gauss"
+                                    )
+                                    c_c, m_c, _, _ = macaq_simulated_a8_refine_2d(
+                                        w_c, c_c, m_c, x_rot, codebook="gauss", passes=2
+                                    )
+                                    recon_c = ma.decode_mivfp4_arrays_f32(c_c, m_c, "gauss")
+                                    err_c = ma._f64_sq_sum(recon_c - w_c)
+                                    codes_u8[r0:r1] = c_c
+                                    ms_u32[r0:r1] = m_c
+                                    return err_c
+
+                                if layer_workers > 1 and len(ranges) > 1:
+                                    with ThreadPoolExecutor(
+                                        max_workers=min(layer_workers, len(ranges))
+                                    ) as chunk_pool:
+                                        sse = float(sum(chunk_pool.map(_quant_row_chunk, ranges)))
+                                else:
+                                    sse = float(sum(_quant_row_chunk(b) for b in ranges))
+                            else:
+                                codes_u8, ms_u32, sse, sig_sq = gptq_mivfp4_quantize_2d(
+                                    w_work, None, x_rot_f32=x_rot, codebook="gauss"
+                                )
+                                codes_u8, ms_u32, _, _ = macaq_simulated_a8_refine_2d(
+                                    w_work, codes_u8, ms_u32, x_rot, codebook="gauss", passes=2
+                                )
+                                recon_f = ma.decode_mivfp4_arrays_f32(codes_u8, ms_u32, "gauss")
+                                sse = ma._f64_sq_sum(recon_f - w_work)
+                                sig_sq = ma._f64_sq_sum(arr)
+                        else:
+                            codes_u8, ms_u32, sse, sig_sq = ma.quantize_mivfp4_f32(
+                                w_work, codebook="gauss"
+                            )
+
+                        if task["pad_rule"] is not None and task["pad_rule"][0] == "out":
+                            _, f_raw, f_pad = task["pad_rule"]
+                            lead_prefix = raw_shape[:-2]
+                            c_nd = codes_u8.reshape(*lead_prefix, f_raw, padded_k)
+                            m_nd = ms_u32.reshape(*lead_prefix, f_raw, padded_k // 64)
+                            c_out = np.zeros((*lead_prefix, f_pad, padded_k), dtype=np.uint8)
+                            m_out = np.zeros((*lead_prefix, f_pad, padded_k // 64), dtype=np.uint32)
+                            c_out[..., :f_raw, :] = c_nd
+                            m_out[..., :f_raw, :] = m_nd
+                            codes_u8 = c_out.reshape(-1, padded_k)
+                            ms_u32 = m_out.reshape(-1, padded_k // 64)
+
+                        for p_kind, arr_p in ma._pack_mivfp4_planes(
+                            codes_u8, ms_u32, eff_shape, padded_k, target_layout
+                        ):
+                            writers[p_kind].write(arr_p)
+
+                    sse_val = sse
+                    sig_sq_val = sig_sq
+                    plane_records = [writers[k_p].finish(name) for k_p, _, _, _ in plane_layouts]
+                    obj_sha = ma._sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+
+                rec: dict[str, Any] = {
+                    "id": oid,
+                    "name": name,
+                    "format": fmt_id,
+                    "layout": target_layout,
+                    "shape": list(eff_shape),
+                    "object_offset": task["object_begin"],
+                    "object_bytes": task["object_bytes"],
+                    "object_sha256": obj_sha,
+                    "planes": plane_records,
+                    "source_tensors": src_tensors_map.get(name, [name]),
+                }
+                if padded_k is not None:
+                    rec["padded_k"] = padded_k
+                if task["input_transform"] == "fwht64":
+                    rec["input_transform"] = "fwht64"
+                with emit_lock:
+                    total_sse += sse_val
+                    total_sig_sq += sig_sq_val
+                    if task["input_transform"] == "fwht64":
+                        fwht64_count += 1
+                    records_by_id[oid] = rec
+                    if not fmt_id.startswith("direct_"):
+                        use_name = name[: -len(".weight")] if name.endswith(".weight") else name
+                        bindings_by_id[oid] = {
+                            "name": name,
+                            "object_id": oid,
+                            "format": fmt_id,
+                            "use": ma.infer_weight_use(use_name),
+                            "activation_policy": "A16Only",
+                            "leading_shape": list(eff_shape[:-2]),
+                            "out_features": int(eff_shape[-2]),
+                            "in_features": int(eff_shape[-1]),
+                        }
+
+            # Partition planned tasks into streaming execution groups
+            tasks_by_group: dict[str, list[dict[str, Any]]] = {}
+            for task in planned_tasks:
+                tasks_by_group.setdefault(task["group_key"], []).append(task)
+
+            ordered_groups = ["global"] + [f"layer.{i}" for i in range(num_layers)] + ["mtp"]
+            extra_groups = sorted(k for k in tasks_by_group if k not in ordered_groups)
+            ordered_groups.extend(extra_groups)
+
+            for g_key in ordered_groups:
+                g_tasks = tasks_by_group.get(g_key)
+                if not g_tasks:
+                    continue
+
+                if g_key.startswith("layer."):
+                    l_idx = int(g_key.split(".", 1)[1])
+                    layer_lin, layer_dir = _prepare_layer_tensors(l_idx)
+                    work_pairs: list[tuple[dict[str, Any], np.ndarray]] = []
+                    for task in g_tasks:
+                        name = task["name"]
+                        if task["item_kind"] == "direct":
+                            arr = layer_dir.pop(name) if name in layer_dir else _load_tensor_f32(source, name)
+                            _emit_task(task, arr)
+                            del arr
+                        else:
+                            work_pairs.append((task, layer_lin.pop(name)))
+                    if layer_workers > 1 and len(work_pairs) > 1:
+                        with ThreadPoolExecutor(max_workers=min(layer_workers, len(work_pairs))) as pool:
+                            futs = [pool.submit(_emit_task, t_i, a_i) for t_i, a_i in work_pairs]
+                            for f_i in futs:
+                                f_i.result()
+                    else:
+                        for t_i, a_i in work_pairs:
+                            _emit_task(t_i, a_i)
+                    del work_pairs, layer_lin, layer_dir
+                    # Release completed layer activations immediately
+                    lp = f"{prefix}layers.{l_idx}."
+                    act_map.pop(f"layer.{l_idx}.in_unit", None)
+                    act_map.pop(f"layer.{l_idx}.post_unit", None)
+                    act_map.pop(lp + "self_attn.o_proj", None)
+                    act_map.pop(lp + "self_attn.q_b_proj", None)
+                    act_map.pop(lp + "self_attn.kv_b_proj", None)
+                    act_map.pop(lp + "linear_attn.out_proj", None)
+                    act_map.pop(lp + "mlp.down_proj", None)
+                    act_map.pop(lp + "mlp.shared_expert.down_proj", None)
+                    act_map.pop(lp + "mlp.shared_experts.down_proj", None)
+                    gc.collect()
+
+                elif g_key == "mtp":
+                    mtp_lin: dict[str, np.ndarray] = {}
+                    mtp_dir: dict[str, np.ndarray] = {}
+                    for task in g_tasks:
+                        name = task["name"]
+                        if task["item_kind"] == "direct":
+                            mtp_dir[name] = _load_tensor_f32(source, name)
+                        else:
+                            mtp_lin[name] = _load_linear_raw_f32(name)
+
+                    # P2 SpinQuant + MTP Exactness:
+                    # Keep ALL MTP weights (pre_fc_norm_embedding, pre_fc_norm_hidden,
+                    # fc, layers.0.*, mtp.norm) 100% unrotated in their exact original
+                    # per-channel coordinates (NO scalar collapse of mtp.norm.weight!).
+                    # At runtime, MtpForward uses the shared SpinQuantR1Cache
+                    # (`emb_unrot_w`, `norm.final`, `head_rot_w`) to cross the rotated
+                    # target backbone boundary with 100% algebraic exactness for both
+                    # k=0 (cond_mode=0/1) and k=1..3 (cond_mode=2 chaining).
+
+                    for task in g_tasks:
+                        name = task["name"]
+                        arr = mtp_dir.pop(name) if task["item_kind"] == "direct" else mtp_lin.pop(name)
+                        _emit_task(task, arr)
+                        del arr
+                    del mtp_lin, mtp_dir
+                    gc.collect()
+
+                else:
+                    # "global" (embed_tokens, lm_head, model.norm.weight, etc.) — one tensor at a time!
+                    for task in g_tasks:
+                        name = task["name"]
+                        if task["item_kind"] == "direct":
+                            if r1_f32 is not None and name == (prefix + "norm.weight"):
+                                arr = np.full(h, unit_norm_stored, dtype=np.float32)
+                            elif direct_specs[name].get("is_embed"):
+                                arr = _load_tensor_f32(
+                                    source,
+                                    name,
+                                    scale_inv_name=name[: -len(".weight")] + ".weight_scale_inv",
+                                    scale_name=name[: -len(".weight")] + ".weight_scale",
+                                )
+                                if r1_f32 is not None and not ma._is_mtp_object_name(name) and arr.shape[-1] == h:
+                                    arr = np.ascontiguousarray(arr @ r1_f32, dtype=np.float32)
+                            else:
+                                arr = _load_tensor_f32(source, name)
+                        else:
+                            arr = _load_linear_raw_f32(name)
+                            if r1_f32 is not None and name in ("lm_head", prefix + "lm_head"):
+                                if final_gamma is not None:
+                                    arr = arr * final_gamma[None, :]
+                                arr = np.ascontiguousarray(arr @ r1_f32, dtype=np.float32)
+                        _emit_task(task, arr)
+                        del arr
+                    gc.collect()
+
+            object_records = [records_by_id[i] for i in range(len(planned_tasks))]
+            bindings = [bindings_by_id[i] for i in range(len(planned_tasks)) if i in bindings_by_id]
+
+            os.fsync(payload_fd)
+            os.close(payload_fd)
+            payload_fd = -1
+
+            if progress_cb is not None:
+                progress_cb("saving", 95.0, "Finalizing .miv v2.1 container...", None)
+
+            magic, schema_id, converter_name = ma._branding_for_write(ma.VERSION_V2)
+            flags, format_features = ma._compute_v2_flags_and_features(
+                object_records, fwht64_o_proj=fwht64_o_proj
+            )
+            format_features["mivfp4_tier"] = tier
+            format_features["spinquant_r1"] = bool(r1_f32 is not None)
+            if r1_f32 is not None and "mtp" in tasks_by_group:
+                format_features["spinquant_mtp_unrotated"] = True
+            format_features["spinquant_r2_layers"] = len(r2_by_layer)
+            format_features["w4a8_macaq_closed_loop"] = bool(closed_loop)
+            format_features["awq_smoothing"] = bool(closed_loop and (len(layer_awq_scales) > 0 or len(layer_gdn_scales) > 0))
+            if coupled_pad_map:
+                format_features["coupled_ffn_padded_modules"] = len(coupled_pad_map)
+
+            basis_info = _write_rotation_basis_safetensors(
+                art_out.parent / "miv_rotation_basis.safetensors",
+                h=h,
+                num_layers=num_layers,
+                norm_off=norm_off,
+                r1_f32=r1_f32,
+                r2_by_layer=r2_by_layer,
+                in_gammas=in_gammas,
+                post_gammas=post_gammas,
+                final_gamma=final_gamma,
+                layer_awq_scales=layer_awq_scales,
+                layer_gdn_scales=layer_gdn_scales,
+                coupled_pad_map=coupled_pad_map,
+                linear_specs=linear_specs,
+            )
+            basis_file_name: str | None = None
+            basis_sha256: str | None = None
+            if basis_info is not None:
+                basis_path, basis_sha256 = basis_info
+                basis_file_name = basis_path.name
+                format_features["rotation_basis_file"] = basis_file_name
+                format_features["rotation_basis_sha256"] = basis_sha256
+
+            model_meta: dict[str, Any] = {
+                "model_type": source.config.get("model_type", ""),
+                "text_model_type": text_cfg.get("model_type", ""),
+                "source_repo": source_repo,
+                "source_revision": source.revision,
+                "source_profile": tier,
+                "source_config_sha256": ma.file_sha256_if_present(source.model_dir / "config.json"),
+                "source_index_sha256": ma.file_sha256_if_present(
+                    source.model_dir / "model.safetensors.index.json"
+                ),
+                "source_tensor_count": len(source.tensors),
+                "source_tensor_bytes": sum(t.nbytes for t in source.tensors.values()),
+                "has_qk_norm": has_qk_norm_meta,
+                "has_shared_expert": has_shared_expert_meta,
+                "has_attn_output_gate": has_attn_output_gate_meta,
+                "is_mla": is_mla_meta,
+                "skipped_non_text_count": len(source.tensors) - len(active_names),
+            }
+            if is_mla_meta:
+                model_meta["mla"] = {
+                    "kv_lora_rank": int(text_cfg.get("kv_lora_rank") or 0),
+                    "q_lora_rank": int(text_cfg.get("q_lora_rank") or 0),
+                    "qk_nope_head_dim": int(text_cfg.get("qk_nope_head_dim") or 0),
+                    "qk_rope_head_dim": int(text_cfg.get("qk_rope_head_dim") or 0),
+                    "v_head_dim": int(text_cfg.get("v_head_dim") or 0),
+                    "first_k_dense_replace": int(text_cfg.get("first_k_dense_replace") or 0),
+                }
+            manifest: dict[str, Any] = {
+                "schema": schema_id,
+                "container_version": ma.VERSION_V2,
+                "model": model_meta,
+                "converter": {
+                    "name": converter_name,
+                    "version": ma.VERSION_V2,
+                    "endianness": "little",
+                },
+                "format_registry": ma._format_registry_for_objects(object_records),
+                "format_features": format_features,
+                "objects": object_records,
+                "views": [],
+                "bindings": bindings,
+                "payload_bytes": payload_bytes,
+            }
+            art_sha, manifest_crc, manifest_sha = ma._write_artifact_container(
+                art_out,
+                manifest,
+                payload_name,
+                artifact_version=ma.VERSION_V2,
+                flags=flags,
+                magic=magic,
+            )
+
+            quant_bytes = sum(
+                int(r["object_bytes"]) for r in object_records if not str(r["format"]).startswith("direct_")
+            )
+            eff_bpw = (quant_bytes * 8.0 / float(total_quant_weights)) if total_quant_weights > 0 else 4.50
+            sqnr_db = (
+                10.0 * math.log10(total_sig_sq / total_sse)
+                if total_sse > 0.0 and total_sig_sq > 0.0
+                else float("inf")
+            )
+
+            dflash_report: dict[str, Any] | None = None
+            if dflash2_dir is not None and r1_f32 is not None:
+                df_out = (
+                    Path(dflash2_output).expanduser().resolve()
+                    if dflash2_output is not None
+                    else (
+                        (out_target.parent / f"{out_target.name}-dflash2" / "model.miv")
+                        if emit_model_dir
+                        else art_out.with_name(art_out.stem + "-dflash2.miv")
+                    )
+                )
+                df_out.parent.mkdir(parents=True, exist_ok=True)
+                dflash_report = rotate_companion_dflash2_checkpoint(
+                    dflash2_dir,
+                    df_out,
+                    r1_f32,
+                    source_repo=f"{source_repo}-dflash2",
+                    rotate_embed_tokens=dflash2_rotate_embed,
+                )
+
+            if emit_model_dir:
+                _populate_miv_model_directory(
+                    src_dir,
+                    out_target,
+                    tier_label=tier,
+                    effective_bpw=eff_bpw,
+                    untie_embeddings=bool(
+                        r1_f32 is not None and bool(text_cfg.get("tie_word_embeddings"))
+                    ),
+                )
+
+            report: dict[str, Any] = {
+                "schema": "omlx-m5-mivfp4-quantization-report-v1",
+                "artifact": str(art_out),
+                "output_path": str(out_target),
+                "tier": tier,
+                "closed_loop": bool(closed_loop),
+                "streaming_mode": "two_pass_layerwise",
+                "artifact_bytes": art_out.stat().st_size,
+                "artifact_sha256": art_sha,
+                "manifest_crc32": f"{manifest_crc:08x}",
+                "manifest_sha256": manifest_sha,
+                "effective_bpw": round(eff_bpw, 4),
+                "aggregate_sqnr_db": None if math.isinf(sqnr_db) else round(sqnr_db, 3),
+                "q8_promoted_modules": sorted(q8_modules),
+                "pretiled_objects": pretiled_count,
+                "fwht64_rotated_objects": fwht64_count,
+                "format_counts": dict(sorted(Counter(str(r["format"]) for r in object_records).items())),
+                "spinquant": spinquant_stats,
+                "rotation_basis_file": basis_file_name,
+                "rotation_basis_sha256": basis_sha256,
+                "companion_dflash2": dflash_report,
+                "elapsed_seconds": round(time.monotonic() - t0, 4),
+            }
+            ma._conversion_report_path(art_out).write_text(
+                json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            if progress_cb is not None:
+                progress_cb("saving", 100.0, "Completed MIVFP4 quantization", None)
+            return report
+        finally:
+            if payload_fd >= 0:
+                os.close(payload_fd)
+            if os.path.exists(payload_name):
+                os.unlink(payload_name)
+    finally:
+        if cal_source is not None:
+            cal_source.close()
+        source.close()
+
+
+def _populate_miv_model_directory(
+    src_dir: Path,
+    out_dir: Path,
+    *,
+    tier_label: str,
+    effective_bpw: float,
+    untie_embeddings: bool = False,
+) -> None:
+    """Populate `config.json`, tokenizer assets, and `model_pack.json` so MIV.app & oMLX auto-discover `out_dir`."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg = json.loads((src_dir / "config.json").read_text(encoding="utf-8"))
+    if untie_embeddings:
+        cfg["tie_word_embeddings"] = False
+        if isinstance(cfg.get("text_config"), dict):
+            cfg["text_config"]["tie_word_embeddings"] = False
+    cfg.pop("quantization_config", None)
+    if isinstance(cfg.get("text_config"), dict):
+        cfg["text_config"].pop("quantization_config", None)
+    cfg["quantization"] = {
+        "bits": 4,
+        "group_size": 64,
+        "mode": tier_label,
+        "effective_bpw": round(effective_bpw, 2),
+    }
+    (out_dir / "config.json").write_text(
+        json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    for fname in _TOKENIZER_SIDE_FILES:
+        s_file = src_dir / fname
+        if s_file.is_file():
+            shutil.copy2(s_file, out_dir / fname)
+    pack_meta = {
+        "schema": "ninfer-metal-model-pack-v1",
+        "provider_id": "io.ninfer.metal",
+        "engine_id": "m5rt",
+        "artifact": "model.miv",
+        "quant_format": tier_label,
+        "effective_bpw": round(effective_bpw, 2),
+    }
+    (out_dir / "model_pack.json").write_text(
+        json.dumps(pack_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="MIVFP4 / MIVFP4e streaming 5-stage SpinQuant + AWQ + FWHT-64 + GPTQ + Simulated-A8 MACaQ encoder"
+    )
+    p.add_argument("--source", type=Path, required=True, help="Source model directory (BF16/FP16/FP8/NVFP4/MXFP4)")
+    p.add_argument(
+        "--output",
+        "--output-dir",
+        dest="output",
+        type=Path,
+        required=True,
+        help="Output .miv file or model directory",
+    )
+    p.add_argument("--source-repo", default="local/mivfp4")
+    p.add_argument("--tier", choices=("mivfp4e", "mivfp4", "transcode"), default="mivfp4e")
+    p.add_argument("--closed-loop", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--target-bpw", type=float, default=4.52)
+    p.add_argument(
+        "--preserve-mtp",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Preserve ModelComponent::mtp weights (default: auto-preserve when present in checkpoint)",
+    )
+    p.add_argument("--sensitivity-model", type=Path, default=None)
+    p.add_argument("--dflash2-dir", type=Path, default=None)
+    p.add_argument("--dflash2-output", type=Path, default=None)
+    p.add_argument("--dflash2-rotate-embed", action="store_true")
+    p.add_argument(
+        "--fwht64",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Offline FWHT-64 pre-rotation (default: True for BF16/FP8 quantization, False for MXFP4/NVFP4 transcode)",
+    )
+    p.add_argument("--fwht64-o-proj", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--fwht64-gdn-out", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--nax-pretile", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--calibration-samples", type=int, default=12)
+    p.add_argument("--calibration-seq-len", type=int, default=96)
+    p.add_argument("--spinquant-steps", type=int, default=18)
+    p.add_argument("--jobs", type=int, default=ma.DEFAULT_JOBS)
+    p.add_argument("--force-requant-mivfp4", action="store_true", help=argparse.SUPPRESS)
+    return p
+
+
+def main() -> None:
+    args = _build_cli_parser().parse_args()
+
+    def _stderr_progress(stage: str, pct: float, message: str, _extra: dict[str, Any] | None) -> None:
+        print(f"[{pct:5.1f}%] [{stage}] {message}", file=sys.stderr, flush=True)
+
+    rep = quantize_to_mivfp4(
+        args.source,
+        args.output,
+        args.source_repo,
+        tier=args.tier,
+        closed_loop=bool(args.closed_loop),
+        target_bpw=float(args.target_bpw),
+        preserve_mtp=args.preserve_mtp,
+        sensitivity_model_path=args.sensitivity_model,
+        dflash2_dir=args.dflash2_dir,
+        dflash2_output=args.dflash2_output,
+        dflash2_rotate_embed=bool(args.dflash2_rotate_embed),
+        fwht64=args.fwht64,
+        fwht64_o_proj=bool(args.fwht64_o_proj),
+        fwht64_gdn_out=bool(args.fwht64_gdn_out),
+        nax_pretile=bool(args.nax_pretile),
+        calibration_samples=int(args.calibration_samples),
+        calibration_seq_len=int(args.calibration_seq_len),
+        spinquant_steps=int(args.spinquant_steps),
+        force_requant_mivfp4=bool(args.force_requant_mivfp4),
+        jobs=int(args.jobs),
+        progress_cb=_stderr_progress,
+    )
+    print(json.dumps(rep, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

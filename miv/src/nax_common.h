@@ -159,7 +159,7 @@ inline NaxWidePrefillTile
 nax_select_wide_prefill_tile(U32 padded_n, U32 t,
                              std::optional<U32> explicit_t = {},
                              U32 gpu_cores = 64u) {
-  if (explicit_t.has_value()) {
+  if (explicit_t.has_value() && *explicit_t < nax_wide_prefill_min_tokens()) {
     return NaxWidePrefillTile::none;
   }
   if (const char *tile_env = std::getenv("OMLX_M5_WIDE_PREFILL_TILE")) {

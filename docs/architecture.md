@@ -2,121 +2,108 @@
 
 # Architecture & Multi-Model Coexistence
 
-`ninfer-metal` runs in two deployment modes over one pure C++20 / Objective-C++ / Metal 4 core (`miv/`, static runtime `libomlx_m5_core_runtime.a`): a standalone native C++ OpenAI server (`ninfer-metal-serve`) that hosts both in-process `miv` and parallel Path B SPI v2 microkernels on one HTTP port, and an `oMLX-extend` Provider SPI v2 sidecar (`mseries_backendd`).
+`ninfer-metal` separates its repository into **six independent top-level products** — **`packer/`**, **`encoder/`**, **`miv/`**, **`serve/`**, **`miv-app/`**, and **`omlx-extend/`** (alongside upstream-synced `omlx/`) — all converging onto one single-copy `.miv` v2/v2.1 weight format and one pure C++20 / Objective-C++ / Metal 4 NAX & Dual-ANE runtime (`miv/`, `libomlx_m5_core_runtime.a`).
 
 ---
 
-## Dual-Mode System Topology
+## System Topology (6 Products & Dual-Mode Hosting)
 
 ```mermaid
 flowchart LR
-    subgraph Clients["OpenAI Clients (Standalone)"]
-        OAI["Open WebUI / Cursor / Cline<br/>NewAPI / OpenAI SDK"]
+    subgraph Prep["Offline Weight Tooling (Python)"]
+        Packer["packer/m5_artifact.py<br/>2-Layer Detector · NAX Pre-Tile<br/>MXFP4/NVFP4 Lossless Transcode"]
+        Encoder["encoder/m5_mivfp4_quantize.py<br/>SpinQuant · AWQ · FWHT-64<br/>GPTQ/LDLQ · Sim-A8 MACaQ"]
     end
 
-    subgraph Host["oMLX-extend (jundot/omlx v0.8.4, Provider SPI v2)"]
-        Router["O(1) Auto Model Router<br/>detect_adapted()"]
+    subgraph Desktop["Standalone Desktop (miv-app/)"]
+        MivApp["MIV.app (SwiftUI macOS)<br/>Bundled Core · Quant Studio · Evals"]
+    end
+
+    subgraph ServeHost["Standalone Server (serve/)"]
+        Serve["ninfer-metal-serve (C++20)<br/>HTTP/SSE · Web UI (/) · BPE · Jinja<br/>&lt;think&gt; &amp; &lt;tool_call&gt; parser"]
+        MultiHost["MultiModelHost + ProviderRegistry<br/>O(1) routing · UMA cap · gpu_contended"]
+        InProc["LocalEngineBackend (inproc)"]
+        UdsClient["UdsSidecarBackend (SPI v2)"]
+    end
+
+    subgraph Host["oMLX-extend (omlx-extend/ + omlx/ v0.8.4)"]
+        Router["O(1) Auto Router<br/>detect_adapted()"]
         Stock["Stock oMLX MLX<br/>(Unadapted models untouched)"]
-        Enforcer["ProcessMemoryEnforcer<br/>& EnginePool"]
-        UI["Minimal UI Unlock<br/>(supported_standard_settings)"]
+        Enforcer["ProcessMemoryEnforcer<br/>&amp; EnginePool"]
     end
 
-    subgraph ServeHost["ninfer-metal-serve (Standalone Native C++20, One HTTP Port)"]
-        Serve["HTTP/SSE + C++ BPE + llama-jinja<br/>&lt;think&gt; &amp; Qwen &lt;tool_call&gt; parser"]
-        MultiHost["MultiModelHost + ProviderRegistry<br/>O(1) routing · UMA budget · gpu_contended"]
-        InProc["LocalEngineBackend<br/>(inproc · io.ninfer.metal)"]
-        UdsClient["UdsSidecarBackend<br/>(AF_UNIX SPI v2 client)"]
-    end
-
-    subgraph Core["ninfer-metal Core (miv-v0.01, Pure Metal 4 / Zero MLX / Zero Python)"]
+    subgraph Core["MIV Core (miv/ · Zero MLX · Zero Python)"]
         Daemon["mseries_backendd<br/>AF_UNIX NDJSON RPC v2"]
-        Direct["Direct Consumers<br/>m5rt_runner / C++ / omlx_m5_native"]
-        Runtime["libomlx_m5_core_runtime.a<br/>omlx::m5::Engine · 38 .metallib · SKU Calibrations"]
+        Runtime["libomlx_m5_core_runtime.a<br/>Tri-State NAX/QMV · Dual-ANE 2.0<br/>Sage2+MInf · CacheBlend · LoRA"]
     end
 
     subgraph PathB["Path B Microkernels (Providers/*/current/provider.json)"]
-        SidecarB["External SPI v2 Daemons<br/>(Llama / DeepSeek / custom cores)"]
+        SidecarB["External SPI v2 Daemons<br/>(MLA / Gemma / custom cores)"]
     end
 
-    OAI -- "HTTP/SSE :8080<br/>/v1/chat/completions, /v1/completions, /v1/models" --> Serve
+    Packer -- ".miv v2/v2.1" --> Runtime
+    Encoder -- "mivfp4 / mivfp4e" --> Packer
+    MivApp -- "HTTP/SSE + Local Tools" --> Serve
     Serve --> MultiHost
-    MultiHost --> InProc
-    MultiHost -- "memory_budget_bytes / trim_cache / gpu_contended" --> UdsClient
-    InProc --> Runtime
-    UdsClient -- "AF_UNIX NDJSON RPC v2" --> SidecarB
-    Router -- "No .miv artifact" --> Stock
-    Router -- ".miv detected" --> Daemon
-    Router -- "Path B manifest match" --> SidecarB
-    Enforcer -- "memory_budget_bytes / trim_cache / set_scheduler_hint" --> Daemon
-    Enforcer -- "UMA budget & contention hints" --> SidecarB
-    UI -- "Context L / Concurrency B,C / MTP / DFlash2 / affine4" --> Daemon
-    Daemon --> Runtime
-    Direct --> Runtime
+    MultiHost --> InProc --> Runtime
+    MultiHost --> UdsClient -- "AF_UNIX SPI v2" --> SidecarB
+    Router -- "No .miv" --> Stock
+    Router -- ".miv / auto-repack" --> Daemon --> Runtime
+    Router -- "Path B manifest" --> SidecarB
+    Enforcer -- "memory_budget / trim_cache / hints" --> Daemon
+    Enforcer --> SidecarB
 ```
 
 ---
 
-## 1. Standalone Native C++ Server (`ninfer-metal-serve`)
+## 1. Offline Weight Pipeline (`packer/` + `encoder/`)
 
-`ninfer-metal-serve` ships as a single Mach-O binary with zero Python and zero MLX runtime dependencies. On one HTTP port, it hosts both in-process `miv` models (`LocalEngineBackend`) and parallel Path B SPI v2 sidecar microkernels (`UdsSidecarBackend`):
-
-- **Multi-microkernel hosting & UMA coordination**: `ProviderRegistry` scans `--providers-dir`, TOML `[server].providers_dir`, `$OMLX_PROVIDERS_DIR`, and `~/Library/Application Support/oMLX/Providers` for `<dir>/*/current/provider.json` and resolves each model in O(1) without hijacking other providers. `MultiModelHost` tracks resident footprints against a unified UMA cap (`--memory-budget-gb` or 81% of `sysctl hw.memsize`), trims idle caches (`trim_cache`) under pressure, and sends `set_scheduler_hint(gpu_contended=true/false)` as concurrent inference across models starts and ends.
-- **HTTP/SSE transport & config**: POSIX `cpp-httplib` server (`GET /health` with `models[]`, `gpu_contended`, `memory_budget_bytes`; `GET /metrics` with aggregate + per-model `model`/`provider`/`backend_mode` series; `GET /v1/models` and `GET /v1/models/:id` exposing `provider_id`/`backend_mode`; `POST /v1/chat/completions` and `POST /v1/completions` routed by JSON `"model"`, optional Bearer auth, CORS) configured by `ninfer-metal.toml` (`tomlplusplus`, including `[[models]]`) with CLI flag overrides.
-- **Native tokenization & templates**: Pure C++ BPE tokenizer (`utf8proc`, loading HuggingFace `tokenizer.json` directly including `LetterDigit1` for Qwen3.8) paired with `llama-jinja` chat template rendering (`--chat-template` -> `model_dir/chat_template.jinja` -> `tokenizer_config.json` -> ChatML fallback).
-- **Streaming reasoning & tool parsing**: Incremental UTF-8 holdback parser splits `<think>...</think>` into `reasoning_content` and extracts both Qwen3.5/3.8 XML (`<tool_call><function=...><parameter=...>`) and Qwen3 JSON (`<tool_call>{...}`) calls in sync and SSE streaming responses.
-- **Coexistence by default**: Listens on port `8080` by default (disjoint from oMLX's port `8000`) and auto-loads the same zero-edit default [`omlx-extend/config/ninfer-metal.toml`](../omlx-extend/config/ninfer-metal.toml) reused by `oMLX-extend`.
+- **`packer/m5_artifact.py`** implements a `< 5 ms` header-only **Two-Layer Compatibility Detector** (`inspect-source`), VLM non-text tensor stripping, single-copy NAX lane/tile packing (`oq_nax_lane_g64_v2`, `mx_nax_tiled_bk128_v1`, `mivfp4_nax_lane_g64_v2`, `direct_bf16_v1` / `direct_f16_v1`), `DFlash2` / `MTP` bundling, and fast lossless `MXFP4` / `NVFP4` → `mivfp4_e2m1` transcoding.
+- **`encoder/m5_mivfp4_quantize.py`** implements hardware-co-designed offline quantization for `BF16` / `FP16` / `FP8` checkpoints into `mivfp4` (`4.50 bpw`, `MIV_GAUSS_I8`) or `mivfp4e` (`~4.7 bpw`, sensitive layers retained in `oq_affine_q8_g64_bf16_v1`): SpinQuant $R_1/R_2$ (with synchronous orthogonal absorption into `DFlash2.fc` / `MTP.fc`) → AWQ/DuQuant smoothing → Canonical Pad-on-Pack (`K % 64 == 0`) + `FWHT-64` → rotated-domain GPTQ/LDLQ → Simulated-A8 `MACaQ`. Existing `oQ` checkpoints are explicitly protected by `[oq_requant_forbidden]` so they repack losslessly through `packer/` onto native `oq_nax_lane_g64_v2`.
 
 ---
 
-## 2. O(1) Auto Model Routing (`oMLX-extend`)
+## 2. Tri-State Metal 4 NAX & Dual-ANE 2.0 Core (`miv/`)
 
-`oMLX-extend` inspects each model directory with `detect_adapted(model_dir)` in `< 1 ms` using filesystem checks (`model.miv`, legacy `model.omlxm5`, `model_pack.json`, `omlxm5-manifest.json`) with zero subprocess spawn:
+One `mmap`-resident `.miv` weight file feeds all three Apple M5 Ultra hardware regimes with **zero runtime re-tiling (`1.0×` footprint)** and **`0 B` register spills** (`<= 10 KiB` TG SRAM on W4A8 kernels for 3 TGs/core):
 
-- **Adapted models**: Route lazily to **`miv Core Backend`** (`mseries_backendd`) on first request (or when pinned), showing **`miv Core Backend (Auto)`** in `Model Settings → Advanced Settings`. Flipping **`Use External Engine`** off writes `external_engine: "stock"` and opts the model back into Stock MLX.
-- **Unadapted models**: Run unmodified through Stock MLX (`BatchedEngine` / `VLMBatchedEngine`) with zero sidecar processes, zero extra memory, and zero performance change.
-
----
-
-## 3. Provider SPI v2 & UMA Coexistence
-
-When multiple engines run on the same Apple Silicon machine — either sidecar microkernels alongside stock MLX under `oMLX-extend`, or in-process `miv` alongside Path B sidecars under `ninfer-metal-serve` — they share one Unified Memory (UMA) pool and one GPU queue. Protocol v2 coordinates both hosts explicitly:
-
-- **Hard memory cap (`memory_budget_bytes`)**: `ProcessMemoryEnforcer` computes each model's remaining ceiling inside the host budget and sends `memory_budget_bytes` in the `load` RPC. `native_backend.cpp` clamps weight pools, `KvPagePool`, and prefix caches to `min(W_ws - cur_alloc, memory_budget_bytes - cur_alloc)`.
-- **Soft-pressure cache trim (`trim_cache`)**: Before evicting a resident model, `oMLX-extend` calls `trim_cache(target_free_bytes)`. `miv/` evicts unpinned prefix entries and `UmaCheckpointPool` slabs within `<= 100 ms` and detaches freed `MTLBuffer` objects from `MTLResidencySet` so macOS reclaims wired pages immediately.
-- **GPU contention hints (`set_scheduler_hint`)**: When both an in-process MLX model and a sidecar model execute concurrently, `EnginePool` sends `gpu_contended: true`. Long prefills drop into bounded `64`-token page-aligned chunks so co-running decode streams hold steady inter-token latency.
-- **Clean process teardown**: Every loaded model runs in an isolated child process with its own `MTLDevice`, `MTL4CommandQueue`, and per-instance `AF_UNIX` socket (`/tmp/omlx-<provider>-<uid>/...`, zero TCP ports). On `stop()`, the host drains the process group and verifies `process_memory_bytes() == 0` before loading another model.
-
-### Minimal UI & Config Split
-
-`oMLX-extend` adds zero custom settings forms to the oMLX dashboard or macOS app (`omlx-mac`). Instead, **`Integrations → External Engines`** displays installed **`miv Core Backend (ninfer-metal)`** and Path B microkernel cards above Splash, **`Models`** shows active engine badges beside `Loaded` and on library rows, and `provider.json` + the `hello` handshake publish `supported_standard_settings` to unlock stock controls per capability (`max_context_window`, `mtp_*`, `dflash_*`, `turboquant_kv_enabled` + `affine4 -> affine4_g128`). Other providers such as `Splash` keep exact upstream lock behavior. Core-specific knobs (`rolling_prefix_cache`, `prefix_cache_gb`, per-model `max_concurrency` overrides, `sampling_contract`) live in the shared zero-edit [`omlx-extend/config/ninfer-metal.toml`](../omlx-extend/config/ninfer-metal.toml). See **[`oMLX-extend` Visual Guide](omlx-extend-guide.md)** for screenshots of every screen.
+1. **Pure Decode (`M = 1..2`, bandwidth-bound `992 GB/s`)**: Coalesced `uint4` `SIMD QMV` (`pretiled_qmv_*_t1/m2`) reading `pi64` / lane-v2 planes directly with fused RMSNorm and two-stage GPU Argmax.
+2. **Speculative Verify & Small Batch (`M = 4..16`)**: `BM=8` `W4A16` NAX (`SK=8`) feeding `Native MTP` and `DFlash2` (with 8-SIMDgroup draft attention and `retain_frontier` ring KV reuse) under strict **`0-ULP` parity** with `T=1` decode.
+3. **Prefill & Large Batch (`M >= 32`, compute-bound)**:
+   - **Zero-LUT / Zero-DRAM `INT8×INT8` `W4A8` NAX** (`150–167 TF` live sublayers on M5 Ultra, `0 B` spills): Zero-mean `mivfp4` eliminates activation sum `ra` buffers completely (`8.50 KiB` SRAM); `128t BM=64 SWI8` Mode B fuses Gate+Up+SwiGLU+FWHT-64+A8 without writing intermediate activations to DRAM.
+   - **Attention & Context Stack**: `2-SG NAX Split-KV` (`0-ULP` `affine4_g128`, `0.5625 B/val`), `Sage2` (`INT8` QK + `FP16` PV), `MInference` dynamic block sparsity (`3.26×` 256K speedup, `100%` NIAH), `CacheBlend` selective RAG recomputation, and `gdn_chunk_nax` WY-form linear attention.
+   - **Dual-ANE 2.0 Co-Execution (`ane_dual_offload.mm`)**: Zero-reconversion extraction (including `0-ULP` direct symmetric `G=64 INT8` from non-FWHT `mivfp4`), `skip_ra` zero-mean unpack, 80-core wave-snapped splitting (`17,408 -> 15,360 GPU + 2,048 Dual-ANE`), cross-stage async `gdn_z` overlap on Dense, fused `MoeSharedExpertFfn` offload on MoE, and self-calibrating canary bypass (`ane_cal_v3_p31`) so ANE never regresses GPU-only throughput.
+   - **Memory, Prefix Reuse & LoRA**: `< 2 GiB` safe Compute ICB with double-buffered `ar_pipe_[2]`, `QwenUmaContinuation` single-CB GDN state snapshots (`0.22–1.62 ms`), `<think>`-aware pre-decode rolling UMA anchors (`+0.02 MB` over 10 turns), dual-mode PEFT/`mlx-lm` LoRA (`merge` + `bypass` hot-swap), and strict per-SKU calibration profiles (`64-GPU` / `80-GPU`).
 
 ---
 
-## 4. Metal 4 Engine Design (`miv/`)
+## 3. Standalone Server (`serve/`) & Desktop App (`miv-app/`)
 
-- **Single pre-tiled weight copy**: Offline `.miv` conversion (`mx_nax_tiled_bk128_v1` / `oq_nax_tiled_g64_v1`) serves wide `64×64` Prefill NAX, `T=1` QMV decode, and `BM=8/16/32` speculative verify from one resident allocation (`1.0×` artifact footprint vs `~1.92×` for online re-tiling).
-- **Safe Compute ICB recording**: All indirect buffer segments stay strictly below `2 GiB` (`< 1 GiB` for auxiliary compact caches) to prevent 32-bit hardware offset wraparound. Double-buffered `ar_pipe_[2]` command allocators overlap host encoding with GPU execution.
-- **Paged CoW KV & UMA continuation**: `KvPagePool` manages `64`-token reference-counted pages (`bf16` and `0-ULP` `affine4_g128` at `0.5625 B/val`). `QwenUmaContinuation` snapshots and restores 48-layer GDN state (`146.81 MiB`) in a single GPU command buffer (`0.22–1.62 ms`, zero CPU `memcpy`), and `rolling_prefix_cache` supersedes unpinned ancestors in place (`1×` slab reuse).
-- **Strict SKU calibration isolation**: `silicon_tuning.h` loads per-SKU profiles (`apple-m5-ultra-64gpu.json`, `apple-m5-ultra-80gpu.json`) keyed by exact `profile_id` and falls back to parameterized priors on unmeasured chips — never applying one SKU's measured constants to another.
+- **`serve/ninfer-metal-serve`**: Single C++20 Mach-O binary (`cpp-httplib`, `tomlplusplus`, `utf8proc` BPE tokenizer, `llama-jinja` templates, streaming `<think>` & Qwen XML/JSON `<tool_call>` parser, embedded web console at `/`). `ProviderRegistry` + `MultiModelHost` run in-process `miv` alongside external Path B SPI v2 daemons on one HTTP port (`8080` default) under a unified UMA cap and `gpu_contended` scheduling.
+- **`miv-app/` (`MIV.app`)**: Standalone SwiftUI macOS app packaging `ninfer-metal-serve`, compiled `.metallib` shaders, relocatable Python model tools (HF/ModelScope downloads, oQ + `MIVFP4`/`MIVFP4e` quantization studio, 16-suite sandboxed benchmarks), and server telemetry in one self-contained `.app` bundle.
 
 ---
 
-## 5. Monorepo Dual-Track CI & Atomic Hot-Update
+## 4. `oMLX-extend` Provider SPI v2 & UMA Coexistence (`omlx-extend/` + `omlx/`)
 
-Both tracks live in one repository with independent release tags and workflows:
+- **O(1) Auto-Routing**: `detect_adapted(model_dir)` checks `.miv` / `.omlxm5` artifacts (or auto-repackable checkpoints) in `< 1 ms` without spawning subprocesses. Unadapted models stay 100% on Stock MLX; adapted models can opt back to Stock MLX anytime via `external_engine: "stock"`.
+- **UMA Coordination (Protocol v2)**: `ProcessMemoryEnforcer` enforces hard `memory_budget_bytes` caps (including resident `lora_buffer_bytes`), triggers `<= 100 ms` `trim_cache` eviction of unpinned prefix slabs before model eviction, and sends `set_scheduler_hint(gpu_contended=true/false)` to bound prefill chunks when MLX and sidecar models run simultaneously. Each sidecar runs in an isolated process group over an instance-private `AF_UNIX` socket.
+- **Atomic Hot-Update**: Releases unpack side-by-side under `~/Library/Application Support/oMLX/Providers/io.ninfer.metal/versions/<tag>/` and activate via POSIX atomic rename of the `current` symlink without touching oMLX's Python environment.
 
-| Track | Path | Tag Pattern | Workflow |
+---
+
+## 5. Monorepo Release Tracks
+
+| Track | Directories | Tag Pattern | Workflow |
 |---|---|---|---|
-| **Inference Core** | `miv/` | `miv-v0.01` (`<codename>-vX.YZ`) | [`.github/workflows/release-ninfer-metal.yml`](../.github/workflows/release-ninfer-metal.yml) |
-| **Host Extension** | `omlx/` + `omlx-extend/` | `omlx-extend-vX.Y.Z` / `omlx-extend-vX.Y.Z-mixN` | [`.github/workflows/sync-omlx-extend.yml`](../.github/workflows/sync-omlx-extend.yml) |
-
-Core tarballs install side-by-side under `~/Library/Application Support/oMLX/Providers/io.ninfer.metal/versions/<tag>/` and activate by atomically flipping the `current` symlink — allowing upgrades and single-command rollbacks without modifying oMLX's Python environment.
+| **Core + Server + Tooling** | `miv/`, `serve/`, `packer/`, `encoder/` | `miv-v0.05` (`<codename>-vX.YZ`) | [`.github/workflows/release-ninfer-metal.yml`](../.github/workflows/release-ninfer-metal.yml) |
+| **oMLX-extend Host** | `omlx-extend/` + `omlx/` | `omlx-extend-vX.Y.Z` / `-mixN` | [`.github/workflows/sync-omlx-extend.yml`](../.github/workflows/sync-omlx-extend.yml) |
+| **Standalone Desktop App** | `miv-app/` | `./miv-app/build-app.sh` | Standalone macOS `.app` bundle |
 
 ---
 
 ## Deep-Dive References
 
-- [Porting Architecture v2](backend/ninfer-m5-porting-architecture-v2.md)
-- [`.miv` Artifact Format v1](backend/artifact-format-v1.md) & [Dispatch Contract v1](backend/dispatch-contract-v1.md)
-- [Hardware & Software Boundaries v1](foundations/hardware-software-boundaries-v1.md)
-- [Core Certification Standard](standards/core-certification-standard.md)
+- [`v0.05` `mivfp4` / `mivfp4e` & Dual-ANE 2.0 Specification](roadmap/v0.05-mivfp4-native-plan.md)
+- [Porting Architecture v2](backend/ninfer-m5-porting-architecture-v2.md) · [`.miv` Artifact Format v1](backend/artifact-format-v1.md) · [Dispatch Contract v1](backend/dispatch-contract-v1.md)
+- [Hardware & Software Boundaries v1](foundations/hardware-software-boundaries-v1.md) · [Core Certification Standard](standards/core-certification-standard.md)

@@ -112,6 +112,40 @@ inline void omlx_m5_fwht64_sub4_pi64(thread float4 (&v)[4], uint lane) {
   }
 }
 
+// Branchless, unscaled variant of Case C1 for QMV inner loops:
+// omits the 16x per-K-step `* 0.125f` multiplies so the caller folds `* 0.125f`
+// once in the epilogue (`simd_sum(acc) * 0.125f`, bit-exact power-of-2 scaling).
+__attribute__((always_inline)) inline void omlx_m5_fwht64_sub4_pi64_noscale(
+    thread float4 &v0, thread float4 &v1, thread float4 &v2, thread float4 &v3,
+    uint lane) {
+  v0 = float4(v0.x + v0.y, v0.x - v0.y, v0.z + v0.w, v0.z - v0.w);
+  v0 = float4(v0.xy + v0.zw, v0.xy - v0.zw);
+  v1 = float4(v1.x + v1.y, v1.x - v1.y, v1.z + v1.w, v1.z - v1.w);
+  v1 = float4(v1.xy + v1.zw, v1.xy - v1.zw);
+  v2 = float4(v2.x + v2.y, v2.x - v2.y, v2.z + v2.w, v2.z - v2.w);
+  v2 = float4(v2.xy + v2.zw, v2.xy - v2.zw);
+  v3 = float4(v3.x + v3.y, v3.x - v3.y, v3.z + v3.w, v3.z - v3.w);
+  v3 = float4(v3.xy + v3.zw, v3.xy - v3.zw);
+  const float4 a0 = v0 + v1;
+  const float4 a1 = v0 - v1;
+  const float4 a2 = v2 + v3;
+  const float4 a3 = v2 - v3;
+  v0 = a0 + a2;
+  v1 = a1 + a3;
+  v2 = a0 - a2;
+  v3 = a1 - a3;
+  const float s1 = ((lane & 1u) == 0u) ? 1.0f : -1.0f;
+  const float s2 = ((lane & 2u) == 0u) ? 1.0f : -1.0f;
+  v0 = fma(s1, v0, simd_shuffle_xor(v0, ushort(1u)));
+  v1 = fma(s1, v1, simd_shuffle_xor(v1, ushort(1u)));
+  v2 = fma(s1, v2, simd_shuffle_xor(v2, ushort(1u)));
+  v3 = fma(s1, v3, simd_shuffle_xor(v3, ushort(1u)));
+  v0 = fma(s2, v0, simd_shuffle_xor(v0, ushort(2u)));
+  v1 = fma(s2, v1, simd_shuffle_xor(v1, ushort(2u)));
+  v2 = fma(s2, v2, simd_shuffle_xor(v2, ushort(2u)));
+  v3 = fma(s2, v3, simd_shuffle_xor(v3, ushort(2u)));
+}
+
 // Case C2: 4-lane aligned subgroup FWHT-64 in linear order (for v1 pretiled fallback).
 // Lane k_l = lane & 3 holds v[j] = x[g*64 + k_l*16 + j*4 + 0..3] for j = 0..3.
 inline void omlx_m5_fwht64_sub4_linear(thread float4 (&v)[4], uint lane) {
@@ -168,5 +202,34 @@ inline void omlx_m5_quantize_pair_g64_f32(
   if (lane == 0u) {
     *sa_dst = sa;
     *ra_dst = float(r_sum);
+  }
+}
+
+template <bool WriteRa>
+inline void omlx_m5_quantize_pair_g64_f32_opt_ra(
+    float v0,
+    float v1,
+    uint lane,
+    device int8_t *qa_dst,
+    device float *sa_dst,
+    device float *ra_dst) {
+  const float amax = simd_max(max(fabs(v0), fabs(v1)));
+  const float sa = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+  const int q0 = clamp(int(rint(v0 * inv)), -127, 127);
+  const int q1 = clamp(int(rint(v1 * inv)), -127, 127);
+  qa_dst[lane * 2u + 0u] = int8_t(q0);
+  qa_dst[lane * 2u + 1u] = int8_t(q1);
+  if (WriteRa) {
+    const int r_sum = simd_sum(q0 + q1);
+    if (lane == 0u) {
+      *sa_dst = sa;
+      *ra_dst = float(r_sum);
+    }
+  } else {
+    (void)ra_dst;
+    if (lane == 0u) {
+      *sa_dst = sa;
+    }
   }
 }

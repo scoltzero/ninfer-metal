@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="430" viewBox="0 0 920 430" role="img" aria-label="1K to 256K cold prefill throughput and 256K TTFT on Apple M5 Ultra">
+  <rect x="0.5" y="0.5" width="919" height="429" rx="10" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="1"/>
+  <text x="28" y="34" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="600" fill="#18181b">1K → 256K Cold Prefill Throughput &amp; 256K TTFT Acceleration</text>
+  <text x="28" y="53" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="400" fill="#52525b">Apple M5 Ultra (80-GPU · 256 GiB) · Qwen3.8-27B (.miv v2, affine4_g128 KV) · 240/240 Multi-Needle NIAH PASS</text>
+  <rect x="747" y="19" width="145" height="24" rx="5" fill="#f5f5f3" stroke="#e4e4e1" stroke-width="1"/>
+  <text x="819.5" y="35" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="500" fill="#52525b">W4A8 + Sage2 + MInf</text>
+  <line x1="28" y1="67" x2="892" y2="67" stroke="#e4e4e1" stroke-width="1"/>
+  <rect x="24" y="79" width="500" height="310" rx="8" fill="#f5f5f3" stroke="#e4e4e1" stroke-width="1"/>
+  <text x="40" y="101" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600" fill="#18181b">Cold Prefill Throughput Across Context (tok/s)</text>
+  <line x1="40" y1="118" x2="55" y2="118" stroke="#264742" stroke-width="2.2"/>
+  <text x="60" y="121.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="500" fill="#52525b">MIVFP4e M3b (NEW)</text>
+  <line x1="190" y1="118" x2="205" y2="118" stroke="#4b6268" stroke-width="2.2"/>
+  <text x="210" y="121.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="500" fill="#52525b">oQ4e M3b</text>
+  <line x1="292" y1="118" x2="307" y2="118" stroke="#7c6d5d" stroke-width="2.2"/>
+  <text x="312" y="121.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="500" fill="#52525b">NVFP4→MIV M3b</text>
+  <line x1="40" y1="134" x2="55" y2="134" stroke="#71717a" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <text x="60" y="137.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="500" fill="#52525b">MXFP4 M3b</text>
+  <line x1="190" y1="134" x2="205" y2="134" stroke="#a1a1aa" stroke-width="2.2" stroke-dasharray="3,3"/>
+  <text x="210" y="137.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="500" fill="#52525b">v0.03 BF16+Exact (M0)</text>
+  <line x1="72.0" y1="340.0" x2="504.0" y2="340.0" stroke="#a1a1aa" stroke-width="1"/>
+  <text x="65.0" y="343.5" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#71717a">0</text>
+  <line x1="72.0" y1="294.0" x2="504.0" y2="294.0" stroke="#e8e8e5" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="65.0" y="297.5" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#71717a">800</text>
+  <line x1="72.0" y1="248.0" x2="504.0" y2="248.0" stroke="#e8e8e5" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="65.0" y="251.5" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#71717a">1600</text>
+  <line x1="72.0" y1="202.0" x2="504.0" y2="202.0" stroke="#e8e8e5" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="65.0" y="205.5" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#71717a">2400</text>
+  <line x1="72.0" y1="156.0" x2="504.0" y2="156.0" stroke="#e8e8e5" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="65.0" y="159.5" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#71717a">3200</text>
+  <line x1="86.0" y1="156.0" x2="86.0" y2="340.0" stroke="#e8e8e5" stroke-width="0.7"/>
+  <text x="86.0" y="356.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" font-weight="600" fill="#52525b">1K</text>
+  <line x1="143.7" y1="156.0" x2="143.7" y2="340.0" stroke="#e8e8e5" stroke-width="0.7"/>
+  <text x="143.7" y="356.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" font-weight="600" fill="#52525b">4K</text>
+  <line x1="201.4" y1="156.0" x2="201.4" y2="340.0" stroke="#e8e8e5" stroke-width="0.7"/>
+  <text x="201.4" y="356.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" font-weight="600" fill="#52525b">8K</text>
+  <line x1="259.1" y1="156.0" x2="259.1" y2="340.0" stroke="#e8e8e5" stroke-width="0.7"/>
+  <text x="259.1" y="356.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" font-weight="600" fill="#52525b">16K</text>
+  <line x1="316.9" y1="156.0" x2="316.9" y2="340.0" stroke="#e8e8e5" stroke-width="0.7"/>
+  <text x="316.9" y="356.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" font-weight="600" fill="#52525b">32K</text>
+  <line x1="374.6" y1="156.0" x2="374.6" y2="340.0" stroke="#e8e8e5" stroke-width="0.7"/>
+  <text x="374.6" y="356.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" font-weight="600" fill="#52525b">64K</text>
+  <line x1="432.3" y1="156.0" x2="432.3" y2="340.0" stroke="#e8e8e5" stroke-width="0.7"/>
+  <text x="432.3" y="356.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" font-weight="600" fill="#52525b">128K</text>
+  <line x1="490.0" y1="156.0" x2="490.0" y2="340.0" stroke="#e8e8e5" stroke-width="0.7"/>
+  <text x="490.0" y="356.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" font-weight="600" fill="#52525b">256K</text>
+  <path d="M 86.0 239.6 L 143.7 227.0 L 201.4 222.3 L 259.1 227.0 L 316.9 235.1 L 374.6 252.3 L 432.3 274.2 L 490.0 296.6" fill="none" stroke="#a1a1aa" stroke-width="1.7" stroke-dasharray="3,3"/>
+  <circle cx="86.0" cy="239.6" r="2.3" fill="#fcfcfb" stroke="#a1a1aa" stroke-width="1.4"/>
+  <circle cx="143.7" cy="227.0" r="2.3" fill="#fcfcfb" stroke="#a1a1aa" stroke-width="1.4"/>
+  <circle cx="201.4" cy="222.3" r="2.3" fill="#fcfcfb" stroke="#a1a1aa" stroke-width="1.4"/>
+  <circle cx="259.1" cy="227.0" r="2.3" fill="#fcfcfb" stroke="#a1a1aa" stroke-width="1.4"/>
+  <circle cx="316.9" cy="235.1" r="2.3" fill="#fcfcfb" stroke="#a1a1aa" stroke-width="1.4"/>
+  <circle cx="374.6" cy="252.3" r="2.3" fill="#fcfcfb" stroke="#a1a1aa" stroke-width="1.4"/>
+  <circle cx="432.3" cy="274.2" r="2.3" fill="#fcfcfb" stroke="#a1a1aa" stroke-width="1.4"/>
+  <circle cx="490.0" cy="296.6" r="2.3" fill="#fcfcfb" stroke="#a1a1aa" stroke-width="1.4"/>
+  <path d="M 86.0 245.2 L 143.7 202.1 L 201.4 192.3 L 259.1 187.4 L 316.9 183.9 L 374.6 188.7 L 432.3 194.2 L 490.0 203.7" fill="none" stroke="#71717a" stroke-width="1.8" stroke-dasharray="5,3"/>
+  <circle cx="86.0" cy="245.2" r="2.3" fill="#fcfcfb" stroke="#71717a" stroke-width="1.4"/>
+  <circle cx="143.7" cy="202.1" r="2.3" fill="#fcfcfb" stroke="#71717a" stroke-width="1.4"/>
+  <circle cx="201.4" cy="192.3" r="2.3" fill="#fcfcfb" stroke="#71717a" stroke-width="1.4"/>
+  <circle cx="259.1" cy="187.4" r="2.3" fill="#fcfcfb" stroke="#71717a" stroke-width="1.4"/>
+  <circle cx="316.9" cy="183.9" r="2.3" fill="#fcfcfb" stroke="#71717a" stroke-width="1.4"/>
+  <circle cx="374.6" cy="188.7" r="2.3" fill="#fcfcfb" stroke="#71717a" stroke-width="1.4"/>
+  <circle cx="432.3" cy="194.2" r="2.3" fill="#fcfcfb" stroke="#71717a" stroke-width="1.4"/>
+  <circle cx="490.0" cy="203.7" r="2.3" fill="#fcfcfb" stroke="#71717a" stroke-width="1.4"/>
+  <path d="M 86.0 203.2 L 143.7 188.4 L 201.4 189.5 L 259.1 187.2 L 316.9 188.4 L 374.6 192.0 L 432.3 197.6 L 490.0 207.0" fill="none" stroke="#7c6d5d" stroke-width="2.0"/>
+  <circle cx="86.0" cy="203.2" r="2.3" fill="#7c6d5d" stroke="#7c6d5d" stroke-width="1.4"/>
+  <circle cx="143.7" cy="188.4" r="2.3" fill="#7c6d5d" stroke="#7c6d5d" stroke-width="1.4"/>
+  <circle cx="201.4" cy="189.5" r="2.3" fill="#7c6d5d" stroke="#7c6d5d" stroke-width="1.4"/>
+  <circle cx="259.1" cy="187.2" r="2.3" fill="#7c6d5d" stroke="#7c6d5d" stroke-width="1.4"/>
+  <circle cx="316.9" cy="188.4" r="2.3" fill="#7c6d5d" stroke="#7c6d5d" stroke-width="1.4"/>
+  <circle cx="374.6" cy="192.0" r="2.3" fill="#7c6d5d" stroke="#7c6d5d" stroke-width="1.4"/>
+  <circle cx="432.3" cy="197.6" r="2.3" fill="#7c6d5d" stroke="#7c6d5d" stroke-width="1.4"/>
+  <circle cx="490.0" cy="207.0" r="3.5" fill="#7c6d5d" stroke="#7c6d5d" stroke-width="1.4"/>
+  <path d="M 86.0 222.8 L 143.7 192.6 L 201.4 187.9 L 259.1 182.4 L 316.9 177.2 L 374.6 182.4 L 432.3 188.0 L 490.0 198.7" fill="none" stroke="#4b6268" stroke-width="2.0"/>
+  <circle cx="86.0" cy="222.8" r="2.3" fill="#4b6268" stroke="#4b6268" stroke-width="1.4"/>
+  <circle cx="143.7" cy="192.6" r="2.3" fill="#4b6268" stroke="#4b6268" stroke-width="1.4"/>
+  <circle cx="201.4" cy="187.9" r="2.3" fill="#4b6268" stroke="#4b6268" stroke-width="1.4"/>
+  <circle cx="259.1" cy="182.4" r="2.3" fill="#4b6268" stroke="#4b6268" stroke-width="1.4"/>
+  <circle cx="316.9" cy="177.2" r="2.3" fill="#4b6268" stroke="#4b6268" stroke-width="1.4"/>
+  <circle cx="374.6" cy="182.4" r="2.3" fill="#4b6268" stroke="#4b6268" stroke-width="1.4"/>
+  <circle cx="432.3" cy="188.0" r="2.3" fill="#4b6268" stroke="#4b6268" stroke-width="1.4"/>
+  <circle cx="490.0" cy="198.7" r="2.3" fill="#4b6268" stroke="#4b6268" stroke-width="1.4"/>
+  <path d="M 86.0 190.8 L 143.7 176.0 L 201.4 175.7 L 259.1 174.3 L 316.9 175.8 L 374.6 180.0 L 432.3 186.6 L 490.0 199.3" fill="none" stroke="#264742" stroke-width="2.6"/>
+  <circle cx="86.0" cy="190.8" r="3.5" fill="#264742" stroke="#264742" stroke-width="1.4"/>
+  <circle cx="143.7" cy="176.0" r="2.3" fill="#264742" stroke="#264742" stroke-width="1.4"/>
+  <circle cx="201.4" cy="175.7" r="2.3" fill="#264742" stroke="#264742" stroke-width="1.4"/>
+  <circle cx="259.1" cy="174.3" r="3.5" fill="#264742" stroke="#264742" stroke-width="1.4"/>
+  <circle cx="316.9" cy="175.8" r="2.3" fill="#264742" stroke="#264742" stroke-width="1.4"/>
+  <circle cx="374.6" cy="180.0" r="2.3" fill="#264742" stroke="#264742" stroke-width="1.4"/>
+  <circle cx="432.3" cy="186.6" r="2.3" fill="#264742" stroke="#264742" stroke-width="1.4"/>
+  <circle cx="490.0" cy="199.3" r="3.5" fill="#264742" stroke="#264742" stroke-width="1.4"/>
+  <text x="82.0" y="178.8" text-anchor="start" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600" fill="#264742">2,595</text>
+  <text x="259.1" y="165.3" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="600" fill="#264742">2,882 peak</text>
+  <text x="487.0" y="190.3" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#264742">2,447</text>
+  <text x="487.0" y="222.0" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.3" font-weight="600" fill="#7c6d5d">2,313</text>
+  <text x="487.0" y="310.6" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.3" font-weight="600" fill="#71717a">754</text>
+  <text x="40" y="378" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.3" fill="#71717a">W4A8 NAX kernels: mivfp4 174.9 TF Lin / 167.6 TF SwiGLU (+5.9/+6.1 TF vs oQ4; 0 B spills)</text>
+  <rect x="536" y="79" width="360" height="310" rx="8" fill="#f5f5f3" stroke="#e4e4e1" stroke-width="1"/>
+  <text x="552" y="101" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600" fill="#18181b">256K Cold TTFT (seconds · lower is better)</text>
+  <text x="552" y="118" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" fill="#71717a">All 4 Qwen3.8-27B formats · M3b = W4A8 + Sage2 + MInf</text>
+  <text x="646.0" y="144.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="500" fill="#52525b">v0.03 BF16 (M0)</text>
+  <rect x="654.0" y="132.0" width="132.0" height="17" rx="3" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.6"/>
+  <path d="M 654.0 132.0 L 776.6 132.0 Q 779.6 132.0 779.6 135.0 L 779.6 146.0 Q 779.6 149.0 776.6 149.0 L 654.0 149.0 Z" fill="#d4d4d8" stroke="#a1a1aa" stroke-width="0.5"/>
+  <text x="785.6" y="144.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#52525b">347.2s</text>
+  <text x="646.0" y="173.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="500" fill="#52525b">oQ4e W4A8+Exact</text>
+  <rect x="654.0" y="161.0" width="132.0" height="17" rx="3" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.6"/>
+  <path d="M 654.0 161.0 L 761.7 161.0 Q 764.7 161.0 764.7 164.0 L 764.7 175.0 Q 764.7 178.0 761.7 178.0 L 654.0 178.0 Z" fill="#71717a" stroke="#71717a" stroke-width="0.5"/>
+  <text x="770.7" y="173.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#52525b">306.0s</text>
+  <text x="646.0" y="202.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="500" fill="#52525b">oQ4e W4A8+Sage2</text>
+  <rect x="654.0" y="190.0" width="132.0" height="17" rx="3" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.6"/>
+  <path d="M 654.0 190.0 L 745.0 190.0 Q 748.0 190.0 748.0 193.0 L 748.0 204.0 Q 748.0 207.0 745.0 207.0 L 654.0 207.0 Z" fill="#71717a" stroke="#71717a" stroke-width="0.5"/>
+  <text x="754.0" y="202.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#52525b">260.0s</text>
+  <line x1="552" y1="213" x2="880" y2="213" stroke="#e4e4e1" stroke-width="1"/>
+  <text x="646.0" y="231.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="600" fill="#7c6d5d">NVFP4→MIV (M3b)</text>
+  <rect x="654.0" y="219.0" width="132.0" height="17" rx="3" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.6"/>
+  <path d="M 654.0 219.0 L 692.0 219.0 Q 695.0 219.0 695.0 222.0 L 695.0 233.0 Q 695.0 236.0 692.0 236.0 L 654.0 236.0 Z" fill="#7c6d5d" stroke="#7c6d5d" stroke-width="0.5"/>
+  <text x="701.0" y="231.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#7c6d5d">113.3s</text>
+  <rect x="838.0" y="219.0" width="44" height="17" rx="4" fill="#f4f1ed" stroke="#cfc5b9" stroke-width="0.8"/>
+  <text x="860.0" y="230.7" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.1" font-weight="600" fill="#7c6d5d">3.06×</text>
+  <text x="646.0" y="260.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="500" fill="#52525b">MXFP4 (M3b)</text>
+  <rect x="654.0" y="248.0" width="132.0" height="17" rx="3" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.6"/>
+  <path d="M 654.0 248.0 L 691.0 248.0 Q 694.0 248.0 694.0 251.0 L 694.0 262.0 Q 694.0 265.0 691.0 265.0 L 654.0 265.0 Z" fill="#4b6268" stroke="#4b6268" stroke-width="0.5"/>
+  <text x="700.0" y="260.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#52525b">110.5s</text>
+  <rect x="838.0" y="248.0" width="44" height="17" rx="4" fill="#f5f5f3" stroke="#e4e4e1" stroke-width="0.8"/>
+  <text x="860.0" y="259.7" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.1" font-weight="600" fill="#52525b">3.14×</text>
+  <text x="646.0" y="289.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="600" fill="#264742">MIVFP4e (M3b)</text>
+  <rect x="654.0" y="277.0" width="132.0" height="17" rx="3" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.6"/>
+  <path d="M 654.0 277.0 L 689.7 277.0 Q 692.7 277.0 692.7 280.0 L 692.7 291.0 Q 692.7 294.0 689.7 294.0 L 654.0 294.0 Z" fill="#264742" stroke="#264742" stroke-width="0.5"/>
+  <text x="698.7" y="289.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#264742">107.1s</text>
+  <rect x="838.0" y="277.0" width="44" height="17" rx="4" fill="#edf3f1" stroke="#b7cbc7" stroke-width="0.8"/>
+  <text x="860.0" y="288.7" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.1" font-weight="600" fill="#264742">3.24×</text>
+  <text x="646.0" y="318.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="500" fill="#52525b">oQ4e (M3b)</text>
+  <rect x="654.0" y="306.0" width="132.0" height="17" rx="3" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.6"/>
+  <path d="M 654.0 306.0 L 689.6 306.0 Q 692.6 306.0 692.6 309.0 L 692.6 320.0 Q 692.6 323.0 689.6 323.0 L 654.0 323.0 Z" fill="#4b6268" stroke="#4b6268" stroke-width="0.5"/>
+  <text x="698.6" y="318.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="600" fill="#52525b">106.7s</text>
+  <rect x="838.0" y="306.0" width="44" height="17" rx="4" fill="#f5f5f3" stroke="#e4e4e1" stroke-width="0.8"/>
+  <text x="860.0" y="317.7" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.1" font-weight="600" fill="#52525b">3.26×</text>
+  <rect x="550" y="344" width="332" height="32" rx="5" fill="#edf3f1" stroke="#b7cbc7" stroke-width="0.8"/>
+  <text x="716.0" y="357.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.2" font-weight="600" fill="#264742">MIVFP4e leads 1K–128K (2,882 peak) &amp; cuts 256K UMA to 20.2 GiB</text>
+  <text x="716.0" y="370.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" fill="#52525b">256K UMA (GiB): 19.3 MXFP4 · 20.2 MIVFP4e · 23.3 oQ4e · 23.8 NVFP4→MIV</text>
+  <text x="28" y="416" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="400" fill="#71717a">Cold prefill (cached_tokens=0, affine4_g128 KV, 10%/50%/90% multi-needle NIAH: 192/192 oQ4e/MXFP4 + 48/48 MIVFP4e/NVFP4→MIV = 240/240 PASS).</text>
+</svg>

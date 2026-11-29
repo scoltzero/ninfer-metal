@@ -63,5 +63,7 @@ omlx/**/*.log
 /docs/backend/b0-completion-report.md
 
 # MIV SwiftPM development artifacts.
+/miv-app/.build/
+/miv-app/.swiftpm/
 /apps/miv-mac/.build/
 /apps/miv-mac/.swiftpm/

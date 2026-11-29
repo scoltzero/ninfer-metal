@@ -210,7 +210,9 @@ public:
              const MaterializedModel *target_weights = nullptr,
              const MetalBuffer *shared_prefill_trunk = nullptr,
              const MtpForward *shared_kv_primary = nullptr,
-             std::uint32_t shared_kv_pages = 0);
+             std::uint32_t shared_kv_pages = 0,
+             std::optional<std::filesystem::path> target_rotation_basis_path =
+                 std::nullopt);
   ~MtpForward();
   MtpForward(MtpForward &&) noexcept;
   MtpForward &operator=(MtpForward &&) noexcept;

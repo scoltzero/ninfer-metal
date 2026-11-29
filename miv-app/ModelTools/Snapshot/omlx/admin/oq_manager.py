@@ -183,12 +183,26 @@ class OQManager:
         self._on_complete = on_complete
         self._cancelled: set[str] = set()
         self._quant_sem = asyncio.Semaphore(1)
+        self._mivfp4 = None
+
+    def _mivfp4_mgr(self):
+        if self._mivfp4 is None:
+            from .mivfp4_manager import MIVFP4Manager
+
+            self._mivfp4 = MIVFP4Manager(
+                [str(p) for p in self._model_dirs],
+                shared_sem=self._quant_sem,
+                on_complete=self._on_complete,
+            )
+        return self._mivfp4
 
     def update_model_dirs(self, model_dirs: list[str]) -> None:
         """Update model directory paths."""
         self._model_dirs = [Path(d) for d in model_dirs]
         if self._model_dirs:
             self._output_dir = self._model_dirs[0]
+        if self._mivfp4 is not None:
+            self._mivfp4.update_model_dirs(model_dirs)
 
     async def list_quantizable_models(self) -> tuple[list[dict], list[dict]]:
         """Scan all model dirs. Returns (source_models, all_models)."""
@@ -291,8 +305,20 @@ class OQManager:
                                 or (tc.get("dim") if is_v41 else 0)
                                 or 0,
                             }
+                            from .mivfp4_manager import (
+                                classify_source_for_ui,
+                                find_companion_dflash2_dir,
+                            )
+
+                            info.update(classify_source_for_ui(path))
+                            info["dflash2_companion_path"] = find_companion_dflash2_dir(
+                                path, self._model_dirs, config
+                            )
+                            # Keep is_quantized truthful for FP8 / MXFP4 / NVFP4 checkpoints using quantization_config
+                            if info.get("mivfp4_source_kind") in ("fp8", "mxfp4", "nvfp4"):
+                                info["is_quantized"] = True
                             all_models.append(info)
-                            if validate_quantizable(config):
+                            if validate_quantizable(config) and info.get("mivfp4_source_kind") == "full_precision":
                                 info_full = dict(info)
                                 info_full["num_layers"] = config.get(
                                     "num_hidden_layers", 0
@@ -524,6 +550,8 @@ class OQManager:
 
     async def cancel_quantization(self, task_id: str) -> bool:
         """Cancel an active quantization task."""
+        if task_id.startswith("mivfp4-") and self._mivfp4 is not None:
+            return await self._mivfp4.cancel_job(task_id)
         task = self._tasks.get(task_id)
         if task is None:
             return False
@@ -591,6 +619,8 @@ class OQManager:
 
     def remove_task(self, task_id: str) -> bool:
         """Remove a completed/failed/cancelled task from the list."""
+        if task_id.startswith("mivfp4-") and self._mivfp4 is not None:
+            return self._mivfp4.remove_task(task_id)
         task = self._tasks.get(task_id)
         if task is None:
             return False
@@ -602,17 +632,62 @@ class OQManager:
 
     def get_tasks(self) -> list[dict]:
         """Return all tasks as serializable dicts."""
-        return [t.to_dict() for t in self._tasks.values()]
+        items = [t.to_dict() for t in self._tasks.values()]
+        if self._mivfp4 is not None:
+            items.extend(self._mivfp4.get_tasks())
+        items.sort(key=lambda d: float(d.get("created_at") or 0.0), reverse=True)
+        return items
+
+    def estimate_mivfp4(
+        self,
+        model_path: str,
+        tier: str = "mivfp4e",
+        closed_loop: bool = True,
+        preserve_mtp: bool = False,
+        sensitivity_model_path: str = "",
+    ) -> dict:
+        return self._mivfp4_mgr().estimate(
+            model_path=model_path,
+            tier=tier,
+            closed_loop=closed_loop,
+            preserve_mtp=preserve_mtp,
+            sensitivity_model_path=sensitivity_model_path,
+        )
+
+    async def start_mivfp4_quantization(
+        self,
+        model_path: str,
+        tier: str = "mivfp4e",
+        closed_loop: bool = True,
+        preserve_mtp: bool = False,
+        sensitivity_model_path: str = "",
+        dflash2_model_path: str = "",
+    ) -> QuantTask:
+        return await self._mivfp4_mgr().start_job(
+            model_path=model_path,
+            tier=tier,
+            closed_loop=closed_loop,
+            preserve_mtp=preserve_mtp,
+            sensitivity_model_path=sensitivity_model_path,
+            dflash2_model_path=dflash2_model_path,
+        )
 
     @property
     def is_quantizing(self) -> bool:
         """Check if any quantization task is actively running."""
-        return any(t.status in _ACTIVE_STATUSES for t in self._tasks.values())
+        oq_busy = any(t.status in _ACTIVE_STATUSES for t in self._tasks.values())
+        miv_busy = bool(
+            self._mivfp4 is not None
+            and any(t.get("status") in {s.value for s in _ACTIVE_STATUSES} for t in self._mivfp4.get_tasks())
+        )
+        return oq_busy or miv_busy
 
     async def shutdown(self) -> None:
         """Cancel all active tasks."""
         for task_id in list(self._active_tasks):
             await self.cancel_quantization(task_id)
+        if self._mivfp4 is not None:
+            await self._mivfp4.shutdown()
 
     async def _run_quantization(self, task_id: str) -> None:
         """Execute the quantization pipeline in background."""

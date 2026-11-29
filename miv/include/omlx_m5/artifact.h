@@ -30,6 +30,17 @@ inline constexpr std::uint32_t kArtifactFlagNaxLaneV2 = 0x00000002U;
 inline constexpr std::uint32_t kArtifactValidFlagsMask =
     kArtifactFlagFwht64 | kArtifactFlagNaxLaneV2;
 
+[[nodiscard]] constexpr bool is_mivfp4_format(std::string_view format) noexcept {
+  return format == "mivfp4_e2m1_g64_s16_v1" ||
+         format == "mivfp4_gauss_g64_s16_v1";
+}
+
+[[nodiscard]] constexpr bool
+is_mivfp4_nax_v2_layout(std::string_view layout) noexcept {
+  return layout == "mivfp4_nax_lane_g64_v2" ||
+         layout == "mivfp4_expert_nax_lane_g64_v2";
+}
+
 struct ArtifactPlane {
   std::string kind;
   std::uint64_t offset = 0;
@@ -100,6 +111,12 @@ struct ArtifactSummary {
   std::uint32_t container_flags = 0;
   std::string container_magic;
   std::string manifest_schema;
+  bool spinquant_r1 = false;
+  bool spinquant_mtp_unrotated = false;
+  std::uint32_t spinquant_r2_layers = 0;
+  bool awq_smoothing = false;
+  std::string rotation_basis_file;
+  std::string rotation_basis_sha256;
 };
 
 class ArtifactModel final {

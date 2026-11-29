@@ -64,7 +64,9 @@ struct MIVQuantizationScreen: View {
             )
 
             SourceModelSection(
-                models: vm.models,
+                models: vm.selectableSourceModels,
+                fullPrecisionCount: vm.models.count,
+                canStartOQ: vm.selectedSourceIsOQQuantizable,
                 sensitivityCandidates: vm.sensitivityCandidates,
                 selectedModelPath: $vm.selectedModelPath,
                 sensitivityModelPath: $vm.sensitivityModelPath,
@@ -75,7 +77,7 @@ struct MIVQuantizationScreen: View {
                 onStart: { vm.startQuantization(client: client) }
             )
 
-            if vm.selectedModelPath.isEmpty == false {
+            if vm.selectedModelPath.isEmpty == false && vm.selectedSourceIsOQQuantizable {
                 EstimateStrip(
                     memoryText: vm.memoryText,
                     bpwText: vm.bpwText,
@@ -107,13 +109,25 @@ struct MIVQuantizationScreen: View {
 
             MessageBanner(error: vm.lastError, success: vm.lastSuccess)
 
-            if vm.modelsLoaded && vm.models.isEmpty {
+            if vm.modelsLoaded && vm.selectableSourceModels.isEmpty {
                 HintLine(text: String(localized: "quant.empty_models",
                                       defaultValue: "No full-precision models found on disk. Download one from the Downloads tab first.",
                                       comment: "Banner shown when no full-precision models are available to quantize"))
                     .padding(.horizontal, 14)
                     .padding(.top, 6)
             }
+
+            MIVFP4Section(
+                tier: $vm.mivfp4Tier,
+                closedLoop: $vm.mivfp4ClosedLoop,
+                sourceKind: vm.selectedMivfp4SourceKind,
+                isBlockedOQAffine: vm.mivfp4IsOQAffineBlocked,
+                canStart: vm.mivfp4CanStart,
+                isStarting: vm.isStartingMivfp4,
+                summaryText: vm.mivfp4SummaryText,
+                onStart: { vm.startMivfp4Quantization(client: client) }
+            )
+            .padding(.bottom, 12)
 
             QueueSection(
                 tasks: vm.tasks,
@@ -128,22 +142,28 @@ struct MIVQuantizationScreen: View {
                 onRemove: { id in vm.removeUpload(taskId: id, client: client) }
             )
 
-            SectionHeader("MIVFP4", subtitle: "预留量化格式，当前版本尚未提供转换器。")
             AboutSection()
         }
         .task { await vm.start(client: client) }
         .onDisappear { vm.stop() }
         .onChange(of: vm.selectedModelPath) { _, _ in
-            // Sensitivity choice is per-source-model; reset when source changes
-            // so the dropdown can't dangle at a stale path.
-            vm.sensitivityModelPath = ""
-            vm.scheduleEstimateRefresh(client: client)
+            vm.handleSourceSelectionChanged(client: client)
+        }
+        .onChange(of: vm.sensitivityModelPath) { _, _ in
+            vm.scheduleMivfp4EstimateRefresh(client: client)
+        }
+        .onChange(of: vm.mivfp4Tier) { _, _ in
+            vm.scheduleMivfp4EstimateRefresh(client: client)
+        }
+        .onChange(of: vm.mivfp4ClosedLoop) { _, _ in
+            vm.scheduleMivfp4EstimateRefresh(client: client)
         }
         .onChange(of: vm.oqLevel) { _, _ in
             vm.scheduleEstimateRefresh(client: client)
         }
         .onChange(of: vm.preserveMtp) { _, _ in
             vm.scheduleEstimateRefresh(client: client)
+            vm.scheduleMivfp4EstimateRefresh(client: client)
         }
         .onChange(of: vm.preserveNgram) { _, _ in
             vm.scheduleEstimateRefresh(client: client)
@@ -164,6 +184,8 @@ struct MIVQuantizationScreen: View {
 
 private struct SourceModelSection: View {
     let models: [OQModelInfo]
+    let fullPrecisionCount: Int
+    let canStartOQ: Bool
     let sensitivityCandidates: [OQModelInfo]
     @Binding var selectedModelPath: String
     @Binding var sensitivityModelPath: String
@@ -180,7 +202,7 @@ private struct SourceModelSection: View {
                    comment: "Section heading for the source-model picker on the Quantization screen"),
             subtitle: modelsLoaded
                 ? String(localized: "quant.source.subtitle.available",
-                         defaultValue: "Full-precision models available: \(models.count)",
+                         defaultValue: "Full-precision models available: \(fullPrecisionCount)",
                          comment: "Subtitle for Source Model section. Placeholder is the full-precision model count")
                 : String(localized: "quant.source.subtitle.loading",
                          defaultValue: "Loading…",
@@ -255,7 +277,7 @@ private struct SourceModelSection: View {
                         }
                     }
                     .buttonStyle(.omlx(.primary))
-                    .disabled(isStarting || selectedModelPath.isEmpty)
+                    .disabled(isStarting || !canStartOQ)
                 }
             }
         }
@@ -267,7 +289,17 @@ private struct SourceModelSection: View {
                                               defaultValue: "Select a model…",
                                               comment: "Placeholder option in the source-model dropdown"))]
         opts += models.map { m in
-            PopupOption(value: m.path, label: "\(m.sourceRepoId ?? m.name) (\(m.sizeFormatted))")
+            let tag: String
+            switch m.mivfp4SourceKind {
+            case "mxfp4": tag = " [MXFP4]"
+            case "nvfp4": tag = " [NVFP4]"
+            case "mxfp4_fp8": tag = " [MXFP4+FP8]"
+            case "nvfp4_fp8": tag = " [NVFP4+FP8]"
+            case "fp8": tag = " [FP8]"
+            case "oq_affine": tag = " [oQ4e]"
+            default: tag = ""
+            }
+            return PopupOption(value: m.path, label: "\(m.sourceRepoId ?? m.name)\(tag) (\(m.sizeFormatted))")
         }
         return opts
     }
@@ -293,6 +325,111 @@ private struct SourceModelSection: View {
     }
 
     private static let levelValues: [Double] = [2, 2.5, 2.7, 2.8, 3, 3.5, 4, 5, 6, 8]
+}
+
+// MARK: - MIVFP4 / MIVFP4e Native M5 Ultra Panel (2 Controls)
+
+private struct MIVFP4Section: View {
+    @Binding var tier: String
+    @Binding var closedLoop: Bool
+    let sourceKind: String
+    let isBlockedOQAffine: Bool
+    let canStart: Bool
+    let isStarting: Bool
+    let summaryText: String
+    let onStart: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        SectionHeader(
+            "MIVFP4",
+            subtitle: "M5 Ultra 原生双模 4-bit 软硬协同编码（.miv v2.1 · 单份权重直通 SIMD QMV / W4A16 校验 / 165+ TF W4A8 NAX）。"
+        )
+
+        ListGroup {
+            Row(
+                label: String(localized: "quant.mivfp4.tier.label",
+                              defaultValue: "目标档位",
+                              comment: "Row label for MIVFP4 target tier"),
+                sublabel: tierSublabel
+            ) {
+                Popup(
+                    selection: $tier,
+                    width: .controlWide,
+                    options: tierOptions
+                )
+            }
+
+            Row(
+                label: String(localized: "quant.mivfp4.closed_loop.label",
+                              defaultValue: "SpinQuant + W4A8 闭环校准",
+                              comment: "Toggle label for SpinQuant + W4A8 closed-loop calibration"),
+                sublabel: String(localized: "quant.mivfp4.closed_loop.sub",
+                                 defaultValue: "离线融合 SpinQuant R1/R2、AWQ 与 INT8 激活闭环微调；勾选保留 MTP 或存在配套 DFlash2 时自动同步旋转草稿头。",
+                                 comment: "Toggle sublabel for SpinQuant + W4A8 closed-loop calibration")
+            ) {
+                RowSwitch(isOn: $closedLoop)
+                    .disabled(tier == "transcode" || isBlockedOQAffine)
+            }
+
+            Row(isLast: true) {
+                HStack(spacing: 12) {
+                    if isBlockedOQAffine {
+                        Text("oQ4e 已是原生 163+ TF INT8×INT8 格式，禁止二次有损重转为 MIVFP4；请直接加载或在全精度量化时选为 Sensitivity model。")
+                            .font(.omlxText(DesignTokens.FontSize.caption))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if !summaryText.isEmpty {
+                        Text(summaryText)
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    Spacer()
+                    Button {
+                        onStart()
+                    } label: {
+                        if isStarting {
+                            ProgressView()
+                                .controlSize(.small)
+                                .padding(.trailing, 2)
+                            Text("正在启动…")
+                        } else {
+                            Label(tier == "transcode" ? "开始无损转码" : "开始 MIVFP4 量化",
+                                  systemImage: "bolt.fill")
+                                .labelStyle(.titleAndIcon)
+                        }
+                    }
+                    .buttonStyle(.omlx(.primary))
+                    .disabled(!canStart)
+                }
+            }
+        }
+    }
+
+    private var tierSublabel: String {
+        switch sourceKind {
+        case "mxfp4", "nvfp4":
+            return "已识别 \(sourceKind.uppercased()) 源权重：自动高亮秒级 0-ULP 无损转码（无需校准集）。"
+        case "mxfp4_fp8", "nvfp4_fp8":
+            let base = sourceKind.hasPrefix("nvfp4") ? "NVFP4+FP8" : "MXFP4+FP8"
+            return "已识别 \(base) 混合源权重：4-bit 层直转 mivfp4_e2m1，FP8 敏感层自动同构保真升至 Q8（oq_nax_lane_g64_v2）。"
+        case "fp8", "full_precision":
+            return "已识别全精度/FP8 源权重：推荐 MIVFP4e 敏感层混排以获得最优 W4A8 精度。"
+        case "oq_affine":
+            return "已拦截 oQ4e 二次有损量化（仅允许作为辅助 Sensitivity model 使用）。"
+        default:
+            return "先在上方选择 BF16/FP16/FP8 源模型（新量化）或 MXFP4/NVFP4（含 +FP8 混合）模型（快速转码）。"
+        }
+    }
+
+    private var tierOptions: [PopupOption<String>] {
+        [
+            PopupOption(value: "mivfp4e", label: "MIVFP4e（推荐 · 敏感层混排 ~4.7 bpw）"),
+            PopupOption(value: "mivfp4", label: "MIVFP4（纯 4-bit · 4.50 bpw）"),
+            PopupOption(value: "transcode", label: "从已有 MXFP4·NVFP4 快速无损转码"),
+        ]
+    }
 }
 
 // MARK: - Estimate strip

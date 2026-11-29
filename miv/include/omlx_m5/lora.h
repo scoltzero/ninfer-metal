@@ -2,12 +2,15 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "omlx_m5/model_config.h"
 
 namespace omlx::m5 {
+
+struct ArtifactSummary;
 
 enum class LoraFormat {
   peft,
@@ -40,6 +43,8 @@ struct LoadedLoraAdapter {
   LoraFormat format = LoraFormat::peft;
   std::string fingerprint;
   std::uint32_t adapted_layers = 0;
+  std::optional<std::string> miv_rotation_basis_sha256;
+  bool rotation_aligned = false;
   std::vector<LoraProjectionUpdate> updates;
 };
 
@@ -50,5 +55,18 @@ struct LoadedLoraAdapter {
 load_lora_adapter_for_qwen(const std::filesystem::path &adapter_dir,
                            const QwenModelConfig &config,
                            bool lm_head_tied = false);
+
+// Aligns a loaded LoRA adapter to the coordinate space of a target `.miv`
+// artifact. If the artifact was quantized with SpinQuant R_1/R_2 and/or AWQ
+// smoothing:
+// - Native adapters carrying matching `miv_rotation_basis_sha256` load with
+//   zero transform.
+// - External standard HF PEFT / MLX adapters are automatically projected into
+//   rotated coordinates via the sibling `miv_rotation_basis.safetensors`.
+// - Missing or corrupted basis files throw explicitly (never silently miscompute).
+void align_lora_adapter_to_artifact(LoadedLoraAdapter &adapter,
+                                    const std::filesystem::path &artifact_path,
+                                    const ArtifactSummary &summary,
+                                    const QwenModelConfig &config);
 
 } // namespace omlx::m5

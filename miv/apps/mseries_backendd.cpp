@@ -977,13 +977,14 @@ Json provider_contract() {
            {{"key", "prefill_linear_mode"},
             {"label", "W4A8 Linear"},
             {"type", "enum"},
-            {"options", Json::array({"bf16", "w4a8"})},
+            {"options", Json::array({"auto", "bf16", "w4a8"})},
             {"option_labels",
-             {{"bf16", "BF16 (Exact)"},
+             {{"auto", "Auto (W4A8 on MIVFP4)"},
+              {"bf16", "BF16 (Exact)"},
               {"w4a8", "W4A8 (INT8 Prefill)"}}},
             {"description",
-             "INT8 prefill linear matmul (universal across MXFP4 & oQ4e; "
-             "down_proj stays W4A16). Decode remains exact W4A16."},
+             "INT8 prefill linear matmul (auto enables W4A8 on MIVFP4/e; "
+             "BF16 on oQ4e/MXFP4). Decode remains exact W4A16."},
             {"default", "bf16"},
             {"reload_required", true}},
            {{"key", "prefill_attention_mode"},

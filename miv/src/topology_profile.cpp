@@ -82,14 +82,21 @@ private:
 };
 
 bool direct_format(std::string_view format) {
-  return format == "direct_bf16_v1" || format == "direct_f16_v1";
+  return format == "direct_bf16_v1" || format == "direct_f16_v1" ||
+         format == "direct_f32_v1";
 }
 
 bool oq_format(std::string_view format) {
   return format.starts_with("oq_affine_q");
 }
 
+bool mivfp4_format(std::string_view format) {
+  return format == "mivfp4_e2m1_g64_s16_v1" ||
+         format == "mivfp4_gauss_g64_s16_v1";
+}
+
 QwenQuantProfile classify_quant_profile(const ArtifactModel &artifact) {
+  std::uint64_t mivfp4_count = 0;
   std::uint64_t mxfp4_count = 0;
   std::uint64_t oq_count = 0;
   std::uint64_t direct_count = 0;
@@ -97,13 +104,18 @@ QwenQuantProfile classify_quant_profile(const ArtifactModel &artifact) {
     if (classify_model_component(object.name) != ModelComponent::text) {
       continue;
     }
-    if (object.format == "mxfp4_e2m1_g32_e8m0_v1") {
+    if (mivfp4_format(object.format)) {
+      ++mivfp4_count;
+    } else if (object.format == "mxfp4_e2m1_g32_e8m0_v1") {
       ++mxfp4_count;
     } else if (oq_format(object.format)) {
       ++oq_count;
     } else if (direct_format(object.format)) {
       ++direct_count;
     }
+  }
+  if (mivfp4_count > 0) {
+    return QwenQuantProfile::mivfp4;
   }
   if (mxfp4_count > 0 && mxfp4_count >= oq_count) {
     return QwenQuantProfile::mxfp4;
@@ -117,7 +129,7 @@ QwenQuantProfile classify_quant_profile(const ArtifactModel &artifact) {
 
 void validate_profile_format(QwenQuantProfile /*profile*/,
                              std::string_view format) {
-  if (direct_format(format) || oq_format(format) ||
+  if (direct_format(format) || oq_format(format) || mivfp4_format(format) ||
       format == "mxfp4_e2m1_g32_e8m0_v1") {
     return;
   }
@@ -283,6 +295,8 @@ std::string_view to_string(QwenQuantProfile value) {
     return "oq";
   case QwenQuantProfile::mxfp4:
     return "mxfp4";
+  case QwenQuantProfile::mivfp4:
+    return "mivfp4";
   }
   throw std::invalid_argument("unknown Qwen quantization profile");
 }

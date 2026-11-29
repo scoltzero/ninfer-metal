@@ -50,6 +50,7 @@ SHIPPED_TOOLS = (
     "m5_silicon_profile.py",
     "m5_target_guard.py",
     "m5_artifact.py",
+    "m5_mivfp4_quantize.py",
     "m5_hw_trace_stats.py",
     "download_b0_models.py",
 )
@@ -399,10 +400,13 @@ def main() -> int:
     for sub in ("bin", "metallib", "python", "tools", "calibrations", "config", "scripts"):
         (stage_dir / sub).mkdir(parents=True, exist_ok=True)
 
-    # 1) Copy & audit Mach-O binaries
+    # 1) Copy & audit Mach-O binaries (search serve/ and miv/ build output dirs)
+    build_serve = args.build_dir.resolve() / "serve"
     binary_records: list[dict[str, Any]] = []
     for name in REQUIRED_BINARIES:
         src = build_miv / name
+        if not src.is_file() and (build_serve / name).is_file():
+            src = build_serve / name
         if not src.is_file():
             raise SystemExit(f"Missing required release binary: {src}")
         dst = stage_dir / "bin" / name
@@ -470,13 +474,17 @@ def main() -> int:
                     f"Missing required NAX metallib in {metallib_src}: {req_nax}"
                 )
 
-    # 4) Copy helper tools (prefer miv/tools/, fallback to root tools/)
+    # 4) Copy helper tools (prefer canonical packer/ & encoder/, then miv/tools/, then root tools/)
     tool_records: list[dict[str, Any]] = []
     for name in SHIPPED_TOOLS:
-        src = _TOOLS_DIR / name
-        if not src.is_file():
-            src = ROOT / "tools" / name
-        if not src.is_file():
+        candidates = (
+            ROOT / "packer" / name,
+            ROOT / "encoder" / name,
+            _TOOLS_DIR / name,
+            ROOT / "tools" / name,
+        )
+        src = next((p for p in candidates if p.is_file()), None)
+        if src is None:
             raise SystemExit(f"Missing shipped tool: {name}")
         dst = stage_dir / "tools" / name
         shutil.copy2(src, dst)
@@ -511,16 +519,19 @@ def main() -> int:
                 }
             )
 
-    # 5b) Copy shared default config & 1-click standalone launcher
+    # 5b) Copy shared default config & 1-click standalone launcher (prefer canonical serve/)
     config_records: list[dict[str, Any]] = []
-    default_cfg_src = ROOT / "omlx-extend" / "config" / "ninfer-metal.toml"
+    cfg_dir = ROOT / "serve" / "config"
+    if not (cfg_dir / "ninfer-metal.toml").is_file():
+        cfg_dir = ROOT / "omlx-extend" / "config"
+    default_cfg_src = cfg_dir / "ninfer-metal.toml"
     if not default_cfg_src.is_file():
         raise SystemExit(f"Missing required default config: {default_cfg_src}")
     for cfg_name, required in (
         ("ninfer-metal.toml", True),
         ("ninfer-metal.toml.example", False),
     ):
-        src = ROOT / "omlx-extend" / "config" / cfg_name
+        src = cfg_dir / cfg_name
         if not src.is_file():
             if required:
                 raise SystemExit(f"Missing required config file: {src}")
@@ -537,7 +548,9 @@ def main() -> int:
         )
 
     script_records: list[dict[str, Any]] = []
-    launcher_src = ROOT / "omlx-extend" / "scripts" / "start_ninfer_serve.sh"
+    launcher_src = ROOT / "serve" / "scripts" / "start_ninfer_serve.sh"
+    if not launcher_src.is_file():
+        launcher_src = ROOT / "omlx-extend" / "scripts" / "start_ninfer_serve.sh"
     if not launcher_src.is_file():
         raise SystemExit(f"Missing required 1-click launcher script: {launcher_src}")
     launcher_dst = stage_dir / "scripts" / "start_ninfer_serve.sh"

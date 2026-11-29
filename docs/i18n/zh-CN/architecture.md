@@ -2,121 +2,108 @@
 
 # 架构与多模型共存
 
-`ninfer-metal` 在同一个纯 C++20 / Objective-C++ / Metal 4 推理核心（`miv/`，静态运行时 `libomlx_m5_core_runtime.a`）之上提供两种部署形态：在同一 HTTP 端口并行托管进程内 `miv` 与路径 B SPI v2 微内核的原生 C++ 独立 OpenAI 服务（`ninfer-metal-serve`），以及 `oMLX-extend` Provider SPI v2 Sidecar（`mseries_backendd`）。
+`ninfer-metal` 在仓库根目录清晰拆分为 **6 个独立产物目录**——**`packer/`**、**`encoder/`**、**`miv/`**、**`serve/`**、**`miv-app/`** 与 **`omlx-extend/`**（并列保留上游同步的 `omlx/`），统一收敛到单副本 `.miv` v2/v2.1 权重容器与纯 C++20 / Objective-C++ / Metal 4 NAX + Dual-ANE 推理核心（`miv/`，`libomlx_m5_core_runtime.a`）。
 
 ---
 
-## 双模式系统拓扑
+## 系统拓扑（6 大产物与双模式宿主）
 
 ```mermaid
 flowchart LR
-    subgraph Clients["OpenAI Clients (Standalone)"]
-        OAI["Open WebUI / Cursor / Cline<br/>NewAPI / OpenAI SDK"]
+    subgraph Prep["离线权重工具链 (Python)"]
+        Packer["packer/m5_artifact.py<br/>双层检测器 · NAX 预重排<br/>MXFP4/NVFP4 无损转码"]
+        Encoder["encoder/m5_mivfp4_quantize.py<br/>SpinQuant · AWQ · FWHT-64<br/>GPTQ/LDLQ · Sim-A8 MACaQ"]
     end
 
-    subgraph Host["oMLX-extend (jundot/omlx v0.8.4, Provider SPI v2)"]
-        Router["O(1) Auto Model Router<br/>detect_adapted()"]
-        Stock["Stock oMLX MLX<br/>(Unadapted models untouched)"]
-        Enforcer["ProcessMemoryEnforcer<br/>& EnginePool"]
-        UI["Minimal UI Unlock<br/>(supported_standard_settings)"]
+    subgraph Desktop["独立桌面端 (miv-app/)"]
+        MivApp["MIV.app (SwiftUI macOS)<br/>随包核心 · 量化工作台 · 评测"]
     end
 
-    subgraph ServeHost["ninfer-metal-serve (Standalone Native C++20, One HTTP Port)"]
-        Serve["HTTP/SSE + C++ BPE + llama-jinja<br/>&lt;think&gt; &amp; Qwen &lt;tool_call&gt; parser"]
-        MultiHost["MultiModelHost + ProviderRegistry<br/>O(1) routing · UMA budget · gpu_contended"]
-        InProc["LocalEngineBackend<br/>(inproc · io.ninfer.metal)"]
-        UdsClient["UdsSidecarBackend<br/>(AF_UNIX SPI v2 client)"]
+    subgraph ServeHost["独立服务 (serve/)"]
+        Serve["ninfer-metal-serve (C++20)<br/>HTTP/SSE · 网页控制台 (/) · BPE · Jinja<br/>&lt;think&gt; &amp; &lt;tool_call&gt; 解析"]
+        MultiHost["MultiModelHost + ProviderRegistry<br/>O(1) 路由 · UMA 预算 · gpu_contended"]
+        InProc["LocalEngineBackend (进程内)"]
+        UdsClient["UdsSidecarBackend (SPI v2)"]
     end
 
-    subgraph Core["ninfer-metal Core (miv-v0.01, Pure Metal 4 / Zero MLX / Zero Python)"]
+    subgraph Host["oMLX-extend (omlx-extend/ + omlx/ v0.8.4)"]
+        Router["O(1) 自动模型路由<br/>detect_adapted()"]
+        Stock["Stock oMLX MLX<br/>(未适配模型原样运行)"]
+        Enforcer["ProcessMemoryEnforcer<br/>&amp; EnginePool"]
+    end
+
+    subgraph Core["MIV 核心 (miv/ · 零 MLX · 零 Python)"]
         Daemon["mseries_backendd<br/>AF_UNIX NDJSON RPC v2"]
-        Direct["Direct Consumers<br/>m5rt_runner / C++ / omlx_m5_native"]
-        Runtime["libomlx_m5_core_runtime.a<br/>omlx::m5::Engine · 38 .metallib · SKU Calibrations"]
+        Runtime["libomlx_m5_core_runtime.a<br/>三态 NAX/QMV · Dual-ANE 2.0<br/>Sage2+MInf · CacheBlend · LoRA"]
     end
 
-    subgraph PathB["Path B Microkernels (Providers/*/current/provider.json)"]
-        SidecarB["External SPI v2 Daemons<br/>(Llama / DeepSeek / custom cores)"]
+    subgraph PathB["路径 B 微内核 (Providers/*/current/provider.json)"]
+        SidecarB["外部 SPI v2 守护进程<br/>(MLA / Gemma / 自定义核心)"]
     end
 
-    OAI -- "HTTP/SSE :8080<br/>/v1/chat/completions, /v1/completions, /v1/models" --> Serve
+    Packer -- ".miv v2/v2.1" --> Runtime
+    Encoder -- "mivfp4 / mivfp4e" --> Packer
+    MivApp -- "HTTP/SSE + 本地工具" --> Serve
     Serve --> MultiHost
-    MultiHost --> InProc
-    MultiHost -- "memory_budget_bytes / trim_cache / gpu_contended" --> UdsClient
-    InProc --> Runtime
-    UdsClient -- "AF_UNIX NDJSON RPC v2" --> SidecarB
-    Router -- "No .miv artifact" --> Stock
-    Router -- ".miv detected" --> Daemon
-    Router -- "Path B manifest match" --> SidecarB
-    Enforcer -- "memory_budget_bytes / trim_cache / set_scheduler_hint" --> Daemon
-    Enforcer -- "UMA budget & contention hints" --> SidecarB
-    UI -- "Context L / Concurrency B,C / MTP / DFlash2 / affine4" --> Daemon
-    Daemon --> Runtime
-    Direct --> Runtime
+    MultiHost --> InProc --> Runtime
+    MultiHost --> UdsClient -- "AF_UNIX SPI v2" --> SidecarB
+    Router -- "无 .miv" --> Stock
+    Router -- "命中 .miv / 自动重排" --> Daemon --> Runtime
+    Router -- "命中路径 B 清单" --> SidecarB
+    Enforcer -- "memory_budget / trim_cache / 争用提示" --> Daemon
+    Enforcer --> SidecarB
 ```
 
 ---
 
-## 1. 原生 C++ 独立服务（`ninfer-metal-serve`）
+## 1. 离线权重工具链（`packer/` + `encoder/`）
 
-`ninfer-metal-serve` 是单个 Mach-O 二进制，不依赖 Python 或 MLX 运行时。它在同一个 HTTP 端口上同时托管进程内 `miv` 模型（`LocalEngineBackend`）与并行的外部路径 B SPI v2 Sidecar 微内核（`UdsSidecarBackend`）：
-
-- **多微内核并行托管与 UMA 协调**：`ProviderRegistry` 扫描 `--providers-dir`、TOML `[server].providers_dir`、`$OMLX_PROVIDERS_DIR` 与 `~/Library/Application Support/oMLX/Providers` 中的 `<dir>/*/current/provider.json`，按 O(1) 解析每个模型的后端且不劫持其他 Provider。`MultiModelHost` 在统一 UMA 内存上限（`--memory-budget-gb` 或 `sysctl hw.memsize` 的 81%）内跟踪各模型常驻占用，承压时对空闲模型触发 `trim_cache`，并在两个及以上模型并发推理时下发 `set_scheduler_hint(gpu_contended=true/false)`。
-- **HTTP/SSE 传输与配置**：使用 POSIX `cpp-httplib` 服务端（`GET /health` 返回 `models[]`、`gpu_contended`、`memory_budget_bytes`；`GET /metrics` 输出汇总及按 `model`/`provider`/`backend_mode` 区分的指标；`GET /v1/models` 与 `GET /v1/models/:id` 暴露 `provider_id`/`backend_mode`；`POST /v1/chat/completions` 与 `POST /v1/completions` 按 JSON `"model"` 路由，支持可选 Bearer 鉴权与 CORS），由 `tomlplusplus` 读取 `ninfer-metal.toml`（含 `[[models]]`）并允许 CLI 参数覆盖。
-- **原生分词与模板渲染**：纯 C++ BPE 分词器（基于 `utf8proc`，直接加载 HuggingFace `tokenizer.json`，含 Qwen3.8 的 `LetterDigit1` 规则）搭配 `llama-jinja` 聊天模板渲染（优先级：`--chat-template` -> `model_dir/chat_template.jinja` -> `tokenizer_config.json` -> ChatML 回退）。
-- **流式思考段与工具调用解析**：增量 UTF-8 暂存解析器将 `<think>...</think>` 拆入 `reasoning_content`，并在同步响应和 SSE 流式响应中解析 Qwen3.5/3.8 XML（`<tool_call><function=...><parameter=...>`）与 Qwen3 JSON（`<tool_call>{...}`）工具调用。
-- **默认端口隔离共存**：默认监听 `8080` 端口（避开 oMLX 默认的 `8000` 端口），并与 `oMLX-extend` 自动加载同一份零手写默认配置 [`omlx-extend/config/ninfer-metal.toml`](../../../omlx-extend/config/ninfer-metal.toml)。
+- **`packer/m5_artifact.py`**：提供 `< 5 ms` 仅读头部的**双层兼容性检测器**（`inspect-source`）、VLM 非文本张量剥离、单副本 NAX 瓦片/通道预重排（`oq_nax_lane_g64_v2`、`mx_nax_tiled_bk128_v1`、`mivfp4_nax_lane_g64_v2`、`direct_bf16_v1` / `direct_f16_v1`）、`DFlash2` / `MTP` 打包以及 `MXFP4` / `NVFP4` 秒级无损转码。
+- **`encoder/m5_mivfp4_quantize.py`**：面向 `BF16` / `FP16` / `FP8` 源权重的五级硬件协同离线量化管线（SpinQuant $R_1/R_2$ 同步吸收 `DFlash2.fc`/`MTP.fc` → AWQ/DuQuant 通道平滑 → Canonical Pad-on-Pack 64 对齐 + `FWHT-64` → 旋转域 GPTQ/LDLQ → Simulated-A8 `MACaQ`），输出 `mivfp4`（`4.50 bpw`）或 `mivfp4e`（`~4.7 bpw`，敏感层自动保留 `oq_affine_q8_g64_bf16_v1`）。对现成 `oQ` 系列执行 `[oq_requant_forbidden]` 防呆保护，引导直接走 `packer/` 原生重排。
 
 ---
 
-## 2. O(1) 自动模型路由（`oMLX-extend`）
+## 2. 三态 Metal 4 NAX 与 Dual-ANE 2.0 引擎（`miv/`）
 
-`oMLX-extend` 通过 `detect_adapted(model_dir)` 在 `< 1 ms` 内完成文件系统探测（检查 `model.miv` / `model.omlxm5`、`model_pack.json`、`omlxm5-manifest.json`），不拉起任何子进程：
+单份 `mmap` 常驻的 `.miv` 权重零运行时重排（`1.0×` 占用），自适应喂满 Apple M5 Ultra 三条物理极限链路，且全部预填着色器实现 **`0 B` 寄存器溢出**（W4A8 TG SRAM `<= 10 KiB`，满 3 TGs/core 驻留）：
 
-- **已适配模型**：首次请求到达时（或配置常驻时）懒加载路由至 **`miv 核心后端`**（`mseries_backendd`），并在 `Model Settings → Advanced Settings` 显示 **`miv Core Backend (Auto)`**。关闭 **`Use External Engine`** 开关即写入 `external_engine: "stock"`，随时切回原生 MLX。
-- **未适配模型**：原样交由 Stock MLX（`BatchedEngine` / `VLMBatchedEngine`）运行，不启动 Sidecar 进程，零额外内存开销，性能零变化。
-
----
-
-## 3. Provider SPI v2 与 UMA 同机共存
-
-当多个推理引擎运行在同一台 Apple Silicon 设备上时——无论是 `oMLX-extend` 下的 Sidecar 微内核与 Stock MLX，还是 `ninfer-metal-serve` 下的进程内 `miv` 与路径 B Sidecar——双方共享同一片统一内存（UMA）池与 GPU 队列。Protocol v2 在两种宿主中均负责显式协调资源：
-
-- **内存硬上限（`memory_budget_bytes`）**：`ProcessMemoryEnforcer` 在宿主预算内计算每个模型的剩余额度，并通过 `load` RPC 下发 `memory_budget_bytes`。`native_backend.cpp` 将权重池、`KvPagePool` 与前缀缓存钳制在 `min(W_ws - cur_alloc, memory_budget_bytes - cur_alloc)` 以内。
-- **软压力缓存回收（`trim_cache`）**：在驱逐常驻模型前，`oMLX-extend` 先调用 `trim_cache(target_free_bytes)`。`miv/` 在 `<= 100 ms` 内回收未固定前缀条目与 `UmaCheckpointPool` slab，并将释放的 `MTLBuffer` 从 `MTLResidencySet` 解绑，让 macOS 立即回收常驻页。
-- **GPU 争用提示（`set_scheduler_hint`）**：当进程内 MLX 模型与 Sidecar 模型同时执行时，`EnginePool` 会下发 `gpu_contended: true`。长预填随即切分为有界的 `64`-token 页对齐分块，防止同机并发解码流的步间延迟抖动。
-- **干净的进程退出与清理**：每个加载的模型都在独立子进程中运行，拥有独立的 `MTLDevice`、`MTL4CommandQueue` 与按实例隔离的 `AF_UNIX` 套接字（`/tmp/omlx-<provider>-<uid>/...`，不占用 TCP 端口）。调用 `stop()` 时，宿主回收整个进程组，并在确认 `process_memory_bytes() == 0` 后再加载下一个模型。
-
-### 极简 UI 与配置拆分
-
-`oMLX-extend` 不在 oMLX 控制台或 macOS 应用（`omlx-mac`）里新增自定义配置表单。**`Integrations → External Engines`** 在 Splash 上方展示已安装的 **`miv Core Backend (ninfer-metal)`** 与路径 B 微内核卡片，**`Models`** 页面在 `Loaded` 旁及模型库行显示当前引擎徽章；`provider.json` 与 `hello` 握手通过 `supported_standard_settings` 声明能力，按项解锁原生控件（`max_context_window`、`mtp_*`、`dflash_*`、`turboquant_kv_enabled` + `affine4 -> affine4_g128`），`Splash` 等其他 Provider 保持上游原有锁定行为。引擎专属参数（`rolling_prefix_cache`、`prefix_cache_gb`、单模型 `max_concurrency` 覆盖、`sampling_contract`）统一放在共享的免手写默认配置 [`omlx-extend/config/ninfer-metal.toml`](../../../omlx-extend/config/ninfer-metal.toml) 中。各界面实机截图见 **[`oMLX-extend` 可视化上手指南](omlx-extend-guide.md)**。
+1. **单流/双流纯 Decode（`M = 1..2`，`992 GB/s` 带宽受限）**：合并 `uint4` 访存的 `SIMD QMV`（`pretiled_qmv_*_t1/m2`），融合 RMSNorm 与两阶段 GPU Argmax。
+2. **投机校验与小并发（`M = 4..16`）**：`BM=8` `W4A16` NAX（`SK=8`）驱动 `Native MTP` 与 `DFlash2`（含 8-SG 协作草稿注意力与 `retain_frontier` 环形 KV 复用），与 `T=1` 达成严格 **`0-ULP` 一致**。
+3. **预填与大批处理（`M >= 32`，算力受限）**：
+   - **Zero-LUT / Zero-DRAM `INT8×INT8` `W4A8` NAX**（M5 Ultra 实测 `150–167 TF`，`0 B` 溢出）：零均值 `mivfp4` 省去激活和 `ra` 缓冲（`8.50 KiB` SRAM）；`128t BM=64 SWI8` Mode B 融合 Gate+Up+SwiGLU+FWHT-64+A8，彻底消除中间激活写回 DRAM（`-4.56 GiB/chunk`）。
+   - **长上下文注意力与线性注意力栈**：`2-SG NAX Split-KV`（`0-ULP` `affine4_g128`）、`Sage2`（`INT8` QK + `FP16` PV）、`MInference` 动态块稀疏（256K 提速 `3.26×`，`100%` NIAH）、`CacheBlend` 非前缀 RAG 选区重算与 `gdn_chunk_nax` WY 形式线性注意力。
+   - **Dual-ANE 2.0 协同（`ane_dual_offload.mm`）**：支持非 FWHT `mivfp4` `0-ULP` 对称 `G=64 INT8` 直提、`skip_ra` 零均值解包、80 核整波次削尾（`17,408 -> 15,360 GPU + 2,048 Dual-ANE`）、Dense 跨阶段异步 `gdn_z` 重叠、MoE `MoeSharedExpertFfn` 共享专家卸载，以及自校准金丝雀保护（`ane_cal_v3_p31`）。
+   - **内存安全、滚动前缀与 LoRA**：`< 2 GiB` Compute ICB + 双缓冲 `ar_pipe_[2]`、`QwenUmaContinuation` 单 CB 快照恢复（`0.22–1.62 ms`）、`<think>` 预解码锚点（10 轮 UMA 增量 `+0.02 MB`）、双模 PEFT/`mlx-lm` LoRA（`merge` + `bypass` 热切换）与严格按 SKU 隔离的校准档案（`64-GPU` / `80-GPU`）。
 
 ---
 
-## 4. Metal 4 引擎设计（`miv/`）
+## 3. 独立服务（`serve/`）与桌面应用（`miv-app/`）
 
-- **单副本预重排权重**：离线 `.miv` 转换（`mx_nax_tiled_bk128_v1` / `oq_nax_tiled_g64_v1`）让 `64×64` 宽块预填 NAX、`T=1` QMV 解码与 `BM=8/16/32` 投机校验共享同一份驻留内存分配（体积 `1.0×`，在线重排则需要 `~1.92×`）。
-- **安全的 Compute ICB 录制**：所有间接缓冲区段严格控制在 `2 GiB` 以下（辅助紧凑缓存 `< 1 GiB`），避免 32 位硬件偏移回绕。双缓冲 `ar_pipe_[2]` 命令分配器将主机端编码与 GPU 执行流水重叠。
-- **分页写时复制（CoW）KV 与 UMA 续算**：`KvPagePool` 管理 `64`-token 引用计数页（支持 `bf16` 与 `0.5625 B/val` 的 `0-ULP` `affine4_g128`）。`QwenUmaContinuation` 在单条 GPU 命令缓冲区内完成 48 层 GDN 状态（`146.81 MiB`）的快照保存与恢复（`0.22–1.62 ms`，零 CPU `memcpy`），`rolling_prefix_cache` 对未固定祖先槽位做原地 `1×` 覆写复用。
-- **严格的 SKU 校准隔离**：`silicon_tuning.h` 按精确 `profile_id` 加载单机校准档案（`apple-m5-ultra-64gpu.json`、`apple-m5-ultra-80gpu.json`），遇到未实测芯片时回退到参数化先验，绝不把某一款 SKU 的实测常数套用到另一款芯片上。
+- **`serve/ninfer-metal-serve`**：单 Mach-O C++20 二进制（`cpp-httplib`、`tomlplusplus`、`utf8proc` BPE 分词、`llama-jinja` 模板、流式 `<think>` 与 Qwen XML/JSON `<tool_call>` 解析、内嵌 `/` 网页控制台）。`ProviderRegistry` + `MultiModelHost` 在同一端口（默认 `8080`）并行托管进程内 `miv` 与外部路径 B SPI v2 守护进程，统一执行 UMA 上限与 `gpu_contended` 调度。
+- **`miv-app/`（`MIV.app`）**：自包含 SwiftUI macOS 桌面应用，将 `ninfer-metal-serve`、`.metallib` 着色器、可重定位 Python 工具链（下载、`oQ` 与 `MIVFP4`/`MIVFP4e` 量化工作台、16 项沙箱评测）与监控台封装为单一 `.app`。
 
 ---
 
-## 5. Monorepo 双轨 CI 与原子热更新
+## 4. `oMLX-extend` Provider SPI v2 与 UMA 共存（`omlx-extend/` + `omlx/`）
 
-核心引擎与宿主扩展位于同一仓库，使用各自独立的发布标签和工作流：
+- **O(1) 自动路由**：`detect_adapted(model_dir)` 在 `< 1 ms` 内检查 `.miv` / `.omlxm5`（或可自动重排权重）且不拉起子进程；未适配模型 100% 保持 Stock MLX，已适配模型随时可通过 `external_engine: "stock"` 切回原生 MLX。
+- **UMA 协调（Protocol v2）**：`ProcessMemoryEnforcer` 下发 `memory_budget_bytes` 硬上限（计入 `lora_buffer_bytes`），承压时在 `<= 100 ms` 内触发 `trim_cache` 回收未固定前缀，并在 MLX 与 Sidecar 并发推理时下发 `set_scheduler_hint(gpu_contended=true/false)`。各 Sidecar 隔离在独立进程组与私有 `AF_UNIX` 套接字中。
+- **原子符号链接热更新**：发布包并排解压至 `~/Library/Application Support/oMLX/Providers/io.ninfer.metal/versions/<tag>/`，通过原子替换 `current` 软链即时切换与回滚，绝不修改 oMLX Python 环境。
 
-| 轨道 | 路径 | 标签格式 | 工作流 |
+---
+
+## 5. Monorepo 发布轨道
+
+| 轨道 | 对应目录 | 标签格式 | 工作流 |
 |---|---|---|---|
-| **推理核心** | `miv/` | `miv-v0.01`（`<codename>-vX.YZ`） | [`.github/workflows/release-ninfer-metal.yml`](../../../.github/workflows/release-ninfer-metal.yml) |
-| **宿主扩展** | `omlx/` + `omlx-extend/` | `omlx-extend-vX.Y.Z` / `omlx-extend-vX.Y.Z-mixN` | [`.github/workflows/sync-omlx-extend.yml`](../../../.github/workflows/sync-omlx-extend.yml) |
-
-核心发布包并排解压至 `~/Library/Application Support/oMLX/Providers/io.ninfer.metal/versions/<tag>/`，通过原子切换 `current` 符号链接生效——升级和单命令回滚都不触动 oMLX 的 Python 环境。
+| **核心 + 服务 + 工具链** | `miv/`、`serve/`、`packer/`、`encoder/` | `miv-v0.05`（`<codename>-vX.YZ`） | [`.github/workflows/release-ninfer-metal.yml`](../../../.github/workflows/release-ninfer-metal.yml) |
+| **`oMLX-extend` 宿主** | `omlx-extend/` + `omlx/` | `omlx-extend-vX.Y.Z` / `-mixN` | [`.github/workflows/sync-omlx-extend.yml`](../../../.github/workflows/sync-omlx-extend.yml) |
+| **独立桌面 App** | `miv-app/` | `./miv-app/build-app.sh` | 独立 macOS `.app` 产物 |
 
 ---
 
 ## 深入参考文档
 
-- [移植架构规范 v2](../../backend/ninfer-m5-porting-architecture-v2.md)
-- [`.miv` 权重容器规范 v1](../../backend/artifact-format-v1.md) 与 [派发契约 v1](../../backend/dispatch-contract-v1.md)
-- [软硬件边界规范 v1](../../foundations/hardware-software-boundaries-v1.md)
-- [核心认证标准](../../standards/core-certification-standard.md)
+- [`v0.05` `mivfp4` / `mivfp4e` 与 Dual-ANE 2.0 规范](../../roadmap/v0.05-mivfp4-native-plan.md)
+- [移植架构规范 v2](../../backend/ninfer-m5-porting-architecture-v2.md) · [`.miv` 容器规范 v1](../../backend/artifact-format-v1.md) · [派发契约 v1](../../backend/dispatch-contract-v1.md)
+- [软硬件边界规范 v1](../../foundations/hardware-software-boundaries-v1.md) · [核心认证标准](../../standards/core-certification-standard.md)

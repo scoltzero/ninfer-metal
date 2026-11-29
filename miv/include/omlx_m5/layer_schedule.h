@@ -50,6 +50,7 @@ struct QwenLayerCatalogStats {
   std::uint32_t layer_count = 0;
   std::uint32_t full_attention_layers = 0;
   std::uint32_t gdn_layers = 0;
+  std::uint32_t mla_attention_layers = 0;
   std::uint32_t dense_mlp_layers = 0;
   std::uint32_t moe_mlp_layers = 0;
   std::uint64_t stage_count = 0;

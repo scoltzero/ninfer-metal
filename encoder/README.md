@@ -1,0 +1,32 @@
+# `encoder/` — `mivfp4` / `mivfp4e` Offline Quantizer & Closed-Loop Calibrator
+
+`encoder/m5_mivfp4_quantize.py` is the hardware-co-designed offline weight encoder targeting Apple M5 Ultra (`applegpu_g17d` NAX + Dual-ANE) single-copy `4.50 bpw` (`mivfp4`) and `~4.7 bpw` mixed-precision (`mivfp4e`) `.miv` v2.1 artifacts.
+
+## Source Format Routing & Guardrails (`classify_mivfp4_source`)
+
+| Source Checkpoint | Recommended Action | Output Format | Notes |
+|---|---|---|---|
+| **`BF16` / `FP16` / `FP8`** | 5-Stage Offline Quantize + Repack | `mivfp4_gauss_g64_s16_v1` (`mivfp4`) or mixed `+ q8_lane_v2` (`mivfp4e`) | Full SpinQuant $R_1/R_2$ + AWQ + `FWHT-64` + GPTQ/LDLQ + Simulated-A8 `MACaQ` |
+| **`MXFP4` / `NVFP4`** | Fast Lossless / High-Fidelity Transcode | `mivfp4_e2m1_g64_s16_v1` (`4.50 bpw`) | Exact integer `G=16` sub-scale folding (`>99.8%` `0-ULP` blocks on `MXFP4`) |
+| **`oQ` Series (`oQ3–oQ8` / `oQ4e`)** | **Re-quantization Blocked** (`[oq_requant_forbidden]`) | Use `packer/` native `oq_nax_lane_g64_v2` | Already runs natively at `161–167 TF` INT8×INT8; secondary 4-bit quantization is blocked in UI and default CLI (can still serve as 4×-lower-memory sensitivity reference) |
+
+## Five-Stage Quantization Pipeline
+
+1. **Stage 1 — SpinQuant ($R_1 / R_2$)**: Offline Cayley-SGD orthogonal rotations absorbed into `embed_tokens`, projections, `lm_head`, and companion `DFlash2.fc` / `MTP.fc` (`0.00 ms` runtime overhead).
+2. **Stage 2 — AWQ / DuQuant Channel Smoothing**: Coupled `up_proj ↔ down_proj` and `gdn_norm ↔ out_proj` scaling migration.
+3. **Stage 3 — Canonical Pad-on-Pack + Full-Projection `FWHT-64`**: 64-aligned zero padding + Walsh-Hadamard transform matching Metal 4 register `FWHT-64`.
+4. **Stage 4 — Rotated-Domain GPTQ / LDLQ**: Damped Cholesky Hessian error propagation onto `MIV_GAUSS_I8`.
+5. **Stage 5 — Simulated-A8 `MACaQ` + `mivfp4e` Promotion**: Discrete `(nibble ± 1, u_s ± 1)` coordinate polish under simulated `INT8 G=64` activations, promoting sensitive layers (`lm_head`, MoE routers, top-K Hessian layers) to `oq_affine_q8_g64_bf16_v1` (`oq_nax_lane_g64_v2`).
+
+## Common Commands
+
+```bash
+# Quantize BF16 / FP16 / FP8 -> mivfp4e (default recommended)
+python3 encoder/m5_mivfp4_quantize.py \
+  --source /path/to/bf16-or-fp8-model \
+  --output-dir /path/to/output-mivfp4e \
+  --tier mivfp4e \
+  --preset balanced
+```
+
+> Legacy path `miv/tools/m5_mivfp4_quantize.py` remains as a thin compatibility forwarding shim.

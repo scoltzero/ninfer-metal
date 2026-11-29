@@ -57,17 +57,45 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
                          bool enable_sage2_kv_workspace,
                          bool enable_w4a4_workspace) {
   const bool has_gdn = c.linear_attention_layers() > 0;
+  const bool has_mla = c.mla_attention_layers() > 0;
   const U32 max_ws_rows = c.num_experts > 1 ? 4096U : 2048U;
   if (max_context == 0 || workspace_rows == 0 || workspace_rows > max_ws_rows ||
       c.num_hidden_layers <= 0 ||
       c.layer_types.size() != std::size_t(c.num_hidden_layers) ||
       feature_count > U32(c.num_hidden_layers) ||
-      (has_gdn && c.linear_conv_kernel_dim <= 1))
+      (has_gdn && c.linear_conv_kernel_dim <= 1) ||
+      (has_mla &&
+       (c.kv_lora_rank <= 0 || c.qk_nope_head_dim <= 0 ||
+        c.qk_rope_head_dim <= 0 || c.v_head_dim <= 0)))
     throw std::invalid_argument(
         "Qwen memory context/layer geometry is invalid");
   const U64 h = positive(c.hidden_size), f = positive(c.intermediate_size);
+  const U64 dense_f =
+      c.dense_intermediate_size > 0 ? positive(c.dense_intermediate_size) : f;
   const U64 v = positive(c.vocab_size);
-  const U64 q = multiply(positive(c.num_attention_heads), positive(c.head_dim));
+  const U64 mla_q =
+      has_mla ? multiply(positive(c.num_attention_heads),
+                         add(positive(c.qk_nope_head_dim),
+                             positive(c.qk_rope_head_dim)))
+              : 0ULL;
+  const U64 mla_v =
+      has_mla ? multiply(positive(c.num_attention_heads), positive(c.v_head_dim))
+              : 0ULL;
+  const U64 mla_q_lat =
+      (has_mla && c.q_lora_rank > 0) ? positive(c.q_lora_rank) : 0ULL;
+  const U64 mla_kv_rank = has_mla ? positive(c.kv_lora_rank) : 0ULL;
+  const U64 mla_latent =
+      has_mla ? add(mla_kv_rank, positive(c.qk_rope_head_dim)) : 0ULL;
+  const U64 mla_kv_b_out =
+      has_mla ? multiply(positive(c.num_attention_heads),
+                         add(positive(c.qk_nope_head_dim),
+                             positive(c.v_head_dim)))
+              : 0ULL;
+  const U64 mla_h_latent =
+      has_mla ? multiply(positive(c.num_attention_heads), mla_kv_rank) : 0ULL;
+  const U64 q = std::max(
+      multiply(positive(c.num_attention_heads), positive(c.head_dim)),
+      std::max(mla_q, mla_v));
   const U64 q_out = c.has_attn_output_gate ? multiply(q, 2) : q;
   const U64 kv =
       multiply(positive(c.num_key_value_heads), positive(c.head_dim));
@@ -84,8 +112,9 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
           : 0ULL;
   const U64 assignments = c.num_experts ? positive(c.num_experts_per_token) : 1;
   const U64 feature_width = feature_count ? multiply(h, feature_count) : 0;
-  const U64 width =
-      std::max({h, f, q_out, kv, conv, gv, shared_f, feature_width});
+  const U64 width = std::max({h, f, dense_f, q_out, kv, conv, gv, shared_f,
+                              feature_width, mla_q_lat, mla_latent,
+                              mla_kv_b_out, mla_h_latent});
   const U32 ring_rows = (speculative && feature_count)
                             ? resolve_feature_ring_rows(max_context,
                                                         feature_ring_rows)
@@ -129,7 +158,17 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
     tensor("convolved", conv);
     tensor("recurrent", gv);
   }
-  tensor("mixer", std::max(q, gv));
+  if (has_mla) {
+    if (mla_q_lat > 0) {
+      tensor("mla_q_lat", mla_q_lat);
+    }
+    tensor("mla_kv_a", mla_latent);
+    tensor("mla_c_kv", mla_kv_rank);
+    tensor("mla_kv_b_out", mla_kv_b_out);
+    tensor("mla_q_abs", mla_h_latent);
+    tensor("mla_latent_ctx", mla_h_latent);
+  }
+  tensor("mixer", std::max({q, gv, mla_v}));
   if (split_attention) {
     const bool strict_two_pass_attn = []() {
       const char *val = std::getenv("OMLX_M5_STRICT_TWO_PASS_ATTN");
@@ -173,9 +212,10 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
       c.full_attention_layers() > 0)
     tensor("attention_positions", 1, workspace_rows, 4);
   tensor("delta", h);
-  tensor("gate", std::max(multiply(f, assignments), shared_f));
-  tensor("up", std::max(multiply(f, assignments), shared_f));
-  tensor("product", std::max(multiply(f, assignments), shared_f));
+  const U64 mlp_buf_cols = std::max({multiply(f, assignments), shared_f, dense_f});
+  tensor("gate", mlp_buf_cols);
+  tensor("up", mlp_buf_cols);
+  tensor("product", mlp_buf_cols);
   tensor("sums", (width + 31) / 32, U64(workspace_rows) * assignments, 4);
   if (c.num_experts) {
     tensor("router", positive(c.num_experts));
@@ -221,7 +261,8 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
   }
   if (enable_w4a8_workspace) {
     const U64 a8_mp = ((U64(workspace_rows) + 63ULL) / 64ULL) * 64ULL;
-    const U64 raw_max_k = std::max({h, q, gv, f, shared_f});
+    const U64 raw_max_k =
+        std::max({h, q, gv, f, dense_f, shared_f, mla_q_lat, mla_kv_rank, mla_v});
     const U64 a8_k = ((raw_max_k + 63ULL) / 64ULL) * 64ULL;
     const U64 a8_groups = a8_k / 64ULL;
     append("a8_qa", multiply(a8_mp, a8_k));
@@ -230,7 +271,8 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
   }
   if (enable_w4a4_workspace) {
     const U64 a4_mp = ((U64(workspace_rows) + 63ULL) / 64ULL) * 64ULL;
-    const U64 raw_max_k = std::max({h, q, gv, f, shared_f});
+    const U64 raw_max_k =
+        std::max({h, q, gv, f, dense_f, shared_f, mla_q_lat, mla_kv_rank, mla_v});
     const U64 a4_k = ((raw_max_k + 127ULL) / 128ULL) * 128ULL;
     const U64 a4_tiles_m = a4_mp / 16ULL;
     const U64 a4_tiles_k = a4_k / 128ULL;
@@ -292,9 +334,9 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
   append("argmax_partials", 1024ULL);
   append("rms_sq_buf",
          std::max<U64>(
-             4096ULL,
+             8192ULL,
              multiply(add(multiply(U64(c.num_hidden_layers), 2ULL), 16ULL),
-                      32ULL)));
+                      64ULL)));
   append("moe_tg_done_buf",
          std::max<U64>(512ULL,
                        multiply(add(U64(c.num_hidden_layers), 16ULL), 32ULL)));
@@ -318,6 +360,11 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
                         U32(positive(c.head_dim)));
       append(prefix + ".0", kv_bytes, true);
       append(prefix + ".1", kv_bytes, true);
+    } else if (c.layer_types[layer] == LayerType::mla_attention) {
+      const U64 mla_cache_bytes =
+          multiply(multiply(U64(max_context), mla_latent), 2ULL);
+      append(prefix + ".0", mla_cache_bytes, true, true);
+      append(prefix + ".1", 256ULL, true, true);
     } else {
       append(prefix + ".0",
              multiply(multiply(gv, positive(c.linear_key_head_dim)), 4), true,

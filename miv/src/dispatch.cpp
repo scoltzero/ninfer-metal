@@ -13,7 +13,7 @@
 namespace omlx::m5 {
 namespace {
 
-constexpr std::array<std::string_view, 13> kFormats = {
+constexpr std::array<std::string_view, 15> kFormats = {
     "oq_affine_q3_g64_bf16_v1",
     "oq_affine_q3_g128_bf16_v1",
     "oq_affine_q4_g64_bf16_v1",
@@ -25,6 +25,8 @@ constexpr std::array<std::string_view, 13> kFormats = {
     "oq_affine_q8_g64_bf16_v1",
     "oq_affine_q8_g128_bf16_v1",
     "mxfp4_e2m1_g32_e8m0_v1",
+    "mivfp4_e2m1_g64_s16_v1",
+    "mivfp4_gauss_g64_s16_v1",
     "direct_bf16_v1",
     "direct_f16_v1",
 };
@@ -37,13 +39,20 @@ bool mxfp4(std::string_view format) {
   return format == "mxfp4_e2m1_g32_e8m0_v1";
 }
 
+bool mivfp4(std::string_view format) {
+  return format == "mivfp4_e2m1_g64_s16_v1" ||
+         format == "mivfp4_gauss_g64_s16_v1";
+}
+
 bool direct(std::string_view format) {
   return format == "direct_bf16_v1" || format == "direct_f16_v1";
 }
 
 bool expert_layout(std::string_view layout) {
   return layout == "oq_expert_rowsplit_k128_v1" ||
-         layout == "mx_expert_rowsplit_k128_v1";
+         layout == "mx_expert_rowsplit_k128_v1" ||
+         layout == "mivfp4_expert_nax_lane_g64_v2" ||
+         layout == "mivfp4_expert_rowsplit_g64_v1";
 }
 
 bool route_eligible(MetalExecutionRoute route,
@@ -85,6 +94,13 @@ void validate_layout(std::string_view format, std::string_view layout,
     return;
   }
   if (geometry == KernelGeometry::moe_expert) {
+    if (mivfp4(format)) {
+      if (layout != "mivfp4_expert_nax_lane_g64_v2" &&
+          layout != "mivfp4_expert_rowsplit_g64_v1") {
+        throw std::invalid_argument("MoE expert kernel requires expert layout");
+      }
+      return;
+    }
     const std::string_view expected = mxfp4(format)
                                           ? "mx_expert_rowsplit_k128_v1"
                                           : "oq_expert_rowsplit_k128_v1";
@@ -93,6 +109,11 @@ void validate_layout(std::string_view format, std::string_view layout,
     }
   } else if (expert_layout(layout)) {
     throw std::invalid_argument("non-expert kernel cannot use expert layout");
+  } else if (mivfp4(format)) {
+    if (layout != "mivfp4_nax_lane_g64_v2" &&
+        layout != "mivfp4_rowsplit_g64_v1") {
+      throw std::invalid_argument("kernel layout is unsupported");
+    }
   } else if (mxfp4(format)) {
     if (layout != "mx_rowsplit_k128_v1" &&
         layout != "mx_nax_tiled_bk128_v1") {

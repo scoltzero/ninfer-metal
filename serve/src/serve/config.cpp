@@ -985,9 +985,14 @@ std::optional<std::string> discover_default_serve_config_path() {
       return found;
     }
 
-    // 6) <repo_root>/omlx-extend/config/ninfer-metal.toml (build dir inside checkout)
+    // 6) <repo_root>/serve/config/ninfer-metal.toml (fallback omlx-extend/config/)
     std::filesystem::path cursor = *exe_dir;
     for (int depth = 0; depth < 6 && !cursor.empty(); ++depth) {
+      if (auto found = find_existing_config_file(cursor / "serve" /
+                                                 "config" / "ninfer-metal.toml");
+          found.has_value()) {
+        return found;
+      }
       if (auto found = find_existing_config_file(cursor / "omlx-extend" /
                                                  "config" / "ninfer-metal.toml");
           found.has_value()) {
@@ -1004,6 +1009,11 @@ std::optional<std::string> discover_default_serve_config_path() {
   else {
     std::filesystem::path cursor(OMLX_M5_DEFAULT_METALLIB_DIR);
     for (int depth = 0; depth < 6 && !cursor.empty(); ++depth) {
+      if (auto found = find_existing_config_file(cursor / "serve" /
+                                                 "config" / "ninfer-metal.toml");
+          found.has_value()) {
+        return found;
+      }
       if (auto found = find_existing_config_file(cursor / "omlx-extend" /
                                                  "config" / "ninfer-metal.toml");
           found.has_value()) {
