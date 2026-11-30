@@ -1250,6 +1250,12 @@ struct ModelField: Identifiable {
     ]
 
     static let miv = [
+        ModelField("ple_residency",
+                   String(localized: "settings.engram.storage", defaultValue: "Engram 存储位置"),
+                   String(localized: "settings.engram.detail", defaultValue: "Qwen3.8-Flash-Next 重载后生效。SSD 模式按需读取 N-gram 行。"),
+                   .choice([("auto", String(localized: "settings.engram.auto", defaultValue: "自动")),
+                            ("mmap", String(localized: "settings.engram.ssd", defaultValue: "SSD 按需读取")),
+                            ("resident", String(localized: "settings.engram.resident", defaultValue: "常驻统一内存"))])),
         ModelField("artifact","主模型权重文件","覆盖自动发现的 model.miv 或 model.omlxm5。",.file),
         ModelField("metallib_dir","Metal 着色器目录","选择此模型加载的预编译 Metal 内核目录。",.directory),
         ModelField("batch_mode","批处理","允许核心将兼容的并发请求组合到同一批次。",.choice([("on","开启"),("off","关闭")])),

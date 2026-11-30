@@ -515,6 +515,8 @@ public:
   [[nodiscard]] const MaterializedWeightView &head_weight() const;
   [[nodiscard]] std::vector<float> read_logits(std::uint32_t count) const;
   [[nodiscard]] std::vector<std::byte> read_last_logits_bf16() const;
+  [[nodiscard]] std::map<std::uint32_t, std::vector<std::uint32_t>>
+  read_qsa_selected_blocks() const;
   // Shared BF16 verify output; valid after verify and before commit/abort.
   [[nodiscard]] const MetalBuffer &verification_logits_buffer() const;
   [[nodiscard]] std::uint32_t last_logits_row() const;
@@ -557,6 +559,8 @@ public:
   void release_uma(QwenUmaContinuation &);
   void trim_uma_checkpoint_pool(std::size_t max_pooled_slabs = 0);
   void reset();
+  void prefetch_ple(std::span<const std::uint32_t> preceding,
+                    std::span<const std::uint32_t> upcoming) const;
   [[nodiscard]] std::uint32_t position() const;
   [[nodiscard]] const QwenForwardMemoryPlan &memory_plan() const;
 

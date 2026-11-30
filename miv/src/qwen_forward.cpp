@@ -10,11 +10,12 @@
 #include "lora_runtime.h"
 #include "moe_nax.h"
 #include "mxfp4_nax_cache.h"
+#include "omlx_m5/execution_contract.h"
+#include "omlx_m5/kv_page_pool.h"
+#include "qwen4_index.h"
 #include "silicon_tuning.h"
 #include "w4a4_nax.h"
 #include "w4a8_nax.h"
-#include "omlx_m5/execution_contract.h"
-#include "omlx_m5/kv_page_pool.h"
 
 #include <algorithm>
 #include <array>
@@ -756,6 +757,28 @@ public:
     token_ids = allocate("token_ids");
     hidden = allocate("hidden");
     norm = allocate("norm");
+    if (c.is_qwen4_exp) {
+      if (max_context / c.indexer_compress_ratio >
+          U32(c.indexer_budget / c.indexer_compress_ratio)) {
+        index_qk = allocate("index_qk");
+        index_query = allocate("index_query");
+        if (!feature_layers.empty())
+          index_taps = allocate("index_taps");
+        index_scores = allocate("index_scores");
+        index_selected = allocate("index_selected");
+      }
+      hc_hidden = allocate("hc_hidden");
+      hc_normed = allocate("hc_normed");
+      hc_up = allocate("hc_up");
+      hc_down = allocate("hc_down");
+      hc_inject = allocate("hc_inject");
+      if (!c.ple_layer_ids.empty()) {
+        ple_embed = allocate("ple_embed");
+        ple_key = allocate("ple_key");
+        ple_value = allocate("ple_value");
+        ple_tokens = allocate("ple_tokens");
+      }
+    }
     query = allocate("query");
     key = allocate("key");
     value = allocate("value");
@@ -797,6 +820,12 @@ public:
       router = allocate("router");
       route_ids = allocate("route_ids");
       route_scores = allocate("route_scores");
+      if (c.is_qwen4_exp) {
+        q4_unit_scores = allocate("qwen4_unit_scores");
+        const std::vector<std::uint16_t> ones(q4_unit_scores.bytes / 2, 0x3f80);
+        const_cast<MetalBuffer *>(q4_unit_scores.buffer)
+            ->write(std::as_bytes(std::span(ones)));
+      }
       expert_output = allocate("expert_output");
       routed = allocate("routed");
       if (c.shared_expert_intermediate_size > 0) {
@@ -913,6 +942,10 @@ public:
         embedding = weights.parent_view(stage.object_id);
       if (stage.role == "final_norm")
         final_norm = weights.parent_view(stage.object_id);
+      if (stage.role == "input_mix_weight_down")
+        final_hc_down = weights.parent_view(stage.object_id);
+      if (stage.role == "input_mix_weight_up")
+        final_hc_up = weights.parent_view(stage.object_id);
       if (stage.role == "lm_head")
         head = weights.parent_view(stage.object_id);
     }
@@ -922,6 +955,22 @@ public:
         kv_format_, 64U, U32(c.num_key_value_heads), U32(c.head_dim));
     for (const auto &layer : layers.layers()) {
       Block block{.type = layer.type, .moe = layer.moe, .layer_index = layer.layer};
+      if (index_qk.buffer && layer.type == LayerType::full_attention) {
+        const auto pre = "index." + std::to_string(layer.layer) + ".";
+        block.index_raw = allocate(pre + "raw");
+        block.index_pooled = allocate(pre + "pooled");
+      }
+      if (layer.ple) {
+        block.ple = layer.ple;
+        const std::string pre = "ple." + std::to_string(layer.layer) + ".";
+        block.indices = allocate(pre + "indices");
+        block.codes = allocate(pre + "codes");
+        block.scales = allocate(pre + "scales");
+        block.biases = allocate(pre + "biases");
+        block.conv_state = allocate(pre + "conv_state");
+        block.ple_resident =
+            weights.has_object(layer.ple->shards.front().object_id);
+      }
       for (const auto &stage : layer.stages)
         if (stage.object_id != UINT32_MAX)
           block.operands.emplace(stage.role,
@@ -1023,6 +1072,8 @@ public:
         }
       }
     }
+    if (c.is_qwen4_exp)
+      source_norm_offset = true;
     if (!source_norm_offset.has_value()) {
       const auto is_delta_norm_family = [](std::string_view type) {
         return type.starts_with("qwen3_5") || type.starts_with("qwen3_6") ||
@@ -1867,8 +1918,9 @@ public:
 
     reset();
 
-    if (!speculative_enabled && !inspect_routes_enabled &&
-        !inspect_tensors_workspace && feature_layers.empty() &&
+    if (!config.is_qwen4_exp && !speculative_enabled &&
+        !inspect_routes_enabled && !inspect_tensors_workspace &&
+        feature_layers.empty() &&
         context.capabilities().profile.compute_icb_eligible) {
       for (U32 slot_i = 0; slot_i < 2U; ++slot_i) {
         auto &ap = ar_pipe_[slot_i];
@@ -1893,7 +1945,7 @@ public:
         }
       }
     }
-    if (!shared_primary_ && !inspect_routes_enabled &&
+    if (!config.is_qwen4_exp && !shared_primary_ && !inspect_routes_enabled &&
         !inspect_tensors_workspace && workspace_rows_ >= 64U) {
       for (U32 slot_i = 0; slot_i < 2U; ++slot_i) {
         auto &pp = prefill_pipe_[slot_i];
@@ -5092,12 +5144,17 @@ public:
     U32 concat_gdn_ab_id = 0;
     U32 concat_gdn_qkvzab_id = 0;
     std::map<std::string, MaterializedWeightView> operands;
+    std::shared_ptr<const PleNgramTable> ple;
+    bool ple_resident = false;
+    Ref indices, codes, scales, biases, conv_state, index_raw, index_pooled;
     Ref state0, state1, history, replay_qkv, replay_keys, replay_decays,
         replay_deltas, kv_tail_q_ring;
     const MaterializedWeightView &get(const char *role) const {
       return operands.at(role);
     }
   };
+
+#include "qwen4_forward_ops.h"
 
   bool block_input_nax(const Block &block, U32 t,
                        std::optional<U32> explicit_t = {}) const {
@@ -5260,19 +5317,33 @@ public:
                                     U32(c.num_key_value_heads),
                                     U32(c.head_dim));
     const bool fuse_qk_kv_append_t1 =
-        (t == 1U) && dynamic_tokens && !pos_placeholder.has_value() &&
-        exact_attention && (slot_kv_fmt == KvStorageFormat::BFloat16) &&
+        !c.is_qwen4_exp && (t == 1U) && dynamic_tokens &&
+        !pos_placeholder.has_value() && exact_attention &&
+        (slot_kv_fmt == KvStorageFormat::BFloat16) &&
         (attn_pos_ref.buffer != nullptr) &&
         (!decoupled || kv_pos_ref.buffer != nullptr) &&
         !inspect_tensors_workspace && ((c.head_dim % 2U) == 0U);
     const bool fuse_qk_kv_append_affine4_t1 =
-        affine4_nax_ok && (t == 1U) && dynamic_tokens &&
+        !c.is_qwen4_exp && affine4_nax_ok && (t == 1U) && dynamic_tokens &&
         !pos_placeholder.has_value() && exact_attention &&
         (!decoupled || kv_pos_ref.buffer != nullptr) &&
-        !inspect_tensors_workspace &&
-        (c.head_dim == 256 || c.head_dim == 128);
+        !inspect_tensors_workspace && (c.head_dim == 256 || c.head_dim == 128);
     bool affine4_q_prepacked = false;
-    if (fuse_qk_kv_append_t1) {
+    if (c.is_qwen4_exp && !use_yarn) {
+      auto &post = e.emit(
+          "qwen_forward", "qwen4_qk_rope",
+          {.width = 64,
+           .height = U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+          {.width = 64}, {q_ref, k_ref, q_norm_ref, k_norm_ref});
+      e.dynamic(
+          post, 4,
+          words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
+                 U32(c.head_dim),
+                 U32(std::llround(c.head_dim * c.partial_rotary_factor)), t,
+                 q_out, q_head_stride, kv, U32(c.head_dim), pos_init, eps_word,
+                 word(float(c.rope_theta)), word(normalization_weight_offset)}),
+          tok_word_post, pos_word_post);
+    } else if (fuse_qk_kv_append_t1) {
       auto post_words = words(
           {U32(c.num_attention_heads), U32(c.num_key_value_heads),
            U32(c.head_dim),
@@ -5531,6 +5602,37 @@ public:
         pos_placeholder.has_value() ? std::optional<U32>{}
                                     : std::optional<U32>{4U};
 
+    if (c.is_qwen4_exp) {
+      const bool affine = slot_kv_fmt == KvStorageFormat::Affine4Group128;
+      if (affine || !fuse_qk_kv_append_t1) {
+        auto &app =
+            affine
+                ? e.emit(
+                      "qwen_forward", "omlx_m5_forward_paged_kv_append_affine4",
+                      {.width = 32, .height = U64(t) * c.num_key_value_heads},
+                      {.width = 32},
+                      {k_ref, v_ref, state_block.state0, state_block.state1,
+                       table_ref})
+                : e.emit("attention_postprocess", "omlx_m5_paged_kv_append",
+                         {.width = U64(t) * kv}, {.width = 128},
+                         {k_ref, v_ref, state_block.state0, state_block.state1,
+                          table_ref});
+        e.dynamic(app, 5, params, tok_word_attn, pos_word_attn);
+      }
+      auto &att = e.emit(
+          "qwen_forward", "qwen4_sparse_attention",
+          {.width = 32, .height = U64(t) * c.num_attention_heads},
+          {.width = 32},
+          {q_ref, gate_ref, state_block.state0, state_block.state1, mix_ref,
+           table_ref, index_selected.buffer ? index_selected : zero});
+      e.dynamic(att, 7, params, tok_word_attn, pos_word_attn);
+      e.constant(att, 8,
+                 words({U32(c.indexer_compress_ratio),
+                        U32(c.indexer_budget / c.indexer_compress_ratio),
+                        U32(affine), 0}));
+      e.profile.attention_kernel = "qwen4_sparse_attention";
+      return;
+    }
     const ChunkAttentionRoute default_attn_route =
         (sage2_enabled_ && t >= kFlashNaxPrefillMinTokens && c.head_dim == 256 &&
          kv_pos_ref.buffer != nullptr && sage2_kv_ws_.buffer != nullptr)
@@ -6277,7 +6379,7 @@ public:
         dynamic_tokens ? std::optional<U32>{0U} : std::optional<U32>{};
 
     const bool fused_verify_conv =
-        verify && t >= 1U && t <= 8U &&
+        verify && !c.is_qwen4_exp && t >= 1U && t <= 8U &&
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_SPEC_FUSION");
     if (verify && !fused_verify_conv) {
       copy(e, state_block.state1, state_block.history, state_block.state1.bytes);
@@ -6298,6 +6400,37 @@ public:
     const U32 vd = U32(c.linear_value_head_dim);
 
     const auto &out_w = block.get("gdn_out");
+    if (c.is_qwen4_exp) {
+      auto &conv_cmd =
+          e.emit("gdn_layer", "omlx_m5_qwen4_gdn_conv_silu", {.width = conv},
+                 {.width = 128}, {qkv_ref, conv_w, hist_ref, conv_ref});
+      e.dynamic(conv_cmd, 4, params, tok_w6);
+      if (verify) {
+        auto &rec =
+            e.emit("gdn_layer", "omlx_m5_qwen4_gdn_recurrent_record",
+                   {.width = 32, .height = gv}, {.width = 32},
+                   {conv_ref, a_ref, b_ref, a_log, dt_bias, state_block.state0,
+                    rec_ref, state_block.replay_keys, state_block.replay_decays,
+                    state_block.replay_deltas});
+        e.dynamic(rec, 10, params, tok_w6);
+      } else {
+        auto &rec = e.emit("gdn_layer", "omlx_m5_qwen4_gdn_recurrent",
+                           {.width = 32, .height = gv}, {.width = 32},
+                           {conv_ref, a_ref, b_ref, a_log, dt_bias,
+                            state_block.state0, rec_ref});
+        e.dynamic(rec, 7, params, tok_w6);
+      }
+      auto &gate =
+          e.emit("gdn_layer",
+                 c.gdn_gate_sigmoid ? "omlx_m5_qwen4_gdn_norm_gate"
+                                    : "omlx_m5_gdn_norm_gate",
+                 {.width = 32, .height = U64(t) * c.linear_num_value_heads},
+                 {.width = 32}, {rec_ref, z_ref, gdn_norm, mix_ref});
+      e.dynamic(gate, 4, params, tok_w6);
+      if (allow_f16_out && emit_gdn_out_linear)
+        linear(e, out_w, mix_ref, delta, h, gv);
+      return;
+    }
     const bool eff_out_w4a4 =
         out_w4a4 && !verify && can_w4a4_weight(out_w, h, gv);
     const bool eff_out_w4a8 =
@@ -7010,6 +7143,8 @@ public:
                      std::optional<U32> explicit_t = {}) {
     const U32 num_exp = U32(config.num_experts);
     const U32 top_k = U32(config.num_experts_per_token);
+    const Ref score_weights =
+        config.is_qwen4_exp ? q4_unit_scores : route_scores;
     if (w.parent_shape != std::vector<U64>{num_exp, n, k})
       throw std::invalid_argument("Qwen expert bank shape mismatch: " + w.name);
     const U32 t = explicit_t.value_or(e.profile.capacity);
@@ -7023,11 +7158,11 @@ public:
       x_in = fwht_scratch;
     }
     if (w.format == "direct_bf16_v1") {
-      auto &d = e.emit("qwen_forward", "omlx_m5_forward_bf16_expert_linear",
-                       {.width = U64((n + 3U) / 4U) * 128ULL,
-                        .height = U64(t) * top_k},
-                       {.width = 128U},
-                       {x_in, route_ids, route_scores, plane(w, "data"), y});
+      auto &d = e.emit(
+          "qwen_forward", "omlx_m5_forward_bf16_expert_linear",
+          {.width = U64((n + 3U) / 4U) * 128ULL, .height = U64(t) * top_k},
+          {.width = 128U},
+          {x_in, route_ids, score_weights, plane(w, "data"), y});
       e.dynamic(d, 5, params, tok_w5);
       e.record_weight(w, n, k, "direct_bf16_expert", "baseline", {},
                       "legacy_route_v1", {}, false, explicit_t);
@@ -7054,10 +7189,9 @@ public:
                           : U64(t) * top_k * ((n + 3) / 4) * 128};
     const MetalDispatchSize threads{.width = fallback ? 32U : 128U};
     if (w.format == "mxfp4_e2m1_g32_e8m0_v1") {
-      auto &d = e.emit(
-          "moe", function, grid, threads,
-          {x_in, route_ids, route_scores, plane(w, "data"), plane(w, "scale"),
-           y});
+      auto &d = e.emit("moe", function, grid, threads,
+                       {x_in, route_ids, score_weights, plane(w, "data"),
+                        plane(w, "scale"), y});
       e.dynamic(d, 6, params, tok_w5);
       e.record_weight(w, n, k, family, source,
                       diagnostic ? "explicit_p12_ab"
@@ -7076,7 +7210,7 @@ public:
         }
       }
       auto &d = e.emit("moe", fn, grid, threads,
-                       {x_in, route_ids, route_scores,
+                       {x_in, route_ids, score_weights,
                         moe_mivfp4_codes_plane(w), moe_mivfp4_ms_plane(w), y});
       e.dynamic(d, 6, params, tok_w5);
       e.record_weight(w, n, k, family, source,
@@ -7106,11 +7240,10 @@ public:
       e.dynamic(sum, 2, params, tok_w5);
       e.set_group_sum(sum_key);
     }
-    auto &d = e.emit(
-        "moe", function, grid, threads,
-        {x_in, route_ids, route_scores,
-         plane(w, bits == 8 ? "code" : "base_code"), high, plane(w, "scale"),
-         plane(w, "bias"), sums, y});
+    auto &d = e.emit("moe", function, grid, threads,
+                     {x_in, route_ids, score_weights,
+                      plane(w, bits == 8 ? "code" : "base_code"), high,
+                      plane(w, "scale"), plane(w, "bias"), sums, y});
     e.dynamic(d, 9, params, tok_w5);
     e.record_weight(w, n, k, family, source,
                     diagnostic ? "explicit_p12_ab"
@@ -7182,11 +7315,12 @@ public:
     if (input_is_a4 && !verify && !gw.has_fwht64() &&
         moe_w4a4_nax_runtime_eligible(context, libraries) &&
         ensure_a4_quant(e, norm, h, explicit_t) &&
-        emit_moe_w4a4_nax_ffn(e, moe_nax_ws, gw, uw, dw, w4a4_codes,
-                              w4a4_scales, w4a4_nax_mp(t), route_ids,
-                              route_scores, expert_output, reduced_out, t, h, f,
-                              top_k, num_exp, explicit_t, fused_router_logits,
-                              /*emit_reduce=*/false, w4a4_down_proj_)) {
+        emit_moe_w4a4_nax_ffn(
+            e, moe_nax_ws, gw, uw, dw, w4a4_codes, w4a4_scales, w4a4_nax_mp(t),
+            route_ids, config.is_qwen4_exp ? q4_unit_scores : route_scores,
+            expert_output, reduced_out, t, h, f, top_k, num_exp, explicit_t,
+            fused_router_logits,
+            /*emit_reduce=*/false, w4a4_down_proj_)) {
       wrote_expert_output = true;
       return true;
     }
@@ -7237,8 +7371,9 @@ public:
     if (t >= eff_moe_min_t && moe_nax_weight_eligible(gw, uw, dw, h, f)) {
       const Ref eff_in = ensure_moe_in();
       if (emit_moe_nax_ffn(e, moe_nax_ws, gw, uw, dw, eff_in, route_ids,
-                           route_scores, expert_output, reduced_out, t, h, f,
-                           top_k, num_exp, silicon_tuning.gpu_cores, explicit_t,
+                           config.is_qwen4_exp ? q4_unit_scores : route_scores,
+                           expert_output, reduced_out, t, h, f, top_k, num_exp,
+                           silicon_tuning.gpu_cores, explicit_t,
                            fused_router_logits, /*emit_reduce=*/false,
                            use_out64)) {
         wrote_expert_output = true;
@@ -7246,6 +7381,8 @@ public:
       }
     }
 
+    if (config.is_qwen4_exp || top_k > 8)
+      return false; // Older fused reducers have eight SIMD groups.
     const auto up_params =
         words({num_exp, top_k, f, h, U32(gw.padded_k), t, 0U, 0U});
     const auto down_params =
@@ -8004,10 +8141,17 @@ public:
     const bool has_sgate = has_shared && config.has_shared_expert_gate &&
                            block.operands.contains("moe_shared_gate");
     const bool use_deepseek_router =
-        (config.moe_scoring_func == "sigmoid") ||
-        block.operands.contains("moe_router_bias") ||
-        (config.moe_n_group > 1 && config.moe_topk_group < config.moe_n_group) ||
-        (config.routed_scaling_factor != 1.0) || !config.norm_topk_prob;
+        !config.is_qwen4_exp &&
+        ((config.moe_scoring_func == "sigmoid") ||
+         block.operands.contains("moe_router_bias") ||
+         (config.moe_n_group > 1 &&
+          config.moe_topk_group < config.moe_n_group) ||
+         (config.routed_scaling_factor != 1.0) || !config.norm_topk_prob);
+    if (config.is_qwen4_exp && !trace_routes && !moe_has_bypass &&
+        !moe_override &&
+        detail::forward::env_flag_enabled("OMLX_M5_QWEN4_MOE11") &&
+        qwen4_moe11(e, block))
+      return;
     const bool moe9_geom_ok =
         !use_deepseek_router &&
         (num_exp == 256U && top_k == 8U && has_shared && has_sgate);
@@ -8284,10 +8428,14 @@ public:
                        word(float(config.routed_scaling_factor))}),
                 tok_w0);
     } else if (!fuse_router_nax) {
-      auto &route = e.emit("qwen_forward", "omlx_m5_forward_router_topk_logits",
-                           {.width = 32, .height = t}, {.width = 32},
-                           {router, route_ids, route_scores});
-      e.dynamic(route, 3, words({t, num_exp, top_k, 1U}), tok_w0);
+      auto &route =
+          e.emit("qwen_forward",
+                 config.is_qwen4_exp ? "qwen4_router"
+                                     : "omlx_m5_forward_router_topk_logits",
+                 {.width = 32, .height = t}, {.width = 32},
+                 {router, route_ids, route_scores});
+      e.dynamic(route, 3,
+                words({t, num_exp, top_k, U32(config.norm_topk_prob)}), tok_w0);
     }
     if (trace_routes) {
       auto &trace = e.emit("qwen_forward", "omlx_m5_forward_capture_routes",
@@ -8326,6 +8474,12 @@ public:
       expert_linear(e, block.get("moe_expert_down"), product, expert_output, h,
                     f, true, explicit_t);
       wrote_expert_output = true;
+    }
+    if (config.is_qwen4_exp && wrote_expert_output) {
+      auto &scale = e.emit("qwen_forward", "qwen4_weight_experts",
+                           {.width = U64(t) * top_k * h}, {.width = 128},
+                           {expert_output, route_scores});
+      e.dynamic(scale, 2, words({t, top_k, h, 0}), tok_w0);
     }
     if (!has_shared) {
       if (wrote_expert_output) {
@@ -8417,7 +8571,9 @@ public:
              explicit_t);
       if (wrote_expert_output) {
         auto &combine =
-            e.emit("mlp", "omlx_m5_moe_topk_shared_combine",
+            e.emit(config.is_qwen4_exp ? "qwen_forward" : "mlp",
+                   config.is_qwen4_exp ? "qwen4_shared_combine"
+                                       : "omlx_m5_moe_topk_shared_combine",
                    {.width = U64(t) * h}, {.width = 128},
                    {expert_output, shared, shared_gate, delta});
         e.dynamic(combine, 4, words({t, top_k, h, 0}), tok_w0);
@@ -8781,17 +8937,20 @@ public:
     embedding_lookup(e, embedding,
                      custom_token_ids.buffer ? custom_token_ids : token_ids,
                      hidden, zero, v, h);
+    if (config.is_qwen4_exp)
+      qwen4_layers(e, verify, split, context_envelope,
+                   custom_token_ids.buffer ? custom_token_ids : token_ids);
     const bool extract_last_row_head =
         !verify && !defer_sample && !inspect_tensors_workspace && t > 8U;
     const bool nax_head =
-        !has_bypass_lora(head) &&
-        use_mxfp4_nax_for_weight(head, extract_last_row_head ? 1U : t) &&
-        [&] {
+        !config.is_qwen4_exp && !has_bypass_lora(head) &&
+        use_mxfp4_nax_for_weight(head, extract_last_row_head ? 1U : t) && [&] {
           const auto *tw = mxfp4_nax_cache->find(head.object_id);
           return tw && tw->n == v && tw->k == h;
         }();
-    const bool layer_w4a4 = use_w4a4_prefill(e, verify);
-    const bool layer_w4a8 = !layer_w4a4 && use_w4a8_prefill(e, verify);
+    const bool layer_w4a4 = !config.is_qwen4_exp && use_w4a4_prefill(e, verify);
+    const bool layer_w4a8 =
+        !config.is_qwen4_exp && !layer_w4a4 && use_w4a8_prefill(e, verify);
     if (layer_w4a4) {
       e.profile.used_w4a4 = true;
     }
@@ -8903,7 +9062,10 @@ public:
                                   2U};
     };
     U32 layer_index = 0;
-    for (const auto &block : blocks) {
+    const auto single_stream_blocks = config.is_qwen4_exp
+                                          ? std::span<const Block>{}
+                                          : std::span<const Block>(blocks);
+    for (const auto &block : single_stream_blocks) {
       const bool in_f16 =
           !layer_w4a4 && !layer_w4a8 && block_input_nax(block, t);
       const bool mlp_f16 =
@@ -9114,17 +9276,19 @@ public:
       Ref last_hidden{delta.buffer, 0, mul(h, 2)};
       Ref last_norm{norm.buffer, 0, mul(h, 2)};
       Ref row0_logits{logits.buffer, 0, mul(v, 2)};
-      auto &extract =
-          e.emit("qwen_forward", "omlx_m5_forward_last_row", {.width = h},
-                 {.width = 256}, {hidden, last_hidden});
+      auto &extract = e.emit(
+          "qwen_forward", "omlx_m5_forward_last_row", {.width = h},
+          {.width = 256}, {config.is_qwen4_exp ? norm : hidden, last_hidden});
       e.dynamic(extract, 2, words({t, h}), 0);
       if (nax_head) {
         normalize_f16(e, final_norm, last_hidden, f16_norm, 1U);
         linear_from_f16(e, head, f16_norm, f16_ones_scale, row0_logits, v, h,
                         1U);
       } else {
-        normalize(e, final_norm, last_hidden, last_norm, 1U);
-        linear(e, head, last_norm, row0_logits, v, h, 1U);
+        if (!config.is_qwen4_exp)
+          normalize(e, final_norm, last_hidden, last_norm, 1U);
+        linear(e, head, config.is_qwen4_exp ? last_hidden : last_norm,
+               row0_logits, v, h, 1U);
       }
       sample_logits = row0_logits;
     } else {
@@ -9381,6 +9545,11 @@ public:
   Profile compile_inspect_norm() {
     const U32 cap = workspace_rows_;
     Encoder e(context, libraries, cap, "qwen.inspect_norm" + plan_key_suffix());
+    if (config.is_qwen4_exp) {
+      e.begin_stage("head");
+      hc_read(e, final_norm, final_hc_down, final_hc_up, nullptr);
+      return e.finish();
+    }
     auto &d = e.emit("rmsnorm_projection", "omlx_m5_rmsnorm_a16",
                      {.width = 128, .height = cap}, {.width = 128},
                      {hidden, direct(final_norm, h), norm});
@@ -17080,7 +17249,11 @@ public:
   Ref route_trace, router_logits_trace, router_scores_trace;
   Ref router, route_ids, route_scores, expert_output, routed, shared,
       shared_gate;
-  MaterializedWeightView embedding, final_norm, head;
+  MaterializedWeightView embedding, final_norm, head, final_hc_down,
+      final_hc_up;
+  Ref hc_hidden, hc_normed, hc_down, hc_up, hc_inject;
+  Ref ple_embed, ple_key, ple_value, ple_tokens, q4_unit_scores;
+  Ref index_qk, index_query, index_scores, index_selected, index_taps;
   std::vector<Block> blocks;
   std::unique_ptr<KvPagePool> page_pool;
   mutable std::map<U64, std::vector<U32>> lease_pages_;
@@ -17513,6 +17686,15 @@ bool QwenForward::supports_config(const QwenModelConfig &config,
       rotary_dim > config.head_dim) {
     return fail("rotary_dim must be a positive even integer <= head_dim");
   }
+  if (config.is_qwen4_exp &&
+      (config.hc_count < 2 || config.hc_lowrank <= 0 ||
+       config.indexer_n_heads < 1 || config.indexer_kv_heads != 1 ||
+       config.indexer_head_dim < rotary_dim || config.indexer_budget < 1 ||
+       config.indexer_compress_ratio < 1 ||
+       config.indexer_budget % config.indexer_compress_ratio ||
+       config.linear_key_head_dim > 256)) {
+    return fail("invalid Qwen4 hyper-connection, QSA or GDN geometry");
+  }
   if (!std::isfinite(config.rms_norm_eps) || config.rms_norm_eps <= 0.0 ||
       !std::isfinite(config.rope_theta) || config.rope_theta <= 0.0) {
     return fail("rms_norm_eps and rope_theta must be positive finite values");
@@ -17536,13 +17718,14 @@ bool QwenForward::supports_config(const QwenModelConfig &config,
     }
   }
   if (config.num_experts < 0 || config.num_experts == 1 ||
-      config.num_experts > 256) {
-    return fail("num_experts must be 0 (dense) or in 2..256");
+      config.num_experts > (config.is_qwen4_exp ? 512 : 256)) {
+    return fail("num_experts exceeds supported routing geometry");
   }
   if (config.num_experts >= 2) {
-    if (config.num_experts_per_token < 1 || config.num_experts_per_token > 8 ||
+    if (config.num_experts_per_token < 1 ||
+        config.num_experts_per_token > (config.is_qwen4_exp ? 16 : 8) ||
         config.num_experts_per_token > config.num_experts) {
-      return fail("num_experts_per_token must be in 1..8 and <= num_experts");
+      return fail("num_experts_per_token exceeds supported routing geometry");
     }
     if (config.shared_expert_intermediate_size < 0 ||
         (config.shared_expert_intermediate_size > 0 &&
@@ -17586,12 +17769,33 @@ QwenForward::~QwenForward() = default;
 QwenForward::QwenForward(QwenForward &&) noexcept = default;
 QwenForward &QwenForward::operator=(QwenForward &&) noexcept = default;
 void QwenForward::reset() { impl_->reset(); }
+void QwenForward::prefetch_ple(std::span<const U32> preceding,
+                               std::span<const U32> upcoming) const {
+  const auto &p = *impl_;
+  if (!p.ple_tokens.buffer || upcoming.empty())
+    return;
+  for (const auto &b : p.blocks) {
+    if (!b.ple || b.ple_resident)
+      continue;
+    const auto n = std::min<size_t>(p.config.ngram_size - 1, preceding.size());
+    std::vector<U32> history(p.config.ngram_size - 1,
+                             U32(p.config.eos_token_id));
+    std::copy(preceding.end() - n, preceding.end(), history.end() - n);
+    auto eos =
+        std::find(history.rbegin(), history.rend(), U32(p.config.eos_token_id));
+    if (eos != history.rend())
+      std::fill(history.begin(), eos.base(), U32(p.config.eos_token_id));
+    b.ple->advise_rows(b.ple->indices(upcoming, history));
+  }
+}
 U32 QwenForward::position() const { return impl_->next_position; }
 U32 QwenForward::ar_virtual_position() const noexcept {
   return impl_->next_position + impl_->ar_in_flight_count_;
 }
 bool QwenForward::can_pipeline_ar(
     const GpuSamplingOptions &sampling) const noexcept {
+  if (impl_->config.is_qwen4_exp)
+    return false;
   const auto &p = *impl_;
   if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_ASYNC_AR"))
     return false;
@@ -17779,6 +17983,8 @@ void QwenForward::drain_ar_step(QwenAsyncArStep &&step) {
 }
 
 bool QwenForward::can_pipeline_prefill(std::size_t count) const noexcept {
+  if (impl_->config.is_qwen4_exp)
+    return false;
   const auto &p = *impl_;
   if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_ASYNC_PREFILL"))
     return false;
@@ -18060,6 +18266,7 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
 
   const U32 start_pos = p.next_position;
   p.last_trace_tokens = 0U;
+  p.stage_ple(tokens, p.next_position);
   std::fill_n(p.token_staging.begin(), profile.capacity, 0U);
   std::copy(tokens.begin(), tokens.end(), p.token_staging.begin());
   const_cast<MetalBuffer *>(pp.token_ids.buffer)
@@ -18337,6 +18544,7 @@ QwenPreparedStep QwenForward::prepare_batch(std::span<const U32> tokens,
     throw std::out_of_range("Qwen batch profile envelope unavailable");
   p.last_trace_tokens = 0;
   auto &profile = *found;
+  p.stage_ple(tokens, p.next_position);
   std::fill_n(p.token_staging.begin(), profile.capacity, 0);
   std::copy(tokens.begin(), tokens.end(), p.token_staging.begin());
   const_cast<MetalBuffer *>(p.token_ids.buffer)
@@ -18445,6 +18653,8 @@ QwenForwardResult QwenForward::verify(std::span<const U32> tokens,
 }
 
 bool QwenForward::can_enqueue_verify(std::size_t count) const noexcept {
+  if (impl_->config.is_qwen4_exp)
+    return false;
   const auto &p = *impl_;
   if (!p.speculative_enabled || p.pending_verify != 0U ||
       p.ar_in_flight_count_ != 0U || p.prefill_in_flight_count_ != 0U ||
@@ -18689,6 +18899,7 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
   const U32 start_pos = p.next_position;
   p.last_trace_tokens = 0;
   auto &profile = *selected_profile;
+  p.stage_ple(tokens, p.next_position);
   std::fill_n(p.token_staging.begin(), profile.capacity, 0);
   std::copy(tokens.begin(), tokens.end(), p.token_staging.begin());
   const_cast<MetalBuffer *>(p.token_ids.buffer)
@@ -19128,6 +19339,26 @@ std::uint32_t QwenForward::last_logits_row() const {
     throw std::logic_error("Qwen committed last logits unavailable");
   return p.last_logits_row;
 }
+std::map<std::uint32_t, std::vector<std::uint32_t>>
+QwenForward::read_qsa_selected_blocks() const {
+  const auto &p = *impl_;
+  std::map<U32, std::vector<U32>> result;
+  if (!p.index_taps.buffer ||
+      p.next_position / U32(p.config.indexer_compress_ratio) <=
+          U32(p.config.indexer_budget / p.config.indexer_compress_ratio))
+    return result;
+  const U32 k = p.config.indexer_budget / p.config.indexer_compress_ratio;
+  for (size_t i = 0; i < p.feature_layers.size(); ++i) {
+    const auto layer = p.feature_layers[i];
+    if (p.blocks[layer].index_raw.buffer) {
+      const auto data = p.index_taps.buffer->view(i * k * 4, k * 4);
+      result[layer].resize(k);
+      std::memcpy(result[layer].data(), data.data(), data.size());
+    }
+  }
+  return result;
+}
+
 std::vector<std::byte> QwenForward::read_last_logits_bf16() const {
   const auto &p = *impl_;
   const U64 row_bytes = mul(p.v, 2);
@@ -19143,7 +19374,8 @@ const MetalBuffer &QwenForward::normed_hidden_buffer() const {
   return *impl_->norm.buffer;
 }
 const MetalBuffer &QwenForward::trunk_hidden_buffer() const {
-  return *impl_->hidden.buffer;
+  return *(impl_->config.is_qwen4_exp ? impl_->hc_hidden.buffer
+                                      : impl_->hidden.buffer);
 }
 const MaterializedWeightView &QwenForward::final_norm_weight() const {
   return impl_->final_norm;
@@ -19261,9 +19493,8 @@ std::string_view QwenForward::execution_identity() const {
 U64 QwenForward::non_kv_checkpoint_bytes() const {
   const auto &p = *impl_;
   U64 bytes = p.execution_identity.size() + 64;
-  for (const auto &block : p.blocks)
-    if (!p.block_uses_kv_page_pool(block))
-      bytes += block.state0.bytes + block.state1.bytes;
+  for (auto ref : p.checkpoint_recurrent_refs(p.next_position))
+    bytes += ref.bytes;
   if (p.feature_history.buffer && p.feature_ring_rows_) {
     const U32 rows = std::min<U32>(p.next_position, p.feature_ring_rows_);
     bytes += U64(rows) * p.feature_layers.size() * p.h * 2;
@@ -19309,12 +19540,8 @@ QwenContinuation QwenForward::checkpoint() const {
   snapshot.owner_id = p.owner_id;
   snapshot.position = p.next_position;
   snapshot.accounted_bytes = checkpoint_bytes();
-  for (const auto &block : p.blocks) {
-    if (p.block_uses_kv_page_pool(block))
-      continue;
-    for (const auto ref : {block.state0, block.state1}) {
-      snapshot.recurrent.push_back(ref.buffer->read(ref.offset, ref.bytes));
-    }
+  for (const auto ref : p.checkpoint_recurrent_refs(snapshot.position)) {
+    snapshot.recurrent.push_back(ref.buffer->read(ref.offset, ref.bytes));
   }
   if (p.feature_history.buffer && p.feature_ring_rows_) {
     const U32 rows = std::min<U32>(snapshot.position, p.feature_ring_rows_);
@@ -19338,14 +19565,10 @@ void QwenForward::restore(const QwenContinuation &snapshot) {
       bool(snapshot.kv_lease) != bool(p.page_pool))
     throw std::invalid_argument("Qwen continuation identity/frontier invalid");
   std::size_t index = 0;
-  for (const auto &block : p.blocks) {
-    if (p.block_uses_kv_page_pool(block))
-      continue;
-    for (const auto ref : {block.state0, block.state1}) {
-      if (index >= snapshot.recurrent.size() ||
-          snapshot.recurrent[index++].size() != ref.bytes)
-        throw std::invalid_argument("Qwen continuation recurrent geometry");
-    }
+  for (const auto ref : p.checkpoint_recurrent_refs(snapshot.position)) {
+    if (index >= snapshot.recurrent.size() ||
+        snapshot.recurrent[index++].size() != ref.bytes)
+      throw std::invalid_argument("Qwen continuation recurrent geometry");
   }
   const U32 feat_rows =
       p.feature_ring_rows_
@@ -19363,13 +19586,9 @@ void QwenForward::restore(const QwenContinuation &snapshot) {
     if (p.page_pool)
       p.page_pool->restore_prefix(snapshot.kv_lease);
     index = 0;
-    for (const auto &block : p.blocks) {
-      if (p.block_uses_kv_page_pool(block))
-        continue;
-      for (const auto ref : {block.state0, block.state1})
-        const_cast<MetalBuffer *>(ref.buffer)
-            ->write(snapshot.recurrent[index++], ref.offset);
-    }
+    for (const auto ref : p.checkpoint_recurrent_refs(snapshot.position))
+      const_cast<MetalBuffer *>(ref.buffer)
+          ->write(snapshot.recurrent[index++], ref.offset);
     if (p.feature_history.buffer && feature_bytes)
       const_cast<MetalBuffer *>(p.feature_history.buffer)
           ->write(snapshot.feature_history);
@@ -19403,14 +19622,10 @@ void QwenForward::restore_shared(const QwenContinuation &snapshot,
     throw std::invalid_argument("Qwen cross-slot continuation identity invalid");
 
   std::size_t index = 0;
-  for (const auto &block : p.blocks) {
-    if (p.block_uses_kv_page_pool(block))
-      continue;
-    for (const auto ref : {block.state0, block.state1}) {
-      if (index >= snapshot.recurrent.size() ||
-          snapshot.recurrent[index++].size() != ref.bytes)
-        throw std::invalid_argument("Qwen cross-slot recurrent geometry");
-    }
+  for (const auto ref : p.checkpoint_recurrent_refs(snapshot.position)) {
+    if (index >= snapshot.recurrent.size() ||
+        snapshot.recurrent[index++].size() != ref.bytes)
+      throw std::invalid_argument("Qwen cross-slot recurrent geometry");
   }
   const U32 feat_rows =
       p.feature_ring_rows_
@@ -19487,13 +19702,9 @@ void QwenForward::restore_shared(const QwenContinuation &snapshot,
     }
 
     index = 0;
-    for (const auto &block : p.blocks) {
-      if (p.block_uses_kv_page_pool(block))
-        continue;
-      for (const auto ref : {block.state0, block.state1})
-        const_cast<MetalBuffer *>(ref.buffer)
-            ->write(snapshot.recurrent[index++], ref.offset);
-    }
+    for (const auto ref : p.checkpoint_recurrent_refs(snapshot.position))
+      const_cast<MetalBuffer *>(ref.buffer)
+          ->write(snapshot.recurrent[index++], ref.offset);
     if (p.feature_history.buffer && feature_bytes)
       const_cast<MetalBuffer *>(p.feature_history.buffer)
           ->write(snapshot.feature_history);
@@ -19537,16 +19748,14 @@ void QwenForward::import_shared_prefix(const QwenSharedPrefixState &state) {
   }
   if (!state.recurrent.empty()) {
     std::size_t index = 0;
-    for (const auto &block : p.blocks) {
-      if (block.type == LayerType::full_attention)
-        continue;
-      for (const auto ref : {block.state0, block.state1}) {
-        if (index >= state.recurrent.size() ||
-            state.recurrent[index].size() != ref.bytes)
-          throw std::invalid_argument("Qwen shared prefix recurrent geometry");
-        const_cast<MetalBuffer *>(ref.buffer)
-            ->write(state.recurrent[index++], ref.offset);
-      }
+    const auto refs = p.checkpoint_recurrent_refs(state.position);
+    if (refs.size() != state.recurrent.size())
+      throw std::invalid_argument("Qwen shared prefix recurrent count");
+    for (const auto ref : refs) {
+      if (state.recurrent[index].size() != ref.bytes)
+        throw std::invalid_argument("Qwen shared prefix recurrent geometry");
+      const_cast<MetalBuffer *>(ref.buffer)
+          ->write(state.recurrent[index++], ref.offset);
     }
   }
   if (p.feature_history.buffer && !state.feature_history.empty()) {
@@ -19595,15 +19804,11 @@ UmaSlabLayout compute_uma_slab_layout(const ImplType &p, U32 position) {
   layout.gdn_refs.reserve(p.blocks.size() * 2);
   layout.gdn_slab_offsets.reserve(p.blocks.size() * 2);
   U64 cursor = 0;
-  for (const auto &block : p.blocks) {
-    if (p.block_uses_kv_page_pool(block))
-      continue;
-    for (const auto ref : {block.state0, block.state1}) {
-      layout.gdn_refs.push_back(ref);
-      layout.gdn_slab_offsets.push_back(cursor);
-      layout.recurrent_bytes += ref.bytes;
-      cursor += align_uma_slice_256(ref.bytes);
-    }
+  for (const auto ref : p.checkpoint_recurrent_refs(position)) {
+    layout.gdn_refs.push_back(ref);
+    layout.gdn_slab_offsets.push_back(cursor);
+    layout.recurrent_bytes += ref.bytes;
+    cursor += align_uma_slice_256(ref.bytes);
   }
   const U32 feat_rows =
       (p.feature_history.buffer && p.feature_ring_rows_)
@@ -19644,10 +19849,14 @@ void execute_uma_slab_copy(const ImplType &p, const UmaSlabLayout &layout,
   invocations.reserve(2);
 
   if (!layout.gdn_refs.empty()) {
-    if (!p.uma_gdn_copy_plan_.has_value()) {
+    if (p.config.is_qwen4_exp || !p.uma_gdn_copy_plan_.has_value()) {
       ensure_copy_pso();
       MetalCommandPlanDescriptor desc;
       desc.key = "qwen.uma.gdn_copy." + std::to_string(p.owner_id);
+      if (p.config.is_qwen4_exp) {
+        for (auto ref : layout.gdn_refs)
+          desc.key += "." + std::to_string(ref.bytes);
+      }
       desc.icb_qualified = false;
       desc.dispatches.reserve(layout.gdn_refs.size());
       for (std::size_t i = 0; i < layout.gdn_refs.size(); ++i) {

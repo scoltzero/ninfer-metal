@@ -51,6 +51,9 @@ private:
   friend MoeRouterTop8Plan
   prepare_moe_router_top8(const MetalContext &, const std::filesystem::path &,
                           std::uint32_t);
+  friend MoeRouterTop8Plan
+  prepare_moe_router_topk(const MetalContext &, const std::filesystem::path &,
+                          std::uint32_t, std::uint32_t, std::uint32_t);
   friend MetalSubmission execute_moe_router_top8(const MetalContext &,
                                                  const MoeRouterTop8Plan &,
                                                  const MetalBuffer &,
@@ -66,10 +69,21 @@ prepare_moe_router_top8(const MetalContext &context,
                         const std::filesystem::path &metallib,
                         std::uint32_t tokens);
 
+using MoeRouterPlan = MoeRouterTop8Plan;
+[[nodiscard]] MoeRouterPlan prepare_moe_router_topk(
+    const MetalContext &context, const std::filesystem::path &metallib,
+    std::uint32_t tokens, std::uint32_t experts, std::uint32_t top_k);
 [[nodiscard]] MetalSubmission execute_moe_router_top8(
     const MetalContext &context, const MoeRouterTop8Plan &plan,
     const MetalBuffer &probabilities, std::uint64_t probability_offset,
     const MoeRouteView &output);
+
+[[nodiscard]] inline MetalSubmission
+execute_moe_router_topk(const MetalContext &context, const MoeRouterPlan &plan,
+                        const MetalBuffer &probabilities, std::uint64_t offset,
+                        const MoeRouteView &out) {
+  return execute_moe_router_top8(context, plan, probabilities, offset, out);
+}
 
 enum class MoeExpertFamily {
   grouped_a16,

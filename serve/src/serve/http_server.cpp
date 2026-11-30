@@ -1050,6 +1050,13 @@ struct ServeHttpServer::Impl {
       model["prefill_ane_inactive_reason"] = stats.prefill_ane_inactive_reason;
     if (stats.kv_arch_adapter_reported)
       model["kv_arch_adapter"] = stats.kv_arch_adapter;
+    if (!stats.ple_residency_effective.empty()) {
+      model["ple_residency_effective"] = stats.ple_residency_effective;
+      model["ple_table_bytes"] = stats.ple_table_bytes;
+      model["ple_resident_bytes"] = stats.ple_resident_bytes;
+      model["ple_rows_read"] = stats.ple_rows_read;
+      model["ple_read_bytes"] = stats.ple_read_bytes;
+    }
     if (!model.contains("kv_accel_mode") && !stats.kv_accel_mode.empty() &&
         (stats.kv_arch_adapter_reported || stats.kv_accel_effective_reported ||
          stats.kv_accel_active_reported || stats.kv_accel_reason_reported ||

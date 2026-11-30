@@ -56,6 +56,9 @@ struct QwenTopologyDescriptor {
   std::uint32_t top_k = 0;
   std::uint32_t max_context = 0;
   std::uint32_t kv_page_tokens = 64;
+  std::uint32_t hc_count = 1, indexer_budget = 0;
+  bool gdn_gate_sigmoid = false;
+  std::vector<std::int32_t> ple_layer_ids;
   std::vector<TopologyDispatchRecord> dispatches;
   std::vector<MetalCommandRangeDescriptor> ranges;
   std::string signature;

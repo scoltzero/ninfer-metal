@@ -316,12 +316,14 @@ struct CliOptions {
   std::filesystem::path tokens_file;
   std::vector<std::uint32_t> tokens_inline;
   std::filesystem::path out_file;
-  std::filesystem::path logits_out;
+  std::filesystem::path logits_out, layer_features_out, qsa_blocks_out;
+  std::vector<std::uint32_t> capture_layers;
   std::filesystem::path compare_logits;
   std::filesystem::path ref_logits;
   std::filesystem::path cand_logits;
 
   std::string kv_dtype = "affine4_g128";
+  std::string ple_residency = "auto";
   std::string sampling_contract = kDefaultServingSamplingContract;
   std::uint32_t max_context = 32768;
   std::uint32_t chunk_size = 512;
@@ -371,6 +373,10 @@ Common options:
   --tokens-file PATH               JSON file containing [int,...] or {"tokens":[int,...]}
   --tokens ID,ID,...               Comma-separated token IDs
   --out PATH                       Optional JSON output file (in addition to stdout)
+  --ple-residency auto|resident|mmap  Qwen4 Engram residency
+  --qsa-blocks-out PATH            Selected QSA blocks for captured layers (JSON)
+  --capture-layers ID,ID,...       Layer activations to capture for numeric comparison
+  --layer-features-out PATH        Binary float32 features for the final prompt token
   --logits-out PATH                Optional binary float32 dump of final-token logits
   --compare-logits PATH            Optional reference float32 logits for cosine/KL check
   --ref PATH --cand PATH           Binary float32 logit files for compare-logits mode
@@ -435,6 +441,17 @@ CliOptions parse_args(int argc, char **argv) {
       o.mode = value();
     } else if (key == "--model-dir") {
       o.model_dir = serve::expand_user_path(value());
+    } else if (key == "--capture-layers") {
+      std::stringstream list(value());
+      std::string item;
+      while (std::getline(list, item, ','))
+        o.capture_layers.push_back(parse_u32(item, "--capture-layers"));
+    } else if (key == "--qsa-blocks-out") {
+      o.qsa_blocks_out = value();
+    } else if (key == "--layer-features-out") {
+      o.layer_features_out = value();
+    } else if (key == "--ple-residency") {
+      o.ple_residency = value();
     } else if (key == "--artifact") {
       o.artifact = serve::expand_user_path(value());
     } else if (key == "--metallib-dir" || key == "--kernel-dir") {
@@ -643,9 +660,11 @@ std::unique_ptr<LoadedModel> load_forward_model(const CliOptions &o,
   loaded->context.emplace(MetalContext::create());
   auto artifact = ArtifactModel::open(loaded->artifact_path, false);
   artifact.verify_payload();
-  auto mat_plan = plan_model_materialization(
-      artifact, *loaded->context,
-      {.components = {ModelComponent::text}, .require_verified_payload = true});
+  auto mat_plan =
+      plan_model_materialization(artifact, *loaded->context,
+                                 {.components = {ModelComponent::text},
+                                  .require_verified_payload = true,
+                                  .ple_residency = o.ple_residency});
   loaded->weights.emplace(
       materialize_model(artifact, std::move(mat_plan), *loaded->context));
   loaded->layers.emplace(
@@ -694,11 +713,11 @@ std::unique_ptr<LoadedModel> load_forward_model(const CliOptions &o,
   };
   loaded->forward = std::make_unique<QwenForward>(
       *loaded->context, *loaded->weights, *loaded->layers, loaded->config,
-      max_context, loaded->metallib_dir, std::span<const std::uint32_t>{},
-      false, false, cap.device_name == "Apple M4", std::nullopt,
-      apple9_or_newer, false, std::nullopt, lin_policy, loaded->contract,
-      attn_policy, false, o.kv_dtype, nullptr, enable_flash_nax_prefill, 0U,
-      nullptr, nullptr, pf_opts);
+      max_context, loaded->metallib_dir, o.capture_layers, false, false,
+      cap.device_name == "Apple M4", std::nullopt, apple9_or_newer, false,
+      std::nullopt, lin_policy, loaded->contract, attn_policy, false,
+      o.kv_dtype, nullptr, enable_flash_nax_prefill, 0U, nullptr, nullptr,
+      pf_opts);
 
   loaded->load_wall_s =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
@@ -1097,6 +1116,17 @@ int run_prefill_logits(const CliOptions &o) {
     pf_tel = loaded->forward->prefill_telemetry();
   }
 
+  if (!o.layer_features_out.empty())
+    write_float_binary(o.layer_features_out, last_res.layer_features);
+  if (!o.qsa_blocks_out.empty()) {
+    Json blocks = Json::object();
+    for (const auto &[layer, selected] :
+         loaded->forward->read_qsa_selected_blocks())
+      blocks[std::to_string(layer)] = selected;
+    std::ofstream out(o.qsa_blocks_out);
+    if (!(out << blocks.dump()))
+      throw std::runtime_error("unable to write selected QSA blocks");
+  }
   const auto last_stats = compute_row_stats(last_res.logits);
   if (!o.logits_out.empty()) {
     write_float_binary(o.logits_out, last_res.logits);

@@ -74,6 +74,7 @@ NB_MODULE(omlx_m5_native, module) {
       .def_rw("max_context", &LoadOptions::max_context)
       .def_rw("speculative", &LoadOptions::speculative)
       .def_rw("kv_dtype", &LoadOptions::kv_dtype)
+      .def_rw("ple_residency", &LoadOptions::ple_residency)
       .def_rw("prefill_engine", &LoadOptions::prefill_engine)
       .def_rw("prefill_linear_mode", &LoadOptions::prefill_linear_mode)
       .def_rw("prefill_attention_mode", &LoadOptions::prefill_attention_mode)
@@ -146,6 +147,11 @@ NB_MODULE(omlx_m5_native, module) {
       .def_ro("max_context", &StatsReport::max_context)
       .def_ro("max_concurrency", &StatsReport::max_concurrency)
       .def_ro("kv_dtype", &StatsReport::kv_dtype)
+      .def_ro("ple_residency_effective", &StatsReport::ple_residency_effective)
+      .def_ro("ple_table_bytes", &StatsReport::ple_table_bytes)
+      .def_ro("ple_resident_bytes", &StatsReport::ple_resident_bytes)
+      .def_ro("ple_rows_read", &StatsReport::ple_rows_read)
+      .def_ro("ple_read_bytes", &StatsReport::ple_read_bytes)
       .def_ro("speculative_backend", &StatsReport::speculative_backend)
       .def_ro("max_draft_tokens", &StatsReport::max_draft_tokens)
       .def_ro("model_execution_kind", &StatsReport::model_execution_kind)
@@ -153,25 +159,36 @@ NB_MODULE(omlx_m5_native, module) {
       .def_ro("numeric_contract_id", &StatsReport::numeric_contract_id)
       .def_ro("chunk_policy_id", &StatsReport::chunk_policy_id)
       .def_ro("execution_identity_id", &StatsReport::execution_identity_id)
-      .def_ro("compiled_execution_source_id", &StatsReport::compiled_execution_source_id)
+      .def_ro("compiled_execution_source_id",
+              &StatsReport::compiled_execution_source_id)
       .def_ro("kernel_bundle_id", &StatsReport::kernel_bundle_id)
       .def_ro("batch_execution_kind", &StatsReport::batch_execution_kind)
-      .def_ro("batch_sampling_host_read_bytes", &StatsReport::batch_sampling_host_read_bytes)
-      .def_ro("batch_compact_fallback_rows", &StatsReport::batch_compact_fallback_rows)
-      .def_ro("shared_head_projection_calls", &StatsReport::shared_head_projection_calls)
-      .def_ro("shared_head_multirow_calls", &StatsReport::shared_head_multirow_calls)
-      .def_ro("shared_head_projection_rows", &StatsReport::shared_head_projection_rows)
-      .def_ro("shared_head_projection_gpu_ms", &StatsReport::shared_head_projection_gpu_ms)
+      .def_ro("batch_sampling_host_read_bytes",
+              &StatsReport::batch_sampling_host_read_bytes)
+      .def_ro("batch_compact_fallback_rows",
+              &StatsReport::batch_compact_fallback_rows)
+      .def_ro("shared_head_projection_calls",
+              &StatsReport::shared_head_projection_calls)
+      .def_ro("shared_head_multirow_calls",
+              &StatsReport::shared_head_multirow_calls)
+      .def_ro("shared_head_projection_rows",
+              &StatsReport::shared_head_projection_rows)
+      .def_ro("shared_head_projection_gpu_ms",
+              &StatsReport::shared_head_projection_gpu_ms)
 
       .def_ro("spec_gpu_timed_rounds", &StatsReport::spec_gpu_timed_rounds)
       .def_ro("spec_rounds", &StatsReport::spec_rounds)
-      .def_ro("spec_cost_completed_rounds", &StatsReport::spec_cost_completed_rounds)
-      .def_ro("spec_cost_aborted_rounds", &StatsReport::spec_cost_aborted_rounds)
-      .def_ro("spec_cost_committed_tokens", &StatsReport::spec_cost_committed_tokens)
+      .def_ro("spec_cost_completed_rounds",
+              &StatsReport::spec_cost_completed_rounds)
+      .def_ro("spec_cost_aborted_rounds",
+              &StatsReport::spec_cost_aborted_rounds)
+      .def_ro("spec_cost_committed_tokens",
+              &StatsReport::spec_cost_committed_tokens)
       .def_ro("spec_cost_round_wall_ms", &StatsReport::spec_cost_round_wall_ms)
       .def_ro("spec_cost_phase_wall_ms", &StatsReport::spec_cost_phase_wall_ms)
       .def_ro("spec_cost_depth_rounds", &StatsReport::spec_cost_depth_rounds)
-      .def_ro("spec_cost_depth_committed_tokens", &StatsReport::spec_cost_depth_committed_tokens)
+      .def_ro("spec_cost_depth_committed_tokens",
+              &StatsReport::spec_cost_depth_committed_tokens)
       .def_ro("spec_cost_depth_wall_ms", &StatsReport::spec_cost_depth_wall_ms)
 
       .def_ro("spec_target_verify_calls",

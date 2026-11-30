@@ -323,8 +323,38 @@ QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &artifact,
         .moe = is_moe_layer,
         .prefix = layer_prefix(artifact, index),
     };
-    add_object_stage(layer, resolver, LayerStageKind::normalization,
-                     "input_norm", layer.prefix + ".input_layernorm.weight", 1);
+    if (config.is_qwen4_exp) {
+      for (const std::string site : {"attn", "mlp"}) {
+        const std::string prefix =
+            layer.prefix + "." + site + "_hyper_connection.";
+        for (const std::string role :
+             {"hc_norm", "input_mix_weight_down", "input_mix_weight_up",
+              "block_inject_weight"})
+          add_linear(layer, resolver, site + "_" + role, prefix + role);
+      }
+      if (std::ranges::find(config.ple_layer_ids, int(index)) !=
+          config.ple_layer_ids.end()) {
+        layer.ple =
+            std::make_shared<PleNgramTable>(artifact, config, layer.prefix);
+        for (const std::string meta :
+             {"layer_multipliers", "ngram_heads_offsets",
+              "ngram_heads_vocab_sizes"})
+          add_object_stage(layer, resolver, LayerStageKind::linear, meta,
+                           layer.prefix + ".ple.ple_embedding." + meta, 0);
+        for (const std::string role : {"key_proj", "value_proj", "conv1d",
+                                       "norm_key", "norm_query", "norm_conv"})
+          add_linear(layer, resolver, "ple_" + role,
+                     layer.prefix + ".ple." + role);
+      }
+      if (layer.type == LayerType::full_attention)
+        for (const std::string role :
+             {"index_qk_proj", "q_layernorm", "k_layernorm"})
+          add_linear(layer, resolver, "index_" + role,
+                     layer.prefix + ".self_attn.indexer." + role);
+    } else
+      add_object_stage(layer, resolver, LayerStageKind::normalization,
+                       "input_norm", layer.prefix + ".input_layernorm.weight",
+                       1);
     if (layer.type == LayerType::full_attention) {
       const auto attention = layer.prefix + ".self_attn";
       add_linear(layer, resolver, "attention_q", attention + ".q_proj");
@@ -382,9 +412,10 @@ QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &artifact,
       add_linear(layer, resolver, "gdn_out", gdn + ".out_proj");
       ++catalog.stats_.gdn_layers;
     }
-    add_object_stage(layer, resolver, LayerStageKind::normalization,
-                     "post_attention_norm",
-                     layer.prefix + ".post_attention_layernorm.weight", 1);
+    if (!config.is_qwen4_exp)
+      add_object_stage(layer, resolver, LayerStageKind::normalization,
+                       "post_attention_norm",
+                       layer.prefix + ".post_attention_layernorm.weight", 1);
     if (!layer.moe) {
       const auto mlp = layer.prefix + ".mlp";
       add_linear(layer, resolver, "mlp_gate", mlp + ".gate_proj");
@@ -479,6 +510,19 @@ QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &artifact,
         final_norm_ptr = &object;
         break;
       }
+    }
+  }
+  if (config.is_qwen4_exp) {
+    final_norm_ptr =
+        &resolver.resolve_suffix("hyper_connection_mixer.hc_norm.weight");
+    const auto prefix = final_norm_ptr->name.substr(
+        0, final_norm_ptr->name.size() -
+               std::string_view("hc_norm.weight").size());
+    for (const std::string leaf :
+         {"input_mix_weight_down", "input_mix_weight_up"}) {
+      const auto &w = resolver.resolve(prefix + leaf);
+      catalog.global_stages_.push_back(
+          global_object_stage(resolver, LayerStageKind::linear, leaf, w, 1));
     }
   }
   if (final_norm_ptr == nullptr) {

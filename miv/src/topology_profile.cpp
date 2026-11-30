@@ -145,6 +145,14 @@ std::string topology_signature(const QwenTopologyDescriptor &topology) {
   hash.add_integer(topology.top_k);
   hash.add_integer(topology.max_context);
   hash.add_integer(topology.kv_page_tokens);
+  if (topology.hc_count > 1) {
+    hash.add("qwen4_exp");
+    hash.add_integer(topology.hc_count);
+    hash.add_integer(topology.indexer_budget);
+    hash.add_integer(std::uint32_t(topology.gdn_gate_sigmoid));
+    for (auto i : topology.ple_layer_ids)
+      hash.add_integer(i);
+  }
   for (const auto &dispatch : topology.dispatches) {
     hash.add_integer(dispatch.index);
     hash.add_integer(dispatch.layer);
@@ -358,6 +366,10 @@ QwenTopologyDescriptor describe_qwen_topology(const ArtifactModel &artifact,
       .top_k = static_cast<std::uint32_t>(config.num_experts_per_token),
       .max_context = max_context,
       .kv_page_tokens = kv_page_tokens,
+      .hc_count = static_cast<std::uint32_t>(config.hc_count),
+      .indexer_budget = static_cast<std::uint32_t>(config.indexer_budget),
+      .gdn_gate_sigmoid = config.gdn_gate_sigmoid,
+      .ple_layer_ids = config.ple_layer_ids,
   };
   if ((result.architecture == QwenArchitecture::moe && result.top_k == 0) ||
       (result.architecture == QwenArchitecture::dense && result.top_k != 0)) {

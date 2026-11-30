@@ -88,9 +88,9 @@ inline U32 moe_nax_bm64_min_tokens() {
 
 inline U32 moe_nax_max_tiles(U32 tokens, U32 top_k = 8u,
                              U32 num_experts = 256u) {
-  if (num_experts == 0u || num_experts > 256u || top_k == 0u) {
-    throw std::invalid_argument(
-        "MoeNaxWorkspace requires 1 <= num_experts <= 256 and top_k >= 1");
+  if (num_experts == 0u || num_experts > 512u || top_k == 0u || top_k > 16u) {
+    throw std::invalid_argument("MoeNaxWorkspace requires 1 <= num_experts <= "
+                                "512 and 1 <= top_k <= 16");
   }
   const U64 total_assign = U64(tokens) * U64(top_k);
   const U64 bound = (total_assign + 7ULL) / 8ULL + U64(num_experts);
@@ -201,9 +201,9 @@ struct MoeNaxWorkspace {
   void allocate(const MetalContext &ctx, U32 max_tokens, U32 h, U32 f,
                 std::vector<std::unique_ptr<MetalBuffer>> &buffers,
                 U32 num_experts = 256u, U32 top_k = 8u) {
-    if (num_experts == 0u || num_experts > 256u || top_k == 0u) {
-      throw std::invalid_argument(
-          "MoeNaxWorkspace requires 1 <= num_experts <= 256 and top_k >= 1");
+    if (num_experts == 0u || num_experts > 512u || top_k == 0u || top_k > 16u) {
+      throw std::invalid_argument("MoeNaxWorkspace requires 1 <= num_experts "
+                                  "<= 512 and 1 <= top_k <= 16");
     }
     max_t = max_tokens;
     max_experts = num_experts;
@@ -260,7 +260,8 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
   const U32 bm64_min_t = std::max<U32>(wide_min_t, moe_nax_bm64_min_tokens());
   const bool use_wide =
       (!explicit_t.has_value() || e.delegated_prefill) &&
-      e.profile.capacity >= wide_min_t && top_k == 8u && num_experts == 256u;
+      e.profile.capacity >= wide_min_t &&
+      ((top_k == 8u && num_experts == 256u) || num_experts > 256u);
   const bool use_wide_bm64 = use_wide && e.profile.capacity >= bm64_min_t;
   const bool eff_out64 =
       use_wide_bm64 && (use_out64_swiglu || moe_nax_swiglu_out64_env_enabled());
@@ -295,9 +296,13 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
     e.dynamic(sched, 7, words({t, top_k, h, max_tiles}), tok_w0);
   } else {
     const char *sched_fn =
-        use_wide ? (use_wide_bm64 ? "omlx_m5_moe_nax_bucket_schedule_bm64"
-                                  : "omlx_m5_moe_nax_bucket_schedule_bm32")
-                 : "omlx_m5_moe_nax_bucket_schedule";
+        num_experts > 256u
+            ? (use_wide ? (use_wide_bm64 ? "omlx_m5_moe_bucket_512_bm64"
+                                         : "omlx_m5_moe_bucket_512_bm32")
+                        : "omlx_m5_moe_bucket_512_bm8")
+        : use_wide ? (use_wide_bm64 ? "omlx_m5_moe_nax_bucket_schedule_bm64"
+                                    : "omlx_m5_moe_nax_bucket_schedule_bm32")
+                   : "omlx_m5_moe_nax_bucket_schedule";
     auto &sched = e.emit("moe_nax", sched_fn, {.width = 256u}, {.width = 256u},
                          {route_ids, ws.tile_expert, ws.tile_valid_rows,
                           ws.tile_assign, ws.total_tiles});

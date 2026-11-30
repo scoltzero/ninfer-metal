@@ -1,0 +1,169 @@
+// Family-specific input fusion and hyper-connections; uses the shared Metal
+// primitives.
+void q4_stem(Encoder &e, Ref trunk, U32 rows, U32 mode, bool dynamic,
+             U64 *stem_offset) {
+  const U32 w = trunk_width(), streams = config.hc_count;
+  const std::optional<U32> tw = dynamic ? std::optional<U32>{0} : std::nullopt;
+  const std::optional<U32> fixed =
+      dynamic ? std::nullopt : std::optional<U32>{rows};
+  auto &sel = e.emit("qwen_forward", "qwen4_stem_select",
+                     {.width = U64(rows) * w}, {.width = 128},
+                     {trunk, get("pending_trunk_normed"), get("chain_hidden"),
+                      get("mtp_hyper")});
+  U64 off = e.dynamic(sel, 4, words({w, rows, mode, streams, 0}),
+                      dynamic ? std::optional<U32>{1} : std::nullopt);
+  if (stem_offset)
+    *stem_offset = off;
+  auto norm = [&](Ref x, const MaterializedWeightView &weight, Ref y, U32 dim) {
+    auto &n = e.emit("qwen_forward", "qwen4_group_norm",
+                     {.width = 32, .height = rows}, {.width = 32},
+                     {x, direct(weight, dim), y});
+    e.dynamic(n, 3, words({rows, dim, 1, word(float(config.rms_norm_eps))}),
+              tw);
+  };
+  norm(get("embed_out"), pre_fc_norm_embedding, get("stem_e"), h);
+  norm(get("mtp_hyper"), pre_fc_norm_hidden, get("mtp_hc_norm"), w);
+  emit_linear(e, fc_weight, get("stem_e"), get("hidden"), h, h, fixed);
+  for (U32 i = 0; i < streams; ++i) {
+    const auto params = words({rows, h, streams, i});
+    auto &g =
+        e.emit("qwen_forward", "qwen4_stream_get", {.width = U64(rows) * h},
+               {.width = 128}, {get("mtp_hc_norm"), get("stem_h")});
+    e.dynamic(g, 2, params, tw);
+    emit_linear(e, fc_hidden, get("stem_h"), get("stem_e"), h, h, fixed);
+    auto &p = e.emit("qwen_forward", "qwen4_stream_put",
+                     {.width = U64(rows) * h}, {.width = 128},
+                     {get("stem_e"), get("hidden"), get("mtp_hyper")});
+    e.dynamic(p, 3, params, tw);
+  }
+}
+
+void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
+                bool inject) {
+  const U32 streams = config.hc_count, w = trunk_width(),
+            rank = config.hc_lowrank;
+  const std::optional<U32> tw = dynamic ? std::optional<U32>{0} : std::nullopt;
+  const std::optional<U32> fixed =
+      dynamic ? std::nullopt : std::optional<U32>{rows};
+  auto &n = e.emit("qwen_forward", "qwen4_group_norm",
+                   {.width = 32, .height = U64(rows) * streams}, {.width = 32},
+                   {get("mtp_hyper"), direct(q4_weights.at(pre + "hc_norm"), w),
+                    get("mtp_hc_norm")});
+  e.dynamic(n, 3, words({rows, h, streams, word(float(config.rms_norm_eps))}),
+            tw);
+  emit_linear(e, q4_weights.at(pre + "input_mix_weight_down"),
+              get("mtp_hc_norm"), get("mtp_hc_down"), rank, w, fixed);
+  if (inject) {
+    emit_linear(e, q4_weights.at(pre + "block_inject_weight"),
+                get("mtp_hc_norm"), get("mtp_inject"), streams, w, fixed);
+    auto &g = e.emit("qwen_forward", "qwen4_injection_weights",
+                     {.width = U64(rows) * streams}, {.width = 32},
+                     {get("mtp_inject")});
+    e.dynamic(g, 1, words({rows, streams}), tw);
+  }
+  auto &a =
+      e.emit("qwen_forward", "qwen4_mix_activation",
+             {.width = U64(rows) * rank}, {.width = 128}, {get("mtp_hc_down")});
+  e.dynamic(a, 1, words({rows, rank, streams, 0}), tw);
+  emit_linear(e, q4_weights.at(pre + "input_mix_weight_up"), get("mtp_hc_down"),
+              get("mtp_hc_up"), w, rank, fixed);
+  auto &m = e.emit("qwen_forward", "qwen4_mix", {.width = U64(rows) * h},
+                   {.width = 128},
+                   {get("mtp_hc_up"), get("mtp_hc_norm"), get("norm")});
+  e.dynamic(m, 3, words({rows, h, streams, 0}), tw);
+}
+
+void q4_write(Encoder &e, U32 rows, bool dynamic) {
+  auto &w = e.emit("qwen_forward", "qwen4_inject",
+                   {.width = U64(rows) * trunk_width()}, {.width = 128},
+                   {get("mtp_hyper"), get("delta"), get("mtp_inject")});
+  e.dynamic(w, 3, words({rows, h, U32(config.hc_count), 0}),
+            dynamic ? std::optional<U32>{0} : std::nullopt);
+}
+
+void q4_moe_fallback(Encoder &e, Ref input, U32 rows, bool dynamic,
+                     std::optional<U32> fixed) {
+  const U32 top = config.num_experts_per_token, experts = config.num_experts;
+  const auto tw = dynamic ? std::optional<U32>{5} : std::nullopt;
+  auto proj = [&](const MaterializedWeightView &w, Ref x, Ref y, U32 n, U32 k,
+                  bool down) {
+    auto params = words(
+        {experts, top, n, k, U32(w.padded_k), rows, U32(down), U32(down)});
+    auto name = detail::forward::select_grouped_expert_kernel(w.format);
+    MetalDispatchSize grid{.width = U64(rows) * top * ((n + 3) / 4) * 128},
+        tg{.width = 128};
+    if (is_moe_mivfp4_format(w.format) ||
+        w.format == "mxfp4_e2m1_g32_e8m0_v1") {
+      const bool mx = w.format == "mxfp4_e2m1_g32_e8m0_v1";
+      if (is_moe_mivfp4_pretiled_layout(w.layout))
+        name.insert(name.find("_moe_w4a16_"), "_pretiled");
+      auto &d = e.emit("moe", name, grid, tg,
+                       {x, get("route_ids"), get("q4_ones"),
+                        mx ? plane(w, "data") : moe_mivfp4_codes_plane(w),
+                        mx ? plane(w, "scale") : moe_mivfp4_ms_plane(w), y});
+      e.dynamic(d, 6, params, tw);
+    } else {
+      U32 bits = 0, gs = 0;
+      if (!moe_nax_affine_parse(w.format, bits, gs) || bits == 3)
+        throw std::invalid_argument("unsupported MTP expert format: " +
+                                    w.format);
+      auto &sum =
+          e.emit("moe", "omlx_m5_moe_group_sum_g" + std::to_string(gs),
+                 {.width = U64(rows) * (down ? top : 1) * (k / gs) * 32},
+                 {.width = 32}, {x, get("sums")});
+      e.dynamic(sum, 2, params, tw);
+      Ref high = bits == 5   ? plane(w, "high_bit")
+                 : bits == 6 ? plane(w, "high_2bit")
+                             : get("zero");
+      auto &d = e.emit("moe", name, grid, tg,
+                       {x, get("route_ids"), get("q4_ones"),
+                        plane(w, bits == 8 ? "code" : "base_code"), high,
+                        plane(w, "scale"), plane(w, "bias"), get("sums"), y});
+      e.dynamic(d, 9, params, tw);
+    }
+  };
+  proj(moe_gate, input, get("gate"), f, h, false);
+  proj(moe_up, input, get("up"), f, h, false);
+  auto &sw = e.emit("mlp", "omlx_m5_swiglu_a16",
+                    {.width = 32, .height = U64(rows) * top * (f / 32)},
+                    {.width = 32}, {get("gate"), get("up"), get("product")});
+  e.dynamic(sw, 3, words({rows * top, f, f / 32, 0}),
+            dynamic ? std::optional<U32>{0} : std::nullopt, {}, top);
+  if (moe_down.has_fwht64())
+    detail::forward::emit_fwht64_bf16(e, get("product"), get("product"), f,
+                                      fixed, top);
+  proj(moe_down, get("product"), get("expert_output"), h, f, true);
+}
+
+// Include the completed QSA block bank and only the unfinished raw-key tail.
+// Future speculative writes are beyond this logical frontier.
+std::vector<Ref> mtp_frontier_refs(U32 position) const {
+  std::vector<Ref> out{
+      {get("pending_trunk_normed").buffer, 0, U64(trunk_width()) * 2}};
+  if (refs.contains("idx_raw")) {
+    const U32 ratio = config.indexer_compress_ratio,
+              d = config.indexer_head_dim;
+    const U32 blocks = position / ratio, tail = position % ratio;
+    if (blocks)
+      out.push_back({get("idx_pool").buffer, 0, U64(blocks) * d * 2});
+    if (tail)
+      out.push_back({get("idx_raw").buffer, U64(position - tail) * d * 2,
+                     U64(tail) * d * 2});
+  }
+  return out;
+}
+U64 mtp_frontier_size(U32 position) const {
+  U64 n = 0;
+  for (auto ref : mtp_frontier_refs(position))
+    n += ref.bytes;
+  return n;
+}
+void write_mtp_frontier(U32 position, std::span<const std::byte> blob) {
+  if (blob.size() != mtp_frontier_size(position))
+    throw std::invalid_argument("invalid MTP frontier size");
+  for (auto ref : mtp_frontier_refs(position)) {
+    const_cast<MetalBuffer *>(ref.buffer)
+        ->write(blob.first(ref.bytes), ref.offset);
+    blob = blob.subspan(ref.bytes);
+  }
+}

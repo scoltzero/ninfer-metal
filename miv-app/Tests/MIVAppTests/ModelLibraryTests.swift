@@ -126,7 +126,7 @@ final class ModelLibraryTests: XCTestCase {
 
         // MIV Core tab is ultra-clean: zero prefill fields remain in ModelField.miv.
         XCTAssertEqual(Set(ModelField.miv.map(\.id)),
-                       Set(["artifact", "metallib_dir", "batch_mode", "sampling_contract"]))
+                       Set(["artifact", "metallib_dir", "batch_mode", "sampling_contract", "ple_residency"]))
         for prefillKey in ["prefill_linear_mode", "prefill_attention_mode", "prefill_sparse_minference",
                            "prefill_cache_blend", MIVANEMode.key] {
             XCTAssertFalse(ModelField.miv.contains { $0.id == prefillKey },

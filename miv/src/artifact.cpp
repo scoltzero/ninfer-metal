@@ -272,7 +272,9 @@ struct AffineFormatSpec {
 };
 
 const AffineFormatSpec *affine_format(std::string_view id) {
-  static constexpr std::array<AffineFormatSpec, 10> formats = {{
+  static constexpr std::array<AffineFormatSpec, 12> formats = {{
+      {"oq_affine_q4_g32_bf16_v1", 4, 32},
+      {"oq_affine_q8_g32_bf16_v1", 8, 32},
       {"oq_affine_q3_g64_bf16_v1", 3, 64},
       {"oq_affine_q3_g128_bf16_v1", 3, 128},
       {"oq_affine_q4_g64_bf16_v1", 4, 64},
@@ -377,7 +379,16 @@ void validate_format_contract(const ArtifactObject &object,
     }
     return;
   }
-  const std::uint64_t required_k_align = is_v21_pad64_layout ? 64ULL : 128ULL;
+  const bool compact = object.format == "oq_affine_q4_g32_bf16_v1" ||
+                       object.format == "oq_affine_q8_g32_bf16_v1";
+  if (compact != (object.layout == "oq_rowsplit_k32_v1") ||
+      (compact &&
+       (container_version != kVersionV2 || object.has_fwht64() ||
+        object.shape.size() != 2 || object.padded_k != object.shape.back()))) {
+    throw std::runtime_error("invalid compact g32 embedding layout");
+  }
+  const std::uint64_t required_k_align =
+      compact ? 32ULL : (is_v21_pad64_layout ? 64ULL : 128ULL);
   if (object.shape.size() < 2 || object.shape.back() == 0 ||
       object.padded_k < align_up(object.shape.back(), required_k_align, "padded_k") ||
       (object.padded_k % required_k_align) != 0) {
@@ -497,7 +508,8 @@ void validate_format_contract(const ArtifactObject &object,
       }
       return;
     }
-    const auto expected_layout = object.shape.size() == 2
+    const auto expected_layout = compact ? "oq_rowsplit_k32_v1"
+                                 : object.shape.size() == 2
                                      ? "oq_rowsplit_k128_v1"
                                      : "oq_expert_rowsplit_k128_v1";
     if (object.layout != expected_layout) {
@@ -614,6 +626,15 @@ public:
   }
   [[nodiscard]] std::uint64_t size() const { return size_; }
 
+  int descriptor() const { return fd_; }
+
+  int duplicate_descriptor() const {
+    const int fd = ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0)
+      throw std::runtime_error("cannot retain artifact file");
+    return fd;
+  }
+
   void advise_sequential(bool sequential) const {
     if (mapping_ != nullptr && size_ != 0) {
       static_cast<void>(::posix_madvise(
@@ -689,8 +710,23 @@ constexpr std::array<std::uint32_t, 256> make_crc32_table() {
 }
 #endif
 
+void read_exact_at(int fd, std::uint64_t offset, std::span<std::byte> dest) {
+  while (!dest.empty()) {
+    const auto n =
+        ::pread(fd, dest.data(), dest.size(), static_cast<off_t>(offset));
+    if (n == -1 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      throw std::runtime_error("artifact read failed or truncated");
+    dest = dest.subspan(n);
+    offset += n;
+  }
+}
+
 void verify_object_payload(const std::byte *payload_base,
-                           const ArtifactObject &object) {
+                           const ArtifactObject &object, int fd,
+                           uint64_t file_offset,
+                           std::vector<std::byte> &scratch) {
   const bool single_exact_plane =
       object.planes.size() == 1 &&
       object.planes.front().offset == object.object_offset &&
@@ -714,7 +750,12 @@ void verify_object_payload(const std::byte *payload_base,
     std::size_t offset = 0;
     while (remaining != 0) {
       const auto chunk_len = std::min(remaining, kVerifyStreamChunkBytes);
-      const std::span<const std::byte> chunk(plane_data + offset, chunk_len);
+      std::span<const std::byte> chunk(plane_data + offset, chunk_len);
+      if (fd >= 0) {
+        scratch.resize(chunk_len);
+        read_exact_at(fd, file_offset + plane.offset + offset, scratch);
+        chunk = scratch;
+      }
       crc = artifact_crc32(chunk, crc);
       plane_hasher.update(chunk);
       if (object_hasher.has_value()) {
@@ -743,7 +784,14 @@ void verify_object_payload(const std::byte *payload_base,
 
 void verify_objects_parallel(const std::byte *payload_base,
                              const std::vector<ArtifactObject> &objects,
-                             std::uint64_t payload_bytes) {
+                             std::uint64_t payload_bytes, int fd,
+                             uint64_t file_offset) {
+  // Keep the entire SSD embedding table out of the process working set, even
+  // for the first checksum pass on a cold model.
+  if (!std::ranges::any_of(objects, [](const auto &o) {
+        return o.layout == "oq_rowsplit_k32_v1";
+      }))
+    fd = -1;
   if (objects.empty()) {
     return;
   }
@@ -753,8 +801,9 @@ void verify_objects_parallel(const std::byte *payload_base,
           ? 1
           : std::min<std::size_t>({hw, 16, objects.size()});
   if (workers <= 1) {
+    std::vector<std::byte> scratch;
     for (const auto &object : objects) {
-      verify_object_payload(payload_base, object);
+      verify_object_payload(payload_base, object, fd, file_offset, scratch);
     }
     return;
   }
@@ -765,6 +814,7 @@ void verify_objects_parallel(const std::byte *payload_base,
   std::size_t captured_idx = objects.size();
 
   auto worker_fn = [&]() {
+    std::vector<std::byte> scratch;
     while (true) {
       const std::size_t idx = next.fetch_add(1, std::memory_order_relaxed);
       if (idx >= objects.size() ||
@@ -772,7 +822,8 @@ void verify_objects_parallel(const std::byte *payload_base,
         break;
       }
       try {
-        verify_object_payload(payload_base, objects[idx]);
+        verify_object_payload(payload_base, objects[idx], fd, file_offset,
+                              scratch);
       } catch (...) {
         std::scoped_lock lock(err_mutex);
         if (idx < captured_idx) {
@@ -870,6 +921,21 @@ public:
   Impl(std::filesystem::path selected_path, MappedFile selected_file)
       : path(std::move(selected_path)), file(std::move(selected_file)) {}
 };
+
+void ArtifactModel::read_plane_chunk(const ArtifactPlane &plane,
+                                     uint64_t offset,
+                                     std::span<std::byte> out) const {
+  if (offset > plane.bytes || out.size() > plane.bytes - offset ||
+      plane.offset > impl_->summary.payload_bytes ||
+      plane.bytes > impl_->summary.payload_bytes - plane.offset)
+    throw std::out_of_range("artifact plane read range");
+  read_exact_at(impl_->file.descriptor(),
+                impl_->summary.payload_offset + plane.offset + offset, out);
+}
+
+int ArtifactModel::duplicate_file_descriptor() const {
+  return impl_->file.duplicate_descriptor();
+}
 
 ArtifactModel ArtifactModel::open(const std::filesystem::path &path,
                                   bool verify_payload) {
@@ -1087,7 +1153,8 @@ ArtifactModel ArtifactModel::open(const std::filesystem::path &path,
   }
   if (verify_payload) {
     verify_objects_parallel(impl->file.data() + payload_offset, impl->objects,
-                            payload_bytes);
+                            payload_bytes, impl->file.descriptor(),
+                            payload_offset);
     impl->file.advise_sequential(false);
   }
   std::unordered_set<std::uint32_t> bound_ids;
@@ -1165,8 +1232,9 @@ void ArtifactModel::verify_payload() {
   }
   impl_->file.advise_sequential(true);
   const auto *payload_base = impl_->file.data() + impl_->summary.payload_offset;
-  verify_objects_parallel(payload_base, impl_->objects,
-                          impl_->summary.payload_bytes);
+  verify_objects_parallel(
+      payload_base, impl_->objects, impl_->summary.payload_bytes,
+      impl_->file.descriptor(), impl_->summary.payload_offset);
   impl_->file.advise_sequential(false);
   impl_->summary.payload_verified = true;
 }

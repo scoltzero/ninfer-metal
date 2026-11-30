@@ -1,4 +1,5 @@
 #include "omlx_m5/mtp_forward.h"
+#include "qwen4_index.h"
 
 #include "affine_nax_cache.h"
 #include "attention_nax.h"
@@ -397,10 +398,12 @@ bool has_module_or_weight(const MaterializedModel &model,
 }
 
 std::string detect_mtp_prefix(const MaterializedModel &model) {
-  if (model.has_object("language_model.mtp.norm.weight")) {
+  if (model.has_object("language_model.mtp.norm.weight") ||
+      has_module_or_weight(model, "language_model.mtp.fc_embedding")) {
     return "language_model.mtp.";
   }
-  if (model.has_object("mtp.norm.weight")) {
+  if (model.has_object("mtp.norm.weight") ||
+      has_module_or_weight(model, "mtp.fc_embedding")) {
     return "mtp.";
   }
   throw std::invalid_argument(
@@ -438,7 +441,9 @@ bool has_mtp_weights(const MaterializedModel &model) noexcept {
     return false;
   }
   return model.has_object("language_model.mtp.norm.weight") ||
-         model.has_object("mtp.norm.weight");
+         model.has_object("mtp.norm.weight") ||
+         has_module_or_weight(model, "mtp.fc_embedding") ||
+         has_module_or_weight(model, "language_model.mtp.fc_embedding");
 }
 
 MtpNormOffsets repair_legacy_head_norms(
@@ -450,7 +455,7 @@ MtpNormOffsets repair_legacy_head_norms(
     const MaterializedWeightView *anchor_q_norm,
     const MaterializedWeightView *anchor_k_norm) {
   MtpNormOffsets out{};
-  if (target_norm_offset >= 0.5F) {
+  if (target_norm_offset >= 0.5F || config.is_qwen4_exp) {
     out.pre_fc_norm_embedding = 1.0F;
     out.pre_fc_norm_hidden = 1.0F;
     out.input_layernorm = 1.0F;
@@ -459,6 +464,8 @@ MtpNormOffsets repair_legacy_head_norms(
     out.post_attention_layernorm = 1.0F;
     out.final_norm = 1.0F;
     out.repaired_any = false;
+    if (config.is_qwen4_exp)
+      return out;
     return out;
   }
 
@@ -991,14 +998,33 @@ QwenForwardMemoryPlan plan_mtp_forward_memory(const QwenModelConfig &c,
   const U64 q = U64(c.num_attention_heads) * U64(c.head_dim);
   const U64 kv = U64(c.num_key_value_heads) * U64(c.head_dim);
   const U64 shared_f = U64(std::max<std::int32_t>(0, c.shared_expert_intermediate_size));
-  const U64 mlp_rows = is_moe ? mul(priming_rows, 8ULL) : U64(priming_rows);
+  const U64 experts = c.is_qwen4_exp ? U64(c.num_experts) : 256U;
+  const U64 topk = c.is_qwen4_exp ? U64(c.num_experts_per_token) : 8U;
+  const U64 width = mul(h, U64(c.hc_count));
+  const U64 mlp_rows = is_moe ? mul(priming_rows, topk) : U64(priming_rows);
   const U64 max_ffn = std::max(f, shared_f);
+  if (c.is_qwen4_exp) {
+    for (auto name : {"mtp_hyper", "mtp_hc_norm", "mtp_hc_up"})
+      add_buf(name, mul(priming_rows, width) * 2);
+    add_buf("mtp_hc_down", mul(priming_rows, c.hc_lowrank) * 2);
+    add_buf("mtp_inject", mul(priming_rows, c.hc_count) * 2);
+    const U32 ratio = c.indexer_compress_ratio, d = c.indexer_head_dim,
+              nh = c.indexer_n_heads, top = c.indexer_budget / ratio;
+    if (max_context / ratio > top) {
+      add_buf("idx_qk", U64(priming_rows) * (nh + 1) * d * 2);
+      add_buf("idx_q", U64(priming_rows) * nh * d * 2);
+      add_buf("idx_scores", U64(priming_rows) * (max_context / ratio) * 4);
+      add_buf("idx_sel", U64(priming_rows) * top * 4);
+      add_buf("idx_raw", U64(max_context) * d * 2, true, true);
+      add_buf("idx_pool", U64(max_context / ratio) * d * 2, true, true);
+    }
+  }
 
   add_buf("fold_tokens", mul(priming_rows, 4U));
   add_buf("chain_token", 16U);
   add_buf("embed_out", mul(mul(priming_rows, h), 2U));
-  add_buf("pending_trunk_normed", mul(h, 2U), true, true);
-  add_buf("chain_hidden", mul(h, 2U));
+  add_buf("pending_trunk_normed", mul(width, 2U), true, true);
+  add_buf("chain_hidden", mul(width, 2U));
   add_buf("stem_e", mul(mul(priming_rows, h), 2U));
   add_buf("stem_h", mul(mul(priming_rows, h), 2U));
   add_buf("stem_concat", mul(mul(priming_rows, 2U * h), 2U));
@@ -1014,10 +1040,12 @@ QwenForwardMemoryPlan plan_mtp_forward_memory(const QwenModelConfig &c,
   add_buf("up", mul(mul(mlp_rows, std::max<U64>(1ULL, max_ffn)), 2U));
   add_buf("product", mul(mul(mlp_rows, std::max<U64>(1ULL, max_ffn)), 2U));
   if (is_moe) {
-    add_buf("router", mul(mul(priming_rows, 256U), 2U));
-    add_buf("route_ids", mul(mul(priming_rows, 8U), 4U));
-    add_buf("route_scores", mul(mul(priming_rows, 8U), 2U));
-    add_buf("expert_output", mul(mul(mul(priming_rows, 8U), h), 2U));
+    add_buf("router", mul(mul(priming_rows, experts), 2U));
+    add_buf("route_ids", mul(mul(priming_rows, topk), 4U));
+    add_buf("route_scores", mul(mul(priming_rows, topk), 2U));
+    if (c.is_qwen4_exp)
+      add_buf("q4_ones", mul(mul(priming_rows, topk), 2U));
+    add_buf("expert_output", mul(mul(mul(priming_rows, topk), h), 2U));
     add_buf("routed", mul(mul(priming_rows, h), 2U));
     add_buf("shared", mul(mul(priming_rows, h), 2U));
     add_buf("shared_gate", mul(priming_rows, 2U));
@@ -1031,7 +1059,7 @@ QwenForwardMemoryPlan plan_mtp_forward_memory(const QwenModelConfig &c,
   add_buf("compact_ids", 4U * 64U * 4U);
   add_buf("compact_scores", 4U * 64U * 4U);
   add_buf("proposal_out", 8U * 4U);
-  const U64 max_sum_k = std::max({2U * h, q, max_ffn});
+  const U64 max_sum_k = std::max({2U * h, width, q, max_ffn});
   add_buf("sums", mul(mul(mlp_rows, (max_sum_k + 31U) / 32U), 4U));
   add_buf("mtp_attn_pos",
           std::max<U64>(mul(priming_rows, 4U),
@@ -1121,6 +1149,7 @@ public:
   };
 
   struct StepPatchOffsets {
+    std::optional<U64> index_offset;
     U64 qk_rope_offset = 0; // word 4 = rows, word 9 = start_position
     std::vector<U64> attn_param_offsets{}; // word 3 = rows, word 4 = cache_start
     U64 sample_offset = 0;  // PositionSamplingRow or SampleParams
@@ -1209,23 +1238,55 @@ public:
         mtp_weights.parent_view(mtp_prefix + "pre_fc_norm_embedding.weight");
     pre_fc_norm_hidden =
         mtp_weights.parent_view(mtp_prefix + "pre_fc_norm_hidden.weight");
-    fc_weight = resolve_module_or_weight(mtp_weights, mtp_prefix + "fc");
-    if (fc_weight.parent_shape != std::vector<U64>{h, 2ULL * h}) {
+    fc_weight = resolve_module_or_weight(
+        mtp_weights,
+        mtp_prefix + (config.is_qwen4_exp ? "fc_embedding" : "fc"));
+    if (config.is_qwen4_exp) {
+      fc_hidden =
+          resolve_module_or_weight(mtp_weights, mtp_prefix + "fc_hidden");
+      if (fc_hidden.parent_shape != std::vector<U64>{h, h} ||
+          fc_weight.parent_shape != std::vector<U64>{h, h})
+        throw std::invalid_argument("invalid Qwen4 MTP stem projections");
+    } else if (fc_weight.parent_shape != std::vector<U64>{h, 2ULL * h}) {
       throw std::invalid_argument("MtpForward fc shape mismatch: " +
                                   fc_weight.name);
     }
 
     const std::string l0 = mtp_prefix + "layers.0.";
-    input_norm = mtp_weights.parent_view(l0 + "input_layernorm.weight");
+    if (config.is_qwen4_exp) {
+      for (const auto &site :
+           {l0 + "attn_hyper_connection.", l0 + "mlp_hyper_connection.",
+            mtp_prefix + "hyper_connection_mixer."}) {
+        for (const std::string leaf :
+             {"hc_norm", "input_mix_weight_down", "input_mix_weight_up",
+              "block_inject_weight"}) {
+          if (leaf == "block_inject_weight" &&
+              site == mtp_prefix + "hyper_connection_mixer.")
+            continue;
+          q4_weights.emplace(
+              site + leaf, resolve_module_or_weight(mtp_weights, site + leaf));
+        }
+      }
+      for (const std::string leaf :
+           {"index_qk_proj", "q_layernorm", "k_layernorm"})
+        q4_weights.emplace(
+            leaf, resolve_module_or_weight(mtp_weights,
+                                           l0 + "self_attn.indexer." + leaf));
+      mtp_final_norm =
+          q4_weights.at(mtp_prefix + "hyper_connection_mixer.hc_norm");
+    } else
+      input_norm = mtp_weights.parent_view(l0 + "input_layernorm.weight");
     q_proj = resolve_module_or_weight(mtp_weights, l0 + "self_attn.q_proj");
     k_proj = resolve_module_or_weight(mtp_weights, l0 + "self_attn.k_proj");
     v_proj = resolve_module_or_weight(mtp_weights, l0 + "self_attn.v_proj");
     o_proj = resolve_module_or_weight(mtp_weights, l0 + "self_attn.o_proj");
     q_norm = mtp_weights.parent_view(l0 + "self_attn.q_norm.weight");
     k_norm = mtp_weights.parent_view(l0 + "self_attn.k_norm.weight");
-    post_attn_norm =
-        mtp_weights.parent_view(l0 + "post_attention_layernorm.weight");
-    mtp_final_norm = mtp_weights.parent_view(mtp_prefix + "norm.weight");
+    if (!config.is_qwen4_exp) {
+      post_attn_norm =
+          mtp_weights.parent_view(l0 + "post_attention_layernorm.weight");
+      mtp_final_norm = mtp_weights.parent_view(mtp_prefix + "norm.weight");
+    }
 
     moe_layer = has_module_or_weight(mtp_weights,
                                      l0 + "mlp.switch_mlp.gate_proj");
@@ -1245,14 +1306,18 @@ public:
           mtp_weights, l0 + "mlp.shared_expert.down_proj");
       shared_expert_gate = resolve_module_or_weight(
           mtp_weights, l0 + "mlp.shared_expert_gate");
-      if (moe_gate.parent_shape.size() != 3 || moe_gate.parent_shape[0] != 256 ||
+      if (moe_gate.parent_shape.size() != 3 ||
+          moe_gate.parent_shape[0] !=
+              U64(config.is_qwen4_exp ? config.num_experts : 256) ||
           moe_gate.parent_shape[2] != h) {
         throw std::invalid_argument("MtpForward MoE expert gate shape invalid");
       }
       f = U32(moe_gate.parent_shape[1]);
       shared_f = U32(shared_gate_proj.row_count);
-      config.num_experts = 256;
-      config.num_experts_per_token = 8;
+      if (!config.is_qwen4_exp) {
+        config.num_experts = 256;
+        config.num_experts_per_token = 8;
+      }
       config.intermediate_size = std::int32_t(f);
       config.shared_expert_intermediate_size = std::int32_t(shared_f);
     } else {
@@ -1393,6 +1458,12 @@ public:
       }
     }
 
+    if (config.is_qwen4_exp && moe_layer) {
+      const auto ref = get("q4_ones");
+      const std::vector<uint16_t> ones(ref.bytes / 2, 0x3f80);
+      const_cast<MetalBuffer *>(ref.buffer)
+          ->write(std::as_bytes(std::span(ones)));
+    }
     if (shared_kv) {
       mtp_kv_pool = std::make_shared<KvPagePool>(
           context, max_context, 64U, shared_kv->allocator, kv_format);
@@ -1431,11 +1502,17 @@ public:
     if (moe_layer &&
         moe_nax_runtime_eligible(context, libraries) &&
         moe_nax_weight_eligible(moe_gate, moe_up, moe_down, h, f)) {
-      moe_nax_ws.allocate(context, priming_cap, h, f, buffers, 256U, 8U);
+      moe_nax_ws.allocate(context, priming_cap, h, f, buffers,
+                          config.num_experts, config.num_experts_per_token);
     }
 
     std::vector<MaterializedWeightView> mtp_candidates{
         fc_weight, q_proj, k_proj, v_proj, o_proj};
+    if (config.is_qwen4_exp) {
+      mtp_candidates.push_back(fc_hidden);
+      for (const auto &[key, weight] : q4_weights)
+        mtp_candidates.push_back(weight);
+    }
     if (moe_layer) {
       mtp_candidates.push_back(moe_router);
       mtp_candidates.push_back(shared_gate_proj);
@@ -1506,7 +1583,7 @@ public:
       if ((head_mxfp4_cache && head_mxfp4_cache->active()) ||
           (mtp_mxfp4_cache && mtp_mxfp4_cache->active())) {
         const U32 max_mp = mxfp4_nax_mp(priming_cap);
-        const U32 max_k = std::max({2U * h, f, q, shared_f});
+        const U32 max_k = std::max({2U * h, trunk_width(), f, q, shared_f});
         const U64 f16_bytes = mul(mul(max_mp, max_k), 2U);
         const U64 rs_bytes = mul(max_mp, 4U);
         auto f16_buf = std::make_unique<MetalBuffer>(
@@ -1544,7 +1621,7 @@ public:
           (mtp_affine_cache && mtp_affine_cache->active()) ||
           (spinquant_r1_cache && spinquant_r1_cache->nax_active())) {
         const U32 max_mp = affine_nax_mp(std::max<U32>(priming_cap, 40U));
-        const U32 max_k = std::max({2U * h, f, q, shared_f});
+        const U32 max_k = std::max({2U * h, trunk_width(), f, q, shared_f});
         const U64 xs_bytes = mul(mul(max_mp, std::max(1U, max_k / 64U)), 4U);
         auto xs_buf = std::make_unique<MetalBuffer>(
             context.make_private_buffer(xs_bytes));
@@ -1557,7 +1634,7 @@ public:
       if (f16_scratch.buffer != nullptr) {
         fwht_scratch = f16_scratch;
       } else {
-        const U32 max_k = std::max({2U * h, f, q, shared_f});
+        const U32 max_k = std::max({2U * h, trunk_width(), f, q, shared_f});
         const U64 fw_bytes = mul(mul(priming_cap, max_k), 2ULL);
         auto fw_buf = std::make_unique<MetalBuffer>(
             context.make_private_buffer(fw_bytes));
@@ -1584,8 +1661,8 @@ public:
       save_delegated_trunk = compile_save_trunk(delegated_trunk_ref, "delegated");
     }
 
-    const U32 local_trunk_max_rows =
-        U32(std::min<U64>(priming_cap, local_trunk_ref.bytes / mul(h, 2U)));
+    const U32 local_trunk_max_rows = U32(std::min<U64>(
+        priming_cap, local_trunk_ref.bytes / mul(trunk_width(), 2U)));
     for (U32 cond_mode : {0U, 1U}) {
       for (U32 cap :
            {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U, 256U, 512U, 1024U}) {
@@ -2576,7 +2653,18 @@ public:
                U32(config.head_dim), unique_tag,
                word(float(config.rms_norm_eps)), word(float(config.rope_theta)),
                word(norm_offsets.q_norm), word(norm_offsets.k_norm)});
-    if (sp.rope_yarn_enabled) {
+    if (config.is_qwen4_exp && !sp.rope_yarn_enabled) {
+      auto &post = e.emit("qwen_forward", "qwen4_qk_rope",
+                          {.width = 64,
+                           .height = U64(rows) * (config.num_attention_heads +
+                                                  config.num_key_value_heads)},
+                          {.width = 64},
+                          {slot_q, slot_k, direct(q_norm, U64(config.head_dim)),
+                           direct(k_norm, U64(config.head_dim))});
+      patches.qk_rope_offset =
+          e.dynamic(post, 4, qk_params,
+                    dynamic_rows ? std::optional<U32>{4} : std::nullopt);
+    } else if (sp.rope_yarn_enabled) {
       auto &post = e.emit(
           "mtp_forward", "omlx_m5_mtp_qk_norm_rope_yarn",
           {.width = 32U,
@@ -2631,6 +2719,47 @@ public:
     auto *pos_patch_ptr = dynamic_rows ? nullptr : &raw_pos_patches;
 
     e.clear_dynamic_parameter_cache();
+    if (config.is_qwen4_exp && sp.refs.contains("idx_raw")) {
+      const U32 d = config.indexer_head_dim, nh = config.indexer_n_heads;
+      const auto fixed = dynamic_rows ? std::nullopt : std::optional<U32>{rows};
+      emit_linear(e, q4_weights.at("index_qk_proj"), get("norm"), get("idx_qk"),
+                  (nh + 1) * d, h, fixed);
+      patches.index_offset = emit_qwen4_index(
+          e, config, max_context, rows, get("idx_qk"), sp.get("idx_raw"),
+          sp.get("idx_pool"), direct(q4_weights.at("q_layernorm"), d),
+          direct(q4_weights.at("k_layernorm"), d), get("idx_q"),
+          get("idx_scores"), get("idx_sel"),
+          dynamic_rows ? std::optional<U32>{0} : std::nullopt, std::nullopt);
+      const bool affine = sp.kv_format == KvStorageFormat::Affine4Group128;
+      auto &app =
+          affine ? e.emit("qwen_forward",
+                          "omlx_m5_forward_paged_kv_append_affine4",
+                          {.width = 32,
+                           .height = U64(rows) * config.num_key_value_heads},
+                          {.width = 32},
+                          {slot_k, slot_v, sp.get("mtp_cache_key"),
+                           sp.get("mtp_cache_value"), table_ref})
+                 : e.emit("attention_postprocess", "omlx_m5_paged_kv_append",
+                          {.width = U64(rows) * kv}, {.width = 128},
+                          {slot_k, slot_v, sp.get("mtp_cache_key"),
+                           sp.get("mtp_cache_value"), table_ref});
+      mtp_push_unique(patches.attn_param_offsets,
+                      e.dynamic(app, 5, attn_params, tok_w3, pos_w4));
+      auto &att = e.emit(
+          "qwen_forward", "qwen4_sparse_attention",
+          {.width = 32, .height = U64(rows) * config.num_attention_heads},
+          {.width = 32},
+          {slot_q, gate_ref, sp.get("mtp_cache_key"), sp.get("mtp_cache_value"),
+           slot_mixer, table_ref, get("idx_sel")});
+      mtp_push_unique(patches.attn_param_offsets,
+                      e.dynamic(att, 7, attn_params, tok_w3, pos_w4));
+      e.constant(
+          att, 8,
+          words({U32(config.indexer_compress_ratio),
+                 U32(config.indexer_budget / config.indexer_compress_ratio),
+                 U32(affine), 0}));
+      return patches;
+    }
     if (sp.kv_format == KvStorageFormat::Affine4Group128 && sp.affine4_nax_ok) {
       emit_paged_kv_append_affine4_g128(
           e, config, rows, slot_k, slot_v, sp.get("mtp_cache_key"),
@@ -2758,6 +2887,8 @@ public:
     return patches;
   }
 
+#include "qwen4_mtp_ops.h"
+
   StepPatchOffsets emit_mtp_layer0(Encoder &e, U32 rows, bool dynamic_rows,
                                    bool defer_final_norm = false,
                                    bool *out_deferred_final_norm = nullptr,
@@ -2768,7 +2899,10 @@ public:
     const std::optional<U32> explicit_t =
         dynamic_rows ? std::nullopt : std::optional<U32>(rows);
 
-    if (rows == 1U && !dynamic_rows) {
+    if (config.is_qwen4_exp) {
+      q4_hc_read(e, mtp_prefix + "layers.0.attn_hyper_connection.", rows,
+                 dynamic_rows, true);
+    } else if (rows == 1U && !dynamic_rows) {
       emit_norm_init_zero_t1(e, input_norm, norm_offsets.input_layernorm,
                              get("hidden"), get("norm"));
     } else {
@@ -2817,8 +2951,14 @@ public:
     }
 
     emit_linear(e, o_proj, get("mixer"), get("delta"), h, q, explicit_t);
-    emit_add_norm(e, post_attn_norm, norm_offsets.post_attention_layernorm,
-                  get("hidden"), get("delta"), get("norm"), rows, dynamic_rows);
+    if (config.is_qwen4_exp) {
+      q4_write(e, rows, dynamic_rows);
+      q4_hc_read(e, mtp_prefix + "layers.0.mlp_hyper_connection.", rows,
+                 dynamic_rows, true);
+    } else
+      emit_add_norm(e, post_attn_norm, norm_offsets.post_attention_layernorm,
+                    get("hidden"), get("delta"), get("norm"), rows,
+                    dynamic_rows);
 
     // Layer 0 MLP (dense or MoE) + final mtp.norm -> get("norm")[0..rows-1, h].
     if (!moe_layer) {
@@ -2841,6 +2981,12 @@ public:
       emit_moe_mlp(e, rows, dynamic_rows, explicit_t);
     }
 
+    if (config.is_qwen4_exp) {
+      q4_write(e, rows, dynamic_rows);
+      q4_hc_read(e, mtp_prefix + "hyper_connection_mixer.", rows, dynamic_rows,
+                 false);
+      return patches;
+    }
     emit_add_norm(e, mtp_final_norm, norm_offsets.final_norm, get("hidden"),
                   get("delta"), get("norm"), rows, dynamic_rows);
     return patches;
@@ -2853,7 +2999,9 @@ public:
     const std::optional<U32> tok_w5 =
         dynamic_rows ? std::optional<U32>(5U) : std::nullopt;
 
-    emit_linear(e, moe_router, get("norm"), get("router"), 256U, h, explicit_t);
+    const U32 experts = config.num_experts, top = config.num_experts_per_token;
+    emit_linear(e, moe_router, get("norm"), get("router"), experts, h,
+                explicit_t);
 
     if (moe_gate.has_fwht64() != moe_up.has_fwht64()) {
       throw std::invalid_argument(
@@ -2868,12 +3016,25 @@ public:
 
     bool handled = false;
     bool wrote_expert_output = false;
+    if (config.is_qwen4_exp) {
+      auto &rt = e.emit("qwen_forward", "qwen4_router",
+                        {.width = 32, .height = rows}, {.width = 32},
+                        {get("router"), get("route_ids"), get("route_scores")});
+      e.dynamic(rt, 3, words({rows, experts, top, U32(config.norm_topk_prob)}),
+                tok_w0);
+    }
     if (moe_nax_ws.active &&
-        emit_moe_nax_ffn(e, moe_nax_ws, moe_gate, moe_up, moe_down, moe_in,
-                         get("route_ids"), get("route_scores"),
-                         get("expert_output"), get("routed"), rows, h, f, 8U,
-                         256U, gpu_cores, explicit_t, get("router"),
-                         /*emit_reduce=*/false)) {
+        emit_moe_nax_ffn(
+            e, moe_nax_ws, moe_gate, moe_up, moe_down, moe_in, get("route_ids"),
+            config.is_qwen4_exp ? get("q4_ones") : get("route_scores"),
+            get("expert_output"), get("routed"), rows, h, f, top, experts,
+            gpu_cores, explicit_t, config.is_qwen4_exp ? Ref{} : get("router"),
+            /*emit_reduce=*/false)) {
+      handled = true;
+      wrote_expert_output = true;
+    }
+    if (!handled && config.is_qwen4_exp) {
+      q4_moe_fallback(e, moe_in, rows, dynamic_rows, explicit_t);
       handled = true;
       wrote_expert_output = true;
     }
@@ -3037,17 +3198,26 @@ public:
     emit_linear(e, shared_expert_gate, get("norm"), get("shared_gate"), 1U, h,
                 explicit_t);
     if (wrote_expert_output) {
-      auto &comb = e.emit("mlp", "omlx_m5_moe_topk_shared_combine",
-                          {.width = U64(rows) * h}, {.width = 128U},
-                          {get("expert_output"), get("shared"),
-                           get("shared_gate"), get("delta")});
-      e.dynamic(comb, 4, words({rows, 8U, h, 0U}), tok_w0);
+      if (config.is_qwen4_exp) {
+        auto &weight = e.emit("qwen_forward", "qwen4_weight_experts",
+                              {.width = U64(rows) * top * h}, {.width = 128},
+                              {get("expert_output"), get("route_scores")});
+        e.dynamic(weight, 2, words({rows, top, h, 0}), tok_w0);
+      }
+      auto &comb =
+          e.emit(config.is_qwen4_exp ? "qwen_forward" : "mlp",
+                 config.is_qwen4_exp ? "qwen4_shared_combine"
+                                     : "omlx_m5_moe_topk_shared_combine",
+                 {.width = U64(rows) * h}, {.width = 128U},
+                 {get("expert_output"), get("shared"), get("shared_gate"),
+                  get("delta")});
+      e.dynamic(comb, 4, words({rows, top, h, 0U}), tok_w0);
     } else {
       auto &comb = e.emit("mlp", "omlx_m5_moe_shared_combine",
                           {.width = U64(rows) * h}, {.width = 128U},
                           {get("routed"), get("shared"), get("shared_gate"),
                            get("delta")});
-      e.dynamic(comb, 4, words({rows, 8U, h, 0U}), tok_w0);
+      e.dynamic(comb, 4, words({rows, top, h, 0U}), tok_w0);
     }
   }
 
@@ -3221,6 +3391,10 @@ public:
                  U64 *out_trunk_slice_off = nullptr) {
     emit_embedding_only(e, tok_buf, rows, dynamic_rows, out_embed_off);
 
+    if (config.is_qwen4_exp) {
+      q4_stem(e, trunk_buf, rows, cond_mode, dynamic_rows, out_stem_off);
+      return;
+    }
     Ref eff_trunk_buf = trunk_buf;
     if (out_has_trunk_slice) {
       *out_has_trunk_slice = false;
@@ -3374,6 +3548,15 @@ public:
     Encoder e(context, libraries, 1U,
               "mtp.save_trunk." + std::string(tag) + plan_key_suffix());
     e.begin_stage("save_trunk");
+    if (config.is_qwen4_exp) {
+      auto &sl = e.emit("qwen_forward", "omlx_m5_forward_slice_rows",
+                        {.width = trunk_width()}, {.width = 128},
+                        {trunk_buf, get("pending_trunk_normed")});
+      out.save_params_offset = e.dynamic(sl, 2, words({1, trunk_width(), 0}));
+      out.src_row_word = 2;
+      out.profile = e.finish(true);
+      return out;
+    }
     if (spinquant_r1_cache) {
       auto &sl = e.emit("qwen_forward", "omlx_m5_forward_slice_rows",
                         {.width = h}, {.width = 128U},
@@ -3531,7 +3714,7 @@ public:
 
       // Latch sampled draft token (+ seed chain_token & chain_hidden for d+1).
       const MtpLatchParamsHost latch_p{
-          .hidden = h,
+          .hidden = trunk_width(),
           .src_row = deferred_final_norm ? 0U : (step_rows - 1U),
           .step_index = d,
           .sampled_mode = 0U,
@@ -3542,14 +3725,16 @@ public:
           .eps = float(config.rms_norm_eps),
           .w_off = norm_offsets.final_norm,
       };
-      const U64 latch_w = (d + 1U < k_draft) ? U64(h) : 1ULL;
-      Ref latch_src = deferred_final_norm ? get("hidden") : get("norm");
-      auto &lt =
-          e.emit("mtp_forward", "omlx_m5_mtp_latch_chain_step",
-                 {.width = latch_w}, {.width = std::min<U64>(256ULL, latch_w)},
-                 {get("sampled"), latch_src, direct(mtp_final_norm, h),
-                  get("rms_sq"), get("proposal_out"), get("chain_token"),
-                  get("chain_hidden")});
+      const U64 latch_w = (d + 1U < k_draft) ? U64(trunk_width()) : 1ULL;
+      Ref latch_src = config.is_qwen4_exp   ? get("mtp_hyper")
+                      : deferred_final_norm ? get("hidden")
+                                            : get("norm");
+      auto &lt = e.emit(
+          "mtp_forward", "omlx_m5_mtp_latch_chain_step", {.width = latch_w},
+          {.width = std::min<U64>(256ULL, latch_w)},
+          {get("sampled"), latch_src, direct(mtp_final_norm, trunk_width()),
+           get("rms_sq"), get("proposal_out"), get("chain_token"),
+           get("chain_hidden")});
       e.dynamic(lt, 7, struct_bytes(latch_p));
     }
     e.profile.capacity = c_fold;
@@ -3592,6 +3777,8 @@ public:
 
   static void patch_step_position(Profile &prof, const StepPatchOffsets &sp,
                                   U32 rope_pos, U32 kv_pos) {
+    if (sp.index_offset)
+      patch_u32(prof, *sp.index_offset, 1U, kv_pos);
     patch_u32(prof, sp.qk_rope_offset, 9U, rope_pos);
     for (const U64 off : sp.attn_param_offsets) {
       patch_u32(prof, off, 4U, kv_pos);
@@ -3602,6 +3789,8 @@ public:
                                         const StepPatchOffsets &sp, U32 rows,
                                         U32 rope_pos, U32 kv_pos) {
     patch_u32(prof, sp.qk_rope_offset, 4U, rows);
+    if (sp.index_offset)
+      patch_u32(prof, *sp.index_offset, 1U, kv_pos);
     patch_u32(prof, sp.qk_rope_offset, 9U, rope_pos);
     for (const U64 off : sp.attn_param_offsets) {
       patch_u32(prof, off, 3U, rows);
@@ -4068,7 +4257,10 @@ public:
   U32 h = 0, f = 0, shared_f = 0, v = 0, q = 0, kv = 0, priming_cap = 0;
   bool moe_layer = false;
 
-  MaterializedWeightView pre_fc_norm_embedding, pre_fc_norm_hidden, fc_weight;
+  MaterializedWeightView pre_fc_norm_embedding, pre_fc_norm_hidden, fc_weight,
+      fc_hidden;
+  std::map<std::string, MaterializedWeightView> q4_weights;
+  U32 trunk_width() const { return h * U32(config.hc_count); }
   MaterializedWeightView input_norm, q_proj, k_proj, v_proj, o_proj, q_norm,
       k_norm, post_attn_norm, mtp_final_norm;
   MaterializedWeightView mlp_gate, mlp_up, mlp_down;
@@ -4153,23 +4345,27 @@ std::vector<std::byte> MtpForward::snapshot_pending_trunk() const {
   if (!p.pending_trunk_valid || p.unprimed_broken) {
     return {};
   }
-  const auto ref = p.get("pending_trunk_normed");
-  return ref.buffer->read(ref.offset, mul(p.h, 2U));
+  std::vector<std::byte> result;
+  result.reserve(p.mtp_frontier_size(p.hist_offset));
+  for (auto ref : p.mtp_frontier_refs(p.hist_offset)) {
+    const auto bytes = ref.buffer->view(ref.offset, ref.bytes);
+    result.insert(result.end(), bytes.begin(), bytes.end());
+  }
+  return result;
 }
 
 void MtpForward::restore_frontier(
     std::uint32_t committed_hist_tokens,
     std::span<const std::byte> pending_trunk_bytes) {
   auto &p = *impl_;
-  const U64 expected_bytes = mul(p.h, 2U);
+  const U64 expected_bytes = p.mtp_frontier_size(committed_hist_tokens);
   if (committed_hist_tokens > p.mtp_kv_pool->tokens() ||
       committed_hist_tokens > p.max_context ||
       pending_trunk_bytes.size() != expected_bytes) {
     throw std::invalid_argument("MtpForward::restore_frontier invalid snapshot");
   }
   p.mtp_kv_pool->truncate(committed_hist_tokens);
-  const_cast<MetalBuffer *>(p.get("pending_trunk_normed").buffer)
-      ->write(pending_trunk_bytes, 0U);
+  p.write_mtp_frontier(committed_hist_tokens, pending_trunk_bytes);
   p.hist_offset = committed_hist_tokens;
   p.pending_trunk_valid = true;
   p.unprimed_broken = false;
@@ -4203,7 +4399,8 @@ void MtpForward::restore_prefix(const MtpPrefixCheckpoint &checkpoint,
       checkpoint.kv_allocator_id() != p.shared_kv->allocator.get() ||
       checkpoint.tokens != committed_hist_tokens ||
       checkpoint.tokens > p.max_context ||
-      checkpoint.pending_trunk.size() != mul(p.h, 2U)) {
+      checkpoint.pending_trunk.size() !=
+          p.mtp_frontier_size(checkpoint.tokens)) {
     throw std::invalid_argument("MTP shared prefix checkpoint is incompatible");
   }
   const U32 active_tok = checkpoint.active_kv_tokens
@@ -4211,8 +4408,7 @@ void MtpForward::restore_prefix(const MtpPrefixCheckpoint &checkpoint,
                              : checkpoint.tokens;
   p.mtp_kv_pool->install_shared_prefix(active_tok, checkpoint.kv_pages,
                                        checkpoint.tokens);
-  const_cast<MetalBuffer *>(p.get("pending_trunk_normed").buffer)
-      ->write(checkpoint.pending_trunk, 0U);
+  p.write_mtp_frontier(checkpoint.tokens, checkpoint.pending_trunk);
   p.hist_offset = checkpoint.tokens;
   p.pending_trunk_valid = true;
   p.unprimed_broken = false;
@@ -4292,7 +4488,8 @@ std::vector<std::byte> MtpForward::serialize_prefix_checkpoint(
       U32(p.config.head_dim));
   const std::uint32_t expected_pages = (checkpoint.tokens + 63U) / 64U;
   if (checkpoint.kv_pages.size() != expected_pages ||
-      checkpoint.pending_trunk.size() != mul(p.h, 2U)) {
+      checkpoint.pending_trunk.size() !=
+          p.mtp_frontier_size(checkpoint.tokens)) {
     return {};
   }
   return serialize_mtp_pages_blob(p.shared_kv->key, p.shared_kv->value,
@@ -4338,7 +4535,7 @@ bool MtpForward::restore_serialized_prefix(
       p.kv_format, 64U, U32(p.config.num_key_value_heads),
       U32(p.config.head_dim));
   const std::uint32_t expected_pages = (committed_hist_tokens + 63U) / 64U;
-  const std::uint64_t expected_trunk = mul(p.h, 2U);
+  const std::uint64_t expected_trunk = p.mtp_frontier_size(hdr.tokens);
   if (hdr.magic != 0x4D545043U || hdr.version != 1U ||
       hdr.tokens != committed_hist_tokens ||
       hdr.tokens > p.max_context || hdr.page_count != expected_pages ||
@@ -4395,8 +4592,7 @@ bool MtpForward::restore_serialized_prefix(
                    off);
     cursor += static_cast<std::size_t>(expected_single);
   }
-  const_cast<MetalBuffer *>(p.get("pending_trunk_normed").buffer)
-      ->write(trunk_span, 0U);
+  p.write_mtp_frontier(hdr.tokens, trunk_span);
   p.hist_offset = hdr.tokens;
   p.pending_trunk_valid = true;
   p.unprimed_broken = false;
@@ -4419,7 +4615,8 @@ MetalSubmission MtpForward::seal_post_verify_frontier(
     return {};
   }
   const U32 chunk_len = U32(committed_round_tokens.size());
-  const U32 local_max_rows = U32(p.local_trunk_ref.bytes / mul(p.h, 2U));
+  const U32 local_max_rows =
+      U32(p.local_trunk_ref.bytes / mul(p.trunk_width(), 2U));
   if (chunk_len > local_max_rows) {
     throw std::out_of_range(
         "MtpForward::seal_post_verify_frontier exceeds local trunk capacity");
@@ -4559,10 +4756,10 @@ MtpForward::prime_prefill_chunk(std::span<const std::uint32_t> chunk_tokens,
 
   const U32 chunk_len = U32(chunk_tokens.size());
   const U32 local_max_rows =
-      U32(p.local_trunk_ref.bytes / mul(p.h, 2U));
+      U32(p.local_trunk_ref.bytes / mul(p.trunk_width(), 2U));
   const U32 delegated_max_rows =
       p.delegated_trunk_ref.buffer
-          ? U32(p.delegated_trunk_ref.bytes / mul(p.h, 2U))
+          ? U32(p.delegated_trunk_ref.bytes / mul(p.trunk_width(), 2U))
           : 0U;
   const bool use_delegated =
       (force_delegated || trunk_row_offset + chunk_len > local_max_rows) &&
@@ -4689,10 +4886,11 @@ std::optional<MtpPreparedPrime> MtpForward::prepare_prime_prefill_chunk(
   }
 
   const U32 chunk_len = U32(chunk_tokens.size());
-  const U32 local_max_rows = U32(p.local_trunk_ref.bytes / mul(p.h, 2U));
+  const U32 local_max_rows =
+      U32(p.local_trunk_ref.bytes / mul(p.trunk_width(), 2U));
   const U32 delegated_max_rows =
       p.delegated_trunk_ref.buffer
-          ? U32(p.delegated_trunk_ref.bytes / mul(p.h, 2U))
+          ? U32(p.delegated_trunk_ref.bytes / mul(p.trunk_width(), 2U))
           : 0U;
   const bool use_delegated =
       (force_delegated || trunk_row_offset + chunk_len > local_max_rows) &&
@@ -5046,7 +5244,7 @@ bool MtpForward::can_propose_packed_batch(
   if (!impl_) {
     return false;
   }
-  return batch_size >= 2U && batch_size <= 8U &&
+  return !impl_->config.is_qwen4_exp && batch_size >= 2U && batch_size <= 8U &&
          (kMaxFoldTokens * batch_size) <= impl_->priming_cap;
 }
 

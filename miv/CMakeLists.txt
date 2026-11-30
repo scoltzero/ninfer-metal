@@ -100,6 +100,7 @@ add_library(
   src/position_sampling.cpp
   src/quantization.cpp
   src/qwen_forward.cpp
+  src/qwen4_ple.cpp
   src/qwen_memory.cpp
   src/qwen_program.cpp
   src/safetensors.cpp
@@ -520,7 +521,11 @@ omlx_m5_compile_metallib(
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen_forward.metal"
   "omlx_m5_qwen_forward.metallib"
   "15.0"
-  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwht64.h")
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwht64.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_hc_ple.metal"
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_hc_projection.metal"
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_qsa.metal"
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_moe11.metal")
 
 omlx_m5_compile_metallib(
   omlx_m5_classic_metallib
@@ -3144,4 +3149,25 @@ if(Python_EXECUTABLE)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_universal_e2e_pipeline.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_capability_repack_planner.py"
       -q)
+endif()
+
+if(BUILD_TESTING AND TARGET omlx_m5_moe_nax_metallib)
+  add_executable(omlx_m5_qwen4_primitives tests/qwen4_primitives.mm)
+  target_compile_options(omlx_m5_qwen4_primitives PRIVATE -fobjc-arc)
+  target_link_libraries(omlx_m5_qwen4_primitives PRIVATE omlx_m5_core_runtime "-framework Foundation" "-framework Metal")
+  add_dependencies(omlx_m5_qwen4_primitives omlx_m5_qwen_forward_metallib omlx_m5_moe_nax_metallib omlx_m5_gdn_layer_metallib)
+  add_test(NAME omlx_m5_qwen4_primitives COMMAND omlx_m5_qwen4_primitives
+    "${omlx_m5_qwen_forward_metallib_PATH}" "${omlx_m5_moe_nax_metallib_PATH}" "${omlx_m5_gdn_layer_metallib_PATH}")
+endif()
+
+if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_qwen_forward_resources)
+  add_executable(omlx_m5_qwen4_rollback tests/qwen4_rollback.cpp)
+  target_link_libraries(omlx_m5_qwen4_rollback PRIVATE omlx_m5_core_runtime)
+  add_dependencies(omlx_m5_qwen4_rollback omlx_m5_qwen_forward_resources)
+  set(_qwen4_fixture "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen4")
+  add_test(NAME omlx_m5_qwen4_encoder_fixture
+    COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_exp.py" "${_qwen4_fixture}")
+  set_tests_properties(omlx_m5_qwen4_encoder_fixture PROPERTIES FIXTURES_SETUP qwen4_fixture)
+  add_test(NAME omlx_m5_qwen4_rollback COMMAND omlx_m5_qwen4_rollback "${_qwen4_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_qwen4_rollback PROPERTIES FIXTURES_REQUIRED qwen4_fixture)
 endif()

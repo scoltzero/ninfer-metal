@@ -464,6 +464,8 @@ KNOWN_MODEL_TYPE_HINTS = frozenset(
         "qwen3_6_text",
         "qwen3_6_moe",
         "qwen3_6_moe_text",
+        "qwen4_exp",
+        "qwen4_exp_text",
         "qwen3_8",
         "qwen3_8_text",
         "qwen3_8_moe",
@@ -658,6 +660,20 @@ def infer_weight_use(name: str) -> str:
         return "mla_kv_a"
     if ".self_attn.kv_b_proj" in probe:
         return "mla_kv_b"
+    if ".ple.ple_embedding.ngram_embedding.shards." in probe:
+        return "qwen4_ple_ngram"
+    if probe.endswith((".ple.key_proj", ".ple.value_proj")):
+        return "qwen4_ple_proj"
+    if probe.endswith(".self_attn.indexer.index_qk_proj"):
+        return "qwen4_qsa_indexer"
+    if "_hyper_connection." in probe or ".hyper_connection_mixer." in probe:
+        for suffix, role in (
+            ("input_mix_weight_down", "down"),
+            ("input_mix_weight_up", "up"),
+            ("block_inject_weight", "inject"),
+        ):
+            if probe.endswith("." + suffix):
+                return "qwen4_hc_" + role
     if ".indexer." in probe:
         return "deepseek_indexer"
     if ".engram." in probe:
@@ -712,7 +728,13 @@ def is_fwht64_eligible(
         if in_features < 64 or (in_features % 64) != 0:
             return False
     use = infer_weight_use(name)
-    if use in ("embedding", "mla_kv_b", "deepseek_indexer", "deepseek_engram", "deepseek_mhc"):
+    if use.startswith("qwen4_") or use in (
+        "embedding",
+        "mla_kv_b",
+        "deepseek_indexer",
+        "deepseek_engram",
+        "deepseek_mhc",
+    ):
         return False
     if fwht64_all_projections:
         return True
@@ -1035,7 +1057,9 @@ def quantize_oq_affine_f32(
 
     Returns (codes_u8 [rows, K], scales_bf16_u16 [rows, G], biases_bf16_u16 [rows, G], sse, sig_sq).
     """
-    if bits not in (3, 4, 5, 6, 8) or group_size not in (64, 128):
+    if bits not in (3, 4, 5, 6, 8) or (
+        group_size not in (64, 128) and not (group_size == 32 and bits in (4, 8))
+    ):
         raise ValueError(f"unsupported oQ affine spec bits={bits}, group_size={group_size}")
     w2d = np.asarray(w_f32, dtype=np.float32)
     leading = w2d.shape[:-1]
@@ -1941,9 +1965,12 @@ class TensorInfo:
 
 
 class MappedShard:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, windowed: bool = False):
         self.path = path
         self._file = path.open("rb")
+        self.windowed = windowed
+        status = os.fstat(self._file.fileno())
+        self.identity = (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns)
         try:
             self.mapping = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
         except Exception:
@@ -1997,7 +2024,21 @@ class MappedShard:
             if current[0] < previous[1]:
                 raise ValueError(f"{path}: overlapping tensor payloads")
 
+        if self.windowed:
+            self.close()
+
     def view(self, info: TensorInfo) -> memoryview:
+        if self.windowed:
+            if not info.nbytes:
+                return memoryview(b"")
+            base = (info.data_offset // mmap.ALLOCATIONGRANULARITY) * mmap.ALLOCATIONGRANULARITY
+            skip = info.data_offset - base
+            with self.path.open("rb") as file:
+                status = os.fstat(file.fileno())
+                if (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns) != self.identity:
+                    raise ValueError(f"source shard changed since inspection: {self.path}")
+                window = mmap.mmap(file.fileno(), skip + info.nbytes, access=mmap.ACCESS_READ, offset=base)
+            return memoryview(window)[skip:]
         return memoryview(self.mapping)[
             info.data_offset : info.data_offset + info.nbytes
         ]
@@ -2021,6 +2062,11 @@ class SafeTensorSource:
                 f"revision mismatch: expected {expected_revision}, found {self.revision or '<none>'}"
             )
         self.config = json.loads((self.model_dir / "config.json").read_text())
+        text_config = self.config.get("text_config") or self.config
+        self.windowed = (
+            text_config.get("model_type") in ("qwen4_exp", "qwen4_exp_text")
+            or self.config.get("model_type") == "qwen4_exp"
+        )
         index_path = self.model_dir / "model.safetensors.index.json"
         if index_path.exists():
             index = json.loads(index_path.read_text())
@@ -2041,7 +2087,7 @@ class SafeTensorSource:
                 path = (self.model_dir / shard_name).resolve()
                 if path.parent != self.model_dir:
                     raise ValueError(f"unsafe shard path: {shard_name}")
-                self.shards[shard_name] = MappedShard(path)
+                self.shards[shard_name] = MappedShard(path, windowed=self.windowed)
         except Exception:
             self.close()
             raise
@@ -2255,6 +2301,17 @@ def _expected_module_in_features(module: str, text_cfg: dict[str, Any]) -> int:
     if h <= 0:
         return 0
     use = infer_weight_use(module)
+    if use == "qwen4_ple_ngram":
+        heads = (_opt_int(text_cfg, "ngram_size") - 1) * _opt_int(text_cfg, "heads_per_ngram")
+        return _opt_int(text_cfg, "ple_embed_dim") // heads if heads > 0 else 0
+    if use in ("qwen4_hc_down", "qwen4_hc_inject"):
+        return h * _opt_int(text_cfg, "hc_count", default=1)
+    if use == "qwen4_hc_up":
+        return _opt_int(text_cfg, "hc_lowrank")
+    if use == "qwen4_ple_proj":
+        return _opt_int(text_cfg, "ple_embed_dim")
+    if use == "qwen4_qsa_indexer":
+        return h
     if use in (
         "embedding",
         "lm_head",
@@ -3013,7 +3070,14 @@ def _plan_repack_layers(
                     src_names,
                 )
                 continue
-            if gs not in (64, 128):
+            compact_g32 = (
+                gs == 32
+                and bits in (4, 8)
+                and len(scales.shape) == 2
+                and infer_weight_use(module) == "qwen4_ple_ngram"
+                and artifact_version == VERSION_V2
+            )
+            if gs not in (64, 128) and not compact_g32:
                 _record_blocker(
                     weight_name,
                     weight.shape,
@@ -3149,7 +3213,19 @@ def _plan_repack_layers(
     # Remaining direct / orphaned tensors
     for tname in sorted(set(active_tensors) - consumed):
         info = active_tensors[tname]
-        if tname.endswith((".scales", ".biases", ".weight_scale", ".weight_shape")):
+        ple_scale = (
+            tname.endswith(".ple_embedding.ngram_embedding.weight_scale")
+            and info.shape == (1,)
+            and info.dtype in ("BF16", "F16", "F32")
+        )
+        ple_i64 = info.dtype == "I64" and tname.endswith(
+            (
+                ".ple_embedding.layer_multipliers",
+                ".ple_embedding.ngram_heads_offsets",
+                ".ple_embedding.ngram_heads_vocab_sizes",
+            )
+        )
+        if not ple_scale and tname.endswith((".scales", ".biases", ".weight_scale", ".weight_shape")):
             _record_blocker(
                 tname,
                 info.shape,
@@ -3180,7 +3256,7 @@ def _plan_repack_layers(
                 [tname],
             )
             continue
-        if info.dtype not in ("BF16", "F16", "F32"):
+        if not ple_i64 and info.dtype not in ("BF16", "F16", "F32"):
             _record_blocker(
                 tname,
                 info.shape,
@@ -3189,7 +3265,7 @@ def _plan_repack_layers(
                 [tname],
             )
             continue
-        fmt = "direct_bf16_v1"
+        fmt = "direct_i64_v1" if ple_i64 else "direct_bf16_v1"
         lay = "contiguous_le_v1"
         cat = "companion_mtp" if _is_mtp_object_name(tname) else "rowsplit_or_direct"
         cat_counts[cat] += 1
@@ -3523,6 +3599,13 @@ def _evaluate_graph_capability_gate(
             )
 
     # 3. Unknown layer_types / hidden_act / additive .bias
+    is_qwen4 = (
+        root_mt in ("qwen4_exp", "qwen4_exp_text")
+        or text_mt == "qwen4_exp_text"
+        or _opt_int(text_cfg, "hc_count", default=1) > 1
+    )
+    if is_qwen4 and isinstance(raw_ltypes, list):
+        raw_ltypes = ["full_attention" if lt == "qwen_sparse_attention" else lt for lt in raw_ltypes]
     if isinstance(raw_ltypes, list):
         for idx, lt in enumerate(raw_ltypes):
             if str(lt) not in ("full_attention", "linear_attention", "mla_attention"):
@@ -3745,7 +3828,27 @@ def _evaluate_graph_capability_gate(
     lin_attn_indices = [i for i, lt in enumerate(layer_types) if lt == "linear_attention"]
     base_gate["full_attention_layers"] = len(full_attn_indices)
     base_gate["linear_attention_layers"] = len(lin_attn_indices)
-    if is_mla:
+    if is_qwen4:
+        hc = _opt_int(text_cfg, "hc_count")
+        ple_ids = text_cfg.get("ple_layer_ids", [])
+        if hc < 2 or _opt_int(text_cfg, "hc_lowrank") <= 0:
+            return _fail(
+                "invalid_hyper_connections", "Invalid hyper-connection stream count or projection rank"
+            )
+        if (
+            not isinstance(ple_ids, list)
+            or any(not _is_strict_int(i) or not 1 <= i <= n_layers for i in ple_ids)
+            or len(set(ple_ids)) != len(ple_ids)
+        ):
+            return _fail("invalid_ple_layer_ids", "PLE layer IDs must be unique 1-based layer numbers")
+        base_gate.update(
+            has_hyper_connections=True,
+            has_ple=bool(ple_ids),
+            has_qsa_indexer=_opt_int(text_cfg, "indexer_n_heads") > 0
+            and _opt_int(text_cfg, "indexer_budget") > 0,
+            topology="qwen4_exp_hc_qsa_ple_moe" if ple_ids else "qwen4_exp_hc_qsa_moe",
+        )
+    elif is_mla:
         base_gate["topology"] = "deepseek_mla_moe" if num_experts > 0 else "deepseek_mla_dense"
     else:
         base_gate["topology"] = (
@@ -3778,18 +3881,18 @@ def _evaluate_graph_capability_gate(
         for n in text_names
     )
     base_gate["has_shared_expert"] = has_shared_expert
-    if num_experts < 0 or num_experts == 1 or num_experts > 256:
+    if num_experts < 0 or num_experts == 1 or num_experts > (512 if is_qwen4 else 256):
         return _fail(
             "invalid_moe_geometry",
-            f"Unsupported MoE num_experts={num_experts}; miv supports dense (0) or 2..256 routed experts",
+            f"Unsupported MoE num_experts={num_experts}; miv supports dense (0) or 2..{512 if is_qwen4 else 256} routed experts",
         )
     if num_experts > 0:
         top_k = _opt_int(text_cfg, "num_experts_per_tok", "num_experts_per_token", "top_k")
         base_gate["num_experts_per_tok"] = top_k
-        if top_k < 1 or top_k > 8 or top_k > num_experts:
+        if top_k < 1 or top_k > (16 if is_qwen4 else 8) or top_k > num_experts:
             return _fail(
                 "invalid_moe_geometry",
-                f"Unsupported MoE num_experts_per_tok={top_k} for num_experts={num_experts}; miv requires 1 <= num_experts_per_tok <= 8 and <= num_experts",
+                f"Unsupported MoE num_experts_per_tok={top_k} for num_experts={num_experts}; miv requires 1 <= num_experts_per_tok <= {16 if is_qwen4 else 8} and <= num_experts",
             )
         raw_shared = text_cfg.get("shared_expert_intermediate_size")
         if raw_shared is not None and (not _is_strict_int(raw_shared) or int(raw_shared) < 0):
@@ -3865,7 +3968,65 @@ def _evaluate_graph_capability_gate(
             "missing_required_tensor",
             "Missing required text embedding tensor 'embed_tokens.weight'",
         )
-    if not (_has_tensor_suffix("model.norm.weight") or _has_tensor_suffix("norm.weight")):
+    if is_qwen4:
+        # Use the backbone embedding prefix to avoid matching a sibling MTP layer.
+        embedding_name, _ = _find_module_by_suffix("embed_tokens")
+        prefix = embedding_name.removesuffix("embed_tokens")
+        required = {}
+
+        def hc_weights(module, injection):
+            required[module + ".hc_norm.weight"] = (hc * h,)
+            for leaf in ("input_mix_weight_down", "input_mix_weight_up"):
+                required[module + "." + leaf + ".weight"] = None
+            if injection:
+                required[module + ".block_inject_weight.weight"] = None
+
+        hc_weights("hyper_connection_mixer", False)
+        for i in range(n_layers):
+            for site in ("attn", "mlp"):
+                hc_weights(f"layers.{i}.{site}_hyper_connection", True)
+        if base_gate["has_qsa_indexer"]:
+            for i in full_attn_indices:
+                for leaf in ("index_qk_proj.weight", "q_layernorm.weight", "k_layernorm.weight"):
+                    required[f"layers.{i}.self_attn.indexer.{leaf}"] = None
+        for layer_id in ple_ids:
+            ple = f"layers.{layer_id - 1}.ple."
+            ngram = _opt_int(text_cfg, "ngram_size")
+            nh = (ngram - 1) * _opt_int(text_cfg, "heads_per_ngram")
+            parts = _opt_int(text_cfg, "split_ngram_parts")
+            dim = _opt_int(text_cfg, "ple_embed_dim")
+            if ngram < 2 or nh <= 0 or parts < 1 or dim <= 0 or dim % nh:
+                return _fail("invalid_ple_geometry", "Invalid PLE n-gram head or shard geometry")
+            for leaf in ("key_proj.weight", "value_proj.weight", "conv1d.weight"):
+                required[ple + leaf] = None
+            for leaf in ("norm_key", "norm_query", "norm_conv"):
+                required[ple + leaf + ".weight"] = (hc * h,)
+            for leaf, width in (
+                ("layer_multipliers", ngram),
+                ("ngram_heads_offsets", nh),
+                ("ngram_heads_vocab_sizes", nh),
+            ):
+                required[ple + "ple_embedding." + leaf] = (width,)
+            required[ple + "ple_embedding.ngram_embedding.weight_scale"] = (1,)
+            for j in range(parts):
+                required[ple + f"ple_embedding.ngram_embedding.shards.{j}.weight"] = None
+        for suffix, shape in required.items():
+            name = prefix + suffix
+            if name not in tensors:
+                return _fail("missing_required_tensor", f"Missing required Qwen4 tensor '{name}'")
+            if (
+                suffix.endswith((".layer_multipliers", ".ngram_heads_offsets", ".ngram_heads_vocab_sizes"))
+                and tensors[name].dtype != "I64"
+            ):
+                return _fail("invalid_ple_metadata", f"{name} must be I64")
+            if shape is not None and tensors[name].shape != shape:
+                return _fail(
+                    "invalid_qwen4_shape",
+                    f"{name} must have shape {shape}",
+                    blocker_tensor=name,
+                    blocker_shape=tensors[name].shape,
+                )
+    elif not (_has_tensor_suffix("model.norm.weight") or _has_tensor_suffix("norm.weight")):
         return _fail(
             "missing_required_tensor",
             "Missing required final RMSNorm tensor 'model.norm.weight'",
@@ -3986,7 +4147,7 @@ def _evaluate_graph_capability_gate(
 
     # Per-layer norms, GDN & MLP/MoE completeness check (honors DeepSeek `first_k_dense_replace`!)
     for l_idx, ltype in enumerate(layer_types):
-        for norm_suf in ("input_layernorm.weight", "post_attention_layernorm.weight"):
+        for norm_suf in () if is_qwen4 else ("input_layernorm.weight", "post_attention_layernorm.weight"):
             if not _has_tensor_suffix(f"layers.{l_idx}.{norm_suf}"):
                 return _fail(
                     "missing_required_tensor",
@@ -4576,7 +4737,15 @@ def _build_affine_recipe(
             and "num_hidden_layers" not in text_cfg
         )
         or bits not in (3, 4, 5, 6, 8)
-        or group_size not in (64, 128)
+        or (
+            group_size not in (64, 128)
+            and not (
+                group_size == 32
+                and bits in (4, 8)
+                and len(scales.shape) == 2
+                and infer_weight_use(module) == "qwen4_ple_ngram"
+            )
+        )
     ):
         raise ValueError(
             f"{module}: unsupported affine spec bits={bits}, group_size={group_size} (tensor '{weight_name}', shape {list(weight.shape)})"
@@ -4584,7 +4753,7 @@ def _build_affine_recipe(
     leading_shape = scales.shape[:-1]
     rows = product(leading_shape)
     groups = scales.shape[-1]
-    padded_k = align_up(logical_k, 128)
+    padded_k = align_up(logical_k, 32 if group_size == 32 else 128)
     if weight.shape != (*leading_shape, logical_k * bits // 32):
         raise ValueError(f"{module}: packed weight shape disagrees with quantization")
     source_code_row = logical_k * bits // 8
@@ -4679,7 +4848,11 @@ def _build_affine_recipe(
         name=module,
         format_id=format_id,
         layout_id=(
-            "oq_rowsplit_k128_v1" if len(shape) == 2 else "oq_expert_rowsplit_k128_v1"
+            "oq_rowsplit_k32_v1"
+            if group_size == 32
+            else "oq_rowsplit_k128_v1"
+            if len(shape) == 2
+            else "oq_expert_rowsplit_k128_v1"
         ),
         shape=shape,
         padded_k=padded_k,
@@ -5665,6 +5838,10 @@ def _target_layout_for_object(
     is_embedding: bool = False,
 ) -> tuple[str, bool]:
     """Return (target_layout, did_pretile) for an object."""
+    if format_id in ("oq_affine_q4_g32_bf16_v1", "oq_affine_q8_g32_bf16_v1"):
+        if artifact_version != VERSION_V2 or len(shape) != 2:
+            raise ValueError("compact g32 embedding requires a v2 matrix")
+        return "oq_rowsplit_k32_v1", False
     use = infer_weight_use(name)
     if format_id in _MIVFP4_FORMATS:
         if (
@@ -6331,6 +6508,11 @@ def write_artifact(
 
         results_by_id: dict[int, tuple[list[dict], str, float, float]] = {}
         effective_workers = min(max_workers, max(1, len(planned_tasks)))
+        if source.windowed:
+            # Limit simultaneous resident tensor windows on 96-GiB hosts. The
+            # header mapping stays cold; each tensor mapping dies with its task.
+            largest = max(task["object_bytes"] for task in planned_tasks)
+            effective_workers = min(effective_workers, max(1, (2 << 30) // max(1, largest)))
         total_tasks = max(1, len(planned_tasks))
         completed_tasks = 0
         if progress_cb is not None:
@@ -6632,7 +6814,7 @@ def _parse_affine_format(format_id: str) -> tuple[int, int] | None:
     ):
         bits = int(fields[2][1:])
         group_size = int(fields[3][1:])
-        if bits in (3, 4, 5, 6, 8) and group_size in (64, 128):
+        if (bits in (3, 4, 5, 6, 8) and group_size in (64, 128)) or (bits in (4, 8) and group_size == 32):
             return bits, group_size
     return None
 
@@ -6648,7 +6830,12 @@ def _expected_plane_bytes(record: dict) -> dict[str, int] | None:
     padded_k = int(record.get("padded_k", 0))
     layout = record.get("layout")
     is_v21_pad64 = fmt in _MIVFP4_FORMATS or layout == "oq_nax_lane_g64_v2"
-    req_k_align = 64 if is_v21_pad64 else 128
+    compact = fmt in ("oq_affine_q4_g32_bf16_v1", "oq_affine_q8_g32_bf16_v1")
+    if compact != (layout == "oq_rowsplit_k32_v1") or (
+        compact and (len(record["shape"]) != 2 or logical_k % 32 or padded_k != logical_k)
+    ):
+        raise ValueError("invalid compact g32 layout")
+    req_k_align = 32 if compact else (64 if is_v21_pad64 else 128)
     if (
         rows <= 0
         or logical_k <= 0
@@ -6775,6 +6962,8 @@ def _validate_object_contract(
     fmt_id = record.get("format", "")
     layout_id = record.get("layout", "")
     is_v21_pad64 = fmt_id in _MIVFP4_FORMATS or layout_id == "oq_nax_lane_g64_v2"
+    if layout_id == "oq_rowsplit_k32_v1" and (container_version != VERSION_V2 or input_transform != "none"):
+        raise ValueError("compact g32 embedding requires an untransformed v2 matrix")
     if input_transform == "fwht64":
         if container_version < VERSION_V2:
             raise ValueError("input_transform=fwht64 requires container version 2")
@@ -6811,6 +7000,8 @@ def _validate_object_contract(
             if (is_expert and fmt_id == "mxfp4_e2m1_g32_e8m0_v1")
             else ("mx_rowsplit_k128_v1", "mx_nax_tiled_bk128_v1")
             if fmt_id == "mxfp4_e2m1_g32_e8m0_v1"
+            else ("oq_rowsplit_k32_v1",)
+            if layout_id == "oq_rowsplit_k32_v1"
             else ("oq_expert_rowsplit_k128_v1",)
             if is_expert
             else ("oq_rowsplit_k128_v1", *_AFFINE_NAX_ALL_LAYOUTS)

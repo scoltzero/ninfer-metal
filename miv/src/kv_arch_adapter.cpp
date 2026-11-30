@@ -132,6 +132,8 @@ void populate_budget_params(const KvArchitectureAdapter &adapter,
 
 KvArchAdapterKind
 detect_kv_arch_adapter_kind(const QwenModelConfig &config) noexcept {
+  if (config.indexer_n_heads > 0)
+    return KvArchAdapterKind::qwen4_qsa_hybrid;
   if (config.is_mla || config.mla_attention_layers() > 0) {
     return KvArchAdapterKind::mla_latent;
   }
@@ -146,6 +148,7 @@ create_kv_architecture_adapter(const QwenModelConfig &config, U32 page_tokens) {
   switch (detect_kv_arch_adapter_kind(config)) {
   case KvArchAdapterKind::mla_latent:
     return std::make_unique<MlaLatentAdapter>(config, page_tokens);
+  case KvArchAdapterKind::qwen4_qsa_hybrid:
   case KvArchAdapterKind::hybrid_gdn_full_attn:
     return std::make_unique<HybridGdnFullAttnAdapter>(config, page_tokens);
   case KvArchAdapterKind::full_attention:
@@ -348,7 +351,8 @@ KvAccelResolution PureFullAttentionAdapter::resolve(
 
 HybridGdnFullAttnAdapter::HybridGdnFullAttnAdapter(
     const QwenModelConfig &config, U32 page_tokens)
-    : page_tokens_(page_tokens ? page_tokens : kDefaultKvPageTokens),
+    : has_qsa_(config.indexer_n_heads > 0),
+      page_tokens_(page_tokens ? page_tokens : kDefaultKvPageTokens),
       kv_heads_(config.num_key_value_heads > 0
                     ? static_cast<U32>(config.num_key_value_heads)
                     : 0U),
@@ -383,11 +387,12 @@ HybridGdnFullAttnAdapter::HybridGdnFullAttnAdapter(
 }
 
 KvArchAdapterKind HybridGdnFullAttnAdapter::kind() const noexcept {
-  return KvArchAdapterKind::hybrid_gdn_full_attn;
+  return has_qsa_ ? KvArchAdapterKind::qwen4_qsa_hybrid
+                  : KvArchAdapterKind::hybrid_gdn_full_attn;
 }
 
 std::string_view HybridGdnFullAttnAdapter::name() const noexcept {
-  return kv_arch_adapter_kind_to_string(KvArchAdapterKind::hybrid_gdn_full_attn);
+  return kv_arch_adapter_kind_to_string(kind());
 }
 
 U32 HybridGdnFullAttnAdapter::total_layers() const noexcept {
@@ -482,6 +487,9 @@ U32 HybridGdnFullAttnAdapter::recommend_budget_tokens(
 KvAccelResolution HybridGdnFullAttnAdapter::resolve(
     const KvAccelSupportQuery &query) const {
   const KvAccelMode req = query.config.mode;
+  if (has_qsa_ && req != KvAccelMode::off)
+    return make_off_resolution(kind(), req,
+                               "qsa_requires_contiguous_logical_blocks");
   if (req == KvAccelMode::off) {
     return make_off_resolution(kind(), req);
   }

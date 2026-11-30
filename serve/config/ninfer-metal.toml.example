@@ -42,6 +42,10 @@ model_dir = ""
 trust_remote_code = false
 
 [engine]
+# Qwen3.8-Flash-Next Engram weights: read selected rows from the .miv on SSD
+# with "mmap", upload the table with "resident", or select by RAM with "auto".
+# This setting can also be set per model. Reload the model to apply it.
+ple_residency = "auto"
 # Multi-user Concurrency (B/C): concurrent batch slots in [1..8].
 # In oMLX sidecar mode, omit or comment out to inherit Global Settings `max_concurrent_requests`.
 max_concurrency = 4

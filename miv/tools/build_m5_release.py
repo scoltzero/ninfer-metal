@@ -90,6 +90,8 @@ PROVIDER_SUPPORTED_TOPOLOGIES = [
 ]
 
 PROVIDER_SUPPORTED_MODEL_TYPES = [
+    "qwen4_exp",
+    "qwen4_exp_text",
     "qwen3_5",
     "qwen3_5_moe",
     "qwen3_6",
@@ -655,6 +657,7 @@ def main() -> int:
         "max_concurrency",
         "max_context",
         "kv_dtype",
+        "ple_residency",
         "sampling_contract",
         "prefill_linear_mode",
         "prefill_attention_mode",

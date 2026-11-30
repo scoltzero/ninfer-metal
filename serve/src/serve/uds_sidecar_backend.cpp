@@ -675,24 +675,24 @@ struct UdsSidecarBackend::Impl {
         {"max_concurrency", lo.max_concurrency},
         {"max_context", lo.max_context},
         {"kv_dtype", lo.kv_dtype},
+        {"ple_residency", lo.ple_residency},
         {"prefill_engine", lo.prefill_engine},
         {"prefill_linear_mode",
          std::string(prefill_linear_mode_to_string(lo.prefill_linear_mode))},
-        {"prefill_attention_mode",
-         std::string(
-             prefill_attention_mode_to_string(lo.prefill_attention_mode))},
+        {"prefill_attention_mode", std::string(prefill_attention_mode_to_string(
+                                       lo.prefill_attention_mode))},
         {"prefill_sparse_minference", lo.prefill_sparse_minference},
         {"prefill_cache_blend", lo.prefill_cache_blend},
-        {"prefill_ane_mode",
-         std::string(prefill_ane_mode_to_string(
-             effective_load_prefill_ane_mode(lo)))},
+        {"prefill_ane_mode", std::string(prefill_ane_mode_to_string(
+                                 effective_load_prefill_ane_mode(lo)))},
         {"prefill_ane_offload",
          effective_load_prefill_ane_mode(lo) != PrefillAneMode::Off},
         {"spec_search", lo.spec_search},
         {"sampling_contract", lo.sampling_contract},
         {"memory_budget_bytes", lo.memory_budget_bytes},
         {"lora_adapter", lo.lora_adapter},
-        {"lora_mode", lo.lora_mode.empty() ? std::string("merge") : lo.lora_mode},
+        {"lora_mode",
+         lo.lora_mode.empty() ? std::string("merge") : lo.lora_mode},
         {"kv_accel_mode",
          std::string(kv_accel_mode_to_string(lo.kv_accel_mode))},
         {"actkv_budget_tokens", lo.actkv_budget_tokens},
@@ -713,8 +713,8 @@ struct UdsSidecarBackend::Impl {
         {"rope_yarn_mscale", lo.rope_yarn_mscale},
         {"speculative",
          {
-             {"backend",
-              std::string(speculative_backend_to_string(lo.speculative.backend))},
+             {"backend", std::string(speculative_backend_to_string(
+                             lo.speculative.backend))},
              {"draft_tokens", lo.speculative.draft_tokens},
          }},
     };
@@ -1200,6 +1200,12 @@ StatsReport UdsSidecarBackend::stats() const {
   if (const auto it = res.find("max_concurrency"); it != res.end() && it->is_number_integer()) {
     st.max_concurrency = it->get<std::int32_t>();
   }
+  st.ple_residency_effective =
+      res.value("ple_residency_effective", std::string{});
+  st.ple_table_bytes = res.value("ple_table_bytes", uint64_t{});
+  st.ple_resident_bytes = res.value("ple_resident_bytes", uint64_t{});
+  st.ple_rows_read = res.value("ple_rows_read", uint64_t{});
+  st.ple_read_bytes = res.value("ple_read_bytes", uint64_t{});
   if (const auto it = res.find("kv_dtype"); it != res.end() && it->is_string()) {
     st.kv_dtype = it->get<std::string>();
   }
