@@ -1,10 +1,12 @@
 """Qwen4 raw-HF encoder, compact rows and integer hash metadata."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "encoder"), str(ROOT / "packer")]
@@ -175,6 +177,12 @@ def test_raw_qwen4_closed_loop(tmp_path):
     dst = tmp_path / "result.miv"
     estimate = encoder.estimate_mivfp4_job(src)
     assert estimate["output_size_bytes"] > 0
+    encoded = []
+
+    def track(stage, percent, message, extra=None):
+        if stage == "quantizing":
+            encoded.append((percent, message))
+
     report = encoder.quantize_to_mivfp4(
         src,
         dst,
@@ -184,7 +192,10 @@ def test_raw_qwen4_closed_loop(tmp_path):
         jobs=1,
         fwht64=False,
         nax_pretile=False,
+        progress_cb=track,
     )
+    assert encoded[-1][0] == 93.0
+    assert any(".ngram_embedding.shards." in message for _, message in encoded)
     _, manifest = ma.read_artifact(dst, verify_payload=True)
     objects = {o["name"]: o for o in manifest["objects"]}
     ep = "model.language_model.layers.0.ple.ple_embedding."
@@ -210,6 +221,11 @@ def test_raw_qwen4_closed_loop(tmp_path):
     assert all(
         leaf in objects for leaf in ("mtp.fc_embedding", "mtp.fc_hidden", "mtp.pre_fc_norm_hidden.weight")
     )
+    quantized = [obj for obj in objects.values() if not obj["format"].startswith("direct_")]
+    expected_bpw = (
+        8.0 * sum(obj["object_bytes"] for obj in quantized) / sum(ma.product(obj["shape"]) for obj in quantized)
+    )
+    assert report["effective_bpw"] == round(expected_bpw, 4)
     assert "qwen4_exp_hyper_connections" in json.dumps(report)
 
 
@@ -247,6 +263,34 @@ def test_fp8_backbone_preserves_packed_ple(tmp_path):
                         assert f.read(plane["bytes"]) == v
     finally:
         source.close()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MIV_TEST_METAL_ENCODER_DIR"), reason="compiled Metal encoder not supplied"
+)
+def test_metal_gauss_preserves_full_artifact(tmp_path):
+    src = fixture(tmp_path / "source")
+    options = dict(
+        closed_loop=True,
+        preserve_mtp=True,
+        calibration_samples=1,
+        calibration_seq_len=12,
+        jobs=2,
+        fwht64=True,
+        nax_pretile=True,
+    )
+    cpu = tmp_path / "cpu.miv"
+    gpu = tmp_path / "gpu.miv"
+    encoder.quantize_to_mivfp4(src, cpu, **options)
+    report = encoder.quantize_to_mivfp4(
+        src, gpu, metal_encoder_dir=os.environ["MIV_TEST_METAL_ENCODER_DIR"], **options
+    )
+    _, cpu_manifest = ma.read_artifact(cpu, verify_payload=True)
+    _, gpu_manifest = ma.read_artifact(gpu, verify_payload=True)
+    assert cpu_manifest["objects"] == gpu_manifest["objects"]
+    assert cpu_manifest["bindings"] == gpu_manifest["bindings"]
+    assert report["metal_gaussian_fit"]["fitted_weights"] > 0
+    assert report["metal_gaussian_fit"]["reference_fallbacks"] == 0
 
 
 if __name__ == "__main__":

@@ -51,6 +51,7 @@ SHIPPED_TOOLS = (
     "m5_target_guard.py",
     "m5_artifact.py",
     "m5_mivfp4_quantize.py",
+    "m5_mivfp4_metal.py",
     "m5_hw_trace_stats.py",
     "download_b0_models.py",
 )

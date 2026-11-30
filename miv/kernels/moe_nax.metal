@@ -19,7 +19,12 @@ struct MoeNaxGemmParams {
   uint k;
   uint padded_k;
   uint max_tiles;
+  uint top_k;
 };
+
+inline uint moe_source_token(uint assignment, constant MoeNaxGemmParams &p) {
+  return p.top_k == 8u ? assignment >> 3u : assignment / p.top_k;
+}
 
 using MoeMxfp4ScaleTag =
     tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>;
@@ -969,7 +974,7 @@ inline void moe_mxfp4_nax_swiglu_wide_sk1_impl(
     if (tid < valid_rows) {
       const uint assign = tile_assign[rb + tid];
       if (assign != 0xFFFFFFFFu) {
-        tok = assign >> 3u;
+        tok = moe_source_token(assign, p);
       }
     }
     tg_tok[tid] = tok;
@@ -1580,7 +1585,7 @@ kernel void omlx_m5_moe_mxfp4_nax_swiglu_bm64_out64_sk1(
     if (tid < valid_rows) {
       const uint assign = tile_assign[rb + tid];
       if (assign != 0xFFFFFFFFu) {
-        tok = assign >> 3u;
+        tok = moe_source_token(assign, p);
       }
     }
     tg_mem.tg_tok[tid] = tok;
@@ -2684,7 +2689,7 @@ inline void moe_affine_nax_swiglu_wide_sk1_impl(
     if (tid < valid_rows) {
       const uint assign = tile_assign[rb + tid];
       if (assign != 0xFFFFFFFFu) {
-        tok = assign >> 3u;
+        tok = moe_source_token(assign, p);
       }
     }
     tg_tok[tid] = tok;
@@ -3320,7 +3325,7 @@ inline void moe_affine_nax_swiglu_bm64_out64_impl(
     if (tid < valid_rows) {
       const uint assign = tile_assign[rb + tid];
       if (assign != 0xFFFFFFFFu) {
-        tok = assign >> 3u;
+        tok = moe_source_token(assign, p);
       }
     }
     tg_mem.tg_tok[tid] = tok;
@@ -7127,7 +7132,7 @@ inline void moe_mivfp4_nax_swiglu_n16_sk4_impl(
     uint t_id = 0xFFFFFFFFu;
     if (r < valid_rows) {
       const uint a = tile_assign[rb + r];
-      if (a != 0xFFFFFFFFu) t_id = a >> 3u;
+      if (a != 0xFFFFFFFFu) t_id = moe_source_token(a, p);
     }
     tok_r[r] = t_id;
   }
@@ -7598,7 +7603,7 @@ inline void moe_mivfp4_nax_swiglu_wide_sk1_impl(
     uint tok = 0xFFFFFFFFu;
     if (tid < valid_rows) {
       const uint assign = tile_assign[rb + tid];
-      if (assign != 0xFFFFFFFFu) tok = assign >> 3u;
+      if (assign != 0xFFFFFFFFu) tok = moe_source_token(assign, p);
     }
     tg_tok[tid] = tok;
   }

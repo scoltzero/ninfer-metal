@@ -123,6 +123,44 @@ void test_router(MetalTest &m, const char *qwen, const char *moe) {
   }
 }
 
+void test_mivfp4_routed_rows(MetalTest &m, const char *moe) {
+  constexpr uint32_t h = 256, f = 64;
+  auto input = m.buffer(3 * h * 2), codes = m.buffer(f * h / 2),
+       scales = m.buffer(f * (h / 64) * 4), assign = m.buffer(64 * 4),
+       expert = m.buffer(4), valid = m.buffer(4), totals = m.buffer(16);
+  auto *x = static_cast<uint16_t *>(input.contents);
+  std::fill_n(x, h, float_to_bf16(1.f));
+  std::fill_n(x + h, h, float_to_bf16(2.f));
+  // Every row of both expert projections averages the input channels.
+  memset(codes.contents, 0x11, codes.length);
+  std::fill_n(static_cast<uint32_t *>(scales.contents), f * h / 64,
+              0x11110000u | float_to_bf16(1.f / h));
+  *static_cast<uint32_t *>(valid.contents) = 2;
+  std::fill_n(static_cast<uint32_t *>(totals.contents), 4, 1u);
+  for (uint32_t top_k : {8u, 10u}) {
+    auto *ids = static_cast<uint32_t *>(assign.contents);
+    ids[0] = top_k - 2;
+    ids[1] = 2 * top_k - 1;
+    for (NSString *suffix in @[@"n16_sk4", @"bm32_bn64_sk1", @"bm64_bn64_sk1"]) {
+      auto name = [@"omlx_m5_moe_mivfp4_gauss_nax_swiglu_" stringByAppendingString:suffix];
+      auto kernel = m.pipeline(moe, name);
+      auto output = m.buffer(64 * f * 2);
+      uint32_t cols = [suffix isEqualToString:@"n16_sk4"] ? 16 : 32;
+      m.dispatch(kernel, @[input, assign, expert, valid, totals, codes, scales,
+                           codes, scales, output],
+                 std::array{f, h, h, 1u, top_k}, MTLSizeMake(f / cols * 128, 1, 1),
+                 MTLSizeMake(128, 1, 1));
+      auto *mid = static_cast<uint16_t *>(output.contents);
+      for (uint32_t row = 0; row < 2; ++row) {
+        float v = float(row + 1), expected = v * v / (1.f + std::exp(-v));
+        for (uint32_t col = 0; col < f; ++col)
+          require(std::abs(bf16_to_float(mid[row * f + col]) - expected) < 0.02f,
+                  "MoE projection read the wrong token for the routed assignment");
+      }
+    }
+  }
+}
+
 void test_gdn(MetalTest &m, const char *gdn) {
   auto p = m.pipeline(gdn, @"omlx_m5_qwen4_gdn_recurrent");
   auto in = m.buffer(384 * 2), z = m.buffer(2), state = m.buffer(128 * 128 * 4),
@@ -145,6 +183,7 @@ int main(int argc, char **argv) {
       require(argc == 4, "expected Qwen, MoE and GDN metallib paths");
       MetalTest metal;
       test_router(metal, argv[1], argv[2]);
+      test_mivfp4_routed_rows(metal, argv[2]);
       test_gdn(metal, argv[3]);
     } catch (const std::exception &e) {
       std::cerr << e.what() << '\n';

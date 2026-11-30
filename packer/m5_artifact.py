@@ -10954,6 +10954,7 @@ def command_quantize_mivfp4(args: argparse.Namespace) -> None:
         tier=args.tier,
         closed_loop=bool(args.closed_loop),
         target_bpw=float(args.target_bpw),
+        metal_encoder_dir=getattr(args, "metal_encoder_dir", None),
         preserve_mtp=args.preserve_mtp,
         sensitivity_model_path=args.sensitivity_model,
         dflash2_dir=args.dflash2_dir,
@@ -11079,6 +11080,12 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="preserve ModelComponent::mtp weights (default: auto-preserve when present in checkpoint)",
+    )
+    quant_mivfp4.add_argument(
+        "--metal-encoder-dir",
+        type=Path,
+        default=None,
+        help="Optional weight-only Gaussian fitter built by encoder/metal/build.sh",
     )
     quant_mivfp4.add_argument("--sensitivity-model", type=Path, default=None)
     quant_mivfp4.add_argument("--dflash2-dir", type=Path, default=None)

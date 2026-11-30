@@ -26,7 +26,19 @@ python3 encoder/m5_mivfp4_quantize.py \
   --source /path/to/bf16-or-fp8-model \
   --output-dir /path/to/output-mivfp4e \
   --tier mivfp4e \
-  --preset balanced
+  --closed-loop
+```
+
+On an Apple Silicon Mac with the Xcode Metal toolchain installed, the optional Metal encoder fits Gaussian codes and scales for weight-only matrices, including the routed expert banks. The calibration, activation-weighted GPTQ/MACaQ, and Engram g32 fitting use the selected quantization recipe. Qwen4's four-stream hyper-connections skip the global SpinQuant R1 rotation and retain local FWHT-64 on eligible projections. Each accelerated matrix is sampled against the NumPy reference. The conversion report records the number of checked groups and any matrices that used the reference fallback.
+
+```sh
+sh encoder/metal/build.sh /path/to/encoder-tools
+python3 encoder/m5_mivfp4_quantize.py \
+  --source /path/to/Qwen3.8-Flash-Next \
+  --output-dir /Volumes/p44pro/models/Qwen3.8-Flash-Next-MIVFP4e \
+  --source-repo Qwen/Qwen3.8-Flash-Next \
+  --tier mivfp4e --closed-loop --preserve-mtp --nax-pretile \
+  --metal-encoder-dir /path/to/encoder-tools
 ```
 
 > Legacy path `miv/tools/m5_mivfp4_quantize.py` remains as a thin compatibility forwarding shim.

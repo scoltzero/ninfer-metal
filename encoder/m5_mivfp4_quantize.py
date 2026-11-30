@@ -2101,6 +2101,7 @@ def quantize_to_mivfp4(
     force_requant_mivfp4: bool = False,
     jobs: int = ma.DEFAULT_JOBS,
     progress_cb: ProgressCallback | None = None,
+    metal_encoder_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run full 5-stage MIVFP4 / MIVFP4e pipeline (or fast lossless transcode / DFlash2 pack) and write `.miv` or model dir."""
     t0 = time.monotonic()
@@ -2209,6 +2210,7 @@ def quantize_to_mivfp4(
             spinquant_steps=spinquant_steps,
             jobs=jobs,
             progress_cb=progress_cb,
+            metal_encoder_dir=metal_encoder_dir,
             t0=t0,
         )
 
@@ -2356,10 +2358,17 @@ def _quantize_to_mivfp4_body(
     spinquant_steps: int,
     jobs: int,
     progress_cb: ProgressCallback | None,
+    metal_encoder_dir: Path | str | None,
     t0: float,
 ) -> dict[str, Any]:
     # Full 5-stage pipeline on BF16 / FP16 / F32 / FP8 source using TRUE two-pass layer-by-layer streaming
     # (peak RAM bounded to ~1 single transformer layer + SpinQuant workspace instead of full FP32 model).
+    metal_fitter = None
+    if metal_encoder_dir is not None:
+        from m5_mivfp4_metal import MetalGaussEncoder
+
+        metal_fitter = MetalGaussEncoder(metal_encoder_dir)
+    quantize_plain_gauss = metal_fitter.quantize if metal_fitter is not None else ma.quantize_mivfp4_f32
     source = ma.SafeTensorSource(src_dir, None)
     cal_source: ma.SafeTensorSource | None = None
     try:
@@ -3148,6 +3157,21 @@ def _quantize_to_mivfp4_body(
                 sse_val = 0.0
                 sig_sq_val = 0.0
 
+                if task["item_kind"] == "linear":
+                    # The UI also checks for cancellation in this callback.
+                    # Include PLE shards in the same counter as other matrices.
+                    with emit_lock:
+                        done_linear += 1
+                        if progress_cb is not None and (
+                            done_linear == 1 or done_linear == n_linear or done_linear % 2 == 0
+                        ):
+                            progress_cb(
+                                "quantizing",
+                                40.0 + 53.0 * done_linear / n_linear,
+                                f"Quantizing {name} ({done_linear}/{n_linear})",
+                                None,
+                            )
+
                 if fmt_id == "oq_affine_q4_g32_bf16_v1":
                     shard_src = source.tensors[name + ".weight"]
                     if shard_src.dtype == "U32":
@@ -3184,7 +3208,7 @@ def _quantize_to_mivfp4_body(
                             else:
                                 w_c = np.zeros((r1 - r0, padded_k), dtype=np.float32)
                                 w_c[:, :raw_k] = arr[r0:r1]
-                            c_c, m_c, s_c, sq_c = ma.quantize_mivfp4_f32(w_c, codebook="gauss")
+                            c_c, m_c, s_c, sq_c = quantize_plain_gauss(w_c)
                             codes_u8[r0:r1] = c_c
                             ms_u32[r0:r1] = m_c
                             sse_val += s_c
@@ -3203,17 +3227,6 @@ def _quantize_to_mivfp4_body(
                     plane_records = [writers[k_p].finish(name) for k_p, _, _, _ in plane_layouts]
                     obj_sha = ma._sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
                 else:
-                    with emit_lock:
-                        done_linear += 1
-                        cur_done = done_linear
-                        if progress_cb is not None and (cur_done == 1 or cur_done % 2 == 0 or cur_done == n_linear):
-                            pct = 40.0 + 53.0 * (cur_done / float(n_linear))
-                            progress_cb(
-                                "quantizing",
-                                pct,
-                                f"Quantizing {name} ({cur_done}/{n_linear})",
-                                None,
-                            )
                     raw_shape = arr.shape
                     raw_rows = ma.product(raw_shape[:-1])
                     raw_k = int(raw_shape[-1])
@@ -3342,9 +3355,7 @@ def _quantize_to_mivfp4_body(
                                 sse = ma._f64_sq_sum(recon_f - w_work)
                                 sig_sq = ma._f64_sq_sum(arr)
                         else:
-                            codes_u8, ms_u32, sse, sig_sq = ma.quantize_mivfp4_f32(
-                                w_work, codebook="gauss"
-                            )
+                            codes_u8, ms_u32, sse, sig_sq = quantize_plain_gauss(w_work)
 
                         if task["pad_rule"] is not None and task["pad_rule"][0] == "out":
                             _, f_raw, f_pad = task["pad_rule"]
@@ -3618,10 +3629,13 @@ def _quantize_to_mivfp4_body(
                 magic=magic,
             )
 
-            quant_bytes = sum(
-                int(r["object_bytes"]) for r in object_records if not str(r["format"]).startswith("direct_")
-            )
-            eff_bpw = (quant_bytes * 8.0 / float(total_quant_weights)) if total_quant_weights > 0 else 4.50
+            # Count the logical shapes that actually went into the container.
+            # Embeddings encoded from direct_specs and compact 160-column PLE
+            # shards are both present in these records.
+            quantized = [obj for obj in object_records if not obj["format"].startswith("direct_")]
+            quant_bytes = sum(obj["object_bytes"] for obj in quantized)
+            logical_weights = sum(ma.product(obj["shape"]) for obj in quantized)
+            eff_bpw = 8.0 * quant_bytes / logical_weights if logical_weights else 0.0
             sqnr_db = (
                 10.0 * math.log10(total_sig_sq / total_sse)
                 if total_sse > 0.0 and total_sig_sq > 0.0
@@ -3674,6 +3688,8 @@ def _quantize_to_mivfp4_body(
                 "manifest_crc32": f"{manifest_crc:08x}",
                 "manifest_sha256": manifest_sha,
                 "effective_bpw": round(eff_bpw, 4),
+                "quantized_logical_weights": logical_weights,
+                "quantized_storage_bytes": quant_bytes,
                 "aggregate_sqnr_db": None if math.isinf(sqnr_db) else round(sqnr_db, 3),
                 "q8_promoted_modules": sorted(q8_modules),
                 "pretiled_objects": pretiled_count,
@@ -3685,6 +3701,12 @@ def _quantize_to_mivfp4_body(
                 "companion_dflash2": dflash_report,
                 "elapsed_seconds": round(time.monotonic() - t0, 4),
             }
+            if metal_fitter is not None:
+                report["metal_gaussian_fit"] = {
+                    "fitted_weights": metal_fitter.fitted_weights,
+                    "reference_checked_groups": metal_fitter.checked_groups,
+                    "reference_fallbacks": metal_fitter.reference_fallbacks,
+                }
             ma._conversion_report_path(art_out).write_text(
                 json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
@@ -3797,6 +3819,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p.add_argument("--calibration-samples", type=int, default=12)
     p.add_argument("--calibration-seq-len", type=int, default=96)
     p.add_argument("--spinquant-steps", type=int, default=18)
+    p.add_argument(
+        "--metal-encoder-dir",
+        type=Path,
+        default=None,
+        help="Optional directory built by encoder/metal/build.sh for the weight-only Gaussian fit",
+    )
     p.add_argument("--jobs", type=int, default=ma.DEFAULT_JOBS)
     p.add_argument("--force-requant-mivfp4", action="store_true", help=argparse.SUPPRESS)
     return p
@@ -3830,6 +3858,7 @@ def main() -> None:
         calibration_seq_len=int(args.calibration_seq_len),
         spinquant_steps=int(args.spinquant_steps),
         force_requant_mivfp4=bool(args.force_requant_mivfp4),
+        metal_encoder_dir=args.metal_encoder_dir,
         jobs=int(args.jobs),
         progress_cb=_stderr_progress,
     )

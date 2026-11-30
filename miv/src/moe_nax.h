@@ -326,7 +326,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
            ws.total_tiles, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
            moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw), ws.mid_f16});
       e.dynamic(up_nax, 10,
-                words({f, h, U32(gw.padded_k), gemm_max_tiles_word}));
+                words({f, h, U32(gw.padded_k), gemm_max_tiles_word, top_k}));
       e.record_weight(gw, f, h, "moe_nax_m5_v1", up_tag, {}, "legacy_route_v1",
                       {}, false, explicit_t);
       e.record_weight(uw, f, h, "moe_nax_m5_v1", up_tag, {}, "legacy_route_v1",
@@ -351,7 +351,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
            ws.total_tiles, route_scores, moe_mivfp4_codes_plane(dw),
            moe_mivfp4_ms_plane(dw), expert_output});
       e.dynamic(dn_nax, 9,
-                words({h, f, U32(dw.padded_k), gemm_max_tiles_word}));
+                words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
       e.record_weight(dw, h, f, "moe_nax_m5_v1", dn_tag, {}, "legacy_route_v1",
                       {}, false, explicit_t);
     } else {
@@ -364,7 +364,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
           {norm, ws.tile_assign, ws.tile_expert, ws.tile_valid_rows,
            ws.total_tiles, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
            moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw), ws.mid_f16});
-      e.dynamic(up_nax, 10, words({f, h, U32(gw.padded_k), max_tiles}));
+      e.dynamic(up_nax, 10, words({f, h, U32(gw.padded_k), max_tiles, top_k}));
       e.record_weight(gw, f, h, "moe_nax_m5_v1", "moe_mivfp4_nax_swiglu_v1", {},
                       "legacy_route_v1", {}, false, explicit_t);
       e.record_weight(uw, f, h, "moe_nax_m5_v1", "moe_mivfp4_nax_swiglu_v1", {},
@@ -390,7 +390,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
           {ws.mid_f16, ws.tile_expert, ws.tile_valid_rows, ws.tile_assign,
            ws.total_tiles, route_scores, moe_mivfp4_codes_plane(dw),
            moe_mivfp4_ms_plane(dw), expert_output});
-      e.dynamic(dn_nax, 9, words({h, f, U32(dw.padded_k), max_tiles}));
+      e.dynamic(dn_nax, 9, words({h, f, U32(dw.padded_k), max_tiles, top_k}));
       e.record_weight(dw, h, f, "moe_nax_m5_v1", "moe_mivfp4_nax_down_v1", {},
                       "legacy_route_v1", {}, false, explicit_t);
     }
@@ -414,7 +414,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
            ws.total_tiles, plane(gw, "data"), plane(gw, "scale"),
            plane(uw, "data"), plane(uw, "scale"), ws.mid_f16});
       e.dynamic(up_nax, 10,
-                words({f, h, U32(gw.padded_k), gemm_max_tiles_word}));
+                words({f, h, U32(gw.padded_k), gemm_max_tiles_word, top_k}));
       e.record_weight(gw, f, h, "moe_nax_m5_v1", up_tag, {}, "legacy_route_v1",
                       {}, false, explicit_t);
       e.record_weight(uw, f, h, "moe_nax_m5_v1", up_tag, {}, "legacy_route_v1",
@@ -440,7 +440,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
            ws.total_tiles, route_scores, plane(dw, "data"), plane(dw, "scale"),
            expert_output});
       e.dynamic(dn_nax, 9,
-                words({h, f, U32(dw.padded_k), gemm_max_tiles_word}));
+                words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
       e.record_weight(dw, h, f, "moe_nax_m5_v1", dn_tag, {}, "legacy_route_v1",
                       {}, false, explicit_t);
     } else {
@@ -464,7 +464,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
           {ws.x_f16, ws.row_scale, ws.tile_expert, ws.tile_valid_rows,
            ws.total_tiles, plane(gw, "data"), plane(gw, "scale"),
            plane(uw, "data"), plane(uw, "scale"), ws.mid_f16});
-      e.dynamic(up_nax, 10, words({f, h, U32(gw.padded_k), max_tiles}));
+      e.dynamic(up_nax, 10, words({f, h, U32(gw.padded_k), max_tiles, top_k}));
       e.record_weight(gw, f, h, "moe_nax_m5_v1", "moe_nax_swiglu_v1", {},
                       "legacy_route_v1", {}, false, explicit_t);
       e.record_weight(uw, f, h, "moe_nax_m5_v1", "moe_nax_swiglu_v1", {},
@@ -491,7 +491,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
           {ws.mid_f16, ws.tile_expert, ws.tile_valid_rows, ws.tile_assign,
            ws.total_tiles, route_scores, plane(dw, "data"), plane(dw, "scale"),
            expert_output});
-      e.dynamic(dn_nax, 9, words({h, f, U32(dw.padded_k), max_tiles}));
+      e.dynamic(dn_nax, 9, words({h, f, U32(dw.padded_k), max_tiles, top_k}));
       e.record_weight(dw, h, f, "moe_nax_m5_v1", "moe_nax_down_v1", {},
                       "legacy_route_v1", {}, false, explicit_t);
     }
@@ -534,7 +534,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
              plane(gw, "bias"), code_plane(uw, ub), plane(uw, "scale"),
              plane(uw, "bias"), ws.mid_f16});
         e.dynamic(up_nax, 12,
-                  words({f, h, U32(gw.padded_k), gemm_max_tiles_word}));
+                  words({f, h, U32(gw.padded_k), gemm_max_tiles_word, top_k}));
       } else {
         auto &up_nax = e.emit(
             "moe_nax", up_fn, make_wide_grid(up_x_tiles, up_tptg),
@@ -545,7 +545,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
              high_plane(uw, ub), plane(uw, "scale"), plane(uw, "bias"),
              ws.mid_f16});
         e.dynamic(up_nax, 14,
-                  words({f, h, U32(gw.padded_k), gemm_max_tiles_word}));
+                  words({f, h, U32(gw.padded_k), gemm_max_tiles_word, top_k}));
       }
       e.record_weight(gw, f, h, "moe_nax_m5_v1", up_tag, {}, "legacy_route_v1",
                       {}, false, explicit_t);
@@ -571,7 +571,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
              ws.total_tiles, route_scores, code_plane(dw, db),
              plane(dw, "scale"), plane(dw, "bias"), expert_output});
         e.dynamic(dn_nax, 10,
-                  words({h, f, U32(dw.padded_k), gemm_max_tiles_word}));
+                  words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
       } else {
         auto &dn_nax = e.emit(
             "moe_nax", dn_fn, make_wide_grid(dn_x_tiles), {.width = 128u},
@@ -580,7 +580,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
              high_plane(dw, db), plane(dw, "scale"), plane(dw, "bias"),
              expert_output});
         e.dynamic(dn_nax, 11,
-                  words({h, f, U32(dw.padded_k), gemm_max_tiles_word}));
+                  words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
       }
       e.record_weight(dw, h, f, "moe_nax_m5_v1", dn_tag, {}, "legacy_route_v1",
                       {}, false, explicit_t);
@@ -607,7 +607,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
              ws.total_tiles, code_plane(gw, ub), plane(gw, "scale"),
              plane(gw, "bias"), code_plane(uw, ub), plane(uw, "scale"),
              plane(uw, "bias"), ws.mid_f16});
-        e.dynamic(up_nax, 12, words({f, h, U32(gw.padded_k), max_tiles}));
+        e.dynamic(up_nax, 12, words({f, h, U32(gw.padded_k), max_tiles, top_k}));
       } else {
         auto &up_nax = e.emit(
             "moe_nax", up_fn,
@@ -618,7 +618,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
              plane(gw, "scale"), plane(gw, "bias"), code_plane(uw, ub),
              high_plane(uw, ub), plane(uw, "scale"), plane(uw, "bias"),
              ws.mid_f16});
-        e.dynamic(up_nax, 14, words({f, h, U32(gw.padded_k), max_tiles}));
+        e.dynamic(up_nax, 14, words({f, h, U32(gw.padded_k), max_tiles, top_k}));
       }
       e.record_weight(gw, f, h, "moe_nax_m5_v1", "moe_affine_nax_swiglu_v1", {},
                       "legacy_route_v1", {}, false, explicit_t);
@@ -653,7 +653,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
             {ws.mid_f16, ws.mid_xsum, ws.tile_expert, ws.tile_valid_rows,
              ws.tile_assign, ws.total_tiles, route_scores, code_plane(dw, db),
              plane(dw, "scale"), plane(dw, "bias"), expert_output});
-        e.dynamic(dn_nax, 11, words({h, f, U32(dw.padded_k), max_tiles}));
+        e.dynamic(dn_nax, 11, words({h, f, U32(dw.padded_k), max_tiles, top_k}));
       } else {
         auto &dn_nax = e.emit(
             "moe_nax", dn_fn,
@@ -663,7 +663,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
              ws.tile_assign, ws.total_tiles, route_scores, code_plane(dw, db),
              high_plane(dw, db), plane(dw, "scale"), plane(dw, "bias"),
              expert_output});
-        e.dynamic(dn_nax, 12, words({h, f, U32(dw.padded_k), max_tiles}));
+        e.dynamic(dn_nax, 12, words({h, f, U32(dw.padded_k), max_tiles, top_k}));
       }
       e.record_weight(dw, h, f, "moe_nax_m5_v1", "moe_affine_nax_down_v1", {},
                       "legacy_route_v1", {}, false, explicit_t);
@@ -820,7 +820,7 @@ inline bool emit_moe_w4a8_nax_ffn(
            ws.total_tiles, route_scores, moe_mivfp4_codes_plane(dw),
            moe_mivfp4_ms_plane(dw), expert_output});
       e.dynamic(dn_nax, 9,
-                words({h, f, U32(dw.padded_k), gemm_max_tiles_word}));
+                words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
       e.record_weight(dw, h, f, "moe_nax_m5_v1",
                       "moe_mivfp4_nax_down_bm64_sk1_v1", {}, "legacy_route_v1",
                       {}, false, explicit_t);
@@ -890,7 +890,7 @@ inline bool emit_moe_w4a8_nax_ffn(
            ws.total_tiles, route_scores, plane(dw, "data"), plane(dw, "scale"),
            expert_output});
       e.dynamic(dn_nax, 9,
-                words({h, f, U32(dw.padded_k), gemm_max_tiles_word}));
+                words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
       e.record_weight(dw, h, f, "moe_nax_m5_v1", "moe_nax_down_bm64_sk1_v1", {},
                       "legacy_route_v1", {}, false, explicit_t);
     }
@@ -1027,7 +1027,7 @@ inline bool emit_moe_w4a8_nax_ffn(
              ws.total_tiles, route_scores, code_plane(dw, db),
              plane(dw, "scale"), plane(dw, "bias"), expert_output});
         e.dynamic(dn_nax, 10,
-                  words({h, f, U32(dw.padded_k), gemm_max_tiles_word}));
+                  words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
       } else {
         auto &dn_nax = e.emit(
             "moe_nax", dn_fn, make_wide_grid(dn_x_tiles, 128u), {.width = 128u},
@@ -1036,7 +1036,7 @@ inline bool emit_moe_w4a8_nax_ffn(
              high_plane(dw, db), plane(dw, "scale"), plane(dw, "bias"),
              expert_output});
         e.dynamic(dn_nax, 11,
-                  words({h, f, U32(dw.padded_k), gemm_max_tiles_word}));
+                  words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
       }
       e.record_weight(dw, h, f, "moe_nax_m5_v1",
                       "moe_affine_nax_down_bm64_sk1_v1", {}, "legacy_route_v1",
@@ -1181,7 +1181,7 @@ inline bool emit_moe_w4a4_nax_ffn(
          ws.total_tiles, route_scores, plane(dw, "data"), plane(dw, "scale"),
          expert_output});
     e.dynamic(dn_nax, 9,
-              words({h, f, U32(dw.padded_k), gemm_max_tiles_word}));
+              words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
     e.record_weight(dw, h, f, "moe_nax_m5_v1", "moe_nax_down_bm64_sk1_v1", {},
                     "legacy_route_v1", {}, false, explicit_t);
   }
