@@ -2,14 +2,49 @@ import AppKit
 import SwiftUI
 
 @main
-enum MIVApp {
-    @MainActor static func main() {
+enum MIVEntryPoint {
+    static func main() {
         _ = MIVUpdateInstaller.runWorkerIfRequested(arguments: CommandLine.arguments)
-        let app = NSApplication.shared
-        let delegate = AppDelegate()
-        app.delegate = delegate
-        app.setActivationPolicy(.regular)
-        withExtendedLifetime(delegate) { app.run() }
+        MIVSwiftUIApp.main()
+    }
+}
+
+struct MIVSwiftUIApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    var body: some Scene {
+        // Empty title string keeps the unified toolbar zone free of a duplicate
+        // "MIV" label (1:1 oMLX 0.8.4) while letting macOS 26/27 separate the
+        // floating Liquid Glass sidebar column and align detail toolbar items cleanly.
+        Window("", id: "main") {
+            MIVMainWindowRoot(appDelegate: appDelegate)
+        }
+        .defaultSize(width: 960, height: 640)
+        .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("关于 MIV") { appDelegate.showAbout() }
+            }
+        }
+    }
+}
+
+private struct MIVMainWindowRoot: View {
+    let appDelegate: AppDelegate
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        AppView(service: appDelegate.service, navigation: appDelegate.navigation)
+            .environmentObject(appDelegate.activity)
+            .frame(minWidth: 720, minHeight: 500)
+            .onAppear {
+                appDelegate.openMainWindow = { openWindow(id: "main") }
+                appDelegate.configureMainWindowIfPresent()
+            }
+            .task {
+                appDelegate.openMainWindow = { openWindow(id: "main") }
+                appDelegate.configureMainWindowIfPresent()
+            }
     }
 }
 
@@ -19,7 +54,9 @@ enum MIVApp {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let service = CoreService()
     let navigation = NavigationState()
-    private(set) var window: NSWindow?
+    var openMainWindow: (() -> Void)?
+    private var fallbackWindow: NSWindow?
+    var window: NSWindow? { mainAppWindow() ?? fallbackWindow }
     private(set) var statusItem: NSStatusItem?
     private var polling: Task<Void, Never>?
     let activity = DashboardActivity()
@@ -29,15 +66,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         openDashboard: { [weak self] in self?.openWeb() })
     static let restoreIconRequestNotification = Notification.Name("MIVRestoreMenuIcon")
 
+    private var isRunningUnitTests: Bool {
+        NSClassFromString("XCTestCase") != nil
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.mainMenu = makeMainMenu()
+        installWindowObservers()
+        if isRunningUnitTests {
+            NSApp.mainMenu = makeMainMenu()
+        }
         installStatusItem()
         NotificationCenter.default.addObserver(self, selector: #selector(restoreStatusItem), name: Self.restoreIconRequestNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(preferencesChanged), name: UserDefaults.didChangeNotification, object: nil)
         metricItems.willShowPopover = { [weak self] in self?.systemItems.closeAllPopovers() }
         systemItems.willShowPopover = { [weak self] in self?.metricItems.closeAllPopovers() }
-        showWindow()
+        if isRunningUnitTests {
+            showWindow()
+        } else {
+            NSApp.setActivationPolicy(.regular)
+            configureMainWindowIfPresent()
+        }
         MIVUpdateController.shared.bootstrap()
         if MIVManagement.settings.autoStart && service.settings.mode == .managed {
             do { try service.start() } catch { navigation.notice = error.localizedDescription }
@@ -55,10 +103,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func installWindowObservers() {
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(windowDidBecomeMainNotification(_:)),
+                           name: NSWindow.didBecomeMainNotification, object: nil)
+        center.addObserver(self, selector: #selector(windowWillCloseNotification(_:)),
+                           name: NSWindow.willCloseNotification, object: nil)
+    }
+
+    @objc private func windowDidBecomeMainNotification(_ notif: Notification) {
+        guard let win = notif.object as? NSWindow, isAppOwnedWindow(win) else { return }
+        if win.identifier?.rawValue.contains("main") == true || win === fallbackWindow {
+            win.titleVisibility = .hidden
+            win.collectionBehavior.insert(.fullScreenPrimary)
+        }
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+    }
+
+    @objc private func windowWillCloseNotification(_ notif: Notification) {
+        guard let win = notif.object as? NSWindow, isAppOwnedWindow(win) else { return }
+        DispatchQueue.main.async {
+            let stillVisible = NSApp.windows.contains { other in
+                other !== win && other.isVisible && self.isAppOwnedWindow(other)
+            }
+            if !stillVisible, !MenubarMetricPrefs.showDockIcon {
+                NSApp.setActivationPolicy(.accessory)
+            }
+        }
+    }
+
+    private func isAppOwnedWindow(_ win: NSWindow) -> Bool {
+        guard win.styleMask.contains(.titled) else { return false }
+        guard !win.isExcludedFromWindowsMenu else { return false }
+        return true
+    }
+
+    private func mainAppWindow() -> NSWindow? {
+        NSApp.windows.first { $0.identifier?.rawValue.contains("main") == true }
+            ?? NSApp.windows.first { isAppOwnedWindow($0) }
+    }
+
+    func configureMainWindowIfPresent() {
+        guard let main = mainAppWindow() else { return }
+        main.titleVisibility = .hidden
+        main.collectionBehavior.insert(.fullScreenPrimary)
+    }
+
     @objc private func preferencesChanged() {
         metricItems.sync()
         systemItems.sync()
-        if window?.isVisible == false { NSApp.setActivationPolicy(MenubarMetricPrefs.showDockIcon ? .regular : .accessory) }
+        let hasVisibleWindow = NSApp.windows.contains { $0.isVisible && isAppOwnedWindow($0) }
+        if !hasVisibleWindow {
+            NSApp.setActivationPolicy(MenubarMetricPrefs.showDockIcon ? .regular : .accessory)
+        }
     }
 
     @objc private func restoreStatusItem() {
@@ -104,32 +203,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc func showWindow() {
-        if window == nil {
-            let frame = NSRect(x: 0, y: 0, width: 960, height: 640)
-            let main = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                                backing: .buffered, defer: false)
-            main.identifier = .init("MIVMain")
-            main.title = ""
-            main.toolbarStyle = .unified
-            main.isReleasedWhenClosed = false
-            main.collectionBehavior.insert(.fullScreenPrimary)
-            main.contentMinSize = .init(width: 720, height: 500)
-            let content = NSHostingView(rootView: AppView(service: service, navigation: navigation).environmentObject(activity))
-            content.sizingOptions = []
-            main.contentView = content
-            main.center()
-            main.setFrameAutosaveName("MIVMainWindow")
-            main.delegate = self
-            window = main
+        if isRunningUnitTests {
+            if fallbackWindow == nil {
+                let frame = NSRect(x: 0, y: 0, width: 960, height: 640)
+                let main = NSWindow(
+                    contentRect: frame,
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                    backing: .buffered,
+                    defer: false
+                )
+                main.identifier = .init("MIVMain")
+                main.title = ""
+                main.titleVisibility = .hidden
+                main.toolbarStyle = .unified
+                main.isReleasedWhenClosed = false
+                main.collectionBehavior.insert(.fullScreenPrimary)
+                main.contentMinSize = .init(width: 720, height: 500)
+                let content = NSHostingView(rootView: AppView(service: service, navigation: navigation).environmentObject(activity))
+                content.sizingOptions = []
+                main.contentView = content
+                main.center()
+                main.setFrameAutosaveName("MIVMainWindow")
+                main.delegate = self
+                fallbackWindow = main
+            }
+            NSApp.setActivationPolicy(.regular)
+            if fallbackWindow?.isMiniaturized == true { fallbackWindow?.deminiaturize(nil) }
+            fallbackWindow?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
         }
-        NSApp.setActivationPolicy(.regular)
-        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
-        window?.makeKeyAndOrderFront(nil)
+
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
         NSApp.activate(ignoringOtherApps: true)
+        if let main = mainAppWindow() {
+            main.titleVisibility = .hidden
+            if main.isMiniaturized { main.deminiaturize(nil) }
+            if main.isVisible {
+                main.makeKeyAndOrderFront(nil)
+                return
+            }
+            if let openMainWindow {
+                openMainWindow()
+                DispatchQueue.main.async { [weak self] in
+                    self?.configureMainWindowIfPresent()
+                }
+                return
+            }
+            main.makeKeyAndOrderFront(nil)
+            return
+        }
+        openMainWindow?()
+        DispatchQueue.main.async { [weak self] in
+            self?.configureMainWindowIfPresent()
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
-        NSApp.setActivationPolicy(MenubarMetricPrefs.showDockIcon ? .regular : .accessory)
+        if !MenubarMetricPrefs.showDockIcon {
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
 
     @objc private func openSection(_ sender: NSMenuItem) {
@@ -169,7 +304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func openChat() { if let url = service.chatURL { NSWorkspace.shared.open(url) } }
     @objc private func openReleases() { NSWorkspace.shared.open(MIVAboutScreen.repository.appendingPathComponent("releases")) }
-    @objc private func showAbout() { navigate(.about) }
+    @objc func showAbout() { navigate(.about) }
     @objc private func showModel(_ sender: NSMenuItem) {
         navigate(.models)
         guard let id = sender.representedObject as? String else { return }
