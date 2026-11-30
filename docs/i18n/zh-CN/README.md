@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/scoltzero/ninfer-metal/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/ninfer-metal?style=flat-square&logo=github" alt="GitHub Stars" /></a>
   <a href="https://github.com/scoltzero/ninfer-metal/releases"><img src="https://img.shields.io/github/downloads/scoltzero/ninfer-metal/total?style=flat-square" alt="GitHub Downloads" /></a>
-  <a href="miv-v0.05-changelog.md"><img src="https://img.shields.io/badge/release-miv--v0.05-264742?style=flat-square" alt="Latest Release miv-v0.05" /></a>
+  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0-264742?style=flat-square" alt="Latest Release v0.1.0" /></a>
   <img src="https://img.shields.io/badge/platform-Apple%20M5%2B%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5+ macOS 27+" />
   <img src="https://img.shields.io/badge/backend-Metal%204%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Metal 4 NAX + Dual-ANE" />
   <a href="../../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-52525b.svg?style=flat-square" alt="License GPL-3.0" /></a>
@@ -47,21 +47,44 @@
 
 ## 性能一览
 
-![单流解码与 0-ULP 投机加速](../../assets/charts/decode-speedup.svg)
+> **交互式全景看板**：打开零依赖单页 **[交互式全景性能看板](../../benchmarks/dashboard.html)**（支持中/英切换与浅色/深色主题，亦可 [在线预览](https://htmlpreview.github.io/?https://github.com/scoltzero/ninfer-metal/blob/main/docs/benchmarks/dashboard.html)），交互浏览物理 **Apple M5 Ultra**（`80-GPU / 256 GiB` 与 `64-GPU / 96 GiB`）及 **Apple M4**（`16 GiB`）的全部 6 组核心实测数据。
 
-![1K 至 256K 冷预填吞吐与 256K 首字延迟加速](../../assets/charts/prefill-scaling.svg)
+| 维度 | 核心实测指标 | 校验门禁 |
+|---|---|---|
+| **单流解码与 `0-ULP` 投机** | `Qwen3.8-27B-MIVFP4e`：**`61.01`** AR / **`154.26`** MTP / **`196.75 tok/s`** DFlash2（`3.22×` AR，`15.66 GiB` UMA） | `100%` `0-ULP`（`AR == MTP == DF2`） |
+| **多用户并发扩展** | `B=4` **`182.91 / 457.92 / 505.57 tok/s`**（`3.41×` oMLX）；`Qwen3.6-35B-A3B` **`216.44`**（`B=1`）/ **`846.29 tok/s`**（`B=8`，`+52.6%`） | `100%` `0-ULP`（`B=1/2/4`） |
+| **`1K–256K` 冷预填与微内核** | `174.9 TF` Linear / `167.6 TF` SwiGLU+FWHT64+A8 / `1,037 GB/s` QMV；`16K` **`2,882.4 tok/s`**；`256K` **`107.1 s`**（`2,447.1 tok/s`，`3.24×`，`20.18 GiB`） | `0 B` 溢出（`3,088` PSO），`240/240` NIAH |
+| **`512K / 1M` 超长上下文** | 纯线性 `O(N)` 预填（`2,258→2,260 tok/s`）、`O(1)` UMA（`+0.03–0.32 GiB`，`13.4×` 池解耦）、`1M` T2 **`160.6–171.3 tok/s`** DF2 / **`138.3 tok/s`** MTP（`<450 ms` TTFT） | **`36/36`（`100%`）** NIAH；`<=256K` `1.0×` 无损 |
+| **量化 `DFlash2` 草稿配套** | `DFlash2-MIVFP4`（`1.268 GiB`，**`-64.6%`**）/ `Q8`（`2.074 GiB`，`-42.1%`）：**`+7.9%`** 贪心（`119.71`，峰值 `127.62`）/ **`+12.7%`** A/B（`151.72 tok/s`），**`-2.61 GiB`** UMA | `100%` `0-ULP` 校验；`96K` `3/3` NIAH |
+| **UMA 两级 KV 与 `16 GiB` M4** | M5U `64K/128K` 解码 **`+24.1% / +22.0%`**、`8.98×` NVMe 切回；M4 `524K` **`78.8×`** 池解耦（`0.70 GiB` UMA）与 **`48.9×`** NVMe 恢复 | `21/21` + `3/3` NIAH；`100%` 逐 bit 一致 |
+
+### 1. 单流解码、`0-ULP` 投机加速与多用户并发
+
+![单流解码与 0-ULP 投机加速](../../assets/charts/decode-speedup.svg)
 
 ![多用户并发扩展聚合吞吐](../../assets/charts/concurrency-scaling.svg)
 
-以上数据全部实测于物理 Apple M5 Ultra（`80-GPU / 256 GiB` 与 `64-GPU / 96 GiB`）独立干净子进程：
-- **解码与 `0-ULP` 投机加速**：原生 **`Qwen3.8-27B-MIVFP4e`**（SpinQuant + Q8 NAX $R_1$，`~4.52 bpw / 14.3 GiB`）在全格式 27B 投机吞吐中位居第一——单流 AR 达 **`61.01 tok/s`**（UMA `15.66 GiB`，较 `oQ4e` `+12.9%`）、Native MTP **`154.26 tok/s`**（较 `oQ4e 140.48` `+9.8%`、较原生 oMLX `+49.4%`）、DFlash2 **`196.75 tok/s`**（`3.22×` AR，超越 `MXFP4 186.74` 与 `oQ4e 185.23`）、`B=4` 并发达 **`AR 182.91 / MTP 457.92 / DFlash2 505.57 tok/s`**（`3.41×` oMLX，`AR/MTP/DF2` 与 `B=1/2/4` 全项 `100%` `0-ULP` 一致），`64K` AR 保持 **`55.27 tok/s`** 且 UMA 仅 **`16.45 GiB`**（较原生 oMLX aff4 少 `2.68 GiB`）；**`NVFP4→MIVFP4e`**（`17.7 GiB`、`34.63 dB` SQNR）达 AR **`46.90 tok/s`**、MTP **`121.33 tok/s`**、DFlash2 **`171.18 tok/s`**、`B=4` DFlash2 **`418.51 tok/s`**（MTP `B=4` `362.63`，`MTP == DFlash2` 及 `B=1/2/4` 投机批 `0-ULP` 一致）；`Qwen3.8-27B` `MXFP4` / `oQ4e` 达 **`186.74 / 185.23 tok/s`**（`DFlash2`）与 **`496.60 / 500.57 tok/s`**（`B=4`）；`Qwen3.6-35B-A3B` 纯 AR 达 **`216.44 tok/s`**（`+23.7%`）、`B=8` 达 **`846.29 tok/s`**（`+52.6%`）。
-- **`1K–256K` 冷预填与 `mivfp4` 三态微内核实测**：`mivfp4` 单核实测达到 **`174.9 TFLOPS`** Linear / **`167.6 TFLOPS`** SwiGLU+FWHT64+A8（较 `oQ4` 高 `+5.9 / +6.1 TF`，15 个 `.metallib` 全量 `3,088` PSO 保持 **`0 B` 寄存器溢出**）、`T=8` 投机校验 **`878 / 928 GB/s`**、`T=1` QMV **`1,037 GB/s`**（`104.5%` 实测 DMA）。端到端 `W4A8 + Sage2 + MInference` 下 **`Qwen3.8-27B-MIVFP4e`** 在 `1K–128K` 全面领先 `oQ4e`（`16K` 峰值 **`2,882.4 tok/s`**、`1K` `+27.3%`），`256K` 冷预填仅 **`107.1 秒`（`2,447.1 tok/s`，`3.24×` vs `v0.03 BF16`）** 且 256K UMA 压至 **`20.18 GiB`**（较 `oQ4e` 少 `3.1 GiB`）；`NVFP4→MIVFP4e` 达 `16K` **`2,657.2 tok/s`**、`256K` **`113.3 秒`（`2,312.8 tok/s`，`3.06×`，`23.84 GiB` UMA）**，与 `oQ4e`（`106.7 s`）、`MXFP4`（`110.5 s`）共同实现 **`240/240`（`100%`）多针 NIAH** 全通过。
-- **KV 加速（`ActKV-Lite` / `KVMem`）与 `512K / 1M` 超长上下文实测**：
-  - **M5 Ultra `512K`（`2.0×` YaRN）与 `1M`（`4.0×` YaRN，`Qwen3.8-27B-MIVFP4e`）**（`affine4_g128`，`B=16K, R=2K, sink=2`，1M 物理/逻辑池 `13.4×` 解耦）：全量 512K 与 1M 实测达到 **`36/36`（`100.0%`）多针 NIAH**（T1 + T2、`10%/50%/90%` 深度）；流式预填保持纯线性 `O(N)` 吞吐（`dflash2+actkv_lite` **`2,258 → 2,260 tok/s`**，`dflash2+kvmem_actkv` **`2,143 → 2,138 tok/s`**，`mtp+kvmem_actkv` **`2,026 → 2,019 tok/s`**）；峰值 UMA 实现真正 `O(1)` 封顶（512K→1M 仅增 **`+0.03 GiB`** `21.72 → 21.75 GiB` `actkv_lite`、**`+0.30 GiB`** `22.28 → 22.58 GiB` `dflash2+kvmem_actkv`、**`+0.32 GiB`** `18.73 → 19.05 GiB` `mtp+kvmem_actkv`）；1M Turn 2 热首字延迟压至 **`213.6–434.0 ms`**，`DFlash2` 局部重锚定解码达 **`160.6–171.3 tok/s`**，解耦 `Native MTP` 达 **`138.3 tok/s`**（接受率 **`91.1%`**）。`<= 256K` 下 `dynamic_yarn` 自动保持 **`1.0×` 严格无损**（与 `off` 逐 token `100%` 一致）。
-  - **M5 Ultra `64K` / `128K` 与多会话 NVMe**：`ActKV-Lite` 将 64K `DFlash2` 解码提升 **`+24.1%`**（`100.27 → 124.39 tok/s` T1，T2 达 `157.82 tok/s`），128K `MTP` / `DFlash2` 解码提升 **`+22.0%`** / **`+16.6%`**（`kvmem_actkv` T2 `+20.5%`），`21/21` 轮 NIAH `100%`；3 会话 NVMe 归档恢复（`prefix_cache_gb=0.5`，Full-Attn KV + 48L GDN `uma_slab` + MTP）将切回首字延迟缩短 **`6.32×–8.98×`**（AR `6.545 s → 0.729 s`，MTP `6.796 s → 0.770 s`，输出 `100%` 一致）。
-  - **量化版 SpinQuant-$R_1$ `DFlash2` 草稿配套模型（`scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2-{Q8,MIVFP4}`）**：将 BF16 草稿（`3.585 GiB`）进一步压缩至 **`DFlash2-Q8`（`2.074 GiB`，`-42.1%`，`45.43 dB` SQNR）** 与 **`DFlash2-MIVFP4`（`1.268 GiB`，`-64.6%`，`AWQ + FWHT-64`）**，3 题贪心均值从 `110.94` 提升至 **`116.38`（`+4.9%`）** 与 **`119.71 tok/s`（`+7.9%`，峰值 `127.62`；受控 A/B `134.63 → 142.88 → 151.72 tok/s`）**，UMA 同步减少 **`1.70 / 2.61 GiB`**（`20.47 → 18.77 → 17.86 GiB`）且保持 **`100%` `0-ULP` 校验一致**；`96K` `4.0×` Dynamic YaRN + `kvmem_actkv` 均获 **`3/3` NIAH**（`119.4 / 127.1 tok/s`，`19.87 / 18.97 GiB` UMA）。
-  - **本地 16 GiB Apple M4 小内存解耦流式验证（`Qwen3.5-0.8B`）**：`524K` `dynamic_yarn`（`4.0×`）+ `kvmem_actkv` 实测实现 **`78.8×` 物理/逻辑池解耦**（`104` 物理页 vs `8,192` 逻辑页），在 **`0.70 GiB`** 峰值 UMA 下稳定流式预填 `17,689` tokens（物理池容量 `2.66×`，`3/3` NIAH），并达成 **`48.9×`** 多会话 NVMe 切换首字提速（`14.27 s → 288.2 ms`，逐 bit 一致）与 `1.74×–2.03×` 64K/128K 解码提速。
-- 全部图表与完整实测矩阵见 **[KV 加速与 `512K / 1M` 基准报告](../../benchmarks/kv_accel_512k_1m_benchmarks.md)**、**[`miv-v0.05` 发布说明](miv-v0.05-changelog.md)** 与 **[Phase 3.1 `1K–256K` 验收矩阵](../../benchmarks/m5ultra_phase3_1_256k_acceptance.md)**。
+- 原生 **`Qwen3.8-27B-MIVFP4e`**（SpinQuant + Q8 NAX $R_1$，`~4.52 bpw / 14.3 GiB`）在全格式 27B 单流与批量投机吞吐中位居第一（`B=1` 达 `61.01` AR / `154.26` MTP / `196.75` DF2，`64K` AR 保持 `55.27 tok/s` 且 UMA 仅 `16.45 GiB`，较原生 oMLX 省 `2.68 GiB`；`B=4` 达 `182.91 / 457.92 / 505.57 tok/s`），并与 **`NVFP4→MIVFP4e`**（`17.7 GiB`、`34.63 dB` SQNR：`B=1` `46.90 / 121.33 / 171.18`，`B=4` `362.63 / 418.51`）、`MXFP4`（`186.74` / `496.60`）、`oQ4e`（`185.23` / `500.57`）及 MoE `Qwen3.6-35B-A3B`（`216.44` / `846.29`）共同通过全项 `0-ULP` 一致性核验。
+
+### 2. `1K–256K` 冷预填与 `mivfp4` 三态微内核
+
+![1K 至 256K 冷预填吞吐与 256K 首字延迟加速](../../assets/charts/prefill-scaling.svg)
+
+- Apple10 M5 Ultra 上 `mivfp4` 微内核达 **`174.9 TFLOPS`** Linear / **`167.6 TFLOPS`** SwiGLU+FWHT64+A8（较 `oQ4` 高 `+5.9 / +6.1 TF`，15 个 `.metallib` 全量 `3,088` PSO 保持 **`0 B` 寄存器溢出**）、`T=8` 校验 **`878 / 928 GB/s`**、`T=1` QMV **`1,037 GB/s`**（`104.5%` DMA）。端到端 `W4A8 + Sage2 + MInference` 下 `Qwen3.8-27B-MIVFP4e` 在 `1K–128K` 全面领先 `oQ4e`（`1K` `+27.3%`，`16K` 峰值 **`2,882.4 tok/s`**），`256K` 冷预填仅 **`107.1 秒`**（`20.18 GiB` UMA，较 `oQ4e` 少 `3.1 GiB`），与 `NVFP4→MIVFP4e`（`113.3 s`、`23.84 GiB`）、`oQ4e`（`106.7 s`）、`MXFP4`（`110.5 s`）共同实现 **`240/240`（`100%`）多针 NIAH** 全通过。
+
+### 3. `512K / 1M` 超长上下文（`Dynamic YaRN` + `ActKV-Lite` / `KVMem`）
+
+![512K 与 1M 超长上下文线性预填、恒定 UMA 与 1M 投机解码](../../assets/charts/kv-512k-1m-scaling.svg)
+
+### 4. SpinQuant-$R_1$ 量化版 `DFlash2` 草稿配套模型（`BF16` → `Q8` → `MIVFP4`）
+
+![SpinQuant-R1 量化 DFlash2 草稿体积、UMA 与多场景提速对比](../../assets/charts/dflash2-quantized-companions.svg)
+
+### 5. `64K / 128K` 解码加速、多会话 NVMe 与本地 `16 GiB` Apple M4
+
+![M5 Ultra 与本地 16 GiB Apple M4 的 UMA 两级 KV 加速对比](../../assets/charts/kv-nvme-m5-m4-accel.svg)
+
+- 完整实测矩阵与复现方式见 **[交互式全景性能看板](../../benchmarks/dashboard.html)**、**[KV 加速与 `512K / 1M` 基准报告](../../benchmarks/kv_accel_512k_1m_benchmarks.md)**、**[`miv-v0.05` 发布说明](miv-v0.05-changelog.md)** 与 **[Phase 3.1 `1K–256K` 验收矩阵](../../benchmarks/m5ultra_phase3_1_256k_acceptance.md)**。
 
 ---
 

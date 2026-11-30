@@ -6,6 +6,14 @@ All measurements were collected in isolated `ninfer-metal-serve` processes (`miv
 - **Apple M5 Ultra** (`80`-core Apple10 NAX GPU, `36` CPU cores, `256 GiB` UMA, `macOS 27`, Metal 4): [`scoltzero/Qwen3.8-27B-MIVFP4e`](https://huggingface.co/scoltzero/Qwen3.8-27B-MIVFP4e) (`model.miv` `14.331 GiB`, `mivfp4e`, `~4.52 bpw`, `64L` = `48` GDN + `16` Full-Attn, `rotary_dim=64`, `38` embedded `mtp.` tensors, `kv_arch_adapter=hybrid_gdn_full_attn`) paired with SpinQuant-$R_1$-synced companion drafters [`scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2`](https://huggingface.co/scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2) (`BF16`, `3.585 GiB`), [`scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2-Q8`](https://huggingface.co/scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2-Q8) (`Q8`, `2.074 GiB`), and [`scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4`](https://huggingface.co/scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4) (`MIVFP4`, `1.268 GiB`; all `block_size=8`, `sliding_window=2048`).
 - **Apple M4** (`10`-core GPU, `16 GiB` UMA, Metal 4): [`mlx-community/Qwen3.5-0.8B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-0.8B-MLX-4bit) (`24L` = `18` GDN + `6` Full-Attn, `kv_arch_adapter=hybrid_gdn_full_attn`).
 
+> **Visual Overview**: Open the standalone **[Interactive Benchmark Dashboard](dashboard.html)** or browse the charts below directly in Markdown.
+
+![512K and 1M ultra-long context linear prefill, bounded UMA, and 1M speculative decode](../assets/charts/kv-512k-1m-scaling.svg)
+
+![Quantized SpinQuant-R1 DFlash2 companion size, UMA, and speed comparison](../assets/charts/dflash2-quantized-companions.svg)
+
+![UMA 2-tier KV ActKV-Lite and KVMem NVMe acceleration on M5 Ultra and 16 GiB Apple M4](../assets/charts/kv-nvme-m5-m4-accel.svg)
+
 ---
 
 ## 1. M5 Ultra — 512K (`2.0×` YaRN) & 1M (`4.0×` YaRN) Ultra-Long Context (`Qwen3.8-27B-MIVFP4e`)

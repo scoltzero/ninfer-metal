@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ninfer-metal (MIV v0.1.0) · Interactive Benchmark Dashboard</title>
+  <style>
+    :root {
+      --bg: #fcfcfb;
+      --surface: #f5f5f3;
+      --card: #ffffff;
+      --border: #e4e4e1;
+      --ink: #18181b;
+      --sub: #52525b;
+      --mute: #71717a;
+      --pine: #264742;
+      --pine-bg: #edf3f1;
+      --pine-bd: #b7cbc7;
+      --slate: #4b6268;
+      --taupe: #7c6d5d;
+      --gray-bar: #d4d4d8;
+      --track: #ecece9;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", Arial, sans-serif;
+      --mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    [data-theme="dark"] {
+      --bg: #111214;
+      --surface: #181a1d;
+      --card: #1f2226;
+      --border: #2c3036;
+      --ink: #f4f4f5;
+      --sub: #a1a1aa;
+      --mute: #8e8e98;
+      --pine: #4aa393;
+      --pine-bg: rgba(74, 163, 147, 0.14);
+      --pine-bd: rgba(74, 163, 147, 0.35);
+      --slate: #7fa2ad;
+      --taupe: #b89f86;
+      --gray-bar: #52525b;
+      --track: #26292f;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 20px 44px;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+      line-height: 1.45;
+    }
+    .wrap { max-width: 1020px; margin: 0 auto; }
+    .header {
+      display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between;
+      gap: 14px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+    }
+    .title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.015em; }
+    .subtitle { margin: 5px 0 0; font-size: 12.5px; color: var(--sub); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 10px; border-radius: 6px; font-size: 11.5px; font-weight: 600;
+      font-family: var(--mono); background: var(--pine-bg); color: var(--pine);
+      border: 1px solid var(--pine-bd);
+    }
+    .pill.neutral { background: var(--surface); color: var(--sub); border-color: var(--border); }
+    .btn {
+      cursor: pointer; padding: 5px 11px; border-radius: 7px; font-size: 12px; font-weight: 500;
+      background: var(--surface); color: var(--ink); border: 1px solid var(--border);
+      font-family: var(--sans); transition: background 140ms, border-color 140ms;
+    }
+    .btn:hover { border-color: var(--pine-bd); }
+    .kpis {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px; margin: 18px 0;
+    }
+    .kpi {
+      padding: 12px 14px; border-radius: 9px; background: var(--surface); border: 1px solid var(--border);
+    }
+    .kpi-lbl { font-size: 11.5px; color: var(--mute); font-weight: 500; }
+    .kpi-val { margin-top: 4px; font-size: 20px; font-family: var(--mono); font-weight: 700; color: var(--pine); }
+    .kpi-val.slate { color: var(--slate); }
+    .kpi-val.taupe { color: var(--taupe); }
+    .kpi-sub { margin-top: 2px; font-size: 11px; color: var(--sub); }
+    .tabs {
+      display: flex; flex-wrap: wrap; gap: 7px; margin: 16px 0 18px;
+      padding-bottom: 12px; border-bottom: 1px solid var(--border);
+    }
+    .tab {
+      cursor: pointer; padding: 7px 13px; border-radius: 8px; font-size: 12.5px; font-weight: 500;
+      background: var(--surface); color: var(--sub); border: 1px solid var(--border);
+      font-family: var(--sans); transition: all 140ms;
+    }
+    .tab:hover { color: var(--ink); border-color: var(--pine-bd); }
+    .tab.active { background: var(--pine); color: #ffffff; border-color: var(--pine); }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+    .panel {
+      padding: 16px 18px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+    .panel h2 { margin: 0; font-size: 14px; font-weight: 650; }
+    .panel-note { font-size: 11.5px; color: var(--mute); margin: -6px 0 2px; }
+    .bar-row { display: flex; flex-direction: column; gap: 5px; }
+    .bar-meta { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; }
+    .bar-name { font-weight: 600; color: var(--ink); }
+    .bar-sub { font-size: 11px; color: var(--mute); margin-left: 6px; font-weight: 400; }
+    .bar-right { display: flex; align-items: center; gap: 7px; font-family: var(--mono); white-space: nowrap; }
+    .badge {
+      font-size: 10.5px; padding: 1.5px 6px; border-radius: 4px; font-weight: 600;
+      background: var(--pine-bg); color: var(--pine); border: 1px solid var(--pine-bd);
+    }
+    .bar-val { font-weight: 650; font-size: 12px; }
+    .track { height: 10px; width: 100%; border-radius: 4px; background: var(--track); overflow: hidden; }
+    .fill { height: 100%; border-radius: 4px; transition: width 280ms cubic-bezier(.22,1,.36,1); }
+    .mini-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
+    .mini-grid.cols-2 { grid-template-columns: repeat(2, 1fr); }
+    .mini-card {
+      padding: 10px 11px; border-radius: 7px; background: var(--card); border: 1px solid var(--border);
+    }
+    .mini-lbl { font-size: 10.5px; color: var(--mute); font-weight: 600; }
+    .mini-val { margin-top: 4px; font-size: 16px; font-family: var(--mono); font-weight: 700; color: var(--pine); }
+    .mini-sub { margin-top: 2px; font-size: 10.5px; color: var(--sub); }
+    .divider { border: 0; border-top: 1px solid var(--border); margin: 4px 0; }
+    .footer {
+      margin-top: 20px; padding-top: 12px; border-top: 1px solid var(--border);
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px;
+      font-size: 11.5px; color: var(--mute);
+    }
+    .footer a { color: var(--pine); text-decoration: none; font-weight: 500; }
+    .footer a:hover { text-decoration: underline; }
+    @media (max-width: 480px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <div class="title-row">
+          <h1 id="mainTitle">ninfer-metal (MIV v0.1.0) · Benchmark Explorer</h1>
+          <span class="pill neutral">M5 Ultra · M4 16 GiB</span>
+        </div>
+        <p class="subtitle" id="mainSub">Native Metal 4 NAX, Compute ICB, Dual-ANE &amp; UMA 2-Tier KV verified across 6 hardware benchmark pillars</p>
+      </div>
+      <div class="controls">
+        <span class="pill">0-ULP 100%</span>
+        <span class="pill">NIAH 297/297</span>
+        <span class="pill neutral">0 B Spill</span>
+        <button class="btn" id="langBtn">中文</button>
+        <button class="btn" id="themeBtn">Dark</button>
+      </div>
+    </div>
+
+    <div class="kpis" id="kpis"></div>
+    <div class="tabs" id="tabs"></div>
+    <div id="panel"></div>
+
+    <div class="footer">
+      <span id="footNote">Measured on physical Apple M5 Ultra (80-GPU / 256 GiB) &amp; Apple M4 (16 GiB) · Zero Python / Zero MLX runtime.</span>
+      <span><a href="../../README.md">README</a> · <a href="kv_accel_512k_1m_benchmarks.md">512K/1M Report</a> · <a href="m5ultra_phase3_1_256k_acceptance.md">256K Matrix</a></span>
+    </div>
+  </div>
+
+  <script>
+    const I18N = {
+      en: {
+        title: 'ninfer-metal (MIV v0.1.0) · Benchmark Explorer',
+        sub: 'Native Metal 4 NAX, Compute ICB, Dual-ANE & UMA 2-Tier KV verified across 6 hardware benchmark pillars',
+        foot: 'Measured on physical Apple M5 Ultra (80-GPU / 256 GiB) & Apple M4 (16 GiB) · Zero Python / Zero MLX runtime.',
+        langBtn: '中文',
+        tabs: [
+          { id: 'decode', label: '1. Decode & 0-ULP Speculative' },
+          { id: 'prefill', label: '2. 1K–256K Prefill & Microkernels' },
+          { id: 'ultra1m', label: '3. 512K / 1M Ultra-Long Context' },
+          { id: 'companions', label: '4. Quantized DFlash2 Companions' },
+          { id: 'nvme_m4', label: '5. 64K/128K · NVMe · 16 GiB M4' },
+        ],
+        kpis: [
+          ['27B DFlash2 B=1', '196.75', 'tok/s · 3.22× AR', ''],
+          ['27B DFlash2 B=4', '505.57', 'tok/s · 3.41× oMLX', ''],
+          ['mivfp4 Microkernel', '174.9 TF', '1,037 GB/s T=1 QMV', 'slate'],
+          ['256K Cold Prefill', '107.1 s', '2,447 tok/s · 3.24×', 'slate'],
+          ['1M Context NIAH', '36 / 36', '100% · O(1) UMA', 'taupe'],
+          ['DFlash2-MIVFP4', '-64.6%', '1.27 GiB · +7.9% tok/s', ''],
+        ],
+      },
+      zh: {
+        title: 'ninfer-metal (MIV v0.1.0) · 全景性能看板',
+        sub: '原生 Metal 4 NAX、Compute ICB、Dual-ANE 与 UMA 两级 KV 全套 Apple Silicon 实机数据可视化',
+        foot: '全部实测于物理 Apple M5 Ultra（80 核 GPU / 256 GiB）与 Apple M4（16 GiB）· 零 Python / 零 MLX 运行时。',
+        langBtn: 'EN',
+        tabs: [
+          { id: 'decode', label: '1. Decode & 0-ULP 投机' },
+          { id: 'prefill', label: '2. 1K–256K 预填充 & 微核' },
+          { id: 'ultra1m', label: '3. 512K / 1M 超长上下文' },
+          { id: 'companions', label: '4. 量化 DFlash2 草稿' },
+          { id: 'nvme_m4', label: '5. 64K/128K · NVMe · M4' },
+        ],
+        kpis: [
+          ['27B DFlash2 B=1', '196.75', 'tok/s · 3.22× AR', ''],
+          ['27B DFlash2 B=4', '505.57', 'tok/s · 3.41× oMLX', ''],
+          ['mivfp4 微核峰值', '174.9 TF', '1,037 GB/s T=1 QMV', 'slate'],
+          ['256K 冷预填充', '107.1 s', '2,447 tok/s · 3.24×', 'slate'],
+          ['1M 超长上下文', '36 / 36', '100% NIAH · O(1) UMA', 'taupe'],
+          ['DFlash2-MIVFP4', '-64.6%', '1.27 GiB · +7.9% 提速', ''],
+        ],
+      },
+    };
+
+    let lang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+    let theme = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    let activeTab = 'decode';
+
+    function applyTheme() {
+      document.documentElement.setAttribute('data-theme', theme);
+      document.getElementById('themeBtn').textContent = theme === 'dark' ? 'Light' : 'Dark';
+    }
+
+    function barRow(name, sub, val, maxVal, unit, colorVar, badge) {
+      const pct = Math.max(3, Math.min(100, (val / maxVal) * 100));
+      return `
+        <div class="bar-row">
+          <div class="bar-meta">
+            <div><span class="bar-name">${name}</span>${sub ? `<span class="bar-sub">${sub}</span>` : ''}</div>
+            <div class="bar-right">
+              ${badge ? `<span class="badge">${badge}</span>` : ''}
+              <span class="bar-val">${val}${unit}</span>
+            </div>
+          </div>
+          <div class="track"><div class="fill" style="width:${pct.toFixed(1)}%; background:var(${colorVar});"></div></div>
+        </div>`;
+    }
+
+    function renderPanel() {
+      const zh = lang === 'zh';
+      if (activeTab === 'decode') {
+        return `<div class="grid-2">
+          <div class="panel">
+            <div class="panel-head"><h2>${zh ? 'Qwen3.8-27B 单流解码 (B=1, 0-ULP)' : 'Qwen3.8-27B Single-Stream Decode (B=1, 0-ULP)'}</h2><span class="pill neutral">tok/s</span></div>
+            ${barRow('MIVFP4e · DFlash2', '14.3 GiB · SpinQuant R₁', 196.75, 225, ' tok/s', '--pine', '3.22× AR')}
+            ${barRow('MXFP4 · DFlash2', '4-bit FP', 186.74, 225, ' tok/s', '--slate', '2.89× AR')}
+            ${barRow('oQ4e · DFlash2', 'Affine g64', 185.23, 225, ' tok/s', '--slate', '3.43× AR')}
+            ${barRow('NVFP4→MIVFP4e · DFlash2', '17.7 GiB · 34.63 dB SQNR', 171.18, 225, ' tok/s', '--taupe', '3.65× AR')}
+            ${barRow('MIVFP4e · Native MTP', '+9.8% vs oQ4e · +49.4% vs oMLX', 154.26, 225, ' tok/s', '--pine', '2.53× AR')}
+            ${barRow('oQ4e · Native MTP', 'Embedded MTP', 140.48, 225, ' tok/s', '--slate', '2.60× AR')}
+            ${barRow('NVFP4→MIVFP4e · MTP', '0-ULP verified', 121.33, 225, ' tok/s', '--taupe', '2.59× AR')}
+            ${barRow('MIVFP4e · Pure AR', '15.66 GiB UMA · 64K: 55.27 tok/s', 61.01, 225, ' tok/s', '--gray-bar', '+12.9% vs oQ4e')}
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>${zh ? '多并发聚合吞吐 & MoE 35B-A3B' : 'Multi-User Concurrency & MoE 35B-A3B'}</h2><span class="pill neutral">Aggregate</span></div>
+            ${barRow('Qwen3.6-35B-A3B · B=8 AR', 'MoE 256E top-8', 846.29, 880, ' tok/s', '--pine', '+52.6%')}
+            ${barRow('27B MIVFP4e · B=4 DFlash2', '100% 0-ULP B=1/2/4', 505.57, 880, ' tok/s', '--pine', '3.41× oMLX')}
+            ${barRow('27B oQ4e · B=4 DFlash2', 'Affine g64', 500.57, 880, ' tok/s', '--slate', '')}
+            ${barRow('27B MXFP4 · B=4 DFlash2', '4-bit FP', 496.60, 880, ' tok/s', '--slate', '')}
+            ${barRow('27B MIVFP4e · B=4 MTP', 'Embedded MTP', 457.92, 880, ' tok/s', '--pine', '0-ULP')}
+            ${barRow('27B NVFP4→MIV · B=4 DF2', 'MTP B=4: 362.63', 418.51, 880, ' tok/s', '--taupe', '0-ULP')}
+            ${barRow('Qwen3.6-35B-A3B · B=1 AR', 'MoE Single Stream', 216.44, 880, ' tok/s', '--slate', '+23.7%')}
+            ${barRow('27B MIVFP4e · B=4 AR', 'Pure AR B=4', 182.91, 880, ' tok/s', '--gray-bar', '')}
+          </div>
+        </div>`;
+      }
+      if (activeTab === 'prefill') {
+        return `<div class="grid-2">
+          <div class="panel">
+            <div class="panel-head"><h2>${zh ? 'Apple10 M5 Ultra · mivfp4 三态微核' : 'Apple10 M5 Ultra · mivfp4 Tri-State Microkernels'}</h2><span class="pill">0 B Spills · 3,088 PSOs</span></div>
+            ${barRow('W4A8 Linear NAX', '+5.9 TF vs oQ4', 174.9, 190, ' TFLOPS', '--pine', 'M ≥ 32')}
+            ${barRow('SwiGLU + FWHT64 + A8', '+6.1 TF vs oQ4', 167.6, 190, ' TFLOPS', '--slate', '1-Pass')}
+            <hr class="divider" />
+            ${barRow('T=1 SIMD QMV Bandwidth', '104.5% of 992 GB/s DMA', 1037, 1100, ' GB/s', '--pine', 'Decode')}
+            ${barRow('T=8 Speculative Verify', '878–928 GB/s 0-ULP W4A16', 928, 1100, ' GB/s', '--slate', 'MTP / DF2')}
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>${zh ? '27B 端到端冷预填 (W4A8 + Sage2 + MInf)' : '27B End-to-End Cold Prefill (W4A8 + Sage2 + MInf)'}</h2><span class="pill">240/240 NIAH</span></div>
+            ${barRow('MIVFP4e · 16K Peak', 'Leads oQ4e 1K–128K (+27.3% @1K)', 2882.4, 3000, ' tok/s', '--pine', 'Peak')}
+            ${barRow('NVFP4→MIVFP4e · 16K', '23.84 GiB UMA @256K', 2657.2, 3000, ' tok/s', '--taupe', '')}
+            ${barRow('MIVFP4e · 256K Cold', '107.1 s · 20.18 GiB (-3.1 GiB vs oQ4e)', 2447.1, 3000, ' tok/s', '--pine', '3.24× BF16')}
+            ${barRow('NVFP4→MIVFP4e · 256K', '113.3 s · 23.84 GiB UMA', 2312.8, 3000, ' tok/s', '--taupe', '3.06× BF16')}
+            <div class="mini-grid">
+              <div class="mini-card"><div class="mini-lbl">oQ4e 256K</div><div class="mini-val" style="color:var(--slate)">106.7 s</div><div class="mini-sub">23.28 GiB UMA</div></div>
+              <div class="mini-card"><div class="mini-lbl">MIVFP4e 256K</div><div class="mini-val">107.1 s</div><div class="mini-sub">20.18 GiB (-3.1)</div></div>
+              <div class="mini-card"><div class="mini-lbl">MXFP4 256K</div><div class="mini-val" style="color:var(--taupe)">110.5 s</div><div class="mini-sub">100% NIAH</div></div>
+            </div>
+          </div>
+        </div>`;
+      }
+      if (activeTab === 'ultra1m') {
+        return `<div class="grid-3">
+          <div class="panel">
+            <div class="panel-head"><h2>${zh ? '线性 O(N) 流式预填充' : 'Linear O(N) Streaming Prefill'}</h2><span class="pill neutral">512K → 1M</span></div>
+            <p class="panel-note">${zh ? '上下文翻倍至 1,024,032 tokens，预填吞吐恒定不衰减' : 'Flat streaming prefill from 512K (2.0×) to 1M (4.0×)'}</p>
+            ${barRow('DF2 + actkv_lite', '2,258 → 2,260', 2260, 2400, ' tok/s', '--pine', '+0.1%')}
+            ${barRow('DF2 + kvmem_actkv', '2,143 → 2,138', 2138, 2400, ' tok/s', '--slate', '-0.2%')}
+            ${barRow('MTP + kvmem_actkv', '2,026 → 2,019', 2019, 2400, ' tok/s', '--taupe', '-0.3%')}
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>${zh ? 'O(1) 恒定峰值 UMA' : 'O(1) Bounded Peak UMA'}</h2><span class="pill">13.4× Pool</span></div>
+            <p class="panel-note">${zh ? '512K→1M 仅增 +0.03–0.32 GiB（1,259 / 16,896 页）' : '512K → 1M adds only +0.03–0.32 GiB (1,259 / 16,896 pages)'}</p>
+            ${barRow('DF2 + actkv_lite', '21.72 → 21.75 GiB', 21.75, 26, ' GiB', '--pine', '+0.03 GiB')}
+            ${barRow('DF2 + kvmem_actkv', '22.28 → 22.58 GiB', 22.58, 26, ' GiB', '--slate', '+0.30 GiB')}
+            ${barRow('MTP + kvmem_actkv', '18.73 → 19.05 GiB', 19.05, 26, ' GiB', '--taupe', '+0.32 GiB')}
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>${zh ? '1M Turn-2 热解码 & TTFT' : '1M Warm Turn-2 Decode & TTFT'}</h2><span class="pill">36/36 NIAH</span></div>
+            <p class="panel-note">${zh ? '亚 450 ms TTFT · ≤256K 1.0× 严格无损' : 'Sub-450 ms TTFT · ≤256K 1.0× lossless parity'}</p>
+            ${barRow('DF2 + kvmem_actkv', 'Re-anchored >256K', 171.3, 190, ' tok/s', '--pine', '373.0 ms')}
+            ${barRow('DF2 + actkv_lite', 'Re-anchored >256K', 160.6, 190, ' tok/s', '--slate', '213.6 ms')}
+            ${barRow('MTP + kvmem_actkv', '91.1% acceptance', 138.3, 190, ' tok/s', '--taupe', '434.0 ms')}
+          </div>
+        </div>`;
+      }
+      if (activeTab === 'companions') {
+        return `<div class="grid-2">
+          <div class="panel">
+            <div class="panel-head"><h2>${zh ? 'SpinQuant-R₁ 草稿体积 & 常驻 UMA' : 'SpinQuant-R₁ Draft Size & Resident UMA'}</h2><span class="pill">-64.6% Size</span></div>
+            ${barRow('DFlash2 BF16 (Baseline)', 'Total UMA 20.47 GiB', 3.585, 3.8, ' GiB', '--gray-bar', 'Baseline')}
+            ${barRow('DFlash2-Q8', 'UMA 18.77 GiB (-1.70) · 45.43 dB', 2.074, 3.8, ' GiB', '--slate', '-42.1%')}
+            ${barRow('DFlash2-MIVFP4', 'UMA 17.86 GiB (-2.61) · AWQ+FWHT64', 1.268, 3.8, ' GiB', '--pine', '-64.6%')}
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>${zh ? '全场景提速 (100% 0-ULP 校验一致)' : 'Speedup Across 3 Workloads (100% 0-ULP Verify)'}</h2><span class="pill">+12.7% A/B</span></div>
+            ${barRow('3-Prompt Greedy · MIVFP4', 'BF16 110.94 → Q8 116.38 (+4.9%)', 119.71, 165, ' tok/s', '--pine', '+7.9% · Peak 127.6')}
+            ${barRow('Controlled A/B · MIVFP4', 'BF16 134.63 → Q8 142.88', 151.72, 165, ' tok/s', '--pine', '+12.7%')}
+            ${barRow('96K 4.0× YaRN + kvmem_actkv', 'Q8 119.4 (19.87 GiB) · 3/3 NIAH', 127.1, 165, ' tok/s', '--slate', '18.97 GiB UMA')}
+          </div>
+        </div>`;
+      }
+      return `<div class="grid-3">
+        <div class="panel">
+          <div class="panel-head"><h2>${zh ? 'M5 Ultra 64K / 128K 解码加速' : 'M5 Ultra 64K / 128K Decode Uplift'}</h2><span class="pill">21/21 NIAH</span></div>
+          ${barRow('64K DFlash2 · Off', 'Baseline', 100.27, 170, ' tok/s', '--gray-bar', '')}
+          ${barRow('64K DFlash2 · ActKV T1', 'Turn 1', 124.39, 170, ' tok/s', '--slate', '+24.1%')}
+          ${barRow('64K DFlash2 · ActKV T2', 'Turn 2', 157.82, 170, ' tok/s', '--pine', '+57.4%')}
+          <div class="mini-grid">
+            <div class="mini-card"><div class="mini-lbl">128K MTP</div><div class="mini-val">+22.0%</div><div class="mini-sub">ActKV-Lite</div></div>
+            <div class="mini-card"><div class="mini-lbl">128K DF2 T1</div><div class="mini-val" style="color:var(--slate)">+16.6%</div><div class="mini-sub">ActKV-Lite</div></div>
+            <div class="mini-card"><div class="mini-lbl">128K DF2 T2</div><div class="mini-val">+20.5%</div><div class="mini-sub">KVMem</div></div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>${zh ? '3 会话 NVMe 切回 TTFT' : '3-Session NVMe Switchback TTFT'}</h2><span class="pill">Bit-Exact</span></div>
+          <p class="panel-note">${zh ? 'Full-Attn KV + 48L GDN uma_slab + MTP（越短越快）' : 'Full-Attn KV + 48L GDN uma_slab + MTP (lower = faster)'}</p>
+          ${barRow('M5U · 27B AR Restore', 'Cold 6.545 s → 0.729 s', 0.729, 7.0, ' s', '--pine', '8.98× faster')}
+          ${barRow('M5U · 27B MTP Restore', 'Cold 6.796 s → 0.770 s', 0.770, 7.0, ' s', '--slate', '8.83× faster')}
+          ${barRow('M4 16 GiB · 0.8B Restore', 'Cold 14.27 s → 288.2 ms', 0.288, 7.0, ' s', '--taupe', '48.9× faster')}
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>${zh ? '本地 16 GiB Apple M4 · 524K' : 'Local 16 GiB Apple M4 · 524K'}</h2><span class="pill">78.8× Pool</span></div>
+          <p class="panel-note">Qwen3.5-0.8B · 4.0× Dynamic YaRN + kvmem_actkv</p>
+          <div class="mini-grid cols-2">
+            <div class="mini-card"><div class="mini-lbl">KV Pool</div><div class="mini-val">78.8×</div><div class="mini-sub">104 / 8,192 pages</div></div>
+            <div class="mini-card"><div class="mini-lbl">Peak UMA</div><div class="mini-val">0.70 GiB</div><div class="mini-sub">17,689 tok streamed</div></div>
+            <div class="mini-card"><div class="mini-lbl">524K NIAH</div><div class="mini-val">3 / 3</div><div class="mini-sub">2.66× pool cap</div></div>
+            <div class="mini-card"><div class="mini-lbl">64K / 128K</div><div class="mini-val" style="color:var(--taupe)">1.74–2.03×</div><div class="mini-sub">Decode speedup</div></div>
+          </div>
+        </div>
+      </div>`;
+    }
+
+    function render() {
+      const t = I18N[lang];
+      document.getElementById('mainTitle').textContent = t.title;
+      document.getElementById('mainSub').textContent = t.sub;
+      document.getElementById('footNote').textContent = t.foot;
+      document.getElementById('langBtn').textContent = t.langBtn;
+      document.getElementById('kpis').innerHTML = t.kpis.map(([lbl, val, sub, cls]) => `
+        <div class="kpi">
+          <div class="kpi-lbl">${lbl}</div>
+          <div class="kpi-val ${cls}">${val}</div>
+          <div class="kpi-sub">${sub}</div>
+        </div>`).join('');
+      const tabsEl = document.getElementById('tabs');
+      tabsEl.innerHTML = t.tabs.map(tb =>
+        `<button class="tab ${tb.id === activeTab ? 'active' : ''}" data-id="${tb.id}">${tb.label}</button>`
+      ).join('');
+      tabsEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+        activeTab = b.dataset.id; render();
+      }));
+      document.getElementById('panel').innerHTML = renderPanel();
+    }
+
+    document.getElementById('langBtn').addEventListener('click', () => {
+      lang = lang === 'en' ? 'zh' : 'en'; render();
+    });
+    document.getElementById('themeBtn').addEventListener('click', () => {
+      theme = theme === 'dark' ? 'light' : 'dark'; applyTheme();
+    });
+    applyTheme();
+    render();
+  </script>
+</body>
+</html>

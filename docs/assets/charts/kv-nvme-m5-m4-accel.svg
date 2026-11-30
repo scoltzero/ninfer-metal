@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="440" viewBox="0 0 920 440" role="img" aria-label="UMA 2-Tier KV (ActKV-Lite &amp; KVMem NVMe) — M5 Ultra &amp; Local 16 GiB Apple M4">
+  <rect x="0.5" y="0.5" width="919" height="439" rx="10" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="1"/>
+  <text x="28" y="34" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="600" fill="#18181b">UMA 2-Tier KV (ActKV-Lite &amp; KVMem NVMe) — M5 Ultra &amp; Local 16 GiB Apple M4</text>
+  <text x="28" y="53" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.2" font-weight="400" fill="#52525b">Long-context decode acceleration, bit-exact multi-session NVMe switchback, and 78.8× small-UMA decoupling</text>
+  <rect x="736" y="19" width="156" height="24" rx="5" fill="#edf3f1" stroke="#b7cbc7" stroke-width="1"/>
+  <text x="814.0" y="34.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#264742">100% NIAH · 48.9× TTFT</text>
+  <line x1="28" y1="67" x2="892" y2="67" stroke="#e4e4e1" stroke-width="1"/>
+  <rect x="24" y="80" width="288" height="316" rx="8" fill="#f5f5f3" stroke="#e4e4e1" stroke-width="1"/>
+  <text x="40" y="102" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.2" font-weight="600" fill="#18181b">M5 Ultra 64K / 128K Decode</text>
+  <text x="40" y="118" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" fill="#71717a">Qwen3.8-27B-MIVFP4e · 21/21 (100%) NIAH</text>
+  <text x="40" y="142" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="600" fill="#52525b">64K DFlash2 Decode (tok/s)</text>
+  <text x="40" y="166" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="500" fill="#18181b">Off (Baseline)</text>
+  <rect x="118" y="153" width="145" height="19" rx="4" fill="#ecece9"/>
+  <rect x="118" y="153" width="86.5" height="19" rx="4" fill="#d4d4d8"/>
+  <text x="199.5" y="166" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#18181b">100.3</text>
+  <text x="40" y="197" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="500" fill="#18181b">ActKV-Lite T1</text>
+  <rect x="118" y="184" width="145" height="19" rx="4" fill="#ecece9"/>
+  <rect x="118" y="184" width="107.4" height="19" rx="4" fill="#4b6268"/>
+  <text x="220.4" y="197" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#ffffff">124.4</text>
+  <text x="268" y="197" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.2" font-weight="600" fill="#4b6268">+24.1%</text>
+  <text x="40" y="228" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="500" fill="#18181b">ActKV-Lite T2</text>
+  <rect x="118" y="215" width="145" height="19" rx="4" fill="#ecece9"/>
+  <rect x="118" y="215" width="136.2" height="19" rx="4" fill="#264742"/>
+  <text x="249.2" y="228" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#ffffff">157.8</text>
+  <text x="268" y="228" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.2" font-weight="600" fill="#264742">+57.4%</text>
+  <line x1="40" y1="254" x2="296" y2="254" stroke="#e4e4e1" stroke-width="1"/>
+  <text x="40" y="274" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="600" fill="#52525b">128K Decode Uplift vs Off (100% NIAH)</text>
+  <rect x="40" y="286" width="81" height="92" rx="6" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.9"/>
+  <text x="80.5" y="308" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.2" font-weight="600" fill="#52525b">128K MTP</text>
+  <text x="80.5" y="340" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="700" fill="#264742">+22.0%</text>
+  <text x="80.5" y="364" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="8.6" fill="#71717a">ActKV-Lite</text>
+  <rect x="127" y="286" width="81" height="92" rx="6" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.9"/>
+  <text x="167.5" y="308" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.2" font-weight="600" fill="#52525b">128K DF2 T1</text>
+  <text x="167.5" y="340" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="700" fill="#4b6268">+16.6%</text>
+  <text x="167.5" y="364" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="8.6" fill="#71717a">ActKV-Lite</text>
+  <rect x="214" y="286" width="81" height="92" rx="6" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.9"/>
+  <text x="254.5" y="308" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.2" font-weight="600" fill="#52525b">128K DF2 T2</text>
+  <text x="254.5" y="340" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="700" fill="#264742">+20.5%</text>
+  <text x="254.5" y="364" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="8.6" fill="#71717a">KVMem+ActKV</text>
+  <rect x="324" y="80" width="286" height="316" rx="8" fill="#f5f5f3" stroke="#e4e4e1" stroke-width="1"/>
+  <text x="340" y="102" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.2" font-weight="600" fill="#18181b">Multi-Session NVMe Switchback</text>
+  <text x="340" y="118" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" fill="#71717a">Cold Re-Prefill vs NVMe Restore (Lower = Better)</text>
+  <rect x="340" y="129" width="10" height="10" rx="2" fill="#d4d4d8" stroke="#a1a1aa" stroke-width="0.7"/>
+  <text x="354" y="137.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.4" fill="#52525b">Cold Prefill (s)</text>
+  <rect x="444" y="129" width="10" height="10" rx="2" fill="#264742" stroke="#264742" stroke-width="0.7"/>
+  <text x="458" y="137.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.4" fill="#52525b">NVMe Restore (s)</text>
+  <text x="340" y="160" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="600" fill="#18181b">M5 Ultra · 27B AR</text>
+  <rect x="526.0" y="148.0" width="68.0" height="17" rx="4" fill="#edf3f1" stroke="#b7cbc7" stroke-width="0.8"/>
+<text x="560.0" y="159.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="600" fill="#264742">8.98× faster</text>
+  <rect x="340" y="169" width="84.9" height="15" rx="3" fill="#d4d4d8" stroke="#a1a1aa" stroke-width="0.6"/>
+  <text x="430.9" y="180" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#71717a">6.54s</text>
+  <rect x="340" y="189" width="9.5" height="15" rx="3" fill="#264742"/>
+  <text x="355.5" y="200" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#264742">0.729s (100% bit-exact)</text>
+  <text x="340" y="234" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="600" fill="#18181b">M5 Ultra · 27B MTP</text>
+  <rect x="526.0" y="222.0" width="68.0" height="17" rx="4" fill="#edf3f1" stroke="#b7cbc7" stroke-width="0.8"/>
+<text x="560.0" y="233.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="600" fill="#264742">8.83× faster</text>
+  <rect x="340" y="243" width="88.1" height="15" rx="3" fill="#d4d4d8" stroke="#a1a1aa" stroke-width="0.6"/>
+  <text x="434.1" y="254" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#71717a">6.80s</text>
+  <rect x="340" y="263" width="10.0" height="15" rx="3" fill="#264742"/>
+  <text x="356.0" y="274" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#264742">0.770s (100% bit-exact)</text>
+  <text x="340" y="308" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="600" fill="#18181b">M4 16 GiB · 0.8B</text>
+  <rect x="526.0" y="296.0" width="68.0" height="17" rx="4" fill="#edf3f1" stroke="#b7cbc7" stroke-width="0.8"/>
+<text x="560.0" y="307.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="600" fill="#264742">48.9× faster</text>
+  <rect x="340" y="317" width="185.0" height="15" rx="3" fill="#d4d4d8" stroke="#a1a1aa" stroke-width="0.6"/>
+  <text x="531.0" y="328" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#71717a">14.27s</text>
+  <rect x="340" y="337" width="6.0" height="15" rx="3" fill="#264742"/>
+  <text x="352.0" y="348" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#264742">288.2ms (100% bit-exact)</text>
+  <rect x="622" y="80" width="274" height="316" rx="8" fill="#f5f5f3" stroke="#e4e4e1" stroke-width="1"/>
+  <text x="638" y="102" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.2" font-weight="600" fill="#18181b">16 GiB Apple M4 Small-UMA</text>
+  <text x="638" y="118" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" fill="#71717a">Qwen3.5-0.8B · 524K (4.0× YaRN) + kvmem_actkv</text>
+  <rect x="638" y="132" width="242" height="72" rx="6" fill="#fcfcfb" stroke="#b7cbc7" stroke-width="0.9"/>
+  <text x="650" y="150" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="600" fill="#52525b">KV Pool Ratio</text>
+  <text x="868" y="150" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="700" fill="#264742">78.8× decoupled</text>
+  <rect x="650" y="160" width="218" height="14" rx="3" fill="#ecece9" stroke="#e4e4e1" stroke-width="0.6"/>
+  <rect x="650" y="160" width="6" height="14" rx="2" fill="#264742"/>
+  <text x="650" y="191" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.6" font-weight="600" fill="#264742">104 phys</text>
+  <text x="868" y="191" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.6" fill="#71717a">8,192 logical (524K)</text>
+  <rect x="638" y="216" width="118" height="76" rx="6" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.9"/>
+  <text x="649" y="236" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.4" font-weight="600" fill="#71717a">Peak UMA</text>
+  <text x="649" y="262" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.8" font-weight="700" fill="#264742">0.70 GiB</text>
+  <text x="649" y="280" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" fill="#52525b">16 GiB Mac</text>
+  <rect x="762" y="216" width="118" height="76" rx="6" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.9"/>
+  <text x="773" y="236" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.4" font-weight="600" fill="#71717a">Streamed</text>
+  <text x="773" y="262" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.8" font-weight="700" fill="#4b6268">17,689 tok</text>
+  <text x="773" y="280" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" fill="#52525b">2.66× pool cap</text>
+  <rect x="638" y="302" width="118" height="76" rx="6" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.9"/>
+  <text x="649" y="322" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.4" font-weight="600" fill="#71717a">524K NIAH</text>
+  <text x="649" y="348" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.8" font-weight="700" fill="#264742">3 / 3</text>
+  <text x="649" y="366" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" fill="#52525b">100% recall</text>
+  <rect x="762" y="302" width="118" height="76" rx="6" fill="#fcfcfb" stroke="#e4e4e1" stroke-width="0.9"/>
+  <text x="773" y="322" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.4" font-weight="600" fill="#71717a">64K/128K</text>
+  <text x="773" y="348" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.8" font-weight="700" fill="#7c6d5d">1.74–2.03×</text>
+  <text x="773" y="366" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" fill="#52525b">Decode uplift</text>
+  <text x="28" y="420" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" fill="#71717a">3-session NVMe archive/restore (prefix_cache_gb=0.5) persists Full-Attn KV + 48L GDN uma_slab + MTP with 100% bit-exact switchback.</text>
+</svg>
