@@ -105,44 +105,56 @@ U32 SharedPhysicalPageAllocator::ref_count(U32 physical_slot) const {
 class KvPagePool::Impl {
 public:
   struct Lease {
-    U32 tokens;
+    U32 active_tokens = 0;
+    U32 logical_tokens = 0;
     std::vector<U32> pages;
+    std::vector<KvPageMeta> metas;
   };
   struct Before {
-    std::vector<U32> mapping;
-    U32 tokens = 0;
+    U32 active_tokens = 0;
+    U32 logical_tokens = 0;
     U32 cow_old_slot = KvPagePool::unmapped;
+    U32 cow_logical_page = KvPagePool::unmapped;
+    U32 old_active_pages = 0;
+    U32 target_pages = 0;
   };
   KvStorageFormat format = KvStorageFormat::BFloat16;
-  U32 capacity = 0, page_size = 0, frontier = 0;
+  U32 capacity = 0, page_size = 0;
+  U32 active_kv_tokens = 0;
+  U32 logical_rope_tokens = 0;
   U32 pending_width = 0;
   std::shared_ptr<SharedPhysicalPageAllocator> alloc;
   std::vector<U32> mapping;
+  std::vector<KvPageMeta> page_meta;
   std::vector<U32> uploaded;
   std::map<std::uint64_t, Lease> leases;
   std::uint64_t next_lease = 1;
   std::unique_ptr<Before> before;
+  KvPagePool::SummaryRefreshCallback summary_hook;
   MetalBuffer table;
 
-  void upload(const std::vector<U32> &value) {
-    if (uploaded.size() != value.size()) {
-      table.write(std::as_bytes(std::span(value)));
-      uploaded = value;
+  void upload_range(std::size_t begin_idx, std::size_t end_idx) {
+    if (uploaded.size() != mapping.size()) {
+      table.write(std::as_bytes(std::span(mapping)));
+      uploaded = mapping;
       return;
     }
-    std::size_t first = value.size();
+    const std::size_t hi = std::min(end_idx, mapping.size());
+    if (begin_idx >= hi)
+      return;
+    std::size_t first = hi;
     std::size_t last = 0;
-    for (std::size_t i = 0; i < value.size(); ++i) {
-      if (value[i] != uploaded[i]) {
-        if (first == value.size())
+    for (std::size_t i = begin_idx; i < hi; ++i) {
+      if (mapping[i] != uploaded[i]) {
+        if (first == hi)
           first = i;
         last = i;
       }
     }
-    if (first == value.size())
+    if (first == hi)
       return;
     const auto span_slice =
-        std::span<const U32>(value).subspan(first, last - first + 1);
+        std::span<const U32>(mapping).subspan(first, last - first + 1);
     table.write(std::as_bytes(span_slice), U64(first) * sizeof(U32));
     std::copy(span_slice.begin(), span_slice.end(),
               uploaded.begin() + std::ptrdiff_t(first));
@@ -175,9 +187,14 @@ KvPagePool::KvPagePool(const MetalContext &context, U32 capacity_tokens,
             if (!capacity_tokens || !page_tokens)
               throw std::invalid_argument("KV page pool geometry is empty");
             const auto logical = pages_for(capacity_tokens, page_tokens);
-            const U32 phys = physical_pages ? physical_pages : logical + 1;
-            if (phys < logical || phys == UINT32_MAX)
-              throw std::invalid_argument("KV physical page pool too small");
+            if (!logical || logical >= UINT32_MAX)
+              throw std::invalid_argument("KV logical page count invalid");
+            // physical_pages == 0 keeps exact off-mode sizing (logical + 1).
+            // Explicit physical_pages < logical enables decoupled small-UMA
+            // backing for 512K/1M ActKV-Lite / KVMem streaming.
+            const U32 phys = physical_pages ? physical_pages : logical + 1U;
+            if (!phys || phys == UINT32_MAX)
+              throw std::invalid_argument("KV physical page pool size invalid");
             return std::make_shared<SharedPhysicalPageAllocator>(phys);
           }(),
           storage_format) {}
@@ -194,13 +211,15 @@ KvPagePool::KvPagePool(const MetalContext &context, U32 capacity_tokens,
   p.capacity = capacity_tokens;
   p.page_size = page_tokens;
   const auto logical = pages_for(capacity_tokens, page_tokens);
-  if (shared_alloc->physical_pages() < logical ||
+  if (!logical || logical >= UINT32_MAX ||
+      shared_alloc->physical_pages() == 0U ||
       shared_alloc->physical_pages() == UINT32_MAX)
-    throw std::invalid_argument("KV physical page pool too small");
+    throw std::invalid_argument("KV physical page pool geometry invalid");
   p.alloc = std::move(shared_alloc);
   p.mapping.assign(logical, unmapped);
+  p.page_meta.assign(logical, KvPageMeta{});
   p.table = context.make_buffer(U64(logical) * sizeof(U32));
-  p.upload(p.mapping);
+  p.upload_range(0, logical);
 }
 
 KvPagePool::~KvPagePool() {
@@ -209,14 +228,25 @@ KvPagePool::~KvPagePool() {
   auto &p = *impl_;
   std::scoped_lock lock(p.alloc->mutex_);
   if (p.before) {
-    for (std::size_t i = 0; i < p.mapping.size(); ++i) {
-      if (p.mapping[i] != p.before->mapping[i] && p.mapping[i] != unmapped)
-        Impl::release_locked(*p.alloc, p.mapping[i]);
+    if (p.before->cow_old_slot != unmapped &&
+        p.before->cow_logical_page < p.mapping.size()) {
+      const U32 repl = p.mapping[p.before->cow_logical_page];
+      if (repl != unmapped && repl < p.alloc->refs_.size() && p.alloc->refs_[repl])
+        Impl::release_locked(*p.alloc, repl);
+      p.mapping[p.before->cow_logical_page] = p.before->cow_old_slot;
     }
-    p.mapping = std::move(p.before->mapping);
+    for (U32 i = p.before->old_active_pages;
+         i < p.before->target_pages && i < p.mapping.size(); ++i) {
+      if (p.mapping[i] != unmapped && p.mapping[i] < p.alloc->refs_.size() &&
+          p.alloc->refs_[p.mapping[i]])
+        Impl::release_locked(*p.alloc, p.mapping[i]);
+      p.mapping[i] = unmapped;
+    }
     p.before.reset();
   }
-  for (U32 slot : p.mapping) {
+  const U32 active_cnt = pages_for(p.active_kv_tokens, p.page_size);
+  for (U32 i = 0; i < active_cnt && i < p.mapping.size(); ++i) {
+    const U32 slot = p.mapping[i];
     if (slot != unmapped && slot < p.alloc->refs_.size() && p.alloc->refs_[slot])
       Impl::release_locked(*p.alloc, slot);
   }
@@ -238,16 +268,36 @@ KvPagePool::shared_allocator() const noexcept {
 KvStorageFormat KvPagePool::storage_format() const noexcept {
   return impl_->format;
 }
-U32 KvPagePool::tokens() const { return impl_->frontier; }
+U32 KvPagePool::tokens() const { return impl_->logical_rope_tokens; }
+U32 KvPagePool::logical_rope_tokens() const noexcept {
+  return impl_->logical_rope_tokens;
+}
+U32 KvPagePool::active_kv_tokens() const noexcept {
+  return impl_->active_kv_tokens;
+}
+U32 KvPagePool::active_pages() const noexcept {
+  return pages_for(impl_->active_kv_tokens, impl_->page_size);
+}
+U32 KvPagePool::capacity_tokens() const noexcept { return impl_->capacity; }
+bool KvPagePool::has_evicted_history() const noexcept {
+  return impl_->logical_rope_tokens > impl_->active_kv_tokens;
+}
 U32 KvPagePool::logical_pages() const { return U32(impl_->mapping.size()); }
+U32 KvPagePool::logical_max_pages() const noexcept {
+  return U32(impl_->mapping.size());
+}
 U32 KvPagePool::physical_pages() const {
   return impl_->alloc->physical_pages();
+}
+bool KvPagePool::is_physical_decoupled() const noexcept {
+  return impl_->alloc->physical_pages() < U32(impl_->mapping.size());
 }
 U32 KvPagePool::free_pages() const { return impl_->alloc->free_pages(); }
 U32 KvPagePool::page_tokens() const { return impl_->page_size; }
 U32 KvPagePool::mapped_pages() const {
-  return U32(std::count_if(impl_->mapping.begin(), impl_->mapping.end(),
-                           [](U32 page) { return page != unmapped; }));
+  const auto &p = *impl_;
+  return p.before ? p.before->target_pages
+                  : pages_for(p.active_kv_tokens, p.page_size);
 }
 U32 KvPagePool::physical_slot(U32 logical) const {
   if (logical >= impl_->mapping.size() || impl_->mapping[logical] == unmapped)
@@ -256,47 +306,91 @@ U32 KvPagePool::physical_slot(U32 logical) const {
 }
 const MetalBuffer &KvPagePool::table_buffer() const { return impl_->table; }
 
+U32 KvPagePool::pages_needed_for_append(U32 count) const {
+  const auto &p = *impl_;
+  if (count == 0U)
+    return 0U;
+  if (count > p.capacity - p.active_kv_tokens)
+    return UINT32_MAX;
+  const U32 cur_pages = pages_for(p.active_kv_tokens, p.page_size);
+  const U32 target_pages = pages_for(p.active_kv_tokens + count, p.page_size);
+  U32 needed = (target_pages > cur_pages) ? (target_pages - cur_pages) : 0U;
+  if ((p.active_kv_tokens % p.page_size) != 0U && cur_pages > 0U) {
+    const U32 tail = p.active_kv_tokens / p.page_size;
+    const U32 slot = p.mapping[tail];
+    if (slot != unmapped && p.alloc->ref_count(slot) > 1U) {
+      ++needed;
+    }
+  }
+  return needed;
+}
+
+bool KvPagePool::can_append(U32 count) const noexcept {
+  const auto &p = *impl_;
+  if (p.before || count == 0U || count > p.capacity - p.active_kv_tokens ||
+      count > std::numeric_limits<U32>::max() - p.logical_rope_tokens) {
+    return false;
+  }
+  const U32 cur_pages = pages_for(p.active_kv_tokens, p.page_size);
+  const U32 target_pages = pages_for(p.active_kv_tokens + count, p.page_size);
+  U32 needed = (target_pages > cur_pages) ? (target_pages - cur_pages) : 0U;
+  std::scoped_lock lock(p.alloc->mutex_);
+  if ((p.active_kv_tokens % p.page_size) != 0U && cur_pages > 0U) {
+    const U32 tail = p.active_kv_tokens / p.page_size;
+    const U32 slot = p.mapping[tail];
+    if (slot == unmapped)
+      return false;
+    if (p.alloc->refs_[slot] > 1U)
+      ++needed;
+  }
+  return p.alloc->free_.size() >= needed;
+}
+
 std::vector<KvPageCopy> KvPagePool::begin_append(U32 count) {
   auto &p = *impl_;
-  if (p.before || !count || count > p.capacity - p.frontier)
+  if (p.before || !count || count > p.capacity - p.active_kv_tokens)
     throw std::invalid_argument("KV append outside available frontier");
-  auto next_mapping = p.mapping;
+  if (count > std::numeric_limits<U32>::max() - p.logical_rope_tokens)
+    throw std::overflow_error("KV logical RoPE token position overflow");
+
+  const U32 old_pages = pages_for(p.active_kv_tokens, p.page_size);
+  const U32 target_pages = pages_for(p.active_kv_tokens + count, p.page_size);
   std::vector<KvPageCopy> copies;
   U32 cow_old = unmapped;
+  U32 cow_logical = unmapped;
   {
     std::scoped_lock lock(p.alloc->mutex_);
-    const U32 target_pages = pages_for(p.frontier + count, p.page_size);
     bool need_cow = false;
-    if (p.frontier % p.page_size) {
-      const U32 tail = p.frontier / p.page_size;
-      const U32 old = next_mapping[tail];
+    if (p.active_kv_tokens % p.page_size) {
+      const U32 tail = p.active_kv_tokens / p.page_size;
+      const U32 old = p.mapping[tail];
       if (old == unmapped)
         throw std::logic_error("KV committed tail has no page");
       need_cow = (p.alloc->refs_[old] > 1);
     }
-    U32 needed = need_cow ? 1U : 0U;
-    for (U32 logical = 0; logical < target_pages; ++logical) {
-      if (next_mapping[logical] == unmapped)
-        ++needed;
-    }
+    const U32 new_pages_needed =
+        (target_pages > old_pages) ? (target_pages - old_pages) : 0U;
+    const U32 needed = new_pages_needed + (need_cow ? 1U : 0U);
     if (p.alloc->free_.size() < needed)
       throw std::overflow_error("KV physical page pool exhausted");
     if (need_cow) {
-      const U32 tail = p.frontier / p.page_size;
-      cow_old = next_mapping[tail];
+      const U32 tail = p.active_kv_tokens / p.page_size;
+      cow_logical = tail;
+      cow_old = p.mapping[tail];
       const U32 replacement = Impl::alloc_locked(*p.alloc);
-      next_mapping[tail] = replacement;
+      p.mapping[tail] = replacement;
       copies.push_back({cow_old, replacement});
     }
-    for (U32 logical = 0; logical < target_pages; ++logical) {
-      if (next_mapping[logical] == unmapped)
-        next_mapping[logical] = Impl::alloc_locked(*p.alloc);
+    for (U32 logical = old_pages; logical < target_pages; ++logical) {
+      p.mapping[logical] = Impl::alloc_locked(*p.alloc);
     }
   }
-  p.upload(next_mapping);
-  p.before = std::make_unique<Impl::Before>(
-      Impl::Before{p.mapping, p.frontier, cow_old});
-  p.mapping = std::move(next_mapping);
+  const U32 dirty_begin =
+      (cow_logical != unmapped) ? cow_logical : old_pages;
+  p.upload_range(dirty_begin, target_pages);
+  p.before = std::make_unique<Impl::Before>(Impl::Before{
+      p.active_kv_tokens, p.logical_rope_tokens, cow_old, cow_logical,
+      old_pages, target_pages});
   p.pending_width = count;
   return copies;
 }
@@ -309,24 +403,52 @@ void KvPagePool::commit(U32 count) {
     abort();
     return;
   }
-  auto next_mapping = p.mapping;
-  const U32 frontier = p.before->tokens + count;
+  const U32 old_active = p.before->active_tokens;
+  const U32 old_logical = p.before->logical_tokens;
+  const U32 old_pages = p.before->old_active_pages;
+  const U32 target_pages = p.before->target_pages;
+  const U32 new_active = old_active + count;
+  const U32 new_logical = old_logical + count;
+  const U32 new_pages = pages_for(new_active, p.page_size);
   {
     std::scoped_lock lock(p.alloc->mutex_);
     if (p.before->cow_old_slot != unmapped) {
       Impl::release_locked(*p.alloc, p.before->cow_old_slot);
     }
-    for (U32 logical = pages_for(frontier, p.page_size);
-         logical < next_mapping.size(); ++logical) {
-      if (next_mapping[logical] != unmapped) {
-        Impl::release_locked(*p.alloc, next_mapping[logical]);
-        next_mapping[logical] = unmapped;
+    for (U32 logical = new_pages; logical < target_pages; ++logical) {
+      if (p.mapping[logical] != unmapped) {
+        Impl::release_locked(*p.alloc, p.mapping[logical]);
+        p.mapping[logical] = unmapped;
       }
     }
   }
-  p.upload(next_mapping);
-  p.mapping = std::move(next_mapping);
-  p.frontier = frontier;
+  // Update metadata for modified partial tail page and newly committed pages.
+  if (old_active % p.page_size != 0U && old_pages > 0U) {
+    const U32 tail = old_pages - 1U;
+    const U32 tail_start = tail * p.page_size;
+    p.page_meta[tail].token_count =
+        std::min<U32>(p.page_size, new_active - tail_start);
+    p.page_meta[tail].summary_dirty = true;
+    p.page_meta[tail].flags &= ~kv_page_flag::kSummaryValid;
+  }
+  for (U32 logical = old_pages; logical < new_pages; ++logical) {
+    const U32 page_active_start = logical * p.page_size;
+    const U32 delta = page_active_start - old_active;
+    KvPageMeta meta;
+    meta.original_rope_pos = old_logical + delta;
+    meta.token_count =
+        std::min<U32>(p.page_size, new_active - page_active_start);
+    meta.summary_dirty = true;
+    p.page_meta[logical] = meta;
+  }
+  for (U32 logical = new_pages; logical < target_pages; ++logical) {
+    p.page_meta[logical] = KvPageMeta{};
+  }
+  if (new_pages < target_pages) {
+    p.upload_range(new_pages, target_pages);
+  }
+  p.active_kv_tokens = new_active;
+  p.logical_rope_tokens = new_logical;
   p.pending_width = 0;
   p.before.reset();
 }
@@ -335,38 +457,66 @@ void KvPagePool::abort() {
   auto &p = *impl_;
   if (!p.before)
     throw std::logic_error("KV abort without reserved append");
+  const U32 old_pages = p.before->old_active_pages;
+  const U32 target_pages = p.before->target_pages;
+  const U32 cow_logical = p.before->cow_logical_page;
   {
     std::scoped_lock lock(p.alloc->mutex_);
-    for (std::size_t i = 0; i < p.mapping.size(); ++i) {
-      if (p.mapping[i] != p.before->mapping[i] && p.mapping[i] != unmapped)
-        Impl::release_locked(*p.alloc, p.mapping[i]);
+    if (p.before->cow_old_slot != unmapped && cow_logical < p.mapping.size()) {
+      Impl::release_locked(*p.alloc, p.mapping[cow_logical]);
+      p.mapping[cow_logical] = p.before->cow_old_slot;
+    }
+    for (U32 logical = old_pages; logical < target_pages; ++logical) {
+      if (p.mapping[logical] != unmapped) {
+        Impl::release_locked(*p.alloc, p.mapping[logical]);
+        p.mapping[logical] = unmapped;
+      }
     }
   }
-  p.upload(p.before->mapping);
-  p.mapping = std::move(p.before->mapping);
-  p.frontier = p.before->tokens;
+  const U32 dirty_begin =
+      (cow_logical != unmapped) ? cow_logical : old_pages;
+  p.upload_range(dirty_begin, target_pages);
+  p.active_kv_tokens = p.before->active_tokens;
+  p.logical_rope_tokens = p.before->logical_tokens;
   p.pending_width = 0;
   p.before.reset();
 }
 
 void KvPagePool::truncate(U32 count) {
   auto &p = *impl_;
-  if (p.before || count > p.frontier)
+  if (p.before || count > p.logical_rope_tokens)
     throw std::invalid_argument("KV truncate outside committed frontier");
-  auto next_mapping = p.mapping;
+  U32 new_active = 0U;
+  if (count > 0U) {
+    const U32 delta = p.logical_rope_tokens - count;
+    if (delta > p.active_kv_tokens) {
+      throw std::invalid_argument("KV truncate reaches into evicted history");
+    }
+    new_active = p.active_kv_tokens - delta;
+  }
+  const U32 old_pages = pages_for(p.active_kv_tokens, p.page_size);
+  const U32 keep_pages = pages_for(new_active, p.page_size);
   {
     std::scoped_lock lock(p.alloc->mutex_);
-    for (U32 logical = pages_for(count, p.page_size);
-         logical < next_mapping.size(); ++logical) {
-      if (next_mapping[logical] != unmapped) {
-        Impl::release_locked(*p.alloc, next_mapping[logical]);
-        next_mapping[logical] = unmapped;
+    for (U32 logical = keep_pages; logical < old_pages; ++logical) {
+      if (p.mapping[logical] != unmapped) {
+        Impl::release_locked(*p.alloc, p.mapping[logical]);
+        p.mapping[logical] = unmapped;
       }
     }
   }
-  p.upload(next_mapping);
-  p.mapping = std::move(next_mapping);
-  p.frontier = count;
+  for (U32 logical = keep_pages; logical < old_pages; ++logical) {
+    p.page_meta[logical] = KvPageMeta{};
+  }
+  if (new_active > 0U && (new_active % p.page_size) != 0U && keep_pages > 0U) {
+    const U32 tail = keep_pages - 1U;
+    p.page_meta[tail].token_count = new_active % p.page_size;
+    p.page_meta[tail].summary_dirty = true;
+    p.page_meta[tail].flags &= ~kv_page_flag::kSummaryValid;
+  }
+  p.upload_range(keep_pages, old_pages);
+  p.active_kv_tokens = new_active;
+  p.logical_rope_tokens = count;
 }
 
 void KvPagePool::reset() {
@@ -375,13 +525,368 @@ void KvPagePool::reset() {
   truncate(0);
 }
 
+KvCompactionResult KvPagePool::compact_active_pages(
+    std::span<const U32> keep_logical_pages, U32 protect_sink_pages,
+    U32 protect_reserve_tokens) {
+  auto &p = *impl_;
+  if (p.before)
+    throw std::logic_error("KV cannot compact during pending append");
+
+  const U32 n_active = pages_for(p.active_kv_tokens, p.page_size);
+  KvCompactionResult result;
+  result.old_active_pages = n_active;
+  result.old_active_kv_tokens = p.active_kv_tokens;
+  result.logical_rope_tokens = p.logical_rope_tokens;
+  result.old_to_new_logical.assign(n_active, unmapped);
+
+  if (n_active == 0U) {
+    result.new_active_pages = 0U;
+    result.new_active_kv_tokens = 0U;
+    return result;
+  }
+
+  std::vector<bool> keep(n_active, false);
+  for (U32 idx : keep_logical_pages) {
+    if (idx >= n_active)
+      throw std::out_of_range("KV compaction keep index outside active pages");
+    keep[idx] = true;
+  }
+
+  // Always protect initial Sink pages.
+  const U32 sink_end = std::min<U32>(protect_sink_pages, n_active);
+  for (U32 i = 0; i < sink_end; ++i) {
+    keep[i] = true;
+    p.page_meta[i].flags |= kv_page_flag::kSink;
+  }
+
+  // Always protect explicitly Sink-flagged or pinned shared-prefix pages.
+  for (U32 i = 0; i < n_active; ++i) {
+    if (p.page_meta[i].pinned ||
+        (p.page_meta[i].flags & (kv_page_flag::kSink | kv_page_flag::kPinnedPrefix)) != 0U) {
+      keep[i] = true;
+    }
+  }
+
+  // Always protect Reserve R tail window.
+  if (protect_reserve_tokens > 0U) {
+    const U32 reserve_start_tok =
+        (p.active_kv_tokens > protect_reserve_tokens)
+            ? (p.active_kv_tokens - protect_reserve_tokens)
+            : 0U;
+    const U32 first_reserve_page = reserve_start_tok / p.page_size;
+    for (U32 i = first_reserve_page; i < n_active; ++i) {
+      keep[i] = true;
+    }
+  }
+
+  // Always protect a partial tail page so tail-page causal masking and
+  // subsequent begin_append() write offsets remain invariant.
+  if ((p.active_kv_tokens % p.page_size) != 0U) {
+    keep[n_active - 1U] = true;
+  }
+
+  std::vector<U32> kept_slots;
+  std::vector<KvPageMeta> kept_meta;
+  kept_slots.reserve(n_active);
+  kept_meta.reserve(n_active);
+  U32 evicted_tokens = 0U;
+
+  for (U32 old_idx = 0; old_idx < n_active; ++old_idx) {
+    const U32 slot = p.mapping[old_idx];
+    if (slot == unmapped)
+      throw std::logic_error("KV active logical page is unmapped");
+    if (keep[old_idx]) {
+      const U32 write_idx = static_cast<U32>(kept_slots.size());
+      kept_slots.push_back(slot);
+      kept_meta.push_back(p.page_meta[old_idx]);
+      result.old_to_new_logical[old_idx] = write_idx;
+    } else {
+      const KvPageMeta &meta = p.page_meta[old_idx];
+      const U32 page_tok = meta.token_count ? meta.token_count : p.page_size;
+      evicted_tokens += page_tok;
+      result.evicted_pages.push_back(KvEvictedPageInfo{
+          .old_logical_page = old_idx,
+          .physical_slot = slot,
+          .original_rope_pos = meta.original_rope_pos,
+          .token_count = page_tok,
+          .lrfu_score = meta.lrfu_score,
+          .action_span = meta.action_span,
+          .released_to_pool = false,
+      });
+    }
+  }
+
+  if (result.evicted_pages.empty()) {
+    result.new_active_pages = n_active;
+    result.new_active_kv_tokens = p.active_kv_tokens;
+    result.evicted_page_count = 0U;
+    return result;
+  }
+
+  // Atomically release evicted physical slots under allocator lock (COW-safe).
+  {
+    std::scoped_lock lock(p.alloc->mutex_);
+    for (auto &ev : result.evicted_pages) {
+      Impl::release_locked(*p.alloc, ev.physical_slot);
+      ev.released_to_pool = (p.alloc->refs_[ev.physical_slot] == 0U);
+    }
+  }
+
+  if (evicted_tokens > p.active_kv_tokens)
+    throw std::logic_error("KV compaction evicted more tokens than active");
+  const U32 new_active_tokens = p.active_kv_tokens - evicted_tokens;
+  const U32 write_idx = static_cast<U32>(kept_slots.size());
+
+  // O(active) in-place CPU compaction + incremental GPU page-table upload ONLY;
+  // ZERO GPU in-page KV data movement and zero 1M-sized vector reallocations.
+  for (U32 i = 0; i < write_idx; ++i) {
+    p.mapping[i] = kept_slots[i];
+    p.page_meta[i] = kept_meta[i];
+  }
+  for (U32 i = write_idx; i < n_active; ++i) {
+    p.mapping[i] = unmapped;
+    p.page_meta[i] = KvPageMeta{};
+  }
+  p.upload_range(0, n_active);
+  p.active_kv_tokens = new_active_tokens;
+  // p.logical_rope_tokens stays strictly unchanged (monotonic).
+
+  result.new_active_pages = write_idx;
+  result.new_active_kv_tokens = new_active_tokens;
+  result.evicted_page_count = static_cast<U32>(result.evicted_pages.size());
+  return result;
+}
+
+std::optional<U32> KvPagePool::try_allocate_physical_page() {
+  auto &p = *impl_;
+  if (p.before)
+    throw std::logic_error(
+        "KV cannot allocate physical page during pending append");
+  std::scoped_lock lock(p.alloc->mutex_);
+  if (p.alloc->free_.empty())
+    return std::nullopt;
+  return Impl::alloc_locked(*p.alloc);
+}
+
+U32 KvPagePool::splice_recalled_pages(std::span<const KvRecalledPage> pages,
+                                      U32 protect_sink_pages) {
+  auto &p = *impl_;
+  if (p.before)
+    throw std::logic_error("KV cannot splice recalled pages during append");
+  if (pages.empty())
+    return 0U;
+
+  const U32 n_active = pages_for(p.active_kv_tokens, p.page_size);
+  const U64 added_pages = pages.size();
+  const U64 added_tokens = added_pages * U64(p.page_size);
+  if (U64(n_active) + added_pages > p.mapping.size() ||
+      U64(p.active_kv_tokens) + added_tokens > p.capacity) {
+    throw std::overflow_error("KV recalled pages exceed logical table capacity");
+  }
+
+  {
+    std::scoped_lock lock(p.alloc->mutex_);
+    for (const auto &rp : pages) {
+      if (rp.physical_slot == unmapped ||
+          rp.physical_slot >= p.alloc->physical_ ||
+          p.alloc->refs_[rp.physical_slot] == 0U) {
+        throw std::invalid_argument(
+            "KV recalled page references unallocated physical slot");
+      }
+      if (!rp.transfer_ownership &&
+          p.alloc->refs_[rp.physical_slot] == UINT32_MAX) {
+        throw std::overflow_error("KV page reference count overflow");
+      }
+    }
+    for (const auto &rp : pages) {
+      if (!rp.transfer_ownership) {
+        ++p.alloc->refs_[rp.physical_slot];
+      }
+    }
+  }
+
+  const bool has_partial_tail = (p.active_kv_tokens % p.page_size) != 0U;
+  const U32 full_count = has_partial_tail ? (n_active - 1U) : n_active;
+  const U32 sink_end = std::min<U32>(protect_sink_pages, full_count);
+
+  struct SlotWithMeta {
+    U32 slot = unmapped;
+    KvPageMeta meta{};
+  };
+
+  std::vector<SlotWithMeta> middle;
+  middle.reserve((full_count - sink_end) + pages.size());
+  for (U32 i = sink_end; i < full_count; ++i) {
+    middle.push_back(SlotWithMeta{p.mapping[i], p.page_meta[i]});
+  }
+  for (const auto &rp : pages) {
+    KvPageMeta meta = rp.meta;
+    meta.token_count = p.page_size;
+    meta.flags |= kv_page_flag::kRecalledFromNvme;
+    middle.push_back(SlotWithMeta{rp.physical_slot, meta});
+  }
+  std::stable_sort(middle.begin(), middle.end(),
+                   [](const SlotWithMeta &a, const SlotWithMeta &b) {
+                     return a.meta.original_rope_pos < b.meta.original_rope_pos;
+                   });
+
+  const U32 tail_slot = has_partial_tail ? p.mapping[n_active - 1U] : unmapped;
+  const KvPageMeta tail_meta =
+      has_partial_tail ? p.page_meta[n_active - 1U] : KvPageMeta{};
+
+  U32 write_idx = sink_end;
+  for (const auto &item : middle) {
+    p.mapping[write_idx] = item.slot;
+    p.page_meta[write_idx] = item.meta;
+    ++write_idx;
+  }
+  if (has_partial_tail) {
+    p.mapping[write_idx] = tail_slot;
+    p.page_meta[write_idx] = tail_meta;
+    ++write_idx;
+  }
+
+  p.upload_range(sink_end, write_idx);
+  p.active_kv_tokens += static_cast<U32>(added_tokens);
+  if (p.logical_rope_tokens < p.active_kv_tokens) {
+    p.logical_rope_tokens = p.active_kv_tokens;
+  }
+  return static_cast<U32>(added_pages);
+}
+
+const KvPageMeta &KvPagePool::page_meta(U32 logical_page) const {
+  const auto &p = *impl_;
+  if (logical_page >= p.page_meta.size() || p.mapping[logical_page] == unmapped)
+    throw std::out_of_range("KV logical page metadata is unmapped");
+  return p.page_meta[logical_page];
+}
+
+std::span<const KvPageMeta> KvPagePool::active_page_meta() const noexcept {
+  const auto &p = *impl_;
+  const U32 count = pages_for(p.active_kv_tokens, p.page_size);
+  return std::span<const KvPageMeta>(p.page_meta.data(), count);
+}
+
+void KvPagePool::set_page_pinned(U32 logical_page, bool pinned) {
+  auto &p = *impl_;
+  if (logical_page >= p.page_meta.size() || p.mapping[logical_page] == unmapped)
+    throw std::out_of_range("KV logical page is unmapped");
+  p.page_meta[logical_page].pinned = pinned;
+  if (pinned) {
+    p.page_meta[logical_page].flags |= kv_page_flag::kPinnedPrefix;
+  } else {
+    p.page_meta[logical_page].flags &= ~kv_page_flag::kPinnedPrefix;
+  }
+}
+
+void KvPagePool::set_page_action_span(U32 logical_page, bool action_span) {
+  auto &p = *impl_;
+  if (logical_page >= p.page_meta.size() || p.mapping[logical_page] == unmapped)
+    throw std::out_of_range("KV logical page is unmapped");
+  p.page_meta[logical_page].action_span = action_span;
+  if (action_span) {
+    p.page_meta[logical_page].flags |= kv_page_flag::kActionSpan;
+  } else {
+    p.page_meta[logical_page].flags &= ~kv_page_flag::kActionSpan;
+  }
+}
+
+void KvPagePool::set_page_lrfu_score(U32 logical_page, float score, U64 step) {
+  auto &p = *impl_;
+  if (logical_page >= p.page_meta.size() || p.mapping[logical_page] == unmapped)
+    throw std::out_of_range("KV logical page is unmapped");
+  p.page_meta[logical_page].lrfu_score = score;
+  if (step > 0ULL) {
+    p.page_meta[logical_page].last_access_step = step;
+  }
+}
+
+void KvPagePool::set_page_nvme_handle(U32 logical_page, NvmePageHandle handle) {
+  auto &p = *impl_;
+  if (logical_page >= p.page_meta.size() || p.mapping[logical_page] == unmapped)
+    throw std::out_of_range("KV logical page is unmapped");
+  p.page_meta[logical_page].nvme_handle = handle;
+  if (handle.valid()) {
+    p.page_meta[logical_page].flags |= kv_page_flag::kArchivedNvme;
+  } else {
+    p.page_meta[logical_page].flags &= ~kv_page_flag::kArchivedNvme;
+  }
+}
+
+void KvPagePool::pin_prefix_pages(U32 page_count) {
+  auto &p = *impl_;
+  const U32 limit =
+      std::min<U32>(page_count, pages_for(p.active_kv_tokens, p.page_size));
+  for (U32 i = 0; i < limit; ++i) {
+    p.page_meta[i].pinned = true;
+    p.page_meta[i].flags |= kv_page_flag::kPinnedPrefix;
+  }
+}
+
+void KvPagePool::mark_summary_dirty(U32 logical_page) {
+  auto &p = *impl_;
+  if (logical_page >= p.page_meta.size() || p.mapping[logical_page] == unmapped)
+    throw std::out_of_range("KV logical page is unmapped");
+  p.page_meta[logical_page].summary_dirty = true;
+  p.page_meta[logical_page].flags &= ~kv_page_flag::kSummaryValid;
+}
+
+void KvPagePool::mark_summary_clean(U32 logical_page) {
+  auto &p = *impl_;
+  if (logical_page >= p.page_meta.size() || p.mapping[logical_page] == unmapped)
+    throw std::out_of_range("KV logical page is unmapped");
+  p.page_meta[logical_page].summary_dirty = false;
+  p.page_meta[logical_page].flags |= kv_page_flag::kSummaryValid;
+}
+
+std::vector<U32>
+KvPagePool::pages_needing_summary_refresh(bool full_pages_only) const {
+  const auto &p = *impl_;
+  const U32 count = pages_for(p.active_kv_tokens, p.page_size);
+  std::vector<U32> dirty;
+  for (U32 i = 0; i < count; ++i) {
+    if (!p.page_meta[i].summary_dirty)
+      continue;
+    if (full_pages_only && p.page_meta[i].token_count < p.page_size)
+      continue;
+    dirty.push_back(i);
+  }
+  return dirty;
+}
+
+void KvPagePool::set_summary_refresh_hook(SummaryRefreshCallback hook) {
+  impl_->summary_hook = std::move(hook);
+}
+
+U32 KvPagePool::flush_dirty_summaries(bool full_pages_only) {
+  auto &p = *impl_;
+  if (!p.summary_hook)
+    return 0U;
+  const std::vector<U32> dirty_logical =
+      pages_needing_summary_refresh(full_pages_only);
+  if (dirty_logical.empty())
+    return 0U;
+  std::vector<U32> dirty_physical;
+  dirty_physical.reserve(dirty_logical.size());
+  for (U32 lp : dirty_logical) {
+    dirty_physical.push_back(p.mapping[lp]);
+  }
+  p.summary_hook(dirty_logical, dirty_physical);
+  for (U32 lp : dirty_logical) {
+    p.page_meta[lp].summary_dirty = false;
+    p.page_meta[lp].flags |= kv_page_flag::kSummaryValid;
+  }
+  return static_cast<U32>(dirty_logical.size());
+}
+
 std::uint64_t KvPagePool::retain_prefix() {
   auto &p = *impl_;
   if (p.before)
     throw std::logic_error("KV cannot retain an uncommitted prefix");
-  std::vector<U32> pages(p.mapping.begin(),
-                         p.mapping.begin() +
-                             pages_for(p.frontier, p.page_size));
+  const U32 active_cnt = pages_for(p.active_kv_tokens, p.page_size);
+  std::vector<U32> pages(p.mapping.begin(), p.mapping.begin() + active_cnt);
+  std::vector<KvPageMeta> metas(p.page_meta.begin(),
+                                p.page_meta.begin() + active_cnt);
   for (auto slot : pages)
     if (slot == unmapped)
       throw std::logic_error("KV snapshot has an unmapped committed page");
@@ -393,8 +898,9 @@ std::uint64_t KvPagePool::retain_prefix() {
     for (auto slot : pages)
       ++p.alloc->refs_[slot];
   }
-  auto [entry, inserted] =
-      p.leases.emplace(id, Impl::Lease{p.frontier, std::move(pages)});
+  auto [entry, inserted] = p.leases.emplace(
+      id, Impl::Lease{p.active_kv_tokens, p.logical_rope_tokens,
+                      std::move(pages), std::move(metas)});
   if (!inserted)
     throw std::logic_error("KV page lease ID duplicated");
   (void)entry;
@@ -409,7 +915,8 @@ void KvPagePool::restore_prefix(std::uint64_t lease) {
   const auto found = p.leases.find(lease);
   if (found == p.leases.end())
     throw std::out_of_range("KV page lease not found");
-  auto next_mapping = std::vector<U32>(p.mapping.size(), unmapped);
+  const U32 old_pages = pages_for(p.active_kv_tokens, p.page_size);
+  const U32 new_pages = static_cast<U32>(found->second.pages.size());
   {
     std::scoped_lock lock(p.alloc->mutex_);
     for (auto slot : found->second.pages) {
@@ -417,16 +924,22 @@ void KvPagePool::restore_prefix(std::uint64_t lease) {
         throw std::logic_error("KV retained page lost its lease");
       ++p.alloc->refs_[slot];
     }
-    for (auto slot : p.mapping) {
-      if (slot != unmapped)
-        Impl::release_locked(*p.alloc, slot);
+    for (U32 i = 0; i < old_pages; ++i) {
+      if (p.mapping[i] != unmapped)
+        Impl::release_locked(*p.alloc, p.mapping[i]);
     }
   }
   std::copy(found->second.pages.begin(), found->second.pages.end(),
-            next_mapping.begin());
-  p.upload(next_mapping);
-  p.mapping = std::move(next_mapping);
-  p.frontier = found->second.tokens;
+            p.mapping.begin());
+  std::copy(found->second.metas.begin(), found->second.metas.end(),
+            p.page_meta.begin());
+  for (U32 i = new_pages; i < old_pages; ++i) {
+    p.mapping[i] = unmapped;
+    p.page_meta[i] = KvPageMeta{};
+  }
+  p.upload_range(0, std::max(old_pages, new_pages));
+  p.active_kv_tokens = found->second.active_tokens;
+  p.logical_rope_tokens = found->second.logical_tokens;
 }
 
 void KvPagePool::release_prefix(std::uint64_t lease) {
@@ -486,25 +999,34 @@ std::optional<KvPageCopy> KvPagePool::cow_page_if_shared(U32 logical_page) {
     Impl::release_locked(*p.alloc, old_slot);
   }
   p.mapping[logical_page] = replacement;
-  p.upload(p.mapping);
+  p.page_meta[logical_page].summary_dirty = true;
+  p.page_meta[logical_page].flags &= ~kv_page_flag::kSummaryValid;
+  p.upload_range(logical_page, logical_page + 1U);
   return KvPageCopy{old_slot, replacement};
 }
 
 std::vector<U32> KvPagePool::mapped_slots() const {
   const auto &p = *impl_;
-  const U32 count = pages_for(p.frontier, p.page_size);
+  const U32 count = pages_for(p.active_kv_tokens, p.page_size);
   return std::vector<U32>(p.mapping.begin(), p.mapping.begin() + count);
 }
 
 void KvPagePool::install_shared_prefix(U32 token_count,
-                                       std::span<const U32> physical_slots) {
+                                       std::span<const U32> physical_slots,
+                                       std::optional<U32> logical_rope_tokens,
+                                       bool mark_pinned) {
   auto &p = *impl_;
   if (p.before)
     throw std::logic_error("KV cannot install shared prefix during append");
   if (token_count > p.capacity ||
       physical_slots.size() != pages_for(token_count, p.page_size))
     throw std::invalid_argument("KV shared prefix page count mismatch");
-  auto next_mapping = std::vector<U32>(p.mapping.size(), unmapped);
+  const U32 logical_tok = logical_rope_tokens.value_or(token_count);
+  if (logical_tok < token_count)
+    throw std::invalid_argument(
+        "KV shared prefix logical_rope_tokens cannot be less than active tokens");
+  const U32 old_pages = pages_for(p.active_kv_tokens, p.page_size);
+  const U32 new_pages = static_cast<U32>(physical_slots.size());
   {
     std::scoped_lock lock(p.alloc->mutex_);
     for (U32 slot : physical_slots) {
@@ -516,15 +1038,29 @@ void KvPagePool::install_shared_prefix(U32 token_count,
         throw std::overflow_error("KV page reference count overflow");
       ++p.alloc->refs_[slot];
     }
-    for (U32 slot : p.mapping) {
-      if (slot != unmapped)
-        Impl::release_locked(*p.alloc, slot);
+    for (U32 i = 0; i < old_pages; ++i) {
+      if (p.mapping[i] != unmapped)
+        Impl::release_locked(*p.alloc, p.mapping[i]);
     }
   }
-  std::copy(physical_slots.begin(), physical_slots.end(), next_mapping.begin());
-  p.upload(next_mapping);
-  p.mapping = std::move(next_mapping);
-  p.frontier = token_count;
+  std::copy(physical_slots.begin(), physical_slots.end(), p.mapping.begin());
+  for (U32 i = 0; i < new_pages; ++i) {
+    const U32 start = i * p.page_size;
+    KvPageMeta meta;
+    meta.original_rope_pos = start;
+    meta.token_count = std::min<U32>(p.page_size, token_count - start);
+    meta.pinned = mark_pinned;
+    meta.flags = mark_pinned ? kv_page_flag::kPinnedPrefix : kv_page_flag::kNone;
+    meta.summary_dirty = true;
+    p.page_meta[i] = meta;
+  }
+  for (U32 i = new_pages; i < old_pages; ++i) {
+    p.mapping[i] = unmapped;
+    p.page_meta[i] = KvPageMeta{};
+  }
+  p.upload_range(0, std::max(old_pages, new_pages));
+  p.active_kv_tokens = token_count;
+  p.logical_rope_tokens = logical_tok;
 }
 
 class KvPageCopier::Impl {

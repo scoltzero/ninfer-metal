@@ -10,6 +10,7 @@
 //   3. Register-resident Frag16x16 (WM=4, WN=2) Flash-Prefill for HD=256 using
 //      exact Law #1 half4(ushort4) nibble unpack + full-rate bfloat*bfloat NAX P@V.
 #include "common_math.h"
+#include "rope_yarn_common.h"
 #include <metal_simdgroup>
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -1248,7 +1249,7 @@ inline void load_q_and_foscar_sums(
   out_max_ctx = max_ctx;
 }
 
-template <bool PackQHalf>
+template <bool PackQHalf, bool UseYarn = false>
 AFFINE4_ALWAYS_INLINE
 inline void qk_norm_rope_kv_append_affine4_impl(
     device bfloat *query,
@@ -1259,9 +1260,11 @@ inline void qk_norm_rope_kv_append_affine4_impl(
     device uchar *cache_key,
     device uchar *cache_value,
     device const uint *page_table,
-    device const uint *positions,
+    device const uint *rope_positions,
+    device const uint *active_kv_positions,
     device half *q_half,
     device float *q_sum,
+    device const uchar *rope_yarn_table,
     constant AttentionPostprocessParams &params,
     threadgroup bfloat *tg_vec,
     uint lane,
@@ -1283,6 +1286,8 @@ inline void qk_norm_rope_kv_append_affine4_impl(
                      ulong(head) * params.key_head_stride;
   device const bfloat *norm = is_query ? query_norm : key_norm;
   const bool has_qk_norm = (params.epsilon >= 0.0f);
+  const float q_scale =
+      (UseYarn && is_query) ? rope_yarn_query_scale(rope_yarn_table) : 1.0f;
 
   float inverse_rms = 1.0f;
   if (has_qk_norm) {
@@ -1295,10 +1300,17 @@ inline void qk_norm_rope_kv_append_affine4_impl(
     inverse_rms = precise::rsqrt(
         precise::divide(simd_sum(square_sum), float(params.head_dim)) +
         params.epsilon);
+    if constexpr (UseYarn) {
+      if (q_scale != 1.0f) {
+        inverse_rms *= q_scale;
+      }
+    }
+  } else if constexpr (UseYarn) {
+    inverse_rms = q_scale;
   }
   const uint half_rotary = params.rotary_dim / 2u;
-  const uint logical_pos = positions[token];
-  const float position = float(logical_pos);
+  const uint rope_pos = rope_positions[token];
+  const float position = float(rope_pos);
 
   for (uint pair = lane; pair < half_rotary; pair += 32u) {
     const uint first_index = pair;
@@ -1309,12 +1321,20 @@ inline void qk_norm_rope_kv_append_affine4_impl(
         has_qk_norm ? (float(norm[second_index]) + params.weight_offset) : 1.0f;
     const float first = float(row[first_index]) * inverse_rms * first_scale;
     const float second = float(row[second_index]) * inverse_rms * second_scale;
-    const float exponent =
-        precise::divide(float(2u * pair), float(params.rotary_dim));
-    const float angle =
-        precise::divide(position, precise::pow(params.theta, exponent));
-    const float cosine = precise::cos(angle);
-    const float sine = precise::sin(angle);
+    float cosine = 1.0f;
+    float sine = 0.0f;
+    if constexpr (UseYarn) {
+      rope_yarn_pair_sincos(rope_yarn_table, rope_pos, pair, params.rotary_dim,
+                            params.theta, /*use_precise_legacy=*/true, cosine,
+                            sine);
+    } else {
+      const float exponent =
+          precise::divide(float(2u * pair), float(params.rotary_dim));
+      const float angle =
+          precise::divide(position, precise::pow(params.theta, exponent));
+      cosine = precise::cos(angle);
+      sine = precise::sin(angle);
+    }
     const bfloat o0 = bfloat(fma(-second, sine, first * cosine));
     const bfloat o1 = bfloat(fma(first, sine, second * cosine));
     row[first_index] = o0;
@@ -1332,7 +1352,9 @@ inline void qk_norm_rope_kv_append_affine4_impl(
     const bfloat normed =
         has_qk_norm ? bfloat(float(row[column]) * inverse_rms *
                              (float(norm[column]) + params.weight_offset))
-                    : row[column];
+                    : ((UseYarn && q_scale != 1.0f)
+                           ? bfloat(float(row[column]) * q_scale)
+                           : row[column]);
     row[column] = normed;
     if constexpr (PackQHalf) {
       tg_vec[column] = normed;
@@ -1377,8 +1399,9 @@ inline void qk_norm_rope_kv_append_affine4_impl(
   } else {
     simdgroup_barrier(mem_flags::mem_threadgroup);
     constexpr uint kPageTokens = 64u;
-    const uint logical_page = logical_pos >> 6u;
-    const uint within = logical_pos & 63u;
+    const uint kv_pos = active_kv_positions[token];
+    const uint logical_page = kv_pos >> 6u;
+    const uint within = kv_pos & 63u;
     const uint phys_page = page_table[logical_page];
     const ulong page_bytes =
         page_byte_stride(kPageTokens, params.key_value_heads, params.head_dim);
@@ -1406,7 +1429,7 @@ inline void qk_norm_rope_kv_append_affine4_impl(
   }
 }
 
-template <bool PackQHalf>
+template <bool PackQHalf, bool UseYarn = false>
 AFFINE4_ALWAYS_INLINE
 inline void qk_norm_rope_kv_append_batched_affine4_impl(
     device bfloat *query,
@@ -1416,13 +1439,15 @@ inline void qk_norm_rope_kv_append_batched_affine4_impl(
     device const bfloat *key_norm,
     device uchar *cache_key,
     device uchar *cache_value,
-    device const uint *positions,
+    device const uint *rope_positions,
+    device const uint *active_kv_positions,
     device const uint *pt0, device const uint *pt1,
     device const uint *pt2, device const uint *pt3,
     device const uint *pt4, device const uint *pt5,
     device const uint *pt6, device const uint *pt7,
     device half *q_half,
     device float *q_sum,
+    device const uchar *rope_yarn_table,
     constant BatchedAttentionPostprocessParams &params,
     threadgroup bfloat *tg_vec,
     uint lane,
@@ -1445,6 +1470,21 @@ inline void qk_norm_rope_kv_append_batched_affine4_impl(
   device const bfloat *norm = is_query ? query_norm : key_norm;
   const bool has_qk_norm = (params.epsilon >= 0.0f);
 
+  uint slot = 0u;
+  if (UseYarn || PackQHalf || !is_query) {
+    for (uint s = 0u; s < params.batch_size; ++s) {
+      if (token >= params.row_offsets[s] &&
+          token < params.row_offsets[s] + params.widths[s]) {
+        slot = s;
+        break;
+      }
+    }
+  }
+  device const uchar *slot_yarn_table =
+      UseYarn ? rope_yarn_select_table(rope_yarn_table, slot) : nullptr;
+  const float q_scale =
+      (UseYarn && is_query) ? rope_yarn_query_scale(slot_yarn_table) : 1.0f;
+
   float inverse_rms = 1.0f;
   if (has_qk_norm) {
     float square_sum = 0.0f;
@@ -1456,10 +1496,17 @@ inline void qk_norm_rope_kv_append_batched_affine4_impl(
     inverse_rms = precise::rsqrt(
         precise::divide(simd_sum(square_sum), float(params.head_dim)) +
         params.epsilon);
+    if constexpr (UseYarn) {
+      if (q_scale != 1.0f) {
+        inverse_rms *= q_scale;
+      }
+    }
+  } else if constexpr (UseYarn) {
+    inverse_rms = q_scale;
   }
   const uint half_rotary = params.rotary_dim / 2u;
-  const uint logical_pos = positions[token];
-  const float position = float(logical_pos);
+  const uint rope_pos = rope_positions[token];
+  const float position = float(rope_pos);
 
   for (uint pair = lane; pair < half_rotary; pair += 32u) {
     const uint first_index = pair;
@@ -1470,12 +1517,20 @@ inline void qk_norm_rope_kv_append_batched_affine4_impl(
         has_qk_norm ? (float(norm[second_index]) + params.weight_offset) : 1.0f;
     const float first = float(row[first_index]) * inverse_rms * first_scale;
     const float second = float(row[second_index]) * inverse_rms * second_scale;
-    const float exponent =
-        precise::divide(float(2u * pair), float(params.rotary_dim));
-    const float angle =
-        precise::divide(position, precise::pow(params.theta, exponent));
-    const float cosine = precise::cos(angle);
-    const float sine = precise::sin(angle);
+    float cosine = 1.0f;
+    float sine = 0.0f;
+    if constexpr (UseYarn) {
+      rope_yarn_pair_sincos(slot_yarn_table, rope_pos, pair, params.rotary_dim,
+                            params.theta, /*use_precise_legacy=*/true, cosine,
+                            sine);
+    } else {
+      const float exponent =
+          precise::divide(float(2u * pair), float(params.rotary_dim));
+      const float angle =
+          precise::divide(position, precise::pow(params.theta, exponent));
+      cosine = precise::cos(angle);
+      sine = precise::sin(angle);
+    }
     const bfloat o0 = bfloat(fma(-second, sine, first * cosine));
     const bfloat o1 = bfloat(fma(first, sine, second * cosine));
     row[first_index] = o0;
@@ -1493,23 +1548,14 @@ inline void qk_norm_rope_kv_append_batched_affine4_impl(
     const bfloat normed =
         has_qk_norm ? bfloat(float(row[column]) * inverse_rms *
                              (float(norm[column]) + params.weight_offset))
-                    : row[column];
+                    : ((UseYarn && q_scale != 1.0f)
+                           ? bfloat(float(row[column]) * q_scale)
+                           : row[column]);
     row[column] = normed;
     if constexpr (PackQHalf) {
       tg_vec[column] = normed;
     } else if (!is_query) {
       tg_vec[column] = normed;
-    }
-  }
-
-  uint slot = 0u;
-  if (PackQHalf || !is_query) {
-    for (uint s = 0u; s < params.batch_size; ++s) {
-      if (token >= params.row_offsets[s] &&
-          token < params.row_offsets[s] + params.widths[s]) {
-        slot = s;
-        break;
-      }
     }
   }
 
@@ -1556,8 +1602,9 @@ inline void qk_norm_rope_kv_append_batched_affine4_impl(
     constexpr uint kPageTokens = 64u;
     device const uint *page_table =
         select_pt8(slot, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7);
-    const uint logical_page = logical_pos >> 6u;
-    const uint within = logical_pos & 63u;
+    const uint kv_pos = active_kv_positions[token];
+    const uint logical_page = kv_pos >> 6u;
+    const uint within = kv_pos & 63u;
     const uint phys_page = page_table[logical_page];
     const ulong page_bytes =
         page_byte_stride(kPageTokens, params.key_value_heads, params.head_dim);
@@ -1655,10 +1702,58 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_affine4_g128(
     uint lane [[thread_index_in_simdgroup]],
     uint3 tg_position [[threadgroup_position_in_grid]]) {
   threadgroup bfloat tg_vec[256];
-  affine4_kv::qk_norm_rope_kv_append_affine4_impl<false>(
+  affine4_kv::qk_norm_rope_kv_append_affine4_impl<false, false>(
       query, key, value, query_norm, key_norm, cache_key, cache_value,
-      page_table, positions, nullptr, nullptr, params, tg_vec, lane,
-      tg_position);
+      page_table, positions, positions, nullptr, nullptr, nullptr, params,
+      tg_vec, lane, tg_position);
+}
+
+// Decoupled Fused QK-Norm + RoPE (`rope_positions`) + Affine4 KV-Append (`active_kv_positions`).
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_attention_qk_norm_rope_kv_append_affine4_g128_decoupled(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device uchar *cache_key [[buffer(5)]],
+    device uchar *cache_value [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *rope_positions [[buffer(8)]],
+    device const uint *active_kv_positions [[buffer(9)]],
+    constant AttentionPostprocessParams &params [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  threadgroup bfloat tg_vec[256];
+  affine4_kv::qk_norm_rope_kv_append_affine4_impl<false, false>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      page_table, rope_positions, active_kv_positions, nullptr, nullptr,
+      nullptr, params, tg_vec, lane, tg_position);
+}
+
+// Decoupled + Dynamic/Static YaRN 1M Fused QK-Norm + RoPE + Affine4 KV-Append.
+[[max_total_threads_per_threadgroup(32)]]
+kernel void
+omlx_m5_attention_qk_norm_rope_kv_append_affine4_g128_decoupled_yarn(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device uchar *cache_key [[buffer(5)]],
+    device uchar *cache_value [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *rope_positions [[buffer(8)]],
+    device const uint *active_kv_positions [[buffer(9)]],
+    device const uchar *rope_yarn_table [[buffer(10)]],
+    constant AttentionPostprocessParams &params [[buffer(11)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  threadgroup bfloat tg_vec[256];
+  affine4_kv::qk_norm_rope_kv_append_affine4_impl<false, true>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      page_table, rope_positions, active_kv_positions, nullptr, nullptr,
+      rope_yarn_table, params, tg_vec, lane, tg_position);
 }
 
 // Fused T=1 HD=256 QK-Norm + RoPE + Affine4Group128 KV-Append + Q->half FOSCAR pack.
@@ -1679,9 +1774,62 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_pack_q_affine4_g128(
     uint lane [[thread_index_in_simdgroup]],
     uint3 tg_position [[threadgroup_position_in_grid]]) {
   threadgroup bfloat tg_vec[256];
-  affine4_kv::qk_norm_rope_kv_append_affine4_impl<true>(
+  affine4_kv::qk_norm_rope_kv_append_affine4_impl<true, false>(
       query, key, value, query_norm, key_norm, cache_key, cache_value,
-      page_table, positions, q_half, q_sum, params, tg_vec, lane, tg_position);
+      page_table, positions, positions, q_half, q_sum, nullptr, params, tg_vec,
+      lane, tg_position);
+}
+
+// Decoupled Fused T=1 HD=256 QK-Norm + RoPE + Affine4 KV-Append + Q->half FOSCAR pack.
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_attention_qk_norm_rope_kv_append_pack_q_affine4_g128_decoupled(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device uchar *cache_key [[buffer(5)]],
+    device uchar *cache_value [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *rope_positions [[buffer(8)]],
+    device const uint *active_kv_positions [[buffer(9)]],
+    device half *q_half [[buffer(10)]],
+    device float *q_sum [[buffer(11)]],
+    constant AttentionPostprocessParams &params [[buffer(12)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  threadgroup bfloat tg_vec[256];
+  affine4_kv::qk_norm_rope_kv_append_affine4_impl<true, false>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      page_table, rope_positions, active_kv_positions, q_half, q_sum, nullptr,
+      params, tg_vec, lane, tg_position);
+}
+
+// Decoupled + YaRN Fused T=1 HD=256 QK-Norm + RoPE + Affine4 KV-Append + Q->half pack.
+[[max_total_threads_per_threadgroup(32)]]
+kernel void
+omlx_m5_attention_qk_norm_rope_kv_append_pack_q_affine4_g128_decoupled_yarn(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device uchar *cache_key [[buffer(5)]],
+    device uchar *cache_value [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *rope_positions [[buffer(8)]],
+    device const uint *active_kv_positions [[buffer(9)]],
+    device half *q_half [[buffer(10)]],
+    device float *q_sum [[buffer(11)]],
+    device const uchar *rope_yarn_table [[buffer(12)]],
+    constant AttentionPostprocessParams &params [[buffer(13)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  threadgroup bfloat tg_vec[256];
+  affine4_kv::qk_norm_rope_kv_append_affine4_impl<true, true>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      page_table, rope_positions, active_kv_positions, q_half, q_sum,
+      rope_yarn_table, params, tg_vec, lane, tg_position);
 }
 
 // Batched B=2..8 Fused 0-ULP QK-Norm + RoPE + Lean Affine4Group128 KV-Append.
@@ -1707,10 +1855,73 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_batched_affine4_g128(
     uint lane [[thread_index_in_simdgroup]],
     uint3 tg_position [[threadgroup_position_in_grid]]) {
   threadgroup bfloat tg_vec[256];
-  affine4_kv::qk_norm_rope_kv_append_batched_affine4_impl<false>(
+  affine4_kv::qk_norm_rope_kv_append_batched_affine4_impl<false, false>(
       query, key, value, query_norm, key_norm, cache_key, cache_value,
-      positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7, nullptr, nullptr,
-      params, tg_vec, lane, tg_position);
+      positions, positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7, nullptr,
+      nullptr, nullptr, params, tg_vec, lane, tg_position);
+}
+
+// Decoupled Batched B=2..8 Fused QK-Norm + RoPE + Affine4 KV-Append.
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_attention_qk_norm_rope_kv_append_batched_affine4_g128_decoupled(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device uchar *cache_key [[buffer(5)]],
+    device uchar *cache_value [[buffer(6)]],
+    device const uint *rope_positions [[buffer(7)]],
+    device const uint *pt0 [[buffer(8)]],
+    device const uint *pt1 [[buffer(9)]],
+    device const uint *pt2 [[buffer(10)]],
+    device const uint *pt3 [[buffer(11)]],
+    device const uint *pt4 [[buffer(12)]],
+    device const uint *pt5 [[buffer(13)]],
+    device const uint *pt6 [[buffer(14)]],
+    device const uint *pt7 [[buffer(15)]],
+    device const uint *active_kv_positions [[buffer(16)]],
+    constant BatchedAttentionPostprocessParams &params [[buffer(17)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  threadgroup bfloat tg_vec[256];
+  affine4_kv::qk_norm_rope_kv_append_batched_affine4_impl<false, false>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      rope_positions, active_kv_positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6,
+      pt7, nullptr, nullptr, nullptr, params, tg_vec, lane, tg_position);
+}
+
+// Decoupled + YaRN Batched B=2..8 Fused QK-Norm + RoPE + Affine4 KV-Append.
+[[max_total_threads_per_threadgroup(32)]]
+kernel void
+omlx_m5_attention_qk_norm_rope_kv_append_batched_affine4_g128_decoupled_yarn(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device uchar *cache_key [[buffer(5)]],
+    device uchar *cache_value [[buffer(6)]],
+    device const uint *rope_positions [[buffer(7)]],
+    device const uint *pt0 [[buffer(8)]],
+    device const uint *pt1 [[buffer(9)]],
+    device const uint *pt2 [[buffer(10)]],
+    device const uint *pt3 [[buffer(11)]],
+    device const uint *pt4 [[buffer(12)]],
+    device const uint *pt5 [[buffer(13)]],
+    device const uint *pt6 [[buffer(14)]],
+    device const uint *pt7 [[buffer(15)]],
+    device const uint *active_kv_positions [[buffer(16)]],
+    device const uchar *rope_yarn_table [[buffer(17)]],
+    constant BatchedAttentionPostprocessParams &params [[buffer(18)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  threadgroup bfloat tg_vec[256];
+  affine4_kv::qk_norm_rope_kv_append_batched_affine4_impl<false, true>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      rope_positions, active_kv_positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6,
+      pt7, nullptr, nullptr, rope_yarn_table, params, tg_vec, lane,
+      tg_position);
 }
 
 // Batched B=2..8 Fused QK-Norm + RoPE + Affine4 KV-Append + Q->half FOSCAR pack.
@@ -1738,10 +1949,77 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_pack_q_batched_affine4_g128
     uint lane [[thread_index_in_simdgroup]],
     uint3 tg_position [[threadgroup_position_in_grid]]) {
   threadgroup bfloat tg_vec[256];
-  affine4_kv::qk_norm_rope_kv_append_batched_affine4_impl<true>(
+  affine4_kv::qk_norm_rope_kv_append_batched_affine4_impl<true, false>(
       query, key, value, query_norm, key_norm, cache_key, cache_value,
-      positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7, q_half, q_sum, params,
-      tg_vec, lane, tg_position);
+      positions, positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7, q_half,
+      q_sum, nullptr, params, tg_vec, lane, tg_position);
+}
+
+// Decoupled Batched B=2..8 Fused QK-Norm + RoPE + Affine4 KV-Append + Q->half FOSCAR pack.
+[[max_total_threads_per_threadgroup(32)]]
+kernel void
+omlx_m5_attention_qk_norm_rope_kv_append_pack_q_batched_affine4_g128_decoupled(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device uchar *cache_key [[buffer(5)]],
+    device uchar *cache_value [[buffer(6)]],
+    device const uint *rope_positions [[buffer(7)]],
+    device const uint *pt0 [[buffer(8)]],
+    device const uint *pt1 [[buffer(9)]],
+    device const uint *pt2 [[buffer(10)]],
+    device const uint *pt3 [[buffer(11)]],
+    device const uint *pt4 [[buffer(12)]],
+    device const uint *pt5 [[buffer(13)]],
+    device const uint *pt6 [[buffer(14)]],
+    device const uint *pt7 [[buffer(15)]],
+    device half *q_half [[buffer(16)]],
+    device float *q_sum [[buffer(17)]],
+    device const uint *active_kv_positions [[buffer(18)]],
+    constant BatchedAttentionPostprocessParams &params [[buffer(19)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  threadgroup bfloat tg_vec[256];
+  affine4_kv::qk_norm_rope_kv_append_batched_affine4_impl<true, false>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      rope_positions, active_kv_positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6,
+      pt7, q_half, q_sum, nullptr, params, tg_vec, lane, tg_position);
+}
+
+// Decoupled + YaRN Batched B=2..8 Fused QK-Norm + RoPE + Affine4 KV-Append + Q->half pack.
+[[max_total_threads_per_threadgroup(32)]]
+kernel void
+omlx_m5_attention_qk_norm_rope_kv_append_pack_q_batched_affine4_g128_decoupled_yarn(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device uchar *cache_key [[buffer(5)]],
+    device uchar *cache_value [[buffer(6)]],
+    device const uint *rope_positions [[buffer(7)]],
+    device const uint *pt0 [[buffer(8)]],
+    device const uint *pt1 [[buffer(9)]],
+    device const uint *pt2 [[buffer(10)]],
+    device const uint *pt3 [[buffer(11)]],
+    device const uint *pt4 [[buffer(12)]],
+    device const uint *pt5 [[buffer(13)]],
+    device const uint *pt6 [[buffer(14)]],
+    device const uint *pt7 [[buffer(15)]],
+    device half *q_half [[buffer(16)]],
+    device float *q_sum [[buffer(17)]],
+    device const uint *active_kv_positions [[buffer(18)]],
+    device const uchar *rope_yarn_table [[buffer(19)]],
+    constant BatchedAttentionPostprocessParams &params [[buffer(20)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  threadgroup bfloat tg_vec[256];
+  affine4_kv::qk_norm_rope_kv_append_batched_affine4_impl<true, true>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      rope_positions, active_kv_positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6,
+      pt7, q_half, q_sum, rope_yarn_table, params, tg_vec, lane, tg_position);
 }
 
 // ============================================================================

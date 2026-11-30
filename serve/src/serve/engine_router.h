@@ -5,6 +5,7 @@
 #include "serve/serve_backend.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -52,9 +53,20 @@ public:
     return request_id_;
   }
 
+  enum class PollStatus {
+    Event,
+    Timeout,
+    Closed,
+  };
+
   // Blocks until the next TokenEvent arrives or the stream terminates.
   // Returns std::nullopt after a terminal event has already been consumed.
   [[nodiscard]] std::optional<TokenEvent> next_event();
+
+  // Waits up to `timeout` for the next TokenEvent so SSE handlers can emit
+  // keep-alive frames and poll client disconnects while queued or prefilling.
+  [[nodiscard]] PollStatus next_event_for(std::chrono::milliseconds timeout,
+                                          TokenEvent &out);
 
   // Requests cancellation on the underlying backend (idempotent).
   void cancel();

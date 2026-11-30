@@ -67,6 +67,48 @@ std::vector<std::byte> words_span(std::span<const U32> data) {
   return {bytes.begin(), bytes.end()};
 }
 
+inline constexpr U32 kRopeYarnTableStrideBytesLocal = 1040U;
+inline constexpr U32 kRopeYarnFlagActiveLocal = 1U << 0;
+inline constexpr U32 kRopeYarnFlagPerSlotTablesLocal = 1U << 2;
+
+struct RopeYarnGpuHeaderLocal {
+  float mscale = 1.0F;
+  float attn_scale_multiplier = 1.0F;
+  U32 flags = 0U;
+  U32 half_rotary_dim = 0U;
+};
+static_assert(sizeof(RopeYarnGpuHeaderLocal) == 16);
+
+std::vector<std::byte>
+pack_rope_yarn_slot_bytes(const QwenModelConfig &cfg,
+                          const RopeScalingConfig &rcfg,
+                          const EffectiveRopeScaling &scaling,
+                          bool per_slot_flag = false) {
+  std::vector<std::byte> out(kRopeYarnTableStrideBytesLocal, std::byte{0});
+  const U32 rot_dim = resolve_model_rotary_dim(cfg);
+  const U32 half_rot = std::min<U32>(128U, rot_dim / 2U);
+  RopeYarnGpuHeaderLocal hdr{};
+  hdr.mscale = static_cast<float>(scaling.effective_mscale);
+  hdr.attn_scale_multiplier = static_cast<float>(scaling.attn_scale_multiplier);
+  hdr.flags = (scaling.active ? kRopeYarnFlagActiveLocal : 0U) |
+              (per_slot_flag ? kRopeYarnFlagPerSlotTablesLocal : 0U);
+  hdr.half_rotary_dim = half_rot;
+  std::memcpy(out.data(), &hdr, sizeof(hdr));
+  if (scaling.active && half_rot > 0U) {
+    const auto table =
+        build_yarn_rope_table(rot_dim, cfg.rope_theta, rcfg, scaling);
+    const std::size_t n = std::min<std::size_t>(
+        half_rot, std::min(table.freq_over_2pi_hi.size(),
+                           table.freq_over_2pi_lo.size()));
+    for (std::size_t i = 0; i < n; ++i) {
+      const float pair[2] = {table.freq_over_2pi_hi[i],
+                             table.freq_over_2pi_lo[i]};
+      std::memcpy(out.data() + sizeof(hdr) + i * 8U, pair, 8U);
+    }
+  }
+  return out;
+}
+
 U32 mivfp4_hybrid_codebook_3(U32 b0, U32 b1, U32 b2) noexcept {
   U32 cb = 0U;
   for (U32 b : {b0, b1, b2}) {
@@ -620,6 +662,62 @@ public:
     conv = has_gdn ? (2U * gk + gv) : 0U;
 
     const bool affine4_kv = (kv_format_ == KvStorageFormat::Affine4Group128);
+    kv_adapter_ = create_kv_architecture_adapter(c, 64U);
+    const bool mla_paged_kernel_ready =
+        has_mla &&
+        std::filesystem::is_regular_file(libraries /
+                                         "omlx_m5_mla_attention.metallib") &&
+        c.kv_lora_rank > 0 && c.qk_rope_head_dim > 0;
+    {
+      KvAccelSupportQuery q_accel;
+      q_accel.config = prefill_options_.kv_accel_config;
+      q_accel.kv_dtype = affine4_kv ? "affine4_g128" : "bf16";
+      q_accel.max_context = max_context;
+      q_accel.page_tokens = 64U;
+      q_accel.memory_budget_bytes =
+          context.capabilities().recommended_working_set_bytes;
+      q_accel.nvme_tier_ready = prefill_options_.kv_accel_nvme_ready;
+      q_accel.paged_latent_kernel_ready = mla_paged_kernel_ready;
+      kv_accel_resolution_ = kv_adapter_->resolve(q_accel);
+    }
+    kv_accel_decoupled_ = kv_accel_resolution_.p1_actkv_enabled;
+    mla_paged_active_ =
+        has_mla && kv_accel_resolution_.active && mla_paged_kernel_ready;
+    page_score_kernels_ready_ =
+        kv_accel_decoupled_ &&
+        std::filesystem::is_regular_file(
+            libraries / "omlx_m5_attention_page_score.metallib");
+    rope_scaling_config_ = prefill_options_.rope_scaling_config;
+    check_rope_scaling_config(rope_scaling_config_);
+    rope_yarn_enabled_ = (rope_scaling_config_.mode != RopeScalingMode::off);
+    const U32 model_orig_max =
+        c.max_position_embeddings > 0 ? U32(c.max_position_embeddings) : max_context;
+    active_rope_scaling_ = resolve_effective_rope_scaling(
+        rope_scaling_config_,
+        rope_scaling_config_.mode == RopeScalingMode::static_yarn ? max_context : 0U,
+        model_orig_max, max_context);
+
+    const U32 logical_kv_pages_init = (max_context + 63U) / 64U;
+    const bool decouple_requested =
+        (prefill_options_.allow_decoupled_kv_pool || kv_accel_decoupled_);
+    U32 plan_kv_pool_pages = 0U;
+    bool plan_decoupled_kv_pool = false;
+    if (shared_primary_ != nullptr && shared_primary_->impl_->page_pool) {
+      plan_kv_pool_pages = shared_primary_->impl_->page_pool->physical_pages();
+      plan_decoupled_kv_pool =
+          shared_primary_->impl_->page_pool->is_physical_decoupled();
+    } else if (decouple_requested) {
+      if (const char *env_tok = std::getenv("OMLX_M5_KV_POOL_TOKENS")) {
+        const U64 req_tok = std::strtoull(env_tok, nullptr, 10);
+        if (req_tok > 0ULL) {
+          plan_kv_pool_pages = std::max<U32>(1U, U32((req_tok + 63ULL) / 64ULL));
+          plan_decoupled_kv_pool = (plan_kv_pool_pages < logical_kv_pages_init);
+        }
+      } else if (kv_pool_pages > 0U) {
+        plan_kv_pool_pages = kv_pool_pages;
+        plan_decoupled_kv_pool = (kv_pool_pages < logical_kv_pages_init);
+      }
+    }
     // Hybrid QK-A8 W4A4 is default-ON (w4a4_keep_qk_a8_enabled() defaults true;
     // set OMLX_M5_W4A4_KEEP_QK_A8=0 to opt into Pure W4A4).
     const bool w4a4_keep_qk_a8 =
@@ -645,9 +743,10 @@ public:
         enable_attention_split,
         sampling_contract == SamplingContract::PositionCoupledV1,
         attention_policy == omlx::m5::AttentionNumericPolicy::RowExactV1,
-        inspect_tensors_workspace, 0U, workspace_rows_, affine4_kv, 0U,
+        inspect_tensors_workspace, 0U, workspace_rows_, affine4_kv,
+        plan_decoupled_kv_pool ? plan_kv_pool_pages : 0U,
         flash_nax_prefill_, enable_w4a8_ws, enable_minf_ws,
-        enable_sage2_kv_ws, enable_w4a4_ws);
+        enable_sage2_kv_ws, enable_w4a4_ws, plan_decoupled_kv_pool);
     feature_ring_rows_ = allocation_plan.feature_ring_rows;
 
     if (allocation_plan.largest_buffer_bytes >
@@ -740,32 +839,47 @@ public:
     }
     if (enable_sage2_kv_ws) {
       sage2_kv_ws_ = allocate_private("sage2_kv_ws");
+      const U32 sage2_kv_cap =
+          plan_decoupled_kv_pool
+              ? U32(std::min<U64>(U64(max_context),
+                                  U64(plan_kv_pool_pages) * 64ULL))
+              : max_context;
       sage2_kv_ws_layout_ =
-          plan_sage2_kv_workspace(U32(c.num_key_value_heads), max_context);
+          plan_sage2_kv_workspace(U32(c.num_key_value_heads), sage2_kv_cap);
     }
     zero = allocate("zero");
     const_cast<MetalBuffer *>(zero.buffer)->zero();
     argmax_scratch = allocate_private("argmax_partials");
     rms_sq_buf = allocate_private("rms_sq_buf");
     moe_tg_done_buf = allocate_private("moe_tg_done_buf");
-    if (c.full_attention_layers() > 0) {
-      if (attention_policy == omlx::m5::AttentionNumericPolicy::RowExactV1 ||
-          affine4_kv || flash_nax_prefill_) {
-        attention_positions = allocate("attention_positions");
+    if (c.full_attention_layers() > 0 || mla_paged_active_) {
+      if (c.full_attention_layers() > 0) {
+        if (attention_policy == omlx::m5::AttentionNumericPolicy::RowExactV1 ||
+            affine4_kv || flash_nax_prefill_) {
+          attention_positions = allocate("attention_positions");
+        }
+        if (!allocation_names.insert("kv_page_table").second)
+          throw std::logic_error("duplicate Qwen KV page table");
       }
-      if (!allocation_names.insert("kv_page_table").second)
-        throw std::logic_error("duplicate Qwen KV page table");
       const U32 logical_kv_pages = (max_context + 63U) / 64U;
-      const U64 kv_page_b = kv_page_bytes(
-          kv_format_, 64U, U32(c.num_key_value_heads), U32(c.head_dim));
+      const KvStorageFormat pool_fmt =
+          (c.full_attention_layers() > 0) ? kv_format_
+                                          : KvStorageFormat::BFloat16;
+      const U64 kv_page_b =
+          (c.full_attention_layers() > 0)
+              ? kv_page_bytes(kv_format_, 64U, U32(c.num_key_value_heads),
+                              U32(c.head_dim))
+              : mul(mul(64ULL, U64(mla_latent)), 2ULL);
       if (shared_primary_ != nullptr && shared_primary_->impl_->page_pool &&
           shared_primary_->impl_->page_pool->shared_allocator()) {
         page_pool = std::make_unique<KvPagePool>(
             context, max_context, 64,
-            shared_primary_->impl_->page_pool->shared_allocator(), kv_format_);
+            shared_primary_->impl_->page_pool->shared_allocator(), pool_fmt);
       } else {
         U32 eff_kv_pages = logical_kv_pages + 1U;
-        if (const char *env_tok = std::getenv("OMLX_M5_KV_POOL_TOKENS")) {
+        if (plan_decoupled_kv_pool && plan_kv_pool_pages > 0U) {
+          eff_kv_pages = plan_kv_pool_pages;
+        } else if (const char *env_tok = std::getenv("OMLX_M5_KV_POOL_TOKENS")) {
           const U64 req_tok = std::strtoull(env_tok, nullptr, 10);
           if (req_tok > 0) {
             eff_kv_pages = std::max<U32>(logical_kv_pages + 1U,
@@ -784,7 +898,7 @@ public:
           }
         }
         page_pool = std::make_unique<KvPagePool>(
-            context, max_context, 64, eff_kv_pages, kv_format_);
+            context, max_context, 64, eff_kv_pages, pool_fmt);
       }
     }
     if (inspect_routes && c.num_experts) {
@@ -844,8 +958,28 @@ public:
           }
         }
       } else if (layer.type == LayerType::mla_attention) {
-        block.state0 = allocate("state." + std::to_string(layer.layer) + ".0");
-        block.state1 = allocate("state." + std::to_string(layer.layer) + ".1");
+        const std::string s0_name = "state." + std::to_string(layer.layer) + ".0";
+        const std::string s1_name = "state." + std::to_string(layer.layer) + ".1";
+        if (mla_paged_active_ && page_pool) {
+          const U64 mla_page_b = mul(mul(64ULL, U64(mla_latent)), 2ULL);
+          if (shared_primary_ != nullptr &&
+              blocks.size() < shared_primary_->impl_->blocks.size() &&
+              shared_primary_->impl_->page_pool &&
+              page_pool->shared_allocator() ==
+                  shared_primary_->impl_->page_pool->shared_allocator()) {
+            if (!allocation_names.insert(s0_name).second)
+              throw std::logic_error("duplicate Qwen shared MLA KV state");
+            block.state0 = shared_primary_->impl_->blocks[blocks.size()].state0;
+          } else {
+            const U64 mla_slab_b =
+                mul(U64(page_pool->physical_pages()), mla_page_b);
+            block.state0 = allocate_sized(s0_name, mla_slab_b);
+          }
+          block.state1 = allocate(s1_name);
+        } else {
+          block.state0 = allocate(s0_name);
+          block.state1 = allocate(s1_name);
+        }
       } else {
         const auto &shape = block.get("gdn_conv").parent_shape;
         const auto kernel = U64(c.linear_conv_kernel_dim);
@@ -1384,12 +1518,95 @@ public:
     }
 
     if (attention_positions.buffer == nullptr && c.full_attention_layers() > 0 &&
-        (sage2_enabled_ || prefill_options_.cache_blend)) {
+        (sage2_enabled_ || prefill_options_.cache_blend ||
+         kv_accel_decoupled_)) {
       const U64 ap_bytes = mul(workspace_rows_, 4U);
       auto ap_buf = std::make_unique<MetalBuffer>(context.make_buffer(ap_bytes));
       attention_positions = Ref{ap_buf.get(), 0, ap_bytes};
       track_extra_workspace("prefill_attention_positions", *ap_buf);
       buffers.push_back(std::move(ap_buf));
+    }
+    if (kv_accel_decoupled_ && c.full_attention_layers() > 0) {
+      const U64 ap_bytes = mul(workspace_rows_, 4U);
+      auto akv_buf = std::make_unique<MetalBuffer>(context.make_buffer(ap_bytes));
+      active_kv_positions = Ref{akv_buf.get(), 0, ap_bytes};
+      track_extra_workspace("kv_accel_active_kv_positions", *akv_buf);
+      buffers.push_back(std::move(akv_buf));
+    }
+    if (page_score_kernels_ready_ && page_pool != nullptr) {
+      const U32 ps_pages = std::max<U32>(
+          1U, page_pool->is_physical_decoupled() ? page_pool->physical_pages()
+                                                 : page_pool->logical_pages());
+      const U64 ps_bytes = std::max<U64>(256ULL, mul(U64(ps_pages), 4ULL));
+      auto ps_buf = std::make_unique<MetalBuffer>(context.make_buffer(ps_bytes));
+      ps_buf->zero();
+      kv_page_scores_ = Ref{ps_buf.get(), 0, ps_bytes};
+      track_extra_workspace("kv_accel_page_scores", *ps_buf);
+      buffers.push_back(std::move(ps_buf));
+
+      const U64 lse_bytes = std::max<U64>(
+          256ULL, mul(mul(8ULL, U64(c.num_attention_heads)), 4ULL));
+      auto lse_buf = std::make_unique<MetalBuffer>(context.make_buffer(lse_bytes));
+      kv_global_lse_ = Ref{lse_buf.get(), 0, lse_bytes};
+      track_extra_workspace("kv_accel_global_lse", *lse_buf);
+      buffers.push_back(std::move(lse_buf));
+
+      const U64 max_splits_ps = std::max<U64>(
+          1ULL, (U64(effective_kv_capacity_tokens()) + 511ULL) / 512ULL);
+      const U64 ss_bytes = std::max<U64>(256ULL, mul(max_splits_ps, 4ULL));
+      auto ss_buf = std::make_unique<MetalBuffer>(context.make_buffer(ss_bytes));
+      kv_split_scores_ = Ref{ss_buf.get(), 0, ss_bytes};
+      track_extra_workspace("kv_accel_split_scores", *ss_buf);
+      buffers.push_back(std::move(ss_buf));
+
+      // Per-evictable-layer 40-row rolling post-RoPE query ring (32 obs window
+      // + 8 speculative verify headroom so verify rollback never clobbers
+      // committed tail queries). Allocates 0 B when kv_accel_mode == "off".
+      for (auto &blk : blocks) {
+        if (blk.type == LayerType::full_attention) {
+          const U64 ring_bytes = mul(
+              mul(U64(kKvTailRingRows), U64(c.num_attention_heads)),
+              mul(U64(c.head_dim), 2ULL));
+          auto rq_buf =
+              std::make_unique<MetalBuffer>(context.make_buffer(ring_bytes));
+          rq_buf->zero();
+          blk.kv_tail_q_ring = Ref{rq_buf.get(), 0, ring_bytes};
+          track_extra_workspace("kv_accel_tail_q_ring", *rq_buf);
+          buffers.push_back(std::move(rq_buf));
+        } else if (mla_paged_active_ && blk.type == LayerType::mla_attention) {
+          const U64 mla_hd =
+              U64(c.qk_nope_head_dim) + U64(c.qk_rope_head_dim);
+          const U64 ring_bytes = mul(
+              mul(U64(kKvTailRingRows), U64(c.num_attention_heads)),
+              mul(mla_hd, 2ULL));
+          auto rq_buf =
+              std::make_unique<MetalBuffer>(context.make_buffer(ring_bytes));
+          rq_buf->zero();
+          blk.kv_tail_q_ring = Ref{rq_buf.get(), 0, ring_bytes};
+          track_extra_workspace("kv_accel_mla_tail_q_ring", *rq_buf);
+          buffers.push_back(std::move(rq_buf));
+        }
+      }
+    }
+
+    if (rope_yarn_enabled_) {
+      auto yt_buf = std::make_unique<MetalBuffer>(
+          context.make_buffer(kRopeYarnTableStrideBytesLocal));
+      rope_yarn_table_ref_ =
+          Ref{yt_buf.get(), 0, kRopeYarnTableStrideBytesLocal};
+      track_extra_workspace("rope_yarn_table", *yt_buf);
+      buffers.push_back(std::move(yt_buf));
+      upload_rope_yarn_table_gpu();
+
+      if (batch_enabled && shared_primary_ == nullptr) {
+        const U64 batch_bytes = 8ULL * U64(kRopeYarnTableStrideBytesLocal);
+        auto byt_buf =
+            std::make_unique<MetalBuffer>(context.make_buffer(batch_bytes));
+        byt_buf->zero();
+        batched_rope_yarn_table_ref_ = Ref{byt_buf.get(), 0, batch_bytes};
+        track_extra_workspace("rope_yarn_batched_table", *byt_buf);
+        buffers.push_back(std::move(byt_buf));
+      }
     }
 
     cache_blend_kernels_ready_ =
@@ -1667,6 +1884,13 @@ public:
                                 *pos_buf);
           buffers.push_back(std::move(pos_buf));
         }
+        if (active_kv_positions.buffer) {
+          auto akv_buf = std::make_unique<MetalBuffer>(context.make_buffer(4U));
+          ap.active_kv_pos = Ref{akv_buf.get(), 0, 4U};
+          track_extra_workspace("ar_pipe_active_kv_pos_" + std::to_string(slot_i),
+                                *akv_buf);
+          buffers.push_back(std::move(akv_buf));
+        }
       }
     }
     if (!shared_primary_ && !inspect_routes_enabled &&
@@ -1687,6 +1911,14 @@ public:
           track_extra_workspace(
               "prefill_pipe_attn_pos_" + std::to_string(slot_i), *pos_buf);
           buffers.push_back(std::move(pos_buf));
+        }
+        if (active_kv_positions.buffer) {
+          auto akv_buf =
+              std::make_unique<MetalBuffer>(context.make_buffer(tok_bytes));
+          pp.active_kv_pos = Ref{akv_buf.get(), 0, tok_bytes};
+          track_extra_workspace(
+              "prefill_pipe_active_kv_pos_" + std::to_string(slot_i), *akv_buf);
+          buffers.push_back(std::move(akv_buf));
         }
       }
     }
@@ -1736,6 +1968,12 @@ public:
     }
     if (prefill_options_.sparse_minference) {
       base_fields.emplace("prefill_sparse_minference", "1");
+    }
+    if (kv_accel_resolution_.active) {
+      base_fields.emplace(
+          "kv_accel_mode",
+          std::string(
+              kv_accel_mode_to_string(kv_accel_resolution_.effective_mode)));
     }
     base_shared_contract_identity_ = execution_identity_digest(base_fields);
     // CacheBlend and Dual-ANE are single-slot prefill-only paths disabled on
@@ -1873,15 +2111,19 @@ public:
       ensure_profile_icb(context, inspect_head_chunk_profile);
     }
     if (split_attention_enabled) {
-      std::vector<U32> envelopes{std::min(2048U, max_context),
-                                 std::min(8192U, max_context),
-                                 std::min(32768U, max_context),
-                                 std::min(65536U, max_context), max_context};
+      const U32 max_active_env = effective_kv_capacity_tokens();
+      std::vector<U32> envelopes{std::min(2048U, max_active_env),
+                                 std::min(8192U, max_active_env),
+                                 std::min(32768U, max_active_env),
+                                 std::min(65536U, max_active_env),
+                                 std::min(131072U, max_active_env),
+                                 std::min(262144U, max_active_env),
+                                 max_active_env};
       std::ranges::sort(envelopes);
       envelopes.erase(std::unique(envelopes.begin(), envelopes.end()),
                       envelopes.end());
       for (U32 capacity : {1U, 2U, 3U, 4U, 8U}) {
-        if (capacity > workspace_rows_ || capacity > max_context)
+        if (capacity > workspace_rows_ || capacity > max_active_env)
           break;
         for (const U32 envelope : envelopes) {
           if (envelope < capacity)
@@ -1914,15 +2156,17 @@ public:
       const Ref feed_tok{token_ids.buffer, 0, 4U};
       const U32 split_min_ctx =
           std::max<U32>(512U, silicon_tuning.split_kv_min_context);
-      std::vector<U32> ar_envelopes{max_context};
+      const U32 max_active_env = effective_kv_capacity_tokens();
+      std::vector<U32> ar_envelopes{max_active_env};
       if (split_attention_enabled) {
-        ar_envelopes = {std::min(512U, max_context),
-                        std::min(split_min_ctx, max_context),
-                        std::min(2048U, max_context),
-                        std::min(8192U, max_context),
-                        std::min(16384U, max_context),
-                        std::min(32768U, max_context),
-                        max_context};
+        ar_envelopes = {std::min(512U, max_active_env),
+                        std::min(split_min_ctx, max_active_env),
+                        std::min(2048U, max_active_env),
+                        std::min(8192U, max_active_env),
+                        std::min(16384U, max_active_env),
+                        std::min(32768U, max_active_env),
+                        std::min(65536U, max_active_env),
+                        max_active_env};
         std::ranges::sort(ar_envelopes);
         ar_envelopes.erase(
             std::unique(ar_envelopes.begin(), ar_envelopes.end()),
@@ -1962,12 +2206,14 @@ public:
                 (env >= split_min_ctx && env > 512U) || affine4_split_at_512;
             ap.profiles.push_back(compile(1U, false, use_split, env, false,
                                           ap.sampled, ap.attn_pos, feed_tok,
-                                          tag));
+                                          tag, false, {}, std::nullopt,
+                                          ap.active_kv_pos));
             ensure_profile_icb(context, ap.profiles.back());
           }
         } else {
           ap.profiles.push_back(compile(1U, false, false, 0U, false, ap.sampled,
-                                        ap.attn_pos, feed_tok, tag));
+                                        ap.attn_pos, feed_tok, tag, false, {},
+                                        std::nullopt, ap.active_kv_pos));
           ensure_profile_icb(context, ap.profiles.back());
         }
       }
@@ -1983,14 +2229,16 @@ public:
             break;
           pp.profiles.push_back(compile(capacity, false, false, 0U, false, {},
                                         pp.attn_pos, {}, tag,
-                                        /*trunk_only=*/true, pp.token_ids));
+                                        /*trunk_only=*/true, pp.token_ids,
+                                        std::nullopt, pp.active_kv_pos));
           ensure_profile_icb(context, pp.profiles.back());
         }
         const U32 final_pf_cap = std::min(max_context, workspace_rows_);
         if (pp.profiles.empty() || pp.profiles.back().capacity < final_pf_cap) {
           pp.profiles.push_back(compile(final_pf_cap, false, false, 0U, false,
                                         {}, pp.attn_pos, {}, tag,
-                                        /*trunk_only=*/true, pp.token_ids));
+                                        /*trunk_only=*/true, pp.token_ids,
+                                        std::nullopt, pp.active_kv_pos));
           ensure_profile_icb(context, pp.profiles.back());
         }
       }
@@ -2021,7 +2269,8 @@ public:
                   cap, false, false, env, false, {},
                   prefill_pipe_[slot_i].attn_pos, {},
                   ".pf_pipe" + std::to_string(slot_i), /*trunk_only=*/true,
-                  prefill_pipe_[slot_i].token_ids, route);
+                  prefill_pipe_[slot_i].token_ids, route,
+                  prefill_pipe_[slot_i].active_kv_pos);
               ensure_profile_icb(context, tprof);
               long_ctx_profiles_.emplace(tk, std::move(tprof));
             }
@@ -4844,7 +5093,7 @@ public:
     U32 concat_gdn_qkvzab_id = 0;
     std::map<std::string, MaterializedWeightView> operands;
     Ref state0, state1, history, replay_qkv, replay_keys, replay_decays,
-        replay_deltas;
+        replay_deltas, kv_tail_q_ring;
     const MaterializedWeightView &get(const char *role) const {
       return operands.at(role);
     }
@@ -4918,6 +5167,47 @@ public:
     Sage2MInference = 2,
   };
 
+  void emit_split_lse_page_score(Encoder &e, const QwenModelConfig &c, U32 t,
+                                 U32 splits, U32 split_tokens, bool is_log2,
+                                 bool dynamic_tokens) {
+    // When standalone 2-pass GPU observation-window scoring is available,
+    // skip per-decode-step split-LSE scoring to avoid 2*L extra decode
+    // dispatches per token AND avoid stale cross-turn 512-token-split scores
+    // overriding exact 64-token observation-window scores at PrefillEnd.
+    if (!kv_accel_decoupled_ || !page_score_kernels_ready_ ||
+        obs_window_gpu_supported() || kv_page_scores_.buffer == nullptr ||
+        kv_global_lse_.buffer == nullptr || kv_split_scores_.buffer == nullptr ||
+        split_max.buffer == nullptr || split_sum.buffer == nullptr || t == 0U ||
+        t > 8U || splits == 0U || split_tokens == 0U) {
+      return;
+    }
+    const U32 qh = U32(c.num_attention_heads);
+    const U32 kvh = U32(c.num_key_value_heads);
+    const U32 hd = U32(c.head_dim);
+    if (U64(t) * qh * 4ULL > kv_global_lse_.bytes ||
+        U64(splits) * 4ULL > kv_split_scores_.bytes) {
+      return;
+    }
+    const U32 flags = (is_log2 ? 1U : 0U) | 2U; // bit0=log2, bit1=accumulate
+    auto ps_params = words({qh, kvh, hd, t, splits, split_tokens, 64U, 0U,
+                            flags, word(0.0F)});
+    const std::optional<U32> tok_w =
+        dynamic_tokens ? std::optional<U32>{3U} : std::optional<U32>{};
+    auto &lse = e.emit(
+        "attention_page_score", "omlx_m5_attention_split_lse_finalize",
+        {.width = 128U, .height = U64(t) * qh}, {.width = 128U},
+        {split_max, split_sum, kv_global_lse_});
+    (void)e.dynamic(lse, 3, ps_params, tok_w, std::nullopt, 1U, std::nullopt,
+                    std::optional<U32>{7U});
+    auto &ps = e.emit(
+        "attention_page_score", "omlx_m5_attention_page_score_from_split_lse",
+        {.width = 32U, .height = U64(splits)}, {.width = 32U},
+        {split_max, split_sum, kv_global_lse_, kv_split_scores_,
+         kv_page_scores_});
+    (void)e.dynamic(ps, 5, std::move(ps_params), tok_w, std::nullopt, 1U,
+                    std::nullopt, std::optional<U32>{7U});
+  }
+
   void emit_attention_state_step(
       Encoder &e, const Block &block, const Block &state_block,
       KvPagePool &slot_pool, U32 slot_max_context, KvStorageFormat slot_kv_fmt,
@@ -4925,10 +5215,25 @@ public:
       bool split, U32 context_envelope, bool dynamic_tokens,
       std::optional<U32> pos_placeholder = std::nullopt,
       std::vector<std::pair<U64, U32>> *pos_patches = nullptr,
-      std::optional<ChunkAttentionRoute> attn_route_override = std::nullopt) {
+      std::optional<ChunkAttentionRoute> attn_route_override = std::nullopt,
+      Ref custom_active_kv_pos = {},
+      std::vector<std::pair<U64, U32>> *active_kv_patches = nullptr,
+      Ref custom_rope_yarn_table = {}) {
     const auto &c = config;
     const bool exact_attention =
         attention_policy == omlx::m5::AttentionNumericPolicy::RowExactV1;
+    const bool decoupled = kv_accel_decoupled_;
+    const Ref yarn_ref = custom_rope_yarn_table.buffer ? custom_rope_yarn_table
+                                                       : rope_yarn_table_ref_;
+    const bool use_yarn = rope_yarn_enabled_ && (yarn_ref.buffer != nullptr);
+    const Ref kv_pos_ref =
+        decoupled
+            ? (custom_active_kv_pos.buffer ? custom_active_kv_pos
+                                           : active_kv_positions)
+            : attn_pos_ref;
+    auto *kv_pos_patches =
+        (decoupled && active_kv_patches != nullptr) ? active_kv_patches
+                                                    : pos_patches;
     const U32 pos_init = pos_placeholder.value_or(0U);
     const std::optional<U32> tok_word_post =
         dynamic_tokens ? std::optional<U32>{4U} : std::optional<U32>{};
@@ -4957,34 +5262,69 @@ public:
     const bool fuse_qk_kv_append_t1 =
         (t == 1U) && dynamic_tokens && !pos_placeholder.has_value() &&
         exact_attention && (slot_kv_fmt == KvStorageFormat::BFloat16) &&
-        (attn_pos_ref.buffer != nullptr) && !inspect_tensors_workspace &&
-        ((c.head_dim % 2U) == 0U);
+        (attn_pos_ref.buffer != nullptr) &&
+        (!decoupled || kv_pos_ref.buffer != nullptr) &&
+        !inspect_tensors_workspace && ((c.head_dim % 2U) == 0U);
     const bool fuse_qk_kv_append_affine4_t1 =
         affine4_nax_ok && (t == 1U) && dynamic_tokens &&
         !pos_placeholder.has_value() && exact_attention &&
+        (!decoupled || kv_pos_ref.buffer != nullptr) &&
         !inspect_tensors_workspace &&
         (c.head_dim == 256 || c.head_dim == 128);
     bool affine4_q_prepacked = false;
     if (fuse_qk_kv_append_t1) {
-      auto &post_kv = e.emit(
-          "attention_exact", "omlx_m5_attention_qk_norm_rope_kv_append_exact",
-          {.width = 32,
-           .height =
-               U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
-          {.width = 32},
-          {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
-           state_block.state1, table_ref, attn_pos_ref});
-      const U64 off_post = e.dynamic(
-          post_kv, 9,
-          words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
-                 U32(c.head_dim),
-                 U32(std::llround(c.head_dim * c.partial_rotary_factor)), t,
-                 q_out, q_head_stride, kv, U32(c.head_dim), pos_init, eps_word,
-                 word(float(c.rope_theta)),
-                 word(normalization_weight_offset)}),
-          tok_word_post, pos_word_post);
-      if (pos_patches)
-        pos_patches->emplace_back(off_post, 9U);
+      auto post_words = words(
+          {U32(c.num_attention_heads), U32(c.num_key_value_heads),
+           U32(c.head_dim),
+           U32(std::llround(c.head_dim * c.partial_rotary_factor)), t,
+           q_out, q_head_stride, kv, U32(c.head_dim), pos_init, eps_word,
+           word(float(c.rope_theta)), word(normalization_weight_offset)});
+      if (use_yarn) {
+        auto &post_kv = e.emit(
+            "attention_exact",
+            "omlx_m5_attention_qk_norm_rope_kv_append_exact_decoupled_yarn",
+            {.width = 32,
+             .height =
+                 U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+            {.width = 32},
+            {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+             state_block.state1, table_ref, attn_pos_ref, kv_pos_ref,
+             yarn_ref});
+        const U64 off_post =
+            e.dynamic(post_kv, 11, std::move(post_words), tok_word_post,
+                      pos_word_post);
+        if (pos_patches)
+          pos_patches->emplace_back(off_post, 9U);
+      } else if (decoupled) {
+        auto &post_kv = e.emit(
+            "attention_exact",
+            "omlx_m5_attention_qk_norm_rope_kv_append_exact_decoupled",
+            {.width = 32,
+             .height =
+                 U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+            {.width = 32},
+            {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+             state_block.state1, table_ref, attn_pos_ref, kv_pos_ref});
+        const U64 off_post =
+            e.dynamic(post_kv, 10, std::move(post_words), tok_word_post,
+                      pos_word_post);
+        if (pos_patches)
+          pos_patches->emplace_back(off_post, 9U);
+      } else {
+        auto &post_kv = e.emit(
+            "attention_exact", "omlx_m5_attention_qk_norm_rope_kv_append_exact",
+            {.width = 32,
+             .height =
+                 U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+            {.width = 32},
+            {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+             state_block.state1, table_ref, attn_pos_ref});
+        const U64 off_post =
+            e.dynamic(post_kv, 9, std::move(post_words), tok_word_post,
+                      pos_word_post);
+        if (pos_patches)
+          pos_patches->emplace_back(off_post, 9U);
+      }
     } else if (fuse_qk_kv_append_affine4_t1) {
       const U32 splits_t1 = split ? ((context_envelope + 511U) / 512U) : 0U;
       const auto lo_t1 =
@@ -5006,53 +5346,138 @@ public:
         const Ref q_sum_ref{split_output.buffer,
                             split_output.offset + lo_t1.q_sum_offset,
                             lo_t1.q_sum_bytes};
-        auto &post_kv = e.emit(
-            "attention_affine4",
-            "omlx_m5_attention_qk_norm_rope_kv_append_pack_q_affine4_g128",
-            {.width = 32,
-             .height =
-                 U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
-            {.width = 32},
-            {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
-             state_block.state1, table_ref, attn_pos_ref, q_half_ref,
-             q_sum_ref});
-        const U64 off_post = e.dynamic(post_kv, 11, std::move(post_words),
-                                       tok_word_post, pos_word_post);
-        if (pos_patches)
-          pos_patches->emplace_back(off_post, 9U);
+        if (use_yarn) {
+          auto &post_kv = e.emit(
+              "attention_affine4",
+              "omlx_m5_attention_qk_norm_rope_kv_append_pack_q_affine4_g128_decoupled_yarn",
+              {.width = 32,
+               .height =
+                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+              {.width = 32},
+              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+               state_block.state1, table_ref, attn_pos_ref, kv_pos_ref,
+               q_half_ref, q_sum_ref, yarn_ref});
+          const U64 off_post = e.dynamic(post_kv, 13, std::move(post_words),
+                                         tok_word_post, pos_word_post);
+          if (pos_patches)
+            pos_patches->emplace_back(off_post, 9U);
+        } else if (decoupled) {
+          auto &post_kv = e.emit(
+              "attention_affine4",
+              "omlx_m5_attention_qk_norm_rope_kv_append_pack_q_affine4_g128_decoupled",
+              {.width = 32,
+               .height =
+                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+              {.width = 32},
+              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+               state_block.state1, table_ref, attn_pos_ref, kv_pos_ref,
+               q_half_ref, q_sum_ref});
+          const U64 off_post = e.dynamic(post_kv, 12, std::move(post_words),
+                                         tok_word_post, pos_word_post);
+          if (pos_patches)
+            pos_patches->emplace_back(off_post, 9U);
+        } else {
+          auto &post_kv = e.emit(
+              "attention_affine4",
+              "omlx_m5_attention_qk_norm_rope_kv_append_pack_q_affine4_g128",
+              {.width = 32,
+               .height =
+                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+              {.width = 32},
+              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+               state_block.state1, table_ref, attn_pos_ref, q_half_ref,
+               q_sum_ref});
+          const U64 off_post = e.dynamic(post_kv, 11, std::move(post_words),
+                                         tok_word_post, pos_word_post);
+          if (pos_patches)
+            pos_patches->emplace_back(off_post, 9U);
+        }
         affine4_q_prepacked = true;
       } else {
-        auto &post_kv = e.emit(
-            "attention_affine4",
-            "omlx_m5_attention_qk_norm_rope_kv_append_affine4_g128",
-            {.width = 32,
-             .height =
-                 U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
-            {.width = 32},
-            {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
-             state_block.state1, table_ref, attn_pos_ref});
-        const U64 off_post = e.dynamic(post_kv, 9, std::move(post_words),
-                                       tok_word_post, pos_word_post);
-        if (pos_patches)
-          pos_patches->emplace_back(off_post, 9U);
+        if (use_yarn) {
+          auto &post_kv = e.emit(
+              "attention_affine4",
+              "omlx_m5_attention_qk_norm_rope_kv_append_affine4_g128_decoupled_yarn",
+              {.width = 32,
+               .height =
+                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+              {.width = 32},
+              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+               state_block.state1, table_ref, attn_pos_ref, kv_pos_ref,
+               yarn_ref});
+          const U64 off_post = e.dynamic(post_kv, 11, std::move(post_words),
+                                         tok_word_post, pos_word_post);
+          if (pos_patches)
+            pos_patches->emplace_back(off_post, 9U);
+        } else if (decoupled) {
+          auto &post_kv = e.emit(
+              "attention_affine4",
+              "omlx_m5_attention_qk_norm_rope_kv_append_affine4_g128_decoupled",
+              {.width = 32,
+               .height =
+                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+              {.width = 32},
+              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+               state_block.state1, table_ref, attn_pos_ref, kv_pos_ref});
+          const U64 off_post = e.dynamic(post_kv, 10, std::move(post_words),
+                                         tok_word_post, pos_word_post);
+          if (pos_patches)
+            pos_patches->emplace_back(off_post, 9U);
+        } else {
+          auto &post_kv = e.emit(
+              "attention_affine4",
+              "omlx_m5_attention_qk_norm_rope_kv_append_affine4_g128",
+              {.width = 32,
+               .height =
+                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+              {.width = 32},
+              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+               state_block.state1, table_ref, attn_pos_ref});
+          const U64 off_post = e.dynamic(post_kv, 9, std::move(post_words),
+                                         tok_word_post, pos_word_post);
+          if (pos_patches)
+            pos_patches->emplace_back(off_post, 9U);
+        }
       }
     } else {
       auto &post =
-          exact_attention
-              ? e.emit("attention_exact", "omlx_m5_attention_qk_norm_rope_exact",
-                       {.width = 32,
-                        .height = U64(t) *
-                                  (c.num_attention_heads + c.num_key_value_heads)},
-                       {.width = 32},
-                       {q_ref, k_ref, q_norm_ref, k_norm_ref, attn_pos_ref})
-              : e.emit("attention_postprocess", "omlx_m5_attention_qk_norm_rope",
-                       {.width = 32,
-                        .height = U64(t) *
-                                  (c.num_attention_heads + c.num_key_value_heads)},
-                       {.width = 32},
-                       {q_ref, k_ref, q_norm_ref, k_norm_ref});
+          use_yarn
+              ? (exact_attention
+                     ? e.emit("attention_exact",
+                              "omlx_m5_attention_qk_norm_rope_exact_yarn",
+                              {.width = 32,
+                               .height = U64(t) * (c.num_attention_heads +
+                                                   c.num_key_value_heads)},
+                              {.width = 32},
+                              {q_ref, k_ref, q_norm_ref, k_norm_ref,
+                               attn_pos_ref, yarn_ref})
+                     : e.emit("attention_postprocess",
+                              "omlx_m5_attention_qk_norm_rope_yarn",
+                              {.width = 32,
+                               .height = U64(t) * (c.num_attention_heads +
+                                                   c.num_key_value_heads)},
+                              {.width = 32},
+                              {q_ref, k_ref, q_norm_ref, k_norm_ref, yarn_ref}))
+              : (exact_attention
+                     ? e.emit("attention_exact",
+                              "omlx_m5_attention_qk_norm_rope_exact",
+                              {.width = 32,
+                               .height = U64(t) * (c.num_attention_heads +
+                                                   c.num_key_value_heads)},
+                              {.width = 32},
+                              {q_ref, k_ref, q_norm_ref, k_norm_ref,
+                               attn_pos_ref})
+                     : e.emit("attention_postprocess",
+                              "omlx_m5_attention_qk_norm_rope",
+                              {.width = 32,
+                               .height = U64(t) * (c.num_attention_heads +
+                                                   c.num_key_value_heads)},
+                              {.width = 32},
+                              {q_ref, k_ref, q_norm_ref, k_norm_ref}));
+      const U32 post_param_idx =
+          (exact_attention ? 5U : 4U) + (use_yarn ? 1U : 0U);
       const U64 off_post = e.dynamic(
-          post, exact_attention ? 5 : 4,
+          post, post_param_idx,
           words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
                  U32(c.head_dim),
                  U32(std::llround(c.head_dim * c.partial_rotary_factor)), t,
@@ -5062,6 +5487,28 @@ public:
           tok_word_post, pos_word_post);
       if (pos_patches)
         pos_patches->emplace_back(off_post, 9U);
+    }
+
+    if (decoupled && page_score_kernels_ready_ &&
+        state_block.kv_tail_q_ring.buffer != nullptr && t > 0U) {
+      const U32 obs_w = std::min<U32>(t, kKvTailObsWindow);
+      const std::optional<U32> tok_word_cap =
+          dynamic_tokens ? std::optional<U32>{5U} : std::optional<U32>{};
+      const std::optional<U32> pos_word_cap =
+          pos_placeholder.has_value() ? std::optional<U32>{}
+                                      : std::optional<U32>{6U};
+      auto &cap = e.emit(
+          "attention_page_score", "omlx_m5_capture_tail_queries_ring_bf16",
+          {.width = 128U, .height = U64(obs_w) * U64(c.num_attention_heads)},
+          {.width = 128U}, {q_ref, state_block.kv_tail_q_ring});
+      const U64 off_cap = e.dynamic(
+          cap, 2,
+          words({U32(c.num_attention_heads), U32(c.head_dim), q_out,
+                 q_head_stride, 0U, t, pos_init, obs_w, kKvTailRingRows}),
+          tok_word_cap, pos_word_cap);
+      if (pos_patches) {
+        pos_patches->emplace_back(off_cap, 6U);
+      }
     }
 
     auto params = words({U32(c.num_attention_heads),
@@ -5086,7 +5533,7 @@ public:
 
     const ChunkAttentionRoute default_attn_route =
         (sage2_enabled_ && t >= kFlashNaxPrefillMinTokens && c.head_dim == 256 &&
-         attn_pos_ref.buffer != nullptr && sage2_kv_ws_.buffer != nullptr)
+         kv_pos_ref.buffer != nullptr && sage2_kv_ws_.buffer != nullptr)
             ? ((minference_enabled_ &&
                 context_envelope >= kMInferenceMinContextTokens)
                    ? ChunkAttentionRoute::Sage2MInference
@@ -5100,13 +5547,14 @@ public:
         if (!fuse_qk_kv_append_affine4_t1) {
           emit_paged_kv_append_affine4_g128(
               e, c, t, k_ref, v_ref, state_block.state0, state_block.state1,
-              table_ref, params, tok_word_attn, pos_word_attn, pos_patches);
+              table_ref, params, tok_word_attn, pos_word_attn, kv_pos_patches,
+              decoupled);
         }
         if (!split && !pos_placeholder.has_value() && dynamic_tokens &&
             eff_attn_route != ChunkAttentionRoute::ExactNax &&
             sage2_enabled_ && sage2_kv_ws_.buffer != nullptr &&
             t >= kFlashNaxPrefillMinTokens && c.head_dim == 256 &&
-            attn_pos_ref.buffer != nullptr) {
+            kv_pos_ref.buffer != nullptr) {
           const bool use_minf =
               (eff_attn_route == ChunkAttentionRoute::Sage2MInference) &&
               minference_enabled_ &&
@@ -5115,9 +5563,10 @@ public:
           emit_paged_flash_prefill_sage2(
               e, c, t, context_envelope, /*is_affine4=*/true, use_minf, q_ref,
               gate_ref, state_block.state0, state_block.state1, mix_ref,
-              table_ref, attn_pos_ref, params, sage2_kv_ws_,
+              table_ref, kv_pos_ref, params, sage2_kv_ws_,
               sage2_kv_ws_layout_,
-              use_minf ? std::optional<Ref>{minference_scratch} : std::nullopt);
+              use_minf ? std::optional<Ref>{minference_scratch} : std::nullopt,
+              std::nullopt, decoupled);
           e.profile.used_sage2 = true;
           if (use_minf) {
             e.profile.used_minference = true;
@@ -5141,30 +5590,37 @@ public:
             emit_paged_attention_affine4_g128(
                 e, c, t, /*split=*/true, context_envelope, slot_max_context,
                 slot_pool.physical_pages(), q_ref, gate_ref, state_block.state0,
-                state_block.state1, mix_ref, table_ref, attn_pos_ref, split_max,
+                state_block.state1, mix_ref, table_ref, kv_pos_ref, split_max,
                 split_sum, split_output, std::move(params), tok_word_attn,
-                pos_word_attn, pos_patches, affine4_q_prepacked);
+                pos_word_attn, kv_pos_patches, affine4_q_prepacked, decoupled);
           } else if (flash_nax_prefill_runtime_eligible(context, libraries,
                                                         U32(c.head_dim))) {
             emit_paged_flash_prefill_affine4_g128(
                 e, c, t, q_ref, gate_ref, state_block.state0,
-                state_block.state1, mix_ref, table_ref, attn_pos_ref,
-                std::move(params));
+                state_block.state1, mix_ref, table_ref, kv_pos_ref,
+                std::move(params), decoupled);
           } else {
             emit_paged_attention_affine4_g128(
                 e, c, t, /*split=*/false, context_envelope, slot_max_context,
                 slot_pool.physical_pages(), q_ref, gate_ref, state_block.state0,
-                state_block.state1, mix_ref, table_ref, attn_pos_ref, split_max,
+                state_block.state1, mix_ref, table_ref, kv_pos_ref, split_max,
                 split_sum, split_output, std::move(params), tok_word_attn,
-                pos_word_attn, pos_patches, affine4_q_prepacked);
+                pos_word_attn, kv_pos_patches, affine4_q_prepacked, decoupled);
           }
         } else {
           emit_paged_attention_affine4_g128(
               e, c, t, split, context_envelope, slot_max_context,
               slot_pool.physical_pages(), q_ref, gate_ref, state_block.state0,
-              state_block.state1, mix_ref, table_ref, attn_pos_ref, split_max,
+              state_block.state1, mix_ref, table_ref, kv_pos_ref, split_max,
               split_sum, split_output, std::move(params), tok_word_attn,
-              pos_word_attn, pos_patches, affine4_q_prepacked);
+              pos_word_attn, kv_pos_patches, affine4_q_prepacked, decoupled);
+          if (split && !pos_placeholder.has_value()) {
+            const U32 ps_splits = e.profile.split_count;
+            const U32 ps_split_tok = 512U;
+            const bool ps_is_log2 = (c.head_dim == 256);
+            emit_split_lse_page_score(e, c, t, ps_splits, ps_split_tok,
+                                      ps_is_log2, dynamic_tokens);
+          }
         }
       } else {
         auto &app = e.emit(
@@ -5172,8 +5628,8 @@ public:
             {.width = 32U, .height = U64(t) * c.num_key_value_heads},
             {.width = 32U},
             {k_ref, v_ref, state_block.state0, state_block.state1, table_ref});
-        const U64 off_app =
-            e.dynamic(app, 5, params, tok_word_attn, pos_word_attn);
+        const U64 off_app = dynamic_attn_pos(e, app, 5, params, tok_word_attn,
+                                             pos_word_attn, decoupled);
         auto &att = e.emit(
             "qwen_forward",
             "omlx_m5_forward_paged_causal_attention_affine4_exact",
@@ -5182,16 +5638,17 @@ public:
             {q_ref, gate_ref, state_block.state0, state_block.state1, mix_ref,
              table_ref});
         const U64 off_att =
-            e.dynamic(att, 6, std::move(params), tok_word_attn, pos_word_attn);
+            dynamic_attn_pos(e, att, 6, std::move(params), tok_word_attn,
+                             pos_word_attn, decoupled);
         e.profile.attention_kernel =
             "omlx_m5_forward_paged_causal_attention_affine4_exact";
         e.profile.attention_grid = att.grid;
         e.profile.attention_numeric_contract_id =
             "paged.simd32.affine4_g128.ordered_softmax.v1";
         e.profile.attention_row_exact_eligible = true;
-        if (pos_patches) {
-          pos_patches->emplace_back(off_app, 4U);
-          pos_patches->emplace_back(off_att, 4U);
+        if (kv_pos_patches) {
+          kv_pos_patches->emplace_back(off_app, 4U);
+          kv_pos_patches->emplace_back(off_att, 4U);
         }
       }
       return;
@@ -5202,16 +5659,16 @@ public:
                             {.width = U64(t) * kv}, {.width = 128},
                             {k_ref, v_ref, state_block.state0,
                              state_block.state1, table_ref});
-      const U64 off_app =
-          e.dynamic(append, 5, params, tok_word_attn, pos_word_attn);
-      if (pos_patches)
-        pos_patches->emplace_back(off_app, 4U);
+      const U64 off_app = dynamic_attn_pos(e, append, 5, params, tok_word_attn,
+                                           pos_word_attn, decoupled);
+      if (kv_pos_patches)
+        kv_pos_patches->emplace_back(off_app, 4U);
     }
 
     if (!pos_placeholder.has_value() && dynamic_tokens && !split &&
         eff_attn_route != ChunkAttentionRoute::ExactNax && sage2_enabled_ &&
         sage2_kv_ws_.buffer != nullptr && t >= kFlashNaxPrefillMinTokens &&
-        c.head_dim == 256 && attn_pos_ref.buffer != nullptr) {
+        c.head_dim == 256 && kv_pos_ref.buffer != nullptr) {
       const bool use_minf =
           (eff_attn_route == ChunkAttentionRoute::Sage2MInference) &&
           minference_enabled_ &&
@@ -5220,8 +5677,9 @@ public:
       emit_paged_flash_prefill_sage2(
           e, c, t, context_envelope, /*is_affine4=*/false, use_minf, q_ref,
           gate_ref, state_block.state0, state_block.state1, mix_ref, table_ref,
-          attn_pos_ref, params, sage2_kv_ws_, sage2_kv_ws_layout_,
-          use_minf ? std::optional<Ref>{minference_scratch} : std::nullopt);
+          kv_pos_ref, params, sage2_kv_ws_, sage2_kv_ws_layout_,
+          use_minf ? std::optional<Ref>{minference_scratch} : std::nullopt,
+          std::nullopt, decoupled);
       e.profile.used_sage2 = true;
       if (use_minf) {
         e.profile.used_minference = true;
@@ -5231,7 +5689,7 @@ public:
     }
     if (!pos_placeholder.has_value() && dynamic_tokens && !split &&
         (!exact_attention || c.hidden_size >= 1024) && flash_nax_prefill_ &&
-        t >= kFlashNaxPrefillMinTokens && attn_pos_ref.buffer != nullptr &&
+        t >= kFlashNaxPrefillMinTokens && kv_pos_ref.buffer != nullptr &&
         flash_nax_prefill_runtime_eligible(context, libraries,
                                            U32(c.head_dim))) {
       if (c.head_dim == 256 && split_attention_enabled && exact_attention &&
@@ -5272,18 +5730,18 @@ public:
           emit_paged_split_attention_exact_1pass_gqa(
               e, context, libraries, c, t, tail_splits, q_ref, gate_ref,
               state_block.state0, state_block.state1, mix_ref, table_ref,
-              split_max, split_sum, split_output, attn_pos_ref,
-              std::move(split_params), tok_word_attn, pos_word_attn);
+              split_max, split_sum, split_output, kv_pos_ref,
+              std::move(split_params), tok_word_attn, pos_word_attn, decoupled);
           return;
         }
       }
       emit_paged_flash_prefill_nax(e, c, t, q_ref, gate_ref,
                                    state_block.state0, state_block.state1,
-                                   mix_ref, table_ref, attn_pos_ref,
-                                   std::move(params));
+                                   mix_ref, table_ref, kv_pos_ref,
+                                   std::move(params), decoupled);
       return;
     }
-    if (split && exact_attention && attn_pos_ref.buffer != nullptr) {
+    if (split && exact_attention && kv_pos_ref.buffer != nullptr) {
       if (strict_two_pass_attn_) {
         const U32 splits = (context_envelope + 511) / 512;
         if (!splits || U64(t) * c.num_attention_heads * splits * 4 >
@@ -5300,8 +5758,8 @@ public:
                    gate_tok_stride, gate_head_stride, splits, 512});
         emit_paged_split_attention_exact_gqa(
             e, c, t, splits, q_ref, gate_ref, state_block.state0,
-            state_block.state1, mix_ref, table_ref, split_max, attn_pos_ref,
-            std::move(split_params), tok_word_attn, pos_word_attn);
+            state_block.state1, mix_ref, table_ref, split_max, kv_pos_ref,
+            std::move(split_params), tok_word_attn, pos_word_attn, decoupled);
       } else {
         const U32 chunk_tokens =
             exact_attention_split_chunk_tokens(slot_max_context, 0U);
@@ -5325,8 +5783,12 @@ public:
         emit_paged_split_attention_exact_1pass_gqa(
             e, context, libraries, c, t, splits, q_ref, gate_ref,
             state_block.state0, state_block.state1, mix_ref, table_ref,
-            split_max, split_sum, split_output, attn_pos_ref,
-            std::move(split_params), tok_word_attn, pos_word_attn);
+            split_max, split_sum, split_output, kv_pos_ref,
+            std::move(split_params), tok_word_attn, pos_word_attn, decoupled);
+        if (!pos_placeholder.has_value()) {
+          emit_split_lse_page_score(e, c, t, splits, chunk_tokens,
+                                    /*is_log2=*/false, dynamic_tokens);
+        }
       }
       return;
     }
@@ -5335,7 +5797,7 @@ public:
       emit_paged_causal_attention_exact_gqa(
           e, context, libraries, c, t, strict_two_pass_attn_, q_ref, gate_ref,
           state_block.state0, state_block.state1, mix_ref, table_ref,
-          attn_pos_ref, std::move(params));
+          kv_pos_ref, std::move(params), decoupled);
       return;
     }
 
@@ -5382,16 +5844,43 @@ public:
                                  gate_head_stride,
                                  splits,
                                  chunk_tokens});
-      auto &partial = e.emit(
-          "attention_split_kv", "omlx_m5_paged_attention_split_partial",
-          {.width = U64(splits) * 32, .height = U64(t) * c.num_attention_heads},
-          {.width = 32},
-          {q_ref, state_block.state0, state_block.state1, split_max, split_sum,
-           split_output, table_ref});
-      e.profile.attention_kernel = "omlx_m5_paged_attention_split_partial";
-      e.profile.attention_grid = partial.grid;
-      const U64 off_p =
-          e.dynamic(partial, 7, split_params, tok_word_attn, pos_word_attn);
+      if (decoupled && !pos_placeholder.has_value()) {
+        auto decoupled_split_params =
+            words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
+                   U32(c.head_dim), t, pos_init, slot_max_context, 64,
+                   slot_pool.physical_pages(), q_out, q_head_stride, kv, kv,
+                   gate_tok_stride, gate_head_stride, splits, chunk_tokens,
+                   pos_init, pos_init + t});
+        auto &partial = e.emit(
+            "attention_split_kv",
+            "omlx_m5_paged_attention_split_partial_decoupled",
+            {.width = U64(splits) * 32,
+             .height = U64(t) * c.num_attention_heads},
+            {.width = 32},
+            {q_ref, state_block.state0, state_block.state1, split_max,
+             split_sum, split_output, table_ref});
+        e.profile.attention_kernel =
+            "omlx_m5_paged_attention_split_partial_decoupled";
+        e.profile.attention_grid = partial.grid;
+        (void)e.dynamic(partial, 7, std::move(decoupled_split_params),
+                        tok_word_attn, std::optional<U32>{16U}, 1U,
+                        std::optional<U32>{4U}, std::optional<U32>{17U});
+      } else {
+        auto &partial = e.emit(
+            "attention_split_kv", "omlx_m5_paged_attention_split_partial",
+            {.width = U64(splits) * 32,
+             .height = U64(t) * c.num_attention_heads},
+            {.width = 32},
+            {q_ref, state_block.state0, state_block.state1, split_max,
+             split_sum, split_output, table_ref});
+        e.profile.attention_kernel = "omlx_m5_paged_attention_split_partial";
+        e.profile.attention_grid = partial.grid;
+        const U64 off_p = dynamic_attn_pos(e, partial, 7, split_params,
+                                           tok_word_attn, pos_word_attn,
+                                           decoupled);
+        if (kv_pos_patches)
+          kv_pos_patches->emplace_back(off_p, 4U);
+      }
       auto &merge =
           e.emit("attention_split_kv", "omlx_m5_paged_attention_split_merge",
                  {.width = 32, .height = U64(t) * c.num_attention_heads},
@@ -5399,11 +5888,14 @@ public:
                  {gate_ref, split_max, split_sum, split_output, mix_ref});
       e.profile.attention_merge_kernel = "omlx_m5_paged_attention_split_merge";
       e.profile.attention_merge_grid = merge.grid;
-      const U64 off_m = e.dynamic(merge, 5, std::move(split_params),
-                                  tok_word_attn, pos_word_attn);
-      if (pos_patches) {
-        pos_patches->emplace_back(off_p, 4U);
-        pos_patches->emplace_back(off_m, 4U);
+      const U64 off_m =
+          dynamic_attn_pos(e, merge, 5, std::move(split_params), tok_word_attn,
+                           pos_word_attn, decoupled);
+      if (kv_pos_patches)
+        kv_pos_patches->emplace_back(off_m, 4U);
+      if (!pos_placeholder.has_value()) {
+        emit_split_lse_page_score(e, c, t, splits, chunk_tokens,
+                                  /*is_log2=*/false, dynamic_tokens);
       }
     } else {
       const char *exact_fn = strict_two_pass_attn_
@@ -5426,7 +5918,7 @@ public:
                        {.width = 32, .height = U64(t) * c.num_attention_heads},
                        {.width = 32, .height = tptg_y},
                        {q_ref, gate_ref, state_block.state0, state_block.state1,
-                        mix_ref, table_ref, attn_pos_ref})
+                        mix_ref, table_ref, kv_pos_ref})
               : e.emit("attention_postprocess", "omlx_m5_paged_causal_attention",
                        {.width = 32, .height = U64(t) * c.num_attention_heads},
                        {.width = 32},
@@ -5435,10 +5927,11 @@ public:
       e.profile.attention_kernel =
           exact_attention ? exact_fn : "omlx_m5_paged_causal_attention";
       e.profile.attention_grid = attn.grid;
-      const U64 off_att = e.dynamic(attn, exact_attention ? 7 : 6, params,
-                                    tok_word_attn, pos_word_attn);
-      if (pos_patches)
-        pos_patches->emplace_back(off_att, 4U);
+      const U64 off_att = dynamic_attn_pos(e, attn, exact_attention ? 7 : 6,
+                                           params, tok_word_attn, pos_word_attn,
+                                           decoupled);
+      if (kv_pos_patches)
+        kv_pos_patches->emplace_back(off_att, 4U);
       if (exact_attention) {
         e.profile.attention_numeric_contract_id =
             strict_two_pass_attn_
@@ -5457,7 +5950,8 @@ public:
                  bool input_is_a8 = false,
                  std::optional<ChunkAttentionRoute> attn_route_override =
                      std::nullopt,
-                 bool input_is_a4 = false) {
+                 bool input_is_a4 = false,
+                 Ref custom_active_kv_pos = {}) {
     const U32 t = e.profile.capacity;
     e.mark_sublayer("linear_attn_qkv", U16(block.layer_index));
     Ref q_ref = query, k_ref = key, v_ref = value;
@@ -5714,7 +6208,9 @@ public:
         v_ref, mixer,
         custom_attn_pos.buffer ? custom_attn_pos : attention_positions, t,
         split, context_envelope, true, std::nullopt, nullptr,
-        attn_route_override);
+        attn_route_override,
+        custom_active_kv_pos.buffer ? custom_active_kv_pos
+                                    : active_kv_positions);
     e.mark_sublayer("linear_attn_o", U16(block.layer_index));
     if (input_is_a4 &&
         try_linear_w4a4_base(e, block.get("attention_o"), mixer, delta, h, q)) {
@@ -7000,11 +7496,36 @@ public:
       std::optional<U32> *io_sq_slot = nullptr,
       Ref norm_in_override = {}, Ref delta_out_override = {},
       Ref cache_override = {},
-      std::vector<std::pair<U64, U32>> *pos_patches_out = nullptr) {
+      std::vector<std::pair<U64, U32>> *pos_patches_out = nullptr,
+      Ref table_override = {},
+      std::vector<std::pair<U64, U32>> *active_kv_patches_out = nullptr,
+      Ref tail_q_ring_override = {}, Ref rope_yarn_table_override = {}) {
     const U32 t = explicit_t.value_or(e.profile.capacity);
     const Ref x_in = norm_in_override.buffer ? norm_in_override : norm;
     const Ref y_out = delta_out_override.buffer ? delta_out_override : delta;
     const Ref latent_cache = cache_override.buffer ? cache_override : block.state0;
+    const Ref tail_q_ring_ref = tail_q_ring_override.buffer
+                                    ? tail_q_ring_override
+                                    : block.kv_tail_q_ring;
+    const Ref mla_yarn_ref = rope_yarn_table_override.buffer
+                                 ? rope_yarn_table_override
+                                 : rope_yarn_table_ref_;
+    const bool use_mla_yarn =
+        rope_yarn_enabled_ && (mla_yarn_ref.buffer != nullptr);
+    const bool use_paged_mla =
+        mla_paged_active_ &&
+        (table_override.buffer != nullptr || page_pool != nullptr);
+    const Ref mla_table_ref =
+        use_paged_mla
+            ? (table_override.buffer
+                   ? table_override
+                   : Ref{&page_pool->table_buffer(), 0,
+                         page_pool->table_buffer().size()})
+            : Ref{};
+    auto *mla_kv_patches =
+        (use_paged_mla && active_kv_patches_out != nullptr)
+            ? active_kv_patches_out
+            : pos_patches_out;
     if (io_sq_slot != nullptr && io_sq_slot->has_value()) {
       normalize(e, block.get("input_norm"), hidden, norm, explicit_t);
       *io_sq_slot = std::nullopt;
@@ -7049,23 +7570,91 @@ public:
 
     // Split kv_a -> RMSNorm(c_kv) + RoPE(k_pe) -> Compressed Latent KV Cache + RoPE(q_pe).
     e.mark_sublayer("mla_attention", U16(block.layer_index));
-    auto &snr = e.emit(
-        "mla_attention", "omlx_m5_mla_split_norm_rope_cache",
-        {.width = 32U, .height = U64(t) * (num_heads + 1U)}, {.width = 32U},
-        {query, mla_kv_a_ref, direct(block.get("mla_kv_a_norm"), kv_rank),
-         mla_c_kv_ref, latent_cache});
-    const U64 snr_off = e.dynamic(
-        snr, 5,
-        words({num_heads, d_nope, d_rope, kv_rank, t, 0U,
-               config.rope_interleaved ? 1U : 0U,
-               word(float(config.rms_norm_eps)),
-               word(float(config.rope_theta)),
-               word(normalization_weight_offset)}),
-        dynamic_t ? std::optional<U32>{4U} : std::optional<U32>{},
-        pos_patches_out == nullptr ? std::optional<U32>{5U}
-                                   : std::optional<U32>{});
-    if (pos_patches_out != nullptr) {
-      pos_patches_out->emplace_back(snr_off, 5U);
+    if (use_paged_mla) {
+      auto &snr =
+          use_mla_yarn
+              ? e.emit("mla_attention",
+                       "omlx_m5_mla_split_norm_rope_cache_paged_yarn",
+                       {.width = 32U, .height = U64(t) * (num_heads + 1U)},
+                       {.width = 32U},
+                       {query, mla_kv_a_ref,
+                        direct(block.get("mla_kv_a_norm"), kv_rank),
+                        mla_c_kv_ref, latent_cache, mla_table_ref,
+                        mla_yarn_ref})
+              : e.emit("mla_attention",
+                       "omlx_m5_mla_split_norm_rope_cache_paged",
+                       {.width = 32U, .height = U64(t) * (num_heads + 1U)},
+                       {.width = 32U},
+                       {query, mla_kv_a_ref,
+                        direct(block.get("mla_kv_a_norm"), kv_rank),
+                        mla_c_kv_ref, latent_cache, mla_table_ref});
+      const U64 snr_off = e.dynamic(
+          snr, use_mla_yarn ? 7 : 6,
+          words({num_heads, d_nope, d_rope, kv_rank, t, 0U, 0U, 64U,
+                 config.rope_interleaved ? 1U : 0U,
+                 word(float(config.rms_norm_eps)),
+                 word(float(config.rope_theta)),
+                 word(normalization_weight_offset)}),
+          dynamic_t ? std::optional<U32>{4U} : std::optional<U32>{},
+          pos_patches_out == nullptr ? std::optional<U32>{5U}
+                                     : std::optional<U32>{},
+          1U,
+          pos_patches_out == nullptr ? std::optional<U32>{6U}
+                                     : std::optional<U32>{});
+      if (pos_patches_out != nullptr) {
+        pos_patches_out->emplace_back(snr_off, 5U);
+      }
+      if (mla_kv_patches != nullptr) {
+        mla_kv_patches->emplace_back(snr_off, 6U);
+      }
+      if (page_score_kernels_ready_ && tail_q_ring_ref.buffer != nullptr &&
+          t > 0U) {
+        const U32 obs_w = std::min<U32>(t, kKvTailObsWindow);
+        const U32 mla_hd = d_nope + d_rope;
+        auto &cap = e.emit(
+            "attention_page_score", "omlx_m5_capture_tail_queries_ring_bf16",
+            {.width = 128U, .height = U64(obs_w) * U64(num_heads)},
+            {.width = 128U}, {query, tail_q_ring_ref});
+        const U64 cap_off = e.dynamic(
+            cap, 2,
+            words({num_heads, mla_hd, mla_q, mla_hd, 0U, t, 0U, obs_w,
+                   kKvTailRingRows}),
+            dynamic_t ? std::optional<U32>{5U} : std::optional<U32>{},
+            pos_patches_out == nullptr ? std::optional<U32>{6U}
+                                       : std::optional<U32>{});
+        if (pos_patches_out != nullptr) {
+          pos_patches_out->emplace_back(cap_off, 6U);
+        }
+      }
+    } else {
+      auto &snr =
+          use_mla_yarn
+              ? e.emit("mla_attention",
+                       "omlx_m5_mla_split_norm_rope_cache_yarn",
+                       {.width = 32U, .height = U64(t) * (num_heads + 1U)},
+                       {.width = 32U},
+                       {query, mla_kv_a_ref,
+                        direct(block.get("mla_kv_a_norm"), kv_rank),
+                        mla_c_kv_ref, latent_cache, mla_yarn_ref})
+              : e.emit("mla_attention", "omlx_m5_mla_split_norm_rope_cache",
+                       {.width = 32U, .height = U64(t) * (num_heads + 1U)},
+                       {.width = 32U},
+                       {query, mla_kv_a_ref,
+                        direct(block.get("mla_kv_a_norm"), kv_rank),
+                        mla_c_kv_ref, latent_cache});
+      const U64 snr_off = e.dynamic(
+          snr, use_mla_yarn ? 6 : 5,
+          words({num_heads, d_nope, d_rope, kv_rank, t, 0U,
+                 config.rope_interleaved ? 1U : 0U,
+                 word(float(config.rms_norm_eps)),
+                 word(float(config.rope_theta)),
+                 word(normalization_weight_offset)}),
+          dynamic_t ? std::optional<U32>{4U} : std::optional<U32>{},
+          pos_patches_out == nullptr ? std::optional<U32>{5U}
+                                     : std::optional<U32>{});
+      if (pos_patches_out != nullptr) {
+        pos_patches_out->emplace_back(snr_off, 5U);
+      }
     }
 
     const float attn_scale = 1.0F / std::sqrt(float(d_nope + d_rope));
@@ -7076,14 +7665,26 @@ public:
     if (use_prefill_expand) {
       // Prefill (M >= 32, pos == 0): full W4A8 INT8xINT8 NAX kv_b_proj expansion.
       emit_lin(kvb_w, mla_c_kv_ref, mla_kv_b_out_ref, mla_kv_b_out, kv_rank);
-      auto &pref = e.emit(
-          "mla_attention", "omlx_m5_mla_prefill_expanded_attention",
-          {.width = 32U, .height = U64(t) * num_heads}, {.width = 32U},
-          {query, mla_kv_b_out_ref, latent_cache, mixer});
-      e.dynamic(pref, 4,
-                words({num_heads, d_nope, d_rope, d_v, kv_rank, t, 0U, 0U,
-                       word(attn_scale)}),
-                std::optional<U32>{5U}, std::optional<U32>{6U});
+      if (use_paged_mla) {
+        auto &pref = e.emit(
+            "mla_attention", "omlx_m5_mla_prefill_expanded_attention_paged",
+            {.width = 32U, .height = U64(t) * num_heads}, {.width = 32U},
+            {query, mla_kv_b_out_ref, latent_cache, mixer, mla_table_ref});
+        e.dynamic(pref, 5,
+                  words({num_heads, d_nope, d_rope, d_v, kv_rank, t, 0U, 0U,
+                         64U, 0U, word(attn_scale), 1U, 512U}),
+                  std::optional<U32>{5U}, std::optional<U32>{6U}, 1U,
+                  std::optional<U32>{7U});
+      } else {
+        auto &pref = e.emit(
+            "mla_attention", "omlx_m5_mla_prefill_expanded_attention",
+            {.width = 32U, .height = U64(t) * num_heads}, {.width = 32U},
+            {query, mla_kv_b_out_ref, latent_cache, mixer});
+        e.dynamic(pref, 4,
+                  words({num_heads, d_nope, d_rope, d_v, kv_rank, t, 0U, 0U,
+                         word(attn_scale)}),
+                  std::optional<U32>{5U}, std::optional<U32>{6U});
+      }
     }
 
     // Decode (M = 1..16) & continuation chunk (pos > 0): zero-extra-VRAM Matrix Absorption.
@@ -7115,19 +7716,43 @@ public:
       pos_patches_out->emplace_back(abs_off, 6U);
     }
 
-    auto &lat_att = e.emit(
-        "mla_attention", "omlx_m5_mla_latent_attention",
-        {.width = 32U, .height = U64(t) * num_heads}, {.width = 32U},
-        {mla_q_abs_ref, query, latent_cache, mla_latent_ctx_ref});
-    const U64 lat_off = e.dynamic(
-        lat_att, 4,
-        words({num_heads, d_nope, d_rope, d_v, kv_rank, t, 0U, only_nz,
-               word(attn_scale)}),
-        dynamic_t ? std::optional<U32>{5U} : std::optional<U32>{},
-        pos_patches_out == nullptr ? std::optional<U32>{6U}
-                                   : std::optional<U32>{});
-    if (pos_patches_out != nullptr) {
-      pos_patches_out->emplace_back(lat_off, 6U);
+    if (use_paged_mla) {
+      auto &lat_att = e.emit(
+          "mla_attention", "omlx_m5_mla_latent_attention_paged",
+          {.width = 32U, .height = U64(t) * num_heads}, {.width = 32U},
+          {mla_q_abs_ref, query, latent_cache, mla_latent_ctx_ref,
+           mla_table_ref});
+      const U64 lat_off = e.dynamic(
+          lat_att, 5,
+          words({num_heads, d_nope, d_rope, d_v, kv_rank, t, 0U, 0U, 64U,
+                 only_nz, word(attn_scale), 1U, 512U}),
+          dynamic_t ? std::optional<U32>{5U} : std::optional<U32>{},
+          pos_patches_out == nullptr ? std::optional<U32>{6U}
+                                     : std::optional<U32>{},
+          1U,
+          pos_patches_out == nullptr ? std::optional<U32>{7U}
+                                     : std::optional<U32>{});
+      if (pos_patches_out != nullptr) {
+        pos_patches_out->emplace_back(lat_off, 6U);
+      }
+      if (mla_kv_patches != nullptr) {
+        mla_kv_patches->emplace_back(lat_off, 7U);
+      }
+    } else {
+      auto &lat_att = e.emit(
+          "mla_attention", "omlx_m5_mla_latent_attention",
+          {.width = 32U, .height = U64(t) * num_heads}, {.width = 32U},
+          {mla_q_abs_ref, query, latent_cache, mla_latent_ctx_ref});
+      const U64 lat_off = e.dynamic(
+          lat_att, 4,
+          words({num_heads, d_nope, d_rope, d_v, kv_rank, t, 0U, only_nz,
+                 word(attn_scale)}),
+          dynamic_t ? std::optional<U32>{5U} : std::optional<U32>{},
+          pos_patches_out == nullptr ? std::optional<U32>{6U}
+                                     : std::optional<U32>{});
+      if (pos_patches_out != nullptr) {
+        pos_patches_out->emplace_back(lat_off, 6U);
+      }
     }
 
     auto &proj_v = e.emit(
@@ -8016,6 +8641,8 @@ public:
                                                                           : "0") +
         (strict_two_pass_attn_ ? ".s2p1" : "") +
         (flash_nax_prefill_ ? ".fnax1" : "") +
+        (kv_accel_decoupled_ ? ".kva1" : "") +
+        (mla_paged_active_ ? ".mlap1" : "") +
         (gdn_chunk_nax_enabled_
              ? ".gdnck2m" + std::to_string(gdn_chunk_nax_min_tokens())
              : "") +
@@ -8090,6 +8717,9 @@ public:
     if (minference_enabled_) {
       key += ".minf1";
     }
+    if (rope_yarn_enabled_) {
+      key += ".yarn1";
+    }
     if (config.is_mla || config.first_k_dense_replace > 0 ||
         config.moe_scoring_func != "softmax") {
       key += ".mla" + std::to_string(config.kv_lora_rank) + "_" +
@@ -8114,7 +8744,8 @@ public:
                   Ref feed_next_token = {}, std::string key_tag = {},
                   bool trunk_only = false, Ref custom_token_ids = {},
                   std::optional<ChunkAttentionRoute> attn_route_override =
-                      std::nullopt) {
+                      std::nullopt,
+                  Ref custom_active_kv_pos = {}) {
     Encoder e(
         context, libraries, t,
         (verify ? "qwen.verify" : "qwen.forward") +
@@ -8356,7 +8987,8 @@ public:
                   layer_fuse ? &pending_sq_slot : nullptr,
                   layer_fuse ? std::optional<U32>{2U * layer_index}
                              : std::optional<U32>{},
-                  layer_w4a8, attn_route_override, layer_w4a4);
+                  layer_w4a8, attn_route_override, layer_w4a4,
+                  custom_active_kv_pos);
       else if (block.type == LayerType::mla_attention)
         mla_attention(e, block, layer_w4a8, layer_w4a4, {},
                       layer_fuse ? &pending_sq_slot : nullptr);
@@ -8683,17 +9315,36 @@ public:
     e.constant(d, 2, words({U32(bytes)}));
   }
 
+  [[nodiscard]] bool block_uses_kv_page_pool(const Block &blk) const noexcept {
+    return blk.type == LayerType::full_attention ||
+           (mla_paged_active_ && blk.type == LayerType::mla_attention);
+  }
+
+  [[nodiscard]] U32 current_active_kv_tokens() const noexcept {
+    return page_pool ? page_pool->active_kv_tokens() : next_position;
+  }
+
+  [[nodiscard]] U32 kv_cow_words16_per_page() const {
+    if (config.full_attention_layers() > 0) {
+      return kv_copy_words16_per_page(kv_format_, 64U,
+                                      U32(config.num_key_value_heads),
+                                      U32(config.head_dim));
+    }
+    return 64U * mla_latent;
+  }
+
   Profile compile_kv_cow() {
-    const U32 words16_per_page = kv_copy_words16_per_page(
-        kv_format_, 64U, U32(config.num_key_value_heads), U32(config.head_dim));
+    const U32 words16_per_page = kv_cow_words16_per_page();
     Encoder e(context, libraries, 1, "qwen.kv_cow" + plan_key_suffix());
     U64 offset = 0;
     for (const auto &block : blocks) {
-      if (block.type != LayerType::full_attention)
+      if (!block_uses_kv_page_pool(block))
         continue;
+      const Ref second_plane =
+          (block.type == LayerType::full_attention) ? block.state1 : block.state0;
       auto &d = e.emit("qwen_forward", "omlx_m5_forward_kv_page_copy_words16",
                        {.width = words16_per_page}, {.width = 128},
-                       {block.state0, block.state1});
+                       {block.state0, second_plane});
       offset = e.dynamic(d, 2, words({0, 0, words16_per_page}));
     }
     e.profile.sampling_offset = offset;
@@ -8704,8 +9355,7 @@ public:
     if (copies.empty() || !page_pool)
       return;
     const U32 physical = page_pool->physical_pages();
-    const U32 words16_per_page = kv_copy_words16_per_page(
-        kv_format_, 64U, U32(config.num_key_value_heads), U32(config.head_dim));
+    const U32 words16_per_page = kv_cow_words16_per_page();
     for (const auto move : copies) {
       if (move.source >= physical || move.destination >= physical ||
           move.source == move.destination)
@@ -8826,6 +9476,7 @@ public:
     U32 slice_index = 0;
     U64 offset = 0;
     U32 word = 0;
+    PatchPositionKind kind = PatchPositionKind::LogicalRope;
     bool operator==(const PackedSlotPosPatch &) const = default;
   };
   struct PackedShapeKey {
@@ -8929,9 +9580,10 @@ public:
     std::vector<PackedSlotPosPatch> pos_patches;
     std::vector<U64> sample_opt_offsets;
     auto add_slot_patches =
-        [&](U32 b_idx, const std::vector<std::pair<U64, U32>> &raw) {
+        [&](U32 b_idx, const std::vector<std::pair<U64, U32>> &raw,
+            PatchPositionKind kind = PatchPositionKind::LogicalRope) {
           for (const auto &[off, wd] : raw) {
-            const PackedSlotPosPatch patch{b_idx, off, wd};
+            const PackedSlotPosPatch patch{b_idx, off, wd, kind};
             if (std::ranges::find(pos_patches, patch) == pos_patches.end()) {
               pos_patches.push_back(patch);
             }
@@ -9432,15 +10084,92 @@ public:
                                   word(normalization_weight_offset)};
           post_w.insert(post_w.end(), row_offs_8.begin(), row_offs_8.end());
           post_w.insert(post_w.end(), widths_8.begin(), widths_8.end());
-          auto &post = e.emit(
-              "attention_exact",
-              "omlx_m5_attention_qk_norm_rope_kv_append_batched_exact",
-              {.width = 32U, .height = U64(total_m) * (qh + kvh)},
-              {.width = 32U},
-              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, s0_blk.state0,
-               s0_blk.state1, attention_positions, pt[0], pt[1], pt[2], pt[3],
-               pt[4], pt[5], pt[6], pt[7]});
-          e.dynamic(post, 16, words_span(post_w));
+          const bool batch_decoupled =
+              kv_accel_decoupled_ && active_kv_positions.buffer != nullptr;
+          const bool batch_yarn =
+              rope_yarn_enabled_ && batched_rope_yarn_table_ref_.buffer != nullptr;
+          const Ref batch_kv_pos =
+              batch_decoupled ? active_kv_positions : attention_positions;
+          if (batch_yarn) {
+            auto &post = e.emit(
+                "attention_exact",
+                "omlx_m5_attention_qk_norm_rope_kv_append_batched_exact_decoupled_yarn",
+                {.width = 32U, .height = U64(total_m) * (qh + kvh)},
+                {.width = 32U},
+                {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, s0_blk.state0,
+                 s0_blk.state1, attention_positions, pt[0], pt[1], pt[2], pt[3],
+                 pt[4], pt[5], pt[6], pt[7], batch_kv_pos,
+                 batched_rope_yarn_table_ref_});
+            e.dynamic(post, 18, words_span(post_w));
+            if (batch_decoupled && page_score_kernels_ready_) {
+              for (std::size_t b_idx = 0; b_idx < B; ++b_idx) {
+                const auto &sp_blk = skey.slots[b_idx]->blocks[layer_index];
+                const U32 w_b = skey.widths[b_idx];
+                if (sp_blk.kv_tail_q_ring.buffer == nullptr || w_b == 0U) {
+                  continue;
+                }
+                const U32 obs_w = std::min<U32>(w_b, kKvTailObsWindow);
+                const Ref q_slice =
+                    row_slice_ref(q_ref, row_offs[b_idx], w_b, q_tok_stride);
+                auto &cap = e.emit(
+                    "attention_page_score",
+                    "omlx_m5_capture_tail_queries_ring_bf16",
+                    {.width = 128U, .height = U64(obs_w) * U64(qh)},
+                    {.width = 128U}, {q_slice, sp_blk.kv_tail_q_ring});
+                const U64 cap_off = e.dynamic(
+                    cap, 2,
+                    words({qh, hd, q_tok_stride, q_head_stride, 0U, w_b,
+                           0xFF000000U | U32(b_idx), obs_w, kKvTailRingRows}));
+                std::vector<std::pair<U64, U32>> cap_patches{{cap_off, 6U}};
+                add_slot_patches(U32(b_idx), cap_patches,
+                                 PatchPositionKind::LogicalRope);
+              }
+            }
+          } else if (batch_decoupled) {
+            auto &post = e.emit(
+                "attention_exact",
+                "omlx_m5_attention_qk_norm_rope_kv_append_batched_exact_decoupled",
+                {.width = 32U, .height = U64(total_m) * (qh + kvh)},
+                {.width = 32U},
+                {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, s0_blk.state0,
+                 s0_blk.state1, attention_positions, pt[0], pt[1], pt[2], pt[3],
+                 pt[4], pt[5], pt[6], pt[7], batch_kv_pos});
+            e.dynamic(post, 17, words_span(post_w));
+            if (page_score_kernels_ready_) {
+              for (std::size_t b_idx = 0; b_idx < B; ++b_idx) {
+                const auto &sp_blk = skey.slots[b_idx]->blocks[layer_index];
+                const U32 w_b = skey.widths[b_idx];
+                if (sp_blk.kv_tail_q_ring.buffer == nullptr || w_b == 0U) {
+                  continue;
+                }
+                const U32 obs_w = std::min<U32>(w_b, kKvTailObsWindow);
+                const Ref q_slice =
+                    row_slice_ref(q_ref, row_offs[b_idx], w_b, q_tok_stride);
+                auto &cap = e.emit(
+                    "attention_page_score",
+                    "omlx_m5_capture_tail_queries_ring_bf16",
+                    {.width = 128U, .height = U64(obs_w) * U64(qh)},
+                    {.width = 128U}, {q_slice, sp_blk.kv_tail_q_ring});
+                const U64 cap_off = e.dynamic(
+                    cap, 2,
+                    words({qh, hd, q_tok_stride, q_head_stride, 0U, w_b,
+                           0xFF000000U | U32(b_idx), obs_w, kKvTailRingRows}));
+                std::vector<std::pair<U64, U32>> cap_patches{{cap_off, 6U}};
+                add_slot_patches(U32(b_idx), cap_patches,
+                                 PatchPositionKind::LogicalRope);
+              }
+            }
+          } else {
+            auto &post = e.emit(
+                "attention_exact",
+                "omlx_m5_attention_qk_norm_rope_kv_append_batched_exact",
+                {.width = 32U, .height = U64(total_m) * (qh + kvh)},
+                {.width = 32U},
+                {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, s0_blk.state0,
+                 s0_blk.state1, attention_positions, pt[0], pt[1], pt[2], pt[3],
+                 pt[4], pt[5], pt[6], pt[7]});
+            e.dynamic(post, 16, words_span(post_w));
+          }
 
           const char *attn_fn =
               strict_two_pass_attn_
@@ -9500,7 +10229,7 @@ public:
               {.width = 32U, .height = grid_h, .depth = U64(B)},
               {.width = 32U, .height = tptg_y, .depth = 1U},
               {q_ref, gate_ref, s0_blk.state0, s0_blk.state1, mixer,
-               attention_positions, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5],
+               batch_kv_pos, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5],
                pt[6], pt[7]});
           e.dynamic(attn, 14, words_span(attn_w));
           e.profile.attention_kernel = attn_fn;
@@ -9561,16 +10290,49 @@ public:
               k_tok_stride, v_tok_stride, normalization_weight_offset, q_ref,
               gate_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, s0_blk.state0,
               s0_blk.state1, mixer, attention_positions, pt, row_offs_8,
-              widths_8, split_max, split_sum, split_output);
+              widths_8, split_max, split_sum, split_output,
+              kv_accel_decoupled_ ? active_kv_positions : Ref{},
+              rope_yarn_enabled_ ? batched_rope_yarn_table_ref_ : Ref{});
+          if (kv_accel_decoupled_ && page_score_kernels_ready_) {
+            for (std::size_t b_idx = 0; b_idx < B; ++b_idx) {
+              const auto &sp_blk = skey.slots[b_idx]->blocks[layer_index];
+              const U32 w_b = skey.widths[b_idx];
+              if (sp_blk.kv_tail_q_ring.buffer == nullptr || w_b == 0U) {
+                continue;
+              }
+              const U32 obs_w = std::min<U32>(w_b, kKvTailObsWindow);
+              const Ref q_slice =
+                  row_slice_ref(q_ref, row_offs[b_idx], w_b, q_tok_stride);
+              auto &cap = e.emit(
+                  "attention_page_score",
+                  "omlx_m5_capture_tail_queries_ring_bf16",
+                  {.width = 128U,
+                   .height = U64(obs_w) * U64(c.num_attention_heads)},
+                  {.width = 128U}, {q_slice, sp_blk.kv_tail_q_ring});
+              const U64 cap_off = e.dynamic(
+                  cap, 2,
+                  words({U32(c.num_attention_heads), U32(c.head_dim),
+                         q_tok_stride, q_head_stride, 0U, w_b,
+                         0xFF000000U | U32(b_idx), obs_w, kKvTailRingRows}));
+              std::vector<std::pair<U64, U32>> cap_patches{{cap_off, 6U}};
+              add_slot_patches(U32(b_idx), cap_patches,
+                               PatchPositionKind::LogicalRope);
+            }
+          }
         } else {
           for (std::size_t b_idx = 0; b_idx < B; ++b_idx) {
             const auto &sp = *skey.slots[b_idx];
             const U32 r_off = row_offs[b_idx];
             const U32 w_b = skey.widths[b_idx];
             std::vector<std::pair<U64, U32>> raw_patches;
+            std::vector<std::pair<U64, U32>> raw_active_kv_patches;
             Ref slice_attn_pos =
                 attention_positions.buffer
                     ? row_slice_ref(attention_positions, r_off, w_b, 1U, 4U)
+                    : Ref{};
+            Ref slice_active_kv_pos =
+                (kv_accel_decoupled_ && active_kv_positions.buffer)
+                    ? row_slice_ref(active_kv_positions, r_off, w_b, 1U, 4U)
                     : Ref{};
             Ref q_s = used_strided_qkv
                           ? Ref{concat_out.buffer, 0, mul(q_out, 2)}
@@ -9593,8 +10355,12 @@ public:
                 sp.kv_format_, q_s, k_s, v_s,
                 row_slice_ref(mixer, r_off, w_b, q), slice_attn_pos, w_b,
                 slot_split, slot_env, false, 0xFF000000U | U32(b_idx),
-                &raw_patches);
-            add_slot_patches(U32(b_idx), raw_patches);
+                &raw_patches, std::nullopt, slice_active_kv_pos,
+                &raw_active_kv_patches, sp.rope_yarn_table_ref_);
+            add_slot_patches(U32(b_idx), raw_patches,
+                             PatchPositionKind::LogicalRope);
+            add_slot_patches(U32(b_idx), raw_active_kv_patches,
+                             PatchPositionKind::ActiveKv);
           }
         }
 
@@ -9623,11 +10389,23 @@ public:
           const U32 r_off = row_offs[b_idx];
           const U32 w_b = skey.widths[b_idx];
           std::vector<std::pair<U64, U32>> raw_patches;
+          std::vector<std::pair<U64, U32>> raw_active_kv_patches;
+          Ref slot_table =
+              (mla_paged_active_ && sp.page_pool)
+                  ? Ref{&sp.page_pool->table_buffer(), 0,
+                        sp.page_pool->table_buffer().size()}
+                  : Ref{};
           mla_attention(e, block, /*input_is_a8=*/false, /*input_is_a4=*/false,
                         w_b, nullptr, row_slice_ref(norm, r_off, w_b, h),
                         row_slice_ref(delta, r_off, w_b, h),
-                        sp.blocks[layer_index].state0, &raw_patches);
-          add_slot_patches(U32(b_idx), raw_patches);
+                        sp.blocks[layer_index].state0, &raw_patches, slot_table,
+                        &raw_active_kv_patches,
+                        sp.blocks[layer_index].kv_tail_q_ring,
+                        sp.rope_yarn_table_ref_);
+          add_slot_patches(U32(b_idx), raw_patches,
+                           PatchPositionKind::LogicalRope);
+          add_slot_patches(U32(b_idx), raw_active_kv_patches,
+                           PatchPositionKind::ActiveKv);
         }
       } else {
         const std::array<MaterializedWeightView, 2> qkvz_parts{
@@ -10795,8 +11573,9 @@ public:
       const U32 w_b = U32(s.tokens.size());
       total_m += w_b;
       max_w_run = std::max(max_w_run, w_b);
-      max_end_pos = std::max(max_end_pos, sp.next_position + w_b);
-      max_slot_ctx = std::max(max_slot_ctx, sp.max_context);
+      max_end_pos = std::max(max_end_pos, sp.current_active_kv_tokens() + w_b);
+      max_slot_ctx =
+          std::max(max_slot_ctx, sp.effective_kv_capacity_tokens());
       all_affine4 &= (sp.kv_format_ == KvStorageFormat::Affine4Group128);
       all_bf16 &= (sp.kv_format_ == KvStorageFormat::BFloat16);
       shape_key.slots.push_back(&sp);
@@ -10846,12 +11625,19 @@ public:
 
     // Patch global packed M words, per-slot position words, and optional in-ICB sampling rows.
     for (const auto &patch : prof.patches) {
-      const U32 val = patch.position ? 0U : total_m * patch.multiplier;
+      const U32 val = resolve_patch_value(patch, total_m, 0U, 0U);
       std::memcpy(prof.parameter_data.data() + patch.offset + patch.word * 4,
                   &val, 4);
     }
     for (const auto &spatch : entry.pos_patches) {
-      const U32 pos_val = shape_key.slots[spatch.slice_index]->next_position;
+      const auto *slot_p = shape_key.slots[spatch.slice_index];
+      U32 pos_val = slot_p->next_position;
+      if (spatch.kind == PatchPositionKind::ActiveKv) {
+        pos_val = slot_p->current_active_kv_tokens();
+      } else if (spatch.kind == PatchPositionKind::ActiveKvEnd) {
+        pos_val = slot_p->current_active_kv_tokens() +
+                  shape_key.widths[spatch.slice_index];
+      }
       std::memcpy(prof.parameter_data.data() + spatch.offset + spatch.word * 4,
                   &pos_val, 4);
     }
@@ -10892,6 +11678,18 @@ public:
     }
     prof.parameters.write("step", prof.parameter_data);
 
+    if (rope_yarn_enabled_ && batched_rope_yarn_table_ref_.buffer != nullptr) {
+      for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
+        const auto &sp = *slices[b_idx].slot_program->impl_;
+        const auto slot_bytes = pack_rope_yarn_slot_bytes(
+            sp.config, sp.rope_scaling_config_, sp.active_rope_scaling_, true);
+        const_cast<MetalBuffer *>(batched_rope_yarn_table_ref_.buffer)
+            ->write(slot_bytes,
+                    batched_rope_yarn_table_ref_.offset +
+                        U64(b_idx) * U64(kRopeYarnTableStrideBytesLocal));
+      }
+    }
+
     // Stage per-slot attention_positions & begin KV page appends with RAII rollback.
     struct ActivePoolGuard {
       std::vector<KvPagePool *> pools;
@@ -10911,16 +11709,25 @@ public:
     } guard;
 
     std::vector<U32> packed_positions;
+    std::vector<U32> packed_active_positions;
     if (attention_positions.buffer) {
       packed_positions.reserve(total_m);
+    }
+    if (active_kv_positions.buffer) {
+      packed_active_positions.reserve(total_m);
     }
     for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
       auto &sp = *slices[b_idx].slot_program->impl_;
       const U32 w_b = U32(slices[b_idx].tokens.size());
+      const U32 active_base = sp.current_active_kv_tokens();
       sp.last_trace_tokens = 0;
       if (attention_positions.buffer) {
         for (U32 i = 0; i < w_b; ++i)
           packed_positions.push_back(sp.next_position + i);
+      }
+      if (active_kv_positions.buffer) {
+        for (U32 i = 0; i < w_b; ++i)
+          packed_active_positions.push_back(active_base + i);
       }
       if (sp.page_pool) {
         if (sp.page_pool->tokens() != sp.next_position)
@@ -10933,6 +11740,10 @@ public:
     if (attention_positions.buffer && !packed_positions.empty()) {
       const_cast<MetalBuffer *>(attention_positions.buffer)
           ->write(std::as_bytes(std::span(packed_positions)));
+    }
+    if (active_kv_positions.buffer && !packed_active_positions.empty()) {
+      const_cast<MetalBuffer *>(active_kv_positions.buffer)
+          ->write(std::as_bytes(std::span(packed_active_positions)));
     }
 
     bool primary_in_slices = false;
@@ -11033,6 +11844,7 @@ public:
         if (sp.page_pool)
           sp.page_pool->commit(w_b);
         sp.next_position += w_b;
+        sp.advance_tail_q_valid(w_b);
         sp.last_logits_row = 0U;
         sp.has_last_logits = (!sample_in_icb && scatter_slot_logits);
       }
@@ -11070,9 +11882,12 @@ public:
     drain_and_invalidate_async_steps();
     if (page_pool)
       page_pool->reset();
+    if (kv_page_scores_.buffer)
+      const_cast<MetalBuffer *>(kv_page_scores_.buffer)->zero();
     for (auto *buffer : states)
       buffer->zero();
     next_position = 0;
+    kv_tail_q_valid_rows_ = 0U;
     ar_in_flight_count_ = 0;
     ar_pipe_cursor_ = 0;
     prefill_in_flight_count_ = 0;
@@ -11214,16 +12029,17 @@ public:
   }
 
   U32 select_long_ctx_envelope(U32 end_pos) const noexcept {
-    for (U32 env :
-         {2048U, 4096U, 8192U, 16384U, 32768U, 65536U, 131072U, 262144U}) {
-      if (env >= max_context) {
-        return max_context;
+    const U32 max_cap = effective_kv_capacity_tokens();
+    for (U32 env : {2048U, 4096U, 8192U, 16384U, 32768U, 65536U, 131072U,
+                    262144U, 524288U, 1048576U}) {
+      if (env >= max_cap) {
+        return max_cap;
       }
       if (end_pos <= env) {
         return env;
       }
     }
-    return max_context;
+    return max_cap;
   }
 
   Profile *select_long_ctx_prefill_profile(U32 count, U32 start_pos,
@@ -11265,10 +12081,12 @@ public:
         use_pipe_slot0 ? prefill_pipe_[slot_id].token_ids : Ref{};
     const Ref pos_ref =
         use_pipe_slot0 ? prefill_pipe_[slot_id].attn_pos : Ref{};
+    const Ref akv_ref =
+        use_pipe_slot0 ? prefill_pipe_[slot_id].active_kv_pos : Ref{};
     const std::string tag =
         use_pipe_slot0 ? (".pf_pipe" + std::to_string(slot_id)) : "";
     auto prof = compile(cap, false, false, env, false, {}, pos_ref, {}, tag,
-                        trunk_only, tok_ref, route);
+                        trunk_only, tok_ref, route, akv_ref);
     ensure_profile_icb(context, prof);
     auto [it, _] = long_ctx_profiles_.emplace(exact_key, std::move(prof));
     return &it->second;
@@ -11360,6 +12178,9 @@ public:
 
   bool can_run_ane_chunk(U32 count, bool verify, bool inspect_tensors,
                          bool profile_stages) const noexcept {
+    if (kv_accel_decoupled_ && current_active_kv_tokens() != next_position) {
+      return false;
+    }
     return !verify && !inspect_tensors && !profile_stages &&
            shared_primary_ == nullptr && ane_active_ && ane_engine_ != nullptr &&
            ane_engine_->can_offload_chunk(count) && bypass_lora_ == nullptr &&
@@ -12833,6 +13654,7 @@ public:
       pool->commit(count);
     page_guard.active = false;
     next_position += count;
+    advance_tail_q_valid(count);
     last_logits_row = 0U;
     has_last_logits = !trunk_only;
     record_prefill_telemetry(count, start_pos, plan.used_w4a8, plan.used_sage2,
@@ -13538,6 +14360,7 @@ public:
       pool->commit(count);
     page_guard.active = false;
     next_position += count;
+    advance_tail_q_valid(count);
     last_logits_row = 0U;
     has_last_logits = !trunk_only;
     record_prefill_telemetry(count, start_pos, plan.used_w4a8, plan.used_sage2,
@@ -13549,6 +14372,9 @@ public:
   }
 
   bool cache_blend_eligible() const noexcept {
+    if (kv_accel_decoupled_ && current_active_kv_tokens() != next_position) {
+      return false;
+    }
     if (!prefill_options_.cache_blend || !cache_blend_kernels_ready_ ||
         kv_format_ != KvStorageFormat::Affine4Group128 || config.head_dim != 256 ||
         config.full_attention_layers() <= 0 || page_pool == nullptr ||
@@ -14178,6 +15004,7 @@ public:
     page_pool->commit(lm);
     page_guard.active = false;
     next_position += lm;
+    advance_tail_q_valid(lm);
     has_last_logits = false;
 
     QwenPrefillTelemetry seg_delta;
@@ -16120,6 +16947,7 @@ public:
       page_pool->commit(win_len);
       page_guard.active = false;
       next_position += win_len;
+      kv_tail_q_valid_rows_ = 0U;
       last_logits_row = 0U;
       has_last_logits = is_final_window;
 
@@ -16273,6 +17101,68 @@ public:
   bool strict_two_pass_attn_ = false;
   bool flash_nax_prefill_ = false;
   Ref attention_positions;
+  Ref active_kv_positions;
+  static constexpr U32 kKvTailObsWindow = 32U;
+  static constexpr U32 kKvTailRingRows = 40U;
+  void advance_tail_q_valid(U32 count) noexcept {
+    const U64 sum = U64(kv_tail_q_valid_rows_) + U64(count);
+    kv_tail_q_valid_rows_ =
+        static_cast<U32>(std::min<U64>(sum, U64(kKvTailObsWindow)));
+  }
+  [[nodiscard]] bool obs_window_gpu_supported() const noexcept {
+    if (!page_score_kernels_ready_ || kv_page_scores_.buffer == nullptr) {
+      return false;
+    }
+    if (config.full_attention_layers() > 0) {
+      const U32 hd = U32(config.head_dim);
+      if (kv_format_ == KvStorageFormat::Affine4Group128) {
+        return hd == 128U || hd == 256U;
+      }
+      return hd > 0U && hd <= 256U;
+    }
+    if (mla_paged_active_ && config.mla_attention_layers() > 0 &&
+        mla_kv_rank > 0U) {
+      return true;
+    }
+    return false;
+  }
+  Ref kv_page_scores_, kv_global_lse_, kv_split_scores_;
+  U32 kv_tail_q_valid_rows_ = 0U;
+  std::unique_ptr<MetalBuffer> kv_obs_page_lse_buf_;
+  std::unique_ptr<MetalBuffer> kv_obs_global_lse_buf_;
+  std::unique_ptr<MetalBuffer> kv_summary_dirty_ids_buf_;
+  std::unique_ptr<MetalBuffer> kv_summary_dirty_valid_buf_;
+  mutable std::unique_ptr<MetalBuffer> kv_mla_obs_q_buf_;
+  mutable std::unique_ptr<MetalBuffer> kv_mla_obs_q_rope_buf_;
+  mutable std::unique_ptr<MetalBuffer> kv_mla_obs_q_abs_buf_;
+  std::unique_ptr<KvArchitectureAdapter> kv_adapter_;
+  KvAccelResolution kv_accel_resolution_{};
+  bool kv_accel_decoupled_ = false;
+  bool mla_paged_active_ = false;
+  bool page_score_kernels_ready_ = false;
+  RopeScalingConfig rope_scaling_config_{};
+  EffectiveRopeScaling active_rope_scaling_{};
+  bool rope_yarn_enabled_ = false;
+  Ref rope_yarn_table_ref_{};
+  Ref batched_rope_yarn_table_ref_{};
+
+  [[nodiscard]] U32 effective_kv_capacity_tokens() const noexcept {
+    if (page_pool && page_pool->is_physical_decoupled()) {
+      const U64 phys_tok = U64(page_pool->physical_pages()) * 64ULL;
+      return static_cast<U32>(std::min<U64>(U64(max_context), phys_tok));
+    }
+    return max_context;
+  }
+
+  void upload_rope_yarn_table_gpu() {
+    if (!rope_yarn_enabled_ || rope_yarn_table_ref_.buffer == nullptr) {
+      return;
+    }
+    const auto packed = pack_rope_yarn_slot_bytes(
+        config, rope_scaling_config_, active_rope_scaling_, false);
+    const_cast<MetalBuffer *>(rope_yarn_table_ref_.buffer)
+        ->write(packed, rope_yarn_table_ref_.offset);
+  }
   Ref position_ids, position_scores;
   bool split_attention_enabled = false;
   bool batch_enabled = false;
@@ -16296,6 +17186,7 @@ public:
   struct ArPipeSlot {
     Ref sampled;
     Ref attn_pos;
+    Ref active_kv_pos;
     std::vector<Profile> profiles;
   };
   std::array<ArPipeSlot, 2> ar_pipe_{};
@@ -16306,6 +17197,7 @@ public:
   struct PrefillPipeSlot {
     Ref token_ids;
     Ref attn_pos;
+    Ref active_kv_pos;
     std::vector<Profile> profiles;
   };
   std::array<PrefillPipeSlot, 2> prefill_pipe_{};
@@ -16490,6 +17382,7 @@ struct QwenAsyncArStep::Impl {
             owner_impl->ar_in_flight_count_ > 0U) {
           --owner_impl->ar_in_flight_count_;
           ++owner_impl->next_position;
+          owner_impl->advance_tail_q_valid(1U);
         }
       } catch (...) {
       }
@@ -16742,13 +17635,14 @@ QwenAsyncArStep QwenForward::enqueue_ar_step(const GpuSamplingOptions &sampling,
   const U32 vpos = p.next_position + p.ar_in_flight_count_;
   if (vpos >= p.max_context)
     throw std::out_of_range("Qwen async AR context exhausted");
+  const U32 v_active_pos = p.page_pool ? p.page_pool->active_kv_tokens() : vpos;
 
   const U32 slot_i = p.ar_pipe_cursor_ & 1U;
   auto &ap = p.ar_pipe_[slot_i];
   auto found = std::find_if(
       ap.profiles.begin(), ap.profiles.end(), [&](const Profile &prof) {
         return (prof.context_envelope == 0U) ||
-               (vpos + 1U <= prof.context_envelope);
+               (v_active_pos + 1U <= prof.context_envelope);
       });
   if (found == ap.profiles.end() || !found->icb.has_value())
     throw std::out_of_range("Qwen async AR profile envelope unavailable");
@@ -16759,13 +17653,17 @@ QwenAsyncArStep QwenForward::enqueue_ar_step(const GpuSamplingOptions &sampling,
         ->write(std::as_bytes(std::span(&first_token, 1)));
   }
   for (const auto &patch : profile.patches) {
-    const U32 val = patch.position ? vpos : patch.multiplier;
+    const U32 val = resolve_patch_value(patch, 1U, vpos, v_active_pos);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &val, 4);
   }
   if (ap.attn_pos.buffer) {
     const_cast<MetalBuffer *>(ap.attn_pos.buffer)
         ->write(std::as_bytes(std::span(&vpos, 1)));
+  }
+  if (ap.active_kv_pos.buffer) {
+    const_cast<MetalBuffer *>(ap.active_kv_pos.buffer)
+        ->write(std::as_bytes(std::span(&v_active_pos, 1)));
   }
   if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
     const PositionSamplingRow row{.seed = sampling.seed,
@@ -16836,6 +17734,7 @@ QwenForwardResult QwenForward::finish_ar_step(QwenAsyncArStep &&step) {
     throw std::logic_error("Qwen async AR finish underflow");
   --p.ar_in_flight_count_;
   ++p.next_position;
+  p.advance_tail_q_valid(1U);
   p.last_logits_row = 0U;
   p.has_last_logits = (p.ar_in_flight_count_ == 0U);
 
@@ -16874,6 +17773,7 @@ void QwenForward::drain_ar_step(QwenAsyncArStep &&step) {
   if (p.ar_in_flight_count_ > 0U) {
     --p.ar_in_flight_count_;
     ++p.next_position;
+    p.advance_tail_q_valid(1U);
   }
   p.has_last_logits = false;
 }
@@ -16889,23 +17789,24 @@ bool QwenForward::can_pipeline_prefill(std::size_t count) const noexcept {
   if (count < 64U || count > p.workspace_rows_ ||
       count > p.max_context - p.next_position)
     return false;
-  if ((p.next_position % 64U) != 0U)
+  if ((p.current_active_kv_tokens() % 64U) != 0U)
     return false;
   if (p.can_run_ane_chunk(U32(count), false, false, false))
     return false;
+  const U32 active_pos = p.current_active_kv_tokens();
   const auto route =
-      p.select_chunk_attention_route(U32(count), p.next_position);
+      p.select_chunk_attention_route(U32(count), active_pos);
   // WP4: Unlock async double-buffered prefill on Dense Sage2 prefix chunks;
   // only synchronous MInference (CPU active_counts readback) and ExactNax
   // long-ctx split tails stay off the async pipe.
   if (route == QwenForward::Impl::ChunkAttentionRoute::Sage2MInference)
     return false;
-  if (p.needs_long_ctx_prefill_profile(U32(count), p.next_position)) {
+  if (p.needs_long_ctx_prefill_profile(U32(count), active_pos)) {
     if (route != QwenForward::Impl::ChunkAttentionRoute::Sage2Dense)
       return false;
     if (p.context.warmup_sealed()) {
       const std::uint8_t slot_id = std::uint8_t(p.prefill_pipe_cursor_ & 1U);
-      const U32 end_pos = p.next_position + U32(count);
+      const U32 end_pos = active_pos + U32(count);
       bool found_icb = false;
       for (const auto &[k, prof] : p.long_ctx_profiles_) {
         if (k.attn_route == route && k.trunk_only && k.uses_pipe_slot0 &&
@@ -16939,10 +17840,11 @@ QwenForward::enqueue_prefill_step(std::span<const U32> tokens) {
 
   const U32 slot_i = p.prefill_pipe_cursor_ & 1U;
   auto &pp = p.prefill_pipe_[slot_i];
+  const U32 active_start_pos = p.current_active_kv_tokens();
   Profile *selected_ptr = nullptr;
-  if (p.needs_long_ctx_prefill_profile(U32(tokens.size()), p.next_position)) {
+  if (p.needs_long_ctx_prefill_profile(U32(tokens.size()), active_start_pos)) {
     selected_ptr = p.select_long_ctx_prefill_profile(
-        U32(tokens.size()), p.next_position, /*trunk_only=*/true,
+        U32(tokens.size()), active_start_pos, /*trunk_only=*/true,
         /*use_pipe_slot0=*/true, slot_i);
   } else {
     auto found = std::find_if(pp.profiles.begin(), pp.profiles.end(),
@@ -16965,7 +17867,7 @@ QwenForward::enqueue_prefill_step(std::span<const U32> tokens) {
       ->write(std::as_bytes(std::span(p.token_staging).first(profile.capacity)));
   for (const auto &patch : profile.patches) {
     const U32 val =
-        patch.position ? start_pos : count * patch.multiplier;
+        resolve_patch_value(patch, count, start_pos, active_start_pos);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &val, 4);
   }
@@ -16975,6 +17877,13 @@ QwenForward::enqueue_prefill_step(std::span<const U32> tokens) {
       positions[i] = start_pos + i;
     const_cast<MetalBuffer *>(pp.attn_pos.buffer)
         ->write(std::as_bytes(std::span(positions).first(count)));
+  }
+  if (pp.active_kv_pos.buffer) {
+    std::array<U32, 4096> akv_positions{};
+    for (U32 i = 0; i < count; ++i)
+      akv_positions[i] = active_start_pos + i;
+    const_cast<MetalBuffer *>(pp.active_kv_pos.buffer)
+        ->write(std::as_bytes(std::span(akv_positions).first(count)));
   }
   profile.parameters.write("step", profile.parameter_data);
 
@@ -17009,6 +17918,7 @@ QwenForward::enqueue_prefill_step(std::span<const U32> tokens) {
   }
   handle->active = true;
   p.next_position += count;
+  p.advance_tail_q_valid(count);
   ++p.prefill_in_flight_count_;
   p.prefill_pipe_cursor_ = (slot_i + 1U) & 1U;
   p.last_trace_tokens = 0U;
@@ -17133,8 +18043,9 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
   }
 
   auto &pp = p.prefill_pipe_[0];
+  const U32 active_start_pos = p.current_active_kv_tokens();
   Profile *lc_prof =
-      p.select_long_ctx_prefill_profile(count, p.next_position, true, true);
+      p.select_long_ctx_prefill_profile(count, active_start_pos, true, true);
   Profile *selected = lc_prof;
   if (selected == nullptr) {
     auto found = std::find_if(pp.profiles.begin(), pp.profiles.end(),
@@ -17155,16 +18066,23 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
       ->write(std::as_bytes(std::span(p.token_staging).first(profile.capacity)));
   for (const auto &patch : profile.patches) {
     const U32 val =
-        patch.position ? p.next_position : count * patch.multiplier;
+        resolve_patch_value(patch, count, start_pos, active_start_pos);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &val, 4);
   }
   if (pp.attn_pos.buffer) {
     std::array<U32, 4096> positions{};
     for (U32 i = 0; i < count; ++i)
-      positions[i] = p.next_position + i;
+      positions[i] = start_pos + i;
     const_cast<MetalBuffer *>(pp.attn_pos.buffer)
         ->write(std::as_bytes(std::span(positions).first(count)));
+  }
+  if (pp.active_kv_pos.buffer) {
+    std::array<U32, 4096> akv_positions{};
+    for (U32 i = 0; i < count; ++i)
+      akv_positions[i] = active_start_pos + i;
+    const_cast<MetalBuffer *>(pp.active_kv_pos.buffer)
+        ->write(std::as_bytes(std::span(akv_positions).first(count)));
   }
   profile.parameters.write("step", profile.parameter_data);
 
@@ -17229,6 +18147,7 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
     page_pool->commit(count);
   page_guard.active = false;
   p.next_position += count;
+  p.advance_tail_q_valid(count);
   p.has_last_logits = false;
   QwenForwardResult res{
       .token = 0U,
@@ -17393,6 +18312,7 @@ QwenPreparedStep QwenForward::prepare_batch(std::span<const U32> tokens,
                        ? (verify ? p.split_verify_profiles
                                  : p.split_batch_profiles)
                        : (verify ? p.verify_profiles : p.batch_profiles);
+  const U32 active_pos = p.current_active_kv_tokens();
   if (p.attention_positions.buffer) {
     std::array<U32, 4096> positions{};
     for (U32 i = 0; i < tokens.size(); ++i)
@@ -17400,11 +18320,18 @@ QwenPreparedStep QwenForward::prepare_batch(std::span<const U32> tokens,
     const_cast<MetalBuffer *>(p.attention_positions.buffer)
         ->write(std::as_bytes(std::span(positions).first(tokens.size())));
   }
+  if (p.active_kv_positions.buffer) {
+    std::array<U32, 4096> akv_positions{};
+    for (U32 i = 0; i < tokens.size(); ++i)
+      akv_positions[i] = active_pos + i;
+    const_cast<MetalBuffer *>(p.active_kv_positions.buffer)
+        ->write(std::as_bytes(std::span(akv_positions).first(tokens.size())));
+  }
   const auto found = std::find_if(
       profiles.begin(), profiles.end(), [&](const Profile &profile) {
         return tokens.size() <= profile.capacity &&
                (!profile.split_attention ||
-                p.next_position + tokens.size() <= profile.context_envelope);
+                active_pos + tokens.size() <= profile.context_envelope);
       });
   if (found == profiles.end())
     throw std::out_of_range("Qwen batch profile envelope unavailable");
@@ -17415,8 +18342,8 @@ QwenPreparedStep QwenForward::prepare_batch(std::span<const U32> tokens,
   const_cast<MetalBuffer *>(p.token_ids.buffer)
       ->write(std::as_bytes(std::span(p.token_staging).first(profile.capacity)));
   for (const auto &patch : profile.patches) {
-    const U32 value = patch.position ? p.next_position
-                                     : U32(tokens.size()) * patch.multiplier;
+    const U32 value = resolve_patch_value(patch, U32(tokens.size()),
+                                          p.next_position, active_pos);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &value, 4);
   }
@@ -17458,6 +18385,7 @@ QwenForwardResult QwenForward::finish_batch(QwenPreparedStep &&step,
     if (p.page_pool)
       p.page_pool->commit(count);
     p.next_position += count;
+    p.advance_tail_q_valid(count);
     p.last_trace_tokens = p.route_trace.buffer ? count : 0;
     p.last_logits_row = count - 1;
     p.has_last_logits = true;
@@ -17529,13 +18457,14 @@ bool QwenForward::can_enqueue_verify(std::size_t count) const noexcept {
   if (count > p.max_context - p.next_position) {
     return false;
   }
+  const U32 active_pos = p.current_active_kv_tokens();
   const auto &profiles =
       p.split_attention_enabled ? p.split_verify_profiles : p.verify_profiles;
   const auto found = std::find_if(
       profiles.begin(), profiles.end(), [&](const Profile &profile) {
         return count <= profile.capacity &&
                (!profile.split_attention ||
-                p.next_position + count <= profile.context_envelope);
+                active_pos + count <= profile.context_envelope);
       });
   return found != profiles.end() && found->icb.has_value();
 }
@@ -17559,13 +18488,14 @@ QwenForward::enqueue_verify(std::span<const U32> tokens,
     throw std::invalid_argument(
         "Qwen async verify token/context/sampling invalid");
   }
+  const U32 active_pos = p.current_active_kv_tokens();
   auto &profiles =
       p.split_attention_enabled ? p.split_verify_profiles : p.verify_profiles;
   auto found = std::find_if(
       profiles.begin(), profiles.end(), [&](const Profile &profile) {
         return tokens.size() <= profile.capacity &&
                (!profile.split_attention ||
-                p.next_position + tokens.size() <= profile.context_envelope);
+                active_pos + tokens.size() <= profile.context_envelope);
       });
   if (found == profiles.end() || !found->icb.has_value())
     throw std::out_of_range("Qwen async verify ICB profile unavailable");
@@ -17577,8 +18507,8 @@ QwenForward::enqueue_verify(std::span<const U32> tokens,
   const_cast<MetalBuffer *>(p.token_ids.buffer)
       ->write(std::as_bytes(std::span(p.token_staging).first(profile.capacity)));
   for (const auto &patch : profile.patches) {
-    const U32 value = patch.position ? p.next_position
-                                     : U32(tokens.size()) * patch.multiplier;
+    const U32 value = resolve_patch_value(patch, U32(tokens.size()),
+                                          p.next_position, active_pos);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &value, 4);
   }
@@ -17588,6 +18518,13 @@ QwenForward::enqueue_verify(std::span<const U32> tokens,
       positions[i] = p.next_position + i;
     const_cast<MetalBuffer *>(p.attention_positions.buffer)
         ->write(std::as_bytes(std::span(positions).first(tokens.size())));
+  }
+  if (p.active_kv_positions.buffer) {
+    std::array<U32, 8> akv_positions{};
+    for (U32 i = 0; i < tokens.size(); ++i)
+      akv_positions[i] = active_pos + i;
+    const_cast<MetalBuffer *>(p.active_kv_positions.buffer)
+        ->write(std::as_bytes(std::span(akv_positions).first(tokens.size())));
   }
   profile.parameters.write("step", profile.parameter_data);
 
@@ -17729,10 +18666,11 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
     return total_res;
   }
 
+  const U32 active_start_pos = p.current_active_kv_tokens();
   Profile *selected_profile = nullptr;
   if (!verify && tokens.size() > 8U) {
     selected_profile = p.select_long_ctx_prefill_profile(
-        U32(tokens.size()), p.next_position, false, false);
+        U32(tokens.size()), active_start_pos, false, false);
   }
   if (selected_profile == nullptr) {
     auto &profiles = p.split_attention_enabled && tokens.size() <= 8
@@ -17742,7 +18680,7 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
         profiles.begin(), profiles.end(), [&](const Profile &profile) {
           return tokens.size() <= profile.capacity &&
                  (!profile.split_attention ||
-                  p.next_position + tokens.size() <= profile.context_envelope);
+                  active_start_pos + tokens.size() <= profile.context_envelope);
         });
     if (found == profiles.end())
       throw std::out_of_range("Qwen forward capacity");
@@ -17756,8 +18694,8 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
   const_cast<MetalBuffer *>(p.token_ids.buffer)
       ->write(std::as_bytes(std::span(p.token_staging).first(profile.capacity)));
   for (const auto &patch : profile.patches) {
-    const U32 value = patch.position ? p.next_position
-                                     : U32(tokens.size()) * patch.multiplier;
+    const U32 value = resolve_patch_value(patch, U32(tokens.size()),
+                                          p.next_position, active_start_pos);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &value, 4);
   }
@@ -17774,6 +18712,13 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
       positions[i] = p.next_position + i;
     const_cast<MetalBuffer *>(p.attention_positions.buffer)
         ->write(std::as_bytes(std::span(positions).first(tokens.size())));
+  }
+  if (p.active_kv_positions.buffer) {
+    std::array<U32, 4096> akv_positions{};
+    for (U32 i = 0; i < tokens.size(); ++i)
+      akv_positions[i] = active_start_pos + i;
+    const_cast<MetalBuffer *>(p.active_kv_positions.buffer)
+        ->write(std::as_bytes(std::span(akv_positions).first(tokens.size())));
   }
   if (!verify) {
     if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
@@ -18011,6 +18956,7 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
     if (page_pool)
       page_pool->commit(U32(tokens.size()));
     p.next_position += U32(tokens.size());
+    p.advance_tail_q_valid(U32(tokens.size()));
     p.last_trace_tokens = p.route_trace.buffer ? U32(tokens.size()) : 0;
     if (!p.inspect_tensors_workspace && profile.capacity > 8U) {
       p.last_logits_row =
@@ -18066,6 +19012,7 @@ MetalSubmission QwenForward::finish_commit_prefix(U32 count,
   if (p.page_pool)
     p.page_pool->commit(count);
   p.next_position += count;
+  p.advance_tail_q_valid(count);
   p.pending_verify = 0;
   p.has_last_logits = false;
   return result;
@@ -18315,7 +19262,7 @@ U64 QwenForward::non_kv_checkpoint_bytes() const {
   const auto &p = *impl_;
   U64 bytes = p.execution_identity.size() + 64;
   for (const auto &block : p.blocks)
-    if (block.type != LayerType::full_attention)
+    if (!p.block_uses_kv_page_pool(block))
       bytes += block.state0.bytes + block.state1.bytes;
   if (p.feature_history.buffer && p.feature_ring_rows_) {
     const U32 rows = std::min<U32>(p.next_position, p.feature_ring_rows_);
@@ -18326,19 +19273,27 @@ U64 QwenForward::non_kv_checkpoint_bytes() const {
 
 U64 QwenForward::kv_page_all_layers_bytes() const {
   const auto &p = *impl_;
-  if (!p.page_pool || p.config.full_attention_layers() <= 0)
+  if (!p.page_pool)
     return 0;
-  const U64 per_page = kv_page_bytes(p.kv_format_, 64U,
-                                     U32(p.config.num_key_value_heads),
-                                     U32(p.config.head_dim));
-  return per_page * 2ULL * U64(p.config.full_attention_layers());
+  U64 total = 0;
+  if (p.config.full_attention_layers() > 0) {
+    const U64 per_page = kv_page_bytes(p.kv_format_, 64U,
+                                       U32(p.config.num_key_value_heads),
+                                       U32(p.config.head_dim));
+    total += per_page * 2ULL * U64(p.config.full_attention_layers());
+  }
+  if (p.mla_paged_active_ && p.config.mla_attention_layers() > 0) {
+    const U64 per_mla_page = mul(mul(64ULL, U64(p.mla_latent)), 2ULL);
+    total += per_mla_page * U64(p.config.mla_attention_layers());
+  }
+  return total;
 }
 
 U64 QwenForward::checkpoint_bytes() const {
   const auto &p = *impl_;
   U64 bytes = non_kv_checkpoint_bytes();
   if (p.page_pool) {
-    const U64 pages = (U64(p.next_position) + 63) / 64;
+    const U64 pages = (U64(p.current_active_kv_tokens()) + 63ULL) / 64ULL;
     bytes += pages * kv_page_all_layers_bytes();
   }
   return bytes;
@@ -18355,7 +19310,7 @@ QwenContinuation QwenForward::checkpoint() const {
   snapshot.position = p.next_position;
   snapshot.accounted_bytes = checkpoint_bytes();
   for (const auto &block : p.blocks) {
-    if (block.type == LayerType::full_attention)
+    if (p.block_uses_kv_page_pool(block))
       continue;
     for (const auto ref : {block.state0, block.state1}) {
       snapshot.recurrent.push_back(ref.buffer->read(ref.offset, ref.bytes));
@@ -18384,7 +19339,7 @@ void QwenForward::restore(const QwenContinuation &snapshot) {
     throw std::invalid_argument("Qwen continuation identity/frontier invalid");
   std::size_t index = 0;
   for (const auto &block : p.blocks) {
-    if (block.type == LayerType::full_attention)
+    if (p.block_uses_kv_page_pool(block))
       continue;
     for (const auto ref : {block.state0, block.state1}) {
       if (index >= snapshot.recurrent.size() ||
@@ -18409,7 +19364,7 @@ void QwenForward::restore(const QwenContinuation &snapshot) {
       p.page_pool->restore_prefix(snapshot.kv_lease);
     index = 0;
     for (const auto &block : p.blocks) {
-      if (block.type == LayerType::full_attention)
+      if (p.block_uses_kv_page_pool(block))
         continue;
       for (const auto ref : {block.state0, block.state1})
         const_cast<MetalBuffer *>(ref.buffer)
@@ -18419,6 +19374,7 @@ void QwenForward::restore(const QwenContinuation &snapshot) {
       const_cast<MetalBuffer *>(p.feature_history.buffer)
           ->write(snapshot.feature_history);
     p.next_position = snapshot.position;
+    p.kv_tail_q_valid_rows_ = 0U;
     p.last_logits_row = 0;
     p.has_last_logits = false;
     ++p.feature_epoch_;
@@ -18448,7 +19404,7 @@ void QwenForward::restore_shared(const QwenContinuation &snapshot,
 
   std::size_t index = 0;
   for (const auto &block : p.blocks) {
-    if (block.type == LayerType::full_attention)
+    if (p.block_uses_kv_page_pool(block))
       continue;
     for (const auto ref : {block.state0, block.state1}) {
       if (index >= snapshot.recurrent.size() ||
@@ -18532,7 +19488,7 @@ void QwenForward::restore_shared(const QwenContinuation &snapshot,
 
     index = 0;
     for (const auto &block : p.blocks) {
-      if (block.type == LayerType::full_attention)
+      if (p.block_uses_kv_page_pool(block))
         continue;
       for (const auto ref : {block.state0, block.state1})
         const_cast<MetalBuffer *>(ref.buffer)
@@ -18542,6 +19498,7 @@ void QwenForward::restore_shared(const QwenContinuation &snapshot,
       const_cast<MetalBuffer *>(p.feature_history.buffer)
           ->write(snapshot.feature_history);
     p.next_position = snapshot.position;
+    p.kv_tail_q_valid_rows_ = 0U;
     p.last_logits_row = 0;
     p.has_last_logits = false;
     ++p.feature_epoch_;
@@ -18597,6 +19554,7 @@ void QwenForward::import_shared_prefix(const QwenSharedPrefixState &state) {
         ->write(state.feature_history);
   }
   p.next_position = state.position;
+  p.kv_tail_q_valid_rows_ = 0U;
   p.last_logits_row = 0;
   p.has_last_logits = false;
   ++p.feature_epoch_;
@@ -18638,7 +19596,7 @@ UmaSlabLayout compute_uma_slab_layout(const ImplType &p, U32 position) {
   layout.gdn_slab_offsets.reserve(p.blocks.size() * 2);
   U64 cursor = 0;
   for (const auto &block : p.blocks) {
-    if (block.type == LayerType::full_attention)
+    if (p.block_uses_kv_page_pool(block))
       continue;
     for (const auto ref : {block.state0, block.state1}) {
       layout.gdn_refs.push_back(ref);
@@ -18812,6 +19770,7 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
   snapshot.execution_identity = p.execution_identity;
   snapshot.owner_id = p.owner_id;
   snapshot.position = p.next_position;
+  snapshot.active_kv_tokens = p.current_active_kv_tokens();
   snapshot.recurrent_bytes = layout.recurrent_bytes;
   snapshot.feature_bytes = layout.feature_bytes;
   snapshot.slab_bytes = layout.total_slab_bytes;
@@ -18891,6 +19850,7 @@ void QwenForward::restore_uma(const QwenUmaContinuation &snapshot) {
     p.verify_async_profile_ = nullptr;
     p.last_trace_tokens = 0U;
     p.next_position = snapshot.position;
+    p.kv_tail_q_valid_rows_ = 0U;
     p.last_logits_row = 0;
     p.has_last_logits = false;
     ++p.feature_epoch_;
@@ -18938,22 +19898,27 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
       if (lease_it == src.lease_pages_.end())
         throw std::invalid_argument("Qwen source KV lease no longer active");
       const auto &src_pages = lease_it->second;
-      const U32 num_pages = (snapshot.position + 63U) / 64U;
+      const U32 active_tok =
+          snapshot.active_kv_tokens ? snapshot.active_kv_tokens
+                                    : snapshot.position;
+      const U32 num_pages = (active_tok + 63U) / 64U;
       if (src_pages.size() != num_pages)
         throw std::invalid_argument("Qwen source KV lease page count mismatch");
 
       if (p.page_pool->shared_allocator() != nullptr && src.page_pool &&
           p.page_pool->shared_allocator() == src.page_pool->shared_allocator()) {
-        p.page_pool->install_shared_prefix(snapshot.position, src_pages);
+        p.page_pool->install_shared_prefix(active_tok, src_pages,
+                                           snapshot.position);
       } else {
         p.page_pool->reset();
-        static_cast<void>(p.page_pool->begin_append(snapshot.position));
-        p.page_pool->commit(snapshot.position);
+        static_cast<void>(p.page_pool->begin_append(active_tok));
+        p.page_pool->commit(active_tok);
         const auto dst_pages = p.page_pool->mapped_slots();
 
         const U64 page_bytes = kv_page_bytes(p.kv_format_, 64U,
                                              U32(p.config.num_key_value_heads),
                                              U32(p.config.head_dim));
+        const U64 mla_page_bytes = mul(mul(64ULL, U64(p.mla_latent)), 2ULL);
         static std::atomic<U64> restore_uma_seq{1};
         Encoder enc(
             p.context, p.libraries, 1,
@@ -18962,27 +19927,32 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
                     restore_uma_seq.fetch_add(1, std::memory_order_relaxed)));
         enc.begin_stage("copy_kv");
         for (std::size_t l = 0; l < p.blocks.size(); ++l) {
-          if (p.blocks[l].type != LayerType::full_attention)
+          if (!p.block_uses_kv_page_pool(p.blocks[l]))
             continue;
+          const bool is_mla_blk =
+              (p.blocks[l].type == LayerType::mla_attention);
+          const U64 pb = is_mla_blk ? mla_page_bytes : page_bytes;
           for (U32 pg = 0; pg < num_pages; ++pg) {
-            const U64 s_off = U64(src_pages[pg]) * page_bytes;
-            const U64 d_off = U64(dst_pages[pg]) * page_bytes;
+            const U64 s_off = U64(src_pages[pg]) * pb;
+            const U64 d_off = U64(dst_pages[pg]) * pb;
             auto &d0 = enc.emit(
                 "qwen_forward", "omlx_m5_forward_copy_bytes",
-                {.width = (page_bytes + 15) / 16}, {.width = 256},
+                {.width = (pb + 15) / 16}, {.width = 256},
                 {Ref{src.blocks[l].state0.buffer,
-                     src.blocks[l].state0.offset + s_off, page_bytes},
+                     src.blocks[l].state0.offset + s_off, pb},
                  Ref{p.blocks[l].state0.buffer,
-                     p.blocks[l].state0.offset + d_off, page_bytes}});
-            enc.dynamic(d0, 2, words({U32(page_bytes)}));
-            auto &d1 = enc.emit(
-                "qwen_forward", "omlx_m5_forward_copy_bytes",
-                {.width = (page_bytes + 15) / 16}, {.width = 256},
-                {Ref{src.blocks[l].state1.buffer,
-                     src.blocks[l].state1.offset + s_off, page_bytes},
-                 Ref{p.blocks[l].state1.buffer,
-                     p.blocks[l].state1.offset + d_off, page_bytes}});
-            enc.dynamic(d1, 2, words({U32(page_bytes)}));
+                     p.blocks[l].state0.offset + d_off, pb}});
+            enc.dynamic(d0, 2, words({U32(pb)}));
+            if (!is_mla_blk) {
+              auto &d1 = enc.emit(
+                  "qwen_forward", "omlx_m5_forward_copy_bytes",
+                  {.width = (pb + 15) / 16}, {.width = 256},
+                  {Ref{src.blocks[l].state1.buffer,
+                       src.blocks[l].state1.offset + s_off, pb},
+                   Ref{p.blocks[l].state1.buffer,
+                       p.blocks[l].state1.offset + d_off, pb}});
+              enc.dynamic(d1, 2, words({U32(pb)}));
+            }
           }
         }
         auto cp_prof = enc.finish();
@@ -18991,6 +19961,10 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
                                    .bindings = cp_prof.bindings,
                                    .parameters = &cp_prof.parameters}};
         static_cast<void>(p.context.execute_batch(calls));
+        if (snapshot.position != active_tok) {
+          p.page_pool->install_shared_prefix(active_tok, dst_pages,
+                                             snapshot.position);
+        }
       }
     }
 
@@ -19003,6 +19977,7 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
     p.verify_async_profile_ = nullptr;
     p.last_trace_tokens = 0U;
     p.next_position = snapshot.position;
+    p.kv_tail_q_valid_rows_ = 0U;
     p.last_logits_row = 0;
     p.has_last_logits = false;
     ++p.feature_epoch_;
@@ -19036,6 +20011,7 @@ void QwenForward::release_uma(QwenUmaContinuation &snapshot) {
   snapshot.kv_pages.clear();
   snapshot.owner_id = 0;
   snapshot.position = 0;
+  snapshot.active_kv_tokens = 0;
   snapshot.recurrent_bytes = 0;
   snapshot.feature_bytes = 0;
   snapshot.slab_bytes = 0;
@@ -19059,6 +20035,1465 @@ void QwenForward::diagnostic_release_kv_pages(U64 lease) {
   if (!impl_->page_pool)
     throw std::logic_error("Qwen has no KV page pool");
   impl_->page_pool->release_prefix(lease);
+}
+
+namespace {
+
+[[nodiscard]] float kv_fp16_to_f32(std::uint16_t h) noexcept {
+  const U32 sign = U32(h & 0x8000U) << 16U;
+  const U32 exp = (h >> 10U) & 0x1FU;
+  const U32 mant = h & 0x03FFU;
+  U32 bits = 0U;
+  if (exp == 0U) {
+    if (mant == 0U) {
+      bits = sign;
+    } else {
+      U32 e = 127U - 14U;
+      U32 m = mant;
+      while ((m & 0x0400U) == 0U) {
+        m <<= 1U;
+        --e;
+      }
+      m &= 0x03FFU;
+      bits = sign | (e << 23U) | (m << 13U);
+    }
+  } else if (exp == 31U) {
+    bits = sign | 0x7F800000U | (mant << 13U);
+  } else {
+    bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
+  }
+  return std::bit_cast<float>(bits);
+}
+
+[[nodiscard]] std::uint16_t kv_f32_to_fp16(float f) noexcept {
+  if (!std::isfinite(f)) {
+    return std::signbit(f) ? std::uint16_t(0xFBFFU) : std::uint16_t(0x7BFFU);
+  }
+  f = std::clamp(f, -65504.0F, 65504.0F);
+  const U32 bits = std::bit_cast<U32>(f);
+  const std::uint16_t sign = std::uint16_t((bits >> 16U) & 0x8000U);
+  const int exp = int((bits >> 23U) & 0xFFU) - 127;
+  const U32 mant = bits & 0x007FFFFFU;
+  if (exp < -24) {
+    return sign;
+  }
+  if (exp < -14) {
+    const U32 shift = U32(-14 - exp);
+    const U32 sub_m = (0x00800000U | mant) >> (shift + 13U);
+    return std::uint16_t(sign | (sub_m & 0x03FFU));
+  }
+  if (exp > 15) {
+    return std::uint16_t(sign | 0x7BFFU);
+  }
+  const U32 hexp = U32(exp + 15);
+  const U32 hmant = (mant + 0x00001000U) >> 13U;
+  if (hmant >= 0x0400U) {
+    return std::uint16_t(sign | ((hexp + 1U) << 10U));
+  }
+  return std::uint16_t(sign | (hexp << 10U) | hmant);
+}
+
+[[nodiscard]] float kv_bf16_to_f32(std::uint16_t b) noexcept {
+  return std::bit_cast<float>(U32(b) << 16U);
+}
+
+} // namespace
+
+const KvArchitectureAdapter &QwenForward::kv_arch_adapter() const noexcept {
+  return *impl_->kv_adapter_;
+}
+
+const KvAccelResolution &QwenForward::kv_accel_resolution() const noexcept {
+  return impl_->kv_accel_resolution_;
+}
+
+const RopeScalingConfig &QwenForward::rope_scaling_config() const noexcept {
+  return impl_->rope_scaling_config_;
+}
+
+const EffectiveRopeScaling &
+QwenForward::effective_rope_scaling() const noexcept {
+  return impl_->active_rope_scaling_;
+}
+
+void QwenForward::configure_rope_scaling(const EffectiveRopeScaling &scaling) {
+  auto &p = *impl_;
+  p.require_no_async_in_flight("configure_rope_scaling");
+  if (!p.rope_yarn_enabled_) {
+    if (scaling.active) {
+      throw std::logic_error(
+          "cannot activate YaRN RoPE scaling on a QwenForward built with "
+          "rope_scaling_mode=off");
+    }
+    p.active_rope_scaling_ = scaling;
+    return;
+  }
+  if (p.active_rope_scaling_ == scaling) {
+    return;
+  }
+  p.active_rope_scaling_ = scaling;
+  p.upload_rope_yarn_table_gpu();
+}
+
+EffectiveRopeScaling
+QwenForward::configure_rope_scaling_for_sequence(U32 seq_len) {
+  auto &p = *impl_;
+  const U32 orig_max = p.config.max_position_embeddings > 0
+                           ? U32(p.config.max_position_embeddings)
+                           : p.max_context;
+  const EffectiveRopeScaling resolved = resolve_effective_rope_scaling(
+      p.rope_scaling_config_, seq_len, orig_max, p.max_context);
+  configure_rope_scaling(resolved);
+  return resolved;
+}
+
+U32 QwenForward::kv_physical_pool_pages() const noexcept {
+  return impl_->page_pool ? impl_->page_pool->physical_pages() : 0U;
+}
+
+U32 QwenForward::kv_logical_max_pages() const noexcept {
+  return impl_->page_pool ? impl_->page_pool->logical_max_pages()
+                          : ((impl_->max_context + 63U) / 64U);
+}
+
+bool QwenForward::is_kv_pool_decoupled() const noexcept {
+  return impl_->page_pool ? impl_->page_pool->is_physical_decoupled() : false;
+}
+
+U32 QwenForward::active_kv_tokens() const noexcept {
+  return impl_->current_active_kv_tokens();
+}
+
+U32 QwenForward::logical_rope_tokens() const noexcept {
+  return impl_->page_pool ? impl_->page_pool->logical_rope_tokens()
+                          : impl_->next_position;
+}
+
+std::vector<float>
+QwenForward::read_and_reset_kv_page_scores(bool allow_obs_window_fallback) {
+  auto &p = *impl_;
+  if (!p.page_pool) {
+    return {};
+  }
+  const U32 active_pages = p.page_pool->active_pages();
+  if (active_pages == 0U) {
+    return {};
+  }
+  std::vector<float> scores(active_pages, 0.0F);
+  bool any_nonzero = false;
+  if (p.kv_page_scores_.buffer != nullptr) {
+    const U64 read_bytes = std::min<U64>(
+        p.kv_page_scores_.bytes, U64(active_pages) * sizeof(float));
+    const auto span = p.kv_page_scores_.buffer->view(p.kv_page_scores_.offset,
+                                                     read_bytes);
+    std::memcpy(scores.data(), span.data(), span.size());
+    const_cast<MetalBuffer *>(p.kv_page_scores_.buffer)->zero();
+    for (float &s : scores) {
+      if (!std::isfinite(s) || s < 0.0F) {
+        s = 0.0F;
+      } else if (s > 0.0F) {
+        any_nonzero = true;
+      }
+    }
+  }
+  if (!allow_obs_window_fallback) {
+    return scores;
+  }
+
+  const auto ensure_buf = [&](std::unique_ptr<MetalBuffer> &buf, U64 bytes) {
+    const U64 need = std::max<U64>(256ULL, bytes);
+    if (!buf || buf->size() < need) {
+      buf = std::make_unique<MetalBuffer>(p.context.make_buffer(need));
+    }
+  };
+
+  // Exact 2-pass GPU observation-window page scoring across ALL evictable
+  // layers using the rolling post-RoPE tail-query ring (W <= 32 committed
+  // queries), with ReduceMaxHeads | AccumulateMax so sparse retrieval heads
+  // on any layer preserve needle/fact pages at exact 64-token page granularity.
+  const U32 active_kv_tokens = p.current_active_kv_tokens();
+  const U32 window_len = std::min<U32>(
+      {p.kv_tail_q_valid_rows_, p.next_position, Impl::kKvTailObsWindow});
+  if (p.obs_window_gpu_supported() && window_len > 0U &&
+      active_kv_tokens > 0U) {
+    const U32 qh = U32(p.config.num_attention_heads);
+    const U64 page_lse_bytes =
+        mul(mul(U64(window_len), U64(qh)), mul(U64(active_pages), 4ULL));
+    const U64 global_lse_bytes = mul(mul(U64(window_len), U64(qh)), 4ULL);
+    ensure_buf(p.kv_obs_page_lse_buf_, page_lse_bytes);
+    ensure_buf(p.kv_obs_global_lse_buf_, global_lse_bytes);
+    const Ref page_lse_ref{p.kv_obs_page_lse_buf_.get(), 0, page_lse_bytes};
+    const Ref global_lse_ref{p.kv_obs_global_lse_buf_.get(), 0,
+                             global_lse_bytes};
+    const Ref table_ref{&p.page_pool->table_buffer(), 0,
+                        p.page_pool->table_buffer().size()};
+    const U32 obs_flags =
+        kAttentionPageScoreFlagReduceMaxHeads |
+        kAttentionPageScoreFlagAccumulateMax;
+    const U32 reduce_grid_w = ((active_pages + 31U) / 32U) * 32U;
+
+    bool dispatched = false;
+    if (p.config.full_attention_layers() > 0) {
+      const U32 kvh = U32(p.config.num_key_value_heads);
+      const U32 hd = U32(p.config.head_dim);
+      const bool is_affine4 =
+          (p.kv_format_ == KvStorageFormat::Affine4Group128);
+      const char *obs_fn =
+          is_affine4 ? "omlx_m5_attention_page_score_obs_lse_affine4_g128"
+                     : "omlx_m5_attention_page_score_obs_lse_bf16";
+      AttentionObsPageScoreParams obs_p{};
+      obs_p.query_heads = qh;
+      obs_p.key_value_heads = kvh;
+      obs_p.head_dim = hd;
+      obs_p.window_len = window_len;
+      obs_p.ring_rows = Impl::kKvTailRingRows;
+      obs_p.ring_end_pos = p.next_position;
+      obs_p.page_tokens = 64U;
+      obs_p.active_kv_tokens = active_kv_tokens;
+      obs_p.active_pages = active_pages;
+      obs_p.flags = obs_flags;
+      obs_p.attn_scale = 0.0F;
+      const auto obs_bytes = Impl::pod_bytes(obs_p);
+
+      Encoder enc(p.context, p.libraries, 1U,
+                  "qwen.kv_obs_page_score" + p.plan_key_suffix());
+      for (const auto &blk : p.blocks) {
+        if (blk.type != LayerType::full_attention ||
+            blk.kv_tail_q_ring.buffer == nullptr) {
+          continue;
+        }
+        auto &d1 = enc.emit(
+            "attention_page_score", obs_fn,
+            {.width = 128U, .height = U64(active_pages) * U64(kvh)},
+            {.width = 128U},
+            {blk.kv_tail_q_ring, blk.state0, table_ref, page_lse_ref});
+        enc.dynamic(d1, 4, obs_bytes);
+        auto &d2a = enc.emit(
+            "attention_page_score",
+            "omlx_m5_attention_page_score_obs_lse_finalize",
+            {.width = 128U, .height = U64(window_len) * U64(qh)},
+            {.width = 128U}, {page_lse_ref, global_lse_ref});
+        enc.dynamic(d2a, 2, obs_bytes);
+        auto &d2b = enc.emit(
+            "attention_page_score",
+            "omlx_m5_attention_page_score_obs_lse_reduce",
+            {.width = reduce_grid_w}, {.width = 32U},
+            {page_lse_ref, global_lse_ref, p.kv_page_scores_});
+        enc.dynamic(d2b, 3, obs_bytes);
+        dispatched = true;
+      }
+      if (dispatched) {
+        auto prof = enc.finish();
+        const std::array calls{
+            MetalCommandInvocation{.plan = &prof.plan,
+                                   .bindings = prof.bindings,
+                                   .parameters = &prof.parameters}};
+        static_cast<void>(p.context.execute_batch(calls));
+      }
+    } else if (p.mla_paged_active_ && p.config.mla_attention_layers() > 0 &&
+               p.mla_kv_rank > 0U) {
+      const U32 d_nope = U32(p.config.qk_nope_head_dim);
+      const U32 d_rope = U32(p.config.qk_rope_head_dim);
+      const U32 d_v = U32(p.config.v_head_dim);
+      const U32 kv_rank = p.mla_kv_rank;
+      const U32 mla_hd = d_nope + d_rope;
+      U32 n_mla = 0U;
+      for (const auto &blk : p.blocks) {
+        if (blk.type == LayerType::mla_attention &&
+            blk.kv_tail_q_ring.buffer != nullptr) {
+          ++n_mla;
+        }
+      }
+      if (n_mla > 0U && mla_hd > 0U) {
+        const U64 q_layer_bytes =
+            mul(mul(U64(window_len), U64(qh)), mul(U64(mla_hd), 2ULL));
+        const U64 q_rope_layer_bytes =
+            mul(mul(U64(window_len), U64(qh)), mul(U64(d_rope), 2ULL));
+        const U64 q_abs_layer_bytes =
+            mul(mul(U64(window_len), U64(qh)), mul(U64(kv_rank), 2ULL));
+        ensure_buf(p.kv_mla_obs_q_buf_, mul(U64(n_mla), q_layer_bytes));
+        ensure_buf(p.kv_mla_obs_q_rope_buf_,
+                   mul(U64(n_mla), q_rope_layer_bytes));
+        ensure_buf(p.kv_mla_obs_q_abs_buf_, q_abs_layer_bytes);
+
+        std::vector<std::byte> q_stage(mul(U64(n_mla), q_layer_bytes));
+        std::vector<std::byte> q_rope_stage(
+            mul(U64(n_mla), q_rope_layer_bytes));
+        const U64 row_q_bytes = mul(U64(qh) * U64(mla_hd), 2ULL);
+        const U64 head_q_bytes = mul(U64(mla_hd), 2ULL);
+        const U64 head_rope_bytes = mul(U64(d_rope), 2ULL);
+        const U64 nope_bytes = mul(U64(d_nope), 2ULL);
+
+        U32 layer_i = 0U;
+        for (const auto &blk : p.blocks) {
+          if (blk.type != LayerType::mla_attention ||
+              blk.kv_tail_q_ring.buffer == nullptr) {
+            continue;
+          }
+          const auto ring_span = blk.kv_tail_q_ring.buffer->view(
+              blk.kv_tail_q_ring.offset, blk.kv_tail_q_ring.bytes);
+          std::byte *q_dst_layer = q_stage.data() + U64(layer_i) * q_layer_bytes;
+          std::byte *qr_dst_layer =
+              q_rope_stage.data() + U64(layer_i) * q_rope_layer_bytes;
+          for (U32 w = 0U; w < window_len; ++w) {
+            const U32 ring_r = U32(
+                (U64(p.next_position - window_len) + U64(w)) %
+                U64(Impl::kKvTailRingRows));
+            const std::byte *src_row =
+                ring_span.data() + U64(ring_r) * row_q_bytes;
+            std::memcpy(q_dst_layer + U64(w) * row_q_bytes, src_row,
+                        row_q_bytes);
+            if (d_rope > 0U) {
+              std::byte *qr_row =
+                  qr_dst_layer + mul(U64(w) * U64(qh), head_rope_bytes);
+              for (U32 h_idx = 0U; h_idx < qh; ++h_idx) {
+                std::memcpy(qr_row + U64(h_idx) * head_rope_bytes,
+                            src_row + U64(h_idx) * head_q_bytes + nope_bytes,
+                            head_rope_bytes);
+              }
+            }
+          }
+          ++layer_i;
+        }
+        p.kv_mla_obs_q_buf_->write(q_stage, 0);
+        if (!q_rope_stage.empty()) {
+          p.kv_mla_obs_q_rope_buf_->write(q_rope_stage, 0);
+        }
+
+        AttentionObsPageScoreParams obs_p{};
+        obs_p.query_heads = qh;
+        obs_p.key_value_heads = 1U;
+        obs_p.head_dim = mla_hd;
+        obs_p.window_len = window_len;
+        obs_p.ring_rows = 0U;
+        obs_p.ring_end_pos = 0U;
+        obs_p.page_tokens = 64U;
+        obs_p.active_kv_tokens = active_kv_tokens;
+        obs_p.active_pages = active_pages;
+        obs_p.flags = obs_flags;
+        obs_p.attn_scale = 1.0F / std::sqrt(float(mla_hd));
+        obs_p.kv_lora_rank = kv_rank;
+        obs_p.qk_rope_dim = d_rope;
+        const auto obs_bytes = Impl::pod_bytes(obs_p);
+        const Ref q_abs_ref{p.kv_mla_obs_q_abs_buf_.get(), 0,
+                            q_abs_layer_bytes};
+
+        Encoder enc(p.context, p.libraries, 1U,
+                    "qwen.kv_obs_page_score_mla" + p.plan_key_suffix());
+        layer_i = 0U;
+        for (const auto &blk : p.blocks) {
+          if (blk.type != LayerType::mla_attention ||
+              blk.kv_tail_q_ring.buffer == nullptr) {
+            continue;
+          }
+          const Ref q_layer_ref{p.kv_mla_obs_q_buf_.get(),
+                                U64(layer_i) * q_layer_bytes, q_layer_bytes};
+          const Ref qr_layer_ref{p.kv_mla_obs_q_rope_buf_.get(),
+                                 U64(layer_i) * q_rope_layer_bytes,
+                                 std::max<U64>(16ULL, q_rope_layer_bytes)};
+          const auto &kvb_w = blk.get("mla_kv_b");
+          Ref kvb_p0{}, kvb_p1{}, kvb_p2{}, kvb_p3{};
+          U32 base_kind = 0U, base_bits = 0U, base_gs = 64U;
+          p.resolve_mla_kvb_planes(kvb_w, kvb_p0, kvb_p1, kvb_p2, kvb_p3,
+                                   base_kind, base_bits, base_gs);
+          const U32 kvb_n = U32(kvb_w.row_count);
+          const U32 kvb_k = U32(kvb_w.in_features);
+          const U32 kvb_bn = (kvb_n >= 65536U) ? 32U : 16U;
+          const U32 kvb_padded_n = ((kvb_n + kvb_bn - 1U) / kvb_bn) * kvb_bn;
+          auto &abs_q = enc.emit(
+              "mla_attention", "omlx_m5_mla_absorb_q_uk",
+              {.width = U64(kv_rank) * 32ULL,
+               .height = U64(window_len) * U64(qh)},
+              {.width = 32U},
+              {q_layer_ref, kvb_p0, kvb_p1, kvb_p2, kvb_p3, q_abs_ref});
+          enc.dynamic(abs_q, 6,
+                      words({qh, d_nope, d_rope, d_v, kv_rank, window_len, 0U,
+                             0U, kvb_n, kvb_k, U32(kvb_w.padded_k),
+                             kvb_padded_n, kvb_bn, base_kind, base_bits,
+                             base_gs}));
+          auto &d1 = enc.emit(
+              "attention_page_score",
+              "omlx_m5_attention_page_score_obs_lse_mla_paged",
+              {.width = 128U, .height = U64(active_pages)}, {.width = 128U},
+              {q_abs_ref, qr_layer_ref, blk.state0, table_ref, page_lse_ref});
+          enc.dynamic(d1, 5, obs_bytes);
+          auto &d2a = enc.emit(
+              "attention_page_score",
+              "omlx_m5_attention_page_score_obs_lse_finalize",
+              {.width = 128U, .height = U64(window_len) * U64(qh)},
+              {.width = 128U}, {page_lse_ref, global_lse_ref});
+          enc.dynamic(d2a, 2, obs_bytes);
+          auto &d2b = enc.emit(
+              "attention_page_score",
+              "omlx_m5_attention_page_score_obs_lse_reduce",
+              {.width = reduce_grid_w}, {.width = 32U},
+              {page_lse_ref, global_lse_ref, p.kv_page_scores_});
+          enc.dynamic(d2b, 3, obs_bytes);
+          dispatched = true;
+          ++layer_i;
+        }
+        if (dispatched) {
+          auto prof = enc.finish();
+          const std::array calls{
+              MetalCommandInvocation{.plan = &prof.plan,
+                                     .bindings = prof.bindings,
+                                     .parameters = &prof.parameters}};
+          static_cast<void>(p.context.execute_batch(calls));
+        }
+      }
+    }
+
+    if (dispatched) {
+      const U64 read_bytes = std::min<U64>(
+          p.kv_page_scores_.bytes, U64(active_pages) * sizeof(float));
+      const auto span = p.kv_page_scores_.buffer->view(p.kv_page_scores_.offset,
+                                                       read_bytes);
+      std::memcpy(scores.data(), span.data(), span.size());
+      const_cast<MetalBuffer *>(p.kv_page_scores_.buffer)->zero();
+      any_nonzero = false;
+      for (float &s : scores) {
+        if (!std::isfinite(s) || s < 0.0F) {
+          s = 0.0F;
+        } else if (s > 0.0F) {
+          any_nonzero = true;
+        }
+      }
+      if (any_nonzero) {
+        return scores;
+      }
+    }
+  }
+
+  // Fallback only when GPU observation-window scoring could not run (e.g.
+  // unsupported head_dim > 256, missing metallib, or zero post-restore rows).
+  if (!any_nonzero) {
+    const auto q_profiles = read_last_query_subband_profiles();
+    if (!q_profiles.empty()) {
+      const auto slots = p.page_pool->mapped_slots();
+      const U32 n_pages =
+          std::min<U32>(active_pages, static_cast<U32>(slots.size()));
+      std::vector<float> logits(n_pages, 0.0F);
+      float max_logit = -std::numeric_limits<float>::infinity();
+      for (U32 lp = 0U; lp < n_pages; ++lp) {
+        const auto &meta = p.page_pool->page_meta(lp);
+        const U32 valid_tok = meta.token_count ? meta.token_count : 64U;
+        const auto sums = extract_kv_page_summaries(slots[lp], valid_tok, false);
+        if (sums.empty()) {
+          continue;
+        }
+        const std::size_t n_eval =
+            std::min<std::size_t>(q_profiles.size(), sums.size());
+        float ub_max = -std::numeric_limits<float>::infinity();
+        for (std::size_t idx = 0U; idx < n_eval; ++idx) {
+          const auto &s = sums[idx];
+          const auto &qp = q_profiles[idx];
+          float ub = 0.0F;
+          for (std::size_t sb = 0U; sb < 8U; ++sb) {
+            ub += qp[sb] * kv_fp16_to_f32(s.subband_max_f16[sb]) +
+                  qp[8U + sb] * kv_fp16_to_f32(s.subband_min_f16[sb]);
+          }
+          if (std::isfinite(ub)) {
+            ub_max = std::max(ub_max, ub);
+          }
+        }
+        logits[lp] = std::isfinite(ub_max) ? ub_max : 0.0F;
+        max_logit = std::max(max_logit, logits[lp]);
+      }
+      if (std::isfinite(max_logit)) {
+        float denom = 0.0F;
+        for (U32 lp = 0U; lp < n_pages; ++lp) {
+          logits[lp] =
+              std::exp(std::clamp(logits[lp] - max_logit, -40.0F, 0.0F));
+          denom += logits[lp];
+        }
+        if (denom > 0.0F) {
+          for (U32 lp = 0U; lp < n_pages; ++lp) {
+            scores[lp] = logits[lp] / denom;
+          }
+        }
+      }
+    }
+  }
+  return scores;
+}
+
+void QwenForward::refresh_kv_page_summaries_gpu(
+    std::span<const U32> physical_slots, std::span<const U32> valid_tokens) {
+  auto &p = *impl_;
+  if (!p.page_pool || !p.page_score_kernels_ready_ ||
+      p.kv_format_ != KvStorageFormat::Affine4Group128 ||
+      p.config.full_attention_layers() <= 0 || physical_slots.empty()) {
+    return;
+  }
+  const U32 hd = U32(p.config.head_dim);
+  const U32 kvh = U32(p.config.num_key_value_heads);
+  if ((hd != 128U && hd != 256U) || kvh == 0U) {
+    return;
+  }
+  const U32 max_phys = p.page_pool->physical_pages();
+  const U32 num_pages = static_cast<U32>(physical_slots.size());
+  std::vector<U32> valid_vec(num_pages, 64U);
+  for (U32 i = 0U; i < num_pages; ++i) {
+    if (physical_slots[i] >= max_phys) {
+      throw std::out_of_range(
+          "KV physical_slot outside pool during GPU summary refresh");
+    }
+    if (i < valid_tokens.size() && valid_tokens[i] > 0U) {
+      valid_vec[i] = std::min<U32>(valid_tokens[i], 64U);
+    }
+  }
+
+  const U64 list_bytes = std::max<U64>(256ULL, mul(U64(num_pages), 4ULL));
+  if (!p.kv_summary_dirty_ids_buf_ ||
+      p.kv_summary_dirty_ids_buf_->size() < list_bytes) {
+    p.kv_summary_dirty_ids_buf_ =
+        std::make_unique<MetalBuffer>(p.context.make_buffer(list_bytes));
+  }
+  if (!p.kv_summary_dirty_valid_buf_ ||
+      p.kv_summary_dirty_valid_buf_->size() < list_bytes) {
+    p.kv_summary_dirty_valid_buf_ =
+        std::make_unique<MetalBuffer>(p.context.make_buffer(list_bytes));
+  }
+  p.kv_summary_dirty_ids_buf_->write(std::as_bytes(physical_slots), 0);
+  p.kv_summary_dirty_valid_buf_->write(
+      std::as_bytes(std::span<const U32>(valid_vec)), 0);
+
+  const Ref ids_ref{p.kv_summary_dirty_ids_buf_.get(), 0,
+                    mul(U64(num_pages), 4ULL)};
+  const Ref valid_ref{p.kv_summary_dirty_valid_buf_.get(), 0,
+                      mul(U64(num_pages), 4ULL)};
+  KvAffine4SummaryRefreshParams rp{};
+  rp.key_value_heads = kvh;
+  rp.head_dim = hd;
+  rp.page_tokens = 64U;
+  rp.num_pages = num_pages;
+  rp.first_logical_page = 0U;
+  rp.active_kv_tokens = 0U;
+  rp.flags = kKvAffine4SummaryFlagDirtyList;
+  rp.reserved = 0U;
+  const auto rp_bytes = Impl::pod_bytes(rp);
+
+  Encoder enc(p.context, p.libraries, 1U,
+              "qwen.kv_summary_refresh" + p.plan_key_suffix());
+  bool dispatched = false;
+  for (const auto &blk : p.blocks) {
+    if (blk.type != LayerType::full_attention) {
+      continue;
+    }
+    auto &d = enc.emit(
+        "attention_page_score", "omlx_m5_refresh_kv_page_summary_affine4_g128",
+        {.width = 32U, .height = U64(num_pages) * U64(kvh)}, {.width = 32U},
+        {blk.state0, blk.state1, ids_ref, valid_ref, p.zero});
+    enc.dynamic(d, 5, rp_bytes);
+    dispatched = true;
+  }
+  if (dispatched) {
+    auto prof = enc.finish();
+    const std::array calls{
+        MetalCommandInvocation{.plan = &prof.plan,
+                               .bindings = prof.bindings,
+                               .parameters = &prof.parameters}};
+    static_cast<void>(p.context.execute_batch(calls));
+  }
+}
+
+std::vector<std::byte>
+QwenForward::read_kv_physical_page_all_layers(U32 physical_slot) const {
+  const auto &p = *impl_;
+  if (!p.page_pool) {
+    return {};
+  }
+  if (physical_slot >= p.page_pool->physical_pages()) {
+    throw std::out_of_range("KV physical_slot outside pool");
+  }
+  const U64 total_bytes = kv_page_all_layers_bytes();
+  std::vector<std::byte> out(total_bytes);
+  if (total_bytes == 0ULL) {
+    return out;
+  }
+  const U64 full_plane_bytes =
+      (p.config.full_attention_layers() > 0)
+          ? kv_page_bytes(p.kv_format_, 64U, U32(p.config.num_key_value_heads),
+                          U32(p.config.head_dim))
+          : 0ULL;
+  const U64 mla_plane_bytes =
+      (p.mla_paged_active_ && p.config.mla_attention_layers() > 0)
+          ? mul(mul(64ULL, U64(p.mla_latent)), 2ULL)
+          : 0ULL;
+  U64 cursor = 0ULL;
+  for (const auto &blk : p.blocks) {
+    if (!p.block_uses_kv_page_pool(blk)) {
+      continue;
+    }
+    if (blk.type == LayerType::full_attention) {
+      const U64 off = U64(physical_slot) * full_plane_bytes;
+      const auto k_span =
+          blk.state0.buffer->view(blk.state0.offset + off, full_plane_bytes);
+      const auto v_span =
+          blk.state1.buffer->view(blk.state1.offset + off, full_plane_bytes);
+      std::memcpy(out.data() + cursor, k_span.data(), full_plane_bytes);
+      cursor += full_plane_bytes;
+      std::memcpy(out.data() + cursor, v_span.data(), full_plane_bytes);
+      cursor += full_plane_bytes;
+    } else if (blk.type == LayerType::mla_attention) {
+      const U64 off = U64(physical_slot) * mla_plane_bytes;
+      const auto lat_span =
+          blk.state0.buffer->view(blk.state0.offset + off, mla_plane_bytes);
+      std::memcpy(out.data() + cursor, lat_span.data(), mla_plane_bytes);
+      cursor += mla_plane_bytes;
+    }
+  }
+  return out;
+}
+
+void QwenForward::write_kv_physical_page_all_layers(
+    U32 physical_slot, std::span<const std::byte> data) {
+  auto &p = *impl_;
+  if (!p.page_pool) {
+    throw std::logic_error("QwenForward has no KV page pool");
+  }
+  if (physical_slot >= p.page_pool->physical_pages()) {
+    throw std::out_of_range("KV physical_slot outside pool");
+  }
+  const U64 expected = kv_page_all_layers_bytes();
+  if (data.size() != expected) {
+    throw std::invalid_argument("KV physical page blob size mismatch");
+  }
+  if (expected == 0ULL) {
+    return;
+  }
+  const U64 full_plane_bytes =
+      (p.config.full_attention_layers() > 0)
+          ? kv_page_bytes(p.kv_format_, 64U, U32(p.config.num_key_value_heads),
+                          U32(p.config.head_dim))
+          : 0ULL;
+  const U64 mla_plane_bytes =
+      (p.mla_paged_active_ && p.config.mla_attention_layers() > 0)
+          ? mul(mul(64ULL, U64(p.mla_latent)), 2ULL)
+          : 0ULL;
+  U64 cursor = 0ULL;
+  for (auto &blk : p.blocks) {
+    if (!p.block_uses_kv_page_pool(blk)) {
+      continue;
+    }
+    if (blk.type == LayerType::full_attention) {
+      const U64 off = U64(physical_slot) * full_plane_bytes;
+      const_cast<MetalBuffer *>(blk.state0.buffer)
+          ->write(data.subspan(cursor, full_plane_bytes),
+                  blk.state0.offset + off);
+      cursor += full_plane_bytes;
+      const_cast<MetalBuffer *>(blk.state1.buffer)
+          ->write(data.subspan(cursor, full_plane_bytes),
+                  blk.state1.offset + off);
+      cursor += full_plane_bytes;
+    } else if (blk.type == LayerType::mla_attention) {
+      const U64 off = U64(physical_slot) * mla_plane_bytes;
+      const_cast<MetalBuffer *>(blk.state0.buffer)
+          ->write(data.subspan(cursor, mla_plane_bytes),
+                  blk.state0.offset + off);
+      cursor += mla_plane_bytes;
+    }
+  }
+}
+
+std::vector<KvAffine4PageSummary>
+QwenForward::extract_kv_page_summaries(
+    U32 physical_slot, U32 valid_tokens,
+    bool use_precomputed_affine4_summary) const {
+  const auto &p = *impl_;
+  if (!p.page_pool || physical_slot >= p.page_pool->physical_pages()) {
+    return {};
+  }
+  const U32 tok_cnt = std::clamp<U32>(valid_tokens, 1U, 64U);
+  std::vector<KvAffine4PageSummary> out;
+
+  if (p.config.full_attention_layers() > 0) {
+    const U32 kvh = U32(p.config.num_key_value_heads);
+    const U32 hd = U32(p.config.head_dim);
+    const U32 sb_width = std::max<U32>(1U, hd / 8U);
+    const U64 plane_bytes = kv_page_bytes(p.kv_format_, 64U, kvh, hd);
+    out.reserve(U64(p.config.full_attention_layers()) * kvh);
+    for (const auto &blk : p.blocks) {
+      if (blk.type != LayerType::full_attention) {
+        continue;
+      }
+      const auto k_span = blk.state0.buffer->view(
+          blk.state0.offset + U64(physical_slot) * plane_bytes, plane_bytes);
+      if (p.kv_format_ == KvStorageFormat::Affine4Group128 &&
+          (hd == 128U || hd == 256U)) {
+        const U64 head_code_bytes = 64ULL * U64(hd / 2U);
+        const U64 all_codes_bytes = U64(kvh) * head_code_bytes;
+        const U64 summary_offset = all_codes_bytes + U64(kvh) * 64ULL * 16ULL;
+        const U64 summary_bytes = U64(kvh) * sizeof(KvAffine4PageSummary);
+        if (use_precomputed_affine4_summary &&
+            p.page_score_kernels_ready_ &&
+            summary_offset + summary_bytes <= plane_bytes) {
+          const std::size_t base_idx = out.size();
+          out.resize(base_idx + kvh);
+          std::memcpy(out.data() + base_idx, k_span.data() + summary_offset,
+                      summary_bytes);
+          continue;
+        }
+        const U32 sbs_per_grp = 128U / sb_width;
+        const auto *raw = reinterpret_cast<const std::uint8_t *>(k_span.data());
+        for (U32 h_idx = 0U; h_idx < kvh; ++h_idx) {
+          KvAffine4PageSummary sum{};
+          const std::uint8_t *codes_head = raw + U64(h_idx) * head_code_bytes;
+          const std::uint8_t *meta_head =
+              raw + all_codes_bytes + U64(h_idx) * 64ULL * 16ULL;
+          for (U32 sb = 0U; sb < 8U; ++sb) {
+            const U32 g = (hd == 256U) ? (sb >> 2U) : 0U;
+            const U32 sb_in_g = sb % sbs_per_grp;
+            float lo = 65504.0F;
+            float hi = -65504.0F;
+            for (U32 w = 0U; w < tok_cnt; ++w) {
+              std::uint16_t scale_h = 0U, zero_h = 0U;
+              std::memcpy(&scale_h, meta_head + U64(w) * 16ULL + g * 2ULL, 2U);
+              std::memcpy(&zero_h, meta_head + U64(w) * 16ULL + 8ULL + g * 2ULL,
+                          2U);
+              const float sc = kv_fp16_to_f32(scale_h);
+              const float zr = kv_fp16_to_f32(zero_h);
+              const std::uint8_t *row_codes =
+                  codes_head + (U64(g) * 64ULL + U64(w)) * 64ULL;
+              for (U32 d = 0U; d < sb_width; ++d) {
+                const U32 dim_in_g = sb_in_g * sb_width + d;
+                const std::uint8_t packed = row_codes[dim_in_g >> 1U];
+                const U32 qv = (U32(packed) >> ((dim_in_g & 1U) * 4U)) & 0xFU;
+                const float val = float(qv) * sc + zr;
+                lo = std::min(lo, val);
+                hi = std::max(hi, val);
+              }
+            }
+            sum.subband_min_f16[sb] = kv_f32_to_fp16(lo);
+            sum.subband_max_f16[sb] = kv_f32_to_fp16(hi);
+          }
+          out.push_back(sum);
+        }
+      } else {
+        const auto *bf16 = reinterpret_cast<const std::uint16_t *>(k_span.data());
+        const U64 kv_w = U64(kvh) * hd;
+        for (U32 h_idx = 0U; h_idx < kvh; ++h_idx) {
+          KvAffine4PageSummary sum{};
+          for (U32 sb = 0U; sb < 8U; ++sb) {
+            const U32 d_begin = sb * sb_width;
+            const U32 d_end = std::min<U32>(hd, d_begin + sb_width);
+            float lo = 65504.0F;
+            float hi = -65504.0F;
+            for (U32 w = 0U; w < tok_cnt; ++w) {
+              const std::uint16_t *k_row = bf16 + U64(w) * kv_w + U64(h_idx) * hd;
+              for (U32 d = d_begin; d < d_end; ++d) {
+                const float val = kv_bf16_to_f32(k_row[d]);
+                lo = std::min(lo, val);
+                hi = std::max(hi, val);
+              }
+            }
+            sum.subband_min_f16[sb] = kv_f32_to_fp16(lo);
+            sum.subband_max_f16[sb] = kv_f32_to_fp16(hi);
+          }
+          out.push_back(sum);
+        }
+      }
+    }
+    return out;
+  }
+
+  if (p.mla_paged_active_ && p.config.mla_attention_layers() > 0 &&
+      p.mla_latent > 0U) {
+    const U64 plane_bytes = mul(mul(64ULL, U64(p.mla_latent)), 2ULL);
+    const U32 sb_width = std::max<U32>(1U, p.mla_latent / 8U);
+    out.reserve(U64(p.config.mla_attention_layers()));
+    for (const auto &blk : p.blocks) {
+      if (blk.type != LayerType::mla_attention) {
+        continue;
+      }
+      const auto lat_span = blk.state0.buffer->view(
+          blk.state0.offset + U64(physical_slot) * plane_bytes, plane_bytes);
+      const auto *bf16 = reinterpret_cast<const std::uint16_t *>(lat_span.data());
+      KvAffine4PageSummary sum{};
+      for (U32 sb = 0U; sb < 8U; ++sb) {
+        const U32 d_begin = sb * sb_width;
+        const U32 d_end = std::min<U32>(p.mla_latent, d_begin + sb_width);
+        float lo = 65504.0F;
+        float hi = -65504.0F;
+        for (U32 w = 0U; w < tok_cnt; ++w) {
+          const std::uint16_t *row = bf16 + U64(w) * p.mla_latent;
+          for (U32 d = d_begin; d < d_end; ++d) {
+            const float val = kv_bf16_to_f32(row[d]);
+            lo = std::min(lo, val);
+            hi = std::max(hi, val);
+          }
+        }
+        sum.subband_min_f16[sb] = kv_f32_to_fp16(lo);
+        sum.subband_max_f16[sb] = kv_f32_to_fp16(hi);
+      }
+      out.push_back(sum);
+    }
+  }
+  return out;
+}
+
+bool QwenForward::extract_kv_page_perdim_box(
+    U32 physical_slot, U32 valid_tokens, U32 &out_head_dim,
+    std::vector<float> &out_scales, std::vector<std::int8_t> &out_kmin_i8,
+    std::vector<std::int8_t> &out_kmax_i8) const {
+  out_head_dim = 0U;
+  out_scales.clear();
+  out_kmin_i8.clear();
+  out_kmax_i8.clear();
+  const auto &p = *impl_;
+  if (!p.page_pool || physical_slot >= p.page_pool->physical_pages() ||
+      p.config.full_attention_layers() <= 0) {
+    return false;
+  }
+  const U32 n_layers = U32(p.config.full_attention_layers());
+  const U32 kvh = U32(p.config.num_key_value_heads);
+  const U32 hd = U32(p.config.head_dim);
+  if (kvh == 0U || hd == 0U || hd > 512U) {
+    return false;
+  }
+  const U32 tok_cnt = std::clamp<U32>(valid_tokens, 1U, 64U);
+  const U64 plane_bytes = kv_page_bytes(p.kv_format_, 64U, kvh, hd);
+  const U64 total_heads = U64(n_layers) * U64(kvh);
+  out_head_dim = hd;
+  out_scales.resize(total_heads, 1.0F);
+  out_kmin_i8.resize(total_heads * U64(hd), 0);
+  out_kmax_i8.resize(total_heads * U64(hd), 0);
+
+  std::vector<float> lo_buf(U64(kvh) * U64(hd));
+  std::vector<float> hi_buf(U64(kvh) * U64(hd));
+  const bool is_aff4 =
+      (p.kv_format_ == KvStorageFormat::Affine4Group128 &&
+       (hd == 128U || hd == 256U));
+
+  U32 layer_idx = 0U;
+  for (const auto &blk : p.blocks) {
+    if (blk.type != LayerType::full_attention) {
+      continue;
+    }
+    const auto k_span = blk.state0.buffer->view(
+        blk.state0.offset + U64(physical_slot) * plane_bytes, plane_bytes);
+    std::fill(lo_buf.begin(), lo_buf.end(), 65504.0F);
+    std::fill(hi_buf.begin(), hi_buf.end(), -65504.0F);
+
+    if (is_aff4) {
+      const U64 head_code_bytes = 64ULL * U64(hd / 2U);
+      const U64 all_codes_bytes = U64(kvh) * head_code_bytes;
+      const U32 n_groups = hd / 128U;
+      const auto *raw = reinterpret_cast<const std::uint8_t *>(k_span.data());
+      for (U32 h_idx = 0U; h_idx < kvh; ++h_idx) {
+        const std::uint8_t *codes_head = raw + U64(h_idx) * head_code_bytes;
+        const std::uint8_t *meta_head =
+            raw + all_codes_bytes + U64(h_idx) * 64ULL * 16ULL;
+        float *lo_h = lo_buf.data() + U64(h_idx) * U64(hd);
+        float *hi_h = hi_buf.data() + U64(h_idx) * U64(hd);
+        for (U32 g = 0U; g < n_groups; ++g) {
+          float *lo_g = lo_h + U64(g) * 128ULL;
+          float *hi_g = hi_h + U64(g) * 128ULL;
+          for (U32 w = 0U; w < tok_cnt; ++w) {
+            std::uint16_t scale_h = 0U;
+            std::uint16_t zero_h = 0U;
+            std::memcpy(&scale_h, meta_head + U64(w) * 16ULL + U64(g) * 2ULL,
+                        2U);
+            std::memcpy(&zero_h,
+                        meta_head + U64(w) * 16ULL + 8ULL + U64(g) * 2ULL, 2U);
+            const float sc = kv_fp16_to_f32(scale_h);
+            const float zr = kv_fp16_to_f32(zero_h);
+            const std::uint8_t *row_codes =
+                codes_head + (U64(g) * 64ULL + U64(w)) * 64ULL;
+            for (U32 b = 0U; b < 64U; ++b) {
+              const U32 packed = U32(row_codes[b]);
+              const float v0 = float(packed & 0xFU) * sc + zr;
+              const float v1 = float(packed >> 4U) * sc + zr;
+              const U32 d0 = b * 2U;
+              const U32 d1 = d0 + 1U;
+              if (v0 < lo_g[d0]) lo_g[d0] = v0;
+              if (v0 > hi_g[d0]) hi_g[d0] = v0;
+              if (v1 < lo_g[d1]) lo_g[d1] = v1;
+              if (v1 > hi_g[d1]) hi_g[d1] = v1;
+            }
+          }
+        }
+      }
+    } else {
+      const auto *bf16 = reinterpret_cast<const std::uint16_t *>(k_span.data());
+      const U64 kv_w = U64(kvh) * U64(hd);
+      for (U32 w = 0U; w < tok_cnt; ++w) {
+        const std::uint16_t *w_ptr = bf16 + U64(w) * kv_w;
+        for (U32 h_idx = 0U; h_idx < kvh; ++h_idx) {
+          const std::uint16_t *k_row = w_ptr + U64(h_idx) * U64(hd);
+          float *lo_h = lo_buf.data() + U64(h_idx) * U64(hd);
+          float *hi_h = hi_buf.data() + U64(h_idx) * U64(hd);
+          for (U32 d = 0U; d < hd; ++d) {
+            const float v = kv_bf16_to_f32(k_row[d]);
+            if (v < lo_h[d]) lo_h[d] = v;
+            if (v > hi_h[d]) hi_h[d] = v;
+          }
+        }
+      }
+    }
+
+    for (U32 h_idx = 0U; h_idx < kvh; ++h_idx) {
+      const float *lo_h = lo_buf.data() + U64(h_idx) * U64(hd);
+      const float *hi_h = hi_buf.data() + U64(h_idx) * U64(hd);
+      float abs_max = 0.0F;
+      for (U32 d = 0U; d < hd; ++d) {
+        abs_max = std::max(abs_max, std::max(std::abs(lo_h[d]),
+                                             std::abs(hi_h[d])));
+      }
+      const U64 head_flat = U64(layer_idx) * U64(kvh) + U64(h_idx);
+      const float scale = (abs_max > 1e-8F) ? (abs_max / 127.0F) : 1.0F;
+      const float inv_scale = 1.0F / scale;
+      out_scales[head_flat] = scale;
+      std::int8_t *dst_min = out_kmin_i8.data() + head_flat * U64(hd);
+      std::int8_t *dst_max = out_kmax_i8.data() + head_flat * U64(hd);
+      for (U32 d = 0U; d < hd; ++d) {
+        const float qlo = std::clamp(std::floor(lo_h[d] * inv_scale), -127.0F,
+                                     127.0F);
+        const float qhi = std::clamp(std::ceil(hi_h[d] * inv_scale), -127.0F,
+                                     127.0F);
+        dst_min[d] = static_cast<std::int8_t>(qlo);
+        dst_max[d] = static_cast<std::int8_t>(qhi);
+      }
+    }
+    ++layer_idx;
+  }
+  return layer_idx == n_layers;
+}
+
+bool QwenForward::read_last_tail_query_vectors(
+    U32 &out_layer_count, U32 &out_query_heads, U32 &out_kv_heads,
+    U32 &out_head_dim, U32 &out_window_tokens,
+    std::vector<float> &out_q_f32) const {
+  out_layer_count = 0U;
+  out_query_heads = 0U;
+  out_kv_heads = 0U;
+  out_head_dim = 0U;
+  out_window_tokens = 0U;
+  out_q_f32.clear();
+  const auto &p = *impl_;
+  if (p.config.full_attention_layers() <= 0) {
+    return false;
+  }
+  const U32 qh = U32(p.config.num_attention_heads);
+  const U32 kvh = U32(p.config.num_key_value_heads);
+  const U32 hd = U32(p.config.head_dim);
+  const U32 window_len = std::min<U32>(
+      {p.kv_tail_q_valid_rows_, p.next_position, Impl::kKvTailObsWindow});
+  if (qh == 0U || kvh == 0U || hd == 0U || (qh % kvh) != 0U ||
+      window_len == 0U) {
+    return false;
+  }
+  U32 n_full = 0U;
+  for (const auto &blk : p.blocks) {
+    if (blk.type != LayerType::full_attention) {
+      continue;
+    }
+    if (blk.kv_tail_q_ring.buffer == nullptr) {
+      return false;
+    }
+    ++n_full;
+  }
+  if (n_full == 0U) {
+    return false;
+  }
+
+  const U64 row_elems = U64(qh) * U64(hd);
+  const U64 layer_elems = U64(window_len) * row_elems;
+  out_layer_count = n_full;
+  out_query_heads = qh;
+  out_kv_heads = kvh;
+  out_head_dim = hd;
+  out_window_tokens = window_len;
+  out_q_f32.resize(U64(n_full) * layer_elems);
+
+  U32 layer_idx = 0U;
+  for (const auto &blk : p.blocks) {
+    if (blk.type != LayerType::full_attention) {
+      continue;
+    }
+    const auto ring_span = blk.kv_tail_q_ring.buffer->view(
+        blk.kv_tail_q_ring.offset, blk.kv_tail_q_ring.bytes);
+    const auto *ring_bf16 =
+        reinterpret_cast<const std::uint16_t *>(ring_span.data());
+    float *dst_layer = out_q_f32.data() + U64(layer_idx) * layer_elems;
+    for (U32 w = 0U; w < window_len; ++w) {
+      const U32 ring_r = U32(
+          (U64(p.next_position - window_len) + U64(w)) %
+          U64(Impl::kKvTailRingRows));
+      const std::uint16_t *src_row = ring_bf16 + U64(ring_r) * row_elems;
+      float *dst_row = dst_layer + U64(w) * row_elems;
+      for (U64 j = 0ULL; j < row_elems; ++j) {
+        dst_row[j] = kv_bf16_to_f32(src_row[j]);
+      }
+    }
+    ++layer_idx;
+  }
+  return true;
+}
+
+std::vector<std::array<float, 16>>
+QwenForward::read_last_query_subband_profiles() const {
+  const auto &p = *impl_;
+  if (p.config.full_attention_layers() > 0) {
+    const U32 qh = U32(p.config.num_attention_heads);
+    const U32 kvh = U32(p.config.num_key_value_heads);
+    const U32 hd = U32(p.config.head_dim);
+    if (qh == 0U || kvh == 0U || hd == 0U || (qh % kvh) != 0U) {
+      return {};
+    }
+    const U32 repeat = qh / kvh;
+    const U32 sb_width = std::max<U32>(1U, hd / 8U);
+    const float inv_scale = 1.0F / std::sqrt(float(hd));
+    const U32 window_len = std::min<U32>(
+        {p.kv_tail_q_valid_rows_, p.next_position, Impl::kKvTailObsWindow});
+
+    // Prefer per-layer 40-row rolling post-RoPE query rings: returns exact
+    // layer-aligned `[n_full_attn_layers * kvh]` profiles (1:1 aligned with
+    // `extract_kv_page_summaries` / `ColdKvPageSummary::subband_minmax_f16`).
+    bool all_rings_ready = (window_len > 0U);
+    U32 n_full = 0U;
+    for (const auto &blk : p.blocks) {
+      if (blk.type != LayerType::full_attention) {
+        continue;
+      }
+      ++n_full;
+      if (blk.kv_tail_q_ring.buffer == nullptr) {
+        all_rings_ready = false;
+      }
+    }
+    if (all_rings_ready && n_full > 0U) {
+      std::vector<std::array<float, 16>> profiles(U64(n_full) * U64(kvh));
+      for (auto &prof : profiles) {
+        prof.fill(0.0F);
+      }
+      const float scale_div = inv_scale / (float(repeat) * float(window_len));
+      U32 layer_idx = 0U;
+      for (const auto &blk : p.blocks) {
+        if (blk.type != LayerType::full_attention) {
+          continue;
+        }
+        const auto ring_span = blk.kv_tail_q_ring.buffer->view(
+            blk.kv_tail_q_ring.offset, blk.kv_tail_q_ring.bytes);
+        const auto *ring_bf16 =
+            reinterpret_cast<const std::uint16_t *>(ring_span.data());
+        const std::size_t layer_base = U64(layer_idx) * U64(kvh);
+        for (U32 w = 0U; w < window_len; ++w) {
+          const U32 ring_r = U32(
+              (U64(p.next_position - window_len) + U64(w)) %
+              U64(Impl::kKvTailRingRows));
+          const std::uint16_t *row_bf16 =
+              ring_bf16 + U64(ring_r) * U64(qh) * U64(hd);
+          for (U32 q_idx = 0U; q_idx < qh; ++q_idx) {
+            const U32 k_idx = q_idx / repeat;
+            const std::uint16_t *q_head = row_bf16 + U64(q_idx) * U64(hd);
+            auto &dst = profiles[layer_base + k_idx];
+            for (U32 sb = 0U; sb < 8U; ++sb) {
+              const U32 d_begin = sb * sb_width;
+              const U32 d_end = std::min<U32>(hd, d_begin + sb_width);
+              float pos_sum = 0.0F;
+              float neg_sum = 0.0F;
+              for (U32 d = d_begin; d < d_end; ++d) {
+                const float v = kv_bf16_to_f32(q_head[d]);
+                if (v >= 0.0F) {
+                  pos_sum += v;
+                } else {
+                  neg_sum += v;
+                }
+              }
+              dst[sb] += pos_sum;
+              dst[8U + sb] += neg_sum;
+            }
+          }
+        }
+        for (U32 k_idx = 0U; k_idx < kvh; ++k_idx) {
+          auto &dst = profiles[layer_base + k_idx];
+          for (float &v : dst) {
+            v *= scale_div;
+          }
+        }
+        ++layer_idx;
+      }
+      return profiles;
+    }
+
+    // Fallback when rolling rings are unavailable: read `last_logits_row`
+    // (NOT row 0!) of workspace `p.query`.
+    if (p.query.buffer == nullptr) {
+      return {};
+    }
+    const U64 row_bytes = mul(U64(p.q_out), 2ULL);
+    if (row_bytes > p.query.bytes) {
+      return {};
+    }
+    const U32 row_idx =
+        (U64(p.last_logits_row + 1U) * row_bytes <= p.query.bytes)
+            ? p.last_logits_row
+            : 0U;
+    const auto q_span = p.query.buffer->view(
+        p.query.offset + U64(row_idx) * row_bytes, row_bytes);
+    const auto *q_bf16 = reinterpret_cast<const std::uint16_t *>(q_span.data());
+    std::vector<std::array<float, 16>> profiles(kvh);
+    for (auto &prof : profiles) {
+      prof.fill(0.0F);
+    }
+    const float scale_div = inv_scale / float(repeat);
+    for (U32 q_idx = 0U; q_idx < qh; ++q_idx) {
+      const U32 k_idx = q_idx / repeat;
+      const std::uint16_t *q_head = q_bf16 + U64(q_idx) * p.q_head_stride;
+      for (U32 sb = 0U; sb < 8U; ++sb) {
+        const U32 d_begin = sb * sb_width;
+        const U32 d_end = std::min<U32>(hd, d_begin + sb_width);
+        float pos_sum = 0.0F;
+        float neg_sum = 0.0F;
+        for (U32 d = d_begin; d < d_end; ++d) {
+          const float v = kv_bf16_to_f32(q_head[d]);
+          if (v >= 0.0F) {
+            pos_sum += v;
+          } else {
+            neg_sum += v;
+          }
+        }
+        profiles[k_idx][sb] += pos_sum * scale_div;
+        profiles[k_idx][8U + sb] += neg_sum * scale_div;
+      }
+    }
+    return profiles;
+  }
+
+  if (p.mla_paged_active_ && p.config.mla_attention_layers() > 0 &&
+      p.mla_kv_rank > 0U && p.mla_latent > 0U) {
+    const U32 qh = U32(p.config.num_attention_heads);
+    const U32 d_nope = U32(p.config.qk_nope_head_dim);
+    const U32 d_rope = U32(p.config.qk_rope_head_dim);
+    const U32 d_v = U32(p.config.v_head_dim);
+    const U32 kv_rank = p.mla_kv_rank;
+    const U32 mla_hd = d_nope + d_rope;
+    const U32 sb_width = std::max<U32>(1U, p.mla_latent / 8U);
+    const float inv_scale =
+        (mla_hd > 0U) ? (1.0F / std::sqrt(float(mla_hd))) : 0.0625F;
+    const U32 window_len = std::min<U32>(
+        {p.kv_tail_q_valid_rows_, p.next_position, Impl::kKvTailObsWindow});
+
+    bool all_rings_ready = (window_len > 0U && p.page_score_kernels_ready_ &&
+                            mla_hd > 0U && qh > 0U);
+    U32 n_mla = 0U;
+    for (const auto &blk : p.blocks) {
+      if (blk.type != LayerType::mla_attention) {
+        continue;
+      }
+      ++n_mla;
+      if (blk.kv_tail_q_ring.buffer == nullptr) {
+        all_rings_ready = false;
+      }
+    }
+    if (all_rings_ready && n_mla > 0U) {
+      const U64 q_layer_bytes =
+          mul(mul(U64(window_len), U64(qh)), mul(U64(mla_hd), 2ULL));
+      const U64 q_abs_layer_bytes =
+          mul(mul(U64(window_len), U64(qh)), mul(U64(kv_rank), 2ULL));
+      const U64 need_q = std::max<U64>(256ULL, mul(U64(n_mla), q_layer_bytes));
+      const U64 need_qa =
+          std::max<U64>(256ULL, mul(U64(n_mla), q_abs_layer_bytes));
+      if (!p.kv_mla_obs_q_buf_ || p.kv_mla_obs_q_buf_->size() < need_q) {
+        p.kv_mla_obs_q_buf_ =
+            std::make_unique<MetalBuffer>(p.context.make_buffer(need_q));
+      }
+      if (!p.kv_mla_obs_q_abs_buf_ ||
+          p.kv_mla_obs_q_abs_buf_->size() < need_qa) {
+        p.kv_mla_obs_q_abs_buf_ =
+            std::make_unique<MetalBuffer>(p.context.make_buffer(need_qa));
+      }
+
+      std::vector<std::byte> q_stage(mul(U64(n_mla), q_layer_bytes));
+      const U64 row_q_bytes = mul(U64(qh) * U64(mla_hd), 2ULL);
+      U32 layer_i = 0U;
+      for (const auto &blk : p.blocks) {
+        if (blk.type != LayerType::mla_attention) {
+          continue;
+        }
+        const auto ring_span = blk.kv_tail_q_ring.buffer->view(
+            blk.kv_tail_q_ring.offset, blk.kv_tail_q_ring.bytes);
+        std::byte *q_dst_layer = q_stage.data() + U64(layer_i) * q_layer_bytes;
+        for (U32 w = 0U; w < window_len; ++w) {
+          const U32 ring_r = U32(
+              (U64(p.next_position - window_len) + U64(w)) %
+              U64(Impl::kKvTailRingRows));
+          std::memcpy(q_dst_layer + U64(w) * row_q_bytes,
+                      ring_span.data() + U64(ring_r) * row_q_bytes,
+                      row_q_bytes);
+        }
+        ++layer_i;
+      }
+      p.kv_mla_obs_q_buf_->write(q_stage, 0);
+
+      Encoder enc(p.context, p.libraries, 1U,
+                  "qwen.kv_mla_q_profile" + p.plan_key_suffix());
+      layer_i = 0U;
+      for (const auto &blk : p.blocks) {
+        if (blk.type != LayerType::mla_attention) {
+          continue;
+        }
+        const Ref q_layer_ref{p.kv_mla_obs_q_buf_.get(),
+                              U64(layer_i) * q_layer_bytes, q_layer_bytes};
+        const Ref qa_layer_ref{p.kv_mla_obs_q_abs_buf_.get(),
+                               U64(layer_i) * q_abs_layer_bytes,
+                               q_abs_layer_bytes};
+        const auto &kvb_w = blk.get("mla_kv_b");
+        Ref kvb_p0{}, kvb_p1{}, kvb_p2{}, kvb_p3{};
+        U32 base_kind = 0U, base_bits = 0U, base_gs = 64U;
+        p.resolve_mla_kvb_planes(kvb_w, kvb_p0, kvb_p1, kvb_p2, kvb_p3,
+                                 base_kind, base_bits, base_gs);
+        const U32 kvb_n = U32(kvb_w.row_count);
+        const U32 kvb_k = U32(kvb_w.in_features);
+        const U32 kvb_bn = (kvb_n >= 65536U) ? 32U : 16U;
+        const U32 kvb_padded_n = ((kvb_n + kvb_bn - 1U) / kvb_bn) * kvb_bn;
+        auto &abs_q = enc.emit(
+            "mla_attention", "omlx_m5_mla_absorb_q_uk",
+            {.width = U64(kv_rank) * 32ULL,
+             .height = U64(window_len) * U64(qh)},
+            {.width = 32U},
+            {q_layer_ref, kvb_p0, kvb_p1, kvb_p2, kvb_p3, qa_layer_ref});
+        enc.dynamic(abs_q, 6,
+                    words({qh, d_nope, d_rope, d_v, kv_rank, window_len, 0U,
+                           0U, kvb_n, kvb_k, U32(kvb_w.padded_k), kvb_padded_n,
+                           kvb_bn, base_kind, base_bits, base_gs}));
+        ++layer_i;
+      }
+      auto prof = enc.finish();
+      const std::array calls{
+          MetalCommandInvocation{.plan = &prof.plan,
+                                 .bindings = prof.bindings,
+                                 .parameters = &prof.parameters}};
+      static_cast<void>(p.context.execute_batch(calls));
+
+      std::vector<std::array<float, 16>> profiles(n_mla);
+      for (auto &pr : profiles) {
+        pr.fill(0.0F);
+      }
+      const auto qa_all = p.kv_mla_obs_q_abs_buf_->view(
+          0, mul(U64(n_mla), q_abs_layer_bytes));
+      const float scale_div = inv_scale / (float(qh) * float(window_len));
+      for (U32 li = 0U; li < n_mla; ++li) {
+        const auto *qa_bf16 = reinterpret_cast<const std::uint16_t *>(
+            qa_all.data() + U64(li) * q_abs_layer_bytes);
+        const auto *q_bf16 = reinterpret_cast<const std::uint16_t *>(
+            q_stage.data() + U64(li) * q_layer_bytes);
+        auto &dst = profiles[li];
+        for (U32 w = 0U; w < window_len; ++w) {
+          for (U32 q_idx = 0U; q_idx < qh; ++q_idx) {
+            const std::uint16_t *qa_head =
+                qa_bf16 + (U64(w) * qh + q_idx) * kv_rank;
+            const std::uint16_t *qr_head =
+                q_bf16 + (U64(w) * qh + q_idx) * mla_hd + d_nope;
+            for (U32 sb = 0U; sb < 8U; ++sb) {
+              const U32 d_begin = sb * sb_width;
+              const U32 d_end = std::min<U32>(p.mla_latent, d_begin + sb_width);
+              float pos_sum = 0.0F;
+              float neg_sum = 0.0F;
+              for (U32 d = d_begin; d < d_end; ++d) {
+                const float v = (d < kv_rank)
+                                    ? kv_bf16_to_f32(qa_head[d])
+                                    : kv_bf16_to_f32(qr_head[d - kv_rank]);
+                if (v >= 0.0F) {
+                  pos_sum += v;
+                } else {
+                  neg_sum += v;
+                }
+              }
+              dst[sb] += pos_sum;
+              dst[8U + sb] += neg_sum;
+            }
+          }
+        }
+        for (float &v : dst) {
+          v *= scale_div;
+        }
+      }
+      return profiles;
+    }
+
+    if (p.mla_q_abs_ref.buffer == nullptr || qh == 0U) {
+      return {};
+    }
+    const U64 qa_row_bytes = mul(U64(qh) * kv_rank, 2ULL);
+    if (qa_row_bytes > p.mla_q_abs_ref.bytes) {
+      return {};
+    }
+    const U32 row_idx =
+        (U64(p.last_logits_row + 1U) * qa_row_bytes <= p.mla_q_abs_ref.bytes)
+            ? p.last_logits_row
+            : 0U;
+    const auto qa_span = p.mla_q_abs_ref.buffer->view(
+        p.mla_q_abs_ref.offset + U64(row_idx) * qa_row_bytes, qa_row_bytes);
+    const auto *qa_bf16 =
+        reinterpret_cast<const std::uint16_t *>(qa_span.data());
+    std::array<float, 16> prof{};
+    prof.fill(0.0F);
+    const float scale_div = inv_scale / float(qh);
+    for (U32 q_idx = 0U; q_idx < qh; ++q_idx) {
+      const std::uint16_t *qa_head = qa_bf16 + U64(q_idx) * kv_rank;
+      for (U32 sb = 0U; sb < 8U; ++sb) {
+        const U32 d_begin = sb * sb_width;
+        const U32 d_end = std::min<U32>(kv_rank, d_begin + sb_width);
+        float pos_sum = 0.0F;
+        float neg_sum = 0.0F;
+        for (U32 d = d_begin; d < d_end; ++d) {
+          const float v = kv_bf16_to_f32(qa_head[d]);
+          if (v >= 0.0F) {
+            pos_sum += v;
+          } else {
+            neg_sum += v;
+          }
+        }
+        prof[sb] += pos_sum * scale_div;
+        prof[8U + sb] += neg_sum * scale_div;
+      }
+    }
+    return {prof};
+  }
+  return {};
+}
+
+std::vector<std::byte> QwenForward::read_kv_pages_blob(
+    std::span<const U32> physical_slots) const {
+  const U64 page_b = kv_page_all_layers_bytes();
+  if (physical_slots.empty() || page_b == 0ULL) {
+    return {};
+  }
+  std::vector<std::byte> blob(mul(U64(physical_slots.size()), page_b));
+  for (std::size_t i = 0; i < physical_slots.size(); ++i) {
+    const auto pg = read_kv_physical_page_all_layers(physical_slots[i]);
+    if (pg.size() != page_b) {
+      throw std::logic_error("KV page size mismatch during session archive");
+    }
+    std::memcpy(blob.data() + U64(i) * page_b, pg.data(), page_b);
+  }
+  return blob;
+}
+
+std::vector<std::byte>
+QwenForward::read_uma_slab_blob(const QwenUmaContinuation &snapshot) const {
+  if (!snapshot.uma_slab || snapshot.slab_bytes == 0ULL) {
+    return {};
+  }
+  if (snapshot.slab_bytes > snapshot.uma_slab->size()) {
+    throw std::out_of_range("Qwen UMA slab exceeds buffer length");
+  }
+  const auto span = snapshot.uma_slab->view(0, snapshot.slab_bytes);
+  return std::vector<std::byte>(span.begin(), span.end());
+}
+
+void QwenForward::restore_from_cold_session_blobs(
+    U32 logical_position, U32 active_kv_tokens, U32 kv_page_count,
+    U64 kv_page_bytes_in, std::span<const std::byte> kv_pages_blob,
+    std::span<const std::byte> uma_slab_blob) {
+  auto &p = *impl_;
+  p.require_no_async_in_flight("restore_from_cold_session_blobs");
+  if (p.pending_verify) {
+    throw std::logic_error("Qwen cold restore requires no pending verify");
+  }
+  if (logical_position == 0U || logical_position > p.max_context ||
+      active_kv_tokens == 0U || active_kv_tokens > logical_position) {
+    throw std::invalid_argument("Qwen cold session frontier invalid");
+  }
+  const auto layout = compute_uma_slab_layout(p, logical_position);
+  if (layout.total_slab_bytes != uma_slab_blob.size()) {
+    throw std::invalid_argument("Qwen cold session UMA slab size mismatch");
+  }
+  const U64 expected_page_bytes = kv_page_all_layers_bytes();
+  if (p.page_pool) {
+    const U32 expected_pages = (active_kv_tokens + 63U) / 64U;
+    if (kv_page_count != expected_pages ||
+        kv_page_bytes_in != expected_page_bytes ||
+        kv_pages_blob.size() != mul(U64(kv_page_count), expected_page_bytes)) {
+      throw std::invalid_argument("Qwen cold session KV blob geometry mismatch");
+    }
+  } else if (kv_page_count != 0U || !kv_pages_blob.empty()) {
+    throw std::invalid_argument(
+        "Qwen cold session carries KV pages for non-paged program");
+  }
+
+  try {
+    p.drain_and_invalidate_async_steps();
+    if (p.page_pool) {
+      // Release any prior session pages mapped on this slot first so tight
+      // single-slot pools can immediately reuse those physical slots.
+      p.page_pool->reset();
+      std::vector<U32> alloc_slots;
+      alloc_slots.reserve(kv_page_count);
+      struct SlotGuard {
+        KvPagePool *pool = nullptr;
+        std::vector<U32> *slots = nullptr;
+        bool release_all = true;
+        ~SlotGuard() {
+          if (release_all && pool && slots) {
+            for (U32 s : *slots) {
+              try {
+                pool->release_page(s);
+              } catch (...) {
+              }
+            }
+          }
+        }
+      } guard{p.page_pool.get(), &alloc_slots, true};
+
+      for (U32 i = 0U; i < kv_page_count; ++i) {
+        const auto slot = p.page_pool->try_allocate_physical_page();
+        if (!slot.has_value()) {
+          throw std::overflow_error(
+              "KV physical page pool exhausted during cold session restore");
+        }
+        alloc_slots.push_back(*slot);
+      }
+      for (U32 i = 0U; i < kv_page_count; ++i) {
+        write_kv_physical_page_all_layers(
+            alloc_slots[i],
+            kv_pages_blob.subspan(U64(i) * expected_page_bytes,
+                                  expected_page_bytes));
+      }
+      p.page_pool->install_shared_prefix(active_kv_tokens, alloc_slots,
+                                         logical_position);
+      // install_shared_prefix added its own reference to each slot; release our
+      // temporary allocation ref so refcount equals 1.
+      for (U32 s : alloc_slots) {
+        p.page_pool->release_page(s);
+      }
+      guard.release_all = false;
+    }
+
+    if (layout.total_slab_bytes > 0ULL) {
+      for (std::size_t i = 0; i < layout.gdn_refs.size(); ++i) {
+        const auto &ref = layout.gdn_refs[i];
+        const U64 off = layout.gdn_slab_offsets[i];
+        const_cast<MetalBuffer *>(ref.buffer)
+            ->write(uma_slab_blob.subspan(off, ref.bytes), ref.offset);
+      }
+      if (layout.feature_bytes > 0ULL && p.feature_history.buffer != nullptr) {
+        const_cast<MetalBuffer *>(p.feature_history.buffer)
+            ->write(uma_slab_blob.subspan(layout.feature_slab_offset,
+                                          layout.feature_bytes),
+                    p.feature_history.offset);
+      }
+    }
+
+    if (p.kv_page_scores_.buffer != nullptr) {
+      const_cast<MetalBuffer *>(p.kv_page_scores_.buffer)->zero();
+    }
+    p.ar_in_flight_count_ = 0U;
+    p.ar_pipe_cursor_ = 0U;
+    p.prefill_in_flight_count_ = 0U;
+    p.prefill_pipe_cursor_ = 0U;
+    p.verify_async_profile_ = nullptr;
+    p.last_trace_tokens = 0U;
+    p.next_position = logical_position;
+    p.kv_tail_q_valid_rows_ = 0U;
+    p.last_logits_row = 0U;
+    p.has_last_logits = false;
+    ++p.feature_epoch_;
+  } catch (...) {
+    p.reset();
+    throw;
+  }
 }
 
 } // namespace omlx::m5

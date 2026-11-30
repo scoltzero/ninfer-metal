@@ -47,10 +47,53 @@ struct ModelServeConfig {
   std::optional<std::string> batch_mode;
   std::optional<double> memory_budget_gb;
   std::uint64_t memory_budget_bytes = 0;
+  std::optional<bool> chunked_prefill;
+  std::optional<std::int32_t> prefill_chunk_size;
+  std::string concurrent_priority = "balanced"; // "prefill" | "balanced" | "decode"
+  std::string long_prompt_handling = "context"; // "context" | "speed"
+  std::uint32_t initial_cache_blocks = 0;
 
   SpeculativeBackend spec_backend = SpeculativeBackend::none;
   bool spec_backend_auto = false;
   std::uint32_t draft_tokens = 0;
+
+  // Per-model KV acceleration (ActKV-Lite + KVMem NVMe 2-tier)
+  KvAccelMode kv_accel_mode = KvAccelMode::off;
+  std::uint32_t actkv_budget_tokens = 0; // 0 = auto
+  std::uint32_t actkv_reserve_tokens = 2048;
+  std::uint32_t actkv_sink_pages = 2;
+  bool actkv_adaptive_budget = true;
+  double actkv_lrfu_decay = 0.95;
+  std::string kvmem_disk_path;
+  double kvmem_disk_gb = 32.0;
+  std::uint32_t kvmem_recall_top_pages = 16;
+
+  // Tracks explicit per-model KV accel settings so global env defaults do not
+  // override explicit per-model TOML entries ([models.<id>] / [[models]] / [sidecar.models.<id>]).
+  bool kv_accel_mode_explicit = false;
+  bool actkv_budget_tokens_explicit = false;
+  bool actkv_reserve_tokens_explicit = false;
+  bool actkv_sink_pages_explicit = false;
+  bool actkv_adaptive_budget_explicit = false;
+  bool actkv_lrfu_decay_explicit = false;
+  bool kvmem_disk_path_explicit = false;
+  bool kvmem_disk_gb_explicit = false;
+  bool kvmem_recall_top_pages_explicit = false;
+
+  // Per-model Dynamic / Static YaRN RoPE context extension (512K / 1M)
+  RopeScalingMode rope_scaling_mode = RopeScalingMode::off;
+  double rope_yarn_factor = 0.0; // 0 = auto
+  std::uint32_t rope_yarn_original_max_position_embeddings = 0; // 0 = auto
+  double rope_yarn_beta_fast = 32.0;
+  double rope_yarn_beta_slow = 1.0;
+  double rope_yarn_mscale = 0.0; // 0 = auto
+
+  bool rope_scaling_mode_explicit = false;
+  bool rope_yarn_factor_explicit = false;
+  bool rope_yarn_original_max_position_embeddings_explicit = false;
+  bool rope_yarn_beta_fast_explicit = false;
+  bool rope_yarn_beta_slow_explicit = false;
+  bool rope_yarn_mscale_explicit = false;
 };
 
 struct SidecarModelOverride {
@@ -83,6 +126,23 @@ struct SidecarModelOverride {
   std::optional<SpeculativeBackend> spec_backend;
   std::optional<bool> spec_backend_auto;
   std::optional<std::uint32_t> draft_tokens;
+
+  std::optional<KvAccelMode> kv_accel_mode;
+  std::optional<std::uint32_t> actkv_budget_tokens;
+  std::optional<std::uint32_t> actkv_reserve_tokens;
+  std::optional<std::uint32_t> actkv_sink_pages;
+  std::optional<bool> actkv_adaptive_budget;
+  std::optional<double> actkv_lrfu_decay;
+  std::optional<std::string> kvmem_disk_path;
+  std::optional<double> kvmem_disk_gb;
+  std::optional<std::uint32_t> kvmem_recall_top_pages;
+
+  std::optional<RopeScalingMode> rope_scaling_mode;
+  std::optional<double> rope_yarn_factor;
+  std::optional<std::uint32_t> rope_yarn_original_max_position_embeddings;
+  std::optional<double> rope_yarn_beta_fast;
+  std::optional<double> rope_yarn_beta_slow;
+  std::optional<double> rope_yarn_mscale;
 };
 
 struct ServeConfig {
@@ -101,6 +161,12 @@ struct ServeConfig {
   int port = 8080;
   std::string api_key;
   bool cors = true;
+  bool allow_empty = false;
+  std::string sse_keepalive_mode = "chunk"; // "chunk" | "comment" | "off"
+  std::uint64_t max_audio_upload_mb = 100;
+  std::vector<std::string> server_aliases;
+  std::string aux_service_url;
+  std::string aux_service_token;
   std::vector<std::string> providers_dirs;
   std::optional<double> memory_budget_gb;
   std::uint64_t server_memory_budget_bytes = 0;
@@ -140,6 +206,21 @@ struct ServeConfig {
   bool cli_prefill_cache_blend_override = false;
   bool cli_prefill_ane_mode_override = false;
   bool cli_prefill_ane_offload_override = false;
+  bool cli_kv_accel_mode_override = false;
+  bool cli_actkv_budget_tokens_override = false;
+  bool cli_actkv_reserve_tokens_override = false;
+  bool cli_actkv_sink_pages_override = false;
+  bool cli_actkv_adaptive_budget_override = false;
+  bool cli_actkv_lrfu_decay_override = false;
+  bool cli_kvmem_disk_path_override = false;
+  bool cli_kvmem_disk_gb_override = false;
+  bool cli_kvmem_recall_top_pages_override = false;
+  bool cli_rope_scaling_mode_override = false;
+  bool cli_rope_yarn_factor_override = false;
+  bool cli_rope_yarn_original_max_position_embeddings_override = false;
+  bool cli_rope_yarn_beta_fast_override = false;
+  bool cli_rope_yarn_beta_slow_override = false;
+  bool cli_rope_yarn_mscale_override = false;
 
   // [engine]
   std::int32_t max_concurrency = 1;
@@ -161,6 +242,32 @@ struct ServeConfig {
   std::optional<std::string> batch_mode;
   std::optional<double> engine_memory_budget_gb;
   std::uint64_t memory_budget_bytes = 0;
+  std::optional<bool> chunked_prefill;
+  std::optional<std::int32_t> prefill_chunk_size;
+  std::string concurrent_priority = "balanced"; // "prefill" | "balanced" | "decode"
+  std::string long_prompt_handling = "context"; // "context" | "speed"
+  std::uint64_t idle_timeout_seconds = 0;       // 0 = disabled
+  std::uint32_t initial_cache_blocks = 0;       // 0 = auto
+  std::uint32_t embedding_batch_size = 32;
+
+  // Global KV acceleration defaults ([engine] / [sidecar] / env / CLI)
+  KvAccelMode kv_accel_mode = KvAccelMode::off;
+  std::uint32_t actkv_budget_tokens = 0;
+  std::uint32_t actkv_reserve_tokens = 2048;
+  std::uint32_t actkv_sink_pages = 2;
+  bool actkv_adaptive_budget = true;
+  double actkv_lrfu_decay = 0.95;
+  std::string kvmem_disk_path;
+  double kvmem_disk_gb = 32.0;
+  std::uint32_t kvmem_recall_top_pages = 16;
+
+  // Global RoPE scaling defaults (Dynamic / Static YaRN)
+  RopeScalingMode rope_scaling_mode = RopeScalingMode::off;
+  double rope_yarn_factor = 0.0;
+  std::uint32_t rope_yarn_original_max_position_embeddings = 0;
+  double rope_yarn_beta_fast = 32.0;
+  double rope_yarn_beta_slow = 1.0;
+  double rope_yarn_mscale = 0.0;
 
   // [speculative]
   SpeculativeBackend spec_backend = SpeculativeBackend::none;
@@ -170,7 +277,10 @@ struct ServeConfig {
   // [sidecar.models."<id>"] per-model overrides
   std::map<std::string, SidecarModelOverride> sidecar_models;
 
-  // [[models]] multi-model array (or repeatable --model-dir CLI entries)
+  // [models."<id>"] per-model override tables (when model_dir is omitted)
+  std::map<std::string, SidecarModelOverride> model_overrides;
+
+  // [[models]] multi-model array (or [models."<id>"] with model_dir, or repeatable --model-dir)
   std::vector<ModelServeConfig> models;
 };
 

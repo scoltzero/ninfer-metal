@@ -126,6 +126,19 @@ python3 miv/tools/build_m5_release.py \
   --prefill-sparse-minference on \
   --prefill-ane-mode auto \
   --lora /path/to/adapter --lora-mode merge
+
+# 1M 超长上下文：Dynamic YaRN + ActKV-Lite + KVMem NVMe 两级冷召回
+./serve/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B-MIVFP4e \
+  --port 8080 \
+  --max-context 1048576 \
+  --kv-dtype affine4_g128 \
+  --kv-accel-mode kvmem_actkv \
+  --actkv-budget-tokens 16384 \
+  --actkv-reserve-tokens 2048 \
+  --actkv-sink-pages 2 \
+  --kvmem-disk-gb 32 \
+  --kvmem-recall-top-pages 16 \
+  --rope-scaling-mode dynamic_yarn
 ```
 
 ### 多微内核并行托管（`--providers-dir` / `[[models]]`）
@@ -138,16 +151,30 @@ python3 miv/tools/build_m5_release.py \
   --memory-budget-gb 128
 ```
 
-### HTTP 接口
+### HTTP 接口与运行时遥测
 
 | 接口 | 行为 |
 |---|---|
 | `GET /` | 内嵌离线 MIV 网页控制台 |
-| `GET /health` | 就绪状态 JSON（`status`、`model`、`models[]`、`gpu_contended`、`memory_budget_bytes`、`version`） |
-| `GET /metrics` | Prometheus 指标（总计 + 按 `model`/`provider`/`backend_mode` 明细与 UMA/缓存统计） |
-| `GET /v1/models`、`GET /v1/models/:id` | OpenAI 模型目录（含 `max_model_len`、`provider_id`、`backend_mode`、LoRA 与预填遥测） |
+| `GET /health` | 就绪状态 JSON（`status`、`model`、`models[]`、`gpu_contended`、`memory_budget_bytes`、`version`）及各模型 KV 加速 / Dynamic YaRN 运行状态 |
+| `GET /metrics` | Prometheus 指标（总计 + 按 `model`/`provider`/`backend_mode` 明细，含 UMA、前缀缓存、KV 加速、NVMe 冷归档、YaRN 倍率与物理/逻辑页池容量） |
+| `GET /v1/models`、`GET /v1/models/:id` | OpenAI 模型目录（含 `max_model_len`、`provider_id`、`backend_mode`、LoRA、预填与 KV 加速 / Dynamic YaRN 遥测） |
 | `POST /v1/chat/completions` | 同步 JSON 与流式 SSE、`<think>` 拆入 `reasoning_content`、Qwen XML/JSON `<tool_call>` 解析、`stop`、`usage` |
 | `POST /v1/completions` | 原始文本补全（同步 JSON 与流式 SSE） |
+
+#### KV 加速与 Dynamic YaRN 运行时字段（`/v1/models`、`/health`）
+
+已加载模型在 `/v1/models`、`/v1/models/:id` 与 `/health` 中统一上报以下字段：
+- `kv_arch_adapter`（`"full_attention"` | `"hybrid_gdn_full_attn"` | `"mla_latent"`）
+- `kv_accel_mode`（请求模式）· `kv_accel_mode_effective`（实际生效模式）· `kv_accel_active`（`bool`）· `kv_accel_inactive_reason`（未激活/安全回退的规范原因码，如 `mla_paged_latent_unavailable`、`nvme_disk_disabled`）
+- `kv_active_pages` · `kv_evicted_pages_total` · `kvmem_offloaded_bytes` · `kvmem_recalled_pages_total` · `kvmem_session_restores_total`
+- `rope_scaling_mode`（`"off"` | `"dynamic_yarn"` | `"static_yarn"`）· `rope_yarn_factor_effective`（`1.0`、`2.0`、`4.0`…）· `rope_yarn_active`（`bool`）
+- `kv_physical_pool_pages`（已分配物理 UMA KV 页池）· `kv_logical_max_pages`（逻辑最大上下文页数；`logical > physical` 表示已启用解耦流式扩展）
+
+#### KV 加速与 YaRN Prometheus 指标（`/metrics`）
+
+- **服务汇总指标**：`ninfer_metal_kv_active_pages`、`ninfer_metal_kv_evicted_pages_total`、`ninfer_metal_kvmem_offloaded_bytes`、`ninfer_metal_kvmem_recalled_pages_total`、`ninfer_metal_kvmem_session_restores_total`、`ninfer_metal_kv_physical_pool_pages`、`ninfer_metal_kv_logical_max_pages`。
+- **单模型带标签指标**（`model`、`provider`、`backend_mode`，状态仪表盘附带适配器/模式标签）：`ninfer_metal_model_kv_accel_active`、`ninfer_metal_model_kv_active_pages`、`ninfer_metal_model_kv_evicted_pages_total`、`ninfer_metal_model_kvmem_offloaded_bytes`、`ninfer_metal_model_kvmem_recalled_pages_total`、`ninfer_metal_model_kvmem_session_restores_total`、`ninfer_metal_model_rope_yarn_active`、`ninfer_metal_model_rope_yarn_factor_effective`、`ninfer_metal_model_kv_physical_pool_pages`、`ninfer_metal_model_kv_logical_max_pages`。
 
 ---
 
@@ -160,7 +187,8 @@ python3 miv/tools/build_m5_release.py \
 open dist/MIV.app
 ```
 
-在「服务设置」中选择模型库目录或外部 `ninfer-metal.toml` 即可启动随包核心，也可连接现有服务；在模型核心设置中点击 **「全速预填（GPU + ANE）」** 一键预设即可同时开启 `W4A8`（`auto`）+ `Sage2` + `MInference` + Dual-ANE `auto`。
+- 在「服务设置」中选择模型库目录或外部 `ninfer-metal.toml` 即可启动随包核心，也可连接现有服务；在模型核心设置中点击 **「全速预填（GPU + ANE）」** 一键预设即可同时开启 `W4A8`（`auto`）+ `Sage2` + `MInference` + Dual-ANE `auto`。
+- 在单模型设置的 **「KV 加速」** 子页中，内置 **上下文扩展快捷预设（256K / 512K / 1M）**——**「256K 原生无损」**（`max_context=262,144`、`off`）、**「512K 动态扩展」**（`max_context=524,288`、`dynamic_yarn` + `actkv_lite`，`B=16K`）与 **「1M 动态扩展 + KVMem」**（`max_context=1,048,576`、`dynamic_yarn` + `kvmem_actkv`，`B=16K`、`32 GiB` NVMe）——同时提供场景预设与跨字段参数校验（`R < B`、`beta_fast > beta_slow`、`static_yarn factor > 1.0`）。模型加载后，**`KvAccelRuntimeSection`** 实时展示架构适配、实际生效模式、未激活/回退原因、当前 YaRN 倍率、物理/逻辑 KV 池容量以及累计淘汰/NVMe 归档/冷页召回计数。
 
 ---
 
@@ -211,7 +239,29 @@ open dist/MIV.app
 | `backend` / `draft_tokens` | `[speculative]` | `"auto"` \| `"none"` \| `"mtp"` \| `"dflash2"`、`0..7` | 投机解码后端（`auto` 优先 `dflash2`，次之 `mtp`，否则 `none`） |
 | `sampling_contract` | `[engine]` | `"position_coupled_v1"` \| `"legacy_rejection_v1"` | GPU 零回读校验契约（默认 `position_coupled_v1`） |
 
-完整注释模板：[`serve/config/ninfer-metal.toml.example`](../../../serve/config/ninfer-metal.toml.example)。
+### KV 加速与 512K / 1M Dynamic YaRN 配置表（`ninfer-metal-serve` 与 `MIV.app`）
+
+以下全部 15 项参数同时支持 TOML（`[engine]`、单模型 `[models."<id>"]` / `[[models]]`）、命令行参数、环境变量与 `MIV.app`（单模型 **「KV 加速」** 子页）。生效优先级：CLI 参数 > 单模型 `[models."<id>"]` / `[[models]]` > 环境变量 > `[engine]` > 编译默认值。*（作用范围：独立 `miv/` 核心、`serve/` 与 `MIV.app`。）*
+
+| TOML 键名 | CLI 参数 | 环境变量 | 取值 / 默认值 | 说明 |
+|---|---|---|---|---|
+| `kv_accel_mode` | `--kv-accel-mode` | `NINFER_KV_ACCEL_MODE` | `"off"` \| `"actkv_lite"` \| `"kvmem"` \| `"kvmem_actkv"`（`"off"`） | KV 加速模式（`off` 为严格 `0-ULP` 无损默认路径） |
+| `actkv_budget_tokens` | `--actkv-budget-tokens` | `NINFER_ACTKV_BUDGET_TOKENS` | `uint32`（`0` = 自动） | UMA 活跃 KV token 预算 $B$（`0` 按架构与内存上限自动计算） |
+| `actkv_reserve_tokens` | `--actkv-reserve-tokens` | `NINFER_ACTKV_RESERVE_TOKENS` | `uint32`（`2048`） | 近期保护尾窗 $R$（启用 ActKV 且 $B > 0$ 时须满足 $R < B$） |
+| `actkv_sink_pages` | `--actkv-sink-pages` | `NINFER_ACTKV_SINK_PAGES` | `uint32`（`2`） | 序列起始保护 Sink 页数（每页 `64` token，`2` 页 = `128` token） |
+| `actkv_adaptive_budget` | `--[no-]actkv-adaptive-budget` | `NINFER_ACTKV_ADAPTIVE_BUDGET` | `bool`（`true`） | 基于解码置信度在 `[min_budget, B]` 内动态调节活跃预算 |
+| `actkv_lrfu_decay` | `--actkv-lrfu-decay` | `NINFER_ACTKV_LRFU_DECAY` | `(0, 1]` 浮点（`0.95`） | 衰减峰值 Action-Oriented LRFU 指数衰减系数 $\lambda$ |
+| `kvmem_disk_path` | `--kvmem-disk-path` | `NINFER_KVMEM_DISK_PATH` | 路径（`""` = 默认缓存目录） | `KVMem` NVMe SSD 归档目录（支持 `~/` 展开） |
+| `kvmem_disk_gb` | `--kvmem-disk-gb` | `NINFER_KVMEM_DISK_GB` | `float >= 0`（`32.0`） | NVMe SSD 最大磁盘配额（GiB，满额按 LRU 回收） |
+| `kvmem_recall_top_pages` | `--kvmem-recall-top-pages` | `NINFER_KVMEM_RECALL_TOP_PAGES` | `uint32`（`16`） | 每个安全边界经 NEON SDOT Quest 筛选召回的最大冷页数 |
+| `rope_scaling_mode` | `--rope-scaling-mode` | `NINFER_ROPE_SCALING_MODE` | `"off"` \| `"dynamic_yarn"` \| `"static_yarn"`（`"off"`） | RoPE 上下文扩展（`dynamic_yarn` 在 `<= orig_max` 保持 `1.0×` 无损，`512K` `2.0×`，`1M` `4.0×`） |
+| `rope_yarn_factor` | `--rope-yarn-factor` | `NINFER_ROPE_YARN_FACTOR` | `float >= 0`（`0.0` = 自动） | YaRN 缩放倍率（`0.0` 自动分档；`static_yarn` 显式值须 `> 1.0`） |
+| `rope_yarn_original_max_position_embeddings` | `--rope-yarn-original-max-position-embeddings` | `NINFER_ROPE_YARN_ORIGINAL_MAX_POSITION_EMBEDDINGS` | `uint32`（`0` = 自动） | 模型训练原生上限 $L_0$（`0` 自动读取 `config.json`，如 `262144`） |
+| `rope_yarn_beta_fast` | `--rope-yarn-beta-fast` | `NINFER_ROPE_YARN_BETA_FAST` | `float > beta_slow`（`32.0`） | YaRN NTK-by-parts 高频修正界 |
+| `rope_yarn_beta_slow` | `--rope-yarn-beta-slow` | `NINFER_ROPE_YARN_BETA_SLOW` | `float > 0`（`1.0`） | YaRN NTK-by-parts 低频修正界 |
+| `rope_yarn_mscale` | `--rope-yarn-mscale` | `NINFER_ROPE_YARN_MSCALE` | `float >= 0`（`0.0` = 自动） | 注意力温度系数（`0.0` 自动按 `0.1 * ln(factor) + 1.0` 并以 `mscale^2` 统一折算） |
+
+完整注释模板：[`serve/config/ninfer-metal.toml.example`](../../../serve/config/ninfer-metal.toml.example)。64K / 128K / 512K / 1M 硬件实测数据见：[KV 加速与 512K / 1M 基准报告](../../benchmarks/kv_accel_512k_1m_benchmarks.md)。
 
 ---
 

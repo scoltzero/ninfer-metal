@@ -1,0 +1,487 @@
+import AppKit
+import Foundation
+
+enum MIVUpdateChannel: String, CaseIterable, Identifiable, Codable {
+    case stable
+    case releaseCandidate = "rc"
+    case dev
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .stable: return "稳定版"
+        case .releaseCandidate: return "候选版 (RC)"
+        case .dev: return "开发版 (Dev)"
+        }
+    }
+}
+
+struct MIVAvailableUpdate: Identifiable, Equatable {
+    var id: String { version }
+    let version: String
+    let tagName: String
+    let title: String
+    let releaseNotes: String
+    let htmlURL: URL
+    let dmgURL: URL?
+    let dmgSize: Int64?
+    let publishedAt: String?
+}
+
+enum MIVUpdateState: Equatable {
+    case idle(lastChecked: Date?)
+    case checking
+    case upToDate(lastChecked: Date)
+    case available(MIVAvailableUpdate)
+    case downloading(MIVAvailableUpdate, percent: Int)
+    case ready(MIVAvailableUpdate, stagedBundle: URL)
+    case error(String)
+}
+
+enum MIVReleasesChecker {
+    static let releasesAPI = URL(string: "https://api.github.com/repos/scoltzero/ninfer-metal/releases?per_page=30")!
+
+    struct GitHubAsset: Decodable {
+        let name: String
+        let browser_download_url: String
+        let size: Int64?
+    }
+
+    struct GitHubRelease: Decodable {
+        let tag_name: String
+        let name: String?
+        let body: String?
+        let html_url: String
+        let prerelease: Bool
+        let draft: Bool
+        let published_at: String?
+        let assets: [GitHubAsset]
+    }
+
+    static var currentVersion: String {
+        if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
+            return v
+        }
+        return "0.1.0"
+    }
+
+    static func normalizedVersion(fromTag tag: String) -> String? {
+        let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("miv-v") {
+            return String(trimmed.dropFirst(5))
+        }
+        if lower.hasPrefix("v"), lower.dropFirst().first?.isNumber == true {
+            return String(trimmed.dropFirst(1))
+        }
+        return nil
+    }
+
+    static func matchesChannel(_ release: GitHubRelease, version: String, channel: MIVUpdateChannel) -> Bool {
+        if release.draft { return false }
+        let lower = version.lowercased()
+        let isDev = lower.contains("dev") || lower.contains("alpha") || lower.contains("beta")
+        let isRC = lower.contains("rc")
+        switch channel {
+        case .stable:
+            return !release.prerelease && !isDev && !isRC
+        case .releaseCandidate:
+            return !isDev
+        case .dev:
+            return true
+        }
+    }
+
+    private struct ParsedVersion {
+        let nums: [Int]
+        let phaseRank: Int // dev:0 < alpha:1 < beta:2 < rc:3 < final:4
+        let phaseNum: Int
+    }
+
+    private static func parse(_ raw: String) -> ParsedVersion {
+        let clean = raw.lowercased().replacingOccurrences(of: "miv-v", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "v "))
+        let parts = clean.split(whereSeparator: { $0 == "-" || $0 == "_" })
+        let baseStr = String(parts.first ?? "")
+        let nums = baseStr.split(separator: ".").map { Int($0.filter(\.isNumber)) ?? 0 }
+        let suffix = parts.dropFirst().joined(separator: "-")
+        let phaseRank: Int
+        if suffix.isEmpty { phaseRank = 4 }
+        else if suffix.contains("rc") { phaseRank = 3 }
+        else if suffix.contains("beta") || suffix.hasPrefix("b") { phaseRank = 2 }
+        else if suffix.contains("alpha") || suffix.hasPrefix("a") { phaseRank = 1 }
+        else { phaseRank = 0 }
+        let phaseNum = Int(suffix.filter(\.isNumber)) ?? 0
+        return ParsedVersion(nums: nums.isEmpty ? [0] : nums, phaseRank: phaseRank, phaseNum: phaseNum)
+    }
+
+    static func isNewer(_ candidate: String, than current: String) -> Bool {
+        let a = parse(candidate)
+        let b = parse(current)
+        let n = max(a.nums.count, b.nums.count)
+        for i in 0..<n {
+            let av = i < a.nums.count ? a.nums[i] : 0
+            let bv = i < b.nums.count ? b.nums[i] : 0
+            if av != bv { return av > bv }
+        }
+        if a.phaseRank != b.phaseRank { return a.phaseRank > b.phaseRank }
+        return a.phaseNum > b.phaseNum
+    }
+
+    static func matchingDMG(in assets: [GitHubAsset]) -> GitHubAsset? {
+        let dmgs = assets.filter { $0.name.lowercased().hasSuffix(".dmg") }
+        guard !dmgs.isEmpty else { return nil }
+        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        if let exact = dmgs.first(where: { $0.name.lowercased().contains("macos\(major)") }) {
+            return exact
+        }
+        if let mivNamed = dmgs.first(where: { $0.name.lowercased().contains("miv") }) {
+            return mivNamed
+        }
+        return dmgs.first
+    }
+
+    static func fetchLatest(channel: MIVUpdateChannel) async throws -> MIVAvailableUpdate? {
+        var req = URLRequest(url: releasesAPI, timeoutInterval: 12)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("MIV-App/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw CoreFailure("无法读取更新服务器响应。") }
+        if http.statusCode == 403 {
+            throw CoreFailure("GitHub API 请求频率受限，请稍后再试或直接打开 Releases 页面。")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw CoreFailure("检查更新失败（HTTP \(http.statusCode)）。")
+        }
+        let releases = try JSONDecoder().decode([GitHubRelease].self, from: data)
+        var best: MIVAvailableUpdate?
+        for rel in releases {
+            guard let ver = normalizedVersion(fromTag: rel.tag_name),
+                  matchesChannel(rel, version: ver, channel: channel),
+                  isNewer(ver, than: currentVersion) else { continue }
+            if let existing = best, !isNewer(ver, than: existing.version) { continue }
+            guard let html = URL(string: rel.html_url) else { continue }
+            let dmg = matchingDMG(in: rel.assets)
+            best = MIVAvailableUpdate(
+                version: ver,
+                tagName: rel.tag_name,
+                title: (rel.name?.isEmpty == false ? rel.name! : rel.tag_name),
+                releaseNotes: rel.body ?? "",
+                htmlURL: html,
+                dmgURL: dmg.flatMap { URL(string: $0.browser_download_url) },
+                dmgSize: dmg?.size,
+                publishedAt: rel.published_at
+            )
+        }
+        return best
+    }
+}
+
+enum MIVAppUpdater {
+    static var liveBundleURL: URL { Bundle.main.bundleURL }
+
+    static var stagedBundleURL: URL {
+        liveBundleURL.deletingLastPathComponent().appendingPathComponent(".MIV-update.app", isDirectory: true)
+    }
+
+    static func cleanupStaged() {
+        try? FileManager.default.removeItem(at: stagedBundleURL)
+    }
+
+    /// Downloads the DMG, mounts it, stages `.MIV-update.app` beside the running bundle,
+    /// and verifies its code signature (allowing ad-hoc local signatures without Team ID lock).
+    static func downloadAndStage(update: MIVAvailableUpdate, onProgress: @escaping @Sendable (Int) -> Void) async throws -> URL {
+        guard let dmgURL = update.dmgURL else {
+            throw CoreFailure("此版本未附带 macOS DMG 安装包。")
+        }
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("miv-update-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+        let dmgFile = tmpDir.appendingPathComponent("MIV-\(update.version).dmg")
+
+        let (bytes, resp) = try await URLSession.shared.bytes(from: dmgURL)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw CoreFailure("下载更新包失败。")
+        }
+        let total = max(http.expectedContentLength, update.dmgSize ?? 0)
+        fm.createFile(atPath: dmgFile.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: dmgFile)
+        var received: Int64 = 0
+        var lastReported = -1
+        var buffer = Data()
+        buffer.reserveCapacity(256 * 1024)
+        for try await byte in bytes {
+            buffer.append(byte)
+            if buffer.count >= 131_072 {
+                handle.write(buffer)
+                received += Int64(buffer.count)
+                buffer.removeAll(keepingCapacity: true)
+                if total > 0 {
+                    let pct = min(99, Int((Double(received) / Double(total)) * 100.0))
+                    if pct != lastReported { lastReported = pct; onProgress(pct) }
+                }
+            }
+        }
+        if !buffer.isEmpty { handle.write(buffer) }
+        try handle.close()
+        onProgress(100)
+
+        return try await Task.detached(priority: .utility) {
+            let mountDir = tmpDir.appendingPathComponent("mnt", isDirectory: true)
+            try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
+            let attach = Process()
+            attach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            attach.arguments = ["attach", "-nobrowse", "-readonly", "-mountpoint", mountDir.path, dmgFile.path]
+            try attach.run()
+            attach.waitUntilExit()
+            guard attach.terminationStatus == 0 else { throw CoreFailure("挂载 DMG 镜像失败。") }
+            defer {
+                let detach = Process()
+                detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+                detach.arguments = ["detach", "-force", mountDir.path]
+                try? detach.run()
+                detach.waitUntilExit()
+            }
+
+            let contents = try fm.contentsOfDirectory(at: mountDir, includingPropertiesForKeys: nil)
+            guard let appInDMG = contents.first(where: { $0.pathExtension == "app" }) else {
+                throw CoreFailure("DMG 中未找到 .app 应用包。")
+            }
+
+            let targetStaged = Self.stagedBundleURL
+            try? fm.removeItem(at: targetStaged)
+            let copy = Process()
+            copy.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            copy.arguments = [appInDMG.path, targetStaged.path]
+            try copy.run()
+            copy.waitUntilExit()
+            guard copy.terminationStatus == 0 else {
+                throw CoreFailure("无法将更新包复制到应用目录（请检查目录写权限）。")
+            }
+
+            // Verify bundle integrity (relaxed for local ad-hoc builds: checks codesign validity without Team ID lock).
+            let verify = Process()
+            verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            verify.arguments = ["--verify", "--deep", "--strict", targetStaged.path]
+            try verify.run()
+            verify.waitUntilExit()
+            guard verify.terminationStatus == 0 else {
+                try? fm.removeItem(at: targetStaged)
+                throw CoreFailure("更新包代码签名完整性校验失败。")
+            }
+            return targetStaged
+        }.value
+    }
+}
+
+enum MIVUpdateInstaller {
+    static let workerFlag = "--miv-update-worker"
+    private static let agentLabel = "io.ninfer.miv.update-worker"
+
+    private static var agentPlistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(agentLabel).plist")
+    }
+
+    /// Submits a one-shot LaunchAgent that waits for this PID to exit, swaps the bundle atomically,
+    /// strips quarantine, and reopens MIV.app.
+    static func scheduleSwapAndRelaunch(stagedBundle: URL) throws {
+        let targetBundle = MIVAppUpdater.liveBundleURL
+        let workerExe = stagedBundle.appendingPathComponent("Contents/MacOS/MIVApp").path
+        guard FileManager.default.isExecutableFile(atPath: workerExe) else {
+            throw CoreFailure("暂存更新包缺少可执行文件。")
+        }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let plist: [String: Any] = [
+            "Label": agentLabel,
+            "ProgramArguments": [workerExe, workerFlag, String(pid), targetBundle.path, stagedBundle.path],
+            "RunAtLoad": true,
+            "KeepAlive": false,
+        ]
+        let dir = agentPlistURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: agentPlistURL, options: .atomic)
+
+        let launch = Process()
+        launch.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        launch.arguments = ["bootstrap", "gui/\(getuid())", agentPlistURL.path]
+        try launch.run()
+        launch.waitUntilExit()
+        if launch.terminationStatus != 0 {
+            let legacy = Process()
+            legacy.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            legacy.arguments = ["load", "-w", agentPlistURL.path]
+            try legacy.run()
+            legacy.waitUntilExit()
+        }
+    }
+
+    /// Entry point invoked when `MIVApp` is spawned with `--miv-update-worker <pid> <target> <staged>`.
+    static func runWorkerIfRequested(arguments: [String]) -> Never? {
+        guard let idx = arguments.firstIndex(of: workerFlag),
+              idx + 3 < arguments.count,
+              let parentPID = Int32(arguments[idx + 1]) else {
+            return nil
+        }
+        let target = URL(fileURLWithPath: arguments[idx + 2])
+        let staged = URL(fileURLWithPath: arguments[idx + 3])
+        defer { try? FileManager.default.removeItem(at: agentPlistURL) }
+
+        // Wait up to 15s for parent app to terminate cleanly.
+        let deadline = Date().addingTimeInterval(15.0)
+        while kill(parentPID, 0) == 0 && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+
+        let fm = FileManager.default
+        let backup = target.deletingLastPathComponent().appendingPathComponent(".MIV-previous.app")
+        try? fm.removeItem(at: backup)
+        do {
+            if fm.fileExists(atPath: target.path) {
+                try fm.moveItem(at: target, to: backup)
+            }
+            try fm.moveItem(at: staged, to: target)
+            try? fm.removeItem(at: backup)
+        } catch {
+            if fm.fileExists(atPath: backup.path) && !fm.fileExists(atPath: target.path) {
+                try? fm.moveItem(at: backup, to: target)
+            }
+            exit(1)
+        }
+
+        let xattr = Process()
+        xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+        xattr.arguments = ["-dr", "com.apple.quarantine", target.path]
+        try? xattr.run()
+        xattr.waitUntilExit()
+
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        open.arguments = ["-n", target.path]
+        try? open.run()
+        open.waitUntilExit()
+        exit(0)
+    }
+}
+
+@MainActor
+final class MIVUpdateController: ObservableObject {
+    static let shared = MIVUpdateController()
+
+    @Published private(set) var state: MIVUpdateState = .idle(lastChecked: nil)
+    @Published var confirmationUpdate: MIVAvailableUpdate?
+    @Published var stagedForConfirmation: URL?
+    @Published var installError: String?
+
+    private var timer: Timer?
+    private let lastCheckedKey = "miv.updater.lastChecked"
+    private let deferredVersionKey = "miv.updater.deferredVersion"
+
+    private init() {
+        if let ts = UserDefaults.standard.object(forKey: lastCheckedKey) as? Date {
+            state = .idle(lastChecked: ts)
+        }
+    }
+
+    var lastCheckedDate: Date? {
+        UserDefaults.standard.object(forKey: lastCheckedKey) as? Date
+    }
+
+    func bootstrap() {
+        MIVAppUpdater.cleanupStaged()
+        scheduleTimer()
+        if MIVManagement.settings.autoCheckUpdates {
+            Task { await checkForUpdates(userInitiated: false) }
+        }
+    }
+
+    func scheduleTimer() {
+        timer?.invalidate()
+        timer = nil
+        guard MIVManagement.settings.autoCheckUpdates else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.checkForUpdates(userInitiated: false) }
+        }
+    }
+
+    func checkForUpdates(userInitiated: Bool) async {
+        if case .checking = state { return }
+        if case .downloading = state { return }
+        state = .checking
+        let s = MIVManagement.settings
+        let channel = MIVUpdateChannel(rawValue: s.updateChannel) ?? .stable
+        do {
+            let found = try await MIVReleasesChecker.fetchLatest(channel: channel)
+            let now = Date()
+            UserDefaults.standard.set(now, forKey: lastCheckedKey)
+            guard let update = found else {
+                state = .upToDate(lastChecked: now)
+                return
+            }
+            state = .available(update)
+            let deferred = UserDefaults.standard.string(forKey: deferredVersionKey)
+            let shouldAutoPrompt = userInitiated || (s.autoNotifyUpdates && deferred != update.version)
+
+            if s.autoDownloadUpdates, update.dmgURL != nil {
+                await downloadUpdate(update, showPromptWhenDone: shouldAutoPrompt)
+            } else if shouldAutoPrompt {
+                confirmationUpdate = update
+                stagedForConfirmation = nil
+            }
+        } catch {
+            state = .error(error.localizedDescription)
+        }
+    }
+
+    func downloadUpdate(_ update: MIVAvailableUpdate, showPromptWhenDone: Bool = true) async {
+        state = .downloading(update, percent: 0)
+        do {
+            let staged = try await MIVAppUpdater.downloadAndStage(update: update) { [weak self] pct in
+                Task { @MainActor in
+                    self?.state = .downloading(update, percent: pct)
+                }
+            }
+            state = .ready(update, stagedBundle: staged)
+            if showPromptWhenDone {
+                stagedForConfirmation = staged
+                confirmationUpdate = update
+            }
+        } catch {
+            state = .available(update)
+            installError = error.localizedDescription
+            if showPromptWhenDone {
+                stagedForConfirmation = nil
+                confirmationUpdate = update
+            }
+        }
+    }
+
+    func openConfirmation() {
+        switch state {
+        case .available(let u):
+            stagedForConfirmation = nil
+            confirmationUpdate = u
+        case .ready(let u, let staged):
+            stagedForConfirmation = staged
+            confirmationUpdate = u
+        default:
+            break
+        }
+    }
+
+    func deferUpdate(_ update: MIVAvailableUpdate) {
+        UserDefaults.standard.set(update.version, forKey: deferredVersionKey)
+        confirmationUpdate = nil
+    }
+
+    func installStagedAndRestart() {
+        guard let staged = stagedForConfirmation else { return }
+        do {
+            try MIVUpdateInstaller.scheduleSwapAndRelaunch(stagedBundle: staged)
+            NSApp.terminate(nil)
+        } catch {
+            installError = error.localizedDescription
+        }
+    }
+}

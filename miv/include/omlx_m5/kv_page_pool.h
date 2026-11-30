@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include "omlx_m5/kv_accel.h"
 #include "omlx_m5/metal.h"
 
 namespace omlx::m5 {
@@ -71,6 +73,14 @@ struct KvPageCopy {
   std::uint32_t destination = 0;
 };
 
+struct KvRecalledPage {
+  std::uint32_t physical_slot = UINT32_MAX;
+  KvPageMeta meta{};
+  // true: pool adopts the caller's single reference from
+  // try_allocate_physical_page(); false: pool increments ref_count.
+  bool transfer_ownership = true;
+};
+
 // Shared physical KV page allocator across multi-slot QwenForward instances so
 // B=2..8 slots share one physical KV slab pool without allocating 8x slabs.
 class SharedPhysicalPageAllocator final {
@@ -114,14 +124,28 @@ public:
   [[nodiscard]] std::shared_ptr<SharedPhysicalPageAllocator>
   shared_allocator() const noexcept;
   [[nodiscard]] KvStorageFormat storage_format() const noexcept;
+  // External monotonic sequence length (equals logical_rope_tokens(); identical
+  // to active_kv_tokens() whenever no page compaction has occurred).
   [[nodiscard]] std::uint32_t tokens() const;
+  [[nodiscard]] std::uint32_t logical_rope_tokens() const noexcept;
+  [[nodiscard]] std::uint32_t active_kv_tokens() const noexcept;
+  [[nodiscard]] std::uint32_t active_pages() const noexcept;
+  [[nodiscard]] std::uint32_t capacity_tokens() const noexcept;
+  [[nodiscard]] bool has_evicted_history() const noexcept;
   [[nodiscard]] std::uint32_t logical_pages() const;
+  [[nodiscard]] std::uint32_t logical_max_pages() const noexcept;
   [[nodiscard]] std::uint32_t physical_pages() const;
+  [[nodiscard]] bool is_physical_decoupled() const noexcept;
   [[nodiscard]] std::uint32_t free_pages() const;
   [[nodiscard]] std::uint32_t mapped_pages() const;
   [[nodiscard]] std::uint32_t page_tokens() const;
   [[nodiscard]] std::uint32_t physical_slot(std::uint32_t logical) const;
   [[nodiscard]] const MetalBuffer &table_buffer() const;
+  // Exact physical pages required for begin_append(count) (including COW tail
+  // if shared), and atomic readiness check for streaming prefill chunking.
+  [[nodiscard]] std::uint32_t
+  pages_needed_for_append(std::uint32_t count) const;
+  [[nodiscard]] bool can_append(std::uint32_t count) const noexcept;
 
   // Reserve the entire append before any GPU write. Failure leaves the old
   // mapping/frontier untouched. Copy moves must finish before append dispatch.
@@ -130,6 +154,46 @@ public:
   void abort();
   void truncate(std::uint32_t count);
   void reset();
+
+  // CPU-side mapping[] compaction for ActKV-Lite: retains `keep_logical_pages`
+  // plus always-protected Sink pages, pinned shared-prefix pages, Reserve `R`
+  // tail window, and any partial tail page. Atomically releases evicted
+  // physical slots (COW refcount safe), performs incremental GPU page-table
+  // upload with ZERO GPU in-page KV data movement, shrinks active_kv_tokens,
+  // and leaves logical_rope_tokens strictly monotonic.
+  [[nodiscard]] KvCompactionResult compact_active_pages(
+      std::span<const std::uint32_t> keep_logical_pages,
+      std::uint32_t protect_sink_pages = 0,
+      std::uint32_t protect_reserve_tokens = 0);
+
+  // Allocate a standalone physical slot for P2 NVMe recall (ref_count = 1),
+  // then splice full recalled pages into the active table without moving
+  // existing GPU page data or altering logical_rope_tokens.
+  [[nodiscard]] std::optional<std::uint32_t> try_allocate_physical_page();
+  [[nodiscard]] std::uint32_t
+  splice_recalled_pages(std::span<const KvRecalledPage> pages,
+                        std::uint32_t protect_sink_pages = 0);
+
+  // Lightweight per-logical-page metadata & incremental KvAffine4PageSummary
+  // refresh hooks.
+  [[nodiscard]] const KvPageMeta &page_meta(std::uint32_t logical_page) const;
+  [[nodiscard]] std::span<const KvPageMeta> active_page_meta() const noexcept;
+  void set_page_pinned(std::uint32_t logical_page, bool pinned);
+  void set_page_action_span(std::uint32_t logical_page, bool action_span);
+  void set_page_lrfu_score(std::uint32_t logical_page, float score,
+                           std::uint64_t step = 0);
+  void set_page_nvme_handle(std::uint32_t logical_page, NvmePageHandle handle);
+  void pin_prefix_pages(std::uint32_t page_count);
+  void mark_summary_dirty(std::uint32_t logical_page);
+  void mark_summary_clean(std::uint32_t logical_page);
+  [[nodiscard]] std::vector<std::uint32_t>
+  pages_needing_summary_refresh(bool full_pages_only = true) const;
+
+  using SummaryRefreshCallback =
+      std::function<void(std::span<const std::uint32_t> logical_pages,
+                         std::span<const std::uint32_t> physical_slots)>;
+  void set_summary_refresh_hook(SummaryRefreshCallback hook);
+  [[nodiscard]] std::uint32_t flush_dirty_summaries(bool full_pages_only = true);
 
   [[nodiscard]] std::uint64_t retain_prefix();
   void restore_prefix(std::uint64_t lease);
@@ -142,8 +206,10 @@ public:
   [[nodiscard]] std::optional<KvPageCopy>
   cow_page_if_shared(std::uint32_t logical_page);
   [[nodiscard]] std::vector<std::uint32_t> mapped_slots() const;
-  void install_shared_prefix(std::uint32_t token_count,
-                             std::span<const std::uint32_t> physical_slots);
+  void install_shared_prefix(
+      std::uint32_t token_count, std::span<const std::uint32_t> physical_slots,
+      std::optional<std::uint32_t> logical_rope_tokens = std::nullopt,
+      bool mark_pinned = false);
 
 private:
   class Impl;

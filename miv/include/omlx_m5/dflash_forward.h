@@ -81,8 +81,18 @@ public:
   [[nodiscard]] std::uint32_t target_feature_ring() const noexcept;
   void retain_frontier(std::uint32_t frontier_rows,
                        std::uint64_t epoch) noexcept;
+  // Synchronizes DFlash2 after target KV compaction / NVMe recall while
+  // strictly isolating DFlash2's sliding_window ring buffer from main-model
+  // KV eviction (resets only if feature_epoch changed or logical position
+  // moved backwards).
+  void align_after_target_kv_update(std::uint32_t logical_rope_tokens,
+                                    std::uint64_t feature_epoch) noexcept;
   void reset();
   [[nodiscard]] std::uint32_t cached_context() const;
+  // Current local RoPE re-anchoring base (0 for <= native max_position_embeddings;
+  // an exact multiple of sliding_window ring capacity above it so DFlash2 RoPE
+  // stays in low numeric range even at 512K/1M with exact ring slot parity).
+  [[nodiscard]] std::uint32_t rope_anchor_base() const noexcept;
   [[nodiscard]] const DFlash2ModelConfig &config() const;
   // Diagnostic range replay adds submissions; never use its sum as production
   // proposal latency.

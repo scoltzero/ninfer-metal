@@ -27,12 +27,34 @@ struct Ref {
   U64 offset = 0;
   U64 bytes = 0;
 };
+enum class PatchPositionKind : std::uint8_t {
+  LogicalRope = 0,
+  ActiveKv = 1,
+  ActiveKvEnd = 2,
+};
 struct Patch {
   U64 offset;
   U32 word;
   bool position;
   U32 multiplier = 1;
+  PatchPositionKind position_kind = PatchPositionKind::LogicalRope;
 };
+inline U32 resolve_patch_value(const Patch &patch, U32 tokens,
+                               U32 logical_rope_pos,
+                               U32 active_kv_pos) noexcept {
+  if (!patch.position) {
+    return tokens * patch.multiplier;
+  }
+  switch (patch.position_kind) {
+  case PatchPositionKind::LogicalRope:
+    return logical_rope_pos;
+  case PatchPositionKind::ActiveKv:
+    return active_kv_pos;
+  case PatchPositionKind::ActiveKvEnd:
+    return active_kv_pos + tokens;
+  }
+  return logical_rope_pos;
+}
 struct SampleParams {
   U32 vocabulary, top_k;
   float temperature, top_p;
@@ -503,9 +525,12 @@ public:
 
   U64 dynamic(MetalDispatchDescriptor &command, U32 argument,
               std::vector<std::byte> value, std::optional<U32> tokens_word = {},
-              std::optional<U32> position_word = {}, U32 multiplier = 1) {
-    const auto key =
-        std::make_tuple(value, tokens_word, position_word, multiplier);
+              std::optional<U32> position_word = {}, U32 multiplier = 1,
+              std::optional<U32> active_kv_word = {},
+              std::optional<U32> active_kv_end_word = {}) {
+    const auto key = std::make_tuple(value, tokens_word, position_word,
+                                     multiplier, active_kv_word,
+                                     active_kv_end_word);
     if (const auto found = dynamic_parameters.find(key);
         found != dynamic_parameters.end()) {
       command.dynamic_arguments.push_back(
@@ -521,7 +546,15 @@ public:
     if (tokens_word)
       profile.patches.push_back({offset, *tokens_word, false, multiplier});
     if (position_word)
-      profile.patches.push_back({offset, *position_word, true});
+      profile.patches.push_back(
+          {offset, *position_word, true, 1, PatchPositionKind::LogicalRope});
+    if (active_kv_word)
+      profile.patches.push_back(
+          {offset, *active_kv_word, true, 1, PatchPositionKind::ActiveKv});
+    if (active_kv_end_word)
+      profile.patches.push_back(
+          {offset, *active_kv_end_word, true, 1,
+           PatchPositionKind::ActiveKvEnd});
     return offset;
   }
 
@@ -598,7 +631,8 @@ private:
   MetalCommandPlanDescriptor descriptor;
   std::unordered_map<BindingKey, U32, BindingKeyHash> binding_slots_;
   std::map<std::tuple<std::vector<std::byte>, std::optional<U32>,
-                      std::optional<U32>, U32>,
+                      std::optional<U32>, U32, std::optional<U32>,
+                      std::optional<U32>>,
            U64>
       dynamic_parameters;
   std::unordered_set<const MetalBuffer *> read_since_barrier;

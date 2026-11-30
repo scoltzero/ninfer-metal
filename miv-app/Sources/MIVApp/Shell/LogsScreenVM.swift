@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum LogViewMode: Sendable {
@@ -9,7 +10,7 @@ enum LogViewMode: Sendable {
 final class LogsScreenVM {
     // Defaults match the web UI log viewer.
     var lines: Int = 500
-    var selectedFile: String = "" {
+    var selectedFile: String = "server.log" {
         didSet { if selectedFile != oldValue { selectedRowID = nil } }
     }
     var viewMode: LogViewMode = .table
@@ -70,10 +71,45 @@ final class LogsScreenVM {
     func load(service: CoreService) {
         self.service = service
         let managed = service.settings.mode == .managed
-        lastError = managed ? nil : "外部核心的 HTTP API 不提供服务日志。请在服务主机查看日志。"
-        let entries = managed ? service.logText.split(separator: "\n", omittingEmptySubsequences: false) : []
+        if !managed {
+            lastError = "外部核心的 HTTP API 不提供服务日志。请在服务主机查看日志。"
+            availableFiles = []
+            if !logText.isEmpty { apply(logs: "", totalLines: 0) }
+            return
+        }
+        lastError = nil
+        let logsDir = MIVManagement.logsDirectory
+        let fm = FileManager.default
+        let discovered: [String] = ((try? fm.contentsOfDirectory(atPath: logsDir.path)) ?? [])
+            .filter { $0 == "server.log" || $0.hasPrefix("server.log.") }
+            .sorted { lhs, rhs in
+                if lhs == "server.log" { return true }
+                if rhs == "server.log" { return false }
+                return lhs < rhs
+            }
+        availableFiles = discovered
+        if !discovered.isEmpty && !discovered.contains(selectedFile) {
+            selectedFile = discovered[0]
+        }
+
+        if !discovered.isEmpty {
+            let fileURL = logsDir.appendingPathComponent(selectedFile)
+            if let data = try? Data(contentsOf: fileURL), !data.isEmpty {
+                let text = String(decoding: data, as: UTF8.self)
+                let entries = text.split(separator: "\n", omittingEmptySubsequences: false)
+                let tail = entries.suffix(lines).joined(separator: "\n")
+                if logText != tail || totalLines != entries.count {
+                    apply(logs: tail, totalLines: entries.count)
+                }
+                return
+            }
+        }
+
+        let entries = service.logText.split(separator: "\n", omittingEmptySubsequences: false)
         let tail = entries.suffix(lines).joined(separator: "\n")
-        if logText != tail { apply(logs: tail, totalLines: entries.count) }
+        if logText != tail || totalLines != entries.count {
+            apply(logs: tail, totalLines: entries.count)
+        }
     }
 
     func reload() async {
@@ -112,5 +148,4 @@ final class LogsScreenVM {
             selectedRowID = nil
         }
     }
-
 }

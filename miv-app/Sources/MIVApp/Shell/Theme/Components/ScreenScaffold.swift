@@ -14,7 +14,7 @@ struct ScreenHeader: View {
 
     @Environment(\.omlxTheme) private var theme
 
-    init(eyebrow: String, title: String, subtitle: String) {
+    init(eyebrow: String = "", title: String, subtitle: String) {
         self.eyebrow = eyebrow
         self.title = title
         self.subtitle = subtitle
@@ -22,11 +22,13 @@ struct ScreenHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(eyebrow)
-                .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .semibold))
-                .foregroundStyle(theme.textSecondary)
-                .textCase(.uppercase)
-                .kerning(0.6)
+            if !eyebrow.isEmpty {
+                Text(eyebrow)
+                    .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .semibold))
+                    .foregroundStyle(theme.textSecondary)
+                    .textCase(.uppercase)
+                    .kerning(0.6)
+            }
             Text(title)
                 .font(.omlxText(20, weight: .semibold))
                 .foregroundStyle(theme.text)

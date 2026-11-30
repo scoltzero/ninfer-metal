@@ -101,15 +101,58 @@ struct MIVFP4EstimateResponse: Codable, Equatable, Sendable {
     let outputSizeFormatted: String
     let memoryStreamingBytes: Int64?
     let memoryStreamingFormatted: String?
+    let dflash2Quant: String?
 }
 
 struct MIVFP4StartRequest: Encodable, Sendable {
     let modelPath: String
     let tier: String
     let closedLoop: Bool
+    let fwht64: Bool
     let preserveMtp: Bool
     let sensitivityModelPath: String
     let dflash2ModelPath: String
+    let dflash2Quant: String
+
+    init(
+        modelPath: String,
+        tier: String,
+        closedLoop: Bool,
+        fwht64: Bool,
+        preserveMtp: Bool,
+        sensitivityModelPath: String,
+        dflash2ModelPath: String,
+        dflash2Quant: String = "q8"
+    ) {
+        self.modelPath = modelPath
+        self.tier = tier
+        self.closedLoop = closedLoop
+        self.fwht64 = fwht64
+        self.preserveMtp = preserveMtp
+        self.sensitivityModelPath = sensitivityModelPath
+        self.dflash2ModelPath = dflash2ModelPath
+        self.dflash2Quant = dflash2Quant
+    }
+}
+
+struct MIVInspectModelsRequest: Encodable, Sendable {
+    let paths: [String]
+}
+
+struct MIVModelCapabilityDTO: Codable, Sendable, Equatable {
+    let path: String
+    let status: String // "ready" | "needs_repack" | "needs_quantize" | "unsupported"
+    let isDraft: Bool
+    let formatLabel: String
+    let sourceKind: String
+    let canQuantize: Bool
+    let canRepack: Bool
+    let hasMiv: Bool
+    let reason: String
+}
+
+struct MIVInspectModelsResponse: Codable, Sendable {
+    let models: [String: MIVModelCapabilityDTO]
 }
 
 // MARK: - Tasks
@@ -149,6 +192,18 @@ struct OQTaskDTO: Codable, Equatable, Sendable, Identifiable {
         case .pending, .loading, .quantizing, .saving: return true
         default: return false
         }
+    }
+}
+
+struct MIVPackStartRequest: Codable, Sendable {
+    let modelPath: String
+    let targetFormat: String
+    let dflash2Quant: String?
+
+    init(modelPath: String, targetFormat: String, dflash2Quant: String? = nil) {
+        self.modelPath = modelPath
+        self.targetFormat = targetFormat
+        self.dflash2Quant = dflash2Quant
     }
 }
 

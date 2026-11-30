@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -88,6 +89,32 @@ std::string parse_lora_mode(std::string_view value, std::string_view source) {
   throw std::invalid_argument("unsupported " + std::string(source) +
                               " (expected 'merge' or 'bypass'): " +
                               std::string(value));
+}
+
+KvAccelMode parse_serve_kv_accel_mode(std::string_view value,
+                                      std::string_view source) {
+  if (!value.empty()) {
+    if (const auto parsed = try_parse_kv_accel_mode(value)) {
+      return *parsed;
+    }
+  }
+  throw std::invalid_argument(
+      "unsupported " + std::string(source) +
+      " (expected 'off', 'actkv_lite', 'kvmem', or 'kvmem_actkv'): " +
+      std::string(value));
+}
+
+RopeScalingMode parse_serve_rope_scaling_mode(std::string_view value,
+                                              std::string_view source) {
+  if (!value.empty()) {
+    if (const auto parsed = try_parse_rope_scaling_mode(value)) {
+      return *parsed;
+    }
+  }
+  throw std::invalid_argument(
+      "unsupported " + std::string(source) +
+      " (expected 'off', 'dynamic_yarn', or 'static_yarn'): " +
+      std::string(value));
 }
 
 int parse_int_arg(std::string_view value, std::string_view flag_name) {
@@ -218,6 +245,51 @@ void read_toml_optional_double(const toml::table &tbl, std::string_view key,
   }
 }
 
+void read_toml_double(const toml::table &tbl, std::string_view key,
+                      double &target, bool *was_set = nullptr) {
+  std::optional<double> parsed;
+  read_toml_optional_double(tbl, key, parsed);
+  if (parsed.has_value()) {
+    target = *parsed;
+    if (was_set != nullptr) {
+      *was_set = true;
+    }
+  }
+}
+
+void read_toml_optional_u32(const toml::table &tbl, std::string_view key,
+                            std::optional<std::uint32_t> &target,
+                            std::string_view section) {
+  if (const auto *node = tbl.get(key)) {
+    const auto v = node->value<std::int64_t>();
+    if (!v.has_value()) {
+      throw std::invalid_argument(std::string(section) + "." +
+                                  std::string(key) +
+                                  " must be a non-negative integer");
+    }
+    if (*v < 0 ||
+        *v > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
+      throw std::invalid_argument(std::string(section) + "." +
+                                  std::string(key) +
+                                  " must be in [0, 4294967295]");
+    }
+    target = static_cast<std::uint32_t>(*v);
+  }
+}
+
+void read_toml_u32(const toml::table &tbl, std::string_view key,
+                   std::uint32_t &target, std::string_view section,
+                   bool *was_set = nullptr) {
+  std::optional<std::uint32_t> parsed;
+  read_toml_optional_u32(tbl, key, parsed, section);
+  if (parsed.has_value()) {
+    target = *parsed;
+    if (was_set != nullptr) {
+      *was_set = true;
+    }
+  }
+}
+
 void read_toml_string_or_array(const toml::table &tbl, std::string_view key,
                                std::vector<std::string> &target) {
   if (const auto *node = tbl.get(key)) {
@@ -277,6 +349,152 @@ std::string derive_model_id_from_dir(const std::string &model_dir) {
   return "ninfer-metal-model";
 }
 
+void validate_kv_accel_fields(KvAccelMode mode,
+                              std::uint32_t actkv_budget_tokens,
+                              std::uint32_t actkv_reserve_tokens,
+                              std::uint32_t actkv_sink_pages,
+                              bool actkv_adaptive_budget,
+                              double actkv_lrfu_decay,
+                              const std::string &kvmem_disk_path,
+                              double kvmem_disk_gb,
+                              std::uint32_t kvmem_recall_top_pages) {
+  if (!std::isfinite(actkv_lrfu_decay) || !(actkv_lrfu_decay > 0.0) ||
+      actkv_lrfu_decay > 1.0) {
+    throw std::invalid_argument("actkv_lrfu_decay must be finite and in (0, 1]");
+  }
+  if (!std::isfinite(kvmem_disk_gb) || kvmem_disk_gb < 0.0) {
+    throw std::invalid_argument("kvmem_disk_gb must be finite and >= 0");
+  }
+  const KvAccelConfig kv_cfg{
+      .mode = mode,
+      .actkv_budget_tokens = actkv_budget_tokens,
+      .actkv_reserve_tokens = actkv_reserve_tokens,
+      .actkv_sink_pages = actkv_sink_pages,
+      .actkv_adaptive_budget = actkv_adaptive_budget,
+      .actkv_lrfu_decay = static_cast<float>(actkv_lrfu_decay),
+      .kvmem_disk_path = kvmem_disk_path,
+      .kvmem_disk_gb = kvmem_disk_gb,
+      .kvmem_recall_top_pages = kvmem_recall_top_pages,
+  };
+  check_kv_accel_config(kv_cfg);
+}
+
+void validate_rope_scaling_fields(
+    RopeScalingMode mode, double rope_yarn_factor,
+    std::uint32_t rope_yarn_original_max_position_embeddings,
+    double rope_yarn_beta_fast, double rope_yarn_beta_slow,
+    double rope_yarn_mscale) {
+  if (!std::isfinite(rope_yarn_factor) || rope_yarn_factor < 0.0) {
+    throw std::invalid_argument("rope_yarn_factor must be finite and >= 0");
+  }
+  if (mode == RopeScalingMode::static_yarn && rope_yarn_factor > 0.0 &&
+      (!(rope_yarn_factor > 1.0) ||
+       !(static_cast<float>(rope_yarn_factor) > 1.0F))) {
+    throw std::invalid_argument(
+        "rope_yarn_factor must be > 1.0 when explicitly set for static_yarn "
+        "(or 0 for auto)");
+  }
+  if (!std::isfinite(rope_yarn_beta_fast) || !(rope_yarn_beta_fast > 0.0) ||
+      !(static_cast<float>(rope_yarn_beta_fast) > 0.0F)) {
+    throw std::invalid_argument("rope_yarn_beta_fast must be finite and > 0");
+  }
+  if (!std::isfinite(rope_yarn_beta_slow) || !(rope_yarn_beta_slow > 0.0) ||
+      !(static_cast<float>(rope_yarn_beta_slow) > 0.0F)) {
+    throw std::invalid_argument("rope_yarn_beta_slow must be finite and > 0");
+  }
+  if (!(rope_yarn_beta_fast > rope_yarn_beta_slow) ||
+      !(static_cast<float>(rope_yarn_beta_fast) >
+        static_cast<float>(rope_yarn_beta_slow))) {
+    throw std::invalid_argument(
+        "rope_yarn_beta_fast must be strictly greater than "
+        "rope_yarn_beta_slow");
+  }
+  if (!std::isfinite(rope_yarn_mscale) || rope_yarn_mscale < 0.0) {
+    throw std::invalid_argument("rope_yarn_mscale must be finite and >= 0");
+  }
+  const RopeScalingConfig rope_cfg{
+      .mode = mode,
+      .yarn_factor = static_cast<float>(rope_yarn_factor),
+      .original_max_position_embeddings =
+          rope_yarn_original_max_position_embeddings,
+      .beta_fast = static_cast<float>(rope_yarn_beta_fast),
+      .beta_slow = static_cast<float>(rope_yarn_beta_slow),
+      .mscale = static_cast<float>(rope_yarn_mscale),
+  };
+  check_rope_scaling_config(rope_cfg);
+}
+
+void validate_sidecar_override(const SidecarModelOverride &ov,
+                               std::string_view section) {
+  if (ov.lora_mode.has_value() && *ov.lora_mode != "merge" &&
+      *ov.lora_mode != "bypass") {
+    throw std::invalid_argument(std::string(section) +
+                                " lora_mode must be 'merge' or 'bypass', got: " +
+                                *ov.lora_mode);
+  }
+  if (ov.max_concurrency.has_value() &&
+      (*ov.max_concurrency < 1 || *ov.max_concurrency > 8)) {
+    throw std::invalid_argument("--max-concurrency must be in [1, 8]");
+  }
+  if (ov.max_context.has_value() && *ov.max_context <= 0) {
+    throw std::invalid_argument("--max-context must be positive");
+  }
+  if (ov.kv_dtype.has_value() && *ov.kv_dtype != "bf16" &&
+      *ov.kv_dtype != "affine4_g128") {
+    throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
+  }
+  if (ov.actkv_lrfu_decay.has_value() &&
+      (!std::isfinite(*ov.actkv_lrfu_decay) || !(*ov.actkv_lrfu_decay > 0.0) ||
+       *ov.actkv_lrfu_decay > 1.0 ||
+       !(static_cast<float>(*ov.actkv_lrfu_decay) > 0.0F))) {
+    throw std::invalid_argument("actkv_lrfu_decay must be finite and in (0, 1]");
+  }
+  if (ov.kvmem_disk_gb.has_value() &&
+      (!std::isfinite(*ov.kvmem_disk_gb) || *ov.kvmem_disk_gb < 0.0)) {
+    throw std::invalid_argument("kvmem_disk_gb must be finite and >= 0");
+  }
+  if (ov.kv_accel_mode.has_value() && kv_accel_uses_actkv(*ov.kv_accel_mode) &&
+      ov.actkv_budget_tokens.has_value() && *ov.actkv_budget_tokens > 0U &&
+      ov.actkv_reserve_tokens.has_value() &&
+      *ov.actkv_reserve_tokens >= *ov.actkv_budget_tokens) {
+    throw std::invalid_argument(
+        "actkv_reserve_tokens must be strictly less than actkv_budget_tokens");
+  }
+  if (ov.rope_yarn_factor.has_value() &&
+      (!std::isfinite(*ov.rope_yarn_factor) || *ov.rope_yarn_factor < 0.0)) {
+    throw std::invalid_argument("rope_yarn_factor must be finite and >= 0");
+  }
+  if (ov.rope_scaling_mode.has_value() &&
+      *ov.rope_scaling_mode == RopeScalingMode::static_yarn &&
+      ov.rope_yarn_factor.has_value() && *ov.rope_yarn_factor > 0.0 &&
+      !(*ov.rope_yarn_factor > 1.0)) {
+    throw std::invalid_argument(
+        "rope_yarn_factor must be > 1.0 when explicitly set for static_yarn "
+        "(or 0 for auto)");
+  }
+  if (ov.rope_yarn_beta_fast.has_value() &&
+      (!std::isfinite(*ov.rope_yarn_beta_fast) ||
+       !(*ov.rope_yarn_beta_fast > 0.0))) {
+    throw std::invalid_argument("rope_yarn_beta_fast must be finite and > 0");
+  }
+  if (ov.rope_yarn_beta_slow.has_value() &&
+      (!std::isfinite(*ov.rope_yarn_beta_slow) ||
+       !(*ov.rope_yarn_beta_slow > 0.0))) {
+    throw std::invalid_argument("rope_yarn_beta_slow must be finite and > 0");
+  }
+  if (ov.rope_yarn_beta_fast.has_value() &&
+      ov.rope_yarn_beta_slow.has_value() &&
+      !(*ov.rope_yarn_beta_fast > *ov.rope_yarn_beta_slow)) {
+    throw std::invalid_argument(
+        "rope_yarn_beta_fast must be strictly greater than "
+        "rope_yarn_beta_slow");
+  }
+  if (ov.rope_yarn_mscale.has_value() &&
+      (!std::isfinite(*ov.rope_yarn_mscale) || *ov.rope_yarn_mscale < 0.0)) {
+    throw std::invalid_argument("rope_yarn_mscale must be finite and >= 0");
+  }
+}
+
 void validate_model_config(const ModelServeConfig &model_cfg) {
   if (model_cfg.max_concurrency < 1 || model_cfg.max_concurrency > 8) {
     throw std::invalid_argument("--max-concurrency must be in [1, 8]");
@@ -301,7 +519,21 @@ void validate_model_config(const ModelServeConfig &model_cfg) {
        !std::isfinite(*model_cfg.memory_budget_gb))) {
     throw std::invalid_argument("memory_budget_gb must be non-negative");
   }
+  validate_kv_accel_fields(
+      model_cfg.kv_accel_mode, model_cfg.actkv_budget_tokens,
+      model_cfg.actkv_reserve_tokens, model_cfg.actkv_sink_pages,
+      model_cfg.actkv_adaptive_budget, model_cfg.actkv_lrfu_decay,
+      model_cfg.kvmem_disk_path, model_cfg.kvmem_disk_gb,
+      model_cfg.kvmem_recall_top_pages);
+  validate_rope_scaling_fields(
+      model_cfg.rope_scaling_mode, model_cfg.rope_yarn_factor,
+      model_cfg.rope_yarn_original_max_position_embeddings,
+      model_cfg.rope_yarn_beta_fast, model_cfg.rope_yarn_beta_slow,
+      model_cfg.rope_yarn_mscale);
 }
+
+ModelServeConfig default_model_from_serve_config(const ServeConfig &config,
+                                                 bool apply_sidecar_override);
 
 void validate_serve_config(const ServeConfig &config) {
   if (config.port < 0 || config.port > 65535) {
@@ -329,53 +561,77 @@ void validate_serve_config(const ServeConfig &config) {
        !std::isfinite(*config.memory_budget_gb))) {
     throw std::invalid_argument("--memory-budget-gb must be non-negative");
   }
+  if (config.sse_keepalive_mode != "chunk" &&
+      config.sse_keepalive_mode != "comment" &&
+      config.sse_keepalive_mode != "off") {
+    throw std::invalid_argument(
+        "--sse-keepalive-mode must be chunk, comment, or off");
+  }
+  if (config.concurrent_priority != "prefill" &&
+      config.concurrent_priority != "balanced" &&
+      config.concurrent_priority != "decode") {
+    throw std::invalid_argument(
+        "--concurrent-priority must be prefill, balanced, or decode");
+  }
+  if (config.long_prompt_handling != "context" &&
+      config.long_prompt_handling != "speed") {
+    throw std::invalid_argument(
+        "--long-prompt-handling must be context or speed");
+  }
+  if (config.prefill_chunk_size.has_value() &&
+      (*config.prefill_chunk_size < 64 || *config.prefill_chunk_size > 4096)) {
+    throw std::invalid_argument("--prefill-chunk-size must be in [64, 4096]");
+  }
+  if (config.max_audio_upload_mb == 0) {
+    throw std::invalid_argument("--max-audio-upload-mb must be positive");
+  }
   if (config.engine_memory_budget_gb.has_value() &&
       (*config.engine_memory_budget_gb < 0.0 ||
        !std::isfinite(*config.engine_memory_budget_gb))) {
     throw std::invalid_argument("engine.memory_budget_gb must be non-negative");
   }
+  validate_kv_accel_fields(
+      config.kv_accel_mode, config.actkv_budget_tokens,
+      config.actkv_reserve_tokens, config.actkv_sink_pages,
+      config.actkv_adaptive_budget, config.actkv_lrfu_decay,
+      config.kvmem_disk_path, config.kvmem_disk_gb,
+      config.kvmem_recall_top_pages);
+  validate_rope_scaling_fields(
+      config.rope_scaling_mode, config.rope_yarn_factor,
+      config.rope_yarn_original_max_position_embeddings,
+      config.rope_yarn_beta_fast, config.rope_yarn_beta_slow,
+      config.rope_yarn_mscale);
   for (const auto &[id, ov] : config.sidecar_models) {
     (void)id;
-    if (ov.lora_mode.has_value() && *ov.lora_mode != "merge" &&
-        *ov.lora_mode != "bypass") {
-      throw std::invalid_argument(
-          "sidecar.models lora_mode must be 'merge' or 'bypass', got: " +
-          *ov.lora_mode);
-    }
-    if (ov.max_concurrency.has_value() &&
-        (*ov.max_concurrency < 1 || *ov.max_concurrency > 8)) {
-      throw std::invalid_argument("--max-concurrency must be in [1, 8]");
-    }
-    if (ov.max_context.has_value() && *ov.max_context <= 0) {
-      throw std::invalid_argument("--max-context must be positive");
-    }
-    if (ov.kv_dtype.has_value() && *ov.kv_dtype != "bf16" &&
-        *ov.kv_dtype != "affine4_g128") {
-      throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
-    }
+    validate_sidecar_override(ov, "sidecar.models");
+  }
+  for (const auto &[id, ov] : config.model_overrides) {
+    (void)id;
+    validate_sidecar_override(ov, "models");
   }
   for (const auto &m : config.models) {
     validate_model_config(m);
   }
+  if (config.models.empty() && !config.model_dir.empty()) {
+    validate_model_config(default_model_from_serve_config(config, true));
+  }
 }
 
 const SidecarModelOverride *
-find_sidecar_model_override(const ServeConfig &config,
-                            const ModelServeConfig &m) {
-  if (config.sidecar_models.empty()) {
+find_override_in_map(const std::map<std::string, SidecarModelOverride> &table,
+                     const ModelServeConfig &m) {
+  if (table.empty()) {
     return nullptr;
   }
   if (!m.id.empty()) {
-    if (const auto it = config.sidecar_models.find(m.id);
-        it != config.sidecar_models.end()) {
+    if (const auto it = table.find(m.id); it != table.end()) {
       return &it->second;
     }
   }
   if (!m.model_dir.empty()) {
     const std::string derived =
         derive_model_id_from_dir(expand_user_path(m.model_dir));
-    if (const auto it = config.sidecar_models.find(derived);
-        it != config.sidecar_models.end()) {
+    if (const auto it = table.find(derived); it != table.end()) {
       return &it->second;
     }
   }
@@ -499,16 +755,98 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
       !(respect_cli_overrides && config.cli_draft_tokens_override)) {
     m.draft_tokens = *ov->draft_tokens;
   }
+  if (ov->kv_accel_mode.has_value() &&
+      !(respect_cli_overrides && config.cli_kv_accel_mode_override)) {
+    m.kv_accel_mode = *ov->kv_accel_mode;
+    m.kv_accel_mode_explicit = true;
+  }
+  if (ov->actkv_budget_tokens.has_value() &&
+      !(respect_cli_overrides && config.cli_actkv_budget_tokens_override)) {
+    m.actkv_budget_tokens = *ov->actkv_budget_tokens;
+    m.actkv_budget_tokens_explicit = true;
+  }
+  if (ov->actkv_reserve_tokens.has_value() &&
+      !(respect_cli_overrides && config.cli_actkv_reserve_tokens_override)) {
+    m.actkv_reserve_tokens = *ov->actkv_reserve_tokens;
+    m.actkv_reserve_tokens_explicit = true;
+  }
+  if (ov->actkv_sink_pages.has_value() &&
+      !(respect_cli_overrides && config.cli_actkv_sink_pages_override)) {
+    m.actkv_sink_pages = *ov->actkv_sink_pages;
+    m.actkv_sink_pages_explicit = true;
+  }
+  if (ov->actkv_adaptive_budget.has_value() &&
+      !(respect_cli_overrides && config.cli_actkv_adaptive_budget_override)) {
+    m.actkv_adaptive_budget = *ov->actkv_adaptive_budget;
+    m.actkv_adaptive_budget_explicit = true;
+  }
+  if (ov->actkv_lrfu_decay.has_value() &&
+      !(respect_cli_overrides && config.cli_actkv_lrfu_decay_override)) {
+    m.actkv_lrfu_decay = *ov->actkv_lrfu_decay;
+    m.actkv_lrfu_decay_explicit = true;
+  }
+  if (ov->kvmem_disk_path.has_value() &&
+      !(respect_cli_overrides && config.cli_kvmem_disk_path_override)) {
+    m.kvmem_disk_path = *ov->kvmem_disk_path;
+    m.kvmem_disk_path_explicit = true;
+  }
+  if (ov->kvmem_disk_gb.has_value() &&
+      !(respect_cli_overrides && config.cli_kvmem_disk_gb_override)) {
+    m.kvmem_disk_gb = *ov->kvmem_disk_gb;
+    m.kvmem_disk_gb_explicit = true;
+  }
+  if (ov->kvmem_recall_top_pages.has_value() &&
+      !(respect_cli_overrides && config.cli_kvmem_recall_top_pages_override)) {
+    m.kvmem_recall_top_pages = *ov->kvmem_recall_top_pages;
+    m.kvmem_recall_top_pages_explicit = true;
+  }
+  if (ov->rope_scaling_mode.has_value() &&
+      !(respect_cli_overrides && config.cli_rope_scaling_mode_override)) {
+    m.rope_scaling_mode = *ov->rope_scaling_mode;
+    m.rope_scaling_mode_explicit = true;
+  }
+  if (ov->rope_yarn_factor.has_value() &&
+      !(respect_cli_overrides && config.cli_rope_yarn_factor_override)) {
+    m.rope_yarn_factor = *ov->rope_yarn_factor;
+    m.rope_yarn_factor_explicit = true;
+  }
+  if (ov->rope_yarn_original_max_position_embeddings.has_value() &&
+      !(respect_cli_overrides &&
+        config.cli_rope_yarn_original_max_position_embeddings_override)) {
+    m.rope_yarn_original_max_position_embeddings =
+        *ov->rope_yarn_original_max_position_embeddings;
+    m.rope_yarn_original_max_position_embeddings_explicit = true;
+  }
+  if (ov->rope_yarn_beta_fast.has_value() &&
+      !(respect_cli_overrides && config.cli_rope_yarn_beta_fast_override)) {
+    m.rope_yarn_beta_fast = *ov->rope_yarn_beta_fast;
+    m.rope_yarn_beta_fast_explicit = true;
+  }
+  if (ov->rope_yarn_beta_slow.has_value() &&
+      !(respect_cli_overrides && config.cli_rope_yarn_beta_slow_override)) {
+    m.rope_yarn_beta_slow = *ov->rope_yarn_beta_slow;
+    m.rope_yarn_beta_slow_explicit = true;
+  }
+  if (ov->rope_yarn_mscale.has_value() &&
+      !(respect_cli_overrides && config.cli_rope_yarn_mscale_override)) {
+    m.rope_yarn_mscale = *ov->rope_yarn_mscale;
+    m.rope_yarn_mscale_explicit = true;
+  }
 }
 
 void apply_sidecar_model_override(ModelServeConfig &m,
                                   const ServeConfig &config,
                                   bool respect_cli_overrides) {
-  const SidecarModelOverride *ov = find_sidecar_model_override(config, m);
-  if (ov == nullptr) {
-    return;
+  if (const SidecarModelOverride *ov =
+          find_override_in_map(config.sidecar_models, m);
+      ov != nullptr) {
+    apply_model_override(m, config, ov, respect_cli_overrides);
   }
-  apply_model_override(m, config, ov, respect_cli_overrides);
+  if (const SidecarModelOverride *ov =
+          find_override_in_map(config.model_overrides, m);
+      ov != nullptr) {
+    apply_model_override(m, config, ov, respect_cli_overrides);
+  }
 }
 
 ModelServeConfig default_model_from_serve_config(const ServeConfig &config,
@@ -544,9 +882,30 @@ ModelServeConfig default_model_from_serve_config(const ServeConfig &config,
   m.batch_mode = config.batch_mode;
   m.memory_budget_gb = config.engine_memory_budget_gb;
   m.memory_budget_bytes = config.memory_budget_bytes;
+  m.chunked_prefill = config.chunked_prefill;
+  m.prefill_chunk_size = config.prefill_chunk_size;
+  m.concurrent_priority = config.concurrent_priority;
+  m.long_prompt_handling = config.long_prompt_handling;
+  m.initial_cache_blocks = config.initial_cache_blocks;
   m.spec_backend = config.spec_backend;
   m.spec_backend_auto = config.spec_backend_auto;
   m.draft_tokens = config.draft_tokens;
+  m.kv_accel_mode = config.kv_accel_mode;
+  m.actkv_budget_tokens = config.actkv_budget_tokens;
+  m.actkv_reserve_tokens = config.actkv_reserve_tokens;
+  m.actkv_sink_pages = config.actkv_sink_pages;
+  m.actkv_adaptive_budget = config.actkv_adaptive_budget;
+  m.actkv_lrfu_decay = config.actkv_lrfu_decay;
+  m.kvmem_disk_path = config.kvmem_disk_path;
+  m.kvmem_disk_gb = config.kvmem_disk_gb;
+  m.kvmem_recall_top_pages = config.kvmem_recall_top_pages;
+  m.rope_scaling_mode = config.rope_scaling_mode;
+  m.rope_yarn_factor = config.rope_yarn_factor;
+  m.rope_yarn_original_max_position_embeddings =
+      config.rope_yarn_original_max_position_embeddings;
+  m.rope_yarn_beta_fast = config.rope_yarn_beta_fast;
+  m.rope_yarn_beta_slow = config.rope_yarn_beta_slow;
+  m.rope_yarn_mscale = config.rope_yarn_mscale;
   if (apply_sidecar_override) {
     apply_sidecar_model_override(m, config, /*respect_cli_overrides=*/true);
   }
@@ -562,6 +921,7 @@ void expand_model_paths(ModelServeConfig &m) {
   m.kernel_dir = expand_user_path(m.kernel_dir);
   m.chat_template = expand_user_path(m.chat_template);
   m.lora_adapter = expand_user_path(m.lora_adapter);
+  m.kvmem_disk_path = expand_user_path(m.kvmem_disk_path);
 }
 
 void expand_sidecar_override_paths(SidecarModelOverride &ov) {
@@ -583,6 +943,9 @@ void expand_sidecar_override_paths(SidecarModelOverride &ov) {
   if (ov.lora_adapter.has_value()) {
     ov.lora_adapter = expand_user_path(*ov.lora_adapter);
   }
+  if (ov.kvmem_disk_path.has_value()) {
+    ov.kvmem_disk_path = expand_user_path(*ov.kvmem_disk_path);
+  }
 }
 
 void expand_serve_config_paths(ServeConfig &config) {
@@ -598,7 +961,11 @@ void expand_serve_config_paths(ServeConfig &config) {
   config.kernel_dir = expand_user_path(config.kernel_dir);
   config.chat_template = expand_user_path(config.chat_template);
   config.lora_adapter = expand_user_path(config.lora_adapter);
+  config.kvmem_disk_path = expand_user_path(config.kvmem_disk_path);
   for (auto &[_, ov] : config.sidecar_models) {
+    expand_sidecar_override_paths(ov);
+  }
+  for (auto &[_, ov] : config.model_overrides) {
     expand_sidecar_override_paths(ov);
   }
   for (auto &m : config.models) {
@@ -810,6 +1177,37 @@ SidecarModelOverride parse_sidecar_model_override(const toml::table &entry,
     }
     ov.draft_tokens = static_cast<std::uint32_t>(*v);
   }
+  if (const auto v = read_toml_optional_string(entry, "kv_accel_mode")) {
+    ov.kv_accel_mode =
+        parse_serve_kv_accel_mode(*v, std::string(section) + ".kv_accel_mode");
+  }
+  read_toml_optional_u32(entry, "actkv_budget_tokens", ov.actkv_budget_tokens,
+                         section);
+  read_toml_optional_u32(entry, "actkv_reserve_tokens", ov.actkv_reserve_tokens,
+                         section);
+  read_toml_optional_u32(entry, "actkv_sink_pages", ov.actkv_sink_pages,
+                         section);
+  read_toml_optional_bool_or_on_off(entry, "actkv_adaptive_budget",
+                                    ov.actkv_adaptive_budget);
+  read_toml_optional_double(entry, "actkv_lrfu_decay", ov.actkv_lrfu_decay);
+  if (const auto v = read_toml_optional_string(entry, "kvmem_disk_path")) {
+    ov.kvmem_disk_path = *v;
+  }
+  read_toml_optional_double(entry, "kvmem_disk_gb", ov.kvmem_disk_gb);
+  read_toml_optional_u32(entry, "kvmem_recall_top_pages",
+                         ov.kvmem_recall_top_pages, section);
+  if (const auto v = read_toml_optional_string(entry, "rope_scaling_mode")) {
+    ov.rope_scaling_mode = parse_serve_rope_scaling_mode(
+        *v, std::string(section) + ".rope_scaling_mode");
+  }
+  read_toml_optional_double(entry, "rope_yarn_factor", ov.rope_yarn_factor);
+  read_toml_optional_u32(entry, "rope_yarn_original_max_position_embeddings",
+                         ov.rope_yarn_original_max_position_embeddings, section);
+  read_toml_optional_double(entry, "rope_yarn_beta_fast",
+                            ov.rope_yarn_beta_fast);
+  read_toml_optional_double(entry, "rope_yarn_beta_slow",
+                            ov.rope_yarn_beta_slow);
+  read_toml_optional_double(entry, "rope_yarn_mscale", ov.rope_yarn_mscale);
   return ov;
 }
 
@@ -910,6 +1308,7 @@ void apply_library_config(ServeConfig &config, const std::string &file) {
     const auto overrides = parse_sidecar_model_override(values, "App model");
     apply_model_override(m, config, &overrides, false);
     if (const auto path = values["chat_template"].value<std::string>()) m.chat_template = *path;
+    expand_model_paths(m);
     const auto local = generation_defaults(entry, "generation");
     for (const auto &[name, value] : local.items()) {
       if (name == "chat_template_kwargs" && m.generation_defaults.contains(name) &&
@@ -1236,6 +1635,23 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
       config.api_key = *v;
     }
     read_toml_bool_or_on_off(*server, "cors", config.cors);
+    read_toml_bool_or_on_off(*server, "allow_empty", config.allow_empty);
+    if (const auto v = (*server)["sse_keepalive_mode"].value<std::string>()) {
+      config.sse_keepalive_mode = *v;
+    }
+    if (const auto v = (*server)["max_audio_upload_mb"].value<std::int64_t>()) {
+      if (*v <= 0) {
+        throw std::invalid_argument("TOML server.max_audio_upload_mb must be positive");
+      }
+      config.max_audio_upload_mb = static_cast<std::uint64_t>(*v);
+    }
+    read_toml_string_or_array(*server, "server_aliases", config.server_aliases);
+    if (const auto v = (*server)["aux_service_url"].value<std::string>()) {
+      config.aux_service_url = *v;
+    }
+    if (const auto v = (*server)["aux_service_token"].value<std::string>()) {
+      config.aux_service_token = *v;
+    }
     read_toml_string_or_array(*server, "providers_dir", config.providers_dirs);
     read_toml_string_or_array(*server, "providers_dirs", config.providers_dirs);
     read_toml_optional_double(*server, "memory_budget_gb",
@@ -1362,6 +1778,32 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
                               config.prefix_cache_gb);
     read_toml_optional_double(*engine, "memory_budget_gb",
                               config.engine_memory_budget_gb);
+    read_toml_optional_bool_or_on_off(*engine, "chunked_prefill",
+                                      config.chunked_prefill);
+    if (const auto v = (*engine)["prefill_chunk_size"].value<std::int64_t>()) {
+      config.prefill_chunk_size = static_cast<std::int32_t>(*v);
+    }
+    if (const auto v = (*engine)["concurrent_priority"].value<std::string>()) {
+      config.concurrent_priority = *v;
+    }
+    if (const auto v = (*engine)["long_prompt_handling"].value<std::string>()) {
+      config.long_prompt_handling = *v;
+    }
+    if (const auto v = (*engine)["idle_timeout_seconds"].value<std::int64_t>()) {
+      if (*v >= 0) {
+        config.idle_timeout_seconds = static_cast<std::uint64_t>(*v);
+      }
+    }
+    if (const auto v = (*engine)["initial_cache_blocks"].value<std::int64_t>()) {
+      if (*v >= 0) {
+        config.initial_cache_blocks = static_cast<std::uint32_t>(*v);
+      }
+    }
+    if (const auto v = (*engine)["embedding_batch_size"].value<std::int64_t>()) {
+      if (*v > 0) {
+        config.embedding_batch_size = static_cast<std::uint32_t>(*v);
+      }
+    }
     std::optional<bool> batch_mode;
     read_toml_optional_bool_or_on_off(*engine, "batch_mode", batch_mode);
     if (batch_mode.has_value()) {
@@ -1395,6 +1837,38 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
     if (const auto v = read_toml_optional_string(*engine, "lora_mode")) {
       config.lora_mode = parse_lora_mode(*v, "TOML engine.lora_mode");
     }
+    if (const auto v = read_toml_optional_string(*engine, "kv_accel_mode")) {
+      config.kv_accel_mode =
+          parse_serve_kv_accel_mode(*v, "TOML engine.kv_accel_mode");
+    }
+    read_toml_u32(*engine, "actkv_budget_tokens", config.actkv_budget_tokens,
+                  "TOML engine");
+    read_toml_u32(*engine, "actkv_reserve_tokens", config.actkv_reserve_tokens,
+                  "TOML engine");
+    read_toml_u32(*engine, "actkv_sink_pages", config.actkv_sink_pages,
+                  "TOML engine");
+    read_toml_bool_or_on_off(*engine, "actkv_adaptive_budget",
+                             config.actkv_adaptive_budget);
+    read_toml_double(*engine, "actkv_lrfu_decay", config.actkv_lrfu_decay);
+    if (const auto v = read_toml_optional_string(*engine, "kvmem_disk_path")) {
+      config.kvmem_disk_path = *v;
+    }
+    read_toml_double(*engine, "kvmem_disk_gb", config.kvmem_disk_gb);
+    read_toml_u32(*engine, "kvmem_recall_top_pages",
+                  config.kvmem_recall_top_pages, "TOML engine");
+    if (const auto v = read_toml_optional_string(*engine, "rope_scaling_mode")) {
+      config.rope_scaling_mode =
+          parse_serve_rope_scaling_mode(*v, "TOML engine.rope_scaling_mode");
+    }
+    read_toml_double(*engine, "rope_yarn_factor", config.rope_yarn_factor);
+    read_toml_u32(*engine, "rope_yarn_original_max_position_embeddings",
+                  config.rope_yarn_original_max_position_embeddings,
+                  "TOML engine");
+    read_toml_double(*engine, "rope_yarn_beta_fast",
+                     config.rope_yarn_beta_fast);
+    read_toml_double(*engine, "rope_yarn_beta_slow",
+                     config.rope_yarn_beta_slow);
+    read_toml_double(*engine, "rope_yarn_mscale", config.rope_yarn_mscale);
   }
 
   if (const auto *spec = tbl["speculative"].as_table()) {
@@ -1502,6 +1976,39 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
       }
       config.memory_budget_bytes = static_cast<std::uint64_t>(*v);
     }
+    if (const auto v = read_toml_optional_string(*sidecar, "kv_accel_mode")) {
+      config.kv_accel_mode =
+          parse_serve_kv_accel_mode(*v, "TOML sidecar.kv_accel_mode");
+    }
+    read_toml_u32(*sidecar, "actkv_budget_tokens", config.actkv_budget_tokens,
+                  "TOML sidecar");
+    read_toml_u32(*sidecar, "actkv_reserve_tokens", config.actkv_reserve_tokens,
+                  "TOML sidecar");
+    read_toml_u32(*sidecar, "actkv_sink_pages", config.actkv_sink_pages,
+                  "TOML sidecar");
+    read_toml_bool_or_on_off(*sidecar, "actkv_adaptive_budget",
+                             config.actkv_adaptive_budget);
+    read_toml_double(*sidecar, "actkv_lrfu_decay", config.actkv_lrfu_decay);
+    if (const auto v = read_toml_optional_string(*sidecar, "kvmem_disk_path")) {
+      config.kvmem_disk_path = *v;
+    }
+    read_toml_double(*sidecar, "kvmem_disk_gb", config.kvmem_disk_gb);
+    read_toml_u32(*sidecar, "kvmem_recall_top_pages",
+                  config.kvmem_recall_top_pages, "TOML sidecar");
+    if (const auto v =
+            read_toml_optional_string(*sidecar, "rope_scaling_mode")) {
+      config.rope_scaling_mode =
+          parse_serve_rope_scaling_mode(*v, "TOML sidecar.rope_scaling_mode");
+    }
+    read_toml_double(*sidecar, "rope_yarn_factor", config.rope_yarn_factor);
+    read_toml_u32(*sidecar, "rope_yarn_original_max_position_embeddings",
+                  config.rope_yarn_original_max_position_embeddings,
+                  "TOML sidecar");
+    read_toml_double(*sidecar, "rope_yarn_beta_fast",
+                     config.rope_yarn_beta_fast);
+    read_toml_double(*sidecar, "rope_yarn_beta_slow",
+                     config.rope_yarn_beta_slow);
+    read_toml_double(*sidecar, "rope_yarn_mscale", config.rope_yarn_mscale);
     if (const auto *sidecar_models = (*sidecar)["models"].as_table()) {
       for (const auto &[k, node] : *sidecar_models) {
         const auto *entry = node.as_table();
@@ -1517,167 +2024,239 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
     }
   }
 
-  if (const auto *models_arr = tbl["models"].as_array()) {
-    for (const auto &item : *models_arr) {
-      const auto *entry = item.as_table();
-      if (entry == nullptr) {
-        throw std::invalid_argument("TOML [[models]] elements must be tables");
-      }
-      ModelServeConfig m = default_model_from_serve_config(
-          config, /*apply_sidecar_override=*/false);
-      m.id.clear();
-      m.model_dir.clear();
-      m.artifact.clear();
-      m.draft_dir.clear();
-      m.draft_artifact.clear();
-      m.mtp_artifact.clear();
-      m.chat_template.clear();
+  auto parse_model_entry = [&](const toml::table &entry,
+                               std::string_view section,
+                               std::string default_id) -> ModelServeConfig {
+    ModelServeConfig m = default_model_from_serve_config(
+        config, /*apply_sidecar_override=*/false);
+    m.id = std::move(default_id);
+    m.model_dir.clear();
+    m.artifact.clear();
+    m.draft_dir.clear();
+    m.draft_artifact.clear();
+    m.mtp_artifact.clear();
+    m.chat_template.clear();
 
-      if (const auto v = (*entry)["id"].value<std::string>()) {
-        m.id = *v;
-      } else if (const auto v2 = (*entry)["model_id"].value<std::string>()) {
-        m.id = *v2;
-      }
-      if (const auto v = (*entry)["model_dir"].value<std::string>()) {
-        m.model_dir = *v;
-      } else if (const auto v2 = (*entry)["dir"].value<std::string>()) {
-        m.model_dir = *v2;
-      }
-      apply_sidecar_model_override(m, config, /*respect_cli_overrides=*/false);
+    if (const auto v = entry["id"].value<std::string>()) {
+      m.id = *v;
+    } else if (const auto v2 = entry["model_id"].value<std::string>()) {
+      m.id = *v2;
+    }
+    if (const auto v = entry["model_dir"].value<std::string>()) {
+      m.model_dir = *v;
+    } else if (const auto v2 = entry["dir"].value<std::string>()) {
+      m.model_dir = *v2;
+    }
+    apply_sidecar_model_override(m, config, /*respect_cli_overrides=*/false);
 
-      if (const auto v = (*entry)["provider"].value<std::string>()) {
-        m.provider = *v;
-      }
-      if (const auto v = (*entry)["artifact"].value<std::string>()) {
-        m.artifact = *v;
-      } else if (const auto v2 =
-                     (*entry)["artifact_path"].value<std::string>()) {
-        m.artifact = *v2;
-      }
-      if (const auto v = (*entry)["draft_dir"].value<std::string>()) {
-        m.draft_dir = *v;
-      }
-      if (const auto v = (*entry)["draft_artifact"].value<std::string>()) {
-        m.draft_artifact = *v;
-      } else if (const auto v2 =
-                     (*entry)["draft_artifact_path"].value<std::string>()) {
-        m.draft_artifact = *v2;
-      }
-      if (const auto v = (*entry)["mtp_artifact"].value<std::string>()) {
-        m.mtp_artifact = *v;
-      } else if (const auto v2 =
-                     (*entry)["mtp_artifact_path"].value<std::string>()) {
-        m.mtp_artifact = *v2;
-      }
-      if (const auto v = (*entry)["metallib_dir"].value<std::string>()) {
-        m.kernel_dir = *v;
-      } else if (const auto v2 = (*entry)["kernel_dir"].value<std::string>()) {
-        m.kernel_dir = *v2;
-      }
-      if (const auto v = (*entry)["chat_template"].value<std::string>()) {
-        m.chat_template = *v;
-      }
-      if (const auto v = read_toml_optional_string(*entry, "lora_adapter")) {
-        m.lora_adapter = *v;
-      } else if (const auto v2 = read_toml_optional_string(*entry, "lora")) {
-        m.lora_adapter = *v2;
-      }
-      if (const auto v = read_toml_optional_string(*entry, "lora_mode")) {
-        m.lora_mode = parse_lora_mode(*v, "TOML [[models]].lora_mode");
-      }
-      if (const auto v = (*entry)["max_concurrency"].value<std::int64_t>()) {
-        m.max_concurrency = static_cast<std::int32_t>(*v);
-      }
-      if (const auto v = (*entry)["max_context"].value<std::int64_t>()) {
-        m.max_context = static_cast<std::int32_t>(*v);
-      }
-      if (const auto v = (*entry)["kv_dtype"].value<std::string>()) {
-        m.kv_dtype = *v;
-      }
-      if (const auto v = (*entry)["prefill_engine"].value<std::string>()) {
-        m.prefill_engine = *v;
-      }
-      if (const auto v =
-              read_toml_optional_string(*entry, "prefill_linear_mode")) {
-        m.prefill_linear_mode = parse_prefill_linear_mode(*v);
-      }
-      if (const auto v =
-              read_toml_optional_string(*entry, "prefill_attention_mode")) {
-        m.prefill_attention_mode = parse_prefill_attention_mode(*v);
-      }
-      read_toml_bool_or_on_off(*entry, "prefill_sparse_minference",
-                               m.prefill_sparse_minference);
-      read_toml_bool_or_on_off(*entry, "prefill_cache_blend",
-                               m.prefill_cache_blend);
-      {
-        if (const auto ane_mode_str =
-                read_toml_optional_string(*entry, "prefill_ane_mode")) {
-          m.prefill_ane_mode = parse_prefill_ane_mode(*ane_mode_str);
-          m.prefill_ane_mode_explicit = true;
-          m.prefill_ane_offload = (m.prefill_ane_mode != PrefillAneMode::Off);
+    if (const auto v = entry["provider"].value<std::string>()) {
+      m.provider = *v;
+    }
+    if (const auto v = entry["artifact"].value<std::string>()) {
+      m.artifact = *v;
+    } else if (const auto v2 = entry["artifact_path"].value<std::string>()) {
+      m.artifact = *v2;
+    }
+    if (const auto v = entry["draft_dir"].value<std::string>()) {
+      m.draft_dir = *v;
+    }
+    if (const auto v = entry["draft_artifact"].value<std::string>()) {
+      m.draft_artifact = *v;
+    } else if (const auto v2 =
+                   entry["draft_artifact_path"].value<std::string>()) {
+      m.draft_artifact = *v2;
+    }
+    if (const auto v = entry["mtp_artifact"].value<std::string>()) {
+      m.mtp_artifact = *v;
+    } else if (const auto v2 =
+                   entry["mtp_artifact_path"].value<std::string>()) {
+      m.mtp_artifact = *v2;
+    }
+    if (const auto v = entry["metallib_dir"].value<std::string>()) {
+      m.kernel_dir = *v;
+    } else if (const auto v2 = entry["kernel_dir"].value<std::string>()) {
+      m.kernel_dir = *v2;
+    }
+    if (const auto v = entry["chat_template"].value<std::string>()) {
+      m.chat_template = *v;
+    }
+    if (const auto v = read_toml_optional_string(entry, "lora_adapter")) {
+      m.lora_adapter = *v;
+    } else if (const auto v2 = read_toml_optional_string(entry, "lora")) {
+      m.lora_adapter = *v2;
+    }
+    if (const auto v = read_toml_optional_string(entry, "lora_mode")) {
+      m.lora_mode = parse_lora_mode(*v, std::string(section) + ".lora_mode");
+    }
+    if (const auto v = entry["max_concurrency"].value<std::int64_t>()) {
+      m.max_concurrency = static_cast<std::int32_t>(*v);
+    }
+    if (const auto v = entry["max_context"].value<std::int64_t>()) {
+      m.max_context = static_cast<std::int32_t>(*v);
+    }
+    if (const auto v = entry["kv_dtype"].value<std::string>()) {
+      m.kv_dtype = *v;
+    }
+    if (const auto v = entry["prefill_engine"].value<std::string>()) {
+      m.prefill_engine = *v;
+    }
+    if (const auto v = read_toml_optional_string(entry, "prefill_linear_mode")) {
+      m.prefill_linear_mode = parse_prefill_linear_mode(*v);
+    }
+    if (const auto v =
+            read_toml_optional_string(entry, "prefill_attention_mode")) {
+      m.prefill_attention_mode = parse_prefill_attention_mode(*v);
+    }
+    read_toml_bool_or_on_off(entry, "prefill_sparse_minference",
+                             m.prefill_sparse_minference);
+    read_toml_bool_or_on_off(entry, "prefill_cache_blend",
+                             m.prefill_cache_blend);
+    {
+      if (const auto ane_mode_str =
+              read_toml_optional_string(entry, "prefill_ane_mode")) {
+        m.prefill_ane_mode = parse_prefill_ane_mode(*ane_mode_str);
+        m.prefill_ane_mode_explicit = true;
+        m.prefill_ane_offload = (m.prefill_ane_mode != PrefillAneMode::Off);
+        m.prefill_ane_offload_explicit = true;
+      } else {
+        std::optional<bool> ane_opt;
+        read_toml_optional_bool_or_on_off(entry, "prefill_ane_offload", ane_opt);
+        if (ane_opt.has_value()) {
+          m.prefill_ane_offload = *ane_opt;
           m.prefill_ane_offload_explicit = true;
-        } else {
-          std::optional<bool> ane_opt;
-          read_toml_optional_bool_or_on_off(*entry, "prefill_ane_offload",
-                                            ane_opt);
-          if (ane_opt.has_value()) {
-            m.prefill_ane_offload = *ane_opt;
-            m.prefill_ane_offload_explicit = true;
-            m.prefill_ane_mode =
-                *ane_opt ? PrefillAneMode::Auto : PrefillAneMode::Off;
-            m.prefill_ane_mode_explicit = false;
-          } else if ((*entry)["prefill_engine"].value<std::string>() ==
-                     std::optional<std::string>("nax_ane")) {
-            m.prefill_ane_mode = PrefillAneMode::Auto;
-            m.prefill_ane_offload = true;
-          }
+          m.prefill_ane_mode =
+              *ane_opt ? PrefillAneMode::Auto : PrefillAneMode::Off;
+          m.prefill_ane_mode_explicit = false;
+        } else if (entry["prefill_engine"].value<std::string>() ==
+                   std::optional<std::string>("nax_ane")) {
+          m.prefill_ane_mode = PrefillAneMode::Auto;
+          m.prefill_ane_offload = true;
         }
       }
-      if (const auto v = (*entry)["spec_search"].value<std::string>()) {
-        m.spec_search = *v;
+    }
+    if (const auto v = entry["spec_search"].value<std::string>()) {
+      m.spec_search = *v;
+    }
+    if (const auto v = entry["sampling_contract"].value<std::string>()) {
+      m.sampling_contract = *v;
+    }
+    if (const auto v = entry["spec_backend"].value<std::string>()) {
+      parse_spec_backend_setting(*v, m.spec_backend, m.spec_backend_auto);
+    } else if (const auto v2 =
+                   entry["speculative_backend"].value<std::string>()) {
+      parse_spec_backend_setting(*v2, m.spec_backend, m.spec_backend_auto);
+    }
+    if (const auto v = entry["draft_tokens"].value<std::int64_t>()) {
+      if (*v < 0) {
+        throw std::invalid_argument(std::string(section) +
+                                    ".draft_tokens must be non-negative");
       }
-      if (const auto v = (*entry)["sampling_contract"].value<std::string>()) {
-        m.sampling_contract = *v;
-      }
-      if (const auto v = (*entry)["spec_backend"].value<std::string>()) {
-        parse_spec_backend_setting(*v, m.spec_backend, m.spec_backend_auto);
-      } else if (const auto v2 =
-                     (*entry)["speculative_backend"].value<std::string>()) {
-        parse_spec_backend_setting(*v2, m.spec_backend, m.spec_backend_auto);
-      }
-      if (const auto v = (*entry)["draft_tokens"].value<std::int64_t>()) {
-        if (*v < 0) {
-          throw std::invalid_argument(
-              "TOML [[models]].draft_tokens must be non-negative");
-        }
-        m.draft_tokens = static_cast<std::uint32_t>(*v);
-      }
-      read_toml_optional_bool_or_on_off(*entry, "rolling_prefix_cache",
-                                        m.rolling_prefix_cache);
-      read_toml_optional_double(*entry, "prefix_cache_gb", m.prefix_cache_gb);
-      std::optional<bool> batch_mode;
-      read_toml_optional_bool_or_on_off(*entry, "batch_mode", batch_mode);
-      if (batch_mode.has_value()) {
-        m.batch_mode = *batch_mode ? "on" : "off";
-      }
-      if (entry->get("memory_budget_gb") != nullptr) {
-        read_toml_optional_double(*entry, "memory_budget_gb",
-                                  m.memory_budget_gb);
-        m.memory_budget_bytes = 0;
-      }
-      if (const auto v =
-              (*entry)["memory_budget_bytes"].value<std::int64_t>()) {
-        if (*v < 0) {
-          throw std::invalid_argument(
-              "TOML [[models]].memory_budget_bytes must be non-negative");
-        }
-        m.memory_budget_bytes = static_cast<std::uint64_t>(*v);
-      }
-      if (m.model_dir.empty()) {
+      m.draft_tokens = static_cast<std::uint32_t>(*v);
+    }
+    read_toml_optional_bool_or_on_off(entry, "rolling_prefix_cache",
+                                      m.rolling_prefix_cache);
+    read_toml_optional_double(entry, "prefix_cache_gb", m.prefix_cache_gb);
+    std::optional<bool> batch_mode;
+    read_toml_optional_bool_or_on_off(entry, "batch_mode", batch_mode);
+    if (batch_mode.has_value()) {
+      m.batch_mode = *batch_mode ? "on" : "off";
+    }
+    if (entry.get("memory_budget_gb") != nullptr) {
+      read_toml_optional_double(entry, "memory_budget_gb", m.memory_budget_gb);
+      m.memory_budget_bytes = 0;
+    }
+    if (const auto v = entry["memory_budget_bytes"].value<std::int64_t>()) {
+      if (*v < 0) {
         throw std::invalid_argument(
-            "TOML [[models]] entry is missing required 'model_dir'");
+            std::string(section) +
+            ".memory_budget_bytes must be non-negative");
       }
-      config.models.push_back(std::move(m));
+      m.memory_budget_bytes = static_cast<std::uint64_t>(*v);
+    }
+    if (const auto v = read_toml_optional_string(entry, "kv_accel_mode")) {
+      m.kv_accel_mode =
+          parse_serve_kv_accel_mode(*v, std::string(section) + ".kv_accel_mode");
+      m.kv_accel_mode_explicit = true;
+    }
+    read_toml_u32(entry, "actkv_budget_tokens", m.actkv_budget_tokens, section,
+                  &m.actkv_budget_tokens_explicit);
+    read_toml_u32(entry, "actkv_reserve_tokens", m.actkv_reserve_tokens,
+                  section, &m.actkv_reserve_tokens_explicit);
+    read_toml_u32(entry, "actkv_sink_pages", m.actkv_sink_pages, section,
+                  &m.actkv_sink_pages_explicit);
+    {
+      std::optional<bool> adaptive_opt;
+      read_toml_optional_bool_or_on_off(entry, "actkv_adaptive_budget",
+                                        adaptive_opt);
+      if (adaptive_opt.has_value()) {
+        m.actkv_adaptive_budget = *adaptive_opt;
+        m.actkv_adaptive_budget_explicit = true;
+      }
+    }
+    read_toml_double(entry, "actkv_lrfu_decay", m.actkv_lrfu_decay,
+                     &m.actkv_lrfu_decay_explicit);
+    if (const auto v = read_toml_optional_string(entry, "kvmem_disk_path")) {
+      m.kvmem_disk_path = *v;
+      m.kvmem_disk_path_explicit = true;
+    }
+    read_toml_double(entry, "kvmem_disk_gb", m.kvmem_disk_gb,
+                     &m.kvmem_disk_gb_explicit);
+    read_toml_u32(entry, "kvmem_recall_top_pages", m.kvmem_recall_top_pages,
+                  section, &m.kvmem_recall_top_pages_explicit);
+    if (const auto v = read_toml_optional_string(entry, "rope_scaling_mode")) {
+      m.rope_scaling_mode = parse_serve_rope_scaling_mode(
+          *v, std::string(section) + ".rope_scaling_mode");
+      m.rope_scaling_mode_explicit = true;
+    }
+    read_toml_double(entry, "rope_yarn_factor", m.rope_yarn_factor,
+                     &m.rope_yarn_factor_explicit);
+    read_toml_u32(entry, "rope_yarn_original_max_position_embeddings",
+                  m.rope_yarn_original_max_position_embeddings, section,
+                  &m.rope_yarn_original_max_position_embeddings_explicit);
+    read_toml_double(entry, "rope_yarn_beta_fast", m.rope_yarn_beta_fast,
+                     &m.rope_yarn_beta_fast_explicit);
+    read_toml_double(entry, "rope_yarn_beta_slow", m.rope_yarn_beta_slow,
+                     &m.rope_yarn_beta_slow_explicit);
+    read_toml_double(entry, "rope_yarn_mscale", m.rope_yarn_mscale,
+                     &m.rope_yarn_mscale_explicit);
+    if (m.model_dir.empty()) {
+      throw std::invalid_argument(std::string(section) +
+                                  " entry is missing required 'model_dir'");
+    }
+    return m;
+  };
+
+  if (const auto *models_node = tbl.get("models")) {
+    if (const auto *models_arr = models_node->as_array()) {
+      for (const auto &item : *models_arr) {
+        const auto *entry = item.as_table();
+        if (entry == nullptr) {
+          throw std::invalid_argument("TOML [[models]] elements must be tables");
+        }
+        config.models.push_back(
+            parse_model_entry(*entry, "TOML [[models]]", {}));
+      }
+    } else if (const auto *models_tbl = models_node->as_table()) {
+      for (const auto &[k, node] : *models_tbl) {
+        const auto *entry = node.as_table();
+        if (entry == nullptr) {
+          throw std::invalid_argument("TOML [models.\"" + std::string(k.str()) +
+                                      "\"] must be a table");
+        }
+        const std::string key_id(k.str());
+        const bool has_dir =
+            entry->get("model_dir") != nullptr || entry->get("dir") != nullptr;
+        if (has_dir) {
+          config.models.push_back(
+              parse_model_entry(*entry, "TOML models." + key_id, key_id));
+        } else {
+          config.model_overrides[key_id] =
+              parse_sidecar_model_override(*entry, "TOML models." + key_id);
+        }
+      }
+    } else {
+      throw std::invalid_argument(
+          "TOML 'models' must be an array of tables or a table");
     }
   }
 
@@ -1753,7 +2332,40 @@ ServeConfig parse_serve_config(int argc, char **argv) {
     bool prefill_cache_blend = false;
     bool prefill_ane_mode = false;
     bool prefill_ane_offload = false;
+    bool kv_accel_mode = false;
+    bool actkv_budget_tokens = false;
+    bool actkv_reserve_tokens = false;
+    bool actkv_sink_pages = false;
+    bool actkv_adaptive_budget = false;
+    bool actkv_lrfu_decay = false;
+    bool kvmem_disk_path = false;
+    bool kvmem_disk_gb = false;
+    bool kvmem_recall_top_pages = false;
+    bool rope_scaling_mode = false;
+    bool rope_yarn_factor = false;
+    bool rope_yarn_original_max_position_embeddings = false;
+    bool rope_yarn_beta_fast = false;
+    bool rope_yarn_beta_slow = false;
+    bool rope_yarn_mscale = false;
   } cli_overrides;
+
+  struct EnvKvAccelOverrides {
+    bool kv_accel_mode = false;
+    bool actkv_budget_tokens = false;
+    bool actkv_reserve_tokens = false;
+    bool actkv_sink_pages = false;
+    bool actkv_adaptive_budget = false;
+    bool actkv_lrfu_decay = false;
+    bool kvmem_disk_path = false;
+    bool kvmem_disk_gb = false;
+    bool kvmem_recall_top_pages = false;
+    bool rope_scaling_mode = false;
+    bool rope_yarn_factor = false;
+    bool rope_yarn_original_max_position_embeddings = false;
+    bool rope_yarn_beta_fast = false;
+    bool rope_yarn_beta_slow = false;
+    bool rope_yarn_mscale = false;
+  } env_kv_accel;
 
   // Apply NINFER_PREFILL_* environment overrides on top of TOML (and before
   // CLI flags, so CLI > env > TOML > defaults).
@@ -1805,6 +2417,88 @@ ServeConfig parse_serve_config(int argc, char **argv) {
     config.cli_prefill_ane_offload_override = true;
   }
 
+  // Apply global NINFER_KV_ACCEL_* / NINFER_ACTKV_* / NINFER_KVMEM_* env
+  // defaults on top of global TOML ([engine]/[sidecar]), while preserving
+  // explicit per-model TOML settings ([models.<id>] / [[models]] /
+  // [sidecar.models.<id>]). Explicit CLI flags still override everything below.
+  if (const char *env = std::getenv("NINFER_KV_ACCEL_MODE"); env && *env) {
+    config.kv_accel_mode =
+        parse_serve_kv_accel_mode(env, "NINFER_KV_ACCEL_MODE");
+    env_kv_accel.kv_accel_mode = true;
+  }
+  if (const char *env = std::getenv("NINFER_ACTKV_BUDGET_TOKENS");
+      env && *env) {
+    config.actkv_budget_tokens =
+        parse_u32_arg(env, "NINFER_ACTKV_BUDGET_TOKENS");
+    env_kv_accel.actkv_budget_tokens = true;
+  }
+  if (const char *env = std::getenv("NINFER_ACTKV_RESERVE_TOKENS");
+      env && *env) {
+    config.actkv_reserve_tokens =
+        parse_u32_arg(env, "NINFER_ACTKV_RESERVE_TOKENS");
+    env_kv_accel.actkv_reserve_tokens = true;
+  }
+  if (const char *env = std::getenv("NINFER_ACTKV_SINK_PAGES"); env && *env) {
+    config.actkv_sink_pages = parse_u32_arg(env, "NINFER_ACTKV_SINK_PAGES");
+    env_kv_accel.actkv_sink_pages = true;
+  }
+  if (const char *env = std::getenv("NINFER_ACTKV_ADAPTIVE_BUDGET");
+      env && *env) {
+    config.actkv_adaptive_budget =
+        parse_on_off(env, "NINFER_ACTKV_ADAPTIVE_BUDGET");
+    env_kv_accel.actkv_adaptive_budget = true;
+  }
+  if (const char *env = std::getenv("NINFER_ACTKV_LRFU_DECAY"); env && *env) {
+    config.actkv_lrfu_decay = parse_double_arg(env, "NINFER_ACTKV_LRFU_DECAY");
+    env_kv_accel.actkv_lrfu_decay = true;
+  }
+  if (const char *env = std::getenv("NINFER_KVMEM_DISK_PATH"); env && *env) {
+    config.kvmem_disk_path = env;
+    env_kv_accel.kvmem_disk_path = true;
+  }
+  if (const char *env = std::getenv("NINFER_KVMEM_DISK_GB"); env && *env) {
+    config.kvmem_disk_gb = parse_double_arg(env, "NINFER_KVMEM_DISK_GB");
+    env_kv_accel.kvmem_disk_gb = true;
+  }
+  if (const char *env = std::getenv("NINFER_KVMEM_RECALL_TOP_PAGES");
+      env && *env) {
+    config.kvmem_recall_top_pages =
+        parse_u32_arg(env, "NINFER_KVMEM_RECALL_TOP_PAGES");
+    env_kv_accel.kvmem_recall_top_pages = true;
+  }
+  if (const char *env = std::getenv("NINFER_ROPE_SCALING_MODE"); env && *env) {
+    config.rope_scaling_mode =
+        parse_serve_rope_scaling_mode(env, "NINFER_ROPE_SCALING_MODE");
+    env_kv_accel.rope_scaling_mode = true;
+  }
+  if (const char *env = std::getenv("NINFER_ROPE_YARN_FACTOR"); env && *env) {
+    config.rope_yarn_factor = parse_double_arg(env, "NINFER_ROPE_YARN_FACTOR");
+    env_kv_accel.rope_yarn_factor = true;
+  }
+  if (const char *env =
+          std::getenv("NINFER_ROPE_YARN_ORIGINAL_MAX_POSITION_EMBEDDINGS");
+      env && *env) {
+    config.rope_yarn_original_max_position_embeddings = parse_u32_arg(
+        env, "NINFER_ROPE_YARN_ORIGINAL_MAX_POSITION_EMBEDDINGS");
+    env_kv_accel.rope_yarn_original_max_position_embeddings = true;
+  }
+  if (const char *env = std::getenv("NINFER_ROPE_YARN_BETA_FAST");
+      env && *env) {
+    config.rope_yarn_beta_fast =
+        parse_double_arg(env, "NINFER_ROPE_YARN_BETA_FAST");
+    env_kv_accel.rope_yarn_beta_fast = true;
+  }
+  if (const char *env = std::getenv("NINFER_ROPE_YARN_BETA_SLOW");
+      env && *env) {
+    config.rope_yarn_beta_slow =
+        parse_double_arg(env, "NINFER_ROPE_YARN_BETA_SLOW");
+    env_kv_accel.rope_yarn_beta_slow = true;
+  }
+  if (const char *env = std::getenv("NINFER_ROPE_YARN_MSCALE"); env && *env) {
+    config.rope_yarn_mscale = parse_double_arg(env, "NINFER_ROPE_YARN_MSCALE");
+    env_kv_accel.rope_yarn_mscale = true;
+  }
+
   std::optional<PrefillAneMode> cli_ane_mode_val;
   std::optional<bool> cli_ane_offload_val;
 
@@ -1839,6 +2533,8 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       library_file = std::string(next_val());
     } else if (flag == "--explicit-providers-only") {
       config.explicit_providers_only = true;
+    } else if (flag == "--allow-empty") {
+      config.allow_empty = true;
     } else if (flag == "--describe-models") {
       config.describe_models = true;
     } else if (flag == "--model-dir") {
@@ -1888,6 +2584,42 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       config.port = parse_int_arg(next_val(), flag);
     } else if (flag == "--api-key") {
       config.api_key = std::string(next_val());
+    } else if (flag == "--sse-keepalive-mode") {
+      config.sse_keepalive_mode = std::string(next_val());
+    } else if (flag == "--max-audio-upload-mb") {
+      config.max_audio_upload_mb = static_cast<std::uint64_t>(parse_u32_arg(next_val(), flag));
+    } else if (flag == "--server-aliases") {
+      config.server_aliases.clear();
+      const std::string raw_aliases(next_val());
+      std::size_t pos = 0;
+      while (pos <= raw_aliases.size()) {
+        const auto comma = raw_aliases.find(',', pos);
+        std::string item = raw_aliases.substr(
+            pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        while (!item.empty() && std::isspace(static_cast<unsigned char>(item.front()))) item.erase(item.begin());
+        while (!item.empty() && std::isspace(static_cast<unsigned char>(item.back()))) item.pop_back();
+        if (!item.empty()) config.server_aliases.push_back(std::move(item));
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+      }
+    } else if (flag == "--aux-service-url") {
+      config.aux_service_url = std::string(next_val());
+    } else if (flag == "--aux-service-token") {
+      config.aux_service_token = std::string(next_val());
+    } else if (flag == "--chunked-prefill") {
+      config.chunked_prefill = parse_on_off(next_val(), flag);
+    } else if (flag == "--prefill-chunk-size") {
+      config.prefill_chunk_size = parse_int_arg(next_val(), flag);
+    } else if (flag == "--concurrent-priority") {
+      config.concurrent_priority = std::string(next_val());
+    } else if (flag == "--long-prompt-handling") {
+      config.long_prompt_handling = std::string(next_val());
+    } else if (flag == "--idle-timeout") {
+      config.idle_timeout_seconds = static_cast<std::uint64_t>(parse_u32_arg(next_val(), flag));
+    } else if (flag == "--initial-cache-blocks") {
+      config.initial_cache_blocks = parse_u32_arg(next_val(), flag);
+    } else if (flag == "--embedding-batch-size") {
+      config.embedding_batch_size = std::max<std::uint32_t>(1u, parse_u32_arg(next_val(), flag));
     } else if (flag == "--memory-budget-gb") {
       config.memory_budget_gb = parse_double_arg(next_val(), flag);
     } else if (flag == "--cors") {
@@ -2009,6 +2741,85 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       }
     } else if (flag == "--no-prefill-ane-offload") {
       cli_ane_offload_val = false;
+    } else if (flag == "--kv-accel-mode") {
+      config.kv_accel_mode = parse_serve_kv_accel_mode(next_val(), flag);
+      cli_overrides.kv_accel_mode = true;
+      config.cli_kv_accel_mode_override = true;
+    } else if (flag == "--actkv-budget-tokens") {
+      config.actkv_budget_tokens = parse_u32_arg(next_val(), flag);
+      cli_overrides.actkv_budget_tokens = true;
+      config.cli_actkv_budget_tokens_override = true;
+    } else if (flag == "--actkv-reserve-tokens") {
+      config.actkv_reserve_tokens = parse_u32_arg(next_val(), flag);
+      cli_overrides.actkv_reserve_tokens = true;
+      config.cli_actkv_reserve_tokens_override = true;
+    } else if (flag == "--actkv-sink-pages") {
+      config.actkv_sink_pages = parse_u32_arg(next_val(), flag);
+      cli_overrides.actkv_sink_pages = true;
+      config.cli_actkv_sink_pages_override = true;
+    } else if (flag == "--actkv-adaptive-budget") {
+      if (inline_value.has_value()) {
+        config.actkv_adaptive_budget = parse_on_off(*inline_value, flag);
+      } else if (i + 1 < argc) {
+        const std::string_view peek(argv[i + 1]);
+        if (peek == "on" || peek == "off" || peek == "true" ||
+            peek == "false" || peek == "1" || peek == "0") {
+          config.actkv_adaptive_budget = parse_on_off(peek, flag);
+          ++i;
+        } else {
+          config.actkv_adaptive_budget = true;
+        }
+      } else {
+        config.actkv_adaptive_budget = true;
+      }
+      cli_overrides.actkv_adaptive_budget = true;
+      config.cli_actkv_adaptive_budget_override = true;
+    } else if (flag == "--no-actkv-adaptive-budget") {
+      config.actkv_adaptive_budget = false;
+      cli_overrides.actkv_adaptive_budget = true;
+      config.cli_actkv_adaptive_budget_override = true;
+    } else if (flag == "--actkv-lrfu-decay") {
+      config.actkv_lrfu_decay = parse_double_arg(next_val(), flag);
+      cli_overrides.actkv_lrfu_decay = true;
+      config.cli_actkv_lrfu_decay_override = true;
+    } else if (flag == "--kvmem-disk-path") {
+      config.kvmem_disk_path = std::string(next_val());
+      cli_overrides.kvmem_disk_path = true;
+      config.cli_kvmem_disk_path_override = true;
+    } else if (flag == "--kvmem-disk-gb") {
+      config.kvmem_disk_gb = parse_double_arg(next_val(), flag);
+      cli_overrides.kvmem_disk_gb = true;
+      config.cli_kvmem_disk_gb_override = true;
+    } else if (flag == "--kvmem-recall-top-pages") {
+      config.kvmem_recall_top_pages = parse_u32_arg(next_val(), flag);
+      cli_overrides.kvmem_recall_top_pages = true;
+      config.cli_kvmem_recall_top_pages_override = true;
+    } else if (flag == "--rope-scaling-mode") {
+      config.rope_scaling_mode =
+          parse_serve_rope_scaling_mode(next_val(), flag);
+      cli_overrides.rope_scaling_mode = true;
+      config.cli_rope_scaling_mode_override = true;
+    } else if (flag == "--rope-yarn-factor") {
+      config.rope_yarn_factor = parse_double_arg(next_val(), flag);
+      cli_overrides.rope_yarn_factor = true;
+      config.cli_rope_yarn_factor_override = true;
+    } else if (flag == "--rope-yarn-original-max-position-embeddings") {
+      config.rope_yarn_original_max_position_embeddings =
+          parse_u32_arg(next_val(), flag);
+      cli_overrides.rope_yarn_original_max_position_embeddings = true;
+      config.cli_rope_yarn_original_max_position_embeddings_override = true;
+    } else if (flag == "--rope-yarn-beta-fast") {
+      config.rope_yarn_beta_fast = parse_double_arg(next_val(), flag);
+      cli_overrides.rope_yarn_beta_fast = true;
+      config.cli_rope_yarn_beta_fast_override = true;
+    } else if (flag == "--rope-yarn-beta-slow") {
+      config.rope_yarn_beta_slow = parse_double_arg(next_val(), flag);
+      cli_overrides.rope_yarn_beta_slow = true;
+      config.cli_rope_yarn_beta_slow_override = true;
+    } else if (flag == "--rope-yarn-mscale") {
+      config.rope_yarn_mscale = parse_double_arg(next_val(), flag);
+      cli_overrides.rope_yarn_mscale = true;
+      config.cli_rope_yarn_mscale_override = true;
     } else if (flag == "--version") {
       config.show_version = true;
     } else if (flag == "--help" || flag == "-h") {
@@ -2019,6 +2830,21 @@ ServeConfig parse_serve_config(int argc, char **argv) {
   }
 
   // Resolve CLI ANE overrides deterministically: --prefill-ane-mode > --[no-]prefill-ane-offload
+  if (config.api_key.empty()) {
+    if (const char *env_key = std::getenv("MIV_API_KEY"); env_key != nullptr && *env_key != '\0') {
+      config.api_key = env_key;
+    }
+  }
+  if (config.aux_service_url.empty()) {
+    if (const char *env_url = std::getenv("MIV_AUX_SERVICE_URL"); env_url != nullptr && *env_url != '\0') {
+      config.aux_service_url = env_url;
+    }
+  }
+  if (config.aux_service_token.empty()) {
+    if (const char *env_tok = std::getenv("MIV_AUX_SERVICE_TOKEN"); env_tok != nullptr && *env_tok != '\0') {
+      config.aux_service_token = env_tok;
+    }
+  }
   if (cli_ane_mode_val.has_value()) {
     config.prefill_ane_mode = *cli_ane_mode_val;
     config.prefill_ane_mode_explicit = true;
@@ -2125,6 +2951,74 @@ ServeConfig parse_serve_config(int argc, char **argv) {
         m.prefill_ane_mode_explicit = config.prefill_ane_mode_explicit;
         m.prefill_ane_offload = config.prefill_ane_offload;
         m.prefill_ane_offload_explicit = true;
+      }
+      if (cli_overrides.kv_accel_mode ||
+          (env_kv_accel.kv_accel_mode && !m.kv_accel_mode_explicit)) {
+        m.kv_accel_mode = config.kv_accel_mode;
+      }
+      if (cli_overrides.actkv_budget_tokens ||
+          (env_kv_accel.actkv_budget_tokens &&
+           !m.actkv_budget_tokens_explicit)) {
+        m.actkv_budget_tokens = config.actkv_budget_tokens;
+      }
+      if (cli_overrides.actkv_reserve_tokens ||
+          (env_kv_accel.actkv_reserve_tokens &&
+           !m.actkv_reserve_tokens_explicit)) {
+        m.actkv_reserve_tokens = config.actkv_reserve_tokens;
+      }
+      if (cli_overrides.actkv_sink_pages ||
+          (env_kv_accel.actkv_sink_pages && !m.actkv_sink_pages_explicit)) {
+        m.actkv_sink_pages = config.actkv_sink_pages;
+      }
+      if (cli_overrides.actkv_adaptive_budget ||
+          (env_kv_accel.actkv_adaptive_budget &&
+           !m.actkv_adaptive_budget_explicit)) {
+        m.actkv_adaptive_budget = config.actkv_adaptive_budget;
+      }
+      if (cli_overrides.actkv_lrfu_decay ||
+          (env_kv_accel.actkv_lrfu_decay && !m.actkv_lrfu_decay_explicit)) {
+        m.actkv_lrfu_decay = config.actkv_lrfu_decay;
+      }
+      if (cli_overrides.kvmem_disk_path ||
+          (env_kv_accel.kvmem_disk_path && !m.kvmem_disk_path_explicit)) {
+        m.kvmem_disk_path = config.kvmem_disk_path;
+      }
+      if (cli_overrides.kvmem_disk_gb ||
+          (env_kv_accel.kvmem_disk_gb && !m.kvmem_disk_gb_explicit)) {
+        m.kvmem_disk_gb = config.kvmem_disk_gb;
+      }
+      if (cli_overrides.kvmem_recall_top_pages ||
+          (env_kv_accel.kvmem_recall_top_pages &&
+           !m.kvmem_recall_top_pages_explicit)) {
+        m.kvmem_recall_top_pages = config.kvmem_recall_top_pages;
+      }
+      if (cli_overrides.rope_scaling_mode ||
+          (env_kv_accel.rope_scaling_mode && !m.rope_scaling_mode_explicit)) {
+        m.rope_scaling_mode = config.rope_scaling_mode;
+      }
+      if (cli_overrides.rope_yarn_factor ||
+          (env_kv_accel.rope_yarn_factor && !m.rope_yarn_factor_explicit)) {
+        m.rope_yarn_factor = config.rope_yarn_factor;
+      }
+      if (cli_overrides.rope_yarn_original_max_position_embeddings ||
+          (env_kv_accel.rope_yarn_original_max_position_embeddings &&
+           !m.rope_yarn_original_max_position_embeddings_explicit)) {
+        m.rope_yarn_original_max_position_embeddings =
+            config.rope_yarn_original_max_position_embeddings;
+      }
+      if (cli_overrides.rope_yarn_beta_fast ||
+          (env_kv_accel.rope_yarn_beta_fast &&
+           !m.rope_yarn_beta_fast_explicit)) {
+        m.rope_yarn_beta_fast = config.rope_yarn_beta_fast;
+      }
+      if (cli_overrides.rope_yarn_beta_slow ||
+          (env_kv_accel.rope_yarn_beta_slow &&
+           !m.rope_yarn_beta_slow_explicit)) {
+        m.rope_yarn_beta_slow = config.rope_yarn_beta_slow;
+      }
+      if (cli_overrides.rope_yarn_mscale ||
+          (env_kv_accel.rope_yarn_mscale && !m.rope_yarn_mscale_explicit)) {
+        m.rope_yarn_mscale = config.rope_yarn_mscale;
       }
     }
   } else if (cli_model_dirs.size() == 1) {
@@ -2277,6 +3171,22 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   opts.lora_mode = resolved.lora_mode.empty()
                        ? std::string("merge")
                        : parse_lora_mode(resolved.lora_mode, "--lora-mode");
+  opts.kv_accel_mode = resolved.kv_accel_mode;
+  opts.actkv_budget_tokens = resolved.actkv_budget_tokens;
+  opts.actkv_reserve_tokens = resolved.actkv_reserve_tokens;
+  opts.actkv_sink_pages = resolved.actkv_sink_pages;
+  opts.actkv_adaptive_budget = resolved.actkv_adaptive_budget;
+  opts.actkv_lrfu_decay = static_cast<float>(resolved.actkv_lrfu_decay);
+  opts.kvmem_disk_path = resolved.kvmem_disk_path;
+  opts.kvmem_disk_gb = resolved.kvmem_disk_gb;
+  opts.kvmem_recall_top_pages = resolved.kvmem_recall_top_pages;
+  opts.rope_scaling_mode = resolved.rope_scaling_mode;
+  opts.rope_yarn_factor = resolved.rope_yarn_factor;
+  opts.rope_yarn_original_max_position_embeddings =
+      resolved.rope_yarn_original_max_position_embeddings;
+  opts.rope_yarn_beta_fast = resolved.rope_yarn_beta_fast;
+  opts.rope_yarn_beta_slow = resolved.rope_yarn_beta_slow;
+  opts.rope_yarn_mscale = resolved.rope_yarn_mscale;
 
   const std::string kernel_dir =
       resolve_kernel_dir(resolved.kernel_dir, opts.model_dir);
@@ -2313,6 +3223,21 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
     opts.path_overrides["batch_mode"] = *resolved.batch_mode;
   } else if (resolved.max_concurrency >= 2) {
     opts.path_overrides["batch_mode"] = "on";
+  }
+  if (resolved.chunked_prefill.has_value()) {
+    opts.path_overrides["chunked_prefill"] = *resolved.chunked_prefill ? "on" : "off";
+  }
+  if (resolved.prefill_chunk_size.has_value() && *resolved.prefill_chunk_size >= 64) {
+    opts.path_overrides["prefill_chunk_size"] = std::to_string(*resolved.prefill_chunk_size);
+  }
+  if (!resolved.concurrent_priority.empty()) {
+    opts.path_overrides["concurrent_priority"] = resolved.concurrent_priority;
+  }
+  if (!resolved.long_prompt_handling.empty()) {
+    opts.path_overrides["long_prompt_handling"] = resolved.long_prompt_handling;
+  }
+  if (resolved.initial_cache_blocks > 0) {
+    opts.path_overrides["initial_cache_blocks"] = std::to_string(resolved.initial_cache_blocks);
   }
   return opts;
 }
@@ -2391,8 +3316,29 @@ std::string format_help_string() {
       << "  --host ADDR                      Bind address (default: "
          "127.0.0.1)\n"
       << "  --port PORT                      Listen port (default: 8080)\n"
-      << "  --api-key KEY                    Optional Bearer API key for "
-         "/v1/* endpoints\n"
+      << "  --api-key KEY                    Optional Bearer / x-api-key for "
+         "/v1/* endpoints (also reads $MIV_API_KEY)\n"
+      << "  --allow-empty                    Start in standby mode even with "
+         "zero models configured\n"
+      << "  --sse-keepalive-mode MODE        SSE keep-alive mode: chunk | comment | off "
+         "(default: chunk)\n"
+      << "  --max-audio-upload-mb N          Maximum audio upload size in MB "
+         "(default: 100)\n"
+      << "  --server-aliases A,B,...         Extra routable server hostnames/IPs "
+         "(empty = auto-detect)\n"
+      << "  --aux-service-url URL            Optional loopback aux service URL "
+         "(Audio/Embeddings/MarkItDown/Web/MCP)\n"
+      << "  --chunked-prefill on|off         Enable/disable chunked prefill "
+         "interleaving\n"
+      << "  --concurrent-priority MODE       prefill | balanced | decode "
+         "(default: balanced)\n"
+      << "  --long-prompt-handling MODE      context | speed (default: context)\n"
+      << "  --idle-timeout SECONDS           Auto-unload idle models after N "
+         "seconds (0 = off)\n"
+      << "  --initial-cache-blocks N         Pre-allocate N initial KV cache "
+         "blocks (64 tok/block)\n"
+      << "  --embedding-batch-size N         Max batch size for /v1/embeddings "
+         "(default: 32)\n"
       << "  --memory-budget-gb FLOAT         Total UMA memory budget cap in "
          "GiB (default: 81% physical RAM)\n"
       << "  --cors [on|off]                  Enable/disable CORS headers "
@@ -2428,7 +3374,39 @@ std::string format_help_string() {
          "off|auto|compact_int8|ultra_fp16_swiglu (env: "
          "NINFER_PREFILL_ANE_MODE)\n"
       << "  --[no-]prefill-ane-offload       Legacy Dual-ANE boolean alias "
-         "(env: NINFER_PREFILL_ANE_OFFLOAD)\n\n"
+         "(env: NINFER_PREFILL_ANE_OFFLOAD)\n"
+      << "  --kv-accel-mode MODE             KV acceleration mode: "
+         "off|actkv_lite|kvmem|kvmem_actkv (env: NINFER_KV_ACCEL_MODE)\n"
+      << "  --actkv-budget-tokens N          ActKV-Lite active KV token budget "
+         "(0 = auto; env: NINFER_ACTKV_BUDGET_TOKENS)\n"
+      << "  --actkv-reserve-tokens N         ActKV-Lite protected tail window "
+         "(default: 2048; env: NINFER_ACTKV_RESERVE_TOKENS)\n"
+      << "  --actkv-sink-pages N             ActKV-Lite protected sink pages "
+         "(default: 2; env: NINFER_ACTKV_SINK_PAGES)\n"
+      << "  --[no-]actkv-adaptive-budget     Confidence-driven adaptive budget "
+         "(default: on; env: NINFER_ACTKV_ADAPTIVE_BUDGET)\n"
+      << "  --actkv-lrfu-decay FLOAT         Action-Oriented LRFU decay in "
+         "(0, 1] (default: 0.95; env: NINFER_ACTKV_LRFU_DECAY)\n"
+      << "  --kvmem-disk-path PATH           KVMem NVMe SSD archive directory "
+         "(env: NINFER_KVMEM_DISK_PATH)\n"
+      << "  --kvmem-disk-gb FLOAT            KVMem NVMe quota in GiB "
+         "(default: 32; env: NINFER_KVMEM_DISK_GB)\n"
+      << "  --kvmem-recall-top-pages N       Max cold pages recalled per turn "
+         "(default: 16; env: NINFER_KVMEM_RECALL_TOP_PAGES)\n"
+      << "  --rope-scaling-mode MODE         RoPE context extension: "
+         "off|dynamic_yarn|static_yarn (env: NINFER_ROPE_SCALING_MODE)\n"
+      << "  --rope-yarn-factor FLOAT         YaRN scaling factor (0 = auto; "
+         "static_yarn > 1.0; env: NINFER_ROPE_YARN_FACTOR)\n"
+      << "  --rope-yarn-original-max-position-embeddings N\n"
+      << "                                   Original model max context (0 = "
+         "auto from config.json; env: "
+         "NINFER_ROPE_YARN_ORIGINAL_MAX_POSITION_EMBEDDINGS)\n"
+      << "  --rope-yarn-beta-fast FLOAT      YaRN high-freq beta bound "
+         "(default: 32.0; env: NINFER_ROPE_YARN_BETA_FAST)\n"
+      << "  --rope-yarn-beta-slow FLOAT      YaRN low-freq beta bound "
+         "(default: 1.0; env: NINFER_ROPE_YARN_BETA_SLOW)\n"
+      << "  --rope-yarn-mscale FLOAT         YaRN attention temperature mscale "
+         "(0 = auto; env: NINFER_ROPE_YARN_MSCALE)\n\n"
       << "Info:\n"
       << "  --version                        Print version identity and exit\n"
       << "  --help, -h                       Show this help message and exit\n";

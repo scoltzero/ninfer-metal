@@ -1,8 +1,16 @@
 #include <metal_simdgroup>
 #include <metal_stdlib>
+#include "rope_yarn_common.h"
 
 using namespace metal;
 
+// Post-RoPE Key Storage Invariant:
+//   `omlx_m5_attention_qk_norm_rope` rotates both Q and K at `start_position + token`
+//   (monotonic `logical_rope_pos`) BEFORE `omlx_m5_paged_kv_append` stores the
+//   Post-RoPE Key into `cache_key` at active page-table index `cache_start + token`.
+//   `omlx_m5_paged_causal_attention` reads Post-RoPE Keys directly over active
+//   length `cache_start + token + 1` and NEVER recomputes historical RoPE, so
+//   evicted/compacted/recalled KV pages preserve exact relative RoPE geometry.
 struct AttentionPostprocessParams {
   uint query_heads;
   uint key_value_heads;
@@ -13,7 +21,7 @@ struct AttentionPostprocessParams {
   uint query_head_stride;
   uint key_token_stride;
   uint key_head_stride;
-  uint start_position;
+  uint start_position; // logical_rope_pos start (monotonic sequence position)
   float epsilon;
   float theta;
   float weight_offset;
@@ -24,7 +32,7 @@ struct PagedAttentionParams {
   uint key_value_heads;
   uint head_dim;
   uint tokens;
-  uint cache_start;
+  uint cache_start; // active_kv_start (compacted active KV tokens before batch)
   uint cache_capacity;
   uint page_tokens;
   uint page_count;
@@ -358,5 +366,127 @@ kernel void omlx_m5_attention_qk_rope_only(
     const float cosine = cos(angle), sine = sin(angle);
     row[pair] = bfloat(fma(-second, sine, first * cosine));
     row[pair + half_rotary] = bfloat(fma(first, sine, second * cosine));
+  }
+}
+
+// ============================================================================
+// Dynamic / Static YaRN + Exact 1M 2*pi RoPE Entrypoints (0 B SRAM, 0 B spill)
+// Applies uniform `attn_scale_multiplier = mscale^2` to ALL `head_dim` dims of
+// Q while keeping K unscaled and cos/sin unit-norm. When `flags` has neither
+// Active nor Exact2Pi set, executes the exact legacy formula (0-ULP `off`!).
+// ============================================================================
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_attention_qk_norm_rope_yarn(
+    device bfloat *query [[buffer(0)]], device bfloat *key [[buffer(1)]],
+    device const bfloat *query_norm [[buffer(2)]],
+    device const bfloat *key_norm [[buffer(3)]],
+    device const uchar *rope_yarn_table [[buffer(4)]],
+    constant AttentionPostprocessParams &params [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  const uint heads_per_token = params.query_heads + params.key_value_heads;
+  const uint logical_head = tg_position.y;
+  const uint token = logical_head / heads_per_token;
+  if (token >= params.tokens)
+    return;
+  const uint local_head = logical_head - token * heads_per_token;
+  const bool is_query = local_head < params.query_heads;
+  const uint head = is_query ? local_head : local_head - params.query_heads;
+  device bfloat *row =
+      is_query ? query + ulong(token) * params.query_token_stride +
+                     ulong(head) * params.query_head_stride
+               : key + ulong(token) * params.key_token_stride +
+                     ulong(head) * params.key_head_stride;
+  device const bfloat *norm = is_query ? query_norm : key_norm;
+
+  const bool has_qk_norm = (params.epsilon >= 0.0f);
+  const float q_scale =
+      is_query ? rope_yarn_query_scale(rope_yarn_table) : 1.0f;
+  float inverse_rms = 1.0f;
+  if (has_qk_norm) {
+    float square_sum = 0.0f;
+    for (uint column = lane; column < params.head_dim; column += 32u) {
+      const float value = float(row[column]);
+      square_sum = fma(value, value, square_sum);
+    }
+    inverse_rms =
+        rsqrt(simd_sum(square_sum) / float(params.head_dim) + params.epsilon);
+    if (q_scale != 1.0f) {
+      inverse_rms *= q_scale;
+    }
+  }
+  const uint half_rotary = params.rotary_dim / 2u;
+  const uint pos = params.start_position + token;
+  for (uint pair = lane; pair < half_rotary; pair += 32u) {
+    const uint first_index = pair;
+    const uint second_index = pair + half_rotary;
+    const float first =
+        has_qk_norm ? (float(row[first_index]) * inverse_rms *
+                       (float(norm[first_index]) + params.weight_offset))
+                    : (float(row[first_index]) * q_scale);
+    const float second =
+        has_qk_norm ? (float(row[second_index]) * inverse_rms *
+                       (float(norm[second_index]) + params.weight_offset))
+                    : (float(row[second_index]) * q_scale);
+    float cosine = 1.0f;
+    float sine = 0.0f;
+    rope_yarn_pair_sincos(rope_yarn_table, pos, pair, params.rotary_dim,
+                          params.theta, /*use_precise_legacy=*/false, cosine,
+                          sine);
+    row[first_index] = bfloat(fma(-second, sine, first * cosine));
+    row[second_index] = bfloat(fma(first, sine, second * cosine));
+  }
+  if (has_qk_norm) {
+    for (uint column = params.rotary_dim + lane; column < params.head_dim;
+         column += 32u) {
+      row[column] = bfloat(float(row[column]) * inverse_rms *
+                           (float(norm[column]) + params.weight_offset));
+    }
+  } else if (q_scale != 1.0f) {
+    for (uint column = params.rotary_dim + lane; column < params.head_dim;
+         column += 32u) {
+      row[column] = bfloat(float(row[column]) * q_scale);
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_attention_qk_rope_only_yarn(
+    device bfloat *query [[buffer(0)]], device bfloat *key [[buffer(1)]],
+    device const uchar *rope_yarn_table [[buffer(2)]],
+    constant AttentionPostprocessParams &params [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 group [[threadgroup_position_in_grid]]) {
+  const uint token = group.y / (params.query_heads + params.key_value_heads);
+  if (token >= params.tokens)
+    return;
+  const uint local = group.y % (params.query_heads + params.key_value_heads);
+  const bool is_query = local < params.query_heads;
+  const uint head = is_query ? local : local - params.query_heads;
+  device bfloat *row =
+      is_query ? query + ulong(token) * params.query_token_stride +
+                     ulong(head) * params.query_head_stride
+               : key + ulong(token) * params.key_token_stride +
+                     ulong(head) * params.key_head_stride;
+  const float q_scale =
+      is_query ? rope_yarn_query_scale(rope_yarn_table) : 1.0f;
+  const uint half_rotary = params.rotary_dim / 2u;
+  const uint pos = params.start_position + token;
+  for (uint pair = lane; pair < half_rotary; pair += 32u) {
+    const float first = float(row[pair]) * q_scale;
+    const float second = float(row[pair + half_rotary]) * q_scale;
+    float cosine = 1.0f;
+    float sine = 0.0f;
+    rope_yarn_pair_sincos(rope_yarn_table, pos, pair, params.rotary_dim,
+                          params.theta, /*use_precise_legacy=*/false, cosine,
+                          sine);
+    row[pair] = bfloat(fma(-second, sine, first * cosine));
+    row[pair + half_rotary] = bfloat(fma(first, sine, second * cosine));
+  }
+  if (q_scale != 1.0f) {
+    for (uint column = params.rotary_dim + lane; column < params.head_dim;
+         column += 32u) {
+      row[column] = bfloat(float(row[column]) * q_scale);
+    }
   }
 }

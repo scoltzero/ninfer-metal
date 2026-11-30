@@ -7,11 +7,13 @@
 #include "serve/tokenizer.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -32,6 +34,8 @@ struct ModelInstance {
   std::string lora_adapter;
   std::string lora_mode = "merge";
   std::optional<PrefillAneMode> configured_ane_mode;
+  std::optional<KvAccelMode> configured_kv_accel_mode;
+  std::optional<RopeScalingMode> configured_rope_scaling_mode;
 };
 
 // Queries total physical RAM via sysctl hw.memsize on Apple Silicon.
@@ -67,6 +71,9 @@ public:
   [[nodiscard]] std::size_t model_count() const;
   [[nodiscard]] std::string primary_model_id() const;
   [[nodiscard]] bool all_running() const;
+  [[nodiscard]] bool is_stopping() const noexcept {
+    return stopping_.load(std::memory_order_acquire);
+  }
 
   // Trims caches on currently idle backends until target_free_bytes are
   // reclaimed (or all idle backends have been trimmed). Returns total bytes
@@ -94,16 +101,28 @@ public:
   // to backends as contention begins/ends.
   void update_contention_hints();
 
+  // Unloads a resident model cleanly, releasing its EngineRouter and GPU memory.
+  bool unload_model(std::string_view model_id);
+
+  // Records recent activity for a model so idle_timeout does not evict it early.
+  void touch_model_activity(std::string_view model_id);
+
+  // Starts a background idle reaper that unloads models after `idle_timeout_seconds`
+  // of zero active requests (0 disables automatic unloading).
+  void start_idle_reaper(std::uint64_t idle_timeout_seconds);
+
   // Cleanly stops all routers and shuts down all inproc and sidecar backends.
   void stop_all();
 
 private:
   std::uint64_t compute_model_load_budget(const ModelServeConfig &model_cfg);
+  void idle_reaper_loop();
 
   std::uint64_t total_memory_budget_bytes_ = 0;
 
   mutable std::mutex models_mutex_;
   std::unordered_map<std::string, std::shared_ptr<ModelInstance>> models_by_id_;
+  std::unordered_map<std::string, std::int64_t> last_activity_epoch_s_;
   std::vector<std::shared_ptr<ModelInstance>> model_order_;
 
   std::mutex coord_mutex_;
@@ -111,6 +130,11 @@ private:
   std::atomic<bool> gpu_contended_{false};
   std::atomic<std::uint64_t> contention_transitions_{0};
   std::atomic<bool> stopping_{false};
+
+  std::mutex reaper_mutex_;
+  std::condition_variable reaper_cv_;
+  std::uint64_t idle_timeout_seconds_ = 0;
+  std::thread reaper_thread_;
 };
 
 } // namespace omlx::m5::serve

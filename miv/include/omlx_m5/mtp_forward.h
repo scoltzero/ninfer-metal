@@ -131,13 +131,16 @@ private:
 
 [[nodiscard]] QwenForwardMemoryPlan
 plan_mtp_forward_memory(const QwenModelConfig &config,
-                        std::uint32_t max_context, bool affine4_kv = false);
+                        std::uint32_t max_context, bool affine4_kv = false,
+                        std::uint32_t kv_pool_pages = 0,
+                        bool allow_decoupled_kv_pool = false);
 
 class MtpForward;
 
 // Holds immutable committed MTP KV pages in the model's shared MTP arena.
 struct MtpPrefixCheckpoint {
   std::uint32_t tokens = 0;
+  std::uint32_t active_kv_tokens = 0;
   std::uint64_t kv_page_bytes = 0;
   std::vector<std::uint32_t> kv_pages;
   std::vector<std::byte> pending_trunk;
@@ -212,7 +215,9 @@ public:
              const MtpForward *shared_kv_primary = nullptr,
              std::uint32_t shared_kv_pages = 0,
              std::optional<std::filesystem::path> target_rotation_basis_path =
-                 std::nullopt);
+                 std::nullopt,
+             RopeScalingConfig rope_scaling_config = {},
+             bool allow_decoupled_kv_pool = false);
   ~MtpForward();
   MtpForward(MtpForward &&) noexcept;
   MtpForward &operator=(MtpForward &&) noexcept;
@@ -252,6 +257,13 @@ public:
   [[nodiscard]] std::optional<MtpPrefixCheckpoint> checkpoint_prefix();
   void restore_prefix(const MtpPrefixCheckpoint &checkpoint,
                       std::uint32_t committed_hist_tokens);
+  // Binary serialization for KVMem full-session NVMe archive/restore.
+  [[nodiscard]] std::vector<std::byte>
+  serialize_prefix_checkpoint(const MtpPrefixCheckpoint &checkpoint) const;
+  [[nodiscard]] std::vector<std::byte> serialize_live_prefix() const;
+  [[nodiscard]] bool
+  restore_serialized_prefix(std::span<const std::byte> blob,
+                            std::uint32_t committed_hist_tokens);
   void set_kv_reclaimer(std::function<bool()> reclaimer);
 
   // Seals the final verified round's committed tokens `input[0..count-1]`
@@ -303,6 +315,12 @@ public:
   [[nodiscard]] std::uint32_t kv_tokens() const noexcept;
   [[nodiscard]] bool has_pending_trunk() const noexcept;
   [[nodiscard]] bool ready_for_target_position(std::uint32_t target_pos) const noexcept;
+  void configure_rope_scaling(const EffectiveRopeScaling &scaling);
+  [[nodiscard]] const EffectiveRopeScaling &
+  effective_rope_scaling() const noexcept;
+  [[nodiscard]] std::uint32_t kv_physical_pool_pages() const noexcept;
+  [[nodiscard]] std::uint32_t kv_logical_max_pages() const noexcept;
+  [[nodiscard]] bool is_kv_pool_decoupled() const noexcept;
   [[nodiscard]] std::string_view prefix() const noexcept;
   [[nodiscard]] bool is_moe_layer() const noexcept;
   [[nodiscard]] const MtpNormOffsets &norm_offsets() const noexcept;

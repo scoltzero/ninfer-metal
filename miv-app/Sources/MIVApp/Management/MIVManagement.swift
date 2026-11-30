@@ -1,23 +1,202 @@
+import Darwin
 import Foundation
 
 struct MIVManagementSettings: Codable, Equatable {
+    // Server
     var autoStart = false
+    var logLevel: String?
+    var recordUsage = true
+    var basePath = ""
+    var maxAudioUploadSize = "100MB"
+    var sseKeepaliveMode = "chunk"
+    var serverAliases = ""
+
+    // Network
     var httpProxy = ""
     var httpsProxy = ""
     var noProxy = ""
     var caBundle = ""
+
+    // Performance — Scheduler
+    var embeddingBatchSize = 32
+    var chunkedPrefill = true
+    var concurrentPriority = "balanced"
+    var prefillPriority = "context"
+
+    // Performance — Memory & Lifecycle
     var memoryBudget: Double?
+    var prefillMemoryGuard = true
+    var memoryGuardTier = "balanced"
+    var memoryGuardCustomCeilingGb: Double?
+    var idleTimeoutSeconds: Int?
+
+    // Performance — Cache
     var prefixEnabled: Bool?
+    var hotCacheOnly = true
     var prefixBudget: Double?
-    var logLevel: String?
-    var recordUsage = true
+    var hotCacheMaxSize = "4GB"
+    var ssdCacheDir = ""
+    var ssdCacheMaxSize = "auto"
+    var initialCacheBlocks = ""
+
+    // Integrations — Splash
+    var splashPath = ""
+    var splashKvFormat = "int8"
+    var splashActivations = "bf16"
+    var splashMaxMemoryGb = ""
+    var splashSsdCacheGb = ""
+    var splashMaxConcurrentRequests = ""
+    var splashAnePrefill = false
+
+    // Integrations — MarkItDown
+    var markitdownEnabled = true
+    var markitdownExposeModel = false
+    var markitdownMaxFileSizeMb = 25
+    var markitdownMaxFiles = 5
+    var markitdownPdfEngine = "markitdown"
+
+    // Integrations — Web Search
+    var webSearchProvider = "ddgs"
+    var webSearchAnySearchApiKey = ""
+    var webSearchAnySearchBaseURL = "https://api.anysearch.com"
+    var webSearchDdgsBackends = ["duckduckgo", "bing", "brave"]
+    var webSearchBraveApiKey = ""
+    var webSearchSearxngUrl = ""
+    var webSearchMaxResults = 5
+    var webSearchContentMode = "snippet"
+    var webSearchContentTruncate = true
+    var webSearchContentMaxChars = 20000
+
+    // Integrations — MCP
+    var mcpConfigPath = ""
+    var mcpExposeTools = true
+
+    // Updates
+    var autoCheckUpdates = true
+    var autoDownloadUpdates = true
+    var autoNotifyUpdates = true
+    var updateChannel = "stable"
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        autoStart = try c.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
+        logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel)
+        recordUsage = try c.decodeIfPresent(Bool.self, forKey: .recordUsage) ?? true
+        basePath = try c.decodeIfPresent(String.self, forKey: .basePath) ?? ""
+        maxAudioUploadSize = try c.decodeIfPresent(String.self, forKey: .maxAudioUploadSize) ?? "100MB"
+        sseKeepaliveMode = try c.decodeIfPresent(String.self, forKey: .sseKeepaliveMode) ?? "chunk"
+        serverAliases = try c.decodeIfPresent(String.self, forKey: .serverAliases) ?? ""
+
+        httpProxy = try c.decodeIfPresent(String.self, forKey: .httpProxy) ?? ""
+        httpsProxy = try c.decodeIfPresent(String.self, forKey: .httpsProxy) ?? ""
+        noProxy = try c.decodeIfPresent(String.self, forKey: .noProxy) ?? ""
+        caBundle = try c.decodeIfPresent(String.self, forKey: .caBundle) ?? ""
+
+        embeddingBatchSize = try c.decodeIfPresent(Int.self, forKey: .embeddingBatchSize) ?? 32
+        chunkedPrefill = try c.decodeIfPresent(Bool.self, forKey: .chunkedPrefill) ?? true
+        concurrentPriority = try c.decodeIfPresent(String.self, forKey: .concurrentPriority) ?? "balanced"
+        prefillPriority = try c.decodeIfPresent(String.self, forKey: .prefillPriority) ?? "context"
+
+        memoryBudget = try c.decodeIfPresent(Double.self, forKey: .memoryBudget)
+        prefillMemoryGuard = try c.decodeIfPresent(Bool.self, forKey: .prefillMemoryGuard) ?? true
+        memoryGuardTier = try c.decodeIfPresent(String.self, forKey: .memoryGuardTier) ?? "balanced"
+        memoryGuardCustomCeilingGb = try c.decodeIfPresent(Double.self, forKey: .memoryGuardCustomCeilingGb)
+        idleTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .idleTimeoutSeconds)
+
+        prefixEnabled = try c.decodeIfPresent(Bool.self, forKey: .prefixEnabled)
+        hotCacheOnly = try c.decodeIfPresent(Bool.self, forKey: .hotCacheOnly) ?? true
+        prefixBudget = try c.decodeIfPresent(Double.self, forKey: .prefixBudget)
+        hotCacheMaxSize = try c.decodeIfPresent(String.self, forKey: .hotCacheMaxSize) ?? "4GB"
+        ssdCacheDir = try c.decodeIfPresent(String.self, forKey: .ssdCacheDir) ?? ""
+        ssdCacheMaxSize = try c.decodeIfPresent(String.self, forKey: .ssdCacheMaxSize) ?? "auto"
+        initialCacheBlocks = try c.decodeIfPresent(String.self, forKey: .initialCacheBlocks) ?? ""
+
+        splashPath = try c.decodeIfPresent(String.self, forKey: .splashPath) ?? ""
+        splashKvFormat = try c.decodeIfPresent(String.self, forKey: .splashKvFormat) ?? "int8"
+        splashActivations = try c.decodeIfPresent(String.self, forKey: .splashActivations) ?? "bf16"
+        splashMaxMemoryGb = try c.decodeIfPresent(String.self, forKey: .splashMaxMemoryGb) ?? ""
+        splashSsdCacheGb = try c.decodeIfPresent(String.self, forKey: .splashSsdCacheGb) ?? ""
+        splashMaxConcurrentRequests = try c.decodeIfPresent(String.self, forKey: .splashMaxConcurrentRequests) ?? ""
+        splashAnePrefill = try c.decodeIfPresent(Bool.self, forKey: .splashAnePrefill) ?? false
+
+        markitdownEnabled = try c.decodeIfPresent(Bool.self, forKey: .markitdownEnabled) ?? true
+        markitdownExposeModel = try c.decodeIfPresent(Bool.self, forKey: .markitdownExposeModel) ?? false
+        markitdownMaxFileSizeMb = try c.decodeIfPresent(Int.self, forKey: .markitdownMaxFileSizeMb) ?? 25
+        markitdownMaxFiles = try c.decodeIfPresent(Int.self, forKey: .markitdownMaxFiles) ?? 5
+        markitdownPdfEngine = try c.decodeIfPresent(String.self, forKey: .markitdownPdfEngine) ?? "markitdown"
+
+        webSearchProvider = try c.decodeIfPresent(String.self, forKey: .webSearchProvider) ?? "ddgs"
+        webSearchAnySearchApiKey = try c.decodeIfPresent(String.self, forKey: .webSearchAnySearchApiKey) ?? ""
+        webSearchAnySearchBaseURL = try c.decodeIfPresent(String.self, forKey: .webSearchAnySearchBaseURL) ?? "https://api.anysearch.com"
+        webSearchDdgsBackends = try c.decodeIfPresent([String].self, forKey: .webSearchDdgsBackends) ?? ["duckduckgo", "bing", "brave"]
+        webSearchBraveApiKey = try c.decodeIfPresent(String.self, forKey: .webSearchBraveApiKey) ?? ""
+        webSearchSearxngUrl = try c.decodeIfPresent(String.self, forKey: .webSearchSearxngUrl) ?? ""
+        webSearchMaxResults = try c.decodeIfPresent(Int.self, forKey: .webSearchMaxResults) ?? 5
+        webSearchContentMode = try c.decodeIfPresent(String.self, forKey: .webSearchContentMode) ?? "snippet"
+        webSearchContentTruncate = try c.decodeIfPresent(Bool.self, forKey: .webSearchContentTruncate) ?? true
+        webSearchContentMaxChars = try c.decodeIfPresent(Int.self, forKey: .webSearchContentMaxChars) ?? 20000
+
+        mcpConfigPath = try c.decodeIfPresent(String.self, forKey: .mcpConfigPath) ?? ""
+        mcpExposeTools = try c.decodeIfPresent(Bool.self, forKey: .mcpExposeTools) ?? true
+
+        autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
+        autoDownloadUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoDownloadUpdates) ?? true
+        autoNotifyUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoNotifyUpdates) ?? true
+        updateChannel = try c.decodeIfPresent(String.self, forKey: .updateChannel) ?? "stable"
+    }
+
+    static func parseSizeMB(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if trimmed.isEmpty { return nil }
+        let cleaned: String
+        let factor: Double
+        if trimmed.hasSuffix("GIB") || trimmed.hasSuffix("GB") {
+            cleaned = String(trimmed.dropLast(trimmed.hasSuffix("GIB") ? 3 : 2)); factor = 1024.0
+        } else if trimmed.hasSuffix("MIB") || trimmed.hasSuffix("MB") {
+            cleaned = String(trimmed.dropLast(trimmed.hasSuffix("MIB") ? 3 : 2)); factor = 1.0
+        } else if trimmed.hasSuffix("M") {
+            cleaned = String(trimmed.dropLast(1)); factor = 1.0
+        } else if trimmed.hasSuffix("G") {
+            cleaned = String(trimmed.dropLast(1)); factor = 1024.0
+        } else {
+            cleaned = trimmed; factor = 1.0
+        }
+        guard let v = Double(cleaned.trimmingCharacters(in: .whitespaces)), v.isFinite, v > 0 else { return nil }
+        return max(1, Int((v * factor).rounded()))
+    }
+
+    static func parseAliases(_ raw: String) -> [String] {
+        raw.components(separatedBy: CharacterSet.newlines.union(CharacterSet(charactersIn: ",")))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0 != "0.0.0.0" && $0 != "::" }
+    }
+
+    static func parseSizeGB(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if trimmed.isEmpty || trimmed == "AUTO" { return nil }
+        if trimmed == "0" { return 0 }
+        let cleaned: String
+        let factor: Double
+        if trimmed.hasSuffix("GIB") { cleaned = String(trimmed.dropLast(3)); factor = 1.0 }
+        else if trimmed.hasSuffix("GB") { cleaned = String(trimmed.dropLast(2)); factor = 1.0 }
+        else if trimmed.hasSuffix("G") { cleaned = String(trimmed.dropLast(1)); factor = 1.0 }
+        else if trimmed.hasSuffix("MIB") { cleaned = String(trimmed.dropLast(3)); factor = 1.0 / 1024.0 }
+        else if trimmed.hasSuffix("MB") { cleaned = String(trimmed.dropLast(2)); factor = 1.0 / 1024.0 }
+        else { cleaned = trimmed; factor = 1.0 }
+        guard let v = Double(cleaned.trimmingCharacters(in: .whitespaces)), v.isFinite, v >= 0 else { return nil }
+        return v * factor
+    }
 }
+
 struct MIVSubKey: Codable, Identifiable, Equatable {
     var id = UUID()
     var name: String
     var key: String
     var created = Date()
 }
+
 struct MIVAccess: Codable, Equatable {
     var master = ""
     var mode = "inherit"
@@ -25,10 +204,27 @@ struct MIVAccess: Codable, Equatable {
 }
 
 enum MIVManagement {
-    static var root: URL {
+    static var defaultRoot: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("MIV", isDirectory: true)
     }
+
+    static var root: URL {
+        let custom = settings.basePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        return defaultRoot
+    }
+
+    static var logsDirectory: URL {
+        root.appendingPathComponent("logs", isDirectory: true)
+    }
+
+    static var currentLogFile: URL {
+        logsDirectory.appendingPathComponent("server.log")
+    }
+
     static var settings: MIVManagementSettings {
         get {
             guard let data = UserDefaults.standard.data(forKey: "management") else { return .init() }
@@ -36,6 +232,36 @@ enum MIVManagement {
         }
         set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: "management") }
     }
+
+    static var physicalMemoryGB: Double {
+        Double(ProcessInfo.processInfo.physicalMemory) / Double(1 << 30)
+    }
+
+    static func metalRecommendedMaxWorkingSetGB() -> Double {
+        var limitMB: Int64 = 0
+        var size = MemoryLayout<Int64>.size
+        if sysctlbyname("iogpu.wired_limit_mb", &limitMB, &size, nil, 0) == 0, limitMB > 0 {
+            return Double(limitMB) / 1024.0
+        }
+        let total = physicalMemoryGB
+        return total >= 64 ? total * 0.75 : max(4.0, total - 8.0)
+    }
+
+    static func resolvedMemoryBudgetGB(for s: MIVManagementSettings) -> Double? {
+        if let explicit = s.memoryBudget, explicit > 0 { return explicit }
+        guard s.prefillMemoryGuard else { return nil }
+        let total = physicalMemoryGB
+        switch s.memoryGuardTier {
+        case "safe": return (total * 0.70 * 10).rounded() / 10
+        case "aggressive": return (total * 0.90 * 10).rounded() / 10
+        case "custom":
+            if let custom = s.memoryGuardCustomCeilingGb, custom > 0 { return custom }
+            return nil
+        default: // "balanced" uses core default (81%)
+            return nil
+        }
+    }
+
     static func workerEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let s = settings
@@ -48,24 +274,98 @@ enum MIVManagement {
         }
         return env
     }
+
     static func launchArguments() -> [String] {
         let s = settings
         var args: [String] = []
-        if let budget = s.memoryBudget { args += ["--memory-budget-gb", String(budget)] }
-        if let enabled = s.prefixEnabled { args += ["--rolling-prefix-cache", enabled ? "on" : "off"] }
-        if let budget = s.prefixBudget { args += ["--prefix-cache-gb", String(budget)] }
+        if let budget = resolvedMemoryBudgetGB(for: s) {
+            args += ["--memory-budget-gb", String(format: "%.2f", budget)]
+        }
+        if let enabled = s.prefixEnabled {
+            args += ["--rolling-prefix-cache", enabled ? "on" : "off"]
+        }
+        if let budget = s.prefixBudget ?? MIVManagementSettings.parseSizeGB(s.hotCacheMaxSize),
+           s.prefixEnabled != false {
+            args += ["--prefix-cache-gb", String(format: "%.2f", budget)]
+        }
+        let sse = ["chunk", "comment", "off"].contains(s.sseKeepaliveMode) ? s.sseKeepaliveMode : "chunk"
+        args += ["--sse-keepalive-mode", sse]
+        if let audioMB = MIVManagementSettings.parseSizeMB(s.maxAudioUploadSize) {
+            args += ["--max-audio-upload-mb", String(audioMB)]
+        }
+        let aliases = MIVManagementSettings.parseAliases(s.serverAliases)
+        if !aliases.isEmpty {
+            args += ["--server-aliases", aliases.joined(separator: ",")]
+        }
+        args += ["--chunked-prefill", s.chunkedPrefill ? "on" : "off"]
+        let prio = ["prefill", "balanced", "decode"].contains(s.concurrentPriority) ? s.concurrentPriority : "balanced"
+        args += ["--concurrent-priority", prio]
+        let longPrompt = ["context", "speed"].contains(s.prefillPriority) ? s.prefillPriority : "context"
+        args += ["--long-prompt-handling", longPrompt]
+        if let idle = s.idleTimeoutSeconds, idle >= 60 {
+            args += ["--idle-timeout", String(idle)]
+        }
+        if let blocks = Int(s.initialCacheBlocks.trimmingCharacters(in: .whitespacesAndNewlines)), blocks > 0 {
+            args += ["--initial-cache-blocks", String(blocks)]
+        }
+        if s.embeddingBatchSize > 0 {
+            args += ["--embedding-batch-size", String(s.embeddingBatchSize)]
+        }
         return args
     }
+
+    static func detectedServerAliases(bindHost: String) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        func add(_ v: String) {
+            guard !v.isEmpty, v != "0.0.0.0", v != "::", seen.insert(v).inserted else { return }
+            out.append(v)
+        }
+        if bindHost == "127.0.0.1" || bindHost == "localhost" || bindHost == "0.0.0.0" || bindHost == "::" || bindHost.isEmpty {
+            add("localhost")
+            add("127.0.0.1")
+        } else {
+            add(bindHost)
+        }
+        let hostName = ProcessInfo.processInfo.hostName
+        if !hostName.isEmpty {
+            add(hostName)
+            if !hostName.contains(".") { add(hostName + ".local") }
+        }
+        if bindHost == "0.0.0.0" || bindHost == "::" {
+            var ifaddr: UnsafeMutablePointer<ifaddrs>?
+            if getifaddrs(&ifaddr) == 0, let first = ifaddr {
+                defer { freeifaddrs(first) }
+                var cur: UnsafeMutablePointer<ifaddrs>? = first
+                while let p = cur {
+                    defer { cur = p.pointee.ifa_next }
+                    guard let sa = p.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                    if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                        let ip = String(cString: buf)
+                        if !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") { add(ip) }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     static var logLevelURL: URL { root.appendingPathComponent("log-level") }
+
     static func applyLogLevel(_ level: String?) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try (level ?? "INFO").write(to: logLevelURL, atomically: true, encoding: .utf8)
+        try (level ?? "INFO").uppercased().write(to: logLevelURL, atomically: true, encoding: .utf8)
     }
+
     static var securityURL: URL { root.appendingPathComponent("access.json") }
+
     static func access(at url: URL = securityURL) throws -> MIVAccess {
         guard FileManager.default.fileExists(atPath: url.path) else { return .init() }
         return try JSONDecoder().decode(MIVAccess.self, from: Data(contentsOf: url))
     }
+
     static func write(_ access: MIVAccess, at url: URL = securityURL) throws {
         if access.mode == "required" && access.master.isEmpty && access.keys.isEmpty {
             throw CoreFailure("请先设置主密钥或创建子密钥。")
@@ -84,11 +384,14 @@ enum MIVManagement {
         }
         guard rename(tmp.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
+
     static func localMasterKey() -> String { (try? access().master) ?? "" }
+
     static func generateKey() -> String {
         "sk-miv-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
 }
+
 extension CoreService {
     func managementEnvironment(for settings: CoreSettings) throws -> [String: String] {
         var env = MIVManagement.workerEnvironment()

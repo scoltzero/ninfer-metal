@@ -1,0 +1,472 @@
+#include "nvme_kv_tier.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using namespace omlx::m5;
+
+namespace {
+
+void expect(bool cond, const std::string &msg) {
+  if (!cond) {
+    throw std::runtime_error("test_nvme_kv_tier failed: " + msg);
+  }
+}
+
+std::filesystem::path make_temp_dir(const std::string &tag) {
+  const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("omlx_m5_nvme_test_" + tag + "_" +
+                    std::to_string(::getpid()) + "_" + std::to_string(now));
+  std::filesystem::create_directories(dir);
+  return dir;
+}
+
+std::vector<std::byte> make_pattern(std::size_t size, std::uint32_t seed) {
+  std::vector<std::byte> buf(size);
+  std::uint32_t x = seed ? seed : 0x12345678U;
+  for (std::size_t i = 0; i < size; ++i) {
+    x ^= x << 13U;
+    x ^= x >> 17U;
+    x ^= x << 5U;
+    buf[i] = static_cast<std::byte>(x & 0xFFU);
+  }
+  return buf;
+}
+
+void flip_file_byte(const std::filesystem::path &path, std::uint64_t offset) {
+  std::fstream fs(path, std::ios::in | std::ios::out | std::ios::binary);
+  expect(fs.good(), "failed to open file for corruption injection");
+  fs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+  char ch = 0;
+  fs.read(&ch, 1);
+  expect(fs.good(), "failed to read byte for corruption injection");
+  ch = static_cast<char>(static_cast<unsigned char>(ch) ^ 0x5AU);
+  fs.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
+  fs.write(&ch, 1);
+  fs.flush();
+  expect(fs.good(), "failed to write corrupted byte");
+}
+
+void test_page_block_roundtrip_and_crc() {
+  const auto dir = make_temp_dir("pages");
+  try {
+    NvmeKvTierConfig cfg;
+    cfg.disk_path = dir.string();
+    cfg.quota_bytes_override = 1024ULL * 1024ULL; // 1 MiB
+    cfg.page_block_bytes = 6000U;                 // Non-4K multiple -> pads to 8 KiB
+    cfg.io_threads = 2U;
+
+    NvmeKvTier tier(cfg);
+    expect(tier.ready(), "tier must be ready");
+#ifdef F_NOCACHE
+    expect(tier.stats().nocache_enabled, "macOS F_NOCACHE must be enabled");
+#endif
+
+    // Sync roundtrip.
+    const auto p0 = make_pattern(6000U, 101U);
+    const auto h0 = tier.write_page_block(p0);
+    expect(h0.valid(), "sync write handle valid");
+    expect((h0.byte_offset % NvmeKvTier::kBlockAlignment) == 0ULL,
+           "4 KiB aligned page block offset");
+    expect(h0.byte_size == 6000U, "exact byte size");
+    expect(h0.crc32 == NvmeKvTier::crc32(p0), "exact CRC32");
+
+    std::vector<std::byte> out0(6000U);
+    expect(tier.read_page_block(h0, out0), "sync read ok");
+    expect(out0 == p0, "sync byte-for-byte match");
+
+    // Concurrent async writes & reads.
+    constexpr int kAsyncCount = 8;
+    std::vector<std::vector<std::byte>> inputs;
+    std::vector<std::future<NvmePageHandle>> w_futs;
+    inputs.reserve(kAsyncCount);
+    w_futs.reserve(kAsyncCount);
+    for (int i = 0; i < kAsyncCount; ++i) {
+      inputs.push_back(make_pattern(6000U, 200U + static_cast<std::uint32_t>(i)));
+      w_futs.push_back(tier.write_page_block_async(inputs.back()));
+    }
+    std::vector<NvmePageHandle> handles;
+    for (auto &f : w_futs) {
+      handles.push_back(f.get());
+      expect(handles.back().valid(), "async write handle valid");
+    }
+    std::vector<std::vector<std::byte>> outputs(kAsyncCount,
+                                                std::vector<std::byte>(6000U));
+    std::vector<std::future<bool>> r_futs;
+    for (int i = 0; i < kAsyncCount; ++i) {
+      r_futs.push_back(tier.read_page_block_async(handles[i], outputs[i]));
+    }
+    for (int i = 0; i < kAsyncCount; ++i) {
+      expect(r_futs[i].get(), "async read ok");
+      expect(outputs[i] == inputs[i], "async byte-for-byte match");
+    }
+
+    // Inject payload bit flip on disk for h0 -> MUST detect CRC corruption and
+    // degrade gracefully without throwing!
+    std::atomic<std::uint64_t> evicted_slot{UINT64_MAX};
+    tier.set_page_eviction_callback(
+        [&](std::uint64_t slot) { evicted_slot.store(slot); });
+    flip_file_byte(tier.page_file_path(), h0.byte_offset + 128ULL);
+    std::vector<std::byte> bad_out(6000U);
+    expect(!tier.read_page_block(h0, bad_out),
+           "corrupted page block must return false");
+    expect(tier.stats().crc_errors == 1ULL, "crc_errors incremented");
+    expect(!tier.is_page_handle_valid(h0), "corrupted handle invalidated");
+    expect(evicted_slot.load() == h0.slot_id,
+           "eviction callback fired on CRC corruption");
+
+    tier.shutdown();
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+void test_session_checkpoint_roundtrip_and_crc() {
+  const auto dir = make_temp_dir("session");
+  try {
+    NvmeKvTierConfig cfg;
+    cfg.disk_path = dir.string();
+    cfg.quota_bytes_override = 4ULL * 1024ULL * 1024ULL;
+    NvmeKvTier tier(cfg);
+
+    NvmeSessionCheckpointData ckpt;
+    ckpt.execution_identity = "qwen-hybrid-exec-id-v1";
+    ckpt.prompt_hash = 0xCAFEBABE12345678ULL;
+    ckpt.position = 4096U;
+    ckpt.logical_rope_tokens = 8192U;
+    ckpt.active_kv_tokens = 4096U;
+    ckpt.kv_page_count = 64U;
+    ckpt.kv_page_bytes = 32768U;
+    ckpt.mtp_tokens = 4095U;
+    ckpt.mtp_kv_page_count = 64U;
+    ckpt.mtp_kv_page_bytes = 2048U;
+    ckpt.sampled_token = 42U;
+    ckpt.has_anchor_logits = true;
+    ckpt.prompt_tokens = {1, 2, 3, 100, 200, 300, 999};
+    ckpt.kv_pages_blob = make_pattern(12345U, 11U);
+    ckpt.gdn_uma_slab_blob = make_pattern(24576U, 22U);
+    ckpt.mtp_kv_blob = make_pattern(4096U, 33U);
+    ckpt.mtp_pending_trunk = make_pattern(1024U, 44U);
+    ckpt.anchor_logits = make_pattern(512U, 55U);
+    ckpt.user_metadata = make_pattern(64U, 66U);
+
+    constexpr std::uint64_t kSessKey = 0x0102030405060708ULL;
+    expect(tier.write_session_async(kSessKey, ckpt).get(),
+           "async session write ok");
+    expect(tier.has_session(kSessKey), "session indexed");
+
+    const auto restored = tier.read_session_async(kSessKey).get();
+    expect(restored.has_value(), "async session read ok");
+    expect(restored->execution_identity == ckpt.execution_identity, "identity");
+    expect(restored->prompt_hash == ckpt.prompt_hash, "prompt_hash");
+    expect(restored->position == ckpt.position, "position");
+    expect(restored->logical_rope_tokens == ckpt.logical_rope_tokens,
+           "logical_rope_tokens");
+    expect(restored->active_kv_tokens == ckpt.active_kv_tokens,
+           "active_kv_tokens");
+    expect(restored->kv_page_count == ckpt.kv_page_count, "kv_page_count");
+    expect(restored->kv_page_bytes == ckpt.kv_page_bytes, "kv_page_bytes");
+    expect(restored->mtp_tokens == ckpt.mtp_tokens, "mtp_tokens");
+    expect(restored->sampled_token == ckpt.sampled_token, "sampled_token");
+    expect(restored->has_anchor_logits == ckpt.has_anchor_logits, "anchor flag");
+    expect(restored->prompt_tokens == ckpt.prompt_tokens, "prompt_tokens");
+    expect(restored->kv_pages_blob == ckpt.kv_pages_blob, "kv_pages_blob");
+    expect(restored->gdn_uma_slab_blob == ckpt.gdn_uma_slab_blob,
+           "gdn_uma_slab_blob");
+    expect(restored->mtp_kv_blob == ckpt.mtp_kv_blob, "mtp_kv_blob");
+    expect(restored->mtp_pending_trunk == ckpt.mtp_pending_trunk,
+           "mtp_pending_trunk");
+    expect(restored->anchor_logits == ckpt.anchor_logits, "anchor_logits");
+    expect(restored->user_metadata == ckpt.user_metadata, "user_metadata");
+    expect(tier.stats().session_restores == 1ULL, "session_restores == 1");
+
+    // Concurrent overlapping async writes to the SAME session_key across
+    // multiple I/O worker threads must never collide on temp files or corrupt
+    // disk_bytes / CRC state.
+    {
+      std::vector<std::future<bool>> race_futs;
+      race_futs.reserve(16);
+      for (int i = 0; i < 16; ++i) {
+        NvmeSessionCheckpointData v = ckpt;
+        v.position = 4096U + static_cast<std::uint32_t>(i);
+        v.kv_pages_blob = make_pattern(
+            4096U + static_cast<std::size_t>(i) * 513U,
+            700U + static_cast<std::uint32_t>(i));
+        race_futs.push_back(tier.write_session_async(kSessKey, std::move(v)));
+      }
+      for (auto &f : race_futs) {
+        expect(f.get(), "concurrent same-key async session write must succeed");
+      }
+      const auto final_read = tier.read_session(kSessKey);
+      expect(final_read.has_value(),
+             "session must remain CRC-valid after concurrent same-key writes");
+      expect(tier.stats().crc_errors == 0ULL,
+             "zero CRC errors after concurrent same-key writes");
+    }
+
+    // Corrupt a payload byte in the session file on disk -> graceful miss!
+    flip_file_byte(tier.session_file_path(kSessKey),
+                   NvmeKvTier::kBlockAlignment + 200ULL);
+    const auto bad = tier.read_session(kSessKey);
+    expect(!bad.has_value(), "corrupted session must return nullopt");
+    expect(tier.stats().crc_errors == 1ULL, "session crc_errors incremented");
+    expect(!tier.has_session(kSessKey), "corrupted session removed from index");
+
+    tier.shutdown();
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+void test_quota_lru_eviction() {
+  const auto dir = make_temp_dir("lru");
+  try {
+    // Each 4000 B page block occupies 1 aligned 4 KiB slot (64 B hdr + 4000 B
+    // = 4064 B -> 4096 B). Set quota = 3 * 4096 = 12288 B so at most 3 fit!
+    NvmeKvTierConfig cfg;
+    cfg.disk_path = dir.string();
+    cfg.page_block_bytes = 4000U;
+    cfg.quota_bytes_override = 3ULL * 4096ULL;
+    NvmeKvTier tier(cfg);
+
+    std::vector<std::uint64_t> evicted_slots;
+    tier.set_page_eviction_callback(
+        [&](std::uint64_t s) { evicted_slots.push_back(s); });
+
+    const auto a = make_pattern(4000U, 1U);
+    const auto b = make_pattern(4000U, 2U);
+    const auto c = make_pattern(4000U, 3U);
+    const auto d = make_pattern(4000U, 4U);
+
+    const auto ha = tier.write_page_block(a);
+    const auto hb = tier.write_page_block(b);
+    const auto hc = tier.write_page_block(c);
+    expect(ha.valid() && hb.valid() && hc.valid(), "3 blocks fit in quota");
+    expect(tier.stats().used_bytes == 3ULL * 4096ULL, "quota full");
+
+    // Touch A so B becomes the least-recently-used block!
+    std::vector<std::byte> scratch(4000U);
+    expect(tier.read_page_block(ha, scratch) && scratch == a, "touch A");
+
+    // Writing D must LRU-evict B (not A or C) and stay within quota!
+    const auto hd = tier.write_page_block(d);
+    expect(hd.valid(), "D written after LRU eviction");
+    expect(!tier.is_page_handle_valid(hb), "B was LRU-evicted");
+    expect(!tier.read_page_block(hb, scratch), "reading evicted B returns false");
+    expect(tier.is_page_handle_valid(ha) && tier.is_page_handle_valid(hc) &&
+               tier.is_page_handle_valid(hd),
+           "A, C, D remain valid");
+    expect(tier.read_page_block(hd, scratch) && scratch == d, "D readable");
+    expect(tier.stats().used_bytes <= cfg.quota_bytes_override,
+           "used_bytes within quota");
+    expect(tier.stats().lru_evictions == 1ULL, "exact 1 LRU eviction");
+    expect(evicted_slots.size() == 1U && evicted_slots[0] == hb.slot_id,
+           "LRU eviction callback reported B's slot");
+
+    // Also verify session LRU eviction under quota.
+    NvmeSessionCheckpointData s1;
+    s1.kv_pages_blob = make_pattern(1000U, 10U); // 4K hdr + 4K payload = 8 KiB
+    expect(tier.write_session(1ULL, s1), "session 1 fits by evicting pages");
+    expect(tier.stats().used_bytes <= cfg.quota_bytes_override,
+           "mixed session+page quota enforced");
+    expect(tier.has_session(1ULL), "session 1 present");
+
+    tier.shutdown();
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+void test_orphan_cleanup_startup_and_shutdown() {
+  const auto dir = make_temp_dir("orphan");
+  try {
+    // Create simulated crashed-process orphan files (PID 999998 is not alive).
+    const auto orphan_pages = dir / "kvmem_p999998_1_pages.bin";
+    const auto orphan_sess = dir / "kvmem_p999998_1_sess_0000000000000001.bin";
+    const auto unrelated = dir / "keep_me.txt";
+    {
+      std::ofstream(orphan_pages) << "stale";
+      std::ofstream(orphan_sess) << "stale";
+      std::ofstream(unrelated) << "user";
+    }
+
+    NvmeKvTierConfig cfg;
+    cfg.disk_path = dir.string();
+    cfg.quota_bytes_override = 1024ULL * 1024ULL;
+
+    // Sibling live instance in same directory must NEVER have its files deleted!
+    NvmeKvTier live_sibling(cfg);
+    const auto sibling_page_file = live_sibling.page_file_path();
+    expect(std::filesystem::exists(sibling_page_file), "sibling file exists");
+    // Dead orphans already cleaned by live_sibling startup!
+    expect(!std::filesystem::exists(orphan_pages) &&
+               !std::filesystem::exists(orphan_sess),
+           "dead-PID orphan files cleaned on startup");
+    expect(live_sibling.stats().orphans_cleaned >= 2ULL,
+           "orphans_cleaned counter recorded");
+    expect(std::filesystem::exists(unrelated),
+           "non-kvmem user file untouched");
+
+    // Starting a second instance must NOT touch live_sibling's file.
+    {
+      NvmeKvTier second(cfg);
+      const auto second_page_file = second.page_file_path();
+      expect(std::filesystem::exists(sibling_page_file),
+             "live sibling file preserved");
+      expect(std::filesystem::exists(second_page_file), "second file exists");
+    }
+    // Destructor of `second` must have cleaned up its own files while leaving
+    // `live_sibling` untouched.
+    expect(std::filesystem::exists(sibling_page_file),
+           "live sibling still intact after second shutdown");
+
+    live_sibling.shutdown();
+    expect(!std::filesystem::exists(sibling_page_file),
+           "shutdown cleans up instance files cleanly");
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+void test_yarn_tier_cache_isolation() {
+  const auto dir = make_temp_dir("yarn_iso");
+  try {
+    NvmeKvTierConfig cfg;
+    cfg.disk_path = dir.string();
+    cfg.quota_bytes_override = 4ULL * 1024ULL * 1024ULL;
+    cfg.page_block_bytes = 4000U;
+    NvmeKvTier tier(cfg);
+
+    // 1. Page-level cold KV blocks stamped with (rope_scaling_mode, factor).
+    const auto p_2x = make_pattern(4000U, 202U);
+    const auto p_4x = make_pattern(4000U, 404U);
+    const auto h_2x =
+        tier.write_page_block(p_2x, RopeScalingMode::dynamic_yarn, 2.0);
+    const auto h_4x =
+        tier.write_page_block(p_4x, RopeScalingMode::dynamic_yarn, 4.0);
+    expect(h_2x.valid() && h_4x.valid(), "both YaRN page blocks valid");
+    expect(h_2x.rope_tier_hash != h_4x.rope_tier_hash,
+           "distinct YaRN tiers stamp distinct rope_tier_hash");
+
+    std::vector<std::byte> buf(4000U);
+    // Reading 2.0x page under 4.0x or off MUST fail cleanly without bumping
+    // crc_errors or destroying the valid 2.0x slot!
+    expect(!tier.read_page_block(h_2x, buf, RopeScalingMode::dynamic_yarn, 4.0),
+           "mismatched factor 4.0 must reject 2.0 page");
+    expect(!tier.read_page_block(h_2x, buf, RopeScalingMode::off, 1.0),
+           "mismatched mode off must reject dynamic_yarn page");
+    expect(tier.stats().crc_errors == 0ULL,
+           "YaRN tier mismatch must NOT be counted as CRC corruption");
+    expect(tier.read_page_block(h_2x, buf, RopeScalingMode::dynamic_yarn, 2.0) &&
+               buf == p_2x,
+           "matching 2.0x read succeeds byte-for-byte after mismatch reject");
+    expect(tier.read_page_block(h_4x, buf, RopeScalingMode::dynamic_yarn, 4.0) &&
+               buf == p_4x,
+           "matching 4.0x read succeeds byte-for-byte");
+
+    // 2. Session-level checkpoints sharing the EXACT SAME base session_key
+    // across distinct (rope_scaling_mode, effective_yarn_factor) tiers!
+    constexpr std::uint64_t kSharedKey = 0xAABBCCDDEEFF0011ULL;
+    NvmeSessionCheckpointData s_d1;
+    s_d1.execution_identity = "same-prompt";
+    s_d1.rope_scaling_mode = RopeScalingMode::dynamic_yarn;
+    s_d1.rope_yarn_factor = 1.0;
+    s_d1.kv_pages_blob = make_pattern(3000U, 1001U);
+
+    NvmeSessionCheckpointData s_d2 = s_d1;
+    s_d2.rope_yarn_factor = 2.0;
+    s_d2.kv_pages_blob = make_pattern(3000U, 2002U);
+
+    NvmeSessionCheckpointData s_s2 = s_d2;
+    s_s2.rope_scaling_mode = RopeScalingMode::static_yarn;
+    s_s2.kv_pages_blob = make_pattern(3000U, 3003U);
+
+    expect(tier.write_session(kSharedKey, s_d1), "write dynamic_yarn 1.0");
+    expect(tier.write_session(kSharedKey, s_d2), "write dynamic_yarn 2.0");
+    expect(tier.write_session(kSharedKey, s_s2), "write static_yarn 2.0");
+    expect(tier.stats().active_sessions == 3ULL,
+           "all 3 YaRN tiers coexist under same base session_key");
+    expect(tier.session_file_path(kSharedKey, RopeScalingMode::dynamic_yarn, 1.0) !=
+               tier.session_file_path(kSharedKey, RopeScalingMode::dynamic_yarn, 2.0),
+           "distinct YaRN tiers map to distinct NVMe session files");
+
+    const auto r_d1 =
+        tier.read_session(kSharedKey, RopeScalingMode::dynamic_yarn, 1.0);
+    const auto r_d2 =
+        tier.read_session(kSharedKey, RopeScalingMode::dynamic_yarn, 2.0);
+    const auto r_s2 =
+        tier.read_session(kSharedKey, RopeScalingMode::static_yarn, 2.0);
+    expect(r_d1.has_value() && r_d1->kv_pages_blob == s_d1.kv_pages_blob &&
+               r_d1->rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
+               r_d1->rope_yarn_factor == 1.0,
+           "dynamic_yarn 1.0 session roundtrip exact");
+    expect(r_d2.has_value() && r_d2->kv_pages_blob == s_d2.kv_pages_blob &&
+               r_d2->rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
+               r_d2->rope_yarn_factor == 2.0,
+           "dynamic_yarn 2.0 session roundtrip exact");
+    expect(r_s2.has_value() && r_s2->kv_pages_blob == s_s2.kv_pages_blob &&
+               r_s2->rope_scaling_mode == RopeScalingMode::static_yarn &&
+               r_s2->rope_yarn_factor == 2.0,
+           "static_yarn 2.0 session roundtrip exact");
+
+    // Unwritten tiers for the same base key MUST miss cleanly!
+    expect(!tier.read_session(kSharedKey, RopeScalingMode::dynamic_yarn, 4.0)
+                .has_value(),
+           "unwritten 4.0x tier misses");
+    expect(!tier.read_session(kSharedKey, RopeScalingMode::off, 1.0).has_value(),
+           "off 1.0x tier does not collide with dynamic_yarn 1.0x");
+    expect(tier.stats().crc_errors == 0ULL, "zero CRC errors across YaRN tests");
+
+    tier.shutdown();
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+} // namespace
+
+int main() {
+  try {
+    test_page_block_roundtrip_and_crc();
+    test_session_checkpoint_roundtrip_and_crc();
+    test_quota_lru_eviction();
+    test_orphan_cleanup_startup_and_shutdown();
+    test_yarn_tier_cache_isolation();
+    std::cout << "test_nvme_kv_tier passed\n";
+    return 0;
+  } catch (const std::exception &ex) {
+    std::cerr << ex.what() << '\n';
+    return 1;
+  }
+}

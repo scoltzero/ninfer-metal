@@ -139,10 +139,13 @@ async def run(job):
             return dict(scores=scores)
         if job["kind"] == "throughput":
             rows = []
+            max_conc = model.get("max_concurrency") or 1
+            requested_batches = job.get("batchSizes") or []
+            batches = sorted({max(1, min(int(b), max_conc)) for b in ([1] + list(requested_batches))}) if requested_batches else sorted({1, batch})
             for length in job["lengths"]:
                 if length + job["output"] > context:
                     raise ValueError(f"输入 {length} 加输出 {job['output']} 超过当前上下文 {context}。")
-                for concurrency in sorted({1, batch}):
+                for concurrency in batches:
                     emit(progress=f"{length} tokens · 并发 {concurrency}")
                     rows.append(await probe(engine, length, job["output"], concurrency))
             return dict(measurements=rows)

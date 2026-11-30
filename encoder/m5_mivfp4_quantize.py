@@ -120,6 +120,15 @@ def classify_mivfp4_source(model_dir: Path | str) -> SourceClassification:
     try:
         cfg = src.config
         tensors = src.tensors
+        if ma._is_dflash2_config(cfg):
+            return SourceClassification(
+                kind="dflash2",
+                recommended_tier="q8",
+                allow_mivfp4=True,
+                allow_transcode=False,
+                allow_as_sensitivity=False,
+                reason="DFlash2 speculative draft checkpoint -> eligible for Q8 / BF16 native .miv packing.",
+            )
         qspec = ma.quant_spec(cfg, "")
         qmode = str(qspec.get("mode") or qspec.get("quant_method") or "").lower()
         has_packed = any(n.endswith(".weight_packed") for n in tensors)
@@ -1590,70 +1599,60 @@ def _rotate_fwht64_gram(gram: np.ndarray | None, padded_k: int) -> np.ndarray | 
 def rotate_companion_dflash2_checkpoint(
     dflash2_dir: Path | str,
     output_artifact: Path | str,
-    r1_f32: np.ndarray,
+    r1_f32: np.ndarray | None = None,
     *,
     source_repo: str = "local/dflash2-r1",
     rotate_embed_tokens: bool = False,
+    dflash2_quant: str = "bf16",
+    nax_pretile: bool = True,
+    jobs: int = ma.DEFAULT_JOBS,
+    progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Rotate companion DFlash2 checkpoint (`dflash2.fc` blkdiag(R_1 x K) + optional `embed_tokens`) and pack `.miv`."""
+    """Rotate (optional `R_1`) and pack/quantize any DFlash2 checkpoint (`bf16` / `q8` / `mivfp4`) into `.miv`."""
     df_dir = Path(dflash2_dir).expanduser().resolve()
-    out_art = Path(output_artifact).expanduser().resolve()
+    out_target = Path(output_artifact).expanduser().resolve()
+    emit_model_dir = out_target.suffix.lower() not in (".miv", ".omlxm5")
+    art_out = (out_target / "model.miv") if emit_model_dir else out_target
+    if emit_model_dir:
+        out_target.mkdir(parents=True, exist_ok=True)
+    else:
+        art_out.parent.mkdir(parents=True, exist_ok=True)
+
     src = ma.SafeTensorSource(df_dir, None)
     try:
-        with tempfile.TemporaryDirectory(prefix="miv_dflash2_r1_") as tmp_s:
-            tmp_d = Path(tmp_s)
-            tensors_out: dict[str, tuple[str, list[int], bytes]] = {}
-            for name in sorted(src.tensors):
-                info = src.tensors[name]
-                if name in ("fc.weight", "model.fc.weight", "dflash2.fc.weight"):
-                    fc_f32 = _load_tensor_f32(src, name)
-                    fc_rot, _ = absorb_r1_into_dflash2_arrays(fc_f32, r1_f32)
-                    bf16_b = ma._float32_to_bf16_u16(fc_rot).tobytes(order="C")
-                    tensors_out[name] = ("BF16", list(fc_rot.shape), bf16_b)
-                elif rotate_embed_tokens and name in (
-                    "shared_embedding.weight",
-                    "model.embed_tokens.weight",
-                    "embed_tokens.weight",
-                ):
-                    emb_f32 = _load_tensor_f32(src, name)
-                    emb_rot = np.ascontiguousarray(emb_f32 @ np.asarray(r1_f32, dtype=np.float32), dtype=np.float32)
-                    bf16_b = ma._float32_to_bf16_u16(emb_rot).tobytes(order="C")
-                    tensors_out[name] = ("BF16", list(emb_rot.shape), bf16_b)
-                else:
-                    v = src.view(name)
-                    try:
-                        raw = bytes(v)
-                    finally:
-                        v.release()
-                    tensors_out[name] = (info.dtype, list(info.shape), raw)
-
-            header: dict[str, Any] = {}
-            off = 0
-            for tname, (dt, shp, raw_b) in tensors_out.items():
-                header[tname] = {"dtype": dt, "shape": shp, "data_offsets": [off, off + len(raw_b)]}
-                off += len(raw_b)
-            hdr_b = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
-            hdr_b += b" " * (-len(hdr_b) % 8)
-            with (tmp_d / "model.safetensors").open("wb") as fh:
-                fh.write(ma.struct.pack("<Q", len(hdr_b)))
-                fh.write(hdr_b)
-                for _, (_, _, raw_b) in tensors_out.items():
-                    fh.write(raw_b)
-            (tmp_d / "config.json").write_text(
+        rep = ma.write_dflash2_artifact(
+            src,
+            art_out,
+            source_repo,
+            dflash2_quant=dflash2_quant,
+            r1_f32=r1_f32,
+            rotate_embed_tokens=rotate_embed_tokens,
+            nax_pretile=nax_pretile,
+            jobs=jobs,
+            progress_cb=progress_cb,
+        )
+        if emit_model_dir or art_out.name == "model.miv":
+            out_dir = art_out.parent
+            (out_dir / "config.json").write_text(
                 json.dumps(src.config, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
-            (tmp_d / "REVISION").write_text(src.revision + "\n", encoding="utf-8")
-            rot_src = ma.SafeTensorSource(tmp_d, src.revision)
-            try:
-                rep = ma.write_artifact(rot_src, out_art, source_repo, "dflash2_bf16")
-            finally:
-                rot_src.close()
-            if out_art.name == "model.miv":
-                (out_art.parent / "config.json").write_text(
-                    json.dumps(src.config, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-                )
-                (out_art.parent / "REVISION").write_text(src.revision + "\n", encoding="utf-8")
-            return rep
+            (out_dir / "REVISION").write_text(src.revision + "\n", encoding="utf-8")
+            pack_meta = {
+                "schema": "ninfer-metal-model-pack-v1",
+                "provider_id": "io.ninfer.metal",
+                "engine_id": "m5rt",
+                "artifact": "model.miv",
+                "quant_format": f"dflash2_{dflash2_quant}",
+                "dflash2_quant": dflash2_quant,
+                "spinquant_r1_applied": r1_f32 is not None,
+                "effective_bpw": round(float(rep.get("effective_bpw", 16.0)), 2),
+            }
+            (out_dir / "model_pack.json").write_text(
+                json.dumps(pack_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+        rep = dict(rep)
+        rep["output_path"] = str(out_target)
+        return rep
     finally:
         src.close()
 
@@ -1665,10 +1664,61 @@ def estimate_mivfp4_job(
     closed_loop: bool = True,
     preserve_mtp: bool = False,
     sensitivity_model_path: str = "",
+    dflash2_quant: str | None = None,
 ) -> dict[str, Any]:
-    """Fast header-only bpw, disk size & peak memory estimator for MIVFP4 UI and Web dashboard."""
+    """Fast header-only bpw, disk size & peak memory estimator for MIVFP4 / DFlash2 UI and CLI."""
     mdir = Path(model_path).expanduser()
     cls = classify_mivfp4_source(mdir)
+    if cls.kind == "dflash2":
+        raw_dq = (dflash2_quant or tier or "q8").lower().removeprefix("dflash2_")
+        eff_dq = raw_dq if raw_dq in ma._DFLASH2_QUANT_CHOICES else "q8"
+        src = ma.SafeTensorSource(mdir, None)
+        try:
+            fixed_bytes = 0
+            quant_bytes = 0
+            quant_weights = 0
+            for name, info in src.tensors.items():
+                if ma._is_non_text_tensor_name(name):
+                    continue
+                shp = tuple(int(d) for d in info.shape)
+                if eff_dq != "bf16" and ma._is_dflash2_quantizable_matrix(name, shp):
+                    rows, k = shp[0], shp[1]
+                    bn = 32 if rows >= 65536 else 16
+                    padded_n = ma.align_up(rows, bn)
+                    padded_k = ma.align_up(k, 64)
+                    quant_weights += rows * padded_k
+                    if eff_dq == "q8":
+                        quant_bytes += padded_n * padded_k + padded_n * (padded_k // 64) * 4
+                    else:
+                        quant_bytes += padded_n * (padded_k // 2) + padded_n * (padded_k // 64) * 4
+                else:
+                    fixed_bytes += ma.product(shp) * 2
+        finally:
+            src.close()
+        out_bytes = fixed_bytes + quant_bytes
+        eff_bpw = (quant_bytes * 8.0 / float(quant_weights)) if quant_weights > 0 else 16.0
+        raw_disk = sum(f.stat().st_size for f in mdir.glob("*.safetensors") if f.is_file())
+        peak_mem = min(int(raw_disk * 0.50) + (512 << 20), 4 << 30)
+
+        def _fmt_df(b: int) -> str:
+            if b >= (1 << 30):
+                return f"{b / float(1 << 30):.1f} GB"
+            if b >= (1 << 20):
+                return f"{b / float(1 << 20):.1f} MB"
+            return f"{max(b, 0)} B"
+
+        return {
+            "source_kind": "dflash2",
+            "recommended_tier": "q8",
+            "effective_tier": eff_dq,
+            "dflash2_quant": eff_dq,
+            "effective_bpw": round(eff_bpw, 2),
+            "output_size_bytes": out_bytes,
+            "output_size_formatted": _fmt_df(out_bytes),
+            "memory_streaming_bytes": peak_mem,
+            "memory_streaming_formatted": _fmt_df(peak_mem),
+        }
+
     if cls.kind == "oq_affine":
         raise ValueError(cls.reason)
     if cls.kind not in ("full_precision", "fp8", "mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8"):
@@ -1784,6 +1834,8 @@ def quantize_to_mivfp4(
     dflash2_dir: Path | str | None = None,
     dflash2_output: Path | str | None = None,
     dflash2_rotate_embed: bool = False,
+    dflash2_quant: str = "bf16",
+    rotation_basis: Path | str | None = None,
     fwht64: bool | None = None,
     fwht64_o_proj: bool = True,
     fwht64_gdn_out: bool = False,
@@ -1795,7 +1847,7 @@ def quantize_to_mivfp4(
     jobs: int = ma.DEFAULT_JOBS,
     progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Run full 5-stage MIVFP4 / MIVFP4e pipeline (or fast lossless transcode) and write `.miv` or model dir."""
+    """Run full 5-stage MIVFP4 / MIVFP4e pipeline (or fast lossless transcode / DFlash2 pack) and write `.miv` or model dir."""
     t0 = time.monotonic()
     src_dir = Path(source_dir).expanduser().resolve()
     out_target = Path(output_path).expanduser().resolve()
@@ -1803,6 +1855,19 @@ def quantize_to_mivfp4(
     art_out = (out_target / "model.miv") if emit_model_dir else out_target
 
     cls = classify_mivfp4_source(src_dir)
+    if cls.kind == "dflash2":
+        r1_f32 = ma.load_r1_from_rotation_basis(rotation_basis) if rotation_basis is not None else None
+        return rotate_companion_dflash2_checkpoint(
+            src_dir,
+            out_target,
+            r1_f32,
+            source_repo=source_repo,
+            rotate_embed_tokens=dflash2_rotate_embed,
+            dflash2_quant=dflash2_quant,
+            nax_pretile=nax_pretile,
+            jobs=jobs,
+            progress_cb=progress_cb,
+        )
     if cls.kind == "oq_affine" and not force_requant_mivfp4:
         raise ValueError(cls.reason)
     if cls.kind not in ("full_precision", "fp8", "mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8") and not (
@@ -1832,6 +1897,10 @@ def quantize_to_mivfp4(
             )
         if emit_model_dir:
             out_target.mkdir(parents=True, exist_ok=True)
+        def _tc_cb(phase: str, pct: float, detail: str = "") -> None:
+            if progress_cb is not None:
+                progress_cb(phase, pct, detail, None)
+
         rep = ma.transcode_to_mivfp4(
             src_dir,
             art_out,
@@ -1842,6 +1911,7 @@ def quantize_to_mivfp4(
             fwht64_gdn_out=fwht64_gdn_out,
             force_requant_mivfp4=force_requant_mivfp4,
             jobs=jobs,
+            progress_cb=_tc_cb if progress_cb is not None else None,
         )
         if emit_model_dir:
             is_mixed_fp8 = cls.kind.endswith("_fp8")
@@ -1874,6 +1944,7 @@ def quantize_to_mivfp4(
             dflash2_dir=dflash2_dir,
             dflash2_output=dflash2_output,
             dflash2_rotate_embed=dflash2_rotate_embed,
+            dflash2_quant=dflash2_quant,
             fwht64=eff_fwht64,
             fwht64_o_proj=fwht64_o_proj,
             fwht64_gdn_out=fwht64_gdn_out,
@@ -2018,6 +2089,7 @@ def _quantize_to_mivfp4_body(
     dflash2_dir: Path | str | None,
     dflash2_output: Path | str | None,
     dflash2_rotate_embed: bool,
+    dflash2_quant: str,
     fwht64: bool,
     fwht64_o_proj: bool,
     fwht64_gdn_out: bool,
@@ -3206,7 +3278,7 @@ def _quantize_to_mivfp4_body(
             )
 
             dflash_report: dict[str, Any] | None = None
-            if dflash2_dir is not None and r1_f32 is not None:
+            if dflash2_dir is not None:
                 df_out = (
                     Path(dflash2_output).expanduser().resolve()
                     if dflash2_output is not None
@@ -3223,6 +3295,9 @@ def _quantize_to_mivfp4_body(
                     r1_f32,
                     source_repo=f"{source_repo}-dflash2",
                     rotate_embed_tokens=dflash2_rotate_embed,
+                    dflash2_quant=dflash2_quant,
+                    nax_pretile=nax_pretile,
+                    jobs=jobs,
                 )
 
             if emit_model_dir:
@@ -3348,6 +3423,18 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p.add_argument("--dflash2-output", type=Path, default=None)
     p.add_argument("--dflash2-rotate-embed", action="store_true")
     p.add_argument(
+        "--dflash2-quant",
+        choices=ma._DFLASH2_QUANT_CHOICES,
+        default="bf16",
+        help="DFlash2 quantization tier: bf16, q8, or mivfp4 (default: bf16)",
+    )
+    p.add_argument(
+        "--rotation-basis",
+        type=Path,
+        default=None,
+        help="optional SpinQuant miv_rotation_basis.safetensors (or target model dir) for standalone DFlash2 conversion",
+    )
+    p.add_argument(
         "--fwht64",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -3382,6 +3469,8 @@ def main() -> None:
         dflash2_dir=args.dflash2_dir,
         dflash2_output=args.dflash2_output,
         dflash2_rotate_embed=bool(args.dflash2_rotate_embed),
+        dflash2_quant=str(args.dflash2_quant),
+        rotation_basis=args.rotation_basis,
         fwht64=args.fwht64,
         fwht64_o_proj=bool(args.fwht64_o_proj),
         fwht64_gdn_out=bool(args.fwht64_gdn_out),

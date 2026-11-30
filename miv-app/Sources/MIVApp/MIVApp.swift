@@ -4,6 +4,7 @@ import SwiftUI
 @main
 enum MIVApp {
     @MainActor static func main() {
+        _ = MIVUpdateInstaller.runWorkerIfRequested(arguments: CommandLine.arguments)
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -37,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         metricItems.willShowPopover = { [weak self] in self?.systemItems.closeAllPopovers() }
         systemItems.willShowPopover = { [weak self] in self?.metricItems.closeAllPopovers() }
         showWindow()
+        MIVUpdateController.shared.bootstrap()
         if MIVManagement.settings.autoStart && service.settings.mode == .managed {
             do { try service.start() } catch { navigation.notice = error.localizedDescription }
         }

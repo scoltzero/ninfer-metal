@@ -1,5 +1,7 @@
+#include "actkv_manager.h"
 #include "chunk_blend_cache.h"
 #include "native_backend.h"
+#include "nvme_kv_tier.h"
 #include "round_cost.h"
 #include "shared_prefix_cache.h"
 #include "silicon_tuning.h"
@@ -543,10 +545,17 @@ private:
 // 10 tok/s/stream decode duty-cycle floor with max_bypass_skips=8 starvation
 // bound, and designates a progress_owner slot under KV pool pressure.
 struct ContendedPrefillScheduler {
+  enum class PriorityMode {
+    Prefill,
+    Balanced,
+    Decode,
+  };
+
   static constexpr double kTargetPrefillPauseMs = 45.0;
   static constexpr double kDecodeFloorTokPerMs = 0.010; // 10 tok/s/stream
   static constexpr std::uint32_t kMaxBypassSkips = 8;
 
+  PriorityMode priority_mode = PriorityMode::Balanced;
   double ema_prefill_ms_per_tok = 0.38; // ~390ms / 1024 tok initial prior
   double ema_decode_tokens_per_step = 1.0;
   std::uint32_t decode_debt_rounds = 0;
@@ -554,14 +563,29 @@ struct ContendedPrefillScheduler {
   std::optional<std::size_t> progress_owner_slot;
 
   explicit ContendedPrefillScheduler(std::size_t max_slots = 1,
-                                     std::uint32_t hidden_size = 5120)
-      : bypass_skips(std::max<std::size_t>(1, max_slots), 0u) {
+                                     std::uint32_t hidden_size = 5120,
+                                     PriorityMode mode = PriorityMode::Balanced)
+      : priority_mode(mode),
+        bypass_skips(std::max<std::size_t>(1, max_slots), 0u) {
     if (hidden_size < 1024)
       ema_prefill_ms_per_tok = 0.01;
   }
 
   [[nodiscard]] std::size_t calibrated_contended_budget() const noexcept {
-    const double raw = kTargetPrefillPauseMs / std::max(0.005, ema_prefill_ms_per_tok);
+    if (priority_mode == PriorityMode::Prefill) {
+      return 0; // Prefill-first: no contended chunk cap.
+    }
+    const double target_ms = (priority_mode == PriorityMode::Decode)
+                                 ? 25.0
+                                 : kTargetPrefillPauseMs;
+    const double raw = target_ms / std::max(0.005, ema_prefill_ms_per_tok);
+    if (priority_mode == PriorityMode::Decode) {
+      if (raw >= 448.0)
+        return 512;
+      if (raw >= 224.0)
+        return 256;
+      return 128;
+    }
     if (raw >= 896.0)
       return 1024;
     if (raw >= 448.0)
@@ -577,11 +601,23 @@ struct ContendedPrefillScheduler {
       const double per_tok = ms / double(tokens);
       ema_prefill_ms_per_tok = 0.75 * ema_prefill_ms_per_tok + 0.25 * per_tok;
     }
-    if (had_active_decodes && ms > kTargetPrefillPauseMs) {
-      const double needed_toks = ms * kDecodeFloorTokPerMs;
+    if (priority_mode == PriorityMode::Prefill) {
+      decode_debt_rounds = 0;
+      return;
+    }
+    const double target_ms = (priority_mode == PriorityMode::Decode)
+                                 ? 25.0
+                                 : kTargetPrefillPauseMs;
+    const double floor_tok_per_ms = (priority_mode == PriorityMode::Decode)
+                                        ? 0.025
+                                        : kDecodeFloorTokPerMs;
+    if (had_active_decodes && ms > target_ms) {
+      const double needed_toks = ms * floor_tok_per_ms;
       const double per_round = std::max(1.0, ema_decode_tokens_per_step);
       const auto debt = std::uint32_t(std::ceil(needed_toks / per_round));
-      decode_debt_rounds = std::clamp<std::uint32_t>(debt, 1u, 6u);
+      const std::uint32_t min_d = (priority_mode == PriorityMode::Decode) ? 2u : 1u;
+      const std::uint32_t max_d = (priority_mode == PriorityMode::Decode) ? 8u : 6u;
+      decode_debt_rounds = std::clamp<std::uint32_t>(debt, min_d, max_d);
     }
   }
 
@@ -595,6 +631,11 @@ struct ContendedPrefillScheduler {
   }
 
   [[nodiscard]] bool should_defer_prefill(std::size_t slot) noexcept {
+    if (priority_mode == PriorityMode::Prefill) {
+      if (slot < bypass_skips.size())
+        bypass_skips[slot] = 0;
+      return false;
+    }
     if (slot < bypass_skips.size() && bypass_skips[slot] >= kMaxBypassSkips) {
       bypass_skips[slot] = 0;
       return false; // Starvation cap reached: service prefill now.
@@ -806,7 +847,7 @@ public:
         options.speculative.backend == SpeculativeBackend::dflash2;
     const auto ext_mtp_path = resolve_external_mtp_artifact_path(options);
     const bool embedded_mtp_present = has_mtp_weights(*artifact);
-    const bool mtp_enabled = resolve_mtp_enabled(
+    bool mtp_enabled = resolve_mtp_enabled(
         options, embedded_mtp_present, ext_mtp_path.has_value(), speculative);
     const auto mtp_depth_policy =
         mtp_enabled
@@ -816,7 +857,7 @@ public:
                   MtpForward::kDefaultMaxDraftTokens)
             : MtpDepthPolicy{.max_draft_tokens = 0U, .fixed_depth = true};
     const std::uint32_t mtp_draft_tokens = mtp_depth_policy.max_draft_tokens;
-    const bool any_speculative = speculative || mtp_enabled;
+    bool any_speculative = speculative || mtp_enabled;
 
     std::optional<ArtifactModel> ext_mtp_artifact;
     std::optional<ModelMaterializationPlan> ext_mtp_materialization;
@@ -850,7 +891,6 @@ public:
       }
       if (draft_config.hidden_size != std::uint32_t(config.hidden_size) ||
           draft_config.vocabulary_size != std::uint32_t(config.vocab_size) ||
-          max_context > draft_config.max_position_embeddings ||
           effective_dflash_draft_tokens + 1 > draft_config.block_size ||
           std::ranges::any_of(draft_config.target_layer_ids, [&](auto id) {
             return id >= std::uint32_t(config.num_hidden_layers);
@@ -1116,6 +1156,106 @@ public:
     const bool enable_w4a8_ws =
         (effective_linear_mode == PrefillLinearMode::W4A8 ||
          (enable_w4a4_ws && w4a4_keep_qk_a8));
+    kv_accel_config = load_options_kv_accel_config(options);
+    rope_scaling_config = load_options_rope_scaling_config(options);
+    if (kv_accel_uses_kvmem(kv_accel_config.mode) &&
+        kv_accel_config.kvmem_disk_gb > 0.0) {
+      try {
+        auto tier = std::make_unique<NvmeKvTier>(NvmeKvTierConfig{
+            .disk_path = kv_accel_config.kvmem_disk_path,
+            .disk_gb = kv_accel_config.kvmem_disk_gb,
+            .io_threads = 2U,
+        });
+        if (tier->ready()) {
+          nvme_tier = std::move(tier);
+        }
+      } catch (...) {
+        nvme_tier.reset();
+      }
+    }
+    const bool kv_accel_nvme_ready =
+        (nvme_tier != nullptr && nvme_tier->ready());
+    this->max_context_tokens = max_context;
+    const auto prelim_adapter = create_kv_architecture_adapter(config);
+    const auto prelim_kv_res = prelim_adapter->resolve(KvAccelSupportQuery{
+        .config = kv_accel_config,
+        .kv_dtype = slot_kv_dtype,
+        .max_context = max_context,
+        .page_tokens = 64u,
+        .memory_budget_bytes = options.memory_budget_bytes,
+        .paged_latent_kernel_ready = true,
+        .nvme_tier_ready = kv_accel_nvme_ready,
+        .speculative_dflash2 = speculative,
+        .speculative_mtp = mtp_enabled,
+    });
+
+    const std::uint32_t logical_kv_pages = (max_context + 63u) / 64u;
+    const std::uint64_t kv_page_b =
+        config.full_attention_layers() > 0
+            ? kv_page_bytes(kv_format, 64u,
+                            std::uint32_t(config.num_key_value_heads),
+                            std::uint32_t(config.head_dim))
+            : 0ULL;
+    const std::uint64_t kv_projs =
+        2ULL * std::uint64_t(config.full_attention_layers());
+    const std::uint64_t per_page_all_layers = kv_page_b * kv_projs;
+
+    std::uint64_t override_kv_tok = 0;
+    if (const auto kv_it = options.path_overrides.find("kv_pool_tokens");
+        kv_it != options.path_overrides.end()) {
+      override_kv_tok = std::strtoull(kv_it->second.c_str(), nullptr, 10);
+    } else if (const char *env_kv = std::getenv("OMLX_M5_KV_POOL_TOKENS")) {
+      override_kv_tok = std::strtoull(env_kv, nullptr, 10);
+    }
+    std::uint32_t eff_cfg_chunk_rows = primary_ws_rows;
+    if (const auto sz_it = options.path_overrides.find("prefill_chunk_size");
+        sz_it != options.path_overrides.end()) {
+      const auto v = std::strtoull(sz_it->second.c_str(), nullptr, 10);
+      if (v >= 64 && v <= 4096) {
+        eff_cfg_chunk_rows = std::min<std::uint32_t>(
+            eff_cfg_chunk_rows, std::uint32_t(v));
+      }
+    }
+
+    std::uint32_t planned_kv_pool_pages = 0u;
+    bool decoupled_kv_pool = false;
+    if (prelim_kv_res.p1_actkv_enabled) {
+      if (override_kv_tok > 0ULL) {
+        const std::uint32_t req_pages = std::max<std::uint32_t>(
+            8u, std::uint32_t((override_kv_tok + 63ULL) / 64ULL));
+        if (req_pages < logical_kv_pages) {
+          planned_kv_pool_pages = req_pages;
+          decoupled_kv_pool = true;
+        }
+      } else {
+        const std::uint32_t budget_p =
+            (prelim_kv_res.resolved_budget_tokens + 63u) / 64u;
+        const std::uint32_t reserve_p =
+            (prelim_kv_res.resolved_reserve_tokens + 63u) / 64u;
+        const std::uint32_t chunk_p = (eff_cfg_chunk_rows + 63u) / 64u;
+        const std::uint32_t per_slot_stream =
+            std::max<std::uint32_t>(16u, budget_p + reserve_p + chunk_p + 16u);
+        std::uint64_t target_p =
+            std::uint64_t(options.max_concurrency) *
+                std::uint64_t(per_slot_stream) +
+            16ULL;
+        if (kv_page_b > 0ULL) {
+          const std::uint64_t max_2gib_p =
+              std::min<std::uint64_t>(context.capabilities().max_buffer_length,
+                                      2ULL << 30) /
+              kv_page_b;
+          if (max_2gib_p >= 16ULL) {
+            target_p = std::min<std::uint64_t>(target_p, max_2gib_p);
+          }
+        }
+        if (target_p < std::uint64_t(logical_kv_pages)) {
+          planned_kv_pool_pages = std::uint32_t(target_p);
+          decoupled_kv_pool = true;
+        }
+      }
+    }
+    this->allow_decoupled_kv_pool = decoupled_kv_pool;
+
     const bool enable_minf_ws =
         (options.prefill_attention_mode == PrefillAttentionMode::Sage2 &&
          options.prefill_sparse_minference &&
@@ -1124,11 +1264,18 @@ public:
         config, max_context,
         std::uint32_t(draft_config.target_layer_ids.size()), false,
         any_speculative, enable_attention_split, coupled, coupled, false, 0u,
-        primary_ws_rows, affine4_kv, 0u, enable_flash_nax_prefill,
-        enable_w4a8_ws, enable_minf_ws, false, enable_w4a4_ws);
+        primary_ws_rows, affine4_kv,
+        decoupled_kv_pool ? planned_kv_pool_pages : 0u,
+        enable_flash_nax_prefill, enable_w4a8_ws, enable_minf_ws, false,
+        enable_w4a4_ws, decoupled_kv_pool);
     std::uint64_t per_slot_extra_ws = 0;
     std::uint64_t per_slot_extra_state = 0;
+    std::uint64_t mtp_ws_per_slot = 0;
+    std::uint64_t mtp_state_per_slot = 0;
+    std::uint64_t mtp_verify_ws_per_slot = 0;
     std::uint64_t companion_weights = 0;
+    bool mtp_decouple = false;
+    std::uint32_t planned_mtp_kv_pages = 0u;
     if (speculative) {
       auto draft_memory = plan_dflash_forward_memory(draft_config, max_context);
       per_slot_extra_ws += draft_memory.workspace_bytes;
@@ -1146,23 +1293,68 @@ public:
           (2ULL * draft_config.vocabulary_size + draft_config.hidden_size) *
           draft_config.selector_rank * 4;
     } else if (mtp_enabled) {
-      auto mtp_memory =
-          plan_mtp_forward_memory(config, max_context, affine4_kv);
-      per_slot_extra_ws += mtp_memory.workspace_bytes;
-      per_slot_extra_state += mtp_memory.state_bytes;
-      memory.largest_buffer_bytes = std::max(memory.largest_buffer_bytes,
-                                             mtp_memory.largest_buffer_bytes);
-      if (ext_mtp_materialization.has_value()) {
-        companion_weights = ext_mtp_materialization->resident_bytes;
+      const std::uint64_t mtp_page_b = kv_page_bytes(
+          kv_format, 64u, std::uint32_t(config.num_key_value_heads),
+          std::uint32_t(config.head_dim));
+      const std::uint64_t full_mtp_slab_bytes =
+          std::uint64_t(logical_kv_pages) * mtp_page_b;
+      mtp_decouple =
+          decoupled_kv_pool || (full_mtp_slab_bytes > (1536ULL << 20));
+      if (mtp_decouple) {
+        const std::uint32_t mtp_base_pages =
+            (decoupled_kv_pool && planned_kv_pool_pages > 0u)
+                ? std::max<std::uint32_t>(planned_kv_pool_pages, 8u)
+                : std::max<std::uint32_t>(
+                      256u,
+                      (prelim_kv_res.resolved_budget_tokens +
+                       prelim_kv_res.resolved_reserve_tokens + 63u) /
+                              64u +
+                          32u);
+        const std::uint64_t max_mtp_2gib_pages =
+            mtp_page_b > 0ULL
+                ? std::min<std::uint64_t>(
+                      context.capabilities().max_buffer_length,
+                      1536ULL << 20) /
+                      mtp_page_b
+                : UINT64_MAX;
+        planned_mtp_kv_pages = std::uint32_t(std::min<std::uint64_t>(
+            {std::uint64_t(logical_kv_pages), std::uint64_t(mtp_base_pages),
+             std::max<std::uint64_t>(16ULL, max_mtp_2gib_pages)}));
+        if (planned_mtp_kv_pages >= logical_kv_pages) {
+          mtp_decouple = false;
+          planned_mtp_kv_pages = 0u;
+        }
       }
-      if (enable_gpu_verify) {
-        const auto verify_bytes = target_gpu_verify_workspace_bytes(
-            std::uint32_t(config.vocab_size), sampling_contract);
-        per_slot_extra_ws += verify_bytes;
-        memory.largest_buffer_bytes =
-            std::max(memory.largest_buffer_bytes, verify_bytes);
+      try {
+        auto mtp_memory = plan_mtp_forward_memory(
+            config, max_context, affine4_kv, planned_mtp_kv_pages,
+            mtp_decouple);
+        mtp_ws_per_slot = mtp_memory.workspace_bytes;
+        mtp_state_per_slot = mtp_memory.state_bytes;
+        per_slot_extra_ws += mtp_ws_per_slot;
+        per_slot_extra_state += mtp_state_per_slot;
+        memory.largest_buffer_bytes = std::max(
+            memory.largest_buffer_bytes, mtp_memory.largest_buffer_bytes);
+        if (ext_mtp_materialization.has_value()) {
+          companion_weights = ext_mtp_materialization->resident_bytes;
+        }
+        if (enable_gpu_verify) {
+          mtp_verify_ws_per_slot = target_gpu_verify_workspace_bytes(
+              std::uint32_t(config.vocab_size), sampling_contract);
+          per_slot_extra_ws += mtp_verify_ws_per_slot;
+          memory.largest_buffer_bytes =
+              std::max(memory.largest_buffer_bytes, mtp_verify_ws_per_slot);
+        }
+      } catch (const std::overflow_error &) {
+        mtp_enabled = false;
+        slot_mtp_enabled = false;
+        any_speculative = speculative;
+        mtp_decouple = false;
+        planned_mtp_kv_pages = 0u;
+        load_fallback_reason = "mtp_disabled_buffer_limit";
       }
     }
+    this->mtp_decoupled_kv_pool = mtp_decouple;
     std::vector<ModelComponent> main_components{ModelComponent::text};
     if (mtp_enabled && !ext_mtp_path.has_value()) {
       main_components.push_back(ModelComponent::mtp);
@@ -1172,17 +1364,6 @@ public:
                                    {.components = main_components,
                                     .require_verified_payload = false});
 
-    const std::uint32_t logical_kv_pages = (max_context + 63u) / 64u;
-    const std::uint64_t kv_page_b =
-        config.full_attention_layers() > 0
-            ? kv_page_bytes(kv_format, 64u,
-                            std::uint32_t(config.num_key_value_heads),
-                            std::uint32_t(config.head_dim))
-            : 0ULL;
-    const std::uint64_t kv_projs =
-        2ULL * std::uint64_t(config.full_attention_layers());
-    const std::uint64_t per_page_all_layers = kv_page_b * kv_projs;
-
     if (options.max_concurrency > 1) {
       // Secondary slots share slot[0]'s 1024-row prefill workspace AND slot[0]'s
       // physical KV slabs (allocating only 16-row decode/verify scratch + GDN state).
@@ -1190,13 +1371,17 @@ public:
           config, max_context,
           std::uint32_t(draft_config.target_layer_ids.size()), false,
           any_speculative, enable_attention_split, coupled, coupled, false, 0u,
-          16u, affine4_kv, 0u, enable_flash_nax_prefill);
+          16u, affine4_kv, decoupled_kv_pool ? planned_kv_pool_pages : 0u,
+          enable_flash_nax_prefill, false, false, false, false,
+          decoupled_kv_pool);
       const auto extra_count = std::uint64_t(options.max_concurrency - 1);
       memory.workspace_bytes +=
           per_slot_extra_ws +
           extra_count * (secondary.workspace_bytes + per_slot_extra_ws);
+      const std::uint32_t sec_kv_pages =
+          decoupled_kv_pool ? planned_kv_pool_pages : (logical_kv_pages + 1u);
       const std::uint64_t secondary_kv_slabs =
-          std::uint64_t(logical_kv_pages + 1u) * per_page_all_layers;
+          std::uint64_t(sec_kv_pages) * per_page_all_layers;
       const std::uint64_t secondary_state_only =
           secondary.state_bytes >= secondary_kv_slabs
               ? (secondary.state_bytes - secondary_kv_slabs)
@@ -1238,20 +1423,67 @@ public:
             base_budget.runtime_reserve_bytes;
 
     std::uint32_t shared_kv_pages = 0u;
-    {
+    if (decoupled_kv_pool) {
+      shared_kv_pages = planned_kv_pool_pages;
       const std::uint64_t cache_budget = prefix_budget(options);
-      std::uint64_t override_kv_tok = 0;
-      if (const auto kv_it = options.path_overrides.find("kv_pool_tokens");
-          kv_it != options.path_overrides.end()) {
-        override_kv_tok = std::strtoull(kv_it->second.c_str(), nullptr, 10);
-      } else if (const char *env_kv = std::getenv("OMLX_M5_KV_POOL_TOKENS")) {
-        override_kv_tok = std::strtoull(env_kv, nullptr, 10);
+      if (override_kv_tok == 0ULL && cache_budget > 0 &&
+          per_page_all_layers > 0ULL && logical_kv_pages > planned_kv_pool_pages + 1u) {
+        const std::uint64_t budget_pages = cache_budget / per_page_all_layers;
+        const std::uint64_t avail_ws =
+            (base_budget.available_bytes > base_required_bytes)
+                ? (base_budget.available_bytes - base_required_bytes)
+                : 0ULL;
+        const std::uint64_t ws_cap_pages =
+            (avail_ws / 2ULL) / per_page_all_layers;
+        const std::uint64_t max_decoupled_extra =
+            std::uint64_t(logical_kv_pages - 1u - planned_kv_pool_pages);
+        const std::uint64_t extra_pages = std::min<std::uint64_t>(
+            {budget_pages, ws_cap_pages, max_decoupled_extra});
+        if (extra_pages > 0ULL) {
+          shared_kv_pages = std::uint32_t(
+              std::min<std::uint64_t>(
+                  std::uint64_t(planned_kv_pool_pages) + extra_pages,
+                  std::uint64_t(logical_kv_pages - 1u)));
+        }
       }
+      if (kv_page_b > 0ULL) {
+        const auto max_safe =
+            std::min<std::uint64_t>(context.capabilities().max_buffer_length,
+                                    2ULL << 30) /
+            kv_page_b;
+        if (max_safe >= 8ULL) {
+          shared_kv_pages = std::min<std::uint32_t>(
+              shared_kv_pages, std::uint32_t(max_safe));
+        }
+      }
+      if (shared_kv_pages > planned_kv_pool_pages &&
+          per_page_all_layers > 0ULL) {
+        memory.state_bytes +=
+            std::uint64_t(shared_kv_pages - planned_kv_pool_pages) *
+            per_page_all_layers;
+        memory.largest_buffer_bytes = std::max(
+            memory.largest_buffer_bytes,
+            std::uint64_t(shared_kv_pages) * kv_page_b);
+      }
+    } else {
+      const std::uint64_t cache_budget = prefix_budget(options);
       if (override_kv_tok > 0) {
         shared_kv_pages = std::max<std::uint32_t>(
             logical_kv_pages + 1u,
             std::uint32_t((override_kv_tok + 63ULL) / 64ULL));
       } else {
+        if (const auto init_it = options.path_overrides.find("initial_cache_blocks");
+            init_it != options.path_overrides.end()) {
+          const auto init_blocks =
+              std::strtoull(init_it->second.c_str(), nullptr, 10);
+          if (init_blocks > 0) {
+            const std::uint64_t desired_init =
+                std::uint64_t(logical_kv_pages) + 1ULL + init_blocks;
+            shared_kv_pages = std::max<std::uint32_t>(
+                shared_kv_pages,
+                std::uint32_t(std::min<std::uint64_t>(desired_init, UINT32_MAX - 1)));
+          }
+        }
         if (options.max_concurrency > 1) {
           const auto b_slots = std::uint32_t(options.max_concurrency);
           shared_kv_pages = std::min<std::uint32_t>(
@@ -1294,57 +1526,104 @@ public:
               shared_kv_pages, std::uint32_t(max_safe));
         }
       }
+      if (shared_kv_pages > logical_kv_pages + 1u && per_page_all_layers > 0ULL) {
+        memory.state_bytes +=
+            std::uint64_t(shared_kv_pages - (logical_kv_pages + 1u)) *
+            per_page_all_layers;
+        memory.largest_buffer_bytes = std::max(
+            memory.largest_buffer_bytes,
+            std::uint64_t(shared_kv_pages) * kv_page_b);
+      }
     }
-    if (shared_kv_pages > logical_kv_pages + 1u && per_page_all_layers > 0ULL) {
-      memory.state_bytes +=
-          std::uint64_t(shared_kv_pages - (logical_kv_pages + 1u)) *
-          per_page_all_layers;
-      memory.largest_buffer_bytes = std::max(
-          memory.largest_buffer_bytes,
-          std::uint64_t(shared_kv_pages) * kv_page_b);
-    }
-    if (mtp_enabled && prefix_cache.enabled()) {
+    std::uint64_t mtp_shared_extra_bytes = 0ULL;
+    if (mtp_enabled && (prefix_cache.enabled() || mtp_decouple)) {
       // Enable CoW shared MTP KV arena for BOTH B=1 (multi-conversation /
-      // pinned-prefix retention) and B>=2 (cross-slot sharing), sized to cover
-      // all active slots plus target prefix-cache headroom so MTP pages do not
-      // starve before target KV pages.
+      // pinned-prefix retention / decoupled 1M streaming) and B>=2 (cross-slot
+      // sharing), strictly clamped to Apple10's 2 GiB single-buffer ICB limit.
       const auto slots = std::uint64_t(options.max_concurrency);
-      const std::uint64_t logical_pages = std::uint64_t(logical_kv_pages);
       const std::uint64_t mtp_page_bytes = kv_page_bytes(
           kv_format, 64U, std::uint32_t(config.num_key_value_heads),
           std::uint32_t(config.head_dim));
-      const std::uint64_t min_shared_pages = slots * (logical_pages + 1ULL);
-      const std::uint64_t target_extra_pages =
-          (shared_kv_pages > logical_kv_pages + 1u)
-              ? std::uint64_t(shared_kv_pages - (logical_kv_pages + 1u))
-              : 0ULL;
       const auto buffer_limit = std::min<std::uint64_t>(
-          context.capabilities().max_buffer_length, 8ULL << 30);
-      if (mtp_page_bytes > 0ULL && min_shared_pages <= buffer_limit / mtp_page_bytes) {
+          context.capabilities().max_buffer_length, 2ULL << 30);
+      if (mtp_page_bytes > 0ULL) {
         const std::uint64_t max_buf_pages = buffer_limit / mtp_page_bytes;
-        const std::uint64_t target_added_bytes =
-            (shared_kv_pages > logical_kv_pages + 1u && per_page_all_layers > 0ULL)
-                ? std::uint64_t(shared_kv_pages - (logical_kv_pages + 1u)) *
-                      per_page_all_layers
-                : 0ULL;
-        const std::uint64_t used_before_mtp_extra =
-            base_required_bytes + target_added_bytes;
-        const std::uint64_t avail_for_mtp =
-            base_budget.available_bytes > used_before_mtp_extra
-                ? (base_budget.available_bytes - used_before_mtp_extra)
-                : 0ULL;
-        const std::uint64_t baseline_mtp_pages = slots * logical_pages;
-        const std::uint64_t max_ws_pages =
-            baseline_mtp_pages + avail_for_mtp / (2ULL * mtp_page_bytes);
-        const std::uint64_t desired_pages = std::min<std::uint64_t>(
-            {min_shared_pages + target_extra_pages, max_buf_pages,
-             std::max(min_shared_pages, max_ws_pages)});
-        if (desired_pages >= min_shared_pages && desired_pages <= UINT32_MAX - 1) {
-          mtp_shared_kv_pages = std::uint32_t(desired_pages);
-          memory.state_bytes +=
-              2ULL * (desired_pages - baseline_mtp_pages) * mtp_page_bytes;
-          memory.largest_buffer_bytes = std::max(
-              memory.largest_buffer_bytes, desired_pages * mtp_page_bytes);
+        if (mtp_decouple) {
+          const std::uint64_t baseline_mtp_pages =
+              slots * std::uint64_t(planned_mtp_kv_pages);
+          std::uint64_t desired_pages = std::max<std::uint64_t>(
+              std::uint64_t(planned_mtp_kv_pages), 16ULL);
+          if (prefix_cache.enabled()) {
+            const std::uint64_t target_added_bytes =
+                (shared_kv_pages > planned_kv_pool_pages &&
+                 per_page_all_layers > 0ULL)
+                    ? std::uint64_t(shared_kv_pages - planned_kv_pool_pages) *
+                          per_page_all_layers
+                    : 0ULL;
+            const std::uint64_t used_before_mtp_extra =
+                base_required_bytes + target_added_bytes;
+            const std::uint64_t avail_for_mtp =
+                base_budget.available_bytes > used_before_mtp_extra
+                    ? (base_budget.available_bytes - used_before_mtp_extra)
+                    : 0ULL;
+            const std::uint64_t max_ws_pages =
+                baseline_mtp_pages + avail_for_mtp / (2ULL * mtp_page_bytes);
+            const std::uint64_t cache_headroom_pages =
+                std::uint64_t(planned_mtp_kv_pages) * (slots + 1ULL) + 32ULL;
+            desired_pages = std::max<std::uint64_t>(
+                desired_pages,
+                std::min<std::uint64_t>({cache_headroom_pages,
+                                         std::uint64_t(logical_kv_pages),
+                                         max_ws_pages}));
+          }
+          desired_pages = std::min<std::uint64_t>(
+              desired_pages, std::max<std::uint64_t>(16ULL, max_buf_pages));
+          if (desired_pages >= 8ULL && desired_pages <= UINT32_MAX - 1) {
+            mtp_shared_kv_pages = std::uint32_t(desired_pages);
+            if (desired_pages > baseline_mtp_pages) {
+              mtp_shared_extra_bytes =
+                  2ULL * (desired_pages - baseline_mtp_pages) * mtp_page_bytes;
+              memory.state_bytes += mtp_shared_extra_bytes;
+            }
+            memory.largest_buffer_bytes = std::max(
+                memory.largest_buffer_bytes, desired_pages * mtp_page_bytes);
+          }
+        } else {
+          const std::uint64_t logical_pages = std::uint64_t(logical_kv_pages);
+          const std::uint64_t min_shared_pages = slots * (logical_pages + 1ULL);
+          const std::uint64_t target_extra_pages =
+              (shared_kv_pages > logical_kv_pages + 1u)
+                  ? std::uint64_t(shared_kv_pages - (logical_kv_pages + 1u))
+                  : 0ULL;
+          if (min_shared_pages <= max_buf_pages) {
+            const std::uint64_t target_added_bytes =
+                (shared_kv_pages > logical_kv_pages + 1u &&
+                 per_page_all_layers > 0ULL)
+                    ? std::uint64_t(shared_kv_pages - (logical_kv_pages + 1u)) *
+                          per_page_all_layers
+                    : 0ULL;
+            const std::uint64_t used_before_mtp_extra =
+                base_required_bytes + target_added_bytes;
+            const std::uint64_t avail_for_mtp =
+                base_budget.available_bytes > used_before_mtp_extra
+                    ? (base_budget.available_bytes - used_before_mtp_extra)
+                    : 0ULL;
+            const std::uint64_t baseline_mtp_pages = slots * logical_pages;
+            const std::uint64_t max_ws_pages =
+                baseline_mtp_pages + avail_for_mtp / (2ULL * mtp_page_bytes);
+            const std::uint64_t desired_pages = std::min<std::uint64_t>(
+                {min_shared_pages + target_extra_pages, max_buf_pages,
+                 std::max(min_shared_pages, max_ws_pages)});
+            if (desired_pages >= min_shared_pages &&
+                desired_pages <= UINT32_MAX - 1) {
+              mtp_shared_kv_pages = std::uint32_t(desired_pages);
+              mtp_shared_extra_bytes =
+                  2ULL * (desired_pages - baseline_mtp_pages) * mtp_page_bytes;
+              memory.state_bytes += mtp_shared_extra_bytes;
+              memory.largest_buffer_bytes = std::max(
+                  memory.largest_buffer_bytes, desired_pages * mtp_page_bytes);
+            }
+          }
         }
       }
     }
@@ -1357,6 +1636,41 @@ public:
         std::uint64_t(options.max_concurrency - 1) *
         budget.runtime_reserve_bytes; // per-slot ICB/pipeline parameter room
     budget.fits = budget.required_bytes <= budget.available_bytes;
+    if (!budget.fits && mtp_enabled) {
+      // Graceful 1M / tight-UMA degradation: drop optional MTP speculative head
+      // and fall back cleanly to AR rather than aborting model load.
+      const auto slots = std::uint64_t(options.max_concurrency);
+      const std::uint64_t drop_ws =
+          slots * (mtp_ws_per_slot + mtp_verify_ws_per_slot);
+      const std::uint64_t drop_state =
+          slots * mtp_state_per_slot + mtp_shared_extra_bytes;
+      memory.workspace_bytes = memory.workspace_bytes > drop_ws
+                                   ? (memory.workspace_bytes - drop_ws)
+                                   : 0ULL;
+      memory.state_bytes = memory.state_bytes > drop_state
+                               ? (memory.state_bytes - drop_state)
+                               : 0ULL;
+      companion_weights = 0ULL;
+      mtp_enabled = false;
+      slot_mtp_enabled = false;
+      any_speculative = speculative;
+      mtp_shared_kv_pages = 0u;
+      mtp_decouple = false;
+      this->mtp_decoupled_kv_pool = false;
+      load_fallback_reason = "mtp_disabled_memory_budget";
+      main_components = {ModelComponent::text};
+      const auto ar_weights =
+          plan_model_materialization(*artifact, context,
+                                     {.components = main_components,
+                                      .require_verified_payload = false});
+      budget = qwen_load_budget(ar_weights.resident_bytes + est_lora_bytes,
+                                memory, effective_ws_limit,
+                                context.current_allocated_bytes());
+      budget.required_bytes +=
+          std::uint64_t(options.max_concurrency - 1) *
+          budget.runtime_reserve_bytes;
+      budget.fits = budget.required_bytes <= budget.available_bytes;
+    }
     if (!budget.fits)
       throw std::runtime_error(
           "native Qwen load exceeds Metal working-set budget: required=" +
@@ -1368,8 +1682,9 @@ public:
         plan_model_materialization(*artifact, context,
                                    {.components = main_components,
                                     .require_verified_payload = true});
-    const auto topology =
-        describe_qwen_topology(*artifact, config, layers, max_context, 64);
+    const auto topology = describe_qwen_topology(
+        *artifact, config, layers, max_context, 64,
+        rope_scaling_config.mode != RopeScalingMode::off);
     artifact_id = artifact->summary().source_repo + "@" +
                   artifact->summary().source_revision;
     route_table_id =
@@ -1433,6 +1748,10 @@ public:
         .ane_offload = (resolved_ane_mode != PrefillAneMode::Off),
         .ane_mode = resolved_ane_mode,
         .artifact_digest = model_digest,
+        .kv_accel_config = kv_accel_config,
+        .kv_accel_nvme_ready = kv_accel_nvme_ready,
+        .rope_scaling_config = rope_scaling_config,
+        .allow_decoupled_kv_pool = decoupled_kv_pool,
     };
     QwenPrefillOptions secondary_prefill_opts = primary_prefill_opts;
     secondary_prefill_opts.cache_blend = false;
@@ -1445,6 +1764,19 @@ public:
         slot_batch_enabled, moe_route, lin_policy, sampling_contract,
         attn_policy, false, slot_kv_dtype, nullptr, enable_flash_nax_prefill,
         shared_kv_pages, merged_lora, bypass_lora, primary_prefill_opts);
+    kv_accel_resolution = program->kv_accel_resolution();
+    kv_arch_adapter_name = std::string(program->kv_arch_adapter().name());
+    if (kv_accel_resolution.p1_actkv_enabled) {
+      slot_actkv_managers.reserve(std::size_t(options.max_concurrency));
+      slot_pending_cold_pages.resize(std::size_t(options.max_concurrency));
+      slot_kv_active_ceiling_pages.assign(std::size_t(options.max_concurrency),
+                                          0U);
+      for (int s_idx = 0; s_idx < options.max_concurrency; ++s_idx) {
+        slot_actkv_managers.push_back(std::make_unique<ActKvLiteManager>(
+            kv_accel_config, kv_accel_resolution.resolved_budget_tokens,
+            kv_accel_resolution.resolved_reserve_tokens, 64U));
+      }
+    }
 
     std::string draft_digest = "none";
     std::string ext_mtp_digest;
@@ -1524,7 +1856,7 @@ public:
           program->normalization_weight_offset(), libraries,
           enable_m4_short_routes, lin_policy, sampling_contract, slot_kv_dtype,
           &layers, &weights, nullptr, nullptr, mtp_shared_kv_pages,
-          mtp_rotation_basis);
+          mtp_rotation_basis, rope_scaling_config, mtp_decoupled_kv_pool);
       route_table_id += "+mtp-forward-v1:k" + std::to_string(mtp_draft_tokens);
       route_table_id += gpu_verifier
                             ? ":verify-gpu-" + gpu_family_tag
@@ -1587,7 +1919,8 @@ public:
             slot_short_routes, lin_policy, sampling_contract, slot_kv_dtype,
             &layers, &weights, &program->trunk_hidden_buffer(),
             mtp_shared_kv_pages != 0U ? mtp.get() : nullptr, 0U,
-            slot_mtp_rotation_basis);
+            slot_mtp_rotation_basis, rope_scaling_config,
+            mtp_decoupled_kv_pool);
       }
     }
 
@@ -1651,9 +1984,34 @@ public:
     }
     append_prefill_execution_identity_fields(options, execution_fields,
                                              effective_linear_mode);
+    append_kv_accel_execution_identity_fields(options, execution_fields);
+    append_rope_scaling_execution_identity_fields(options, execution_fields);
     execution_identity = execution_identity_digest(execution_fields);
     for (std::size_t index = 0; index < occupied.size(); ++index)
       program_at(index).bind_execution_identity(execution_identity);
+
+    if (kv_accel_resolution.p2_session_offload_enabled && nvme_tier != nullptr &&
+        nvme_tier->ready()) {
+      prefix_cache.attach_nvme_tier(
+          nvme_tier.get(),
+          [this](const MtpPrefixCheckpoint &ckpt) -> std::vector<std::byte> {
+            if (!mtp) {
+              return {};
+            }
+            return mtp->serialize_prefix_checkpoint(ckpt);
+          });
+    }
+    if (kv_accel_resolution.p2_page_recall_enabled && nvme_tier != nullptr &&
+        nvme_tier->ready()) {
+      nvme_tier->set_page_eviction_callback([this](std::uint64_t slot_id) {
+        std::scoped_lock lock(kv_accel_cold_mutex);
+        for (auto &mgr : slot_actkv_managers) {
+          if (mgr) {
+            mgr->remove_cold_page_by_slot(slot_id);
+          }
+        }
+      });
+    }
 
     if (options.prefill_cache_blend) {
       const std::uint64_t blend_budget = std::min<std::uint64_t>(
@@ -1668,7 +2026,7 @@ public:
           prefill_ane_mode_to_string(resolved_ane_mode));
     }
 
-    if (cache_budget_bytes) {
+    if (cache_budget_bytes || prefix_cache.nvme_tier_active()) {
       anchor_logits.emplace(
           context.make_buffer(std::uint64_t(config.vocab_size) * 2));
       if (coupled) {
@@ -1708,9 +2066,34 @@ public:
         .num_experts = std::uint32_t(config.num_experts),
         .experts_per_token = std::uint32_t(config.num_experts_per_token),
     });
+    auto priority_mode = ContendedPrefillScheduler::PriorityMode::Balanced;
+    if (const auto pit = options.path_overrides.find("concurrent_priority");
+        pit != options.path_overrides.end()) {
+      if (pit->second == "prefill") {
+        priority_mode = ContendedPrefillScheduler::PriorityMode::Prefill;
+      } else if (pit->second == "decode") {
+        priority_mode = ContendedPrefillScheduler::PriorityMode::Decode;
+      }
+    }
+    if (const auto cit = options.path_overrides.find("chunked_prefill");
+        cit != options.path_overrides.end()) {
+      chunked_prefill_enabled = (cit->second != "off");
+    }
+    if (const auto sz_it = options.path_overrides.find("prefill_chunk_size");
+        sz_it != options.path_overrides.end()) {
+      const auto v = std::strtoull(sz_it->second.c_str(), nullptr, 10);
+      if (v >= 64 && v <= 4096) {
+        configured_prefill_chunk_size = std::uint32_t(v);
+      }
+    }
+    if (const auto lpit = options.path_overrides.find("long_prompt_handling");
+        lpit != options.path_overrides.end()) {
+      long_prompt_speed_priority = (lpit->second == "speed");
+    }
     scheduler = ContendedPrefillScheduler(
         std::size_t(options.max_concurrency),
-        std::uint32_t(config.hidden_size));
+        std::uint32_t(config.hidden_size),
+        priority_mode);
   }
 
   struct ExtraSlot {
@@ -1763,6 +2146,17 @@ public:
   }
 
   ~NativeQwenState() {
+    for (auto &pending_vec : slot_pending_cold_pages) {
+      for (auto &pw : pending_vec) {
+        if (pw.handle_future.valid()) {
+          try {
+            (void)pw.handle_future.get();
+          } catch (...) {
+          }
+        }
+      }
+      pending_vec.clear();
+    }
     try {
       if (program) {
         program->abort_verify();
@@ -1772,6 +2166,14 @@ public:
             [this](std::size_t s) -> QwenForward & { return program_at(s); });
       }
     } catch (...) {
+    }
+    prefix_cache.detach_nvme_tier();
+    if (nvme_tier) {
+      try {
+        nvme_tier->set_page_eviction_callback({});
+        nvme_tier->shutdown();
+      } catch (...) {
+      }
     }
   }
 
@@ -1828,8 +2230,80 @@ public:
                                 : sampling_contract;
   }
 
+  [[nodiscard]] EffectiveRopeScaling
+  resolve_session_rope_scaling(std::size_t prompt_len) const noexcept {
+    return resolve_effective_rope_scaling(
+        rope_scaling_config, static_cast<std::uint32_t>(prompt_len),
+        static_cast<std::uint32_t>(config.max_position_embeddings),
+        max_context_tokens);
+  }
+
+  [[nodiscard]] std::string
+  session_execution_identity_for(const EffectiveRopeScaling &scaling) const {
+    if (rope_scaling_config.mode == RopeScalingMode::off) {
+      return execution_identity;
+    }
+    return execution_identity + ":rope=" + rope_scaling_cache_tag(scaling);
+  }
+
+  struct PendingColdPageWrite {
+    ColdKvPageSummary summary;
+    std::future<NvmePageHandle> handle_future;
+  };
+
+  void harvest_cold_page_writes(std::size_t slot_idx, bool wait_all) {
+    if (slot_idx >= slot_pending_cold_pages.size() ||
+        slot_idx >= slot_actkv_managers.size() ||
+        !slot_actkv_managers[slot_idx]) {
+      return;
+    }
+    auto &vec = slot_pending_cold_pages[slot_idx];
+    if (vec.empty()) {
+      return;
+    }
+    std::vector<PendingColdPageWrite> remaining;
+    remaining.reserve(vec.size());
+    for (auto &pw : vec) {
+      if (!pw.handle_future.valid()) {
+        continue;
+      }
+      if (!wait_all && pw.handle_future.wait_for(std::chrono::seconds(0)) !=
+                           std::future_status::ready) {
+        remaining.push_back(std::move(pw));
+        continue;
+      }
+      try {
+        const NvmePageHandle h = pw.handle_future.get();
+        if (h.valid()) {
+          pw.summary.nvme_handle = h;
+          std::scoped_lock lock(kv_accel_cold_mutex);
+          slot_actkv_managers[slot_idx]->register_cold_page(
+              std::move(pw.summary));
+        }
+      } catch (...) {
+      }
+    }
+    vec = std::move(remaining);
+  }
+
   SamplingContract sampling_contract = SamplingContract::LegacyRejectionV1;
   bool rolling_prefix_cache = false;
+  bool chunked_prefill_enabled = true;
+  std::uint32_t configured_prefill_chunk_size = 0;
+  bool long_prompt_speed_priority = false;
+  KvAccelConfig kv_accel_config{};
+  RopeScalingConfig rope_scaling_config{};
+  std::uint32_t max_context_tokens = 0;
+  bool allow_decoupled_kv_pool = false;
+  bool mtp_decoupled_kv_pool = false;
+  std::string load_fallback_reason;
+  std::string kv_arch_adapter_name;
+  KvAccelResolution kv_accel_resolution{};
+  std::unique_ptr<NvmeKvTier> nvme_tier;
+  mutable std::mutex kv_accel_cold_mutex;
+  std::vector<std::unique_ptr<ActKvLiteManager>> slot_actkv_managers;
+  std::vector<std::vector<PendingColdPageWrite>> slot_pending_cold_pages;
+  std::vector<std::uint32_t> slot_kv_active_ceiling_pages;
   ExecutionIdentityFields execution_fields;
   std::string execution_identity;
   std::uint64_t cache_budget_bytes = 0;
@@ -2040,13 +2514,85 @@ public:
     for (auto token : request_.prompt_tokens)
       prompt_.push_back(std::uint32_t(token));
 
+    session_rope_scaling_ = owner_.resolve_session_rope_scaling(prompt_.size());
+    session_execution_identity_ =
+        owner_.session_execution_identity_for(session_rope_scaling_);
+    program().configure_rope_scaling(session_rope_scaling_);
+    if (mtp()) {
+      mtp()->configure_rope_scaling(session_rope_scaling_);
+    }
+    if (owner_.kv_accel_resolution.p1_actkv_enabled &&
+        slot_ < owner_.slot_actkv_managers.size() &&
+        owner_.slot_actkv_managers[slot_] != nullptr) {
+      std::scoped_lock lock(owner_.kv_accel_cold_mutex);
+      owner_.slot_actkv_managers[slot_]->set_active_rope_scaling(
+          session_rope_scaling_.mode, session_rope_scaling_.effective_factor);
+    }
+    {
+      std::scoped_lock lock(backend_.stats_mutex_);
+      backend_.backend_stats_.rope_scaling_mode =
+          std::string(rope_scaling_mode_to_string(session_rope_scaling_.mode));
+      backend_.backend_stats_.rope_yarn_factor_effective =
+          session_rope_scaling_.effective_factor;
+      backend_.backend_stats_.rope_yarn_active = session_rope_scaling_.active;
+    }
+
     bool prefix_same_slot = false;
     bool restored_mtp_prefix = false;
     if (owner_.prefix_cache.enabled()) {
       const auto match = owner_.prefix_cache.find_best(
-          owner_.execution_identity, prompt_, owner_.effective_prefill_contract(),
+          session_execution_identity_, prompt_,
+          owner_.effective_prefill_contract(),
           owner_.mtp_shared_kv_pages != 0U);
-      if (match.has_value()) {
+      std::optional<SharedPrefixCache<SamplingKey>::ColdMatchResult> cold_match;
+      if (owner_.kv_accel_resolution.p2_session_offload_enabled &&
+          owner_.prefix_cache.nvme_tier_active()) {
+        cold_match = owner_.prefix_cache.find_best_cold(
+            session_execution_identity_, prompt_,
+            owner_.effective_prefill_contract(),
+            owner_.mtp_shared_kv_pages != 0U);
+      }
+      bool restored_from_cold = false;
+      if (cold_match.has_value() &&
+          (!match.has_value() ||
+           cold_match->matched_tokens > match->matched_tokens)) {
+        auto cold = owner_.prefix_cache.restore_cold_into_slot(
+            cold_match->session_key, slot_,
+            [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); });
+        if (cold.restored) {
+          restored_from_cold = true;
+          prefix_same_slot = false;
+          offset_ = cold.tokens.size();
+          if (cold.has_mtp && mtp() != nullptr && !cold.mtp_serialized.empty()) {
+            try {
+              restored_mtp_prefix = mtp()->restore_serialized_prefix(
+                  cold.mtp_serialized, std::uint32_t(offset_ - 1U));
+            } catch (...) {
+              restored_mtp_prefix = false;
+            }
+          }
+          matched_tokens_ = offset_;
+          matched_entry_id_ = 0;
+          matched_pinned_prefix_ = false;
+          committed_tokens_ = std::move(cold.tokens);
+          if (offset_ == prompt_.size()) {
+            if (!request_.sampling.has_penalties() &&
+                cold.sampled_key == make_sampling_key(request_.sampling)) {
+              step_.token = cold.sampled_token;
+            } else {
+              pending_anchor_logits_ = std::move(cold.last_logits);
+              needs_anchor_resample_ = true;
+            }
+          }
+          std::scoped_lock lock(backend_.stats_mutex_);
+          ++backend_.backend_stats_.prefix_hits;
+          if (offset_ < prompt_.size())
+            ++backend_.backend_stats_.prefix_partial_hits;
+          backend_.backend_stats_.prefix_restored_tokens += offset_;
+          ++backend_.backend_stats_.kvmem_session_restores_total;
+        }
+      }
+      if (!restored_from_cold && match.has_value()) {
         bool cross_slot = false;
         auto &hit = owner_.prefix_cache.restore_into_slot(
             match->entry_index, slot_,
@@ -2078,7 +2624,7 @@ public:
         if (offset_ < prompt_.size())
           ++backend_.backend_stats_.prefix_partial_hits;
         backend_.backend_stats_.prefix_restored_tokens += offset_;
-      } else {
+      } else if (!restored_from_cold) {
         program().reset();
         matched_entry_id_ = 0;
         committed_tokens_.clear();
@@ -2090,6 +2636,18 @@ public:
       program().reset();
       matched_entry_id_ = 0;
       committed_tokens_.clear();
+    }
+    if (owner_.kv_accel_resolution.p1_actkv_enabled &&
+        slot_ < owner_.slot_actkv_managers.size() &&
+        owner_.slot_actkv_managers[slot_] != nullptr) {
+      if (slot_ < owner_.slot_kv_active_ceiling_pages.size()) {
+        owner_.slot_kv_active_ceiling_pages[slot_] = 0U;
+      }
+      if (!prefix_same_slot) {
+        owner_.harvest_cold_page_writes(slot_, true);
+        std::scoped_lock lock(owner_.kv_accel_cold_mutex);
+        owner_.slot_actkv_managers[slot_]->reset();
+      }
     }
     if (draft()) {
       sync_draft_target_ring(*draft(), program().feature_ring_rows());
@@ -2211,17 +2769,37 @@ public:
         return operation();
       } catch (const std::overflow_error &error) {
         if (std::string_view(error.what()) !=
-                "KV physical page pool exhausted" ||
-            !owner_.prefix_cache.evict_for_page_pressure(
+            "KV physical page pool exhausted") {
+          throw;
+        }
+        if (owner_.prefix_cache.evict_for_page_pressure(
                 slot_, [&](std::size_t s) -> QwenForward & {
                   return owner_.program_at(s);
                 })) {
-          throw;
+          std::scoped_lock lock(backend_.stats_mutex_);
+          ++backend_.backend_stats_.prefix_evictions;
+          backend_.backend_stats_.prefix_pinned_entries =
+              owner_.prefix_cache.pinned_count();
+          continue;
         }
-        std::scoped_lock lock(backend_.stats_mutex_);
-        ++backend_.backend_stats_.prefix_evictions;
-        backend_.backend_stats_.prefix_pinned_entries =
-            owner_.prefix_cache.pinned_count();
+        if (owner_.kv_accel_resolution.p1_actkv_enabled &&
+            !pending_verify_ && !pending_mtp_verify_ &&
+            !in_flight_ar_.has_value() && !in_flight_prefill_.has_value() &&
+            !in_flight_commit_.has_value()) {
+          if (auto *pool = program().kv_page_pool();
+              pool != nullptr && pool->active_pages() > 0U) {
+            const std::uint32_t before = pool->active_pages();
+            const std::uint32_t target =
+                before > 4U ? (before - std::max<std::uint32_t>(2U, before / 4U))
+                            : 1U;
+            maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillChunk,
+                                        target);
+            if (pool->active_pages() < before) {
+              continue;
+            }
+          }
+        }
+        throw;
       }
     }
   }
@@ -2280,8 +2858,8 @@ public:
     step_.token = owner_.sample_anchor(pending_anchor_logits_, prompt_.size(),
                                        sampling_);
     const auto skey = make_sampling_key(request_.sampling);
-    owner_.prefix_cache.update_anchor_sample(owner_.execution_identity, prompt_,
-                                             skey, step_.token);
+    owner_.prefix_cache.update_anchor_sample(session_execution_identity_,
+                                             prompt_, skey, step_.token);
     pending_anchor_logits_.clear();
     needs_anchor_resample_ = false;
   }
@@ -2328,6 +2906,9 @@ public:
     if (!owner_.prefix_cache.enabled() ||
         cancelled_->load(std::memory_order_acquire))
       return false;
+    if (const auto *pool = program().kv_page_pool();
+        pool != nullptr && pool->is_physical_decoupled())
+      return false;
     const std::size_t pre_tail = pre_tail_anchor_offset();
     if (pre_tail == 0 || next_offset != pre_tail || matched_tokens_ >= pre_tail)
       return false;
@@ -2360,7 +2941,7 @@ public:
     const bool pin_entry = should_pin_prefix(offset_);
     bool inserted = false;
     const auto evicted = owner_.prefix_cache.insert_checkpoint(
-        slot_, owner_.execution_identity, sub, SamplingKey{}, 0u, false,
+        slot_, session_execution_identity_, sub, SamplingKey{}, 0u, false,
         pin_entry,
         [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
         &inserted, 0, checkpoint_mtp(offset_));
@@ -2408,7 +2989,7 @@ public:
     const auto sub = std::span<const std::uint32_t>(prompt_).first(prefix_len);
     bool inserted = false;
     const auto evicted = owner_.prefix_cache.insert_checkpoint(
-        slot_, owner_.execution_identity, sub, SamplingKey{}, 0u,
+        slot_, session_execution_identity_, sub, SamplingKey{}, 0u,
         /*include_anchor_logits=*/false, /*pin_entry=*/false,
         [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
         &inserted, /*supersede_entry_id=*/matched_entry_id_,
@@ -2472,10 +3053,10 @@ public:
       return owner_.program_at(s);
     };
     (void)owner_.prefix_cache.release_unpinned_slot_entry_by_id(
-        prev_think, slot_, owner_.execution_identity, prog_fn);
+        prev_think, slot_, session_execution_identity_, prog_fn);
     if (prev_post != prev_think) {
       (void)owner_.prefix_cache.release_unpinned_slot_entry_by_id(
-          prev_post, slot_, owner_.execution_identity, prog_fn);
+          prev_post, slot_, session_execution_identity_, prog_fn);
     }
     owner_.slot_rolling_think_anchor_ids[slot_] = 0ULL;
     owner_.slot_rolling_post_ids[slot_] = 0ULL;
@@ -2500,7 +3081,7 @@ public:
     const bool pin_entry =
         !pre_tail_pinned_ && should_pin_prefix(prompt_.size());
     const auto evicted = owner_.prefix_cache.insert_checkpoint(
-        slot_, owner_.execution_identity, prompt_,
+        slot_, session_execution_identity_, prompt_,
         make_sampling_key(request_.sampling), step_.token, true, pin_entry,
         [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
         nullptr, 0, checkpoint_mtp(offset_));
@@ -2555,7 +3136,8 @@ public:
       seal_mtp_after_decode(pos);
     bool inserted = false;
     const auto evicted = owner_.prefix_cache.insert_checkpoint(
-        slot_, owner_.execution_identity, committed_tokens_, SamplingKey{}, 0u,
+        slot_, session_execution_identity_, committed_tokens_, SamplingKey{},
+        0u,
         /*include_anchor_logits=*/false, /*pin_entry=*/false,
         [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
         &inserted, /*supersede_entry_id=*/supersede_id, checkpoint_mtp(pos));
@@ -2593,8 +3175,343 @@ public:
     }
   }
 
+  [[nodiscard]] std::uint32_t kv_accel_evict_ceiling_pages() const noexcept {
+    if (!owner_.kv_accel_resolution.p1_actkv_enabled) {
+      return UINT32_MAX;
+    }
+    const std::uint32_t budget_pages =
+        (owner_.kv_accel_resolution.resolved_budget_tokens + 63U) / 64U;
+    if (slot_ < owner_.slot_kv_active_ceiling_pages.size()) {
+      return std::max(budget_pages, owner_.slot_kv_active_ceiling_pages[slot_]);
+    }
+    return budget_pages;
+  }
+
+  [[nodiscard]] bool kv_accel_eviction_due() const noexcept {
+    if (!owner_.kv_accel_resolution.p1_actkv_enabled) {
+      return false;
+    }
+    const auto *pool = program().kv_page_pool();
+    if (pool == nullptr) {
+      return false;
+    }
+    return pool->active_pages() > kv_accel_evict_ceiling_pages();
+  }
+
+  void maybe_run_kv_accel_boundary(
+      KvEvictionBoundary boundary,
+      std::uint32_t target_max_active_pages = 0U) {
+    if (!owner_.kv_accel_resolution.p1_actkv_enabled ||
+        boundary == KvEvictionBoundary::DraftVerifyInProgress) {
+      return;
+    }
+    if (slot_ >= owner_.slot_actkv_managers.size() ||
+        owner_.slot_actkv_managers[slot_] == nullptr) {
+      return;
+    }
+    auto *pool = program().kv_page_pool();
+    if (pool == nullptr || pool->active_pages() == 0U) {
+      return;
+    }
+    // Never mutate GPU kv_page_table while async GPU work is in flight.
+    if (in_flight_ar_.has_value() || in_flight_prefill_.has_value() ||
+        in_flight_commit_.has_value()) {
+      return;
+    }
+
+    auto &actkv = *owner_.slot_actkv_managers[slot_];
+    const std::uint32_t budget_pages = actkv.max_budget_pages();
+    const std::uint32_t hard_cap_pages =
+        (owner_.kv_accel_resolution.resolved_budget_tokens +
+         owner_.kv_accel_resolution.resolved_reserve_tokens + 63U) /
+        64U;
+
+    // Harvest pre-existing completed cold-page writes from PRIOR turns /
+    // earlier PrefillChunk boundaries BEFORE any eviction in this call, so
+    // pages evicted right now are never immediately harvested and re-recalled
+    // in the same boundary call. Block at PrefillEnd so recent streaming
+    // PrefillChunk writes (e.g. 50%/90% depth) are 100% visible to recall.
+    std::size_t pre_existing_cold_cnt = 0U;
+    if (owner_.kv_accel_resolution.p2_page_recall_enabled &&
+        owner_.nvme_tier != nullptr && owner_.nvme_tier->ready()) {
+      const bool wait_all_writes =
+          (boundary == KvEvictionBoundary::PrefillEnd);
+      owner_.harvest_cold_page_writes(slot_, wait_all_writes);
+      std::scoped_lock lock(owner_.kv_accel_cold_mutex);
+      pre_existing_cold_cnt = actkv.cold_page_count();
+    }
+
+    // At PrefillChunk / PrefillEnd, enforce the target/configured budget
+    // cleanly. During decode (VerifyCommit) and end-of-turn (TurnBoundary),
+    // respect the recalled page ceiling (<= Budget B + Reserve R) so recalled
+    // pages are not immediately re-evicted on the next decode token.
+    const bool is_prefill_chunk =
+        (boundary == KvEvictionBoundary::PrefillChunk);
+    const bool allow_evict =
+        is_prefill_chunk || (boundary == KvEvictionBoundary::PrefillEnd) ||
+        (pool->active_pages() > kv_accel_evict_ceiling_pages());
+    const std::uint32_t trigger_cap =
+        (target_max_active_pages > 0U) ? target_max_active_pages
+                                       : actkv.effective_budget_pages(0U);
+    const bool eviction_may_trigger =
+        allow_evict && (pool->active_pages() > trigger_cap);
+
+    const auto scores =
+        program().read_and_reset_kv_page_scores(eviction_may_trigger);
+    const bool any_score = std::any_of(
+        scores.begin(), scores.end(),
+        [](float s) { return std::isfinite(s) && s > 0.0F; });
+    if (any_score) {
+      actkv.observe_page_scores(scores, *pool);
+    }
+
+    if (allow_evict) {
+      const auto plan =
+          actkv.plan_eviction(*pool, boundary, target_max_active_pages);
+      if (plan.should_evict && !plan.evict_logical_pages.empty()) {
+        // P2 page-level cold offload MUST read physical page bytes from UMA
+        // BEFORE compact_active_pages releases the physical slots back to pool.
+        if (owner_.kv_accel_resolution.p2_page_recall_enabled &&
+            owner_.nvme_tier != nullptr && owner_.nvme_tier->ready()) {
+          // Batch-refresh Affine4Group128 32 B/head summaries on GPU in one CB
+          // so host-side summary extraction is a pure memcpy (<1 ms for 900+
+          // pages instead of ~500 ms CPU dequant).
+          std::vector<std::uint32_t> evict_phys_slots;
+          std::vector<std::uint32_t> evict_valid_toks;
+          evict_phys_slots.reserve(plan.evict_logical_pages.size());
+          evict_valid_toks.reserve(plan.evict_logical_pages.size());
+          for (const std::uint32_t lp : plan.evict_logical_pages) {
+            try {
+              evict_phys_slots.push_back(pool->physical_slot(lp));
+              const auto &meta = pool->page_meta(lp);
+              evict_valid_toks.push_back(meta.token_count ? meta.token_count
+                                                          : 64U);
+            } catch (...) {
+            }
+          }
+          bool gpu_summaries_ready = false;
+          if (!evict_phys_slots.empty()) {
+            try {
+              program().refresh_kv_page_summaries_gpu(evict_phys_slots,
+                                                      evict_valid_toks);
+              gpu_summaries_ready = true;
+            } catch (...) {
+              gpu_summaries_ready = false;
+            }
+          }
+          for (const std::uint32_t lp : plan.evict_logical_pages) {
+            try {
+              const std::uint32_t phys = pool->physical_slot(lp);
+              const auto &meta = pool->page_meta(lp);
+              const std::uint32_t valid_tok =
+                  meta.token_count ? meta.token_count : 64U;
+              auto page_blob = program().read_kv_physical_page_all_layers(phys);
+              auto summaries = program().extract_kv_page_summaries(
+                  phys, valid_tok, gpu_summaries_ready);
+              ColdKvPageSummary cold_sum;
+              cold_sum.original_rope_pos = meta.original_rope_pos;
+              cold_sum.token_count = valid_tok;
+              cold_sum.action_span = meta.action_span;
+              cold_sum.last_lrfu_score = meta.lrfu_score;
+              cold_sum.rope_scaling_mode = session_rope_scaling_.mode;
+              cold_sum.rope_yarn_factor =
+                  session_rope_scaling_.effective_factor;
+              const auto &adapter = program().kv_arch_adapter();
+              cold_sum.layer_count =
+                  static_cast<std::uint32_t>(adapter.evictable_layers().size());
+              cold_sum.kv_heads =
+                  (cold_sum.layer_count > 0U && !summaries.empty())
+                      ? static_cast<std::uint32_t>(summaries.size() /
+                                                   cold_sum.layer_count)
+                      : 0U;
+              cold_sum.subband_minmax_f16.reserve(summaries.size() * 16U);
+              for (const auto &s : summaries) {
+                for (std::size_t sb = 0; sb < 8U; ++sb) {
+                  cold_sum.subband_minmax_f16.push_back(s.subband_min_f16[sb]);
+                }
+                for (std::size_t sb = 0; sb < 8U; ++sb) {
+                  cold_sum.subband_minmax_f16.push_back(s.subband_max_f16[sb]);
+                }
+              }
+              (void)program().extract_kv_page_perdim_box(
+                  phys, valid_tok, cold_sum.perdim_head_dim,
+                  cold_sum.perdim_scales, cold_sum.perdim_kmin_i8,
+                  cold_sum.perdim_kmax_i8);
+              auto fut = owner_.nvme_tier->write_page_block_async(
+                  std::move(page_blob), session_rope_scaling_.mode,
+                  session_rope_scaling_.effective_factor);
+              owner_.slot_pending_cold_pages[slot_].push_back(
+                  NativeQwenState::PendingColdPageWrite{
+                      .summary = std::move(cold_sum),
+                      .handle_future = std::move(fut),
+                  });
+            } catch (...) {
+            }
+          }
+        }
+
+        const auto comp = pool->compact_active_pages(
+            plan.keep_logical_pages,
+            owner_.kv_accel_resolution.resolved_sink_pages,
+            owner_.kv_accel_resolution.resolved_reserve_tokens);
+        if (comp.evicted_page_count > 0U) {
+          if (slot_ < owner_.slot_kv_active_ceiling_pages.size()) {
+            owner_.slot_kv_active_ceiling_pages[slot_] = budget_pages;
+          }
+          if (draft()) {
+            // Strict DFlash2 isolation: sliding_window ring buffer stays intact.
+            draft()->align_after_target_kv_update(program().position(),
+                                                  program().feature_epoch());
+          }
+          std::scoped_lock lock(backend_.stats_mutex_);
+          backend_.backend_stats_.kv_evicted_pages_total +=
+              comp.evicted_page_count;
+        }
+      }
+    }
+
+    // P2 semantic cold-page recall runs ONLY at PrefillEnd using strictly
+    // pre-existing cold pages from prior turns / earlier boundaries (never
+    // pages evicted in this call, never mid-decode, and never after generation
+    // already finished at TurnBoundary), preserving the Budget B + Reserve R
+    // UMA hard cap and never backtracking GDN recurrent state.
+    if (owner_.kv_accel_resolution.p2_page_recall_enabled &&
+        owner_.nvme_tier != nullptr && owner_.nvme_tier->ready() &&
+        program().kv_arch_adapter().allows_intra_session_cold_kv_recall() &&
+        boundary == KvEvictionBoundary::PrefillEnd &&
+        pre_existing_cold_cnt > 0U) {
+      const std::uint32_t cur_pages = pool->active_pages();
+      // Keep 1 page of decode headroom within Budget B + Reserve R when the
+      // current active frontier ends on an exact 64-token page boundary.
+      const std::uint32_t decode_margin =
+          ((pool->active_kv_tokens() % 64U) == 0U && hard_cap_pages > cur_pages)
+              ? 1U
+              : 0U;
+      const std::uint32_t recall_cap_pages =
+          (hard_cap_pages > decode_margin) ? (hard_cap_pages - decode_margin)
+                                           : hard_cap_pages;
+      const std::uint32_t headroom =
+          (recall_cap_pages > cur_pages) ? (recall_cap_pages - cur_pages) : 0U;
+      const std::uint32_t max_recall = std::min<std::uint32_t>(
+          headroom, owner_.kv_accel_config.kvmem_recall_top_pages);
+      if (max_recall > 0U) {
+        std::vector<ColdRecallCandidate> candidates;
+        TailQueryVectors tail_q;
+        if (program().read_last_tail_query_vectors(
+                tail_q.layer_count, tail_q.query_heads, tail_q.kv_heads,
+                tail_q.head_dim, tail_q.window_tokens, tail_q.q_f32)) {
+          std::scoped_lock lock(owner_.kv_accel_cold_mutex);
+          candidates = actkv.screen_cold_pages(
+              tail_q, program().logical_rope_tokens(), pool, max_recall);
+        }
+        if (candidates.empty()) {
+          const auto raw_q = program().read_last_query_subband_profiles();
+          if (!raw_q.empty()) {
+            std::vector<QuerySubbandHeadProfile> q_profiles;
+            q_profiles.reserve(raw_q.size());
+            for (const auto &arr : raw_q) {
+              QuerySubbandHeadProfile qp{};
+              for (std::size_t sb = 0; sb < 8U; ++sb) {
+                qp.q_pos[sb] = arr[sb];
+                qp.q_neg[sb] = arr[8U + sb];
+              }
+              q_profiles.push_back(qp);
+            }
+            std::scoped_lock lock(owner_.kv_accel_cold_mutex);
+            candidates = actkv.screen_cold_pages(
+                q_profiles, program().logical_rope_tokens(), pool, max_recall);
+          }
+        }
+        const std::uint64_t page_bytes = program().kv_page_all_layers_bytes();
+        if (!candidates.empty() && page_bytes > 0ULL) {
+          std::vector<KvRecalledPage> recalled;
+          std::vector<std::uint64_t> recalled_slot_ids;
+          recalled.reserve(candidates.size());
+          recalled_slot_ids.reserve(candidates.size());
+          std::vector<std::byte> page_buf(page_bytes);
+          for (const auto &cand : candidates) {
+            if (pool->free_pages() <= 1U) {
+              break;
+            }
+            const auto phys_opt = pool->try_allocate_physical_page();
+            if (!phys_opt.has_value()) {
+              break;
+            }
+            if (cand.nvme_handle.byte_size != page_bytes ||
+                !owner_.nvme_tier->read_page_block(
+                    cand.nvme_handle, page_buf, session_rope_scaling_.mode,
+                    session_rope_scaling_.effective_factor)) {
+              pool->release_page(*phys_opt);
+              std::scoped_lock lock(owner_.kv_accel_cold_mutex);
+              actkv.remove_cold_page_by_slot(cand.nvme_handle.slot_id);
+              continue;
+            }
+            try {
+              program().write_kv_physical_page_all_layers(*phys_opt, page_buf);
+            } catch (...) {
+              pool->release_page(*phys_opt);
+              continue;
+            }
+            KvPageMeta meta;
+            meta.original_rope_pos = cand.original_rope_pos;
+            meta.token_count = cand.token_count ? cand.token_count : 64U;
+            meta.lrfu_score = cand.screen_score;
+            meta.action_span = cand.action_span;
+            meta.nvme_handle = cand.nvme_handle;
+            meta.flags = kv_page_flag::kRecalledFromNvme;
+            recalled.push_back(KvRecalledPage{
+                .physical_slot = *phys_opt,
+                .meta = meta,
+                .transfer_ownership = true,
+            });
+            recalled_slot_ids.push_back(cand.nvme_handle.slot_id);
+          }
+          if (!recalled.empty()) {
+            try {
+              const std::uint32_t spliced = pool->splice_recalled_pages(
+                  recalled, owner_.kv_accel_resolution.resolved_sink_pages);
+              {
+                std::scoped_lock lock(owner_.kv_accel_cold_mutex);
+                for (const auto sid : recalled_slot_ids) {
+                  actkv.remove_cold_page_by_slot(sid);
+                }
+                actkv.record_recalled_pages(spliced);
+              }
+              if (slot_ < owner_.slot_kv_active_ceiling_pages.size()) {
+                const std::uint32_t hysteresis =
+                    ((pool->active_kv_tokens() % 64U) == 0U) ? 1U : 0U;
+                owner_.slot_kv_active_ceiling_pages[slot_] =
+                    std::min<std::uint32_t>(
+                        hard_cap_pages,
+                        std::max<std::uint32_t>(
+                            budget_pages, pool->active_pages() + hysteresis));
+              }
+              if (draft()) {
+                draft()->align_after_target_kv_update(program().position(),
+                                                      program().feature_epoch());
+              }
+              std::scoped_lock lock(backend_.stats_mutex_);
+              backend_.backend_stats_.kvmem_recalled_pages_total += spliced;
+            } catch (...) {
+              for (const auto &rp : recalled) {
+                try {
+                  pool->release_page(rp.physical_slot);
+                } catch (...) {
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   ExecutionResult finish_task(ExecutionResult res) {
     if (res.kind == EventKind::finished) {
+      drain_in_flight_commit();
+      drain_in_flight_ar();
+      drain_in_flight_prefill();
+      maybe_run_kv_accel_boundary(KvEvictionBoundary::TurnBoundary);
       save_post_decode_prefix();
     }
     return res;
@@ -3004,9 +3921,14 @@ public:
           pc.selector_timed &&
           (!pending_k_ || pending_proposal_.submission.timing.gpu_ms > 0))
         ++stats.spec_gpu_timed_rounds;
-      stats.spec_accepted_tokens +=
+      const std::size_t acc_n =
           std::min(count, std::size_t(pc.verified.accepted_proposals));
+      stats.spec_accepted_tokens += acc_n;
+      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
       stats.spec_commit_gpu_ms += commit.timing.gpu_ms;
+    }
+    if (kv_accel_eviction_due()) {
+      maybe_run_kv_accel_boundary(KvEvictionBoundary::VerifyCommit);
     }
     const bool unclipped =
         (count == pc.verified.licensed_outputs.size()) &&
@@ -3134,14 +4056,51 @@ public:
           prefill_next_chunk(offset_, prompt_.size(), pf_contract);
       const std::uint32_t primary_ws_rows =
           owner_.program_at(0).memory_plan().workspace_rows;
-      const std::uint32_t uncontended_cap =
+      std::uint32_t uncontended_cap =
           (program().ane_offload_active() && program().ane_chunk_tokens() > 0U)
               ? std::min<std::uint32_t>(primary_ws_rows,
                                         program().ane_chunk_tokens())
               : primary_ws_rows;
+      if (owner_.configured_prefill_chunk_size > 0U) {
+        uncontended_cap = std::min<std::uint32_t>(
+            uncontended_cap, owner_.configured_prefill_chunk_size);
+      }
+      if (owner_.kv_accel_resolution.p1_actkv_enabled) {
+        if (const auto *pool = program().kv_page_pool();
+            pool != nullptr && pool->is_physical_decoupled()) {
+          const std::uint32_t protected_pages =
+              owner_.kv_accel_resolution.resolved_sink_pages +
+              (owner_.kv_accel_resolution.resolved_reserve_tokens + 63U) / 64U +
+              1U;
+          if (pool->physical_pages() > protected_pages) {
+            const std::uint32_t max_chunk_pages =
+                pool->physical_pages() - protected_pages;
+            const std::uint32_t max_chunk_tok =
+                std::max<std::uint32_t>(64U, max_chunk_pages * 64U);
+            uncontended_cap =
+                std::min<std::uint32_t>(uncontended_cap, max_chunk_tok);
+          }
+        }
+      }
+      if (!owner_.long_prompt_speed_priority) {
+        if (const auto *pool = program().kv_page_pool();
+            pool != nullptr && pool->physical_pages() > 0 &&
+            !pool->is_physical_decoupled()) {
+          const std::size_t free_pct =
+              (pool->free_pages() * 100u) / pool->physical_pages();
+          if (free_pct < 12u) {
+            uncontended_cap = std::min<std::uint32_t>(uncontended_cap, 128u);
+          } else if (free_pct < 25u) {
+            uncontended_cap = std::min<std::uint32_t>(uncontended_cap, 512u);
+          }
+        }
+      }
+      const bool use_contended =
+          owner_.chunked_prefill_enabled &&
+          (had_active_decodes || contended_cap != 0 ||
+           owner_.active_occupied_count() != 1U);
       auto count =
-          (!had_active_decodes && contended_cap == 0 &&
-           owner_.active_occupied_count() == 1U)
+          !use_contended
               ? prefill_next_uncontended_chunk(offset_, prompt_.size(),
                                                pf_contract, uncontended_cap)
               : prefill_next_contended_chunk(offset_, prompt_.size(),
@@ -3161,9 +4120,56 @@ public:
           will_save_sparse_anchor(offset_ + count) ||
           (think_anchor > 0U && offset_ + count == think_anchor);
 
+      bool streaming_blocks_pipeline = false;
+      if (owner_.kv_accel_resolution.p1_actkv_enabled &&
+          slot_ < owner_.slot_actkv_managers.size() &&
+          owner_.slot_actkv_managers[slot_] != nullptr) {
+        if (auto *pool = program().kv_page_pool(); pool != nullptr) {
+          const auto &actkv = *owner_.slot_actkv_managers[slot_];
+          const std::uint32_t hard_cap_pages =
+              (owner_.kv_accel_resolution.resolved_budget_tokens +
+               owner_.kv_accel_resolution.resolved_reserve_tokens + 63U) /
+              64U;
+          const std::uint32_t chunk_pages_needed =
+              pool->pages_needed_for_append(std::uint32_t(count));
+          const bool need_pre_evict =
+              pool->active_pages() > 0U &&
+              (!pool->can_append(std::uint32_t(count)) ||
+               (pool->is_physical_decoupled() &&
+                pool->free_pages() < chunk_pages_needed + 2U) ||
+               (pool->active_pages() + chunk_pages_needed >
+                hard_cap_pages + 64U));
+          if (need_pre_evict) {
+            if (in_flight_prefill_.has_value()) {
+              flush_in_flight_prefill(had_active_decodes);
+            }
+            const std::uint32_t target = actkv.streaming_eviction_target_pages(
+                *pool, std::uint32_t(count), 2U);
+            maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillChunk,
+                                        target);
+            while (!pool->can_append(std::uint32_t(count)) &&
+                   owner_.prefix_cache.evict_for_page_pressure(
+                       slot_, [&](std::size_t s) -> QwenForward & {
+                         return owner_.program_at(s);
+                       })) {
+              std::scoped_lock lock(backend_.stats_mutex_);
+              ++backend_.backend_stats_.prefix_evictions;
+              backend_.backend_stats_.prefix_pinned_entries =
+                  owner_.prefix_cache.pinned_count();
+            }
+          }
+          if (pool->is_physical_decoupled() ||
+              pool->active_pages() + chunk_pages_needed * 2U > hard_cap_pages) {
+            streaming_blocks_pipeline =
+                (pool->free_pages() < chunk_pages_needed * 2U + 4U);
+          }
+        }
+      }
+
       if (!is_last_chunk && !had_active_decodes &&
           owner_.active_occupied_count() == 1U && !mtp_active() &&
-          !need_sync_anchor && program().can_pipeline_prefill(count)) {
+          !need_sync_anchor && !streaming_blocks_pipeline &&
+          program().can_pipeline_prefill(count)) {
         auto next_pf = with_page_pressure(
             [&] { return program().enqueue_prefill_step(chunk_span); });
         if (in_flight_prefill_.has_value()) {
@@ -3187,14 +4193,85 @@ public:
       }
 
       const auto pf_begin = RoundCostRecorder::Clock::now();
-      step_ = with_page_pressure([&] {
-        return is_last_chunk ? program().run(chunk_span, sampling_, false, true)
-                             : program().run_trunk(chunk_span, true);
-      });
       MetalSubmission mtp_prime_sub{};
-      if (mtp_active()) {
-        mtp_prime_sub =
-            mtp()->prime_prefill_chunk(chunk_span, was_first_chunk, true);
+      bool split_for_token0_recall = false;
+      if (is_last_chunk && count > 1U &&
+          owner_.kv_accel_resolution.p2_page_recall_enabled &&
+          owner_.nvme_tier != nullptr && owner_.nvme_tier->ready() &&
+          slot_ < owner_.slot_actkv_managers.size() &&
+          owner_.slot_actkv_managers[slot_] != nullptr) {
+        const bool has_pending_writes =
+            (slot_ < owner_.slot_pending_cold_pages.size() &&
+             !owner_.slot_pending_cold_pages[slot_].empty());
+        bool has_cold_pages = has_pending_writes;
+        if (!has_cold_pages) {
+          std::scoped_lock lock(owner_.kv_accel_cold_mutex);
+          has_cold_pages =
+              owner_.slot_actkv_managers[slot_]->cold_page_count() > 0U;
+        }
+        split_for_token0_recall = has_cold_pages;
+      }
+
+      if (split_for_token0_recall) {
+        // Prefill count - 1 tokens so question tail queries populate
+        // kv_tail_q_ring, run PrefillEnd eviction + Quest cold-page recall,
+        // then evaluate the final prompt token so Token 0 & the final GDN
+        // step directly attend to recalled NVMe pages.
+        const auto head_span = chunk_span.first(count - 1U);
+        const auto tail_tok = chunk_span.last(1U);
+        auto head_step = with_page_pressure(
+            [&] { return program().run_trunk(head_span, true); });
+        if (mtp_active()) {
+          mtp_prime_sub =
+              mtp()->prime_prefill_chunk(head_span, was_first_chunk, true);
+        }
+        prefill_kv_boundary_done_ = true;
+        maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillEnd);
+        step_ = with_page_pressure(
+            [&] { return program().run(tail_tok, sampling_, false, true); });
+        if (mtp_active()) {
+          const auto tail_mtp = mtp()->prime_prefill_chunk(
+              tail_tok, /*is_first_chunk=*/false, true);
+          mtp_prime_sub.dispatch_count += tail_mtp.dispatch_count;
+          mtp_prime_sub.timing.gpu_ms += tail_mtp.timing.gpu_ms;
+          mtp_prime_sub.timing.wall_ms += tail_mtp.timing.wall_ms;
+        }
+        step_.tokens += head_step.tokens;
+        step_.executed_layers += head_step.executed_layers;
+        step_.short_matrix_calls += head_step.short_matrix_calls;
+        step_.short_lane_calls += head_step.short_lane_calls;
+        step_.host_read_bytes += head_step.host_read_bytes;
+        step_.submission.dispatch_count += head_step.submission.dispatch_count;
+        step_.submission.timing.gpu_ms += head_step.submission.timing.gpu_ms;
+        step_.submission.timing.wall_ms += head_step.submission.timing.wall_ms;
+        step_.prefill_delta.prefill_w4a8_tokens +=
+            head_step.prefill_delta.prefill_w4a8_tokens;
+        step_.prefill_delta.prefill_w4a4_tokens +=
+            head_step.prefill_delta.prefill_w4a4_tokens;
+        step_.prefill_delta.prefill_sage2_tokens +=
+            head_step.prefill_delta.prefill_sage2_tokens;
+        step_.prefill_delta.prefill_minference_blocks_skipped +=
+            head_step.prefill_delta.prefill_minference_blocks_skipped;
+        step_.prefill_delta.prefill_minference_blocks_total +=
+            head_step.prefill_delta.prefill_minference_blocks_total;
+        step_.prefill_delta.prefill_cache_blend_hit_tokens +=
+            head_step.prefill_delta.prefill_cache_blend_hit_tokens;
+        step_.prefill_delta.prefill_cache_blend_recomputed_tokens +=
+            head_step.prefill_delta.prefill_cache_blend_recomputed_tokens;
+        step_.prefill_delta.prefill_ane_offload_tokens +=
+            head_step.prefill_delta.prefill_ane_offload_tokens;
+        step_.prefill_delta.prefill_ane_fallback_tokens +=
+            head_step.prefill_delta.prefill_ane_fallback_tokens;
+      } else {
+        step_ = with_page_pressure([&] {
+          return is_last_chunk
+                     ? program().run(chunk_span, sampling_, false, true)
+                     : program().run_trunk(chunk_span, true);
+        });
+        if (mtp_active()) {
+          mtp_prime_sub =
+              mtp()->prime_prefill_chunk(chunk_span, was_first_chunk, true);
+        }
       }
       const double pf_wall = RoundCostRecorder::milliseconds(pf_begin);
       const double pf_ms =
@@ -3205,10 +4282,43 @@ public:
       offset_ += count;
       committed_tokens_.insert(committed_tokens_.end(), chunk_span.begin(),
                                chunk_span.end());
-      if (offset_ == prompt_.size())
+      if (offset_ == prompt_.size()) {
+        if (!prefill_kv_boundary_done_ &&
+            owner_.kv_accel_resolution.p1_actkv_enabled) {
+          if (const auto *pool = program().kv_page_pool();
+              pool != nullptr && pool->is_physical_decoupled()) {
+            prefill_kv_boundary_done_ = true;
+            maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillEnd);
+          }
+        }
         save_prefix();
-      else
+      } else {
         maybe_save_sparse_anchor();
+        if (owner_.kv_accel_resolution.p1_actkv_enabled &&
+            slot_ < owner_.slot_actkv_managers.size() &&
+            owner_.slot_actkv_managers[slot_] != nullptr) {
+          if (const auto *pool = program().kv_page_pool(); pool != nullptr) {
+            const auto &actkv = *owner_.slot_actkv_managers[slot_];
+            const std::uint32_t hard_cap_pages =
+                (owner_.kv_accel_resolution.resolved_budget_tokens +
+                 owner_.kv_accel_resolution.resolved_reserve_tokens + 63U) /
+                64U;
+            const std::size_t next_est = std::min<std::size_t>(
+                prompt_.size() - offset_, std::size_t(uncontended_cap));
+            const std::uint32_t next_pages =
+                pool->pages_needed_for_append(std::uint32_t(next_est));
+            if (pool->active_pages() > hard_cap_pages ||
+                !pool->can_append(std::uint32_t(next_est)) ||
+                (pool->is_physical_decoupled() &&
+                 pool->free_pages() < next_pages + 2U)) {
+              const std::uint32_t target = actkv.streaming_eviction_target_pages(
+                  *pool, std::uint32_t(next_est), 2U);
+              maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillChunk,
+                                          target);
+            }
+          }
+        }
+      }
 
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
@@ -3232,11 +4342,19 @@ public:
     if (in_flight_prefill_.has_value()) {
       flush_in_flight_prefill(had_active_decodes);
     }
+    if (!prefill_kv_boundary_done_) {
+      prefill_kv_boundary_done_ = true;
+      maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillEnd);
+    }
     if (produced_ == 0)
       resolve_anchor_if_needed();
     auto out = draft() ? advance_dflash()
                        : (mtp_active() ? advance_mtp() : advance_ar());
     if (out.has_value() && out->kind == EventKind::finished) {
+      drain_in_flight_commit();
+      drain_in_flight_ar();
+      drain_in_flight_prefill();
+      maybe_run_kv_accel_boundary(KvEvictionBoundary::TurnBoundary);
       save_post_decode_prefix();
     }
     return out;
@@ -3509,8 +4627,9 @@ private:
         program().can_pipeline_ar(sampling_);
     const auto max_ctx = std::uint32_t(backend_.options_.max_context);
     if (in_flight_ar_.has_value()) {
+      const bool kv_eviction_due = kv_accel_eviction_due();
       std::optional<QwenAsyncArStep> next_ar;
-      if (solo_async &&
+      if (solo_async && !kv_eviction_due &&
           produced_ + 1U < std::uint32_t(request_.max_new_tokens) &&
           program().ar_virtual_position() < max_ctx) {
         next_ar = with_page_pressure(
@@ -3521,11 +4640,15 @@ private:
       in_flight_ar_ = std::move(next_ar);
       in_flight_ar_token_ = in_flight_ar_.has_value() ? step_.token : 0U;
     } else if (solo_async && program().ar_virtual_position() < max_ctx) {
+      if (kv_accel_eviction_due()) {
+        maybe_run_kv_accel_boundary(KvEvictionBoundary::VerifyCommit);
+      }
       auto first_ar = with_page_pressure([&] {
         return program().enqueue_ar_step(sampling_, true, std::uint32_t(token));
       });
       std::optional<QwenAsyncArStep> second_ar;
-      if (produced_ + 1U < std::uint32_t(request_.max_new_tokens) &&
+      if (!kv_accel_eviction_due() &&
+          produced_ + 1U < std::uint32_t(request_.max_new_tokens) &&
           program().ar_virtual_position() < max_ctx) {
         second_ar = with_page_pressure(
             [&] { return program().enqueue_ar_step(sampling_, false, 0U); });
@@ -3541,6 +4664,9 @@ private:
       committed_tokens_.push_back(std::uint32_t(token));
     }
     record_ar_step();
+    if (!in_flight_ar_.has_value() && kv_accel_eviction_due()) {
+      maybe_run_kv_accel_boundary(KvEvictionBoundary::VerifyCommit);
+    }
     const double ar_wall = RoundCostRecorder::milliseconds(ar_begin);
     owner_.spec_controller.observe_ar_step(
         step_.submission.timing.gpu_ms > 0 ? step_.submission.timing.gpu_ms
@@ -3701,8 +4827,14 @@ private:
     const bool other_timed =
         step_.submission.timing.gpu_ms > 0 && selector_timed &&
         (!k || proposal.submission.timing.gpu_ms > 0);
+    const bool need_kv_evict_sync =
+        owner_.kv_accel_resolution.p1_actkv_enabled &&
+        program().kv_page_pool() != nullptr &&
+        program().kv_page_pool()->active_kv_tokens() + std::uint32_t(count) >
+            owner_.kv_accel_resolution.resolved_budget_tokens;
     MetalIcbProfile *async_commit_icb = nullptr;
-    if (!terminal_round && count > 0 && owner_.active_occupied_count() == 1U) {
+    if (!terminal_round && !need_kv_evict_sync && count > 0 &&
+        owner_.active_occupied_count() == 1U) {
       async_commit_icb = cost.measure(RoundCostRecorder::replay, [&] {
         return program().prepare_commit_prefix(std::uint32_t(count));
       });
@@ -3724,8 +4856,10 @@ private:
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
       ++stats.spec_replay_calls;
-      stats.spec_accepted_tokens +=
+      const std::size_t acc_n =
           std::min(count, std::size_t(verified.accepted_proposals));
+      stats.spec_accepted_tokens += acc_n;
+      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
     } else {
       auto commit = cost.measure(RoundCostRecorder::replay, [&] {
         return program().commit_prefix(std::uint32_t(count));
@@ -3743,9 +4877,14 @@ private:
       ++stats.spec_replay_calls;
       if (other_timed && (count == 0 || commit.timing.gpu_ms > 0))
         ++stats.spec_gpu_timed_rounds;
-      stats.spec_accepted_tokens +=
+      const std::size_t acc_n =
           std::min(count, std::size_t(verified.accepted_proposals));
+      stats.spec_accepted_tokens += acc_n;
+      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
       stats.spec_commit_gpu_ms += commit.timing.gpu_ms;
+    }
+    if (async_commit_icb == nullptr && kv_accel_eviction_due()) {
+      maybe_run_kv_accel_boundary(KvEvictionBoundary::VerifyCommit);
     }
     const bool unclipped =
         (count == verified.licensed_outputs.size()) &&
@@ -4025,8 +5164,14 @@ private:
     const bool other_timed = step_.submission.timing.gpu_ms > 0 &&
                              selector_timed &&
                              proposal.submission.timing.gpu_ms > 0;
+    const bool need_kv_evict_sync =
+        owner_.kv_accel_resolution.p1_actkv_enabled &&
+        program().kv_page_pool() != nullptr &&
+        program().kv_page_pool()->active_kv_tokens() + std::uint32_t(count) >
+            owner_.kv_accel_resolution.resolved_budget_tokens;
     MetalIcbProfile *async_commit_icb = nullptr;
-    if (!terminal_round && count > 0 && owner_.active_occupied_count() == 1U) {
+    if (!terminal_round && !need_kv_evict_sync && count > 0 &&
+        owner_.active_occupied_count() == 1U) {
       async_commit_icb = cost.measure(RoundCostRecorder::replay, [&] {
         return program().prepare_commit_prefix(std::uint32_t(count));
       });
@@ -4050,8 +5195,10 @@ private:
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
       ++stats.spec_replay_calls;
-      stats.spec_accepted_tokens +=
+      const std::size_t acc_n =
           std::min(count, std::size_t(verified.accepted_proposals));
+      stats.spec_accepted_tokens += acc_n;
+      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
     } else {
       auto commit = cost.measure(RoundCostRecorder::replay, [&] {
         return program().commit_prefix(std::uint32_t(count));
@@ -4070,9 +5217,14 @@ private:
       ++stats.spec_replay_calls;
       if (other_timed && (count == 0 || commit.timing.gpu_ms > 0))
         ++stats.spec_gpu_timed_rounds;
-      stats.spec_accepted_tokens +=
+      const std::size_t acc_n =
           std::min(count, std::size_t(verified.accepted_proposals));
+      stats.spec_accepted_tokens += acc_n;
+      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
       stats.spec_commit_gpu_ms += commit.timing.gpu_ms;
+    }
+    if (async_commit_icb == nullptr && kv_accel_eviction_due()) {
+      maybe_run_kv_accel_boundary(KvEvictionBoundary::VerifyCommit);
     }
     if (count > 0) {
       last_mtp_round_committed_.assign(input.begin(),
@@ -4166,13 +5318,15 @@ private:
   QwenForwardResult step_;
   std::vector<std::uint32_t> prompt_, pending_input_, mtp_committed_tokens_,
       last_mtp_round_committed_, committed_tokens_;
+  EffectiveRopeScaling session_rope_scaling_{};
+  std::string session_execution_identity_;
   std::vector<std::byte> pending_anchor_logits_;
   bool pending_prefill_ = false, pending_was_first_chunk_ = false,
        pending_verify_ = false, pending_mtp_verify_ = false,
        pending_mtp_probe_ = false, needs_anchor_resample_ = false,
        mtp_primed_ = false, mtp_exited_ = false, matched_pinned_prefix_ = false,
        pre_tail_pinned_ = false, post_decode_saved_ = false,
-       blend_attempted_ = false;
+       blend_attempted_ = false, prefill_kv_boundary_done_ = false;
   std::uint32_t pending_k_ = 0, pending_max_k_ = 0;
   DFlash2DraftResult pending_proposal_;
   std::unique_ptr<RoundCostRecorder> pending_cost_;
@@ -4280,6 +5434,25 @@ NativeBackend::NativeBackend(const LoadOptions &options) : options_(options) {
       effective_load_prefill_ane_mode(options_) != PrefillAneMode::Off &&
       ar_program_->config.num_experts > 0) {
     backend_stats_.prefill_ane_inactive_reason = "moe_unsupported";
+  }
+  populate_kv_accel_config_stats(options_, backend_stats_);
+  backend_stats_.kv_arch_adapter = ar_program_->kv_arch_adapter_name;
+  backend_stats_.kv_accel_mode_effective = std::string(
+      kv_accel_mode_to_string(ar_program_->kv_accel_resolution.effective_mode));
+  backend_stats_.kv_accel_active = ar_program_->kv_accel_resolution.active;
+  backend_stats_.kv_accel_inactive_reason =
+      ar_program_->kv_accel_resolution.inactive_reason;
+  populate_rope_scaling_config_stats(options_, backend_stats_);
+  backend_stats_.rope_yarn_factor_effective =
+      ar_program_->program->effective_rope_scaling().effective_factor;
+  backend_stats_.rope_yarn_active =
+      ar_program_->program->effective_rope_scaling().active;
+  backend_stats_.kv_physical_pool_pages =
+      ar_program_->program->kv_physical_pool_pages();
+  backend_stats_.kv_logical_max_pages =
+      ar_program_->program->kv_logical_max_pages();
+  if (!ar_program_->load_fallback_reason.empty()) {
+    backend_stats_.fallback_reason = ar_program_->load_fallback_reason;
   }
 }
 
@@ -4390,8 +5563,12 @@ NativeBackend::start(SubmitRequest request,
     prompt_u32.reserve(request.prompt_tokens.size());
     for (auto token : request.prompt_tokens)
       prompt_u32.push_back(std::uint32_t(token));
+    const auto start_rope =
+        owner.resolve_session_rope_scaling(prompt_u32.size());
+    const auto start_exec_id =
+        owner.session_execution_identity_for(start_rope);
     if (const auto match = owner.prefix_cache.find_best(
-            owner.execution_identity, prompt_u32,
+            start_exec_id, prompt_u32,
             owner.effective_prefill_contract(), owner.mtp_shared_kv_pages != 0U)) {
       if (match->preferred_slot < owner.occupied.size() &&
           !owner.occupied[match->preferred_slot]) {
@@ -5782,6 +6959,7 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
   stats.spec_replay_calls = backend_stats_.spec_replay_calls;
   stats.spec_proposal_tokens = backend_stats_.spec_proposal_tokens;
   stats.spec_accepted_tokens = backend_stats_.spec_accepted_tokens;
+  stats.spec_accept_hist = backend_stats_.spec_accept_hist;
   stats.spec_host_read_bytes = backend_stats_.spec_host_read_bytes;
   stats.spec_context_rows_projected =
       backend_stats_.spec_context_rows_projected;
@@ -5858,6 +7036,52 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
   stats.prefill_ane_offload_tokens = backend_stats_.prefill_ane_offload_tokens;
   stats.prefill_ane_fallback_tokens =
       backend_stats_.prefill_ane_fallback_tokens;
+  stats.kv_arch_adapter_reported = true;
+  stats.kv_accel_effective_reported = true;
+  stats.kv_accel_active_reported = true;
+  stats.kv_accel_reason_reported = true;
+  stats.kv_accel_counters_reported = true;
+  stats.kv_arch_adapter = backend_stats_.kv_arch_adapter;
+  stats.kv_accel_mode = backend_stats_.kv_accel_mode;
+  stats.kv_accel_mode_effective = backend_stats_.kv_accel_mode_effective;
+  stats.kv_accel_active = backend_stats_.kv_accel_active;
+  stats.kv_accel_inactive_reason = backend_stats_.kv_accel_inactive_reason;
+  std::uint64_t live_active_pages = 0;
+  if (ar_program_ != nullptr) {
+    if (ar_program_->program && ar_program_->program->kv_page_pool()) {
+      live_active_pages += ar_program_->program->kv_page_pool()->active_pages();
+    }
+    for (const auto &es : ar_program_->extra_slots) {
+      if (es.program && es.program->kv_page_pool()) {
+        live_active_pages += es.program->kv_page_pool()->active_pages();
+      }
+    }
+  }
+  stats.kv_active_pages = live_active_pages;
+  stats.kv_evicted_pages_total = backend_stats_.kv_evicted_pages_total;
+  stats.kvmem_offloaded_bytes =
+      (ar_program_ != nullptr && ar_program_->nvme_tier != nullptr &&
+       ar_program_->nvme_tier->ready())
+          ? ar_program_->nvme_tier->stats().used_bytes
+          : 0ULL;
+  stats.kvmem_recalled_pages_total = backend_stats_.kvmem_recalled_pages_total;
+  stats.kvmem_session_restores_total =
+      backend_stats_.kvmem_session_restores_total;
+  stats.rope_scaling_mode_reported = true;
+  stats.rope_yarn_effective_reported = true;
+  stats.rope_yarn_active_reported = true;
+  stats.kv_pool_geometry_reported = true;
+  stats.rope_scaling_mode = backend_stats_.rope_scaling_mode;
+  stats.rope_yarn_factor_effective = backend_stats_.rope_yarn_factor_effective;
+  stats.rope_yarn_active = backend_stats_.rope_yarn_active;
+  stats.kv_physical_pool_pages =
+      (ar_program_ != nullptr && ar_program_->program)
+          ? ar_program_->program->kv_physical_pool_pages()
+          : backend_stats_.kv_physical_pool_pages;
+  stats.kv_logical_max_pages =
+      (ar_program_ != nullptr && ar_program_->program)
+          ? ar_program_->program->kv_logical_max_pages()
+          : backend_stats_.kv_logical_max_pages;
 }
 
 TrimCacheReport NativeBackend::trim_cache(std::uint64_t target_free_bytes) {

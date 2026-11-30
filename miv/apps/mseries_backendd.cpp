@@ -13,7 +13,9 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdint>
@@ -384,6 +386,9 @@ std::string override_value_to_string(const Json &value,
   if (value.is_number_integer()) {
     return std::to_string(value.get<std::int64_t>());
   }
+  if (value.is_number_float()) {
+    return std::to_string(value.get<double>());
+  }
   throw std::invalid_argument(std::string(key) +
                               " has an unsupported override value type");
 }
@@ -691,6 +696,127 @@ omlx::m5::LoadOptions load_options(const Json &value,
     result.prefill_ane_mode = omlx::m5::PrefillAneMode::Auto;
     result.prefill_ane_offload = true;
   }
+
+  // KV acceleration switches (ActKV-Lite P1 + KVMem P2 NVMe tiering).
+  auto parse_u32_field = [&](const char *key, std::uint32_t &dst) {
+    if (value.contains(key) && !value.at(key).is_null()) {
+      const auto &node = value.at(key);
+      if (node.is_number_unsigned()) {
+        const auto v = node.get<std::uint64_t>();
+        if (v > std::numeric_limits<std::uint32_t>::max()) {
+          throw std::invalid_argument(std::string(key) + " exceeds uint32");
+        }
+        dst = static_cast<std::uint32_t>(v);
+        return;
+      }
+      if (node.is_number_integer()) {
+        const auto v = node.get<std::int64_t>();
+        if (v < 0 || v > std::numeric_limits<std::uint32_t>::max()) {
+          throw std::invalid_argument(std::string(key) +
+                                      " must be a non-negative uint32");
+        }
+        dst = static_cast<std::uint32_t>(v);
+        return;
+      }
+      throw std::invalid_argument(std::string(key) +
+                                  " must be a non-negative integer");
+    }
+    if (const auto it = result.path_overrides.find(key);
+        it != result.path_overrides.end() && !it->second.empty()) {
+      std::uint64_t parsed = 0;
+      const auto &s = it->second;
+      const auto [ptr, ec] =
+          std::from_chars(s.data(), s.data() + s.size(), parsed);
+      if (ec != std::errc{} || ptr != s.data() + s.size() ||
+          parsed > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument(std::string(key) +
+                                    " override must be a non-negative uint32");
+      }
+      dst = static_cast<std::uint32_t>(parsed);
+    }
+  };
+  auto parse_double_field = [&](const char *key, double &dst) {
+    if (value.contains(key) && !value.at(key).is_null()) {
+      const auto &node = value.at(key);
+      if (!node.is_number()) {
+        throw std::invalid_argument(std::string(key) + " must be a number");
+      }
+      dst = node.get<double>();
+      return;
+    }
+    if (const auto it = result.path_overrides.find(key);
+        it != result.path_overrides.end() && !it->second.empty()) {
+      char *end = nullptr;
+      const double parsed = std::strtod(it->second.c_str(), &end);
+      if (end != it->second.c_str() + it->second.size() ||
+          !std::isfinite(parsed)) {
+        throw std::invalid_argument(std::string(key) +
+                                    " override must be a finite number");
+      }
+      dst = parsed;
+    }
+  };
+
+  if (value.contains("kv_accel_mode") && !value.at("kv_accel_mode").is_null()) {
+    if (!value.at("kv_accel_mode").is_string()) {
+      throw std::invalid_argument("kv_accel_mode must be a string");
+    }
+    result.kv_accel_mode = omlx::m5::parse_kv_accel_mode(
+        value.at("kv_accel_mode").get<std::string>());
+  } else if (const auto it = result.path_overrides.find("kv_accel_mode");
+             it != result.path_overrides.end() && !it->second.empty()) {
+    result.kv_accel_mode = omlx::m5::parse_kv_accel_mode(it->second);
+  }
+  parse_u32_field("actkv_budget_tokens", result.actkv_budget_tokens);
+  parse_u32_field("actkv_reserve_tokens", result.actkv_reserve_tokens);
+  parse_u32_field("actkv_sink_pages", result.actkv_sink_pages);
+  if (value.contains("actkv_adaptive_budget") &&
+      !value.at("actkv_adaptive_budget").is_null()) {
+    result.actkv_adaptive_budget = parse_json_bool_or_toggle(
+        value.at("actkv_adaptive_budget"), "actkv_adaptive_budget");
+  } else if (const auto it = result.path_overrides.find("actkv_adaptive_budget");
+             it != result.path_overrides.end() && !it->second.empty()) {
+    result.actkv_adaptive_budget = parse_json_bool_or_toggle(
+        Json(it->second), "actkv_adaptive_budget");
+  }
+  double lrfu_decay = static_cast<double>(result.actkv_lrfu_decay);
+  parse_double_field("actkv_lrfu_decay", lrfu_decay);
+  result.actkv_lrfu_decay = static_cast<float>(lrfu_decay);
+  if (value.contains("kvmem_disk_path") &&
+      !value.at("kvmem_disk_path").is_null()) {
+    if (!value.at("kvmem_disk_path").is_string()) {
+      throw std::invalid_argument("kvmem_disk_path must be a string");
+    }
+    result.kvmem_disk_path =
+        expand_user_path(value.at("kvmem_disk_path").get<std::string>());
+  } else if (const auto it = result.path_overrides.find("kvmem_disk_path");
+             it != result.path_overrides.end()) {
+    result.kvmem_disk_path = expand_user_path(it->second);
+  }
+  parse_double_field("kvmem_disk_gb", result.kvmem_disk_gb);
+  parse_u32_field("kvmem_recall_top_pages", result.kvmem_recall_top_pages);
+  omlx::m5::check_kv_accel_config(
+      omlx::m5::load_options_kv_accel_config(result));
+
+  if (value.contains("rope_scaling_mode") &&
+      !value.at("rope_scaling_mode").is_null()) {
+    if (!value.at("rope_scaling_mode").is_string()) {
+      throw std::invalid_argument("rope_scaling_mode must be a string");
+    }
+    result.rope_scaling_mode = omlx::m5::parse_rope_scaling_mode(
+        value.at("rope_scaling_mode").get<std::string>());
+  } else if (const auto it = result.path_overrides.find("rope_scaling_mode");
+             it != result.path_overrides.end() && !it->second.empty()) {
+    result.rope_scaling_mode = omlx::m5::parse_rope_scaling_mode(it->second);
+  }
+  parse_double_field("rope_yarn_factor", result.rope_yarn_factor);
+  parse_u32_field("rope_yarn_original_max_position_embeddings",
+                  result.rope_yarn_original_max_position_embeddings);
+  parse_double_field("rope_yarn_beta_fast", result.rope_yarn_beta_fast);
+  parse_double_field("rope_yarn_beta_slow", result.rope_yarn_beta_slow);
+  parse_double_field("rope_yarn_mscale", result.rope_yarn_mscale);
+  omlx::m5::check_rope_scaling_config(
+      omlx::m5::load_options_rope_scaling_config(result));
   return result;
 }
 
@@ -886,6 +1012,21 @@ Json stats_json(const omlx::m5::StatsReport &value) {
        value.prefill_cache_blend_recomputed_tokens},
       {"prefill_ane_offload_tokens", value.prefill_ane_offload_tokens},
       {"prefill_ane_fallback_tokens", value.prefill_ane_fallback_tokens},
+      {"kv_arch_adapter", value.kv_arch_adapter},
+      {"kv_accel_mode", value.kv_accel_mode},
+      {"kv_accel_mode_effective", value.kv_accel_mode_effective},
+      {"kv_accel_active", value.kv_accel_active},
+      {"kv_accel_inactive_reason", value.kv_accel_inactive_reason},
+      {"kv_active_pages", value.kv_active_pages},
+      {"kv_evicted_pages_total", value.kv_evicted_pages_total},
+      {"kvmem_offloaded_bytes", value.kvmem_offloaded_bytes},
+      {"kvmem_recalled_pages_total", value.kvmem_recalled_pages_total},
+      {"kvmem_session_restores_total", value.kvmem_session_restores_total},
+      {"rope_scaling_mode", value.rope_scaling_mode},
+      {"rope_yarn_factor_effective", value.rope_yarn_factor_effective},
+      {"rope_yarn_active", value.rope_yarn_active},
+      {"kv_physical_pool_pages", value.kv_physical_pool_pages},
+      {"kv_logical_max_pages", value.kv_logical_max_pages},
   };
 }
 
@@ -902,7 +1043,8 @@ Json provider_contract() {
        {"ar", "mtp", "dflash2", "lora", "reload_lora", "kv_affine4_g128",
         "rolling_prefix_cache", "trim_cache", "memory_budget_bytes",
         "set_scheduler_hint", "cancel", "stats", "capacity", "thinking_budget",
-        "sampling_penalties", "subscribe_events"}},
+        "sampling_penalties", "subscribe_events", "kv_accel", "actkv_lite",
+        "kvmem", "rope_dynamic_yarn", "kv_pool_decoupled"}},
       {"architecture_capabilities",
        {{"topologies",
          Json::array({"gdn_hybrid_gqa", "pure_gqa_swiglu", "dflash2_draft"})},
@@ -937,7 +1079,22 @@ Json provider_contract() {
         {"prefill_sparse_minference", false},
         {"prefill_cache_blend", false},
         {"prefill_ane_mode", "off"},
-        {"prefill_ane_offload", false}}},
+        {"prefill_ane_offload", false},
+        {"kv_accel_mode", "off"},
+        {"actkv_budget_tokens", 0},
+        {"actkv_reserve_tokens", 2048},
+        {"actkv_sink_pages", 2},
+        {"actkv_adaptive_budget", true},
+        {"actkv_lrfu_decay", 0.95},
+        {"kvmem_disk_path", ""},
+        {"kvmem_disk_gb", 32.0},
+        {"kvmem_recall_top_pages", 16},
+        {"rope_scaling_mode", "off"},
+        {"rope_yarn_factor", 0.0},
+        {"rope_yarn_original_max_position_embeddings", 0},
+        {"rope_yarn_beta_fast", 32.0},
+        {"rope_yarn_beta_slow", 1.0},
+        {"rope_yarn_mscale", 0.0}}},
       {"supported_standard_settings",
        {"max_context_window", "lora_adapter", "mtp_enabled",
         "mtp_adaptive_max_depth", "mtp_fixed_depth", "dflash_enabled",
@@ -1032,6 +1189,121 @@ Json provider_contract() {
              "Dense-only and skips GDN recurrence."},
             {"default", "off"},
             {"reload_required", true}},
+           {{"key", "kv_accel_mode"},
+            {"label", "KV Acceleration Mode"},
+            {"type", "enum"},
+            {"options",
+             Json::array({"off", "actkv_lite", "kvmem", "kvmem_actkv"})},
+            {"option_labels",
+             {{"off", "Off (Strict Lossless)"},
+              {"actkv_lite", "ActKV-Lite (UMA Page Eviction)"},
+              {"kvmem", "KVMem (NVMe Session Offload)"},
+              {"kvmem_actkv", "KVMem + ActKV-Lite (Full Tiering)"}}},
+            {"description",
+             "Model-architecture-aware KV cache acceleration: ActKV-Lite "
+             "page eviction/compaction and KVMem UMA<->NVMe cold tiering."},
+            {"default", "off"},
+            {"reload_required", true}},
+           {{"key", "actkv_budget_tokens"},
+            {"label", "ActKV Budget Tokens"},
+            {"type", "int"},
+            {"min", 0},
+            {"max", 1048576},
+            {"default", 0},
+            {"reload_required", true}},
+           {{"key", "actkv_reserve_tokens"},
+            {"label", "ActKV Reserve Tail Tokens"},
+            {"type", "int"},
+            {"min", 0},
+            {"max", 262144},
+            {"default", 2048},
+            {"reload_required", true}},
+           {{"key", "actkv_sink_pages"},
+            {"label", "ActKV Protected Sink Pages"},
+            {"type", "int"},
+            {"min", 0},
+            {"max", 64},
+            {"default", 2},
+            {"reload_required", true}},
+           {{"key", "actkv_adaptive_budget"},
+            {"label", "ActKV Confidence-Adaptive Budget"},
+            {"type", "bool"},
+            {"default", true},
+            {"reload_required", true}},
+           {{"key", "actkv_lrfu_decay"},
+            {"label", "ActKV LRFU Decay Factor"},
+            {"type", "float"},
+            {"min", 0.01},
+            {"max", 1.0},
+            {"default", 0.95},
+            {"reload_required", true}},
+           {{"key", "kvmem_disk_path"},
+            {"label", "KVMem NVMe Directory"},
+            {"type", "string"},
+            {"default", ""},
+            {"reload_required", true}},
+           {{"key", "kvmem_disk_gb"},
+            {"label", "KVMem NVMe Disk Quota (GiB)"},
+            {"type", "bytes_gb"},
+            {"min", 0},
+            {"max", 4096},
+            {"default", 32.0},
+            {"reload_required", true}},
+           {{"key", "kvmem_recall_top_pages"},
+            {"label", "KVMem Cold Page Recall Cap"},
+            {"type", "int"},
+            {"min", 0},
+            {"max", 256},
+            {"default", 16},
+            {"reload_required", true}},
+           {{"key", "rope_scaling_mode"},
+            {"label", "RoPE Context Scaling Mode"},
+            {"type", "enum"},
+            {"options", Json::array({"off", "dynamic_yarn", "static_yarn"})},
+            {"option_labels",
+             {{"off", "Off (Native Lossless)"},
+              {"dynamic_yarn", "Dynamic YaRN (Tiered 1x/2x/4x)"},
+              {"static_yarn", "Static YaRN (Fixed Factor)"}}},
+            {"description",
+             "YaRN RoPE scaling for 512K/1M ultra-long context. Dynamic YaRN "
+             "keeps <= original max context at 1.0x native lossless."},
+            {"default", "off"},
+            {"reload_required", true}},
+           {{"key", "rope_yarn_factor"},
+            {"label", "RoPE YaRN Scale Factor"},
+            {"type", "float"},
+            {"min", 0.0},
+            {"max", 32.0},
+            {"default", 0.0},
+            {"reload_required", true}},
+           {{"key", "rope_yarn_original_max_position_embeddings"},
+            {"label", "RoPE YaRN Original Max Context"},
+            {"type", "int"},
+            {"min", 0},
+            {"max", 2097152},
+            {"default", 0},
+            {"reload_required", true}},
+           {{"key", "rope_yarn_beta_fast"},
+            {"label", "RoPE YaRN Beta Fast"},
+            {"type", "float"},
+            {"min", 0.01},
+            {"max", 512.0},
+            {"default", 32.0},
+            {"reload_required", true}},
+           {{"key", "rope_yarn_beta_slow"},
+            {"label", "RoPE YaRN Beta Slow"},
+            {"type", "float"},
+            {"min", 0.01},
+            {"max", 512.0},
+            {"default", 1.0},
+            {"reload_required", true}},
+           {{"key", "rope_yarn_mscale"},
+            {"label", "RoPE YaRN Attention Temperature (mscale)"},
+            {"type", "float"},
+            {"min", 0.0},
+            {"max", 16.0},
+            {"default", 0.0},
+            {"reload_required", true}},
            {{"key", "speculative_backend"},
             {"label", "Speculative Backend"},
             {"type", "enum"},
@@ -1111,7 +1383,23 @@ bool base_load_options_equal(const omlx::m5::LoadOptions &a,
          a.path_overrides == b.path_overrides &&
          a.sampling_contract == b.sampling_contract &&
          a.spec_search == b.spec_search &&
-         a.memory_budget_bytes == b.memory_budget_bytes;
+         a.memory_budget_bytes == b.memory_budget_bytes &&
+         a.kv_accel_mode == b.kv_accel_mode &&
+         a.actkv_budget_tokens == b.actkv_budget_tokens &&
+         a.actkv_reserve_tokens == b.actkv_reserve_tokens &&
+         a.actkv_sink_pages == b.actkv_sink_pages &&
+         a.actkv_adaptive_budget == b.actkv_adaptive_budget &&
+         a.actkv_lrfu_decay == b.actkv_lrfu_decay &&
+         a.kvmem_disk_path == b.kvmem_disk_path &&
+         a.kvmem_disk_gb == b.kvmem_disk_gb &&
+         a.kvmem_recall_top_pages == b.kvmem_recall_top_pages &&
+         a.rope_scaling_mode == b.rope_scaling_mode &&
+         a.rope_yarn_factor == b.rope_yarn_factor &&
+         a.rope_yarn_original_max_position_embeddings ==
+             b.rope_yarn_original_max_position_embeddings &&
+         a.rope_yarn_beta_fast == b.rope_yarn_beta_fast &&
+         a.rope_yarn_beta_slow == b.rope_yarn_beta_slow &&
+         a.rope_yarn_mscale == b.rope_yarn_mscale;
 }
 
 class Session final {

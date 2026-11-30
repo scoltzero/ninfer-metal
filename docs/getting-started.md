@@ -141,6 +141,19 @@ Produces `dist/ninfer-metal-miv-v0.05-macos27-arm64.tar.gz` (plus `.sha256`, `pr
   --prefill-sparse-minference on \
   --prefill-ane-mode auto \
   --lora /path/to/adapter --lora-mode merge
+
+# 1M Ultra-Long Context with Dynamic YaRN + ActKV-Lite + KVMem NVMe 2-tier recall
+./serve/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B-MIVFP4e \
+  --port 8080 \
+  --max-context 1048576 \
+  --kv-dtype affine4_g128 \
+  --kv-accel-mode kvmem_actkv \
+  --actkv-budget-tokens 16384 \
+  --actkv-reserve-tokens 2048 \
+  --actkv-sink-pages 2 \
+  --kvmem-disk-gb 32 \
+  --kvmem-recall-top-pages 16 \
+  --rope-scaling-mode dynamic_yarn
 ```
 
 ### Multi-Microkernel Hosting (`--providers-dir` / `[[models]]`)
@@ -153,16 +166,30 @@ Produces `dist/ninfer-metal-miv-v0.05-macos27-arm64.tar.gz` (plus `.sha256`, `pr
   --memory-budget-gb 128
 ```
 
-### HTTP Endpoints
+### HTTP Endpoints & Runtime Telemetry
 
 | Endpoint | Behavior |
 |---|---|
 | `GET /` | Embedded offline MIV web console |
-| `GET /health` | Readiness JSON (`status`, `model`, `models[]`, `gpu_contended`, `memory_budget_bytes`, `version`) |
-| `GET /metrics` | Prometheus metrics (aggregate + per-`model`/`provider`/`backend_mode`, UMA & cache stats) |
-| `GET /v1/models`, `GET /v1/models/:id` | OpenAI model catalog with `max_model_len`, `provider_id`, `backend_mode`, LoRA & prefill telemetry |
+| `GET /health` | Readiness JSON (`status`, `model`, `models[]`, `gpu_contended`, `memory_budget_bytes`, `version`) plus per-model KV acceleration & YaRN runtime telemetry |
+| `GET /metrics` | Prometheus metrics (aggregate + per-`model`/`provider`/`backend_mode`, UMA, prefix cache, KV acceleration, NVMe tier, Dynamic YaRN & decoupled pool capacity) |
+| `GET /v1/models`, `GET /v1/models/:id` | OpenAI model catalog with `max_model_len`, `provider_id`, `backend_mode`, LoRA, prefill, KV acceleration & Dynamic YaRN telemetry |
 | `POST /v1/chat/completions` | Sync JSON + SSE streaming, `<think>` `reasoning_content` split, Qwen XML & JSON `<tool_call>` parsing, `stop`, `usage` |
 | `POST /v1/completions` | Raw text completion (sync JSON & SSE streaming) |
+
+#### KV Acceleration & Dynamic YaRN Runtime Fields (`/v1/models`, `/health`)
+
+Each loaded model object in `/v1/models`, `/v1/models/:id`, and `/health` reports:
+- `kv_arch_adapter` (`"full_attention"` | `"hybrid_gdn_full_attn"` | `"mla_latent"`)
+- `kv_accel_mode` (requested mode) · `kv_accel_mode_effective` (active runtime mode) · `kv_accel_active` (`bool`) · `kv_accel_inactive_reason` (canonical fallback/idle code when inactive, e.g. `mla_paged_latent_unavailable`, `nvme_disk_disabled`)
+- `kv_active_pages` · `kv_evicted_pages_total` · `kvmem_offloaded_bytes` · `kvmem_recalled_pages_total` · `kvmem_session_restores_total`
+- `rope_scaling_mode` (`"off"` | `"dynamic_yarn"` | `"static_yarn"`) · `rope_yarn_factor_effective` (`1.0`, `2.0`, `4.0`, …) · `rope_yarn_active` (`bool`)
+- `kv_physical_pool_pages` (allocated physical UMA pool pages) · `kv_logical_max_pages` (configured logical context pages; `logical > physical` indicates decoupled streaming mode)
+
+#### KV Acceleration & YaRN Prometheus Metrics (`/metrics`)
+
+- **Aggregate server gauges/counters**: `ninfer_metal_kv_active_pages`, `ninfer_metal_kv_evicted_pages_total`, `ninfer_metal_kvmem_offloaded_bytes`, `ninfer_metal_kvmem_recalled_pages_total`, `ninfer_metal_kvmem_session_restores_total`, `ninfer_metal_kv_physical_pool_pages`, `ninfer_metal_kv_logical_max_pages`.
+- **Per-model labeled metrics** (`model`, `provider`, `backend_mode`, plus adapter/mode labels on state gauges): `ninfer_metal_model_kv_accel_active`, `ninfer_metal_model_kv_active_pages`, `ninfer_metal_model_kv_evicted_pages_total`, `ninfer_metal_model_kvmem_offloaded_bytes`, `ninfer_metal_model_kvmem_recalled_pages_total`, `ninfer_metal_model_kvmem_session_restores_total`, `ninfer_metal_model_rope_yarn_active`, `ninfer_metal_model_rope_yarn_factor_effective`, `ninfer_metal_model_kv_physical_pool_pages`, `ninfer_metal_model_kv_logical_max_pages`.
 
 ---
 
@@ -175,7 +202,8 @@ Produces `dist/ninfer-metal-miv-v0.05-macos27-arm64.tar.gz` (plus `.sha256`, `pr
 open dist/MIV.app
 ```
 
-In **Server Settings**, select your model directory or shared `ninfer-metal.toml` to launch the bundled core, or connect to an existing `ninfer-metal-serve` instance. Use the one-click **Full Speed (GPU + ANE)** preset in model settings to enable `W4A8` (`auto`) + `Sage2` + `MInference` + Dual-ANE `auto`.
+- In **Server Settings**, select your model directory or shared `ninfer-metal.toml` to launch the bundled core, or connect to an existing `ninfer-metal-serve` instance. Use the one-click **Full Speed (GPU + ANE)** preset in model settings to enable `W4A8` (`auto`) + `Sage2` + `MInference` + Dual-ANE `auto`.
+- In each model's **"KV 加速" (`KV Acceleration`)** subpage, choose from one-click **Context Extension Quick Presets (`256K / 512K / 1M`)** — **256K 原生无损** (`max_context=262,144`, `off`), **512K 动态扩展** (`max_context=524,288`, `dynamic_yarn` + `actkv_lite`, `B=16K`), and **1M 动态扩展 + KVMem** (`max_context=1,048,576`, `dynamic_yarn` + `kvmem_actkv`, `B=16K`, `32 GiB` NVMe) — or fine-tune `ActKV-Lite`, `KVMem`, and `Dynamic YaRN` with built-in cross-field validation (`R < B`, `beta_fast > beta_slow`, `static_yarn factor > 1.0`). When the model is loaded, **`KvAccelRuntimeSection`** displays live architecture adapter, active/effective mode, inactive reason, active YaRN multiplier, decoupled physical/logical pool capacity, and live evicted/offloaded/recalled counters.
 
 ---
 
@@ -226,7 +254,29 @@ Both standalone `ninfer-metal-serve` and `oMLX-extend` share [`serve/config/ninf
 | `backend` / `draft_tokens` | `[speculative]` | `"auto"` \| `"none"` \| `"mtp"` \| `"dflash2"`, `0..7` | Speculative backend (`auto` prefers `dflash2`, then `mtp`, else `none`) |
 | `sampling_contract` | `[engine]` | `"position_coupled_v1"` \| `"legacy_rejection_v1"` | GPU zero-readback verification (`position_coupled_v1` default) |
 
-Full commented reference: [`serve/config/ninfer-metal.toml.example`](../serve/config/ninfer-metal.toml.example).
+### KV Acceleration & 512K / 1M Dynamic YaRN Options (`ninfer-metal-serve` & `MIV.app`)
+
+All 15 options below are supported in `[engine]`, per-model `[models."<id>"]` / `[[models]]` TOML blocks, CLI flags, environment variables, and `MIV.app` (**KV 加速** subpage). Precedence: CLI flags > per-model `[models."<id>"]` / `[[models]]` > environment variables > `[engine]` > compiled defaults. *(Scope: standalone `miv/` core + `serve/` + `MIV.app`.)*
+
+| TOML Key | CLI Flag | Environment Variable | Values / Default | Description |
+|---|---|---|---|---|
+| `kv_accel_mode` | `--kv-accel-mode` | `NINFER_KV_ACCEL_MODE` | `"off"` \| `"actkv_lite"` \| `"kvmem"` \| `"kvmem_actkv"` (`"off"`) | KV acceleration mode (`off` = strict `0-ULP` lossless default) |
+| `actkv_budget_tokens` | `--actkv-budget-tokens` | `NINFER_ACTKV_BUDGET_TOKENS` | `uint32` (`0` = auto) | Active UMA KV token budget $B$ (`0` auto-selects by architecture & memory budget) |
+| `actkv_reserve_tokens` | `--actkv-reserve-tokens` | `NINFER_ACTKV_RESERVE_TOKENS` | `uint32` (`2048`) | Protected recent tail window $R$ (must satisfy $R < B$ when $B > 0$ and ActKV enabled) |
+| `actkv_sink_pages` | `--actkv-sink-pages` | `NINFER_ACTKV_SINK_PAGES` | `uint32` (`2`) | Protected attention sink pages at sequence start (`64` tok/page; `2` = `128` tokens) |
+| `actkv_adaptive_budget` | `--[no-]actkv-adaptive-budget` | `NINFER_ACTKV_ADAPTIVE_BUDGET` | `bool` (`true`) | Dynamically scale active budget in `[min_budget, B]` via decode confidence |
+| `actkv_lrfu_decay` | `--actkv-lrfu-decay` | `NINFER_ACTKV_LRFU_DECAY` | `float` in `(0, 1]` (`0.95`) | Decaying-peak Action-Oriented LRFU exponential decay $\lambda$ |
+| `kvmem_disk_path` | `--kvmem-disk-path` | `NINFER_KVMEM_DISK_PATH` | path (`""` = default cache dir) | NVMe SSD archive directory for `KVMem` (supports `~/` expansion) |
+| `kvmem_disk_gb` | `--kvmem-disk-gb` | `NINFER_KVMEM_DISK_GB` | `float >= 0` (`32.0`) | Maximum NVMe SSD quota in GiB (LRU-evicted when full) |
+| `kvmem_recall_top_pages` | `--kvmem-recall-top-pages` | `NINFER_KVMEM_RECALL_TOP_PAGES` | `uint32` (`16`) | Max cold KV pages screened via NEON SDOT Quest and recalled per safe boundary |
+| `rope_scaling_mode` | `--rope-scaling-mode` | `NINFER_ROPE_SCALING_MODE` | `"off"` \| `"dynamic_yarn"` \| `"static_yarn"` (`"off"`) | RoPE extension (`dynamic_yarn` keeps `<= orig_max` at `1.0×` lossless, `2.0×` @ 512K, `4.0×` @ 1M) |
+| `rope_yarn_factor` | `--rope-yarn-factor` | `NINFER_ROPE_YARN_FACTOR` | `float >= 0` (`0.0` = auto) | YaRN scale factor (`0.0` = auto; explicit `static_yarn` must be `> 1.0`) |
+| `rope_yarn_original_max_position_embeddings` | `--rope-yarn-original-max-position-embeddings` | `NINFER_ROPE_YARN_ORIGINAL_MAX_POSITION_EMBEDDINGS` | `uint32` (`0` = auto) | Original training context $L_0$ (`0` reads model `config.json`, e.g. `262144`) |
+| `rope_yarn_beta_fast` | `--rope-yarn-beta-fast` | `NINFER_ROPE_YARN_BETA_FAST` | `float > beta_slow` (`32.0`) | YaRN NTK-by-parts high-frequency correction bound |
+| `rope_yarn_beta_slow` | `--rope-yarn-beta-slow` | `NINFER_ROPE_YARN_BETA_SLOW` | `float > 0` (`1.0`) | YaRN NTK-by-parts low-frequency correction bound |
+| `rope_yarn_mscale` | `--rope-yarn-mscale` | `NINFER_ROPE_YARN_MSCALE` | `float >= 0` (`0.0` = auto) | Attention temperature multiplier (`0.0` = auto `0.1 * ln(factor) + 1.0`, applied uniformly as `mscale^2`) |
+
+Full commented reference: [`serve/config/ninfer-metal.toml.example`](../serve/config/ninfer-metal.toml.example). Verified 64K / 128K / 512K / 1M hardware results: [KV Acceleration & 512K / 1M Benchmarks](benchmarks/kv_accel_512k_1m_benchmarks.md).
 
 ---
 

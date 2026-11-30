@@ -1,6 +1,6 @@
 # Documentation Index
 
-Current release: **`ninfer-metal` `miv-v0.05`** (`codename: miv` · `core_abi: 1` · `protocol_version: 2`, separated into `miv/`, `serve/`, `packer/`, `encoder/`, `miv-app/`, and `omlx-extend/`) + **`oMLX-extend`** built from the [pinned upstream source](../omlx-extend/UPSTREAM_VERSION), `jundot/omlx` `v0.8.4`.
+Current release: **`ninfer-metal` `miv-v0.05` + KV Acceleration (`ActKV-Lite` / `KVMem`) & `512K / 1M` Ultra-Long Context** (`codename: miv` · `core_abi: 1` · `protocol_version: 2`, standalone deliverables `miv/`, `serve/`, `packer/`, `encoder/`, and `miv-app/`; legacy `omlx-extend` archived in `archive/omlx-extend-final`).
 
 All primary user-facing guides (`README`, `oMLX-extend` Visual Guide, Getting Started, Architecture, Microkernel Foundry, `miv-v0.05` Release Notes, and Roadmap) ship in **8 languages**: English at the canonical paths below, plus mirrors under `docs/i18n/<lang>/` for `zh-CN`, `zh-TW`, `ja`, `ko`, `es`, `fr`, and `de`:
 
@@ -12,11 +12,11 @@ All primary user-facing guides (`README`, `oMLX-extend` Visual Guide, Getting St
 
 | Product | Directory Guide |
 |---|---|
-| **Packer & Detector** | [`packer/README.md`](../packer/README.md) |
-| **MIVFP4 / MIVFP4e Encoder** | [`encoder/README.md`](../encoder/README.md) |
+| **MIV Core Runtime** | [`miv/README.md`](../miv/README.md) |
 | **Standalone OpenAI Server** | [`serve/README.md`](../serve/README.md) |
 | **Standalone `MIV.app`** | [`miv-app/README.md`](../miv-app/README.md) |
-| **`oMLX-extend` Host Layer** | [`omlx-extend/README.md`](../omlx-extend/README.md) |
+| **Packer & Detector** | [`packer/README.md`](../packer/README.md) |
+| **MIVFP4 / MIVFP4e Encoder** | [`encoder/README.md`](../encoder/README.md) |
 
 ---
 
@@ -24,10 +24,10 @@ All primary user-facing guides (`README`, `oMLX-extend` Visual Guide, Getting St
 
 | Document | Summary |
 |---|---|
-| **[`oMLX-extend` Visual Guide](omlx-extend-guide.md)** | 5-step beginner screenshot walkthrough of `oMLX` on macOS: microkernel cards, active engine badges, `miv Core Backend (Auto)` & Stock MLX toggle, MTP / DFlash2 & 4-bit KVQuant, and 1-click shared config |
-| **[Getting Started & Config](getting-started.md)** | Prerequisites, zero-MLX CMake build (`miv/` + `serve/`), `packer/` & `encoder/` CLI, `MIV.app` build, 1-click `serve/scripts/start_ninfer_serve.sh`, `oMLX-extend` setup, `serve/config/ninfer-metal.toml`, and low-level CLI/daemon usage |
-| **[Architecture & Coexistence](architecture.md)** | 6-product root layout, tri-state Metal 4 NAX + Dual-ANE 2.0 core (`miv/`), standalone `serve/` + `miv-app/`, Provider SPI v2, O(1) auto-routing, UMA coordination, and atomic symlink hot-update |
-| **[`ninfer-metal.toml`](../serve/config/ninfer-metal.toml)** & **[`.example`](../serve/config/ninfer-metal.toml.example)** | Ready-to-run shared default config (plus full commented reference) auto-loaded by standalone `ninfer-metal-serve` and `oMLX-extend` |
+| **[Getting Started & Config](getting-started.md)** | Prerequisites, zero-MLX CMake build (`miv/` + `serve/`), `packer/` & `encoder/` CLI, `MIV.app` build & KV Acceleration (`256K/512K/1M`) presets, complete 15-key `kv_accel_*` / `rope_scaling_*` TOML/CLI/Env table, `/v1/models`·`/health`·`/metrics` observability, and low-level CLI/daemon usage |
+| **[Architecture & Coexistence](architecture.md)** | Standalone `miv/` + `serve/` + `miv-app/` architecture, UMA 2-tier `ActKV-Lite` + `KVMem` + decoupled streaming pool, tiered `Dynamic YaRN` & 48-bit `2π` RoPE, tri-state Metal 4 NAX + Dual-ANE 2.0 core, and Provider SPI v2 |
+| **[`ninfer-metal.toml`](../serve/config/ninfer-metal.toml)** & **[`.example`](../serve/config/ninfer-metal.toml.example)** | Ready-to-run default config and full commented reference (incl. `[engine]`, per-model `[models."<id>"]`, and `[[models]]` KV acceleration & Dynamic YaRN options) |
+| **[Legacy `oMLX-extend` Visual Guide](omlx-extend-guide.md)** | Historical 5-step screenshot walkthrough of the archived `oMLX-extend` host layer |
 
 ---
 
@@ -45,7 +45,8 @@ All primary user-facing guides (`README`, `oMLX-extend` Visual Guide, Getting St
 
 | Document | Summary |
 |---|---|
-| **[`miv-v0.05` Release Notes](releases/miv-v0.05-changelog.md)** | Phase 3.1 `1K–256K` prefill charts & matrix (`3.26×` 256K), `mivfp4`/`mivfp4e` + Dual-ANE 2.0, `MIV.app`, 6-product split, and full audits |
+| **[KV Acceleration (`ActKV-Lite` / `KVMem`) & `512K / 1M` Benchmarks](benchmarks/kv_accel_512k_1m_benchmarks.md)** | Verified M5 Ultra (`Qwen3.8-27B-MIVFP4e`, 64K / 128K / 512K / 1M + multi-session NVMe, `36/36` NIAH) & 16 GiB M4 (`Qwen3.5-0.8B`, 524K `78.8×` decoupled streaming, `48.9×` NVMe TTFT), Apple10 SRAM/zero-spill audit, and architecture adapter matrix |
+| **[`miv-v0.05` Release Notes](releases/miv-v0.05-changelog.md)** | Phase 3.1 `1K–256K` prefill charts & matrix (`3.26×` 256K), `mivfp4`/`mivfp4e` + Dual-ANE 2.0, `MIV.app`, and full audits |
 | **[Phase 3.1 `1K–256K` Acceptance Matrix](benchmarks/m5ultra_phase3_1_256k_acceptance.md)** | Physical 80-GPU M5 Ultra cold prefill matrix, sublayer TFLOPS breakdown, `15/15` metallib zero-spill audit, and `192/192` Multi-Needle NIAH |
 | **[`miv-v0.02` Release Notes](releases/miv-v0.02-changelog.md)** & **[`miv-v0.01` Release Notes](releases/miv-v0.01-changelog.md)** | Historical baseline releases (`mix1–mix4`, Split-KV / Flash-NAX defaults, Dim A–F baseline) |
 | **[Roadmap](roadmap/README.md)** | Planned milestones beyond `miv-v0.01` (`mivfp4/mivfp4e` + Dual-ANE 2.0, `KVMem-UMA + ActKV`, `libninfer_metal_substrate`, new model families) |

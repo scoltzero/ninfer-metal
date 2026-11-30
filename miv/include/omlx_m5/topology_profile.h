@@ -64,7 +64,7 @@ struct QwenTopologyDescriptor {
 [[nodiscard]] QwenTopologyDescriptor describe_qwen_topology(
     const ArtifactModel &artifact, const QwenModelConfig &config,
     const QwenLayerCatalog &layers, std::uint32_t max_context,
-    std::uint32_t kv_page_tokens = 64);
+    std::uint32_t kv_page_tokens = 64, bool allow_extended_context = false);
 
 struct TopologyProfileKey {
   TopologyProfileMode mode = TopologyProfileMode::decode;

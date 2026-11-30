@@ -33,6 +33,865 @@ enum MIVANEMode: String, CaseIterable {
     }
 }
 
+enum MIVSpecBackend: String, CaseIterable, Identifiable {
+    case none
+    case mtp
+    case dflash2
+
+    static let key = "spec_backend"
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .none:
+            String(localized: "settings.miv.spec.mode.none", defaultValue: "关闭（空）")
+        case .mtp:
+            String(localized: "settings.miv.spec.mode.mtp", defaultValue: "MTP（多 Token 预测）")
+        case .dflash2:
+            String(localized: "settings.miv.spec.mode.dflash2", defaultValue: "DFlash2（草稿模型）")
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .none:
+            String(localized: "settings.miv.spec.mode.short.none", defaultValue: "关闭")
+        case .mtp:
+            String(localized: "settings.miv.spec.mode.short.mtp", defaultValue: "MTP")
+        case .dflash2:
+            String(localized: "settings.miv.spec.mode.short.dflash2", defaultValue: "DFlash2")
+        }
+    }
+
+    /// Resolves any stored or inherited `spec_backend` value into one of the 3 strict UI modes.
+    static func resolved(from raw: String?) -> MIVSpecBackend {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return MIVSpecBackend(rawValue: trimmed) ?? .none
+    }
+
+    /// Exact field IDs visible in the Speculative Decoding subpage for this mode.
+    var visibleFieldIDs: [String] {
+        switch self {
+        case .none:
+            [Self.key]
+        case .mtp:
+            [Self.key, "draft_tokens", "mtp_artifact"]
+        case .dflash2:
+            [Self.key, "draft_dir", "draft_artifact", "draft_tokens"]
+        }
+    }
+}
+
+enum MIVPrefillPreset: String, CaseIterable, Identifiable {
+    case routeA
+    case routeB
+    case aneW4A8
+    case nativeOff
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .routeA:
+            String(localized: "settings.miv.kv_accel.prefill_preset.route_a.title",
+                   defaultValue: "路线 A（NAX + W4A8）")
+        case .routeB:
+            String(localized: "settings.miv.kv_accel.prefill_preset.route_b.title",
+                   defaultValue: "路线 B（Sage2 + MInference）")
+        case .aneW4A8:
+            String(localized: "settings.miv.kv_accel.prefill_preset.ane_w4a8.title",
+                   defaultValue: "ANE 协同（W4A8 + Dual-ANE）")
+        case .nativeOff:
+            String(localized: "settings.miv.kv_accel.prefill_preset.native_off.title",
+                   defaultValue: "原生关闭（BF16）")
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .routeA:
+            String(localized: "settings.miv.kv_accel.prefill_preset.route_a.short",
+                   defaultValue: "路线 A")
+        case .routeB:
+            String(localized: "settings.miv.kv_accel.prefill_preset.route_b.short",
+                   defaultValue: "路线 B")
+        case .aneW4A8:
+            String(localized: "settings.miv.kv_accel.prefill_preset.ane_w4a8.short",
+                   defaultValue: "ANE 协同")
+        case .nativeOff:
+            String(localized: "settings.miv.kv_accel.prefill_preset.native_off.short",
+                   defaultValue: "原生 BF16")
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .routeA:
+            String(localized: "settings.miv.kv_accel.prefill_preset.route_a.sub",
+                   defaultValue: "W4A8 线性加速 + 精确 NAX 注意力，高速且保持无损注意精度。")
+        case .routeB:
+            String(localized: "settings.miv.kv_accel.prefill_preset.route_b.sub",
+                   defaultValue: "Sage2 低位注意力 + MInference 动态块稀疏，适合超长提示词。")
+        case .aneW4A8:
+            String(localized: "settings.miv.kv_accel.prefill_preset.ane_w4a8.sub",
+                   defaultValue: "W4A8 线性加速 + 精确 NAX + Dual-ANE 自动协同卸载。")
+        case .nativeOff:
+            String(localized: "settings.miv.kv_accel.prefill_preset.native_off.sub",
+                   defaultValue: "纯 GPU BF16 精确预填充与精确 NAX，关闭稀疏与 ANE。")
+        }
+    }
+
+    func apply(to engine: inout [String: String]) {
+        switch self {
+        case .routeA:
+            engine["prefill_linear_mode"] = "w4a8"
+            engine["prefill_attention_mode"] = "exact_nax"
+            engine["prefill_sparse_minference"] = "false"
+            engine[MIVANEMode.key] = MIVANEMode.off.rawValue
+        case .routeB:
+            engine["prefill_linear_mode"] = "auto"
+            engine["prefill_attention_mode"] = "sage2"
+            engine["prefill_sparse_minference"] = "true"
+            engine[MIVANEMode.key] = MIVANEMode.off.rawValue
+        case .aneW4A8:
+            engine["prefill_linear_mode"] = "w4a8"
+            engine["prefill_attention_mode"] = "exact_nax"
+            engine["prefill_sparse_minference"] = "false"
+            engine[MIVANEMode.key] = MIVANEMode.auto.rawValue
+        case .nativeOff:
+            engine["prefill_linear_mode"] = "bf16"
+            engine["prefill_attention_mode"] = "exact_nax"
+            engine["prefill_sparse_minference"] = "false"
+            engine[MIVANEMode.key] = MIVANEMode.off.rawValue
+        }
+    }
+
+    static func matching(engine: [String: String], inherited: [String: String] = [:]) -> MIVPrefillPreset? {
+        func val(_ key: String) -> String? {
+            if let explicit = engine[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                return explicit
+            }
+            if let base = inherited[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty {
+                return base
+            }
+            return nil
+        }
+        let linear = val("prefill_linear_mode") ?? "auto"
+        let attn = val("prefill_attention_mode") ?? "exact_nax"
+        let minf = val("prefill_sparse_minference") ?? "false"
+        let ane = MIVANEMode.selection(in: engine) ?? MIVANEMode.selection(in: inherited) ?? MIVANEMode.off.rawValue
+
+        if attn == "sage2" && minf == "true" && ane == MIVANEMode.off.rawValue {
+            return .routeB
+        }
+        if linear == "w4a8" && attn == "exact_nax" && minf == "false" && ane == MIVANEMode.auto.rawValue {
+            return .aneW4A8
+        }
+        if linear == "w4a8" && attn == "exact_nax" && minf == "false" && ane == MIVANEMode.off.rawValue {
+            return .routeA
+        }
+        if linear == "bf16" && attn == "exact_nax" && minf == "false" && ane == MIVANEMode.off.rawValue {
+            return .nativeOff
+        }
+        return nil
+    }
+}
+
+/// Quick prefill combination buttons shown at the top of the Prefill Acceleration section:
+/// GPU Full Speed (Route A + Route B), Full Speed + ANE Collaboration, and Lossless Off (BF16).
+enum MIVPrefillQuickMode: String, CaseIterable, Identifiable {
+    case fullSpeed
+    case fullSpeedWithANE
+    case losslessOff
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .fullSpeed:
+            String(localized: "settings.miv.kv_accel.prefill_quick.full_speed.title",
+                   defaultValue: "全速（GPU 全速）")
+        case .fullSpeedWithANE:
+            String(localized: "settings.miv.kv_accel.prefill_quick.full_speed_ane.title",
+                   defaultValue: "全速 + ANE 协同")
+        case .losslessOff:
+            String(localized: "settings.miv.kv_accel.prefill_quick.lossless_off.title",
+                   defaultValue: "无损关闭（BF16）")
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .fullSpeed:
+            String(localized: "settings.miv.kv_accel.prefill_quick.full_speed.sub",
+                   defaultValue: "路线 A（W4A8）+ 路线 B（Sage2 + MInference），纯 GPU 全速预填。")
+        case .fullSpeedWithANE:
+            String(localized: "settings.miv.kv_accel.prefill_quick.full_speed_ane.sub",
+                   defaultValue: "路线 A + 路线 B + Dual-ANE 协同全开，极致预填吞吐。")
+        case .losslessOff:
+            String(localized: "settings.miv.kv_accel.prefill_quick.lossless_off.sub",
+                   defaultValue: "关闭路线 A、路线 B 与 ANE 协同，纯 GPU BF16 + 精确 NAX 无损预填。")
+        }
+    }
+
+    func apply(to engine: inout [String: String], inherited: [String: String] = [:]) {
+        switch self {
+        case .fullSpeed:
+            engine["prefill_linear_mode"] = "w4a8"
+            engine["prefill_attention_mode"] = "sage2"
+            engine["prefill_sparse_minference"] = "true"
+            engine[MIVANEMode.key] = MIVANEMode.off.rawValue
+        case .fullSpeedWithANE:
+            engine["prefill_linear_mode"] = "w4a8"
+            engine["prefill_attention_mode"] = "sage2"
+            engine["prefill_sparse_minference"] = "true"
+            let current = MIVANEMode.selection(in: engine) ?? MIVANEMode.selection(in: inherited)
+            if let current, current != MIVANEMode.off.rawValue {
+                engine[MIVANEMode.key] = current
+            } else {
+                engine[MIVANEMode.key] = MIVANEMode.auto.rawValue
+            }
+        case .losslessOff:
+            engine["prefill_linear_mode"] = "bf16"
+            engine["prefill_attention_mode"] = "exact_nax"
+            engine["prefill_sparse_minference"] = "false"
+            engine[MIVANEMode.key] = MIVANEMode.off.rawValue
+        }
+    }
+
+    static func matching(engine: [String: String], inherited: [String: String] = [:]) -> MIVPrefillQuickMode? {
+        let state = MIVPrefillSwitchState(engine: engine, inherited: inherited)
+        if state.routeA && state.routeB && !state.ane { return .fullSpeed }
+        if state.routeA && state.routeB && state.ane { return .fullSpeedWithANE }
+        if !state.routeA && !state.routeB && !state.ane { return .losslessOff }
+        return nil
+    }
+}
+
+/// Resolved orthogonal switch state for Prefill Route A (W4A8 linear),
+/// Route B (Sage2 attention + MInference), and Dual-ANE collaboration.
+struct MIVPrefillSwitchState: Equatable {
+    let routeA: Bool
+    let routeAIsAuto: Bool
+    let routeB: Bool
+    let sparseMInference: Bool
+    let ane: Bool
+    let aneModeRaw: String
+
+    init(engine: [String: String], inherited: [String: String] = [:]) {
+        func val(_ key: String) -> String? {
+            if let explicit = engine[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                return explicit
+            }
+            if let base = inherited[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty {
+                return base
+            }
+            return nil
+        }
+        let linear = val("prefill_linear_mode") ?? "auto"
+        self.routeA = linear != "bf16"
+        self.routeAIsAuto = linear == "auto"
+        let attn = val("prefill_attention_mode") ?? "exact_nax"
+        self.routeB = attn == "sage2"
+        self.sparseMInference = (val("prefill_sparse_minference") ?? "false") == "true"
+        let aneRaw = MIVANEMode.selection(in: engine) ?? MIVANEMode.selection(in: inherited) ?? MIVANEMode.off.rawValue
+        self.aneModeRaw = aneRaw
+        self.ane = aneRaw != MIVANEMode.off.rawValue
+    }
+
+    static func setRouteA(_ enabled: Bool, in engine: inout [String: String]) {
+        engine["prefill_linear_mode"] = enabled ? "w4a8" : "bf16"
+    }
+
+    static func setRouteB(_ enabled: Bool, in engine: inout [String: String]) {
+        if enabled {
+            engine["prefill_attention_mode"] = "sage2"
+            engine["prefill_sparse_minference"] = "true"
+        } else {
+            engine["prefill_attention_mode"] = "exact_nax"
+            engine["prefill_sparse_minference"] = "false"
+        }
+    }
+
+    static func setANE(_ enabled: Bool, in engine: inout [String: String], inherited: [String: String] = [:]) {
+        if enabled {
+            let current = MIVANEMode.selection(in: engine) ?? MIVANEMode.selection(in: inherited)
+            if let current, current != MIVANEMode.off.rawValue {
+                engine[MIVANEMode.key] = current
+            } else {
+                engine[MIVANEMode.key] = MIVANEMode.auto.rawValue
+            }
+        } else {
+            engine[MIVANEMode.key] = MIVANEMode.off.rawValue
+        }
+    }
+}
+
+enum MIVKVAccelMode: String, CaseIterable {
+    case off
+    case actkvLite = "actkv_lite"
+    case kvmem
+    case kvmemActkv = "kvmem_actkv"
+
+    static let key = "kv_accel_mode"
+
+    var label: String {
+        switch self {
+        case .off:
+            String(localized: "settings.miv.kv_accel.mode.off", defaultValue: "关闭（严格无损）")
+        case .actkvLite:
+            String(localized: "settings.miv.kv_accel.mode.actkv_lite", defaultValue: "ActKV-Lite（页级动态淘汰）")
+        case .kvmem:
+            String(localized: "settings.miv.kv_accel.mode.kvmem", defaultValue: "KVMem（NVMe 冷归档）")
+        case .kvmemActkv:
+            String(localized: "settings.miv.kv_accel.mode.kvmem_actkv", defaultValue: "KVMem + ActKV-Lite（两者相加）")
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .off:
+            String(localized: "settings.miv.kv_accel.mode.short.off", defaultValue: "关闭")
+        case .actkvLite:
+            String(localized: "settings.miv.kv_accel.mode.short.actkv_lite", defaultValue: "ActKV-Lite")
+        case .kvmem:
+            String(localized: "settings.miv.kv_accel.mode.short.kvmem", defaultValue: "KVMem")
+        case .kvmemActkv:
+            String(localized: "settings.miv.kv_accel.mode.short.kvmem_actkv", defaultValue: "KVMem + ActKV-Lite")
+        }
+    }
+
+    static func reported(_ raw: String) -> String? {
+        raw.isEmpty ? nil : (MIVKVAccelMode(rawValue: raw)?.label ?? raw)
+    }
+}
+
+enum MIVRopeScalingMode: String, CaseIterable {
+    case off
+    case dynamicYarn = "dynamic_yarn"
+    case staticYarn = "static_yarn"
+
+    static let key = "rope_scaling_mode"
+
+    var label: String {
+        switch self {
+        case .off:
+            String(localized: "settings.miv.kv_accel.rope.mode.off", defaultValue: "关闭（原生上下文）")
+        case .dynamicYarn:
+            String(localized: "settings.miv.kv_accel.rope.mode.dynamic_yarn", defaultValue: "Dynamic YaRN（动态分档扩展）")
+        case .staticYarn:
+            String(localized: "settings.miv.kv_accel.rope.mode.static_yarn", defaultValue: "Static YaRN（固定倍率扩展）")
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .off:
+            String(localized: "settings.miv.kv_accel.rope.mode.short.off", defaultValue: "原生")
+        case .dynamicYarn:
+            String(localized: "settings.miv.kv_accel.rope.mode.short.dynamic_yarn", defaultValue: "Dynamic YaRN")
+        case .staticYarn:
+            String(localized: "settings.miv.kv_accel.rope.mode.short.static_yarn", defaultValue: "Static YaRN")
+        }
+    }
+
+    static func reported(_ raw: String) -> String? {
+        raw.isEmpty ? nil : (MIVRopeScalingMode(rawValue: raw)?.label ?? raw)
+    }
+}
+
+enum MIVContextExtensionPreset: String, CaseIterable, Identifiable {
+    case native256K
+    case dynamic512K
+    case dynamic1MKvMem
+
+    var id: Self { self }
+
+    var maxContextTokens: Int {
+        switch self {
+        case .native256K: 262_144
+        case .dynamic512K: 524_288
+        case .dynamic1MKvMem: 1_048_576
+        }
+    }
+
+    var ropeMode: MIVRopeScalingMode {
+        switch self {
+        case .native256K: .off
+        case .dynamic512K, .dynamic1MKvMem: .dynamicYarn
+        }
+    }
+
+    var kvMode: MIVKVAccelMode {
+        switch self {
+        case .native256K: .off
+        case .dynamic512K: .actkvLite
+        case .dynamic1MKvMem: .kvmemActkv
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .native256K:
+            String(localized: "settings.miv.kv_accel.ctx_preset.native_256k.title",
+                   defaultValue: "256K 原生无损")
+        case .dynamic512K:
+            String(localized: "settings.miv.kv_accel.ctx_preset.dynamic_512k.title",
+                   defaultValue: "512K 动态扩展")
+        case .dynamic1MKvMem:
+            String(localized: "settings.miv.kv_accel.ctx_preset.dynamic_1m_kvmem.title",
+                   defaultValue: "1M 动态扩展 + KVMem")
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .native256K:
+            String(localized: "settings.miv.kv_accel.ctx_preset.native_256k.sub",
+                   defaultValue: "上下文 262,144 · 关闭 YaRN 与页级淘汰，保持 100% 原生无损精度。")
+        case .dynamic512K:
+            String(localized: "settings.miv.kv_accel.ctx_preset.dynamic_512k.sub",
+                   defaultValue: "上下文 524,288 · Dynamic YaRN（≤256K 自动 1.0x 无损）+ ActKV-Lite 16K 活跃预算。")
+        case .dynamic1MKvMem:
+            String(localized: "settings.miv.kv_accel.ctx_preset.dynamic_1m_kvmem.sub",
+                   defaultValue: "上下文 1,048,576 · Dynamic YaRN 自动分档 + ActKV-Lite 16K 预算 + 32 GiB NVMe 冷归档。")
+        }
+    }
+
+    func apply(to engine: inout [String: String]) {
+        engine["max_context"] = String(maxContextTokens)
+        engine[MIVRopeScalingMode.key] = ropeMode.rawValue
+        engine["rope_yarn_factor"] = "0"
+        switch self {
+        case .native256K:
+            engine[MIVKVAccelMode.key] = MIVKVAccelMode.off.rawValue
+        case .dynamic512K:
+            engine[MIVKVAccelMode.key] = MIVKVAccelMode.actkvLite.rawValue
+            engine["actkv_budget_tokens"] = "16384"
+            engine["actkv_reserve_tokens"] = "2048"
+            engine["actkv_sink_pages"] = "2"
+            engine["actkv_adaptive_budget"] = "true"
+            engine["actkv_lrfu_decay"] = "0.95"
+        case .dynamic1MKvMem:
+            engine[MIVKVAccelMode.key] = MIVKVAccelMode.kvmemActkv.rawValue
+            engine["rolling_prefix_cache"] = "true"
+            engine["actkv_budget_tokens"] = "16384"
+            engine["actkv_reserve_tokens"] = "2048"
+            engine["actkv_sink_pages"] = "2"
+            engine["actkv_adaptive_budget"] = "true"
+            engine["actkv_lrfu_decay"] = "0.95"
+            engine["kvmem_disk_gb"] = "32"
+            engine["kvmem_recall_top_pages"] = "16"
+        }
+    }
+}
+
+enum MIVKVAccelPreset: String, CaseIterable, Identifiable {
+    case strictLossless
+    case actkvLite
+    case kvmemActkv
+
+    var id: Self { self }
+
+    var mode: MIVKVAccelMode {
+        switch self {
+        case .strictLossless: .off
+        case .actkvLite: .actkvLite
+        case .kvmemActkv: .kvmemActkv
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .strictLossless:
+            String(localized: "settings.miv.kv_accel.preset.strict_lossless.title",
+                   defaultValue: "严格无损（关闭）")
+        case .actkvLite:
+            String(localized: "settings.miv.kv_accel.preset.actkv_lite.title",
+                   defaultValue: "长轨迹省带宽（ActKV-Lite）")
+        case .kvmemActkv:
+            String(localized: "settings.miv.kv_accel.preset.kvmem_actkv.title",
+                   defaultValue: "超长上下文 / 小内存（KVMem + ActKV-Lite）")
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .strictLossless:
+            String(localized: "settings.miv.kv_accel.preset.strict_lossless.sub",
+                   defaultValue: "关闭页级淘汰与 NVMe 冷归档，保持 100% 原始无损路径。")
+        case .actkvLite:
+            String(localized: "settings.miv.kv_accel.preset.actkv_lite.sub",
+                   defaultValue: "自动预算 + 2048 保留尾窗 + 2 Sink 页 + LRFU 0.95，降低长轨迹解码带宽。")
+        case .kvmemActkv:
+            String(localized: "settings.miv.kv_accel.preset.kvmem_actkv.sub",
+                   defaultValue: "结合页级动态淘汰、滚动前缀复用与 32 GiB NVMe 冷归档（单轮最多召回 16 页）。")
+        }
+    }
+
+    func apply(to engine: inout [String: String]) {
+        switch self {
+        case .strictLossless:
+            engine[MIVKVAccelMode.key] = MIVKVAccelMode.off.rawValue
+        case .actkvLite:
+            engine[MIVKVAccelMode.key] = MIVKVAccelMode.actkvLite.rawValue
+            engine["actkv_budget_tokens"] = "0"
+            engine["actkv_reserve_tokens"] = "2048"
+            engine["actkv_sink_pages"] = "2"
+            engine["actkv_adaptive_budget"] = "true"
+            engine["actkv_lrfu_decay"] = "0.95"
+        case .kvmemActkv:
+            engine[MIVKVAccelMode.key] = MIVKVAccelMode.kvmemActkv.rawValue
+            engine["rolling_prefix_cache"] = "true"
+            engine["actkv_budget_tokens"] = "0"
+            engine["actkv_reserve_tokens"] = "2048"
+            engine["actkv_sink_pages"] = "2"
+            engine["actkv_adaptive_budget"] = "true"
+            engine["actkv_lrfu_decay"] = "0.95"
+            engine["kvmem_disk_gb"] = "32"
+            engine["kvmem_recall_top_pages"] = "16"
+        }
+    }
+}
+
+/// Verified optimal whole-model presets surfaced in the top-level oMLX-style preset bar.
+enum MIVModelPreset: String, CaseIterable, Identifiable {
+    case fullSpeedDFlash2
+    case fullSpeedMTP
+    case longContext512K
+    case extreme1MKvMem
+    case strictNativeLossless
+
+    var id: Self { self }
+
+    static let heroDefaults: [MIVModelPreset] = [.fullSpeedDFlash2, .fullSpeedMTP]
+
+    var title: String {
+        switch self {
+        case .fullSpeedDFlash2:
+            String(localized: "settings.miv.preset.full_speed_dflash2.title",
+                   defaultValue: "全速 DFlash2（256K）")
+        case .fullSpeedMTP:
+            String(localized: "settings.miv.preset.full_speed_mtp.title",
+                   defaultValue: "全速 MTP（256K）")
+        case .longContext512K:
+            String(localized: "settings.miv.preset.long_512k.title",
+                   defaultValue: "512K 长上下文高效（Dynamic YaRN + ActKV-Lite + 路线A）")
+        case .extreme1MKvMem:
+            String(localized: "settings.miv.preset.extreme_1m_kvmem.title",
+                   defaultValue: "1M 极限上下文（Dynamic YaRN + KVMem + ActKV-Lite）")
+        case .strictNativeLossless:
+            String(localized: "settings.miv.preset.strict_native_lossless.title",
+                   defaultValue: "严格原生无损（全关 / BF16）")
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .fullSpeedDFlash2:
+            String(localized: "settings.miv.preset.full_speed_dflash2.sub",
+                   defaultValue: "256K · 全速预填（路线A+B）· Affine4 KV · DFlash2（D=7，自动匹配草稿），KVMem / ActKV-Lite / YaRN 默认关闭可按需开启。")
+        case .fullSpeedMTP:
+            String(localized: "settings.miv.preset.full_speed_mtp.sub",
+                   defaultValue: "256K · 全速预填（路线A+B）· Affine4 KV · 内置 MTP（D=4，无需外部草稿），KVMem / ActKV-Lite / YaRN 默认关闭可按需开启。")
+        case .longContext512K:
+            String(localized: "settings.miv.preset.long_512k.sub",
+                   defaultValue: "512K Dynamic YaRN + ActKV-Lite（16K 预算 / 2K 尾窗）+ 路线 A，兼顾超长上下文与吞吐。")
+        case .extreme1MKvMem:
+            String(localized: "settings.miv.preset.extreme_1m_kvmem.sub",
+                   defaultValue: "1M Dynamic YaRN + KVMem 32 GiB NVMe 冷归档 + ActKV-Lite 16K 预算 + 路线 A。")
+        case .strictNativeLossless:
+            String(localized: "settings.miv.preset.strict_native_lossless.sub",
+                   defaultValue: "BF16 KV + BF16 精确预填，关闭 YaRN、页级淘汰、稀疏与 ANE。")
+        }
+    }
+
+    /// Picks the best companion DFlash2 draft directory when `draft_dir` is empty.
+    /// Prefers checkpoints matching the model family, ranking `-DFlash2-MIVFP4` > `-DFlash2-Q8` > `-DFlash2`.
+    static func preferredDraftDirectory(forModelName modelName: String,
+                                        candidates: [(name: String, directory: String)]) -> String? {
+        guard !candidates.isEmpty else { return nil }
+        let baseLower = modelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let baseTokens = baseLower.split(separator: "-").prefix(2)
+
+        func rank(_ item: (name: String, directory: String)) -> (family: Int, format: Int) {
+            let nameLower = item.name.lowercased()
+            let dirLower = URL(fileURLWithPath: item.directory).lastPathComponent.lowercased()
+            let family: Int
+            if !baseLower.isEmpty && (nameLower.hasPrefix(baseLower) || dirLower.hasPrefix(baseLower)) {
+                family = 2
+            } else if !baseTokens.isEmpty && baseTokens.allSatisfy({ nameLower.contains($0) || dirLower.contains($0) }) {
+                family = 1
+            } else {
+                family = 0
+            }
+
+            func formatScore(_ text: String) -> Int {
+                guard let r = text.range(of: "dflash") else { return 0 }
+                let tail = String(text[r.upperBound...])
+                if tail.contains("mivfp4") { return 3 }
+                if tail.contains("q8") { return 2 }
+                return 1
+            }
+            let format = max(formatScore(nameLower), formatScore(dirLower))
+            return (family, format)
+        }
+
+        let ranked = candidates
+            .map { (item: $0, score: rank($0)) }
+            .filter { $0.score.format > 0 }
+            .sorted { lhs, rhs in
+                if lhs.score.family != rhs.score.family { return lhs.score.family > rhs.score.family }
+                if lhs.score.format != rhs.score.format { return lhs.score.format > rhs.score.format }
+                return lhs.item.name.localizedStandardCompare(rhs.item.name) == .orderedAscending
+            }
+        return ranked.first?.item.directory
+    }
+
+    func apply(to engine: inout [String: String],
+               inherited: [String: String] = [:],
+               preferredDraftDir: String? = nil) {
+        switch self {
+        case .fullSpeedDFlash2:
+            engine["max_context"] = "262144"
+            engine["kv_dtype"] = "affine4_g128"
+            engine[MIVKVAccelMode.key] = MIVKVAccelMode.off.rawValue
+            engine[MIVRopeScalingMode.key] = MIVRopeScalingMode.off.rawValue
+            engine["rope_yarn_factor"] = "0"
+            MIVPrefillQuickMode.fullSpeed.apply(to: &engine, inherited: inherited)
+            engine[MIVSpecBackend.key] = MIVSpecBackend.dflash2.rawValue
+            engine["draft_tokens"] = "7"
+            let hasDraftDir = !(engine["draft_dir"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                || !(inherited["draft_dir"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let hasDraftArtifact = !(engine["draft_artifact"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                || !(inherited["draft_artifact"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if !hasDraftDir && !hasDraftArtifact, let preferredDraftDir, !preferredDraftDir.isEmpty {
+                engine["draft_dir"] = preferredDraftDir
+            }
+        case .fullSpeedMTP:
+            engine["max_context"] = "262144"
+            engine["kv_dtype"] = "affine4_g128"
+            engine[MIVKVAccelMode.key] = MIVKVAccelMode.off.rawValue
+            engine[MIVRopeScalingMode.key] = MIVRopeScalingMode.off.rawValue
+            engine["rope_yarn_factor"] = "0"
+            MIVPrefillQuickMode.fullSpeed.apply(to: &engine, inherited: inherited)
+            engine[MIVSpecBackend.key] = MIVSpecBackend.mtp.rawValue
+            engine["draft_tokens"] = "4"
+        case .longContext512K:
+            MIVContextExtensionPreset.dynamic512K.apply(to: &engine)
+            engine["kv_dtype"] = "affine4_g128"
+            MIVPrefillPreset.routeA.apply(to: &engine)
+        case .extreme1MKvMem:
+            MIVContextExtensionPreset.dynamic1MKvMem.apply(to: &engine)
+            engine["kv_dtype"] = "affine4_g128"
+            MIVPrefillPreset.routeA.apply(to: &engine)
+        case .strictNativeLossless:
+            engine["kv_dtype"] = "bf16"
+            engine[MIVKVAccelMode.key] = MIVKVAccelMode.off.rawValue
+            engine[MIVRopeScalingMode.key] = MIVRopeScalingMode.off.rawValue
+            engine["rope_yarn_factor"] = "0"
+            MIVPrefillPreset.nativeOff.apply(to: &engine)
+        }
+    }
+
+    static func matchingHero(engine: [String: String], inherited: [String: String] = [:]) -> MIVModelPreset? {
+        func val(_ key: String) -> String? {
+            if let explicit = engine[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                return explicit
+            }
+            if let base = inherited[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty {
+                return base
+            }
+            return nil
+        }
+        guard val("max_context") == "262144",
+              val("kv_dtype") == "affine4_g128",
+              (val(MIVKVAccelMode.key) ?? MIVKVAccelMode.off.rawValue) == MIVKVAccelMode.off.rawValue,
+              (val(MIVRopeScalingMode.key) ?? MIVRopeScalingMode.off.rawValue) == MIVRopeScalingMode.off.rawValue,
+              MIVPrefillQuickMode.matching(engine: engine, inherited: inherited) == .fullSpeed else {
+            return nil
+        }
+        switch val(MIVSpecBackend.key) {
+        case MIVSpecBackend.dflash2.rawValue: return .fullSpeedDFlash2
+        case MIVSpecBackend.mtp.rawValue: return .fullSpeedMTP
+        default: return nil
+        }
+    }
+}
+
+struct MIVCustomConfigPreset: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var engine: [String: String]
+    var generation: [String: String]
+    var updatedAt: Date
+
+    init(id: String = UUID().uuidString,
+         name: String,
+         engine: [String: String],
+         generation: [String: String] = [:],
+         updatedAt: Date = Date()) {
+        self.id = id
+        self.name = name
+        self.engine = engine
+        self.generation = generation
+        self.updatedAt = updatedAt
+    }
+
+    func apply(to model: inout MIVLibraryModel) {
+        model.engine = engine
+        model.generation = generation
+    }
+}
+
+enum MIVModelPresetStore {
+    static let defaultsKey = "mivModelConfigPresets"
+
+    static func load(from defaults: UserDefaults) -> [MIVCustomConfigPreset] {
+        guard let data = defaults.data(forKey: defaultsKey),
+              let decoded = try? JSONDecoder().decode([MIVCustomConfigPreset].self, from: data) else {
+            return []
+        }
+        return decoded.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    @discardableResult
+    static func save(name: String,
+                     engine: [String: String],
+                     generation: [String: String] = [:],
+                     to defaults: UserDefaults) throws -> [MIVCustomConfigPreset] {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw CoreFailure(String(localized: "settings.miv.preset.error.empty_name",
+                                     defaultValue: "请输入配置预设名称。"))
+        }
+        var cleanedEngine = engine.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if cleanedEngine[MIVSpecBackend.key] == "auto" {
+            cleanedEngine.removeValue(forKey: MIVSpecBackend.key)
+        }
+        let cleanedGeneration = generation.filter { !$0.value.isEmpty }
+        _ = try ModelField.typed(cleanedEngine, fields: ModelField.engine)
+        _ = try ModelField.typed(cleanedGeneration, fields: ModelField.generation)
+        if let kvErr = MIVKVAccelValidation.warning(engine: cleanedEngine) {
+            throw CoreFailure(kvErr)
+        }
+
+        var existing = load(from: defaults)
+        if let idx = existing.firstIndex(where: { $0.name == trimmed }) {
+            existing[idx] = MIVCustomConfigPreset(id: existing[idx].id,
+                                                  name: trimmed,
+                                                  engine: cleanedEngine,
+                                                  generation: cleanedGeneration)
+        } else {
+            existing.append(MIVCustomConfigPreset(name: trimmed,
+                                                  engine: cleanedEngine,
+                                                  generation: cleanedGeneration))
+        }
+        existing.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        defaults.set(try JSONEncoder().encode(existing), forKey: defaultsKey)
+        return existing
+    }
+
+    @discardableResult
+    static func delete(id: String, from defaults: UserDefaults) -> [MIVCustomConfigPreset] {
+        let remaining = load(from: defaults).filter { $0.id != id }
+        if let data = try? JSONEncoder().encode(remaining) {
+            defaults.set(data, forKey: defaultsKey)
+        }
+        return remaining
+    }
+}
+
+enum MIVKVAdvancedSection: String, CaseIterable, Equatable {
+    case actkv
+    case kvmem
+    case rope
+    case prefill
+}
+
+struct MIVKVAccelValidationIssue: Equatable {
+    let message: String
+    let section: MIVKVAdvancedSection?
+}
+
+enum MIVKVAccelValidation {
+    static let defaultReserveTokens = 2048
+    static let defaultRopeBetaFast = 32.0
+    static let defaultRopeBetaSlow = 1.0
+
+    /// Validates KV acceleration, RoPE scaling, and Prefill settings in `engine`,
+    /// returning both the human-readable error message and which collapsed advanced
+    /// section owns the offending field (if any).
+    static func detailedWarning(engine: [String: String], inherited: [String: String] = [:]) -> MIVKVAccelValidationIssue? {
+        for (fields, section): ([ModelField], MIVKVAdvancedSection?) in [
+            (ModelField.kvPrimary, nil),
+            (ModelField.kvActKVAdvanced, .actkv),
+            (ModelField.kvMemAdvanced, .kvmem),
+            (ModelField.kvRope, .rope),
+            (ModelField.kvPrefillAdvanced, .prefill)
+        ] {
+            for field in fields {
+                do {
+                    _ = try ModelField.typed(engine, fields: [field])
+                } catch {
+                    return MIVKVAccelValidationIssue(message: error.localizedDescription, section: section)
+                }
+            }
+        }
+
+        func resolved(_ key: String) -> String? {
+            if let explicit = engine[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                return explicit
+            }
+            if let base = inherited[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty {
+                return base
+            }
+            return nil
+        }
+
+        let effectiveMode = resolved(MIVKVAccelMode.key) ?? MIVKVAccelMode.off.rawValue
+        if effectiveMode != MIVKVAccelMode.off.rawValue,
+           let budgetRaw = resolved("actkv_budget_tokens"),
+           let budget = Int(budgetRaw), budget > 0 {
+            let reserve = resolved("actkv_reserve_tokens").flatMap(Int.init) ?? defaultReserveTokens
+            if reserve >= budget {
+                return MIVKVAccelValidationIssue(
+                    message: String(localized: "settings.miv.kv_accel.error.reserve_ge_budget",
+                                    defaultValue: "启用 KV 加速且活跃预算 B > 0 时，近期保留尾窗 R 必须小于 B。"),
+                    section: .actkv
+                )
+            }
+        }
+
+        let betaFast = resolved("rope_yarn_beta_fast").flatMap(Double.init) ?? defaultRopeBetaFast
+        let betaSlow = resolved("rope_yarn_beta_slow").flatMap(Double.init) ?? defaultRopeBetaSlow
+        if betaFast <= betaSlow {
+            return MIVKVAccelValidationIssue(
+                message: String(localized: "settings.miv.kv_accel.error.beta_fast_le_slow",
+                                defaultValue: "YaRN beta_fast 必须严格大于 beta_slow（默认 32.0 > 1.0）。"),
+                section: .rope
+            )
+        }
+
+        let effectiveRopeMode = resolved(MIVRopeScalingMode.key) ?? MIVRopeScalingMode.off.rawValue
+        if effectiveRopeMode == MIVRopeScalingMode.staticYarn.rawValue,
+           let factor = resolved("rope_yarn_factor").flatMap(Double.init),
+           factor > 0, factor <= 1.0 {
+            return MIVKVAccelValidationIssue(
+                message: String(localized: "settings.miv.kv_accel.error.static_yarn_factor_le_one",
+                                defaultValue: "Static YaRN 显式倍率必须大于 1.0（填 0 表示自动计算）。"),
+                section: .rope
+            )
+        }
+
+        return nil
+    }
+
+    static func warning(engine: [String: String], inherited: [String: String] = [:]) -> String? {
+        detailedWarning(engine: engine, inherited: inherited)?.message
+    }
+}
+
 struct ModelField: Identifiable {
     enum Kind {
         case integer(ClosedRange<Int>), number, choice([(String, String)]), text, file, directory
@@ -43,8 +902,26 @@ struct ModelField: Identifiable {
         self.id = id; self.label = label; self.detail = detail; self.kind = kind
     }
     static let switchValues: Kind = .choice([("true","开启"), ("false","关闭")])
-    static let context = ModelField("max_context", "上下文窗口", "提示词和输出共享的最大 token 数。", .integer(1...Int(Int32.max)))
-    static let concurrency = ModelField("max_concurrency", "并发槽位", "此模型可同时运行的请求数。", .integer(1...8))
+    static let context = ModelField(
+        "max_context",
+        String(localized: "settings.miv.kv_accel.field.max_context.label", defaultValue: "上下文长度"),
+        String(localized: "settings.miv.kv_accel.field.max_context.detail", defaultValue: "提示词和输出共享的最大 token 数（如 262144 / 524288 / 1048576）。"),
+        .integer(1...Int(Int32.max))
+    )
+    static let concurrency = ModelField(
+        "max_concurrency",
+        String(localized: "settings.miv.field.max_concurrency.label", defaultValue: "并发数（槽位）"),
+        String(localized: "settings.miv.field.max_concurrency.detail", defaultValue: "此模型可同时运行的请求槽位数（1–8），直接影响并发吞吐与 KV 缓存显存占用。"),
+        .integer(1...8)
+    )
+    static let memoryBudget = ModelField(
+        "memory_budget_gb",
+        String(localized: "settings.miv.field.memory_budget_gb.label", defaultValue: "模型内存预算（GiB）"),
+        String(localized: "settings.miv.field.memory_budget_gb.detail", defaultValue: "限制加载该模型允许使用的统一内存；0 采用自动预算。"),
+        .number
+    )
+    static let overviewLoading = [concurrency, memoryBudget]
+
     static let generation = [
         ModelField("max_tokens","最大输出","客户端未指定上限时，本次最多生成多少个 token。",.integer(1...Int(Int32.max))),
         ModelField("temperature","温度","0 使用贪心解码，较高的值增加随机性。",.number),
@@ -61,36 +938,196 @@ struct ModelField: Identifiable {
         ModelField("reasoning_effort","推理强度","将该值提供给对话模板；可用档位取决于模型模板。",.text),
         ModelField("chat_template_kwargs","自定义模板参数","填入 JSON 对象。请求传入的同名模板参数优先。",.text)
     ]
+
+    static let specBackendField = ModelField(
+        MIVSpecBackend.key,
+        String(localized: "settings.miv.spec.field.backend.label", defaultValue: "推测解码模式"),
+        String(localized: "settings.miv.spec.field.backend.detail", defaultValue: "固定三选一：关闭、MTP 多 Token 预测或 DFlash2 草稿模型。"),
+        .choice(MIVSpecBackend.allCases.map { ($0.rawValue, $0.label) })
+    )
+    static let draftTokensField = ModelField(
+        "draft_tokens",
+        String(localized: "settings.miv.spec.field.draft_tokens.label", defaultValue: "每轮草稿 Token 数"),
+        String(localized: "settings.miv.spec.field.draft_tokens.detail", defaultValue: "0 由核心选择；MTP 最多 4，DFlash2 最多 7。"),
+        .integer(0...7)
+    )
+    static let draftDirField = ModelField(
+        "draft_dir",
+        String(localized: "settings.miv.spec.field.draft_dir.label", defaultValue: "DFlash2 草稿模型目录"),
+        String(localized: "settings.miv.spec.field.draft_dir.detail", defaultValue: "选择与主模型匹配的 DFlash2 草稿模型目录（支持 BF16 / Q8 / MIVFP4）。"),
+        .directory
+    )
+    static let draftArtifactField = ModelField(
+        "draft_artifact",
+        String(localized: "settings.miv.spec.field.draft_artifact.label", defaultValue: "DFlash2 权重文件（可选）"),
+        String(localized: "settings.miv.spec.field.draft_artifact.detail", defaultValue: "显式指定草稿 .miv 文件；留空自动使用草稿目录内 model.miv。"),
+        .file
+    )
+    static let mtpArtifactField = ModelField(
+        "mtp_artifact",
+        String(localized: "settings.miv.spec.field.mtp_artifact.label", defaultValue: "MTP 独立预测头（可选）"),
+        String(localized: "settings.miv.spec.field.mtp_artifact.detail", defaultValue: "留空使用主模型内置 MTP 权重；也可指定独立 .miv 预测头文件。"),
+        .file
+    )
     static let acceleration = [
-        ModelField("spec_backend","推测解码后端","自动模式优先发现 DFlash2 草稿，其次使用 MTP 头。",.choice([("auto","自动识别"),("none","关闭"),("mtp","MTP 多 token 预测"),("dflash2","DFlash2 草稿模型")])),
-        ModelField("draft_tokens","每轮草稿 token 数","0 由核心选择；MTP 最多 4，DFlash2 最多 7。",.integer(0...7)),
-        ModelField("draft_dir","DFlash2 草稿模型目录","选择与主模型匹配的草稿模型目录。",.directory),
-        ModelField("draft_artifact","DFlash2 权重文件","指定要加载的草稿 .miv 文件。",.file),
-        ModelField("mtp_artifact","MTP 预测头","指定独立的 MTP 预测头 .miv 文件。",.file)
+        specBackendField,
+        draftTokensField,
+        draftDirField,
+        draftArtifactField,
+        mtpArtifactField
     ]
-    static let memory = [
-        ModelField("kv_dtype","KV 缓存格式","BF16 保留原始精度；Affine 4 位压缩每组 128 个值。",.choice([("bf16","BF16"),("affine4_g128","Affine 4 位 · 128 个值一组")])),
-        ModelField("rolling_prefix_cache","滚动前缀缓存","保存已经处理过的前缀状态供后续请求复用。",switchValues),
-        ModelField("prefix_cache_gb","前缀缓存预算（GiB）","核心可用于可复用前缀的内存，范围 0 至 128。",.number),
-        ModelField("memory_budget_gb","模型内存预算（GiB）","限制加载该模型允许使用的统一内存；0 采用自动预算。",.number)
+
+    /// Returns ONLY the conditional parameter fields shown below the mode picker for `mode`.
+    static func accelerationFields(for mode: MIVSpecBackend) -> [ModelField] {
+        switch mode {
+        case .none:
+            []
+        case .mtp:
+            [
+                ModelField("draft_tokens",
+                           String(localized: "settings.miv.spec.field.mtp_draft_tokens.label", defaultValue: "MTP 每轮预测 Token 数"),
+                           String(localized: "settings.miv.spec.field.mtp_draft_tokens.detail", defaultValue: "0 由核心自动选择；MTP 最多 4。"),
+                           .integer(0...4)),
+                mtpArtifactField
+            ]
+        case .dflash2:
+            [
+                draftDirField,
+                draftArtifactField,
+                ModelField("draft_tokens",
+                           String(localized: "settings.miv.spec.field.dflash2_draft_tokens.label", defaultValue: "DFlash2 草稿块大小"),
+                           String(localized: "settings.miv.spec.field.dflash2_draft_tokens.detail", defaultValue: "0 由核心自动选择；DFlash2 每轮最多 7。"),
+                           .integer(0...7))
+            ]
+        }
+    }
+
+    // MARK: - KV & Prefill Acceleration Fields (Primary + 4 Collapsed Advanced Groups)
+
+    static let kvPrimary = [
+        context,
+        ModelField(MIVKVAccelMode.key,
+                   String(localized: "settings.miv.kv_accel.field.mode.label", defaultValue: "KV 加速模式"),
+                   String(localized: "settings.miv.kv_accel.field.mode.detail", defaultValue: "关闭 / ActKV-Lite / KVMem / KVMem + ActKV-Lite（两者相加）；重新加载模型后生效。"),
+                   .choice(MIVKVAccelMode.allCases.map { ($0.rawValue, $0.label) })),
+        ModelField("kv_dtype",
+                   String(localized: "settings.miv.kv_accel.field.kv_dtype.label", defaultValue: "KV 量化方式"),
+                   String(localized: "settings.miv.kv_accel.field.kv_dtype.detail", defaultValue: "BF16 保留原始精度；Affine4 (g128) 每 128 个值一组 4 位压缩。"),
+                   .choice([("bf16", "BF16"), ("affine4_g128", String(localized: "settings.miv.kv_accel.choice.affine4_g128", defaultValue: "Affine4 (g128)"))]))
     ]
+
+    static let kvActKVAdvanced = [
+        ModelField("actkv_budget_tokens",
+                   String(localized: "settings.miv.kv_accel.field.budget_tokens.label", defaultValue: "活跃 KV 预算 B（tokens）"),
+                   String(localized: "settings.miv.kv_accel.field.budget_tokens.detail", defaultValue: "0 表示按模型架构与内存自动计算；设为正数时须大于近期保留尾窗 R。"),
+                   .integer(0...Int(Int32.max))),
+        ModelField("actkv_reserve_tokens",
+                   String(localized: "settings.miv.kv_accel.field.reserve_tokens.label", defaultValue: "近期保留尾窗 R（tokens）"),
+                   String(localized: "settings.miv.kv_accel.field.reserve_tokens.detail", defaultValue: "始终免淘汰的最近上下文窗口，默认 2048；当 B > 0 时须小于 B。"),
+                   .integer(0...Int(Int32.max))),
+        ModelField("actkv_sink_pages",
+                   String(localized: "settings.miv.kv_accel.field.sink_pages.label", defaultValue: "Attention Sink 页数"),
+                   String(localized: "settings.miv.kv_accel.field.sink_pages.detail", defaultValue: "固定保护的前缀 Sink 页数（每页 64 tokens），默认 2，须 >= 0。"),
+                   .integer(0...Int(Int32.max))),
+        ModelField("actkv_adaptive_budget",
+                   String(localized: "settings.miv.kv_accel.field.adaptive_budget.label", defaultValue: "置信度自适应预算"),
+                   String(localized: "settings.miv.kv_accel.field.adaptive_budget.detail", defaultValue: "按解码置信度与熵动态缩放活跃 KV 预算，默认开启。"),
+                   switchValues),
+        ModelField("actkv_lrfu_decay",
+                   String(localized: "settings.miv.kv_accel.field.lrfu_decay.label", defaultValue: "LRFU 衰减系数 λ"),
+                   String(localized: "settings.miv.kv_accel.field.lrfu_decay.detail", defaultValue: "动作导向 LRFU 历史热度衰减系数，范围 (0, 1]，默认 0.95。"),
+                   .number)
+    ]
+
+    static let kvMemAdvanced = [
+        ModelField("kvmem_disk_path",
+                   String(localized: "settings.miv.kv_accel.field.disk_path.label", defaultValue: "NVMe 冷归档目录"),
+                   String(localized: "settings.miv.kv_accel.field.disk_path.detail", defaultValue: "冷 KV 页与整会话归档存放目录；留空使用核心默认缓存目录。"),
+                   .directory),
+        ModelField("kvmem_disk_gb",
+                   String(localized: "settings.miv.kv_accel.field.disk_gb.label", defaultValue: "NVMe 归档配额（GiB）"),
+                   String(localized: "settings.miv.kv_accel.field.disk_gb.detail", defaultValue: "本地 NVMe 冷归档空间上限，默认 32 GiB，须 >= 0。"),
+                   .number),
+        ModelField("kvmem_recall_top_pages",
+                   String(localized: "settings.miv.kv_accel.field.recall_top_pages.label", defaultValue: "单轮最大语义召回页数"),
+                   String(localized: "settings.miv.kv_accel.field.recall_top_pages.detail", defaultValue: "每轮从 NVMe 召回的高相关冷页上限，默认 16，须 >= 0。"),
+                   .integer(0...Int(Int32.max))),
+        ModelField("rolling_prefix_cache",
+                   String(localized: "settings.miv.kv_accel.field.rolling_prefix_cache.label", defaultValue: "滚动前缀缓存"),
+                   String(localized: "settings.miv.kv_accel.field.rolling_prefix_cache.detail", defaultValue: "保存已经处理过的前缀状态供后续请求复用。"),
+                   switchValues),
+        ModelField("prefix_cache_gb",
+                   String(localized: "settings.miv.kv_accel.field.prefix_cache_gb.label", defaultValue: "前缀缓存预算（GiB）"),
+                   String(localized: "settings.miv.kv_accel.field.prefix_cache_gb.detail", defaultValue: "核心可用于可复用前缀的内存，范围 0 至 128。"),
+                   .number)
+    ]
+
+    static let kvRope = [
+        ModelField(MIVRopeScalingMode.key,
+                   String(localized: "settings.miv.kv_accel.field.rope_scaling_mode.label", defaultValue: "RoPE 扩展模式"),
+                   String(localized: "settings.miv.kv_accel.field.rope_scaling_mode.detail", defaultValue: "Dynamic YaRN 在原生长度内自动保持 1.0x 无损，超长时按 2x / 4x 动态分档扩展；Static YaRN 固定使用指定倍率。"),
+                   .choice(MIVRopeScalingMode.allCases.map { ($0.rawValue, $0.label) })),
+        ModelField("rope_yarn_factor",
+                   String(localized: "settings.miv.kv_accel.field.rope_yarn_factor.label", defaultValue: "YaRN 扩展倍率"),
+                   String(localized: "settings.miv.kv_accel.field.rope_yarn_factor.detail", defaultValue: "0 表示自动分档/计算；Static YaRN 显式指定时须 > 1.0（如 2.0 或 4.0）。"),
+                   .number),
+        ModelField("rope_yarn_original_max_position_embeddings",
+                   String(localized: "settings.miv.kv_accel.field.rope_yarn_orig_max_pos.label", defaultValue: "原始最大位置长度"),
+                   String(localized: "settings.miv.kv_accel.field.rope_yarn_orig_max_pos.detail", defaultValue: "0 表示自动从模型 config.json 读取（如 262144）；须 >= 0。"),
+                   .integer(0...Int(Int32.max))),
+        ModelField("rope_yarn_beta_fast",
+                   String(localized: "settings.miv.kv_accel.field.rope_yarn_beta_fast.label", defaultValue: "YaRN 高频边界（beta_fast）"),
+                   String(localized: "settings.miv.kv_accel.field.rope_yarn_beta_fast.detail", defaultValue: "高频维度不插值阈值，默认 32.0，须 > 0 且严格大于 beta_slow。"),
+                   .number),
+        ModelField("rope_yarn_beta_slow",
+                   String(localized: "settings.miv.kv_accel.field.rope_yarn_beta_slow.label", defaultValue: "YaRN 低频边界（beta_slow）"),
+                   String(localized: "settings.miv.kv_accel.field.rope_yarn_beta_slow.detail", defaultValue: "低频维度完全插值阈值，默认 1.0，须 > 0 且小于 beta_fast。"),
+                   .number),
+        ModelField("rope_yarn_mscale",
+                   String(localized: "settings.miv.kv_accel.field.rope_yarn_mscale.label", defaultValue: "YaRN 注意力温度缩放（mscale）"),
+                   String(localized: "settings.miv.kv_accel.field.rope_yarn_mscale.detail", defaultValue: "0 表示自动按 0.1 * ln(factor) + 1.0 计算，须 >= 0。"),
+                   .number)
+    ]
+
+    static let kvPrefillAdvanced = [
+        ModelField("prefill_linear_mode",
+                   String(localized: "settings.miv.kv_accel.field.prefill_linear_mode.label", defaultValue: "预填充线性计算"),
+                   String(localized: "settings.miv.kv_accel.field.prefill_linear_mode.detail", defaultValue: "自动模式在 MIVFP4 上启用 W4A8 激活量化，解码保持精确 W4A16。"),
+                   .choice([("auto", "自动选择（MIVFP4 启用 W4A8）"), ("bf16", "BF16 精确计算"), ("w4a8", "W4A8 激活量化")])),
+        ModelField("prefill_attention_mode",
+                   String(localized: "settings.miv.kv_accel.field.prefill_attention_mode.label", defaultValue: "预填充注意力"),
+                   String(localized: "settings.miv.kv_accel.field.prefill_attention_mode.detail", defaultValue: "精确 NAX 使用原计算；Sage2 使用低位宽 QK 和 FP16 PV。"),
+                   .choice([("exact_nax", "精确 NAX"), ("sage2", "Sage2 低位注意力")])),
+        ModelField("prefill_sparse_minference",
+                   String(localized: "settings.miv.kv_accel.field.prefill_sparse_minference.label", defaultValue: "MInference 稀疏注意力"),
+                   String(localized: "settings.miv.kv_accel.field.prefill_sparse_minference.detail", defaultValue: "配合 Sage2 跳过低权重的 KV 块，可改变输出。"),
+                   switchValues),
+        ModelField(MIVANEMode.key,
+                   String(localized: "settings.miv.kv_accel.field.prefill_ane_mode.label", defaultValue: "ANE 协同模式"),
+                   String(localized: "settings.miv.kv_accel.field.prefill_ane_mode.detail", defaultValue: "自动模式按硬件在稠密模型（80 核波次对齐 + gdn_z 异步隐藏）与 MoE（共享专家双核卸载）上协同加速；重新加载模型后生效。"),
+                   .choice(MIVANEMode.allCases.map { ($0.rawValue, $0.label) })),
+        ModelField("prefill_cache_blend",
+                   String(localized: "settings.miv.kv_accel.field.prefill_cache_blend.label", defaultValue: "CacheBlend 分段复用"),
+                   String(localized: "settings.miv.kv_accel.field.prefill_cache_blend.detail", defaultValue: "尝试复用提示中分散匹配的 KV 和 GDN 状态。"),
+                   switchValues)
+    ]
+
+    static let kvAccel = kvPrimary + kvActKVAdvanced + kvMemAdvanced + kvRope + kvPrefillAdvanced
+
     static let advanced = [
         ModelField("lora_adapter","LoRA 适配器目录","加载 Hugging Face PEFT 或 mlx-lm 的本地适配器。",.directory),
         ModelField("lora_mode","LoRA 执行方式","合并在加载时融合权重；旁路在运行时计算低秩残差。",.choice([("merge","加载时合并"),("bypass","运行时旁路")])),
         ModelField("chat_template","对话模板","为此模型指定 Jinja 对话模板文件。",.file)
     ]
+
     static let miv = [
         ModelField("artifact","主模型权重文件","覆盖自动发现的 model.miv 或 model.omlxm5。",.file),
         ModelField("metallib_dir","Metal 着色器目录","选择此模型加载的预编译 Metal 内核目录。",.directory),
-        ModelField("prefill_linear_mode","预填充线性计算","自动模式在 MIVFP4 上启用 W4A8 激活量化，解码保持精确 W4A16。",.choice([("auto","自动选择（MIVFP4 启用 W4A8）"),("bf16","BF16 精确计算"),("w4a8","W4A8 激活量化")])),
-        ModelField("prefill_attention_mode","预填充注意力","精确 NAX 使用原计算；Sage2 使用低位宽 QK 和 FP16 PV。",.choice([("exact_nax","精确 NAX"),("sage2","Sage2 低位注意力")])),
-        ModelField("prefill_sparse_minference","MInference 稀疏注意力","配合 Sage2 跳过低权重的 KV 块，可改变输出。",switchValues),
-        ModelField("prefill_cache_blend","CacheBlend 分段复用","尝试复用提示中分散匹配的 KV 和 GDN 状态。",switchValues),
-        ModelField(MIVANEMode.key, "ANE 协同模式", "自动模式按硬件在稠密模型（80 核波次对齐 + gdn_z 异步隐藏）与 MoE（共享专家双核卸载）上协同加速；重新加载模型后生效。", .choice(MIVANEMode.allCases.map { ($0.rawValue, $0.label) })),
         ModelField("batch_mode","批处理","允许核心将兼容的并发请求组合到同一批次。",.choice([("on","开启"),("off","关闭")])),
         ModelField("sampling_contract","推测采样契约","位置耦合在 GPU 上校验；旧版拒绝采样用于对照调试。",.choice([("position_coupled_v1","位置耦合 v1"),("legacy_rejection_v1","旧版拒绝采样 v1")]))
     ]
-    static let engine = [context, concurrency] + acceleration + memory + advanced + miv
+
+    static let engine = overviewLoading + acceleration + kvAccel + advanced + miv
 
     static func typed(_ input: [String: String], fields: [ModelField]) throws -> [String: Any] {
         var result: [String: Any] = [:]
@@ -105,10 +1142,12 @@ struct ModelField: Identifiable {
             case .number:
                 guard let n = Double(text), n.isFinite, abs(n) <= Double(Float.greatestFiniteMagnitude) else { throw invalid }
                 switch field.id {
-                case "temperature", "memory_budget_gb": guard n >= 0 else { throw invalid }
-                case "top_p": guard n > 0, n <= 1 else { throw invalid }
+                case "temperature", "memory_budget_gb", "kvmem_disk_gb", "rope_yarn_factor", "rope_yarn_mscale":
+                    guard n >= 0 else { throw invalid }
+                case "top_p", "actkv_lrfu_decay": guard n > 0, n <= 1 else { throw invalid }
                 case "prefix_cache_gb": guard (0...128).contains(n) else { throw invalid }
-                case "repetition_penalty": guard n > 0 else { throw invalid }
+                case "repetition_penalty", "rope_yarn_beta_fast", "rope_yarn_beta_slow":
+                    guard n > 0 else { throw invalid }
                 default: break
                 }
                 result[field.id] = n
@@ -116,7 +1155,9 @@ struct ModelField: Identifiable {
                 guard options.contains(where: { $0.0 == text }) else { throw invalid }
                 if let boolean = Bool(text) { result[field.id] = boolean }
                 else { result[field.id] = text }
-            case .file, .directory: result[field.id] = (text as NSString).expandingTildeInPath
+            case .file, .directory:
+                guard !text.isEmpty else { continue }
+                result[field.id] = (text as NSString).expandingTildeInPath
             case .text:
                 if field.id == "chat_template_kwargs" {
                     guard let object = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String:Any] else { throw invalid }
@@ -130,6 +1171,24 @@ struct ModelField: Identifiable {
         }
         if result["spec_backend"] as? String == "mtp", let depth = result["draft_tokens"] as? Int, depth > 4 {
             throw CoreFailure("MTP 每轮最多 4 个草稿 token。")
+        }
+        if (result[MIVKVAccelMode.key] as? String) != MIVKVAccelMode.off.rawValue,
+           let budget = result["actkv_budget_tokens"] as? Int, budget > 0,
+           let reserve = result["actkv_reserve_tokens"] as? Int, reserve >= budget {
+            throw CoreFailure(String(localized: "settings.miv.kv_accel.error.reserve_ge_budget",
+                                     defaultValue: "启用 KV 加速且活跃预算 B > 0 时，近期保留尾窗 R 必须小于 B。"))
+        }
+        if let betaFast = result["rope_yarn_beta_fast"] as? Double,
+           let betaSlow = result["rope_yarn_beta_slow"] as? Double,
+           betaFast <= betaSlow {
+            throw CoreFailure(String(localized: "settings.miv.kv_accel.error.beta_fast_le_slow",
+                                     defaultValue: "YaRN beta_fast 必须严格大于 beta_slow（默认 32.0 > 1.0）。"))
+        }
+        if result[MIVRopeScalingMode.key] as? String == MIVRopeScalingMode.staticYarn.rawValue,
+           let factor = result["rope_yarn_factor"] as? Double,
+           factor > 0, factor <= 1.0 {
+            throw CoreFailure(String(localized: "settings.miv.kv_accel.error.static_yarn_factor_le_one",
+                                     defaultValue: "Static YaRN 显式倍率必须大于 1.0（填 0 表示自动计算）。"))
         }
         return result
     }

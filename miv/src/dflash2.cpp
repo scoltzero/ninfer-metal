@@ -615,8 +615,6 @@ public:
     if (selected_prompt.size() < 2 || !target.autoregressive_installed() ||
         target.build_plan().vocabulary_size != draft.config().vocabulary_size ||
         target.build_plan().hidden_size != draft.config().hidden_size ||
-        target.build_plan().max_context >
-            draft.config().max_position_embeddings ||
         options.draft_tokens + 1 > draft.config().block_size) {
       throw std::invalid_argument("DFlash Program initialization is invalid");
     }

@@ -7,14 +7,17 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <map>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "nvme_kv_tier.h"
 #include "omlx_m5/execution_contract.h"
 #include "omlx_m5/kv_page_pool.h"
 #include "omlx_m5/mtp_forward.h"
@@ -83,6 +86,8 @@ public:
     std::uint64_t frequency = 1;
     std::uint64_t last_access_tick = 0;
     double recovery_cost = 0.0;
+    RopeScalingMode rope_scaling_mode = RopeScalingMode::off;
+    double rope_yarn_factor = 1.0;
   };
 
   struct MatchResult {
@@ -93,13 +98,76 @@ public:
     bool cross_slot_shared = false;
   };
 
+  struct ColdSessionEntry {
+    std::uint64_t session_key = 0;
+    std::string identity;
+    std::vector<std::uint32_t> tokens;
+    std::vector<std::uint64_t> page_hashes;
+    std::uint64_t prompt_hash = 0;
+    SamplingKeyType sampled_key{};
+    std::uint32_t sampled_token = 0;
+    bool has_anchor_logits = false;
+    bool has_mtp = false;
+    std::uint64_t last_access_tick = 0;
+    RopeScalingMode rope_scaling_mode = RopeScalingMode::off;
+    double rope_yarn_factor = 1.0;
+  };
+
+  struct ColdMatchResult {
+    std::uint64_t session_key = 0;
+    std::size_t matched_tokens = 0;
+    bool exact_prompt = false;
+  };
+
+  struct ColdRestoreResult {
+    bool restored = false;
+    std::vector<std::uint32_t> tokens;
+    std::vector<std::byte> last_logits;
+    SamplingKeyType sampled_key{};
+    std::uint32_t sampled_token = 0;
+    bool has_anchor_logits = false;
+    bool has_mtp = false;
+    std::uint32_t mtp_tokens = 0;
+    std::vector<std::byte> mtp_serialized;
+  };
+
+  using SerializeMtpFn =
+      std::function<std::vector<std::byte>(const MtpPrefixCheckpoint &)>;
+
   explicit SharedPrefixCache(std::uint64_t budget_bytes = 0)
       : budget_bytes_(budget_bytes) {}
 
-  [[nodiscard]] bool enabled() const noexcept { return budget_bytes_ > 0; }
+  void attach_nvme_tier(NvmeKvTier *tier,
+                        SerializeMtpFn serialize_mtp = {}) noexcept {
+    nvme_tier_ = tier;
+    serialize_mtp_fn_ = std::move(serialize_mtp);
+  }
+
+  void detach_nvme_tier() noexcept {
+    flush_cold_writes();
+    nvme_tier_ = nullptr;
+    serialize_mtp_fn_ = {};
+    cold_sessions_.clear();
+  }
+
+  [[nodiscard]] bool nvme_tier_active() const noexcept {
+    return nvme_tier_ != nullptr && nvme_tier_->ready();
+  }
+
+  [[nodiscard]] bool enabled() const noexcept {
+    return budget_bytes_ > 0 || nvme_tier_active();
+  }
   [[nodiscard]] std::uint64_t budget_bytes() const noexcept { return budget_bytes_; }
   [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
-  [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+  [[nodiscard]] std::size_t cold_size() const noexcept {
+    return cold_sessions_.size();
+  }
+  [[nodiscard]] std::uint64_t cold_session_restores_total() const noexcept {
+    return cold_session_restores_total_;
+  }
+  [[nodiscard]] bool empty() const noexcept {
+    return entries_.empty() && cold_sessions_.empty();
+  }
 
   [[nodiscard]] std::uint64_t cached_bytes() const noexcept {
     return total_non_kv_bytes_ + total_unique_kv_bytes_;
@@ -243,6 +311,186 @@ public:
     };
   }
 
+  void flush_cold_writes() noexcept {
+    for (auto &[key, fut] : pending_cold_writes_) {
+      (void)key;
+      if (fut.valid()) {
+        try {
+          (void)fut.get();
+        } catch (...) {
+        }
+      }
+    }
+    pending_cold_writes_.clear();
+  }
+
+  [[nodiscard]] std::optional<ColdMatchResult>
+  find_best_cold(std::string_view execution_identity,
+                 std::span<const std::uint32_t> prompt,
+                 SamplingContract contract, bool prefer_mtp = false) {
+    if (!nvme_tier_active() || cold_sessions_.empty() || prompt.empty()) {
+      return std::nullopt;
+    }
+    const auto prompt_page_hashes = prefix_detail::compute_page_hashes(prompt);
+    std::size_t best_any_idx = cold_sessions_.size();
+    std::size_t best_any_len = 0;
+    std::size_t best_mtp_idx = cold_sessions_.size();
+    std::size_t best_mtp_len = 0;
+
+    for (std::size_t i = 0; i < cold_sessions_.size(); ++i) {
+      const auto &c = cold_sessions_[i];
+      const std::size_t len = c.tokens.size();
+      if (len > prompt.size() || c.identity != execution_identity) {
+        continue;
+      }
+      if (len == prompt.size() && !c.has_anchor_logits) {
+        continue;
+      }
+      if (!prefill_checkpoint_compatible(len, prompt.size(), contract)) {
+        continue;
+      }
+      if (!pending_cold_writes_.contains(c.session_key) &&
+          !nvme_tier_->has_session(c.session_key, c.rope_scaling_mode,
+                                   c.rope_yarn_factor)) {
+        continue;
+      }
+      if (prefer_mtp && !c.has_mtp && best_mtp_idx != cold_sessions_.size()) {
+        continue;
+      }
+      const std::size_t cur_best_idx =
+          (prefer_mtp && c.has_mtp) ? best_mtp_idx : best_any_idx;
+      const std::size_t cur_best_len =
+          (prefer_mtp && c.has_mtp) ? best_mtp_len : best_any_len;
+      if (cur_best_idx != cold_sessions_.size() && len < cur_best_len) {
+        continue;
+      }
+      const std::size_t pages = c.page_hashes.size();
+      if (pages <= prompt_page_hashes.size() && pages > 0 &&
+          c.page_hashes[pages - 1] != prompt_page_hashes[pages - 1]) {
+        continue;
+      }
+      if (!std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin())) {
+        continue;
+      }
+      if (best_any_idx == cold_sessions_.size() || len > best_any_len ||
+          (len == best_any_len &&
+           c.last_access_tick >= cold_sessions_[best_any_idx].last_access_tick)) {
+        best_any_idx = i;
+        best_any_len = len;
+      }
+      if (c.has_mtp &&
+          (best_mtp_idx == cold_sessions_.size() || len > best_mtp_len ||
+           (len == best_mtp_len &&
+            c.last_access_tick >=
+                cold_sessions_[best_mtp_idx].last_access_tick))) {
+        best_mtp_idx = i;
+        best_mtp_len = len;
+      }
+    }
+    const std::size_t chosen_idx =
+        (prefer_mtp && best_mtp_idx != cold_sessions_.size()) ? best_mtp_idx
+                                                              : best_any_idx;
+    if (chosen_idx == cold_sessions_.size()) {
+      return std::nullopt;
+    }
+    const std::size_t chosen_len =
+        (prefer_mtp && best_mtp_idx != cold_sessions_.size()) ? best_mtp_len
+                                                              : best_any_len;
+    return ColdMatchResult{
+        .session_key = cold_sessions_[chosen_idx].session_key,
+        .matched_tokens = chosen_len,
+        .exact_prompt = (chosen_len == prompt.size()),
+    };
+  }
+
+  template <class SlotProgramFn>
+  ColdRestoreResult restore_cold_into_slot(std::uint64_t session_key,
+                                           std::size_t dst_slot,
+                                           SlotProgramFn &&program_at) {
+    ColdRestoreResult out{};
+    if (!nvme_tier_active()) {
+      return out;
+    }
+    auto it = std::find_if(cold_sessions_.begin(), cold_sessions_.end(),
+                           [&](const ColdSessionEntry &e) {
+                             return e.session_key == session_key;
+                           });
+    if (it == cold_sessions_.end()) {
+      return out;
+    }
+    if (auto pit = pending_cold_writes_.find(session_key);
+        pit != pending_cold_writes_.end()) {
+      bool write_ok = false;
+      if (pit->second.valid()) {
+        try {
+          write_ok = pit->second.get();
+        } catch (...) {
+          write_ok = false;
+        }
+      }
+      pending_cold_writes_.erase(pit);
+      if (!write_ok) {
+        cold_sessions_.erase(it);
+        return out;
+      }
+    }
+
+    auto data_opt = nvme_tier_->read_session(session_key, it->rope_scaling_mode,
+                                             it->rope_yarn_factor);
+    if (!data_opt.has_value()) {
+      // Safe graceful degradation on CRC mismatch, eviction, or I/O error.
+      cold_sessions_.erase(it);
+      return out;
+    }
+    auto &data = *data_opt;
+    if (data.execution_identity != it->identity ||
+        data.prompt_tokens != it->tokens ||
+        data.rope_scaling_mode != it->rope_scaling_mode ||
+        std::abs(data.rope_yarn_factor - it->rope_yarn_factor) > 1e-6) {
+      cold_sessions_.erase(it);
+      return out;
+    }
+
+    QwenForward &dst_prog = program_at(dst_slot);
+    const auto &dst_rope = dst_prog.effective_rope_scaling();
+    if (dst_rope.mode != it->rope_scaling_mode ||
+        std::abs(dst_rope.effective_factor - it->rope_yarn_factor) > 1e-6) {
+      return out;
+    }
+    if (auto *pool = dst_prog.kv_page_pool(); pool != nullptr) {
+      while (pool->free_pages() < data.kv_page_count) {
+        if (!evict_for_page_pressure(dst_slot, program_at)) {
+          break;
+        }
+      }
+    }
+
+    try {
+      const std::uint32_t logical_pos =
+          data.logical_rope_tokens ? data.logical_rope_tokens : data.position;
+      const std::uint32_t active_tok =
+          data.active_kv_tokens ? data.active_kv_tokens : logical_pos;
+      dst_prog.restore_from_cold_session_blobs(
+          logical_pos, active_tok, data.kv_page_count, data.kv_page_bytes,
+          data.kv_pages_blob, data.gdn_uma_slab_blob);
+    } catch (...) {
+      return out;
+    }
+
+    it->last_access_tick = ++clock_tick_;
+    ++cold_session_restores_total_;
+    out.restored = true;
+    out.tokens = it->tokens;
+    out.last_logits = std::move(data.anchor_logits);
+    out.sampled_key = it->sampled_key;
+    out.sampled_token = data.sampled_token;
+    out.has_anchor_logits = data.has_anchor_logits && it->has_anchor_logits;
+    out.has_mtp = it->has_mtp && !data.mtp_kv_blob.empty();
+    out.mtp_tokens = data.mtp_tokens;
+    out.mtp_serialized = std::move(data.mtp_kv_blob);
+    return out;
+  }
+
   void record_miss(std::span<const std::uint32_t> prompt) {
     if (budget_bytes_ == 0 || prompt.empty())
       return;
@@ -304,7 +552,7 @@ public:
     last_inserted_id_ = 0;
     if (out_inserted)
       *out_inserted = false;
-    if (budget_bytes_ == 0 || tokens.empty())
+    if ((!budget_bytes_ && !nvme_tier_active()) || tokens.empty())
       return 0;
     if (mtp && (std::size_t(mtp->tokens) + 1U != tokens.size() ||
                 mtp->kv_allocator_id() == nullptr)) {
@@ -330,8 +578,38 @@ public:
     const std::uint64_t full_entry_bytes =
         non_kv_req + std::uint64_t(current_slots.size()) * kv_page_bytes_all +
         mtp_kv_bytes;
-    if (full_entry_bytes > budget_bytes_)
+    if (budget_bytes_ == 0 || full_entry_bytes > budget_bytes_) {
+      if (nvme_tier_active()) {
+        Entry direct_cold;
+        direct_cold.id = ++next_id_;
+        direct_cold.identity = std::string(execution_identity);
+        direct_cold.tokens.assign(tokens.begin(), tokens.end());
+        direct_cold.page_hashes = prefix_detail::compute_page_hashes(tokens);
+        direct_cold.prompt_hash = prefix_detail::fnv1a_tokens(tokens);
+        direct_cold.source_slot = source_slot;
+        direct_cold.continuation = prog.checkpoint_uma();
+        direct_cold.mtp = std::move(mtp);
+        if (include_anchor_logits) {
+          direct_cold.last_logits = prog.read_last_logits_bf16();
+          direct_cold.sampled_key = skey;
+          direct_cold.sampled_token = sampled_token;
+          direct_cold.has_anchor_logits = true;
+        } else {
+          direct_cold.has_anchor_logits = false;
+        }
+        direct_cold.kv_page_bytes_all_layers = kv_page_bytes_all;
+        direct_cold.last_access_tick = ++clock_tick_;
+        direct_cold.rope_scaling_mode = prog.effective_rope_scaling().mode;
+        direct_cold.rope_yarn_factor =
+            prog.effective_rope_scaling().effective_factor;
+        archive_entry_to_nvme(direct_cold, prog);
+        prog.release_uma(direct_cold.continuation);
+        if (out_inserted) {
+          *out_inserted = true;
+        }
+      }
       return 0;
+    }
 
     const std::uint64_t ph = prefix_detail::fnv1a_tokens(tokens);
     // Replace existing identical checkpoint without counting as budget eviction.
@@ -463,6 +741,8 @@ public:
     entry.frequency = 1;
     entry.last_access_tick = ++clock_tick_;
     entry.recovery_cost = compute_recovery_cost(tokens.size());
+    entry.rope_scaling_mode = prog.effective_rope_scaling().mode;
+    entry.rope_yarn_factor = prog.effective_rope_scaling().effective_factor;
 
     total_non_kv_bytes_ += entry.non_kv_bytes;
     retain_page_accounting(entry.kv_allocator_id, entry.continuation.kv_pages,
@@ -512,7 +792,7 @@ public:
       const auto idx = select_victim_index(false, prefer_slot);
       if (idx < entries_.size()) {
         record_wakman_eviction(idx);
-        release_entry(idx, program_at, true);
+        release_entry(idx, program_at, true, true);
         return true;
       }
     }
@@ -532,7 +812,7 @@ public:
     if (index == entries_.size())
       return false;
     record_wakman_eviction(index);
-    release_entry(index, program_at, true);
+    release_entry(index, program_at, true, true);
     return true;
   }
 
@@ -573,11 +853,22 @@ public:
     const std::uint64_t count = entries_.size();
     while (!entries_.empty()) {
       try {
-        release_entry(entries_.size() - 1, program_at, false);
+        release_entry(entries_.size() - 1, program_at, false, false);
       } catch (...) {
         entries_.pop_back();
       }
     }
+    flush_cold_writes();
+    if (nvme_tier_ != nullptr) {
+      for (const auto &c : cold_sessions_) {
+        try {
+          (void)nvme_tier_->remove_session(c.session_key, c.rope_scaling_mode,
+                                           c.rope_yarn_factor);
+        } catch (...) {
+        }
+      }
+    }
+    cold_sessions_.clear();
     retained_kv_pages_.clear();
     total_non_kv_bytes_ = 0;
     total_unique_kv_bytes_ = 0;
@@ -797,11 +1088,98 @@ private:
     }
   }
 
+  void archive_entry_to_nvme(const Entry &entry, const QwenForward &src_prog) {
+    if (!nvme_tier_active() || entry.tokens.empty() ||
+        entry.continuation.position == 0U) {
+      return;
+    }
+    try {
+      NvmeSessionCheckpointData data;
+      data.execution_identity = entry.identity;
+      data.prompt_hash = entry.prompt_hash;
+      data.position = entry.continuation.position;
+      data.logical_rope_tokens = entry.continuation.position;
+      data.active_kv_tokens = entry.continuation.active_kv_tokens
+                                  ? entry.continuation.active_kv_tokens
+                                  : entry.continuation.position;
+      data.kv_page_count =
+          static_cast<std::uint32_t>(entry.continuation.kv_pages.size());
+      data.kv_page_bytes = entry.kv_page_bytes_all_layers;
+      data.sampled_token = entry.sampled_token;
+      data.has_anchor_logits = entry.has_anchor_logits;
+      data.rope_scaling_mode = entry.rope_scaling_mode;
+      data.rope_yarn_factor = entry.rope_yarn_factor;
+      data.prompt_tokens = entry.tokens;
+      data.kv_pages_blob =
+          src_prog.read_kv_pages_blob(entry.continuation.kv_pages);
+      data.gdn_uma_slab_blob = src_prog.read_uma_slab_blob(entry.continuation);
+      data.anchor_logits = entry.last_logits;
+      if (entry.mtp && serialize_mtp_fn_) {
+        data.mtp_tokens = entry.mtp->tokens;
+        data.mtp_kv_page_count =
+            static_cast<std::uint32_t>(entry.mtp->kv_pages.size());
+        data.mtp_kv_page_bytes = entry.mtp->kv_page_bytes;
+        data.mtp_kv_blob = serialize_mtp_fn_(*entry.mtp);
+      }
+
+      // Deduplicate any older cold archive for the exact same (identity, tokens).
+      for (std::size_t i = cold_sessions_.size(); i-- > 0;) {
+        if (cold_sessions_[i].prompt_hash == entry.prompt_hash &&
+            cold_sessions_[i].tokens.size() == entry.tokens.size() &&
+            cold_sessions_[i].identity == entry.identity &&
+            std::equal(cold_sessions_[i].tokens.begin(),
+                       cold_sessions_[i].tokens.end(), entry.tokens.begin())) {
+          const std::uint64_t old_key = cold_sessions_[i].session_key;
+          if (auto pit = pending_cold_writes_.find(old_key);
+              pit != pending_cold_writes_.end()) {
+            if (pit->second.valid()) {
+              try {
+                (void)pit->second.get();
+              } catch (...) {
+              }
+            }
+            pending_cold_writes_.erase(pit);
+          }
+          (void)nvme_tier_->remove_session(old_key,
+                                           cold_sessions_[i].rope_scaling_mode,
+                                           cold_sessions_[i].rope_yarn_factor);
+          cold_sessions_.erase(cold_sessions_.begin() + std::ptrdiff_t(i));
+        }
+      }
+
+      const std::uint64_t session_key = ++next_cold_session_key_;
+      ColdSessionEntry meta;
+      meta.session_key = session_key;
+      meta.identity = entry.identity;
+      meta.tokens = entry.tokens;
+      meta.page_hashes = entry.page_hashes;
+      meta.prompt_hash = entry.prompt_hash;
+      meta.sampled_key = entry.sampled_key;
+      meta.sampled_token = entry.sampled_token;
+      meta.has_anchor_logits = entry.has_anchor_logits;
+      meta.has_mtp = !data.mtp_kv_blob.empty();
+      meta.last_access_tick = ++clock_tick_;
+      meta.rope_scaling_mode = entry.rope_scaling_mode;
+      meta.rope_yarn_factor = entry.rope_yarn_factor;
+
+      pending_cold_writes_[session_key] =
+          nvme_tier_->write_session_async(session_key, std::move(data));
+      cold_sessions_.push_back(std::move(meta));
+    } catch (...) {
+      // Cold archival is best-effort and must never abort hot inference.
+    }
+  }
+
   template <class SlotProgramFn>
-  void release_entry(std::size_t index, SlotProgramFn &&program_at, bool update_aging) {
+  void release_entry(std::size_t index, SlotProgramFn &&program_at,
+                     bool update_aging, bool allow_nvme_archive = false) {
     auto &entry = entries_.at(index);
     if (update_aging) {
       clock_aging_ = std::max(clock_aging_, raw_gdsf_priority(entry));
+    }
+    QwenForward &src_prog = program_at(entry.source_slot);
+    if (allow_nvme_archive && nvme_tier_active()) {
+      archive_entry_to_nvme(entry, src_prog);
     }
     if (total_non_kv_bytes_ >= entry.non_kv_bytes)
       total_non_kv_bytes_ -= entry.non_kv_bytes;
@@ -813,7 +1191,6 @@ private:
       release_page_accounting(entry.mtp->kv_allocator_id(),
                               entry.mtp->kv_pages, entry.mtp->kv_page_bytes);
     }
-    QwenForward &src_prog = program_at(entry.source_slot);
     src_prog.release_uma(entry.continuation);
     entries_.erase(entries_.begin() + std::ptrdiff_t(index));
   }
@@ -824,7 +1201,7 @@ private:
     if (idx >= entries_.size())
       return false;
     record_wakman_eviction(idx);
-    release_entry(idx, program_at, true);
+    release_entry(idx, program_at, true, true);
     return true;
   }
 
@@ -846,6 +1223,12 @@ private:
   std::array<std::uint64_t, 4> mrc_hist_{};
   std::uint64_t mrc_total_lookups_ = 0;
   std::vector<Entry> entries_;
+  NvmeKvTier *nvme_tier_ = nullptr;
+  SerializeMtpFn serialize_mtp_fn_{};
+  std::uint64_t next_cold_session_key_ = 0;
+  std::uint64_t cold_session_restores_total_ = 0;
+  std::vector<ColdSessionEntry> cold_sessions_;
+  std::unordered_map<std::uint64_t, std::future<bool>> pending_cold_writes_;
 };
 
 } // namespace omlx::m5::detail

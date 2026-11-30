@@ -232,6 +232,7 @@ Json stats_json(const StatsReport &s) {
           {"spec_replay_calls", s.spec_replay_calls},
           {"spec_proposal_tokens", s.spec_proposal_tokens},
           {"spec_accepted_tokens", s.spec_accepted_tokens},
+          {"spec_accept_hist", s.spec_accept_hist},
           {"spec_host_read_bytes", s.spec_host_read_bytes},
           {"spec_context_rows_projected", s.spec_context_rows_projected},
           {"spec_context_rows_reused", s.spec_context_rows_reused},

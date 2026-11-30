@@ -151,12 +151,50 @@ PROVIDER_ARTIFACT_EXTENSIONS = [".miv", ".omlxm5"]
 
 PROVIDER_CONVERTER = {
     "entrypoint": "tools/m5_artifact.py",
+    "encoder_entrypoint": "tools/m5_mivfp4_quantize.py",
     "subcommand": "convert",
+    "transcode_subcommand": "transcode-mivfp4",
     "output_filename": "model.miv",
     "artifact_extension": ".miv",
     "default_args": ["--nax-pretile"],
-    "supported_quant_modes": ["affine", "mxfp4", "mxfp4-pack-quantized"],
+    "supported_quant_modes": [
+        "affine",
+        "mxfp4",
+        "mxfp4-pack-quantized",
+        "mivfp4",
+        "mivfp4e",
+        "transcode-mivfp4",
+    ],
+    "supported_dflash2_quant_modes": ["q8", "mivfp4", "bf16"],
+    "default_dflash2_quant": "q8",
 }
+
+_CANONICAL_TOOL_MARKERS = {
+    "m5_artifact.py": "def write_dflash2_artifact(",
+    "m5_mivfp4_quantize.py": "def rotate_companion_dflash2_checkpoint(",
+}
+
+
+def resolve_shipped_tool_source(name: str, repo_root: Path | None = None) -> Path:
+    """Resolve a shipped tool preferring canonical packer/ & encoder/ over shims."""
+    root = repo_root or ROOT
+    candidates = (
+        root / "packer" / name,
+        root / "encoder" / name,
+        _TOOLS_DIR / name,
+        root / "tools" / name,
+    )
+    src = next((p for p in candidates if p.is_file()), None)
+    if src is None:
+        raise SystemExit(f"Missing shipped tool: {name}")
+    marker = _CANONICAL_TOOL_MARKERS.get(name)
+    if marker is not None:
+        body = src.read_text(encoding="utf-8", errors="ignore")
+        if marker not in body:
+            raise SystemExit(
+                f"Refusing to bundle compatibility shim or stale copy for {name}: {src}"
+            )
+    return src
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -474,18 +512,10 @@ def main() -> int:
                     f"Missing required NAX metallib in {metallib_src}: {req_nax}"
                 )
 
-    # 4) Copy helper tools (prefer canonical packer/ & encoder/, then miv/tools/, then root tools/)
+    # 4) Copy helper tools (prefer canonical packer/ & encoder/, verify non-shim)
     tool_records: list[dict[str, Any]] = []
     for name in SHIPPED_TOOLS:
-        candidates = (
-            ROOT / "packer" / name,
-            ROOT / "encoder" / name,
-            _TOOLS_DIR / name,
-            ROOT / "tools" / name,
-        )
-        src = next((p for p in candidates if p.is_file()), None)
-        if src is None:
-            raise SystemExit(f"Missing shipped tool: {name}")
+        src = resolve_shipped_tool_source(name)
         dst = stage_dir / "tools" / name
         shutil.copy2(src, dst)
         tool_records.append(

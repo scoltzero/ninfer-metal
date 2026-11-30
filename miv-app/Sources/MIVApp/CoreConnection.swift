@@ -89,6 +89,13 @@ struct CoreModel: Decodable, Identifiable {
     let providerId, backendMode, loraAdapter, loraMode, kvDtype, specBackend: String?
     let prefillAneMode, prefillAneModeEffective, prefillAneInactiveReason: String?
     let prefillAneActive: Bool?
+    let kvArchAdapter, kvAccelMode, kvAccelModeEffective, kvAccelInactiveReason: String?
+    let kvAccelActive: Bool?
+    let kvActivePages, kvEvictedPagesTotal, kvmemOffloadedBytes, kvmemRecalledPagesTotal, kvmemSessionRestoresTotal: UInt64?
+    let ropeScalingMode: String?
+    let ropeYarnFactorEffective: Double?
+    let ropeYarnActive: Bool?
+    let kvPhysicalPoolPages, kvLogicalMaxPages: UInt64?
 }
 
 struct CoreFailure: LocalizedError {
@@ -125,7 +132,7 @@ struct CoreConnection {
     private func request(_ path: String, method: String = "GET") async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: path.isEmpty ? base : base.appendingPathComponent(path))
         request.httpMethod = method
-        if path == "v1/models", !key.isEmpty {
+        if path.hasPrefix("v1/"), !key.isEmpty {
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
         let (data, response) = try await session.data(for: request)
@@ -153,6 +160,11 @@ struct CoreConnection {
     func models() async throws -> [CoreModel] {
         struct ModelList: Decodable { let data: [CoreModel] }
         return try await decode(ModelList.self, from: request("v1/models").0).data
+    }
+
+    func clearCache() async throws -> Int64 {
+        struct ClearResp: Decodable { let freedBytes: Int64 }
+        return try await decode(ClearResp.self, from: request("v1/cache/clear", method: "POST").0).freedBytes
     }
 
     func dashboardAvailable() async -> Bool {

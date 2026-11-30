@@ -275,3 +275,217 @@ omlx_m5_attention_apply_gate_fp32(device const float *ungated [[buffer(0)]],
                            feature;
   output[i] = bfloat(ungated[i] / (1.0f + exp(-float(gate[gate_index]))));
 }
+
+// Decoupled Split-KV parameter block (72 B = 18 x uint32):
+// Words 0..15 are layout-identical to `PagedSplitAttentionParams` (compatible
+// with `omlx_m5_paged_attention_split_merge`); words 16..17 explicitly separate
+// `logical_rope_start` (monotonic RoPE metadata, never used for KV scan/mask)
+// from `active_kv_start` and hard cap `active_kv_tokens` (= active_kv_start + tokens).
+struct PagedSplitDecoupledAttentionParams {
+  uint query_heads;
+  uint key_value_heads;
+  uint head_dim;
+  uint tokens;
+  uint active_kv_start;
+  uint cache_capacity;
+  uint page_tokens;
+  uint page_count;
+  uint query_token_stride;
+  uint query_head_stride;
+  uint key_token_stride;
+  uint value_token_stride;
+  uint gate_token_stride;
+  uint gate_head_stride;
+  uint split_count;
+  uint split_tokens;
+  uint logical_rope_start;
+  uint active_kv_tokens;
+};
+
+// Decoupled Split-KV partial scan: scans ONLY active page-table slots up to
+// `min(active_kv_start + token + 1, active_kv_tokens)`. Multi-token Verify
+// tail-page causal masking depends exclusively on active KV tail offset so
+// evicted historical pages never corrupt causal masking. 0 B TG SRAM, 0 B spill.
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_paged_attention_split_partial_decoupled(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *cache_key [[buffer(1)]],
+    device const bfloat *cache_value [[buffer(2)]],
+    device float *partial_max [[buffer(3)]],
+    device float *partial_sum [[buffer(4)]],
+    device float *partial_output [[buffer(5)]],
+    device const uint *page_table [[buffer(6)]],
+    constant PagedSplitDecoupledAttentionParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  const uint split = tg_position.x;
+  const uint logical_head = tg_position.y;
+  const uint token = logical_head / params.query_heads;
+  if (split >= params.split_count || token >= params.tokens)
+    return;
+  const uint query_head = logical_head - token * params.query_heads;
+  const uint kv_head =
+      query_head / (params.query_heads / params.key_value_heads);
+  const ulong kv_width = ulong(params.key_value_heads) * params.head_dim;
+  const uint active_cap =
+      (params.active_kv_tokens > 0u)
+          ? params.active_kv_tokens
+          : (params.active_kv_start + params.tokens);
+  const uint row_ctx = min(params.active_kv_start + token + 1u, active_cap);
+  const uint first = split * params.split_tokens;
+  const uint last = min(first + params.split_tokens, row_ctx);
+  const ulong record = ulong(logical_head) * params.split_count + split;
+  if (first >= last) {
+    if (lane == 0u) {
+      partial_max[record] = -INFINITY;
+      partial_sum[record] = 0.0f;
+    }
+    for (uint feature = lane; feature < params.head_dim; feature += 32u)
+      partial_output[record * params.head_dim + feature] = 0.0f;
+    return;
+  }
+  device const bfloat *q = query + ulong(token) * params.query_token_stride +
+                           ulong(query_head) * params.query_head_stride;
+  const float scale = rsqrt(float(params.head_dim));
+  const uint final_page = (last + params.page_tokens - 1u) / params.page_tokens;
+  const ulong head_offset = ulong(kv_head) * params.head_dim;
+
+  float running_max = -INFINITY;
+  float denominator = 0.0f;
+
+  if (params.head_dim == 256u) {
+    const float4 q0 = float4(float(q[lane + 0u]), float(q[lane + 32u]),
+                             float(q[lane + 64u]), float(q[lane + 96u]));
+    const float4 q1 = float4(float(q[lane + 128u]), float(q[lane + 160u]),
+                             float(q[lane + 192u]), float(q[lane + 224u]));
+    float4 a0(0.0f);
+    float4 a1(0.0f);
+    for (uint page = first / params.page_tokens; page < final_page; ++page) {
+      const ulong base = ulong(page_table[page]) * params.page_tokens;
+      const uint p_start = page * params.page_tokens;
+      const uint begin = max(first, p_start) - p_start;
+      const uint end = min(last, p_start + params.page_tokens) - p_start;
+      for (uint within = begin; within < end; ++within) {
+        const ulong kv_offset = (base + within) * kv_width + head_offset;
+        device const bfloat *k = cache_key + kv_offset;
+        device const bfloat *v = cache_value + kv_offset;
+        float partial = fma(q0.x, float(k[lane + 0u]), 0.0f);
+        partial = fma(q0.y, float(k[lane + 32u]), partial);
+        partial = fma(q0.z, float(k[lane + 64u]), partial);
+        partial = fma(q0.w, float(k[lane + 96u]), partial);
+        partial = fma(q1.x, float(k[lane + 128u]), partial);
+        partial = fma(q1.y, float(k[lane + 160u]), partial);
+        partial = fma(q1.z, float(k[lane + 192u]), partial);
+        partial = fma(q1.w, float(k[lane + 224u]), partial);
+        const float score = simd_sum(partial) * scale;
+        const float4 v0 = float4(float(v[lane + 0u]), float(v[lane + 32u]),
+                                 float(v[lane + 64u]), float(v[lane + 96u]));
+        const float4 v1 = float4(float(v[lane + 128u]), float(v[lane + 160u]),
+                                 float(v[lane + 192u]), float(v[lane + 224u]));
+        if (score > running_max) {
+          const float rescale =
+              (running_max == -INFINITY || score == INFINITY)
+                  ? 0.0f
+                  : exp(running_max - score);
+          denominator = fma(denominator, rescale, 1.0f);
+          running_max = score;
+          a0 = fma(a0, float4(rescale), v0);
+          a1 = fma(a1, float4(rescale), v1);
+        } else if (score > -INFINITY) {
+          const float probability =
+              (score == running_max) ? 1.0f : exp(score - running_max);
+          denominator += probability;
+          a0 = fma(float4(probability), v0, a0);
+          a1 = fma(float4(probability), v1, a1);
+        }
+      }
+    }
+    if (lane == 0u) {
+      partial_max[record] = running_max;
+      partial_sum[record] = denominator;
+    }
+    device float *po = partial_output + record * 256ul;
+    po[lane + 0u] = a0.x;
+    po[lane + 32u] = a0.y;
+    po[lane + 64u] = a0.z;
+    po[lane + 96u] = a0.w;
+    po[lane + 128u] = a1.x;
+    po[lane + 160u] = a1.y;
+    po[lane + 192u] = a1.z;
+    po[lane + 224u] = a1.w;
+    return;
+  }
+
+  const float4 q0 = float4(
+      (lane + 0u < params.head_dim) ? float(q[lane + 0u]) : 0.0f,
+      (lane + 32u < params.head_dim) ? float(q[lane + 32u]) : 0.0f,
+      (lane + 64u < params.head_dim) ? float(q[lane + 64u]) : 0.0f,
+      (lane + 96u < params.head_dim) ? float(q[lane + 96u]) : 0.0f);
+  const float4 q1 = float4(
+      (lane + 128u < params.head_dim) ? float(q[lane + 128u]) : 0.0f,
+      (lane + 160u < params.head_dim) ? float(q[lane + 160u]) : 0.0f,
+      (lane + 192u < params.head_dim) ? float(q[lane + 192u]) : 0.0f,
+      (lane + 224u < params.head_dim) ? float(q[lane + 224u]) : 0.0f);
+  float4 a0(0.0f);
+  float4 a1(0.0f);
+  for (uint page = first / params.page_tokens; page < final_page; ++page) {
+    const ulong base = ulong(page_table[page]) * params.page_tokens;
+    const uint p_start = page * params.page_tokens;
+    const uint begin = max(first, p_start) - p_start;
+    const uint end = min(last, p_start + params.page_tokens) - p_start;
+    for (uint within = begin; within < end; ++within) {
+      const ulong kv_offset = (base + within) * kv_width + head_offset;
+      device const bfloat *k = cache_key + kv_offset;
+      device const bfloat *v = cache_value + kv_offset;
+      float partial = 0.0f;
+      if (lane + 0u < params.head_dim) partial = fma(q0.x, float(k[lane + 0u]), partial);
+      if (lane + 32u < params.head_dim) partial = fma(q0.y, float(k[lane + 32u]), partial);
+      if (lane + 64u < params.head_dim) partial = fma(q0.z, float(k[lane + 64u]), partial);
+      if (lane + 96u < params.head_dim) partial = fma(q0.w, float(k[lane + 96u]), partial);
+      if (lane + 128u < params.head_dim) partial = fma(q1.x, float(k[lane + 128u]), partial);
+      if (lane + 160u < params.head_dim) partial = fma(q1.y, float(k[lane + 160u]), partial);
+      if (lane + 192u < params.head_dim) partial = fma(q1.z, float(k[lane + 192u]), partial);
+      if (lane + 224u < params.head_dim) partial = fma(q1.w, float(k[lane + 224u]), partial);
+      const float score = simd_sum(partial) * scale;
+      const float4 v0 = float4(
+          (lane + 0u < params.head_dim) ? float(v[lane + 0u]) : 0.0f,
+          (lane + 32u < params.head_dim) ? float(v[lane + 32u]) : 0.0f,
+          (lane + 64u < params.head_dim) ? float(v[lane + 64u]) : 0.0f,
+          (lane + 96u < params.head_dim) ? float(v[lane + 96u]) : 0.0f);
+      const float4 v1 = float4(
+          (lane + 128u < params.head_dim) ? float(v[lane + 128u]) : 0.0f,
+          (lane + 160u < params.head_dim) ? float(v[lane + 160u]) : 0.0f,
+          (lane + 192u < params.head_dim) ? float(v[lane + 192u]) : 0.0f,
+          (lane + 224u < params.head_dim) ? float(v[lane + 224u]) : 0.0f);
+      if (score > running_max) {
+        const float rescale =
+            (running_max == -INFINITY || score == INFINITY)
+                ? 0.0f
+                : exp(running_max - score);
+        denominator = fma(denominator, rescale, 1.0f);
+        running_max = score;
+        a0 = fma(a0, float4(rescale), v0);
+        a1 = fma(a1, float4(rescale), v1);
+      } else if (score > -INFINITY) {
+        const float probability =
+            (score == running_max) ? 1.0f : exp(score - running_max);
+        denominator += probability;
+        a0 = fma(float4(probability), v0, a0);
+        a1 = fma(float4(probability), v1, a1);
+      }
+    }
+  }
+  if (lane == 0u) {
+    partial_max[record] = running_max;
+    partial_sum[record] = denominator;
+  }
+  device float *po = partial_output + record * params.head_dim;
+  if (lane + 0u < params.head_dim) po[lane + 0u] = a0.x;
+  if (lane + 32u < params.head_dim) po[lane + 32u] = a0.y;
+  if (lane + 64u < params.head_dim) po[lane + 64u] = a0.z;
+  if (lane + 96u < params.head_dim) po[lane + 96u] = a0.w;
+  if (lane + 128u < params.head_dim) po[lane + 128u] = a1.x;
+  if (lane + 160u < params.head_dim) po[lane + 160u] = a1.y;
+  if (lane + 192u < params.head_dim) po[lane + 192u] = a1.z;
+  if (lane + 224u < params.head_dim) po[lane + 224u] = a1.w;
+}

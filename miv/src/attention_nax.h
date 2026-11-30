@@ -34,6 +34,18 @@ enum class AttentionNumericPolicy {
 inline constexpr U32 kFlashNaxPrefillMinTokens = 32u;
 inline constexpr U32 kMaxExactSplitKvPartitions = 256u;
 
+inline U64 dynamic_attn_pos(Encoder &e, MetalDispatchDescriptor &cmd, U32 arg,
+                            std::vector<std::byte> value,
+                            std::optional<U32> tok_word,
+                            std::optional<U32> pos_word,
+                            bool use_active_kv_pos) {
+  if (use_active_kv_pos) {
+    return e.dynamic(cmd, arg, std::move(value), tok_word, std::nullopt, 1U,
+                     pos_word);
+  }
+  return e.dynamic(cmd, arg, std::move(value), tok_word, pos_word);
+}
+
 inline bool env_flag_enabled(const char *name) {
   const char *val = std::getenv(name);
   if (!val)
@@ -179,7 +191,8 @@ inline void emit_paged_causal_attention_exact_gqa(
     Encoder &e, const MetalContext &ctx, const std::filesystem::path &libs,
     const QwenModelConfig &c, U32 t, bool strict_two_pass, Ref query, Ref gate,
     Ref state_k, Ref state_v, Ref mixer, Ref page_table,
-    Ref attention_positions, std::vector<std::byte> params) {
+    Ref attention_positions, std::vector<std::byte> params,
+    bool use_active_kv_pos = false) {
   const char *fn = strict_two_pass ? "omlx_m5_paged_causal_attention_exact"
                                    : "omlx_m5_paged_causal_attention_exact_1pass";
   const U32 tptg_y =
@@ -202,7 +215,8 @@ inline void emit_paged_causal_attention_exact_gqa(
           ? "paged.simd32.globalmax.ordered_softmax.f32_gate.v1"
           : "paged.simd32.online_sb512.ordered_softmax.f32_gate.v1";
   e.profile.attention_row_exact_eligible = true;
-  e.dynamic(attn, 7, std::move(params), 3, 4);
+  (void)dynamic_attn_pos(e, attn, 7, std::move(params), 3, 4,
+                         use_active_kv_pos);
 }
 
 inline void emit_paged_split_attention_exact_1pass_gqa(
@@ -212,7 +226,8 @@ inline void emit_paged_split_attention_exact_1pass_gqa(
     Ref split_sum, Ref split_output, Ref attention_positions,
     std::vector<std::byte> split_params,
     std::optional<U32> tok_word = 3u,
-    std::optional<U32> pos_word = 4u) {
+    std::optional<U32> pos_word = 4u,
+    bool use_active_kv_pos = false) {
   const char *partial_fn = "omlx_m5_paged_attention_exact_1pass_partial";
   const U32 partial_tptg_y = exact_attention_1pass_gqa_threads_y(
       ctx, libs, partial_fn, t, U32(c.num_attention_heads),
@@ -225,7 +240,8 @@ inline void emit_paged_split_attention_exact_1pass_gqa(
        attention_positions});
   e.profile.attention_kernel = partial_fn;
   e.profile.attention_grid = partial.grid;
-  e.dynamic(partial, 8, split_params, tok_word, pos_word);
+  (void)dynamic_attn_pos(e, partial, 8, split_params, tok_word, pos_word,
+                         use_active_kv_pos);
 
   auto &merge = e.emit(
       "attention_exact", "omlx_m5_paged_attention_exact_1pass_merge",
@@ -237,7 +253,8 @@ inline void emit_paged_split_attention_exact_1pass_gqa(
   e.profile.attention_numeric_contract_id =
       "paged.simd32.online_sb512.ordered_softmax.f32_gate.v1";
   e.profile.attention_row_exact_eligible = true;
-  e.dynamic(merge, 5, std::move(split_params), tok_word, pos_word);
+  (void)dynamic_attn_pos(e, merge, 5, std::move(split_params), tok_word,
+                         pos_word, use_active_kv_pos);
 }
 
 inline void emit_paged_split_attention_exact_gqa(
@@ -246,7 +263,8 @@ inline void emit_paged_split_attention_exact_gqa(
     Ref split_max, Ref attention_positions,
     std::vector<std::byte> split_params,
     std::optional<U32> tok_word = 3u,
-    std::optional<U32> pos_word = 4u) {
+    std::optional<U32> pos_word = 4u,
+    bool use_active_kv_pos = false) {
   const U32 max_tptg_y = exact_attention_gqa_threads_y(
       t, U32(c.num_attention_heads), U32(c.num_key_value_heads),
       U32(c.head_dim), splits);
@@ -260,7 +278,8 @@ inline void emit_paged_split_attention_exact_gqa(
       {query, state_k, split_max, page_table, attention_positions});
   e.profile.attention_kernel = "omlx_m5_paged_attention_exact_max";
   e.profile.attention_grid = maximum.grid;
-  e.dynamic(maximum, 5, split_params, tok_word, pos_word);
+  (void)dynamic_attn_pos(e, maximum, 5, split_params, tok_word, pos_word,
+                         use_active_kv_pos);
 
   auto &ordered = e.emit(
       "attention_exact", "omlx_m5_paged_attention_exact_merge",
@@ -273,7 +292,8 @@ inline void emit_paged_split_attention_exact_gqa(
   e.profile.attention_numeric_contract_id =
       "paged.simd32.globalmax.ordered_softmax.f32_gate.v1";
   e.profile.attention_row_exact_eligible = true;
-  e.dynamic(ordered, 8, std::move(split_params), tok_word, pos_word);
+  (void)dynamic_attn_pos(e, ordered, 8, std::move(split_params), tok_word,
+                         pos_word, use_active_kv_pos);
 }
 
 struct GqaFlashPrefillTier {
@@ -354,7 +374,8 @@ inline bool gqa_flash_prefill_tail_needs_split_kv(
 inline void emit_paged_flash_prefill_nax_unpacked_legacy(
     Encoder &e, const QwenModelConfig &c, U32 t, Ref query, Ref gate,
     Ref state_k, Ref state_v, Ref mixer, Ref page_table,
-    Ref attention_positions, std::vector<std::byte> params) {
+    Ref attention_positions, std::vector<std::byte> params,
+    bool use_active_kv_pos = false) {
   const U32 hd = U32(c.head_dim);
   const char *fn = nullptr;
   U32 tg_threads = 128u;
@@ -381,14 +402,15 @@ inline void emit_paged_flash_prefill_nax_unpacked_legacy(
   e.profile.attention_numeric_contract_id =
       "paged.nax_flash_v1.bq64_bk32_dsplit.f32_softmax_gate.v1";
   e.profile.attention_row_exact_eligible = false;
-  e.dynamic(attn, 7, std::move(params), 3, 4);
+  (void)dynamic_attn_pos(e, attn, 7, std::move(params), 3, 4,
+                         use_active_kv_pos);
 }
 
 inline void emit_paged_flash_prefill_gqa_nax(
     Encoder &e, const QwenModelConfig &c, U32 t, Ref query, Ref gate,
     Ref state_k, Ref state_v, Ref mixer, Ref page_table,
     Ref attention_positions, std::vector<std::byte> params,
-    U32 forced_wm = 0u) {
+    U32 forced_wm = 0u, bool use_active_kv_pos = false) {
   const U32 qh = U32(c.num_attention_heads);
   const U32 kvh = U32(c.num_key_value_heads);
   if (c.head_dim != 256 || kvh == 0u || (qh % kvh) != 0u) {
@@ -407,31 +429,34 @@ inline void emit_paged_flash_prefill_gqa_nax(
   e.profile.attention_numeric_contract_id =
       "paged.nax_flash_v3.gqa_bk16_wn4.f32_softmax_gate.v1";
   e.profile.attention_row_exact_eligible = false;
-  e.dynamic(attn, 7, std::move(params), 3, 4);
+  (void)dynamic_attn_pos(e, attn, 7, std::move(params), 3, 4,
+                         use_active_kv_pos);
 }
 
 inline void emit_paged_flash_prefill_nax(
     Encoder &e, const QwenModelConfig &c, U32 t, Ref query, Ref gate,
     Ref state_k, Ref state_v, Ref mixer, Ref page_table,
-    Ref attention_positions, std::vector<std::byte> params) {
+    Ref attention_positions, std::vector<std::byte> params,
+    bool use_active_kv_pos = false) {
   if (gqa_flash_prefill_eligible(U32(c.num_attention_heads),
                                  U32(c.num_key_value_heads),
                                  U32(c.head_dim))) {
     emit_paged_flash_prefill_gqa_nax(e, c, t, query, gate, state_k, state_v,
                                      mixer, page_table, attention_positions,
-                                     std::move(params));
+                                     std::move(params), 0u, use_active_kv_pos);
     return;
   }
   emit_paged_flash_prefill_nax_unpacked_legacy(
       e, c, t, query, gate, state_k, state_v, mixer, page_table,
-      attention_positions, std::move(params));
+      attention_positions, std::move(params), use_active_kv_pos);
 }
 
 inline void emit_paged_split_attention_bf16_frag48(
     Encoder &e, const QwenModelConfig &c, U32 t, U32 context_envelope,
     U32 max_context, U32 physical_pages, Ref query, Ref gate, Ref state_k,
     Ref state_v, Ref mixer, Ref page_table, Ref split_max, Ref split_sum,
-    Ref split_output, Ref attention_positions) {
+    Ref split_output, Ref attention_positions,
+    bool use_active_kv_pos = false) {
   const U32 qh = U32(c.num_attention_heads);
   const U32 kvh = U32(c.num_key_value_heads);
   const U32 hd = U32(c.head_dim);
@@ -468,7 +493,7 @@ inline void emit_paged_split_attention_bf16_frag48(
   e.profile.attention_kernel =
       "omlx_m5_paged_attention_bf16_frag48_split_partial_hd256";
   e.profile.attention_grid = partial.grid;
-  e.dynamic(partial, 8, split_params, 3, 4);
+  (void)dynamic_attn_pos(e, partial, 8, split_params, 3, 4, use_active_kv_pos);
 
   auto &merge = e.emit(
       "attention_nax_prefill",
@@ -481,7 +506,8 @@ inline void emit_paged_split_attention_bf16_frag48(
   e.profile.attention_numeric_contract_id =
       "paged.nax_bf16_frag48_split.half_par_merge.v1";
   e.profile.attention_row_exact_eligible = false;
-  e.dynamic(merge, 5, std::move(split_params), 3, 4);
+  (void)dynamic_attn_pos(e, merge, 5, std::move(split_params), 3, 4,
+                         use_active_kv_pos);
 }
 
 struct Affine4SplitScratchLayout {
@@ -580,7 +606,11 @@ inline void emit_batched_attention_affine4_g128(
     Ref q_norm, Ref k_norm, Ref state_k, Ref state_v, Ref mixer,
     Ref attention_positions, const std::array<Ref, 8> &pt,
     const std::array<U32, 8> &row_offs_8, const std::array<U32, 8> &widths_8,
-    Ref split_max, Ref split_sum, Ref split_output) {
+    Ref split_max, Ref split_sum, Ref split_output,
+    Ref active_kv_positions = {}, Ref rope_yarn_table = {}) {
+  const bool decoupled = (active_kv_positions.buffer != nullptr);
+  const bool use_yarn = (rope_yarn_table.buffer != nullptr);
+  const Ref kv_pos_ref = decoupled ? active_kv_positions : attention_positions;
   const U32 qh = U32(c.num_attention_heads);
   const U32 kvh = U32(c.num_key_value_heads);
   const U32 hd = U32(c.head_dim);
@@ -615,14 +645,34 @@ inline void emit_batched_attention_affine4_g128(
   post_w.insert(post_w.end(), widths_8.begin(), widths_8.end());
 
   if (use_flash_prefill) {
-    auto &post = e.emit(
-        "attention_affine4",
-        "omlx_m5_attention_qk_norm_rope_kv_append_batched_affine4_g128",
-        {.width = 32u, .height = U64(total_m) * (qh + kvh)}, {.width = 32u},
-        {query, key, value, q_norm, k_norm, state_k, state_v,
-         attention_positions, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6],
-         pt[7]});
-    e.dynamic(post, 16, to_bytes(post_w));
+    if (use_yarn) {
+      auto &post = e.emit(
+          "attention_affine4",
+          "omlx_m5_attention_qk_norm_rope_kv_append_batched_affine4_g128_decoupled_yarn",
+          {.width = 32u, .height = U64(total_m) * (qh + kvh)}, {.width = 32u},
+          {query, key, value, q_norm, k_norm, state_k, state_v,
+           attention_positions, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6],
+           pt[7], kv_pos_ref, rope_yarn_table});
+      e.dynamic(post, 18, to_bytes(post_w));
+    } else if (decoupled) {
+      auto &post = e.emit(
+          "attention_affine4",
+          "omlx_m5_attention_qk_norm_rope_kv_append_batched_affine4_g128_decoupled",
+          {.width = 32u, .height = U64(total_m) * (qh + kvh)}, {.width = 32u},
+          {query, key, value, q_norm, k_norm, state_k, state_v,
+           attention_positions, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6],
+           pt[7], kv_pos_ref});
+      e.dynamic(post, 17, to_bytes(post_w));
+    } else {
+      auto &post = e.emit(
+          "attention_affine4",
+          "omlx_m5_attention_qk_norm_rope_kv_append_batched_affine4_g128",
+          {.width = 32u, .height = U64(total_m) * (qh + kvh)}, {.width = 32u},
+          {query, key, value, q_norm, k_norm, state_k, state_v,
+           attention_positions, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6],
+           pt[7]});
+      e.dynamic(post, 16, to_bytes(post_w));
+    }
 
     std::vector<U32> attn_w{qh,           kvh,           hd,
                             batch_size,   64u,           physical_pages,
@@ -637,7 +687,7 @@ inline void emit_batched_attention_affine4_g128(
         "omlx_m5_paged_flash_prefill_batched_affine4_g128_hd256",
         {.width = 256u, .height = U64(max_q_blocks) * qh, .depth = U64(batch_size)},
         {.width = 256u},
-        {query, gate, state_k, state_v, mixer, attention_positions, pt[0],
+        {query, gate, state_k, state_v, mixer, kv_pos_ref, pt[0],
          pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7]});
     e.dynamic(attn, 14, to_bytes(attn_w));
     e.profile.attention_kernel =
@@ -658,14 +708,34 @@ inline void emit_batched_attention_affine4_g128(
                       split_output.offset + split_plan.q_sum_offset,
                       split_plan.q_sum_bytes};
 
-  auto &post = e.emit(
-      "attention_affine4",
-      "omlx_m5_attention_qk_norm_rope_kv_append_pack_q_batched_affine4_g128",
-      {.width = 32u, .height = U64(total_m) * (qh + kvh)}, {.width = 32u},
-      {query, key, value, q_norm, k_norm, state_k, state_v,
-       attention_positions, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6],
-       pt[7], q_half_ref, q_sum_ref});
-  e.dynamic(post, 18, to_bytes(post_w));
+  if (use_yarn) {
+    auto &post = e.emit(
+        "attention_affine4",
+        "omlx_m5_attention_qk_norm_rope_kv_append_pack_q_batched_affine4_g128_decoupled_yarn",
+        {.width = 32u, .height = U64(total_m) * (qh + kvh)}, {.width = 32u},
+        {query, key, value, q_norm, k_norm, state_k, state_v,
+         attention_positions, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6],
+         pt[7], q_half_ref, q_sum_ref, kv_pos_ref, rope_yarn_table});
+    e.dynamic(post, 20, to_bytes(post_w));
+  } else if (decoupled) {
+    auto &post = e.emit(
+        "attention_affine4",
+        "omlx_m5_attention_qk_norm_rope_kv_append_pack_q_batched_affine4_g128_decoupled",
+        {.width = 32u, .height = U64(total_m) * (qh + kvh)}, {.width = 32u},
+        {query, key, value, q_norm, k_norm, state_k, state_v,
+         attention_positions, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6],
+         pt[7], q_half_ref, q_sum_ref, kv_pos_ref});
+    e.dynamic(post, 19, to_bytes(post_w));
+  } else {
+    auto &post = e.emit(
+        "attention_affine4",
+        "omlx_m5_attention_qk_norm_rope_kv_append_pack_q_batched_affine4_g128",
+        {.width = 32u, .height = U64(total_m) * (qh + kvh)}, {.width = 32u},
+        {query, key, value, q_norm, k_norm, state_k, state_v,
+         attention_positions, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6],
+         pt[7], q_half_ref, q_sum_ref});
+    e.dynamic(post, 18, to_bytes(post_w));
+  }
 
   std::vector<U32> attn_w{qh,
                           kvh,
@@ -697,7 +767,7 @@ inline void emit_batched_attention_affine4_g128(
        .depth = U64(batch_size)},
       {.width = 64u},
       {q_half_ref, q_sum_ref, state_k, state_v, split_max, split_sum,
-       partial_half_ref, attention_positions, pt[0], pt[1], pt[2], pt[3], pt[4],
+       partial_half_ref, kv_pos_ref, pt[0], pt[1], pt[2], pt[3], pt[4],
        pt[5], pt[6], pt[7]});
   e.dynamic(partial, 16, to_bytes(attn_w));
   e.profile.split_attention = true;
@@ -730,7 +800,8 @@ inline void emit_batched_attention_affine4_g128(
 inline void emit_paged_flash_prefill_affine4_g128_unpacked_legacy(
     Encoder &e, const QwenModelConfig &c, U32 t, Ref query, Ref gate,
     Ref state_k, Ref state_v, Ref mixer, Ref page_table,
-    Ref attention_positions, std::vector<std::byte> params) {
+    Ref attention_positions, std::vector<std::byte> params,
+    bool use_active_kv_pos = false) {
   if (c.head_dim != 256) {
     throw std::invalid_argument("Affine4Group128 flash prefill requires hd256");
   }
@@ -745,14 +816,15 @@ inline void emit_paged_flash_prefill_affine4_g128_unpacked_legacy(
   e.profile.attention_numeric_contract_id =
       "paged.nax_affine4_g128_flash_v1.bq64_bk32_dsplit.f32_softmax_gate.v1";
   e.profile.attention_row_exact_eligible = false;
-  e.dynamic(attn, 7, std::move(params), 3, 4);
+  (void)dynamic_attn_pos(e, attn, 7, std::move(params), 3, 4,
+                         use_active_kv_pos);
 }
 
 inline void emit_paged_flash_prefill_gqa_affine4_g128(
     Encoder &e, const QwenModelConfig &c, U32 t, Ref query, Ref gate,
     Ref state_k, Ref state_v, Ref mixer, Ref page_table,
     Ref attention_positions, std::vector<std::byte> params,
-    U32 forced_wm = 0u) {
+    U32 forced_wm = 0u, bool use_active_kv_pos = false) {
   const U32 qh = U32(c.num_attention_heads);
   const U32 kvh = U32(c.num_key_value_heads);
   if (c.head_dim != 256 || kvh == 0u || (qh % kvh) != 0u) {
@@ -772,13 +844,15 @@ inline void emit_paged_flash_prefill_gqa_affine4_g128(
   e.profile.attention_numeric_contract_id =
       "paged.nax_affine4_g128_flash_v3.gqa_bk16_wn4.f32_softmax_gate.v1";
   e.profile.attention_row_exact_eligible = false;
-  e.dynamic(attn, 7, std::move(params), 3, 4);
+  (void)dynamic_attn_pos(e, attn, 7, std::move(params), 3, 4,
+                         use_active_kv_pos);
 }
 
 inline void emit_paged_flash_prefill_affine4_g128(
     Encoder &e, const QwenModelConfig &c, U32 t, Ref query, Ref gate,
     Ref state_k, Ref state_v, Ref mixer, Ref page_table,
-    Ref attention_positions, std::vector<std::byte> params) {
+    Ref attention_positions, std::vector<std::byte> params,
+    bool use_active_kv_pos = false) {
   // WP3.2 BK=16, WN=4 GQA Flash-Prefill (<= 14.0 KiB SRAM, 2 TGs/core, 0 B spill)
   // enabled by default for all chunk sizes (both t >= 64 and t < 64; short tails
   // at long KV are routed to Split-KV upstream via gqa_flash_prefill_tail_needs_split_kv).
@@ -787,25 +861,26 @@ inline void emit_paged_flash_prefill_affine4_g128(
                                  U32(c.head_dim))) {
     emit_paged_flash_prefill_gqa_affine4_g128(
         e, c, t, query, gate, state_k, state_v, mixer, page_table,
-        attention_positions, std::move(params));
+        attention_positions, std::move(params), 0u, use_active_kv_pos);
     return;
   }
   emit_paged_flash_prefill_affine4_g128_unpacked_legacy(
       e, c, t, query, gate, state_k, state_v, mixer, page_table,
-      attention_positions, std::move(params));
+      attention_positions, std::move(params), use_active_kv_pos);
 }
 
 inline void emit_paged_kv_append_affine4_g128(
     Encoder &e, const QwenModelConfig &c, U32 t, Ref key, Ref value,
     Ref state_k, Ref state_v, Ref page_table, std::vector<std::byte> params,
     std::optional<U32> tok_word = 3u, std::optional<U32> pos_word = 4u,
-    std::vector<std::pair<U64, U32>> *pos_patches = nullptr) {
+    std::vector<std::pair<U64, U32>> *pos_patches = nullptr,
+    bool use_active_kv_pos = false) {
   auto &append = e.emit(
       "attention_affine4", "omlx_m5_paged_kv_append_affine4_g128",
       {.width = 32u, .height = U64(t) * c.num_key_value_heads}, {.width = 32u},
       {key, value, state_k, state_v, page_table});
-  const U64 off_app =
-      e.dynamic(append, 5, std::move(params), tok_word, pos_word);
+  const U64 off_app = dynamic_attn_pos(e, append, 5, std::move(params),
+                                       tok_word, pos_word, use_active_kv_pos);
   if (pos_patches) {
     pos_patches->emplace_back(off_app, 4u);
   }
@@ -843,7 +918,7 @@ inline void emit_paged_attention_affine4_g128(
     std::vector<std::byte> params, std::optional<U32> tok_word = 3u,
     std::optional<U32> pos_word = 4u,
     std::vector<std::pair<U64, U32>> *pos_patches = nullptr,
-    bool q_prepacked = false) {
+    bool q_prepacked = false, bool use_active_kv_pos = false) {
   const U32 qh = U32(c.num_attention_heads);
   const U32 kvh = U32(c.num_key_value_heads);
   const U32 hd = U32(c.head_dim);
@@ -925,8 +1000,9 @@ inline void emit_paged_attention_affine4_g128(
           "attention_affine4", "omlx_m5_pack_q_half_foscar_hd256",
           {.width = 32u, .height = U64(kvh) * lo.r_stride}, {.width = 32u},
           {query, q_half_ref, q_sum_ref});
-      const U64 off_pack =
-          e.dynamic(pack_q, 3, split_params, tok_word, pos_word);
+      const U64 off_pack = dynamic_attn_pos(e, pack_q, 3, split_params,
+                                            tok_word, pos_word,
+                                            use_active_kv_pos);
       if (pos_patches) {
         pos_patches->emplace_back(off_pack, 4u);
       }
@@ -948,8 +1024,8 @@ inline void emit_paged_attention_affine4_g128(
          partial_half_ref, page_table, attention_positions});
     e.profile.attention_kernel = partial_fn;
     e.profile.attention_grid = partial.grid;
-    const U64 off_part =
-        e.dynamic(partial, 9, split_params, tok_word, pos_word);
+    const U64 off_part = dynamic_attn_pos(e, partial, 9, split_params, tok_word,
+                                          pos_word, use_active_kv_pos);
     if (pos_patches) {
       pos_patches->emplace_back(off_part, 4u);
     }
@@ -962,8 +1038,8 @@ inline void emit_paged_attention_affine4_g128(
     e.profile.attention_merge_kernel =
         "omlx_m5_paged_attention_affine4_g128_split_merge_half_4sg_hd256";
     e.profile.attention_merge_grid = merge.grid;
-    const U64 off_mrg =
-        e.dynamic(merge, 5, std::move(split_params), tok_word, pos_word);
+    const U64 off_mrg = dynamic_attn_pos(e, merge, 5, std::move(split_params),
+                                         tok_word, pos_word, use_active_kv_pos);
     if (pos_patches) {
       pos_patches->emplace_back(off_mrg, 4u);
     }
@@ -996,8 +1072,8 @@ inline void emit_paged_attention_affine4_g128(
          page_table, attention_positions});
     e.profile.attention_kernel = partial_fn;
     e.profile.attention_grid = partial.grid;
-    const U64 off_part =
-        e.dynamic(partial, 8, split_params, tok_word, pos_word);
+    const U64 off_part = dynamic_attn_pos(e, partial, 8, split_params, tok_word,
+                                          pos_word, use_active_kv_pos);
     if (pos_patches) {
       pos_patches->emplace_back(off_part, 4u);
     }
@@ -1009,8 +1085,8 @@ inline void emit_paged_attention_affine4_g128(
     e.profile.attention_merge_kernel =
         "omlx_m5_paged_attention_affine4_g128_split_merge";
     e.profile.attention_merge_grid = merge.grid;
-    const U64 off_mrg =
-        e.dynamic(merge, 5, std::move(split_params), tok_word, pos_word);
+    const U64 off_mrg = dynamic_attn_pos(e, merge, 5, std::move(split_params),
+                                         tok_word, pos_word, use_active_kv_pos);
     if (pos_patches) {
       pos_patches->emplace_back(off_mrg, 4u);
     }
@@ -1025,8 +1101,8 @@ inline void emit_paged_attention_affine4_g128(
         {query, gate, state_k, state_v, mixer, page_table, attention_positions});
     e.profile.attention_kernel = fn;
     e.profile.attention_grid = attn.grid;
-    const U64 off_att =
-        e.dynamic(attn, 7, std::move(params), tok_word, pos_word);
+    const U64 off_att = dynamic_attn_pos(e, attn, 7, std::move(params),
+                                         tok_word, pos_word, use_active_kv_pos);
     if (pos_patches) {
       pos_patches->emplace_back(off_att, 4u);
     }

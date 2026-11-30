@@ -80,6 +80,30 @@ std::optional<TokenEvent> RequestStream::next_event() {
   return ev;
 }
 
+RequestStream::PollStatus
+RequestStream::next_event_for(std::chrono::milliseconds timeout,
+                              TokenEvent &out) {
+  if (terminal_delivered_ || state_ == nullptr) {
+    return PollStatus::Closed;
+  }
+  std::unique_lock lock(state_->mutex);
+  const bool ready = state_->cv.wait_for(
+      lock, timeout, [&] { return !state_->events.empty() || state_->closed; });
+  if (!ready) {
+    return PollStatus::Timeout;
+  }
+  if (state_->events.empty()) {
+    terminal_delivered_ = true;
+    return PollStatus::Closed;
+  }
+  out = std::move(state_->events.front());
+  state_->events.pop_front();
+  if (out.kind != EventKind::tokens) {
+    terminal_delivered_ = true;
+  }
+  return PollStatus::Event;
+}
+
 EngineRouter::EngineRouter(std::shared_ptr<ServeBackend> backend,
                            std::vector<std::int32_t> default_eos_token_ids)
     : backend_(std::move(backend)),

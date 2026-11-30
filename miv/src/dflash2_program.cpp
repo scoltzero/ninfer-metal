@@ -100,12 +100,26 @@ std::vector<float> read_bf16(const MaterializedWeightView &view) {
   return result;
 }
 
+bool is_supported_dflash2_quantized_format(std::string_view format) noexcept {
+  return format == "direct_bf16_v1" || format == "oq_affine_q8_g64_bf16_v1" ||
+         format == "oq_affine_q8_g128_bf16_v1" ||
+         format == "oq_affine_q4_g64_bf16_v1" ||
+         format == "oq_affine_q5_g64_bf16_v1" ||
+         format == "oq_affine_q6_g64_bf16_v1" ||
+         format == "mivfp4_gauss_g64_s16_v1" ||
+         format == "mivfp4_e2m1_g64_s16_v1" ||
+         format == "mxfp4_e2m1_g32_e8m0_v1";
+}
+
 const ArtifactObject &require_object(const ArtifactModel &artifact,
                                      std::string_view name,
-                                     std::span<const std::uint64_t> shape) {
+                                     std::span<const std::uint64_t> shape,
+                                     bool allow_quantized = false) {
   const auto &object = artifact.object(name);
-  if (object.format != "direct_bf16_v1" ||
-      object.shape.size() != shape.size() ||
+  const bool format_ok = allow_quantized
+                             ? is_supported_dflash2_quantized_format(object.format)
+                             : (object.format == "direct_bf16_v1");
+  if (!format_ok || object.shape.size() != shape.size() ||
       !std::equal(object.shape.begin(), object.shape.end(), shape.begin())) {
     throw std::invalid_argument("DFlash2 artifact object mismatch: " +
                                 std::string(name));
@@ -203,7 +217,7 @@ load_dflash2_model_config(const std::filesystem::path &path) {
       extra.at("target_layer_ids").get<std::vector<std::uint32_t>>();
   const auto layer_types =
       value.at("layer_types").get<std::vector<std::string>>();
-  if (config.layer_count == 0 || config.layer_count > 5 ||
+  if (config.layer_count == 0 || config.layer_count > 8 ||
       layer_types.size() != config.layer_count ||
       !std::ranges::all_of(
           layer_types,
@@ -233,7 +247,9 @@ validate_dflash2_artifact(const ArtifactModel &artifact,
   const auto kv = std::uint64_t(config.key_value_heads) * config.head_dim;
   const auto taps = std::uint64_t(config.target_layer_ids.size());
   const auto groups = h / config.conv_group_size;
-  require_object(artifact, "dflash2.fc.weight", std::array{h, taps * h});
+  const bool allow_quant_linear = !require_shared_weights;
+  require_object(artifact, "dflash2.fc.weight", std::array{h, taps * h},
+                 allow_quant_linear);
   require_object(artifact, "dflash2.hidden_norm.weight", std::array{h});
   require_object(artifact, "dflash2.norm.weight", std::array{h});
   require_object(artifact,
@@ -251,20 +267,23 @@ validate_dflash2_artifact(const ArtifactModel &artifact,
     require_object(artifact, prefix + "post_attention_layernorm.weight",
                    std::array{h});
     require_object(artifact, prefix + "self_attn.q_proj.weight",
-                   std::array{q, h});
+                   std::array{q, h}, allow_quant_linear);
     require_object(artifact, prefix + "self_attn.k_proj.weight",
-                   std::array{kv, h});
+                   std::array{kv, h}, allow_quant_linear);
     require_object(artifact, prefix + "self_attn.v_proj.weight",
-                   std::array{kv, h});
+                   std::array{kv, h}, allow_quant_linear);
     require_object(artifact, prefix + "self_attn.q_norm.weight",
                    std::array{std::uint64_t(config.head_dim)});
     require_object(artifact, prefix + "self_attn.k_norm.weight",
                    std::array{std::uint64_t(config.head_dim)});
     require_object(artifact, prefix + "self_attn.o_proj.weight",
-                   std::array{h, q});
-    require_object(artifact, prefix + "mlp.gate_proj.weight", std::array{i, h});
-    require_object(artifact, prefix + "mlp.up_proj.weight", std::array{i, h});
-    require_object(artifact, prefix + "mlp.down_proj.weight", std::array{h, i});
+                   std::array{h, q}, allow_quant_linear);
+    require_object(artifact, prefix + "mlp.gate_proj.weight", std::array{i, h},
+                   allow_quant_linear);
+    require_object(artifact, prefix + "mlp.up_proj.weight", std::array{i, h},
+                   allow_quant_linear);
+    require_object(artifact, prefix + "mlp.down_proj.weight", std::array{h, i},
+                   allow_quant_linear);
     require_object(artifact, prefix + "attention_conv.base_kernel",
                    std::array{2ULL, 2ULL, h});
     require_object(artifact, prefix + "attention_conv.kernel_projection.weight",
@@ -347,7 +366,6 @@ DFlash2DraftProgram::create(const std::filesystem::path &artifact_path,
   auto impl = std::make_unique<Impl>(MetalContext::create());
   impl->config = load_dflash2_model_config(config_path);
   if (options.max_context == 0 ||
-      options.max_context > impl->config.max_position_embeddings ||
       options.max_draft_tokens == 0 ||
       options.max_draft_tokens + 1 > impl->config.block_size) {
     throw std::invalid_argument("DFlash2 draft build options are invalid");

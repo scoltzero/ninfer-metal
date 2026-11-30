@@ -3,24 +3,37 @@ import SwiftUI
 @MainActor
 @Observable
 final class QuantizationScreenVM {
-    // Form state
+    // Form state (MIVFP4 Quantize / Transcode / DFlash2 card)
     var selectedModelPath: String = ""
     var sensitivityModelPath: String = ""
-    var oqLevel: Double = 4
-    var textOnly: Bool = false
-    var preserveMtp: Bool = false
-    var preserveNgram: Bool = false
-    var dtype: String = "bfloat16"
-    var enhanced: Bool = false
-    var hadamard: Bool = false
-    var imatrixReuseCache: Bool = true
-    var imatrixCachePath: String = ""
-    var imatrixStrict: Bool = false
-    var advancedOpen: Bool = false
-
-    // MIVFP4 state (strictly 2 UI controls: target tier + SpinQuant+W4A8 closed-loop toggle)
-    var mivfp4Tier: String = "mivfp4e"
+    /// MIVFP4 target format: "mivfp4e" or "mivfp4" (oQ quantization removed).
+    var quantTarget: String = "mivfp4e"
+    /// Explicit encoder rotation toggles (both ON by default).
     var mivfp4ClosedLoop: Bool = true
+    var mivfp4Fwht64: Bool = true
+    /// Companion DFlash2 path (auto-detected or manually picked; empty = none).
+    var companionDFlash2Path: String = ""
+    /// Companion or standalone DFlash2 precision tier: "q8" (recommended), "mivfp4", or "bf16".
+    var dflash2Quant: String = "q8"
+
+    // Pack card state (file browser / index -> target .miv container format)
+    var packModelPath: String = ""
+    /// "nax_pretile", "standard", or "mivfp4_transcode"
+    var packTarget: String = "nax_pretile"
+    /// Standalone DFlash2 precision tier in the packing card: "q8" (recommended), "mivfp4", or "bf16".
+    var packDFlash2Quant: String = "q8"
+    private(set) var isStartingPack: Bool = false
+    private(set) var isQuickRepacking: Bool = false
+
+    // Inspected capability for arbitrarily browsed folders (outside Server → Model Directories)
+    var inspectedCapabilities: [String: MIVModelCapabilityDTO] = [:]
+
+    var mivfp4Tier: String {
+        if isSelectedTranscode { return "transcode" }
+        if isSelectedDFlash2 { return "dflash2_\(dflash2Quant)" }
+        return quantTarget == "mivfp4" ? "mivfp4" : "mivfp4e"
+    }
+    var isTargetMIVFP4: Bool { true }
 
     // Server state
     private(set) var models: [OQModelInfo] = []
@@ -29,6 +42,7 @@ final class QuantizationScreenVM {
     private(set) var tasks: [OQTaskDTO] = []
     private(set) var estimate: OQEstimateResponse?
     private(set) var mivfp4Estimate: MIVFP4EstimateResponse?
+    private(set) var packEstimate: MIVFP4EstimateResponse?
 
     // Upload state — covers the sheet + the Upload Tasks section. The token
     // is hydrated from Keychain on `start()` and re-written after a
@@ -60,6 +74,8 @@ final class QuantizationScreenVM {
     @ObservationIgnored
     private var mivfp4EstimateDebounceTask: Task<Void, Never>?
     @ObservationIgnored
+    private var packEstimateDebounceTask: Task<Void, Never>?
+    @ObservationIgnored
     private var successClearTask: Task<Void, Never>?
 
     // Settings (no Codable persistence — form lives only while screen is open).
@@ -67,20 +83,115 @@ final class QuantizationScreenVM {
 
     // MARK: Derived
 
-    /// Unified source models shown in the Source dropdown: includes oQ full-precision
-    /// models plus FP8, MXFP4/NVFP4 (for lossless MIVFP4 transcode), and oQ4e (shown
-    /// so selecting it surfaces the explicit secondary-quantization guardrail).
+    /// Unified conversion model list sorted by detected path:
+    /// full-precision/FP8 -> MXFP4/NVFP4 -> DFlash2 -> oQ (all routable via source detection).
     var selectableSourceModels: [OQModelInfo] {
-        var seen = Set(models.map(\.path))
-        var combined = models
-        for item in allModels where !seen.contains(item.path) {
-            if let kind = item.mivfp4SourceKind,
-               ["fp8", "mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8", "oq_affine"].contains(kind) {
-                seen.insert(item.path)
-                combined.append(item)
-            }
+        var seen = Set<String>()
+        var combined: [OQModelInfo] = []
+        for item in models + allModels where !seen.contains(item.path) {
+            seen.insert(item.path)
+            combined.append(item)
         }
-        return combined
+        return combined.sorted { lhs, rhs in
+            let lr = Self.sourceSortRank(lhs.mivfp4SourceKind)
+            let rr = Self.sourceSortRank(rhs.mivfp4SourceKind)
+            if lr != rr { return lr < rr }
+            return (lhs.sourceRepoId ?? lhs.name).localizedCaseInsensitiveCompare(rhs.sourceRepoId ?? rhs.name) == .orderedAscending
+        }
+    }
+
+    private static func sourceSortRank(_ kind: String?) -> Int {
+        switch kind {
+        case "full_precision": return 0
+        case "fp8": return 1
+        case "mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8": return 2
+        case "dflash2", "dflash2_bf16": return 3
+        case "oq_affine": return 4
+        default: return 5
+        }
+    }
+
+    /// Count of directly quantizable (BF16/FP16/FP8) models in the index.
+    var quantizableSourceCount: Int {
+        selectableSourceModels.filter { ["full_precision", "fp8"].contains($0.mivfp4SourceKind ?? "") }.count
+    }
+
+    /// Indexed DFlash2 draft models available as companion or standalone sources.
+    var dflash2Candidates: [OQModelInfo] {
+        selectableSourceModels.filter {
+            let k = $0.mivfp4SourceKind ?? ""
+            return k == "dflash2" || k == "dflash2_bf16"
+        }
+    }
+
+    /// Models eligible for .miv packing or MXFP4/NVFP4 lossless transcode.
+    var packableModels: [OQModelInfo] {
+        var seen = Set<String>()
+        var result: [OQModelInfo] = []
+        for item in allModels + models where !seen.contains(item.path) {
+            seen.insert(item.path)
+            result.append(item)
+        }
+        return result
+    }
+
+    var selectedPackInfo: OQModelInfo? {
+        packableModels.first(where: { $0.path == packModelPath })
+    }
+
+    var selectedPackSourceKind: String {
+        if let cap = inspectedCapabilities[packModelPath], !cap.sourceKind.isEmpty {
+            return cap.sourceKind
+        }
+        return selectedPackInfo?.mivfp4SourceKind ?? ""
+    }
+
+    var isPackDFlash2: Bool {
+        if let cap = inspectedCapabilities[packModelPath], cap.isDraft {
+            return true
+        }
+        return selectedPackSourceKind == "dflash2" || selectedPackSourceKind == "dflash2_bf16"
+    }
+
+    var packSupportsTranscode: Bool {
+        ["mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8"].contains(selectedPackSourceKind)
+    }
+
+    var packMemoryText: String {
+        packEstimate?.memoryStreamingFormatted ?? ""
+    }
+
+    var packBpwText: String {
+        guard let est = packEstimate else { return "" }
+        return String(format: "%.2f", est.effectiveBpw)
+    }
+
+    var packOutputSizeText: String {
+        packEstimate?.outputSizeFormatted ?? ""
+    }
+
+    var canStartPack: Bool {
+        guard !packModelPath.isEmpty, !isStartingPack else { return false }
+        if packTarget == "mivfp4_transcode" { return packSupportsTranscode }
+        return true
+    }
+
+    var canStartSelectedQuant: Bool {
+        guard !selectedModelPath.isEmpty, !isStarting, !isStartingMivfp4, !isQuickRepacking else { return false }
+        return mivfp4CanStart
+    }
+
+    var unifiedMemoryText: String {
+        mivfp4Estimate?.memoryStreamingFormatted ?? ""
+    }
+
+    var unifiedBpwText: String {
+        guard let est = mivfp4Estimate else { return "" }
+        return String(format: "%.2f", est.effectiveBpw)
+    }
+
+    var unifiedOutputSizeText: String {
+        mivfp4Estimate?.outputSizeFormatted ?? ""
     }
 
     var selectedSourceInfo: OQModelInfo? {
@@ -88,41 +199,63 @@ final class QuantizationScreenVM {
             ?? allModels.first(where: { $0.path == selectedModelPath })
     }
 
-    var selectedSourceIsOQQuantizable: Bool {
-        models.contains(where: { $0.path == selectedModelPath })
-    }
-
     var selectedMivfp4SourceKind: String {
+        if let cap = inspectedCapabilities[selectedModelPath], !cap.sourceKind.isEmpty {
+            return cap.sourceKind
+        }
         if let kind = selectedSourceInfo?.mivfp4SourceKind, !kind.isEmpty {
             return kind
         }
-        return selectedSourceIsOQQuantizable ? "full_precision" : ""
+        return selectedModelPath.isEmpty ? "" : "full_precision"
     }
 
     var mivfp4IsOQAffineBlocked: Bool {
         selectedMivfp4SourceKind == "oq_affine"
     }
 
-    var mivfp4CanStart: Bool {
-        guard !selectedModelPath.isEmpty, !isStartingMivfp4, !mivfp4IsOQAffineBlocked else {
+    var isSelectedTranscode: Bool {
+        ["mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8"].contains(selectedMivfp4SourceKind)
+    }
+
+    var isSelectedDFlash2: Bool {
+        if let cap = inspectedCapabilities[selectedModelPath], cap.isDraft {
+            return true
+        }
+        return selectedMivfp4SourceKind == "dflash2" || selectedMivfp4SourceKind == "dflash2_bf16"
+    }
+
+    var isSelectedQuantizableMain: Bool {
+        let kind = selectedMivfp4SourceKind
+        if let cap = inspectedCapabilities[selectedModelPath], cap.isDraft {
             return false
         }
+        return kind == "full_precision" || kind == "fp8"
+    }
+
+    var hasCompanionDFlash2: Bool {
+        isSelectedQuantizableMain && !companionDFlash2Path.isEmpty
+    }
+
+    var mivfp4CanStart: Bool {
+        guard !selectedModelPath.isEmpty, !isStartingMivfp4, !isQuickRepacking, !mivfp4IsOQAffineBlocked else {
+            return false
+        }
+        if isSelectedTranscode || isSelectedDFlash2 {
+            return true
+        }
         let kind = selectedMivfp4SourceKind
-        if mivfp4Tier == "transcode" {
-            return ["mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8"].contains(kind)
+        if let cap = inspectedCapabilities[selectedModelPath] {
+            return cap.canQuantize || kind == "full_precision" || kind == "fp8"
         }
         return kind == "full_precision" || kind == "fp8"
     }
 
     var mivfp4SummaryText: String {
         guard let est = mivfp4Estimate else { return "" }
-        let mem = est.memoryStreamingFormatted.map { " · 内存 ~\($0)" } ?? ""
-        return String(format: "预计 %.2f bpw · 产物 ~%@%@", est.effectiveBpw, est.outputSizeFormatted, mem)
+        let mem = est.memoryStreamingFormatted.map { " · ~\($0)" } ?? ""
+        return String(format: "%.2f bpw · ~%@%@", est.effectiveBpw, est.outputSizeFormatted, mem)
     }
 
-    /// True iff the source model offers sensible sensitivity candidates
-    /// (same model family at lower precision, etc.). The HTML hides the
-    /// dropdown entirely when this is empty.
     var sensitivityCandidates: [OQModelInfo] {
         guard let source = selectedSourceInfo,
               ["full_precision", "fp8"].contains(selectedMivfp4SourceKind)
@@ -134,59 +267,22 @@ final class QuantizationScreenVM {
         }
     }
 
-    var selectedIsVLM: Bool {
-        selectedSourceInfo?.isVlm ?? false
-    }
-
-    var selectedSupportsOqh: Bool {
-        guard let model = models.first(where: { $0.path == selectedModelPath }),
-              model.oqhSupported == true
-        else { return false }
-        return model.oqhMaxLevel.map { oqLevel < $0 } ?? true
-    }
-
-    /// oQh rides on the oQe calibration, so it applies only with oQe on.
-    var hadamardActive: Bool {
-        enhanced && hadamard && selectedSupportsOqh
-    }
-
-    /// Output-name suffix of the selected variant, as `resolve_output_name` adds it.
-    var variantSuffix: String {
-        hadamardActive ? "h" : (enhanced ? "e" : "")
-    }
-
-    var selectedHasMTP: Bool {
-        selectedSourceInfo?.hasMtpHeads ?? false
-    }
-
-    var selectedHasEngram: Bool {
-        selectedSourceInfo?.modelType == "deepseek_v41"
-    }
-
-    /// Estimate strip — memory pill. Mirrors `oqEstimatedMemory` in JS:
-    /// if a sensitivity model is picked memory ≈ sens.size × 1.5 + 5 GB,
-    /// else the `memory_streaming_formatted` from the API, else the source
-    /// model's static `memory_streaming.peak_formatted`.
-    var memoryText: String {
-        if let est = estimate {
-            if !sensitivityModelPath.isEmpty,
-               let sens = allModels.first(where: { $0.path == sensitivityModelPath }) {
-                let bytes = Int64(Double(sens.size) * 1.5) + 5 * 1024 * 1024 * 1024
-                return toolByteCount(bytes)
+    func inspectExternalFolder(path: String, client: ModelToolsClient) {
+        guard !path.isEmpty else { return }
+        Task { [weak self] in
+            guard let resp = try? await client.inspectMIVModels(paths: [path]),
+                  let cap = resp.models[path] else { return }
+            await MainActor.run {
+                guard let self else { return }
+                self.inspectedCapabilities[path] = cap
+                if self.selectedModelPath == path {
+                    self.scheduleMivfp4EstimateRefresh(client: client)
+                }
+                if self.packModelPath == path {
+                    self.handlePackSelectionChanged(client: client)
+                }
             }
-            if let m = est.memoryStreamingFormatted, !m.isEmpty { return m }
         }
-        return models.first(where: { $0.path == selectedModelPath })?
-            .memoryStreaming?.peakFormatted ?? ""
-    }
-
-    var bpwText: String {
-        guard let est = estimate else { return "" }
-        return String(format: "%.1f", est.effectiveBpw)
-    }
-
-    var outputSizeText: String {
-        estimate?.outputSizeFormatted ?? ""
     }
 
     // MARK: Lifecycle
@@ -209,19 +305,149 @@ final class QuantizationScreenVM {
         pollTask?.cancel(); pollTask = nil
         estimateDebounceTask?.cancel(); estimateDebounceTask = nil
         mivfp4EstimateDebounceTask?.cancel(); mivfp4EstimateDebounceTask = nil
+        packEstimateDebounceTask?.cancel(); packEstimateDebounceTask = nil
         successClearTask?.cancel(); successClearTask = nil
     }
 
     func handleSourceSelectionChanged(client: ModelToolsClient) {
         sensitivityModelPath = ""
-        let kind = selectedMivfp4SourceKind
-        if ["mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8"].contains(kind) {
-            mivfp4Tier = "transcode"
-        } else if (kind == "full_precision" || kind == "fp8") && mivfp4Tier == "transcode" {
-            mivfp4Tier = "mivfp4e"
+        companionDFlash2Path = selectedSourceInfo?.dflash2CompanionPath ?? ""
+        if !selectedModelPath.isEmpty && selectedSourceInfo == nil {
+            inspectExternalFolder(path: selectedModelPath, client: client)
         }
-        scheduleEstimateRefresh(client: client)
         scheduleMivfp4EstimateRefresh(client: client)
+    }
+
+    func handleQuantTargetChanged(client: ModelToolsClient) {
+        scheduleMivfp4EstimateRefresh(client: client)
+    }
+
+    func handlePackSelectionChanged(client: ModelToolsClient? = nil) {
+        if !packModelPath.isEmpty, let client, selectedPackInfo == nil, inspectedCapabilities[packModelPath] == nil {
+            inspectExternalFolder(path: packModelPath, client: client)
+        }
+        if packSupportsTranscode {
+            packTarget = "mivfp4_transcode"
+        } else if packTarget == "mivfp4_transcode" {
+            packTarget = "nax_pretile"
+        }
+        if let client {
+            schedulePackEstimateRefresh(client: client)
+        }
+    }
+
+    func schedulePackEstimateRefresh(client: ModelToolsClient) {
+        packEstimateDebounceTask?.cancel()
+        packEstimate = nil
+        guard !packModelPath.isEmpty, (isPackDFlash2 || packTarget == "mivfp4_transcode") else { return }
+        let path = packModelPath
+        let tier = isPackDFlash2 ? "dflash2_\(packDFlash2Quant)" : "transcode"
+        let dfq = packDFlash2Quant
+        packEstimateDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            if Task.isCancelled { return }
+            do {
+                let est = try await client.estimateMIVFP4(
+                    modelPath: path,
+                    tier: tier,
+                    closedLoop: false,
+                    preserveMtp: false,
+                    sensitivityModelPath: "",
+                    dflash2Quant: dfq
+                )
+                guard let self, !Task.isCancelled, self.packModelPath == path else { return }
+                self.packEstimate = est
+            } catch {
+                // Silent fallback while debouncing.
+            }
+        }
+    }
+
+    func startSelectedQuantization(client: ModelToolsClient) {
+        startMivfp4Quantization(client: client)
+    }
+
+    /// Direct 1-click native NAX repack for oQ checkpoints selected in the conversion card.
+    func startQuickRepackFromSource(client: ModelToolsClient) {
+        guard !selectedModelPath.isEmpty, !isQuickRepacking, !isStartingPack else { return }
+        isQuickRepacking = true
+        lastError = nil
+        lastSuccess = nil
+        let sourceInfo = selectedSourceInfo
+        let displayName = sourceInfo?.name ?? URL(fileURLWithPath: selectedModelPath).lastPathComponent
+        let body = MIVPackStartRequest(modelPath: selectedModelPath, targetFormat: "nax_pretile")
+        let targetLabel = String(localized: "quant.pack.option.nax_short", defaultValue: "Native .miv v2 (NAX)")
+        Task { [weak self] in
+            defer { Task { @MainActor [weak self] in self?.isQuickRepacking = false } }
+            do {
+                let resp = try await client.startMIVPack(body)
+                await MainActor.run {
+                    guard let self else { return }
+                    if resp.success {
+                        self.lastSuccess = String(localized: "quant.pack.success.started",
+                                                  defaultValue: "Packing started: \(displayName) → \(targetLabel)")
+                        self.scheduleSuccessClear()
+                    } else {
+                        self.lastError = String(localized: "quant.error.server_refused", defaultValue: "Server refused the request")
+                    }
+                }
+                await self?.loadTasks()
+                self?.startPollingIfNeeded()
+            } catch {
+                await MainActor.run {
+                    self?.lastError = String(localized: "quant.error.start_failed", defaultValue: "Failed to start: \(error)")
+                }
+            }
+        }
+    }
+
+    func startPacking(client: ModelToolsClient) {
+        guard canStartPack else { return }
+        isStartingPack = true
+        lastError = nil
+        lastSuccess = nil
+        let sourceInfo = selectedPackInfo
+        let body = MIVPackStartRequest(
+            modelPath: packModelPath,
+            targetFormat: packTarget,
+            dflash2Quant: isPackDFlash2 ? packDFlash2Quant : nil
+        )
+        let displayName = sourceInfo?.name ?? URL(fileURLWithPath: packModelPath).lastPathComponent
+        let targetLabel: String
+        if isPackDFlash2 {
+            targetLabel = "DFlash2 \(packDFlash2Quant.uppercased()) (.miv)"
+        } else {
+            switch packTarget {
+            case "mivfp4_transcode":
+                targetLabel = String(localized: "quant.pack.option.transcode_short", defaultValue: "MIVFP4 Lossless Transcode (.miv)")
+            case "standard":
+                targetLabel = String(localized: "quant.pack.option.standard_short", defaultValue: "Standard .miv v2")
+            default:
+                targetLabel = String(localized: "quant.pack.option.nax_short", defaultValue: "Native .miv v2 (NAX)")
+            }
+        }
+        Task { [weak self] in
+            defer { Task { @MainActor [weak self] in self?.isStartingPack = false } }
+            do {
+                let resp = try await client.startMIVPack(body)
+                await MainActor.run {
+                    guard let self else { return }
+                    if resp.success {
+                        self.lastSuccess = String(localized: "quant.pack.success.started",
+                                                  defaultValue: "Packing started: \(displayName) → \(targetLabel)")
+                        self.scheduleSuccessClear()
+                    } else {
+                        self.lastError = String(localized: "quant.error.server_refused", defaultValue: "Server refused the request")
+                    }
+                }
+                await self?.loadTasks()
+                self?.startPollingIfNeeded()
+            } catch {
+                await MainActor.run {
+                    self?.lastError = String(localized: "quant.error.start_failed", defaultValue: "Failed to start: \(error)")
+                }
+            }
+        }
     }
 
     // MARK: Loaders
@@ -314,53 +540,15 @@ final class QuantizationScreenVM {
         }
     }
 
-    // MARK: Estimate (debounced)
-
-    /// Schedules a 300 ms debounced fetch — matches the JS dashboard. Each
-    /// call cancels the previous timer so rapid changes (typing in a select,
-    /// keyboard arrows) collapse to a single network round-trip.
-    func scheduleEstimateRefresh(client: ModelToolsClient) {
-        estimateDebounceTask?.cancel()
-        estimate = nil
-        guard !selectedModelPath.isEmpty, selectedSourceIsOQQuantizable else { return }
-        let path = selectedModelPath
-        let level = oqLevel
-        let preserve = selectedHasMTP && preserveMtp
-        let preserveTables = selectedHasEngram && preserveNgram
-        let onlyText = textOnly
-        let outputDtype = dtype
-        estimateDebounceTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
-            if Task.isCancelled { return }
-            do {
-                let est = try await client.estimateOQ(
-                    modelPath: path,
-                    oqLevel: level,
-                    preserveMtp: preserve,
-                    preserveNgramTable: preserveTables,
-                    textOnly: onlyText,
-                    dtype: outputDtype
-                )
-                guard let self, !Task.isCancelled, self.selectedModelPath == path else {
-                    return
-                }
-                self.estimate = est
-            } catch {
-                // Silent — the strip will read "Calculating…" which is fine
-                // for a transient estimate failure.
-            }
-        }
-    }
-
     func scheduleMivfp4EstimateRefresh(client: ModelToolsClient) {
         mivfp4EstimateDebounceTask?.cancel()
         mivfp4Estimate = nil
         guard mivfp4CanStart else { return }
         let path = selectedModelPath
         let tier = mivfp4Tier
-        let closedLoop = mivfp4ClosedLoop
-        let preserve = selectedHasMTP && preserveMtp
-        let sens = sensitivityModelPath
+        let closedLoop = isSelectedQuantizableMain ? mivfp4ClosedLoop : false
+        let sens = isSelectedQuantizableMain ? sensitivityModelPath : ""
+        let dfq = dflash2Quant
         mivfp4EstimateDebounceTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
             if Task.isCancelled { return }
@@ -369,8 +557,9 @@ final class QuantizationScreenVM {
                     modelPath: path,
                     tier: tier,
                     closedLoop: closedLoop,
-                    preserveMtp: preserve,
-                    sensitivityModelPath: sens
+                    preserveMtp: false,
+                    sensitivityModelPath: sens,
+                    dflash2Quant: dfq
                 )
                 guard let self, !Task.isCancelled, self.selectedModelPath == path else { return }
                 self.mivfp4Estimate = est
@@ -388,16 +577,30 @@ final class QuantizationScreenVM {
         lastError = nil
         lastSuccess = nil
         let sourceInfo = selectedSourceInfo
+        let effClosedLoop = isSelectedQuantizableMain ? mivfp4ClosedLoop : false
+        let effFwht64 = isSelectedQuantizableMain ? mivfp4Fwht64 : false
+        let effCompanion = isSelectedQuantizableMain
+            ? (companionDFlash2Path.isEmpty ? "none" : companionDFlash2Path)
+            : ""
         let body = MIVFP4StartRequest(
             modelPath: selectedModelPath,
             tier: mivfp4Tier,
-            closedLoop: mivfp4ClosedLoop,
-            preserveMtp: selectedHasMTP && preserveMtp,
-            sensitivityModelPath: sensitivityModelPath,
-            dflash2ModelPath: sourceInfo?.dflash2CompanionPath ?? ""
+            closedLoop: effClosedLoop,
+            fwht64: effFwht64,
+            preserveMtp: false,
+            sensitivityModelPath: isSelectedQuantizableMain ? sensitivityModelPath : "",
+            dflash2ModelPath: effCompanion,
+            dflash2Quant: dflash2Quant
         )
-        let displayName = sourceInfo?.name ?? selectedModelPath
-        let tierLabel = mivfp4Tier == "transcode" ? "MIVFP4 (无损转码)" : mivfp4Tier.uppercased()
+        let displayName = sourceInfo?.name ?? URL(fileURLWithPath: selectedModelPath).lastPathComponent
+        let tierLabel: String
+        if isSelectedTranscode {
+            tierLabel = "MIVFP4e (Transcode)"
+        } else if isSelectedDFlash2 {
+            tierLabel = "DFlash2 \(dflash2Quant.uppercased())"
+        } else {
+            tierLabel = mivfp4Tier.uppercased()
+        }
         Task { [weak self] in
             defer { Task { @MainActor [weak self] in self?.isStartingMivfp4 = false } }
             do {
@@ -405,7 +608,8 @@ final class QuantizationScreenVM {
                 await MainActor.run {
                     guard let self else { return }
                     if resp.success {
-                        self.lastSuccess = "已启动转换：\(displayName) → \(tierLabel)"
+                        self.lastSuccess = String(localized: "quant.success.started",
+                                                  defaultValue: "Quantization started: \(displayName) → \(tierLabel)")
                         self.scheduleSuccessClear()
                     } else {
                         self.lastError = String(localized: "quant.error.server_refused",
@@ -415,59 +619,6 @@ final class QuantizationScreenVM {
                 }
                 await self?.loadTasks()
                 self?.startPollingIfNeeded()
-            } catch {
-                await MainActor.run {
-                    self?.lastError = String(localized: "quant.error.start_failed",
-                                             defaultValue: "Failed to start: \(error)",
-                                             comment: "Banner error when starting a quant job throws. Placeholder is the underlying error")
-                }
-            }
-        }
-    }
-
-    func startQuantization(client: ModelToolsClient) {
-        guard !selectedModelPath.isEmpty, !isStarting else { return }
-        isStarting = true
-        lastError = nil
-        lastSuccess = nil
-        let body = OQStartRequest(
-            modelPath: selectedModelPath,
-            oqLevel: oqLevel,
-            groupSize: Self.groupSize,
-            sensitivityModelPath: sensitivityModelPath,
-            textOnly: textOnly,
-            dtype: dtype,
-            preserveMtp: selectedHasMTP && preserveMtp,
-            preserveNgramTable: selectedHasEngram && preserveNgram,
-            enhanced: enhanced,
-            hadamard: hadamardActive,
-            imatrixCachePath: imatrixCachePath.trimmingCharacters(in: .whitespacesAndNewlines),
-            imatrixReuseCache: imatrixReuseCache,
-            imatrixStrict: imatrixStrict
-        )
-        let displayName = models.first(where: { $0.path == selectedModelPath })?.name
-            ?? selectedModelPath
-        let levelLabel = ((oqLevel.rounded() == oqLevel)
-            ? "oQ\(Int(oqLevel))" : "oQ\(oqLevel)")
-            + variantSuffix
-        Task { [weak self] in
-            defer { Task { @MainActor [weak self] in self?.isStarting = false } }
-            do {
-                let resp = try await client.startOQQuantization(body)
-                await MainActor.run {
-                    guard let self else { return }
-                    if resp.success {
-                        self.lastSuccess = String(localized: "quant.success.started",
-                                                  defaultValue: "Quantization started: \(displayName) → \(levelLabel)",
-                                                  comment: "Success banner after a quant job starts. Placeholders: source model name, target oQ level")
-                        self.scheduleSuccessClear()
-                    } else {
-                        self.lastError = String(localized: "quant.error.server_refused",
-                                                defaultValue: "Server refused the request",
-                                                comment: "Banner error when the server returned success=false for a quant start")
-                    }
-                }
-                await self?.loadTasks()
             } catch {
                 await MainActor.run {
                     self?.lastError = String(localized: "quant.error.start_failed",

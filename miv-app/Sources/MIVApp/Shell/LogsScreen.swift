@@ -51,6 +51,7 @@ struct LogsScreen: View {
         .onChange(of: vm.lines) { _, _ in vm.bumpRefreshKey() }
         .onChange(of: vm.selectedFile) { _, _ in vm.bumpRefreshKey() }
         .onChange(of: service.logText) { _, _ in vm.load(service: service) }
+        .onChange(of: service.logRevision) { _, _ in vm.load(service: service) }
         .onChange(of: service.settings.mode) { _, _ in vm.load(service: service) }
     }
 

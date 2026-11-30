@@ -86,6 +86,11 @@ constexpr U32 selector_chunk = 256;
 constexpr U32 selector_stage1_chunks = 64;
 constexpr U32 selector_max_top_k = 32;
 
+bool is_supported_dflash_linear_format(std::string_view fmt) noexcept {
+  return fmt == "direct_bf16_v1" || fmt == "mxfp4_e2m1_g32_e8m0_v1" ||
+         affine_nax_bits(fmt) != 0u;
+}
+
 class DFlashBf16QkvCache {
 public:
   struct LayerEntry {
@@ -464,14 +469,83 @@ public:
       affine_nax_head_cache = AffineNaxCache::acquire(
           head_key, context, directory, get("zero"), {head});
     }
+    if (affine_nax_runtime_eligible(context, directory)) {
+      std::vector<MaterializedWeightView> draft_candidates;
+      auto consider_draft_nax = [&](const MaterializedWeightView &cand) {
+        if ((linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
+             is_oq_nax_pretiled_layout(cand.layout)) &&
+            affine_nax_weight_eligible(cand)) {
+          draft_candidates.push_back(cand);
+        }
+      };
+      consider_draft_nax(weight("fc.weight"));
+      for (U32 layer = 0; layer < config.layer_count; ++layer) {
+        const auto p = "layers." + std::to_string(layer) + ".";
+        for (const char *suffix :
+             {"self_attn.q_proj.weight", "self_attn.k_proj.weight",
+              "self_attn.v_proj.weight", "self_attn.o_proj.weight",
+              "mlp.gate_proj.weight", "mlp.up_proj.weight",
+              "mlp.down_proj.weight"}) {
+          consider_draft_nax(weight(p + suffix));
+        }
+      }
+      if (!draft_candidates.empty()) {
+        affine_nax_draft_cache = AffineNaxCache::acquire(
+            &weights, context, directory, get("zero"), draft_candidates);
+      }
+    }
     if ((affine_nax_head_cache && affine_nax_head_cache->active()) ||
+        (affine_nax_draft_cache && affine_nax_draft_cache->active()) ||
         (spinquant_r1_cache && spinquant_r1_cache->nax_active())) {
-      const U32 max_mp = affine_nax_mp(std::max<U32>(std::min(max_context, 1024U), 64U));
-      const U64 xs_bytes = mul(mul(max_mp, h / 64u), 4u);
+      const U32 max_mp =
+          affine_nax_mp(std::max<U32>(std::min(max_context, 1024U), 64U));
+      const U32 max_k =
+          (affine_nax_draft_cache && affine_nax_draft_cache->active())
+              ? std::max({h, q, config.intermediate_size,
+                          U32(config.target_layer_ids.size()) * h})
+              : h;
+      const U64 xs_bytes = mul(mul(max_mp, (max_k + 63u) / 64u), 4u);
       auto xs_buf = std::make_unique<MetalBuffer>(
           context.make_private_buffer(xs_bytes));
       affine_nax_xs = Ref{xs_buf.get(), 0, xs_bytes};
       buffers.push_back(std::move(xs_buf));
+    }
+    {
+      U32 max_fwht_backbone_k = 0u;
+      U32 max_fwht_ctx_k = 0u;
+      const auto fc_w = weight("fc.weight");
+      if (fc_w.has_fwht64()) {
+        max_fwht_ctx_k =
+            std::max(max_fwht_ctx_k, U32(config.target_layer_ids.size()) * h);
+      }
+      for (U32 layer = 0; layer < config.layer_count; ++layer) {
+        const auto p = "layers." + std::to_string(layer) + ".";
+        for (const char *suffix :
+             {"self_attn.q_proj.weight", "self_attn.k_proj.weight",
+              "self_attn.v_proj.weight", "self_attn.o_proj.weight",
+              "mlp.gate_proj.weight", "mlp.up_proj.weight",
+              "mlp.down_proj.weight"}) {
+          const auto lw = weight(p + suffix);
+          if (lw.has_fwht64()) {
+            const U32 lk = U32(lw.in_features);
+            max_fwht_backbone_k = std::max(max_fwht_backbone_k, lk);
+            if (std::string_view(suffix) == "self_attn.k_proj.weight" ||
+                std::string_view(suffix) == "self_attn.v_proj.weight") {
+              max_fwht_ctx_k = std::max(max_fwht_ctx_k, lk);
+            }
+          }
+        }
+      }
+      const U64 fwht_bytes = std::max(
+          mul(64ULL, mul(U64(max_fwht_backbone_k), 2ULL)),
+          mul(U64(std::min(max_context, 1024U)),
+              mul(U64(max_fwht_ctx_k), 2ULL)));
+      if (fwht_bytes > 0ULL) {
+        auto fwht_buf = std::make_unique<MetalBuffer>(
+            context.make_private_buffer(fwht_bytes));
+        fwht_rot_scratch = Ref{fwht_buf.get(), 0, fwht_bytes};
+        buffers.push_back(std::move(fwht_buf));
+      }
     }
     const auto install_icb = [&](Profile &installed) {
       if (context.capabilities().profile.compute_icb_eligible)
@@ -554,6 +628,7 @@ public:
       fnv1a_val(hash, w.row_start);
       fnv1a_val(hash, w.row_count);
       fnv1a_val(hash, w.in_features);
+      fnv1a_val(hash, w.has_fwht64());
       for (const auto &p : w.planes) {
         fnv1a_str(hash, p.kind);
         fnv1a_val(hash, p.bytes);
@@ -568,6 +643,7 @@ public:
         embedding.planes.front().buffer == head.planes.front().buffer &&
         embedding.planes.front().offset == head.planes.front().offset;
     fnv1a_val(wsig, tied_head);
+    fnv1a_val(wsig, affine_nax_draft_active());
     fnv1a_val(wsig, spinquant_r1_cache != nullptr);
     if (spinquant_r1_cache) {
       fnv_weight(wsig, spinquant_r1_cache->emb_unrot_w);
@@ -739,7 +815,8 @@ public:
                     explicit_t);
   }
   void linear_with_sums(Encoder &e, const std::string &name, Ref x, Ref y,
-                        U32 n, U32 k, Ref sums_ref) {
+                        U32 n, U32 k, Ref sums_ref,
+                        bool input_already_fwht64 = false) {
     const auto w = weight(name);
     if (linear_policy == LinearNumericPolicy::RowExactPortableV1 &&
         mxfp4_nax_active()) {
@@ -754,6 +831,25 @@ public:
         return;
       }
     }
+    if (affine_nax_draft_active() &&
+        (linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
+         is_oq_nax_pretiled_layout(w.layout))) {
+      if (const auto *tw = affine_nax_draft_cache->find(w.object_id);
+          tw && tw->n == n && tw->k == k) {
+        if (w.has_fwht64() && !input_already_fwht64) {
+          linear_affine_nax_fwht64(e, *tw, x, fwht_rot_scratch, affine_nax_xs,
+                                   y, std::nullopt, gpu_cores);
+        } else {
+          linear_affine_nax(e, *tw, x, affine_nax_xs, y, std::nullopt,
+                            gpu_cores);
+        }
+        e.record_weight(w, n, k, "affine_nax_m5_v1", "affine_nax_m5_v1", {},
+                        "linear_row_exact_portable_v1",
+                        affine_nax_group(e, *tw, std::nullopt, gpu_cores),
+                        true);
+        return;
+      }
+    }
     if (bf16_nax_enabled && bf16_nax_weight_eligible(w, n, k)) {
       linear_bf16_nax(e, w, x, y, n, k, std::nullopt, gpu_cores);
       return;
@@ -762,14 +858,138 @@ public:
         w, n, k, e.profile.capacity, context.capabilities().device_name,
         m4_short_routes, {}, linear_policy,
         context.capabilities().profile.probe.apple_gpu_family);
-    detail::forward::linear(e, w, x, y, n, k, sums_ref, get("zero"),
+    Ref x_leg = x;
+    const bool pretiled_inline_fwht =
+        (w.layout == "mx_nax_tiled_bk128_v1" ||
+         is_oq_nax_pretiled_layout(w.layout));
+    if (w.has_fwht64() && !input_already_fwht64 && !pretiled_inline_fwht) {
+      detail::forward::emit_fwht64_bf16(e, x, fwht_rot_scratch, k);
+      x_leg = fwht_rot_scratch;
+    }
+    detail::forward::linear(e, w, x_leg, y, n, k, sums_ref, get("zero"),
                             decision.route);
     e.record_weight(w, n, k, decision.route.family, decision.source,
                     decision.fallback_reason, decision.route.numeric_contract_id,
                     decision.route.row_exact_group, decision.route.row_exact);
   }
-  void linear(Encoder &e, const std::string &name, Ref x, Ref y, U32 n, U32 k) {
-    linear_with_sums(e, name, x, y, n, k, get("sums"));
+  void linear(Encoder &e, const std::string &name, Ref x, Ref y, U32 n, U32 k,
+              bool input_already_fwht64 = false) {
+    linear_with_sums(e, name, x, y, n, k, get("sums"), input_already_fwht64);
+  }
+  bool try_mivfp4_zram_concat(
+      Encoder &e, std::span<const MaterializedWeightView> parts,
+      std::span<const U32> part_ns, Ref x, Ref dst_concat, U32 k) {
+    if (!affine_nax_draft_active() || parts.size() < 2u || parts.size() > 4u ||
+        parts.size() != part_ns.size()) {
+      return false;
+    }
+    std::array<const TiledAffineWeight *, 4> tws{};
+    U32 total_n = 0u;
+    U32 x_tiles = 0u;
+    const U32 bits0 = affine_nax_bits(parts[0].format);
+    if (!is_mivfp4_bits(bits0)) {
+      return false;
+    }
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+      const auto &pw = parts[i];
+      if (pw.has_fwht64() ||
+          !(linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
+            is_oq_nax_pretiled_layout(pw.layout))) {
+        return false;
+      }
+      const auto *tw = affine_nax_draft_cache->find(pw.object_id);
+      if (tw == nullptr || tw->bits != bits0 || tw->bn != 16u ||
+          tw->n != part_ns[i] || tw->k != k ||
+          !affine_nax_mivfp4_zram_eligible(e, *tw) ||
+          (i + 1u < parts.size() && (tw->n % 16u) != 0u)) {
+        return false;
+      }
+      tws[i] = tw;
+      total_n += tw->n;
+      x_tiles += (tw->n + 15u) / 16u;
+    }
+    TiledAffineWeight virt = *tws[0];
+    virt.n = total_n;
+    virt.padded_n = x_tiles * 16u;
+    const U32 sel_t = nax_effective_select_t(e, std::nullopt);
+    const auto sel_exp = nax_effective_select_explicit_t(e, std::nullopt);
+    if (affine_nax_select_wide(virt, sel_t, sel_exp, gpu_cores) !=
+        NaxWidePrefillTile::none) {
+      return false;
+    }
+    linear_affine_nax_mivfp4_zram_concat4(
+        e, std::span<const TiledAffineWeight *const>(tws.data(), parts.size()),
+        x, dst_concat, std::nullopt, gpu_cores);
+    const std::string grp =
+        affine_nax_mivfp4_zram_concat4_group(e, *tws[0], total_n);
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+      e.record_weight(parts[i], part_ns[i], k, "affine_nax_m5_v1",
+                      "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1",
+                      grp, true);
+    }
+    return true;
+  }
+  bool try_affine_nax_swiglu_mlp(Encoder &e, const std::string &p,
+                                 Ref x_prepared, Ref y_product,
+                                 Ref y_projected, Ref sums_ref) {
+    if (!affine_nax_draft_active()) {
+      return false;
+    }
+    const auto gw_v = weight(p + "mlp.gate_proj.weight");
+    const auto uw_v = weight(p + "mlp.up_proj.weight");
+    const auto dw_v = weight(p + "mlp.down_proj.weight");
+    if (gw_v.has_fwht64() != uw_v.has_fwht64()) {
+      return false;
+    }
+    if (linear_policy != LinearNumericPolicy::RowExactPortableV1 &&
+        (!is_oq_nax_pretiled_layout(gw_v.layout) ||
+         !is_oq_nax_pretiled_layout(uw_v.layout))) {
+      return false;
+    }
+    const auto *gw = affine_nax_draft_cache->find(gw_v.object_id);
+    const auto *uw = affine_nax_draft_cache->find(uw_v.object_id);
+    if (gw == nullptr || uw == nullptr || gw->bits != uw->bits ||
+        gw->bn != 16u || uw->bn != 16u ||
+        gw->n != config.intermediate_size || gw->k != h ||
+        uw->n != config.intermediate_size || uw->k != h ||
+        gw->split_k != uw->split_k) {
+      return false;
+    }
+    const auto *dw = affine_nax_draft_cache->find(dw_v.object_id);
+    const U32 sel_t = nax_effective_select_t(e, std::nullopt);
+    const auto sel_exp = nax_effective_select_explicit_t(e, std::nullopt);
+    const bool can_fuse_fwht_out =
+        dw != nullptr && dw_v.has_fwht64() && !gw_v.has_fwht64() &&
+        !uw_v.has_fwht64() && (config.intermediate_size % 64u) == 0u &&
+        dw->n == h && dw->k == config.intermediate_size &&
+        (linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
+         is_oq_nax_pretiled_layout(dw_v.layout)) &&
+        affine_nax_mivfp4_zram_eligible(e, *gw) &&
+        affine_nax_mivfp4_zram_eligible(e, *uw) &&
+        affine_nax_mivfp4_zram_eligible(e, *dw) &&
+        affine_nax_select_wide(*gw, sel_t, sel_exp, gpu_cores) ==
+            NaxWidePrefillTile::none &&
+        affine_nax_select_wide(*dw, sel_t, sel_exp, gpu_cores) ==
+            NaxWidePrefillTile::none;
+    Ref x_in = x_prepared;
+    if (gw_v.has_fwht64()) {
+      detail::forward::emit_fwht64_bf16(e, x_prepared, fwht_rot_scratch, h);
+      x_in = fwht_rot_scratch;
+    }
+    linear_affine_nax_swiglu(e, *gw, *uw, x_in, affine_nax_xs, y_product,
+                             gpu_cores, std::nullopt, 0u, 0u, 0u,
+                             can_fuse_fwht_out);
+    const std::string grp = affine_nax_group(
+        e, *gw, std::nullopt, gpu_cores, uw->group_size);
+    e.record_weight(gw_v, config.intermediate_size, h, "affine_nax_m5_v1",
+                    "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1", grp,
+                    true);
+    e.record_weight(uw_v, config.intermediate_size, h, "affine_nax_m5_v1",
+                    "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1", grp,
+                    true);
+    linear_with_sums(e, p + "mlp.down_proj.weight", y_product, y_projected, h,
+                     config.intermediate_size, sums_ref, can_fuse_fwht_out);
+    return true;
   }
   void norm(Encoder &e, const std::string &name, Ref x, Ref y) {
     U32 rows = e.profile.capacity;
@@ -816,9 +1036,9 @@ public:
   U64 encode_context_body(Encoder &e, U32 capacity) {
     e.begin_stage("draft_context_projection");
     const U32 feature_width = h * U32(config.target_layer_ids.size());
-    if (weight("fc.weight").format != "direct_bf16_v1")
+    if (!is_supported_dflash_linear_format(weight("fc.weight").format))
       throw std::invalid_argument(
-          "DFlash incremental FC requires BF16 weights");
+          "DFlash incremental FC weight format unsupported");
     U64 gather_offset = 0;
     if ((feature_width & 7u) == 0u) {
       const U32 vec_width = feature_width >> 3u;
@@ -852,16 +1072,29 @@ public:
       const auto prefix = "layers." + std::to_string(layer) + ".";
       const auto kw = weight(prefix + "self_attn.k_proj.weight");
       const auto vw = weight(prefix + "self_attn.v_proj.weight");
-      if (kw.format != "direct_bf16_v1" || vw.format != "direct_bf16_v1")
+      if (!is_supported_dflash_linear_format(kw.format) ||
+          !is_supported_dflash_linear_format(vw.format))
         throw std::invalid_argument(
-            "DFlash incremental KV requires BF16 weights");
+            "DFlash incremental KV weight format unsupported");
+      const std::array<MaterializedWeightView, 2> kv_parts{kw, vw};
+      const std::array<U32, 2> kv_ns{kv, kv};
+      bool did_fused_kv = false;
       if (const auto *qkv_entry =
               (dflash_qkv_cache ? dflash_qkv_cache->find(layer) : nullptr);
           qkv_entry && (!mxfp4_nax_active() ||
                         (!mxfp4_nax_cache->find(kw.object_id) &&
-                         !mxfp4_nax_cache->find(vw.object_id)))) {
+                         !mxfp4_nax_cache->find(vw.object_id))) &&
+          (!affine_nax_draft_active() ||
+           (!affine_nax_draft_cache->find(kw.object_id) &&
+            !affine_nax_draft_cache->find(vw.object_id)))) {
         emit_bf16_nax_fused(e, qkv_entry->kv_data, {{kw, kv}, {vw, kv}},
                             get("context_norm"), ctx_kv, 2u * kv, h);
+        did_fused_kv = true;
+      } else if (try_mivfp4_zram_concat(e, kv_parts, kv_ns,
+                                        get("context_norm"), ctx_kv, h)) {
+        did_fused_kv = true;
+      }
+      if (did_fused_kv) {
         auto &rope_append = e.emit(
             "dflash_forward", "omlx_m5_draft_context_rope_cache_append",
             {.width = 32, .height = U64(capacity) * config.key_value_heads},
@@ -926,16 +1159,29 @@ public:
       const auto qw_v = weight(p + "self_attn.q_proj.weight");
       const auto kw_v = weight(p + "self_attn.k_proj.weight");
       const auto vw_v = weight(p + "self_attn.v_proj.weight");
+      const U32 qkv_stride = q + 2u * kv;
+      const std::array<MaterializedWeightView, 3> qkv_parts{qw_v, kw_v, vw_v};
+      const std::array<U32, 3> qkv_ns{q, kv, kv};
+      bool did_fused_qkv = false;
       if (const auto *qkv_entry =
               (dflash_qkv_cache ? dflash_qkv_cache->find(layer) : nullptr);
           qkv_entry && (!mxfp4_nax_active() ||
                         (!mxfp4_nax_cache->find(qw_v.object_id) &&
                          !mxfp4_nax_cache->find(kw_v.object_id) &&
-                         !mxfp4_nax_cache->find(vw_v.object_id)))) {
-        const U32 qkv_stride = q + 2u * kv;
+                         !mxfp4_nax_cache->find(vw_v.object_id))) &&
+          (!affine_nax_draft_active() ||
+           (!affine_nax_draft_cache->find(qw_v.object_id) &&
+            !affine_nax_draft_cache->find(kw_v.object_id) &&
+            !affine_nax_draft_cache->find(vw_v.object_id)))) {
         emit_bf16_nax_fused(e, qkv_entry->qkv_data,
                             {{qw_v, q}, {kw_v, kv}, {vw_v, kv}},
                             get("prepared"), qkv_buf, qkv_stride, h);
+        did_fused_qkv = true;
+      } else if (try_mivfp4_zram_concat(e, qkv_parts, qkv_ns, get("prepared"),
+                                        qkv_buf, h)) {
+        did_fused_qkv = true;
+      }
+      if (did_fused_qkv) {
         const U64 total_qk_heads =
             U64(8) * (config.query_heads + config.key_value_heads);
         const U64 qk_rope_tgs = (total_qk_heads + 3ULL) / 4ULL;
@@ -1039,6 +1285,11 @@ public:
                           true);
           did_fused_mlp = true;
         }
+      }
+      if (!did_fused_mlp &&
+          try_affine_nax_swiglu_mlp(e, p, get("prepared"), get("product"),
+                                    get("projected"), get("sums"))) {
+        did_fused_mlp = true;
       }
       if (!did_fused_mlp && bf16_nax_enabled &&
           bf16_nax_weight_eligible(gw_v, config.intermediate_size, h) &&
@@ -1255,7 +1506,8 @@ public:
             .gather_ring_offset = gather_ring_off,
             .keyed_sampling_offset = keyed_off};
   }
-  std::pair<MetalSubmission, U32> update_context(U32 count, U32 position,
+  std::pair<MetalSubmission, U32> update_context(U32 count, U32 abs_position,
+                                                 U32 local_position,
                                                  bool use_icb) {
     auto found = std::find_if(context_profiles.begin(), context_profiles.end(),
                               [count](const ContextProfile &p) {
@@ -1264,8 +1516,13 @@ public:
     if (found == context_profiles.end())
       throw std::out_of_range("DFlash context update capacity");
     auto &selected = found->profile;
+    const U64 gather_base_off = found->gather_ring_offset - 12ULL;
     for (const auto &patch : selected.patches) {
-      const U32 value = patch.position ? position : count * patch.multiplier;
+      const U32 value =
+          patch.position
+              ? ((patch.offset == gather_base_off) ? abs_position
+                                                   : local_position)
+              : count * patch.multiplier;
       std::memcpy(selected.parameter_data.data() + patch.offset +
                       patch.word * 4,
                   &value, 4);
@@ -1384,9 +1641,9 @@ public:
     if (skey.has_ctx) {
       e.begin_stage("packed_draft_context_projection");
       const U32 feature_width = h * U32(config.target_layer_ids.size());
-      if (weight("fc.weight").format != "direct_bf16_v1")
+      if (!is_supported_dflash_linear_format(weight("fc.weight").format))
         throw std::invalid_argument(
-            "DFlash incremental FC requires BF16 weights");
+            "DFlash incremental FC weight format unsupported");
       out.gather_offsets.resize(B);
       for (U32 b = 0; b < B; ++b) {
         const auto &sp = *skey.slots[b];
@@ -1428,18 +1685,27 @@ public:
         const auto prefix = "layers." + std::to_string(layer) + ".";
         const auto kw = weight(prefix + "self_attn.k_proj.weight");
         const auto vw = weight(prefix + "self_attn.v_proj.weight");
-        if (kw.format != "direct_bf16_v1" || vw.format != "direct_bf16_v1")
+        if (!is_supported_dflash_linear_format(kw.format) ||
+            !is_supported_dflash_linear_format(vw.format))
           throw std::invalid_argument(
-              "DFlash incremental KV requires BF16 weights");
+              "DFlash incremental KV weight format unsupported");
         const auto *qkv_entry =
             (dflash_qkv_cache ? dflash_qkv_cache->find(layer) : nullptr);
-        const bool fused_kv =
-            qkv_entry && (!mxfp4_nax_active() ||
+        const std::array<MaterializedWeightView, 2> kv_parts{kw, vw};
+        const std::array<U32, 2> kv_ns{kv, kv};
+        bool fused_kv = false;
+        if (qkv_entry && (!mxfp4_nax_active() ||
                           (!mxfp4_nax_cache->find(kw.object_id) &&
-                           !mxfp4_nax_cache->find(vw.object_id)));
-        if (fused_kv) {
+                           !mxfp4_nax_cache->find(vw.object_id))) &&
+            (!affine_nax_draft_active() ||
+             (!affine_nax_draft_cache->find(kw.object_id) &&
+              !affine_nax_draft_cache->find(vw.object_id)))) {
           emit_bf16_nax_fused(e, qkv_entry->kv_data, {{kw, kv}, {vw, kv}},
                               get("context_norm"), ctx_kv, 2u * kv, h);
+          fused_kv = true;
+        } else if (try_mivfp4_zram_concat(e, kv_parts, kv_ns,
+                                          get("context_norm"), ctx_kv, h)) {
+          fused_kv = true;
         } else {
           linear_with_sums(e, prefix + "self_attn.k_proj.weight",
                            get("context_norm"), ctx_k_fallback, kv, h, sums_ref);
@@ -1573,16 +1839,29 @@ public:
       const auto qw_v = weight(p + "self_attn.q_proj.weight");
       const auto kw_v = weight(p + "self_attn.k_proj.weight");
       const auto vw_v = weight(p + "self_attn.v_proj.weight");
+      const U32 qkv_stride = q + 2u * kv;
+      const std::array<MaterializedWeightView, 3> qkv_parts{qw_v, kw_v, vw_v};
+      const std::array<U32, 3> qkv_ns{q, kv, kv};
+      bool did_fused_qkv = false;
       if (const auto *qkv_entry =
               (dflash_qkv_cache ? dflash_qkv_cache->find(layer) : nullptr);
           qkv_entry && (!mxfp4_nax_active() ||
                         (!mxfp4_nax_cache->find(qw_v.object_id) &&
                          !mxfp4_nax_cache->find(kw_v.object_id) &&
-                         !mxfp4_nax_cache->find(vw_v.object_id)))) {
-        const U32 qkv_stride = q + 2u * kv;
+                         !mxfp4_nax_cache->find(vw_v.object_id))) &&
+          (!affine_nax_draft_active() ||
+           (!affine_nax_draft_cache->find(qw_v.object_id) &&
+            !affine_nax_draft_cache->find(kw_v.object_id) &&
+            !affine_nax_draft_cache->find(vw_v.object_id)))) {
         emit_bf16_nax_fused(e, qkv_entry->qkv_data,
                             {{qw_v, q}, {kw_v, kv}, {vw_v, kv}},
                             pb_get("pb_prepared"), qkv_buf, qkv_stride, h);
+        did_fused_qkv = true;
+      } else if (try_mivfp4_zram_concat(e, qkv_parts, qkv_ns,
+                                        pb_get("pb_prepared"), qkv_buf, h)) {
+        did_fused_qkv = true;
+      }
+      if (did_fused_qkv) {
         const U64 total_qk_heads =
             U64(total_rows) * (config.query_heads + config.key_value_heads);
         const U64 qk_rope_tgs = (total_qk_heads + 3ULL) / 4ULL;
@@ -1731,6 +2010,12 @@ public:
                           true);
           did_fused_mlp = true;
         }
+      }
+      if (!did_fused_mlp &&
+          try_affine_nax_swiglu_mlp(e, p, pb_get("pb_prepared"),
+                                    pb_get("pb_product"),
+                                    pb_get("pb_projected"), sums_ref)) {
+        did_fused_mlp = true;
       }
       if (!did_fused_mlp && bf16_nax_enabled &&
           bf16_nax_weight_eligible(gw_v, config.intermediate_size, h) &&
@@ -1978,8 +2263,42 @@ public:
   };
   std::vector<CachedContextSlot> cached_slots;
   U32 frontier = 0;
+  U32 rope_base = 0;
+  static constexpr U32 kLocalRopeReanchorHorizon = 32768U;
+
+  void ensure_local_rope_anchor(U32 context_tokens, U32 first) noexcept {
+    const U32 ring_cap = std::min(max_context, config.sliding_window);
+    const U32 native_cap = config.max_position_embeddings;
+    if (context_tokens <= native_cap) {
+      if (rope_base != 0U) {
+        rope_base = 0U;
+        frontier = first;
+        std::ranges::fill(cached_slots, CachedContextSlot{});
+      }
+      return;
+    }
+    const U32 horizon = std::min<U32>(
+        kLocalRopeReanchorHorizon,
+        std::max<U32>(native_cap, 2U * std::max<U32>(1U, ring_cap)));
+    const bool need_reanchor =
+        (rope_base == 0U) || (first < rope_base) ||
+        (context_tokens < rope_base) ||
+        (context_tokens - rope_base > horizon);
+    if (need_reanchor) {
+      const U32 new_base =
+          (ring_cap > 0U) ? ((first / ring_cap) * ring_cap) : first;
+      if (new_base != rope_base) {
+        rope_base = new_base;
+        frontier = first;
+        std::ranges::fill(cached_slots, CachedContextSlot{});
+      }
+    }
+  }
   bool mxfp4_nax_active() const {
     return mxfp4_nax_cache && mxfp4_nax_cache->active();
+  }
+  bool affine_nax_draft_active() const {
+    return affine_nax_draft_cache && affine_nax_draft_cache->active();
   }
   bool bf16_nax_enabled = false;
   bool selector_nax_f32_enabled = false;
@@ -1988,7 +2307,9 @@ public:
   std::shared_ptr<Mxfp4NaxCache> mxfp4_nax_cache;
   Ref f16_scratch, f16_mid, f16_row_scale, f16_ones_scale;
   std::shared_ptr<AffineNaxCache> affine_nax_head_cache;
+  std::shared_ptr<AffineNaxCache> affine_nax_draft_cache;
   Ref affine_nax_xs;
+  Ref fwht_rot_scratch;
   std::shared_ptr<DFlashSpinQuantR1Cache> spinquant_r1_cache;
 };
 std::atomic<U64> DFlashForward::Impl::next_owner_id_{1ULL};
@@ -2027,6 +2348,7 @@ void DFlashForward::set_target_feature_ring(U32 ring_rows) {
   if (p.feature_ring_rows != ring_rows) {
     p.feature_ring_rows = ring_rows;
     p.frontier = 0;
+    p.rope_base = 0;
     p.cached_epoch = 0;
     std::ranges::fill(p.cached_slots, Impl::CachedContextSlot{});
   }
@@ -2098,6 +2420,8 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
   const U32 first = context_tokens >= c.sliding_window
                         ? context_tokens - c.sliding_window + 1
                         : 0;
+  p.ensure_local_rope_anchor(context_tokens, first);
+  const U32 local_ctx = context_tokens - p.rope_base;
   const U64 row_bytes = p.feature_row_bytes;
   const U32 cache_cap = U32(p.cached_slots.size());
   const auto physical_row = [&](U32 pos) -> U32 {
@@ -2151,7 +2475,8 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
         remaining - count <= max_fused_cap) {
       // Natural leftover <= 8 will be fused below.
     }
-    auto [submission, capacity] = p.update_context(count, begin, use_icb);
+    auto [submission, capacity] =
+        p.update_context(count, begin, begin - p.rope_base, use_icb);
     result.submission.timing.gpu_ms += submission.timing.gpu_ms;
     result.submission.dispatch_count += submission.dispatch_count;
     result.context_rows_launched += capacity;
@@ -2194,9 +2519,14 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
       throw std::out_of_range("DFlash fused context update capacity");
     auto &fp = *found;
     auto &fprof = fp.profile;
+    const U64 gather_base_off = fp.gather_ring_offset - 12ULL;
+    const U32 local_begin = begin - p.rope_base;
     for (std::size_t idx = 0; idx < fp.context_patch_count; ++idx) {
       const auto &patch = fprof.patches[idx];
-      const U32 value = patch.position ? begin : rem * patch.multiplier;
+      const U32 value =
+          patch.position
+              ? ((patch.offset == gather_base_off) ? begin : local_begin)
+              : rem * patch.multiplier;
       std::memcpy(fprof.parameter_data.data() + patch.offset + patch.word * 4,
                   &value, 4);
     }
@@ -2205,8 +2535,7 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
     for (std::size_t idx = fp.context_patch_count; idx < fprof.patches.size();
          ++idx) {
       const auto &patch = fprof.patches[idx];
-      const U32 value =
-          patch.position ? context_tokens : width * patch.multiplier;
+      const U32 value = patch.position ? local_ctx : width * patch.multiplier;
       std::memcpy(fprof.parameter_data.data() + patch.offset + patch.word * 4,
                   &value, 4);
     }
@@ -2235,7 +2564,7 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
 
   auto &profile = cpu_selector ? p.cpu_profile : p.profile;
   for (const auto &patch : profile.patches) {
-    U32 value = patch.position ? context_tokens : width * patch.multiplier;
+    U32 value = patch.position ? local_ctx : width * patch.multiplier;
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &value, 4);
   }
@@ -2504,6 +2833,8 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
     const U32 first = sl.context_tokens >= c.sliding_window
                           ? sl.context_tokens - c.sliding_window + 1
                           : 0;
+    sp.ensure_local_rope_anchor(sl.context_tokens, first);
+    positions[b] = sl.context_tokens - sp.rope_base;
     const U64 row_bytes = sp.feature_row_bytes;
     const U32 cache_cap = U32(sp.cached_slots.size());
     const auto physical_row = [&](U32 pos) -> U32 {
@@ -2547,7 +2878,8 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
     while (begin < sl.context_tokens && sl.context_tokens - begin > 8U) {
       const U32 remaining = sl.context_tokens - begin;
       const U32 count = std::min({1024U, remaining, c.sliding_window});
-      auto [submission, capacity] = sp.update_context(count, begin, use_icb);
+      auto [submission, capacity] =
+          sp.update_context(count, begin, begin - sp.rope_base, use_icb);
       res.submission.timing.gpu_ms += submission.timing.gpu_ms;
       res.submission.dispatch_count += submission.dispatch_count;
       res.context_rows_launched += capacity;
@@ -2599,7 +2931,7 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
             .tokens = rems[b],
             .kv_heads = c.key_value_heads,
             .dim = c.head_dim,
-            .position = begins[b],
+            .position = begins[b] - sp.rope_base,
             .capacity = ring_cap,
             .epsilon = c.epsilon,
             .theta = c.rope_theta,
@@ -2929,14 +3261,47 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
   return batch_out;
 }
 void DFlashForward::retain_frontier(U32 frontier_rows, U64 epoch) noexcept {
-  impl_->frontier = frontier_rows;
-  impl_->target_epoch = epoch;
-  impl_->cached_epoch = epoch;
+  auto &p = *impl_;
+  if (frontier_rows < p.rope_base ||
+      (p.rope_base != 0U && frontier_rows <= p.config.max_position_embeddings)) {
+    p.rope_base = 0U;
+    p.frontier = 0U;
+    std::ranges::fill(p.cached_slots, Impl::CachedContextSlot{});
+  } else {
+    p.frontier = frontier_rows;
+  }
+  p.target_epoch = epoch;
+  p.cached_epoch = epoch;
+}
+void DFlashForward::align_after_target_kv_update(U32 logical_rope_tokens,
+                                                 U64 feature_epoch) noexcept {
+  auto &p = *impl_;
+  // DFlash2's sliding_window ring buffer is indexed purely by monotonic
+  // logical_rope_tokens and reads target feature_history (not main-model KV).
+  // Intra-session KV compaction leaves feature_epoch unchanged and logical
+  // position monotonic, so the draft ring buffer stays 100% isolated & intact.
+  // Only reset/re-align if a full-session restore changed feature_epoch or
+  // rewound logical_rope_tokens below cached frontier.
+  if (logical_rope_tokens < p.frontier ||
+      (feature_epoch != 0ULL && p.cached_epoch != 0ULL &&
+       p.cached_epoch != feature_epoch)) {
+    p.frontier = 0U;
+    p.rope_base = 0U;
+    p.cached_epoch = feature_epoch;
+    p.target_epoch = feature_epoch;
+    std::ranges::fill(p.cached_slots, Impl::CachedContextSlot{});
+    return;
+  }
+  p.target_epoch = feature_epoch;
 }
 void DFlashForward::reset() {
   impl_->frontier = 0;
+  impl_->rope_base = 0;
   impl_->cached_epoch = 0;
   std::ranges::fill(impl_->cached_slots, Impl::CachedContextSlot{});
 }
 U32 DFlashForward::cached_context() const { return impl_->frontier; }
+U32 DFlashForward::rope_anchor_base() const noexcept {
+  return impl_->rope_base;
+}
 } // namespace omlx::m5

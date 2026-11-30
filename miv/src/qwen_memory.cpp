@@ -55,7 +55,8 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
                          bool enable_w4a8_workspace,
                          bool enable_minference_workspace,
                          bool enable_sage2_kv_workspace,
-                         bool enable_w4a4_workspace) {
+                         bool enable_w4a4_workspace,
+                         bool allow_decoupled_kv_pool) {
   const bool has_gdn = c.linear_attention_layers() > 0;
   const bool has_mla = c.mla_attention_layers() > 0;
   const U32 max_ws_rows = c.num_experts > 1 ? 4096U : 2048U;
@@ -169,6 +170,23 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
     tensor("mla_latent_ctx", mla_h_latent);
   }
   tensor("mixer", std::max({q, gv, mla_v}));
+  const U64 logical_pages = (U64(max_context) + 63ULL) / 64ULL;
+  const U32 physical_pages = [&]() -> U32 {
+    if (allow_decoupled_kv_pool && kv_pool_pages > 0U) {
+      return kv_pool_pages;
+    }
+    if (logical_pages + 1 > UINT32_MAX)
+      throw std::overflow_error("Qwen KV physical page count overflow");
+    const U32 min_pages = U32(logical_pages + 1);
+    return kv_pool_pages ? std::max<U32>(min_pages, kv_pool_pages) : min_pages;
+  }();
+  const bool decoupled_pool =
+      allow_decoupled_kv_pool && kv_pool_pages > 0U &&
+      U64(physical_pages) < logical_pages;
+  const U64 effective_kv_tokens =
+      decoupled_pool
+          ? std::min<U64>(U64(max_context), multiply(U64(physical_pages), 64ULL))
+          : U64(max_context);
   if (split_attention) {
     const bool strict_two_pass_attn = []() {
       const char *val = std::getenv("OMLX_M5_STRICT_TWO_PASS_ATTN");
@@ -180,7 +198,7 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
     }();
     const bool bf16_two_pass =
         exact_attention && !affine4_kv && strict_two_pass_attn;
-    const U64 raw_splits = (U64(max_context) + 511ULL) / 512ULL;
+    const U64 raw_splits = (effective_kv_tokens + 511ULL) / 512ULL;
     const U64 max_splits =
         (!affine4_kv && !bf16_two_pass) ? std::min<U64>(256ULL, raw_splits)
                                         : raw_splits;
@@ -290,7 +308,8 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
       return std::max<U64>(1ULL, (eff_t + bm_tok - 1ULL) / bm_tok);
     };
     const U64 max_kv_blocks =
-        std::min<U64>(8192ULL, std::max<U64>(128ULL, (U64(max_context) + 31ULL) / 32ULL));
+        std::min<U64>(8192ULL,
+                      std::max<U64>(128ULL, (effective_kv_tokens + 31ULL) / 32ULL));
     const U64 max_q_blocks = q_blocks_for(U64(workspace_rows), 2ULL);
     const U64 split_count =
         std::clamp<U64>((max_kv_blocks + 127ULL) / 128ULL, 1ULL, 64ULL);
@@ -317,7 +336,8 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
       c.head_dim == 256) {
     const auto align256 = [](U64 x) noexcept { return (x + 255ULL) & ~255ULL; };
     const U64 kvh = positive(c.num_key_value_heads);
-    const U64 max_kv_blocks = std::max<U64>(1ULL, (U64(max_context) + 31ULL) / 32ULL);
+    const U64 max_kv_blocks =
+        std::max<U64>(1ULL, (effective_kv_tokens + 31ULL) / 32ULL);
     const U64 pad_kv_blocks = (max_kv_blocks + 15ULL) & ~15ULL;
     const U64 k_int8_bytes =
         align256(multiply(multiply(kvh, max_kv_blocks), 4ULL * 32ULL * 64ULL));
@@ -340,14 +360,7 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
   append("moe_tg_done_buf",
          std::max<U64>(512ULL,
                        multiply(add(U64(c.num_hidden_layers), 16ULL), 32ULL)));
-  const U64 logical_pages = (U64(max_context) + 63) / 64;
-  const U32 physical_pages = [&]() -> U32 {
-    if (logical_pages + 1 > UINT32_MAX)
-      throw std::overflow_error("Qwen KV physical page count overflow");
-    const U32 min_pages = U32(logical_pages + 1);
-    return kv_pool_pages ? std::max<U32>(min_pages, kv_pool_pages) : min_pages;
-  }();
-  if (c.full_attention_layers() > 0)
+  if (c.full_attention_layers() > 0 || (has_mla && decoupled_pool))
     append("kv_page_table", multiply(logical_pages, 4), true);
   const KvStorageFormat kv_fmt =
       affine4_kv ? KvStorageFormat::Affine4Group128 : KvStorageFormat::BFloat16;
@@ -362,7 +375,10 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
       append(prefix + ".1", kv_bytes, true);
     } else if (c.layer_types[layer] == LayerType::mla_attention) {
       const U64 mla_cache_bytes =
-          multiply(multiply(U64(max_context), mla_latent), 2ULL);
+          decoupled_pool
+              ? multiply(multiply(U64(physical_pages), 64ULL),
+                         multiply(mla_latent, 2ULL))
+              : multiply(multiply(U64(max_context), mla_latent), 2ULL);
       append(prefix + ".0", mla_cache_bytes, true, true);
       append(prefix + ".1", 256ULL, true, true);
     } else {

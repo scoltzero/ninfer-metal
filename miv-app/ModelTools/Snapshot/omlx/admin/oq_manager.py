@@ -268,13 +268,18 @@ class OQManager:
                             size = _safetensors_size(path)
                             if size == 0:
                                 continue
-                            # Skip models without model_type — MLX needs it to
-                            # resolve the model class, so quantizing them would
-                            # produce an unloadable checkpoint.
+                            # Skip models without model_type — except DFlash2 draft
+                            # checkpoints, which identify themselves via dflash_config
+                            # or DFlash2DraftModel in architectures.
+                            archs = [str(a) for a in (config.get("architectures") or [])]
+                            is_dflash = bool(
+                                config.get("dflash_config")
+                                or any("DFlash" in a for a in archs)
+                            )
                             mt = config.get("model_type", "") or config.get(
                                 "text_config", {}
                             ).get("model_type", "")
-                            if not mt:
+                            if not mt and not is_dflash:
                                 continue
                             tc = config.get("text_config", {})
                             is_v41 = config.get("model_type") == "deepseek_v41"
@@ -287,8 +292,7 @@ class OQManager:
                                 "source_repo_id": source_repo_id,
                                 "size": size,
                                 "size_formatted": _format_size(size),
-                                "model_type": config.get("model_type", "")
-                                or tc.get("model_type", ""),
+                                "model_type": mt or ("dflash2" if is_dflash else ""),
                                 "is_quantized": "quantization" in config
                                 or "omlx_deepseek_v41" in config,
                                 # Treat vision_config / vit_config / mm_vision_tower as VLM
@@ -311,11 +315,21 @@ class OQManager:
                             )
 
                             info.update(classify_source_for_ui(path))
-                            info["dflash2_companion_path"] = find_companion_dflash2_dir(
-                                path, self._model_dirs, config
+                            info["dflash2_companion_path"] = (
+                                ""
+                                if is_dflash
+                                else find_companion_dflash2_dir(
+                                    path, self._model_dirs, config
+                                )
                             )
                             # Keep is_quantized truthful for FP8 / MXFP4 / NVFP4 checkpoints using quantization_config
-                            if info.get("mivfp4_source_kind") in ("fp8", "mxfp4", "nvfp4"):
+                            if info.get("mivfp4_source_kind") in (
+                                "fp8",
+                                "mxfp4",
+                                "nvfp4",
+                                "mxfp4_fp8",
+                                "nvfp4_fp8",
+                            ):
                                 info["is_quantized"] = True
                             all_models.append(info)
                             if validate_quantizable(config) and info.get("mivfp4_source_kind") == "full_precision":
@@ -645,6 +659,7 @@ class OQManager:
         closed_loop: bool = True,
         preserve_mtp: bool = False,
         sensitivity_model_path: str = "",
+        dflash2_quant: str = "q8",
     ) -> dict:
         return self._mivfp4_mgr().estimate(
             model_path=model_path,
@@ -652,6 +667,7 @@ class OQManager:
             closed_loop=closed_loop,
             preserve_mtp=preserve_mtp,
             sensitivity_model_path=sensitivity_model_path,
+            dflash2_quant=dflash2_quant,
         )
 
     async def start_mivfp4_quantization(
@@ -659,17 +675,21 @@ class OQManager:
         model_path: str,
         tier: str = "mivfp4e",
         closed_loop: bool = True,
+        fwht64: Optional[bool] = None,
         preserve_mtp: bool = False,
         sensitivity_model_path: str = "",
         dflash2_model_path: str = "",
+        dflash2_quant: str = "q8",
     ) -> QuantTask:
         return await self._mivfp4_mgr().start_job(
             model_path=model_path,
             tier=tier,
             closed_loop=closed_loop,
+            fwht64=fwht64,
             preserve_mtp=preserve_mtp,
             sensitivity_model_path=sensitivity_model_path,
             dflash2_model_path=dflash2_model_path,
+            dflash2_quant=dflash2_quant,
         )
 
     @property

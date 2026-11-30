@@ -693,6 +693,24 @@ struct UdsSidecarBackend::Impl {
         {"memory_budget_bytes", lo.memory_budget_bytes},
         {"lora_adapter", lo.lora_adapter},
         {"lora_mode", lo.lora_mode.empty() ? std::string("merge") : lo.lora_mode},
+        {"kv_accel_mode",
+         std::string(kv_accel_mode_to_string(lo.kv_accel_mode))},
+        {"actkv_budget_tokens", lo.actkv_budget_tokens},
+        {"actkv_reserve_tokens", lo.actkv_reserve_tokens},
+        {"actkv_sink_pages", lo.actkv_sink_pages},
+        {"actkv_adaptive_budget", lo.actkv_adaptive_budget},
+        {"actkv_lrfu_decay", static_cast<double>(lo.actkv_lrfu_decay)},
+        {"kvmem_disk_path", lo.kvmem_disk_path},
+        {"kvmem_disk_gb", lo.kvmem_disk_gb},
+        {"kvmem_recall_top_pages", lo.kvmem_recall_top_pages},
+        {"rope_scaling_mode",
+         std::string(rope_scaling_mode_to_string(lo.rope_scaling_mode))},
+        {"rope_yarn_factor", lo.rope_yarn_factor},
+        {"rope_yarn_original_max_position_embeddings",
+         lo.rope_yarn_original_max_position_embeddings},
+        {"rope_yarn_beta_fast", lo.rope_yarn_beta_fast},
+        {"rope_yarn_beta_slow", lo.rope_yarn_beta_slow},
+        {"rope_yarn_mscale", lo.rope_yarn_mscale},
         {"speculative",
          {
              {"backend",
@@ -1255,6 +1273,75 @@ StatsReport UdsSidecarBackend::stats() const {
       read_u64_field(res, "prefill_ane_offload_tokens");
   st.prefill_ane_fallback_tokens =
       read_u64_field(res, "prefill_ane_fallback_tokens");
+  if (const auto it = res.find("kv_arch_adapter");
+      it != res.end() && it->is_string()) {
+    st.kv_arch_adapter = it->get<std::string>();
+    st.kv_arch_adapter_reported = true;
+  }
+  if (const auto it = res.find("kv_accel_mode");
+      it != res.end() && it->is_string()) {
+    st.kv_accel_mode = it->get<std::string>();
+  } else {
+    st.kv_accel_mode =
+        kv_accel_mode_to_string(impl_->options.load_options.kv_accel_mode);
+  }
+  if (const auto it = res.find("kv_accel_mode_effective");
+      it != res.end() && it->is_string()) {
+    st.kv_accel_mode_effective = it->get<std::string>();
+    st.kv_accel_effective_reported = !st.kv_accel_mode_effective.empty();
+  }
+  if (const auto it = res.find("kv_accel_active");
+      it != res.end() && it->is_boolean()) {
+    st.kv_accel_active = it->get<bool>();
+    st.kv_accel_active_reported = true;
+  }
+  if (const auto it = res.find("kv_accel_inactive_reason");
+      it != res.end() && it->is_string()) {
+    st.kv_accel_inactive_reason = it->get<std::string>();
+    st.kv_accel_reason_reported = true;
+  }
+  const auto has_u64_field = [&](const char *key) {
+    const auto it = res.find(key);
+    return it != res.end() &&
+           (it->is_number_unsigned() ||
+            (it->is_number_integer() && it->get<std::int64_t>() >= 0));
+  };
+  st.kv_accel_counters_reported =
+      has_u64_field("kv_active_pages") ||
+      has_u64_field("kv_evicted_pages_total") ||
+      has_u64_field("kvmem_offloaded_bytes") ||
+      has_u64_field("kvmem_recalled_pages_total") ||
+      has_u64_field("kvmem_session_restores_total");
+  st.kv_active_pages = read_u64_field(res, "kv_active_pages");
+  st.kv_evicted_pages_total = read_u64_field(res, "kv_evicted_pages_total");
+  st.kvmem_offloaded_bytes = read_u64_field(res, "kvmem_offloaded_bytes");
+  st.kvmem_recalled_pages_total =
+      read_u64_field(res, "kvmem_recalled_pages_total");
+  st.kvmem_session_restores_total =
+      read_u64_field(res, "kvmem_session_restores_total");
+  if (const auto it = res.find("rope_scaling_mode");
+      it != res.end() && it->is_string()) {
+    st.rope_scaling_mode = it->get<std::string>();
+    st.rope_scaling_mode_reported = !st.rope_scaling_mode.empty();
+  } else {
+    st.rope_scaling_mode =
+        rope_scaling_mode_to_string(impl_->options.load_options.rope_scaling_mode);
+  }
+  if (const auto it = res.find("rope_yarn_factor_effective");
+      it != res.end() && it->is_number()) {
+    st.rope_yarn_factor_effective = it->get<double>();
+    st.rope_yarn_effective_reported = true;
+  }
+  if (const auto it = res.find("rope_yarn_active");
+      it != res.end() && it->is_boolean()) {
+    st.rope_yarn_active = it->get<bool>();
+    st.rope_yarn_active_reported = true;
+  }
+  st.kv_pool_geometry_reported =
+      has_u64_field("kv_physical_pool_pages") ||
+      has_u64_field("kv_logical_max_pages");
+  st.kv_physical_pool_pages = read_u64_field(res, "kv_physical_pool_pages");
+  st.kv_logical_max_pages = read_u64_field(res, "kv_logical_max_pages");
   return st;
 }
 

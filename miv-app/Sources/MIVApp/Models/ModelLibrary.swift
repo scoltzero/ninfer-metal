@@ -1,11 +1,59 @@
 import Foundation
 
+enum MIVModelCapabilityStatus: String, Sendable, Equatable {
+    case ready          // Already has native .miv / .omlxm5
+    case needsRepack    // oQ (g64/128), MXFP4, NVFP4, BF16, FP16, DFlash2 draft — one-click lossless repack + run
+    case needsQuantize  // FP8 or unquantized MoE — must quantize to MIVFP4/e first
+    case unsupported    // GGUF, AWQ, GPTQ, unsupported arch
+}
+
+struct MIVRepackProgress: Equatable, Sendable {
+    var taskId: String
+    var progress: Double // 0...100
+    var phase: String
+    var error: String?
+}
+
+struct MIVModelMetadata: Equatable, Sendable {
+    var sizeBytes: Int64 = 0
+    var modelType: String = "llm" // llm, vlm, embedding, audio, draft
+    var weightFormat: String = "" // .miv, MIVFP4e, MIVFP4, oQ4 (g64), MXFP4, NVFP4, FP8, BF16, FP16, GGUF
+    var hasNativeMIV: Bool = false
+    var canConvertMIV: Bool = false
+    var isInHFCache: Bool = false
+    var nativeContextLength: Int? = nil
+    var capability: MIVModelCapabilityStatus = .unsupported
+    var isDraft: Bool = false
+    var canQuantize: Bool = false
+    var canRepack: Bool = false
+    var capabilityReason: String = ""
+
+    var formattedSize: String {
+        let b = Double(max(0, sizeBytes))
+        if b >= 1024 * 1024 * 1024 { return String(format: "%.1f GB", b / (1024 * 1024 * 1024)) }
+        if b >= 1024 * 1024 { return String(format: "%.0f MB", b / (1024 * 1024)) }
+        if b >= 1024 { return String(format: "%.0f KB", b / 1024) }
+        return sizeBytes > 0 ? "\(sizeBytes) B" : "—"
+    }
+
+    var systemSymbol: String {
+        if isDraft { return "hare" }
+        switch modelType {
+        case "vlm": return "eye"
+        case "embedding": return "point.3.connected.trianglepath.dotted"
+        case "audio": return "waveform"
+        default: return "text.alignleft"
+        }
+    }
+}
+
 struct MIVLibraryModel: Codable, Equatable, Identifiable {
     var directory: String
     var sourceID: String?
     var alias = ""
     var displayName = ""
     var favorite = false
+    var pinned = false
     var enabled: Bool?
     var engine: [String: String] = [:]
     var generation: [String: String] = [:]
@@ -14,11 +62,41 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
     var apiID: String { sourceID ?? URL(fileURLWithPath: directory).lastPathComponent }
     var title: String { displayName.isEmpty ? apiID : displayName }
 
+    enum CodingKeys: String, CodingKey {
+        case directory, sourceID, alias, displayName, favorite, pinned, enabled, engine, generation, profiles
+    }
+
+    init(directory: String, sourceID: String? = nil) {
+        self.directory = directory
+        self.sourceID = sourceID
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        directory = try c.decode(String.self, forKey: .directory)
+        sourceID = try c.decodeIfPresent(String.self, forKey: .sourceID)
+        alias = try c.decodeIfPresent(String.self, forKey: .alias) ?? ""
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+        pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled)
+        engine = try c.decodeIfPresent([String: String].self, forKey: .engine) ?? [:]
+        generation = try c.decodeIfPresent([String: String].self, forKey: .generation) ?? [:]
+        profiles = try c.decodeIfPresent([String: [String: String]].self, forKey: .profiles) ?? [:]
+    }
+
     var migratingLegacyANE: Self {
-        guard engine[MIVANEMode.legacyKey] != nil || engine[MIVANEMode.key]?.isEmpty == true else { return self }
+        let needsANE = engine[MIVANEMode.legacyKey] != nil || engine[MIVANEMode.key]?.isEmpty == true
+        let needsSpec = engine[MIVSpecBackend.key] == "auto"
+        guard needsANE || needsSpec else { return self }
         var model = self
-        model.engine[MIVANEMode.key] = MIVANEMode.selection(in: engine)
-        model.engine.removeValue(forKey: MIVANEMode.legacyKey)
+        if needsANE {
+            model.engine[MIVANEMode.key] = MIVANEMode.selection(in: engine)
+            model.engine.removeValue(forKey: MIVANEMode.legacyKey)
+        }
+        if needsSpec {
+            model.engine.removeValue(forKey: MIVSpecBackend.key)
+        }
         return model
     }
 
@@ -37,18 +115,50 @@ struct MIVConfiguredModel: Codable {
     let id, directory: String
     let max_context, max_concurrency: Int
     let kv_dtype, spec_backend: String
-    let engine: [String:String]?
+    let engine: [String: String]?
 }
 
 extension CoreService {
     var libraryRoot: URL {
-        if let custom = defaults.string(forKey: "modelLibraryRoot") { return URL(fileURLWithPath: custom) }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/MIV/Models")
+        if let custom = defaults.string(forKey: "modelLibraryRoot"), !custom.isEmpty {
+            return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
+        }
+        return MIVManagement.root.appendingPathComponent("Models", isDirectory: true)
     }
 
     var libraryRoots: [URL] {
         let additional = defaults.stringArray(forKey: "additionalModelRoots") ?? []
-        return [libraryRoot] + additional.filter { $0 != libraryRoot.path }.map { URL(fileURLWithPath: $0) }
+        let primary = libraryRoot
+        var seen = Set([Self.normalPath(primary.path)])
+        var result = [primary]
+        for raw in additional where !raw.isEmpty {
+            let expanded = (raw as NSString).expandingTildeInPath
+            let norm = Self.normalPath(expanded)
+            if seen.insert(norm).inserted {
+                result.append(URL(fileURLWithPath: expanded, isDirectory: true))
+            }
+        }
+        return result
+    }
+
+    func setLibraryRoots(_ rawPaths: [String]) throws {
+        let cleaned = rawPaths
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var unique: [String] = []
+        var seen = Set<String>()
+        for raw in cleaned {
+            let norm = Self.normalPath(raw)
+            if seen.insert(norm).inserted { unique.append(norm) }
+        }
+        if unique.isEmpty {
+            defaults.removeObject(forKey: "modelLibraryRoot")
+            defaults.set([String](), forKey: "additionalModelRoots")
+        } else {
+            defaults.set(unique[0], forKey: "modelLibraryRoot")
+            defaults.set(Array(unique.dropFirst()), forKey: "additionalModelRoots")
+        }
+        Task { await refreshModelLibrary() }
     }
 
     func addLibraryRoot(_ url: URL) throws {
@@ -57,14 +167,14 @@ extension CoreService {
         guard FileManager.default.fileExists(atPath: path, isDirectory: &directory), directory.boolValue else {
             throw CoreFailure("请选择已有的模型库目录。")
         }
-        if !libraryRoots.contains(where: { $0.path == path }) {
+        if !libraryRoots.contains(where: { Self.normalPath($0.path) == path }) {
             defaults.set(Array(libraryRoots.dropFirst().map(\.path)) + [path], forKey: "additionalModelRoots")
         }
         Task { await refreshModelLibrary() }
     }
 
     func removeLibraryRoot(_ url: URL) {
-        var paths = libraryRoots.map(\.path).filter { $0 != Self.normalPath(url.path) }
+        var paths = libraryRoots.map(\.path).filter { Self.normalPath($0) != Self.normalPath(url.path) }
         if !paths.isEmpty { defaults.set(paths.removeFirst(), forKey: "modelLibraryRoot") }
         else { defaults.removeObject(forKey: "modelLibraryRoot") }
         defaults.set(paths, forKey: "additionalModelRoots")
@@ -77,13 +187,13 @@ extension CoreService {
             throw CoreFailure("请选择已有的模型库目录。")
         }
         let path = Self.normalPath(url.path)
-        let others = libraryRoots.map(\.path).filter { $0 != path }
+        let others = libraryRoots.map(\.path).filter { Self.normalPath($0) != path }
         defaults.set(path, forKey: "modelLibraryRoot")
         defaults.set(others, forKey: "additionalModelRoots")
         Task { await refreshModelLibrary() }
     }
 
-    static func normalPath(_ path: String) -> String {
+    nonisolated static func normalPath(_ path: String) -> String {
         URL(fileURLWithPath: (path as NSString).expandingTildeInPath).resolvingSymlinksInPath().standardizedFileURL.path
     }
 
@@ -93,20 +203,26 @@ extension CoreService {
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw CoreFailure("未找到可用的模型目录。")
         }
+        // If user picks a parent folder containing multiple models rather than a single model dir,
+        // add it as a scanned model directory instead of displaying the container folder as a model!
+        if !Self.isModelDirectory(URL(fileURLWithPath: path)) {
+            try addLibraryRoot(URL(fileURLWithPath: path))
+            return
+        }
         if !modelLibrary.contains(where: { $0.directory == path }) {
             let matching = configuredModels.filter { Self.normalPath($0.directory) == path }
-            // Explicit TOML aliases distinguish variants sharing one directory.
             if matching.isEmpty {
                 let cached = hfCacheModels.first { $0.directory == path }
                 var added = MIVLibraryModel(directory: path, sourceID: cached?.routeID)
                 added.displayName = cached?.repoID ?? ""
                 try saveModel(added)
+            } else {
+                for item in matching { try saveModel(MIVLibraryModel(directory: path, sourceID: item.id)) }
             }
-            else { for item in matching { try saveModel(MIVLibraryModel(directory: path, sourceID: item.id)) } }
         }
     }
 
-    func setGlobalGeneration(_ values: [String:String]) throws {
+    func setGlobalGeneration(_ values: [String: String]) throws {
         _ = try ModelField.typed(values, fields: ModelField.generation)
         let cleaned = values.filter { !$0.value.isEmpty }
         defaults.set(cleaned, forKey: "globalGeneration")
@@ -124,6 +240,25 @@ extension CoreService {
         modelLibrary = records
     }
 
+    func removeModelRecord(_ model: MIVLibraryModel) {
+        let records = modelLibrary.filter { $0.id != model.id }
+        defaults.set(try? JSONEncoder().encode(records), forKey: "modelLibrary")
+        modelLibrary = records
+    }
+
+    func deleteModelFromDisk(_ model: MIVLibraryModel) async throws {
+        if models.contains(where: { $0.id == model.apiID }) {
+            try await setModelLoaded(model, loaded: false)
+        }
+        let target = URL(fileURLWithPath: model.directory)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: target.path) {
+            try fm.removeItem(at: target)
+        }
+        removeModelRecord(model)
+        await refreshModelLibrary()
+    }
+
     func applyMeasuredContext(_ length: Int, modelID: String) throws {
         guard settings.mode == .managed else { throw CoreFailure("只能为本机托管的模型应用上下文设置。") }
         guard var model = libraryRows.first(where: { $0.apiID == modelID || $0.alias == modelID }) else {
@@ -134,7 +269,17 @@ extension CoreService {
     }
 
     var libraryRows: [MIVLibraryModel] {
-        var rows = modelLibrary
+        // Strictly reflect models discovered in Server → Model Directories (+ HF cache when enabled) and configured models.
+        let allowedDirs = Set(
+            scannedModelPaths
+            + hfCacheModels.map(\.directory)
+            + configuredModels.map { Self.normalPath($0.directory) }
+        )
+        var rows = modelLibrary.filter { entry in
+            allowedDirs.contains(entry.directory)
+                && (Self.isModelDirectory(URL(fileURLWithPath: entry.directory))
+                    || configuredModels.contains(where: { c in Self.normalPath(c.directory) == entry.directory }))
+        }
         for item in configuredModels {
             let directory = Self.normalPath(item.directory)
             if let index = rows.firstIndex(where: { $0.directory == directory && $0.sourceID == nil }) {
@@ -157,28 +302,132 @@ extension CoreService {
         }
     }
 
+    func metadata(for model: MIVLibraryModel) -> MIVModelMetadata {
+        modelMetadata[model.directory] ?? MIVModelMetadata()
+    }
+
     func needsPreparedHFWeights(_ model: MIVLibraryModel) -> Bool {
-        hfCacheModels.contains { $0.directory == model.directory && !$0.hasNativeWeights } &&
-            (model.engine["artifact"] ?? "").isEmpty &&
+        let meta = metadata(for: model)
+        if meta.hasNativeMIV || !(model.engine["artifact"] ?? "").isEmpty { return false }
+        return meta.capability != .ready &&
             !configuredModels.contains { Self.normalPath($0.directory) == model.directory }
+    }
+
+    /// Runs lossless NAX pre-tile repack (fwht64=false, zero weight alteration) with live progress,
+    /// then automatically loads non-draft models once `.miv` is generated.
+    func repackAndLoad(_ model: MIVLibraryModel, autoLoadAfter: Bool = true) async throws {
+        guard settings.mode == .managed else { throw CoreFailure("仅本机托管模式支持自动重排打包。") }
+        if activeRepacks[model.directory] != nil { return }
+        let meta = metadata(for: model)
+        guard meta.capability == .needsRepack || meta.canRepack else {
+            throw CoreFailure(meta.capabilityReason.isEmpty ? "此模型不支持直接重排运行。" : meta.capabilityReason)
+        }
+
+        let client = ModelToolsClient(root: libraryRoot, roots: libraryRoots)
+        activeRepacks[model.directory] = MIVRepackProgress(
+            taskId: "",
+            progress: 2.0,
+            phase: meta.isDraft ? "正在准备草稿模型无损重排…" : "正在准备 NAX 无损重排打包…",
+            error: nil
+        )
+        do {
+            let startResp = try await client.startMIVPack(
+                MIVPackStartRequest(
+                    modelPath: model.directory,
+                    targetFormat: "nax_pretile",
+                    dflash2Quant: meta.isDraft ? "bf16" : nil
+                )
+            )
+            guard let task = startResp.task else {
+                activeRepacks.removeValue(forKey: model.directory)
+                throw CoreFailure("无法启动模型重排任务。")
+            }
+            let tid = task.taskId
+            activeRepacks[model.directory] = MIVRepackProgress(
+                taskId: tid,
+                progress: max(5.0, task.progress),
+                phase: task.phase.isEmpty ? "正在重排张量…" : task.phase,
+                error: nil
+            )
+            while true {
+                try await Task.sleep(for: .milliseconds(400))
+                let list = try await client.listOQTasks()
+                guard let current = list.tasks.first(where: { $0.taskId == tid }) else {
+                    activeRepacks.removeValue(forKey: model.directory)
+                    break
+                }
+                activeRepacks[model.directory] = MIVRepackProgress(
+                    taskId: tid,
+                    progress: current.progress,
+                    phase: current.phase.isEmpty ? "正在重排张量…" : current.phase,
+                    error: current.error.isEmpty ? nil : current.error
+                )
+                switch current.statusEnum {
+                case .completed:
+                    activeRepacks.removeValue(forKey: model.directory)
+                    await refreshModelLibrary()
+                    if autoLoadAfter && !meta.isDraft {
+                        try await setModelLoaded(model, loaded: true)
+                    }
+                    return
+                case .failed:
+                    let err = current.error.isEmpty ? "重排打包失败。" : current.error
+                    activeRepacks.removeValue(forKey: model.directory)
+                    throw CoreFailure(err)
+                case .cancelled:
+                    activeRepacks.removeValue(forKey: model.directory)
+                    return
+                default:
+                    continue
+                }
+            }
+        } catch {
+            activeRepacks.removeValue(forKey: model.directory)
+            throw error
+        }
+    }
+
+    func cancelRepack(for directory: String) {
+        guard let active = activeRepacks[directory], !active.taskId.isEmpty else {
+            activeRepacks.removeValue(forKey: directory)
+            return
+        }
+        let client = ModelToolsClient(root: libraryRoot, roots: libraryRoots)
+        Task {
+            _ = try? await client.cancelOQTask(taskId: active.taskId)
+            activeRepacks.removeValue(forKey: directory)
+        }
     }
 
     func setModelLoaded(_ model: MIVLibraryModel, loaded: Bool) async throws {
         guard settings.mode == .managed, !isChangingModels else { throw CoreFailure("服务正在切换模型。") }
-        if loaded && needsPreparedHFWeights(model) {
-            throw CoreFailure("此快照包含 Safetensors。请先准备 MIV 权重，再在此模型的「MIV 核心」中选择主模型权重文件。")
+        let meta = metadata(for: model)
+        if loaded {
+            if meta.capability == .unsupported {
+                throw CoreFailure(meta.capabilityReason.isEmpty ? "MIV 引擎不支持此模型格式。" : meta.capabilityReason)
+            }
+            if meta.capability == .needsQuantize {
+                throw CoreFailure("此模型无法直接运行，请先前往「量化」模块量化为 MIVFP4 / MIVFP4e。")
+            }
+            if meta.capability == .needsRepack && !meta.hasNativeMIV && (model.engine["artifact"] ?? "").isEmpty {
+                try await repackAndLoad(model, autoLoadAfter: !meta.isDraft)
+                return
+            }
         }
         isChangingModels = true
         defer { isChangingModels = false }
         var next = model
         next.enabled = loaded
         try saveModel(next)
-        if isRunning {
+        let wasRunning = isRunning
+        if wasRunning {
             stop()
             while isRunning { try await Task.sleep(nanoseconds: 100_000_000) }
         }
-        // Start only if there is a selected model; unloading the last one stops the core.
-        if loaded || libraryRows.contains(where: { isModelSelected($0) }) { try start() }
+        // Keep the server running in standby mode even after unloading the last model.
+        if loaded || wasRunning || libraryRows.contains(where: { isModelSelected($0) }) {
+            try start()
+        }
     }
 
     func isModelSelected(_ model: MIVLibraryModel) -> Bool {
@@ -194,41 +443,86 @@ extension CoreService {
         let configuration = settings
         let source = effectiveConfigURL
         let executable = coreExecutable
+        let tracked = modelLibrary.map(\.directory)
         libraryRevision += 1
         let revision = libraryRevision
-        let (paths, cached, items, error) = await Task.detached {
+        let (paths, cached, items, meta, error) = await Task.detached {
             let paths = Self.scanDirectories(roots)
             let cached = cache.map(HFCacheDiscovery.scan) ?? []
-            guard let executable else { return (paths, cached, [MIVConfiguredModel](), Optional<String>.none) }
-            do {
-                let task = Process(), output = Pipe()
-                task.executableURL = executable
-                var args = try configuration.launchArguments()
-                if configuration.configPath.isEmpty {
-                    args += source.map { ["--config", $0.path] } ?? ["--no-default-config"]
+            var configured: [MIVConfiguredModel] = []
+            var loadError: String?
+            if let executable {
+                do {
+                    let task = Process(), output = Pipe()
+                    task.executableURL = executable
+                    var args = try configuration.launchArguments()
+                    if configuration.configPath.isEmpty {
+                        args += source.map { ["--config", $0.path] } ?? ["--no-default-config"]
+                    }
+                    task.arguments = args + ["--describe-models"]
+                    task.standardOutput = output
+                    task.standardError = FileHandle.nullDevice
+                    try task.run()
+                    let data = output.fileHandleForReading.readDataToEndOfFile()
+                    task.waitUntilExit()
+                    guard task.terminationStatus == 0 else { throw CoreFailure("核心无法读取当前配置，请检查 TOML 文件。") }
+                    configured = try JSONDecoder().decode([MIVConfiguredModel].self, from: data)
+                } catch {
+                    loadError = error.localizedDescription
                 }
-                task.arguments = args + ["--describe-models"]
-                task.standardOutput = output
-                task.standardError = FileHandle.nullDevice
-                try task.run()
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-                guard task.terminationStatus == 0 else { throw CoreFailure("核心无法读取当前配置，请检查 TOML 文件。") }
-                return (paths, cached, try JSONDecoder().decode([MIVConfiguredModel].self, from: data), nil)
-            } catch { return (paths, cached, [], Optional(error.localizedDescription)) }
+            }
+            let cachedSet = Set(cached.map(\.directory))
+            let allDirs = Set(paths + cached.map(\.directory) + configured.map { Self.normalPath($0.directory) } + tracked)
+            var metaMap: [String: MIVModelMetadata] = [:]
+            for dir in allDirs {
+                metaMap[dir] = Self.inspectModelDirectory(URL(fileURLWithPath: dir), isInHFCache: cachedSet.contains(dir))
+            }
+            return (paths, cached, configured, metaMap, loadError)
         }.value
         guard settings == configuration, libraryRevision == revision else { return }
         hfCacheModels = cached
         scannedModelPaths = paths
         configuredModels = items
+        modelMetadata = meta
         libraryError = error
+
+        // Refine exact packer capability classification via ModelTools worker (/miv/inspect-models).
+        let inspectPaths = Array(meta.keys)
+        if !inspectPaths.isEmpty {
+            let client = ModelToolsClient(root: libraryRoot, roots: libraryRoots)
+            Task { @MainActor [weak self] in
+                guard let self, self.libraryRevision == revision else { return }
+                guard let resp = try? await client.inspectMIVModels(paths: inspectPaths) else { return }
+                guard self.libraryRevision == revision else { return }
+                var updated = self.modelMetadata
+                for (path, cap) in resp.models {
+                    var item = updated[path] ?? MIVModelMetadata()
+                    item.hasNativeMIV = cap.hasMiv
+                    item.isDraft = cap.isDraft
+                    item.canQuantize = cap.canQuantize
+                    item.canRepack = cap.canRepack
+                    item.canConvertMIV = cap.canRepack && !cap.hasMiv
+                    item.capabilityReason = cap.reason
+                    if !cap.formatLabel.isEmpty { item.weightFormat = cap.formatLabel }
+                    if cap.isDraft { item.modelType = "draft" }
+                    switch cap.status {
+                    case "ready": item.capability = .ready
+                    case "needs_repack": item.capability = .needsRepack
+                    case "needs_quantize": item.capability = .needsQuantize
+                    default: item.capability = .unsupported
+                    }
+                    updated[path] = item
+                }
+                self.modelMetadata = updated
+            }
+        }
     }
 
     private nonisolated static func scanDirectories(_ roots: [URL]) -> [String] {
         let fm = FileManager.default
         var paths = Set<String>()
         for root in roots {
-            if isModelDirectory(root) { paths.insert(root.resolvingSymlinksInPath().path); continue }
+            if isModelDirectory(root) { paths.insert(root.resolvingSymlinksInPath().standardizedFileURL.path); continue }
             guard let entries = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
                                                options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
             for case let url as URL in entries {
@@ -241,11 +535,144 @@ extension CoreService {
         return paths.sorted()
     }
 
-    private nonisolated static func isModelDirectory(_ url: URL) -> Bool {
+    nonisolated static func isModelDirectory(_ url: URL) -> Bool {
         let fm = FileManager.default
         return fm.fileExists(atPath: url.appendingPathComponent("config.json").path) ||
                fm.fileExists(atPath: url.appendingPathComponent("model.miv").path) ||
                fm.fileExists(atPath: url.appendingPathComponent("model.omlxm5").path)
+    }
+
+    private nonisolated static func inspectModelDirectory(_ url: URL, isInHFCache: Bool) -> MIVModelMetadata {
+        let fm = FileManager.default
+        var meta = MIVModelMetadata()
+        meta.isInHFCache = isInHFCache
+        guard let entries = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsHiddenFiles]) else {
+            return meta
+        }
+        var totalBytes: Int64 = 0
+        var hasSafetensors = false
+        var hasGGUF = false
+        for file in entries {
+            let resolved = file.resolvingSymlinksInPath()
+            if let vals = try? resolved.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+               vals.isRegularFile == true {
+                totalBytes += Int64(vals.fileSize ?? 0)
+            }
+            let name = file.lastPathComponent.lowercased()
+            if name == "model.miv" || name == "model.omlxm5" || name.hasSuffix(".miv") {
+                meta.hasNativeMIV = true
+            } else if name.hasSuffix(".safetensors") {
+                hasSafetensors = true
+            } else if name.hasSuffix(".gguf") {
+                hasGGUF = true
+            }
+        }
+        meta.sizeBytes = totalBytes
+        meta.canConvertMIV = hasSafetensors && !meta.hasNativeMIV
+
+        let folderLower = url.lastPathComponent.lowercased()
+        var isMoE = false
+        var quantMethod = ""
+        var groupSize = 0
+        if let cfgData = try? Data(contentsOf: url.appendingPathComponent("config.json")),
+           let cfg = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any] {
+            let textCfg = (cfg["text_config"] as? [String: Any]) ?? cfg
+            if let maxPos = textCfg["max_position_embeddings"] as? Int {
+                meta.nativeContextLength = maxPos
+            }
+            let archs = (cfg["architectures"] as? [String]) ?? []
+            if cfg["dflash_config"] != nil || archs.contains("DFlash2DraftModel") {
+                meta.isDraft = true
+                meta.modelType = "draft"
+            }
+            if let nExp = textCfg["num_experts"] as? Int, nExp > 1 { isMoE = true }
+            if let nExp2 = textCfg["num_local_experts"] as? Int, nExp2 > 1 { isMoE = true }
+            let modelTypeStr = ((cfg["model_type"] as? String) ?? "").lowercased()
+            if !meta.isDraft {
+                if cfg["vision_config"] != nil || modelTypeStr.contains("vl") || modelTypeStr.contains("vision") {
+                    meta.modelType = "vlm"
+                } else if modelTypeStr.contains("whisper") || modelTypeStr.contains("audio") || modelTypeStr.contains("tts") {
+                    meta.modelType = "audio"
+                } else if modelTypeStr.contains("bert") || modelTypeStr.contains("embed") || folderLower.contains("embed") || folderLower.contains("rerank") {
+                    meta.modelType = "embedding"
+                }
+            }
+            if let q = cfg["quantization"] as? [String: Any] {
+                let bits = q["bits"] as? Int ?? 0
+                groupSize = q["group_size"] as? Int ?? 0
+                let mode = (q["mode"] as? String ?? "").lowercased()
+                quantMethod = mode.isEmpty ? "affine" : mode
+                if mode.contains("mxfp4") { meta.weightFormat = "MXFP4" }
+                else if mode.contains("nvfp4") { meta.weightFormat = "NVFP4" }
+                else if bits > 0 { meta.weightFormat = groupSize > 0 ? "oQ\(bits) (g\(groupSize))" : "oQ\(bits)" }
+            } else if let qc = cfg["quantization_config"] as? [String: Any] {
+                let qm = (qc["quant_method"] as? String ?? "").lowercased()
+                quantMethod = qm
+                groupSize = qc["group_size"] as? Int ?? 0
+                if qm.contains("fp8") { meta.weightFormat = "FP8" }
+                else if qm.contains("mxfp4") { meta.weightFormat = "MXFP4" }
+                else if qm.contains("nvfp4") { meta.weightFormat = "NVFP4" }
+                else if qm.contains("awq") { meta.weightFormat = "AWQ" }
+                else if qm.contains("gptq") { meta.weightFormat = "GPTQ" }
+            }
+        }
+        if meta.weightFormat.isEmpty {
+            if folderLower.contains("mivfp4e") { meta.weightFormat = "MIVFP4e" }
+            else if folderLower.contains("mivfp4") { meta.weightFormat = "MIVFP4" }
+            else if meta.isDraft { meta.weightFormat = meta.hasNativeMIV ? "DFlash2 (.miv)" : "DFlash2 草稿" }
+            else if let r = folderLower.range(of: #"oq[0-9]+(\.[0-9]+)?[eh]?"#, options: .regularExpression) {
+                meta.weightFormat = String(folderLower[r]).replacingOccurrences(of: "oq", with: "oQ")
+            } else if hasGGUF {
+                meta.weightFormat = "GGUF"
+            } else if meta.hasNativeMIV {
+                meta.weightFormat = "MIV"
+            } else if hasSafetensors {
+                meta.weightFormat = "BF16"
+            }
+        }
+        // Fast baseline capability classification (refined asynchronously by packer inspect_source_checkpoint).
+        if meta.hasNativeMIV {
+            meta.capability = .ready
+            meta.canQuantize = hasSafetensors && !meta.isDraft && (meta.weightFormat == "BF16" || meta.weightFormat == "FP16" || meta.weightFormat == "FP8")
+        } else if hasGGUF || quantMethod.contains("awq") || quantMethod.contains("gptq") || quantMethod.contains("bitsandbytes") {
+            meta.capability = .unsupported
+            meta.capabilityReason = "MIV 引擎不支持 \(meta.weightFormat) 格式"
+        } else if meta.isDraft && hasSafetensors {
+            meta.capability = .needsRepack
+            meta.canRepack = true
+            meta.capabilityReason = "草稿模型：运行前仅自动无损重排为 .miv（不改权重）"
+        } else if meta.weightFormat == "FP8" {
+            meta.capability = .needsQuantize
+            meta.canQuantize = true
+            meta.capabilityReason = "FP8 模型无法直接运行，请先前往量化模块量化为 MIVFP4 / MIVFP4e"
+        } else if meta.weightFormat.hasPrefix("oQ") {
+            if groupSize == 0 || groupSize == 64 || groupSize == 128 {
+                meta.capability = .needsRepack
+                meta.canRepack = true
+                meta.capabilityReason = "点击运行将自动无损打包重排为 .miv"
+            } else {
+                meta.capability = .unsupported
+                meta.capabilityReason = "仅支持 g64 / g128 分组的 oQ 模型"
+            }
+        } else if meta.weightFormat == "MXFP4" || meta.weightFormat == "NVFP4" {
+            meta.capability = .needsRepack
+            meta.canRepack = true
+            meta.capabilityReason = "点击运行将自动打包重排为 .miv"
+        } else if hasSafetensors {
+            meta.canQuantize = true
+            if isMoE {
+                meta.capability = .needsQuantize
+                meta.capabilityReason = "全精度 MoE 模型需先前往量化模块量化为 MIVFP4 / MIVFP4e"
+            } else {
+                meta.capability = .needsRepack
+                meta.canRepack = true
+                meta.capabilityReason = "点击运行将自动重排打包为 .miv，或前往量化模块量化"
+            }
+        } else {
+            meta.capability = .unsupported
+            meta.capabilityReason = "缺少权重文件"
+        }
+        return meta
     }
 
     func writeModelOverlay() throws -> URL? {

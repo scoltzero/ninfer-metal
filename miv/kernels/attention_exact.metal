@@ -393,19 +393,14 @@ kernel void omlx_m5_attention_qk_norm_rope_exact(
   }
 }
 
-// Fused 0-ULP QK-Norm + RoPE + Paged-KV-Append (page_tokens == 64), eliminating
-// the separate omlx_m5_paged_kv_append dispatch + full-chip barrier on every full-attn layer!
-kernel void omlx_m5_attention_qk_norm_rope_kv_append_exact(
-    device bfloat *query [[buffer(0)]],
-    device bfloat *key [[buffer(1)]],
-    device const bfloat *value [[buffer(2)]],
-    device const bfloat *query_norm [[buffer(3)]],
-    device const bfloat *key_norm [[buffer(4)]],
-    device bfloat *cache_key [[buffer(5)]],
-    device bfloat *cache_value [[buffer(6)]],
-    device const uint *page_table [[buffer(7)]],
-    device const uint *positions [[buffer(8)]],
-    constant AttentionPostprocessParams &params [[buffer(9)]],
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_attention_qk_norm_rope_exact_yarn(
+    device bfloat *query [[buffer(0)]], device bfloat *key [[buffer(1)]],
+    device const bfloat *query_norm [[buffer(2)]],
+    device const bfloat *key_norm [[buffer(3)]],
+    device const uint *positions [[buffer(4)]],
+    device const uchar *rope_yarn_table [[buffer(5)]],
+    constant AttentionPostprocessParams &params [[buffer(6)]],
     uint lane [[thread_index_in_simdgroup]],
     uint3 tg_position [[threadgroup_position_in_grid]]) {
   const uint heads_per_token = params.query_heads + params.key_value_heads;
@@ -424,6 +419,96 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_exact(
   device const bfloat *norm = is_query ? query_norm : key_norm;
 
   const bool has_qk_norm = (params.epsilon >= 0.0f);
+  const float q_scale =
+      is_query ? rope_yarn_query_scale(rope_yarn_table) : 1.0f;
+  float inverse_rms = 1.0f;
+  if (has_qk_norm) {
+    float square_sum = 0.0f;
+    for (uint column = lane; column < params.head_dim; column += 32u) {
+      const float value = float(row[column]);
+      square_sum = fma(value, value, square_sum);
+    }
+    inverse_rms =
+        rsqrt(simd_sum(square_sum) / float(params.head_dim) + params.epsilon);
+    if (q_scale != 1.0f) {
+      inverse_rms *= q_scale;
+    }
+  }
+  const uint half_rotary = params.rotary_dim / 2u;
+  const uint pos = positions[token];
+  for (uint pair = lane; pair < half_rotary; pair += 32u) {
+    const uint first_index = pair;
+    const uint second_index = pair + half_rotary;
+    const float first =
+        has_qk_norm ? (float(row[first_index]) * inverse_rms *
+                       (float(norm[first_index]) + params.weight_offset))
+                    : (float(row[first_index]) * q_scale);
+    const float second =
+        has_qk_norm ? (float(row[second_index]) * inverse_rms *
+                       (float(norm[second_index]) + params.weight_offset))
+                    : (float(row[second_index]) * q_scale);
+    float cosine = 1.0f;
+    float sine = 0.0f;
+    rope_yarn_pair_sincos(rope_yarn_table, pos, pair, params.rotary_dim,
+                          params.theta, /*use_precise_legacy=*/false, cosine,
+                          sine);
+    row[first_index] = bfloat(fma(-second, sine, first * cosine));
+    row[second_index] = bfloat(fma(first, sine, second * cosine));
+  }
+  if (has_qk_norm) {
+    for (uint column = params.rotary_dim + lane; column < params.head_dim;
+         column += 32u) {
+      row[column] = bfloat(float(row[column]) * inverse_rms *
+                           (float(norm[column]) + params.weight_offset));
+    }
+  } else if (q_scale != 1.0f) {
+    for (uint column = params.rotary_dim + lane; column < params.head_dim;
+         column += 32u) {
+      row[column] = bfloat(float(row[column]) * q_scale);
+    }
+  }
+}
+
+// Fused 0-ULP QK-Norm + RoPE + Paged-KV-Append (page_tokens == 64), eliminating
+// the separate omlx_m5_paged_kv_append dispatch + full-chip barrier on every full-attn layer!
+// Post-RoPE Key Storage Invariant: Key receives RoPE at `rope_positions[token]`
+// (monotonic logical RoPE position) BEFORE being stored into `page_table` at
+// `active_kv_positions[token]` (compacted active KV slot).
+template <bool UseYarn>
+__attribute__((always_inline)) inline void
+attention_qk_norm_rope_kv_append_exact_impl(
+    device bfloat *query,
+    device bfloat *key,
+    device const bfloat *value,
+    device const bfloat *query_norm,
+    device const bfloat *key_norm,
+    device bfloat *cache_key,
+    device bfloat *cache_value,
+    device const uint *page_table,
+    device const uint *rope_positions,
+    device const uint *active_kv_positions,
+    device const uchar *rope_yarn_table,
+    constant AttentionPostprocessParams &params,
+    uint lane,
+    uint3 tg_position) {
+  const uint heads_per_token = params.query_heads + params.key_value_heads;
+  const uint logical_head = tg_position.y;
+  const uint token = logical_head / heads_per_token;
+  if (token >= params.tokens)
+    return;
+  const uint local_head = logical_head - token * heads_per_token;
+  const bool is_query = local_head < params.query_heads;
+  const uint head = is_query ? local_head : local_head - params.query_heads;
+  device bfloat *row =
+      is_query ? query + ulong(token) * params.query_token_stride +
+                     ulong(head) * params.query_head_stride
+               : key + ulong(token) * params.key_token_stride +
+                     ulong(head) * params.key_head_stride;
+  device const bfloat *norm = is_query ? query_norm : key_norm;
+
+  const bool has_qk_norm = (params.epsilon >= 0.0f);
+  const float q_scale =
+      (UseYarn && is_query) ? rope_yarn_query_scale(rope_yarn_table) : 1.0f;
   float inverse_rms = 1.0f;
   if (has_qk_norm) {
     float square_sum = 0.0f;
@@ -433,10 +518,15 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_exact(
     }
     inverse_rms =
         rsqrt(simd_sum(square_sum) / float(params.head_dim) + params.epsilon);
+    if (UseYarn) {
+      if (q_scale != 1.0f) {
+        inverse_rms *= q_scale;
+      }
+    }
   }
   const uint half_rotary = params.rotary_dim / 2;
-  const uint logical_pos = positions[token];
-  const float position = float(logical_pos);
+  const uint rope_pos = rope_positions[token];
+  const float position = float(rope_pos);
   if (is_query) {
     for (uint pair = lane; pair < half_rotary; pair += 32) {
       const uint first_index = pair;
@@ -444,15 +534,25 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_exact(
       const float first =
           has_qk_norm ? (float(row[first_index]) * inverse_rms *
                          (float(norm[first_index]) + params.weight_offset))
-                      : float(row[first_index]);
+                      : (UseYarn ? (float(row[first_index]) * q_scale)
+                                 : float(row[first_index]));
       const float second =
           has_qk_norm ? (float(row[second_index]) * inverse_rms *
                          (float(norm[second_index]) + params.weight_offset))
-                      : float(row[second_index]);
-      const float exponent = float(2 * pair) / float(params.rotary_dim);
-      const float angle = position / pow(params.theta, exponent);
-      const float cosine = cos(angle);
-      const float sine = sin(angle);
+                      : (UseYarn ? (float(row[second_index]) * q_scale)
+                                 : float(row[second_index]));
+      float cosine = 1.0f;
+      float sine = 0.0f;
+      if (UseYarn) {
+        rope_yarn_pair_sincos(rope_yarn_table, rope_pos, pair,
+                              params.rotary_dim, params.theta,
+                              /*use_precise_legacy=*/false, cosine, sine);
+      } else {
+        const float exponent = float(2 * pair) / float(params.rotary_dim);
+        const float angle = position / pow(params.theta, exponent);
+        cosine = cos(angle);
+        sine = sin(angle);
+      }
       row[first_index] = bfloat(fma(-second, sine, first * cosine));
       row[second_index] = bfloat(fma(first, sine, second * cosine));
     }
@@ -462,10 +562,18 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_exact(
         row[column] = bfloat(float(row[column]) * inverse_rms *
                              (float(norm[column]) + params.weight_offset));
       }
+    } else if (UseYarn) {
+      if (q_scale != 1.0f) {
+        for (uint column = params.rotary_dim + lane; column < params.head_dim;
+             column += 32) {
+          row[column] = bfloat(float(row[column]) * q_scale);
+        }
+      }
     }
   } else {
-    const uint page = logical_pos >> 6u;
-    const uint within = logical_pos & 63u;
+    const uint kv_pos = active_kv_positions[token];
+    const uint page = kv_pos >> 6u;
+    const uint within = kv_pos & 63u;
     const ulong paged_pos = (ulong(page_table[page]) << 6ul) + ulong(within);
     const ulong kv_width = ulong(params.key_value_heads) * params.head_dim;
     const ulong dst_base = paged_pos * kv_width + ulong(head) * params.head_dim;
@@ -484,10 +592,18 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_exact(
           has_qk_norm ? (float(row[second_index]) * inverse_rms *
                          (float(norm[second_index]) + params.weight_offset))
                       : float(row[second_index]);
-      const float exponent = float(2 * pair) / float(params.rotary_dim);
-      const float angle = position / pow(params.theta, exponent);
-      const float cosine = cos(angle);
-      const float sine = sin(angle);
+      float cosine = 1.0f;
+      float sine = 0.0f;
+      if (UseYarn) {
+        rope_yarn_pair_sincos(rope_yarn_table, rope_pos, pair,
+                              params.rotary_dim, params.theta,
+                              /*use_precise_legacy=*/false, cosine, sine);
+      } else {
+        const float exponent = float(2 * pair) / float(params.rotary_dim);
+        const float angle = position / pow(params.theta, exponent);
+        cosine = cos(angle);
+        sine = sin(angle);
+      }
       const bfloat k0 = bfloat(fma(-second, sine, first * cosine));
       const bfloat k1 = bfloat(fma(first, sine, second * cosine));
       row[first_index] = k0;
@@ -508,6 +624,67 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_exact(
       cv_head[column] = v_head[column];
     }
   }
+}
+
+kernel void omlx_m5_attention_qk_norm_rope_kv_append_exact(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device bfloat *cache_key [[buffer(5)]],
+    device bfloat *cache_value [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *positions [[buffer(8)]],
+    constant AttentionPostprocessParams &params [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  attention_qk_norm_rope_kv_append_exact_impl<false>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      page_table, positions, positions, nullptr, params, lane, tg_position);
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_attention_qk_norm_rope_kv_append_exact_decoupled(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device bfloat *cache_key [[buffer(5)]],
+    device bfloat *cache_value [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *rope_positions [[buffer(8)]],
+    device const uint *active_kv_positions [[buffer(9)]],
+    constant AttentionPostprocessParams &params [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  attention_qk_norm_rope_kv_append_exact_impl<false>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      page_table, rope_positions, active_kv_positions, nullptr, params, lane,
+      tg_position);
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_attention_qk_norm_rope_kv_append_exact_decoupled_yarn(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device bfloat *cache_key [[buffer(5)]],
+    device bfloat *cache_value [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *rope_positions [[buffer(8)]],
+    device const uint *active_kv_positions [[buffer(9)]],
+    device const uchar *rope_yarn_table [[buffer(10)]],
+    constant AttentionPostprocessParams &params [[buffer(11)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  attention_qk_norm_rope_kv_append_exact_impl<true>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      page_table, rope_positions, active_kv_positions, rope_yarn_table, params,
+      lane, tg_position);
 }
 
 kernel void omlx_m5_paged_causal_attention_exact(
@@ -2203,26 +2380,30 @@ inline void exact_store_gated_gen8(float4 a_lo, float4 a_hi, float denom,
   }
 }
 
-kernel void omlx_m5_attention_qk_norm_rope_kv_append_batched_exact(
-    device bfloat *query [[buffer(0)]],
-    device bfloat *key [[buffer(1)]],
-    device const bfloat *value [[buffer(2)]],
-    device const bfloat *query_norm [[buffer(3)]],
-    device const bfloat *key_norm [[buffer(4)]],
-    device bfloat *cache_key [[buffer(5)]],
-    device bfloat *cache_value [[buffer(6)]],
-    device const uint *positions [[buffer(7)]],
-    device const uint *pt0 [[buffer(8)]],
-    device const uint *pt1 [[buffer(9)]],
-    device const uint *pt2 [[buffer(10)]],
-    device const uint *pt3 [[buffer(11)]],
-    device const uint *pt4 [[buffer(12)]],
-    device const uint *pt5 [[buffer(13)]],
-    device const uint *pt6 [[buffer(14)]],
-    device const uint *pt7 [[buffer(15)]],
-    constant AttentionBatchedPostprocessParams &params [[buffer(16)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint3 tg_position [[threadgroup_position_in_grid]]) {
+template <bool UseYarn>
+__attribute__((always_inline)) inline void
+attention_qk_norm_rope_kv_append_batched_exact_impl(
+    device bfloat *query,
+    device bfloat *key,
+    device const bfloat *value,
+    device const bfloat *query_norm,
+    device const bfloat *key_norm,
+    device bfloat *cache_key,
+    device bfloat *cache_value,
+    device const uint *rope_positions,
+    device const uint *active_kv_positions,
+    device const uint *pt0,
+    device const uint *pt1,
+    device const uint *pt2,
+    device const uint *pt3,
+    device const uint *pt4,
+    device const uint *pt5,
+    device const uint *pt6,
+    device const uint *pt7,
+    device const uchar *rope_yarn_table,
+    constant AttentionBatchedPostprocessParams &params,
+    uint lane,
+    uint3 tg_position) {
   const uint heads_per_token = params.query_heads + params.key_value_heads;
   const uint logical_head = tg_position.y;
   const uint token = logical_head / heads_per_token;
@@ -2239,7 +2420,22 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_batched_exact(
                      ulong(head) * params.key_head_stride;
   device const bfloat *norm = is_query ? query_norm : key_norm;
 
+  uint slot = 0u;
+  if (UseYarn || !is_query) {
+    for (uint s = 0u; s < params.batch_size; ++s) {
+      if (token >= params.row_offsets[s] &&
+          token < params.row_offsets[s] + params.widths[s]) {
+        slot = s;
+        break;
+      }
+    }
+  }
+  device const uchar *slot_yarn_table =
+      UseYarn ? rope_yarn_select_table(rope_yarn_table, slot) : nullptr;
+
   const bool has_qk_norm = (params.epsilon >= 0.0f);
+  const float q_scale =
+      (UseYarn && is_query) ? rope_yarn_query_scale(slot_yarn_table) : 1.0f;
   float inverse_rms = 1.0f;
   if (has_qk_norm) {
     float square_sum = 0.0f;
@@ -2249,10 +2445,15 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_batched_exact(
     }
     inverse_rms =
         rsqrt(simd_sum(square_sum) / float(params.head_dim) + params.epsilon);
+    if (UseYarn) {
+      if (q_scale != 1.0f) {
+        inverse_rms *= q_scale;
+      }
+    }
   }
   const uint half_rotary = params.rotary_dim / 2u;
-  const uint logical_pos = positions[token];
-  const float position = float(logical_pos);
+  const uint rope_pos = rope_positions[token];
+  const float position = float(rope_pos);
 
   if (is_query) {
     for (uint pair = lane; pair < half_rotary; pair += 32u) {
@@ -2261,15 +2462,25 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_batched_exact(
       const float first =
           has_qk_norm ? (float(row[first_index]) * inverse_rms *
                          (float(norm[first_index]) + params.weight_offset))
-                      : float(row[first_index]);
+                      : (UseYarn ? (float(row[first_index]) * q_scale)
+                                 : float(row[first_index]));
       const float second =
           has_qk_norm ? (float(row[second_index]) * inverse_rms *
                          (float(norm[second_index]) + params.weight_offset))
-                      : float(row[second_index]);
-      const float exponent = float(2u * pair) / float(params.rotary_dim);
-      const float angle = position / pow(params.theta, exponent);
-      const float cosine = cos(angle);
-      const float sine = sin(angle);
+                      : (UseYarn ? (float(row[second_index]) * q_scale)
+                                 : float(row[second_index]));
+      float cosine = 1.0f;
+      float sine = 0.0f;
+      if (UseYarn) {
+        rope_yarn_pair_sincos(slot_yarn_table, rope_pos, pair,
+                              params.rotary_dim, params.theta,
+                              /*use_precise_legacy=*/false, cosine, sine);
+      } else {
+        const float exponent = float(2u * pair) / float(params.rotary_dim);
+        const float angle = position / pow(params.theta, exponent);
+        cosine = cos(angle);
+        sine = sin(angle);
+      }
       row[first_index] = bfloat(fma(-second, sine, first * cosine));
       row[second_index] = bfloat(fma(first, sine, second * cosine));
     }
@@ -2279,20 +2490,20 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_batched_exact(
         row[column] = bfloat(float(row[column]) * inverse_rms *
                              (float(norm[column]) + params.weight_offset));
       }
-    }
-  } else {
-    uint slot = 0u;
-    for (uint s = 0u; s < params.batch_size; ++s) {
-      if (token >= params.row_offsets[s] &&
-          token < params.row_offsets[s] + params.widths[s]) {
-        slot = s;
-        break;
+    } else if (UseYarn) {
+      if (q_scale != 1.0f) {
+        for (uint column = params.rotary_dim + lane; column < params.head_dim;
+             column += 32u) {
+          row[column] = bfloat(float(row[column]) * q_scale);
+        }
       }
     }
+  } else {
     device const uint *page_table =
         attn_select_pt8(slot, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7);
-    const uint page = logical_pos >> 6u;
-    const uint within = logical_pos & 63u;
+    const uint kv_pos = active_kv_positions[token];
+    const uint page = kv_pos >> 6u;
+    const uint within = kv_pos & 63u;
     const ulong paged_pos = (ulong(page_table[page]) << 6ul) + ulong(within);
     const ulong kv_width = ulong(params.key_value_heads) * params.head_dim;
     const ulong dst_base = paged_pos * kv_width + ulong(head) * params.head_dim;
@@ -2311,10 +2522,18 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_batched_exact(
           has_qk_norm ? (float(row[second_index]) * inverse_rms *
                          (float(norm[second_index]) + params.weight_offset))
                       : float(row[second_index]);
-      const float exponent = float(2u * pair) / float(params.rotary_dim);
-      const float angle = position / pow(params.theta, exponent);
-      const float cosine = cos(angle);
-      const float sine = sin(angle);
+      float cosine = 1.0f;
+      float sine = 0.0f;
+      if (UseYarn) {
+        rope_yarn_pair_sincos(slot_yarn_table, rope_pos, pair,
+                              params.rotary_dim, params.theta,
+                              /*use_precise_legacy=*/false, cosine, sine);
+      } else {
+        const float exponent = float(2u * pair) / float(params.rotary_dim);
+        const float angle = position / pow(params.theta, exponent);
+        cosine = cos(angle);
+        sine = sin(angle);
+      }
       const bfloat k0 = bfloat(fma(-second, sine, first * cosine));
       const bfloat k1 = bfloat(fma(first, sine, second * cosine));
       row[first_index] = k0;
@@ -2335,6 +2554,90 @@ kernel void omlx_m5_attention_qk_norm_rope_kv_append_batched_exact(
       cv_head[column] = v_head[column];
     }
   }
+}
+
+kernel void omlx_m5_attention_qk_norm_rope_kv_append_batched_exact(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device bfloat *cache_key [[buffer(5)]],
+    device bfloat *cache_value [[buffer(6)]],
+    device const uint *positions [[buffer(7)]],
+    device const uint *pt0 [[buffer(8)]],
+    device const uint *pt1 [[buffer(9)]],
+    device const uint *pt2 [[buffer(10)]],
+    device const uint *pt3 [[buffer(11)]],
+    device const uint *pt4 [[buffer(12)]],
+    device const uint *pt5 [[buffer(13)]],
+    device const uint *pt6 [[buffer(14)]],
+    device const uint *pt7 [[buffer(15)]],
+    constant AttentionBatchedPostprocessParams &params [[buffer(16)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  attention_qk_norm_rope_kv_append_batched_exact_impl<false>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      positions, positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7, nullptr,
+      params, lane, tg_position);
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_attention_qk_norm_rope_kv_append_batched_exact_decoupled(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device bfloat *cache_key [[buffer(5)]],
+    device bfloat *cache_value [[buffer(6)]],
+    device const uint *rope_positions [[buffer(7)]],
+    device const uint *pt0 [[buffer(8)]],
+    device const uint *pt1 [[buffer(9)]],
+    device const uint *pt2 [[buffer(10)]],
+    device const uint *pt3 [[buffer(11)]],
+    device const uint *pt4 [[buffer(12)]],
+    device const uint *pt5 [[buffer(13)]],
+    device const uint *pt6 [[buffer(14)]],
+    device const uint *pt7 [[buffer(15)]],
+    device const uint *active_kv_positions [[buffer(16)]],
+    constant AttentionBatchedPostprocessParams &params [[buffer(17)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  attention_qk_norm_rope_kv_append_batched_exact_impl<false>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      rope_positions, active_kv_positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6,
+      pt7, nullptr, params, lane, tg_position);
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void
+omlx_m5_attention_qk_norm_rope_kv_append_batched_exact_decoupled_yarn(
+    device bfloat *query [[buffer(0)]],
+    device bfloat *key [[buffer(1)]],
+    device const bfloat *value [[buffer(2)]],
+    device const bfloat *query_norm [[buffer(3)]],
+    device const bfloat *key_norm [[buffer(4)]],
+    device bfloat *cache_key [[buffer(5)]],
+    device bfloat *cache_value [[buffer(6)]],
+    device const uint *rope_positions [[buffer(7)]],
+    device const uint *pt0 [[buffer(8)]],
+    device const uint *pt1 [[buffer(9)]],
+    device const uint *pt2 [[buffer(10)]],
+    device const uint *pt3 [[buffer(11)]],
+    device const uint *pt4 [[buffer(12)]],
+    device const uint *pt5 [[buffer(13)]],
+    device const uint *pt6 [[buffer(14)]],
+    device const uint *pt7 [[buffer(15)]],
+    device const uint *active_kv_positions [[buffer(16)]],
+    device const uchar *rope_yarn_table [[buffer(17)]],
+    constant AttentionBatchedPostprocessParams &params [[buffer(18)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  attention_qk_norm_rope_kv_append_batched_exact_impl<true>(
+      query, key, value, query_norm, key_norm, cache_key, cache_value,
+      rope_positions, active_kv_positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6,
+      pt7, rope_yarn_table, params, lane, tg_position);
 }
 
 kernel void omlx_m5_paged_causal_attention_batched_exact_1pass(

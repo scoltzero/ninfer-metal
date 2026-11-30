@@ -10,9 +10,11 @@ import json
 import math
 import mmap
 import os
+import re
 import struct
 import sys
 import tempfile
+import threading
 import time
 import zlib
 from collections import Counter
@@ -3415,10 +3417,10 @@ def _evaluate_graph_capability_gate(
                 "dflash2_invalid_attention_or_mlp",
                 f"DFlash2 invalid attention/MLP geometry: intermediate_size={inter}, heads={q_heads}/{kv_heads}, head_dim={head_dim}",
             )
-        if not (1 <= n_layers <= 5):
+        if not (1 <= n_layers <= 8):
             return _fail(
                 "dflash2_invalid_num_layers",
-                f"DFlash2 num_hidden_layers={n_layers} must be in 1..5",
+                f"DFlash2 num_hidden_layers={n_layers} must be in 1..8",
             )
         ltypes = raw_config.get("layer_types")
         if (
@@ -4965,6 +4967,612 @@ def build_direct_recipes(
     return recipes
 
 
+_DFLASH2_QUANT_CHOICES = ("bf16", "q8", "mivfp4")
+_DFLASH2_QUANT_LAYER_RE = re.compile(
+    r"^(?:(?:dflash2|model)\.)?layers\.(\d+)\."
+    r"(self_attn\.(?:q_proj|k_proj|v_proj|o_proj)|mlp\.(?:gate_proj|up_proj|down_proj))\.weight$"
+)
+
+
+def _is_dflash2_fc_name(name: str) -> bool:
+    return name in ("fc.weight", "model.fc.weight", "dflash2.fc.weight")
+
+
+def _is_dflash2_quantizable_matrix(
+    source_name: str, shape: tuple[int, ...] | list[int]
+) -> bool:
+    """Return True for large DFlash2 linear projections (`fc` + per-layer Q/K/V/O & Gate/Up/Down).
+
+    Small tensors (norms, `attention_conv.*`, `mlp_conv.*`, `candidate_selector.*`, and optional
+    `shared_embedding`/`proposal_head`) always stay `direct_bf16_v1`.
+    """
+    if len(shape) != 2 or int(shape[0]) <= 0 or int(shape[1]) < 64:
+        return False
+    return _is_dflash2_fc_name(source_name) or (_DFLASH2_QUANT_LAYER_RE.match(source_name) is not None)
+
+
+def _is_dflash2_fwht64_matrix(source_name: str) -> bool:
+    """Return True for DFlash2 projections receiving local FWHT-64 under `mivfp4` quantization."""
+    return source_name.endswith((".self_attn.o_proj.weight", ".mlp.down_proj.weight"))
+
+
+def _apply_dflash2_awq_smoothing(
+    up_w_f32: np.ndarray,
+    down_w_f32: np.ndarray,
+    *,
+    alpha: float = 0.5,
+    max_ratio: float = 4.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact algebraic AWQ channel smoothing on coupled DFlash2 `up_proj <-> down_proj`."""
+    up = np.asarray(up_w_f32, dtype=np.float32)
+    down = np.asarray(down_w_f32, dtype=np.float32)
+    if up.ndim != 2 or down.ndim != 2 or up.shape[0] != down.shape[1]:
+        return up, down
+    eps = np.float32(1e-6)
+    w_rms = np.sqrt(np.mean(down * down, axis=0) + eps)
+    a_rms = np.sqrt(np.mean(up * up, axis=1) + eps)
+    raw_s = np.power(np.maximum(a_rms, eps) / np.maximum(w_rms, eps), np.float32(alpha))
+    med = np.median(raw_s)
+    if med > 0:
+        raw_s = raw_s / med
+    scales = _snap_bf16_f32(np.clip(raw_s, np.float32(1.0 / max_ratio), np.float32(max_ratio)))
+    scales = np.where(scales > np.float32(0.0), scales, np.float32(1.0))
+    return (
+        np.ascontiguousarray(up / scales[:, None], dtype=np.float32),
+        np.ascontiguousarray(down * scales[None, :], dtype=np.float32),
+    )
+
+
+def absorb_r1_into_dflash2_fc(fc_weight_f32: np.ndarray, r1_f32: np.ndarray) -> np.ndarray:
+    """Right-multiply `dflash2.fc` ([H, K*H]) by `blkdiag(R_1, ..., R_1)` (0.00 ms runtime overhead)."""
+    fc = np.asarray(fc_weight_f32, dtype=np.float32)
+    r1 = np.asarray(r1_f32, dtype=np.float32)
+    if r1.ndim != 2 or r1.shape[0] != r1.shape[1]:
+        raise ValueError(f"SpinQuant R_1 must be square [H, H], got {r1.shape}")
+    h = int(r1.shape[0])
+    if fc.ndim != 2 or fc.shape[0] != h or fc.shape[1] % h != 0:
+        raise ValueError(f"dflash2.fc shape {fc.shape} incompatible with R_1 dim {h}")
+    num_tap = fc.shape[1] // h
+    fc_rot = (fc.reshape(h, num_tap, h) @ r1).reshape(h, num_tap * h)
+    return np.ascontiguousarray(fc_rot, dtype=np.float32)
+
+
+def load_r1_from_rotation_basis(path: Path | str) -> np.ndarray:
+    """Load `spinquant.r1` (F32 [H, H]) from `miv_rotation_basis.safetensors` or a target model dir."""
+    p = Path(path).expanduser().resolve()
+    if p.is_dir():
+        p = p / "miv_rotation_basis.safetensors"
+    if not p.is_file():
+        raise FileNotFoundError(f"Rotation basis file not found: {p}")
+    with p.open("rb") as fh:
+        hdr_len = struct.unpack("<Q", _read_exact(fh, 8, "safetensors header len"))[0]
+        hdr = json.loads(_read_exact(fh, hdr_len, "safetensors header").decode("utf-8"))
+        if "spinquant.r1" not in hdr:
+            raise ValueError(f"Rotation basis '{p}' does not contain 'spinquant.r1'")
+        meta = hdr["spinquant.r1"]
+        dtype = str(meta.get("dtype", ""))
+        shape = [int(v) for v in meta.get("shape", [])]
+        off0, off1 = [int(v) for v in meta["data_offsets"]]
+        if len(shape) != 2 or shape[0] != shape[1] or shape[0] <= 0:
+            raise ValueError(f"Invalid spinquant.r1 shape {shape} in '{p}'")
+        fh.seek(8 + hdr_len + off0)
+        raw = _read_exact(fh, off1 - off0, "spinquant.r1 payload")
+    if dtype == "F32":
+        arr = np.frombuffer(raw, dtype="<f4").copy().reshape(shape)
+    elif dtype == "BF16":
+        arr = _bf16_u16_to_float32(np.frombuffer(raw, dtype=np.uint16).copy()).reshape(shape)
+    elif dtype == "F16":
+        arr = np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(shape)
+    else:
+        raise ValueError(f"Unsupported spinquant.r1 dtype {dtype!r} in '{p}'")
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
+def write_dflash2_artifact(
+    source: SafeTensorSource,
+    output_path: Path,
+    source_repo: str,
+    *,
+    dflash2_quant: str = "bf16",
+    r1_f32: np.ndarray | None = None,
+    rotate_embed_tokens: bool = False,
+    nax_pretile: bool = True,
+    artifact_version: int = DEFAULT_ARTIFACT_VERSION,
+    jobs: int = DEFAULT_JOBS,
+    write_report: bool = True,
+    source_provenance: dict[str, Any] | None = None,
+    legacy_magic: bool = False,
+    progress_cb: Any = None,
+    cancel_check: Any = None,
+) -> dict[str, Any]:
+    """Pack (and optionally R_1-rotate + quantize) any DFlash2 draft checkpoint into `.miv`.
+
+    `dflash2_quant`:
+      - `"bf16"`: all tensors in `direct_bf16_v1` (with optional offline `R_1` on `dflash2.fc`).
+      - `"q8"`: large projections (`fc` + per-layer Q/K/V/O & Gate/Up/Down) in `oq_affine_q8_g64_bf16_v1`
+        (`oq_nax_lane_g64_v2`); norms, `attention_conv.*`, `mlp_conv.*`, and `candidate_selector.*` stay BF16.
+      - `"mivfp4"`: large projections in `mivfp4_gauss_g64_s16_v1` (`mivfp4_nax_lane_g64_v2`), with exact
+        coupled `up_proj <-> down_proj` AWQ smoothing and local `FWHT-64` on `o_proj` & `down_proj`.
+    """
+    if dflash2_quant not in _DFLASH2_QUANT_CHOICES:
+        raise ValueError(
+            f"Unsupported dflash2_quant {dflash2_quant!r}; expected one of {_DFLASH2_QUANT_CHOICES}"
+        )
+    if not _is_dflash2_config(source.config):
+        raise ValueError("write_dflash2_artifact requires a DFlash2DraftModel checkpoint")
+
+    if dflash2_quant == "bf16" and r1_f32 is None:
+        return write_artifact(
+            source,
+            output_path,
+            source_repo,
+            "dflash2_bf16",
+            source_provenance=source_provenance,
+            write_report=write_report,
+            artifact_version=artifact_version,
+            nax_pretile=nax_pretile,
+            fwht64=False,
+            jobs=jobs,
+            legacy_magic=legacy_magic,
+        )
+
+    t0 = time.monotonic()
+    eff_version = VERSION_V2 if dflash2_quant in ("q8", "mivfp4") else artifact_version
+    preflight = _evaluate_two_layer_capability_and_plan(
+        source.config,
+        source.tensors,
+        model_dir=source.model_dir,
+        nax_pretile=nax_pretile,
+        artifact_version=eff_version,
+        require_complete_model=_has_full_model_arch_config(source.config),
+    )
+    if not preflight["eligible"]:
+        fb = preflight.get("first_blocker")
+        if isinstance(fb, dict) and fb.get("tensor"):
+            raise ValueError(
+                f"DFlash2 checkpoint failed capability gate [{preflight['blocker_code']}] "
+                f"on tensor '{fb['tensor']}' (shape {fb['shape']}): {fb['reason']}"
+            )
+        raise ValueError(
+            f"DFlash2 checkpoint failed capability gate [{preflight['blocker_code']}]: {preflight['reason']}"
+        )
+
+    active = {
+        name: info
+        for name, info in source.tensors.items()
+        if not _is_non_text_tensor_name(name)
+    }
+    if not active:
+        raise ValueError("DFlash2 checkpoint contains no active tensors")
+
+    output_path = Path(output_path).expanduser().resolve()
+    protected_paths = {shard.path.resolve() for shard in source.shards.values()} | {
+        (source.model_dir / "config.json").resolve(),
+        (source.model_dir / "model.safetensors.index.json").resolve(),
+        (source.model_dir / "REVISION").resolve(),
+    }
+    if output_path in protected_paths or _conversion_report_path(output_path) in protected_paths:
+        raise ValueError("artifact output would overwrite a source checkpoint file")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    r1_arr = np.ascontiguousarray(r1_f32, dtype=np.float32) if r1_f32 is not None else None
+    source_profile = f"dflash2_{dflash2_quant}"
+
+    # Pre-plan deterministic object ids, layouts, and 256B-aligned payload offsets.
+    planned_tasks: list[dict[str, Any]] = []
+    cursor = 0
+    pretiled_count = 0
+    total_quant_weights = 0
+    for oid, source_name in enumerate(sorted(active)):
+        info = active[source_name]
+        obj_name = f"dflash2.{source_name}"
+        shape = tuple(int(d) for d in info.shape)
+        is_big = dflash2_quant != "bf16" and _is_dflash2_quantizable_matrix(source_name, shape)
+        if not is_big:
+            fmt_id = "direct_bf16_v1"
+            target_layout = "contiguous_le_v1"
+            padded_k: int | None = None
+            do_rot = False
+            plane_sizes = [("data", product(shape) * 2)]
+        elif dflash2_quant == "q8":
+            fmt_id = "oq_affine_q8_g64_bf16_v1"
+            logical_k = int(shape[1])
+            if nax_pretile and (logical_k % 64) == 0:
+                target_layout = "oq_nax_lane_g64_v2"
+                padded_k = align_up(logical_k, 64)
+                pretiled_count += 1
+            else:
+                target_layout = "oq_rowsplit_k128_v1"
+                padded_k = align_up(logical_k, 128)
+            do_rot = False
+            plane_sizes = _plan_plane_specs(fmt_id, target_layout, shape, padded_k)
+            total_quant_weights += int(shape[0]) * padded_k
+        else:
+            fmt_id = "mivfp4_gauss_g64_s16_v1"
+            padded_k = align_up(int(shape[1]), 64)
+            if nax_pretile:
+                target_layout = "mivfp4_nax_lane_g64_v2"
+                pretiled_count += 1
+            else:
+                target_layout = "mivfp4_rowsplit_g64_v1"
+            do_rot = _is_dflash2_fwht64_matrix(source_name)
+            plane_sizes = _plan_plane_specs(fmt_id, target_layout, shape, padded_k)
+            total_quant_weights += int(shape[0]) * padded_k
+
+        cursor = align_up(cursor, OBJECT_ALIGNMENT)
+        obj_begin = cursor
+        plane_layouts: list[tuple[str, int, int, int]] = []
+        for p_kind, p_bytes in plane_sizes:
+            cursor = align_up(cursor, PLANE_ALIGNMENT)
+            plane_layouts.append((p_kind, cursor, p_bytes, PLANE_ALIGNMENT))
+            cursor += p_bytes
+        planned_tasks.append(
+            {
+                "object_id": oid,
+                "source_name": source_name,
+                "name": obj_name,
+                "shape": shape,
+                "format_id": fmt_id,
+                "target_layout": target_layout,
+                "padded_k": padded_k,
+                "do_rot": do_rot,
+                "input_transform": "fwht64" if do_rot else "none",
+                "object_begin": obj_begin,
+                "object_bytes": cursor - obj_begin,
+                "plane_layouts": plane_layouts,
+            }
+        )
+    payload_bytes = cursor
+
+    # Pair per-layer `up_proj` + `down_proj` for exact AWQ smoothing when `dflash2_quant == "mivfp4"`.
+    task_by_source = {t["source_name"]: t for t in planned_tasks}
+    awq_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    paired_names: set[str] = set()
+    if dflash2_quant == "mivfp4":
+        for t in planned_tasks:
+            sname = t["source_name"]
+            if sname.endswith(".mlp.up_proj.weight") and t["format_id"] == "mivfp4_gauss_g64_s16_v1":
+                dname = sname[: -len("up_proj.weight")] + "down_proj.weight"
+                dt = task_by_source.get(dname)
+                if dt is not None and dt["format_id"] == "mivfp4_gauss_g64_s16_v1":
+                    awq_pairs.append((t, dt))
+                    paired_names.add(sname)
+                    paired_names.add(dname)
+
+    payload_fd, payload_name = tempfile.mkstemp(
+        prefix=output_path.name + ".payload.", dir=output_path.parent
+    )
+    try:
+        os.ftruncate(payload_fd, payload_bytes)
+        results_by_id: dict[int, tuple[list[dict[str, Any]], str, float, float]] = {}
+        done_count = 0
+        total_tasks = len(planned_tasks)
+        done_lock = threading.Lock()
+
+        def _emit_single(task: dict[str, Any], override_arr: np.ndarray | None = None) -> None:
+            nonlocal done_count
+            if cancel_check is not None:
+                cancel_check()
+            oid = task["object_id"]
+            sname = task["source_name"]
+            obj_name = task["name"]
+            shape = task["shape"]
+            fmt_id = task["format_id"]
+            target_layout = task["target_layout"]
+            padded_k = task["padded_k"]
+            do_rot = bool(task["do_rot"])
+            plane_layouts = task["plane_layouts"]
+            writers = {
+                p_kind: _IncrementalPlaneWriter(payload_fd, p_kind, off, nb, align)
+                for p_kind, off, nb, align in plane_layouts
+            }
+            sse_val = 0.0
+            sig_sq_val = 0.0
+
+            need_r1_fc = r1_arr is not None and _is_dflash2_fc_name(sname)
+            need_r1_emb = (
+                r1_arr is not None
+                and rotate_embed_tokens
+                and sname in ("shared_embedding.weight", "model.embed_tokens.weight", "embed_tokens.weight")
+            )
+
+            if fmt_id == "direct_bf16_v1":
+                if override_arr is not None or need_r1_fc or need_r1_emb or source.tensors[sname].dtype != "BF16":
+                    arr = override_arr if override_arr is not None else _read_raw_float_or_fp8_f32(source, sname)
+                    if need_r1_fc:
+                        assert r1_arr is not None
+                        arr = absorb_r1_into_dflash2_fc(arr, r1_arr)
+                    elif need_r1_emb:
+                        assert r1_arr is not None
+                        arr = np.ascontiguousarray(arr @ r1_arr, dtype=np.float32)
+                    writers["data"].write(_float32_to_bf16_u16(arr))
+                    plane_records = [writers["data"].finish(obj_name)]
+                    obj_sha = _sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+                else:
+                    kind, p_off, p_bytes, p_align = plane_layouts[0]
+                    view = source.view(sname)
+                    try:
+                        written, checksum, p_sha = _write_plane_stream(payload_fd, p_off, bytes_chunks(view))
+                    finally:
+                        view.release()
+                    if written != p_bytes:
+                        raise ValueError(f"{obj_name}/{kind}: wrote {written}, expected {p_bytes}")
+                    plane_records = [
+                        {
+                            "kind": kind,
+                            "offset": p_off,
+                            "bytes": written,
+                            "alignment": p_align,
+                            "crc32": f"{checksum:08x}",
+                            "sha256": p_sha,
+                        }
+                    ]
+                    obj_sha = p_sha
+            else:
+                assert padded_k is not None
+                arr = override_arr if override_arr is not None else _read_raw_float_or_fp8_f32(source, sname)
+                if need_r1_fc:
+                    assert r1_arr is not None
+                    arr = absorb_r1_into_dflash2_fc(arr, r1_arr)
+                rows, raw_k = int(shape[0]), int(shape[1])
+                if raw_k == padded_k:
+                    w_work = np.ascontiguousarray(arr, dtype=np.float32)
+                else:
+                    w_work = np.zeros((rows, padded_k), dtype=np.float32)
+                    w_work[:, :raw_k] = arr
+                if do_rot:
+                    fwht64_f32_inplace(w_work)
+
+                if fmt_id == "oq_affine_q8_g64_bf16_v1":
+                    codes_u8, sc_u16, bi_u16, sse_val, sig_sq_val = quantize_oq_affine_f32(
+                        w_work, 8, 64
+                    )
+                    if target_layout == "oq_nax_lane_g64_v2":
+                        bn = 32 if rows >= 65536 else 16
+                        padded_n = align_up(rows, bn)
+                        if padded_n > rows:
+                            c_pad = np.zeros((padded_n, padded_k), dtype=np.uint8)
+                            c_pad[:rows] = codes_u8
+                            codes_p = c_pad
+                        else:
+                            codes_p = codes_u8
+                        for p_kind, arr_p in _pack_nax_affine_code_tiles(codes_p, 8, bn, True):
+                            writers[p_kind].write(arr_p)
+                        sb_buf = np.zeros((padded_k // 64, padded_n), dtype=np.uint32)
+                        sb_buf[:, :rows] = (
+                            sc_u16.astype(np.uint32) | (bi_u16.astype(np.uint32) << np.uint32(16))
+                        ).T
+                        writers["nax_sb"].write(sb_buf)
+                    else:
+                        for p_kind, arr_p in _pack_rowsplit_affine_planes_from_codes(
+                            codes_u8, 8, padded_k
+                        ):
+                            writers[p_kind].write(arr_p)
+                        writers["scale"].write(sc_u16)
+                        writers["bias"].write(bi_u16)
+                elif fmt_id == "mivfp4_gauss_g64_s16_v1":
+                    codes_u8, ms_u32, sse_val, sig_sq_val = quantize_mivfp4_f32(
+                        w_work, codebook="gauss"
+                    )
+                    for p_kind, arr_p in _pack_mivfp4_planes(
+                        codes_u8, ms_u32, shape, padded_k, target_layout
+                    ):
+                        writers[p_kind].write(arr_p)
+                else:
+                    raise ValueError(f"Unsupported DFlash2 format_id={fmt_id!r}")
+
+                plane_records = [writers[k_p].finish(obj_name) for k_p, _, _, _ in plane_layouts]
+                obj_sha = _sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+
+            with done_lock:
+                results_by_id[oid] = (plane_records, obj_sha, float(sse_val), float(sig_sq_val))
+                done_count += 1
+                if progress_cb is not None and (
+                    done_count == 1 or done_count % 4 == 0 or done_count == total_tasks
+                ):
+                    pct = 15.0 + 80.0 * (done_count / float(max(total_tasks, 1)))
+                    progress_cb(
+                        "quantizing",
+                        pct,
+                        f"DFlash2 ({dflash2_quant}): {obj_name} ({done_count}/{total_tasks})",
+                        None,
+                    )
+
+        def _emit_awq_pair(up_task: dict[str, Any], down_task: dict[str, Any]) -> None:
+            up_f32 = _read_raw_float_or_fp8_f32(source, up_task["source_name"])
+            down_f32 = _read_raw_float_or_fp8_f32(source, down_task["source_name"])
+            up_sm, down_sm = _apply_dflash2_awq_smoothing(up_f32, down_f32)
+            _emit_single(up_task, override_arr=up_sm)
+            _emit_single(down_task, override_arr=down_sm)
+
+        single_tasks = [t for t in planned_tasks if t["source_name"] not in paired_names]
+        max_workers = min(max(1, int(jobs)), 8)
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            if max_workers == 1:
+                for up_t, down_t in awq_pairs:
+                    _emit_awq_pair(up_t, down_t)
+                for t in single_tasks:
+                    _emit_single(t)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futs = [pool.submit(_emit_awq_pair, up_t, down_t) for up_t, down_t in awq_pairs]
+                    futs.extend(pool.submit(_emit_single, t) for t in single_tasks)
+                    for fut in futs:
+                        fut.result()
+
+        os.fsync(payload_fd)
+        os.close(payload_fd)
+        payload_fd = -1
+
+        object_records: list[dict[str, Any]] = []
+        bindings: list[dict[str, Any]] = []
+        total_sse = 0.0
+        total_sig_sq = 0.0
+        fwht64_count = 0
+        for task in planned_tasks:
+            oid = task["object_id"]
+            plane_records, obj_sha, sse_val, sig_sq_val = results_by_id[oid]
+            total_sse += sse_val
+            total_sig_sq += sig_sq_val
+            rec: dict[str, Any] = {
+                "id": oid,
+                "name": task["name"],
+                "format": task["format_id"],
+                "layout": task["target_layout"],
+                "shape": list(task["shape"]),
+                "object_offset": task["object_begin"],
+                "object_bytes": task["object_bytes"],
+                "object_sha256": obj_sha,
+                "planes": plane_records,
+                "source_tensors": [task["source_name"]],
+            }
+            if task["padded_k"] is not None:
+                rec["padded_k"] = task["padded_k"]
+            if task["input_transform"] == "fwht64":
+                rec["input_transform"] = "fwht64"
+                fwht64_count += 1
+            object_records.append(rec)
+            if not str(task["format_id"]).startswith("direct_"):
+                mod_name = str(task["name"]).removesuffix(".weight")
+                use = infer_weight_use(mod_name) or "linear"
+                bindings.append(
+                    {
+                        "name": task["name"],
+                        "object_id": oid,
+                        "format": task["format_id"],
+                        "use": use,
+                        "activation_policy": (
+                            "AllowA4"
+                            if task["format_id"] == "mxfp4_e2m1_g32_e8m0_v1"
+                            else "A16Only"
+                        ),
+                        "leading_shape": list(task["shape"][:-2]),
+                        "out_features": int(task["shape"][-2]),
+                        "in_features": int(task["shape"][-1]),
+                    }
+                )
+
+        format_registry = _format_registry_for_objects(object_records)
+        provenance = source_provenance or {}
+        source_revision = str(provenance.get("source_revision", source.revision))
+        source_config_sha256 = str(
+            provenance.get(
+                "source_config_sha256",
+                file_sha256_if_present(source.model_dir / "config.json"),
+            )
+        )
+        source_index_sha256 = str(
+            provenance.get(
+                "source_index_sha256",
+                file_sha256_if_present(source.model_dir / "model.safetensors.index.json"),
+            )
+        )
+        magic, schema_id, converter_name = _branding_for_write(
+            eff_version, legacy_magic=legacy_magic
+        )
+        if eff_version == VERSION_V2:
+            flags, format_features = _compute_v2_flags_and_features(
+                object_records, fwht64_o_proj=(dflash2_quant == "mivfp4")
+            )
+        else:
+            flags = 0
+            format_features = None
+
+        graph_gate = preflight["graph_gate"]
+        skipped_tensors = list(preflight["skipped_tensors"])
+        model_meta: dict[str, Any] = {
+            "model_type": source.config.get("model_type", ""),
+            "text_model_type": (source.config.get("text_config") or {}).get("model_type", ""),
+            "source_repo": source_repo,
+            "source_revision": source_revision,
+            "source_profile": source_profile,
+            "source_config_sha256": source_config_sha256,
+            "source_index_sha256": source_index_sha256,
+            "source_tensor_count": len(source.tensors),
+            "source_tensor_bytes": sum(tensor.nbytes for tensor in source.tensors.values()),
+            "has_qk_norm": bool(graph_gate.get("has_qk_norm", False)),
+            "has_shared_expert": False,
+            "skipped_non_text_count": len(skipped_tensors),
+            "dflash2_quant": dflash2_quant,
+            "spinquant_r1_applied": r1_arr is not None,
+        }
+        manifest: dict[str, Any] = {
+            "schema": schema_id,
+            "container_version": eff_version,
+            "model": model_meta,
+            "converter": {
+                "name": converter_name,
+                "version": eff_version,
+                "endianness": "little",
+            },
+            "format_registry": format_registry,
+            "objects": object_records,
+            "views": [],
+            "bindings": bindings,
+            "payload_bytes": payload_bytes,
+        }
+        if format_features is not None:
+            manifest["format_features"] = format_features
+
+        artifact_sha256, manifest_crc, manifest_sha256 = _write_artifact_container(
+            output_path,
+            manifest,
+            payload_name,
+            artifact_version=eff_version,
+            flags=flags,
+            magic=magic,
+        )
+        counts = Counter(record["format"] for record in object_records)
+        quant_bytes = sum(
+            int(r["object_bytes"]) for r in object_records if not str(r["format"]).startswith("direct_")
+        )
+        eff_bpw = (
+            (quant_bytes * 8.0 / float(total_quant_weights))
+            if total_quant_weights > 0
+            else 16.0
+        )
+        sqnr_db = (
+            10.0 * math.log10(total_sig_sq / total_sse)
+            if total_sse > 0.0 and total_sig_sq > 0.0
+            else float("inf")
+        )
+        report: dict[str, Any] = {
+            "schema": "omlx-m5-conversion-report-v1",
+            "artifact": str(output_path),
+            "artifact_version": eff_version,
+            "container_flags": flags,
+            "artifact_bytes": output_path.stat().st_size,
+            "artifact_sha256": artifact_sha256,
+            "manifest_crc32": f"{manifest_crc:08x}",
+            "manifest_sha256": manifest_sha256,
+            "payload_bytes": payload_bytes,
+            "object_count": len(object_records),
+            "binding_count": len(bindings),
+            "pretiled_objects": pretiled_count,
+            "fwht64_objects": fwht64_count,
+            "formats": dict(sorted(counts.items())),
+            "dflash2_quant": dflash2_quant,
+            "spinquant_r1_applied": r1_arr is not None,
+            "awq_smoothed_layers": len(awq_pairs),
+            "effective_bpw": round(eff_bpw, 4),
+            "aggregate_sqnr_db": None if math.isinf(sqnr_db) else round(sqnr_db, 3),
+            "skipped_tensors": skipped_tensors,
+            "source_repo": source_repo,
+            "source_profile": source_profile,
+            "elapsed_seconds": round(time.monotonic() - t0, 4),
+        }
+        if write_report:
+            _write_conversion_report(output_path, report)
+        if progress_cb is not None:
+            progress_cb("saving", 100.0, f"Completed DFlash2 ({dflash2_quant}) packing", None)
+        return report
+    finally:
+        if payload_fd >= 0:
+            os.close(payload_fd)
+        if os.path.exists(payload_name):
+            os.unlink(payload_name)
+
+
 def build_dflash2_recipes(source: SafeTensorSource) -> list[ObjectRecipe]:
     if not _is_dflash2_config(source.config):
         raise ValueError("DFlash2 profile requires DFlash2DraftModel config")
@@ -5562,7 +6170,31 @@ def write_artifact(
     jobs: int = DEFAULT_JOBS,
     prerotated_modules: set[str] | frozenset[str] | None = None,
     legacy_magic: bool = False,
+    progress_cb: Any | None = None,
+    cancel_check: Any | None = None,
+    dflash2_quant: str = "bf16",
+    r1_f32: np.ndarray | None = None,
 ) -> dict:
+    if dflash2_quant not in _DFLASH2_QUANT_CHOICES:
+        raise ValueError(
+            f"Unsupported dflash2_quant {dflash2_quant!r}; expected one of {_DFLASH2_QUANT_CHOICES}"
+        )
+    if _is_dflash2_config(source.config) and (dflash2_quant != "bf16" or r1_f32 is not None):
+        return write_dflash2_artifact(
+            source,
+            output_path,
+            source_repo,
+            dflash2_quant=dflash2_quant,
+            r1_f32=r1_f32,
+            nax_pretile=nax_pretile,
+            artifact_version=VERSION_V2 if dflash2_quant != "bf16" else artifact_version,
+            jobs=jobs,
+            write_report=write_report,
+            source_provenance=source_provenance,
+            legacy_magic=legacy_magic,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
     t0 = time.monotonic()
     preflight = _evaluate_two_layer_capability_and_plan(
         source.config,
@@ -5699,10 +6331,20 @@ def write_artifact(
 
         results_by_id: dict[int, tuple[list[dict], str, float, float]] = {}
         effective_workers = min(max_workers, max(1, len(planned_tasks)))
+        total_tasks = max(1, len(planned_tasks))
+        completed_tasks = 0
+        if progress_cb is not None:
+            progress_cb("saving", 12.0, f"开始重排写入 {total_tasks} 个权重张量…")
         if effective_workers <= 1:
             for task in planned_tasks:
+                if cancel_check is not None and cancel_check():
+                    raise InterruptedError("Artifact packing cancelled")
                 oid, planes, obj_sha, sse, sig_sq = _execute_one(task)
                 results_by_id[oid] = (planes, obj_sha, sse, sig_sq)
+                completed_tasks += 1
+                if progress_cb is not None and (completed_tasks == total_tasks or completed_tasks % 4 == 0):
+                    pct = 12.0 + 80.0 * (completed_tasks / total_tasks)
+                    progress_cb("saving", pct, f"正在重排张量 ({completed_tasks}/{total_tasks})")
         else:
             # Submit heaviest tasks first (LPT scheduling) so tail stragglers don't dominate
             ordered_tasks = sorted(
@@ -5713,9 +6355,19 @@ def write_artifact(
             with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as pool:
                 futures = [pool.submit(_execute_one, task) for task in ordered_tasks]
                 for fut in concurrent.futures.as_completed(futures):
+                    if cancel_check is not None and cancel_check():
+                        for f in futures:
+                            f.cancel()
+                        raise InterruptedError("Artifact packing cancelled")
                     oid, planes, obj_sha, sse, sig_sq = fut.result()
                     results_by_id[oid] = (planes, obj_sha, sse, sig_sq)
+                    completed_tasks += 1
+                    if progress_cb is not None and (completed_tasks == total_tasks or completed_tasks % 4 == 0):
+                        pct = 12.0 + 80.0 * (completed_tasks / total_tasks)
+                        progress_cb("saving", pct, f"正在重排张量 ({completed_tasks}/{total_tasks})")
 
+        if progress_cb is not None:
+            progress_cb("saving", 95.0, "正在封装 .miv 容器清单与校验和…")
         os.fsync(payload_fd)
         os.close(payload_fd)
         payload_fd = -1
@@ -7481,6 +8133,8 @@ def transcode_to_mivfp4(
     jobs: int = DEFAULT_JOBS,
     legacy_magic: bool = False,
     write_report: bool = True,
+    progress_cb: Any | None = None,
+    cancel_check: Any | None = None,
 ) -> dict[str, Any]:
     """Packager v2.1 fast lossless/high-fidelity transcoder -> mivfp4_e2m1_g64_s16_v1 (.miv v2).
 
@@ -8252,10 +8906,20 @@ def transcode_to_mivfp4(
 
             results_by_id: dict[int, tuple[list[dict], str, float, float, int, int]] = {}
             workers = min(max(1, int(jobs)), max(1, len(planned_tasks)))
+            total_tasks = max(1, len(planned_tasks))
+            completed_tasks = 0
+            if progress_cb is not None:
+                progress_cb("quantizing", 15.0, f"开始转码并预排布 {total_tasks} 个张量…")
             if workers <= 1:
                 for task in planned_tasks:
+                    if cancel_check is not None and cancel_check():
+                        raise InterruptedError("MIVFP4 transcode cancelled")
                     oid, pl, sha, sse, sig, zu, tb = _exec_transcode_one(task)
                     results_by_id[oid] = (pl, sha, sse, sig, zu, tb)
+                    completed_tasks += 1
+                    if progress_cb is not None and (completed_tasks == total_tasks or completed_tasks % 4 == 0):
+                        pct = 15.0 + 78.0 * (completed_tasks / total_tasks)
+                        progress_cb("quantizing", pct, f"正在转码重排 ({completed_tasks}/{total_tasks})")
             else:
                 ordered = sorted(
                     planned_tasks,
@@ -8265,9 +8929,19 @@ def transcode_to_mivfp4(
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                     futures = [pool.submit(_exec_transcode_one, t) for t in ordered]
                     for fut in concurrent.futures.as_completed(futures):
+                        if cancel_check is not None and cancel_check():
+                            for f in futures:
+                                f.cancel()
+                            raise InterruptedError("MIVFP4 transcode cancelled")
                         oid, pl, sha, sse, sig, zu, tb = fut.result()
                         results_by_id[oid] = (pl, sha, sse, sig, zu, tb)
+                        completed_tasks += 1
+                        if progress_cb is not None and (completed_tasks == total_tasks or completed_tasks % 4 == 0):
+                            pct = 15.0 + 78.0 * (completed_tasks / total_tasks)
+                            progress_cb("quantizing", pct, f"正在转码重排 ({completed_tasks}/{total_tasks})")
 
+            if progress_cb is not None:
+                progress_cb("saving", 95.0, "正在封装 .miv v2 容器与校验和…")
             os.fsync(payload_fd)
             os.close(payload_fd)
             payload_fd = -1
@@ -8572,17 +9246,24 @@ def command_convert(args: argparse.Namespace) -> None:
                 )
             )
             return
+        dflash2_quant = str(getattr(args, "dflash2_quant", "bf16") or "bf16")
+        rot_basis_arg = getattr(args, "rotation_basis", None)
+        r1_f32 = load_r1_from_rotation_basis(rot_basis_arg) if rot_basis_arg is not None else None
         report = write_artifact(
             source,
             args.output,
             args.source_repo,
             args.profile,
             artifact_version=int(getattr(args, "artifact_version", DEFAULT_ARTIFACT_VERSION)),
-            nax_pretile=bool(getattr(args, "nax_pretile", False)),
+            nax_pretile=bool(getattr(args, "nax_pretile", False)) or (
+                _is_dflash2_config(source.config) and dflash2_quant != "bf16"
+            ),
             fwht64=getattr(args, "fwht64", None),
             fwht64_o_proj=bool(getattr(args, "fwht64_o_proj", True)),
             jobs=int(getattr(args, "jobs", DEFAULT_JOBS)),
             legacy_magic=bool(getattr(args, "legacy_magic", False)),
+            dflash2_quant=dflash2_quant,
+            r1_f32=r1_f32,
         )
         print(
             json.dumps(
@@ -10087,6 +10768,8 @@ def command_quantize_mivfp4(args: argparse.Namespace) -> None:
         dflash2_dir=args.dflash2_dir,
         dflash2_output=args.dflash2_output,
         dflash2_rotate_embed=bool(args.dflash2_rotate_embed),
+        dflash2_quant=str(getattr(args, "dflash2_quant", "bf16") or "bf16"),
+        rotation_basis=getattr(args, "rotation_basis", None),
         fwht64=args.fwht64,
         fwht64_o_proj=bool(args.fwht64_o_proj),
         fwht64_gdn_out=bool(args.fwht64_gdn_out),
@@ -10137,6 +10820,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--nax-pretile",
         action="store_true",
         help="offline pre-tile rank-2 MXFP4, mivfp4, and Q3/Q4/Q5/Q6/Q8 G64/G128 weights for zero-repack M5 NAX",
+    )
+    convert.add_argument(
+        "--dflash2-quant",
+        choices=_DFLASH2_QUANT_CHOICES,
+        default="bf16",
+        help="DFlash2 draft weight quantization mode: bf16 (original), q8 (oq_affine_q8 NAX), or mivfp4 (A/B gauss + AWQ + FWHT-64)",
+    )
+    convert.add_argument(
+        "--rotation-basis",
+        type=Path,
+        default=None,
+        help="optional SpinQuant miv_rotation_basis.safetensors (or target model dir) to offline-absorb blkdiag(R_1) into dflash2.fc",
     )
     _add_v2_artifact_args(convert, default_version=DEFAULT_ARTIFACT_VERSION)
     convert.set_defaults(func=command_convert)
@@ -10198,6 +10893,18 @@ def build_parser() -> argparse.ArgumentParser:
     quant_mivfp4.add_argument("--dflash2-dir", type=Path, default=None)
     quant_mivfp4.add_argument("--dflash2-output", type=Path, default=None)
     quant_mivfp4.add_argument("--dflash2-rotate-embed", action="store_true")
+    quant_mivfp4.add_argument(
+        "--dflash2-quant",
+        choices=_DFLASH2_QUANT_CHOICES,
+        default="bf16",
+        help="DFlash2 companion/standalone quantization tier: bf16, q8, or mivfp4",
+    )
+    quant_mivfp4.add_argument(
+        "--rotation-basis",
+        type=Path,
+        default=None,
+        help="optional SpinQuant miv_rotation_basis.safetensors (or target model dir) for standalone DFlash2 conversion",
+    )
     quant_mivfp4.add_argument(
         "--nax-pretile",
         action=argparse.BooleanOptionalAction,

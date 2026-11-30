@@ -9,6 +9,7 @@ struct BenchmarkJob: Codable, Identifiable {
     var lengths = [512, 2048]
     var output = 128
     var batch = 1
+    var batchSizes: [Int]?
     var suites = ["mmlu"]
     var sampleCounts: [String: Int]?
     var samples = 100

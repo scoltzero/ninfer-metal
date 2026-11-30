@@ -60,6 +60,44 @@ kv_dtype = "affine4_g128"
 rolling_prefix_cache = true
 prefix_cache_gb = 4.0
 
+# Model-architecture-aware KV acceleration (P1 ActKV-Lite + P2 KVMem NVMe 2-tier UMA<->SSD):
+#   "off"         - Lossless default (0-ULP bit-identical, zero overhead)
+#   "actkv_lite"  - Page-level Action-Oriented LRFU eviction + adaptive budget (full_attention / MLA latent; GDN exempt)
+#   "kvmem"       - UMA <-> NVMe SSD session checkpoint offload & restore
+#   "kvmem_actkv" - Combined ActKV-Lite + KVMem page-level & session-level NVMe tiering + semantic recall
+kv_accel_mode = "off"
+# Active KV token budget (0 = auto by model architecture & memory budget).
+actkv_budget_tokens = 0
+# Protected recent tail token window (must be < actkv_budget_tokens when budget > 0 and enabled).
+actkv_reserve_tokens = 2048
+# Protected attention sink pages at sequence start (64 tokens/page; default 2 = 128 tokens).
+actkv_sink_pages = 2
+# Dynamically scale active budget in [min_budget, budget] via decode confidence min-pooling.
+actkv_adaptive_budget = true
+# Action-Oriented LRFU decay factor in (0, 1].
+actkv_lrfu_decay = 0.95
+# NVMe SSD archive directory for KVMem ("" = default cache directory; supports ~/ expansion).
+kvmem_disk_path = ""
+# Maximum NVMe SSD quota for KVMem in GiB (>= 0).
+kvmem_disk_gb = 32.0
+# Maximum cold pages recalled from NVMe per safe boundary in kvmem_actkv mode.
+kvmem_recall_top_pages = 16
+
+# Dynamic / Static YaRN RoPE context extension (512K / 1M ultra-long context):
+#   "off"          - Native RoPE only (default, strict 0-ULP invariance)
+#   "dynamic_yarn" - Tiered runtime YaRN (<= orig_max stays factor=1.0 lossless; >orig_max scales 2x/4x/...)
+#   "static_yarn"  - Fixed YaRN factor from load time
+rope_scaling_mode = "off"
+# YaRN scale factor (0.0 = auto; static_yarn explicit > 0 must be > 1.0).
+rope_yarn_factor = 0.0
+# Original training max_position_embeddings (0 = auto from model config.json, e.g. 262144).
+rope_yarn_original_max_position_embeddings = 0
+# YaRN NTK-by-parts high/low frequency correction bounds (beta_fast > beta_slow > 0).
+rope_yarn_beta_fast = 32.0
+rope_yarn_beta_slow = 1.0
+# Attention temperature mscale (0.0 = auto 0.1 * ln(factor) + 1.0).
+rope_yarn_mscale = 0.0
+
 # Strictly orthogonal prefill execution switches (independent; never mutually exclusive):
 # Prefill dense linear GEMM precision route:
 #   "bf16" - Exact W4A16 (default)
@@ -130,6 +168,25 @@ draft_tokens = 0
 # lora_adapter = "/path/to/qwen38-lora"
 # lora_mode = "merge"
 
+# Example per-model KV acceleration & 512K/1M Dynamic YaRN overrides (keyed by model id; overrides [engine] defaults):
+# [models."Qwen3.8-27B-oQ4e-mtp"]
+# max_context = 1048576
+# kv_accel_mode = "kvmem_actkv"
+# actkv_budget_tokens = 16384
+# actkv_reserve_tokens = 2048
+# actkv_sink_pages = 2
+# actkv_adaptive_budget = true
+# actkv_lrfu_decay = 0.95
+# kvmem_disk_path = "~/Library/Caches/ninfer-metal/kvmem"
+# kvmem_disk_gb = 32.0
+# kvmem_recall_top_pages = 16
+# rope_scaling_mode = "dynamic_yarn"
+# rope_yarn_factor = 0.0
+# rope_yarn_original_max_position_embeddings = 0
+# rope_yarn_beta_fast = 32.0
+# rope_yarn_beta_slow = 1.0
+# rope_yarn_mscale = 0.0
+#
 # ---------------------------------------------------------------------------
 # Standalone Multi-Microkernel Parallel Serving (ONE HTTP port, ZERO Python)
 # ---------------------------------------------------------------------------
@@ -152,6 +209,9 @@ draft_tokens = 0
 # draft_tokens = 3
 # rolling_prefix_cache = true
 # prefix_cache_gb = 4.0
+# kv_accel_mode = "actkv_lite"
+# actkv_budget_tokens = 16384
+# actkv_reserve_tokens = 2048
 # # memory_budget_gb = 28.0
 #
 # [[models]]

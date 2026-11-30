@@ -256,7 +256,8 @@ inline void emit_sage2_prepare_k(
     Encoder &e, const QwenModelConfig &c, U32 context_envelope,
     bool is_affine4, Ref state_k, Ref page_table, Ref attention_positions,
     Ref sage2_kv_ws, const Sage2KvWorkspaceLayout &kv_lo,
-    const std::vector<std::byte> &base_params) {
+    const std::vector<std::byte> &base_params,
+    bool use_active_kv_pos = false) {
   if (sage2_kv_ws.buffer == nullptr || sage2_kv_ws.bytes < kv_lo.total_bytes) {
     throw std::invalid_argument("Sage2 KV workspace buffer missing or too small");
   }
@@ -299,7 +300,7 @@ inline void emit_sage2_prepare_k(
   auto &d_vkv = e.emit("attention_sage2", "omlx_m5_sage2_compute_valid_kv",
                        {.width = 256u}, {.width = 256u},
                        {attention_positions, valid_kv_ref});
-  e.dynamic(d_vkv, 2, prep_bytes, 3, 4);
+  (void)dynamic_attn_pos(e, d_vkv, 2, prep_bytes, 3, 4, use_active_kv_pos);
 
   const char *prep_fn = is_affine4
                             ? "omlx_m5_sage2_prepare_k_affine4_g128_hd256"
@@ -309,7 +310,7 @@ inline void emit_sage2_prepare_k(
       {.width = U64(env_blocks_pad16) * 256u, .height = U64(kvh), .depth = 4u},
       {.width = 256u},
       {state_k, page_table, valid_kv_ref, k_int8_ref, mu_k_ref, s_k_ref});
-  e.dynamic(d_pk, 6, prep_bytes, 3, 4);
+  (void)dynamic_attn_pos(e, d_pk, 6, prep_bytes, 3, 4, use_active_kv_pos);
 }
 
 inline void emit_minference_build_sparse_indices(
@@ -317,7 +318,8 @@ inline void emit_minference_build_sparse_indices(
     Ref query, Ref sage2_kv_ws, const Sage2KvWorkspaceLayout &kv_lo,
     Ref attention_positions, Ref scratch,
     const MInferenceScratchLayout &lo,
-    const std::vector<std::byte> &base_params, U32 forced_wm = 0u) {
+    const std::vector<std::byte> &base_params, U32 forced_wm = 0u,
+    bool use_active_kv_pos = false) {
   if (scratch.buffer == nullptr || scratch.bytes < lo.total_bytes) {
     throw std::invalid_argument("MInference scratch buffer too small");
   }
@@ -407,7 +409,7 @@ inline void emit_minference_build_sparse_indices(
       {.width = 256u},
       {query, k_int8_ref, mu_k_ref, s_k_ref, valid_kv_ref, attention_positions,
        m_split, l_split});
-  e.dynamic(d_stats, 8, mp_bytes, 3, 4);
+  (void)dynamic_attn_pos(e, d_stats, 8, mp_bytes, 3, 4, use_active_kv_pos);
 
   const U64 clear_or_rows = std::max<U64>(
       U64(w_probe) * qh, U64(kvh) * lo.max_kv_blocks);
@@ -415,7 +417,7 @@ inline void emit_minference_build_sparse_indices(
       "attention_minference", "omlx_m5_minference_probe_reduce_and_clear",
       {.width = ((clear_or_rows + 255ull) / 256ull) * 256ull}, {.width = 256u},
       {m_split, l_split, m_glob, inv_z, v_score, d_score});
-  e.dynamic(d_reduce, 6, mp_bytes, 3, 4);
+  (void)dynamic_attn_pos(e, d_reduce, 6, mp_bytes, 3, 4, use_active_kv_pos);
 
   auto &d_score_op = e.emit(
       "attention_minference", "omlx_m5_minference_probe_accum_i8",
@@ -423,19 +425,19 @@ inline void emit_minference_build_sparse_indices(
       {.width = 256u},
       {query, k_int8_ref, mu_k_ref, s_k_ref, valid_kv_ref, attention_positions,
        m_glob, inv_z, v_score, d_score});
-  e.dynamic(d_score_op, 10, mp_bytes, 3, 4);
+  (void)dynamic_attn_pos(e, d_score_op, 10, mp_bytes, 3, 4, use_active_kv_pos);
 
   auto &d_topk = e.emit(
       "attention_minference", "omlx_m5_minference_select_topk",
       {.width = 256u, .height = U64(kvh)}, {.width = 256u},
       {v_score, d_score, attention_positions, top_v, top_s, top_cnt});
-  e.dynamic(d_topk, 6, mp_bytes, 3, 4);
+  (void)dynamic_attn_pos(e, d_topk, 6, mp_bytes, 3, 4, use_active_kv_pos);
 
   auto &d_build = e.emit(
       "attention_minference", "omlx_m5_minference_build_indices",
       {.width = 256u, .height = U64(n_q_blocks) * kvh}, {.width = 256u},
       {attention_positions, top_v, top_s, top_cnt, act_idx, act_cnt});
-  e.dynamic(d_build, 6, mp_bytes, 3, 4);
+  (void)dynamic_attn_pos(e, d_build, 6, mp_bytes, 3, 4, use_active_kv_pos);
 }
 
 inline void emit_paged_flash_prefill_sage2(
@@ -446,7 +448,7 @@ inline void emit_paged_flash_prefill_sage2(
     const Sage2KvWorkspaceLayout &kv_lo,
     std::optional<Ref> minf_scratch = std::nullopt,
     std::optional<Sage2PvMode> pv_mode_override = std::nullopt,
-    U32 forced_wm = 0u) {
+    U32 forced_wm = 0u, bool use_active_kv_pos = false) {
   const U32 qh = U32(c.num_attention_heads);
   const U32 kvh = U32(c.num_key_value_heads);
   if (c.head_dim != 256 || kvh == 0u || (qh % kvh) != 0u) {
@@ -462,7 +464,8 @@ inline void emit_paged_flash_prefill_sage2(
 
   // WP2.1: Run O(N_KV) K-smoothing prepass ONCE per layer before optional MInference & Sage2!
   emit_sage2_prepare_k(e, c, context_envelope, is_affine4, state_k, page_table,
-                       attention_positions, sage2_kv_ws, kv_lo, base_params);
+                       attention_positions, sage2_kv_ws, kv_lo, base_params,
+                       use_active_kv_pos);
 
   // Automatic short-context bypass for MInference (< 4096 KV tokens).
   const bool use_minf = sparse_minference &&
@@ -485,7 +488,8 @@ inline void emit_paged_flash_prefill_sage2(
                                             forced_wm);
     emit_minference_build_sparse_indices(
         e, c, t, context_envelope, query, sage2_kv_ws, kv_lo,
-        attention_positions, *minf_scratch, lo, base_params, forced_wm);
+        attention_positions, *minf_scratch, lo, base_params, forced_wm,
+        use_active_kv_pos);
     act_idx = {minf_scratch->buffer,
                minf_scratch->offset + lo.active_indices_off,
                lo.active_indices_bytes};
@@ -531,7 +535,8 @@ inline void emit_paged_flash_prefill_sage2(
       std::string("paged.sage2.") + (is_affine4 ? "affine4_g128." : "bf16.") +
       sage2_pv_mode_name(pv_mode) + (use_minf ? ".minference_vs.v1" : ".dense.v1");
   e.profile.attention_row_exact_eligible = false;
-  e.dynamic(attn, 12, std::move(sp_bytes), 3, 4);
+  (void)dynamic_attn_pos(e, attn, 12, std::move(sp_bytes), 3, 4,
+                         use_active_kv_pos);
 }
 
 } // namespace omlx::m5::detail::forward

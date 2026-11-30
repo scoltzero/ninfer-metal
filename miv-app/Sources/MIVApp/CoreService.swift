@@ -19,6 +19,8 @@ final class CoreService: ObservableObject {
     @Published private(set) var outputRate: Double?
     @Published private(set) var modelUsageCounters: CoreConnection.UsageCounters = [:]
     @Published private(set) var logText = ""
+    @Published private(set) var logRevision = 0
+    @Published private(set) var serverStartedAt: Date?
     private(set) var apiKey = ""
 
     @Published var hfDiscoveryEnabled: Bool
@@ -29,9 +31,12 @@ final class CoreService: ObservableObject {
     @Published var globalGeneration: [String:String]
     @Published var configuredModels: [MIVConfiguredModel] = []
     @Published var scannedModelPaths: [String] = []
+    @Published var modelMetadata: [String: MIVModelMetadata] = [:]
+    @Published var activeRepacks: [String: MIVRepackProgress] = [:]
     @Published var libraryError: String?
     @Published var isChangingModels = false
     var libraryRevision = 0
+    let auxService = AuxServiceController()
     private var runningModelOverlay: URL?
     let defaults: UserDefaults
     private let explicitExecutable: URL?
@@ -162,7 +167,14 @@ final class CoreService: ObservableObject {
             args += effectiveConfigURL.map { ["--config", $0.path] } ?? ["--no-default-config"]
         }
         args.append("--explicit-providers-only")
+        args.append("--allow-empty")
         args += MIVManagement.launchArguments()
+        if explicitExecutable == nil {
+            let dirs = libraryRoots.map(\.path)
+            if let aux = auxService.ensureStarted(settings: MIVManagement.settings, modelDirs: dirs) {
+                args += ["--aux-service-url", aux.url, "--aux-service-token", aux.token]
+            }
+        }
         child.environment = try managementEnvironment(for: settings)
         let routing = try createRoutingFile()
         defer {
@@ -175,7 +187,8 @@ final class CoreService: ObservableObject {
         }
         if let overlay { args += ["--model-overrides", overlay.path] }
         child.arguments = args
-        let output = try ManagedOutputTail(host: settings.bindHost, port: settings.port)
+        let logSink = explicitExecutable == nil ? MIVManagement.currentLogFile : nil
+        let output = try ManagedOutputTail(host: settings.bindHost, port: settings.port, logFile: logSink)
         child.standardOutput = output.writer
         child.standardError = output.writer
         defer { try? output.writer.close() }
@@ -185,14 +198,22 @@ final class CoreService: ObservableObject {
         try child.run()
         invalidateSnapshot()
         logText = ""
+        logRevision &+= 1
         serviceMessage = nil
         hasBoundListener = false
         outputTail = output
         runningRoutingFile = routing
         runningModelOverlay = overlay
         process = child
+        serverStartedAt = Date()
         isRunning = true
         isStopping = false
+    }
+
+    func clearRuntimeCache() async throws -> Int64 {
+        guard let base = browserURL else { throw CoreFailure("服务地址无效。") }
+        let key = settings.mode == .managed && apiKey.isEmpty ? MIVManagement.localMasterKey() : apiKey
+        return try await CoreConnection(base: base, key: key).clearCache()
     }
 
     private static func checkPort(_ port: Int, host: String) throws {
@@ -231,7 +252,10 @@ final class CoreService: ObservableObject {
     private func readLog(final: Bool = false) {
         guard let outputTail else { return }
         let snapshot = outputTail.snapshot(final: final)
-        if logText != snapshot.text { logText = snapshot.text }
+        if logText != snapshot.text {
+            logText = snapshot.text
+            logRevision &+= 1
+        }
         hasBoundListener = snapshot.listening
     }
 
@@ -239,6 +263,7 @@ final class CoreService: ObservableObject {
         guard process === child else { return }
         readLog(final: true)
         outputTail = nil
+        serverStartedAt = nil
         if let url = runningRoutingFile {
             try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
             runningRoutingFile = nil
@@ -270,7 +295,14 @@ final class CoreService: ObservableObject {
         }
     }
 
+    func syncAuxConfig() {
+        guard explicitExecutable == nil else { return }
+        let dirs = libraryRoots.map(\.path)
+        Task { await auxService.pushConfig(settings: MIVManagement.settings, modelDirs: dirs) }
+    }
+
     func shutdown() {
+        auxService.stop()
         guard let child = process else { return }
         stop()
         let deadline = ProcessInfo.processInfo.systemUptime + 5
@@ -287,6 +319,7 @@ final class CoreService: ObservableObject {
 /// A serial queue owns the fixed-size ring, independently of UI polling.
 private final class ManagedOutputTail {
     private static let capacity = 48 * 1024
+    private static let maxLogFileBytes: UInt64 = 10 * 1024 * 1024
     let writer: FileHandle
     private let reader: FileHandle
     private let source: DispatchSourceRead
@@ -298,12 +331,34 @@ private final class ManagedOutputTail {
     private let marker: Data
     private var overlap = Data()
     private var listening = false
+    private let logFileURL: URL?
+    private var logFileHandle: FileHandle?
+    private var lineBuffer = Data()
+    private static let stampFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss,SSS"
+        return f
+    }()
 
-    init(host: String, port: Int) throws {
+    init(host: String, port: Int, logFile: URL? = nil) throws {
         let pipe = Pipe()
         reader = pipe.fileHandleForReading
         writer = pipe.fileHandleForWriting
         marker = Data("[ninfer-metal-serve] Listening on http://\(host):\(port) (".utf8)
+        self.logFileURL = logFile
+        if let logFile {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: logFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            Self.rotateIfNeeded(at: logFile)
+            if !fm.fileExists(atPath: logFile.path) {
+                fm.createFile(atPath: logFile.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            }
+            if let fh = try? FileHandle(forWritingTo: logFile) {
+                _ = try? fh.seekToEnd()
+                logFileHandle = fh
+            }
+        }
         let fd = reader.fileDescriptor
         let flags = fcntl(fd, F_GETFL)
         guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
@@ -311,11 +366,78 @@ private final class ManagedOutputTail {
         }
         source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setEventHandler { [weak self] in self?.drain(upTo: 64 * 1024) }
-        source.setCancelHandler { [reader] in try? reader.close() }
+        source.setCancelHandler { [weak self, reader] in
+            self?.flushLogBuffer()
+            try? self?.logFileHandle?.close()
+            self?.logFileHandle = nil
+            try? reader.close()
+        }
         source.resume()
     }
 
     deinit { source.cancel() }
+
+    private static func rotateIfNeeded(at url: URL) {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? UInt64, size >= maxLogFileBytes else { return }
+        for i in stride(from: 3, through: 1, by: -1) {
+            let src = url.deletingPathExtension().appendingPathExtension("log.\(i)")
+            let dst = url.deletingPathExtension().appendingPathExtension("log.\(i + 1)")
+            if i == 3 { try? fm.removeItem(at: dst) }
+            if fm.fileExists(atPath: src.path) { try? fm.moveItem(at: src, to: dst) }
+        }
+        let first = url.deletingPathExtension().appendingPathExtension("log.1")
+        try? fm.moveItem(at: url, to: first)
+    }
+
+    private func appendToLogFile(_ bytes: ArraySlice<UInt8>) {
+        guard logFileHandle != nil else { return }
+        lineBuffer.append(contentsOf: bytes)
+        while let nl = lineBuffer.firstIndex(of: 0x0A) {
+            let rawLine = String(decoding: lineBuffer[..<nl], as: UTF8.self)
+            lineBuffer.removeSubrange(...nl)
+            writeFormattedLine(rawLine)
+        }
+    }
+
+    private func flushLogBuffer() {
+        guard logFileHandle != nil, !lineBuffer.isEmpty else { return }
+        let rawLine = String(decoding: lineBuffer, as: UTF8.self)
+        lineBuffer.removeAll()
+        writeFormattedLine(rawLine)
+    }
+
+    private func writeFormattedLine(_ raw: String) {
+        guard let fh = logFileHandle else { return }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+        if trimmed.isEmpty { return }
+        let stamp = Self.stampFormatter.string(from: Date())
+        let formatted: String
+        if trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") {
+            let mod = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+            var rest = String(trimmed[trimmed.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+            let token = rest.prefix { !$0.isWhitespace && $0 != ":" }
+            let level: String
+            if let parsed = LogLevel(rawValue: String(token)) {
+                level = parsed.rawValue
+                rest = String(rest.dropFirst(token.count)).trimmingCharacters(in: CharacterSet(charactersIn: " :"))
+            } else if rest.localizedCaseInsensitiveContains("error") || rest.localizedCaseInsensitiveContains("failed") {
+                level = "ERROR"
+            } else if rest.localizedCaseInsensitiveContains("warn") {
+                level = "WARNING"
+            } else {
+                level = "INFO"
+            }
+            formatted = "\(stamp) - \(mod) - \(level) - \(rest)\n"
+        } else if trimmed.hasPrefix("ninfer-metal-serve: ") {
+            let msg = String(trimmed.dropFirst("ninfer-metal-serve: ".count))
+            formatted = "\(stamp) - ninfer-metal-serve - ERROR - \(msg)\n"
+        } else {
+            formatted = "\(stamp) - ninfer-metal-serve - INFO - \(trimmed)\n"
+        }
+        try? fh.write(contentsOf: Data(formatted.utf8))
+    }
 
     private func drain(upTo maximum: Int) {
         guard !source.isCancelled else { return }
@@ -334,6 +456,7 @@ private final class ManagedOutputTail {
                 // Keep a possible partial marker even when it spans two reads.
                 overlap = listening ? Data() : Data(overlap.suffix(marker.count - 1))
             }
+            appendToLogFile(scratch[..<bytes])
             let first = min(bytes, Self.capacity - cursor)
             ring.replaceSubrange(cursor..<(cursor + first), with: scratch[..<first])
             if first < bytes { ring.replaceSubrange(0..<(bytes - first), with: scratch[first..<bytes]) }

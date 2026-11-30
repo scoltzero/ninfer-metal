@@ -129,19 +129,46 @@ class Workspace:
                     closed_loop=str(params.get("closed_loop", "true")).lower() != "false",
                     preserve_mtp=str(params.get("preserve_mtp", "false")).lower() == "true",
                     sensitivity_model_path=params.get("sensitivity_model_path", ""),
+                    dflash2_quant=params.get("dflash2_quant", "q8"),
                 )
             if op == "start":
+                raw_fwht = params.get("fwht64", None)
+                fwht_val = None if raw_fwht is None else bool(raw_fwht)
                 task = await manager.start_mivfp4_quantization(
                     model_path=params["model_path"],
                     tier=params.get("tier", "mivfp4e"),
                     closed_loop=bool(params.get("closed_loop", True)),
+                    fwht64=fwht_val,
                     preserve_mtp=bool(params.get("preserve_mtp", False)),
                     sensitivity_model_path=params.get("sensitivity_model_path", ""),
                     dflash2_model_path=params.get("dflash2_model_path", ""),
+                    dflash2_quant=str(params.get("dflash2_quant") or "q8"),
                 )
                 return {"success": True, "task": task.to_dict()}
             if op == "cancel" and await manager.cancel_quantization(tail[0]):
                 return {"success": True}
+        elif group == "mivpack":
+            if self.quantizer is None:
+                from omlx.admin.oq_manager import OQManager
+                self.quantizer = OQManager(self.roots)
+            manager = self.quantizer
+            if op == "start":
+                task = await manager._mivfp4_mgr().start_pack_job(
+                    model_path=params["model_path"],
+                    target_format=params.get("target_format", "nax_pretile"),
+                    dflash2_quant=str(params.get("dflash2_quant") or "q8"),
+                )
+                return {"success": True, "task": task.to_dict()}
+            if op == "cancel" and await manager.cancel_quantization(tail[0]):
+                return {"success": True}
+        elif group == "miv":
+            if op == "inspect-models":
+                from omlx.admin.mivfp4_manager import inspect_model_capability
+                paths = params.get("paths") or []
+                def _inspect_all():
+                    return {str(p): inspect_model_capability(str(p)) for p in paths}
+                result = await asyncio.to_thread(_inspect_all)
+                return {"models": result}
         elif group == "upload":
             if self.uploader is None:
                 from omlx.admin.hf_uploader import HFUploader

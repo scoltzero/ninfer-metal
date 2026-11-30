@@ -301,6 +301,28 @@ public:
       }
 
       prefix_cache_gb_ = params.value("prefix_cache_gb", 0.0);
+      kv_accel_mode_ = params.value("kv_accel_mode", std::string("off"));
+      actkv_budget_tokens_ = params.value("actkv_budget_tokens", 0U);
+      actkv_reserve_tokens_ = params.value("actkv_reserve_tokens", 2048U);
+      actkv_sink_pages_ = params.value("actkv_sink_pages", 2U);
+      if (params.contains("actkv_adaptive_budget") &&
+          !params.at("actkv_adaptive_budget").is_null()) {
+        actkv_adaptive_budget_ = parse_bool_or_toggle(
+            params.at("actkv_adaptive_budget"), "actkv_adaptive_budget");
+      } else {
+        actkv_adaptive_budget_ = true;
+      }
+      actkv_lrfu_decay_ = params.value("actkv_lrfu_decay", 0.95);
+      kvmem_disk_path_ = params.value("kvmem_disk_path", std::string{});
+      kvmem_disk_gb_ = params.value("kvmem_disk_gb", 32.0);
+      kvmem_recall_top_pages_ = params.value("kvmem_recall_top_pages", 16U);
+      rope_scaling_mode_ = params.value("rope_scaling_mode", std::string("off"));
+      rope_yarn_factor_ = params.value("rope_yarn_factor", 0.0);
+      rope_yarn_original_max_position_embeddings_ =
+          params.value("rope_yarn_original_max_position_embeddings", 0U);
+      rope_yarn_beta_fast_ = params.value("rope_yarn_beta_fast", 32.0);
+      rope_yarn_beta_slow_ = params.value("rope_yarn_beta_slow", 1.0);
+      rope_yarn_mscale_ = params.value("rope_yarn_mscale", 0.0);
       loaded_ = true;
       worker_ = std::thread([this] { worker_loop(); });
       write_audit_locked();
@@ -493,6 +515,22 @@ private:
           {"memory_budget_bytes", memory_budget_bytes_},
           {"rolling_prefix_cache", rolling_prefix_cache_},
           {"prefix_cache_gb", prefix_cache_gb_},
+          {"kv_accel_mode", kv_accel_mode_},
+          {"actkv_budget_tokens", actkv_budget_tokens_},
+          {"actkv_reserve_tokens", actkv_reserve_tokens_},
+          {"actkv_sink_pages", actkv_sink_pages_},
+          {"actkv_adaptive_budget", actkv_adaptive_budget_},
+          {"actkv_lrfu_decay", actkv_lrfu_decay_},
+          {"kvmem_disk_path", kvmem_disk_path_},
+          {"kvmem_disk_gb", kvmem_disk_gb_},
+          {"kvmem_recall_top_pages", kvmem_recall_top_pages_},
+          {"rope_scaling_mode", rope_scaling_mode_},
+          {"rope_yarn_factor", rope_yarn_factor_},
+          {"rope_yarn_original_max_position_embeddings",
+           rope_yarn_original_max_position_embeddings_},
+          {"rope_yarn_beta_fast", rope_yarn_beta_fast_},
+          {"rope_yarn_beta_slow", rope_yarn_beta_slow_},
+          {"rope_yarn_mscale", rope_yarn_mscale_},
           {"scheduler_hint_history", scheduler_hint_history_},
           {"trim_cache_calls", trim_cache_calls_},
           {"last_trim_target_bytes", last_trim_target_bytes_},
@@ -739,6 +777,21 @@ private:
   std::uint64_t memory_budget_bytes_ = 0;
   bool rolling_prefix_cache_ = false;
   double prefix_cache_gb_ = 0.0;
+  std::string kv_accel_mode_ = "off";
+  std::uint32_t actkv_budget_tokens_ = 0;
+  std::uint32_t actkv_reserve_tokens_ = 2048;
+  std::uint32_t actkv_sink_pages_ = 2;
+  bool actkv_adaptive_budget_ = true;
+  double actkv_lrfu_decay_ = 0.95;
+  std::string kvmem_disk_path_;
+  double kvmem_disk_gb_ = 32.0;
+  std::uint32_t kvmem_recall_top_pages_ = 16;
+  std::string rope_scaling_mode_ = "off";
+  double rope_yarn_factor_ = 0.0;
+  std::uint32_t rope_yarn_original_max_position_embeddings_ = 0;
+  double rope_yarn_beta_fast_ = 32.0;
+  double rope_yarn_beta_slow_ = 1.0;
+  double rope_yarn_mscale_ = 0.0;
   bool gpu_contended_ = false;
   std::vector<bool> scheduler_hint_history_;
   std::uint64_t contended_hint_trues_ = 0;

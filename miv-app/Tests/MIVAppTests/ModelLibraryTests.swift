@@ -87,4 +87,638 @@ final class ModelLibraryTests: XCTestCase {
             }
         }
     }
+
+    func testKvAccelFieldsAreConsolidatedWithZeroDuplicatesAcrossPages() {
+        // ModelPage.memory ("内存与缓存") has been deleted; memory_budget_gb sits on outer overview.
+        XCTAssertFalse(ModelPage.allCases.map(\.rawValue).contains("内存与缓存"))
+        XCTAssertEqual(ModelPage.allCases, [.overview, .acceleration, .kvAccel, .advanced, .miv, .profiles])
+
+        let pageGroups: [[ModelField]] = [
+            ModelField.overviewLoading,
+            ModelField.acceleration,
+            ModelField.kvPrimary,
+            ModelField.kvActKVAdvanced,
+            ModelField.kvMemAdvanced,
+            ModelField.kvRope,
+            ModelField.kvPrefillAdvanced,
+            ModelField.advanced,
+            ModelField.miv
+        ]
+        let allIDs = pageGroups.flatMap { $0.map(\.id) }
+        XCTAssertEqual(allIDs.count, Set(allIDs).count, "Duplicate ModelField IDs across pages")
+        XCTAssertEqual(allIDs.count, ModelField.engine.count)
+
+        XCTAssertEqual(ModelField.overviewLoading.map(\.id), ["max_concurrency", "memory_budget_gb"])
+        XCTAssertEqual(ModelField.kvPrimary.map(\.id), ["max_context", "kv_accel_mode", "kv_dtype"])
+        XCTAssertEqual(Set(ModelField.kvActKVAdvanced.map(\.id)),
+                       Set(["actkv_budget_tokens", "actkv_reserve_tokens",
+                            "actkv_sink_pages", "actkv_adaptive_budget", "actkv_lrfu_decay"]))
+        XCTAssertEqual(Set(ModelField.kvMemAdvanced.map(\.id)),
+                       Set(["kvmem_disk_path", "kvmem_disk_gb", "kvmem_recall_top_pages",
+                            "rolling_prefix_cache", "prefix_cache_gb"]))
+        XCTAssertEqual(Set(ModelField.kvRope.map(\.id)),
+                       Set(["rope_scaling_mode", "rope_yarn_factor",
+                            "rope_yarn_original_max_position_embeddings",
+                            "rope_yarn_beta_fast", "rope_yarn_beta_slow", "rope_yarn_mscale"]))
+        XCTAssertEqual(Set(ModelField.kvPrefillAdvanced.map(\.id)),
+                       Set(["prefill_linear_mode", "prefill_attention_mode",
+                            "prefill_sparse_minference", MIVANEMode.key, "prefill_cache_blend"]))
+
+        // MIV Core tab is ultra-clean: zero prefill fields remain in ModelField.miv.
+        XCTAssertEqual(Set(ModelField.miv.map(\.id)),
+                       Set(["artifact", "metallib_dir", "batch_mode", "sampling_contract"]))
+        for prefillKey in ["prefill_linear_mode", "prefill_attention_mode", "prefill_sparse_minference",
+                           "prefill_cache_blend", MIVANEMode.key] {
+            XCTAssertFalse(ModelField.miv.contains { $0.id == prefillKey },
+                           "Prefill field \(prefillKey) must not remain in ModelField.miv")
+        }
+
+        if case .directory = ModelField.kvMemAdvanced.first(where: { $0.id == "kvmem_disk_path" })?.kind {
+            // Expected directory picker control.
+        } else {
+            XCTFail("kvmem_disk_path must use .directory picker control")
+        }
+    }
+
+    func testKvAccelTypedParsingAndValidationRules() throws {
+        let validInput: [String: String] = [
+            "kv_accel_mode": "kvmem_actkv",
+            "actkv_budget_tokens": "8192",
+            "actkv_reserve_tokens": "2048",
+            "actkv_sink_pages": "2",
+            "actkv_adaptive_budget": "true",
+            "actkv_lrfu_decay": "0.95",
+            "kvmem_disk_path": "~/kvmem-cache",
+            "kvmem_disk_gb": "32.5",
+            "kvmem_recall_top_pages": "16"
+        ]
+        let typed = try ModelField.typed(validInput, fields: ModelField.engine)
+        XCTAssertEqual(typed["kv_accel_mode"] as? String, "kvmem_actkv")
+        XCTAssertEqual(typed["actkv_budget_tokens"] as? Int, 8192)
+        XCTAssertEqual(typed["actkv_reserve_tokens"] as? Int, 2048)
+        XCTAssertEqual(typed["actkv_sink_pages"] as? Int, 2)
+        XCTAssertEqual(typed["actkv_adaptive_budget"] as? Bool, true)
+        XCTAssertEqual(typed["actkv_lrfu_decay"] as? Double, 0.95)
+        XCTAssertEqual(typed["kvmem_disk_path"] as? String, ("~/kvmem-cache" as NSString).expandingTildeInPath)
+        XCTAssertEqual(typed["kvmem_disk_gb"] as? Double, 32.5)
+        XCTAssertEqual(typed["kvmem_recall_top_pages"] as? Int, 16)
+
+        // Boundary values: budget=0 (auto), decay=1, disk_gb=0, sink=0, recall=0.
+        let boundary = try ModelField.typed([
+            "kv_accel_mode": "actkv_lite",
+            "actkv_budget_tokens": "0",
+            "actkv_reserve_tokens": "2048",
+            "actkv_sink_pages": "0",
+            "actkv_lrfu_decay": "1",
+            "kvmem_disk_gb": "0",
+            "kvmem_recall_top_pages": "0"
+        ], fields: ModelField.engine)
+        XCTAssertEqual(boundary["actkv_budget_tokens"] as? Int, 0)
+        XCTAssertEqual(boundary["actkv_lrfu_decay"] as? Double, 1.0)
+
+        // Disabled mode allows stale reserve >= budget so user can always turn KV accel off.
+        let disabled = try ModelField.typed([
+            "kv_accel_mode": "off",
+            "actkv_budget_tokens": "1024",
+            "actkv_reserve_tokens": "2048"
+        ], fields: ModelField.engine)
+        XCTAssertEqual(disabled["kv_accel_mode"] as? String, "off")
+
+        // Enabled modes reject reserve >= budget when budget > 0.
+        for mode in ["actkv_lite", "kvmem", "kvmem_actkv"] {
+            XCTAssertThrowsError(try ModelField.typed([
+                "kv_accel_mode": mode,
+                "actkv_budget_tokens": "2048",
+                "actkv_reserve_tokens": "2048"
+            ], fields: ModelField.engine))
+            XCTAssertThrowsError(try ModelField.typed([
+                "kv_accel_mode": mode,
+                "actkv_budget_tokens": "1024",
+                "actkv_reserve_tokens": "2048"
+            ], fields: ModelField.engine))
+        }
+
+        // Invalid mode and out-of-range numeric fields.
+        XCTAssertThrowsError(try ModelField.typed(["kv_accel_mode": "turbo"], fields: ModelField.engine))
+        for badDecay in ["0", "-0.1", "1.01", "nan", "inf"] {
+            XCTAssertThrowsError(try ModelField.typed(["actkv_lrfu_decay": badDecay], fields: ModelField.engine), badDecay)
+        }
+        XCTAssertThrowsError(try ModelField.typed(["kvmem_disk_gb": "-0.5"], fields: ModelField.engine))
+        XCTAssertThrowsError(try ModelField.typed(["kvmem_disk_gb": "nan"], fields: ModelField.engine))
+        XCTAssertThrowsError(try ModelField.typed(["actkv_sink_pages": "-1"], fields: ModelField.engine))
+        XCTAssertThrowsError(try ModelField.typed(["kvmem_recall_top_pages": "-1"], fields: ModelField.engine))
+        XCTAssertThrowsError(try ModelField.typed(["actkv_budget_tokens": "-64"], fields: ModelField.engine))
+        XCTAssertThrowsError(try ModelField.typed(["actkv_reserve_tokens": "-64"], fields: ModelField.engine))
+    }
+
+    func testKvAccelPresetsAndInheritedValidation() throws {
+        XCTAssertEqual(MIVKVAccelMode.allCases.map(\.rawValue), ["off", "actkv_lite", "kvmem", "kvmem_actkv"])
+        XCTAssertEqual(MIVKVAccelPreset.allCases.count, 3)
+
+        for preset in MIVKVAccelPreset.allCases {
+            var model = MIVLibraryModel(directory: "/models/qwen")
+            preset.apply(to: &model.engine)
+            XCTAssertEqual(model.engine[MIVKVAccelMode.key], preset.mode.rawValue)
+            XCTAssertNil(MIVKVAccelValidation.warning(engine: model.engine))
+            let overlay = try model.overlay()
+            let engine = try XCTUnwrap(overlay["engine"] as? [String: Any])
+            XCTAssertEqual(engine[MIVKVAccelMode.key] as? String, preset.mode.rawValue)
+        }
+
+        // Default reserve (2048) triggers warning when budget <= 2048 and enabled.
+        XCTAssertNotNil(MIVKVAccelValidation.warning(
+            engine: ["kv_accel_mode": "actkv_lite", "actkv_budget_tokens": "1024"]
+        ))
+        // Inherited smaller reserve satisfies reserve < budget.
+        XCTAssertNil(MIVKVAccelValidation.warning(
+            engine: ["kv_accel_mode": "actkv_lite", "actkv_budget_tokens": "1024"],
+            inherited: ["actkv_reserve_tokens": "512"]
+        ))
+        // Inherited enabled mode with explicit budget <= inherited reserve triggers warning.
+        XCTAssertNotNil(MIVKVAccelValidation.warning(
+            engine: ["actkv_budget_tokens": "2048"],
+            inherited: ["kv_accel_mode": "kvmem_actkv", "actkv_reserve_tokens": "2048"]
+        ))
+        // Explicit off suppresses cross-field budget warning even if inherited mode was enabled.
+        XCTAssertNil(MIVKVAccelValidation.warning(
+            engine: ["kv_accel_mode": "off", "actkv_budget_tokens": "1024", "actkv_reserve_tokens": "2048"],
+            inherited: ["kv_accel_mode": "actkv_lite"]
+        ))
+    }
+
+    func testKvAccelRuntimeFormattingAndSettingsSearchIndexing() {
+        XCTAssertTrue(KvAccelRuntimeSection.architectureLabel("hybrid_gdn_full_attn").contains("GDN"))
+        XCTAssertTrue(KvAccelRuntimeSection.architectureLabel("full_attention").contains("Full-Attn"))
+        XCTAssertTrue(KvAccelRuntimeSection.architectureLabel("mla_latent").contains("MLA"))
+        XCTAssertEqual(KvAccelRuntimeSection.architectureLabel("custom_arch"), "custom_arch")
+
+        let canonicalReasons = [
+            "no_evictable_attention_layers",
+            "unsupported_kv_storage_format",
+            "mla_paged_latent_unavailable",
+            "mla_subpath_unsupported",
+            "nvme_disk_disabled",
+            "nvme_init_failed",
+            "invalid_kv_accel_config",
+            "mode_off"
+        ]
+        for code in canonicalReasons {
+            let rendered = KvAccelRuntimeSection.reasonLabel(code)
+            XCTAssertFalse(rendered.isEmpty, code)
+            XCTAssertNotEqual(rendered, code, "Canonical reason \(code) should map to human-readable text")
+        }
+        XCTAssertEqual(KvAccelRuntimeSection.reasonLabel("unknown_future_reason"), "unknown_future_reason")
+
+        XCTAssertEqual(KvAccelRuntimeSection.formatBytes(0), "0 B")
+        XCTAssertEqual(KvAccelRuntimeSection.formatBytes(512), "512 B")
+        XCTAssertEqual(KvAccelRuntimeSection.formatBytes(4096), "4 KB")
+        XCTAssertEqual(KvAccelRuntimeSection.formatBytes(10 * 1024 * 1024), "10.0 MB")
+        XCTAssertEqual(KvAccelRuntimeSection.formatBytes(3 * 1024 * 1024 * 1024), "3.00 GB")
+
+        XCTAssertTrue(KvAccelRuntimeSection.formatYarnFactor(1.0, active: false).contains("1.0x"))
+        XCTAssertTrue(KvAccelRuntimeSection.formatYarnFactor(1.0, active: false).contains("原生无损"))
+        XCTAssertTrue(KvAccelRuntimeSection.formatYarnFactor(2.0, active: true).contains("2.0x"))
+        XCTAssertTrue(KvAccelRuntimeSection.formatYarnFactor(4.0, active: true).contains("4.0x"))
+        XCTAssertTrue(KvAccelRuntimeSection.formatYarnFactor(1.25, active: true).contains("1.25x"))
+
+        XCTAssertEqual(KvAccelRuntimeSection.formatTokenCount(512), "512")
+        XCTAssertEqual(KvAccelRuntimeSection.formatTokenCount(20_480), "20K")
+        XCTAssertEqual(KvAccelRuntimeSection.formatTokenCount(262_144), "256K")
+        XCTAssertEqual(KvAccelRuntimeSection.formatTokenCount(524_288), "512K")
+        XCTAssertEqual(KvAccelRuntimeSection.formatTokenCount(1_048_576), "1M")
+
+        let pair = KvAccelRuntimeSection.formatPoolCapacity(physicalPages: 320, logicalMaxPages: 16_384)
+        XCTAssertTrue(pair.contains("320"))
+        XCTAssertTrue(pair.contains("16,384"))
+        XCTAssertTrue(pair.contains("20K"))
+        XCTAssertTrue(pair.contains("1M"))
+        let physOnly = KvAccelRuntimeSection.formatPoolCapacity(physicalPages: 256, logicalMaxPages: nil)
+        XCTAssertTrue(physOnly.contains("256"))
+        XCTAssertTrue(physOnly.contains("16K"))
+        let logOnly = KvAccelRuntimeSection.formatPoolCapacity(physicalPages: nil, logicalMaxPages: 8_192)
+        XCTAssertTrue(logOnly.contains("8,192"))
+        XCTAssertTrue(logOnly.contains("512K"))
+
+        for query in [
+            "KV 加速", "KV Acceleration", "ActKV-Lite", "KVMem",
+            "max_context", "kv_dtype", "rolling_prefix_cache", "prefix_cache_gb", "prefill_cache_blend",
+            "kv_accel_mode", "actkv_budget_tokens", "actkv_reserve_tokens",
+            "actkv_sink_pages", "actkv_adaptive_budget", "actkv_lrfu_decay",
+            "kvmem_disk_path", "kvmem_disk_gb", "kvmem_recall_top_pages",
+            "RoPE", "Dynamic YaRN", "Static YaRN", "256K", "512K", "1M",
+            "rope_scaling_mode", "rope_yarn_factor",
+            "rope_yarn_original_max_position_embeddings",
+            "rope_yarn_beta_fast", "rope_yarn_beta_slow", "rope_yarn_mscale",
+            "路线 A", "路线 B", "prefill_linear_mode", "prefill_attention_mode",
+            "prefill_sparse_minference", "prefill_ane_mode", "Sage2", "MInference", "W4A8"
+        ] {
+            let matches = SettingsSearch.results(for: query).filter {
+                $0.section == .models && $0.modelPage == ModelPage.kvAccel.rawValue
+            }
+            XCTAssertFalse(matches.isEmpty, "SettingsSearch should index \(query) -> KV Acceleration")
+        }
+
+        // Verify memory_budget_gb, concurrency, and hero presets route to outer overview; zero deleted 内存与缓存 page entries.
+        for overviewQuery in ["memory_budget_gb", "并发数", "全速 DFlash2", "全速 MTP"] {
+            XCTAssertFalse(SettingsSearch.results(for: overviewQuery).filter {
+                $0.section == .models && $0.modelPage == ModelPage.overview.rawValue
+            }.isEmpty, "SettingsSearch should index \(overviewQuery) -> overview")
+        }
+        XCTAssertTrue(SettingsSearch.results(for: "内存与缓存").filter {
+            $0.modelPage == "内存与缓存"
+        }.isEmpty)
+        XCTAssertFalse(SettingsSearch.results(for: "DFlash2").filter {
+            $0.section == .models && $0.modelPage == ModelPage.acceleration.rawValue
+        }.isEmpty)
+        XCTAssertFalse(SettingsSearch.results(for: "sampling_contract").filter {
+            $0.section == .models && $0.modelPage == ModelPage.miv.rawValue
+        }.isEmpty)
+    }
+
+    func testRopeYarnTypedParsingValidationAndContextExtensionPresets() throws {
+        XCTAssertEqual(MIVRopeScalingMode.allCases.map(\.rawValue), ["off", "dynamic_yarn", "static_yarn"])
+        XCTAssertEqual(MIVContextExtensionPreset.allCases.count, 3)
+
+        let validRope = try ModelField.typed([
+            "rope_scaling_mode": "static_yarn",
+            "rope_yarn_factor": "4.0",
+            "rope_yarn_original_max_position_embeddings": "262144",
+            "rope_yarn_beta_fast": "32.0",
+            "rope_yarn_beta_slow": "1.0",
+            "rope_yarn_mscale": "1.1386"
+        ], fields: ModelField.engine)
+        XCTAssertEqual(validRope["rope_scaling_mode"] as? String, "static_yarn")
+        XCTAssertEqual(validRope["rope_yarn_factor"] as? Double, 4.0)
+        XCTAssertEqual(validRope["rope_yarn_original_max_position_embeddings"] as? Int, 262_144)
+        XCTAssertEqual(validRope["rope_yarn_beta_fast"] as? Double, 32.0)
+        XCTAssertEqual(validRope["rope_yarn_beta_slow"] as? Double, 1.0)
+        XCTAssertEqual(validRope["rope_yarn_mscale"] as? Double, 1.1386)
+
+        // Auto zero values are valid across modes, including static_yarn with factor = 0 (auto).
+        let autoRope = try ModelField.typed([
+            "rope_scaling_mode": "static_yarn",
+            "rope_yarn_factor": "0",
+            "rope_yarn_original_max_position_embeddings": "0",
+            "rope_yarn_mscale": "0"
+        ], fields: ModelField.engine)
+        XCTAssertEqual(autoRope["rope_yarn_factor"] as? Double, 0.0)
+        XCTAssertEqual(autoRope["rope_yarn_original_max_position_embeddings"] as? Int, 0)
+        XCTAssertEqual(autoRope["rope_yarn_mscale"] as? Double, 0.0)
+
+        // Reject invalid mode, negative/non-finite bounds, beta_fast <= beta_slow, static_yarn 0 < factor <= 1.
+        XCTAssertThrowsError(try ModelField.typed(["rope_scaling_mode": "linear"], fields: ModelField.engine))
+        for badFactor in ["-1", "-0.1", "nan", "inf"] {
+            XCTAssertThrowsError(try ModelField.typed(["rope_yarn_factor": badFactor], fields: ModelField.engine), badFactor)
+        }
+        for badStaticFactor in ["0.5", "1", "1.0"] {
+            XCTAssertThrowsError(try ModelField.typed([
+                "rope_scaling_mode": "static_yarn",
+                "rope_yarn_factor": badStaticFactor
+            ], fields: ModelField.engine), badStaticFactor)
+        }
+        XCTAssertThrowsError(try ModelField.typed(["rope_yarn_original_max_position_embeddings": "-1"], fields: ModelField.engine))
+        for badBeta in ["0", "-1", "nan", "inf"] {
+            XCTAssertThrowsError(try ModelField.typed(["rope_yarn_beta_fast": badBeta], fields: ModelField.engine), badBeta)
+            XCTAssertThrowsError(try ModelField.typed(["rope_yarn_beta_slow": badBeta], fields: ModelField.engine), badBeta)
+        }
+        XCTAssertThrowsError(try ModelField.typed([
+            "rope_yarn_beta_fast": "1.0",
+            "rope_yarn_beta_slow": "1.0"
+        ], fields: ModelField.engine))
+        XCTAssertThrowsError(try ModelField.typed([
+            "rope_yarn_beta_fast": "2.0",
+            "rope_yarn_beta_slow": "4.0"
+        ], fields: ModelField.engine))
+        XCTAssertThrowsError(try ModelField.typed(["rope_yarn_mscale": "-0.1"], fields: ModelField.engine))
+        XCTAssertThrowsError(try ModelField.typed(["rope_yarn_mscale": "nan"], fields: ModelField.engine))
+
+        // Inherited cross-field validation in MIVKVAccelValidation.
+        XCTAssertNotNil(MIVKVAccelValidation.warning(engine: ["rope_yarn_beta_fast": "0.5"]))
+        XCTAssertNil(MIVKVAccelValidation.warning(
+            engine: ["rope_yarn_beta_fast": "0.5"],
+            inherited: ["rope_yarn_beta_slow": "0.25"]
+        ))
+        XCTAssertNotNil(MIVKVAccelValidation.warning(engine: ["rope_yarn_beta_slow": "32.0"]))
+        XCTAssertNotNil(MIVKVAccelValidation.warning(
+            engine: ["rope_yarn_factor": "1.0"],
+            inherited: ["rope_scaling_mode": "static_yarn"]
+        ))
+        XCTAssertNil(MIVKVAccelValidation.warning(
+            engine: ["rope_yarn_factor": "0"],
+            inherited: ["rope_scaling_mode": "static_yarn"]
+        ))
+
+        // Verify 256K / 512K / 1M context-extension presets.
+        let expectedContexts: [(MIVContextExtensionPreset, Int, String, String)] = [
+            (.native256K, 262_144, "off", "off"),
+            (.dynamic512K, 524_288, "dynamic_yarn", "actkv_lite"),
+            (.dynamic1MKvMem, 1_048_576, "dynamic_yarn", "kvmem_actkv")
+        ]
+        for (preset, expectedCtx, expectedRope, expectedKv) in expectedContexts {
+            var model = MIVLibraryModel(directory: "/models/qwen3.8-27b")
+            preset.apply(to: &model.engine)
+            XCTAssertEqual(model.engine["max_context"], String(expectedCtx))
+            XCTAssertEqual(model.engine["rope_scaling_mode"], expectedRope)
+            XCTAssertEqual(model.engine["kv_accel_mode"], expectedKv)
+            XCTAssertNil(MIVKVAccelValidation.warning(engine: model.engine))
+            let overlay = try model.overlay()
+            let engine = try XCTUnwrap(overlay["engine"] as? [String: Any])
+            XCTAssertEqual(engine["max_context"] as? Int, expectedCtx)
+            XCTAssertEqual(engine["rope_scaling_mode"] as? String, expectedRope)
+            XCTAssertEqual(engine["kv_accel_mode"] as? String, expectedKv)
+        }
+    }
+
+    func testBuiltInAndCustomModelPresetsSaveApplyAndDelete() throws {
+        XCTAssertEqual(MIVModelPreset.allCases, [
+            .fullSpeedDFlash2,
+            .fullSpeedMTP,
+            .longContext512K,
+            .extreme1MKvMem,
+            .strictNativeLossless
+        ])
+        XCTAssertEqual(MIVModelPreset.heroDefaults, [.fullSpeedDFlash2, .fullSpeedMTP])
+
+        // All 5 built-in verified optimal presets validate and serialize cleanly.
+        for preset in MIVModelPreset.allCases {
+            var model = MIVLibraryModel(directory: "/models/Qwen3.8-27B-MIVFP4e")
+            preset.apply(to: &model.engine)
+            XCTAssertNil(MIVKVAccelValidation.detailedWarning(engine: model.engine), preset.rawValue)
+            _ = try model.overlay()
+        }
+
+        // Companion draft directory auto-selection prefers matching family and ranks MIVFP4 > Q8 > BF16
+        // (even when the base model name contains "MIVFP4e" before "-DFlash2").
+        let draftBF16 = (name: "Qwen3.8-27B-MIVFP4e-DFlash2", directory: "/Volumes/p44pro/models/Qwen3.8-27B-MIVFP4e-DFlash2")
+        let draftQ8 = (name: "Qwen3.8-27B-MIVFP4e-DFlash2-Q8", directory: "/Volumes/p44pro/models/Qwen3.8-27B-MIVFP4e-DFlash2-Q8")
+        let draftMIVFP4 = (name: "Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4", directory: "/Volumes/p44pro/models/Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4")
+        let unrelatedMIVFP4 = (name: "OtherModel-70B-DFlash2-MIVFP4", directory: "/Volumes/p44pro/models/OtherModel-70B-DFlash2-MIVFP4")
+
+        XCTAssertEqual(
+            MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-27B-MIVFP4e",
+                                                   candidates: [draftBF16, draftQ8, draftMIVFP4, unrelatedMIVFP4]),
+            draftMIVFP4.directory
+        )
+        XCTAssertEqual(
+            MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-27B-MIVFP4e",
+                                                   candidates: [draftBF16, draftQ8, unrelatedMIVFP4]),
+            draftQ8.directory
+        )
+        XCTAssertEqual(
+            MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-27B-MIVFP4e",
+                                                   candidates: [draftBF16, unrelatedMIVFP4]),
+            draftBF16.directory
+        )
+        XCTAssertNil(MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-27B-MIVFP4e", candidates: []))
+
+        // Preset 1: Full-Speed DFlash2 (256K) — auto-fills preferred draft_dir when empty.
+        var fullDFlash = MIVLibraryModel(directory: "/models/Qwen3.8-27B-MIVFP4e")
+        MIVModelPreset.fullSpeedDFlash2.apply(to: &fullDFlash.engine, preferredDraftDir: draftMIVFP4.directory)
+        XCTAssertEqual(fullDFlash.engine["max_context"], "262144")
+        XCTAssertEqual(fullDFlash.engine["kv_dtype"], "affine4_g128")
+        XCTAssertEqual(fullDFlash.engine["kv_accel_mode"], "off")
+        XCTAssertEqual(fullDFlash.engine["rope_scaling_mode"], "off")
+        XCTAssertEqual(fullDFlash.engine["rope_yarn_factor"], "0")
+        XCTAssertEqual(fullDFlash.engine["prefill_linear_mode"], "w4a8")
+        XCTAssertEqual(fullDFlash.engine["prefill_attention_mode"], "sage2")
+        XCTAssertEqual(fullDFlash.engine["prefill_sparse_minference"], "true")
+        XCTAssertEqual(fullDFlash.engine[MIVANEMode.key], "off")
+        XCTAssertEqual(fullDFlash.engine["spec_backend"], "dflash2")
+        XCTAssertEqual(fullDFlash.engine["draft_tokens"], "7")
+        XCTAssertEqual(fullDFlash.engine["draft_dir"], draftMIVFP4.directory)
+        XCTAssertEqual(MIVModelPreset.matchingHero(engine: fullDFlash.engine), .fullSpeedDFlash2)
+
+        // Preserves user-selected draft_dir instead of overwriting with preferredDraftDir.
+        var customDraft = MIVLibraryModel(directory: "/models/Qwen3.8-27B-MIVFP4e")
+        customDraft.engine["draft_dir"] = draftQ8.directory
+        MIVModelPreset.fullSpeedDFlash2.apply(to: &customDraft.engine, preferredDraftDir: draftMIVFP4.directory)
+        XCTAssertEqual(customDraft.engine["draft_dir"], draftQ8.directory)
+
+        // Preset 2: Full-Speed MTP (256K) — same 256K full-speed GPU prefill + built-in MTP (D=4).
+        var fullMTP = MIVLibraryModel(directory: "/models/Qwen3.8-27B-MIVFP4e")
+        MIVModelPreset.fullSpeedMTP.apply(to: &fullMTP.engine)
+        XCTAssertEqual(fullMTP.engine["max_context"], "262144")
+        XCTAssertEqual(fullMTP.engine["kv_dtype"], "affine4_g128")
+        XCTAssertEqual(fullMTP.engine["kv_accel_mode"], "off")
+        XCTAssertEqual(fullMTP.engine["rope_scaling_mode"], "off")
+        XCTAssertEqual(fullMTP.engine["rope_yarn_factor"], "0")
+        XCTAssertEqual(fullMTP.engine["prefill_linear_mode"], "w4a8")
+        XCTAssertEqual(fullMTP.engine["prefill_attention_mode"], "sage2")
+        XCTAssertEqual(fullMTP.engine["prefill_sparse_minference"], "true")
+        XCTAssertEqual(fullMTP.engine[MIVANEMode.key], "off")
+        XCTAssertEqual(fullMTP.engine["spec_backend"], "mtp")
+        XCTAssertEqual(fullMTP.engine["draft_tokens"], "4")
+        XCTAssertEqual(MIVModelPreset.matchingHero(engine: fullMTP.engine), .fullSpeedMTP)
+
+        // Turning KVMem/ActKV-Lite ON clears hero active match cleanly.
+        var optedIn = fullMTP.engine
+        optedIn["kv_accel_mode"] = "actkv_lite"
+        XCTAssertNil(MIVModelPreset.matchingHero(engine: optedIn))
+
+        // Custom preset save / reload / overwrite / apply / delete persistence.
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertThrowsError(try MIVModelPresetStore.save(name: "   ", engine: [:], to: defaults))
+        XCTAssertThrowsError(try MIVModelPresetStore.save(
+            name: "Bad",
+            engine: ["kv_accel_mode": "actkv_lite", "actkv_budget_tokens": "1024", "actkv_reserve_tokens": "2048"],
+            to: defaults
+        ))
+
+        let saved = try MIVModelPresetStore.save(
+            name: "Daily Coding 256K",
+            engine: fullDFlash.engine,
+            generation: ["temperature": "0.2", "max_tokens": "4096"],
+            to: defaults
+        )
+        XCTAssertEqual(saved.count, 1)
+        let loaded = MIVModelPresetStore.load(from: defaults)
+        XCTAssertEqual(loaded.count, 1)
+        XCTAssertEqual(loaded.first?.name, "Daily Coding 256K")
+
+        var target = MIVLibraryModel(directory: "/models/other")
+        loaded[0].apply(to: &target)
+        XCTAssertEqual(target.engine["max_context"], "262144")
+        XCTAssertEqual(target.engine["spec_backend"], "dflash2")
+        XCTAssertEqual(target.generation["temperature"], "0.2")
+
+        // Overwrite by same name keeps single entry.
+        let updated = try MIVModelPresetStore.save(
+            name: "Daily Coding 256K",
+            engine: ["max_context": "524288", "kv_accel_mode": "actkv_lite"],
+            generation: [:],
+            to: defaults
+        )
+        XCTAssertEqual(updated.count, 1)
+        XCTAssertEqual(updated.first?.engine["max_context"], "524288")
+
+        // Delete removes preset cleanly.
+        let afterDelete = MIVModelPresetStore.delete(id: updated[0].id, from: defaults)
+        XCTAssertTrue(afterDelete.isEmpty)
+        XCTAssertTrue(MIVModelPresetStore.load(from: defaults).isEmpty)
+    }
+
+    func testSpeculativeDecodingStrictThreeModesAndConditionalVisibility() throws {
+        XCTAssertEqual(MIVSpecBackend.allCases.map(\.rawValue), ["none", "mtp", "dflash2"])
+        XCTAssertEqual(MIVSpecBackend.resolved(from: nil), .none)
+        XCTAssertEqual(MIVSpecBackend.resolved(from: ""), .none)
+        XCTAssertEqual(MIVSpecBackend.resolved(from: "auto"), .none)
+        XCTAssertEqual(MIVSpecBackend.resolved(from: "mtp"), .mtp)
+        XCTAssertEqual(MIVSpecBackend.resolved(from: "dflash2"), .dflash2)
+
+        // Strict conditional UI visibility: none hides all, mtp hides DFlash2, dflash2 hides MTP.
+        XCTAssertTrue(ModelField.accelerationFields(for: .none).isEmpty)
+        XCTAssertEqual(ModelField.accelerationFields(for: .mtp).map(\.id), ["draft_tokens", "mtp_artifact"])
+        XCTAssertEqual(ModelField.accelerationFields(for: .dflash2).map(\.id), ["draft_dir", "draft_artifact", "draft_tokens"])
+
+        // ModelField.typed enforces the strict 3 choices (rejects legacy "auto").
+        XCTAssertThrowsError(try ModelField.typed(["spec_backend": "auto"], fields: ModelField.engine))
+        for valid in ["none", "mtp", "dflash2"] {
+            let typed = try ModelField.typed(["spec_backend": valid], fields: ModelField.engine)
+            XCTAssertEqual(typed["spec_backend"] as? String, valid)
+        }
+
+        // Legacy saved models with spec_backend == "auto" migrate cleanly without breaking overlay().
+        var legacy = MIVLibraryModel(directory: "/models/legacy")
+        legacy.engine["spec_backend"] = "auto"
+        let migrated = legacy.migratingLegacyANE
+        XCTAssertNil(migrated.engine["spec_backend"])
+        _ = try legacy.overlay()
+    }
+
+    func testPrefillPresetsAndCollapsedSectionValidationDiagnostics() throws {
+        XCTAssertEqual(MIVPrefillPreset.allCases, [.routeA, .routeB, .aneW4A8, .nativeOff])
+
+        for preset in MIVPrefillPreset.allCases {
+            var engine: [String: String] = [:]
+            preset.apply(to: &engine)
+            XCTAssertEqual(MIVPrefillPreset.matching(engine: engine), preset, preset.rawValue)
+            let typed = try ModelField.typed(engine, fields: ModelField.engine)
+            XCTAssertNotNil(typed["prefill_linear_mode"])
+            XCTAssertNotNil(typed["prefill_attention_mode"])
+            XCTAssertNotNil(typed["prefill_sparse_minference"])
+            XCTAssertNotNil(typed[MIVANEMode.key])
+        }
+
+        // Route A exact values
+        var routeA: [String: String] = [:]
+        MIVPrefillPreset.routeA.apply(to: &routeA)
+        XCTAssertEqual(routeA["prefill_linear_mode"], "w4a8")
+        XCTAssertEqual(routeA["prefill_attention_mode"], "exact_nax")
+        XCTAssertEqual(routeA["prefill_sparse_minference"], "false")
+        XCTAssertEqual(routeA[MIVANEMode.key], "off")
+
+        // Route B exact values
+        var routeB: [String: String] = [:]
+        MIVPrefillPreset.routeB.apply(to: &routeB)
+        XCTAssertEqual(routeB["prefill_attention_mode"], "sage2")
+        XCTAssertEqual(routeB["prefill_sparse_minference"], "true")
+
+        // ANE W4A8 exact values
+        var ane: [String: String] = [:]
+        MIVPrefillPreset.aneW4A8.apply(to: &ane)
+        XCTAssertEqual(ane["prefill_linear_mode"], "w4a8")
+        XCTAssertEqual(ane[MIVANEMode.key], "auto")
+
+        // Orthogonal Prefill switches (Route A = W4A8, Route B = Sage2 + MInference default true, ANE = Dual-ANE)
+        // + Full Speed / Full Speed + ANE / Lossless Off quick modes.
+        var eng: [String: String] = [:]
+        MIVPrefillQuickMode.losslessOff.apply(to: &eng)
+        XCTAssertEqual(MIVPrefillQuickMode.matching(engine: eng), .losslessOff)
+        var sw = MIVPrefillSwitchState(engine: eng)
+        XCTAssertFalse(sw.routeA)
+        XCTAssertFalse(sw.routeB)
+        XCTAssertFalse(sw.ane)
+        XCTAssertFalse(sw.sparseMInference)
+
+        // Toggle Route A ON independently (sets w4a8, keeps Route B & ANE off).
+        MIVPrefillSwitchState.setRouteA(true, in: &eng)
+        sw = MIVPrefillSwitchState(engine: eng)
+        XCTAssertTrue(sw.routeA)
+        XCTAssertFalse(sw.routeAIsAuto)
+        XCTAssertFalse(sw.routeB)
+        XCTAssertFalse(sw.ane)
+        XCTAssertEqual(eng["prefill_linear_mode"], "w4a8")
+        XCTAssertNil(MIVPrefillQuickMode.matching(engine: eng))
+
+        // Toggle Route B ON -> sets sage2 + prefill_sparse_minference = "true"; now matches Full Speed!
+        MIVPrefillSwitchState.setRouteB(true, in: &eng)
+        sw = MIVPrefillSwitchState(engine: eng)
+        XCTAssertTrue(sw.routeA)
+        XCTAssertTrue(sw.routeB)
+        XCTAssertTrue(sw.sparseMInference)
+        XCTAssertFalse(sw.ane)
+        XCTAssertEqual(eng["prefill_attention_mode"], "sage2")
+        XCTAssertEqual(eng["prefill_sparse_minference"], "true")
+        XCTAssertEqual(MIVPrefillQuickMode.matching(engine: eng), .fullSpeed)
+
+        // Toggle ANE ON -> sets auto; now matches Full Speed + ANE!
+        MIVPrefillSwitchState.setANE(true, in: &eng)
+        sw = MIVPrefillSwitchState(engine: eng)
+        XCTAssertTrue(sw.ane)
+        XCTAssertEqual(eng[MIVANEMode.key], "auto")
+        XCTAssertEqual(MIVPrefillQuickMode.matching(engine: eng), .fullSpeedWithANE)
+
+        // Dense Sage2 (manual override of prefill_sparse_minference = false in Advanced) keeps Route B ON.
+        eng["prefill_sparse_minference"] = "false"
+        sw = MIVPrefillSwitchState(engine: eng)
+        XCTAssertTrue(sw.routeB)
+        XCTAssertFalse(sw.sparseMInference)
+
+        // Preserves custom non-off ANE mode when applying Full Speed + ANE.
+        eng[MIVANEMode.key] = MIVANEMode.ultraFP16SwiGLU.rawValue
+        MIVPrefillQuickMode.fullSpeedWithANE.apply(to: &eng)
+        XCTAssertEqual(eng[MIVANEMode.key], MIVANEMode.ultraFP16SwiGLU.rawValue)
+        XCTAssertEqual(eng["prefill_linear_mode"], "w4a8")
+        XCTAssertEqual(eng["prefill_attention_mode"], "sage2")
+        XCTAssertEqual(eng["prefill_sparse_minference"], "true")
+
+        // Turning Route B OFF clears sage2 -> exact_nax and sparse -> false without touching Route A or ANE.
+        MIVPrefillSwitchState.setRouteB(false, in: &eng)
+        XCTAssertEqual(eng["prefill_attention_mode"], "exact_nax")
+        XCTAssertEqual(eng["prefill_sparse_minference"], "false")
+        XCTAssertEqual(eng["prefill_linear_mode"], "w4a8")
+        XCTAssertEqual(eng[MIVANEMode.key], MIVANEMode.ultraFP16SwiGLU.rawValue)
+
+        // Quick Full Speed turns ANE off and turns Route A + Route B + MInference on.
+        MIVPrefillQuickMode.fullSpeed.apply(to: &eng)
+        XCTAssertEqual(eng["prefill_linear_mode"], "w4a8")
+        XCTAssertEqual(eng["prefill_attention_mode"], "sage2")
+        XCTAssertEqual(eng["prefill_sparse_minference"], "true")
+        XCTAssertEqual(eng[MIVANEMode.key], "off")
+        XCTAssertEqual(MIVPrefillQuickMode.matching(engine: eng), .fullSpeed)
+
+        // Detailed validation pinpoints which collapsed DisclosureGroup has an error.
+        XCTAssertEqual(
+            MIVKVAccelValidation.detailedWarning(engine: [
+                "kv_accel_mode": "actkv_lite",
+                "actkv_budget_tokens": "1024",
+                "actkv_reserve_tokens": "2048"
+            ])?.section,
+            .actkv
+        )
+        XCTAssertEqual(
+            MIVKVAccelValidation.detailedWarning(engine: ["kvmem_disk_gb": "-5"])?.section,
+            .kvmem
+        )
+        XCTAssertEqual(
+            MIVKVAccelValidation.detailedWarning(engine: [
+                "rope_scaling_mode": "static_yarn",
+                "rope_yarn_factor": "1.0"
+            ])?.section,
+            .rope
+        )
+        XCTAssertEqual(
+            MIVKVAccelValidation.detailedWarning(engine: ["prefill_attention_mode": "invalid"])?.section,
+            .prefill
+        )
+        XCTAssertNil(
+            MIVKVAccelValidation.detailedWarning(engine: ["max_context": "-1"])?.section
+        )
+        XCTAssertNotNil(
+            MIVKVAccelValidation.detailedWarning(engine: ["max_context": "-1"])
+        )
+    }
 }

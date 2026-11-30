@@ -9,8 +9,10 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -235,6 +237,8 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
   inst.lora_adapter = load_options.lora_adapter;
   inst.lora_mode = load_options.lora_mode;
   inst.configured_ane_mode = effective_load_prefill_ane_mode(load_options);
+  inst.configured_kv_accel_mode = load_options.kv_accel_mode;
+  inst.configured_rope_scaling_mode = load_options.rope_scaling_mode;
   return add_model(std::move(inst));
 }
 
@@ -267,6 +271,10 @@ MultiModelHost::add_model(ModelInstance instance) {
       models_by_id_.emplace(shared->api_alias, shared);
     }
     models_by_id_.emplace(shared->id, shared);
+    const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+    last_activity_epoch_s_[shared->id] = now_s;
     model_order_.push_back(shared);
   }
 
@@ -341,11 +349,18 @@ void MultiModelHost::update_contention_hints() {
     contention_transitions_.fetch_add(1, std::memory_order_relaxed);
   }
 
+  const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
   for (const auto &m : snapshot) {
     if (m == nullptr || m->router == nullptr || !m->router->is_running()) {
       continue;
     }
     const bool model_active = m->router->active_requests() > 0;
+    if (model_active) {
+      std::lock_guard mlock(models_mutex_);
+      last_activity_epoch_s_[m->id] = now_s;
+    }
     const bool desired = contended && model_active;
     const bool prev = last_contended_hint_[m->id];
     if (desired != prev) {
@@ -359,9 +374,113 @@ void MultiModelHost::update_contention_hints() {
   }
 }
 
+void MultiModelHost::touch_model_activity(std::string_view model_id) {
+  const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+  std::lock_guard lock(models_mutex_);
+  auto it = models_by_id_.find(std::string(model_id));
+  if (it != models_by_id_.end() && it->second != nullptr) {
+    last_activity_epoch_s_[it->second->id] = now_s;
+  }
+}
+
+bool MultiModelHost::unload_model(std::string_view model_id) {
+  std::shared_ptr<ModelInstance> victim;
+  {
+    std::lock_guard lock(models_mutex_);
+    auto it = models_by_id_.find(std::string(model_id));
+    if (it == models_by_id_.end() || it->second == nullptr) {
+      return false;
+    }
+    victim = it->second;
+    if (victim->router != nullptr && victim->router->active_requests() > 0) {
+      return false;
+    }
+    models_by_id_.erase(victim->id);
+    if (!victim->api_alias.empty() && victim->api_alias != victim->id) {
+      auto ait = models_by_id_.find(victim->api_alias);
+      if (ait != models_by_id_.end() && ait->second == victim) {
+        models_by_id_.erase(ait);
+      }
+    }
+    last_activity_epoch_s_.erase(victim->id);
+    std::erase(model_order_, victim);
+  }
+  if (victim->router != nullptr) {
+    victim->router->set_activity_callback({});
+    victim->router->stop();
+  }
+  {
+    std::lock_guard coord_lock(coord_mutex_);
+    last_contended_hint_.erase(victim->id);
+  }
+  std::cerr << "[ninfer-metal-serve] Unloaded idle model '" << victim->id
+            << "'\n";
+  return true;
+}
+
+void MultiModelHost::start_idle_reaper(std::uint64_t idle_timeout_seconds) {
+  std::lock_guard lock(reaper_mutex_);
+  idle_timeout_seconds_ = idle_timeout_seconds;
+  if (idle_timeout_seconds_ == 0 || reaper_thread_.joinable() ||
+      stopping_.load(std::memory_order_acquire)) {
+    return;
+  }
+  reaper_thread_ = std::thread([this] { idle_reaper_loop(); });
+}
+
+void MultiModelHost::idle_reaper_loop() {
+  while (!stopping_.load(std::memory_order_acquire)) {
+    std::unique_lock rlock(reaper_mutex_);
+    reaper_cv_.wait_for(rlock, std::chrono::seconds(5), [this] {
+      return stopping_.load(std::memory_order_acquire);
+    });
+    if (stopping_.load(std::memory_order_acquire)) {
+      break;
+    }
+    const std::uint64_t timeout_s = idle_timeout_seconds_;
+    rlock.unlock();
+    if (timeout_s == 0) {
+      continue;
+    }
+    const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+    std::vector<std::string> to_unload;
+    {
+      std::lock_guard lock(models_mutex_);
+      for (const auto &m : model_order_) {
+        if (m == nullptr || m->router == nullptr) {
+          continue;
+        }
+        if (m->router->active_requests() > 0) {
+          last_activity_epoch_s_[m->id] = now_s;
+          continue;
+        }
+        auto it = last_activity_epoch_s_.find(m->id);
+        const std::int64_t last = (it != last_activity_epoch_s_.end()) ? it->second : now_s;
+        if (now_s >= last && static_cast<std::uint64_t>(now_s - last) >= timeout_s) {
+          to_unload.push_back(m->id);
+        }
+      }
+    }
+    for (const auto &id : to_unload) {
+      (void)unload_model(id);
+    }
+  }
+}
+
 void MultiModelHost::stop_all() {
   if (stopping_.exchange(true, std::memory_order_acq_rel)) {
     return;
+  }
+  {
+    std::lock_guard rlock(reaper_mutex_);
+    reaper_cv_.notify_all();
+  }
+  if (reaper_thread_.joinable()) {
+    reaper_thread_.join();
   }
 
   const auto snapshot = models();

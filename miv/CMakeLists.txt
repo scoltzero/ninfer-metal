@@ -74,6 +74,7 @@ set(
 add_library(
   omlx_m5_core_runtime
   STATIC
+  src/actkv_manager.cpp
   src/activation.cpp
   src/artifact.cpp
   src/bounded_batch.cpp
@@ -86,6 +87,7 @@ add_library(
   src/execution_contract.cpp
   src/fake_backend.cpp
   src/hw_counters.mm
+  src/kv_arch_adapter.cpp
   src/kv_page_pool.cpp
   src/layer_schedule.cpp
   src/lora.cpp
@@ -94,6 +96,7 @@ add_library(
   src/model_config.cpp
   src/mtp_forward.cpp
   src/native_backend.cpp
+  src/nvme_kv_tier.cpp
   src/position_sampling.cpp
   src/quantization.cpp
   src/qwen_forward.cpp
@@ -488,7 +491,8 @@ omlx_m5_compile_metallib(
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/dflash_forward.metal"
   "omlx_m5_dflash_forward.metallib"
   "15.0"
-  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/position_sampling_shared.h")
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/position_sampling_shared.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_target_verify_gpu_metallib
@@ -508,7 +512,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_attention_exact.metallib"
   "15.0"
   EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/attention_postprocess.metal"
-                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/attention_split_kv.metal")
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/attention_split_kv.metal"
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_qwen_forward_metallib
@@ -622,7 +627,9 @@ omlx_m5_compile_metallib(
   "omlx_m5_attention_postprocess.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_attention_split_kv_metallib
@@ -813,7 +820,8 @@ if(OMLX_M5_BUILD_NAX_METALLIB)
         "27.0"
         FAST_MATH
         EXTRA_FLAGS -std=metal4.0
-        EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common_math.h")
+        EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common_math.h"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h")
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/attention_sage2.metal")
       omlx_m5_compile_metallib(
@@ -2125,7 +2133,8 @@ add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_bounded_batch_metallib)
 
 omlx_m5_compile_metallib(omlx_m5_mtp_forward_metallib
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/mtp_forward.metal"
-  "omlx_m5_mtp_forward.metallib" "15.0")
+  "omlx_m5_mtp_forward.metallib" "15.0"
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h")
 add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_mtp_forward_metallib)
 
 omlx_m5_compile_metallib(omlx_m5_lora_metallib
@@ -2137,8 +2146,14 @@ add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_lora_metallib)
 omlx_m5_compile_metallib(omlx_m5_mla_attention_metallib
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/mla_attention.metal"
   "omlx_m5_mla_attention.metallib" "15.0"
-  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwht64.h")
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwht64.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h")
 add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_mla_attention_metallib)
+
+omlx_m5_compile_metallib(omlx_m5_attention_page_score_metallib
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/attention_page_score.metal"
+  "omlx_m5_attention_page_score.metallib" "15.0")
+add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_attention_page_score_metallib)
 
 add_dependencies(mseries_backendd omlx_m5_qwen_forward_resources)
 if(TARGET omlx_m5_native)
@@ -3023,6 +3038,99 @@ add_test(
   NAME omlx_m5_universal_capability
   COMMAND
     $<TARGET_FILE:omlx_m5_universal_capability_tests>
+    "${OMLX_M5_METAL_OUTPUT_DIR}"
+    $<TARGET_FILE:mseries_backendd>)
+
+# KV acceleration (ActKV-Lite P1 + KVMem P2) pure C++20/Metal 4 unit & runtime tests
+add_executable(
+  omlx_m5_kv_arch_adapter_tests
+  tests/test_kv_arch_adapter.cpp)
+target_compile_options(
+  omlx_m5_kv_arch_adapter_tests
+  PRIVATE
+  -Wall
+  -Wextra
+  -Wpedantic
+  -Werror)
+target_link_libraries(
+  omlx_m5_kv_arch_adapter_tests
+  PRIVATE
+  omlx_m5_runtime)
+add_test(
+  NAME omlx_m5_kv_arch_adapter
+  COMMAND omlx_m5_kv_arch_adapter_tests)
+
+add_executable(
+  omlx_m5_kv_page_pool_actkv_tests
+  tests/test_kv_page_pool_actkv.cpp)
+target_include_directories(
+  omlx_m5_kv_page_pool_actkv_tests
+  PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(
+  omlx_m5_kv_page_pool_actkv_tests
+  PRIVATE
+  -Wall
+  -Wextra
+  -Wpedantic
+  -Werror)
+target_link_libraries(
+  omlx_m5_kv_page_pool_actkv_tests
+  PRIVATE
+  omlx_m5_runtime)
+add_test(
+  NAME omlx_m5_kv_page_pool_actkv
+  COMMAND omlx_m5_kv_page_pool_actkv_tests)
+
+add_executable(
+  omlx_m5_nvme_kv_tier_tests
+  tests/test_nvme_kv_tier.cpp)
+target_include_directories(
+  omlx_m5_nvme_kv_tier_tests
+  PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(
+  omlx_m5_nvme_kv_tier_tests
+  PRIVATE
+  -Wall
+  -Wextra
+  -Wpedantic
+  -Werror)
+target_link_libraries(
+  omlx_m5_nvme_kv_tier_tests
+  PRIVATE
+  omlx_m5_runtime)
+add_test(
+  NAME omlx_m5_nvme_kv_tier
+  COMMAND omlx_m5_nvme_kv_tier_tests)
+
+add_executable(
+  omlx_m5_kv_accel_runtime_tests
+  tests/test_kv_accel_runtime.cpp)
+target_include_directories(
+  omlx_m5_kv_accel_runtime_tests
+  PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+target_compile_options(
+  omlx_m5_kv_accel_runtime_tests
+  PRIVATE
+  -Wall
+  -Wextra
+  -Wpedantic
+  -Werror)
+target_link_libraries(
+  omlx_m5_kv_accel_runtime_tests
+  PRIVATE
+  omlx_m5_runtime)
+add_dependencies(
+  omlx_m5_kv_accel_runtime_tests
+  omlx_m5_qwen_forward_resources
+  mseries_backendd)
+add_test(
+  NAME omlx_m5_kv_accel_runtime
+  COMMAND
+    $<TARGET_FILE:omlx_m5_kv_accel_runtime_tests>
     "${OMLX_M5_METAL_OUTPUT_DIR}"
     $<TARGET_FILE:mseries_backendd>)
 

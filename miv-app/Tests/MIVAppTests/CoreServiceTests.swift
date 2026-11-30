@@ -85,6 +85,100 @@ final class CoreServiceTests: XCTestCase {
         XCTAssertNil(model.prefillAneModeEffective)
         XCTAssertNil(model.prefillAneActive)
         XCTAssertNil(model.prefillAneInactiveReason)
+        XCTAssertNil(model.kvArchAdapter)
+        XCTAssertNil(model.kvAccelMode)
+        XCTAssertNil(model.kvAccelModeEffective)
+        XCTAssertNil(model.kvAccelActive)
+        XCTAssertNil(model.kvAccelInactiveReason)
+        XCTAssertNil(model.kvActivePages)
+        XCTAssertNil(model.kvEvictedPagesTotal)
+        XCTAssertNil(model.kvmemOffloadedBytes)
+        XCTAssertNil(model.kvmemRecalledPagesTotal)
+        XCTAssertNil(model.kvmemSessionRestoresTotal)
+        XCTAssertNil(model.ropeScalingMode)
+        XCTAssertNil(model.ropeYarnFactorEffective)
+        XCTAssertNil(model.ropeYarnActive)
+        XCTAssertNil(model.kvPhysicalPoolPages)
+        XCTAssertNil(model.kvLogicalMaxPages)
+    }
+
+    func testCoreModelDecodesKvAccelTelemetryAndDefaultsGracefully() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+
+        let fullPayload = #"""
+        {
+            "id": "qwen3.5-4b",
+            "max_model_len": 1048576,
+            "max_concurrency": 4,
+            "kv_dtype": "affine4_g128",
+            "spec_backend": "mtp",
+            "kv_arch_adapter": "hybrid_gdn_full_attn",
+            "kv_accel_mode": "kvmem_actkv",
+            "kv_accel_mode_effective": "kvmem_actkv",
+            "kv_accel_active": true,
+            "kv_accel_inactive_reason": "",
+            "kv_active_pages": 512,
+            "kv_evicted_pages_total": 1280,
+            "kvmem_offloaded_bytes": 5368709120,
+            "kvmem_recalled_pages_total": 96,
+            "kvmem_session_restores_total": 7,
+            "rope_scaling_mode": "dynamic_yarn",
+            "rope_yarn_factor_effective": 4.0,
+            "rope_yarn_active": true,
+            "kv_physical_pool_pages": 320,
+            "kv_logical_max_pages": 16384
+        }
+        """#
+        let model = try decoder.decode(CoreModel.self, from: Data(fullPayload.utf8))
+        XCTAssertEqual(model.id, "qwen3.5-4b")
+        XCTAssertEqual(model.kvArchAdapter, "hybrid_gdn_full_attn")
+        XCTAssertEqual(model.kvAccelMode, "kvmem_actkv")
+        XCTAssertEqual(model.kvAccelModeEffective, "kvmem_actkv")
+        XCTAssertEqual(model.kvAccelActive, true)
+        XCTAssertEqual(model.kvAccelInactiveReason, "")
+        XCTAssertEqual(model.kvActivePages, 512)
+        XCTAssertEqual(model.kvEvictedPagesTotal, 1280)
+        XCTAssertEqual(model.kvmemOffloadedBytes, 5_368_709_120)
+        XCTAssertEqual(model.kvmemRecalledPagesTotal, 96)
+        XCTAssertEqual(model.kvmemSessionRestoresTotal, 7)
+        XCTAssertEqual(model.ropeScalingMode, "dynamic_yarn")
+        XCTAssertEqual(model.ropeYarnFactorEffective, 4.0)
+        XCTAssertEqual(model.ropeYarnActive, true)
+        XCTAssertEqual(model.kvPhysicalPoolPages, 320)
+        XCTAssertEqual(model.kvLogicalMaxPages, 16_384)
+
+        let fallbackPayload = #"""
+        {
+            "status": "ok",
+            "version": "test",
+            "models": [{
+                "id": "deepseek-mla",
+                "kv_arch_adapter": "mla_latent",
+                "kv_accel_mode": "actkv_lite",
+                "kv_accel_mode_effective": "off",
+                "kv_accel_active": false,
+                "kv_accel_inactive_reason": "mla_subpath_unsupported"
+            }]
+        }
+        """#
+        let health = try decoder.decode(CoreHealth.self, from: Data(fallbackPayload.utf8))
+        let mla = try XCTUnwrap(health.models?.first)
+        XCTAssertEqual(mla.kvArchAdapter, "mla_latent")
+        XCTAssertEqual(mla.kvAccelMode, "actkv_lite")
+        XCTAssertEqual(mla.kvAccelModeEffective, "off")
+        XCTAssertEqual(mla.kvAccelActive, false)
+        XCTAssertEqual(mla.kvAccelInactiveReason, "mla_subpath_unsupported")
+        XCTAssertNil(mla.kvActivePages)
+        XCTAssertNil(mla.kvEvictedPagesTotal)
+        XCTAssertNil(mla.kvmemOffloadedBytes)
+        XCTAssertNil(mla.kvmemRecalledPagesTotal)
+        XCTAssertNil(mla.kvmemSessionRestoresTotal)
+        XCTAssertNil(mla.ropeScalingMode)
+        XCTAssertNil(mla.ropeYarnFactorEffective)
+        XCTAssertNil(mla.ropeYarnActive)
+        XCTAssertNil(mla.kvPhysicalPoolPages)
+        XCTAssertNil(mla.kvLogicalMaxPages)
     }
 
     func testOlderCoreAndRejectedKeyRemainDistinctFromHealth() async throws {

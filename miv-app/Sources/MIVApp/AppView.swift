@@ -4,6 +4,8 @@ import SwiftUI
 @MainActor final class NavigationState: ObservableObject {
     @Published var section: AppSection = .status
     @Published var notice: String?
+    @Published var pendingModelPage: String?
+    @Published var pendingQuantizeModelPath: String?
 }
 
 extension CoreService {
@@ -38,24 +40,16 @@ func displayRate(_ value: Double) -> String {
 struct AppView: View {
     @ObservedObject var service: CoreService
     @ObservedObject var navigation: NavigationState
+    @ObservedObject private var updater = MIVUpdateController.shared
     @Environment(\.colorScheme) private var scheme
     @AppStorage(EnhancedReadability.enabledKey) private var enhancedReadability = false
-    @State private var settingsQuery = ""
-    @State private var highlightedSettingID: String?
-    @FocusState private var searchFocused: Bool
 
     var body: some View {
         let theme = OMLXTheme.resolved(for: scheme, enhancedReadability: enhancedReadability)
         NavigationSplitView(columnVisibility: .constant(.all)) {
-            Group {
-                if settingsQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    SettingsSidebar(selection: Binding(get: { navigation.section }, set: { if let page = $0 { navigation.section = page } }))
-                } else {
-                    SettingsSearchResults(results: SettingsSearch.results(for: settingsQuery), selection: $highlightedSettingID, activate: openSetting)
-                }
-            }
-            .toolbar(removing: .sidebarToggle)
-            .navigationSplitViewColumnWidth(min: 180, ideal: 195, max: 215)
+            SettingsSidebar(selection: Binding(get: { navigation.section }, set: { if let page = $0 { navigation.section = page } }))
+                .toolbar(removing: .sidebarToggle)
+                .navigationSplitViewColumnWidth(min: 180, ideal: 195, max: 215)
         } detail: {
             Group {
                 if navigation.section.fillsContentArea {
@@ -85,10 +79,6 @@ struct AppView: View {
             .modifier(ToolbarHeightKeeper())
             .background(theme.windowBg)
         }
-        .searchable(text: $settingsQuery, placement: .sidebar, prompt: "搜索设置")
-        .searchFocused($searchFocused)
-        .onSubmit(of: .search) { selectHighlightedSetting() }
-        .onChange(of: settingsQuery) { _, _ in highlightedSettingID = nil }
         .navigationSplitViewStyle(.balanced)
         .background(theme.windowBg)
         .environment(\.omlxTheme, theme)
@@ -96,17 +86,10 @@ struct AppView: View {
         .alert("服务操作失败", isPresented: Binding(get: { navigation.notice != nil }, set: { if !$0 { navigation.notice = nil } })) {
             Button("好") { navigation.notice = nil }
         } message: { Text(navigation.notice ?? "") }
-    }
-
-    private func selectHighlightedSetting() {
-        let results = SettingsSearch.results(for: settingsQuery)
-        if let entry = results.first(where: { $0.id == highlightedSettingID }) ?? results.first { openSetting(entry) }
-    }
-
-    private func openSetting(_ entry: SettingsSearchEntry) {
-        navigation.section = entry.section
-        settingsQuery = ""
-        searchFocused = false
+        .sheet(item: $updater.confirmationUpdate) { update in
+            MIVUpdateSheet(update: update, updater: updater)
+                .environment(\.omlxTheme, theme)
+        }
     }
 
     @ViewBuilder private var page: some View {
@@ -231,6 +214,69 @@ private struct SidebarRow: View {
         NavigationLink(value: section) {
             Label(section.title, systemImage: section.symbol)
         }
+    }
+}
+
+private struct MIVUpdateSheet: View {
+    let update: MIVAvailableUpdate
+    @ObservedObject var updater: MIVUpdateController
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Squircle(systemSymbol: "arrow.down.circle.fill", size: 40, gradient: SquircleGradient.update)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("发现新版本 MIV \(update.version)")
+                        .font(.omlxText(DesignTokens.FontSize.title3, weight: .semibold))
+                        .foregroundStyle(theme.text)
+                    Text("当前版本 \(MIVReleasesChecker.currentVersion) → \(update.tagName)")
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                Spacer()
+            }
+            ScrollView {
+                Text(update.releaseNotes.isEmpty ? "此版本未附带更新说明。" : update.releaseNotes)
+                    .font(.omlxText(DesignTokens.FontSize.callout))
+                    .foregroundStyle(theme.text)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(minHeight: 160, maxHeight: 280)
+            .padding(12)
+            .background(theme.groupBg)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(theme.rowSep, lineWidth: 1))
+
+            if let err = updater.installError {
+                Text(err)
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
+                    .foregroundStyle(theme.redDot)
+            }
+
+            HStack {
+                Button("稍后提醒") { updater.deferUpdate(update) }
+                    .buttonStyle(.omlx(.normal, size: .regular))
+                Button("打开 Releases 页面") {
+                    NSWorkspace.shared.open(update.htmlURL)
+                }
+                .buttonStyle(.omlx(.normal, size: .regular))
+                Spacer()
+                if updater.stagedForConfirmation != nil {
+                    Button("立即安装并重启") { updater.installStagedAndRestart() }
+                        .buttonStyle(.omlx(.primary, size: .regular))
+                } else if update.dmgURL != nil {
+                    Button("下载并安装") {
+                        Task { await updater.downloadUpdate(update, showPromptWhenDone: true) }
+                    }
+                    .buttonStyle(.omlx(.primary, size: .regular))
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
+        .background(theme.windowBg)
     }
 }
 

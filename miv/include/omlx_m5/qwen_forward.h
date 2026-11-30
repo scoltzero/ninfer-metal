@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -11,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "omlx_m5/kv_accel.h"
 #include "omlx_m5/layer_schedule.h"
 #include "omlx_m5/materialization.h"
 #include "omlx_m5/model_config.h"
@@ -41,6 +43,14 @@ struct QwenPrefillOptions {
   std::string artifact_digest;
   // Optional override for Dual-ANE fixed chunk tokens (0 => mode default).
   std::uint32_t ane_chunk_tokens = 0;
+  // Optional KV acceleration config (default off = zero behavior/perf change).
+  KvAccelConfig kv_accel_config = {};
+  bool kv_accel_nvme_ready = false;
+  // Optional Dynamic/Static YaRN RoPE scaling config (default off = 0-ULP).
+  RopeScalingConfig rope_scaling_config = {};
+  // When true and kv_pool_pages > 0, decouples physical UMA page slabs & split
+  // workspaces from logical max_context pages (512K/1M small-UMA streaming).
+  bool allow_decoupled_kv_pool = false;
 };
 
 struct QwenPrefillTelemetry {
@@ -105,7 +115,8 @@ plan_qwen_forward_memory(const QwenModelConfig &, std::uint32_t max_context,
                          bool enable_w4a8_workspace = false,
                          bool enable_minference_workspace = false,
                          bool enable_sage2_kv_workspace = false,
-                         bool enable_w4a4_workspace = false);
+                         bool enable_w4a4_workspace = false,
+                         bool allow_decoupled_kv_pool = false);
 
 struct QwenLoadBudget {
   std::uint64_t required_bytes = 0;
@@ -226,6 +237,7 @@ struct QwenUmaContinuation {
   std::uint64_t owner_id = 0;
   std::uint64_t uma_epoch_id = 0;
   std::uint32_t position = 0;
+  std::uint32_t active_kv_tokens = 0;
   std::uint64_t kv_lease = 0;
   std::vector<std::uint32_t> kv_pages;
   std::uint64_t recurrent_bytes = 0;
@@ -451,6 +463,52 @@ public:
   [[nodiscard]] std::uint32_t feature_ring_rows() const noexcept;
   [[nodiscard]] KvPagePool *kv_page_pool() noexcept;
   [[nodiscard]] const KvPagePool *kv_page_pool() const noexcept;
+  [[nodiscard]] const KvArchitectureAdapter &kv_arch_adapter() const noexcept;
+  [[nodiscard]] const KvAccelResolution &kv_accel_resolution() const noexcept;
+  [[nodiscard]] const RopeScalingConfig &rope_scaling_config() const noexcept;
+  [[nodiscard]] const EffectiveRopeScaling &
+  effective_rope_scaling() const noexcept;
+  void configure_rope_scaling(const EffectiveRopeScaling &scaling);
+  [[nodiscard]] EffectiveRopeScaling
+  configure_rope_scaling_for_sequence(std::uint32_t seq_len);
+  [[nodiscard]] std::uint32_t kv_physical_pool_pages() const noexcept;
+  [[nodiscard]] std::uint32_t kv_logical_max_pages() const noexcept;
+  [[nodiscard]] bool is_kv_pool_decoupled() const noexcept;
+  [[nodiscard]] std::uint32_t active_kv_tokens() const noexcept;
+  [[nodiscard]] std::uint32_t logical_rope_tokens() const noexcept;
+  [[nodiscard]] std::vector<float>
+  read_and_reset_kv_page_scores(bool allow_obs_window_fallback = true);
+  [[nodiscard]] std::vector<std::byte>
+  read_kv_physical_page_all_layers(std::uint32_t physical_slot) const;
+  void write_kv_physical_page_all_layers(std::uint32_t physical_slot,
+                                         std::span<const std::byte> data);
+  void refresh_kv_page_summaries_gpu(
+      std::span<const std::uint32_t> physical_slots,
+      std::span<const std::uint32_t> valid_tokens);
+  [[nodiscard]] std::vector<KvAffine4PageSummary>
+  extract_kv_page_summaries(std::uint32_t physical_slot,
+                            std::uint32_t valid_tokens = 64U,
+                            bool use_precomputed_affine4_summary = false) const;
+  [[nodiscard]] bool extract_kv_page_perdim_box(
+      std::uint32_t physical_slot, std::uint32_t valid_tokens,
+      std::uint32_t &out_head_dim, std::vector<float> &out_scales,
+      std::vector<std::int8_t> &out_kmin_i8,
+      std::vector<std::int8_t> &out_kmax_i8) const;
+  [[nodiscard]] std::vector<std::array<float, 16>>
+  read_last_query_subband_profiles() const;
+  [[nodiscard]] bool read_last_tail_query_vectors(
+      std::uint32_t &out_layer_count, std::uint32_t &out_query_heads,
+      std::uint32_t &out_kv_heads, std::uint32_t &out_head_dim,
+      std::uint32_t &out_window_tokens, std::vector<float> &out_q_f32) const;
+  [[nodiscard]] std::vector<std::byte>
+  read_kv_pages_blob(std::span<const std::uint32_t> physical_slots) const;
+  [[nodiscard]] std::vector<std::byte>
+  read_uma_slab_blob(const QwenUmaContinuation &snapshot) const;
+  void restore_from_cold_session_blobs(
+      std::uint32_t logical_position, std::uint32_t active_kv_tokens,
+      std::uint32_t kv_page_count, std::uint64_t kv_page_bytes,
+      std::span<const std::byte> kv_pages_blob,
+      std::span<const std::byte> uma_slab_blob);
   void share_prefill_workspace(QwenForward &donor);
   void share_kv_arena(QwenForward &primary);
   [[nodiscard]] const MaterializedWeightView &embedding_weight() const;

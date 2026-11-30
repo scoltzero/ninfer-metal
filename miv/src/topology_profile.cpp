@@ -337,11 +337,13 @@ QwenTopologyDescriptor describe_qwen_topology(const ArtifactModel &artifact,
                                               const QwenModelConfig &config,
                                               const QwenLayerCatalog &layers,
                                               std::uint32_t max_context,
-                                              std::uint32_t kv_page_tokens) {
+                                              std::uint32_t kv_page_tokens,
+                                              bool allow_extended_context) {
   if (max_context == 0 || kv_page_tokens == 0 ||
       config.max_position_embeddings <= 0 ||
-      max_context >
-          static_cast<std::uint32_t>(config.max_position_embeddings) ||
+      (!allow_extended_context &&
+       max_context >
+           static_cast<std::uint32_t>(config.max_position_embeddings)) ||
       layers.layers().empty() ||
       layers.layers().size() !=
           static_cast<std::size_t>(config.num_hidden_layers) ||

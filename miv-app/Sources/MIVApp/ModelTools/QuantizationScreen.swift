@@ -41,93 +41,90 @@
 //                            copy in the HTML so users get the same context
 //                            in either UI).
 
+import AppKit
 import SwiftUI
 import Security
 
 struct MIVQuantizationScreen: View {
     @ObservedObject var service: CoreService
+    @EnvironmentObject private var navigation: NavigationState
     private var client: ModelToolsClient { ModelToolsClient(root: service.libraryRoot, roots: service.libraryRoots) }
     @State private var vm = QuantizationScreenVM()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ScreenHeader(
-                eyebrow: String(localized: "quant.header.eyebrow",
-                                defaultValue: "oQ Quantization",
-                                comment: "Eyebrow text above the Quantization screen header"),
-                title: String(localized: "quant.header.title",
-                              defaultValue: "Quantize on device",
-                              comment: "Main title for the Quantization screen header"),
-                subtitle: String(localized: "quant.header.subtitle",
-                                 defaultValue: "Pick a full-precision model, choose an oQ level, and oMLX builds a mixed-precision plan tuned to that model's per-layer sensitivity. Output is standard mlx-lm safetensors — usable in any MLX runtime.",
-                                 comment: "Subtitle paragraph describing what the Quantization screen does")
+                title: String(localized: "quant.miv.header.title",
+                              defaultValue: "Convert, Quantize & Pack on Device"),
+                subtitle: String(localized: "quant.miv.header.subtitle",
+                                 defaultValue: "Automatically routes local checkpoints: quantize BF16 / FP16 / FP8 to MIVFP4 / MIVFP4e (with SpinQuant + W4A8 closed-loop & FWHT-64), losslessly transcode NVFP4 / MXFP4, or repack oQ / MXFP4 / BF16 / standalone DFlash2 drafts into zero-copy .miv v2 containers.")
             )
 
             SourceModelSection(
                 models: vm.selectableSourceModels,
-                fullPrecisionCount: vm.models.count,
-                canStartOQ: vm.selectedSourceIsOQQuantizable,
+                quantizableCount: vm.quantizableSourceCount,
+                canStart: vm.canStartSelectedQuant,
+                selectedSourceKind: vm.selectedMivfp4SourceKind,
+                isQuantizableMain: vm.isSelectedQuantizableMain,
+                isTranscode: vm.isSelectedTranscode,
+                isDFlash2: vm.isSelectedDFlash2,
+                isOQBlocked: vm.mivfp4IsOQAffineBlocked,
                 sensitivityCandidates: vm.sensitivityCandidates,
+                dflash2Candidates: vm.dflash2Candidates,
                 selectedModelPath: $vm.selectedModelPath,
                 sensitivityModelPath: $vm.sensitivityModelPath,
-                oqLevel: $vm.oqLevel,
-                variantSuffix: vm.variantSuffix,
-                isStarting: vm.isStarting,
+                quantTarget: $vm.quantTarget,
+                closedLoop: $vm.mivfp4ClosedLoop,
+                fwht64: $vm.mivfp4Fwht64,
+                companionDFlash2Path: $vm.companionDFlash2Path,
+                dflash2Quant: $vm.dflash2Quant,
+                isStarting: vm.isStarting || vm.isStartingMivfp4,
+                isQuickRepacking: vm.isQuickRepacking,
                 modelsLoaded: vm.modelsLoaded,
-                onStart: { vm.startQuantization(client: client) }
+                onStart: { vm.startSelectedQuantization(client: client) },
+                onQuickRepack: { vm.startQuickRepackFromSource(client: client) }
             )
 
-            if vm.selectedModelPath.isEmpty == false && vm.selectedSourceIsOQQuantizable {
+            if !vm.selectedModelPath.isEmpty && !vm.mivfp4IsOQAffineBlocked {
                 EstimateStrip(
-                    memoryText: vm.memoryText,
-                    bpwText: vm.bpwText,
-                    outputSizeText: vm.outputSizeText
+                    memoryText: vm.unifiedMemoryText,
+                    bpwText: vm.unifiedBpwText,
+                    outputSizeText: vm.unifiedOutputSizeText
                 )
             }
 
-            EnhancedQuantizationSection(
-                enabled: $vm.enhanced,
-                hadamard: $vm.hadamard,
-                supportsOqh: vm.selectedSupportsOqh,
-                reuseCache: $vm.imatrixReuseCache,
-                cachePath: $vm.imatrixCachePath,
-                strictCoverage: $vm.imatrixStrict
+            ModelPackSection(
+                models: vm.packableModels,
+                selectedModelPath: $vm.packModelPath,
+                packTarget: $vm.packTarget,
+                packDFlash2Quant: $vm.packDFlash2Quant,
+                selectedSourceKind: vm.selectedPackSourceKind,
+                isDFlash2: vm.isPackDFlash2,
+                supportsTranscode: vm.packSupportsTranscode,
+                canStart: vm.canStartPack,
+                isStarting: vm.isStartingPack,
+                modelsLoaded: vm.modelsLoaded,
+                onStart: { vm.startPacking(client: client) }
             )
-            .padding(.bottom, 12)
 
-            AdvancedSection(
-                isOpen: $vm.advancedOpen,
-                selectedIsVLM: vm.selectedIsVLM,
-                selectedHasMTP: vm.selectedHasMTP,
-                selectedHasEngram: vm.selectedHasEngram,
-                textOnly: $vm.textOnly,
-                preserveMtp: $vm.preserveMtp,
-                preserveNgram: $vm.preserveNgram,
-                dtype: $vm.dtype
-            )
-            .padding(.bottom, 12)
+            if !vm.packModelPath.isEmpty && (vm.isPackDFlash2 || vm.packTarget == "mivfp4_transcode") {
+                EstimateStrip(
+                    memoryText: vm.packMemoryText,
+                    bpwText: vm.packBpwText,
+                    outputSizeText: vm.packOutputSizeText
+                )
+            } else {
+                Spacer().frame(height: 12)
+            }
 
             MessageBanner(error: vm.lastError, success: vm.lastSuccess)
 
-            if vm.modelsLoaded && vm.selectableSourceModels.isEmpty {
-                HintLine(text: String(localized: "quant.empty_models",
-                                      defaultValue: "No full-precision models found on disk. Download one from the Downloads tab first.",
-                                      comment: "Banner shown when no full-precision models are available to quantize"))
+            if vm.modelsLoaded && vm.selectableSourceModels.isEmpty && vm.packableModels.isEmpty {
+                HintLine(text: String(localized: "quant.miv.empty_models_hint",
+                                      defaultValue: "No local models found in configured model directories. Click \"Browse Folder…\" above to pick a local model directory, or configure model folders under Server → Storage."))
                     .padding(.horizontal, 14)
                     .padding(.top, 6)
             }
-
-            MIVFP4Section(
-                tier: $vm.mivfp4Tier,
-                closedLoop: $vm.mivfp4ClosedLoop,
-                sourceKind: vm.selectedMivfp4SourceKind,
-                isBlockedOQAffine: vm.mivfp4IsOQAffineBlocked,
-                canStart: vm.mivfp4CanStart,
-                isStarting: vm.isStartingMivfp4,
-                summaryText: vm.mivfp4SummaryText,
-                onStart: { vm.startMivfp4Quantization(client: client) }
-            )
-            .padding(.bottom, 12)
 
             QueueSection(
                 tasks: vm.tasks,
@@ -144,245 +141,599 @@ struct MIVQuantizationScreen: View {
 
             AboutSection()
         }
-        .task { await vm.start(client: client) }
+        .task {
+            await vm.start(client: client)
+            consumePendingQuantizePath()
+        }
+        .onAppear { consumePendingQuantizePath() }
+        .onChange(of: navigation.pendingQuantizeModelPath) { _, _ in consumePendingQuantizePath() }
         .onDisappear { vm.stop() }
         .onChange(of: vm.selectedModelPath) { _, _ in
             vm.handleSourceSelectionChanged(client: client)
         }
-        .onChange(of: vm.sensitivityModelPath) { _, _ in
-            vm.scheduleMivfp4EstimateRefresh(client: client)
-        }
-        .onChange(of: vm.mivfp4Tier) { _, _ in
-            vm.scheduleMivfp4EstimateRefresh(client: client)
+        .onChange(of: vm.quantTarget) { _, _ in
+            vm.handleQuantTargetChanged(client: client)
         }
         .onChange(of: vm.mivfp4ClosedLoop) { _, _ in
             vm.scheduleMivfp4EstimateRefresh(client: client)
         }
-        .onChange(of: vm.oqLevel) { _, _ in
-            vm.scheduleEstimateRefresh(client: client)
-        }
-        .onChange(of: vm.preserveMtp) { _, _ in
-            vm.scheduleEstimateRefresh(client: client)
+        .onChange(of: vm.dflash2Quant) { _, _ in
             vm.scheduleMivfp4EstimateRefresh(client: client)
         }
-        .onChange(of: vm.preserveNgram) { _, _ in
-            vm.scheduleEstimateRefresh(client: client)
+        .onChange(of: vm.packModelPath) { _, _ in
+            vm.handlePackSelectionChanged(client: client)
         }
-        .onChange(of: vm.textOnly) { _, _ in
-            vm.scheduleEstimateRefresh(client: client)
+        .onChange(of: vm.packTarget) { _, _ in
+            vm.schedulePackEstimateRefresh(client: client)
         }
-        .onChange(of: vm.dtype) { _, _ in
-            vm.scheduleEstimateRefresh(client: client)
+        .onChange(of: vm.packDFlash2Quant) { _, _ in
+            vm.schedulePackEstimateRefresh(client: client)
+        }
+        .onChange(of: vm.sensitivityModelPath) { _, _ in
+            vm.scheduleMivfp4EstimateRefresh(client: client)
         }
         .sheet(item: $vm.uploadTarget) { task in
             UploadModalView(task: task, vm: vm, client: client)
         }
     }
+
+    private func consumePendingQuantizePath() {
+        guard let pending = navigation.pendingQuantizeModelPath, !pending.isEmpty else { return }
+        navigation.pendingQuantizeModelPath = nil
+        vm.selectedModelPath = pending
+        vm.handleSourceSelectionChanged(client: client)
+    }
 }
 
-// MARK: - Source model + start
+// MARK: - File Browser + Indexed Model Selector
+
+private struct ModelFolderIndexPicker: View {
+    let title: String
+    let subtitle: String
+    let emptyHint: String
+    let models: [OQModelInfo]
+    @Binding var selectedPath: String
+
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        FreeRow {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                            .foregroundStyle(theme.text)
+                        Text(subtitle)
+                            .font(.omlxText(11.5))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    Spacer(minLength: 8)
+                    Button {
+                        if let chosen = chooseFolder() {
+                            selectedPath = chosen.path
+                        }
+                    } label: {
+                        Label(String(localized: "quant.miv.browse_folder", defaultValue: "Browse Folder…"), systemImage: "folder")
+                    }
+                    .buttonStyle(.omlx(.normal, size: .small))
+                }
+
+                if !selectedPath.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.accent)
+                        Text(selectedPath)
+                            .font(.omlxMono(11))
+                            .foregroundStyle(theme.text)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button {
+                            selectedPath = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(theme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(String(localized: "quant.miv.clear_selection", defaultValue: "Clear selection"))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(theme.windowBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(theme.accent.opacity(0.35), lineWidth: 1))
+                }
+
+                if models.isEmpty {
+                    Text(emptyHint)
+                        .font(.omlxText(11))
+                        .foregroundStyle(theme.textTertiary)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 2) {
+                            ForEach(models) { item in
+                                let isSelected = selectedPath == item.path
+                                Button {
+                                    selectedPath = item.path
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(isSelected ? theme.accent : theme.textTertiary)
+                                        Text(item.sourceRepoId ?? item.name)
+                                            .font(.omlxText(12, weight: isSelected ? .semibold : .regular))
+                                            .foregroundStyle(theme.text)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        if let tag = formatBadge(for: item) {
+                                            Text(tag)
+                                                .font(.omlxMono(10, weight: .semibold))
+                                                .foregroundStyle(theme.accent)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                        }
+                                        Spacer()
+                                        Text(item.sizeFormatted)
+                                            .font(.omlxMono(11))
+                                            .foregroundStyle(theme.textSecondary)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(isSelected ? theme.accent.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(4)
+                    }
+                    .frame(maxHeight: 148)
+                    .background(theme.windowBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(theme.rowSep, lineWidth: 0.5))
+                }
+            }
+        }
+    }
+
+    private func formatBadge(for m: OQModelInfo) -> String? {
+        switch m.mivfp4SourceKind {
+        case "fp8": return "FP8"
+        case "mxfp4": return "MXFP4"
+        case "nvfp4": return "NVFP4"
+        case "mxfp4_fp8": return "MXFP4+FP8"
+        case "nvfp4_fp8": return "NVFP4+FP8"
+        case "oq_affine": return "oQ"
+        case "dflash2", "dflash2_bf16": return "DFlash2"
+        case "full_precision": return "BF16/FP16"
+        default: return nil
+        }
+    }
+
+    private func chooseFolder() -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = String(localized: "quant.miv.choose_folder_prompt", defaultValue: "Select Model Folder")
+        if !selectedPath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: selectedPath).deletingLastPathComponent()
+        }
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+}
+
+private func dflash2PrecisionOptions() -> [PopupOption<String>] {
+    [
+        PopupOption(
+            value: "q8",
+            label: String(localized: "quant.dflash2.option.q8",
+                          defaultValue: "Q8 (Recommended · Faster & Smaller)")
+        ),
+        PopupOption(
+            value: "mivfp4",
+            label: String(localized: "quant.dflash2.option.mivfp4",
+                          defaultValue: "MIVFP4 (Ultra-Compact · Fastest Draft)")
+        ),
+        PopupOption(
+            value: "bf16",
+            label: String(localized: "quant.dflash2.option.bf16",
+                          defaultValue: "BF16 (Original Precision)")
+        ),
+    ]
+}
+
+private func dflash2PrecisionSublabel(_ mode: String) -> String {
+    switch mode {
+    case "mivfp4":
+        return String(localized: "quant.dflash2.sub.mivfp4",
+                      defaultValue: "4-bit Gaussian codebook + AWQ + FWHT-64 (~1.3 GiB for 27B draft, ~2× faster drafting; norms & convs stay BF16).")
+    case "bf16":
+        return String(localized: "quant.dflash2.sub.bf16",
+                      defaultValue: "Keep all draft weights in original BF16 (~3.6 GiB for 27B draft); maximum compatibility.")
+    default:
+        return String(localized: "quant.dflash2.sub.q8",
+                      defaultValue: "8-bit NAX pre-tiled linear matrices (~2.1 GiB for 27B draft, -27% draft latency, zero acceptance drop; norms & convs stay BF16).")
+    }
+}
+
+// MARK: - Unified Conversion Section (MIVFP4 Quantize / Lossless Transcode / oQ 1-Click Repack / DFlash2)
 
 private struct SourceModelSection: View {
     let models: [OQModelInfo]
-    let fullPrecisionCount: Int
-    let canStartOQ: Bool
+    let quantizableCount: Int
+    let canStart: Bool
+    let selectedSourceKind: String
+    let isQuantizableMain: Bool
+    let isTranscode: Bool
+    let isDFlash2: Bool
+    let isOQBlocked: Bool
     let sensitivityCandidates: [OQModelInfo]
+    let dflash2Candidates: [OQModelInfo]
     @Binding var selectedModelPath: String
     @Binding var sensitivityModelPath: String
-    @Binding var oqLevel: Double
-    let variantSuffix: String
+    @Binding var quantTarget: String
+    @Binding var closedLoop: Bool
+    @Binding var fwht64: Bool
+    @Binding var companionDFlash2Path: String
+    @Binding var dflash2Quant: String
     let isStarting: Bool
+    let isQuickRepacking: Bool
     let modelsLoaded: Bool
     let onStart: () -> Void
+    let onQuickRepack: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
 
     var body: some View {
         SectionHeader(
-            String(localized: "quant.source.title",
-                   defaultValue: "Source Model",
-                   comment: "Section heading for the source-model picker on the Quantization screen"),
+            String(localized: "quant.miv.section.title", defaultValue: "Model Conversion & Quantization"),
             subtitle: modelsLoaded
-                ? String(localized: "quant.source.subtitle.available",
-                         defaultValue: "Full-precision models available: \(fullPrecisionCount)",
-                         comment: "Subtitle for Source Model section. Placeholder is the full-precision model count")
-                : String(localized: "quant.source.subtitle.loading",
-                         defaultValue: "Loading…",
-                         comment: "Subtitle while the source model list is loading")
+                ? String(localized: "quant.miv.section.subtitle",
+                         defaultValue: "Indexed models: \(models.count) (BF16/FP16/FP8 quantizable: \(quantizableCount)) · Source type is auto-detected")
+                : String(localized: "quant.source.subtitle.loading", defaultValue: "Loading…")
         )
 
         ListGroup {
-            Row(
-                label: String(localized: "quant.source.row.source.label",
-                              defaultValue: "Source",
-                              comment: "Row label for the source-model picker"),
-                sublabel: String(localized: "quant.source.row.source.sub",
-                                 defaultValue: "Only full-precision models can be quantized",
-                                 comment: "Row sublabel explaining the source-model picker constraint")
-            ) {
-                Popup(
-                    selection: $selectedModelPath,
-                    width: .controlWide,
-                    options: modelOptions
-                )
-            }
+            ModelFolderIndexPicker(
+                title: String(localized: "quant.miv.picker.title", defaultValue: "Source Model Directory"),
+                subtitle: String(localized: "quant.miv.picker.subtitle",
+                                 defaultValue: "Select any local checkpoint: BF16 / FP16 / FP8 quantizes to MIVFP4e, NVFP4 / MXFP4 losslessly transcodes, oQ repacks directly to .miv, and DFlash2 converts to Q8 / MIVFP4 / BF16."),
+                emptyHint: String(localized: "quant.miv.picker.empty",
+                                  defaultValue: "No local models indexed yet. Click \"Browse Folder…\" to select a model directory."),
+                models: models,
+                selectedPath: $selectedModelPath
+            )
 
-            if !sensitivityCandidates.isEmpty && !selectedModelPath.isEmpty {
+            if isTranscode {
                 Row(
-                    label: String(localized: "quant.source.row.sensitivity.label",
-                                  defaultValue: "Sensitivity model",
-                                  comment: "Row label for the optional sensitivity-model picker"),
-                    sublabel: String(localized: "quant.source.row.sensitivity.sub",
-                                     defaultValue: "Use a quantized variant to analyze layer sensitivity with ~4× less memory",
-                                     comment: "Row sublabel for the sensitivity-model picker")
+                    label: String(localized: "quant.miv.transcode.label", defaultValue: "Detected Path: Lossless Transcode"),
+                    sublabel: String(localized: "quant.miv.transcode.sub",
+                                     defaultValue: "Algebraically folds NVFP4 / MXFP4 (including mixed FP8/BF16) into compact MIVFP4e + NAX pre-tiling in seconds without re-quantizing 4-bit blocks.")
+                ) {
+                    Text("transcode-mivfp4")
+                        .font(.omlxMono(11, weight: .semibold))
+                        .foregroundStyle(theme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(theme.accent.opacity(0.12), in: Capsule())
+                }
+            } else if isDFlash2 {
+                Row(
+                    label: String(localized: "quant.dflash2.standalone.label", defaultValue: "Detected Path: Standalone DFlash2 Draft"),
+                    sublabel: String(localized: "quant.dflash2.standalone.sub",
+                                     defaultValue: "Converts standalone DFlash2 weights (skips SpinQuant R1; ready for oQ4e / MXFP4 target models) while preserving norms, convs, and selector in BF16.")
+                ) {
+                    Text("DFlash2")
+                        .font(.omlxMono(11, weight: .semibold))
+                        .foregroundStyle(theme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(theme.accent.opacity(0.12), in: Capsule())
+                }
+
+                Row(
+                    label: String(localized: "quant.dflash2.precision.label", defaultValue: "DFlash2 Precision"),
+                    sublabel: dflash2PrecisionSublabel(dflash2Quant)
                 ) {
                     Popup(
-                        selection: $sensitivityModelPath,
+                        selection: $dflash2Quant,
                         width: .controlWide,
-                        options: sensitivityOptions
+                        options: dflash2PrecisionOptions()
                     )
                 }
-            }
+            } else if !isOQBlocked {
+                if !sensitivityCandidates.isEmpty && !selectedModelPath.isEmpty {
+                    Row(
+                        label: String(localized: "quant.source.row.sensitivity.label", defaultValue: "Sensitivity model"),
+                        sublabel: String(localized: "quant.source.row.sensitivity.sub",
+                                         defaultValue: "Use a quantized variant to analyze layer sensitivity with ~4× less memory")
+                    ) {
+                        Popup(
+                            selection: $sensitivityModelPath,
+                            width: .controlWide,
+                            options: sensitivityOptions
+                        )
+                    }
+                }
 
-            Row(label: String(localized: "quant.source.row.level.label",
-                              defaultValue: "oQ level",
-                              comment: "Row label for the oQ level picker"),
-                sublabel: String(localized: "quant.source.row.level.sub",
-                                 defaultValue: "Lower bits = smaller, faster, less accurate",
-                                 comment: "Row sublabel explaining the oQ level tradeoff")) {
-                Popup(
-                    selection: $oqLevel,
-                    width: .controlCompact,
-                    options: levelOptions
-                )
+                Row(
+                    label: String(localized: "quant.miv.format.label", defaultValue: "Quantization Format"),
+                    sublabel: quantTarget == "mivfp4e"
+                        ? String(localized: "quant.miv.format.sub.mivfp4e",
+                                 defaultValue: "MIVFP4e: preserves MoE routers, MLA latent layers, and high-sensitivity layers in Q8 (~4.7 bpw) for top speed and accuracy.")
+                        : String(localized: "quant.miv.format.sub.mivfp4",
+                                 defaultValue: "MIVFP4: uniform 4.50 bpw Gaussian codebook for minimum footprint and maximum decode bandwidth.")
+                ) {
+                    Popup(
+                        selection: $quantTarget,
+                        width: .controlWide,
+                        options: [
+                            PopupOption(value: "mivfp4e",
+                                        label: String(localized: "quant.miv.format.opt.mivfp4e",
+                                                      defaultValue: "MIVFP4e (Recommended · Q8 Sensitive Layers ~4.7 bpw)")),
+                            PopupOption(value: "mivfp4",
+                                        label: String(localized: "quant.miv.format.opt.mivfp4",
+                                                      defaultValue: "MIVFP4 (Standard Full 4-bit · 4.50 bpw)")),
+                        ]
+                    )
+                }
+
+                Row(
+                    label: String(localized: "quant.miv.closed_loop.label", defaultValue: "SpinQuant + W4A8 Closed-Loop Calibration"),
+                    sublabel: closedLoop
+                        ? String(localized: "quant.miv.closed_loop.sub.on",
+                                 defaultValue: "Enabled (Recommended): runs Pass 1 calibration, SpinQuant R1/R2 orthogonal rotation, AWQ channel smoothing, and GPTQ/MACaQ refinement.")
+                        : String(localized: "quant.miv.closed_loop.sub.off",
+                                 defaultValue: "Disabled: fast weight-only RTN quantization without calibration or global orthogonal rotation (lower W4A8 accuracy).")
+                ) {
+                    RowSwitch(isOn: $closedLoop)
+                }
+
+                Row(
+                    label: String(localized: "quant.miv.fwht64.label", defaultValue: "FWHT-64 Block Rotation"),
+                    sublabel: fwht64
+                        ? String(localized: "quant.miv.fwht64.sub.on",
+                                 defaultValue: "Enabled (Recommended): applies 64-dim Walsh-Hadamard block rotation to down_proj / o_proj to flatten local activation outliers.")
+                        : String(localized: "quant.miv.fwht64.sub.off",
+                                 defaultValue: "Disabled: skips local block Walsh-Hadamard rotation.")
+                ) {
+                    RowSwitch(isOn: $fwht64)
+                }
+
+                if isQuantizableMain && (!companionDFlash2Path.isEmpty || !dflash2Candidates.isEmpty) {
+                    Row(
+                        label: String(localized: "quant.dflash2.companion.label", defaultValue: "Companion DFlash2 Draft"),
+                        sublabel: closedLoop
+                            ? String(localized: "quant.dflash2.companion.sub.rotated",
+                                     defaultValue: "Synchronously absorbs SpinQuant R1 into dflash2.fc and converts the companion draft to .miv.")
+                            : String(localized: "quant.dflash2.companion.sub.unrotated",
+                                     defaultValue: "Converts the companion draft to .miv without R1 rotation (closed-loop is off).")
+                    ) {
+                        Popup(
+                            selection: $companionDFlash2Path,
+                            width: .controlWide,
+                            options: companionDFlash2Options
+                        )
+                    }
+
+                    if !companionDFlash2Path.isEmpty {
+                        Row(
+                            label: String(localized: "quant.dflash2.precision.label", defaultValue: "DFlash2 Precision"),
+                            sublabel: dflash2PrecisionSublabel(dflash2Quant)
+                        ) {
+                            Popup(
+                                selection: $dflash2Quant,
+                                width: .controlWide,
+                                options: dflash2PrecisionOptions()
+                            )
+                        }
+                    }
+                }
             }
 
             Row(isLast: true) {
-                HStack {
-                    Spacer()
-                    Button {
-                        onStart()
-                    } label: {
-                        if isStarting {
-                            ProgressView()
-                                .controlSize(.small)
-                                .padding(.trailing, 2)
-                            Text(String(localized: "quant.button.starting",
-                                        defaultValue: "Starting…",
-                                        comment: "Button label shown while a quantization start request is in flight"))
-                        } else {
-                            Label(String(localized: "quant.button.start",
-                                         defaultValue: "Start Quantization",
-                                         comment: "Primary button label that submits a quantization job"),
-                                  systemImage: "sparkles")
-                                .labelStyle(.titleAndIcon)
-                        }
+                HStack(spacing: 10) {
+                    if !selectedModelPath.isEmpty && isOQBlocked {
+                        Text(String(localized: "quant.miv.oq_blocked_warning",
+                                    defaultValue: "Selected checkpoint is oQ quantized — secondary lossy quantization is disabled. Use 1-click lossless repack to .miv instead."))
+                            .font(.omlxText(DesignTokens.FontSize.caption))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if !selectedModelPath.isEmpty && !canStart {
+                        Text(String(localized: "quant.miv.unsupported_warning",
+                                    defaultValue: "Selected folder is not a supported source checkpoint. Choose a BF16/FP16/FP8, NVFP4/MXFP4, oQ, or DFlash2 directory."))
+                            .font(.omlxText(DesignTokens.FontSize.caption))
+                            .foregroundStyle(.orange)
                     }
-                    .buttonStyle(.omlx(.primary))
-                    .disabled(isStarting || !canStartOQ)
+                    Spacer()
+                    if isOQBlocked {
+                        Button {
+                            onQuickRepack()
+                        } label: {
+                            if isQuickRepacking {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .padding(.trailing, 2)
+                                Text(String(localized: "quant.pack.button.starting", defaultValue: "Starting…"))
+                            } else {
+                                Label(String(localized: "quant.miv.button.repack_oq", defaultValue: "Repack to .miv"), systemImage: "shippingbox")
+                                    .labelStyle(.titleAndIcon)
+                            }
+                        }
+                        .buttonStyle(.omlx(.primary))
+                        .disabled(isQuickRepacking)
+                    } else {
+                        Button {
+                            onStart()
+                        } label: {
+                            if isStarting {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .padding(.trailing, 2)
+                                Text(String(localized: "quant.button.starting", defaultValue: "Starting…"))
+                            } else {
+                                Label(primaryActionTitle, systemImage: primaryActionIcon)
+                                    .labelStyle(.titleAndIcon)
+                            }
+                        }
+                        .buttonStyle(.omlx(.primary))
+                        .disabled(isStarting || !canStart)
+                    }
                 }
             }
         }
     }
 
-    private var modelOptions: [PopupOption<String>] {
-        var opts = [PopupOption(value: "",
-                                label: String(localized: "quant.source.option.select",
-                                              defaultValue: "Select a model…",
-                                              comment: "Placeholder option in the source-model dropdown"))]
-        opts += models.map { m in
-            let tag: String
-            switch m.mivfp4SourceKind {
-            case "mxfp4": tag = " [MXFP4]"
-            case "nvfp4": tag = " [NVFP4]"
-            case "mxfp4_fp8": tag = " [MXFP4+FP8]"
-            case "nvfp4_fp8": tag = " [NVFP4+FP8]"
-            case "fp8": tag = " [FP8]"
-            case "oq_affine": tag = " [oQ4e]"
-            default: tag = ""
-            }
-            return PopupOption(value: m.path, label: "\(m.sourceRepoId ?? m.name)\(tag) (\(m.sizeFormatted))")
+    private var primaryActionTitle: String {
+        if isTranscode {
+            return String(localized: "quant.miv.button.transcode", defaultValue: "Transcode to MIVFP4e")
         }
-        return opts
+        if isDFlash2 {
+            return String(localized: "quant.miv.button.convert_dflash2", defaultValue: "Convert DFlash2")
+        }
+        return String(localized: "quant.button.start", defaultValue: "Start Quantization")
+    }
+
+    private var primaryActionIcon: String {
+        if isTranscode { return "bolt.fill" }
+        if isDFlash2 { return "wand.and.stars" }
+        return "sparkles"
     }
 
     private var sensitivityOptions: [PopupOption<String>] {
-        var opts = [PopupOption(value: "",
-                                label: String(localized: "quant.source.option.no_sensitivity",
-                                              defaultValue: "None (use source model)",
-                                              comment: "Sentinel option meaning no sensitivity-model override"))]
+        var opts = [PopupOption(value: "", label: String(localized: "quant.source.option.no_sensitivity", defaultValue: "None (use source model)"))]
         opts += sensitivityCandidates.map { m in
             PopupOption(value: m.path, label: "\(m.sourceRepoId ?? m.name) (\(m.sizeFormatted))")
         }
         return opts
     }
 
-    // Mirrors the HTML <option>s. oQe and oQh keep the same bit levels, but
-    // make the output variant explicit in the picker, as the web UI does.
-    private var levelOptions: [PopupOption<Double>] {
-        Self.levelValues.map { level in
-            let number = level.rounded() == level ? String(Int(level)) : String(level)
-            return PopupOption(value: level, label: "oQ\(number)\(variantSuffix)")
+    private var companionDFlash2Options: [PopupOption<String>] {
+        var opts = [PopupOption(value: "", label: String(localized: "quant.dflash2.companion.none", defaultValue: "None (skip companion draft)"))]
+        var seen = Set<String>()
+        if !companionDFlash2Path.isEmpty {
+            let label = dflash2Candidates.first(where: { $0.path == companionDFlash2Path })
+                .map { "\($0.sourceRepoId ?? $0.name) (\($0.sizeFormatted))" }
+                ?? URL(fileURLWithPath: companionDFlash2Path).lastPathComponent
+            opts.append(PopupOption(value: companionDFlash2Path, label: label))
+            seen.insert(companionDFlash2Path)
         }
+        for m in dflash2Candidates where !seen.contains(m.path) {
+            seen.insert(m.path)
+            opts.append(PopupOption(value: m.path, label: "\(m.sourceRepoId ?? m.name) (\(m.sizeFormatted))"))
+        }
+        return opts
     }
-
-    private static let levelValues: [Double] = [2, 2.5, 2.7, 2.8, 3, 3.5, 4, 5, 6, 8]
 }
 
-// MARK: - MIVFP4 / MIVFP4e Native M5 Ultra Panel (2 Controls)
+// MARK: - Model Packing (.miv container / lossless transcode / standalone DFlash2)
 
-private struct MIVFP4Section: View {
-    @Binding var tier: String
-    @Binding var closedLoop: Bool
-    let sourceKind: String
-    let isBlockedOQAffine: Bool
+private struct ModelPackSection: View {
+    let models: [OQModelInfo]
+    @Binding var selectedModelPath: String
+    @Binding var packTarget: String
+    @Binding var packDFlash2Quant: String
+    let selectedSourceKind: String
+    let isDFlash2: Bool
+    let supportsTranscode: Bool
     let canStart: Bool
     let isStarting: Bool
-    let summaryText: String
+    let modelsLoaded: Bool
     let onStart: () -> Void
 
     @Environment(\.omlxTheme) private var theme
 
     var body: some View {
         SectionHeader(
-            "MIVFP4",
-            subtitle: "M5 Ultra 原生双模 4-bit 软硬协同编码（.miv v2.1 · 单份权重直通 SIMD QMV / W4A16 校验 / 165+ TF W4A8 NAX）。"
+            String(localized: "quant.pack.title", defaultValue: "Model Packing (.miv Container / Native Repack)"),
+            subtitle: modelsLoaded
+                ? String(localized: "quant.pack.subtitle",
+                         defaultValue: "Pack oQ (g64/128), MXFP4, NVFP4, BF16/FP16, or standalone DFlash2 checkpoints into zero-copy .miv v2 containers.")
+                : String(localized: "quant.source.subtitle.loading", defaultValue: "Loading…")
         )
 
         ListGroup {
+            ModelFolderIndexPicker(
+                title: String(localized: "quant.pack.source.label", defaultValue: "Source Model Directory"),
+                subtitle: String(localized: "quant.pack.source.sub",
+                                 defaultValue: "Supports oQ (g64/128), MXFP4, NVFP4, BF16/FP16, and standalone DFlash2 drafts without altering quantized main weights."),
+                emptyHint: String(localized: "quant.pack.empty",
+                                  defaultValue: "No packable models indexed yet. Click \"Browse Folder…\" to select a local model directory."),
+                models: models,
+                selectedPath: $selectedModelPath
+            )
+
+            if isDFlash2 {
+                Row(
+                    label: String(localized: "quant.dflash2.precision.label", defaultValue: "DFlash2 Precision"),
+                    sublabel: dflash2PrecisionSublabel(packDFlash2Quant)
+                ) {
+                    Popup(
+                        selection: $packDFlash2Quant,
+                        width: .controlWide,
+                        options: dflash2PrecisionOptions()
+                    )
+                }
+            }
+
             Row(
-                label: String(localized: "quant.mivfp4.tier.label",
-                              defaultValue: "目标档位",
-                              comment: "Row label for MIVFP4 target tier"),
-                sublabel: tierSublabel
+                label: String(localized: "quant.pack.target.label", defaultValue: "Packing Mode"),
+                sublabel: targetShortDescription
             ) {
                 Popup(
-                    selection: $tier,
+                    selection: $packTarget,
                     width: .controlWide,
-                    options: tierOptions
+                    options: targetOptions
                 )
             }
 
-            Row(
-                label: String(localized: "quant.mivfp4.closed_loop.label",
-                              defaultValue: "SpinQuant + W4A8 闭环校准",
-                              comment: "Toggle label for SpinQuant + W4A8 closed-loop calibration"),
-                sublabel: String(localized: "quant.mivfp4.closed_loop.sub",
-                                 defaultValue: "离线融合 SpinQuant R1/R2、AWQ 与 INT8 激活闭环微调；勾选保留 MTP 或存在配套 DFlash2 时自动同步旋转草稿头。",
-                                 comment: "Toggle sublabel for SpinQuant + W4A8 closed-loop calibration")
-            ) {
-                RowSwitch(isOn: $closedLoop)
-                    .disabled(tier == "transcode" || isBlockedOQAffine)
+            // Explicit human-readable explanation comparing every .miv v2 packing mode
+            FreeRow {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(String(localized: "quant.pack.guide.title", defaultValue: "Packing Mode Comparison"))
+                        .font(.omlxText(11.5, weight: .semibold))
+                        .foregroundStyle(theme.text)
+                    modeGuideRow(
+                        title: String(localized: "quant.pack.guide.nax.title", defaultValue: "Native .miv v2 (NAX Pre-Tiled · Recommended)"),
+                        body: String(localized: "quant.pack.guide.nax.body",
+                                     defaultValue: "Pre-tiles tensors offline for M5 NAX lanes into model.miv (fwht64=off for main weights). Zero-copy load eliminates startup repacking and saves ~2× load-time peak UMA."),
+                        active: packTarget == "nax_pretile"
+                    )
+                    modeGuideRow(
+                        title: String(localized: "quant.pack.guide.standard.title", defaultValue: "Standard .miv v2 (Row-Major Container)"),
+                        body: String(localized: "quant.pack.guide.standard.body",
+                                     defaultValue: "Preserves standard row-major layout in model.miv for debugging/compatibility; repacks on-the-fly into NAX layout during load (slower startup, higher load memory)."),
+                        active: packTarget == "standard"
+                    )
+                    modeGuideRow(
+                        title: String(localized: "quant.pack.guide.transcode.title", defaultValue: "MIVFP4 Lossless Transcode (MXFP4 / NVFP4 only)"),
+                        body: String(localized: "quant.pack.guide.transcode.body",
+                                     defaultValue: "Algebraically folds MXFP4 / NVFP4 (including mixed FP8) into native MIVFP4e + NAX pre-tiling (with 3D MoE experts) into a new model directory."),
+                        active: packTarget == "mivfp4_transcode"
+                    )
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(theme.windowBg)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
 
             Row(isLast: true) {
-                HStack(spacing: 12) {
-                    if isBlockedOQAffine {
-                        Text("oQ4e 已是原生 163+ TF INT8×INT8 格式，禁止二次有损重转为 MIVFP4；请直接加载或在全精度量化时选为 Sensitivity model。")
+                HStack {
+                    if !selectedModelPath.isEmpty && selectedSourceKind == "oq_affine" {
+                        Text(String(localized: "quant.pack.oq_hint",
+                                    defaultValue: "oQ (g64/128) is already M5-native high-speed format: use Native .miv v2 (NAX Pre-Tiled) for lossless packing."))
                             .font(.omlxText(DesignTokens.FontSize.caption))
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else if !summaryText.isEmpty {
-                        Text(summaryText)
-                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.textSecondary)
+                    } else if !selectedModelPath.isEmpty && isDFlash2 {
+                        Text(String(localized: "quant.pack.dflash2_hint",
+                                    defaultValue: "Standalone DFlash2 skips SpinQuant R1 and packs directly into model.miv at your selected precision (Q8 recommended)."))
+                            .font(.omlxText(DesignTokens.FontSize.caption))
                             .foregroundStyle(theme.textSecondary)
                     }
                     Spacer()
@@ -393,10 +744,9 @@ private struct MIVFP4Section: View {
                             ProgressView()
                                 .controlSize(.small)
                                 .padding(.trailing, 2)
-                            Text("正在启动…")
+                            Text(String(localized: "quant.pack.button.starting", defaultValue: "Starting…"))
                         } else {
-                            Label(tier == "transcode" ? "开始无损转码" : "开始 MIVFP4 量化",
-                                  systemImage: "bolt.fill")
+                            Label(String(localized: "quant.pack.button.start", defaultValue: "Start Packing"), systemImage: "shippingbox")
                                 .labelStyle(.titleAndIcon)
                         }
                     }
@@ -407,28 +757,49 @@ private struct MIVFP4Section: View {
         }
     }
 
-    private var tierSublabel: String {
-        switch sourceKind {
-        case "mxfp4", "nvfp4":
-            return "已识别 \(sourceKind.uppercased()) 源权重：自动高亮秒级 0-ULP 无损转码（无需校准集）。"
-        case "mxfp4_fp8", "nvfp4_fp8":
-            let base = sourceKind.hasPrefix("nvfp4") ? "NVFP4+FP8" : "MXFP4+FP8"
-            return "已识别 \(base) 混合源权重：4-bit 层直转 mivfp4_e2m1，FP8 敏感层自动同构保真升至 Q8（oq_nax_lane_g64_v2）。"
-        case "fp8", "full_precision":
-            return "已识别全精度/FP8 源权重：推荐 MIVFP4e 敏感层混排以获得最优 W4A8 精度。"
-        case "oq_affine":
-            return "已拦截 oQ4e 二次有损量化（仅允许作为辅助 Sensitivity model 使用）。"
-        default:
-            return "先在上方选择 BF16/FP16/FP8 源模型（新量化）或 MXFP4/NVFP4（含 +FP8 混合）模型（快速转码）。"
+    @ViewBuilder
+    private func modeGuideRow(title: String, body: String, active: Bool) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Circle()
+                .fill(active ? theme.accent : theme.textTertiary.opacity(0.45))
+                .frame(width: 6, height: 6)
+                .padding(.top, 5)
+            (Text(title + ": ").fontWeight(active ? .semibold : .medium).foregroundStyle(active ? theme.text : theme.textSecondary)
+             + Text(body).foregroundStyle(theme.textSecondary))
+                .font(.omlxText(11))
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private var tierOptions: [PopupOption<String>] {
-        [
-            PopupOption(value: "mivfp4e", label: "MIVFP4e（推荐 · 敏感层混排 ~4.7 bpw）"),
-            PopupOption(value: "mivfp4", label: "MIVFP4（纯 4-bit · 4.50 bpw）"),
-            PopupOption(value: "transcode", label: "从已有 MXFP4·NVFP4 快速无损转码"),
+    private var targetOptions: [PopupOption<String>] {
+        var opts: [PopupOption<String>] = [
+            PopupOption(value: "nax_pretile",
+                        label: String(localized: "quant.pack.option.nax", defaultValue: "Native .miv v2 (NAX Pre-Tiled · Recommended)")),
+            PopupOption(value: "standard",
+                        label: String(localized: "quant.pack.option.standard", defaultValue: "Standard .miv v2 (Row-Major Container)")),
         ]
+        if supportsTranscode {
+            opts.insert(
+                PopupOption(value: "mivfp4_transcode",
+                            label: String(localized: "quant.pack.option.transcode", defaultValue: "MIVFP4 Lossless Transcode (MXFP4 / NVFP4 · 0-ULP)")),
+                at: 0
+            )
+        }
+        return opts
+    }
+
+    private var targetShortDescription: String {
+        switch packTarget {
+        case "mivfp4_transcode":
+            return String(localized: "quant.pack.desc.transcode",
+                          defaultValue: "Losslessly folds MXFP4 / NVFP4 into native MIVFP4e + NAX pre-tiling (including 3D MoE experts).")
+        case "standard":
+            return String(localized: "quant.pack.desc.standard",
+                          defaultValue: "Row-major .miv v2 container; repacks into NAX layout at load time (slower load, higher load memory).")
+        default:
+            return String(localized: "quant.pack.desc.nax",
+                          defaultValue: "Pre-tiles NAX lanes offline into in-place model.miv for zero-copy, zero-repack startup.")
+        }
     }
 }
 
@@ -477,204 +848,6 @@ private struct EstimateStrip: View {
             Text(text)
                 .font(.omlxText(DesignTokens.FontSize.subheadline))
                 .foregroundStyle(theme.textSecondary)
-        }
-    }
-}
-
-// MARK: - Advanced
-
-private struct AdvancedSection: View {
-    @Binding var isOpen: Bool
-    let selectedIsVLM: Bool
-    let selectedHasMTP: Bool
-    let selectedHasEngram: Bool
-    @Binding var textOnly: Bool
-    @Binding var preserveMtp: Bool
-    @Binding var preserveNgram: Bool
-    @Binding var dtype: String
-
-    @Environment(\.omlxTheme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeOut(duration: 0.15)) { isOpen.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: isOpen ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(theme.textSecondary)
-                    Text(String(localized: "quant.advanced.title",
-                                defaultValue: "Advanced settings",
-                                comment: "Collapsible header for the Quantization advanced-settings block"))
-                        .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .semibold))
-                        .foregroundStyle(theme.textSecondary)
-                        .textCase(.uppercase)
-                        .kerning(0.6)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
-                .padding(.bottom, 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if isOpen {
-                ListGroup {
-                    if selectedIsVLM {
-                        Row(
-                            label: String(localized: "quant.advanced.text_only.label",
-                                          defaultValue: "Text only",
-                                          comment: "Toggle row label: drop vision encoder weights when quantizing a VLM"),
-                            sublabel: String(localized: "quant.advanced.text_only.sub",
-                                             defaultValue: "Exclude vision encoder weights (~2-3% smaller, text-only output)",
-                                             comment: "Toggle row sublabel: text-only quantization effect")
-                        ) {
-                            RowSwitch(isOn: $textOnly)
-                        }
-                    }
-
-                    Row(
-                        label: String(localized: "quant.advanced.preserve_mtp.label",
-                                      defaultValue: "Preserve MTP",
-                                      comment: "Toggle row label: keep multi-token prediction heads"),
-                        sublabel: selectedHasMTP
-                            ? String(localized: "quant.advanced.preserve_mtp.sub.available",
-                                     defaultValue: "Keep multi-token prediction heads in the quantized output",
-                                     comment: "Toggle row sublabel when MTP is available")
-                            : String(localized: "quant.advanced.preserve_mtp.sub.unavailable",
-                                     defaultValue: "Unavailable — source model has no MTP heads",
-                                     comment: "Toggle row sublabel when MTP isn't supported by the chosen source")
-                    ) {
-                        RowSwitch(isOn: $preserveMtp)
-                            .disabled(!selectedHasMTP)
-                    }
-
-                    if selectedHasEngram {
-                        Row(
-                            label: String(localized: "quant.advanced.preserve_ngram.label",
-                                          defaultValue: "Keep original Engram tables",
-                                          comment: "Toggle row label: keep DeepSeek V4.1 Engram tables in FP8"),
-                            sublabel: String(localized: "quant.advanced.preserve_ngram.sub",
-                                             defaultValue: "Keep the Engram tables in FP8 instead of 4-bit (larger on disk)",
-                                             comment: "Toggle row sublabel: effect of keeping the original Engram tables")
-                        ) {
-                            RowSwitch(isOn: $preserveNgram)
-                        }
-                    }
-
-                    Row(
-                        label: String(localized: "quant.advanced.dtype.label",
-                                      defaultValue: "Non-quant dtype",
-                                      comment: "Segmented row label: precision for tensors not getting quantized"),
-                        sublabel: String(localized: "quant.advanced.dtype.sub",
-                                         defaultValue: "Precision for tensors that stay un-quantized (norms, scales)",
-                                         comment: "Segmented row sublabel explaining what dtype controls"),
-                        isLast: true
-                    ) {
-                        Segmented(selection: $dtype, options: [
-                            ("bfloat16", "bfloat16"),
-                            ("float16",  "float16"),
-                        ])
-                    }
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Enhanced quantization (oQe)
-
-/// Controls the optional imatrix calibration pass used by oQe. The server
-/// generates a cache path when this field is left blank, so an empty value is
-/// intentionally sent rather than replaced with a client-specific path.
-private struct EnhancedQuantizationSection: View {
-    @Binding var enabled: Bool
-    @Binding var hadamard: Bool
-    let supportsOqh: Bool
-    @Binding var reuseCache: Bool
-    @Binding var cachePath: String
-    @Binding var strictCoverage: Bool
-
-    var body: some View {
-        SectionHeader(
-            String(localized: "quant.enhanced.title",
-                   defaultValue: "Enhanced quantization (oQe)",
-                   comment: "Section title for the optional oQe imatrix-calibration controls"),
-            subtitle: String(localized: "quant.enhanced.subtitle",
-                             defaultValue: "Use imatrix calibration to weight affine quantization by activation importance.",
-                             comment: "Section subtitle explaining oQe imatrix calibration")
-        )
-
-        ListGroup {
-            Row(
-                label: String(localized: "quant.enhanced.enable.label",
-                              defaultValue: "Enable oQe",
-                              comment: "Toggle label that enables enhanced oQe quantization"),
-                sublabel: String(localized: "quant.enhanced.enable.sub",
-                                 defaultValue: "Collect activation importance and use it to reduce affine quantization error.",
-                                 comment: "Toggle sublabel explaining what enabling oQe does"),
-                isLast: !enabled
-            ) {
-                RowSwitch(isOn: $enabled)
-            }
-
-            if enabled {
-                if supportsOqh {
-                    Row(
-                        label: String(localized: "quant.enhanced.hadamard.label",
-                                      defaultValue: "Rotated codes (oQh)",
-                                      comment: "Toggle label that builds the oQh variant of an oQe model"),
-                        sublabel: String(localized: "quant.enhanced.hadamard.sub",
-                                         defaultValue: "Same size as oQe with lower error: weights are stored in a Hadamard-rotated basis with one scale per row. Needs the oQh kernels to run.",
-                                         comment: "Toggle sublabel explaining the oQh variant")
-                    ) {
-                        RowSwitch(isOn: $hadamard)
-                    }
-                }
-
-                Row(
-                    label: String(localized: "quant.enhanced.reuse.label",
-                                  defaultValue: "Reuse imatrix cache",
-                                  comment: "Toggle label for reusing a compatible oQe imatrix cache"),
-                    sublabel: String(localized: "quant.enhanced.reuse.sub",
-                                     defaultValue: "Use a compatible cached imatrix when available; otherwise collect a new one.",
-                                     comment: "Toggle sublabel for the oQe imatrix cache reuse option")
-                ) {
-                    RowSwitch(isOn: $reuseCache)
-                }
-
-                Row(
-                    label: String(localized: "quant.enhanced.cache_path.label",
-                                  defaultValue: "Imatrix cache path",
-                                  comment: "Label for the optional oQe imatrix cache path input"),
-                    sublabel: String(localized: "quant.enhanced.cache_path.sub",
-                                     defaultValue: "Leave empty to use an automatic cache location.",
-                                     comment: "Sublabel for the optional oQe imatrix cache path input")
-                ) {
-                    TextInput(
-                        text: $cachePath,
-                        placeholder: String(localized: "quant.enhanced.cache_path.placeholder",
-                                            defaultValue: "Automatic",
-                                            comment: "Placeholder for an automatically selected oQe imatrix cache path"),
-                        mono: true,
-                        width: .controlWide
-                    )
-                }
-
-                Row(
-                    label: String(localized: "quant.enhanced.strict.label",
-                                  defaultValue: "Strict imatrix coverage",
-                                  comment: "Toggle label for requiring imatrix entries for every quantized tensor"),
-                    sublabel: String(localized: "quant.enhanced.strict.sub",
-                                     defaultValue: "Fail when a quantized tensor has no matching imatrix entry instead of falling back to standard oQ.",
-                                     comment: "Toggle sublabel for strict oQe imatrix coverage"),
-                    isLast: true
-                ) {
-                    RowSwitch(isOn: $strictCoverage)
-                }
-            }
         }
     }
 }
@@ -1393,7 +1566,7 @@ private struct UploadModalView: View {
     }
 }
 
-// MARK: - About
+// MARK: - About MIV & MIVFP4
 
 private struct AboutSection: View {
     @State private var isOpen = false
@@ -1407,14 +1580,11 @@ private struct AboutSection: View {
             } label: {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(String(localized: "quant.about.title",
-                                    defaultValue: "About oQ Quantization",
-                                    comment: "Title of the collapsible About oQ Quantization card"))
+                        Text(String(localized: "quant.miv.about.title", defaultValue: "About MIV Containers, MIVFP4 & DFlash2"))
                             .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
                             .foregroundStyle(theme.text)
-                        Text(String(localized: "quant.about.subtitle",
-                                    defaultValue: "Compare standard oQ with oQe imatrix and how enhanced quantization works.",
-                                    comment: "Subtitle of the collapsible About oQ Quantization card"))
+                        Text(String(localized: "quant.miv.about.subtitle",
+                                    defaultValue: "Compare MIVFP4e / MIVFP4, DFlash2 Q8 / MIVFP4 / BF16, lossless transcode, and .miv v2 NAX pre-tiling."))
                             .font(.omlxText(11.5))
                             .foregroundStyle(theme.textSecondary)
                     }
@@ -1446,135 +1616,46 @@ private struct AboutSection: View {
     }
 
     private var aboutContent: some View {
-        VStack(alignment: .leading, spacing: 22) {
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("MIV v2 与 MIVFP4：为 Apple Silicon Metal 4 / NAX 原生设计")
+                    .font(.omlxText(15, weight: .bold))
+                    .foregroundStyle(theme.text)
+                Text("MIV（Metal Inference Vault）是面向 Apple Silicon 统一内存（UMA）的单文件零拷贝模型容器（.miv v2），与 MIVFP4 4-bit 量化码本及 NAX 硬件矩阵指令深度协同，在保持极低显存占用的同时跑满预填充与解码带宽。")
+                    .font(.omlxText(11.5))
+                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             VStack(alignment: .leading, spacing: 10) {
-                Text(
-                    String(localized: "quant.about.intro_title",
-                        defaultValue: "oQ: oMLX Universal Dynamic Quantization",
-                        comment: "Large heading inside the expanded About oQ card")
-                )
-                .font(.omlxText(16, weight: .bold))
-                .foregroundStyle(theme.text)
-                HStack(alignment: .top, spacing: 14) {
-                    Rectangle().fill(theme.rowSep).frame(width: 2)
-                    VStack(alignment: .leading, spacing: 6) {
-                        quote(
-                            String(localized: "quant.about.quote.exclusive",
-                                defaultValue: "Quantization should not be exclusive to any particular inference server.",
-                                comment: "Quoted line inside the About oQ card")
-                        )
-                        quote(
-                            String(localized: "quant.about.quote.works_everywhere",
-                                defaultValue: "oQ produces standard mlx-lm models that work everywhere — oMLX, mlx-lm, LM Studio, and any app that supports MLX safetensors format.",
-                                comment: "Quoted line inside the About oQ card")
-                        )
-                        quote(
-                            String(localized: "quant.about.quote.no_loader",
-                                defaultValue: "No custom loader required.",
-                                comment: "Quoted line inside the About oQ card")
-                        )
-                    }
-                }
-            }
-
-            section(
-                title: String(localized: "quant.about.mixed_precision.title",
-                    defaultValue: "oQ and oQe: MLX-native mixed precision",
-                    comment: "Section heading in the expanded About oQ card"),
-                body: String(localized: "quant.about.mixed_precision.body",
-                    defaultValue: "The quantizer streams tensors from safetensors, measures layer sensitivity, and writes a byte-budgeted mixed-precision checkpoint. Standard oQ focuses on layer-level sensitivity and model-aware protection rules. oQe keeps that same oQ plan and adds imatrix-weighted affine quantization.",
-                    comment: "Section body in the expanded About oQ card")
-            )
-
-            VStack(alignment: .leading, spacing: 12) {
-                heading(
-                    String(localized: "quant.about.standard.heading",
-                        defaultValue: "What standard oQ does",
-                        comment: "Heading for the standard-oQ feature list in the About oQ card")
-                )
-                feature(
-                    icon: "waveform.path.ecg",
-                    title: String(localized: "quant.about.standard.layer_sensitivity.title",
-                        defaultValue: "Layer sensitivity",
-                        comment: "Standard-oQ feature title in the About oQ card"),
-                    body: String(localized: "quant.about.standard.layer_sensitivity.body",
-                        defaultValue: "is measured with calibration prompts by comparing quantized-layer output error against the float baseline.",
-                        comment: "Standard-oQ feature body in the About oQ card")
-                )
-                feature(
-                    icon: "slider.horizontal.3",
-                    title: String(localized: "quant.about.standard.mixed_precision.title",
-                        defaultValue: "Mixed precision",
-                        comment: "Standard-oQ feature title in the About oQ card"),
-                    body: String(localized: "quant.about.standard.mixed_precision.body",
-                        defaultValue: "allocates higher bits to sensitive layers and protected tensors while keeping the target bits-per-weight budget under a hard cap.",
-                        comment: "Standard-oQ feature body in the About oQ card")
-                )
-                feature(
-                    icon: "point.bottomleft.forward.to.point.topright.scurvepath",
-                    title: String(localized: "quant.about.standard.architecture.title",
-                        defaultValue: "Architecture rules",
-                        comment: "Standard-oQ feature title in the About oQ card"),
-                    body: String(localized: "quant.about.standard.architecture.body",
-                        defaultValue: "keep MoE routers in fp16, protect shared experts and output-critical tensors, leave vision/audio encoders unquantized, and preserve SSM state tensors.",
-                        comment: "Standard-oQ feature body in the About oQ card")
-                )
-            }
-
-            VStack(alignment: .leading, spacing: 12) {
-                section(
-                    title: String(localized: "quant.about.oqe.heading",
-                        defaultValue: "What oQe adds",
-                        comment: "Heading for the oQe addition section in the About oQ card"),
-                    body: String(localized: "quant.about.oqe.intro",
-                        defaultValue: "oQe uses the same oQ sensitivity planner, then adds an importance-matrix calibration step. This is explicitly borrowed from the llama.cpp imatrix idea: collect activation energy from representative prompts, then use that information so quantization spends less error on the input channels that matter most.",
-                        comment: "oQe section body in the About oQ card")
-                )
+                heading("MIVFP4 与 MIVFP4e 的区别")
                 comparisonTable
             }
 
-            VStack(alignment: .leading, spacing: 12) {
-                heading(
-                    String(localized: "quant.about.oqe.how.heading",
-                        defaultValue: "How oQe imatrix works",
-                        comment: "Heading for the imatrix steps in the About oQ card")
+            VStack(alignment: .leading, spacing: 10) {
+                heading("旋转与闭环校准的作用（为何提供显式开关）")
+                feature(
+                    icon: "arrow.triangle.2.circlepath",
+                    title: "SpinQuant R1 / R2 + W4A8 闭环校准：",
+                    body: "在 Pass 1 流式校准上学习全局正交旋转 R1 与注意力头旋转 R2，配合 AWQ 通道平滑、旋转域 GPTQ 与模拟 INT8 激活 MACaQ 精修，将激活离群值摊平后再量化，显著提升 W4A8 推理精度（并自动同步旋转配套 DFlash2 草稿模型）。关闭后仅执行纯权重 RTN 量化，速度快但 W4A8 精度会明显下降。"
                 )
-                step(1,
-                     title: String(localized: "quant.about.oqe.step.collect.title",
-                         defaultValue: "Collect activation energy.",
-                         comment: "oQe imatrix step title in the About oQ card"),
-                     body: String(localized: "quant.about.oqe.step.collect.body",
-                         defaultValue: "oQe runs calibration samples through the model and records average input activation squared, E[x^2], for each quantized Linear input channel.",
-                         comment: "oQe imatrix step body in the About oQ card"))
-                step(2,
-                     title: String(localized: "quant.about.oqe.step.experts.title",
-                         defaultValue: "Track experts separately.",
-                         comment: "oQe imatrix step title in the About oQ card"),
-                     body: String(localized: "quant.about.oqe.step.experts.body",
-                         defaultValue: "For MoE SwitchLinear layers, oQe records one importance vector per expert using the router-selected expert indices, so inactive or rarely active experts are visible in the coverage report.",
-                         comment: "oQe imatrix step body in the About oQ card"))
-                step(3,
-                     title: String(localized: "quant.about.oqe.step.adapt.title",
-                         defaultValue: "Adapt sample count.",
-                         comment: "oQe imatrix step title in the About oQ card"),
-                     body: String(localized: "quant.about.oqe.step.adapt.body",
-                         defaultValue: "Calibration starts from the requested sample count and can continue up to the adaptive maximum when MoE expert coverage is not sufficient.",
-                         comment: "oQe imatrix step body in the About oQ card"))
-                step(4,
-                     title: String(localized: "quant.about.oqe.step.weight.title",
-                         defaultValue: "Weight the quantization error.",
-                         comment: "oQe imatrix step title in the About oQ card"),
-                     body: String(localized: "quant.about.oqe.step.weight.body",
-                         defaultValue: "During affine quantization, oQe chooses scale/bias candidates by minimizing sum(importance * (weight - dequantized_weight)^2), not plain unweighted MSE.",
-                         comment: "oQe imatrix step body in the About oQ card"))
-                Text(
-                    String(localized: "quant.about.oqe.fallback",
-                        defaultValue: "If a tensor has no matching imatrix entry, the default behavior is to fall back to standard oQ for that tensor. Enable strict coverage to fail instead.",
-                        comment: "Footnote under the imatrix steps in the About oQ card")
+                feature(
+                    icon: "square.grid.3x3.topleft.filled",
+                    title: "FWHT-64 块旋转：",
+                    body: "对 MLP down_proj 与注意力 o_proj 应用 64 维快速 Walsh-Hadamard 块旋转，进一步抑制通道尖峰。运行时在 NAX 微内核内融合在线逆变换，几乎零额外开销。"
                 )
-                .font(.omlxText(10.5))
-                .foregroundStyle(theme.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                heading(".miv v2 打包方式区别与模型支持矩阵")
+                step(1, title: "原生 .miv v2（NAX 预排布）：",
+                     body: "离线按 M5 NAX 硬件分块（pi64 通道置换 + 融合 scale/bias）预排布权重，打包时严格关闭二次旋转（fwht64=off），不改动原始量化权重。加载时单份零拷贝直接映射，零运行时重排耗时。")
+                step(2, title: "标准 .miv v2（行主序封装）：",
+                     body: "保留标准行主序布局封装，跨版本兼容性与调试友好，但加载时需在内存中实时重排为 NAX 布局，启动较慢且峰值内存约为双份权重。")
+                step(3, title: "MIVFP4 无损转码：",
+                     body: "面向 MXFP4 / NVFP4（含混合 FP8），秒级代数折叠转为 M5 原生 MIVFP4 + NAX 预排布（包含 3D MoE 专家），MXFP4 保持 >99.8% 0-ULP 精确块。")
+                step(4, title: "模型格式路由规则：",
+                     body: "BF16 / FP16 / FP8 可直接在本页量化为 MIVFP4 / MIVFP4e；oQ（g64/128）、MXFP4、NVFP4、稠密 BF16/FP16 与 DFlash2 草稿模型均支持在「模型」页一键无损重排运行（不改权重）。")
             }
         }
     }
@@ -1582,30 +1663,41 @@ private struct AboutSection: View {
     private var comparisonTable: some View {
         let columns = Array(repeating: GridItem(.flexible(minimum: 72), alignment: .leading), count: 4)
         return LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
-            tableCell(String(localized: "quant.about.table.header.path", defaultValue: "Path", comment: "Header cell in the oQ/oQe comparison table"), header: true)
-            tableCell(String(localized: "quant.about.table.header.bits", defaultValue: "Bit allocation", comment: "Header cell in the oQ/oQe comparison table"), header: true)
-            tableCell(String(localized: "quant.about.table.header.affine", defaultValue: "Affine quantization", comment: "Header cell in the oQ/oQe comparison table"), header: true)
-            tableCell(String(localized: "quant.about.table.header.use", defaultValue: "Best use", comment: "Header cell in the oQ/oQe comparison table"), header: true)
-            tableCell("oQ", header: true)
-            tableCell(String(localized: "quant.about.table.oq.bits", defaultValue: "Layer-sensitivity mixed precision", comment: "oQ row cell in the comparison table"))
-            tableCell(String(localized: "quant.about.table.oq.affine", defaultValue: "Standard min/max affine per group", comment: "oQ row cell in the comparison table"))
-            tableCell(String(localized: "quant.about.table.oq.use", defaultValue: "Fast, deterministic conversion with strong baseline quality", comment: "oQ row cell in the comparison table"))
-            tableCell("oQe", header: true)
-            tableCell(String(localized: "quant.about.table.oqe.bits", defaultValue: "Same oQ plan", comment: "oQe row cell in the comparison table"))
-            tableCell(String(localized: "quant.about.table.oqe.affine", defaultValue: "imatrix-weighted clipping/search per group", comment: "oQe row cell in the comparison table"))
-            tableCell(String(localized: "quant.about.table.oqe.use", defaultValue: "Better low-bit retention, especially for MoE and activation-skewed layers", comment: "oQe row cell in the comparison table"))
+            tableCell("格式", header: true)
+            tableCell("平均位宽", header: true)
+            tableCell("精度策略", header: true)
+            tableCell("适用场景", header: true)
+
+            tableCell("MIVFP4e", header: true)
+            tableCell("~4.70 bpw")
+            tableCell("高敏感层、MoE 路由器与 MLA 潜在层自动提升 Q8 混排")
+            tableCell("默认推荐，长上下文与推理/代码任务保真度最高")
+
+            tableCell("MIVFP4", header: true)
+            tableCell("4.50 bpw")
+            tableCell("全模型统一 4-bit 高斯码本（G=64）")
+            tableCell("极致省内存与最高解码带宽，适合超大参数量模型")
+
+            tableCell(String(localized: "quant.miv.about.table.dflash2_q8", defaultValue: "DFlash2 Q8"), header: true)
+            tableCell("~8.5 bpw")
+            tableCell(String(localized: "quant.miv.about.table.dflash2_q8_policy",
+                             defaultValue: "NAX Q8 linear matrices + BF16 norms/convs/selector (R1 absorbed if paired)"))
+            tableCell(String(localized: "quant.miv.about.table.dflash2_q8_use",
+                             defaultValue: "Recommended draft default: -42% size, -27% draft latency, zero acceptance drop"))
+
+            tableCell(String(localized: "quant.miv.about.table.dflash2_mivfp4", defaultValue: "DFlash2 MIVFP4"), header: true)
+            tableCell("~4.5 bpw")
+            tableCell(String(localized: "quant.miv.about.table.dflash2_mivfp4_policy",
+                             defaultValue: "4-bit Gaussian + AWQ + FWHT-64 linear matrices + BF16 norms/convs"))
+            tableCell(String(localized: "quant.miv.about.table.dflash2_mivfp4_use",
+                             defaultValue: "Ultra-compact draft: -65% size, ~2× faster drafting, maximum UMA savings"))
+
+            tableCell("原生重排 .miv", header: true)
+            tableCell("保持原格式")
+            tableCell("保留 oQ / MXFP4 / BF16 / 草稿原权重，不做二次量化")
+            tableCell("已有高质量量化或草稿模型一键加速运行")
         }
         .padding(.top, 2)
-    }
-
-    private func section(title: String, body: String) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            heading(title)
-            Text(body)
-                .font(.omlxText(11.5))
-                .foregroundStyle(theme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
     }
 
     private func heading(_ value: String) -> some View {
@@ -1614,19 +1706,11 @@ private struct AboutSection: View {
             .foregroundStyle(theme.text)
     }
 
-    private func quote(_ value: String) -> some View {
-        Text(value)
-            .font(.omlxText(11.5, weight: .semibold))
-            .italic()
-            .foregroundStyle(theme.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
     private func feature(icon: String, title: String, body: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 13))
-                .foregroundStyle(theme.textTertiary)
+                .foregroundStyle(theme.accent)
                 .frame(width: 16)
             inlineText(title: title, body: body)
         }
@@ -1645,9 +1729,8 @@ private struct AboutSection: View {
     }
 
     private func inlineText(title: String, body: String) -> some View {
-        (Text(title).fontWeight(.semibold) + Text(" \(body)"))
+        (Text(title).fontWeight(.semibold).foregroundStyle(theme.text) + Text(body).foregroundStyle(theme.textSecondary))
             .font(.omlxText(11.5))
-            .foregroundStyle(theme.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
     }
 

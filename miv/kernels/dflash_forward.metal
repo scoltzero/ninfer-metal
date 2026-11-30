@@ -2,6 +2,19 @@
 #include <metal_stdlib>
 using namespace metal;
 #include "position_sampling_shared.h"
+#include "rope_yarn_common.h"
+
+inline void draft_rope_sincos(uint pos, uint pair, uint half_dim, float theta,
+                              thread float &c, thread float &s) {
+  const float inv_freq = pow(theta, -float(pair) / float(half_dim));
+  if (pos <= 262144u) {
+    const float angle = float(pos) * inv_freq;
+    c = cos(angle);
+    s = sin(angle);
+  } else {
+    rope_reduced_sincos_from_inv_freq(pos, inv_freq, c, s);
+  }
+}
 
 struct Conv {
   uint tokens, hidden, group_size, output_half;
@@ -379,15 +392,17 @@ kernel void omlx_m5_draft_rope(device bfloat *x [[buffer(0)]],
     square = fma(float(x[base + f]), float(x[base + f]), square);
   float inverse = rsqrt(simd_sum(square) / float(p.dim) + p.epsilon);
   // All source reads complete before overwriting either half_dim of a pair.
+  const uint rope_pos = p.position + t;
   for (uint pair = lane; pair < half_dim; pair += 32) {
     float left =
         float(bfloat(float(x[base + pair]) * inverse * float(weight[pair])));
     float right = float(bfloat(float(x[base + half_dim + pair]) * inverse *
                                float(weight[half_dim + pair])));
-    float angle =
-        float(p.position + t) * pow(p.theta, -float(pair) / float(half_dim));
-    x[base + pair] = bfloat(left * cos(angle) - right * sin(angle));
-    x[base + half_dim + pair] = bfloat(left * sin(angle) + right * cos(angle));
+    float c = 1.0f;
+    float s = 0.0f;
+    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    x[base + pair] = bfloat(left * c - right * s);
+    x[base + half_dim + pair] = bfloat(left * s + right * c);
   }
 }
 
@@ -431,15 +446,15 @@ kernel void omlx_m5_draft_qk_rope_strided(
   for (uint f = lane; f < p.dim; f += 32u)
     square = fma(float(qkv[base + f]), float(qkv[base + f]), square);
   const float inverse = rsqrt(simd_sum(square) / float(p.dim) + p.epsilon);
-  const float pos_f = float(p.position + t);
+  const uint rope_pos = p.position + t;
   for (uint pair = lane; pair < half_dim; pair += 32u) {
     const float left =
         float(bfloat(float(qkv[base + pair]) * inverse * float(weight[pair])));
     const float right = float(bfloat(float(qkv[base + half_dim + pair]) *
                                      inverse * float(weight[half_dim + pair])));
-    const float angle = pos_f * pow(p.theta, -float(pair) / float(half_dim));
-    const float c = cos(angle);
-    const float s = sin(angle);
+    float c = 1.0f;
+    float s = 0.0f;
+    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
     qkv[base + pair] = bfloat(left * c - right * s);
     qkv[base + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -453,7 +468,7 @@ struct ContextRopeAppendParams {
   uint capacity;
   float epsilon;
   float theta;
-  uint pad;
+  uint rope_anchor; // 0 for legacy; subtracts anchor from RoPE pos while keeping ring slot `(position+t)%capacity`
 };
 
 // Fused context K RMSNorm + RoPE + KV ring-cache append directly from
@@ -476,7 +491,8 @@ kernel void omlx_m5_draft_context_rope_cache_append(
   const ulong kv_width = ulong(p.kv_heads) * p.dim;
   const ulong src_k = ulong(t) * (2ul * kv_width) + ulong(head) * p.dim;
   const ulong src_v = src_k + kv_width;
-  const uint dst_row = (p.position + t) % p.capacity;
+  const uint global_pos = p.position + t;
+  const uint dst_row = global_pos % p.capacity;
   const ulong dst_off = ulong(dst_row) * kv_width + ulong(head) * p.dim;
   const uint half_dim = p.dim >> 1u;
 
@@ -486,16 +502,17 @@ kernel void omlx_m5_draft_context_rope_cache_append(
     square = fma(kv_f, kv_f, square);
   }
   const float inverse = rsqrt(simd_sum(square) / float(p.dim) + p.epsilon);
-  const float pos_f = float(p.position + t);
+  const uint rope_pos =
+      (global_pos >= p.rope_anchor) ? (global_pos - p.rope_anchor) : 0u;
   for (uint pair = lane; pair < half_dim; pair += 32u) {
     const float left = float(bfloat(float(context_kv[src_k + pair]) * inverse *
                                     float(k_weight[pair])));
     const float right =
         float(bfloat(float(context_kv[src_k + half_dim + pair]) * inverse *
                      float(k_weight[half_dim + pair])));
-    const float angle = pos_f * pow(p.theta, -float(pair) / float(half_dim));
-    const float c = cos(angle);
-    const float s = sin(angle);
+    float c = 1.0f;
+    float s = 0.0f;
+    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
     cache_keys[dst_off + pair] = bfloat(left * c - right * s);
     cache_keys[dst_off + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -1795,16 +1812,16 @@ kernel void omlx_m5_draft_context_rope_cache_append_offset(
     square = fma(kv_f, kv_f, square);
   }
   const float inverse = rsqrt(simd_sum(square) / float(p.dim) + p.epsilon);
-  const float pos_f = float(p.position + t);
+  const uint rope_pos = p.position + t;
   for (uint pair = lane; pair < half_dim; pair += 32u) {
     const float left = float(bfloat(float(context_kv[src_k + pair]) * inverse *
                                     float(k_weight[pair])));
     const float right =
         float(bfloat(float(context_kv[src_k + half_dim + pair]) * inverse *
                      float(k_weight[half_dim + pair])));
-    const float angle = pos_f * pow(p.theta, -float(pair) / float(half_dim));
-    const float c = cos(angle);
-    const float s = sin(angle);
+    float c = 1.0f;
+    float s = 0.0f;
+    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
     cache_keys[dst_off + pair] = bfloat(left * c - right * s);
     cache_keys[dst_off + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -1842,16 +1859,16 @@ kernel void omlx_m5_draft_context_rope_cache_append_split_offset(
     square = fma(kv_f, kv_f, square);
   }
   const float inverse = rsqrt(simd_sum(square) / float(p.dim) + p.epsilon);
-  const float pos_f = float(p.position + t);
+  const uint rope_pos = p.position + t;
   for (uint pair = lane; pair < half_dim; pair += 32u) {
     const float left = float(bfloat(float(context_k[src_off + pair]) * inverse *
                                     float(k_weight[pair])));
     const float right =
         float(bfloat(float(context_k[src_off + half_dim + pair]) * inverse *
                      float(k_weight[half_dim + pair])));
-    const float angle = pos_f * pow(p.theta, -float(pair) / float(half_dim));
-    const float c = cos(angle);
-    const float s = sin(angle);
+    float c = 1.0f;
+    float s = 0.0f;
+    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
     cache_keys[dst_off + pair] = bfloat(left * c - right * s);
     cache_keys[dst_off + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -2097,15 +2114,15 @@ kernel void omlx_m5_draft_qk_rope_strided_batched(
   for (uint f = lane; f < p.dim; f += 32u)
     square = fma(float(qkv[base + f]), float(qkv[base + f]), square);
   const float inverse = rsqrt(simd_sum(square) / float(p.dim) + p.epsilon);
-  const float pos_f = float(p.slot_positions[slot] + local_t);
+  const uint rope_pos = p.slot_positions[slot] + local_t;
   for (uint pair = lane; pair < half_dim; pair += 32u) {
     const float left =
         float(bfloat(float(qkv[base + pair]) * inverse * float(weight[pair])));
     const float right = float(bfloat(float(qkv[base + half_dim + pair]) *
                                      inverse * float(weight[half_dim + pair])));
-    const float angle = pos_f * pow(p.theta, -float(pair) / float(half_dim));
-    const float c = cos(angle);
-    const float s = sin(angle);
+    float c = 1.0f;
+    float s = 0.0f;
+    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
     qkv[base + pair] = bfloat(left * c - right * s);
     qkv[base + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -2136,15 +2153,17 @@ kernel void omlx_m5_draft_rope_batched(
   for (uint f = lane; f < p.dim; f += 32u)
     square = fma(float(x[base + f]), float(x[base + f]), square);
   const float inverse = rsqrt(simd_sum(square) / float(p.dim) + p.epsilon);
-  const float pos_f = float(p.slot_positions[slot] + local_t);
+  const uint rope_pos = p.slot_positions[slot] + local_t;
   for (uint pair = lane; pair < half_dim; pair += 32u) {
     const float left =
         float(bfloat(float(x[base + pair]) * inverse * float(weight[pair])));
     const float right = float(bfloat(float(x[base + half_dim + pair]) *
                                      inverse * float(weight[half_dim + pair])));
-    const float angle = pos_f * pow(p.theta, -float(pair) / float(half_dim));
-    x[base + pair] = bfloat(left * cos(angle) - right * sin(angle));
-    x[base + half_dim + pair] = bfloat(left * sin(angle) + right * cos(angle));
+    float c = 1.0f;
+    float s = 0.0f;
+    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    x[base + pair] = bfloat(left * c - right * s);
+    x[base + half_dim + pair] = bfloat(left * s + right * c);
   }
 }
 
@@ -2657,5 +2676,51 @@ kernel void omlx_m5_selector_finish_position_batched(
       s_selected[row] = next_token;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// ============================================================================
+// Periodic In-Place Local RoPE Re-Anchoring for DFlash2 Sliding-Window Keys.
+// Shifts `valid_rows <= capacity` live Post-RoPE keys in `cache_keys` by
+// R(-delta) using host-FP64 precomputed `delta_cos_sin[pair] = (cos(-delta*w),
+// sin(-delta*w))` so internal DFlash2 RoPE positions stay small even at 1M+.
+// Launch: grid = {32, valid_rows * kv_heads}, tptg = {32}
+// Static TG SRAM: 0 B. Register spill: 0 B.
+// ============================================================================
+struct DraftCacheReanchorParams {
+  uint kv_heads;
+  uint dim;
+  uint capacity;
+  uint valid_rows;
+  uint start_ring_row;
+  uint reserved0;
+  uint reserved1;
+  uint reserved2;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_draft_cache_reanchor_rope(
+    device bfloat *cache_keys [[buffer(0)]],
+    device const float2 *delta_cos_sin [[buffer(1)]],
+    constant DraftCacheReanchorParams &p [[buffer(2)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 group [[threadgroup_position_in_grid]]) {
+  if (p.kv_heads == 0u || p.dim == 0u || p.capacity == 0u) {
+    return;
+  }
+  const uint row_rel = group.y / p.kv_heads;
+  if (row_rel >= p.valid_rows) {
+    return;
+  }
+  const uint head = group.y - row_rel * p.kv_heads;
+  const uint ring_row = (p.start_ring_row + row_rel) % p.capacity;
+  const ulong off = (ulong(ring_row) * p.kv_heads + ulong(head)) * p.dim;
+  const uint half_dim = p.dim >> 1u;
+  for (uint pair = lane; pair < half_dim; pair += 32u) {
+    const float left = float(cache_keys[off + pair]);
+    const float right = float(cache_keys[off + half_dim + pair]);
+    const float2 cs = delta_cos_sin[pair];
+    cache_keys[off + pair] = bfloat(fma(-right, cs.y, left * cs.x));
+    cache_keys[off + half_dim + pair] = bfloat(fma(left, cs.y, right * cs.x));
   }
 }

@@ -58,6 +58,23 @@ int main(int argc, char **argv) {
             {"prefill_sparse_minference", m.prefill_sparse_minference}, {"prefill_cache_blend", m.prefill_cache_blend},
             {"prefill_ane_mode", omlx::m5::prefill_ane_mode_to_string(ane_mode)},
             {"prefill_ane_offload", ane_mode != omlx::m5::PrefillAneMode::Off},
+            {"kv_accel_mode", omlx::m5::kv_accel_mode_to_string(m.kv_accel_mode)},
+            {"actkv_budget_tokens", m.actkv_budget_tokens},
+            {"actkv_reserve_tokens", m.actkv_reserve_tokens},
+            {"actkv_sink_pages", m.actkv_sink_pages},
+            {"actkv_adaptive_budget", m.actkv_adaptive_budget},
+            {"actkv_lrfu_decay", m.actkv_lrfu_decay},
+            {"kvmem_disk_path", m.kvmem_disk_path},
+            {"kvmem_disk_gb", m.kvmem_disk_gb},
+            {"kvmem_recall_top_pages", m.kvmem_recall_top_pages},
+            {"rope_scaling_mode",
+             omlx::m5::rope_scaling_mode_to_string(m.rope_scaling_mode)},
+            {"rope_yarn_factor", m.rope_yarn_factor},
+            {"rope_yarn_original_max_position_embeddings",
+             m.rope_yarn_original_max_position_embeddings},
+            {"rope_yarn_beta_fast", m.rope_yarn_beta_fast},
+            {"rope_yarn_beta_slow", m.rope_yarn_beta_slow},
+            {"rope_yarn_mscale", m.rope_yarn_mscale},
         };
         if (m.rolling_prefix_cache) engine["rolling_prefix_cache"] = *m.rolling_prefix_cache;
         if (m.prefix_cache_gb) engine["prefix_cache_gb"] = *m.prefix_cache_gb;
@@ -74,9 +91,10 @@ int main(int argc, char **argv) {
       std::cout << list.dump() << '\n';
       return 0;
     }
-    if (model_configs.empty()) {
+    if (model_configs.empty() && !config.allow_empty) {
       std::cerr << "ninfer-metal-serve: --model-dir is required (or set "
-                   "[model].model_dir / [[models]] in --config)\n"
+                   "[model].model_dir / [[models]] in --config, or pass "
+                   "--allow-empty for standby mode)\n"
                 << "Run 'ninfer-metal-serve --help' for usage.\n";
       return 2;
     }
@@ -127,6 +145,15 @@ int main(int argc, char **argv) {
         std::cerr << ", lora=" << mcfg.lora_adapter << " (" << mcfg.lora_mode
                   << ")";
       }
+      if (mcfg.kv_accel_mode != omlx::m5::KvAccelMode::off) {
+        std::cerr << ", kv_accel="
+                  << omlx::m5::kv_accel_mode_to_string(mcfg.kv_accel_mode);
+      }
+      if (mcfg.rope_scaling_mode != omlx::m5::RopeScalingMode::off) {
+        std::cerr << ", rope_scaling="
+                  << omlx::m5::rope_scaling_mode_to_string(
+                         mcfg.rope_scaling_mode);
+      }
       std::cerr << ")...\n";
       auto inst = host->load_model(mcfg, registry);
       std::cerr << "[ninfer-metal-serve] Ready: '" << inst->id
@@ -136,6 +163,12 @@ int main(int argc, char **argv) {
                 << ", eos_ids="
                 << inst->chat_template->metadata().eos_token_ids.size()
                 << ")\n";
+    }
+
+    if (config.idle_timeout_seconds > 0) {
+      host->start_idle_reaper(config.idle_timeout_seconds);
+      std::cerr << "[ninfer-metal-serve] Idle model unload enabled: "
+                << config.idle_timeout_seconds << "s\n";
     }
 
     omlx::m5::serve::ServeHttpServer http_server(config, host);

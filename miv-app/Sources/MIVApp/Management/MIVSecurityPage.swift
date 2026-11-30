@@ -3,90 +3,343 @@ import SwiftUI
 
 struct MIVSecurityPage: View {
     @ObservedObject var service: CoreService
+    @Environment(\.omlxTheme) private var theme
+
     @State private var policy = MIVAccess()
-    @State private var visible = false
-    @State private var adding = false
-    @State private var name = ""
-    @State private var subKey = ""
-    @State private var message = ""
-    @State private var loadFailed = false
-    @State private var confirmMode: String?
+    @State private var draftMaster = ""
+    @State private var showKey = false
+    @State private var copiedMaster = false
+    @State private var savingMaster = false
+
+    @State private var confirmKeylessInference = false
+    @State private var showCreateSubKey = false
+    @State private var newSubName = ""
+    @State private var newSubKey = ""
     @State private var revoking: MIVSubKey?
+    @State private var lastError: String?
+    @State private var loadFailed = false
+
+    private var trimmedDraft: String { draftMaster.trimmingCharacters(in: .whitespaces) }
+    private var isMasterDirty: Bool { !trimmedDraft.isEmpty }
+    private var canSaveMaster: Bool {
+        isMasterDirty && trimmedDraft.count >= 4 && !draftMaster.contains(where: \.isWhitespace) && !savingMaster
+    }
+
+    private var disableAllAuth: Bool { policy.mode == "open" }
+    private var allowKeylessInference: Bool { policy.mode == "inference" }
+
+    private var masterFieldBinding: Binding<String> {
+        Binding(
+            get: { draftMaster.isEmpty && showKey ? policy.master : draftMaster },
+            set: { draftMaster = $0 }
+        )
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if service.settings.mode == .external {
-                SectionHeader("连接认证", subtitle: "外部服务的主密钥和子密钥由服务所在机器管理。可在「服务器」更换本次连接凭证。")
+                SectionHeader(
+                    String(localized: "security.section.api_key", defaultValue: "API Key"),
+                    subtitle: "外部服务的主密钥与子密钥由运行 ninfer-metal-serve 的主机管理。可在「服务器」页面设置本次连接密钥。"
+                )
             } else {
-                SectionHeader("API 密钥", subtitle: "用于本机托管的 /v1 请求。")
+                // MARK: API Key (1:1 oMLX)
+                SectionHeader(
+                    String(localized: "security.section.api_key", defaultValue: "API Key"),
+                    subtitle: String(localized: "security.section.api_key.sub",
+                                     defaultValue: "Required to authenticate /v1 requests and admin sessions")
+                )
                 ListGroup {
-                    Row(label: "主密钥", sublabel: "留空时继承所选 TOML 中的 server.api_key。") {
-                        Group { if visible { TextField("主密钥", text: $policy.master) }
-                            else { SecureField("主密钥", text: $policy.master) }
-                        }.frame(maxWidth: 190)
-                        Button { visible.toggle() } label: { Image(systemName: visible ? "eye.slash" : "eye") }.help("显示或隐藏密钥")
-                        Button("生成") { policy.master = MIVManagement.generateKey() }
-                        Button("复制") { copy(policy.master) }.disabled(policy.master.isEmpty)
-                    }
-                }
-                SectionHeader("身份验证")
-                ListGroup {
-                    Row(label: "认证方式", sublabel: "推理免密允许生成和模型列表；完整关闭也会开放单模型详情。") {
-                        Picker("认证方式", selection: Binding(get: { policy.mode }, set: { value in
-                            if ["open","inference"].contains(value) { confirmMode = value }
-                            else { policy.mode = value }
-                        })) {
-                            Text("继承配置").tag("inherit"); Text("要求密钥").tag("required")
-                            Text("允许免密推理").tag("inference"); Text("关闭所有认证").tag("open")
-                        }.labelsHidden().frame(width: 150)
-                    }
-                }
-                SectionHeader("子密钥", subtitle: "为应用或用户分别发放，可单独撤销。保存后对下一次请求生效。")
-                ListGroup {
-                    ForEach(policy.keys) { item in
-                        Row(label: item.name.isEmpty ? "未命名" : item.name,
-                            sublabel: item.created.formatted(date: .abbreviated, time: .shortened) + " · …" + String(item.key.suffix(4))) {
-                            Button("复制") { copy(item.key) }
-                            Button("撤销") { revoking = item }
+                    Row(
+                        label: String(localized: "security.api_key.row_label", defaultValue: "API Key"),
+                        sublabel: policy.master.isEmpty
+                            ? String(localized: "security.api_key.sublabel.unset",
+                                     defaultValue: "Set one before exposing the server. ≥ 4 printable chars, no whitespace.")
+                            : String(localized: "security.api_key.sublabel.set",
+                                     defaultValue: "Used to authenticate /v1 and admin requests. ≥ 4 printable chars, no whitespace."),
+                        isLast: true
+                    ) {
+                        HStack(spacing: 6) {
+                            TextInput(
+                                text: masterFieldBinding,
+                                placeholder: policy.master.isEmpty ? "sk-miv-…" : "••••••••••••",
+                                isSecure: !showKey,
+                                mono: true,
+                                width: .controlMedium
+                            )
+                            .onSubmit { saveMaster() }
+
+                            iconButton(
+                                systemName: showKey ? "eye.slash" : "eye",
+                                help: showKey
+                                    ? String(localized: "security.api_key.hide", defaultValue: "Hide key")
+                                    : String(localized: "security.api_key.show", defaultValue: "Show key")
+                            ) {
+                                showKey.toggle()
+                            }
+
+                            iconButton(
+                                systemName: "arrow.triangle.2.circlepath",
+                                help: String(localized: "security.api_key.generate", defaultValue: "Generate a random key")
+                            ) {
+                                draftMaster = MIVManagement.generateKey()
+                                showKey = true
+                            }
+
+                            iconButton(
+                                systemName: copiedMaster ? "checkmark" : "document.on.document",
+                                help: String(localized: "security.api_key.copy", defaultValue: "Copy to clipboard"),
+                                tint: copiedMaster ? theme.successText : theme.textSecondary,
+                                disabled: draftMaster.isEmpty && policy.master.isEmpty
+                            ) {
+                                copyText(draftMaster.isEmpty ? policy.master : draftMaster)
+                                copiedMaster = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copiedMaster = false }
+                            }
+
+                            if isMasterDirty {
+                                Button(savingMaster
+                                       ? String(localized: "security.api_key.saving", defaultValue: "Saving…")
+                                       : String(localized: "security.api_key.save", defaultValue: "Save")) {
+                                    saveMaster()
+                                }
+                                .buttonStyle(.omlx(.primary, size: .small))
+                                .disabled(!canSaveMaster || loadFailed)
+                            }
                         }
                     }
-                    Row(label: policy.keys.isEmpty ? "尚无子密钥" : nil, isLast: true) {
-                        Button("新建…") { name = ""; subKey = MIVManagement.generateKey(); adding = true }
+                }
+
+                // MARK: Authentication (1:1 oMLX — two red toggles)
+                SectionHeader(String(localized: "security.section.authentication", defaultValue: "Authentication"))
+                ListGroup {
+                    Row(
+                        label: String(localized: "security.auth.disable_verify", defaultValue: "Disable All Authentication"),
+                        sublabel: String(localized: "security.auth.disable_verify.sub",
+                                         defaultValue: "Allow unauthenticated /v1 and admin requests. Use for development only.")
+                    ) {
+                        RowSwitch(isOn: Binding(
+                            get: { disableAllAuth },
+                            set: { enabled in
+                                policy.mode = enabled ? "open" : (policy.master.isEmpty && policy.keys.isEmpty ? "inherit" : "required")
+                                persist()
+                            }
+                        ))
+                        .tint(theme.redDot)
+                    }
+                    Row(
+                        label: String(localized: "security.auth.keyless_inference", defaultValue: "Allow Inference Without API Key"),
+                        sublabel: String(localized: "security.auth.keyless_inference.sub",
+                                         defaultValue: "Keyless access to inference, MCP tools, and web search. Admin still requires authentication."),
+                        isLast: true
+                    ) {
+                        RowSwitch(isOn: Binding(
+                            get: { allowKeylessInference },
+                            set: { enabled in
+                                if enabled {
+                                    confirmKeylessInference = true
+                                } else {
+                                    policy.mode = (policy.master.isEmpty && policy.keys.isEmpty) ? "inherit" : "required"
+                                    persist()
+                                }
+                            }
+                        ))
+                        .tint(theme.redDot)
                     }
                 }
-                HStack { Text(message).font(.caption); Spacer(); Button("保存") { save() }.buttonStyle(.omlx(.primary)).disabled(loadFailed) }.padding(14)
+
+                // MARK: Sub Keys (1:1 oMLX — inline expandable create form + CodeChip)
+                SectionHeader(
+                    String(localized: "security.section.sub_keys", defaultValue: "Sub Keys"),
+                    subtitle: String(localized: "security.section.sub_keys.sub",
+                                     defaultValue: "Issue scoped keys for individual apps or users. Sub keys cannot grant admin access.")
+                ) {
+                    Button {
+                        newSubName = ""
+                        newSubKey = MIVManagement.generateKey()
+                        showCreateSubKey = true
+                    } label: {
+                        Label(String(localized: "security.sub_keys.new", defaultValue: "New"), systemImage: "plus")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .buttonStyle(.omlx(.normal, size: .small))
+                }
+
+                ListGroup {
+                    if showCreateSubKey {
+                        Row(
+                            label: String(localized: "security.sub_keys.name_label", defaultValue: "Name"),
+                            sublabel: String(localized: "security.sub_keys.name_sub", defaultValue: "Optional human-readable label")
+                        ) {
+                            TextInput(text: $newSubName,
+                                      placeholder: String(localized: "security.sub_keys.name_placeholder", defaultValue: "Claude Code on laptop"),
+                                      width: .controlMedium)
+                        }
+                        Row(label: String(localized: "security.sub_keys.key_label", defaultValue: "Key")) {
+                            HStack(spacing: 6) {
+                                TextInput(text: $newSubKey,
+                                          placeholder: String(localized: "security.sub_keys.key_placeholder", defaultValue: "sk-miv-sub-…"),
+                                          mono: true, width: .controlMedium)
+                                Button {
+                                    newSubKey = MIVManagement.generateKey()
+                                } label: {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                        .font(.system(size: 12, weight: .medium))
+                                }
+                                .buttonStyle(.omlx(.plain, size: .small))
+                                .help(String(localized: "security.api_key.generate", defaultValue: "Generate a random key"))
+
+                                CopyIconButton(
+                                    value: newSubKey,
+                                    helpText: String(localized: "security.api_key.copy", defaultValue: "Copy to clipboard")
+                                )
+                                .disabled(newSubKey.isEmpty)
+                            }
+                        }
+                        FreeRow(isLast: policy.keys.isEmpty) {
+                            HStack(spacing: 6) {
+                                Spacer()
+                                Button(String(localized: "common.cancel", defaultValue: "Cancel")) {
+                                    showCreateSubKey = false
+                                    newSubName = ""
+                                    newSubKey = ""
+                                }
+                                .buttonStyle(.omlx(.plain, size: .small))
+
+                                Button(String(localized: "common.create", defaultValue: "Create")) {
+                                    let item = MIVSubKey(name: newSubName.trimmingCharacters(in: .whitespaces),
+                                                         key: newSubKey.trimmingCharacters(in: .whitespaces))
+                                    policy.keys.append(item)
+                                    if persist() {
+                                        showCreateSubKey = false
+                                        newSubName = ""
+                                        newSubKey = ""
+                                    } else {
+                                        policy.keys.removeAll { $0.id == item.id }
+                                    }
+                                }
+                                .buttonStyle(.omlx(.primary, size: .small))
+                                .disabled(newSubKey.trimmingCharacters(in: .whitespaces).count < 4)
+                            }
+                        }
+                    }
+
+                    if policy.keys.isEmpty && !showCreateSubKey {
+                        FreeRow(isLast: true) {
+                            Text(String(localized: "security.sub_keys.empty", defaultValue: "No sub keys yet."))
+                                .font(.omlxText(DesignTokens.FontSize.callout))
+                                .foregroundStyle(theme.textTertiary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 14)
+                        }
+                    } else {
+                        ForEach(Array(policy.keys.enumerated()), id: \.element.id) { idx, sub in
+                            FreeRow(isLast: idx == policy.keys.count - 1) {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(sub.name.isEmpty
+                                             ? String(localized: "security.sub_keys.unnamed", defaultValue: "(unnamed)")
+                                             : sub.name)
+                                            .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                                            .foregroundStyle(theme.text)
+                                        Text(String(localized: "security.sub_keys.created_at",
+                                                    defaultValue: "Created · \(sub.created.formatted(date: .abbreviated, time: .shortened))"))
+                                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                                            .foregroundStyle(theme.textTertiary)
+                                    }
+                                    Spacer(minLength: 8)
+                                    CodeChip(value: sub.key, maxWidth: 220)
+                                    Button {
+                                        revoking = sub
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(theme.redDot)
+                                    }
+                                    .buttonStyle(.omlx(.plain, size: .small))
+                                    .help(String(localized: "security.sub_keys.revoke", defaultValue: "Revoke"))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                FooterBar(error: lastError)
             }
         }
         .onAppear {
-            do { policy = try MIVManagement.access(); loadFailed = false }
-            catch { message = "无法读取密钥文件：" + error.localizedDescription; loadFailed = true }
+            do { policy = try MIVManagement.access(); loadFailed = false; lastError = nil }
+            catch { lastError = "无法读取密钥文件：" + error.localizedDescription; loadFailed = true }
         }
-        .alert("允许免密访问？", isPresented: Binding(get: { confirmMode != nil }, set: { if !$0 { confirmMode = nil } })) {
-            Button("取消", role: .cancel) {}
-            Button("允许") { if let value = confirmMode { policy.mode = value }; confirmMode = nil }
-        } message: { Text("能连接到此服务的客户端将可直接发起推理请求。") }
+        .alert(
+            String(localized: "security.auth.keyless_inference.confirm_title", defaultValue: "Allow inference without an API key?"),
+            isPresented: $confirmKeylessInference
+        ) {
+            Button(String(localized: "common.cancel", defaultValue: "Cancel"), role: .cancel) {}
+            Button(String(localized: "security.auth.keyless_inference.confirm_button", defaultValue: "I Understand"), role: .destructive) {
+                policy.mode = "inference"
+                persist()
+            }
+        } message: {
+            Text(String(localized: "security.auth.keyless_inference.confirm_message",
+                        defaultValue: "Anyone who can reach this server will be able to use inference APIs without an API key."))
+        }
         .alert("撤销这枚子密钥？", isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } })) {
-            Button("取消", role: .cancel) {}
-            Button("撤销", role: .destructive) { if let item = revoking { policy.keys.removeAll { $0.id == item.id }; save() } }
-        }
-        .sheet(isPresented: $adding) {
-            VStack(alignment: .leading, spacing: 15) {
-                Text("新建子密钥").font(.title2)
-                TextField("名称", text: $name)
-                HStack { SecureField("子密钥", text: $subKey); Button("复制") { copy(subKey) } }
-                HStack { Spacer(); Button("取消") { adding = false }
-                    Button("创建") {
-                        let item = MIVSubKey(name: name, key: subKey)
-                        policy.keys.append(item)
-                        if save() { adding = false } else { policy.keys.removeAll { $0.id == item.id }; adding = false }
-                    }.buttonStyle(.borderedProminent)
+            Button(String(localized: "common.cancel", defaultValue: "Cancel"), role: .cancel) {}
+            Button(String(localized: "security.sub_keys.revoke", defaultValue: "Revoke"), role: .destructive) {
+                if let item = revoking {
+                    policy.keys.removeAll { $0.id == item.id }
+                    persist()
                 }
-            }.padding(22).frame(width: 390)
+                revoking = nil
+            }
         }
     }
-    @discardableResult private func save() -> Bool {
-        do { try MIVManagement.write(policy); message = "安全设置已生效。"; Task { await service.refresh() }; return true }
-        catch { message = error.localizedDescription; return false }
+
+    @ViewBuilder
+    private func iconButton(systemName: String, help: String, tint: Color? = nil, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(tint ?? theme.textSecondary)
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(help)
     }
-    private func copy(_ value: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(value, forType: .string) }
+
+    private func saveMaster() {
+        guard canSaveMaster else { return }
+        savingMaster = true
+        defer { savingMaster = false }
+        let prev = policy.master
+        policy.master = trimmedDraft
+        if policy.mode == "inherit" { policy.mode = "required" }
+        if persist() {
+            draftMaster = ""
+            showKey = false
+        } else {
+            policy.master = prev
+        }
+    }
+
+    @discardableResult
+    private func persist() -> Bool {
+        do {
+            try MIVManagement.write(policy)
+            lastError = nil
+            Task { await service.refresh() }
+            return true
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    private func copyText(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
 }

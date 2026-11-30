@@ -406,10 +406,37 @@ void test_toml_and_cli_config() {
 }
 
 void test_shared_provider_contract() {
-  const std::string path =
-      (std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
-       "omlx" / "tests" / "fixtures" / "ninfer_shared_serve_contract.toml").string();
-  std::vector<std::string> args = {"ninfer-metal-serve", "--config", path};
+  const auto tmp_path = std::filesystem::temp_directory_path() /
+                        ("ninfer_shared_serve_contract_" +
+                         std::to_string(static_cast<std::uint64_t>(::getpid())) +
+                         ".toml");
+  {
+    std::ofstream out(tmp_path);
+    out << "[engine]\n"
+        << "max_context = 65536\n"
+        << "max_concurrency = 4\n"
+        << "kv_dtype = \"affine4_g128\"\n"
+        << "batch_mode = false\n"
+        << "prefix_cache_gb = 0.0\n"
+        << "spec_search = \"on\"\n\n"
+        << "[speculative]\n"
+        << "backend = \"none\"\n\n"
+        << "[[models]]\n"
+        << "id = \"shared-fixture\"\n"
+        << "model_dir = \"/tmp/omlx-contract-fixture\"\n"
+        << "spec_backend = \"dflash2\"\n"
+        << "draft_tokens = 0\n";
+  }
+  struct FileCleanup {
+    std::filesystem::path p;
+    ~FileCleanup() {
+      std::error_code ec;
+      std::filesystem::remove(p, ec);
+    }
+  } cleanup{tmp_path};
+
+  std::vector<std::string> args = {"ninfer-metal-serve", "--config",
+                                   tmp_path.string()};
   std::vector<char *> argv;
   for (auto &arg : args) argv.push_back(arg.data());
   const auto cfg = parse_serve_config(static_cast<int>(argv.size()), argv.data());
@@ -1056,6 +1083,7 @@ void test_real_local_qwen_models(const std::filesystem::path &models_root) {
 
 void test_multi_model_config_and_aliases(
     const std::filesystem::path &models_root) {
+  (void)models_root;
   const auto tmp_dir = std::filesystem::temp_directory_path() /
                        ("ninfer_serve_cfg_test_" +
                         std::to_string(static_cast<std::uint64_t>(::getpid())));
@@ -1229,16 +1257,33 @@ void test_multi_model_config_and_aliases(
         "--help text missing required multi-microkernel flags");
 
   const auto example_toml =
-      std::filesystem::path(models_root).parent_path() / "omlx-extend" /
-      "config" / "ninfer-metal.toml.example";
-  if (std::filesystem::is_regular_file(example_toml)) {
+      std::filesystem::path(__FILE__).parent_path().parent_path() / "config" /
+      "ninfer-metal.toml.example";
+  check(std::filesystem::is_regular_file(example_toml),
+        "serve/config/ninfer-metal.toml.example missing");
+  {
     ServeConfig example_cfg;
     load_serve_toml_file(example_toml.string(), example_cfg);
     check(example_cfg.host == "127.0.0.1" && example_cfg.port == 8080 &&
               example_cfg.max_concurrency == 4 &&
               example_cfg.kv_dtype == "affine4_g128" &&
-              example_cfg.spec_backend_auto && example_cfg.draft_tokens == 0,
-          "ninfer-metal.toml.example failed validation");
+              example_cfg.spec_backend_auto && example_cfg.draft_tokens == 0 &&
+              example_cfg.kv_accel_mode == KvAccelMode::off &&
+              example_cfg.actkv_budget_tokens == 0U &&
+              example_cfg.actkv_reserve_tokens == 2048U &&
+              example_cfg.actkv_sink_pages == 2U &&
+              example_cfg.actkv_adaptive_budget &&
+              std::fabs(example_cfg.actkv_lrfu_decay - 0.95) < 1e-9 &&
+              example_cfg.kvmem_disk_path.empty() &&
+              std::fabs(example_cfg.kvmem_disk_gb - 32.0) < 1e-9 &&
+              example_cfg.kvmem_recall_top_pages == 16U &&
+              example_cfg.rope_scaling_mode == RopeScalingMode::off &&
+              std::fabs(example_cfg.rope_yarn_factor) < 1e-9 &&
+              example_cfg.rope_yarn_original_max_position_embeddings == 0U &&
+              std::fabs(example_cfg.rope_yarn_beta_fast - 32.0) < 1e-9 &&
+              std::fabs(example_cfg.rope_yarn_beta_slow - 1.0) < 1e-9 &&
+              std::fabs(example_cfg.rope_yarn_mscale) < 1e-9,
+          "serve/config/ninfer-metal.toml.example failed validation");
   }
 
   std::error_code ec;
@@ -4854,6 +4899,1074 @@ void test_lora_cli_toml_precedence_and_observability(
   }
 }
 
+void test_kv_accel_config_spi_http_and_metrics(
+    const std::filesystem::path &mock_bin) {
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() /
+      ("ninfer_kv_accel_e2e_" +
+       std::to_string(static_cast<std::uint64_t>(::getpid())));
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+  std::filesystem::create_directories(tmp_root);
+
+  const auto fake_home = tmp_root / "home";
+  std::filesystem::create_directories(fake_home);
+
+  const std::array<const char *, 17> tracked_envs = {
+      "HOME",
+      "NINFER_METAL_CONFIG",
+      "NINFER_KV_ACCEL_MODE",
+      "NINFER_ACTKV_BUDGET_TOKENS",
+      "NINFER_ACTKV_RESERVE_TOKENS",
+      "NINFER_ACTKV_SINK_PAGES",
+      "NINFER_ACTKV_ADAPTIVE_BUDGET",
+      "NINFER_ACTKV_LRFU_DECAY",
+      "NINFER_KVMEM_DISK_PATH",
+      "NINFER_KVMEM_DISK_GB",
+      "NINFER_KVMEM_RECALL_TOP_PAGES",
+      "NINFER_ROPE_SCALING_MODE",
+      "NINFER_ROPE_YARN_FACTOR",
+      "NINFER_ROPE_YARN_ORIGINAL_MAX_POSITION_EMBEDDINGS",
+      "NINFER_ROPE_YARN_BETA_FAST",
+      "NINFER_ROPE_YARN_BETA_SLOW",
+      "NINFER_ROPE_YARN_MSCALE",
+  };
+  std::unordered_map<std::string, std::optional<std::string>> orig_env;
+  for (const char *name : tracked_envs) {
+    if (const char *val = std::getenv(name)) {
+      orig_env[name] = std::string(val);
+    } else {
+      orig_env[name] = std::nullopt;
+    }
+    ::unsetenv(name);
+  }
+  ::setenv("HOME", fake_home.c_str(), 1);
+
+  struct Cleanup {
+    std::filesystem::path dir;
+    std::unordered_map<std::string, std::optional<std::string>> env;
+    ~Cleanup() {
+      for (const auto &[k, v] : env) {
+        if (v.has_value()) {
+          ::setenv(k.c_str(), v->c_str(), 1);
+        } else {
+          ::unsetenv(k.c_str());
+        }
+      }
+      std::error_code rm_ec;
+      std::filesystem::remove_all(dir, rm_ec);
+    }
+  } cleanup{tmp_root, std::move(orig_env)};
+
+  auto parse_cli = [](std::vector<std::string> args) {
+    std::vector<char *> argv;
+    argv.reserve(args.size());
+    for (auto &a : args) {
+      argv.push_back(a.data());
+    }
+    return parse_serve_config(static_cast<int>(argv.size()), argv.data());
+  };
+
+  // 1) Bare compiled defaults + --help coverage
+  {
+    const auto bare = parse_cli({"ninfer-metal-serve", "--no-default-config"});
+    check(bare.kv_accel_mode == KvAccelMode::off &&
+              bare.actkv_budget_tokens == 0U &&
+              bare.actkv_reserve_tokens == 2048U &&
+              bare.actkv_sink_pages == 2U && bare.actkv_adaptive_budget &&
+              std::fabs(bare.actkv_lrfu_decay - 0.95) < 1e-9 &&
+              bare.kvmem_disk_path.empty() &&
+              std::fabs(bare.kvmem_disk_gb - 32.0) < 1e-9 &&
+              bare.kvmem_recall_top_pages == 16U &&
+              bare.rope_scaling_mode == RopeScalingMode::off &&
+              std::fabs(bare.rope_yarn_factor) < 1e-9 &&
+              bare.rope_yarn_original_max_position_embeddings == 0U &&
+              std::fabs(bare.rope_yarn_beta_fast - 32.0) < 1e-9 &&
+              std::fabs(bare.rope_yarn_beta_slow - 1.0) < 1e-9 &&
+              std::fabs(bare.rope_yarn_mscale) < 1e-9,
+          "bare KV accel / RoPE scaling defaults mismatch");
+    const std::string help = format_help_string();
+    for (const char *needle :
+         {"--kv-accel-mode", "--actkv-budget-tokens", "--actkv-reserve-tokens",
+          "--actkv-sink-pages", "--[no-]actkv-adaptive-budget",
+          "--actkv-lrfu-decay", "--kvmem-disk-path", "--kvmem-disk-gb",
+          "--kvmem-recall-top-pages", "--rope-scaling-mode",
+          "--rope-yarn-factor", "--rope-yarn-original-max-position-embeddings",
+          "--rope-yarn-beta-fast", "--rope-yarn-beta-slow",
+          "--rope-yarn-mscale"}) {
+      check(help.find(needle) != std::string::npos,
+            std::string("--help missing flag ") + needle);
+    }
+  }
+
+  // 2) Input validation (invalid mode, decay, disk_gb, reserve >= budget, negatives)
+  {
+    auto expect_invalid_cli = [&](std::vector<std::string> args,
+                                  std::string_view label) {
+      bool threw = false;
+      try {
+        (void)parse_cli(std::move(args));
+      } catch (const std::invalid_argument &) {
+        threw = true;
+      }
+      check(threw, std::string("expected invalid_argument for ") +
+                       std::string(label));
+    };
+
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--kv-accel-mode", "bogus"},
+                       "invalid --kv-accel-mode");
+    expect_invalid_cli(
+        {"ninfer-metal-serve", "--no-default-config", "--kv-accel-mode", ""},
+        "empty --kv-accel-mode");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--actkv-lrfu-decay", "0.0"},
+                       "zero decay");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--actkv-lrfu-decay", "1.01"},
+                       "decay > 1");
+    expect_invalid_cli(
+        {"ninfer-metal-serve", "--no-default-config", "--kvmem-disk-gb", "-1"},
+        "negative kvmem-disk-gb");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--kv-accel-mode", "actkv_lite",
+                        "--actkv-budget-tokens", "2048",
+                        "--actkv-reserve-tokens", "2048"},
+                       "reserve == budget when actkv_lite");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--kv-accel-mode", "kvmem_actkv",
+                        "--actkv-budget-tokens", "1024"},
+                       "default reserve 2048 >= budget 1024");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--rope-scaling-mode", "linear"},
+                       "invalid --rope-scaling-mode");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--rope-scaling-mode", ""},
+                       "empty --rope-scaling-mode");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--rope-yarn-factor", "-0.5"},
+                       "negative --rope-yarn-factor");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--rope-scaling-mode", "static_yarn",
+                        "--rope-yarn-factor", "1.0"},
+                       "static_yarn explicit factor == 1.0");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--rope-scaling-mode", "static_yarn",
+                        "--rope-yarn-factor", "0.5"},
+                       "static_yarn explicit factor < 1.0");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--rope-yarn-beta-fast", "0.0"},
+                       "zero --rope-yarn-beta-fast");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--rope-yarn-beta-slow", "0.0"},
+                       "zero --rope-yarn-beta-slow");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--rope-yarn-beta-fast", "4.0",
+                        "--rope-yarn-beta-slow", "4.0"},
+                       "beta_fast <= beta_slow");
+    expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
+                        "--rope-yarn-mscale", "-0.1"},
+                       "negative --rope-yarn-mscale");
+
+    // Auto budget (0), static_yarn auto (0) & explicit > 1.0, dynamic_yarn remain valid
+    const auto ok_auto = parse_cli({"ninfer-metal-serve", "--no-default-config",
+                                    "--kv-accel-mode", "actkv_lite",
+                                    "--actkv-budget-tokens", "0",
+                                    "--rope-scaling-mode", "static_yarn",
+                                    "--rope-yarn-factor", "0"});
+    check(ok_auto.kv_accel_mode == KvAccelMode::actkv_lite &&
+              ok_auto.actkv_budget_tokens == 0U &&
+              ok_auto.rope_scaling_mode == RopeScalingMode::static_yarn &&
+              std::fabs(ok_auto.rope_yarn_factor) < 1e-9,
+          "budget=0 / static_yarn factor=0 auto should be accepted");
+
+    const std::array<std::string, 9> bad_tomls = {
+        "[engine]\nkv_accel_mode = \"invalid\"\n",
+        "[models.\"m1\"]\nkv_accel_mode = \"bad\"\n",
+        "[models.\"m1\"]\nmodel_dir = \"/tmp/m1\"\nactkv_budget_tokens = -5\n",
+        "[models.\"m1\"]\nmodel_dir = \"/tmp/m1\"\nkv_accel_mode = "
+        "\"actkv_lite\"\nactkv_budget_tokens = 1024\n",
+        "[engine]\nactkv_lrfu_decay = 0.0\n",
+        "[engine]\nrope_scaling_mode = \"bogus\"\n",
+        "[models.\"m1\"]\nmodel_dir = \"/tmp/m1\"\nrope_scaling_mode = "
+        "\"static_yarn\"\nrope_yarn_factor = 1.0\n",
+        "[models.\"m1\"]\nmodel_dir = \"/tmp/m1\"\n"
+        "rope_yarn_original_max_position_embeddings = -1\n",
+        "[engine]\nrope_yarn_beta_fast = 1.0\nrope_yarn_beta_slow = 2.0\n",
+    };
+    for (std::size_t idx = 0; idx < bad_tomls.size(); ++idx) {
+      const auto p = tmp_root / ("bad_kv_" + std::to_string(idx) + ".toml");
+      {
+        std::ofstream out(p);
+        out << bad_tomls[idx];
+      }
+      bool threw = false;
+      try {
+        (void)parse_cli({"ninfer-metal-serve", "--config", p.string()});
+      } catch (const std::invalid_argument &) {
+        threw = true;
+      }
+      check(threw, "bad KV accel TOML index " + std::to_string(idx) +
+                       " was not rejected");
+    }
+  }
+
+  // 3) Precedence: TOML [models."<id>"] (full & override-only), [engine]
+  //    global defaults, NINFER_* env, CLI overrides, and App --model-overrides
+  {
+    const auto table_toml = tmp_root / "kv_table_models.toml";
+    {
+      std::ofstream out(table_toml);
+      out << "[engine]\n"
+          << "kv_accel_mode = \"off\"\n"
+          << "actkv_budget_tokens = 0\n"
+          << "actkv_reserve_tokens = 2048\n"
+          << "actkv_sink_pages = 2\n"
+          << "actkv_adaptive_budget = true\n"
+          << "actkv_lrfu_decay = 0.95\n"
+          << "kvmem_disk_path = \"~/kvmem-global\"\n"
+          << "kvmem_disk_gb = 32.0\n"
+          << "kvmem_recall_top_pages = 16\n"
+          << "rope_scaling_mode = \"off\"\n"
+          << "rope_yarn_factor = 0.0\n"
+          << "rope_yarn_original_max_position_embeddings = 0\n"
+          << "rope_yarn_beta_fast = 32.0\n"
+          << "rope_yarn_beta_slow = 1.0\n"
+          << "rope_yarn_mscale = 0.0\n\n"
+          << "[models.\"m-inherit\"]\n"
+          << "model_dir = \"/tmp/m-inherit\"\n\n"
+          << "[models.\"m-custom\"]\n"
+          << "model_dir = \"/tmp/m-custom\"\n"
+          << "max_context = 1048576\n"
+          << "kv_accel_mode = \"kvmem_actkv\"\n"
+          << "actkv_budget_tokens = 16384\n"
+          << "actkv_reserve_tokens = 1024\n"
+          << "actkv_sink_pages = 4\n"
+          << "actkv_adaptive_budget = false\n"
+          << "actkv_lrfu_decay = 0.85\n"
+          << "kvmem_disk_path = \"~/kvmem-custom\"\n"
+          << "kvmem_disk_gb = 12.5\n"
+          << "kvmem_recall_top_pages = 24\n"
+          << "rope_scaling_mode = \"dynamic_yarn\"\n"
+          << "rope_yarn_factor = 4.0\n"
+          << "rope_yarn_original_max_position_embeddings = 262144\n"
+          << "rope_yarn_beta_fast = 40.0\n"
+          << "rope_yarn_beta_slow = 2.0\n"
+          << "rope_yarn_mscale = 1.15\n";
+    }
+
+    // 3a) TOML only: per-model [models."m-custom"] overrides [engine] global
+    {
+      const auto cfg =
+          parse_cli({"ninfer-metal-serve", "--config", table_toml.string()});
+      const auto models = resolve_model_configs(cfg);
+      check(models.size() == 2, "expected 2 models from [models.<id>] table");
+      const auto find_m = [&](std::string_view id) -> const ModelServeConfig & {
+        for (const auto &m : models) {
+          if (m.id == id) return m;
+        }
+        throw std::runtime_error("missing model " + std::string(id));
+      };
+      const auto &m_inh = find_m("m-inherit");
+      const auto &m_cus = find_m("m-custom");
+      check(m_inh.kv_accel_mode == KvAccelMode::off &&
+                m_inh.kvmem_disk_path == (fake_home / "kvmem-global").string() &&
+                m_inh.rope_scaling_mode == RopeScalingMode::off &&
+                std::fabs(m_inh.rope_yarn_factor) < 1e-9,
+            "m-inherit failed to inherit [engine] KV accel / RoPE defaults");
+      check(m_cus.max_context == 1048576 &&
+                m_cus.kv_accel_mode == KvAccelMode::kvmem_actkv &&
+                m_cus.actkv_budget_tokens == 16384U &&
+                m_cus.actkv_reserve_tokens == 1024U &&
+                m_cus.actkv_sink_pages == 4U && !m_cus.actkv_adaptive_budget &&
+                std::fabs(m_cus.actkv_lrfu_decay - 0.85) < 1e-9 &&
+                m_cus.kvmem_disk_path ==
+                    (fake_home / "kvmem-custom").string() &&
+                std::fabs(m_cus.kvmem_disk_gb - 12.5) < 1e-9 &&
+                m_cus.kvmem_recall_top_pages == 24U &&
+                m_cus.rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
+                std::fabs(m_cus.rope_yarn_factor - 4.0) < 1e-9 &&
+                m_cus.rope_yarn_original_max_position_embeddings == 262144U &&
+                std::fabs(m_cus.rope_yarn_beta_fast - 40.0) < 1e-9 &&
+                std::fabs(m_cus.rope_yarn_beta_slow - 2.0) < 1e-9 &&
+                std::fabs(m_cus.rope_yarn_mscale - 1.15) < 1e-9,
+            "[models.\"m-custom\"] failed to override [engine]");
+
+      const auto lo = to_load_options(m_cus);
+      check(lo.kv_accel_mode == KvAccelMode::kvmem_actkv &&
+                lo.actkv_budget_tokens == 16384U &&
+                lo.actkv_reserve_tokens == 1024U &&
+                lo.actkv_sink_pages == 4U && !lo.actkv_adaptive_budget &&
+                std::fabs(lo.actkv_lrfu_decay - 0.85F) < 1e-6F &&
+                lo.kvmem_disk_path == (fake_home / "kvmem-custom").string() &&
+                std::fabs(lo.kvmem_disk_gb - 12.5) < 1e-9 &&
+                lo.kvmem_recall_top_pages == 24U &&
+                lo.rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
+                std::fabs(lo.rope_yarn_factor - 4.0) < 1e-9 &&
+                lo.rope_yarn_original_max_position_embeddings == 262144U &&
+                std::fabs(lo.rope_yarn_beta_fast - 40.0) < 1e-9 &&
+                std::fabs(lo.rope_yarn_beta_slow - 2.0) < 1e-9 &&
+                std::fabs(lo.rope_yarn_mscale - 1.15) < 1e-9,
+            "to_load_options dropped KV accel / RoPE YaRN fields");
+    }
+
+    // 3b) Global NINFER_* env overrides [engine], but per-model [models.<id>]
+    //     still takes precedence over global env!
+    ::setenv("NINFER_KV_ACCEL_MODE", "actkv_lite", 1);
+    ::setenv("NINFER_ACTKV_BUDGET_TOKENS", "8192", 1);
+    ::setenv("NINFER_KVMEM_DISK_GB", "64.0", 1);
+    ::setenv("NINFER_ROPE_SCALING_MODE", "static_yarn", 1);
+    ::setenv("NINFER_ROPE_YARN_FACTOR", "2.0", 1);
+    ::setenv("NINFER_ROPE_YARN_ORIGINAL_MAX_POSITION_EMBEDDINGS", "131072", 1);
+    ::setenv("NINFER_ROPE_YARN_BETA_FAST", "28.0", 1);
+    ::setenv("NINFER_ROPE_YARN_BETA_SLOW", "1.5", 1);
+    ::setenv("NINFER_ROPE_YARN_MSCALE", "1.08", 1);
+    {
+      const auto cfg =
+          parse_cli({"ninfer-metal-serve", "--config", table_toml.string()});
+      const auto models = resolve_model_configs(cfg);
+      for (const auto &m : models) {
+        if (m.id == "m-inherit") {
+          check(m.kv_accel_mode == KvAccelMode::actkv_lite &&
+                    m.actkv_budget_tokens == 8192U &&
+                    std::fabs(m.kvmem_disk_gb - 64.0) < 1e-9 &&
+                    m.rope_scaling_mode == RopeScalingMode::static_yarn &&
+                    std::fabs(m.rope_yarn_factor - 2.0) < 1e-9 &&
+                    m.rope_yarn_original_max_position_embeddings == 131072U &&
+                    std::fabs(m.rope_yarn_beta_fast - 28.0) < 1e-9 &&
+                    std::fabs(m.rope_yarn_beta_slow - 1.5) < 1e-9 &&
+                    std::fabs(m.rope_yarn_mscale - 1.08) < 1e-9,
+                "NINFER_* env failed to override [engine] for m-inherit");
+        } else if (m.id == "m-custom") {
+          check(m.kv_accel_mode == KvAccelMode::kvmem_actkv &&
+                    m.actkv_budget_tokens == 16384U &&
+                    std::fabs(m.kvmem_disk_gb - 12.5) < 1e-9 &&
+                    m.rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
+                    std::fabs(m.rope_yarn_factor - 4.0) < 1e-9 &&
+                    m.rope_yarn_original_max_position_embeddings == 262144U &&
+                    std::fabs(m.rope_yarn_beta_fast - 40.0) < 1e-9 &&
+                    std::fabs(m.rope_yarn_beta_slow - 2.0) < 1e-9 &&
+                    std::fabs(m.rope_yarn_mscale - 1.15) < 1e-9,
+                "global NINFER_* env clobbered explicit per-model [models.\"m-custom\"]");
+        }
+      }
+    }
+
+    // 3c) Explicit CLI flags override env & TOML, while App --model-overrides
+    //     still takes per-model precedence over CLI!
+    const auto overlay_json = tmp_root / "kv_app_overrides.json";
+    {
+      std::ofstream out(overlay_json);
+      out << R"({
+        "defaults": {},
+        "models": [{
+          "directory": "/tmp/m-custom",
+          "source_id": "m-custom",
+          "engine": {
+            "max_context": 524288,
+            "kv_accel_mode": "kvmem",
+            "actkv_budget_tokens": 32768,
+            "actkv_reserve_tokens": 4096,
+            "actkv_sink_pages": 3,
+            "actkv_adaptive_budget": true,
+            "actkv_lrfu_decay": 0.9,
+            "kvmem_disk_path": "~/kvmem-app",
+            "kvmem_disk_gb": 48,
+            "kvmem_recall_top_pages": 20,
+            "rope_scaling_mode": "dynamic_yarn",
+            "rope_yarn_factor": 0,
+            "rope_yarn_original_max_position_embeddings": 262144,
+            "rope_yarn_beta_fast": 36.0,
+            "rope_yarn_beta_slow": 1.25,
+            "rope_yarn_mscale": 1.05
+          }
+        }]
+      })";
+    }
+    {
+      const auto cfg = parse_cli({
+          "ninfer-metal-serve",
+          "--config",
+          table_toml.string(),
+          "--kv-accel-mode",
+          "actkv_lite",
+          "--actkv-budget-tokens",
+          "12288",
+          "--actkv-reserve-tokens",
+          "1024",
+          "--actkv-sink-pages",
+          "5",
+          "--no-actkv-adaptive-budget",
+          "--actkv-lrfu-decay",
+          "0.8",
+          "--kvmem-disk-path",
+          "~/kvmem-cli",
+          "--kvmem-disk-gb",
+          "20.0",
+          "--kvmem-recall-top-pages",
+          "10",
+          "--rope-scaling-mode",
+          "static_yarn",
+          "--rope-yarn-factor",
+          "3.0",
+          "--rope-yarn-original-max-position-embeddings",
+          "65536",
+          "--rope-yarn-beta-fast",
+          "24.0",
+          "--rope-yarn-beta-slow",
+          "0.5",
+          "--rope-yarn-mscale",
+          "1.2",
+          "--model-overrides",
+          overlay_json.string(),
+      });
+      const auto models = resolve_model_configs(cfg);
+      for (const auto &m : models) {
+        if (m.id == "m-inherit") {
+          check(m.kv_accel_mode == KvAccelMode::actkv_lite &&
+                    m.actkv_budget_tokens == 12288U &&
+                    m.actkv_reserve_tokens == 1024U &&
+                    m.actkv_sink_pages == 5U && !m.actkv_adaptive_budget &&
+                    std::fabs(m.actkv_lrfu_decay - 0.8) < 1e-9 &&
+                    m.kvmem_disk_path == (fake_home / "kvmem-cli").string() &&
+                    std::fabs(m.kvmem_disk_gb - 20.0) < 1e-9 &&
+                    m.kvmem_recall_top_pages == 10U &&
+                    m.rope_scaling_mode == RopeScalingMode::static_yarn &&
+                    std::fabs(m.rope_yarn_factor - 3.0) < 1e-9 &&
+                    m.rope_yarn_original_max_position_embeddings == 65536U &&
+                    std::fabs(m.rope_yarn_beta_fast - 24.0) < 1e-9 &&
+                    std::fabs(m.rope_yarn_beta_slow - 0.5) < 1e-9 &&
+                    std::fabs(m.rope_yarn_mscale - 1.2) < 1e-9,
+                "CLI flags failed to apply to m-inherit");
+        } else if (m.id == "m-custom") {
+          check(m.max_context == 524288 &&
+                    m.kv_accel_mode == KvAccelMode::kvmem &&
+                    m.actkv_budget_tokens == 32768U &&
+                    m.actkv_reserve_tokens == 4096U &&
+                    m.actkv_sink_pages == 3U && m.actkv_adaptive_budget &&
+                    std::fabs(m.actkv_lrfu_decay - 0.9) < 1e-9 &&
+                    m.kvmem_disk_path == (fake_home / "kvmem-app").string() &&
+                    std::fabs(m.kvmem_disk_gb - 48.0) < 1e-9 &&
+                    m.kvmem_recall_top_pages == 20U &&
+                    m.rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
+                    std::fabs(m.rope_yarn_factor) < 1e-9 &&
+                    m.rope_yarn_original_max_position_embeddings == 262144U &&
+                    std::fabs(m.rope_yarn_beta_fast - 36.0) < 1e-9 &&
+                    std::fabs(m.rope_yarn_beta_slow - 1.25) < 1e-9 &&
+                    std::fabs(m.rope_yarn_mscale - 1.05) < 1e-9,
+                "App --model-overrides failed to take per-model precedence");
+        }
+      }
+    }
+
+    // 3d) Override-only [models."<id>"] paired with [model].model_dir
+    const auto ov_only_toml = tmp_root / "kv_override_only.toml";
+    {
+      std::ofstream out(ov_only_toml);
+      out << "[model]\n"
+          << "model_dir = \"/tmp/single-m\"\n\n"
+          << "[engine]\n"
+          << "kv_accel_mode = \"off\"\n"
+          << "rope_scaling_mode = \"off\"\n\n"
+          << "[models.\"single-m\"]\n"
+          << "kv_accel_mode = \"kvmem_actkv\"\n"
+          << "actkv_budget_tokens = 24576\n"
+          << "rope_scaling_mode = \"dynamic_yarn\"\n";
+    }
+    {
+      const auto cfg =
+          parse_cli({"ninfer-metal-serve", "--config", ov_only_toml.string()});
+      const auto models = resolve_model_configs(cfg);
+      check(models.size() == 1 &&
+                models[0].kv_accel_mode == KvAccelMode::kvmem_actkv &&
+                models[0].actkv_budget_tokens == 24576U &&
+                std::fabs(models[0].kvmem_disk_gb - 64.0) < 1e-9 &&
+                models[0].rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
+                std::fabs(models[0].rope_yarn_factor - 2.0) < 1e-9,
+            "override-only [models.\"single-m\"] failed to beat env while inheriting unset env fields");
+    }
+
+    ::unsetenv("NINFER_KV_ACCEL_MODE");
+    ::unsetenv("NINFER_ACTKV_BUDGET_TOKENS");
+    ::unsetenv("NINFER_KVMEM_DISK_GB");
+    ::unsetenv("NINFER_ROPE_SCALING_MODE");
+    ::unsetenv("NINFER_ROPE_YARN_FACTOR");
+    ::unsetenv("NINFER_ROPE_YARN_ORIGINAL_MAX_POSITION_EMBEDDINGS");
+    ::unsetenv("NINFER_ROPE_YARN_BETA_FAST");
+    ::unsetenv("NINFER_ROPE_YARN_BETA_SLOW");
+    ::unsetenv("NINFER_ROPE_YARN_MSCALE");
+
+    // 3e) --describe-models JSON output includes all 9 KV accel + 6 RoPE keys if binary exists
+    if (!mock_bin.empty()) {
+      const auto serve_bin = mock_bin.parent_path() / "ninfer-metal-serve";
+      if (::access(serve_bin.c_str(), X_OK) == 0) {
+        const std::string cmd = "\"" + serve_bin.string() + "\" --config \"" +
+                                table_toml.string() + "\" --describe-models";
+        FILE *pipe = ::popen(cmd.c_str(), "r");
+        check(pipe != nullptr, "popen --describe-models failed");
+        std::string output;
+        std::array<char, 512> buf{};
+        while (std::fgets(buf.data(), static_cast<int>(buf.size()), pipe) !=
+               nullptr) {
+          output += buf.data();
+        }
+        const int rc = ::pclose(pipe);
+        check(WIFEXITED(rc) && WEXITSTATUS(rc) == 0,
+              "--describe-models exited non-zero: " + output);
+        const Json described = Json::parse(output);
+        check(described.is_array() && described.size() == 2,
+              "--describe-models array mismatch");
+        bool saw_custom = false;
+        for (const auto &entry : described) {
+          if (entry.at("id") == "m-custom") {
+            saw_custom = true;
+            const auto &eng = entry.at("engine");
+            check(eng.at("kv_accel_mode") == "kvmem_actkv" &&
+                      eng.at("actkv_budget_tokens") == "16384" &&
+                      eng.at("actkv_reserve_tokens") == "1024" &&
+                      eng.at("actkv_sink_pages") == "4" &&
+                      eng.at("actkv_adaptive_budget") == "false" &&
+                      eng.at("kvmem_disk_path") ==
+                          (fake_home / "kvmem-custom").string() &&
+                      eng.at("kvmem_recall_top_pages") == "24" &&
+                      eng.contains("actkv_lrfu_decay") &&
+                      eng.contains("kvmem_disk_gb") &&
+                      eng.at("rope_scaling_mode") == "dynamic_yarn" &&
+                      eng.at("rope_yarn_original_max_position_embeddings") ==
+                          "262144" &&
+                      eng.contains("rope_yarn_factor") &&
+                      eng.contains("rope_yarn_beta_fast") &&
+                      eng.contains("rope_yarn_beta_slow") &&
+                      eng.contains("rope_yarn_mscale"),
+                  "--describe-models missing KV accel / RoPE fields: " +
+                      eng.dump());
+          }
+        }
+        check(saw_custom, "--describe-models missing m-custom entry");
+      }
+    }
+  }
+
+  // 4) Live UDS SPI passthrough + /v1/models, /v1/models/:id, /health, /metrics
+  if (!mock_bin.empty() && std::filesystem::is_regular_file(mock_bin)) {
+    auto assets = build_synthetic_assets();
+    const auto providers_root = tmp_root / "Providers";
+    const auto prov_dir =
+        providers_root / "io.test.mock-kv" / "current";
+    std::filesystem::create_directories(prov_dir / "bin");
+    const auto installed_bin = prov_dir / "bin" / "mock_spi_provider";
+    std::filesystem::copy_file(mock_bin, installed_bin,
+                               std::filesystem::copy_options::overwrite_existing);
+    ::chmod(installed_bin.c_str(), 0755);
+    {
+      std::ofstream out(prov_dir / "provider.json");
+      out << Json({
+                 {"schema", "ninfer-metal-provider-v1"},
+                 {"provider_id", "io.test.mock-kv"},
+                 {"engine_id", "mock-kv"},
+                 {"display_name", "Mock KV Provider"},
+                 {"display_version", "mock-v0.01"},
+                 {"protocol_version", 2},
+                 {"core_abi", 1},
+                 {"entrypoint", "bin/mock_spi_provider"},
+                 {"supported_topologies", Json::array({"llama_mock_v1"})},
+                 {"supported_model_types", Json::array({"llama"})},
+                 {"artifact_extensions", Json::array({".mockbin"})},
+                 {"kv_formats", Json::array({"bf16", "affine4_g128"})},
+             })
+                 .dump(2);
+    }
+
+    const auto model_dir = tmp_root / "models" / "kv-sidecar-model";
+    std::filesystem::create_directories(model_dir);
+    {
+      std::ofstream out(model_dir / "config.json");
+      out << Json({{"model_type", "llama"},
+                   {"max_position_embeddings", 8192},
+                   {"eos_token_id", assets.eos_ids}})
+                 .dump(2);
+    }
+    {
+      std::ofstream out(model_dir / "model_pack.json");
+      out << Json({{"topology_id", "llama_mock_v1"},
+                   {"artifact_path", "model.mockbin"}})
+                 .dump(2);
+    }
+    {
+      std::ofstream out(model_dir / "model.mockbin");
+      out << "dummy-kv-artifact";
+    }
+    {
+      std::ofstream out(model_dir / "tokenizer.json");
+      out << assets.tokenizer_json;
+    }
+    {
+      std::ofstream out(model_dir / "tokenizer_config.json");
+      out << assets.tokenizer_config_json;
+    }
+    {
+      std::ofstream out(model_dir / "chat_template.jinja");
+      out << assets.template_source;
+    }
+
+    const auto registry =
+        ProviderRegistry::discover({providers_root.string()}, false);
+
+    ModelServeConfig mcfg;
+    mcfg.id = "kv-sidecar-model";
+    mcfg.model_dir = model_dir.string();
+    mcfg.provider = "auto";
+    mcfg.max_concurrency = 2;
+    mcfg.max_context = 8192;
+    mcfg.kv_dtype = "affine4_g128";
+    mcfg.kv_accel_mode = KvAccelMode::kvmem_actkv;
+    mcfg.actkv_budget_tokens = 16384;
+    mcfg.actkv_reserve_tokens = 1024;
+    mcfg.actkv_sink_pages = 3;
+    mcfg.actkv_adaptive_budget = false;
+    mcfg.actkv_lrfu_decay = 0.88;
+    mcfg.kvmem_disk_path = (tmp_root / "kvmem-store").string();
+    mcfg.kvmem_disk_gb = 12.5;
+    mcfg.kvmem_recall_top_pages = 24;
+    mcfg.rope_scaling_mode = RopeScalingMode::dynamic_yarn;
+    mcfg.rope_yarn_factor = 4.0;
+    mcfg.rope_yarn_original_max_position_embeddings = 262144;
+    mcfg.rope_yarn_beta_fast = 36.0;
+    mcfg.rope_yarn_beta_slow = 1.5;
+    mcfg.rope_yarn_mscale = 1.12;
+
+    auto host = std::make_shared<MultiModelHost>(16ULL << 30);
+    auto loaded_model = host->load_model(mcfg, registry);
+    check(loaded_model != nullptr && loaded_model->backend_mode == "sidecar",
+          "failed to load sidecar model for KV accel E2E");
+
+    // 4a) Verify UDS SPI `load` RPC forwarded all 9 KV accel + 6 RoPE config keys
+    const Json audit = Json::parse(read_file_text(model_dir / ".mock_spi_audit.json"));
+    check(audit.at("kv_accel_mode") == "kvmem_actkv" &&
+              audit.at("actkv_budget_tokens") == 16384U &&
+              audit.at("actkv_reserve_tokens") == 1024U &&
+              audit.at("actkv_sink_pages") == 3U &&
+              audit.at("actkv_adaptive_budget") == false &&
+              std::fabs(audit.at("actkv_lrfu_decay").get<double>() - 0.88) < 1e-5 &&
+              audit.at("kvmem_disk_path") == (tmp_root / "kvmem-store").string() &&
+              std::fabs(audit.at("kvmem_disk_gb").get<double>() - 12.5) < 1e-9 &&
+              audit.at("kvmem_recall_top_pages") == 24U &&
+              audit.at("rope_scaling_mode") == "dynamic_yarn" &&
+              std::fabs(audit.at("rope_yarn_factor").get<double>() - 4.0) < 1e-9 &&
+              audit.at("rope_yarn_original_max_position_embeddings") == 262144U &&
+              std::fabs(audit.at("rope_yarn_beta_fast").get<double>() - 36.0) < 1e-9 &&
+              std::fabs(audit.at("rope_yarn_beta_slow").get<double>() - 1.5) < 1e-9 &&
+              std::fabs(audit.at("rope_yarn_mscale").get<double>() - 1.12) < 1e-9,
+          "UDS SPI load RPC did not forward all KV accel + RoPE keys: " + audit.dump());
+
+    ServeConfig http_cfg;
+    http_cfg.host = "127.0.0.1";
+    http_cfg.port = 0;
+    ServeHttpServer server(http_cfg, host);
+    const int port = server.bind();
+    check(port > 0, "KV accel HTTP server bind failed");
+    std::thread server_thread([&] { server.listen_after_bind(); });
+    const auto stop_server = [&] {
+      server.stop();
+      if (server_thread.joinable()) {
+        server_thread.join();
+      }
+      host->stop_all();
+    };
+
+    try {
+      httplib::Client client("127.0.0.1", port);
+      client.set_read_timeout(15, 0);
+
+      const auto get_model_json = [&](const char *path) -> Json {
+        const auto resp = client.Get(path);
+        check(resp && resp->status == 200, std::string("GET failed: ") + path);
+        const auto doc = Json::parse(resp->body);
+        if (doc.contains("data")) return doc.at("data").at(0);
+        if (doc.contains("models")) return doc.at("models").at(0);
+        return doc;
+      };
+
+      const auto extra_stats = model_dir / ".mock_optional_stats.json";
+
+      // 4b) Legacy provider omitting optional KV accel & RoPE/pool runtime fields
+      {
+        std::ofstream(extra_stats) << Json::object();
+        for (const auto *path :
+             {"/v1/models", "/v1/models/kv-sidecar-model", "/health"}) {
+          const auto m = get_model_json(path);
+          check(m.at("kv_accel_mode") == "kvmem_actkv",
+                std::string(path) + " lost configured kv_accel_mode");
+          check(m.at("rope_scaling_mode") == "dynamic_yarn",
+                std::string(path) + " lost configured rope_scaling_mode");
+          for (const auto *key :
+               {"kv_arch_adapter", "kv_accel_mode_effective", "kv_accel_active",
+                "kv_accel_inactive_reason", "kv_active_pages",
+                "kv_evicted_pages_total", "kvmem_offloaded_bytes",
+                "kvmem_recalled_pages_total", "kvmem_session_restores_total",
+                "rope_yarn_factor_effective", "rope_yarn_active",
+                "kv_physical_pool_pages", "kv_logical_max_pages"}) {
+            check(!m.contains(key),
+                  std::string(path) + " fabricated unreported field " + key);
+          }
+        }
+      }
+
+      // 4c) Active hybrid_gdn_full_attn + Dynamic YaRN 1M report -> /v1/models, /health, /metrics
+      {
+        const Json active_report = {
+            {"kv_arch_adapter", "hybrid_gdn_full_attn"},
+            {"kv_accel_mode", "kvmem_actkv"},
+            {"kv_accel_mode_effective", "kvmem_actkv"},
+            {"kv_accel_active", true},
+            {"kv_accel_inactive_reason", ""},
+            {"kv_active_pages", 128ULL},
+            {"kv_evicted_pages_total", 42ULL},
+            {"kvmem_offloaded_bytes", 262144ULL},
+            {"kvmem_recalled_pages_total", 7ULL},
+            {"kvmem_session_restores_total", 3ULL},
+            {"rope_scaling_mode", "dynamic_yarn"},
+            {"rope_yarn_factor_effective", 4.0},
+            {"rope_yarn_active", true},
+            {"kv_physical_pool_pages", 384ULL},
+            {"kv_logical_max_pages", 16384ULL},
+        };
+        std::ofstream(extra_stats) << active_report;
+        for (const auto *path :
+             {"/v1/models", "/v1/models/kv-sidecar-model", "/health"}) {
+          const auto m = get_model_json(path);
+          for (const auto &[k, v] : active_report.items()) {
+            check(m.contains(k) && m.at(k) == v,
+                  std::string(path) + " mismatch for " + k + ": " + m.dump());
+          }
+        }
+
+        const auto metrics_res = client.Get("/metrics");
+        check(metrics_res && metrics_res->status == 200,
+              "GET /metrics failed");
+        const std::string &body = metrics_res->body;
+        for (const char *line : {
+                 "ninfer_metal_kv_active_pages 128\n",
+                 "ninfer_metal_kv_evicted_pages_total 42\n",
+                 "ninfer_metal_kvmem_offloaded_bytes 262144\n",
+                 "ninfer_metal_kvmem_recalled_pages_total 7\n",
+                 "ninfer_metal_kvmem_session_restores_total 3\n",
+                 "ninfer_metal_kv_physical_pool_pages 384\n",
+                 "ninfer_metal_kv_logical_max_pages 16384\n",
+                 "ninfer_metal_model_kv_accel_active{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\",kv_arch_adapter=\"hybrid_gdn_full_attn\",kv_accel_mode=\"kvmem_actkv\",kv_accel_mode_effective=\"kvmem_actkv\"} 1\n",
+                 "ninfer_metal_model_kv_active_pages{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\"} 128\n",
+                 "ninfer_metal_model_kv_evicted_pages_total{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\"} 42\n",
+                 "ninfer_metal_model_kvmem_offloaded_bytes{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\"} 262144\n",
+                 "ninfer_metal_model_kvmem_recalled_pages_total{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\"} 7\n",
+                 "ninfer_metal_model_kvmem_session_restores_total{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\"} 3\n",
+                 "ninfer_metal_model_rope_yarn_active{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\",rope_scaling_mode=\"dynamic_yarn\"} 1\n",
+                 "ninfer_metal_model_rope_yarn_factor_effective{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\",rope_scaling_mode=\"dynamic_yarn\"} 4\n",
+                 "ninfer_metal_model_kv_physical_pool_pages{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\"} 384\n",
+                 "ninfer_metal_model_kv_logical_max_pages{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\"} 16384\n",
+             }) {
+          check(body.find(line) != std::string::npos,
+                std::string("/metrics missing expected line: ") + line);
+        }
+      }
+
+      // 4d) Fallback mla_latent + <=256K native lossless RoPE tier -> active=0 & factor=1
+      {
+        const Json fallback_report = {
+            {"kv_arch_adapter", "mla_latent"},
+            {"kv_accel_mode", "kvmem_actkv"},
+            {"kv_accel_mode_effective", "off"},
+            {"kv_accel_active", false},
+            {"kv_accel_inactive_reason", "mla_paged_latent_unavailable"},
+            {"kv_active_pages", 0ULL},
+            {"kv_evicted_pages_total", 0ULL},
+            {"kvmem_offloaded_bytes", 0ULL},
+            {"kvmem_recalled_pages_total", 0ULL},
+            {"kvmem_session_restores_total", 0ULL},
+            {"rope_scaling_mode", "dynamic_yarn"},
+            {"rope_yarn_factor_effective", 1.0},
+            {"rope_yarn_active", false},
+            {"kv_physical_pool_pages", 384ULL},
+            {"kv_logical_max_pages", 16384ULL},
+        };
+        std::ofstream(extra_stats) << fallback_report;
+        for (const auto *path :
+             {"/v1/models", "/v1/models/kv-sidecar-model", "/health"}) {
+          const auto m = get_model_json(path);
+          check(m.at("kv_arch_adapter") == "mla_latent" &&
+                    m.at("kv_accel_mode") == "kvmem_actkv" &&
+                    m.at("kv_accel_mode_effective") == "off" &&
+                    m.at("kv_accel_active") == false &&
+                    m.at("kv_accel_inactive_reason") ==
+                        "mla_paged_latent_unavailable" &&
+                    m.at("rope_scaling_mode") == "dynamic_yarn" &&
+                    std::fabs(m.at("rope_yarn_factor_effective").get<double>() -
+                              1.0) < 1e-9 &&
+                    m.at("rope_yarn_active") == false &&
+                    m.at("kv_physical_pool_pages") == 384ULL &&
+                    m.at("kv_logical_max_pages") == 16384ULL,
+                std::string(path) + " MLA/RoPE fallback mismatch: " + m.dump());
+        }
+        const auto metrics_res = client.Get("/metrics");
+        check(metrics_res && metrics_res->status == 200,
+              "GET /metrics failed on MLA fallback");
+        check(metrics_res->body.find(
+                  "ninfer_metal_model_kv_accel_active{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\",kv_arch_adapter=\"mla_latent\",kv_accel_mode=\"kvmem_actkv\",kv_accel_mode_effective=\"off\"} 0\n") !=
+                  std::string::npos &&
+                  metrics_res->body.find(
+                      "ninfer_metal_model_rope_yarn_active{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\",rope_scaling_mode=\"dynamic_yarn\"} 0\n") !=
+                      std::string::npos &&
+                  metrics_res->body.find(
+                      "ninfer_metal_model_rope_yarn_factor_effective{model=\"kv-sidecar-model\",provider=\"io.test.mock-kv\",backend_mode=\"sidecar\",rope_scaling_mode=\"dynamic_yarn\"} 1\n") !=
+                      std::string::npos,
+              "/metrics missing MLA/RoPE fallback inactive metrics");
+      }
+
+      std::filesystem::remove(extra_stats, ec);
+    } catch (...) {
+      stop_server();
+      throw;
+    }
+    stop_server();
+  }
+}
+
+void test_anthropic_and_chat_system_message_normalization() {
+  auto assets = build_synthetic_assets();
+
+  // Strict Qwen3.8-style chat template: rejects any system message after
+  // loop.first, rejects developer role, verifies exact normalized message
+  // structure for sentinel inputs, and branches on enable_thinking.
+  const std::string strict_tmpl_source =
+      "{%- for m in messages -%}"
+      "{%- if m.role == 'system' and not loop.first -%}"
+      "{{- raise_exception('System message must be at the beginning.') -}}"
+      "{%- endif -%}"
+      "{%- if m.role == 'developer' -%}"
+      "{{- raise_exception('Developer role is not supported by template.') -}}"
+      "{%- endif -%}"
+      "<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n"
+      "{%- endfor -%}"
+      "{%- if messages[0].role == 'system' and 'CHECK_EXACT_ANTHROPIC' in messages[0].content -%}"
+      "{%- if messages|length != 3"
+      " or messages[0].content != 'CHECK_EXACT_ANTHROPIC\nlead-sys'"
+      " or messages[1].role != 'user' or messages[1].content != 'hi'"
+      " or messages[2].role != 'user'"
+      " or messages[2].content != '<system-reminder>\nhook\n</system-reminder>' -%}"
+      "{{- raise_exception('Unexpected normalized Anthropic message sequence') -}}"
+      "{%- endif -%}"
+      "{%- endif -%}"
+      "{%- if messages[0].role == 'system' and 'CHECK_EXACT_OPENAI' in messages[0].content -%}"
+      "{%- if messages|length != 4"
+      " or messages[0].content != 'CHECK_EXACT_OPENAI\ndev-lead'"
+      " or messages[1].role != 'user' or messages[1].content != 'turn1'"
+      " or messages[2].role != 'user'"
+      " or messages[2].content != '<system-reminder>\nmid-sys\n</system-reminder>'"
+      " or messages[3].role != 'user'"
+      " or messages[3].content != '<system-reminder>\nmid-dev\n</system-reminder>' -%}"
+      "{{- raise_exception('Unexpected normalized OpenAI message sequence') -}}"
+      "{%- endif -%}"
+      "{%- endif -%}"
+      "{%- if add_generation_prompt -%}"
+      "<|im_start|>assistant\n"
+      "{%- if enable_thinking is defined and enable_thinking == true -%}<|trig_think|>"
+      "{%- else -%}<|trig_plain|>"
+      "{%- endif -%}"
+      "{%- endif -%}";
+
+  ChatTemplateMetadata meta;
+  meta.source_name = "strict_system_first_template";
+  meta.eos_token = "<|im_end|>";
+  meta.eos_token_ids = assets.eos_ids;
+  meta.max_position_embeddings = 4096;
+  auto strict_template = std::make_shared<ChatTemplate>(
+      ChatTemplate::from_source(strict_tmpl_source, meta.source_name, meta));
+
+  // Sanity-check: un-normalized mid-conversation system MUST fail the strict template.
+  {
+    bool threw_strict_error = false;
+    try {
+      (void)strict_template->render(
+          Json::array({{{"role", "system"}, {"content", "sys"}},
+                       {{"role", "user"}, {"content", "hi"}},
+                       {{"role", "system"}, {"content", "hook"}}}),
+          Json(), Json::object(), true);
+    } catch (const std::exception &err) {
+      threw_strict_error =
+          std::string(err.what()).find("System message must be at the beginning.") !=
+          std::string::npos;
+    }
+    check(threw_strict_error,
+          "strict template sanity check failed to reject mid-conversation system");
+  }
+
+  LoadOptions fake_load_opts;
+  fake_load_opts.max_concurrency = 2;
+  fake_load_opts.max_context = 4096;
+  FakeBackendOptions fake_opts;
+  fake_opts.event_batch_size = 1;
+  fake_opts.step_delay_us = 0;
+  fake_opts.vocab_size = assets.vocab_size;
+
+  std::shared_ptr<Engine> engine(Engine::create_fake(fake_load_opts, fake_opts));
+  auto backend = std::make_shared<LocalEngineBackend>(engine, 1ULL << 30,
+                                                      "io.ninfer.metal");
+  auto router = std::make_shared<EngineRouter>(backend, assets.eos_ids);
+  auto host = std::make_shared<MultiModelHost>(8ULL << 30);
+  host->add_model(ModelInstance{
+      .id = "qwen-strict",
+      .provider_id = "io.ninfer.metal",
+      .backend_mode = "inproc",
+      .router = router,
+      .tokenizer = assets.tokenizer,
+      .chat_template = strict_template,
+      .max_context = 4096,
+      .max_concurrency = 2,
+      .allocated_budget_bytes = 1ULL << 30,
+  });
+
+  ServeConfig http_cfg;
+  http_cfg.host = "127.0.0.1";
+  http_cfg.port = 0;
+  ServeHttpServer server(http_cfg, host);
+  const int port = server.bind();
+  check(port > 0, "strict-template HTTP ephemeral bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto stop_server = [&] {
+    server.stop();
+    if (server_thread.joinable()) {
+      server_thread.join();
+    }
+    host->stop_all();
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // 1) Claude Code 2.1.296 repro: top-level system + mid-conversation system
+    //    block + thinking: {"type": "adaptive"} -> HTTP 200 with thinking & text.
+    {
+      const Json req = {
+          {"model", "qwen-strict"},
+          {"max_tokens", 32},
+          {"system", Json::array({{{"type", "text"}, {"text", "sys"}}})},
+          {"thinking", {{"type", "adaptive"}}},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "hi"}},
+               {{"role", "system"},
+                {"content", Json::array({{{"type", "text"}, {"text", "hook"}}})}},
+           })},
+      };
+      auto res = client.Post("/v1/messages", req.dump(), "application/json");
+      check(res && res->status == 200,
+            "POST /v1/messages mid-conversation system + adaptive thinking failed: " +
+                (res ? (std::to_string(res->status) + " " + res->body)
+                     : std::string("no response")));
+      const Json body = Json::parse(res->body);
+      check(body.at("type") == "message" && body.at("role") == "assistant",
+            "unexpected /v1/messages envelope: " + body.dump());
+      const auto &content = body.at("content");
+      check(content.is_array() && content.size() == 2 &&
+                content[0].at("type") == "thinking" &&
+                content[0].at("thinking") == "plan step 1" &&
+                content[1].at("type") == "text" &&
+                content[1].at("text") == "Final answer.",
+            "thinking: adaptive did not activate enable_thinking=true: " +
+                body.dump());
+    }
+
+    // 2) Exact leading coalescing (top-level system + leading role=system -> out[0])
+    //    + chronological mid-conversation <system-reminder> + thinking disabled.
+    {
+      const Json req = {
+          {"model", "qwen-strict"},
+          {"max_tokens", 32},
+          {"system",
+           Json::array({{{"type", "text"}, {"text", "CHECK_EXACT_ANTHROPIC"}}})},
+          {"thinking", {{"type", "disabled"}}},
+          {"messages",
+           Json::array({
+               {{"role", "system"}, {"content", "lead-sys"}},
+               {{"role", "user"}, {"content", "hi"}},
+               {{"role", "system"},
+                {"content", Json::array({{{"type", "text"}, {"text", "hook"}}})}},
+           })},
+      };
+      auto res = client.Post("/v1/messages", req.dump(), "application/json");
+      check(res && res->status == 200,
+            "POST /v1/messages exact normalization sequence check failed: " +
+                (res ? (std::to_string(res->status) + " " + res->body)
+                     : std::string("no response")));
+      const Json body = Json::parse(res->body);
+      check(body.at("content").size() == 1 &&
+                body.at("content")[0].at("type") == "text" &&
+                body.at("content")[0].at("text") == "Hello world!",
+            "thinking: disabled should emit plain text only: " + body.dump());
+
+      auto count_res = client.Post("/v1/messages/count_tokens", req.dump(),
+                                   "application/json");
+      check(count_res && count_res->status == 200,
+            "POST /v1/messages/count_tokens failed on mid-conversation system: " +
+                (count_res ? (std::to_string(count_res->status) + " " + count_res->body)
+                           : std::string("no response")));
+      const Json count_body = Json::parse(count_res->body);
+      check(count_body.contains("input_tokens") &&
+                count_body.at("input_tokens").get<std::size_t>() > 0,
+            "count_tokens returned invalid input_tokens: " + count_body.dump());
+    }
+
+    // 3) No leading system at all, only mid-conversation system block.
+    {
+      const Json req = {
+          {"model", "qwen-strict"},
+          {"max_tokens", 32},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "hi"}},
+               {{"role", "system"}, {"content", "late-note"}},
+           })},
+      };
+      auto res = client.Post("/v1/messages", req.dump(), "application/json");
+      check(res && res->status == 200,
+            "POST /v1/messages without leading system failed: " +
+                (res ? (std::to_string(res->status) + " " + res->body)
+                     : std::string("no response")));
+    }
+
+    // 4) OpenAI /v1/chat/completions: leading system + developer coalesced into
+    //    out[0], mid-conversation system & developer -> user <system-reminder>.
+    {
+      const Json req = {
+          {"model", "qwen-strict"},
+          {"max_tokens", 32},
+          {"messages",
+           Json::array({
+               {{"role", "system"}, {"content", "CHECK_EXACT_OPENAI"}},
+               {{"role", "developer"}, {"content", "dev-lead"}},
+               {{"role", "user"}, {"content", "turn1"}},
+               {{"role", "system"},
+                {"content", Json::array({{{"type", "text"}, {"text", "mid-sys"}}})}},
+               {{"role", "developer"}, {"content", "mid-dev"}},
+           })},
+      };
+      auto res =
+          client.Post("/v1/chat/completions", req.dump(), "application/json");
+      check(res && res->status == 200,
+            "POST /v1/chat/completions system/developer normalization failed: " +
+                (res ? (std::to_string(res->status) + " " + res->body)
+                     : std::string("no response")));
+      const Json body = Json::parse(res->body);
+      check(body.at("choices")[0].at("message").at("content") == "Hello world!",
+            "/v1/chat/completions normalized output mismatch: " + body.dump());
+    }
+  } catch (...) {
+    stop_server();
+    throw;
+  }
+  stop_server();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -4890,6 +6003,11 @@ int main(int argc, char **argv) {
                  "/v1/completions, /v1/chat/completions sync+SSE+<think>+XML&JSON "
                  "tools+stop, B=4 demux, auth 401/400/404)\n";
 
+    test_anthropic_and_chat_system_message_normalization();
+    std::cout << "[serve_e2e] PASS: Anthropic /v1/messages + /v1/chat/completions "
+                 "leading system/developer coalescing, mid-conversation "
+                 "<system-reminder> rewrite & thinking=adaptive\n";
+
     test_mivr5_sampling_defaults_and_validation();
     std::cout << "[serve_e2e] PASS: MIVR-5 OpenAI temperature>0 default "
                  "top_k=64 & min_p/top_k HTTP 400 validation\n";
@@ -4910,6 +6028,11 @@ int main(int argc, char **argv) {
     std::cout << "[serve_e2e] PASS: LoRA CLI flags, TOML precedence across "
                  "[model]/[engine]/[sidecar]/[sidecar.models]/[[models]], "
                  "/v1/models + /health observability & SPI v2 forwarding\n";
+
+    test_kv_accel_config_spi_http_and_metrics(opt_mock_bin);
+    std::cout << "[serve_e2e] PASS: KV acceleration per-model config "
+                 "(TOML [models.<id>]/global/env/CLI/App overrides), UDS SPI "
+                 "passthrough, /v1/models + /health + /metrics\n";
 
     if (argc > 2 && std::string_view(argv[2]).size() > 0) {
       const std::filesystem::path mock_bin(argv[2]);

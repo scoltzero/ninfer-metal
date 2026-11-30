@@ -8,6 +8,8 @@
 #include <string_view>
 #include <vector>
 
+#include "omlx_m5/kv_accel.h"
+
 namespace omlx::m5 {
 
 inline constexpr char kDefaultServingSamplingContract[] = "position_coupled_v1";
@@ -239,6 +241,22 @@ struct LoadOptions {
   std::uint64_t memory_budget_bytes = 0;
   std::string lora_adapter;
   std::string lora_mode = "merge";
+  KvAccelMode kv_accel_mode = KvAccelMode::off;
+  std::uint32_t actkv_budget_tokens = 0;
+  std::uint32_t actkv_reserve_tokens = 2048;
+  std::uint32_t actkv_sink_pages = 2;
+  bool actkv_adaptive_budget = true;
+  float actkv_lrfu_decay = 0.95F;
+  std::string kvmem_disk_path;
+  double kvmem_disk_gb = 32.0;
+  std::uint32_t kvmem_recall_top_pages = 16;
+
+  RopeScalingMode rope_scaling_mode = RopeScalingMode::off;
+  double rope_yarn_factor = 0.0;
+  std::uint32_t rope_yarn_original_max_position_embeddings = 0;
+  double rope_yarn_beta_fast = 32.0;
+  double rope_yarn_beta_slow = 1.0;
+  double rope_yarn_mscale = 0.0;
 };
 
 struct TrimCacheReport {
@@ -379,6 +397,7 @@ struct StatsReport {
   std::uint64_t spec_replay_calls = 0;
   std::uint64_t spec_proposal_tokens = 0;
   std::uint64_t spec_accepted_tokens = 0;
+  std::vector<std::uint64_t> spec_accept_hist = std::vector<std::uint64_t>(8);
   std::uint64_t spec_host_read_bytes = 0;
   std::uint64_t spec_context_rows_projected = 0;
   std::uint64_t spec_context_rows_reused = 0;
@@ -440,6 +459,34 @@ struct StatsReport {
   bool prefill_ane_effective_reported = false;
   bool prefill_ane_active_reported = false;
   bool prefill_ane_reason_reported = false;
+
+  std::string kv_arch_adapter;
+  std::string kv_accel_mode = "off";
+  std::string kv_accel_mode_effective = "off";
+  bool kv_accel_active = false;
+  std::string kv_accel_inactive_reason;
+  std::uint64_t kv_active_pages = 0;
+  std::uint64_t kv_evicted_pages_total = 0;
+  std::uint64_t kvmem_offloaded_bytes = 0;
+  std::uint64_t kvmem_recalled_pages_total = 0;
+  std::uint64_t kvmem_session_restores_total = 0;
+
+  bool kv_arch_adapter_reported = false;
+  bool kv_accel_effective_reported = false;
+  bool kv_accel_active_reported = false;
+  bool kv_accel_reason_reported = false;
+  bool kv_accel_counters_reported = false;
+
+  std::string rope_scaling_mode = "off";
+  double rope_yarn_factor_effective = 1.0;
+  bool rope_yarn_active = false;
+  std::uint64_t kv_physical_pool_pages = 0;
+  std::uint64_t kv_logical_max_pages = 0;
+
+  bool rope_scaling_mode_reported = false;
+  bool rope_yarn_effective_reported = false;
+  bool rope_yarn_active_reported = false;
+  bool kv_pool_geometry_reported = false;
 };
 
 using RuntimeStats = StatsReport;
@@ -497,6 +544,106 @@ inline void populate_prefill_config_stats(const LoadOptions &options,
   stats.prefill_cache_blend = options.prefill_cache_blend;
   stats.prefill_ane_mode = prefill_ane_mode_to_string(ane_mode);
   stats.prefill_ane_offload = (ane_mode != PrefillAneMode::Off);
+}
+
+[[nodiscard]] inline KvAccelConfig
+load_options_kv_accel_config(const LoadOptions &options) noexcept {
+  return KvAccelConfig{
+      .mode = options.kv_accel_mode,
+      .actkv_budget_tokens = options.actkv_budget_tokens,
+      .actkv_reserve_tokens = options.actkv_reserve_tokens,
+      .actkv_sink_pages = options.actkv_sink_pages,
+      .actkv_adaptive_budget = options.actkv_adaptive_budget,
+      .actkv_lrfu_decay = options.actkv_lrfu_decay,
+      .kvmem_disk_path = options.kvmem_disk_path,
+      .kvmem_disk_gb = options.kvmem_disk_gb,
+      .kvmem_recall_top_pages = options.kvmem_recall_top_pages,
+  };
+}
+
+inline void append_kv_accel_execution_identity_fields(
+    const LoadOptions &options,
+    std::map<std::string, std::string> &execution_fields) {
+  if (options.kv_accel_mode == KvAccelMode::off) {
+    return;
+  }
+  execution_fields.emplace("kv_accel_mode",
+                           kv_accel_mode_to_string(options.kv_accel_mode));
+  if (kv_accel_uses_actkv(options.kv_accel_mode)) {
+    execution_fields.emplace("actkv_budget_tokens",
+                             std::to_string(options.actkv_budget_tokens));
+    execution_fields.emplace("actkv_reserve_tokens",
+                             std::to_string(options.actkv_reserve_tokens));
+    execution_fields.emplace("actkv_sink_pages",
+                             std::to_string(options.actkv_sink_pages));
+    execution_fields.emplace("actkv_adaptive_budget",
+                             options.actkv_adaptive_budget ? "1" : "0");
+  }
+}
+
+inline void populate_kv_accel_config_stats(const LoadOptions &options,
+                                           StatsReport &stats) {
+  stats.kv_accel_mode = kv_accel_mode_to_string(options.kv_accel_mode);
+  stats.kv_accel_mode_effective = "off";
+  stats.kv_accel_active = false;
+  stats.kv_accel_inactive_reason.clear();
+}
+
+[[nodiscard]] inline RopeScalingConfig
+load_options_rope_scaling_config(const LoadOptions &options) noexcept {
+  return RopeScalingConfig{
+      .mode = options.rope_scaling_mode,
+      .yarn_factor = static_cast<float>(options.rope_yarn_factor),
+      .original_max_position_embeddings =
+          options.rope_yarn_original_max_position_embeddings,
+      .beta_fast = static_cast<float>(options.rope_yarn_beta_fast),
+      .beta_slow = static_cast<float>(options.rope_yarn_beta_slow),
+      .mscale = static_cast<float>(options.rope_yarn_mscale),
+  };
+}
+
+inline void append_rope_scaling_execution_identity_fields(
+    const LoadOptions &options,
+    std::map<std::string, std::string> &execution_fields) {
+  if (options.rope_scaling_mode == RopeScalingMode::off) {
+    return;
+  }
+  execution_fields.emplace("rope_scaling_mode",
+                           rope_scaling_mode_to_string(options.rope_scaling_mode));
+  if (options.rope_yarn_factor > 0.0) {
+    execution_fields.emplace(
+        "rope_yarn_factor",
+        std::to_string(std::llround(options.rope_yarn_factor * 1'000'000.0)));
+  }
+  if (options.rope_yarn_original_max_position_embeddings > 0U) {
+    execution_fields.emplace(
+        "rope_yarn_orig_max",
+        std::to_string(options.rope_yarn_original_max_position_embeddings));
+  }
+  execution_fields.emplace(
+      "rope_yarn_beta_fast",
+      std::to_string(std::llround(options.rope_yarn_beta_fast * 1'000'000.0)));
+  execution_fields.emplace(
+      "rope_yarn_beta_slow",
+      std::to_string(std::llround(options.rope_yarn_beta_slow * 1'000'000.0)));
+  if (options.rope_yarn_mscale > 0.0) {
+    execution_fields.emplace(
+        "rope_yarn_mscale",
+        std::to_string(std::llround(options.rope_yarn_mscale * 1'000'000.0)));
+  }
+}
+
+inline void populate_rope_scaling_config_stats(const LoadOptions &options,
+                                               StatsReport &stats) {
+  stats.rope_scaling_mode =
+      rope_scaling_mode_to_string(options.rope_scaling_mode);
+  stats.rope_yarn_factor_effective = 1.0;
+  stats.rope_yarn_active = false;
+  stats.kv_logical_max_pages =
+      options.max_context > 0
+          ? (static_cast<std::uint64_t>(options.max_context) + 63ULL) / 64ULL
+          : 0ULL;
+  stats.rope_scaling_mode_reported = true;
 }
 
 struct FakeBackendOptions {

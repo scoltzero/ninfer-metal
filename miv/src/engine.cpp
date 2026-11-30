@@ -82,6 +82,8 @@ public:
         load_options_.lora_mode != "bypass") {
       throw std::invalid_argument("lora_mode must be merge or bypass");
     }
+    check_kv_accel_config(load_options_kv_accel_config(load_options_));
+    check_rope_scaling_config(load_options_rope_scaling_config(load_options_));
     static_cast<void>(detail::resolve_spec_search_mode(load_options_));
     worker_ = std::thread([this] { worker_loop(); });
   }
@@ -224,6 +226,8 @@ public:
     result.kv_dtype = load_options_.kv_dtype;
     result.sampling_contract_id = load_options_.sampling_contract;
     populate_prefill_config_stats(load_options_, result);
+    populate_kv_accel_config_stats(load_options_, result);
+    populate_rope_scaling_config_stats(load_options_, result);
     backend_->populate_stats(result);
     return result;
   }

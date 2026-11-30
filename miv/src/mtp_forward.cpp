@@ -8,6 +8,7 @@
 #include "mxfp4_nax_cache.h"
 #include "silicon_tuning.h"
 #include "spinquant_r1_cache.h"
+#include "omlx_m5/attention.h"
 #include "omlx_m5/kv_page_pool.h"
 
 #include <algorithm>
@@ -945,12 +946,21 @@ void MtpDepthController::observe(std::uint32_t used, std::uint32_t accepted,
 
 QwenForwardMemoryPlan plan_mtp_forward_memory(const QwenModelConfig &c,
                                               std::uint32_t max_context,
-                                              bool affine4_kv) {
+                                              bool affine4_kv,
+                                              std::uint32_t kv_pool_pages,
+                                              bool allow_decoupled_kv_pool) {
   if (!max_context || c.hidden_size <= 0 || c.vocab_size <= 0 ||
       c.num_attention_heads <= 0 || c.num_key_value_heads <= 0 ||
       c.head_dim <= 0 || (c.head_dim % 2) != 0) {
     throw std::invalid_argument("MTP execution geometry unsupported");
   }
+  const U32 logical_pages = (max_context + 63U) / 64U;
+  const bool decoupled = allow_decoupled_kv_pool && kv_pool_pages > 0U &&
+                         kv_pool_pages < logical_pages;
+  const U32 physical_pages = decoupled ? kv_pool_pages : logical_pages;
+  const U32 eff_kv_tokens =
+      decoupled ? U32(std::min<U64>(U64(max_context), U64(physical_pages) * 64ULL))
+                : max_context;
   QwenForwardMemoryPlan plan;
   const bool is_moe = c.num_experts > 0;
   const U32 priming_rows =
@@ -1031,9 +1041,9 @@ QwenForwardMemoryPlan plan_mtp_forward_memory(const QwenModelConfig &c,
     const U32 qh_u = U32(c.num_attention_heads);
     const U32 kvh_u = U32(c.num_key_value_heads);
     const U32 hd_u = U32(c.head_dim);
-    const U32 aff4_splits = (max_context + 511U) / 512U;
+    const U32 aff4_splits = (eff_kv_tokens + 511U) / 512U;
     const U32 bf16_splits =
-        exact_attention_split_count(max_context, max_context, 32U);
+        exact_attention_split_count(eff_kv_tokens, eff_kv_tokens, 32U);
     const U32 max_splits = std::max(aff4_splits, bf16_splits);
     const U64 split_meta_bytes =
         mul(mul(mul(kMaxMtpSplitRows, qh_u), max_splits), 4U);
@@ -1054,9 +1064,8 @@ QwenForwardMemoryPlan plan_mtp_forward_memory(const QwenModelConfig &c,
 
   const KvStorageFormat kv_fmt =
       affine4_kv ? KvStorageFormat::Affine4Group128 : KvStorageFormat::BFloat16;
-  const U32 pages = (max_context + 63U) / 64U;
   const U64 slab_bytes = kv_slab_bytes(
-      kv_fmt, pages, 64U, U32(c.num_key_value_heads), U32(c.head_dim));
+      kv_fmt, physical_pages, 64U, U32(c.num_key_value_heads), U32(c.head_dim));
   add_buf("mtp_cache_key", slab_bytes, true, false);
   add_buf("mtp_cache_value", slab_bytes, true, false);
   return plan;
@@ -1163,7 +1172,8 @@ public:
        const MaterializedModel *tgt_weights,
        const MetalBuffer *shared_pf_trunk, const Impl *shared_kv_primary,
        U32 shared_kv_pages,
-       std::optional<std::filesystem::path> tgt_rot_basis_path = std::nullopt)
+       std::optional<std::filesystem::path> tgt_rot_basis_path = std::nullopt,
+       RopeScalingConfig rope_cfg = {}, bool allow_decoupled = false)
       : context(ctx), mtp_weights(mtp_w), config(std::move(cfg)),
         max_context(max_ctx), embedding(emb), head(hd_w),
         target_final_norm(tgt_final_norm),
@@ -1175,7 +1185,10 @@ public:
         sampling_contract(samp_contract),
         kv_format(parse_kv_storage_format(kv_dtype)),
         gpu_cores(nax_estimate_gpu_cores(ctx.capabilities().device_name,
-                                         detail::probe_host_agx_gpu_cores())) {
+                                         detail::probe_host_agx_gpu_cores())),
+        rope_scaling_config(rope_cfg),
+        allow_decoupled_kv_pool(allow_decoupled),
+        rope_yarn_enabled(rope_cfg.mode != RopeScalingMode::off) {
     (void)sampling_contract_name(sampling_contract);
     mtp_prefix = detect_mtp_prefix(mtp_weights);
 
@@ -1280,10 +1293,8 @@ public:
         anc_in, anc_post, anc_q, anc_k);
 
     // Allocate workspace + 1-layer KvPagePool.
-    const auto mem_plan = plan_mtp_forward_memory(
-        config, max_context, kv_format == KvStorageFormat::Affine4Group128);
-    priming_cap = mem_plan.workspace_rows;
-    const U32 pages = (max_context + 63U) / 64U;
+    const U32 logical_pages = (max_context + 63U) / 64U;
+    U32 plan_kv_pages = 0U;
     if (shared_kv_primary) {
       if (!shared_kv_primary->shared_kv || shared_kv_pages != 0U ||
           &shared_kv_primary->context != &context ||
@@ -1291,17 +1302,40 @@ public:
           shared_kv_primary->config.num_key_value_heads !=
               config.num_key_value_heads ||
           shared_kv_primary->config.head_dim != config.head_dim ||
-          shared_kv_primary->max_context != max_context) {
+          shared_kv_primary->max_context != max_context ||
+          shared_kv_primary->allow_decoupled_kv_pool !=
+              allow_decoupled_kv_pool ||
+          shared_kv_primary->rope_yarn_enabled != rope_yarn_enabled) {
         throw std::invalid_argument("MTP shared KV geometry differs");
       }
       shared_kv = shared_kv_primary->shared_kv;
+      plan_kv_pages = shared_kv->allocator->physical_pages();
     } else if (shared_kv_pages != 0U) {
-      if (shared_kv_pages <= pages)
+      if (!allow_decoupled_kv_pool && shared_kv_pages <= logical_pages) {
         throw std::invalid_argument("MTP shared KV needs spare physical pages");
+      }
+      if (allow_decoupled_kv_pool && shared_kv_pages < 8U) {
+        throw std::invalid_argument(
+            "MTP decoupled shared KV needs at least 8 physical pages");
+      }
       shared_kv = std::make_shared<SharedKv>(
           context, shared_kv_pages, kv_format, U32(config.num_key_value_heads),
           U32(config.head_dim), libraries);
+      plan_kv_pages = shared_kv_pages;
+    } else if (allow_decoupled_kv_pool) {
+      const U64 one_page_bytes = kv_page_bytes(
+          kv_format, 64U, U32(config.num_key_value_heads), U32(config.head_dim));
+      if (one_page_bytes > 0ULL &&
+          U64(logical_pages) * one_page_bytes > (1536ULL << 20)) {
+        plan_kv_pages = U32(
+            std::max<U64>(64ULL, (1536ULL << 20) / one_page_bytes));
+      }
     }
+
+    const auto mem_plan = plan_mtp_forward_memory(
+        config, max_context, kv_format == KvStorageFormat::Affine4Group128,
+        plan_kv_pages, allow_decoupled_kv_pool);
+    priming_cap = mem_plan.workspace_rows;
 
     for (const auto &item : mem_plan.buffers) {
       if (shared_kv && (item.name == "mtp_cache_key" ||
@@ -1320,6 +1354,17 @@ public:
     }
     const_cast<MetalBuffer *>(get("zero").buffer)
         ->write(std::vector<std::byte>(256));
+
+    effective_rope_scaling_ = resolve_effective_rope_scaling(
+        rope_scaling_config, 0U, U32(config.max_position_embeddings),
+        max_context);
+    if (rope_yarn_enabled) {
+      auto yt = std::make_unique<MetalBuffer>(
+          context.make_buffer(kRopeYarnTableStrideBytes));
+      rope_yarn_table_ref = Ref{yt.get(), 0, kRopeYarnTableStrideBytes};
+      buffers.push_back(std::move(yt));
+      upload_rope_yarn_table(effective_rope_scaling_);
+    }
 
     if (tgt_rot_basis_path.has_value() &&
         std::filesystem::is_regular_file(*tgt_rot_basis_path)) {
@@ -1352,8 +1397,13 @@ public:
       mtp_kv_pool = std::make_shared<KvPagePool>(
           context, max_context, 64U, shared_kv->allocator, kv_format);
     } else {
-      mtp_kv_pool =
-          std::make_shared<KvPagePool>(context, max_context, 64U, pages, kv_format);
+      const U32 pool_phys_pages =
+          (allow_decoupled_kv_pool && plan_kv_pages > 0U &&
+           plan_kv_pages < logical_pages)
+              ? plan_kv_pages
+              : logical_pages;
+      mtp_kv_pool = std::make_shared<KvPagePool>(
+          context, max_context, 64U, pool_phys_pages, kv_format);
     }
 
     affine4_nax_ok =
@@ -2518,26 +2568,43 @@ public:
                                            U32 rows, bool dynamic_rows,
                                            U32 unique_tag) {
     StepPatchOffsets patches{};
-    const U32 rotary_dim =
-        U32(std::llround(config.head_dim * config.partial_rotary_factor));
-    auto &post = e.emit(
-        "mtp_forward", "omlx_m5_mtp_qk_norm_rope",
-        {.width = 32U,
-         .height = U64(rows) *
-                   U64(config.num_attention_heads + config.num_key_value_heads)},
-        {.width = 32U},
-        {slot_q, slot_k, direct(q_norm, U64(config.head_dim)),
-         direct(k_norm, U64(config.head_dim))});
-    patches.qk_rope_offset = e.dynamic(
-        post, 4,
+    const U32 rotary_dim = resolve_model_rotary_dim(config);
+    const auto qk_params =
         words({U32(config.num_attention_heads),
                U32(config.num_key_value_heads), U32(config.head_dim),
                rotary_dim, rows, q * 2U, U32(config.head_dim * 2), kv,
                U32(config.head_dim), unique_tag,
                word(float(config.rms_norm_eps)), word(float(config.rope_theta)),
-               word(norm_offsets.q_norm), word(norm_offsets.k_norm)}),
-        dynamic_rows ? std::optional<U32>(4U) : std::nullopt);
+               word(norm_offsets.q_norm), word(norm_offsets.k_norm)});
+    if (sp.rope_yarn_enabled) {
+      auto &post = e.emit(
+          "mtp_forward", "omlx_m5_mtp_qk_norm_rope_yarn",
+          {.width = 32U,
+           .height = U64(rows) *
+                     U64(config.num_attention_heads +
+                         config.num_key_value_heads)},
+          {.width = 32U},
+          {slot_q, slot_k, direct(q_norm, U64(config.head_dim)),
+           direct(k_norm, U64(config.head_dim)), sp.rope_yarn_table_ref});
+      patches.qk_rope_offset = e.dynamic(
+          post, 5, qk_params,
+          dynamic_rows ? std::optional<U32>(4U) : std::nullopt);
+    } else {
+      auto &post = e.emit(
+          "mtp_forward", "omlx_m5_mtp_qk_norm_rope",
+          {.width = 32U,
+           .height = U64(rows) *
+                     U64(config.num_attention_heads +
+                         config.num_key_value_heads)},
+          {.width = 32U},
+          {slot_q, slot_k, direct(q_norm, U64(config.head_dim)),
+           direct(k_norm, U64(config.head_dim))});
+      patches.qk_rope_offset = e.dynamic(
+          post, 4, qk_params,
+          dynamic_rows ? std::optional<U32>(4U) : std::nullopt);
+    }
 
+    const U32 kv_cap = sp.effective_kv_capacity_tokens();
     Ref table_ref{&sp.mtp_kv_pool->table_buffer(), 0,
                   sp.mtp_kv_pool->table_buffer().size()};
     Ref gate_ref = sub(slot_q, U64(config.head_dim) * 2U);
@@ -2546,7 +2613,7 @@ public:
                               U32(config.head_dim),
                               rows,
                               unique_tag,
-                              sp.max_context,
+                              kv_cap,
                               64U,
                               sp.mtp_kv_pool->physical_pages(),
                               q * 2U,
@@ -2579,7 +2646,7 @@ public:
       } else {
         const bool use_split = rows <= 8U;
         emit_paged_attention_affine4_g128(
-            e, config, rows, use_split, sp.max_context, sp.max_context,
+            e, config, rows, use_split, kv_cap, kv_cap,
             sp.mtp_kv_pool->physical_pages(), slot_q, gate_ref,
             sp.get("mtp_cache_key"), sp.get("mtp_cache_value"), slot_mixer,
             table_ref, attn_pos_ref,
@@ -2628,15 +2695,15 @@ public:
             std::move(attn_params));
       } else if (sp.split_attn_ok && rows <= 8U) {
         const U32 chunk_tokens =
-            exact_attention_split_chunk_tokens(sp.max_context, 32U);
+            exact_attention_split_chunk_tokens(kv_cap, 32U);
         const U32 splits =
-            exact_attention_split_count(sp.max_context, sp.max_context, 32U);
+            exact_attention_split_count(kv_cap, kv_cap, 32U);
         auto split_params = words({U32(config.num_attention_heads),
                                    U32(config.num_key_value_heads),
                                    U32(config.head_dim),
                                    rows,
                                    unique_tag,
-                                   sp.max_context,
+                                   kv_cap,
                                    64U,
                                    sp.mtp_kv_pool->physical_pages(),
                                    q * 2U,
@@ -3292,6 +3359,13 @@ public:
     sig.u64(affine4_nax_ok ? 1ULL : 0ULL);
     sig.u64(flash_nax_prefill_ok ? 1ULL : 0ULL);
     sig.u64(split_attn_ok ? 1ULL : 0ULL);
+    if (rope_yarn_enabled) {
+      sig.str(".yarn1");
+    }
+    if (allow_decoupled_kv_pool) {
+      sig.str(".decoupled");
+      sig.u64(U64(effective_kv_capacity_tokens()));
+    }
     return ".mtp.v3." + sig.hex();
   }
 
@@ -3483,33 +3557,101 @@ public:
     return out;
   }
 
+  U32 effective_kv_capacity_tokens() const noexcept {
+    if (!mtp_kv_pool) {
+      return max_context;
+    }
+    if (allow_decoupled_kv_pool && mtp_kv_pool->is_physical_decoupled()) {
+      const U64 phys_tok = U64(mtp_kv_pool->physical_pages()) * 64ULL;
+      return U32(std::min<U64>(U64(max_context), phys_tok));
+    }
+    return max_context;
+  }
+
+  void upload_rope_yarn_table(const EffectiveRopeScaling &scaling) {
+    effective_rope_scaling_ = scaling;
+    if (!rope_yarn_enabled || rope_yarn_table_ref.buffer == nullptr) {
+      return;
+    }
+    std::vector<std::byte> bytes(kRopeYarnTableStrideBytes, std::byte{0});
+    if (scaling.active) {
+      const U32 rot_dim = resolve_model_rotary_dim(config);
+      const YarnRopeTable tbl = build_yarn_rope_table(
+          rot_dim, config.rope_theta, rope_scaling_config, scaling);
+      pack_rope_yarn_gpu_table(tbl, bytes, 0U);
+    } else {
+      pack_rope_yarn_gpu_table_inactive(bytes, 0U);
+    }
+    const_cast<MetalBuffer *>(rope_yarn_table_ref.buffer)->write(bytes, 0U);
+  }
+
   static void patch_u32(Profile &prof, U64 base_off, U32 word_idx, U32 val) {
     std::memcpy(prof.parameter_data.data() + base_off + U64(word_idx) * 4U,
                 &val, 4U);
   }
 
   static void patch_step_position(Profile &prof, const StepPatchOffsets &sp,
-                                  U32 start_pos) {
-    patch_u32(prof, sp.qk_rope_offset, 9U, start_pos);
+                                  U32 rope_pos, U32 kv_pos) {
+    patch_u32(prof, sp.qk_rope_offset, 9U, rope_pos);
     for (const U64 off : sp.attn_param_offsets) {
-      patch_u32(prof, off, 4U, start_pos);
+      patch_u32(prof, off, 4U, kv_pos);
     }
   }
 
   static void patch_step_tokens_and_pos(Profile &prof,
                                         const StepPatchOffsets &sp, U32 rows,
-                                        U32 start_pos) {
+                                        U32 rope_pos, U32 kv_pos) {
     patch_u32(prof, sp.qk_rope_offset, 4U, rows);
-    patch_u32(prof, sp.qk_rope_offset, 9U, start_pos);
+    patch_u32(prof, sp.qk_rope_offset, 9U, rope_pos);
     for (const U64 off : sp.attn_param_offsets) {
       patch_u32(prof, off, 3U, rows);
-      patch_u32(prof, off, 4U, start_pos);
+      patch_u32(prof, off, 4U, kv_pos);
     }
   }
 
   void rewind_speculative_tail() {
     if (mtp_kv_pool->tokens() > hist_offset) {
       mtp_kv_pool->truncate(hist_offset);
+    }
+  }
+
+  void ensure_kv_capacity_for_append(U32 append_tokens) {
+    if (append_tokens == 0U || !mtp_kv_pool) {
+      return;
+    }
+    if (!allow_decoupled_kv_pool && !mtp_kv_pool->is_physical_decoupled()) {
+      return;
+    }
+    const U32 kv_cap = effective_kv_capacity_tokens();
+    const U32 max_active_pages = kv_cap / 64U;
+    const auto fits = [&]() {
+      return mtp_kv_pool->can_append(append_tokens) &&
+             (mtp_kv_pool->active_kv_tokens() + append_tokens <= kv_cap);
+    };
+    while (!fits() && kv_reclaimer) {
+      if (!kv_reclaimer()) {
+        break;
+      }
+    }
+    for (U32 attempt = 0U; attempt < 3U && !fits(); ++attempt) {
+      const U32 needed_pages = (append_tokens + 63U) / 64U + 2U + attempt * 2U;
+      const U32 cur_active = mtp_kv_pool->active_pages();
+      const U32 free_now = mtp_kv_pool->free_pages();
+      const U32 need_free =
+          (needed_pages > free_now) ? (needed_pages - free_now) : 0U;
+      const U32 target_by_free =
+          (cur_active > need_free) ? (cur_active - need_free) : 1U;
+      const U32 target_by_cap =
+          (max_active_pages > needed_pages) ? (max_active_pages - needed_pages)
+                                            : 1U;
+      const U32 target = std::min(target_by_free, target_by_cap);
+      const U32 sink = std::min<U32>(2U, target);
+      const U32 reserve_pages = (target > sink) ? (target - sink) : 0U;
+      const auto res =
+          mtp_kv_pool->compact_active_pages({}, sink, reserve_pages * 64U);
+      if (res.evicted_pages.empty()) {
+        break;
+      }
     }
   }
 
@@ -3916,6 +4058,11 @@ public:
   SamplingContract sampling_contract = SamplingContract::LegacyRejectionV1;
   KvStorageFormat kv_format = KvStorageFormat::BFloat16;
   U32 gpu_cores = 64U;
+  RopeScalingConfig rope_scaling_config{};
+  EffectiveRopeScaling effective_rope_scaling_{};
+  bool allow_decoupled_kv_pool = false;
+  bool rope_yarn_enabled = false;
+  Ref rope_yarn_table_ref{};
 
   std::string mtp_prefix;
   U32 h = 0, f = 0, shared_f = 0, v = 0, q = 0, kv = 0, priming_cap = 0;
@@ -3984,14 +4131,16 @@ MtpForward::MtpForward(
     const MaterializedModel *target_weights,
     const MetalBuffer *shared_prefill_trunk, const MtpForward *shared_kv_primary,
     std::uint32_t shared_kv_pages,
-    std::optional<std::filesystem::path> target_rotation_basis_path)
+    std::optional<std::filesystem::path> target_rotation_basis_path,
+    RopeScalingConfig rope_scaling_config, bool allow_decoupled_kv_pool)
     : impl_(std::make_unique<Impl>(
           context, mtp_weights, std::move(config), max_context, embedding, head,
           target_final_norm, target_trunk_hidden, target_norm_offset, libraries,
           enable_m4_short_routes, linear_policy, sampling_contract, kv_dtype,
           target_catalog, target_weights, shared_prefill_trunk,
           shared_kv_primary ? shared_kv_primary->impl_.get() : nullptr,
-          shared_kv_pages, std::move(target_rotation_basis_path))) {}
+          shared_kv_pages, std::move(target_rotation_basis_path),
+          rope_scaling_config, allow_decoupled_kv_pool)) {}
 
 MtpForward::~MtpForward() = default;
 MtpForward::MtpForward(MtpForward &&) noexcept = default;
@@ -4037,6 +4186,7 @@ std::optional<MtpPrefixCheckpoint> MtpForward::checkpoint_prefix() {
 
   MtpPrefixCheckpoint snapshot;
   snapshot.tokens = p.hist_offset;
+  snapshot.active_kv_tokens = p.mtp_kv_pool->active_kv_tokens();
   snapshot.kv_page_bytes = 2ULL * kv_page_bytes(
       p.kv_format, 64U, U32(p.config.num_key_value_heads),
       U32(p.config.head_dim));
@@ -4056,12 +4206,201 @@ void MtpForward::restore_prefix(const MtpPrefixCheckpoint &checkpoint,
       checkpoint.pending_trunk.size() != mul(p.h, 2U)) {
     throw std::invalid_argument("MTP shared prefix checkpoint is incompatible");
   }
-  p.mtp_kv_pool->install_shared_prefix(checkpoint.tokens, checkpoint.kv_pages);
+  const U32 active_tok = checkpoint.active_kv_tokens
+                             ? checkpoint.active_kv_tokens
+                             : checkpoint.tokens;
+  p.mtp_kv_pool->install_shared_prefix(active_tok, checkpoint.kv_pages,
+                                       checkpoint.tokens);
   const_cast<MetalBuffer *>(p.get("pending_trunk_normed").buffer)
       ->write(checkpoint.pending_trunk, 0U);
   p.hist_offset = checkpoint.tokens;
   p.pending_trunk_valid = true;
   p.unprimed_broken = false;
+}
+
+namespace {
+
+struct MtpSerializedPrefixHeader {
+  std::uint32_t magic = 0x4D545043U; // "MTPC"
+  std::uint32_t version = 1U;
+  std::uint32_t tokens = 0U;
+  std::uint32_t page_count = 0U;
+  std::uint64_t single_plane_page_bytes = 0ULL;
+  std::uint64_t pending_trunk_bytes = 0ULL;
+  std::uint32_t kv_format = 0U;
+  std::uint32_t reserved = 0U;
+};
+static_assert(sizeof(MtpSerializedPrefixHeader) == 40U);
+
+std::vector<std::byte> serialize_mtp_pages_blob(
+    const MetalBuffer &key_buf, const MetalBuffer &val_buf,
+    KvStorageFormat kv_format, std::uint32_t tokens,
+    std::span<const std::uint32_t> pages, std::uint64_t single_plane_page_bytes,
+    std::span<const std::byte> pending_trunk) {
+  const std::uint32_t page_count = static_cast<std::uint32_t>(pages.size());
+  const std::uint64_t kv_bytes_total =
+      static_cast<std::uint64_t>(page_count) * single_plane_page_bytes * 2ULL;
+  const std::uint64_t total_bytes =
+      sizeof(MtpSerializedPrefixHeader) + pending_trunk.size() + kv_bytes_total;
+  std::vector<std::byte> out(static_cast<std::size_t>(total_bytes));
+  MtpSerializedPrefixHeader hdr{
+      .magic = 0x4D545043U,
+      .version = 1U,
+      .tokens = tokens,
+      .page_count = page_count,
+      .single_plane_page_bytes = single_plane_page_bytes,
+      .pending_trunk_bytes = static_cast<std::uint64_t>(pending_trunk.size()),
+      .kv_format = static_cast<std::uint32_t>(kv_format),
+      .reserved = 0U,
+  };
+  std::size_t cursor = 0;
+  std::memcpy(out.data() + cursor, &hdr, sizeof(hdr));
+  cursor += sizeof(hdr);
+  if (!pending_trunk.empty()) {
+    std::memcpy(out.data() + cursor, pending_trunk.data(),
+                pending_trunk.size());
+    cursor += pending_trunk.size();
+  }
+  for (const std::uint32_t phys : pages) {
+    const std::uint64_t off =
+        static_cast<std::uint64_t>(phys) * single_plane_page_bytes;
+    const auto k_span = key_buf.view(off, single_plane_page_bytes);
+    const auto v_span = val_buf.view(off, single_plane_page_bytes);
+    std::memcpy(out.data() + cursor, k_span.data(),
+                static_cast<std::size_t>(single_plane_page_bytes));
+    cursor += static_cast<std::size_t>(single_plane_page_bytes);
+    std::memcpy(out.data() + cursor, v_span.data(),
+                static_cast<std::size_t>(single_plane_page_bytes));
+    cursor += static_cast<std::size_t>(single_plane_page_bytes);
+  }
+  return out;
+}
+
+} // namespace
+
+std::vector<std::byte> MtpForward::serialize_prefix_checkpoint(
+    const MtpPrefixCheckpoint &checkpoint) const {
+  const auto &p = *impl_;
+  if (!p.shared_kv || !checkpoint.lease_ ||
+      checkpoint.kv_allocator_id() != p.shared_kv->allocator.get() ||
+      (checkpoint.active_kv_tokens != 0U &&
+       checkpoint.active_kv_tokens != checkpoint.tokens)) {
+    return {};
+  }
+  const std::uint64_t single_plane = kv_page_bytes(
+      p.kv_format, 64U, U32(p.config.num_key_value_heads),
+      U32(p.config.head_dim));
+  const std::uint32_t expected_pages = (checkpoint.tokens + 63U) / 64U;
+  if (checkpoint.kv_pages.size() != expected_pages ||
+      checkpoint.pending_trunk.size() != mul(p.h, 2U)) {
+    return {};
+  }
+  return serialize_mtp_pages_blob(p.shared_kv->key, p.shared_kv->value,
+                                  p.kv_format, checkpoint.tokens,
+                                  checkpoint.kv_pages, single_plane,
+                                  checkpoint.pending_trunk);
+}
+
+std::vector<std::byte> MtpForward::serialize_live_prefix() const {
+  const auto &p = *impl_;
+  if (!p.pending_trunk_valid || p.unprimed_broken || !p.mtp_kv_pool ||
+      p.mtp_kv_pool->has_evicted_history()) {
+    return {};
+  }
+  if (p.mtp_kv_pool->tokens() < p.hist_offset) {
+    return {};
+  }
+  const std::uint32_t expected_pages = (p.hist_offset + 63U) / 64U;
+  auto pages = p.mtp_kv_pool->mapped_slots();
+  if (pages.size() < expected_pages) {
+    return {};
+  }
+  pages.resize(expected_pages);
+  const std::uint64_t single_plane = kv_page_bytes(
+      p.kv_format, 64U, U32(p.config.num_key_value_heads),
+      U32(p.config.head_dim));
+  const auto trunk = snapshot_pending_trunk();
+  const auto k_ref = p.get("mtp_cache_key");
+  const auto v_ref = p.get("mtp_cache_value");
+  return serialize_mtp_pages_blob(*k_ref.buffer, *v_ref.buffer, p.kv_format,
+                                  p.hist_offset, pages, single_plane, trunk);
+}
+
+bool MtpForward::restore_serialized_prefix(
+    std::span<const std::byte> blob, std::uint32_t committed_hist_tokens) {
+  auto &p = *impl_;
+  if (blob.size() < sizeof(MtpSerializedPrefixHeader) || !p.mtp_kv_pool) {
+    return false;
+  }
+  MtpSerializedPrefixHeader hdr{};
+  std::memcpy(&hdr, blob.data(), sizeof(hdr));
+  const std::uint64_t expected_single = kv_page_bytes(
+      p.kv_format, 64U, U32(p.config.num_key_value_heads),
+      U32(p.config.head_dim));
+  const std::uint32_t expected_pages = (committed_hist_tokens + 63U) / 64U;
+  const std::uint64_t expected_trunk = mul(p.h, 2U);
+  if (hdr.magic != 0x4D545043U || hdr.version != 1U ||
+      hdr.tokens != committed_hist_tokens ||
+      hdr.tokens > p.max_context || hdr.page_count != expected_pages ||
+      hdr.single_plane_page_bytes != expected_single ||
+      hdr.pending_trunk_bytes != expected_trunk ||
+      hdr.kv_format != static_cast<std::uint32_t>(p.kv_format)) {
+    return false;
+  }
+  const std::uint64_t expected_total =
+      sizeof(MtpSerializedPrefixHeader) + hdr.pending_trunk_bytes +
+      static_cast<std::uint64_t>(hdr.page_count) * expected_single * 2ULL;
+  if (blob.size() != expected_total) {
+    return false;
+  }
+  p.mtp_kv_pool->reset();
+  if (hdr.tokens > 0U) {
+    for (;;) {
+      try {
+        static_cast<void>(p.mtp_kv_pool->begin_append(hdr.tokens));
+        break;
+      } catch (const std::overflow_error &) {
+        if (!p.kv_reclaimer || !p.kv_reclaimer()) {
+          p.mtp_kv_pool->reset();
+          p.hist_offset = 0U;
+          p.pending_trunk_valid = false;
+          p.unprimed_broken = true;
+          return false;
+        }
+      }
+    }
+    p.mtp_kv_pool->commit(hdr.tokens);
+  }
+  const auto dst_pages = p.mtp_kv_pool->mapped_slots();
+  if (dst_pages.size() != hdr.page_count) {
+    p.mtp_kv_pool->reset();
+    p.hist_offset = 0U;
+    p.pending_trunk_valid = false;
+    p.unprimed_broken = true;
+    return false;
+  }
+  std::size_t cursor = sizeof(MtpSerializedPrefixHeader);
+  const auto trunk_span =
+      blob.subspan(cursor, static_cast<std::size_t>(hdr.pending_trunk_bytes));
+  cursor += static_cast<std::size_t>(hdr.pending_trunk_bytes);
+  auto *key_buf = const_cast<MetalBuffer *>(p.get("mtp_cache_key").buffer);
+  auto *val_buf = const_cast<MetalBuffer *>(p.get("mtp_cache_value").buffer);
+  for (std::uint32_t pg = 0U; pg < hdr.page_count; ++pg) {
+    const std::uint64_t off =
+        static_cast<std::uint64_t>(dst_pages[pg]) * expected_single;
+    key_buf->write(blob.subspan(cursor, static_cast<std::size_t>(expected_single)),
+                   off);
+    cursor += static_cast<std::size_t>(expected_single);
+    val_buf->write(blob.subspan(cursor, static_cast<std::size_t>(expected_single)),
+                   off);
+    cursor += static_cast<std::size_t>(expected_single);
+  }
+  const_cast<MetalBuffer *>(p.get("pending_trunk_normed").buffer)
+      ->write(trunk_span, 0U);
+  p.hist_offset = hdr.tokens;
+  p.pending_trunk_valid = true;
+  p.unprimed_broken = false;
+  return true;
 }
 
 void MtpForward::set_kv_reclaimer(std::function<bool()> reclaimer) {
@@ -4102,18 +4441,21 @@ MetalSubmission MtpForward::seal_post_verify_frontier(
   };
 
   if (fold_total > 0U) {
+    p.ensure_kv_capacity_for_append(fold_total);
+    const U32 kv_start = p.mtp_kv_pool->active_kv_tokens();
     const_cast<MetalBuffer *>(p.get("fold_tokens").buffer)
         ->write(std::as_bytes(fold_toks), 0U);
     std::array<U32, kMaxFoldTokens> pos_buf{};
     for (U32 r = 0U; r < fold_total; ++r) {
-      pos_buf[r] = p.hist_offset + r;
+      pos_buf[r] = kv_start + r;
     }
     const_cast<MetalBuffer *>(p.get("mtp_attn_pos").buffer)
         ->write(std::as_bytes(std::span<const U32>(pos_buf).first(fold_total)),
                 0U);
 
     auto &fp = p.fold_only_profiles[0][fold_total - 1U];
-    Impl::patch_step_position(fp.profile, fp.attn_patches, p.hist_offset);
+    Impl::patch_step_position(fp.profile, fp.attn_patches, p.hist_offset,
+                              kv_start);
     fp.profile.parameters.write("step", fp.profile.parameter_data);
     p.reserve_and_commit_kv(fold_total);
     if (use_icb && fp.profile.icb) {
@@ -4166,6 +4508,27 @@ bool MtpForward::ready_for_target_position(
   }
   return impl_->hist_offset <= target_pos &&
          (target_pos - impl_->hist_offset) <= kMaxFoldTokens;
+}
+
+void MtpForward::configure_rope_scaling(const EffectiveRopeScaling &scaling) {
+  impl_->upload_rope_yarn_table(scaling);
+}
+
+const EffectiveRopeScaling &
+MtpForward::effective_rope_scaling() const noexcept {
+  return impl_->effective_rope_scaling_;
+}
+
+std::uint32_t MtpForward::kv_physical_pool_pages() const noexcept {
+  return impl_->mtp_kv_pool ? impl_->mtp_kv_pool->physical_pages() : 0U;
+}
+
+std::uint32_t MtpForward::kv_logical_max_pages() const noexcept {
+  return impl_->mtp_kv_pool ? impl_->mtp_kv_pool->logical_max_pages() : 0U;
+}
+
+bool MtpForward::is_kv_pool_decoupled() const noexcept {
+  return impl_->mtp_kv_pool && impl_->mtp_kv_pool->is_physical_decoupled();
 }
 
 std::string_view MtpForward::prefix() const noexcept {
@@ -4234,12 +4597,15 @@ MtpForward::prime_prefill_chunk(std::span<const std::uint32_t> chunk_tokens,
         (is_first_chunk ? sub_off : (sub_off == 0U ? 0U : (sub_off - 1U)));
     const auto sub_toks = fold_toks.subspan(sub_off, sub_len);
 
+    p.ensure_kv_capacity_for_append(sub_len);
+    const U32 kv_start = p.mtp_kv_pool->active_kv_tokens();
+
     const_cast<MetalBuffer *>(p.get("fold_tokens").buffer)
         ->write(std::as_bytes(sub_toks), 0U);
     {
       std::array<U32, 1024> pos_buf{};
       for (U32 r = 0U; r < sub_len; ++r) {
-        pos_buf[r] = p.hist_offset + r;
+        pos_buf[r] = kv_start + r;
       }
       const_cast<MetalBuffer *>(p.get("mtp_attn_pos").buffer)
           ->write(std::as_bytes(std::span<const U32>(pos_buf).first(sub_len)),
@@ -4258,7 +4624,7 @@ MtpForward::prime_prefill_chunk(std::span<const std::uint32_t> chunk_tokens,
     auto &prof = it->profile;
     for (const auto &patch : prof.patches) {
       const U32 val =
-          patch.position ? p.hist_offset : sub_len * patch.multiplier;
+          patch.position ? kv_start : sub_len * patch.multiplier;
       Impl::patch_u32(prof, patch.offset, patch.word, val);
     }
     Impl::patch_u32(prof, it->embed_offset, 5U, sub_len);
@@ -4275,7 +4641,7 @@ MtpForward::prime_prefill_chunk(std::span<const std::uint32_t> chunk_tokens,
     if (it->has_fc_dual) {
       Impl::patch_u32(prof, it->fc_dual_offset, 2U, sub_len);
     }
-    Impl::patch_step_position(prof, it->attn_patches, p.hist_offset);
+    Impl::patch_step_position(prof, it->attn_patches, p.hist_offset, kv_start);
     prof.parameters.write("step", prof.parameter_data);
 
     p.reserve_and_commit_kv(sub_len);
@@ -4373,12 +4739,14 @@ std::optional<MtpPreparedPrime> MtpForward::prepare_prime_prefill_chunk(
 
   MetalIcbProfile *prime_icb = nullptr;
   if (prime_entry) {
+    p.ensure_kv_capacity_for_append(fold_total);
+    const U32 kv_start = p.mtp_kv_pool->active_kv_tokens();
     const_cast<MetalBuffer *>(p.get("fold_tokens").buffer)
         ->write(std::as_bytes(fold_toks), 0U);
     {
       std::array<U32, 1024> pos_buf{};
       for (U32 r = 0U; r < fold_total; ++r) {
-        pos_buf[r] = p.hist_offset + r;
+        pos_buf[r] = kv_start + r;
       }
       const_cast<MetalBuffer *>(p.get("mtp_attn_pos").buffer)
           ->write(std::as_bytes(std::span<const U32>(pos_buf).first(fold_total)),
@@ -4387,7 +4755,7 @@ std::optional<MtpPreparedPrime> MtpForward::prepare_prime_prefill_chunk(
     auto &prof = prime_entry->profile;
     for (const auto &patch : prof.patches) {
       const U32 val =
-          patch.position ? p.hist_offset : fold_total * patch.multiplier;
+          patch.position ? kv_start : fold_total * patch.multiplier;
       Impl::patch_u32(prof, patch.offset, patch.word, val);
     }
     Impl::patch_u32(prof, prime_entry->embed_offset, 5U, fold_total);
@@ -4407,7 +4775,8 @@ std::optional<MtpPreparedPrime> MtpForward::prepare_prime_prefill_chunk(
     if (prime_entry->has_fc_dual) {
       Impl::patch_u32(prof, prime_entry->fc_dual_offset, 2U, fold_total);
     }
-    Impl::patch_step_position(prof, prime_entry->attn_patches, p.hist_offset);
+    Impl::patch_step_position(prof, prime_entry->attn_patches, p.hist_offset,
+                              kv_start);
     prof.parameters.write("step", prof.parameter_data);
     p.reserve_and_commit_kv(fold_total);
     p.hist_offset += fold_total;
@@ -4441,19 +4810,22 @@ MetalSubmission MtpForward::fold_committed_only(
   if (p.hist_offset + c > p.max_context) {
     throw std::out_of_range("MtpForward fold exceeds max_context");
   }
+  p.ensure_kv_capacity_for_append(c);
+  const U32 kv_start = p.mtp_kv_pool->active_kv_tokens();
   const_cast<MetalBuffer *>(p.get("fold_tokens").buffer)
       ->write(std::as_bytes(committed_tokens), 0U);
   {
     std::array<U32, kMaxFoldTokens> pos_buf{};
     for (U32 r = 0U; r < c; ++r) {
-      pos_buf[r] = p.hist_offset + r;
+      pos_buf[r] = kv_start + r;
     }
     const_cast<MetalBuffer *>(p.get("mtp_attn_pos").buffer)
         ->write(std::as_bytes(std::span<const U32>(pos_buf).first(c)), 0U);
   }
 
   auto &fp = p.fold_only_profiles[cond_mode][c - 1U];
-  Impl::patch_step_position(fp.profile, fp.attn_patches, p.hist_offset);
+  Impl::patch_step_position(fp.profile, fp.attn_patches, p.hist_offset,
+                            kv_start);
   fp.profile.parameters.write("step", fp.profile.parameter_data);
 
   p.reserve_and_commit_kv(c);
@@ -4513,16 +4885,18 @@ MtpForward::prepare_propose(std::span<const std::uint32_t> committed_tokens,
   if (p.hist_offset + total_kv_append > p.max_context) {
     throw std::out_of_range("MtpForward draft chain exceeds max_context");
   }
+  p.ensure_kv_capacity_for_append(total_kv_append);
+  const U32 kv_start = p.mtp_kv_pool->active_kv_tokens();
 
   const_cast<MetalBuffer *>(p.get("fold_tokens").buffer)
       ->write(std::as_bytes(committed_tokens), 0U);
   {
     std::array<U32, kMaxDraftTokens * 16U> pos_buf{};
     for (U32 r = 0U; r < c; ++r) {
-      pos_buf[r] = p.hist_offset + r;
+      pos_buf[r] = kv_start + r;
     }
     for (U32 d = 1U; d < draft_tokens; ++d) {
-      pos_buf[d * 16U] = p.hist_offset + c + (d - 1U);
+      pos_buf[d * 16U] = kv_start + c + (d - 1U);
     }
     const_cast<MetalBuffer *>(p.get("mtp_attn_pos").buffer)
         ->write(std::as_bytes(
@@ -4541,9 +4915,10 @@ MtpForward::prepare_propose(std::span<const std::uint32_t> committed_tokens,
           : 1U;
 
   for (U32 d = 0U; d < draft_tokens; ++d) {
-    const U32 kv_pos =
+    const U32 rope_pos =
         (d == 0U) ? p.hist_offset : (p.hist_offset + c + (d - 1U));
-    Impl::patch_step_position(prof, cp.steps[d], kv_pos);
+    const U32 kv_pos = (d == 0U) ? kv_start : (kv_start + c + (d - 1U));
+    Impl::patch_step_position(prof, cp.steps[d], rope_pos, kv_pos);
 
     const PositionSamplingRow srow{
         .seed = sampling.seed,
@@ -4802,24 +5177,35 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
     std::memcpy(prof.parameter_data.data() + off, &layout_p, sizeof(layout_p));
   }
 
+  std::array<U32, 8> kv_before{};
+  for (U32 b = 0U; b < B; ++b) {
+    auto &sp = *slices[b].slot_mtp->impl_;
+    sp.rewind_speculative_tail();
+    sp.ensure_kv_capacity_for_append(fold_counts[b] +
+                                     (slices[b].draft_tokens - 1U));
+    kv_before[b] = sp.mtp_kv_pool->active_kv_tokens();
+  }
+
   {
     std::array<U32, kMaxDraftTokens * 8U * 16U> pb_pos{};
     for (U32 b = 0U; b < B; ++b) {
       for (U32 r = 0U; r < fold_counts[b]; ++r) {
-        pb_pos[b * 16U + r] = hist_before[b] + r;
+        pb_pos[b * 16U + r] = kv_before[b] + r;
       }
       Impl::patch_step_tokens_and_pos(prof, pb.d0_slot_attn[b], fold_counts[b],
-                                      hist_before[b]);
+                                      hist_before[b], kv_before[b]);
     }
     for (U32 d = 1U; d < max_k; ++d) {
       for (U32 b = 0U; b < B; ++b) {
         const bool active = (d < slices[b].draft_tokens);
         const U32 tok_d = active ? 1U : 0U;
-        const U32 pos_d =
+        const U32 rope_pos_d =
             active ? (hist_before[b] + fold_counts[b] + (d - 1U)) : 0U;
-        pb_pos[(d * 8U + b) * 16U] = pos_d;
+        const U32 kv_pos_d =
+            active ? (kv_before[b] + fold_counts[b] + (d - 1U)) : 0U;
+        pb_pos[(d * 8U + b) * 16U] = kv_pos_d;
         Impl::patch_step_tokens_and_pos(prof, pb.chain_slot_attn[d][b], tok_d,
-                                        pos_d);
+                                        rope_pos_d, kv_pos_d);
       }
     }
     const_cast<MetalBuffer *>(p.pb_get("pb_attn_pos").buffer)
@@ -4861,7 +5247,6 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
 
   for (U32 b = 0U; b < B; ++b) {
     auto &sp = *slices[b].slot_mtp->impl_;
-    sp.rewind_speculative_tail();
     sp.reserve_and_commit_kv(fold_counts[b] + (slices[b].draft_tokens - 1U));
     sp.hist_offset += fold_counts[b];
     sp.pending_trunk_valid = false;

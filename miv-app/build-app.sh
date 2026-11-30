@@ -40,7 +40,7 @@ find "$res" -type d -name __pycache__ -prune -exec rm -rf {} +
 py="$res/ModelTools/Python"
 PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONHOME="$py/cpython-3.11" \
     PYTHONPATH="$res/ModelTools:$res/BenchTools:$py/framework-mlx-base/lib/python3.11/site-packages" \
-    "$py/cpython-3.11/bin/python3" -c 'import aiohttp, httpx, mlx.core, huggingface_hub, modelscope, miv_eval; assert len(miv_eval.BENCHMARKS) == 16'
+    "$py/cpython-3.11/bin/python3" -c 'import aiohttp, httpx, mlx.core, huggingface_hub, modelscope, miv_eval; from omlx.admin.mivfp4_manager import MIVFP4Manager, _ensure_miv_tools_importable; ma, mq = _ensure_miv_tools_importable(); assert len(miv_eval.BENCHMARKS) == 16 and hasattr(ma, "write_dflash2_artifact") and hasattr(mq, "rotate_companion_dflash2_checkpoint")'
 
 cp "$project/Packaging/Info.plist" "$app/Contents/"
 cp "$repo/LICENSE" "$licenses/MIV-GPL-3.0"
