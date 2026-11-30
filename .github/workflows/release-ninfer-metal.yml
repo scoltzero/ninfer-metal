@@ -9,17 +9,17 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Display version tag (e.g. miv-v0.02)"
+        description: "Display version tag (e.g. v0.1.0)"
         required: true
-        default: "miv-v0.02"
+        default: "v0.1.0"
       codename:
         description: "Core codename (e.g. miv)"
         required: true
         default: "miv"
       semver:
-        description: "SemVer string (e.g. 0.0.2)"
+        description: "SemVer string (e.g. 0.1.0)"
         required: true
-        default: "0.0.2"
+        default: "0.1.0"
       draft_release:
         description: "Publish as draft GitHub Release"
         type: boolean

@@ -371,8 +371,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--version",
-        default="miv-v0.03",
-        help="Release display version tag (default: miv-v0.03).",
+        default="v0.1.0",
+        help="Release display version tag (default: v0.1.0).",
     )
     parser.add_argument(
         "--codename",
@@ -381,8 +381,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--semver",
-        default="0.0.3",
-        help="Core semantic version (default: 0.0.3).",
+        default="0.1.0",
+        help="Core semantic version (default: 0.1.0).",
     )
     parser.add_argument(
         "--core-abi",
