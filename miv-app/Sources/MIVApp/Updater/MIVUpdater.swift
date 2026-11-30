@@ -65,16 +65,37 @@ enum MIVReleasesChecker {
         return "0.1.0"
     }
 
+    static let minimumAppBaselineVersion = "0.1.0"
+
     static func normalizedVersion(fromTag tag: String) -> String? {
         let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
+        let raw: String
         if lower.hasPrefix("miv-v") {
-            return String(trimmed.dropFirst(5))
+            raw = String(trimmed.dropFirst(5))
+        } else if lower.hasPrefix("v"), lower.dropFirst().first?.isNumber == true {
+            raw = String(trimmed.dropFirst(1))
+        } else {
+            return nil
         }
-        if lower.hasPrefix("v"), lower.dropFirst().first?.isNumber == true {
-            return String(trimmed.dropFirst(1))
+        return normalizeLegacyTwoPartZeroPadded(raw)
+    }
+
+    /// Normalize legacy pre-0.1.0 tags like `0.03` / `0.02` / `0.01` into
+    /// proper SemVer `0.0.3` / `0.0.2` / `0.0.1` so they never sort above `0.1.0`.
+    private static func normalizeLegacyTwoPartZeroPadded(_ raw: String) -> String {
+        let splitIdx = raw.firstIndex(where: { $0 == "-" || $0 == "_" })
+        let base = splitIdx.map { String(raw[..<$0]) } ?? raw
+        let suffix = splitIdx.map { String(raw[$0...]) } ?? ""
+        let segs = base.split(separator: ".", omittingEmptySubsequences: false)
+        if segs.count == 2,
+           segs[1].count >= 2,
+           segs[1].first == "0",
+           let major = Int(segs[0]),
+           let patch = Int(segs[1]) {
+            return "\(major).0.\(patch)\(suffix)"
         }
-        return nil
+        return raw
     }
 
     static func matchesChannel(_ release: GitHubRelease, version: String, channel: MIVUpdateChannel) -> Bool {
@@ -99,7 +120,8 @@ enum MIVReleasesChecker {
     }
 
     private static func parse(_ raw: String) -> ParsedVersion {
-        let clean = raw.lowercased().replacingOccurrences(of: "miv-v", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "v "))
+        let stripped = raw.lowercased().replacingOccurrences(of: "miv-v", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "v "))
+        let clean = normalizeLegacyTwoPartZeroPadded(stripped)
         let parts = clean.split(whereSeparator: { $0 == "-" || $0 == "_" })
         let baseStr = String(parts.first ?? "")
         let nums = baseStr.split(separator: ".").map { Int($0.filter(\.isNumber)) ?? 0 }
@@ -125,6 +147,38 @@ enum MIVReleasesChecker {
         }
         if a.phaseRank != b.phaseRank { return a.phaseRank > b.phaseRank }
         return a.phaseNum > b.phaseNum
+    }
+
+    static func isAtLeastBaseline(_ version: String, baseline: String = minimumAppBaselineVersion) -> Bool {
+        !isNewer(baseline, than: version)
+    }
+
+    static func selectLatestUpdate(
+        from releases: [GitHubRelease],
+        currentVersion: String,
+        channel: MIVUpdateChannel
+    ) -> MIVAvailableUpdate? {
+        var best: MIVAvailableUpdate?
+        for rel in releases {
+            guard let ver = normalizedVersion(fromTag: rel.tag_name),
+                  isAtLeastBaseline(ver),
+                  matchesChannel(rel, version: ver, channel: channel),
+                  isNewer(ver, than: currentVersion),
+                  let dmg = matchingDMG(in: rel.assets) else { continue }
+            if let existing = best, !isNewer(ver, than: existing.version) { continue }
+            guard let html = URL(string: rel.html_url) else { continue }
+            best = MIVAvailableUpdate(
+                version: ver,
+                tagName: rel.tag_name,
+                title: (rel.name?.isEmpty == false ? rel.name! : rel.tag_name),
+                releaseNotes: rel.body ?? "",
+                htmlURL: html,
+                dmgURL: URL(string: dmg.browser_download_url),
+                dmgSize: dmg.size,
+                publishedAt: rel.published_at
+            )
+        }
+        return best
     }
 
     static func matchingDMG(in assets: [GitHubAsset]) -> GitHubAsset? {
@@ -153,26 +207,7 @@ enum MIVReleasesChecker {
             throw CoreFailure("检查更新失败（HTTP \(http.statusCode)）。")
         }
         let releases = try JSONDecoder().decode([GitHubRelease].self, from: data)
-        var best: MIVAvailableUpdate?
-        for rel in releases {
-            guard let ver = normalizedVersion(fromTag: rel.tag_name),
-                  matchesChannel(rel, version: ver, channel: channel),
-                  isNewer(ver, than: currentVersion) else { continue }
-            if let existing = best, !isNewer(ver, than: existing.version) { continue }
-            guard let html = URL(string: rel.html_url) else { continue }
-            let dmg = matchingDMG(in: rel.assets)
-            best = MIVAvailableUpdate(
-                version: ver,
-                tagName: rel.tag_name,
-                title: (rel.name?.isEmpty == false ? rel.name! : rel.tag_name),
-                releaseNotes: rel.body ?? "",
-                htmlURL: html,
-                dmgURL: dmg.flatMap { URL(string: $0.browser_download_url) },
-                dmgSize: dmg?.size,
-                publishedAt: rel.published_at
-            )
-        }
-        return best
+        return selectLatestUpdate(from: releases, currentVersion: currentVersion, channel: channel)
     }
 }
 

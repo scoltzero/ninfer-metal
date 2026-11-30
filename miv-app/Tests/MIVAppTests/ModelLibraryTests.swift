@@ -877,4 +877,70 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertFalse(nav.modelDetailActive)
         XCTAssertNil(nav.inspectedModelID)
     }
+
+    func testUpdaterBaselineV010IgnoresLegacyV003AndCoreOnlyReleases() {
+        XCTAssertEqual(MIVReleasesChecker.normalizedVersion(fromTag: "miv-v0.03"), "0.0.3")
+        XCTAssertEqual(MIVReleasesChecker.normalizedVersion(fromTag: "miv-v0.02"), "0.0.2")
+        XCTAssertEqual(MIVReleasesChecker.normalizedVersion(fromTag: "miv-v0.01"), "0.0.1")
+        XCTAssertEqual(MIVReleasesChecker.normalizedVersion(fromTag: "v0.1.0"), "0.1.0")
+        XCTAssertNil(MIVReleasesChecker.normalizedVersion(fromTag: "omlx-extend-v0.8.4"))
+
+        XCTAssertFalse(MIVReleasesChecker.isNewer("0.03", than: "0.1.0"))
+        XCTAssertFalse(MIVReleasesChecker.isNewer("miv-v0.03", than: "0.1.0"))
+        XCTAssertFalse(MIVReleasesChecker.isNewer("0.0.3", than: "0.1.0"))
+        XCTAssertFalse(MIVReleasesChecker.isNewer("0.1.0", than: "0.1.0"))
+        XCTAssertTrue(MIVReleasesChecker.isNewer("0.1.1", than: "0.1.0"))
+        XCTAssertTrue(MIVReleasesChecker.isNewer("0.2.0", than: "0.1.0"))
+
+        XCTAssertFalse(MIVReleasesChecker.isAtLeastBaseline("0.0.3"))
+        XCTAssertTrue(MIVReleasesChecker.isAtLeastBaseline("0.1.0"))
+        XCTAssertTrue(MIVReleasesChecker.isAtLeastBaseline("0.1.1"))
+
+        let legacyV003 = MIVReleasesChecker.GitHubRelease(
+            tag_name: "miv-v0.03",
+            name: "ninfer-metal miv-v0.03",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/miv-v0.03",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "ninfer-metal-miv-v0.03.tar.gz", browser_download_url: "https://example.com/core.tar.gz", size: 100)]
+        )
+        let currentV010 = MIVReleasesChecker.GitHubRelease(
+            tag_name: "v0.1.0",
+            name: "MIV v0.1.0",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/v0.1.0",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "MIV-v0.1.0-macos-arm64.dmg", browser_download_url: "https://example.com/MIV-v0.1.0-macos-arm64.dmg", size: 600)]
+        )
+        let futureCoreOnly = MIVReleasesChecker.GitHubRelease(
+            tag_name: "v0.1.1",
+            name: "MIV Core v0.1.1",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/v0.1.1",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "miv-core-v0.1.1-macos-arm64.tar.gz", browser_download_url: "https://example.com/core.tar.gz", size: 100)]
+        )
+        let futureApp = MIVReleasesChecker.GitHubRelease(
+            tag_name: "v0.1.2",
+            name: "MIV v0.1.2",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/v0.1.2",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "MIV-v0.1.2-macos-arm64.dmg", browser_download_url: "https://example.com/MIV-v0.1.2-macos-arm64.dmg", size: 650)]
+        )
+
+        XCTAssertNil(MIVReleasesChecker.selectLatestUpdate(from: [legacyV003, currentV010], currentVersion: "0.1.0", channel: .stable))
+        XCTAssertNil(MIVReleasesChecker.selectLatestUpdate(from: [legacyV003, currentV010, futureCoreOnly], currentVersion: "0.1.0", channel: .stable))
+        let picked = MIVReleasesChecker.selectLatestUpdate(from: [legacyV003, currentV010, futureCoreOnly, futureApp], currentVersion: "0.1.0", channel: .stable)
+        XCTAssertEqual(picked?.version, "0.1.2")
+        XCTAssertEqual(picked?.tagName, "v0.1.2")
+    }
 }
