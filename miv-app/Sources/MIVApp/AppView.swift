@@ -35,8 +35,8 @@ func displayRate(_ value: Double) -> String {
     value.formatted(.number.precision(.fractionLength(1))) + " tok/s"
 }
 
-// MIV uses the donor's five sidebar groups, SF symbols, toolbar title and
-// 720-pt content column. Only the outer fixed width was dropped for resizing.
+// MIV uses oMLX 0.8.4's five sidebar groups, sidebar search bar, SF symbols,
+// and toolbar title, with fluid horizontal resizing across all screens.
 struct AppView: View {
     @ObservedObject var service: CoreService
     @ObservedObject var navigation: NavigationState
@@ -44,25 +44,43 @@ struct AppView: View {
     @Environment(\.colorScheme) private var scheme
     @AppStorage(EnhancedReadability.enabledKey) private var enhancedReadability = false
 
+    @State private var settingsQuery = ""
+    @State private var highlightedSettingID: String?
+    @FocusState private var settingsSearchFocused: Bool
+    @FocusState private var settingsResultsFocused: Bool
+
     var body: some View {
         let theme = OMLXTheme.resolved(for: scheme, enhancedReadability: enhancedReadability)
+        let searchResults = SettingsSearch.results(for: settingsQuery)
+
         NavigationSplitView(columnVisibility: .constant(.all)) {
-            SettingsSidebar(selection: Binding(get: { navigation.section }, set: { if let page = $0 { navigation.section = page } }))
-                .toolbar(removing: .sidebarToggle)
-                .navigationSplitViewColumnWidth(min: 180, ideal: 195, max: 215)
+            Group {
+                if settingsQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    SettingsSidebar(selection: Binding(
+                        get: { navigation.section },
+                        set: { if let page = $0 { navigation.section = page } }
+                    ))
+                } else {
+                    SettingsSearchResults(results: searchResults, selection: $highlightedSettingID, activate: openSetting)
+                        .focused($settingsResultsFocused)
+                }
+            }
+            .toolbar(removing: .sidebarToggle)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
         } detail: {
             Group {
                 if navigation.section.fillsContentArea {
-                    page.frame(maxWidth: 720, maxHeight: .infinity, alignment: .topLeading)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    page.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(.horizontal, 6)
                         .padding(.bottom, 18)
                 } else {
                     ScrollViewReader { proxy in
                         ScrollView {
                             VStack(spacing: 0) {
                                 Color.clear.frame(height: 0).id("detailTop")
-                                page.frame(maxWidth: 720, alignment: .topLeading)
+                                page.frame(maxWidth: 1200, alignment: .topLeading)
                                     .frame(maxWidth: .infinity, alignment: .top)
+                                    .padding(.horizontal, 6)
                                     .padding(.bottom, 36)
                             }
                         }
@@ -79,6 +97,20 @@ struct AppView: View {
             .modifier(ToolbarHeightKeeper())
             .background(theme.windowBg)
         }
+        .searchable(text: $settingsQuery, placement: .sidebar,
+                    prompt: Text(String(localized: "settings.search.prompt", defaultValue: "搜索设置")))
+        .searchFocused($settingsSearchFocused)
+        .onSubmit(of: .search) {
+            openHighlightedSetting()
+        }
+        .onKeyPress(.return) {
+            guard settingsSearchFocused || settingsResultsFocused else { return .ignored }
+            openHighlightedSetting()
+            return .handled
+        }
+        .onChange(of: settingsQuery) { _, _ in
+            highlightedSettingID = nil
+        }
         .navigationSplitViewStyle(.balanced)
         .background(theme.windowBg)
         .environment(\.omlxTheme, theme)
@@ -90,6 +122,19 @@ struct AppView: View {
             MIVUpdateSheet(update: update, updater: updater)
                 .environment(\.omlxTheme, theme)
         }
+    }
+
+    private func openHighlightedSetting() {
+        let results = SettingsSearch.results(for: settingsQuery)
+        if let entry = results.first(where: { $0.id == highlightedSettingID }) ?? results.first {
+            openSetting(entry)
+        }
+    }
+
+    private func openSetting(_ entry: SettingsSearchEntry) {
+        highlightedSettingID = entry.id
+        navigation.pendingModelPage = entry.modelPage
+        navigation.section = entry.section
     }
 
     @ViewBuilder private var page: some View {

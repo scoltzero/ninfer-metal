@@ -180,7 +180,13 @@ struct MIVStatusScreen: View {
 
     var body: some View {
         let total = scope == "session" ? activity.served : activity.lifetime.usage
-        let rates = scope == "session" ? activity.session.rates : activity.lifetime.rates
+        let rates: MetricRates? = {
+            if scope == "session" {
+                return activity.sessionLast ?? (service.health != nil ? MetricRates(promptTps: 0, generationTps: 0) : nil)
+            } else {
+                return activity.lifetime.rates ?? (service.health != nil ? MetricRates(promptTps: 0, generationTps: 0) : nil)
+            }
+        }()
 
         VStack(alignment: .leading, spacing: 0) {
             MIVServerHero(service: service)
@@ -219,14 +225,16 @@ struct MIVStatusScreen: View {
             }
             .padding(.horizontal, 14)
 
-            SectionHeader(String(localized: "status.speed.section_label", defaultValue: "Average Speed"))
+            SectionHeader(scope == "session"
+                ? String(localized: "status.speed.last.section_label", defaultValue: "最近输出速度")
+                : String(localized: "status.speed.cumulative.section_label", defaultValue: "累计速度"))
             HStack(alignment: .top, spacing: 10) {
                 StatTile(
-                    label: String(localized: "status.tile.prompt_processing", defaultValue: "Prompt Processing"),
+                    label: String(localized: "status.speed.prompt_processing.tile", defaultValue: "提示词处理（不含缓存）"),
                     value: rates?.promptTps.map(displayRate) ?? "—"
                 )
                 StatTile(
-                    label: String(localized: "status.tile.token_generation", defaultValue: "Token Generation"),
+                    label: String(localized: "status.speed.token_generation", defaultValue: "Token 生成"),
                     value: rates?.generationTps.map(displayRate) ?? "—"
                 )
             }

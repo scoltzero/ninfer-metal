@@ -58,12 +58,14 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
     var engine: [String: String] = [:]
     var generation: [String: String] = [:]
     var profiles: [String: [String: String]] = [:]
+    var modelProfiles: [MIVCustomConfigPreset] = []
+    var activeProfile: MIVActiveProfileRef? = nil
     var id: String { directory + "\0" + (sourceID ?? "") }
     var apiID: String { sourceID ?? URL(fileURLWithPath: directory).lastPathComponent }
     var title: String { displayName.isEmpty ? apiID : displayName }
 
     enum CodingKeys: String, CodingKey {
-        case directory, sourceID, alias, displayName, favorite, pinned, enabled, engine, generation, profiles
+        case directory, sourceID, alias, displayName, favorite, pinned, enabled, engine, generation, profiles, modelProfiles, activeProfile
     }
 
     init(directory: String, sourceID: String? = nil) {
@@ -83,6 +85,18 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
         engine = try c.decodeIfPresent([String: String].self, forKey: .engine) ?? [:]
         generation = try c.decodeIfPresent([String: String].self, forKey: .generation) ?? [:]
         profiles = try c.decodeIfPresent([String: [String: String]].self, forKey: .profiles) ?? [:]
+        modelProfiles = try c.decodeIfPresent([MIVCustomConfigPreset].self, forKey: .modelProfiles) ?? []
+        activeProfile = try c.decodeIfPresent(MIVActiveProfileRef.self, forKey: .activeProfile)
+    }
+
+    mutating func resetToDefaults() {
+        alias = ""
+        displayName = ""
+        favorite = false
+        pinned = false
+        engine = [:]
+        generation = [:]
+        activeProfile = nil
     }
 
     var migratingLegacyANE: Self {

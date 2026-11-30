@@ -126,6 +126,7 @@ struct MIVModelsScreen: View {
                                     repack: repack,
                                     isLast: idx == rows.count - 1,
                                     isLoaded: active,
+                                    isDeleting: deletingID == item.id,
                                     isBusy: service.isChangingModels || service.isStopping || deletingID == item.id,
                                     onToggleLoad: { load in change(item, load: load) },
                                     onCancelRepack: { service.cancelRepack(for: item.directory) },
@@ -207,19 +208,13 @@ struct MIVModelsScreen: View {
                     .truncationMode(.middle)
                 if let alias = local?.alias, !alias.isEmpty {
                     Text(alias)
-                        .font(.omlxMono(DesignTokens.FontSize.caption))
-                        .foregroundStyle(theme.textSecondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(theme.codeBg, in: Capsule())
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(alias)
                 }
                 Spacer(minLength: 8)
-                if let meta, meta.hasNativeMIV {
-                    ModelFormatPill(label: ".miv", tint: theme.accent)
-                }
-                if let meta, !meta.weightFormat.isEmpty {
-                    ModelFormatPill(label: meta.weightFormat, tint: theme.textSecondary)
-                }
                 StatusPill(status: .custom(color: theme.greenDot,
                                            label: String(localized: "models.active.badge.loaded", defaultValue: "Loaded"),
                                            fillBg: true))
@@ -321,27 +316,16 @@ struct MIVModelsScreen: View {
     }
 }
 
-private struct ModelFormatPill: View {
-    let label: String
-    let tint: Color
-
-    var body: some View {
-        Text(label)
-            .font(.omlxMono(10.5, weight: .semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-            .fixedSize(horizontal: true, vertical: false)
-    }
-}
-
+// 1:1 oMLX 0.8.4 LibraryRow: star LEFT -> monochrome ModelIconTile -> title + single quiet
+// monochrome metadata line -> hover-only Copy + Trash (fixed width, zero layout shift) ->
+// crisp circular LoadToggle -> chevron.right.
 private struct MIVLibraryRow: View {
     let model: MIVLibraryModel
     let meta: MIVModelMetadata
     let repack: MIVRepackProgress?
     let isLast: Bool
     let isLoaded: Bool
+    let isDeleting: Bool
     let isBusy: Bool
     let onToggleLoad: (Bool) -> Void
     let onCancelRepack: () -> Void
@@ -352,90 +336,73 @@ private struct MIVLibraryRow: View {
 
     @Environment(\.omlxTheme) private var theme
     @State private var isHovered = false
-    @State private var copied = false
+
+    private var showsHoverActions: Bool { isHovered || isDeleting }
+
+    private var typeLabel: String {
+        if meta.isDraft {
+            return String(localized: "models.library.type.draft", defaultValue: "草稿模型")
+        }
+        switch meta.modelType {
+        case "vlm": return "VLM"
+        case "embedding": return "Embedding"
+        case "audio": return "Audio"
+        default: return "LLM"
+        }
+    }
+
+    private var metadataLineParts: [String] {
+        var parts: [String] = [typeLabel, meta.formattedSize]
+        if meta.hasNativeMIV {
+            parts.append(".miv")
+        }
+        let fmt = meta.weightFormat.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fmt.isEmpty && fmt != ".miv" {
+            parts.append(fmt)
+        }
+        if meta.isInHFCache {
+            parts.append(String(localized: "models.library.hf_cache.badge", defaultValue: "HF cache"))
+        }
+        return parts
+    }
 
     var body: some View {
         FreeRow(isLast: isLast, verticalPadding: 8) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
+                    favoriteButton
                     ModelIconTile(systemSymbol: meta.systemSymbol)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(model.title)
-                                .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
-                                .foregroundStyle(meta.capability == .unsupported ? theme.textSecondary : theme.text)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            if !model.alias.isEmpty {
-                                Text(model.alias)
-                                    .font(.omlxMono(DesignTokens.FontSize.caption))
-                                    .foregroundStyle(theme.textSecondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(theme.codeBg, in: Capsule())
-                            }
-                        }
-                        HStack(spacing: 6) {
-                            Text(meta.formattedSize)
-                                .font(.omlxMono(DesignTokens.FontSize.subheadline))
-                                .foregroundStyle(theme.textSecondary)
-                            if meta.isDraft {
-                                ModelFormatPill(label: "草稿模型", tint: Color.purple)
-                            }
-                            if meta.hasNativeMIV {
-                                ModelFormatPill(label: ".miv", tint: theme.accent)
-                            }
-                            if !meta.weightFormat.isEmpty {
-                                ModelFormatPill(label: meta.weightFormat, tint: theme.textSecondary)
-                            }
-                            capabilityBadge
-                            if meta.isInHFCache {
-                                ModelFormatPill(label: "HF Cache", tint: theme.textTertiary)
-                            }
-                        }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.title)
+                            .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                            .foregroundStyle(meta.capability == .unsupported ? theme.textSecondary : theme.text)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        details
                     }
                     Spacer(minLength: 8)
-
-                    if isHovered {
-                        Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(model.apiID, forType: .string)
-                            copied = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
-                        } label: {
-                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(copied ? theme.greenDot : theme.textSecondary)
+                    HStack(spacing: 10) {
+                        HStack(spacing: 2) {
+                            CopyIconButton(
+                                value: model.alias.isEmpty ? model.apiID : model.alias,
+                                helpText: model.alias.isEmpty
+                                    ? String(localized: "common.copy_model_id", defaultValue: "Copy model ID")
+                                    : String(localized: "models.library.copy_alias", defaultValue: "Copy alias")
+                            )
+                            removeButton
                         }
-                        .buttonStyle(.omlx(.plain, size: .small))
-                        .help(String(localized: "common.copy_model_id", defaultValue: "Copy model ID"))
+                        .opacity(showsHoverActions ? 1 : 0)
+                        .allowsHitTesting(showsHoverActions)
 
-                        Button(action: onRequestDelete) {
-                            Image(systemName: "trash")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(theme.redDot)
-                        }
-                        .buttonStyle(.omlx(.plain, size: .small))
-                        .disabled(isBusy || repack != nil)
-                        .help(String(localized: "models.library.remove.help", defaultValue: "Delete model"))
-                    }
+                        actionControl
 
-                    Button(action: onToggleFavorite) {
-                        Image(systemName: model.favorite ? "star.fill" : "star")
-                            .font(.system(size: 12))
-                            .foregroundStyle(model.favorite ? Color.orange : theme.textTertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .help(model.favorite ? "取消收藏" : "收藏")
-
-                    actionControl
-
-                    Button(action: onOpenSettings) {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(theme.textTertiary)
+                            .accessibilityHidden(true)
                     }
-                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                 }
 
                 if let repack {
@@ -451,10 +418,10 @@ private struct MIVLibraryRow: View {
                             .font(.omlxText(11))
                             .foregroundStyle(theme.textSecondary)
                             .lineLimit(1)
-                        Button("取消", action: onCancelRepack)
+                        Button(String(localized: "common.cancel", defaultValue: "取消"), action: onCancelRepack)
                             .buttonStyle(.omlx(.plain, size: .small))
                     }
-                    .padding(.leading, 42)
+                    .padding(.leading, 48)
                 }
             }
         }
@@ -467,7 +434,7 @@ private struct MIVLibraryRow: View {
                 NSPasteboard.general.setString(model.apiID, forType: .string)
             }
             if !model.alias.isEmpty {
-                Button("复制别名") {
+                Button(String(localized: "models.library.copy_alias", defaultValue: "Copy alias")) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(model.alias, forType: .string)
                 }
@@ -475,33 +442,63 @@ private struct MIVLibraryRow: View {
             if meta.capability == .needsQuantize || meta.canQuantize || meta.isDraft {
                 Button(meta.isDraft ? "前往量化草稿 (Q8 / MIVFP4)…" : "前往量化为 MIVFP4…", action: onGoQuantize)
             }
-            Button("模型设置…", action: onOpenSettings)
+            Button(String(localized: "models.library.settings.help", defaultValue: "Settings"), action: onOpenSettings)
             Button("在访达中显示") {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: model.directory)])
             }
             Divider()
-            Button("删除模型…", role: .destructive, action: onRequestDelete)
+            Button(String(localized: "models.library.remove.help", defaultValue: "Remove from disk"),
+                   role: .destructive, action: onRequestDelete)
                 .disabled(isBusy || repack != nil)
         }
     }
 
-    @ViewBuilder
-    private var capabilityBadge: some View {
-        switch meta.capability {
-        case .ready:
-            if meta.isDraft {
-                ModelFormatPill(label: "已就绪", tint: theme.greenDot)
-            }
-        case .needsRepack:
-            ModelFormatPill(label: "需重排", tint: theme.accent)
-                .help(meta.capabilityReason.isEmpty ? "点击开关将自动无损重排打包为 .miv 后运行" : meta.capabilityReason)
-        case .needsQuantize:
-            ModelFormatPill(label: "需量化", tint: Color.orange)
-                .help(meta.capabilityReason.isEmpty ? "请先前往量化模块量化为 MIVFP4 / MIVFP4e" : meta.capabilityReason)
-        case .unsupported:
-            ModelFormatPill(label: "不支持", tint: theme.redDot)
-                .help(meta.capabilityReason.isEmpty ? "当前引擎不支持此模型格式" : meta.capabilityReason)
+    private var favoriteButton: some View {
+        Button(action: onToggleFavorite) {
+            Image(systemName: model.favorite ? "star.fill" : "star")
+                .font(.system(size: 12))
+                .foregroundStyle(model.favorite ? Color.yellow : theme.textTertiary)
         }
+        .buttonStyle(.plain)
+        .help(model.favorite
+              ? String(localized: "models.library.favorite_on.help", defaultValue: "Favorite — click to remove")
+              : String(localized: "models.library.favorite_off.help", defaultValue: "Add to favorites"))
+    }
+
+    private var details: some View {
+        HStack(spacing: 0) {
+            if !model.alias.isEmpty {
+                Text(model.alias)
+                    .foregroundStyle(theme.text)
+                    .truncationMode(.middle)
+                Text(" · ").fixedSize()
+            }
+            if model.title != model.apiID {
+                Text("\(model.apiID) · ")
+                    .truncationMode(.middle)
+            }
+            Text(metadataLineParts.joined(separator: " · "))
+                .fixedSize()
+        }
+        .font(.omlxText(DesignTokens.FontSize.subheadline))
+        .foregroundStyle(theme.textSecondary)
+        .lineLimit(1)
+    }
+
+    private var removeButton: some View {
+        Button(action: onRequestDelete) {
+            if isDeleting {
+                ProgressView()
+                    .controlSize(.mini)
+            } else {
+                Image(systemName: "trash")
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.textSecondary)
+            }
+        }
+        .buttonStyle(.omlx(.plain, size: .small))
+        .disabled(isBusy || repack != nil)
+        .help(String(localized: "models.library.remove.help", defaultValue: "Remove from disk"))
     }
 
     @ViewBuilder
@@ -509,48 +506,92 @@ private struct MIVLibraryRow: View {
         if repack != nil {
             ProgressView()
                 .controlSize(.small)
-                .frame(width: 34)
+                .frame(width: 24, height: 24)
         } else {
             switch meta.capability {
             case .ready:
                 if meta.isDraft {
-                    Text("草稿已就绪")
-                        .font(.omlxText(11, weight: .medium))
-                        .foregroundStyle(theme.greenDot)
+                    Text(String(localized: "models.library.type.draft", defaultValue: "草稿模型"))
+                        .font(.omlxText(DesignTokens.FontSize.caption, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(theme.controlBg, in: Capsule())
+                        .overlay(Capsule().strokeBorder(theme.groupBorder, lineWidth: 0.5))
                 } else {
-                    Toggle("", isOn: Binding(get: { isLoaded }, set: onToggleLoad))
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .labelsHidden()
-                        .disabled(isBusy)
+                    MIVLoadToggle(
+                        isLoaded: isLoaded,
+                        isLoading: isBusy,
+                        onLoad: { onToggleLoad(true) },
+                        onUnload: { onToggleLoad(false) }
+                    )
                 }
             case .needsRepack:
-                if meta.isDraft {
-                    Button("无损重排") { onToggleLoad(true) }
-                        .buttonStyle(.omlx(.normal, size: .small))
-                        .disabled(isBusy)
-                        .help("仅无损重排为 .miv，不改动草稿权重")
-                } else {
-                    Toggle("", isOn: Binding(get: { isLoaded }, set: onToggleLoad))
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .labelsHidden()
-                        .disabled(isBusy)
-                        .help("一键运行：自动无损重排为 .miv 并启动服务")
+                Button(String(localized: "models.library.action.convert", defaultValue: "转换")) {
+                    onToggleLoad(true)
                 }
+                .buttonStyle(.omlx(.normal, size: .small))
+                .disabled(isBusy)
+                .help(meta.capabilityReason.isEmpty
+                      ? "自动无损重排打包为 .miv"
+                      : meta.capabilityReason)
             case .needsQuantize:
-                Button("去量化", action: onGoQuantize)
+                Button(String(localized: "models.library.action.quantize", defaultValue: "去量化"), action: onGoQuantize)
                     .buttonStyle(.omlx(.normal, size: .small))
                     .help(meta.capabilityReason)
             case .unsupported:
-                Toggle("", isOn: .constant(false))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .labelsHidden()
-                    .disabled(true)
+                Text(String(localized: "models.library.capability.unsupported", defaultValue: "不支持"))
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
+                    .foregroundStyle(theme.textTertiary)
                     .help(meta.capabilityReason)
             }
         }
+    }
+}
+
+/// 1:1 oMLX 0.8.4 circular SF Symbol load/unload control.
+private struct MIVLoadToggle: View {
+    let isLoaded: Bool
+    let isLoading: Bool
+    let onLoad: () -> Void
+    let onUnload: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: isLoaded ? onUnload : onLoad) {
+            Group {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: symbol)
+                        .foregroundStyle(isLoaded || isHovered ? theme.text : theme.textSecondary)
+                }
+            }
+            .font(.system(size: 17))
+            .frame(width: 24, height: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isLoading)
+        .onHover { isHovered = $0 }
+        .help(label)
+        .accessibilityLabel(Text(label))
+    }
+
+    private var symbol: String {
+        if isLoaded {
+            return isHovered ? "eject.circle.fill" : "checkmark.circle.fill"
+        }
+        return isHovered ? "arrow.up.circle.fill" : "arrow.up.circle"
+    }
+
+    private var label: String {
+        isLoaded
+            ? String(localized: "models.library.unload", defaultValue: "Unload")
+            : String(localized: "models.library.load", defaultValue: "Load")
     }
 }
 
@@ -569,6 +610,8 @@ enum ModelPage: String, CaseIterable, Identifiable {
         switch self {
         case .kvAccel:
             String(localized: "settings.miv.kv_accel.page.title", defaultValue: "KV 与预填加速")
+        case .profiles:
+            String(localized: "settings.profiles.row.title", defaultValue: "配置档")
         default:
             rawValue
         }
@@ -577,17 +620,16 @@ enum ModelPage: String, CaseIterable, Identifiable {
 
 private struct MIVModelSettings: View {
     @ObservedObject var service: CoreService
+    @EnvironmentObject private var navigation: NavigationState
     @Environment(\.omlxTheme) private var theme
     @State private var draft: MIVLibraryModel
     @State private var page: ModelPage
     @State private var message: String?
-    @State private var profile = ""
 
-    // oMLX-style preset manager state
-    @State private var customPresets: [MIVCustomConfigPreset]
-    @State private var selectedPresetToken: String = "builtin:\(MIVModelPreset.fullSpeedDFlash2.rawValue)"
-    @State private var showSavePresetInput = false
-    @State private var newPresetName = ""
+    // Global fallback profiles + top-right ... menu state
+    @State private var globalProfiles: [MIVCustomConfigPreset]
+    @State private var pendingResetAll = false
+    @State private var notImplementedMessage: String?
 
     // Collapsed-by-default advanced DisclosureGroups inside KV & Prefill Acceleration
     @State private var expandActKV = false
@@ -601,7 +643,7 @@ private struct MIVModelSettings: View {
         self.service = service
         _draft = State(initialValue: initial.migratingLegacyANE)
         _page = State(initialValue: initialPage)
-        _customPresets = State(initialValue: MIVModelPresetStore.load(from: service.defaults))
+        _globalProfiles = State(initialValue: MIVModelPresetStore.load(from: service.defaults))
         self.back = back
     }
 
@@ -747,39 +789,138 @@ private struct MIVModelSettings: View {
         return parts.joined(separator: " · ")
     }
 
+    private var serverDefaultEngine: [String: String] {
+        var eng: [String: String] = [:]
+        if let ctx = service.settings.maxContext { eng["max_context"] = String(ctx) }
+        if let conc = service.settings.maxConcurrency { eng["max_concurrency"] = String(conc) }
+        if let kv = service.settings.kvDtype, !kv.isEmpty { eng["kv_dtype"] = kv }
+        if let spec = service.settings.speculativeBackend, !spec.isEmpty, spec != "auto" {
+            eng[MIVSpecBackend.key] = spec
+        }
+        return eng
+    }
+
+    private var actionsMenu: some View {
+        Menu {
+            Button(String(localized: "settings.actions.optimal", defaultValue: "下载社区最优配置…")) {
+                notImplementedMessage = String(localized: "settings.actions.optimal.not_implemented",
+                                               defaultValue: "社区最优配置下载功能尚未实现。")
+            }
+            Button(String(localized: "settings.actions.recipe", defaultValue: "应用自定义配方…")) {
+                notImplementedMessage = String(localized: "settings.actions.recipe.not_implemented",
+                                               defaultValue: "自定义配方导入功能尚未实现。")
+            }
+            Button(String(localized: "settings.actions.submit_perf", defaultValue: "提交配置性能…")) {
+                notImplementedMessage = String(localized: "settings.actions.submit_perf.not_implemented",
+                                               defaultValue: "配置性能提交功能尚未实现。")
+            }
+            Divider()
+            Button(String(localized: "settings.actions.reset", defaultValue: "重置为默认…"), role: .destructive) {
+                pendingResetAll = true
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(theme.textSecondary)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(String(localized: "settings.actions.menu", defaultValue: "设置操作"))
+    }
+
+    @ViewBuilder
+    private var modelHeader: some View {
+        let meta = service.metadata(for: draft)
+        HStack(spacing: 12) {
+            ModelIconTile(systemSymbol: meta.systemSymbol, size: 44)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(draft.title)
+                        .font(.omlxText(DesignTokens.FontSize.title2, weight: .semibold))
+                        .foregroundStyle(theme.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    CopyIconButton(value: draft.apiID)
+                }
+                Text([draft.title != draft.apiID ? draft.apiID : nil, meta.formattedSize]
+                    .compactMap { $0 }
+                    .joined(separator: " · "))
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let model = running {
+                    Text("已加载 · " + [model.kvDtype, model.specBackend, model.maxModelLen.map { "\($0) tokens" }].compactMap { $0 }.joined(separator: " · "))
+                        .font(.omlxMono(DesignTokens.FontSize.caption))
+                        .foregroundStyle(theme.greenDot)
+                }
+            }
+            .layoutPriority(1)
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 12)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            // Top navigation header with Back button (left) + Finder & `... v` menu (right)
+            HStack(spacing: 10) {
                 Button {
                     if page == .overview { back() } else { page = .overview }
                 } label: {
-                    Label(page == .overview
-                          ? String(localized: "sidebar.models", defaultValue: "Models")
-                          : String(localized: "settings.header.back_to_model", defaultValue: "Back to Model Settings"),
-                          systemImage: "chevron.backward")
+                    if page == .overview {
+                        Label(String(localized: "sidebar.models", defaultValue: "Models"), systemImage: "chevron.backward")
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: "chevron.backward")
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(page.title)
+                                    .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
+                                    .foregroundStyle(theme.text)
+                                Text(draft.title)
+                                    .font(.omlxText(DesignTokens.FontSize.caption))
+                                    .foregroundStyle(theme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
                 }
                 .buttonStyle(.omlx(.plain, size: .small))
+
                 Spacer()
-                Button("在访达中显示") {
+
+                Button {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: draft.directory)])
+                } label: {
+                    Label("在访达中显示", systemImage: "folder")
+                        .labelStyle(.iconOnly)
                 }
-                .buttonStyle(.omlx(.normal, size: .small))
+                .buttonStyle(.omlx(.plain, size: .small))
+                .help("在访达中显示")
+
+                actionsMenu
             }
             .padding(.horizontal, 14)
-            .padding(.bottom, 8)
-
-            SectionHeader(draft.title, subtitle: draft.apiID)
-            if let model = running {
-                Text("已加载 · " + [model.kvDtype, model.specBackend, model.maxModelLen.map { "\($0) tokens" }].compactMap { $0 }.joined(separator: " · "))
-                    .font(.omlxMono(DesignTokens.FontSize.subheadline))
-                    .foregroundStyle(theme.greenDot)
-                    .padding(.horizontal, 28)
-                    .padding(.bottom, 6)
-            }
+            .padding(.bottom, 10)
 
             switch page {
             case .overview:
-                presetManagerSection
+                modelHeader
+
+                // 1:1 oMLX 0.8.4 `配置档` row directly below Model Header (neutral monochrome tile, zero purple!)
+                ListGroup {
+                    NavRow(
+                        label: String(localized: "settings.profiles.row.title", defaultValue: "配置档"),
+                        value: draft.activeProfile?.name ?? String(localized: "profile.banner.defaults.title", defaultValue: "无配置文件"),
+                        isLast: true,
+                        action: { page = .profiles }
+                    ) {
+                        ModelIconTile(systemSymbol: "square.3.layers.3d", size: 26)
+                    }
+                }
+                .padding(.bottom, 4)
 
                 SectionHeader(String(localized: "settings.basic.section", defaultValue: "Basic"))
                 ListGroup {
@@ -803,8 +944,7 @@ private struct MIVModelSettings: View {
                     pageRow(.acceleration, symbol: "bolt.fill", gradient: SquircleGradient.performance, value: specSummary)
                     pageRow(.kvAccel, symbol: "cylinder.split.1x2.fill", gradient: SquircleGradient.throughputBench, value: kvAccelSummary)
                     pageRow(.advanced, symbol: "gearshape.fill", gradient: SquircleGradient.server)
-                    pageRow(.miv, symbol: "cpu.fill", gradient: SquircleGradient.quantization)
-                    pageRow(.profiles, symbol: "square.stack.3d.up.fill", gradient: SquircleGradient.models, last: true)
+                    pageRow(.miv, symbol: "cpu.fill", gradient: SquircleGradient.quantization, last: true)
                 }
                 .padding(.top, 8)
 
@@ -845,33 +985,21 @@ private struct MIVModelSettings: View {
                 fields(ModelField.miv, title: "MIV 核心参数")
 
             case .profiles:
-                SectionHeader("生成配置", subtitle: "配置按此模型单独保存。应用配置后请保存设置并重新加载。")
-                ListGroup {
-                    Row(label: "保存当前生成参数") {
-                        HStack(spacing: 6) {
-                            TextInput(text: $profile, placeholder: "配置名称", width: .controlCompact)
-                            Button("保存配置") {
-                                do {
-                                    _ = try ModelField.typed(draft.generation, fields: ModelField.generation)
-                                    draft.profiles[profile] = draft.generation
-                                    save(reload: false)
-                                } catch { message = error.localizedDescription }
-                            }
-                            .buttonStyle(.omlx(.normal, size: .small))
-                            .disabled(profile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                    }
-                    ForEach(draft.profiles.keys.sorted(), id: \.self) { name in
-                        Row(label: name, isLast: name == draft.profiles.keys.sorted().last) {
-                            HStack(spacing: 6) {
-                                Button("应用") { draft.generation = draft.profiles[name] ?? [:]; message = "已应用到当前编辑，保存后生效。" }
-                                    .buttonStyle(.omlx(.normal, size: .small))
-                                Button("删除") { draft.profiles.removeValue(forKey: name); save(reload: false) }
-                                    .buttonStyle(.omlx(.destructive, size: .small))
-                            }
-                        }
-                    }
-                }
+                MIVProfilesSubpage(
+                    draft: $draft,
+                    globalProfiles: $globalProfiles,
+                    inheritedEngine: inheritedEngine,
+                    preferredCompanionDraftDir: preferredCompanionDraftDir,
+                    serverDefaultEngine: serverDefaultEngine,
+                    serverDefaultGeneration: service.globalGeneration,
+                    defaults: service.defaults,
+                    onPersistModel: {
+                        do { try service.saveModel(draft) }
+                        catch { message = error.localizedDescription }
+                    },
+                    onMessage: { msg in message = msg },
+                    onEditServer: { navigation.section = .server }
+                )
             }
 
             FooterBar(hint: message) {
@@ -888,6 +1016,32 @@ private struct MIVModelSettings: View {
         .onReceive(NotificationCenter.default.publisher(for: .init("MIVSelectModelPage"))) { notification in
             guard let raw = notification.object as? String, let target = ModelPage(rawValue: raw) else { return }
             page = target
+        }
+        .alert(String(localized: "common.not_implemented.title", defaultValue: "尚未实现"),
+               isPresented: Binding(get: { notImplementedMessage != nil }, set: { if !$0 { notImplementedMessage = nil } })) {
+            Button(String(localized: "common.ok", defaultValue: "好"), role: .cancel) { notImplementedMessage = nil }
+        } message: {
+            Text(notImplementedMessage ?? "")
+        }
+        .confirmationDialog(
+            String(localized: "settings.actions.reset.confirm_title", defaultValue: "重置此模型的全部设置？"),
+            isPresented: $pendingResetAll,
+            titleVisibility: .visible
+        ) {
+            Button(String(localized: "settings.actions.reset.confirm_button", defaultValue: "重置"), role: .destructive) {
+                draft.resetToDefaults()
+                do {
+                    try service.saveModel(draft)
+                    message = String(localized: "settings.actions.reset.done_msg",
+                                     defaultValue: "已重置全部单模型设置并解除配置档绑定，重新加载模型后生效。")
+                } catch {
+                    message = error.localizedDescription
+                }
+            }
+            Button(String(localized: "common.cancel", defaultValue: "取消"), role: .cancel) { pendingResetAll = false }
+        } message: {
+            Text(String(localized: "settings.actions.reset.confirm_message",
+                        defaultValue: "采样、推理加速、预填路线、KV 加速、并发/内存、别名、固定/收藏标记与配置档绑定都将恢复为默认。"))
         }
     }
 
@@ -951,183 +1105,6 @@ private struct MIVModelSettings: View {
                 mivSetting: true,
                 isLast: true) {
                 control(ModelField.memoryBudget, generation: false)
-            }
-        }
-    }
-
-    // MARK: - Overview Preset Manager (oMLX-style)
-
-    @ViewBuilder
-    private var presetManagerSection: some View {
-        let matchedHero = MIVModelPreset.matchingHero(engine: draft.engine, inherited: inheritedEngine)
-        let presetOptions: [(String, String)] = MIVModelPreset.allCases.map { ("builtin:\($0.rawValue)", $0.title) }
-            + customPresets.map { ("custom:\($0.id)", "★ \($0.name)") }
-        let selectedBuiltIn: MIVModelPreset? = selectedPresetToken.hasPrefix("builtin:")
-            ? MIVModelPreset(rawValue: String(selectedPresetToken.dropFirst("builtin:".count)))
-            : nil
-        let selectedCustom: MIVCustomConfigPreset? = selectedPresetToken.hasPrefix("custom:")
-            ? customPresets.first { $0.id == String(selectedPresetToken.dropFirst("custom:".count)) }
-            : nil
-
-        SectionHeader(
-            String(localized: "settings.miv.preset.bar.title", defaultValue: "配置预设"),
-            subtitle: String(localized: "settings.miv.preset.bar.sub",
-                             defaultValue: "一键套用 256K 全速默认预设，或切换扩展预设 / 保存你自己的自定义完整配置。")
-        ) {
-            Button(showSavePresetInput
-                   ? String(localized: "common.cancel", defaultValue: "取消")
-                   : String(localized: "settings.miv.preset.save_current", defaultValue: "+ 保存当前配置")) {
-                showSavePresetInput.toggle()
-                if !showSavePresetInput { newPresetName = "" }
-            }
-            .buttonStyle(.omlx(.normal, size: .small))
-        }
-
-        ListGroup {
-            FreeRow {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        ForEach(MIVModelPreset.heroDefaults) { preset in
-                            let isMatched = matchedHero == preset
-                            Button {
-                                preset.apply(
-                                    to: &draft.engine,
-                                    inherited: inheritedEngine,
-                                    preferredDraftDir: preferredCompanionDraftDir
-                                )
-                                selectedPresetToken = "builtin:\(preset.rawValue)"
-                                message = String(
-                                    format: String(localized: "settings.miv.kv_accel.preset.applied_msg",
-                                                   defaultValue: "已填入「%@」预设，保存并重新加载模型后生效。"),
-                                    preset.title
-                                )
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: preset == .fullSpeedDFlash2 ? "bolt.fill" : "sparkles")
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text(preset.title)
-                                        .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
-                                }
-                                .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.omlx(isMatched ? .primary : .normal, size: .regular))
-                            .help(preset.subtitle)
-                        }
-                    }
-
-                    Text(String(localized: "settings.miv.preset.hero.caption",
-                                defaultValue: "256K · 全速预填（路线A+B）· Affine4 KV，KVMem / ActKV-Lite / YaRN 默认关闭可按需开启"))
-                        .font(.omlxText(11.5))
-                        .foregroundStyle(theme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            Row(label: String(localized: "settings.miv.preset.picker.label", defaultValue: "快速套用预设"),
-                sublabel: selectedBuiltIn?.subtitle
-                    ?? selectedCustom.map {
-                        String(format: String(localized: "settings.miv.preset.custom.sub_fmt",
-                                              defaultValue: "自定义完整配置（包含 %lld 项引擎参数与 %lld 项生成参数）。"),
-                               $0.engine.count, $0.generation.count)
-                    },
-                isLast: !showSavePresetInput && customPresets.isEmpty) {
-                HStack(spacing: 6) {
-                    Popup(selection: $selectedPresetToken, width: 280, options: presetOptions)
-                    Button(String(localized: "settings.miv.preset.apply", defaultValue: "应用")) {
-                        if let builtIn = selectedBuiltIn {
-                            builtIn.apply(
-                                to: &draft.engine,
-                                inherited: inheritedEngine,
-                                preferredDraftDir: preferredCompanionDraftDir
-                            )
-                            message = String(
-                                format: String(localized: "settings.miv.kv_accel.preset.applied_msg",
-                                               defaultValue: "已填入「%@」预设，保存并重新加载模型后生效。"),
-                                builtIn.title
-                            )
-                        } else if let custom = selectedCustom {
-                            custom.apply(to: &draft)
-                            message = String(
-                                format: String(localized: "settings.miv.preset.custom.applied_msg",
-                                               defaultValue: "已应用自定义预设「%@」，保存并重新加载模型后生效。"),
-                                custom.name
-                            )
-                        }
-                    }
-                    .buttonStyle(.omlx(.primary, size: .small))
-                }
-            }
-
-            if showSavePresetInput {
-                Row(label: String(localized: "settings.miv.preset.save_row.label", defaultValue: "新预设名称"),
-                    sublabel: String(localized: "settings.miv.preset.save_row.sub",
-                                     defaultValue: "保存当前模型的全部引擎与生成参数，供跨模型一键复用。"),
-                    isLast: customPresets.isEmpty) {
-                    HStack(spacing: 6) {
-                        TextInput(text: $newPresetName,
-                                  placeholder: String(localized: "settings.miv.preset.save_row.placeholder",
-                                                      defaultValue: "如：代码日常 256K"),
-                                  width: .controlMedium)
-                        Button(String(localized: "settings.miv.preset.save_btn", defaultValue: "保存")) {
-                            do {
-                                let saved = try MIVModelPresetStore.save(
-                                    name: newPresetName,
-                                    engine: draft.engine,
-                                    generation: draft.generation,
-                                    to: service.defaults
-                                )
-                                customPresets = saved
-                                if let created = saved.first(where: { $0.name == newPresetName.trimmingCharacters(in: .whitespacesAndNewlines) }) {
-                                    selectedPresetToken = "custom:\(created.id)"
-                                }
-                                message = String(
-                                    format: String(localized: "settings.miv.preset.saved_msg",
-                                                   defaultValue: "已保存自定义预设「%@」。"),
-                                    newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
-                                )
-                                newPresetName = ""
-                                showSavePresetInput = false
-                            } catch {
-                                message = error.localizedDescription
-                            }
-                        }
-                        .buttonStyle(.omlx(.primary, size: .small))
-                        .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-            }
-
-            ForEach(customPresets) { preset in
-                Row(label: preset.name,
-                    sublabel: String(format: String(localized: "settings.miv.preset.custom.row_sub",
-                                                    defaultValue: "已保存预设 · %lld 项引擎参数 · %lld 项生成参数"),
-                                     preset.engine.count, preset.generation.count),
-                    isLast: preset.id == customPresets.last?.id) {
-                    HStack(spacing: 6) {
-                        Button(String(localized: "settings.miv.preset.apply", defaultValue: "应用")) {
-                            preset.apply(to: &draft)
-                            selectedPresetToken = "custom:\(preset.id)"
-                            message = String(
-                                format: String(localized: "settings.miv.preset.custom.applied_msg",
-                                               defaultValue: "已应用自定义预设「%@」，保存并重新加载模型后生效。"),
-                                preset.name
-                            )
-                        }
-                        .buttonStyle(.omlx(.normal, size: .small))
-                        Button(String(localized: "settings.miv.preset.delete", defaultValue: "删除")) {
-                            customPresets = MIVModelPresetStore.delete(id: preset.id, from: service.defaults)
-                            if selectedPresetToken == "custom:\(preset.id)" {
-                                selectedPresetToken = "builtin:\(MIVModelPreset.fullSpeedDFlash2.rawValue)"
-                            }
-                            message = String(
-                                format: String(localized: "settings.miv.preset.deleted_msg",
-                                               defaultValue: "已删除自定义预设「%@」。"),
-                                preset.name
-                            )
-                        }
-                        .buttonStyle(.omlx(.destructive, size: .small))
-                    }
-                }
             }
         }
     }
@@ -1612,7 +1589,10 @@ private struct MIVModelSettings: View {
             draft.generation.removeValue(forKey: "reasoning_effort")
             keys = ModelField.advanced
         case .miv: keys = ModelField.miv
-        case .profiles: profile = ""; return
+        case .profiles:
+            draft.activeProfile = nil
+            message = String(localized: "profile.banner.detached_msg", defaultValue: "已解除配置档绑定，当前参数保留在模型编辑中。")
+            return
         }
         for field in keys { draft.engine.removeValue(forKey: field.id) }
         message = "当前分栏已恢复继承，保存后生效。"

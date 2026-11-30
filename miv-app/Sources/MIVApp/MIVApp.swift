@@ -105,7 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc func showWindow() {
         if window == nil {
-            let frame = NSRect(x: 0, y: 0, width: 920, height: 600)
+            let frame = NSRect(x: 0, y: 0, width: 960, height: 640)
             let main = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                 backing: .buffered, defer: false)
             main.identifier = .init("MIVMain")
@@ -113,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             main.toolbarStyle = .unified
             main.isReleasedWhenClosed = false
             main.collectionBehavior.insert(.fullScreenPrimary)
-            main.contentMinSize = .init(width: 680, height: 460)
+            main.contentMinSize = .init(width: 720, height: 500)
             let content = NSHostingView(rootView: AppView(service: service, navigation: navigation).environmentObject(activity))
             content.sizingOptions = []
             main.contentView = content
@@ -253,7 +253,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         line("预填充 Tokens   " + CountFormat.compact(Int(exactly: activity.served.prompt)), in: stats)
         line("生成 Tokens   " + CountFormat.compact(Int(exactly: activity.served.output)), in: stats)
         line("缓存 Tokens   " + CountFormat.compact(Int(exactly: activity.served.cached)), in: stats)
-        if let rate = activity.live?.generationTps { line("当前输出   " + displayRate(rate), in: stats) }
+        if let rate = activity.sessionLast?.generationTps { line("最近输出   " + displayRate(rate), in: stats) }
+        if let allRate = activity.lifetime.rates?.generationTps { line("累计速度   " + displayRate(allRate), in: stats) }
         stats.addItem(.separator())
         line("本机累计观测", in: stats)
         line("请求   " + CountFormat.compact(Int(exactly: activity.lifetime.usage.requests)), in: stats)

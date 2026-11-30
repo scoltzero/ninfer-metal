@@ -318,11 +318,16 @@ final class ModelLibraryTests: XCTestCase {
             XCTAssertFalse(matches.isEmpty, "SettingsSearch should index \(query) -> KV Acceleration")
         }
 
-        // Verify memory_budget_gb, concurrency, and hero presets route to outer overview; zero deleted 内存与缓存 page entries.
+        // Verify memory_budget_gb, concurrency, and hero presets route to outer overview; profiles route to profiles; zero deleted 内存与缓存 page entries.
         for overviewQuery in ["memory_budget_gb", "并发数", "全速 DFlash2", "全速 MTP"] {
             XCTAssertFalse(SettingsSearch.results(for: overviewQuery).filter {
                 $0.section == .models && $0.modelPage == ModelPage.overview.rawValue
             }.isEmpty, "SettingsSearch should index \(overviewQuery) -> overview")
+        }
+        for profileQuery in ["配置档", "Profiles", "模型配置文件", "全局配置文件"] {
+            XCTAssertFalse(SettingsSearch.results(for: profileQuery).filter {
+                $0.section == .models && $0.modelPage == ModelPage.profiles.rawValue
+            }.isEmpty, "SettingsSearch should index \(profileQuery) -> profiles")
         }
         XCTAssertTrue(SettingsSearch.results(for: "内存与缓存").filter {
             $0.modelPage == "内存与缓存"
@@ -720,5 +725,91 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertNotNil(
             MIVKVAccelValidation.detailedWarning(engine: ["max_context": "-1"])
         )
+    }
+
+    @MainActor func testModelProfilesGlobalFallbackCRUDAndResetToDefaults() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var model = MIVLibraryModel(directory: "/models/Qwen3.8-27B-MIVFP4e")
+        model.displayName = "Qwen 3.8 27B"
+        model.alias = "qwen-fast"
+        model.favorite = true
+        model.pinned = true
+        MIVModelPreset.fullSpeedDFlash2.apply(to: &model.engine)
+        model.generation = ["temperature": "0.3", "top_p": "0.9", "max_tokens": "4096"]
+
+        // Model-specific profiles (PRIMARY): add, rename, duplicate rejection, update, apply, delete, persist.
+        let p1 = try MIVModelPresetStore.saveModelProfile(
+            name: "Coding Fast",
+            engine: model.engine,
+            generation: model.generation,
+            into: &model.modelProfiles
+        )
+        let p2 = try MIVModelPresetStore.saveModelProfile(
+            name: "Creative",
+            engine: ["max_context": "262144", "kv_dtype": "affine4_g128"],
+            generation: ["temperature": "0.9"],
+            into: &model.modelProfiles
+        )
+        XCTAssertEqual(model.modelProfiles.map(\.name), ["Coding Fast", "Creative"])
+
+        let renamed = try MIVModelPresetStore.renameModelProfile(id: p1.id, to: "Coding 256K", in: &model.modelProfiles)
+        XCTAssertEqual(renamed.name, "Coding 256K")
+        XCTAssertThrowsError(try MIVModelPresetStore.renameModelProfile(id: p1.id, to: "creative", in: &model.modelProfiles))
+
+        let updated = try MIVModelPresetStore.updateModelProfile(
+            id: p2.id,
+            engine: ["max_context": "524288", "kv_dtype": "affine4_g128"],
+            generation: ["temperature": "1.1"],
+            in: &model.modelProfiles
+        )
+        XCTAssertEqual(updated.engine["max_context"], "524288")
+        XCTAssertEqual(updated.generation["temperature"], "1.1")
+
+        model.activeProfile = MIVActiveProfileRef(scope: .model, id: p1.id, name: renamed.name)
+
+        // Persist through CoreService and verify JSON round-trip preserves modelProfiles + activeProfile.
+        let service = CoreService(defaults: defaults)
+        try service.saveModel(model)
+        let restored = try XCTUnwrap(CoreService(defaults: defaults).modelLibrary.first)
+        XCTAssertEqual(restored.modelProfiles.count, 2)
+        XCTAssertEqual(restored.activeProfile, MIVActiveProfileRef(scope: .model, id: p1.id, name: "Coding 256K"))
+
+        // Global fallback profiles: save, rename, update, delete.
+        let globals = try MIVModelPresetStore.save(
+            name: "Global Default",
+            engine: ["max_context": "262144"],
+            generation: ["temperature": "0.7"],
+            to: defaults
+        )
+        let gid = try XCTUnwrap(globals.first?.id)
+        let renamedGlobals = try MIVModelPresetStore.rename(id: gid, to: "Global Balanced", in: defaults)
+        XCTAssertEqual(renamedGlobals.first?.name, "Global Balanced")
+        let updatedGlobals = try MIVModelPresetStore.update(
+            id: gid,
+            engine: ["max_context": "524288"],
+            generation: ["temperature": "0.5"],
+            in: defaults
+        )
+        XCTAssertEqual(updatedGlobals.first?.engine["max_context"], "524288")
+        XCTAssertTrue(MIVModelPresetStore.delete(id: gid, from: defaults).isEmpty)
+
+        // Delete model profile + resetToDefaults restores clean defaults & detaches activeProfile.
+        var editable = restored
+        MIVModelPresetStore.deleteModelProfile(id: p2.id, from: &editable.modelProfiles)
+        XCTAssertEqual(editable.modelProfiles.count, 1)
+
+        editable.resetToDefaults()
+        XCTAssertEqual(editable.directory, "/models/Qwen3.8-27B-MIVFP4e")
+        XCTAssertEqual(editable.alias, "")
+        XCTAssertEqual(editable.displayName, "")
+        XCTAssertFalse(editable.favorite)
+        XCTAssertFalse(editable.pinned)
+        XCTAssertTrue(editable.engine.isEmpty)
+        XCTAssertTrue(editable.generation.isEmpty)
+        XCTAssertNil(editable.activeProfile)
+        XCTAssertEqual(editable.modelProfiles.count, 1)
     }
 }

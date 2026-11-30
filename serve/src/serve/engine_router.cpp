@@ -2,10 +2,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <stdexcept>
 #include <utility>
 
 namespace omlx::m5::serve {
+namespace {
+
+std::atomic<std::uint64_t> g_speed_metric_update_seq{0};
+
+} // namespace
 
 struct RequestStream::State {
   std::mutex mutex;
@@ -14,6 +20,13 @@ struct RequestStream::State {
   bool closed = false;
   bool local_stopped = false;
   bool metric_finalized = false;
+  std::uint64_t prompt_tokens = 0;
+  std::uint64_t generated_tokens = 0;
+  std::optional<std::uint64_t> prefix_restored_tokens;
+  std::chrono::steady_clock::time_point submit_time{};
+  bool has_first_token = false;
+  std::chrono::steady_clock::time_point first_token_time{};
+  std::chrono::steady_clock::time_point last_token_time{};
   std::vector<std::vector<std::int32_t>> stop_token_seqs;
   std::size_t max_stop_len = 0;
   std::vector<std::int32_t> pending_tokens;
@@ -160,6 +173,8 @@ RequestStream EngineRouter::submit(SubmitRequest request) {
   }
 
   const std::uint64_t prompt_count = request.prompt_tokens.size();
+  state->prompt_tokens = prompt_count;
+  state->submit_time = std::chrono::steady_clock::now();
 
   std::uint64_t request_id = 0;
   {
@@ -201,6 +216,9 @@ void EngineRouter::unregister_stream(std::uint64_t request_id) {
     std::lock_guard lock(state->mutex);
     if (!state->metric_finalized) {
       state->metric_finalized = true;
+      finalize_request_speed_metrics_locked(
+          *state, EventKind::aborted, state->prefix_restored_tokens,
+          std::chrono::steady_clock::now());
       active_streams_.fetch_sub(1, std::memory_order_acq_rel);
       requests_cancelled_.fetch_add(1, std::memory_order_relaxed);
       decremented = true;
@@ -357,7 +375,20 @@ void EngineRouter::dispatch_event(TokenEvent event) {
       return;
     }
 
+    if (event.request_stats.has_value()) {
+      state->prefix_restored_tokens =
+          event.request_stats->prefix_restored_tokens;
+    }
+
     if (event.kind == EventKind::tokens) {
+      const auto now = std::chrono::steady_clock::now();
+      if (!event.tokens.empty()) {
+        if (!state->has_first_token) {
+          state->has_first_token = true;
+          state->first_token_time = now;
+        }
+        state->last_token_time = now;
+      }
       std::vector<std::int32_t> ready;
       ready.reserve(event.tokens.size());
       for (const std::int32_t tok : event.tokens) {
@@ -381,6 +412,7 @@ void EngineRouter::dispatch_event(TokenEvent event) {
                        state->pending_tokens.end());
           state->pending_tokens.clear();
           if (!ready.empty()) {
+            state->generated_tokens += ready.size();
             generated_tokens_total_.fetch_add(ready.size(),
                                               std::memory_order_relaxed);
             state->events.push_back(TokenEvent{
@@ -398,6 +430,9 @@ void EngineRouter::dispatch_event(TokenEvent event) {
           state->closed = true;
           if (!state->metric_finalized) {
             state->metric_finalized = true;
+            finalize_request_speed_metrics_locked(
+                *state, EventKind::finished, state->prefix_restored_tokens,
+                now);
             active_streams_.fetch_sub(1, std::memory_order_acq_rel);
             requests_succeeded_.fetch_add(1, std::memory_order_relaxed);
             decremented = true;
@@ -421,6 +456,7 @@ void EngineRouter::dispatch_event(TokenEvent event) {
       }
 
       if (!trigger_cancel && !ready.empty()) {
+        state->generated_tokens += ready.size();
         generated_tokens_total_.fetch_add(ready.size(),
                                           std::memory_order_relaxed);
         state->events.push_back(TokenEvent{
@@ -430,8 +466,15 @@ void EngineRouter::dispatch_event(TokenEvent event) {
         });
       }
     } else {
+      const auto now = std::chrono::steady_clock::now();
       // Terminal event from backend: flush any held-back non-matching tokens.
       if (!state->pending_tokens.empty()) {
+        if (!state->has_first_token) {
+          state->has_first_token = true;
+          state->first_token_time = now;
+        }
+        state->last_token_time = now;
+        state->generated_tokens += state->pending_tokens.size();
         generated_tokens_total_.fetch_add(state->pending_tokens.size(),
                                           std::memory_order_relaxed);
         state->events.push_back(TokenEvent{
@@ -443,6 +486,8 @@ void EngineRouter::dispatch_event(TokenEvent event) {
       }
       if (!state->metric_finalized) {
         state->metric_finalized = true;
+        finalize_request_speed_metrics_locked(
+            *state, event.kind, state->prefix_restored_tokens, now);
         active_streams_.fetch_sub(1, std::memory_order_acq_rel);
         decremented = true;
         switch (event.kind) {
@@ -503,6 +548,79 @@ std::string EngineRouter::backend_mode() const {
   return backend_->backend_mode();
 }
 
+void EngineRouter::finalize_request_speed_metrics_locked(
+    RequestStream::State &state, EventKind terminal_kind,
+    std::optional<std::uint64_t> prefix_restored_override,
+    std::chrono::steady_clock::time_point now) {
+  if (terminal_kind == EventKind::failed) {
+    return;
+  }
+  if (terminal_kind != EventKind::finished && state.generated_tokens == 0) {
+    return;
+  }
+
+  constexpr double kMinSeconds = 1e-6;
+  const std::uint64_t cached_tokens = prefix_restored_override.value_or(0ULL);
+  const std::uint64_t uncached_prompt =
+      state.prompt_tokens > cached_tokens
+          ? (state.prompt_tokens - cached_tokens)
+          : 0ULL;
+
+  const auto prefill_end = state.has_first_token ? state.first_token_time : now;
+  double prefill_seconds =
+      std::chrono::duration<double>(prefill_end - state.submit_time).count();
+  if (!std::isfinite(prefill_seconds) || prefill_seconds < kMinSeconds) {
+    prefill_seconds = kMinSeconds;
+  }
+
+  double decode_seconds = 0.0;
+  bool record_gen = false;
+  if (state.generated_tokens > 0 && state.has_first_token) {
+    const auto decode_end =
+        now >= state.last_token_time ? now : state.last_token_time;
+    double raw_decode =
+        std::chrono::duration<double>(decode_end - state.first_token_time)
+            .count();
+    if (!std::isfinite(raw_decode) || raw_decode <= 0.0) {
+      raw_decode = 0.0;
+    }
+    if (state.generated_tokens == 1 && raw_decode < 1e-4) {
+      double total_elapsed =
+          std::chrono::duration<double>(decode_end - state.submit_time).count();
+      if (!std::isfinite(total_elapsed) || total_elapsed < kMinSeconds) {
+        total_elapsed = kMinSeconds;
+      }
+      decode_seconds = total_elapsed;
+    } else {
+      decode_seconds = std::max(raw_decode, kMinSeconds);
+    }
+    record_gen = true;
+  }
+
+  std::lock_guard lock(speed_metrics_mutex_);
+  if (uncached_prompt > 0) {
+    const double prompt_tps =
+        static_cast<double>(uncached_prompt) / prefill_seconds;
+    if (std::isfinite(prompt_tps) && prompt_tps >= 0.0) {
+      uncached_prompt_tokens_total_ += uncached_prompt;
+      active_prompt_seconds_total_ += prefill_seconds;
+      last_prompt_tps_ = prompt_tps;
+      last_prompt_update_seq_ =
+          g_speed_metric_update_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+  }
+  if (record_gen) {
+    const double gen_tps =
+        static_cast<double>(state.generated_tokens) / decode_seconds;
+    if (std::isfinite(gen_tps) && gen_tps >= 0.0) {
+      active_generation_seconds_total_ += decode_seconds;
+      last_generation_tps_ = gen_tps;
+      last_generation_update_seq_ =
+          g_speed_metric_update_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+  }
+}
+
 RouterMetricsSnapshot EngineRouter::metrics_snapshot() const {
   RouterMetricsSnapshot snap{
       .requests_total = requests_total_.load(std::memory_order_relaxed),
@@ -515,6 +633,16 @@ RouterMetricsSnapshot EngineRouter::metrics_snapshot() const {
       .prompt_tokens_total =
           prompt_tokens_total_.load(std::memory_order_relaxed),
   };
+  {
+    std::lock_guard lock(speed_metrics_mutex_);
+    snap.uncached_prompt_tokens_total = uncached_prompt_tokens_total_;
+    snap.active_prompt_seconds_total = active_prompt_seconds_total_;
+    snap.active_generation_seconds_total = active_generation_seconds_total_;
+    snap.last_prompt_tps = last_prompt_tps_;
+    snap.last_generation_tps = last_generation_tps_;
+    snap.last_prompt_update_seq = last_prompt_update_seq_;
+    snap.last_generation_update_seq = last_generation_update_seq_;
+  }
   try {
     snap.capacity = backend_->capacity();
     snap.engine_stats = backend_->stats();

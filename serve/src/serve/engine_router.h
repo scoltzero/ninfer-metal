@@ -29,6 +29,13 @@ struct RouterMetricsSnapshot {
   std::uint64_t active_requests = 0;
   std::uint64_t generated_tokens_total = 0;
   std::uint64_t prompt_tokens_total = 0;
+  std::uint64_t uncached_prompt_tokens_total = 0;
+  double active_prompt_seconds_total = 0.0;
+  double active_generation_seconds_total = 0.0;
+  double last_prompt_tps = 0.0;
+  double last_generation_tps = 0.0;
+  std::uint64_t last_prompt_update_seq = 0;
+  std::uint64_t last_generation_update_seq = 0;
   CapacityReport capacity;
   StatsReport engine_stats;
   bool backend_healthy = true;
@@ -129,6 +136,10 @@ private:
   void dispatch_event(TokenEvent event);
   void fail_all_streams(std::string_view error_msg);
   void notify_activity_changed();
+  void finalize_request_speed_metrics_locked(
+      RequestStream::State &state, EventKind terminal_kind,
+      std::optional<std::uint64_t> prefix_restored_override,
+      std::chrono::steady_clock::time_point now);
 
   std::shared_ptr<ServeBackend> backend_;
   std::vector<std::int32_t> default_eos_token_ids_;
@@ -152,6 +163,15 @@ private:
   std::atomic<std::uint64_t> active_streams_{0};
   std::atomic<std::uint64_t> generated_tokens_total_{0};
   std::atomic<std::uint64_t> prompt_tokens_total_{0};
+
+  mutable std::mutex speed_metrics_mutex_;
+  std::uint64_t uncached_prompt_tokens_total_ = 0;
+  double active_prompt_seconds_total_ = 0.0;
+  double active_generation_seconds_total_ = 0.0;
+  double last_prompt_tps_ = 0.0;
+  double last_generation_tps_ = 0.0;
+  std::uint64_t last_prompt_update_seq_ = 0;
+  std::uint64_t last_generation_update_seq_ = 0;
 };
 
 } // namespace omlx::m5::serve

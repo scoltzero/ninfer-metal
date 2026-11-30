@@ -586,6 +586,32 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
         }
     }
 
+    var chipTitle: String {
+        switch self {
+        case .fullSpeedDFlash2:
+            String(localized: "settings.miv.preset.chip.full_speed_dflash2",
+                   defaultValue: "全速 DFlash2 (256K)")
+        case .fullSpeedMTP:
+            String(localized: "settings.miv.preset.chip.full_speed_mtp",
+                   defaultValue: "全速 MTP (256K)")
+        case .longContext512K:
+            String(localized: "settings.miv.preset.chip.long_512k",
+                   defaultValue: "512K 长上下文")
+        case .extreme1MKvMem:
+            String(localized: "settings.miv.preset.chip.extreme_1m_kvmem",
+                   defaultValue: "1M 极限上下文")
+        case .strictNativeLossless:
+            String(localized: "settings.miv.preset.chip.strict_native_lossless",
+                   defaultValue: "严格原生无损 (BF16)")
+        }
+    }
+
+    func previewEngine(preferredDraftDir: String? = nil) -> [String: String] {
+        var eng: [String: String] = [:]
+        apply(to: &eng, inherited: [:], preferredDraftDir: preferredDraftDir)
+        return eng
+    }
+
     var subtitle: String {
         switch self {
         case .fullSpeedDFlash2:
@@ -719,7 +745,19 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
     }
 }
 
-struct MIVCustomConfigPreset: Codable, Equatable, Identifiable {
+enum MIVProfileScope: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case preset
+    case model
+    case global
+}
+
+struct MIVActiveProfileRef: Codable, Equatable, Hashable, Sendable {
+    var scope: MIVProfileScope
+    var id: String
+    var name: String
+}
+
+struct MIVCustomConfigPreset: Codable, Equatable, Identifiable, Sendable {
     var id: String
     var name: String
     var engine: [String: String]
@@ -747,19 +785,9 @@ struct MIVCustomConfigPreset: Codable, Equatable, Identifiable {
 enum MIVModelPresetStore {
     static let defaultsKey = "mivModelConfigPresets"
 
-    static func load(from defaults: UserDefaults) -> [MIVCustomConfigPreset] {
-        guard let data = defaults.data(forKey: defaultsKey),
-              let decoded = try? JSONDecoder().decode([MIVCustomConfigPreset].self, from: data) else {
-            return []
-        }
-        return decoded.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
-
-    @discardableResult
-    static func save(name: String,
-                     engine: [String: String],
-                     generation: [String: String] = [:],
-                     to defaults: UserDefaults) throws -> [MIVCustomConfigPreset] {
+    private static func validateAndClean(name: String,
+                                         engine: [String: String],
+                                         generation: [String: String]) throws -> (name: String, engine: [String: String], generation: [String: String]) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw CoreFailure(String(localized: "settings.miv.preset.error.empty_name",
@@ -775,30 +803,131 @@ enum MIVModelPresetStore {
         if let kvErr = MIVKVAccelValidation.warning(engine: cleanedEngine) {
             throw CoreFailure(kvErr)
         }
+        return (trimmed, cleanedEngine, cleanedGeneration)
+    }
 
-        var existing = load(from: defaults)
-        if let idx = existing.firstIndex(where: { $0.name == trimmed }) {
-            existing[idx] = MIVCustomConfigPreset(id: existing[idx].id,
-                                                  name: trimmed,
-                                                  engine: cleanedEngine,
-                                                  generation: cleanedGeneration)
-        } else {
-            existing.append(MIVCustomConfigPreset(name: trimmed,
-                                                  engine: cleanedEngine,
-                                                  generation: cleanedGeneration))
+    // MARK: - Global Profiles (Fallback, UserDefaults-backed)
+
+    static func load(from defaults: UserDefaults) -> [MIVCustomConfigPreset] {
+        guard let data = defaults.data(forKey: defaultsKey),
+              let decoded = try? JSONDecoder().decode([MIVCustomConfigPreset].self, from: data) else {
+            return []
         }
-        existing.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return decoded.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    @discardableResult
+    static func save(name: String,
+                     engine: [String: String],
+                     generation: [String: String] = [:],
+                     to defaults: UserDefaults) throws -> [MIVCustomConfigPreset] {
+        var existing = load(from: defaults)
+        _ = try saveModelProfile(name: name, engine: engine, generation: generation, into: &existing)
+        defaults.set(try JSONEncoder().encode(existing), forKey: defaultsKey)
+        return existing
+    }
+
+    @discardableResult
+    static func update(id: String,
+                       engine: [String: String],
+                       generation: [String: String] = [:],
+                       in defaults: UserDefaults) throws -> [MIVCustomConfigPreset] {
+        var existing = load(from: defaults)
+        _ = try updateModelProfile(id: id, engine: engine, generation: generation, in: &existing)
+        defaults.set(try JSONEncoder().encode(existing), forKey: defaultsKey)
+        return existing
+    }
+
+    @discardableResult
+    static func rename(id: String,
+                       to newName: String,
+                       in defaults: UserDefaults) throws -> [MIVCustomConfigPreset] {
+        var existing = load(from: defaults)
+        _ = try renameModelProfile(id: id, to: newName, in: &existing)
         defaults.set(try JSONEncoder().encode(existing), forKey: defaultsKey)
         return existing
     }
 
     @discardableResult
     static func delete(id: String, from defaults: UserDefaults) -> [MIVCustomConfigPreset] {
-        let remaining = load(from: defaults).filter { $0.id != id }
+        var remaining = load(from: defaults)
+        deleteModelProfile(id: id, from: &remaining)
         if let data = try? JSONEncoder().encode(remaining) {
             defaults.set(data, forKey: defaultsKey)
         }
         return remaining
+    }
+
+    // MARK: - Per-Model Profiles (PRIMARY, stored on MIVLibraryModel.modelProfiles)
+
+    @discardableResult
+    static func saveModelProfile(name: String,
+                                 engine: [String: String],
+                                 generation: [String: String] = [:],
+                                 into list: inout [MIVCustomConfigPreset]) throws -> MIVCustomConfigPreset {
+        let cleaned = try validateAndClean(name: name, engine: engine, generation: generation)
+        let saved: MIVCustomConfigPreset
+        if let idx = list.firstIndex(where: { $0.name == cleaned.name }) {
+            saved = MIVCustomConfigPreset(id: list[idx].id,
+                                          name: cleaned.name,
+                                          engine: cleaned.engine,
+                                          generation: cleaned.generation)
+            list[idx] = saved
+        } else {
+            saved = MIVCustomConfigPreset(name: cleaned.name,
+                                          engine: cleaned.engine,
+                                          generation: cleaned.generation)
+            list.append(saved)
+        }
+        list.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return saved
+    }
+
+    @discardableResult
+    static func updateModelProfile(id: String,
+                                   engine: [String: String],
+                                   generation: [String: String] = [:],
+                                   in list: inout [MIVCustomConfigPreset]) throws -> MIVCustomConfigPreset {
+        guard let idx = list.firstIndex(where: { $0.id == id }) else {
+            throw CoreFailure(String(localized: "settings.miv.preset.error.not_found",
+                                     defaultValue: "未找到指定的配置档。"))
+        }
+        let cleaned = try validateAndClean(name: list[idx].name, engine: engine, generation: generation)
+        let updated = MIVCustomConfigPreset(id: list[idx].id,
+                                            name: cleaned.name,
+                                            engine: cleaned.engine,
+                                            generation: cleaned.generation)
+        list[idx] = updated
+        return updated
+    }
+
+    @discardableResult
+    static func renameModelProfile(id: String,
+                                   to newName: String,
+                                   in list: inout [MIVCustomConfigPreset]) throws -> MIVCustomConfigPreset {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw CoreFailure(String(localized: "settings.miv.preset.error.empty_name",
+                                     defaultValue: "请输入配置预设名称。"))
+        }
+        guard let idx = list.firstIndex(where: { $0.id == id }) else {
+            throw CoreFailure(String(localized: "settings.miv.preset.error.not_found",
+                                     defaultValue: "未找到指定的配置档。"))
+        }
+        if list.contains(where: { $0.id != id && $0.name.localizedCaseInsensitiveCompare(trimmed) == .orderedSame }) {
+            throw CoreFailure(String(localized: "settings.miv.preset.error.duplicate_name",
+                                     defaultValue: "已存在同名配置档，请使用其他名称。"))
+        }
+        var updated = list[idx]
+        updated.name = trimmed
+        updated.updatedAt = Date()
+        list[idx] = updated
+        list.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return updated
+    }
+
+    static func deleteModelProfile(id: String, from list: inout [MIVCustomConfigPreset]) {
+        list.removeAll { $0.id == id }
     }
 }
 

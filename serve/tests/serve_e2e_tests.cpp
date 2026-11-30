@@ -5967,6 +5967,302 @@ void test_anthropic_and_chat_system_message_normalization() {
   stop_server();
 }
 
+void test_active_and_last_request_speed_metrics() {
+  auto assets = build_synthetic_assets();
+
+  auto extract_metric_raw = [](const std::string &body,
+                               const std::string &name) -> std::string {
+    std::istringstream iss(body);
+    std::string line;
+    const std::string prefix = name + " ";
+    while (std::getline(iss, line)) {
+      if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+      }
+      if (line.starts_with(prefix)) {
+        return line.substr(prefix.size());
+      }
+    }
+    throw std::runtime_error("missing Prometheus metric: " + name);
+  };
+
+  auto extract_metric_double = [&](const std::string &body,
+                                   const std::string &name) -> double {
+    const std::string raw = extract_metric_raw(body, name);
+    const double val = std::stod(raw);
+    check(std::isfinite(val),
+          "metric " + name + " is not finite: " + raw);
+    return val;
+  };
+
+  // 1) HTTP E2E across /v1/chat/completions, /v1/messages (streaming),
+  //    and /v1/completions + strict idle-freeze check.
+  LoadOptions fake_load_opts;
+  fake_load_opts.max_concurrency = 2;
+  fake_load_opts.max_context = 4096;
+  FakeBackendOptions fake_opts;
+  fake_opts.event_batch_size = 1;
+  fake_opts.step_delay_us = 15'000; // 15ms/step for crisp active timing
+  fake_opts.vocab_size = assets.vocab_size;
+
+  std::shared_ptr<Engine> engine(Engine::create_fake(fake_load_opts, fake_opts));
+  auto backend = std::make_shared<LocalEngineBackend>(engine, 1ULL << 30,
+                                                      "io.ninfer.metal");
+  auto router = std::make_shared<EngineRouter>(backend, assets.eos_ids);
+  auto host = std::make_shared<MultiModelHost>(8ULL << 30);
+  host->add_model(ModelInstance{
+      .id = "speed-model",
+      .provider_id = "io.ninfer.metal",
+      .backend_mode = "inproc",
+      .router = router,
+      .tokenizer = assets.tokenizer,
+      .chat_template = assets.chat_template,
+      .max_context = 4096,
+      .max_concurrency = 2,
+      .allocated_budget_bytes = 1ULL << 30,
+  });
+
+  ServeConfig http_cfg;
+  http_cfg.host = "127.0.0.1";
+  http_cfg.port = 0;
+  ServeHttpServer server(http_cfg, host);
+  const int port = server.bind();
+  check(port > 0, "speed metrics HTTP bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto stop_server = [&] {
+    server.stop();
+    if (server_thread.joinable()) {
+      server_thread.join();
+    }
+    host->stop_all();
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // Before first request: all 5 speed metrics must be present and 0.
+    {
+      auto r = client.Get("/metrics");
+      check(r && r->status == 200, "initial /metrics scrape failed");
+      check(extract_metric_double(r->body, "ninfer_metal_last_prompt_tps") == 0.0 &&
+                extract_metric_double(r->body, "ninfer_metal_last_generation_tps") == 0.0 &&
+                extract_metric_double(r->body, "ninfer_metal_uncached_prompt_tokens_total") == 0.0 &&
+                extract_metric_double(r->body, "ninfer_metal_active_prompt_seconds_total") == 0.0 &&
+                extract_metric_double(r->body, "ninfer_metal_active_generation_seconds_total") == 0.0,
+            "initial speed metrics must be zero before first request");
+    }
+
+    // Request 1: non-streaming /v1/chat/completions
+    {
+      const Json req = {
+          {"model", "speed-model"},
+          {"messages", {{{"role", "user"}, {"content", "Hello speed test"}}}},
+          {"max_tokens", 16},
+      };
+      auto r = client.Post("/v1/chat/completions", req.dump(), "application/json");
+      check(r && r->status == 200, "speed test /v1/chat/completions failed");
+    }
+
+    auto m1 = client.Get("/metrics");
+    check(m1 && m1->status == 200, "post-req1 /metrics failed");
+    const std::string last_p1 =
+        extract_metric_raw(m1->body, "ninfer_metal_last_prompt_tps");
+    const std::string last_g1 =
+        extract_metric_raw(m1->body, "ninfer_metal_last_generation_tps");
+    const std::string uncached1 =
+        extract_metric_raw(m1->body, "ninfer_metal_uncached_prompt_tokens_total");
+    const std::string act_p1 =
+        extract_metric_raw(m1->body, "ninfer_metal_active_prompt_seconds_total");
+    const std::string act_g1 =
+        extract_metric_raw(m1->body, "ninfer_metal_active_generation_seconds_total");
+
+    check(std::stod(last_p1) > 0.0 && std::stod(last_g1) > 0.0 &&
+              std::stod(uncached1) > 0.0 && std::stod(act_p1) > 0.0 &&
+              std::stod(act_g1) > 0.0,
+          "all 5 speed metrics must be strictly positive after req1");
+    check(uncached1 ==
+              extract_metric_raw(m1->body, "ninfer_metal_prompt_tokens_total"),
+          "uncached prompt tokens must equal prompt tokens when nothing cached");
+
+    // Idle wait: scrape again after 120ms idle — all 5 must be 100% frozen!
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    auto m2 = client.Get("/metrics");
+    check(m2 && m2->status == 200, "idle /metrics scrape failed");
+    check(extract_metric_raw(m2->body, "ninfer_metal_last_prompt_tps") == last_p1 &&
+              extract_metric_raw(m2->body, "ninfer_metal_last_generation_tps") == last_g1 &&
+              extract_metric_raw(m2->body, "ninfer_metal_uncached_prompt_tokens_total") == uncached1 &&
+              extract_metric_raw(m2->body, "ninfer_metal_active_prompt_seconds_total") == act_p1 &&
+              extract_metric_raw(m2->body, "ninfer_metal_active_generation_seconds_total") == act_g1,
+          "speed metrics drifted while server was idle!");
+
+    // Request 2: streaming /v1/messages + Request 3: /v1/completions
+    {
+      const Json anth_req = {
+          {"model", "speed-model"},
+          {"max_tokens", 16},
+          {"stream", true},
+          {"messages", {{{"role", "user"}, {"content", "Stream speed check"}}}},
+      };
+      auto r = client.Post("/v1/messages", anth_req.dump(), "application/json");
+      check(r && r->status == 200, "speed test streaming /v1/messages failed");
+
+      const Json comp_req = {
+          {"model", "speed-model"},
+          {"prompt", Json::array({300})},
+          {"max_tokens", 16},
+      };
+      auto rc = client.Post("/v1/completions", comp_req.dump(), "application/json");
+      check(rc && rc->status == 200, "speed test /v1/completions failed");
+    }
+
+    auto m3 = client.Get("/metrics");
+    check(m3 && m3->status == 200, "post-req3 /metrics failed");
+    check(extract_metric_double(m3->body, "ninfer_metal_uncached_prompt_tokens_total") >
+                  std::stod(uncached1) &&
+              extract_metric_double(m3->body, "ninfer_metal_active_prompt_seconds_total") >
+                  std::stod(act_p1) &&
+              extract_metric_double(m3->body, "ninfer_metal_active_generation_seconds_total") >
+                  std::stod(act_g1) &&
+              extract_metric_double(m3->body, "ninfer_metal_last_prompt_tps") > 0.0 &&
+              extract_metric_double(m3->body, "ninfer_metal_last_generation_tps") > 0.0,
+          "cumulative speed metrics did not advance after /v1/messages + /v1/completions");
+
+    const std::string snap3_p =
+        extract_metric_raw(m3->body, "ninfer_metal_last_prompt_tps");
+    const std::string snap3_g =
+        extract_metric_raw(m3->body, "ninfer_metal_last_generation_tps");
+    const std::string snap3_ap =
+        extract_metric_raw(m3->body, "ninfer_metal_active_prompt_seconds_total");
+    const std::string snap3_ag =
+        extract_metric_raw(m3->body, "ninfer_metal_active_generation_seconds_total");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    auto m4 = client.Get("/metrics");
+    check(m4 && m4->status == 200, "second idle /metrics scrape failed");
+    check(extract_metric_raw(m4->body, "ninfer_metal_last_prompt_tps") == snap3_p &&
+              extract_metric_raw(m4->body, "ninfer_metal_last_generation_tps") == snap3_g &&
+              extract_metric_raw(m4->body, "ninfer_metal_active_prompt_seconds_total") == snap3_ap &&
+              extract_metric_raw(m4->body, "ninfer_metal_active_generation_seconds_total") == snap3_ag,
+          "speed metrics drifted during second idle interval!");
+  } catch (...) {
+    stop_server();
+    throw;
+  }
+  stop_server();
+
+  // 2) Prefix-cached token subtraction & 100%-cached last_prompt_tps freeze check.
+  class CachedStatsBackend final : public ServeBackend {
+  public:
+    std::uint64_t next_cached = 0;
+
+    std::uint64_t submit(SubmitRequest req) override {
+      (void)req;
+      std::lock_guard lock(mu_);
+      const std::uint64_t id = ++next_id_;
+      pending_.push_back(Pending{id, next_cached, 0});
+      cv_.notify_all();
+      return id;
+    }
+    bool cancel(std::uint64_t) override { return true; }
+    std::vector<TokenEvent> poll_events(std::chrono::microseconds max_wait) override {
+      std::unique_lock lock(mu_);
+      cv_.wait_for(lock, max_wait, [&] { return stopped_ || !pending_.empty(); });
+      if (stopped_ || pending_.empty()) {
+        return {};
+      }
+      auto &p = pending_.front();
+      const std::uint64_t id = p.id;
+      if (p.step == 0) {
+        p.step = 1;
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        return {TokenEvent{.request_id = id, .tokens = {301}, .kind = EventKind::tokens}};
+      }
+      if (p.step == 1) {
+        p.step = 2;
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        return {TokenEvent{.request_id = id, .tokens = {302}, .kind = EventKind::tokens}};
+      }
+      const std::uint64_t cached = p.cached;
+      pending_.pop_front();
+      return {TokenEvent{
+          .request_id = id,
+          .kind = EventKind::finished,
+          .finish_reason = "stop",
+          .request_stats = RequestStats{.prefix_restored_tokens = cached},
+      }};
+    }
+    CapacityReport capacity() const override { return CapacityReport{.max_concurrency = 1}; }
+    StatsReport stats() const override { return {}; }
+    TrimCacheReport trim_cache(std::uint64_t) override { return {}; }
+    void set_scheduler_hint(const SchedulerHint &) override {}
+    std::uint64_t resident_memory_bytes() const override { return 0; }
+    void shutdown() override {
+      std::lock_guard lock(mu_);
+      stopped_ = true;
+      cv_.notify_all();
+    }
+    std::string provider_id() const override { return "io.test.cached"; }
+    std::string backend_mode() const override { return "inproc"; }
+
+  private:
+    struct Pending {
+      std::uint64_t id;
+      std::uint64_t cached;
+      int step;
+    };
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Pending> pending_;
+    std::uint64_t next_id_ = 0;
+    bool stopped_ = false;
+  };
+
+  auto cached_backend = std::make_shared<CachedStatsBackend>();
+  EngineRouter cached_router(cached_backend, {});
+
+  // 100 prompt tokens, 80 restored from prefix cache -> 20 uncached prompt tokens.
+  cached_backend->next_cached = 80;
+  {
+    SubmitRequest req;
+    req.prompt_tokens.assign(100, 1);
+    auto stream = cached_router.submit(std::move(req));
+    while (auto ev = stream.next_event()) {
+      if (ev->kind != EventKind::tokens) break;
+    }
+  }
+  const auto snap_partial = cached_router.metrics_snapshot();
+  check(snap_partial.uncached_prompt_tokens_total == 20,
+        "expected 20 uncached prompt tokens (100 - 80), got " +
+            std::to_string(snap_partial.uncached_prompt_tokens_total));
+  check(snap_partial.last_prompt_tps > 0.0 &&
+            snap_partial.last_generation_tps > 0.0 &&
+            snap_partial.active_prompt_seconds_total >= 0.01 &&
+            snap_partial.active_generation_seconds_total >= 0.01,
+        "partial-cache speed snapshot out of expected range");
+
+  // 50 prompt tokens, 50 restored (100% cache hit) -> last_prompt_tps & active_prompt_seconds stay frozen.
+  cached_backend->next_cached = 50;
+  {
+    SubmitRequest req;
+    req.prompt_tokens.assign(50, 1);
+    auto stream = cached_router.submit(std::move(req));
+    while (auto ev = stream.next_event()) {
+      if (ev->kind != EventKind::tokens) break;
+    }
+  }
+  const auto snap_full_hit = cached_router.metrics_snapshot();
+  check(snap_full_hit.uncached_prompt_tokens_total == 20 &&
+            snap_full_hit.last_prompt_tps == snap_partial.last_prompt_tps &&
+            snap_full_hit.active_prompt_seconds_total ==
+                snap_partial.active_prompt_seconds_total &&
+            snap_full_hit.active_generation_seconds_total >
+                snap_partial.active_generation_seconds_total,
+        "100% prefix cache hit should preserve last_prompt_tps & active_prompt_seconds while advancing generation time");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6007,6 +6303,10 @@ int main(int argc, char **argv) {
     std::cout << "[serve_e2e] PASS: Anthropic /v1/messages + /v1/chat/completions "
                  "leading system/developer coalescing, mid-conversation "
                  "<system-reminder> rewrite & thinking=adaptive\n";
+
+    test_active_and_last_request_speed_metrics();
+    std::cout << "[serve_e2e] PASS: Active-time & last-request speed Prometheus "
+                 "metrics (prefix-cached subtraction + zero idle drift)\n";
 
     test_mivr5_sampling_defaults_and_validation();
     std::cout << "[serve_e2e] PASS: MIVR-5 OpenAI temperature>0 default "

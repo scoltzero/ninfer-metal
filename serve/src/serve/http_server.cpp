@@ -29,6 +29,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -49,6 +50,16 @@ using Json = nlohmann::json;
 
 std::int64_t unix_timestamp_now() {
   return static_cast<std::int64_t>(std::time(nullptr));
+}
+
+std::string format_prometheus_double(double value) {
+  if (!std::isfinite(value) || value <= 0.0) {
+    value = 0.0;
+  }
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << std::fixed << std::setprecision(6) << value;
+  return out.str();
 }
 
 std::uint64_t current_phys_footprint_bytes() noexcept {
@@ -1613,6 +1624,18 @@ struct ServeHttpServer::Impl {
       agg.active_requests += snap.active_requests;
       agg.generated_tokens_total += snap.generated_tokens_total;
       agg.prompt_tokens_total += snap.prompt_tokens_total;
+      agg.uncached_prompt_tokens_total += snap.uncached_prompt_tokens_total;
+      agg.active_prompt_seconds_total += snap.active_prompt_seconds_total;
+      agg.active_generation_seconds_total +=
+          snap.active_generation_seconds_total;
+      if (snap.last_prompt_update_seq > agg.last_prompt_update_seq) {
+        agg.last_prompt_update_seq = snap.last_prompt_update_seq;
+        agg.last_prompt_tps = snap.last_prompt_tps;
+      }
+      if (snap.last_generation_update_seq > agg.last_generation_update_seq) {
+        agg.last_generation_update_seq = snap.last_generation_update_seq;
+        agg.last_generation_tps = snap.last_generation_tps;
+      }
       agg.capacity.queued_requests += snap.capacity.queued_requests;
       agg.capacity.max_concurrency += snap.backend_healthy
                                           ? snap.capacity.max_concurrency
@@ -1709,6 +1732,31 @@ struct ServeHttpServer::Impl {
         << "# TYPE ninfer_metal_prompt_tokens_total counter\n"
         << "ninfer_metal_prompt_tokens_total " << agg.prompt_tokens_total
         << "\n"
+        << "# HELP ninfer_metal_uncached_prompt_tokens_total Total uncached "
+           "prompt tokens processed.\n"
+        << "# TYPE ninfer_metal_uncached_prompt_tokens_total counter\n"
+        << "ninfer_metal_uncached_prompt_tokens_total "
+        << agg.uncached_prompt_tokens_total << "\n"
+        << "# HELP ninfer_metal_active_prompt_seconds_total Cumulative active "
+           "prefill seconds across requests.\n"
+        << "# TYPE ninfer_metal_active_prompt_seconds_total counter\n"
+        << "ninfer_metal_active_prompt_seconds_total "
+        << format_prometheus_double(agg.active_prompt_seconds_total) << "\n"
+        << "# HELP ninfer_metal_active_generation_seconds_total Cumulative "
+           "active generation seconds across requests.\n"
+        << "# TYPE ninfer_metal_active_generation_seconds_total counter\n"
+        << "ninfer_metal_active_generation_seconds_total "
+        << format_prometheus_double(agg.active_generation_seconds_total) << "\n"
+        << "# HELP ninfer_metal_last_prompt_tps Uncached prompt tokens/sec of "
+           "the most recent completed request.\n"
+        << "# TYPE ninfer_metal_last_prompt_tps gauge\n"
+        << "ninfer_metal_last_prompt_tps "
+        << format_prometheus_double(agg.last_prompt_tps) << "\n"
+        << "# HELP ninfer_metal_last_generation_tps Token generation "
+           "tokens/sec of the most recent completed request.\n"
+        << "# TYPE ninfer_metal_last_generation_tps gauge\n"
+        << "ninfer_metal_last_generation_tps "
+        << format_prometheus_double(agg.last_generation_tps) << "\n"
         << "# HELP ninfer_metal_engine_emitted_tokens_total Total tokens "
            "emitted by engine.\n"
         << "# TYPE ninfer_metal_engine_emitted_tokens_total counter\n"
