@@ -7,9 +7,6 @@ struct MIVModelsScreen: View {
     @EnvironmentObject private var navigation: NavigationState
     @Environment(\.omlxTheme) private var theme
 
-    @State private var selected: MIVLibraryModel?
-    @State private var initialModelPage = ModelPage.overview
-    @State private var inspectedID: String?
     @State private var pendingDelete: MIVLibraryModel?
     @State private var deletingID: String?
     @State private var isRefreshingLibrary = false
@@ -33,13 +30,13 @@ struct MIVModelsScreen: View {
 
     var body: some View {
         Group {
-            if let model = selected, managed {
-                MIVModelSettings(service: service, initial: model, initialPage: initialModelPage) {
-                    selected = nil
-                    initialModelPage = .overview
+            if let model = navigation.selectedModel, managed {
+                let startPage = navigation.initialModelPage.flatMap(ModelPage.init(rawValue:)) ?? .overview
+                MIVModelSettings(service: service, initial: model, initialPage: startPage) {
+                    navigation.clearModelDetail()
                 }
                 .id(model.id)
-            } else if let id = inspectedID {
+            } else if let id = navigation.inspectedModelID {
                 inspectedModelView(id: id)
             } else {
                 VStack(alignment: .leading, spacing: 0) {
@@ -136,7 +133,7 @@ struct MIVModelsScreen: View {
                                         edited.favorite.toggle()
                                         do { try service.saveModel(edited) } catch { notice = error.localizedDescription }
                                     },
-                                    onOpenSettings: { selected = item },
+                                    onOpenSettings: { navigation.openModelDetail(item) },
                                     onGoQuantize: {
                                         navigation.pendingQuantizeModelPath = item.directory
                                         navigation.section = .quantization
@@ -152,37 +149,15 @@ struct MIVModelsScreen: View {
                 }
             }
         }
-        .onChange(of: selected?.id) { _, _ in
-            navigation.modelDetailActive = (selected != nil && managed) || inspectedID != nil
-            if !navigation.modelDetailActive {
-                navigation.detailTitle = nil
-                navigation.detailSubtitle = nil
-            }
-            NotificationCenter.default.post(name: .init("MIVScrollToTop"), object: nil)
-        }
-        .onChange(of: inspectedID) { _, _ in
-            navigation.modelDetailActive = (selected != nil && managed) || inspectedID != nil
-            if !navigation.modelDetailActive {
-                navigation.detailTitle = nil
-                navigation.detailSubtitle = nil
-            }
-        }
-        .onAppear {
-            navigation.modelDetailActive = (selected != nil && managed) || inspectedID != nil
-            consumePendingModelPage()
-        }
-        .onDisappear {
-            navigation.modelDetailActive = false
-            navigation.detailTitle = nil
-            navigation.detailSubtitle = nil
-        }
+        .onAppear { consumePendingModelPage() }
         .onChange(of: navigation.pendingModelPage) { _, _ in consumePendingModelPage() }
         .onChange(of: service.libraryRows.count) { _, _ in consumePendingModelPage() }
         .task(id: service.settings) { await service.refreshModelLibrary() }
         .onReceive(NotificationCenter.default.publisher(for: .init("MIVShowModel"))) { notification in
             guard let id = notification.object as? String else { return }
-            initialModelPage = .overview
-            selected = service.libraryRows.first { $0.id == id || $0.apiID == id }
+            if let found = service.libraryRows.first(where: { $0.id == id || $0.apiID == id }) {
+                navigation.openModelDetail(found)
+            }
         }
         .confirmationDialog(
             String(localized: "models.delete.confirm_title", defaultValue: "Delete this model from disk?"),
@@ -257,7 +232,7 @@ struct MIVModelsScreen: View {
                     .disabled(service.isChangingModels || service.isStopping)
                     .help(String(localized: "models.active.unload.help", defaultValue: "Unload model"))
                 } else {
-                    Button { inspectedID = m.id } label: {
+                    Button { navigation.openInspectedModel(m.id) } label: {
                         Image(systemName: "chevron.right").font(.system(size: 11))
                     }
                     .buttonStyle(.omlx(.plain, size: .small))
@@ -266,8 +241,8 @@ struct MIVModelsScreen: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            if managed, let local { selected = local }
-            else { inspectedID = m.id }
+            if managed, let local { navigation.openModelDetail(local) }
+            else { navigation.openInspectedModel(m.id) }
         }
     }
 
@@ -300,14 +275,10 @@ struct MIVModelsScreen: View {
             navigation.detailTitle = id
             navigation.detailSubtitle = nil
         }
-        .onDisappear {
-            navigation.detailTitle = nil
-            navigation.detailSubtitle = nil
-        }
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Button {
-                    inspectedID = nil
+                    navigation.clearModelDetail()
                 } label: {
                     Label(String(localized: "settings.header.back_to_models", defaultValue: "Back to Models"),
                           systemImage: "chevron.left")
@@ -320,19 +291,21 @@ struct MIVModelsScreen: View {
     private func consumePendingModelPage() {
         guard let raw = navigation.pendingModelPage, let target = ModelPage(rawValue: raw) else { return }
         if managed {
-            if selected == nil {
+            if navigation.selectedModel == nil {
                 let activeIDs = Set(service.models.map(\.id))
-                selected = service.libraryRows.first(where: { activeIDs.contains($0.apiID) })
-                    ?? service.libraryRows.first
+                if let candidate = service.libraryRows.first(where: { activeIDs.contains($0.apiID) })
+                    ?? service.libraryRows.first {
+                    navigation.openModelDetail(candidate, page: target.rawValue)
+                }
             }
-            guard selected != nil else { return }
+            guard navigation.selectedModel != nil else { return }
             navigation.pendingModelPage = nil
-            initialModelPage = target
+            navigation.initialModelPage = target.rawValue
             NotificationCenter.default.post(name: .init("MIVSelectModelPage"), object: target.rawValue)
         } else {
             navigation.pendingModelPage = nil
-            if inspectedID == nil {
-                inspectedID = service.models.first?.id
+            if navigation.inspectedModelID == nil, let first = service.models.first?.id {
+                navigation.openInspectedModel(first)
             }
         }
     }
@@ -442,10 +415,15 @@ private struct MIVLibraryRow: View {
 
                         actionControl
 
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(theme.textTertiary)
-                            .accessibilityHidden(true)
+                        Button(action: onOpenSettings) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(theme.textTertiary)
+                                .frame(width: 18, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(String(localized: "models.library.settings.help", defaultValue: "Settings"))
                     }
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(1)
@@ -1060,10 +1038,6 @@ private struct MIVModelSettings: View {
         .onAppear { syncToolbarTitle() }
         .onChange(of: page) { _, _ in syncToolbarTitle() }
         .onChange(of: draft.displayName) { _, _ in syncToolbarTitle() }
-        .onDisappear {
-            navigation.detailTitle = nil
-            navigation.detailSubtitle = nil
-        }
         .onReceive(NotificationCenter.default.publisher(for: .init("MIVSelectModelPage"))) { notification in
             guard let raw = notification.object as? String, let target = ModelPage(rawValue: raw) else { return }
             page = target

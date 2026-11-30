@@ -6,9 +6,39 @@ import SwiftUI
     @Published var notice: String?
     @Published var pendingModelPage: String?
     @Published var pendingQuantizeModelPath: String?
+    @Published var selectedModel: MIVLibraryModel?
+    @Published var inspectedModelID: String?
+    @Published var initialModelPage: String?
     @Published var detailTitle: String?
     @Published var detailSubtitle: String?
-    @Published var modelDetailActive = false
+
+    var modelDetailActive: Bool {
+        selectedModel != nil || inspectedModelID != nil
+    }
+
+    func openModelDetail(_ model: MIVLibraryModel, page: String? = nil) {
+        inspectedModelID = nil
+        initialModelPage = page
+        selectedModel = model
+        detailTitle = model.title
+        detailSubtitle = nil
+    }
+
+    func openInspectedModel(_ id: String) {
+        selectedModel = nil
+        initialModelPage = nil
+        inspectedModelID = id
+        detailTitle = id
+        detailSubtitle = nil
+    }
+
+    func clearModelDetail() {
+        selectedModel = nil
+        inspectedModelID = nil
+        initialModelPage = nil
+        detailTitle = nil
+        detailSubtitle = nil
+    }
 }
 
 extension CoreService {
@@ -64,9 +94,7 @@ struct AppView: View {
                         set: { newValue in
                             if let page = newValue {
                                 if page != .models {
-                                    navigation.detailTitle = nil
-                                    navigation.detailSubtitle = nil
-                                    navigation.modelDetailActive = false
+                                    navigation.clearModelDetail()
                                 }
                                 navigation.section = page
                             }
@@ -114,9 +142,7 @@ struct AppView: View {
         }
         .onChange(of: navigation.section) { _, newSection in
             if newSection != .models {
-                navigation.detailTitle = nil
-                navigation.detailSubtitle = nil
-                navigation.modelDetailActive = false
+                navigation.clearModelDetail()
             }
         }
         .searchable(text: $settingsQuery, placement: .sidebar,

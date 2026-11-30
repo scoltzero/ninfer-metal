@@ -841,4 +841,40 @@ final class ModelLibraryTests: XCTestCase {
         llm.modelType = "llm"
         XCTAssertEqual(llm.systemSymbol, "text.alignleft")
     }
+
+    @MainActor func testNavigationStatePersistsModelDetailSelectionAcrossViewBranchTransitions() {
+        let nav = NavigationState()
+        XCTAssertFalse(nav.modelDetailActive)
+        XCTAssertNil(nav.selectedModel)
+        XCTAssertNil(nav.inspectedModelID)
+
+        let model = MIVLibraryModel(directory: "/Volumes/p44pro/models/Qwen3.8-27B-MIVFP4e")
+        nav.openModelDetail(model)
+        XCTAssertTrue(nav.modelDetailActive)
+        XCTAssertEqual(nav.selectedModel, model)
+        XCTAssertNil(nav.inspectedModelID)
+        XCTAssertEqual(nav.detailTitle, "Qwen3.8-27B-MIVFP4e")
+        XCTAssertNil(nav.detailSubtitle)
+
+        nav.openModelDetail(model, page: ModelPage.profiles.rawValue)
+        XCTAssertTrue(nav.modelDetailActive)
+        XCTAssertEqual(nav.initialModelPage, ModelPage.profiles.rawValue)
+
+        nav.clearModelDetail()
+        XCTAssertFalse(nav.modelDetailActive)
+        XCTAssertNil(nav.selectedModel)
+        XCTAssertNil(nav.initialModelPage)
+        XCTAssertNil(nav.detailTitle)
+        XCTAssertNil(nav.detailSubtitle)
+
+        nav.openInspectedModel("external-qwen")
+        XCTAssertTrue(nav.modelDetailActive)
+        XCTAssertNil(nav.selectedModel)
+        XCTAssertEqual(nav.inspectedModelID, "external-qwen")
+        XCTAssertEqual(nav.detailTitle, "external-qwen")
+
+        nav.clearModelDetail()
+        XCTAssertFalse(nav.modelDetailActive)
+        XCTAssertNil(nav.inspectedModelID)
+    }
 }
