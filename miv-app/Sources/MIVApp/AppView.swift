@@ -6,6 +6,9 @@ import SwiftUI
     @Published var notice: String?
     @Published var pendingModelPage: String?
     @Published var pendingQuantizeModelPath: String?
+    @Published var detailTitle: String?
+    @Published var detailSubtitle: String?
+    @Published var modelDetailActive = false
 }
 
 extension CoreService {
@@ -58,7 +61,16 @@ struct AppView: View {
                 if settingsQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     SettingsSidebar(selection: Binding(
                         get: { navigation.section },
-                        set: { if let page = $0 { navigation.section = page } }
+                        set: { newValue in
+                            if let page = newValue {
+                                if page != .models {
+                                    navigation.detailTitle = nil
+                                    navigation.detailSubtitle = nil
+                                    navigation.modelDetailActive = false
+                                }
+                                navigation.section = page
+                            }
+                        }
                     ))
                 } else {
                     SettingsSearchResults(results: searchResults, selection: $highlightedSettingID, activate: openSetting)
@@ -73,6 +85,8 @@ struct AppView: View {
                     page.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .padding(.horizontal, 6)
                         .padding(.bottom, 18)
+                } else if navigation.section == .models && navigation.modelDetailActive {
+                    page.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 } else {
                     ScrollViewReader { proxy in
                         ScrollView {
@@ -93,9 +107,17 @@ struct AppView: View {
                     }.id(navigation.section)
                 }
             }
-            .navigationTitle(navigation.section.title)
+            .navigationTitle(navigation.detailTitle ?? navigation.section.title)
+            .navigationSubtitle(navigation.detailSubtitle ?? "")
             .modifier(ToolbarHeightKeeper())
             .background(theme.windowBg)
+        }
+        .onChange(of: navigation.section) { _, newSection in
+            if newSection != .models {
+                navigation.detailTitle = nil
+                navigation.detailSubtitle = nil
+                navigation.modelDetailActive = false
+            }
         }
         .searchable(text: $settingsQuery, placement: .sidebar,
                     prompt: Text(String(localized: "settings.search.prompt", defaultValue: "搜索设置")))

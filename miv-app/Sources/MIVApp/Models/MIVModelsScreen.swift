@@ -32,17 +32,18 @@ struct MIVModelsScreen: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        Group {
             if let model = selected, managed {
                 MIVModelSettings(service: service, initial: model, initialPage: initialModelPage) {
                     selected = nil
                     initialModelPage = .overview
                 }
-                    .id(model.id)
+                .id(model.id)
             } else if let id = inspectedID {
                 inspectedModelView(id: id)
             } else {
-                // MARK: Active Models (1:1 oMLX)
+                VStack(alignment: .leading, spacing: 0) {
+                    // MARK: Active Models (1:1 oMLX)
                 SectionHeader(
                     String(localized: "models.active.title", defaultValue: "Active Models"),
                     subtitle: String(localized: "models.active.subtitle",
@@ -148,10 +149,33 @@ struct MIVModelsScreen: View {
                 }
 
                 FooterBar(error: notice ?? service.libraryError)
+                }
             }
         }
-        .onChange(of: selected?.id) { _, _ in NotificationCenter.default.post(name: .init("MIVScrollToTop"), object: nil) }
-        .onAppear { consumePendingModelPage() }
+        .onChange(of: selected?.id) { _, _ in
+            navigation.modelDetailActive = (selected != nil && managed) || inspectedID != nil
+            if !navigation.modelDetailActive {
+                navigation.detailTitle = nil
+                navigation.detailSubtitle = nil
+            }
+            NotificationCenter.default.post(name: .init("MIVScrollToTop"), object: nil)
+        }
+        .onChange(of: inspectedID) { _, _ in
+            navigation.modelDetailActive = (selected != nil && managed) || inspectedID != nil
+            if !navigation.modelDetailActive {
+                navigation.detailTitle = nil
+                navigation.detailSubtitle = nil
+            }
+        }
+        .onAppear {
+            navigation.modelDetailActive = (selected != nil && managed) || inspectedID != nil
+            consumePendingModelPage()
+        }
+        .onDisappear {
+            navigation.modelDetailActive = false
+            navigation.detailTitle = nil
+            navigation.detailSubtitle = nil
+        }
         .onChange(of: navigation.pendingModelPage) { _, _ in consumePendingModelPage() }
         .onChange(of: service.libraryRows.count) { _, _ in consumePendingModelPage() }
         .task(id: service.settings) { await service.refreshModelLibrary() }
@@ -249,30 +273,47 @@ struct MIVModelsScreen: View {
 
     @ViewBuilder
     private func inspectedModelView(id: String) -> some View {
-        HStack {
-            Button {
-                inspectedID = nil
-            } label: {
-                Label(String(localized: "sidebar.models", defaultValue: "Models"), systemImage: "chevron.backward")
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                if let model = service.models.first(where: { $0.id == id }) {
+                    ListGroup {
+                        Row(label: "上下文窗口") { Text(model.maxModelLen.map(String.init) ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
+                        Row(label: "并发槽位") { Text(model.maxConcurrency.map(String.init) ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
+                        Row(label: "KV 缓存格式") { Text(model.kvDtype ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
+                        Row(label: "推测解码后端") { Text(model.specBackend ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
+                        Row(label: "运行后端", isLast: true) { Text(model.backendMode ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
+                    }
+                    .padding(.top, 14)
+                    PrefillRuntimeSection(model: model)
+                    KvAccelRuntimeSection(model: model)
+                } else {
+                    FooterBar(hint: service.modelsError ?? "当前模型列表中没有此模型。")
+                }
             }
-            .buttonStyle(.omlx(.plain, size: .small))
-            Spacer()
+            .frame(maxWidth: 1200, alignment: .topLeading)
+            .frame(maxWidth: .infinity, alignment: .top)
+            .padding(.horizontal, 6)
+            .padding(.bottom, 36)
         }
-        .padding(.horizontal, 18)
-        .padding(.bottom, 6)
-        SectionHeader(id)
-        if let model = service.models.first(where: { $0.id == id }) {
-            ListGroup {
-                Row(label: "上下文窗口") { Text(model.maxModelLen.map(String.init) ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
-                Row(label: "并发槽位") { Text(model.maxConcurrency.map(String.init) ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
-                Row(label: "KV 缓存格式") { Text(model.kvDtype ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
-                Row(label: "推测解码后端") { Text(model.specBackend ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
-                Row(label: "运行后端", isLast: true) { Text(model.backendMode ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
+        .scrollContentBackground(.hidden)
+        .onAppear {
+            navigation.detailTitle = id
+            navigation.detailSubtitle = nil
+        }
+        .onDisappear {
+            navigation.detailTitle = nil
+            navigation.detailSubtitle = nil
+        }
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    inspectedID = nil
+                } label: {
+                    Label(String(localized: "settings.header.back_to_models", defaultValue: "Back to Models"),
+                          systemImage: "chevron.left")
+                        .labelStyle(.iconOnly)
+                }
             }
-            PrefillRuntimeSection(model: model)
-            KvAccelRuntimeSection(model: model)
-        } else {
-            FooterBar(hint: service.modelsError ?? "当前模型列表中没有此模型。")
         }
     }
 
@@ -346,6 +387,11 @@ private struct MIVLibraryRow: View {
         switch meta.modelType {
         case "vlm": return "VLM"
         case "embedding": return "Embedding"
+        case "reranker": return "Reranker"
+        case "decision": return "Decision"
+        case "audio_stt": return "Audio STT"
+        case "audio_tts": return "Audio TTS"
+        case "audio_sts": return "Audio STS"
         case "audio": return "Audio"
         default: return "LLM"
         }
@@ -800,39 +846,21 @@ private struct MIVModelSettings: View {
         return eng
     }
 
-    private var actionsMenu: some View {
-        Menu {
-            Button(String(localized: "settings.actions.optimal", defaultValue: "下载社区最优配置…")) {
-                notImplementedMessage = String(localized: "settings.actions.optimal.not_implemented",
-                                               defaultValue: "社区最优配置下载功能尚未实现。")
-            }
-            Button(String(localized: "settings.actions.recipe", defaultValue: "应用自定义配方…")) {
-                notImplementedMessage = String(localized: "settings.actions.recipe.not_implemented",
-                                               defaultValue: "自定义配方导入功能尚未实现。")
-            }
-            Button(String(localized: "settings.actions.submit_perf", defaultValue: "提交配置性能…")) {
-                notImplementedMessage = String(localized: "settings.actions.submit_perf.not_implemented",
-                                               defaultValue: "配置性能提交功能尚未实现。")
-            }
-            Divider()
-            Button(String(localized: "settings.actions.reset", defaultValue: "重置为默认…"), role: .destructive) {
-                pendingResetAll = true
-            }
-        } label: {
-            Image(systemName: "ellipsis.circle")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(theme.textSecondary)
+    private func syncToolbarTitle() {
+        if page == .overview {
+            navigation.detailTitle = draft.title
+            navigation.detailSubtitle = nil
+        } else {
+            navigation.detailTitle = page.title
+            navigation.detailSubtitle = draft.title
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .help(String(localized: "settings.actions.menu", defaultValue: "设置操作"))
     }
 
     @ViewBuilder
     private var modelHeader: some View {
         let meta = service.metadata(for: draft)
         HStack(spacing: 12) {
-            ModelIconTile(systemSymbol: meta.systemSymbol, size: 44)
+            ModelIconTile(modelType: meta.modelType, size: 44)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text(draft.title)
@@ -857,162 +885,185 @@ private struct MIVModelSettings: View {
             }
             .layoutPriority(1)
             Spacer()
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: draft.directory)])
+            } label: {
+                Label("在访达中显示", systemImage: "folder")
+                    .labelStyle(.iconOnly)
+            }
+            .buttonStyle(.omlx(.plain, size: .small))
+            .help("在访达中显示")
         }
         .padding(.horizontal, 14)
-        .padding(.bottom, 12)
+        .padding(.bottom, 10)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Top navigation header with Back button (left) + Finder & `... v` menu (right)
-            HStack(spacing: 10) {
-                Button {
-                    if page == .overview { back() } else { page = .overview }
-                } label: {
-                    if page == .overview {
-                        Label(String(localized: "sidebar.models", defaultValue: "Models"), systemImage: "chevron.backward")
-                    } else {
-                        HStack(spacing: 6) {
-                            Image(systemName: "chevron.backward")
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(page.title)
-                                    .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
-                                    .foregroundStyle(theme.text)
-                                Text(draft.title)
-                                    .font(.omlxText(DesignTokens.FontSize.caption))
-                                    .foregroundStyle(theme.textSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                switch page {
+                case .overview:
+                    modelHeader
+
+                    // 1:1 oMLX 0.8.4 `配置档` row directly below Model Header (neutral monochrome tile, zero purple!)
+                    ListGroup {
+                        NavRow(
+                            label: String(localized: "settings.profiles.row.title", defaultValue: "配置档"),
+                            value: draft.activeProfile?.name ?? String(localized: "profile.banner.defaults.title", defaultValue: "无配置文件"),
+                            isLast: true,
+                            action: { page = .profiles }
+                        ) {
+                            ModelIconTile(systemSymbol: "square.3.layers.3d", size: 26)
+                        }
+                    }
+                    .padding(.bottom, 4)
+
+                    SectionHeader(String(localized: "settings.basic.section", defaultValue: "Basic"))
+                    ListGroup {
+                        Row(label: "显示名称", sublabel: "在本机模型库和菜单栏中显示。") {
+                            TextInput(text: $draft.displayName, placeholder: draft.apiID, width: .controlMedium)
+                        }
+                        Row(label: "API 别名", sublabel: "客户端可使用别名或原有模型标识。") {
+                            TextInput(text: $draft.alias, placeholder: draft.apiID, mono: true, width: .controlMedium)
+                        }
+                        Row(label: "固定在内存中", sublabel: "在活动模型列表中标示固定图标。") {
+                            RowSwitch(isOn: $draft.pinned)
+                        }
+                        Row(label: "收藏", sublabel: "在模型库中优先显示。", isLast: true) {
+                            RowSwitch(isOn: $draft.favorite)
+                        }
+                    }
+
+                    overviewLoadingSection
+
+                    ListGroup {
+                        pageRow(.acceleration, symbol: "bolt.fill", gradient: SquircleGradient.performance, value: specSummary)
+                        pageRow(.kvAccel, symbol: "cylinder.split.1x2.fill", gradient: SquircleGradient.throughputBench, value: kvAccelSummary)
+                        pageRow(.advanced, symbol: "gearshape.fill", gradient: SquircleGradient.server)
+                        pageRow(.miv, symbol: "cpu.fill", gradient: SquircleGradient.quantization, last: true)
+                    }
+                    .padding(.top, 8)
+
+                    fields(ModelField.generation.filter { !["reasoning_effort", "chat_template_kwargs"].contains($0.id) },
+                           title: "生成默认值", generation: true)
+                    HStack {
+                        Spacer()
+                        Button("读取模型的 generation_config.json") {
+                            do { draft.generation.merge(try generationFile()) { _, new in new }; message = "已读取生成参数，保存后生效。" }
+                            catch { message = error.localizedDescription }
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+
+                case .acceleration:
+                    speculativeDecodingPage
+                        .padding(.top, 8)
+
+                case .kvAccel:
+                    kvAndPrefillAccelerationPage
+                        .padding(.top, 8)
+
+                case .advanced:
+                    fields(ModelField.advanced, title: "适配器与模板")
+                    fields(ModelField.generation.filter { ["reasoning_effort", "chat_template_kwargs"].contains($0.id) },
+                           title: "对话模板参数", generation: true)
+
+                case .miv:
+                    SectionHeader("配置来源", subtitle: "单模型设置优先于本机启动默认值及 TOML。留空继承原配置；调整这些参数需要重新加载模型。")
+                    ListGroup {
+                        Row(label: "外部配置文件", sublabel: service.effectiveConfigURL?.path ?? "使用核心内置默认值", isLast: true) {
+                            if let url = service.effectiveConfigURL {
+                                Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                                    .buttonStyle(.omlx(.normal, size: .small))
                             }
                         }
                     }
+                    fields(ModelField.miv, title: "MIV 核心参数")
+
+                case .profiles:
+                    MIVProfilesSubpage(
+                        draft: $draft,
+                        globalProfiles: $globalProfiles,
+                        inheritedEngine: inheritedEngine,
+                        preferredCompanionDraftDir: preferredCompanionDraftDir,
+                        serverDefaultEngine: serverDefaultEngine,
+                        serverDefaultGeneration: service.globalGeneration,
+                        defaults: service.defaults,
+                        onPersistModel: {
+                            do { try service.saveModel(draft) }
+                            catch { message = error.localizedDescription }
+                        },
+                        onMessage: { msg in message = msg },
+                        onEditServer: { navigation.section = .server }
+                    )
+                    .padding(.top, 14)
                 }
-                .buttonStyle(.omlx(.plain, size: .small))
 
-                Spacer()
-
+                FooterBar(hint: message) {
+                    Button("重置当前分栏") { resetPage() }
+                        .buttonStyle(.omlx(.normal))
+                    Button("保存设置") { save(reload: false) }
+                        .buttonStyle(.omlx(.normal))
+                    Button(running == nil ? "保存并加载" : "保存并重新加载") { save(reload: true) }
+                        .buttonStyle(.omlx(.primary))
+                        .disabled(service.isChangingModels || service.isStopping)
+                }
+            }
+            .frame(maxWidth: 1200, alignment: .topLeading)
+            .frame(maxWidth: .infinity, alignment: .top)
+            .padding(.horizontal, 6)
+            .padding(.bottom, 36)
+        }
+        // Each subpage resets cleanly to top scroll offset (1:1 oMLX 0.8.4 ModelSettingsScreen).
+        .id(page)
+        .scrollContentBackground(.hidden)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
                 Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: draft.directory)])
+                    if page != .overview { page = .overview }
+                    else { back() }
                 } label: {
-                    Label("在访达中显示", systemImage: "folder")
+                    Label(page == .overview
+                          ? String(localized: "settings.header.back_to_models", defaultValue: "Back to Models")
+                          : String(localized: "settings.header.back_to_model", defaultValue: "Back to Model Settings"),
+                          systemImage: "chevron.left")
                         .labelStyle(.iconOnly)
                 }
-                .buttonStyle(.omlx(.plain, size: .small))
-                .help("在访达中显示")
-
-                actionsMenu
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 10)
-
-            switch page {
-            case .overview:
-                modelHeader
-
-                // 1:1 oMLX 0.8.4 `配置档` row directly below Model Header (neutral monochrome tile, zero purple!)
-                ListGroup {
-                    NavRow(
-                        label: String(localized: "settings.profiles.row.title", defaultValue: "配置档"),
-                        value: draft.activeProfile?.name ?? String(localized: "profile.banner.defaults.title", defaultValue: "无配置文件"),
-                        isLast: true,
-                        action: { page = .profiles }
-                    ) {
-                        ModelIconTile(systemSymbol: "square.3.layers.3d", size: 26)
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button(String(localized: "settings.actions.optimal", defaultValue: "下载社区最优配置…")) {
+                        notImplementedMessage = String(localized: "settings.actions.optimal.not_implemented",
+                                                       defaultValue: "社区最优配置下载功能尚未实现。")
                     }
+                    Button(String(localized: "settings.actions.recipe", defaultValue: "应用自定义配方…")) {
+                        notImplementedMessage = String(localized: "settings.actions.recipe.not_implemented",
+                                                       defaultValue: "自定义配方导入功能尚未实现。")
+                    }
+                    Button(String(localized: "settings.actions.submit_perf", defaultValue: "提交配置性能…")) {
+                        notImplementedMessage = String(localized: "settings.actions.submit_perf.not_implemented",
+                                                       defaultValue: "配置性能提交功能尚未实现。")
+                    }
+                    Divider()
+                    Button(String(localized: "settings.actions.reset", defaultValue: "重置为默认…"), role: .destructive) {
+                        pendingResetAll = true
+                    }
+                } label: {
+                    Label(String(localized: "settings.actions.menu", defaultValue: "Settings Actions"),
+                          systemImage: "ellipsis.circle")
                 }
-                .padding(.bottom, 4)
-
-                SectionHeader(String(localized: "settings.basic.section", defaultValue: "Basic"))
-                ListGroup {
-                    Row(label: "显示名称", sublabel: "在本机模型库和菜单栏中显示。") {
-                        TextInput(text: $draft.displayName, placeholder: draft.apiID, width: .controlMedium)
-                    }
-                    Row(label: "API 别名", sublabel: "客户端可使用别名或原有模型标识。") {
-                        TextInput(text: $draft.alias, placeholder: draft.apiID, mono: true, width: .controlMedium)
-                    }
-                    Row(label: "固定在内存中", sublabel: "在活动模型列表中标示固定图标。") {
-                        RowSwitch(isOn: $draft.pinned)
-                    }
-                    Row(label: "收藏", sublabel: "在模型库中优先显示。", isLast: true) {
-                        RowSwitch(isOn: $draft.favorite)
-                    }
-                }
-
-                overviewLoadingSection
-
-                ListGroup {
-                    pageRow(.acceleration, symbol: "bolt.fill", gradient: SquircleGradient.performance, value: specSummary)
-                    pageRow(.kvAccel, symbol: "cylinder.split.1x2.fill", gradient: SquircleGradient.throughputBench, value: kvAccelSummary)
-                    pageRow(.advanced, symbol: "gearshape.fill", gradient: SquircleGradient.server)
-                    pageRow(.miv, symbol: "cpu.fill", gradient: SquircleGradient.quantization, last: true)
-                }
-                .padding(.top, 8)
-
-                fields(ModelField.generation.filter { !["reasoning_effort", "chat_template_kwargs"].contains($0.id) },
-                       title: "生成默认值", generation: true)
-                HStack {
-                    Spacer()
-                    Button("读取模型的 generation_config.json") {
-                        do { draft.generation.merge(try generationFile()) { _, new in new }; message = "已读取生成参数，保存后生效。" }
-                        catch { message = error.localizedDescription }
-                    }
-                    .buttonStyle(.omlx(.normal, size: .small))
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 8)
-
-            case .acceleration:
-                speculativeDecodingPage
-
-            case .kvAccel:
-                kvAndPrefillAccelerationPage
-
-            case .advanced:
-                fields(ModelField.advanced, title: "适配器与模板")
-                fields(ModelField.generation.filter { ["reasoning_effort", "chat_template_kwargs"].contains($0.id) },
-                       title: "对话模板参数", generation: true)
-
-            case .miv:
-                SectionHeader("配置来源", subtitle: "单模型设置优先于本机启动默认值及 TOML。留空继承原配置；调整这些参数需要重新加载模型。")
-                ListGroup {
-                    Row(label: "外部配置文件", sublabel: service.effectiveConfigURL?.path ?? "使用核心内置默认值", isLast: true) {
-                        if let url = service.effectiveConfigURL {
-                            Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                                .buttonStyle(.omlx(.normal, size: .small))
-                        }
-                    }
-                }
-                fields(ModelField.miv, title: "MIV 核心参数")
-
-            case .profiles:
-                MIVProfilesSubpage(
-                    draft: $draft,
-                    globalProfiles: $globalProfiles,
-                    inheritedEngine: inheritedEngine,
-                    preferredCompanionDraftDir: preferredCompanionDraftDir,
-                    serverDefaultEngine: serverDefaultEngine,
-                    serverDefaultGeneration: service.globalGeneration,
-                    defaults: service.defaults,
-                    onPersistModel: {
-                        do { try service.saveModel(draft) }
-                        catch { message = error.localizedDescription }
-                    },
-                    onMessage: { msg in message = msg },
-                    onEditServer: { navigation.section = .server }
-                )
-            }
-
-            FooterBar(hint: message) {
-                Button("重置当前分栏") { resetPage() }
-                    .buttonStyle(.omlx(.normal))
-                Button("保存设置") { save(reload: false) }
-                    .buttonStyle(.omlx(.normal))
-                Button(running == nil ? "保存并加载" : "保存并重新加载") { save(reload: true) }
-                    .buttonStyle(.omlx(.primary))
-                    .disabled(service.isChangingModels || service.isStopping)
+                .help(String(localized: "settings.actions.menu", defaultValue: "Settings Actions"))
             }
         }
-        .onChange(of: page) { _, _ in NotificationCenter.default.post(name: .init("MIVScrollToTop"), object: nil) }
+        .onAppear { syncToolbarTitle() }
+        .onChange(of: page) { _, _ in syncToolbarTitle() }
+        .onChange(of: draft.displayName) { _, _ in syncToolbarTitle() }
+        .onDisappear {
+            navigation.detailTitle = nil
+            navigation.detailSubtitle = nil
+        }
         .onReceive(NotificationCenter.default.publisher(for: .init("MIVSelectModelPage"))) { notification in
             guard let raw = notification.object as? String, let target = ModelPage(rawValue: raw) else { return }
             page = target

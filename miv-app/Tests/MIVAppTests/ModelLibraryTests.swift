@@ -812,4 +812,33 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertNil(editable.activeProfile)
         XCTAssertEqual(editable.modelProfiles.count, 1)
     }
+
+    func testModelIconTileMatchesOMLX084TaxonomyWithoutEyeOrHare() {
+        XCTAssertEqual(ModelIconTile.symbol(for: "vlm"), "text.below.photo")
+        XCTAssertEqual(ModelIconTile.symbol(for: "llm"), "text.alignleft")
+        XCTAssertEqual(ModelIconTile.symbol(for: "draft"), "text.alignleft")
+        XCTAssertEqual(ModelIconTile.symbol(for: "embedding"), "square.stack.3d.up")
+        XCTAssertEqual(ModelIconTile.symbol(for: "reranker"), "text.line.first.and.arrowtriangle.forward")
+        XCTAssertEqual(ModelIconTile.symbol(for: "decision"), "arrow.triangle.branch")
+        XCTAssertEqual(ModelIconTile.symbol(for: "audio_stt"), "waveform.and.mic")
+        XCTAssertEqual(ModelIconTile.symbol(for: "audio_tts"), "waveform")
+        XCTAssertEqual(ModelIconTile.symbol(for: "audio_sts"), "person.wave.2")
+        XCTAssertEqual(ModelIconTile.symbol(for: nil), "text.alignleft")
+
+        // MIVModelMetadata.systemSymbol must delegate to ModelIconTile.symbol(for:) — NEVER "eye" or "hare".
+        var vlm = MIVModelMetadata()
+        vlm.modelType = "vlm"
+        XCTAssertEqual(vlm.systemSymbol, "text.below.photo")
+        XCTAssertNotEqual(vlm.systemSymbol, "eye")
+
+        var draft = MIVModelMetadata()
+        draft.isDraft = true
+        draft.modelType = "draft"
+        XCTAssertEqual(draft.systemSymbol, "text.alignleft")
+        XCTAssertNotEqual(draft.systemSymbol, "hare")
+
+        var llm = MIVModelMetadata()
+        llm.modelType = "llm"
+        XCTAssertEqual(llm.systemSymbol, "text.alignleft")
+    }
 }

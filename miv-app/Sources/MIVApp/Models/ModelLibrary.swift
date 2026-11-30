@@ -37,13 +37,7 @@ struct MIVModelMetadata: Equatable, Sendable {
     }
 
     var systemSymbol: String {
-        if isDraft { return "hare" }
-        switch modelType {
-        case "vlm": return "eye"
-        case "embedding": return "point.3.connected.trianglepath.dotted"
-        case "audio": return "waveform"
-        default: return "text.alignleft"
-        }
+        ModelIconTile.symbol(for: modelType)
     }
 }
 
@@ -603,11 +597,22 @@ extension CoreService {
             if let nExp2 = textCfg["num_local_experts"] as? Int, nExp2 > 1 { isMoE = true }
             let modelTypeStr = ((cfg["model_type"] as? String) ?? "").lowercased()
             if !meta.isDraft {
+                let isSeqClass = archs.contains { $0.localizedCaseInsensitiveContains("SequenceClassification") }
                 if cfg["vision_config"] != nil || modelTypeStr.contains("vl") || modelTypeStr.contains("vision") {
                     meta.modelType = "vlm"
-                } else if modelTypeStr.contains("whisper") || modelTypeStr.contains("audio") || modelTypeStr.contains("tts") {
-                    meta.modelType = "audio"
-                } else if modelTypeStr.contains("bert") || modelTypeStr.contains("embed") || folderLower.contains("embed") || folderLower.contains("rerank") {
+                } else if modelTypeStr.contains("rerank") || folderLower.contains("rerank") || isSeqClass {
+                    meta.modelType = "reranker"
+                } else if modelTypeStr.contains("decision") || folderLower.contains("decision") {
+                    meta.modelType = "decision"
+                } else if modelTypeStr.contains("whisper") || modelTypeStr.contains("asr") || modelTypeStr.contains("stt")
+                    || folderLower.contains("whisper") || folderLower.contains("stt") {
+                    meta.modelType = "audio_stt"
+                } else if modelTypeStr.contains("sts") || modelTypeStr.contains("speech_to_speech") || folderLower.contains("sts") {
+                    meta.modelType = "audio_sts"
+                } else if modelTypeStr.contains("tts") || modelTypeStr.contains("kokoro") || modelTypeStr.contains("audio")
+                    || modelTypeStr.contains("speech") || folderLower.contains("tts") {
+                    meta.modelType = "audio_tts"
+                } else if modelTypeStr.contains("bert") || modelTypeStr.contains("embed") || folderLower.contains("embed") {
                     meta.modelType = "embedding"
                 }
             }

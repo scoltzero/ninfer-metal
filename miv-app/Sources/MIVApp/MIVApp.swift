@@ -109,7 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let main = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                 backing: .buffered, defer: false)
             main.identifier = .init("MIVMain")
-            main.title = "MIV"
+            main.title = ""
             main.toolbarStyle = .unified
             main.isReleasedWhenClosed = false
             main.collectionBehavior.insert(.fullScreenPrimary)
