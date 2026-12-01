@@ -26,6 +26,11 @@ from typing import Any, BinaryIO
 
 import numpy as np
 
+_PACKER_DIR = str(Path(__file__).resolve().parent)
+if _PACKER_DIR not in sys.path:
+    sys.path.insert(0, _PACKER_DIR)
+import m5_host_scheduler as _hs  # noqa: E402
+
 MAGIC = b"MIV00001"
 LEGACY_MAGIC = b"OMLXM5A1"
 VALID_MAGICS = (MAGIC, LEGACY_MAGIC)
@@ -2112,7 +2117,15 @@ def _canonicalize_qwen4_tensor_map(
 
 
 class SafeTensorSource:
-    def __init__(self, model_dir: Path, expected_revision: str | None = None):
+    def __init__(
+        self,
+        model_dir: Path,
+        expected_revision: str | None = None,
+        *,
+        windowed: bool | None = None,
+        resource_profile: str = "auto",
+        memory_budget_gib: float | None = None,
+    ):
         self.model_dir = model_dir.resolve()
         if not self.model_dir.is_dir():
             raise ValueError(f"model directory does not exist: {model_dir}")
@@ -2125,11 +2138,6 @@ class SafeTensorSource:
                 f"revision mismatch: expected {expected_revision}, found {self.revision or '<none>'}"
             )
         self.config = json.loads((self.model_dir / "config.json").read_text())
-        text_config = self.config.get("text_config") or self.config
-        self.windowed = (
-            text_config.get("model_type") in ("qwen4_exp", "qwen4_exp_text")
-            or self.config.get("model_type") == "qwen4_exp"
-        )
         index_path = self.model_dir / "model.safetensors.index.json"
         if index_path.exists():
             index = json.loads(index_path.read_text())
@@ -2141,15 +2149,30 @@ class SafeTensorSource:
                 raise ValueError("no safetensors index or model.safetensors found")
             shard_names = [single.name]
             weight_map = {}
+        shard_paths: dict[str, Path] = {}
+        total_source_bytes = 0
         for shard_name in shard_names:
             if Path(shard_name).name != shard_name:
                 raise ValueError(f"unsafe shard name: {shard_name}")
+            path = (self.model_dir / shard_name).resolve()
+            if path.parent != self.model_dir:
+                raise ValueError(f"unsafe shard path: {shard_name}")
+            shard_paths[shard_name] = path
+            if path.is_file():
+                total_source_bytes += int(path.stat().st_size)
+        self.total_source_bytes = total_source_bytes
+        self.host_plan = _hs.plan_host_resources(
+            _hs.probe_host_hardware(probe_metal=False),
+            source_bytes=total_source_bytes,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
+            windowed_override=windowed,
+            workload="pack",
+        )
+        self.windowed = bool(self.host_plan.windowed)
         self.shards: dict[str, MappedShard] = {}
         try:
-            for shard_name in shard_names:
-                path = (self.model_dir / shard_name).resolve()
-                if path.parent != self.model_dir:
-                    raise ValueError(f"unsafe shard path: {shard_name}")
+            for shard_name, path in shard_paths.items():
                 self.shards[shard_name] = MappedShard(path, windowed=self.windowed)
         except Exception:
             self.close()
@@ -5389,6 +5412,9 @@ def inspect_source_checkpoint(
     artifact_version: int = DEFAULT_ARTIFACT_VERSION,
     allow_canonical_pad64: bool = False,
     strip_non_text: bool = False,
+    resource_profile: str = "auto",
+    memory_budget_gib: float | None = None,
+    jobs: int | None = None,
 ) -> dict[str, Any]:
     """O(1) < 5 ms metadata-only two-layer capability gate & per-tensor repack planner."""
     t0 = time.perf_counter()
@@ -5415,6 +5441,17 @@ def inspect_source_checkpoint(
             allow_canonical_pad64=allow_canonical_pad64,
             strip_non_text=strip_non_text,
         )
+        total_tensor_bytes = sum(int(t.nbytes) for t in tensors.values())
+        max_obj_bytes = max((int(t.nbytes) for t in tensors.values()), default=0)
+        result["hardware_profile"] = _hs.plan_host_resources(
+            _hs.probe_host_hardware(probe_metal=False),
+            source_bytes=total_tensor_bytes,
+            max_object_bytes=max_obj_bytes,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
+            jobs=jobs,
+            workload="pack",
+        ).to_dict()
     except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError) as exc:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         code = "missing_checkpoint_files" if isinstance(exc, FileNotFoundError) else "invalid_checkpoint_metadata"
@@ -6252,12 +6289,14 @@ def write_dflash2_artifact(
     rotate_embed_tokens: bool = False,
     nax_pretile: bool = True,
     artifact_version: int = DEFAULT_ARTIFACT_VERSION,
-    jobs: int = DEFAULT_JOBS,
+    jobs: int | None = None,
     write_report: bool = True,
     source_provenance: dict[str, Any] | None = None,
     legacy_magic: bool = False,
     progress_cb: Any = None,
     cancel_check: Any = None,
+    resource_profile: str = "auto",
+    memory_budget_gib: float | None = None,
 ) -> dict[str, Any]:
     """Pack (and optionally R_1-rotate + quantize) any DFlash2 draft checkpoint into `.miv`.
 
@@ -6288,6 +6327,8 @@ def write_dflash2_artifact(
             fwht64=False,
             jobs=jobs,
             legacy_magic=legacy_magic,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
         )
 
     t0 = time.monotonic()
@@ -6436,10 +6477,9 @@ def write_dflash2_artifact(
             padded_k = task["padded_k"]
             do_rot = bool(task["do_rot"])
             plane_layouts = task["plane_layouts"]
-            writers = {
-                p_kind: _IncrementalPlaneWriter(payload_fd, p_kind, off, nb, align)
-                for p_kind, off, nb, align in plane_layouts
-            }
+            writers = _ObjectStreamWriter(
+                payload_fd, task["object_begin"], task["object_bytes"], plane_layouts
+            )
             sse_val = 0.0
             sig_sq_val = 0.0
 
@@ -6460,8 +6500,7 @@ def write_dflash2_artifact(
                         assert r1_arr is not None
                         arr = np.ascontiguousarray(arr @ r1_arr, dtype=np.float32)
                     writers["data"].write(_float32_to_bf16_u16(arr))
-                    plane_records = [writers["data"].finish(obj_name)]
-                    obj_sha = _sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+                    plane_records, obj_sha = writers.finish(obj_name)
                 else:
                     kind, p_off, p_bytes, p_align = plane_layouts[0]
                     view = source.view(sname)
@@ -6535,8 +6574,7 @@ def write_dflash2_artifact(
                 else:
                     raise ValueError(f"Unsupported DFlash2 format_id={fmt_id!r}")
 
-                plane_records = [writers[k_p].finish(obj_name) for k_p, _, _, _ in plane_layouts]
-                obj_sha = _sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+                plane_records, obj_sha = writers.finish(obj_name)
 
             with done_lock:
                 results_by_id[oid] = (plane_records, obj_sha, float(sse_val), float(sig_sq_val))
@@ -6560,19 +6598,45 @@ def write_dflash2_artifact(
             _emit_single(down_task, override_arr=down_sm)
 
         single_tasks = [t for t in planned_tasks if t["source_name"] not in paired_names]
-        max_workers = min(max(1, int(jobs)), 8)
-        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-            if max_workers == 1:
-                for up_t, down_t in awq_pairs:
+        largest_obj = max((int(t["object_bytes"]) for t in planned_tasks), default=0)
+        host_plan = _hs.plan_host_resources(
+            _hs.probe_host_hardware(probe_metal=False),
+            source_bytes=getattr(source, "total_source_bytes", 0),
+            max_object_bytes=largest_obj,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
+            jobs=jobs,
+            windowed_override=source.windowed,
+            workload="pack",
+        )
+        max_workers = max(1, min(host_plan.target_workers, max(1, len(planned_tasks))))
+        with _hs.AdaptiveResourceGuard(host_plan) as guard:
+            def _run_awq_pair(up_t: dict[str, Any], down_t: dict[str, Any]) -> None:
+                with guard.slot(cancel_check=cancel_check):
                     _emit_awq_pair(up_t, down_t)
-                for t in single_tasks:
+
+            def _run_single(t: dict[str, Any]) -> None:
+                with guard.slot(cancel_check=cancel_check):
                     _emit_single(t)
-            else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    futs = [pool.submit(_emit_awq_pair, up_t, down_t) for up_t, down_t in awq_pairs]
-                    futs.extend(pool.submit(_emit_single, t) for t in single_tasks)
-                    for fut in futs:
-                        fut.result()
+
+            with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                if max_workers == 1:
+                    for up_t, down_t in awq_pairs:
+                        _run_awq_pair(up_t, down_t)
+                    for t in single_tasks:
+                        _run_single(t)
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=max_workers,
+                        initializer=_hs.make_worker_initializer(
+                            host_plan.worker_qos, blas_threading="single_threaded"
+                        ),
+                    ) as pool:
+                        futs = [pool.submit(_run_awq_pair, up_t, down_t) for up_t, down_t in awq_pairs]
+                        futs.extend(pool.submit(_run_single, t) for t in single_tasks)
+                        for fut in futs:
+                            fut.result()
+            resource_telemetry = guard.telemetry_dict()
 
         os.fsync(payload_fd)
         os.close(payload_fd)
@@ -6734,6 +6798,8 @@ def write_dflash2_artifact(
             "source_repo": source_repo,
             "source_profile": source_profile,
             "elapsed_seconds": round(time.monotonic() - t0, 4),
+            "hardware_profile": host_plan.to_dict(),
+            "resource_telemetry": resource_telemetry,
         }
         if write_report:
             _write_conversion_report(output_path, report)
@@ -6988,6 +7054,189 @@ class _IncrementalPlaneWriter:
         }
 
 
+_ZERO_HASH_CHUNK = b"\x00" * 65536
+
+
+class _ObjectStreamWriter:
+    """Streaming multi-plane object writer that computes exact object SHA-256 without disk read-back.
+
+    Supports both sequential plane emission (0 B buffered, 0 B read-back) and interleaved
+    chunked plane emission (plane 0 streams directly with 0 B buffered; companion planes
+    buffer up to `max_buffer_bytes` before falling back to `os.pread` only for the
+    individual overflowed plane). Alignment zero-padding gaps are hashed identically to
+    `_sha256_fd_range(fd, object_begin, object_bytes)`.
+    """
+
+    class _PlaneProxy:
+        def __init__(
+            self,
+            parent: "_ObjectStreamWriter",
+            order_idx: int,
+            writer: _IncrementalPlaneWriter,
+        ) -> None:
+            self._parent = parent
+            self._order_idx = order_idx
+            self.writer = writer
+            self._buf: list[bytes] = []
+            self._buf_bytes = 0
+            self._overflowed = False
+            self._streamed_bytes = 0
+
+        def write(self, data: bytes | bytearray | memoryview | np.ndarray) -> None:
+            if isinstance(data, np.ndarray):
+                view = memoryview(np.ascontiguousarray(data)).cast("B")
+            else:
+                view = memoryview(data).cast("B")
+            if not view:
+                return
+            self.writer.write(view)
+            self._parent._on_plane_write(self, view)
+
+    def __init__(
+        self,
+        fd: int,
+        object_begin: int,
+        object_bytes: int,
+        plane_layouts: list[tuple[str, int, int, int]],
+        *,
+        max_buffer_bytes: int = 16 * 1024 * 1024,
+    ) -> None:
+        self.fd = fd
+        self.object_begin = int(object_begin)
+        self.object_bytes = int(object_bytes)
+        self.max_buffer_bytes = max(0, int(max_buffer_bytes))
+        self._orig_order = [kind for kind, _, _, _ in plane_layouts]
+        sorted_layouts = sorted(plane_layouts, key=lambda item: int(item[1]))
+        self._single_exact = (
+            len(sorted_layouts) == 1
+            and int(sorted_layouts[0][1]) == self.object_begin
+            and int(sorted_layouts[0][2]) == self.object_bytes
+        )
+        self._proxies: list[_ObjectStreamWriter._PlaneProxy] = []
+        self._by_kind: dict[str, _ObjectStreamWriter._PlaneProxy] = {}
+        for idx, (kind, off, nbytes, align) in enumerate(sorted_layouts):
+            w = _IncrementalPlaneWriter(fd, kind, int(off), int(nbytes), int(align))
+            proxy = self._PlaneProxy(self, idx, w)
+            self._proxies.append(proxy)
+            self._by_kind[kind] = proxy
+        self._obj_sha = None if self._single_exact else hashlib.sha256()
+        self._obj_cursor = self.object_begin
+        self._active_idx = 0
+        self.readback_bytes = 0
+        if not self._single_exact:
+            self._advance_active()
+
+    def __getitem__(self, kind: str) -> "_ObjectStreamWriter._PlaneProxy":
+        return self._by_kind[kind]
+
+    def _feed_zeros(self, count: int) -> None:
+        if count <= 0 or self._obj_sha is None:
+            return
+        rem = count
+        chunk_len = len(_ZERO_HASH_CHUNK)
+        while rem > 0:
+            step = min(rem, chunk_len)
+            self._obj_sha.update(memoryview(_ZERO_HASH_CHUNK)[:step])
+            rem -= step
+        self._obj_cursor += count
+
+    def _flush_proxy_to_hash(self, proxy: "_ObjectStreamWriter._PlaneProxy") -> None:
+        if self._obj_sha is None:
+            return
+        if proxy._overflowed:
+            # Companion plane exceeded buffer cap while waiting; read back already-written bytes once.
+            already = proxy.writer.written - proxy._streamed_bytes
+            if already > 0:
+                read_off = proxy.writer.offset + proxy._streamed_bytes
+                rem = already
+                while rem > 0:
+                    step = min(rem, 4 * 1024 * 1024)
+                    chunk = _pread_all(self.fd, step, read_off)
+                    self._obj_sha.update(chunk)
+                    read_off += step
+                    rem -= step
+                    self.readback_bytes += step
+                proxy._streamed_bytes += already
+                self._obj_cursor += already
+            proxy._overflowed = False
+        elif proxy._buf:
+            for chunk in proxy._buf:
+                self._obj_sha.update(chunk)
+                proxy._streamed_bytes += len(chunk)
+                self._obj_cursor += len(chunk)
+            proxy._buf.clear()
+            proxy._buf_bytes = 0
+
+    def _advance_active(self) -> None:
+        if self._obj_sha is None:
+            return
+        while self._active_idx < len(self._proxies):
+            p = self._proxies[self._active_idx]
+            if self._obj_cursor < p.writer.offset:
+                self._feed_zeros(p.writer.offset - self._obj_cursor)
+            self._flush_proxy_to_hash(p)
+            if (
+                p.writer.written == p.writer.expected_bytes
+                and p._streamed_bytes == p.writer.expected_bytes
+            ):
+                self._active_idx += 1
+            else:
+                break
+
+    def _on_plane_write(
+        self,
+        proxy: "_ObjectStreamWriter._PlaneProxy",
+        view: memoryview,
+    ) -> None:
+        if self._single_exact or self._obj_sha is None:
+            return
+        if proxy._order_idx == self._active_idx:
+            if self._obj_cursor < proxy.writer.offset:
+                self._feed_zeros(proxy.writer.offset - self._obj_cursor)
+            if proxy._overflowed or proxy._buf:
+                # Flush any prior data written before proxy became active, then this chunk is already on disk
+                # inside writer.written; only flush up to writer.written.
+                self._flush_proxy_to_hash(proxy)
+                if proxy._streamed_bytes < proxy.writer.written:
+                    self._obj_sha.update(view)
+                    proxy._streamed_bytes += len(view)
+                    self._obj_cursor += len(view)
+            else:
+                self._obj_sha.update(view)
+                proxy._streamed_bytes += len(view)
+                self._obj_cursor += len(view)
+            if proxy.writer.written == proxy.writer.expected_bytes:
+                self._advance_active()
+        else:
+            if not proxy._overflowed:
+                if proxy._buf_bytes + len(view) <= self.max_buffer_bytes:
+                    proxy._buf.append(view.tobytes())
+                    proxy._buf_bytes += len(view)
+                else:
+                    proxy._buf.clear()
+                    proxy._buf_bytes = 0
+                    proxy._overflowed = True
+
+    def finish(self, obj_name: str) -> tuple[list[dict], str]:
+        records_by_kind = {
+            kind: self._by_kind[kind].writer.finish(obj_name)
+            for kind in self._orig_order
+        }
+        plane_records = [records_by_kind[kind] for kind in self._orig_order]
+        if self._single_exact:
+            return plane_records, str(plane_records[0]["sha256"])
+        self._advance_active()
+        assert self._obj_sha is not None
+        obj_end = self.object_begin + self.object_bytes
+        if self._obj_cursor < obj_end:
+            self._feed_zeros(obj_end - self._obj_cursor)
+        elif self._obj_cursor > obj_end:
+            raise ValueError(
+                f"{obj_name}: streamed object hash cursor {self._obj_cursor} exceeded end {obj_end}"
+            )
+        return plane_records, self._obj_sha.hexdigest()
+
+
 def _emit_affine_from_source(
     source: SafeTensorSource,
     recipe: ObjectRecipe,
@@ -7029,10 +7278,7 @@ def _emit_affine_from_source(
         else:
             b_raw = np.frombuffer(b_view, dtype=np.uint16).reshape(rows, src_groups)
 
-        writers = {
-            kind: _IncrementalPlaneWriter(fd, kind, off, nbytes, align)
-            for kind, off, nbytes, align in plane_layouts
-        }
+        writers = _ObjectStreamWriter(fd, object_offset, object_bytes, plane_layouts)
 
         if is_tiled:
             bn = 32 if rows >= 65536 else 16
@@ -7137,8 +7383,7 @@ def _emit_affine_from_source(
                 writers["scale"].write(sc_u16)
                 writers["bias"].write(bi_u16)
 
-        plane_records = [writers[kind].finish(recipe.name) for kind, _, _, _ in plane_layouts]
-        obj_sha = _sha256_fd_range(fd, object_offset, object_bytes)
+        plane_records, obj_sha = writers.finish(recipe.name)
         return plane_records, obj_sha, total_sse, total_sig_sq
     finally:
         w_view.release()
@@ -7170,10 +7415,7 @@ def _emit_mxfp4_from_source(
     try:
         w_raw = np.frombuffer(w_view, dtype=np.uint8).reshape(rows, logical_k // 2)
         s_raw = np.frombuffer(s_view, dtype=np.uint8).reshape(rows, logical_k // 32)
-        writers = {
-            kind: _IncrementalPlaneWriter(fd, kind, off, nbytes, align)
-            for kind, off, nbytes, align in plane_layouts
-        }
+        writers = _ObjectStreamWriter(fd, object_offset, object_bytes, plane_layouts)
 
         if is_tiled:
             bn = 32 if rows >= 65536 else 16
@@ -7231,8 +7473,7 @@ def _emit_mxfp4_from_source(
                 writers["data"].write(c_chunk)
                 writers["scale"].write(s_chunk)
 
-        plane_records = [writers[kind].finish(recipe.name) for kind, _, _, _ in plane_layouts]
-        obj_sha = _sha256_fd_range(fd, object_offset, object_bytes)
+        plane_records, obj_sha = writers.finish(recipe.name)
         return plane_records, obj_sha, total_sse, total_sig_sq
     finally:
         w_view.release()
@@ -7354,7 +7595,7 @@ def write_artifact(
     nax_pretile: bool = False,
     fwht64: bool | None = None,
     fwht64_o_proj: bool = True,
-    jobs: int = DEFAULT_JOBS,
+    jobs: int | None = None,
     prerotated_modules: set[str] | frozenset[str] | None = None,
     legacy_magic: bool = False,
     progress_cb: Any | None = None,
@@ -7362,6 +7603,8 @@ def write_artifact(
     dflash2_quant: str = "bf16",
     r1_f32: np.ndarray | None = None,
     strip_non_text: bool = False,
+    resource_profile: str = "auto",
+    memory_budget_gib: float | None = None,
 ) -> dict:
     if dflash2_quant not in _DFLASH2_QUANT_CHOICES:
         raise ValueError(
@@ -7382,6 +7625,8 @@ def write_artifact(
             legacy_magic=legacy_magic,
             progress_cb=progress_cb,
             cancel_check=cancel_check,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
         )
     t0 = time.monotonic()
     preflight = _evaluate_two_layer_capability_and_plan(
@@ -7407,7 +7652,6 @@ def write_artifact(
     if detected == "unknown":
         detected = detect_profile(source)
     eff_fwht64 = resolve_fwht64_enabled(artifact_version, fwht64, detected)
-    max_workers = max(1, int(jobs))
     recipes = build_recipes(source, detected, strip_non_text=strip_non_text)
     output_path = output_path.resolve()
     protected_paths = {shard.path.resolve() for shard in source.shards.values()} | {
@@ -7519,46 +7763,63 @@ def write_artifact(
             return task["object_id"], planes, obj_sha, sse, sig_sq
 
         results_by_id: dict[int, tuple[list[dict], str, float, float]] = {}
-        effective_workers = min(max_workers, max(1, len(planned_tasks)))
-        if source.windowed:
-            # Limit simultaneous resident tensor windows on 96-GiB hosts. The
-            # header mapping stays cold; each tensor mapping dies with its task.
-            largest = max(task["object_bytes"] for task in planned_tasks)
-            effective_workers = min(effective_workers, max(1, (2 << 30) // max(1, largest)))
+        largest = max((int(task["object_bytes"]) for task in planned_tasks), default=0)
+        host_plan = _hs.plan_host_resources(
+            _hs.probe_host_hardware(probe_metal=False),
+            source_bytes=getattr(source, "total_source_bytes", 0),
+            max_object_bytes=largest,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
+            jobs=jobs,
+            windowed_override=source.windowed,
+            workload="pack",
+        )
+        effective_workers = min(host_plan.target_workers, max(1, len(planned_tasks)))
         total_tasks = max(1, len(planned_tasks))
         completed_tasks = 0
         if progress_cb is not None:
             progress_cb("saving", 12.0, f"开始重排写入 {total_tasks} 个权重张量…")
-        if effective_workers <= 1:
-            for task in planned_tasks:
-                if cancel_check is not None and cancel_check():
-                    raise InterruptedError("Artifact packing cancelled")
-                oid, planes, obj_sha, sse, sig_sq = _execute_one(task)
-                results_by_id[oid] = (planes, obj_sha, sse, sig_sq)
-                completed_tasks += 1
-                if progress_cb is not None and (completed_tasks == total_tasks or completed_tasks % 4 == 0):
-                    pct = 12.0 + 80.0 * (completed_tasks / total_tasks)
-                    progress_cb("saving", pct, f"正在重排张量 ({completed_tasks}/{total_tasks})")
-        else:
-            # Submit heaviest tasks first (LPT scheduling) so tail stragglers don't dominate
-            ordered_tasks = sorted(
-                planned_tasks,
-                key=lambda item: (item["do_rot"], item["object_bytes"]),
-                reverse=True,
-            )
-            with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as pool:
-                futures = [pool.submit(_execute_one, task) for task in ordered_tasks]
-                for fut in concurrent.futures.as_completed(futures):
+        with _hs.AdaptiveResourceGuard(host_plan) as guard:
+            def _execute_guarded(task: dict[str, Any]) -> tuple[int, list[dict], str, float, float]:
+                with guard.slot(cancel_check=cancel_check):
+                    return _execute_one(task)
+
+            if effective_workers <= 1:
+                for task in planned_tasks:
                     if cancel_check is not None and cancel_check():
-                        for f in futures:
-                            f.cancel()
                         raise InterruptedError("Artifact packing cancelled")
-                    oid, planes, obj_sha, sse, sig_sq = fut.result()
+                    oid, planes, obj_sha, sse, sig_sq = _execute_guarded(task)
                     results_by_id[oid] = (planes, obj_sha, sse, sig_sq)
                     completed_tasks += 1
                     if progress_cb is not None and (completed_tasks == total_tasks or completed_tasks % 4 == 0):
                         pct = 12.0 + 80.0 * (completed_tasks / total_tasks)
                         progress_cb("saving", pct, f"正在重排张量 ({completed_tasks}/{total_tasks})")
+            else:
+                # Submit heaviest tasks first (LPT scheduling) so tail stragglers don't dominate
+                ordered_tasks = sorted(
+                    planned_tasks,
+                    key=lambda item: (item["do_rot"], item["object_bytes"]),
+                    reverse=True,
+                )
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=effective_workers,
+                    initializer=_hs.make_worker_initializer(
+                        host_plan.worker_qos, blas_threading="single_threaded"
+                    ),
+                ) as pool:
+                    futures = [pool.submit(_execute_guarded, task) for task in ordered_tasks]
+                    for fut in concurrent.futures.as_completed(futures):
+                        if cancel_check is not None and cancel_check():
+                            for f in futures:
+                                f.cancel()
+                            raise InterruptedError("Artifact packing cancelled")
+                        oid, planes, obj_sha, sse, sig_sq = fut.result()
+                        results_by_id[oid] = (planes, obj_sha, sse, sig_sq)
+                        completed_tasks += 1
+                        if progress_cb is not None and (completed_tasks == total_tasks or completed_tasks % 4 == 0):
+                            pct = 12.0 + 80.0 * (completed_tasks / total_tasks)
+                            progress_cb("saving", pct, f"正在重排张量 ({completed_tasks}/{total_tasks})")
+            resource_telemetry = guard.telemetry_dict()
 
         if progress_cb is not None:
             progress_cb("saving", 95.0, "正在封装 .miv 容器清单与校验和…")
@@ -7749,6 +8010,8 @@ def write_artifact(
             "source_config_sha256": source_config_sha256,
             "source_index_sha256": source_index_sha256,
             "elapsed_seconds": round(elapsed, 3),
+            "hardware_profile": host_plan.to_dict(),
+            "resource_telemetry": resource_telemetry,
             "objects": [
                 {
                     "id": record["id"],
@@ -8668,8 +8931,10 @@ def pretile_artifact(
     artifact_version: int | None = None,
     fwht64: bool | None = None,
     fwht64_o_proj: bool = True,
-    jobs: int = DEFAULT_JOBS,
+    jobs: int | None = None,
     legacy_magic: bool = False,
+    resource_profile: str = "auto",
+    memory_budget_gib: float | None = None,
 ) -> dict:
     t0 = time.monotonic()
     input_path = input_path.resolve()
@@ -8681,7 +8946,6 @@ def pretile_artifact(
     target_version = src_version if artifact_version is None else int(artifact_version)
     src_profile = str(src_manifest.get("model", {}).get("source_profile", ""))
     eff_fwht64 = resolve_fwht64_enabled(target_version, fwht64, src_profile)
-    max_workers = max(1, int(jobs))
 
     if target_version == VERSION_V1 and any(
         obj.get("input_transform") == "fwht64" for obj in src_manifest["objects"]
@@ -8777,11 +9041,13 @@ def pretile_artifact(
 
             # Fast passthrough copy when layout and rotation are unchanged
             if target_layout == src_layout and not do_rot:
-                new_planes: list[dict] = []
+                writers = _ObjectStreamWriter(
+                    payload_fd, task["object_begin"], task["object_bytes"], plane_layouts
+                )
                 for kind, p_off, p_bytes, p_align in plane_layouts:
                     src_p = planes_by_kind[kind]
                     s_off = src_payload_offset + int(src_p["offset"])
-                    w = _IncrementalPlaneWriter(payload_fd, kind, p_off, p_bytes, p_align)
+                    w = writers[kind]
                     rem = p_bytes
                     pos = 0
                     while rem:
@@ -8789,21 +9055,16 @@ def pretile_artifact(
                         w.write(_pread_all(src_fd, chunk_sz, s_off + pos))
                         pos += chunk_sz
                         rem -= chunk_sz
-                    new_planes.append(w.finish(name))
-                if len(new_planes) == 1 and new_planes[0]["offset"] == task["object_begin"] and new_planes[0]["bytes"] == task["object_bytes"]:
-                    obj_sha = new_planes[0]["sha256"]
-                else:
-                    obj_sha = _sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+                new_planes, obj_sha = writers.finish(name)
                 return oid, new_planes, obj_sha, 0.0, 0.0
 
             shape = [int(v) for v in obj["shape"]]
             rows = product(shape[:-1])
             logical_k = shape[-1]
             padded_k = int(obj["padded_k"])
-            writers = {
-                kind: _IncrementalPlaneWriter(payload_fd, kind, off, nbytes, align)
-                for kind, off, nbytes, align in plane_layouts
-            }
+            writers = _ObjectStreamWriter(
+                payload_fd, task["object_begin"], task["object_bytes"], plane_layouts
+            )
             total_sse = 0.0
             total_sig_sq = 0.0
 
@@ -8876,8 +9137,7 @@ def pretile_artifact(
                             raw_c, raw_s = c_pad, s_pad
                         writers["data"].write(raw_c)
                         writers["scale"].write(raw_s)
-                plane_records = [writers[kind].finish(name) for kind, _, _, _ in plane_layouts]
-                obj_sha = _sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+                plane_records, obj_sha = writers.finish(name)
                 return oid, plane_records, obj_sha, total_sse, total_sig_sq
 
             if fmt in _MIVFP4_FORMATS:
@@ -8970,8 +9230,7 @@ def pretile_artifact(
                     codes_u8, ms_all, shape, padded_k, target_layout
                 ):
                     writers[p_kind].write(arr)
-                plane_records = [writers[kind].finish(name) for kind, _, _, _ in plane_layouts]
-                obj_sha = _sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+                plane_records, obj_sha = writers.finish(name)
                 return oid, plane_records, obj_sha, total_sse, total_sig_sq
 
             affine = _parse_affine_format(fmt)
@@ -9023,8 +9282,7 @@ def pretile_artifact(
                 writers["nax_sb"].write(
                     _pread_all(src_fd, int(sb_p["bytes"]), src_payload_offset + int(sb_p["offset"]))
                 )
-                plane_records = [writers[kind].finish(name) for kind, _, _, _ in plane_layouts]
-                obj_sha = _sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+                plane_records, obj_sha = writers.finish(name)
                 return oid, plane_records, obj_sha, 0.0, 0.0
 
             sb_buf = np.zeros((groups64, padded_n), dtype=np.uint32) if dst_tiled else None
@@ -9135,27 +9393,49 @@ def pretile_artifact(
             if dst_tiled:
                 assert sb_buf is not None
                 writers["nax_sb"].write(sb_buf)
-            plane_records = [writers[kind].finish(name) for kind, _, _, _ in plane_layouts]
-            obj_sha = _sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+            plane_records, obj_sha = writers.finish(name)
             return oid, plane_records, obj_sha, total_sse, total_sig_sq
 
         results_by_id: dict[int, tuple[list[dict], str, float, float]] = {}
-        effective_workers = min(max_workers, max(1, len(planned_tasks)))
-        if effective_workers <= 1:
-            for task in planned_tasks:
-                oid, planes, obj_sha, sse, sig_sq = _execute_pretile_one(task)
-                results_by_id[oid] = (planes, obj_sha, sse, sig_sq)
-        else:
-            ordered = sorted(
-                planned_tasks,
-                key=lambda item: (item["do_rot"], item["object_bytes"]),
-                reverse=True,
-            )
-            with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as pool:
-                futures = [pool.submit(_execute_pretile_one, task) for task in ordered]
-                for fut in concurrent.futures.as_completed(futures):
-                    oid, planes, obj_sha, sse, sig_sq = fut.result()
+        largest_pt = max((int(task["object_bytes"]) for task in planned_tasks), default=0)
+        host_plan = _hs.plan_host_resources(
+            _hs.probe_host_hardware(probe_metal=False),
+            source_bytes=int(input_path.stat().st_size),
+            max_object_bytes=largest_pt,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
+            jobs=jobs,
+            workload="pack",
+        )
+        effective_workers = min(host_plan.target_workers, max(1, len(planned_tasks)))
+        with _hs.AdaptiveResourceGuard(host_plan) as guard:
+            def _execute_pretile_guarded(
+                task: dict[str, Any],
+            ) -> tuple[int, list[dict], str, float, float]:
+                with guard.slot():
+                    return _execute_pretile_one(task)
+
+            if effective_workers <= 1:
+                for task in planned_tasks:
+                    oid, planes, obj_sha, sse, sig_sq = _execute_pretile_guarded(task)
                     results_by_id[oid] = (planes, obj_sha, sse, sig_sq)
+            else:
+                ordered = sorted(
+                    planned_tasks,
+                    key=lambda item: (item["do_rot"], item["object_bytes"]),
+                    reverse=True,
+                )
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=effective_workers,
+                    initializer=_hs.make_worker_initializer(
+                        host_plan.worker_qos, blas_threading="single_threaded"
+                    ),
+                ) as pool:
+                    futures = [pool.submit(_execute_pretile_guarded, task) for task in ordered]
+                    for fut in concurrent.futures.as_completed(futures):
+                        oid, planes, obj_sha, sse, sig_sq = fut.result()
+                        results_by_id[oid] = (planes, obj_sha, sse, sig_sq)
+            resource_telemetry = guard.telemetry_dict()
 
         os.fsync(payload_fd)
         os.close(payload_fd)
@@ -9244,6 +9524,8 @@ def pretile_artifact(
         "pretiled_objects": pretiled_count,
         "fwht64_objects": fwht64_count,
         "elapsed_seconds": round(elapsed, 3),
+        "hardware_profile": host_plan.to_dict(),
+        "resource_telemetry": resource_telemetry,
     }
     if total_sig_sq > 0.0:
         out_summary["fwht64_sqnr_db"] = round(
@@ -9333,12 +9615,14 @@ def transcode_to_mivfp4(
     fwht64_o_proj: bool = True,
     fwht64_gdn_out: bool = False,
     force_requant_mivfp4: bool = False,
-    jobs: int = DEFAULT_JOBS,
+    jobs: int | None = None,
     legacy_magic: bool = False,
     write_report: bool = True,
     progress_cb: Any | None = None,
     cancel_check: Any | None = None,
     strip_non_text: bool = False,
+    resource_profile: str = "auto",
+    memory_budget_gib: float | None = None,
 ) -> dict[str, Any]:
     """Packager v2.1 fast lossless/high-fidelity transcoder -> mivfp4_e2m1_g64_s16_v1 (.miv v2).
 
@@ -9355,7 +9639,12 @@ def transcode_to_mivfp4(
     t0 = time.monotonic()
     src_path = Path(source_dir)
     out_path = Path(output_path).resolve()
-    source = SafeTensorSource(src_path, expected_revision)
+    source = SafeTensorSource(
+        src_path,
+        expected_revision,
+        resource_profile=resource_profile,
+        memory_budget_gib=memory_budget_gib,
+    )
     try:
         has_full_cfg = _has_full_model_arch_config(source.config)
         preflight = _evaluate_two_layer_capability_and_plan(
@@ -9755,10 +10044,9 @@ def transcode_to_mivfp4(
                     )
                     return task["object_id"], planes, obj_sha, sse, sig_sq, 0, 0
 
-                writers = {
-                    p_kind: _IncrementalPlaneWriter(payload_fd, p_kind, off, nbytes, align)
-                    for p_kind, off, nbytes, align in plane_layouts
-                }
+                writers = _ObjectStreamWriter(
+                    payload_fd, task["object_begin"], task["object_bytes"], plane_layouts
+                )
                 raw_rows = product(raw_shape[:-1])
                 raw_k = int(raw_shape[-1])
                 assert padded_k is not None
@@ -9829,8 +10117,7 @@ def transcode_to_mivfp4(
                             writers[p_kind].write(arr)
                         writers["scale"].write(sc_use)
                         writers["bias"].write(bi_use)
-                    plane_records = [writers[k_p].finish(name) for k_p, _, _, _ in plane_layouts]
-                    obj_sha = _sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+                    plane_records, obj_sha = writers.finish(name)
                     return task["object_id"], plane_records, obj_sha, sse, sig_sq, 0, 0
 
                 if kind == "affine_q8_keep":
@@ -9901,8 +10188,7 @@ def transcode_to_mivfp4(
                             writers[p_kind].write(arr)
                         writers["scale"].write(sc_use)
                         writers["bias"].write(bi_use)
-                    plane_records = [writers[k_p].finish(name) for k_p, _, _, _ in plane_layouts]
-                    obj_sha = _sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+                    plane_records, obj_sha = writers.finish(name)
                     return task["object_id"], plane_records, obj_sha, sse, sig_sq, 0, 0
 
                 if kind in ("nvfp4_expert_group", "mxfp4_expert_group"):
@@ -10105,45 +10391,68 @@ def transcode_to_mivfp4(
                     codes_u8, ms_u32, eff_shape, padded_k, target_layout
                 ):
                     writers[p_kind].write(arr)
-                plane_records = [writers[k_p].finish(name) for k_p, _, _, _ in plane_layouts]
-                obj_sha = _sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+                plane_records, obj_sha = writers.finish(name)
                 return task["object_id"], plane_records, obj_sha, sse, sig_sq, z_ulp, tot_blk
 
             results_by_id: dict[int, tuple[list[dict], str, float, float, int, int]] = {}
-            workers = min(max(1, int(jobs)), max(1, len(planned_tasks)))
+            largest_tc = max((int(t["object_bytes"]) for t in planned_tasks), default=0)
+            host_plan = _hs.plan_host_resources(
+                _hs.probe_host_hardware(probe_metal=False),
+                source_bytes=getattr(source, "total_source_bytes", 0),
+                max_object_bytes=largest_tc,
+                resource_profile=resource_profile,
+                memory_budget_gib=memory_budget_gib,
+                jobs=jobs,
+                windowed_override=source.windowed,
+                workload="transcode",
+            )
+            workers = min(host_plan.target_workers, max(1, len(planned_tasks)))
             total_tasks = max(1, len(planned_tasks))
             completed_tasks = 0
             if progress_cb is not None:
                 progress_cb("quantizing", 15.0, f"开始转码并预排布 {total_tasks} 个张量…")
-            if workers <= 1:
-                for task in planned_tasks:
-                    if cancel_check is not None and cancel_check():
-                        raise InterruptedError("MIVFP4 transcode cancelled")
-                    oid, pl, sha, sse, sig, zu, tb = _exec_transcode_one(task)
-                    results_by_id[oid] = (pl, sha, sse, sig, zu, tb)
-                    completed_tasks += 1
-                    if progress_cb is not None and (completed_tasks == total_tasks or completed_tasks % 4 == 0):
-                        pct = 15.0 + 78.0 * (completed_tasks / total_tasks)
-                        progress_cb("quantizing", pct, f"正在转码重排 ({completed_tasks}/{total_tasks})")
-            else:
-                ordered = sorted(
-                    planned_tasks,
-                    key=lambda item: (item["do_rot"], item["object_bytes"]),
-                    reverse=True,
-                )
-                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures = [pool.submit(_exec_transcode_one, t) for t in ordered]
-                    for fut in concurrent.futures.as_completed(futures):
+            with _hs.AdaptiveResourceGuard(host_plan) as guard:
+                def _exec_transcode_guarded(
+                    task: dict[str, Any],
+                ) -> tuple[int, list[dict], str, float, float, int, int]:
+                    with guard.slot(cancel_check=cancel_check):
+                        return _exec_transcode_one(task)
+
+                if workers <= 1:
+                    for task in planned_tasks:
                         if cancel_check is not None and cancel_check():
-                            for f in futures:
-                                f.cancel()
                             raise InterruptedError("MIVFP4 transcode cancelled")
-                        oid, pl, sha, sse, sig, zu, tb = fut.result()
+                        oid, pl, sha, sse, sig, zu, tb = _exec_transcode_guarded(task)
                         results_by_id[oid] = (pl, sha, sse, sig, zu, tb)
                         completed_tasks += 1
                         if progress_cb is not None and (completed_tasks == total_tasks or completed_tasks % 4 == 0):
                             pct = 15.0 + 78.0 * (completed_tasks / total_tasks)
                             progress_cb("quantizing", pct, f"正在转码重排 ({completed_tasks}/{total_tasks})")
+                else:
+                    ordered = sorted(
+                        planned_tasks,
+                        key=lambda item: (item["do_rot"], item["object_bytes"]),
+                        reverse=True,
+                    )
+                    with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=workers,
+                        initializer=_hs.make_worker_initializer(
+                            host_plan.worker_qos, blas_threading="single_threaded"
+                        ),
+                    ) as pool:
+                        futures = [pool.submit(_exec_transcode_guarded, t) for t in ordered]
+                        for fut in concurrent.futures.as_completed(futures):
+                            if cancel_check is not None and cancel_check():
+                                for f in futures:
+                                    f.cancel()
+                                raise InterruptedError("MIVFP4 transcode cancelled")
+                            oid, pl, sha, sse, sig, zu, tb = fut.result()
+                            results_by_id[oid] = (pl, sha, sse, sig, zu, tb)
+                            completed_tasks += 1
+                            if progress_cb is not None and (completed_tasks == total_tasks or completed_tasks % 4 == 0):
+                                pct = 15.0 + 78.0 * (completed_tasks / total_tasks)
+                                progress_cb("quantizing", pct, f"正在转码重排 ({completed_tasks}/{total_tasks})")
+                resource_telemetry = guard.telemetry_dict()
 
             if progress_cb is not None:
                 progress_cb("saving", 95.0, "正在封装 .miv v2 容器与校验和…")
@@ -10320,6 +10629,8 @@ def transcode_to_mivfp4(
                 "source_config_sha256": source_config_sha256,
                 "source_index_sha256": source_index_sha256,
                 "elapsed_seconds": round(elapsed, 3),
+                "hardware_profile": host_plan.to_dict(),
+                "resource_telemetry": resource_telemetry,
                 "objects": [
                     {
                         "id": r["id"],
@@ -10374,6 +10685,7 @@ def command_transcode_mivfp4(args: argparse.Namespace) -> None:
     raw_fwht = getattr(args, "fwht64", None)
     # Default to fwht64=False on CLI transcode-mivfp4 to preserve exact MXFP4 / 36-40 dB NVFP4 lattice
     eff_fwht = False if raw_fwht is None else bool(raw_fwht)
+    raw_jobs = getattr(args, "jobs", None)
     report = transcode_to_mivfp4(
         args.source,
         art_out,
@@ -10384,9 +10696,11 @@ def command_transcode_mivfp4(args: argparse.Namespace) -> None:
         fwht64_o_proj=bool(getattr(args, "fwht64_o_proj", True)),
         fwht64_gdn_out=bool(getattr(args, "fwht64_gdn_out", False)),
         force_requant_mivfp4=bool(getattr(args, "force_requant_mivfp4", False)),
-        jobs=int(getattr(args, "jobs", DEFAULT_JOBS)),
+        jobs=int(raw_jobs) if raw_jobs is not None else None,
         legacy_magic=bool(getattr(args, "legacy_magic", False)),
         strip_non_text=bool(getattr(args, "strip_non_text", False)),
+        resource_profile=str(getattr(args, "resource_profile", "auto") or "auto"),
+        memory_budget_gib=getattr(args, "memory_budget_gib", None),
     )
     if emit_model_dir:
         mq = _import_mivfp4_quantizer()
@@ -10409,6 +10723,10 @@ def command_transcode_mivfp4(args: argparse.Namespace) -> None:
 def command_convert(args: argparse.Namespace) -> None:
     strip_non_text = bool(getattr(args, "strip_non_text", False))
     target_format = str(getattr(args, "target_format", "native") or "native")
+    raw_jobs = getattr(args, "jobs", None)
+    jobs_arg = int(raw_jobs) if raw_jobs is not None else None
+    res_prof = str(getattr(args, "resource_profile", "auto") or "auto")
+    mem_budget = getattr(args, "memory_budget_gib", None)
     if target_format == "mivfp4" or getattr(args, "profile", "auto") == "nvfp4":
         report = transcode_to_mivfp4(
             args.source,
@@ -10418,10 +10736,12 @@ def command_convert(args: argparse.Namespace) -> None:
             nax_pretile=bool(getattr(args, "nax_pretile", True)),
             fwht64=getattr(args, "fwht64", None),
             fwht64_o_proj=bool(getattr(args, "fwht64_o_proj", True)),
-            jobs=int(getattr(args, "jobs", DEFAULT_JOBS)),
+            jobs=jobs_arg,
             legacy_magic=bool(getattr(args, "legacy_magic", False)),
             force_requant_mivfp4=bool(getattr(args, "force_requant_mivfp4", False)),
             strip_non_text=strip_non_text,
+            resource_profile=res_prof,
+            memory_budget_gib=mem_budget,
         )
         print(
             json.dumps(
@@ -10431,7 +10751,12 @@ def command_convert(args: argparse.Namespace) -> None:
             )
         )
         return
-    source = SafeTensorSource(args.source, args.expected_revision)
+    source = SafeTensorSource(
+        args.source,
+        args.expected_revision,
+        resource_profile=res_prof,
+        memory_budget_gib=mem_budget,
+    )
     try:
         if args.profile == "auto" and _detect_profile_from_headers(source.config, source.tensors) == "nvfp4":
             source.close()
@@ -10443,9 +10768,11 @@ def command_convert(args: argparse.Namespace) -> None:
                 nax_pretile=bool(getattr(args, "nax_pretile", True)),
                 fwht64=getattr(args, "fwht64", None),
                 fwht64_o_proj=bool(getattr(args, "fwht64_o_proj", True)),
-                jobs=int(getattr(args, "jobs", DEFAULT_JOBS)),
+                jobs=jobs_arg,
                 legacy_magic=bool(getattr(args, "legacy_magic", False)),
                 strip_non_text=strip_non_text,
+                resource_profile=res_prof,
+                memory_budget_gib=mem_budget,
             )
             print(
                 json.dumps(
@@ -10469,11 +10796,13 @@ def command_convert(args: argparse.Namespace) -> None:
             ),
             fwht64=getattr(args, "fwht64", None),
             fwht64_o_proj=bool(getattr(args, "fwht64_o_proj", True)),
-            jobs=int(getattr(args, "jobs", DEFAULT_JOBS)),
+            jobs=jobs_arg,
             legacy_magic=bool(getattr(args, "legacy_magic", False)),
             dflash2_quant=dflash2_quant,
             r1_f32=r1_f32,
             strip_non_text=strip_non_text,
+            resource_profile=res_prof,
+            memory_budget_gib=mem_budget,
         )
         print(
             json.dumps(
@@ -10487,14 +10816,17 @@ def command_convert(args: argparse.Namespace) -> None:
 
 
 def command_pretile(args: argparse.Namespace) -> None:
+    raw_jobs = getattr(args, "jobs", None)
     summary = pretile_artifact(
         args.input,
         args.output,
         artifact_version=int(getattr(args, "artifact_version", DEFAULT_ARTIFACT_VERSION)),
         fwht64=getattr(args, "fwht64", None),
         fwht64_o_proj=bool(getattr(args, "fwht64_o_proj", True)),
-        jobs=int(getattr(args, "jobs", DEFAULT_JOBS)),
+        jobs=int(raw_jobs) if raw_jobs is not None else None,
         legacy_magic=bool(getattr(args, "legacy_magic", False)),
+        resource_profile=str(getattr(args, "resource_profile", "auto") or "auto"),
+        memory_budget_gib=getattr(args, "memory_budget_gib", None),
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
 
@@ -11050,7 +11382,7 @@ def command_qda_search(args: argparse.Namespace) -> None:
             artifact_version=int(getattr(args, "artifact_version", DEFAULT_ARTIFACT_VERSION)),
             fwht64=getattr(args, "fwht64", None),
             fwht64_o_proj=bool(getattr(args, "fwht64_o_proj", True)),
-            jobs=int(getattr(args, "jobs", DEFAULT_JOBS)),
+            jobs=int(args.jobs) if getattr(args, "jobs", None) is not None else DEFAULT_JOBS,
             legacy_magic=bool(getattr(args, "legacy_magic", False)),
         )
         summary["artifact"] = str(args.output_artifact.resolve())
@@ -11888,6 +12220,7 @@ def bundle_mtp_artifact(
 
 
 def command_extract_mtp(args: argparse.Namespace) -> None:
+    raw_jobs = getattr(args, "jobs", None)
     report = extract_mtp_artifact(
         args.source,
         args.output,
@@ -11898,7 +12231,7 @@ def command_extract_mtp(args: argparse.Namespace) -> None:
         artifact_version=getattr(args, "artifact_version", None),
         fwht64=getattr(args, "fwht64", None),
         fwht64_o_proj=bool(getattr(args, "fwht64_o_proj", True)),
-        jobs=int(getattr(args, "jobs", DEFAULT_JOBS)),
+        jobs=int(raw_jobs) if raw_jobs is not None else DEFAULT_JOBS,
         legacy_magic=bool(getattr(args, "legacy_magic", False)),
     )
     print(json.dumps(report, indent=2, sort_keys=True))
@@ -11942,8 +12275,20 @@ def _add_v2_artifact_args(
     subparser.add_argument(
         "--jobs",
         type=int,
-        default=DEFAULT_JOBS,
-        help=f"parallel worker count for quantization/pre-tiling (default: {DEFAULT_JOBS})",
+        default=None,
+        help="parallel worker count override for quantization/pre-tiling (default: auto-sized from host hardware profile)",
+    )
+    subparser.add_argument(
+        "--resource-profile",
+        choices=_hs.RESOURCE_PROFILES,
+        default="auto",
+        help="host resource utilization tier: auto | eco | balanced | max (default: auto)",
+    )
+    subparser.add_argument(
+        "--memory-budget-gib",
+        type=float,
+        default=None,
+        help="optional memory budget override in GiB for adaptive windowing, prefetch, and concurrency",
     )
     subparser.add_argument(
         "--legacy-magic",
@@ -11953,18 +12298,26 @@ def _add_v2_artifact_args(
 
 
 def command_inspect_source(args: argparse.Namespace) -> None:
+    raw_jobs = getattr(args, "jobs", None)
     report = inspect_source_checkpoint(
         args.model_dir,
         target_model_dir=getattr(args, "target_model", None),
         nax_pretile=bool(getattr(args, "nax_pretile", True)),
         artifact_version=int(getattr(args, "artifact_version", DEFAULT_ARTIFACT_VERSION)),
         strip_non_text=bool(getattr(args, "strip_non_text", False)),
+        resource_profile=str(getattr(args, "resource_profile", "auto") or "auto"),
+        memory_budget_gib=getattr(args, "memory_budget_gib", None),
+        jobs=int(raw_jobs) if raw_jobs is not None else None,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
 def command_quantize_mivfp4(args: argparse.Namespace) -> None:
     mq = _import_mivfp4_quantizer()
+    raw_jobs = getattr(args, "jobs", None)
+    jobs_arg = int(raw_jobs) if raw_jobs is not None else None
+    res_prof = str(getattr(args, "resource_profile", "auto") or "auto")
+    mem_budget = getattr(args, "memory_budget_gib", None)
     if getattr(args, "dry_run", False):
         plan = mq.plan_mivfp4_encode(
             args.source,
@@ -11981,6 +12334,10 @@ def command_quantize_mivfp4(args: argparse.Namespace) -> None:
             fwht64_gdn_out=bool(args.fwht64_gdn_out),
             nax_pretile=bool(args.nax_pretile),
             force_requant_mivfp4=bool(args.force_requant_mivfp4),
+            metal_encoder_dir=getattr(args, "metal_encoder_dir", None),
+            jobs=jobs_arg,
+            resource_profile=res_prof,
+            memory_budget_gib=mem_budget,
         )
         print(json.dumps(plan, indent=2, sort_keys=True))
         return
@@ -12014,7 +12371,9 @@ def command_quantize_mivfp4(args: argparse.Namespace) -> None:
         calibration_seq_len=int(args.calibration_seq_len),
         spinquant_steps=int(args.spinquant_steps),
         force_requant_mivfp4=bool(args.force_requant_mivfp4),
-        jobs=int(args.jobs),
+        jobs=jobs_arg,
+        resource_profile=res_prof,
+        memory_budget_gib=mem_budget,
         progress_cb=_stderr_progress,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
@@ -12299,6 +12658,24 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=False,
         help="strip non-text (vision/projector/audio) tensors during planning (default: False)",
+    )
+    inspect_source.add_argument(
+        "--resource-profile",
+        choices=_hs.RESOURCE_PROFILES,
+        default="auto",
+        help="host resource utilization tier for hardware_profile planning (default: auto)",
+    )
+    inspect_source.add_argument(
+        "--memory-budget-gib",
+        type=float,
+        default=None,
+        help="optional memory budget override in GiB for hardware_profile planning",
+    )
+    inspect_source.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="optional parallel worker count override for hardware_profile planning",
     )
     inspect_source.set_defaults(func=command_inspect_source)
     return parser

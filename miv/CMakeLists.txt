@@ -3241,3 +3241,16 @@ if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_inspect_materializatio
       "$<TARGET_FILE:omlx_m5_inspect_materialization>"
   )
 endif()
+
+if(BUILD_TESTING AND Python_EXECUTABLE)
+  add_test(
+    NAME omlx_m5_host_scheduler_tests
+    COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_host_scheduler_and_adaptive_guard.py"
+  )
+  if(DEFINED OMLX_M5_ENCODER_OUTPUT_DIR)
+    set_tests_properties(
+      omlx_m5_host_scheduler_tests
+      PROPERTIES ENVIRONMENT "MIV_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR}"
+    )
+  endif()
+endif()

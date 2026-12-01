@@ -63,15 +63,12 @@ inline float total_error(float err) {
   r += simd_shuffle(err, 24);
   return r;
 }
-kernel void quant_gauss(device const float *input [[buffer(0)]],
-                        device uchar *codes [[buffer(1)]],
-                        device uint *scales [[buffer(2)]],
-                        constant uint &groups [[buffer(3)]],
-                        uint gid [[thread_position_in_grid]],
-                        uint lane [[thread_index_in_simdgroup]]) {
-  uint g = gid / 32;
-  if (g >= groups)
-    return;
+
+inline float2 quant_gauss_core(device const float *input,
+                               device uchar *codes,
+                               device uint *scales,
+                               uint g,
+                               uint lane) {
   uint i = (lane / 8) * 16 + (lane & 7);
   ulong base = ulong(g) * 64;
   const float2 w = float2(input[base + i], input[base + i + 8]);
@@ -118,4 +115,34 @@ kernel void quant_gauss(device const float *input [[buffer(0)]],
             (simd_shuffle(best.u, 24) << 28);
   if (lane == 0)
     scales[g] = ms;
+  float g_err = total_error(best.err);
+  float g_sig = total_error(sum8(a.x * a.x + a.y * a.y));
+  return float2(g_err, g_sig);
+}
+
+kernel void quant_gauss(device const float *input [[buffer(0)]],
+                        device uchar *codes [[buffer(1)]],
+                        device uint *scales [[buffer(2)]],
+                        constant uint &groups [[buffer(3)]],
+                        uint gid [[thread_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  uint g = gid / 32;
+  if (g >= groups)
+    return;
+  (void)quant_gauss_core(input, codes, scales, g, lane);
+}
+
+kernel void quant_gauss_metrics(device const float *input [[buffer(0)]],
+                                device uchar *codes [[buffer(1)]],
+                                device uint *scales [[buffer(2)]],
+                                constant uint &groups [[buffer(3)]],
+                                device float2 *group_metrics [[buffer(4)]],
+                                uint gid [[thread_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+  uint g = gid / 32;
+  if (g >= groups)
+    return;
+  float2 m = quant_gauss_core(input, codes, scales, g, lane);
+  if (lane == 0)
+    group_metrics[g] = m;
 }

@@ -154,6 +154,9 @@ def test_release_bundles_canonical_packer_and_encoder_standalone(tmp_path: Path)
 
     assert artifact_src == (REPO_ROOT / "packer" / "m5_artifact.py")
     assert quantize_src == (REPO_ROOT / "encoder" / "m5_mivfp4_quantize.py")
+    scheduler_src = build_m5_release.resolve_shipped_tool_source("m5_host_scheduler.py")
+    assert scheduler_src == (REPO_ROOT / "packer" / "m5_host_scheduler.py")
+    assert "m5_host_scheduler.py" in build_m5_release.SHIPPED_TOOLS
     assert "m5_artifact.py" in build_m5_release.SHIPPED_TOOLS
     assert "m5_mivfp4_quantize.py" in build_m5_release.SHIPPED_TOOLS
     assert "m5_mivfp4_metal.py" in build_m5_release.SHIPPED_TOOLS
@@ -168,9 +171,10 @@ def test_release_bundles_canonical_packer_and_encoder_standalone(tmp_path: Path)
         "bf16",
     }
 
-    # Verify both copied side-by-side into an isolated tools/ dir import cleanly with zero repo references
+    # Verify shipped tools copied side-by-side into an isolated tools/ dir import cleanly with zero repo references
     iso_tools = tmp_path / "tools"
     iso_tools.mkdir()
+    shutil.copy2(scheduler_src, iso_tools / "m5_host_scheduler.py")
     shutil.copy2(artifact_src, iso_tools / "m5_artifact.py")
     shutil.copy2(quantize_src, iso_tools / "m5_mivfp4_quantize.py")
 

@@ -49,6 +49,7 @@ REQUIRED_BINARIES = (
 SHIPPED_TOOLS = (
     "m5_silicon_profile.py",
     "m5_target_guard.py",
+    "m5_host_scheduler.py",
     "m5_artifact.py",
     "m5_mivfp4_quantize.py",
     "m5_mivfp4_metal.py",
@@ -179,6 +180,7 @@ PROVIDER_CONVERTER = {
 }
 
 _CANONICAL_TOOL_MARKERS = {
+    "m5_host_scheduler.py": "class AdaptiveResourceGuard:",
     "m5_artifact.py": "def write_dflash2_artifact(",
     "m5_mivfp4_quantize.py": "def rotate_companion_dflash2_checkpoint(",
 }

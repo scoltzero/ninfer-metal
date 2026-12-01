@@ -1314,6 +1314,52 @@ def _ple_shard_rows(src, module, rows):
     raise ValueError(f"Unsupported PLE shard dtype {info.dtype}")
 
 
+def _iter_ple_shard_f32_chunks(
+    src: ma.SafeTensorSource, module: str, chunk_rows: int = 16384
+):
+    """Stream a non-U32 PLE shard as FP32 row chunks using a single mmap view per shard."""
+    name = module + ".weight"
+    info = src.tensors[name]
+    total_rows = int(info.shape[0])
+    dtype_map = {"BF16": "<u2", "F16": "<f2", "F32": "<f4"}
+    if info.dtype == "U32":
+        for r0 in range(0, total_rows, chunk_rows):
+            yield _ple_shard_rows(src, module, slice(r0, min(r0 + chunk_rows, total_rows)))
+        return
+    fp8_scale: np.ndarray | None = None
+    if info.dtype in ma._FP8_DTYPES:
+        for suffix in (".weight_scale_inv", ".weight_scale"):
+            key = module + suffix
+            if key in src.tensors:
+                fp8_scale = ma._read_raw_float_or_fp8_f32(src, key)
+                break
+        raw_dt = "u1"
+    elif info.dtype in dtype_map:
+        raw_dt = dtype_map[info.dtype]
+    else:
+        raise ValueError(f"Unsupported PLE shard dtype {info.dtype}")
+
+    with src.view(name) as data:
+        arr = np.frombuffer(data, dtype=raw_dt).reshape(info.shape)
+        for r0 in range(0, total_rows, chunk_rows):
+            r1 = min(r0 + chunk_rows, total_rows)
+            raw_chunk = arr[r0:r1]
+            if info.dtype == "BF16":
+                yield ma._bf16_u16_to_float32(raw_chunk)
+            elif info.dtype in ("F16", "F32"):
+                yield raw_chunk.astype(np.float32, copy=False)
+            else:
+                vals = ma.decode_fp8_u8_f32(raw_chunk, info.dtype)
+                if fp8_scale is None:
+                    yield vals
+                elif fp8_scale.size == 1:
+                    yield vals * fp8_scale.item()
+                else:
+                    rb = math.ceil(total_rows / fp8_scale.shape[0])
+                    ids = np.arange(r0, r1)
+                    yield ma._broadcast_or_repeat_scale(vals, fp8_scale[ids // rb])
+
+
 def _calibrate_qwen4_ple(src, cfg, prefix, tokens, hyper, samples, keep):
     h, n = int(cfg["hidden_size"]), int(cfg["ngram_size"])
     nh, streams = int(cfg["heads_per_ngram"]), int(cfg["hc_count"])
@@ -1825,7 +1871,9 @@ def rotate_companion_dflash2_checkpoint(
     rotate_embed_tokens: bool = False,
     dflash2_quant: str = "bf16",
     nax_pretile: bool = True,
-    jobs: int = ma.DEFAULT_JOBS,
+    jobs: int | None = None,
+    resource_profile: str = "auto",
+    memory_budget_gib: float | None = None,
     progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Rotate (optional `R_1`) and pack/quantize any DFlash2 checkpoint (`bf16` / `q8` / `mivfp4`) into `.miv`."""
@@ -1838,7 +1886,12 @@ def rotate_companion_dflash2_checkpoint(
     else:
         art_out.parent.mkdir(parents=True, exist_ok=True)
 
-    src = ma.SafeTensorSource(df_dir, None)
+    src = ma.SafeTensorSource(
+        df_dir,
+        None,
+        resource_profile=resource_profile,
+        memory_budget_gib=memory_budget_gib,
+    )
     try:
         rep = ma.write_dflash2_artifact(
             src,
@@ -1849,6 +1902,8 @@ def rotate_companion_dflash2_checkpoint(
             rotate_embed_tokens=rotate_embed_tokens,
             nax_pretile=nax_pretile,
             jobs=jobs,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
             progress_cb=progress_cb,
         )
         if emit_model_dir or art_out.name == "model.miv":
@@ -2061,6 +2116,27 @@ def estimate_mivfp4_job(
     }
 
 
+def _estimate_max_layer_fp32_bytes(linear_specs: dict[str, dict[str, Any]]) -> int:
+    by_layer: dict[str, int] = {}
+    for mod, spec in linear_specs.items():
+        gk = _task_group_key(mod)
+        if gk.startswith("layer."):
+            elems = ma.product(tuple(int(d) for d in spec["raw_shape"]))
+            by_layer[gk] = by_layer.get(gk, 0) + elems * 4
+    return max(by_layer.values(), default=0)
+
+
+def _discover_effective_metal_dir(metal_encoder_dir: Path | str | None) -> Path | None:
+    if metal_encoder_dir is not None:
+        return Path(metal_encoder_dir).expanduser().resolve()
+    try:
+        from m5_mivfp4_metal import discover_metal_encoder_dir
+
+        return discover_metal_encoder_dir(None)
+    except Exception:
+        return None
+
+
 def plan_mivfp4_encode(
     source_dir_or_headers: Path | str | dict[str, Any],
     *,
@@ -2079,6 +2155,10 @@ def plan_mivfp4_encode(
     nax_pretile: bool = True,
     force_requant_mivfp4: bool = False,
     source_plan: ma.SourcePlan | None = None,
+    metal_encoder_dir: Path | str | None = None,
+    jobs: int | None = None,
+    resource_profile: str = "auto",
+    memory_budget_gib: float | None = None,
 ) -> dict[str, Any]:
     """Zero-weight (<50 ms) Pass 0 + Pass 1 + Pass 2 encoder dry-run preflight & layout planner."""
     t0 = time.perf_counter()
@@ -2120,10 +2200,23 @@ def plan_mivfp4_encode(
         ).require_valid()
     )
 
+    total_source_bytes = sum(int(t.nbytes) for t in raw_headers.values())
+    max_raw_tensor_bytes = max((int(t.nbytes) for t in raw_headers.values()), default=0)
+    eff_metal_dir = _discover_effective_metal_dir(metal_encoder_dir)
+
     if cls.kind == "dflash2":
         if dflash2_quant not in ma._DFLASH2_QUANT_CHOICES:
             raise ValueError(f"Unsupported dflash2_quant {dflash2_quant!r}")
         comp_objs = Counter({"speculative": len(src_plan.direct_tensors)})
+        hw_plan_df = ma._hs.plan_host_resources(
+            ma._hs.probe_host_hardware(eff_metal_dir),
+            source_bytes=total_source_bytes,
+            max_object_bytes=max_raw_tensor_bytes,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
+            jobs=jobs,
+            workload="pack",
+        )
         return {
             "schema": "miv-encoder-dry-run-v1",
             "source_dir": src_path_str,
@@ -2131,6 +2224,7 @@ def plan_mivfp4_encode(
             "route": f"dflash2_{dflash2_quant}",
             "valid": True,
             "source_plan": src_plan.summary_dict(),
+            "hardware_profile": hw_plan_df.to_dict(),
             "pass1_calibration": {"enabled": False, "validated": True, "layers": 0},
             "pass2_artifact": {
                 "object_count": len(src_plan.direct_tensors),
@@ -2423,6 +2517,18 @@ def plan_mivfp4_encode(
             cursor = ma.align_up(cursor, ma.PLANE_ALIGNMENT)
             cursor += p_bytes
 
+    max_layer_fp32 = _estimate_max_layer_fp32_bytes(linear_specs)
+    hw_plan = ma._hs.plan_host_resources(
+        ma._hs.probe_host_hardware(eff_metal_dir),
+        source_bytes=total_source_bytes,
+        max_layer_fp32_bytes=max_layer_fp32,
+        max_object_bytes=max_raw_tensor_bytes,
+        resource_profile=resource_profile,
+        memory_budget_gib=memory_budget_gib,
+        jobs=jobs,
+        workload=("transcode" if route == "transcode" else "encode"),
+    )
+
     return {
         "schema": "miv-encoder-dry-run-v1",
         "source_dir": src_path_str,
@@ -2431,6 +2537,7 @@ def plan_mivfp4_encode(
         "target_bpw": float(target_bpw),
         "valid": True,
         "source_plan": src_plan.summary_dict(),
+        "hardware_profile": hw_plan.to_dict(),
         "sensitivity_source_plan": sens_summary,
         "companion_dflash2_plan": dflash_summary,
         "pass1_calibration": {
@@ -2479,7 +2586,9 @@ def quantize_to_mivfp4(
     calibration_seq_len: int = 96,
     spinquant_steps: int = 18,
     force_requant_mivfp4: bool = False,
-    jobs: int = ma.DEFAULT_JOBS,
+    jobs: int | None = None,
+    resource_profile: str = "auto",
+    memory_budget_gib: float | None = None,
     progress_cb: ProgressCallback | None = None,
     metal_encoder_dir: Path | str | None = None,
 ) -> dict[str, Any]:
@@ -2506,6 +2615,10 @@ def quantize_to_mivfp4(
         fwht64_gdn_out=fwht64_gdn_out,
         nax_pretile=nax_pretile,
         force_requant_mivfp4=force_requant_mivfp4,
+        metal_encoder_dir=metal_encoder_dir,
+        jobs=jobs,
+        resource_profile=resource_profile,
+        memory_budget_gib=memory_budget_gib,
     )
 
     cls = classify_mivfp4_source(src_dir)
@@ -2520,6 +2633,8 @@ def quantize_to_mivfp4(
             dflash2_quant=dflash2_quant,
             nax_pretile=nax_pretile,
             jobs=jobs,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
             progress_cb=progress_cb,
         )
     if cls.kind == "oq_affine" and not force_requant_mivfp4:
@@ -2567,6 +2682,8 @@ def quantize_to_mivfp4(
             jobs=jobs,
             progress_cb=_tc_cb if progress_cb is not None else None,
             strip_non_text=strip_non_text,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
         )
         if emit_model_dir:
             is_mixed_fp8 = cls.kind.endswith("_fp8")
@@ -2583,8 +2700,13 @@ def quantize_to_mivfp4(
 
     eff_fwht64 = True if fwht64 is None else bool(fwht64)
 
-    # Run BLAS/LAPACK-heavy pipeline with Accelerate speculative SIMD FP-flag noise suppressed
-    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+    # Run BLAS/LAPACK-heavy pipeline with Accelerate speculative SIMD FP-flag noise suppressed;
+    # main thread keeps multi-threaded BLAS for serial calibration/SpinQuant/layer-prep while
+    # multi-worker pools switch thread-locally to single-threaded BLAS to prevent oversubscription.
+    with (
+        np.errstate(divide="ignore", over="ignore", invalid="ignore"),
+        ma._hs.blas_threading_scope("multi_threaded"),
+    ):
         return _quantize_to_mivfp4_body(
             src_dir=src_dir,
             out_target=out_target,
@@ -2609,6 +2731,8 @@ def quantize_to_mivfp4(
             calibration_seq_len=calibration_seq_len,
             spinquant_steps=spinquant_steps,
             jobs=jobs,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
             progress_cb=progress_cb,
             metal_encoder_dir=metal_encoder_dir,
             t0=t0,
@@ -2759,7 +2883,9 @@ def _quantize_to_mivfp4_body(
     calibration_samples: int,
     calibration_seq_len: int,
     spinquant_steps: int,
-    jobs: int,
+    jobs: int | None,
+    resource_profile: str,
+    memory_budget_gib: float | None,
     progress_cb: ProgressCallback | None,
     metal_encoder_dir: Path | str | None,
     t0: float,
@@ -2767,21 +2893,12 @@ def _quantize_to_mivfp4_body(
     # Full 5-stage pipeline on BF16 / FP16 / F32 / FP8 source using TRUE two-pass layer-by-layer streaming
     # (peak RAM bounded to ~1 single transformer layer + SpinQuant workspace instead of full FP32 model).
     metal_fitter = None
-    if metal_encoder_dir is not None:
-        from m5_mivfp4_metal import MetalGaussEncoder
-
-        metal_fitter = MetalGaussEncoder(metal_encoder_dir)
-    else:
-        try:
-            from m5_mivfp4_metal import MetalGaussEncoder, discover_metal_encoder_dir
-
-            auto_metal_dir = discover_metal_encoder_dir(None)
-            if auto_metal_dir is not None:
-                metal_fitter = MetalGaussEncoder(auto_metal_dir)
-        except Exception:
-            metal_fitter = None
-    quantize_plain_gauss = metal_fitter.quantize if metal_fitter is not None else ma.quantize_mivfp4_f32
-    source = ma.SafeTensorSource(src_dir, None)
+    source = ma.SafeTensorSource(
+        src_dir,
+        None,
+        resource_profile=resource_profile,
+        memory_budget_gib=memory_budget_gib,
+    )
     cal_source: ma.SafeTensorSource | None = None
     try:
         _canonicalize_qwen4_source(source)
@@ -2868,6 +2985,40 @@ def _quantize_to_mivfp4_body(
             k.endswith("self_attn.q_proj") and linear_specs[k]["raw_shape"][0] == 2 * q_heads * head_dim
             for k in linear_specs
         )
+
+        # Build host-adapted resource plan & initialize multi-slot Metal encoder
+        eff_metal_dir = _discover_effective_metal_dir(metal_encoder_dir)
+        hw = ma._hs.probe_host_hardware(eff_metal_dir)
+        max_layer_fp32 = _estimate_max_layer_fp32_bytes(linear_specs)
+        max_raw_obj_bytes = max((int(t.nbytes) for t in source.tensors.values()), default=0)
+        host_plan = ma._hs.plan_host_resources(
+            hw,
+            source_bytes=getattr(source, "total_source_bytes", 0),
+            max_layer_fp32_bytes=max_layer_fp32,
+            max_object_bytes=max_raw_obj_bytes,
+            resource_profile=resource_profile,
+            memory_budget_gib=memory_budget_gib,
+            jobs=jobs,
+            windowed_override=source.windowed,
+            workload="encode",
+        )
+        if eff_metal_dir is not None:
+            if metal_encoder_dir is not None:
+                from m5_mivfp4_metal import MetalGaussEncoder
+
+                metal_fitter = MetalGaussEncoder(
+                    eff_metal_dir, slots=max(1, int(host_plan.metal_slots or 2))
+                )
+            else:
+                try:
+                    from m5_mivfp4_metal import MetalGaussEncoder
+
+                    metal_fitter = MetalGaussEncoder(
+                        eff_metal_dir, slots=max(1, int(host_plan.metal_slots or 2))
+                    )
+                except Exception:
+                    metal_fitter = None
+        quantize_plain_gauss = metal_fitter.quantize if metal_fitter is not None else ma.quantize_mivfp4_f32
 
         # ------------------------------------------------------------------
         # PASS 1: Streaming Calibration + Low-Rank Woodbury SpinQuant R_1/R_2
@@ -2993,13 +3144,25 @@ def _quantize_to_mivfp4_body(
         layer_awq_scales: dict[str, np.ndarray] = {}
         layer_gdn_scales: dict[str, np.ndarray] = {}
         awq_applied_layers: set[int] = set()
+        act_map_lock = threading.Lock()
 
-        def _prepare_layer_tensors(l_idx: int) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-            """Load ONLY layer `l_idx` into FP32, apply Stage 1 (R1/R2/gamma) + Stage 2 (AWQ), and return dicts."""
+        def _prepare_layer_tensors(
+            l_idx: int,
+            *,
+            include_3d_experts: bool = True,
+        ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+            """Load ONLY layer `l_idx` into FP32, apply Stage 1 (R1/R2/gamma) + Stage 2 (AWQ), and return dicts.
+
+            When `include_3d_experts=False` (used during Stage 5a `mivfp4e` sensitivity scoring),
+            3D MoE expert tensors are skipped entirely since sensitivity promotion only considers
+            2D projections — saving tens to hundreds of GB of redundant disk reads and R_1 GEMMs.
+            """
             lp = f"{prefix}layers.{l_idx}."
             layer_lin: dict[str, np.ndarray] = {}
             layer_dir: dict[str, np.ndarray] = {}
             for mod in linears_by_group.get(f"layer.{l_idx}", ()):
+                if not include_3d_experts and len(linear_specs[mod]["raw_shape"]) != 2:
+                    continue
                 layer_lin[mod] = _load_linear_raw_f32(mod)
 
             if r1_f32 is not None:
@@ -3102,7 +3265,8 @@ def _quantize_to_mivfp4_body(
                                 layer_lin[uk] = np.ascontiguousarray(layer_lin[uk] / scales[:, :, None], dtype=np.float32)
                                 layer_lin[dk] = np.ascontiguousarray(layer_lin[dk] * scales[:, None, :], dtype=np.float32)
                         else:
-                            a_swi = act_map.get(dk)
+                            with act_map_lock:
+                                a_swi = act_map.get(dk)
                             up_sm, dn_sm, scales = apply_awq_coupled_smoothing(
                                 layer_lin[uk], layer_lin[dk], a_swi
                             )
@@ -3110,7 +3274,8 @@ def _quantize_to_mivfp4_body(
                             layer_lin[dk] = dn_sm
                             layer_awq_scales[dk] = scales
                             if a_swi is not None and scales.ndim == 1:
-                                act_map[dk] = np.ascontiguousarray(a_swi / scales[None, :], dtype=np.float32)
+                                with act_map_lock:
+                                    act_map[dk] = np.ascontiguousarray(a_swi / scales[None, :], dtype=np.float32)
 
                 gn_k = lp + "linear_attn.norm.weight"
                 go_k = lp + "linear_attn.out_proj"
@@ -3128,9 +3293,10 @@ def _quantize_to_mivfp4_body(
                                 np.clip(np.power(1.0 / np.maximum(w_col_rms, 1e-4), 0.35), 0.5, 2.0)
                             )
                             layer_gdn_scales[go_k] = s_gdn
-                            if go_k in act_map:
-                                s_rep0 = np.tile(s_gdn, hv)
-                                act_map[go_k] = np.ascontiguousarray(act_map[go_k] / s_rep0[None, :], dtype=np.float32)
+                            with act_map_lock:
+                                if go_k in act_map:
+                                    s_rep0 = np.tile(s_gdn, hv)
+                                    act_map[go_k] = np.ascontiguousarray(act_map[go_k] / s_rep0[None, :], dtype=np.float32)
                         s_rep = np.tile(s_gdn, hv)
                         layer_dir[gn_k] = np.ascontiguousarray(gn_w / s_gdn, dtype=np.float32)
                         layer_lin[go_k] = np.ascontiguousarray(go_w * s_rep[None, :], dtype=np.float32)
@@ -3139,19 +3305,20 @@ def _quantize_to_mivfp4_body(
             return layer_lin, layer_dir
 
         def _acts_for_module(mod: str) -> np.ndarray | None:
-            if mod in act_map:
-                return act_map[mod]
-            if mod in ("lm_head", prefix + "lm_head"):
-                return act_map.get("final_unit")
-            m = _LAYER_IDX_RE.search(mod)
-            if m is not None and not ma._is_mtp_object_name(mod):
-                l_idx = int(m.group(1))
-                lp = f"{prefix}layers.{l_idx}."
-                if mod.startswith(lp + "self_attn.") or mod.startswith(lp + "linear_attn.in_proj"):
-                    return act_map.get(f"layer.{l_idx}.in_unit")
-                if mod.startswith(lp + "mlp."):
-                    return act_map.get(f"layer.{l_idx}.post_unit")
-            return None
+            with act_map_lock:
+                if mod in act_map:
+                    return act_map[mod]
+                if mod in ("lm_head", prefix + "lm_head"):
+                    return act_map.get("final_unit")
+                m = _LAYER_IDX_RE.search(mod)
+                if m is not None and not ma._is_mtp_object_name(mod):
+                    l_idx = int(m.group(1))
+                    lp = f"{prefix}layers.{l_idx}."
+                    if mod.startswith(lp + "self_attn.") or mod.startswith(lp + "linear_attn.in_proj"):
+                        return act_map.get(f"layer.{l_idx}.in_unit")
+                    if mod.startswith(lp + "mlp."):
+                        return act_map.get(f"layer.{l_idx}.post_unit")
+                return None
 
         def _score_candidate_module(mod: str, w_arr: np.ndarray) -> tuple[float, str, int]:
             use = ma.infer_weight_use(mod)
@@ -3254,7 +3421,7 @@ def _quantize_to_mivfp4_body(
                             f"Scoring mivfp4e layer sensitivity {l_idx + 1}/{num_layers}",
                             None,
                         )
-                    layer_lin, _ = _prepare_layer_tensors(l_idx)
+                    layer_lin, _ = _prepare_layer_tensors(l_idx, include_3d_experts=False)
                     for mod, w_arr in layer_lin.items():
                         if (
                             mod in q8_modules
@@ -3488,397 +3655,513 @@ def _quantize_to_mivfp4_body(
             n_linear = max(1, sum(1 for t in planned_tasks if t["item_kind"] == "linear"))
             done_linear = 0
             emit_lock = threading.Lock()
-            layer_workers = min(max(1, int(jobs)), 8)
+            layer_workers = max(1, int(host_plan.target_workers))
+            ple_workers = max(1, int(host_plan.ple_workers))
+            stream_buf_bytes = (32 if host_plan.tier in ("max", "ultra") else 16) * 1024 * 1024
 
-            def _emit_task(task: dict[str, Any], arr: np.ndarray) -> None:
-                nonlocal total_sse, total_sig_sq, fwht64_count, done_linear
-                oid = task["object_id"]
-                name = task["name"]
-                eff_shape = task["eff_shape"]
-                fmt_id = task["format_id"]
-                target_layout = task["target_layout"]
-                padded_k = task["padded_k"]
-                do_rot = bool(task["do_rot"])
-                plane_layouts = task["plane_layouts"]
-                writers = {
-                    p_kind: ma._IncrementalPlaneWriter(payload_fd, p_kind, off, nb, align)
-                    for p_kind, off, nb, align in plane_layouts
-                }
-                sse_val = 0.0
-                sig_sq_val = 0.0
+            with ma._hs.AdaptiveResourceGuard(host_plan) as guard:
+                def _emit_task(
+                    task: dict[str, Any],
+                    arr: np.ndarray | None,
+                    *,
+                    in_guard_slot: bool = False,
+                ) -> None:
+                    nonlocal total_sse, total_sig_sq, fwht64_count, done_linear
+                    oid = task["object_id"]
+                    name = task["name"]
+                    eff_shape = task["eff_shape"]
+                    fmt_id = task["format_id"]
+                    target_layout = task["target_layout"]
+                    padded_k = task["padded_k"]
+                    do_rot = bool(task["do_rot"])
+                    plane_layouts = task["plane_layouts"]
+                    writers = ma._ObjectStreamWriter(
+                        payload_fd,
+                        task["object_begin"],
+                        task["object_bytes"],
+                        plane_layouts,
+                        max_buffer_bytes=stream_buf_bytes,
+                    )
+                    sse_val = 0.0
+                    sig_sq_val = 0.0
 
-                if task["item_kind"] == "linear":
-                    # The UI also checks for cancellation in this callback.
-                    # Include PLE shards in the same counter as other matrices.
-                    with emit_lock:
-                        done_linear += 1
-                        if progress_cb is not None and (
-                            done_linear == 1 or done_linear == n_linear or done_linear % 2 == 0
-                        ):
-                            progress_cb(
-                                "quantizing",
-                                40.0 + 53.0 * done_linear / n_linear,
-                                f"Quantizing {name} ({done_linear}/{n_linear})",
-                                None,
-                            )
+                    if task["item_kind"] == "linear":
+                        # The UI also checks for cancellation in this callback.
+                        # Include PLE shards in the same counter as other matrices.
+                        with emit_lock:
+                            done_linear += 1
+                            if progress_cb is not None and (
+                                done_linear == 1 or done_linear == n_linear or done_linear % 2 == 0
+                            ):
+                                progress_cb(
+                                    "quantizing",
+                                    40.0 + 53.0 * done_linear / n_linear,
+                                    f"Quantizing {name} ({done_linear}/{n_linear})",
+                                    None,
+                                )
 
-                if fmt_id == "oq_affine_q4_g32_bf16_v1":
-                    shard_src = source.tensors[name + ".weight"]
-                    if shard_src.dtype == "U32":
-                        for leaf, kind in (("weight", "base_code"), ("scales", "scale"), ("biases", "bias")):
-                            with source.view(name + "." + leaf) as view:
-                                if source.tensors[name + "." + leaf].dtype == "F16":
-                                    for chunk in ma._cast_bf16_chunks(view, "F16"):
-                                        writers[kind].write(chunk)
+                    if fmt_id == "oq_affine_q4_g32_bf16_v1":
+                        shard_src = source.tensors[name + ".weight"]
+                        if shard_src.dtype == "U32":
+                            for leaf, kind in (("weight", "base_code"), ("scales", "scale"), ("biases", "bias")):
+                                with source.view(name + "." + leaf) as view:
+                                    if source.tensors[name + "." + leaf].dtype == "F16":
+                                        for chunk in ma._cast_bf16_chunks(view, "F16"):
+                                            writers[kind].write(chunk)
+                                    else:
+                                        for chunk in ma.bytes_chunks(view):
+                                            writers[kind].write(chunk)
+                        else:
+                            for x in _iter_ple_shard_f32_chunks(source, name, chunk_rows=16384):
+                                codes, sc, bi, err, sig = ma.quantize_oq_affine_f32(x, 4, 32)
+                                writers["base_code"].write(codes[:, ::2] | (codes[:, 1::2] << 4))
+                                writers["scale"].write(sc)
+                                writers["bias"].write(bi)
+                                sse_val += err
+                                sig_sq_val += sig
+                        plane_records, obj_sha = writers.finish(name)
+                    elif task["item_kind"] == "direct":
+                        assert arr is not None
+                        if fmt_id == "mivfp4_gauss_g64_s16_v1":
+                            assert padded_k is not None
+                            raw_rows, raw_k = int(arr.shape[0]), int(arr.shape[1])
+                            codes_u8 = np.empty((raw_rows, padded_k), dtype=np.uint8)
+                            ms_u32 = np.empty((raw_rows, padded_k // 64), dtype=np.uint32)
+                            chunk_r = 16384
+                            for r0 in range(0, raw_rows, chunk_r):
+                                r1 = min(raw_rows, r0 + chunk_r)
+                                if raw_k == padded_k:
+                                    w_c = np.ascontiguousarray(arr[r0:r1], dtype=np.float32)
                                 else:
-                                    for chunk in ma.bytes_chunks(view):
-                                        writers[kind].write(chunk)
-                    else:
-                        for r in range(0, eff_shape[0], 4096):
-                            x = _ple_shard_rows(source, name, slice(r, min(r + 4096, eff_shape[0])))
-                            codes, sc, bi, err, sig = ma.quantize_oq_affine_f32(x, 4, 32)
-                            writers["base_code"].write(codes[:, ::2] | (codes[:, 1::2] << 4))
-                            writers["scale"].write(sc)
-                            writers["bias"].write(bi)
-                            sse_val += err
-                            sig_sq_val += sig
-                    plane_records = [writers[k].finish(name) for k, *_ in plane_layouts]
-                    obj_sha = ma._sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
-                elif task["item_kind"] == "direct":
-                    if fmt_id == "mivfp4_gauss_g64_s16_v1":
-                        assert padded_k is not None
-                        raw_rows, raw_k = int(arr.shape[0]), int(arr.shape[1])
-                        codes_u8 = np.empty((raw_rows, padded_k), dtype=np.uint8)
-                        ms_u32 = np.empty((raw_rows, padded_k // 64), dtype=np.uint32)
-                        chunk_r = 16384
-                        for r0 in range(0, raw_rows, chunk_r):
-                            r1 = min(raw_rows, r0 + chunk_r)
-                            if raw_k == padded_k:
-                                w_c = np.ascontiguousarray(arr[r0:r1], dtype=np.float32)
-                            else:
-                                w_c = np.zeros((r1 - r0, padded_k), dtype=np.float32)
-                                w_c[:, :raw_k] = arr[r0:r1]
-                            c_c, m_c, s_c, sq_c = quantize_plain_gauss(w_c)
-                            codes_u8[r0:r1] = c_c
-                            ms_u32[r0:r1] = m_c
-                            sse_val += s_c
-                            sig_sq_val += sq_c
-                        for p_kind, arr_p in ma._pack_mivfp4_planes(
-                            codes_u8, ms_u32, eff_shape, padded_k, target_layout
-                        ):
-                            writers[p_kind].write(arr_p)
-                        del codes_u8, ms_u32
-                    elif fmt_id == "direct_i64_v1":
-                        writers["data"].write(arr.astype("<i8", copy=False))
-                    elif fmt_id == "direct_f32_v1":
-                        writers["data"].write(np.ascontiguousarray(arr, dtype="<f4"))
-                    else:
-                        writers["data"].write(ma._float32_to_bf16_u16(arr))
-                    plane_records = [writers[k_p].finish(name) for k_p, _, _, _ in plane_layouts]
-                    obj_sha = ma._sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
-                else:
-                    raw_shape = arr.shape
-                    raw_rows = ma.product(raw_shape[:-1])
-                    raw_k = int(raw_shape[-1])
-                    assert padded_k is not None
-
-                    w_work = np.zeros((raw_rows, padded_k), dtype=np.float32)
-                    w_work[:, :raw_k] = arr.reshape(raw_rows, raw_k)
-
-                    x_act = _acts_for_module(name) if (closed_loop and arr.ndim == 2) else None
-                    x_rot: np.ndarray | None = None
-                    if x_act is not None and x_act.shape[0] > 0:
-                        x_rot = np.zeros((x_act.shape[0], padded_k), dtype=np.float32)
-                        kc = min(raw_k, x_act.shape[1])
-                        x_rot[:, :kc] = x_act[:, :kc]
-                        if do_rot:
-                            ma.fwht64_f32_inplace(x_rot)
-
-                    if do_rot:
-                        ma.fwht64_f32_inplace(w_work)
-
-                    if fmt_id in ("oq_affine_q8_g64_bf16_v1", "oq_affine_q4_g64_bf16_v1"):
-                        aff_bits = 8 if fmt_id == "oq_affine_q8_g64_bf16_v1" else 4
-                        eff_rows = ma.product(eff_shape[:-1])
-                        if eff_rows > raw_rows:
-                            w_q8 = np.zeros((eff_rows, padded_k), dtype=np.float32)
-                            w_q8[:raw_rows] = w_work
-                        else:
-                            w_q8 = w_work
-                        h_diag = (
-                            np.mean(x_rot * x_rot, axis=0, dtype=np.float32)
-                            if x_rot is not None
-                            else None
-                        )
-                        if eff_rows > 32768:
-                            codes_use = np.empty((eff_rows, padded_k), dtype=np.uint8)
-                            sc_use = np.empty((eff_rows, padded_k // 64), dtype=np.uint16)
-                            bi_use = np.empty((eff_rows, padded_k // 64), dtype=np.uint16)
-                            sse = 0.0
-                            sig_sq = ma._f64_sq_sum(arr)
-                            for r0 in range(0, eff_rows, 16384):
-                                r1 = min(eff_rows, r0 + 16384)
-                                sub = np.ascontiguousarray(w_q8[r0:r1], dtype=np.float32)
-                                if h_diag is not None and closed_loop:
-                                    c_c, s_c, b_c, e_c = ma.quantize_affine_oqe(sub, aff_bits, 64, h_diag)
-                                else:
-                                    c_c, s_c, b_c, e_c, _ = ma.quantize_oq_affine_f32(sub, aff_bits, 64)
-                                codes_use[r0:r1] = c_c
-                                sc_use[r0:r1] = s_c
-                                bi_use[r0:r1] = b_c
-                                sse += float(e_c)
-                        elif h_diag is not None and closed_loop:
-                            codes_use, sc_use, bi_use, sse = ma.quantize_affine_oqe(
-                                w_q8, aff_bits, 64, h_diag
-                            )
-                            sig_sq = ma._f64_sq_sum(arr)
-                        else:
-                            codes_use, sc_use, bi_use, sse, sig_sq = ma.quantize_oq_affine_f32(
-                                w_q8, aff_bits, 64
-                            )
-                        if target_layout == "oq_nax_lane_g64_v2":
-                            bn = 32 if eff_rows >= 65536 else 16
-                            padded_n = ma.align_up(eff_rows, bn)
-                            if padded_n > eff_rows:
-                                c_pad = np.zeros((padded_n, padded_k), dtype=np.uint8)
-                                c_pad[:eff_rows] = codes_use
-                                codes_p = c_pad
-                            else:
-                                codes_p = codes_use
-                            for p_kind, arr_p in ma._pack_nax_affine_code_tiles(codes_p, aff_bits, bn, True):
-                                writers[p_kind].write(arr_p)
-                            sb_buf = np.zeros((padded_k // 64, padded_n), dtype=np.uint32)
-                            sb_buf[:, :eff_rows] = (
-                                sc_use.astype(np.uint32) | (bi_use.astype(np.uint32) << np.uint32(16))
-                            ).T
-                            writers["nax_sb"].write(sb_buf)
-                        else:
-                            for p_kind, arr_p in ma._pack_rowsplit_affine_planes_from_codes(
-                                codes_use, aff_bits, padded_k
+                                    w_c = np.zeros((r1 - r0, padded_k), dtype=np.float32)
+                                    w_c[:, :raw_k] = arr[r0:r1]
+                                c_c, m_c, s_c, sq_c = quantize_plain_gauss(w_c)
+                                codes_u8[r0:r1] = c_c
+                                ms_u32[r0:r1] = m_c
+                                sse_val += s_c
+                                sig_sq_val += sq_c
+                            for p_kind, arr_p in ma._pack_mivfp4_planes(
+                                codes_u8, ms_u32, eff_shape, padded_k, target_layout
                             ):
                                 writers[p_kind].write(arr_p)
-                            writers["scale"].write(sc_use)
-                            writers["bias"].write(bi_use)
+                            del codes_u8, ms_u32
+                        elif fmt_id == "direct_i64_v1":
+                            writers["data"].write(arr.astype("<i8", copy=False))
+                        elif fmt_id == "direct_f32_v1":
+                            writers["data"].write(np.ascontiguousarray(arr, dtype="<f4"))
+                        else:
+                            writers["data"].write(ma._float32_to_bf16_u16(arr))
+                        plane_records, obj_sha = writers.finish(name)
                     else:
-                        if closed_loop and x_rot is not None and arr.ndim == 2:
-                            if raw_rows > 32768:
-                                codes_u8 = np.empty((raw_rows, padded_k), dtype=np.uint8)
-                                ms_u32 = np.empty((raw_rows, padded_k // 64), dtype=np.uint32)
+                        assert arr is not None
+                        raw_shape = arr.shape
+                        raw_rows = ma.product(raw_shape[:-1])
+                        raw_k = int(raw_shape[-1])
+                        assert padded_k is not None
+
+                        w_work = np.zeros((raw_rows, padded_k), dtype=np.float32)
+                        w_work[:, :raw_k] = arr.reshape(raw_rows, raw_k)
+
+                        x_act = _acts_for_module(name) if (closed_loop and arr.ndim == 2) else None
+                        x_rot: np.ndarray | None = None
+                        if x_act is not None and x_act.shape[0] > 0:
+                            x_rot = np.zeros((x_act.shape[0], padded_k), dtype=np.float32)
+                            kc = min(raw_k, x_act.shape[1])
+                            x_rot[:, :kc] = x_act[:, :kc]
+                            if do_rot:
+                                ma.fwht64_f32_inplace(x_rot)
+
+                        if do_rot:
+                            ma.fwht64_f32_inplace(w_work)
+
+                        if fmt_id in ("oq_affine_q8_g64_bf16_v1", "oq_affine_q4_g64_bf16_v1"):
+                            aff_bits = 8 if fmt_id == "oq_affine_q8_g64_bf16_v1" else 4
+                            eff_rows = ma.product(eff_shape[:-1])
+                            if eff_rows > raw_rows:
+                                w_q8 = np.zeros((eff_rows, padded_k), dtype=np.float32)
+                                w_q8[:raw_rows] = w_work
+                            else:
+                                w_q8 = w_work
+                            h_diag = (
+                                np.mean(x_rot * x_rot, axis=0, dtype=np.float32)
+                                if x_rot is not None
+                                else None
+                            )
+                            if eff_rows > 32768:
+                                codes_use = np.empty((eff_rows, padded_k), dtype=np.uint8)
+                                sc_use = np.empty((eff_rows, padded_k // 64), dtype=np.uint16)
+                                bi_use = np.empty((eff_rows, padded_k // 64), dtype=np.uint16)
                                 sse = 0.0
                                 sig_sq = ma._f64_sq_sum(arr)
-                                chunk_r = 16384
-                                ranges = [
-                                    (r0, min(raw_rows, r0 + chunk_r))
-                                    for r0 in range(0, raw_rows, chunk_r)
-                                ]
-
-                                def _quant_row_chunk(bounds: tuple[int, int]) -> float:
-                                    r0, r1 = bounds
-                                    w_c = np.ascontiguousarray(w_work[r0:r1], dtype=np.float32)
-                                    c_c, m_c, _, _ = gptq_mivfp4_quantize_2d(
-                                        w_c, None, x_rot_f32=x_rot, codebook="gauss"
-                                    )
-                                    c_c, m_c, _, _ = macaq_simulated_a8_refine_2d(
-                                        w_c, c_c, m_c, x_rot, codebook="gauss", passes=2
-                                    )
-                                    recon_c = ma.decode_mivfp4_arrays_f32(c_c, m_c, "gauss")
-                                    err_c = ma._f64_sq_sum(recon_c - w_c)
-                                    codes_u8[r0:r1] = c_c
-                                    ms_u32[r0:r1] = m_c
-                                    return err_c
-
-                                if layer_workers > 1 and len(ranges) > 1:
-                                    with ThreadPoolExecutor(
-                                        max_workers=min(layer_workers, len(ranges))
-                                    ) as chunk_pool:
-                                        sse = float(sum(chunk_pool.map(_quant_row_chunk, ranges)))
-                                else:
-                                    sse = float(sum(_quant_row_chunk(b) for b in ranges))
-                            else:
-                                codes_u8, ms_u32, sse, sig_sq = gptq_mivfp4_quantize_2d(
-                                    w_work, None, x_rot_f32=x_rot, codebook="gauss"
+                                for r0 in range(0, eff_rows, 16384):
+                                    r1 = min(eff_rows, r0 + 16384)
+                                    sub = np.ascontiguousarray(w_q8[r0:r1], dtype=np.float32)
+                                    if h_diag is not None and closed_loop:
+                                        c_c, s_c, b_c, e_c = ma.quantize_affine_oqe(sub, aff_bits, 64, h_diag)
+                                    else:
+                                        c_c, s_c, b_c, e_c, _ = ma.quantize_oq_affine_f32(sub, aff_bits, 64)
+                                    codes_use[r0:r1] = c_c
+                                    sc_use[r0:r1] = s_c
+                                    bi_use[r0:r1] = b_c
+                                    sse += float(e_c)
+                            elif h_diag is not None and closed_loop:
+                                codes_use, sc_use, bi_use, sse = ma.quantize_affine_oqe(
+                                    w_q8, aff_bits, 64, h_diag
                                 )
-                                codes_u8, ms_u32, _, _ = macaq_simulated_a8_refine_2d(
-                                    w_work, codes_u8, ms_u32, x_rot, codebook="gauss", passes=2
-                                )
-                                recon_f = ma.decode_mivfp4_arrays_f32(codes_u8, ms_u32, "gauss")
-                                sse = ma._f64_sq_sum(recon_f - w_work)
                                 sig_sq = ma._f64_sq_sum(arr)
+                            else:
+                                codes_use, sc_use, bi_use, sse, sig_sq = ma.quantize_oq_affine_f32(
+                                    w_q8, aff_bits, 64
+                                )
+                            if target_layout == "oq_nax_lane_g64_v2":
+                                bn = 32 if eff_rows >= 65536 else 16
+                                padded_n = ma.align_up(eff_rows, bn)
+                                if padded_n > eff_rows:
+                                    c_pad = np.zeros((padded_n, padded_k), dtype=np.uint8)
+                                    c_pad[:eff_rows] = codes_use
+                                    codes_p = c_pad
+                                else:
+                                    codes_p = codes_use
+                                for p_kind, arr_p in ma._pack_nax_affine_code_tiles(codes_p, aff_bits, bn, True):
+                                    writers[p_kind].write(arr_p)
+                                sb_buf = np.zeros((padded_k // 64, padded_n), dtype=np.uint32)
+                                sb_buf[:, :eff_rows] = (
+                                    sc_use.astype(np.uint32) | (bi_use.astype(np.uint32) << np.uint32(16))
+                                ).T
+                                writers["nax_sb"].write(sb_buf)
+                            else:
+                                for p_kind, arr_p in ma._pack_rowsplit_affine_planes_from_codes(
+                                    codes_use, aff_bits, padded_k
+                                ):
+                                    writers[p_kind].write(arr_p)
+                                writers["scale"].write(sc_use)
+                                writers["bias"].write(bi_use)
                         else:
-                            codes_u8, ms_u32, sse, sig_sq = quantize_plain_gauss(w_work)
+                            if closed_loop and x_rot is not None and arr.ndim == 2:
+                                if raw_rows > 32768:
+                                    codes_u8 = np.empty((raw_rows, padded_k), dtype=np.uint8)
+                                    ms_u32 = np.empty((raw_rows, padded_k // 64), dtype=np.uint32)
+                                    sse = 0.0
+                                    sig_sq = ma._f64_sq_sum(arr)
+                                    chunk_r = 16384
+                                    ranges = [
+                                        (r0, min(raw_rows, r0 + chunk_r))
+                                        for r0 in range(0, raw_rows, chunk_r)
+                                    ]
 
-                        if task["pad_rule"] is not None and task["pad_rule"][0] == "out":
-                            _, f_raw, f_pad = task["pad_rule"]
-                            lead_prefix = raw_shape[:-2]
-                            c_nd = codes_u8.reshape(*lead_prefix, f_raw, padded_k)
-                            m_nd = ms_u32.reshape(*lead_prefix, f_raw, padded_k // 64)
-                            c_out = np.zeros((*lead_prefix, f_pad, padded_k), dtype=np.uint8)
-                            m_out = np.zeros((*lead_prefix, f_pad, padded_k // 64), dtype=np.uint32)
-                            c_out[..., :f_raw, :] = c_nd
-                            m_out[..., :f_raw, :] = m_nd
-                            codes_u8 = c_out.reshape(-1, padded_k)
-                            ms_u32 = m_out.reshape(-1, padded_k // 64)
+                                    def _quant_row_chunk(bounds: tuple[int, int]) -> float:
+                                        def _body() -> float:
+                                            r0, r1 = bounds
+                                            w_c = np.ascontiguousarray(w_work[r0:r1], dtype=np.float32)
+                                            c_c, m_c, _, _ = gptq_mivfp4_quantize_2d(
+                                                w_c, None, x_rot_f32=x_rot, codebook="gauss"
+                                            )
+                                            c_c, m_c, _, _ = macaq_simulated_a8_refine_2d(
+                                                w_c, c_c, m_c, x_rot, codebook="gauss", passes=2
+                                            )
+                                            recon_c = ma.decode_mivfp4_arrays_f32(c_c, m_c, "gauss")
+                                            err_c = ma._f64_sq_sum(recon_c - w_c)
+                                            codes_u8[r0:r1] = c_c
+                                            ms_u32[r0:r1] = m_c
+                                            return err_c
 
-                        for p_kind, arr_p in ma._pack_mivfp4_planes(
-                            codes_u8, ms_u32, eff_shape, padded_k, target_layout
-                        ):
-                            writers[p_kind].write(arr_p)
+                                        if not in_guard_slot:
+                                            with guard.slot():
+                                                return _body()
+                                        return _body()
 
-                    sse_val = sse
-                    sig_sq_val = sig_sq
-                    plane_records = [writers[k_p].finish(name) for k_p, _, _, _ in plane_layouts]
-                    obj_sha = ma._sha256_fd_range(payload_fd, task["object_begin"], task["object_bytes"])
+                                    chunk_workers = (
+                                        min(layer_workers, len(ranges))
+                                        if not in_guard_slot
+                                        else min(max(1, guard.effective_workers), len(ranges))
+                                    )
+                                    if chunk_workers > 1 and len(ranges) > 1:
+                                        with ThreadPoolExecutor(
+                                            max_workers=chunk_workers,
+                                            initializer=ma._hs.make_worker_initializer(
+                                                host_plan.worker_qos, blas_threading="single_threaded"
+                                            ),
+                                        ) as chunk_pool:
+                                            sse = float(sum(chunk_pool.map(_quant_row_chunk, ranges)))
+                                    else:
+                                        sse = float(sum(_quant_row_chunk(b) for b in ranges))
+                                else:
+                                    codes_u8, ms_u32, sse, sig_sq = gptq_mivfp4_quantize_2d(
+                                        w_work, None, x_rot_f32=x_rot, codebook="gauss"
+                                    )
+                                    codes_u8, ms_u32, _, _ = macaq_simulated_a8_refine_2d(
+                                        w_work, codes_u8, ms_u32, x_rot, codebook="gauss", passes=2
+                                    )
+                                    recon_f = ma.decode_mivfp4_arrays_f32(codes_u8, ms_u32, "gauss")
+                                    sse = ma._f64_sq_sum(recon_f - w_work)
+                                    sig_sq = ma._f64_sq_sum(arr)
+                            else:
+                                codes_u8, ms_u32, sse, sig_sq = quantize_plain_gauss(w_work)
 
-                rec: dict[str, Any] = {
-                    "id": oid,
-                    "name": name,
-                    "format": fmt_id,
-                    "layout": target_layout,
-                    "shape": list(eff_shape),
-                    "object_offset": task["object_begin"],
-                    "object_bytes": task["object_bytes"],
-                    "object_sha256": obj_sha,
-                    "planes": plane_records,
-                    "source_tensors": [
-                        source.tensors[n].name if n in source.tensors else n
-                        for n in src_tensors_map.get(name, [name])
-                    ],
-                }
-                if padded_k is not None:
-                    rec["padded_k"] = padded_k
-                if task["input_transform"] == "fwht64":
-                    rec["input_transform"] = "fwht64"
-                with emit_lock:
-                    total_sse += sse_val
-                    total_sig_sq += sig_sq_val
+                            if task["pad_rule"] is not None and task["pad_rule"][0] == "out":
+                                _, f_raw, f_pad = task["pad_rule"]
+                                lead_prefix = raw_shape[:-2]
+                                c_nd = codes_u8.reshape(*lead_prefix, f_raw, padded_k)
+                                m_nd = ms_u32.reshape(*lead_prefix, f_raw, padded_k // 64)
+                                c_out = np.zeros((*lead_prefix, f_pad, padded_k), dtype=np.uint8)
+                                m_out = np.zeros((*lead_prefix, f_pad, padded_k // 64), dtype=np.uint32)
+                                c_out[..., :f_raw, :] = c_nd
+                                m_out[..., :f_raw, :] = m_nd
+                                codes_u8 = c_out.reshape(-1, padded_k)
+                                ms_u32 = m_out.reshape(-1, padded_k // 64)
+
+                            for p_kind, arr_p in ma._pack_mivfp4_planes(
+                                codes_u8, ms_u32, eff_shape, padded_k, target_layout
+                            ):
+                                writers[p_kind].write(arr_p)
+
+                        sse_val = sse
+                        sig_sq_val = sig_sq
+                        plane_records, obj_sha = writers.finish(name)
+
+                    rec: dict[str, Any] = {
+                        "id": oid,
+                        "name": name,
+                        "format": fmt_id,
+                        "layout": target_layout,
+                        "shape": list(eff_shape),
+                        "object_offset": task["object_begin"],
+                        "object_bytes": task["object_bytes"],
+                        "object_sha256": obj_sha,
+                        "planes": plane_records,
+                        "source_tensors": [
+                            source.tensors[n].name if n in source.tensors else n
+                            for n in src_tensors_map.get(name, [name])
+                        ],
+                    }
+                    if padded_k is not None:
+                        rec["padded_k"] = padded_k
                     if task["input_transform"] == "fwht64":
-                        fwht64_count += 1
-                    records_by_id[oid] = rec
-                    if not fmt_id.startswith("direct_"):
-                        use_name = name[: -len(".weight")] if name.endswith(".weight") else name
-                        bindings_by_id[oid] = {
-                            "name": name,
-                            "object_id": oid,
-                            "format": fmt_id,
-                            "use": ma.infer_weight_use(use_name),
-                            "activation_policy": "A16Only",
-                            "leading_shape": list(eff_shape[:-2]),
-                            "out_features": int(eff_shape[-2]),
-                            "in_features": int(eff_shape[-1]),
-                        }
+                        rec["input_transform"] = "fwht64"
+                    with emit_lock:
+                        total_sse += sse_val
+                        total_sig_sq += sig_sq_val
+                        if task["input_transform"] == "fwht64":
+                            fwht64_count += 1
+                        records_by_id[oid] = rec
+                        if not fmt_id.startswith("direct_"):
+                            use_name = name[: -len(".weight")] if name.endswith(".weight") else name
+                            bindings_by_id[oid] = {
+                                "name": name,
+                                "object_id": oid,
+                                "format": fmt_id,
+                                "use": ma.infer_weight_use(use_name),
+                                "activation_policy": "A16Only",
+                                "leading_shape": list(eff_shape[:-2]),
+                                "out_features": int(eff_shape[-2]),
+                                "in_features": int(eff_shape[-1]),
+                            }
 
-            # Partition planned tasks into streaming execution groups
-            tasks_by_group: dict[str, list[dict[str, Any]]] = {}
-            for task in planned_tasks:
-                tasks_by_group.setdefault(task["group_key"], []).append(task)
+                def _emit_guarded(task: dict[str, Any], arr: np.ndarray | None) -> None:
+                    with guard.slot():
+                        _emit_task(task, arr, in_guard_slot=True)
 
-            ordered_groups = ["global"] + [f"layer.{i}" for i in range(num_layers)] + ["mtp"]
-            extra_groups = sorted(k for k in tasks_by_group if k not in ordered_groups)
-            ordered_groups.extend(extra_groups)
+                # Partition planned tasks into streaming execution groups
+                tasks_by_group: dict[str, list[dict[str, Any]]] = {}
+                for task in planned_tasks:
+                    tasks_by_group.setdefault(task["group_key"], []).append(task)
 
-            for g_key in ordered_groups:
-                g_tasks = tasks_by_group.get(g_key)
-                if not g_tasks:
-                    continue
+                ordered_groups = ["global"] + [f"layer.{i}" for i in range(num_layers)] + ["mtp"]
+                extra_groups = sorted(k for k in tasks_by_group if k not in ordered_groups)
+                ordered_groups.extend(extra_groups)
 
-                if g_key == "ple_shards":
-                    for task in g_tasks:
-                        _emit_task(task, None)
-                elif g_key.startswith("layer."):
-                    l_idx = int(g_key.split(".", 1)[1])
-                    layer_lin, layer_dir = _prepare_layer_tensors(l_idx)
-                    work_pairs: list[tuple[dict[str, Any], np.ndarray]] = []
-                    for task in g_tasks:
-                        name = task["name"]
-                        if task["item_kind"] == "direct":
-                            if task["format_id"] == "direct_i64_v1":
-                                arr = _int64_metadata(source, name)
-                            elif direct_specs[name].get("unit_scale"):
-                                arr = np.ones(1, np.float32)
+                # Background layer prefetcher for Pass 2 (auto-paused under host memory/CPU/thermal pressure)
+                layer_indices = [i for i in range(num_layers) if tasks_by_group.get(f"layer.{i}")]
+                layer_pos_by_idx = {l_i: pos for pos, l_i in enumerate(layer_indices)}
+                prefetch_depth = int(host_plan.prefetch_depth) if len(layer_indices) > 1 else 0
+                prefetch_pool = (
+                    ThreadPoolExecutor(
+                        max_workers=1,
+                        initializer=ma._hs.make_worker_initializer(
+                            host_plan.worker_qos, blas_threading="multi_threaded"
+                        ),
+                    )
+                    if prefetch_depth > 0
+                    else None
+                )
+                prefetched_layers: dict[int, Any] = {}
+                next_pf_pos = 0
+
+                def _top_up_prefetch(cur_pos: int) -> None:
+                    nonlocal next_pf_pos
+                    if prefetch_pool is None or guard.prefetch_paused:
+                        return
+                    if next_pf_pos <= cur_pos:
+                        next_pf_pos = cur_pos + 1
+                    while (
+                        not guard.prefetch_paused
+                        and len(prefetched_layers) < prefetch_depth
+                        and next_pf_pos < len(layer_indices)
+                    ):
+                        nxt_l = layer_indices[next_pf_pos]
+                        next_pf_pos += 1
+                        if nxt_l not in prefetched_layers:
+                            prefetched_layers[nxt_l] = prefetch_pool.submit(
+                                _prepare_layer_tensors, nxt_l, include_3d_experts=True
+                            )
+
+                max_layer_linear_items = max(
+                    (
+                        sum(
+                            1
+                            for t in tasks_by_group.get(f"layer.{i}", ())
+                            if t["item_kind"] != "direct"
+                        )
+                        for i in layer_indices
+                    ),
+                    default=0,
+                )
+                layer_pool_workers = min(layer_workers, max(1, max_layer_linear_items))
+                layer_pool = (
+                    ThreadPoolExecutor(
+                        max_workers=layer_pool_workers,
+                        initializer=ma._hs.make_worker_initializer(
+                            host_plan.worker_qos, blas_threading="single_threaded"
+                        ),
+                    )
+                    if layer_pool_workers > 1
+                    else None
+                )
+                try:
+                    for g_key in ordered_groups:
+                        g_tasks = tasks_by_group.get(g_key)
+                        if not g_tasks:
+                            continue
+
+                        if g_key == "ple_shards":
+                            eff_ple = min(ple_workers, len(g_tasks))
+                            if eff_ple > 1:
+                                with ThreadPoolExecutor(
+                                    max_workers=eff_ple,
+                                    initializer=ma._hs.make_worker_initializer(
+                                        host_plan.worker_qos, blas_threading="single_threaded"
+                                    ),
+                                ) as ple_pool:
+                                    futs = [ple_pool.submit(_emit_guarded, task, None) for task in g_tasks]
+                                    for fut in futs:
+                                        fut.result()
                             else:
-                                arr = (
-                                    layer_dir.pop(name) if name in layer_dir else _load_tensor_f32(source, name)
-                                )
-                            _emit_task(task, arr)
-                            del arr
-                        else:
-                            work_pairs.append((task, layer_lin.pop(name)))
-                    if layer_workers > 1 and len(work_pairs) > 1:
-                        with ThreadPoolExecutor(max_workers=min(layer_workers, len(work_pairs))) as pool:
-                            futs = [pool.submit(_emit_task, t_i, a_i) for t_i, a_i in work_pairs]
-                            for f_i in futs:
-                                f_i.result()
-                    else:
-                        for t_i, a_i in work_pairs:
-                            _emit_task(t_i, a_i)
-                    del work_pairs, layer_lin, layer_dir
-                    # Release completed layer activations immediately
-                    lp = f"{prefix}layers.{l_idx}."
-                    act_map.pop(f"layer.{l_idx}.in_unit", None)
-                    act_map.pop(f"layer.{l_idx}.post_unit", None)
-                    act_map.pop(lp + "self_attn.o_proj", None)
-                    act_map.pop(lp + "self_attn.q_b_proj", None)
-                    act_map.pop(lp + "self_attn.kv_b_proj", None)
-                    act_map.pop(lp + "linear_attn.out_proj", None)
-                    act_map.pop(lp + "mlp.down_proj", None)
-                    act_map.pop(lp + "mlp.shared_expert.down_proj", None)
-                    act_map.pop(lp + "mlp.shared_experts.down_proj", None)
-                    gc.collect()
-
-                elif g_key == "mtp":
-                    mtp_lin: dict[str, np.ndarray] = {}
-                    mtp_dir: dict[str, np.ndarray] = {}
-                    for task in g_tasks:
-                        name = task["name"]
-                        if task["item_kind"] == "direct":
-                            mtp_dir[name] = _load_tensor_f32(source, name)
-                        else:
-                            mtp_lin[name] = _load_linear_raw_f32(name)
-
-                    # P2 SpinQuant + MTP Exactness:
-                    # Keep ALL MTP weights (pre_fc_norm_embedding, pre_fc_norm_hidden,
-                    # fc, layers.0.*, mtp.norm) 100% unrotated in their exact original
-                    # per-channel coordinates (NO scalar collapse of mtp.norm.weight!).
-                    # At runtime, MtpForward uses the shared SpinQuantR1Cache
-                    # (`emb_unrot_w`, `norm.final`, `head_rot_w`) to cross the rotated
-                    # target backbone boundary with 100% algebraic exactness for both
-                    # k=0 (cond_mode=0/1) and k=1..3 (cond_mode=2 chaining).
-
-                    for task in g_tasks:
-                        name = task["name"]
-                        arr = mtp_dir.pop(name) if task["item_kind"] == "direct" else mtp_lin.pop(name)
-                        _emit_task(task, arr)
-                        del arr
-                    del mtp_lin, mtp_dir
-                    gc.collect()
-
-                else:
-                    # "global" (embed_tokens, lm_head, model.norm.weight, etc.) — one tensor at a time!
-                    for task in g_tasks:
-                        name = task["name"]
-                        if task["item_kind"] == "direct":
-                            if r1_f32 is not None and name == (prefix + "norm.weight"):
-                                arr = np.full(h, unit_norm_stored, dtype=np.float32)
-                            elif direct_specs[name].get("is_embed"):
-                                arr = _load_tensor_f32(
-                                    source,
-                                    name,
-                                    scale_inv_name=name[: -len(".weight")] + ".weight_scale_inv",
-                                    scale_name=name[: -len(".weight")] + ".weight_scale",
-                                )
-                                if r1_f32 is not None and not ma._is_mtp_object_name(name) and arr.shape[-1] == h:
-                                    arr = np.ascontiguousarray(arr @ r1_f32, dtype=np.float32)
+                                for task in g_tasks:
+                                    _emit_guarded(task, None)
+                        elif g_key.startswith("layer."):
+                            l_idx = int(g_key.split(".", 1)[1])
+                            cur_pos = layer_pos_by_idx.get(l_idx, -1)
+                            pf_fut = prefetched_layers.pop(l_idx, None)
+                            if pf_fut is not None:
+                                layer_lin, layer_dir = pf_fut.result()
                             else:
-                                arr = _load_tensor_f32(source, name)
+                                layer_lin, layer_dir = _prepare_layer_tensors(l_idx, include_3d_experts=True)
+                            if cur_pos >= 0:
+                                _top_up_prefetch(cur_pos)
+                            work_pairs: list[tuple[dict[str, Any], np.ndarray]] = []
+                            for task in g_tasks:
+                                name = task["name"]
+                                if task["item_kind"] == "direct":
+                                    if task["format_id"] == "direct_i64_v1":
+                                        arr = _int64_metadata(source, name)
+                                    elif direct_specs[name].get("unit_scale"):
+                                        arr = np.ones(1, np.float32)
+                                    else:
+                                        arr = (
+                                            layer_dir.pop(name)
+                                            if name in layer_dir
+                                            else _load_tensor_f32(source, name)
+                                        )
+                                    _emit_guarded(task, arr)
+                                    del arr
+                                else:
+                                    work_pairs.append((task, layer_lin.pop(name)))
+                            # Launch largest objects (3D MoE experts) first to saturate multi-slot Metal GPU
+                            work_pairs.sort(key=lambda pair: int(pair[0]["object_bytes"]), reverse=True)
+                            if layer_pool is not None and len(work_pairs) > 1:
+                                futs = [layer_pool.submit(_emit_guarded, t_i, a_i) for t_i, a_i in work_pairs]
+                                for f_i in futs:
+                                    f_i.result()
+                            else:
+                                for t_i, a_i in work_pairs:
+                                    _emit_guarded(t_i, a_i)
+                            del work_pairs, layer_lin, layer_dir
+                            # Release completed layer activations immediately
+                            lp = f"{prefix}layers.{l_idx}."
+                            with act_map_lock:
+                                act_map.pop(f"layer.{l_idx}.in_unit", None)
+                                act_map.pop(f"layer.{l_idx}.post_unit", None)
+                                act_map.pop(lp + "self_attn.o_proj", None)
+                                act_map.pop(lp + "self_attn.q_b_proj", None)
+                                act_map.pop(lp + "self_attn.kv_b_proj", None)
+                                act_map.pop(lp + "linear_attn.out_proj", None)
+                                act_map.pop(lp + "mlp.down_proj", None)
+                                act_map.pop(lp + "mlp.shared_expert.down_proj", None)
+                                act_map.pop(lp + "mlp.shared_experts.down_proj", None)
+                            gc.collect()
+
+                        elif g_key == "mtp":
+                            mtp_lin: dict[str, np.ndarray] = {}
+                            mtp_dir: dict[str, np.ndarray] = {}
+                            for task in g_tasks:
+                                name = task["name"]
+                                if task["item_kind"] == "direct":
+                                    mtp_dir[name] = _load_tensor_f32(source, name)
+                                else:
+                                    mtp_lin[name] = _load_linear_raw_f32(name)
+
+                            # P2 SpinQuant + MTP Exactness:
+                            # Keep ALL MTP weights (pre_fc_norm_embedding, pre_fc_norm_hidden,
+                            # fc, layers.0.*, mtp.norm) 100% unrotated in their exact original
+                            # per-channel coordinates (NO scalar collapse of mtp.norm.weight!).
+                            # At runtime, MtpForward uses the shared SpinQuantR1Cache
+                            # (`emb_unrot_w`, `norm.final`, `head_rot_w`) to cross the rotated
+                            # target backbone boundary with 100% algebraic exactness for both
+                            # k=0 (cond_mode=0/1) and k=1..3 (cond_mode=2 chaining).
+
+                            for task in g_tasks:
+                                name = task["name"]
+                                arr = mtp_dir.pop(name) if task["item_kind"] == "direct" else mtp_lin.pop(name)
+                                _emit_guarded(task, arr)
+                                del arr
+                            del mtp_lin, mtp_dir
+                            gc.collect()
+
                         else:
-                            arr = _load_linear_raw_f32(name)
-                            if r1_f32 is not None and name in ("lm_head", prefix + "lm_head"):
-                                if final_gamma is not None:
-                                    arr = arr * final_gamma[None, :]
-                                arr = np.ascontiguousarray(arr @ r1_f32, dtype=np.float32)
-                        _emit_task(task, arr)
-                        del arr
-                    gc.collect()
+                            # "global" (embed_tokens, lm_head, model.norm.weight, etc.) — one tensor at a time!
+                            for task in g_tasks:
+                                name = task["name"]
+                                if task["item_kind"] == "direct":
+                                    if r1_f32 is not None and name == (prefix + "norm.weight"):
+                                        arr = np.full(h, unit_norm_stored, dtype=np.float32)
+                                    elif direct_specs[name].get("is_embed"):
+                                        arr = _load_tensor_f32(
+                                            source,
+                                            name,
+                                            scale_inv_name=name[: -len(".weight")] + ".weight_scale_inv",
+                                            scale_name=name[: -len(".weight")] + ".weight_scale",
+                                        )
+                                        if r1_f32 is not None and not ma._is_mtp_object_name(name) and arr.shape[-1] == h:
+                                            arr = np.ascontiguousarray(arr @ r1_f32, dtype=np.float32)
+                                    else:
+                                        arr = _load_tensor_f32(source, name)
+                                else:
+                                    arr = _load_linear_raw_f32(name)
+                                    if r1_f32 is not None and name in ("lm_head", prefix + "lm_head"):
+                                        if final_gamma is not None:
+                                            arr = arr * final_gamma[None, :]
+                                        arr = np.ascontiguousarray(arr @ r1_f32, dtype=np.float32)
+                                _emit_task(task, arr, in_guard_slot=False)
+                                del arr
+                            gc.collect()
+                finally:
+                    if layer_pool is not None:
+                        layer_pool.shutdown(wait=True)
+                    if prefetch_pool is not None:
+                        prefetch_pool.shutdown(wait=True, cancel_futures=True)
+                    prefetched_layers.clear()
+
+                resource_telemetry = guard.telemetry_dict()
 
             object_records = [records_by_id[i] for i in range(len(planned_tasks))]
             bindings = [bindings_by_id[i] for i in range(len(planned_tasks)) if i in bindings_by_id]
@@ -4015,6 +4298,8 @@ def _quantize_to_mivfp4_body(
                     dflash2_quant=dflash2_quant,
                     nax_pretile=nax_pretile,
                     jobs=jobs,
+                    resource_profile=resource_profile,
+                    memory_budget_gib=memory_budget_gib,
                 )
 
             if emit_model_dir:
@@ -4052,9 +4337,12 @@ def _quantize_to_mivfp4_body(
                 "rotation_basis_sha256": basis_sha256,
                 "companion_dflash2": dflash_report,
                 "elapsed_seconds": round(time.monotonic() - t0, 4),
+                "hardware_profile": host_plan.to_dict(),
+                "resource_telemetry": resource_telemetry,
             }
             if metal_fitter is not None:
                 report["metal_gaussian_fit"] = {
+                    "slots": int(metal_fitter.slot_count),
                     "fitted_weights": metal_fitter.fitted_weights,
                     "reference_checked_groups": metal_fitter.checked_groups,
                     "reference_fallbacks": metal_fitter.reference_fallbacks,
@@ -4190,7 +4478,24 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional directory built by encoder/metal/build.sh for the weight-only Gaussian fit",
     )
-    p.add_argument("--jobs", type=int, default=ma.DEFAULT_JOBS)
+    p.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="Parallel worker count override (default: auto-sized from host hardware profile)",
+    )
+    p.add_argument(
+        "--resource-profile",
+        choices=ma._hs.RESOURCE_PROFILES,
+        default="auto",
+        help="Host resource utilization tier: auto | eco | balanced | max (default: auto)",
+    )
+    p.add_argument(
+        "--memory-budget-gib",
+        type=float,
+        default=None,
+        help="Optional memory budget override in GiB for adaptive windowing, prefetch, and concurrency",
+    )
     p.add_argument("--force-requant-mivfp4", action="store_true", help=argparse.SUPPRESS)
     return p
 
@@ -4198,6 +4503,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = _build_cli_parser()
     args = parser.parse_args()
+    jobs_arg = int(args.jobs) if args.jobs is not None else None
     if args.dry_run:
         plan = plan_mivfp4_encode(
             args.source,
@@ -4214,6 +4520,10 @@ def main() -> None:
             fwht64_gdn_out=bool(args.fwht64_gdn_out),
             nax_pretile=bool(args.nax_pretile),
             force_requant_mivfp4=bool(args.force_requant_mivfp4),
+            metal_encoder_dir=args.metal_encoder_dir,
+            jobs=jobs_arg,
+            resource_profile=str(args.resource_profile),
+            memory_budget_gib=args.memory_budget_gib,
         )
         print(json.dumps(plan, indent=2, sort_keys=True))
         return
@@ -4247,7 +4557,9 @@ def main() -> None:
         spinquant_steps=int(args.spinquant_steps),
         force_requant_mivfp4=bool(args.force_requant_mivfp4),
         metal_encoder_dir=args.metal_encoder_dir,
-        jobs=int(args.jobs),
+        jobs=jobs_arg,
+        resource_profile=str(args.resource_profile),
+        memory_budget_gib=args.memory_budget_gib,
         progress_cb=_stderr_progress,
     )
     print(json.dumps(rep, indent=2, sort_keys=True))
