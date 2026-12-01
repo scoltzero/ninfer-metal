@@ -174,7 +174,7 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
       }
     }
     tensor("hc_down", positive(c.hc_lowrank));
-    tensor("hc_inject", positive(c.hc_count));
+    tensor("hc_inject", multiply(positive(c.hc_count), 2ULL));
     if (!c.ple_layer_ids.empty()) {
       tensor("ple_embed", positive(c.ple_embed_dim));
       tensor("ple_key", width);
@@ -327,8 +327,14 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
   }
   if (enable_w4a8_workspace) {
     const U64 a8_mp = ((U64(workspace_rows) + 63ULL) / 64ULL) * 64ULL;
-    const U64 raw_max_k =
-        std::max({h, q, gv, f, dense_f, shared_f, mla_q_lat, mla_kv_rank, mla_v});
+    const U64 hc_w =
+        c.is_qwen4_exp ? multiply(h, positive(c.hc_count)) : 0ULL;
+    const U64 ple_d =
+        (c.is_qwen4_exp && !c.ple_layer_ids.empty())
+            ? positive(c.ple_embed_dim)
+            : 0ULL;
+    const U64 raw_max_k = std::max({h, q, gv, f, dense_f, shared_f, mla_q_lat,
+                                    mla_kv_rank, mla_v, hc_w, ple_d});
     const U64 a8_k = ((raw_max_k + 63ULL) / 64ULL) * 64ULL;
     const U64 a8_groups = a8_k / 64ULL;
     append("a8_qa", multiply(a8_mp, a8_k));
@@ -337,8 +343,14 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
   }
   if (enable_w4a4_workspace) {
     const U64 a4_mp = ((U64(workspace_rows) + 63ULL) / 64ULL) * 64ULL;
-    const U64 raw_max_k =
-        std::max({h, q, gv, f, dense_f, shared_f, mla_q_lat, mla_kv_rank, mla_v});
+    const U64 hc_w =
+        c.is_qwen4_exp ? multiply(h, positive(c.hc_count)) : 0ULL;
+    const U64 ple_d =
+        (c.is_qwen4_exp && !c.ple_layer_ids.empty())
+            ? positive(c.ple_embed_dim)
+            : 0ULL;
+    const U64 raw_max_k = std::max({h, q, gv, f, dense_f, shared_f, mla_q_lat,
+                                    mla_kv_rank, mla_v, hc_w, ple_d});
     const U64 a4_k = ((raw_max_k + 127ULL) / 128ULL) * 128ULL;
     const U64 a4_tiles_m = a4_mp / 16ULL;
     const U64 a4_tiles_k = a4_k / 128ULL;

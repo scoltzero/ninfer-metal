@@ -3269,3 +3269,13 @@ if(BUILD_TESTING AND Python_EXECUTABLE)
     )
   endif()
 endif()
+
+if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_metallib)
+  add_executable(omlx_m5_qwen4_hc_ple_opt_tests tests/qwen4_hc_ple_opt_tests.mm)
+  target_include_directories(omlx_m5_qwen4_hc_ple_opt_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_options(omlx_m5_qwen4_hc_ple_opt_tests PRIVATE -fobjc-arc -Wall -Wextra -Werror)
+  target_link_libraries(omlx_m5_qwen4_hc_ple_opt_tests PRIVATE omlx_m5_core_runtime "-framework Foundation" "-framework Metal")
+  add_dependencies(omlx_m5_qwen4_hc_ple_opt_tests omlx_m5_qwen_forward_metallib)
+  add_test(NAME omlx_m5_qwen4_hc_ple_opt COMMAND omlx_m5_qwen4_hc_ple_opt_tests
+    "${omlx_m5_qwen_forward_metallib_PATH}")
+endif()

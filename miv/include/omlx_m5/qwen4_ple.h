@@ -37,12 +37,18 @@ public:
   [[nodiscard]] std::uint64_t rows_read() const {
     return rows_read_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] bool is_mmap_active() const noexcept {
+    return mmap_base_ != nullptr;
+  }
   std::uint32_t width = 0, bits = 0;
   float weight_scale = 1;
 
 private:
   mutable std::atomic<std::uint64_t> rows_read_{0};
   int fd_ = -1;
+  const std::byte *mmap_base_ = nullptr;
+  std::uint64_t mmap_file_offset_ = 0;
+  std::size_t mmap_size_ = 0;
   std::uint32_t heads_per_order_, eos_;
   std::vector<std::int64_t> multipliers_, offsets_, sizes_;
 };

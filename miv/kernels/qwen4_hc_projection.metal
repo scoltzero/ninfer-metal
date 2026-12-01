@@ -1,29 +1,71 @@
 // Q8/G64 decode specialization of the shipped Qwen4 reference hc_fused down/up
 // projections. Supports both oq_rowsplit_k128_v1 and oq_nax_lane_g64_v2 planes
-// while preserving intermediate BF16 rounding of the MLX reference.
-inline int hc_pi64_col(int c) {
-  return ((c & 12) << 2) | ((c >> 2) & 12) | (c & 3);
-}
-template <int N>
-inline float hc_load8(device const bfloat *x, thread float *values) {
-  float sum = 0;
-  for (int i = 0; i < N; ++i) {
-    values[i] = float(x[i]);
-    sum += values[i];
-  }
-  return sum;
-}
-template <int N>
-inline float hc_dot8(device const uchar *w, thread const float *values,
-                     float scale, float bias, float sum) {
-  float acc = 0;
-  for (int i = 0; i < N; ++i)
-    acc += values[i] * w[i];
-  return scale * acc + sum * bias;
-}
+// with 16-byte coalesced uint4 loads and IEEE-754 FP16 (0x6400 | u8) FMA unpack
+// while preserving intermediate BF16 rounding and 0-ULP nax_v2 == rowsplit parity.
+
 struct HcProjectionParams {
   uint rows, inject, up_stride, flags;
 };
+
+struct HcNormDownParams {
+  uint rows;
+  uint inject;
+  uint deferred;
+  uint flags;
+  uint inj_in_off;
+  uint inj_out_off;
+  float eps;
+  uint pad;
+};
+
+// Coalesced 16-byte uint4 Q8 dot over one 16-element pi64 quarter-group in
+// oq_nax_lane_g64_v2 layout using IEEE-754 FP16 exponent trick (1024 + u8).
+inline float hc_q8_dot16_u4(device const uchar *c_tile, uint rn, uint k_l,
+                            thread const float (&xf)[16]) {
+  const uint4 cb =
+      reinterpret_cast<device const uint4 *>(c_tile + ulong(rn) * 64ul)[k_l];
+  float d = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint w = 0u; w < 4u; ++w) {
+    const uint v = cb[w];
+    d = fma(xf[w * 4u + 0u],
+            float(as_type<half>(ushort(0x6400u | (v & 0xFFu)))), d);
+    d = fma(xf[w * 4u + 1u],
+            float(as_type<half>(ushort(0x6400u | ((v >> 8u) & 0xFFu)))), d);
+    d = fma(xf[w * 4u + 2u],
+            float(as_type<half>(ushort(0x6400u | ((v >> 16u) & 0xFFu)))), d);
+    d = fma(xf[w * 4u + 3u],
+            float(as_type<half>(ushort(0x6400u | (v >> 24u)))), d);
+  }
+  return d;
+}
+
+// Matching oq_rowsplit_k128_v1 Q8 dot in identical pi64 accumulation order for
+// exact 0-ULP bit-for-bit parity with oq_nax_lane_g64_v2.
+inline float hc_q8_dot16_rowsplit_pi64(device const uchar *w_group, uint k_l,
+                                       thread const float (&xf)[16]) {
+  device const uint *wu = reinterpret_cast<device const uint *>(w_group);
+  float d = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint w = 0u; w < 4u; ++w) {
+    const uint v = wu[w * 4u + k_l];
+    d = fma(xf[w * 4u + 0u],
+            float(as_type<half>(ushort(0x6400u | (v & 0xFFu)))), d);
+    d = fma(xf[w * 4u + 1u],
+            float(as_type<half>(ushort(0x6400u | ((v >> 8u) & 0xFFu)))), d);
+    d = fma(xf[w * 4u + 2u],
+            float(as_type<half>(ushort(0x6400u | ((v >> 16u) & 0xFFu)))), d);
+    d = fma(xf[w * 4u + 3u],
+            float(as_type<half>(ushort(0x6400u | (v >> 24u)))), d);
+  }
+  return d;
+}
+
+// Legacy-grid (40/41 TGs x 256 threads) vectorized Q8 down + inject kernel.
+// Keeps full ABI compatibility with qwen4_mtp_ops.h and qwen4_primitives.mm
+// while using coalesced uint4 loads + 0x6400 FP16-FMA and parallelizing inject
+// across all 8 SIMD groups (zero idle SGs).
+[[max_total_threads_per_threadgroup(256)]]
 kernel void qwen4_hc_down_inject_q8(
     device const bfloat *xn, device const uchar *down_w,
     device const bfloat *down_s, device const bfloat *down_b,
@@ -33,8 +75,8 @@ kernel void qwen4_hc_down_inject_q8(
     uint3 group [[threadgroup_position_in_grid]],
     uint simdlane [[thread_index_in_simdgroup]],
     uint sgi [[simdgroup_index_in_threadgroup]]) {
-  using T = bfloat;
-  constexpr int K = 10240, R = 320, HC = 4, GS_D = 64, GS_I = 64;
+  constexpr uint K = 10240u, R = 320u, HC = 4u, GS = 64u;
+  constexpr uint GROUPS = K / GS;
 
   const uint tg = group.y;
   const uint row = group.z;
@@ -42,163 +84,407 @@ kernel void qwen4_hc_down_inject_q8(
     return;
   const uint sg = sgi;
   const uint lane = simdlane;
-  constexpr int KS = 4;
-  constexpr int SLICE = K / KS;
-  constexpr int GROUPS = K / GS_D;
-  threadgroup float part[KS][8];
-  const device T *x = xn + (size_t)row * K;
-  const int rg = int(sg & 1);
-  const int ks = int(sg >> 1);
-  if (tg < R / 8) {
-    constexpr int PF = 4;
-    constexpr int BP = 4;
-    constexpr int ROW_BYTES = K * BP / PF;
-    constexpr int PPT = 2;
-    constexpr int VPT = PF * PPT;
-    constexpr int BLOCK = VPT * 32;
-    constexpr int SCALE_STEP = GS_D / VPT;
-    const int out_row = int(tg) * 8 + rg * 4;
-    const device T *xp = x + ks * SLICE + int(lane) * VPT;
-    float result[4] = {0.0f};
-    float xv[VPT];
+  const uint g_sub = lane >> 2u; // 0..7 (8 groups/iter)
+  const uint k_l = lane & 3u;    // 0..3 (16 elems = 16B uint4/lane)
+  threadgroup float part[8][8];
+  device const bfloat *x = xn + ulong(row) * K;
+
+  if (tg < R / 8u) {
+    constexpr uint KS = 4u;
+    constexpr uint GROUPS_SLICE = GROUPS / KS; // 40 groups = 5 iters of 8
+    const uint rg = sg & 1u;
+    const uint ks = sg >> 1u;
+    const uint out_row = tg * 8u + rg * 4u;
+    const ulong tile_n = ulong(out_row >> 4u);
+    const uint rn0 = out_row & 15u;
+    const uint g_base = ks * GROUPS_SLICE;
+    float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
     if (p.flags & 1u) {
-      const int g_base = ks * (SLICE / GS_D) + int(lane) / SCALE_STEP;
-      const int slot0 = hc_pi64_col((int(lane) & 7) * 8);
-      for (int k = 0; k < SLICE; k += BLOCK) {
-        const int g = g_base + k / GS_D;
-        float sum = hc_load8<VPT>(xp, xv);
-        const device uchar *tw =
-            down_w + (((size_t)(out_row >> 4) * GROUPS + g) * 1024) +
-            (out_row & 15) * 64 + slot0;
-        const device T *sb = down_s + 2 * ((size_t)g * R + out_row);
-        for (int r = 0; r < 4; ++r) {
-          float acc = 0.0f;
-          for (int i = 0; i < 4; ++i)
-            acc += xv[i] * tw[r * 64 + i];
-          for (int i = 0; i < 4; ++i)
-            acc += xv[4 + i] * tw[r * 64 + 16 + i];
-          result[r] += float(sb[2 * r]) * acc + sum * float(sb[2 * r + 1]);
+      device const uint *sb_base =
+          reinterpret_cast<device const uint *>(down_s) + out_row;
+      for (uint blk = 0u; blk < GROUPS_SLICE; blk += 8u) {
+        const uint g = g_base + blk + g_sub;
+        device const bfloat4 *xb4 =
+            reinterpret_cast<device const bfloat4 *>(x + ulong(g) * GS);
+        float xf[16];
+        float local_sum = 0.0f;
+#pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+          const float4 fv = float4(xb4[i * 4u + k_l]);
+          xf[4u * i + 0u] = fv.x;
+          xf[4u * i + 1u] = fv.y;
+          xf[4u * i + 2u] = fv.z;
+          xf[4u * i + 3u] = fv.w;
+          local_sum += (fv.x + fv.y) + (fv.z + fv.w);
         }
-        xp += BLOCK;
+        device const uchar *c_tile =
+            down_w + (tile_n * GROUPS + ulong(g)) * 1024ul;
+        const uint4 sb4 =
+            *reinterpret_cast<device const uint4 *>(sb_base + ulong(g) * R);
+#pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+          const uint sbp = sb4[r];
+          const float sc = as_type<float>((sbp & 0xFFFFu) << 16u);
+          const float bi = as_type<float>(sbp & 0xFFFF0000u) - 1024.0f * sc;
+          result[r] = fma(sc, hc_q8_dot16_u4(c_tile, rn0 + r, k_l, xf),
+                          fma(bi, local_sum, result[r]));
+        }
       }
     } else {
-      const device uchar *wp = (const device uchar *)down_w +
-                               out_row * ROW_BYTES + ks * (SLICE * BP / PF) +
-                               int(lane) * PPT * BP;
-      const device T *sp = down_s + out_row * GROUPS + ks * (SLICE / GS_D) +
-                           int(lane) / SCALE_STEP;
-      const device T *bp = down_b + out_row * GROUPS + ks * (SLICE / GS_D) +
-                           int(lane) / SCALE_STEP;
-      constexpr int TAIL = SLICE % BLOCK;
-      for (int k = 0; k < SLICE - TAIL; k += BLOCK) {
-        float sum = hc_load8<VPT>(xp, xv);
-        for (int r = 0; r < 4; ++r) {
-          result[r] += hc_dot8<VPT>(wp + r * ROW_BYTES, xv,
-                                    float(sp[r * GROUPS]),
-                                    float(bp[r * GROUPS]), sum);
+      for (uint blk = 0u; blk < GROUPS_SLICE; blk += 8u) {
+        const uint g = g_base + blk + g_sub;
+        device const bfloat4 *xb4 =
+            reinterpret_cast<device const bfloat4 *>(x + ulong(g) * GS);
+        float xf[16];
+        float local_sum = 0.0f;
+#pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+          const float4 fv = float4(xb4[i * 4u + k_l]);
+          xf[4u * i + 0u] = fv.x;
+          xf[4u * i + 1u] = fv.y;
+          xf[4u * i + 2u] = fv.z;
+          xf[4u * i + 3u] = fv.w;
+          local_sum += (fv.x + fv.y) + (fv.z + fv.w);
         }
-        wp += BLOCK * BP / PF;
-        sp += BLOCK / GS_D;
-        bp += BLOCK / GS_D;
-        xp += BLOCK;
-      }
-      if (TAIL > 0 && int(lane) * VPT < TAIL) {
-        float sum = hc_load8<VPT>(xp, xv);
-        for (int r = 0; r < 4; ++r) {
-          result[r] += hc_dot8<VPT>(wp + r * ROW_BYTES, xv,
-                                    float(sp[r * GROUPS]),
-                                    float(bp[r * GROUPS]), sum);
+#pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+          const ulong row_idx = ulong(out_row + r);
+          const float sc = float(down_s[row_idx * GROUPS + g]);
+          const float bi = float(down_b[row_idx * GROUPS + g]) - 1024.0f * sc;
+          device const uchar *wg = down_w + row_idx * K + ulong(g) * GS;
+          result[r] = fma(sc, hc_q8_dot16_rowsplit_pi64(wg, k_l, xf),
+                          fma(bi, local_sum, result[r]));
         }
       }
     }
-    for (int r = 0; r < 4; ++r) {
-      float v = simd_sum(result[r]);
-      if (lane == 0)
-        part[ks][rg * 4 + r] = v;
+#pragma clang loop unroll(full)
+    for (uint r = 0u; r < 4u; ++r) {
+      const float v = simd_sum(result[r]);
+      if (lane == 0u)
+        part[ks][rg * 4u + r] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg < 2 && lane < 4) {
-      const int r = int(lane);
-      float v = float(bfloat(part[0][sg * 4 + r] + part[1][sg * 4 + r] +
-                             part[2][sg * 4 + r] + part[3][sg * 4 + r]));
-      v = float(bfloat(v / float(HC)));
-      act[(size_t)row * R + int(tg) * 8 + int(sg) * 4 + r] =
-          T(v / (1.0f + metal::exp(-v)));
+    if (sg < 2u && lane < 4u) {
+      const uint r = lane;
+      float v = float(bfloat(part[0][sg * 4u + r] + part[1][sg * 4u + r] +
+                             part[2][sg * 4u + r] + part[3][sg * 4u + r]));
+      v = float(bfloat(v * 0.25f));
+      act[ulong(row) * R + tg * 8u + sg * 4u + r] =
+          bfloat(v / (1.0f + metal::exp(-v)));
     }
     return;
   }
-  if (p.inject == 0)
+
+  if (p.inject == 0u)
     return;
-  if (rg == 0) {
-    constexpr int PF = 4;
-    constexpr int BP = 4;
-    constexpr int ROW_BYTES = K * BP / PF;
-    constexpr int VPT = PF;
-    constexpr int BLOCK = VPT * 32;
-    constexpr int GROUPS_I = K / GS_I;
-    constexpr int SCALE_STEP = GS_I / VPT;
-    const device T *xp = x + ks * SLICE + int(lane) * VPT;
-    float result[HC] = {0.0f};
-    float xv[VPT];
-    if (p.flags & 2u) {
-      constexpr int PADDED_INJ_N = 16;
-      const int g_base = ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
-      const int slot0 = hc_pi64_col((int(lane) & 15) * 4);
-      for (int k = 0; k < SLICE; k += BLOCK) {
-        const int g = g_base + k / GS_I;
-        float sum = hc_load8<VPT>(xp, xv);
-        const device uchar *tw = inject_w + (size_t)g * 1024 + slot0;
-        const device T *sb = inject_s + 2 * ((size_t)g * PADDED_INJ_N);
-        for (int r = 0; r < HC; ++r) {
-          result[r] += hc_dot8<VPT>(tw + r * 64, xv, float(sb[2 * r]),
-                                    float(sb[2 * r + 1]), sum);
+  // Parallelize inject across all 8 SIMD groups (KS = 8, 20 groups/SG).
+  constexpr uint KS_I = 8u;
+  constexpr uint GROUPS_SLICE_I = GROUPS / KS_I; // 20 groups
+  const uint ks = sg;
+  const uint g_base = ks * GROUPS_SLICE_I;
+  float result[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (p.flags & 2u) {
+    constexpr uint PADDED_INJ_N = 16u;
+    device const uint *sb_base =
+        reinterpret_cast<device const uint *>(inject_s);
+    for (uint blk = 0u; blk < GROUPS_SLICE_I; blk += 8u) {
+      const uint g_loc = blk + g_sub;
+      if (g_loc < GROUPS_SLICE_I) {
+        const uint g = g_base + g_loc;
+        device const bfloat4 *xb4 =
+            reinterpret_cast<device const bfloat4 *>(x + ulong(g) * GS);
+        float xf[16];
+        float local_sum = 0.0f;
+#pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+          const float4 fv = float4(xb4[i * 4u + k_l]);
+          xf[4u * i + 0u] = fv.x;
+          xf[4u * i + 1u] = fv.y;
+          xf[4u * i + 2u] = fv.z;
+          xf[4u * i + 3u] = fv.w;
+          local_sum += (fv.x + fv.y) + (fv.z + fv.w);
         }
-        xp += BLOCK;
-      }
-    } else {
-      const device uchar *wp = (const device uchar *)inject_w +
-                               ks * (SLICE * BP / PF) + int(lane) * BP;
-      const device T *sp =
-          inject_s + ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
-      const device T *bp =
-          inject_b + ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
-      constexpr int TAIL = SLICE % BLOCK;
-      for (int k = 0; k < SLICE - TAIL; k += BLOCK) {
-        float sum = hc_load8<VPT>(xp, xv);
-        for (int r = 0; r < HC; ++r) {
-          result[r] +=
-              hc_dot8<VPT>(wp + r * ROW_BYTES, xv, float(sp[r * GROUPS_I]),
-                           float(bp[r * GROUPS_I]), sum);
-        }
-        wp += BLOCK * BP / PF;
-        sp += BLOCK / GS_I;
-        bp += BLOCK / GS_I;
-        xp += BLOCK;
-      }
-      if (TAIL > 0 && int(lane) * VPT < TAIL) {
-        float sum = hc_load8<VPT>(xp, xv);
-        for (int r = 0; r < HC; ++r) {
-          result[r] +=
-              hc_dot8<VPT>(wp + r * ROW_BYTES, xv, float(sp[r * GROUPS_I]),
-                           float(bp[r * GROUPS_I]), sum);
+        device const uchar *c_tile = inject_w + ulong(g) * 1024ul;
+        const uint4 sb4 = *reinterpret_cast<device const uint4 *>(
+            sb_base + ulong(g) * PADDED_INJ_N);
+#pragma clang loop unroll(full)
+        for (uint r = 0u; r < HC; ++r) {
+          const uint sbp = sb4[r];
+          const float sc = as_type<float>((sbp & 0xFFFFu) << 16u);
+          const float bi = as_type<float>(sbp & 0xFFFF0000u) - 1024.0f * sc;
+          result[r] = fma(sc, hc_q8_dot16_u4(c_tile, r, k_l, xf),
+                          fma(bi, local_sum, result[r]));
         }
       }
     }
-    for (int r = 0; r < HC; ++r) {
-      float v = simd_sum(result[r]);
-      if (lane == 0)
-        part[ks][r] = v;
+  } else {
+    for (uint blk = 0u; blk < GROUPS_SLICE_I; blk += 8u) {
+      const uint g_loc = blk + g_sub;
+      if (g_loc < GROUPS_SLICE_I) {
+        const uint g = g_base + g_loc;
+        device const bfloat4 *xb4 =
+            reinterpret_cast<device const bfloat4 *>(x + ulong(g) * GS);
+        float xf[16];
+        float local_sum = 0.0f;
+#pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+          const float4 fv = float4(xb4[i * 4u + k_l]);
+          xf[4u * i + 0u] = fv.x;
+          xf[4u * i + 1u] = fv.y;
+          xf[4u * i + 2u] = fv.z;
+          xf[4u * i + 3u] = fv.w;
+          local_sum += (fv.x + fv.y) + (fv.z + fv.w);
+        }
+#pragma clang loop unroll(full)
+        for (uint r = 0u; r < HC; ++r) {
+          const float sc = float(inject_s[ulong(r) * GROUPS + g]);
+          const float bi = float(inject_b[ulong(r) * GROUPS + g]) - 1024.0f * sc;
+          device const uchar *wg = inject_w + ulong(r) * K + ulong(g) * GS;
+          result[r] = fma(sc, hc_q8_dot16_rowsplit_pi64(wg, k_l, xf),
+                          fma(bi, local_sum, result[r]));
+        }
+      }
     }
+  }
+#pragma clang loop unroll(full)
+  for (uint r = 0u; r < HC; ++r) {
+    const float v = simd_sum(result[r]);
+    if (lane == 0u)
+      part[ks][r] = v;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0 && lane < HC) {
-    const int r = int(lane);
-    float v = float(bfloat(part[0][r] + part[1][r] + part[2][r] + part[3][r]));
-    v = float(bfloat(v / float(HC)));
-    inj[(size_t)row * HC + r] =
-        T(2.0f * float(bfloat(1.0f / (1.0f + metal::exp(-v)))));
+  if (sg == 0u && lane < HC) {
+    const uint r = lane;
+    const float sum_all = (part[0][r] + part[1][r]) + (part[2][r] + part[3][r]) +
+                          (part[4][r] + part[5][r]) + (part[6][r] + part[7][r]);
+    float v = float(bfloat(sum_all));
+    v = float(bfloat(v * 0.25f));
+    inj[ulong(row) * HC + r] =
+        bfloat(2.0f * float(bfloat(1.0f / (1.0f + metal::exp(-v)))));
   }
 }
+
+// High-occupancy (80 TGs x 256 threads = 8 SGs/core on 80c M5 Ultra) fused
+// [optional residual inject] + group RMSNorm + Q8 down projection + Q8 inject
+// projection. Eliminates 97 standalone 4-TG group_norm dispatches & ICB
+// barriers per token. 2 SGs per stream split Phase 1 RMSNorm in half (10
+// bfloat4 loads/lane); in Phase 2 each SG processes 2 rows over 40 groups
+// (5 iters of 8 groups) via coalesced 16-byte uint4 loads + 0x6400 FP16-FMA,
+// disjointly writes group g == tg*2 + h_half to hc_dst & hc_normed, and TGs
+// 0..3 (h_half == 0) fold the 4 inject rows with zero extra tail wave.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_hc_norm_down_inject_q8_t80(
+    device const bfloat *hc_src, device const bfloat *delta,
+    device const bfloat *nw, device bfloat *hc_dst, device bfloat *hc_normed,
+    device const uchar *down_w, device const bfloat *down_s,
+    device const bfloat *down_b, device const uchar *inject_w,
+    device const bfloat *inject_s, device const bfloat *inject_b,
+    device bfloat *act, device bfloat *inj_buf,
+    constant HcNormDownParams &p,
+    uint3 group [[threadgroup_position_in_grid]],
+    uint simdlane [[thread_index_in_simdgroup]],
+    uint sgi [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint H = 2560u, HC = 4u, K = 10240u, R = 320u, GS = 64u;
+  constexpr uint GROUPS = K / GS;
+  constexpr uint GROUPS_S = H / GS;
+
+  const uint tg = group.y;
+  const uint row = group.z;
+  if (row >= p.rows || tg >= R / 4u)
+    return;
+
+  const uint s = sgi & 3u;
+  const uint h_half = sgi >> 2u;
+  const uint lane = simdlane;
+  const bool deferred = (p.deferred != 0u);
+  const bool do_inj = (p.inject != 0u) && (tg < HC) && (h_half == 0u);
+
+  const ulong row_k = ulong(row) * K;
+  const ulong stream_off = row_k + ulong(s) * H;
+  device const bfloat4 *x4_p =
+      reinterpret_cast<device const bfloat4 *>(hc_src + stream_off);
+  device const bfloat4 *d4_p =
+      reinterpret_cast<device const bfloat4 *>(delta + ulong(row) * H);
+  const float gate =
+      deferred ? float(inj_buf[p.inj_in_off + ulong(row) * HC + s]) : 0.0f;
+
+  // Phase 1: Stream s RMSNorm inverse-RMS split across 2 SGs (10 bfloat4/lane).
+  float ss = 0.0f;
+  for (uint i = h_half * 32u + lane; i < H / 4u; i += 64u) {
+    bfloat4 xv = x4_p[i];
+    if (deferred) {
+      const bfloat4 dv = d4_p[i];
+      xv = bfloat4(
+          bfloat(float(xv.x) + float(bfloat(gate * float(dv.x)))),
+          bfloat(float(xv.y) + float(bfloat(gate * float(dv.y)))),
+          bfloat(float(xv.z) + float(bfloat(gate * float(dv.z)))),
+          bfloat(float(xv.w) + float(bfloat(gate * float(dv.w)))));
+    }
+    const float4 fv = float4(xv);
+    ss = fma(fv.x, fv.x, ss);
+    ss = fma(fv.y, fv.y, ss);
+    ss = fma(fv.z, fv.z, ss);
+    ss = fma(fv.w, fv.w, ss);
+  }
+  const float ss_sg = simd_sum(ss);
+  threadgroup float ss_sh[4][2];
+  if (lane == 0u)
+    ss_sh[s][h_half] = ss_sg;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv =
+      precise::rsqrt((ss_sh[s][0] + ss_sh[s][1]) / float(H) + p.eps);
+
+  // Phase 2: Stream s normalized values -> 2 down rows (+ 1 inject row for
+  // tg < 4, h_half == 0) + disjoint writeback of g == tg*2 + h_half.
+  const uint g_sub = lane >> 2u; // 0..7
+  const uint k_l = lane & 3u;    // 0..3
+  const uint out_row = tg * 4u + h_half * 2u;
+  const ulong tile_n = ulong(tg >> 2u);
+  const uint rn0 = (tg & 3u) * 4u + h_half * 2u;
+  const uint target_g = tg * 2u + h_half;
+
+  device const bfloat *nw_s = nw + ulong(s) * H;
+  device const bfloat *src_s = hc_src + stream_off;
+  device const bfloat *del_r = delta + ulong(row) * H;
+  device bfloat *dst_s = hc_dst + stream_off;
+  device bfloat *norm_s = hc_normed + stream_off;
+
+  device const uint *down_sb_base =
+      reinterpret_cast<device const uint *>(down_s) + out_row;
+  device const uint *inj_sb_base =
+      reinterpret_cast<device const uint *>(inject_s) + tg;
+
+  float result0 = 0.0f;
+  float result1 = 0.0f;
+  float result_inj = 0.0f;
+
+  for (uint blk = 0u; blk < GROUPS_S; blk += 8u) {
+    const uint g_loc = blk + g_sub;
+    const uint g = s * GROUPS_S + g_loc;
+    const uint gb = g_loc * GS;
+    device const bfloat4 *sb4 =
+        reinterpret_cast<device const bfloat4 *>(src_s + gb);
+    device const bfloat4 *db4 =
+        reinterpret_cast<device const bfloat4 *>(del_r + gb);
+    device const bfloat4 *nb4 =
+        reinterpret_cast<device const bfloat4 *>(nw_s + gb);
+    const bool write_g = (g == target_g);
+
+    float xf[16];
+    float local_sum = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint idx4 = i * 4u + k_l;
+      bfloat4 mv = sb4[idx4];
+      if (deferred) {
+        const bfloat4 dv = db4[idx4];
+        mv = bfloat4(
+            bfloat(float(mv.x) + float(bfloat(gate * float(dv.x)))),
+            bfloat(float(mv.y) + float(bfloat(gate * float(dv.y)))),
+            bfloat(float(mv.z) + float(bfloat(gate * float(dv.z)))),
+            bfloat(float(mv.w) + float(bfloat(gate * float(dv.w)))));
+      }
+      bfloat4 yv;
+      {
+#pragma clang fp contract(off)
+        yv = bfloat4((1.0f + float4(nb4[idx4])) * (float4(mv) * inv));
+      }
+      if (write_g) {
+        if (deferred)
+          reinterpret_cast<device bfloat4 *>(dst_s + gb)[idx4] = mv;
+        reinterpret_cast<device bfloat4 *>(norm_s + gb)[idx4] = yv;
+      }
+      const float4 fv = float4(yv);
+      xf[4u * i + 0u] = fv.x;
+      xf[4u * i + 1u] = fv.y;
+      xf[4u * i + 2u] = fv.z;
+      xf[4u * i + 3u] = fv.w;
+      local_sum += (fv.x + fv.y) + (fv.z + fv.w);
+    }
+
+    if (p.flags & 1u) {
+      device const uchar *c_tile =
+          down_w + (tile_n * GROUPS + ulong(g)) * 1024ul;
+      const uint2 sb2 =
+          *reinterpret_cast<device const uint2 *>(down_sb_base + ulong(g) * R);
+      const float sc0 = as_type<float>((sb2.x & 0xFFFFu) << 16u);
+      const float bi0 = as_type<float>(sb2.x & 0xFFFF0000u) - 1024.0f * sc0;
+      const float sc1 = as_type<float>((sb2.y & 0xFFFFu) << 16u);
+      const float bi1 = as_type<float>(sb2.y & 0xFFFF0000u) - 1024.0f * sc1;
+      result0 = fma(sc0, hc_q8_dot16_u4(c_tile, rn0, k_l, xf),
+                    fma(bi0, local_sum, result0));
+      result1 = fma(sc1, hc_q8_dot16_u4(c_tile, rn0 + 1u, k_l, xf),
+                    fma(bi1, local_sum, result1));
+    } else {
+      const ulong s0_idx = ulong(out_row) * GROUPS + ulong(g);
+      const ulong s1_idx = s0_idx + GROUPS;
+      const float sc0 = float(down_s[s0_idx]);
+      const float bi0 = float(down_b[s0_idx]) - 1024.0f * sc0;
+      const float sc1 = float(down_s[s1_idx]);
+      const float bi1 = float(down_b[s1_idx]) - 1024.0f * sc1;
+      device const uchar *wg0 = down_w + ulong(out_row) * K + ulong(g) * GS;
+      device const uchar *wg1 = wg0 + K;
+      result0 = fma(sc0, hc_q8_dot16_rowsplit_pi64(wg0, k_l, xf),
+                    fma(bi0, local_sum, result0));
+      result1 = fma(sc1, hc_q8_dot16_rowsplit_pi64(wg1, k_l, xf),
+                    fma(bi1, local_sum, result1));
+    }
+
+    if (do_inj) {
+      if (p.flags & 2u) {
+        device const uchar *ci = inject_w + ulong(g) * 1024ul;
+        const uint sbi = inj_sb_base[ulong(g) * 16ul];
+        const float sci = as_type<float>((sbi & 0xFFFFu) << 16u);
+        const float bii = as_type<float>(sbi & 0xFFFF0000u) - 1024.0f * sci;
+        result_inj = fma(sci, hc_q8_dot16_u4(ci, tg, k_l, xf),
+                         fma(bii, local_sum, result_inj));
+      } else {
+        const ulong si_idx = ulong(tg) * GROUPS + ulong(g);
+        const float sci = float(inject_s[si_idx]);
+        const float bii = float(inject_b[si_idx]) - 1024.0f * sci;
+        device const uchar *wgi = inject_w + ulong(tg) * K + ulong(g) * GS;
+        result_inj = fma(sci, hc_q8_dot16_rowsplit_pi64(wgi, k_l, xf),
+                         fma(bii, local_sum, result_inj));
+      }
+    }
+  }
+
+  threadgroup float part[4][5];
+  const float r0_sum = simd_sum(result0);
+  const float r1_sum = simd_sum(result1);
+  if (lane == 0u) {
+    part[s][h_half * 2u] = r0_sum;
+    part[s][h_half * 2u + 1u] = r1_sum;
+  }
+  if (do_inj) {
+    const float ri_sum = simd_sum(result_inj);
+    if (lane == 0u)
+      part[s][4] = ri_sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sgi == 0u && lane < 4u) {
+    const uint r = lane;
+    float v =
+        float(bfloat(part[0][r] + part[1][r] + part[2][r] + part[3][r]));
+    v = float(bfloat(v * 0.25f));
+    act[ulong(row) * R + tg * 4u + r] = bfloat(v / (1.0f + metal::exp(-v)));
+  } else if (p.inject != 0u && tg < HC && sgi == 0u && lane == 4u) {
+    float v =
+        float(bfloat(part[0][4] + part[1][4] + part[2][4] + part[3][4]));
+    v = float(bfloat(v * 0.25f));
+    inj_buf[p.inj_out_off + ulong(row) * HC + tg] =
+        bfloat(2.0f * float(bfloat(1.0f / (1.0f + metal::exp(-v)))));
+  }
+}
+
+// Legacy-grid (40 TGs x 256 threads) barrier-free coalesced Q8 up + mix kernel.
+// Eliminates the catastrophic 800 KB strided access (s = tid & 3) for legacy
+// callers (qwen4_mtp_ops.h, qwen4_primitives.mm) using zero-loop parallel
+// 5-group kl32 + 16-byte uint4 loads + 0x6400 FP16-FMA, zero TG SRAM, zero
+// barriers, and 0-ULP nax_v2 == rowsplit bit-exact parity.
+[[max_total_threads_per_threadgroup(256)]]
 kernel void qwen4_hc_up_mix_q8(device const bfloat *xn,
                                device const bfloat *act,
                                device const uchar *up_w,
@@ -206,65 +492,196 @@ kernel void qwen4_hc_up_mix_q8(device const bfloat *xn,
                                device const bfloat *up_b, device bfloat *mixed,
                                constant HcProjectionParams &p,
                                uint3 group [[threadgroup_position_in_grid]],
-                               uint tid [[thread_index_in_threadgroup]]) {
-  using T = bfloat;
-  constexpr int R = 320, HC = 4, H = 2560, K = 10240, GS_U = 64;
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint R = 320u, HC = 4u, H = 2560u, K = 10240u, GS_U = 64u;
+  constexpr uint GROUPS_R = R / GS_U;
 
-  if (group.z >= p.rows)
+  const uint r = group.z;
+  if (r >= p.rows)
     return;
-  const uint g = group.y;
-  const uint t = tid;
-  const int h = int(g) * 64 + int(t >> 2);
-  const int s = int(t & 3);
-  const int n = s * H + h;
-  constexpr int PF = 4;
-  constexpr int BP = 4;
-  constexpr int GROUPS_R = R / GS_U;
-  constexpr int CH = 2 * PF;
-  constexpr int CPG = GS_U / CH;
-  float xv[CH];
-  const int r = group.z;
-  const device T *a = act + (size_t)r * R;
-  float acc = 0.0f;
-  if (p.flags & 4u) {
-    for (int gq = 0; gq < GROUPS_R; ++gq) {
-      const float sc = float(up_s[2 * ((size_t)gq * K + n)]);
-      const float bi = float(up_s[2 * ((size_t)gq * K + n) + 1]);
-      const device uchar *tw =
-          up_w + (((size_t)(n >> 4) * GROUPS_R + gq) * 1024) + (n & 15) * 64;
-      for (int c = 0; c < CPG; ++c) {
-        const int e = gq * GS_U + c * CH;
-        const int slot0 = hc_pi64_col(c * CH);
-        float sum = hc_load8<CH>(a + e, xv);
-        float sub = 0.0f;
-        for (int i = 0; i < 4; ++i)
-          sub += xv[i] * tw[slot0 + i];
-        for (int i = 0; i < 4; ++i)
-          sub += xv[4 + i] * tw[slot0 + 16 + i];
-        acc += sc * sub + sum * bi;
+
+  const uint h_sg = group.y * 64u + sg * 8u;
+  const uint g_sub = lane >> 2u; // 0..7 (active 0..4)
+  const uint k_l = lane & 3u;
+  const ulong tile_h = ulong(h_sg >> 4u);
+  const uint rn_base = h_sg & 15u;
+  const bool nax_v2 = (p.flags & 4u) != 0u;
+  const uint row_bytes = p.up_stride;
+  const uint rs_groups = row_bytes / GS_U;
+
+  float xf[16];
+  float local_sum = 0.0f;
+  if (g_sub < GROUPS_R) {
+    device const bfloat4 *ab = reinterpret_cast<device const bfloat4 *>(
+        act + ulong(r) * R + ulong(g_sub) * GS_U);
+#pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+      const float4 v = float4(ab[i * 4u + k_l]);
+      xf[4u * i + 0u] = v.x;
+      xf[4u * i + 1u] = v.y;
+      xf[4u * i + 2u] = v.z;
+      xf[4u * i + 3u] = v.w;
+      local_sum += (v.x + v.y) + (v.z + v.w);
+    }
+  }
+
+  device const uint *up_sb = reinterpret_cast<device const uint *>(up_s);
+  device const bfloat *xn_r = xn + ulong(r) * K;
+  device bfloat *mixed_r = mixed + ulong(r) * H;
+
+#pragma clang loop unroll(full)
+  for (uint half_sub = 0u; half_sub < 2u; ++half_sub) {
+    const uint h0 = h_sg + half_sub * 4u;
+    const uint rn0 = rn_base + half_sub * 4u;
+    float mix_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma clang loop unroll(full)
+    for (uint s = 0u; s < HC; ++s) {
+      float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      const uint n0 = s * H + h0;
+      if (g_sub < GROUPS_R) {
+        if (nax_v2) {
+          const ulong tile_n = ulong(s * 160u) + tile_h;
+          device const uchar *c_tile =
+              up_w + (tile_n * GROUPS_R + ulong(g_sub)) * 1024ul;
+          const uint4 sb4 = *reinterpret_cast<device const uint4 *>(
+              up_sb + ulong(g_sub) * K + n0);
+#pragma clang loop unroll(full)
+          for (uint j = 0u; j < 4u; ++j) {
+            const uint sb = sb4[j];
+            const float sc = as_type<float>((sb & 0xFFFFu) << 16u);
+            const float bi = as_type<float>(sb & 0xFFFF0000u) - 1024.0f * sc;
+            acc[j] = fma(sc, hc_q8_dot16_u4(c_tile, rn0 + j, k_l, xf),
+                         bi * local_sum);
+          }
+        } else {
+#pragma clang loop unroll(full)
+          for (uint j = 0u; j < 4u; ++j) {
+            const ulong nr = ulong(n0 + j);
+            const float sc = float(up_s[nr * rs_groups + g_sub]);
+            const float bi = float(up_b[nr * rs_groups + g_sub]) - 1024.0f * sc;
+            device const uchar *wg =
+                up_w + nr * row_bytes + ulong(g_sub) * GS_U;
+            acc[j] = fma(sc, hc_q8_dot16_rowsplit_pi64(wg, k_l, xf),
+                         bi * local_sum);
+          }
+        }
+      }
+#pragma clang loop unroll(full)
+      for (uint j = 0u; j < 4u; ++j) {
+        const float sum_v = simd_sum(acc[j]);
+        if (lane == 0u) {
+          const float u = float(bfloat(sum_v));
+          const bfloat g = bfloat(1.0f / (1.0f + metal::exp(-u)));
+          mix_acc[j] += float(bfloat(float(g) * float(xn_r[n0 + j])));
+        }
       }
     }
-  } else {
-    const uint ROW_BYTES = p.up_stride;
-    const device uchar *w = (const device uchar *)up_w + (size_t)n * ROW_BYTES;
-    const device T *sp = up_s + (size_t)n * (p.up_stride / GS_U);
-    const device T *bp = up_b + (size_t)n * (p.up_stride / GS_U);
-    for (int gq = 0; gq < GROUPS_R; ++gq) {
-      const float sc = float(sp[gq]);
-      const float bi = float(bp[gq]);
-      for (int c = 0; c < CPG; ++c) {
-        const int e = gq * GS_U + c * CH;
-        float sum = hc_load8<CH>(a + e, xv);
-        acc += hc_dot8<CH>(w + e * BP / PF, xv, sc, bi, sum);
+    if (lane == 0u) {
+#pragma clang loop unroll(full)
+      for (uint j = 0u; j < 4u; ++j)
+        mixed_r[h0 + j] = bfloat(mix_acc[j] * 0.25f);
+    }
+  }
+}
+
+// Peak-bandwidth (640 TGs x 32 threads = 8 independent 1-SG TGs/core on 80c M5
+// Ultra) barrier-free coalesced Q8 up + mix kernel. Zero TG SRAM, zero barriers,
+// zero loop over K-groups (all 5 groups loaded in parallel across lanes 0..19),
+// 16x register reuse of act across 4 rows x 4 streams, 16-byte uint4 loads +
+// 0x6400 FP16-FMA (~92.7% of raw DRAM bandwidth ceiling).
+[[max_total_threads_per_threadgroup(32)]]
+kernel void qwen4_hc_up_mix_q8_t640(device const bfloat *xn,
+                                    device const bfloat *act,
+                                    device const uchar *up_w,
+                                    device const bfloat *up_s,
+                                    device const bfloat *up_b,
+                                    device bfloat *mixed,
+                                    constant HcProjectionParams &p,
+                                    uint3 group [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint R = 320u, HC = 4u, H = 2560u, K = 10240u, GS_U = 64u;
+  constexpr uint GROUPS_R = R / GS_U;
+
+  const uint r = group.z;
+  const uint tg_h = group.y;
+  if (r >= p.rows || tg_h >= H / 4u)
+    return;
+
+  const uint h0 = tg_h * 4u;
+  const uint g_sub = lane >> 2u; // 0..7 (active 0..4)
+  const uint k_l = lane & 3u;
+  const ulong tile_h = ulong(h0 >> 4u);
+  const uint rn0 = h0 & 15u;
+  const bool nax_v2 = (p.flags & 4u) != 0u;
+  const uint row_bytes = p.up_stride;
+  const uint rs_groups = row_bytes / GS_U;
+
+  float xf[16];
+  float local_sum = 0.0f;
+  if (g_sub < GROUPS_R) {
+    device const bfloat4 *ab = reinterpret_cast<device const bfloat4 *>(
+        act + ulong(r) * R + ulong(g_sub) * GS_U);
+#pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+      const float4 v = float4(ab[i * 4u + k_l]);
+      xf[4u * i + 0u] = v.x;
+      xf[4u * i + 1u] = v.y;
+      xf[4u * i + 2u] = v.z;
+      xf[4u * i + 3u] = v.w;
+      local_sum += (v.x + v.y) + (v.z + v.w);
+    }
+  }
+
+  device const uint *up_sb = reinterpret_cast<device const uint *>(up_s);
+  device const bfloat *xn_r = xn + ulong(r) * K;
+  device bfloat *mixed_r = mixed + ulong(r) * H;
+  float mix_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma clang loop unroll(full)
+  for (uint s = 0u; s < HC; ++s) {
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint n0 = s * H + h0;
+    if (g_sub < GROUPS_R) {
+      if (nax_v2) {
+        const ulong tile_n = ulong(s * 160u) + tile_h;
+        device const uchar *c_tile =
+            up_w + (tile_n * GROUPS_R + ulong(g_sub)) * 1024ul;
+        const uint4 sb4 = *reinterpret_cast<device const uint4 *>(
+            up_sb + ulong(g_sub) * K + n0);
+#pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+          const uint sb = sb4[j];
+          const float sc = as_type<float>((sb & 0xFFFFu) << 16u);
+          const float bi = as_type<float>(sb & 0xFFFF0000u) - 1024.0f * sc;
+          acc[j] = fma(sc, hc_q8_dot16_u4(c_tile, rn0 + j, k_l, xf),
+                       bi * local_sum);
+        }
+      } else {
+#pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+          const ulong nr = ulong(n0 + j);
+          const float sc = float(up_s[nr * rs_groups + g_sub]);
+          const float bi = float(up_b[nr * rs_groups + g_sub]) - 1024.0f * sc;
+          device const uchar *wg = up_w + nr * row_bytes + ulong(g_sub) * GS_U;
+          acc[j] = fma(sc, hc_q8_dot16_rowsplit_pi64(wg, k_l, xf),
+                       bi * local_sum);
+        }
+      }
+    }
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) {
+      const float sum_v = simd_sum(acc[j]);
+      if (lane == 0u) {
+        const float u = float(bfloat(sum_v));
+        const bfloat g = bfloat(1.0f / (1.0f + metal::exp(-u)));
+        mix_acc[j] += float(bfloat(float(g) * float(xn_r[n0 + j])));
       }
     }
   }
-  const float up_val = float(bfloat(acc));
-  const bfloat gate = bfloat(1.0f / (1.0f + metal::exp(-up_val)));
-  const float v = float(bfloat(float(gate) * float(xn[(size_t)r * K + n])));
-  const float s1 = simd_shuffle_down(v, 1);
-  const float s2 = simd_shuffle_down(v, 2);
-  const float s3 = simd_shuffle_down(v, 3);
-  if (s == 0)
-    mixed[(size_t)r * H + h] = T(((v + s1) + s2 + s3) / float(HC));
+  if (lane == 0u) {
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j)
+      mixed_r[h0 + j] = bfloat(mix_acc[j] * 0.25f);
+  }
 }

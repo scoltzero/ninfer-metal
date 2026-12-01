@@ -1179,6 +1179,15 @@ public:
     bool any_fwht64 = head.has_fwht64();
     bool any_mivfp4 = is_mivfp4_bits(affine_nax_bits(head.format));
     candidates.push_back(head);
+    for (const auto *gw : {&final_hc_down, &final_hc_up}) {
+      if (!gw->name.empty()) {
+        has_pretiled_mxfp4 |= (gw->layout == "mx_nax_tiled_bk128_v1");
+        has_pretiled_affine |= is_oq_nax_pretiled_layout(gw->layout);
+        any_fwht64 |= gw->has_fwht64();
+        any_mivfp4 |= is_mivfp4_bits(affine_nax_bits(gw->format));
+        candidates.push_back(*gw);
+      }
+    }
     for (const auto &block : blocks) {
       for (const auto &[role, w] : block.operands) {
         (void)role;

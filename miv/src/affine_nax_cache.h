@@ -129,6 +129,13 @@ inline bool affine_nax_weight_eligible(const MaterializedWeightView &w) {
            w.in_features >= 64u && (w.in_features % 64u) == 0u &&
            w.padded_k >= w.in_features && (w.padded_k % 64u) == 0u;
   }
+  if (bits == 8u && gs == 64u) {
+    return (w.layout == "oq_rowsplit_k128_v1" ||
+            is_oq_nax_pretiled_layout(w.layout)) &&
+           w.parent_shape.size() == 2 && w.row_count > 0 &&
+           w.in_features >= 64u && (w.in_features % 64u) == 0u &&
+           w.padded_k >= w.in_features && (w.padded_k % 64u) == 0u;
+  }
   return bits != 0u && gs != 0u &&
          (w.layout == "oq_rowsplit_k128_v1" ||
           is_oq_nax_pretiled_layout(w.layout)) &&
@@ -159,7 +166,7 @@ inline U32 affine_nax_split_k(U32 n, U32 k, U32 target_slices = 8u) {
       }
     }
   }
-  while (sk > 1u && sk > groups) {
+  while (sk > 1u && (sk > groups || (groups < 8u && (groups % sk) != 0u))) {
     sk /= 2u;
   }
   return sk;

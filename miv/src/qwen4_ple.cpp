@@ -3,9 +3,14 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <stdexcept>
+#include <string_view>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
 
@@ -37,6 +42,11 @@ void read_at(int fd, std::uint64_t offset, std::span<std::byte> dest) {
     dest = dest.subspan(n);
     offset += n;
   }
+}
+
+bool ple_mmap_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_PLE_DISABLE_MMAP");
+  return env != nullptr && std::string_view(env) == "1";
 }
 
 } // namespace
@@ -94,11 +104,48 @@ PleNgramTable::PleNgramTable(const ArtifactModel &artifact,
       throw std::invalid_argument(
           "PLE head addresses rows outside the embedding table");
   fd_ = artifact.duplicate_file_descriptor();
+
+  // Map the minimal page-aligned file window covering all PLE shards with
+  // read-only MAP_PRIVATE so SSD-offload mmap mode avoids synchronous ::pread()
+  // syscall storms (falling back transparently to ::pread() if mmap fails).
+  if (fd_ >= 0 && !shards.empty() && !ple_mmap_disabled()) {
+    const uint64_t code_stride = uint64_t(width) * bits / 8;
+    const uint64_t sb_stride = uint64_t(width / 32) * 2;
+    uint64_t map_min = std::numeric_limits<uint64_t>::max();
+    uint64_t map_max = 0;
+    for (const auto &s : shards) {
+      const uint64_t nrows = s.end_row - s.first_row;
+      map_min = std::min({map_min, s.code_offset, s.scale_offset, s.bias_offset});
+      map_max = std::max({map_max, s.code_offset + nrows * code_stride,
+                          s.scale_offset + nrows * sb_stride,
+                          s.bias_offset + nrows * sb_stride});
+    }
+    struct stat st {};
+    if (::fstat(fd_, &st) == 0 && st.st_size >= 0 &&
+        map_max <= static_cast<uint64_t>(st.st_size) && map_min < map_max) {
+      const uint64_t page = static_cast<uint64_t>(::getpagesize());
+      const uint64_t aligned_off = (map_min / page) * page;
+      const uint64_t map_len = map_max - aligned_off;
+      if (map_len > 0 &&
+          map_len <= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        void *ptr = ::mmap(nullptr, static_cast<size_t>(map_len), PROT_READ,
+                           MAP_PRIVATE, fd_, static_cast<off_t>(aligned_off));
+        if (ptr != MAP_FAILED) {
+          mmap_base_ = static_cast<const std::byte *>(ptr);
+          mmap_file_offset_ = aligned_off;
+          mmap_size_ = static_cast<size_t>(map_len);
+          // Prevent kernel sequential read-ahead amplification on random 3-gram
+          // probes; advise_rows() issues targeted MADV_WILLNEED per chunk.
+          (void)::madvise(ptr, mmap_size_, MADV_RANDOM);
+        }
+      }
+    }
+  }
 }
 
 void PleNgramTable::advise_rows(std::span<const uint64_t> rows) const {
-  // Darwin schedules F_RDADVISE asynchronously. Hints are advisory; pread
-  // below remains authoritative and propagates errors to the active request.
+  // Schedule asynchronous page-in via madvise(MADV_WILLNEED) when mmap is
+  // active, or F_RDADVISE on the fallback fd path.
   const auto page = static_cast<uint64_t>(::getpagesize());
   std::vector<uint64_t> pages;
   pages.reserve(rows.size() * 3);
@@ -124,13 +171,26 @@ void PleNgramTable::advise_rows(std::span<const uint64_t> rows) const {
     while (j < pages.size() && pages[j] == pages[j - 1] + 1 &&
            (j - i) * page < (1U << 20))
       ++j;
-    radvisory hint{static_cast<off_t>(pages[i] * page),
-                   static_cast<int>((j - i) * page)};
-    (void)::fcntl(fd_, F_RDADVISE, &hint);
+    const uint64_t run_start = pages[i] * page;
+    const uint64_t run_len = (j - i) * page;
+    if (mmap_base_ != nullptr && run_start >= mmap_file_offset_ &&
+        run_start < mmap_file_offset_ + mmap_size_) {
+      const uint64_t rel = run_start - mmap_file_offset_;
+      const size_t clamped =
+          static_cast<size_t>(std::min<uint64_t>(run_len, mmap_size_ - rel));
+      (void)::madvise(const_cast<std::byte *>(mmap_base_ + rel), clamped,
+                      MADV_WILLNEED);
+    } else {
+      radvisory hint{static_cast<off_t>(run_start), static_cast<int>(run_len)};
+      (void)::fcntl(fd_, F_RDADVISE, &hint);
+    }
     i = j;
   }
 }
+
 PleNgramTable::~PleNgramTable() {
+  if (mmap_base_ != nullptr)
+    (void)::munmap(const_cast<std::byte *>(mmap_base_), mmap_size_);
   if (fd_ >= 0)
     ::close(fd_);
 }
@@ -170,25 +230,35 @@ PleNgramTable::indices(std::span<const uint32_t> tokens,
 PleNgramTable::PackedRows
 PleNgramTable::read_rows(std::span<const uint64_t> rows) const {
   const size_t code_bytes = width * bits / 8, groups = width / 32;
+  const size_t sb_bytes = groups * 2;
   PackedRows out;
   out.codes.resize(rows.size() * code_bytes);
   out.scales.resize(rows.size() * groups);
   out.biases.resize(rows.size() * groups);
+  const auto copy_or_pread = [&](uint64_t offset, std::span<std::byte> dest) {
+    if (mmap_base_ != nullptr && offset >= mmap_file_offset_ &&
+        offset - mmap_file_offset_ + dest.size() <= mmap_size_) {
+      std::memcpy(dest.data(), mmap_base_ + (offset - mmap_file_offset_),
+                  dest.size());
+      return;
+    }
+    read_at(fd_, offset, dest);
+  };
   for (size_t i = 0; i < rows.size(); ++i) {
     const auto shard =
         std::ranges::upper_bound(shards, rows[i], {}, &Shard::end_row);
     if (shard == shards.end())
       throw std::out_of_range("PLE row outside shards");
     const uint64_t row = rows[i] - shard->first_row;
-    read_at(fd_, shard->code_offset + row * code_bytes,
-            std::as_writable_bytes(
-                std::span(out.codes).subspan(i * code_bytes, code_bytes)));
-    read_at(fd_, shard->scale_offset + row * groups * 2,
-            std::as_writable_bytes(
-                std::span(out.scales).subspan(i * groups, groups)));
-    read_at(fd_, shard->bias_offset + row * groups * 2,
-            std::as_writable_bytes(
-                std::span(out.biases).subspan(i * groups, groups)));
+    copy_or_pread(shard->code_offset + row * code_bytes,
+                  std::as_writable_bytes(
+                      std::span(out.codes).subspan(i * code_bytes, code_bytes)));
+    copy_or_pread(shard->scale_offset + row * sb_bytes,
+                  std::as_writable_bytes(
+                      std::span(out.scales).subspan(i * groups, groups)));
+    copy_or_pread(shard->bias_offset + row * sb_bytes,
+                  std::as_writable_bytes(
+                      std::span(out.biases).subspan(i * groups, groups)));
   }
   rows_read_.fetch_add(rows.size(), std::memory_order_relaxed);
   return out;
