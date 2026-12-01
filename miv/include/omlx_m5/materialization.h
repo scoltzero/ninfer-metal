@@ -30,8 +30,10 @@ struct MaterializationOptions {
   std::uint64_t plane_alignment = 256;
   bool require_verified_payload = true;
   // Applies only when text is selected. auto uses SSD below 160 GiB of physical
-  // RAM.
+  // RAM or when resident weights exceed memory_budget_bytes.
   std::string ple_residency = "auto";
+  std::uint64_t memory_budget_bytes = 0;
+  std::uint64_t physical_memory_override_bytes = 0;
 };
 
 struct WeightArenaSegmentPlan {

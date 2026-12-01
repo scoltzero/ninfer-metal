@@ -5329,20 +5329,33 @@ public:
         (!decoupled || kv_pos_ref.buffer != nullptr) &&
         !inspect_tensors_workspace && (c.head_dim == 256 || c.head_dim == 128);
     bool affine4_q_prepacked = false;
-    if (c.is_qwen4_exp && !use_yarn) {
-      auto &post = e.emit(
-          "qwen_forward", "qwen4_qk_rope",
-          {.width = 64,
-           .height = U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
-          {.width = 64}, {q_ref, k_ref, q_norm_ref, k_norm_ref});
-      e.dynamic(
-          post, 4,
+    if (c.is_qwen4_exp) {
+      auto post_words =
           words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
                  U32(c.head_dim),
                  U32(std::llround(c.head_dim * c.partial_rotary_factor)), t,
                  q_out, q_head_stride, kv, U32(c.head_dim), pos_init, eps_word,
-                 word(float(c.rope_theta)), word(normalization_weight_offset)}),
-          tok_word_post, pos_word_post);
+                 word(float(c.rope_theta)), word(normalization_weight_offset)});
+      U64 off_post = 0;
+      if (use_yarn) {
+        auto &post = e.emit(
+            "qwen_forward", "qwen4_qk_rope_yarn",
+            {.width = 64,
+             .height = U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+            {.width = 64}, {q_ref, k_ref, q_norm_ref, k_norm_ref, yarn_ref});
+        off_post = e.dynamic(post, 5, std::move(post_words), tok_word_post,
+                             pos_word_post);
+      } else {
+        auto &post = e.emit(
+            "qwen_forward", "qwen4_qk_rope",
+            {.width = 64,
+             .height = U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+            {.width = 64}, {q_ref, k_ref, q_norm_ref, k_norm_ref});
+        off_post = e.dynamic(post, 4, std::move(post_words), tok_word_post,
+                             pos_word_post);
+      }
+      if (pos_patches)
+        pos_patches->emplace_back(off_post, 9U);
     } else if (fuse_qk_kv_append_t1) {
       auto post_words = words(
           {U32(c.num_attention_heads), U32(c.num_key_value_heads),
@@ -5619,10 +5632,14 @@ public:
                           table_ref});
         e.dynamic(app, 5, params, tok_word_attn, pos_word_attn);
       }
+      const U32 qsa_gqa = U32(c.num_attention_heads / c.num_key_value_heads);
+      const U32 qsa_hptg = std::min(8U, std::max(1U, qsa_gqa));
+      const U32 qsa_tgs_per_tok =
+          U32(c.num_key_value_heads) * ((qsa_gqa + qsa_hptg - 1U) / qsa_hptg);
       auto &att = e.emit(
           "qwen_forward", "qwen4_sparse_attention",
-          {.width = 32, .height = U64(t) * c.num_attention_heads},
-          {.width = 32},
+          {.width = 32U * qsa_hptg, .height = U64(t) * qsa_tgs_per_tok},
+          {.width = 32U * qsa_hptg},
           {q_ref, gate_ref, state_block.state0, state_block.state1, mix_ref,
            table_ref, index_selected.buffer ? index_selected : zero});
       e.dynamic(att, 7, params, tok_word_attn, pos_word_attn);
@@ -6401,18 +6418,42 @@ public:
 
     const auto &out_w = block.get("gdn_out");
     if (c.is_qwen4_exp) {
-      auto &conv_cmd =
-          e.emit("gdn_layer", "omlx_m5_qwen4_gdn_conv_silu", {.width = conv},
-                 {.width = 128}, {qkv_ref, conv_w, hist_ref, conv_ref});
-      e.dynamic(conv_cmd, 4, params, tok_w6);
+      if (t >= 4U && (conv % 4U) == 0U) {
+        auto &conv_vec = e.emit(
+            "gdn_layer", "omlx_m5_qwen4_gdn_conv_silu_vec4_t8",
+            {.width = conv / 4U, .height = (t + 7U) / 8U},
+            {.width = 64U, .height = 2U}, {qkv_ref, conv_w, hist_ref, conv_ref});
+        e.dynamic(conv_vec, 4, params, tok_w6);
+        auto &commit_hist =
+            e.emit("gdn_layer", "omlx_m5_gdn_commit_history", {.width = conv},
+                   {.width = 256U}, {hist_ref, qkv_ref});
+        e.dynamic(commit_hist, 2, params, tok_w6);
+      } else {
+        auto &conv_cmd =
+            e.emit("gdn_layer", "omlx_m5_qwen4_gdn_conv_silu", {.width = conv},
+                   {.width = 128}, {qkv_ref, conv_w, hist_ref, conv_ref});
+        e.dynamic(conv_cmd, 4, params, tok_w6);
+      }
       if (verify) {
-        auto &rec =
-            e.emit("gdn_layer", "omlx_m5_qwen4_gdn_recurrent_record",
-                   {.width = 32, .height = gv}, {.width = 32},
-                   {conv_ref, a_ref, b_ref, a_log, dt_bias, state_block.state0,
-                    rec_ref, state_block.replay_keys, state_block.replay_decays,
-                    state_block.replay_deltas});
+        const bool use_4row =
+            (kd == 128U && (vd % 4U) == 0U && (gv % 4U) == 0U);
+        auto &rec = e.emit(
+            "gdn_layer",
+            use_4row ? "omlx_m5_qwen4_gdn_recurrent_record_4row"
+                     : "omlx_m5_qwen4_gdn_recurrent_record",
+            {.width = 32, .height = use_4row ? (gv / 4U) : gv}, {.width = 32},
+            {conv_ref, a_ref, b_ref, a_log, dt_bias, state_block.state0,
+             rec_ref, state_block.replay_keys, state_block.replay_decays,
+             state_block.replay_deltas});
         e.dynamic(rec, 10, params, tok_w6);
+      } else if (t >= 4U && kd == 128U && (vd % 16U) == 0U &&
+                 (gv % 16U) == 0U) {
+        auto &rec = e.emit(
+            "gdn_layer", "omlx_m5_qwen4_gdn_recurrent_tb8",
+            {.width = 128, .height = gv / 16U}, {.width = 128},
+            {conv_ref, a_ref, b_ref, a_log, dt_bias, state_block.state0,
+             rec_ref});
+        e.dynamic(rec, 7, params, tok_w6);
       } else {
         auto &rec = e.emit("gdn_layer", "omlx_m5_qwen4_gdn_recurrent",
                            {.width = 32, .height = gv}, {.width = 32},
@@ -7327,11 +7368,12 @@ public:
     if (input_is_a8 && !verify &&
         moe_w4a8_nax_runtime_eligible(context, libraries) &&
         ensure_a8_quant(e, norm, h, explicit_t, gw.has_fwht64()) &&
-        emit_moe_w4a8_nax_ffn(e, moe_nax_ws, gw, uw, dw, a8_qa, a8_sa, a8_ra,
-                              w4a8_nax_mp(t), route_ids, route_scores,
-                              expert_output, reduced_out, t, h, f, top_k,
-                              num_exp, explicit_t, fused_router_logits,
-                              /*emit_reduce=*/false, w4a8_down_proj_)) {
+        emit_moe_w4a8_nax_ffn(
+            e, moe_nax_ws, gw, uw, dw, a8_qa, a8_sa, a8_ra, w4a8_nax_mp(t),
+            route_ids, config.is_qwen4_exp ? q4_unit_scores : route_scores,
+            expert_output, reduced_out, t, h, f, top_k, num_exp, explicit_t,
+            fused_router_logits,
+            /*emit_reduce=*/false, w4a8_down_proj_)) {
       wrote_expert_output = true;
       return true;
     }
@@ -8147,17 +8189,26 @@ public:
          (config.moe_n_group > 1 &&
           config.moe_topk_group < config.moe_n_group) ||
          (config.routed_scaling_factor != 1.0) || !config.norm_topk_prob);
+    const auto *q4_moe11_env = std::getenv("OMLX_M5_QWEN4_MOE11");
+    const bool q4_moe11_enabled =
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_QWEN4_MOE11") &&
+        (q4_moe11_env == nullptr ||
+         (std::strcmp(q4_moe11_env, "0") != 0 &&
+          std::strcmp(q4_moe11_env, "false") != 0 &&
+          std::strcmp(q4_moe11_env, "off") != 0));
     if (config.is_qwen4_exp && !trace_routes && !moe_has_bypass &&
-        !moe_override &&
-        detail::forward::env_flag_enabled("OMLX_M5_QWEN4_MOE11") &&
-        qwen4_moe11(e, block))
+        !moe_override && q4_moe11_enabled && qwen4_moe11(e, block))
       return;
     const bool moe9_geom_ok =
-        !use_deepseek_router &&
-        (num_exp == 256U && top_k == 8U && has_shared && has_sgate);
+        !use_deepseek_router && has_shared && has_sgate &&
+        ((num_exp == 256U && top_k == 8U) ||
+         (config.is_qwen4_exp && q4_moe11_enabled && num_exp <= 512U &&
+          top_k <= 11U &&
+          std::filesystem::exists(libraries / "omlx_m5_moe_nax.metallib")));
 
     if (!moe_has_bypass && moe9_geom_ok && e.profile.capacity == 1U && t == 1U &&
-        !speculative_enabled && allow_tdom_t1() && t_domain_active() &&
+        ((config.is_qwen4_exp && allow_tdom_t1()) ||
+         (!speculative_enabled && allow_tdom_t1() && t_domain_active())) &&
         !moe_override) {
       const U32 shared_f_t1 = shared_f;
       const auto &gw = block.get("moe_expert_gate");
@@ -8173,7 +8224,7 @@ public:
           !is_overridden(sgw) && !is_overridden(suw) && !is_overridden(sdw) &&
           !is_overridden(rw) && !is_overridden(sgate_w);
       const bool is_m9_mx =
-          no_m9_override &&
+          !config.is_qwen4_exp && no_m9_override &&
           can_moe9_mxfp4_t1(
               moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
               mxfp4_nax_active() ? mxfp4_nax_cache.get() : nullptr, t, h, f,
@@ -8183,7 +8234,7 @@ public:
           can_moe9_mivfp4(
               moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
               affine_nax_active() ? affine_nax_cache.get() : nullptr, t, h, f,
-              shared_f_t1, 8u, 256u);
+              shared_f_t1, top_k, num_exp, expert_output);
       if (is_m9_mx || is_m9_miv) {
         bool fused_sgate = false;
         bool router_done = false;
@@ -8191,7 +8242,8 @@ public:
         const U32 sq_in = has_sq_in ? **io_sq_slot : 0U;
         if (has_sq_in)
           *io_sq_slot = std::nullopt;
-        if (io_sq_slot != nullptr && moe_tg_done_buf.buffer != nullptr) {
+        if (!config.is_qwen4_exp && io_sq_slot != nullptr &&
+            moe_tg_done_buf.buffer != nullptr) {
           router_done = emit_moe9_router_fused_top8_t1(
               e, rw, &sgate_w,
               affine_nax_active() ? affine_nax_cache.get() : nullptr, has_sq_in,
@@ -8207,12 +8259,21 @@ public:
         } else if (has_sq_in) {
           normalize(e, block.get("post_attention_norm"), hidden, norm);
         }
-        if (!router_done &&
-            !emit_moe9_router_top8_t1(
-                e, rw, &sgate_w,
-                affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
-                zero, router, route_ids, route_scores, shared_gate, h,
-                explicit_t, &fused_sgate)) {
+        if (config.is_qwen4_exp) {
+          linear(e, rw, norm, router, num_exp, h, explicit_t);
+          auto &route =
+              e.emit("qwen_forward", "qwen4_router",
+                     {.width = 32, .height = 1}, {.width = 32},
+                     {router, route_ids, route_scores});
+          e.dynamic(route, 3,
+                    words({1U, num_exp, top_k, U32(config.norm_topk_prob)}),
+                    tok_w0);
+        } else if (!router_done &&
+                   !emit_moe9_router_top8_t1(
+                       e, rw, &sgate_w,
+                       affine_nax_active() ? affine_nax_cache.get() : nullptr,
+                       norm, zero, router, route_ids, route_scores, shared_gate,
+                       h, explicit_t, &fused_sgate)) {
           linear(e, rw, norm, router, 256, h, explicit_t);
           auto &route =
               e.emit("qwen_forward", "omlx_m5_forward_router_topk_logits",
@@ -8223,21 +8284,23 @@ public:
         if (trace_routes) {
           auto &trace =
               e.emit("qwen_forward", "omlx_m5_forward_capture_routes",
-                     {.width = 8}, {.width = 128}, {route_ids, route_trace});
-          e.dynamic(trace, 2,
-                    words({1U, 8, U32(config.num_hidden_layers), layer_index}),
-                    0);
+                     {.width = top_k}, {.width = 128}, {route_ids, route_trace});
+          e.dynamic(
+              trace, 2,
+              words({1U, top_k, U32(config.num_hidden_layers), layer_index}), 0);
           auto &logits_trace = e.emit("qwen_forward", "omlx_m5_forward_capture",
-                                      {.width = 256}, {.width = 128},
+                                      {.width = num_exp}, {.width = 128},
                                       {router, router_logits_trace});
           e.dynamic(logits_trace, 2,
-                    words({1U, 256, U32(config.num_hidden_layers), layer_index}),
+                    words({1U, num_exp, U32(config.num_hidden_layers),
+                           layer_index}),
                     0);
           auto &scores_trace = e.emit("qwen_forward", "omlx_m5_forward_capture",
-                                      {.width = 8}, {.width = 128},
+                                      {.width = top_k}, {.width = 128},
                                       {route_scores, router_scores_trace});
           e.dynamic(scores_trace, 2,
-                    words({1U, 8, U32(config.num_hidden_layers), layer_index}),
+                    words({1U, top_k, U32(config.num_hidden_layers),
+                           layer_index}),
                     0);
         }
         if (!fused_sgate) {
@@ -8258,14 +8321,16 @@ public:
                   affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
                   route_ids, route_scores, shared_gate, hidden, 1U, h, f,
                   explicit_t, Ref{}, rms_sq_buf, *out_sq_slot,
-                  /*fuse_add_sq=*/true)) {
+                  /*fuse_add_sq=*/true, top_k, num_exp, config.is_qwen4_exp,
+                  expert_output)) {
             *io_sq_slot = out_sq_slot;
           } else {
             (void)emit_moe9_mivfp4_bt(
                 e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
                 affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
                 route_ids, route_scores, shared_gate, delta, 1U, h, f,
-                explicit_t);
+                explicit_t, Ref{}, Ref{}, 0u, false, top_k, num_exp,
+                config.is_qwen4_exp, expert_output);
             if (io_sq_slot != nullptr)
               *io_sq_slot = std::nullopt;
           }
@@ -8289,8 +8354,9 @@ public:
     }
 
     if (!moe_has_bypass && moe9_geom_ok && allow_moe9_bt &&
-        explicit_t.has_value() && t >= 2U &&
-        t <= 8U && !speculative_enabled && t_domain_active() &&
+        explicit_t.has_value() && t >= 2U && t <= 8U &&
+        ((config.is_qwen4_exp && !verify) ||
+         (!speculative_enabled && t_domain_active())) &&
         !moe_override) {
       const U32 shared_f_bt = shared_f;
       const auto &gw = block.get("moe_expert_gate");
@@ -8306,7 +8372,7 @@ public:
           !is_overridden(sgw) && !is_overridden(suw) && !is_overridden(sdw) &&
           !is_overridden(rw) && !is_overridden(sgate_w);
       const bool is_m9_mx_bt =
-          no_m9_override &&
+          !config.is_qwen4_exp && no_m9_override &&
           can_moe9_mxfp4_bt(
               moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
               mxfp4_nax_active() ? mxfp4_nax_cache.get() : nullptr, t, h, f,
@@ -8316,7 +8382,7 @@ public:
           can_moe9_mivfp4(
               moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
               affine_nax_active() ? affine_nax_cache.get() : nullptr, t, h, f,
-              shared_f_bt, 8u, 256u);
+              shared_f_bt, top_k, num_exp, expert_output);
       if (is_m9_mx_bt || is_m9_miv_bt) {
         bool fused_sgate = false;
         bool router_done = false;
@@ -8326,7 +8392,7 @@ public:
           *io_sq_slot = std::nullopt;
         // Self-resetting moe_slot disjoint from moe9_t1's [0..blocks+3].
         const U32 bt_moe_slot = U32(blocks.size()) + 8U;
-        if (moe_tg_done_buf.buffer != nullptr &&
+        if (!config.is_qwen4_exp && moe_tg_done_buf.buffer != nullptr &&
             can_moe9_router_fused_bt(
                 rw, affine_nax_active() ? affine_nax_cache.get() : nullptr, t,
                 h, 256u)) {
@@ -8347,7 +8413,16 @@ public:
           normalize(e, block.get("post_attention_norm"), hidden, norm,
                     explicit_t);
         }
-        if (!router_done) {
+        if (config.is_qwen4_exp) {
+          linear(e, rw, norm, router, num_exp, h, explicit_t);
+          auto &route =
+              e.emit("qwen_forward", "qwen4_router",
+                     {.width = 32, .height = t}, {.width = 32},
+                     {router, route_ids, route_scores});
+          e.dynamic(route, 3,
+                    words({t, num_exp, top_k, U32(config.norm_topk_prob)}),
+                    tok_w0);
+        } else if (!router_done) {
           linear(e, rw, norm, router, 256, h, explicit_t);
           auto &route =
               e.emit("qwen_forward", "omlx_m5_forward_router_topk_logits",
@@ -8374,14 +8449,16 @@ public:
                   affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
                   route_ids, route_scores, shared_gate, hidden, t, h, f,
                   explicit_t, Ref{}, rms_sq_buf, *out_sq_slot,
-                  /*fuse_add_sq=*/true)) {
+                  /*fuse_add_sq=*/true, top_k, num_exp, config.is_qwen4_exp,
+                  expert_output)) {
             *io_sq_slot = out_sq_slot;
           } else {
             (void)emit_moe9_mivfp4_bt(
                 e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
                 affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
                 route_ids, route_scores, shared_gate, delta, t, h, f,
-                explicit_t);
+                explicit_t, Ref{}, Ref{}, 0u, false, top_k, num_exp,
+                config.is_qwen4_exp, expert_output);
             if (io_sq_slot != nullptr)
               *io_sq_slot = std::nullopt;
           }

@@ -331,7 +331,7 @@ void test_serve_config_toml_env_cli_and_legacy_shim() {
   // 1) Repo default ninfer-metal.toml has max_context=262144 + 5 defaults.
   const auto repo_toml =
       std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
-      "omlx-extend" / "config" / "ninfer-metal.toml";
+      "serve" / "config" / "ninfer-metal.toml";
   {
     const auto cfg = parse_args(
         {"ninfer-metal-serve", "--config", repo_toml.string()});

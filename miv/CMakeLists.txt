@@ -487,6 +487,65 @@ function(omlx_m5_compile_metallib target source output_name deployment_target)
   set("${target}_PATH" "${metallib_file}" PARENT_SCOPE)
 endfunction()
 
+set(OMLX_M5_ENCODER_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/encoder"
+    CACHE INTERNAL "Compiled Metal MIVFP4 encoder output directory")
+file(MAKE_DIRECTORY "${OMLX_M5_ENCODER_OUTPUT_DIR}")
+set(_mivfp4_encoder_air "${OMLX_M5_ENCODER_OUTPUT_DIR}/gauss.air")
+set(_mivfp4_encoder_metallib "${OMLX_M5_ENCODER_OUTPUT_DIR}/mivfp4_encoder.metallib")
+add_custom_command(
+  OUTPUT "${_mivfp4_encoder_air}"
+  COMMAND
+    "${CMAKE_COMMAND}" -E env
+    "DEVELOPER_DIR=${OMLX_M5_DEVELOPER_DIR}"
+    "${OMLX_M5_XCRUN}" -sdk macosx metal
+    -O3
+    -fno-fast-math
+    -mmacosx-version-min=15.0
+    -c "${CMAKE_SOURCE_DIR}/encoder/metal/gauss.metal"
+    -o "${_mivfp4_encoder_air}"
+  DEPENDS "${CMAKE_SOURCE_DIR}/encoder/metal/gauss.metal"
+  COMMENT "Compiling encoder/metal/gauss.metal"
+  VERBATIM)
+add_custom_command(
+  OUTPUT "${_mivfp4_encoder_metallib}"
+  COMMAND
+    "${CMAKE_COMMAND}" -E env
+    "DEVELOPER_DIR=${OMLX_M5_DEVELOPER_DIR}"
+    "${OMLX_M5_XCRUN}" -sdk macosx metallib
+    "${_mivfp4_encoder_air}"
+    -o "${_mivfp4_encoder_metallib}"
+  DEPENDS "${_mivfp4_encoder_air}"
+  COMMENT "Linking mivfp4_encoder.metallib"
+  VERBATIM)
+add_library(
+  mivfp4_encoder
+  SHARED
+  "${CMAKE_SOURCE_DIR}/encoder/metal/bridge.mm")
+set_target_properties(
+  mivfp4_encoder
+  PROPERTIES
+    OUTPUT_NAME "mivfp4_encoder"
+    LIBRARY_OUTPUT_DIRECTORY "${OMLX_M5_ENCODER_OUTPUT_DIR}")
+target_compile_features(mivfp4_encoder PRIVATE cxx_std_20)
+target_compile_options(
+  mivfp4_encoder
+  PRIVATE
+  -O3
+  -ffp-contract=off
+  -fobjc-arc
+  -Wall
+  -Wextra
+  -Werror)
+target_link_libraries(
+  mivfp4_encoder
+  PRIVATE
+  "-framework Foundation"
+  "-framework Metal")
+add_custom_target(
+  omlx_m5_mivfp4_encoder
+  ALL
+  DEPENDS mivfp4_encoder "${_mivfp4_encoder_metallib}")
+
 omlx_m5_compile_metallib(
   omlx_m5_dflash_forward_metallib
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/dflash_forward.metal"
@@ -522,6 +581,7 @@ omlx_m5_compile_metallib(
   "omlx_m5_qwen_forward.metallib"
   "15.0"
   EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwht64.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h"
                 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_hc_ple.metal"
                 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_hc_projection.metal"
                 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_qsa.metal"
@@ -3155,19 +3215,29 @@ if(BUILD_TESTING AND TARGET omlx_m5_moe_nax_metallib)
   add_executable(omlx_m5_qwen4_primitives tests/qwen4_primitives.mm)
   target_compile_options(omlx_m5_qwen4_primitives PRIVATE -fobjc-arc)
   target_link_libraries(omlx_m5_qwen4_primitives PRIVATE omlx_m5_core_runtime "-framework Foundation" "-framework Metal")
-  add_dependencies(omlx_m5_qwen4_primitives omlx_m5_qwen_forward_metallib omlx_m5_moe_nax_metallib omlx_m5_gdn_layer_metallib)
+  add_dependencies(omlx_m5_qwen4_primitives omlx_m5_qwen_forward_metallib omlx_m5_moe_nax_metallib omlx_m5_gdn_layer_metallib omlx_m5_w4a8_moe_nax_metallib)
   add_test(NAME omlx_m5_qwen4_primitives COMMAND omlx_m5_qwen4_primitives
-    "${omlx_m5_qwen_forward_metallib_PATH}" "${omlx_m5_moe_nax_metallib_PATH}" "${omlx_m5_gdn_layer_metallib_PATH}")
+    "${omlx_m5_qwen_forward_metallib_PATH}" "${omlx_m5_moe_nax_metallib_PATH}" "${omlx_m5_gdn_layer_metallib_PATH}" "${omlx_m5_w4a8_moe_nax_metallib_PATH}")
 endif()
 
 if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_qwen_forward_resources)
   add_executable(omlx_m5_qwen4_rollback tests/qwen4_rollback.cpp)
   target_link_libraries(omlx_m5_qwen4_rollback PRIVATE omlx_m5_core_runtime)
-  add_dependencies(omlx_m5_qwen4_rollback omlx_m5_qwen_forward_resources)
+  add_dependencies(omlx_m5_qwen4_rollback omlx_m5_qwen_forward_resources omlx_m5_mivfp4_encoder)
   set(_qwen4_fixture "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen4")
   add_test(NAME omlx_m5_qwen4_encoder_fixture
     COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_exp.py" "${_qwen4_fixture}")
-  set_tests_properties(omlx_m5_qwen4_encoder_fixture PROPERTIES FIXTURES_SETUP qwen4_fixture)
+  set_tests_properties(omlx_m5_qwen4_encoder_fixture PROPERTIES
+    FIXTURES_SETUP qwen4_fixture
+    ENVIRONMENT "MIV_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR};MIV_TEST_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR}")
   add_test(NAME omlx_m5_qwen4_rollback COMMAND omlx_m5_qwen4_rollback "${_qwen4_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}")
   set_tests_properties(omlx_m5_qwen4_rollback PROPERTIES FIXTURES_REQUIRED qwen4_fixture)
+endif()
+
+if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_inspect_materialization)
+  add_test(
+    NAME omlx_m5_checkpoint_snapshot_contracts
+    COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_checkpoint_snapshot_contracts.py"
+      "$<TARGET_FILE:omlx_m5_inspect_materialization>"
+  )
 endif()

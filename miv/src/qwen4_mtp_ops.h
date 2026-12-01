@@ -51,8 +51,61 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
                     get("mtp_hc_norm")});
   e.dynamic(n, 3, words({rows, h, streams, word(float(config.rms_norm_eps))}),
             tw);
-  emit_linear(e, q4_weights.at(pre + "input_mix_weight_down"),
-              get("mtp_hc_norm"), get("mtp_hc_down"), rank, w, fixed);
+  const auto &down = q4_weights.at(pre + "input_mix_weight_down");
+  const auto &up_w = q4_weights.at(pre + "input_mix_weight_up");
+  const MaterializedWeightView *injection =
+      inject ? &q4_weights.at(pre + "block_inject_weight") : nullptr;
+  const auto is_hc_nax_v2 = [](const MaterializedWeightView &v) {
+    return v.format == "oq_affine_q8_g64_bf16_v1" &&
+           v.layout == "oq_nax_lane_g64_v2" && !v.has_fwht64();
+  };
+  const auto eligible = [&](const MaterializedWeightView &v) {
+    return (v.format == "oq_affine_q8_g64_bf16_v1" &&
+            v.layout == "oq_rowsplit_k128_v1" && !v.has_fwht64()) ||
+           is_hc_nax_v2(v);
+  };
+  const auto eff_k = [](const MaterializedWeightView &v) {
+    return v.padded_k ? v.padded_k : v.in_features;
+  };
+  const auto hc_code = [&](const MaterializedWeightView &v) {
+    return plane(v, is_hc_nax_v2(v) ? "nax_codes" : "code");
+  };
+  const auto hc_scale = [&](const MaterializedWeightView &v) {
+    return plane(v, is_hc_nax_v2(v) ? "nax_sb" : "scale");
+  };
+  const auto hc_bias = [&](const MaterializedWeightView &v) {
+    return plane(v, is_hc_nax_v2(v) ? "nax_sb" : "bias");
+  };
+  if (rows <= 16 && streams == 4 && h == 2560 && rank == 320 &&
+      eligible(down) && eligible(up_w) && down.in_features == w &&
+      down.row_count == rank && eff_k(down) == w && up_w.in_features == rank &&
+      up_w.row_count == w && eff_k(up_w) % 64 == 0 &&
+      (!injection ||
+       (eligible(*injection) && injection->in_features == w &&
+        injection->row_count == streams && eff_k(*injection) == w))) {
+    const auto &inj = injection ? *injection : down;
+    const U32 flags = U32(is_hc_nax_v2(down)) |
+                      (U32(is_hc_nax_v2(inj)) << 1u) |
+                      (U32(is_hc_nax_v2(up_w)) << 2u);
+    const auto p = words({rows, U32(inject), U32(eff_k(up_w)), flags});
+    auto &d = e.emit("qwen_forward", "qwen4_hc_down_inject_q8",
+                     {.width = 32,
+                      .height = U64(rank / 8 + (inject ? 1 : 0)) * 8,
+                      .depth = rows},
+                     {.width = 32, .height = 8},
+                     {get("mtp_hc_norm"), hc_code(down), hc_scale(down),
+                      hc_bias(down), hc_code(inj), hc_scale(inj), hc_bias(inj),
+                      get("mtp_hc_down"), get("mtp_inject")});
+    e.dynamic(d, 9, p, tw);
+    auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8",
+                      {.width = 256, .height = h / 64, .depth = rows},
+                      {.width = 256},
+                      {get("mtp_hc_norm"), get("mtp_hc_down"), hc_code(up_w),
+                       hc_scale(up_w), hc_bias(up_w), get("norm")});
+    e.dynamic(up, 6, p, tw);
+    return;
+  }
+  emit_linear(e, down, get("mtp_hc_norm"), get("mtp_hc_down"), rank, w, fixed);
   if (inject) {
     emit_linear(e, q4_weights.at(pre + "block_inject_weight"),
                 get("mtp_hc_norm"), get("mtp_inject"), streams, w, fixed);

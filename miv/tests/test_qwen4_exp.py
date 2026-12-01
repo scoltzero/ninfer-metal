@@ -230,7 +230,15 @@ def test_raw_qwen4_closed_loop(tmp_path):
 
 
 def test_fp8_backbone_preserves_packed_ple(tmp_path):
+    bf16_src = fixture(tmp_path / "bf16_raw")
+    bf16_inspected = ma.inspect_source_checkpoint(bf16_src)
+    assert bf16_inspected["graph_gate"]["eligible"] is True
+    assert bf16_inspected["graph_gate"]["topology"] == "qwen4_exp_hc_qsa_ple_moe"
+    assert bf16_inspected["blocker_code"] not in ("unsupported_model_type", "unsupported_architecture", "missing_required_tensor")
     src = fixture(tmp_path / "mixed", packed_tables=True, fp8=True)
+    inspected = ma.inspect_source_checkpoint(src)
+    assert inspected["graph_gate"]["eligible"] is True
+    assert inspected["graph_gate"]["topology"] == "qwen4_exp_hc_qsa_ple_moe"
     dst = tmp_path / "mixed.miv"
     assert encoder.classify_mivfp4_source(src).kind == "fp8"
     encoder.quantize_to_mivfp4(
@@ -265,10 +273,19 @@ def test_fp8_backbone_preserves_packed_ple(tmp_path):
         source.close()
 
 
+def _resolve_test_metal_encoder_dir() -> Path | None:
+    from m5_mivfp4_metal import discover_metal_encoder_dir
+
+    explicit = os.environ.get("MIV_TEST_METAL_ENCODER_DIR")
+    return discover_metal_encoder_dir(explicit)
+
+
 @pytest.mark.skipif(
-    not os.environ.get("MIV_TEST_METAL_ENCODER_DIR"), reason="compiled Metal encoder not supplied"
+    _resolve_test_metal_encoder_dir() is None, reason="compiled Metal encoder not supplied"
 )
-def test_metal_gauss_preserves_full_artifact(tmp_path):
+def test_metal_gauss_preserves_full_artifact(tmp_path, monkeypatch):
+    metal_dir = _resolve_test_metal_encoder_dir()
+    assert metal_dir is not None
     src = fixture(tmp_path / "source")
     options = dict(
         closed_loop=True,
@@ -281,10 +298,11 @@ def test_metal_gauss_preserves_full_artifact(tmp_path):
     )
     cpu = tmp_path / "cpu.miv"
     gpu = tmp_path / "gpu.miv"
-    encoder.quantize_to_mivfp4(src, cpu, **options)
-    report = encoder.quantize_to_mivfp4(
-        src, gpu, metal_encoder_dir=os.environ["MIV_TEST_METAL_ENCODER_DIR"], **options
-    )
+    monkeypatch.setenv("MIV_METAL_ENCODER_DIR", "off")
+    cpu_report = encoder.quantize_to_mivfp4(src, cpu, **options)
+    assert "metal_gaussian_fit" not in cpu_report
+    monkeypatch.setenv("MIV_METAL_ENCODER_DIR", str(metal_dir))
+    report = encoder.quantize_to_mivfp4(src, gpu, **options)
     _, cpu_manifest = ma.read_artifact(cpu, verify_payload=True)
     _, gpu_manifest = ma.read_artifact(gpu, verify_payload=True)
     assert cpu_manifest["objects"] == gpu_manifest["objects"]

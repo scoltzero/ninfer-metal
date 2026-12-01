@@ -10,5 +10,11 @@ touch "$out/omlx/__init__.py" "$out/omlx/admin/__init__.py" "$out/omlx/api/__ini
 cp "$src"/worker.py "$src"/bridge.py "$src"/launch.py "$src"/aux_service.py "$out/"
 cp "$src"/settings.py "$out/omlx/"
 cp "$repo/packer/m5_artifact.py" "$repo/encoder/m5_mivfp4_quantize.py" "$repo/encoder/m5_mivfp4_metal.py" "$out/miv_tools/"
+if [[ -n "${MIV_METAL_ENCODER_BUILD_DIR:-}" && -f "$MIV_METAL_ENCODER_BUILD_DIR/libmivfp4_encoder.dylib" && -f "$MIV_METAL_ENCODER_BUILD_DIR/mivfp4_encoder.metallib" ]]; then
+    install -m 755 "$MIV_METAL_ENCODER_BUILD_DIR/libmivfp4_encoder.dylib" "$out/miv_tools/"
+    cp "$MIV_METAL_ENCODER_BUILD_DIR/mivfp4_encoder.metallib" "$out/miv_tools/"
+else
+    "$repo/encoder/metal/build.sh" "$out/miv_tools"
+fi
 install -m 755 "$src/miv-launch" "$out/"
 ditto "$src/Icons" "$out/Icons"

@@ -21,11 +21,18 @@ struct W4A8MoeGemmParams {
   uint k;          // input features  (h for SwiGLU, f for Down Scatter)
   uint padded_k;   // untiled weight padded_k (>= k)
   uint max_tiles;  // bit 31: use_gx32, bits 0..30: max_tiles
-  uint mp;         // input sa/ra row stride: sa[g * mp + row]
+  uint mp;         // SwiGLU: bits 0..23 = sa/ra row stride, bits 24..31 = top_k (0 => 8)
   uint reserved;   // Mode B SwiGLU: bits 0..30 = mid_mp, bit 31 = skip_fwht64 (0 => apply FWHT-64)
 };
 
 namespace {
+
+inline ulong w4a8_moe_mp(uint mp) { return ulong(mp & 0x00FFFFFFu); }
+
+inline uint w4a8_moe_source_token(uint assign, uint mp) {
+  const uint top_k = mp >> 24u;
+  return (top_k == 0u || top_k == 8u) ? (assign >> 3u) : (assign / top_k);
+}
 
 constant constexpr uint kW4A8MoeBK = 64u;
 constant constexpr uint kW4A8MoeLinStride = 64u;
@@ -414,7 +421,7 @@ inline void moe_affine_w4a8_nax_swiglu_bm64_out64_impl(
       if (tid < valid_rows) {
         const uint assign = tile_assign[rb + tid];
         if (assign != 0xFFFFFFFFu) {
-          tok = assign >> 3u;
+          tok = w4a8_moe_source_token(assign, p.mp);
         }
       }
       tg_mem.tg_tok[tid] = tok;
@@ -511,8 +518,8 @@ inline void moe_affine_w4a8_nax_swiglu_bm64_out64_impl(
           }
           if (tid < 32u) {
             const uint st = tg_mem.tg_tok[tid];
-            tg_mem.kloop.Sa_s[tid] = (st != 0xFFFFFFFFu) ? sa[ulong(g) * p.mp + st] : 0.0f;
-            tg_mem.kloop.Ra_s[tid] = (st != 0xFFFFFFFFu) ? ra[ulong(g) * p.mp + st] : 0.0f;
+            tg_mem.kloop.Sa_s[tid] = (st != 0xFFFFFFFFu) ? sa[ulong(g) * w4a8_moe_mp(p.mp) + st] : 0.0f;
+            tg_mem.kloop.Ra_s[tid] = (st != 0xFFFFFFFFu) ? ra[ulong(g) * w4a8_moe_mp(p.mp) + st] : 0.0f;
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -753,8 +760,8 @@ inline void moe_affine_w4a8_nax_swiglu_bm64_out64_impl(
           }
           if (tid < BM_TG) {
             const uint st = tg_mem.tg_tok[tid];
-            tg_mem.kloop.Sa_s[tid] = (st != 0xFFFFFFFFu) ? sa[ulong(g) * p.mp + st] : 0.0f;
-            tg_mem.kloop.Ra_s[tid] = (st != 0xFFFFFFFFu) ? ra[ulong(g) * p.mp + st] : 0.0f;
+            tg_mem.kloop.Sa_s[tid] = (st != 0xFFFFFFFFu) ? sa[ulong(g) * w4a8_moe_mp(p.mp) + st] : 0.0f;
+            tg_mem.kloop.Ra_s[tid] = (st != 0xFFFFFFFFu) ? ra[ulong(g) * w4a8_moe_mp(p.mp) + st] : 0.0f;
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1003,8 +1010,8 @@ inline void moe_affine_w4a8_nax_swiglu_bm64_out64_impl(
         }
         if (tid < BM_TG) {
           const uint st = tg_mem.tg_tok[tid];
-          tg_mem.kloop.Sa_s[tid] = (st != 0xFFFFFFFFu) ? sa[ulong(g) * p.mp + st] : 0.0f;
-          tg_mem.kloop.Ra_s[tid] = (st != 0xFFFFFFFFu) ? ra[ulong(g) * p.mp + st] : 0.0f;
+          tg_mem.kloop.Sa_s[tid] = (st != 0xFFFFFFFFu) ? sa[ulong(g) * w4a8_moe_mp(p.mp) + st] : 0.0f;
+          tg_mem.kloop.Ra_s[tid] = (st != 0xFFFFFFFFu) ? ra[ulong(g) * w4a8_moe_mp(p.mp) + st] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1214,8 +1221,8 @@ inline void moe_affine_w4a8_nax_swiglu_bm64_out64_impl(
         if (tid < BM_TG) {
           const uint st = tg_mem.tg_tok[tid];
           if (st != 0xFFFFFFFFu) {
-            sa_v = sa[ulong(g) * p.mp + st];
-            ra_v = ra[ulong(g) * p.mp + st];
+            sa_v = sa[ulong(g) * w4a8_moe_mp(p.mp) + st];
+            ra_v = ra[ulong(g) * w4a8_moe_mp(p.mp) + st];
           }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1331,7 +1338,7 @@ inline void moe_mxfp4_w4a8_nax_swiglu_bm64_out64_impl(
       if (tid < valid_rows) {
         const uint assign = tile_assign[rb + tid];
         if (assign != 0xFFFFFFFFu) {
-          tok = assign >> 3u;
+          tok = w4a8_moe_source_token(assign, p.mp);
         }
       }
       tg_mem.tg_tok[tid] = tok;
@@ -1412,7 +1419,7 @@ inline void moe_mxfp4_w4a8_nax_swiglu_bm64_out64_impl(
           float sa_v = 0.0f;
           if (tid < 32u) {
             const uint st = tg_mem.tg_tok[tid];
-            if (st != 0xFFFFFFFFu) sa_v = sa[ulong(kb) * p.mp + st];
+            if (st != 0xFFFFFFFFu) sa_v = sa[ulong(kb) * w4a8_moe_mp(p.mp) + st];
           }
           const ushort my_z = (((raw_w.x | raw_w.y | raw_w.z | raw_w.w) & 0x77777777u) == 0u) ? 1u : 0u;
           const ushort ot_z = simd_shuffle_xor(my_z, ushort(1u));
@@ -1632,7 +1639,7 @@ inline void moe_mxfp4_w4a8_nax_swiglu_bm64_out64_impl(
         float sa_v = 0.0f;
         if (tid < BM_TG) {
           const uint st = tg_mem.tg_tok[tid];
-          if (st != 0xFFFFFFFFu) sa_v = sa[ulong(kb) * p.mp + st];
+          if (st != 0xFFFFFFFFu) sa_v = sa[ulong(kb) * w4a8_moe_mp(p.mp) + st];
         }
         const ushort my_z = (((raw_w.x | raw_w.y | raw_w.z | raw_w.w) & 0x77777777u) == 0u) ? 1u : 0u;
         const ushort ot_z = simd_shuffle_xor(my_z, ushort(1u));
@@ -1892,7 +1899,7 @@ inline void moe_mxfp4_w4a8_nax_swiglu_bm64_out64_impl(
         float sa_v = 0.0f;
         if (tid < BM_TG) {
           const uint st = tg_mem.tg_tok[tid];
-          if (st != 0xFFFFFFFFu) sa_v = sa[ulong(kb) * p.mp + st];
+          if (st != 0xFFFFFFFFu) sa_v = sa[ulong(kb) * w4a8_moe_mp(p.mp) + st];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         w4a8_moe_store_as_mx_u4(tg_mem.kloop.As_i8, a_r0, a_col16, qa0);
@@ -2935,7 +2942,7 @@ inline void moe_mivfp4_w4a8_nax_swiglu_bm64_out64_impl(
       if (tid < valid_rows) {
         const uint assign = tile_assign[rb + tid];
         if (assign != 0xFFFFFFFFu) {
-          tok = assign >> 3u;
+          tok = w4a8_moe_source_token(assign, p.mp);
         }
       }
       tg_mem.tg_tok[tid] = tok;
@@ -3003,7 +3010,7 @@ inline void moe_mivfp4_w4a8_nax_swiglu_bm64_out64_impl(
               half_k);
           if (tid < 32u) {
             const uint st = tg_mem.tg_tok[tid];
-            tg_mem.kloop.Sa_s[tid] = (st != 0xFFFFFFFFu) ? sa[ulong(g) * p.mp + st] : 0.0f;
+            tg_mem.kloop.Sa_s[tid] = (st != 0xFFFFFFFFu) ? sa[ulong(g) * w4a8_moe_mp(p.mp) + st] : 0.0f;
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3173,7 +3180,7 @@ inline void moe_mivfp4_w4a8_nax_swiglu_bm64_out64_impl(
             half_k);
         if (tid < BM_TG) {
           const uint st = tg_mem.tg_tok[tid];
-          tg_mem.kloop.Sa_s[tid] = (st != 0xFFFFFFFFu) ? sa[ulong(g) * p.mp + st] : 0.0f;
+          tg_mem.kloop.Sa_s[tid] = (st != 0xFFFFFFFFu) ? sa[ulong(g) * w4a8_moe_mp(p.mp) + st] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3368,7 +3375,7 @@ inline void moe_mivfp4_w4a8_nax_swiglu_bm64_out64_impl(
             half_k);
         if (tid < BM_TG) {
           const uint st = tg_mem.tg_tok[tid];
-          tg_mem.kloop.Sa_s[tid] = (st != 0xFFFFFFFFu) ? sa[ulong(g) * p.mp + st] : 0.0f;
+          tg_mem.kloop.Sa_s[tid] = (st != 0xFFFFFFFFu) ? sa[ulong(g) * w4a8_moe_mp(p.mp) + st] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

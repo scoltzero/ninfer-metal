@@ -863,16 +863,15 @@ def test_scenario5_vlm_non_text_stripping_and_companion_mtp(tmp_path: Path) -> N
     insp = m5_artifact.inspect_source_checkpoint(ckpt, nax_pretile=True)
     assert insp["eligible"] is True
     assert insp["elapsed_ms"] < 5.0
-    expected_skipped = sorted(non_text.keys())
-    assert insp["skipped_tensors"] == expected_skipped
-    assert insp["repack_plan"]["category_counts"]["skip_non_text"] == len(expected_skipped)
+    assert insp["skipped_tensors"] == []
+    assert insp["repack_plan"]["category_counts"]["skip_non_text"] == 0
     assert insp["repack_plan"]["category_counts"]["companion_mtp"] == 1
 
     out_miv = tmp_path / "out_vlm" / "model.miv"
     src = m5_artifact.SafeTensorSource(ckpt)
     try:
         rep = m5_artifact.write_artifact(
-            src, out_miv, "test/vlm-strip", "auto", nax_pretile=True, jobs=2
+            src, out_miv, "test/vlm-preserve", "auto", nax_pretile=True, jobs=2
         )
     finally:
         src.close()
@@ -881,18 +880,26 @@ def test_scenario5_vlm_non_text_stripping_and_companion_mtp(tmp_path: Path) -> N
     conv_json = json.loads(
         (out_miv.parent / "model.miv.conversion.json").read_text(encoding="utf-8")
     )
-    obj_names = {o["name"] for o in man["objects"]}
-    assert "mtp.fc" in obj_names
-    assert not any(
-        n.startswith(("visual.", "model.visual.", "multi_modal_projector.", "aligner.", "audio_tower."))
-        for n in obj_names
-    )
-    assert man["model"]["skipped_non_text_count"] == len(expected_skipped)
+    obj_by_name = {o["name"]: o for o in man["objects"]}
+    assert "mtp.fc" in obj_by_name
+    for v_name in non_text:
+        assert v_name in obj_by_name
+        assert obj_by_name[v_name]["format"] == "direct_bf16_v1"
+        assert obj_by_name[v_name]["layout"] == "contiguous_le_v1"
+    assert man["model"]["skipped_non_text_count"] == 0
     for doc in (rep, conv_json):
-        assert doc["skipped_tensors"] == expected_skipped
-        assert doc["repack_plan_summary"]["skip_non_text"] == len(expected_skipped)
+        assert doc["skipped_tensors"] == []
+        assert doc["repack_plan_summary"]["skip_non_text"] == 0
         assert doc["repack_plan_summary"]["companion_mtp"] == 1
         assert "oq_affine_q4_g64_bf16_v1" in doc["repack_plan_summary"]["format_histogram"]
+
+    # Explicit strip_non_text=True still strips non-text tensors on demand
+    expected_skipped = sorted(non_text.keys())
+    insp_strip = m5_artifact.inspect_source_checkpoint(
+        ckpt, nax_pretile=True, strip_non_text=True
+    )
+    assert insp_strip["skipped_tensors"] == expected_skipped
+    assert insp_strip["repack_plan"]["category_counts"]["skip_non_text"] == len(expected_skipped)
 
 
 # ---------------------------------------------------------------------------

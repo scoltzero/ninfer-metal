@@ -24,13 +24,23 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MIV_TOOLS = REPO_ROOT / "miv" / "tools"
-OMLX_SRC = REPO_ROOT / "omlx"
+OMLX_SRC = REPO_ROOT / "miv-app" / "ModelTools" / "Snapshot"
 for _p in (str(MIV_TOOLS), str(OMLX_SRC)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 import m5_artifact
-from omlx.engine.m5_sidecar import inspect_m5rt_source_fast
+
+
+def inspect_m5rt_source_fast(ckpt_dir: Path | str) -> dict[str, Any]:
+    res = m5_artifact.inspect_source_checkpoint(ckpt_dir)
+    fmt_hist = (res.get("repack_plan") or {}).get("format_histogram") or {}
+    return {
+        **(res.get("graph_gate") or {}),
+        **res,
+        "is_mixed_precision": len(fmt_hist) > 1,
+        "skipped_non_text_tensors": res.get("skipped_tensors", []),
+    }
 
 
 def _find_daemon_and_metallib() -> tuple[Path, Path]:
@@ -762,14 +772,19 @@ def test_e2e_5_vlm_checkpoint_strips_visual_weights_and_executes_text_miv(
         "quantization": {"bits": 4, "group_size": 64, "mode": "affine"},
     }
     ckpt = _write_checkpoint(tmp_path / "s5_vlm", cfg, tensors)
+    out_miv = tmp_path / "s5_vlm.miv"
     sp, ci, rep, toks = _run_full_pipeline_and_daemon_forward(
-        ckpt, tmp_path / "s5_vlm.miv", daemon_bin, qwen_metallib
+        ckpt, out_miv, daemon_bin, qwen_metallib
     )
-    expected_skipped = sorted(visual_tensors.keys())
-    assert sorted(sp["skipped_non_text_tensors"]) == expected_skipped
-    assert ci["skipped_tensors"] == expected_skipped
-    assert rep["skipped_tensors"] == expected_skipped
-    assert rep["repack_plan_summary"]["skip_non_text"] == len(expected_skipped)
+    assert sp["skipped_non_text_tensors"] == []
+    assert ci["skipped_tensors"] == []
+    assert rep["skipped_tensors"] == []
+    assert rep["repack_plan_summary"]["skip_non_text"] == 0
+    _, man = m5_artifact.read_artifact(out_miv, verify_payload=True)
+    obj_by_name = {o["name"]: o for o in man["objects"]}
+    for v_name in visual_tensors:
+        assert v_name in obj_by_name
+        assert obj_by_name[v_name]["format"] == "direct_bf16_v1"
     assert len(toks) == 6
 
 
@@ -806,7 +821,7 @@ def test_e2e_6_negative_blockers_sub_5ms_and_zero_partial_files(tmp_path: Path) 
     assert sp_mla["eligible"] is False and sp_mla["elapsed_ms"] < 5.0
     assert ci_mla["eligible"] is False and ci_mla["elapsed_ms"] < 5.0
     assert "MLA" in sp_mla["reason"] and "MLA" in ci_mla["reason"]
-    assert "kv_a_proj_with_mqa" in sp_mla["reason"]
+    assert "kv_lora_rank" in sp_mla["reason"]
 
     out_mla_dir = tmp_path / "out_mla"
     conv_mla = subprocess.run(

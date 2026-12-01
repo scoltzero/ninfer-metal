@@ -26,10 +26,12 @@ kernel void qwen4_group_norm(device const bfloat *x,
     float v = float(x[base + j]);
     ss = fma(v, v, ss);
   }
-  const float inv = rsqrt(simd_sum(ss) / float(p.h) + p.eps);
-  for (uint j = lane; j < p.h; j += 32)
-    y[base + j] =
-        bfloat(float(x[base + j]) * inv * (1.f + float(weight[wb + j])));
+  const float inv = precise::rsqrt(simd_sum(ss) / float(p.h) + p.eps);
+  for (uint j = lane; j < p.h; j += 32) {
+#pragma clang fp contract(off)
+    const float scale = 1.f + float(weight[wb + j]);
+    y[base + j] = bfloat(scale * (float(x[base + j]) * inv));
+  }
 }
 
 kernel void qwen4_mix_activation(device bfloat *down, constant HcParams &p,
@@ -220,10 +222,12 @@ kernel void qwen4_write_group_norm(device bfloat *x,
     x[base + j] = v;
     ss = fma(float(v), float(v), ss);
   }
-  float inv = rsqrt(simd_sum(ss) / float(p.h) + p.eps);
-  for (uint j = lane; j < p.h; j += 32)
-    y[base + j] =
-        bfloat(float(x[base + j]) * inv * (1.f + float(weight[wb + j])));
+  float inv = precise::rsqrt(simd_sum(ss) / float(p.h) + p.eps);
+  for (uint j = lane; j < p.h; j += 32) {
+#pragma clang fp contract(off)
+    const float scale = 1.f + float(weight[wb + j]);
+    y[base + j] = bfloat(scale * (float(x[base + j]) * inv));
+  }
 }
 
 // MLX ranks the BF16 probabilities. Ranking logits directly changes the

@@ -13,6 +13,15 @@ id<MTLComputePipelineState> pipeline;
 id<MTLBuffer> inputs, codes, scales;
 std::mutex mutex;
 constexpr uint32_t max_groups = 262144;
+
+void reset_unlocked() {
+  inputs = nil;
+  codes = nil;
+  scales = nil;
+  pipeline = nil;
+  queue = nil;
+  device = nil;
+}
 } // namespace
 
 // The Python adapter serializes no caller state. This lock protects the
@@ -21,8 +30,11 @@ constexpr uint32_t max_groups = 262144;
 extern "C" int mivfp4_encoder_open(const char *path) {
   @autoreleasepool {
     std::scoped_lock lock(mutex);
+    if (!path)
+      return 1;
     if (pipeline && queue && inputs && codes && scales)
       return 0;
+    reset_unlocked();
     device = MTLCreateSystemDefaultDevice();
     if (!device)
       return 1;
@@ -31,14 +43,19 @@ extern "C" int mivfp4_encoder_open(const char *path) {
     auto lib = [device newLibraryWithURL:url error:&error];
     if (!lib) {
       fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
+      reset_unlocked();
       return 2;
     }
     auto fn = [lib newFunctionWithName:@"quant_gauss"];
-    if (!fn)
+    if (!fn) {
+      reset_unlocked();
       return 3;
+    }
     pipeline = [device newComputePipelineStateWithFunction:fn error:&error];
-    if (!pipeline || pipeline.threadExecutionWidth != 32)
+    if (!pipeline || pipeline.threadExecutionWidth != 32) {
+      reset_unlocked();
       return 4;
+    }
     queue = [device newCommandQueue];
     inputs = [device newBufferWithLength:size_t(max_groups) * 64 * sizeof(float)
                                  options:MTLResourceStorageModeShared];
@@ -46,7 +63,18 @@ extern "C" int mivfp4_encoder_open(const char *path) {
                                 options:MTLResourceStorageModeShared];
     scales = [device newBufferWithLength:size_t(max_groups) * sizeof(uint32_t)
                                  options:MTLResourceStorageModeShared];
-    return queue && inputs && codes && scales ? 0 : 5;
+    if (!queue || !inputs || !codes || !scales) {
+      reset_unlocked();
+      return 5;
+    }
+    return 0;
+  }
+}
+
+extern "C" void mivfp4_encoder_close() {
+  @autoreleasepool {
+    std::scoped_lock lock(mutex);
+    reset_unlocked();
   }
 }
 

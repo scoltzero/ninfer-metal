@@ -183,7 +183,11 @@ ModelComponent classify_model_component(std::string_view name) {
   if (contains(".ple_embedding.ngram_embedding.shards."))
     return ModelComponent::ple_ngram;
   if (contains("vision_model") || contains("vision_tower") ||
-      contains("visual.")) {
+      name.starts_with("visual.") || contains(".visual.") ||
+      contains("multi_modal_projector") || contains("mm_projector") ||
+      name.starts_with("aligner.") || contains(".aligner.") ||
+      contains("audio_tower") || name.starts_with("talker.") ||
+      contains(".talker.")) {
     return ModelComponent::vision;
   }
   if (contains("draft_model") || contains(".draft.") || contains(".dflash") ||
@@ -212,13 +216,36 @@ plan_model_materialization(const ArtifactModel &artifact,
       options.ple_residency != "resident")
     throw std::invalid_argument("ple_residency must be auto, resident or mmap");
   if (component_selected(selected, ModelComponent::text)) {
-    std::uint64_t physical = 0;
-    std::size_t size = sizeof(physical);
-    if (options.ple_residency == "auto")
-      ::sysctlbyname("hw.memsize", &physical, &size, nullptr, 0);
-    selected[static_cast<size_t>(ModelComponent::ple_ngram)] =
-        options.ple_residency == "resident" ||
-        (options.ple_residency == "auto" && physical >= (160ULL << 30));
+    bool select_ple = options.ple_residency == "resident";
+    if (options.ple_residency == "auto") {
+      std::uint64_t physical = options.physical_memory_override_bytes;
+      if (physical == 0) {
+        std::size_t size = sizeof(physical);
+        ::sysctlbyname("hw.memsize", &physical, &size, nullptr, 0);
+      }
+      select_ple = physical >= (160ULL << 30);
+      if (select_ple && options.memory_budget_bytes > 0) {
+        std::uint64_t base_bytes = 0;
+        std::uint64_t ple_bytes = 0;
+        for (const auto &object : artifact.objects()) {
+          const auto comp = classify_model_component(object.name);
+          if (comp == ModelComponent::ple_ngram) {
+            for (const auto &plane : object.planes)
+              ple_bytes += align_up(
+                  plane.bytes, std::max(options.plane_alignment, plane.alignment),
+                  "ple plane");
+          } else if (component_selected(selected, comp)) {
+            for (const auto &plane : object.planes)
+              base_bytes += align_up(
+                  plane.bytes, std::max(options.plane_alignment, plane.alignment),
+                  "weight plane");
+          }
+        }
+        if (ple_bytes > 0 && base_bytes + ple_bytes > options.memory_budget_bytes)
+          select_ple = false;
+      }
+    }
+    selected[static_cast<size_t>(ModelComponent::ple_ngram)] = select_ple;
   }
   const auto device_limit = context.capabilities().max_buffer_length;
   // Apple Silicon Metal Compute ICBs (MTLIndirectComputeCommand
@@ -380,7 +407,8 @@ public:
         stride = plane.bytes / rows;
       }
       if (sliced) {
-        if (object_record.layout == "mivfp4_expert_nax_lane_g64_v2" &&
+        if ((object_record.layout == "mivfp4_expert_nax_lane_g64_v2" ||
+             object_record.layout == "oq_expert_nax_lane_g64_v2") &&
             object_record.shape.size() == 3 &&
             row_count == object_record.shape[1] &&
             (row_start % row_count) == 0 &&

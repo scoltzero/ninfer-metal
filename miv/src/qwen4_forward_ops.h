@@ -57,34 +57,54 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
               0);
   } else
     hc_norm(e, hc_hidden, nw, hc_normed);
-  const auto eligible = [](const MaterializedWeightView &v) {
+  const auto is_hc_nax_v2 = [](const MaterializedWeightView &v) {
     return v.format == "oq_affine_q8_g64_bf16_v1" &&
-           v.layout == "oq_rowsplit_k128_v1" && !v.has_fwht64();
+           v.layout == "oq_nax_lane_g64_v2" && !v.has_fwht64();
+  };
+  const auto eligible = [&](const MaterializedWeightView &v) {
+    return (v.format == "oq_affine_q8_g64_bf16_v1" &&
+            v.layout == "oq_rowsplit_k128_v1" && !v.has_fwht64()) ||
+           is_hc_nax_v2(v);
+  };
+  const auto eff_k = [](const MaterializedWeightView &v) {
+    return v.padded_k ? v.padded_k : v.in_features;
+  };
+  const auto hc_code = [&](const MaterializedWeightView &v) {
+    return plane(v, is_hc_nax_v2(v) ? "nax_codes" : "code");
+  };
+  const auto hc_scale = [&](const MaterializedWeightView &v) {
+    return plane(v, is_hc_nax_v2(v) ? "nax_sb" : "scale");
+  };
+  const auto hc_bias = [&](const MaterializedWeightView &v) {
+    return plane(v, is_hc_nax_v2(v) ? "nax_sb" : "bias");
   };
   if (t <= 16 && streams == 4 && h == 2560 && rank == 320 && eligible(down) &&
       eligible(up_w) && down.in_features == w && down.row_count == rank &&
-      down.padded_k == w && up_w.in_features == rank && up_w.row_count == w &&
-      up_w.padded_k % 64 == 0 &&
+      eff_k(down) == w && up_w.in_features == rank && up_w.row_count == w &&
+      eff_k(up_w) % 64 == 0 &&
       (!injection ||
        (eligible(*injection) && injection->in_features == w &&
-        injection->row_count == streams && injection->padded_k == w))) {
+        injection->row_count == streams && eff_k(*injection) == w))) {
     const auto &inj = injection ? *injection : down;
-    const auto p = words({t, U32(injection != nullptr), U32(up_w.padded_k)});
+    const U32 flags = U32(is_hc_nax_v2(down)) |
+                      (U32(is_hc_nax_v2(inj)) << 1u) |
+                      (U32(is_hc_nax_v2(up_w)) << 2u);
+    const auto p =
+        words({t, U32(injection != nullptr), U32(eff_k(up_w)), flags});
     auto &d =
         e.emit("qwen_forward", "qwen4_hc_down_inject_q8",
                {.width = 32,
                 .height = U64(rank / 8 + (injection ? 1 : 0)) * 8,
                 .depth = t},
                {.width = 32, .height = 8},
-               {hc_normed, plane(down, "code"), plane(down, "scale"),
-                plane(down, "bias"), plane(inj, "code"), plane(inj, "scale"),
-                plane(inj, "bias"), hc_down, hc_inject});
+               {hc_normed, hc_code(down), hc_scale(down), hc_bias(down),
+                hc_code(inj), hc_scale(inj), hc_bias(inj), hc_down, hc_inject});
     e.dynamic(d, 9, p, 0);
     auto &up =
         e.emit("qwen_forward", "qwen4_hc_up_mix_q8",
                {.width = 256, .height = h / 64, .depth = t}, {.width = 256},
-               {hc_normed, hc_down, plane(up_w, "code"), plane(up_w, "scale"),
-                plane(up_w, "bias"), norm});
+               {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w),
+                hc_bias(up_w), norm});
     e.dynamic(up, 6, p, 0);
     return;
   }
@@ -177,7 +197,8 @@ void qsa_index(Encoder &e, const Block &b) {
   emit_qwen4_index(e, config, max_context, t, index_qk, b.index_raw,
                    b.index_pooled, direct(b.get("index_q_layernorm"), d),
                    direct(b.get("index_k_layernorm"), d), index_query,
-                   index_scores, index_selected, 0, 1);
+                   index_scores, index_selected, 0, 1,
+                   rope_yarn_enabled_ ? rope_yarn_table_ref_ : Ref{});
   for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
     if (feature_layers[tap] != b.layer_index)
       continue;
@@ -193,6 +214,12 @@ void qsa_index(Encoder &e, const Block &b) {
 void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
                   Ref input_tokens) {
   const U32 t = e.profile.capacity, streams = config.hc_count;
+  const bool q4_w4a4 = use_w4a4_prefill(e, verify);
+  const bool q4_w4a8 = !q4_w4a4 && use_w4a8_prefill(e, verify);
+  if (q4_w4a4)
+    e.profile.used_w4a4 = true;
+  if (q4_w4a8)
+    e.profile.used_w4a8 = true;
   auto &tile =
       e.emit("qwen_forward", "qwen4_tile", {.width = U64(t) * h * streams},
              {.width = 128}, {hidden, hc_hidden});
@@ -217,14 +244,16 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
             &b.get("attn_block_inject_weight"), pending);
     if (b.type == LayerType::full_attention) {
       qsa_index(e, b);
-      attention(e, b, split, envelope);
+      attention(e, b, split, envelope, false, {}, nullptr, std::nullopt,
+                q4_w4a8, std::nullopt, q4_w4a4);
     } else
-      gdn(e, b, verify);
+      gdn(e, b, verify, false, nullptr, std::nullopt, q4_w4a8, q4_w4a4);
     e.begin_stage("layer." + std::to_string(b.layer_index) + ".mlp");
     hc_read(e, b.get("mlp_hc_norm"), b.get("mlp_input_mix_weight_down"),
             b.get("mlp_input_mix_weight_up"), &b.get("mlp_block_inject_weight"),
             true);
-    mlp(e, b, b.layer_index);
+    mlp(e, b, b.layer_index, false, {}, nullptr, std::nullopt, false, q4_w4a8,
+        verify, q4_w4a4);
     pending = true;
     for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
       if (feature_layers[tap] != b.layer_index)
@@ -279,39 +308,62 @@ bool qwen4_moe11(Encoder &e, const Block &b) {
   const auto &gs = b.get("moe_shared_mlp_gate"),
              &us = b.get("moe_shared_mlp_up"),
              &ds = b.get("moe_shared_mlp_down");
-  auto matches = [](const MaterializedWeightView &v, std::string_view fmt,
-                    const std::vector<U64> &shape) {
-    return !v.has_fwht64() && v.format == fmt && v.parent_shape == shape &&
+  auto matches_routed = [](const MaterializedWeightView &v,
+                           const std::vector<U64> &shape) {
+    return v.format == "oq_affine_q4_g64_bf16_v1" && v.parent_shape == shape &&
            v.padded_k == shape.back() &&
-           v.layout == (shape.size() == 3 ? "oq_expert_rowsplit_k128_v1"
-                                          : "oq_rowsplit_k128_v1");
+           v.layout == "oq_expert_rowsplit_k128_v1";
   };
-  if (router_w.format != "direct_bf16_v1" ||
-      router_w.parent_shape != std::vector<U64>{512, h} ||
-      !matches(sg, "oq_affine_q8_g64_bf16_v1", {1, h}) ||
-      !matches(g, "oq_affine_q4_g64_bf16_v1", {512, f, h}) ||
-      !matches(u, "oq_affine_q4_g64_bf16_v1", {512, f, h}) ||
-      !matches(d, "oq_affine_q4_g64_bf16_v1", {512, h, f}) ||
-      !matches(gs, "oq_affine_q8_g128_bf16_v1", {f, h}) ||
-      !matches(us, "oq_affine_q8_g128_bf16_v1", {f, h}) ||
-      !matches(ds, "oq_affine_q8_g128_bf16_v1", {h, f}))
+  auto matches_shared = [](const MaterializedWeightView &v,
+                           const std::vector<U64> &shape) {
+    return (v.format == "oq_affine_q8_g128_bf16_v1" ||
+            v.format == "oq_affine_q8_g64_bf16_v1") &&
+           v.parent_shape == shape && v.padded_k == shape.back() &&
+           v.layout == "oq_rowsplit_k128_v1";
+  };
+  if (router_w.parent_shape != std::vector<U64>{512, h} || sg.has_fwht64() ||
+      sg.format != "oq_affine_q8_g64_bf16_v1" ||
+      sg.parent_shape != std::vector<U64>{1, h} || sg.padded_k != h ||
+      sg.layout != "oq_rowsplit_k128_v1" ||
+      !matches_routed(g, {512, f, h}) || !matches_routed(u, {512, f, h}) ||
+      !matches_routed(d, {512, h, f}) || !matches_shared(gs, {f, h}) ||
+      !matches_shared(us, {f, h}) || !matches_shared(ds, {h, f}) ||
+      gs.format != us.format || g.has_fwht64() != u.has_fwht64() ||
+      g.has_fwht64() != gs.has_fwht64() || g.has_fwht64() != us.has_fwht64())
     return false;
+  const U32 flags =
+      (gs.format == "oq_affine_q8_g64_bf16_v1" ? 1U : 0U) |
+      (ds.format == "oq_affine_q8_g64_bf16_v1" ? 2U : 0U);
+  linear(e, router_w, norm, router, 512, h);
   auto &r = e.emit(
-      "qwen_forward", "qwen4_moe11_router", {.width = 256}, {.width = 256},
-      {norm, plane(router_w, "data"), plane(sg, "code"), plane(sg, "scale"),
-       plane(sg, "bias"), route_ids, route_scores, shared_gate});
+      "qwen_forward", "qwen4_moe11_router", {.width = 64}, {.width = 64},
+      {norm, router, plane(sg, "code"), plane(sg, "scale"), plane(sg, "bias"),
+       route_ids, route_scores, shared_gate});
   e.constant(r, 8, words({1, 512, 10, U32(config.norm_topk_prob)}));
-  e.emit("qwen_forward", "qwen4_moe11_swiglu", {.width = 32, .height = 11U * f},
-         {.width = 32},
-         {norm, route_ids, plane(g, "base_code"), plane(g, "scale"),
-          plane(g, "bias"), plane(u, "base_code"), plane(u, "scale"),
-          plane(u, "bias"), plane(gs, "code"), plane(gs, "scale"),
-          plane(gs, "bias"), plane(us, "code"), plane(us, "scale"),
-          plane(us, "bias"), product, gate});
-  e.emit("qwen_forward", "qwen4_moe11_down", {.width = 256, .height = h},
-         {.width = 256},
-         {product, gate, route_ids, route_scores, shared_gate,
-          plane(d, "base_code"), plane(d, "scale"), plane(d, "bias"),
-          plane(ds, "code"), plane(ds, "scale"), plane(ds, "bias"), delta});
+  Ref swiglu_in = norm;
+  if (g.has_fwht64()) {
+    detail::forward::emit_fwht64_bf16(e, norm, fwht_scratch, h, 1U);
+    swiglu_in = fwht_scratch;
+  }
+  auto &sw = e.emit(
+      "qwen_forward", "qwen4_moe11_swiglu",
+      {.width = 64, .height = 11U * (f / 4U)}, {.width = 64},
+      {swiglu_in, route_ids, plane(g, "base_code"), plane(g, "scale"),
+       plane(g, "bias"), plane(u, "base_code"), plane(u, "scale"),
+       plane(u, "bias"), plane(gs, "code"), plane(gs, "scale"),
+       plane(gs, "bias"), plane(us, "code"), plane(us, "scale"),
+       plane(us, "bias"), product, gate});
+  e.constant(sw, 16, words({flags, 0, 0, 0}));
+  if (d.has_fwht64())
+    detail::forward::emit_fwht64_bf16(e, product, product, f, 1U, 10U);
+  if (ds.has_fwht64())
+    detail::forward::emit_fwht64_bf16(e, gate, gate, f, 1U, 1U);
+  auto &dn = e.emit(
+      "qwen_forward", "qwen4_moe11_down", {.width = 96, .height = h / 8U},
+      {.width = 96},
+      {product, gate, route_ids, route_scores, shared_gate,
+       plane(d, "base_code"), plane(d, "scale"), plane(d, "bias"),
+       plane(ds, "code"), plane(ds, "scale"), plane(ds, "bias"), delta});
+  e.constant(dn, 12, words({flags, 0, 0, 0}));
   return true;
 }

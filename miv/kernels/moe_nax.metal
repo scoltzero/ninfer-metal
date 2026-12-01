@@ -6450,8 +6450,9 @@ kernel void omlx_m5_moe9_mxfp4_kl16_swiglu_bt(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 tg [[threadgroup_position_in_grid]]) {
-  const uint b = tg.y / 9u;
-  const uint slot = tg.y - b * 9u;
+  const uint slots = p.top_k + 1u;
+  const uint b = tg.y / slots;
+  const uint slot = tg.y - b * slots;
   const uint tg_row0 = tg.x * 4u;
   if (b >= p.rows || slot > p.top_k || tg_row0 >= p.f) {
     return;
@@ -8327,8 +8328,9 @@ inline void moe9_mivfp4_swiglu_bt_impl(
     uint lane,
     uint sg,
     uint3 tg) {
-  const uint b = tg.y / 9u;
-  const uint slot = tg.y - b * 9u;
+  const uint slots = p.top_k + 1u;
+  const uint b = tg.y / slots;
+  const uint slot = tg.y - b * slots;
   const uint tg_row0 = tg.x * 4u;
   if (b >= p.rows || slot > p.top_k || tg_row0 >= p.f) {
     return;
@@ -8529,8 +8531,10 @@ inline void moe9_mivfp4_down_sk3_r8_bt_impl(
   const uint tiles_h = padded_h >> 4u;
 
   float pr[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  const uint s0 = sg * 3u;
-  for (uint slot = s0; slot < s0 + 3u; ++slot) {
+  const uint slots = p.top_k + 1u;
+  const uint slots_per_sg = (slots + 2u) / 3u;
+  const uint s0 = sg * slots_per_sg;
+  for (uint slot = s0; slot < s0 + slots_per_sg; ++slot) {
     if (slot > p.top_k) continue;
     uint exp_id = 0u;
     float w_score = 1.0f;
@@ -8542,7 +8546,7 @@ inline void moe9_mivfp4_down_sk3_r8_bt_impl(
     }
 
     float a[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    device const bfloat *xm = mid_in + ulong(b * 9u + slot) * p.f;
+    device const bfloat *xm = mid_in + ulong(b * slots + slot) * p.f;
     const bool do_fwht = (slot < p.top_k) ? ((p.flags & 4u) != 0u) : ((p.flags & 8u) != 0u);
 
     for (uint g = 0u; g < groups; g += 4u) {
@@ -8628,8 +8632,12 @@ inline void moe9_mivfp4_down_sk3_r8_bt_impl(
     for (uint r = 0u; r < 8u; ++r) {
       const float vr = simd_sum(a[r]);
       if (lane == 0u) {
-        if (slot < p.top_k) pr[r] += float(bfloat(vr * w_score));
-        else tg_shared[r] = float(bfloat(vr));
+        if (slot < p.top_k) {
+          const float ev = ((p.flags & 16u) != 0u) ? float(bfloat(vr)) : vr;
+          pr[r] += float(bfloat(ev * w_score));
+        } else {
+          tg_shared[r] = float(bfloat(vr));
+        }
       }
     }
   }
@@ -8646,8 +8654,12 @@ inline void moe9_mivfp4_down_sk3_r8_bt_impl(
       if (lane < 8u && row_base + lane < p.h) {
         const uint col = row_base + lane;
         const bfloat routed_bf16 = bfloat(tg_red[0][lane] + tg_red[1][lane] + tg_red[2][lane]);
-        const float shared_scale = 1.0f / (1.0f + exp(-gate_logit));
-        const bfloat delta_bf = bfloat(float(routed_bf16) + shared_scale * tg_shared[lane]);
+        const float raw_scale = 1.0f / (1.0f + exp(-gate_logit));
+        const float shared_term =
+            ((p.flags & 16u) != 0u)
+                ? float(bfloat(float(bfloat(raw_scale)) * tg_shared[lane]))
+                : (raw_scale * tg_shared[lane]);
+        const bfloat delta_bf = bfloat(float(routed_bf16) + shared_term);
         const ulong row_off = ulong(b) * p.h + col;
         const bfloat h_new = bfloat(float(out_buf[row_off]) + float(delta_bf));
         out_buf[row_off] = h_new;
@@ -8664,8 +8676,12 @@ inline void moe9_mivfp4_down_sk3_r8_bt_impl(
     if (sg == 0u && lane < 8u && row_base + lane < p.h) {
       const uint col = row_base + lane;
       const bfloat routed_bf16 = bfloat(tg_red[0][lane] + tg_red[1][lane] + tg_red[2][lane]);
-      const float shared_scale = 1.0f / (1.0f + exp(-gate_logit));
-      const float delta_f = float(routed_bf16) + shared_scale * tg_shared[lane];
+      const float raw_scale = 1.0f / (1.0f + exp(-gate_logit));
+      const float shared_term =
+          ((p.flags & 16u) != 0u)
+              ? float(bfloat(float(bfloat(raw_scale)) * tg_shared[lane]))
+              : (raw_scale * tg_shared[lane]);
+      const float delta_f = float(routed_bf16) + shared_term;
       const ulong row_off = ulong(b) * p.h + col;
       if ((p.flags & 2u) != 0u) {
         out_buf[row_off] = bfloat(float(norm_or_residual[row_off]) + delta_f);

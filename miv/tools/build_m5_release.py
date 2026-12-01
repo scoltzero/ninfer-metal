@@ -88,6 +88,12 @@ FORBIDDEN_DYLIB_PREFIXES = (
 PROVIDER_SUPPORTED_TOPOLOGIES = [
     "qwen35_hybrid_dense_v1",
     "qwen36_hybrid_moe256_k8_shared_v1",
+    "qwen4_exp_hc_qsa_ple_moe",
+    "qwen4_exp_hc_qsa_moe",
+    "gdn_hybrid_gqa",
+    "pure_gqa_swiglu",
+    "deepseek_mla_moe",
+    "deepseek_mla_dense",
 ]
 
 PROVIDER_SUPPORTED_MODEL_TYPES = [
@@ -265,8 +271,8 @@ cp -f "${{BUNDLE_DIR}}/bin/"* "${{PREFIX}}/bin/"
 chmod +x "${{PREFIX}}/bin/"*
 cp -f "${{BUNDLE_DIR}}/metallib/"*.metallib "${{PREFIX}}/metallib/"
 cp -f "${{BUNDLE_DIR}}/python/"* "${{PREFIX}}/python/" 2>/dev/null || true
-cp -f "${{BUNDLE_DIR}}/tools/"*.py "${{PREFIX}}/tools/"
-chmod +x "${{PREFIX}}/tools/"*.py
+cp -f "${{BUNDLE_DIR}}/tools/"* "${{PREFIX}}/tools/"
+chmod +x "${{PREFIX}}/tools/"*.py "${{PREFIX}}/tools/"*.dylib 2>/dev/null || true
 cp -f "${{BUNDLE_DIR}}/calibrations/"*.json "${{PREFIX}}/calibrations/" 2>/dev/null || true
 if [[ -d "${{BUNDLE_DIR}}/config" ]]; then
   cp -f "${{BUNDLE_DIR}}/config/"* "${{PREFIX}}/config/" 2>/dev/null || true
@@ -529,6 +535,34 @@ def main() -> int:
                 "sha256": sha256_file(dst),
             }
         )
+    encoder_build_dir = build_miv / "encoder"
+    if not (
+        (encoder_build_dir / "libmivfp4_encoder.dylib").is_file()
+        and (encoder_build_dir / "mivfp4_encoder.metallib").is_file()
+    ):
+        subprocess.run(
+            ["sh", str(ROOT / "encoder" / "metal" / "build.sh"), str(encoder_build_dir)],
+            check=True,
+        )
+    for enc_asset, is_macho in (
+        ("libmivfp4_encoder.dylib", True),
+        ("mivfp4_encoder.metallib", False),
+    ):
+        src = encoder_build_dir / enc_asset
+        if not src.is_file():
+            raise SystemExit(f"Missing compiled Metal encoder asset: {src}")
+        dst = stage_dir / "tools" / enc_asset
+        shutil.copy2(src, dst)
+        rec: dict[str, Any] = {
+            "name": enc_asset,
+            "path": f"tools/{enc_asset}",
+            "bytes": dst.stat().st_size,
+            "sha256": sha256_file(dst),
+        }
+        if is_macho:
+            dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            rec["dylibs"] = audit_macho_dependencies(dst)
+        tool_records.append(rec)
 
     # 5) Copy measured calibration overlays (if any)
     cal_records: list[dict[str, Any]] = []

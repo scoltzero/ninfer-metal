@@ -1363,11 +1363,19 @@ public:
     if (mtp_enabled && !ext_mtp_path.has_value()) {
       main_components.push_back(ModelComponent::mtp);
     }
-    const auto planned_weights =
+    const std::uint64_t rec_ws_bytes =
+        context.capabilities().recommended_working_set_bytes;
+    const std::uint64_t effective_ws_limit =
+        (options.memory_budget_bytes > 0)
+            ? std::min<std::uint64_t>(rec_ws_bytes, options.memory_budget_bytes)
+            : rec_ws_bytes;
+    std::string effective_ple_residency = options.ple_residency;
+    auto planned_weights =
         plan_model_materialization(*artifact, context,
                                    {.components = main_components,
                                     .require_verified_payload = false,
-                                    .ple_residency = options.ple_residency});
+                                    .ple_residency = effective_ple_residency,
+                                    .memory_budget_bytes = effective_ws_limit});
 
     if (options.max_concurrency > 1) {
       // Secondary slots share slot[0]'s 1024-row prefill workspace AND slot[0]'s
@@ -1413,19 +1421,33 @@ public:
       }
     }
 
-    const std::uint64_t rec_ws_bytes =
-        context.capabilities().recommended_working_set_bytes;
-    const std::uint64_t effective_ws_limit =
-        (options.memory_budget_bytes > 0)
-            ? std::min<std::uint64_t>(rec_ws_bytes, options.memory_budget_bytes)
-            : rec_ws_bytes;
-    const auto base_budget = qwen_load_budget(
+    auto base_budget = qwen_load_budget(
         planned_weights.resident_bytes + companion_weights + est_lora_bytes,
         memory, effective_ws_limit, context.current_allocated_bytes());
-    const std::uint64_t base_required_bytes =
+    std::uint64_t base_required_bytes =
         base_budget.required_bytes +
         std::uint64_t(options.max_concurrency - 1) *
             base_budget.runtime_reserve_bytes;
+    if (effective_ple_residency == "auto" &&
+        base_required_bytes > base_budget.available_bytes) {
+      auto mmap_weights = plan_model_materialization(
+          *artifact, context,
+          {.components = main_components,
+           .require_verified_payload = false,
+           .ple_residency = "mmap",
+           .memory_budget_bytes = effective_ws_limit});
+      if (mmap_weights.resident_bytes < planned_weights.resident_bytes) {
+        effective_ple_residency = "mmap";
+        planned_weights = std::move(mmap_weights);
+        base_budget = qwen_load_budget(
+            planned_weights.resident_bytes + companion_weights + est_lora_bytes,
+            memory, effective_ws_limit, context.current_allocated_bytes());
+        base_required_bytes =
+            base_budget.required_bytes +
+            std::uint64_t(options.max_concurrency - 1) *
+                base_budget.runtime_reserve_bytes;
+      }
+    }
 
     std::uint32_t shared_kv_pages = 0u;
     if (decoupled_kv_pool) {
@@ -1641,6 +1663,25 @@ public:
         std::uint64_t(options.max_concurrency - 1) *
         budget.runtime_reserve_bytes; // per-slot ICB/pipeline parameter room
     budget.fits = budget.required_bytes <= budget.available_bytes;
+    if (!budget.fits && effective_ple_residency == "auto") {
+      auto mmap_weights = plan_model_materialization(
+          *artifact, context,
+          {.components = main_components,
+           .require_verified_payload = false,
+           .ple_residency = "mmap",
+           .memory_budget_bytes = effective_ws_limit});
+      if (mmap_weights.resident_bytes < planned_weights.resident_bytes) {
+        effective_ple_residency = "mmap";
+        planned_weights = std::move(mmap_weights);
+        budget = qwen_load_budget(
+            planned_weights.resident_bytes + companion_weights + est_lora_bytes,
+            memory, effective_ws_limit, context.current_allocated_bytes());
+        budget.required_bytes +=
+            std::uint64_t(options.max_concurrency - 1) *
+            budget.runtime_reserve_bytes;
+        budget.fits = budget.required_bytes <= budget.available_bytes;
+      }
+    }
     if (!budget.fits && mtp_enabled) {
       // Graceful 1M / tight-UMA degradation: drop optional MTP speculative head
       // and fall back cleanly to AR rather than aborting model load.
@@ -1668,7 +1709,8 @@ public:
           plan_model_materialization(*artifact, context,
                                      {.components = main_components,
                                       .require_verified_payload = false,
-                                      .ple_residency = options.ple_residency});
+                                      .ple_residency = effective_ple_residency,
+                                      .memory_budget_bytes = effective_ws_limit});
       budget = qwen_load_budget(ar_weights.resident_bytes + est_lora_bytes,
                                 memory, effective_ws_limit,
                                 context.current_allocated_bytes());
@@ -1688,7 +1730,8 @@ public:
         plan_model_materialization(*artifact, context,
                                    {.components = main_components,
                                     .require_verified_payload = true,
-                                    .ple_residency = options.ple_residency});
+                                    .ple_residency = effective_ple_residency,
+                                    .memory_budget_bytes = effective_ws_limit});
     const auto topology = describe_qwen_topology(
         *artifact, config, layers, max_context, 64,
         rope_scaling_config.mode != RopeScalingMode::off);
@@ -2084,9 +2127,10 @@ public:
       }
     }
     // The 48-layer HC/512-expert graph can exceed the Metal command-buffer
-    // deadline in a single 1024-row prefill. Keep each submission bounded.
+    // deadline in a single 1024-row prefill. Keep each submission bounded while
+    // still unlocking wide BM32/BM64 NAX MoE and W4A8 prefill tiles.
     if (config.is_qwen4_exp)
-      configured_prefill_chunk_size = 64;
+      configured_prefill_chunk_size = 256;
     if (const auto cit = options.path_overrides.find("chunked_prefill");
         cit != options.path_overrides.end()) {
       chunked_prefill_enabled = (cit->second != "off");

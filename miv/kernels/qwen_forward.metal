@@ -1,4 +1,5 @@
 #include "fp4_codec.h"
+#include "rope_yarn_common.h"
 #include <metal_simdgroup>
 #include <metal_stdlib>
 using namespace metal;

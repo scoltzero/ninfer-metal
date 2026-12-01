@@ -550,7 +550,7 @@ extension CoreService {
                fm.fileExists(atPath: url.appendingPathComponent("model.omlxm5").path)
     }
 
-    private nonisolated static func inspectModelDirectory(_ url: URL, isInHFCache: Bool) -> MIVModelMetadata {
+    nonisolated static func inspectModelDirectory(_ url: URL, isInHFCache: Bool) -> MIVModelMetadata {
         let fm = FileManager.default
         var meta = MIVModelMetadata()
         meta.isInHFCache = isInHFCache

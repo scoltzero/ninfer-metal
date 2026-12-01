@@ -11,7 +11,7 @@ runtime="${MIV_PYTHON_RUNTIME:-$repo/build/miv-python}"
 cmake -S "$repo" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE="$runtime/cpython-3.11/bin/python3" \
     -DOMLX_M5_BUILD_NAX_METALLIB=ON -DOMLX_M5_BUILD_MLX_LEGACY_SMOKE=OFF \
     -DOMLX_M5_BUILD_PYTHON=OFF -DOMLX_M5_BUILD_MLX_FIXTURES=OFF
-cmake --build "$build" --target ninfer-metal-serve --parallel "${MIV_BUILD_JOBS:-6}"
+cmake --build "$build" --target ninfer-metal-serve omlx_m5_mivfp4_encoder --parallel "${MIV_BUILD_JOBS:-6}"
 swift build --package-path "$project" --configuration release --product MIVApp
 swift_bin=$(swift build --package-path "$project" --configuration release --show-bin-path)
 
@@ -34,13 +34,13 @@ cp "$build/miv/metallib/"*.metallib "$core/metallib/"
 cp "$project/Packaging/Core/ninfer-metal.toml" "$core/config/"
 cp -R "$project/Packaging/Localizations/"*.lproj "$res/"
 cp -R "$project/BenchTools" "$res/BenchTools"
-"$project/ModelTools/stage.sh" "$res/ModelTools"
+MIV_METAL_ENCODER_BUILD_DIR="$build/miv/encoder" "$project/ModelTools/stage.sh" "$res/ModelTools"
 ditto "$runtime" "$res/ModelTools/Python"
 find "$res" -type d -name __pycache__ -prune -exec rm -rf {} +
 py="$res/ModelTools/Python"
 PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONHOME="$py/cpython-3.11" \
     PYTHONPATH="$res/ModelTools:$res/BenchTools:$py/framework-mlx-base/lib/python3.11/site-packages" \
-    "$py/cpython-3.11/bin/python3" -c 'import aiohttp, httpx, mlx.core, huggingface_hub, modelscope, miv_eval; from omlx.admin.mivfp4_manager import MIVFP4Manager, _ensure_miv_tools_importable; ma, mq = _ensure_miv_tools_importable(); assert len(miv_eval.BENCHMARKS) == 16 and hasattr(ma, "write_dflash2_artifact") and hasattr(mq, "rotate_companion_dflash2_checkpoint")'
+    "$py/cpython-3.11/bin/python3" -c 'import aiohttp, httpx, mlx.core, huggingface_hub, modelscope, miv_eval; from omlx.admin.mivfp4_manager import MIVFP4Manager, _ensure_miv_tools_importable; ma, mq = _ensure_miv_tools_importable(); from m5_mivfp4_metal import discover_metal_encoder_dir; assert len(miv_eval.BENCHMARKS) == 16 and hasattr(ma, "write_dflash2_artifact") and hasattr(mq, "rotate_companion_dflash2_checkpoint") and discover_metal_encoder_dir() is not None'
 
 cp "$project/Packaging/Info.plist" "$app/Contents/"
 cp "$repo/LICENSE" "$licenses/MIV-GPL-3.0"
@@ -64,6 +64,7 @@ done
 iconutil -c icns "$icons" -o "$res/AppIcon.icns"
 # Alpha-only monochrome twin blade extracted from the README SVG, without its squircle.
 cp "$project/Packaging/MenuIconTemplate.png" "$res/"
+codesign --force --sign - "$res/ModelTools/miv_tools/libmivfp4_encoder.dylib"
 codesign --force --sign - "$core/bin/ninfer-metal-serve"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"

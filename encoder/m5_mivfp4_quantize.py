@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import gc
 import hashlib
 import json
@@ -58,6 +58,7 @@ _TOKENIZER_SIDE_FILES = (
     "tokenizer.model",
     "tiktoken.model",
     "preprocessor_config.json",
+    "video_preprocessor_config.json",
     "processor_config.json",
 )
 
@@ -72,8 +73,139 @@ class SourceClassification:
     reason: str = ""
 
 
+def classify_mivfp4_headers(
+    cfg: dict[str, Any], tensor_headers: dict[str, Any]
+) -> SourceClassification:
+    """Pure in-memory O(1) classifier operating solely on config + tensor headers (zero weight I/O)."""
+    tensors, _ = ma.coerce_tensor_headers(tensor_headers)
+    text_cfg, _ = ma._normalize_model_config(cfg)
+    has_hc = int(text_cfg.get("hc_count") or 1) > 1 or any(
+        ".attn_hyper_connection." in ("." + n) for n in tensors
+    )
+    ple_only_affine = False
+    if has_hc or any(".ple_embedding.ngram_embedding." in n for n in tensors):
+        backbone = {n: t for n, t in tensors.items() if ".ple_embedding.ngram_embedding." not in n}
+        ple_only_affine = any(n.endswith(".biases") for n in tensors) and not any(
+            n.endswith(".biases") for n in backbone
+        )
+        if ple_only_affine:
+            tensors = backbone
+    if ma._is_dflash2_config(cfg):
+        return SourceClassification(
+            kind="dflash2",
+            recommended_tier="q8",
+            allow_mivfp4=True,
+            allow_transcode=False,
+            allow_as_sensitivity=False,
+            reason="DFlash2 speculative draft checkpoint -> eligible for Q8 / BF16 native .miv packing.",
+        )
+    qspec = ma.quant_spec(cfg, "")
+    qmode = str(qspec.get("mode") or qspec.get("quant_method") or "").lower()
+    has_packed = any(n.endswith(".weight_packed") for n in tensors)
+    has_biases = any(n.endswith(".biases") for n in tensors)
+    has_u8_4bit = any(
+        n.endswith(".weight")
+        and info.dtype in ("U8", "I8", "U32")
+        and (
+            (n[: -len(".weight")] + ".scales") in tensors
+            or (n[: -len(".weight")] + ".weight_scale") in tensors
+        )
+        and (n[: -len(".weight")] + ".biases") not in tensors
+        for n, info in tensors.items()
+    )
+    has_fp8_weights = any(
+        n.endswith(".weight") and info.dtype in ma._FP8_DTYPES
+        for n, info in tensors.items()
+    )
+
+    if has_biases or (qmode == "affine" and not ple_only_affine):
+        return SourceClassification(
+            kind="oq_affine",
+            recommended_tier="blocked",
+            allow_mivfp4=False,
+            allow_transcode=False,
+            allow_as_sensitivity=True,
+            reason=(
+                "[oq_requant_forbidden] oQ4e / MLX affine checkpoints already run natively at 163+ TFLOPS "
+                "INT8xINT8 via oq_nax_lane_g64_v2; secondary 4-bit re-quantization to MIVFP4 is forbidden. "
+                "Load directly or select as a 4x-lower-memory Sensitivity model."
+            ),
+        )
+
+    if has_packed or has_u8_4bit or qmode in ("mxfp4", "nvfp4", "compressed-tensors"):
+        is_nv = (
+            qmode == "nvfp4"
+            or any(
+                n.endswith((".scales", ".weight_scale")) and info.dtype in ma._FP8_DTYPES
+                for n, info in tensors.items()
+            )
+            or any(
+                n.endswith(".weight_packed")
+                and (n[: -len(".weight_packed")] + ".weight_scale") in tensors
+                and int(tensors[n[: -len(".weight_packed")] + ".weight_scale"].shape[-1]) * 16
+                == int(tensors[n].shape[-1]) * 2
+                for n in tensors
+            )
+        )
+        base_kind = "nvfp4" if is_nv else "mxfp4"
+        if has_fp8_weights:
+            kind = f"{base_kind}_fp8"
+            return SourceClassification(
+                kind=kind,
+                recommended_tier="transcode",
+                allow_mivfp4=False,
+                allow_transcode=True,
+                allow_as_sensitivity=True,
+                reason=(
+                    f"Mixed {base_kind.upper()} + FP8 source -> 4-bit layers transcode to "
+                    "mivfp4_e2m1_g64_s16_v1 and FP8 sensitive layers promote to isomorphic "
+                    "oq_affine_q8_g64_bf16_v1 (oq_nax_lane_g64_v2)."
+                ),
+            )
+        return SourceClassification(
+            kind=base_kind,
+            recommended_tier="transcode",
+            allow_mivfp4=False,
+            allow_transcode=True,
+            allow_as_sensitivity=True,
+            reason=f"{base_kind.upper()} source -> eligible for fast lossless transcoding to mivfp4_e2m1_g64_s16_v1.",
+        )
+
+    if has_fp8_weights or qmode in ("fp8", "fbgemm_fp8", "finegrained_fp8", "quark"):
+        return SourceClassification(
+            kind="fp8",
+            recommended_tier="mivfp4e",
+            allow_mivfp4=True,
+            allow_transcode=False,
+            allow_as_sensitivity=True,
+            reason="FP8 source checkpoint -> eligible for MIVFP4e / MIVFP4 SpinQuant+W4A8 quantization.",
+        )
+
+    has_float = any(
+        n.endswith(".weight") and info.dtype in ("BF16", "F16", "F32")
+        for n, info in tensors.items()
+    )
+    if has_float:
+        return SourceClassification(
+            kind="full_precision",
+            recommended_tier="mivfp4e",
+            allow_mivfp4=True,
+            allow_transcode=False,
+            allow_as_sensitivity=False,
+            reason="Full-precision source -> eligible for MIVFP4e / MIVFP4 SpinQuant+W4A8 quantization.",
+        )
+    return SourceClassification(
+        kind="unsupported",
+        recommended_tier="blocked",
+        allow_mivfp4=False,
+        allow_transcode=False,
+        allow_as_sensitivity=False,
+        reason="Unrecognized weight tensor dtypes in source checkpoint.",
+    )
+
+
 def classify_mivfp4_source(model_dir: Path | str) -> SourceClassification:
-    """O(1) (< 5 ms) header-only source classifier & guardrail for MIVFP4 UI and CLI."""
+    """O(1) (< 5 ms) header-only source classifier & guardrail for MIVFP4 UI and CLI (zero mmap)."""
     mdir = Path(model_dir).expanduser()
     if not mdir.is_dir() or not (mdir / "config.json").is_file():
         return SourceClassification(
@@ -106,7 +238,8 @@ def classify_mivfp4_source(model_dir: Path | str) -> SourceClassification:
         )
 
     try:
-        src = ma.SafeTensorSource(mdir, None)
+        cfg, tensors = ma._read_checkpoint_headers_fast(mdir)
+        return classify_mivfp4_headers(cfg, tensors)
     except Exception as exc:
         return SourceClassification(
             kind="unsupported",
@@ -116,137 +249,6 @@ def classify_mivfp4_source(model_dir: Path | str) -> SourceClassification:
             allow_as_sensitivity=False,
             reason=str(exc),
         )
-
-    try:
-        cfg = src.config
-        tensors = src.tensors
-        # A BF16/FP8 backbone may already contain finished affine Engram shards.
-        # Their bytes are carried into the artifact unchanged.
-        ple_only_affine = False
-        if _qwen4_source(src):
-            backbone = {n: t for n, t in tensors.items() if ".ple_embedding.ngram_embedding." not in n}
-            ple_only_affine = any(n.endswith(".biases") for n in tensors) and not any(
-                n.endswith(".biases") for n in backbone
-            )
-            if ple_only_affine:
-                tensors = backbone
-        if ma._is_dflash2_config(cfg):
-            return SourceClassification(
-                kind="dflash2",
-                recommended_tier="q8",
-                allow_mivfp4=True,
-                allow_transcode=False,
-                allow_as_sensitivity=False,
-                reason="DFlash2 speculative draft checkpoint -> eligible for Q8 / BF16 native .miv packing.",
-            )
-        qspec = ma.quant_spec(cfg, "")
-        qmode = str(qspec.get("mode") or qspec.get("quant_method") or "").lower()
-        has_packed = any(n.endswith(".weight_packed") for n in tensors)
-        has_biases = any(n.endswith(".biases") for n in tensors)
-        has_u8_4bit = any(
-            n.endswith(".weight")
-            and info.dtype in ("U8", "I8", "U32")
-            and (
-                (n[: -len(".weight")] + ".scales") in tensors
-                or (n[: -len(".weight")] + ".weight_scale") in tensors
-            )
-            and (n[: -len(".weight")] + ".biases") not in tensors
-            for n, info in tensors.items()
-        )
-        has_fp8_weights = any(
-            n.endswith(".weight") and info.dtype in ma._FP8_DTYPES
-            for n, info in tensors.items()
-        )
-
-        # 1) Guardrail: oQ / MLX affine checkpoints are forbidden from secondary 4-bit re-quantization
-        if has_biases or (qmode == "affine" and not ple_only_affine):
-            return SourceClassification(
-                kind="oq_affine",
-                recommended_tier="blocked",
-                allow_mivfp4=False,
-                allow_transcode=False,
-                allow_as_sensitivity=True,
-                reason=(
-                    "[oq_requant_forbidden] oQ4e / MLX affine checkpoints already run natively at 163+ TFLOPS "
-                    "INT8xINT8 via oq_nax_lane_g64_v2; secondary 4-bit re-quantization to MIVFP4 is forbidden. "
-                    "Load directly or select as a 4x-lower-memory Sensitivity model."
-                ),
-            )
-
-        # 2) MXFP4 / NVFP4 (including mixed NVFP4+FP8 / MXFP4+FP8 checkpoints!) MUST be checked BEFORE pure FP8
-        if has_packed or has_u8_4bit or qmode in ("mxfp4", "nvfp4", "compressed-tensors"):
-            is_nv = (
-                qmode == "nvfp4"
-                or any(
-                    n.endswith((".scales", ".weight_scale")) and info.dtype in ma._FP8_DTYPES
-                    for n, info in tensors.items()
-                )
-                or any(
-                    n.endswith(".weight_packed")
-                    and (n[: -len(".weight_packed")] + ".weight_scale") in tensors
-                    and int(tensors[n[: -len(".weight_packed")] + ".weight_scale"].shape[-1]) * 16
-                    == int(tensors[n].shape[-1]) * 2
-                    for n in tensors
-                )
-            )
-            base_kind = "nvfp4" if is_nv else "mxfp4"
-            if has_fp8_weights:
-                kind = f"{base_kind}_fp8"
-                return SourceClassification(
-                    kind=kind,
-                    recommended_tier="transcode",
-                    allow_mivfp4=False,
-                    allow_transcode=True,
-                    allow_as_sensitivity=True,
-                    reason=(
-                        f"Mixed {base_kind.upper()} + FP8 source -> 4-bit layers transcode to "
-                        "mivfp4_e2m1_g64_s16_v1 and FP8 sensitive layers promote to isomorphic "
-                        "oq_affine_q8_g64_bf16_v1 (oq_nax_lane_g64_v2)."
-                    ),
-                )
-            return SourceClassification(
-                kind=base_kind,
-                recommended_tier="transcode",
-                allow_mivfp4=False,
-                allow_transcode=True,
-                allow_as_sensitivity=True,
-                reason=f"{base_kind.upper()} source -> eligible for fast lossless transcoding to mivfp4_e2m1_g64_s16_v1.",
-            )
-
-        # 3) Pure FP8 (blockwise / per-channel / per-tensor, E4M3FN / E4M3FNUZ / E5M2 / E5M2FNUZ)
-        if has_fp8_weights or qmode in ("fp8", "fbgemm_fp8", "finegrained_fp8", "quark"):
-            return SourceClassification(
-                kind="fp8",
-                recommended_tier="mivfp4e",
-                allow_mivfp4=True,
-                allow_transcode=False,
-                allow_as_sensitivity=True,
-                reason="FP8 source checkpoint -> eligible for MIVFP4e / MIVFP4 SpinQuant+W4A8 quantization.",
-            )
-
-        has_float = any(
-            n.endswith(".weight") and info.dtype in ("BF16", "F16", "F32")
-            for n, info in tensors.items()
-        )
-        if has_float:
-            return SourceClassification(
-                kind="full_precision",
-                recommended_tier="mivfp4e",
-                allow_mivfp4=True,
-                allow_transcode=False,
-                allow_as_sensitivity=False,
-                reason="Full-precision source -> eligible for MIVFP4e / MIVFP4 SpinQuant+W4A8 quantization.",
-            )
-        return SourceClassification(
-            kind="unsupported",
-            recommended_tier="blocked",
-            allow_mivfp4=False,
-            allow_transcode=False,
-            allow_as_sensitivity=False,
-            reason="Unrecognized weight tensor dtypes in source checkpoint.",
-        )
-    finally:
-        src.close()
 
 
 def simulate_apple10_a8_g64(x_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1171,7 +1173,10 @@ def _read_any_module_f32(
         return ma._dequantize_mxfp4_u8_f32(pu8, su8.reshape(rows, k // 32)).reshape(*p_t.shape[:-1], k)
 
     if w_name not in src.tensors:
-        raise KeyError(f"Module weight not found: {module}")
+        if module in src.tensors:
+            w_name = module
+        else:
+            raise KeyError(f"Module weight not found: {module}")
     s_name = (
         module + ".scales"
         if (module + ".scales") in src.tensors
@@ -1248,17 +1253,14 @@ def _qwen4_source(source):
 
 
 def _canonicalize_qwen4_source(source):
-    """Raw HF stores bare fused experts and shard_N; MLX uses modules and shards.N."""
-    if not _qwen4_source(source):
-        return
+    """Canonicalize raw HF bare fused/unstacked experts (e.g. Qwen3.5/3.6/3.8) and Engram shard_N."""
     for name in list(source.tensors):
-        new = re.sub(r"(\.ngram_embedding\.)shard_(\d+)\.", r"\1shards.\2.", name)
-        if name.endswith((".mlp.experts.down_proj", ".mlp.experts.gate_up_proj")):
-            new += ".weight"
+        new = ma._canonicalize_qwen4_tensor_name(name)
         if new != name:
             if new in source.tensors:
-                raise ValueError(f"Duplicate Qwen4 source tensor {new}")
-            source.tensors[new] = source.tensors.pop(name)
+                raise ValueError(f"Duplicate canonicalized source tensor {new}")
+            info = source.tensors.pop(name)
+            source.tensors[new] = replace(info, name=new) if hasattr(info, "name") else info
 
 
 def _int64_metadata(src, name):
@@ -1320,7 +1322,8 @@ def _calibrate_qwen4_ple(src, cfg, prefix, tokens, hyper, samples, keep):
         _int64_metadata(src, ep + key)
         for key in ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")
     ]
-    eos = int(cfg["eos_token_id"])
+    eos_raw = cfg.get("eos_token_id", 0)
+    eos = int(eos_raw[0] if isinstance(eos_raw, list | tuple) and eos_raw else (eos_raw or 0))
     history = np.full((len(tokens), n - 1), eos, dtype=np.int64)
     ids = np.empty((*tokens.shape, len(off)), dtype=np.int64)
     for t in range(tokens.shape[1]):
@@ -1428,14 +1431,21 @@ def _collect_streaming_calibration_activations(
     cal_src: ma.SafeTensorSource,
     token_batches: np.ndarray,
     *,
+    source_plan: ma.SourcePlan | None = None,
     progress_cb: ProgressCallback | None = None,
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
     """Stream 1 layer at a time to collect true per-projection activations & residual stream samples."""
-    text_cfg, _ = ma._normalize_model_config(cal_src.config)
+    _canonicalize_qwen4_source(cal_src)
+    plan = (
+        source_plan
+        if source_plan is not None
+        else ma.resolve_source_plan(cal_src.config, cal_src.tensors).require_valid()
+    )
+    text_cfg = plan.text_config
     norm_off = _detect_backbone_norm_offset(cal_src, text_cfg)
-    prefix = _detect_model_prefix(cal_src.tensors)
+    prefix = plan.backbone_prefix
     eps = float(text_cfg.get("rms_norm_eps", 1e-6))
-    num_layers = int(text_cfg.get("num_hidden_layers", 0))
+    num_layers = len(plan.layers)
     h = int(text_cfg.get("hidden_size", 0))
     q_heads = int(text_cfg.get("num_attention_heads", 1))
     kv_heads = int(text_cfg.get("num_key_value_heads", q_heads))
@@ -1444,18 +1454,8 @@ def _collect_streaming_calibration_activations(
     theta = float(rope_cfg.get("rope_theta", text_cfg.get("rope_theta", 10000.0)))
     prf = float(rope_cfg.get("partial_rotary_factor", text_cfg.get("partial_rotary_factor", 1.0)))
     rotary_dim = int(round(head_dim * prf)) // 2 * 2
-    layer_types = text_cfg.get("layer_types") or ["full_attention"] * num_layers
-    num_experts = int(
-        text_cfg.get("num_experts")
-        or text_cfg.get("n_routed_experts")
-        or text_cfg.get("num_local_experts")
-        or 0
-    )
     top_k = int(text_cfg.get("num_experts_per_tok") or text_cfg.get("top_k") or 8)
-    first_k_dense_replace = int(text_cfg.get("first_k_dense_replace") or 0)
-    is_mla = (text_cfg.get("kv_lora_rank") is not None) or any(
-        ".kv_a_proj_with_mqa." in ("." + n) for n in cal_src.tensors
-    )
+    is_mla = plan.is_mla
     kv_lora_rank = int(text_cfg.get("kv_lora_rank") or 0)
     q_lora_rank = int(text_cfg.get("q_lora_rank") or 0)
     qk_nope_head_dim = int(text_cfg.get("qk_nope_head_dim") or 0)
@@ -1466,11 +1466,11 @@ def _collect_streaming_calibration_activations(
     topk_group = int(text_cfg.get("topk_group") or 1)
     routed_scaling_factor = float(text_cfg.get("routed_scaling_factor") or text_cfg.get("route_scale") or 1.0)
     norm_topk_prob = bool(text_cfg.get("norm_topk_prob", True))
-    qwen4 = _qwen4_source(cal_src)
-    _canonicalize_qwen4_source(cal_src)
-    cal_moe_groups = ma.discover_moe_expert_groups(cal_src.tensors)
+    has_hc = plan.has_hyper_connections
+    cal_moe_groups = plan.moe_expert_groups
 
-    emb_w = _read_any_module_f32(cal_src, text_cfg, prefix + "embed_tokens")
+    emb_mod = str(plan.global_slots["embed_tokens"])
+    emb_w = _read_any_module_f32(cal_src, text_cfg, emb_mod)
     bsz, seq = token_batches.shape
     x = np.ascontiguousarray(emb_w[np.clip(token_batches, 0, emb_w.shape[0] - 1)], dtype=np.float32)  # [B, S, h]
     del emb_w
@@ -1484,7 +1484,7 @@ def _collect_streaming_calibration_activations(
     res_samples: list[np.ndarray] = [x.reshape(total_tok, h)[res_idx].copy()]
     act_map: dict[str, np.ndarray] = {}
 
-    for l_idx in range(num_layers):
+    for l_idx, layer_plan in enumerate(plan.layers):
         if progress_cb is not None:
             progress_cb(
                 "imatrix",
@@ -1492,11 +1492,15 @@ def _collect_streaming_calibration_activations(
                 f"Streaming calibration layer {l_idx + 1}/{num_layers}",
                 None,
             )
-        lp = f"{prefix}layers.{l_idx}."
-        if qwen4:
+        lp = str(layer_plan["prefix"])
+        l_slots: dict[str, str] = layer_plan["slots"]
+        attn_kind = str(layer_plan["attn_kind"])
+        mlp_kind = str(layer_plan["mlp_kind"])
+
+        if has_hc:
             if l_idx == 0:
                 hyper = np.repeat(x[..., None, :], int(text_cfg["hc_count"]), axis=-2)
-            if l_idx + 1 in text_cfg.get("ple_layer_ids", []):
+            if bool(layer_plan.get("has_ple")):
                 hyper = _calibrate_qwen4_ple(
                     cal_src, text_cfg, lp + "ple.", token_batches, hyper, act_map, keep_idx
                 )
@@ -1505,39 +1509,35 @@ def _collect_streaming_calibration_activations(
             )
             act_map[f"layer.{l_idx}.in_unit"] = x_in.reshape(total_tok, h)[keep_idx].copy()
         else:
-            in_norm_w = _load_tensor_f32(cal_src, lp + "input_layernorm.weight") + np.float32(norm_off)
+            in_norm_w = _load_tensor_f32(cal_src, l_slots["input_norm"]) + np.float32(norm_off)
             # Store unit-normalized pre-gamma input (since SpinQuant absorbs gamma into W_in!)
             x_in_unit = _rms_norm_f32(x, np.ones(h, dtype=np.float32), eps)
             act_map[f"layer.{l_idx}.in_unit"] = x_in_unit.reshape(total_tok, h)[keep_idx].copy()
             x_in = (x_in_unit * in_norm_w[None, None, :]).astype(np.float32)
             del x_in_unit, in_norm_w
 
-        l_kind = str(layer_types[l_idx]) if l_idx < len(layer_types) else ("mla_attention" if is_mla else "full_attention")
-        if is_mla or (lp + "self_attn.kv_a_proj_with_mqa.weight") in cal_src.tensors or (
-            lp + "self_attn.kv_a_proj_with_mqa.weight_packed"
-        ) in cal_src.tensors:
-            ap = lp + "self_attn."
-            if q_lora_rank > 0 and ((ap + "q_a_proj.weight") in cal_src.tensors or (ap + "q_a_proj.weight_packed") in cal_src.tensors):
-                w_qa = _read_any_module_f32(cal_src, text_cfg, ap + "q_a_proj")
-                g_qa = _load_tensor_f32(cal_src, ap + "q_a_layernorm.weight") + np.float32(norm_off)
-                w_qb = _read_any_module_f32(cal_src, text_cfg, ap + "q_b_proj")
+        if attn_kind == "mla_attention":
+            if "attn.q_a" in l_slots:
+                w_qa = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.q_a"])
+                g_qa = _load_tensor_f32(cal_src, l_slots["attn.q_a_norm"]) + np.float32(norm_off)
+                w_qb = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.q_b"])
                 q_lat = _rms_norm_f32(x_in @ w_qa.T, g_qa, eps)
-                act_map[ap + "q_b_proj"] = q_lat.reshape(total_tok, q_lora_rank)[keep_idx].copy()
+                act_map[l_slots["attn.q_b"]] = q_lat.reshape(total_tok, q_lora_rank)[keep_idx].copy()
                 q_full = (q_lat @ w_qb.T).reshape(bsz, seq, q_heads, qk_nope_head_dim + qk_rope_head_dim)
                 del w_qa, g_qa, w_qb, q_lat
             else:
-                wq = _read_any_module_f32(cal_src, text_cfg, ap + "q_proj")
+                wq = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.q"])
                 q_full = (x_in @ wq.T).reshape(bsz, seq, q_heads, qk_nope_head_dim + qk_rope_head_dim)
                 del wq
-            w_kva = _read_any_module_f32(cal_src, text_cfg, ap + "kv_a_proj_with_mqa")
-            g_kva = _load_tensor_f32(cal_src, ap + "kv_a_layernorm.weight") + np.float32(norm_off)
-            w_kvb = _read_any_module_f32(cal_src, text_cfg, ap + "kv_b_proj")
-            wo = _read_any_module_f32(cal_src, text_cfg, ap + "o_proj")
+            w_kva = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.kv_a"])
+            g_kva = _load_tensor_f32(cal_src, l_slots["attn.kv_a_norm"]) + np.float32(norm_off)
+            w_kvb = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.kv_b"])
+            wo = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.o"])
 
             kv_a = x_in @ w_kva.T
             c_kv = _rms_norm_f32(kv_a[..., :kv_lora_rank], g_kva, eps)
             k_pe = kv_a[..., kv_lora_rank:].reshape(bsz, seq, 1, qk_rope_head_dim)
-            act_map[ap + "kv_b_proj"] = c_kv.reshape(total_tok, kv_lora_rank)[keep_idx].copy()
+            act_map[l_slots["attn.kv_b"]] = c_kv.reshape(total_tok, kv_lora_rank)[keep_idx].copy()
             kv_b = (c_kv @ w_kvb.T).reshape(bsz, seq, q_heads, qk_nope_head_dim + v_head_dim)
             k_nope = kv_b[..., :qk_nope_head_dim]
             v_t = kv_b[..., qk_nope_head_dim:]
@@ -1546,7 +1546,6 @@ def _collect_streaming_calibration_activations(
             k_pe = _apply_rope_partial(k_pe, qk_rope_head_dim, theta)
             k_pe_rep = np.broadcast_to(k_pe, (bsz, seq, q_heads, qk_rope_head_dim))
 
-            # Full MLA attention (skip v_heads R_2 registration to preserve W_UK/W_UV matrix absorption!)
             q_cat = np.concatenate([q_nope, q_pe], axis=-1).transpose(0, 2, 1, 3)
             k_cat = np.concatenate([k_nope, k_pe_rep], axis=-1).transpose(0, 2, 1, 3)
             vh = v_t.transpose(0, 2, 1, 3)
@@ -1559,17 +1558,15 @@ def _collect_streaming_calibration_activations(
             probs = np.exp(scores)
             probs /= np.maximum(np.sum(probs, axis=-1, keepdims=True), np.float32(1e-12))
             attn_flat = (probs @ vh).transpose(0, 2, 1, 3).reshape(total_tok, q_heads * v_head_dim)
-            act_map[ap + "o_proj"] = attn_flat[keep_idx].copy()
+            act_map[l_slots["attn.o"]] = attn_flat[keep_idx].copy()
             delta = (attn_flat @ wo.T).reshape(bsz, seq, h)
             del w_kva, g_kva, w_kvb, wo, kv_a, c_kv, k_pe, kv_b, k_nope, v_t, q_full, q_nope, q_pe, q_cat, k_cat, vh, scores, probs, attn_flat
-        elif l_kind == "full_attention" or (lp + "self_attn.q_proj.weight") in cal_src.tensors or (
-            lp + "self_attn.q_proj.weight_packed"
-        ) in cal_src.tensors:
+        elif attn_kind in ("full_attention", "qsa_sparse_attention"):
             ap = lp + "self_attn."
-            wq = _read_any_module_f32(cal_src, text_cfg, ap + "q_proj")
-            wk = _read_any_module_f32(cal_src, text_cfg, ap + "k_proj")
-            wv = _read_any_module_f32(cal_src, text_cfg, ap + "v_proj")
-            wo = _read_any_module_f32(cal_src, text_cfg, ap + "o_proj")
+            wq = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.q"])
+            wk = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.k"])
+            wv = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.v"])
+            wo = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.o"])
 
             q_raw = x_in @ wq.T
             gated_q = q_raw.shape[-1] == 2 * q_heads * head_dim
@@ -1583,9 +1580,9 @@ def _collect_streaming_calibration_activations(
             v_t = (x_in @ wv.T).reshape(bsz, seq, kv_heads, head_dim)
             del wq, wk, wv, q_raw
 
-            if (ap + "q_norm.weight") in cal_src.tensors:
-                qn = _load_tensor_f32(cal_src, ap + "q_norm.weight") + np.float32(norm_off)
-                kn = _load_tensor_f32(cal_src, ap + "k_norm.weight") + np.float32(norm_off)
+            if "attn.q_norm" in l_slots and "attn.k_norm" in l_slots:
+                qn = _load_tensor_f32(cal_src, l_slots["attn.q_norm"]) + np.float32(norm_off)
+                kn = _load_tensor_f32(cal_src, l_slots["attn.k_norm"]) + np.float32(norm_off)
                 q_t = _rms_norm_f32(q_t, qn, eps)
                 k_t = _rms_norm_f32(k_t, kn, eps)
             q_t = _apply_rope_partial(q_t, rotary_dim, theta)
@@ -1597,12 +1594,11 @@ def _collect_streaming_calibration_activations(
             gqa_rep = max(1, q_heads // max(kv_heads, 1))
             k_rep = np.repeat(k_t, gqa_rep, axis=2) if gqa_rep > 1 else k_t
             v_rep = np.repeat(v_t, gqa_rep, axis=2) if gqa_rep > 1 else v_t
-            # [B, H, S, D]
             qh = q_t.transpose(0, 2, 1, 3)
             kh = k_rep.transpose(0, 2, 1, 3)
             vh = v_rep.transpose(0, 2, 1, 3)
             scores = (qh @ kh.transpose(0, 1, 3, 2)) * np.float32(1.0 / math.sqrt(float(head_dim)))
-            if qwen4:
+            if attn_kind == "qsa_sparse_attention":
                 causal = _qsa_calibration_mask(
                     cal_src, text_cfg, ap, x_in, rotary_dim, theta, act_map, keep_idx
                 )[:, None]
@@ -1612,31 +1608,30 @@ def _collect_streaming_calibration_activations(
             scores = scores - np.max(scores, axis=-1, keepdims=True)
             probs = np.exp(scores)
             probs /= np.maximum(np.sum(probs, axis=-1, keepdims=True), np.float32(1e-12))
-            attn_out = (probs @ vh).transpose(0, 2, 1, 3)  # [B, S, H, D]
+            attn_out = (probs @ vh).transpose(0, 2, 1, 3)
             if q_gate is not None:
                 attn_out = attn_out * _sigmoid_f32(q_gate)
             attn_flat = attn_out.reshape(total_tok, q_heads * head_dim)
-            act_map[ap + "o_proj"] = attn_flat[keep_idx].copy()
+            act_map[l_slots["attn.o"]] = attn_flat[keep_idx].copy()
             delta = (attn_flat @ wo.T).reshape(bsz, seq, h)
             del wo, q_t, k_t, v_t, k_rep, v_rep, qh, kh, vh, scores, probs, attn_out, attn_flat
         else:
-            gp = lp + "linear_attn."
             hk = int(text_cfg.get("linear_num_key_heads", 1))
             hv = int(text_cfg.get("linear_num_value_heads", 1))
             dk = int(text_cfg.get("linear_key_head_dim", 64))
             dv = int(text_cfg.get("linear_value_head_dim", 64))
             kern = int(text_cfg.get("linear_conv_kernel_dim", 4))
-            wqkv = _read_any_module_f32(cal_src, text_cfg, gp + "in_proj_qkv")
-            wz = _read_any_module_f32(cal_src, text_cfg, gp + "in_proj_z")
-            wa = _read_any_module_f32(cal_src, text_cfg, gp + "in_proj_a")
-            wb = _read_any_module_f32(cal_src, text_cfg, gp + "in_proj_b")
-            wout = _read_any_module_f32(cal_src, text_cfg, gp + "out_proj")
-            conv_w = _load_tensor_f32(cal_src, gp + "conv1d.weight").reshape(-1, kern)
-            dt_bias = _load_tensor_f32(cal_src, gp + "dt_bias")
-            a_log = _load_tensor_f32(cal_src, gp + "A_log")
-            gnorm = _load_tensor_f32(cal_src, gp + "norm.weight")
+            wqkv = _read_any_module_f32(cal_src, text_cfg, l_slots["gdn.qkv"])
+            wz = _read_any_module_f32(cal_src, text_cfg, l_slots["gdn.z"])
+            wa = _read_any_module_f32(cal_src, text_cfg, l_slots["gdn.a"])
+            wb = _read_any_module_f32(cal_src, text_cfg, l_slots["gdn.b"])
+            wout = _read_any_module_f32(cal_src, text_cfg, l_slots["gdn.out"])
+            conv_w = _load_tensor_f32(cal_src, l_slots["gdn.conv1d"]).reshape(-1, kern)
+            dt_bias = _load_tensor_f32(cal_src, l_slots["gdn.dt_bias"])
+            a_log = _load_tensor_f32(cal_src, l_slots["gdn.A_log"])
+            gnorm = _load_tensor_f32(cal_src, l_slots["gdn.norm"])
 
-            qkv = x_in @ wqkv.T  # [B, S, C]
+            qkv = x_in @ wqkv.T
             z = (x_in @ wz.T).reshape(bsz, seq, hv, dv)
             a_proj = x_in @ wa.T
             b_proj = x_in @ wb.T
@@ -1644,7 +1639,7 @@ def _collect_streaming_calibration_activations(
             qkv_pad = np.pad(qkv, ((0, 0), (kern - 1, 0), (0, 0)))
             conv_out = sum(qkv_pad[:, k_i : k_i + seq, :] * conv_w[:, k_i][None, None, :] for k_i in range(kern))
             conv_act = _silu_f32(conv_out)
-            if qwen4:
+            if has_hc:
                 q0 = conv_act[:, :, : hk * dk].reshape(bsz, seq, hk, dk)
                 k0 = conv_act[:, :, hk * dk : 2 * hk * dk].reshape(bsz, seq, hk, dk)
                 q_g = q0 / np.sqrt(np.sum(q0 * q0, axis=-1, keepdims=True) + 1e-6) / np.sqrt(np.float32(dk))
@@ -1676,15 +1671,15 @@ def _collect_streaming_calibration_activations(
                 rec[:, t_i, :, :] = np.einsum("bhvk,bhk->bhv", state, q_gv[:, t_i, :, :])
             gate_z = (
                 _sigmoid_f32(z)
-                if qwen4 and text_cfg.get("output_gate_type", "sigmoid") == "sigmoid"
+                if has_hc and text_cfg.get("output_gate_type", "sigmoid") == "sigmoid"
                 else _silu_f32(z)
             )
             gdn_pre = (_rms_norm_f32(rec, gnorm, eps) * gate_z).reshape(total_tok, hv * dv)
-            act_map[gp + "out_proj"] = gdn_pre[keep_idx].copy()
+            act_map[l_slots["gdn.out"]] = gdn_pre[keep_idx].copy()
             delta = (gdn_pre @ wout.T).reshape(bsz, seq, h)
-            del wout, qkv, z, a_proj, b_proj, qkv_pad, conv_out, conv_act, q_g, k_g, v_g, q_gv, k_gv, state, rec, gdn_pre
+            del wout, qkv, z, a_proj, a_log, dt_bias, gnorm, conv_w, b_proj, qkv_pad, conv_out, conv_act, q_g, k_g, v_g, q_gv, k_gv, state, rec, gdn_pre
 
-        if qwen4:
+        if has_hc:
             hyper += delta[..., None, :] * inject[..., None]
             x_post, inject = _calibrate_qwen4_hc(
                 cal_src, text_cfg, lp + "mlp_hyper_connection.", hyper, act_map, keep_idx
@@ -1695,42 +1690,39 @@ def _collect_streaming_calibration_activations(
             del delta, x_in
             res_samples.append(x.reshape(total_tok, h)[res_idx].copy())
 
-            post_norm_w = _load_tensor_f32(cal_src, lp + "post_attention_layernorm.weight") + np.float32(
-                norm_off
-            )
+            post_norm_w = _load_tensor_f32(cal_src, l_slots["post_norm"]) + np.float32(norm_off)
             x_post_unit = _rms_norm_f32(x, np.ones(h, dtype=np.float32), eps)
             act_map[f"layer.{l_idx}.post_unit"] = x_post_unit.reshape(total_tok, h)[keep_idx].copy()
             x_post = (x_post_unit * post_norm_w[None, None, :]).astype(np.float32)
             del x_post_unit, post_norm_w
-        mp = lp + "mlp."
 
-        is_dense_mlp = (
-            num_experts == 0
-            or l_idx < first_k_dense_replace
-            or (mp + "gate_proj.weight") in cal_src.tensors
-            or (mp + "gate_proj.weight_packed") in cal_src.tensors
-        )
-        if is_dense_mlp:
-            wg = _read_any_module_f32(cal_src, text_cfg, mp + "gate_proj")
-            wu = _read_any_module_f32(cal_src, text_cfg, mp + "up_proj")
-            wd = _read_any_module_f32(cal_src, text_cfg, mp + "down_proj")
+        if mlp_kind == "dense":
+            wg = _read_any_module_f32(cal_src, text_cfg, l_slots["mlp.gate"])
+            wu = _read_any_module_f32(cal_src, text_cfg, l_slots["mlp.up"])
+            wd = _read_any_module_f32(cal_src, text_cfg, l_slots["mlp.down"])
             prod = _silu_f32(x_post @ wg.T) * (x_post @ wu.T)
             prod_flat = prod.reshape(total_tok, -1)
-            act_map[mp + "down_proj"] = prod_flat[keep_idx].copy()
+            act_map[l_slots["mlp.down"]] = prod_flat[keep_idx].copy()
             mlp_out = (prod_flat @ wd.T).reshape(bsz, seq, h)
             del wg, wu, wd, prod, prod_flat
         else:
-            w_router = _read_any_module_f32(cal_src, text_cfg, mp + "gate")
-            w_eg = _read_any_module_f32(cal_src, text_cfg, mp + "switch_mlp.gate_proj", moe_groups=cal_moe_groups)
-            w_eu = _read_any_module_f32(cal_src, text_cfg, mp + "switch_mlp.up_proj", moe_groups=cal_moe_groups)
-            w_ed = _read_any_module_f32(cal_src, text_cfg, mp + "switch_mlp.down_proj", moe_groups=cal_moe_groups)
+            w_router = _read_any_module_f32(cal_src, text_cfg, l_slots["moe.router"])
+            w_eg = _read_any_module_f32(
+                cal_src, text_cfg, l_slots["moe.expert_gate"], moe_groups=cal_moe_groups
+            )
+            w_eu = _read_any_module_f32(
+                cal_src, text_cfg, l_slots["moe.expert_up"], moe_groups=cal_moe_groups
+            )
+            w_ed = _read_any_module_f32(
+                cal_src, text_cfg, l_slots["moe.expert_down"], moe_groups=cal_moe_groups
+            )
             xp_flat = x_post.reshape(total_tok, h)
-            r_logits = xp_flat @ w_router.T  # [T, E]
+            r_logits = xp_flat @ w_router.T
             k_eff = min(top_k, r_logits.shape[1])
-            corr_bias_key = mp + "gate.e_score_correction_bias"
-            if scoring_func == "sigmoid" or corr_bias_key in cal_src.tensors:
+            corr_bias_key = l_slots.get("moe.router_corr_bias")
+            if scoring_func == "sigmoid" or corr_bias_key is not None:
                 r_scores = _sigmoid_f32(r_logits)
-                if corr_bias_key in cal_src.tensors:
+                if corr_bias_key is not None:
                     e_bias = _load_tensor_f32(cal_src, corr_bias_key)
                     choice_scores = r_scores + e_bias[None, :]
                 else:
@@ -1768,30 +1760,24 @@ def _collect_streaming_calibration_activations(
                 pe = _silu_f32(xe @ w_eg[e_id].T) * (xe @ w_eu[e_id].T)
                 routed_out[hit_tok] += (pe @ w_ed[e_id].T) * top_sc[hit_tok, hit_slot][:, None]
             del w_router, w_eg, w_eu, w_ed
-            for sh_pfx in ("shared_expert", "shared_experts"):
-                if (mp + f"{sh_pfx}.gate_proj.weight") in cal_src.tensors or (
-                    mp + f"{sh_pfx}.gate_proj.weight_packed"
-                ) in cal_src.tensors:
-                    w_sg = _read_any_module_f32(cal_src, text_cfg, mp + f"{sh_pfx}.gate_proj")
-                    w_su = _read_any_module_f32(cal_src, text_cfg, mp + f"{sh_pfx}.up_proj")
-                    w_sd = _read_any_module_f32(cal_src, text_cfg, mp + f"{sh_pfx}.down_proj")
-                    s_prod = _silu_f32(xp_flat @ w_sg.T) * (xp_flat @ w_su.T)
-                    act_map[mp + f"{sh_pfx}.down_proj"] = s_prod[keep_idx].copy()
-                    sh_out = s_prod @ w_sd.T
-                    del w_sg, w_su, w_sd, s_prod
-                    if (mp + "shared_expert_gate.weight") in cal_src.tensors or (
-                        mp + "shared_expert_gate.weight_packed"
-                    ) in cal_src.tensors:
-                        w_seg = _read_any_module_f32(cal_src, text_cfg, mp + "shared_expert_gate")
-                        sh_out = sh_out * _sigmoid_f32(xp_flat @ w_seg.T)
-                        del w_seg
-                    routed_out += sh_out
-                    del sh_out
-                    break
+            if "moe.shared_gate_proj" in l_slots:
+                w_sg = _read_any_module_f32(cal_src, text_cfg, l_slots["moe.shared_gate_proj"])
+                w_su = _read_any_module_f32(cal_src, text_cfg, l_slots["moe.shared_up_proj"])
+                w_sd = _read_any_module_f32(cal_src, text_cfg, l_slots["moe.shared_down_proj"])
+                s_prod = _silu_f32(xp_flat @ w_sg.T) * (xp_flat @ w_su.T)
+                act_map[l_slots["moe.shared_down_proj"]] = s_prod[keep_idx].copy()
+                sh_out = s_prod @ w_sd.T
+                del w_sg, w_su, w_sd, s_prod
+                if "moe.shared_gate" in l_slots:
+                    w_seg = _read_any_module_f32(cal_src, text_cfg, l_slots["moe.shared_gate"])
+                    sh_out = sh_out * _sigmoid_f32(xp_flat @ w_seg.T)
+                    del w_seg
+                routed_out += sh_out
+                del sh_out
             mlp_out = routed_out.reshape(bsz, seq, h)
             del routed_out
 
-        if qwen4:
+        if has_hc:
             hyper += mlp_out[..., None, :] * inject[..., None]
             x = hyper.mean(axis=-2)
         else:
@@ -1803,7 +1789,7 @@ def _collect_streaming_calibration_activations(
 
     x_final_unit = (
         _calibrate_qwen4_hc(cal_src, text_cfg, prefix + "hyper_connection_mixer.", hyper, act_map, keep_idx)[0]
-        if qwen4
+        if has_hc
         else _rms_norm_f32(x, np.ones(h, dtype=np.float32), eps)
     )
     act_map["final_unit"] = x_final_unit.reshape(total_tok, h)[keep_idx].copy()
@@ -1897,6 +1883,7 @@ def estimate_mivfp4_job(
     tier: str = "mivfp4e",
     closed_loop: bool = True,
     preserve_mtp: bool = False,
+    strip_non_text: bool = False,
     sensitivity_model_path: str = "",
     dflash2_quant: str | None = None,
 ) -> dict[str, Any]:
@@ -1960,72 +1947,70 @@ def estimate_mivfp4_job(
 
     is_transcode = cls.kind in ("mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8")
     eff_tier = "transcode" if is_transcode else tier
-    src = ma.SafeTensorSource(mdir, None)
-    try:
-        _canonicalize_qwen4_source(src)
-        fixed_bytes = 0
-        quant_weights = 0
-        ple_weights = 0
-        q8_prot_weights = 0
-        for name, info in src.tensors.items():
-            if ma._is_non_text_tensor_name(name):
-                continue
-            if not preserve_mtp and ma._is_mtp_object_name(name):
-                continue
-            if name.endswith(
-                (
-                    ".scales",
-                    ".biases",
-                    ".weight_scale",
-                    ".weight_scale_inv",
-                    ".weight_scale_2",
-                    ".weight_global_scale",
-                    ".weight_shape",
-                    *ma._IGNORED_RUNTIME_SCALE_SUFFIXES,
+    _, hdr_tensors = ma._read_checkpoint_headers_fast(mdir)
+    fixed_bytes = 0
+    quant_weights = 0
+    ple_weights = 0
+    q8_prot_weights = 0
+    for name, info in hdr_tensors.items():
+        if ma._is_non_text_tensor_name(name):
+            if not strip_non_text:
+                fixed_bytes += ma.product(info.shape) * (8 if info.dtype == "I64" else 2)
+            continue
+        if not preserve_mtp and ma._is_mtp_object_name(name):
+            continue
+        if name.endswith(
+            (
+                ".scales",
+                ".biases",
+                ".weight_scale",
+                ".weight_scale_inv",
+                ".weight_scale_2",
+                ".weight_global_scale",
+                ".weight_shape",
+                *ma._IGNORED_RUNTIME_SCALE_SUFFIXES,
+            )
+        ):
+            continue
+        if name.endswith((".weight", ".weight_packed")) and len(info.shape) >= 2 and ".conv1d." not in name:
+            mod = name[: -len(".weight_packed")] if name.endswith(".weight_packed") else name[: -len(".weight")]
+            use = ma.infer_weight_use(mod)
+            k = int(info.shape[-1]) * (2 if name.endswith(".weight_packed") or info.dtype in ("U8", "I8") else 1)
+            n_w = ma.product(info.shape[:-1]) * ma.align_up(k, 64)
+            if use == "qwen4_ple_ngram":
+                raw_n = (
+                    ma.product(hdr_tensors[mod + ".scales"].shape) * 32
+                    if info.dtype == "U32"
+                    else ma.product(info.shape)
                 )
-            ):
-                continue
-            if name.endswith((".weight", ".weight_packed")) and len(info.shape) >= 2 and ".conv1d." not in name:
-                mod = name[: -len(".weight_packed")] if name.endswith(".weight_packed") else name[: -len(".weight")]
-                use = ma.infer_weight_use(mod)
-                k = int(info.shape[-1]) * (2 if name.endswith(".weight_packed") or info.dtype in ("U8", "I8") else 1)
-                n_w = ma.product(info.shape[:-1]) * ma.align_up(k, 64)
-                if use == "qwen4_ple_ngram":
-                    raw_n = (
-                        ma.product(src.tensors[mod + ".scales"].shape) * 32
-                        if info.dtype == "U32"
-                        else ma.product(info.shape)
-                    )
-                    ple_weights += raw_n
-                    fixed_bytes += raw_n * 5 // 8
-                elif use == "embedding":
-                    if k >= 64:
-                        quant_weights += n_w
-                    else:
-                        fixed_bytes += n_w * 2
-                elif (
-                    eff_tier == "mivfp4e"
-                    and (
-                        use
-                        in (
-                            "moe_router",
-                            "moe_shared_gate",
-                            "mla_q_a",
-                            "mla_kv_a",
-                            "qwen4_ple_proj",
-                            "qwen4_qsa_indexer",
-                        )
-                        or use.startswith("qwen4_hc_")
-                    )
-                ) or (cls.kind in ("mxfp4_fp8", "nvfp4_fp8") and info.dtype in ma._FP8_DTYPES):
-                    q8_prot_weights += n_w
+                ple_weights += raw_n
+                fixed_bytes += raw_n * 5 // 8
+            elif use == "embedding":
+                if k >= 64:
                     quant_weights += n_w
                 else:
-                    quant_weights += n_w
+                    fixed_bytes += n_w * 2
+            elif (
+                eff_tier == "mivfp4e"
+                and (
+                    use
+                    in (
+                        "moe_router",
+                        "moe_shared_gate",
+                        "mla_q_a",
+                        "mla_kv_a",
+                        "qwen4_ple_proj",
+                        "qwen4_qsa_indexer",
+                    )
+                    or use.startswith("qwen4_hc_")
+                )
+            ) or (cls.kind in ("mxfp4_fp8", "nvfp4_fp8") and info.dtype in ma._FP8_DTYPES):
+                q8_prot_weights += n_w
+                quant_weights += n_w
             else:
-                fixed_bytes += ma.product(info.shape) * (8 if info.dtype == "I64" else 2)
-    finally:
-        src.close()
+                quant_weights += n_w
+        else:
+            fixed_bytes += ma.product(info.shape) * (8 if info.dtype == "I64" else 2)
 
     if quant_weights <= 0:
         eff_bpw = 4.50
@@ -2076,6 +2061,400 @@ def estimate_mivfp4_job(
     }
 
 
+def plan_mivfp4_encode(
+    source_dir_or_headers: Path | str | dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
+    tier: str = "mivfp4e",
+    closed_loop: bool = True,
+    target_bpw: float = 4.52,
+    preserve_mtp: bool | None = None,
+    strip_non_text: bool = False,
+    sensitivity_model_path: str | Path | None = None,
+    dflash2_dir: Path | str | None = None,
+    dflash2_quant: str = "bf16",
+    fwht64: bool | None = None,
+    fwht64_o_proj: bool = True,
+    fwht64_gdn_out: bool = False,
+    nax_pretile: bool = True,
+    force_requant_mivfp4: bool = False,
+    source_plan: ma.SourcePlan | None = None,
+) -> dict[str, Any]:
+    """Zero-weight (<50 ms) Pass 0 + Pass 1 + Pass 2 encoder dry-run preflight & layout planner."""
+    t0 = time.perf_counter()
+    src_path_str = ""
+    if isinstance(source_dir_or_headers, dict):
+        if config is None:
+            raise ValueError("config is required when source_dir_or_headers is a header dict")
+        raw_cfg = config
+        raw_headers = (
+            source_plan.canonical_tensors
+            if source_plan is not None
+            else ma.coerce_tensor_headers(source_dir_or_headers)[0]
+        )
+        cls = classify_mivfp4_headers(raw_cfg, raw_headers)
+    else:
+        src_dir = Path(source_dir_or_headers).expanduser().resolve()
+        src_path_str = str(src_dir)
+        cls = classify_mivfp4_source(src_dir)
+        if cls.kind == "miv" or cls.kind == "unsupported":
+            raise ValueError(cls.reason or f"Unsupported source checkpoint '{src_dir}'")
+        raw_cfg, raw_headers = ma._read_checkpoint_headers_fast(src_dir)
+        raw_headers, _ = ma.coerce_tensor_headers(raw_headers)
+
+    if cls.kind == "oq_affine" and not force_requant_mivfp4:
+        raise ValueError(cls.reason)
+    if cls.kind not in ("dflash2", "full_precision", "fp8", "mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8") and not (
+        cls.kind == "oq_affine" and force_requant_mivfp4
+    ):
+        raise ValueError(cls.reason or "Unsupported source checkpoint")
+
+    src_plan = (
+        source_plan.require_valid()
+        if source_plan is not None
+        else ma.resolve_source_plan(
+            raw_cfg,
+            raw_headers,
+            strip_non_text=strip_non_text,
+            preserve_mtp=preserve_mtp,
+        ).require_valid()
+    )
+
+    if cls.kind == "dflash2":
+        if dflash2_quant not in ma._DFLASH2_QUANT_CHOICES:
+            raise ValueError(f"Unsupported dflash2_quant {dflash2_quant!r}")
+        comp_objs = Counter({"speculative": len(src_plan.direct_tensors)})
+        return {
+            "schema": "miv-encoder-dry-run-v1",
+            "source_dir": src_path_str,
+            "source_kind": "dflash2",
+            "route": f"dflash2_{dflash2_quant}",
+            "valid": True,
+            "source_plan": src_plan.summary_dict(),
+            "pass1_calibration": {"enabled": False, "validated": True, "layers": 0},
+            "pass2_artifact": {
+                "object_count": len(src_plan.direct_tensors),
+                "component_object_counts": dict(comp_objs),
+            },
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    if tier not in ("mivfp4e", "mivfp4", "transcode"):
+        raise ValueError(f"Invalid MIVFP4 tier {tier!r}; expected 'mivfp4e', 'mivfp4', or 'transcode'")
+    is_transcode = cls.kind in ("mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8")
+    if (tier == "transcode") and not is_transcode and not force_requant_mivfp4:
+        raise ValueError(
+            f"Fast lossless transcoding requires an MXFP4 / NVFP4 (or mixed +FP8) source, got {cls.kind!r}."
+        )
+    route = "transcode" if (is_transcode or tier == "transcode") else tier
+    eff_fwht64 = (False if route == "transcode" else True) if fwht64 is None else bool(fwht64)
+
+    text_cfg = src_plan.text_config
+    prefix = src_plan.backbone_prefix
+    h = int(text_cfg.get("hidden_size", 0))
+    vocab = int(text_cfg.get("vocab_size", 0))
+    num_layers = len(src_plan.layers)
+    has_hc = src_plan.has_hyper_connections
+    r1_will_apply = bool(
+        route != "transcode" and closed_loop and not has_hc and h >= 16 and num_layers > 0 and vocab > 0
+    )
+    cal_will_run = bool(route != "transcode" and (r1_will_apply or (has_hc and closed_loop)))
+
+    # Validate prequantized PLE shards if present
+    for mod, mspec in src_plan.linear_modules.items():
+        if mspec["use"] == "qwen4_ple_ngram":
+            if int(mspec["raw_shape"][-1]) % 32 != 0:
+                raise ValueError(f"PLE shard {mod} width {mspec['raw_shape'][-1]} must be divisible by 32")
+            w_t = src_plan.canonical_tensors.get(mspec.get("weight_tensor", mod + ".weight"))
+            if w_t is not None and w_t.dtype == "U32":
+                bits, gs, _ = ma._infer_module_affine_spec(
+                    raw_cfg,
+                    text_cfg,
+                    mod,
+                    w_t,
+                    src_plan.canonical_tensors[mod + ".scales"],
+                    src_plan.canonical_tensors[mod + ".biases"],
+                )
+                if bits != 4 or gs != 32:
+                    raise ValueError(f"Unsupported prequantized PLE shard {mod}: bits={bits}, gs={gs}")
+
+    # Validate sensitivity model headers (if supplied) for Pass 1 calibration parity
+    sens_summary: dict[str, Any] | None = None
+    if cal_will_run and sensitivity_model_path and Path(sensitivity_model_path).is_dir():
+        s_cfg, s_hdrs = ma._read_checkpoint_headers_fast(Path(sensitivity_model_path))
+        s_plan = ma.resolve_source_plan(s_cfg, s_hdrs).require_valid()
+        if len(s_plan.layers) != num_layers:
+            raise ValueError(
+                f"Sensitivity model layer count ({len(s_plan.layers)}) disagrees with source ({num_layers})"
+            )
+        sens_summary = s_plan.summary_dict()
+
+    # Validate companion DFlash2 headers (if supplied)
+    dflash_summary: dict[str, Any] | None = None
+    if dflash2_dir is not None:
+        df_cfg, df_hdrs = ma._read_checkpoint_headers_fast(Path(dflash2_dir))
+        df_plan = ma.resolve_source_plan(df_cfg, df_hdrs).require_valid()
+        dflash_summary = df_plan.summary_dict()
+
+    # Build Pass 2 planned object specs (mirrors _quantize_to_mivfp4_body / transcode_to_mivfp4)
+    linear_specs = dict(src_plan.linear_modules)
+    direct_specs = dict(src_plan.direct_tensors)
+    for name, dspec in list(direct_specs.items()):
+        if (
+            dspec.get("is_embed")
+            and r1_will_apply
+            and dspec.get("component") == "text"
+            and dspec["raw_shape"][-1] == h
+            and bool(text_cfg.get("tie_word_embeddings"))
+            and src_plan.lm_head_module is None
+        ):
+            linear_specs["lm_head"] = {
+                "kind": "tied_embed",
+                "component": "text",
+                "use": "lm_head",
+                "quant_kind": dspec.get("quant_kind", "float"),
+                "raw_shape": dspec["raw_shape"],
+                "weight_tensor": name,
+                "source_tensors": [name],
+            }
+    if has_hc:
+        for pid in src_plan.ple_layer_ids:
+            ws_name = prefix + f"layers.{pid - 1}.ple.ple_embedding.ngram_embedding.weight_scale"
+            if ws_name not in direct_specs:
+                direct_specs[ws_name] = {
+                    "component": "text",
+                    "raw_shape": (1,),
+                    "src_dtype": "BF16",
+                    "unit_scale": True,
+                    "is_embed": False,
+                    "source_tensors": [
+                        prefix + f"layers.{pid - 1}.ple.ple_embedding.ngram_embedding.shards.0.weight"
+                    ],
+                }
+
+    coupled_pad_map = ma._discover_coupled_ffn_pad64_map(
+        {m: tuple(int(x) for x in s["raw_shape"]) for m, s in linear_specs.items()}
+    )
+    prot_q8_uses = {
+        "moe_router",
+        "moe_shared_gate",
+        "mla_q_a",
+        "mla_kv_a",
+        "qwen4_ple_proj",
+        "qwen4_qsa_indexer",
+    }
+    comp_obj_counts: Counter[str] = Counter()
+    fmt_hist: Counter[str] = Counter()
+    lay_hist: Counter[str] = Counter()
+    cursor = 0
+    pretiled_count = 0
+    fwht64_count = 0
+    binding_count = 0
+
+    all_items: list[tuple[str, str]] = [("direct", k) for k in direct_specs] + [
+        ("linear", k) for k in linear_specs
+    ]
+    all_items.sort(key=lambda pair: pair[1])
+    for item_kind, name in all_items:
+        comp = ma.classify_component_name(name)
+        comp_obj_counts[comp] += 1
+        if item_kind == "direct":
+            dspec = direct_specs[name]
+            eff_shape = tuple(int(d) for d in dspec["raw_shape"])
+            src_dt = str(dspec["src_dtype"])
+            if (
+                route != "transcode"
+                and dspec.get("is_embed")
+                and len(eff_shape) == 2
+                and int(eff_shape[-1]) >= 64
+            ):
+                fmt_id = "mivfp4_gauss_g64_s16_v1"
+                target_lay = "mivfp4_rowsplit_g64_v1"
+                padded_k: int | None = ma.align_up(int(eff_shape[-1]), 64)
+                plane_sizes = ma._plan_plane_specs(fmt_id, target_lay, eff_shape, padded_k)
+                binding_count += 1
+            elif route == "transcode" and dspec.get("is_embed") and len(eff_shape) == 2 and int(eff_shape[-1]) >= 64:
+                qkind_e = str(dspec.get("quant_kind", "float"))
+                fmt_id = (
+                    "oq_affine_q8_g64_bf16_v1"
+                    if qkind_e in ("affine", "fp8")
+                    else ("mivfp4_e2m1_g64_s16_v1" if qkind_e in ("nvfp4", "mxfp4") else "mivfp4_gauss_g64_s16_v1")
+                )
+                target_lay = "oq_rowsplit_k128_v1" if fmt_id.startswith("oq_affine_") else "mivfp4_rowsplit_g64_v1"
+                padded_k = ma.align_up(int(eff_shape[-1]), 128 if fmt_id.startswith("oq_affine_") else 64)
+                plane_sizes = ma._plan_plane_specs(fmt_id, target_lay, eff_shape, padded_k)
+                binding_count += 1
+            else:
+                keep_i64 = src_dt == "I64" and name.endswith(
+                    (
+                        ".ple_embedding.layer_multipliers",
+                        ".ple_embedding.ngram_heads_offsets",
+                        ".ple_embedding.ngram_heads_vocab_sizes",
+                    )
+                )
+                keep_f32 = (
+                    src_dt == "F32"
+                    and not ma._is_non_text_tensor_name(name)
+                    and not name.endswith(".ple_embedding.ngram_embedding.weight_scale")
+                    and not (name.endswith("layernorm.weight") or name == (prefix + "norm.weight"))
+                )
+                fmt_id = (
+                    "direct_i64_v1"
+                    if keep_i64
+                    else ("direct_f32_v1" if keep_f32 else "direct_bf16_v1")
+                )
+                target_lay = "contiguous_le_v1"
+                padded_k = None
+                nbytes = ma.product(eff_shape) * (8 if keep_i64 else (4 if keep_f32 else 2))
+                plane_sizes = [("data", nbytes)]
+        else:
+            lspec = linear_specs[name]
+            raw_shape = tuple(int(d) for d in lspec["raw_shape"])
+            pad_rule = coupled_pad_map.get(name)
+            if pad_rule is not None:
+                axis_role, _, f_pad = pad_rule
+                eff_shape = (
+                    (*raw_shape[:-2], f_pad, raw_shape[-1])
+                    if axis_role == "out"
+                    else (*raw_shape[:-1], f_pad)
+                )
+            else:
+                eff_shape = raw_shape
+            use = ma.infer_weight_use(name)
+            qkind = str(lspec.get("quant_kind", "float"))
+            is_prot_q8 = (
+                (
+                    route == "mivfp4e"
+                    and len(eff_shape) == 2
+                    and (use in prot_q8_uses or use.startswith("qwen4_hc_"))
+                )
+                or (route == "transcode" and qkind in ("fp8", "affine"))
+            )
+            is_lm_head_q4 = (
+                route != "transcode"
+                and not is_prot_q8
+                and use == "lm_head"
+                and len(eff_shape) == 2
+                and (int(eff_shape[-1]) % 64) == 0
+            )
+            if use == "qwen4_ple_ngram":
+                fmt_id = "oq_affine_q4_g32_bf16_v1"
+                target_lay = "oq_rowsplit_k32_v1"
+                padded_k = int(eff_shape[-1])
+                do_rot = False
+            elif is_prot_q8 or is_lm_head_q4:
+                fmt_id = "oq_affine_q8_g64_bf16_v1" if is_prot_q8 else "oq_affine_q4_g64_bf16_v1"
+                base_lay = "oq_rowsplit_k128_v1" if len(eff_shape) == 2 else "oq_expert_rowsplit_k128_v1"
+                target_lay, did_pt = ma._target_layout_for_object(
+                    name,
+                    fmt_id,
+                    base_lay,
+                    eff_shape,
+                    nax_pretile=nax_pretile,
+                    artifact_version=ma.VERSION_V2,
+                    is_embedding=False,
+                )
+                if (
+                    target_lay == base_lay
+                    and nax_pretile
+                    and len(eff_shape) == 2
+                    and use not in ("moe_router", "moe_shared_gate", "qwen4_hc_inject")
+                ):
+                    target_lay, did_pt = "oq_nax_lane_g64_v2", True
+                if did_pt:
+                    pretiled_count += 1
+                padded_k = (
+                    ma.align_up(int(eff_shape[-1]), 64)
+                    if target_lay == "oq_nax_lane_g64_v2"
+                    else ma.align_up(int(eff_shape[-1]), 128)
+                )
+                do_rot = ma.is_fwht64_eligible(
+                    name,
+                    eff_shape,
+                    fmt_id,
+                    profile="oq_affine",
+                    fwht64=eff_fwht64,
+                    fwht64_o_proj=fwht64_o_proj,
+                    fwht64_gdn_out=fwht64_gdn_out,
+                    allow_pad64=(target_lay == "oq_nax_lane_g64_v2"),
+                )
+            else:
+                fmt_id = (
+                    "mivfp4_e2m1_g64_s16_v1"
+                    if (route == "transcode" and qkind in ("nvfp4", "mxfp4"))
+                    else "mivfp4_gauss_g64_s16_v1"
+                )
+                base_lay = (
+                    "mivfp4_rowsplit_g64_v1"
+                    if len(eff_shape) == 2
+                    else "mivfp4_expert_rowsplit_g64_v1"
+                )
+                target_lay, did_pt = ma._target_layout_for_object(
+                    name,
+                    fmt_id,
+                    base_lay,
+                    eff_shape,
+                    nax_pretile=nax_pretile,
+                    artifact_version=ma.VERSION_V2,
+                    is_embedding=False,
+                )
+                if did_pt:
+                    pretiled_count += 1
+                padded_k = ma.align_up(int(eff_shape[-1]), 64)
+                do_rot = ma.is_fwht64_eligible(
+                    name,
+                    eff_shape,
+                    fmt_id,
+                    profile="oq_affine",
+                    fwht64=eff_fwht64,
+                    fwht64_o_proj=fwht64_o_proj,
+                    fwht64_gdn_out=fwht64_gdn_out,
+                    allow_pad64=True,
+                )
+            if do_rot:
+                fwht64_count += 1
+            plane_sizes = ma._plan_plane_specs(fmt_id, target_lay, eff_shape, padded_k)
+            binding_count += 1
+
+        fmt_hist[fmt_id] += 1
+        lay_hist[target_lay] += 1
+        cursor = ma.align_up(cursor, ma.OBJECT_ALIGNMENT)
+        for _, p_bytes in plane_sizes:
+            cursor = ma.align_up(cursor, ma.PLANE_ALIGNMENT)
+            cursor += p_bytes
+
+    return {
+        "schema": "miv-encoder-dry-run-v1",
+        "source_dir": src_path_str,
+        "source_kind": cls.kind,
+        "route": route,
+        "target_bpw": float(target_bpw),
+        "valid": True,
+        "source_plan": src_plan.summary_dict(),
+        "sensitivity_source_plan": sens_summary,
+        "companion_dflash2_plan": dflash_summary,
+        "pass1_calibration": {
+            "enabled": cal_will_run,
+            "spinquant_r1": r1_will_apply,
+            "validated": True,
+            "layers": num_layers,
+        },
+        "pass2_artifact": {
+            "container_version": ma.VERSION_V2,
+            "object_count": len(all_items),
+            "binding_count": binding_count,
+            "pretiled_objects": pretiled_count,
+            "fwht64_objects": fwht64_count,
+            "coupled_ffn_padded_modules": len(coupled_pad_map),
+            "base_payload_bytes": cursor,
+            "component_object_counts": dict(sorted(comp_obj_counts.items())),
+            "format_histogram": dict(sorted(fmt_hist.items())),
+            "layout_histogram": dict(sorted(lay_hist.items())),
+        },
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+    }
+
+
 def quantize_to_mivfp4(
     source_dir: Path | str,
     output_path: Path | str,
@@ -2085,6 +2464,7 @@ def quantize_to_mivfp4(
     closed_loop: bool = True,
     target_bpw: float = 4.52,
     preserve_mtp: bool | None = None,
+    strip_non_text: bool = False,
     sensitivity_model_path: str | Path | None = None,
     dflash2_dir: Path | str | None = None,
     dflash2_output: Path | str | None = None,
@@ -2109,6 +2489,24 @@ def quantize_to_mivfp4(
     out_target = Path(output_path).expanduser().resolve()
     emit_model_dir = out_target.suffix.lower() not in (".miv", ".omlxm5")
     art_out = (out_target / "model.miv") if emit_model_dir else out_target
+
+    # Mandatory <50 ms zero-I/O structural preflight (Pass 0 + Pass 1 + Pass 2 slot/layout check)
+    plan_mivfp4_encode(
+        src_dir,
+        tier=tier,
+        closed_loop=closed_loop,
+        target_bpw=target_bpw,
+        preserve_mtp=preserve_mtp,
+        strip_non_text=strip_non_text,
+        sensitivity_model_path=sensitivity_model_path,
+        dflash2_dir=dflash2_dir,
+        dflash2_quant=dflash2_quant,
+        fwht64=fwht64,
+        fwht64_o_proj=fwht64_o_proj,
+        fwht64_gdn_out=fwht64_gdn_out,
+        nax_pretile=nax_pretile,
+        force_requant_mivfp4=force_requant_mivfp4,
+    )
 
     cls = classify_mivfp4_source(src_dir)
     if cls.kind == "dflash2":
@@ -2168,6 +2566,7 @@ def quantize_to_mivfp4(
             force_requant_mivfp4=force_requant_mivfp4,
             jobs=jobs,
             progress_cb=_tc_cb if progress_cb is not None else None,
+            strip_non_text=strip_non_text,
         )
         if emit_model_dir:
             is_mixed_fp8 = cls.kind.endswith("_fp8")
@@ -2196,6 +2595,7 @@ def quantize_to_mivfp4(
             closed_loop=closed_loop,
             target_bpw=target_bpw,
             preserve_mtp=preserve_mtp,
+            strip_non_text=strip_non_text,
             sensitivity_model_path=sensitivity_model_path,
             dflash2_dir=dflash2_dir,
             dflash2_output=dflash2_output,
@@ -2327,6 +2727,8 @@ def _task_group_key(name: str) -> str:
         return "ple_shards"
     if ma._is_mtp_object_name(name):
         return "mtp"
+    if ma._is_non_text_tensor_name(name):
+        return "vision"
     m = _LAYER_IDX_RE.search(name)
     if m is not None:
         return f"layer.{int(m.group(1))}"
@@ -2344,6 +2746,7 @@ def _quantize_to_mivfp4_body(
     closed_loop: bool,
     target_bpw: float,
     preserve_mtp: bool | None,
+    strip_non_text: bool,
     sensitivity_model_path: str | Path | None,
     dflash2_dir: Path | str | None,
     dflash2_output: Path | str | None,
@@ -2368,145 +2771,88 @@ def _quantize_to_mivfp4_body(
         from m5_mivfp4_metal import MetalGaussEncoder
 
         metal_fitter = MetalGaussEncoder(metal_encoder_dir)
+    else:
+        try:
+            from m5_mivfp4_metal import MetalGaussEncoder, discover_metal_encoder_dir
+
+            auto_metal_dir = discover_metal_encoder_dir(None)
+            if auto_metal_dir is not None:
+                metal_fitter = MetalGaussEncoder(auto_metal_dir)
+        except Exception:
+            metal_fitter = None
     quantize_plain_gauss = metal_fitter.quantize if metal_fitter is not None else ma.quantize_mivfp4_f32
     source = ma.SafeTensorSource(src_dir, None)
     cal_source: ma.SafeTensorSource | None = None
     try:
-        text_cfg, _ = ma._normalize_model_config(source.config)
-        prefix = _detect_model_prefix(source.tensors)
+        _canonicalize_qwen4_source(source)
+        source_plan = ma.resolve_source_plan(
+            source.config,
+            source.tensors,
+            strip_non_text=strip_non_text,
+            preserve_mtp=preserve_mtp,
+        ).require_valid()
+        text_cfg = source_plan.text_config
+        prefix = source_plan.backbone_prefix
         h = int(text_cfg.get("hidden_size", 0))
         vocab = int(text_cfg.get("vocab_size", 0))
-        num_layers = int(text_cfg.get("num_hidden_layers", 0))
+        num_layers = len(source_plan.layers)
         q_heads = int(text_cfg.get("num_attention_heads", 1))
         kv_heads = int(text_cfg.get("num_key_value_heads", q_heads))
         head_dim = int(text_cfg.get("head_dim") or (h // max(q_heads, 1)))
         norm_off = _detect_backbone_norm_offset(source, text_cfg)
         unit_norm_stored = np.float32(1.0 - norm_off)
-        is_qwen4 = _qwen4_source(source)
-        _canonicalize_qwen4_source(source)
+        is_qwen4 = source_plan.has_hyper_connections
         r1_will_apply = bool(closed_loop and not is_qwen4 and h >= 16 and num_layers > 0 and vocab > 0)
 
         # ------------------------------------------------------------------
-        # PASS 0: Header-only metadata inventory (0 bytes of weights in RAM)
+        # PASS 0: Unified SourcePlan inventory (0 bytes of weights in RAM)
         # ------------------------------------------------------------------
-        has_full_cfg = ma._has_full_model_arch_config(source.config)
-        eff_preserve_mtp = (
-            any(ma._is_mtp_object_name(n) for n in source.tensors)
-            if preserve_mtp is None
-            else bool(preserve_mtp)
-        )
-        active_names = [
-            n
-            for n in sorted(source.tensors)
-            if not (has_full_cfg and ma._is_non_text_tensor_name(n))
-            and (eff_preserve_mtp or not ma._is_mtp_object_name(n))
-        ]
-        active_set = set(active_names)
-        consumed: set[str] = set()
-        for n in active_names:
-            if n.endswith(ma._IGNORED_RUNTIME_SCALE_SUFFIXES):
-                consumed.add(n)
+        moe_groups = source_plan.moe_expert_groups
+        linear_specs: dict[str, dict[str, Any]] = dict(source_plan.linear_modules)
+        direct_specs: dict[str, dict[str, Any]] = dict(source_plan.direct_tensors)
+        src_tensors_map: dict[str, list[str]] = {
+            k: list(v["source_tensors"]) for k, v in {**direct_specs, **linear_specs}.items()
+        }
+        active_set = {
+            s
+            for v in (*direct_specs.values(), *linear_specs.values())
+            for s in v["source_tensors"]
+        }
 
-        active_tensor_map = {n: source.tensors[n] for n in active_names}
-        moe_groups = ma.discover_moe_expert_groups(active_tensor_map)
-
-        linear_specs: dict[str, dict[str, Any]] = {}
-        direct_specs: dict[str, dict[str, Any]] = {}
-        src_tensors_map: dict[str, list[str]] = {}
-
-        for canon_mod, grp in sorted(moe_groups.items()):
-            consumed.update(grp["source_tensors"])
-            linear_specs[canon_mod] = {
-                "kind": "expert_group",
-                "raw_shape": tuple(int(d) for d in grp["raw_shape"]),
-                "expert_group": grp,
-                "source_tensors": list(grp["source_tensors"]),
-            }
-            src_tensors_map[canon_mod] = list(grp["source_tensors"])
-
-        _COMPANION_SCALE_SUFS = (
-            ".weight_scale_inv",
-            ".weight_scale",
-            ".weight_scale_2",
-            ".weight_global_scale",
-            ".scales",
-            ".biases",
-            ".weight_shape",
-        )
-        for name in active_names:
-            ple_scale = name.endswith(".ple_embedding.ngram_embedding.weight_scale")
-            if name in consumed or (name.endswith(_COMPANION_SCALE_SUFS) and not ple_scale):
-                continue
-            info = source.tensors[name]
-            if name.endswith(".weight") and len(info.shape) >= 2 and ".conv1d." not in name:
-                mod = name[: -len(".weight")]
-                use = ma.infer_weight_use(mod)
-                used_list = [name]
-                for suf in (
-                    ".weight_scale_inv",
-                    ".weight_scale",
-                    ".weight_scale_2",
-                    ".weight_global_scale",
-                    ".scales",
-                    *ma._IGNORED_RUNTIME_SCALE_SUFFIXES,
-                ):
-                    if (mod + suf) in active_set:
-                        used_list.append(mod + suf)
-                consumed.update(used_list)
-                raw_shp = tuple(int(d) for d in info.shape)
-                if use == "qwen4_ple_ngram" and info.dtype == "U32":
-                    scales = source.tensors[mod + ".scales"]
-                    bits, gs, k = ma._infer_module_affine_spec(
-                        source.config, text_cfg, mod, info, scales, source.tensors[mod + ".biases"]
+        for mod, mspec in linear_specs.items():
+            if mspec["use"] == "qwen4_ple_ngram":
+                w_info = source.tensors[mspec.get("weight_tensor", mod + ".weight")]
+                if w_info.dtype == "U32":
+                    bits, gs, _ = ma._infer_module_affine_spec(
+                        source.config,
+                        text_cfg,
+                        mod,
+                        w_info,
+                        source.tensors[mod + ".scales"],
+                        source.tensors[mod + ".biases"],
                     )
                     if bits != 4 or gs != 32:
                         raise ValueError(f"Unsupported prequantized PLE shard {mod}")
-                    raw_shp = (*scales.shape[:-1], k)
-                    used_list.append(mod + ".biases")
-                    consumed.add(mod + ".biases")
-                if use == "embedding":
-                    direct_specs[name] = {
-                        "raw_shape": raw_shp,
-                        "src_dtype": info.dtype,
-                        "is_embed": True,
-                        "source_tensors": used_list,
-                    }
-                    src_tensors_map[name] = used_list
-                    if (
-                        r1_will_apply
-                        and not ma._is_mtp_object_name(name)
-                        and raw_shp[-1] == h
-                        and bool(text_cfg.get("tie_word_embeddings"))
-                        and ("lm_head.weight" not in active_set)
-                        and (prefix + "lm_head.weight" not in active_set)
-                    ):
-                        linear_specs["lm_head"] = {
-                            "kind": "tied_embed",
-                            "raw_shape": raw_shp,
-                            "weight_tensor": name,
-                            "source_tensors": [name],
-                        }
-                        src_tensors_map["lm_head"] = [name]
-                else:
-                    linear_specs[mod] = {
-                        "kind": "tensor",
-                        "raw_shape": raw_shp,
-                        "weight_tensor": name,
-                        "source_tensors": used_list,
-                    }
-                    src_tensors_map[mod] = used_list
-            else:
-                consumed.add(name)
-                direct_specs[name] = {
-                    "raw_shape": tuple(int(d) for d in info.shape),
-                    "src_dtype": info.dtype,
-                    "is_embed": False,
+
+        for name, dspec in list(direct_specs.items()):
+            if (
+                dspec.get("is_embed")
+                and r1_will_apply
+                and dspec.get("component") == "text"
+                and dspec["raw_shape"][-1] == h
+                and bool(text_cfg.get("tie_word_embeddings"))
+                and source_plan.lm_head_module is None
+            ):
+                linear_specs["lm_head"] = {
+                    "kind": "tied_embed",
+                    "raw_shape": dspec["raw_shape"],
+                    "weight_tensor": name,
                     "source_tensors": [name],
                 }
-                src_tensors_map[name] = [name]
+                src_tensors_map["lm_head"] = [name]
 
         if is_qwen4:
-            for pid in text_cfg.get("ple_layer_ids", []):
+            for pid in source_plan.ple_layer_ids:
                 name = prefix + f"layers.{pid - 1}.ple.ple_embedding.ngram_embedding.weight_scale"
                 if name not in direct_specs:
                     direct_specs[name] = {"raw_shape": (1,), "src_dtype": "BF16", "unit_scale": True}
@@ -2517,9 +2863,7 @@ def _quantize_to_mivfp4_body(
         has_shared_expert_meta = any(
             "shared_expert." in k or "shared_experts." in k for k in linear_specs
         )
-        is_mla_meta = (text_cfg.get("kv_lora_rank") is not None) or any(
-            k.endswith(".self_attn.kv_a_proj_with_mqa") for k in linear_specs
-        )
+        is_mla_meta = source_plan.is_mla
         has_attn_output_gate_meta = any(
             k.endswith("self_attn.q_proj") and linear_specs[k]["raw_shape"][0] == 2 * q_heads * head_dim
             for k in linear_specs
@@ -2536,18 +2880,21 @@ def _quantize_to_mivfp4_body(
         if r1_will_apply or (is_qwen4 and closed_loop):
             if progress_cb is not None:
                 progress_cb("imatrix", 5.0, "Collecting calibration activations (streaming)...", None)
+            cal_plan: ma.SourcePlan = source_plan
             if sensitivity_model_path and Path(sensitivity_model_path).is_dir():
                 cal_source = ma.SafeTensorSource(Path(sensitivity_model_path), None)
+                cal_plan = ma.resolve_source_plan(cal_source.config, cal_source.tensors).require_valid()
             tok_batches = _load_calibration_token_batches(
                 src_dir, vocab, num_samples=calibration_samples, seq_len=calibration_seq_len
             )
             res_samples, act_map = _collect_streaming_calibration_activations(
                 cal_source if cal_source is not None else source,
                 tok_batches,
+                source_plan=cal_plan,
                 progress_cb=progress_cb,
             )
-            if is_qwen4 and cal_source is not None:
-                cal_prefix = _detect_model_prefix(cal_source.tensors)
+            if cal_source is not None:
+                cal_prefix = cal_plan.backbone_prefix
                 if cal_prefix != prefix:
                     act_map = {
                         prefix + k[len(cal_prefix) :] if k.startswith(cal_prefix) else k: v
@@ -2713,7 +3060,9 @@ def _quantize_to_mivfp4_body(
                         w_m = layer_lin[m_key]
                         if g_post is not None:
                             w_m = w_m * g_post[..., None, :] if w_m.ndim == 3 else w_m * g_post[None, :]
-                        layer_lin[m_key] = np.ascontiguousarray(w_m @ r1_f32, dtype=np.float32)
+                        layer_lin[m_key] = np.ascontiguousarray(
+                            (w_m.reshape(-1, h) @ r1_f32).reshape(w_m.shape), dtype=np.float32
+                        )
 
                 for out_suf in (
                     "self_attn.o_proj",
@@ -2729,9 +3078,10 @@ def _quantize_to_mivfp4_body(
                         if w_m.ndim == 2:
                             layer_lin[m_key] = np.ascontiguousarray(r1_f32.T @ w_m, dtype=np.float32)
                         elif w_m.ndim == 3:
-                            layer_lin[m_key] = np.ascontiguousarray(
-                                np.einsum("oi,eif->eof", r1_f32, w_m), dtype=np.float32
-                            )
+                            out_hef = (
+                                r1_f32.T @ np.ascontiguousarray(np.swapaxes(w_m, 0, 1)).reshape(h, -1)
+                            ).reshape(h, w_m.shape[0], w_m.shape[2])
+                            layer_lin[m_key] = np.ascontiguousarray(np.swapaxes(out_hef, 0, 1), dtype=np.float32)
 
             if closed_loop:
                 already_awq = l_idx in awq_applied_layers
@@ -2981,7 +3331,7 @@ def _quantize_to_mivfp4_body(
                         )
                     else:
                         keep_f32 = src_dt == "F32"
-                    if name.endswith(".ple_embedding.ngram_embedding.weight_scale"):
+                    if name.endswith(".ple_embedding.ngram_embedding.weight_scale") or ma._is_non_text_tensor_name(name):
                         keep_f32 = False
                     keep_i64 = src_dt == "I64" and name.endswith(
                         (
@@ -3042,7 +3392,7 @@ def _quantize_to_mivfp4_body(
                         target_layout == base_lay
                         and nax_pretile
                         and len(eff_shape) == 2
-                        and ma.infer_weight_use(name) not in ("moe_router", "moe_shared_gate")
+                        and ma.infer_weight_use(name) not in ("moe_router", "moe_shared_gate", "qwen4_hc_inject")
                     ):
                         target_layout, did_pt = "oq_nax_lane_g64_v2", True
                     if did_pt:
@@ -3593,7 +3943,9 @@ def _quantize_to_mivfp4_body(
                 "has_shared_expert": has_shared_expert_meta,
                 "has_attn_output_gate": has_attn_output_gate_meta,
                 "is_mla": is_mla_meta,
-                "skipped_non_text_count": len(source.tensors) - len(active_names),
+                "skipped_non_text_count": sum(
+                    1 for n in source.tensors if n not in active_set and ma._is_non_text_tensor_name(n)
+                ),
             }
             if is_mla_meta:
                 model_meta["mla"] = {
@@ -3719,6 +4071,8 @@ def _quantize_to_mivfp4_body(
             if os.path.exists(payload_name):
                 os.unlink(payload_name)
     finally:
+        if metal_fitter is not None:
+            metal_fitter.close()
         if cal_source is not None:
             cal_source.close()
         source.close()
@@ -3778,8 +4132,13 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         "--output-dir",
         dest="output",
         type=Path,
-        required=True,
-        help="Output .miv file or model directory",
+        default=None,
+        help="Output .miv file or model directory (required unless --dry-run is set)",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Zero-weight (<50 ms) header-only preflight: validate Pass 0/1/2 slot bindings & object layouts and print JSON plan",
     )
     p.add_argument("--source-repo", default="local/mivfp4")
     p.add_argument("--tier", choices=("mivfp4e", "mivfp4", "transcode"), default="mivfp4e")
@@ -3790,6 +4149,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Preserve ModelComponent::mtp weights (default: auto-preserve when present in checkpoint)",
+    )
+    p.add_argument(
+        "--strip-non-text",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Strip non-text (vision/projector/audio) weights instead of preserving them as ModelComponent::vision (default: False)",
     )
     p.add_argument("--sensitivity-model", type=Path, default=None)
     p.add_argument("--dflash2-dir", type=Path, default=None)
@@ -3831,7 +4196,29 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = _build_cli_parser().parse_args()
+    parser = _build_cli_parser()
+    args = parser.parse_args()
+    if args.dry_run:
+        plan = plan_mivfp4_encode(
+            args.source,
+            tier=args.tier,
+            closed_loop=bool(args.closed_loop),
+            target_bpw=float(args.target_bpw),
+            preserve_mtp=args.preserve_mtp,
+            strip_non_text=bool(args.strip_non_text),
+            sensitivity_model_path=args.sensitivity_model,
+            dflash2_dir=args.dflash2_dir,
+            dflash2_quant=str(args.dflash2_quant),
+            fwht64=args.fwht64,
+            fwht64_o_proj=bool(args.fwht64_o_proj),
+            fwht64_gdn_out=bool(args.fwht64_gdn_out),
+            nax_pretile=bool(args.nax_pretile),
+            force_requant_mivfp4=bool(args.force_requant_mivfp4),
+        )
+        print(json.dumps(plan, indent=2, sort_keys=True))
+        return
+    if args.output is None:
+        parser.error("--output / --output-dir is required unless --dry-run is specified")
 
     def _stderr_progress(stage: str, pct: float, message: str, _extra: dict[str, Any] | None) -> None:
         print(f"[{pct:5.1f}%] [{stage}] {message}", file=sys.stderr, flush=True)
@@ -3844,6 +4231,7 @@ def main() -> None:
         closed_loop=bool(args.closed_loop),
         target_bpw=float(args.target_bpw),
         preserve_mtp=args.preserve_mtp,
+        strip_non_text=bool(args.strip_non_text),
         sensitivity_model_path=args.sensitivity_model,
         dflash2_dir=args.dflash2_dir,
         dflash2_output=args.dflash2_output,
