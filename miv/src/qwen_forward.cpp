@@ -1549,8 +1549,12 @@ public:
       last_packed_logits_buf_ = logits.buffer;
     }
 
+    // Keep diagnostic route-trace qualification (inspect_routes=true) on exact
+    // row-wise FP32 sequential GDN recurrence unless explicitly forced by env,
+    // matching all other approximate/fused fast paths gated on !inspect_routes.
     gdn_chunk_nax_enabled_ =
         gdn_chunk_ws.buffer != nullptr && c.linear_attention_layers() > 0 &&
+        (!inspect_routes_enabled || gdn_chunk_nax_forced_by_env()) &&
         gdn_chunk_nax_runtime_eligible(
             context, libraries, U32(c.linear_num_key_heads),
             U32(c.linear_num_value_heads), U32(c.linear_key_head_dim),

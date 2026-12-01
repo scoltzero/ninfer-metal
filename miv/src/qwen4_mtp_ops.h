@@ -175,8 +175,10 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
     const U32 flags = U32(is_hc_nax_v2(down)) |
                       (U32(is_hc_nax_v2(inj)) << 1u) |
                       (U32(is_hc_nax_v2(up_w)) << 2u);
+    // Gate 1-dispatch qwen4_hc_all_q8 strictly to T == 1 (draft); T >= 2
+    // (fold) uses t80+t640 depth=rows multi-TG parallelism.
     const U32 all_tgs =
-        (rows >= 1u && rows <= 8u) ? mtp_hc_all_select_grid_tgs(gpu_cores) : 0u;
+        (rows == 1u) ? mtp_hc_all_select_grid_tgs(gpu_cores) : 0u;
     if (all_tgs > 0u) {
       const U32 sync_slot =
           (mtp_hc_sync_slot_cursor_++) & (kMtpHcSyncSlotCount - 1u);

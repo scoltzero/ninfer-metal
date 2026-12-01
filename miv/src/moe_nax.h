@@ -2526,12 +2526,20 @@ inline bool emit_moe9_mivfp4_bt(
   return true;
 }
 
+// Empirical Apple10 M5 Ultra (80c) calibration: persistent spin-barrier
+// moe9_fused regresses T=1 (+0.302 ms vs unfused moe9_bt_v1) and MTP verify
+// T>=2 (6.8x slower due to register/spill throttling; _t256 hangs on 80c).
+// Keep OFF by default; opt-in only via OMLX_M5_ENABLE_MOE9_FUSE=1.
 inline bool moe9_fused_enabled() {
   if (const char *env = std::getenv("OMLX_M5_DISABLE_MOE9_FUSE");
       env != nullptr && std::string_view(env) == "1") {
     return false;
   }
-  return true;
+  if (const char *env = std::getenv("OMLX_M5_ENABLE_MOE9_FUSE");
+      env != nullptr && std::string_view(env) == "1") {
+    return true;
+  }
+  return false;
 }
 
 inline bool moe9_fused_all_enabled() {

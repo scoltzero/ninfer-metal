@@ -259,8 +259,11 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
     const U32 next_inj = cur_inj ^ 1u;
     const U32 inj_in_off = cur_inj * t * streams;
     const U32 inj_out_off = next_inj * t * streams;
+    // Empirical Apple10 M5 Ultra (80c) calibration: qwen4_hc_all_q8 wins
+    // -0.296 ms/tok at T == 1, while at T >= 2 (MTP verify / B=4) t80+t640's
+    // depth=t multi-TG parallelism wins -1.39 ms/rd. Gate strictly to t == 1u.
     const U32 all_tgs =
-        (t >= 1u && t <= 8u && (!deferred || hc_src.buffer != hc_dst.buffer))
+        (t == 1u && (!deferred || hc_src.buffer != hc_dst.buffer))
             ? hc_all_select_grid_tgs(silicon_tuning.gpu_cores)
             : 0u;
     if (all_tgs > 0u) {

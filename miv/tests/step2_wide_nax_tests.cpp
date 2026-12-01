@@ -2665,6 +2665,14 @@ Json test_qwen4_moe_r2_fused(const MetalContext &ctx,
   ScopedEnv clear_fuse_all("OMLX_M5_DISABLE_MOE9_FUSE_ALL", nullptr);
   ScopedEnv clear_tgs("OMLX_M5_MOE9_FUSE_TGS", nullptr);
   ScopedEnv clear_r8("OMLX_M5_MOE9_DOWN_R8", nullptr);
+  {
+    ScopedEnv clear_enable("OMLX_M5_ENABLE_MOE9_FUSE", nullptr);
+    require(!moe9_fused_enabled() && !moe9_fused_all_enabled(),
+            "moe9_fused must default OFF unless OMLX_M5_ENABLE_MOE9_FUSE=1");
+  }
+  ScopedEnv enable_fuse("OMLX_M5_ENABLE_MOE9_FUSE", "1");
+  require(moe9_fused_enabled() && moe9_fused_all_enabled(),
+          "OMLX_M5_ENABLE_MOE9_FUSE=1 failed to enable moe9_fused");
 
   const U32 host_gpu_cores =
       omlx::m5::detail::resolve_silicon_tuning(ctx).gpu_cores;
