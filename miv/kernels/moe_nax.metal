@@ -19,7 +19,12 @@ struct MoeNaxGemmParams {
   uint k;
   uint padded_k;
   uint max_tiles;
+  uint top_k;
 };
+
+inline uint moe_source_token(uint assignment, constant MoeNaxGemmParams &p) {
+  return p.top_k == 8u ? assignment >> 3u : assignment / p.top_k;
+}
 
 using MoeMxfp4ScaleTag =
     tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>;
@@ -969,7 +974,7 @@ inline void moe_mxfp4_nax_swiglu_wide_sk1_impl(
     if (tid < valid_rows) {
       const uint assign = tile_assign[rb + tid];
       if (assign != 0xFFFFFFFFu) {
-        tok = assign >> 3u;
+        tok = moe_source_token(assign, p);
       }
     }
     tg_tok[tid] = tok;
@@ -1580,7 +1585,7 @@ kernel void omlx_m5_moe_mxfp4_nax_swiglu_bm64_out64_sk1(
     if (tid < valid_rows) {
       const uint assign = tile_assign[rb + tid];
       if (assign != 0xFFFFFFFFu) {
-        tok = assign >> 3u;
+        tok = moe_source_token(assign, p);
       }
     }
     tg_mem.tg_tok[tid] = tok;
@@ -2684,7 +2689,7 @@ inline void moe_affine_nax_swiglu_wide_sk1_impl(
     if (tid < valid_rows) {
       const uint assign = tile_assign[rb + tid];
       if (assign != 0xFFFFFFFFu) {
-        tok = assign >> 3u;
+        tok = moe_source_token(assign, p);
       }
     }
     tg_tok[tid] = tok;
@@ -3320,7 +3325,7 @@ inline void moe_affine_nax_swiglu_bm64_out64_impl(
     if (tid < valid_rows) {
       const uint assign = tile_assign[rb + tid];
       if (assign != 0xFFFFFFFFu) {
-        tok = assign >> 3u;
+        tok = moe_source_token(assign, p);
       }
     }
     tg_mem.tg_tok[tid] = tok;
@@ -6445,8 +6450,9 @@ kernel void omlx_m5_moe9_mxfp4_kl16_swiglu_bt(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 tg [[threadgroup_position_in_grid]]) {
-  const uint b = tg.y / 9u;
-  const uint slot = tg.y - b * 9u;
+  const uint slots = p.top_k + 1u;
+  const uint b = tg.y / slots;
+  const uint slot = tg.y - b * slots;
   const uint tg_row0 = tg.x * 4u;
   if (b >= p.rows || slot > p.top_k || tg_row0 >= p.f) {
     return;
@@ -7127,7 +7133,7 @@ inline void moe_mivfp4_nax_swiglu_n16_sk4_impl(
     uint t_id = 0xFFFFFFFFu;
     if (r < valid_rows) {
       const uint a = tile_assign[rb + r];
-      if (a != 0xFFFFFFFFu) t_id = a >> 3u;
+      if (a != 0xFFFFFFFFu) t_id = moe_source_token(a, p);
     }
     tok_r[r] = t_id;
   }
@@ -7598,7 +7604,7 @@ inline void moe_mivfp4_nax_swiglu_wide_sk1_impl(
     uint tok = 0xFFFFFFFFu;
     if (tid < valid_rows) {
       const uint assign = tile_assign[rb + tid];
-      if (assign != 0xFFFFFFFFu) tok = assign >> 3u;
+      if (assign != 0xFFFFFFFFu) tok = moe_source_token(assign, p);
     }
     tg_tok[tid] = tok;
   }
@@ -8322,8 +8328,9 @@ inline void moe9_mivfp4_swiglu_bt_impl(
     uint lane,
     uint sg,
     uint3 tg) {
-  const uint b = tg.y / 9u;
-  const uint slot = tg.y - b * 9u;
+  const uint slots = p.top_k + 1u;
+  const uint b = tg.y / slots;
+  const uint slot = tg.y - b * slots;
   const uint tg_row0 = tg.x * 4u;
   if (b >= p.rows || slot > p.top_k || tg_row0 >= p.f) {
     return;
@@ -8524,8 +8531,10 @@ inline void moe9_mivfp4_down_sk3_r8_bt_impl(
   const uint tiles_h = padded_h >> 4u;
 
   float pr[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  const uint s0 = sg * 3u;
-  for (uint slot = s0; slot < s0 + 3u; ++slot) {
+  const uint slots = p.top_k + 1u;
+  const uint slots_per_sg = (slots + 2u) / 3u;
+  const uint s0 = sg * slots_per_sg;
+  for (uint slot = s0; slot < s0 + slots_per_sg; ++slot) {
     if (slot > p.top_k) continue;
     uint exp_id = 0u;
     float w_score = 1.0f;
@@ -8537,7 +8546,7 @@ inline void moe9_mivfp4_down_sk3_r8_bt_impl(
     }
 
     float a[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    device const bfloat *xm = mid_in + ulong(b * 9u + slot) * p.f;
+    device const bfloat *xm = mid_in + ulong(b * slots + slot) * p.f;
     const bool do_fwht = (slot < p.top_k) ? ((p.flags & 4u) != 0u) : ((p.flags & 8u) != 0u);
 
     for (uint g = 0u; g < groups; g += 4u) {
@@ -8623,8 +8632,12 @@ inline void moe9_mivfp4_down_sk3_r8_bt_impl(
     for (uint r = 0u; r < 8u; ++r) {
       const float vr = simd_sum(a[r]);
       if (lane == 0u) {
-        if (slot < p.top_k) pr[r] += float(bfloat(vr * w_score));
-        else tg_shared[r] = float(bfloat(vr));
+        if (slot < p.top_k) {
+          const float ev = ((p.flags & 16u) != 0u) ? float(bfloat(vr)) : vr;
+          pr[r] += float(bfloat(ev * w_score));
+        } else {
+          tg_shared[r] = float(bfloat(vr));
+        }
       }
     }
   }
@@ -8641,8 +8654,12 @@ inline void moe9_mivfp4_down_sk3_r8_bt_impl(
       if (lane < 8u && row_base + lane < p.h) {
         const uint col = row_base + lane;
         const bfloat routed_bf16 = bfloat(tg_red[0][lane] + tg_red[1][lane] + tg_red[2][lane]);
-        const float shared_scale = 1.0f / (1.0f + exp(-gate_logit));
-        const bfloat delta_bf = bfloat(float(routed_bf16) + shared_scale * tg_shared[lane]);
+        const float raw_scale = 1.0f / (1.0f + exp(-gate_logit));
+        const float shared_term =
+            ((p.flags & 16u) != 0u)
+                ? float(bfloat(float(bfloat(raw_scale)) * tg_shared[lane]))
+                : (raw_scale * tg_shared[lane]);
+        const bfloat delta_bf = bfloat(float(routed_bf16) + shared_term);
         const ulong row_off = ulong(b) * p.h + col;
         const bfloat h_new = bfloat(float(out_buf[row_off]) + float(delta_bf));
         out_buf[row_off] = h_new;
@@ -8659,8 +8676,12 @@ inline void moe9_mivfp4_down_sk3_r8_bt_impl(
     if (sg == 0u && lane < 8u && row_base + lane < p.h) {
       const uint col = row_base + lane;
       const bfloat routed_bf16 = bfloat(tg_red[0][lane] + tg_red[1][lane] + tg_red[2][lane]);
-      const float shared_scale = 1.0f / (1.0f + exp(-gate_logit));
-      const float delta_f = float(routed_bf16) + shared_scale * tg_shared[lane];
+      const float raw_scale = 1.0f / (1.0f + exp(-gate_logit));
+      const float shared_term =
+          ((p.flags & 16u) != 0u)
+              ? float(bfloat(float(bfloat(raw_scale)) * tg_shared[lane]))
+              : (raw_scale * tg_shared[lane]);
+      const float delta_f = float(routed_bf16) + shared_term;
       const ulong row_off = ulong(b) * p.h + col;
       if ((p.flags & 2u) != 0u) {
         out_buf[row_off] = bfloat(float(norm_or_residual[row_off]) + delta_f);
@@ -8750,3 +8771,85 @@ OMLX_M5_MOE9_MIVFP4_INSTANTIATE(mivfp4_e2m1, 0u, true)
 OMLX_M5_MOE9_MIVFP4_INSTANTIATE(mivfp4_gauss, 1u, true)
 OMLX_M5_MOE9_MIVFP4_INSTANTIATE(mivfp4_e2m1_untiled, 0u, false)
 OMLX_M5_MOE9_MIVFP4_INSTANTIATE(mivfp4_gauss_untiled, 1u, false)
+
+// 512 experts, four independent assignment runs. 8 KiB of static TG memory;
+// each run preserves token order and owns a disjoint slice of every expert.
+template <uint BM>
+inline void
+bucket_512(device const uint *ids, device uint *experts, device uint *valid,
+           device uint *assign, device uint *totals,
+           constant MoeNaxBucketParams &p, threadgroup ushort (&hist)[512][4],
+           threadgroup uint (&s8)[512], threadgroup uint (&sw)[512], uint tid) {
+  uint n = p.tokens * p.top_k, chunk = (n + 3) / 4;
+  for (uint e = tid; e < 512; e += 256)
+    for (uint c = 0; c < 4; ++c)
+      hist[e][c] = 0;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 4)
+    for (uint a = tid * chunk; a < min(n, (tid + 1) * chunk); ++a)
+      if (ids[a] < 512)
+        ++hist[ids[a]][tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint counts[2];
+  for (uint j = 0; j < 2; ++j) {
+    uint e = tid + 256 * j, count = 0;
+    for (uint c = 0; c < 4; ++c) {
+      uint v = hist[e][c];
+      hist[e][c] = ushort(count);
+      count += v;
+    }
+    s8[e] = (count + 7) / 8;
+    sw[e] = (count + BM - 1) / BM;
+    counts[j] = count;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    uint a = 0, b = 0;
+    for (uint e = 0; e < 512; ++e) {
+      uint x = s8[e], y = sw[e];
+      s8[e] = a;
+      sw[e] = b;
+      a += x;
+      b += y;
+    }
+    totals[0] = a;
+    totals[1] = BM == 8 ? 1 : b;
+    totals[2] = max(a, 1u);
+    totals[3] = BM == 8 ? 1 : max(b, 1u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint j = 0; j < 2; ++j) {
+    uint e = tid + 256 * j, count = counts[j];
+    for (uint k = count; k < ((count + 7) / 8) * 8; ++k)
+      assign[s8[e] * 8 + k] = 0xffffffffu;
+    for (uint k = 0; k < count; k += BM) {
+      uint tile = sw[e] + k / BM;
+      experts[tile] = BM == 8 ? e : ((s8[e] + k / 8) << 16) | e;
+      valid[tile] = min(uint(BM), count - k);
+    }
+  }
+  if (tid < 4)
+    for (uint a = tid * chunk; a < min(n, (tid + 1) * chunk); ++a) {
+      uint e = ids[a];
+      if (e >= 512)
+        continue;
+      uint slot = hist[e][tid]++;
+      assign[s8[e] * 8 + slot] = a;
+    }
+}
+
+#define BUCKET_512(BM)                                                         \
+  kernel void omlx_m5_moe_bucket_512_bm##BM(                                   \
+      device const uint *ids [[buffer(0)]],                                    \
+      device uint *experts [[buffer(1)]], device uint *valid [[buffer(2)]],    \
+      device uint *assign [[buffer(3)]], device uint *total [[buffer(4)]],     \
+      constant MoeNaxBucketParams &p [[buffer(5)]],                            \
+      uint tid [[thread_index_in_threadgroup]]) {                              \
+    threadgroup ushort hist[512][4];                                           \
+    threadgroup uint s8[512], sw[512];                                         \
+    bucket_512<BM>(ids, experts, valid, assign, total, p, hist, s8, sw, tid);  \
+  }
+BUCKET_512(8)
+BUCKET_512(32)
+BUCKET_512(64)
+#undef BUCKET_512

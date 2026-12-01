@@ -116,10 +116,12 @@ bool grouped_family(MoeExpertFamily family) {
 }
 
 void validate_routes(const MoeRouteView &routes, std::uint32_t tokens,
-                     std::uint64_t index_bytes, std::uint64_t score_bytes) {
-  if (routes.tokens != tokens || routes.experts != 256 || routes.top_k != 8 ||
-      routes.indices.buffer == nullptr || routes.scores.buffer == nullptr ||
-      routes.indices.bytes < index_bytes || routes.scores.bytes < score_bytes) {
+                     std::uint64_t index_bytes, std::uint64_t score_bytes,
+                     std::uint32_t experts = 256, std::uint32_t top_k = 8) {
+  if (routes.tokens != tokens || routes.experts != experts ||
+      routes.top_k != top_k || routes.indices.buffer == nullptr ||
+      routes.scores.buffer == nullptr || routes.indices.bytes < index_bytes ||
+      routes.scores.bytes < score_bytes) {
     throw std::invalid_argument("MoE route view is invalid");
   }
 }
@@ -192,11 +194,24 @@ std::vector<KernelCandidate> MoeRouterTop8Plan::dispatch_candidates() const {
 MoeRouterTop8Plan prepare_moe_router_top8(const MetalContext &context,
                                           const std::filesystem::path &metallib,
                                           std::uint32_t tokens) {
+  return prepare_moe_router_topk(context, metallib, tokens, 256, 8);
+}
+
+MoeRouterPlan prepare_moe_router_topk(const MetalContext &context,
+                                      const std::filesystem::path &metallib,
+                                      std::uint32_t tokens,
+                                      std::uint32_t experts,
+                                      std::uint32_t top_k) {
+  if (experts < 2 || experts > 512 || top_k < 1 || top_k > 16 ||
+      top_k > experts)
+    throw std::invalid_argument("invalid MoE router dimensions");
   if (!token_domain(tokens)) {
     throw std::invalid_argument("MoE router token domain is unsupported");
   }
-  constexpr std::uint32_t experts = 256;
-  constexpr std::uint32_t top_k = 8;
+  const bool original = experts == 256 && top_k == 8;
+  const auto tag = "e" + std::to_string(experts) + "k" + std::to_string(top_k);
+  const std::string pipeline =
+      original ? "b2.moe.router.top8" : "b2.moe.router.topk." + tag;
   const MoeParams params{
       .experts = experts,
       .top_k = top_k,
@@ -204,14 +219,17 @@ MoeRouterTop8Plan prepare_moe_router_top8(const MetalContext &context,
   };
   context.register_library({.key = "b2.moe.library", .path = metallib});
   static_cast<void>(context.warmup_pipeline({
-      .key = "b2.moe.router.top8",
+      .key = pipeline,
       .library_key = "b2.moe.library",
-      .function_name = "omlx_m5_moe_router_top8",
-      .variant = "e256k8",
+      .function_name =
+          original ? "omlx_m5_moe_router_top8" : "omlx_m5_moe_router_topk",
+      .variant = tag,
   }));
   auto impl = std::make_unique<MoeRouterTop8Plan::Impl>();
   impl->info = {
-      .executor_key = "moe_router_top8.t" + std::to_string(tokens),
+      .executor_key = (original ? std::string("moe_router_top8.t")
+                                : "moe_router_topk." + tag + ".t") +
+                      std::to_string(tokens),
       .tokens = tokens,
       .experts = experts,
       .top_k = top_k,
@@ -224,7 +242,7 @@ MoeRouterTop8Plan prepare_moe_router_top8(const MetalContext &context,
   impl->command_plan = context.prepare_command_plan({
       .key = impl->info.executor_key,
       .dispatches = {{
-          .pipeline_key = "b2.moe.router.top8",
+          .pipeline_key = pipeline,
           .grid = {.width = 32, .height = tokens},
           .threads_per_threadgroup = {.width = 32},
           .resources =
@@ -255,7 +273,8 @@ MetalSubmission execute_moe_router_top8(const MetalContext &context,
     throw std::invalid_argument("MoE router invocation is invalid");
   }
   validate_routes(output, plan.impl_->info.tokens, plan.impl_->info.index_bytes,
-                  plan.impl_->info.score_bytes);
+                  plan.impl_->info.score_bytes, plan.impl_->info.experts,
+                  plan.impl_->info.top_k);
   const std::vector<MetalBufferBinding> bindings = {
       {0, &probabilities, probability_offset},
       {1, output.indices.buffer, output.indices.offset},

@@ -2535,6 +2535,41 @@ void test_mivr5_sampling_defaults_and_validation() {
             "chat temperature=0.7 should default top_k=64");
     }
 
+    // Multimodal image/video/audio content parts must fail explicitly with 400
+    // instead of silently dropping media payloads on text-only .miv models.
+    {
+      Json oai_req = {
+          {"model", "qwen-sampling-test"},
+          {"messages",
+           {{{"role", "user"},
+             {"content",
+              {{{"type", "text"}, {"text", "describe"}},
+               {{"type", "image_url"},
+                {"image_url", {{"url", "https://example.com/a.png"}}}}}}}}},
+      };
+      auto oai_res = client.Post("/v1/chat/completions", oai_req.dump(),
+                                 "application/json");
+      check(oai_res && oai_res->status == 400 &&
+                oai_res->body.find("unsupported_content_part") !=
+                    std::string::npos,
+            "chat image_url content part must return 400 unsupported_content_part");
+
+      Json anth_req = {
+          {"model", "qwen-sampling-test"},
+          {"max_tokens", 8},
+          {"messages",
+           {{{"role", "user"},
+             {"content",
+              {{{"type", "image"}, {"source", {{"type", "base64"}}}}}}}}},
+      };
+      auto anth_res =
+          client.Post("/v1/messages", anth_req.dump(), "application/json");
+      check(anth_res && anth_res->status == 400 &&
+                anth_res->body.find("unsupported_content_part") !=
+                    std::string::npos,
+            "Anthropic image content part must return 400 unsupported_content_part");
+    }
+
     // 2) Standard OpenAI /v1/completions with temperature > 0 and no top_k
     {
       Json req = {

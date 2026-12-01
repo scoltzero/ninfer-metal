@@ -439,6 +439,9 @@ void validate_sidecar_override(const SidecarModelOverride &ov,
   if (ov.max_context.has_value() && *ov.max_context <= 0) {
     throw std::invalid_argument("--max-context must be positive");
   }
+  if (ov.ple_residency && *ov.ple_residency != "auto" &&
+      *ov.ple_residency != "resident" && *ov.ple_residency != "mmap")
+    throw std::invalid_argument("ple_residency must be auto, resident or mmap");
   if (ov.kv_dtype.has_value() && *ov.kv_dtype != "bf16" &&
       *ov.kv_dtype != "affine4_g128") {
     throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
@@ -502,6 +505,10 @@ void validate_model_config(const ModelServeConfig &model_cfg) {
   if (model_cfg.max_context <= 0) {
     throw std::invalid_argument("--max-context must be positive");
   }
+  if (model_cfg.ple_residency != "auto" &&
+      model_cfg.ple_residency != "resident" &&
+      model_cfg.ple_residency != "mmap")
+    throw std::invalid_argument("ple_residency must be auto, resident or mmap");
   if (model_cfg.kv_dtype != "bf16" && model_cfg.kv_dtype != "affine4_g128") {
     throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
   }
@@ -545,6 +552,9 @@ void validate_serve_config(const ServeConfig &config) {
   if (config.max_context <= 0) {
     throw std::invalid_argument("--max-context must be positive");
   }
+  if (config.ple_residency != "auto" && config.ple_residency != "resident" &&
+      config.ple_residency != "mmap")
+    throw std::invalid_argument("ple_residency must be auto, resident or mmap");
   if (config.kv_dtype != "bf16" && config.kv_dtype != "affine4_g128") {
     throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
   }
@@ -676,6 +686,9 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
       !(respect_cli_overrides && config.cli_max_context_override)) {
     m.max_context = *ov->max_context;
   }
+  if (ov->ple_residency &&
+      !(respect_cli_overrides && config.cli_ple_residency_override))
+    m.ple_residency = *ov->ple_residency;
   if (ov->kv_dtype.has_value() &&
       !(respect_cli_overrides && config.cli_kv_dtype_override)) {
     m.kv_dtype = *ov->kv_dtype;
@@ -866,6 +879,7 @@ ModelServeConfig default_model_from_serve_config(const ServeConfig &config,
   m.max_concurrency = config.max_concurrency;
   m.max_context = config.max_context;
   m.kv_dtype = config.kv_dtype;
+  m.ple_residency = config.ple_residency;
   m.prefill_engine = config.prefill_engine;
   m.prefill_linear_mode = config.prefill_linear_mode;
   m.prefill_attention_mode = config.prefill_attention_mode;
@@ -1114,6 +1128,7 @@ SidecarModelOverride parse_sidecar_model_override(const toml::table &entry,
   if (const auto v = entry["max_context"].value<std::int64_t>()) {
     ov.max_context = static_cast<std::int32_t>(*v);
   }
+  ov.ple_residency = read_toml_optional_string(entry, "ple_residency");
   if (const auto v = read_toml_optional_string(entry, "kv_dtype")) {
     ov.kv_dtype = *v;
   }
@@ -1724,6 +1739,8 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
     if (const auto v = (*engine)["max_context"].value<std::int64_t>()) {
       config.max_context = static_cast<std::int32_t>(*v);
     }
+    if (const auto v = (*engine)["ple_residency"].value<std::string>())
+      config.ple_residency = *v;
     if (const auto v = (*engine)["kv_dtype"].value<std::string>()) {
       config.kv_dtype = *v;
     }
@@ -1913,6 +1930,8 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
     if (const auto v = (*sidecar)["max_context"].value<std::int64_t>()) {
       config.max_context = static_cast<std::int32_t>(*v);
     }
+    if (const auto v = (*sidecar)["ple_residency"].value<std::string>())
+      config.ple_residency = *v;
     if (const auto v = (*sidecar)["kv_dtype"].value<std::string>()) {
       config.kv_dtype = *v;
     }
@@ -2094,6 +2113,8 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
     if (const auto v = entry["max_context"].value<std::int64_t>()) {
       m.max_context = static_cast<std::int32_t>(*v);
     }
+    if (const auto v = entry["ple_residency"].value<std::string>())
+      m.ple_residency = *v;
     if (const auto v = entry["kv_dtype"].value<std::string>()) {
       m.kv_dtype = *v;
     }
@@ -2321,6 +2342,7 @@ ServeConfig parse_serve_config(int argc, char **argv) {
     bool max_concurrency = false;
     bool max_context = false;
     bool kv_dtype = false;
+    bool ple_residency = false;
     bool spec_backend = false;
     bool draft_tokens = false;
     bool rolling_prefix_cache = false;
@@ -2647,6 +2669,10 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       config.max_context = parse_int_arg(next_val(), flag);
       cli_overrides.max_context = true;
       config.cli_max_context_override = true;
+    } else if (flag == "--ple-residency") {
+      config.ple_residency = std::string(next_val());
+      cli_overrides.ple_residency = true;
+      config.cli_ple_residency_override = true;
     } else if (flag == "--kv-dtype") {
       config.kv_dtype = std::string(next_val());
       cli_overrides.kv_dtype = true;
@@ -2915,6 +2941,8 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       if (cli_overrides.max_context) {
         m.max_context = config.max_context;
       }
+      if (cli_overrides.ple_residency)
+        m.ple_residency = config.ple_residency;
       if (cli_overrides.kv_dtype) {
         m.kv_dtype = config.kv_dtype;
       }
@@ -3148,6 +3176,7 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   opts.max_concurrency = resolved.max_concurrency;
   opts.max_context = resolved.max_context;
   opts.kv_dtype = resolved.kv_dtype;
+  opts.ple_residency = resolved.ple_residency;
   opts.prefill_engine = resolved.prefill_engine;
   opts.prefill_linear_mode = resolved.prefill_linear_mode;
   opts.prefill_attention_mode = resolved.prefill_attention_mode;
@@ -3271,13 +3300,16 @@ std::string format_help_string() {
          "[--providers-dir DIR] [options]\n"
       << "  ninfer-metal-serve --config ninfer-metal.toml [overrides]\n\n"
       << "Configuration:\n"
-      << "  --model-overrides FILE            App model library and per-model JSON overrides\n"
-      << "  --describe-models                 Print selected model IDs and directories without loading weights\n"
+      << "  --model-overrides FILE            App model library and per-model "
+         "JSON overrides\n"
+      << "  --describe-models                 Print selected model IDs and "
+         "directories without loading weights\n"
       << "  --config PATH                    Load TOML config ([server], "
          "[model], [[models]], [engine], [speculative], [sidecar])\n"
       << "                                   Auto-discovers ninfer-metal.toml "
          "when omitted; CLI flags override TOML\n"
-      << "  --no-default-config              Disable automatic ninfer-metal.toml "
+      << "  --no-default-config              Disable automatic "
+         "ninfer-metal.toml "
          "discovery (use compiled defaults)\n\n"
       << "Models, Shaders & Parallel Microkernel Providers:\n"
       << "  --model-dir PATH                 Model directory (repeatable for "
@@ -3320,11 +3352,13 @@ std::string format_help_string() {
          "/v1/* endpoints (also reads $MIV_API_KEY)\n"
       << "  --allow-empty                    Start in standby mode even with "
          "zero models configured\n"
-      << "  --sse-keepalive-mode MODE        SSE keep-alive mode: chunk | comment | off "
+      << "  --sse-keepalive-mode MODE        SSE keep-alive mode: chunk | "
+         "comment | off "
          "(default: chunk)\n"
       << "  --max-audio-upload-mb N          Maximum audio upload size in MB "
          "(default: 100)\n"
-      << "  --server-aliases A,B,...         Extra routable server hostnames/IPs "
+      << "  --server-aliases A,B,...         Extra routable server "
+         "hostnames/IPs "
          "(empty = auto-detect)\n"
       << "  --aux-service-url URL            Optional loopback aux service URL "
          "(Audio/Embeddings/MarkItDown/Web/MCP)\n"
@@ -3332,7 +3366,8 @@ std::string format_help_string() {
          "interleaving\n"
       << "  --concurrent-priority MODE       prefill | balanced | decode "
          "(default: balanced)\n"
-      << "  --long-prompt-handling MODE      context | speed (default: context)\n"
+      << "  --long-prompt-handling MODE      context | speed (default: "
+         "context)\n"
       << "  --idle-timeout SECONDS           Auto-unload idle models after N "
          "seconds (0 = off)\n"
       << "  --initial-cache-blocks N         Pre-allocate N initial KV cache "
@@ -3349,6 +3384,8 @@ std::string format_help_string() {
          "(default: 1)\n"
       << "  --max-context N                  Max sequence context length "
          "(default: 32768)\n"
+      << "  --ple-residency auto|resident|mmap  Qwen4 Engram table storage "
+         "(default: auto)\n"
       << "  --kv-dtype bf16|affine4_g128     KV cache storage format (default: "
          "bf16)\n"
       << "  --spec-backend auto|none|mtp|dflash2\n"

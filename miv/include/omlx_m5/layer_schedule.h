@@ -7,6 +7,7 @@
 
 #include "omlx_m5/artifact.h"
 #include "omlx_m5/model_config.h"
+#include "omlx_m5/qwen4_ple.h"
 
 namespace omlx::m5 {
 
@@ -40,6 +41,7 @@ struct QwenLayerSchedule {
   LayerType type = LayerType::linear_attention;
   bool moe = false;
   std::string prefix;
+  std::shared_ptr<const PleNgramTable> ple;
   std::vector<LayerStageRecord> stages;
   std::uint64_t dispatches = 0;
   std::uint64_t workspace_bytes = 0;

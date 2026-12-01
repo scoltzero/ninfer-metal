@@ -133,6 +133,11 @@ public:
   [[nodiscard]] const std::filesystem::path &path() const;
   [[nodiscard]] const ArtifactSummary &summary() const;
   void verify_payload();
+  // The caller owns the duplicated descriptor. It refers to the validated
+  // inode.
+  [[nodiscard]] int duplicate_file_descriptor() const;
+  void read_plane_chunk(const ArtifactPlane &plane, std::uint64_t offset,
+                        std::span<std::byte> out) const;
   [[nodiscard]] const std::vector<ArtifactObject> &objects() const;
   [[nodiscard]] const std::vector<ArtifactBinding> &bindings() const;
   [[nodiscard]] const ArtifactObject &object(std::uint32_t id) const;

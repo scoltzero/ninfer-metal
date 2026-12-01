@@ -87,7 +87,7 @@ enum SettingsSearch {
               modelPage: ModelPage.kvAccel.rawValue),
         .init(section: .models,
               label: "MIV 核心参数",
-              aliases: "MIV 核心 artifact metallib_dir batch_mode sampling_contract 主模型权重 Metal 着色器 批处理 采样契约",
+              aliases: "MIV 核心 artifact metallib_dir batch_mode sampling_contract ple_residency Engram Engram 存储位置 主模型权重 Metal 着色器 批处理 采样契约",
               modelPage: ModelPage.miv.rawValue),
         .init(section: .downloads, label: "下载模型", aliases: "Hugging Face ModelScope 下载 镜像 mirror"),
         .init(section: .integrations, label: "外部引擎与微内核", aliases: "Splash KV Cache Precision Activation Precision Memory Limit SSD Cache Microkernels"),

@@ -110,6 +110,8 @@ AgxSpillInfo inspect_agx_runtime_state(id<MTLComputePipelineState> pso) {
 
 std::uint64_t expected_tg_sram_cap(std::string_view lib_name,
                                    std::string_view fn_name) {
+  if (fn_name.starts_with("omlx_m5_moe_bucket_512_"))
+    return 10U * 1024U;
   if (lib_name == "omlx_m5_w4a8_nax.metallib" ||
       lib_name == "omlx_m5_w4a8_moe_nax.metallib" ||
       lib_name == "omlx_m5_w4a4_nax.metallib" ||
@@ -134,6 +136,8 @@ std::uint64_t expected_tg_sram_cap(std::string_view lib_name,
 // small-T/decode + prefill linear libraries (where legacy Wave-1 T<=32 rf*/n16/
 // bm16/bm32/w4a4/moe9 kernels use cooperative_tensor.get_multidimensional_index).
 bool enforce_zero_spill(std::string_view lib_name, std::string_view fn_name) {
+  if (fn_name.starts_with("omlx_m5_moe_bucket_512_"))
+    return true;
   const bool is_mixed_linear =
       (lib_name == "omlx_m5_affine_nax.metallib" ||
        lib_name == "omlx_m5_mxfp4_nax.metallib" ||

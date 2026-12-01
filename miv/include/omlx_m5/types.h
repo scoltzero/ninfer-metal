@@ -228,6 +228,7 @@ struct LoadOptions {
   std::int32_t max_context = 32768;
   SpeculativeOptions speculative;
   std::string kv_dtype = "bf16";
+  std::string ple_residency = "auto";
   std::string prefill_engine = "auto";
   PrefillLinearMode prefill_linear_mode = PrefillLinearMode::BFloat16;
   PrefillAttentionMode prefill_attention_mode = PrefillAttentionMode::ExactNax;
@@ -337,6 +338,9 @@ struct StatsReport {
   std::int32_t max_context = 0;
   std::int32_t max_concurrency = 0;
   std::string kv_dtype;
+  std::string ple_residency_effective;
+  std::uint64_t ple_table_bytes = 0, ple_resident_bytes = 0, ple_rows_read = 0,
+                ple_read_bytes = 0;
   std::string speculative_backend;
   std::uint32_t max_draft_tokens = 0;
   // Execution identity is independent of native transport and artifact size.

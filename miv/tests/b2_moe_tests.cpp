@@ -361,57 +361,61 @@ omlx::m5::KernelKey make_key(const omlx::m5::MoeExpertPlan &plan,
   };
 }
 
-void run_router(omlx::m5::MetalContext &context, std::uint32_t tokens) {
-  std::vector<std::uint16_t> words(tokens * 256);
-  std::vector<float> probabilities(tokens * 256);
+void run_router(omlx::m5::MetalContext &context, std::uint32_t tokens,
+                std::uint32_t experts = 256, std::uint32_t top_k = 8) {
+  std::vector<std::uint16_t> words(tokens * experts);
+  std::vector<float> probabilities(tokens * experts);
   for (std::uint32_t token = 0; token < tokens; ++token) {
-    for (std::uint32_t expert = 0; expert < 256; ++expert) {
+    for (std::uint32_t expert = 0; expert < experts; ++expert) {
       const auto raw = float((expert * 13U + token * 7U) % 41U + 1U);
-      words[token * 256 + expert] = omlx::m5::float_to_bf16(raw);
-      probabilities[token * 256 + expert] =
-          omlx::m5::bf16_to_float(words[token * 256 + expert]);
+      words[token * experts + expert] = omlx::m5::float_to_bf16(raw);
+      probabilities[token * experts + expert] =
+          omlx::m5::bf16_to_float(words[token * experts + expert]);
     }
   }
   auto input = context.upload(bytes(words));
-  auto indices = context.make_buffer(tokens * 8 * 4);
-  auto scores = context.make_buffer(tokens * 8 * 2);
+  auto indices = context.make_buffer(tokens * top_k * 4);
+  auto scores = context.make_buffer(tokens * top_k * 2);
   const omlx::m5::MoeRouteView route{
-      .indices = {.buffer = &indices, .bytes = tokens * 8 * 4},
-      .scores = {.buffer = &scores, .bytes = tokens * 8 * 2},
+      .indices = {.buffer = &indices, .bytes = tokens * top_k * 4},
+      .scores = {.buffer = &scores, .bytes = tokens * top_k * 2},
       .tokens = tokens,
+      .experts = experts,
+      .top_k = top_k,
   };
-  auto plan = omlx::m5::prepare_moe_router_top8(
-      context, OMLX_M5_MOE_METALLIB_PATH, tokens);
+  auto plan = omlx::m5::prepare_moe_router_topk(
+      context, OMLX_M5_MOE_METALLIB_PATH, tokens, experts, top_k);
   static_cast<void>(
-      omlx::m5::execute_moe_router_top8(context, plan, input, 0, route));
+      omlx::m5::execute_moe_router_topk(context, plan, input, 0, route));
   const auto raw_indices = indices.read();
   const auto raw_scores = scores.read();
   for (std::uint32_t token = 0; token < tokens; ++token) {
-    std::vector<std::uint32_t> order(256);
+    std::vector<std::uint32_t> order(experts);
     std::iota(order.begin(), order.end(), 0);
     std::ranges::sort(order, [&](std::uint32_t left, std::uint32_t right) {
-      const auto lhs = probabilities[token * 256 + left];
-      const auto rhs = probabilities[token * 256 + right];
+      const auto lhs = probabilities[token * experts + left];
+      const auto rhs = probabilities[token * experts + right];
       return lhs != rhs ? lhs > rhs : left > right;
     });
     float total = 0.0F;
-    for (std::uint32_t slot = 0; slot < 8; ++slot) {
-      total += probabilities[token * 256 + order[slot]];
+    for (std::uint32_t slot = 0; slot < top_k; ++slot) {
+      total += probabilities[token * experts + order[slot]];
     }
-    for (std::uint32_t slot = 0; slot < 8; ++slot) {
+    for (std::uint32_t slot = 0; slot < top_k; ++slot) {
       std::uint32_t actual_index = 0;
       std::uint16_t actual_score_word = 0;
-      std::memcpy(&actual_index, raw_indices.data() + (token * 8 + slot) * 4,
+      std::memcpy(&actual_index,
+                  raw_indices.data() + (token * top_k + slot) * 4,
                   sizeof(actual_index));
       std::memcpy(&actual_score_word,
-                  raw_scores.data() + (token * 8 + slot) * 2,
+                  raw_scores.data() + (token * top_k + slot) * 2,
                   sizeof(actual_score_word));
       const auto expected_score =
           omlx::m5::bf16_to_float(omlx::m5::float_to_bf16(
-              probabilities[token * 256 + order[slot]] / total));
+              probabilities[token * experts + order[slot]] / total));
       expect(actual_index == order[slot] &&
                  omlx::m5::bf16_to_float(actual_score_word) == expected_score,
-             "MoE router top-8 differs from the composed oracle");
+             "MoE router top-k differs from the composed oracle");
     }
   }
 }
@@ -547,6 +551,8 @@ int main() {
     for (const auto tokens : {1U, 8U, 13U, 128U}) {
       run_router(context, tokens);
     }
+    run_router(context, 8, 509, 10);
+    run_router(context, 64, 512, 16);
     std::vector<Fixture> fixtures;
     for (const auto bits : {4U, 5U, 6U, 8U}) {
       for (const auto group : {64U, 128U}) {

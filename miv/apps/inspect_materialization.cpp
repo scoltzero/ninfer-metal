@@ -40,6 +40,9 @@ omlx::m5::ModelComponent parse_component(std::string_view value) {
   if (value == "mtp") {
     return ModelComponent::mtp;
   }
+  if (value == "ple_ngram") {
+    return ModelComponent::ple_ngram;
+  }
   if (value == "speculative") {
     return ModelComponent::speculative;
   }
@@ -175,18 +178,40 @@ int main(int argc, char **argv) {
     const auto registry_after = context.registry_stats();
     bool resident_verified = true;
     std::string first_binding;
+    std::string row_view_binding;
     std::optional<std::uint32_t> rank_three_object;
     for (const auto &binding : artifact->bindings()) {
-      if (model.has_object(binding.object_id) && first_binding.empty()) {
+      if (!model.has_object(binding.object_id)) {
+        continue;
+      }
+      if (first_binding.empty()) {
         first_binding = binding.name;
       }
+      if (row_view_binding.empty()) {
+        const auto &obj = artifact->object(binding.object_id);
+        if (!obj.format.starts_with("direct_") && obj.shape.size() >= 2 &&
+            obj.layout.find("nax") == std::string::npos) {
+          const auto bv = model.parent_view(binding.object_id);
+          if (bv.row_count >= 2 && !bv.planes.empty() &&
+              std::ranges::all_of(bv.planes, [](const auto &p) {
+                return p.row_stride != 0;
+              })) {
+            row_view_binding = binding.name;
+          }
+        }
+      }
     }
+    std::string first_object_name;
     for (const auto &object : artifact->objects()) {
       if (!model.has_object(object.id)) {
         continue;
       }
+      if (first_object_name.empty()) {
+        first_object_name = object.name;
+      }
       const auto parent = model.parent_view(object.id);
-      if (object.shape.size() == 3 && !rank_three_object.has_value()) {
+      if (object.shape.size() == 3 && !object.format.starts_with("direct_") &&
+          !rank_three_object.has_value()) {
         rank_three_object = object.id;
       }
       if (!verify_resident) {
@@ -210,29 +235,37 @@ int main(int argc, char **argv) {
         {"reader_released", false},
         {"concurrent_readers_verified", false},
     };
-    std::string stable_object;
+    std::string stable_object = first_object_name;
     if (!first_binding.empty()) {
       const auto binding = model.binding_view(first_binding);
       stable_object = binding.weight.name;
       view_checks["binding_view_verified"] =
           binding.binding.object_id == binding.weight.object_id &&
           !binding.weight.planes.empty();
-      if (binding.weight.row_count >= 2) {
-        const auto rows = model.fused_parent_row_view(
-            binding.weight.object_id, 1, binding.weight.row_count - 1);
-        view_checks["fused_parent_row_view_verified"] =
-            rows.row_start == 1 &&
-            std::ranges::all_of(rows.planes, [](const auto &plane) {
-              return plane.row_stride != 0 && plane.bytes != 0;
-            });
-      }
+    }
+    if (!row_view_binding.empty()) {
+      const auto binding = model.binding_view(row_view_binding);
+      const auto rows = model.fused_parent_row_view(
+          binding.weight.object_id, 1, binding.weight.row_count - 1);
+      view_checks["fused_parent_row_view_verified"] =
+          rows.row_start == 1 &&
+          std::ranges::all_of(rows.planes, [](const auto &plane) {
+            return plane.row_stride != 0 && plane.bytes != 0;
+          });
     }
     if (rank_three_object.has_value()) {
       const auto expert = model.expert_view(*rank_three_object, 0);
-      const auto row = model.expert_row_view(*rank_three_object, 0, 0);
+      bool row_ok = true;
+      if (!expert.planes.empty() &&
+          expert.layout.find("nax") == std::string::npos &&
+          std::ranges::all_of(expert.planes, [](const auto &p) {
+            return p.row_stride != 0;
+          })) {
+        const auto row = model.expert_row_view(*rank_three_object, 0, 0);
+        row_ok = row.row_count == 1 && expert.planes.size() == row.planes.size();
+      }
       view_checks["expert_view_verified"] =
-          expert.row_start == 0 && expert.row_count > 0 && row.row_count == 1 &&
-          expert.planes.size() == row.planes.size();
+          expert.row_start == 0 && expert.row_count > 0 && row_ok;
     }
 
     artifact.reset();

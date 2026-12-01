@@ -2215,3 +2215,9 @@
 "welcome.storage.port.sub" = "默认 8000。仅当端口已被占用时更改。";
 "welcome.window.title" = "欢迎使用 MIV";
 "—" = "—";
+
+"settings.engram.storage" = "Engram 存储位置";
+"settings.engram.detail" = "Qwen3.8-Flash-Next 重载后生效。SSD 模式按需读取 N-gram 行。";
+"settings.engram.auto" = "自动";
+"settings.engram.ssd" = "SSD 按需读取";
+"settings.engram.resident" = "常驻统一内存";

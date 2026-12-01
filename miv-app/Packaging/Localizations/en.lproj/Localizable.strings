@@ -2215,3 +2215,9 @@
 "welcome.storage.port.sub" = "Default 8000. Change this only if the port is already in use.";
 "welcome.window.title" = "Welcome to MIV";
 "—" = "—";
+
+"settings.engram.storage" = "Engram storage";
+"settings.engram.detail" = "Applies to Qwen3.8-Flash-Next after reload. SSD mode reads N-gram rows on demand.";
+"settings.engram.auto" = "Automatic";
+"settings.engram.ssd" = "Read from SSD";
+"settings.engram.resident" = "Keep in unified memory";

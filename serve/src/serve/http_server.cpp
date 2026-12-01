@@ -624,6 +624,13 @@ Json convert_anthropic_messages_to_openai(const Json &body) {
             {"tool_call_id", blk.value("tool_use_id", "")},
             {"content", result_text},
         });
+      } else if (type == "image" || type == "image_url" ||
+                 type == "input_image" || type == "video" ||
+                 type == "video_url" || type == "audio_url" ||
+                 type == "input_audio") {
+        throw std::invalid_argument(
+            "multimodal media content part '" + type +
+            "' is not supported by text-only MIV runtime");
       }
     }
     if (!tool_results.empty()) {
@@ -784,6 +791,23 @@ bool messages_contain_file_parts(const Json &messages) {
     }
   }
   return false;
+}
+
+std::string find_unsupported_media_part_type(const Json &messages) {
+  if (!messages.is_array()) return {};
+  for (const auto &msg : messages) {
+    if (!msg.is_object() || !msg.contains("content") || !msg.at("content").is_array()) continue;
+    for (const auto &part : msg.at("content")) {
+      if (!part.is_object()) continue;
+      const std::string type = part.value("type", "");
+      if (type == "image" || type == "image_url" || type == "input_image" ||
+          type == "video" || type == "video_url" || type == "audio_url" ||
+          type == "input_audio") {
+        return type;
+      }
+    }
+  }
+  return {};
 }
 
 bool is_anthropic_web_search_request(const Json &body) {
@@ -1050,6 +1074,13 @@ struct ServeHttpServer::Impl {
       model["prefill_ane_inactive_reason"] = stats.prefill_ane_inactive_reason;
     if (stats.kv_arch_adapter_reported)
       model["kv_arch_adapter"] = stats.kv_arch_adapter;
+    if (!stats.ple_residency_effective.empty()) {
+      model["ple_residency_effective"] = stats.ple_residency_effective;
+      model["ple_table_bytes"] = stats.ple_table_bytes;
+      model["ple_resident_bytes"] = stats.ple_resident_bytes;
+      model["ple_rows_read"] = stats.ple_rows_read;
+      model["ple_read_bytes"] = stats.ple_read_bytes;
+    }
     if (!model.contains("kv_accel_mode") && !stats.kv_accel_mode.empty() &&
         (stats.kv_arch_adapter_reported || stats.kv_accel_effective_reported ||
          stats.kv_accel_active_reported || stats.kv_accel_reason_reported ||
@@ -2151,6 +2182,16 @@ struct ServeHttpServer::Impl {
                          "invalid_request_error", "missing_messages");
       return;
     }
+    if (const std::string bad_media =
+            find_unsupported_media_part_type(body.at("messages"));
+        !bad_media.empty()) {
+      write_openai_error(
+          res, 400,
+          "multimodal media content part '" + bad_media +
+              "' is not supported by text-only MIV runtime",
+          "invalid_request_error", "unsupported_content_part");
+      return;
+    }
     if (messages_contain_file_parts(body.at("messages"))) {
       int aux_status = 0;
       std::string aux_body, aux_ct;
@@ -3094,6 +3135,17 @@ struct ServeHttpServer::Impl {
     if (target == nullptr) return;
     host_->touch_model_activity(target->id);
     apply_generation_defaults(body, target->generation_defaults);
+    if (body.contains("messages")) {
+      if (const std::string bad_media =
+              find_unsupported_media_part_type(body.at("messages"));
+          !bad_media.empty()) {
+        write_anthropic_error(
+            res, 400, "invalid_request_error",
+            "unsupported_content_part: multimodal media content part '" +
+                bad_media + "' is not supported by text-only MIV runtime");
+        return;
+      }
+    }
 
     bool stream = false;
     SamplingSpec sampling;

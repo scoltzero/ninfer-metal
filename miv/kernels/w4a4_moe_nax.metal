@@ -22,11 +22,16 @@ struct W4A4MoeGemmParams {
   uint k;          // input features  (h for SwiGLU, f for Down Scatter)
   uint padded_k;   // untiled weight padded_k (>= k, % 128 == 0)
   uint max_tiles;  // bit 31: use_gx32, bits 0..30: max_tiles
-  uint mp;         // input padded rows (for tiled a4_codes/scales)
+  uint mp;         // SwiGLU: bits 0..23 = padded rows, bits 24..31 = top_k (0 => 8)
   uint reserved;   // Mode B SwiGLU: bits 0..30 = mid_max_rows, bit 31 = skip_fwht64 (0 => FWHT-64)
 };
 
 namespace {
+
+inline uint w4a4_moe_source_token(uint assign, uint mp) {
+  const uint top_k = mp >> 24u;
+  return (top_k == 0u || top_k == 8u) ? (assign >> 3u) : (assign / top_k);
+}
 
 constant constexpr ulong kW4A4MoeHighOccSramBytes = 10240ul;
 constant constexpr uint kW4A4MoeStride = 64u;
@@ -221,7 +226,7 @@ inline void moe_mxfp4_w4a4_nax_swiglu_bm64_out64_impl(
       if (tid < valid_rows) {
         const uint assign = tile_assign[rb + tid];
         if (assign != 0xFFFFFFFFu) {
-          tok = assign >> 3u;
+          tok = w4a4_moe_source_token(assign, p.mp);
         }
       }
       tg_mem.tg_tok[tid] = tok;

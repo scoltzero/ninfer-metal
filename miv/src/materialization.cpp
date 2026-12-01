@@ -6,6 +6,7 @@
 #include <optional>
 #include <ranges>
 #include <stdexcept>
+#include <sys/sysctl.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -59,12 +60,12 @@ std::uint64_t flattened_rows(const ArtifactObject &object) {
   return rows;
 }
 
-std::array<bool, 4>
+std::array<bool, 5>
 selected_component_mask(std::span<const ModelComponent> components) {
   if (components.empty()) {
     throw std::invalid_argument("materialization component set is empty");
   }
-  std::array<bool, 4> selected{};
+  std::array<bool, 5> selected{};
   for (const auto component : components) {
     const auto index = static_cast<std::size_t>(component);
     if (index >= selected.size() || selected[index]) {
@@ -76,7 +77,7 @@ selected_component_mask(std::span<const ModelComponent> components) {
   return selected;
 }
 
-bool component_selected(const std::array<bool, 4> &selected,
+bool component_selected(const std::array<bool, 5> &selected,
                         ModelComponent component) {
   return selected.at(static_cast<std::size_t>(component));
 }
@@ -164,6 +165,8 @@ std::string_view to_string(ModelComponent component) {
     return "vision";
   case ModelComponent::mtp:
     return "mtp";
+  case ModelComponent::ple_ngram:
+    return "ple_ngram";
   case ModelComponent::speculative:
     return "speculative";
   }
@@ -177,8 +180,14 @@ ModelComponent classify_model_component(std::string_view name) {
   if (contains(".mtp.") || name.starts_with("mtp.")) {
     return ModelComponent::mtp;
   }
+  if (contains(".ple_embedding.ngram_embedding.shards."))
+    return ModelComponent::ple_ngram;
   if (contains("vision_model") || contains("vision_tower") ||
-      contains("visual.")) {
+      name.starts_with("visual.") || contains(".visual.") ||
+      contains("multi_modal_projector") || contains("mm_projector") ||
+      name.starts_with("aligner.") || contains(".aligner.") ||
+      contains("audio_tower") || name.starts_with("talker.") ||
+      contains(".talker.")) {
     return ModelComponent::vision;
   }
   if (contains("draft_model") || contains(".draft.") || contains(".dflash") ||
@@ -202,7 +211,42 @@ plan_model_materialization(const ArtifactModel &artifact,
     throw std::invalid_argument(
         "materialization plane alignment must be a power of two at least 256");
   }
-  const auto selected = selected_component_mask(options.components);
+  auto selected = selected_component_mask(options.components);
+  if (options.ple_residency != "auto" && options.ple_residency != "mmap" &&
+      options.ple_residency != "resident")
+    throw std::invalid_argument("ple_residency must be auto, resident or mmap");
+  if (component_selected(selected, ModelComponent::text)) {
+    bool select_ple = options.ple_residency == "resident";
+    if (options.ple_residency == "auto") {
+      std::uint64_t physical = options.physical_memory_override_bytes;
+      if (physical == 0) {
+        std::size_t size = sizeof(physical);
+        ::sysctlbyname("hw.memsize", &physical, &size, nullptr, 0);
+      }
+      select_ple = physical >= (160ULL << 30);
+      if (select_ple && options.memory_budget_bytes > 0) {
+        std::uint64_t base_bytes = 0;
+        std::uint64_t ple_bytes = 0;
+        for (const auto &object : artifact.objects()) {
+          const auto comp = classify_model_component(object.name);
+          if (comp == ModelComponent::ple_ngram) {
+            for (const auto &plane : object.planes)
+              ple_bytes += align_up(
+                  plane.bytes, std::max(options.plane_alignment, plane.alignment),
+                  "ple plane");
+          } else if (component_selected(selected, comp)) {
+            for (const auto &plane : object.planes)
+              base_bytes += align_up(
+                  plane.bytes, std::max(options.plane_alignment, plane.alignment),
+                  "weight plane");
+          }
+        }
+        if (ple_bytes > 0 && base_bytes + ple_bytes > options.memory_budget_bytes)
+          select_ple = false;
+      }
+    }
+    selected[static_cast<size_t>(ModelComponent::ple_ngram)] = select_ple;
+  }
   const auto device_limit = context.capabilities().max_buffer_length;
   // Apple Silicon Metal Compute ICBs (MTLIndirectComputeCommand
   // setKernelBuffer:offset:atIndex:) truncate buffer offsets >= 4 GiB without
@@ -363,7 +407,8 @@ public:
         stride = plane.bytes / rows;
       }
       if (sliced) {
-        if (object_record.layout == "mivfp4_expert_nax_lane_g64_v2" &&
+        if ((object_record.layout == "mivfp4_expert_nax_lane_g64_v2" ||
+             object_record.layout == "oq_expert_nax_lane_g64_v2") &&
             object_record.shape.size() == 3 &&
             row_count == object_record.shape[1] &&
             (row_start % row_count) == 0 &&
@@ -555,6 +600,11 @@ MaterializedModel materialize_model(const ArtifactModel &artifact,
     impl->object_ids.emplace(object.name, object.id);
     impl->objects[object.id] = std::move(storage);
   }
+  std::vector<std::byte> staging;
+  const bool has_engram =
+      std::ranges::any_of(artifact.objects(), [](const auto &o) {
+        return o.layout == "oq_rowsplit_k32_v1";
+      });
   for (const auto &placement : plan.placements) {
     const auto &object = artifact.object(placement.object_id);
     const auto &plane = artifact.plane(object, placement.plane_kind);
@@ -564,8 +614,19 @@ MaterializedModel materialize_model(const ArtifactModel &artifact,
       throw std::logic_error("materialization placement contract mismatch");
     }
     auto &storage = *impl->objects.at(object.id);
-    context.upload_into(impl->segments[placement.segment_index],
-                        artifact.plane_bytes(object, plane), placement.offset);
+    if (has_engram) {
+      for (uint64_t offset = 0; offset < plane.bytes;) {
+        staging.resize(std::min<uint64_t>(8ULL << 20, plane.bytes - offset));
+        artifact.read_plane_chunk(plane, offset, staging);
+        context.upload_into(impl->segments[placement.segment_index], staging,
+                            placement.offset + offset);
+        offset += staging.size();
+      }
+    } else {
+      context.upload_into(impl->segments[placement.segment_index],
+                          artifact.plane_bytes(object, plane),
+                          placement.offset);
+    }
     storage.planes.push_back({
         .kind = plane.kind,
         .segment_index = placement.segment_index,

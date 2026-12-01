@@ -40,28 +40,26 @@ inline uint moe_affine_code(device const uchar *base, device const uchar *high,
   }
 }
 
-kernel void omlx_m5_moe_router_top8(device const bfloat *probabilities
-                                    [[buffer(0)]],
-                                    device uint *indices [[buffer(1)]],
-                                    device bfloat *scores [[buffer(2)]],
-                                    constant MoeParams &params [[buffer(3)]],
-                                    uint lane [[thread_index_in_simdgroup]],
-                                    uint3 tg_position
-                                    [[threadgroup_position_in_grid]]) {
-  constexpr uint top_k = 8;
+template <uint MaxK>
+inline void moe_route_probabilities(device const bfloat *probabilities,
+                                    device uint *indices, device bfloat *scores,
+                                    constant MoeParams &params, uint lane,
+                                    uint3 tg_position) {
+  const uint top_k = MaxK == 8 ? 8u : params.top_k;
   const uint token = tg_position.y;
   if (token >= params.tokens)
     return;
-  const uint per_lane = min(params.experts / 32u, 8u);
+  const uint per_lane = min((params.experts + 31u) / 32u, MaxK);
   device const bfloat *row = probabilities + ulong(token) * params.experts;
-  float values[8];
-  bool taken[8];
+  float values[MaxK];
+  bool taken[MaxK];
   for (uint index = 0; index < per_lane; ++index) {
-    values[index] = float(row[lane * per_lane + index]);
-    taken[index] = false;
+    uint id = lane * per_lane + index;
+    taken[index] = id >= params.experts;
+    values[index] = taken[index] ? -INFINITY : float(row[id]);
   }
-  float selected_values[top_k];
-  uint selected_indices[top_k];
+  float selected_values[MaxK];
+  uint selected_indices[MaxK];
   for (uint selected = 0; selected < top_k; ++selected) {
     int tier = -1;
     float best = -INFINITY;
@@ -111,6 +109,30 @@ kernel void omlx_m5_moe_router_top8(device const bfloat *probabilities
               : bfloat(0.0f);
     }
   }
+}
+
+kernel void omlx_m5_moe_router_top8(device const bfloat *probabilities
+                                    [[buffer(0)]],
+                                    device uint *indices [[buffer(1)]],
+                                    device bfloat *scores [[buffer(2)]],
+                                    constant MoeParams &params [[buffer(3)]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint3 tg_position
+                                    [[threadgroup_position_in_grid]]) {
+  moe_route_probabilities<8>(probabilities, indices, scores, params, lane,
+                             tg_position);
+}
+
+kernel void omlx_m5_moe_router_topk(device const bfloat *probabilities
+                                    [[buffer(0)]],
+                                    device uint *indices [[buffer(1)]],
+                                    device bfloat *scores [[buffer(2)]],
+                                    constant MoeParams &params [[buffer(3)]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint3 tg_position
+                                    [[threadgroup_position_in_grid]]) {
+  moe_route_probabilities<16>(probabilities, indices, scores, params, lane,
+                              tg_position);
 }
 
 template <uint GroupSize>

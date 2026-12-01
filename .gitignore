@@ -52,7 +52,8 @@ omlx/**/*.log
 # and historical milestone logs (kept intact on local disk, excluded from GitHub).
 /architecture/
 /bench/
-/tools/
+/tools/*
+!/tools/snapshot_checkpoint_headers.py
 /hardware-software-boundaries-v1.md
 /m5-series-silicon-optimization-guide.md
 /m5-ultra-arrival-runbook.md

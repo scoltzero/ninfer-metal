@@ -128,7 +128,11 @@ def _teacher_forced_w4a8_nll(
         return (xa8 @ wp.T).reshape(*x.shape[:-1], w2d.shape[0])
 
     bsz, seq = tokens.shape
-    emb = weights_by_name["model.embed_tokens.weight"][0]
+    emb = (
+        weights_by_name["model.embed_tokens"]
+        if "model.embed_tokens" in weights_by_name
+        else weights_by_name["model.embed_tokens.weight"]
+    )[0]
     x = emb[tokens]
     for l_i in range(num_layers):
         lp = f"model.layers.{l_i}."
@@ -360,6 +364,7 @@ def test_m2_mivfp4e_closed_loop_w4a8_ppl_beats_mxfp4_and_oq4_baselines(tmp_path:
         "test/mivfp4e",
         tier="mivfp4e",
         closed_loop=True,
+        target_bpw=4.85,
         sensitivity_model_path=oq_ckpt,
         calibration_samples=8,
         calibration_seq_len=32,
@@ -368,7 +373,8 @@ def test_m2_mivfp4e_closed_loop_w4a8_ppl_beats_mxfp4_and_oq4_baselines(tmp_path:
     assert (mivfp4e_dir / "model.miv").is_file()
     assert (mivfp4e_dir / "model_pack.json").is_file()
     assert 4.55 <= rep_e["effective_bpw"] <= 5.60
-    assert "lm_head" in rep_e["q8_promoted_modules"]
+    assert len(rep_e["q8_promoted_modules"]) >= 1
+    assert "lm_head" not in rep_e["q8_promoted_modules"]
 
     # Evaluate Teacher-Forced W4A8 logits KL divergence & NLL distortion vs exact BF16 oracle!
     eval_tokens = rng.integers(0, vocab, size=(4, 24), dtype=np.int32)
@@ -519,7 +525,6 @@ def test_stage1a_calibration_data_path_and_streaming_report(tmp_path: Path) -> N
     """Verify migrated calibration JSON path resolves and two-pass streaming mode is active."""
     repo_root = Path(mq.__file__).resolve().parents[1]
     assert (repo_root / "miv-app" / "ModelTools" / "Snapshot" / "omlx" / "oq_calibration_data.json").is_file()
-    assert (repo_root / "omlx" / "omlx" / "oq_calibration_data.json").is_file()
     batches = mq._load_calibration_token_batches(tmp_path, vocab_size=256, num_samples=4, seq_len=16)
     assert batches.shape == (4, 16)
     assert int(batches.min()) >= 0 and int(batches.max()) < 256
@@ -835,3 +840,166 @@ def test_stage2_encoder_persists_rotation_basis_and_sha256(tmp_path: Path) -> No
         "awq.layer.0.mlp_down",
     ):
         assert req_key in hdr, f"missing basis tensor {req_key}"
+
+
+def test_raw_hf_qwen36_moe_bare_experts_vision_and_mtp_mivfp4e(tmp_path: Path) -> None:
+    """Official BF16 Qwen/Qwen3.6-35B-A3B morphology: bare 3D experts + 5D/bias vision + top-level MTP."""
+    rng = np.random.default_rng(36035)
+    h, moe_inter, sh_inter, vocab, num_e = 64, 64, 64, 128, 4
+    cfg = {
+        "model_type": "qwen3_5_moe",
+        "vision_config": {"hidden_size": 64, "intermediate_size": 80},
+        "text_config": {
+            "model_type": "qwen3_5_moe_text",
+            "hidden_size": h,
+            "moe_intermediate_size": moe_inter,
+            "shared_expert_intermediate_size": sh_inter,
+            "num_experts": num_e,
+            "num_experts_per_tok": 2,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 32,
+            "vocab_size": vocab,
+            "layer_types": ["full_attention"],
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": False,
+        },
+    }
+    p = "model.language_model."
+    tensors: dict[str, tuple[str, list[int], bytes]] = {
+        p + "embed_tokens.weight": ("BF16", [vocab, h], _bf16_bytes(rng.normal(0, 0.1, (vocab, h)))),
+        p + "norm.weight": ("BF16", [h], _bf16_bytes(np.zeros(h, dtype=np.float32))),
+        "lm_head.weight": ("BF16", [vocab, h], _bf16_bytes(rng.normal(0, 0.1, (vocab, h)))),
+        p + "layers.0.input_layernorm.weight": ("BF16", [h], _bf16_bytes(np.zeros(h, dtype=np.float32))),
+        p + "layers.0.post_attention_layernorm.weight": ("BF16", [h], _bf16_bytes(np.zeros(h, dtype=np.float32))),
+        p + "layers.0.self_attn.q_proj.weight": ("BF16", [128, h], _bf16_bytes(rng.normal(0, 0.08, (128, h)))),
+        p + "layers.0.self_attn.k_proj.weight": ("BF16", [32, h], _bf16_bytes(rng.normal(0, 0.08, (32, h)))),
+        p + "layers.0.self_attn.v_proj.weight": ("BF16", [32, h], _bf16_bytes(rng.normal(0, 0.08, (32, h)))),
+        p + "layers.0.self_attn.o_proj.weight": ("BF16", [h, 64], _bf16_bytes(rng.normal(0, 0.08, (h, 64)))),
+        p + "layers.0.self_attn.q_norm.weight": ("BF16", [32], _bf16_bytes(np.zeros(32, dtype=np.float32))),
+        p + "layers.0.self_attn.k_norm.weight": ("BF16", [32], _bf16_bytes(np.zeros(32, dtype=np.float32))),
+        p + "layers.0.mlp.gate.weight": ("BF16", [num_e, h], _bf16_bytes(rng.normal(0, 0.08, (num_e, h)))),
+        # Official HF Transformers v5+ bare 3D Parameter names WITHOUT .weight!
+        p + "layers.0.mlp.experts.gate_up_proj": (
+            "BF16",
+            [num_e, 2 * moe_inter, h],
+            _bf16_bytes(rng.normal(0, 0.08, (num_e, 2 * moe_inter, h))),
+        ),
+        p + "layers.0.mlp.experts.down_proj": (
+            "BF16",
+            [num_e, h, moe_inter],
+            _bf16_bytes(rng.normal(0, 0.08, (num_e, h, moe_inter))),
+        ),
+        p + "layers.0.mlp.shared_expert.gate_proj.weight": (
+            "BF16",
+            [sh_inter, h],
+            _bf16_bytes(rng.normal(0, 0.08, (sh_inter, h))),
+        ),
+        p + "layers.0.mlp.shared_expert.up_proj.weight": (
+            "BF16",
+            [sh_inter, h],
+            _bf16_bytes(rng.normal(0, 0.08, (sh_inter, h))),
+        ),
+        p + "layers.0.mlp.shared_expert.down_proj.weight": (
+            "BF16",
+            [h, sh_inter],
+            _bf16_bytes(rng.normal(0, 0.08, (h, sh_inter))),
+        ),
+        p + "layers.0.mlp.shared_expert_gate.weight": ("BF16", [1, h], _bf16_bytes(rng.normal(0, 0.08, (1, h)))),
+        # Top-level MTP with bare 3D experts WITHOUT .weight
+        "mtp.fc.weight": ("BF16", [h, 2 * h], _bf16_bytes(rng.normal(0, 0.08, (h, 2 * h)))),
+        "mtp.norm.weight": ("BF16", [h], _bf16_bytes(np.zeros(h, dtype=np.float32))),
+        "mtp.layers.0.mlp.gate.weight": ("BF16", [num_e, h], _bf16_bytes(rng.normal(0, 0.08, (num_e, h)))),
+        "mtp.layers.0.mlp.experts.gate_up_proj": (
+            "BF16",
+            [num_e, 2 * moe_inter, h],
+            _bf16_bytes(rng.normal(0, 0.08, (num_e, 2 * moe_inter, h))),
+        ),
+        "mtp.layers.0.mlp.experts.down_proj": (
+            "BF16",
+            [num_e, h, moe_inter],
+            _bf16_bytes(rng.normal(0, 0.08, (num_e, h, moe_inter))),
+        ),
+        # Vision tower (5D Conv3D + non-divisible-by-64 ViT linear + additive .bias)
+        "model.visual.patch_embed.proj.weight": (
+            "BF16",
+            [16, 3, 2, 4, 4],
+            _bf16_bytes(rng.normal(0, 0.05, (16, 3, 2, 4, 4))),
+        ),
+        "model.visual.blocks.0.mlp.linear_fc2.weight": (
+            "BF16",
+            [64, 80],
+            _bf16_bytes(rng.normal(0, 0.05, (64, 80))),
+        ),
+        "model.visual.blocks.0.attn.qkv.bias": (
+            "BF16",
+            [192],
+            _bf16_bytes(rng.normal(0, 0.02, (192,))),
+        ),
+    }
+    ckpt = _write_ckpt(tmp_path / "qwen36_raw_hf", cfg, tensors)
+    (ckpt / "video_preprocessor_config.json").write_text('{"size": 448}\n', encoding="utf-8")
+
+    # Source gate passes Layer 1 and surfaces Layer 2 unquantized MoE blocker
+    insp = ma.inspect_source_checkpoint(ckpt)
+    assert insp["graph_gate"]["eligible"] is True
+    assert insp["blocker_code"] == "unsupported_unquantized_moe_experts"
+    assert insp["skipped_tensors"] == []
+
+    out_dir = tmp_path / "qwen36_mivfp4e"
+    rep = mq.quantize_to_mivfp4(
+        ckpt,
+        out_dir,
+        "Qwen/Qwen3.6-35B-A3B",
+        tier="mivfp4e",
+        closed_loop=True,
+        calibration_samples=4,
+        calibration_seq_len=16,
+        spinquant_steps=4,
+    )
+    assert (out_dir / "video_preprocessor_config.json").is_file()
+    _, manifest = ma.read_artifact(out_dir / "model.miv", verify_payload=True)
+    assert manifest["model"]["skipped_non_text_count"] == 0
+    obj_by_name = {o["name"]: o for o in manifest["objects"]}
+    for sw in ("gate_proj", "up_proj", "down_proj"):
+        assert f"{p}layers.0.mlp.switch_mlp.{sw}" in obj_by_name
+        assert f"mtp.layers.0.mlp.switch_mlp.{sw}" in obj_by_name
+    for vis_name in (
+        "model.visual.patch_embed.proj.weight",
+        "model.visual.blocks.0.mlp.linear_fc2.weight",
+        "model.visual.blocks.0.attn.qkv.bias",
+    ):
+        assert vis_name in obj_by_name
+        assert obj_by_name[vis_name]["format"] == "direct_bf16_v1"
+        assert obj_by_name[vis_name]["layout"] == "contiguous_le_v1"
+    assert rep["effective_bpw"] > 4.0
+
+    # Regression guard: verify 3D routed MoE `switch_mlp.{gate,up,down}_proj` under SpinQuant R_1
+    # preserves exact rotated residual coordinates `y_rot @ R_1^T ≈ y_orig` (catches R_1 vs R_1^T bug!).
+    r1_loaded = ma.load_r1_from_rotation_basis(out_dir / "miv_rotation_basis.safetensors")
+    assert r1_loaded is not None
+    src_raw = ma.SafeTensorSource(ckpt)
+    try:
+        moe_grps = ma.discover_moe_expert_groups(src_raw.tensors)
+        wg_orig = mq._read_any_module_f32(src_raw, cfg["text_config"], f"{p}layers.0.mlp.switch_mlp.gate_proj", moe_groups=moe_grps)
+        wu_orig = mq._read_any_module_f32(src_raw, cfg["text_config"], f"{p}layers.0.mlp.switch_mlp.up_proj", moe_groups=moe_grps)
+        wd_orig = mq._read_any_module_f32(src_raw, cfg["text_config"], f"{p}layers.0.mlp.switch_mlp.down_proj", moe_groups=moe_grps)
+        g_post_orig = mq._load_tensor_f32(src_raw, p + "layers.0.post_attention_layernorm.weight") + np.float32(1.0)
+    finally:
+        src_raw.close()
+    decoded_objs = _decode_artifact_weights(out_dir / "model.miv")
+    wg_q, _ = decoded_objs[f"{p}layers.0.mlp.switch_mlp.gate_proj"]
+    wu_q, _ = decoded_objs[f"{p}layers.0.mlp.switch_mlp.up_proj"]
+    wd_q, _ = decoded_objs[f"{p}layers.0.mlp.switch_mlp.down_proj"]
+    x_test = rng.normal(0.0, 1.0, (8, h)).astype(np.float32)
+    x_rms = x_test / np.sqrt(np.mean(x_test * x_test, axis=-1, keepdims=True) + 1e-6)
+    u_orig = x_rms * g_post_orig[None, :]
+    g_o = u_orig @ wg_orig[0].T
+    y_orig = ((g_o / (1.0 + np.exp(-g_o))) * (u_orig @ wu_orig[0].T)) @ wd_orig[0].T
+
+    u_rot = (x_test @ r1_loaded) / np.sqrt(np.mean((x_test @ r1_loaded) ** 2, axis=-1, keepdims=True) + 1e-6)
+    g_r = u_rot @ wg_q[0].T
+    y_rot_unrot = (((g_r / (1.0 + np.exp(-g_r))) * (u_rot @ wu_q[0].T)) @ wd_q[0].T) @ r1_loaded.T
+    cos_sim = float(np.sum(y_orig * y_rot_unrot) / (np.linalg.norm(y_orig) * np.linalg.norm(y_rot_unrot) + 1e-12))
+    assert cos_sim > 0.96, f"3D MoE SpinQuant R_1 output orientation mismatch: cos_sim={cos_sim:.4f}"

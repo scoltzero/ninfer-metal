@@ -54,6 +54,7 @@ struct Options {
   std::filesystem::path libraries =
       std::filesystem::path(OMLX_M5_QWEN_AR_METALLIB_PATH).parent_path();
   std::string lora_adapter;
+  std::string ple_residency = "auto";
   std::string lora_mode = "merge";
   std::vector<std::int32_t> prompt;
   std::int32_t max_context = 1024, max_new = 16, repeat = 1;
@@ -62,7 +63,7 @@ struct Options {
   bool plan_only = false;
   std::optional<std::string> linear_route_ab;
   std::optional<std::string> m4_short_routes;
-  std::string sampling_contract="legacy_rejection_v1",spec_backend="none";
+  std::string sampling_contract = "legacy_rejection_v1", spec_backend = "auto";
   std::int32_t draft_tokens=0,max_concurrency=1;
   bool batch_enabled=false,projection_prototype=false;
 };
@@ -76,15 +77,20 @@ std::string format_runner_help() {
       << "  --artifact PATH                  Model .miv / .omlxm5 artifact\n"
       << "  --config PATH                    Model config.json path\n"
       << "  --kernel-directory PATH          Metal .metallib shader directory\n"
-      << "  --lora, --lora-adapter PATH      LoRA adapter directory (HF PEFT or mlx-lm)\n"
-      << "  --lora-mode merge|bypass         LoRA execution mode (default: merge)\n"
+      << "  --lora, --lora-adapter PATH      LoRA adapter directory (HF PEFT "
+         "or mlx-lm)\n"
+      << "  --ple-residency auto|resident|mmap   Qwen4 Engram table storage\n"
+      << "  --lora-mode merge|bypass         LoRA execution mode (default: "
+         "merge)\n"
       << "  --prompt ID,ID,...               Comma-separated prompt token IDs\n"
       << "  --max-context N                  Max sequence context (>= 1024)\n"
       << "  --max-new-tokens N               Tokens to generate (default: 16)\n"
       << "  --repeat N                       Repeat generation N times\n"
-      << "  --max-concurrency N              Concurrent slots 1..8 (default: 1)\n"
+      << "  --max-concurrency N              Concurrent slots 1..8 (default: "
+         "1)\n"
       << "  --batch-mode on|off              Enable batched step execution\n"
-      << "  --spec-backend none|dflash2      Speculative decoding backend\n"
+      << "  --spec-backend auto|none|mtp|dflash2      Speculative decoding "
+         "backend\n"
       << "  --draft-tokens N                 Speculative draft depth\n"
       << "  --draft-artifact PATH            DFlash2 draft artifact\n"
       << "  --draft-config PATH              DFlash2 draft config.json\n"
@@ -141,6 +147,8 @@ Options parse(int argc, char **argv) {
       o.artifact = expand_user_path(value());
     else if (key == "--config")
       o.config = expand_user_path(value());
+    else if (key == "--ple-residency")
+      o.ple_residency = value();
     else if (key == "--kernel-directory")
       o.libraries = expand_user_path(value());
     else if (key == "--lora" || key == "--lora-adapter")
@@ -191,7 +199,12 @@ Options parse(int argc, char **argv) {
     throw std::invalid_argument(
         "requires artifact/config, max-context>=1024, positive limits and "
         "prompt (unless plan-only)");
-  if(o.spec_backend!="none" && o.spec_backend!="dflash2")throw std::invalid_argument("unsupported spec backend");
+  if (o.spec_backend != "auto" && o.spec_backend != "none" &&
+      o.spec_backend != "mtp" && o.spec_backend != "dflash2")
+    throw std::invalid_argument("unsupported spec backend");
+  if (o.spec_backend == "mtp" && (o.draft_tokens < 0 || o.draft_tokens > 4))
+    throw std::invalid_argument(
+        "MTP draft depth must be 1..4 or 0 for default");
   if(o.spec_backend=="none" && o.draft_tokens)throw std::invalid_argument("none requires draft tokens 0");
   if(o.spec_backend=="dflash2" && (o.draft_tokens<1 || o.draft_tokens>7 || o.draft_artifact.empty() || o.draft_config.empty() || o.plan_only))
     throw std::invalid_argument("dflash2 requires D1-7 and artifact/config; plan-only remains AR");
@@ -199,7 +212,13 @@ Options parse(int argc, char **argv) {
   return o;
 }
 Json stats_json(const StatsReport &s) {
-  return {{"model_execution_kind", s.model_execution_kind},
+  return {
+      {"model_execution_kind", s.model_execution_kind},
+      {"ple_residency_effective", s.ple_residency_effective},
+      {"ple_table_bytes", s.ple_table_bytes},
+      {"ple_resident_bytes", s.ple_resident_bytes},
+      {"ple_rows_read", s.ple_rows_read},
+      {"ple_read_bytes", s.ple_read_bytes},
       {"sampling_contract_id", s.sampling_contract_id},
       {"numeric_contract_id", s.numeric_contract_id},
       {"chunk_policy_id", s.chunk_policy_id},
@@ -214,11 +233,11 @@ Json stats_json(const StatsReport &s) {
       {"shared_head_projection_rows", s.shared_head_projection_rows},
       {"shared_head_projection_gpu_ms", s.shared_head_projection_gpu_ms},
 
-          {"artifact_id", s.artifact_id},
-          {"route_table_id", s.route_table_id},
-          {"kernel_family", s.kernel_family},
-          {"spec_gpu_timed_rounds", s.spec_gpu_timed_rounds},
-          {"spec_rounds", s.spec_rounds},
+      {"artifact_id", s.artifact_id},
+      {"route_table_id", s.route_table_id},
+      {"kernel_family", s.kernel_family},
+      {"spec_gpu_timed_rounds", s.spec_gpu_timed_rounds},
+      {"spec_rounds", s.spec_rounds},
       {"spec_cost_completed_rounds", s.spec_cost_completed_rounds},
       {"spec_cost_aborted_rounds", s.spec_cost_aborted_rounds},
       {"spec_cost_committed_tokens", s.spec_cost_committed_tokens},
@@ -228,48 +247,48 @@ Json stats_json(const StatsReport &s) {
       {"spec_cost_depth_committed_tokens", s.spec_cost_depth_committed_tokens},
       {"spec_cost_depth_wall_ms", s.spec_cost_depth_wall_ms},
 
-          {"spec_target_verify_calls", s.spec_target_verify_calls},
-          {"spec_replay_calls", s.spec_replay_calls},
-          {"spec_proposal_tokens", s.spec_proposal_tokens},
-          {"spec_accepted_tokens", s.spec_accepted_tokens},
-          {"spec_accept_hist", s.spec_accept_hist},
-          {"spec_host_read_bytes", s.spec_host_read_bytes},
-          {"spec_context_rows_projected", s.spec_context_rows_projected},
-          {"spec_context_rows_reused", s.spec_context_rows_reused},
-          {"spec_context_rows_launched", s.spec_context_rows_launched},
-          {"short_matrix_calls", s.short_matrix_calls},
-          {"short_lane_calls", s.short_lane_calls},
-          {"spec_draft_gpu_ms", s.spec_draft_gpu_ms},
-          {"spec_verify_gpu_ms", s.spec_verify_gpu_ms},
-          {"spec_verify_selector_gpu_ms", s.spec_verify_selector_gpu_ms},
-          {"spec_commit_gpu_ms", s.spec_commit_gpu_ms},
-          {"batch_submissions", s.batch_submissions},
-          {"batch_rows", s.batch_rows},
-          {"batch_fallback_steps", s.batch_fallback_steps},
-          {"batch_size_counts", s.batch_size_counts},
-          {"batch_width_counts", s.batch_width_counts},
-          {"batched_ar_steps", s.batched_ar_steps},
-          {"batched_verify_rounds", s.batched_verify_rounds},
-          {"batch_gpu_ms", s.batch_gpu_ms},
-          {"batch_sampler_icb_replays", s.batch_sampler_icb_replays},
-          {"actual_b", s.actual_b},
-          {"actual_w", s.actual_w},
-          {"prefix_hits", s.prefix_hits},
-          {"prefix_partial_hits", s.prefix_partial_hits},
-          {"prefix_misses", s.prefix_misses},
-          {"prefix_evictions", s.prefix_evictions},
-          {"prefix_restored_tokens", s.prefix_restored_tokens},
-          {"ar_steps", s.ar_steps},
-          {"ar_layer_calls", s.ar_layer_calls},
-          {"ar_host_read_bytes", s.ar_host_read_bytes},
-          {"ar_gpu_timed_steps", s.ar_gpu_timed_steps},
-          {"ar_prefill_gpu_ms", s.ar_prefill_gpu_ms},
-          {"ar_decode_gpu_ms", s.ar_decode_gpu_ms},
-          {"fallback_reason", s.fallback_reason},
-          {"lora_adapter", s.lora_adapter},
-          {"lora_mode", s.lora_mode},
-          {"lora_buffer_bytes", s.lora_buffer_bytes},
-          {"lora_adapted_layers", s.lora_adapted_layers}};
+      {"spec_target_verify_calls", s.spec_target_verify_calls},
+      {"spec_replay_calls", s.spec_replay_calls},
+      {"spec_proposal_tokens", s.spec_proposal_tokens},
+      {"spec_accepted_tokens", s.spec_accepted_tokens},
+      {"spec_accept_hist", s.spec_accept_hist},
+      {"spec_host_read_bytes", s.spec_host_read_bytes},
+      {"spec_context_rows_projected", s.spec_context_rows_projected},
+      {"spec_context_rows_reused", s.spec_context_rows_reused},
+      {"spec_context_rows_launched", s.spec_context_rows_launched},
+      {"short_matrix_calls", s.short_matrix_calls},
+      {"short_lane_calls", s.short_lane_calls},
+      {"spec_draft_gpu_ms", s.spec_draft_gpu_ms},
+      {"spec_verify_gpu_ms", s.spec_verify_gpu_ms},
+      {"spec_verify_selector_gpu_ms", s.spec_verify_selector_gpu_ms},
+      {"spec_commit_gpu_ms", s.spec_commit_gpu_ms},
+      {"batch_submissions", s.batch_submissions},
+      {"batch_rows", s.batch_rows},
+      {"batch_fallback_steps", s.batch_fallback_steps},
+      {"batch_size_counts", s.batch_size_counts},
+      {"batch_width_counts", s.batch_width_counts},
+      {"batched_ar_steps", s.batched_ar_steps},
+      {"batched_verify_rounds", s.batched_verify_rounds},
+      {"batch_gpu_ms", s.batch_gpu_ms},
+      {"batch_sampler_icb_replays", s.batch_sampler_icb_replays},
+      {"actual_b", s.actual_b},
+      {"actual_w", s.actual_w},
+      {"prefix_hits", s.prefix_hits},
+      {"prefix_partial_hits", s.prefix_partial_hits},
+      {"prefix_misses", s.prefix_misses},
+      {"prefix_evictions", s.prefix_evictions},
+      {"prefix_restored_tokens", s.prefix_restored_tokens},
+      {"ar_steps", s.ar_steps},
+      {"ar_layer_calls", s.ar_layer_calls},
+      {"ar_host_read_bytes", s.ar_host_read_bytes},
+      {"ar_gpu_timed_steps", s.ar_gpu_timed_steps},
+      {"ar_prefill_gpu_ms", s.ar_prefill_gpu_ms},
+      {"ar_decode_gpu_ms", s.ar_decode_gpu_ms},
+      {"fallback_reason", s.fallback_reason},
+      {"lora_adapter", s.lora_adapter},
+      {"lora_mode", s.lora_mode},
+      {"lora_buffer_bytes", s.lora_buffer_bytes},
+      {"lora_adapted_layers", s.lora_adapted_layers}};
 }
 } // namespace
 
@@ -287,7 +306,8 @@ int main(int argc, char **argv) {
       auto weights =
           plan_model_materialization(artifact, context,
                                      {.components = {ModelComponent::text},
-                                      .require_verified_payload = false});
+                                      .require_verified_payload = false,
+                                      .ple_residency = o.ple_residency});
       auto memory = plan_qwen_forward_memory(config,o.max_context,0,false,false,false,
         parse_sampling_contract(o.sampling_contract)==SamplingContract::PositionCoupledV1,
         parse_sampling_contract(o.sampling_contract)==SamplingContract::PositionCoupledV1);
@@ -314,6 +334,7 @@ int main(int argc, char **argv) {
     }
     LoadOptions load;
     load.sampling_contract=o.sampling_contract;
+    load.ple_residency = o.ple_residency;
     load.model_dir = o.config.parent_path().string();
     load.max_context = o.max_context;
     load.max_concurrency=o.max_concurrency;
@@ -325,6 +346,12 @@ int main(int argc, char **argv) {
     }
     load.path_overrides = {{"artifact", o.artifact.string()},
                            {"kernel_directory", o.libraries.string()}};
+    if (o.spec_backend == "none")
+      load.path_overrides["enable_mtp"] = "off";
+    if (o.spec_backend == "mtp")
+      load.speculative = {
+          .backend = SpeculativeBackend::mtp,
+          .draft_tokens = std::uint32_t(o.draft_tokens ? o.draft_tokens : 3)};
     if(o.spec_backend=="dflash2")load.path_overrides["draft_artifact"]=o.draft_artifact.string();
     if(o.batch_enabled)load.path_overrides["batch_mode"]="on";
     if(o.projection_prototype)load.path_overrides["batch_projection_prototype"]="on";

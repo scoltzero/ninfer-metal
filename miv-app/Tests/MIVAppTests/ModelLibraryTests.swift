@@ -126,7 +126,7 @@ final class ModelLibraryTests: XCTestCase {
 
         // MIV Core tab is ultra-clean: zero prefill fields remain in ModelField.miv.
         XCTAssertEqual(Set(ModelField.miv.map(\.id)),
-                       Set(["artifact", "metallib_dir", "batch_mode", "sampling_contract"]))
+                       Set(["artifact", "metallib_dir", "batch_mode", "sampling_contract", "ple_residency"]))
         for prefillKey in ["prefill_linear_mode", "prefill_attention_mode", "prefill_sparse_minference",
                            "prefill_cache_blend", MIVANEMode.key] {
             XCTAssertFalse(ModelField.miv.contains { $0.id == prefillKey },
@@ -942,5 +942,31 @@ final class ModelLibraryTests: XCTestCase {
         let picked = MIVReleasesChecker.selectLatestUpdate(from: [legacyV003, currentV010, futureCoreOnly, futureApp], currentVersion: "0.1.0", channel: .stable)
         XCTAssertEqual(picked?.version, "0.1.2")
         XCTAssertEqual(picked?.tagName, "v0.1.2")
+    }
+
+    func testEngramSearchAliasesAndNativeMivTextClassification() throws {
+        for query in ["ple_residency", "Engram", "Engram 存储位置"] {
+            let matches = SettingsSearch.results(for: query).filter {
+                $0.section == .models && $0.modelPage == ModelPage.miv.rawValue
+            }
+            XCTAssertFalse(matches.isEmpty, "SettingsSearch should index \(query) -> MIV Core")
+        }
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let cfg: [String: Any] = [
+            "model_type": "qwen4_exp",
+            "vision_config": ["hidden_size": 1024],
+            "text_config": ["model_type": "qwen4_exp_text", "num_experts": 512],
+        ]
+        try JSONSerialization.data(withJSONObject: cfg).write(to: tmp.appendingPathComponent("config.json"))
+        let rawMeta = CoreService.inspectModelDirectory(tmp, isInHFCache: false)
+        XCTAssertEqual(rawMeta.modelType, "vlm")
+
+        try Data("miv".utf8).write(to: tmp.appendingPathComponent("model.miv"))
+        let mivMeta = CoreService.inspectModelDirectory(tmp, isInHFCache: false)
+        XCTAssertTrue(mivMeta.hasNativeMIV)
+        XCTAssertEqual(mivMeta.modelType, "vlm")
     }
 }

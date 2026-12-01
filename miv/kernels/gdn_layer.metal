@@ -14,13 +14,11 @@ struct GdnLayerParams {
   float epsilon;
 };
 
-kernel void omlx_m5_gdn_conv_silu(device const bfloat *qkv [[buffer(0)]],
-                                  device const bfloat *conv_weight
-                                  [[buffer(1)]],
-                                  device bfloat *history [[buffer(2)]],
-                                  device bfloat *convolved [[buffer(3)]],
-                                  constant GdnLayerParams &params [[buffer(4)]],
-                                  uint channel [[thread_position_in_grid]]) {
+template <bool RoundConv>
+inline void gdn_conv_silu(device const bfloat *qkv,
+                          device const bfloat *conv_weight,
+                          device bfloat *history, device bfloat *convolved,
+                          constant GdnLayerParams &params, uint channel) {
   if (channel >= params.conv_width) {
     return;
   }
@@ -40,6 +38,8 @@ kernel void omlx_m5_gdn_conv_silu(device const bfloat *qkv [[buffer(0)]],
           input,
           float(conv_weight[ulong(channel) * params.conv_kernel + tap]), sum);
     }
+    if (RoundConv)
+      sum = float(bfloat(sum));
     convolved[ulong(token) * params.conv_width + channel] =
         bfloat(sum / (1.0f + exp(-sum)));
   }
@@ -57,6 +57,26 @@ kernel void omlx_m5_gdn_conv_silu(device const bfloat *qkv [[buffer(0)]],
                       channel]
             : qkv[ulong(uint(source_token)) * params.conv_width + channel];
   }
+}
+
+kernel void omlx_m5_gdn_conv_silu(device const bfloat *qkv [[buffer(0)]],
+                                  device const bfloat *conv_weight
+                                  [[buffer(1)]],
+                                  device bfloat *history [[buffer(2)]],
+                                  device bfloat *convolved [[buffer(3)]],
+                                  constant GdnLayerParams &params [[buffer(4)]],
+                                  uint channel [[thread_position_in_grid]]) {
+  gdn_conv_silu<false>(qkv, conv_weight, history, convolved, params, channel);
+}
+
+kernel void
+omlx_m5_qwen4_gdn_conv_silu(device const bfloat *qkv [[buffer(0)]],
+                            device const bfloat *conv_weight [[buffer(1)]],
+                            device bfloat *history [[buffer(2)]],
+                            device bfloat *convolved [[buffer(3)]],
+                            constant GdnLayerParams &params [[buffer(4)]],
+                            uint channel [[thread_position_in_grid]]) {
+  gdn_conv_silu<true>(qkv, conv_weight, history, convolved, params, channel);
 }
 
 // 2D parallel depthwise causal conv + SiLU over (channel, token) for T >= 4.
@@ -95,13 +115,14 @@ kernel void omlx_m5_gdn_conv_silu_2d(
 
 // Coalesced bfloat4 x 8-token register-sliding-window causal conv + SiLU (0 B TG SRAM,
 // 0-ULP bit-identical to `omlx_m5_gdn_conv_silu_2d` & `omlx_m5_gdn_conv_silu`).
-kernel void omlx_m5_gdn_conv_silu_vec4_t8(
-    device const bfloat *qkv [[buffer(0)]],
-    device const bfloat *conv_weight [[buffer(1)]],
-    device const bfloat *history [[buffer(2)]],
-    device bfloat *convolved [[buffer(3)]],
-    constant GdnLayerParams &params [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]]) {
+template <bool RoundConv>
+inline void gdn_conv_silu_vec4_t8_impl(
+    device const bfloat *qkv,
+    device const bfloat *conv_weight,
+    device const bfloat *history,
+    device bfloat *convolved,
+    constant GdnLayerParams &params,
+    uint2 gid) {
   const uint ch0 = gid.x * 4u;
   const uint t_base = gid.y * 8u;
   if (ch0 >= params.conv_width || t_base >= params.tokens) {
@@ -142,6 +163,8 @@ kernel void omlx_m5_gdn_conv_silu_vec4_t8(
       sum = fma(xm2, w1, sum);
       sum = fma(xm1, w2, sum);
       sum = fma(xcur, w3, sum);
+      if constexpr (RoundConv)
+        sum = float4(bfloat4(sum));
       *reinterpret_cast<device bfloat4 *>(
           convolved + ulong(tok) * ulong(params.conv_width) + ulong(ch0)) =
           bfloat4(sum / (1.0f + exp(-sum)));
@@ -170,23 +193,50 @@ kernel void omlx_m5_gdn_conv_silu_vec4_t8(
                   float(conv_weight[ulong(ch) * params.conv_kernel + tap]),
                   sum);
       }
+      if constexpr (RoundConv)
+        sum = float(bfloat(sum));
       convolved[ulong(tok) * params.conv_width + ch] =
           bfloat(sum / (1.0f + exp(-sum)));
     }
   }
 }
 
-kernel void omlx_m5_gdn_recurrent(device const bfloat *convolved [[buffer(0)]],
-                                  device const bfloat *a [[buffer(1)]],
-                                  device const bfloat *b [[buffer(2)]],
-                                  device const bfloat *a_log [[buffer(3)]],
-                                  device const bfloat *dt_bias [[buffer(4)]],
-                                  device float *state [[buffer(5)]],
-                                  device bfloat *recurrent [[buffer(6)]],
-                                  constant GdnLayerParams &params [[buffer(7)]],
-                                  uint lane [[thread_index_in_simdgroup]],
-                                  uint3 tg_position
-                                  [[threadgroup_position_in_grid]]) {
+kernel void omlx_m5_gdn_conv_silu_vec4_t8(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device bfloat *convolved [[buffer(3)]],
+    constant GdnLayerParams &params [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  gdn_conv_silu_vec4_t8_impl<false>(qkv, conv_weight, history, convolved,
+                                    params, gid);
+}
+
+kernel void omlx_m5_qwen4_gdn_conv_silu_vec4_t8(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device bfloat *convolved [[buffer(3)]],
+    constant GdnLayerParams &params [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  gdn_conv_silu_vec4_t8_impl<true>(qkv, conv_weight, history, convolved, params,
+                                   gid);
+}
+
+// Explicit RNE keeps intermediate BF16 rounding visible to the Metal compiler.
+// A chain of narrowing casts around the two L2 scales can be miscompiled.
+inline float gdn_round_bf16(float x) {
+  uint u = as_type<uint>(x);
+  return as_type<float>((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+}
+
+template <bool L2>
+inline void
+gdn_recurrent(device const bfloat *convolved, device const bfloat *a,
+              device const bfloat *b, device const bfloat *a_log,
+              device const bfloat *dt_bias, device float *state,
+              device bfloat *recurrent, constant GdnLayerParams &params,
+              uint lane, uint3 tg_position) {
   const uint row_index = tg_position.y;
   const uint value_width = params.value_heads * params.value_dim;
   if (row_index >= value_width || params.tokens == 0)
@@ -198,6 +248,22 @@ kernel void omlx_m5_gdn_recurrent(device const bfloat *convolved [[buffer(0)]],
   const uint key_width = params.key_heads * params.key_dim;
   device float *state_row = state + ulong(row_index) * params.key_dim;
   const float inverse_scale = rsqrt(float(params.key_dim));
+  const auto square_add = [](float x, float acc) {
+    return L2 ? acc + float(bfloat(x * x)) : fma(x, x, acc);
+  };
+  const auto inv_norm = [&](float sum) {
+    return L2 ? gdn_round_bf16(
+                    rsqrt(gdn_round_bf16(gdn_round_bf16(sum) + 1.e-6f)))
+              : rsqrt(sum / float(params.key_dim) + 1.e-6f);
+  };
+  const auto key_value = [&](float x, float inv) {
+    return L2 ? float(bfloat(x * inv)) : x * inv * inverse_scale;
+  };
+  const auto query_value = [&](float x, float inv) {
+    return L2 ? gdn_round_bf16(gdn_round_bf16(x * inv) *
+                               gdn_round_bf16(inverse_scale))
+              : x * inv * inverse_scale * inverse_scale;
+  };
   const float dt_bias_val = lane == 0 ? float(dt_bias[value_head]) : 0.0f;
   const float neg_exp_a = lane == 0 ? -exp(float(a_log[value_head])) : 0.0f;
   const ulong q_head_offset = ulong(key_head) * params.key_dim;
@@ -226,41 +292,43 @@ kernel void omlx_m5_gdn_recurrent(device const bfloat *convolved [[buffer(0)]],
       const float k2 = float(key[lane + 64]);
       const float k3 = float(key[lane + 96]);
 
-      float query_square = fma(q0, q0, 0.0f);
-      query_square = fma(q1, q1, query_square);
-      query_square = fma(q2, q2, query_square);
-      query_square = fma(q3, q3, query_square);
+      float query_square = square_add(q0, 0.0f);
+      query_square = square_add(q1, query_square);
+      query_square = square_add(q2, query_square);
+      query_square = square_add(q3, query_square);
 
-      float key_square = fma(k0, k0, 0.0f);
-      key_square = fma(k1, k1, key_square);
-      key_square = fma(k2, k2, key_square);
-      key_square = fma(k3, k3, key_square);
+      float key_square = square_add(k0, 0.0f);
+      key_square = square_add(k1, key_square);
+      key_square = square_add(k2, key_square);
+      key_square = square_add(k3, key_square);
 
-      const float query_inverse =
-          rsqrt(simd_sum(query_square) / float(params.key_dim) + 1.0e-6f);
-      const float key_inverse =
-          rsqrt(simd_sum(key_square) / float(params.key_dim) + 1.0e-6f);
+      const float query_inverse = inv_norm(simd_sum(query_square));
+      const float key_inverse = inv_norm(simd_sum(key_square));
 
       float decay = 0.0f;
       float beta = 0.0f;
       float v_val = 0.0f;
       if (lane == 0) {
         const ulong h_idx = ulong(token) * params.value_heads + value_head;
-        const float activation = float(a[h_idx]) + dt_bias_val;
+        float activation = float(a[h_idx]) + dt_bias_val;
+        if (L2)
+          activation = float(bfloat(activation));
         const float softplus =
             activation > 20.0f ? activation : log(1.0f + exp(activation));
-        decay = exp(neg_exp_a * softplus);
+        decay = exp(neg_exp_a * (L2 ? float(bfloat(softplus)) : softplus));
         beta = 1.0f / (1.0f + exp(-float(b[h_idx])));
+        if (L2)
+          beta = float(bfloat(beta));
         v_val = float(token_row[v_elem_offset]);
       }
       decay = simd_broadcast_first(decay);
       beta = simd_broadcast_first(beta);
       v_val = simd_broadcast_first(v_val);
 
-      const float nk0 = k0 * key_inverse * inverse_scale;
-      const float nk1 = k1 * key_inverse * inverse_scale;
-      const float nk2 = k2 * key_inverse * inverse_scale;
-      const float nk3 = k3 * key_inverse * inverse_scale;
+      const float nk0 = key_value(k0, key_inverse);
+      const float nk1 = key_value(k1, key_inverse);
+      const float nk2 = key_value(k2, key_inverse);
+      const float nk3 = key_value(k3, key_inverse);
 
       s0 *= decay;
       float memory = fma(s0, nk0, 0.0f);
@@ -275,17 +343,13 @@ kernel void omlx_m5_gdn_recurrent(device const bfloat *convolved [[buffer(0)]],
       const float delta = (v_val - memory) * beta;
 
       s0 = fma(nk0, delta, s0);
-      float projected =
-          fma(s0, q0 * query_inverse * inverse_scale * inverse_scale, 0.0f);
+      float projected = fma(s0, query_value(q0, query_inverse), 0.0f);
       s1 = fma(nk1, delta, s1);
-      projected = fma(s1, q1 * query_inverse * inverse_scale * inverse_scale,
-                      projected);
+      projected = fma(s1, query_value(q1, query_inverse), projected);
       s2 = fma(nk2, delta, s2);
-      projected = fma(s2, q2 * query_inverse * inverse_scale * inverse_scale,
-                      projected);
+      projected = fma(s2, query_value(q2, query_inverse), projected);
       s3 = fma(nk3, delta, s3);
-      projected = fma(s3, q3 * query_inverse * inverse_scale * inverse_scale,
-                      projected);
+      projected = fma(s3, query_value(q3, query_inverse), projected);
       projected = simd_sum(projected);
       if (lane == 0) {
         recurrent[ulong(token) * value_width + row_index] = bfloat(projected);
@@ -324,28 +388,30 @@ kernel void omlx_m5_gdn_recurrent(device const bfloat *convolved [[buffer(0)]],
         const float k = float(key[feature]);
         q_reg[idx] = q;
         k_reg[idx] = k;
-        query_square = fma(q, q, query_square);
-        key_square = fma(k, k, key_square);
+        query_square = square_add(q, query_square);
+        key_square = square_add(k, key_square);
       } else {
         q_reg[idx] = 0.0f;
         k_reg[idx] = 0.0f;
       }
     }
-    const float query_inverse =
-        rsqrt(simd_sum(query_square) / float(params.key_dim) + 1.0e-6f);
-    const float key_inverse =
-        rsqrt(simd_sum(key_square) / float(params.key_dim) + 1.0e-6f);
+    const float query_inverse = inv_norm(simd_sum(query_square));
+    const float key_inverse = inv_norm(simd_sum(key_square));
 
     float decay = 0.0f;
     float beta = 0.0f;
     float v_val = 0.0f;
     if (lane == 0) {
       const ulong h_idx = ulong(token) * params.value_heads + value_head;
-      const float activation = float(a[h_idx]) + dt_bias_val;
+      float activation = float(a[h_idx]) + dt_bias_val;
+      if (L2)
+        activation = float(bfloat(activation));
       const float softplus =
           activation > 20.0f ? activation : log(1.0f + exp(activation));
-      decay = exp(neg_exp_a * softplus);
+      decay = exp(neg_exp_a * (L2 ? float(bfloat(softplus)) : softplus));
       beta = 1.0f / (1.0f + exp(-float(b[h_idx])));
+      if (L2)
+        beta = float(bfloat(beta));
       v_val = float(token_row[v_elem_offset]);
     }
     decay = simd_broadcast_first(decay);
@@ -358,7 +424,7 @@ kernel void omlx_m5_gdn_recurrent(device const bfloat *convolved [[buffer(0)]],
       const uint feature = lane + idx * 32;
       if (feature < params.key_dim) {
         s_reg[idx] *= decay;
-        const float normalized_key = k_reg[idx] * key_inverse * inverse_scale;
+        const float normalized_key = key_value(k_reg[idx], key_inverse);
         memory = fma(s_reg[idx], normalized_key, memory);
       }
     }
@@ -369,10 +435,9 @@ kernel void omlx_m5_gdn_recurrent(device const bfloat *convolved [[buffer(0)]],
     for (uint idx = 0; idx < 8; ++idx) {
       const uint feature = lane + idx * 32;
       if (feature < params.key_dim) {
-        const float normalized_key = k_reg[idx] * key_inverse * inverse_scale;
+        const float normalized_key = key_value(k_reg[idx], key_inverse);
         s_reg[idx] = fma(normalized_key, delta, s_reg[idx]);
-        const float normalized_query =
-            q_reg[idx] * query_inverse * inverse_scale * inverse_scale;
+        const float normalized_query = query_value(q_reg[idx], query_inverse);
         projected = fma(s_reg[idx], normalized_query, projected);
       }
     }
@@ -391,23 +456,57 @@ kernel void omlx_m5_gdn_recurrent(device const bfloat *convolved [[buffer(0)]],
   }
 }
 
+kernel void omlx_m5_gdn_recurrent(device const bfloat *convolved [[buffer(0)]],
+                                  device const bfloat *a [[buffer(1)]],
+                                  device const bfloat *b [[buffer(2)]],
+                                  device const bfloat *a_log [[buffer(3)]],
+                                  device const bfloat *dt_bias [[buffer(4)]],
+                                  device float *state [[buffer(5)]],
+                                  device bfloat *recurrent [[buffer(6)]],
+                                  constant GdnLayerParams &params [[buffer(7)]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint3 tg_position
+                                  [[threadgroup_position_in_grid]]) {
+  gdn_recurrent<false>(convolved, a, b, a_log, dt_bias, state, recurrent,
+                       params, lane, tg_position);
+}
+
+kernel void omlx_m5_qwen4_gdn_recurrent(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *a [[buffer(1)]], device const bfloat *b [[buffer(2)]],
+    device const bfloat *a_log [[buffer(3)]],
+    device const bfloat *dt_bias [[buffer(4)]],
+    device float *state [[buffer(5)]], device bfloat *recurrent [[buffer(6)]],
+    constant GdnLayerParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  gdn_recurrent<true>(convolved, a, b, a_log, dt_bias, state, recurrent, params,
+                      lane, tg_position);
+}
+
 // Exact-recurrence TB=8 threadgroup-staged GDN prefill (`key_dim == 128`,
 // `value_dim % 16 == 0`). 4 SIMDgroups (128 threads/TG) own 16 consecutive
 // `value_index` rows (`4` rows/SG), staging 8 normalized Q/K vectors, V slices,
 // and gates in threadgroup SRAM while executing the exact 32-lane `simd_sum`
 // FP32 recurrence (`0 ULP` bit-identical to `omlx_m5_gdn_recurrent`).
-kernel void omlx_m5_gdn_recurrent_tb8(
-    device const bfloat *convolved [[buffer(0)]],
-    device const bfloat *a [[buffer(1)]],
-    device const bfloat *b [[buffer(2)]],
-    device const bfloat *a_log [[buffer(3)]],
-    device const bfloat *dt_bias [[buffer(4)]],
-    device float *state [[buffer(5)]],
-    device bfloat *recurrent [[buffer(6)]],
-    constant GdnLayerParams &params [[buffer(7)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg_position [[threadgroup_position_in_grid]]) {
+template <bool L2>
+inline void gdn_recurrent_tb8_impl(
+    device const bfloat *convolved,
+    device const bfloat *a,
+    device const bfloat *b,
+    device const bfloat *a_log,
+    device const bfloat *dt_bias,
+    device float *state,
+    device bfloat *recurrent,
+    threadgroup float (&tg_nk)[8][128],
+    threadgroup float (&tg_nq)[8][128],
+    threadgroup float (&tg_v)[8][16],
+    threadgroup float (&tg_decay)[8],
+    threadgroup float (&tg_beta)[8],
+    constant GdnLayerParams &params,
+    uint lane,
+    uint sg,
+    uint3 tg_position) {
   const uint row_block_base = tg_position.y * 16u;
   const uint value_width = params.value_heads * params.value_dim;
   if (row_block_base >= value_width || params.tokens == 0) {
@@ -420,18 +519,28 @@ kernel void omlx_m5_gdn_recurrent_tb8(
   const uint key_head = value_head / repeat;
   const uint key_width = params.key_heads * 128u;
   const float inverse_scale = rsqrt(128.0f);
+  const auto square_add = [](float x, float acc) {
+    return L2 ? acc + float(bfloat(x * x)) : fma(x, x, acc);
+  };
+  const auto inv_norm = [&](float sum) {
+    return L2 ? gdn_round_bf16(
+                    rsqrt(gdn_round_bf16(gdn_round_bf16(sum) + 1.e-6f)))
+              : rsqrt(sum / 128.0f + 1.0e-6f);
+  };
+  const auto key_value = [&](float x, float inv) {
+    return L2 ? float(bfloat(x * inv)) : x * inv * inverse_scale;
+  };
+  const auto query_value = [&](float x, float inv) {
+    return L2 ? gdn_round_bf16(gdn_round_bf16(x * inv) *
+                               gdn_round_bf16(inverse_scale))
+              : x * inv * inverse_scale * inverse_scale;
+  };
   const float dt_bias_val = float(dt_bias[value_head]);
   const float neg_exp_a = -exp(float(a_log[value_head]));
   const ulong q_head_offset = ulong(key_head) * 128u;
   const ulong k_head_offset = ulong(key_width) + q_head_offset;
   const ulong v_block_offset =
       ulong(2u * key_width) + ulong(value_head * params.value_dim + dv0);
-
-  threadgroup float tg_nk[8][128];
-  threadgroup float tg_nq[8][128];
-  threadgroup float tg_v[8][16];
-  threadgroup float tg_decay[8];
-  threadgroup float tg_beta[8];
 
   const uint row_sg = row_block_base + sg * 4u;
   device float *st0_ptr = state + ulong(row_sg + 0u) * 128u;
@@ -467,41 +576,42 @@ kernel void omlx_m5_gdn_recurrent_tb8(
       const float k2 = float(key[lane + 64u]);
       const float k3 = float(key[lane + 96u]);
 
-      float query_square = fma(q0, q0, 0.0f);
-      query_square = fma(q1, q1, query_square);
-      query_square = fma(q2, q2, query_square);
-      query_square = fma(q3, q3, query_square);
+      float query_square = square_add(q0, 0.0f);
+      query_square = square_add(q1, query_square);
+      query_square = square_add(q2, query_square);
+      query_square = square_add(q3, query_square);
 
-      float key_square = fma(k0, k0, 0.0f);
-      key_square = fma(k1, k1, key_square);
-      key_square = fma(k2, k2, key_square);
-      key_square = fma(k3, k3, key_square);
+      float key_square = square_add(k0, 0.0f);
+      key_square = square_add(k1, key_square);
+      key_square = square_add(k2, key_square);
+      key_square = square_add(k3, key_square);
 
-      const float query_inverse =
-          rsqrt(simd_sum(query_square) / 128.0f + 1.0e-6f);
-      const float key_inverse = rsqrt(simd_sum(key_square) / 128.0f + 1.0e-6f);
+      const float query_inverse = inv_norm(simd_sum(query_square));
+      const float key_inverse = inv_norm(simd_sum(key_square));
 
-      tg_nk[sub][lane] = k0 * key_inverse * inverse_scale;
-      tg_nk[sub][lane + 32u] = k1 * key_inverse * inverse_scale;
-      tg_nk[sub][lane + 64u] = k2 * key_inverse * inverse_scale;
-      tg_nk[sub][lane + 96u] = k3 * key_inverse * inverse_scale;
+      tg_nk[sub][lane] = key_value(k0, key_inverse);
+      tg_nk[sub][lane + 32u] = key_value(k1, key_inverse);
+      tg_nk[sub][lane + 64u] = key_value(k2, key_inverse);
+      tg_nk[sub][lane + 96u] = key_value(k3, key_inverse);
 
-      tg_nq[sub][lane] = q0 * query_inverse * inverse_scale * inverse_scale;
-      tg_nq[sub][lane + 32u] =
-          q1 * query_inverse * inverse_scale * inverse_scale;
-      tg_nq[sub][lane + 64u] =
-          q2 * query_inverse * inverse_scale * inverse_scale;
-      tg_nq[sub][lane + 96u] =
-          q3 * query_inverse * inverse_scale * inverse_scale;
+      tg_nq[sub][lane] = query_value(q0, query_inverse);
+      tg_nq[sub][lane + 32u] = query_value(q1, query_inverse);
+      tg_nq[sub][lane + 64u] = query_value(q2, query_inverse);
+      tg_nq[sub][lane + 96u] = query_value(q3, query_inverse);
     }
 
     if (tid < tt) {
       const ulong h_idx = ulong(t0 + tid) * params.value_heads + value_head;
-      const float activation = float(a[h_idx]) + dt_bias_val;
+      float activation = float(a[h_idx]) + dt_bias_val;
+      if (L2)
+        activation = float(bfloat(activation));
       const float softplus =
           activation > 20.0f ? activation : log(1.0f + exp(activation));
-      tg_decay[tid] = exp(neg_exp_a * softplus);
-      tg_beta[tid] = 1.0f / (1.0f + exp(-float(b[h_idx])));
+      tg_decay[tid] = exp(neg_exp_a * (L2 ? float(bfloat(softplus)) : softplus));
+      float beta = 1.0f / (1.0f + exp(-float(b[h_idx])));
+      if (L2)
+        beta = float(bfloat(beta));
+      tg_beta[tid] = beta;
     }
 
     for (uint idx = tid; idx < tt * 16u; idx += 128u) {
@@ -646,6 +756,50 @@ kernel void omlx_m5_gdn_recurrent_tb8(
   st3_ptr[lane + 32u] = r3_s1;
   st3_ptr[lane + 64u] = r3_s2;
   st3_ptr[lane + 96u] = r3_s3;
+}
+
+kernel void omlx_m5_gdn_recurrent_tb8(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *a [[buffer(1)]],
+    device const bfloat *b [[buffer(2)]],
+    device const bfloat *a_log [[buffer(3)]],
+    device const bfloat *dt_bias [[buffer(4)]],
+    device float *state [[buffer(5)]],
+    device bfloat *recurrent [[buffer(6)]],
+    constant GdnLayerParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  threadgroup float tg_nk[8][128];
+  threadgroup float tg_nq[8][128];
+  threadgroup float tg_v[8][16];
+  threadgroup float tg_decay[8];
+  threadgroup float tg_beta[8];
+  gdn_recurrent_tb8_impl<false>(convolved, a, b, a_log, dt_bias, state,
+                                recurrent, tg_nk, tg_nq, tg_v, tg_decay,
+                                tg_beta, params, lane, sg, tg_position);
+}
+
+kernel void omlx_m5_qwen4_gdn_recurrent_tb8(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *a [[buffer(1)]],
+    device const bfloat *b [[buffer(2)]],
+    device const bfloat *a_log [[buffer(3)]],
+    device const bfloat *dt_bias [[buffer(4)]],
+    device float *state [[buffer(5)]],
+    device bfloat *recurrent [[buffer(6)]],
+    constant GdnLayerParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  threadgroup float tg_nk[8][128];
+  threadgroup float tg_nq[8][128];
+  threadgroup float tg_v[8][16];
+  threadgroup float tg_decay[8];
+  threadgroup float tg_beta[8];
+  gdn_recurrent_tb8_impl<true>(convolved, a, b, a_log, dt_bias, state,
+                               recurrent, tg_nk, tg_nq, tg_v, tg_decay, tg_beta,
+                               params, lane, sg, tg_position);
 }
 
 // P07 diagnostic candidates: keep the row-wise FP32 recurrence and token order.
@@ -840,15 +994,11 @@ GDN_REUSE_KERNEL(omlx_m5_gdn_recurrent_share_gate, false, true)
 GDN_REUSE_KERNEL(omlx_m5_gdn_recurrent_share_both, true, true)
 #undef GDN_REUSE_KERNEL
 
-kernel void omlx_m5_gdn_norm_gate(device const bfloat *recurrent [[buffer(0)]],
-                                  device const bfloat *z [[buffer(1)]],
-                                  device const bfloat *norm_weight
-                                  [[buffer(2)]],
-                                  device bfloat *output [[buffer(3)]],
-                                  constant GdnLayerParams &params [[buffer(4)]],
-                                  uint lane [[thread_index_in_simdgroup]],
-                                  uint3 tg_position
-                                  [[threadgroup_position_in_grid]]) {
+template <bool Sigmoid>
+inline void
+gdn_norm_gate(device const bfloat *recurrent, device const bfloat *z,
+              device const bfloat *norm_weight, device bfloat *output,
+              constant GdnLayerParams &params, uint lane, uint3 tg_position) {
   const uint logical_head = tg_position.y;
   const uint token = logical_head / params.value_heads;
   if (token >= params.tokens)
@@ -873,8 +1023,35 @@ kernel void omlx_m5_gdn_norm_gate(device const bfloat *recurrent [[buffer(0)]],
     const float normalized =
         float(row[feature]) * inverse * float(norm_weight[feature]);
     destination[feature] =
-        bfloat(normalized * gate_value / (1.0f + exp(-gate_value)));
+        bfloat((Sigmoid ? float(bfloat(normalized)) : normalized) *
+               (Sigmoid ? 1.0f : gate_value) / (1.0f + exp(-gate_value)));
   }
+}
+
+kernel void omlx_m5_gdn_norm_gate(device const bfloat *recurrent [[buffer(0)]],
+                                  device const bfloat *z [[buffer(1)]],
+                                  device const bfloat *norm_weight
+                                  [[buffer(2)]],
+                                  device bfloat *output [[buffer(3)]],
+                                  constant GdnLayerParams &params [[buffer(4)]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint3 tg_position
+                                  [[threadgroup_position_in_grid]]) {
+  gdn_norm_gate<false>(recurrent, z, norm_weight, output, params, lane,
+                       tg_position);
+}
+
+kernel void
+omlx_m5_qwen4_gdn_norm_gate(device const bfloat *recurrent [[buffer(0)]],
+                            device const bfloat *z [[buffer(1)]],
+                            device const bfloat *norm_weight [[buffer(2)]],
+                            device bfloat *output [[buffer(3)]],
+                            constant GdnLayerParams &params [[buffer(4)]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint3 tg_position
+                            [[threadgroup_position_in_grid]]) {
+  gdn_norm_gate<true>(recurrent, z, norm_weight, output, params, lane,
+                      tg_position);
 }
 
 // Fused GDN RMSNorm + SiLU gate -> FP16 output (for M5 MXFP4 NAX) with tail-row zero padding.
@@ -921,19 +1098,14 @@ kernel void omlx_m5_gdn_norm_gate_f16(device const bfloat *recurrent [[buffer(0)
 
 // Speculative verify GDN recurrence (`state` is strictly read-only `const`!
 // Dead `.scratch` writeback eliminated, saving 151 MiB/slot RAM & 453 MiB/round DRAM).
-kernel void omlx_m5_gdn_recurrent_record(
-    device const bfloat *convolved [[buffer(0)]],
-    device const bfloat *a [[buffer(1)]], device const bfloat *b [[buffer(2)]],
-    device const bfloat *a_log [[buffer(3)]],
-    device const bfloat *dt_bias [[buffer(4)]],
-    device const float *state [[buffer(5)]],
-    device bfloat *recurrent [[buffer(6)]],
-    device float *record_keys [[buffer(7)]],
-    device float *record_decays [[buffer(8)]],
-    device float *record_deltas [[buffer(9)]],
-    constant GdnLayerParams &params [[buffer(10)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint3 tg_position [[threadgroup_position_in_grid]]) {
+template <bool L2>
+inline void gdn_record(device const bfloat *convolved, device const bfloat *a,
+                       device const bfloat *b, device const bfloat *a_log,
+                       device const bfloat *dt_bias, device const float *state,
+                       device bfloat *recurrent, device float *record_keys,
+                       device float *record_decays, device float *record_deltas,
+                       constant GdnLayerParams &params, uint lane,
+                       uint3 tg_position) {
   const uint row_index = tg_position.y;
   const uint value_width = params.value_heads * params.value_dim;
   if (row_index >= value_width || params.tokens == 0)
@@ -945,6 +1117,22 @@ kernel void omlx_m5_gdn_recurrent_record(
   const uint key_width = params.key_heads * params.key_dim;
   device const float *state_row = state + ulong(row_index) * params.key_dim;
   const float inverse_scale = rsqrt(float(params.key_dim));
+  const auto square_add = [](float x, float acc) {
+    return L2 ? acc + float(bfloat(x * x)) : fma(x, x, acc);
+  };
+  const auto inv_norm = [&](float sum) {
+    return L2 ? gdn_round_bf16(
+                    rsqrt(gdn_round_bf16(gdn_round_bf16(sum) + 1.e-6f)))
+              : rsqrt(sum / float(params.key_dim) + 1.e-6f);
+  };
+  const auto key_value = [&](float x, float inv) {
+    return L2 ? float(bfloat(x * inv)) : x * inv * inverse_scale;
+  };
+  const auto query_value = [&](float x, float inv) {
+    return L2 ? gdn_round_bf16(gdn_round_bf16(x * inv) *
+                               gdn_round_bf16(inverse_scale))
+              : x * inv * inverse_scale * inverse_scale;
+  };
   const float dt_bias_val = lane == 0 ? float(dt_bias[value_head]) : 0.0f;
   const float neg_exp_a = lane == 0 ? -exp(float(a_log[value_head])) : 0.0f;
   const ulong q_head_offset = ulong(key_head) * params.key_dim;
@@ -973,41 +1161,43 @@ kernel void omlx_m5_gdn_recurrent_record(
       const float k2 = float(key[lane + 64]);
       const float k3 = float(key[lane + 96]);
 
-      float query_square = fma(q0, q0, 0.0f);
-      query_square = fma(q1, q1, query_square);
-      query_square = fma(q2, q2, query_square);
-      query_square = fma(q3, q3, query_square);
+      float query_square = square_add(q0, 0.0f);
+      query_square = square_add(q1, query_square);
+      query_square = square_add(q2, query_square);
+      query_square = square_add(q3, query_square);
 
-      float key_square = fma(k0, k0, 0.0f);
-      key_square = fma(k1, k1, key_square);
-      key_square = fma(k2, k2, key_square);
-      key_square = fma(k3, k3, key_square);
+      float key_square = square_add(k0, 0.0f);
+      key_square = square_add(k1, key_square);
+      key_square = square_add(k2, key_square);
+      key_square = square_add(k3, key_square);
 
-      const float query_inverse =
-          rsqrt(simd_sum(query_square) / float(params.key_dim) + 1.0e-6f);
-      const float key_inverse =
-          rsqrt(simd_sum(key_square) / float(params.key_dim) + 1.0e-6f);
+      const float query_inverse = inv_norm(simd_sum(query_square));
+      const float key_inverse = inv_norm(simd_sum(key_square));
 
       float decay = 0.0f;
       float beta = 0.0f;
       float v_val = 0.0f;
       if (lane == 0) {
         const ulong h_idx = ulong(token) * params.value_heads + value_head;
-        const float activation = float(a[h_idx]) + dt_bias_val;
+        float activation = float(a[h_idx]) + dt_bias_val;
+        if (L2)
+          activation = float(bfloat(activation));
         const float softplus =
             activation > 20.0f ? activation : log(1.0f + exp(activation));
-        decay = exp(neg_exp_a * softplus);
+        decay = exp(neg_exp_a * (L2 ? float(bfloat(softplus)) : softplus));
         beta = 1.0f / (1.0f + exp(-float(b[h_idx])));
+        if (L2)
+          beta = float(bfloat(beta));
         v_val = float(token_row[v_elem_offset]);
       }
       decay = simd_broadcast_first(decay);
       beta = simd_broadcast_first(beta);
       v_val = simd_broadcast_first(v_val);
 
-      const float nk0 = k0 * key_inverse * inverse_scale;
-      const float nk1 = k1 * key_inverse * inverse_scale;
-      const float nk2 = k2 * key_inverse * inverse_scale;
-      const float nk3 = k3 * key_inverse * inverse_scale;
+      const float nk0 = key_value(k0, key_inverse);
+      const float nk1 = key_value(k1, key_inverse);
+      const float nk2 = key_value(k2, key_inverse);
+      const float nk3 = key_value(k3, key_inverse);
 
       s0 *= decay;
       float memory = fma(s0, nk0, 0.0f);
@@ -1034,17 +1224,13 @@ kernel void omlx_m5_gdn_recurrent_record(
       }
 
       s0 = fma(nk0, delta, s0);
-      float projected =
-          fma(s0, q0 * query_inverse * inverse_scale * inverse_scale, 0.0f);
+      float projected = fma(s0, query_value(q0, query_inverse), 0.0f);
       s1 = fma(nk1, delta, s1);
-      projected = fma(s1, q1 * query_inverse * inverse_scale * inverse_scale,
-                      projected);
+      projected = fma(s1, query_value(q1, query_inverse), projected);
       s2 = fma(nk2, delta, s2);
-      projected = fma(s2, q2 * query_inverse * inverse_scale * inverse_scale,
-                      projected);
+      projected = fma(s2, query_value(q2, query_inverse), projected);
       s3 = fma(nk3, delta, s3);
-      projected = fma(s3, q3 * query_inverse * inverse_scale * inverse_scale,
-                      projected);
+      projected = fma(s3, query_value(q3, query_inverse), projected);
       projected = simd_sum(projected);
       if (lane == 0) {
         recurrent[ulong(token) * value_width + row_index] = bfloat(projected);
@@ -1078,28 +1264,30 @@ kernel void omlx_m5_gdn_recurrent_record(
         const float k = float(key[feature]);
         q_reg[idx] = q;
         k_reg[idx] = k;
-        query_square = fma(q, q, query_square);
-        key_square = fma(k, k, key_square);
+        query_square = square_add(q, query_square);
+        key_square = square_add(k, key_square);
       } else {
         q_reg[idx] = 0.0f;
         k_reg[idx] = 0.0f;
       }
     }
-    const float query_inverse =
-        rsqrt(simd_sum(query_square) / float(params.key_dim) + 1.0e-6f);
-    const float key_inverse =
-        rsqrt(simd_sum(key_square) / float(params.key_dim) + 1.0e-6f);
+    const float query_inverse = inv_norm(simd_sum(query_square));
+    const float key_inverse = inv_norm(simd_sum(key_square));
 
     float decay = 0.0f;
     float beta = 0.0f;
     float v_val = 0.0f;
     if (lane == 0) {
       const ulong h_idx = ulong(token) * params.value_heads + value_head;
-      const float activation = float(a[h_idx]) + dt_bias_val;
+      float activation = float(a[h_idx]) + dt_bias_val;
+      if (L2)
+        activation = float(bfloat(activation));
       const float softplus =
           activation > 20.0f ? activation : log(1.0f + exp(activation));
-      decay = exp(neg_exp_a * softplus);
+      decay = exp(neg_exp_a * (L2 ? float(bfloat(softplus)) : softplus));
       beta = 1.0f / (1.0f + exp(-float(b[h_idx])));
+      if (L2)
+        beta = float(bfloat(beta));
       v_val = float(token_row[v_elem_offset]);
     }
     decay = simd_broadcast_first(decay);
@@ -1112,7 +1300,7 @@ kernel void omlx_m5_gdn_recurrent_record(
       const uint feature = lane + idx * 32;
       if (feature < params.key_dim) {
         s_reg[idx] *= decay;
-        const float normalized_key = k_reg[idx] * key_inverse * inverse_scale;
+        const float normalized_key = key_value(k_reg[idx], key_inverse);
         memory = fma(s_reg[idx], normalized_key, memory);
       }
     }
@@ -1129,7 +1317,7 @@ kernel void omlx_m5_gdn_recurrent_record(
         const uint feature = lane + idx * 32;
         if (feature < params.key_dim)
           record_keys[ulong(token) * key_width + q_head_offset + feature] =
-              k_reg[idx] * key_inverse * inverse_scale;
+              key_value(k_reg[idx], key_inverse);
       }
     }
     float projected = 0.0f;
@@ -1137,10 +1325,9 @@ kernel void omlx_m5_gdn_recurrent_record(
     for (uint idx = 0; idx < 8; ++idx) {
       const uint feature = lane + idx * 32;
       if (feature < params.key_dim) {
-        const float normalized_key = k_reg[idx] * key_inverse * inverse_scale;
+        const float normalized_key = key_value(k_reg[idx], key_inverse);
         s_reg[idx] = fma(normalized_key, delta, s_reg[idx]);
-        const float normalized_query =
-            q_reg[idx] * query_inverse * inverse_scale * inverse_scale;
+        const float normalized_query = query_value(q_reg[idx], query_inverse);
         projected = fma(s_reg[idx], normalized_query, projected);
       }
     }
@@ -1151,11 +1338,7 @@ kernel void omlx_m5_gdn_recurrent_record(
   }
 }
 
-// 4-value-row-per-SIMDgroup fast path for `omlx_m5_gdn_recurrent_record`
-// (`key_dim == 128`, `value_dim % 4 == 0`, grid.height = gv / 4). Amortizes
-// Q/K loads, `simd_sum` L2-norm reductions, and `exp/log` gates 4x across 4
-// consecutive `value_index` rows with 0 ULP difference and zero state writeback.
-kernel void omlx_m5_gdn_recurrent_record_4row(
+kernel void omlx_m5_gdn_recurrent_record(
     device const bfloat *convolved [[buffer(0)]],
     device const bfloat *a [[buffer(1)]], device const bfloat *b [[buffer(2)]],
     device const bfloat *a_log [[buffer(3)]],
@@ -1168,6 +1351,47 @@ kernel void omlx_m5_gdn_recurrent_record_4row(
     constant GdnLayerParams &params [[buffer(10)]],
     uint lane [[thread_index_in_simdgroup]],
     uint3 tg_position [[threadgroup_position_in_grid]]) {
+  gdn_record<false>(convolved, a, b, a_log, dt_bias, state, recurrent,
+                    record_keys, record_decays, record_deltas, params, lane,
+                    tg_position);
+}
+
+kernel void omlx_m5_qwen4_gdn_recurrent_record(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *a [[buffer(1)]], device const bfloat *b [[buffer(2)]],
+    device const bfloat *a_log [[buffer(3)]],
+    device const bfloat *dt_bias [[buffer(4)]],
+    device const float *state [[buffer(5)]],
+    device bfloat *recurrent [[buffer(6)]],
+    device float *record_keys [[buffer(7)]],
+    device float *record_decays [[buffer(8)]],
+    device float *record_deltas [[buffer(9)]],
+    constant GdnLayerParams &params [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  gdn_record<true>(convolved, a, b, a_log, dt_bias, state, recurrent,
+                   record_keys, record_decays, record_deltas, params, lane,
+                   tg_position);
+}
+
+// 4-value-row-per-SIMDgroup fast path for `omlx_m5_gdn_recurrent_record`
+// (`key_dim == 128`, `value_dim % 4 == 0`, grid.height = gv / 4). Amortizes
+// Q/K loads, `simd_sum` L2-norm reductions, and `exp/log` gates 4x across 4
+// consecutive `value_index` rows with 0 ULP difference and zero state writeback.
+template <bool L2>
+inline void gdn_recurrent_record_4row_impl(
+    device const bfloat *convolved,
+    device const bfloat *a, device const bfloat *b,
+    device const bfloat *a_log,
+    device const bfloat *dt_bias,
+    device const float *state,
+    device bfloat *recurrent,
+    device float *record_keys,
+    device float *record_decays,
+    device float *record_deltas,
+    constant GdnLayerParams &params,
+    uint lane,
+    uint3 tg_position) {
   const uint row_base = tg_position.y * 4u;
   const uint value_width = params.value_heads * params.value_dim;
   if (row_base >= value_width || params.tokens == 0)
@@ -1178,6 +1402,22 @@ kernel void omlx_m5_gdn_recurrent_record_4row(
   const uint key_head = value_head / repeat;
   const uint key_width = params.key_heads * 128u;
   const float inverse_scale = rsqrt(128.0f);
+  const auto square_add = [](float x, float acc) {
+    return L2 ? acc + float(bfloat(x * x)) : fma(x, x, acc);
+  };
+  const auto inv_norm = [&](float sum) {
+    return L2 ? gdn_round_bf16(
+                    rsqrt(gdn_round_bf16(gdn_round_bf16(sum) + 1.e-6f)))
+              : rsqrt(sum / 128.0f + 1.0e-6f);
+  };
+  const auto key_value = [&](float x, float inv) {
+    return L2 ? float(bfloat(x * inv)) : x * inv * inverse_scale;
+  };
+  const auto query_value = [&](float x, float inv) {
+    return L2 ? gdn_round_bf16(gdn_round_bf16(x * inv) *
+                               gdn_round_bf16(inverse_scale))
+              : x * inv * inverse_scale * inverse_scale;
+  };
   const float dt_bias_val = lane == 0 ? float(dt_bias[value_head]) : 0.0f;
   const float neg_exp_a = lane == 0 ? -exp(float(a_log[value_head])) : 0.0f;
   const ulong q_head_offset = ulong(key_head) * 128u;
@@ -1214,30 +1454,33 @@ kernel void omlx_m5_gdn_recurrent_record_4row(
     const float k2 = float(key[lane + 64u]);
     const float k3 = float(key[lane + 96u]);
 
-    float query_square = fma(q0, q0, 0.0f);
-    query_square = fma(q1, q1, query_square);
-    query_square = fma(q2, q2, query_square);
-    query_square = fma(q3, q3, query_square);
+    float query_square = square_add(q0, 0.0f);
+    query_square = square_add(q1, query_square);
+    query_square = square_add(q2, query_square);
+    query_square = square_add(q3, query_square);
 
-    float key_square = fma(k0, k0, 0.0f);
-    key_square = fma(k1, k1, key_square);
-    key_square = fma(k2, k2, key_square);
-    key_square = fma(k3, k3, key_square);
+    float key_square = square_add(k0, 0.0f);
+    key_square = square_add(k1, key_square);
+    key_square = square_add(k2, key_square);
+    key_square = square_add(k3, key_square);
 
-    const float query_inverse =
-        rsqrt(simd_sum(query_square) / 128.0f + 1.0e-6f);
-    const float key_inverse = rsqrt(simd_sum(key_square) / 128.0f + 1.0e-6f);
+    const float query_inverse = inv_norm(simd_sum(query_square));
+    const float key_inverse = inv_norm(simd_sum(key_square));
 
     float decay = 0.0f;
     float beta = 0.0f;
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     if (lane == 0) {
       const ulong h_idx = ulong(token) * params.value_heads + value_head;
-      const float activation = float(a[h_idx]) + dt_bias_val;
+      float activation = float(a[h_idx]) + dt_bias_val;
+      if (L2)
+        activation = float(bfloat(activation));
       const float softplus =
           activation > 20.0f ? activation : log(1.0f + exp(activation));
-      decay = exp(neg_exp_a * softplus);
+      decay = exp(neg_exp_a * (L2 ? float(bfloat(softplus)) : softplus));
       beta = 1.0f / (1.0f + exp(-float(b[h_idx])));
+      if (L2)
+        beta = float(bfloat(beta));
       const bfloat4 v4 =
           *reinterpret_cast<device const bfloat4 *>(token_row + v_base_offset);
       v0 = float(v4.x);
@@ -1252,14 +1495,14 @@ kernel void omlx_m5_gdn_recurrent_record_4row(
     v2 = simd_broadcast_first(v2);
     v3 = simd_broadcast_first(v3);
 
-    const float nk0 = k0 * key_inverse * inverse_scale;
-    const float nk1 = k1 * key_inverse * inverse_scale;
-    const float nk2 = k2 * key_inverse * inverse_scale;
-    const float nk3 = k3 * key_inverse * inverse_scale;
-    const float nq0 = q0 * query_inverse * inverse_scale * inverse_scale;
-    const float nq1 = q1 * query_inverse * inverse_scale * inverse_scale;
-    const float nq2 = q2 * query_inverse * inverse_scale * inverse_scale;
-    const float nq3 = q3 * query_inverse * inverse_scale * inverse_scale;
+    const float nk0 = key_value(k0, key_inverse);
+    const float nk1 = key_value(k1, key_inverse);
+    const float nk2 = key_value(k2, key_inverse);
+    const float nk3 = key_value(k3, key_inverse);
+    const float nq0 = query_value(q0, query_inverse);
+    const float nq1 = query_value(q1, query_inverse);
+    const float nq2 = query_value(q2, query_inverse);
+    const float nq3 = query_value(q3, query_inverse);
 
     if (value_index0 == 0u) {
       if (lane == 0) {
@@ -1377,6 +1620,42 @@ kernel void omlx_m5_gdn_recurrent_record_4row(
       }
     }
   }
+}
+
+kernel void omlx_m5_gdn_recurrent_record_4row(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *a [[buffer(1)]], device const bfloat *b [[buffer(2)]],
+    device const bfloat *a_log [[buffer(3)]],
+    device const bfloat *dt_bias [[buffer(4)]],
+    device const float *state [[buffer(5)]],
+    device bfloat *recurrent [[buffer(6)]],
+    device float *record_keys [[buffer(7)]],
+    device float *record_decays [[buffer(8)]],
+    device float *record_deltas [[buffer(9)]],
+    constant GdnLayerParams &params [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  gdn_recurrent_record_4row_impl<false>(
+      convolved, a, b, a_log, dt_bias, state, recurrent, record_keys,
+      record_decays, record_deltas, params, lane, tg_position);
+}
+
+kernel void omlx_m5_qwen4_gdn_recurrent_record_4row(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *a [[buffer(1)]], device const bfloat *b [[buffer(2)]],
+    device const bfloat *a_log [[buffer(3)]],
+    device const bfloat *dt_bias [[buffer(4)]],
+    device const float *state [[buffer(5)]],
+    device bfloat *recurrent [[buffer(6)]],
+    device float *record_keys [[buffer(7)]],
+    device float *record_decays [[buffer(8)]],
+    device float *record_deltas [[buffer(9)]],
+    constant GdnLayerParams &params [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  gdn_recurrent_record_4row_impl<true>(
+      convolved, a, b, a_log, dt_bias, state, recurrent, record_keys,
+      record_decays, record_deltas, params, lane, tg_position);
 }
 
 // Apply the accepted updates to the untouched committed state. No projections,

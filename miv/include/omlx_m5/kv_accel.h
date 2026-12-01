@@ -33,7 +33,8 @@ enum class KvAccelMode : std::uint8_t {
 enum class KvArchAdapterKind : std::uint8_t {
   full_attention = 0,       // Pure Full-Attn (e.g. Llama/Qwen2.5/Qwen3/Mistral)
   hybrid_gdn_full_attn = 1, // Hybrid GDN (linear_attention) + Full-Attn
-  mla_latent = 2,           // DeepSeek MLA latent cache (c_kv + k_pe)
+  qwen4_qsa_hybrid = 3,
+  mla_latent = 2, // DeepSeek MLA latent cache (c_kv + k_pe)
 };
 
 namespace kv_accel_detail {
@@ -118,6 +119,8 @@ kv_arch_adapter_kind_to_string(KvArchAdapterKind kind) noexcept {
     return "full_attention";
   case KvArchAdapterKind::hybrid_gdn_full_attn:
     return "hybrid_gdn_full_attn";
+  case KvArchAdapterKind::qwen4_qsa_hybrid:
+    return "qwen4_qsa_hybrid";
   case KvArchAdapterKind::mla_latent:
     return "mla_latent";
   }
@@ -717,6 +720,7 @@ public:
   resolve(const KvAccelSupportQuery &query) const override;
 
 private:
+  bool has_qsa_ = false;
   std::uint32_t page_tokens_ = kDefaultKvPageTokens;
   std::uint32_t kv_heads_ = 0;
   std::uint32_t head_dim_ = 0;

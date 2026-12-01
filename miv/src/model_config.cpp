@@ -47,7 +47,8 @@ std::optional<std::string> optional_string(const Json &value,
 }
 
 QuantizationSpec parse_quantization_spec(const Json &value,
-                                         const QuantizationSpec &fallback) {
+                                         const QuantizationSpec &fallback,
+                                         bool compact_ple = false) {
   QuantizationSpec result = fallback;
   const bool has_bits = value.contains("bits") && !value.at("bits").is_null();
   const bool has_group =
@@ -94,11 +95,13 @@ QuantizationSpec parse_quantization_spec(const Json &value,
              result.group_size != 64 && result.group_size != 128) {
     result.group_size = 64;
   }
-  const bool affine = result.mode == "affine" &&
-                      (result.bits == 3 || result.bits == 4 ||
-                       result.bits == 5 || result.bits == 6 ||
-                       result.bits == 8) &&
-                      (result.group_size == 64 || result.group_size == 128);
+  const bool affine =
+      result.mode == "affine" &&
+      (result.bits == 3 || result.bits == 4 || result.bits == 5 ||
+       result.bits == 6 || result.bits == 8) &&
+      (result.group_size == 64 || result.group_size == 128 ||
+       (compact_ple && result.group_size == 32 &&
+        (result.bits == 4 || result.bits == 8)));
   const bool mxfp4 =
       result.mode == "mxfp4" && result.bits == 4 && result.group_size == 32;
   const bool mivfp4 = (result.mode == "mivfp4" || result.mode == "mivfp4e") &&
@@ -282,6 +285,60 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
         required_positive_i32_fallback(text, root, "hidden_size");
     config.num_hidden_layers =
         required_positive_i32_fallback(text, root, "num_hidden_layers");
+    config.hc_count = optional_i32_fallback(text, root, "hc_count", 1);
+    config.is_qwen4_exp = config.model_type == "qwen4_exp" ||
+                          config.text_model_type == "qwen4_exp_text" ||
+                          config.text_model_type == "qwen4_exp" ||
+                          config.hc_count > 1;
+    if (config.is_qwen4_exp) {
+      const auto positive = [&](std::string_view key) {
+        return required_positive_i32_fallback(text, root, key);
+      };
+      config.hc_lowrank = positive("hc_lowrank");
+      if (config.hc_count < 2 ||
+          int64_t(config.hc_count) * config.hidden_size > INT32_MAX)
+        throw std::runtime_error("invalid hyper-connection width");
+      const auto gate =
+          optional_string(text, "output_gate_type").value_or("sigmoid");
+      if (gate != "sigmoid" && gate != "silu")
+        throw std::runtime_error("unsupported GDN output gate");
+      config.gdn_gate_sigmoid = gate == "sigmoid";
+      if (const auto *ids = find_nonnull_field(text, root, "ple_layer_ids")) {
+        if (!ids->is_array())
+          throw std::runtime_error("PLE layer IDs must be an array");
+        for (const auto &id : *ids) {
+          if (!id.is_number_integer() || id < 1 ||
+              id > config.num_hidden_layers)
+            throw std::runtime_error("PLE layer ID out of range");
+          const auto layer = id.get<std::int32_t>() - 1;
+          if (std::ranges::find(config.ple_layer_ids, layer) !=
+              config.ple_layer_ids.end())
+            throw std::runtime_error("duplicate PLE layer ID");
+          config.ple_layer_ids.push_back(layer);
+        }
+      }
+      if (!config.ple_layer_ids.empty()) {
+        config.ple_embed_dim = positive("ple_embed_dim");
+        config.ple_conv_kernel_size = positive("ple_conv_kernel_size");
+        config.ngram_size = positive("ngram_size");
+        config.heads_per_ngram = positive("heads_per_ngram");
+        config.split_ngram_parts = positive("split_ngram_parts");
+        const auto heads =
+            int64_t(config.ngram_size - 1) * config.heads_per_ngram;
+        if (heads < 1 || config.ple_embed_dim % heads ||
+            int64_t(config.ple_conv_kernel_size - 1) * config.ngram_size >
+                INT32_MAX)
+          throw std::runtime_error("invalid PLE geometry");
+      }
+      config.indexer_n_heads = positive("indexer_n_heads");
+      config.indexer_kv_heads = positive("indexer_kv_heads");
+      config.indexer_head_dim = positive("indexer_head_dim");
+      config.indexer_budget = positive("indexer_budget");
+      config.indexer_compress_ratio = positive("indexer_compress_ratio");
+      if (config.indexer_kv_heads != 1 ||
+          config.indexer_budget % config.indexer_compress_ratio)
+        throw std::runtime_error("invalid QSA indexer geometry");
+    }
     config.num_experts = optional_i32_fallback(
         text, root, "num_experts",
         optional_i32_fallback(
@@ -333,9 +390,10 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
           text, root, "intermediate_size",
           optional_i32_fallback(text, root, "moe_intermediate_size", 0));
       config.dense_intermediate_size = config.intermediate_size;
-    } else if (config.num_experts < 2 || config.num_experts > 256 ||
+    } else if (config.num_experts < 2 ||
+               config.num_experts > (config.is_qwen4_exp ? 512 : 256) ||
                config.num_experts_per_token < 1 ||
-               config.num_experts_per_token > 8 ||
+               config.num_experts_per_token > (config.is_qwen4_exp ? 16 : 8) ||
                config.num_experts_per_token > config.num_experts) {
       throw std::runtime_error("invalid MoE model geometry");
     } else {
@@ -396,7 +454,9 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
       for (const auto &layer_type : layer_types) {
         if (layer_type == "linear_attention") {
           config.layer_types.push_back(LayerType::linear_attention);
-        } else if (layer_type == "full_attention") {
+        } else if (layer_type == "full_attention" ||
+                   (config.is_qwen4_exp &&
+                    layer_type == "qwen_sparse_attention")) {
           config.layer_types.push_back(LayerType::full_attention);
         } else if (layer_type == "mla_attention") {
           config.layer_types.push_back(LayerType::mla_attention);
@@ -562,7 +622,11 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
           continue;
         }
         config.quantization_overrides.emplace(
-            key, parse_quantization_spec(value, config.default_quantization));
+            key, parse_quantization_spec(
+                     value, config.default_quantization,
+                     config.is_qwen4_exp &&
+                         key.find(".ple_embedding.ngram_embedding.shard") !=
+                             std::string::npos));
       }
     }
     return config;

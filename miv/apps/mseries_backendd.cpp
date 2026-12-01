@@ -456,6 +456,7 @@ omlx::m5::LoadOptions load_options(const Json &value,
   result.draft_dir = expand_user_path(value.value("draft_dir", ""));
   result.max_concurrency = value.value("max_concurrency", is_fake ? 1 : 4);
   result.max_context = value.value("max_context", 32768);
+  result.ple_residency = value.value("ple_residency", std::string("auto"));
   result.kv_dtype = value.value("kv_dtype", is_fake ? "bf16" : "affine4_g128");
   result.prefill_engine = value.value("prefill_engine", "auto");
   result.spec_search = value.value("spec_search", "auto");
@@ -900,6 +901,11 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"max_context", value.max_context},
       {"max_concurrency", value.max_concurrency},
       {"kv_dtype", value.kv_dtype},
+      {"ple_residency_effective", value.ple_residency_effective},
+      {"ple_table_bytes", value.ple_table_bytes},
+      {"ple_resident_bytes", value.ple_resident_bytes},
+      {"ple_rows_read", value.ple_rows_read},
+      {"ple_read_bytes", value.ple_read_bytes},
       {"speculative_backend", value.speculative_backend},
       {"max_draft_tokens", value.max_draft_tokens},
       {"model_execution_kind", value.model_execution_kind},
@@ -925,7 +931,8 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"spec_cost_round_wall_ms", value.spec_cost_round_wall_ms},
       {"spec_cost_phase_wall_ms", value.spec_cost_phase_wall_ms},
       {"spec_cost_depth_rounds", value.spec_cost_depth_rounds},
-      {"spec_cost_depth_committed_tokens", value.spec_cost_depth_committed_tokens},
+      {"spec_cost_depth_committed_tokens",
+       value.spec_cost_depth_committed_tokens},
       {"spec_cost_depth_wall_ms", value.spec_cost_depth_wall_ms},
 
       {"spec_target_verify_calls", value.spec_target_verify_calls},
@@ -1040,11 +1047,27 @@ Json provider_contract() {
       {"protocol_version", kProtocolVersion},
       {"engine_contract_version", 1},
       {"capabilities",
-       {"ar", "mtp", "dflash2", "lora", "reload_lora", "kv_affine4_g128",
-        "rolling_prefix_cache", "trim_cache", "memory_budget_bytes",
-        "set_scheduler_hint", "cancel", "stats", "capacity", "thinking_budget",
-        "sampling_penalties", "subscribe_events", "kv_accel", "actkv_lite",
-        "kvmem", "rope_dynamic_yarn", "kv_pool_decoupled"}},
+       {"ar",
+        "mtp",
+        "dflash2",
+        "lora",
+        "reload_lora",
+        "kv_affine4_g128",
+        "rolling_prefix_cache",
+        "trim_cache",
+        "memory_budget_bytes",
+        "set_scheduler_hint",
+        "cancel",
+        "stats",
+        "capacity",
+        "thinking_budget",
+        "sampling_penalties",
+        "subscribe_events",
+        "kv_accel",
+        "actkv_lite",
+        "kvmem",
+        "rope_dynamic_yarn",
+        "kv_pool_decoupled"}},
       {"architecture_capabilities",
        {{"topologies",
          Json::array({"gdn_hybrid_gqa", "pure_gqa_swiglu", "dflash2_draft"})},
@@ -1066,12 +1089,14 @@ Json provider_contract() {
           {"per_tensor_mixed_precision", true},
           {"strip_non_text_vlm", true}}}}},
       {"kv_formats", {"bf16", "affine4_g128"}},
-      {"speculative_limits", {{"mtp", omlx::m5::kMaxMtpDraftTokens},
-                              {"dflash2", omlx::m5::kMaxDFlash2DraftTokens}}},
+      {"speculative_limits",
+       {{"mtp", omlx::m5::kMaxMtpDraftTokens},
+        {"dflash2", omlx::m5::kMaxDFlash2DraftTokens}}},
       {"load_defaults",
        {{"max_concurrency", 4},
         {"max_context", 262144},
         {"kv_dtype", "affine4_g128"},
+        {"ple_residency", "auto"},
         {"sampling_contract", omlx::m5::kDefaultServingSamplingContract},
         {"draft_tokens", 0},
         {"prefill_linear_mode", "bf16"},
@@ -1176,8 +1201,8 @@ Json provider_contract() {
            {{"key", "prefill_ane_mode"},
             {"label", "ANE Collaboration Mode"},
             {"type", "enum"},
-            {"options", Json::array({"off", "auto", "compact_int8",
-                                     "ultra_fp16_swiglu"})},
+            {"options",
+             Json::array({"off", "auto", "compact_int8", "ultra_fp16_swiglu"})},
             {"option_labels",
              {{"off", "Off (GPU Only)"},
               {"auto", "Auto"},
@@ -1320,7 +1345,8 @@ Json provider_contract() {
               {"legacy_rejection_v1", "Legacy Rejection v1 (Debug / Slow)"}}},
             {"description",
              "Position Coupled v1 keeps speculative verification on GPU with "
-             "zero host logit readback. Legacy Rejection v1 is for debug parity "
+             "zero host logit readback. Legacy Rejection v1 is for debug "
+             "parity "
              "only and substantially slower."},
             {"default", omlx::m5::kDefaultServingSamplingContract},
             {"reload_required", true}},
@@ -1373,7 +1399,8 @@ bool base_load_options_equal(const omlx::m5::LoadOptions &a,
          a.max_context == b.max_context &&
          a.speculative.backend == b.speculative.backend &&
          a.speculative.draft_tokens == b.speculative.draft_tokens &&
-         a.kv_dtype == b.kv_dtype && a.prefill_engine == b.prefill_engine &&
+         a.ple_residency == b.ple_residency && a.kv_dtype == b.kv_dtype &&
+         a.prefill_engine == b.prefill_engine &&
          a.prefill_linear_mode == b.prefill_linear_mode &&
          a.prefill_attention_mode == b.prefill_attention_mode &&
          a.prefill_sparse_minference == b.prefill_sparse_minference &&

@@ -19,7 +19,7 @@ import time
 import zlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -308,19 +308,21 @@ def discover_moe_expert_groups(
     import re
 
     unstacked_re = re.compile(
-        r"^(?P<mlp>.+\.mlp)\.experts\.(?P<eid>\d+)\.(?P<proj>gate_proj|up_proj|down_proj|gate_up_proj)\.(?P<suf>weight|weight_packed)$"
+        r"^(?P<mlp>.+\.mlp)\.experts\.(?P<eid>\d+)\.(?P<proj>gate_proj|up_proj|down_proj|gate_up_proj)(?:\.(?P<suf>weight|weight_packed))?$"
     )
     stacked_ex_re = re.compile(
-        r"^(?P<mlp>.+\.mlp)\.experts\.(?P<proj>gate_up_proj|gate_proj|up_proj|down_proj)\.(?P<suf>weight|weight_packed)$"
+        r"^(?P<mlp>.+\.mlp)\.experts\.(?P<proj>gate_up_proj|gate_proj|up_proj|down_proj)(?:\.(?P<suf>weight|weight_packed))?$"
     )
 
-    def _classify_mod(mod: str, w_suf: str) -> tuple[str, tuple[int, ...], str, list[str]]:
-        w_name = f"{mod}.{w_suf}"
+    def _classify_mod(mod: str, w_suf: str | None) -> tuple[str, tuple[int, ...], str, list[str]]:
+        w_name = f"{mod}.{w_suf}" if w_suf else mod
         wt = tensors[w_name]
         s_names = [w_name]
         for extra in (
             ".weight_scale_inv",
+            "_scale_inv",
             ".weight_scale",
+            "_scale",
             ".weight_scale_2",
             ".weight_global_scale",
             ".weight_shape",
@@ -355,20 +357,26 @@ def discover_moe_expert_groups(
 
     # Group unstacked experts: (mlp, proj) -> {eid: (mod, qkind, shape, wdtype, src_names)}
     unstacked: dict[tuple[str, str], dict[int, tuple[str, str, tuple[int, ...], str, list[str]]]] = {}
-    for tname in sorted(tensors):
-        m = unstacked_re.match(tname)
-        if m is None:
+    stacked_candidates: list[str] = []
+    for tname in tensors:
+        if ".mlp.experts." not in tname or tname.endswith(
+            ("_scale_inv", "_scale", ".scales", ".biases", "_shape")
+        ):
             continue
-        mlp = m.group("mlp")
-        eid = int(m.group("eid"))
-        proj = m.group("proj")
-        w_suf = m.group("suf")
-        mod = f"{mlp}.experts.{eid}.{proj}"
-        qkind, shp, wdt, s_names = _classify_mod(mod, w_suf)
-        unstacked.setdefault((mlp, proj), {})[eid] = (mod, qkind, shp, wdt, s_names)
+        m = unstacked_re.match(tname)
+        if m is not None:
+            mlp = m.group("mlp")
+            eid = int(m.group("eid"))
+            proj = m.group("proj")
+            w_suf = m.group("suf")
+            mod = f"{mlp}.experts.{eid}.{proj}"
+            qkind, shp, wdt, s_names = _classify_mod(mod, w_suf)
+            unstacked.setdefault((mlp, proj), {})[eid] = (mod, qkind, shp, wdt, s_names)
+        elif stacked_ex_re.match(tname) is not None:
+            stacked_candidates.append(tname)
 
     groups: dict[str, dict[str, Any]] = {}
-    for (mlp, proj), by_eid in unstacked.items():
+    for (mlp, proj), by_eid in sorted(unstacked.items()):
         eids = sorted(by_eid.keys())
         num_e = len(eids)
         if num_e == 0:
@@ -411,7 +419,7 @@ def discover_moe_expert_groups(
             }
 
     # Check stacked fused experts: `{mlp}.experts.gate_up_proj` + `{mlp}.experts.{gate,up,down}_proj`
-    for tname in sorted(tensors):
+    for tname in sorted(stacked_candidates):
         m = stacked_ex_re.match(tname)
         if m is None:
             continue
@@ -464,6 +472,8 @@ KNOWN_MODEL_TYPE_HINTS = frozenset(
         "qwen3_6_text",
         "qwen3_6_moe",
         "qwen3_6_moe_text",
+        "qwen4_exp",
+        "qwen4_exp_text",
         "qwen3_8",
         "qwen3_8_text",
         "qwen3_8_moe",
@@ -658,6 +668,20 @@ def infer_weight_use(name: str) -> str:
         return "mla_kv_a"
     if ".self_attn.kv_b_proj" in probe:
         return "mla_kv_b"
+    if ".ple.ple_embedding.ngram_embedding.shards." in probe:
+        return "qwen4_ple_ngram"
+    if probe.endswith((".ple.key_proj", ".ple.value_proj")):
+        return "qwen4_ple_proj"
+    if probe.endswith(".self_attn.indexer.index_qk_proj"):
+        return "qwen4_qsa_indexer"
+    if "_hyper_connection." in probe or ".hyper_connection_mixer." in probe:
+        for suffix, role in (
+            ("input_mix_weight_down", "down"),
+            ("input_mix_weight_up", "up"),
+            ("block_inject_weight", "inject"),
+        ):
+            if probe.endswith("." + suffix):
+                return "qwen4_hc_" + role
     if ".indexer." in probe:
         return "deepseek_indexer"
     if ".engram." in probe:
@@ -701,7 +725,12 @@ def is_fwht64_eligible(
     fwht64_all_projections: bool = False,
     allow_pad64: bool = False,
 ) -> bool:
-    if not fwht64 or profile == "dflash2_bf16" or format_id.startswith("direct_"):
+    if (
+        not fwht64
+        or profile == "dflash2_bf16"
+        or format_id.startswith("direct_")
+        or _is_non_text_tensor_name(name)
+    ):
         return False
     if len(shape) < 2:
         return False
@@ -712,7 +741,13 @@ def is_fwht64_eligible(
         if in_features < 64 or (in_features % 64) != 0:
             return False
     use = infer_weight_use(name)
-    if use in ("embedding", "mla_kv_b", "deepseek_indexer", "deepseek_engram", "deepseek_mhc"):
+    if use.startswith("qwen4_") or use in (
+        "embedding",
+        "mla_kv_b",
+        "deepseek_indexer",
+        "deepseek_engram",
+        "deepseek_mhc",
+    ):
         return False
     if fwht64_all_projections:
         return True
@@ -1035,7 +1070,9 @@ def quantize_oq_affine_f32(
 
     Returns (codes_u8 [rows, K], scales_bf16_u16 [rows, G], biases_bf16_u16 [rows, G], sse, sig_sq).
     """
-    if bits not in (3, 4, 5, 6, 8) or group_size not in (64, 128):
+    if bits not in (3, 4, 5, 6, 8) or (
+        group_size not in (64, 128) and not (group_size == 32 and bits in (4, 8))
+    ):
         raise ValueError(f"unsupported oQ affine spec bits={bits}, group_size={group_size}")
     w2d = np.asarray(w_f32, dtype=np.float32)
     leading = w2d.shape[:-1]
@@ -1941,9 +1978,12 @@ class TensorInfo:
 
 
 class MappedShard:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, windowed: bool = False):
         self.path = path
         self._file = path.open("rb")
+        self.windowed = windowed
+        status = os.fstat(self._file.fileno())
+        self.identity = (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns)
         try:
             self.mapping = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
         except Exception:
@@ -1997,7 +2037,21 @@ class MappedShard:
             if current[0] < previous[1]:
                 raise ValueError(f"{path}: overlapping tensor payloads")
 
+        if self.windowed:
+            self.close()
+
     def view(self, info: TensorInfo) -> memoryview:
+        if self.windowed:
+            if not info.nbytes:
+                return memoryview(b"")
+            base = (info.data_offset // mmap.ALLOCATIONGRANULARITY) * mmap.ALLOCATIONGRANULARITY
+            skip = info.data_offset - base
+            with self.path.open("rb") as file:
+                status = os.fstat(file.fileno())
+                if (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns) != self.identity:
+                    raise ValueError(f"source shard changed since inspection: {self.path}")
+                window = mmap.mmap(file.fileno(), skip + info.nbytes, access=mmap.ACCESS_READ, offset=base)
+            return memoryview(window)[skip:]
         return memoryview(self.mapping)[
             info.data_offset : info.data_offset + info.nbytes
         ]
@@ -2005,6 +2059,56 @@ class MappedShard:
     def close(self) -> None:
         self.mapping.close()
         self._file.close()
+
+
+def _is_qwen4_raw_config(config: dict[str, Any]) -> bool:
+    text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    hc = text_cfg.get("hc_count")
+    hc_multi = isinstance(hc, int) and not isinstance(hc, bool) and hc > 1
+    return (
+        config.get("model_type") in ("qwen4_exp", "qwen4_exp_text")
+        or text_cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text")
+        or hc_multi
+    )
+
+
+_BARE_HF_EXPERT_WEIGHT_RE = re.compile(
+    r"^.+\.mlp\.experts\.(?:\d+\.)?(?:gate_up_proj|gate_proj|up_proj|down_proj)$"
+)
+_BARE_HF_EXPERT_SCALE_RE = re.compile(
+    r"^(.+\.mlp\.experts\.(?:\d+\.)?(?:gate_up_proj|gate_proj|up_proj|down_proj))_(scale_inv|scale)$"
+)
+
+
+_NGRAM_SHARD_RE = re.compile(r"(\.ngram_embedding\.)shard_(\d+)\.")
+
+
+def _canonicalize_qwen4_tensor_name(name: str) -> str:
+    new = _NGRAM_SHARD_RE.sub(r"\1shards.\2.", name) if ".ngram_embedding.shard_" in name else name
+    if ".mlp.experts." not in new or new.endswith(
+        (".weight", ".weight_scale_inv", ".weight_scale", ".scales", ".biases", ".weight_packed")
+    ):
+        return new
+    if _BARE_HF_EXPERT_WEIGHT_RE.match(new):
+        return new + ".weight"
+    m_sc = _BARE_HF_EXPERT_SCALE_RE.match(new)
+    if m_sc is not None:
+        return f"{m_sc.group(1)}.weight_{m_sc.group(2)}"
+    return new
+
+
+def _canonicalize_qwen4_tensor_map(
+    config: dict[str, Any], tensors: dict[str, TensorInfo]
+) -> None:
+    """Canonicalize raw HF fused/bare expert Parameter names and Qwen4 Engram shard names."""
+    del config
+    for name in list(tensors):
+        new = _canonicalize_qwen4_tensor_name(name)
+        if new != name:
+            if new in tensors:
+                raise ValueError(f"Duplicate canonicalized source tensor {new}")
+            info = tensors.pop(name)
+            tensors[new] = replace(info, name=new)
 
 
 class SafeTensorSource:
@@ -2021,6 +2125,11 @@ class SafeTensorSource:
                 f"revision mismatch: expected {expected_revision}, found {self.revision or '<none>'}"
             )
         self.config = json.loads((self.model_dir / "config.json").read_text())
+        text_config = self.config.get("text_config") or self.config
+        self.windowed = (
+            text_config.get("model_type") in ("qwen4_exp", "qwen4_exp_text")
+            or self.config.get("model_type") == "qwen4_exp"
+        )
         index_path = self.model_dir / "model.safetensors.index.json"
         if index_path.exists():
             index = json.loads(index_path.read_text())
@@ -2041,7 +2150,7 @@ class SafeTensorSource:
                 path = (self.model_dir / shard_name).resolve()
                 if path.parent != self.model_dir:
                     raise ValueError(f"unsafe shard path: {shard_name}")
-                self.shards[shard_name] = MappedShard(path)
+                self.shards[shard_name] = MappedShard(path, windowed=self.windowed)
         except Exception:
             self.close()
             raise
@@ -2064,9 +2173,14 @@ class SafeTensorSource:
         }
         if actual_names != set(self.tensors):
             raise ValueError("safetensors index does not exactly cover shard tensors")
+        _canonicalize_qwen4_tensor_map(self.config, self.tensors)
 
     def view(self, name: str) -> memoryview:
-        info = self.tensors[name]
+        info = self.tensors.get(name)
+        if info is None:
+            info = self.tensors.get(_canonicalize_qwen4_tensor_name(name))
+        if info is None:
+            raise KeyError(name)
         return self.shards[info.shard].view(info)
 
     def close(self) -> None:
@@ -2187,6 +2301,7 @@ def _read_checkpoint_headers_fast(
                 if tname in tensors:
                     raise ValueError(f"duplicate tensor {tname} across safetensors shards")
                 tensors[tname] = tinfo
+    _canonicalize_qwen4_tensor_map(config, tensors)
     return config, tensors
 
 
@@ -2247,6 +2362,872 @@ def _has_full_model_arch_config(raw_config: dict[str, Any]) -> bool:
     return "num_hidden_layers" in text_cfg
 
 
+class SourcePlanError(ValueError):
+    """Raised in Pass 0 (<50 ms, zero weight I/O) when required slots are missing or tensors are unclassified."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        missing_required_slots: list[dict[str, Any]] | None = None,
+        unclassified_tensors: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.missing_required_slots = list(missing_required_slots or ())
+        self.unclassified_tensors = list(unclassified_tensors or ())
+
+
+def classify_component_name(name: str, *, is_dflash2: bool = False) -> str:
+    """1-to-1 Python counterpart of C++ `omlx::m5::classify_model_component`."""
+    if (
+        is_dflash2
+        or name.startswith("dflash2.")
+        or "draft_model" in name
+        or ".draft." in ("." + name)
+        or ".dflash" in name
+        or ".speculative." in ("." + name)
+    ):
+        return "speculative"
+    if _is_mtp_object_name(name):
+        return "mtp"
+    if ".ple_embedding.ngram_embedding.shards." in ("." + name):
+        return "ple_ngram"
+    if _is_non_text_tensor_name(name):
+        return "vision"
+    return "text"
+
+
+def coerce_tensor_headers(
+    tensor_headers: dict[str, Any],
+) -> tuple[dict[str, TensorInfo], dict[str, str]]:
+    """Convert `{name: TensorInfo | [dtype, shape] | {dtype, shape}}` to canonical `{name: TensorInfo}` (zero I/O)."""
+    canonical: dict[str, TensorInfo] = {}
+    alias_to_raw: dict[str, str] = {}
+    for raw_name, rec in tensor_headers.items():
+        rname = str(raw_name)
+        cname = _canonicalize_qwen4_tensor_name(rname)
+        if isinstance(rec, TensorInfo) and rec.name == cname and cname not in canonical:
+            canonical[cname] = rec
+            alias_to_raw[cname] = rname
+            continue
+        if isinstance(rec, TensorInfo):
+            dt = rec.dtype
+            shp = rec.shape
+            shard = rec.shard
+            off = rec.data_offset
+            nb = rec.nbytes
+        elif isinstance(rec, list | tuple) and len(rec) >= 2:
+            dt = str(rec[0])
+            shp = tuple(int(d) for d in rec[1])
+            shard = "<header>"
+            off = 0
+            nb = product(shp) * int(DTYPE_BYTES.get(dt, 2))
+        elif isinstance(rec, dict):
+            dt = str(rec["dtype"])
+            shp = tuple(int(d) for d in rec["shape"])
+            shard = str(rec.get("shard", "<header>"))
+            off = int(rec.get("data_offset", 0))
+            nb = int(rec.get("nbytes", product(shp) * int(DTYPE_BYTES.get(dt, 2))))
+        else:
+            raise ValueError(f"Unsupported tensor header descriptor for {raw_name!r}: {type(rec).__name__}")
+        if cname in canonical and alias_to_raw.get(cname) != rname:
+            raise ValueError(f"Duplicate canonicalized source tensor {cname!r} (from {raw_name!r})")
+        canonical[cname] = TensorInfo(
+            name=cname,
+            dtype=dt,
+            shape=shp,
+            shard=shard,
+            data_offset=off,
+            nbytes=nb,
+        )
+        alias_to_raw[cname] = rname
+    return canonical, alias_to_raw
+
+
+@dataclass
+class SourcePlan:
+    raw_config: dict[str, Any]
+    text_config: dict[str, Any]
+    config_layout: str
+    is_dflash2: bool
+    backbone_prefix: str
+    lm_head_module: str | None
+    has_hyper_connections: bool
+    has_qsa_indexer: bool
+    ple_layer_ids: tuple[int, ...]
+    is_mla: bool
+    preserve_mtp: bool
+    strip_non_text: bool
+    canonical_tensors: dict[str, TensorInfo]
+    alias_to_raw: dict[str, str]
+    moe_expert_groups: dict[str, dict[str, Any]]
+    linear_modules: dict[str, dict[str, Any]]
+    direct_tensors: dict[str, dict[str, Any]]
+    ignored_tensors: list[str]
+    skipped_non_text_tensors: list[str]
+    skipped_mtp_tensors: list[str]
+    unclassified_tensors: list[str]
+    global_slots: dict[str, Any]
+    layers: list[dict[str, Any]]
+    missing_required_slots: list[dict[str, Any]]
+    component_tensor_counts: dict[str, int]
+    elapsed_ms: float
+
+    @property
+    def valid(self) -> bool:
+        return not self.missing_required_slots and not self.unclassified_tensors
+
+    def format_diagnostic_error(self) -> str:
+        parts: list[str] = []
+        if self.missing_required_slots:
+            first = self.missing_required_slots[0]
+            loc = f"layer {first['layer']}" if first.get("layer") is not None else "global"
+            cands = first.get("candidates") or []
+            cand_preview = ", ".join(
+                f"{c['name']}:{c['dtype']}{c['shape']}" for c in cands[:8]
+            ) or "<no tensors under prefix>"
+            if len(cands) > 8:
+                cand_preview += f", ... (+{len(cands) - 8} more)"
+            parts.append(
+                f"Missing {len(self.missing_required_slots)} required slot(s); first at {loc} "
+                f"slot='{first['slot']}' (expected '{first['expected']}'). "
+                f"Actual candidates: [{cand_preview}]"
+            )
+        if self.unclassified_tensors:
+            preview = ", ".join(
+                f"{n}:{self.canonical_tensors[n].dtype}{list(self.canonical_tensors[n].shape)}"
+                if n in self.canonical_tensors
+                else n
+                for n in self.unclassified_tensors[:6]
+            )
+            if len(self.unclassified_tensors) > 6:
+                preview += f", ... (+{len(self.unclassified_tensors) - 6} more)"
+            parts.append(
+                f"Found {len(self.unclassified_tensors)} unclassified/orphaned tensor(s): [{preview}]"
+            )
+        return "; ".join(parts) if parts else "ok"
+
+    def require_valid(self) -> "SourcePlan":
+        if not self.valid:
+            raise SourcePlanError(
+                self.format_diagnostic_error(),
+                missing_required_slots=self.missing_required_slots,
+                unclassified_tensors=self.unclassified_tensors,
+            )
+        return self
+
+    def summary_dict(self) -> dict[str, Any]:
+        return {
+            "valid": self.valid,
+            "backbone_prefix": self.backbone_prefix,
+            "lm_head_module": self.lm_head_module,
+            "is_dflash2": self.is_dflash2,
+            "has_hyper_connections": self.has_hyper_connections,
+            "has_qsa_indexer": self.has_qsa_indexer,
+            "ple_layer_ids": list(self.ple_layer_ids),
+            "is_mla": self.is_mla,
+            "num_layers": len(self.layers),
+            "linear_module_count": len(self.linear_modules),
+            "direct_tensor_count": len(self.direct_tensors),
+            "moe_expert_group_count": len(self.moe_expert_groups),
+            "ignored_tensor_count": len(self.ignored_tensors),
+            "skipped_non_text_count": len(self.skipped_non_text_tensors),
+            "skipped_mtp_count": len(self.skipped_mtp_tensors),
+            "unclassified_tensors": list(self.unclassified_tensors),
+            "missing_required_slots": list(self.missing_required_slots),
+            "component_tensor_counts": dict(self.component_tensor_counts),
+            "elapsed_ms": round(self.elapsed_ms, 3),
+        }
+
+
+def resolve_source_plan(
+    raw_config: dict[str, Any],
+    tensor_headers: dict[str, Any],
+    *,
+    strip_non_text: bool = False,
+    preserve_mtp: bool | None = None,
+    require_complete_model: bool | None = None,
+) -> SourcePlan:
+    """Unified O(1) zero-I/O structural checkpoint resolver (single source of truth for Pass 0/1/2)."""
+    t0 = time.perf_counter()
+    text_cfg, config_layout = _normalize_model_config(raw_config)
+    is_dflash2 = config_layout == "dflash2"
+    eff_complete = (
+        _has_full_model_arch_config(raw_config)
+        if require_complete_model is None
+        else bool(require_complete_model)
+    )
+    canonical_tensors, alias_to_raw = coerce_tensor_headers(tensor_headers)
+
+    has_mtp_any = any(_is_mtp_object_name(n) for n in canonical_tensors)
+    eff_preserve_mtp = has_mtp_any if preserve_mtp is None else bool(preserve_mtp)
+
+    comp_counts: Counter[str] = Counter()
+    for n in canonical_tensors:
+        comp_counts[classify_component_name(n, is_dflash2=is_dflash2)] += 1
+
+    ignored_tensors: list[str] = []
+    skipped_non_text: list[str] = []
+    skipped_mtp: list[str] = []
+    active_tensors: dict[str, TensorInfo] = {}
+    for n in sorted(canonical_tensors):
+        if strip_non_text and _is_non_text_tensor_name(n):
+            ignored_tensors.append(n)
+            skipped_non_text.append(n)
+            continue
+        if not eff_preserve_mtp and _is_mtp_object_name(n):
+            ignored_tensors.append(n)
+            skipped_mtp.append(n)
+            continue
+        if n.endswith(_IGNORED_RUNTIME_SCALE_SUFFIXES):
+            ignored_tensors.append(n)
+            continue
+        active_tensors[n] = canonical_tensors[n]
+
+    # Structural backbone prefix discovery (zero hardcoded prefix list)
+    text_only_names = [
+        n
+        for n in sorted(canonical_tensors)
+        if not _is_non_text_tensor_name(n) and not _is_mtp_object_name(n)
+    ]
+    backbone_prefix = ""
+    embed_mod_found: str | None = None
+    for n in text_only_names:
+        for suf in (".weight", ".weight_packed"):
+            if n.endswith("embed_tokens" + suf):
+                mod_cand = n[: -len(suf)]
+                if mod_cand == "embed_tokens" or mod_cand.endswith(".embed_tokens"):
+                    embed_mod_found = mod_cand
+                    backbone_prefix = mod_cand[: -len("embed_tokens")]
+                    break
+        if embed_mod_found is not None:
+            break
+    if embed_mod_found is None and not is_dflash2:
+        for n in text_only_names:
+            m_lp = re.match(r"^(?P<pfx>(?:.+\.)?)layers\.0\.", n)
+            if m_lp is not None:
+                backbone_prefix = m_lp.group("pfx")
+                break
+        else:
+            backbone_prefix = "model."
+
+    has_hc = (not is_dflash2) and (
+        _opt_int(text_cfg, "hc_count", default=1) > 1
+        or (backbone_prefix + "hyper_connection_mixer.hc_norm.weight") in canonical_tensors
+        or any(".attn_hyper_connection." in ("." + n) for n in text_only_names)
+    )
+    raw_ple_ids = text_cfg.get("ple_layer_ids")
+    if isinstance(raw_ple_ids, list) and all(_is_strict_int(x) for x in raw_ple_ids):
+        ple_layer_ids = tuple(int(x) for x in raw_ple_ids)
+    else:
+        ple_layer_ids = tuple(
+            sorted(
+                {
+                    int(m.group(1)) + 1
+                    for n in text_only_names
+                    if (m := re.search(r"(?:^|\.)layers\.(\d+)\.ple\.ple_embedding\.", n))
+                }
+            )
+        )
+    has_qsa = (not is_dflash2) and (
+        (_opt_int(text_cfg, "indexer_n_heads") > 0 and _opt_int(text_cfg, "indexer_budget") > 0)
+        or any(".self_attn.indexer.index_qk_proj." in ("." + n) for n in text_only_names)
+    )
+    is_mla = (not is_dflash2) and (
+        any(text_cfg.get(k) is not None or raw_config.get(k) is not None for k in _MLA_CONFIG_KEYS)
+        or any(".self_attn.kv_a_proj_with_mqa." in ("." + n) for n in text_only_names)
+    )
+
+    moe_groups: dict[str, dict[str, Any]] = {}
+    linear_modules: dict[str, dict[str, Any]] = {}
+    direct_tensors: dict[str, dict[str, Any]] = {}
+    unclassified_tensors: list[str] = []
+    consumed: set[str] = set()
+
+    if is_dflash2:
+        for n, info in active_tensors.items():
+            if info.dtype == "BF16":
+                direct_tensors[n] = {
+                    "component": "speculative",
+                    "raw_shape": tuple(int(d) for d in info.shape),
+                    "src_dtype": info.dtype,
+                    "is_embed": n.endswith("embed_tokens.weight"),
+                    "source_tensors": [n],
+                }
+            else:
+                unclassified_tensors.append(n)
+    else:
+        moe_groups = discover_moe_expert_groups(active_tensors)
+        for canon_mod, grp in sorted(moe_groups.items()):
+            src_list = [s for s in grp["source_tensors"] if s in active_tensors]
+            consumed.update(src_list)
+            linear_modules[canon_mod] = {
+                "kind": "expert_group",
+                "component": classify_component_name(canon_mod),
+                "use": infer_weight_use(canon_mod),
+                "quant_kind": str(grp["quant_kind"]),
+                "raw_shape": tuple(int(d) for d in grp["raw_shape"]),
+                "expert_group": grp,
+                "source_tensors": src_list,
+            }
+
+        for packed_name in (
+            n
+            for n in sorted(active_tensors)
+            if n.endswith(".weight_packed") and n not in consumed
+        ):
+            mod = packed_name[: -len(".weight_packed")]
+            sc_name = mod + ".weight_scale"
+            if sc_name not in active_tensors:
+                unclassified_tensors.append(packed_name)
+                consumed.add(packed_name)
+                continue
+            pt = active_tensors[packed_name]
+            st = active_tensors[sc_name]
+            used = [packed_name, sc_name]
+            for suf in (".weight_shape", ".weight_scale_2", ".weight_global_scale"):
+                if (mod + suf) in active_tensors:
+                    used.append(mod + suf)
+            consumed.update(used)
+            logical_k = int(pt.shape[-1]) * 2
+            is_nv = st.dtype in _FP8_DTYPES or int(st.shape[-1]) * 16 == logical_k
+            qkind = "nvfp4" if is_nv else "mxfp4"
+            use = infer_weight_use(mod)
+            raw_shp = (*pt.shape[:-1], logical_k)
+            if use == "embedding":
+                direct_tensors[packed_name] = {
+                    "component": classify_component_name(packed_name),
+                    "raw_shape": tuple(int(d) for d in raw_shp),
+                    "src_dtype": pt.dtype,
+                    "quant_kind": qkind,
+                    "is_embed": True,
+                    "module": mod,
+                    "source_tensors": used,
+                }
+            else:
+                linear_modules[mod] = {
+                    "kind": "packed",
+                    "component": classify_component_name(mod),
+                    "use": use,
+                    "quant_kind": qkind,
+                    "raw_shape": tuple(int(d) for d in raw_shp),
+                    "weight_tensor": packed_name,
+                    "scale_tensor": sc_name,
+                    "source_tensors": used,
+                }
+
+        _COMPANION_SUFS = (
+            ".weight_scale_inv",
+            ".weight_scale",
+            ".weight_scale_2",
+            ".weight_global_scale",
+            ".scales",
+            ".biases",
+            ".weight_shape",
+        )
+        for name in sorted(active_tensors):
+            ple_ws = name.endswith(".ple_embedding.ngram_embedding.weight_scale")
+            if name in consumed or (name.endswith(_COMPANION_SUFS) and not ple_ws):
+                continue
+            info = active_tensors[name]
+            if (
+                not (_is_non_text_tensor_name(name) and info.dtype in ("BF16", "F16", "F32"))
+                and name.endswith(".weight")
+                and len(info.shape) >= 2
+                and ".conv1d." not in name
+            ):
+                mod = name[: -len(".weight")]
+                use = infer_weight_use(mod)
+                has_biases = (mod + ".biases") in active_tensors
+                sc_key = (
+                    (mod + ".scales")
+                    if (mod + ".scales") in active_tensors
+                    else ((mod + ".weight_scale") if (mod + ".weight_scale") in active_tensors else "")
+                )
+                if has_biases and not sc_key:
+                    unclassified_tensors.append(name)
+                    unclassified_tensors.append(mod + ".biases")
+                    consumed.update([name, mod + ".biases"])
+                    continue
+                used = [name]
+                for suf in (
+                    ".weight_scale_inv",
+                    ".weight_scale",
+                    ".weight_scale_2",
+                    ".weight_global_scale",
+                    ".scales",
+                    ".biases",
+                    ".weight_shape",
+                ):
+                    if (mod + suf) in active_tensors:
+                        used.append(mod + suf)
+                consumed.update(used)
+                raw_shp = tuple(int(d) for d in info.shape)
+                qkind = "float"
+                if has_biases and sc_key:
+                    qkind = "affine"
+                    try:
+                        _, _, k_aff = _infer_module_affine_spec(
+                            raw_config,
+                            text_cfg,
+                            mod,
+                            info,
+                            active_tensors[sc_key],
+                            active_tensors[mod + ".biases"],
+                        )
+                        raw_shp = (*active_tensors[sc_key].shape[:-1], k_aff)
+                    except ValueError:
+                        unclassified_tensors.append(name)
+                        continue
+                elif sc_key and info.dtype in ("U8", "I8", "U32"):
+                    st = active_tensors[sc_key]
+                    k_4b = int(info.shape[-1]) * (8 if info.dtype == "U32" else 2)
+                    qkind = (
+                        "nvfp4"
+                        if (st.dtype in _FP8_DTYPES or int(st.shape[-1]) * 16 == k_4b)
+                        else "mxfp4"
+                    )
+                    raw_shp = (*info.shape[:-1], k_4b)
+                elif info.dtype in _FP8_DTYPES:
+                    qkind = "fp8"
+                elif info.dtype not in ("BF16", "F16", "F32"):
+                    unclassified_tensors.append(name)
+                    continue
+
+                if use == "embedding":
+                    direct_tensors[name] = {
+                        "component": classify_component_name(name),
+                        "raw_shape": raw_shp,
+                        "src_dtype": info.dtype,
+                        "quant_kind": qkind,
+                        "is_embed": True,
+                        "module": mod,
+                        "source_tensors": used,
+                    }
+                else:
+                    linear_modules[mod] = {
+                        "kind": "tensor",
+                        "component": classify_component_name(mod),
+                        "use": use,
+                        "quant_kind": qkind,
+                        "raw_shape": raw_shp,
+                        "weight_tensor": name,
+                        "source_tensors": used,
+                    }
+
+        for name in sorted(set(active_tensors) - consumed):
+            info = active_tensors[name]
+            ple_ws = (
+                name.endswith(".ple_embedding.ngram_embedding.weight_scale")
+                and info.shape == (1,)
+                and info.dtype in ("BF16", "F16", "F32")
+            )
+            ple_i64 = info.dtype == "I64" and name.endswith(
+                (
+                    ".ple_embedding.layer_multipliers",
+                    ".ple_embedding.ngram_heads_offsets",
+                    ".ple_embedding.ngram_heads_vocab_sizes",
+                )
+            )
+            if not ple_ws and name.endswith(
+                (
+                    *_COMPANION_SUFS,
+                    ".qweight",
+                    ".qzeros",
+                    ".g_idx",
+                    ".absmax",
+                    ".quant_map",
+                    ".nested_absmax",
+                    ".nested_quant_map",
+                    ".SCB",
+                    ".weight_format",
+                )
+            ):
+                unclassified_tensors.append(name)
+                continue
+            if (
+                not _is_non_text_tensor_name(name)
+                and name.endswith(".bias")
+                and not name.endswith(
+                    (".dt_bias", ".e_score_correction_bias", ".mlp.gate.bias", ".mlp.gate.bias_vl")
+                )
+            ):
+                unclassified_tensors.append(name)
+                continue
+            if not ple_i64 and info.dtype not in ("BF16", "F16", "F32"):
+                unclassified_tensors.append(name)
+                continue
+            direct_tensors[name] = {
+                "component": classify_component_name(name),
+                "raw_shape": tuple(int(d) for d in info.shape),
+                "src_dtype": info.dtype,
+                "quant_kind": "direct",
+                "is_embed": False,
+                "source_tensors": [name],
+            }
+
+    # Resolve lm_head module structurally
+    lm_head_module: str | None = None
+    if not is_dflash2:
+        cand_heads: list[str] = []
+        if backbone_prefix:
+            cand_heads.append(backbone_prefix + "lm_head")
+            if backbone_prefix.endswith("model."):
+                cand_heads.append(backbone_prefix[: -len("model.")] + "lm_head")
+        cand_heads.append("lm_head")
+        for ch in cand_heads:
+            if ch in linear_modules and not _is_mtp_object_name(ch):
+                lm_head_module = ch
+                break
+        if lm_head_module is None:
+            for mod in sorted(linear_modules):
+                if (
+                    not _is_mtp_object_name(mod)
+                    and not _is_non_text_tensor_name(mod)
+                    and (mod == "lm_head" or mod.endswith(".lm_head"))
+                ):
+                    lm_head_module = mod
+                    break
+
+    missing_slots: list[dict[str, Any]] = []
+    global_slots: dict[str, Any] = {}
+    layers_plan: list[dict[str, Any]] = []
+
+    def _cands_for_prefix(pfx: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": n,
+                "dtype": canonical_tensors[n].dtype,
+                "shape": list(canonical_tensors[n].shape),
+            }
+            for n in sorted(canonical_tensors)
+            if n.startswith(pfx)
+        ]
+
+    if eff_complete and is_dflash2:
+        if not direct_tensors:
+            missing_slots.append(
+                {
+                    "layer": None,
+                    "slot": "dflash2_tensors",
+                    "expected": "norm.weight",
+                    "candidates": [],
+                }
+            )
+        df_pfx = (
+            "model."
+            if any(k.startswith("model.layers.") for k in direct_tensors)
+            else ("dflash2." if any(k.startswith("dflash2.layers.") for k in direct_tensors) else "")
+        )
+        for g_df in ("fc.weight", "norm.weight", "embed_tokens.weight"):
+            for cand in (df_pfx + g_df, g_df):
+                if cand in direct_tensors:
+                    global_slots[g_df.removesuffix(".weight")] = cand
+                    break
+        n_df_layers = _opt_int(raw_config, "num_hidden_layers")
+        has_df_projs = any(k.endswith(".self_attn.q_proj.weight") for k in direct_tensors)
+        for l_idx in range(n_df_layers):
+            lp = f"{df_pfx}layers.{l_idx}."
+            l_slots: dict[str, str] = {}
+            for req_t in (
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "self_attn.q_proj.weight",
+                "self_attn.k_proj.weight",
+                "self_attn.v_proj.weight",
+                "self_attn.o_proj.weight",
+                "mlp.gate_proj.weight",
+                "mlp.up_proj.weight",
+                "mlp.down_proj.weight",
+            ):
+                full_n = lp + req_t
+                if full_n in direct_tensors:
+                    l_slots[req_t.removesuffix(".weight")] = full_n
+                elif has_df_projs:
+                    missing_slots.append(
+                        {
+                            "layer": l_idx,
+                            "slot": req_t.removesuffix(".weight"),
+                            "expected": full_n,
+                            "candidates": _cands_for_prefix(lp),
+                        }
+                    )
+            layers_plan.append(
+                {
+                    "layer_index": l_idx,
+                    "prefix": lp,
+                    "attn_kind": "sliding_attention",
+                    "norm_kind": "rmsnorm",
+                    "mlp_kind": "dense",
+                    "slots": l_slots,
+                }
+            )
+    elif eff_complete:
+        tie_emb = bool(
+            text_cfg.get("tie_word_embeddings", raw_config.get("tie_word_embeddings", False))
+        )
+        emb_tensor_key = next(
+            (
+                k
+                for k, v in direct_tensors.items()
+                if v.get("is_embed") and v.get("component") == "text"
+            ),
+            None,
+        )
+        if emb_tensor_key is not None:
+            global_slots["embed_tokens_tensor"] = emb_tensor_key
+            global_slots["embed_tokens"] = direct_tensors[emb_tensor_key].get(
+                "module", emb_tensor_key.removesuffix(".weight")
+            )
+        else:
+            missing_slots.append(
+                {
+                    "layer": None,
+                    "slot": "embed_tokens",
+                    "expected": backbone_prefix + "embed_tokens.weight",
+                    "candidates": _cands_for_prefix(backbone_prefix),
+                }
+            )
+
+        if has_hc:
+            hcm = backbone_prefix + "hyper_connection_mixer."
+            if (hcm + "hc_norm.weight") in direct_tensors:
+                global_slots["hc_mixer.norm"] = hcm + "hc_norm.weight"
+            else:
+                missing_slots.append(
+                    {
+                        "layer": None,
+                        "slot": "hc_mixer.norm",
+                        "expected": hcm + "hc_norm.weight",
+                        "candidates": _cands_for_prefix(hcm),
+                    }
+                )
+            for leaf in ("input_mix_weight_down", "input_mix_weight_up"):
+                if (hcm + leaf) in linear_modules:
+                    global_slots[f"hc_mixer.{leaf}"] = hcm + leaf
+                else:
+                    missing_slots.append(
+                        {
+                            "layer": None,
+                            "slot": f"hc_mixer.{leaf}",
+                            "expected": hcm + leaf + ".weight",
+                            "candidates": _cands_for_prefix(hcm),
+                        }
+                    )
+        else:
+            fn_cands = [backbone_prefix + "norm.weight", "model.norm.weight", "norm.weight"]
+            fn_hit = next((c for c in fn_cands if c in direct_tensors), None)
+            if fn_hit is not None:
+                global_slots["final_norm"] = fn_hit
+            else:
+                missing_slots.append(
+                    {
+                        "layer": None,
+                        "slot": "final_norm",
+                        "expected": backbone_prefix + "norm.weight",
+                        "candidates": _cands_for_prefix(backbone_prefix),
+                    }
+                )
+
+        if lm_head_module is not None:
+            global_slots["lm_head"] = lm_head_module
+        elif tie_emb and "embed_tokens" in global_slots:
+            global_slots["lm_head_tied"] = global_slots["embed_tokens"]
+        else:
+            missing_slots.append(
+                {
+                    "layer": None,
+                    "slot": "lm_head",
+                    "expected": (backbone_prefix + "lm_head.weight") if backbone_prefix else "lm_head.weight",
+                    "candidates": _cands_for_prefix(""),
+                }
+            )
+
+        n_layers = _opt_int(text_cfg, "num_hidden_layers")
+        raw_ltypes = text_cfg.get("layer_types")
+        num_experts = _opt_int(
+            text_cfg, "num_experts", "n_routed_experts", "num_local_experts", default=0
+        )
+        first_k_dense = _opt_int(text_cfg, "first_k_dense_replace", default=0)
+        q_lora_rank = _opt_int(text_cfg, "q_lora_rank", default=0)
+        ple_parts = _opt_int(text_cfg, "split_ngram_parts", default=1)
+
+        for l_idx in range(n_layers):
+            lp = f"{backbone_prefix}layers.{l_idx}."
+            l_slots = {}
+
+            def _req_lin(slot_k: str, mod_k: str, *, _lp: str = lp, _li: int = l_idx, _sl: dict[str, str] = l_slots) -> None:
+                if mod_k in linear_modules:
+                    _sl[slot_k] = mod_k
+                else:
+                    missing_slots.append(
+                        {
+                            "layer": _li,
+                            "slot": slot_k,
+                            "expected": mod_k + ".weight",
+                            "candidates": _cands_for_prefix(_lp),
+                        }
+                    )
+
+            def _req_dir(slot_k: str, ten_k: str, *, _lp: str = lp, _li: int = l_idx, _sl: dict[str, str] = l_slots) -> None:
+                if ten_k in direct_tensors:
+                    _sl[slot_k] = ten_k
+                else:
+                    missing_slots.append(
+                        {
+                            "layer": _li,
+                            "slot": slot_k,
+                            "expected": ten_k,
+                            "candidates": _cands_for_prefix(_lp),
+                        }
+                    )
+
+            if has_hc:
+                for site in ("attn", "mlp"):
+                    hcp = lp + f"{site}_hyper_connection."
+                    _req_dir(f"hc.{site}.norm", hcp + "hc_norm.weight")
+                    _req_lin(f"hc.{site}.down", hcp + "input_mix_weight_down")
+                    _req_lin(f"hc.{site}.up", hcp + "input_mix_weight_up")
+                    _req_lin(f"hc.{site}.inject", hcp + "block_inject_weight")
+            else:
+                _req_dir("input_norm", lp + "input_layernorm.weight")
+                _req_dir("post_norm", lp + "post_attention_layernorm.weight")
+
+            if (l_idx + 1) in ple_layer_ids:
+                pp = lp + "ple."
+                ep = pp + "ple_embedding."
+                _req_lin("ple.key_proj", pp + "key_proj")
+                _req_lin("ple.value_proj", pp + "value_proj")
+                _req_dir("ple.norm_key", pp + "norm_key.weight")
+                _req_dir("ple.norm_query", pp + "norm_query.weight")
+                _req_dir("ple.norm_conv", pp + "norm_conv.weight")
+                _req_dir("ple.conv1d", pp + "conv1d.weight")
+                _req_dir("ple.layer_multipliers", ep + "layer_multipliers")
+                _req_dir("ple.ngram_heads_offsets", ep + "ngram_heads_offsets")
+                _req_dir("ple.ngram_heads_vocab_sizes", ep + "ngram_heads_vocab_sizes")
+                if (ep + "ngram_embedding.weight_scale") in direct_tensors:
+                    l_slots["ple.weight_scale"] = ep + "ngram_embedding.weight_scale"
+                for p_i in range(max(1, ple_parts)):
+                    _req_lin(f"ple.shard.{p_i}", ep + f"ngram_embedding.shards.{p_i}")
+
+            # Attention kind resolution from structure + layer_types
+            cfg_lt = (
+                str(raw_ltypes[l_idx])
+                if isinstance(raw_ltypes, list) and l_idx < len(raw_ltypes)
+                else ""
+            )
+            if is_mla or (lp + "self_attn.kv_a_proj_with_mqa") in linear_modules or cfg_lt == "mla_attention":
+                attn_kind = "mla_attention"
+                ap = lp + "self_attn."
+                if q_lora_rank > 0 or (ap + "q_a_proj") in linear_modules:
+                    _req_lin("attn.q_a", ap + "q_a_proj")
+                    _req_dir("attn.q_a_norm", ap + "q_a_layernorm.weight")
+                    _req_lin("attn.q_b", ap + "q_b_proj")
+                else:
+                    _req_lin("attn.q", ap + "q_proj")
+                _req_lin("attn.kv_a", ap + "kv_a_proj_with_mqa")
+                _req_dir("attn.kv_a_norm", ap + "kv_a_layernorm.weight")
+                _req_lin("attn.kv_b", ap + "kv_b_proj")
+                _req_lin("attn.o", ap + "o_proj")
+            elif cfg_lt == "linear_attention" or (lp + "linear_attn.in_proj_qkv") in linear_modules:
+                attn_kind = "linear_attention"
+                gp = lp + "linear_attn."
+                _req_lin("gdn.qkv", gp + "in_proj_qkv")
+                _req_lin("gdn.z", gp + "in_proj_z")
+                _req_lin("gdn.a", gp + "in_proj_a")
+                _req_lin("gdn.b", gp + "in_proj_b")
+                _req_lin("gdn.out", gp + "out_proj")
+                _req_dir("gdn.conv1d", gp + "conv1d.weight")
+                _req_dir("gdn.dt_bias", gp + "dt_bias")
+                _req_dir("gdn.A_log", gp + "A_log")
+                _req_dir("gdn.norm", gp + "norm.weight")
+            else:
+                attn_kind = "qsa_sparse_attention" if has_qsa else "full_attention"
+                ap = lp + "self_attn."
+                _req_lin("attn.q", ap + "q_proj")
+                _req_lin("attn.k", ap + "k_proj")
+                _req_lin("attn.v", ap + "v_proj")
+                _req_lin("attn.o", ap + "o_proj")
+                if (ap + "q_norm.weight") in direct_tensors:
+                    l_slots["attn.q_norm"] = ap + "q_norm.weight"
+                if (ap + "k_norm.weight") in direct_tensors:
+                    l_slots["attn.k_norm"] = ap + "k_norm.weight"
+                if has_qsa:
+                    _req_lin("attn.indexer_qk", ap + "indexer.index_qk_proj")
+                    _req_dir("attn.indexer_q_norm", ap + "indexer.q_layernorm.weight")
+                    _req_dir("attn.indexer_k_norm", ap + "indexer.k_layernorm.weight")
+
+            mp = lp + "mlp."
+            is_dense_layer = (
+                num_experts == 0
+                or l_idx < first_k_dense
+                or (mp + "gate_proj") in linear_modules
+            )
+            if is_dense_layer:
+                mlp_kind = "dense"
+                _req_lin("mlp.gate", mp + "gate_proj")
+                _req_lin("mlp.up", mp + "up_proj")
+                _req_lin("mlp.down", mp + "down_proj")
+            else:
+                mlp_kind = "moe"
+                _req_lin("moe.router", mp + "gate")
+                _req_lin("moe.expert_gate", mp + "switch_mlp.gate_proj")
+                _req_lin("moe.expert_up", mp + "switch_mlp.up_proj")
+                _req_lin("moe.expert_down", mp + "switch_mlp.down_proj")
+                if (mp + "gate.e_score_correction_bias") in direct_tensors:
+                    l_slots["moe.router_corr_bias"] = mp + "gate.e_score_correction_bias"
+                for sh_tag in ("shared_expert", "shared_experts"):
+                    if (mp + f"{sh_tag}.gate_proj") in linear_modules:
+                        _req_lin("moe.shared_gate_proj", mp + f"{sh_tag}.gate_proj")
+                        _req_lin("moe.shared_up_proj", mp + f"{sh_tag}.up_proj")
+                        _req_lin("moe.shared_down_proj", mp + f"{sh_tag}.down_proj")
+                        if (mp + "shared_expert_gate") in linear_modules:
+                            l_slots["moe.shared_gate"] = mp + "shared_expert_gate"
+                        break
+
+            layers_plan.append(
+                {
+                    "layer_index": l_idx,
+                    "prefix": lp,
+                    "attn_kind": attn_kind,
+                    "norm_kind": "hyper_connection" if has_hc else "rmsnorm",
+                    "mlp_kind": mlp_kind,
+                    "has_ple": (l_idx + 1) in ple_layer_ids,
+                    "slots": l_slots,
+                }
+            )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return SourcePlan(
+        raw_config=raw_config,
+        text_config=text_cfg,
+        config_layout=config_layout,
+        is_dflash2=is_dflash2,
+        backbone_prefix=backbone_prefix,
+        lm_head_module=lm_head_module,
+        has_hyper_connections=has_hc,
+        has_qsa_indexer=has_qsa,
+        ple_layer_ids=ple_layer_ids,
+        is_mla=is_mla,
+        preserve_mtp=eff_preserve_mtp,
+        strip_non_text=strip_non_text,
+        canonical_tensors=canonical_tensors,
+        alias_to_raw=alias_to_raw,
+        moe_expert_groups=moe_groups,
+        linear_modules=linear_modules,
+        direct_tensors=direct_tensors,
+        ignored_tensors=ignored_tensors,
+        skipped_non_text_tensors=skipped_non_text,
+        skipped_mtp_tensors=skipped_mtp,
+        unclassified_tensors=unclassified_tensors,
+        global_slots=global_slots,
+        layers=layers_plan,
+        missing_required_slots=missing_slots,
+        component_tensor_counts=dict(sorted(comp_counts.items())),
+        elapsed_ms=elapsed_ms,
+    )
+
+
 def _expected_module_in_features(module: str, text_cfg: dict[str, Any]) -> int:
     """Return structurally expected input dimension K for known text modules, or 0 if unknown."""
     if _is_mtp_object_name(module):
@@ -2255,6 +3236,17 @@ def _expected_module_in_features(module: str, text_cfg: dict[str, Any]) -> int:
     if h <= 0:
         return 0
     use = infer_weight_use(module)
+    if use == "qwen4_ple_ngram":
+        heads = (_opt_int(text_cfg, "ngram_size") - 1) * _opt_int(text_cfg, "heads_per_ngram")
+        return _opt_int(text_cfg, "ple_embed_dim") // heads if heads > 0 else 0
+    if use in ("qwen4_hc_down", "qwen4_hc_inject"):
+        return h * _opt_int(text_cfg, "hc_count", default=1)
+    if use == "qwen4_hc_up":
+        return _opt_int(text_cfg, "hc_lowrank")
+    if use == "qwen4_ple_proj":
+        return _opt_int(text_cfg, "ple_embed_dim")
+    if use == "qwen4_qsa_indexer":
+        return h
     if use in (
         "embedding",
         "lm_head",
@@ -2403,8 +3395,9 @@ def _plan_repack_layers(
     is_dflash2: bool,
     nax_pretile: bool,
     artifact_version: int,
-    strip_non_text: bool = True,
+    strip_non_text: bool = False,
     allow_fp8_q8: bool = False,
+    moe_expert_groups: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Layer 2: Per-tensor quantization & layout repack planner."""
     skipped_tensors: list[str] = []
@@ -2539,7 +3532,8 @@ def _plan_repack_layers(
             consumed.add(tname)
 
     # Normalize unstacked (`experts.{e}.{gate,up,down,gate_up}_proj`) & fused (`experts.gate_up_proj`) MoE experts
-    moe_expert_groups = discover_moe_expert_groups(active_tensors)
+    if moe_expert_groups is None:
+        moe_expert_groups = discover_moe_expert_groups(active_tensors)
     for canon_mod, grp in sorted(moe_expert_groups.items()):
         qkind = str(grp["quant_kind"])
         raw_shp = tuple(int(d) for d in grp["raw_shape"])
@@ -2555,6 +3549,17 @@ def _plan_repack_layers(
                 src_names,
             )
             continue
+        if qkind == "float" and not eff_allow_fp8_q8:
+            consumed.update(src_names)
+            primary_t = src_names[0]
+            _record_blocker(
+                primary_t,
+                active_tensors[primary_t].shape,
+                "unsupported_unquantized_moe_experts",
+                f"Unsupported unquantized 3D MoE expert tensor '{primary_t}' (shape {list(active_tensors[primary_t].shape)}, dtype {grp['weight_dtype']}); quantize via encoder/m5_mivfp4_quantize.py",
+                src_names,
+            )
+            continue
         consumed.update(src_names)
         if qkind == "nvfp4":
             fmt = "mivfp4_e2m1_g64_s16_v1"
@@ -2564,14 +3569,10 @@ def _plan_repack_layers(
             fmt = "mxfp4_e2m1_g32_e8m0_v1"
             base_lay = "mx_expert_rowsplit_k128_v1"
             ver_eff = artifact_version
-        elif qkind == "fp8":
+        elif qkind in ("fp8", "float"):
             fmt = "oq_affine_q8_g64_bf16_v1"
             base_lay = "oq_expert_rowsplit_k128_v1"
             ver_eff = max(VERSION_V2, artifact_version)
-        elif qkind == "float":
-            fmt = "direct_bf16_v1"
-            base_lay = "contiguous_le_v1"
-            ver_eff = artifact_version
         else:
             fmt = "oq_affine_q4_g64_bf16_v1"
             base_lay = "oq_expert_rowsplit_k128_v1"
@@ -2606,7 +3607,11 @@ def _plan_repack_layers(
         if tname in consumed:
             continue
         info = active_tensors[tname]
-        if tname.endswith(".bias") and not tname.endswith(".dt_bias"):
+        if (
+            tname.endswith(".bias")
+            and not tname.endswith(".dt_bias")
+            and not _is_non_text_tensor_name(tname)
+        ):
             consumed.add(tname)
             _record_blocker(
                 tname,
@@ -2711,7 +3716,7 @@ def _plan_repack_layers(
                     target_lay == base_lay
                     and nax_pretile
                     and len(logical_shape) == 2
-                    and use not in ("embedding", "moe_router", "moe_shared_gate")
+                    and use not in ("embedding", "moe_router", "moe_shared_gate", "qwen4_hc_inject")
                 ):
                     target_lay, did_pt = "oq_nax_lane_g64_v2", True
                 cat = "companion_mtp" if is_mtp else ("nax_pretile" if did_pt else "rowsplit_or_direct")
@@ -3013,7 +4018,14 @@ def _plan_repack_layers(
                     src_names,
                 )
                 continue
-            if gs not in (64, 128):
+            compact_g32 = (
+                gs == 32
+                and bits in (4, 8)
+                and len(scales.shape) == 2
+                and infer_weight_use(module) == "qwen4_ple_ngram"
+                and artifact_version == VERSION_V2
+            )
+            if gs not in (64, 128) and not compact_g32:
                 _record_blocker(
                     weight_name,
                     weight.shape,
@@ -3149,7 +4161,19 @@ def _plan_repack_layers(
     # Remaining direct / orphaned tensors
     for tname in sorted(set(active_tensors) - consumed):
         info = active_tensors[tname]
-        if tname.endswith((".scales", ".biases", ".weight_scale", ".weight_shape")):
+        ple_scale = (
+            tname.endswith(".ple_embedding.ngram_embedding.weight_scale")
+            and info.shape == (1,)
+            and info.dtype in ("BF16", "F16", "F32")
+        )
+        ple_i64 = info.dtype == "I64" and tname.endswith(
+            (
+                ".ple_embedding.layer_multipliers",
+                ".ple_embedding.ngram_heads_offsets",
+                ".ple_embedding.ngram_heads_vocab_sizes",
+            )
+        )
+        if not ple_scale and tname.endswith((".scales", ".biases", ".weight_scale", ".weight_shape")):
             _record_blocker(
                 tname,
                 info.shape,
@@ -3160,6 +4184,15 @@ def _plan_repack_layers(
             continue
         mod_probe = tname[: -len(".weight")] if tname.endswith(".weight") else tname
         use = infer_weight_use(mod_probe)
+        if use == "qwen4_ple_ngram":
+            _record_blocker(
+                tname,
+                info.shape,
+                "unsupported_unquantized_ple_ngram",
+                f"Unsupported unquantized PLE n-gram shard '{tname}' (shape {list(info.shape)}, dtype {info.dtype}); miv requires Q4/G32 quantized PLE shards",
+                [tname],
+            )
+            continue
         if len(info.shape) == 3 and use in ("moe_expert_gate", "moe_expert_up", "moe_expert_down"):
             _record_blocker(
                 tname,
@@ -3180,7 +4213,7 @@ def _plan_repack_layers(
                 [tname],
             )
             continue
-        if info.dtype not in ("BF16", "F16", "F32"):
+        if not ple_i64 and info.dtype not in ("BF16", "F16", "F32"):
             _record_blocker(
                 tname,
                 info.shape,
@@ -3189,7 +4222,7 @@ def _plan_repack_layers(
                 [tname],
             )
             continue
-        fmt = "direct_bf16_v1"
+        fmt = "direct_i64_v1" if ple_i64 else "direct_bf16_v1"
         lay = "contiguous_le_v1"
         cat = "companion_mtp" if _is_mtp_object_name(tname) else "rowsplit_or_direct"
         cat_counts[cat] += 1
@@ -3523,6 +4556,13 @@ def _evaluate_graph_capability_gate(
             )
 
     # 3. Unknown layer_types / hidden_act / additive .bias
+    is_qwen4 = (
+        root_mt in ("qwen4_exp", "qwen4_exp_text")
+        or text_mt == "qwen4_exp_text"
+        or _opt_int(text_cfg, "hc_count", default=1) > 1
+    )
+    if is_qwen4 and isinstance(raw_ltypes, list):
+        raw_ltypes = ["full_attention" if lt == "qwen_sparse_attention" else lt for lt in raw_ltypes]
     if isinstance(raw_ltypes, list):
         for idx, lt in enumerate(raw_ltypes):
             if str(lt) not in ("full_attention", "linear_attention", "mla_attention"):
@@ -3745,7 +4785,27 @@ def _evaluate_graph_capability_gate(
     lin_attn_indices = [i for i, lt in enumerate(layer_types) if lt == "linear_attention"]
     base_gate["full_attention_layers"] = len(full_attn_indices)
     base_gate["linear_attention_layers"] = len(lin_attn_indices)
-    if is_mla:
+    if is_qwen4:
+        hc = _opt_int(text_cfg, "hc_count")
+        ple_ids = text_cfg.get("ple_layer_ids", [])
+        if hc < 2 or _opt_int(text_cfg, "hc_lowrank") <= 0:
+            return _fail(
+                "invalid_hyper_connections", "Invalid hyper-connection stream count or projection rank"
+            )
+        if (
+            not isinstance(ple_ids, list)
+            or any(not _is_strict_int(i) or not 1 <= i <= n_layers for i in ple_ids)
+            or len(set(ple_ids)) != len(ple_ids)
+        ):
+            return _fail("invalid_ple_layer_ids", "PLE layer IDs must be unique 1-based layer numbers")
+        base_gate.update(
+            has_hyper_connections=True,
+            has_ple=bool(ple_ids),
+            has_qsa_indexer=_opt_int(text_cfg, "indexer_n_heads") > 0
+            and _opt_int(text_cfg, "indexer_budget") > 0,
+            topology="qwen4_exp_hc_qsa_ple_moe" if ple_ids else "qwen4_exp_hc_qsa_moe",
+        )
+    elif is_mla:
         base_gate["topology"] = "deepseek_mla_moe" if num_experts > 0 else "deepseek_mla_dense"
     else:
         base_gate["topology"] = (
@@ -3778,18 +4838,18 @@ def _evaluate_graph_capability_gate(
         for n in text_names
     )
     base_gate["has_shared_expert"] = has_shared_expert
-    if num_experts < 0 or num_experts == 1 or num_experts > 256:
+    if num_experts < 0 or num_experts == 1 or num_experts > (512 if is_qwen4 else 256):
         return _fail(
             "invalid_moe_geometry",
-            f"Unsupported MoE num_experts={num_experts}; miv supports dense (0) or 2..256 routed experts",
+            f"Unsupported MoE num_experts={num_experts}; miv supports dense (0) or 2..{512 if is_qwen4 else 256} routed experts",
         )
     if num_experts > 0:
         top_k = _opt_int(text_cfg, "num_experts_per_tok", "num_experts_per_token", "top_k")
         base_gate["num_experts_per_tok"] = top_k
-        if top_k < 1 or top_k > 8 or top_k > num_experts:
+        if top_k < 1 or top_k > (16 if is_qwen4 else 8) or top_k > num_experts:
             return _fail(
                 "invalid_moe_geometry",
-                f"Unsupported MoE num_experts_per_tok={top_k} for num_experts={num_experts}; miv requires 1 <= num_experts_per_tok <= 8 and <= num_experts",
+                f"Unsupported MoE num_experts_per_tok={top_k} for num_experts={num_experts}; miv requires 1 <= num_experts_per_tok <= {16 if is_qwen4 else 8} and <= num_experts",
             )
         raw_shared = text_cfg.get("shared_expert_intermediate_size")
         if raw_shared is not None and (not _is_strict_int(raw_shared) or int(raw_shared) < 0):
@@ -3835,29 +4895,35 @@ def _evaluate_graph_capability_gate(
                     )
         base_gate["shared_expert_intermediate_size"] = shared_inter
 
-    # Build fast lookup sets for module / tensor suffixes among text tensors
-    text_set = set(text_names)
-    module_weight_info: dict[str, TensorInfo] = {}
+    # Build O(1) dot-suffix lookup tables for modules and tensors
+    text_suffix_set: set[str] = set()
+    module_suffix_map: dict[str, tuple[str, TensorInfo]] = {}
     for n in text_names:
+        pos = 0
+        while True:
+            text_suffix_set.add(n[pos:])
+            dot = n.find(".", pos)
+            if dot < 0:
+                break
+            pos = dot + 1
         for suf in (".weight", ".weight_packed"):
             if n.endswith(suf):
-                module_weight_info[n[: -len(suf)]] = tensors[n]
+                mod_name = n[: -len(suf)]
+                tinfo = tensors[n]
+                mpos = 0
+                while True:
+                    module_suffix_map.setdefault(mod_name[mpos:], (mod_name, tinfo))
+                    mdot = mod_name.find(".", mpos)
+                    if mdot < 0:
+                        break
+                    mpos = mdot + 1
                 break
 
     def _find_module_by_suffix(suffix: str) -> tuple[str, TensorInfo] | None:
-        if suffix in module_weight_info:
-            return suffix, module_weight_info[suffix]
-        dot_suf = "." + suffix
-        for mod_name, tinfo in module_weight_info.items():
-            if mod_name.endswith(dot_suf):
-                return mod_name, tinfo
-        return None
+        return module_suffix_map.get(suffix)
 
     def _has_tensor_suffix(suffix: str) -> bool:
-        if suffix in text_set:
-            return True
-        dot_suf = "." + suffix
-        return any(n.endswith(dot_suf) for n in text_names)
+        return suffix in text_suffix_set
 
     # Required global text tensors
     if _find_module_by_suffix("embed_tokens") is None:
@@ -3865,7 +4931,70 @@ def _evaluate_graph_capability_gate(
             "missing_required_tensor",
             "Missing required text embedding tensor 'embed_tokens.weight'",
         )
-    if not (_has_tensor_suffix("model.norm.weight") or _has_tensor_suffix("norm.weight")):
+    if is_qwen4:
+        # Use the backbone embedding prefix to avoid matching a sibling MTP layer.
+        embedding_name, _ = _find_module_by_suffix("embed_tokens")
+        prefix = embedding_name.removesuffix("embed_tokens")
+        required = {}
+
+        def hc_weights(module, injection):
+            required[module + ".hc_norm.weight"] = (hc * h,)
+            for leaf in ("input_mix_weight_down", "input_mix_weight_up"):
+                required[module + "." + leaf + ".weight"] = None
+            if injection:
+                required[module + ".block_inject_weight.weight"] = None
+
+        hc_weights("hyper_connection_mixer", False)
+        for i in range(n_layers):
+            for site in ("attn", "mlp"):
+                hc_weights(f"layers.{i}.{site}_hyper_connection", True)
+        if base_gate["has_qsa_indexer"]:
+            for i in full_attn_indices:
+                for leaf in ("index_qk_proj.weight", "q_layernorm.weight", "k_layernorm.weight"):
+                    required[f"layers.{i}.self_attn.indexer.{leaf}"] = None
+        for layer_id in ple_ids:
+            ple = f"layers.{layer_id - 1}.ple."
+            ngram = _opt_int(text_cfg, "ngram_size")
+            nh = (ngram - 1) * _opt_int(text_cfg, "heads_per_ngram")
+            parts = _opt_int(text_cfg, "split_ngram_parts")
+            dim = _opt_int(text_cfg, "ple_embed_dim")
+            if ngram < 2 or nh <= 0 or parts < 1 or dim <= 0 or dim % nh:
+                return _fail("invalid_ple_geometry", "Invalid PLE n-gram head or shard geometry")
+            for leaf in ("key_proj.weight", "value_proj.weight", "conv1d.weight"):
+                required[ple + leaf] = None
+            for leaf in ("norm_key", "norm_query", "norm_conv"):
+                required[ple + leaf + ".weight"] = (hc * h,)
+            for leaf, width in (
+                ("layer_multipliers", ngram),
+                ("ngram_heads_offsets", nh),
+                ("ngram_heads_vocab_sizes", nh),
+            ):
+                required[ple + "ple_embedding." + leaf] = (width,)
+            ws_suffix = ple + "ple_embedding.ngram_embedding.weight_scale"
+            if (
+                (prefix + ple + "ple_embedding.ngram_embedding.shards.0.scales") in tensors
+                or (prefix + ws_suffix) in tensors
+            ):
+                required[ws_suffix] = (1,)
+            for j in range(parts):
+                required[ple + f"ple_embedding.ngram_embedding.shards.{j}.weight"] = None
+        for suffix, shape in required.items():
+            name = prefix + suffix
+            if name not in tensors:
+                return _fail("missing_required_tensor", f"Missing required Qwen4 tensor '{name}'")
+            if (
+                suffix.endswith((".layer_multipliers", ".ngram_heads_offsets", ".ngram_heads_vocab_sizes"))
+                and tensors[name].dtype != "I64"
+            ):
+                return _fail("invalid_ple_metadata", f"{name} must be I64")
+            if shape is not None and tensors[name].shape != shape:
+                return _fail(
+                    "invalid_qwen4_shape",
+                    f"{name} must have shape {shape}",
+                    blocker_tensor=name,
+                    blocker_shape=tensors[name].shape,
+                )
+    elif not (_has_tensor_suffix("model.norm.weight") or _has_tensor_suffix("norm.weight")):
         return _fail(
             "missing_required_tensor",
             "Missing required final RMSNorm tensor 'model.norm.weight'",
@@ -3986,7 +5115,7 @@ def _evaluate_graph_capability_gate(
 
     # Per-layer norms, GDN & MLP/MoE completeness check (honors DeepSeek `first_k_dense_replace`!)
     for l_idx, ltype in enumerate(layer_types):
-        for norm_suf in ("input_layernorm.weight", "post_attention_layernorm.weight"):
+        for norm_suf in () if is_qwen4 else ("input_layernorm.weight", "post_attention_layernorm.weight"):
             if not _has_tensor_suffix(f"layers.{l_idx}.{norm_suf}"):
                 return _fail(
                     "missing_required_tensor",
@@ -4144,23 +5273,36 @@ def _evaluate_two_layer_capability_and_plan(
     artifact_version: int = DEFAULT_ARTIFACT_VERSION,
     require_complete_model: bool = True,
     allow_canonical_pad64: bool = False,
+    strip_non_text: bool = False,
+    source_plan: SourcePlan | None = None,
 ) -> dict[str, Any]:
     text_cfg, config_layout = _normalize_model_config(raw_config)
     is_dflash2 = config_layout == "dflash2"
+    src_plan = (
+        source_plan
+        if source_plan is not None
+        else resolve_source_plan(
+            raw_config,
+            tensors,
+            strip_non_text=strip_non_text,
+            require_complete_model=require_complete_model,
+        )
+    )
     repack_plan = _plan_repack_layers(
         raw_config,
         text_cfg,
-        tensors,
+        src_plan.canonical_tensors,
         is_dflash2=is_dflash2,
         nax_pretile=nax_pretile,
         artifact_version=artifact_version,
-        strip_non_text=require_complete_model,
+        strip_non_text=strip_non_text,
+        moe_expert_groups=src_plan.moe_expert_groups,
     )
     graph_gate = _evaluate_graph_capability_gate(
         raw_config,
         text_cfg,
         config_layout,
-        tensors,
+        src_plan.canonical_tensors,
         target_config=target_config,
         require_complete_model=require_complete_model,
         allow_canonical_pad64=allow_canonical_pad64,
@@ -4178,12 +5320,23 @@ def _evaluate_two_layer_capability_and_plan(
         eligible = False
         blocker_code = graph_gate["blocker_code"]
         reason = graph_gate["reason"]
+        if blocker_code == "missing_required_tensor" and not src_plan.valid:
+            reason = f"{reason} ({src_plan.format_diagnostic_error()})"
         first_blocker = graph_gate.get("first_blocker") or repack_plan.get("first_blocker")
     elif not repack_plan["eligible"]:
         eligible = False
         blocker_code = repack_plan["blocker_code"]
         reason = repack_plan["reason"]
         first_blocker = repack_plan["first_blocker"]
+    elif not src_plan.valid:
+        eligible = False
+        blocker_code = (
+            "missing_required_tensor"
+            if src_plan.missing_required_slots
+            else "unclassified_source_tensor"
+        )
+        reason = src_plan.format_diagnostic_error()
+        first_blocker = None
     else:
         eligible = True
         blocker_code = None
@@ -4218,9 +5371,10 @@ def _evaluate_two_layer_capability_and_plan(
         "text_model_type": graph_gate["text_model_type"],
         "model_type_hint_matched": graph_gate["model_type_hint_matched"],
         "topology": graph_gate["topology"],
-        "detected_profile": _detect_profile_from_headers(raw_config, tensors),
+        "detected_profile": _detect_profile_from_headers(raw_config, src_plan.canonical_tensors),
         "graph_gate": graph_gate,
         "repack_plan": repack_plan,
+        "source_plan": src_plan.summary_dict(),
         "skipped_tensors": repack_plan["skipped_tensors"],
         "repack_plan_summary": repack_summary,
     }
@@ -4234,6 +5388,7 @@ def inspect_source_checkpoint(
     nax_pretile: bool = True,
     artifact_version: int = DEFAULT_ARTIFACT_VERSION,
     allow_canonical_pad64: bool = False,
+    strip_non_text: bool = False,
 ) -> dict[str, Any]:
     """O(1) < 5 ms metadata-only two-layer capability gate & per-tensor repack planner."""
     t0 = time.perf_counter()
@@ -4258,6 +5413,7 @@ def inspect_source_checkpoint(
             artifact_version=artifact_version,
             require_complete_model=True,
             allow_canonical_pad64=allow_canonical_pad64,
+            strip_non_text=strip_non_text,
         )
     except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError) as exc:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -4576,7 +5732,15 @@ def _build_affine_recipe(
             and "num_hidden_layers" not in text_cfg
         )
         or bits not in (3, 4, 5, 6, 8)
-        or group_size not in (64, 128)
+        or (
+            group_size not in (64, 128)
+            and not (
+                group_size == 32
+                and bits in (4, 8)
+                and len(scales.shape) == 2
+                and infer_weight_use(module) == "qwen4_ple_ngram"
+            )
+        )
     ):
         raise ValueError(
             f"{module}: unsupported affine spec bits={bits}, group_size={group_size} (tensor '{weight_name}', shape {list(weight.shape)})"
@@ -4584,7 +5748,7 @@ def _build_affine_recipe(
     leading_shape = scales.shape[:-1]
     rows = product(leading_shape)
     groups = scales.shape[-1]
-    padded_k = align_up(logical_k, 128)
+    padded_k = align_up(logical_k, 32 if group_size == 32 else 128)
     if weight.shape != (*leading_shape, logical_k * bits // 32):
         raise ValueError(f"{module}: packed weight shape disagrees with quantization")
     source_code_row = logical_k * bits // 8
@@ -4679,7 +5843,11 @@ def _build_affine_recipe(
         name=module,
         format_id=format_id,
         layout_id=(
-            "oq_rowsplit_k128_v1" if len(shape) == 2 else "oq_expert_rowsplit_k128_v1"
+            "oq_rowsplit_k32_v1"
+            if group_size == 32
+            else "oq_rowsplit_k128_v1"
+            if len(shape) == 2
+            else "oq_expert_rowsplit_k128_v1"
         ),
         shape=shape,
         padded_k=padded_k,
@@ -4827,11 +5995,13 @@ def _build_compressed_mxfp4_module_recipe(
 
 
 def _build_all_quantized_recipes(
-    source: SafeTensorSource, *, require_affine_mode: bool = False
+    source: SafeTensorSource,
+    *,
+    require_affine_mode: bool = False,
+    strip_non_text: bool = False,
 ) -> tuple[list[ObjectRecipe], set[str]]:
     recipes: list[ObjectRecipe] = []
     consumed: set[str] = set()
-    strip_non_text = _has_full_model_arch_config(source.config)
     active_names = [
         n for n in sorted(source.tensors) if not (strip_non_text and _is_non_text_tensor_name(n))
     ]
@@ -4861,28 +6031,33 @@ def _build_all_quantized_recipes(
     return recipes, consumed
 
 
-def build_oq_recipes(source: SafeTensorSource) -> tuple[list[ObjectRecipe], set[str]]:
-    recipes, consumed = _build_all_quantized_recipes(source, require_affine_mode=False)
+def build_oq_recipes(
+    source: SafeTensorSource, *, strip_non_text: bool = False
+) -> tuple[list[ObjectRecipe], set[str]]:
+    recipes, consumed = _build_all_quantized_recipes(
+        source, require_affine_mode=False, strip_non_text=strip_non_text
+    )
     if not recipes:
         raise ValueError("oQ source contains no affine modules")
     return recipes, consumed
 
 
 def build_mlx_mxfp4_recipes(
-    source: SafeTensorSource,
+    source: SafeTensorSource, *, strip_non_text: bool = False
 ) -> tuple[list[ObjectRecipe], set[str]]:
-    recipes, consumed = _build_all_quantized_recipes(source, require_affine_mode=False)
+    recipes, consumed = _build_all_quantized_recipes(
+        source, require_affine_mode=False, strip_non_text=strip_non_text
+    )
     if not recipes:
         raise ValueError("MLX source contains no MXFP4 modules")
     return recipes, consumed
 
 
 def build_compressed_mxfp4_recipes(
-    source: SafeTensorSource,
+    source: SafeTensorSource, *, strip_non_text: bool = False
 ) -> tuple[list[ObjectRecipe], set[str]]:
     recipes: list[ObjectRecipe] = []
     consumed: set[str] = set()
-    strip_non_text = _has_full_model_arch_config(source.config)
     for packed_name in sorted(
         name
         for name in source.tensors
@@ -4920,10 +6095,9 @@ def build_compressed_mxfp4_recipes(
 
 
 def build_direct_recipes(
-    source: SafeTensorSource, consumed: set[str]
+    source: SafeTensorSource, consumed: set[str], *, strip_non_text: bool = False
 ) -> list[ObjectRecipe]:
     recipes: list[ObjectRecipe] = []
-    strip_non_text = _has_full_model_arch_config(source.config)
     for name in sorted(set(source.tensors) - consumed):
         if strip_non_text and _is_non_text_tensor_name(name):
             continue
@@ -5612,23 +6786,30 @@ def build_dflash2_recipes(source: SafeTensorSource) -> list[ObjectRecipe]:
     return recipes
 
 
-def build_recipes(source: SafeTensorSource, profile: str) -> list[ObjectRecipe]:
+def build_recipes(
+    source: SafeTensorSource, profile: str, *, strip_non_text: bool = False
+) -> list[ObjectRecipe]:
     if profile == "auto":
         profile = detect_profile(source)
     if profile == "dflash2_bf16":
         return build_dflash2_recipes(source)
     if profile == "direct_bf16":
-        quantized, consumed = _build_all_quantized_recipes(source, require_affine_mode=False)
+        quantized, consumed = _build_all_quantized_recipes(
+            source, require_affine_mode=False, strip_non_text=strip_non_text
+        )
     elif profile == "oq_affine":
-        quantized, consumed = build_oq_recipes(source)
+        quantized, consumed = build_oq_recipes(source, strip_non_text=strip_non_text)
     elif profile == "mlx_mxfp4":
-        quantized, consumed = build_mlx_mxfp4_recipes(source)
+        quantized, consumed = build_mlx_mxfp4_recipes(source, strip_non_text=strip_non_text)
     elif profile == "compressed_mxfp4":
-        quantized, consumed = build_compressed_mxfp4_recipes(source)
+        quantized, consumed = build_compressed_mxfp4_recipes(
+            source, strip_non_text=strip_non_text
+        )
     else:
         raise ValueError(f"unsupported source profile {profile}")
     return sorted(
-        quantized + build_direct_recipes(source, consumed), key=lambda item: item.name
+        quantized + build_direct_recipes(source, consumed, strip_non_text=strip_non_text),
+        key=lambda item: item.name,
     )
 
 
@@ -5665,6 +6846,12 @@ def _target_layout_for_object(
     is_embedding: bool = False,
 ) -> tuple[str, bool]:
     """Return (target_layout, did_pretile) for an object."""
+    if _is_non_text_tensor_name(name):
+        return base_layout, False
+    if format_id in ("oq_affine_q4_g32_bf16_v1", "oq_affine_q8_g32_bf16_v1"):
+        if artifact_version != VERSION_V2 or len(shape) != 2:
+            raise ValueError("compact g32 embedding requires a v2 matrix")
+        return "oq_rowsplit_k32_v1", False
     use = infer_weight_use(name)
     if format_id in _MIVFP4_FORMATS:
         if (
@@ -5687,7 +6874,7 @@ def _target_layout_for_object(
     if (
         not nax_pretile
         or is_embedding
-        or use in ("embedding", "moe_router", "moe_shared_gate")
+        or use in ("embedding", "moe_router", "moe_shared_gate", "qwen4_hc_inject")
         or len(shape) != 2
     ):
         return base_layout, False
@@ -6174,6 +7361,7 @@ def write_artifact(
     cancel_check: Any | None = None,
     dflash2_quant: str = "bf16",
     r1_f32: np.ndarray | None = None,
+    strip_non_text: bool = False,
 ) -> dict:
     if dflash2_quant not in _DFLASH2_QUANT_CHOICES:
         raise ValueError(
@@ -6203,6 +7391,7 @@ def write_artifact(
         nax_pretile=nax_pretile,
         artifact_version=artifact_version,
         require_complete_model=_has_full_model_arch_config(source.config),
+        strip_non_text=strip_non_text,
     )
     if not preflight["eligible"]:
         fb = preflight.get("first_blocker")
@@ -6219,7 +7408,7 @@ def write_artifact(
         detected = detect_profile(source)
     eff_fwht64 = resolve_fwht64_enabled(artifact_version, fwht64, detected)
     max_workers = max(1, int(jobs))
-    recipes = build_recipes(source, detected)
+    recipes = build_recipes(source, detected, strip_non_text=strip_non_text)
     output_path = output_path.resolve()
     protected_paths = {shard.path.resolve() for shard in source.shards.values()} | {
         (source.model_dir / "config.json").resolve(),
@@ -6331,6 +7520,11 @@ def write_artifact(
 
         results_by_id: dict[int, tuple[list[dict], str, float, float]] = {}
         effective_workers = min(max_workers, max(1, len(planned_tasks)))
+        if source.windowed:
+            # Limit simultaneous resident tensor windows on 96-GiB hosts. The
+            # header mapping stays cold; each tensor mapping dies with its task.
+            largest = max(task["object_bytes"] for task in planned_tasks)
+            effective_workers = min(effective_workers, max(1, (2 << 30) // max(1, largest)))
         total_tasks = max(1, len(planned_tasks))
         completed_tasks = 0
         if progress_cb is not None:
@@ -6632,7 +7826,7 @@ def _parse_affine_format(format_id: str) -> tuple[int, int] | None:
     ):
         bits = int(fields[2][1:])
         group_size = int(fields[3][1:])
-        if bits in (3, 4, 5, 6, 8) and group_size in (64, 128):
+        if (bits in (3, 4, 5, 6, 8) and group_size in (64, 128)) or (bits in (4, 8) and group_size == 32):
             return bits, group_size
     return None
 
@@ -6648,7 +7842,12 @@ def _expected_plane_bytes(record: dict) -> dict[str, int] | None:
     padded_k = int(record.get("padded_k", 0))
     layout = record.get("layout")
     is_v21_pad64 = fmt in _MIVFP4_FORMATS or layout == "oq_nax_lane_g64_v2"
-    req_k_align = 64 if is_v21_pad64 else 128
+    compact = fmt in ("oq_affine_q4_g32_bf16_v1", "oq_affine_q8_g32_bf16_v1")
+    if compact != (layout == "oq_rowsplit_k32_v1") or (
+        compact and (len(record["shape"]) != 2 or logical_k % 32 or padded_k != logical_k)
+    ):
+        raise ValueError("invalid compact g32 layout")
+    req_k_align = 32 if compact else (64 if is_v21_pad64 else 128)
     if (
         rows <= 0
         or logical_k <= 0
@@ -6775,6 +7974,8 @@ def _validate_object_contract(
     fmt_id = record.get("format", "")
     layout_id = record.get("layout", "")
     is_v21_pad64 = fmt_id in _MIVFP4_FORMATS or layout_id == "oq_nax_lane_g64_v2"
+    if layout_id == "oq_rowsplit_k32_v1" and (container_version != VERSION_V2 or input_transform != "none"):
+        raise ValueError("compact g32 embedding requires an untransformed v2 matrix")
     if input_transform == "fwht64":
         if container_version < VERSION_V2:
             raise ValueError("input_transform=fwht64 requires container version 2")
@@ -6811,6 +8012,8 @@ def _validate_object_contract(
             if (is_expert and fmt_id == "mxfp4_e2m1_g32_e8m0_v1")
             else ("mx_rowsplit_k128_v1", "mx_nax_tiled_bk128_v1")
             if fmt_id == "mxfp4_e2m1_g32_e8m0_v1"
+            else ("oq_rowsplit_k32_v1",)
+            if layout_id == "oq_rowsplit_k32_v1"
             else ("oq_expert_rowsplit_k128_v1",)
             if is_expert
             else ("oq_rowsplit_k128_v1", *_AFFINE_NAX_ALL_LAYOUTS)
@@ -8135,6 +9338,7 @@ def transcode_to_mivfp4(
     write_report: bool = True,
     progress_cb: Any | None = None,
     cancel_check: Any | None = None,
+    strip_non_text: bool = False,
 ) -> dict[str, Any]:
     """Packager v2.1 fast lossless/high-fidelity transcoder -> mivfp4_e2m1_g64_s16_v1 (.miv v2).
 
@@ -8162,6 +9366,7 @@ def transcode_to_mivfp4(
             artifact_version=VERSION_V2,
             require_complete_model=has_full_cfg,
             allow_canonical_pad64=True,
+            strip_non_text=strip_non_text,
         )
         detected = preflight["detected_profile"]
         if detected == "oq_affine" and not force_requant_mivfp4:
@@ -8197,7 +9402,6 @@ def transcode_to_mivfp4(
 
         eff_fwht64 = resolve_fwht64_enabled(VERSION_V2, fwht64, detected)
         text_cfg, _ = _normalize_model_config(source.config)
-        strip_non_text = has_full_cfg
         active_names = [
             n
             for n in sorted(source.tensors)
@@ -8351,7 +9555,8 @@ def transcode_to_mivfp4(
                 continue
             t_info = source.tensors[direct_name]
             if (
-                direct_name.endswith(".weight")
+                not _is_non_text_tensor_name(direct_name)
+                and direct_name.endswith(".weight")
                 and len(t_info.shape) == 2
                 and t_info.dtype in ("BF16", "F16", "F32")
                 and int(t_info.shape[-1]) >= 64
@@ -9181,6 +10386,7 @@ def command_transcode_mivfp4(args: argparse.Namespace) -> None:
         force_requant_mivfp4=bool(getattr(args, "force_requant_mivfp4", False)),
         jobs=int(getattr(args, "jobs", DEFAULT_JOBS)),
         legacy_magic=bool(getattr(args, "legacy_magic", False)),
+        strip_non_text=bool(getattr(args, "strip_non_text", False)),
     )
     if emit_model_dir:
         mq = _import_mivfp4_quantizer()
@@ -9201,6 +10407,7 @@ def command_transcode_mivfp4(args: argparse.Namespace) -> None:
 
 
 def command_convert(args: argparse.Namespace) -> None:
+    strip_non_text = bool(getattr(args, "strip_non_text", False))
     target_format = str(getattr(args, "target_format", "native") or "native")
     if target_format == "mivfp4" or getattr(args, "profile", "auto") == "nvfp4":
         report = transcode_to_mivfp4(
@@ -9214,6 +10421,7 @@ def command_convert(args: argparse.Namespace) -> None:
             jobs=int(getattr(args, "jobs", DEFAULT_JOBS)),
             legacy_magic=bool(getattr(args, "legacy_magic", False)),
             force_requant_mivfp4=bool(getattr(args, "force_requant_mivfp4", False)),
+            strip_non_text=strip_non_text,
         )
         print(
             json.dumps(
@@ -9237,6 +10445,7 @@ def command_convert(args: argparse.Namespace) -> None:
                 fwht64_o_proj=bool(getattr(args, "fwht64_o_proj", True)),
                 jobs=int(getattr(args, "jobs", DEFAULT_JOBS)),
                 legacy_magic=bool(getattr(args, "legacy_magic", False)),
+                strip_non_text=strip_non_text,
             )
             print(
                 json.dumps(
@@ -9264,6 +10473,7 @@ def command_convert(args: argparse.Namespace) -> None:
             legacy_magic=bool(getattr(args, "legacy_magic", False)),
             dflash2_quant=dflash2_quant,
             r1_f32=r1_f32,
+            strip_non_text=strip_non_text,
         )
         print(
             json.dumps(
@@ -9449,9 +10659,10 @@ def qda_search_checkpoint(
         total_quant_weights = 0
 
         for name in sorted(source.tensors):
-            if _is_non_text_tensor_name(name):
-                continue
             info = source.tensors[name]
+            if _is_non_text_tensor_name(name):
+                fixed_bytes += (product(info.shape) * 2) if info.dtype in ("F16", "F32") else info.nbytes
+                continue
             if (
                 not name.endswith(".weight")
                 or len(info.shape) < 2
@@ -9667,11 +10878,12 @@ def quantize_source_with_recipe_to_artifact(
             tensors_out: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
             text_cfg_src, _ = _normalize_model_config(src.config)
             for name, info in sorted(src.tensors.items()):
-                if _is_non_text_tensor_name(name):
-                    continue
                 view = src.view(name)
                 raw_copy = bytes(view)
                 view.release()
+                if _is_non_text_tensor_name(name):
+                    tensors_out[name] = (info.dtype, info.shape, raw_copy)
+                    continue
                 if name.endswith(".weight"):
                     module = name[: -len(".weight")]
                     if (module + ".scales") in src.tensors:
@@ -10746,12 +11958,34 @@ def command_inspect_source(args: argparse.Namespace) -> None:
         target_model_dir=getattr(args, "target_model", None),
         nax_pretile=bool(getattr(args, "nax_pretile", True)),
         artifact_version=int(getattr(args, "artifact_version", DEFAULT_ARTIFACT_VERSION)),
+        strip_non_text=bool(getattr(args, "strip_non_text", False)),
     )
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
 def command_quantize_mivfp4(args: argparse.Namespace) -> None:
     mq = _import_mivfp4_quantizer()
+    if getattr(args, "dry_run", False):
+        plan = mq.plan_mivfp4_encode(
+            args.source,
+            tier=args.tier,
+            closed_loop=bool(args.closed_loop),
+            target_bpw=float(args.target_bpw),
+            preserve_mtp=args.preserve_mtp,
+            strip_non_text=bool(getattr(args, "strip_non_text", False)),
+            sensitivity_model_path=args.sensitivity_model,
+            dflash2_dir=args.dflash2_dir,
+            dflash2_quant=str(getattr(args, "dflash2_quant", "bf16") or "bf16"),
+            fwht64=args.fwht64,
+            fwht64_o_proj=bool(args.fwht64_o_proj),
+            fwht64_gdn_out=bool(args.fwht64_gdn_out),
+            nax_pretile=bool(args.nax_pretile),
+            force_requant_mivfp4=bool(args.force_requant_mivfp4),
+        )
+        print(json.dumps(plan, indent=2, sort_keys=True))
+        return
+    if getattr(args, "output", None) is None:
+        raise SystemExit("error: --output / --output-dir is required unless --dry-run is set")
 
     def _stderr_progress(stage: str, pct: float, message: str, _extra: dict[str, Any] | None) -> None:
         print(f"[{pct:5.1f}%] [{stage}] {message}", file=sys.stderr, flush=True)
@@ -10763,7 +11997,9 @@ def command_quantize_mivfp4(args: argparse.Namespace) -> None:
         tier=args.tier,
         closed_loop=bool(args.closed_loop),
         target_bpw=float(args.target_bpw),
+        metal_encoder_dir=getattr(args, "metal_encoder_dir", None),
         preserve_mtp=args.preserve_mtp,
+        strip_non_text=bool(getattr(args, "strip_non_text", False)),
         sensitivity_model_path=args.sensitivity_model,
         dflash2_dir=args.dflash2_dir,
         dflash2_output=args.dflash2_output,
@@ -10833,6 +12069,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="optional SpinQuant miv_rotation_basis.safetensors (or target model dir) to offline-absorb blkdiag(R_1) into dflash2.fc",
     )
+    convert.add_argument(
+        "--strip-non-text",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="strip non-text (vision/projector/audio) tensors instead of preserving them as ModelComponent::vision (default: False)",
+    )
     _add_v2_artifact_args(convert, default_version=DEFAULT_ARTIFACT_VERSION)
     convert.set_defaults(func=command_convert)
 
@@ -10861,6 +12103,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    transcode.add_argument(
+        "--strip-non-text",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="strip non-text (vision/projector/audio) tensors instead of preserving them as ModelComponent::vision (default: False)",
+    )
     _add_v2_artifact_args(transcode, default_version=VERSION_V2)
     transcode.set_defaults(func=command_transcode_mivfp4)
 
@@ -10869,7 +12117,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="5-stage SpinQuant + AWQ + FWHT-64 + GPTQ + Simulated-A8 MACaQ offline quantizer -> mivfp4 / mivfp4e",
     )
     quant_mivfp4.add_argument("--source", type=Path, required=True)
-    quant_mivfp4.add_argument("--output", "--output-dir", dest="output", type=Path, required=True)
+    quant_mivfp4.add_argument("--output", "--output-dir", dest="output", type=Path, default=None)
+    quant_mivfp4.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="zero-weight (<50 ms) header-only preflight validation & Pass 0/1/2 layout planner",
+    )
     quant_mivfp4.add_argument("--source-repo", default="local/mivfp4")
     quant_mivfp4.add_argument(
         "--tier",
@@ -10888,6 +12141,18 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="preserve ModelComponent::mtp weights (default: auto-preserve when present in checkpoint)",
+    )
+    quant_mivfp4.add_argument(
+        "--strip-non-text",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="strip non-text (vision/projector/audio) tensors instead of preserving them as ModelComponent::vision (default: False)",
+    )
+    quant_mivfp4.add_argument(
+        "--metal-encoder-dir",
+        type=Path,
+        default=None,
+        help="Optional weight-only Gaussian fitter built by encoder/metal/build.sh",
     )
     quant_mivfp4.add_argument("--sensitivity-model", type=Path, default=None)
     quant_mivfp4.add_argument("--dflash2-dir", type=Path, default=None)
@@ -11028,6 +12293,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=(VERSION_V1, VERSION_V2),
         default=DEFAULT_ARTIFACT_VERSION,
         help="target .miv container version (default: 2)",
+    )
+    inspect_source.add_argument(
+        "--strip-non-text",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="strip non-text (vision/projector/audio) tensors during planning (default: False)",
     )
     inspect_source.set_defaults(func=command_inspect_source)
     return parser

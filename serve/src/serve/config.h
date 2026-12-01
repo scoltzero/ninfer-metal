@@ -31,6 +31,7 @@ struct ModelServeConfig {
   std::int32_t max_concurrency = 1;
   std::int32_t max_context = 32768;
   std::string kv_dtype = "bf16";
+  std::string ple_residency = "auto";
   std::string prefill_engine = "auto";
   PrefillLinearMode prefill_linear_mode = PrefillLinearMode::BFloat16;
   PrefillAttentionMode prefill_attention_mode = PrefillAttentionMode::ExactNax;
@@ -108,6 +109,7 @@ struct SidecarModelOverride {
   std::optional<std::int32_t> max_concurrency;
   std::optional<std::int32_t> max_context;
   std::optional<std::string> kv_dtype;
+  std::optional<std::string> ple_residency;
   std::optional<std::string> prefill_engine;
   std::optional<PrefillLinearMode> prefill_linear_mode;
   std::optional<PrefillAttentionMode> prefill_attention_mode;
@@ -190,6 +192,7 @@ struct ServeConfig {
   bool cli_max_concurrency_override = false;
   bool cli_max_context_override = false;
   bool cli_kv_dtype_override = false;
+  bool cli_ple_residency_override = false;
   bool cli_spec_backend_override = false;
   bool cli_draft_tokens_override = false;
   bool cli_rolling_prefix_cache_override = false;
@@ -226,6 +229,7 @@ struct ServeConfig {
   std::int32_t max_concurrency = 1;
   std::int32_t max_context = 32768;
   std::string kv_dtype = "bf16";
+  std::string ple_residency = "auto";
   std::string prefill_engine = "auto";
   PrefillLinearMode prefill_linear_mode = PrefillLinearMode::BFloat16;
   PrefillAttentionMode prefill_attention_mode = PrefillAttentionMode::ExactNax;

@@ -148,6 +148,52 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
   tensor("token_ids", 1, workspace_rows, 4);
   tensor("hidden", h);
   tensor("norm", h);
+  if (c.is_qwen4_exp) {
+    const U64 width = multiply(h, positive(c.hc_count));
+    for (auto name : {"hc_hidden", "hc_normed", "hc_up"})
+      tensor(name, width);
+    if (max_context / c.indexer_compress_ratio >
+        U32(c.indexer_budget / c.indexer_compress_ratio)) {
+      const U64 d = positive(c.indexer_head_dim),
+                nh = positive(c.indexer_n_heads);
+      const U64 blocks = max_context / c.indexer_compress_ratio;
+      tensor("index_qk", multiply(nh + 1, d));
+      tensor("index_query", multiply(nh, d));
+      if (feature_count)
+        tensor("index_taps", c.indexer_budget / c.indexer_compress_ratio,
+               feature_count, 4);
+      tensor("index_scores", blocks, 0, 4);
+      tensor("index_selected", c.indexer_budget / c.indexer_compress_ratio, 0,
+             4);
+      for (int layer = 0; layer < c.num_hidden_layers; ++layer) {
+        if (c.layer_types[layer] != LayerType::full_attention)
+          continue;
+        const auto pre = "index." + std::to_string(layer) + ".";
+        append(pre + "raw", multiply(U64(max_context) * 2, d), true, true);
+        append(pre + "pooled", multiply(blocks * 2, d), true, true);
+      }
+    }
+    tensor("hc_down", positive(c.hc_lowrank));
+    tensor("hc_inject", positive(c.hc_count));
+    if (!c.ple_layer_ids.empty()) {
+      tensor("ple_embed", positive(c.ple_embed_dim));
+      tensor("ple_key", width);
+      tensor("ple_value", h);
+      const U64 heads =
+          multiply(positive(c.ngram_size - 1), positive(c.heads_per_ngram));
+      const U64 ring = (c.ple_conv_kernel_size - 1ULL) * c.ngram_size + 8;
+      for (const auto layer : c.ple_layer_ids) {
+        const auto pre = "ple." + std::to_string(layer) + ".";
+        tensor(pre + "indices", heads, 0, 8);
+        tensor(pre + "codes", positive(c.ple_embed_dim), 0, 1);
+        tensor(pre + "scales", positive(c.ple_embed_dim) / 32);
+        tensor(pre + "biases", positive(c.ple_embed_dim) / 32);
+        append(pre + "conv_state", multiply(multiply(width, ring), 2), true,
+               true);
+      }
+      append("ple_tokens", multiply(max_context, 4), true, true);
+    }
+  }
   tensor("query", q_out);
   tensor("key", kv);
   tensor("value", kv);
@@ -239,6 +285,8 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
     tensor("router", positive(c.num_experts));
     tensor("route_ids", assignments, workspace_rows, 4);
     tensor("route_scores", assignments);
+    if (c.is_qwen4_exp)
+      tensor("qwen4_unit_scores", assignments);
     tensor("expert_output", h, U64(workspace_rows) * assignments);
     tensor("routed", h);
     if (shared_f > 0) {

@@ -40,6 +40,14 @@ struct QwenModelConfig {
   std::int32_t moe_topk_group = 1;
   double routed_scaling_factor = 1.0;
   bool norm_topk_prob = true;
+  bool is_qwen4_exp = false;
+  bool gdn_gate_sigmoid = false;
+  std::int32_t hc_count = 1, hc_lowrank = 0;
+  std::vector<std::int32_t> ple_layer_ids; // zero-based runtime indices
+  std::int32_t ple_embed_dim = 0, ple_conv_kernel_size = 0;
+  std::int32_t ngram_size = 0, heads_per_ngram = 0, split_ngram_parts = 0;
+  std::int32_t indexer_n_heads = 0, indexer_kv_heads = 0, indexer_head_dim = 0;
+  std::int32_t indexer_budget = 0, indexer_compress_ratio = 0;
   bool is_mla = false;
   std::int32_t kv_lora_rank = 0;
   std::int32_t q_lora_rank = 0;

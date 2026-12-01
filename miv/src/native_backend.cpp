@@ -764,6 +764,10 @@ public:
         throw std::invalid_argument("batch_mode=on requires B>=2");
       slot_batch_enabled = it->second == "on";
     }
+    // Packed profiles assume a single residual stream. Independent slots still
+    // share immutable weights, while keeping their HC, PLE and QSA frontiers.
+    if (config.is_qwen4_exp)
+      slot_batch_enabled = false;
     if (const auto entry =
             options.path_overrides.find("batch_projection_prototype");
         entry != options.path_overrides.end()) {
@@ -1359,10 +1363,19 @@ public:
     if (mtp_enabled && !ext_mtp_path.has_value()) {
       main_components.push_back(ModelComponent::mtp);
     }
-    const auto planned_weights =
+    const std::uint64_t rec_ws_bytes =
+        context.capabilities().recommended_working_set_bytes;
+    const std::uint64_t effective_ws_limit =
+        (options.memory_budget_bytes > 0)
+            ? std::min<std::uint64_t>(rec_ws_bytes, options.memory_budget_bytes)
+            : rec_ws_bytes;
+    std::string effective_ple_residency = options.ple_residency;
+    auto planned_weights =
         plan_model_materialization(*artifact, context,
                                    {.components = main_components,
-                                    .require_verified_payload = false});
+                                    .require_verified_payload = false,
+                                    .ple_residency = effective_ple_residency,
+                                    .memory_budget_bytes = effective_ws_limit});
 
     if (options.max_concurrency > 1) {
       // Secondary slots share slot[0]'s 1024-row prefill workspace AND slot[0]'s
@@ -1408,19 +1421,33 @@ public:
       }
     }
 
-    const std::uint64_t rec_ws_bytes =
-        context.capabilities().recommended_working_set_bytes;
-    const std::uint64_t effective_ws_limit =
-        (options.memory_budget_bytes > 0)
-            ? std::min<std::uint64_t>(rec_ws_bytes, options.memory_budget_bytes)
-            : rec_ws_bytes;
-    const auto base_budget = qwen_load_budget(
+    auto base_budget = qwen_load_budget(
         planned_weights.resident_bytes + companion_weights + est_lora_bytes,
         memory, effective_ws_limit, context.current_allocated_bytes());
-    const std::uint64_t base_required_bytes =
+    std::uint64_t base_required_bytes =
         base_budget.required_bytes +
         std::uint64_t(options.max_concurrency - 1) *
             base_budget.runtime_reserve_bytes;
+    if (effective_ple_residency == "auto" &&
+        base_required_bytes > base_budget.available_bytes) {
+      auto mmap_weights = plan_model_materialization(
+          *artifact, context,
+          {.components = main_components,
+           .require_verified_payload = false,
+           .ple_residency = "mmap",
+           .memory_budget_bytes = effective_ws_limit});
+      if (mmap_weights.resident_bytes < planned_weights.resident_bytes) {
+        effective_ple_residency = "mmap";
+        planned_weights = std::move(mmap_weights);
+        base_budget = qwen_load_budget(
+            planned_weights.resident_bytes + companion_weights + est_lora_bytes,
+            memory, effective_ws_limit, context.current_allocated_bytes());
+        base_required_bytes =
+            base_budget.required_bytes +
+            std::uint64_t(options.max_concurrency - 1) *
+                base_budget.runtime_reserve_bytes;
+      }
+    }
 
     std::uint32_t shared_kv_pages = 0u;
     if (decoupled_kv_pool) {
@@ -1636,6 +1663,25 @@ public:
         std::uint64_t(options.max_concurrency - 1) *
         budget.runtime_reserve_bytes; // per-slot ICB/pipeline parameter room
     budget.fits = budget.required_bytes <= budget.available_bytes;
+    if (!budget.fits && effective_ple_residency == "auto") {
+      auto mmap_weights = plan_model_materialization(
+          *artifact, context,
+          {.components = main_components,
+           .require_verified_payload = false,
+           .ple_residency = "mmap",
+           .memory_budget_bytes = effective_ws_limit});
+      if (mmap_weights.resident_bytes < planned_weights.resident_bytes) {
+        effective_ple_residency = "mmap";
+        planned_weights = std::move(mmap_weights);
+        budget = qwen_load_budget(
+            planned_weights.resident_bytes + companion_weights + est_lora_bytes,
+            memory, effective_ws_limit, context.current_allocated_bytes());
+        budget.required_bytes +=
+            std::uint64_t(options.max_concurrency - 1) *
+            budget.runtime_reserve_bytes;
+        budget.fits = budget.required_bytes <= budget.available_bytes;
+      }
+    }
     if (!budget.fits && mtp_enabled) {
       // Graceful 1M / tight-UMA degradation: drop optional MTP speculative head
       // and fall back cleanly to AR rather than aborting model load.
@@ -1662,7 +1708,9 @@ public:
       const auto ar_weights =
           plan_model_materialization(*artifact, context,
                                      {.components = main_components,
-                                      .require_verified_payload = false});
+                                      .require_verified_payload = false,
+                                      .ple_residency = effective_ple_residency,
+                                      .memory_budget_bytes = effective_ws_limit});
       budget = qwen_load_budget(ar_weights.resident_bytes + est_lora_bytes,
                                 memory, effective_ws_limit,
                                 context.current_allocated_bytes());
@@ -1681,7 +1729,9 @@ public:
     auto materialization =
         plan_model_materialization(*artifact, context,
                                    {.components = main_components,
-                                    .require_verified_payload = true});
+                                    .require_verified_payload = true,
+                                    .ple_residency = effective_ple_residency,
+                                    .memory_budget_bytes = effective_ws_limit});
     const auto topology = describe_qwen_topology(
         *artifact, config, layers, max_context, 64,
         rope_scaling_config.mode != RopeScalingMode::off);
@@ -1739,12 +1789,13 @@ public:
         coupled ? AttentionNumericPolicy::RowExactV1
                 : AttentionNumericPolicy::Legacy;
     const PrefillAneMode resolved_ane_mode =
-        effective_load_prefill_ane_mode(options);
+        config.is_qwen4_exp ? PrefillAneMode::Off
+                            : effective_load_prefill_ane_mode(options);
     QwenPrefillOptions primary_prefill_opts{
         .linear_mode = effective_linear_mode,
         .attention_mode = options.prefill_attention_mode,
         .sparse_minference = options.prefill_sparse_minference,
-        .cache_blend = options.prefill_cache_blend,
+        .cache_blend = !config.is_qwen4_exp && options.prefill_cache_blend,
         .ane_offload = (resolved_ane_mode != PrefillAneMode::Off),
         .ane_mode = resolved_ane_mode,
         .artifact_digest = model_digest,
@@ -2075,6 +2126,11 @@ public:
         priority_mode = ContendedPrefillScheduler::PriorityMode::Decode;
       }
     }
+    // The 48-layer HC/512-expert graph can exceed the Metal command-buffer
+    // deadline in a single 1024-row prefill. Keep each submission bounded while
+    // still unlocking wide BM32/BM64 NAX MoE and W4A8 prefill tiles.
+    if (config.is_qwen4_exp)
+      configured_prefill_chunk_size = 256;
     if (const auto cit = options.path_overrides.find("chunked_prefill");
         cit != options.path_overrides.end()) {
       chunked_prefill_enabled = (cit->second != "off");
@@ -4055,7 +4111,9 @@ public:
       const auto canonical =
           prefill_next_chunk(offset_, prompt_.size(), pf_contract);
       const std::uint32_t primary_ws_rows =
-          owner_.program_at(0).memory_plan().workspace_rows;
+          owner_.config.is_qwen4_exp
+              ? program().memory_plan().workspace_rows
+              : owner_.program_at(0).memory_plan().workspace_rows;
       std::uint32_t uncontended_cap =
           (program().ane_offload_active() && program().ane_chunk_tokens() > 0U)
               ? std::min<std::uint32_t>(primary_ws_rows,
@@ -4115,6 +4173,13 @@ public:
         count = think_anchor - offset_;
       }
       const auto chunk_span = std::span(prompt_).subspan(offset_, count);
+      if (owner_.config.is_qwen4_exp && offset_ + count < prompt_.size()) {
+        const size_t next = offset_ + count;
+        program().prefetch_ple(
+            std::span(prompt_).first(next),
+            std::span(prompt_).subspan(
+                next, std::min<size_t>(count, prompt_.size() - next)));
+      }
       const bool is_last_chunk = (offset_ + count == prompt_.size());
       const bool need_sync_anchor =
           will_save_sparse_anchor(offset_ + count) ||
@@ -6909,6 +6974,22 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
     stats.max_draft_tokens = ar_program_->slot_mtp_draft_tokens;
   } else {
     stats.speculative_backend = "none";
+  }
+  if (ar_program_ && ar_program_->config.is_qwen4_exp) {
+    for (const auto &layer : ar_program_->layers.layers()) {
+      if (!layer.ple)
+        continue;
+      const auto &table = *layer.ple;
+      const auto bytes = table.shards.back().end_row * table.row_bytes(),
+                 rows = table.rows_read();
+      const bool resident =
+          ar_program_->weights.has_object(table.shards.front().object_id);
+      stats.ple_residency_effective = resident ? "resident" : "mmap";
+      stats.ple_table_bytes += bytes;
+      stats.ple_resident_bytes += resident ? bytes : 0;
+      stats.ple_rows_read += rows;
+      stats.ple_read_bytes += rows * table.row_bytes();
+    }
   }
   stats.model_execution_kind = backend_stats_.model_execution_kind;
   stats.batch_submissions = backend_stats_.batch_submissions;

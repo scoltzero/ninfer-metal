@@ -156,6 +156,10 @@ def test_release_bundles_canonical_packer_and_encoder_standalone(tmp_path: Path)
     assert quantize_src == (REPO_ROOT / "encoder" / "m5_mivfp4_quantize.py")
     assert "m5_artifact.py" in build_m5_release.SHIPPED_TOOLS
     assert "m5_mivfp4_quantize.py" in build_m5_release.SHIPPED_TOOLS
+    assert "m5_mivfp4_metal.py" in build_m5_release.SHIPPED_TOOLS
+    assert build_m5_release.resolve_shipped_tool_source("m5_mivfp4_metal.py") == ENCODER_DIR / "m5_mivfp4_metal.py"
+    assert "qwen4_exp_hc_qsa_ple_moe" in build_m5_release.PROVIDER_SUPPORTED_TOPOLOGIES
+    assert "qwen4_exp_hc_qsa_moe" in build_m5_release.PROVIDER_SUPPORTED_TOPOLOGIES
     assert build_m5_release.PROVIDER_CONVERTER["encoder_entrypoint"] == "tools/m5_mivfp4_quantize.py"
     assert build_m5_release.PROVIDER_CONVERTER["default_dflash2_quant"] == "q8"
     assert set(build_m5_release.PROVIDER_CONVERTER["supported_dflash2_quant_modes"]) == {

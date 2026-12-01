@@ -1,4 +1,5 @@
 #include "fp4_codec.h"
+#include "rope_yarn_common.h"
 #include <metal_simdgroup>
 #include <metal_stdlib>
 using namespace metal;
@@ -1344,3 +1345,7 @@ kernel void omlx_m5_forward_bf16_expert_linear(
   }
 }
 
+#include "qwen4_hc_ple.metal"
+#include "qwen4_hc_projection.metal"
+#include "qwen4_moe11.metal"
+#include "qwen4_qsa.metal"
