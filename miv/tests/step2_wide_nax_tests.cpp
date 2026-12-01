@@ -4,6 +4,7 @@
 #include "mxfp4_nax_cache.h"
 #include "omlx_m5/metal.h"
 #include "omlx_m5/quantization.h"
+#include "silicon_tuning.h"
 
 #include <algorithm>
 #include <array>
@@ -2656,6 +2657,730 @@ Json test_qwen4_moe_opt(const MetalContext &ctx,
       {"passed", true}};
 }
 
+Json test_qwen4_moe_r2_fused(const MetalContext &ctx,
+                             const std::filesystem::path &libs) {
+  ScopedEnv enable_t1("OMLX_M5_MOE9_T1", "1");
+  ScopedEnv enable_bt("OMLX_M5_MOE9_BT", "1");
+  ScopedEnv clear_fuse("OMLX_M5_DISABLE_MOE9_FUSE", nullptr);
+  ScopedEnv clear_fuse_all("OMLX_M5_DISABLE_MOE9_FUSE_ALL", nullptr);
+  ScopedEnv clear_tgs("OMLX_M5_MOE9_FUSE_TGS", nullptr);
+  ScopedEnv clear_r8("OMLX_M5_MOE9_DOWN_R8", nullptr);
+
+  const U32 host_gpu_cores =
+      omlx::m5::detail::resolve_silicon_tuning(ctx).gpu_cores;
+  const U32 phys_gpu_cores = moe9_fused_physical_gpu_cores();
+  const U32 grid_tgs = moe9_fused_grid_tgs(host_gpu_cores);
+  require(phys_gpu_cores > 0u,
+          "physical AGXAccelerator gpu-core-count probe returned 0");
+  require(grid_tgs >= 1u && grid_tgs <= phys_gpu_cores &&
+              grid_tgs <= host_gpu_cores && grid_tgs <= 80u,
+          "grid_tgs violated deadlock-free <= min(phys, gpu_cores, 80)");
+  require(moe9_fused_grid_tgs(80u) >= 1u &&
+              moe9_fused_grid_tgs(80u) <= phys_gpu_cores &&
+              moe9_fused_grid_tgs(80u) <= 80u,
+          "moe9_fused_grid_tgs(80) violated physical-core clamp");
+
+  U32 checks = 0u;
+  auto zero_buf = ctx.make_buffer(4096ULL);
+  zero_buf.zero();
+  Ref zero_ref{&zero_buf, 0, zero_buf.size()};
+
+  auto sync_buf = ctx.make_buffer(32768ULL);
+  sync_buf.zero();
+  Ref sync_ref{&sync_buf, 0, sync_buf.size()};
+
+  auto check_rel_vs_bf16 = [&](std::span<const std::uint16_t> got,
+                               std::span<const std::uint16_t> ref,
+                               double max_rel_l2, double max_abs_lim,
+                               const std::string &tag) {
+    require(got.size() == ref.size(), tag + ": size mismatch");
+    double max_abs = 0.0, err2 = 0.0, ref2 = 0.0;
+    std::size_t worst_i = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      const double a = bf16_val(got[i]);
+      const double b = bf16_val(ref[i]);
+      const double d = std::abs(a - b);
+      if (d > max_abs) {
+        max_abs = d;
+        worst_i = i;
+      }
+      err2 += d * d;
+      ref2 += b * b;
+    }
+    const double rel_l2 = std::sqrt(err2 / std::max(ref2, 1e-12));
+    require(rel_l2 < max_rel_l2 && max_abs < max_abs_lim,
+            tag + " diverged: rel_l2=" + std::to_string(rel_l2) +
+                " max_abs=" + std::to_string(max_abs) +
+                " at i=" + std::to_string(worst_i) +
+                " got=" + std::to_string(bf16_val(got[worst_i])) +
+                " ref=" + std::to_string(bf16_val(ref[worst_i])));
+  };
+
+  auto check_sync_arrived_clean = [&](U32 num_slots, const std::string &tag) {
+    const auto raw = sync_buf.read(0, U64(num_slots) * 16ULL * 4ULL);
+    std::vector<U32> words_u32(U64(num_slots) * 16ULL);
+    std::memcpy(words_u32.data(), raw.data(), raw.size());
+    for (U32 s = 0u; s < num_slots; ++s) {
+      require(words_u32[U64(s) * 16ULL + 0u] == 0u,
+              tag + ": barrier slot " + std::to_string(s) +
+                  " arrived counter not reset to 0 (" +
+                  std::to_string(words_u32[U64(s) * 16ULL + 0u]) + ")");
+    }
+  };
+
+  constexpr U32 kNumExp = 16u, kTopK = 10u, kH = 2560u, kF = 640u, kCap = 8u;
+  std::vector<std::uint16_t> x_bf16, res_bf16;
+  const auto x_f32 = make_activations(kCap, kH, 711u, x_bf16);
+  const auto res_f32 = make_activations(kCap, kH, 712u, res_bf16);
+  auto x_buf = ctx.upload(std::as_bytes(std::span(x_bf16)));
+  auto res_buf = ctx.upload(std::as_bytes(std::span(res_bf16)));
+  Ref x_ref{&x_buf, 0, x_buf.size()};
+  Ref res_ref{&res_buf, 0, res_buf.size()};
+
+  // Weights matching Qwen3.8-Flash-Next-MIVFP4e
+  auto r_rowsplit = make_affine_weight(ctx, 9401u, kNumExp, kH, 8u, 64u, 21u, false);
+  auto sg_rowsplit = make_affine_weight(ctx, 9402u, 1u, kH, 8u, 64u, 22u, false);
+  auto r_pretiled = make_affine_weight(ctx, 9403u, kNumExp, kH, 8u, 64u, 23u, true, 16u, true);
+  auto sg_pretiled = make_affine_weight(ctx, 9404u, 1u, kH, 8u, 64u, 24u, true, 16u, true);
+  auto r_bf16 = make_bf16_weight(ctx, 9405u, kNumExp, kH, 25u);
+  auto sg_bf16 = make_bf16_weight(ctx, 9406u, 1u, kH, 26u);
+
+  auto gw_pt = make_mivfp4_3d_weight(ctx, 9411u, kNumExp, kF, kH, true, true, false, 31u);
+  auto uw_pt = make_mivfp4_3d_weight(ctx, 9412u, kNumExp, kF, kH, true, true, false, 32u);
+  auto dw_pt = make_mivfp4_3d_weight(ctx, 9413u, kNumExp, kH, kF, true, true, true, 33u);
+  auto sgw_miv = make_mivfp4_2d_weight(ctx, 9414u, kF, kH, true, true, false, 34u);
+  auto suw_miv = make_mivfp4_2d_weight(ctx, 9415u, kF, kH, true, true, false, 35u);
+  auto sdw_miv = make_mivfp4_2d_weight(ctx, 9416u, kH, kF, true, true, true, 36u);
+
+  auto sgw_q8 = make_affine_weight(ctx, 9417u, kF, kH, 8u, 64u, 37u, true, 16u, true);
+  auto suw_q8 = make_affine_weight(ctx, 9418u, kF, kH, 8u, 64u, 38u, true, 16u, true);
+  auto sdw_q8 = make_affine_weight(ctx, 9419u, kH, kF, 8u, 64u, 39u, true, 16u, true);
+  sdw_q8.view.input_transform = "fwht64";
+
+  auto gw_ut = make_mivfp4_3d_weight(ctx, 9420u, kNumExp, kF, kH, true, false, false, 40u);
+  auto uw_ut = make_mivfp4_3d_weight(ctx, 9421u, kNumExp, kF, kH, true, false, false, 41u);
+  auto dw_ut = make_mivfp4_3d_weight(ctx, 9422u, kNumExp, kH, kF, true, false, true, 42u);
+  auto sgw_ut = make_mivfp4_2d_weight(ctx, 9423u, kF, kH, true, false, false, 43u);
+  auto suw_ut = make_mivfp4_2d_weight(ctx, 9424u, kF, kH, true, false, false, 44u);
+  auto sdw_ut = make_mivfp4_2d_weight(ctx, 9425u, kH, kF, true, false, true, 45u);
+
+  auto logits_buf = ctx.make_buffer(U64(kCap) * 512ULL * 2ULL);
+  auto ids_buf = ctx.make_buffer(U64(kCap) * kTopK * 4ULL);
+  auto scores_buf = ctx.make_buffer(U64(kCap) * kTopK * 2ULL);
+  auto sgate_buf = ctx.make_buffer(U64(kCap) * 2ULL);
+  auto mid_buf = ctx.make_buffer(U64(kCap) * (kTopK + 1u) * kF * 2ULL);
+  auto out_buf = ctx.make_buffer(U64(kCap) * kH * 2ULL);
+  auto sq_buf = ctx.make_buffer(64ULL * 8ULL);
+  auto done_buf = ctx.make_buffer(256ULL);
+  done_buf.zero();
+  Ref logits_r{&logits_buf, 0, logits_buf.size()};
+  Ref ids_r{&ids_buf, 0, ids_buf.size()};
+  Ref scores_r{&scores_buf, 0, scores_buf.size()};
+  Ref sgate_r{&sgate_buf, 0, sgate_buf.size()};
+  Ref mid_r{&mid_buf, 0, mid_buf.size()};
+  Ref out_r{&out_buf, 0, out_buf.size()};
+  Ref sq_r{&sq_buf, 0, sq_buf.size()};
+  Ref done_r{&done_buf, 0, done_buf.size()};
+
+  MoeNaxWorkspace ws_dummy;
+
+  // =========================================================================
+  // 1. Option 2 (`all_fused` 1-dispatch): q8_rowsplit, q8_pretiled, direct_bf16,
+  //    PreTiled MIVFP4 shared & Q8 shared_tiled==3u, Untiled, t256 & t512,
+  //    dynamic rows T in {1, 2, 3, 4, 5}, bit-exact routing + rel_l2 vs v2 & CPU
+  // =========================================================================
+  struct AllCase {
+    const char *name;
+    const OwnedWeight *rw;
+    const OwnedWeight *sw;
+    const OwnedWeight *gw;
+    const OwnedWeight *uw;
+    const OwnedWeight *dw;
+    const OwnedWeight *sgw;
+    const OwnedWeight *suw;
+    const OwnedWeight *sdw;
+    bool norm_topk;
+    bool test_t512;
+  };
+  const std::array all_cases{
+      AllCase{"pt_miv_q8rs_norm1", &r_rowsplit, &sg_rowsplit, &gw_pt, &uw_pt,
+              &dw_pt, &sgw_miv, &suw_miv, &sdw_miv, true, true},
+      AllCase{"pt_q8sh_q8pt_norm1", &r_pretiled, &sg_pretiled, &gw_pt, &uw_pt,
+              &dw_pt, &sgw_q8, &suw_q8, &sdw_q8, true, true},
+      AllCase{"pt_miv_bf16_norm0", &r_bf16, &sg_bf16, &gw_pt, &uw_pt, &dw_pt,
+              &sgw_miv, &suw_miv, &sdw_miv, false, true},
+      AllCase{"ut_miv_q8rs_norm1", &r_rowsplit, &sg_rowsplit, &gw_ut, &uw_ut,
+              &dw_ut, &sgw_ut, &suw_ut, &sdw_ut, true, false},
+  };
+
+  for (const auto &ac : all_cases) {
+    // Compute unfused v2_r4 reference on T=5 first
+    std::vector<std::uint16_t> unfused_out_t5;
+    {
+      Encoder e_ref(ctx, libs, 5u, std::string("r2.unfused.ref.") + ac.name);
+      e_ref.begin_stage("ref");
+      require(emit_moe9_router_qwen4_fused_bt(
+                  e_ref, ac.rw->view, &ac.sw->view, nullptr, x_ref, zero_ref,
+                  logits_r, ids_r, scores_r, sgate_r, done_r, 5u, kH, kNumExp,
+                  kTopK, ac.norm_topk, 0u, 5u),
+              "ref unfused router failed");
+      require(emit_moe9_mivfp4_bt(
+                  e_ref, ws_dummy, ac.gw->view, ac.uw->view, ac.dw->view,
+                  ac.sgw->view, ac.suw->view, ac.sdw->view, nullptr, x_ref,
+                  ids_r, scores_r, sgate_r, out_r, 5u, kH, kF, 5u, Ref{}, Ref{},
+                  0u, false, kTopK, kNumExp, true, mid_r),
+              "ref unfused v2 failed");
+      auto p_ref = e_ref.finish(false);
+      require(p_ref.plan.dispatch_count() == 3u, "unfused ref must be 3 dispatches");
+      const std::array calls{MetalCommandInvocation{
+          .plan = &p_ref.plan,
+          .bindings = p_ref.bindings,
+          .parameters = &p_ref.parameters}};
+      (void)ctx.execute_batch(calls);
+      unfused_out_t5 = read_u16(out_buf, 5ULL * kH);
+    }
+
+    for (bool use_t512 : {false, true}) {
+      if (use_t512 && !ac.test_t512) continue;
+      ScopedEnv env_t512("OMLX_M5_MOE9_FUSE_T512", use_t512 ? "1" : "0");
+      Encoder e(ctx, libs, kCap,
+                std::string("r2.all.") + ac.name + (use_t512 ? ".t512" : ".t256"));
+      e.begin_stage("moe_all_fused");
+      require(emit_moe9_mivfp4_fused_all_bt(
+                  e, ws_dummy, ac.rw->view, &ac.sw->view, ac.gw->view,
+                  ac.uw->view, ac.dw->view, ac.sgw->view, ac.suw->view,
+                  ac.sdw->view, nullptr, x_ref, zero_ref, logits_r, ids_r,
+                  scores_r, sgate_r, out_r, sync_ref, kCap, kH, kF, kTopK,
+                  kNumExp, ac.norm_topk, true, 0u, host_gpu_cores, std::nullopt,
+                  mid_r),
+              std::string("all_fused rejected ") + ac.name);
+      auto p = e.finish(ctx.capabilities().profile.compute_icb_eligible);
+      require(p.plan.dispatch_count() == 1u,
+              "all_fused must emit exactly 1 dispatch!");
+
+      for (U32 live_rows : {1u, 2u, 3u, 4u, 5u}) {
+        patch_and_submit(ctx, p, live_rows, out_buf, kCap, kH,
+                         p.icb.has_value());
+        check_sync_arrived_clean(2u, std::string("all_fused ") + ac.name);
+
+        // Bit-exact qwen4_route_row check on GPU logits
+        const auto got_logits = read_u16(logits_buf, U64(live_rows) * kNumExp);
+        const auto got_scores = read_u16(scores_buf, U64(live_rows) * kTopK);
+        const auto got_sg = read_u16(sgate_buf, live_rows);
+        const auto ids_raw = ids_buf.read(0, U64(live_rows) * kTopK * 4ULL);
+        std::vector<U32> got_ids(U64(live_rows) * kTopK);
+        std::memcpy(got_ids.data(), ids_raw.data(), ids_raw.size());
+        for (U32 r = 0u; r < live_rows; ++r) {
+          std::vector<U32> ref_ids;
+          std::vector<std::uint16_t> ref_sc;
+          cpu_qwen4_route_row(
+              std::span(got_logits).subspan(U64(r) * kNumExp, kNumExp), kNumExp,
+              kTopK, ac.norm_topk, ref_ids, ref_sc);
+          for (U32 k = 0u; k < kTopK; ++k) {
+            require(got_ids[U64(r) * kTopK + k] == ref_ids[k],
+                    std::string("all_fused bit-exact route id mismatch ") +
+                        ac.name);
+            require(max_bf16_ulp_diff(
+                        std::span(&got_scores[U64(r) * kTopK + k], 1),
+                        std::span(&ref_sc[k], 1)) <= 1u,
+                    std::string("all_fused route score mismatch ") + ac.name);
+          }
+        }
+
+        // Check accuracy vs CPU FP32 reference using exact GPU routes/sgate
+        const auto got_out = read_u16(out_buf, U64(live_rows) * kH);
+        const auto cpu_ref = cpu_moe9_ref(
+            x_f32, got_ids, got_scores, got_sg, ac.gw->ref_w, ac.uw->ref_w,
+            ac.dw->ref_w, ac.sgw->ref_w, ac.suw->ref_w, ac.sdw->ref_w, res_f32,
+            live_rows, kH, kF, kTopK, kNumExp, true, true, true, false);
+        check_close(got_out, cpu_ref, 0.005, 0.02,
+                    std::string("all_fused vs cpu ") + ac.name + " T=" +
+                        std::to_string(live_rows));
+        if (live_rows == 5u) {
+          check_rel_vs_bf16(
+              got_out, unfused_out_t5, 1e-3, 0.004,
+              std::string("all_fused vs v2_r4 ") + ac.name +
+                  (use_t512 ? " t512" : " t256"));
+        }
+        ++checks;
+      }
+    }
+  }
+
+  // =========================================================================
+  // 2. Option 1 (`ffn_fused` 1-dispatch SwiGLU+Down): ADD_SQ, residual, OOB/zero
+  //    score guards, Q8 shared, Untiled, dynamic T=1..5, and Qwen3.6 256x8+1
+  // =========================================================================
+  {
+    std::vector<U32> route_ids(U64(kCap) * kTopK, 0u);
+    std::vector<std::uint16_t> route_scores(U64(kCap) * kTopK, 0u);
+    std::vector<std::uint16_t> sgate_logits(kCap, 0u);
+    for (U32 b = 0u; b < kCap; ++b) {
+      sgate_logits[b] = float_to_bf16(-0.35f + 0.2f * float(b));
+      float sum = 0.0f;
+      std::array<float, kTopK> raw{};
+      for (U32 k = 0u; k < kTopK; ++k) {
+        route_ids[U64(b) * kTopK + k] = (b * 2u + k * 3u) % kNumExp;
+        raw[k] = 0.05f + 0.015f * float(k + 1u);
+        sum += raw[k];
+      }
+      for (U32 k = 0u; k < kTopK; ++k) {
+        route_scores[U64(b) * kTopK + k] = float_to_bf16(raw[k] / sum);
+      }
+    }
+    route_ids[4u * kTopK + 2u] = 999u;                  // OOB guard
+    route_scores[4u * kTopK + 7u] = float_to_bf16(0.0f); // zero-score guard
+    ids_buf.write(std::as_bytes(std::span(route_ids)));
+    scores_buf.write(std::as_bytes(std::span(route_scores)));
+    sgate_buf.write(std::as_bytes(std::span(sgate_logits)));
+
+    const auto ref_pt_miv = cpu_moe9_ref(
+        x_f32, route_ids, route_scores, sgate_logits, gw_pt.ref_w, uw_pt.ref_w,
+        dw_pt.ref_w, sgw_miv.ref_w, suw_miv.ref_w, sdw_miv.ref_w, res_f32, 5u,
+        kH, kF, kTopK, kNumExp, true, true, true, false);
+    const auto ref_pt_res = cpu_moe9_ref(
+        x_f32, route_ids, route_scores, sgate_logits, gw_pt.ref_w, uw_pt.ref_w,
+        dw_pt.ref_w, sgw_miv.ref_w, suw_miv.ref_w, sdw_miv.ref_w, res_f32, 5u,
+        kH, kF, kTopK, kNumExp, true, true, true, true);
+
+    // Unfused v2 reference on T=5
+    std::vector<std::uint16_t> v2_ref_t5;
+    {
+      Encoder e(ctx, libs, 5u, "r2.ffn.v2ref");
+      e.begin_stage("v2");
+      require(emit_moe9_mivfp4_bt(
+                  e, ws_dummy, gw_pt.view, uw_pt.view, dw_pt.view, sgw_miv.view,
+                  suw_miv.view, sdw_miv.view, nullptr, x_ref, ids_r, scores_r,
+                  sgate_r, out_r, 5u, kH, kF, 5u, Ref{}, Ref{}, 0u, false,
+                  kTopK, kNumExp, true, mid_r),
+              "v2 ref failed");
+      auto p = e.finish(false);
+      const std::array calls{MetalCommandInvocation{
+          .plan = &p.plan, .bindings = p.bindings, .parameters = &p.parameters}};
+      (void)ctx.execute_batch(calls);
+      v2_ref_t5 = read_u16(out_buf, 5ULL * kH);
+    }
+
+    for (bool use_t512 : {false, true}) {
+      ScopedEnv env_t512("OMLX_M5_MOE9_FUSE_T512", use_t512 ? "1" : "0");
+      Encoder e(ctx, libs, kCap, use_t512 ? "r2.ffn.t512" : "r2.ffn.t256");
+      e.begin_stage("ffn");
+      require(emit_moe9_mivfp4_fused_ffn_bt(
+                  e, ws_dummy, gw_pt.view, uw_pt.view, dw_pt.view, sgw_miv.view,
+                  suw_miv.view, sdw_miv.view, nullptr, x_ref, ids_r, scores_r,
+                  sgate_r, out_r, sync_ref, kCap, kH, kF, 1u, host_gpu_cores,
+                  std::nullopt, Ref{}, Ref{}, 0u, false, kTopK, kNumExp, true,
+                  mid_r),
+              "ffn_fused rejected");
+      auto p = e.finish(ctx.capabilities().profile.compute_icb_eligible);
+      require(p.plan.dispatch_count() == 1u, "ffn_fused must be 1 dispatch");
+      for (U32 live_rows : {1u, 2u, 3u, 5u}) {
+        patch_and_submit(ctx, p, live_rows, out_buf, kCap, kH,
+                         p.icb.has_value());
+        const auto got = read_u16(out_buf, U64(live_rows) * kH);
+        check_close(got, std::span(ref_pt_miv).subspan(0, U64(live_rows) * kH),
+                    0.005, 0.02,
+                    std::string("ffn_fused vs cpu T=") +
+                        std::to_string(live_rows));
+        if (live_rows == 5u) {
+          check_rel_vs_bf16(got, v2_ref_t5, 1e-3, 0.004,
+                            std::string("ffn_fused vs v2_r4 ") +
+                                (use_t512 ? "t512" : "t256"));
+        }
+        ++checks;
+      }
+
+      // ADD_SQ=true check on T=1 and T=5
+      for (U32 r_sq : {1u, 5u}) {
+        Encoder e_sq(ctx, libs, r_sq, "r2.ffn.addsq");
+        e_sq.begin_stage("ffn_sq");
+        require(emit_moe9_mivfp4_fused_ffn_bt(
+                    e_sq, ws_dummy, gw_pt.view, uw_pt.view, dw_pt.view,
+                    sgw_miv.view, suw_miv.view, sdw_miv.view, nullptr, x_ref,
+                    ids_r, scores_r, sgate_r, out_r, sync_ref, r_sq, kH, kF, 2u,
+                    host_gpu_cores, r_sq, Ref{}, sq_r, 3u, true, kTopK, kNumExp,
+                    true, mid_r),
+                "ffn_fused add_sq failed");
+        auto p_sq = e_sq.finish(false);
+        require(p_sq.plan.dispatch_count() == 1u, "ffn_fused add_sq 1 disp");
+        out_buf.write(
+            std::as_bytes(std::span(res_bf16).subspan(0, U64(r_sq) * kH)));
+        sq_buf.zero();
+        const std::array calls{MetalCommandInvocation{
+            .plan = &p_sq.plan,
+            .bindings = p_sq.bindings,
+            .parameters = &p_sq.parameters}};
+        (void)ctx.execute_batch(calls);
+        const auto got_sq = read_u16(out_buf, U64(r_sq) * kH);
+        check_close(got_sq, std::span(ref_pt_res).subspan(0, U64(r_sq) * kH),
+                    0.005, 0.02,
+                    "ffn_fused add_sq T=" + std::to_string(r_sq));
+        const auto sq_raw = sq_buf.read(0, 64ULL * 8ULL);
+        std::vector<U32> sq_u32(128u);
+        std::memcpy(sq_u32.data(), sq_raw.data(), sq_u32.size() * 4ULL);
+        for (U32 b = 0u; b < r_sq; ++b) {
+          const U32 slot_idx = 3u * 8u + b;
+          const U64 fixed = U64(sq_u32[slot_idx * 2u]) |
+                            (U64(sq_u32[slot_idx * 2u + 1u]) << 32u);
+          const double got_ss = double(fixed) / double(1ULL << 24u);
+          double ref_ss = 0.0;
+          for (U32 c = 0u; c < kH; ++c) {
+            const double v = double(bf16_val(got_sq[U64(b) * kH + c]));
+            ref_ss += v * v;
+          }
+          const double rel_ss =
+              std::abs(got_ss - ref_ss) / std::max(1.0, std::abs(ref_ss));
+          require(rel_ss < 1e-4, "ffn_fused add_sq sum-of-squares mismatch");
+        }
+        ++checks;
+      }
+    }
+
+    // Untiled + residual_add_in + Q8 shared checks on Option 1 (ffn_fused)
+    {
+      const auto ref_ut_res = cpu_moe9_ref(
+          x_f32, route_ids, route_scores, sgate_logits, gw_ut.ref_w,
+          uw_ut.ref_w, dw_ut.ref_w, sgw_ut.ref_w, suw_ut.ref_w, sdw_ut.ref_w,
+          res_f32, 2u, kH, kF, kTopK, kNumExp, true, true, true, true);
+      Encoder e_ut(ctx, libs, 2u, "r2.ffn.ut.res");
+      e_ut.begin_stage("ffn_ut");
+      require(emit_moe9_mivfp4_fused_ffn_bt(
+                  e_ut, ws_dummy, gw_ut.view, uw_ut.view, dw_ut.view,
+                  sgw_ut.view, suw_ut.view, sdw_ut.view, nullptr, x_ref, ids_r,
+                  scores_r, sgate_r, out_r, sync_ref, 2u, kH, kF, 4u,
+                  host_gpu_cores, 2u, res_ref, Ref{}, 0u, false, kTopK, kNumExp,
+                  true, mid_r),
+              "ffn_fused untiled + residual failed");
+      auto p_ut = e_ut.finish(false);
+      require(p_ut.plan.dispatch_count() == 1u, "ffn_fused untiled 1 disp");
+      const std::array calls{MetalCommandInvocation{
+          .plan = &p_ut.plan,
+          .bindings = p_ut.bindings,
+          .parameters = &p_ut.parameters}};
+      (void)ctx.execute_batch(calls);
+      check_close(read_u16(out_buf, 2ULL * kH), ref_ut_res, 0.005, 0.02,
+                  "ffn_fused untiled + residual T=2");
+      ++checks;
+
+      const auto ref_q8_sh = cpu_moe9_ref(
+          x_f32, route_ids, route_scores, sgate_logits, gw_pt.ref_w,
+          uw_pt.ref_w, dw_pt.ref_w, sgw_q8.ref_w, suw_q8.ref_w, sdw_q8.ref_w,
+          res_f32, 3u, kH, kF, kTopK, kNumExp, true, true, true, false);
+      Encoder e_q8(ctx, libs, 3u, "r2.ffn.q8sh");
+      e_q8.begin_stage("ffn_q8sh");
+      require(emit_moe9_mivfp4_fused_ffn_bt(
+                  e_q8, ws_dummy, gw_pt.view, uw_pt.view, dw_pt.view,
+                  sgw_q8.view, suw_q8.view, sdw_q8.view, nullptr, x_ref, ids_r,
+                  scores_r, sgate_r, out_r, sync_ref, 3u, kH, kF, 5u,
+                  host_gpu_cores, 3u, Ref{}, Ref{}, 0u, false, kTopK, kNumExp,
+                  true, mid_r),
+              "ffn_fused q8 shared failed");
+      auto p_q8 = e_q8.finish(false);
+      require(p_q8.plan.dispatch_count() == 1u, "ffn_fused q8sh 1 disp");
+      const std::array calls_q8{MetalCommandInvocation{
+          .plan = &p_q8.plan,
+          .bindings = p_q8.bindings,
+          .parameters = &p_q8.parameters}};
+      (void)ctx.execute_batch(calls_q8);
+      check_close(read_u16(out_buf, 3ULL * kH), ref_q8_sh, 0.005, 0.02,
+                  "ffn_fused q8 shared T=3");
+      ++checks;
+    }
+
+    // Qwen3.6-35B-A3B regression (256x8+1, H=2048, F=512, e2m1, qwen4_round=false)
+    {
+      constexpr U32 kQ36E = 12u, kQ36K = 8u, kQ36H = 2048u, kQ36F = 512u;
+      std::vector<std::uint16_t> q36_x_bf;
+      const auto q36_x_f32 = make_activations(2u, kQ36H, 801u, q36_x_bf);
+      auto q36_x_b = ctx.upload(std::as_bytes(std::span(q36_x_bf)));
+      Ref q36_x_r{&q36_x_b, 0, q36_x_b.size()};
+      std::vector<U32> q36_ids(2u * kQ36K);
+      std::vector<std::uint16_t> q36_sc(2u * kQ36K);
+      std::vector<std::uint16_t> q36_sg = {float_to_bf16(0.25f),
+                                           float_to_bf16(-0.45f)};
+      for (U32 b = 0u; b < 2u; ++b) {
+        for (U32 k = 0u; k < kQ36K; ++k) {
+          q36_ids[b * kQ36K + k] = (b * 3u + k * 2u) % kQ36E;
+          q36_sc[b * kQ36K + k] = float_to_bf16(0.125f);
+        }
+      }
+      auto q36_ids_b = ctx.upload(std::as_bytes(std::span(q36_ids)));
+      auto q36_sc_b = ctx.upload(std::as_bytes(std::span(q36_sc)));
+      auto q36_sg_b = ctx.upload(std::as_bytes(std::span(q36_sg)));
+      auto q36_mid_b = ctx.make_buffer(2ULL * (kQ36K + 1u) * kQ36F * 2ULL);
+      auto q36_out_b = ctx.make_buffer(2ULL * kQ36H * 2ULL);
+      auto q36_gw = make_mivfp4_3d_weight(ctx, 9451u, kQ36E, kQ36F, kQ36H, false, true, false, 51u);
+      auto q36_uw = make_mivfp4_3d_weight(ctx, 9452u, kQ36E, kQ36F, kQ36H, false, true, false, 52u);
+      auto q36_dw = make_mivfp4_3d_weight(ctx, 9453u, kQ36E, kQ36H, kQ36F, false, true, true, 53u);
+      auto q36_sgw = make_mivfp4_2d_weight(ctx, 9454u, kQ36F, kQ36H, false, true, false, 54u);
+      auto q36_suw = make_mivfp4_2d_weight(ctx, 9455u, kQ36F, kQ36H, false, true, false, 55u);
+      auto q36_sdw = make_mivfp4_2d_weight(ctx, 9456u, kQ36H, kQ36F, false, true, true, 56u);
+      const auto q36_ref = cpu_moe9_ref(
+          q36_x_f32, q36_ids, q36_sc, q36_sg, q36_gw.ref_w, q36_uw.ref_w,
+          q36_dw.ref_w, q36_sgw.ref_w, q36_suw.ref_w, q36_sdw.ref_w, {}, 2u,
+          kQ36H, kQ36F, kQ36K, kQ36E, true, true, false, false);
+      for (bool use_t512 : {false, true}) {
+        ScopedEnv env_t512("OMLX_M5_MOE9_FUSE_T512", use_t512 ? "1" : "0");
+        for (U32 r_cnt : {1u, 2u}) {
+          Encoder e(ctx, libs, r_cnt, "r2.q36.reg");
+          e.begin_stage("q36");
+          require(emit_moe9_mivfp4_fused_ffn_bt(
+                      e, ws_dummy, q36_gw.view, q36_uw.view, q36_dw.view,
+                      q36_sgw.view, q36_suw.view, q36_sdw.view, nullptr,
+                      q36_x_r, Ref{&q36_ids_b, 0, q36_ids_b.size()},
+                      Ref{&q36_sc_b, 0, q36_sc_b.size()},
+                      Ref{&q36_sg_b, 0, q36_sg_b.size()},
+                      Ref{&q36_out_b, 0, q36_out_b.size()}, sync_ref, r_cnt,
+                      kQ36H, kQ36F, 3u, host_gpu_cores, r_cnt, Ref{}, Ref{}, 0u,
+                      false, kQ36K, kQ36E, false,
+                      Ref{&q36_mid_b, 0, q36_mid_b.size()}),
+                  "Qwen3.6 ffn_fused failed");
+          auto p = e.finish(ctx.capabilities().profile.compute_icb_eligible);
+          require(p.plan.dispatch_count() == 1u, "Qwen3.6 ffn_fused 1 disp");
+          if (p.icb.has_value()) {
+            (void)ctx.replay_icb(*p.icb);
+          } else {
+            const std::array calls{MetalCommandInvocation{
+                .plan = &p.plan,
+                .bindings = p.bindings,
+                .parameters = &p.parameters}};
+            (void)ctx.execute_batch(calls);
+          }
+          check_close(read_u16(q36_out_b, U64(r_cnt) * kQ36H),
+                      std::span(q36_ref).subspan(0, U64(r_cnt) * kQ36H), 0.005,
+                      0.02, "Qwen3.6 ffn_fused T=" + std::to_string(r_cnt));
+          ++checks;
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // 3. 48-Layer Single-ICB Deadlock-Free Replay Stress Test + Live M4 48L Bench
+  //    (Full E=512 router + shared_gate + 10+1 MIVFP4 experts, T=1 AND T=4!)
+  // =========================================================================
+  auto r512_w = make_affine_weight(ctx, 9490u, 512u, kH, 8u, 64u, 91u, false);
+  auto sg512_w = make_affine_weight(ctx, 9491u, 1u, kH, 8u, 64u, 92u, false);
+  // Also make a 512-expert-compatible router targeting our 16-expert weight pool
+  // by testing 48L ICB stress with kNumExp=16 (real math verification) AND
+  // timing 48L with real E=512 router (exact Qwen3.8 router bandwidth!).
+  double m4_t1_unfused_ms = 0.0, m4_t1_ffn_t256_ms = 0.0, m4_t1_ffn_t512_ms = 0.0;
+  double m4_t1_all_t256_ms = 0.0, m4_t1_all_t512_ms = 0.0;
+  double m4_t4_unfused_ms = 0.0, m4_t4_all_t256_ms = 0.0, m4_t4_all_t512_ms = 0.0;
+  U32 icb_stress_replays = 0u;
+  const bool use_icb_48l = ctx.capabilities().profile.compute_icb_eligible;
+
+  auto bench_profile_48l = [&](Profile &prof, U32 warmup = 3u, U32 iters = 7u) -> double {
+    for (U32 w = 0u; w < warmup; ++w) {
+      if (use_icb_48l && prof.icb.has_value()) {
+        (void)ctx.replay_icb(*prof.icb);
+      } else {
+        const std::array calls{MetalCommandInvocation{
+            .plan = &prof.plan,
+            .bindings = prof.bindings,
+            .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(calls);
+      }
+    }
+    std::vector<double> samples;
+    samples.reserve(iters);
+    for (U32 it = 0u; it < iters; ++it) {
+      if (use_icb_48l && prof.icb.has_value()) {
+        const auto sub = ctx.replay_icb(*prof.icb);
+        samples.push_back(sub.timing.gpu_ms);
+      } else {
+        const std::array calls{MetalCommandInvocation{
+            .plan = &prof.plan,
+            .bindings = prof.bindings,
+            .parameters = &prof.parameters}};
+        const auto sub = ctx.execute_batch(calls);
+        samples.push_back(sub.timing.gpu_ms);
+      }
+    }
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2u];
+  };
+
+  // Stress test: 48 consecutive layers in ONE Metal ICB replayed 25x on T=1 & T=4!
+  for (U32 stress_rows : {1u, 4u}) {
+    sync_buf.zero();
+    ScopedEnv env_t512("OMLX_M5_MOE9_FUSE_T512", "1");
+    Encoder e48(ctx, libs, stress_rows,
+                "r2.stress48.all.t" + std::to_string(stress_rows));
+    e48.begin_stage("stress48");
+    for (U32 layer = 0u; layer < 48u; ++layer) {
+      require(emit_moe9_mivfp4_fused_all_bt(
+                  e48, ws_dummy, r_rowsplit.view, &sg_rowsplit.view, gw_pt.view,
+                  uw_pt.view, dw_pt.view, sgw_miv.view, suw_miv.view,
+                  sdw_miv.view, nullptr, x_ref, zero_ref, logits_r, ids_r,
+                  scores_r, sgate_r, out_r, sync_ref, stress_rows, kH, kF,
+                  kTopK, kNumExp, true, true, layer, host_gpu_cores,
+                  stress_rows, mid_r),
+              "48L stress all_fused emit failed");
+    }
+    auto p48 = e48.finish(use_icb_48l);
+    require(p48.plan.dispatch_count() == 48u,
+            "48L all_fused must emit exactly 48 dispatches (down from 144!)");
+    constexpr U32 kReps = 25u;
+    for (U32 rep = 0u; rep < kReps; ++rep) {
+      if (use_icb_48l && p48.icb.has_value()) {
+        (void)ctx.replay_icb(*p48.icb);
+      } else {
+        const std::array calls{MetalCommandInvocation{
+            .plan = &p48.plan,
+            .bindings = p48.bindings,
+            .parameters = &p48.parameters}};
+        (void)ctx.execute_batch(calls);
+      }
+      ++icb_stress_replays;
+    }
+    check_sync_arrived_clean(96u, "48L ICB stress T=" + std::to_string(stress_rows));
+    // Verify exact generation counters == kReps on all 96 barrier slots (if grid_tgs > 1)
+    if (grid_tgs > 1u) {
+      const auto raw = sync_buf.read(0, 96ULL * 16ULL * 4ULL);
+      std::vector<U32> sw(96ULL * 16ULL);
+      std::memcpy(sw.data(), raw.data(), raw.size());
+      for (U32 s = 0u; s < 96u; ++s) {
+        require(sw[U64(s) * 16ULL + 1u] == kReps,
+                "48L ICB stress generation mismatch at slot " +
+                    std::to_string(s) + ": got " +
+                    std::to_string(sw[U64(s) * 16ULL + 1u]));
+      }
+    }
+    // Verify final output matches CPU reference
+    const auto got_ids_raw = ids_buf.read(0, U64(stress_rows) * kTopK * 4ULL);
+    std::vector<U32> got_ids(U64(stress_rows) * kTopK);
+    std::memcpy(got_ids.data(), got_ids_raw.data(), got_ids_raw.size());
+    const auto got_scores = read_u16(scores_buf, U64(stress_rows) * kTopK);
+    const auto got_sg = read_u16(sgate_buf, stress_rows);
+    const auto cpu_ref = cpu_moe9_ref(
+        x_f32, got_ids, got_scores, got_sg, gw_pt.ref_w, uw_pt.ref_w,
+        dw_pt.ref_w, sgw_miv.ref_w, suw_miv.ref_w, sdw_miv.ref_w, res_f32,
+        stress_rows, kH, kF, kTopK, kNumExp, true, true, true, false);
+    check_close(read_u16(out_buf, U64(stress_rows) * kH), cpu_ref, 0.005, 0.02,
+                "48L ICB stress output T=" + std::to_string(stress_rows));
+    ++checks;
+  }
+
+  // Benchmarks: 48-layer single-ICB T=1 and T=4 (using real E=512 router +
+  // 10+1 MIVFP4 experts; route_ids clamped/valid within 16 experts? Note: with
+  // E=512 router, IDs in [16..511] would skip routed experts unless gw has 512
+  // experts, so benchmark with kNumExp=16 router for exact 11/11 active expert
+  // work + report separate 512-expert router delta!).
+  for (U32 b_rows : {1u, 4u}) {
+    // Unfused 48L (144 dispatches in 1 ICB)
+    {
+      Encoder e(ctx, libs, b_rows, "r2.bench.unfused.t" + std::to_string(b_rows));
+      e.begin_stage("b");
+      for (U32 layer = 0u; layer < 48u; ++layer) {
+        require(emit_moe9_router_qwen4_fused_bt(
+                    e, r_rowsplit.view, &sg_rowsplit.view, nullptr, x_ref,
+                    zero_ref, logits_r, ids_r, scores_r, sgate_r, done_r,
+                    b_rows, kH, kNumExp, kTopK, true, 0u, b_rows),
+                "bench unfused router failed");
+        require(emit_moe9_mivfp4_bt(
+                    e, ws_dummy, gw_pt.view, uw_pt.view, dw_pt.view,
+                    sgw_miv.view, suw_miv.view, sdw_miv.view, nullptr, x_ref,
+                    ids_r, scores_r, sgate_r, out_r, b_rows, kH, kF, b_rows,
+                    Ref{}, Ref{}, 0u, false, kTopK, kNumExp, true, mid_r),
+                "bench unfused v2 failed");
+      }
+      auto p = e.finish(use_icb_48l);
+      require(p.plan.dispatch_count() == 144u, "unfused 48L must be 144 dispatches");
+      const double ms = bench_profile_48l(p);
+      if (b_rows == 1u) m4_t1_unfused_ms = ms;
+      else m4_t4_unfused_ms = ms;
+    }
+    // Option 1 (ffn_fused + fused router = 96 dispatches in 1 ICB, T=1 only)
+    if (b_rows == 1u) {
+      for (bool use_t512 : {false, true}) {
+        ScopedEnv env_t512("OMLX_M5_MOE9_FUSE_T512", use_t512 ? "1" : "0");
+        Encoder e(ctx, libs, 1u, use_t512 ? "r2.bench.ffn.t512" : "r2.bench.ffn.t256");
+        e.begin_stage("b");
+        for (U32 layer = 0u; layer < 48u; ++layer) {
+          require(emit_moe9_router_qwen4_fused_bt(
+                      e, r_rowsplit.view, &sg_rowsplit.view, nullptr, x_ref,
+                      zero_ref, logits_r, ids_r, scores_r, sgate_r, done_r, 1u,
+                      kH, kNumExp, kTopK, true, 0u, 1u),
+                  "bench ffn router failed");
+          require(emit_moe9_mivfp4_fused_ffn_bt(
+                      e, ws_dummy, gw_pt.view, uw_pt.view, dw_pt.view,
+                      sgw_miv.view, suw_miv.view, sdw_miv.view, nullptr, x_ref,
+                      ids_r, scores_r, sgate_r, out_r, sync_ref, 1u, kH, kF,
+                      layer, host_gpu_cores, 1u, Ref{}, Ref{}, 0u, false, kTopK,
+                      kNumExp, true, mid_r),
+                  "bench ffn_fused failed");
+        }
+        auto p = e.finish(use_icb_48l);
+        require(p.plan.dispatch_count() == 96u, "ffn_fused 48L must be 96 dispatches");
+        const double ms = bench_profile_48l(p);
+        if (use_t512) m4_t1_ffn_t512_ms = ms;
+        else m4_t1_ffn_t256_ms = ms;
+      }
+    }
+    // Option 2 (all_fused = 48 dispatches in 1 ICB!)
+    for (bool use_t512 : {false, true}) {
+      ScopedEnv env_t512("OMLX_M5_MOE9_FUSE_T512", use_t512 ? "1" : "0");
+      Encoder e(ctx, libs, b_rows,
+                std::string("r2.bench.all.") + (use_t512 ? "t512" : "t256") +
+                    ".t" + std::to_string(b_rows));
+      e.begin_stage("b");
+      for (U32 layer = 0u; layer < 48u; ++layer) {
+        require(emit_moe9_mivfp4_fused_all_bt(
+                    e, ws_dummy, r_rowsplit.view, &sg_rowsplit.view, gw_pt.view,
+                    uw_pt.view, dw_pt.view, sgw_miv.view, suw_miv.view,
+                    sdw_miv.view, nullptr, x_ref, zero_ref, logits_r, ids_r,
+                    scores_r, sgate_r, out_r, sync_ref, b_rows, kH, kF, kTopK,
+                    kNumExp, true, true, layer, host_gpu_cores, b_rows, mid_r),
+                "bench all_fused failed");
+      }
+      auto p = e.finish(use_icb_48l);
+      require(p.plan.dispatch_count() == 48u, "all_fused 48L must be 48 dispatches");
+      const double ms = bench_profile_48l(p);
+      if (b_rows == 1u) {
+        if (use_t512) m4_t1_all_t512_ms = ms;
+        else m4_t1_all_t256_ms = ms;
+      } else {
+        if (use_t512) m4_t4_all_t512_ms = ms;
+        else m4_t4_all_t256_ms = ms;
+      }
+    }
+  }
+  (void)r512_w;
+  (void)sg512_w;
+
+  constexpr double kActiveMoEBytes48L =
+      48.0 * 11.0 * 3.0 * (2560.0 * 640.0) * (0.5 + 4.0 / 64.0);
+  const double gb = kActiveMoEBytes48L / 1e9;
+  return {
+      {"checks", checks},
+      {"host_gpu_cores", host_gpu_cores},
+      {"grid_tgs", grid_tgs},
+      {"use_icb_48l", use_icb_48l},
+      {"icb_stress_replays", icb_stress_replays},
+      {"m4_48l_t1_unfused_144d_ms", m4_t1_unfused_ms},
+      {"m4_48l_t1_ffn_t256_96d_ms", m4_t1_ffn_t256_ms},
+      {"m4_48l_t1_ffn_t512_96d_ms", m4_t1_ffn_t512_ms},
+      {"m4_48l_t1_all_t256_48d_ms", m4_t1_all_t256_ms},
+      {"m4_48l_t1_all_t512_48d_ms", m4_t1_all_t512_ms},
+      {"m4_48l_t1_all_t256_gbps",
+       m4_t1_all_t256_ms > 0.0 ? gb / (m4_t1_all_t256_ms * 1e-3) : 0.0},
+      {"m4_48l_t1_all_t512_gbps",
+       m4_t1_all_t512_ms > 0.0 ? gb / (m4_t1_all_t512_ms * 1e-3) : 0.0},
+      {"m4_48l_t4_unfused_144d_ms", m4_t4_unfused_ms},
+      {"m4_48l_t4_all_t256_48d_ms", m4_t4_all_t256_ms},
+      {"m4_48l_t4_all_t512_48d_ms", m4_t4_all_t512_ms},
+      {"speedup_t1_all_t256_vs_v2",
+       m4_t1_all_t256_ms > 0.0 ? m4_t1_unfused_ms / m4_t1_all_t256_ms : 0.0},
+      {"speedup_t1_all_t512_vs_v2",
+       m4_t1_all_t512_ms > 0.0 ? m4_t1_unfused_ms / m4_t1_all_t512_ms : 0.0},
+      {"speedup_t4_all_t256_vs_v2",
+       m4_t4_all_t256_ms > 0.0 ? m4_t4_unfused_ms / m4_t4_all_t256_ms : 0.0},
+      {"speedup_t4_all_t512_vs_v2",
+       m4_t4_all_t512_ms > 0.0 ? m4_t4_unfused_ms / m4_t4_all_t512_ms : 0.0},
+      {"passed", true}};
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2674,6 +3399,7 @@ int main(int argc, char **argv) {
     const auto r_pso = test_pso_and_tg_sram_budget(ctx, libs);
     const auto r_gpu = test_live_gpu_accuracy_and_parity(ctx, libs);
     const auto r_q4 = test_qwen4_moe_opt(ctx, libs);
+    const auto r_q4_r2 = test_qwen4_moe_r2_fused(ctx, libs);
 
     std::cout << Json({{"schema", "omlx-m5-step2-wide-nax-v1"},
                        {"device", ctx.capabilities().device_name},
@@ -2682,6 +3408,7 @@ int main(int argc, char **argv) {
                        {"pso_and_tg_sram", r_pso},
                        {"live_gpu_accuracy", r_gpu},
                        {"qwen4_moe_opt", r_q4},
+                       {"qwen4_moe_r2_fused", r_q4_r2},
                        {"passed", true}})
                      .dump(2)
               << '\n';

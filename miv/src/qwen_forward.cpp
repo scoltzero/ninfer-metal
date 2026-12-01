@@ -8682,6 +8682,22 @@ public:
         } else if (has_sq_in) {
           normalize(e, block.get("post_attention_norm"), hidden, norm);
         }
+        const bool fuse_sq_t1 =
+            (io_sq_slot != nullptr && out_sq_slot.has_value() &&
+             rms_sq_buf.buffer != nullptr);
+        if (config.is_qwen4_exp && is_m9_miv && !trace_routes &&
+            !gw.has_fwht64() && !fuse_sq_t1 &&
+            emit_moe9_mivfp4_fused_all_bt(
+                e, moe_nax_ws, rw, &sgate_w, gw, uw, dw, sgw, suw, sdw,
+                affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
+                zero, router, route_ids, route_scores, shared_gate, delta,
+                moe_nax_ws.fused_sync, 1U, h, f, top_k, num_exp,
+                config.norm_topk_prob, /*qwen4_round=*/true, layer_index,
+                silicon_tuning.gpu_cores, explicit_t, expert_output)) {
+          if (io_sq_slot != nullptr)
+            *io_sq_slot = std::nullopt;
+          return;
+        }
         if (config.is_qwen4_exp) {
           if (!emit_moe9_router_qwen4_fused_bt(
                   e, rw, &sgate_w,
@@ -8742,25 +8758,40 @@ public:
             detail::forward::emit_fwht64_bf16(e, norm, fwht_scratch, h, 1U);
             m9_in = fwht_scratch;
           }
-          const bool fuse_sq =
-              (io_sq_slot != nullptr && out_sq_slot.has_value() &&
-               rms_sq_buf.buffer != nullptr);
+          const bool fuse_sq = fuse_sq_t1;
           if (fuse_sq &&
-              emit_moe9_mivfp4_bt(
-                  e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
-                  affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
-                  route_ids, route_scores, shared_gate, hidden, 1U, h, f,
-                  explicit_t, Ref{}, rms_sq_buf, *out_sq_slot,
-                  /*fuse_add_sq=*/true, top_k, num_exp, config.is_qwen4_exp,
-                  expert_output)) {
+              (emit_moe9_mivfp4_fused_ffn_bt(
+                   e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
+                   affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
+                   route_ids, route_scores, shared_gate, hidden,
+                   moe_nax_ws.fused_sync, 1U, h, f, layer_index,
+                   silicon_tuning.gpu_cores, explicit_t, Ref{}, rms_sq_buf,
+                   *out_sq_slot, /*fuse_add_sq=*/true, top_k, num_exp,
+                   config.is_qwen4_exp, expert_output) ||
+               emit_moe9_mivfp4_bt(
+                   e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
+                   affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
+                   route_ids, route_scores, shared_gate, hidden, 1U, h, f,
+                   explicit_t, Ref{}, rms_sq_buf, *out_sq_slot,
+                   /*fuse_add_sq=*/true, top_k, num_exp, config.is_qwen4_exp,
+                   expert_output))) {
             *io_sq_slot = out_sq_slot;
           } else {
-            (void)emit_moe9_mivfp4_bt(
-                e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
-                affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
-                route_ids, route_scores, shared_gate, delta, 1U, h, f,
-                explicit_t, Ref{}, Ref{}, 0u, false, top_k, num_exp,
-                config.is_qwen4_exp, expert_output);
+            if (!emit_moe9_mivfp4_fused_ffn_bt(
+                    e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
+                    affine_nax_active() ? affine_nax_cache.get() : nullptr,
+                    m9_in, route_ids, route_scores, shared_gate, delta,
+                    moe_nax_ws.fused_sync, 1U, h, f, layer_index,
+                    silicon_tuning.gpu_cores, explicit_t, Ref{}, Ref{}, 0u,
+                    false, top_k, num_exp, config.is_qwen4_exp,
+                    expert_output)) {
+              (void)emit_moe9_mivfp4_bt(
+                  e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
+                  affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
+                  route_ids, route_scores, shared_gate, delta, 1U, h, f,
+                  explicit_t, Ref{}, Ref{}, 0u, false, top_k, num_exp,
+                  config.is_qwen4_exp, expert_output);
+            }
             if (io_sq_slot != nullptr)
               *io_sq_slot = std::nullopt;
           }
@@ -8845,6 +8876,22 @@ public:
           normalize(e, block.get("post_attention_norm"), hidden, norm,
                     explicit_t);
         }
+        const bool fuse_sq_bt =
+            (io_sq_slot != nullptr && out_sq_slot.has_value() &&
+             rms_sq_buf.buffer != nullptr);
+        if (config.is_qwen4_exp && is_m9_miv_bt && !trace_routes &&
+            !gw.has_fwht64() && !fuse_sq_bt &&
+            emit_moe9_mivfp4_fused_all_bt(
+                e, moe_nax_ws, rw, &sgate_w, gw, uw, dw, sgw, suw, sdw,
+                affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
+                zero, router, route_ids, route_scores, shared_gate, delta,
+                moe_nax_ws.fused_sync, t, h, f, top_k, num_exp,
+                config.norm_topk_prob, /*qwen4_round=*/true, layer_index,
+                silicon_tuning.gpu_cores, explicit_t, expert_output)) {
+          if (io_sq_slot != nullptr)
+            *io_sq_slot = std::nullopt;
+          return;
+        }
         if (config.is_qwen4_exp) {
           if (!emit_moe9_router_qwen4_fused_bt(
                   e, rw, &sgate_w,
@@ -8879,25 +8926,40 @@ public:
                                               explicit_t);
             m9_in = fwht_scratch;
           }
-          const bool fuse_sq =
-              (io_sq_slot != nullptr && out_sq_slot.has_value() &&
-               rms_sq_buf.buffer != nullptr);
+          const bool fuse_sq = fuse_sq_bt;
           if (fuse_sq &&
-              emit_moe9_mivfp4_bt(
-                  e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
-                  affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
-                  route_ids, route_scores, shared_gate, hidden, t, h, f,
-                  explicit_t, Ref{}, rms_sq_buf, *out_sq_slot,
-                  /*fuse_add_sq=*/true, top_k, num_exp, config.is_qwen4_exp,
-                  expert_output)) {
+              (emit_moe9_mivfp4_fused_ffn_bt(
+                   e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
+                   affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
+                   route_ids, route_scores, shared_gate, hidden,
+                   moe_nax_ws.fused_sync, t, h, f, layer_index,
+                   silicon_tuning.gpu_cores, explicit_t, Ref{}, rms_sq_buf,
+                   *out_sq_slot, /*fuse_add_sq=*/true, top_k, num_exp,
+                   config.is_qwen4_exp, expert_output) ||
+               emit_moe9_mivfp4_bt(
+                   e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
+                   affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
+                   route_ids, route_scores, shared_gate, hidden, t, h, f,
+                   explicit_t, Ref{}, rms_sq_buf, *out_sq_slot,
+                   /*fuse_add_sq=*/true, top_k, num_exp, config.is_qwen4_exp,
+                   expert_output))) {
             *io_sq_slot = out_sq_slot;
           } else {
-            (void)emit_moe9_mivfp4_bt(
-                e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
-                affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
-                route_ids, route_scores, shared_gate, delta, t, h, f,
-                explicit_t, Ref{}, Ref{}, 0u, false, top_k, num_exp,
-                config.is_qwen4_exp, expert_output);
+            if (!emit_moe9_mivfp4_fused_ffn_bt(
+                    e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
+                    affine_nax_active() ? affine_nax_cache.get() : nullptr,
+                    m9_in, route_ids, route_scores, shared_gate, delta,
+                    moe_nax_ws.fused_sync, t, h, f, layer_index,
+                    silicon_tuning.gpu_cores, explicit_t, Ref{}, Ref{}, 0u,
+                    false, top_k, num_exp, config.is_qwen4_exp,
+                    expert_output)) {
+              (void)emit_moe9_mivfp4_bt(
+                  e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
+                  affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
+                  route_ids, route_scores, shared_gate, delta, t, h, f,
+                  explicit_t, Ref{}, Ref{}, 0u, false, top_k, num_exp,
+                  config.is_qwen4_exp, expert_output);
+            }
             if (io_sq_slot != nullptr)
               *io_sq_slot = std::nullopt;
           }

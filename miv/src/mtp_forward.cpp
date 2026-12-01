@@ -3133,6 +3133,17 @@ public:
                         shared_gate_proj, shared_up_proj, shared_down_proj,
                         mtp_affine_cache.get(), rows, h, f, shared_f, top,
                         experts, get("expert_output"))) {
+      if (!moe_gate.has_fwht64() &&
+          emit_moe9_mivfp4_fused_all_bt(
+              e, moe_nax_ws, moe_router, &shared_expert_gate, moe_gate, moe_up,
+              moe_down, shared_gate_proj, shared_up_proj, shared_down_proj,
+              mtp_affine_cache.get(), get("norm"), get("zero"), get("router"),
+              get("route_ids"), get("route_scores"), get("shared_gate"),
+              get("delta"), moe_nax_ws.fused_sync, rows, h, f, top, experts,
+              config.norm_topk_prob, /*qwen4_round=*/true, /*layer_slot=*/0U,
+              gpu_cores, m9_explicit_t, get("expert_output"))) {
+        return;
+      }
       bool fused_sgate = false;
       if (!emit_moe9_router_qwen4_fused_bt(
               e, moe_router, &shared_expert_gate, mtp_affine_cache.get(),
@@ -3160,7 +3171,15 @@ public:
                                           explicit_t);
         m9_in = fwht_scratch;
       }
-      if (emit_moe9_mivfp4_bt(
+      if (emit_moe9_mivfp4_fused_ffn_bt(
+              e, moe_nax_ws, moe_gate, moe_up, moe_down, shared_gate_proj,
+              shared_up_proj, shared_down_proj, mtp_affine_cache.get(), m9_in,
+              get("route_ids"), get("route_scores"), get("shared_gate"),
+              get("delta"), moe_nax_ws.fused_sync, rows, h, f,
+              /*layer_slot=*/0U, gpu_cores, m9_explicit_t, Ref{}, Ref{}, 0u,
+              /*fuse_add_sq=*/false, top, experts, /*qwen4_round=*/true,
+              get("expert_output")) ||
+          emit_moe9_mivfp4_bt(
               e, moe_nax_ws, moe_gate, moe_up, moe_down, shared_gate_proj,
               shared_up_proj, shared_down_proj, mtp_affine_cache.get(), m9_in,
               get("route_ids"), get("route_scores"), get("shared_gate"),
