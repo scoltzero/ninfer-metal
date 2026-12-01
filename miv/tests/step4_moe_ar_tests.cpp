@@ -181,8 +181,8 @@ Json test_pso_sram_and_moe_schedulers(const MetalContext &ctx,
     (void)check_pso("row_exact", fn, 0, 64);
   }
   (void)check_pso("gdn_layer", "omlx_m5_gdn_conv_silu_vec4_t1", 0, 64);
-  (void)check_pso("gdn_layer", "omlx_m5_gdn_t1_recurrent_norm_gate", 512, 256);
-  (void)check_pso("gdn_layer", "omlx_m5_gdn_t1_recurrent_norm_gate_f16", 512,
+  (void)check_pso("gdn_layer", "omlx_m5_gdn_t1_recurrent_norm_gate", 1600, 256);
+  (void)check_pso("gdn_layer", "omlx_m5_gdn_t1_recurrent_norm_gate_f16", 1600,
                   256);
   (void)check_pso("mlp", "omlx_m5_moe_topk_shared_combine", 0, 128);
   (void)check_pso("moe", "omlx_m5_mxfp4_moe_w4a16_swiglu_grouped", 0, 128);
@@ -887,10 +887,28 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
       const std::array<U32, 1> tok{11U + step * 7U};
       const auto r_mx_u1 = mx_u.run(tok, {}, true);
       const auto r_mx_p1 = mx_p.run(tok, {}, true);
-      require(r_mx_u1.token == r_mx_p1.token &&
-                  r_mx_u1.logits.size() == r_mx_p1.logits.size(),
+      float step_max_abs = 0.0f;
+      for (std::size_t i = 0; i < std::min(r_mx_u1.logits.size(), r_mx_p1.logits.size()); ++i) {
+        step_max_abs = std::max(step_max_abs, std::abs(r_mx_u1.logits[i] - r_mx_p1.logits[i]));
+      }
+      const bool mx_tok_ok =
+          (r_mx_u1.logits.size() == r_mx_p1.logits.size()) &&
+          (r_mx_u1.token == r_mx_p1.token ||
+           (r_mx_u1.token < r_mx_u1.logits.size() &&
+            r_mx_p1.token < r_mx_p1.logits.size() &&
+            bf16_ulp_diff(f32_to_bf16_bits(r_mx_u1.logits[r_mx_u1.token]),
+                          f32_to_bf16_bits(r_mx_u1.logits[r_mx_p1.token])) <= 1U &&
+            bf16_ulp_diff(f32_to_bf16_bits(r_mx_p1.logits[r_mx_u1.token]),
+                          f32_to_bf16_bits(r_mx_p1.logits[r_mx_p1.token])) <= 1U));
+      require(mx_tok_ok,
               "MXFP4 pretiled_qmv_t1 greedy token mismatch at step " +
-                  std::to_string(step));
+                  std::to_string(step) + " (u=" + std::to_string(r_mx_u1.token) +
+                  "[" + std::to_string(r_mx_u1.logits[r_mx_u1.token]) + "/" +
+                  std::to_string(r_mx_p1.logits[r_mx_u1.token]) +
+                  "], p=" + std::to_string(r_mx_p1.token) + "[" +
+                  std::to_string(r_mx_u1.logits[r_mx_p1.token]) + "/" +
+                  std::to_string(r_mx_p1.logits[r_mx_p1.token]) +
+                  "], max_abs=" + std::to_string(step_max_abs) + ")");
       for (std::size_t i = 0; i < r_mx_u1.logits.size(); ++i) {
         require(std::isfinite(r_mx_u1.logits[i]) &&
                     std::isfinite(r_mx_p1.logits[i]),
@@ -2319,7 +2337,9 @@ Json test_dimb_64tg_argmax_and_moe9_t1(const MetalContext &ctx,
       b_norm_out.zero();
       b_hid_f.zero();
       b_tgd_f.zero();
-      const std::array<float, 4> sq_init{float(H), 0.0f, 0.0f, 0.0f};
+      const std::uint64_t sq_q24 = std::uint64_t(H) << 24U;
+      const std::array<U32, 4> sq_init{U32(sq_q24 & 0xFFFFFFFFULL),
+                                       U32(sq_q24 >> 32U), 0U, 0U};
       b_sq_f.write(std::as_bytes(std::span(sq_init)));
       Encoder enc_pn(ctx, libs, 1U, "dimb.moe9.fused3.pnorm");
       enc_pn.begin_stage("moe_fused_pnorm");

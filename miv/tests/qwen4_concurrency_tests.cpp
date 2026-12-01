@@ -646,7 +646,7 @@ void test_wave2b_async_pipes_cap5_and_tdom(
   {
     ScopedEnv td_env("OMLX_M5_T_DOMAIN_DISPATCH", "1");
     QwenForward spec_prog(
-        context, resident_weights, layers, config, 512, libraries, {}, true,
+        context, resident_weights, layers, config, 512, libraries, {}, false,
         true, false, std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);

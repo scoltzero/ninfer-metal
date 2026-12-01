@@ -827,6 +827,14 @@ void test_nax_eligibility_and_memory_plan() {
   require(!affine_nax_weight_eligible(bad_k),
           "in_features=96 (not % 64) must be rejected");
 
+  MaterializedWeightView tiny_router = hc_up_rs;
+  tiny_router.parent_shape = {256, 128};
+  tiny_router.row_count = 256;
+  tiny_router.in_features = 128;
+  tiny_router.padded_k = 128;
+  require(!affine_nax_weight_eligible(tiny_router),
+          "Q8/G64 in_features=128 (< 256) must stay off wide BF16 NAX");
+
   // Verify odd groups=5 (k=320) picks sk=1, while k=2560 keeps sk=8!
   require(affine_nax_split_k(10240u, 320u, 8u) == 1u,
           "k=320 (groups=5) should use sk=1");
