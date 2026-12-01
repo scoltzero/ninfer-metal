@@ -180,6 +180,15 @@ inline vec<bfloat, 8> gdn_load_frag_tg_swiz64(
   return vec<bfloat, 8>(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
 }
 
+// Explicit RNE keeps intermediate BF16 rounding visible to the Metal compiler
+// (matches `gdn_round_bf16` in `gdn_layer.metal` for Qwen4 L2 Q/K norm parity).
+GDN_NAX_ALWAYS_INLINE
+inline float gdn_chunk_round_bf16(float x) {
+  uint u = as_type<uint>(x);
+  return as_type<float>((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+}
+
+template <bool RoundConv = false>
 GDN_NAX_ALWAYS_INLINE
 inline bfloat gdn_eval_conv_silu_scalar(
     device const bfloat *qkv,
@@ -204,6 +213,9 @@ inline bfloat gdn_eval_conv_silu_scalar(
         inp,
         float(conv_weight[ulong(channel) * ulong(conv_kernel) + ulong(tap)]),
         sum);
+  }
+  if constexpr (RoundConv) {
+    sum = float(bfloat(sum));
   }
   return bfloat(sum / (1.0f + exp(-sum)));
 }
@@ -255,7 +267,7 @@ inline float gdn_read_qkv_or_hist_scalar(
              : float(qkv[ulong(uint(src_tok)) * ulong(conv_width) + ulong(ch)]);
 }
 
-template <uint NumSg, uint Rows>
+template <uint NumSg, uint Rows, bool RoundConv = false>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_stage_conv_silu_128(
     device const bfloat *qkv,
@@ -294,6 +306,9 @@ inline void gdn_stage_conv_silu_128(
         sum = fma(xm2, w1, sum);
         sum = fma(xm1, w2, sum);
         sum = fma(xcur, w3, sum);
+        if constexpr (RoundConv) {
+          sum = float4(bfloat4(sum));
+        }
         out_v = bfloat4(sum / (1.0f + exp(-sum)));
         xm3 = xm2;
         xm2 = xm1;
@@ -307,15 +322,16 @@ inline void gdn_stage_conv_silu_128(
       for (uint j = 0u; j < 4u; ++j) {
         tg_dst[r * 128u + ch_local + j] =
             (r < valid_rows)
-                ? gdn_eval_conv_silu_scalar(qkv, conv_weight, history, t_base + r,
-                                            ch0 + j, conv_width, conv_kernel)
+                ? gdn_eval_conv_silu_scalar<RoundConv>(
+                      qkv, conv_weight, history, t_base + r, ch0 + j,
+                      conv_width, conv_kernel)
                 : bfloat(0.0f);
       }
     }
   }
 }
 
-template <uint TileDv>
+template <uint TileDv, bool RoundConv = false>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_stage_conv_silu_v_slice_fast(
     device const bfloat *qkv,
@@ -386,6 +402,9 @@ inline void gdn_stage_conv_silu_v_slice_fast(
           sum = fma(float4(xm2), float4(c0.y, c1.y, c2.y, c3.y), sum);
           sum = fma(float4(xm1), float4(c0.z, c1.z, c2.z, c3.z), sum);
           sum = fma(float4(xcur), float4(c0.w, c1.w, c2.w, c3.w), sum);
+          if constexpr (RoundConv) {
+            sum = float4(bfloat4(sum));
+          }
           out_v = bfloat4(sum / (1.0f + exp(-sum)));
           xm3 = xm2;
           xm2 = xm1;
@@ -417,6 +436,9 @@ inline void gdn_stage_conv_silu_v_slice_fast(
                       float(w.z), sum);
             sum = fma(float(qkv[ulong(uint(tok)) * ulong(conv_width) + ulong(ch)]),
                       float(w.w), sum);
+            if constexpr (RoundConv) {
+              sum = float(bfloat(sum));
+            }
             out_v[j] = bfloat(sum / (1.0f + exp(-sum)));
           }
         }
@@ -431,14 +453,15 @@ inline void gdn_stage_conv_silu_v_slice_fast(
     for (uint j = 0u; j < 4u; ++j) {
       tg_V[r * TileDv + dv_l4 + j] =
           (r < clen && dv_l4 + j < dv_valid)
-              ? gdn_eval_conv_silu_scalar(qkv, conv_weight, history, t0 + r,
-                                          ch0 + j, conv_width, conv_kernel)
+              ? gdn_eval_conv_silu_scalar<RoundConv>(
+                    qkv, conv_weight, history, t0 + r, ch0 + j, conv_width,
+                    conv_kernel)
               : bfloat(0.0f);
     }
   }
 }
 
-template <uint TileDv>
+template <uint TileDv, bool RoundConv = false>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_stage_conv_silu_v_slice(
     device const bfloat *qkv,
@@ -452,11 +475,12 @@ inline void gdn_stage_conv_silu_v_slice(
     uint conv_kernel,
     threadgroup bfloat *tg_V,
     uint tid) {
-  gdn_stage_conv_silu_v_slice_fast<TileDv>(
+  gdn_stage_conv_silu_v_slice_fast<TileDv, RoundConv>(
       qkv, conv_weight, history, t0, clen, v_tg_col_base, dv_valid,
       conv_width, conv_kernel, tg_V, tid);
 }
 
+template <bool Qwen4 = false>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_compute_head_decay_beta_sg0(
     device const bfloat *a,
@@ -480,10 +504,19 @@ inline void gdn_compute_head_decay_beta_sg0(
   float g0 = 0.0f, beta0 = 0.0f;
   if (lane < clen) {
     const ulong h_idx0 = ulong(t0 + lane) * ulong(value_heads) + ulong(hv);
-    const float act0 = float(a[h_idx0]) + dt_bias_val;
-    const float sp0 = act0 > 20.0f ? act0 : log(1.0f + exp(act0));
+    float act0 = float(a[h_idx0]) + dt_bias_val;
+    if constexpr (Qwen4) {
+      act0 = float(bfloat(act0));
+    }
+    float sp0 = act0 > 20.0f ? act0 : log(1.0f + exp(act0));
+    if constexpr (Qwen4) {
+      sp0 = float(bfloat(sp0));
+    }
     g0 = min(0.0f, neg_exp_a * sp0);
     beta0 = 1.0f / (1.0f + exp(-float(b[h_idx0])));
+    if constexpr (Qwen4) {
+      beta0 = float(bfloat(beta0));
+    }
   }
   float g_cum0 = g0;
   #pragma clang loop unroll(full)
@@ -500,10 +533,19 @@ inline void gdn_compute_head_decay_beta_sg0(
   float g1 = 0.0f, beta1 = 0.0f;
   if (r1 < clen) {
     const ulong h_idx1 = ulong(t0 + r1) * ulong(value_heads) + ulong(hv);
-    const float act1 = float(a[h_idx1]) + dt_bias_val;
-    const float sp1 = act1 > 20.0f ? act1 : log(1.0f + exp(act1));
+    float act1 = float(a[h_idx1]) + dt_bias_val;
+    if constexpr (Qwen4) {
+      act1 = float(bfloat(act1));
+    }
+    float sp1 = act1 > 20.0f ? act1 : log(1.0f + exp(act1));
+    if constexpr (Qwen4) {
+      sp1 = float(bfloat(sp1));
+    }
     g1 = min(0.0f, neg_exp_a * sp1);
     beta1 = 1.0f / (1.0f + exp(-float(b[h_idx1])));
+    if constexpr (Qwen4) {
+      beta1 = float(bfloat(beta1));
+    }
   }
   float g_cum1 = g1;
   #pragma clang loop unroll(full)
@@ -540,7 +582,7 @@ inline void gdn_compute_head_decay_beta_sg0(
 //   - Apple9: pure-FP32 SIMD dot product + `simdgroup_float8x8` (also 0 spills!).
 //   - In-place forward substitution directly in tg_slot0/tg_slot1 (0 `x_col` array!).
 // ============================================================================
-template <bool FuseConv, typename ParamsT>
+template <bool FuseConv, bool Qwen4 = false, typename ParamsT>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_prepare_c64_impl(
     device const bfloat *qkv_or_conv,
@@ -577,9 +619,9 @@ inline void gdn_chunk_prepare_c64_impl(
       qk_ws + (ulong(chunk_idx) * ulong(params.key_heads) + ulong(hk)) * kQkPairBfloats;
   device bfloat *ws_nq = ws_nk + ulong(kChunkSize) * ulong(kKeyDim);
 
-  // 1. Stage & FP32 L2-normalize K[0..63, 0..127] -> ws_nk.
+  // 1. Stage & FP32/Qwen4-L2 normalize K[0..63, 0..127] -> ws_nk.
   if constexpr (FuseConv) {
-    gdn_stage_conv_silu_128<4u, kChunkSize>(
+    gdn_stage_conv_silu_128<4u, kChunkSize, Qwen4>(
         qkv_or_conv, conv_weight, history, t0, clen, k_head_off,
         params.conv_width, params.conv_kernel, tg_buf, sg, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -603,15 +645,28 @@ inline void gdn_chunk_prepare_c64_impl(
         k2 = float(k_ptr[lane + 64u]);
         k3 = float(k_ptr[lane + 96u]);
       }
-      float k_sq = fma(k0, k0, 0.0f);
-      k_sq = fma(k1, k1, k_sq);
-      k_sq = fma(k2, k2, k_sq);
-      k_sq = fma(k3, k3, k_sq);
-      const float k_inv = rsqrt(simd_sum(k_sq) * inv_scale_sq + 1.0e-6f) * inv_scale;
-      nk0 = bfloat(k0 * k_inv);
-      nk1 = bfloat(k1 * k_inv);
-      nk2 = bfloat(k2 * k_inv);
-      nk3 = bfloat(k3 * k_inv);
+      if constexpr (Qwen4) {
+        float k_sq = float(bfloat(k0 * k0));
+        k_sq += float(bfloat(k1 * k1));
+        k_sq += float(bfloat(k2 * k2));
+        k_sq += float(bfloat(k3 * k3));
+        const float k_inv = gdn_chunk_round_bf16(rsqrt(
+            gdn_chunk_round_bf16(gdn_chunk_round_bf16(simd_sum(k_sq)) + 1.0e-6f)));
+        nk0 = bfloat(k0 * k_inv);
+        nk1 = bfloat(k1 * k_inv);
+        nk2 = bfloat(k2 * k_inv);
+        nk3 = bfloat(k3 * k_inv);
+      } else {
+        float k_sq = fma(k0, k0, 0.0f);
+        k_sq = fma(k1, k1, k_sq);
+        k_sq = fma(k2, k2, k_sq);
+        k_sq = fma(k3, k3, k_sq);
+        const float k_inv = rsqrt(simd_sum(k_sq) * inv_scale_sq + 1.0e-6f) * inv_scale;
+        nk0 = bfloat(k0 * k_inv);
+        nk1 = bfloat(k1 * k_inv);
+        nk2 = bfloat(k2 * k_inv);
+        nk3 = bfloat(k3 * k_inv);
+      }
     }
     ws_nk[row_off + lane] = nk0;
     ws_nk[row_off + lane + 32u] = nk1;
@@ -620,9 +675,9 @@ inline void gdn_chunk_prepare_c64_impl(
   }
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-  // 2. Stage & FP32 L2-normalize Q[0..63, 0..127] -> tg_buf & ws_nq.
+  // 2. Stage & FP32/Qwen4-L2 normalize Q[0..63, 0..127] -> tg_buf & ws_nq.
   if constexpr (FuseConv) {
-    gdn_stage_conv_silu_128<4u, kChunkSize>(
+    gdn_stage_conv_silu_128<4u, kChunkSize, Qwen4>(
         qkv_or_conv, conv_weight, history, t0, clen, q_head_off,
         params.conv_width, params.conv_kernel, tg_buf, sg, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -646,16 +701,30 @@ inline void gdn_chunk_prepare_c64_impl(
         q2 = float(q_ptr[lane + 64u]);
         q3 = float(q_ptr[lane + 96u]);
       }
-      float q_sq = fma(q0, q0, 0.0f);
-      q_sq = fma(q1, q1, q_sq);
-      q_sq = fma(q2, q2, q_sq);
-      q_sq = fma(q3, q3, q_sq);
-      const float q_inv =
-          rsqrt(simd_sum(q_sq) * inv_scale_sq + 1.0e-6f) * inv_scale_sq;
-      nq0 = bfloat(q0 * q_inv);
-      nq1 = bfloat(q1 * q_inv);
-      nq2 = bfloat(q2 * q_inv);
-      nq3 = bfloat(q3 * q_inv);
+      if constexpr (Qwen4) {
+        float q_sq = float(bfloat(q0 * q0));
+        q_sq += float(bfloat(q1 * q1));
+        q_sq += float(bfloat(q2 * q2));
+        q_sq += float(bfloat(q3 * q3));
+        const float q_inv = gdn_chunk_round_bf16(rsqrt(
+            gdn_chunk_round_bf16(gdn_chunk_round_bf16(simd_sum(q_sq)) + 1.0e-6f)));
+        const float inv_s = gdn_chunk_round_bf16(inv_scale);
+        nq0 = bfloat(gdn_chunk_round_bf16(gdn_chunk_round_bf16(q0 * q_inv) * inv_s));
+        nq1 = bfloat(gdn_chunk_round_bf16(gdn_chunk_round_bf16(q1 * q_inv) * inv_s));
+        nq2 = bfloat(gdn_chunk_round_bf16(gdn_chunk_round_bf16(q2 * q_inv) * inv_s));
+        nq3 = bfloat(gdn_chunk_round_bf16(gdn_chunk_round_bf16(q3 * q_inv) * inv_s));
+      } else {
+        float q_sq = fma(q0, q0, 0.0f);
+        q_sq = fma(q1, q1, q_sq);
+        q_sq = fma(q2, q2, q_sq);
+        q_sq = fma(q3, q3, q_sq);
+        const float q_inv =
+            rsqrt(simd_sum(q_sq) * inv_scale_sq + 1.0e-6f) * inv_scale_sq;
+        nq0 = bfloat(q0 * q_inv);
+        nq1 = bfloat(q1 * q_inv);
+        nq2 = bfloat(q2 * q_inv);
+        nq3 = bfloat(q3 * q_inv);
+      }
     }
     tg_buf[row_off + lane] = nq0;
     tg_buf[row_off + lane + 32u] = nq1;
@@ -719,7 +788,7 @@ inline void gdn_chunk_prepare_c64_impl(
           reinterpret_cast<device float *>(ctrl_raw + kCtrlMetaByteOff);
 
       if (sg == 0u) {
-        gdn_compute_head_decay_beta_sg0(
+        gdn_compute_head_decay_beta_sg0<Qwen4>(
             a, b, a_log, dt_bias, t0, clen, hv, params.value_heads, tg_G,
             tg_beta, ctrl_pref, ctrl_suff, ctrl_meta, /*emit_ctrl=*/true, lane);
       }
@@ -808,7 +877,7 @@ inline void gdn_chunk_prepare_c64_impl(
     device bfloat *ctrl_solve = reinterpret_cast<device bfloat *>(ctrl_raw);
 
     if (sg == 0u) {
-      gdn_compute_head_decay_beta_sg0(
+      gdn_compute_head_decay_beta_sg0<Qwen4>(
           a, b, a_log, dt_bias, t0, clen, hv, params.value_heads, tg_G,
           tg_beta, nullptr, nullptr, nullptr, /*emit_ctrl=*/false, lane);
     }
@@ -1488,7 +1557,7 @@ inline void gdn_chunk_recurrence_c64_impl(
 // WP3.3 Stage 2 `dv16_flex` Core (`9.00 KiB` SRAM, 0 B spills -> 3 TGs/core!)
 // Handles ANY (hv, dv0, dv_valid <= 16): exact K_dv=8 (16) AND K_dv=10 (12..13)!
 // ============================================================================
-template <bool FuseConv, typename ParamsT>
+template <bool FuseConv, bool RoundConv = false, typename ParamsT>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_recurrence_dv16_task_apple9(
     device const bfloat *qkv_or_conv,
@@ -1537,7 +1606,7 @@ inline void gdn_chunk_recurrence_dv16_task_apple9(
         reinterpret_cast<device const float *>(ctrl_raw + kCtrlMetaByteOff)[0];
 
     if constexpr (FuseConv) {
-      gdn_stage_conv_silu_v_slice<kDvSlice16>(
+      gdn_stage_conv_silu_v_slice<kDvSlice16, RoundConv>(
           qkv_or_conv, conv_weight, history, t0, clen, v_tg_col_base, dv_valid,
           params.conv_width, params.conv_kernel, tg_V, tid);
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1603,7 +1672,7 @@ inline void gdn_chunk_recurrence_dv16_task_apple9(
   }
 }
 
-template <bool FuseConv, typename ParamsT>
+template <bool FuseConv, bool RoundConv = false, typename ParamsT>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_recurrence_dv16_task(
     device const bfloat *qkv_or_conv,
@@ -1621,7 +1690,7 @@ inline void gdn_chunk_recurrence_dv16_task(
     uint dv0,
     uint dv_valid) {
   if (!gdn_has_apple10_nax_layout()) {
-    gdn_chunk_recurrence_dv16_task_apple9<FuseConv>(
+    gdn_chunk_recurrence_dv16_task_apple9<FuseConv, RoundConv>(
         qkv_or_conv, conv_weight, history, qk_ws, ctrl_ws, state, out_bf16,
         params, tg_mem, lane, sg, hv, dv0, dv_valid);
     return;
@@ -1680,7 +1749,7 @@ inline void gdn_chunk_recurrence_dv16_task(
     // synchronizes tg_V before sg 0,1 read it (-1 barrier/chunk!).
     threadgroup bfloat *tg_V = tg_bf16 + 4096u;
     if constexpr (FuseConv) {
-      gdn_stage_conv_silu_v_slice_fast<kDvSlice16>(
+      gdn_stage_conv_silu_v_slice_fast<kDvSlice16, RoundConv>(
           qkv_or_conv, conv_weight, history, t0, clen, l_v_col, l_dv_valid,
           params.conv_width, params.conv_kernel, tg_V, tid);
       simdgroup_barrier(mem_flags::mem_none);
@@ -2005,7 +2074,7 @@ inline void gdn_chunk_recurrence_dv16_task(
 // WP3.3 Stage 2 `dv32_flex` Core (`16.00 KiB` SRAM, 0 B spills -> 2 TGs/core!)
 // Handles ANY (hv, dv0, dv_valid <= 32): exact K_dv=4 (32) AND K_dv=5 (25..26)!
 // ============================================================================
-template <bool FuseConv, typename ParamsT>
+template <bool FuseConv, bool RoundConv = false, typename ParamsT>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_recurrence_dv32_task_apple9(
     device const bfloat *qkv_or_conv,
@@ -2054,7 +2123,7 @@ inline void gdn_chunk_recurrence_dv32_task_apple9(
         reinterpret_cast<device const float *>(ctrl_raw + kCtrlMetaByteOff)[0];
 
     if constexpr (FuseConv) {
-      gdn_stage_conv_silu_v_slice<kDvSlice32>(
+      gdn_stage_conv_silu_v_slice<kDvSlice32, RoundConv>(
           qkv_or_conv, conv_weight, history, t0, clen, v_tg_col_base, dv_valid,
           params.conv_width, params.conv_kernel, tg_V, tid);
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2120,7 +2189,7 @@ inline void gdn_chunk_recurrence_dv32_task_apple9(
   }
 }
 
-template <bool FuseConv, typename ParamsT>
+template <bool FuseConv, bool RoundConv = false, typename ParamsT>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_recurrence_dv32_task(
     device const bfloat *qkv_or_conv,
@@ -2138,7 +2207,7 @@ inline void gdn_chunk_recurrence_dv32_task(
     uint dv0,
     uint dv_valid) {
   if (!gdn_has_apple10_nax_layout()) {
-    gdn_chunk_recurrence_dv32_task_apple9<FuseConv>(
+    gdn_chunk_recurrence_dv32_task_apple9<FuseConv, RoundConv>(
         qkv_or_conv, conv_weight, history, qk_ws, ctrl_ws, state, out_bf16,
         params, tg_mem, lane, sg, hv, dv0, dv_valid);
     return;
@@ -2194,7 +2263,7 @@ inline void gdn_chunk_recurrence_dv32_task(
       threadgroup bfloat *tg_V = tg_bf16 + 2048u;     // bytes [4096 .. 8191]
       threadgroup float *tg_red = tg_f32 + 2048u;     // bytes [8192 .. 16383]
       if constexpr (FuseConv) {
-        gdn_stage_conv_silu_v_slice_fast<kDvSlice32>(
+        gdn_stage_conv_silu_v_slice_fast<kDvSlice32, RoundConv>(
             qkv_or_conv, conv_weight, history, t0, clen, v_col, dv_valid,
             params.conv_width, params.conv_kernel, tg_V, tid);
       }
@@ -2606,7 +2675,7 @@ inline void gdn_chunk_recurrence_dv32_task(
   }
 }
 
-template <bool FuseConv>
+template <bool FuseConv, bool RoundConv = false>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_recurrence_dv16_flex_impl(
     device const bfloat *qkv_or_conv,
@@ -2641,13 +2710,13 @@ inline void gdn_chunk_recurrence_dv16_flex_impl(
     if (task != tg.x) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    gdn_chunk_recurrence_dv16_task<FuseConv>(
+    gdn_chunk_recurrence_dv16_task<FuseConv, RoundConv>(
         qkv_or_conv, conv_weight, history, qk_ws, ctrl_ws, state, out_bf16,
         params, tg_mem, lane, sg, hv, dv0, dv_valid);
   }
 }
 
-template <bool FuseConv>
+template <bool FuseConv, bool RoundConv = false>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_recurrence_dv32_flex_impl(
     device const bfloat *qkv_or_conv,
@@ -2682,247 +2751,22 @@ inline void gdn_chunk_recurrence_dv32_flex_impl(
     if (task != tg.x) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    gdn_chunk_recurrence_dv32_task<FuseConv>(
+    gdn_chunk_recurrence_dv32_task<FuseConv, RoundConv>(
         qkv_or_conv, conv_weight, history, qk_ws, ctrl_ws, state, out_bf16,
         params, tg_mem, lane, sg, hv, dv0, dv_valid);
   }
 }
 
-} // namespace
-
-// ============================================================================
-// Exported Kernels
-// ============================================================================
-
-[[max_total_threads_per_threadgroup(128)]]
-kernel void omlx_m5_gdn_chunk_prepare_c64(
-    device const bfloat *convolved [[buffer(0)]],
-    device const bfloat *a [[buffer(1)]],
-    device const bfloat *b [[buffer(2)]],
-    device const bfloat *a_log [[buffer(3)]],
-    device const bfloat *dt_bias [[buffer(4)]],
-    device bfloat *qk_ws [[buffer(5)]],
-    device uchar *ctrl_ws [[buffer(6)]],
-    constant GdnChunkLayerParams &params [[buffer(7)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
-  alignas(16) threadgroup GdnPrepareTgStorage tg_mem;
-  gdn_chunk_prepare_c64_impl<false>(
-      convolved, nullptr, nullptr, a, b, a_log, dt_bias, qk_ws, ctrl_ws, params,
-      tg_mem, lane, sg, tg);
-}
-
-[[max_total_threads_per_threadgroup(128)]]
-kernel void omlx_m5_gdn_chunk_prepare_conv_c64(
-    device const bfloat *qkv [[buffer(0)]],
-    device const bfloat *conv_weight [[buffer(1)]],
-    device const bfloat *history [[buffer(2)]],
-    device const bfloat *a [[buffer(3)]],
-    device const bfloat *b [[buffer(4)]],
-    device const bfloat *a_log [[buffer(5)]],
-    device const bfloat *dt_bias [[buffer(6)]],
-    device bfloat *qk_ws [[buffer(7)]],
-    device uchar *ctrl_ws [[buffer(8)]],
-    constant GdnChunkMegaParams &params [[buffer(9)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
-  alignas(16) threadgroup GdnPrepareTgStorage tg_mem;
-  gdn_chunk_prepare_c64_impl<true>(
-      qkv, conv_weight, history, a, b, a_log, dt_bias, qk_ws, ctrl_ws, params,
-      tg_mem, lane, sg, tg);
-}
-
-[[max_total_threads_per_threadgroup(128)]]
-kernel void omlx_m5_gdn_chunk_recurrence_dv16_flex_c64(
-    device const bfloat *convolved [[buffer(0)]],
-    device const bfloat *qk_ws [[buffer(1)]],
-    device const uchar *ctrl_ws [[buffer(2)]],
-    device float *state [[buffer(3)]],
-    device bfloat *recurrent [[buffer(4)]],
-    constant GdnChunkFlexParams &params [[buffer(5)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
-  alignas(16) threadgroup GdnDv16TgStorage tg_mem;
-  gdn_chunk_recurrence_dv16_flex_impl<false>(
-      convolved, nullptr, nullptr, qk_ws, ctrl_ws, state, recurrent, params,
-      tg_mem, lane, sg, tg, tgs_per_grid);
-}
-
-[[max_total_threads_per_threadgroup(128)]]
-kernel void omlx_m5_gdn_chunk_recurrence_conv_dv16_flex_c64(
-    device const bfloat *qkv [[buffer(0)]],
-    device const bfloat *conv_weight [[buffer(1)]],
-    device const bfloat *history [[buffer(2)]],
-    device const bfloat *qk_ws [[buffer(3)]],
-    device const uchar *ctrl_ws [[buffer(4)]],
-    device float *state [[buffer(5)]],
-    device bfloat *recurrent_out [[buffer(6)]],
-    constant GdnChunkFlexParams &params [[buffer(7)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
-  alignas(16) threadgroup GdnDv16TgStorage tg_mem;
-  gdn_chunk_recurrence_dv16_flex_impl<true>(
-      qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
-      tg_mem, lane, sg, tg, tgs_per_grid);
-}
-
-[[max_total_threads_per_threadgroup(128)]]
-kernel void omlx_m5_gdn_chunk_recurrence_dv32_flex_c64(
-    device const bfloat *convolved [[buffer(0)]],
-    device const bfloat *qk_ws [[buffer(1)]],
-    device const uchar *ctrl_ws [[buffer(2)]],
-    device float *state [[buffer(3)]],
-    device bfloat *recurrent [[buffer(4)]],
-    constant GdnChunkFlexParams &params [[buffer(5)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
-  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
-  gdn_chunk_recurrence_dv32_flex_impl<false>(
-      convolved, nullptr, nullptr, qk_ws, ctrl_ws, state, recurrent, params,
-      tg_mem, lane, sg, tg, tgs_per_grid);
-}
-
-[[max_total_threads_per_threadgroup(128)]]
-kernel void omlx_m5_gdn_chunk_recurrence_conv_dv32_flex_c64(
-    device const bfloat *qkv [[buffer(0)]],
-    device const bfloat *conv_weight [[buffer(1)]],
-    device const bfloat *history [[buffer(2)]],
-    device const bfloat *qk_ws [[buffer(3)]],
-    device const uchar *ctrl_ws [[buffer(4)]],
-    device float *state [[buffer(5)]],
-    device bfloat *recurrent_out [[buffer(6)]],
-    constant GdnChunkFlexParams &params [[buffer(7)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
-  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
-  gdn_chunk_recurrence_dv32_flex_impl<true>(
-      qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
-      tg_mem, lane, sg, tg, tgs_per_grid);
-}
-
-[[max_total_threads_per_threadgroup(128)]]
-kernel void omlx_m5_gdn_chunk_recurrence_c64(
-    device const bfloat *convolved [[buffer(0)]],
-    device const bfloat *qk_ws [[buffer(1)]],
-    device const uchar *ctrl_ws [[buffer(2)]],
-    device float *state [[buffer(3)]],
-    device bfloat *recurrent [[buffer(4)]],
-    constant GdnChunkLayerParams &params [[buffer(5)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
-  if (tg.x >= params.value_heads || tg.y >= 4u || sg >= 4u ||
-      params.key_dim != kKeyDim || params.value_dim != kValDim ||
-      params.tokens == 0u) {
-    return;
-  }
-  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
-  gdn_chunk_recurrence_dv32_task<false>(
-      convolved, nullptr, nullptr, qk_ws, ctrl_ws, state, recurrent, params,
-      tg_mem, lane, sg, tg.x, tg.y * kDvSlice32, kDvSlice32);
-}
-
-[[max_total_threads_per_threadgroup(128)]]
-kernel void omlx_m5_gdn_chunk_recurrence_conv_dv32_c64(
-    device const bfloat *qkv [[buffer(0)]],
-    device const bfloat *conv_weight [[buffer(1)]],
-    device const bfloat *history [[buffer(2)]],
-    device const bfloat *qk_ws [[buffer(3)]],
-    device const uchar *ctrl_ws [[buffer(4)]],
-    device float *state [[buffer(5)]],
-    device bfloat *recurrent_out [[buffer(6)]],
-    constant GdnChunkMegaParams &params [[buffer(7)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
-  if (tg.x >= params.value_heads || tg.y >= 4u || sg >= 4u ||
-      params.key_dim != kKeyDim || params.value_dim != kValDim ||
-      params.tokens == 0u) {
-    return;
-  }
-  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
-  gdn_chunk_recurrence_dv32_task<true>(
-      qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
-      tg_mem, lane, sg, tg.x, tg.y * kDvSlice32, kDvSlice32);
-}
-
-[[max_total_threads_per_threadgroup(128)]]
-kernel void omlx_m5_gdn_chunk_recurrence_dv64_c64(
-    device const bfloat *convolved [[buffer(0)]],
-    device const bfloat *qk_ws [[buffer(1)]],
-    device const uchar *ctrl_ws [[buffer(2)]],
-    device float *state [[buffer(3)]],
-    device bfloat *recurrent [[buffer(4)]],
-    constant GdnChunkLayerParams &params [[buffer(5)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
-  if (tg.x >= params.value_heads || tg.y >= 2u || sg >= 4u ||
-      params.key_dim != kKeyDim || params.value_dim != kValDim ||
-      params.tokens == 0u) {
-    return;
-  }
-  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
-  #pragma clang loop unroll(disable)
-  for (uint half_s = 0u; half_s < 2u; ++half_s) {
-    if (half_s > 0u) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    gdn_chunk_recurrence_dv32_task<false>(
-        convolved, nullptr, nullptr, qk_ws, ctrl_ws, state, recurrent, params,
-        tg_mem, lane, sg, tg.x, (tg.y * 2u + half_s) * kDvSlice32, kDvSlice32);
-  }
-}
-
-[[max_total_threads_per_threadgroup(128)]]
-kernel void omlx_m5_gdn_chunk_recurrence_conv_dv64_c64(
-    device const bfloat *qkv [[buffer(0)]],
-    device const bfloat *conv_weight [[buffer(1)]],
-    device const bfloat *history [[buffer(2)]],
-    device const bfloat *qk_ws [[buffer(3)]],
-    device const uchar *ctrl_ws [[buffer(4)]],
-    device float *state [[buffer(5)]],
-    device bfloat *recurrent_out [[buffer(6)]],
-    constant GdnChunkMegaParams &params [[buffer(7)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
-  if (tg.x >= params.value_heads || tg.y >= 2u || sg >= 4u ||
-      params.key_dim != kKeyDim || params.value_dim != kValDim ||
-      params.tokens == 0u) {
-    return;
-  }
-  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
-  #pragma clang loop unroll(disable)
-  for (uint half_s = 0u; half_s < 2u; ++half_s) {
-    if (half_s > 0u) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    gdn_chunk_recurrence_dv32_task<true>(
-        qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
-        tg_mem, lane, sg, tg.x, (tg.y * 2u + half_s) * kDvSlice32, kDvSlice32);
-  }
-}
-
-[[max_total_threads_per_threadgroup(128)]]
-kernel void omlx_m5_gdn_chunk_norm_gate_inplace_bf16_c64(
-    device bfloat *inout_bf16 [[buffer(0)]],
-    device const bfloat *z [[buffer(1)]],
-    device const bfloat *norm_weight [[buffer(2)]],
-    constant GdnChunkMegaParams &params [[buffer(3)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
+template <bool SigmoidGate>
+GDN_NAX_ALWAYS_INLINE
+inline void gdn_chunk_norm_gate_inplace_bf16_c64_impl(
+    device bfloat *inout_bf16,
+    device const bfloat *z,
+    device const bfloat *norm_weight,
+    constant GdnChunkMegaParams &params,
+    uint lane,
+    uint sg,
+    uint3 tg) {
   if (sg >= 4u || params.value_dim != kValDim) {
     return;
   }
@@ -2937,35 +2781,67 @@ kernel void omlx_m5_gdn_chunk_norm_gate_inplace_bf16_c64(
   device bfloat *row = inout_bf16 + head_off;
   device const bfloat *gate = z + head_off;
 
-  const uint f0 = lane, f1 = lane + 32u, f2 = lane + 64u, f3 = lane + 96u;
-  const float v0 = float(row[f0]), v1 = float(row[f1]);
-  const float v2 = float(row[f2]), v3 = float(row[f3]);
-  float sq = fma(v0, v0, 0.0f);
-  sq = fma(v1, v1, sq);
-  sq = fma(v2, v2, sq);
-  sq = fma(v3, v3, sq);
-  const float inv = rsqrt(simd_sum(sq) / 128.0f + params.epsilon);
+  if constexpr (SigmoidGate) {
+    // Match w4a8_nax.metal's bfloat2 reduction order so BF16 Stage-3 and fused
+    // W4A8 Stage-3 (`sigmoid_gate` bit 3) are 0-ULP bit-identical.
+    const bfloat2 v_lo_b = reinterpret_cast<device const bfloat2 *>(row)[lane];
+    const bfloat2 v_hi_b =
+        reinterpret_cast<device const bfloat2 *>(row + 64ul)[lane];
+    const float2 v_lo = float2(v_lo_b);
+    const float2 v_hi = float2(v_hi_b);
+    float sq = fma(v_lo.x, v_lo.x, 0.0f);
+    sq = fma(v_lo.y, v_lo.y, sq);
+    sq = fma(v_hi.x, v_hi.x, sq);
+    sq = fma(v_hi.y, v_hi.y, sq);
+    const float inv = rsqrt(simd_sum(sq) / 128.0f + params.epsilon);
 
-  const float g0 = float(gate[f0]), g1 = float(gate[f1]);
-  const float g2 = float(gate[f2]), g3 = float(gate[f3]);
-  const float nw0 = float(norm_weight[f0]), nw1 = float(norm_weight[f1]);
-  const float nw2 = float(norm_weight[f2]), nw3 = float(norm_weight[f3]);
+    const float2 g_lo =
+        float2(reinterpret_cast<device const bfloat2 *>(gate)[lane]);
+    const float2 g_hi =
+        float2(reinterpret_cast<device const bfloat2 *>(gate + 64ul)[lane]);
+    const float2 nw_lo =
+        float2(reinterpret_cast<device const bfloat2 *>(norm_weight)[lane]);
+    const float2 nw_hi = float2(
+        reinterpret_cast<device const bfloat2 *>(norm_weight + 64ul)[lane]);
 
-  row[f0] = bfloat((v0 * inv * nw0) * g0 / (1.0f + exp(-g0)));
-  row[f1] = bfloat((v1 * inv * nw1) * g1 / (1.0f + exp(-g1)));
-  row[f2] = bfloat((v2 * inv * nw2) * g2 / (1.0f + exp(-g2)));
-  row[f3] = bfloat((v3 * inv * nw3) * g3 / (1.0f + exp(-g3)));
+    reinterpret_cast<device bfloat2 *>(row)[lane] = bfloat2(
+        bfloat(float(bfloat(v_lo.x * inv * nw_lo.x)) / (1.0f + exp(-g_lo.x))),
+        bfloat(float(bfloat(v_lo.y * inv * nw_lo.y)) / (1.0f + exp(-g_lo.y))));
+    reinterpret_cast<device bfloat2 *>(row + 64ul)[lane] = bfloat2(
+        bfloat(float(bfloat(v_hi.x * inv * nw_hi.x)) / (1.0f + exp(-g_hi.x))),
+        bfloat(float(bfloat(v_hi.y * inv * nw_hi.y)) / (1.0f + exp(-g_hi.y))));
+  } else {
+    const uint f0 = lane, f1 = lane + 32u, f2 = lane + 64u, f3 = lane + 96u;
+    const float v0 = float(row[f0]), v1 = float(row[f1]);
+    const float v2 = float(row[f2]), v3 = float(row[f3]);
+    float sq = fma(v0, v0, 0.0f);
+    sq = fma(v1, v1, sq);
+    sq = fma(v2, v2, sq);
+    sq = fma(v3, v3, sq);
+    const float inv = rsqrt(simd_sum(sq) / 128.0f + params.epsilon);
+
+    const float g0 = float(gate[f0]), g1 = float(gate[f1]);
+    const float g2 = float(gate[f2]), g3 = float(gate[f3]);
+    const float nw0 = float(norm_weight[f0]), nw1 = float(norm_weight[f1]);
+    const float nw2 = float(norm_weight[f2]), nw3 = float(norm_weight[f3]);
+
+    row[f0] = bfloat((v0 * inv * nw0) * g0 / (1.0f + exp(-g0)));
+    row[f1] = bfloat((v1 * inv * nw1) * g1 / (1.0f + exp(-g1)));
+    row[f2] = bfloat((v2 * inv * nw2) * g2 / (1.0f + exp(-g2)));
+    row[f3] = bfloat((v3 * inv * nw3) * g3 / (1.0f + exp(-g3)));
+  }
 }
 
-[[max_total_threads_per_threadgroup(128)]]
-kernel void omlx_m5_gdn_chunk_norm_gate_inplace_f16_c64(
-    device ushort *inout_u16 [[buffer(0)]],
-    device const bfloat *z [[buffer(1)]],
-    device const bfloat *norm_weight [[buffer(2)]],
-    constant GdnChunkMegaParams &params [[buffer(3)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
+template <bool SigmoidGate>
+GDN_NAX_ALWAYS_INLINE
+inline void gdn_chunk_norm_gate_inplace_f16_c64_impl(
+    device ushort *inout_u16,
+    device const bfloat *z,
+    device const bfloat *norm_weight,
+    constant GdnChunkMegaParams &params,
+    uint lane,
+    uint sg,
+    uint3 tg) {
   if (sg >= 4u || params.value_dim != kValDim) {
     return;
   }
@@ -3009,15 +2885,411 @@ kernel void omlx_m5_gdn_chunk_norm_gate_inplace_f16_c64(
   const float nw0 = float(norm_weight[f0]), nw1 = float(norm_weight[f1]);
   const float nw2 = float(norm_weight[f2]), nw3 = float(norm_weight[f3]);
 
-  const bfloat o0 = bfloat((v0 * inv * nw0) * g0 / (1.0f + exp(-g0)));
-  const bfloat o1 = bfloat((v1 * inv * nw1) * g1 / (1.0f + exp(-g1)));
-  const bfloat o2 = bfloat((v2 * inv * nw2) * g2 / (1.0f + exp(-g2)));
-  const bfloat o3 = bfloat((v3 * inv * nw3) * g3 / (1.0f + exp(-g3)));
+  bfloat o0, o1, o2, o3;
+  if constexpr (SigmoidGate) {
+    o0 = bfloat(float(bfloat(v0 * inv * nw0)) / (1.0f + exp(-g0)));
+    o1 = bfloat(float(bfloat(v1 * inv * nw1)) / (1.0f + exp(-g1)));
+    o2 = bfloat(float(bfloat(v2 * inv * nw2)) / (1.0f + exp(-g2)));
+    o3 = bfloat(float(bfloat(v3 * inv * nw3)) / (1.0f + exp(-g3)));
+  } else {
+    o0 = bfloat((v0 * inv * nw0) * g0 / (1.0f + exp(-g0)));
+    o1 = bfloat((v1 * inv * nw1) * g1 / (1.0f + exp(-g1)));
+    o2 = bfloat((v2 * inv * nw2) * g2 / (1.0f + exp(-g2)));
+    o3 = bfloat((v3 * inv * nw3) * g3 / (1.0f + exp(-g3)));
+  }
 
   dst_f16[f0] = half(clamp(float(o0), -65504.0f, 65504.0f));
   dst_f16[f1] = half(clamp(float(o1), -65504.0f, 65504.0f));
   dst_f16[f2] = half(clamp(float(o2), -65504.0f, 65504.0f));
   dst_f16[f3] = half(clamp(float(o3), -65504.0f, 65504.0f));
+}
+
+} // namespace
+
+// ============================================================================
+// Exported Kernels
+// ============================================================================
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_prepare_c64(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *a [[buffer(1)]],
+    device const bfloat *b [[buffer(2)]],
+    device const bfloat *a_log [[buffer(3)]],
+    device const bfloat *dt_bias [[buffer(4)]],
+    device bfloat *qk_ws [[buffer(5)]],
+    device uchar *ctrl_ws [[buffer(6)]],
+    constant GdnChunkLayerParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  alignas(16) threadgroup GdnPrepareTgStorage tg_mem;
+  gdn_chunk_prepare_c64_impl<false, false>(
+      convolved, nullptr, nullptr, a, b, a_log, dt_bias, qk_ws, ctrl_ws, params,
+      tg_mem, lane, sg, tg);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_qwen4_gdn_chunk_prepare_c64(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *a [[buffer(1)]],
+    device const bfloat *b [[buffer(2)]],
+    device const bfloat *a_log [[buffer(3)]],
+    device const bfloat *dt_bias [[buffer(4)]],
+    device bfloat *qk_ws [[buffer(5)]],
+    device uchar *ctrl_ws [[buffer(6)]],
+    constant GdnChunkLayerParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  alignas(16) threadgroup GdnPrepareTgStorage tg_mem;
+  gdn_chunk_prepare_c64_impl<false, true>(
+      convolved, nullptr, nullptr, a, b, a_log, dt_bias, qk_ws, ctrl_ws, params,
+      tg_mem, lane, sg, tg);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_prepare_conv_c64(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *a [[buffer(3)]],
+    device const bfloat *b [[buffer(4)]],
+    device const bfloat *a_log [[buffer(5)]],
+    device const bfloat *dt_bias [[buffer(6)]],
+    device bfloat *qk_ws [[buffer(7)]],
+    device uchar *ctrl_ws [[buffer(8)]],
+    constant GdnChunkMegaParams &params [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  alignas(16) threadgroup GdnPrepareTgStorage tg_mem;
+  gdn_chunk_prepare_c64_impl<true, false>(
+      qkv, conv_weight, history, a, b, a_log, dt_bias, qk_ws, ctrl_ws, params,
+      tg_mem, lane, sg, tg);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_qwen4_gdn_chunk_prepare_conv_c64(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *a [[buffer(3)]],
+    device const bfloat *b [[buffer(4)]],
+    device const bfloat *a_log [[buffer(5)]],
+    device const bfloat *dt_bias [[buffer(6)]],
+    device bfloat *qk_ws [[buffer(7)]],
+    device uchar *ctrl_ws [[buffer(8)]],
+    constant GdnChunkMegaParams &params [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  alignas(16) threadgroup GdnPrepareTgStorage tg_mem;
+  gdn_chunk_prepare_c64_impl<true, true>(
+      qkv, conv_weight, history, a, b, a_log, dt_bias, qk_ws, ctrl_ws, params,
+      tg_mem, lane, sg, tg);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_dv16_flex_c64(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *qk_ws [[buffer(1)]],
+    device const uchar *ctrl_ws [[buffer(2)]],
+    device float *state [[buffer(3)]],
+    device bfloat *recurrent [[buffer(4)]],
+    constant GdnChunkFlexParams &params [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv16TgStorage tg_mem;
+  gdn_chunk_recurrence_dv16_flex_impl<false, false>(
+      convolved, nullptr, nullptr, qk_ws, ctrl_ws, state, recurrent, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_conv_dv16_flex_c64(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device float *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkFlexParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv16TgStorage tg_mem;
+  gdn_chunk_recurrence_dv16_flex_impl<true, false>(
+      qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv16_flex_c64(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device float *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkFlexParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv16TgStorage tg_mem;
+  gdn_chunk_recurrence_dv16_flex_impl<true, true>(
+      qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_dv32_flex_c64(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *qk_ws [[buffer(1)]],
+    device const uchar *ctrl_ws [[buffer(2)]],
+    device float *state [[buffer(3)]],
+    device bfloat *recurrent [[buffer(4)]],
+    constant GdnChunkFlexParams &params [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  gdn_chunk_recurrence_dv32_flex_impl<false, false>(
+      convolved, nullptr, nullptr, qk_ws, ctrl_ws, state, recurrent, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_conv_dv32_flex_c64(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device float *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkFlexParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  gdn_chunk_recurrence_dv32_flex_impl<true, false>(
+      qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv32_flex_c64(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device float *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkFlexParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  gdn_chunk_recurrence_dv32_flex_impl<true, true>(
+      qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_c64(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *qk_ws [[buffer(1)]],
+    device const uchar *ctrl_ws [[buffer(2)]],
+    device float *state [[buffer(3)]],
+    device bfloat *recurrent [[buffer(4)]],
+    constant GdnChunkLayerParams &params [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.x >= params.value_heads || tg.y >= 4u || sg >= 4u ||
+      params.key_dim != kKeyDim || params.value_dim != kValDim ||
+      params.tokens == 0u) {
+    return;
+  }
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  gdn_chunk_recurrence_dv32_task<false, false>(
+      convolved, nullptr, nullptr, qk_ws, ctrl_ws, state, recurrent, params,
+      tg_mem, lane, sg, tg.x, tg.y * kDvSlice32, kDvSlice32);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_conv_dv32_c64(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device float *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkMegaParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.x >= params.value_heads || tg.y >= 4u || sg >= 4u ||
+      params.key_dim != kKeyDim || params.value_dim != kValDim ||
+      params.tokens == 0u) {
+    return;
+  }
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  gdn_chunk_recurrence_dv32_task<true, false>(
+      qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+      tg_mem, lane, sg, tg.x, tg.y * kDvSlice32, kDvSlice32);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_dv64_c64(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *qk_ws [[buffer(1)]],
+    device const uchar *ctrl_ws [[buffer(2)]],
+    device float *state [[buffer(3)]],
+    device bfloat *recurrent [[buffer(4)]],
+    constant GdnChunkLayerParams &params [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.x >= params.value_heads || tg.y >= 2u || sg >= 4u ||
+      params.key_dim != kKeyDim || params.value_dim != kValDim ||
+      params.tokens == 0u) {
+    return;
+  }
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  #pragma clang loop unroll(disable)
+  for (uint half_s = 0u; half_s < 2u; ++half_s) {
+    if (half_s > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    gdn_chunk_recurrence_dv32_task<false, false>(
+        convolved, nullptr, nullptr, qk_ws, ctrl_ws, state, recurrent, params,
+        tg_mem, lane, sg, tg.x, (tg.y * 2u + half_s) * kDvSlice32, kDvSlice32);
+  }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_conv_dv64_c64(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device float *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkMegaParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.x >= params.value_heads || tg.y >= 2u || sg >= 4u ||
+      params.key_dim != kKeyDim || params.value_dim != kValDim ||
+      params.tokens == 0u) {
+    return;
+  }
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  #pragma clang loop unroll(disable)
+  for (uint half_s = 0u; half_s < 2u; ++half_s) {
+    if (half_s > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    gdn_chunk_recurrence_dv32_task<true, false>(
+        qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+        tg_mem, lane, sg, tg.x, (tg.y * 2u + half_s) * kDvSlice32, kDvSlice32);
+  }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv64_c64(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device float *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkMegaParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.x >= params.value_heads || tg.y >= 2u || sg >= 4u ||
+      params.key_dim != kKeyDim || params.value_dim != kValDim ||
+      params.tokens == 0u) {
+    return;
+  }
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  #pragma clang loop unroll(disable)
+  for (uint half_s = 0u; half_s < 2u; ++half_s) {
+    if (half_s > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    gdn_chunk_recurrence_dv32_task<true, true>(
+        qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+        tg_mem, lane, sg, tg.x, (tg.y * 2u + half_s) * kDvSlice32, kDvSlice32);
+  }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_norm_gate_inplace_bf16_c64(
+    device bfloat *inout_bf16 [[buffer(0)]],
+    device const bfloat *z [[buffer(1)]],
+    device const bfloat *norm_weight [[buffer(2)]],
+    constant GdnChunkMegaParams &params [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  gdn_chunk_norm_gate_inplace_bf16_c64_impl<false>(
+      inout_bf16, z, norm_weight, params, lane, sg, tg);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_qwen4_gdn_chunk_norm_gate_inplace_bf16_c64(
+    device bfloat *inout_bf16 [[buffer(0)]],
+    device const bfloat *z [[buffer(1)]],
+    device const bfloat *norm_weight [[buffer(2)]],
+    constant GdnChunkMegaParams &params [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  gdn_chunk_norm_gate_inplace_bf16_c64_impl<true>(
+      inout_bf16, z, norm_weight, params, lane, sg, tg);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_norm_gate_inplace_f16_c64(
+    device ushort *inout_u16 [[buffer(0)]],
+    device const bfloat *z [[buffer(1)]],
+    device const bfloat *norm_weight [[buffer(2)]],
+    constant GdnChunkMegaParams &params [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  gdn_chunk_norm_gate_inplace_f16_c64_impl<false>(
+      inout_u16, z, norm_weight, params, lane, sg, tg);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_qwen4_gdn_chunk_norm_gate_inplace_f16_c64(
+    device ushort *inout_u16 [[buffer(0)]],
+    device const bfloat *z [[buffer(1)]],
+    device const bfloat *norm_weight [[buffer(2)]],
+    constant GdnChunkMegaParams &params [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  gdn_chunk_norm_gate_inplace_f16_c64_impl<true>(
+      inout_u16, z, norm_weight, params, lane, sg, tg);
 }
 
 [[max_total_threads_per_threadgroup(256)]]

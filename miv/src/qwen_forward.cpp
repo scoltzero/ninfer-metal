@@ -6598,7 +6598,7 @@ public:
         dynamic_tokens ? std::optional<U32>{0U} : std::optional<U32>{};
 
     const bool fused_verify_conv =
-        verify && !c.is_qwen4_exp && t >= 1U && t <= 8U &&
+        verify && t >= 1U && t <= 8U &&
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_SPEC_FUSION");
     if (verify && !fused_verify_conv) {
       copy(e, state_block.state1, state_block.history, state_block.state1.bytes);
@@ -6617,65 +6617,12 @@ public:
     Ref gdn_norm = direct(block.get("gdn_norm"), c.linear_value_head_dim);
     const U32 kd = U32(c.linear_key_head_dim);
     const U32 vd = U32(c.linear_value_head_dim);
+    const bool q4 = c.is_qwen4_exp;
+    const bool sig_gate = c.gdn_gate_sigmoid;
 
     const auto &out_w = block.get("gdn_out");
-    if (c.is_qwen4_exp) {
-      if (t >= 4U && (conv % 4U) == 0U) {
-        auto &conv_vec = e.emit(
-            "gdn_layer", "omlx_m5_qwen4_gdn_conv_silu_vec4_t8",
-            {.width = conv / 4U, .height = (t + 7U) / 8U},
-            {.width = 64U, .height = 2U}, {qkv_ref, conv_w, hist_ref, conv_ref});
-        e.dynamic(conv_vec, 4, params, tok_w6);
-        auto &commit_hist =
-            e.emit("gdn_layer", "omlx_m5_gdn_commit_history", {.width = conv},
-                   {.width = 256U}, {hist_ref, qkv_ref});
-        e.dynamic(commit_hist, 2, params, tok_w6);
-      } else {
-        auto &conv_cmd =
-            e.emit("gdn_layer", "omlx_m5_qwen4_gdn_conv_silu", {.width = conv},
-                   {.width = 128}, {qkv_ref, conv_w, hist_ref, conv_ref});
-        e.dynamic(conv_cmd, 4, params, tok_w6);
-      }
-      if (verify) {
-        const bool use_4row =
-            (kd == 128U && (vd % 4U) == 0U && (gv % 4U) == 0U);
-        auto &rec = e.emit(
-            "gdn_layer",
-            use_4row ? "omlx_m5_qwen4_gdn_recurrent_record_4row"
-                     : "omlx_m5_qwen4_gdn_recurrent_record",
-            {.width = 32, .height = use_4row ? (gv / 4U) : gv}, {.width = 32},
-            {conv_ref, a_ref, b_ref, a_log, dt_bias, state_block.state0,
-             rec_ref, state_block.replay_keys, state_block.replay_decays,
-             state_block.replay_deltas});
-        e.dynamic(rec, 10, params, tok_w6);
-      } else if (t >= 4U && kd == 128U && (vd % 16U) == 0U &&
-                 (gv % 16U) == 0U) {
-        auto &rec = e.emit(
-            "gdn_layer", "omlx_m5_qwen4_gdn_recurrent_tb8",
-            {.width = 128, .height = gv / 16U}, {.width = 128},
-            {conv_ref, a_ref, b_ref, a_log, dt_bias, state_block.state0,
-             rec_ref});
-        e.dynamic(rec, 7, params, tok_w6);
-      } else {
-        auto &rec = e.emit("gdn_layer", "omlx_m5_qwen4_gdn_recurrent",
-                           {.width = 32, .height = gv}, {.width = 32},
-                           {conv_ref, a_ref, b_ref, a_log, dt_bias,
-                            state_block.state0, rec_ref});
-        e.dynamic(rec, 7, params, tok_w6);
-      }
-      auto &gate =
-          e.emit("gdn_layer",
-                 c.gdn_gate_sigmoid ? "omlx_m5_qwen4_gdn_norm_gate"
-                                    : "omlx_m5_gdn_norm_gate",
-                 {.width = 32, .height = U64(t) * c.linear_num_value_heads},
-                 {.width = 32}, {rec_ref, z_ref, gdn_norm, mix_ref});
-      e.dynamic(gate, 4, params, tok_w6);
-      if (allow_f16_out && emit_gdn_out_linear)
-        linear(e, out_w, mix_ref, delta, h, gv);
-      return;
-    }
     const bool eff_out_w4a4 =
-        out_w4a4 && !verify && can_w4a4_weight(out_w, h, gv);
+        out_w4a4 && !verify && !sig_gate && can_w4a4_weight(out_w, h, gv);
     const bool eff_out_w4a8 =
         !eff_out_w4a4 && out_w4a8 && !verify && can_w4a8_weight(out_w, h, gv);
     const auto *gdn_out_nax =
@@ -6738,7 +6685,8 @@ public:
               mega_fuse_a4 ? w4a4_nax_mp(t) : 0U,
               mega_fuse_a4 && (out_w4a4_write_bf16 || has_bypass_lora(out_w)),
               /*a8_fwht64=*/mega_fuse_a8 && out_w.has_fwht64(),
-              /*a8_skip_ra=*/mega_fuse_a8 && is_zero_ra_w4a8_weight(out_w))) {
+              /*a8_skip_ra=*/mega_fuse_a8 && is_zero_ra_w4a8_weight(out_w),
+              /*qwen4_l2=*/q4, /*sigmoid_gate=*/sig_gate)) {
         if (mega_fuse_a4) {
           if (out_wrote_a4)
             *out_wrote_a4 = true;
@@ -6780,16 +6728,23 @@ public:
     }
 
     if (allow_f16_out && !verify && !inspect_tensors_workspace && t == 1U &&
-        kd == 128U && vd == 128U && c.linear_conv_kernel_dim == 4U &&
-        (conv % 4U) == 0U && c.linear_num_key_heads > 0 &&
+        (!sig_gate || q4) && kd == 128U && vd == 128U &&
+        c.linear_conv_kernel_dim == 4U && (conv % 4U) == 0U &&
+        c.linear_num_key_heads > 0 &&
         c.linear_num_value_heads >= c.linear_num_key_heads &&
         (c.linear_num_value_heads % c.linear_num_key_heads) == 0 &&
         gv == U32(c.linear_num_value_heads) * 128U) {
+      const U32 t1_threads = q4 ? 512U : 256U;
       if (out_f16) {
+        const char *fused_fn =
+            q4 ? (sig_gate
+                      ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_f16"
+                      : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_silu_f16")
+               : "omlx_m5_gdn_t1_conv_recurrent_norm_gate_f16";
         auto &fused = e.emit(
-            "gdn_layer", "omlx_m5_gdn_t1_conv_recurrent_norm_gate_f16",
-            {.width = 256U, .height = U32(c.linear_num_value_heads)},
-            {.width = 256U},
+            "gdn_layer", fused_fn,
+            {.width = t1_threads, .height = U32(c.linear_num_value_heads)},
+            {.width = t1_threads},
             {qkv_ref, conv_w, hist_ref, a_ref, b_ref, a_log, dt_bias,
              state_block.state0, z_ref, gdn_norm, f16_scratch});
         e.dynamic(fused, 11, params, tok_w6);
@@ -6800,10 +6755,15 @@ public:
         e.mark_sublayer("linear_gdn_out", U16(block.layer_index));
         linear_from_f16(e, out_w, f16_scratch, f16_ones_scale, delta, h, gv);
       } else {
+        const char *fused_fn =
+            q4 ? (sig_gate
+                      ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate"
+                      : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_silu")
+               : "omlx_m5_gdn_t1_conv_recurrent_norm_gate";
         auto &fused = e.emit(
-            "gdn_layer", "omlx_m5_gdn_t1_conv_recurrent_norm_gate",
-            {.width = 256U, .height = U32(c.linear_num_value_heads)},
-            {.width = 256U},
+            "gdn_layer", fused_fn,
+            {.width = t1_threads, .height = U32(c.linear_num_value_heads)},
+            {.width = t1_threads},
             {qkv_ref, conv_w, hist_ref, a_ref, b_ref, a_log, dt_bias,
              state_block.state0, z_ref, gdn_norm, mix_ref});
         e.dynamic(fused, 11, params, tok_w6);
@@ -6819,7 +6779,9 @@ public:
 
     if (fused_verify_conv) {
       auto &conv_vs = e.emit(
-          "gdn_layer", "omlx_m5_gdn_conv_silu_vec4_t8_verify_save",
+          "gdn_layer",
+          q4 ? "omlx_m5_qwen4_gdn_conv_silu_vec4_t8_verify_save"
+             : "omlx_m5_gdn_conv_silu_vec4_t8_verify_save",
           {.width = (conv + 3U) / 4U, .height = (t + 7U) / 8U},
           {.width = 64U, .height = 2U},
           {qkv_ref, conv_w, state_block.state1, conv_ref,
@@ -6827,15 +6789,16 @@ public:
       e.dynamic(conv_vs, 5, params, tok_w6);
     } else {
       emit_gdn_conv_silu(e, t, conv, qkv_ref, conv_w, hist_ref, conv_ref,
-                         params, dynamic_tokens);
+                         params, dynamic_tokens, /*qwen4_round_conv=*/q4);
     }
 
-    if (!verify && !inspect_tensors_workspace && t == 1U && kd == 128U &&
-        vd == 128U && c.linear_num_key_heads > 0 &&
+    if (!verify && !inspect_tensors_workspace && t == 1U &&
+        (!sig_gate || q4) && kd == 128U && vd == 128U &&
+        c.linear_num_key_heads > 0 &&
         c.linear_num_value_heads >= c.linear_num_key_heads &&
         (c.linear_num_value_heads % c.linear_num_key_heads) == 0 &&
         gv == U32(c.linear_num_value_heads) * 128U) {
-      if (out_f16) {
+      if (out_f16 && !q4) {
         auto &fused = e.emit(
             "gdn_layer", "omlx_m5_gdn_t1_recurrent_norm_gate_f16",
             {.width = 256U, .height = U32(c.linear_num_value_heads)},
@@ -6845,9 +6808,13 @@ public:
         e.dynamic(fused, 9, params, tok_w6);
         e.mark_sublayer("linear_gdn_out", U16(block.layer_index));
         linear_from_f16(e, out_w, f16_scratch, f16_ones_scale, delta, h, gv);
-      } else {
+      } else if (!out_f16) {
+        const char *fused_fn =
+            q4 ? (sig_gate ? "omlx_m5_qwen4_gdn_t1_recurrent_norm_gate"
+                           : "omlx_m5_qwen4_gdn_t1_recurrent_norm_gate_silu")
+               : "omlx_m5_gdn_t1_recurrent_norm_gate";
         auto &fused = e.emit(
-            "gdn_layer", "omlx_m5_gdn_t1_recurrent_norm_gate",
+            "gdn_layer", fused_fn,
             {.width = 256U, .height = U32(c.linear_num_value_heads)},
             {.width = 256U},
             {conv_ref, a_ref, b_ref, a_log, dt_bias, state_block.state0, z_ref,
@@ -6857,8 +6824,10 @@ public:
           emit_gdn_out_bf16();
         }
       }
-      e.profile.gdn_row_exact_eligible = true;
-      return;
+      if (!out_f16 || !q4) {
+        e.profile.gdn_row_exact_eligible = true;
+        return;
+      }
     }
 
     if (verify) {
@@ -6866,13 +6835,17 @@ public:
         emit_gdn_recurrent_verify(
             e, gv, kd, vd, conv_ref, a_ref, b_ref, a_log, dt_bias,
             state_block.state0, rec_ref, state_block.replay_keys,
-            state_block.replay_decays, state_block.replay_deltas, params);
+            state_block.replay_decays, state_block.replay_deltas, params,
+            /*qwen4_l2=*/q4);
       } else {
         const bool use_4row = (kd == 128U && (vd % 4U) == 0U && (gv % 4U) == 0U);
+        const char *rec_fn =
+            q4 ? (use_4row ? "omlx_m5_qwen4_gdn_recurrent_record_4row"
+                           : "omlx_m5_qwen4_gdn_recurrent_record")
+               : (use_4row ? "omlx_m5_gdn_recurrent_record_4row"
+                           : "omlx_m5_gdn_recurrent_record");
         auto &rec = e.emit(
-            "gdn_layer",
-            use_4row ? "omlx_m5_gdn_recurrent_record_4row"
-                     : "omlx_m5_gdn_recurrent_record",
+            "gdn_layer", rec_fn,
             {.width = 32, .height = use_4row ? (gv / 4U) : gv}, {.width = 32},
             {conv_ref, a_ref, b_ref, a_log, dt_bias, state_block.state0,
              rec_ref, state_block.replay_keys, state_block.replay_decays,
@@ -6885,18 +6858,22 @@ public:
               ? t
               : select_forward_bucket_capacity(
                     t, slot_max_context ? slot_max_context : max_context);
+      const U32 tb8_min =
+          q4 ? std::min(silicon_tuning.gdn_tb8_min_tokens, 4U)
+             : silicon_tuning.gdn_tb8_min_tokens;
       emit_gdn_recurrent_forward(
           e, gdn_cap, gv, kd, vd, conv_ref, a_ref, b_ref, a_log, dt_bias,
-          state_block.state0, rec_ref, params,
-          silicon_tuning.gdn_tb8_min_tokens, gdn_chunk_ws,
+          state_block.state0, rec_ref, params, tb8_min, gdn_chunk_ws,
           gdn_chunk_nax_enabled_, U32(c.linear_num_key_heads),
           U32(c.linear_num_value_heads), dynamic_tokens,
-          silicon_tuning.gpu_cores);
+          silicon_tuning.gpu_cores, /*qwen4_l2=*/q4);
     }
 
     if (out_f16) {
       auto &norm_gate = e.emit(
-          "gdn_layer", "omlx_m5_gdn_norm_gate_f16",
+          "gdn_layer",
+          sig_gate ? "omlx_m5_qwen4_gdn_norm_gate_f16"
+                   : "omlx_m5_gdn_norm_gate_f16",
           {.width = 32, .height = U64(mp) * c.linear_num_value_heads},
           {.width = 32},
           {rec_ref, z_ref, gdn_norm, f16_scratch});
@@ -6905,7 +6882,8 @@ public:
       linear_from_f16(e, out_w, f16_scratch, f16_ones_scale, delta, h, gv);
     } else {
       auto &norm_gate = e.emit(
-          "gdn_layer", "omlx_m5_gdn_norm_gate",
+          "gdn_layer",
+          sig_gate ? "omlx_m5_qwen4_gdn_norm_gate" : "omlx_m5_gdn_norm_gate",
           {.width = 32, .height = U64(t) * c.linear_num_value_heads},
           {.width = 32},
           {rec_ref, z_ref, gdn_norm, mix_ref});

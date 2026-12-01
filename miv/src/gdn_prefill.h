@@ -93,7 +93,8 @@ gdn_effective_gpu_cores(U32 detected_gpu_cores) noexcept {
 // (`dv32_flex` K_dv=4/5 and `dv16` K_dv=8/10 remain selectable via OMLX_M5_GDN_STAGE2_SLICE.)
 [[nodiscard]] inline GdnStage2Schedule
 select_gdn_stage2_schedule(U32 value_heads, U32 gpu_cores = 80U,
-                           U32 value_dim = 128U) noexcept {
+                           U32 value_dim = 128U,
+                           bool qwen4_round_conv = false) noexcept {
   const U32 cores = gdn_effective_gpu_cores(gpu_cores);
   GdnStage2Schedule sched{};
 
@@ -101,7 +102,10 @@ select_gdn_stage2_schedule(U32 value_heads, U32 gpu_cores = 80U,
   if (const char *env = std::getenv("OMLX_M5_GDN_STAGE2_SLICE")) {
     const std::string_view sv(env);
     if (sv == "64") {
-      sched.kernel_conv = "omlx_m5_gdn_chunk_recurrence_conv_dv64_c64";
+      sched.kernel_conv =
+          qwen4_round_conv
+              ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv64_c64"
+              : "omlx_m5_gdn_chunk_recurrence_conv_dv64_c64";
       sched.kernel_noconv = "omlx_m5_gdn_chunk_recurrence_dv64_c64";
       sched.slices_per_head = 2U;
       sched.total_tasks = value_heads * 2U;
@@ -165,9 +169,14 @@ select_gdn_stage2_schedule(U32 value_heads, U32 gpu_cores = 80U,
     }
   }
 
-  sched.kernel_conv = sched.use_dv16
-                          ? "omlx_m5_gdn_chunk_recurrence_conv_dv16_flex_c64"
-                          : "omlx_m5_gdn_chunk_recurrence_conv_dv32_flex_c64";
+  sched.kernel_conv =
+      sched.use_dv16
+          ? (qwen4_round_conv
+                 ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv16_flex_c64"
+                 : "omlx_m5_gdn_chunk_recurrence_conv_dv16_flex_c64")
+          : (qwen4_round_conv
+                 ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv32_flex_c64"
+                 : "omlx_m5_gdn_chunk_recurrence_conv_dv32_flex_c64");
   sched.kernel_noconv = sched.use_dv16
                             ? "omlx_m5_gdn_chunk_recurrence_dv16_flex_c64"
                             : "omlx_m5_gdn_chunk_recurrence_dv32_flex_c64";
@@ -254,24 +263,35 @@ gdn_chunk_nax_workspace_layout(U32 max_rows, U32 key_heads, U32 value_heads) {
 
 // Emits GDN causal depthwise conv1d + SiLU:
 // - T >= 4 and (conv_width % 4) == 0: coalesced bfloat4 x 8-token sliding-window
-//   `omlx_m5_gdn_conv_silu_vec4_t8` (0 B TG SRAM, 0 ULP bit-identical) followed
-//   by `omlx_m5_gdn_commit_history`.
-// - T >= 4 (unaligned conv_width): `omlx_m5_gdn_conv_silu_2d` + `commit_history`.
-// - T < 4: single-dispatch `omlx_m5_gdn_conv_silu`.
+//   `omlx_m5_[qwen4_]gdn_conv_silu_vec4_t8` (0 B TG SRAM, 0 ULP bit-identical)
+//   followed by `omlx_m5_gdn_commit_history`.
+// - T >= 4 (unaligned conv_width): `omlx_m5_gdn_conv_silu_2d` + `commit_history`
+//   (or `omlx_m5_qwen4_gdn_conv_silu` when `qwen4_round_conv` is true).
+// - T == 1 and (conv_width % 4) == 0: `omlx_m5_[qwen4_]gdn_conv_silu_vec4_t1`.
+// - Otherwise: single-dispatch `omlx_m5_[qwen4_]gdn_conv_silu`.
 inline void emit_gdn_conv_silu(Encoder &e, U32 capacity, U32 conv_width,
                                Ref qkv, Ref conv_weight, Ref history,
                                Ref convolved,
                                const std::vector<std::byte> &params,
-                               bool dynamic_tokens = true) {
+                               bool dynamic_tokens = true,
+                               bool qwen4_round_conv = false) {
   const std::optional<U32> tok_word =
       dynamic_tokens ? std::optional<U32>{6U} : std::optional<U32>{};
   if (capacity >= 4U) {
     if ((conv_width % 4U) == 0U) {
       auto &conv_vec = e.emit(
-          "gdn_layer", "omlx_m5_gdn_conv_silu_vec4_t8",
+          "gdn_layer",
+          qwen4_round_conv ? "omlx_m5_qwen4_gdn_conv_silu_vec4_t8"
+                           : "omlx_m5_gdn_conv_silu_vec4_t8",
           {.width = conv_width / 4U, .height = (capacity + 7U) / 8U},
           {.width = 64U, .height = 2U}, {qkv, conv_weight, history, convolved});
       e.dynamic(conv_vec, 4, params, tok_word);
+    } else if (qwen4_round_conv) {
+      auto &conv1d = e.emit("gdn_layer", "omlx_m5_qwen4_gdn_conv_silu",
+                            {.width = conv_width}, {.width = 128},
+                            {qkv, conv_weight, history, convolved});
+      e.dynamic(conv1d, 4, params, tok_word);
+      return;
     } else {
       auto &conv2d = e.emit("gdn_layer", "omlx_m5_gdn_conv_silu_2d",
                             {.width = conv_width, .height = capacity},
@@ -284,14 +304,20 @@ inline void emit_gdn_conv_silu(Encoder &e, U32 capacity, U32 conv_width,
                {.width = 256}, {history, qkv});
     e.dynamic(commit_hist, 2, params, tok_word);
   } else if (capacity == 1U && (conv_width % 4U) == 0U) {
-    auto &conv_t1 = e.emit("gdn_layer", "omlx_m5_gdn_conv_silu_vec4_t1",
-                           {.width = conv_width / 4U}, {.width = 64U},
-                           {qkv, conv_weight, history, convolved});
+    auto &conv_t1 = e.emit(
+        "gdn_layer",
+        qwen4_round_conv ? "omlx_m5_qwen4_gdn_conv_silu_vec4_t1"
+                         : "omlx_m5_gdn_conv_silu_vec4_t1",
+        {.width = conv_width / 4U}, {.width = 64U},
+        {qkv, conv_weight, history, convolved});
     e.dynamic(conv_t1, 4, params, tok_word);
   } else {
-    auto &conv1d =
-        e.emit("gdn_layer", "omlx_m5_gdn_conv_silu", {.width = conv_width},
-               {.width = 256}, {qkv, conv_weight, history, convolved});
+    auto &conv1d = e.emit(
+        "gdn_layer",
+        qwen4_round_conv ? "omlx_m5_qwen4_gdn_conv_silu"
+                         : "omlx_m5_gdn_conv_silu",
+        {.width = conv_width}, {.width = 256},
+        {qkv, conv_weight, history, convolved});
     e.dynamic(conv1d, 4, params, tok_word);
   }
 }
@@ -304,27 +330,33 @@ inline void emit_gdn_recurrent_verify(
     Encoder &e, U32 gv, U32 key_dim, U32 value_dim, Ref convolved, Ref a, Ref b,
     Ref a_log, Ref dt_bias, Ref state0, Ref recurrent, Ref replay_keys,
     Ref replay_decays, Ref replay_deltas,
-    const std::vector<std::byte> &params) {
+    const std::vector<std::byte> &params, bool qwen4_l2 = false) {
   if (key_dim == 128U && (value_dim % 4U) == 0U && (gv % 4U) == 0U) {
-    auto &rec = e.emit("gdn_layer", "omlx_m5_gdn_recurrent_record_4row",
-                       {.width = 32, .height = gv / 4U}, {.width = 32},
-                       {convolved, a, b, a_log, dt_bias, state0, recurrent,
-                        replay_keys, replay_decays, replay_deltas});
+    auto &rec = e.emit(
+        "gdn_layer",
+        qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_record_4row"
+                 : "omlx_m5_gdn_recurrent_record_4row",
+        {.width = 32, .height = gv / 4U}, {.width = 32},
+        {convolved, a, b, a_log, dt_bias, state0, recurrent, replay_keys,
+         replay_decays, replay_deltas});
     e.dynamic(rec, 10, params, 6);
   } else {
-    auto &rec = e.emit("gdn_layer", "omlx_m5_gdn_recurrent_record",
-                       {.width = 32, .height = gv}, {.width = 32},
-                       {convolved, a, b, a_log, dt_bias, state0, recurrent,
-                        replay_keys, replay_decays, replay_deltas});
+    auto &rec = e.emit(
+        "gdn_layer",
+        qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_record"
+                 : "omlx_m5_gdn_recurrent_record",
+        {.width = 32, .height = gv}, {.width = 32},
+        {convolved, a, b, a_log, dt_bias, state0, recurrent, replay_keys,
+         replay_decays, replay_deltas});
     e.dynamic(rec, 10, params, 6);
   }
 }
 
 // Monolithic Tier-1 GDN Prefill Subgraph (`C = 64`, `BF16-NAX + FP32-State`):
 // Fuses causal Conv1D+SiLU(qkv, history) + shared-key-head Q/K norm & NAX solve +
-// register-resident [128 x 128] FP32 recurrence + in-SRAM 0-ULP RMSNorm_128 * SiLU(z)
-// -> BF16 (`mixer`) or FP16 (`f16_scratch` + tail pad), eliminating BOTH `convolved`
-// and `recurrent` DRAM round-trips and `gdn_norm_gate` launch across all GDN layers.
+// register-resident [128 x 128] FP32 recurrence + in-SRAM 0-ULP RMSNorm_128 * SiLU/Sigmoid(z)
+// -> BF16 (`mixer`) or FP16 (`f16_scratch` + tail pad) or A8 (`qa/sa/ra`), eliminating
+// BOTH `convolved` and `recurrent` DRAM round-trips and `gdn_norm_gate` launch across all GDN layers.
 [[nodiscard]] inline bool try_emit_gdn_mega_prefill(
     Encoder &e, U32 capacity, U32 gv, U32 key_heads, U32 value_heads,
     U32 key_dim, U32 value_dim, U32 conv_width, Ref qkv, Ref conv_weight,
@@ -336,7 +368,8 @@ inline void emit_gdn_recurrent_verify(
     U32 a8_mp = 0U, bool a8_write_bf16 = false, float norm_eps = 1.0e-6f,
     Ref a4_codes = {}, Ref a4_scales = {}, U32 a4_mp = 0U,
     bool a4_write_bf16 = false, bool a8_fwht64 = false,
-    bool a8_skip_ra = false) {
+    bool a8_skip_ra = false, bool qwen4_l2 = false,
+    bool sigmoid_gate = false) {
   if (!allow_chunk_nax || gdn_chunk_ws.buffer == nullptr ||
       !gdn_chunk_nax_enabled() || capacity < gdn_chunk_nax_min_tokens() ||
       key_dim != 128U || value_dim != 128U || key_heads == 0U ||
@@ -356,14 +389,16 @@ inline void emit_gdn_recurrent_verify(
                      ws.ctrl_bytes};
 
   auto &prep = e.emit(
-      "gdn_chunk_nax", "omlx_m5_gdn_chunk_prepare_conv_c64",
+      "gdn_chunk_nax",
+      qwen4_l2 ? "omlx_m5_qwen4_gdn_chunk_prepare_conv_c64"
+               : "omlx_m5_gdn_chunk_prepare_conv_c64",
       {.width = U64(key_heads) * 128U, .height = ws.max_chunks},
       {.width = 128U},
       {qkv, conv_weight, history, a, b, a_log, dt_bias, qk_ref, ctrl_ref});
   e.dynamic(prep, 9, mega_params_9w, tok_word);
 
-  const auto sched =
-      select_gdn_stage2_schedule(value_heads, gpu_cores, value_dim);
+  const auto sched = select_gdn_stage2_schedule(value_heads, gpu_cores,
+                                                value_dim, qwen4_l2);
   if (sched.use_legacy_dv64) {
     auto &rec = e.emit(
         "gdn_chunk_nax", sched.kernel_conv,
@@ -381,7 +416,8 @@ inline void emit_gdn_recurrent_verify(
   }
 
   const bool use_w4a4_stage3 =
-      (!out_f16 && a4_codes.buffer != nullptr && a4_scales.buffer != nullptr);
+      (!out_f16 && !sigmoid_gate && a4_codes.buffer != nullptr &&
+       a4_scales.buffer != nullptr);
   const bool use_w4a8_stage3 =
       (!out_f16 && !use_w4a4_stage3 && a8_qa.buffer != nullptr &&
        a8_sa.buffer != nullptr && (a8_ra.buffer != nullptr || a8_skip_ra));
@@ -400,7 +436,7 @@ inline void emit_gdn_recurrent_verify(
     const U32 mp = a8_mp ? a8_mp : (((capacity + 63U) / 64U) * 64U);
     const U64 ng_heads = U64(mp) * U64(value_heads);
     const U32 a8_flags = (a8_write_bf16 ? 1U : 0U) | (a8_fwht64 ? 2U : 0U) |
-                         (a8_skip_ra ? 4U : 0U);
+                         (a8_skip_ra ? 4U : 0U) | (sigmoid_gate ? 8U : 0U);
     const Ref eff_ra = (a8_ra.buffer != nullptr) ? a8_ra : a8_sa;
     auto &ng = e.emit(
         "w4a8_nax", "omlx_m5_gdn_chunk_norm_gate_inplace_a8_g64_c64",
@@ -414,10 +450,16 @@ inline void emit_gdn_recurrent_verify(
     const U64 ng_rows =
         out_f16 ? U64(((capacity + 63U) / 64U) * 64U) : U64(capacity);
     const U64 ng_heads = ng_rows * U64(value_heads);
+    const char *ng_fn =
+        out_f16
+            ? (sigmoid_gate
+                   ? "omlx_m5_qwen4_gdn_chunk_norm_gate_inplace_f16_c64"
+                   : "omlx_m5_gdn_chunk_norm_gate_inplace_f16_c64")
+            : (sigmoid_gate
+                   ? "omlx_m5_qwen4_gdn_chunk_norm_gate_inplace_bf16_c64"
+                   : "omlx_m5_gdn_chunk_norm_gate_inplace_bf16_c64");
     auto &ng = e.emit(
-        "gdn_chunk_nax",
-        out_f16 ? "omlx_m5_gdn_chunk_norm_gate_inplace_f16_c64"
-                : "omlx_m5_gdn_chunk_norm_gate_inplace_bf16_c64",
+        "gdn_chunk_nax", ng_fn,
         {.width = 128U, .height = (ng_heads + 3U) / 4U}, {.width = 128U},
         {dst_out, z, norm_weight});
     e.dynamic(ng, 3, mega_params_9w, tok_word);
@@ -438,18 +480,19 @@ inline void emit_gdn_recurrent_verify(
 // Emits standalone GDN forward/prefill recurrence (given pre-convolved QKV):
 // - When `allow_chunk_nax` is true, `capacity >= gdn_chunk_nax_min_tokens()`
 //   (default 64), and `key_dim == 128 && value_dim == 128`: emits two-stage
-//   C=64 BF16-NAX + FP32-state GDN prefill (`omlx_m5_gdn_chunk_prepare_c64` +
-//   `omlx_m5_gdn_chunk_recurrence_c64`, 16.0 KiB TG SRAM, Hv*4 TGs).
+//   C=64 BF16-NAX + FP32-state GDN prefill (`omlx_m5_[qwen4_]gdn_chunk_prepare_c64` +
+//   `omlx_m5_gdn_chunk_recurrence_*_c64`).
 // - Else when `capacity >= tb8_min_tokens` (default 8) and `key_dim == 128` and
 //   `(value_dim % 16) == 0`: emits exact-recurrence threadgroup-staged `TB=8`
-//   `omlx_m5_gdn_recurrent_tb8` (0 ULP bit-identical to `omlx_m5_gdn_recurrent`).
-// - Otherwise: emits `omlx_m5_gdn_recurrent`.
+//   `omlx_m5_[qwen4_]gdn_recurrent_tb8` (0 ULP bit-identical to scalar).
+// - Otherwise: emits `omlx_m5_[qwen4_]gdn_recurrent`.
 inline void emit_gdn_recurrent_forward(
     Encoder &e, U32 capacity, U32 gv, U32 key_dim, U32 value_dim, Ref convolved,
     Ref a, Ref b, Ref a_log, Ref dt_bias, Ref state0, Ref recurrent,
     const std::vector<std::byte> &params, U32 tb8_min_tokens = 8U,
     Ref gdn_chunk_ws = {}, bool allow_chunk_nax = false, U32 key_heads = 0U,
-    U32 value_heads = 0U, bool dynamic_tokens = true, U32 gpu_cores = 80U) {
+    U32 value_heads = 0U, bool dynamic_tokens = true, U32 gpu_cores = 80U,
+    bool qwen4_l2 = false) {
   const std::optional<U32> tok_word =
       dynamic_tokens ? std::optional<U32>{6U} : std::optional<U32>{};
   if (allow_chunk_nax && gdn_chunk_ws.buffer != nullptr &&
@@ -466,7 +509,9 @@ inline void emit_gdn_recurrent_forward(
     const Ref ctrl_ref{gdn_chunk_ws.buffer, gdn_chunk_ws.offset + ws.qk_bytes,
                        ws.ctrl_bytes};
     auto &prep = e.emit(
-        "gdn_chunk_nax", "omlx_m5_gdn_chunk_prepare_c64",
+        "gdn_chunk_nax",
+        qwen4_l2 ? "omlx_m5_qwen4_gdn_chunk_prepare_c64"
+                 : "omlx_m5_gdn_chunk_prepare_c64",
         {.width = U64(key_heads) * 128U, .height = ws.max_chunks},
         {.width = 128U},
         {convolved, a, b, a_log, dt_bias, qk_ref, ctrl_ref});
@@ -494,14 +539,19 @@ inline void emit_gdn_recurrent_forward(
   }
   if (capacity >= tb8_min_tokens && key_dim == 128U &&
       (value_dim % 16U) == 0U && (gv % 16U) == 0U && gdn_tb8_enabled()) {
-    auto &rec = e.emit("gdn_layer", "omlx_m5_gdn_recurrent_tb8",
-                       {.width = 128, .height = gv / 16U}, {.width = 128},
-                       {convolved, a, b, a_log, dt_bias, state0, recurrent});
+    auto &rec = e.emit(
+        "gdn_layer",
+        qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_tb8"
+                 : "omlx_m5_gdn_recurrent_tb8",
+        {.width = 128, .height = gv / 16U}, {.width = 128},
+        {convolved, a, b, a_log, dt_bias, state0, recurrent});
     e.dynamic(rec, 7, params, tok_word);
   } else {
-    auto &rec = e.emit("gdn_layer", "omlx_m5_gdn_recurrent",
-                       {.width = 32, .height = gv}, {.width = 32},
-                       {convolved, a, b, a_log, dt_bias, state0, recurrent});
+    auto &rec = e.emit(
+        "gdn_layer",
+        qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent" : "omlx_m5_gdn_recurrent",
+        {.width = 32, .height = gv}, {.width = 32},
+        {convolved, a, b, a_log, dt_bias, state0, recurrent});
     e.dynamic(rec, 7, params, tok_word);
   }
 }

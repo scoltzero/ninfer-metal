@@ -1,4 +1,5 @@
 #include "../src/gdn_prefill.h"
+#include "../src/w4a8_nax.h"
 #include "omlx_m5/artifact.h"
 #include "omlx_m5/quantization.h"
 #include "omlx_m5/qwen_forward.h"
@@ -1809,6 +1810,686 @@ Json test_qwen_forward_integration(const MetalContext &ctx,
   return reports;
 }
 
+std::vector<std::int8_t> read_i8_buf(const MetalBuffer &buf,
+                                     std::size_t count) {
+  const auto raw = buf.read(0, count);
+  std::vector<std::int8_t> out(count);
+  std::memcpy(out.data(), raw.data(), raw.size());
+  return out;
+}
+
+Json test_qwen4_gdn_mega_and_t1(const MetalContext &ctx,
+                                const std::filesystem::path &libs,
+                                bool gpu_pipeline_ready) {
+  const bool icb_ok = ctx.capabilities().profile.compute_icb_eligible;
+  const char *sv_env = std::getenv("MTL_SHADER_VALIDATION");
+  const bool shader_val = sv_env != nullptr && std::string_view(sv_env) != "0" &&
+                          !std::string_view(sv_env).empty();
+  const U64 sram_scale = shader_val ? 2ULL : 1ULL;
+  const U64 sram_pad = shader_val ? 256ULL : 0ULL;
+
+  // 1. Pipeline & static TG SRAM checks for Qwen4 T=1 mega-kernel, verify conv,
+  //    and C=64 chunked NAX kernels.
+  for (const char *fn : {"omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate",
+                         "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_silu",
+                         "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_f16",
+                         "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_silu_f16"}) {
+    const auto info = ctx.warmup_pipeline(
+        {.key = std::string("test.q4.") + fn,
+         .library_key = "test.gdn_layer",
+         .function_name = fn,
+         .variant = "test",
+         .support_indirect_command_buffers = icb_ok});
+    require(info.max_threads_per_threadgroup >= 512ULL,
+            std::string(fn) + " max_threads_per_threadgroup < 512");
+    require(info.static_threadgroup_memory_bytes <= 4096ULL * sram_scale,
+            std::string(fn) + " static TG SRAM unexpectedly high");
+  }
+  for (const char *fn : {"omlx_m5_qwen4_gdn_t1_recurrent_norm_gate",
+                         "omlx_m5_qwen4_gdn_t1_recurrent_norm_gate_silu",
+                         "omlx_m5_qwen4_gdn_conv_silu_vec4_t1",
+                         "omlx_m5_qwen4_gdn_conv_silu_vec4_t8_verify_save",
+                         "omlx_m5_qwen4_gdn_norm_gate_f16"}) {
+    const auto info = ctx.warmup_pipeline(
+        {.key = std::string("test.q4.") + fn,
+         .library_key = "test.gdn_layer",
+         .function_name = fn,
+         .variant = "test",
+         .support_indirect_command_buffers = icb_ok});
+    require(info.max_threads_per_threadgroup >= 256ULL,
+            std::string(fn) + " max_threads_per_threadgroup < 256");
+  }
+
+  // Exact Qwen3.8-Flash-Next geometry for T=1 decode & verify conv parity:
+  // Hk = 16, Hv = 48, Dk = 128, Dv = 128, conv = 10240, gv = 6144.
+  constexpr U32 q4_hk = 16U;
+  constexpr U32 q4_hv = 48U;
+  constexpr U32 kd = 128U;
+  constexpr U32 vd = 128U;
+  constexpr U32 q4_gv = q4_hv * vd;
+  constexpr U32 q4_conv = 2U * q4_hk * kd + q4_gv;
+  constexpr U32 ver_max_t = 8U;
+
+  std::vector<std::uint16_t> q4_qkv(std::size_t(ver_max_t) * q4_conv);
+  std::vector<std::uint16_t> q4_cw(std::size_t(q4_conv) * 4U);
+  std::vector<std::uint16_t> q4_hist(3U * q4_conv);
+  std::vector<std::uint16_t> q4_z(std::size_t(ver_max_t) * q4_gv);
+  std::vector<std::uint16_t> q4_nw(vd);
+  std::vector<std::uint16_t> q4_a(std::size_t(ver_max_t) * q4_hv);
+  std::vector<std::uint16_t> q4_b(std::size_t(ver_max_t) * q4_hv);
+  std::vector<std::uint16_t> q4_alog(q4_hv);
+  std::vector<std::uint16_t> q4_dt(q4_hv);
+  std::vector<float> q4_state(std::size_t(q4_gv) * kd);
+
+  for (std::size_t i = 0; i < q4_qkv.size(); ++i) {
+    q4_qkv[i] = float_to_bf16(
+        float(int((i * 37ULL + 19ULL) % 251ULL) - 125) / 64.0f);
+  }
+  for (std::size_t i = 0; i < q4_cw.size(); ++i) {
+    q4_cw[i] =
+        float_to_bf16(float(int((i * 17ULL + 5ULL) % 89ULL) - 44) / 64.0f);
+  }
+  for (std::size_t i = 0; i < q4_hist.size(); ++i) {
+    q4_hist[i] =
+        float_to_bf16(float(int((i * 23ULL + 11ULL) % 131ULL) - 65) / 64.0f);
+  }
+  for (std::size_t i = 0; i < q4_z.size(); ++i) {
+    q4_z[i] =
+        float_to_bf16(float(int((i * 31ULL + 13ULL) % 197ULL) - 98) / 64.0f);
+  }
+  for (U32 d = 0; d < vd; ++d) {
+    q4_nw[d] = float_to_bf16(0.75f + 0.5f * float(d % 17U) / 16.0f);
+  }
+  for (std::size_t i = 0; i < q4_a.size(); ++i) {
+    q4_a[i] =
+        float_to_bf16(float(int((i * 13ULL + 7ULL) % 101ULL) - 55) / 16.0f);
+    q4_b[i] =
+        float_to_bf16(float(int((i * 29ULL + 3ULL) % 97ULL) - 48) / 16.0f);
+  }
+  for (U32 h = 0; h < q4_hv; ++h) {
+    q4_alog[h] = float_to_bf16(-1.2f + 0.04f * float(h));
+    q4_dt[h] = float_to_bf16(-0.5f + 0.02f * float(h));
+  }
+  for (std::size_t i = 0; i < q4_state.size(); ++i) {
+    q4_state[i] = float(int((i * 43ULL + 11ULL) % 199ULL) - 99) / 256.0f;
+  }
+
+  auto qkv_b = ctx.upload(std::as_bytes(std::span(q4_qkv)));
+  auto cw_b = ctx.upload(std::as_bytes(std::span(q4_cw)));
+  auto hist_ref_b = ctx.make_buffer(q4_hist.size() * 2ULL);
+  auto hist_opt_b = ctx.make_buffer(q4_hist.size() * 2ULL);
+  auto conv_ref_b = ctx.make_buffer(q4_qkv.size() * 2ULL);
+  auto conv_opt_b = ctx.make_buffer(q4_qkv.size() * 2ULL);
+  auto rqkv_opt_b = ctx.make_buffer(q4_qkv.size() * 2ULL);
+  auto z_b = ctx.upload(std::as_bytes(std::span(q4_z)));
+  auto nw_b = ctx.upload(std::as_bytes(std::span(q4_nw)));
+  auto a_b = ctx.upload(std::as_bytes(std::span(q4_a)));
+  auto b_b = ctx.upload(std::as_bytes(std::span(q4_b)));
+  auto alog_b = ctx.upload(std::as_bytes(std::span(q4_alog)));
+  auto dt_b = ctx.upload(std::as_bytes(std::span(q4_dt)));
+  auto st_ref_b = ctx.make_buffer(q4_state.size() * sizeof(float));
+  auto st_opt_b = ctx.make_buffer(q4_state.size() * sizeof(float));
+  auto rec_ref_b = ctx.make_buffer(std::size_t(q4_gv) * 2ULL);
+  auto out_ref_b = ctx.make_buffer(std::size_t(q4_gv) * 2ULL);
+  auto out_opt_b = ctx.make_buffer(std::size_t(q4_gv) * 2ULL);
+
+  // 2. Qwen4 T=1 Fused Mega-Kernel (48 TGs x 512 threads) 0-ULP vs 3-dispatch ref!
+  for (bool sig : {true, false}) {
+    const auto p8 =
+        words({q4_hk, q4_hv, kd, vd, q4_conv, 4U, 1U, word(1.0e-6f)});
+    hist_ref_b.write(std::as_bytes(std::span(q4_hist)));
+    st_ref_b.write(std::as_bytes(std::span(q4_state)));
+    {
+      Encoder e(ctx, libs, 1U,
+                std::string("test.q4.t1.ref.") + (sig ? "sig" : "silu"));
+      auto &d_conv = e.emit("gdn_layer", "omlx_m5_qwen4_gdn_conv_silu",
+                            {.width = q4_conv}, {.width = 128U},
+                            {{&qkv_b, 0, qkv_b.size()},
+                             {&cw_b, 0, cw_b.size()},
+                             {&hist_ref_b, 0, hist_ref_b.size()},
+                             {&conv_ref_b, 0, conv_ref_b.size()}});
+      e.dynamic(d_conv, 4, p8);
+      auto &d_rec = e.emit("gdn_layer", "omlx_m5_qwen4_gdn_recurrent",
+                           {.width = 32U, .height = q4_gv}, {.width = 32U},
+                           {{&conv_ref_b, 0, conv_ref_b.size()},
+                            {&a_b, 0, a_b.size()},
+                            {&b_b, 0, b_b.size()},
+                            {&alog_b, 0, alog_b.size()},
+                            {&dt_b, 0, dt_b.size()},
+                            {&st_ref_b, 0, st_ref_b.size()},
+                            {&rec_ref_b, 0, rec_ref_b.size()}});
+      e.dynamic(d_rec, 7, p8);
+      auto &d_ng = e.emit("gdn_layer",
+                          sig ? "omlx_m5_qwen4_gdn_norm_gate"
+                              : "omlx_m5_gdn_norm_gate",
+                          {.width = 32U, .height = q4_hv}, {.width = 32U},
+                          {{&rec_ref_b, 0, rec_ref_b.size()},
+                           {&z_b, 0, z_b.size()},
+                           {&nw_b, 0, nw_b.size()},
+                           {&out_ref_b, 0, out_ref_b.size()}});
+      e.dynamic(d_ng, 4, p8);
+      auto prof = e.finish(false);
+      const std::array calls{MetalCommandInvocation{
+          .plan = &prof.plan,
+          .bindings = prof.bindings,
+          .parameters = &prof.parameters}};
+      (void)ctx.execute_batch(calls);
+    }
+    const auto ref_out = read_u16_buf(out_ref_b, q4_gv);
+    const auto ref_st = read_f32_buf(st_ref_b, q4_state.size());
+    const auto ref_hist = read_u16_buf(hist_ref_b, q4_hist.size());
+
+    for (bool use_icb : {false, true}) {
+      hist_opt_b.write(std::as_bytes(std::span(q4_hist)));
+      st_opt_b.write(std::as_bytes(std::span(q4_state)));
+      std::vector<std::uint16_t> sentinel(q4_gv, 0x5A5AU);
+      out_opt_b.write(std::as_bytes(std::span(sentinel)));
+      Encoder e(ctx, libs, 1U,
+                std::string("test.q4.t1.mega.") + (sig ? "sig." : "silu.") +
+                    (use_icb ? "icb" : "dir"));
+      auto &d_fused = e.emit(
+          "gdn_layer",
+          sig ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate"
+              : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_silu",
+          {.width = 512U, .height = q4_hv}, {.width = 512U},
+          {{&qkv_b, 0, qkv_b.size()},
+           {&cw_b, 0, cw_b.size()},
+           {&hist_opt_b, 0, hist_opt_b.size()},
+           {&a_b, 0, a_b.size()},
+           {&b_b, 0, b_b.size()},
+           {&alog_b, 0, alog_b.size()},
+           {&dt_b, 0, dt_b.size()},
+           {&st_opt_b, 0, st_opt_b.size()},
+           {&z_b, 0, z_b.size()},
+           {&nw_b, 0, nw_b.size()},
+           {&out_opt_b, 0, out_opt_b.size()}});
+      e.dynamic(d_fused, 11, p8, 6U);
+      auto &d_ch = e.emit("gdn_layer", "omlx_m5_gdn_commit_history_vec4_t1",
+                          {.width = q4_conv / 4U}, {.width = 256U},
+                          {{&hist_opt_b, 0, hist_opt_b.size()},
+                           {&qkv_b, 0, qkv_b.size()}});
+      e.dynamic(d_ch, 2, p8, 6U);
+      auto prof = e.finish(use_icb);
+      if (use_icb && prof.icb.has_value()) {
+        (void)ctx.replay_icb(*prof.icb);
+      } else {
+        const std::array calls{MetalCommandInvocation{
+            .plan = &prof.plan,
+            .bindings = prof.bindings,
+            .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(calls);
+      }
+      require(read_u16_buf(out_opt_b, q4_gv) == ref_out,
+              "Qwen4 T=1 fused mega-kernel output 0-ULP mismatch");
+      require(read_f32_buf(st_opt_b, q4_state.size()) == ref_st,
+              "Qwen4 T=1 fused mega-kernel state 0-ULP mismatch");
+      require(read_u16_buf(hist_opt_b, q4_hist.size()) == ref_hist,
+              "Qwen4 T=1 fused mega-kernel history 0-ULP mismatch");
+    }
+
+    // Also verify standalone `qwen4_gdn_conv_silu_vec4_t1` + `qwen4_gdn_t1_recurrent_norm_gate`.
+    hist_opt_b.write(std::as_bytes(std::span(q4_hist)));
+    st_opt_b.write(std::as_bytes(std::span(q4_state)));
+    {
+      Encoder e(ctx, libs, 1U,
+                std::string("test.q4.t1.rec_ng.") + (sig ? "sig" : "silu"));
+      auto &d_c1 = e.emit("gdn_layer", "omlx_m5_qwen4_gdn_conv_silu_vec4_t1",
+                          {.width = q4_conv / 4U}, {.width = 64U},
+                          {{&qkv_b, 0, qkv_b.size()},
+                           {&cw_b, 0, cw_b.size()},
+                           {&hist_opt_b, 0, hist_opt_b.size()},
+                           {&conv_opt_b, 0, conv_opt_b.size()}});
+      e.dynamic(d_c1, 4, p8);
+      auto &d_rng = e.emit(
+          "gdn_layer",
+          sig ? "omlx_m5_qwen4_gdn_t1_recurrent_norm_gate"
+              : "omlx_m5_qwen4_gdn_t1_recurrent_norm_gate_silu",
+          {.width = 256U, .height = q4_hv}, {.width = 256U},
+          {{&conv_opt_b, 0, conv_opt_b.size()},
+           {&a_b, 0, a_b.size()},
+           {&b_b, 0, b_b.size()},
+           {&alog_b, 0, alog_b.size()},
+           {&dt_b, 0, dt_b.size()},
+           {&st_opt_b, 0, st_opt_b.size()},
+           {&z_b, 0, z_b.size()},
+           {&nw_b, 0, nw_b.size()},
+           {&out_opt_b, 0, out_opt_b.size()}});
+      e.dynamic(d_rng, 9, p8);
+      auto prof = e.finish(false);
+      const std::array calls{MetalCommandInvocation{
+          .plan = &prof.plan,
+          .bindings = prof.bindings,
+          .parameters = &prof.parameters}};
+      (void)ctx.execute_batch(calls);
+    }
+    require(read_u16_buf(out_opt_b, q4_gv) == ref_out &&
+                read_f32_buf(st_opt_b, q4_state.size()) == ref_st &&
+                read_u16_buf(hist_opt_b, q4_hist.size()) == ref_hist,
+            "Qwen4 T=1 conv_vec4_t1 + recurrent_norm_gate 0-ULP mismatch");
+  }
+
+  // 3. Qwen4 Fused Verify Conv (`omlx_m5_qwen4_gdn_conv_silu_vec4_t8_verify_save`)
+  //    0-ULP vs `omlx_m5_qwen4_gdn_conv_silu`, leaving `state1` strictly untouched!
+  for (U32 vt : {1U, 2U, 3U, 4U, 5U, 8U}) {
+    hist_ref_b.write(std::as_bytes(std::span(q4_hist)));
+    hist_opt_b.write(std::as_bytes(std::span(q4_hist)));
+    std::vector<std::uint16_t> sentinel(std::size_t(ver_max_t) * q4_conv, 0x5A5AU);
+    conv_opt_b.write(std::as_bytes(std::span(sentinel)));
+    rqkv_opt_b.write(std::as_bytes(std::span(sentinel)));
+    const auto p_ref =
+        words({q4_hk, q4_hv, kd, vd, q4_conv, 4U, vt, word(1.0e-6f)});
+    const auto p_cap =
+        words({q4_hk, q4_hv, kd, vd, q4_conv, 4U, ver_max_t, word(1.0e-6f)});
+    {
+      Encoder e(ctx, libs, vt, "test.q4.ver_conv.ref." + std::to_string(vt));
+      auto &d = e.emit("gdn_layer", "omlx_m5_qwen4_gdn_conv_silu",
+                       {.width = q4_conv}, {.width = 128U},
+                       {{&qkv_b, 0, qkv_b.size()},
+                        {&cw_b, 0, cw_b.size()},
+                        {&hist_ref_b, 0, hist_ref_b.size()},
+                        {&conv_ref_b, 0, conv_ref_b.size()}});
+      e.dynamic(d, 4, p_ref);
+      auto prof = e.finish(false);
+      const std::array calls{MetalCommandInvocation{
+          .plan = &prof.plan,
+          .bindings = prof.bindings,
+          .parameters = &prof.parameters}};
+      (void)ctx.execute_batch(calls);
+    }
+    {
+      Encoder e(ctx, libs, ver_max_t,
+                "test.q4.ver_conv.fused." + std::to_string(vt));
+      auto &d = e.emit("gdn_layer",
+                       "omlx_m5_qwen4_gdn_conv_silu_vec4_t8_verify_save",
+                       {.width = (q4_conv + 3U) / 4U, .height = 1U},
+                       {.width = 64U, .height = 2U},
+                       {{&qkv_b, 0, qkv_b.size()},
+                        {&cw_b, 0, cw_b.size()},
+                        {&hist_opt_b, 0, hist_opt_b.size()},
+                        {&conv_opt_b, 0, conv_opt_b.size()},
+                        {&rqkv_opt_b, 0, rqkv_opt_b.size()}});
+      e.dynamic(d, 5, p_cap, 6U);
+      auto prof = e.finish(true);
+      for (const auto &patch : prof.patches) {
+        const U32 v = vt * patch.multiplier;
+        std::memcpy(prof.parameter_data.data() + patch.offset + patch.word * 4U,
+                    &v, 4U);
+      }
+      prof.parameters.write("step", prof.parameter_data);
+      if (prof.icb.has_value()) {
+        (void)ctx.replay_icb(*prof.icb);
+      } else {
+        const std::array calls{MetalCommandInvocation{
+            .plan = &prof.plan,
+            .bindings = prof.bindings,
+            .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(calls);
+      }
+    }
+    const std::size_t active_elems = std::size_t(vt) * q4_conv;
+    require(read_u16_buf(conv_opt_b, active_elems) ==
+                read_u16_buf(conv_ref_b, active_elems),
+            "Qwen4 fused verify conv output 0-ULP mismatch at T=" +
+                std::to_string(vt));
+    const auto got_rqkv = read_u16_buf(rqkv_opt_b, active_elems);
+    require(std::equal(got_rqkv.begin(), got_rqkv.end(), q4_qkv.begin()),
+            "Qwen4 fused verify conv replay_qkv mismatch at T=" +
+                std::to_string(vt));
+    require(read_u16_buf(hist_opt_b, q4_hist.size()) == q4_hist,
+            "Qwen4 fused verify conv unexpectedly mutated state1");
+  }
+
+  if (!gpu_pipeline_ready) {
+    return {{"t1_mega_0ulp_verified", true},
+            {"verify_conv_0ulp_verified", true},
+            {"chunk64_gpu_skipped", true}};
+  }
+
+  // 4. Pipeline SRAM audit for Qwen4 C=64 chunked NAX kernels.
+  const U64 sram_cap = 16384ULL * sram_scale;
+  const U64 dv16_cap = 10240ULL * sram_scale;
+  for (const auto &[fn, cap] : std::vector<std::pair<const char *, U64>>{
+           {"omlx_m5_qwen4_gdn_chunk_prepare_c64", sram_cap},
+           {"omlx_m5_qwen4_gdn_chunk_prepare_conv_c64", sram_cap},
+           {"omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv16_flex_c64", dv16_cap},
+           {"omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv32_flex_c64", sram_cap},
+           {"omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv64_c64", sram_cap},
+           {"omlx_m5_qwen4_gdn_chunk_norm_gate_inplace_bf16_c64", sram_pad},
+           {"omlx_m5_qwen4_gdn_chunk_norm_gate_inplace_f16_c64", sram_pad}}) {
+    const auto info = ctx.warmup_pipeline(
+        {.key = std::string("test.q4.nax.") + fn,
+         .library_key = "test.gdn_chunk_nax",
+         .function_name = fn,
+         .variant = "test",
+         .support_indirect_command_buffers = icb_ok});
+    require(info.max_threads_per_threadgroup >= 128ULL &&
+                info.static_threadgroup_memory_bytes <= cap,
+            std::string(fn) + " exceeded WP3.3 SRAM/thread budget");
+  }
+
+  // 5. Qwen4 C=64 Chunked NAX Prefill (BF16 + Fused W4A8 A8 Stage 3!) vs
+  //    exact Qwen4 reference (`qwen4_gdn_conv_silu_vec4_t8` +
+  //    `qwen4_gdn_recurrent_tb8` + `qwen4_gdn_norm_gate`).
+  constexpr U32 hk = 4U;
+  constexpr U32 hv = 12U; // repeat = 3 (exact Qwen3.8-Flash-Next ratio 48/16!)
+  constexpr U32 gv = hv * vd;
+  constexpr U32 conv_w = 2U * hk * kd + gv;
+  constexpr U32 max_t = 256U;
+
+  std::vector<std::uint16_t> qkv_w(std::size_t(max_t) * conv_w);
+  std::vector<std::uint16_t> cw_w(std::size_t(conv_w) * 4U);
+  std::vector<std::uint16_t> hist_w(3U * conv_w);
+  std::vector<std::uint16_t> z_w(std::size_t(max_t) * gv);
+  std::vector<std::uint16_t> nw_w(vd);
+  std::vector<std::uint16_t> a_w(std::size_t(max_t) * hv);
+  std::vector<std::uint16_t> b_w(std::size_t(max_t) * hv);
+  std::vector<std::uint16_t> alog_w(hv);
+  std::vector<std::uint16_t> dt_w(hv);
+  std::vector<float> st_w(std::size_t(gv) * kd);
+
+  for (std::size_t i = 0; i < qkv_w.size(); ++i)
+    qkv_w[i] = float_to_bf16(float(int((i * 41ULL + 17ULL) % 251ULL) - 125) / 64.0f);
+  for (std::size_t i = 0; i < cw_w.size(); ++i)
+    cw_w[i] = float_to_bf16(float(int((i * 19ULL + 7ULL) % 89ULL) - 44) / 64.0f);
+  for (std::size_t i = 0; i < hist_w.size(); ++i)
+    hist_w[i] = float_to_bf16(float(int((i * 23ULL + 5ULL) % 131ULL) - 65) / 64.0f);
+  for (std::size_t i = 0; i < z_w.size(); ++i)
+    z_w[i] = float_to_bf16(float(int((i * 31ULL + 11ULL) % 197ULL) - 98) / 64.0f);
+  for (U32 d = 0; d < vd; ++d)
+    nw_w[d] = float_to_bf16(0.75f + 0.5f * float(d % 17U) / 16.0f);
+  for (std::size_t i = 0; i < a_w.size(); ++i) {
+    a_w[i] = float_to_bf16(float(int((i * 13ULL + 9ULL) % 101ULL) - 55) / 16.0f);
+    b_w[i] = float_to_bf16(float(int((i * 29ULL + 5ULL) % 97ULL) - 48) / 16.0f);
+  }
+  for (U32 h = 0; h < hv; ++h) {
+    alog_w[h] = float_to_bf16(-1.1f + 0.18f * float(h));
+    dt_w[h] = float_to_bf16(-0.45f + 0.07f * float(h));
+  }
+  for (std::size_t i = 0; i < st_w.size(); ++i)
+    st_w[i] = float(int((i * 43ULL + 13ULL) % 199ULL) - 99) / 256.0f;
+
+  auto p_qkv = ctx.upload(std::as_bytes(std::span(qkv_w)));
+  auto p_cw = ctx.upload(std::as_bytes(std::span(cw_w)));
+  auto p_hist_ref = ctx.make_buffer(hist_w.size() * 2ULL);
+  auto p_hist_opt = ctx.make_buffer(hist_w.size() * 2ULL);
+  auto p_conv = ctx.make_buffer(qkv_w.size() * 2ULL);
+  auto p_z = ctx.upload(std::as_bytes(std::span(z_w)));
+  auto p_nw = ctx.upload(std::as_bytes(std::span(nw_w)));
+  auto p_a = ctx.upload(std::as_bytes(std::span(a_w)));
+  auto p_b = ctx.upload(std::as_bytes(std::span(b_w)));
+  auto p_alog = ctx.upload(std::as_bytes(std::span(alog_w)));
+  auto p_dt = ctx.upload(std::as_bytes(std::span(dt_w)));
+  auto p_st_ref = ctx.make_buffer(st_w.size() * sizeof(float));
+  auto p_st_opt = ctx.make_buffer(st_w.size() * sizeof(float));
+  auto p_rec_ref = ctx.make_buffer(std::size_t(max_t) * gv * 2ULL);
+  auto p_out_ref = ctx.make_buffer(std::size_t(max_t) * gv * 2ULL);
+  auto p_out_opt = ctx.make_buffer(std::size_t(max_t) * gv * 2ULL);
+  auto p_out_a8 = ctx.make_buffer(std::size_t(max_t) * gv * 2ULL);
+  const auto ws_l = gdn_chunk_nax_workspace_layout(max_t, hk, hv);
+  auto p_ws = ctx.make_private_buffer(ws_l.total_bytes);
+
+  const bool has_w4a8 =
+      std::filesystem::is_regular_file(libs / "omlx_m5_w4a8_nax.metallib");
+  const auto a8_l = w4a8_nax_workspace_layout(max_t, gv);
+  auto a8_qa_opt = ctx.make_buffer(a8_l.qa_bytes);
+  auto a8_sa_opt = ctx.make_buffer(a8_l.sa_bytes);
+  auto a8_ra_opt = ctx.make_buffer(a8_l.ra_bytes);
+  auto a8_qa_ref = ctx.make_buffer(a8_l.qa_bytes);
+  auto a8_sa_ref = ctx.make_buffer(a8_l.sa_bytes);
+  auto a8_ra_ref = ctx.make_buffer(a8_l.ra_bytes);
+
+  Json q4_prefill_reports = Json::array();
+  double worst_out_max_abs = 0.0;
+  double worst_out_rel_l2 = 0.0;
+  double worst_st_max_abs = 0.0;
+  double worst_st_rel_l2 = 0.0;
+
+  for (U32 live_t : {64U, 73U, 100U, 128U, 256U}) {
+    const U32 cap_t = (live_t == 100U) ? 256U : ((live_t == 73U) ? 128U : live_t);
+    const U32 mp = w4a8_nax_mp(cap_t);
+    const auto p8_live =
+        words({hk, hv, kd, vd, conv_w, 4U, live_t, word(1.0e-6f)});
+    const auto p8_cap =
+        words({hk, hv, kd, vd, conv_w, 4U, cap_t, word(1.0e-6f)});
+    const auto p9_cap =
+        words({hk, hv, kd, vd, conv_w, 4U, cap_t, word(1.0e-6f), mp});
+
+    // Reference Qwen4 prefill: conv_silu_vec4_t8 + commit_history +
+    // qwen4_gdn_recurrent_tb8 + qwen4_gdn_norm_gate.
+    p_hist_ref.write(std::as_bytes(std::span(hist_w)));
+    p_st_ref.write(std::as_bytes(std::span(st_w)));
+    {
+      Encoder e(ctx, libs, live_t, "test.q4.prefill.ref." + std::to_string(live_t));
+      emit_gdn_conv_silu(e, live_t, conv_w, {&p_qkv, 0, p_qkv.size()},
+                         {&p_cw, 0, p_cw.size()},
+                         {&p_hist_ref, 0, p_hist_ref.size()},
+                         {&p_conv, 0, p_conv.size()}, p8_live, false,
+                         /*qwen4_round_conv=*/true);
+      auto &d_tb8 = e.emit("gdn_layer", "omlx_m5_qwen4_gdn_recurrent_tb8",
+                           {.width = 128U, .height = gv / 16U}, {.width = 128U},
+                           {{&p_conv, 0, p_conv.size()},
+                            {&p_a, 0, p_a.size()},
+                            {&p_b, 0, p_b.size()},
+                            {&p_alog, 0, p_alog.size()},
+                            {&p_dt, 0, p_dt.size()},
+                            {&p_st_ref, 0, p_st_ref.size()},
+                            {&p_rec_ref, 0, p_rec_ref.size()}});
+      e.dynamic(d_tb8, 7, p8_live);
+      auto &d_ng = e.emit("gdn_layer", "omlx_m5_qwen4_gdn_norm_gate",
+                          {.width = 32U, .height = U64(live_t) * hv},
+                          {.width = 32U},
+                          {{&p_rec_ref, 0, p_rec_ref.size()},
+                           {&p_z, 0, p_z.size()},
+                           {&p_nw, 0, p_nw.size()},
+                           {&p_out_ref, 0, p_out_ref.size()}});
+      e.dynamic(d_ng, 4, p8_live);
+      auto prof = e.finish(false);
+      const std::array calls{MetalCommandInvocation{
+          .plan = &prof.plan,
+          .bindings = prof.bindings,
+          .parameters = &prof.parameters}};
+      (void)ctx.execute_batch(calls);
+    }
+    const auto ref_out_f32 =
+        u16_bf16_to_f32(read_u16_buf(p_out_ref, std::size_t(live_t) * gv));
+    const auto ref_st_f32 = read_f32_buf(p_st_ref, st_w.size());
+    const auto ref_hist = read_u16_buf(p_hist_ref, hist_w.size());
+
+    // Qwen4 C=64 Mega-Prefill (BF16) across default dv16x8, dv16x10, dv32x4, dv64.
+    std::vector<std::uint16_t> bf16_mega_u16;
+    std::vector<float> bf16_mega_st;
+    for (const char *slice_env : {"16x8", "16x10", "32x4", "64"}) {
+      ScopedEnv e_sl("OMLX_M5_GDN_STAGE2_SLICE", slice_env);
+      p_hist_opt.write(std::as_bytes(std::span(hist_w)));
+      p_st_opt.write(std::as_bytes(std::span(st_w)));
+      std::vector<std::uint16_t> sentinel(std::size_t(max_t) * gv, 0x5A5AU);
+      p_out_opt.write(std::as_bytes(std::span(sentinel)));
+
+      Encoder e(ctx, libs, cap_t,
+                std::string("test.q4.mega.bf16.") + slice_env + ".T" +
+                    std::to_string(live_t));
+      const bool ok = try_emit_gdn_mega_prefill(
+          e, cap_t, gv, hk, hv, kd, vd, conv_w,
+          {&p_qkv, 0, p_qkv.size()}, {&p_cw, 0, p_cw.size()},
+          {&p_hist_opt, 0, p_hist_opt.size()}, {&p_a, 0, p_a.size()},
+          {&p_b, 0, p_b.size()}, {&p_alog, 0, p_alog.size()},
+          {&p_dt, 0, p_dt.size()}, {&p_st_opt, 0, p_st_opt.size()},
+          {&p_z, 0, p_z.size()}, {&p_nw, 0, p_nw.size()},
+          {&p_out_opt, 0, p_out_opt.size()}, false, {&p_ws, 0, p_ws.size()},
+          true, p8_cap, p9_cap, /*dynamic_tokens=*/true, 80U, {}, {}, {}, 0U,
+          false, 1.0e-6f, {}, {}, 0U, false, false, false,
+          /*qwen4_l2=*/true, /*sigmoid_gate=*/true);
+      require(ok && e.profile.gdn_numeric_contract_id ==
+                        "gdn.chunk64_bf16_nax.f32_state.mega_v1",
+              "Qwen4 try_emit_gdn_mega_prefill (BF16) failed");
+      auto prof = e.finish(true);
+      for (const auto &patch : prof.patches) {
+        const U32 v = live_t * patch.multiplier;
+        std::memcpy(prof.parameter_data.data() + patch.offset + patch.word * 4U,
+                    &v, 4U);
+      }
+      prof.parameters.write("step", prof.parameter_data);
+      if (prof.icb.has_value()) {
+        (void)ctx.replay_icb(*prof.icb);
+      } else {
+        const std::array calls{MetalCommandInvocation{
+            .plan = &prof.plan,
+            .bindings = prof.bindings,
+            .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(calls);
+      }
+
+      const auto got_out_u16 =
+          read_u16_buf(p_out_opt, std::size_t(live_t) * gv);
+      const auto got_st = read_f32_buf(p_st_opt, st_w.size());
+      const auto got_hist = read_u16_buf(p_hist_opt, hist_w.size());
+      require(got_hist == ref_hist,
+              "Qwen4 C=64 mega prefill history 0-ULP mismatch at T=" +
+                  std::to_string(live_t));
+      if (bf16_mega_u16.empty()) {
+        bf16_mega_u16 = got_out_u16;
+        bf16_mega_st = got_st;
+      } else {
+        require(got_out_u16 == bf16_mega_u16 && got_st == bf16_mega_st,
+                std::string("Qwen4 C=64 slice ") + slice_env +
+                    " diverged from 16x8 at T=" + std::to_string(live_t));
+      }
+    }
+
+    const auto out_err =
+        compare_f32(u16_bf16_to_f32(bf16_mega_u16), ref_out_f32,
+                    "qwen4_mega_bf16_out_T" + std::to_string(live_t));
+    const auto st_err =
+        compare_f32(bf16_mega_st, ref_st_f32,
+                    "qwen4_mega_bf16_state_T" + std::to_string(live_t));
+    require(out_err.max_abs <= 8.0e-2 && out_err.rel_l2 <= 1.5e-2 &&
+                st_err.max_abs <= 4.0e-2 && st_err.rel_l2 <= 1.0e-2,
+            "Qwen4 C=64 mega prefill out of tolerance vs tb8 ref at T=" +
+                std::to_string(live_t) +
+                " (out_max=" + std::to_string(out_err.max_abs) +
+                ", out_rel=" + std::to_string(out_err.rel_l2) +
+                ", st_max=" + std::to_string(st_err.max_abs) + ")");
+    worst_out_max_abs = std::max(worst_out_max_abs, out_err.max_abs);
+    worst_out_rel_l2 = std::max(worst_out_rel_l2, out_err.rel_l2);
+    worst_st_max_abs = std::max(worst_st_max_abs, st_err.max_abs);
+    worst_st_rel_l2 = std::max(worst_st_rel_l2, st_err.rel_l2);
+
+    // Qwen4 C=64 Mega-Prefill with Fused W4A8 Stage 3 (fwht64=false/true &
+    // skip_ra=false/true, sigmoid_gate=true): 0-ULP bit-exact to BF16 Stage 3 +
+    // standalone quantize_a8_g64!
+    if (has_w4a8) {
+      const auto a8_cap_l = w4a8_nax_workspace_layout(cap_t, gv);
+      for (bool fwht64 : {false, true}) {
+        for (bool skip_ra : {false, true}) {
+          p_hist_opt.write(std::as_bytes(std::span(hist_w)));
+          p_st_opt.write(std::as_bytes(std::span(st_w)));
+          const std::vector<float> ra_sentinel(a8_cap_l.ra_bytes / 4ULL, -7.25f);
+          if (skip_ra) {
+            a8_ra_opt.write(std::as_bytes(std::span(ra_sentinel)));
+          }
+          {
+            Encoder e(ctx, libs, cap_t,
+                      std::string("test.q4.mega.a8.") +
+                          (fwht64 ? "fwht." : "raw.") +
+                          (skip_ra ? "nora." : "ra.") +
+                          std::to_string(live_t));
+            const bool ok = try_emit_gdn_mega_prefill(
+                e, cap_t, gv, hk, hv, kd, vd, conv_w,
+                {&p_qkv, 0, p_qkv.size()}, {&p_cw, 0, p_cw.size()},
+                {&p_hist_opt, 0, p_hist_opt.size()}, {&p_a, 0, p_a.size()},
+                {&p_b, 0, p_b.size()}, {&p_alog, 0, p_alog.size()},
+                {&p_dt, 0, p_dt.size()}, {&p_st_opt, 0, p_st_opt.size()},
+                {&p_z, 0, p_z.size()}, {&p_nw, 0, p_nw.size()},
+                {&p_out_a8, 0, p_out_a8.size()}, false, {&p_ws, 0, p_ws.size()},
+                true, p8_cap, p9_cap, /*dynamic_tokens=*/true, 80U,
+                {&a8_qa_opt, 0, a8_cap_l.qa_bytes},
+                {&a8_sa_opt, 0, a8_cap_l.sa_bytes},
+                {&a8_ra_opt, 0, a8_cap_l.ra_bytes}, a8_cap_l.mp,
+                /*a8_write_bf16=*/true, 1.0e-6f, {}, {}, 0U, false,
+                /*a8_fwht64=*/fwht64, /*a8_skip_ra=*/skip_ra,
+                /*qwen4_l2=*/true, /*sigmoid_gate=*/true);
+            require(ok && e.profile.gdn_numeric_contract_id ==
+                              "gdn.chunk64_bf16_nax.f32_state.mega_a8_v1",
+                    "Qwen4 try_emit_gdn_mega_prefill (W4A8) failed");
+            auto prof = e.finish(true);
+            for (const auto &patch : prof.patches) {
+              const U32 v = live_t * patch.multiplier;
+              std::memcpy(
+                  prof.parameter_data.data() + patch.offset + patch.word * 4U,
+                  &v, 4U);
+            }
+            prof.parameters.write("step", prof.parameter_data);
+            if (prof.icb.has_value()) {
+              (void)ctx.replay_icb(*prof.icb);
+            } else {
+              const std::array calls{MetalCommandInvocation{
+                  .plan = &prof.plan,
+                  .bindings = prof.bindings,
+                  .parameters = &prof.parameters}};
+              (void)ctx.execute_batch(calls);
+            }
+          }
+          // Reference 2-pass: quantize BF16 Stage-3 output via standalone quantize_a8_g64.
+          if (!skip_ra) {
+            p_out_opt.write(std::as_bytes(std::span(bf16_mega_u16)));
+            Encoder e(ctx, libs, cap_t,
+                      std::string("test.q4.a8.ref.") +
+                          (fwht64 ? "fwht." : "raw.") + std::to_string(live_t));
+            emit_quantize_a8_g64(e, {&p_out_opt, 0, p_out_opt.size()},
+                                 {&a8_qa_ref, 0, a8_cap_l.qa_bytes},
+                                 {&a8_sa_ref, 0, a8_cap_l.sa_bytes},
+                                 {&a8_ra_ref, 0, a8_cap_l.ra_bytes}, gv,
+                                 /*explicit_t=*/live_t,
+                                 /*mp_override=*/a8_cap_l.mp, fwht64);
+            auto prof = e.finish(false);
+            const std::array calls{MetalCommandInvocation{
+                .plan = &prof.plan,
+                .bindings = prof.bindings,
+                .parameters = &prof.parameters}};
+            (void)ctx.execute_batch(calls);
+          }
+          require(read_u16_buf(p_out_a8, std::size_t(live_t) * gv) ==
+                      bf16_mega_u16,
+                  "Qwen4 fused A8 Stage-3 BF16 writeback 0-ULP mismatch");
+          require(read_f32_buf(p_st_opt, st_w.size()) == bf16_mega_st,
+                  "Qwen4 fused A8 Stage-3 state 0-ULP mismatch");
+          require(read_i8_buf(a8_qa_opt, a8_cap_l.qa_bytes) ==
+                      read_i8_buf(a8_qa_ref, a8_cap_l.qa_bytes),
+                  "Qwen4 fused A8 Stage-3 Qa 0-ULP mismatch");
+          require(read_f32_buf(a8_sa_opt, a8_cap_l.sa_bytes / 4ULL) ==
+                      read_f32_buf(a8_sa_ref, a8_cap_l.sa_bytes / 4ULL),
+                  "Qwen4 fused A8 Stage-3 Sa 0-ULP mismatch");
+          if (skip_ra) {
+            require(read_f32_buf(a8_ra_opt, a8_cap_l.ra_bytes / 4ULL) ==
+                        ra_sentinel,
+                    "Qwen4 fused A8 Stage-3 skip_ra modified Ra buffer");
+          } else {
+            require(read_f32_buf(a8_ra_opt, a8_cap_l.ra_bytes / 4ULL) ==
+                        read_f32_buf(a8_ra_ref, a8_cap_l.ra_bytes / 4ULL),
+                    "Qwen4 fused A8 Stage-3 Ra 0-ULP mismatch");
+          }
+        }
+      }
+    }
+
+    q4_prefill_reports.push_back({{"tokens", live_t},
+                                  {"cap", cap_t},
+                                  {"out_max_abs", out_err.max_abs},
+                                  {"out_rel_l2", out_err.rel_l2},
+                                  {"state_max_abs", st_err.max_abs},
+                                  {"state_rel_l2", st_err.rel_l2},
+                                  {"a8_0ulp_verified", has_w4a8}});
+  }
+
+  return {{"t1_mega_48x512_0ulp_verified", true},
+          {"verify_conv_0ulp_verified", true},
+          {"chunk64_worst_out_max_abs", worst_out_max_abs},
+          {"chunk64_worst_out_rel_l2", worst_out_rel_l2},
+          {"chunk64_worst_state_max_abs", worst_st_max_abs},
+          {"chunk64_worst_state_rel_l2", worst_st_rel_l2},
+          {"chunk64_reports", q4_prefill_reports}};
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1840,6 +2521,7 @@ int main(int argc, char **argv) {
     const auto dv64 = test_dv64_zero_ulp_parity(ctx, libs, gpu_pipeline_ready);
     const auto wp33 = test_wp33_adaptive_scheduler_and_flex_parity(
         ctx, libs, gpu_pipeline_ready);
+    const auto q4 = test_qwen4_gdn_mega_and_t1(ctx, libs, gpu_pipeline_ready);
     const auto e2e =
         test_qwen_forward_integration(ctx, fixtures, libs, gpu_pipeline_ready);
 
@@ -1849,6 +2531,7 @@ int main(int argc, char **argv) {
                        {"operator_parity", op},
                        {"dv64_zero_ulp_parity", dv64},
                        {"wp33_adaptive_scheduler", wp33},
+                       {"qwen4_gdn_opt", q4},
                        {"qwen_integration", e2e},
                        {"passed", true}})
                      .dump(2)

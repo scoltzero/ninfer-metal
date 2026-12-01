@@ -4510,12 +4510,23 @@ kernel void omlx_m5_gdn_chunk_norm_gate_inplace_a8_g64_c64(
   const float2 nw_lo = float2(reinterpret_cast<device const bfloat2 *>(norm_weight)[lane]);
   const float2 nw_hi = float2(reinterpret_cast<device const bfloat2 *>(norm_weight + 64ul)[lane]);
 
-  const bfloat2 o_lo = bfloat2(
-      bfloat((v_lo.x * inv * nw_lo.x) * g_lo.x / (1.0f + exp(-g_lo.x))),
-      bfloat((v_lo.y * inv * nw_lo.y) * g_lo.y / (1.0f + exp(-g_lo.y))));
-  const bfloat2 o_hi = bfloat2(
-      bfloat((v_hi.x * inv * nw_hi.x) * g_hi.x / (1.0f + exp(-g_hi.x))),
-      bfloat((v_hi.y * inv * nw_hi.y) * g_hi.y / (1.0f + exp(-g_hi.y))));
+  const bool sigmoid_gate = (p.write_bf16 & 8u) != 0u;
+  const float n_lo_x = v_lo.x * inv * nw_lo.x;
+  const float n_lo_y = v_lo.y * inv * nw_lo.y;
+  const float n_hi_x = v_hi.x * inv * nw_hi.x;
+  const float n_hi_y = v_hi.y * inv * nw_hi.y;
+  const bfloat2 o_lo =
+      sigmoid_gate
+          ? bfloat2(bfloat(float(bfloat(n_lo_x)) / (1.0f + exp(-g_lo.x))),
+                    bfloat(float(bfloat(n_lo_y)) / (1.0f + exp(-g_lo.y))))
+          : bfloat2(bfloat(n_lo_x * g_lo.x / (1.0f + exp(-g_lo.x))),
+                    bfloat(n_lo_y * g_lo.y / (1.0f + exp(-g_lo.y))));
+  const bfloat2 o_hi =
+      sigmoid_gate
+          ? bfloat2(bfloat(float(bfloat(n_hi_x)) / (1.0f + exp(-g_hi.x))),
+                    bfloat(float(bfloat(n_hi_y)) / (1.0f + exp(-g_hi.y))))
+          : bfloat2(bfloat(n_hi_x * g_hi.x / (1.0f + exp(-g_hi.x))),
+                    bfloat(n_hi_y * g_hi.y / (1.0f + exp(-g_hi.y))));
 
   if ((p.write_bf16 & 1u) != 0u) {
     reinterpret_cast<device bfloat2 *>(row)[lane] = o_lo;
