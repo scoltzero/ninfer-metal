@@ -386,8 +386,10 @@ public:
     const_cast<MetalBuffer *>(get("zero").buffer)
         ->write(std::vector<std::byte>(256));
     cached_slots.resize(std::min(max_context, cfg.sliding_window));
-    gpu_cores = nax_estimate_gpu_cores(context.capabilities().device_name,
-                                       detail::probe_host_agx_gpu_cores());
+    const auto silicon_tuning = detail::resolve_silicon_tuning(context);
+    gpu_cores = silicon_tuning.gpu_cores;
+    linear_split_k_target_slices = silicon_tuning.linear_split_k_target_slices;
+    const U32 target_sk = linear_split_k_target_slices;
     bf16_nax_enabled =
         (linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
          linear_policy == LinearNumericPolicy::Legacy) &&
@@ -429,8 +431,8 @@ public:
           candidates.push_back(weight(p + suffix));
         }
       }
-      mxfp4_nax_cache =
-          Mxfp4NaxCache::acquire(&weights, context, directory, candidates);
+      mxfp4_nax_cache = Mxfp4NaxCache::acquire(&weights, context, directory,
+                                               candidates, target_sk);
       if (mxfp4_nax_cache && mxfp4_nax_cache->active()) {
         const U32 max_mp = mxfp4_nax_mp(std::min(max_context, 1024U));
         const U32 max_k =
@@ -467,7 +469,7 @@ public:
               ? static_cast<const void *>(&weights)
               : static_cast<const void *>(head.planes.front().buffer);
       affine_nax_head_cache = AffineNaxCache::acquire(
-          head_key, context, directory, get("zero"), {head});
+          head_key, context, directory, get("zero"), {head}, target_sk);
     }
     if (affine_nax_runtime_eligible(context, directory)) {
       std::vector<MaterializedWeightView> draft_candidates;
@@ -491,7 +493,8 @@ public:
       }
       if (!draft_candidates.empty()) {
         affine_nax_draft_cache = AffineNaxCache::acquire(
-            &weights, context, directory, get("zero"), draft_candidates);
+            &weights, context, directory, get("zero"), draft_candidates,
+            target_sk);
       }
     }
     if ((affine_nax_head_cache && affine_nax_head_cache->active()) ||
@@ -688,7 +691,8 @@ public:
            std::to_string(config.selector_top_k) + ".eps" +
            std::to_string(word(config.epsilon)) + ".th" +
            std::to_string(word(config.rope_theta)) + ".ctx" +
-           std::to_string(max_context) + ".m4sr" +
+           std::to_string(max_context) + ".gc" + std::to_string(gpu_cores) +
+           ".lsk" + std::to_string(linear_split_k_target_slices) + ".m4sr" +
            (m4_short_routes ? "1" : "0") + ".bf16nax" +
            (bf16_nax_enabled ? "1" : "0") + ".tl-" + taps + ".ws" +
            hex64(wsig) + ".v2";
@@ -729,7 +733,7 @@ public:
       grp = "bf16.nax.bk" + std::to_string(bk) + "." + tag + ".sk1.v1";
     } else {
       const U32 bn = bf16_nax_bn(n, bk);
-      const U32 sk = bf16_nax_split_k(n, k, bk, bn);
+      const U32 sk = bf16_nax_split_k(n, k, bk, bn, gpu_cores);
       const U32 padded_n = ((n + bn - 1u) / bn) * bn;
       const U32 rf = nax_select_row_factor(sel_t);
       const U32 bm =
@@ -2303,6 +2307,7 @@ public:
   bool bf16_nax_enabled = false;
   bool selector_nax_f32_enabled = false;
   U32 gpu_cores = 64u;
+  U32 linear_split_k_target_slices = 8u;
   std::shared_ptr<DFlashBf16QkvCache> dflash_qkv_cache;
   std::shared_ptr<Mxfp4NaxCache> mxfp4_nax_cache;
   Ref f16_scratch, f16_mid, f16_row_scale, f16_ones_scale;

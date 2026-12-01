@@ -54,8 +54,8 @@ $$\text{TG\_Bytes} = \max\!\big(\text{sizeof}(\text{kloop}(kAOpBM)),\; \text{siz
 
 1. **定律 1 — 离线 `.miv v2/v2.1` 预重排与 `pi_64` 四元组单副本零拷贝**：
    - 使用 `packer/m5_artifact.py convert --nax-pretile` 离线写出 `oq_nax_lane_g{64,128}_v2`（`pi_64` 对合重排 + `FWHT-64`）、`mx_nax_tiled_bk128_v1` 或 `mivfp4_{e2m1,gauss}_g64_s16_v1`，消除运行时重排双份驻留（27B-MXFP4 `27.0 → 14.0 GiB`，27B-oQ4e 相比 `.miv v1` 省去 **`+13.0 GiB`** 影子缓冲 `36.27 → 23.26 GiB`），单份权重零拷贝直通 `M=1..2` QMV、`M=4..16` Verify 与 `M>=32` W4A8 Prefill；配合多 P 核并行校验将冷启动压至 `~1.8–4.6 s`。
-2. **定律 2 — 单核高带宽比下的 GQA `Split-KV` 前移与默认开启**：
-   - 对 `kv_heads <= 8` 模型（如 27B `kv_heads=4`、35B `kv_heads=2`），在 `gpu_cores >= 32` 上默认于 `L >= 2048` 启用 2-SG `s512` NAX `Split-KV`（64c 实测 `L=32K` 提速 **`44.53×`**；`miv-v0.02` 设为默认后 20K–34K `DFlash2` Verify 从 `93.45 ms` 骤降至 **`23.3–24.7 ms`（`4.0×`）**），且门控于 `total_tgs >= gpu_cores` 防短序列饿死核心。
+2. **定律 2 — 单核高带宽比下的 GQA `Split-KV` 前移与按核数单调分片**：
+   - 对 `kv_heads <= 8` 模型（如 27B `kv_heads=4`、35B `kv_heads=2`），由于 M5 全系单核带宽比恒定在 `~15–19 GB/s/核`，在 **Pro / Max / Ultra（`16c–80c`）** 上统一于 `L >= 2048` 默认启用 2-SG `s512` NAX `Split-KV`（64c 实测 `L=32K` 提速 **`44.53×`**；`miv-v0.02` 设为默认后 20K–34K `DFlash2` Verify 从 `93.45 ms` 骤降至 **`23.3–24.7 ms`（`4.0×`）**；仅 Base `8c/10c` 起步于 `4096`），而最大分片数 `split_kv_partitions` 按 `≈ cores/4` 严格单调缩放（`16/12/10/8/5/4/3/2`），且门控于 `total_tgs >= gpu_cores` 防短序列饿死核心。
 3. **定律 3 — 三态分流与 `0-ULP` 双轨契约**：
    - `M=1..2` 纯 AR（`TDom=1` 默认开启）：走零 `uitofp` 预重排直读 `SIMD QMV`（`0x6400u | q` / `E2M1` 次正规安全解码 / `mivfp4` 64-bit 立即数移位）+ `Q5High1Cache`（`-50%` 高位流量）+ `sb_tiled`（消灭 `8×–16×` 跨页放大）+ `0`-dispatch 原子 `add_rmsnorm` + `3`-dispatch `moe9`，80c 跑出 27B MXFP4 **`64.63 tok/s`**、35B MoE **`216.44 tok/s`**；
    - `M=2..32` 投机 Verify / 中并发（`TDom=0`）：走 `W4A16` 硬件固定功能 `BM=8/16/32 SK=8`（`<= 16 KiB`）+ `Q5` 1-bit `q5_h1`，锁定 **`100%` `0-ULP`**；严禁 `M>=3` 多行标量 PSO（撞 `0.08×` 标量 FMA 墙）。
@@ -81,12 +81,12 @@ $$\text{TG\_Bytes} = \max\!\big(\text{sizeof}(\text{kloop}(kAOpBM)),\; \text{siz
     - `Sage2` 用 `WN=4 (D_SLICE=64)` 减半 `O_acc`/`ct_q` 消灭溢出并锁死 **`FP16 P×V`**（比 `MXFP8 P×V` 快 `3.22×` 且 PPL 差小 `9.2×`），使无稀疏 Dense `Sage2` 256K 提速 `2.52×`（`735.8s → 260.0s`）反超 Exact；叠加 `MInference` 将 256K 压至 **`106.65 s`（`2,457 tok/s`, `3.26×`, `192/192` NIAH）**；
     - **WAR 屏障铁律**：任何循环内跨步复用 TG 槽位（如 `attention_sage2.metal:1581` 复用 `tg_mem.fac[0..15]`）写入前必须在 `step > 0` 加 `threadgroup_barrier`，防 `0xffffffffu`（`-NaN`）污染上一步 PV 重缩放。
 11. **定律 11 — GDN 波次对齐 `dv16_flex`（`9.0 KiB`）与 Hybrid `GDN-CacheBlend`**：
-    - 用持久化步幅任务循环 `dv16_flex_c64`（`K_dv ∈ {8, 10}`, `9,216 B`, `3 TGs/core`）替代固定 `dv64`，令 64c 与 80c GPU 均实现精确整数满波；
+    - 用持久化步幅任务循环 `dv16_flex_c64`（`K_dv ∈ {8, 10}`, `9,216 B`, `3 TGs/core`）替代固定 `dv64`，令全部 8 档 M5 SKU 均实现零尾波满载：`8c/16c/32c/64c` 走 `K_dv=8`，`10c/20c/40c` 走 **`K_dv=10`**（`Hv=48 → 480`、`Hv=32 → 320` 精确整除核数），`80c` 27B 走 `K_dv=8`（单波 `384 <= 400`）、35B 走 `K_dv=10`（`320`）；
     - `GDN-CacheBlend`（`<= 9.0 KiB`, `0 B` spill）以 `M_c` 转移矩阵 + `18%` HKVD 令 `16K–128K` 乱序多文档 RAG 暖预填提速 **`4.08×–4.57×`**（最高 `8,156 tok/s`, `100%` QA；注意 `252K` 不宜同时叠加 `92%` MInference + `18%` HKVD）。
-12. **定律 12 — Dual-ANE 三铁律（Bank 分片、`K > 8K` 禁区、Canary + 缓存键递增）与 Dual-ANE 2.0**：
-    - 单 Bank 硬钳定 **`<= 24` procs / `<= 320 MiB/die`**（防 `ANECompilerService` 挂死 `>6 min`，冷编译 `358s → 6.6s`）；
-    - 严禁卸载 `K > 8K` 投影（`down_proj K=17,408` 触发 `6.4×` 激活 SRAM 悬崖 `13.81 → 2.16 TF`）；
-    - 强制 Layer-0 Canary（`<= 0.96`）守门，且 **GPU 预填核每次提速必须递增 `ane_cal_v*` 命名空间（如 `ane_cal_v2_p3 → ane_cal_v3_p31`）**防旧缓存导致 `-6.4%` 倒退；Dual-ANE 2.0 通过 80c 波次削尾（`17,408 → 15,360 + 2,048`）、异步 `gdn_z` 与 MoE `MoeSharedExpertFfn` 进一步释放双 Die 潜能。
+12. **定律 12 — 全系 Apple10 ANE 三铁律（Bank 分片、`K > 8K` 禁区、Canary + 缓存键递增）与 1-Die/2-Die 自适应**：
+    - 单 Bank 硬钳定 **`<= 24` procs / `<= 320 MiB/die`**（Ultra `FP16 SwiGLU` `<= 22` procs / `<= 512 MiB/die`，防 `ANECompilerService` 挂死 `>6 min`，冷编译 `358s → 6.6s`）；
+    - 严禁卸载 `K > 8K` 投影（`down_proj K=17,408` 触发 `6.4×` 激活 SRAM 悬崖 `13.81 → 2.16 TF`），`Auto`（全系 Apple10 1-die/2-die 统一走 `FP16 SwiGLU + K<=8192 + Canary`）与显式 `CompactInt8` 均默认受 `max_in_features = 8192` 护栏保护；
+    - 强制 Layer-0 Canary（`<= 0.96`）守门，且 **GPU 预填核或调度策略每次升级必须递增 `ane_cal_v*` 命名空间（现行 **`ane_cal_v4_m5all`**）**防旧缓存导致 `-6.4%` 倒退；1-die/2-die 均支持 NAX 波次削尾（`compute_ane_wave_snapped_alphas` 至多返回 2 个波次对齐候选）、异步 `gdn_z` 与 MoE `MoeSharedExpertFfn`。
 13. **定律 13 — `mivfp4` / `mivfp4e` 软硬协同编码与 `[oq_requant_forbidden]`**：
     - 利用 `int8_t` `[-127, 127]` 余量把 `G=16` 4-bit 子缩放折叠入 `G=64` 超块（`4.50 bpw`），64-bit 立即数移位零 LUT，零偏置去掉 `ra` 将 W4A8 SRAM 压至 **`8.50 KiB` (`8,704 B`)**；`BF16/FP16/FP8` 进 `encoder/` 5 级 SpinQuant + `MACaQ`，`MXFP4/NVFP4` 进 `packer/` 无损直转 `mivfp4_e2m1`，**社区 `oQ4e` 严格保留原生 `oq_nax_lane_g64_v2` 禁止二次有损量化**。
 14. **定律 14 — 局部 `-ffast-math` 白名单隔离与 Canonical Pad-on-Pack**：
@@ -107,27 +107,36 @@ $$W_{\text{shared}}(\text{pretiled .miv v2/v2.1}) + B \times S_{\text{slot}}(L, 
 
 ---
 
-## 4. Apple M5 全系硅片分级调优手册（Base / Pro / Max / Ultra 64c / Ultra 80c 均已定型）
+## 4. Apple M5 全系硅片分级调优手册（官方 8 档 Base / Pro / Max / Ultra 全覆盖）
 
-### 4.1 全家族规格、实测标定与推荐工作负载总表
+### 4.1 全家族 8 档官方 SKU 规格、实测标定与推荐工作负载总表
 
-| 硅片档位 (`profile_id`) | GPU / NAX 核数 | 带宽 (实测/标称) | 常见内存档位 | 预重排 `.miv v2/v2.1` | Prefill 推荐配置 | Verify `SK` (`N<65K` / `lm_head`) | Split-KV 起点 / 分片 | 主力生产定位与实测标杆 |
+| 硅片档位 (`profile_id`) | GPU / NAX 核数 & ANE | 带宽 (实测/官网) | 常见内存档位 | 预重排 `.miv v2/v2.1` | Prefill 推荐配置与 ANE (`ane_cal_v4_m5all`) | Verify `SK` (`N<65K` / `lm_head` / `BF16`) | Split-KV 起点 / 分片 (`≈cores/4`) | 主力生产定位与实测/先验标杆 |
 |---|---:|---|---|:-:|---|---|---|---|
-| **M5 Base**<br>`apple-m5-10gpu` | `10 / 10` | `153 GB/s` | `16–32 GB` | **强制必开** | `W4A8` + `Sage2` + `ANE(auto)`（Canary 易激活） | `SK=1..2` / `1` | `16K–32K` / `2..4` | `16–24GB` 主力 `≤14B`；`32GB` 跑 `27B` `B=1 @ 8K–16K`（`K=3..4`） |
-| **M5 Pro**<br>`apple-m5-pro-16/20gpu` | `16–20` | `307 GB/s` | `36–64 GB` | **强制必开** | `W4A8` + `Sage2` + `ANE(auto)`，流式桶 `1024–2048` | `SK=2..4` / `1..2` | `8K–16K` / `4` | `48–64GB` 稳跑 `27B + DFlash2 B=1..2` 或 `35B MoE B=1..4`（`K=4..5`） |
-| **M5 Max**<br>`apple-m5-max-32/40gpu` | `32–40` | `614 GB/s` | `64–128 GB` | **强制必开** | `W4A8` + `Sage2` + `MInf` + `ANE(auto)`（40c 算力/带宽比同 80c Ultra） | `SK=4` / `2` | `2K–4K` / `8` | 单人工作站甜点：`128GB` 跑 `27B + DF2 B=4@64K` 与 `35B MoE B=8@128K` |
-| **M5 Ultra 64c（已实测）**<br>`apple-m5-ultra-64gpu` | **`64 / 64`** | 标称 `1.2 TB/s`<br>实测 **`1095 GB/s`** | **`96 GB`**<br>(`WS=77.8 GiB`) | **强制必开** | `W4A8` + `Sage2` + `MInf`；GDN `dv16_flex` `K_dv=8` 满波；`FAKE_GPU_CORES=64` 实测 `64K` **`2,606 tok/s`** | **`SK=8` / `2`**<br>(`<= 16 KiB`) | **`2048` / `12`** | 最高单核带宽比（`18.75 GB/s/核`）；`affine4_g128` 仅 **`23.8–24.5 GiB`** 跑通 `B=8@64K` 与 `B=4@128K`；`35B B=8` `463.5 tok/s` |
-| **M5 Ultra 80c（已全面实测）**<br>`apple-m5-ultra-80gpu` | **`80 / 80`**<br>+ Dual-ANE `h17g` | 标称 `1.2 TB/s`<br>实测 **`992.1 GB/s`** | **`256 / 512 GB`**<br>(`WS=240 GiB`) | **强制推荐** | **`W4A8` (`150–167 TF`) + `Sage2` + `MInf`**；GDN `dv16_flex` `K_dv=8/10` 满波；`ANE(auto)` 经 `ane_cal_v3_p31` 守门 | **`SK=8` / `2`**<br>(`<= 16 KiB`) | **`2048` / `16`** | **全矩阵实测标杆**：`27B AR 64.6 / DF2 186.7 / B=4 500.6 tok/s`；`35B AR 216.4 / B=8 846.3 tok/s`；**`32K 2,832 tok/s`、`256K 106.65 s` (`2,457 tok/s`, `3.26×`, `192/192` NIAH)**；`CacheBlend 8,156 tok/s` |
+| **M5 Base 8c**<br>`apple-m5-8gpu` | `8 / 8`<br>+ 1-Die ANE (`16c`) | **`153 GB/s`** | `16–32 GB` | **强制必开** | `W4A8` + `Sage2` + `ANE(auto)`（1-die `FP16 SwiGLU`, `K<=8192`, `chunk=1024`, `α=0.30/0.24`, `Canary`）；GDN `dv16_flex` `K_dv=8` 满波 | `SK=1` / `1` / `2` | **`4096` / `2`** | `16–24GB` 主力 `≤14B`；`32GB` 跑 `27B` `B=1 @ 8K–16K`（`K=3`；小内存建议 `memory` 工作区） |
+| **M5 Base 10c**<br>`apple-m5-10gpu` | `10 / 10`<br>+ 1-Die ANE (`16c`) | **`153 GB/s`** | `16–32 GB` | **强制必开** | `W4A8` + `Sage2` + `ANE(auto)`（1-die `FP16 SwiGLU`, `K<=8192`, `chunk=1024`, `α=0.28/0.22`, `Canary`）；GDN `dv16_flex` **`K_dv=10` 满波** | `SK=1` / `1` / `2` | **`4096` / `3`** | `16–24GB` 主力 `≤14B`；`32GB` 跑 `27B` `B=1 @ 8K–16K`（`K=3`；小内存建议 `memory` 工作区） |
+| **M5 Pro 16c**<br>`apple-m5-pro-16gpu` | `16 / 16`<br>+ 1-Die ANE (`16c`) | **`307 GB/s`** | `24–64 GB` | **强制必开** | `W4A8` + `Sage2` + `ANE(auto)`（1-die `FP16 SwiGLU`, `K<=8192`, `chunk=1024`, `α=0.26/0.20`, `Canary`）；GDN `dv16_flex` `K_dv=8` 满波 | `SK=2` / `2` / `2` | **`2048` / `4`** | `48–64GB` 稳跑 `27B + DF2 B=1..2` 或 `35B MoE B=1..4`（`K=4`；`B>=3` 自动带宽门控） |
+| **M5 Pro 20c**<br>`apple-m5-pro-20gpu` | `20 / 20`<br>+ 1-Die ANE (`16c`) | **`307 GB/s`** | `24–64 GB` | **强制必开** | `W4A8` + `Sage2` + `ANE(auto)`（1-die `FP16 SwiGLU`, `K<=8192`, `chunk=1024`, `α=0.22/0.16`, `Canary` + 双波次对齐）；GDN `dv16_flex` **`K_dv=10` 满波** | `SK=2` / `2` / `2` | **`2048` / `5`** | `48–64GB` 稳跑 `27B + DF2 B=1..2` 或 `35B MoE B=1..4`（`K=4`；多模型可选 `balanced` 工作区） |
+| **M5 Max 32c**<br>`apple-m5-max-32gpu` | `32 / 32`<br>+ 1-Die ANE (`16c`) | **`460 GB/s`** | `36–128 GB` | **强制必开** | `W4A8` + `Sage2` + `MInf` + `ANE(auto)`（1-die `FP16 SwiGLU`, `K<=8192`, `chunk=1024`, `α=0.14/0.11`, `Canary`）；GDN `dv16_flex` `K_dv=8` 满波 | `SK=4` / `2` / `4` | **`2048` / `8`** | 均衡工作站：`64–128GB` 跑 `27B + DF2 B=2..4` 与 `35B MoE B=4..8`（`K=5`；`32c:1ANE` 同 `64c:2ANE`） |
+| **M5 Max 40c**<br>`apple-m5-max-40gpu` | `40 / 40`<br>+ 1-Die ANE (`16c`) | **`614 GB/s`** | `48–128 GB` | **强制必开** | `W4A8` + `Sage2` + `MInf` + `ANE(auto)`（1-die `FP16 SwiGLU`, `K<=8192`, `chunk=1024`, `α=0.10/0.08`, `Canary`）；GDN `dv16_flex` **`K_dv=10` 满波** | `SK=4` / `2` / `4` | **`2048` / `10`** | 单人工作站甜点：`128GB` 跑 `27B + DF2 B=4@64K` 与 `35B MoE B=8@128K`（`K=5`；`40c:1ANE` 算力/带宽比同 `80c:2ANE`） |
+| **M5 Ultra 64c（已实测）**<br>`apple-m5-ultra-64gpu` | **`64 / 64`**<br>+ Dual-ANE (`32c`) | 标称 `1.2 TB/s`<br>实测 **`1095 GB/s`** | **`96 GB`**<br>(`WS=77.8 GiB`) | **强制必开** | `W4A8` + `Sage2` + `MInf` + `ANE(auto)`（2-die `chunk=2048`, `α=0.12/0.10`, `ane_cal_v4_m5all`）；GDN `dv16_flex` `K_dv=8` 满波；`FAKE_GPU_CORES=64` 实测 `64K` **`2,606 tok/s`** | **`SK=8` / `2` / `4`**<br>(`<= 16 KiB`) | **`2048` / `12`** | 最高单核带宽比（`18.75 GB/s/核`）；`affine4_g128` 仅 **`23.8–24.5 GiB`** 跑通 `B=8@64K` 与 `B=4@128K`；`35B B=8` `463.5 tok/s` |
+| **M5 Ultra 80c（已全面实测）**<br>`apple-m5-ultra-80gpu` | **`80 / 80`**<br>+ Dual-ANE `h17g` (`32c`) | 标称 `1.2 TB/s`<br>实测 **`992.1 GB/s`** | **`256 / 512 GB`**<br>(`WS=240 GiB`) | **强制推荐** | **`W4A8` (`150–167 TF`) + `Sage2` + `MInf`**；GDN `dv16_flex` `K_dv=8/10` 满波；`ANE(auto)`（2-die `chunk=2048`, `α=0.10/0.08`）经 `ane_cal_v4_m5all` 守门 | **`SK=8` / `2` / `4`**<br>(`<= 16 KiB`) | **`2048` / `16`** | **全矩阵实测标杆**：`27B AR 64.6 / DF2 186.7 / B=4 500.6 tok/s`；`35B AR 216.4 / B=8 846.3 tok/s`；**`32K 2,832 tok/s`、`256K 106.65 s` (`2,457 tok/s`, `3.26×`, `192/192` NIAH)**；`CacheBlend 8,156 tok/s` |
 
-### 4.2 新硅片标准校准与审计 SOP（四步闭环）
+> **关键设计注记**：
+> - **Split-KV 单调分片规律**：Pro / Max / Ultra 全系统一于 `L = 2048` 启用 Split-KV（`kv_heads=2..4` 即可激活 `8–16` 核，净提速 `3×–4×`），仅 Base `8c/10c` 起步于 `4096`；最大并发分片数 `split_kv_partitions ≈ cores/4` 严格按 `16 / 12 / 10 / 8 / 5 / 4 / 3 / 2` 单调缩放。
+> - **GDN `dv16_flex` 全核数零尾波**：`10c / 20c / 40c` 自动切 `K_dv=10`（`Hv=48 → 480`、`Hv=32 → 320` 均整除核数，零尾波），`8c / 16c / 32c / 64c` 保持 `K_dv=8`，`80c` 保持 27B `K_dv=8` / 35B `K_dv=10`。
+> - **全系 Apple10 `ANE(auto)`**：8 档 M5 统一使用现代 `FP16 SwiGLU + K<=8192 + Layer-0 Canary` 管线（非 Ultra 1-die 默认 `chunk=1024`，Ultra 2-die 默认 `chunk=2048`），彻底避免回退旧 `CompactInt8` 撞 `K > 8K` SRAM 悬崖。
+
+### 4.2 新硅片标准校准与审计 SOP（四步闭环，含 M5 Base / Pro / Max `--allow-m5-series`）
 
 ```bash
 # 1. 自动识别目标 M5+ SKU 并加载隔离环境变量
 eval "$(./omlx/.venv/bin/python miv/tools/m5_silicon_profile.py --shell-env)"
 
 # 2. H0 双峰值硬件计数器标定 + H1 五大算子族扫描
-./miv/tools/run_m5_ultra_capability.sh --iterations 50
-./miv/tools/run_m5_ultra_tuning.sh --stages h1_l,h1_a,h1_g,h1_c,h1_m --iterations 30
+#    注：M5 Ultra 可直接运行；M5 Base / Pro / Max 真机校准传入 --allow-m5-series 放开全系门禁
+./miv/tools/run_m5_ultra_capability.sh --allow-m5-series --iterations 50
+./miv/tools/run_m5_ultra_tuning.sh --allow-m5-series --stages h1_l,h1_a,h1_g,h1_c,h1_m --iterations 30
 ./omlx/.venv/bin/python miv/tools/m5_silicon_profile.py \
   --emit-calibration-template "docs/backend/silicon-calibrations/${M5_SILICON_PROFILE_ID}.json"
 
@@ -149,12 +158,13 @@ python3 scripts/bench_m5ultra_prefill_matrix.py --help
 | `--prefill-attention-mode {exact_nax,sage2}` | `exact_nax` | `exact_nax` 走 `<= 14 KiB` `BK=16/WN=4`；`sage2` 走 `<= 15.5 KiB` `WN=4 FP16-PV`（无稀疏即反超 Exact `1.31×`） |
 | `--prefill-sparse-minference` | `off` | 与 `sage2` 正交叠加，8K→256K 跳过 `52%–93.8%` 块，`256K` 冷 TTFT 提速 **`3.26×`**（`192/192` NIAH） |
 | `--prefill-cache-blend` | `off` | 混合架构多文档乱序 RAG 暖预填（`4.1×–4.6×` 提速，`100%` QA through `128K`） |
-| `--prefill-ane-mode {off,auto,compact_int8,ultra_fp16_swiglu}` | `off` | `auto` 承载 Dual-ANE 2.0（80c 波次削尾 + 异步 `gdn_z` + MoE `SharedExpert`），均受 `ane_cal_v3_p31` Layer-0 Canary (`<=0.96`) 自动守门 |
+| `--prefill-ane-mode {off,auto,compact_int8,ultra_fp16_swiglu}` | `off` | `auto` 覆盖全部 Apple10 M5（1-die `chunk=1024` / Ultra 2-die `chunk=2048`），统一走 `FP16 SwiGLU + K<=8192 + 波次削尾 + 异步 gdn_z + MoE SharedExpert`，受 **`ane_cal_v4_m5all`** Layer-0 Canary (`<=0.96`) 自动守门；显式 `compact_int8` 同样启用 `K<=8192` 与 Canary 护栏 |
+| `--prefill-workspace-mode {performance,balanced,memory}`<br>*(TOML `[engine] prefill_workspace_mode` / `OMLX_M5_PREFILL_WORKSPACE_MODE` / **`MIV.app`「性能」标签页**)* | `performance` | 控制预填瞬态主工作区行数：`performance`（默认，Dense `2048` / MoE `4096` 行，满吞吐）；`balanced`（`1024` / `2048` 行，临时显存减半，适合 36–64 GB 多模型/长上下文）；`memory`（`512` / `1024` 行，极限压减瞬态工作区，适合 16–36 GB 小内存） |
 | `--kv-dtype {bf16,affine4_g128}` | `bf16` *(长上下文推荐 `affine4_g128`)* | `FOSCAR` 4-bit 分组仿射分页 KV（`-71.8%` 体积、`0 B` spill 2-SG Split-KV、`0-ULP` 奇偶） |
 | `--rolling-prefix-cache` | `on` | 启用 UMA 零搬移滚动前缀、`1×` `supersede_entry_id` 原地覆盖与 `<think>` 零回读预解码锚点 |
 | `OMLX_M5_T_DOMAIN_DISPATCH` | `1` *(纯 AR 默认开)* | 非投机 `T=1..2` 走零 `uitofp` `SIMD QMV`；开启投机时自动关闭以锁定 `0-ULP` |
 | `OMLX_M5_OQ4_INT4B` | `0` | 置 `1` 切入 `oQ4e q4` 原生 `int8_t × int4b_format`（`6,912 B` SRAM，5 位小数 PPL 等价，慢 `~8.8%`） |
-| `OMLX_M5_FAKE_GPU_CORES` | 未设置 | 在 80c 上仿真 64c 等小核数波次调度回归测试（如 `GDN dv16_flex` 调度验证） |
+| `OMLX_M5_FAKE_GPU_CORES` | 未设置 | 在 80c 上仿真 64c / 40c / 32c / 20c / 16c / 10c / 8c 等核数波次调度回归测试（如 `GDN dv16_flex` 调度与 ANE `Auto` 验证） |
 
 ---
 

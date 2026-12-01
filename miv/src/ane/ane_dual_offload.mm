@@ -1472,24 +1472,28 @@ AneChannelSplit compute_ane_channel_split(std::uint32_t out_features,
   return split;
 }
 
-double compute_ane_wave_snapped_alpha(std::uint32_t out_features,
-                                      std::uint32_t gpu_cores,
-                                      std::uint32_t active_dies,
-                                      double max_alpha) noexcept {
+std::vector<double> compute_ane_wave_snapped_alphas(
+    std::uint32_t out_features, std::uint32_t gpu_cores,
+    std::uint32_t active_dies, double max_alpha) noexcept {
+  std::vector<double> out;
   if (out_features == 0u || gpu_cores == 0u || active_dies == 0u ||
       max_alpha <= 0.0) {
-    return 0.0;
+    return out;
   }
   // Apple10 NAX sustains 3 resident BM=16 x BN=64 W4A8/W4A16 TGs/core = 192 cols/core/wave.
   const std::uint64_t wave_cols =
       static_cast<std::uint64_t>(gpu_cores) * 192ULL;
   if (wave_cols == 0ULL || wave_cols >= out_features) {
-    return 0.0;
+    return out;
   }
   const std::uint64_t die_align =
       static_cast<std::uint64_t>(active_dies) * kAneRowAlign;
   const std::uint64_t max_waves = (out_features - 1ULL) / wave_cols;
   const double clamped_max = std::clamp(max_alpha, 0.0, 0.95);
+  std::uint64_t first_rows = 0ULL;
+  double first_alpha = 0.0;
+  std::uint64_t last_rows = 0ULL;
+  double last_alpha = 0.0;
   for (std::uint64_t w = max_waves; w >= 1ULL; --w) {
     const std::uint64_t gpu_target = w * wave_cols;
     const std::uint64_t rem = out_features - gpu_target;
@@ -1501,10 +1505,32 @@ double compute_ane_wave_snapped_alpha(std::uint32_t out_features,
     const double alpha =
         static_cast<double>(ane_rows) / static_cast<double>(out_features);
     if (alpha <= clamped_max) {
-      return alpha;
+      if (first_rows == 0ULL) {
+        first_rows = ane_rows;
+        first_alpha = alpha;
+      }
+      last_rows = ane_rows;
+      last_alpha = alpha;
+    } else if (first_rows != 0ULL) {
+      break;
     }
   }
-  return 0.0;
+  if (first_rows != 0ULL) {
+    out.push_back(first_alpha);
+    if (last_rows != first_rows) {
+      out.push_back(last_alpha);
+    }
+  }
+  return out;
+}
+
+double compute_ane_wave_snapped_alpha(std::uint32_t out_features,
+                                      std::uint32_t gpu_cores,
+                                      std::uint32_t active_dies,
+                                      double max_alpha) noexcept {
+  const auto alphas = compute_ane_wave_snapped_alphas(
+      out_features, gpu_cores, active_dies, max_alpha);
+  return alphas.empty() ? 0.0 : alphas.front();
 }
 
 bool ane_weight_view_supported(const MaterializedWeightView &w) noexcept {
@@ -2018,7 +2044,7 @@ std::string compute_calibration_cache_key(
     double bypass_ratio,
     std::optional<double> alpha_override) {
   std::ostringstream oss;
-  oss << "ane_cal_v3_p31"
+  oss << "ane_cal_v4_m5all"
       << "|os=" << os_build
       << "|gc=" << gpu_cores
       << "|dies=" << ane_dies

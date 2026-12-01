@@ -52,6 +52,7 @@ struct ModelServeConfig {
   std::optional<std::int32_t> prefill_chunk_size;
   std::string concurrent_priority = "balanced"; // "prefill" | "balanced" | "decode"
   std::string long_prompt_handling = "context"; // "context" | "speed"
+  std::string prefill_workspace_mode = "performance"; // "performance" | "balanced" | "memory"
   std::uint32_t initial_cache_blocks = 0;
 
   SpeculativeBackend spec_backend = SpeculativeBackend::none;
@@ -117,6 +118,7 @@ struct SidecarModelOverride {
   std::optional<bool> prefill_cache_blend;
   std::optional<PrefillAneMode> prefill_ane_mode;
   std::optional<bool> prefill_ane_offload;
+  std::optional<std::string> prefill_workspace_mode;
   std::optional<std::string> spec_search;
   std::optional<std::string> sampling_contract;
   std::optional<bool> rolling_prefix_cache;
@@ -209,6 +211,7 @@ struct ServeConfig {
   bool cli_prefill_cache_blend_override = false;
   bool cli_prefill_ane_mode_override = false;
   bool cli_prefill_ane_offload_override = false;
+  bool cli_prefill_workspace_mode_override = false;
   bool cli_kv_accel_mode_override = false;
   bool cli_actkv_budget_tokens_override = false;
   bool cli_actkv_reserve_tokens_override = false;
@@ -250,6 +253,7 @@ struct ServeConfig {
   std::optional<std::int32_t> prefill_chunk_size;
   std::string concurrent_priority = "balanced"; // "prefill" | "balanced" | "decode"
   std::string long_prompt_handling = "context"; // "context" | "speed"
+  std::string prefill_workspace_mode = "performance"; // "performance" | "balanced" | "memory"
   std::uint64_t idle_timeout_seconds = 0;       // 0 = disabled
   std::uint32_t initial_cache_blocks = 0;       // 0 = auto
   std::uint32_t embedding_batch_size = 32;

@@ -596,4 +596,54 @@ extension CoreServiceTests {
         XCTAssertNil(service.transition(for: "model-a"))
         XCTAssertEqual(try String(contentsOf: pidFile, encoding: .utf8), initialPid, "hot-unload must not restart core process")
     }
+
+    func testPrefillWorkspaceModeDefaultLegacyDecodeAndLaunchArguments() throws {
+        // 1) Default must be "performance" (Performance First).
+        let defaults = MIVManagementSettings()
+        XCTAssertEqual(defaults.prefillWorkspaceMode, "performance")
+
+        // 2) Legacy JSON without prefillWorkspaceMode must decode to "performance".
+        let legacyJSON = #"{"chunkedPrefill":true,"concurrentPriority":"balanced","prefillPriority":"context"}"#
+        let decodedLegacy = try JSONDecoder().decode(MIVManagementSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.prefillWorkspaceMode, "performance")
+
+        // 3) Round-trip encode/decode preserves explicit mode.
+        var explicit = MIVManagementSettings()
+        explicit.prefillWorkspaceMode = "balanced"
+        let encoded = try JSONEncoder().encode(explicit)
+        let roundTripped = try JSONDecoder().decode(MIVManagementSettings.self, from: encoded)
+        XCTAssertEqual(roundTripped.prefillWorkspaceMode, "balanced")
+
+        // 4) MIVManagement.launchArguments() emits sanitized --prefill-workspace-mode.
+        func workspaceFlagValue(in args: [String]) -> String? {
+            guard let idx = args.firstIndex(of: "--prefill-workspace-mode"),
+                  idx + 1 < args.count else { return nil }
+            return args[idx + 1]
+        }
+
+        for mode in ["performance", "balanced", "memory"] {
+            var s = MIVManagementSettings()
+            s.prefillWorkspaceMode = mode
+            XCTAssertEqual(workspaceFlagValue(in: MIVManagement.launchArguments(for: s)), mode)
+        }
+
+        // Invalid persisted value sanitizes back to "performance".
+        var invalid = MIVManagementSettings()
+        invalid.prefillWorkspaceMode = "invalid_mode"
+        XCTAssertEqual(workspaceFlagValue(in: MIVManagement.launchArguments(for: invalid)), "performance")
+
+        // Verify zero-argument MIVManagement.launchArguments() reads MIVManagement.settings cleanly.
+        let savedData = UserDefaults.standard.data(forKey: "management")
+        defer {
+            if let savedData {
+                UserDefaults.standard.set(savedData, forKey: "management")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "management")
+            }
+        }
+        var live = MIVManagementSettings()
+        live.prefillWorkspaceMode = "memory"
+        MIVManagement.settings = live
+        XCTAssertEqual(workspaceFlagValue(in: MIVManagement.launchArguments()), "memory")
+    }
 }

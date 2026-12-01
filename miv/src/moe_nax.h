@@ -66,24 +66,36 @@ inline U32 moe_nax_min_tokens() {
   return 1u;
 }
 
-inline U32 moe_nax_wide_min_tokens() {
+inline U32 moe_nax_wide_min_tokens(U32 gpu_cores = 64u) {
   if (const char *env = std::getenv("OMLX_M5_MOE_WIDE_MIN_T")) {
     const U32 v = U32(std::strtoul(env, nullptr, 10));
     if (v >= 1u) {
       return v;
     }
   }
-  return 128u;
+  if (gpu_cores >= 48u) {
+    return 128u;
+  }
+  if (gpu_cores >= 28u) {
+    return 96u;
+  }
+  return 64u;
 }
 
-inline U32 moe_nax_bm64_min_tokens() {
+inline U32 moe_nax_bm64_min_tokens(U32 gpu_cores = 64u) {
   if (const char *env = std::getenv("OMLX_M5_MOE_BM64_MIN_T")) {
     const U32 v = U32(std::strtoul(env, nullptr, 10));
     if (v >= 1u) {
       return v;
     }
   }
-  return 256u;
+  if (gpu_cores >= 48u) {
+    return 256u;
+  }
+  if (gpu_cores >= 28u) {
+    return 192u;
+  }
+  return 128u;
 }
 
 inline U32 moe_nax_max_tiles(U32 tokens, U32 top_k = 8u,
@@ -256,8 +268,10 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
   const U32 max_tiles = moe_nax_max_tiles(t, top_k, num_experts);
   const std::optional<U32> tok_w0 =
       explicit_t.has_value() ? std::optional<U32>{} : std::optional<U32>{0u};
-  const U32 wide_min_t = std::max<U32>(65u, moe_nax_wide_min_tokens());
-  const U32 bm64_min_t = std::max<U32>(wide_min_t, moe_nax_bm64_min_tokens());
+  // Keep capacity <= 64 (up to B=8x8 verify/batch) on narrow BM=8 for 0-ULP parity.
+  const U32 wide_min_t = std::max<U32>(65u, moe_nax_wide_min_tokens(gpu_cores));
+  const U32 bm64_min_t =
+      std::max<U32>(wide_min_t, moe_nax_bm64_min_tokens(gpu_cores));
   const bool use_wide =
       (!explicit_t.has_value() || e.delegated_prefill) &&
       e.profile.capacity >= wide_min_t &&
@@ -378,7 +392,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
         e.dynamic(mid_rot, 2, words({t, top_k, f, max_tiles}), tok_w0);
       }
 
-      const U32 dn_sk = ((f / 64u) >= 4u) ? 4u : 2u;
+      const U32 dn_sk = (gpu_cores >= 32u && (f / 64u) >= 4u) ? 4u : 2u;
       const std::string dn_fn = "omlx_m5_moe_" + dn_pfx +
                                 "_nax_down_scatter_n32_sk" +
                                 std::to_string(dn_sk);

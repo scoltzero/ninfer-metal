@@ -57,6 +57,7 @@ class SiliconPreset:
     attention_split_kv_min_context_prior: int
     attention_split_kv_partitions_prior: int
     gdn_prefill_tb8_min_tokens_prior: int
+    moe_prefill_nax_min_tokens_prior: int
     dflash2_draft_tokens_prior: int
     moe_grouped_vs_fallback_active_tokens_prior: int
     notes: str
@@ -81,9 +82,10 @@ SILICON_PRESETS: dict[str, SiliconPreset] = {
         bandwidth_scale_vs_ultra_80=1.00,
         linear_nax_min_tokens_prior=1,
         linear_split_k_target_slices_prior=8,
-        attention_split_kv_min_context_prior=8192,
+        attention_split_kv_min_context_prior=2048,
         attention_split_kv_partitions_prior=16,
-        gdn_prefill_tb8_min_tokens_prior=256,
+        gdn_prefill_tb8_min_tokens_prior=8,
+        moe_prefill_nax_min_tokens_prior=1,
         dflash2_draft_tokens_prior=7,
         moe_grouped_vs_fallback_active_tokens_prior=8,
         notes="Full-core Apple M5 Ultra (80 GPU/NAX, 1.2 TB/s nominal). Primary release target; requires dedicated H0/H1/H2 qualification.",
@@ -102,10 +104,11 @@ SILICON_PRESETS: dict[str, SiliconPreset] = {
         compute_scale_vs_ultra_80=0.80,
         bandwidth_scale_vs_ultra_80=1.00,
         linear_nax_min_tokens_prior=1,
-        linear_split_k_target_slices_prior=6,
-        attention_split_kv_min_context_prior=8192,
+        linear_split_k_target_slices_prior=8,
+        attention_split_kv_min_context_prior=2048,
         attention_split_kv_partitions_prior=12,
-        gdn_prefill_tb8_min_tokens_prior=256,
+        gdn_prefill_tb8_min_tokens_prior=8,
+        moe_prefill_nax_min_tokens_prior=1,
         dflash2_draft_tokens_prior=7,
         moe_grouped_vs_fallback_active_tokens_prior=8,
         notes="Binned Apple M5 Ultra (30 CPU / 64 GPU/NAX, 1.2 TB/s nominal). Shares quad-die UltraFusion bandwidth class with 80-core; 0.80x compute/NAX prior.",
@@ -122,15 +125,16 @@ SILICON_PRESETS: dict[str, SiliconPreset] = {
         fusion_topology="fusion_dual_die",
         memory_bandwidth_gbs_nominal=614.0,
         compute_scale_vs_ultra_80=0.50,
-        bandwidth_scale_vs_ultra_80=0.512,
+        bandwidth_scale_vs_ultra_80=0.5117,
         linear_nax_min_tokens_prior=1,
         linear_split_k_target_slices_prior=4,
-        attention_split_kv_min_context_prior=16384,
-        attention_split_kv_partitions_prior=8,
-        gdn_prefill_tb8_min_tokens_prior=256,
+        attention_split_kv_min_context_prior=2048,
+        attention_split_kv_partitions_prior=10,
+        gdn_prefill_tb8_min_tokens_prior=16,
+        moe_prefill_nax_min_tokens_prior=1,
         dflash2_draft_tokens_prior=5,
         moe_grouped_vs_fallback_active_tokens_prior=8,
-        notes="Full Apple M5 Max (40 GPU/NAX, ~614 GB/s nominal). Half of M5 Ultra 80-core silicon.",
+        notes="Full Apple M5 Max (40 GPU/NAX, 614 GB/s nominal). Half of M5 Ultra 80-core silicon.",
     ),
     "apple-m5-max-32gpu": SiliconPreset(
         profile_id="apple-m5-max-32gpu",
@@ -142,17 +146,18 @@ SILICON_PRESETS: dict[str, SiliconPreset] = {
         nax_units_nominal=32,
         die_count_nominal=2,
         fusion_topology="fusion_dual_die",
-        memory_bandwidth_gbs_nominal=614.0,
+        memory_bandwidth_gbs_nominal=460.0,
         compute_scale_vs_ultra_80=0.40,
-        bandwidth_scale_vs_ultra_80=0.512,
+        bandwidth_scale_vs_ultra_80=0.3833,
         linear_nax_min_tokens_prior=1,
         linear_split_k_target_slices_prior=4,
-        attention_split_kv_min_context_prior=16384,
+        attention_split_kv_min_context_prior=2048,
         attention_split_kv_partitions_prior=8,
-        gdn_prefill_tb8_min_tokens_prior=256,
+        gdn_prefill_tb8_min_tokens_prior=16,
+        moe_prefill_nax_min_tokens_prior=1,
         dflash2_draft_tokens_prior=5,
         moe_grouped_vs_fallback_active_tokens_prior=8,
-        notes="Binned Apple M5 Max (32 GPU/NAX). Half of M5 Ultra 64-core silicon.",
+        notes="Binned Apple M5 Max (32 GPU/NAX, 460 GB/s nominal).",
     ),
     "apple-m5-pro-20gpu": SiliconPreset(
         profile_id="apple-m5-pro-20gpu",
@@ -166,15 +171,16 @@ SILICON_PRESETS: dict[str, SiliconPreset] = {
         fusion_topology="fusion",
         memory_bandwidth_gbs_nominal=307.0,
         compute_scale_vs_ultra_80=0.25,
-        bandwidth_scale_vs_ultra_80=0.256,
-        linear_nax_min_tokens_prior=4,
+        bandwidth_scale_vs_ultra_80=0.2558,
+        linear_nax_min_tokens_prior=1,
         linear_split_k_target_slices_prior=2,
-        attention_split_kv_min_context_prior=32768,
-        attention_split_kv_partitions_prior=4,
-        gdn_prefill_tb8_min_tokens_prior=512,
+        attention_split_kv_min_context_prior=2048,
+        attention_split_kv_partitions_prior=5,
+        gdn_prefill_tb8_min_tokens_prior=32,
+        moe_prefill_nax_min_tokens_prior=4,
         dflash2_draft_tokens_prior=4,
         moe_grouped_vs_fallback_active_tokens_prior=8,
-        notes="Full Apple M5 Pro (20 GPU/NAX, ~307 GB/s nominal). Check unified memory before enabling 27B/35B.",
+        notes="Full Apple M5 Pro (20 GPU/NAX, 307 GB/s nominal). Check unified memory before enabling 27B/35B.",
     ),
     "apple-m5-pro-16gpu": SiliconPreset(
         profile_id="apple-m5-pro-16gpu",
@@ -188,15 +194,16 @@ SILICON_PRESETS: dict[str, SiliconPreset] = {
         fusion_topology="fusion",
         memory_bandwidth_gbs_nominal=307.0,
         compute_scale_vs_ultra_80=0.20,
-        bandwidth_scale_vs_ultra_80=0.256,
-        linear_nax_min_tokens_prior=4,
+        bandwidth_scale_vs_ultra_80=0.2558,
+        linear_nax_min_tokens_prior=1,
         linear_split_k_target_slices_prior=2,
-        attention_split_kv_min_context_prior=32768,
+        attention_split_kv_min_context_prior=2048,
         attention_split_kv_partitions_prior=4,
-        gdn_prefill_tb8_min_tokens_prior=512,
+        gdn_prefill_tb8_min_tokens_prior=32,
+        moe_prefill_nax_min_tokens_prior=4,
         dflash2_draft_tokens_prior=4,
         moe_grouped_vs_fallback_active_tokens_prior=8,
-        notes="Binned Apple M5 Pro (16 GPU/NAX).",
+        notes="Binned Apple M5 Pro (16 GPU/NAX, 307 GB/s nominal).",
     ),
     "apple-m5-10gpu": SiliconPreset(
         profile_id="apple-m5-10gpu",
@@ -211,14 +218,38 @@ SILICON_PRESETS: dict[str, SiliconPreset] = {
         memory_bandwidth_gbs_nominal=153.0,
         compute_scale_vs_ultra_80=0.125,
         bandwidth_scale_vs_ultra_80=0.1275,
-        linear_nax_min_tokens_prior=8,
+        linear_nax_min_tokens_prior=1,
         linear_split_k_target_slices_prior=1,
-        attention_split_kv_min_context_prior=32768,
-        attention_split_kv_partitions_prior=2,
-        gdn_prefill_tb8_min_tokens_prior=512,
+        attention_split_kv_min_context_prior=4096,
+        attention_split_kv_partitions_prior=3,
+        gdn_prefill_tb8_min_tokens_prior=64,
+        moe_prefill_nax_min_tokens_prior=8,
         dflash2_draft_tokens_prior=3,
         moe_grouped_vs_fallback_active_tokens_prior=8,
-        notes="Base Apple M5 (10 GPU/NAX, ~153 GB/s nominal). 27B/35B full residency requires >=32 GB and tight context limits.",
+        notes="Base Apple M5 (10 GPU/NAX, 153 GB/s nominal). 27B/35B full residency requires >=32 GB and tight context limits.",
+    ),
+    "apple-m5-8gpu": SiliconPreset(
+        profile_id="apple-m5-8gpu",
+        chip_family="M5",
+        chip_variant="Base-8GPU",
+        generation="Apple10",
+        support_tier_prior="Tier B/C (32GB max; single-stream or small models)",
+        gpu_cores_nominal=8,
+        nax_units_nominal=8,
+        die_count_nominal=1,
+        fusion_topology="single_die",
+        memory_bandwidth_gbs_nominal=153.0,
+        compute_scale_vs_ultra_80=0.10,
+        bandwidth_scale_vs_ultra_80=0.1275,
+        linear_nax_min_tokens_prior=1,
+        linear_split_k_target_slices_prior=1,
+        attention_split_kv_min_context_prior=4096,
+        attention_split_kv_partitions_prior=2,
+        gdn_prefill_tb8_min_tokens_prior=64,
+        moe_prefill_nax_min_tokens_prior=8,
+        dflash2_draft_tokens_prior=3,
+        moe_grouped_vs_fallback_active_tokens_prior=8,
+        notes="Binned base Apple M5 (8 GPU/NAX, 153 GB/s nominal). 27B/35B full residency requires >=32 GB and tight context limits.",
     ),
     "apple-m4-dev": SiliconPreset(
         profile_id="apple-m4-dev",
@@ -238,6 +269,7 @@ SILICON_PRESETS: dict[str, SiliconPreset] = {
         attention_split_kv_min_context_prior=32768,
         attention_split_kv_partitions_prior=2,
         gdn_prefill_tb8_min_tokens_prior=512,
+        moe_prefill_nax_min_tokens_prior=8,
         dflash2_draft_tokens_prior=0,
         moe_grouped_vs_fallback_active_tokens_prior=8,
         notes="Development and correctness host (Apple9). Not a performance qualification target.",
@@ -376,7 +408,7 @@ def _synthesize_m5_ratio_prior(chip: str, gpu_cores: int) -> SiliconPreset:
         variant = f"Max-{gpu_cores}GPU"
         die_count = 2
         topology = "fusion_dual_die"
-        bw = 614.0
+        bw = 614.0 if gpu_cores >= 36 else 460.0
         tier = "Tier A/B (unlisted Max bin; prior only)"
     elif "pro" in lower:
         variant = f"Pro-{gpu_cores}GPU"
@@ -393,11 +425,39 @@ def _synthesize_m5_ratio_prior(chip: str, gpu_cores: int) -> SiliconPreset:
 
     compute_scale = round(gpu_cores / 80.0, 4)
     bw_scale = round(bw / 1200.0, 4)
-    split_k = max(1, int(round(8 * compute_scale)))
-    split_kv_parts = max(2, int(round(16 * compute_scale)))
-    split_kv_min_ctx = 8192 if gpu_cores >= 56 else (16384 if gpu_cores >= 32 else 32768)
-    nax_min_t = 1 if gpu_cores >= 32 else (4 if gpu_cores >= 16 else 8)
-    draft_k = 7 if bw >= 1000.0 else (5 if bw >= 500.0 else (4 if bw >= 250.0 else 3))
+    split_k = (
+        8
+        if gpu_cores >= 48
+        else (4 if gpu_cores >= 28 else (2 if gpu_cores >= 14 else 1))
+    )
+    if gpu_cores >= 72:
+        split_kv_parts = 16
+    elif gpu_cores >= 48:
+        split_kv_parts = 12
+    elif gpu_cores >= 36:
+        split_kv_parts = 10
+    elif gpu_cores >= 28:
+        split_kv_parts = 8
+    elif gpu_cores >= 18:
+        split_kv_parts = 5
+    elif gpu_cores >= 14:
+        split_kv_parts = 4
+    elif gpu_cores >= 9:
+        split_kv_parts = 3
+    else:
+        split_kv_parts = 2
+    split_kv_min_ctx = 2048 if gpu_cores >= 14 else 4096
+    gdn_tb8_min_t = (
+        8
+        if gpu_cores >= 48
+        else (16 if gpu_cores >= 28 else (32 if gpu_cores >= 14 else 64))
+    )
+    moe_nax_min_t = 1 if gpu_cores >= 28 else (4 if gpu_cores >= 14 else 8)
+    draft_k = (
+        7
+        if gpu_cores >= 48
+        else (5 if gpu_cores >= 28 else (4 if gpu_cores >= 14 else 3))
+    )
     slug = re.sub(r"[^a-z0-9]+", "-", variant.casefold()).strip("-")
     return SiliconPreset(
         profile_id=f"apple-m5-{slug}",
@@ -412,11 +472,12 @@ def _synthesize_m5_ratio_prior(chip: str, gpu_cores: int) -> SiliconPreset:
         memory_bandwidth_gbs_nominal=bw,
         compute_scale_vs_ultra_80=compute_scale,
         bandwidth_scale_vs_ultra_80=bw_scale,
-        linear_nax_min_tokens_prior=nax_min_t,
+        linear_nax_min_tokens_prior=1,
         linear_split_k_target_slices_prior=split_k,
         attention_split_kv_min_context_prior=split_kv_min_ctx,
         attention_split_kv_partitions_prior=split_kv_parts,
-        gdn_prefill_tb8_min_tokens_prior=256 if gpu_cores >= 32 else 512,
+        gdn_prefill_tb8_min_tokens_prior=gdn_tb8_min_t,
+        moe_prefill_nax_min_tokens_prior=moe_nax_min_t,
         dflash2_draft_tokens_prior=draft_k,
         moe_grouped_vs_fallback_active_tokens_prior=8,
         notes="Dynamically synthesized proportional M5 theoretical prior; requires H0/H1/H2 measurement.",
@@ -466,6 +527,8 @@ def match_silicon_preset(
                 if gpu_core_count == 10
                 else "chip_name_default_gpu_unknown"
             )
+        if gpu_core_count == 8:
+            return SILICON_PRESETS["apple-m5-8gpu"], "exact_chip_and_gpu_cores"
         return _synthesize_m5_ratio_prior(chip, gpu_core_count), "dynamic_m5_ratio_prior"
 
     if "m4" in lower:
@@ -489,6 +552,7 @@ def match_silicon_preset(
         attention_split_kv_min_context_prior=32768,
         attention_split_kv_partitions_prior=2,
         gdn_prefill_tb8_min_tokens_prior=512,
+        moe_prefill_nax_min_tokens_prior=8,
         dflash2_draft_tokens_prior=0,
         moe_grouped_vs_fallback_active_tokens_prior=8,
         notes="Unrecognized host silicon; fallback safe profile.",
@@ -649,6 +713,7 @@ def resolve_silicon_profile(
         "attention_split_kv_min_context": preset.attention_split_kv_min_context_prior,
         "attention_split_kv_partitions": preset.attention_split_kv_partitions_prior,
         "gdn_prefill_tb8_min_tokens": preset.gdn_prefill_tb8_min_tokens_prior,
+        "moe_prefill_nax_min_tokens": preset.moe_prefill_nax_min_tokens_prior,
         "dflash2_draft_tokens": preset.dflash2_draft_tokens_prior,
         "moe_grouped_vs_fallback_active_tokens": preset.moe_grouped_vs_fallback_active_tokens_prior,
         "prefix_cache_budget_bytes": mem_budget["prefix_cache_budget_bytes_prior"],
@@ -742,6 +807,7 @@ def build_calibration_template(profile: dict[str, Any]) -> dict[str, Any]:
             "max_buffer_length": None,
             "copy_bandwidth_64mb_gbs": None,
             "copy_bandwidth_256mb_gbs": None,
+            "compute_copy_256mb_gbs": None,
             "native_tensorops_runtime_verified": False,
         },
         "theoretical_prior_reference": prior,
@@ -873,6 +939,7 @@ def main() -> int:
                         "attention_split_kv_min_context": p.attention_split_kv_min_context_prior,
                         "attention_split_kv_partitions": p.attention_split_kv_partitions_prior,
                         "gdn_prefill_tb8_min_tokens": p.gdn_prefill_tb8_min_tokens_prior,
+                        "moe_prefill_nax_min_tokens": p.moe_prefill_nax_min_tokens_prior,
                         "dflash2_draft_tokens": p.dflash2_draft_tokens_prior,
                         "moe_grouped_vs_fallback_active_tokens": p.moe_grouped_vs_fallback_active_tokens_prior,
                     },

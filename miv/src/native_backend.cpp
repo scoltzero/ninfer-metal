@@ -1079,8 +1079,19 @@ public:
              ? (real_model_prefill_eligible &&
                 (apple10_nax || flash_nax_explicit_on))
              : (!coupled && flash_nax_explicit_on));
+    PrefillWorkspaceMode workspace_mode = PrefillWorkspaceMode::Performance;
+    if (const auto ws_it = options.path_overrides.find("prefill_workspace_mode");
+        ws_it != options.path_overrides.end() && !ws_it->second.empty()) {
+      workspace_mode = parse_prefill_workspace_mode(ws_it->second);
+    } else if (const char *env_ws =
+                   std::getenv("OMLX_M5_PREFILL_WORKSPACE_MODE");
+               env_ws != nullptr && *env_ws != '\0') {
+      if (const auto parsed = try_parse_prefill_workspace_mode(env_ws)) {
+        workspace_mode = *parsed;
+      }
+    }
     const auto primary_ws_rows = resolve_qwen_primary_workspace_rows(
-        max_context, false, config.num_experts > 1);
+        max_context, false, config.num_experts > 1, workspace_mode);
     this->primary_ws_rows = primary_ws_rows;
     layers = build_qwen_layer_catalog(*artifact, config, max_context, 64);
     {
@@ -1910,6 +1921,7 @@ public:
         .kv_accel_nvme_ready = kv_accel_nvme_ready,
         .rope_scaling_config = rope_scaling_config,
         .allow_decoupled_kv_pool = decoupled_kv_pool,
+        .workspace_mode = workspace_mode,
     };
     QwenPrefillOptions secondary_prefill_opts = primary_prefill_opts;
     secondary_prefill_opts.cache_blend = false;
@@ -2230,6 +2242,8 @@ public:
         .full_attn_layers = std::uint32_t(config.full_attention_layers()),
         .num_experts = std::uint32_t(config.num_experts),
         .experts_per_token = std::uint32_t(config.num_experts_per_token),
+        .gpu_cores = silicon_tuning.gpu_cores,
+        .bandwidth_scale_vs_ultra = silicon_tuning.bandwidth_scale_vs_ultra,
     });
     auto priority_mode = ContendedPrefillScheduler::PriorityMode::Balanced;
     if (const auto pit = options.path_overrides.find("concurrent_priority");

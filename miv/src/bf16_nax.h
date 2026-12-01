@@ -2,6 +2,7 @@
 
 #include "nax_common.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
@@ -36,11 +37,14 @@ inline U32 bf16_nax_bn(U32 n, U32 bk) {
   return n >= 65536u ? 32u : 16u;
 }
 
-inline U32 bf16_nax_split_k(U32 n, U32 k, U32 bk, U32 bn) {
+inline U32 bf16_nax_split_k(U32 n, U32 k, U32 bk, U32 bn,
+                            U32 gpu_cores = 64u) {
   const U32 blocks = k / bk;
   // Tuned on Apple M5 Ultra 64-GPU: BN=16, SK=4 maximizes occupancy (3 KiB TG
   // mem) and beats SK=8 / BN=32 / BN=64 on DFlash2 5-layer BF16 backbone.
-  U32 sk = 4u;
+  // On M5 Pro/Base (< 32 GPU cores), SK=2 matches core concurrency while
+  // staying within the compiled SK >= 2 floor of all BM16/32 and SwiGLU PSOs.
+  U32 sk = (gpu_cores >= 32u) ? 4u : 2u;
   if (n >= 65536u) {
     sk = 2u;
   }
@@ -104,7 +108,7 @@ inline std::string emit_bf16_nax_raw(Encoder &e, Ref w_data, Ref x, Ref y,
   }
 
   const U32 bn = bf16_nax_bn(n, bk);
-  const U32 sk = bf16_nax_split_k(n, k, bk, bn);
+  const U32 sk = bf16_nax_split_k(n, k, bk, bn, gpu_cores);
   const U32 padded_n = ((n + bn - 1u) / bn) * bn;
   const U32 rf = nax_select_row_factor(sel_t);
   const U32 bm =
@@ -227,7 +231,10 @@ inline void linear_bf16_nax_swiglu(Encoder &e,
       bn = v;
     }
   }
-  U32 sk = 4u;
+  U32 sk = std::max<U32>(2u, bf16_nax_split_k(n, k, bk, bn, gpu_cores));
+  if (bn == 32u && sk > 4u) {
+    sk = 4u;
+  }
   if (const char *env = std::getenv("OMLX_M5_BF16_NAX_SWIGLU_SK")) {
     const U32 v = U32(std::strtoul(env, nullptr, 10));
     if (v == 2u || v == 4u || (v == 8u && bn == 16u)) {

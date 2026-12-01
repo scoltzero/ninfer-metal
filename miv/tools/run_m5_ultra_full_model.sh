@@ -11,13 +11,22 @@ developer_dir="${OMLX_M5_DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develop
 
 plan_only=false
 allow_non_target=false
+allow_m5_series=false
+target_family="ultra"
 want_help=false
 has_preset=false
 has_model_dir=false
 has_artifact=false
 has_draft_dir=false
 has_draft_artifact=false
+forward_args=()
 for argument in "$@"; do
+  if [[ "${argument}" == "--allow-m5-series" ]]; then
+    allow_m5_series=true
+    target_family="m5-series"
+    continue
+  fi
+  forward_args+=("${argument}")
   if [[ "${argument}" == "--plan-only" ]]; then
     plan_only=true
   elif [[ "${argument}" == "--allow-non-target" ]]; then
@@ -37,10 +46,13 @@ for argument in "$@"; do
   fi
 done
 
-if [[ "${plan_only}" == false && "${want_help}" == false && "${M5_H2_SKIP_BUILD:-0}" != "1" ]]; then
+if [[ "${plan_only}" == false && "${want_help}" == false ]]; then
   if [[ "${allow_non_target}" == false ]]; then
-    "${python_bin}" "${script_dir}/m5_target_guard.py" >/dev/null
+    "${python_bin}" "${script_dir}/m5_target_guard.py" --target-family "${target_family}" >/dev/null
   fi
+fi
+
+if [[ "${plan_only}" == false && "${want_help}" == false && "${M5_H2_SKIP_BUILD:-0}" != "1" ]]; then
   xcode_clang="$(DEVELOPER_DIR="${developer_dir}" xcrun -f clang++)"
   cmake -S "${repo_root}" -B "${build_dir}" -G Ninja \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -97,6 +109,10 @@ else
   fi
 fi
 
+if [[ "${allow_m5_series}" == true && "${allow_non_target}" == false && "${plan_only}" == false && "${want_help}" == false ]]; then
+  forward_args+=(--allow-non-target)
+fi
+
 exec "${python_bin}" "${script_dir}/m5_ultra_full_model.py" \
   "${default_args[@]}" \
-  "$@"
+  "${forward_args[@]}"

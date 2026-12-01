@@ -98,30 +98,91 @@ Json test_silicon_tuning(const MetalContext &ctx,
   require(live.gpu_cores >= 8U && !live.profile_id.empty(),
           "live SiliconTuningConfig invalid");
 
-  {
-    ScopedEnv env_cores("OMLX_M5_GPU_CORES", "64");
-    const auto m5u64 = detail::resolve_silicon_tuning(ctx);
-    require(m5u64.gpu_cores == 64U &&
-                m5u64.profile_id == "apple-m5-ultra-64gpu" &&
-                m5u64.split_kv_min_context == 2048U &&
-                m5u64.moe_nax_min_tokens == 1U,
-            "64-core M5 Ultra SiliconTuningConfig mismatch");
+  // Verify all 8 official Apple M5 SKUs (Base 8/10, Pro 16/20, Max 32/40, Ultra 64/80).
+  struct ExpectedSku {
+    const char *cores_env;
+    U32 cores;
+    const char *profile_id;
+    double nominal_bw;
+    double bw_scale;
+    U32 split_kv_min_ctx;
+    U32 split_kv_parts;
+    U32 gdn_tb8;
+    U32 split_k;
+    U32 moe_nax;
+    U32 dflash_k;
+    U32 ane_chunk;
+    double ane_bf16;
+    double ane_w4a8;
+    double ane_max_alpha;
+  };
+  const std::array<ExpectedSku, 8> expected_skus{{
+      {"80", 80U, "apple-m5-ultra-80gpu", 1200.0, 1.0, 2048U, 16U, 8U, 8U, 1U, 7U, 2048U, 0.10, 0.08, 0.30},
+      {"64", 64U, "apple-m5-ultra-64gpu", 1200.0, 1.0, 2048U, 12U, 8U, 8U, 1U, 7U, 2048U, 0.12, 0.10, 0.30},
+      {"40", 40U, "apple-m5-max-40gpu", 614.0, 0.5117, 2048U, 10U, 16U, 4U, 1U, 5U, 1024U, 0.10, 0.08, 0.30},
+      {"32", 32U, "apple-m5-max-32gpu", 460.0, 0.3833, 2048U, 8U, 16U, 4U, 1U, 5U, 1024U, 0.14, 0.11, 0.30},
+      {"20", 20U, "apple-m5-pro-20gpu", 307.0, 0.2558, 2048U, 5U, 32U, 2U, 4U, 4U, 1024U, 0.22, 0.16, 0.35},
+      {"16", 16U, "apple-m5-pro-16gpu", 307.0, 0.2558, 2048U, 4U, 32U, 2U, 4U, 4U, 1024U, 0.26, 0.20, 0.35},
+      {"10", 10U, "apple-m5-10gpu", 153.0, 0.1275, 4096U, 3U, 64U, 1U, 8U, 3U, 1024U, 0.28, 0.22, 0.35},
+      {"8", 8U, "apple-m5-8gpu", 153.0, 0.1275, 4096U, 2U, 64U, 1U, 8U, 3U, 1024U, 0.30, 0.24, 0.35},
+  }};
+  for (const auto &sku : expected_skus) {
+    ScopedEnv env_cores("OMLX_M5_GPU_CORES", sku.cores_env);
+    const auto cfg = detail::resolve_silicon_tuning(ctx);
+    require(cfg.gpu_cores == sku.cores &&
+                cfg.profile_id == sku.profile_id &&
+                std::abs(cfg.nominal_bandwidth_gbs - sku.nominal_bw) < 1e-6 &&
+                std::abs(cfg.bandwidth_scale_vs_ultra - sku.bw_scale) < 1e-4 &&
+                cfg.split_kv_min_context == sku.split_kv_min_ctx &&
+                cfg.split_kv_partitions == sku.split_kv_parts &&
+                cfg.gdn_tb8_min_tokens == sku.gdn_tb8 &&
+                cfg.linear_split_k_target_slices == sku.split_k &&
+                cfg.moe_nax_min_tokens == sku.moe_nax &&
+                cfg.dflash_draft_tokens == sku.dflash_k &&
+                cfg.ane_default_chunk_tokens == sku.ane_chunk &&
+                std::abs(cfg.ane_default_alpha_bf16 - sku.ane_bf16) < 1e-6 &&
+                std::abs(cfg.ane_default_alpha_w4a8 - sku.ane_w4a8) < 1e-6 &&
+                std::abs(cfg.ane_max_alpha - sku.ane_max_alpha) < 1e-6,
+            std::string("SiliconTuningConfig mismatch for ") + sku.profile_id);
   }
+
+  // Verify PrefillWorkspaceMode parsing & resolve_qwen_primary_workspace_rows across all 3 modes.
   {
-    ScopedEnv env_cores("OMLX_M5_GPU_CORES", "80");
-    const auto m5u80 = detail::resolve_silicon_tuning(ctx);
-    require(m5u80.gpu_cores == 80U &&
-                m5u80.profile_id == "apple-m5-ultra-80gpu" &&
-                m5u80.split_kv_partitions == 16U,
-            "80-core M5 Ultra SiliconTuningConfig mismatch");
-  }
-  {
-    ScopedEnv env_cores("OMLX_M5_GPU_CORES", "16");
-    const auto m5pro = detail::resolve_silicon_tuning(ctx);
-    require(m5pro.gpu_cores == 16U &&
-                m5pro.profile_id == "apple-m5-pro-16gpu" &&
-                m5pro.split_kv_min_context == 8192U,
-            "16-core M5 Pro SiliconTuningConfig mismatch");
+    ScopedEnv env_chunk("OMLX_M5_PREFILL_CHUNK_SIZE", nullptr);
+    require(std::string_view(to_string(PrefillWorkspaceMode::Performance)) == "performance" &&
+                std::string_view(to_string(PrefillWorkspaceMode::Balanced)) == "balanced" &&
+                std::string_view(to_string(PrefillWorkspaceMode::Memory)) == "memory",
+            "PrefillWorkspaceMode to_string mismatch");
+    require(try_parse_prefill_workspace_mode("PERFORMANCE") == PrefillWorkspaceMode::Performance &&
+                try_parse_prefill_workspace_mode("balanced") == PrefillWorkspaceMode::Balanced &&
+                try_parse_prefill_workspace_mode("Memory") == PrefillWorkspaceMode::Memory &&
+                !try_parse_prefill_workspace_mode("invalid_ws").has_value(),
+            "try_parse_prefill_workspace_mode mismatch");
+    require(parse_prefill_workspace_mode("balanced") == PrefillWorkspaceMode::Balanced,
+            "parse_prefill_workspace_mode failed");
+    bool threw_ws = false;
+    try {
+      (void)parse_prefill_workspace_mode("bogus_ws_mode");
+    } catch (const std::invalid_argument &) {
+      threw_ws = true;
+    }
+    require(threw_ws, "parse_prefill_workspace_mode must throw on invalid value");
+
+    // Dense (sparse_moe=false): Performance=2048, Balanced=1024, Memory=512
+    require(resolve_qwen_primary_workspace_rows(8192U, false, false, PrefillWorkspaceMode::Performance) == 2048U &&
+                resolve_qwen_primary_workspace_rows(8192U, false, false, PrefillWorkspaceMode::Balanced) == 1024U &&
+                resolve_qwen_primary_workspace_rows(8192U, false, false, PrefillWorkspaceMode::Memory) == 512U,
+            "resolve_qwen_primary_workspace_rows Dense mode mismatch");
+    // Sparse MoE (sparse_moe=true): Performance=4096, Balanced=2048, Memory=1024
+    require(resolve_qwen_primary_workspace_rows(8192U, false, true, PrefillWorkspaceMode::Performance) == 4096U &&
+                resolve_qwen_primary_workspace_rows(8192U, false, true, PrefillWorkspaceMode::Balanced) == 2048U &&
+                resolve_qwen_primary_workspace_rows(8192U, false, true, PrefillWorkspaceMode::Memory) == 1024U,
+            "resolve_qwen_primary_workspace_rows MoE mode mismatch");
+    // inspect_tensors caps at 1024U without inflating Memory mode; max_context clamps cleanly
+    require(resolve_qwen_primary_workspace_rows(8192U, true, false, PrefillWorkspaceMode::Performance) == 1024U &&
+                resolve_qwen_primary_workspace_rows(8192U, true, false, PrefillWorkspaceMode::Memory) == 512U &&
+                resolve_qwen_primary_workspace_rows(256U, false, false, PrefillWorkspaceMode::Performance) == 256U,
+            "resolve_qwen_primary_workspace_rows inspect/context clamp mismatch");
   }
 
   const auto custom_json = tmp_dir / "custom_dispatch_table.json";
@@ -784,6 +845,61 @@ Json test_spec_controller_and_native_e2e(
               std::all_of(b4_on_decs.begin(), b4_on_decs.end(),
                           [](const auto &d) { return d.k >= 6 && !d.gated; }),
           "Dense B=4 On mode joint lookahead got trapped below M=16->32 cliff");
+
+  // Verify AdaptiveSpecController bandwidth scaling & Pro (gpu_cores=20)
+  // auto_dense_bounded tightening at B=3.
+  {
+    detail::AdaptiveSpecController ultra_ctrl(detail::SpecControllerConfig{
+        .mode = detail::SpecSearchMode::Auto,
+        .max_draft_tokens = 7,
+        .max_slots = 4,
+        .hidden_size = 5120,
+        .num_layers = 64,
+        .full_attn_layers = 16,
+        .warmup_rounds = 2,
+        .gpu_cores = 80,
+        .bandwidth_scale_vs_ultra = 1.0,
+    });
+    detail::AdaptiveSpecController pro20_ctrl(detail::SpecControllerConfig{
+        .mode = detail::SpecSearchMode::Auto,
+        .max_draft_tokens = 4,
+        .max_slots = 4,
+        .hidden_size = 5120,
+        .num_layers = 64,
+        .full_attn_layers = 16,
+        .warmup_rounds = 2,
+        .gpu_cores = 20,
+        .bandwidth_scale_vs_ultra = 0.2558,
+    });
+    const double inv_scale = 1.0 / 0.2558;
+    require(std::abs(ultra_ctrl.kv_unit_base_ms() - 0.085) < 1e-6 &&
+                std::abs(pro20_ctrl.kv_unit_base_ms() - 0.085 * inv_scale) < 1e-4 &&
+                std::abs(pro20_ctrl.ema_ar_base_ms() -
+                         ultra_ctrl.ema_ar_base_ms() * inv_scale) < 1e-3,
+            "AdaptiveSpecController bandwidth_scale_vs_ultra scaling mismatch");
+
+    // Feed 0% acceptance rounds across 3 slots: on Pro 20c (max_bounded_slots=2),
+    // B=2 stays bounded fixed max_k=4, whereas B=3 exits auto_dense_bounded and gates!
+    for (U32 r = 0; r < 6; ++r) {
+      for (U32 s = 0; s < 3; ++s) {
+        pro20_ctrl.observe_round(s, 4, 0, true, 24.0, 95.0, 0.8, 15);
+      }
+    }
+    const std::array<detail::SpecSlotQuery, 2> b2_queries{{{0, 4, 512}, {1, 4, 512}}};
+    const auto b2_decs = pro20_ctrl.select_batch_depths(b2_queries);
+    require(b2_decs.size() == 2 &&
+                std::all_of(b2_decs.begin(), b2_decs.end(),
+                            [](const auto &d) { return d.k == 4 && !d.gated; }),
+            "Pro 20c B=2 Auto dense should stay bounded at max_k=4");
+
+    const std::array<detail::SpecSlotQuery, 3> b3_queries{
+        {{0, 4, 512}, {1, 4, 512}, {2, 4, 512}}};
+    const auto b3_decs = pro20_ctrl.select_batch_depths(b3_queries);
+    require(b3_decs.size() == 3 &&
+                std::all_of(b3_decs.begin(), b3_decs.end(),
+                            [](const auto &d) { return d.k == 0 && d.gated; }),
+            "Pro 20c B=3 Auto dense failed to exit auto_dense_bounded and gate 0%-acc streams");
+  }
 
   // 2. NativeBackend end-to-end test:
   //    (a) affine4_g128 KV cache AR == DFlash2 exact token parity!

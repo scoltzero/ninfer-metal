@@ -868,6 +868,7 @@ struct MIVPerformanceScreen: View {
     @State private var chunkedPrefill: Bool
     @State private var concurrentPriority: String
     @State private var prefillPriority: String
+    @State private var prefillWorkspaceMode: String
 
     // Memory & Lifecycle
     @State private var prefillMemoryGuard: Bool
@@ -893,6 +894,7 @@ struct MIVPerformanceScreen: View {
         _chunkedPrefill = State(initialValue: s.chunkedPrefill)
         _concurrentPriority = State(initialValue: s.concurrentPriority)
         _prefillPriority = State(initialValue: s.prefillPriority)
+        _prefillWorkspaceMode = State(initialValue: s.prefillWorkspaceMode)
 
         _prefillMemoryGuard = State(initialValue: s.prefillMemoryGuard)
         _memoryGuardTier = State(initialValue: s.memoryGuardTier)
@@ -903,6 +905,26 @@ struct MIVPerformanceScreen: View {
         _cacheEnabled = State(initialValue: s.prefixEnabled ?? true)
         _hotCacheMaxSize = State(initialValue: s.hotCacheMaxSize)
         _initialCacheBlocksText = State(initialValue: s.initialCacheBlocks)
+    }
+
+    private var prefillWorkspaceModeDescription: String {
+        switch prefillWorkspaceMode {
+        case "balanced":
+            return String(
+                localized: "performance.scheduler.prefill_workspace_mode.balanced.desc",
+                defaultValue: "Balanced: Dense 1024 / MoE 2048 workspace rows (~50% lower transient prefill RAM; ideal for 36–64 GB Macs)."
+            )
+        case "memory":
+            return String(
+                localized: "performance.scheduler.prefill_workspace_mode.memory.desc",
+                defaultValue: "Memory Saver: Dense 512 / MoE 1024 workspace rows to minimize transient prefill RAM on 16–36 GB Macs."
+            )
+        default:
+            return String(
+                localized: "performance.scheduler.prefill_workspace_mode.performance.desc",
+                defaultValue: "Performance First (default): Dense 2048 / MoE 4096 workspace rows for maximum prefill throughput."
+            )
+        }
     }
 
     private var memoryGuardTierDescription: String {
@@ -946,6 +968,7 @@ struct MIVPerformanceScreen: View {
         if chunkedPrefill != s.chunkedPrefill { return true }
         if concurrentPriority != s.concurrentPriority { return true }
         if prefillPriority != s.prefillPriority { return true }
+        if prefillWorkspaceMode != s.prefillWorkspaceMode { return true }
         if prefillMemoryGuard != s.prefillMemoryGuard { return true }
         if memoryGuardTier != s.memoryGuardTier { return true }
         let customVal = Double(memoryGuardCustomCeilingText.trimmingCharacters(in: .whitespaces))
@@ -1002,8 +1025,7 @@ struct MIVPerformanceScreen: View {
                 Row(
                     label: String(localized: "performance.scheduler.prefill_priority", defaultValue: "Long Prompt Handling"),
                     sublabel: String(localized: "performance.scheduler.prefill_priority.sub",
-                                     defaultValue: "Under memory pressure, Max Context accepts longer prompts at a slower prefill speed. Full Speed keeps prefill at full speed."),
-                    isLast: true
+                                     defaultValue: "Under memory pressure, Max Context accepts longer prompts at a slower prefill speed. Full Speed keeps prefill at full speed.")
                 ) {
                     Segmented(
                         selection: $prefillPriority,
@@ -1012,6 +1034,21 @@ struct MIVPerformanceScreen: View {
                             (value: "speed", label: String(localized: "prefill_priority.option.speed", defaultValue: "Full Speed")),
                         ],
                         icons: ["arrow.up.left.and.arrow.down.right", "speedometer"]
+                    )
+                }
+                Row(
+                    label: String(localized: "performance.scheduler.prefill_workspace_mode", defaultValue: "Prefill Workspace Mode"),
+                    sublabel: prefillWorkspaceModeDescription,
+                    isLast: true
+                ) {
+                    Segmented(
+                        selection: $prefillWorkspaceMode,
+                        options: [
+                            (value: "performance", label: String(localized: "prefill_workspace_mode.option.performance", defaultValue: "Performance")),
+                            (value: "balanced", label: String(localized: "prefill_workspace_mode.option.balanced", defaultValue: "Balanced")),
+                            (value: "memory", label: String(localized: "prefill_workspace_mode.option.memory", defaultValue: "Memory Saver")),
+                        ],
+                        icons: ["bolt.fill", "scale.3d", "memorychip"]
                     )
                 }
             }
@@ -1169,6 +1206,7 @@ struct MIVPerformanceScreen: View {
         chunkedPrefill = true
         concurrentPriority = "balanced"
         prefillPriority = "context"
+        prefillWorkspaceMode = "performance"
         prefillMemoryGuard = true
         memoryGuardTier = "balanced"
         memoryGuardCustomCeilingText = ""
@@ -1214,6 +1252,7 @@ struct MIVPerformanceScreen: View {
             nextPrefs.chunkedPrefill = chunkedPrefill
             nextPrefs.concurrentPriority = concurrentPriority
             nextPrefs.prefillPriority = prefillPriority
+            nextPrefs.prefillWorkspaceMode = prefillWorkspaceMode
             nextPrefs.prefillMemoryGuard = prefillMemoryGuard
             nextPrefs.memoryGuardTier = memoryGuardTier
             nextPrefs.memoryGuardCustomCeilingGb = customCeiling
@@ -1238,6 +1277,7 @@ struct MIVPerformanceScreen: View {
                 nextPrefs.chunkedPrefill != prevPrefs.chunkedPrefill ||
                 nextPrefs.concurrentPriority != prevPrefs.concurrentPriority ||
                 nextPrefs.prefillPriority != prevPrefs.prefillPriority ||
+                nextPrefs.prefillWorkspaceMode != prevPrefs.prefillWorkspaceMode ||
                 nextPrefs.idleTimeoutSeconds != prevPrefs.idleTimeoutSeconds ||
                 nextPrefs.initialCacheBlocks != prevPrefs.initialCacheBlocks ||
                 nextPrefs.embeddingBatchSize != prevPrefs.embeddingBatchSize

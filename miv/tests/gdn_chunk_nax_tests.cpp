@@ -1380,6 +1380,72 @@ Json test_wp33_adaptive_scheduler_and_flex_parity(
       require(!s.use_dv16 && s.slices_per_head == 5U && s.total_tasks == 240U,
               "WP3.3 OMLX_M5_GDN_STAGE2_SLICE=32x5 override failed");
     }
+    // Full 8-SKU official Apple M5 matrix ({8, 10, 16, 20, 32, 40, 64, 80} x {Hv=48, 32}):
+    {
+      ScopedEnv clear_fake("OMLX_M5_FAKE_GPU_CORES", nullptr);
+      struct SkuCase {
+        U32 cores;
+        U32 hv;
+        U32 expected_k_dv;
+      };
+      const std::array<SkuCase, 16> m5_matrix{{
+          {8U, 48U, 8U},
+          {8U, 32U, 8U},
+          {10U, 48U, 10U},
+          {10U, 32U, 10U},
+          {16U, 48U, 8U},
+          {16U, 32U, 8U},
+          {20U, 48U, 10U},
+          {20U, 32U, 10U},
+          {32U, 48U, 8U},
+          {32U, 32U, 8U},
+          {40U, 48U, 10U},
+          {40U, 32U, 10U},
+          {64U, 48U, 8U},
+          {64U, 32U, 8U},
+          {80U, 48U, 8U},
+          {80U, 32U, 10U},
+      }};
+      for (const auto &c : m5_matrix) {
+        const auto s_direct = select_gdn_stage2_schedule(c.hv, c.cores);
+        const std::string cores_s = std::to_string(c.cores);
+        ScopedEnv fake_env("OMLX_M5_FAKE_GPU_CORES", cores_s.c_str());
+        const auto s_env = select_gdn_stage2_schedule(c.hv, 80U);
+        for (const auto &s :
+             std::array<GdnStage2Schedule, 2>{{s_direct, s_env}}) {
+          const U32 expected_tasks = c.hv * c.expected_k_dv;
+          require(s.use_dv16 && !s.use_legacy_dv64 &&
+                      s.slices_per_head == c.expected_k_dv &&
+                      s.total_tasks == expected_tasks &&
+                      s.launch_tgs == expected_tasks,
+                  "WP-2 M5 GDN Stage 2 schedule mismatch for cores=" + cores_s +
+                      " Hv=" + std::to_string(c.hv) + " got K_dv=" +
+                      std::to_string(s.slices_per_head));
+          if (c.cores == 80U && c.hv == 48U) {
+            require(s.total_tasks == 384U && s.total_tasks <= c.cores * 5U,
+                    "WP-2 80c/Hv=48 must stay single-wave 384 <= 400");
+          } else {
+            require((s.total_tasks % c.cores) == 0U,
+                    "WP-2 M5 GDN Stage 2 must achieve zero tail stragglers for cores=" +
+                        cores_s + " Hv=" + std::to_string(c.hv));
+          }
+        }
+      }
+      // Multi-wave non-divisible fallback: prefer K_dv=10 only when strictly fewer
+      // wasted core-slots without adding extra waves, otherwise K_dv=8.
+      const auto fb_prefer10 = select_gdn_stage2_schedule(25U, 28U);
+      require(fb_prefer10.use_dv16 && fb_prefer10.slices_per_head == 10U &&
+                  fb_prefer10.total_tasks == 250U,
+              "WP-2 fallback (cores=28, Hv=25) must pick K_dv=10 (same 2 waves, waste 2 < 24)");
+      const auto fb_keep8_waste = select_gdn_stage2_schedule(24U, 28U);
+      require(fb_keep8_waste.use_dv16 && fb_keep8_waste.slices_per_head == 8U &&
+                  fb_keep8_waste.total_tasks == 192U,
+              "WP-2 fallback (cores=28, Hv=24) must keep K_dv=8 (waste 4 < 12)");
+      const auto fb_keep8_wave = select_gdn_stage2_schedule(21U, 18U);
+      require(fb_keep8_wave.use_dv16 && fb_keep8_wave.slices_per_head == 8U &&
+                  fb_keep8_wave.total_tasks == 168U,
+              "WP-2 fallback (cores=18, Hv=21) must keep K_dv=8 (K_dv=10 adds 3rd wave)");
+    }
   }
 
   if (!gpu_pipeline_ready) {
@@ -1521,14 +1587,17 @@ Json test_wp33_adaptive_scheduler_and_flex_parity(
         const char *pers;
         U32 cores;
       };
-      for (const auto &v : std::array<Variant, 6>{{
-               {"auto_64c", nullptr, "0", 64U},
-               {"auto_80c", nullptr, "0", 80U},
-               {"dv16x8", "16x8", "0", 64U},
-               {"dv16x10_direct", "16x10", "0", 80U},
-               {"dv16x10_persistent", "16x10", "1", 80U},
-               {"dv32x5", "32x5", "0", 80U},
-           }}) {
+      const std::array<Variant, 8> variants{{
+          {"auto_20c", nullptr, "0", 20U},
+          {"auto_40c", nullptr, "0", 40U},
+          {"auto_64c", nullptr, "0", 64U},
+          {"auto_80c", nullptr, "0", 80U},
+          {"dv16x8", "16x8", "0", 64U},
+          {"dv16x10_direct", "16x10", "0", 80U},
+          {"dv16x10_persistent", "16x10", "1", 80U},
+          {"dv32x5", "32x5", "0", 80U},
+      }};
+      for (const auto &v : variants) {
         run_mode(v.slice, v.pers, v.cores, state_test_buf, out_test_buf);
         const auto got_out =
             read_u16_buf(out_test_buf, std::size_t(live_t) * gv);
@@ -1543,7 +1612,7 @@ Json test_wp33_adaptive_scheduler_and_flex_parity(
 
       parity_rows.push_back({{"geom", g.name},
                              {"tokens", live_t},
-                             {"variants_0ulp_exact", 6}});
+                             {"variants_0ulp_exact", variants.size()}});
     }
   }
   return {{"schedule_verified", true}, {"parity", parity_rows}};

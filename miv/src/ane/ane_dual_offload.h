@@ -137,8 +137,16 @@ struct AneChannelSplit {
     double max_alpha = kAneMaxAlpha,
     std::uint32_t min_gpu_rows = kAneRowAlign) noexcept;
 
-// Computes an 80-core NAX wave-snapped split ratio (where GPU rows align to whole
-// `gpu_cores * 3 * 64` resident waves and ANE trims the partial tail wave).
+// Computes up to 2 NAX wave-snapped split ratios (where GPU rows align to whole
+// `gpu_cores * 3 * 64` resident waves and ANE trims the partial tail wave):
+// the gentlest (largest-w) wave snap and, if distinct, the most aggressive
+// (smallest-w) wave snap with alpha <= max_alpha.
+[[nodiscard]] std::vector<double> compute_ane_wave_snapped_alphas(
+    std::uint32_t out_features, std::uint32_t gpu_cores,
+    std::uint32_t active_dies, double max_alpha = kAneMaxAlpha) noexcept;
+
+// Computes the gentlest NAX wave-snapped split ratio (first element of
+// compute_ane_wave_snapped_alphas, or 0.0 if none).
 [[nodiscard]] double compute_ane_wave_snapped_alpha(
     std::uint32_t out_features, std::uint32_t gpu_cores,
     std::uint32_t active_dies, double max_alpha = kAneMaxAlpha) noexcept;

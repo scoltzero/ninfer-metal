@@ -57,12 +57,20 @@ struct ModelInstance {
 // Queries total physical RAM via sysctl hw.memsize on Apple Silicon.
 std::uint64_t detect_physical_memory_bytes() noexcept;
 
-// Computes default safe UMA memory cap (0.81 * physical RAM).
+// Computes tiered default safe UMA memory cap from physical RAM
+// (<=24 GiB: 65%, <=36 GiB: 72%, <=48 GiB: 75%, <=64 GiB: 78%, >64 GiB: 81%),
+// optionally capped by Metal recommendedMaxWorkingSetSize when provided.
+std::uint64_t compute_default_uma_memory_budget_bytes(
+    std::uint64_t phys_bytes,
+    std::uint64_t recommended_ws_bytes = 0) noexcept;
+
+// Computes default safe UMA memory cap for this host's physical RAM.
 std::uint64_t default_uma_memory_budget_bytes() noexcept;
 
 class MultiModelHost final {
 public:
-  // If total_memory_budget_bytes == 0, defaults to 0.81 * physical RAM.
+  // If total_memory_budget_bytes == 0, defaults to
+  // default_uma_memory_budget_bytes() (tiered 65%-81% of physical RAM).
   explicit MultiModelHost(std::uint64_t total_memory_budget_bytes = 0);
   ~MultiModelHost();
 

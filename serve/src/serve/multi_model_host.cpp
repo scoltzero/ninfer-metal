@@ -112,12 +112,34 @@ std::uint64_t detect_physical_memory_bytes() noexcept {
   return 0;
 }
 
-std::uint64_t default_uma_memory_budget_bytes() noexcept {
-  const std::uint64_t phys = detect_physical_memory_bytes();
-  if (phys == 0) {
+std::uint64_t compute_default_uma_memory_budget_bytes(
+    std::uint64_t phys_bytes, std::uint64_t recommended_ws_bytes) noexcept {
+  if (phys_bytes == 0) {
     return 0;
   }
-  return static_cast<std::uint64_t>(static_cast<double>(phys) * 0.81);
+  const std::uint64_t phys_gib = phys_bytes / (1ULL << 30);
+  double ratio = 0.81;
+  if (phys_gib <= 24ULL) {
+    ratio = 0.65;
+  } else if (phys_gib <= 36ULL) {
+    ratio = 0.72;
+  } else if (phys_gib <= 48ULL) {
+    ratio = 0.75;
+  } else if (phys_gib <= 64ULL) {
+    ratio = 0.78;
+  } else {
+    ratio = 0.81;
+  }
+  const auto tiered =
+      static_cast<std::uint64_t>(static_cast<double>(phys_bytes) * ratio);
+  if (recommended_ws_bytes > 0) {
+    return std::min(tiered, recommended_ws_bytes);
+  }
+  return tiered;
+}
+
+std::uint64_t default_uma_memory_budget_bytes() noexcept {
+  return compute_default_uma_memory_budget_bytes(detect_physical_memory_bytes());
 }
 
 MultiModelHost::MultiModelHost(std::uint64_t total_memory_budget_bytes)

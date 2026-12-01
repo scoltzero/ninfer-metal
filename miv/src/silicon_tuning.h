@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -24,6 +25,8 @@ struct SiliconTuningConfig {
   std::string profile_id = "apple-m5-ultra-64gpu";
   std::uint32_t gpu_cores = 64;
   std::uint32_t apple_gpu_family = 10;
+  double nominal_bandwidth_gbs = 1200.0;
+  double bandwidth_scale_vs_ultra = 1.0;
   std::uint32_t split_kv_min_context = 2048;
   std::uint32_t split_kv_partitions = 12;
   std::uint32_t split_kv_chunk_tokens = 512;
@@ -32,6 +35,10 @@ struct SiliconTuningConfig {
   std::uint32_t linear_split_k_target_slices = 8;
   std::uint32_t moe_nax_min_tokens = 1;
   std::uint32_t dflash_draft_tokens = 7;
+  std::uint32_t ane_default_chunk_tokens = 2048;
+  double ane_default_alpha_bf16 = 0.12;
+  double ane_default_alpha_w4a8 = 0.10;
+  double ane_max_alpha = 0.30;
   std::uint64_t max_weight_segment_bytes = 2ULL << 30;
   bool loaded_from_json = false;
 };
@@ -106,14 +113,22 @@ resolve_silicon_tuning(const MetalContext &context,
       (std::getenv("OMLX_M5_GPU_CORES") != nullptr);
   if (!forced_cores && family < 10 && !dev.starts_with("Apple M5")) {
     cfg.profile_id = "apple-m4-dev";
+    cfg.nominal_bandwidth_gbs = 120.0;
+    cfg.bandwidth_scale_vs_ultra = 0.10;
     cfg.split_kv_min_context = 8192;
     cfg.split_kv_partitions = 4;
     cfg.gdn_tb8_min_tokens = 256;
     cfg.linear_nax_min_tokens = 0;
     cfg.linear_split_k_target_slices = 1;
     cfg.moe_nax_min_tokens = 0;
+    cfg.ane_default_chunk_tokens = 1024;
+    cfg.ane_default_alpha_bf16 = 0.25;
+    cfg.ane_default_alpha_w4a8 = 0.15;
+    cfg.ane_max_alpha = 0.30;
   } else if (cores >= 72) {
     cfg.profile_id = "apple-m5-ultra-80gpu";
+    cfg.nominal_bandwidth_gbs = 1200.0;
+    cfg.bandwidth_scale_vs_ultra = 1.0;
     cfg.split_kv_min_context = 2048;
     cfg.split_kv_partitions = 16;
     cfg.gdn_tb8_min_tokens = 8;
@@ -121,8 +136,14 @@ resolve_silicon_tuning(const MetalContext &context,
     cfg.linear_split_k_target_slices = 8;
     cfg.moe_nax_min_tokens = 1;
     cfg.dflash_draft_tokens = 7;
+    cfg.ane_default_chunk_tokens = 2048;
+    cfg.ane_default_alpha_bf16 = 0.10;
+    cfg.ane_default_alpha_w4a8 = 0.08;
+    cfg.ane_max_alpha = 0.30;
   } else if (cores >= 48) {
     cfg.profile_id = "apple-m5-ultra-64gpu";
+    cfg.nominal_bandwidth_gbs = 1200.0;
+    cfg.bandwidth_scale_vs_ultra = 1.0;
     cfg.split_kv_min_context = 2048;
     cfg.split_kv_partitions = 12;
     cfg.gdn_tb8_min_tokens = 8;
@@ -130,42 +151,100 @@ resolve_silicon_tuning(const MetalContext &context,
     cfg.linear_split_k_target_slices = 8;
     cfg.moe_nax_min_tokens = 1;
     cfg.dflash_draft_tokens = 7;
+    cfg.ane_default_chunk_tokens = 2048;
+    cfg.ane_default_alpha_bf16 = 0.12;
+    cfg.ane_default_alpha_w4a8 = 0.10;
+    cfg.ane_max_alpha = 0.30;
   } else if (cores >= 36) {
     cfg.profile_id = "apple-m5-max-40gpu";
-    cfg.split_kv_min_context = 4096;
-    cfg.split_kv_partitions = 8;
+    cfg.nominal_bandwidth_gbs = 614.0;
+    cfg.bandwidth_scale_vs_ultra = 0.5117;
+    cfg.split_kv_min_context = 2048;
+    cfg.split_kv_partitions = 10;
     cfg.gdn_tb8_min_tokens = 16;
     cfg.linear_nax_min_tokens = 1;
     cfg.linear_split_k_target_slices = 4;
     cfg.moe_nax_min_tokens = 1;
     cfg.dflash_draft_tokens = 5;
+    cfg.ane_default_chunk_tokens = 1024;
+    cfg.ane_default_alpha_bf16 = 0.10;
+    cfg.ane_default_alpha_w4a8 = 0.08;
+    cfg.ane_max_alpha = 0.30;
   } else if (cores >= 28) {
     cfg.profile_id = "apple-m5-max-32gpu";
-    cfg.split_kv_min_context = 4096;
+    cfg.nominal_bandwidth_gbs = 460.0;
+    cfg.bandwidth_scale_vs_ultra = 0.3833;
+    cfg.split_kv_min_context = 2048;
     cfg.split_kv_partitions = 8;
     cfg.gdn_tb8_min_tokens = 16;
     cfg.linear_nax_min_tokens = 1;
     cfg.linear_split_k_target_slices = 4;
     cfg.moe_nax_min_tokens = 1;
     cfg.dflash_draft_tokens = 5;
+    cfg.ane_default_chunk_tokens = 1024;
+    cfg.ane_default_alpha_bf16 = 0.14;
+    cfg.ane_default_alpha_w4a8 = 0.11;
+    cfg.ane_max_alpha = 0.30;
+  } else if (cores >= 18) {
+    cfg.profile_id = "apple-m5-pro-20gpu";
+    cfg.nominal_bandwidth_gbs = 307.0;
+    cfg.bandwidth_scale_vs_ultra = 0.2558;
+    cfg.split_kv_min_context = 2048;
+    cfg.split_kv_partitions = 5;
+    cfg.gdn_tb8_min_tokens = 32;
+    cfg.linear_nax_min_tokens = 1;
+    cfg.linear_split_k_target_slices = 2;
+    cfg.moe_nax_min_tokens = 4;
+    cfg.dflash_draft_tokens = 4;
+    cfg.ane_default_chunk_tokens = 1024;
+    cfg.ane_default_alpha_bf16 = 0.22;
+    cfg.ane_default_alpha_w4a8 = 0.16;
+    cfg.ane_max_alpha = 0.35;
   } else if (cores >= 14) {
-    cfg.profile_id = cores >= 18 ? "apple-m5-pro-20gpu" : "apple-m5-pro-16gpu";
-    cfg.split_kv_min_context = 8192;
+    cfg.profile_id = "apple-m5-pro-16gpu";
+    cfg.nominal_bandwidth_gbs = 307.0;
+    cfg.bandwidth_scale_vs_ultra = 0.2558;
+    cfg.split_kv_min_context = 2048;
     cfg.split_kv_partitions = 4;
     cfg.gdn_tb8_min_tokens = 32;
     cfg.linear_nax_min_tokens = 1;
     cfg.linear_split_k_target_slices = 2;
     cfg.moe_nax_min_tokens = 4;
     cfg.dflash_draft_tokens = 4;
-  } else {
+    cfg.ane_default_chunk_tokens = 1024;
+    cfg.ane_default_alpha_bf16 = 0.26;
+    cfg.ane_default_alpha_w4a8 = 0.20;
+    cfg.ane_max_alpha = 0.35;
+  } else if (cores >= 9) {
     cfg.profile_id = "apple-m5-10gpu";
-    cfg.split_kv_min_context = 16384;
+    cfg.nominal_bandwidth_gbs = 153.0;
+    cfg.bandwidth_scale_vs_ultra = 0.1275;
+    cfg.split_kv_min_context = 4096;
+    cfg.split_kv_partitions = 3;
+    cfg.gdn_tb8_min_tokens = 64;
+    cfg.linear_nax_min_tokens = 1;
+    cfg.linear_split_k_target_slices = 1;
+    cfg.moe_nax_min_tokens = 8;
+    cfg.dflash_draft_tokens = 3;
+    cfg.ane_default_chunk_tokens = 1024;
+    cfg.ane_default_alpha_bf16 = 0.28;
+    cfg.ane_default_alpha_w4a8 = 0.22;
+    cfg.ane_max_alpha = 0.35;
+  } else {
+    cfg.profile_id = "apple-m5-8gpu";
+    cfg.nominal_bandwidth_gbs = 153.0;
+    cfg.bandwidth_scale_vs_ultra = 0.1275;
+    cfg.split_kv_min_context = 4096;
     cfg.split_kv_partitions = 2;
     cfg.gdn_tb8_min_tokens = 64;
     cfg.linear_nax_min_tokens = 1;
     cfg.linear_split_k_target_slices = 1;
     cfg.moe_nax_min_tokens = 8;
     cfg.dflash_draft_tokens = 3;
+    cfg.ane_default_chunk_tokens = 1024;
+    cfg.ane_default_alpha_bf16 = 0.30;
+    cfg.ane_default_alpha_w4a8 = 0.24;
+    cfg.ane_max_alpha = 0.35;
   }
 
   const auto apply_json_file = [&](const std::filesystem::path &path) -> bool {
@@ -217,6 +296,16 @@ resolve_silicon_tuning(const MetalContext &context,
         const auto &hw = root["measured_hardware_constants"];
         cfg.max_weight_segment_bytes = read_u64(
             hw, "icb_safe_weight_segment_bytes", cfg.max_weight_segment_bytes);
+        if (hw.contains("compute_copy_256mb_gbs") &&
+            !hw.at("compute_copy_256mb_gbs").is_null() &&
+            hw.at("compute_copy_256mb_gbs").is_number()) {
+          const double measured =
+              hw.at("compute_copy_256mb_gbs").get<double>();
+          if (std::isfinite(measured) && measured > 0.0) {
+            cfg.bandwidth_scale_vs_ultra =
+                std::clamp(measured / 992.1, 0.08, 1.50);
+          }
+        }
       }
       if (root.contains("measured_dispatch_overrides") &&
           root["measured_dispatch_overrides"].is_object()) {

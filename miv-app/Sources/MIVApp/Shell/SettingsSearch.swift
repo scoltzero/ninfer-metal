@@ -42,7 +42,7 @@ enum SettingsSearch {
         .init(section: .server, label: "存储与模型目录", aliases: "基础路径 base path 模型目录 模型库 HuggingFace 本地缓存 storage directory"),
         .init(section: .server, label: "服务器高级设置", aliases: "最大音频上传大小 audio SSE 保活模式 keepalive 服务器别名 aliases toml config"),
         .init(section: .network, label: "代理与 TLS", aliases: "HTTP HTTPS proxy 不使用代理 no proxy CA bundle 证书"),
-        .init(section: .performance, label: "调度器", aliases: "最大并发请求数 嵌入批处理 分块预填充 并发优先级 长提示词处理 MTP DFlash2 推测解码"),
+        .init(section: .performance, label: "调度器", aliases: "最大并发请求数 嵌入批处理 分块预填充 并发优先级 长提示词处理 预填工作区 预填工作区模式 性能优先 均衡 省内存 prefill_workspace_mode workspace MTP DFlash2 推测解码"),
         .init(section: .performance, label: "内存与生命周期", aliases: "预填充内存防护 内存防护层级 自定义上限 空闲超时 模型回退 fallback memory guard"),
         .init(section: .performance, label: "缓存", aliases: "启用缓存 仅热缓存 热缓存大小 SSD 缓存目录 初始缓存块 KV prefix cache"),
         .init(section: .appearance, label: "刷新间隔", aliases: "refresh interval 频率 菜单栏"),

@@ -852,6 +852,10 @@
 "performance.scheduler.max_concurrent.sub" = "同时 /v1 请求的上限。";
 "performance.scheduler.prefill_priority" = "长提示词处理";
 "performance.scheduler.prefill_priority.sub" = "内存紧张时，“最大上下文”会降低预填充速度以接受更长的提示词，“全速”保持预填充全速并拒绝放不下的提示词。";
+"performance.scheduler.prefill_workspace_mode" = "预填工作区模式";
+"performance.scheduler.prefill_workspace_mode.balanced.desc" = "均衡：Dense 1024 / MoE 2048 行工作区，临时显存减半（适合 36–64 GB M5 Pro/Max 长上下文或多模型）。";
+"performance.scheduler.prefill_workspace_mode.memory.desc" = "省内存：Dense 512 / MoE 1024 行工作区，极限压缩预填临时显存（适合 16–36 GB 小内存）。";
+"performance.scheduler.prefill_workspace_mode.performance.desc" = "性能优先（默认）：Dense 2048 / MoE 4096 行工作区，保持最高预填吞吐。";
 "performance.section.cache" = "缓存";
 "performance.section.cache.sub" = "KV 缓存溢出。主开关控制下方所有设置。";
 "performance.section.memory" = "内存和生命周期";
@@ -860,6 +864,9 @@
 "performance.section.scheduler.sub" = "同时运行多少请求以及引擎如何批处理它们。";
 "prefill_priority.option.max_context" = "最大上下文";
 "prefill_priority.option.speed" = "全速";
+"prefill_workspace_mode.option.balanced" = "均衡";
+"prefill_workspace_mode.option.memory" = "省内存";
+"prefill_workspace_mode.option.performance" = "性能优先";
 "profile.banner.action.detach" = "解除绑定";
 "profile.banner.action.discard" = "放弃";
 "profile.banner.action.revert" = "还原";

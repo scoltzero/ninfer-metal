@@ -127,6 +127,8 @@ struct SpecControllerConfig {
   double plain_margin = 1.05;
   std::uint32_t warmup_rounds = 4;
   std::uint32_t max_batch_verify_tokens = 48;
+  std::uint32_t gpu_cores = 64;
+  double bandwidth_scale_vs_ultra = 1.0;
 };
 
 struct SpecSlotQuery {
@@ -181,11 +183,29 @@ public:
       ema_draft_tok_ms_ *= scale;
       ema_commit_ms_ *= scale;
     }
+    const double bw_scale =
+        (std::isfinite(cfg_.bandwidth_scale_vs_ultra) &&
+         cfg_.bandwidth_scale_vs_ultra > 0.0)
+            ? std::clamp(cfg_.bandwidth_scale_vs_ultra, 0.08, 2.0)
+            : 1.0;
+    const double bw_inv = 1.0 / bw_scale;
+    ema_ar_base_ms_ *= bw_inv;
+    ema_draft_base_ms_ *= bw_inv;
+    kv_unit_base_ms_ = 0.085 * bw_inv;
     for (auto &slot : slots_)
       reset_slot_state(slot);
   }
 
   [[nodiscard]] SpecSearchMode mode() const noexcept { return cfg_.mode; }
+  [[nodiscard]] double kv_unit_base_ms() const noexcept {
+    return kv_unit_base_ms_;
+  }
+  [[nodiscard]] double ema_ar_base_ms() const noexcept {
+    return ema_ar_base_ms_;
+  }
+  [[nodiscard]] double ema_draft_base_ms() const noexcept {
+    return ema_draft_base_ms_;
+  }
 
   void reset_slot(std::size_t slot_idx) {
     if (slot_idx < slots_.size())
@@ -233,15 +253,19 @@ public:
     if (queries.empty())
       return out;
 
-    // Off mode, tiny unit-test fixtures, or dense DFlash2 up to B=4 (M <= 32)
-    // in Auto mode: deterministic fixed max_k. On dense Apple10 NAX up to B=4
-    // (nax_band_factor(8..32) == 1.07..1.52), packed DFlash2 drafts all slots in
-    // one shared-weight pass and target verification streams weights once, whereas
-    // gating to K=0 drops into non-T-domain verify(M=1)+commit and hurts goodput.
+    // Off mode, tiny unit-test fixtures, or dense DFlash2 up to
+    // B <= max_bounded_slots in Auto mode: deterministic fixed max_k. On dense
+    // Apple10 NAX up to B=4 (nax_band_factor(8..32) == 1.07..1.52) on Ultra/Max
+    // (gpu_cores > 20), packed DFlash2 drafts all slots in one shared-weight
+    // pass and target verification streams weights once, whereas gating to K=0
+    // drops into non-T-domain verify(M=1)+commit and hurts goodput. On Pro/Base
+    // (gpu_cores <= 20), tighten to B <= 2 so B >= 3 uses bandwidth-aware gating.
     const bool small_fixture = cfg_.hidden_size < 512;
     const bool is_moe = cfg_.num_experts > 0 && cfg_.experts_per_token > 0;
+    const std::size_t max_bounded_slots = (cfg_.gpu_cores <= 20u) ? 2U : 4U;
     const bool auto_dense_bounded =
-        (cfg_.mode == SpecSearchMode::Auto && !is_moe && queries.size() <= 4U);
+        (cfg_.mode == SpecSearchMode::Auto && !is_moe &&
+         queries.size() <= max_bounded_slots);
     if (cfg_.mode == SpecSearchMode::Off ||
         (cfg_.mode == SpecSearchMode::Auto && small_fixture) ||
         auto_dense_bounded) {
@@ -456,7 +480,7 @@ public:
     std::uint32_t active_drafts = 0;
     double kv_ms = 0.0;
     const double kv_unit_ms =
-        (double(cfg_.full_attn_layers) / 16.0) * 0.085; // ~0.085 ms / 1K ctx / 16-row tile
+        (double(cfg_.full_attn_layers) / 16.0) * kv_unit_base_ms_; // scaled from ~0.085 ms / 1K ctx / 16-row tile on Ultra
 
     for (std::size_t i = 0; i < queries.size(); ++i) {
       const std::uint32_t k = k_alloc[i];
@@ -534,6 +558,7 @@ private:
   double ema_draft_base_ms_ = 6.2;
   double ema_draft_tok_ms_ = 0.35;
   double ema_commit_ms_ = 0.85;
+  double kv_unit_base_ms_ = 0.085;
 };
 
 } // namespace omlx::m5::detail

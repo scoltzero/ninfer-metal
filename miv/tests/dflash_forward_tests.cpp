@@ -3,12 +3,37 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
+#include <optional>
 using namespace omlx::m5;
 using Json = nlohmann::json;
+namespace {
+struct ScopedEnv {
+  std::string name;
+  std::optional<std::string> prev;
+  ScopedEnv(std::string key, const char *val) : name(std::move(key)) {
+    if (const char *old = std::getenv(name.c_str())) {
+      prev = std::string(old);
+    }
+    if (val != nullptr) {
+      setenv(name.c_str(), val, 1);
+    } else {
+      unsetenv(name.c_str());
+    }
+  }
+  ~ScopedEnv() {
+    if (prev.has_value()) {
+      setenv(name.c_str(), prev->c_str(), 1);
+    } else {
+      unsetenv(name.c_str());
+    }
+  }
+};
+} // namespace
 std::vector<float> flatten(const Json &j) {
   std::vector<float> out;
   const auto visit = [&](auto &self, const Json &v) -> void {
@@ -539,6 +564,55 @@ int main(int argc, char **argv) {
                                 .draft_tokens = 1}};
       expect_packed_invalid(win_mismatch_slices,
                             "mismatched sliding_window slot was not rejected");
+    }
+    // Regression test for WP-3: DFlash2 compiles and runs cleanly under
+    // M5 Pro 20-GPU core scaling (OMLX_M5_GPU_CORES=20 -> target_sk=2).
+    {
+      draft.reset();
+      const auto base_ref = draft.propose(7, 33, 4, 0.0F, 123, true, true);
+      ScopedEnv pro_cores("OMLX_M5_GPU_CORES", "20");
+      DFlashForward pro_draft(
+          context, draft_weights, draft_config, 256, target.embedding_weight(),
+          target.head_weight(), test_features, argv[3], false,
+          row_exact ? LinearNumericPolicy::RowExactPortableV1
+                    : LinearNumericPolicy::Legacy,
+          position ? SamplingContract::PositionCoupledV1
+                   : SamplingContract::LegacyRejectionV1);
+      const auto pro_profile = pro_draft.inspect_profile();
+      if (pro_profile.weights.empty())
+        throw std::runtime_error("WP-3: M5 Pro 20-GPU draft profile empty");
+      if (row_exact) {
+        for (const auto &r : pro_profile.weights) {
+          const bool valid_source =
+              r.source == "row_exact_portable_v1" ||
+              r.source == "bf16_nax_m5_v1" ||
+              r.source == "mxfp4_nax_m5_v1" ||
+              r.source == "affine_nax_m5_v1";
+          const bool valid_lib =
+              r.library == "row_exact" ||
+              r.library == "bf16_nax" ||
+              r.library == "mxfp4_nax" ||
+              r.library == "affine_nax";
+          if (!r.row_exact_eligible || r.row_exact_group.empty() ||
+              !valid_source || !valid_lib)
+            throw std::runtime_error(
+                "WP-3: M5 Pro 20-GPU draft bypassed row-exact selector");
+        }
+      }
+      const auto pro_direct =
+          pro_draft.propose(7, 33, 4, 0.0F, 123, false, true);
+      const auto pro_icb = pro_draft.propose(7, 33, 4, 0.0F, 123, true, true);
+      if (pro_direct.hidden != pro_icb.hidden ||
+          pro_direct.logits != pro_icb.logits ||
+          pro_direct.selection.tokens != pro_icb.selection.tokens ||
+          !pro_direct.gpu_selector)
+        throw std::runtime_error(
+            "WP-3: M5 Pro 20-GPU draft ICB/direct mismatch");
+      if (!compare(pro_direct.hidden, base_ref.hidden).at("passed").get<bool>() ||
+          !compare(pro_direct.logits, base_ref.logits).at("passed").get<bool>())
+        throw std::runtime_error(
+            "WP-3: M5 Pro 20-GPU draft diverged from baseline");
+      report["m5_pro_20gpu_checked"] = true;
     }
     std::ofstream(std::filesystem::path(argv[2]) / "native-traces.json")
         << traces.dump();

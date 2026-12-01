@@ -33,6 +33,55 @@ class QwenForward;
 struct QwenMergedLoraOverrides;
 struct QwenBypassLoraRuntime;
 
+enum class PrefillWorkspaceMode : std::uint8_t {
+  Performance = 0, // "performance" (default: Dense 2048 / MoE 4096)
+  Balanced = 1,    // "balanced" (Dense 1024 / MoE 2048)
+  Memory = 2,      // "memory" (Dense 512 / MoE 1024)
+};
+
+[[nodiscard]] constexpr const char *
+prefill_workspace_mode_to_string(PrefillWorkspaceMode mode) noexcept {
+  switch (mode) {
+  case PrefillWorkspaceMode::Performance:
+    return "performance";
+  case PrefillWorkspaceMode::Balanced:
+    return "balanced";
+  case PrefillWorkspaceMode::Memory:
+    return "memory";
+  }
+  return "performance";
+}
+
+[[nodiscard]] constexpr const char *
+to_string(PrefillWorkspaceMode mode) noexcept {
+  return prefill_workspace_mode_to_string(mode);
+}
+
+[[nodiscard]] constexpr std::optional<PrefillWorkspaceMode>
+try_parse_prefill_workspace_mode(std::string_view value) noexcept {
+  if (detail::ascii_iequals(value, "performance")) {
+    return PrefillWorkspaceMode::Performance;
+  }
+  if (detail::ascii_iequals(value, "balanced")) {
+    return PrefillWorkspaceMode::Balanced;
+  }
+  if (detail::ascii_iequals(value, "memory")) {
+    return PrefillWorkspaceMode::Memory;
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] inline PrefillWorkspaceMode
+parse_prefill_workspace_mode(std::string_view value) {
+  if (const auto parsed = try_parse_prefill_workspace_mode(value)) {
+    return *parsed;
+  }
+  throw std::invalid_argument(
+      "prefill_workspace_mode must be 'performance', 'balanced', or "
+      "'memory', got: " +
+      std::string(value));
+}
+
 struct QwenPrefillOptions {
   PrefillLinearMode linear_mode = PrefillLinearMode::BFloat16;
   PrefillAttentionMode attention_mode = PrefillAttentionMode::ExactNax;
@@ -51,6 +100,7 @@ struct QwenPrefillOptions {
   // When true and kv_pool_pages > 0, decouples physical UMA page slabs & split
   // workspaces from logical max_context pages (512K/1M small-UMA streaming).
   bool allow_decoupled_kv_pool = false;
+  PrefillWorkspaceMode workspace_mode = PrefillWorkspaceMode::Performance;
 };
 
 struct QwenPrefillTelemetry {
@@ -94,10 +144,11 @@ struct QwenForwardMemoryPlan {
 };
 
 // The same allocation list is consumed by the executor and the preflight.
-[[nodiscard]] std::uint32_t
-resolve_qwen_primary_workspace_rows(std::uint32_t max_context,
-                                    bool inspect_tensors = false,
-                                    bool sparse_moe = false) noexcept;
+[[nodiscard]] std::uint32_t resolve_qwen_primary_workspace_rows(
+    std::uint32_t max_context, bool inspect_tensors = false,
+    bool sparse_moe = false,
+    PrefillWorkspaceMode workspace_mode =
+        PrefillWorkspaceMode::Performance) noexcept;
 
 [[nodiscard]] QwenForwardMemoryPlan
 plan_qwen_forward_memory(const QwenModelConfig &, std::uint32_t max_context,

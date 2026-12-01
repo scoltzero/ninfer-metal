@@ -13,6 +13,7 @@
 #include "omlx_m5/kv_page_pool.h"
 #include "omlx_m5/qwen_forward.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstring>
@@ -124,6 +125,15 @@ inline bool affine4_kv_runtime_eligible(
              libs / "omlx_m5_attention_affine4.metallib");
 }
 
+inline U32 exact_attention_gqa_min_threadgroups(U32 gpu_cores,
+                                                U32 x_groups = 1u) {
+  // Preserve 64/16 thresholds for all M5 Ultra SKUs (gpu_cores >= 64) so 80c
+  // and 64c retain exact main-branch GQA KV sharing, while scaling down cleanly
+  // for Max/Pro/Base (40/32/20/16/10/8 cores).
+  const U32 eff_cores = std::clamp<U32>(gpu_cores, 16u, 64u);
+  return (x_groups > 1u) ? std::max<U32>(8u, eff_cores / 4u) : eff_cores;
+}
+
 inline U32 exact_attention_gqa_threads_y(U32 capacity, U32 query_heads,
                                          U32 kv_heads, U32 head_dim,
                                          U32 x_groups = 1u,
@@ -150,7 +160,7 @@ inline U32 exact_attention_gqa_threads_y(U32 capacity, U32 query_heads,
 inline U32 exact_attention_1pass_gqa_threads_y(
     const MetalContext &ctx, const std::filesystem::path &libs,
     const char *fn_name, U32 capacity, U32 query_heads, U32 kv_heads,
-    U32 head_dim, U32 x_groups = 1u) {
+    U32 head_dim, U32 x_groups = 1u, U32 gpu_cores = 64u) {
   if (env_flag_enabled("OMLX_M5_DISABLE_GQA_EXACT_ATTENTION"))
     return 1u;
   if (head_dim != 256u || kv_heads == 0u || (query_heads % kv_heads) != 0u)
@@ -173,7 +183,8 @@ inline U32 exact_attention_1pass_gqa_threads_y(
       U32(std::min<U64>(32ULL, pinfo.max_threads_per_threadgroup / 32ULL));
   const U32 max_sgs =
       (repeat <= 16u) ? std::min<U32>(16u, max_pipeline_sgs) : max_pipeline_sgs;
-  const U32 min_threadgroups = (x_groups > 1u) ? 16u : 64u;
+  const U32 min_threadgroups =
+      exact_attention_gqa_min_threadgroups(gpu_cores, x_groups);
 
   for (U32 bq : {8u, 4u, 2u, 1u}) {
     if ((capacity % bq) == 0u && repeat * bq <= max_sgs) {
@@ -192,17 +203,18 @@ inline void emit_paged_causal_attention_exact_gqa(
     const QwenModelConfig &c, U32 t, bool strict_two_pass, Ref query, Ref gate,
     Ref state_k, Ref state_v, Ref mixer, Ref page_table,
     Ref attention_positions, std::vector<std::byte> params,
-    bool use_active_kv_pos = false) {
+    bool use_active_kv_pos = false, U32 gpu_cores = 64u) {
   const char *fn = strict_two_pass ? "omlx_m5_paged_causal_attention_exact"
                                    : "omlx_m5_paged_causal_attention_exact_1pass";
   const U32 tptg_y =
       strict_two_pass
-          ? exact_attention_gqa_threads_y(t, U32(c.num_attention_heads),
-                                          U32(c.num_key_value_heads),
-                                          U32(c.head_dim), 1u)
+          ? exact_attention_gqa_threads_y(
+                t, U32(c.num_attention_heads), U32(c.num_key_value_heads),
+                U32(c.head_dim), 1u,
+                exact_attention_gqa_min_threadgroups(gpu_cores, 1u))
           : exact_attention_1pass_gqa_threads_y(
                 ctx, libs, fn, t, U32(c.num_attention_heads),
-                U32(c.num_key_value_heads), U32(c.head_dim), 1u);
+                U32(c.num_key_value_heads), U32(c.head_dim), 1u, gpu_cores);
   auto &attn = e.emit(
       "attention_exact", fn,
       {.width = 32u, .height = U64(t) * c.num_attention_heads},
@@ -227,11 +239,12 @@ inline void emit_paged_split_attention_exact_1pass_gqa(
     std::vector<std::byte> split_params,
     std::optional<U32> tok_word = 3u,
     std::optional<U32> pos_word = 4u,
-    bool use_active_kv_pos = false) {
+    bool use_active_kv_pos = false,
+    U32 gpu_cores = 64u) {
   const char *partial_fn = "omlx_m5_paged_attention_exact_1pass_partial";
   const U32 partial_tptg_y = exact_attention_1pass_gqa_threads_y(
       ctx, libs, partial_fn, t, U32(c.num_attention_heads),
-      U32(c.num_key_value_heads), U32(c.head_dim), splits);
+      U32(c.num_key_value_heads), U32(c.head_dim), splits, gpu_cores);
   auto &partial = e.emit(
       "attention_exact", partial_fn,
       {.width = U64(splits) * 32u, .height = U64(t) * c.num_attention_heads},
@@ -264,13 +277,16 @@ inline void emit_paged_split_attention_exact_gqa(
     std::vector<std::byte> split_params,
     std::optional<U32> tok_word = 3u,
     std::optional<U32> pos_word = 4u,
-    bool use_active_kv_pos = false) {
+    bool use_active_kv_pos = false,
+    U32 gpu_cores = 64u) {
+  const U32 min_threadgroups =
+      exact_attention_gqa_min_threadgroups(gpu_cores, 1u);
   const U32 max_tptg_y = exact_attention_gqa_threads_y(
       t, U32(c.num_attention_heads), U32(c.num_key_value_heads),
-      U32(c.head_dim), splits);
+      U32(c.head_dim), splits, min_threadgroups);
   const U32 merge_tptg_y = exact_attention_gqa_threads_y(
       t, U32(c.num_attention_heads), U32(c.num_key_value_heads),
-      U32(c.head_dim), 1u);
+      U32(c.head_dim), 1u, min_threadgroups);
   auto &maximum = e.emit(
       "attention_exact", "omlx_m5_paged_attention_exact_max",
       {.width = U64(splits) * 32u, .height = U64(t) * c.num_attention_heads},

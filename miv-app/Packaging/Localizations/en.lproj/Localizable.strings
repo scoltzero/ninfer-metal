@@ -852,6 +852,10 @@
 "performance.scheduler.max_concurrent.sub" = "Cap on simultaneous /v1 requests.";
 "performance.scheduler.prefill_priority" = "Long Prompt Handling";
 "performance.scheduler.prefill_priority.sub" = "Under memory pressure, Max Context accepts longer prompts at a slower prefill speed. Full Speed keeps prefill at full speed and rejects prompts that would not fit.";
+"performance.scheduler.prefill_workspace_mode" = "Prefill Workspace Mode";
+"performance.scheduler.prefill_workspace_mode.balanced.desc" = "Balanced: Dense 1024 / MoE 2048 workspace rows (~50% lower transient prefill RAM; ideal for 36–64 GB Macs).";
+"performance.scheduler.prefill_workspace_mode.memory.desc" = "Memory Saver: Dense 512 / MoE 1024 workspace rows to minimize transient prefill RAM on 16–36 GB Macs.";
+"performance.scheduler.prefill_workspace_mode.performance.desc" = "Performance First (default): Dense 2048 / MoE 4096 workspace rows for maximum prefill throughput.";
 "performance.section.cache" = "Cache";
 "performance.section.cache.sub" = "KV cache spillover. The master switch gates everything below.";
 "performance.section.memory" = "Memory & Lifecycle";
@@ -860,6 +864,9 @@
 "performance.section.scheduler.sub" = "How many requests run at once and how the engine batches them.";
 "prefill_priority.option.max_context" = "Max Context";
 "prefill_priority.option.speed" = "Full Speed";
+"prefill_workspace_mode.option.balanced" = "Balanced";
+"prefill_workspace_mode.option.memory" = "Memory Saver";
+"prefill_workspace_mode.option.performance" = "Performance";
 "profile.banner.action.detach" = "Detach";
 "profile.banner.action.discard" = "Discard";
 "profile.banner.action.revert" = "Revert";

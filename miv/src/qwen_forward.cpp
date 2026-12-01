@@ -525,9 +525,22 @@ resolve_pretiled_kl32_affine_planes(const MaterializedWeightView &w,
   return std::nullopt;
 }
 
-U32 resolve_qwen_primary_workspace_rows(U32 max_context, bool inspect_tensors,
-                                        bool sparse_moe) noexcept {
-  U32 cap = inspect_tensors ? 1024U : (sparse_moe ? 4096U : 2048U);
+U32 resolve_qwen_primary_workspace_rows(
+    U32 max_context, bool inspect_tensors, bool sparse_moe,
+    PrefillWorkspaceMode workspace_mode) noexcept {
+  U32 mode_cap = sparse_moe ? 4096U : 2048U;
+  switch (workspace_mode) {
+  case PrefillWorkspaceMode::Performance:
+    mode_cap = sparse_moe ? 4096U : 2048U;
+    break;
+  case PrefillWorkspaceMode::Balanced:
+    mode_cap = sparse_moe ? 2048U : 1024U;
+    break;
+  case PrefillWorkspaceMode::Memory:
+    mode_cap = sparse_moe ? 1024U : 512U;
+    break;
+  }
+  U32 cap = inspect_tensors ? std::min<U32>(1024U, mode_cap) : mode_cap;
   if (const char *env = std::getenv("OMLX_M5_PREFILL_CHUNK_SIZE")) {
     const unsigned long parsed = std::strtoul(env, nullptr, 10);
     if (parsed >= 64UL && parsed <= 4096UL) {
@@ -578,7 +591,8 @@ public:
                             ? std::min<U32>(max_context, 16U)
                             : resolve_qwen_primary_workspace_rows(
                                   max_context, inspect_tensors_workspace,
-                                  this->config.num_experts > 1)),
+                                  this->config.num_experts > 1,
+                                  prefill_options.workspace_mode)),
         feature_layers(taps.begin(), taps.end()),
         inspect_routes_enabled(inspect_routes),
         inspect_tensors_workspace(inspect_tensors_workspace),
@@ -1688,13 +1702,67 @@ public:
       }
 
       U32 effective_gpu_cores = silicon_tuning.gpu_cores;
+      bool fake_gpu_cores_set = false;
       if (const char *fake_gc = std::getenv("OMLX_M5_FAKE_GPU_CORES");
           fake_gc != nullptr && *fake_gc != '\0') {
         const auto parsed = std::strtoul(fake_gc, nullptr, 10);
         if (parsed > 0UL && parsed <= 512UL) {
           effective_gpu_cores = static_cast<U32>(parsed);
+          fake_gpu_cores_set = true;
         }
       }
+
+      U32 eff_ane_chunk = silicon_tuning.ane_default_chunk_tokens;
+      double eff_alpha_bf16 = silicon_tuning.ane_default_alpha_bf16;
+      double eff_alpha_w4a8 = silicon_tuning.ane_default_alpha_w4a8;
+      double eff_max_alpha = silicon_tuning.ane_max_alpha;
+      if (fake_gpu_cores_set) {
+        if (effective_gpu_cores >= 72U) {
+          eff_ane_chunk = 2048U;
+          eff_alpha_bf16 = 0.10;
+          eff_alpha_w4a8 = 0.08;
+          eff_max_alpha = 0.30;
+        } else if (effective_gpu_cores >= 48U) {
+          eff_ane_chunk = 2048U;
+          eff_alpha_bf16 = 0.12;
+          eff_alpha_w4a8 = 0.10;
+          eff_max_alpha = 0.30;
+        } else if (effective_gpu_cores >= 36U) {
+          eff_ane_chunk = 1024U;
+          eff_alpha_bf16 = 0.10;
+          eff_alpha_w4a8 = 0.08;
+          eff_max_alpha = 0.30;
+        } else if (effective_gpu_cores >= 28U) {
+          eff_ane_chunk = 1024U;
+          eff_alpha_bf16 = 0.14;
+          eff_alpha_w4a8 = 0.11;
+          eff_max_alpha = 0.30;
+        } else if (effective_gpu_cores >= 18U) {
+          eff_ane_chunk = 1024U;
+          eff_alpha_bf16 = 0.22;
+          eff_alpha_w4a8 = 0.16;
+          eff_max_alpha = 0.35;
+        } else if (effective_gpu_cores >= 14U) {
+          eff_ane_chunk = 1024U;
+          eff_alpha_bf16 = 0.26;
+          eff_alpha_w4a8 = 0.20;
+          eff_max_alpha = 0.35;
+        } else if (effective_gpu_cores >= 9U) {
+          eff_ane_chunk = 1024U;
+          eff_alpha_bf16 = 0.28;
+          eff_alpha_w4a8 = 0.22;
+          eff_max_alpha = 0.35;
+        } else {
+          eff_ane_chunk = 1024U;
+          eff_alpha_bf16 = 0.30;
+          eff_alpha_w4a8 = 0.24;
+          eff_max_alpha = 0.35;
+        }
+      }
+      const bool is_apple10 =
+          (silicon_tuning.apple_gpu_family >= 10U ||
+           context.capabilities().device_name.starts_with("Apple M5") ||
+           detail::forward::env_flag_enabled("OMLX_M5_FORCE_NAX_APPLE10"));
 
       if (!shared_primary_ && req_ane_mode != PrefillAneMode::Off) {
         if (c.mla_attention_layers() > 0 ||
@@ -1723,15 +1791,14 @@ public:
           } else {
             PrefillAneMode target_mode = req_ane_mode;
             if (target_mode == PrefillAneMode::Auto) {
-              const bool ultra_eligible =
-                  (c.num_experts > 0)
-                      ? (effective_gpu_cores >= 64U &&
-                         workspace_rows_ >= ane::kAneUltraDefaultChunkTokens)
-                      : (effective_gpu_cores >= 64U &&
-                         c.intermediate_size >= 4096 &&
-                         workspace_rows_ >= ane::kAneUltraDefaultChunkTokens);
-              target_mode = ultra_eligible ? PrefillAneMode::UltraFp16SwiGlu
-                                           : PrefillAneMode::CompactInt8;
+              const bool ultra_sku = (effective_gpu_cores >= 64U);
+              const U32 req_chunk = eff_ane_chunk;
+              const bool fp16_swiglu_eligible =
+                  (ultra_sku || (is_apple10 && effective_gpu_cores >= 8U)) &&
+                  workspace_rows_ >= req_chunk &&
+                  (c.num_experts > 0 || c.intermediate_size >= 4096);
+              target_mode = fp16_swiglu_eligible ? PrefillAneMode::UltraFp16SwiGlu
+                                                 : PrefillAneMode::CompactInt8;
             }
 
             ane::AneDualOffloadConfig ane_cfg;
@@ -1757,11 +1824,11 @@ public:
               ane_cfg.chunk_tokens =
                   prefill_options_.ane_chunk_tokens
                       ? prefill_options_.ane_chunk_tokens
-                      : std::min<U32>(ane::kAneUltraDefaultChunkTokens,
-                                      workspace_rows_);
-              ane_cfg.alpha_bf16 = ane::kAneUltraDefaultAlphaBf16;
-              ane_cfg.alpha_w4a8 = ane::kAneUltraDefaultAlphaW4A8;
+                      : std::min<U32>(eff_ane_chunk, workspace_rows_);
+              ane_cfg.alpha_bf16 = eff_alpha_bf16;
+              ane_cfg.alpha_w4a8 = eff_alpha_w4a8;
               ane_cfg.alpha_w4a4 = ane::kAneUltraDefaultAlphaW4A4;
+              ane_cfg.max_alpha = eff_max_alpha;
               ane_cfg.use_fp16_weights = true;
               ane_cfg.mlp_swiglu_only = true;
               ane_cfg.max_in_features = 8192U;
@@ -1771,8 +1838,8 @@ public:
               ane_cfg.calibration_bypass_ratio =
                   ane::kAneDefaultCalibrationBypassRatio;
             } else {
-              // CompactInt8 (G=64 INT8 multi-projection offload for gpu_cores < 64
-              // and explicit compact_int8).
+              // CompactInt8 (G=64 INT8 multi-projection offload for Apple9
+              // fallback, tiny synthetic fixtures, or explicit compact_int8).
               ane_cfg.chunk_tokens =
                   prefill_options_.ane_chunk_tokens
                       ? prefill_options_.ane_chunk_tokens
@@ -1783,7 +1850,9 @@ public:
               ane_cfg.alpha_w4a4 = ane::kAneDefaultAlphaW4A8;
               ane_cfg.use_fp16_weights = false;
               ane_cfg.mlp_swiglu_only = false;
-              ane_cfg.max_in_features = 0U;
+              ane_cfg.max_in_features = 8192U;
+              ane_cfg.calibration_bypass_ratio =
+                  ane::kAneDefaultCalibrationBypassRatio;
             }
 
             if (const char *env_chunk = std::getenv("OMLX_M5_ANE_CHUNK_TOKENS")) {
@@ -1795,7 +1864,7 @@ public:
             if (const char *env_alpha = std::getenv("OMLX_M5_ANE_ALPHA")) {
               const double parsed = std::strtod(env_alpha, nullptr);
               if (std::isfinite(parsed) && parsed > 0.0 &&
-                  parsed <= ane::kAneMaxAlpha) {
+                  parsed <= ane_cfg.max_alpha) {
                 ane_cfg.alpha_override = parsed;
               }
             }
@@ -1877,6 +1946,122 @@ public:
                       weights, layers, ane_cfg);
                 } catch (...) {
                   ane_engine_.reset();
+                }
+                if (ane_engine_ && ane_engine_->is_active() &&
+                    target_mode == PrefillAneMode::CompactInt8 &&
+                    req_ane_mode == PrefillAneMode::Auto && h >= 2048U &&
+                    !detail::forward::env_flag_enabled(
+                        "OMLX_M5_ANE_FORCE_ACTIVE") &&
+                    !blocks.empty()) {
+                  const auto *rep_op =
+                      (c.num_experts > 0)
+                          ? ane_engine_->find_op(
+                                0U, ane::AneProjectionRole::MoeSharedExpertFfn)
+                          : ane_engine_->find_op(
+                                0U, ane::AneProjectionRole::MlpGateUpSwiGlu);
+                  if (rep_op != nullptr) {
+                    try {
+                      const U32 chunk_t = ane_engine_->stats().chunk_tokens;
+                      const auto &blk0 = blocks[0];
+                      const bool use_w4a4 = use_w4a4_for_t(chunk_t, false);
+                      const bool use_w4a8 =
+                          !use_w4a4 && use_w4a8_for_t(chunk_t, false);
+                      {
+                        std::vector<U32> seed_ids(chunk_t, 0U);
+                        const U32 mod_v = std::max<U32>(1U, std::min<U32>(v, 64U));
+                        for (U32 i = 0U; i < chunk_t; ++i) {
+                          seed_ids[i] = i % mod_v;
+                        }
+                        const_cast<MetalBuffer *>(token_ids.buffer)
+                            ->write(std::as_bytes(std::span(seed_ids)));
+                        Encoder se(context, libraries, chunk_t,
+                                   "qwen.ane.cint8_cal.seed.c" +
+                                       std::to_string(chunk_t) +
+                                       plan_key_suffix());
+                        se.begin_stage("cint8_cal_seed");
+                        embedding_lookup(se, embedding, token_ids, hidden, zero,
+                                         v, h);
+                        copy(se, hidden, delta, mul(mul(chunk_t, h), 2ULL));
+                        Profile seed_prof = se.finish();
+                        const std::array calls{MetalCommandInvocation{
+                            .plan = &seed_prof.plan,
+                            .bindings = seed_prof.bindings,
+                            .parameters = &seed_prof.parameters}};
+                        static_cast<void>(context.execute_batch(calls));
+                      }
+                      Encoder ge(context, libraries, chunk_t,
+                                 "qwen.ane.cint8_cal.solo.c" +
+                                     std::to_string(chunk_t) +
+                                     plan_key_suffix());
+                      ge.begin_stage("cint8_cal_solo");
+                      if (use_w4a4) {
+                        emit_add_rmsnorm_a4_bm16_bk128(
+                            ge, hidden, delta,
+                            direct(blk0.get("post_attention_norm"), h), norm,
+                            w4a4_codes, w4a4_scales, h,
+                            float(config.rms_norm_eps),
+                            normalization_weight_offset, /*write_bf16=*/true);
+                        ge.set_a4_quant(make_a4_key(ge, norm, h));
+                      } else if (use_w4a8) {
+                        const bool mlp_fw = block_mlp_w4a8_fwht64(blk0);
+                        emit_add_rmsnorm_a8_g64(
+                            ge, hidden, delta,
+                            direct(blk0.get("post_attention_norm"), h), norm,
+                            a8_qa, a8_sa, a8_ra, h, float(config.rms_norm_eps),
+                            normalization_weight_offset, /*write_bf16=*/true,
+                            std::nullopt, std::nullopt, mlp_fw,
+                            block_mlp_w4a8_skip_ra(blk0));
+                        ge.set_a8_quant(
+                            make_a8_key(ge, norm, h, std::nullopt, mlp_fw));
+                      } else {
+                        add_normalize(ge, blk0.get("post_attention_norm"),
+                                      hidden, delta, norm);
+                      }
+                      if (c.num_experts > 0) {
+                        mlp(ge, blk0, 0U, false, {}, nullptr, std::nullopt,
+                            false, use_w4a8, false, use_w4a4);
+                      } else {
+                        const auto &gw = blk0.get("mlp_gate");
+                        const auto &uw = blk0.get("mlp_up");
+                        if (use_w4a4 &&
+                            try_linear_w4a4_swiglu(ge, gw, uw, norm, product,
+                                                   dense_f, h)) {
+                        } else if (use_w4a8 &&
+                                   try_linear_w4a8_swiglu(ge, gw, uw, norm,
+                                                          product, dense_f, h)) {
+                        } else {
+                          linear(ge, gw, norm, gate, dense_f, h);
+                          linear(ge, uw, norm, up, dense_f, h);
+                          swiglu(ge, chunk_t, dense_f);
+                        }
+                      }
+                      Profile solo_prof = ge.finish();
+                      auto run_solo = [&]() -> double {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        const std::array calls{MetalCommandInvocation{
+                            .plan = &solo_prof.plan,
+                            .bindings = solo_prof.bindings,
+                            .parameters = &solo_prof.parameters}};
+                        static_cast<void>(context.execute_batch(calls));
+                        const auto t1 = std::chrono::steady_clock::now();
+                        return std::chrono::duration<double, std::milli>(t1 - t0)
+                            .count();
+                      };
+                      for (int wi = 0; wi < 2; ++wi) {
+                        (void)run_solo();
+                      }
+                      const double gpu_only_ms =
+                          0.5 * (run_solo() + run_solo());
+                      const auto cal = ane_engine_->calibrate(
+                          gpu_only_ms, 0.0, rep_op->op_id);
+                      if (cal.auto_bypassed || !ane_engine_->is_active()) {
+                        ane_mode_effective_ = PrefillAneMode::Off;
+                        ane_inactive_reason_ = "calibration_bypassed";
+                      }
+                    } catch (...) {
+                      // Non-fatal guard fallback; leave engine state intact.
+                    }
+                  }
                 }
                 if (ane_engine_ && ane_engine_->is_active()) {
                   ane_active_ = true;
@@ -5850,7 +6035,8 @@ public:
               e, context, libraries, c, t, tail_splits, q_ref, gate_ref,
               state_block.state0, state_block.state1, mix_ref, table_ref,
               split_max, split_sum, split_output, kv_pos_ref,
-              std::move(split_params), tok_word_attn, pos_word_attn, decoupled);
+              std::move(split_params), tok_word_attn, pos_word_attn, decoupled,
+              silicon_tuning.gpu_cores);
           return;
         }
       }
@@ -5878,7 +6064,8 @@ public:
         emit_paged_split_attention_exact_gqa(
             e, c, t, splits, q_ref, gate_ref, state_block.state0,
             state_block.state1, mix_ref, table_ref, split_max, kv_pos_ref,
-            std::move(split_params), tok_word_attn, pos_word_attn, decoupled);
+            std::move(split_params), tok_word_attn, pos_word_attn, decoupled,
+            silicon_tuning.gpu_cores);
       } else {
         const U32 chunk_tokens =
             exact_attention_split_chunk_tokens(slot_max_context, 0U);
@@ -5903,7 +6090,8 @@ public:
             e, context, libraries, c, t, splits, q_ref, gate_ref,
             state_block.state0, state_block.state1, mix_ref, table_ref,
             split_max, split_sum, split_output, kv_pos_ref,
-            std::move(split_params), tok_word_attn, pos_word_attn, decoupled);
+            std::move(split_params), tok_word_attn, pos_word_attn, decoupled,
+            silicon_tuning.gpu_cores);
         if (!pos_placeholder.has_value()) {
           emit_split_lse_page_score(e, c, t, splits, chunk_tokens,
                                     /*is_log2=*/false, dynamic_tokens);
@@ -5916,7 +6104,7 @@ public:
       emit_paged_causal_attention_exact_gqa(
           e, context, libraries, c, t, strict_two_pass_attn_, q_ref, gate_ref,
           state_block.state0, state_block.state1, mix_ref, table_ref,
-          kv_pos_ref, std::move(params), decoupled);
+          kv_pos_ref, std::move(params), decoupled, silicon_tuning.gpu_cores);
       return;
     }
 
@@ -6025,11 +6213,14 @@ public:
               ? (strict_two_pass_attn_
                      ? exact_attention_gqa_threads_y(
                            t, U32(c.num_attention_heads),
-                           U32(c.num_key_value_heads), U32(c.head_dim))
+                           U32(c.num_key_value_heads), U32(c.head_dim), 1U,
+                           exact_attention_gqa_min_threadgroups(
+                               silicon_tuning.gpu_cores, 1U))
                      : exact_attention_1pass_gqa_threads_y(
                            context, libraries, exact_fn, t,
                            U32(c.num_attention_heads),
-                           U32(c.num_key_value_heads), U32(c.head_dim)))
+                           U32(c.num_key_value_heads), U32(c.head_dim), 1U,
+                           silicon_tuning.gpu_cores))
               : 1U;
       auto &attn =
           exact_attention
@@ -8888,17 +9079,17 @@ public:
         (pretiled_qmv_t1_enabled()
              ? ".ptqmv4"
              : ".ptqmv0") +
-        (moe_nax_ws.active ? ".mnax" + std::to_string(moe_nax_min_tokens()) +
-                                 ".mw" +
-                                 std::to_string(moe_nax_wide_min_tokens()) +
-                                 ".mb64_" +
-                                 std::to_string(moe_nax_bm64_min_tokens()) +
-                                 (moe9_t1_enabled() ? ".m9t3" : ".m9t0") +
-                                 (moe9_bt_enabled() ? ".m9b1" : ".m9b0") +
-                                 (std::getenv("OMLX_M5_MOE_NAX_MIN_T")
-                                      ? ".mne1"
-                                      : "")
-                           : "") +
+        (moe_nax_ws.active
+             ? ".mnax" + std::to_string(moe_nax_min_tokens()) + ".mw" +
+                   std::to_string(
+                       moe_nax_wide_min_tokens(silicon_tuning.gpu_cores)) +
+                   ".mb64_" +
+                   std::to_string(
+                       moe_nax_bm64_min_tokens(silicon_tuning.gpu_cores)) +
+                   (moe9_t1_enabled() ? ".m9t3" : ".m9t0") +
+                   (moe9_bt_enabled() ? ".m9b1" : ".m9b0") +
+                   (std::getenv("OMLX_M5_MOE_NAX_MIN_T") ? ".mne1" : "")
+             : "") +
         (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_SPEC_FUSION")
              ? ".gdnf2.td"
              : ".gdnf3.td") +
@@ -12482,17 +12673,34 @@ public:
     if (base_cfg.alpha_override.has_value()) {
       raw_candidates.push_back(*base_cfg.alpha_override);
     } else {
-      const double wave_alpha = ane::compute_ane_wave_snapped_alpha(
+      const auto wave_alphas = ane::compute_ane_wave_snapped_alphas(
           f, effective_gpu_cores, active_dies, base_cfg.max_alpha);
-      if (wave_alpha > 0.0) {
-        raw_candidates.push_back(wave_alpha);
+      raw_candidates.insert(raw_candidates.end(), wave_alphas.begin(),
+                            wave_alphas.end());
+      if (effective_gpu_cores >= 72U) {
+        if (base_cfg.linear_route == ane::AneLinearRoute::W4A4) {
+          raw_candidates.insert(raw_candidates.end(),
+                                {0.10, 0.09, 0.08, 0.06});
+        } else {
+          raw_candidates.insert(raw_candidates.end(),
+                                {0.12, 0.10, 0.09, 0.08, 0.06});
+        }
+      } else if (effective_gpu_cores >= 48U) {
+        raw_candidates.insert(raw_candidates.end(),
+                              {0.14, 0.12, 0.10, 0.08, 0.06});
+      } else if (effective_gpu_cores >= 36U) {
+        raw_candidates.insert(raw_candidates.end(),
+                              {0.16, 0.12, 0.10, 0.08, 0.06});
+      } else if (effective_gpu_cores >= 28U) {
+        raw_candidates.insert(raw_candidates.end(),
+                              {0.22, 0.16, 0.12, 0.10, 0.08});
+      } else if (effective_gpu_cores >= 18U) {
+        raw_candidates.insert(raw_candidates.end(),
+                              {0.30, 0.24, 0.18, 0.14, 0.10});
+      } else {
+        raw_candidates.insert(raw_candidates.end(),
+                              {0.32, 0.26, 0.20, 0.15, 0.10});
       }
-      const std::initializer_list<double> defaults =
-          (base_cfg.linear_route == ane::AneLinearRoute::W4A4)
-              ? std::initializer_list<double>{0.10, 0.09, 0.08, 0.06}
-              : std::initializer_list<double>{0.12, 0.10, 0.09, 0.08, 0.06};
-      raw_candidates.insert(raw_candidates.end(), defaults.begin(),
-                            defaults.end());
     }
 
     std::vector<double> candidates;

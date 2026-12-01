@@ -424,6 +424,10 @@ void validate_rope_scaling_fields(
   check_rope_scaling_config(rope_cfg);
 }
 
+bool is_valid_prefill_workspace_mode(std::string_view value) noexcept {
+  return value == "performance" || value == "balanced" || value == "memory";
+}
+
 void validate_sidecar_override(const SidecarModelOverride &ov,
                                std::string_view section) {
   if (ov.lora_mode.has_value() && *ov.lora_mode != "merge" &&
@@ -445,6 +449,11 @@ void validate_sidecar_override(const SidecarModelOverride &ov,
   if (ov.kv_dtype.has_value() && *ov.kv_dtype != "bf16" &&
       *ov.kv_dtype != "affine4_g128") {
     throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
+  }
+  if (ov.prefill_workspace_mode.has_value() &&
+      !is_valid_prefill_workspace_mode(*ov.prefill_workspace_mode)) {
+    throw std::invalid_argument(
+        "--prefill-workspace-mode must be performance, balanced, or memory");
   }
   if (ov.actkv_lrfu_decay.has_value() &&
       (!std::isfinite(*ov.actkv_lrfu_decay) || !(*ov.actkv_lrfu_decay > 0.0) ||
@@ -511,6 +520,10 @@ void validate_model_config(const ModelServeConfig &model_cfg) {
     throw std::invalid_argument("ple_residency must be auto, resident or mmap");
   if (model_cfg.kv_dtype != "bf16" && model_cfg.kv_dtype != "affine4_g128") {
     throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
+  }
+  if (!is_valid_prefill_workspace_mode(model_cfg.prefill_workspace_mode)) {
+    throw std::invalid_argument(
+        "--prefill-workspace-mode must be performance, balanced, or memory");
   }
   if (model_cfg.lora_mode != "merge" && model_cfg.lora_mode != "bypass") {
     throw std::invalid_argument(
@@ -587,6 +600,10 @@ void validate_serve_config(const ServeConfig &config) {
       config.long_prompt_handling != "speed") {
     throw std::invalid_argument(
         "--long-prompt-handling must be context or speed");
+  }
+  if (!is_valid_prefill_workspace_mode(config.prefill_workspace_mode)) {
+    throw std::invalid_argument(
+        "--prefill-workspace-mode must be performance, balanced, or memory");
   }
   if (config.prefill_chunk_size.has_value() &&
       (*config.prefill_chunk_size < 64 || *config.prefill_chunk_size > 4096)) {
@@ -733,6 +750,10 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
       m.prefill_ane_mode = PrefillAneMode::Auto;
       m.prefill_ane_offload = true;
     }
+  }
+  if (ov->prefill_workspace_mode.has_value() &&
+      !(respect_cli_overrides && config.cli_prefill_workspace_mode_override)) {
+    m.prefill_workspace_mode = *ov->prefill_workspace_mode;
   }
   if (ov->spec_search.has_value()) {
     m.spec_search = *ov->spec_search;
@@ -900,6 +921,7 @@ ModelServeConfig default_model_from_serve_config(const ServeConfig &config,
   m.prefill_chunk_size = config.prefill_chunk_size;
   m.concurrent_priority = config.concurrent_priority;
   m.long_prompt_handling = config.long_prompt_handling;
+  m.prefill_workspace_mode = config.prefill_workspace_mode;
   m.initial_cache_blocks = config.initial_cache_blocks;
   m.spec_backend = config.spec_backend;
   m.spec_backend_auto = config.spec_backend_auto;
@@ -1151,6 +1173,10 @@ SidecarModelOverride parse_sidecar_model_override(const toml::table &entry,
   }
   read_toml_optional_bool_or_on_off(entry, "prefill_ane_offload",
                                     ov.prefill_ane_offload);
+  if (const auto v =
+          read_toml_optional_string(entry, "prefill_workspace_mode")) {
+    ov.prefill_workspace_mode = *v;
+  }
   if (const auto v = read_toml_optional_string(entry, "spec_search")) {
     ov.spec_search = *v;
   }
@@ -1818,6 +1844,10 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
     if (const auto v = (*engine)["long_prompt_handling"].value<std::string>()) {
       config.long_prompt_handling = *v;
     }
+    if (const auto v =
+            read_toml_optional_string(*engine, "prefill_workspace_mode")) {
+      config.prefill_workspace_mode = *v;
+    }
     if (const auto v = (*engine)["idle_timeout_seconds"].value<std::int64_t>()) {
       if (*v >= 0) {
         config.idle_timeout_seconds = static_cast<std::uint64_t>(*v);
@@ -1986,6 +2016,10 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
           config.prefill_ane_offload = true;
         }
       }
+    }
+    if (const auto v =
+            read_toml_optional_string(*sidecar, "prefill_workspace_mode")) {
+      config.prefill_workspace_mode = *v;
     }
     if (const auto v = (*sidecar)["spec_search"].value<std::string>()) {
       config.spec_search = *v;
@@ -2166,6 +2200,10 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
           m.prefill_ane_offload = true;
         }
       }
+    }
+    if (const auto v =
+            read_toml_optional_string(entry, "prefill_workspace_mode")) {
+      m.prefill_workspace_mode = *v;
     }
     if (const auto v = entry["spec_search"].value<std::string>()) {
       m.spec_search = *v;
@@ -2366,6 +2404,7 @@ ServeConfig parse_serve_config(int argc, char **argv) {
     bool prefill_cache_blend = false;
     bool prefill_ane_mode = false;
     bool prefill_ane_offload = false;
+    bool prefill_workspace_mode = false;
     bool kv_accel_mode = false;
     bool actkv_budget_tokens = false;
     bool actkv_reserve_tokens = false;
@@ -2648,6 +2687,10 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       config.concurrent_priority = std::string(next_val());
     } else if (flag == "--long-prompt-handling") {
       config.long_prompt_handling = std::string(next_val());
+    } else if (flag == "--prefill-workspace-mode") {
+      config.prefill_workspace_mode = std::string(next_val());
+      cli_overrides.prefill_workspace_mode = true;
+      config.cli_prefill_workspace_mode_override = true;
     } else if (flag == "--idle-timeout") {
       config.idle_timeout_seconds = static_cast<std::uint64_t>(parse_u32_arg(next_val(), flag));
     } else if (flag == "--initial-cache-blocks") {
@@ -2991,6 +3034,9 @@ ServeConfig parse_serve_config(int argc, char **argv) {
         m.prefill_ane_mode_explicit = config.prefill_ane_mode_explicit;
         m.prefill_ane_offload = config.prefill_ane_offload;
         m.prefill_ane_offload_explicit = true;
+      }
+      if (cli_overrides.prefill_workspace_mode) {
+        m.prefill_workspace_mode = config.prefill_workspace_mode;
       }
       if (cli_overrides.kv_accel_mode ||
           (env_kv_accel.kv_accel_mode && !m.kv_accel_mode_explicit)) {
@@ -3352,6 +3398,10 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   if (!resolved.long_prompt_handling.empty()) {
     opts.path_overrides["long_prompt_handling"] = resolved.long_prompt_handling;
   }
+  if (!resolved.prefill_workspace_mode.empty()) {
+    opts.path_overrides["prefill_workspace_mode"] =
+        resolved.prefill_workspace_mode;
+  }
   if (resolved.initial_cache_blocks > 0) {
     opts.path_overrides["initial_cache_blocks"] = std::to_string(resolved.initial_cache_blocks);
   }
@@ -3455,6 +3505,8 @@ std::string format_help_string() {
          "(default: balanced)\n"
       << "  --long-prompt-handling MODE      context | speed (default: "
          "context)\n"
+      << "  --prefill-workspace-mode MODE    Prefill scratch rows: performance "
+         "(default) | balanced | memory\n"
       << "  --idle-timeout SECONDS           Auto-unload idle models after N "
          "seconds (0 = off)\n"
       << "  --initial-cache-blocks N         Pre-allocate N initial KV cache "
@@ -3462,7 +3514,7 @@ std::string format_help_string() {
       << "  --embedding-batch-size N         Max batch size for /v1/embeddings "
          "(default: 32)\n"
       << "  --memory-budget-gb FLOAT         Total UMA memory budget cap in "
-         "GiB (default: 81% physical RAM)\n"
+         "GiB (default: tiered 65%-81% physical RAM)\n"
       << "  --cors [on|off]                  Enable/disable CORS headers "
          "(default: on)\n"
       << "  --no-cors                        Disable CORS headers\n\n"

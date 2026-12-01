@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from m5_silicon_profile import probe_silicon_facts, resolve_silicon_profile
+
+TARGET_FAMILIES = ("ultra", "m5-series")
 
 
 def run(command: list[str]) -> str | None:
@@ -28,11 +31,41 @@ def run(command: list[str]) -> str | None:
     return result.stdout.strip()
 
 
-def hardware_facts() -> dict[str, object]:
-    probed = probe_silicon_facts()
+def _is_target_device(chip: str, profile_id: str, target_family: str) -> bool:
+    chip_lower = chip.casefold()
+    if target_family == "ultra":
+        return "m5 ultra" in chip_lower
+    if target_family == "m5-series":
+        return (
+            bool(re.search(r"\bm5\b", chip_lower)) and "apple" in chip_lower
+        ) or profile_id.startswith("apple-m5")
+    raise ValueError(f"unsupported target_family: {target_family}")
+
+
+def hardware_facts(
+    target_family: str = "ultra",
+    *,
+    facts: dict[str, object] | None = None,
+) -> dict[str, object]:
+    if target_family not in TARGET_FAMILIES:
+        raise ValueError(f"unsupported target_family: {target_family}")
+    probed = dict(facts) if facts is not None else probe_silicon_facts()
     profile = resolve_silicon_profile(probed)
     chip = str(probed.get("chip") or "unknown")
-    target = "m5 ultra" in chip.casefold()
+    profile_id = str(profile["profile_id"])
+    target = _is_target_device(chip, profile_id, target_family)
+    if target_family == "m5-series":
+        measurement_scope = (
+            f"M5 series measurement ({profile_id})"
+            if target
+            else "non-target harness validation; not M5 series measurement"
+        )
+    else:
+        measurement_scope = (
+            f"M5 Ultra measurement ({profile_id})"
+            if target
+            else "non-target harness validation; not M5 Ultra measurement"
+        )
     return {
         "chip": chip,
         "cpu_total_cores": probed.get("cpu_total_cores"),
@@ -45,16 +78,13 @@ def hardware_facts() -> dict[str, object]:
         "macos_build": probed.get("macos_build"),
         "xcode": probed.get("xcode"),
         "macos_sdk": probed.get("macos_sdk"),
-        "silicon_profile_id": profile["profile_id"],
+        "silicon_profile_id": profile_id,
         "silicon_matched_by": profile["matched_by"],
         "result_namespace": profile["result_namespace"],
         "calibration_status": profile["calibration_status"],
+        "target_family": target_family,
         "target_device": target,
-        "measurement_scope": (
-            f"M5 Ultra measurement ({profile['profile_id']})"
-            if target
-            else "non-target harness validation; not M5 Ultra measurement"
-        ),
+        "measurement_scope": measurement_scope,
     }
 
 
@@ -79,10 +109,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--allow-non-target", action="store_true")
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument(
+        "--target-family",
+        choices=list(TARGET_FAMILIES),
+        default="ultra",
+        help="Target silicon family gate: 'ultra' (M5 Ultra only) or 'm5-series' (any Apple M5 SKU).",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
-    facts = hardware_facts()
+    facts = hardware_facts(target_family=args.target_family)
     allowed = bool(facts["target_device"] or args.allow_non_target or args.plan_only)
     result = {
         "schema": "omlx-m5-target-guard-v1",
@@ -97,6 +133,8 @@ def main() -> int:
             else "plan_only"
             if args.plan_only
             else "requires_apple_m5_ultra"
+            if args.target_family == "ultra"
+            else "requires_apple_m5_series"
         ),
     }
     if args.output:

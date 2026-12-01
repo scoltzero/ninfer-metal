@@ -51,12 +51,13 @@ inline constexpr U32 kGdnChunkNaxDefaultMinTokens = 64U;
   return kGdnChunkNaxDefaultMinTokens;
 }
 
-// WP3.3 Adaptive Zero-Straggler GDN Stage 2 Scheduler (`64c` & `80c`):
+// WP3.3 / WP-2 Adaptive Zero-Straggler GDN Stage 2 Scheduler (all 8 M5 SKUs: 8c..80c):
 //   - `OMLX_M5_FAKE_GPU_CORES=<N>`: overrides `gpu_cores` for deterministic testing.
 //   - `OMLX_M5_GDN_STAGE2_SLICE=16|16x8|16x10|32|32x4|32x5|64`: explicit slice override.
 //   - `OMLX_M5_GDN_STAGE2_PERSISTENT=1`: caps `launch_tgs` to resident slots
 //     (`gpu_cores * (use_dv16 ? 3 : 2)`) for persistent strided queue execution;
-//     default launches `total_tasks` TGs directly (0 wave stragglers on both 64c & 80c!).
+//     default launches `total_tasks` TGs directly (0 tail stragglers across M5 Base
+//     8c/10c, Pro 16c/20c, Max 32c/40c, and Ultra 64c/80c; single-wave 384<=400 on 80c 27B).
 struct GdnStage2Schedule {
   const char *kernel_conv = "omlx_m5_gdn_chunk_recurrence_conv_dv32_flex_c64";
   const char *kernel_noconv = "omlx_m5_gdn_chunk_recurrence_dv32_flex_c64";
@@ -78,6 +79,18 @@ gdn_effective_gpu_cores(U32 detected_gpu_cores) noexcept {
   return detected_gpu_cores > 0U ? detected_gpu_cores : 80U;
 }
 
+// Adaptive zero-spill `dv16_flex_c64` schedule (`10.00 KiB` SRAM, `0 B` spills,
+// up to 5 resident TGs/core = `cores * 5` slots) across all 8 official M5 SKUs:
+//   - M5 Ultra 80c: Hv=48 -> K_dv=8  (384 <= 400, 1.00 wave);
+//                   Hv=32 -> K_dv=10 (320 = 4*80, 1.00 exact wave)
+//   - M5 Ultra 64c: Hv=48 -> K_dv=8  (384 = 6*64);  Hv=32 -> K_dv=8  (256 = 4*64)
+//   - M5 Max   40c: Hv=48 -> K_dv=10 (480 = 12*40); Hv=32 -> K_dv=10 (320 = 8*40)
+//   - M5 Max   32c: Hv=48 -> K_dv=8  (384 = 12*32); Hv=32 -> K_dv=8  (256 = 8*32)
+//   - M5 Pro   20c: Hv=48 -> K_dv=10 (480 = 24*20); Hv=32 -> K_dv=10 (320 = 16*20)
+//   - M5 Pro   16c: Hv=48 -> K_dv=8  (384 = 24*16); Hv=32 -> K_dv=8  (256 = 16*16)
+//   - M5 Base  10c: Hv=48 -> K_dv=10 (480 = 48*10); Hv=32 -> K_dv=10 (320 = 32*10)
+//   - M5 Base   8c: Hv=48 -> K_dv=8  (384 = 48*8);  Hv=32 -> K_dv=8  (256 = 32*8)
+// (`dv32_flex` K_dv=4/5 and `dv16` K_dv=8/10 remain selectable via OMLX_M5_GDN_STAGE2_SLICE.)
 [[nodiscard]] inline GdnStage2Schedule
 select_gdn_stage2_schedule(U32 value_heads, U32 gpu_cores = 80U,
                            U32 value_dim = 128U) noexcept {
@@ -116,31 +129,35 @@ select_gdn_stage2_schedule(U32 value_heads, U32 gpu_cores = 80U,
   }
 
   if (!forced) {
-    // WP3.3 Empirically Verified Full-Occupancy Zero-Spill Schedule (`64c` & `80c`):
-    // `dv16_flex_c64` (`10.00 KiB` SRAM, `0 B` spills) sustains up to 5 resident
-    // TGs/core on Apple10 (`400` slots on 80c, `320` slots on 64c) with persistent
-    // register-resident FP32 state S0/S1 (ZERO per-chunk state DRAM traffic!):
-    //   - 27B     (Hv=48, 80c): dv16_flex K_dv=8 -> 384 tasks <= 400 slots (1.00 wave!)
-    //   - 27B     (Hv=48, 64c): dv16_flex K_dv=8 -> 384 tasks = exact 2.00/3.00 waves (6 TGs/core)
-    //   - 35B MoE (Hv=32, 80c): dv16_flex K_dv=10-> 320 tasks = 1.00 exact wave @ 4.00 TGs/core
-    //   - 35B MoE (Hv=32, 64c): dv16_flex K_dv=8 -> 256 tasks = 1.00 exact wave @ 4.00 TGs/core
-    // (`dv32_flex` K_dv=4/5 and `dv16` K_dv=10 remain selectable via OMLX_M5_GDN_STAGE2_SLICE.)
     if (value_dim == 128U && value_heads > 0U) {
       sched.use_dv16 = true;
-      const U32 slots_4x = cores * 4U;
       const U32 slots_5x = cores * 5U;
-      if (value_heads * 8U <= slots_5x &&
-          ((value_heads * 8U) % cores == 0U || value_heads * 10U > slots_5x)) {
-        sched.slices_per_head = 8U;
-      } else if (slots_4x > 0U && (value_heads * 10U) == slots_4x) {
-        sched.slices_per_head = 10U;
-      } else if (slots_4x > 0U && (value_heads * 8U) % cores == 0U) {
-        sched.slices_per_head = 8U;
-      } else if (slots_4x > 0U && (value_heads * 10U) % cores == 0U &&
-                 value_heads * 10U <= slots_5x) {
-        sched.slices_per_head = 10U;
+      const U32 tasks8 = value_heads * 8U;
+      const U32 tasks10 = value_heads * 10U;
+      if (tasks8 <= slots_5x) {
+        // Single-wave priority (preserves 100% identical behavior on 64c & 80c Ultra):
+        if ((tasks8 % cores) == 0U) {
+          sched.slices_per_head = 8U;
+        } else if (tasks10 <= slots_5x && (tasks10 % cores) == 0U) {
+          sched.slices_per_head = 10U;
+        } else {
+          sched.slices_per_head = 8U;
+        }
       } else {
-        sched.slices_per_head = 8U;
+        // Multi-wave regime (Base 8c/10c, Pro 16c/20c, Max 32c/40c, Ultra 64c 27B):
+        // prioritize exact divisibility by `cores` for zero tail stragglers.
+        if ((tasks8 % cores) == 0U) {
+          sched.slices_per_head = 8U;
+        } else if ((tasks10 % cores) == 0U) {
+          sched.slices_per_head = 10U;
+        } else {
+          const U32 waves8 = (tasks8 + slots_5x - 1U) / slots_5x;
+          const U32 waves10 = (tasks10 + slots_5x - 1U) / slots_5x;
+          const U32 waste8 = cores - (tasks8 % cores);
+          const U32 waste10 = cores - (tasks10 % cores);
+          sched.slices_per_head =
+              (waves10 <= waves8 && waste10 < waste8) ? 10U : 8U;
+        }
       }
     } else {
       sched.use_dv16 = false;

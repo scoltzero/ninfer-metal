@@ -22,6 +22,7 @@ struct MIVManagementSettings: Codable, Equatable {
     var chunkedPrefill = true
     var concurrentPriority = "balanced"
     var prefillPriority = "context"
+    var prefillWorkspaceMode = "performance"
 
     // Performance — Memory & Lifecycle
     var memoryBudget: Double?
@@ -98,6 +99,7 @@ struct MIVManagementSettings: Codable, Equatable {
         chunkedPrefill = try c.decodeIfPresent(Bool.self, forKey: .chunkedPrefill) ?? true
         concurrentPriority = try c.decodeIfPresent(String.self, forKey: .concurrentPriority) ?? "balanced"
         prefillPriority = try c.decodeIfPresent(String.self, forKey: .prefillPriority) ?? "context"
+        prefillWorkspaceMode = try c.decodeIfPresent(String.self, forKey: .prefillWorkspaceMode) ?? "performance"
 
         memoryBudget = try c.decodeIfPresent(Double.self, forKey: .memoryBudget)
         prefillMemoryGuard = try c.decodeIfPresent(Bool.self, forKey: .prefillMemoryGuard) ?? true
@@ -276,7 +278,10 @@ enum MIVManagement {
     }
 
     static func launchArguments() -> [String] {
-        let s = settings
+        launchArguments(for: settings)
+    }
+
+    static func launchArguments(for s: MIVManagementSettings) -> [String] {
         var args: [String] = []
         if let budget = resolvedMemoryBudgetGB(for: s) {
             args += ["--memory-budget-gb", String(format: "%.2f", budget)]
@@ -302,6 +307,10 @@ enum MIVManagement {
         args += ["--concurrent-priority", prio]
         let longPrompt = ["context", "speed"].contains(s.prefillPriority) ? s.prefillPriority : "context"
         args += ["--long-prompt-handling", longPrompt]
+        let workspaceMode = ["performance", "balanced", "memory"].contains(s.prefillWorkspaceMode)
+            ? s.prefillWorkspaceMode
+            : "performance"
+        args += ["--prefill-workspace-mode", workspaceMode]
         if let idle = s.idleTimeoutSeconds, idle >= 60 {
             args += ["--idle-timeout", String(idle)]
         }

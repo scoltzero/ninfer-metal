@@ -6440,6 +6440,164 @@ void test_dynamic_model_lifecycle_and_health_transitions() {
   }
 }
 
+void test_m5_uma_budget_tiers_and_prefill_workspace_mode() {
+  constexpr std::uint64_t kGiB = 1ULL << 30;
+  auto expected_bytes = [](std::uint64_t gib, double ratio) -> std::uint64_t {
+    return static_cast<std::uint64_t>(static_cast<double>(gib * kGiB) * ratio);
+  };
+
+  // 1) Tiered default UMA memory budget across Apple Silicon RAM sizes.
+  check(compute_default_uma_memory_budget_bytes(0) == 0,
+        "0 physical RAM must yield 0 UMA budget");
+  check(compute_default_uma_memory_budget_bytes(0, 16ULL * kGiB) == 0,
+        "0 physical RAM with recommended_ws_bytes must still yield 0");
+
+  struct UmaTierCase {
+    std::uint64_t gib;
+    double ratio;
+  };
+  constexpr UmaTierCase kCases[] = {
+      {16, 0.65}, {24, 0.65}, {36, 0.72}, {48, 0.75},
+      {64, 0.78}, {96, 0.81}, {128, 0.81}, {256, 0.81},
+  };
+  for (const auto &tc : kCases) {
+    const std::uint64_t got =
+        compute_default_uma_memory_budget_bytes(tc.gib * kGiB);
+    const std::uint64_t exp = expected_bytes(tc.gib, tc.ratio);
+    check(got == exp,
+          "UMA default budget mismatch for " + std::to_string(tc.gib) + " GiB");
+  }
+
+  // recommended_ws_bytes caps the tiered budget only when tighter.
+  const std::uint64_t cap_tight = 22ULL * kGiB;
+  const std::uint64_t cap_loose = 32ULL * kGiB;
+  check(compute_default_uma_memory_budget_bytes(36ULL * kGiB, cap_tight) ==
+            cap_tight,
+        "recommended_ws_bytes must cap tiered UMA budget when smaller");
+  check(compute_default_uma_memory_budget_bytes(36ULL * kGiB, cap_loose) ==
+            expected_bytes(36, 0.72),
+        "recommended_ws_bytes must not raise tiered UMA budget when larger");
+
+  // 2) --prefill-workspace-mode CLI parsing, validation, TOML & LoadOptions forwarding.
+  auto parse_args = [](std::vector<std::string> args) {
+    std::vector<char *> argv;
+    argv.reserve(args.size());
+    for (auto &a : args) {
+      argv.push_back(a.data());
+    }
+    return parse_serve_config(static_cast<int>(argv.size()), argv.data());
+  };
+
+  // Default must be performance.
+  {
+    const auto cfg = parse_args({"ninfer-metal-serve", "--no-default-config",
+                                 "--model-dir", "/tmp/ws-default"});
+    check(cfg.prefill_workspace_mode == "performance",
+          "default prefill_workspace_mode must be performance");
+    const auto models = resolve_model_configs(cfg);
+    check(models.size() == 1 &&
+              models[0].prefill_workspace_mode == "performance",
+          "resolved default prefill_workspace_mode must be performance");
+    const auto opts = to_load_options(models[0]);
+    check(opts.path_overrides.contains("prefill_workspace_mode") &&
+              opts.path_overrides.at("prefill_workspace_mode") == "performance",
+          "to_load_options must forward default prefill_workspace_mode=performance");
+  }
+
+  // Valid CLI values: performance, balanced, memory.
+  for (const char *raw_mode : {"performance", "balanced", "memory"}) {
+    const std::string mode(raw_mode);
+    const auto cfg = parse_args({"ninfer-metal-serve", "--no-default-config",
+                                 "--model-dir", "/tmp/ws-cli",
+                                 "--prefill-workspace-mode", mode});
+    check(cfg.prefill_workspace_mode == mode,
+          "CLI --prefill-workspace-mode mismatch for " + mode);
+    const auto opts = to_load_options(cfg);
+    check(opts.path_overrides.contains("prefill_workspace_mode") &&
+              opts.path_overrides.at("prefill_workspace_mode") == mode,
+          "to_load_options must forward prefill_workspace_mode=" + mode);
+  }
+
+  // Invalid CLI value must be rejected.
+  {
+    bool threw = false;
+    try {
+      (void)parse_args({"ninfer-metal-serve", "--no-default-config",
+                        "--model-dir", "/tmp/ws-invalid",
+                        "--prefill-workspace-mode", "turbo"});
+    } catch (const std::invalid_argument &ex) {
+      threw = std::string_view(ex.what()).find(
+                  "performance, balanced, or memory") != std::string_view::npos;
+    }
+    check(threw,
+          "invalid --prefill-workspace-mode must throw std::invalid_argument");
+  }
+
+  // TOML [engine], [[models]], [models.<id>] and CLI override precedence.
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("ninfer_ws_mode_test_" +
+       std::to_string(static_cast<std::uint64_t>(::getpid())));
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir);
+  struct DirCleanup {
+    std::filesystem::path dir;
+    ~DirCleanup() {
+      std::error_code cleanup_ec;
+      std::filesystem::remove_all(dir, cleanup_ec);
+    }
+  } guard{tmp_dir};
+
+  const auto toml_path = tmp_dir / "workspace_mode.toml";
+  {
+    std::ofstream out(toml_path);
+    out << "[engine]\n"
+        << "prefill_workspace_mode = \"balanced\"\n\n"
+        << "[[models]]\n"
+        << "id = \"m-inherit\"\n"
+        << "model_dir = \"/tmp/ws-inherit\"\n\n"
+        << "[[models]]\n"
+        << "id = \"m-memory\"\n"
+        << "model_dir = \"/tmp/ws-memory\"\n"
+        << "prefill_workspace_mode = \"memory\"\n";
+  }
+
+  {
+    const auto cfg = parse_args(
+        {"ninfer-metal-serve", "--config", toml_path.string()});
+    const auto models = resolve_model_configs(cfg);
+    check(models.size() == 2, "expected 2 models from workspace_mode.toml");
+    check(models[0].prefill_workspace_mode == "balanced",
+          "[[models]][0] must inherit [engine].prefill_workspace_mode=balanced");
+    check(models[1].prefill_workspace_mode == "memory",
+          "[[models]][1] explicit prefill_workspace_mode=memory mismatch");
+    check(to_load_options(models[0]).path_overrides.at(
+              "prefill_workspace_mode") == "balanced",
+          "to_load_options[0] must forward balanced");
+    check(to_load_options(models[1]).path_overrides.at(
+              "prefill_workspace_mode") == "memory",
+          "to_load_options[1] must forward memory");
+  }
+
+  // CLI --prefill-workspace-mode overrides TOML [[models]].
+  {
+    const auto cfg = parse_args({"ninfer-metal-serve", "--config",
+                                 toml_path.string(), "--prefill-workspace-mode",
+                                 "performance"});
+    const auto models = resolve_model_configs(cfg);
+    check(models.size() == 2 &&
+              models[0].prefill_workspace_mode == "performance" &&
+              models[1].prefill_workspace_mode == "performance",
+          "CLI --prefill-workspace-mode must override TOML [[models]]");
+  }
+
+  // --help must document --prefill-workspace-mode.
+  check(format_help_string().find("--prefill-workspace-mode") !=
+            std::string::npos,
+        "--help text must document --prefill-workspace-mode");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6450,6 +6608,10 @@ int main(int argc, char **argv) {
     test_toml_and_cli_config();
     test_shared_provider_contract();
     std::cout << "[serve_e2e] PASS: TOML config & CLI overrides\n";
+
+    test_m5_uma_budget_tiers_and_prefill_workspace_mode();
+    std::cout << "[serve_e2e] PASS: M5 tiered UMA default budgets & "
+                 "--prefill-workspace-mode config/forwarding\n";
 
     test_default_config_auto_discovery_tilde_and_auto_spec();
     std::cout << "[serve_e2e] PASS: Default ninfer-metal.toml auto-discovery, "

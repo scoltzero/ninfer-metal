@@ -1,5 +1,6 @@
 #include "affine_nax_cache.h"
 #include "bf16_nax.h"
+#include "moe_nax.h"
 #include "mxfp4_nax_cache.h"
 #include "omlx_m5/metal.h"
 #include "omlx_m5/quantization.h"
@@ -516,9 +517,12 @@ Json test_tile_selector() {
                   NaxWidePrefillTile::none,
               "M < 64 entered wide prefill tile");
     }
-    require(nax_select_wide_prefill_tile(4096u, 128u, std::optional<U32>(128u),
+    require(nax_select_wide_prefill_tile(4096u, 128u, std::optional<U32>(32u),
                                          64u) == NaxWidePrefillTile::none,
-            "explicit_t (packed_batch) entered wide prefill tile");
+            "small explicit_t (< 64) entered wide prefill tile");
+    require(nax_select_wide_prefill_tile(4096u, 128u, std::optional<U32>(128u),
+                                         64u) == NaxWidePrefillTile::bm32_bn32,
+            "wide explicit_t (>= 64) did not enter wide prefill tile");
     require(nax_select_wide_prefill_tile(4096u, 64u, std::nullopt, 64u) ==
                 NaxWidePrefillTile::bm32_bn32,
             "N=4096 M=64 did not select BM=32x32 wave-tail anti-stall tile");
@@ -543,6 +547,80 @@ Json test_tile_selector() {
     require(nax_select_wide_prefill_tile(64u, 1024u, std::nullopt, 64u) ==
                 NaxWidePrefillTile::bm32_bn32,
             "N=64 M=1024 did not select BM=32x32");
+  }
+  return {{"passed", true}};
+}
+
+Json test_sku_scaling_policies() {
+  {
+    ScopedEnv clear_bf16_sk("OMLX_M5_BF16_NAX_SK", nullptr);
+    ScopedEnv clear_moe_wide("OMLX_M5_MOE_WIDE_MIN_T", nullptr);
+    ScopedEnv clear_moe_bm64("OMLX_M5_MOE_BM64_MIN_T", nullptr);
+
+    // BF16 NAX Split-K scaling across all 8 Apple M5 SKUs (Ultra/Max -> 4, Pro/Base -> 2)
+    require(bf16_nax_split_k(4096u, 4096u, 128u, 16u) == 4u,
+            "bf16_nax_split_k default (64c) expected 4");
+    for (U32 cores : {80u, 64u, 40u, 32u}) {
+      require(bf16_nax_split_k(4096u, 4096u, 128u, 16u, cores) == 4u,
+              "bf16_nax_split_k bk128 expected 4 for gpu_cores=" +
+                  std::to_string(cores));
+      require(bf16_nax_split_k(4096u, 320u, 64u, 16u, cores) == 4u,
+              "bf16_nax_split_k bk64 expected 4 for gpu_cores=" +
+                  std::to_string(cores));
+    }
+    for (U32 cores : {20u, 16u, 10u, 8u}) {
+      require(bf16_nax_split_k(4096u, 4096u, 128u, 16u, cores) == 2u,
+              "bf16_nax_split_k bk128 expected 2 for gpu_cores=" +
+                  std::to_string(cores));
+      require(bf16_nax_split_k(4096u, 320u, 64u, 16u, cores) == 2u,
+              "bf16_nax_split_k bk64 expected 2 for gpu_cores=" +
+                  std::to_string(cores));
+    }
+    for (U32 cores : {80u, 64u, 40u, 32u, 20u, 16u, 10u, 8u}) {
+      require(bf16_nax_split_k(151936u, 4096u, 128u, 32u, cores) == 2u,
+              "bf16_nax_split_k lm_head bk128 must stay 2 for gpu_cores=" +
+                  std::to_string(cores));
+      require(bf16_nax_split_k(65536u, 320u, 64u, 32u, cores) == 2u,
+              "bf16_nax_split_k lm_head bk64 must stay 2 for gpu_cores=" +
+                  std::to_string(cores));
+    }
+    {
+      ScopedEnv env_sk8("OMLX_M5_BF16_NAX_SK", "8");
+      require(bf16_nax_split_k(4096u, 4096u, 128u, 16u, 20u) == 8u,
+              "OMLX_M5_BF16_NAX_SK=8 override failed");
+    }
+
+    // MoE NAX wide / BM64 thresholds across Ultra (128/256), Max (96/192), Pro/Base (64/128)
+    require(moe_nax_wide_min_tokens() == 128u &&
+                moe_nax_bm64_min_tokens() == 256u,
+            "moe_nax default thresholds (64c) must remain 128/256");
+    for (U32 cores : {80u, 64u, 48u}) {
+      require(moe_nax_wide_min_tokens(cores) == 128u &&
+                  moe_nax_bm64_min_tokens(cores) == 256u,
+              "moe_nax Ultra thresholds expected 128/256 for gpu_cores=" +
+                  std::to_string(cores));
+    }
+    for (U32 cores : {40u, 32u, 28u}) {
+      require(moe_nax_wide_min_tokens(cores) == 96u &&
+                  moe_nax_bm64_min_tokens(cores) == 192u,
+              "moe_nax Max thresholds expected 96/192 for gpu_cores=" +
+                  std::to_string(cores));
+    }
+    for (U32 cores : {20u, 16u, 10u, 8u}) {
+      require(moe_nax_wide_min_tokens(cores) == 64u &&
+                  moe_nax_bm64_min_tokens(cores) == 128u,
+              "moe_nax Pro/Base thresholds expected 64/128 for gpu_cores=" +
+                  std::to_string(cores));
+    }
+    {
+      ScopedEnv env_wide("OMLX_M5_MOE_WIDE_MIN_T", "100");
+      ScopedEnv env_bm64("OMLX_M5_MOE_BM64_MIN_T", "200");
+      for (U32 cores : {80u, 40u, 20u}) {
+        require(moe_nax_wide_min_tokens(cores) == 100u &&
+                    moe_nax_bm64_min_tokens(cores) == 200u,
+                "OMLX_M5_MOE_WIDE_MIN_T / BM64_MIN_T env overrides failed");
+      }
+    }
   }
   return {{"passed", true}};
 }
@@ -810,6 +888,60 @@ Json test_live_gpu_accuracy_and_parity(const MetalContext &ctx,
       }
       require(fn_default == fn_disabled && out_default == out_disabled,
               "BF16 M=31 (<64) 0-ULP bit-identity broken");
+      ++checks;
+    }
+
+    // M5 Pro 20-core BF16 linear & SwiGLU narrow SK=2 verification (BM=8 & BM=32)
+    {
+      ScopedEnv clear_tile("OMLX_M5_WIDE_PREFILL_TILE", nullptr);
+      ScopedEnv clear_bn("OMLX_M5_BF16_NAX_BN", nullptr);
+      ScopedEnv clear_sk("OMLX_M5_BF16_NAX_SK", nullptr);
+      ScopedEnv clear_sbn("OMLX_M5_BF16_NAX_SWIGLU_BN", nullptr);
+      ScopedEnv clear_ssk("OMLX_M5_BF16_NAX_SWIGLU_SK", nullptr);
+      for (U32 m_pro : {8u, 31u}) {
+        Encoder el(ctx, libs, m_pro,
+                   "step2.bf16.pro20.lin." + std::to_string(k_bf) + ".m" +
+                       std::to_string(m_pro));
+        el.begin_stage("lin");
+        linear_bf16_nax(el, w_bf.view, xk_ref, y_ref, kN, k_bf, std::nullopt,
+                        20u);
+        auto pl = el.finish();
+        require(pl.weight_routes.at(0).function.find("_sk2") !=
+                    std::string::npos,
+                "BF16 linear gpu_cores=20 did not select _sk2: " +
+                    pl.weight_routes.at(0).function);
+        patch_and_submit(ctx, pl, m_pro, y_buf, kMaxM, kN, false);
+        check_close(read_u16(y_buf, U64(m_pro) * kN),
+                    std::span(ref_lin_128).first(U64(m_pro) * kN), 0.01, 0.05,
+                    "BF16 pro20 linear k=" + std::to_string(k_bf));
+
+        Encoder es(ctx, libs, m_pro,
+                   "step2.bf16.pro20.swi." + std::to_string(k_bf) + ".m" +
+                       std::to_string(m_pro));
+        es.begin_stage("swi");
+        linear_bf16_nax_swiglu(es, wg_bf.view, wu_bf.view, xk_ref, y_ref, kN2,
+                               k_bf, 20u);
+        auto ps = es.finish();
+        require(ps.weight_routes.at(0).function.find("_sk2") !=
+                    std::string::npos,
+                "BF16 SwiGLU gpu_cores=20 did not select _sk2: " +
+                    ps.weight_routes.at(0).function);
+        patch_and_submit(ctx, ps, m_pro, y_buf, kMaxM, kN2, false);
+        check_close(read_u16(y_buf, U64(m_pro) * kN2),
+                    std::span(ref_swi_128).first(U64(m_pro) * kN2), 0.015, 0.08,
+                    "BF16 pro20 swiglu k=" + std::to_string(k_bf));
+        checks += 2;
+      }
+      Encoder emax(ctx, libs, 8u,
+                   "step2.bf16.max40.swi." + std::to_string(k_bf));
+      emax.begin_stage("swi");
+      linear_bf16_nax_swiglu(emax, wg_bf.view, wu_bf.view, xk_ref, y_ref, kN2,
+                             k_bf, 40u);
+      auto pmax = emax.finish();
+      require(pmax.weight_routes.at(0).function.find("_sk4") !=
+                  std::string::npos,
+              "BF16 SwiGLU gpu_cores=40 did not keep _sk4: " +
+                  pmax.weight_routes.at(0).function);
       ++checks;
     }
   }
@@ -1241,9 +1373,16 @@ Json test_live_gpu_accuracy_and_parity(const MetalContext &ctx,
       e_pack.delegated_prefill = false;
       e_pack.begin_stage("lin");
       linear_affine_nax(e_pack, *tw_del, x_ref, xs_ref, y_ref, m_rows, 2u);
-      require(affine_nax_group(e_pack, *tw_del, m_rows, 2u).find(".sk1.") ==
-                  std::string::npos,
-              "non-delegated explicit_t unexpectedly selected wide SK=1");
+      const bool has_sk1 =
+          affine_nax_group(e_pack, *tw_del, m_rows, 2u).find(".sk1.") !=
+          std::string::npos;
+      if (m_rows < 64u) {
+        require(!has_sk1,
+                "non-delegated small explicit_t (< 64) unexpectedly selected wide SK=1");
+      } else {
+        require(has_sk1,
+                "non-delegated wide explicit_t (>= 64) did not select wide SK=1");
+      }
       checks += 2;
     }
   }
@@ -1400,12 +1539,14 @@ int main(int argc, char **argv) {
     const std::filesystem::path libs = argv[1];
     auto ctx = MetalContext::create();
     const auto r_sel = test_tile_selector();
+    const auto r_sku = test_sku_scaling_policies();
     const auto r_pso = test_pso_and_tg_sram_budget(ctx, libs);
     const auto r_gpu = test_live_gpu_accuracy_and_parity(ctx, libs);
 
     std::cout << Json({{"schema", "omlx-m5-step2-wide-nax-v1"},
                        {"device", ctx.capabilities().device_name},
                        {"tile_selector", r_sel},
+                       {"sku_scaling_policies", r_sku},
                        {"pso_and_tg_sram", r_pso},
                        {"live_gpu_accuracy", r_gpu},
                        {"passed", true}})
