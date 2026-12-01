@@ -2681,8 +2681,53 @@ public:
                U32(config.head_dim), unique_tag,
                word(float(config.rms_norm_eps)), word(float(config.rope_theta)),
                word(norm_offsets.q_norm), word(norm_offsets.k_norm)});
+    const U32 kv_cap = sp.effective_kv_capacity_tokens();
+    Ref table_ref{&sp.mtp_kv_pool->table_buffer(), 0,
+                  sp.mtp_kv_pool->table_buffer().size()};
+    const bool q4_has_idx = config.is_qwen4_exp && sp.refs.contains("idx_raw");
+    const bool q4_affine = (sp.kv_format == KvStorageFormat::Affine4Group128);
+    const bool q4_planar_affine = q4_affine && sp.affine4_nax_ok;
+    const U32 q4_kv_mode = q4_affine ? (q4_planar_affine ? 2U : 1U) : 0U;
+    const bool fuse_q4_qk_kv =
+        q4_has_idx && !sp.allow_decoupled_kv_pool &&
+        (!q4_affine || config.head_dim == 256 || config.head_dim == 128);
     if (config.is_qwen4_exp) {
-      if (sp.rope_yarn_enabled && sp.rope_yarn_table_ref.buffer != nullptr) {
+      if (fuse_q4_qk_kv) {
+        const auto q4_kv_params = words(
+            {U32(config.num_attention_heads), U32(config.num_key_value_heads),
+             U32(config.head_dim), rotary_dim, rows, q * 2U,
+             U32(config.head_dim * 2), kv, U32(config.head_dim), unique_tag,
+             word(float(config.rms_norm_eps)), word(float(config.rope_theta)),
+             word(norm_offsets.q_norm), kv, 64U, q4_kv_mode, 0U});
+        if (sp.rope_yarn_enabled && sp.rope_yarn_table_ref.buffer != nullptr) {
+          auto &post = e.emit(
+              "qwen_forward", "qwen4_qk_rope_kv_append_yarn",
+              {.width = 64,
+               .height = U64(rows) * (config.num_attention_heads +
+                                      config.num_key_value_heads)},
+              {.width = 64},
+              {slot_q, slot_k, slot_v, direct(q_norm, U64(config.head_dim)),
+               direct(k_norm, U64(config.head_dim)), sp.get("mtp_cache_key"),
+               sp.get("mtp_cache_value"), table_ref, sp.rope_yarn_table_ref});
+          patches.qk_rope_offset =
+              e.dynamic(post, 9, q4_kv_params,
+                        dynamic_rows ? std::optional<U32>{4} : std::nullopt);
+        } else {
+          auto &post = e.emit(
+              "qwen_forward", "qwen4_qk_rope_kv_append",
+              {.width = 64,
+               .height = U64(rows) * (config.num_attention_heads +
+                                      config.num_key_value_heads)},
+              {.width = 64},
+              {slot_q, slot_k, slot_v, direct(q_norm, U64(config.head_dim)),
+               direct(k_norm, U64(config.head_dim)), sp.get("mtp_cache_key"),
+               sp.get("mtp_cache_value"), table_ref});
+          patches.qk_rope_offset =
+              e.dynamic(post, 8, q4_kv_params,
+                        dynamic_rows ? std::optional<U32>{4} : std::nullopt);
+        }
+      } else if (sp.rope_yarn_enabled &&
+                 sp.rope_yarn_table_ref.buffer != nullptr) {
         auto &post = e.emit(
             "qwen_forward", "qwen4_qk_rope_yarn",
             {.width = 64,
@@ -2735,9 +2780,6 @@ public:
           dynamic_rows ? std::optional<U32>(4U) : std::nullopt);
     }
 
-    const U32 kv_cap = sp.effective_kv_capacity_tokens();
-    Ref table_ref{&sp.mtp_kv_pool->table_buffer(), 0,
-                  sp.mtp_kv_pool->table_buffer().size()};
     Ref gate_ref = sub(slot_q, U64(config.head_dim) * 2U);
     auto attn_params = words({U32(config.num_attention_heads),
                               U32(config.num_key_value_heads),
@@ -2762,7 +2804,7 @@ public:
     auto *pos_patch_ptr = dynamic_rows ? nullptr : &raw_pos_patches;
 
     e.clear_dynamic_parameter_cache();
-    if (config.is_qwen4_exp && sp.refs.contains("idx_raw")) {
+    if (q4_has_idx) {
       const U32 d = config.indexer_head_dim, nh = config.indexer_n_heads;
       const auto fixed = dynamic_rows ? std::nullopt : std::optional<U32>{rows};
       emit_linear(e, q4_weights.at("index_qk_proj"), get("norm"), get("idx_qk"),
@@ -2774,21 +2816,48 @@ public:
           get("idx_scores"), get("idx_sel"),
           dynamic_rows ? std::optional<U32>{0} : std::nullopt, std::nullopt,
           sp.rope_yarn_enabled ? sp.rope_yarn_table_ref : Ref{});
-      const bool affine = sp.kv_format == KvStorageFormat::Affine4Group128;
-      auto &app =
-          affine ? e.emit("qwen_forward",
-                          "omlx_m5_forward_paged_kv_append_affine4",
-                          {.width = 32,
-                           .height = U64(rows) * config.num_key_value_heads},
-                          {.width = 32},
-                          {slot_k, slot_v, sp.get("mtp_cache_key"),
-                           sp.get("mtp_cache_value"), table_ref})
-                 : e.emit("attention_postprocess", "omlx_m5_paged_kv_append",
-                          {.width = U64(rows) * kv}, {.width = 128},
-                          {slot_k, slot_v, sp.get("mtp_cache_key"),
-                           sp.get("mtp_cache_value"), table_ref});
-      mtp_push_unique(patches.attn_param_offsets,
-                      e.dynamic(app, 5, attn_params, tok_w3, pos_w4));
+      if (!fuse_q4_qk_kv) {
+        if (q4_planar_affine) {
+          emit_paged_kv_append_affine4_g128(
+              e, config, rows, slot_k, slot_v, sp.get("mtp_cache_key"),
+              sp.get("mtp_cache_value"), table_ref, attn_params, tok_w3, pos_w4,
+              pos_patch_ptr);
+        } else {
+          auto &app =
+              q4_affine
+                  ? e.emit("qwen_forward",
+                           "omlx_m5_forward_paged_kv_append_affine4",
+                           {.width = 32,
+                            .height = U64(rows) * config.num_key_value_heads},
+                           {.width = 32},
+                           {slot_k, slot_v, sp.get("mtp_cache_key"),
+                            sp.get("mtp_cache_value"), table_ref})
+                  : e.emit("attention_postprocess", "omlx_m5_paged_kv_append",
+                           {.width = U64(rows) * kv}, {.width = 128},
+                           {slot_k, slot_v, sp.get("mtp_cache_key"),
+                            sp.get("mtp_cache_value"), table_ref});
+          mtp_push_unique(patches.attn_param_offsets,
+                          e.dynamic(app, 5, attn_params, tok_w3, pos_w4));
+        }
+      }
+      if (config.head_dim == 256) {
+        const bool has_mtp_split = sp.refs.contains("mtp_split_max") &&
+                                   sp.refs.contains("mtp_split_sum") &&
+                                   sp.refs.contains("mtp_split_out");
+        const auto offs = emit_qwen4_sparse_attention_hd256(
+            e, config, rows, q4_kv_mode, slot_q, gate_ref,
+            sp.get("mtp_cache_key"), sp.get("mtp_cache_value"), slot_mixer,
+            table_ref, get("idx_sel"),
+            has_mtp_split ? sp.get("mtp_split_max") : Ref{},
+            has_mtp_split ? sp.get("mtp_split_sum") : Ref{},
+            has_mtp_split ? sp.get("mtp_split_out") : Ref{}, attn_params,
+            tok_w3, pos_w4, gpu_cores, /*allow_split=*/rows <= 8U);
+        for (const U64 off : offs)
+          mtp_push_unique(patches.attn_param_offsets, off);
+        for (const auto &[off, _] : raw_pos_patches)
+          mtp_push_unique(patches.attn_param_offsets, off);
+        return patches;
+      }
       const U32 qsa_gqa =
           U32(config.num_attention_heads / config.num_key_value_heads);
       const U32 qsa_hptg = std::min(8U, std::max(1U, qsa_gqa));
@@ -2807,7 +2876,9 @@ public:
           att, 8,
           words({U32(config.indexer_compress_ratio),
                  U32(config.indexer_budget / config.indexer_compress_ratio),
-                 U32(affine), 0}));
+                 q4_kv_mode, 0}));
+      for (const auto &[off, _] : raw_pos_patches)
+        mtp_push_unique(patches.attn_param_offsets, off);
       return patches;
     }
     if (sp.kv_format == KvStorageFormat::Affine4Group128 && sp.affine4_nax_ok) {
