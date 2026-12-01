@@ -5489,6 +5489,8 @@ public:
                     std::nullopt, std::optional<U32>{7U});
   }
 
+  Ref qsa_split_done_buf_{};
+
   void emit_attention_state_step(
       Encoder &e, const Block &block, const Block &state_block,
       KvPagePool &slot_pool, U32 slot_max_context, KvStorageFormat slot_kv_fmt,
@@ -5568,61 +5570,16 @@ public:
     if (c.is_qwen4_exp) {
       U64 off_post = 0;
       if (fuse_qwen4_qk_kv) {
-        const U32 splits_t1 =
-            (split && context_envelope > 0U && qsa_dense_guaranteed &&
-             qsa_planar_affine && t == 1U && c.head_dim == 256)
-                ? ((context_envelope + 511U) / 512U)
-                : 0U;
-        const auto lo_t1 =
-            (splits_t1 > 0U && split_max.buffer != nullptr &&
-             split_sum.buffer != nullptr && split_output.buffer != nullptr &&
-             kv_pos_ref.buffer != nullptr)
-                ? affine4_split_scratch_layout(
-                      1U, U32(c.num_attention_heads),
-                      U32(c.num_key_value_heads), splits_t1, split_output.bytes)
-                : Affine4SplitScratchLayout{};
-        const bool pack_q_t1 = (splits_t1 > 0U) && lo_t1.fits;
+        // Short-ctx and long-ctx QSA both route through QSA's own vectorized
+        // hd==256 kernels (never FOSCAR), so skip unneeded Q->half packing.
         auto post_kv_words = words(
             {U32(c.num_attention_heads), U32(c.num_key_value_heads),
              U32(c.head_dim),
              U32(std::llround(c.head_dim * c.partial_rotary_factor)), t, q_out,
              q_head_stride, kv, U32(c.head_dim), pos_init, eps_word,
              word(float(c.rope_theta)), word(normalization_weight_offset), kv,
-             64U, qsa_kv_mode, pack_q_t1 ? lo_t1.r_stride : 0U});
-        if (pack_q_t1) {
-          const Ref q_half_ref{split_output.buffer,
-                               split_output.offset + lo_t1.q_half_offset,
-                               lo_t1.q_half_bytes};
-          const Ref q_sum_ref{split_output.buffer,
-                              split_output.offset + lo_t1.q_sum_offset,
-                              lo_t1.q_sum_bytes};
-          if (use_yarn) {
-            auto &post = e.emit(
-                "qwen_forward", "qwen4_qk_rope_kv_append_pack_q_yarn",
-                {.width = 64,
-                 .height =
-                     U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
-                {.width = 64},
-                {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref,
-                 state_block.state0, state_block.state1, table_ref, q_half_ref,
-                 q_sum_ref, yarn_ref});
-            off_post = e.dynamic(post, 11, std::move(post_kv_words),
-                                 tok_word_post, pos_word_post);
-          } else {
-            auto &post = e.emit(
-                "qwen_forward", "qwen4_qk_rope_kv_append_pack_q",
-                {.width = 64,
-                 .height =
-                     U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
-                {.width = 64},
-                {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref,
-                 state_block.state0, state_block.state1, table_ref, q_half_ref,
-                 q_sum_ref});
-            off_post = e.dynamic(post, 10, std::move(post_kv_words),
-                                 tok_word_post, pos_word_post);
-          }
-          affine4_q_prepacked = true;
-        } else if (use_yarn) {
+             64U, qsa_kv_mode, 0U});
+        if (use_yarn) {
           auto &post = e.emit(
               "qwen_forward", "qwen4_qk_rope_kv_append_yarn",
               {.width = 64,
@@ -5962,112 +5919,45 @@ public:
         }
       }
 
-      // 1. Short/Mid Context (end_pos <= indexer_budget): 100% dense causal ->
-      // route directly to high-occupancy NAX Split-KV / FlashAttention-2!
-      if (qsa_dense_guaranteed && kv_pos_ref.buffer != nullptr) {
+      // 1. Short/Mid Context Prefill (end_pos <= indexer_budget, T >= 16):
+      //    Keep dense FlashAttention-2 NAX prefill (25x-45x faster).
+      if (qsa_dense_guaranteed && kv_pos_ref.buffer != nullptr && !split &&
+          !pos_placeholder.has_value() && dynamic_tokens &&
+          flash_nax_prefill_ && t >= 16U &&
+          flash_nax_prefill_runtime_eligible(context, libraries,
+                                             U32(c.head_dim))) {
         if (qsa_planar_affine && c.head_dim == 256) {
-          if (!split && !pos_placeholder.has_value() && dynamic_tokens &&
-              flash_nax_prefill_ && t >= 16U &&
-              flash_nax_prefill_runtime_eligible(context, libraries,
-                                                 U32(c.head_dim))) {
-            emit_paged_flash_prefill_affine4_g128(
-                e, c, t, q_ref, gate_ref, state_block.state0,
-                state_block.state1, mix_ref, table_ref, kv_pos_ref,
-                std::move(params), decoupled);
-            return;
-          }
-          if (split && context_envelope > 0U && split_max.buffer != nullptr &&
-              split_sum.buffer != nullptr && split_output.buffer != nullptr) {
-            emit_paged_attention_affine4_g128(
-                e, c, t, /*split=*/true, context_envelope, slot_max_context,
-                slot_pool.physical_pages(), q_ref, gate_ref, state_block.state0,
-                state_block.state1, mix_ref, table_ref, kv_pos_ref, split_max,
-                split_sum, split_output, std::move(params), tok_word_attn,
-                pos_word_attn, kv_pos_patches, affine4_q_prepacked, decoupled);
-            return;
-          }
-          if (!split) {
-            emit_paged_attention_affine4_g128(
-                e, c, t, /*split=*/false, context_envelope, slot_max_context,
-                slot_pool.physical_pages(), q_ref, gate_ref, state_block.state0,
-                state_block.state1, mix_ref, table_ref, kv_pos_ref, split_max,
-                split_sum, split_output, std::move(params), tok_word_attn,
-                pos_word_attn, kv_pos_patches, affine4_q_prepacked, decoupled);
-            return;
-          }
-        } else if (!qsa_affine) {
-          if (!split && !pos_placeholder.has_value() && dynamic_tokens &&
-              flash_nax_prefill_ && t >= 16U &&
-              flash_nax_prefill_runtime_eligible(context, libraries,
-                                                 U32(c.head_dim))) {
-            emit_paged_flash_prefill_nax(
-                e, c, t, q_ref, gate_ref, state_block.state0,
-                state_block.state1, mix_ref, table_ref, kv_pos_ref,
-                std::move(params), decoupled);
-            return;
-          }
-          if (split && split_max.buffer != nullptr &&
-              split_sum.buffer != nullptr && split_output.buffer != nullptr &&
-              !strict_two_pass_attn_) {
-            const U32 eff_env =
-                context_envelope ? context_envelope : slot_max_context;
-            U32 chunk_tokens = 512U;
-            U32 splits = (eff_env + chunk_tokens - 1U) / chunk_tokens;
-            // For tight short-ctx envelopes (<= 512), prefer 128-token chunks
-            // (4 splits x 24 Q-heads = 96 TGs on 80-core M5 Ultra) if scratch fits.
-            if (eff_env <= 512U) {
-              const U32 cand_splits = (eff_env + 127U) / 128U;
-              if (cand_splits >= 2U &&
-                  U64(t) * c.num_attention_heads * cand_splits * 4ULL <=
-                      split_max.bytes &&
-                  U64(t) * c.num_attention_heads * cand_splits * 4ULL <=
-                      split_sum.bytes &&
-                  U64(t) * c.num_attention_heads * cand_splits * c.head_dim *
-                          4ULL <=
-                      split_output.bytes) {
-                chunk_tokens = 128U;
-                splits = cand_splits;
-              }
-            }
-            if (splits > 0U &&
-                U64(t) * c.num_attention_heads * splits * 4ULL <=
-                    split_max.bytes &&
-                U64(t) * c.num_attention_heads * splits * 4ULL <=
-                    split_sum.bytes &&
-                U64(t) * c.num_attention_heads * splits * c.head_dim * 4ULL <=
-                    split_output.bytes) {
-              e.profile.split_attention = true;
-              e.profile.split_count = splits;
-              e.profile.split_workspace_bytes =
-                  U64(t) * c.num_attention_heads * splits *
-                  (8ULL + U64(c.head_dim) * 4ULL);
-              auto split_params = words(
-                  {U32(c.num_attention_heads), U32(c.num_key_value_heads),
-                   U32(c.head_dim), t, pos_init, slot_max_context, 64,
-                   slot_pool.physical_pages(), q_out, q_head_stride, kv, kv,
-                   gate_tok_stride, gate_head_stride, splits, chunk_tokens});
-              emit_paged_split_attention_exact_1pass_gqa(
-                  e, context, libraries, c, t, splits, q_ref, gate_ref,
-                  state_block.state0, state_block.state1, mix_ref, table_ref,
-                  split_max, split_sum, split_output, kv_pos_ref,
-                  std::move(split_params), tok_word_attn, pos_word_attn,
-                  decoupled, silicon_tuning.gpu_cores);
-              return;
-            }
-          }
+          emit_paged_flash_prefill_affine4_g128(
+              e, c, t, q_ref, gate_ref, state_block.state0, state_block.state1,
+              mix_ref, table_ref, kv_pos_ref, std::move(params), decoupled);
+          return;
+        }
+        if (!qsa_affine) {
+          emit_paged_flash_prefill_nax(
+              e, c, t, q_ref, gate_ref, state_block.state0, state_block.state1,
+              mix_ref, table_ref, kv_pos_ref, std::move(params), decoupled);
+          return;
         }
       }
 
-      // 2. Long/Dynamic Context (hd == 256): High-occupancy zero-barrier
-      // vectorized Split-KV decode (64..128 TGs, 12 Q-heads/TG) and vectorized
-      // block-sparse prefill (12 Q-heads/TG).
+      // 2. All Decode/Verify (short-ctx dense <= 512 single-pass, 512..2048
+      //    dense self-merging Split-KV, >= 2048 sparse self-merging Split-KV)
+      //    and Long/Dynamic Prefill for hd == 256: route through QSA's own
+      //    1-dispatch zero-barrier vectorized kernels!
       if (c.head_dim == 256) {
+        if (!qsa_split_done_buf_.buffer) {
+          auto dbuf = std::make_unique<MetalBuffer>(context.make_buffer(512ULL));
+          dbuf->zero();
+          qsa_split_done_buf_ = Ref{dbuf.get(), 0, 512ULL};
+          buffers.push_back(std::move(dbuf));
+        }
         const auto offs = emit_qwen4_sparse_attention_hd256(
             e, c, t, qsa_kv_mode, q_ref, gate_ref, state_block.state0,
             state_block.state1, mix_ref, table_ref,
             index_selected.buffer ? index_selected : zero, split_max, split_sum,
             split_output, std::move(params), tok_word_attn, pos_word_attn,
-            silicon_tuning.gpu_cores, /*allow_split=*/split || t <= 16U);
+            silicon_tuning.gpu_cores, /*allow_split=*/split || t <= 16U,
+            qsa_split_done_buf_);
         if (kv_pos_patches) {
           for (const U64 off : offs)
             kv_pos_patches->emplace_back(off, 4U);
@@ -6828,6 +6718,8 @@ public:
     return limit;
   }
 
+  Ref gdn_t1_done_buf_{};
+
   void emit_gdn_state_step(Encoder &e, const Block &block,
                            const Block &state_block, Ref qkv_ref, Ref z_ref,
                            Ref a_ref, Ref b_ref, Ref conv_ref, Ref rec_ref,
@@ -6995,6 +6887,79 @@ public:
         c.linear_num_value_heads >= c.linear_num_key_heads &&
         (c.linear_num_value_heads % c.linear_num_key_heads) == 0 &&
         gv == U32(c.linear_num_value_heads) * 128U) {
+      if (q4 && conv == 2U * U32(c.linear_num_key_heads) * 128U + gv) {
+        if (!gdn_t1_done_buf_.buffer) {
+          const U64 done_bytes =
+              std::max<U64>(256ULL, (U64(c.linear_num_value_heads) +
+                                     U64(c.linear_num_key_heads)) * 4ULL);
+          auto dbuf =
+              std::make_unique<MetalBuffer>(context.make_buffer(done_bytes));
+          dbuf->zero();
+          gdn_t1_done_buf_ = Ref{dbuf.get(), 0, done_bytes};
+          buffers.push_back(std::move(dbuf));
+        }
+        const bool rec_ok =
+            (rec_ref.buffer != nullptr && rec_ref.bytes >= U64(gv) * 2ULL);
+        U32 slices = !rec_ok ? 1U : ((silicon_tuning.gpu_cores >= 64U) ? 8U : 4U);
+        if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
+          const int v = std::atoi(env_s);
+          if (v == 1 || (rec_ok && (v == 4 || v == 8))) {
+            slices = U32(v);
+          }
+        }
+        const U32 t1_threads = (slices == 1U) ? 512U : 128U;
+        const Ref rec_arg = rec_ok ? rec_ref : zero;
+        if (out_f16) {
+          const char *fused_fn =
+              sig_gate
+                  ? ((slices == 8U)
+                         ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8_f16"
+                         : (slices == 4U)
+                               ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4_f16"
+                               : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s1_f16")
+                  : ((slices == 8U)
+                         ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s8_f16"
+                         : (slices == 4U)
+                               ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s4_f16"
+                               : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s1_f16");
+          auto &fused = e.emit(
+              "gdn_layer", fused_fn,
+              {.width = U64(slices) * U64(t1_threads),
+               .height = U32(c.linear_num_value_heads)},
+              {.width = t1_threads},
+              {qkv_ref, conv_w, hist_ref, a_ref, b_ref, a_log, dt_bias,
+               state_block.state0, z_ref, gdn_norm, f16_scratch, rec_arg,
+               gdn_t1_done_buf_});
+          e.dynamic(fused, 13, params, tok_w6);
+          e.mark_sublayer("linear_gdn_out", U16(block.layer_index));
+          linear_from_f16(e, out_w, f16_scratch, f16_ones_scale, delta, h, gv);
+        } else {
+          const char *fused_fn =
+              sig_gate
+                  ? ((slices == 8U)
+                         ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8"
+                         : (slices == 4U)
+                               ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4"
+                               : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s1")
+                  : ((slices == 8U)
+                         ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s8"
+                         : (slices == 4U)
+                               ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s4"
+                               : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s1");
+          auto &fused = e.emit(
+              "gdn_layer", fused_fn,
+              {.width = U64(slices) * U64(t1_threads),
+               .height = U32(c.linear_num_value_heads)},
+              {.width = t1_threads},
+              {qkv_ref, conv_w, hist_ref, a_ref, b_ref, a_log, dt_bias,
+               state_block.state0, z_ref, gdn_norm, mix_ref, rec_arg,
+               gdn_t1_done_buf_});
+          e.dynamic(fused, 13, params, tok_w6);
+          emit_gdn_out_bf16();
+        }
+        e.profile.gdn_row_exact_eligible = true;
+        return;
+      }
       const U32 t1_threads = q4 ? 512U : 256U;
       if (out_f16) {
         const char *fused_fn =

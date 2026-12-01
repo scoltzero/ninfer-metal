@@ -2066,6 +2066,265 @@ Json test_qwen4_gdn_mega_and_t1(const MetalContext &ctx,
                 read_f32_buf(st_opt_b, q4_state.size()) == ref_st &&
                 read_u16_buf(hist_opt_b, q4_hist.size()) == ref_hist,
             "Qwen4 T=1 conv_vec4_t1 + recurrent_norm_gate 0-ULP mismatch");
+
+    // Round-2 1-dispatch split-head + in-place-history mega-kernels (s1, s4, s8):
+    // 0-ULP exact on output, state, AND in-place history (direct & ICB) + done_buf==0!
+    auto done_b = ctx.make_buffer(256ULL);
+    done_b.zero();
+    auto rec_scr_b = ctx.make_buffer(std::size_t(q4_gv) * 2ULL);
+    struct InplaceVariant {
+      U32 slices;
+      U32 threads;
+      const char *fn_sig;
+      const char *fn_silu;
+      U64 max_sram;
+    };
+    const std::array<InplaceVariant, 3> variants{{
+        {1U, 512U, "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s1",
+         "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s1", 4096ULL},
+        {4U, 128U, "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4",
+         "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s4", 2048ULL},
+        {8U, 128U, "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8",
+         "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s8", 2048ULL},
+    }};
+    for (const auto &v : variants) {
+      const char *fn = sig ? v.fn_sig : v.fn_silu;
+      const auto info = ctx.warmup_pipeline(
+          {.key = std::string("test.q4.r2.") + fn,
+           .library_key = "test.gdn_layer",
+           .function_name = fn,
+           .variant = "test",
+           .support_indirect_command_buffers = icb_ok});
+      require(info.static_threadgroup_memory_bytes <= v.max_sram * sram_scale,
+              std::string(fn) + " static TG SRAM exceeded cap");
+      for (bool use_icb : {false, true}) {
+        hist_opt_b.write(std::as_bytes(std::span(q4_hist)));
+        st_opt_b.write(std::as_bytes(std::span(q4_state)));
+        done_b.zero();
+        std::vector<std::uint16_t> sentinel(q4_gv, 0x5A5AU);
+        out_opt_b.write(std::as_bytes(std::span(sentinel)));
+        Encoder e(ctx, libs, 1U,
+                  std::string("test.q4.t1.r2.") + fn +
+                      (use_icb ? ".icb" : ".dir"));
+        auto &d_fused = e.emit(
+            "gdn_layer", fn,
+            {.width = U64(v.slices) * U64(v.threads), .height = q4_hv},
+            {.width = v.threads},
+            {{&qkv_b, 0, qkv_b.size()},
+             {&cw_b, 0, cw_b.size()},
+             {&hist_opt_b, 0, hist_opt_b.size()},
+             {&a_b, 0, a_b.size()},
+             {&b_b, 0, b_b.size()},
+             {&alog_b, 0, alog_b.size()},
+             {&dt_b, 0, dt_b.size()},
+             {&st_opt_b, 0, st_opt_b.size()},
+             {&z_b, 0, z_b.size()},
+             {&nw_b, 0, nw_b.size()},
+             {&out_opt_b, 0, out_opt_b.size()},
+             {&rec_scr_b, 0, rec_scr_b.size()},
+             {&done_b, 0, done_b.size()}});
+        e.dynamic(d_fused, 13, p8, 6U);
+        auto prof = e.finish(use_icb);
+        require(prof.plan.dispatch_count() == 1U,
+                std::string(fn) + " must be 1 dispatch");
+        if (use_icb && prof.icb.has_value()) {
+          (void)ctx.replay_icb(*prof.icb);
+        } else {
+          const std::array calls{MetalCommandInvocation{
+              .plan = &prof.plan,
+              .bindings = prof.bindings,
+              .parameters = &prof.parameters}};
+          (void)ctx.execute_batch(calls);
+        }
+        require(read_u16_buf(out_opt_b, q4_gv) == ref_out,
+                std::string(fn) + " output 0-ULP mismatch");
+        require(read_f32_buf(st_opt_b, q4_state.size()) == ref_st,
+                std::string(fn) + " state 0-ULP mismatch");
+        require(read_u16_buf(hist_opt_b, q4_hist.size()) == ref_hist,
+                std::string(fn) + " in-place history 0-ULP mismatch");
+        const auto done_bytes_raw = done_b.read(0, 256ULL);
+        for (const std::byte bval : done_bytes_raw) {
+          require(bval == std::byte{0},
+                  std::string(fn) + " left non-zero atomic counter in done_buf");
+        }
+      }
+    }
+  }
+
+  // Round-2 100-iteration multi-step ICB stress test for s4 & s8 (verifies
+  // 0-ULP bit-exact sequential state + history evolution & self-resetting atomics).
+  {
+    const auto p8 =
+        words({q4_hk, q4_hv, kd, vd, q4_conv, 4U, 1U, word(1.0e-6f)});
+    auto done_b = ctx.make_buffer(256ULL);
+    auto rec_scr_b = ctx.make_buffer(std::size_t(q4_gv) * 2ULL);
+    hist_ref_b.write(std::as_bytes(std::span(q4_hist)));
+    st_ref_b.write(std::as_bytes(std::span(q4_state)));
+    {
+      Encoder e_ref(ctx, libs, 1U, "test.q4.t1.r2.stress100.ref");
+      auto &d_conv = e_ref.emit("gdn_layer", "omlx_m5_qwen4_gdn_conv_silu",
+                                {.width = q4_conv}, {.width = 128U},
+                                {{&qkv_b, 0, qkv_b.size()},
+                                 {&cw_b, 0, cw_b.size()},
+                                 {&hist_ref_b, 0, hist_ref_b.size()},
+                                 {&conv_ref_b, 0, conv_ref_b.size()}});
+      e_ref.dynamic(d_conv, 4, p8);
+      auto &d_rec = e_ref.emit("gdn_layer", "omlx_m5_qwen4_gdn_recurrent",
+                               {.width = 32U, .height = q4_gv}, {.width = 32U},
+                               {{&conv_ref_b, 0, conv_ref_b.size()},
+                                {&a_b, 0, a_b.size()},
+                                {&b_b, 0, b_b.size()},
+                                {&alog_b, 0, alog_b.size()},
+                                {&dt_b, 0, dt_b.size()},
+                                {&st_ref_b, 0, st_ref_b.size()},
+                                {&rec_ref_b, 0, rec_ref_b.size()}});
+      e_ref.dynamic(d_rec, 7, p8);
+      auto &d_ng = e_ref.emit("gdn_layer", "omlx_m5_qwen4_gdn_norm_gate",
+                              {.width = 32U, .height = q4_hv}, {.width = 32U},
+                              {{&rec_ref_b, 0, rec_ref_b.size()},
+                               {&z_b, 0, z_b.size()},
+                               {&nw_b, 0, nw_b.size()},
+                               {&out_ref_b, 0, out_ref_b.size()}});
+      e_ref.dynamic(d_ng, 4, p8);
+      auto prof = e_ref.finish(false);
+      const std::array calls{MetalCommandInvocation{
+          .plan = &prof.plan,
+          .bindings = prof.bindings,
+          .parameters = &prof.parameters}};
+      for (int step = 0; step < 100; ++step) {
+        (void)ctx.execute_batch(calls);
+      }
+    }
+    const auto ref100_out = read_u16_buf(out_ref_b, q4_gv);
+    const auto ref100_st = read_f32_buf(st_ref_b, q4_state.size());
+    const auto ref100_hist = read_u16_buf(hist_ref_b, q4_hist.size());
+
+    for (const auto &[slices, fn] : std::array<std::pair<U32, const char *>, 2>{{
+             {4U, "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4"},
+             {8U, "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8"},
+         }}) {
+      hist_opt_b.write(std::as_bytes(std::span(q4_hist)));
+      st_opt_b.write(std::as_bytes(std::span(q4_state)));
+      done_b.zero();
+      Encoder e(ctx, libs, 1U, std::string("test.q4.t1.r2.stress100.") + fn);
+      auto &d_fused = e.emit(
+          "gdn_layer", fn,
+          {.width = U64(slices) * 128ULL, .height = q4_hv}, {.width = 128U},
+          {{&qkv_b, 0, qkv_b.size()},
+           {&cw_b, 0, cw_b.size()},
+           {&hist_opt_b, 0, hist_opt_b.size()},
+           {&a_b, 0, a_b.size()},
+           {&b_b, 0, b_b.size()},
+           {&alog_b, 0, alog_b.size()},
+           {&dt_b, 0, dt_b.size()},
+           {&st_opt_b, 0, st_opt_b.size()},
+           {&z_b, 0, z_b.size()},
+           {&nw_b, 0, nw_b.size()},
+           {&out_opt_b, 0, out_opt_b.size()},
+           {&rec_scr_b, 0, rec_scr_b.size()},
+           {&done_b, 0, done_b.size()}});
+      e.dynamic(d_fused, 13, p8, 6U);
+      auto prof = e.finish(true);
+      for (int step = 0; step < 100; ++step) {
+        if (prof.icb.has_value()) {
+          (void)ctx.replay_icb(*prof.icb);
+        } else {
+          const std::array calls{MetalCommandInvocation{
+              .plan = &prof.plan,
+              .bindings = prof.bindings,
+              .parameters = &prof.parameters}};
+          (void)ctx.execute_batch(calls);
+        }
+      }
+      require(read_u16_buf(out_opt_b, q4_gv) == ref100_out,
+              std::string(fn) + " 100-step ICB output 0-ULP mismatch");
+      require(read_f32_buf(st_opt_b, q4_state.size()) == ref100_st,
+              std::string(fn) + " 100-step ICB state 0-ULP mismatch");
+      require(read_u16_buf(hist_opt_b, q4_hist.size()) == ref100_hist,
+              std::string(fn) + " 100-step ICB history 0-ULP mismatch");
+      for (const std::byte bval : done_b.read(0, 256ULL)) {
+        require(bval == std::byte{0},
+                std::string(fn) + " 100-step ICB left non-zero done_buf");
+      }
+    }
+
+    // Verify F16 output + pad-row zeroing (8 rows) & `tokens==0` early-exit
+    // for inplace_s1/s4/s8_f16 (0-ULP vs legacy `conv_recurrent_norm_gate_f16`).
+    auto out_f16_ref = ctx.make_buffer(8ULL * q4_gv * 2ULL);
+    auto out_f16_opt = ctx.make_buffer(8ULL * q4_gv * 2ULL);
+    hist_ref_b.write(std::as_bytes(std::span(q4_hist)));
+    st_ref_b.write(std::as_bytes(std::span(q4_state)));
+    {
+      Encoder e(ctx, libs, 1U, "test.q4.t1.r2.f16.ref");
+      auto &d = e.emit("gdn_layer",
+                       "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_f16",
+                       {.width = 512U, .height = q4_hv}, {.width = 512U},
+                       {{&qkv_b, 0, qkv_b.size()},
+                        {&cw_b, 0, cw_b.size()},
+                        {&hist_ref_b, 0, hist_ref_b.size()},
+                        {&a_b, 0, a_b.size()},
+                        {&b_b, 0, b_b.size()},
+                        {&alog_b, 0, alog_b.size()},
+                        {&dt_b, 0, dt_b.size()},
+                        {&st_ref_b, 0, st_ref_b.size()},
+                        {&z_b, 0, z_b.size()},
+                        {&nw_b, 0, nw_b.size()},
+                        {&out_f16_ref, 0, out_f16_ref.size()}});
+      e.dynamic(d, 11, p8, 6U);
+      auto prof = e.finish(false);
+      const std::array calls{MetalCommandInvocation{
+          .plan = &prof.plan,
+          .bindings = prof.bindings,
+          .parameters = &prof.parameters}};
+      (void)ctx.execute_batch(calls);
+    }
+    const auto ref_f16 = read_u16_buf(out_f16_ref, 8ULL * q4_gv);
+    for (const auto &[slices, thr, fn] :
+         std::array<std::tuple<U32, U32, const char *>, 3>{{
+             {1U, 512U, "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s1_f16"},
+             {4U, 128U, "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4_f16"},
+             {8U, 128U, "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8_f16"},
+         }}) {
+      hist_opt_b.write(std::as_bytes(std::span(q4_hist)));
+      st_opt_b.write(std::as_bytes(std::span(q4_state)));
+      done_b.zero();
+      std::vector<std::uint16_t> poison(8ULL * q4_gv, 0x5A5AU);
+      out_f16_opt.write(std::as_bytes(std::span(poison)));
+      Encoder e(ctx, libs, 1U, std::string("test.q4.t1.r2.") + fn);
+      auto &d = e.emit("gdn_layer", fn,
+                       {.width = U64(slices) * U64(thr), .height = q4_hv},
+                       {.width = thr},
+                       {{&qkv_b, 0, qkv_b.size()},
+                        {&cw_b, 0, cw_b.size()},
+                        {&hist_opt_b, 0, hist_opt_b.size()},
+                        {&a_b, 0, a_b.size()},
+                        {&b_b, 0, b_b.size()},
+                        {&alog_b, 0, alog_b.size()},
+                        {&dt_b, 0, dt_b.size()},
+                        {&st_opt_b, 0, st_opt_b.size()},
+                        {&z_b, 0, z_b.size()},
+                        {&nw_b, 0, nw_b.size()},
+                        {&out_f16_opt, 0, out_f16_opt.size()},
+                        {&rec_scr_b, 0, rec_scr_b.size()},
+                        {&done_b, 0, done_b.size()}});
+      e.dynamic(d, 13, p8, 6U);
+      auto prof = e.finish(true);
+      if (prof.icb.has_value()) {
+        (void)ctx.replay_icb(*prof.icb);
+      } else {
+        const std::array calls{MetalCommandInvocation{
+            .plan = &prof.plan,
+            .bindings = prof.bindings,
+            .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(calls);
+      }
+      require(read_u16_buf(out_f16_opt, 8ULL * q4_gv) == ref_f16,
+              std::string(fn) + " f16 output+pad 0-ULP mismatch");
+      for (const std::byte bval : done_b.read(0, 256ULL)) {
+        require(bval == std::byte{0},
+                std::string(fn) + " left non-zero done_buf");
+      }
+    }
   }
 
   // 3. Qwen4 Fused Verify Conv (`omlx_m5_qwen4_gdn_conv_silu_vec4_t8_verify_save`)

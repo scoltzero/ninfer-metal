@@ -11,7 +11,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                             Ref pooled, Ref q_norm, Ref k_norm, Ref index_query,
                             Ref index_scores, Ref index_selected,
                             std::optional<U32> tw, std::optional<U32> pw,
-                            Ref yarn_table = {}) {
+                            Ref yarn_table = {}, Ref index_done = {}) {
   const U32 nh = config.indexer_n_heads, d = config.indexer_head_dim,
             ratio = config.indexer_compress_ratio;
   const U32 budget = U32(config.indexer_budget);
@@ -43,8 +43,79 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
     return e.dynamic(app_pool, 4, params, tw, pw);
   }
 
-  // Long/dynamic context: fuse append + query + pool into 1 dispatch, then run
-  // multi-TG vectorized scoring + parallel 256-thread prefix-sum selection.
+  const U32 active_blocks =
+      (env > 0U && env < max_context) ? (env / ratio) : max_blocks;
+  const U32 max_useful_tgs = std::max<U32>(1U, (active_blocks + 31U) / 32U);
+
+  // 1-dispatch multi-TG fused T=1 indexer (ALL context lengths 2K..128K+) when
+  // a dedicated zero-initialized `index_done` buffer is supplied: -24 dispatches
+  // & -24 ICB barriers across 12L while scoring across 32-64 GPU cores!
+  if (t == 1U && nh == 4U && d == 128U && index_done.buffer != nullptr &&
+      index_done.bytes >= 4ULL) {
+    const U32 multi_tgs = std::clamp<U32>(max_useful_tgs, 16U, 64U);
+    if (yarn_table.buffer != nullptr) {
+      auto &fused = e.emit(
+          "qwen_forward", "qwen4_index_t1_multi_fused_yarn",
+          {.width = U64(multi_tgs) * 256U, .height = 1}, {.width = 256},
+          {index_qk, q_norm, k_norm, raw, pooled, index_scores, index_selected,
+           index_done, yarn_table});
+      return e.dynamic(fused, 9, params, tw, pw);
+    }
+    auto &fused = e.emit(
+        "qwen_forward", "qwen4_index_t1_multi_fused",
+        {.width = U64(multi_tgs) * 256U, .height = 1}, {.width = 256},
+        {index_qk, q_norm, k_norm, raw, pooled, index_scores, index_selected,
+         index_done});
+    return e.dynamic(fused, 8, params, tw, pw);
+  }
+
+  const U32 score_useful_tgs = std::max<U32>(1U, (active_blocks + 7U) / 8U);
+  const U32 target_tgs_per_tok = (t <= 1U)    ? 64U
+                                 : (t <= 4U)  ? 16U
+                                 : (t <= 8U)  ? 16U
+                                 : (t <= 32U) ? 4U
+                                              : 1U;
+  const U32 score_tgs = std::clamp<U32>(
+      target_tgs_per_tok, 1U, std::min<U32>(128U, score_useful_tgs));
+
+  // Decode & verify (t <= 8, ALL contexts > 2K) with spare tail in
+  // `index_query`: fuse multi-TG `scores` + SRAM-cached radix `select` into 1
+  // dispatch (3 -> 2 dispatches, -12 barriers across 12L, runs across all GPU
+  // cores and overlaps with `linear_attn_qkv`).
+  const U64 query_used_bytes = U64(t) * U64(nh) * U64(d) * 2ULL;
+  const U64 done_need_bytes = U64(t) * 4ULL;
+  const bool disable_idx_fused =
+      (std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") != nullptr);
+  const bool fuse_scores_select =
+      !disable_idx_fused && (t <= 8U) && (index_query.buffer != nullptr) &&
+      (index_query.bytes >= query_used_bytes + done_need_bytes);
+  if (fuse_scores_select) {
+    const Ref q_slice{index_query.buffer, index_query.offset, query_used_bytes};
+    const Ref done_slice{index_query.buffer,
+                         index_query.offset + query_used_bytes,
+                         done_need_bytes};
+    if (yarn_table.buffer != nullptr) {
+      auto &prep = e.emit(
+          "qwen_forward", "qwen4_index_prep_zero_done_yarn",
+          {.width = 32, .height = U64(t) * (nh + 1U)}, {.width = 32},
+          {index_qk, q_norm, k_norm, raw, pooled, q_slice, done_slice,
+           yarn_table});
+      e.dynamic(prep, 8, params, tw, pw);
+    } else {
+      auto &prep = e.emit(
+          "qwen_forward", "qwen4_index_prep_zero_done",
+          {.width = 32, .height = U64(t) * (nh + 1U)}, {.width = 32},
+          {index_qk, q_norm, k_norm, raw, pooled, q_slice, done_slice});
+      e.dynamic(prep, 7, params, tw, pw);
+    }
+    auto &ss = e.emit(
+        "qwen_forward", "qwen4_index_scores_select",
+        {.width = U64(score_tgs) * 256U, .height = t}, {.width = 256},
+        {q_slice, pooled, index_scores, index_selected, done_slice});
+    return e.dynamic(ss, 5, params, tw, pw);
+  }
+
+  // General fallback (prefill / tiny index_query): 3 dispatches.
   if (yarn_table.buffer != nullptr) {
     auto &prep = e.emit(
         "qwen_forward", "qwen4_index_prep_yarn",
@@ -59,16 +130,6 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
     e.dynamic(prep, 6, params, tw, pw);
   }
 
-  const U32 active_blocks =
-      (env > 0U && env < max_context) ? (env / ratio) : max_blocks;
-  const U32 max_useful_tgs = std::max<U32>(1U, (active_blocks + 7U) / 8U);
-  const U32 target_tgs_per_tok = (t <= 1U)    ? 80U
-                                 : (t <= 4U)  ? 32U
-                                 : (t <= 8U)  ? 16U
-                                 : (t <= 32U) ? 4U
-                                              : 1U;
-  const U32 score_tgs = std::clamp<U32>(target_tgs_per_tok, 1U,
-                                        std::min<U32>(128U, max_useful_tgs));
   auto &scores = e.emit("qwen_forward", "qwen4_index_scores",
                         {.width = U64(score_tgs) * 256U, .height = t},
                         {.width = 256}, {index_query, pooled, index_scores});
@@ -81,8 +142,11 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
 }
 
 // Emits high-occupancy zero-barrier vectorized QSA attention (head_dim == 256):
-// - Split-KV decode/verify when base TGs < 64 and split workspace fits (64..128
-//   TGs across 80-core M5 Ultra, all 12 Q-heads/TG, zero inner barriers).
+// - 1-dispatch single-pass 8-SG-per-Q-head (`24*t` TGs, 0 atomics, 0 scratch)
+//   for short contexts (`0 < env <= 512`, `t <= 8`).
+// - 1-dispatch atomic self-merging Split-KV (`32..80` TGs, 12 Q-heads/TG,
+//   4 B TG SRAM, dynamic active_splits, producer-only fan-in -> ZERO
+//   `split_merge` dispatch & -12 UltraFusion ICB barriers across 12L!).
 // - Single-pass 12-Q-head/TG block-sparse vectorized prefill otherwise.
 // kv_mode: 0 = BF16, 1 = Affine4 head-major (legacy), 2 = Affine4 planar (NAX).
 inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
@@ -91,7 +155,7 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
     Ref selected_ref, Ref split_max, Ref split_sum, Ref split_output,
     std::vector<std::byte> params, std::optional<U32> tok_word,
     std::optional<U32> pos_word, U32 gpu_cores = 80U,
-    bool allow_split = true) {
+    bool allow_split = true, Ref split_done = {}) {
   const U32 qh = U32(c.num_attention_heads);
   const U32 kvh = U32(c.num_key_value_heads);
   const U32 gqa = qh / kvh;
@@ -102,22 +166,113 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
   const U32 ratio = U32(c.indexer_compress_ratio);
   const U32 topk = U32(c.indexer_budget / c.indexer_compress_ratio);
   const U64 base_tgs = U64(t) * U64(tgs_per_tok);
+  const U32 env = e.profile.context_envelope;
 
+  std::vector<U64> param_offsets;
+
+  // 1. 1-Dispatch Self-Merging Split-KV (3 Q-heads/TG, 1 SG = 32 thr/TG,
+  //    0 B TG SRAM, 0 TG barriers, 8 base TGs for T=1 -> 8-10 splits = 64-80
+  //    TGs, 8 parallel merge TGs):
+  //    Keeps 100% 3-head register amortization of Affine4 K/V dequant while
+  //    cutting atomic scratch 3.2x-4x and eliminating ALL 12 `split_merge`
+  //    dispatches & -12 UltraFusion ICB barriers across ALL context lengths!
+  const U32 fused_tgs_per_kv = (gqa + 2U) / 3U;
+  const U32 fused_base_tgs = t * kvh * fused_tgs_per_kv;
+  if (allow_split && split_done.buffer != nullptr &&
+      split_done.bytes >= U64(fused_base_tgs) * 4ULL &&
+      fused_base_tgs <= 128U && split_max.buffer != nullptr &&
+      split_sum.buffer != nullptr && split_output.buffer != nullptr) {
+    const U64 meta_unit = U64(t) * U64(qh) * 4ULL;
+    const U64 out_unit = U64(t) * U64(qh) * 256ULL * 2ULL; // half4 partials
+    const U64 max_meta =
+        std::min(split_max.bytes, split_sum.bytes) / meta_unit;
+    const U64 max_out = split_output.bytes / out_unit;
+    const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
+    const U32 target_tgs =
+        (env > 0U && env <= 512U)
+            ? ((gpu_cores >= 64U) ? 128U : 64U)
+            : ((gpu_cores >= 64U) ? 160U : 128U);
+    const U32 target_splits = std::max<U32>(
+        1U, (target_tgs + fused_base_tgs - 1U) / fused_base_tgs);
+    const U32 max_ctx_blocks =
+        (env > 0U) ? std::min<U32>(topk, std::max<U32>(1U, env / ratio)) : topk;
+    const U32 fused_splits =
+        std::min({target_splits, max_fit, std::max<U32>(1U, max_ctx_blocks)});
+    if (fused_splits >= 1U) {
+      const char *fused_fn =
+          (kv_mode == 2U)
+              ? "qwen4_sparse_attention_split_fused_affine4_planar_hd256"
+              : (kv_mode == 1U)
+                    ? "qwen4_sparse_attention_split_fused_affine4_legacy_hd256"
+                    : "qwen4_sparse_attention_split_fused_bf16_hd256";
+      auto &fused = e.emit(
+          "qwen_forward", fused_fn,
+          {.width = U64(fused_splits) * 32U, .height = fused_base_tgs},
+          {.width = 32U},
+          {q_ref, gate_ref, state_k, state_v, mix_ref, split_max, split_sum,
+           split_output, split_done, table_ref, selected_ref});
+      param_offsets.push_back(
+          e.dynamic(fused, 11, std::move(params), tok_word, pos_word));
+      e.constant(fused, 12, words({ratio, topk, kv_mode, fused_splits}));
+
+      if (env > 0U) {
+        e.profile.split_attention = true;
+      }
+      e.profile.split_count = fused_splits;
+      e.profile.split_workspace_bytes =
+          U64(t) * U64(qh) * U64(fused_splits) * (8ULL + 256ULL * 2ULL);
+      e.profile.attention_kernel = fused_fn;
+      e.profile.attention_grid = fused.grid;
+      e.profile.attention_merge_kernel.clear();
+      return param_offsets;
+    }
+  }
+
+  // 2. Short-context single-pass fallback (when no `split_done`, e.g. MTP):
+  //    24*t TGs x 8 SGs -> 0 atomics, 0 scratch DRAM, 0 split_merge dispatch!
+  if (allow_split && env > 0U && env <= 512U && t <= 8U) {
+    const char *single_fn =
+        (kv_mode == 2U)
+            ? "qwen4_sparse_attention_t1_single_pass_affine4_planar_hd256"
+            : (kv_mode == 1U)
+                  ? "qwen4_sparse_attention_t1_single_pass_affine4_legacy_hd256"
+                  : "qwen4_sparse_attention_t1_single_pass_bf16_hd256";
+    auto &att = e.emit(
+        "qwen_forward", single_fn, {.width = 256U, .height = U64(t) * U64(qh)},
+        {.width = 256U},
+        {q_ref, gate_ref, state_k, state_v, mix_ref, table_ref, selected_ref});
+    param_offsets.push_back(
+        e.dynamic(att, 7, std::move(params), tok_word, pos_word));
+    e.constant(att, 8, words({ratio, topk, kv_mode, 1U}));
+    if (env > 0U) {
+      e.profile.split_attention = true;
+    }
+    e.profile.split_count = 1U;
+    e.profile.attention_kernel = single_fn;
+    e.profile.attention_grid = att.grid;
+    e.profile.attention_merge_kernel.clear();
+    return param_offsets;
+  }
+
+  // 3. 2-dispatch Split-KV fallback (when `split_done` is not supplied).
   U32 qsa_splits = 1U;
   if (allow_split && base_tgs < 64ULL && split_max.buffer != nullptr &&
       split_sum.buffer != nullptr && split_output.buffer != nullptr) {
     const U64 meta_unit = U64(t) * U64(qh) * 4ULL;
-    const U64 out_unit = U64(t) * U64(qh) * 256ULL * 2ULL; // normalized half4 partials
-    const U64 max_meta = std::min(split_max.bytes, split_sum.bytes) / meta_unit;
+    const U64 out_unit = U64(t) * U64(qh) * 256ULL * 2ULL; // half4 partials
+    const U64 max_meta =
+        std::min(split_max.bytes, split_sum.bytes) / meta_unit;
     const U64 max_out = split_output.bytes / out_unit;
     const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
     const U32 target_tgs = std::max<U32>(64U, gpu_cores);
     const U32 target_splits =
         U32((U64(target_tgs) + base_tgs - 1ULL) / base_tgs);
-    qsa_splits = std::min({target_splits, max_fit, std::max<U32>(1U, topk)});
+    const U32 max_ctx_blocks =
+        (env > 0U) ? std::min<U32>(topk, std::max<U32>(1U, env / ratio)) : topk;
+    qsa_splits =
+        std::min({target_splits, max_fit, std::max<U32>(1U, max_ctx_blocks)});
   }
 
-  std::vector<U64> param_offsets;
   if (qsa_splits >= 2U) {
     const char *partial_fn =
         (kv_mode == 2U)
@@ -142,7 +297,7 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
         e.dynamic(merge, 5, std::move(params), tok_word, pos_word));
     e.constant(merge, 6, words({ratio, topk, kv_mode, qsa_splits}));
 
-    if (e.profile.context_envelope > 0U) {
+    if (env > 0U) {
       e.profile.split_attention = true;
     }
     e.profile.split_count = qsa_splits;

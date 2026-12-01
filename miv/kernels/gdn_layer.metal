@@ -2823,6 +2823,639 @@ kernel void omlx_m5_gdn_commit_history_vec4_t1(
   *h2_ptr = x0_bf;
 }
 
+// ============================================================================
+// Round-2 Barrier-Crushing 1-Dispatch GDN T=1 Mega-Kernel:
+// - Fuses causal conv1d + SiLU + L2 Q/K norm + FP32 recurrence + RMSNorm +
+//   Sigmoid/SiLU gate + RACE-FREE IN-PLACE history shift into ONE dispatch
+//   (eliminates ALL 36 `omlx_m5_gdn_commit_history_vec4_t1` dispatches!).
+// - Split-head occupancy (`Slices = 4` -> 192 TGs x 128 thr, `Slices = 8` ->
+//   384 TGs x 128 thr) saturates 100% of 80-core M5 Ultra (vs 48/80 = 60%)!
+// - Two-level producer-only atomic fan-in (`done_buf[0..Hv-1]` head_done +
+//   `done_buf[Hv..Hv+Hk-1]` qk_done, self-resetting to 0) -> ZERO spin-wait,
+//   100% deadlock-free, 0-ULP bit-exact to unfused conv+recurrent+norm_gate!
+// ============================================================================
+template <bool RoundConv, uint NumVec4>
+inline void gdn_conv_silu_vec4_nch_to_tg(
+    device const bfloat *qkv,
+    device const bfloat *conv_weight,
+    device const bfloat *history,
+    uint conv_width,
+    ulong ch_base,
+    uint lane,
+    threadgroup float *tg_dst) {
+  if (lane >= NumVec4) {
+    return;
+  }
+  const ulong ch0 = ch_base + ulong(lane) * 4ul;
+  device const bfloat4 *wp =
+      reinterpret_cast<device const bfloat4 *>(conv_weight + ch0 * 4ul);
+  const float4 c0 = float4(wp[0]);
+  const float4 c1 = float4(wp[1]);
+  const float4 c2 = float4(wp[2]);
+  const float4 c3 = float4(wp[3]);
+  const float4 w0(c0.x, c1.x, c2.x, c3.x);
+  const float4 w1(c0.y, c1.y, c2.y, c3.y);
+  const float4 w2(c0.z, c1.z, c2.z, c3.z);
+  const float4 w3(c0.w, c1.w, c2.w, c3.w);
+
+  const bfloat4 h0_bf = *reinterpret_cast<device const bfloat4 *>(
+      history + 0ul * conv_width + ch0);
+  const bfloat4 h1_bf = *reinterpret_cast<device const bfloat4 *>(
+      history + 1ul * conv_width + ch0);
+  const bfloat4 h2_bf = *reinterpret_cast<device const bfloat4 *>(
+      history + 2ul * conv_width + ch0);
+  const bfloat4 x0_bf =
+      *reinterpret_cast<device const bfloat4 *>(qkv + ch0);
+
+  float4 sum = fma(float4(h0_bf), w0, float4(0.0f));
+  sum = fma(float4(h1_bf), w1, sum);
+  sum = fma(float4(h2_bf), w2, sum);
+  sum = fma(float4(x0_bf), w3, sum);
+  if constexpr (RoundConv) {
+    sum = float4(bfloat4(sum));
+  }
+  const float4 out_f = float4(bfloat4(sum / (1.0f + exp(-sum))));
+  const uint base = lane * 4u;
+  tg_dst[base + 0u] = out_f.x;
+  tg_dst[base + 1u] = out_f.y;
+  tg_dst[base + 2u] = out_f.z;
+  tg_dst[base + 3u] = out_f.w;
+}
+
+inline void gdn_shift_history_128ch_sg(
+    device bfloat *history,
+    device const bfloat *qkv,
+    uint conv_width,
+    ulong ch_base,
+    uint lane) {
+  const ulong ch0 = ch_base + ulong(lane) * 4ul;
+  device bfloat4 *h0_ptr =
+      reinterpret_cast<device bfloat4 *>(history + 0ul * conv_width + ch0);
+  device bfloat4 *h1_ptr =
+      reinterpret_cast<device bfloat4 *>(history + 1ul * conv_width + ch0);
+  device bfloat4 *h2_ptr =
+      reinterpret_cast<device bfloat4 *>(history + 2ul * conv_width + ch0);
+  const bfloat4 h1_bf = *h1_ptr;
+  const bfloat4 h2_bf = *h2_ptr;
+  const bfloat4 x0_bf = *reinterpret_cast<device const bfloat4 *>(qkv + ch0);
+  *h0_ptr = h1_bf;
+  *h1_ptr = h2_bf;
+  *h2_ptr = x0_bf;
+}
+
+template <bool OutF16, bool Qwen4L2, bool SigmoidGate, uint Slices>
+inline void gdn_t1_conv_recurrent_norm_gate_inplace_impl(
+    device const bfloat *qkv,
+    device const bfloat *conv_weight,
+    device bfloat *history,
+    device const bfloat *a,
+    device const bfloat *b,
+    device const bfloat *a_log,
+    device const bfloat *dt_bias,
+    device float *state,
+    device const bfloat *z,
+    device const bfloat *norm_weight,
+    device bfloat *out_bf16,
+    device half *out_f16,
+    device atomic_uint *rec_scratch_u32,
+    device atomic_uint *done_buf,
+    constant GdnLayerParams &params,
+    threadgroup float *tg_q,
+    threadgroup float *tg_k,
+    threadgroup float *tg_v,
+    threadgroup float *tg_rec,
+    threadgroup float *tg_meta,
+    threadgroup uint &tg_is_last_head,
+    uint lane,
+    uint sg,
+    uint3 tg_position) {
+  constexpr uint kNumSg = (Slices == 1u) ? 16u : 4u;
+  constexpr uint kRowsPerTg = 128u / Slices;
+  constexpr uint kRowsPerSg = kRowsPerTg / kNumSg;
+  const uint slice = (Slices == 1u) ? 0u : tg_position.x;
+  const uint value_head = tg_position.y;
+  if (value_head >= params.value_heads || slice >= Slices) {
+    return;
+  }
+  const ulong value_width = ulong(params.value_heads) * 128ul;
+  if (params.tokens == 0u) {
+    if constexpr (OutF16) {
+      if (slice == 0u) {
+        if constexpr (Slices == 1u) {
+          if (sg < 8u) {
+            device half *dst_row =
+                out_f16 + ulong(sg) * value_width + ulong(value_head) * 128ul;
+            for (uint feature = lane; feature < 128u; feature += 32u) {
+              dst_row[feature] = half(0.0h);
+            }
+          }
+        } else {
+          for (uint r = sg; r < 8u; r += 4u) {
+            device half *dst_row =
+                out_f16 + ulong(r) * value_width + ulong(value_head) * 128ul;
+            for (uint feature = lane; feature < 128u; feature += 32u) {
+              dst_row[feature] = half(0.0h);
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  const uint repeat = params.value_heads / params.key_heads;
+  const uint key_head = value_head / repeat;
+  const uint key_width = params.key_heads * 128u;
+  const ulong q_head_offset = ulong(key_head) * 128ul;
+  const ulong k_head_offset = ulong(key_width) + q_head_offset;
+  const ulong v_head_offset =
+      ulong(2u * key_width) + ulong(value_head) * 128ul;
+  const uint slice_row0 = slice * kRowsPerTg;
+  const float inverse_scale = rsqrt(128.0f);
+
+  if (sg == 0u) {
+    gdn_conv_silu_vec4_128ch_to_tg<Qwen4L2>(
+        qkv, conv_weight, history, params.conv_width, q_head_offset, lane, tg_q);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float q0 = tg_q[lane];
+    const float q1 = tg_q[lane + 32u];
+    const float q2 = tg_q[lane + 64u];
+    const float q3 = tg_q[lane + 96u];
+    if constexpr (Qwen4L2) {
+      float query_square = float(bfloat(q0 * q0));
+      query_square += float(bfloat(q1 * q1));
+      query_square += float(bfloat(q2 * q2));
+      query_square += float(bfloat(q3 * q3));
+      const float query_inverse = gdn_round_bf16(
+          rsqrt(gdn_round_bf16(gdn_round_bf16(simd_sum(query_square)) + 1.e-6f)));
+      const float inv_s = gdn_round_bf16(inverse_scale);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      tg_q[lane] = gdn_round_bf16(gdn_round_bf16(q0 * query_inverse) * inv_s);
+      tg_q[lane + 32u] =
+          gdn_round_bf16(gdn_round_bf16(q1 * query_inverse) * inv_s);
+      tg_q[lane + 64u] =
+          gdn_round_bf16(gdn_round_bf16(q2 * query_inverse) * inv_s);
+      tg_q[lane + 96u] =
+          gdn_round_bf16(gdn_round_bf16(q3 * query_inverse) * inv_s);
+    } else {
+      float query_square = fma(q0, q0, 0.0f);
+      query_square = fma(q1, q1, query_square);
+      query_square = fma(q2, q2, query_square);
+      query_square = fma(q3, q3, query_square);
+      const float query_inverse =
+          rsqrt(simd_sum(query_square) / 128.0f + 1.0e-6f);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      tg_q[lane] = q0 * query_inverse * inverse_scale * inverse_scale;
+      tg_q[lane + 32u] = q1 * query_inverse * inverse_scale * inverse_scale;
+      tg_q[lane + 64u] = q2 * query_inverse * inverse_scale * inverse_scale;
+      tg_q[lane + 96u] = q3 * query_inverse * inverse_scale * inverse_scale;
+    }
+  } else if (sg == 1u) {
+    gdn_conv_silu_vec4_128ch_to_tg<Qwen4L2>(
+        qkv, conv_weight, history, params.conv_width, k_head_offset, lane, tg_k);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float k0 = tg_k[lane];
+    const float k1 = tg_k[lane + 32u];
+    const float k2 = tg_k[lane + 64u];
+    const float k3 = tg_k[lane + 96u];
+    if constexpr (Qwen4L2) {
+      float key_square = float(bfloat(k0 * k0));
+      key_square += float(bfloat(k1 * k1));
+      key_square += float(bfloat(k2 * k2));
+      key_square += float(bfloat(k3 * k3));
+      const float key_inverse = gdn_round_bf16(
+          rsqrt(gdn_round_bf16(gdn_round_bf16(simd_sum(key_square)) + 1.e-6f)));
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      tg_k[lane] = float(bfloat(k0 * key_inverse));
+      tg_k[lane + 32u] = float(bfloat(k1 * key_inverse));
+      tg_k[lane + 64u] = float(bfloat(k2 * key_inverse));
+      tg_k[lane + 96u] = float(bfloat(k3 * key_inverse));
+    } else {
+      float key_square = fma(k0, k0, 0.0f);
+      key_square = fma(k1, k1, key_square);
+      key_square = fma(k2, k2, key_square);
+      key_square = fma(k3, k3, key_square);
+      const float key_inverse = rsqrt(simd_sum(key_square) / 128.0f + 1.0e-6f);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      tg_k[lane] = k0 * key_inverse * inverse_scale;
+      tg_k[lane + 32u] = k1 * key_inverse * inverse_scale;
+      tg_k[lane + 64u] = k2 * key_inverse * inverse_scale;
+      tg_k[lane + 96u] = k3 * key_inverse * inverse_scale;
+    }
+  } else if (sg == 2u) {
+    gdn_conv_silu_vec4_nch_to_tg<Qwen4L2, kRowsPerTg / 4u>(
+        qkv, conv_weight, history, params.conv_width,
+        v_head_offset + ulong(slice_row0), lane, tg_v);
+  } else if (sg == 3u && lane == 0u) {
+    float activation = float(a[value_head]) + float(dt_bias[value_head]);
+    if constexpr (Qwen4L2) {
+      activation = float(bfloat(activation));
+    }
+    const float softplus =
+        activation > 20.0f ? activation : log(1.0f + exp(activation));
+    const float neg_exp_a = -exp(float(a_log[value_head]));
+    tg_meta[0] =
+        exp(neg_exp_a * (Qwen4L2 ? float(bfloat(softplus)) : softplus));
+    float beta_v = 1.0f / (1.0f + exp(-float(b[value_head])));
+    if constexpr (Qwen4L2) {
+      beta_v = float(bfloat(beta_v));
+    }
+    tg_meta[1] = beta_v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float decay = tg_meta[0];
+  const float beta = tg_meta[1];
+  const float nk0 = tg_k[lane];
+  const float nk1 = tg_k[lane + 32u];
+  const float nk2 = tg_k[lane + 64u];
+  const float nk3 = tg_k[lane + 96u];
+  const float nq0 = tg_q[lane];
+  const float nq1 = tg_q[lane + 32u];
+  const float nq2 = tg_q[lane + 64u];
+  const float nq3 = tg_q[lane + 96u];
+  const ulong head_rec_u32_base = ulong(value_head) * 64ul;
+
+  for (uint base4 = 0u; base4 < kRowsPerSg; base4 += 4u) {
+    const uint r_tg = sg * kRowsPerSg + base4;
+    const uint r_head = slice_row0 + r_tg;
+    const uint row_base = value_head * 128u + r_head;
+
+    const float v0 = tg_v[r_tg + 0u];
+    const float v1 = tg_v[r_tg + 1u];
+    const float v2 = tg_v[r_tg + 2u];
+    const float v3 = tg_v[r_tg + 3u];
+
+    device float *st0 = state + ulong(row_base + 0u) * 128ul;
+    device float *st1 = state + ulong(row_base + 1u) * 128ul;
+    device float *st2 = state + ulong(row_base + 2u) * 128ul;
+    device float *st3 = state + ulong(row_base + 3u) * 128ul;
+
+    float r0_s0 = st0[lane], r0_s1 = st0[lane + 32u], r0_s2 = st0[lane + 64u],
+          r0_s3 = st0[lane + 96u];
+    float r1_s0 = st1[lane], r1_s1 = st1[lane + 32u], r1_s2 = st1[lane + 64u],
+          r1_s3 = st1[lane + 96u];
+    float r2_s0 = st2[lane], r2_s1 = st2[lane + 32u], r2_s2 = st2[lane + 64u],
+          r2_s3 = st2[lane + 96u];
+    float r3_s0 = st3[lane], r3_s1 = st3[lane + 32u], r3_s2 = st3[lane + 64u],
+          r3_s3 = st3[lane + 96u];
+
+    bfloat p0_bf, p1_bf, p2_bf, p3_bf;
+    {
+      r0_s0 *= decay;
+      float mem = fma(r0_s0, nk0, 0.0f);
+      r0_s1 *= decay;
+      mem = fma(r0_s1, nk1, mem);
+      r0_s2 *= decay;
+      mem = fma(r0_s2, nk2, mem);
+      r0_s3 *= decay;
+      mem = fma(r0_s3, nk3, mem);
+      const float delta = (v0 - simd_sum(mem)) * beta;
+      r0_s0 = fma(nk0, delta, r0_s0);
+      float proj = fma(r0_s0, nq0, 0.0f);
+      r0_s1 = fma(nk1, delta, r0_s1);
+      proj = fma(r0_s1, nq1, proj);
+      r0_s2 = fma(nk2, delta, r0_s2);
+      proj = fma(r0_s2, nq2, proj);
+      r0_s3 = fma(nk3, delta, r0_s3);
+      proj = fma(r0_s3, nq3, proj);
+      p0_bf = bfloat(simd_sum(proj));
+    }
+    {
+      r1_s0 *= decay;
+      float mem = fma(r1_s0, nk0, 0.0f);
+      r1_s1 *= decay;
+      mem = fma(r1_s1, nk1, mem);
+      r1_s2 *= decay;
+      mem = fma(r1_s2, nk2, mem);
+      r1_s3 *= decay;
+      mem = fma(r1_s3, nk3, mem);
+      const float delta = (v1 - simd_sum(mem)) * beta;
+      r1_s0 = fma(nk0, delta, r1_s0);
+      float proj = fma(r1_s0, nq0, 0.0f);
+      r1_s1 = fma(nk1, delta, r1_s1);
+      proj = fma(r1_s1, nq1, proj);
+      r1_s2 = fma(nk2, delta, r1_s2);
+      proj = fma(r1_s2, nq2, proj);
+      r1_s3 = fma(nk3, delta, r1_s3);
+      proj = fma(r1_s3, nq3, proj);
+      p1_bf = bfloat(simd_sum(proj));
+    }
+    {
+      r2_s0 *= decay;
+      float mem = fma(r2_s0, nk0, 0.0f);
+      r2_s1 *= decay;
+      mem = fma(r2_s1, nk1, mem);
+      r2_s2 *= decay;
+      mem = fma(r2_s2, nk2, mem);
+      r2_s3 *= decay;
+      mem = fma(r2_s3, nk3, mem);
+      const float delta = (v2 - simd_sum(mem)) * beta;
+      r2_s0 = fma(nk0, delta, r2_s0);
+      float proj = fma(r2_s0, nq0, 0.0f);
+      r2_s1 = fma(nk1, delta, r2_s1);
+      proj = fma(r2_s1, nq1, proj);
+      r2_s2 = fma(nk2, delta, r2_s2);
+      proj = fma(r2_s2, nq2, proj);
+      r2_s3 = fma(nk3, delta, r2_s3);
+      proj = fma(r2_s3, nq3, proj);
+      p2_bf = bfloat(simd_sum(proj));
+    }
+    {
+      r3_s0 *= decay;
+      float mem = fma(r3_s0, nk0, 0.0f);
+      r3_s1 *= decay;
+      mem = fma(r3_s1, nk1, mem);
+      r3_s2 *= decay;
+      mem = fma(r3_s2, nk2, mem);
+      r3_s3 *= decay;
+      mem = fma(r3_s3, nk3, mem);
+      const float delta = (v3 - simd_sum(mem)) * beta;
+      r3_s0 = fma(nk0, delta, r3_s0);
+      float proj = fma(r3_s0, nq0, 0.0f);
+      r3_s1 = fma(nk1, delta, r3_s1);
+      proj = fma(r3_s1, nq1, proj);
+      r3_s2 = fma(nk2, delta, r3_s2);
+      proj = fma(r3_s2, nq2, proj);
+      r3_s3 = fma(nk3, delta, r3_s3);
+      proj = fma(r3_s3, nq3, proj);
+      p3_bf = bfloat(simd_sum(proj));
+    }
+
+    if (lane == 0u) {
+      if constexpr (Slices == 1u) {
+        tg_rec[r_head + 0u] = float(p0_bf);
+        tg_rec[r_head + 1u] = float(p1_bf);
+        tg_rec[r_head + 2u] = float(p2_bf);
+        tg_rec[r_head + 3u] = float(p3_bf);
+      } else {
+        const uint u0 = uint(as_type<ushort>(p0_bf)) |
+                        (uint(as_type<ushort>(p1_bf)) << 16u);
+        const uint u1 = uint(as_type<ushort>(p2_bf)) |
+                        (uint(as_type<ushort>(p3_bf)) << 16u);
+        atomic_store_explicit(
+            &rec_scratch_u32[head_rec_u32_base + (r_head >> 1u) + 0u], u0,
+            memory_order_relaxed);
+        atomic_store_explicit(
+            &rec_scratch_u32[head_rec_u32_base + (r_head >> 1u) + 1u], u1,
+            memory_order_relaxed);
+      }
+    }
+
+    st0[lane] = r0_s0;
+    st0[lane + 32u] = r0_s1;
+    st0[lane + 64u] = r0_s2;
+    st0[lane + 96u] = r0_s3;
+
+    st1[lane] = r1_s0;
+    st1[lane + 32u] = r1_s1;
+    st1[lane + 64u] = r1_s2;
+    st1[lane + 96u] = r1_s3;
+
+    st2[lane] = r2_s0;
+    st2[lane + 32u] = r2_s1;
+    st2[lane + 64u] = r2_s2;
+    st2[lane + 96u] = r2_s3;
+
+    st3[lane] = r3_s0;
+    st3[lane + 32u] = r3_s1;
+    st3[lane + 64u] = r3_s2;
+    st3[lane + 96u] = r3_s3;
+  }
+
+  if constexpr (Slices > 1u) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                        thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_device);
+    if (sg == 0u && lane == 0u) {
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                          thread_scope_device);
+      const uint prev_h = atomic_fetch_add_explicit(&done_buf[value_head], 1u,
+                                                    memory_order_relaxed);
+      if (prev_h == Slices - 1u) {
+        atomic_store_explicit(&done_buf[value_head], 0u, memory_order_relaxed);
+        tg_is_last_head = 1u;
+      } else {
+        tg_is_last_head = 0u;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tg_is_last_head == 0u) {
+      return;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                        thread_scope_device);
+  } else {
+    (void)tg_is_last_head;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                        thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  }
+
+  // Elected last TG of `value_head`: all 4 SGs run in parallel:
+  //   sg 0: 0-ULP exact RMSNorm_128 + Sigmoid/SiLU gate -> output
+  //   sg 1: exclusive V-head history shift (0 atomics!)
+  //   sg 2: Level-2 Q/K-head fan-in & in-place history shift
+  //   sg 3 (or sg 3..9 for S=1): F16 pad-row zeroing when OutF16
+  if (sg == 0u) {
+    float r_vals[4];
+    float square_sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 4u; ++k) {
+      const uint feature = lane + k * 32u;
+      float value;
+      if constexpr (Slices == 1u) {
+        value = tg_rec[feature];
+      } else {
+        const uint u = atomic_load_explicit(
+            &rec_scratch_u32[head_rec_u32_base + (feature >> 1u)],
+            memory_order_relaxed);
+        value = float(
+            as_type<bfloat>(ushort((feature & 1u) ? (u >> 16u) : (u & 0xFFFFu))));
+      }
+      r_vals[k] = value;
+      square_sum = fma(value, value, square_sum);
+    }
+    const float inverse =
+        rsqrt(simd_sum(square_sum) / 128.0f + params.epsilon);
+    device const bfloat *gate = z + ulong(value_head) * 128ul;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 4u; ++k) {
+      const uint feature = lane + k * 32u;
+      const float gate_value = float(gate[feature]);
+      const float normalized =
+          r_vals[k] * inverse * float(norm_weight[feature]);
+      const float gated_val =
+          SigmoidGate
+              ? (float(bfloat(normalized)) / (1.0f + exp(-gate_value)))
+              : (normalized * gate_value / (1.0f + exp(-gate_value)));
+      if constexpr (OutF16) {
+        const float gated = float(bfloat(gated_val));
+        out_f16[ulong(value_head) * 128ul + feature] =
+            half(clamp(gated, -65504.0f, 65504.0f));
+      } else {
+        out_bf16[ulong(value_head) * 128ul + feature] = bfloat(gated_val);
+      }
+    }
+  } else if (sg == 1u) {
+    gdn_shift_history_128ch_sg(history, qkv, params.conv_width, v_head_offset,
+                               lane);
+  } else if (sg == 2u) {
+    uint is_last_qk = (repeat == 1u) ? 1u : 0u;
+    if (repeat > 1u) {
+      if (lane == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                            thread_scope_device);
+        const uint prev_qk = atomic_fetch_add_explicit(
+            &done_buf[params.value_heads + key_head], 1u, memory_order_relaxed);
+        if (prev_qk == repeat - 1u) {
+          atomic_store_explicit(&done_buf[params.value_heads + key_head], 0u,
+                                memory_order_relaxed);
+          is_last_qk = 1u;
+        }
+      }
+      is_last_qk = simd_broadcast_first(is_last_qk);
+      if (is_last_qk != 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                            thread_scope_device);
+      }
+    }
+    if (is_last_qk != 0u) {
+      gdn_shift_history_128ch_sg(history, qkv, params.conv_width, q_head_offset,
+                                 lane);
+      gdn_shift_history_128ch_sg(history, qkv, params.conv_width, k_head_offset,
+                                 lane);
+    }
+  } else if constexpr (OutF16) {
+    if constexpr (Slices == 1u) {
+      if (sg >= 3u && sg < 10u) {
+        device half *dst_pad = out_f16 + ulong(sg - 2u) * value_width +
+                               ulong(value_head) * 128ul;
+        for (uint feature = lane; feature < 128u; feature += 32u) {
+          dst_pad[feature] = half(0.0h);
+        }
+      }
+    } else if (sg == 3u) {
+      for (uint r = 1u; r < 8u; ++r) {
+        device half *dst_pad =
+            out_f16 + ulong(r) * value_width + ulong(value_head) * 128ul;
+        for (uint feature = lane; feature < 128u; feature += 32u) {
+          dst_pad[feature] = half(0.0h);
+        }
+      }
+    }
+  }
+}
+
+#define DEFINE_QWEN4_GDN_T1_INPLACE_BF16(NAME, SIGMOID, SLICES, MAX_T, V_SZ,   \
+                                         REC_SZ)                               \
+  [[max_total_threads_per_threadgroup(MAX_T)]]                                 \
+  kernel void NAME(                                                            \
+      device const bfloat *qkv [[buffer(0)]],                                  \
+      device const bfloat *conv_weight [[buffer(1)]],                          \
+      device bfloat *history [[buffer(2)]],                                    \
+      device const bfloat *a [[buffer(3)]],                                    \
+      device const bfloat *b [[buffer(4)]],                                    \
+      device const bfloat *a_log [[buffer(5)]],                                \
+      device const bfloat *dt_bias [[buffer(6)]],                              \
+      device float *state [[buffer(7)]],                                       \
+      device const bfloat *z [[buffer(8)]],                                    \
+      device const bfloat *norm_weight [[buffer(9)]],                          \
+      device bfloat *output [[buffer(10)]],                                    \
+      device atomic_uint *rec_scratch_u32 [[buffer(11)]],                      \
+      device atomic_uint *done_buf [[buffer(12)]],                             \
+      constant GdnLayerParams &params [[buffer(13)]],                          \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint sg [[simdgroup_index_in_threadgroup]],                              \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                    \
+    threadgroup float tg_q[128];                                               \
+    threadgroup float tg_k[128];                                               \
+    threadgroup float tg_v[V_SZ];                                              \
+    threadgroup float tg_rec[REC_SZ];                                          \
+    threadgroup float tg_meta[2];                                              \
+    threadgroup uint tg_is_last_head;                                          \
+    gdn_t1_conv_recurrent_norm_gate_inplace_impl<false, true, SIGMOID,         \
+                                                 SLICES>(                      \
+        qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,             \
+        norm_weight, output, nullptr, rec_scratch_u32, done_buf, params, tg_q, \
+        tg_k, tg_v, tg_rec, tg_meta, tg_is_last_head, lane, sg, tg_position);  \
+  }
+
+#define DEFINE_QWEN4_GDN_T1_INPLACE_F16(NAME, SIGMOID, SLICES, MAX_T, V_SZ,    \
+                                        REC_SZ)                                \
+  [[max_total_threads_per_threadgroup(MAX_T)]]                                 \
+  kernel void NAME(                                                            \
+      device const bfloat *qkv [[buffer(0)]],                                  \
+      device const bfloat *conv_weight [[buffer(1)]],                          \
+      device bfloat *history [[buffer(2)]],                                    \
+      device const bfloat *a [[buffer(3)]],                                    \
+      device const bfloat *b [[buffer(4)]],                                    \
+      device const bfloat *a_log [[buffer(5)]],                                \
+      device const bfloat *dt_bias [[buffer(6)]],                              \
+      device float *state [[buffer(7)]],                                       \
+      device const bfloat *z [[buffer(8)]],                                    \
+      device const bfloat *norm_weight [[buffer(9)]],                          \
+      device half *output_f16 [[buffer(10)]],                                  \
+      device atomic_uint *rec_scratch_u32 [[buffer(11)]],                      \
+      device atomic_uint *done_buf [[buffer(12)]],                             \
+      constant GdnLayerParams &params [[buffer(13)]],                          \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint sg [[simdgroup_index_in_threadgroup]],                              \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                    \
+    threadgroup float tg_q[128];                                               \
+    threadgroup float tg_k[128];                                               \
+    threadgroup float tg_v[V_SZ];                                              \
+    threadgroup float tg_rec[REC_SZ];                                          \
+    threadgroup float tg_meta[2];                                              \
+    threadgroup uint tg_is_last_head;                                          \
+    gdn_t1_conv_recurrent_norm_gate_inplace_impl<true, true, SIGMOID, SLICES>( \
+        qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,             \
+        norm_weight, nullptr, output_f16, rec_scratch_u32, done_buf, params,   \
+        tg_q, tg_k, tg_v, tg_rec, tg_meta, tg_is_last_head, lane, sg,          \
+        tg_position);                                                          \
+  }
+
+DEFINE_QWEN4_GDN_T1_INPLACE_BF16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s1, true, 1u, 512,
+    128, 128)
+DEFINE_QWEN4_GDN_T1_INPLACE_BF16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4, true, 4u, 128, 32,
+    1)
+DEFINE_QWEN4_GDN_T1_INPLACE_BF16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8, true, 8u, 128, 16,
+    1)
+DEFINE_QWEN4_GDN_T1_INPLACE_BF16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s1, false, 1u,
+    512, 128, 128)
+DEFINE_QWEN4_GDN_T1_INPLACE_BF16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s4, false, 4u,
+    128, 32, 1)
+DEFINE_QWEN4_GDN_T1_INPLACE_BF16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s8, false, 8u,
+    128, 16, 1)
+
+DEFINE_QWEN4_GDN_T1_INPLACE_F16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s1_f16, true, 1u, 512,
+    128, 128)
+DEFINE_QWEN4_GDN_T1_INPLACE_F16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4_f16, true, 4u, 128,
+    32, 1)
+DEFINE_QWEN4_GDN_T1_INPLACE_F16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8_f16, true, 8u, 128,
+    16, 1)
+DEFINE_QWEN4_GDN_T1_INPLACE_F16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s1_f16, false,
+    1u, 512, 128, 128)
+DEFINE_QWEN4_GDN_T1_INPLACE_F16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s4_f16, false,
+    4u, 128, 32, 1)
+DEFINE_QWEN4_GDN_T1_INPLACE_F16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s8_f16, false,
+    8u, 128, 16, 1)
+
+#undef DEFINE_QWEN4_GDN_T1_INPLACE_BF16
+#undef DEFINE_QWEN4_GDN_T1_INPLACE_F16
+
 // Speculative verify fused causal conv + SiLU + replay_qkv save:
 // Reads `state1` directly as `device const bfloat *history` (eliminating 36/48
 // `state1 -> history` copy dispatches AND dead `commit_history` dispatches)
