@@ -574,11 +574,11 @@ void MtpDepthController::on_new_request(std::uint32_t context_tokens) noexcept {
   exit_streak_ = 0;
   streak_spec_ = 0;
 
+  const std::uint32_t lo_ctx = std::min(context_tokens, last_context_tokens_);
+  const std::uint32_t hi_ctx = std::max(context_tokens, last_context_tokens_);
   const bool context_shifted =
       context_tokens > 0U && last_context_tokens_ > 0U &&
-      (context_tokens > last_context_tokens_
-           ? (context_tokens - last_context_tokens_) >= 8192U
-           : (last_context_tokens_ - context_tokens) >= 8192U);
+      ((hi_ctx - lo_ctx) >= 1024U || (hi_ctx >= 512U && hi_ctx >= lo_ctx * 2U));
   if (context_tokens > 0U) {
     last_context_tokens_ = context_tokens;
   }
@@ -592,6 +592,10 @@ void MtpDepthController::on_new_request(std::uint32_t context_tokens) noexcept {
     return;
   }
   for (auto &bs : batch_) {
+    // Never carry an unverified K=0 baseline from an earlier request into a
+    // new request (a shorter-context t[0] would falsely trip speculation_losing).
+    bs.t[0].reset();
+    bs.t_age[0] = 0.0;
     bs.probe_left = 0;
     bs.ms_probe = 0.0;
     bs.ms_explore = 0.0;
@@ -733,8 +737,13 @@ bool MtpDepthController::speculation_losing(
 }
 
 bool MtpDepthController::should_exit() const noexcept {
-  return !fixed_depth_ && exit_streak_ >= kExitStreak &&
-         streak_spec_ >= kExitConfirm;
+  if (fixed_depth_ || exit_streak_ < kExitStreak ||
+      streak_spec_ < kExitConfirm) {
+    return false;
+  }
+  const auto &bs =
+      batch_[std::clamp<std::uint32_t>(active_batch_, 1U, kMaxBatchSize) - 1U];
+  return bs.t[0].has_value() && bs.t_age[0] <= kProbePeriodMaxMs;
 }
 
 std::uint32_t
@@ -902,6 +911,16 @@ void MtpDepthController::observe(std::uint32_t used, std::uint32_t accepted,
   }
 
   if (bs.probe_left == 0U && exit_streak_ >= kExitStreak &&
+      bs.t[0].has_value() && bs.t_age[0] > kProbePeriodMs) {
+    // Refresh K=0 timing at the current context length before confirming an
+    // irreversible MTP exit so mid-request context growth cannot poison t[0].
+    bs.cur = 0U;
+    bs.probe_left = 1U;
+    bs.ms_probe = 0.0;
+    return;
+  }
+
+  if (bs.probe_left == 0U && exit_streak_ >= kExitStreak &&
       streak_spec_ < kExitConfirm) {
     std::uint32_t best_spec = 1U;
     double best_s = score_for(bs, 1U);
@@ -970,10 +989,19 @@ QwenForwardMemoryPlan plan_mtp_forward_memory(const QwenModelConfig &c,
                 : max_context;
   QwenForwardMemoryPlan plan;
   const bool is_moe = c.num_experts > 0;
-  const U32 priming_rows =
+  U32 priming_rows =
       (c.hidden_size >= 1024)
-          ? std::min<U32>(max_context, 256U)
+          ? std::min<U32>(max_context, c.is_qwen4_exp ? 1024U : 256U)
           : std::min<U32>(max_context, 64U);
+  if (c.is_qwen4_exp && priming_rows > 64U && c.indexer_compress_ratio > 0) {
+    const U64 idx_row_bytes =
+        U64(max_context / c.indexer_compress_ratio) * 4ULL;
+    if (idx_row_bytes > 0ULL) {
+      const U64 max_rows_for_idx = (512ULL << 20) / idx_row_bytes;
+      priming_rows = std::min<U32>(
+          priming_rows, U32(std::max<U64>(64ULL, max_rows_for_idx)));
+    }
+  }
   plan.workspace_rows = priming_rows;
 
   const auto add_buf = [&](std::string name, U64 bytes, bool is_state = false,

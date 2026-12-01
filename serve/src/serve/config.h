@@ -33,7 +33,7 @@ struct ModelServeConfig {
   std::string kv_dtype = "bf16";
   std::string ple_residency = "auto";
   std::string prefill_engine = "auto";
-  PrefillLinearMode prefill_linear_mode = PrefillLinearMode::BFloat16;
+  PrefillLinearMode prefill_linear_mode = PrefillLinearMode::Auto;
   PrefillAttentionMode prefill_attention_mode = PrefillAttentionMode::ExactNax;
   bool prefill_sparse_minference = false;
   bool prefill_cache_blend = false;
@@ -234,7 +234,7 @@ struct ServeConfig {
   std::string kv_dtype = "bf16";
   std::string ple_residency = "auto";
   std::string prefill_engine = "auto";
-  PrefillLinearMode prefill_linear_mode = PrefillLinearMode::BFloat16;
+  PrefillLinearMode prefill_linear_mode = PrefillLinearMode::Auto;
   PrefillAttentionMode prefill_attention_mode = PrefillAttentionMode::ExactNax;
   bool prefill_sparse_minference = false;
   bool prefill_cache_blend = false;

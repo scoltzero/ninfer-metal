@@ -1497,7 +1497,8 @@ public:
       }
     }
 
-    if (!speculative_enabled && (h >= 512U || (any_mivfp4 && h >= 64U)) &&
+    if ((!speculative_enabled || config.is_qwen4_exp) &&
+        (h >= 512U || (any_mivfp4 && h >= 64U)) &&
         has_row_exact_metallib_ && t_domain_active() &&
         pretiled_qmv_t1_enabled()) {
       q5_high1_cache = acquire_q5_high1_cache(
@@ -2103,7 +2104,7 @@ public:
 
     reset();
 
-    if (!config.is_qwen4_exp && !speculative_enabled &&
+    if (!qwen4_needs_cpu_ple_staging() && !speculative_enabled &&
         !inspect_routes_enabled && !inspect_tensors_workspace &&
         feature_layers.empty() &&
         context.capabilities().profile.compute_icb_eligible) {
@@ -2130,8 +2131,9 @@ public:
         }
       }
     }
-    if (!config.is_qwen4_exp && !shared_primary_ && !inspect_routes_enabled &&
-        !inspect_tensors_workspace && workspace_rows_ >= 64U) {
+    if (!qwen4_needs_cpu_ple_staging() && !shared_primary_ &&
+        !inspect_routes_enabled && !inspect_tensors_workspace &&
+        workspace_rows_ >= 64U) {
       for (U32 slot_i = 0; slot_i < 2U; ++slot_i) {
         auto &pp = prefill_pipe_[slot_i];
         const U64 tok_bytes = mul(workspace_rows_, 4U);
@@ -2319,7 +2321,7 @@ public:
       }
     }
     if (speculative_enabled) {
-      for (U32 capacity : {1U, 2U, 3U, 4U, 8U}) {
+      for (U32 capacity : {1U, 2U, 3U, 4U, 5U, 8U}) {
         if (capacity > workspace_rows_ || capacity > max_context)
           break;
         verify_profiles.push_back(compile(capacity, true));
@@ -2360,13 +2362,13 @@ public:
       std::ranges::sort(envelopes);
       envelopes.erase(std::unique(envelopes.begin(), envelopes.end()),
                       envelopes.end());
-      for (U32 capacity : {1U, 2U, 3U, 4U, 8U}) {
+      for (U32 capacity : {1U, 2U, 3U, 4U, 5U, 8U}) {
         if (capacity > workspace_rows_ || capacity > max_active_env)
           break;
         for (const U32 envelope : envelopes) {
           if (envelope < capacity)
             continue;
-          if (capacity != 3U) {
+          if (capacity != 3U && capacity != 5U) {
             split_profiles.push_back(compile(capacity, false, true, envelope));
             ensure_profile_icb(context, split_profiles.back());
             if (batch_enabled) {
@@ -2527,7 +2529,8 @@ public:
         }
       }
 
-      if ((minference_enabled_ ||
+      if (!config.is_qwen4_exp &&
+          (minference_enabled_ ||
            (flash_nax_prefill_ && split_attention_enabled &&
             config.head_dim == 256)) &&
           max_context >= kMInferenceMinContextTokens) {
@@ -2769,6 +2772,13 @@ public:
     ~ScopedTdomOverride() { flag = prev; }
   };
 
+  [[nodiscard]] bool qwen4_needs_cpu_ple_staging() const noexcept {
+    if (!config.is_qwen4_exp || !ple_tokens.buffer)
+      return false;
+    return std::ranges::any_of(
+        blocks, [](const Block &b) { return b.ple && !b.ple_resident; });
+  }
+
   bool allow_tdom_t1() const noexcept {
     return !batch_enabled || tdom_batch_override_;
   }
@@ -2777,15 +2787,16 @@ public:
     const bool apple10 =
         context.capabilities().device_name.starts_with("Apple M5") ||
         context.capabilities().profile.probe.apple_gpu_family >= 10;
-    return t_domain_dispatch_enabled(!speculative_enabled && h >= 1024U &&
-                                     apple10);
+    return t_domain_dispatch_enabled(
+        (!speculative_enabled || config.is_qwen4_exp) && h >= 1024U &&
+        apple10);
   }
 
   bool resolve_pretiled_mxfp4_t1(const MaterializedWeightView &w, U32 t,
                                  Ref *out_codes = nullptr,
                                  Ref *out_scales = nullptr) const {
-    if (!(t == 1U && !speculative_enabled && allow_tdom_t1() &&
-          t_domain_active() && pretiled_qmv_t1_enabled() &&
+    if (!(t == 1U && (!speculative_enabled || config.is_qwen4_exp) &&
+          allow_tdom_t1() && t_domain_active() && pretiled_qmv_t1_enabled() &&
           !is_overridden(w) && w.format == "mxfp4_e2m1_g32_e8m0_v1" &&
           w.parent_shape.size() == 2 && w.row_count > 0 && h >= 512U &&
           w.in_features >= 512U && (w.in_features % 128U) == 0U)) {
@@ -2825,8 +2836,8 @@ public:
                                   bool *out_lane_v2 = nullptr) const {
     const U32 bits = affine_nax_bits(w.format);
     const U32 min_k = is_mivfp4_bits(bits) ? 64U : 512U;
-    if (!(t == 1U && !speculative_enabled && allow_tdom_t1() &&
-          t_domain_active() && pretiled_qmv_t1_enabled() &&
+    if (!(t == 1U && (!speculative_enabled || config.is_qwen4_exp) &&
+          allow_tdom_t1() && t_domain_active() && pretiled_qmv_t1_enabled() &&
           !is_overridden(w) && bits != 0U && w.parent_shape.size() == 2 &&
           w.row_count > 0 && h >= min_k && w.in_features >= min_k &&
           (w.in_features % 64U) == 0U)) {
@@ -9198,10 +9209,22 @@ public:
     embedding_lookup(e, embedding,
                      custom_token_ids.buffer ? custom_token_ids : token_ids,
                      hidden, zero, v, h);
-    if (config.is_qwen4_exp)
+    if (config.is_qwen4_exp) {
+      struct ScopedRefSwap {
+        Ref &slot;
+        Ref prev;
+        ScopedRefSwap(Ref &s, Ref v) noexcept : slot(s), prev(s) {
+          if (v.buffer)
+            slot = v;
+        }
+        ~ScopedRefSwap() { slot = prev; }
+      };
+      ScopedRefSwap swap_attn_pos{attention_positions, custom_attn_pos};
+      ScopedRefSwap swap_akv_pos{active_kv_positions, custom_active_kv_pos};
       qwen4_layers(e, verify, split, context_envelope,
                    custom_token_ids.buffer ? custom_token_ids : token_ids,
                    state_owner);
+    }
     const bool extract_last_row_head =
         !verify && !defer_sample &&
         (state_owner != nullptr || (!inspect_tensors_workspace && t > 8U));
@@ -12661,7 +12684,8 @@ public:
   }
 
   bool needs_long_ctx_prefill_profile(U32 count, U32 start_pos) const noexcept {
-    if (inspect_tensors_workspace || count < kFlashNaxPrefillMinTokens) {
+    if (config.is_qwen4_exp || inspect_tensors_workspace ||
+        count < kFlashNaxPrefillMinTokens) {
       return false;
     }
     const U32 end_pos = start_pos + count;
@@ -18297,7 +18321,7 @@ U32 QwenForward::ar_virtual_position() const noexcept {
 }
 bool QwenForward::can_pipeline_ar(
     const GpuSamplingOptions &sampling) const noexcept {
-  if (impl_->config.is_qwen4_exp)
+  if (impl_->qwen4_needs_cpu_ple_staging())
     return false;
   const auto &p = *impl_;
   if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_ASYNC_AR"))
@@ -18486,7 +18510,7 @@ void QwenForward::drain_ar_step(QwenAsyncArStep &&step) {
 }
 
 bool QwenForward::can_pipeline_prefill(std::size_t count) const noexcept {
-  if (impl_->config.is_qwen4_exp)
+  if (impl_->qwen4_needs_cpu_ple_staging())
     return false;
   const auto &p = *impl_;
   if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_ASYNC_PREFILL"))
@@ -19162,7 +19186,7 @@ QwenForwardResult QwenForward::verify(std::span<const U32> tokens,
 }
 
 bool QwenForward::can_enqueue_verify(std::size_t count) const noexcept {
-  if (impl_->config.is_qwen4_exp)
+  if (impl_->qwen4_needs_cpu_ple_staging())
     return false;
   const auto &p = *impl_;
   if (!p.speculative_enabled || p.pending_verify != 0U ||

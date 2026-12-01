@@ -341,7 +341,7 @@ void test_serve_config_toml_env_cli_and_legacy_shim() {
           "repo toml kv_dtype must be affine4_g128");
     check(cfg.prefix_cache_gb.has_value() && *cfg.prefix_cache_gb == 4.0,
           "repo toml prefix_cache_gb must be 4.0");
-    check(cfg.prefill_linear_mode == PrefillLinearMode::BFloat16 &&
+    check(cfg.prefill_linear_mode == PrefillLinearMode::Auto &&
               cfg.prefill_attention_mode == PrefillAttentionMode::ExactNax &&
               !cfg.prefill_sparse_minference && !cfg.prefill_cache_blend &&
               cfg.prefill_ane_mode == PrefillAneMode::Off &&

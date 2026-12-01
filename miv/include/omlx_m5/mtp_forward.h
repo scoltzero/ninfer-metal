@@ -63,7 +63,7 @@ public:
   static constexpr double kSpikeDamp = 0.25;
   static constexpr double kDefaultMarginalMs = 7.0;
   static constexpr double kHysteresis = 1.03;
-  static constexpr double kDefaultExitMargin = 1.15;
+  static constexpr double kDefaultExitMargin = 1.05;
   static constexpr std::uint32_t kExitStreak = 16;
   static constexpr std::uint32_t kExitConfirm = 16;
 
@@ -193,6 +193,7 @@ struct MtpPreparedProposal {
 class MtpForward final {
 public:
   static constexpr std::uint32_t kDefaultMaxDraftTokens = 4;
+  static constexpr std::uint32_t kDefaultQwen4MaxDraftTokens = 3;
   static constexpr std::uint32_t kMaxDraftTokens = 4;
   static constexpr std::uint32_t kMaxFoldTokens = 5;
 

@@ -24,6 +24,32 @@ void q4_stem(Encoder &e, Ref trunk, U32 rows, U32 mode, bool dynamic,
   norm(get("embed_out"), pre_fc_norm_embedding, get("stem_e"), h);
   norm(get("mtp_hyper"), pre_fc_norm_hidden, get("mtp_hc_norm"), w);
   emit_linear(e, fc_weight, get("stem_e"), get("hidden"), h, h, fixed);
+  const U32 batched_rows = rows * streams;
+  const bool can_batch_fc_hidden =
+      !dynamic && streams > 1U && batched_rows <= priming_cap &&
+      (!f16_row_scale.buffer ||
+       U64(batched_rows) * 4ULL <= f16_row_scale.bytes) &&
+      (!affine_nax_xs.buffer ||
+       U64(affine_nax_mp(batched_rows)) * U64(std::max(1U, h / 64U)) * 4ULL <=
+           affine_nax_xs.bytes) &&
+      (!fwht_scratch.buffer ||
+       U64(batched_rows) * U64(h) * 2ULL <= fwht_scratch.bytes) &&
+      U64(batched_rows) * U64((h + 31U) / 32U) * 4ULL <= get("sums").bytes;
+  if (can_batch_fc_hidden) {
+    // mtp_hc_norm is already contiguous [rows * streams, h]; project all HC
+    // streams in a single M = rows * streams GEMM instead of 4 serial loops.
+    emit_linear(e, fc_hidden, get("mtp_hc_norm"), get("mtp_hc_up"), h, h,
+                std::optional<U32>{batched_rows});
+    auto &tile = e.emit("qwen_forward", "qwen4_tile",
+                        {.width = U64(rows) * w}, {.width = 128},
+                        {get("hidden"), get("mtp_hyper")});
+    e.dynamic(tile, 2, words({rows, h, streams, 0}));
+    auto &add = e.emit("qwen_forward", "omlx_m5_forward_add",
+                       {.width = U64(rows) * w}, {.width = 128},
+                       {get("mtp_hyper"), get("mtp_hc_up")});
+    e.dynamic(add, 2, words({rows, w}));
+    return;
+  }
   for (U32 i = 0; i < streams; ++i) {
     const auto params = words({rows, h, streams, i});
     auto &g =

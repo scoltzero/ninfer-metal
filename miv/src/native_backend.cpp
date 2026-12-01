@@ -946,12 +946,15 @@ public:
     const bool embedded_mtp_present = has_mtp_weights(*artifact);
     bool mtp_enabled = resolve_mtp_enabled(
         options, embedded_mtp_present, ext_mtp_path.has_value(), speculative);
+    const std::uint32_t default_mtp_draft_tokens =
+        config.is_qwen4_exp ? MtpForward::kDefaultQwen4MaxDraftTokens
+                            : MtpForward::kDefaultMaxDraftTokens;
     const auto mtp_depth_policy =
         mtp_enabled
             ? resolve_mtp_depth_policy(
                   options, std::uint32_t(config.hidden_size),
                   MtpForward::kMaxDraftTokens,
-                  MtpForward::kDefaultMaxDraftTokens)
+                  default_mtp_draft_tokens)
             : MtpDepthPolicy{.max_draft_tokens = 0U, .fixed_depth = true};
     const std::uint32_t mtp_draft_tokens = mtp_depth_policy.max_draft_tokens;
     bool any_speculative = speculative || mtp_enabled;
@@ -2244,6 +2247,9 @@ public:
         .experts_per_token = std::uint32_t(config.num_experts_per_token),
         .gpu_cores = silicon_tuning.gpu_cores,
         .bandwidth_scale_vs_ultra = silicon_tuning.bandwidth_scale_vs_ultra,
+        .is_qwen4_exp = config.is_qwen4_exp,
+        .qsa_kv_budget =
+            config.is_qwen4_exp ? std::uint32_t(config.indexer_budget) : 0U,
     });
     auto priority_mode = ContendedPrefillScheduler::PriorityMode::Balanced;
     if (const auto pit = options.path_overrides.find("concurrent_priority");
@@ -2254,11 +2260,17 @@ public:
         priority_mode = ContendedPrefillScheduler::PriorityMode::Decode;
       }
     }
-    // The 48-layer HC/512-expert graph can exceed the Metal command-buffer
-    // deadline in a single 1024-row prefill. Keep each submission bounded while
-    // still unlocking wide BM32/BM64 NAX MoE and W4A8 prefill tiles.
-    if (config.is_qwen4_exp)
-      configured_prefill_chunk_size = 256;
+    // Raise qwen4_exp 512-expert prefill chunks to 1024 (2048 on >=64c Ultra in
+    // Performance workspace mode) so MoE weight reads amortize across 20..40
+    // tokens/expert in the W4A8 compute-bound regime while staying well within
+    // Metal command-buffer deadlines.
+    if (config.is_qwen4_exp) {
+      configured_prefill_chunk_size =
+          (silicon_tuning.gpu_cores >= 64U &&
+           workspace_mode == PrefillWorkspaceMode::Performance)
+              ? 2048U
+              : 1024U;
+    }
     if (const auto cit = options.path_overrides.find("chunked_prefill");
         cit != options.path_overrides.end()) {
       chunked_prefill_enabled = (cit->second != "off");
@@ -4722,9 +4734,12 @@ private:
   static constexpr bool kProgramHasAsyncVerify = requires(
       ProgT &prog, std::span<const std::uint32_t> toks,
       const GpuSamplingOptions &samp) {
-    static_cast<bool>(prog.can_enqueue_verify(toks, samp));
-    prog.finish_verify(prog.enqueue_verify(toks, samp));
+    static_cast<bool>(prog.can_enqueue_verify(toks.size()));
+    prog.finish_verify(prog.enqueue_verify(toks, samp),
+                       std::uint32_t(toks.size()));
   };
+  static_assert(kProgramHasAsyncVerify<QwenForward>,
+                "QwenForward must satisfy kProgramHasAsyncVerify");
 
   template <class ProgT>
   bool try_pipelined_verify_and_select(
@@ -4790,7 +4805,7 @@ private:
     if constexpr (kProgramHasAsyncVerify<ProgT>) {
       if (owner_.active_occupied_count() == 1U && verifier() != nullptr &&
           verifier()->can_enqueue_select(true) &&
-          prog.can_enqueue_verify(input, sampling_)) {
+          prog.can_enqueue_verify(input.size())) {
         const auto verify_pos = prog.position();
         std::optional<TargetGpuPendingSelect> pend_sel;
         step_ = cost.measure(RoundCostRecorder::verify, [&] {
@@ -4801,13 +4816,15 @@ private:
                 verifier()->enqueue_select(steps, sampling_, verify_pos, true));
           } catch (...) {
             try {
-              (void)prog.finish_verify(std::move(pend_ver));
+              (void)prog.finish_verify(std::move(pend_ver),
+                                       std::uint32_t(input.size()));
             } catch (...) {
             }
             prog.abort_verify();
             throw;
           }
-          return prog.finish_verify(std::move(pend_ver));
+          return prog.finish_verify(std::move(pend_ver),
+                                    std::uint32_t(input.size()));
         });
         if (cancelled_->load(std::memory_order_acquire)) {
           if (pend_sel->async_icb) {

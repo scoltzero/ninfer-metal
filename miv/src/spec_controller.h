@@ -129,6 +129,8 @@ struct SpecControllerConfig {
   std::uint32_t max_batch_verify_tokens = 48;
   std::uint32_t gpu_cores = 64;
   double bandwidth_scale_vs_ultra = 1.0;
+  bool is_qwen4_exp = false;
+  std::uint32_t qsa_kv_budget = 0;
 };
 
 struct SpecSlotQuery {
@@ -158,7 +160,14 @@ public:
   explicit AdaptiveSpecController(const SpecControllerConfig &cfg = {})
       : cfg_(cfg), slots_(std::max<std::size_t>(1, cfg.max_slots)) {
     const bool is_moe = cfg_.num_experts > 0 && cfg_.experts_per_token > 0;
-    if (is_moe) {
+    if (cfg_.is_qwen4_exp) {
+      // Priors calibrated to Qwen3.8-Flash-Next (180B-A6.04B, 512x10 MoE +
+      // 36L GDN + 12L QSA + 4-stream HC) on Apple M5 Ultra.
+      ema_ar_base_ms_ = 5.5;
+      ema_draft_base_ms_ = 0.60;
+      ema_draft_tok_ms_ = 0.45;
+      ema_commit_ms_ = 0.25;
+    } else if (is_moe) {
       // Priors calibrated from M5 Ultra 35B-A3B + parallel block-diffusion DFlash2:
       // DFlash2 proposes all K<=7 tokens in ONE BM=8 NAX forward + ~0.03ms/tok selector.
       ema_ar_base_ms_ = 7.7;
@@ -490,7 +499,11 @@ public:
       if (k > 0)
         ++active_drafts;
       const double row_tiles = double((w + 15u) / 16u);
-      kv_ms += (double(queries[i].context_tokens) / 1024.0) * kv_unit_ms * row_tiles;
+      const std::uint32_t eff_ctx =
+          (cfg_.qsa_kv_budget > 0U)
+              ? std::min(queries[i].context_tokens, cfg_.qsa_kv_budget)
+              : queries[i].context_tokens;
+      kv_ms += (double(eff_ctx) / 1024.0) * kv_unit_ms * row_tiles;
     }
 
     const double draft_ms =
@@ -534,12 +547,16 @@ private:
     const bool is_moe = cfg_.num_experts > 0 && cfg_.experts_per_token > 0;
     if (!is_moe)
       return nax_band_factor(total_m);
-    // MoE: ~40% shared/attention/router + ~60% routed expert weights at M=1.
+    // MoE: ~40% shared/attention/router + ~60% routed expert weights at M=1
+    // for 256x8 models; Qwen4 (512x10 + 36L GDN + HC + QSA + lm_head) is
+    // ~70% non-routed / ~30% routed expert traffic (1.327 GB / 4.444 GB).
     // Expert weight bytes scale directly with unique routed experts U(M) / top_k.
     const double u_m = expected_unique_experts(
         cfg_.num_experts, cfg_.experts_per_token, total_m);
     const double expert_ratio = u_m / double(cfg_.experts_per_token);
-    return 0.40 * nax_band_factor(total_m) + 0.60 * expert_ratio;
+    const double routed_share = cfg_.is_qwen4_exp ? 0.30 : 0.60;
+    return (1.0 - routed_share) * nax_band_factor(total_m) +
+           routed_share * expert_ratio;
   }
 
   [[nodiscard]] double evaluate_batch_goodput(

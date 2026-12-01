@@ -1956,6 +1956,7 @@ void test_default_config_auto_discovery_tilde_and_auto_spec() {
           "--no-default-config should skip default config discovery");
     check(bare.max_concurrency == 1 && bare.max_context == 32768 &&
               bare.kv_dtype == "bf16" &&
+              bare.prefill_linear_mode == PrefillLinearMode::Auto &&
               bare.spec_backend == SpeculativeBackend::none &&
               !bare.spec_backend_auto,
           "--no-default-config did not preserve bare compiled defaults");
@@ -1980,7 +1981,7 @@ void test_default_config_auto_discovery_tilde_and_auto_spec() {
               auto_cfg.prefix_cache_gb.has_value() &&
               *auto_cfg.prefix_cache_gb == 4.0 &&
               auto_cfg.sampling_contract == "position_coupled_v1" &&
-              auto_cfg.prefill_linear_mode == PrefillLinearMode::BFloat16 &&
+              auto_cfg.prefill_linear_mode == PrefillLinearMode::Auto &&
               auto_cfg.prefill_attention_mode ==
                   PrefillAttentionMode::ExactNax &&
               !auto_cfg.prefill_sparse_minference &&

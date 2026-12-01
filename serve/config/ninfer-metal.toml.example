@@ -104,9 +104,10 @@ rope_yarn_mscale = 0.0
 
 # Strictly orthogonal prefill execution switches (independent; never mutually exclusive):
 # Prefill dense linear GEMM precision route:
-#   "bf16" - Exact W4A16 (default)
+#   "auto" - Auto-selects W4A8 on MIVFP4/MIVFP4e models, BF16 elsewhere (default)
+#   "bf16" - Exact W4A16
 #   "w4a8" - Universal A8 INT8 prefill (MXFP4 & oQ4e)
-prefill_linear_mode = "bf16"
+prefill_linear_mode = "auto"
 # Prefill full-attention kernel route: "exact_nax" | "sage2"
 prefill_attention_mode = "exact_nax"
 # Independent sub-switch under sage2: off = dense full-receptive-field Sage2, on = dynamic block-sparse Sage2 + MInference
