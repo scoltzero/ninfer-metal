@@ -5501,7 +5501,8 @@ public:
       std::optional<ChunkAttentionRoute> attn_route_override = std::nullopt,
       Ref custom_active_kv_pos = {},
       std::vector<std::pair<U64, U32>> *active_kv_patches = nullptr,
-      Ref custom_rope_yarn_table = {}) {
+      Ref custom_rope_yarn_table = {}, const Impl *state_owner = nullptr,
+      bool interleave_qsa_index = false) {
     const auto &c = config;
     const bool exact_attention =
         attention_policy == omlx::m5::AttentionNumericPolicy::RowExactV1;
@@ -5568,6 +5569,14 @@ public:
         !inspect_tensors_workspace &&
         (!qsa_affine || c.head_dim == 256 || c.head_dim == 128);
     if (c.is_qwen4_exp) {
+      // Interleave QSA indexer body between QKV projection and qk_rope_kv_append:
+      // Wave 1 (index_qk_proj + attn_qkv) and Wave 2 (qsa_index_body +
+      // qwen4_qk_rope_kv_append) share barriers cleanly (-12..-24 ICB barriers
+      // across 12 QSA layers with zero math change).
+      if (interleave_qsa_index) {
+        qsa_index_body(e, block, state_block,
+                       state_owner ? *state_owner : *this);
+      }
       U64 off_post = 0;
       if (fuse_qwen4_qk_kv) {
         // Short-ctx and long-ctx QSA both route through QSA's own vectorized
@@ -5917,6 +5926,11 @@ public:
           if (kv_pos_patches)
             kv_pos_patches->emplace_back(off_app, 4U);
         }
+      }
+
+      if (interleave_qsa_index) {
+        qsa_index_taps(e, block, state_block,
+                       state_owner ? *state_owner : *this);
       }
 
       // 1. Short/Mid Context Prefill (end_pos <= indexer_budget, T >= 16):
@@ -6682,7 +6696,7 @@ public:
         attn_route_override,
         custom_active_kv_pos.buffer ? custom_active_kv_pos
                                     : active_kv_positions,
-        nullptr, slot_yarn_ref);
+        nullptr, slot_yarn_ref, state_owner, config.is_qwen4_exp);
     e.mark_sublayer("linear_attn_o", U16(block.layer_index));
     if (input_is_a4 &&
         try_linear_w4a4_base(e, block.get("attention_o"), mixer, delta, h, q)) {

@@ -521,19 +521,46 @@ void ple_layer(Encoder &e, const Block &b, const Block &sb, const Impl &so,
   e.dynamic(conv_cmd, 5, words({t, 0, w, taps, dilation, ring}), 0, 1);
 }
 
-void qsa_index(Encoder &e, const Block &b, const Block &sb, const Impl &so) {
+Ref qsa_index_done_buf_{};
+
+void qsa_index_proj(Encoder &e, const Block &b, const Block &sb) {
   if (!sb.index_raw.buffer)
     return;
-  const U32 t = e.profile.capacity, nh = config.indexer_n_heads,
-            d = config.indexer_head_dim;
+  const U32 nh = config.indexer_n_heads, d = config.indexer_head_dim;
   linear(e, b.get("index_index_qk_proj"), norm, index_qk, (nh + 1) * d, h);
-  emit_qwen4_index(e, config, max_context, t, index_qk, sb.index_raw,
+}
+
+void qsa_index_body(Encoder &e, const Block &b, const Block &sb,
+                    const Impl &so) {
+  if (!sb.index_raw.buffer)
+    return;
+  const U32 t = e.profile.capacity, d = config.indexer_head_dim;
+  Ref idx_done{};
+  if (t == 1U && config.indexer_n_heads == 4 && d == 128 &&
+      std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") == nullptr) {
+    if (!qsa_index_done_buf_.buffer) {
+      auto dbuf = std::make_unique<MetalBuffer>(context.make_buffer(64ULL));
+      dbuf->zero();
+      qsa_index_done_buf_ = Ref{dbuf.get(), 0, 64ULL};
+      buffers.push_back(std::move(dbuf));
+    }
+    idx_done = qsa_index_done_buf_;
+  }
+  emit_qwen4_index(e, config, so.max_context, t, index_qk, sb.index_raw,
                    sb.index_pooled, direct(b.get("index_q_layernorm"), d),
                    direct(b.get("index_k_layernorm"), d), index_query,
                    index_scores, index_selected, 0, 1,
-                   rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{});
+                   rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{},
+                   idx_done);
+}
+
+void qsa_index_taps(Encoder &e, const Block &b, const Block &sb,
+                    const Impl &so) {
+  if (!sb.index_raw.buffer || !so.index_taps.buffer)
+    return;
+  const U32 t = e.profile.capacity;
   for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
-    if (feature_layers[tap] != b.layer_index || !so.index_taps.buffer)
+    if (feature_layers[tap] != b.layer_index)
       continue;
     const U32 topk = config.indexer_budget / config.indexer_compress_ratio;
     Ref out{so.index_taps.buffer, U64(tap) * topk * 4, U64(topk) * 4};
@@ -591,7 +618,8 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
             &b.get("attn_block_inject_weight"), pending, q4_w4a8, &hc_in_up,
             &inj_slot);
     if (b.type == LayerType::full_attention) {
-      qsa_index(e, b, sb, so);
+      e.mark_sublayer("linear_attn_qkv", U16(b.layer_index));
+      qsa_index_proj(e, b, sb);
       attention(e, b, split, envelope, false, {}, nullptr, std::nullopt,
                 q4_w4a8, std::nullopt, q4_w4a4, {}, state_owner);
     } else
