@@ -179,9 +179,35 @@ python3 packer/m5_artifact.py inspect-source --source /path/to/model --json
 # 重排已有 oQ / MXFP4 / BF16 / FP16 模型为 .miv v2
 python3 packer/m5_artifact.py convert --source /path/to/model --output /path/to/model/model.miv --source-repo org/model --nax-pretile
 
-# 将 BF16 / FP16 / FP8 编码量化为 mivfp4e（或无损转码 MXFP4 / NVFP4）
-python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir /path/to/out-mivfp4e --tier mivfp4e
+# 将 BF16 / FP16 / FP8 编码量化为 mivfp4e（可同步转换伴随 DFlash2 草稿模型）
+python3 encoder/m5_mivfp4_quantize.py \
+  --source /path/to/bf16-or-fp8 \
+  --output-dir /path/to/out-mivfp4e \
+  --tier mivfp4e \
+  --dflash2-dir /path/to/raw-dflash2 \
+  --dflash2-quant q8   # 可选 bf16 | q8 | mivfp4
 ```
+
+> [!IMPORTANT]
+> **MIVFP4e 选择 DFlash2 草稿模型必读：SpinQuant `R₁` 配对说明**
+>
+> **开启 SpinQuant 后（`MIVFP4e` / `MIVFP4` 闭环校准默认开启），DFlash2 草稿必须使用这份主模型量化时实际生成的旋转矩阵 `R₁`。主模型和草稿可以分开制作，顺序上的要求是先有主模型的 `R₁`，再用它转换草稿。** 无论草稿选择 **BF16**、**Q8** 还是 **MIVFP4**，都必须遵循这条规则：
+>
+> 1. **主模型和草稿一起量化（最省心）**：在 `MIV.app` 量化页开启闭环校准后，于 **「伴随 DFlash2 草稿模型」** 处选择对应的原始草稿目录（或在命令行传 `--dflash2-dir`），编码器会把主模型刚算出的同一份 `R₁` 直接用于草稿，无需手工配对。
+> 2. **主模型已经量好，后来才补草稿**：保留主模型目录里的 `miv_rotation_basis.safetensors` 文件；转换**原始 DFlash2 权重**时，只需传入 `--rotation-basis <主模型目录>` 即可，不需要重跑主模型：
+>    ```bash
+>    python3 encoder/m5_mivfp4_quantize.py \
+>      --source /path/to/raw-dflash2 \
+>      --output-dir /path/to/out-dflash2-q8 \
+>      --dflash2-quant q8 \
+>      --rotation-basis /path/to/out-mivfp4e
+>    ```
+>    *（`--dflash2-quant` 可按需填 `bf16`、`q8` 或 `mivfp4`；`--rotation-basis` 既可传主模型目录，也可直接传 `miv_rotation_basis.safetensors` 文件路径。）*
+> 3. **先在 App 里单独打包了草稿**：App 里的独立草稿打包入口（面向 `oQ4e` / `MXFP4` 等未旋转主模型）**默认跳过 `R₁`**。后来再量化主模型时，此前已经打包好的草稿**不会自动更新**。如果要配这份开启 SpinQuant 的主模型，需要从**原始草稿权重**出发，按上面第 2 条用该主模型的 `R₁` 重新转换。
+>
+> **下载第三方成品时的提醒**：**底模名称相同、量化档位相同、能够成功加载，都不足以证明旋转矩阵 `R₁` 匹配。** 当前加载器在加载草稿时还没有核对主模型与草稿之间的 `R₁` 指纹。如果两者是一起量化的，可以将手里草稿 `model.miv` 的 SHA-256（`shasum -a 256 model.miv`）与主模型目录中转换报告 `model.miv.conversion.json` 里的 `companion_dflash2.artifact_sha256` 进行对照确认。
+>
+> **关于 Heretic**：直接修改已有 `MIVFP4e` 包会保留原 `R₁`，原配草稿可以直接沿用；如果是从 BF16 经 Heretic 处理后再重新量化出新的 `MIVFP4e`，则应以新主模型目录里的 `miv_rotation_basis.safetensors` 为准来重新转换草稿。
 
 ### 3. 启动 `serve/` 或 `MIV.app`
 

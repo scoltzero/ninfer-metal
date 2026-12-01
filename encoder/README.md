@@ -21,12 +21,21 @@
 ## Common Commands
 
 ```bash
-# Quantize BF16 / FP16 / FP8 -> mivfp4e (default recommended)
+# Quantize BF16 / FP16 / FP8 -> mivfp4e (optionally converting a companion DFlash2 draft together)
 python3 encoder/m5_mivfp4_quantize.py \
   --source /path/to/bf16-or-fp8-model \
   --output-dir /path/to/output-mivfp4e \
   --tier mivfp4e \
-  --closed-loop
+  --closed-loop \
+  --dflash2-dir /path/to/raw-dflash2 \
+  --dflash2-quant q8   # bf16 | q8 | mivfp4
+
+# Convert a standalone DFlash2 draft later using an existing target model's SpinQuant R1
+python3 encoder/m5_mivfp4_quantize.py \
+  --source /path/to/raw-dflash2 \
+  --output-dir /path/to/output-dflash2-q8 \
+  --dflash2-quant q8 \
+  --rotation-basis /path/to/output-mivfp4e
 ```
 
 On an Apple Silicon Mac with the Xcode Metal toolchain installed, the optional Metal encoder fits Gaussian codes and scales for weight-only matrices, including the routed expert banks. The calibration, activation-weighted GPTQ/MACaQ, and Engram g32 fitting use the selected quantization recipe. Qwen4's four-stream hyper-connections skip the global SpinQuant R1 rotation and retain local FWHT-64 on eligible projections. Each accelerated matrix is sampled against the NumPy reference. The conversion report records the number of checked groups and any matrices that used the reference fallback.
@@ -40,5 +49,8 @@ python3 encoder/m5_mivfp4_quantize.py \
   --tier mivfp4e --closed-loop --preserve-mtp --nax-pretile \
   --metal-encoder-dir /path/to/encoder-tools
 ```
+
+> [!IMPORTANT]
+> **SpinQuant `R₁` Pairing for DFlash2 Drafts (`BF16` / `Q8` / `MIVFP4`)**: When SpinQuant is enabled (`--closed-loop` on, default), a DFlash2 draft must use the exact `R₁` matrix saved in the target model's `miv_rotation_basis.safetensors` (either quantized together via `--dflash2-dir` / MIV.app's **Companion DFlash2 Draft**, or converted later from raw draft weights with `--rotation-basis <target-model-dir>`). Standalone DFlash2 packing in `MIV.app` skips `R₁` by default and is not auto-updated if you quantize a target later. Because the runtime loader does not yet verify an `R₁` fingerprint between target and draft, verify third-party jointly-quantized drafts by matching the draft `model.miv` SHA-256 against `companion_dflash2.artifact_sha256` in the target's `model.miv.conversion.json`.
 
 > Legacy path `miv/tools/m5_mivfp4_quantize.py` remains as a thin compatibility forwarding shim.
