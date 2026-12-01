@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -723,10 +724,65 @@ void read_exact_at(int fd, std::uint64_t offset, std::span<std::byte> dest) {
   }
 }
 
+struct VerifyProgressReporter {
+  ArtifactModel::ByteProgressCallback cb;
+  std::uint64_t total_bytes = 0;
+  std::atomic<std::uint64_t> done_bytes{0};
+  std::atomic<std::int64_t> last_emit_ns{0};
+  std::mutex emit_mutex;
+
+  static std::int64_t now_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
+  void emit_start() {
+    if (!cb || total_bytes == 0) {
+      return;
+    }
+    last_emit_ns.store(now_ns(), std::memory_order_relaxed);
+    cb(0, total_bytes);
+  }
+
+  void add_bytes(std::uint64_t delta) {
+    if (!cb || delta == 0 || total_bytes == 0) {
+      return;
+    }
+    const std::uint64_t done =
+        std::min(done_bytes.fetch_add(delta, std::memory_order_relaxed) + delta,
+                 total_bytes);
+    const std::int64_t now = now_ns();
+    constexpr std::int64_t kIntervalNs = 80'000'000LL; // 80ms
+    const std::int64_t prev = last_emit_ns.load(std::memory_order_relaxed);
+    if (now - prev < kIntervalNs) {
+      return;
+    }
+    std::scoped_lock lock(emit_mutex);
+    if (now - last_emit_ns.load(std::memory_order_relaxed) < kIntervalNs) {
+      return;
+    }
+    last_emit_ns.store(now, std::memory_order_relaxed);
+    const std::uint64_t latest =
+        std::min(done_bytes.load(std::memory_order_relaxed), total_bytes);
+    cb(std::max(done, latest), total_bytes);
+  }
+
+  void emit_done() {
+    if (!cb || total_bytes == 0) {
+      return;
+    }
+    std::scoped_lock lock(emit_mutex);
+    done_bytes.store(total_bytes, std::memory_order_relaxed);
+    cb(total_bytes, total_bytes);
+  }
+};
+
 void verify_object_payload(const std::byte *payload_base,
                            const ArtifactObject &object, int fd,
                            uint64_t file_offset,
-                           std::vector<std::byte> &scratch) {
+                           std::vector<std::byte> &scratch,
+                           VerifyProgressReporter *reporter = nullptr) {
   const bool single_exact_plane =
       object.planes.size() == 1 &&
       object.planes.front().offset == object.object_offset &&
@@ -737,6 +793,8 @@ void verify_object_payload(const std::byte *payload_base,
   }
   std::string first_plane_sha256;
   std::uint64_t cursor = object.object_offset;
+  constexpr std::uint64_t kProgressBatchBytes = 4ULL << 20;
+  std::uint64_t pending_progress_bytes = 0;
   for (const auto &plane : object.planes) {
     if (object_hasher.has_value() && plane.offset > cursor) {
       object_hasher->update(
@@ -763,6 +821,17 @@ void verify_object_payload(const std::byte *payload_base,
       }
       offset += chunk_len;
       remaining -= chunk_len;
+      if (reporter != nullptr) {
+        pending_progress_bytes += chunk_len;
+        if (pending_progress_bytes >= kProgressBatchBytes) {
+          reporter->add_bytes(pending_progress_bytes);
+          pending_progress_bytes = 0;
+        }
+      }
+    }
+    if (reporter != nullptr && pending_progress_bytes > 0) {
+      reporter->add_bytes(pending_progress_bytes);
+      pending_progress_bytes = 0;
     }
     auto plane_sha = plane_hasher.finish_hex();
     if (crc != plane.crc32 || plane_sha != plane.sha256) {
@@ -782,10 +851,10 @@ void verify_object_payload(const std::byte *payload_base,
   }
 }
 
-void verify_objects_parallel(const std::byte *payload_base,
-                             const std::vector<ArtifactObject> &objects,
-                             std::uint64_t payload_bytes, int fd,
-                             uint64_t file_offset) {
+void verify_objects_parallel(
+    const std::byte *payload_base, const std::vector<ArtifactObject> &objects,
+    std::uint64_t payload_bytes, int fd, uint64_t file_offset,
+    ArtifactModel::ByteProgressCallback progress_cb = {}) {
   // Keep the entire SSD embedding table out of the process working set, even
   // for the first checksum pass on a cold model.
   if (!std::ranges::any_of(objects, [](const auto &o) {
@@ -795,6 +864,21 @@ void verify_objects_parallel(const std::byte *payload_base,
   if (objects.empty()) {
     return;
   }
+  std::uint64_t total_plane_bytes = 0;
+  for (const auto &object : objects) {
+    for (const auto &plane : object.planes) {
+      total_plane_bytes += plane.bytes;
+    }
+  }
+  VerifyProgressReporter reporter;
+  VerifyProgressReporter *reporter_ptr = nullptr;
+  if (progress_cb) {
+    reporter.cb = std::move(progress_cb);
+    reporter.total_bytes =
+        total_plane_bytes > 0 ? total_plane_bytes : payload_bytes;
+    reporter_ptr = &reporter;
+    reporter.emit_start();
+  }
   const std::size_t hw = std::max(1U, std::thread::hardware_concurrency());
   const std::size_t workers =
       (objects.size() < 2 || payload_bytes < (4ULL << 20))
@@ -803,7 +887,11 @@ void verify_objects_parallel(const std::byte *payload_base,
   if (workers <= 1) {
     std::vector<std::byte> scratch;
     for (const auto &object : objects) {
-      verify_object_payload(payload_base, object, fd, file_offset, scratch);
+      verify_object_payload(payload_base, object, fd, file_offset, scratch,
+                            reporter_ptr);
+    }
+    if (reporter_ptr != nullptr) {
+      reporter_ptr->emit_done();
     }
     return;
   }
@@ -823,7 +911,7 @@ void verify_objects_parallel(const std::byte *payload_base,
       }
       try {
         verify_object_payload(payload_base, objects[idx], fd, file_offset,
-                              scratch);
+                              scratch, reporter_ptr);
       } catch (...) {
         std::scoped_lock lock(err_mutex);
         if (idx < captured_idx) {
@@ -847,6 +935,9 @@ void verify_objects_parallel(const std::byte *payload_base,
   }
   if (captured) {
     std::rethrow_exception(captured);
+  }
+  if (reporter_ptr != nullptr) {
+    reporter_ptr->emit_done();
   }
 }
 
@@ -1226,15 +1317,19 @@ ArtifactModel::~ArtifactModel() = default;
 
 const std::filesystem::path &ArtifactModel::path() const { return impl_->path; }
 const ArtifactSummary &ArtifactModel::summary() const { return impl_->summary; }
-void ArtifactModel::verify_payload() {
+void ArtifactModel::verify_payload(ByteProgressCallback progress_cb) {
   if (impl_->summary.payload_verified) {
+    if (progress_cb && impl_->summary.payload_bytes > 0) {
+      progress_cb(impl_->summary.payload_bytes, impl_->summary.payload_bytes);
+    }
     return;
   }
   impl_->file.advise_sequential(true);
   const auto *payload_base = impl_->file.data() + impl_->summary.payload_offset;
   verify_objects_parallel(
       payload_base, impl_->objects, impl_->summary.payload_bytes,
-      impl_->file.descriptor(), impl_->summary.payload_offset);
+      impl_->file.descriptor(), impl_->summary.payload_offset,
+      std::move(progress_cb));
   impl_->file.advise_sequential(false);
   impl_->summary.payload_verified = true;
 }

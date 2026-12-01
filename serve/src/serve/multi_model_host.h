@@ -9,8 +9,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -18,6 +20,20 @@
 #include <vector>
 
 namespace omlx::m5::serve {
+
+struct ModelTransitionState {
+  std::string id;
+  std::string api_alias;
+  std::string model_dir;
+  std::string state;            // "loading" | "unloading" | "failed"
+  std::string phase;            // "preparing" | "verifying" | "uploading" | "initializing" | "draft_verifying" | "draft_uploading" | "unloading"
+  std::uint64_t bytes_done = 0;
+  std::uint64_t bytes_total = 0;
+  double progress = 0.0;        // 0.0 ... 1.0
+  double bytes_per_second = 0.0;
+  std::string error;
+  std::int64_t updated_at_ms = 0;
+};
 
 struct ModelInstance {
   std::string id;
@@ -102,7 +118,20 @@ public:
   void update_contention_hints();
 
   // Unloads a resident model cleanly, releasing its EngineRouter and GPU memory.
-  bool unload_model(std::string_view model_id);
+  bool unload_model(std::string_view model_id, bool force = false);
+
+  // Live in-flight model load/unload/failure transitions (for /health & UI progress).
+  [[nodiscard]] std::vector<ModelTransitionState> transitions() const;
+  [[nodiscard]] std::optional<ModelTransitionState>
+  find_transition(std::string_view model_id) const;
+
+  // Schedules asynchronous hot-load or hot-unload on the host's serial
+  // lifecycle worker thread without stopping the HTTP server or other models.
+  ModelTransitionState start_async_load(ModelServeConfig model_cfg,
+                                        ProviderRegistry registry,
+                                        bool replace_existing = false);
+  ModelTransitionState start_async_unload(std::string_view model_id,
+                                          bool force = false);
 
   // Records recent activity for a model so idle_timeout does not evict it early.
   void touch_model_activity(std::string_view model_id);
@@ -115,7 +144,21 @@ public:
   void stop_all();
 
 private:
+  struct LifecycleJob {
+    enum class Kind { Load, Unload };
+    Kind kind = Kind::Load;
+    ModelServeConfig model_cfg;
+    ProviderRegistry registry;
+    std::string model_id;
+    bool replace_existing = false;
+    bool force = false;
+  };
+
   std::uint64_t compute_model_load_budget(const ModelServeConfig &model_cfg);
+  void set_transition_state(ModelTransitionState state);
+  void clear_transition_state(std::string_view model_id);
+  void ensure_lifecycle_worker_locked();
+  void lifecycle_worker_loop();
   void idle_reaper_loop();
 
   std::uint64_t total_memory_budget_bytes_ = 0;
@@ -124,6 +167,15 @@ private:
   std::unordered_map<std::string, std::shared_ptr<ModelInstance>> models_by_id_;
   std::unordered_map<std::string, std::int64_t> last_activity_epoch_s_;
   std::vector<std::shared_ptr<ModelInstance>> model_order_;
+
+  mutable std::mutex transitions_mutex_;
+  std::unordered_map<std::string, ModelTransitionState> transitions_;
+  std::vector<std::string> transition_order_;
+
+  std::mutex lifecycle_mutex_;
+  std::condition_variable lifecycle_cv_;
+  std::deque<LifecycleJob> lifecycle_queue_;
+  std::thread lifecycle_thread_;
 
   std::mutex coord_mutex_;
   std::unordered_map<std::string, bool> last_contended_hint_;

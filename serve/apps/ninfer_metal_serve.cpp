@@ -187,7 +187,7 @@ int main(int argc, char **argv) {
                 << config.idle_timeout_seconds << "s\n";
     }
 
-    omlx::m5::serve::ServeHttpServer http_server(config, host);
+    omlx::m5::serve::ServeHttpServer http_server(config, host, registry);
     const int bound_port = http_server.bind();
 
     // Signal self-pipe so SIGINT / SIGTERM cleanly stops HTTP + all backends.

@@ -853,6 +853,8 @@ std::string to_lower_ascii(std::string s) {
 struct ServeHttpServer::Impl {
   ServeConfig config;
   std::shared_ptr<MultiModelHost> host_;
+  ProviderRegistry registry_;
+  std::string admin_token_;
   std::string primary_model_id;
   std::int64_t created_ts = unix_timestamp_now();
   httplib::Server server;
@@ -862,8 +864,13 @@ struct ServeHttpServer::Impl {
   std::string aux_host;
   int aux_port = 0;
 
-  Impl(ServeConfig cfg, std::shared_ptr<MultiModelHost> host)
-      : config(std::move(cfg)), host_(std::move(host)) {
+  Impl(ServeConfig cfg, std::shared_ptr<MultiModelHost> host,
+       ProviderRegistry registry = {})
+      : config(std::move(cfg)), host_(std::move(host)),
+        registry_(std::move(registry)) {
+    if (const char *tok = std::getenv("MIV_ADMIN_TOKEN"); tok && *tok) {
+      admin_token_ = tok;
+    }
     if (host_ == nullptr || (!config.allow_empty && host_->model_count() == 0)) {
       throw std::invalid_argument(
           "ServeHttpServer requires a MultiModelHost with at least one model");
@@ -1231,8 +1238,35 @@ struct ServeHttpServer::Impl {
                    "Authorization, Content-Type, x-api-key, anthropic-version");
   }
 
+  static bool constant_time_equals(std::string_view a,
+                                   std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+      return false;
+    }
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    }
+    return diff == 0;
+  }
+
+  bool authorize_admin_request(const httplib::Request &req,
+                               httplib::Response &res) const {
+    if (!admin_token_.empty()) {
+      const auto presented = req.get_header_value("X-MIV-Admin-Token");
+      if (constant_time_equals(presented, admin_token_)) {
+        return true;
+      }
+      write_openai_error(res, 401, "Invalid or missing admin token",
+                         "authentication_error", "invalid_admin_token");
+      return false;
+    }
+    return authorize_request(req, res, /*allow_inference_bypass=*/false);
+  }
+
   bool authorize_request(const httplib::Request &req,
-                         httplib::Response &res) const {
+                         httplib::Response &res,
+                         bool allow_inference_bypass = true) const {
     const auto auth = req.get_header_value("Authorization");
     const auto x_api_key = req.get_header_value("x-api-key");
     auto matches = [&auth, &x_api_key](const std::string &key) {
@@ -1249,7 +1283,8 @@ struct ServeHttpServer::Impl {
         const auto &keys = rules.at("keys");
         if (!keys.is_array()) throw std::invalid_argument("invalid key list");
         if (mode == "open") return true;
-        if (mode == "inference" && (req.method == "POST" || req.path == "/v1/models")) return true;
+        if (allow_inference_bypass && mode == "inference" &&
+            (req.method == "POST" || req.path == "/v1/models")) return true;
         if (mode != "required" && mode != "inherit" && mode != "inference")
           throw std::invalid_argument("unknown access policy");
         const auto &effective = master.empty() ? config.api_key : master;
@@ -1300,7 +1335,11 @@ struct ServeHttpServer::Impl {
             res.status = 204;
             return httplib::Server::HandlerResponse::Handled;
           }
-          if (req.path.starts_with("/v1/") && !authorize_request(req, res)) {
+          if (req.path == "/v1/models/load" || req.path == "/v1/models/unload") {
+            if (!authorize_admin_request(req, res)) {
+              return httplib::Server::HandlerResponse::Handled;
+            }
+          } else if (req.path.starts_with("/v1/") && !authorize_request(req, res)) {
             return httplib::Server::HandlerResponse::Handled;
           }
           return httplib::Server::HandlerResponse::Unhandled;
@@ -1476,6 +1515,16 @@ struct ServeHttpServer::Impl {
                   handle_anthropic_count_tokens(req, res);
                 });
 
+    server.Post("/v1/models/load",
+                [this](const httplib::Request &req, httplib::Response &res) {
+                  handle_load_model(req, res);
+                });
+
+    server.Post("/v1/models/unload",
+                [this](const httplib::Request &req, httplib::Response &res) {
+                  handle_unload_model(req, res);
+                });
+
     server.Post("/v1/cache/clear",
                 [this](const httplib::Request &, httplib::Response &res) {
                   const auto freed = host_->trim_idle_caches(0);
@@ -1483,8 +1532,102 @@ struct ServeHttpServer::Impl {
                 });
   }
 
+  static Json transition_object(const ModelTransitionState &t) {
+    Json obj = {
+        {"id", t.id},
+        {"alias", t.api_alias},
+        {"state", t.state},
+        {"phase", t.phase},
+        {"bytes_done", t.bytes_done},
+        {"bytes_total", t.bytes_total},
+        {"progress", t.progress},
+        {"bytes_per_second", t.bytes_per_second},
+    };
+    if (!t.error.empty()) {
+      obj["error"] = t.error;
+    }
+    return obj;
+  }
+
+  void handle_load_model(const httplib::Request &req,
+                         httplib::Response &res) const {
+    Json body;
+    try {
+      body = Json::parse(req.body);
+    } catch (const std::exception &err) {
+      write_openai_error(res, 400, std::string("Invalid JSON body: ") + err.what(),
+                         "invalid_request_error", "invalid_json");
+      return;
+    }
+    if (!body.is_object()) {
+      write_openai_error(res, 400, "Request body must be a JSON object",
+                         "invalid_request_error", "invalid_request");
+      return;
+    }
+    const Json &model_entry =
+        (body.contains("model") && body.at("model").is_object())
+            ? body.at("model")
+            : body;
+    const Json defaults =
+        (body.contains("defaults") && body.at("defaults").is_object())
+            ? body.at("defaults")
+            : Json::object();
+    const bool replace = body.value("replace", false);
+    try {
+      auto mcfg = resolve_dynamic_model_config(config, model_entry, defaults);
+      const auto state =
+          host_->start_async_load(std::move(mcfg), registry_, replace);
+      write_json_response(res, 202, transition_object(state));
+    } catch (const std::invalid_argument &err) {
+      write_openai_error(res, 400, err.what(), "invalid_request_error",
+                         "invalid_model_config");
+    } catch (const std::runtime_error &err) {
+      write_openai_error(res, 409, err.what(), "invalid_request_error",
+                         "model_load_conflict");
+    }
+  }
+
+  void handle_unload_model(const httplib::Request &req,
+                           httplib::Response &res) const {
+    Json body;
+    try {
+      body = Json::parse(req.body);
+    } catch (const std::exception &err) {
+      write_openai_error(res, 400, std::string("Invalid JSON body: ") + err.what(),
+                         "invalid_request_error", "invalid_json");
+      return;
+    }
+    if (!body.is_object() || !body.contains("model") ||
+        !body.at("model").is_string() ||
+        body.at("model").get<std::string>().empty()) {
+      write_openai_error(res, 400, "model id string is required",
+                         "invalid_request_error", "missing_model");
+      return;
+    }
+    const std::string model_id = body.at("model").get<std::string>();
+    const bool force = body.value("force", false);
+    try {
+      const auto state = host_->start_async_unload(model_id, force);
+      write_json_response(res, 202, transition_object(state));
+    } catch (const std::out_of_range &err) {
+      write_openai_error(res, 404, err.what(), "invalid_request_error",
+                         "model_not_found");
+    } catch (const std::runtime_error &err) {
+      write_openai_error(res, 409, err.what(), "invalid_request_error",
+                         "model_unload_conflict");
+    }
+  }
+
   void handle_health(httplib::Response &res) const {
     const auto all_models = host_->models();
+    const auto all_transitions = host_->transitions();
+    Json loading_models_json = Json::array();
+    for (const auto &t : all_transitions) {
+      loading_models_json.push_back(transition_object(t));
+    }
+    const std::string live_primary = host_->primary_model_id();
+    const std::string &reported_primary =
+        !live_primary.empty() ? live_primary : primary_model_id;
     Json models_json = Json::array();
     if (host_->is_stopping() || (!all_models.empty() && !host_->all_running())) {
       for (const auto &m : all_models) {
@@ -1500,9 +1643,10 @@ struct ServeHttpServer::Impl {
       write_json_response(
           res, 503,
           {{"status", "shutting_down"},
-           {"model", primary_model_id},
+           {"model", reported_primary},
            {"version", NINFER_METAL_DISPLAY_VERSION},
-           {"models", std::move(models_json)}});
+           {"models", std::move(models_json)},
+           {"loading_models", std::move(loading_models_json)}});
       return;
     }
 
@@ -1603,7 +1747,7 @@ struct ServeHttpServer::Impl {
     write_json_response(
         res, http_status,
         {{"status", health_status},
-         {"model", primary_model_id},
+         {"model", reported_primary},
          {"version", NINFER_METAL_DISPLAY_VERSION},
          {"aliases", resolved_aliases},
          {"sse_keepalive_mode", config.sse_keepalive_mode},
@@ -1618,7 +1762,8 @@ struct ServeHttpServer::Impl {
          {"lora_mode", primary_lora_mode},
          {"lora_buffer_bytes", total_lora_buffer_bytes},
          {"lora_adapted_layers", total_lora_adapted_layers},
-         {"models", std::move(models_json)}});
+         {"models", std::move(models_json)},
+         {"loading_models", std::move(loading_models_json)}});
   }
 
   void handle_metrics(httplib::Response &res) const {
@@ -3564,8 +3709,10 @@ ServeHttpServer::ServeHttpServer(ServeConfig config,
 }
 
 ServeHttpServer::ServeHttpServer(ServeConfig config,
-                                 std::shared_ptr<MultiModelHost> host)
-    : impl_(std::make_unique<Impl>(std::move(config), std::move(host))) {}
+                                 std::shared_ptr<MultiModelHost> host,
+                                 ProviderRegistry registry)
+    : impl_(std::make_unique<Impl>(std::move(config), std::move(host),
+                                   std::move(registry))) {}
 
 ServeHttpServer::~ServeHttpServer() { stop(); }
 

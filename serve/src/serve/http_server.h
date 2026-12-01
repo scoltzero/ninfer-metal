@@ -4,6 +4,7 @@
 #include "serve/config.h"
 #include "serve/engine_router.h"
 #include "serve/multi_model_host.h"
+#include "serve/provider_registry.h"
 #include "serve/tokenizer.h"
 
 #include <atomic>
@@ -21,7 +22,8 @@ public:
                   std::shared_ptr<ChatTemplate> chat_template);
 
   // Multi-model parallel host constructor.
-  ServeHttpServer(ServeConfig config, std::shared_ptr<MultiModelHost> host);
+  ServeHttpServer(ServeConfig config, std::shared_ptr<MultiModelHost> host,
+                  ProviderRegistry registry = {});
 
   ~ServeHttpServer();
 

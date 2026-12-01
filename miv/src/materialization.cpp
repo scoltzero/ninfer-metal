@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <limits>
 #include <optional>
 #include <ranges>
@@ -567,9 +568,10 @@ MaterializedModel::binding_view(std::string_view name) const {
   return {.binding = binding, .weight = parent_view(binding.object_id)};
 }
 
-MaterializedModel materialize_model(const ArtifactModel &artifact,
-                                    ModelMaterializationPlan &&plan,
-                                    const MetalContext &context) {
+MaterializedModel materialize_model(
+    const ArtifactModel &artifact, ModelMaterializationPlan &&plan,
+    const MetalContext &context,
+    ArtifactModel::ByteProgressCallback progress_cb) {
   if (!artifact.summary().payload_verified) {
     throw std::invalid_argument(
         "materialization requires a checksum-verified artifact payload");
@@ -605,6 +607,26 @@ MaterializedModel materialize_model(const ArtifactModel &artifact,
       std::ranges::any_of(artifact.objects(), [](const auto &o) {
         return o.layout == "oq_rowsplit_k32_v1";
       });
+  std::uint64_t uploaded_bytes = 0;
+  const std::uint64_t total_upload_bytes = plan.upload_bytes;
+  auto last_emit = std::chrono::steady_clock::now();
+  if (progress_cb && total_upload_bytes > 0) {
+    progress_cb(0, total_upload_bytes);
+  }
+  auto maybe_emit_upload = [&](bool force) {
+    if (!progress_cb || total_upload_bytes == 0) {
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!force &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit)
+                .count() < 80) {
+      return;
+    }
+    last_emit = now;
+    progress_cb(std::min(uploaded_bytes, total_upload_bytes),
+                total_upload_bytes);
+  };
   for (const auto &placement : plan.placements) {
     const auto &object = artifact.object(placement.object_id);
     const auto &plane = artifact.plane(object, placement.plane_kind);
@@ -621,11 +643,15 @@ MaterializedModel materialize_model(const ArtifactModel &artifact,
         context.upload_into(impl->segments[placement.segment_index], staging,
                             placement.offset + offset);
         offset += staging.size();
+        uploaded_bytes += staging.size();
+        maybe_emit_upload(false);
       }
     } else {
       context.upload_into(impl->segments[placement.segment_index],
                           artifact.plane_bytes(object, plane),
                           placement.offset);
+      uploaded_bytes += plane.bytes;
+      maybe_emit_upload(false);
     }
     storage.planes.push_back({
         .kind = plane.kind,
@@ -634,6 +660,7 @@ MaterializedModel materialize_model(const ArtifactModel &artifact,
         .bytes = placement.bytes,
     });
   }
+  maybe_emit_upload(true);
   for (const auto object_id : plan.object_ids) {
     const auto &storage = *impl->objects.at(object_id);
     if (storage.planes.size() != storage.object.planes.size()) {

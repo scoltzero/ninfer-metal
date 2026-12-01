@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -130,9 +131,12 @@ public:
   ArtifactModel &operator=(const ArtifactModel &) = delete;
   ~ArtifactModel();
 
+  using ByteProgressCallback =
+      std::function<void(std::uint64_t bytes_done, std::uint64_t bytes_total)>;
+
   [[nodiscard]] const std::filesystem::path &path() const;
   [[nodiscard]] const ArtifactSummary &summary() const;
-  void verify_payload();
+  void verify_payload(ByteProgressCallback progress_cb = {});
   // The caller owns the duplicated descriptor. It refers to the validated
   // inode.
   [[nodiscard]] int duplicate_file_descriptor() const;

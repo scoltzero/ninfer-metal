@@ -146,9 +146,10 @@ public:
 
 private:
   class Impl;
-  friend MaterializedModel materialize_model(const ArtifactModel &,
-                                             ModelMaterializationPlan &&,
-                                             const MetalContext &);
+  friend MaterializedModel
+  materialize_model(const ArtifactModel &, ModelMaterializationPlan &&,
+                    const MetalContext &,
+                    ArtifactModel::ByteProgressCallback);
 
   explicit MaterializedModel(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
@@ -156,7 +157,8 @@ private:
 
 [[nodiscard]] MaterializedModel
 materialize_model(const ArtifactModel &artifact,
-                  ModelMaterializationPlan &&plan, const MetalContext &context);
+                  ModelMaterializationPlan &&plan, const MetalContext &context,
+                  ArtifactModel::ByteProgressCallback progress_cb = {});
 
 struct MutableMetalSlice {
   MetalBuffer *buffer = nullptr;

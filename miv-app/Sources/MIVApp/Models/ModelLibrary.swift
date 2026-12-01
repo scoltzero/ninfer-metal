@@ -257,6 +257,10 @@ extension CoreService {
     func deleteModelFromDisk(_ model: MIVLibraryModel) async throws {
         if models.contains(where: { $0.id == model.apiID }) {
             try await setModelLoaded(model, loaded: false)
+            let deadline = Date().addingTimeInterval(15)
+            while (modelTransitions[model.apiID] != nil || models.contains(where: { $0.id == model.apiID })) && Date() < deadline {
+                try await Task.sleep(for: .milliseconds(150))
+            }
         }
         let target = URL(fileURLWithPath: model.directory)
         let fm = FileManager.default
@@ -408,7 +412,11 @@ extension CoreService {
     }
 
     func setModelLoaded(_ model: MIVLibraryModel, loaded: Bool) async throws {
-        guard settings.mode == .managed, !isChangingModels else { throw CoreFailure("服务正在切换模型。") }
+        guard settings.mode == .managed else { throw CoreFailure("仅本机托管模式支持加载或卸载模型。") }
+        guard !isStopping else { throw CoreFailure("核心正在停止，请稍候。") }
+        if let active = modelTransitions[model.apiID], active.isActive {
+            throw CoreFailure("该模型正在加载或卸载中。")
+        }
         let meta = metadata(for: model)
         if loaded {
             if meta.capability == .unsupported {
@@ -422,15 +430,103 @@ extension CoreService {
                 return
             }
         }
-        isChangingModels = true
-        defer { isChangingModels = false }
+        modelTransitionNotice = nil
+        let wasLoaded = models.contains { $0.id == model.apiID }
+        let previousEnabled = model.enabled
         var next = model
         next.enabled = loaded
         try saveModel(next)
+
+        let estimatedBytes: UInt64? = {
+            if let mem = models.first(where: { $0.id == model.apiID })?.residentMemoryBytes, mem > 0 {
+                return UInt64(mem)
+            }
+            if let mem = health?.models?.first(where: { $0.id == model.apiID })?.residentMemoryBytes, mem > 0 {
+                return UInt64(mem)
+            }
+            return meta.sizeBytes > 0 ? UInt64(meta.sizeBytes) : nil
+        }()
+
+        let optimistic = CoreModelTransition(
+            id: model.apiID,
+            alias: model.alias.isEmpty ? nil : model.alias,
+            state: loaded ? "loading" : "unloading",
+            phase: loaded ? "preparing" : "unloading",
+            bytesDone: 0,
+            bytesTotal: estimatedBytes,
+            progress: loaded ? 0.01 : 0.0,
+            bytesPerSecond: nil,
+            error: nil
+        )
+
+        // If the server is booting up (process running, HTTP not yet bound), wait briefly
+        // for it to finish binding rather than killing an in-progress startup load.
+        if isRunning && !hasBoundListener {
+            setPendingTransition(optimistic)
+            let deadline = Date().addingTimeInterval(300)
+            while isRunning && !isStopping && !hasBoundListener && Date() < deadline {
+                try await Task.sleep(for: .milliseconds(150))
+            }
+            if !isRunning {
+                clearPendingTransition(for: model.apiID)
+                if loaded {
+                    setPendingTransition(optimistic)
+                    try start()
+                }
+                return
+            }
+        }
+
+        // Preferred path: hot-load or hot-unload on the live server without disturbing other models.
+        if isRunning && hasBoundListener {
+            setPendingTransition(optimistic)
+            do {
+                let conn = try adminConnection()
+                let serverTransition: CoreModelTransition
+                if loaded {
+                    let overlay = try next.overlay()
+                    let typedDefaults = try ModelField.typed(globalGeneration, fields: ModelField.generation)
+                    serverTransition = try await conn.loadModel(
+                        modelOverlay: overlay,
+                        defaults: typedDefaults,
+                        replace: wasLoaded
+                    )
+                } else {
+                    serverTransition = try await conn.unloadModel(id: model.apiID, force: true)
+                }
+                acceptServerTransition(serverTransition)
+                return
+            } catch let failure as CoreFailure where failure.statusCode == 404 {
+                if !loaded {
+                    // Already unloaded on server (or legacy binary without dynamic unload).
+                    clearPendingTransition(for: model.apiID)
+                    await refresh()
+                    if !models.contains(where: { $0.id == model.apiID }) {
+                        return
+                    }
+                    // Legacy binary still has the model loaded: fall through to restart.
+                }
+                // Fall through to legacy restart if core binary does not expose /v1/models/load.
+            } catch {
+                clearPendingTransition(for: model.apiID)
+                var rollback = next
+                rollback.enabled = previousEnabled
+                try? saveModel(rollback)
+                throw error
+            }
+        }
+
+        // Fallback / cold-start path (server stopped, or legacy core binary without dynamic endpoints).
+        guard !isChangingModels else { throw CoreFailure("服务正在切换模型。") }
+        isChangingModels = true
+        defer { isChangingModels = false }
         let wasRunning = isRunning
         if wasRunning {
             stop()
             while isRunning { try await Task.sleep(nanoseconds: 100_000_000) }
+        }
+        if loaded {
+            setPendingTransition(optimistic)
         }
         // Keep the server running in standby mode even after unloading the last model.
         if loaded || wasRunning || libraryRows.contains(where: { isModelSelected($0) }) {

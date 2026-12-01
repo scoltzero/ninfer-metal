@@ -11,9 +11,11 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -46,6 +48,97 @@ namespace omlx::m5::detail {
 using U32 = std::uint32_t;
 
 namespace {
+
+class LoadProgressTracker final {
+public:
+  explicit LoadProgressTracker(LoadProgressCallback cb) : cb_(std::move(cb)) {}
+
+  void emit_phase(std::string phase, std::uint64_t bytes_done,
+                  std::uint64_t bytes_total, double progress,
+                  double bytes_per_second = 0.0) const {
+    if (!cb_) {
+      return;
+    }
+    cb_(LoadProgress{
+        .phase = std::move(phase),
+        .bytes_done = bytes_done,
+        .bytes_total = bytes_total,
+        .progress = std::clamp(progress, 0.0, 1.0),
+        .bytes_per_second =
+            (std::isfinite(bytes_per_second) && bytes_per_second > 0.0)
+                ? bytes_per_second
+                : 0.0,
+    });
+  }
+
+  ArtifactModel::ByteProgressCallback
+  make_byte_callback(std::string phase, double p_start, double p_end) const {
+    if (!cb_) {
+      return {};
+    }
+    struct PhaseWindow {
+      using Clock = std::chrono::steady_clock;
+      Clock::time_point phase_start = Clock::now();
+      std::deque<std::pair<Clock::time_point, std::uint64_t>> samples;
+      double smoothed_bps = 0.0;
+    };
+    auto window = std::make_shared<PhaseWindow>();
+    window->samples.emplace_back(window->phase_start, 0ULL);
+    return [cb = cb_, phase = std::move(phase), p_start, p_end,
+            window = std::move(window)](std::uint64_t done,
+                                        std::uint64_t total) {
+      const auto now = PhaseWindow::Clock::now();
+      if (done > 0) {
+        if (window->samples.empty() || done >= window->samples.back().second) {
+          window->samples.emplace_back(now, done);
+        }
+        while (window->samples.size() > 2 &&
+               std::chrono::duration<double>(now - window->samples[1].first)
+                       .count() >= 0.8) {
+          window->samples.pop_front();
+        }
+        const double dt =
+            std::chrono::duration<double>(now - window->samples.front().first)
+                .count();
+        if (dt >= 0.04 && done > window->samples.front().second) {
+          const double inst_bps =
+              static_cast<double>(done - window->samples.front().second) / dt;
+          window->smoothed_bps =
+              (window->smoothed_bps <= 0.0)
+                  ? inst_bps
+                  : (0.6 * window->smoothed_bps + 0.4 * inst_bps);
+        } else if (done == total && total > 0 && window->smoothed_bps <= 0.0) {
+          const double total_dt =
+              std::chrono::duration<double>(now - window->phase_start).count();
+          if (total_dt >= 0.005) {
+            window->smoothed_bps = static_cast<double>(total) / total_dt;
+          }
+        }
+      }
+      const double frac =
+          total > 0 ? std::clamp(static_cast<double>(done) /
+                                     static_cast<double>(total),
+                                 0.0, 1.0)
+                    : 1.0;
+      const double overall =
+          std::clamp(p_start + (p_end - p_start) * frac, 0.0, 1.0);
+      cb(LoadProgress{
+          .phase = phase,
+          .bytes_done = done,
+          .bytes_total = total,
+          .progress = overall,
+          .bytes_per_second =
+              (std::isfinite(window->smoothed_bps) &&
+               window->smoothed_bps > 0.0)
+                  ? window->smoothed_bps
+                  : 0.0,
+      });
+    };
+  }
+
+private:
+  LoadProgressCallback cb_;
+};
 
 template <class Drafter>
 inline void sync_draft_target_ring(Drafter &draft, std::uint32_t ring_rows) {
@@ -1725,7 +1818,15 @@ public:
           std::to_string(budget.required_bytes) +
           " available=" + std::to_string(budget.available_bytes));
 
-    artifact->verify_payload();
+    const LoadProgressTracker progress_tracker(options.progress_callback);
+    const bool has_companion_artifact =
+        speculative || (mtp_enabled && ext_mtp_artifact.has_value());
+    const double verify_end = has_companion_artifact ? 0.44 : 0.48;
+    const double upload_end = has_companion_artifact ? 0.86 : 0.92;
+    progress_tracker.emit_phase("preparing", 0,
+                                artifact->summary().payload_bytes, 0.02);
+    artifact->verify_payload(
+        progress_tracker.make_byte_callback("verifying", 0.03, verify_end));
     auto materialization =
         plan_model_materialization(*artifact, context,
                                    {.components = main_components,
@@ -1761,8 +1862,14 @@ public:
                         std::to_string(moe_route->k) + ":t" +
                         std::to_string(moe_route->capacity) + ":" +
                         moe_route->choice;
-    weights =
-        materialize_model(*artifact, std::move(materialization), context);
+    const std::uint64_t main_upload_bytes = materialization.upload_bytes;
+    weights = materialize_model(
+        *artifact, std::move(materialization), context,
+        progress_tracker.make_byte_callback("uploading", verify_end,
+                                            upload_end));
+    progress_tracker.emit_phase("initializing", main_upload_bytes,
+                                main_upload_bytes,
+                                has_companion_artifact ? 0.88 : 0.94);
     const auto model_digest = execution_artifact_digest(*artifact);
     artifact_file_path = artifact->path();
     artifact_summary = artifact->summary();
@@ -1836,7 +1943,8 @@ public:
         gpu_verifier = std::make_unique<TargetGpuVerifier>(
             context, program->verification_logits_buffer(),
             std::uint32_t(config.vocab_size), libraries, sampling_contract);
-      draft_artifact->verify_payload();
+      draft_artifact->verify_payload(
+          progress_tracker.make_byte_callback("draft_verifying", 0.89, 0.93));
       companion_id = draft_artifact->summary().source_repo + "@" +
                      draft_artifact->summary().source_revision + ":" +
                      std::to_string(slot_dflash_draft_tokens);
@@ -1846,7 +1954,10 @@ public:
                                 *draft_artifact, context,
                                 {.components = {ModelComponent::speculative},
                                  .require_verified_payload = true}),
-                            context);
+                            context,
+                            progress_tracker.make_byte_callback(
+                                "draft_uploading", 0.93, 0.97));
+      progress_tracker.emit_phase("initializing", 0, 0, 0.98);
       draft_digest = execution_artifact_digest(*draft_artifact);
       draft_artifact.reset();
       auto draft_libraries = libraries;
@@ -1876,7 +1987,8 @@ public:
             std::uint32_t(config.vocab_size), libraries, sampling_contract);
       }
       if (ext_mtp_artifact.has_value()) {
-        ext_mtp_artifact->verify_payload();
+        ext_mtp_artifact->verify_payload(
+            progress_tracker.make_byte_callback("draft_verifying", 0.89, 0.93));
         companion_id = ext_mtp_artifact->summary().source_repo + "@" +
                        ext_mtp_artifact->summary().source_revision + ":mtp:" +
                        std::to_string(mtp_draft_tokens);
@@ -1886,7 +1998,9 @@ public:
                 *ext_mtp_artifact, context,
                 {.components = {ModelComponent::mtp},
                  .require_verified_payload = true}),
-            context);
+            context,
+            progress_tracker.make_byte_callback("draft_uploading", 0.93, 0.97));
+        progress_tracker.emit_phase("initializing", 0, 0, 0.98);
         ext_mtp_digest = execution_artifact_digest(*ext_mtp_artifact);
         ext_mtp_artifact.reset();
       } else {

@@ -242,7 +242,10 @@ struct MIVStatusScreen: View {
 
             SectionHeader(String(localized: "status.section.active_now", defaultValue: "Active Now"))
             ListGroup {
-                if activeModels.isEmpty {
+                let extraTransitions = service.modelTransitions.values
+                    .filter { t in t.isActive && !activeModels.contains(where: { m in m.id == t.id }) }
+                    .sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+                if activeModels.isEmpty && extraTransitions.isEmpty {
                     FreeRow(isLast: true) {
                         Text(String(localized: "status.active_now.empty", defaultValue: "No active models"))
                             .font(.omlxText(DesignTokens.FontSize.callout))
@@ -251,19 +254,29 @@ struct MIVStatusScreen: View {
                             .padding(.vertical, 14)
                     }
                 } else {
+                    let totalRows = activeModels.count + extraTransitions.count
                     ForEach(Array(activeModels.enumerated()), id: \.element.id) { idx, model in
-                        Row(label: model.id,
-                            sublabel: [model.backend ?? model.backendMode, model.kvDtype, model.specBackend].compactMap { $0 }.joined(separator: " · "),
-                            isLast: idx == activeModels.count - 1) {
-                            HStack(spacing: 8) {
-                                Text("\(model.activeRequests ?? 0) / \(model.maxConcurrency ?? 0)")
-                                    .font(.omlxMono(DesignTokens.FontSize.callout))
-                                    .foregroundStyle(theme.textSecondary)
-                                StatusPill(status: (model.activeRequests ?? 0) > 0
-                                    ? .custom(color: theme.greenDot, label: String(localized: "status.active_now.badge.generating", defaultValue: "Generating"), fillBg: true)
-                                    : .custom(color: theme.textTertiary, label: String(localized: "status.active_now.badge.loaded", defaultValue: "Loaded"), fillBg: true))
+                        let transition = service.transition(for: model.id)
+                        let isLast = idx == totalRows - 1
+                        if let transition, transition.isActive {
+                            statusTransitionRow(transition, isLast: isLast)
+                        } else {
+                            Row(label: model.id,
+                                sublabel: [model.backend ?? model.backendMode, model.kvDtype, model.specBackend].compactMap { $0 }.joined(separator: " · "),
+                                isLast: isLast) {
+                                HStack(spacing: 8) {
+                                    Text("\(model.activeRequests ?? 0) / \(model.maxConcurrency ?? 0)")
+                                        .font(.omlxMono(DesignTokens.FontSize.callout))
+                                        .foregroundStyle(theme.textSecondary)
+                                    StatusPill(status: (model.activeRequests ?? 0) > 0
+                                        ? .custom(color: theme.greenDot, label: String(localized: "status.active_now.badge.generating", defaultValue: "Generating"), fillBg: true)
+                                        : .custom(color: theme.textTertiary, label: String(localized: "status.active_now.badge.loaded", defaultValue: "Loaded"), fillBg: true))
+                                }
                             }
                         }
+                    }
+                    ForEach(Array(extraTransitions.enumerated()), id: \.element.id) { idx, transition in
+                        statusTransitionRow(transition, isLast: activeModels.count + idx == totalRows - 1)
                     }
                 }
             }
@@ -404,6 +417,66 @@ struct MIVStatusScreen: View {
                 }
             }
             Button(String(localized: "common.cancel", defaultValue: "Cancel"), role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder
+    private func statusTransitionRow(_ transition: CoreModelTransition, isLast: Bool) -> some View {
+        let frac = MIVModelTransitionFormat.progressFraction(for: transition)
+        let speedText = MIVModelTransitionFormat.formatSpeed(transition.bytesPerSecond)
+        let byteText = MIVModelTransitionFormat.formatByteProgress(done: transition.bytesDone, total: transition.bytesTotal)
+        let phaseText = MIVModelTransitionFormat.phaseLabel(for: transition)
+        FreeRow(isLast: isLast, verticalPadding: 9) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(transition.id)
+                        .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                        .foregroundStyle(theme.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    if transition.isUnloading {
+                        StatusPill(status: .custom(
+                            color: theme.amberDot,
+                            label: String(localized: "models.active.badge.unloading", defaultValue: "Unloading"),
+                            fillBg: true
+                        ))
+                    } else {
+                        StatusPill(status: .custom(
+                            color: theme.blueDot,
+                            label: String(localized: "models.active.badge.loading", defaultValue: "Loading"),
+                            fillBg: true
+                        ))
+                        if let speedText {
+                            Text(speedText)
+                                .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(theme.accent)
+                        }
+                        Text(MIVModelTransitionFormat.percentText(for: transition))
+                            .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(theme.textSecondary)
+                            .frame(minWidth: 34, alignment: .trailing)
+                    }
+                }
+                if transition.isLoading {
+                    ProgressBar(progress: max(0.015, frac), colors: [theme.blueDot, theme.accent])
+                }
+                HStack(spacing: 6) {
+                    Text(phaseText)
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    if transition.isLoading, let byteText {
+                        Text(byteText)
+                            .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                            .monospacedDigit()
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                }
+            }
         }
     }
 

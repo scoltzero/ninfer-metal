@@ -1260,6 +1260,40 @@ nlohmann::json generation_defaults(const nlohmann::json &object, const std::stri
   return values;
 }
 
+void apply_library_entry_overrides(ModelServeConfig &m,
+                                   const ServeConfig &config,
+                                   const nlohmann::json &entry) {
+  using Json = nlohmann::json;
+  if (entry.contains("alias")) {
+    m.api_alias = entry.at("alias").get<std::string>();
+  }
+  const auto options = entry.value("engine", Json::object());
+  toml::table values;
+  for (const auto &[name, value] : options.items()) {
+    if (value.is_boolean()) values.insert(name, value.get<bool>());
+    else if (value.is_number_integer()) values.insert(name, value.get<std::int64_t>());
+    else if (value.is_number_float()) values.insert(name, value.get<double>());
+    else if (value.is_string()) values.insert(name, value.get<std::string>());
+    else throw std::invalid_argument("Invalid model setting: " + name);
+  }
+  const auto overrides = parse_sidecar_model_override(values, "App model");
+  apply_model_override(m, config, &overrides, false);
+  if (const auto path = values["chat_template"].value<std::string>()) {
+    m.chat_template = *path;
+  }
+  expand_model_paths(m);
+  const auto local = generation_defaults(entry, "generation");
+  for (const auto &[name, value] : local.items()) {
+    if (name == "chat_template_kwargs" && m.generation_defaults.contains(name) &&
+        m.generation_defaults.at(name).is_object() && value.is_object()) {
+      m.generation_defaults[name].update(value);
+    } else {
+      m.generation_defaults[name] = value;
+    }
+  }
+  validate_model_config(m);
+}
+
 // App preferences are a separate layer. Read the shared TOML normally, then
 // apply only explicit edits for the matching directory; never rewrite the TOML.
 void apply_library_config(ServeConfig &config, const std::string &file) {
@@ -1268,10 +1302,12 @@ void apply_library_config(ServeConfig &config, const std::string &file) {
   if (!stream) throw std::invalid_argument("Cannot open model overrides: " + file);
   const Json library = Json::parse(stream);
   const auto defaults = generation_defaults(library, "defaults");
+  config.global_generation_defaults = defaults;
   auto models = config.models;
   if (models.empty() && !config.model_dir.empty())
     models.push_back(default_model_from_serve_config(config));
   assign_unique_names(models);
+  config.configured_models_template = models;
   for (auto &model : models) model.generation_defaults = defaults;
 
   const auto canonical = [](const std::string &path) {
@@ -1309,31 +1345,7 @@ void apply_library_config(ServeConfig &config, const std::string &file) {
       models.push_back(std::move(model));
       match = std::prev(models.end());
     }
-    auto &m = *match;
-    if (entry.contains("alias")) m.api_alias = entry.at("alias").get<std::string>();
-    const auto options = entry.value("engine", Json::object());
-    toml::table values;
-    for (const auto &[name, value] : options.items()) {
-      if (value.is_boolean()) values.insert(name, value.get<bool>());
-      else if (value.is_number_integer()) values.insert(name, value.get<std::int64_t>());
-      else if (value.is_number_float()) values.insert(name, value.get<double>());
-      else if (value.is_string()) values.insert(name, value.get<std::string>());
-      else throw std::invalid_argument("Invalid model setting: " + name);
-    }
-    const auto overrides = parse_sidecar_model_override(values, "App model");
-    apply_model_override(m, config, &overrides, false);
-    if (const auto path = values["chat_template"].value<std::string>()) m.chat_template = *path;
-    expand_model_paths(m);
-    const auto local = generation_defaults(entry, "generation");
-    for (const auto &[name, value] : local.items()) {
-      if (name == "chat_template_kwargs" && m.generation_defaults.contains(name) &&
-          m.generation_defaults.at(name).is_object() && value.is_object()) {
-        m.generation_defaults[name].update(value);
-      } else {
-        m.generation_defaults[name] = value;
-      }
-    }
-    validate_model_config(m);
+    apply_library_entry_overrides(*match, config, entry);
   }
   config.models = std::move(models);
   config.model_dir.clear(); // all models may have been explicitly unloaded
@@ -3145,6 +3157,81 @@ std::vector<ModelServeConfig> resolve_model_configs(const ServeConfig &config) {
 
   }
   return result;
+}
+
+ModelServeConfig resolve_dynamic_model_config(
+    const ServeConfig &base_config, const nlohmann::json &model_entry,
+    const nlohmann::json &defaults_json) {
+  using Json = nlohmann::json;
+  if (!model_entry.is_object()) {
+    throw std::invalid_argument("model entry must be a JSON object");
+  }
+  if (!model_entry.contains("directory") ||
+      !model_entry.at("directory").is_string()) {
+    throw std::invalid_argument("model directory is required");
+  }
+  const std::string directory = model_entry.at("directory").get<std::string>();
+  if (directory.empty()) {
+    throw std::invalid_argument("Empty model directory");
+  }
+
+  Json defaults_wrapper = Json::object();
+  if (defaults_json.is_object() && !defaults_json.empty()) {
+    defaults_wrapper["defaults"] = defaults_json;
+  } else if (base_config.global_generation_defaults.is_object() &&
+             !base_config.global_generation_defaults.empty()) {
+    defaults_wrapper["defaults"] = base_config.global_generation_defaults;
+  }
+  const auto defaults = generation_defaults(defaults_wrapper, "defaults");
+
+  const auto canonical = [](const std::string &path) {
+    return std::filesystem::weakly_canonical(expand_user_path(path));
+  };
+  const auto key = canonical(directory);
+
+  const auto &templates = !base_config.configured_models_template.empty()
+                              ? base_config.configured_models_template
+                              : base_config.models;
+  auto match = std::find_if(templates.begin(), templates.end(), [&](const auto &m) {
+    return !m.model_dir.empty() && canonical(m.model_dir) == key &&
+           (!model_entry.contains("source_id") ||
+            resolve_model_id(m) == model_entry.at("source_id").get<std::string>());
+  });
+
+  ModelServeConfig model;
+  if (match != templates.end()) {
+    model = *match;
+    model.generation_defaults = defaults;
+  } else {
+    model = default_model_from_serve_config(base_config, false);
+    model.model_dir = directory;
+    model.id = model_entry.value("source_id", std::string{});
+    if (base_config.model_dir.empty() || canonical(base_config.model_dir) != key) {
+      model.artifact.clear();
+      model.draft_dir.clear();
+      model.draft_artifact.clear();
+      model.mtp_artifact.clear();
+      model.chat_template.clear();
+      model.lora_adapter.clear();
+    }
+    apply_sidecar_model_override(model, base_config, true);
+    model.generation_defaults = defaults;
+  }
+
+  apply_library_entry_overrides(model, base_config, model_entry);
+  expand_model_paths(model);
+  resolve_auto_speculative(model);
+  if (model.provider.empty()) {
+    model.provider = "auto";
+  }
+  if (model.id.empty()) {
+    model.id = resolve_model_id(model);
+  }
+  if (model.memory_budget_bytes == 0 && model.memory_budget_gb.has_value() &&
+      *model.memory_budget_gb > 0.0) {
+    model.memory_budget_bytes = gb_to_bytes(*model.memory_budget_gb);
+  }
+  return model;
 }
 
 std::uint64_t resolve_total_memory_budget_bytes(const ServeConfig &config) {

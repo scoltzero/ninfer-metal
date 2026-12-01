@@ -21,6 +21,9 @@ final class CoreService: ObservableObject {
     @Published private(set) var logText = ""
     @Published private(set) var logRevision = 0
     @Published private(set) var serverStartedAt: Date?
+    @Published private(set) var hasBoundListener = false
+    @Published private(set) var modelTransitions: [String: CoreModelTransition] = [:]
+    @Published var modelTransitionNotice: String?
     private(set) var apiKey = ""
 
     @Published var hfDiscoveryEnabled: Bool
@@ -42,7 +45,12 @@ final class CoreService: ObservableObject {
     private let explicitExecutable: URL?
     private var process: Process?
     private var outputTail: ManagedOutputTail?
-    private var hasBoundListener = false
+    private var sessionAdminToken: String?
+    private var pendingLocalTransitions: [String: CoreModelTransition] = [:]
+    private var stderrTransitions: [String: CoreModelTransition] = [:]
+    private var serverTransitions: [String: CoreModelTransition] = [:]
+    private var reportedTransitionErrors: Set<String> = []
+    private var fastPollTask: Task<Void, Never>?
     private var generation = 0
     private var lastSample: (time: TimeInterval, tokens: Double)?
     private static let defaultsKey = "coreSettings"
@@ -98,7 +106,7 @@ final class CoreService: ObservableObject {
         defaults.set(stored, forKey: Self.defaultsKey)
     }
 
-    private func invalidateSnapshot() {
+    private func invalidateSnapshot(preservePendingTransitions: Bool = false) {
         generation += 1
         health = nil
         models = []
@@ -111,6 +119,124 @@ final class CoreService: ObservableObject {
         outputRate = nil
         dashboardAvailable = false
         isRefreshing = false
+        stderrTransitions = [:]
+        serverTransitions = [:]
+        if !preservePendingTransitions {
+            pendingLocalTransitions = [:]
+            reportedTransitionErrors = []
+        }
+        recomputeModelTransitions()
+    }
+
+    func adminConnection() throws -> CoreConnection {
+        guard let base = browserURL else { throw CoreFailure("服务地址无效。") }
+        let key = settings.mode == .managed && apiKey.isEmpty ? MIVManagement.localMasterKey() : apiKey
+        return CoreConnection(base: base, key: key, adminToken: sessionAdminToken ?? "")
+    }
+
+    func setPendingTransition(_ transition: CoreModelTransition) {
+        pendingLocalTransitions[transition.id] = transition
+        recomputeModelTransitions()
+        ensureFastTransitionPolling()
+    }
+
+    func clearPendingTransition(for id: String) {
+        pendingLocalTransitions.removeValue(forKey: id)
+        recomputeModelTransitions()
+    }
+
+    func acceptServerTransition(_ transition: CoreModelTransition) {
+        pendingLocalTransitions.removeValue(forKey: transition.id)
+        serverTransitions[transition.id] = transition
+        recomputeModelTransitions()
+        ensureFastTransitionPolling()
+    }
+
+    func transition(for modelID: String) -> CoreModelTransition? {
+        modelTransitions[modelID]
+    }
+
+    private func recomputeModelTransitions() {
+        var merged: [String: CoreModelTransition] = [:]
+        for (id, t) in pendingLocalTransitions where t.isActive {
+            merged[id] = t
+        }
+        for (id, t) in stderrTransitions {
+            if t.isFailed {
+                recordTransitionFailure(t)
+                pendingLocalTransitions.removeValue(forKey: id)
+                continue
+            }
+            if t.isActive {
+                merged[id] = t
+            } else if t.state == "ready" && !hasBoundListener {
+                // Keep model visible at 100% during multi-model cold startup until HTTP listener binds.
+                merged[id] = CoreModelTransition(
+                    id: t.id,
+                    alias: t.alias,
+                    state: "loading",
+                    phase: "ready",
+                    bytesDone: t.bytesDone,
+                    bytesTotal: t.bytesTotal,
+                    progress: 1.0,
+                    bytesPerSecond: nil,
+                    error: nil
+                )
+            }
+        }
+        for (id, t) in serverTransitions {
+            if t.isFailed {
+                recordTransitionFailure(t)
+                pendingLocalTransitions.removeValue(forKey: id)
+                merged.removeValue(forKey: id)
+                continue
+            }
+            if t.isActive {
+                if let existing = merged[id], existing.state == t.state,
+                   let ep = existing.progress, let sp = t.progress,
+                   existing.phase == t.phase, ep > sp {
+                    merged[id] = existing
+                } else {
+                    merged[id] = t
+                }
+            }
+        }
+        if modelTransitions != merged {
+            modelTransitions = merged
+        }
+    }
+
+    private func recordTransitionFailure(_ transition: CoreModelTransition) {
+        guard let err = transition.error, !err.isEmpty else { return }
+        let key = transition.id + "\0" + err
+        guard reportedTransitionErrors.insert(key).inserted else { return }
+        let title = libraryRows.first(where: { $0.apiID == transition.id })?.title ?? transition.id
+        modelTransitionNotice = "\(title) 加载失败：\(err)"
+    }
+
+    func ensureFastTransitionPolling() {
+        guard fastPollTask == nil else { return }
+        fastPollTask = Task { @MainActor [weak self] in
+            defer { self?.fastPollTask = nil }
+            while !Task.isCancelled {
+                guard let self else { return }
+                let needsStartupPoll = self.settings.mode == .managed && self.isRunning && !self.isStopping && !self.hasBoundListener
+                let needsTransitionPoll = !self.modelTransitions.isEmpty || !self.pendingLocalTransitions.isEmpty
+                guard needsStartupPoll || needsTransitionPoll else { return }
+                if self.settings.mode == .managed {
+                    let wasBound = self.hasBoundListener
+                    self.readLog()
+                    if !wasBound && self.hasBoundListener {
+                        await self.refresh()
+                    } else if self.hasBoundListener {
+                        await self.refresh()
+                    }
+                } else {
+                    await self.refresh()
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
     }
 
     func refresh() async {
@@ -132,6 +258,39 @@ final class CoreService: ObservableObject {
         (health, healthError) = h
         models = m.0 ?? []
         modelsError = m.1
+        if let loading = h.0?.loadingModels {
+            var nextServer: [String: CoreModelTransition] = [:]
+            for item in loading {
+                nextServer[item.id] = item
+                if item.isActive || item.isFailed {
+                    pendingLocalTransitions.removeValue(forKey: item.id)
+                }
+            }
+            serverTransitions = nextServer
+            // Clear completed optimistic or stderr transitions once the HTTP snapshot reflects final state.
+            let liveIDs = Set(models.map(\.id))
+            let serverIDs = Set(nextServer.keys)
+            for (id, pending) in pendingLocalTransitions {
+                if pending.isLoading && liveIDs.contains(id) {
+                    pendingLocalTransitions.removeValue(forKey: id)
+                } else if pending.isUnloading && !liveIDs.contains(id) && !serverIDs.contains(id) {
+                    pendingLocalTransitions.removeValue(forKey: id)
+                }
+            }
+            for (id, st) in stderrTransitions {
+                if !serverIDs.contains(id) {
+                    if (st.isLoading || st.state == "ready") && liveIDs.contains(id) {
+                        stderrTransitions.removeValue(forKey: id)
+                    } else if st.isUnloading && !liveIDs.contains(id) {
+                        stderrTransitions.removeValue(forKey: id)
+                    }
+                }
+            }
+            recomputeModelTransitions()
+            if !modelTransitions.isEmpty {
+                ensureFastTransitionPolling()
+            }
+        }
         metrics = stats.0?.total ?? [:]
         modelUsageCounters = stats.0?.perModel ?? [:]
         metricsError = stats.1
@@ -176,6 +335,9 @@ final class CoreService: ObservableObject {
             }
         }
         child.environment = try managementEnvironment(for: settings)
+        let adminToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        child.environment?["MIV_ADMIN_TOKEN"] = adminToken
         let routing = try createRoutingFile()
         defer {
             if process !== child { try? FileManager.default.removeItem(at: routing.deletingLastPathComponent()) }
@@ -196,10 +358,29 @@ final class CoreService: ObservableObject {
             Task { @MainActor in self?.finished(ended) }
         }
         try child.run()
-        invalidateSnapshot()
+        sessionAdminToken = adminToken
+        invalidateSnapshot(preservePendingTransitions: true)
+        for item in libraryRows where isModelSelected(item) {
+            if pendingLocalTransitions[item.apiID] == nil {
+                let meta = metadata(for: item)
+                pendingLocalTransitions[item.apiID] = CoreModelTransition(
+                    id: item.apiID,
+                    alias: item.alias.isEmpty ? nil : item.alias,
+                    state: "loading",
+                    phase: "preparing",
+                    bytesDone: 0,
+                    bytesTotal: meta.sizeBytes > 0 ? UInt64(meta.sizeBytes) : nil,
+                    progress: 0.01,
+                    bytesPerSecond: nil,
+                    error: nil
+                )
+            }
+        }
+        recomputeModelTransitions()
         logText = ""
         logRevision &+= 1
         serviceMessage = nil
+        modelTransitionNotice = nil
         hasBoundListener = false
         outputTail = output
         runningRoutingFile = routing
@@ -208,6 +389,7 @@ final class CoreService: ObservableObject {
         serverStartedAt = Date()
         isRunning = true
         isStopping = false
+        ensureFastTransitionPolling()
     }
 
     func clearRuntimeCache() async throws -> Int64 {
@@ -257,11 +439,18 @@ final class CoreService: ObservableObject {
             logRevision &+= 1
         }
         hasBoundListener = snapshot.listening
+        if stderrTransitions != snapshot.transitions {
+            stderrTransitions = snapshot.transitions
+            recomputeModelTransitions()
+        }
     }
 
     private func finished(_ child: Process) {
         guard process === child else { return }
         readLog(final: true)
+        fastPollTask?.cancel()
+        fastPollTask = nil
+        sessionAdminToken = nil
         outputTail = nil
         serverStartedAt = nil
         if let url = runningRoutingFile {
@@ -284,6 +473,8 @@ final class CoreService: ObservableObject {
 
     func stop() {
         guard let child = process, child.isRunning, !isStopping else { return }
+        fastPollTask?.cancel()
+        fastPollTask = nil
         isStopping = true
         invalidateSnapshot()
         child.terminate()
@@ -315,6 +506,108 @@ final class CoreService: ObservableObject {
     }
 }
 
+/// Streaming prefix filter that strips `[ninfer-metal-serve] LOAD_PROGRESS {json}\n`
+/// lines out of the child's stdout/stderr pipe without buffering arbitrary binary/flood bytes.
+struct LoadProgressStreamFilter {
+    private static let prefix = Array("[ninfer-metal-serve] LOAD_PROGRESS ".utf8)
+    private static let maxLineBytes = 4096
+    private static let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return d
+    }()
+
+    private var atLineStart = true
+    private var capturingProgress = false
+    private var candidate: [UInt8] = []
+    private(set) var transitions: [String: CoreModelTransition] = [:]
+
+    mutating func process(_ bytes: ArraySlice<UInt8>, emitLog: (ArraySlice<UInt8>) -> Void) {
+        var idx = bytes.startIndex
+        let end = bytes.endIndex
+        while idx < end {
+            if capturingProgress {
+                let remaining = bytes[idx..<end]
+                if let nl = remaining.firstIndex(of: 0x0A) {
+                    candidate.append(contentsOf: bytes[idx..<nl])
+                    consumeProgressLine()
+                    candidate.removeAll(keepingCapacity: true)
+                    capturingProgress = false
+                    atLineStart = true
+                    idx = bytes.index(after: nl)
+                } else if candidate.count + remaining.count <= Self.maxLineBytes {
+                    candidate.append(contentsOf: remaining)
+                    idx = end
+                } else {
+                    if !candidate.isEmpty {
+                        emitLog(candidate[...])
+                        candidate.removeAll(keepingCapacity: true)
+                    }
+                    capturingProgress = false
+                    atLineStart = false
+                }
+                continue
+            }
+
+            if atLineStart {
+                let b = bytes[idx]
+                if b == Self.prefix[candidate.count] {
+                    candidate.append(b)
+                    idx = bytes.index(after: idx)
+                    if candidate.count == Self.prefix.count {
+                        capturingProgress = true
+                    }
+                } else {
+                    if !candidate.isEmpty {
+                        emitLog(candidate[...])
+                        candidate.removeAll(keepingCapacity: true)
+                    }
+                    atLineStart = false
+                }
+                continue
+            }
+
+            // Fast path: stream directly until next newline.
+            let remaining = bytes[idx..<end]
+            if let nl = remaining.firstIndex(of: 0x0A) {
+                let nextIdx = bytes.index(after: nl)
+                emitLog(bytes[idx..<nextIdx])
+                atLineStart = true
+                idx = nextIdx
+            } else {
+                emitLog(remaining)
+                idx = end
+            }
+        }
+    }
+
+    mutating func flush(emitLog: (ArraySlice<UInt8>) -> Void) {
+        if !candidate.isEmpty {
+            if capturingProgress {
+                consumeProgressLine()
+            } else {
+                emitLog(candidate[...])
+            }
+            candidate.removeAll(keepingCapacity: true)
+        }
+        capturingProgress = false
+        atLineStart = true
+    }
+
+    private mutating func consumeProgressLine() {
+        guard candidate.count > Self.prefix.count else { return }
+        let jsonSlice = candidate[Self.prefix.count...]
+        guard let parsed = try? Self.decoder.decode(CoreModelTransition.self, from: Data(jsonSlice)) else {
+            return
+        }
+        if parsed.state == "unloaded" {
+            transitions.removeValue(forKey: parsed.id)
+        } else {
+            transitions[parsed.id] = parsed
+        }
+    }
+}
+
 /// A single pipe preserves the ordering of the child's stdout and stderr writes.
 /// A serial queue owns the fixed-size ring, independently of UI polling.
 private final class ManagedOutputTail {
@@ -334,6 +627,7 @@ private final class ManagedOutputTail {
     private let logFileURL: URL?
     private var logFileHandle: FileHandle?
     private var lineBuffer = Data()
+    private var progressFilter = LoadProgressStreamFilter()
     private static let stampFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -439,6 +733,32 @@ private final class ManagedOutputTail {
         try? fh.write(contentsOf: Data(formatted.utf8))
     }
 
+    private func ingestLogBytes(_ slice: ArraySlice<UInt8>) {
+        guard !slice.isEmpty else { return }
+        if !listening {
+            overlap.append(contentsOf: slice)
+            listening = overlap.range(of: marker) != nil
+            // Keep a possible partial marker even when it spans two reads.
+            overlap = listening ? Data() : Data(overlap.suffix(marker.count - 1))
+        }
+        appendToLogFile(slice)
+        var offset = slice.startIndex
+        while offset < slice.endIndex {
+            let chunkLen = min(slice.distance(from: offset, to: slice.endIndex), Self.capacity)
+            let chunkEnd = slice.index(offset, offsetBy: chunkLen)
+            let chunk = slice[offset..<chunkEnd]
+            let first = min(chunkLen, Self.capacity - cursor)
+            let firstEnd = chunk.index(chunk.startIndex, offsetBy: first)
+            ring.replaceSubrange(cursor..<(cursor + first), with: chunk[..<firstEnd])
+            if first < chunkLen {
+                ring.replaceSubrange(0..<(chunkLen - first), with: chunk[firstEnd...])
+            }
+            cursor = (cursor + chunkLen) % Self.capacity
+            used = min(Self.capacity, used + chunkLen)
+            offset = chunkEnd
+        }
+    }
+
     private func drain(upTo maximum: Int) {
         guard !source.isCancelled else { return }
         var remaining = maximum
@@ -448,25 +768,18 @@ private final class ManagedOutputTail {
             }
             if bytes < 0 && errno == EINTR { continue }
             if bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return }
-            guard bytes > 0 else { source.cancel(); return }
-
-            if !listening {
-                overlap.append(contentsOf: scratch.prefix(bytes))
-                listening = overlap.range(of: marker) != nil
-                // Keep a possible partial marker even when it spans two reads.
-                overlap = listening ? Data() : Data(overlap.suffix(marker.count - 1))
+            guard bytes > 0 else {
+                progressFilter.flush { self.ingestLogBytes($0) }
+                source.cancel()
+                return
             }
-            appendToLogFile(scratch[..<bytes])
-            let first = min(bytes, Self.capacity - cursor)
-            ring.replaceSubrange(cursor..<(cursor + first), with: scratch[..<first])
-            if first < bytes { ring.replaceSubrange(0..<(bytes - first), with: scratch[first..<bytes]) }
-            cursor = (cursor + bytes) % Self.capacity
-            used = min(Self.capacity, used + bytes)
+
+            progressFilter.process(scratch[..<bytes]) { self.ingestLogBytes($0) }
             remaining -= bytes
         }
     }
 
-    func snapshot(final: Bool) -> (text: String, listening: Bool) {
+    func snapshot(final: Bool) -> (text: String, listening: Bool, transitions: [String: CoreModelTransition]) {
         queue.sync {
             if !source.isCancelled {
                 // Include bytes already written even if Dispatch has not delivered
@@ -478,7 +791,10 @@ private final class ManagedOutputTail {
                 } else if final {
                     drain(upTo: Int.max)
                 }
-                if final { source.cancel() }
+                if final {
+                    progressFilter.flush { self.ingestLogBytes($0) }
+                    source.cancel()
+                }
             }
             let start = (cursor + Self.capacity - used) % Self.capacity
             let first = min(used, Self.capacity - start)
@@ -488,7 +804,7 @@ private final class ManagedOutputTail {
             // Malformed UTF-8 can expand during replacement. Keep the display
             // string within the same byte limit and begin at a scalar boundary.
             let suffix = decoded.utf8.suffix(Self.capacity).drop(while: { ($0 & 0xc0) == 0x80 })
-            return (String(decoding: suffix, as: UTF8.self), listening)
+            return (String(decoding: suffix, as: UTF8.self), listening, progressFilter.transitions)
         }
     }
 }

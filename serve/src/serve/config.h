@@ -286,6 +286,11 @@ struct ServeConfig {
 
   // [[models]] multi-model array (or [models."<id>"] with model_dir, or repeatable --model-dir)
   std::vector<ModelServeConfig> models;
+
+  // Snapshot of base TOML/CLI model definitions captured before --model-overrides
+  // filters disabled entries, so dynamic /v1/models/load preserves TOML inheritance.
+  std::vector<ModelServeConfig> configured_models_template;
+  nlohmann::json global_generation_defaults = nlohmann::json::object();
 };
 
 // Parses TOML config file (explicit --config or auto-discovered default unless
@@ -331,6 +336,12 @@ std::string resolve_model_id(const ServeConfig &config);
 // Returns `config.models` if populated, otherwise synthesizes a 1-element list
 // from the top-level [model] / CLI fields when `model_dir` is non-empty.
 std::vector<ModelServeConfig> resolve_model_configs(const ServeConfig &config);
+
+// Resolves a single dynamically requested model entry (matching the JSON schema
+// used by --model-overrides) against `base_config` and its TOML templates.
+ModelServeConfig resolve_dynamic_model_config(
+    const ServeConfig &base_config, const nlohmann::json &model_entry,
+    const nlohmann::json &defaults_json = nlohmann::json::object());
 
 // Resolves total server-wide UMA memory budget cap in bytes (0 = auto).
 std::uint64_t resolve_total_memory_budget_bytes(const ServeConfig &config);

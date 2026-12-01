@@ -14,14 +14,76 @@ struct MIVModelsScreen: View {
 
     private var managed: Bool { service.settings.mode == .managed }
 
+    private enum ActiveEntry: Identifiable {
+        case loaded(CoreModel, transition: CoreModelTransition?)
+        case transitioning(CoreModelTransition)
+
+        var id: String {
+            switch self {
+            case .loaded(let m, _): return m.id
+            case .transitioning(let t): return t.id
+            }
+        }
+    }
+
+    private var activeEntries: [ActiveEntry] {
+        var entries: [ActiveEntry] = []
+        var seen = Set<String>()
+        for m in service.models {
+            seen.insert(m.id)
+            let t = service.modelTransitions[m.id]
+            entries.append(.loaded(m, transition: (t?.isActive == true) ? t : nil))
+        }
+        let extra = service.modelTransitions.values
+            .filter { $0.isActive && !seen.contains($0.id) }
+            .sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+        for t in extra {
+            entries.append(.transitioning(t))
+        }
+        return entries
+    }
+
+    private func residentBytes(for m: CoreModel) -> Int64? {
+        if let mem = m.residentMemoryBytes, mem > 0 { return Int64(mem) }
+        if let hmem = service.health?.models?.first(where: { $0.id == m.id })?.residentMemoryBytes, hmem > 0 {
+            return Int64(hmem)
+        }
+        return nil
+    }
+
     private var totalActiveFootprint: Int64 {
         service.models.reduce(0) { sum, m in
-            if let mem = m.residentMemoryBytes { return sum + Int64(mem) }
+            if let mem = residentBytes(for: m) { return sum + mem }
             if let local = service.libraryRows.first(where: { $0.apiID == m.id }) {
                 return sum + service.metadata(for: local).sizeBytes
             }
             return sum
         }
+    }
+
+    private var activeSubtitle: String {
+        let transitions = service.modelTransitions.values.filter(\.isActive)
+        let loadingCount = transitions.filter(\.isLoading).count
+        let unloadingCount = transitions.filter(\.isUnloading).count
+        if loadingCount == 0 && unloadingCount == 0 {
+            return String(localized: "models.active.subtitle",
+                          defaultValue: "\(service.models.count) loaded · \(formatBytes(totalActiveFootprint))")
+        }
+        let steadyLoadedCount = service.models.filter { !(service.modelTransitions[$0.id]?.isActive ?? false) }.count
+        var parts: [String] = []
+        if steadyLoadedCount > 0 {
+            parts.append(String(localized: "models.active.count.loaded", defaultValue: "\(steadyLoadedCount) 个已加载"))
+        }
+        if loadingCount > 0 {
+            parts.append(String(localized: "models.active.count.loading", defaultValue: "\(loadingCount) 个加载中"))
+        }
+        if unloadingCount > 0 {
+            parts.append(String(localized: "models.active.count.unloading", defaultValue: "\(unloadingCount) 个卸载中"))
+        }
+        if totalActiveFootprint > 0 {
+            parts.append(formatBytes(totalActiveFootprint))
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var totalLibraryDiskBytes: Int64 {
@@ -39,15 +101,15 @@ struct MIVModelsScreen: View {
             } else if let id = navigation.inspectedModelID {
                 inspectedModelView(id: id)
             } else {
+                let entries = activeEntries
                 VStack(alignment: .leading, spacing: 0) {
                     // MARK: Active Models (1:1 oMLX)
                 SectionHeader(
                     String(localized: "models.active.title", defaultValue: "Active Models"),
-                    subtitle: String(localized: "models.active.subtitle",
-                                     defaultValue: "\(service.models.count) loaded · \(formatBytes(totalActiveFootprint))")
+                    subtitle: activeSubtitle
                 )
                 ListGroup {
-                    if service.models.isEmpty {
+                    if entries.isEmpty {
                         FreeRow(isLast: true) {
                             Text(service.modelsError ?? String(localized: "models.active.empty", defaultValue: "No models loaded"))
                                 .font(.omlxText(DesignTokens.FontSize.callout))
@@ -56,8 +118,18 @@ struct MIVModelsScreen: View {
                                 .padding(.vertical, 14)
                         }
                     } else {
-                        ForEach(Array(service.models.enumerated()), id: \.element.id) { idx, m in
-                            activeRow(m, isLast: idx == service.models.count - 1)
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
+                            let isLast = idx == entries.count - 1
+                            switch entry {
+                            case .loaded(let m, let transition):
+                                if let transition {
+                                    activeTransitionRow(transition, loadedModel: m, isLast: isLast)
+                                } else {
+                                    activeRow(m, isLast: isLast)
+                                }
+                            case .transitioning(let transition):
+                                activeTransitionRow(transition, loadedModel: nil, isLast: isLast)
+                            }
                         }
                     }
                 }
@@ -118,14 +190,16 @@ struct MIVModelsScreen: View {
                                 let active = service.models.contains { $0.id == item.apiID }
                                 let meta = service.metadata(for: item)
                                 let repack = service.activeRepacks[item.directory]
+                                let transition = service.transition(for: item.apiID)
                                 MIVLibraryRow(
                                     model: item,
                                     meta: meta,
                                     repack: repack,
+                                    transition: transition,
                                     isLast: idx == rows.count - 1,
                                     isLoaded: active,
                                     isDeleting: deletingID == item.id,
-                                    isBusy: service.isChangingModels || service.isStopping || deletingID == item.id,
+                                    isBusy: (transition?.isActive == true) || service.isChangingModels || service.isStopping || deletingID == item.id,
                                     onToggleLoad: { load in change(item, load: load) },
                                     onCancelRepack: { service.cancelRepack(for: item.directory) },
                                     onToggleFavorite: {
@@ -145,7 +219,7 @@ struct MIVModelsScreen: View {
                     }
                 }
 
-                FooterBar(error: notice ?? service.libraryError)
+                FooterBar(error: notice ?? service.modelTransitionNotice ?? service.libraryError)
                 }
             }
         }
@@ -193,6 +267,7 @@ struct MIVModelsScreen: View {
     private func activeRow(_ m: CoreModel, isLast: Bool) -> some View {
         let local = service.libraryRows.first(where: { $0.apiID == m.id })
         let meta = local.map { service.metadata(for: $0) }
+        let memText = residentBytes(for: m).map(formatBytes) ?? (meta?.formattedSize ?? "—")
         FreeRow(isLast: isLast) {
             HStack(spacing: 10) {
                 if local?.pinned == true {
@@ -217,7 +292,7 @@ struct MIVModelsScreen: View {
                 StatusPill(status: .custom(color: theme.greenDot,
                                            label: String(localized: "models.active.badge.loaded", defaultValue: "Loaded"),
                                            fillBg: true))
-                Text(m.residentMemoryBytes.map { formatBytes(Int64($0)) } ?? (meta?.formattedSize ?? "—"))
+                Text(memText)
                     .font(.omlxMono(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textSecondary)
                     .frame(minWidth: 60, alignment: .trailing)
@@ -243,6 +318,117 @@ struct MIVModelsScreen: View {
         .onTapGesture {
             if managed, let local { navigation.openModelDetail(local) }
             else { navigation.openInspectedModel(m.id) }
+        }
+    }
+
+    @ViewBuilder
+    private func activeTransitionRow(_ transition: CoreModelTransition, loadedModel: CoreModel?, isLast: Bool) -> some View {
+        let local = service.libraryRows.first(where: { $0.apiID == transition.id })
+        let meta = local.map { service.metadata(for: $0) }
+        let title = local?.title ?? transition.id
+        let alias = (local?.alias.isEmpty == false ? local?.alias : nil)
+            ?? (transition.alias?.isEmpty == false ? transition.alias : nil)
+        let frac = MIVModelTransitionFormat.progressFraction(for: transition)
+        let speedText = MIVModelTransitionFormat.formatSpeed(transition.bytesPerSecond)
+        let byteText = MIVModelTransitionFormat.formatByteProgress(
+            done: transition.bytesDone,
+            total: transition.bytesTotal ?? (meta.map { $0.sizeBytes > 0 ? UInt64($0.sizeBytes) : 0 })
+        )
+        let phaseText = MIVModelTransitionFormat.phaseLabel(for: transition)
+
+        FreeRow(isLast: isLast, verticalPadding: 10) {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 10) {
+                    if local?.pinned == true {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    Text(title)
+                        .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                        .foregroundStyle(theme.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let alias, !alias.isEmpty {
+                        Text(alias)
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(alias)
+                    }
+                    Spacer(minLength: 8)
+                    if transition.isUnloading {
+                        StatusPill(status: .custom(
+                            color: theme.amberDot,
+                            label: String(localized: "models.active.badge.unloading", defaultValue: "Unloading"),
+                            fillBg: true
+                        ))
+                        if let mem = loadedModel.flatMap(residentBytes(for:)).map(formatBytes) ?? meta?.formattedSize {
+                            Text(mem)
+                                .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                                .foregroundStyle(theme.textSecondary)
+                                .frame(minWidth: 60, alignment: .trailing)
+                        }
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 24, height: 24)
+                    } else {
+                        StatusPill(status: .custom(
+                            color: theme.blueDot,
+                            label: String(localized: "models.active.badge.loading", defaultValue: "Loading"),
+                            fillBg: true
+                        ))
+                        if let speedText {
+                            Text(speedText)
+                                .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(theme.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(theme.accentSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        Text(MIVModelTransitionFormat.percentText(for: transition))
+                            .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(theme.textSecondary)
+                            .frame(minWidth: 36, alignment: .trailing)
+                    }
+                }
+
+                if transition.isLoading {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressBar(progress: max(0.015, frac), colors: [theme.blueDot, theme.accent])
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.75)
+                                .frame(width: 12, height: 12)
+                            Text(phaseText)
+                                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                                .foregroundStyle(theme.textSecondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            if let byteText {
+                                Text(byteText)
+                                    .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                                    .monospacedDigit()
+                                    .foregroundStyle(theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                } else if transition.isUnloading {
+                    Text(phaseText)
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if managed, let local { navigation.openModelDetail(local) }
         }
     }
 
@@ -322,11 +508,70 @@ struct MIVModelsScreen: View {
     }
 
     private func formatBytes(_ bytes: Int64) -> String {
+        MIVModelTransitionFormat.formatBytes(bytes)
+    }
+}
+
+enum MIVModelTransitionFormat {
+    static func progressFraction(for transition: CoreModelTransition) -> Double {
+        min(1.0, max(0.0, transition.progress ?? 0.0))
+    }
+
+    static func percentText(for transition: CoreModelTransition) -> String {
+        "\(Int((progressFraction(for: transition) * 100.0).rounded()))%"
+    }
+
+    static func formatBytes(_ bytes: Int64) -> String {
         let b = Double(max(0, bytes))
         if b >= 1024 * 1024 * 1024 { return String(format: "%.1f GB", b / (1024 * 1024 * 1024)) }
         if b >= 1024 * 1024 { return String(format: "%.0f MB", b / (1024 * 1024)) }
         if b >= 1024 { return String(format: "%.0f KB", b / 1024) }
         return "0 B"
+    }
+
+    static func formatSpeed(_ bytesPerSecond: Double?) -> String? {
+        guard let bps = bytesPerSecond, bps.isFinite, bps >= 1024 else { return nil }
+        let gib = 1024.0 * 1024.0 * 1024.0
+        let mib = 1024.0 * 1024.0
+        if bps >= gib { return String(format: "%.1f GB/s", bps / gib) }
+        if bps >= mib { return String(format: "%.0f MB/s", bps / mib) }
+        return String(format: "%.0f KB/s", bps / 1024.0)
+    }
+
+    static func formatByteProgress(done: UInt64?, total: UInt64?) -> String? {
+        guard let total, total > 0 else { return nil }
+        let totalI64 = Int64(min(total, UInt64(Int64.max)))
+        guard let done, done > 0 else { return formatBytes(totalI64) }
+        let doneI64 = Int64(min(done, total))
+        let gib = Double(1024 * 1024 * 1024)
+        if Double(totalI64) >= gib {
+            return String(format: "%.1f / %.1f GB", Double(doneI64) / gib, Double(totalI64) / gib)
+        }
+        return "\(formatBytes(doneI64)) / \(formatBytes(totalI64))"
+    }
+
+    static func phaseLabel(for transition: CoreModelTransition) -> String {
+        if transition.isUnloading {
+            return String(localized: "models.active.phase.unloading", defaultValue: "正在释放 GPU 权重与缓存…")
+        }
+        switch transition.phase ?? "" {
+        case "preparing":
+            return String(localized: "models.active.phase.preparing", defaultValue: "准备加载权重…")
+        case "verifying":
+            return String(localized: "models.active.phase.verifying", defaultValue: "校验权重文件")
+        case "uploading":
+            return String(localized: "models.active.phase.uploading", defaultValue: "加载权重到 GPU")
+        case "draft_verifying":
+            return String(localized: "models.active.phase.draft_verifying", defaultValue: "校验草稿模型")
+        case "draft_uploading":
+            return String(localized: "models.active.phase.draft_uploading", defaultValue: "加载草稿模型")
+        case "initializing":
+            return String(localized: "models.active.phase.initializing", defaultValue: "初始化推理引擎…")
+        case "ready":
+            return String(localized: "models.active.phase.ready", defaultValue: "权重已就绪，等待服务响应…")
+        default:
+            return String(localized: "models.active.phase.loading", defaultValue: "正在加载模型…")
+        }
     }
 }
 
@@ -337,6 +582,7 @@ private struct MIVLibraryRow: View {
     let model: MIVLibraryModel
     let meta: MIVModelMetadata
     let repack: MIVRepackProgress?
+    let transition: CoreModelTransition?
     let isLast: Bool
     let isLoaded: Bool
     let isDeleting: Bool
@@ -446,6 +692,59 @@ private struct MIVLibraryRow: View {
                             .buttonStyle(.omlx(.plain, size: .small))
                     }
                     .padding(.leading, 48)
+                } else if let transition, transition.isActive {
+                    if transition.isLoading {
+                        let frac = MIVModelTransitionFormat.progressFraction(for: transition)
+                        let speedText = MIVModelTransitionFormat.formatSpeed(transition.bytesPerSecond)
+                        let byteText = MIVModelTransitionFormat.formatByteProgress(
+                            done: transition.bytesDone,
+                            total: transition.bytesTotal ?? (meta.sizeBytes > 0 ? UInt64(meta.sizeBytes) : nil)
+                        )
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                ProgressBar(progress: max(0.015, frac), colors: [theme.blueDot, theme.accent])
+                                if let speedText {
+                                    Text(speedText)
+                                        .font(.omlxMono(11, weight: .semibold))
+                                        .monospacedDigit()
+                                        .foregroundStyle(theme.accent)
+                                        .fixedSize()
+                                }
+                                Text(MIVModelTransitionFormat.percentText(for: transition))
+                                    .font(.omlxMono(11, weight: .semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(theme.textSecondary)
+                                    .frame(width: 34, alignment: .trailing)
+                            }
+                            HStack(spacing: 6) {
+                                Text(MIVModelTransitionFormat.phaseLabel(for: transition))
+                                    .font(.omlxText(11))
+                                    .foregroundStyle(theme.textSecondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                                if let byteText {
+                                    Text(byteText)
+                                        .font(.omlxMono(11))
+                                        .monospacedDigit()
+                                        .foregroundStyle(theme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .padding(.leading, 48)
+                    } else if transition.isUnloading {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.75)
+                                .frame(width: 12, height: 12)
+                            Text(MIVModelTransitionFormat.phaseLabel(for: transition))
+                                .font(.omlxText(11))
+                                .foregroundStyle(theme.amberDot)
+                                .lineLimit(1)
+                        }
+                        .padding(.leading, 48)
+                    }
                 }
             }
         }

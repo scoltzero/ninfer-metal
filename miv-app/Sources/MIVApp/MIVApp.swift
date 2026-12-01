@@ -366,7 +366,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let detail = NSMenu()
             detail.autoenablesItems = false
             row.submenu = detail
-            item(loaded.contains(apiID) ? "卸载" : "加载", "power", #selector(toggleModel(_:)), enabled: !service.isChangingModels && !service.isStopping, in: detail).representedObject = model.id
+            let transition = service.transition(for: apiID)
+            let toggleTitle: String = {
+                if let transition, transition.isLoading { return "加载中…" }
+                if let transition, transition.isUnloading { return "卸载中…" }
+                return loaded.contains(apiID) ? "卸载" : "加载"
+            }()
+            item(toggleTitle, "power", #selector(toggleModel(_:)),
+                 enabled: transition == nil && !service.isChangingModels && !service.isStopping,
+                 in: detail).representedObject = model.id
             item("模型设置…", "slider.horizontal.3", #selector(showModel(_:)), in: detail).representedObject = model.id
         }
         for id in loaded.subtracting(represented).sorted() { line(id, in: models) }

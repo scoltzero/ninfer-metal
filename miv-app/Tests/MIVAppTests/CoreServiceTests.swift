@@ -381,4 +381,219 @@ extension CoreServiceTests {
         XCTAssertTrue(service.logText.hasSuffix("FINAL-STDOUT\nFINAL-STDERR\n"))
         XCTAssertFalse(service.logText.contains("AFTER-8-MIB"))
     }
+
+    func testLoadProgressStreamFilterStripsProgressLinesAndHandlesChunkSplits() {
+        var filter = LoadProgressStreamFilter()
+        var emitted = Data()
+        let feed: (String) -> Void = { str in
+            let bytes = Array(str.utf8)
+            filter.process(bytes[...]) { emitted.append(contentsOf: $0) }
+        }
+
+        feed("[ninfer-metal-serve] Loading model 'big-qwen'...\n")
+        // Split a LOAD_PROGRESS line right inside the prefix and JSON body.
+        feed("[ninfer-metal-serve] LOAD_")
+        feed("PROGRESS {\"id\":\"big-qwen\",\"state\":\"loading\",\"phase\":\"uploading\",")
+        feed("\"bytes_done\":53687091200,\"bytes_total\":107374182400,\"progress\":0.70,\"bytes_per_second\":16320875724}\n")
+        feed("[ninfer-metal-serve] Listening on http://127.0.0.1:8080 (1 model(s))\n")
+        // Unrelated flood chunk without newlines passes straight through.
+        feed(String(repeating: "X", count: 2048))
+        filter.flush { emitted.append(contentsOf: $0) }
+
+        let log = String(decoding: emitted, as: UTF8.self)
+        XCTAssertTrue(log.contains("Loading model 'big-qwen'"))
+        XCTAssertTrue(log.contains("Listening on http://127.0.0.1:8080"))
+        XCTAssertFalse(log.contains("LOAD_PROGRESS"))
+        XCTAssertTrue(log.hasSuffix(String(repeating: "X", count: 2048)))
+
+        let t = filter.transitions["big-qwen"]
+        XCTAssertEqual(t?.state, "loading")
+        XCTAssertEqual(t?.phase, "uploading")
+        XCTAssertEqual(t?.bytesDone, 53_687_091_200)
+        XCTAssertEqual(t?.bytesTotal, 107_374_182_400)
+        XCTAssertEqual(t?.progress ?? 0, 0.70, accuracy: 0.001)
+        XCTAssertEqual(t?.bytesPerSecond ?? 0, 16_320_875_724, accuracy: 1.0)
+
+        // An unloaded event removes the transition entry.
+        feed("\n[ninfer-metal-serve] LOAD_PROGRESS {\"id\":\"big-qwen\",\"state\":\"unloaded\",\"phase\":\"unloaded\",\"progress\":1.0}\n")
+        XCTAssertNil(filter.transitions["big-qwen"])
+    }
+
+    func testTransitionFormattingSpeedBytesAndPhases() {
+        let gib = 1024.0 * 1024.0 * 1024.0
+        let mib = 1024.0 * 1024.0
+        XCTAssertEqual(MIVModelTransitionFormat.formatSpeed(15.2 * gib), "15.2 GB/s")
+        XCTAssertEqual(MIVModelTransitionFormat.formatSpeed(820.0 * mib), "820 MB/s")
+        XCTAssertNil(MIVModelTransitionFormat.formatSpeed(nil))
+        XCTAssertNil(MIVModelTransitionFormat.formatSpeed(0))
+        XCTAssertNil(MIVModelTransitionFormat.formatSpeed(.nan))
+
+        let total = UInt64(128) * 1024 * 1024 * 1024
+        let done = UInt64(64) * 1024 * 1024 * 1024
+        XCTAssertEqual(MIVModelTransitionFormat.formatByteProgress(done: done, total: total), "64.0 / 128.0 GB")
+        XCTAssertEqual(MIVModelTransitionFormat.formatByteProgress(done: 0, total: total), "128.0 GB")
+
+        let uploading = CoreModelTransition(
+            id: "qwen", alias: nil, state: "loading", phase: "uploading",
+            bytesDone: done, bytesTotal: total, progress: 0.684,
+            bytesPerSecond: 15.2 * gib, error: nil
+        )
+        XCTAssertEqual(MIVModelTransitionFormat.percentText(for: uploading), "68%")
+        XCTAssertFalse(MIVModelTransitionFormat.phaseLabel(for: uploading).isEmpty)
+
+        let unloading = CoreModelTransition(
+            id: "qwen", alias: nil, state: "unloading", phase: "unloading",
+            bytesDone: nil, bytesTotal: total, progress: 0.0,
+            bytesPerSecond: nil, error: nil
+        )
+        XCTAssertTrue(unloading.isUnloading)
+        XCTAssertFalse(MIVModelTransitionFormat.phaseLabel(for: unloading).isEmpty)
+    }
+
+    @MainActor func testHotLoadAndUnloadKeepExistingModelsAliveAndStreamProgress() async throws {
+        let fm = FileManager.default, suite = UUID().uuidString
+        let dir = fm.temporaryDirectory.appendingPathComponent("MIV-hotload-" + suite)
+        let modelADir = dir.appendingPathComponent("model-a")
+        let modelBDir = dir.appendingPathComponent("model-b")
+        try fm.createDirectory(at: modelADir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: modelBDir, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: modelADir.appendingPathComponent("config.json"))
+        try Data("miv".utf8).write(to: modelADir.appendingPathComponent("model.miv"))
+        try Data("{}".utf8).write(to: modelBDir.appendingPathComponent("config.json"))
+        try Data("miv".utf8).write(to: modelBDir.appendingPathComponent("model.miv"))
+        let script = dir.appendingPathComponent("hot-serve.py")
+        let pidFile = dir.appendingPathComponent("server.pid")
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite); try? fm.removeItem(at: dir) }
+
+        let fixture = #"""
+        #!/usr/bin/python3
+        import argparse, http.server, json, os, pathlib, signal, threading, time
+        args = argparse.ArgumentParser(add_help=False)
+        args.add_argument('--port', type=int)
+        port = args.parse_known_args()[0].port
+        admin_token = os.environ.get('MIV_ADMIN_TOKEN', '')
+        pid_file = pathlib.Path(__file__).with_name('server.pid')
+        pid_file.write_text(str(os.getpid()))
+
+        lock = threading.Lock()
+        loaded = ['model-a']
+        transitions = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_HEAD(self):
+                self.send_response(200); self.send_header('Content-Type', 'text/html')
+                self.send_header('X-MIV-Dashboard', '1'); self.end_headers()
+            def do_GET(self):
+                with lock:
+                    mods = [{'id': m, 'resident_memory_bytes': 1024**3} for m in loaded]
+                    trans = list(transitions.values())
+                if self.path == '/health':
+                    body = json.dumps({'status': 'ok', 'version': 'hot-fixture', 'models': mods, 'loading_models': trans})
+                elif self.path == '/metrics':
+                    body = 'ninfer_metal_requests_total 0\n'
+                else:
+                    body = json.dumps({'data': mods})
+                self.send_response(200); self.end_headers(); self.wfile.write(body.encode())
+            def do_POST(self):
+                if admin_token and self.headers.get('X-MIV-Admin-Token') != admin_token:
+                    self.send_response(401); self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"unauthorized"}}')
+                    return
+                length = int(self.headers.get('Content-Length', '0'))
+                payload = json.loads(self.rfile.read(length).decode())
+                if self.path == '/v1/models/load':
+                    mid = pathlib.Path(payload['model']['directory']).name
+                    st = {
+                        'id': mid, 'state': 'loading', 'phase': 'uploading',
+                        'bytes_done': 64 * 1024**3, 'bytes_total': 128 * 1024**3,
+                        'progress': 0.55, 'bytes_per_second': 15.2 * 1024**3,
+                    }
+                    with lock:
+                        transitions[mid] = st
+                    os.write(2, ('[ninfer-metal-serve] LOAD_PROGRESS ' + json.dumps(st) + '\n').encode())
+                    def finish():
+                        time.sleep(0.55)
+                        with lock:
+                            if mid not in loaded: loaded.append(mid)
+                            transitions.pop(mid, None)
+                    threading.Thread(target=finish, daemon=True).start()
+                    self.send_response(202); self.end_headers(); self.wfile.write(json.dumps(st).encode())
+                elif self.path == '/v1/models/unload':
+                    mid = payload['model']
+                    st = {'id': mid, 'state': 'unloading', 'phase': 'unloading', 'progress': 0.0}
+                    with lock:
+                        transitions[mid] = st
+                    def finish():
+                        time.sleep(0.45)
+                        with lock:
+                            if mid in loaded: loaded.remove(mid)
+                            transitions.pop(mid, None)
+                    threading.Thread(target=finish, daemon=True).start()
+                    self.send_response(202); self.end_headers(); self.wfile.write(json.dumps(st).encode())
+                else:
+                    self.send_response(404); self.end_headers()
+
+        httpd = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler)
+        signal.signal(signal.SIGTERM, lambda s, f: os._exit(0))
+        os.write(2, f'[ninfer-metal-serve] Listening on http://127.0.0.1:{port} (1 model(s))\n'.encode())
+        httpd.serve_forever()
+        """#
+        try fixture.write(to: script, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+
+        var settings = CoreSettings()
+        settings.port = Int.random(in: 49152...65535)
+        let service = CoreService(defaults: defaults, executable: script)
+        defer { service.shutdown() }
+        try service.apply(settings, apiKey: "")
+        var mA = MIVLibraryModel(directory: CoreService.normalPath(modelADir.path))
+        mA.enabled = true
+        let mB = MIVLibraryModel(directory: CoreService.normalPath(modelBDir.path))
+        try service.saveModel(mA)
+        try service.saveModel(mB)
+        service.modelMetadata[mA.directory] = MIVModelMetadata(sizeBytes: 1024 * 1024 * 1024, hasNativeMIV: true, capability: .ready)
+        service.modelMetadata[mB.directory] = MIVModelMetadata(sizeBytes: 128 * 1024 * 1024 * 1024, hasNativeMIV: true, capability: .ready)
+
+        try service.start()
+        let bootDeadline = Date().addingTimeInterval(5)
+        while service.models.map(\.id) != ["model-a"] && Date() < bootDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+            await service.refresh()
+        }
+        XCTAssertEqual(service.models.map(\.id), ["model-a"])
+        let initialPid = try String(contentsOf: pidFile, encoding: .utf8)
+
+        // Hot-load model-b: model-a must STAY loaded (never vanish), PID must NOT change,
+        // and model-b must report live progress + ~15.2 GB/s speed.
+        try await service.setModelLoaded(mB, loaded: true)
+        XCTAssertEqual(service.models.map(\.id), ["model-a"])
+        let loadingB = try XCTUnwrap(service.transition(for: "model-b"))
+        XCTAssertTrue(loadingB.isLoading)
+        XCTAssertEqual(MIVModelTransitionFormat.formatSpeed(loadingB.bytesPerSecond), "15.2 GB/s")
+        XCTAssertEqual(loadingB.progress ?? 0, 0.55, accuracy: 0.01)
+
+        let loadDoneDeadline = Date().addingTimeInterval(5)
+        while (Set(service.models.map(\.id)) != Set(["model-a", "model-b"]) || service.transition(for: "model-b") != nil) && Date() < loadDoneDeadline {
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        XCTAssertEqual(Set(service.models.map(\.id)), Set(["model-a", "model-b"]))
+        XCTAssertNil(service.transition(for: "model-b"))
+        XCTAssertEqual(try String(contentsOf: pidFile, encoding: .utf8), initialPid, "hot-load must not restart core process")
+        XCTAssertFalse(service.logText.contains("LOAD_PROGRESS"))
+
+        // Hot-unload model-a: model-a shows unloading state while model-b remains loaded and PID stays identical.
+        try await service.setModelLoaded(mA, loaded: false)
+        XCTAssertTrue(service.transition(for: "model-a")?.isUnloading == true)
+        XCTAssertTrue(service.models.contains(where: { $0.id == "model-b" }))
+
+        let unloadDoneDeadline = Date().addingTimeInterval(5)
+        while (service.models.map(\.id) != ["model-b"] || service.transition(for: "model-a") != nil) && Date() < unloadDoneDeadline {
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        XCTAssertEqual(service.models.map(\.id), ["model-b"])
+        XCTAssertNil(service.transition(for: "model-a"))
+        XCTAssertEqual(try String(contentsOf: pidFile, encoding: .utf8), initialPid, "hot-unload must not restart core process")
+    }
 }

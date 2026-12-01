@@ -6298,6 +6298,148 @@ void test_active_and_last_request_speed_metrics() {
         "100% prefix cache hit should preserve last_prompt_tps & active_prompt_seconds while advancing generation time");
 }
 
+void test_dynamic_model_lifecycle_and_health_transitions() {
+  const auto assets = build_synthetic_assets();
+  auto make_instance = [&](const std::string &id) {
+    LoadOptions load_opts;
+    load_opts.max_concurrency = 1;
+    load_opts.max_context = 512;
+    load_opts.sampling_contract = "legacy_rejection_v1";
+    FakeBackendOptions fake_opts;
+    fake_opts.vocab_size = assets.vocab_size;
+    std::shared_ptr<Engine> engine(Engine::create_fake(load_opts, fake_opts));
+    ModelInstance inst;
+    inst.id = id;
+    inst.router = std::make_shared<EngineRouter>(engine, assets.eos_ids);
+    inst.tokenizer = assets.tokenizer;
+    inst.chat_template = assets.chat_template;
+    inst.max_context = 512;
+    inst.max_concurrency = 1;
+    return inst;
+  };
+
+  auto host = std::make_shared<MultiModelHost>();
+  host->add_model(make_instance("alpha-model"));
+  host->add_model(make_instance("beta-model"));
+
+  ::setenv("MIV_ADMIN_TOKEN", "e2e-admin-secret", 1);
+  struct UnsetGuard {
+    ~UnsetGuard() { ::unsetenv("MIV_ADMIN_TOKEN"); }
+  } unset_guard;
+
+  ServeConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.allow_empty = true;
+  config.api_key = "test-user-key";
+
+  ServeHttpServer server(config, host);
+  const int port = server.bind();
+  check(port > 0, "dynamic lifecycle bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) {
+      server_thread.join();
+    }
+    host->stop_all();
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+    const httplib::Headers user_auth = {{"Authorization", "Bearer test-user-key"}};
+    const httplib::Headers admin_auth = {{"X-MIV-Admin-Token", "e2e-admin-secret"}};
+
+    // /health exposes loading_models array and both resident models
+    {
+      auto res = client.Get("/health");
+      check(res && res->status == 200, "dynamic /health failed");
+      auto body = Json::parse(res->body);
+      check(body.contains("loading_models") && body.at("loading_models").is_array() &&
+                body.at("loading_models").empty(),
+            "/health must expose empty loading_models when idle");
+      check(body.at("models").size() == 2, "expected 2 loaded models initially");
+    }
+
+    // Admin routes reject missing or invalid X-MIV-Admin-Token even with valid Bearer key
+    {
+      auto r1 = client.Post("/v1/models/unload", user_auth,
+                            R"({"model":"alpha-model"})", "application/json");
+      check(r1 && r1->status == 401,
+            "unload must reject request missing X-MIV-Admin-Token");
+      auto r2 = client.Post("/v1/models/load", user_auth,
+                            R"({"directory":"/nonexistent-miv-dir"})", "application/json");
+      check(r2 && r2->status == 401,
+            "load must reject request missing X-MIV-Admin-Token");
+    }
+
+    // Dynamic load validates directory synchronously and returns 400
+    {
+      auto r = client.Post("/v1/models/load", admin_auth,
+                           R"({"model":{"directory":"/nonexistent-miv-dir-xyz"}})",
+                           "application/json");
+      check(r && r->status == 400, "load with missing dir must return 400");
+    }
+
+    // Hot-unload alpha-model while keeping beta-model alive and serving
+    {
+      auto r = client.Post("/v1/models/unload", admin_auth,
+                           R"({"model":"alpha-model","force":true})",
+                           "application/json");
+      check(r && r->status == 202, "hot-unload must return 202 Accepted");
+      auto body = Json::parse(r->body);
+      check(body.at("id") == "alpha-model" && body.at("state") == "unloading",
+            "hot-unload response must report unloading transition: " + body.dump());
+    }
+
+    // Poll until alpha-model finishes unloading
+    bool unloaded = false;
+    for (int i = 0; i < 60; ++i) {
+      auto hm = client.Get("/health");
+      check(hm && hm->status == 200, "/health during hot-unload must stay 200");
+      auto hj = Json::parse(hm->body);
+      if (hj.at("models").size() == 1 && hj.at("loading_models").empty()) {
+        check(hj.at("models")[0].at("id") == "beta-model",
+              "beta-model must remain intact after unloading alpha-model");
+        check(hj.at("model") == "beta-model",
+              "/health primary model must update dynamically to beta-model");
+        unloaded = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    check(unloaded, "alpha-model did not finish hot-unloading");
+
+    // Verify beta-model stays listed in /v1/models and serves inference cleanly
+    {
+      auto rm = client.Get("/v1/models", user_auth);
+      check(rm && rm->status == 200, "/v1/models failed after hot-unload");
+      auto mj = Json::parse(rm->body);
+      check(mj.at("data").size() == 1 && mj.at("data")[0].at("id") == "beta-model",
+            "only beta-model should remain in /v1/models");
+
+      auto rc = client.Post("/v1/completions", user_auth,
+                            R"({"model":"beta-model","prompt":"hello","max_tokens":4})",
+                            "application/json");
+      check(rc && rc->status == 200,
+            "beta-model must continue serving requests after alpha-model hot-unload");
+    }
+
+    // Unloading an unknown model returns 404
+    {
+      auto r404 = client.Post("/v1/models/unload", admin_auth,
+                              R"({"model":"alpha-model"})", "application/json");
+      check(r404 && r404->status == 404, "unloading already-unloaded model must return 404");
+    }
+
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6368,6 +6510,10 @@ int main(int argc, char **argv) {
     std::cout << "[serve_e2e] PASS: KV acceleration per-model config "
                  "(TOML [models.<id>]/global/env/CLI/App overrides), UDS SPI "
                  "passthrough, /v1/models + /health + /metrics\n";
+
+    test_dynamic_model_lifecycle_and_health_transitions();
+    std::cout << "[serve_e2e] PASS: Dynamic hot-unload/load endpoints, "
+                 "X-MIV-Admin-Token enforcement & /health loading_models telemetry\n";
 
     if (argc > 2 && std::string_view(argv[2]).size() > 0) {
       const std::filesystem::path mock_bin(argv[2]);

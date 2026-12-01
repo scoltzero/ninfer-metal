@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -221,6 +222,16 @@ enum class EventKind {
   failed,
 };
 
+struct LoadProgress {
+  std::string phase;             // "preparing" | "verifying" | "uploading" | "initializing" | "draft_verifying" | "draft_uploading" | "ready"
+  std::uint64_t bytes_done = 0;
+  std::uint64_t bytes_total = 0;
+  double progress = 0.0;         // 0.0 ... 1.0
+  double bytes_per_second = 0.0; // smoothed transfer throughput in bytes/sec
+};
+
+using LoadProgressCallback = std::function<void(const LoadProgress &)>;
+
 struct LoadOptions {
   std::string model_dir;
   std::string draft_dir;
@@ -258,6 +269,8 @@ struct LoadOptions {
   double rope_yarn_beta_fast = 32.0;
   double rope_yarn_beta_slow = 1.0;
   double rope_yarn_mscale = 0.0;
+
+  LoadProgressCallback progress_callback;
 };
 
 struct TrimCacheReport {

@@ -75,11 +75,29 @@ struct CoreSettings: Codable, Equatable {
     }
 }
 
+struct CoreModelTransition: Decodable, Identifiable, Equatable, Sendable {
+    let id: String
+    let alias: String?
+    let state: String          // "loading" | "unloading" | "failed" | "ready" | "unloaded"
+    let phase: String?         // "preparing" | "verifying" | "uploading" | "initializing" | "draft_verifying" | "draft_uploading" | "unloading"
+    let bytesDone: UInt64?
+    let bytesTotal: UInt64?
+    let progress: Double?      // 0.0 ... 1.0
+    let bytesPerSecond: Double?
+    let error: String?
+
+    var isLoading: Bool { state == "loading" }
+    var isUnloading: Bool { state == "unloading" }
+    var isFailed: Bool { state == "failed" }
+    var isActive: Bool { isLoading || isUnloading }
+}
+
 struct CoreHealth: Decodable {
     let status, version: String
     let model, backend: String?
     let maxConcurrency, activeRequests, memoryBudgetBytes: Int?
     let models: [CoreModel]?
+    let loadingModels: [CoreModelTransition]?
 }
 
 struct CoreModel: Decodable, Identifiable {
@@ -100,7 +118,11 @@ struct CoreModel: Decodable, Identifiable {
 
 struct CoreFailure: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let statusCode: Int?
+    init(_ message: String, statusCode: Int? = nil) {
+        self.message = message
+        self.statusCode = statusCode
+    }
     var errorDescription: String? { message }
 }
 
@@ -116,6 +138,7 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
 struct CoreConnection {
     let base: URL
     let key: String
+    var adminToken: String = ""
     var session: URLSession = CoreConnection.ephemeralSession
 
     private static let ephemeralSession: URLSession = {
@@ -129,9 +152,16 @@ struct CoreConnection {
         return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
-    private func request(_ path: String, method: String = "GET") async throws -> (Data, HTTPURLResponse) {
+    private func request(_ path: String, method: String = "GET", body: Data? = nil, admin: Bool = false) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: path.isEmpty ? base : base.appendingPathComponent(path))
         request.httpMethod = method
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        if admin, !adminToken.isEmpty {
+            request.setValue(adminToken, forHTTPHeaderField: "X-MIV-Admin-Token")
+        }
         if path.hasPrefix("v1/"), !key.isEmpty {
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
@@ -139,11 +169,22 @@ struct CoreConnection {
         guard let http = response as? HTTPURLResponse else { throw CoreFailure("服务未返回 HTTP 响应。") }
         if path == "health" && http.statusCode == 503 { return (data, http) }
         switch http.statusCode {
-        case 200: return (data, http)
+        case 200, 202: return (data, http)
         case 401 where path == "v1/models", 403 where path == "v1/models":
-            throw CoreFailure("模型接口认证失败，请检查 API 密钥（HTTP \(http.statusCode)）。")
-        default: throw CoreFailure("服务返回 HTTP \(http.statusCode)。")
+            throw CoreFailure("模型接口认证失败，请检查 API 密钥（HTTP \(http.statusCode)）。", statusCode: http.statusCode)
+        default:
+            if let serverMsg = Self.extractErrorMessage(from: data) {
+                throw CoreFailure(serverMsg, statusCode: http.statusCode)
+            }
+            throw CoreFailure("服务返回 HTTP \(http.statusCode)。", statusCode: http.statusCode)
         }
+    }
+
+    private static func extractErrorMessage(from data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let err = obj["error"] as? [String: Any],
+              let msg = err["message"] as? String, !msg.isEmpty else { return nil }
+        return msg
     }
 
     private func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
@@ -165,6 +206,27 @@ struct CoreConnection {
     func clearCache() async throws -> Int64 {
         struct ClearResp: Decodable { let freedBytes: Int64 }
         return try await decode(ClearResp.self, from: request("v1/cache/clear", method: "POST").0).freedBytes
+    }
+
+    func loadModel(modelOverlay: [String: Any], defaults: [String: Any], replace: Bool = false) async throws -> CoreModelTransition {
+        let payload: [String: Any] = [
+            "model": modelOverlay,
+            "defaults": defaults,
+            "replace": replace,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let (data, _) = try await request("v1/models/load", method: "POST", body: body, admin: true)
+        return try decode(CoreModelTransition.self, from: data)
+    }
+
+    func unloadModel(id: String, force: Bool = true) async throws -> CoreModelTransition {
+        let payload: [String: Any] = [
+            "model": id,
+            "force": force,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let (data, _) = try await request("v1/models/unload", method: "POST", body: body, admin: true)
+        return try decode(CoreModelTransition.self, from: data)
     }
 
     func dashboardAvailable() async -> Bool {
