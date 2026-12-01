@@ -1,7 +1,9 @@
 // QwenForward::Impl methods. The shared layer scheduler owns projection,
 // attention, recurrent and MoE execution for every Qwen architecture.
-void stage_ple(std::span<const U32> tokens, U32 position) {
-  if (!ple_tokens.buffer || std::ranges::none_of(blocks, [](const Block &b) {
+void stage_ple(std::span<const U32> tokens, U32 position,
+               Impl *state_owner = nullptr) {
+  Impl &so = state_owner ? *state_owner : *this;
+  if (!so.ple_tokens.buffer || std::ranges::none_of(blocks, [](const Block &b) {
         return b.ple && !b.ple_resident;
       }))
     return;
@@ -9,7 +11,7 @@ void stage_ple(std::span<const U32> tokens, U32 position) {
   std::vector<U32> prior(context, U32(config.eos_token_id));
   const U32 n = std::min(position, context);
   if (n) {
-    auto bytes = ple_tokens.buffer->view(U64(position - n) * 4, U64(n) * 4);
+    auto bytes = so.ple_tokens.buffer->view(U64(position - n) * 4, U64(n) * 4);
     std::memcpy(prior.data() + context - n, bytes.data(), bytes.size());
     auto eos =
         std::find(prior.rbegin(), prior.rend(), U32(config.eos_token_id));
@@ -31,7 +33,7 @@ void stage_ple(std::span<const U32> tokens, U32 position) {
           ->write(std::as_bytes(std::span(packed.biases)));
     }
   }
-  const_cast<MetalBuffer *>(ple_tokens.buffer)
+  const_cast<MetalBuffer *>(so.ple_tokens.buffer)
       ->write(std::as_bytes(tokens), U64(position) * 4);
 }
 
@@ -132,7 +134,7 @@ void hc_write(Encoder &e) {
   e.dynamic(d, 3, words({t, h, streams, 0}), 0);
 }
 
-void ple_lookup(Encoder &e, const Block &b) {
+void ple_lookup(Encoder &e, const Block &b, const Impl &so) {
   const auto &table = *b.ple;
   const U32 t = e.profile.capacity, heads = config.ple_embed_dim / table.width;
   const auto gather = [&](U64 first, U64 end, Ref codes, Ref scales, Ref biases,
@@ -149,7 +151,7 @@ void ple_lookup(Encoder &e, const Block &b) {
   if (b.ple_resident) {
     auto &hash = e.emit(
         "qwen_forward", "qwen4_hash", {.width = U64(t) * heads}, {.width = 128},
-        {ple_tokens, plane(b.get("layer_multipliers"), "data"),
+        {so.ple_tokens, plane(b.get("layer_multipliers"), "data"),
          plane(b.get("ngram_heads_offsets"), "data"),
          plane(b.get("ngram_heads_vocab_sizes"), "data"), b.indices});
     e.dynamic(hash, 5,
@@ -166,9 +168,9 @@ void ple_lookup(Encoder &e, const Block &b) {
     gather(0, U64(t) * heads, b.codes, b.scales, b.biases, true);
 }
 
-void ple_layer(Encoder &e, const Block &b) {
+void ple_layer(Encoder &e, const Block &b, const Block &sb, const Impl &so) {
   const U32 t = e.profile.capacity, streams = config.hc_count, w = h * streams;
-  ple_lookup(e, b);
+  ple_lookup(e, b, so);
   linear(e, b.get("ple_key_proj"), ple_embed, ple_key, w, config.ple_embed_dim);
   linear(e, b.get("ple_value_proj"), ple_embed, ple_value, h,
          config.ple_embed_dim);
@@ -183,27 +185,27 @@ void ple_layer(Encoder &e, const Block &b) {
   auto &conv_cmd =
       e.emit("qwen_forward", "qwen4_ple_conv", {.width = w}, {.width = 128},
              {hc_normed, direct(b.get("ple_conv1d"), U64(w) * taps), ple_key,
-              b.conv_state, hc_hidden});
+              sb.conv_state, hc_hidden});
   e.dynamic(conv_cmd, 5,
             words({t, 0, w, taps, dilation, (taps - 1) * dilation + 8}), 0, 1);
 }
 
-void qsa_index(Encoder &e, const Block &b) {
-  if (!b.index_raw.buffer)
+void qsa_index(Encoder &e, const Block &b, const Block &sb, const Impl &so) {
+  if (!sb.index_raw.buffer)
     return;
   const U32 t = e.profile.capacity, nh = config.indexer_n_heads,
             d = config.indexer_head_dim;
   linear(e, b.get("index_index_qk_proj"), norm, index_qk, (nh + 1) * d, h);
-  emit_qwen4_index(e, config, max_context, t, index_qk, b.index_raw,
-                   b.index_pooled, direct(b.get("index_q_layernorm"), d),
+  emit_qwen4_index(e, config, max_context, t, index_qk, sb.index_raw,
+                   sb.index_pooled, direct(b.get("index_q_layernorm"), d),
                    direct(b.get("index_k_layernorm"), d), index_query,
                    index_scores, index_selected, 0, 1,
-                   rope_yarn_enabled_ ? rope_yarn_table_ref_ : Ref{});
+                   rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{});
   for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
-    if (feature_layers[tap] != b.layer_index)
+    if (feature_layers[tap] != b.layer_index || !so.index_taps.buffer)
       continue;
     const U32 topk = config.indexer_budget / config.indexer_compress_ratio;
-    Ref out{index_taps.buffer, U64(tap) * topk * 4, U64(topk) * 4};
+    Ref out{so.index_taps.buffer, U64(tap) * topk * 4, U64(topk) * 4};
     auto &copy =
         e.emit("qwen_forward", "omlx_m5_forward_last_row", {.width = 2U * topk},
                {.width = 128}, {index_selected, out});
@@ -212,7 +214,8 @@ void qsa_index(Encoder &e, const Block &b) {
 }
 
 void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
-                  Ref input_tokens) {
+                  Ref input_tokens, const Impl *state_owner = nullptr) {
+  const Impl &so = state_owner ? *state_owner : *this;
   const U32 t = e.profile.capacity, streams = config.hc_count;
   const bool q4_w4a4 = use_w4a4_prefill(e, verify);
   const bool q4_w4a8 = !q4_w4a4 && use_w4a8_prefill(e, verify);
@@ -228,26 +231,29 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
   if (std::ranges::any_of(blocks,
                           [](const Block &b) { return b.ple_resident; })) {
     auto &copy = e.emit("qwen_forward", "qwen4_commit_tokens", {.width = t},
-                        {.width = 64}, {input_tokens, ple_tokens});
+                        {.width = 64}, {input_tokens, so.ple_tokens});
     e.dynamic(copy, 2, words({t, 0}), 0, 1);
   }
-  for (const auto &b : blocks) {
+  for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+    const auto &b = blocks[bi];
+    const auto &sb = so.blocks.at(bi);
     e.begin_stage("layer." + std::to_string(b.layer_index) + ".attention");
     if (b.ple) {
       if (pending)
         hc_write(e);
       pending = false;
-      ple_layer(e, b);
+      ple_layer(e, b, sb, so);
     }
     hc_read(e, b.get("attn_hc_norm"), b.get("attn_input_mix_weight_down"),
             b.get("attn_input_mix_weight_up"),
             &b.get("attn_block_inject_weight"), pending);
     if (b.type == LayerType::full_attention) {
-      qsa_index(e, b);
+      qsa_index(e, b, sb, so);
       attention(e, b, split, envelope, false, {}, nullptr, std::nullopt,
-                q4_w4a8, std::nullopt, q4_w4a4);
+                q4_w4a8, std::nullopt, q4_w4a4, {}, state_owner);
     } else
-      gdn(e, b, verify, false, nullptr, std::nullopt, q4_w4a8, q4_w4a4);
+      gdn(e, b, verify, false, nullptr, std::nullopt, q4_w4a8, q4_w4a4,
+          state_owner);
     e.begin_stage("layer." + std::to_string(b.layer_index) + ".mlp");
     hc_read(e, b.get("mlp_hc_norm"), b.get("mlp_input_mix_weight_down"),
             b.get("mlp_input_mix_weight_up"), &b.get("mlp_block_inject_weight"),

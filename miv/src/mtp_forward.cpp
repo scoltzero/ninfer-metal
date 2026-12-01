@@ -4690,7 +4690,8 @@ MetalSubmission MtpForward::seal_post_verify_frontier(
   }
 
   auto &sv = p.save_local_trunk;
-  Impl::patch_u32(sv.profile, sv.save_params_offset, 1U, chunk_len - 1U);
+  Impl::patch_u32(sv.profile, sv.save_params_offset, sv.src_row_word,
+                  chunk_len - 1U);
   sv.profile.parameters.write("step", sv.profile.parameter_data);
   if (use_icb && sv.profile.icb) {
     accumulate_sub(p.context.replay_icb(*sv.profile.icb));

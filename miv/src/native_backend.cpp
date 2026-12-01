@@ -3702,6 +3702,8 @@ public:
   }
 
   [[nodiscard]] bool batchable() const {
+    if (!owner_.slot_batch_enabled || owner_.config.is_qwen4_exp)
+      return false;
     if (cancelled_->load(std::memory_order_acquire) ||
         in_flight_ar_.has_value() || in_flight_prefill_.has_value() ||
         in_flight_commit_.has_value())
@@ -4239,9 +4241,7 @@ public:
       const auto canonical =
           prefill_next_chunk(offset_, prompt_.size(), pf_contract);
       const std::uint32_t primary_ws_rows =
-          owner_.config.is_qwen4_exp
-              ? program().memory_plan().workspace_rows
-              : owner_.program_at(0).memory_plan().workspace_rows;
+          owner_.program_at(0).memory_plan().workspace_rows;
       std::uint32_t uncontended_cap =
           (program().ane_offload_active() && program().ane_chunk_tokens() > 0U)
               ? std::min<std::uint32_t>(primary_ws_rows,
@@ -4285,12 +4285,21 @@ public:
           owner_.chunked_prefill_enabled &&
           (had_active_decodes || contended_cap != 0 ||
            owner_.active_occupied_count() != 1U);
+      const std::size_t effective_contended_cap =
+          contended_cap == 0
+              ? std::size_t(uncontended_cap)
+              : std::min<std::size_t>(contended_cap,
+                                      std::size_t(uncontended_cap));
       auto count =
           !use_contended
               ? prefill_next_uncontended_chunk(offset_, prompt_.size(),
                                                pf_contract, uncontended_cap)
               : prefill_next_contended_chunk(offset_, prompt_.size(),
-                                             pf_contract, contended_cap);
+                                             pf_contract,
+                                             effective_contended_cap);
+      if (count > std::size_t(primary_ws_rows)) {
+        count = std::size_t(primary_ws_rows);
+      }
       const std::size_t pre_tail = pre_tail_anchor_offset();
       if (pre_tail > offset_ && offset_ + count > pre_tail &&
           will_save_sparse_anchor(pre_tail)) {
@@ -4405,65 +4414,104 @@ public:
         split_for_token0_recall = has_cold_pages;
       }
 
-      if (split_for_token0_recall) {
-        // Prefill count - 1 tokens so question tail queries populate
-        // kv_tail_q_ring, run PrefillEnd eviction + Quest cold-page recall,
-        // then evaluate the final prompt token so Token 0 & the final GDN
-        // step directly attend to recalled NVMe pages.
-        const auto head_span = chunk_span.first(count - 1U);
-        const auto tail_tok = chunk_span.last(1U);
-        auto head_step = with_page_pressure(
-            [&] { return program().run_trunk(head_span, true); });
-        if (mtp_active()) {
-          mtp_prime_sub =
-              mtp()->prime_prefill_chunk(head_span, was_first_chunk, true);
+      {
+        // Delegated prefill on a secondary slot executes inside slot 0's shared
+        // workspace (clobbering slot 0's trunk_hidden_buffer). If slot 0 is
+        // actively decoding with MTP and still holds un-folded post-verify trunk
+        // rows (has_pending_trunk() == false), preserve those kMaxFoldTokens rows
+        // across this slot's delegated prefill + MTP priming.
+        struct PrimaryTrunkGuard {
+          MetalBuffer *buf = nullptr;
+          std::vector<std::byte> saved;
+          ~PrimaryTrunkGuard() {
+            if (buf && !saved.empty()) {
+              try {
+                buf->write(saved, 0U);
+              } catch (...) {
+              }
+            }
+          }
+        } primary_trunk_guard;
+        if (slot_ != 0U && count > program().memory_plan().workspace_rows &&
+            owner_.mtp != nullptr && owner_.occupied.at(0) &&
+            !owner_.mtp->has_pending_trunk() &&
+            owner_.program_at(0).position() > 0U) {
+          const auto &trunk_buf = owner_.program_at(0).trunk_hidden_buffer();
+          const std::uint64_t row_cols =
+              owner_.config.is_qwen4_exp
+                  ? (std::uint64_t(owner_.config.hidden_size) *
+                     std::uint64_t(owner_.config.hc_count))
+                  : std::uint64_t(owner_.config.hidden_size);
+          const std::uint64_t save_bytes = std::min<std::uint64_t>(
+              trunk_buf.size(),
+              std::uint64_t(MtpForward::kMaxFoldTokens) * row_cols * 2ULL);
+          if (save_bytes > 0ULL) {
+            primary_trunk_guard.saved = trunk_buf.read(0U, save_bytes);
+            primary_trunk_guard.buf = const_cast<MetalBuffer *>(&trunk_buf);
+          }
         }
-        prefill_kv_boundary_done_ = true;
-        maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillEnd);
-        step_ = with_page_pressure(
-            [&] { return program().run(tail_tok, sampling_, false, true); });
-        if (mtp_active()) {
-          const auto tail_mtp = mtp()->prime_prefill_chunk(
-              tail_tok, /*is_first_chunk=*/false, true);
-          mtp_prime_sub.dispatch_count += tail_mtp.dispatch_count;
-          mtp_prime_sub.timing.gpu_ms += tail_mtp.timing.gpu_ms;
-          mtp_prime_sub.timing.wall_ms += tail_mtp.timing.wall_ms;
-        }
-        step_.tokens += head_step.tokens;
-        step_.executed_layers += head_step.executed_layers;
-        step_.short_matrix_calls += head_step.short_matrix_calls;
-        step_.short_lane_calls += head_step.short_lane_calls;
-        step_.host_read_bytes += head_step.host_read_bytes;
-        step_.submission.dispatch_count += head_step.submission.dispatch_count;
-        step_.submission.timing.gpu_ms += head_step.submission.timing.gpu_ms;
-        step_.submission.timing.wall_ms += head_step.submission.timing.wall_ms;
-        step_.prefill_delta.prefill_w4a8_tokens +=
-            head_step.prefill_delta.prefill_w4a8_tokens;
-        step_.prefill_delta.prefill_w4a4_tokens +=
-            head_step.prefill_delta.prefill_w4a4_tokens;
-        step_.prefill_delta.prefill_sage2_tokens +=
-            head_step.prefill_delta.prefill_sage2_tokens;
-        step_.prefill_delta.prefill_minference_blocks_skipped +=
-            head_step.prefill_delta.prefill_minference_blocks_skipped;
-        step_.prefill_delta.prefill_minference_blocks_total +=
-            head_step.prefill_delta.prefill_minference_blocks_total;
-        step_.prefill_delta.prefill_cache_blend_hit_tokens +=
-            head_step.prefill_delta.prefill_cache_blend_hit_tokens;
-        step_.prefill_delta.prefill_cache_blend_recomputed_tokens +=
-            head_step.prefill_delta.prefill_cache_blend_recomputed_tokens;
-        step_.prefill_delta.prefill_ane_offload_tokens +=
-            head_step.prefill_delta.prefill_ane_offload_tokens;
-        step_.prefill_delta.prefill_ane_fallback_tokens +=
-            head_step.prefill_delta.prefill_ane_fallback_tokens;
-      } else {
-        step_ = with_page_pressure([&] {
-          return is_last_chunk
-                     ? program().run(chunk_span, sampling_, false, true)
-                     : program().run_trunk(chunk_span, true);
-        });
-        if (mtp_active()) {
-          mtp_prime_sub =
-              mtp()->prime_prefill_chunk(chunk_span, was_first_chunk, true);
+        if (split_for_token0_recall) {
+          // Prefill count - 1 tokens so question tail queries populate
+          // kv_tail_q_ring, run PrefillEnd eviction + Quest cold-page recall,
+          // then evaluate the final prompt token so Token 0 & the final GDN
+          // step directly attend to recalled NVMe pages.
+          const auto head_span = chunk_span.first(count - 1U);
+          const auto tail_tok = chunk_span.last(1U);
+          auto head_step = with_page_pressure(
+              [&] { return program().run_trunk(head_span, true); });
+          if (mtp_active()) {
+            mtp_prime_sub =
+                mtp()->prime_prefill_chunk(head_span, was_first_chunk, true);
+          }
+          prefill_kv_boundary_done_ = true;
+          maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillEnd);
+          step_ = with_page_pressure(
+              [&] { return program().run(tail_tok, sampling_, false, true); });
+          if (mtp_active()) {
+            const auto tail_mtp = mtp()->prime_prefill_chunk(
+                tail_tok, /*is_first_chunk=*/false, true);
+            mtp_prime_sub.dispatch_count += tail_mtp.dispatch_count;
+            mtp_prime_sub.timing.gpu_ms += tail_mtp.timing.gpu_ms;
+            mtp_prime_sub.timing.wall_ms += tail_mtp.timing.wall_ms;
+          }
+          step_.tokens += head_step.tokens;
+          step_.executed_layers += head_step.executed_layers;
+          step_.short_matrix_calls += head_step.short_matrix_calls;
+          step_.short_lane_calls += head_step.short_lane_calls;
+          step_.host_read_bytes += head_step.host_read_bytes;
+          step_.submission.dispatch_count +=
+              head_step.submission.dispatch_count;
+          step_.submission.timing.gpu_ms += head_step.submission.timing.gpu_ms;
+          step_.submission.timing.wall_ms +=
+              head_step.submission.timing.wall_ms;
+          step_.prefill_delta.prefill_w4a8_tokens +=
+              head_step.prefill_delta.prefill_w4a8_tokens;
+          step_.prefill_delta.prefill_w4a4_tokens +=
+              head_step.prefill_delta.prefill_w4a4_tokens;
+          step_.prefill_delta.prefill_sage2_tokens +=
+              head_step.prefill_delta.prefill_sage2_tokens;
+          step_.prefill_delta.prefill_minference_blocks_skipped +=
+              head_step.prefill_delta.prefill_minference_blocks_skipped;
+          step_.prefill_delta.prefill_minference_blocks_total +=
+              head_step.prefill_delta.prefill_minference_blocks_total;
+          step_.prefill_delta.prefill_cache_blend_hit_tokens +=
+              head_step.prefill_delta.prefill_cache_blend_hit_tokens;
+          step_.prefill_delta.prefill_cache_blend_recomputed_tokens +=
+              head_step.prefill_delta.prefill_cache_blend_recomputed_tokens;
+          step_.prefill_delta.prefill_ane_offload_tokens +=
+              head_step.prefill_delta.prefill_ane_offload_tokens;
+          step_.prefill_delta.prefill_ane_fallback_tokens +=
+              head_step.prefill_delta.prefill_ane_fallback_tokens;
+        } else {
+          step_ = with_page_pressure([&] {
+            return is_last_chunk
+                       ? program().run(chunk_span, sampling_, false, true)
+                       : program().run_trunk(chunk_span, true);
+          });
+          if (mtp_active()) {
+            mtp_prime_sub =
+                mtp()->prime_prefill_chunk(chunk_span, was_first_chunk, true);
+          }
         }
       }
       const double pf_wall = RoundCostRecorder::milliseconds(pf_begin);
@@ -5938,7 +5986,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
   // single-chunk prefills (rem <= 512, at least one > 8) fit inside the shared
   // workspace_rows_, execute them together in 1 packed CB instead of 2B - 1
   // serial prefill CBs! (Long > 512 prompts stay un-packed for fairness.)
-  if (decode_slots.empty() && !owner.shared_head && tasks.size() >= 2U) {
+  if (owner.slot_batch_enabled && !owner.config.is_qwen4_exp &&
+      decode_slots.empty() && !owner.shared_head && tasks.size() >= 2U) {
     struct PrefillCand {
       std::size_t index = 0;
       NativeTask *task = nullptr;
@@ -6604,6 +6653,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
   if (!pending.empty()) {
     try {
       const bool use_packed_batch =
+          owner.slot_batch_enabled && !owner.config.is_qwen4_exp &&
           pending.size() >= 2 && !owner.shared_head &&
           (all_verify || none_verify);
       MetalSubmission forward;

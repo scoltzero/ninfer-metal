@@ -2286,6 +2286,7 @@ public:
     ane_layer_plans_.clear();
     ane_ultra_plans_.clear();
     packed_cache_.clear();
+    qwen4_delegated_cache_.clear();
     verify_async_profile_ = nullptr;
     for (auto &ap : ar_pipe_)
       ap.profiles.clear();
@@ -6261,7 +6262,8 @@ public:
                  std::optional<ChunkAttentionRoute> attn_route_override =
                      std::nullopt,
                  bool input_is_a4 = false,
-                 Ref custom_active_kv_pos = {}) {
+                 Ref custom_active_kv_pos = {},
+                 const Impl *state_owner = nullptr) {
     const U32 t = e.profile.capacity;
     e.mark_sublayer("linear_attn_qkv", U16(block.layer_index));
     Ref q_ref = query, k_ref = key, v_ref = value;
@@ -6513,14 +6515,23 @@ public:
     }
 
     e.mark_sublayer("sage2_minf_attn", U16(block.layer_index));
+    const Block &state_block =
+        state_owner ? state_owner->blocks.at(block.layer_index) : block;
+    KvPagePool &slot_pool = state_owner ? *state_owner->page_pool : *page_pool;
+    const U32 slot_max_ctx = state_owner ? state_owner->max_context : max_context;
+    const KvStorageFormat slot_kv_fmt =
+        state_owner ? state_owner->kv_format_ : kv_format_;
+    const Ref slot_yarn_ref =
+        state_owner ? state_owner->rope_yarn_table_ref_ : Ref{};
     emit_attention_state_step(
-        e, block, block, *page_pool, max_context, kv_format_, q_ref, k_ref,
-        v_ref, mixer,
+        e, block, state_block, slot_pool, slot_max_ctx, slot_kv_fmt, q_ref,
+        k_ref, v_ref, mixer,
         custom_attn_pos.buffer ? custom_attn_pos : attention_positions, t,
         split, context_envelope, true, std::nullopt, nullptr,
         attn_route_override,
         custom_active_kv_pos.buffer ? custom_active_kv_pos
-                                    : active_kv_positions);
+                                    : active_kv_positions,
+        nullptr, slot_yarn_ref);
     e.mark_sublayer("linear_attn_o", U16(block.layer_index));
     if (input_is_a4 &&
         try_linear_w4a4_base(e, block.get("attention_o"), mixer, delta, h, q)) {
@@ -6909,7 +6920,8 @@ public:
   void gdn(Encoder &e, const Block &block, bool verify,
            bool input_is_f16 = false, std::optional<U32> *io_sq_slot = nullptr,
            std::optional<U32> out_sq_slot = std::nullopt,
-           bool input_is_a8 = false, bool input_is_a4 = false) {
+           bool input_is_a8 = false, bool input_is_a4 = false,
+           const Impl *state_owner = nullptr) {
     const auto &c = config;
     const U32 t = e.profile.capacity;
     e.mark_sublayer("linear_gdn_qkvz_ab", U16(block.layer_index));
@@ -7346,9 +7358,11 @@ public:
 
     bool gdn_fused_sq = false;
     e.mark_sublayer("gdn_stage1_3", U16(block.layer_index));
+    const Block &state_block =
+        state_owner ? state_owner->blocks.at(block.layer_index) : block;
     emit_gdn_state_step(
-        e, block, block, qkv_ref, z_ref, a_ref, b_ref, convolved, recurrent,
-        mixer, t, verify, true, true, 0U,
+        e, block, state_block, qkv_ref, z_ref, a_ref, b_ref, convolved,
+        recurrent, mixer, t, verify, true, true, 0U,
         io_sq_slot != nullptr ? out_sq_slot : std::optional<U32>{},
         &gdn_fused_sq, /*out_w4a8=*/input_is_a8, false, true, nullptr,
         /*out_w4a4=*/input_is_a4);
@@ -9169,7 +9183,8 @@ public:
                   bool trunk_only = false, Ref custom_token_ids = {},
                   std::optional<ChunkAttentionRoute> attn_route_override =
                       std::nullopt,
-                  Ref custom_active_kv_pos = {}) {
+                  Ref custom_active_kv_pos = {},
+                  const Impl *state_owner = nullptr) {
     Encoder e(
         context, libraries, t,
         (verify ? "qwen.verify" : "qwen.forward") +
@@ -9207,9 +9222,11 @@ public:
                      hidden, zero, v, h);
     if (config.is_qwen4_exp)
       qwen4_layers(e, verify, split, context_envelope,
-                   custom_token_ids.buffer ? custom_token_ids : token_ids);
+                   custom_token_ids.buffer ? custom_token_ids : token_ids,
+                   state_owner);
     const bool extract_last_row_head =
-        !verify && !defer_sample && !inspect_tensors_workspace && t > 8U;
+        !verify && !defer_sample &&
+        (state_owner != nullptr || (!inspect_tensors_workspace && t > 8U));
     const bool nax_head =
         !config.is_qwen4_exp && !has_bypass_lora(head) &&
         use_mxfp4_nax_for_weight(head, extract_last_row_head ? 1U : t) && [&] {
@@ -9526,24 +9543,25 @@ public:
       }
       ++layer_index;
     }
+    const Impl &so = state_owner ? *state_owner : *this;
     if (trunk_only) {
-      if (feature_history.buffer && !verify) {
+      if (so.feature_history.buffer && !verify) {
         e.begin_stage("head");
         e.mark_sublayer("head_sample");
-        append_features(e);
+        append_features(e, so.feature_history, so.feature_ring_rows_);
       }
       return e.finish();
     }
     e.begin_stage("head");
     e.mark_sublayer("head_sample");
     restore_carried_xs();
-    if (feature_history.buffer && !verify)
-      append_features(e);
+    if (so.feature_history.buffer && !verify)
+      append_features(e, so.feature_history, so.feature_ring_rows_);
     Ref sample_logits = last_logits;
     if (extract_last_row_head) {
       Ref last_hidden{delta.buffer, 0, mul(h, 2)};
       Ref last_norm{norm.buffer, 0, mul(h, 2)};
-      Ref row0_logits{logits.buffer, 0, mul(v, 2)};
+      Ref row0_logits{so.logits.buffer, 0, mul(v, 2)};
       auto &extract = e.emit(
           "qwen_forward", "omlx_m5_forward_last_row", {.width = h},
           {.width = 256}, {config.is_qwen4_exp ? norm : hidden, last_hidden});
@@ -9846,13 +9864,16 @@ public:
     return e.finish();
   }
 
-  void append_features(Encoder &e) {
+  void append_features(Encoder &e, Ref dst_feature_history = {},
+                       U32 dst_ring_rows = 0U) {
     const U32 width = h * U32(feature_layers.size());
+    const Ref dst =
+        dst_feature_history.buffer ? dst_feature_history : feature_history;
+    const U32 ring_rows = dst_ring_rows ? dst_ring_rows : feature_ring_rows_;
     auto &d = e.emit("qwen_forward", "omlx_m5_forward_copy_rows_ring",
                      {.width = U64(e.profile.capacity) * width}, {.width = 128},
-                     {features, feature_history});
-    e.dynamic(d, 2, words({e.profile.capacity, width, 0, feature_ring_rows_}),
-              0, 2);
+                     {features, dst});
+    e.dynamic(d, 2, words({e.profile.capacity, width, 0, ring_rows}), 0, 2);
   }
 
   Profile compile_commit() {
@@ -11860,10 +11881,224 @@ public:
     return packed_cache_.front();
   }
 
+  struct Qwen4DelegatedKey {
+    U64 slot_owner_id = 0;
+    U32 capacity = 0;
+    bool trunk_only = false;
+    bool operator==(const Qwen4DelegatedKey &) const = default;
+  };
+  struct CachedQwen4DelegatedProfile {
+    Qwen4DelegatedKey key;
+    Profile profile;
+  };
+
+  Profile &acquire_qwen4_delegated_profile(const Impl &slot, U32 cap,
+                                           bool trunk_only) {
+    const Qwen4DelegatedKey key{slot.owner_id, cap, trunk_only};
+    for (auto it = qwen4_delegated_cache_.begin();
+         it != qwen4_delegated_cache_.end(); ++it) {
+      if (it->key == key) {
+        if (it != qwen4_delegated_cache_.begin()) {
+          CachedQwen4DelegatedProfile hit = std::move(*it);
+          qwen4_delegated_cache_.erase(it);
+          qwen4_delegated_cache_.push_front(std::move(hit));
+        }
+        return qwen4_delegated_cache_.front().profile;
+      }
+    }
+    if (qwen4_delegated_cache_.size() >= 32U) {
+      qwen4_delegated_cache_.pop_back();
+    }
+    Profile prof = compile(cap, /*verify=*/false, /*split=*/false,
+                           /*context_envelope=*/0U, /*defer_sample=*/false,
+                           /*custom_sampled=*/{}, /*custom_attn_pos=*/{},
+                           /*feed_next_token=*/{},
+                           ".q4del.s" + std::to_string(slot.owner_id),
+                           trunk_only, /*custom_token_ids=*/{},
+                           /*attn_route_override=*/std::nullopt,
+                           /*custom_active_kv_pos=*/{}, &slot);
+    ensure_profile_icb(context, prof);
+    qwen4_delegated_cache_.push_front(
+        CachedQwen4DelegatedProfile{key, std::move(prof)});
+    return qwen4_delegated_cache_.front().profile;
+  }
+
+  QwenForwardResult
+  execute_qwen4_delegated_prefill(QwenForward &secondary_slot,
+                                  std::span<const U32> tokens,
+                                  const GpuSamplingOptions &sampling,
+                                  bool use_icb, bool trunk_only) {
+    if (shared_primary_ != nullptr) {
+      return shared_primary_->impl_->execute_qwen4_delegated_prefill(
+          secondary_slot, tokens, sampling, use_icb, trunk_only);
+    }
+    require_no_async_in_flight("execute_qwen4_delegated_prefill");
+    auto &sp = *secondary_slot.impl_;
+    sp.require_no_async_in_flight("execute_qwen4_delegated_prefill");
+    execution_started = true;
+    sp.execution_started = true;
+    if (sp.pending_verify)
+      throw std::logic_error("Qwen verification must commit or abort first");
+    if (tokens.empty() || tokens.size() > workspace_rows_ ||
+        tokens.size() > sp.max_context - sp.next_position ||
+        std::any_of(tokens.begin(), tokens.end(),
+                    [&](U32 id) { return id >= sp.v; })) {
+      throw std::invalid_argument(
+          "Qwen delegated prefill token/context request invalid");
+    }
+    if (!trunk_only &&
+        (sampling.contract != sp.sampling_contract || sampling.top_k > 64U ||
+         (sampling.temperature > 0.0F && sampling.top_k == 0U) ||
+         sampling.temperature < 0.0F || !std::isfinite(sampling.temperature) ||
+         !std::isfinite(sampling.top_p) || sampling.top_p < 0.0F ||
+         sampling.top_p > 1.0F)) {
+      throw std::invalid_argument("Qwen delegated prefill sampling invalid");
+    }
+    if (sp.shared_contract_identity != shared_contract_identity) {
+      throw std::invalid_argument(
+          "Qwen delegated prefill slot differs in execution contract");
+    }
+
+    const U32 count = U32(tokens.size());
+    const U32 start_pos = sp.next_position;
+    const U32 active_start_pos = sp.current_active_kv_tokens();
+    const U32 cap = select_forward_bucket_capacity(count, sp.max_context);
+    auto &profile = acquire_qwen4_delegated_profile(sp, cap, trunk_only);
+
+    auto *slot_pool = sp.page_pool.get();
+    if (slot_pool && slot_pool->tokens() != sp.next_position)
+      throw std::logic_error("Qwen KV page frontier disagrees with model");
+    const auto page_copies =
+        slot_pool ? slot_pool->begin_append(count) : std::vector<KvPageCopy>{};
+    struct PageGuard {
+      KvPagePool *pool;
+      bool active;
+      ~PageGuard() {
+        if (active)
+          try {
+            pool->abort();
+          } catch (...) {
+          }
+      }
+    } page_guard{slot_pool, slot_pool != nullptr};
+    sp.execute_cow_copies(page_copies);
+
+    sp.last_trace_tokens = 0U;
+    stage_ple(tokens, start_pos, &sp);
+    std::fill_n(token_staging.begin(), profile.capacity, 0U);
+    std::copy(tokens.begin(), tokens.end(), token_staging.begin());
+    const_cast<MetalBuffer *>(token_ids.buffer)
+        ->write(std::as_bytes(std::span(token_staging).first(profile.capacity)));
+    for (const auto &patch : profile.patches) {
+      const U32 value =
+          resolve_patch_value(patch, count, start_pos, active_start_pos);
+      std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
+                  &value, 4);
+    }
+    if (attention_positions.buffer) {
+      std::array<U32, 4096> positions{};
+      for (U32 i = 0; i < count; ++i)
+        positions[i] = start_pos + i;
+      const_cast<MetalBuffer *>(attention_positions.buffer)
+          ->write(std::as_bytes(std::span(positions).first(count)));
+    }
+    if (active_kv_positions.buffer) {
+      std::array<U32, 4096> akv_positions{};
+      for (U32 i = 0; i < count; ++i)
+        akv_positions[i] = active_start_pos + i;
+      const_cast<MetalBuffer *>(active_kv_positions.buffer)
+          ->write(std::as_bytes(std::span(akv_positions).first(count)));
+    }
+    if (!trunk_only) {
+      if (sampling_contract == SamplingContract::PositionCoupledV1) {
+        const PositionSamplingRow row{.seed = sampling.seed,
+                                      .position = U64(start_pos) + count,
+                                      .top_k = sampling.top_k,
+                                      .temperature = sampling.temperature,
+                                      .top_p = sampling.top_p};
+        std::memcpy(profile.parameter_data.data() + profile.sampling_offset,
+                    &row, sizeof(row));
+      } else {
+        const SampleParams params{v,
+                                  sampling.top_k,
+                                  sampling.temperature,
+                                  sampling.top_p,
+                                  sampling.seed,
+                                  sampling.stream,
+                                  U32(start_pos + count - 1U)};
+        std::memcpy(profile.parameter_data.data() + profile.sampling_offset,
+                    &params, sizeof(params));
+      }
+    }
+    profile.parameters.write("step", profile.parameter_data);
+
+    QwenForwardResult result{.tokens = count,
+                             .executed_layers = U32(blocks.size()),
+                             .short_matrix_calls = profile.short_matrix_calls,
+                             .short_lane_calls = profile.short_lane_calls};
+    if (use_icb && profile.icb) {
+      result.submission = context.replay_icb(*profile.icb);
+    } else {
+      const std::array invocation = {
+          MetalCommandInvocation{.plan = &profile.plan,
+                                 .bindings = profile.bindings,
+                                 .parameters = &profile.parameters}};
+      result.submission = context.execute_batch(invocation);
+    }
+    if (!trunk_only) {
+      const auto token = sampled.buffer->read(
+          0, sampling_contract == SamplingContract::PositionCoupledV1 ? 8 : 4);
+      std::memcpy(&result.token, token.data(), 4);
+      result.host_read_bytes = token.size();
+      if (sampling_contract == SamplingContract::PositionCoupledV1) {
+        U32 flag = 0;
+        std::memcpy(&flag, token.data() + 4, 4);
+        if (flag & 2)
+          throw std::runtime_error("nonfinite position target logits");
+        if (flag & 1) {
+          auto ib = position_ids.buffer->read(0, U64(sampling.top_k) * 4);
+          auto sb = position_scores.buffer->read(0, U64(sampling.top_k) * 4);
+          std::vector<U32> ids(sampling.top_k);
+          std::vector<float> scores(sampling.top_k);
+          std::memcpy(ids.data(), ib.data(), ib.size());
+          std::memcpy(scores.data(), sb.data(), sb.size());
+          result.token = position_sample_candidates(
+              ids, scores,
+              {.seed = sampling.seed,
+               .position = U64(start_pos) + count,
+               .top_k = sampling.top_k,
+               .temperature = sampling.temperature,
+               .top_p = sampling.top_p});
+          result.host_read_bytes += ib.size() + sb.size();
+        }
+      } else if (result.token >= v) {
+        throw std::runtime_error("nonfinite or invalid legacy sampled token");
+      }
+    }
+
+    if (slot_pool)
+      slot_pool->commit(count);
+    sp.next_position += count;
+    sp.advance_tail_q_valid(count);
+    sp.last_logits_row = 0U;
+    sp.has_last_logits = !trunk_only;
+    page_guard.active = false;
+    sp.record_prefill_telemetry(
+        count, start_pos, profile.used_w4a8, profile.used_sage2,
+        profile.used_minference, profile.capacity,
+        profile.minf_context_envelope, /*used_ane=*/false,
+        &result.prefill_delta, std::nullopt, profile.used_w4a4);
+    return result;
+  }
+
   QwenForwardResult
   execute_delegated_prefill(QwenForward &secondary_slot,
                             std::span<const U32> tokens,
                             const GpuSamplingOptions &sampling, bool use_icb) {
+    if (config.is_qwen4_exp) {
+      return execute_qwen4_delegated_prefill(secondary_slot, tokens, sampling,
+                                             use_icb, /*trunk_only=*/false);
+    }
     const std::array<PackedSlotSlice, 1> slice{{
         PackedSlotSlice{.slot_program = &secondary_slot,
                         .slot_index = 0U,
@@ -11950,6 +12185,10 @@ public:
     if (shared_primary_ != nullptr) {
       return shared_primary_->impl_->run_packed_batch_impl(
           slices, use_icb, sample_in_icb, scatter_slot_logits);
+    }
+    if (config.is_qwen4_exp) {
+      throw std::invalid_argument(
+          "Qwen packed batch is unsupported for qwen4_exp");
     }
     if (slices.empty() || slices.size() > 8U) {
       throw std::invalid_argument("Qwen packed batch requires 1..8 slot slices");
@@ -17546,6 +17785,7 @@ public:
   std::vector<Profile> split_profiles, split_verify_profiles,
       split_batch_profiles;
   std::deque<CachedPackedProfile> packed_cache_;
+  std::deque<CachedQwen4DelegatedProfile> qwen4_delegated_cache_;
   std::vector<U32> token_staging;
   std::vector<U32> feature_layers;
   bool inspect_routes_enabled = false;
@@ -18468,6 +18708,12 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
                                          bool use_icb) {
   auto &p = *impl_;
   p.require_no_async_in_flight("run_trunk");
+  if (p.shared_primary_ != nullptr && p.config.is_qwen4_exp &&
+      tokens.size() > p.workspace_rows_) {
+    GpuSamplingOptions unused_samp{.contract = p.sampling_contract};
+    return p.shared_primary_->impl_->execute_qwen4_delegated_prefill(
+        *this, tokens, unused_samp, use_icb, /*trunk_only=*/true);
+  }
   if (p.shared_primary_ != nullptr || p.inspect_routes_enabled ||
       p.inspect_tensors_workspace || p.prefill_in_flight_count_ != 0U ||
       tokens.size() <= 8U || p.prefill_pipe_[0].profiles.empty()) {

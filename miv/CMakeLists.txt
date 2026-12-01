@@ -3232,6 +3232,13 @@ if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_qwen_forward_resources
     ENVIRONMENT "MIV_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR};MIV_TEST_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR}")
   add_test(NAME omlx_m5_qwen4_rollback COMMAND omlx_m5_qwen4_rollback "${_qwen4_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}")
   set_tests_properties(omlx_m5_qwen4_rollback PROPERTIES FIXTURES_REQUIRED qwen4_fixture)
+  add_executable(omlx_m5_qwen4_concurrency_tests tests/qwen4_concurrency_tests.cpp)
+  target_include_directories(omlx_m5_qwen4_concurrency_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+  target_compile_options(omlx_m5_qwen4_concurrency_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_link_libraries(omlx_m5_qwen4_concurrency_tests PRIVATE omlx_m5_core_runtime)
+  add_dependencies(omlx_m5_qwen4_concurrency_tests omlx_m5_qwen_forward_resources omlx_m5_mivfp4_encoder)
+  add_test(NAME omlx_m5_qwen4_concurrency COMMAND omlx_m5_qwen4_concurrency_tests "${_qwen4_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_qwen4_concurrency PROPERTIES FIXTURES_REQUIRED qwen4_fixture)
 endif()
 
 if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_inspect_materialization)
