@@ -3121,13 +3121,58 @@ public:
         dynamic_rows ? std::optional<U32>(5U) : std::nullopt;
 
     const U32 experts = config.num_experts, top = config.num_experts_per_token;
-    emit_linear(e, moe_router, get("norm"), get("router"), experts, h,
-                explicit_t);
-
     if (moe_gate.has_fwht64() != moe_up.has_fwht64()) {
       throw std::invalid_argument(
           "MTP MoE gate_proj and up_proj must share identical fwht64 state");
     }
+    const std::optional<U32> m9_explicit_t =
+        dynamic_rows ? std::nullopt : std::optional<U32>{rows};
+    if (config.is_qwen4_exp && rows >= 1U && rows <= 8U &&
+        !shared_expert_gate.planes.empty() &&
+        can_moe9_mivfp4(moe_nax_ws, moe_gate, moe_up, moe_down,
+                        shared_gate_proj, shared_up_proj, shared_down_proj,
+                        mtp_affine_cache.get(), rows, h, f, shared_f, top,
+                        experts, get("expert_output"))) {
+      bool fused_sgate = false;
+      if (!emit_moe9_router_qwen4_fused_bt(
+              e, moe_router, &shared_expert_gate, mtp_affine_cache.get(),
+              get("norm"), get("zero"), get("router"), get("route_ids"),
+              get("route_scores"), get("shared_gate"), moe_nax_ws.router_done,
+              rows, h, experts, top, config.norm_topk_prob, 0U, m9_explicit_t,
+              &fused_sgate)) {
+        emit_linear(e, moe_router, get("norm"), get("router"), experts, h,
+                    explicit_t);
+        auto &rt = e.emit("qwen_forward", "qwen4_router",
+                          {.width = 32, .height = rows}, {.width = 32},
+                          {get("router"), get("route_ids"),
+                           get("route_scores")});
+        e.dynamic(rt, 3,
+                  words({rows, experts, top, U32(config.norm_topk_prob)}),
+                  tok_w0);
+      }
+      if (!fused_sgate) {
+        emit_linear(e, shared_expert_gate, get("norm"), get("shared_gate"), 1U,
+                    h, explicit_t);
+      }
+      Ref m9_in = get("norm");
+      if (moe_gate.has_fwht64()) {
+        detail::forward::emit_fwht64_bf16(e, get("norm"), fwht_scratch, h,
+                                          explicit_t);
+        m9_in = fwht_scratch;
+      }
+      if (emit_moe9_mivfp4_bt(
+              e, moe_nax_ws, moe_gate, moe_up, moe_down, shared_gate_proj,
+              shared_up_proj, shared_down_proj, mtp_affine_cache.get(), m9_in,
+              get("route_ids"), get("route_scores"), get("shared_gate"),
+              get("delta"), rows, h, f, m9_explicit_t, Ref{}, Ref{}, 0u,
+              /*fuse_add_sq=*/false, top, experts, /*qwen4_round=*/true,
+              get("expert_output"))) {
+        return;
+      }
+    }
+    emit_linear(e, moe_router, get("norm"), get("router"), experts, h,
+                explicit_t);
+
     Ref moe_in = get("norm");
     if (moe_gate.has_fwht64()) {
       detail::forward::emit_fwht64_bf16(e, get("norm"), fwht_scratch, h,

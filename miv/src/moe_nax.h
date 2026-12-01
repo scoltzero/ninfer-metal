@@ -204,6 +204,7 @@ struct MoeNaxWorkspace {
   Ref mid_qa;
   Ref mid_sa;
   Ref mid_ra;
+  Ref router_done;
   U32 max_t = 0;
   U32 max_rows = 0;
   U32 max_experts = 256;
@@ -243,6 +244,12 @@ struct MoeNaxWorkspace {
     mid_qa = mk(U64(max_rows) * f);
     mid_sa = mk(U64(max_rows) * f_groups * 4u);
     mid_ra = mk(U64(max_rows) * f_groups * 4u);
+    {
+      auto rbuf = std::make_unique<MetalBuffer>(ctx.make_buffer(256u));
+      rbuf->zero();
+      router_done = Ref{rbuf.get(), 0, 256u};
+      buffers.push_back(std::move(rbuf));
+    }
     active = true;
   }
 };
@@ -2210,6 +2217,169 @@ inline bool can_moe9_mivfp4(
   return mid_buf.bytes >= U64(t) * U64(top_k + 1u) * U64(f) * 2ULL;
 }
 
+inline bool can_moe9_router_qwen4_fused_bt(
+    const MaterializedWeightView &router_w, const AffineNaxCache *affine_cache,
+    U32 rows, U32 h, U32 num_experts, U32 top_k) {
+  if (!moe9_t1_enabled() || (rows >= 2u && !moe9_bt_enabled()) || rows < 1u ||
+      rows > 8u || num_experts == 0u || num_experts > 512u ||
+      (num_experts % 2u) != 0u || top_k == 0u || top_k > 16u ||
+      router_w.has_fwht64() || router_w.parent_shape.size() != 2u ||
+      router_w.row_count != num_experts || router_w.in_features != h ||
+      h < 64u || (h % 64u) != 0u) {
+    return false;
+  }
+  if (router_w.format == "direct_bf16_v1") {
+    return true;
+  }
+  if (affine_nax_bits(router_w.format) == 8u) {
+    if (affine_cache != nullptr) {
+      if (const auto *tw = affine_cache->find(router_w.object_id);
+          tw != nullptr && tw->bits == 8u && tw->bn == 16u &&
+          tw->n == num_experts && tw->k == h) {
+        return true;
+      }
+    }
+    if (is_oq_nax_pretiled_layout(router_w.layout)) {
+      return true;
+    }
+    const U32 gs = affine_nax_group_size(router_w.format);
+    if (router_w.layout == "oq_rowsplit_k128_v1" && (gs == 64u || gs == 128u) &&
+        router_w.padded_k >= h && (router_w.padded_k % gs) == 0u) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Emits 1-dispatch fused Qwen4 router + softmax/bf16/top-k + concurrent shared_gate
+// for B=1..8 (static or dynamic rows). Self-resets done_buf[moe_slot*8 + b] to 0.
+inline bool emit_moe9_router_qwen4_fused_bt(
+    Encoder &e, const MaterializedWeightView &router_w,
+    const MaterializedWeightView *sgate_w, const AffineNaxCache *affine_cache,
+    Ref norm, Ref zero, Ref router_logits_out, Ref route_ids_out,
+    Ref route_scores_out, Ref shared_gate_out, Ref moe_tg_done_buf, U32 rows,
+    U32 h, U32 num_experts, U32 top_k, bool norm_topk_prob, U32 moe_slot = 0u,
+    std::optional<U32> explicit_t = {}, bool *fused_shared_gate_out = nullptr) {
+  if (fused_shared_gate_out) *fused_shared_gate_out = false;
+  if (!moe_tg_done_buf.buffer ||
+      !can_moe9_router_qwen4_fused_bt(router_w, affine_cache, rows, h,
+                                      num_experts, top_k)) {
+    return false;
+  }
+  if (moe_tg_done_buf.bytes < U64(moe_slot * 8u + rows) * 4ULL ||
+      !norm.buffer || norm.bytes < U64(rows) * U64(h) * 2ULL ||
+      !router_logits_out.buffer ||
+      router_logits_out.bytes < U64(rows) * U64(num_experts) * 2ULL ||
+      !route_ids_out.buffer ||
+      route_ids_out.bytes < U64(rows) * U64(top_k) * 4ULL ||
+      !route_scores_out.buffer ||
+      route_scores_out.bytes < U64(rows) * U64(top_k) * 2ULL) {
+    return false;
+  }
+
+  U32 r_mode = 0u, r_pad_k = h, r_gs = 64u;
+  U32 r_pad_n = (num_experts + 15u) & ~15u;
+  Ref r_c = zero, r_a0 = zero, r_a1 = zero;
+  if (router_w.format == "direct_bf16_v1") {
+    r_mode = 0u;
+    r_c = plane(router_w, "data");
+  } else {
+    r_gs = affine_nax_group_size(router_w.format);
+    const TiledAffineWeight *tw =
+        affine_cache ? affine_cache->find(router_w.object_id) : nullptr;
+    if (tw && tw->bits == 8u && tw->bn == 16u && tw->n == num_experts &&
+        tw->k == h) {
+      r_mode = 1u;
+      r_c = tw->codes;
+      r_a0 = tw->sb;
+      r_pad_n = tw->padded_n;
+      r_gs |= 0x80000000u;
+    } else if (is_oq_nax_pretiled_layout(router_w.layout)) {
+      r_mode = 1u;
+      r_c = plane(router_w, "nax_codes");
+      r_a0 = plane(router_w, "nax_sb");
+      if (is_oq_nax_lane_v2_layout(router_w.layout)) {
+        r_gs |= 0x80000000u;
+      }
+    } else {
+      r_mode = 2u;
+      r_pad_k = U32(router_w.padded_k);
+      r_c = plane(router_w, "code");
+      r_a0 = plane(router_w, "scale");
+      r_a1 = plane(router_w, "bias");
+    }
+  }
+
+  U32 sg_mode = 0u, sg_pad_k = h, sg_gs = 64u, sg_pad_n = 16u;
+  Ref sg_c = zero, sg_a0 = zero, sg_a1 = zero;
+  if (sgate_w != nullptr && shared_gate_out.buffer != nullptr &&
+      shared_gate_out.bytes >= U64(rows) * 2ULL &&
+      can_moe9_shared_gate_fused_t1(*sgate_w, affine_cache, h)) {
+    if (sgate_w->format == "direct_bf16_v1") {
+      sg_mode = 1u;
+      sg_c = plane(*sgate_w, "data");
+    } else {
+      sg_gs = affine_nax_group_size(sgate_w->format);
+      const TiledAffineWeight *tw =
+          affine_cache ? affine_cache->find(sgate_w->object_id) : nullptr;
+      if (tw && tw->bits == 8u && tw->bn == 16u && tw->n == 1u && tw->k == h) {
+        sg_mode = 2u;
+        sg_c = tw->codes;
+        sg_a0 = tw->sb;
+        sg_pad_n = tw->padded_n;
+        sg_gs |= 0x80000000u;
+      } else if (is_oq_nax_pretiled_layout(sgate_w->layout)) {
+        sg_mode = 2u;
+        sg_c = plane(*sgate_w, "nax_codes");
+        sg_a0 = plane(*sgate_w, "nax_sb");
+        sg_pad_n = 16u;
+        if (is_oq_nax_lane_v2_layout(sgate_w->layout)) {
+          sg_gs |= 0x80000000u;
+        }
+      } else {
+        sg_mode = 3u;
+        sg_pad_k = U32(sgate_w->padded_k);
+        sg_c = plane(*sgate_w, "code");
+        sg_a0 = plane(*sgate_w, "scale");
+        sg_a1 = plane(*sgate_w, "bias");
+      }
+    }
+    if (fused_shared_gate_out) *fused_shared_gate_out = true;
+  }
+
+  Ref out_sg =
+      shared_gate_out.buffer != nullptr ? shared_gate_out : router_logits_out;
+  const U32 num_r_tgs = (num_experts + 7u) / 8u;
+  const U32 grid_x_tgs = (sg_mode != 0u) ? (num_r_tgs + 1u) : num_r_tgs;
+  const char *router_fn = "omlx_m5_moe9_router_qwen4_qmv_fused_bt";
+  if (r_mode == 1u && (sg_mode == 0u || sg_mode == 2u)) {
+    router_fn = "omlx_m5_moe9_router_qwen4_q8_pretiled_fused_bt";
+  } else if (r_mode == 2u && (sg_mode == 0u || sg_mode == 3u)) {
+    router_fn = "omlx_m5_moe9_router_qwen4_q8_rowsplit_fused_bt";
+  }
+  const std::optional<U32> tok_w13 =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>{13u};
+  auto &d = e.emit(
+      "moe_nax", router_fn,
+      {.width = U64(grid_x_tgs) * 128u, .height = rows}, {.width = 128u},
+      {norm, r_c, r_a0, r_a1, sg_c, sg_a0, sg_a1, router_logits_out,
+       route_ids_out, route_scores_out, out_sg, moe_tg_done_buf});
+  e.dynamic(d, 12,
+            words({h, r_pad_k, r_gs, r_mode, sg_pad_k, sg_gs, sg_pad_n, sg_mode,
+                   num_experts, top_k, norm_topk_prob ? 1u : 0u, r_pad_n,
+                   moe_slot, rows}),
+            tok_w13);
+  e.record_weight(router_w, num_experts, h, "moe9_bt_v1",
+                  "moe9_router_qwen4_fused_bt_v1", {}, "legacy_route_v1", {},
+                  false, explicit_t);
+  if (sg_mode != 0u && sgate_w != nullptr) {
+    e.record_weight(*sgate_w, 1u, h, "moe9_bt_v1",
+                    "moe9_router_qwen4_sgate_bt_v1", {}, "legacy_route_v1", {},
+                    false, explicit_t);
+  }
+  return true;
+}
+
 inline bool emit_moe9_mivfp4_bt(
     Encoder &e, const MoeNaxWorkspace &ws, const MaterializedWeightView &gw,
     const MaterializedWeightView &uw, const MaterializedWeightView &dw,
@@ -2258,11 +2428,13 @@ inline bool emit_moe9_mivfp4_bt(
   (void)moe9_resolve_shared_mivfp4_or_q8(shared_dw, dn_cb, affine_cache, h, f,
                                          &sdc, &sds, &dn_smode, &dn_spad);
 
+  const std::optional<U32> tok_w8 =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>{8u};
   const std::string up_fn =
-      "omlx_m5_moe9_" + moe_mivfp4_prefix(gw) + "_swiglu_bt";
+      "omlx_m5_moe9_" + moe_mivfp4_prefix(gw) + "_swiglu_v2_bt";
   auto &up_d = e.emit(
       "moe_nax", up_fn,
-      {.width = U64((f + 3u) / 4u) * 64u,
+      {.width = U64((f + 7u) / 8u) * 64u,
        .height = U64(rows) * U64(top_k + 1u)},
       {.width = 64u},
       {norm, route_ids, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
@@ -2270,7 +2442,8 @@ inline bool emit_moe9_mivfp4_bt(
        mid_buf});
   e.dynamic(up_d, 11,
             words({f, h, U32(gw.padded_k), up_spad, up_smode, num_experts,
-                   top_k, 0u, rows}));
+                   top_k, 0u, rows}),
+            tok_w8);
   e.record_weight(gw, f, h, "moe9_bt_v1", "moe9_mivfp4_swiglu_bt_v1", {},
                   "legacy_route_v1", {}, false, explicit_t);
   e.record_weight(uw, f, h, "moe9_bt_v1", "moe9_mivfp4_swiglu_bt_v1", {},
@@ -2280,21 +2453,30 @@ inline bool emit_moe9_mivfp4_bt(
   e.record_weight(shared_uw, f, h, "moe9_bt_v1", "moe9_mivfp4_swiglu_bt_v1", {},
                   "legacy_route_v1", {}, false, explicit_t);
 
+  const bool use_down_r8 = []() {
+    const char *env = std::getenv("OMLX_M5_MOE9_DOWN_R8");
+    return env != nullptr && std::string_view(env) == "1";
+  }();
+  const U32 down_rows_tg = use_down_r8 ? 8u : 4u;
+  const char *down_r_tag = use_down_r8 ? "_down_v2_r8" : "_down_v2_r4";
   const U32 q4_flag = qwen4_round ? 16u : 0u;
   if (fuse_add_sq) {
     const std::string dn_fn =
-        "omlx_m5_moe9_" + moe_mivfp4_prefix(dw) + "_down_sk3_r8_add_sq_bt";
+        "omlx_m5_moe9_" + moe_mivfp4_prefix(dw) + down_r_tag + "_add_sq_bt";
     const U32 dn_flags = (sq_slot << 8u) | (dw.has_fwht64() ? 4u : 0u) |
                          (shared_dw.has_fwht64() ? 8u : 0u) | q4_flag;
     auto &dn_d = e.emit(
         "moe_nax", dn_fn,
-        {.width = U64((h + 7u) / 8u) * 96u, .height = rows}, {.width = 96u},
+        {.width = U64((h + down_rows_tg - 1u) / down_rows_tg) * 64u,
+         .height = rows},
+        {.width = 64u},
         {mid_buf, route_ids, route_scores, shared_gate_logit, norm,
          moe_mivfp4_codes_plane(dw), moe_mivfp4_ms_plane(dw), sdc, sds,
          delta_out, rms_sq_buf});
     e.dynamic(dn_d, 11,
               words({f, h, U32(dw.padded_k), dn_spad, dn_smode, num_experts,
-                     top_k, dn_flags, rows}));
+                     top_k, dn_flags, rows}),
+              tok_w8);
     e.record_weight(dw, h, f, "moe9_bt_v1",
                     "moe9_mivfp4_down_add_sq_bt_v1", {}, "legacy_route_v1", {},
                     false, explicit_t);
@@ -2303,19 +2485,22 @@ inline bool emit_moe9_mivfp4_bt(
                     false, explicit_t);
   } else {
     const std::string dn_fn =
-        "omlx_m5_moe9_" + moe_mivfp4_prefix(dw) + "_down_sk3_r8_bt";
+        "omlx_m5_moe9_" + moe_mivfp4_prefix(dw) + down_r_tag + "_bt";
     const Ref norm_or_res = add_res ? residual_add_in : norm;
     const U32 dn_flags = (add_res ? 2u : 0u) | (dw.has_fwht64() ? 4u : 0u) |
                          (shared_dw.has_fwht64() ? 8u : 0u) | q4_flag;
     auto &dn_d = e.emit(
         "moe_nax", dn_fn,
-        {.width = U64((h + 7u) / 8u) * 96u, .height = rows}, {.width = 96u},
+        {.width = U64((h + down_rows_tg - 1u) / down_rows_tg) * 64u,
+         .height = rows},
+        {.width = 64u},
         {mid_buf, route_ids, route_scores, shared_gate_logit, norm_or_res,
          moe_mivfp4_codes_plane(dw), moe_mivfp4_ms_plane(dw), sdc, sds,
          delta_out});
     e.dynamic(dn_d, 10,
               words({f, h, U32(dw.padded_k), dn_spad, dn_smode, num_experts,
-                     top_k, dn_flags, rows}));
+                     top_k, dn_flags, rows}),
+              tok_w8);
     e.record_weight(dw, h, f, "moe9_bt_v1", "moe9_mivfp4_down_bt_v1", {},
                     "legacy_route_v1", {}, false, explicit_t);
     e.record_weight(shared_dw, h, f, "moe9_bt_v1", "moe9_mivfp4_down_bt_v1", {},

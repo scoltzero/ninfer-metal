@@ -8704,14 +8704,21 @@ public:
           normalize(e, block.get("post_attention_norm"), hidden, norm);
         }
         if (config.is_qwen4_exp) {
-          linear(e, rw, norm, router, num_exp, h, explicit_t);
-          auto &route =
-              e.emit("qwen_forward", "qwen4_router",
-                     {.width = 32, .height = 1}, {.width = 32},
-                     {router, route_ids, route_scores});
-          e.dynamic(route, 3,
-                    words({1U, num_exp, top_k, U32(config.norm_topk_prob)}),
-                    tok_w0);
+          if (!emit_moe9_router_qwen4_fused_bt(
+                  e, rw, &sgate_w,
+                  affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
+                  zero, router, route_ids, route_scores, shared_gate,
+                  moe_nax_ws.router_done, 1U, h, num_exp, top_k,
+                  config.norm_topk_prob, 0U, explicit_t, &fused_sgate)) {
+            linear(e, rw, norm, router, num_exp, h, explicit_t);
+            auto &route =
+                e.emit("qwen_forward", "qwen4_router",
+                       {.width = 32, .height = 1}, {.width = 32},
+                       {router, route_ids, route_scores});
+            e.dynamic(route, 3,
+                      words({1U, num_exp, top_k, U32(config.norm_topk_prob)}),
+                      tok_w0);
+          }
         } else if (!router_done &&
                    !emit_moe9_router_top8_t1(
                        e, rw, &sgate_w,
@@ -8797,10 +8804,12 @@ public:
       }
     }
 
-    if (!moe_has_bypass && moe9_geom_ok && allow_moe9_bt &&
-        explicit_t.has_value() && t >= 2U && t <= 8U &&
-        ((config.is_qwen4_exp && !verify) ||
-         (!speculative_enabled && t_domain_active())) &&
+    const bool q4_moe9_bt_ok =
+        config.is_qwen4_exp && !trace_routes && t >= 2U && t <= 8U;
+    if (!moe_has_bypass && moe9_geom_ok && t >= 2U && t <= 8U &&
+        (q4_moe9_bt_ok ||
+         (allow_moe9_bt && explicit_t.has_value() && !speculative_enabled &&
+          t_domain_active())) &&
         !moe_override) {
       const U32 shared_f_bt = shared_f;
       const auto &gw = block.get("moe_expert_gate");
@@ -8858,14 +8867,21 @@ public:
                     explicit_t);
         }
         if (config.is_qwen4_exp) {
-          linear(e, rw, norm, router, num_exp, h, explicit_t);
-          auto &route =
-              e.emit("qwen_forward", "qwen4_router",
-                     {.width = 32, .height = t}, {.width = 32},
-                     {router, route_ids, route_scores});
-          e.dynamic(route, 3,
-                    words({t, num_exp, top_k, U32(config.norm_topk_prob)}),
-                    tok_w0);
+          if (!emit_moe9_router_qwen4_fused_bt(
+                  e, rw, &sgate_w,
+                  affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
+                  zero, router, route_ids, route_scores, shared_gate,
+                  moe_nax_ws.router_done, t, h, num_exp, top_k,
+                  config.norm_topk_prob, 0U, explicit_t, &fused_sgate)) {
+            linear(e, rw, norm, router, num_exp, h, explicit_t);
+            auto &route =
+                e.emit("qwen_forward", "qwen4_router",
+                       {.width = 32, .height = t}, {.width = 32},
+                       {router, route_ids, route_scores});
+            e.dynamic(route, 3,
+                      words({t, num_exp, top_k, U32(config.norm_topk_prob)}),
+                      tok_w0);
+          }
         } else if (!router_done) {
           linear(e, rw, norm, router, 256, h, explicit_t);
           auto &route =
