@@ -64,6 +64,73 @@ void q4_stem(Encoder &e, Ref trunk, U32 rows, U32 mode, bool dynamic,
   }
 }
 
+static constexpr U32 kMtpHcSyncSlotCount = 128u;
+static constexpr U64 kMtpHcSyncSlotBytes = 64ULL;
+std::unique_ptr<MetalBuffer> mtp_hc_sync_buf_;
+U32 mtp_hc_sync_slot_cursor_ = 0u;
+
+static U32 mtp_hc_all_physical_gpu_cores() noexcept {
+#if defined(__APPLE__)
+  static const U32 cached = []() noexcept -> U32 {
+    CFMutableDictionaryRef matching = IOServiceMatching("AGXAccelerator");
+    if (!matching)
+      return 0u;
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) !=
+        KERN_SUCCESS)
+      return 0u;
+    U32 cores = 0u;
+    while (io_object_t service = IOIteratorNext(iter)) {
+      CFTypeRef prop = IORegistryEntryCreateCFProperty(
+          service, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+      if (prop) {
+        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+          int val = 0;
+          if (CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberIntType,
+                               &val) &&
+              val > 0) {
+            cores = static_cast<U32>(val);
+          }
+        }
+        CFRelease(prop);
+      }
+      IOObjectRelease(service);
+      if (cores > 0u)
+        break;
+    }
+    IOObjectRelease(iter);
+    return cores;
+  }();
+  return cached;
+#else
+  return 0u;
+#endif
+}
+
+static U32 mtp_hc_all_select_grid_tgs(U32 configured_cores) noexcept {
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_HC_FUSED_ALL");
+      env != nullptr && std::string_view(env) == "1") {
+    return 0u;
+  }
+  const U32 phys = mtp_hc_all_physical_gpu_cores();
+  if (phys == 0u)
+    return 0u;
+  U32 cap = std::min<U32>(phys, 80u);
+  if (configured_cores > 0u)
+    cap = std::min<U32>(cap, configured_cores);
+  return cap;
+}
+
+Ref ensure_mtp_hc_sync_buf() {
+  if (!mtp_hc_sync_buf_) {
+    auto buf = std::make_unique<MetalBuffer>(
+        context.make_buffer(U64(kMtpHcSyncSlotCount) * kMtpHcSyncSlotBytes));
+    buf->zero();
+    mtp_hc_sync_buf_ = std::move(buf);
+  }
+  return Ref{mtp_hc_sync_buf_.get(), 0, mtp_hc_sync_buf_->size()};
+}
+
 void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
                 bool inject) {
   const U32 streams = config.hc_count, w = trunk_width(),
@@ -71,12 +138,7 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
   const std::optional<U32> tw = dynamic ? std::optional<U32>{0} : std::nullopt;
   const std::optional<U32> fixed =
       dynamic ? std::nullopt : std::optional<U32>{rows};
-  auto &n = e.emit("qwen_forward", "qwen4_group_norm",
-                   {.width = 32, .height = U64(rows) * streams}, {.width = 32},
-                   {get("mtp_hyper"), direct(q4_weights.at(pre + "hc_norm"), w),
-                    get("mtp_hc_norm")});
-  e.dynamic(n, 3, words({rows, h, streams, word(float(config.rms_norm_eps))}),
-            tw);
+  const auto &nw = q4_weights.at(pre + "hc_norm");
   const auto &down = q4_weights.at(pre + "input_mix_weight_down");
   const auto &up_w = q4_weights.at(pre + "input_mix_weight_up");
   const MaterializedWeightView *injection =
@@ -113,24 +175,52 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
     const U32 flags = U32(is_hc_nax_v2(down)) |
                       (U32(is_hc_nax_v2(inj)) << 1u) |
                       (U32(is_hc_nax_v2(up_w)) << 2u);
-    const auto p = words({rows, U32(inject), U32(eff_k(up_w)), flags});
-    auto &d = e.emit("qwen_forward", "qwen4_hc_down_inject_q8",
-                     {.width = 32,
-                      .height = U64(rank / 8 + (inject ? 1 : 0)) * 8,
-                      .depth = rows},
-                     {.width = 32, .height = 8},
-                     {get("mtp_hc_norm"), hc_code(down), hc_scale(down),
-                      hc_bias(down), hc_code(inj), hc_scale(inj), hc_bias(inj),
-                      get("mtp_hc_down"), get("mtp_inject")});
-    e.dynamic(d, 9, p, tw);
-    auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8",
-                      {.width = 256, .height = h / 64, .depth = rows},
-                      {.width = 256},
+    const U32 all_tgs =
+        (rows >= 1u && rows <= 8u) ? mtp_hc_all_select_grid_tgs(gpu_cores) : 0u;
+    if (all_tgs > 0u) {
+      const U32 sync_slot =
+          (mtp_hc_sync_slot_cursor_++) & (kMtpHcSyncSlotCount - 1u);
+      auto &all = e.emit(
+          "qwen_forward", "qwen4_hc_all_q8",
+          {.width = 32, .height = U64(all_tgs) * 8ULL, .depth = 1},
+          {.width = 32, .height = 8},
+          {get("mtp_hyper"), get("delta"), direct(nw, w), get("mtp_hc_up"),
+           hc_code(down), hc_scale(down), hc_bias(down), hc_code(inj),
+           hc_scale(inj), hc_bias(inj), hc_code(up_w), hc_scale(up_w),
+           hc_bias(up_w), get("mtp_hc_down"), get("mtp_inject"), get("norm"),
+           ensure_mtp_hc_sync_buf()});
+      e.dynamic(all, 17,
+                words({rows, U32(inject), 0u, flags, U32(eff_k(up_w)), all_tgs,
+                       0u, 0u, word(float(config.rms_norm_eps)), sync_slot}),
+                tw);
+      return;
+    }
+    auto &d = e.emit(
+        "qwen_forward", "qwen4_hc_norm_down_inject_q8_t80",
+        {.width = 32, .height = U64(rank / 4) * 8, .depth = rows},
+        {.width = 32, .height = 8},
+        {get("mtp_hyper"), get("delta"), direct(nw, w), get("mtp_hc_up"),
+         get("mtp_hc_norm"), hc_code(down), hc_scale(down), hc_bias(down),
+         hc_code(inj), hc_scale(inj), hc_bias(inj), get("mtp_hc_down"),
+         get("mtp_inject")});
+    e.dynamic(d, 13,
+              words({rows, U32(inject), 0u, flags & 3u, 0u, 0u,
+                     word(float(config.rms_norm_eps)), 0u}),
+              tw);
+    const auto up_p = words({rows, U32(inject), U32(eff_k(up_w)), flags});
+    auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_t640",
+                      {.width = 32, .height = h / 4, .depth = rows},
+                      {.width = 32},
                       {get("mtp_hc_norm"), get("mtp_hc_down"), hc_code(up_w),
                        hc_scale(up_w), hc_bias(up_w), get("norm")});
-    e.dynamic(up, 6, p, tw);
+    e.dynamic(up, 6, up_p, tw);
     return;
   }
+  auto &n = e.emit("qwen_forward", "qwen4_group_norm",
+                   {.width = 32, .height = U64(rows) * streams}, {.width = 32},
+                   {get("mtp_hyper"), direct(nw, w), get("mtp_hc_norm")});
+  e.dynamic(n, 3, words({rows, h, streams, word(float(config.rms_norm_eps))}),
+            tw);
   emit_linear(e, down, get("mtp_hc_norm"), get("mtp_hc_down"), rank, w, fixed);
   if (inject) {
     emit_linear(e, q4_weights.at(pre + "block_inject_weight"),

@@ -61,6 +61,73 @@ struct PleResidentBatch {
 std::unordered_map<U32, std::vector<PleResidentBatch>> ple_resident_batches_;
 std::vector<std::unique_ptr<MetalBuffer>> ple_desc_buffers_;
 
+static constexpr U32 kHcSyncSlotCount = 128u;
+static constexpr U64 kHcSyncSlotBytes = 64ULL;
+std::unique_ptr<MetalBuffer> hc_sync_buf_;
+U32 hc_sync_slot_cursor_ = 0u;
+
+static U32 hc_all_physical_gpu_cores() noexcept {
+#if defined(__APPLE__)
+  static const U32 cached = []() noexcept -> U32 {
+    CFMutableDictionaryRef matching = IOServiceMatching("AGXAccelerator");
+    if (!matching)
+      return 0u;
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) !=
+        KERN_SUCCESS)
+      return 0u;
+    U32 cores = 0u;
+    while (io_object_t service = IOIteratorNext(iter)) {
+      CFTypeRef prop = IORegistryEntryCreateCFProperty(
+          service, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+      if (prop) {
+        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+          int val = 0;
+          if (CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberIntType,
+                               &val) &&
+              val > 0) {
+            cores = static_cast<U32>(val);
+          }
+        }
+        CFRelease(prop);
+      }
+      IOObjectRelease(service);
+      if (cores > 0u)
+        break;
+    }
+    IOObjectRelease(iter);
+    return cores;
+  }();
+  return cached;
+#else
+  return 0u;
+#endif
+}
+
+static U32 hc_all_select_grid_tgs(U32 configured_cores) noexcept {
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_HC_FUSED_ALL");
+      env != nullptr && std::string_view(env) == "1") {
+    return 0u;
+  }
+  const U32 phys = hc_all_physical_gpu_cores();
+  if (phys == 0u)
+    return 0u;
+  U32 cap = std::min<U32>(phys, 80u);
+  if (configured_cores > 0u)
+    cap = std::min<U32>(cap, configured_cores);
+  return cap;
+}
+
+Ref ensure_hc_sync_buf() {
+  if (!hc_sync_buf_) {
+    auto buf = std::make_unique<MetalBuffer>(
+        context.make_buffer(U64(kHcSyncSlotCount) * kHcSyncSlotBytes));
+    buf->zero();
+    hc_sync_buf_ = std::move(buf);
+  }
+  return Ref{hc_sync_buf_.get(), 0, hc_sync_buf_->size()};
+}
+
 const std::vector<PleResidentBatch> &get_ple_resident_batches(const Block &b) {
   if (const auto it = ple_resident_batches_.find(b.layer_index);
       it != ple_resident_batches_.end())
@@ -192,6 +259,31 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
     const U32 next_inj = cur_inj ^ 1u;
     const U32 inj_in_off = cur_inj * t * streams;
     const U32 inj_out_off = next_inj * t * streams;
+    const U32 all_tgs =
+        (t >= 1u && t <= 8u && (!deferred || hc_src.buffer != hc_dst.buffer))
+            ? hc_all_select_grid_tgs(silicon_tuning.gpu_cores)
+            : 0u;
+    if (all_tgs > 0u) {
+      const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
+      auto &all = e.emit(
+          "qwen_forward", "qwen4_hc_all_q8",
+          {.width = 32, .height = U64(all_tgs) * 8ULL, .depth = 1},
+          {.width = 32, .height = 8},
+          {hc_src, delta, direct(nw, w), hc_dst, hc_code(down), hc_scale(down),
+           hc_bias(down), hc_code(inj), hc_scale(inj), hc_bias(inj),
+           hc_code(up_w), hc_scale(up_w), hc_bias(up_w), hc_down, hc_inject,
+           norm, ensure_hc_sync_buf()});
+      e.dynamic(all, 17,
+                words({t, U32(injection != nullptr), U32(deferred), flags,
+                       U32(eff_k(up_w)), all_tgs, inj_in_off, inj_out_off,
+                       word(float(config.rms_norm_eps)), sync_slot}),
+                0);
+      if (deferred && hc_in_up != nullptr)
+        *hc_in_up = !src_is_up;
+      if (injection != nullptr && inj_slot != nullptr)
+        *inj_slot = next_inj;
+      return;
+    }
     auto &d = e.emit(
         "qwen_forward", "qwen4_hc_norm_down_inject_q8_t80",
         {.width = 32, .height = U64(rank / 4) * 8, .depth = t},
