@@ -1095,13 +1095,19 @@ QwenForwardMemoryPlan plan_mtp_forward_memory(const QwenModelConfig &c,
     add_buf("mtp_inject", mul(priming_rows, c.hc_count) * 2);
     const U32 ratio = c.indexer_compress_ratio, d = c.indexer_head_dim,
               nh = c.indexer_n_heads, top = c.indexer_budget / ratio;
-    if (max_context / ratio > top) {
+    const bool need_mtp_qsa_index =
+        ratio > 0 && d > 0 && nh > 0 &&
+        ((max_context / ratio > top) || allow_decoupled_kv_pool);
+    if (need_mtp_qsa_index) {
+      static constexpr U64 kQsaIndexRawRingTokens = 64ULL;
+      const U64 blocks = std::max<U64>(1ULL, U64(max_context / ratio));
+      const U64 topk = std::max<U64>(1ULL, U64(top));
       add_buf("idx_qk", U64(priming_rows) * (nh + 1) * d * 2);
       add_buf("idx_q", U64(priming_rows) * nh * d * 2);
-      add_buf("idx_scores", U64(priming_rows) * (max_context / ratio) * 4);
-      add_buf("idx_sel", U64(priming_rows) * top * 4);
-      add_buf("idx_raw", U64(max_context) * d * 2, true, true);
-      add_buf("idx_pool", U64(max_context / ratio) * d * 2, true, true);
+      add_buf("idx_scores", U64(priming_rows) * blocks * 4);
+      add_buf("idx_sel", U64(priming_rows) * topk * 4);
+      add_buf("idx_raw", kQsaIndexRawRingTokens * d * 2, true, true);
+      add_buf("idx_pool", blocks * d * 2, true, true);
     }
   }
 
@@ -1239,6 +1245,7 @@ public:
     U64 qk_rope_offset = 0; // word 4 = rows, word 9 = start_position
     std::vector<U64> attn_param_offsets{}; // word 3 = rows, word 4 = cache_start
     U64 sample_offset = 0;  // PositionSamplingRow or SampleParams
+    bool qsa_use_rope_pos = false;
   };
 
   struct SaveTrunkProfile {
@@ -1577,6 +1584,10 @@ public:
               : logical_pages;
       mtp_kv_pool = std::make_shared<KvPagePool>(
           context, max_context, 64U, pool_phys_pages, kv_format);
+    }
+    if (config.is_qwen4_exp &&
+        (allow_decoupled_kv_pool || mtp_kv_pool->is_physical_decoupled())) {
+      mtp_kv_pool->enable_logical_table(context);
     }
 
     affine4_nax_ok =
@@ -2906,14 +2917,21 @@ public:
                word(float(config.rms_norm_eps)), word(float(config.rope_theta)),
                word(norm_offsets.q_norm), word(norm_offsets.k_norm)});
     const U32 kv_cap = sp.effective_kv_capacity_tokens();
-    Ref table_ref{&sp.mtp_kv_pool->table_buffer(), 0,
+    const bool q4_logical_table =
+        config.is_qwen4_exp && sp.mtp_kv_pool->has_logical_table();
+    patches.qsa_use_rope_pos = q4_logical_table;
+    Ref table_ref =
+        q4_logical_table
+            ? Ref{&sp.mtp_kv_pool->logical_table_buffer(), 0,
+                  sp.mtp_kv_pool->logical_table_buffer().size()}
+            : Ref{&sp.mtp_kv_pool->table_buffer(), 0,
                   sp.mtp_kv_pool->table_buffer().size()};
     const bool q4_has_idx = config.is_qwen4_exp && sp.refs.contains("idx_raw");
     const bool q4_affine = (sp.kv_format == KvStorageFormat::Affine4Group128);
     const bool q4_planar_affine = q4_affine && sp.affine4_nax_ok;
     const U32 q4_kv_mode = q4_affine ? (q4_planar_affine ? 2U : 1U) : 0U;
     const bool fuse_q4_qk_kv =
-        q4_has_idx && !sp.allow_decoupled_kv_pool &&
+        q4_has_idx && (!sp.allow_decoupled_kv_pool || q4_logical_table) &&
         (!q4_affine || config.head_dim == 256 || config.head_dim == 128);
     if (config.is_qwen4_exp) {
       if (fuse_q4_qk_kv) {
@@ -3010,7 +3028,7 @@ public:
                               U32(config.head_dim),
                               rows,
                               unique_tag,
-                              kv_cap,
+                              q4_logical_table ? sp.max_context : kv_cap,
                               64U,
                               sp.mtp_kv_pool->physical_pages(),
                               q * 2U,
@@ -3052,7 +3070,8 @@ public:
           direct(q4_weights.at("k_layernorm"), d), get("idx_q"),
           get("idx_scores"), get("idx_sel"),
           dynamic_rows ? std::optional<U32>{0} : std::nullopt, std::nullopt,
-          sp.rope_yarn_enabled ? sp.rope_yarn_table_ref : Ref{}, idx_done);
+          sp.rope_yarn_enabled ? sp.rope_yarn_table_ref : Ref{}, idx_done,
+          q4_logical_table ? table_ref : Ref{});
       if (!fuse_q4_qk_kv) {
         if (q4_planar_affine) {
           emit_paged_kv_append_affine4_g128(
@@ -4291,24 +4310,26 @@ public:
 
   static void patch_step_position(Profile &prof, const StepPatchOffsets &sp,
                                   U32 rope_pos, U32 kv_pos) {
+    const U32 eff_kv_pos = sp.qsa_use_rope_pos ? rope_pos : kv_pos;
     if (sp.index_offset)
-      patch_u32(prof, *sp.index_offset, 1U, kv_pos);
+      patch_u32(prof, *sp.index_offset, 1U, eff_kv_pos);
     patch_u32(prof, sp.qk_rope_offset, 9U, rope_pos);
     for (const U64 off : sp.attn_param_offsets) {
-      patch_u32(prof, off, 4U, kv_pos);
+      patch_u32(prof, off, 4U, eff_kv_pos);
     }
   }
 
   static void patch_step_tokens_and_pos(Profile &prof,
                                         const StepPatchOffsets &sp, U32 rows,
                                         U32 rope_pos, U32 kv_pos) {
+    const U32 eff_kv_pos = sp.qsa_use_rope_pos ? rope_pos : kv_pos;
     patch_u32(prof, sp.qk_rope_offset, 4U, rows);
     if (sp.index_offset)
-      patch_u32(prof, *sp.index_offset, 1U, kv_pos);
+      patch_u32(prof, *sp.index_offset, 1U, eff_kv_pos);
     patch_u32(prof, sp.qk_rope_offset, 9U, rope_pos);
     for (const U64 off : sp.attn_param_offsets) {
       patch_u32(prof, off, 3U, rows);
-      patch_u32(prof, off, 4U, kv_pos);
+      patch_u32(prof, off, 4U, eff_kv_pos);
     }
   }
 

@@ -139,6 +139,9 @@ try_parse_kv_arch_adapter_kind(std::string_view value) noexcept {
   if (kv_accel_detail::ascii_iequals(value, "hybrid_gdn_full_attn")) {
     return KvArchAdapterKind::hybrid_gdn_full_attn;
   }
+  if (kv_accel_detail::ascii_iequals(value, "qwen4_qsa_hybrid")) {
+    return KvArchAdapterKind::qwen4_qsa_hybrid;
+  }
   if (kv_accel_detail::ascii_iequals(value, "mla_latent")) {
     return KvArchAdapterKind::mla_latent;
   }
@@ -397,6 +400,28 @@ resolve_effective_rope_scaling(const RopeScalingConfig &cfg,
                                std::uint32_t seq_len,
                                std::uint32_t model_orig_max,
                                std::uint32_t target_max_context = 0) noexcept;
+
+[[nodiscard]] inline EffectiveRopeScaling
+resolve_session_effective_rope_scaling(
+    const RopeScalingConfig &cfg, std::size_t prompt_len,
+    std::int32_t requested_max_new_tokens, std::uint32_t model_orig_max,
+    std::uint32_t target_max_context = 0) noexcept {
+  const std::uint64_t gen_margin =
+      (cfg.mode == RopeScalingMode::dynamic_yarn &&
+       requested_max_new_tokens > 0)
+          ? static_cast<std::uint64_t>(requested_max_new_tokens)
+          : 0ULL;
+  const std::uint64_t raw_expected =
+      static_cast<std::uint64_t>(prompt_len) + gen_margin;
+  const std::uint64_t cap =
+      target_max_context > 0U ? static_cast<std::uint64_t>(target_max_context)
+                              : 0xFFFFFFFFULL;
+  const std::uint32_t expected_len =
+      raw_expected < cap ? static_cast<std::uint32_t>(raw_expected)
+                         : static_cast<std::uint32_t>(cap);
+  return resolve_effective_rope_scaling(cfg, expected_len, model_orig_max,
+                                        target_max_context);
+}
 
 [[nodiscard]] std::uint32_t
 resolve_model_rotary_dim(const QwenModelConfig &config) noexcept;

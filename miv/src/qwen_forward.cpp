@@ -782,7 +782,8 @@ public:
         inspect_tensors_workspace, 0U, workspace_rows_, affine4_kv,
         plan_decoupled_kv_pool ? plan_kv_pool_pages : 0U,
         flash_nax_prefill_, enable_w4a8_ws, enable_minf_ws,
-        enable_sage2_kv_ws, enable_w4a4_ws, plan_decoupled_kv_pool);
+        enable_sage2_kv_ws, enable_w4a4_ws,
+        decouple_requested || plan_decoupled_kv_pool);
     feature_ring_rows_ = allocation_plan.feature_ring_rows;
 
     if (allocation_plan.largest_buffer_bytes >
@@ -793,8 +794,13 @@ public:
     hidden = allocate("hidden");
     norm = allocate("norm");
     if (c.is_qwen4_exp) {
-      if (max_context / c.indexer_compress_ratio >
-          U32(c.indexer_budget / c.indexer_compress_ratio)) {
+      const bool need_qsa_index =
+          c.indexer_compress_ratio > 0 && c.indexer_head_dim > 0 &&
+          c.indexer_n_heads > 0 &&
+          ((max_context / c.indexer_compress_ratio >
+            U32(c.indexer_budget / c.indexer_compress_ratio)) ||
+           decouple_requested || plan_decoupled_kv_pool);
+      if (need_qsa_index) {
         index_qk = allocate("index_qk");
         index_query = allocate("index_query");
         if (!feature_layers.empty())
@@ -903,11 +909,15 @@ public:
     }
     if (enable_sage2_kv_ws) {
       sage2_kv_ws_ = allocate_private("sage2_kv_ws");
-      const U32 sage2_kv_cap =
+      const U32 raw_sage2_cap =
           plan_decoupled_kv_pool
               ? U32(std::min<U64>(U64(max_context),
                                   U64(plan_kv_pool_pages) * 64ULL))
               : max_context;
+      const U32 sage2_kv_cap =
+          (c.is_qwen4_exp && c.indexer_budget > 0)
+              ? std::min<U32>(raw_sage2_cap, U32(c.indexer_budget))
+              : raw_sage2_cap;
       sage2_kv_ws_layout_ =
           plan_sage2_kv_workspace(U32(c.num_key_value_heads), sage2_kv_cap);
     }
@@ -963,6 +973,10 @@ public:
         }
         page_pool = std::make_unique<KvPagePool>(
             context, max_context, 64, eff_kv_pages, pool_fmt);
+      }
+      if (c.is_qwen4_exp &&
+          (decouple_requested || page_pool->is_physical_decoupled())) {
+        page_pool->enable_logical_table(context);
       }
     }
     if (inspect_routes && c.num_experts) {
@@ -1633,10 +1647,14 @@ public:
       track_extra_workspace("kv_accel_active_kv_positions", *akv_buf);
       buffers.push_back(std::move(akv_buf));
     }
-    if (page_score_kernels_ready_ && page_pool != nullptr) {
+    if ((page_score_kernels_ready_ ||
+         (c.is_qwen4_exp &&
+          (decouple_requested || page_pool->is_physical_decoupled()))) &&
+        page_pool != nullptr) {
       const U32 ps_pages = std::max<U32>(
-          1U, page_pool->is_physical_decoupled() ? page_pool->physical_pages()
-                                                 : page_pool->logical_pages());
+          1U, (!c.is_qwen4_exp && page_pool->is_physical_decoupled())
+                  ? page_pool->physical_pages()
+                  : page_pool->logical_pages());
       const U64 ps_bytes = std::max<U64>(256ULL, mul(U64(ps_pages), 4ULL));
       auto ps_buf = std::make_unique<MetalBuffer>(context.make_buffer(ps_bytes));
       ps_buf->zero();
@@ -2555,7 +2573,7 @@ public:
       // WP4: Precompile tight Sage2Dense prefix envelopes (2K, 4K) with both
       // double-buffered async pipe slots when max_context > 4K so prepare_k
       // launches <= 64/128 blocks instead of max_context/32.
-      if (sage2_enabled_ && max_context > 4096U &&
+      if (!config.is_qwen4_exp && sage2_enabled_ && max_context > 4096U &&
           max_cap >= kFlashNaxPrefillMinTokens) {
         for (const U32 env : {2048U, 4096U}) {
           precompile_lc(max_cap, env, ChunkAttentionRoute::Sage2Dense,
@@ -5656,6 +5674,13 @@ public:
     Ref k_norm_ref = has_qkn ? direct(block.get("k_norm"), c.head_dim) : zero;
 
     Ref table_ref{&slot_pool.table_buffer(), 0, slot_pool.table_buffer().size()};
+    const bool qsa_logical_table =
+        c.is_qwen4_exp && slot_pool.has_logical_table();
+    Ref qsa_table_ref =
+        qsa_logical_table
+            ? Ref{&slot_pool.logical_table_buffer(), 0,
+                  slot_pool.logical_table_buffer().size()}
+            : table_ref;
     Ref gate_ref = has_gate ? sub(q_ref, U64(c.head_dim) * 2) : zero;
     const bool affine4_nax_ok =
         (slot_kv_fmt == KvStorageFormat::Affine4Group128) &&
@@ -5686,8 +5711,8 @@ public:
           context_envelope <= U32(c.indexer_budget)) ||
          slot_max_context <= U32(c.indexer_budget));
     const bool fuse_qwen4_qk_kv =
-        c.is_qwen4_exp && !decoupled && !pos_placeholder.has_value() &&
-        !inspect_tensors_workspace &&
+        c.is_qwen4_exp && (!decoupled || qsa_logical_table) &&
+        !pos_placeholder.has_value() && !inspect_tensors_workspace &&
         (!qsa_affine || c.head_dim == 256 || c.head_dim == 128);
     if (c.is_qwen4_exp) {
       // Interleave QSA indexer body between QKV projection and qk_rope_kv_append:
@@ -5717,7 +5742,7 @@ public:
                    U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
               {.width = 64},
               {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
-               state_block.state1, table_ref, yarn_ref});
+               state_block.state1, qsa_table_ref, yarn_ref});
           off_post = e.dynamic(post, 9, std::move(post_kv_words), tok_word_post,
                                pos_word_post);
         } else {
@@ -5728,7 +5753,7 @@ public:
                    U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
               {.width = 64},
               {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
-               state_block.state1, table_ref});
+               state_block.state1, qsa_table_ref});
           off_post = e.dynamic(post, 8, std::move(post_kv_words), tok_word_post,
                                pos_word_post);
         }
@@ -6022,12 +6047,13 @@ public:
                                     : std::optional<U32>{4U};
 
     if (c.is_qwen4_exp) {
+      auto *qsa_pos_patches = qsa_logical_table ? pos_patches : kv_pos_patches;
       if (!fuse_qwen4_qk_kv) {
         if (qsa_planar_affine) {
           emit_paged_kv_append_affine4_g128(
               e, c, t, k_ref, v_ref, state_block.state0, state_block.state1,
-              table_ref, params, tok_word_attn, pos_word_attn, kv_pos_patches,
-              decoupled);
+              qsa_table_ref, params, tok_word_attn, pos_word_attn,
+              qsa_pos_patches, decoupled && !qsa_logical_table);
         } else {
           auto &app =
               qsa_affine
@@ -6037,15 +6063,15 @@ public:
                         {.width = 32, .height = U64(t) * c.num_key_value_heads},
                         {.width = 32},
                         {k_ref, v_ref, state_block.state0, state_block.state1,
-                         table_ref})
+                         qsa_table_ref})
                   : e.emit("attention_postprocess", "omlx_m5_paged_kv_append",
                            {.width = U64(t) * kv}, {.width = 128},
                            {k_ref, v_ref, state_block.state0,
-                            state_block.state1, table_ref});
+                            state_block.state1, qsa_table_ref});
           const U64 off_app =
               e.dynamic(app, 5, params, tok_word_attn, pos_word_attn);
-          if (kv_pos_patches)
-            kv_pos_patches->emplace_back(off_app, 4U);
+          if (qsa_pos_patches)
+            qsa_pos_patches->emplace_back(off_app, 4U);
         }
       }
 
@@ -6055,30 +6081,53 @@ public:
       }
 
       // 1. Short/Mid Context Prefill (end_pos <= indexer_budget, T >= 16):
-      //    Keep dense FlashAttention-2 NAX prefill (25x-45x faster).
-      if (qsa_dense_guaranteed && kv_pos_ref.buffer != nullptr && !split &&
-          !pos_placeholder.has_value() && dynamic_tokens &&
-          flash_nax_prefill_ && t >= 16U &&
-          flash_nax_prefill_runtime_eligible(context, libraries,
-                                             U32(c.head_dim))) {
-        if (qsa_planar_affine && c.head_dim == 256) {
-          emit_paged_flash_prefill_affine4_g128(
-              e, c, t, q_ref, gate_ref, state_block.state0, state_block.state1,
-              mix_ref, table_ref, kv_pos_ref, std::move(params), decoupled);
+      //    Route to SageAttention2 (INT8 QK + FP16 PV, use_minf=false) when
+      //    enabled, otherwise dense FlashAttention-2 NAX prefill.
+      const bool q4_rtb_disabled = detail::forward::qwen4_index_env_enabled(
+          "OMLX_M5_DISABLE_Q4_PREFILL_RTB");
+      if (qsa_dense_guaranteed && !decoupled && kv_pos_ref.buffer != nullptr &&
+          !split && !pos_placeholder.has_value() && dynamic_tokens &&
+          t >= 16U) {
+        if (!q4_rtb_disabled && sage2_enabled_ &&
+            sage2_kv_ws_.buffer != nullptr && c.head_dim == 256 &&
+            (!qsa_affine || qsa_planar_affine)) {
+          const U32 s2_env =
+              (context_envelope > 0U)
+                  ? std::min<U32>(context_envelope, U32(c.indexer_budget))
+                  : std::min<U32>(slot_max_context, U32(c.indexer_budget));
+          emit_paged_flash_prefill_sage2(
+              e, c, t, s2_env, /*is_affine4=*/qsa_planar_affine,
+              /*sparse_minference=*/false, q_ref, gate_ref, state_block.state0,
+              state_block.state1, mix_ref, table_ref, kv_pos_ref, params,
+              sage2_kv_ws_, sage2_kv_ws_layout_, std::nullopt, std::nullopt,
+              /*use_active_kv_pos=*/false);
+          e.profile.used_sage2 = true;
           return;
         }
-        if (!qsa_affine) {
-          emit_paged_flash_prefill_nax(
-              e, c, t, q_ref, gate_ref, state_block.state0, state_block.state1,
-              mix_ref, table_ref, kv_pos_ref, std::move(params), decoupled);
-          return;
+        if (flash_nax_prefill_ &&
+            flash_nax_prefill_runtime_eligible(context, libraries,
+                                               U32(c.head_dim))) {
+          if (qsa_planar_affine && c.head_dim == 256) {
+            emit_paged_flash_prefill_affine4_g128(
+                e, c, t, q_ref, gate_ref, state_block.state0,
+                state_block.state1, mix_ref, table_ref, kv_pos_ref,
+                std::move(params), decoupled);
+            return;
+          }
+          if (!qsa_affine) {
+            emit_paged_flash_prefill_nax(
+                e, c, t, q_ref, gate_ref, state_block.state0,
+                state_block.state1, mix_ref, table_ref, kv_pos_ref,
+                std::move(params), decoupled);
+            return;
+          }
         }
       }
 
       // 2. All Decode/Verify (short-ctx dense <= 512 single-pass, 512..2048
       //    dense self-merging Split-KV, >= 2048 sparse self-merging Split-KV)
       //    and Long/Dynamic Prefill for hd == 256: route through QSA's own
-      //    1-dispatch zero-barrier vectorized kernels!
+      //    NAX Route B prefill (`T >= 16`) or 1-dispatch vectorized kernels!
       if (c.head_dim == 256) {
         if (!qsa_split_done_buf_.buffer) {
           auto dbuf = std::make_unique<MetalBuffer>(context.make_buffer(512ULL));
@@ -6086,16 +6135,29 @@ public:
           qsa_split_done_buf_ = Ref{dbuf.get(), 0, 512ULL};
           buffers.push_back(std::move(dbuf));
         }
+        const char *want_nax_prefill_fn =
+            (qsa_kv_mode == 2U)
+                ? "qwen4_sparse_attention_prefill_nax_affine4_planar_hd256"
+                : ((qsa_kv_mode == 0U)
+                       ? "qwen4_sparse_attention_prefill_nax_bf16_hd256"
+                       : nullptr);
+        const bool use_qsa_nax_prefill =
+            !q4_rtb_disabled && !split && (t >= 16U) &&
+            (want_nax_prefill_fn != nullptr) &&
+            (sage2_enabled_ ||
+             prefill_options_.attention_mode == PrefillAttentionMode::Sage2) &&
+            has_optional_kernel("attention_sage2", want_nax_prefill_fn);
         const auto offs = emit_qwen4_sparse_attention_hd256(
             e, c, t, qsa_kv_mode, q_ref, gate_ref, state_block.state0,
-            state_block.state1, mix_ref, table_ref,
+            state_block.state1, mix_ref, qsa_table_ref,
             index_selected.buffer ? index_selected : zero, split_max, split_sum,
             split_output, std::move(params), tok_word_attn, pos_word_attn,
-            silicon_tuning.gpu_cores, /*allow_split=*/split || t <= 16U,
-            qsa_split_done_buf_);
-        if (kv_pos_patches) {
+            silicon_tuning.gpu_cores,
+            /*allow_split=*/use_qsa_nax_prefill ? false : (split || t <= 16U),
+            qsa_split_done_buf_, use_qsa_nax_prefill);
+        if (qsa_pos_patches) {
           for (const U64 off : offs)
-            kv_pos_patches->emplace_back(off, 4U);
+            qsa_pos_patches->emplace_back(off, 4U);
         }
         return;
       }
@@ -6110,11 +6172,11 @@ public:
           {.width = 32U * qsa_hptg, .height = U64(t) * qsa_tgs_per_tok},
           {.width = 32U * qsa_hptg},
           {q_ref, gate_ref, state_block.state0, state_block.state1, mix_ref,
-           table_ref, index_selected.buffer ? index_selected : zero});
+           qsa_table_ref, index_selected.buffer ? index_selected : zero});
       const U64 off_att =
           e.dynamic(att, 7, params, tok_word_attn, pos_word_attn);
-      if (kv_pos_patches)
-        kv_pos_patches->emplace_back(off_att, 4U);
+      if (qsa_pos_patches)
+        qsa_pos_patches->emplace_back(off_att, 4U);
       e.constant(att, 8,
                  words({U32(c.indexer_compress_ratio),
                         U32(c.indexer_budget / c.indexer_compress_ratio),
@@ -6995,12 +7057,27 @@ public:
         idx_done = qsa_index_bt_done_buf_;
       }
     }
+    const bool use_logical_qsa_pages =
+        config.is_qwen4_exp && kv_accel_decoupled_ && so.page_pool != nullptr &&
+        so.page_pool->has_logical_table();
+    const Ref qsa_pages_ref =
+        use_logical_qsa_pages
+            ? Ref{&so.page_pool->logical_table_buffer(), 0,
+                  so.page_pool->logical_table_buffer().size()}
+            : Ref{};
+    const Ref page_scores_ref = use_logical_qsa_pages ? kv_page_scores_ : Ref{};
+    const bool use_route_b_nax =
+        (t >= 16U) &&
+        (sage2_enabled_ ||
+         prefill_options_.attention_mode == PrefillAttentionMode::Sage2) &&
+        has_optional_kernel("attention_sage2", "qwen4_index_scores_nax");
     emit_qwen4_index(e, config, so.max_context, t, index_qk, sb.index_raw,
                      sb.index_pooled, direct(b.get("index_q_layernorm"), d),
                      direct(b.get("index_k_layernorm"), d), index_query,
                      index_scores, index_selected, 0, 1,
                      rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{},
-                     idx_done);
+                     idx_done, qsa_pages_ref, page_scores_ref, 64U,
+                     use_route_b_nax);
   }
 
   bool has_optional_kernel(const std::string &lib, const std::string &fn) {
@@ -9833,6 +9910,11 @@ public:
         (strict_two_pass_attn_ ? ".s2p1" : "") +
         (flash_nax_prefill_ ? ".fnax1" : "") +
         (kv_accel_decoupled_ ? ".kva1" : "") +
+        (config.is_qwen4_exp && sage2_enabled_ ? ".q4s2" : "") +
+        (detail::forward::qwen4_index_env_enabled(
+             "OMLX_M5_DISABLE_Q4_PREFILL_RTB")
+             ? ".q4rtb0"
+             : "") +
         (mla_paged_active_ ? ".mlap1" : "") +
         (gdn_chunk_nax_enabled_
              ? ".gdnck2m" + std::to_string(gdn_chunk_nax_min_tokens())
@@ -18817,6 +18899,7 @@ public:
   Ref minference_scratch;
   Ref sage2_kv_ws_;
   Sage2KvWorkspaceLayout sage2_kv_ws_layout_{};
+  std::vector<float> qsa_last_logical_page_scores_;
   std::unique_ptr<ane::AneDualOffloadEngine> ane_engine_;
   U32 ane_chunk_tokens_ = 0U;
   bool ane_active_ = false;
@@ -21408,6 +21491,11 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
     if (p.page_pool) {
       snapshot.kv_lease = p.page_pool->retain_prefix();
       snapshot.kv_pages = p.page_pool->mapped_slots();
+      const auto metas = p.page_pool->active_page_meta();
+      snapshot.kv_page_rope_positions.reserve(metas.size());
+      for (const auto &m : metas) {
+        snapshot.kv_page_rope_positions.push_back(m.original_rope_pos);
+      }
       p.lease_pages_[snapshot.kv_lease] = snapshot.kv_pages;
     }
     const U64 epoch = pool->next_epoch.fetch_add(1ULL, std::memory_order_relaxed);
@@ -21518,12 +21606,22 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
       if (p.page_pool->shared_allocator() != nullptr && src.page_pool &&
           p.page_pool->shared_allocator() == src.page_pool->shared_allocator()) {
         p.page_pool->install_shared_prefix(active_tok, src_pages,
-                                           snapshot.position);
+                                           snapshot.position, false,
+                                           snapshot.kv_page_rope_positions);
       } else {
         p.page_pool->reset();
         static_cast<void>(p.page_pool->begin_append(active_tok));
         p.page_pool->commit(active_tok);
         const auto dst_pages = p.page_pool->mapped_slots();
+        if (!snapshot.kv_page_rope_positions.empty() ||
+            active_tok != snapshot.position) {
+          p.page_pool->install_shared_prefix(active_tok, dst_pages,
+                                             snapshot.position, false,
+                                             snapshot.kv_page_rope_positions);
+          for (U32 s : dst_pages) {
+            p.page_pool->release_page(s);
+          }
+        }
 
         const U64 page_bytes = kv_page_bytes(p.kv_format_, 64U,
                                              U32(p.config.num_key_value_heads),
@@ -21791,7 +21889,39 @@ QwenForward::read_and_reset_kv_page_scores(bool allow_obs_window_fallback) {
   }
   std::vector<float> scores(active_pages, 0.0F);
   bool any_nonzero = false;
-  if (p.kv_page_scores_.buffer != nullptr) {
+  if (p.config.is_qwen4_exp && p.kv_page_scores_.buffer != nullptr) {
+    const U32 total_lpages = std::min<U32>(
+        p.page_pool->logical_pages(),
+        std::max<U32>(1U, (p.next_position + 63U) / 64U));
+    p.qsa_last_logical_page_scores_.assign(total_lpages, 0.0F);
+    const U64 read_bytes = std::min<U64>(
+        p.kv_page_scores_.bytes, U64(total_lpages) * sizeof(float));
+    const auto span =
+        p.kv_page_scores_.buffer->view(p.kv_page_scores_.offset, read_bytes);
+    std::memcpy(p.qsa_last_logical_page_scores_.data(), span.data(),
+                span.size());
+    const_cast<MetalBuffer *>(p.kv_page_scores_.buffer)->zero();
+    for (float &s : p.qsa_last_logical_page_scores_) {
+      if (!std::isfinite(s) || s < 0.0F) {
+        s = 0.0F;
+      }
+    }
+    const auto metas = p.page_pool->active_page_meta();
+    const U32 n_map = std::min<U32>(active_pages, U32(metas.size()));
+    for (U32 i = 0U; i < n_map; ++i) {
+      const U32 lp = metas[i].original_rope_pos / 64U;
+      const float sv = (lp < p.qsa_last_logical_page_scores_.size())
+                           ? p.qsa_last_logical_page_scores_[lp]
+                           : 0.0F;
+      scores[i] = sv;
+      if (sv > 0.0F) {
+        any_nonzero = true;
+      }
+    }
+    if (any_nonzero || !allow_obs_window_fallback) {
+      return scores;
+    }
+  } else if (p.kv_page_scores_.buffer != nullptr) {
     const U64 read_bytes = std::min<U64>(
         p.kv_page_scores_.bytes, U64(active_pages) * sizeof(float));
     const auto span = p.kv_page_scores_.buffer->view(p.kv_page_scores_.offset,
@@ -22993,10 +23123,15 @@ QwenForward::read_uma_slab_blob(const QwenUmaContinuation &snapshot) const {
   return std::vector<std::byte>(span.begin(), span.end());
 }
 
+std::span<const float> QwenForward::qsa_logical_page_scores() const noexcept {
+  return impl_->qsa_last_logical_page_scores_;
+}
+
 void QwenForward::restore_from_cold_session_blobs(
     U32 logical_position, U32 active_kv_tokens, U32 kv_page_count,
     U64 kv_page_bytes_in, std::span<const std::byte> kv_pages_blob,
-    std::span<const std::byte> uma_slab_blob) {
+    std::span<const std::byte> uma_slab_blob,
+    std::span<const U32> kv_page_rope_positions) {
   auto &p = *impl_;
   p.require_no_async_in_flight("restore_from_cold_session_blobs");
   if (p.pending_verify) {
@@ -23062,7 +23197,8 @@ void QwenForward::restore_from_cold_session_blobs(
                                   expected_page_bytes));
       }
       p.page_pool->install_shared_prefix(active_kv_tokens, alloc_slots,
-                                         logical_position);
+                                         logical_position, false,
+                                         kv_page_rope_positions);
       // install_shared_prefix added its own reference to each slot; release our
       // temporary allocation ref so refcount equals 1.
       for (U32 s : alloc_slots) {

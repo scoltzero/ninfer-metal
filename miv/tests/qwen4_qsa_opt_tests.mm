@@ -106,8 +106,12 @@ struct MetalEnv {
 std::vector<uint32_t> cpu_ref_index_select(const float *scores, uint32_t count,
                                            uint32_t topk) {
   std::vector<uint32_t> keys(count);
-  for (uint32_t i = 0; i < count; ++i)
-    keys[i] = f32_bits(scores[i]);
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t u = f32_bits(scores[i]);
+    keys[i] = ((u & 0x80000000u) != 0u)
+                  ? (((u & 0x7FFFFFFFu) == 0u) ? 0x80000000u : 0u)
+                  : (u | 0x80000000u);
+  }
   uint32_t prefix = 0, remaining = topk;
   for (uint32_t pass = 0; pass < 4; ++pass) {
     uint32_t shift = 24 - pass * 8;
@@ -185,16 +189,17 @@ void test_fused_indexer_prep_and_pool(MetalEnv &m) {
   for (bool use_yarn : {false, true}) {
     for (const auto &pr : std::vector<std::pair<uint32_t, uint32_t>>{
              {0, 1}, {3, 1}, {2, 7}, {2045, 8}, {2050, 64}}) {
+      constexpr uint32_t RAW_RING = 64;
       const uint32_t start = pr.first, rows = pr.second;
       auto qk = m.buf(rows * (NH + 1) * D * 2);
-      auto raw_ref = m.buf(MAX_CTX * D * 2), pool_ref = m.buf(MAX_BLOCKS * D * 2);
+      auto raw_ref = m.buf(RAW_RING * D * 2), pool_ref = m.buf(MAX_BLOCKS * D * 2);
       auto q_out_ref = m.buf(rows * NH * D * 2);
-      auto raw_new = m.buf(MAX_CTX * D * 2), pool_new = m.buf(MAX_BLOCKS * D * 2);
-      auto raw_prep = m.buf(MAX_CTX * D * 2), pool_prep = m.buf(MAX_BLOCKS * D * 2);
+      auto raw_new = m.buf(RAW_RING * D * 2), pool_new = m.buf(MAX_BLOCKS * D * 2);
+      auto raw_prep = m.buf(RAW_RING * D * 2), pool_prep = m.buf(MAX_BLOCKS * D * 2);
       auto q_out_prep = m.buf(rows * NH * D * 2);
 
-      // Seed prior raw tokens [0..start) identically in all buffers.
-      for (uint32_t i = 0; i < start * D; ++i) {
+      // Seed 64-token raw ring identically in all buffers.
+      for (uint32_t i = 0; i < RAW_RING * D; ++i) {
         uint16_t v = float_to_bf16(dist(rng));
         static_cast<uint16_t *>(raw_ref.contents)[i] = v;
         static_cast<uint16_t *>(raw_new.contents)[i] = v;
@@ -207,40 +212,50 @@ void test_fused_indexer_prep_and_pool(MetalEnv &m) {
       std::array<uint32_t, 10> params{rows, start, NH, D, RATIO, TOPK,
                                       MAX_BLOCKS, ROT, f32_bits(EPS),
                                       f32_bits(THETA)};
-      // Reference: 3 separate dispatches.
-      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
-        [enc setComputePipelineState:p_app_ref];
-        [enc setBuffer:qk offset:0 atIndex:0];
-        [enc setBuffer:raw_ref offset:0 atIndex:1];
-        [enc setBytes:params.data() length:sizeof(params) atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(rows * D, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:use_yarn ? p_q_ref_y : p_q_ref];
-        [enc setBuffer:qk offset:0 atIndex:0];
-        [enc setBuffer:q_norm offset:0 atIndex:1];
-        [enc setBuffer:q_out_ref offset:0 atIndex:2];
-        if (use_yarn) {
-          [enc setBuffer:yarn_buf offset:0 atIndex:3];
-          [enc setBytes:params.data() length:sizeof(params) atIndex:4];
-        } else {
-          [enc setBytes:params.data() length:sizeof(params) atIndex:3];
-        }
-        [enc dispatchThreads:MTLSizeMake(32, rows * NH, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        [enc setComputePipelineState:use_yarn ? p_p_ref_y : p_p_ref];
-        [enc setBuffer:raw_ref offset:0 atIndex:0];
-        [enc setBuffer:k_norm offset:0 atIndex:1];
-        [enc setBuffer:pool_ref offset:0 atIndex:2];
-        if (use_yarn) {
-          [enc setBuffer:yarn_buf offset:0 atIndex:3];
-          [enc setBytes:params.data() length:sizeof(params) atIndex:4];
-        } else {
-          [enc setBytes:params.data() length:sizeof(params) atIndex:3];
-        }
-        [enc dispatchThreads:MTLSizeMake(32, rows, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-      });
+      // Reference: sequential <=32-row chunks for separate append+pool on the
+      // 64-token ring (whereas 1-dispatch append_pool & prep run all `rows=64`
+      // in a single dispatch via race-free ring alias handoff!).
+      for (uint32_t off = 0; off < rows; off += 32u) {
+        const uint32_t chunk = std::min<uint32_t>(32u, rows - off);
+        std::array<uint32_t, 10> cp{chunk, start + off, NH, D, RATIO, TOPK,
+                                    MAX_BLOCKS, ROT, f32_bits(EPS),
+                                    f32_bits(THETA)};
+        const size_t qk_byte_off = size_t(off) * (NH + 1) * D * 2;
+        const size_t q_byte_off = size_t(off) * NH * D * 2;
+        m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+          [enc setComputePipelineState:p_app_ref];
+          [enc setBuffer:qk offset:qk_byte_off atIndex:0];
+          [enc setBuffer:raw_ref offset:0 atIndex:1];
+          [enc setBytes:cp.data() length:sizeof(cp) atIndex:2];
+          [enc dispatchThreads:MTLSizeMake(chunk * D, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          [enc setComputePipelineState:use_yarn ? p_q_ref_y : p_q_ref];
+          [enc setBuffer:qk offset:qk_byte_off atIndex:0];
+          [enc setBuffer:q_norm offset:0 atIndex:1];
+          [enc setBuffer:q_out_ref offset:q_byte_off atIndex:2];
+          if (use_yarn) {
+            [enc setBuffer:yarn_buf offset:0 atIndex:3];
+            [enc setBytes:cp.data() length:sizeof(cp) atIndex:4];
+          } else {
+            [enc setBytes:cp.data() length:sizeof(cp) atIndex:3];
+          }
+          [enc dispatchThreads:MTLSizeMake(32, chunk * NH, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+          [enc setComputePipelineState:use_yarn ? p_p_ref_y : p_p_ref];
+          [enc setBuffer:raw_ref offset:0 atIndex:0];
+          [enc setBuffer:k_norm offset:0 atIndex:1];
+          [enc setBuffer:pool_ref offset:0 atIndex:2];
+          if (use_yarn) {
+            [enc setBuffer:yarn_buf offset:0 atIndex:3];
+            [enc setBytes:cp.data() length:sizeof(cp) atIndex:4];
+          } else {
+            [enc setBytes:cp.data() length:sizeof(cp) atIndex:3];
+          }
+          [enc dispatchThreads:MTLSizeMake(32, chunk, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        });
+      }
 
       // Fused append_pool (short-ctx 1 dispatch).
       m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
@@ -1532,8 +1547,10 @@ void test_qsa_attention_accuracy_and_perf(MetalEnv &m) {
       yp[2 * j + 1] = float(turns - double(hi));
     }
 
-    auto raw_ref = m.buf(size_t(MAX_C) * D * 2);
-    auto raw_f = m.buf(size_t(MAX_C) * D * 2);
+    constexpr uint32_t RAW_RING = 64;
+    auto raw_seed = m.buf(size_t(RAW_RING) * D * 2);
+    auto raw_ref = m.buf(size_t(RAW_RING) * D * 2);
+    auto raw_f = m.buf(size_t(RAW_RING) * D * 2);
     auto pool_ref = m.buf(size_t(MAX_B) * D * 2);
     auto pool_f = m.buf(size_t(MAX_B) * D * 2);
     auto qk1 = m.buf((NH + 1) * D * 2);
@@ -1549,17 +1566,17 @@ void test_qsa_attention_accuracy_and_perf(MetalEnv &m) {
       static_cast<uint16_t *>(pool_ref.contents)[i] = v;
       static_cast<uint16_t *>(pool_f.contents)[i] = v;
     }
-    for (size_t i = 0; i < size_t(MAX_C) * D; ++i) {
+    for (size_t i = 0; i < size_t(RAW_RING) * D; ++i) {
       uint16_t v = float_to_bf16(dist(rng));
-      static_cast<uint16_t *>(raw_ref.contents)[i] = v;
-      static_cast<uint16_t *>(raw_f.contents)[i] = v;
+      static_cast<uint16_t *>(raw_seed.contents)[i] = v;
     }
     for (size_t i = 0; i < (NH + 1) * D; ++i)
       static_cast<uint16_t *>(qk1.contents)[i] = float_to_bf16(dist(rng));
 
     for (bool use_yarn : {false, true}) {
       for (uint32_t pos : {2047u, 2051u, 4094u, 4095u, 8191u}) {
-        std::memcpy(raw_f.contents, raw_ref.contents, size_t(pos + 1) * D * 2);
+        std::memcpy(raw_ref.contents, raw_seed.contents, size_t(RAW_RING) * D * 2);
+        std::memcpy(raw_f.contents, raw_seed.contents, size_t(RAW_RING) * D * 2);
         std::memcpy(pool_f.contents, pool_ref.contents,
                     size_t((pos + 1) / RATIO + 1) * D * 2);
         std::memset(sel_ref.contents, 0, sel_ref.length);
@@ -1622,7 +1639,7 @@ void test_qsa_attention_accuracy_and_perf(MetalEnv &m) {
         });
 
         require(std::memcmp(raw_ref.contents, raw_f.contents,
-                            size_t(pos + 1) * D * 2) == 0,
+                            size_t(RAW_RING) * D * 2) == 0,
                 "qwen4_index_t1_fused raw mismatch");
         require(std::memcmp(pool_ref.contents, pool_f.contents,
                             size_t((pos + 1) / RATIO) * D * 2) == 0,
@@ -1634,6 +1651,7 @@ void test_qsa_attention_accuracy_and_perf(MetalEnv &m) {
         }
 
         // 2-dispatch prep_zero_done + scores_select (also test 32K = 8192 blocks).
+        std::memcpy(raw_f.contents, raw_seed.contents, size_t(RAW_RING) * D * 2);
         std::memset(sel_f.contents, 0, sel_f.length);
         std::memset(iq_ss.contents, 0x5A, iq_ss.length); // poison done word!
         m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
@@ -1676,7 +1694,7 @@ void test_qsa_attention_accuracy_and_perf(MetalEnv &m) {
                 "qwen4_index_scores_select did not reset done_buf to 0");
 
         // 1-dispatch multi-TG fused T=1 indexer (`qwen4_index_t1_multi_fused[_yarn]`).
-        std::memcpy(raw_f.contents, raw_ref.contents, size_t(pos) * D * 2);
+        std::memcpy(raw_f.contents, raw_seed.contents, size_t(RAW_RING) * D * 2);
         std::memcpy(pool_f.contents, pool_ref.contents,
                     size_t((pos + 1) / RATIO) * D * 2);
         std::memset(sel_f.contents, 0, sel_f.length);
@@ -1701,7 +1719,7 @@ void test_qsa_attention_accuracy_and_perf(MetalEnv &m) {
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         });
         require(std::memcmp(raw_ref.contents, raw_f.contents,
-                            size_t(pos + 1) * D * 2) == 0,
+                            size_t(RAW_RING) * D * 2) == 0,
                 "qwen4_index_t1_multi_fused raw mismatch");
         require(std::memcmp(pool_ref.contents, pool_f.contents,
                             size_t((pos + 1) / RATIO) * D * 2) == 0,
@@ -2987,11 +3005,12 @@ void test_p2_fast_indexer_select(MetalEnv &m) {
   auto qk1 = m.buf((NH + 1) * D * 2);
   for (uint32_t i = 0; i < (NH + 1) * D; ++i)
     static_cast<uint16_t *>(qk1.contents)[i] = float_to_bf16(dist(rng));
-  auto raw_a = m.buf(size_t(MAX_C) * D * 2);
-  auto raw_b = m.buf(size_t(MAX_C) * D * 2);
+  constexpr uint32_t RAW_RING = 64;
+  auto raw_a = m.buf(size_t(RAW_RING) * D * 2);
+  auto raw_b = m.buf(size_t(RAW_RING) * D * 2);
   auto pool_a = m.buf(size_t(MAX_B) * D * 2);
   auto pool_b = m.buf(size_t(MAX_B) * D * 2);
-  for (size_t i = 0; i < size_t(MAX_C) * D; ++i) {
+  for (size_t i = 0; i < size_t(RAW_RING) * D; ++i) {
     uint16_t v = float_to_bf16(dist(rng));
     static_cast<uint16_t *>(raw_a.contents)[i] = v;
     static_cast<uint16_t *>(raw_b.contents)[i] = v;
@@ -3259,11 +3278,11 @@ void test_p5b_bt_multi_fused_indexer(MetalEnv &m) {
     yp[2 * j + 1] = lo;
   }
 
-  constexpr uint32_t MAX_T = 8;
+  constexpr uint32_t MAX_T = 8, RAW_RING = 64;
   auto qk = m.buf(size_t(MAX_T) * (NH + 1) * D * 2);
   auto q_ref_buf = m.buf(size_t(MAX_T) * NH * D * 2);
-  auto raw_ref = m.buf(size_t(MAX_C) * D * 2);
-  auto raw_new = m.buf(size_t(MAX_C) * D * 2);
+  auto raw_ref = m.buf(size_t(RAW_RING) * D * 2);
+  auto raw_new = m.buf(size_t(RAW_RING) * D * 2);
   auto pool_ref = m.buf(size_t(MAX_B) * D * 2);
   auto pool_new = m.buf(size_t(MAX_B) * D * 2);
   auto sc_ref = m.buf(size_t(MAX_T) * MAX_B * 4);
@@ -3272,7 +3291,7 @@ void test_p5b_bt_multi_fused_indexer(MetalEnv &m) {
   auto sel_new = m.buf(size_t(MAX_T) * TOPK * 4);
   auto done_buf = m.buf(size_t(MAX_T) * 128);
 
-  for (size_t i = 0; i < size_t(MAX_C) * D; ++i) {
+  for (size_t i = 0; i < size_t(RAW_RING) * D; ++i) {
     uint16_t v = float_to_bf16(dist(rng));
     static_cast<uint16_t *>(raw_ref.contents)[i] = v;
     static_cast<uint16_t *>(raw_new.contents)[i] = v;
@@ -3315,13 +3334,11 @@ void test_p5b_bt_multi_fused_indexer(MetalEnv &m) {
     for (size_t i = 0; i < size_t(cs.live_rows) * (NH + 1) * D; ++i) {
       static_cast<uint16_t *>(qk.contents)[i] = float_to_bf16(dist(rng));
     }
-    // Re-sync tail of raw & pool before each case so ref and new start identical.
+    // Re-sync 64-token raw ring & pool tail before each case so ref and new start identical.
     const uint32_t sync_raw_lo = (cs.start >= 8u) ? (cs.start - 8u) : 0u;
     const uint32_t sync_raw_hi =
         std::min<uint32_t>(MAX_C, cs.start + cs.grid_rows + 4u);
-    std::memcpy(static_cast<uint16_t *>(raw_new.contents) + size_t(sync_raw_lo) * D,
-                static_cast<uint16_t *>(raw_ref.contents) + size_t(sync_raw_lo) * D,
-                size_t(sync_raw_hi - sync_raw_lo) * D * 2);
+    std::memcpy(raw_new.contents, raw_ref.contents, size_t(RAW_RING) * D * 2);
     const uint32_t sync_p_lo = sync_raw_lo / RATIO;
     const uint32_t sync_p_hi = std::min<uint32_t>(MAX_B, sync_raw_hi / RATIO + 2u);
     std::memcpy(static_cast<uint16_t *>(pool_new.contents) + size_t(sync_p_lo) * D,
@@ -3402,12 +3419,9 @@ void test_p5b_bt_multi_fused_indexer(MetalEnv &m) {
                   std::to_string(i) + "]");
     }
 
-    // Verify raw[start .. start + live_rows - 1] is 100% bit-exact!
-    require(std::memcmp(static_cast<const uint16_t *>(raw_ref.contents) +
-                            size_t(cs.start) * D,
-                        static_cast<const uint16_t *>(raw_new.contents) +
-                            size_t(cs.start) * D,
-                        size_t(cs.live_rows) * D * 2) == 0,
+    // Verify 64-token raw ring is 100% bit-exact!
+    require(std::memcmp(raw_ref.contents, raw_new.contents,
+                        size_t(RAW_RING) * D * 2) == 0,
             "qwen4_index_bt_multi_fused raw mismatch");
 
     // Verify pooled[prior_blocks .. max_count - 1] is 100% bit-exact!
@@ -3551,6 +3565,479 @@ void test_p5b_bt_multi_fused_indexer(MetalEnv &m) {
   }
 }
 
+void test_qsa_longctx_1m_ring_and_kv_accel(MetalEnv &m) {
+  constexpr uint32_t NH = 4, D = 128, RATIO = 4, TOPK = 512, ROT = 64, PAGE = 64;
+  constexpr uint32_t RAW_RING = 64;
+  constexpr float EPS = 1e-6f, THETA = 10000000.0f;
+
+  auto p_prep_y =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_prep_yarn");
+  auto p_app_y =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_append_pool_yarn");
+  auto p_t1_kv = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                            @"qwen4_index_t1_multi_fused_kv_accel");
+  auto p_t1_kv_y = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                              @"qwen4_index_t1_multi_fused_kv_accel_yarn");
+  auto p_bt_kv = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                            @"qwen4_index_bt_multi_fused_kv_accel");
+  auto p_bt_kv_y = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                              @"qwen4_index_bt_multi_fused_kv_accel_yarn");
+  auto p_prep_kv = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                              @"qwen4_index_prep_kv_accel");
+  auto p_ss_kv = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                            @"qwen4_index_scores_select_kv_accel");
+  auto p_sel_kv = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                             @"qwen4_index_select_kv_accel");
+
+  const bool apple10 = is_apple10_gpu(m.device);
+  const bool shader_val = (std::getenv("MTL_SHADER_VALIDATION") != nullptr);
+  const NSUInteger sram_scale = shader_val ? 2u : 1u;
+  auto check_kv_pso = [&](const char *label, id<MTLComputePipelineState> pso,
+                          NSUInteger min_threads) {
+    const auto agx = inspect_agx_pso(pso);
+    std::cout << "  [PSO] " << std::left << std::setw(42) << label
+              << " SRAM=" << pso.staticThreadgroupMemoryLength << "B"
+              << " maxT=" << pso.maxTotalThreadsPerThreadgroup;
+    if (agx.available) {
+      std::cout << " gpr=" << agx.gpr_count;
+      if (apple10) {
+        std::cout << " spill=" << agx.spill_bytes << "B";
+      }
+    }
+    std::cout << "\n";
+    require(pso.maxTotalThreadsPerThreadgroup >= min_threads,
+            std::string(label) + " maxTotalThreadsPerThreadgroup too low");
+    require(pso.staticThreadgroupMemoryLength <= 16384u * sram_scale,
+            std::string(label) + " TG SRAM exceeded 16 KiB");
+    if (apple10 && !shader_val && agx.available) {
+      require(agx.spill_bytes == 0u,
+              std::string(label) + " register spill > 0B on Apple10");
+    }
+  };
+  check_kv_pso("qwen4_index_t1_multi_fused_kv_accel", p_t1_kv, 256u);
+  check_kv_pso("qwen4_index_t1_multi_fused_kv_accel_yarn", p_t1_kv_y, 256u);
+  check_kv_pso("qwen4_index_bt_multi_fused_kv_accel", p_bt_kv, 256u);
+  check_kv_pso("qwen4_index_bt_multi_fused_kv_accel_yarn", p_bt_kv_y, 256u);
+  check_kv_pso("qwen4_index_prep_kv_accel", p_prep_kv, 32u);
+  check_kv_pso("qwen4_index_scores_select_kv_accel", p_ss_kv, 256u);
+  check_kv_pso("qwen4_index_select_kv_accel", p_sel_kv, 256u);
+
+  std::mt19937 rng(20261203u);
+  std::uniform_real_distribution<float> dist(-1.2f, 1.2f);
+
+  auto q_nw = m.buf(D * 2), k_nw = m.buf(D * 2);
+  for (uint32_t i = 0; i < D; ++i) {
+    static_cast<uint16_t *>(q_nw.contents)[i] = float_to_bf16(dist(rng) * 0.25f);
+    static_cast<uint16_t *>(k_nw.contents)[i] = float_to_bf16(dist(rng) * 0.25f);
+  }
+
+  // 1. 1M (1,048,576 tokens, 262,144 blocks) 64-token index_raw ring + rows=80
+  //    (>64 ring wraparound in 1 prefill dispatch!) under s=4.0 YaRN.
+  {
+    constexpr uint32_t MAX_C_1M = 1048576u;
+    constexpr uint32_t MAX_B_1M = MAX_C_1M / RATIO; // 262,144 blocks
+    constexpr uint32_t T_WRAP = 80u;                // > 64-token ring capacity!
+    constexpr uint32_t START_1M = MAX_C_1M - T_WRAP; // 1,048,496 .. 1,048,575
+    auto yarn_1m = m.buf(16 + (ROT / 2) * 8);
+    struct YarnHdr {
+      float mscale, attn_mul;
+      uint32_t flags, half_rot;
+    };
+    const float mscale_s4 = float(0.1 * std::log(4.0) + 1.0);
+    *static_cast<YarnHdr *>(yarn_1m.contents) = {
+        mscale_s4, mscale_s4 * mscale_s4, 3u, ROT / 2};
+    auto *yp =
+        reinterpret_cast<float *>(static_cast<uint8_t *>(yarn_1m.contents) + 16);
+    for (uint32_t j = 0; j < ROT / 2; ++j) {
+      double inv =
+          0.25 / std::pow(double(THETA), double(j) / double(ROT / 2));
+      double turns = inv / (2.0 * M_PI);
+      float hi = float(turns);
+      float lo = float(turns - double(hi));
+      yp[2 * j] = hi;
+      yp[2 * j + 1] = lo;
+    }
+
+    auto qk_80 = m.buf(size_t(T_WRAP) * (NH + 1) * D * 2);
+    for (size_t i = 0; i < size_t(T_WRAP) * (NH + 1) * D; ++i) {
+      static_cast<uint16_t *>(qk_80.contents)[i] = float_to_bf16(dist(rng));
+    }
+    auto raw_batch = m.buf(size_t(RAW_RING) * D * 2); // strictly 16 KiB!
+    auto raw_seq = m.buf(size_t(RAW_RING) * D * 2);
+    for (size_t i = 0; i < size_t(RAW_RING) * D; ++i) {
+      const uint16_t v = float_to_bf16(dist(rng));
+      static_cast<uint16_t *>(raw_batch.contents)[i] = v;
+      static_cast<uint16_t *>(raw_seq.contents)[i] = v;
+    }
+    auto pool_batch = m.buf(size_t(MAX_B_1M) * D * 2); // 64 MiB at 1M
+    auto pool_seq = m.buf(size_t(MAX_B_1M) * D * 2);
+    std::memset(pool_batch.contents, 0, pool_batch.length);
+    std::memset(pool_seq.contents, 0, pool_seq.length);
+    auto q_out = m.buf(size_t(T_WRAP) * NH * D * 2);
+
+    std::array<uint32_t, 10> ip_batch{T_WRAP, START_1M, NH, D, RATIO, TOPK,
+                                      MAX_B_1M, ROT, f32_bits(EPS),
+                                      f32_bits(THETA)};
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_prep_y];
+      [enc setBuffer:qk_80 offset:0 atIndex:0];
+      [enc setBuffer:q_nw offset:0 atIndex:1];
+      [enc setBuffer:k_nw offset:0 atIndex:2];
+      [enc setBuffer:raw_batch offset:0 atIndex:3];
+      [enc setBuffer:pool_batch offset:0 atIndex:4];
+      [enc setBuffer:q_out offset:0 atIndex:5];
+      [enc setBuffer:yarn_1m offset:0 atIndex:6];
+      [enc setBytes:ip_batch.data() length:sizeof(ip_batch) atIndex:7];
+      [enc dispatchThreads:MTLSizeMake(32, T_WRAP * (NH + 1), 1)
+          threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    });
+
+    // Sequential T=1 reference over the same 80 positions ending at 1,048,575:
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_app_y];
+      [enc setBuffer:k_nw offset:0 atIndex:1];
+      [enc setBuffer:raw_seq offset:0 atIndex:2];
+      [enc setBuffer:pool_seq offset:0 atIndex:3];
+      [enc setBuffer:yarn_1m offset:0 atIndex:4];
+      for (uint32_t r = 0; r < T_WRAP; ++r) {
+        std::array<uint32_t, 10> ip1{1u, START_1M + r, NH, D, RATIO, TOPK,
+                                     MAX_B_1M, ROT, f32_bits(EPS),
+                                     f32_bits(THETA)};
+        [enc setBuffer:qk_80 offset:size_t(r) * (NH + 1) * D * 2 atIndex:0];
+        [enc setBytes:ip1.data() length:sizeof(ip1) atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(32, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      }
+    });
+
+    const uint32_t first_blk = START_1M / RATIO;
+    const uint32_t num_blks = T_WRAP / RATIO; // 20 blocks up to block 262,143
+    require(std::memcmp(static_cast<const uint16_t *>(pool_batch.contents) +
+                            size_t(first_blk) * D,
+                        static_cast<const uint16_t *>(pool_seq.contents) +
+                            size_t(first_blk) * D,
+                        size_t(num_blks) * D * 2) == 0,
+            "1M 64-token ring wraparound (T=80 at pos=1,048,496..1,048,575) pooled mismatch");
+    require(std::memcmp(raw_batch.contents, raw_seq.contents,
+                        size_t(RAW_RING) * D * 2) == 0,
+            "1M 64-token ring wraparound final raw ring mismatch");
+    std::cout << "[PASS] 1M (pos=1,048,496..1,048,575, blk=262,143) 16KiB 64-tok "
+                 "index_raw ring T=80 wraparound + s=4.0 YaRN (0-ULP)\n";
+  }
+
+  // 2. KV-accel QSA Indexer: evicted-page masking + native 16-block/page max
+  //    score aggregation across resident AND cold evicted pages!
+  {
+    constexpr uint32_t MAX_C = 16384u;
+    constexpr uint32_t MAX_B = MAX_C / RATIO; // 4096 blocks
+    constexpr uint32_t MAX_LP = MAX_C / PAGE; // 256 logical pages (16 blks/page)
+    constexpr uint32_t CNT = 1024u;           // 4096 tokens = 64 logical pages
+    constexpr uint32_t ACTIVE_LP = (CNT * RATIO) / PAGE; // 64 logical pages
+    constexpr uint32_t START_T1 = CNT * RATIO - 1u;
+
+    auto qk = m.buf(4 * (NH + 1) * D * 2);
+    auto raw_kv = m.buf(size_t(RAW_RING) * D * 2);
+    auto raw_ref = m.buf(size_t(RAW_RING) * D * 2);
+    auto pool_kv = m.buf(size_t(MAX_B) * D * 2);
+    auto pool_ref = m.buf(size_t(MAX_B) * D * 2);
+    for (size_t i = 0; i < 4 * (NH + 1) * D; ++i) {
+      static_cast<uint16_t *>(qk.contents)[i] = float_to_bf16(dist(rng));
+    }
+    for (size_t i = 0; i < size_t(RAW_RING) * D; ++i) {
+      const uint16_t v = float_to_bf16(dist(rng));
+      static_cast<uint16_t *>(raw_kv.contents)[i] = v;
+      static_cast<uint16_t *>(raw_ref.contents)[i] = v;
+    }
+    for (size_t i = 0; i < size_t(MAX_B) * D; ++i) {
+      const uint16_t v = float_to_bf16(dist(rng));
+      static_cast<uint16_t *>(pool_kv.contents)[i] = v;
+      static_cast<uint16_t *>(pool_ref.contents)[i] = v;
+    }
+
+    // Evict 20 out of 64 logical pages (leaving 44 * 16 = 704 resident blocks > TOPK=512).
+    auto pages_buf = m.buf(MAX_LP * 4);
+    auto *pages_p = static_cast<uint32_t *>(pages_buf.contents);
+    for (uint32_t lp = 0; lp < MAX_LP; ++lp) {
+      const bool evicted = (lp < ACTIVE_LP - 2u) && ((lp % 3u) == 1u);
+      pages_p[lp] = evicted ? 0xFFFFFFFFu : lp;
+    }
+
+    auto sc_ref = m.buf(4 * size_t(MAX_B) * 4);
+    auto sc_kv = m.buf(4 * size_t(MAX_B) * 4);
+    auto sel_ref = m.buf(4 * TOPK * 4);
+    auto sel_kv = m.buf(4 * TOPK * 4);
+    auto done_buf = m.buf(4 * 128);
+    auto page_scores = m.buf(MAX_LP * 4);
+
+    // Run baseline T=1 multi_fused (no eviction) to obtain exact raw block scores:
+    auto p_t1_base =
+        m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_t1_multi_fused");
+    std::memset(done_buf.contents, 0, done_buf.length);
+    std::array<uint32_t, 10> ip1{1u, START_T1, NH, D, RATIO, TOPK, MAX_B, ROT,
+                                 f32_bits(EPS), f32_bits(THETA)};
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_t1_base];
+      [enc setBuffer:qk offset:0 atIndex:0];
+      [enc setBuffer:q_nw offset:0 atIndex:1];
+      [enc setBuffer:k_nw offset:0 atIndex:2];
+      [enc setBuffer:raw_ref offset:0 atIndex:3];
+      [enc setBuffer:pool_ref offset:0 atIndex:4];
+      [enc setBuffer:sc_ref offset:0 atIndex:5];
+      [enc setBuffer:sel_ref offset:0 atIndex:6];
+      [enc setBuffer:done_buf offset:0 atIndex:7];
+      [enc setBytes:ip1.data() length:sizeof(ip1) atIndex:8];
+      [enc dispatchThreads:MTLSizeMake(32 * 256, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+
+    // Run T=1 kv_accel with track_scores = 1:
+    std::memset(done_buf.contents, 0, done_buf.length);
+    std::memset(page_scores.contents, 0, page_scores.length);
+    std::array<uint32_t, 2> kv_cfg{PAGE, 1u};
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_t1_kv];
+      [enc setBuffer:qk offset:0 atIndex:0];
+      [enc setBuffer:q_nw offset:0 atIndex:1];
+      [enc setBuffer:k_nw offset:0 atIndex:2];
+      [enc setBuffer:raw_kv offset:0 atIndex:3];
+      [enc setBuffer:pool_kv offset:0 atIndex:4];
+      [enc setBuffer:sc_kv offset:0 atIndex:5];
+      [enc setBuffer:sel_kv offset:0 atIndex:6];
+      [enc setBuffer:done_buf offset:0 atIndex:7];
+      [enc setBuffer:pages_buf offset:0 atIndex:8];
+      [enc setBuffer:page_scores offset:0 atIndex:9];
+      [enc setBytes:ip1.data() length:sizeof(ip1) atIndex:10];
+      [enc setBytes:kv_cfg.data() length:sizeof(kv_cfg) atIndex:11];
+      [enc dispatchThreads:MTLSizeMake(32 * 256, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+
+    const auto *raw_scores = static_cast<const float *>(sc_ref.contents);
+    std::vector<float> expected_masked(CNT);
+    std::vector<uint32_t> expected_page_max(ACTIVE_LP, 0u);
+    for (uint32_t b = 0; b < CNT; ++b) {
+      const uint32_t lp = (b * RATIO) / PAGE;
+      const uint32_t raw_u = f32_bits(raw_scores[b]);
+      expected_page_max[lp] = std::max(expected_page_max[lp], raw_u);
+      expected_masked[b] =
+          (pages_p[lp] == 0xFFFFFFFFu)
+              ? -std::numeric_limits<float>::infinity()
+              : raw_scores[b];
+    }
+    const auto expected_sel =
+        cpu_ref_index_select(expected_masked.data(), CNT, TOPK);
+    const auto *got_sel = static_cast<const uint32_t *>(sel_kv.contents);
+    require(std::memcmp(got_sel, expected_sel.data(), TOPK * 4) == 0,
+            "qwen4_index_t1_multi_fused_kv_accel selected != masked CPU ref");
+    for (uint32_t k = 0; k < TOPK; ++k) {
+      const uint32_t lp = (got_sel[k] * RATIO) / PAGE;
+      require(pages_p[lp] != 0xFFFFFFFFu,
+              "qwen4_index_t1_multi_fused_kv_accel selected an evicted block!");
+    }
+    const auto *got_ps = static_cast<const uint32_t *>(page_scores.contents);
+    uint32_t cold_pages_scored = 0u;
+    for (uint32_t lp = 0; lp < ACTIVE_LP; ++lp) {
+      require(got_ps[lp] == expected_page_max[lp],
+              "qwen4_index_t1_multi_fused_kv_accel page_scores[" +
+                  std::to_string(lp) + "] != 16-block max");
+      if (pages_p[lp] == 0xFFFFFFFFu && got_ps[lp] > 0u) {
+        ++cold_pages_scored;
+      }
+    }
+    require(cold_pages_scored >= 15u,
+            "cold evicted pages did not receive native QSA Indexer page scores!");
+
+    // Also verify standalone `qwen4_index_select_kv_accel` (used after Route B
+    // NAX `qwen4_index_scores_nax`) produces identical selection & page_scores!
+    auto sc_nax_in = m.buf(size_t(MAX_B) * 4);
+    std::memcpy(sc_nax_in.contents, sc_ref.contents, CNT * 4);
+    auto sel_nax = m.buf(TOPK * 4);
+    auto ps_nax = m.buf(MAX_LP * 4);
+    std::memset(ps_nax.contents, 0, ps_nax.length);
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_sel_kv];
+      [enc setBuffer:sc_nax_in offset:0 atIndex:0];
+      [enc setBuffer:sel_nax offset:0 atIndex:1];
+      [enc setBuffer:pages_buf offset:0 atIndex:2];
+      [enc setBuffer:ps_nax offset:0 atIndex:3];
+      [enc setBytes:ip1.data() length:sizeof(ip1) atIndex:4];
+      [enc setBytes:kv_cfg.data() length:sizeof(kv_cfg) atIndex:5];
+      [enc dispatchThreads:MTLSizeMake(256, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+    require(std::memcmp(sel_nax.contents, expected_sel.data(), TOPK * 4) == 0,
+            "qwen4_index_select_kv_accel selected != masked CPU ref");
+    require(std::memcmp(ps_nax.contents, expected_page_max.data(),
+                        ACTIVE_LP * 4) == 0,
+            "qwen4_index_select_kv_accel page_scores != 16-block max");
+
+    // Verify T=4 `qwen4_index_bt_multi_fused_kv_accel` never selects evicted pages!
+    constexpr uint32_t START_BT = CNT * RATIO - 4u;
+    std::memset(done_buf.contents, 0, done_buf.length);
+    std::memset(page_scores.contents, 0, page_scores.length);
+    std::array<uint32_t, 10> ip_bt{4u, START_BT, NH, D, RATIO, TOPK, MAX_B, ROT,
+                                   f32_bits(EPS), f32_bits(THETA)};
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_bt_kv];
+      [enc setBuffer:qk offset:0 atIndex:0];
+      [enc setBuffer:q_nw offset:0 atIndex:1];
+      [enc setBuffer:k_nw offset:0 atIndex:2];
+      [enc setBuffer:raw_kv offset:0 atIndex:3];
+      [enc setBuffer:pool_kv offset:0 atIndex:4];
+      [enc setBuffer:sc_kv offset:0 atIndex:5];
+      [enc setBuffer:sel_kv offset:0 atIndex:6];
+      [enc setBuffer:done_buf offset:0 atIndex:7];
+      [enc setBuffer:pages_buf offset:0 atIndex:8];
+      [enc setBuffer:page_scores offset:0 atIndex:9];
+      [enc setBytes:ip_bt.data() length:sizeof(ip_bt) atIndex:10];
+      [enc setBytes:kv_cfg.data() length:sizeof(kv_cfg) atIndex:11];
+      [enc dispatchThreads:MTLSizeMake(20 * 256, 4, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+    for (uint32_t r = 0; r < 4u; ++r) {
+      const auto *sr = static_cast<const uint32_t *>(sel_kv.contents) + r * TOPK;
+      for (uint32_t k = 0; k < TOPK; ++k) {
+        const uint32_t lp = (sr[k] * RATIO) / PAGE;
+        require(pages_p[lp] != 0xFFFFFFFFu,
+                "qwen4_index_bt_multi_fused_kv_accel selected evicted block on r=" +
+                    std::to_string(r));
+      }
+    }
+    std::cout << "[PASS] KV-accel QSA Indexer (T=1, T=4, Route-B select): 0 evicted "
+                 "blocks selected, exact 16-blk/page max scores across "
+              << cold_pages_scored << " cold + resident pages\n";
+  }
+
+  // 3. Under-budget KV eviction safety (`count = 600 > topk = 512`, but only
+  //    `resident_blocks = 128 < topk = 512`): selected[128..511] map to
+  //    `pages[lp] == 0xFFFFFFFFu`, and QSA MMA 2-pass + ref attention must
+  //    cleanly mask those columns with 0 NaN/OOB reads!
+  {
+    constexpr uint32_t QH = 24, KVH = 2, HD = 256;
+    constexpr uint32_t SEQ = 2402u; // 600 complete blocks + 2 tail tokens
+    constexpr uint32_t START = SEQ - 1u;
+    constexpr uint32_t TOTAL_LP = (SEQ + PAGE - 1u) / PAGE; // 38 logical pages
+    constexpr uint32_t PHYS_PAGES = 10u; // only 9 resident pages + 1 poison page!
+    constexpr uint32_t SPLITS = 16u;
+
+    auto p_ref = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_sparse_attention");
+    auto p_mma_p = m.pipe_icb(
+        "omlx_m5_qwen_forward.metallib",
+        @"qwen4_sparse_attention_gqa12_mma_split_partial_bf16_hd256");
+    auto p_merge = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                              @"qwen4_sparse_attention_split_merge_hd256");
+
+    // Map only 8 historical pages (8 * 16 = 128 blocks) + tail page (TOTAL_LP - 1)
+    // to physical pages 0..8; put NaNs in physical page 9 to catch stray reads!
+    auto pages_ub = m.buf(TOTAL_LP * 4);
+    auto *ub_p = static_cast<uint32_t *>(pages_ub.contents);
+    uint32_t next_phys = 0u;
+    for (uint32_t lp = 0; lp < TOTAL_LP; ++lp) {
+      if (lp < 8u || lp == TOTAL_LP - 1u) {
+        ub_p[lp] = next_phys++;
+      } else {
+        ub_p[lp] = 0xFFFFFFFFu;
+      }
+    }
+    require(next_phys == 9u, "unexpected resident page count");
+
+    const size_t page_b = size_t(PAGE) * KVH * HD * 2;
+    auto kc = m.buf(PHYS_PAGES * page_b);
+    auto vc = m.buf(PHYS_PAGES * page_b);
+    for (size_t i = 0; i < 9u * PAGE * KVH * HD; ++i) {
+      static_cast<uint16_t *>(kc.contents)[i] = float_to_bf16(dist(rng) * 0.5f);
+      static_cast<uint16_t *>(vc.contents)[i] = float_to_bf16(dist(rng) * 0.5f);
+    }
+    // Poison unused physical page 9 with quiet NaNs!
+    for (size_t i = 9u * PAGE * KVH * HD; i < PHYS_PAGES * PAGE * KVH * HD; ++i) {
+      static_cast<uint16_t *>(kc.contents)[i] = 0x7FC0u;
+      static_cast<uint16_t *>(vc.contents)[i] = 0x7FC0u;
+    }
+
+    auto sel = m.buf(TOPK * 4);
+    auto *sel_p = static_cast<uint32_t *>(sel.contents);
+    for (uint32_t k = 0; k < TOPK; ++k) {
+      // First 128 selected blocks are resident (pages 0..7); remaining 384 are
+      // evicted blocks (pages 8..31, where pages[lp] == 0xFFFFFFFFu)!
+      sel_p[k] = k;
+    }
+
+    auto qg = m.buf(QH * HD * 2 * 2);
+    for (size_t i = 0; i < QH * HD * 2; ++i) {
+      static_cast<uint16_t *>(qg.contents)[i] = float_to_bf16(dist(rng) * 0.5f);
+    }
+    auto out_ref = m.buf(QH * HD * 2);
+    auto out_2p = m.buf(QH * HD * 2);
+    auto pm = m.buf(QH * SPLITS * 4);
+    auto ps = m.buf(QH * SPLITS * 4);
+    auto po = m.buf(QH * SPLITS * HD * 2);
+
+    std::array<uint32_t, 14> attn_p{
+        QH, KVH, HD, 1u, START, SEQ + 64u, PAGE, PHYS_PAGES,
+        QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
+    std::array<uint32_t, 4> qsa_ref_p{RATIO, TOPK, 0u, 0u};
+    std::array<uint32_t, 4> qsa_mma_p{RATIO, TOPK, 0u, SPLITS};
+
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_ref];
+      [enc setBuffer:qg offset:0 atIndex:0];
+      [enc setBuffer:qg offset:HD * 2 atIndex:1];
+      [enc setBuffer:kc offset:0 atIndex:2];
+      [enc setBuffer:vc offset:0 atIndex:3];
+      [enc setBuffer:out_ref offset:0 atIndex:4];
+      [enc setBuffer:pages_ub offset:0 atIndex:5];
+      [enc setBuffer:sel offset:0 atIndex:6];
+      [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:7];
+      [enc setBytes:qsa_ref_p.data() length:sizeof(qsa_ref_p) atIndex:8];
+      [enc dispatchThreads:MTLSizeMake(256, 4, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+      [enc setComputePipelineState:p_mma_p];
+      [enc setBuffer:qg offset:0 atIndex:0];
+      [enc setBuffer:kc offset:0 atIndex:1];
+      [enc setBuffer:vc offset:0 atIndex:2];
+      [enc setBuffer:pm offset:0 atIndex:3];
+      [enc setBuffer:ps offset:0 atIndex:4];
+      [enc setBuffer:po offset:0 atIndex:5];
+      [enc setBuffer:pages_ub offset:0 atIndex:6];
+      [enc setBuffer:sel offset:0 atIndex:7];
+      [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:8];
+      [enc setBytes:qsa_mma_p.data() length:sizeof(qsa_mma_p) atIndex:9];
+      [enc dispatchThreads:MTLSizeMake(SPLITS * 128, KVH, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      [enc setComputePipelineState:p_merge];
+      [enc setBuffer:qg offset:HD * 2 atIndex:0];
+      [enc setBuffer:pm offset:0 atIndex:1];
+      [enc setBuffer:ps offset:0 atIndex:2];
+      [enc setBuffer:po offset:0 atIndex:3];
+      [enc setBuffer:out_2p offset:0 atIndex:4];
+      [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:5];
+      [enc setBytes:qsa_mma_p.data() length:sizeof(qsa_mma_p) atIndex:6];
+      [enc dispatchThreads:MTLSizeMake(128, QH, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    });
+
+    const auto *r16 = static_cast<const uint16_t *>(out_ref.contents);
+    const auto *m16 = static_cast<const uint16_t *>(out_2p.contents);
+    float max_diff = 0.0f;
+    for (uint32_t i = 0; i < QH * HD; ++i) {
+      const float rv = bf16_to_float(r16[i]);
+      const float mv = bf16_to_float(m16[i]);
+      require(std::isfinite(rv) && std::isfinite(mv),
+              "non-finite QSA output under evicted-page sentinel!");
+      max_diff = std::max(max_diff, std::abs(rv - mv));
+    }
+    require(max_diff <= 1.5e-3f,
+            "QSA MMA vs ref mismatch under evicted-page sentinel: " +
+                std::to_string(max_diff));
+    std::cout << "[PASS] Under-budget KV eviction guard (resident=128 < topk=512): "
+                 "100% finite, max_diff="
+              << max_diff << "\n";
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -3564,6 +4051,7 @@ int main(int argc, char **argv) {
     test_p2_gqa12_mma_split_fused(m);
     test_p2_fast_indexer_select(m);
     test_p5b_bt_multi_fused_indexer(m);
+    test_qsa_longctx_1m_ring_and_kv_accel(m);
     std::cout << "ALL QSA OPT TESTS PASSED\n";
     return 0;
   } catch (const std::exception &e) {

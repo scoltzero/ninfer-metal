@@ -487,9 +487,6 @@ U32 HybridGdnFullAttnAdapter::recommend_budget_tokens(
 KvAccelResolution HybridGdnFullAttnAdapter::resolve(
     const KvAccelSupportQuery &query) const {
   const KvAccelMode req = query.config.mode;
-  if (has_qsa_ && req != KvAccelMode::off)
-    return make_off_resolution(kind(), req,
-                               "qsa_requires_contiguous_logical_blocks");
   if (req == KvAccelMode::off) {
     return make_off_resolution(kind(), req);
   }

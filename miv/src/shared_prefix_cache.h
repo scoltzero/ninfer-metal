@@ -472,7 +472,8 @@ public:
           data.active_kv_tokens ? data.active_kv_tokens : logical_pos;
       dst_prog.restore_from_cold_session_blobs(
           logical_pos, active_tok, data.kv_page_count, data.kv_page_bytes,
-          data.kv_pages_blob, data.gdn_uma_slab_blob);
+          data.kv_pages_blob, data.gdn_uma_slab_blob,
+          data.kv_page_rope_positions);
     } catch (...) {
       return out;
     }
@@ -1110,6 +1111,7 @@ private:
       data.rope_scaling_mode = entry.rope_scaling_mode;
       data.rope_yarn_factor = entry.rope_yarn_factor;
       data.prompt_tokens = entry.tokens;
+      data.kv_page_rope_positions = entry.continuation.kv_page_rope_positions;
       data.kv_pages_blob =
           src_prog.read_kv_pages_blob(entry.continuation.kv_pages);
       data.gdn_uma_slab_blob = src_prog.read_uma_slab_blob(entry.continuation);

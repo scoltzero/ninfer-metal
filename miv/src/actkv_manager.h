@@ -185,6 +185,16 @@ public:
       const KvPagePool *active_pool = nullptr,
       std::uint32_t max_pages = 0) const;
 
+  // Screens archived cold pages directly from native per-logical-page scores
+  // (e.g. Qwen4 QSA Indexer max block score per 64-token page across resident
+  // and cold `index_pooled` entries), enforcing strict YaRN tier isolation.
+  [[nodiscard]] std::vector<ColdRecallCandidate>
+  screen_cold_pages_by_logical_scores(
+      std::span<const float> logical_page_scores,
+      std::uint32_t current_logical_rope_tokens,
+      const KvPagePool *active_pool = nullptr,
+      std::uint32_t max_pages = 0) const;
+
   // Populates `dst.perdim_head_dim`, `dst.perdim_scales`, `dst.perdim_kmin_i8`,
   // and `dst.perdim_kmax_i8` with outward-rounded int8 per-dimension key bounds
   // from float key vectors shaped [layer_count][valid_tokens][kv_heads][head_dim].

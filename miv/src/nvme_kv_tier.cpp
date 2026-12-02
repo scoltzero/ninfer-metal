@@ -135,7 +135,8 @@ struct alignas(64) SessionDiskHeader {
   double rope_yarn_factor = 1.0;
   U32 payload_crc32 = 0;
   U32 header_crc32 = 0;
-  U32 reserved[4] = {};
+  U32 kv_page_rope_pos_count = 0;
+  U32 reserved[3] = {};
 };
 static_assert(sizeof(SessionDiskHeader) <= kAlign);
 static_assert(std::is_standard_layout_v<SessionDiskHeader>);
@@ -893,6 +894,8 @@ public:
 
     const U64 prompt_bytes =
         static_cast<U64>(data.prompt_tokens.size()) * sizeof(U32);
+    const U64 rope_pos_bytes =
+        static_cast<U64>(data.kv_page_rope_positions.size()) * sizeof(U32);
     const U64 payload_bytes =
         static_cast<U64>(data.execution_identity.size()) + prompt_bytes +
         static_cast<U64>(data.kv_pages_blob.size()) +
@@ -900,7 +903,7 @@ public:
         static_cast<U64>(data.mtp_kv_blob.size()) +
         static_cast<U64>(data.mtp_pending_trunk.size()) +
         static_cast<U64>(data.anchor_logits.size()) +
-        static_cast<U64>(data.user_metadata.size());
+        static_cast<U64>(data.user_metadata.size()) + rope_pos_bytes;
     const U64 total_file_bytes = kAlign + align_up(payload_bytes, kAlign);
 
     std::filesystem::path final_path;
@@ -955,6 +958,8 @@ public:
     append_bytes(data.mtp_pending_trunk.data(), data.mtp_pending_trunk.size());
     append_bytes(data.anchor_logits.data(), data.anchor_logits.size());
     append_bytes(data.user_metadata.data(), data.user_metadata.size());
+    append_bytes(data.kv_page_rope_positions.data(),
+                 static_cast<std::size_t>(rope_pos_bytes));
 
     const U32 payload_crc = NvmeKvTier::crc32(std::span<const std::byte>(
         io_buf.data() + kAlign, static_cast<std::size_t>(payload_bytes)));
@@ -987,6 +992,8 @@ public:
     hdr.rope_tier_hash = tier_hash;
     hdr.rope_yarn_factor = clamped_factor;
     hdr.payload_crc32 = payload_crc;
+    hdr.kv_page_rope_pos_count =
+        static_cast<U32>(data.kv_page_rope_positions.size());
     hdr.header_crc32 = compute_session_header_crc(hdr);
     std::memcpy(io_buf.data(), &hdr, sizeof(hdr));
 
@@ -1129,7 +1136,8 @@ public:
         U64(hdr.identity_bytes) + U64(hdr.prompt_token_count) * sizeof(U32) +
         hdr.kv_pages_blob_bytes + hdr.gdn_uma_slab_bytes +
         hdr.mtp_kv_blob_bytes + hdr.mtp_pending_trunk_bytes +
-        hdr.anchor_logits_bytes + hdr.user_metadata_bytes;
+        hdr.anchor_logits_bytes + hdr.user_metadata_bytes +
+        U64(hdr.kv_page_rope_pos_count) * sizeof(U32);
     if (expected_payload != hdr.total_payload_bytes) {
       invalidate_corrupted_session(scoped_key, path);
       return std::nullopt;
@@ -1183,6 +1191,13 @@ public:
     read_vec(out.mtp_pending_trunk, hdr.mtp_pending_trunk_bytes);
     read_vec(out.anchor_logits, hdr.anchor_logits_bytes);
     read_vec(out.user_metadata, hdr.user_metadata_bytes);
+    out.kv_page_rope_positions.resize(hdr.kv_page_rope_pos_count);
+    const std::size_t rope_pos_bytes_in =
+        static_cast<std::size_t>(hdr.kv_page_rope_pos_count) * sizeof(U32);
+    if (rope_pos_bytes_in > 0U) {
+      std::memcpy(out.kv_page_rope_positions.data(), cursor, rope_pos_bytes_in);
+      cursor += rope_pos_bytes_in;
+    }
 
     {
       std::scoped_lock lock(state_mutex);

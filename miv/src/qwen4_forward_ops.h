@@ -883,26 +883,7 @@ void qsa_index_proj(Encoder &e, const Block &b, const Block &sb) {
 
 void qsa_index_body(Encoder &e, const Block &b, const Block &sb,
                     const Impl &so) {
-  if (!sb.index_raw.buffer)
-    return;
-  const U32 t = e.profile.capacity, d = config.indexer_head_dim;
-  Ref idx_done{};
-  if (t == 1U && config.indexer_n_heads == 4 && d == 128 &&
-      std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") == nullptr) {
-    if (!qsa_index_done_buf_.buffer) {
-      auto dbuf = std::make_unique<MetalBuffer>(context.make_buffer(64ULL));
-      dbuf->zero();
-      qsa_index_done_buf_ = Ref{dbuf.get(), 0, 64ULL};
-      buffers.push_back(std::move(dbuf));
-    }
-    idx_done = qsa_index_done_buf_;
-  }
-  emit_qwen4_index(e, config, so.max_context, t, index_qk, sb.index_raw,
-                   sb.index_pooled, direct(b.get("index_q_layernorm"), d),
-                   direct(b.get("index_k_layernorm"), d), index_query,
-                   index_scores, index_selected, 0, 1,
-                   rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{},
-                   idx_done);
+  qsa_index_body_p5(e, b, sb, so);
 }
 
 void qsa_index_taps(Encoder &e, const Block &b, const Block &sb,
@@ -1021,7 +1002,7 @@ std::vector<Ref> checkpoint_recurrent_refs(U32 position) const {
       if (complete)
         refs.push_back({b.index_pooled.buffer, 0, U64(complete) * d * 2});
       if (tail)
-        refs.push_back({b.index_raw.buffer, U64(position - tail) * d * 2,
+        refs.push_back({b.index_raw.buffer, U64((position - tail) & 63U) * d * 2,
                         U64(tail) * d * 2});
     }
   }

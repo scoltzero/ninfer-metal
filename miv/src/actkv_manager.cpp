@@ -783,6 +783,101 @@ std::vector<ColdRecallCandidate> ActKvLiteManager::screen_cold_pages(
   return results;
 }
 
+std::vector<ColdRecallCandidate>
+ActKvLiteManager::screen_cold_pages_by_logical_scores(
+    std::span<const float> logical_page_scores, U32 current_logical_rope_tokens,
+    const KvPagePool *active_pool, U32 max_pages) const {
+  std::vector<ColdRecallCandidate> results;
+  if (cold_pages_.empty()) {
+    return results;
+  }
+  const U32 cfg_cap = config_.kvmem_recall_top_pages;
+  const U32 cap =
+      (max_pages > 0U && cfg_cap > 0U)
+          ? std::min<U32>(cfg_cap, max_pages)
+          : (max_pages > 0U ? max_pages : cfg_cap);
+  if (cap == 0U) {
+    return results;
+  }
+
+  std::unordered_set<U32> active_rope_starts;
+  if (active_pool != nullptr) {
+    const auto active_metas = active_pool->active_page_meta();
+    active_rope_starts.reserve(active_metas.size());
+    for (const auto &m : active_metas) {
+      active_rope_starts.insert(m.original_rope_pos);
+    }
+  }
+
+  const U32 pt = std::max<U32>(1U, page_tokens_);
+  results.reserve(cold_pages_.size());
+  for (std::size_t idx = 0; idx < cold_pages_.size(); ++idx) {
+    const auto &cold = cold_pages_[idx];
+    if (!cold.nvme_handle.valid()) {
+      continue;
+    }
+    const U64 cold_tier_hash =
+        cold.nvme_handle.rope_tier_hash != 0ULL
+            ? cold.nvme_handle.rope_tier_hash
+            : rope_scaling_tier_hash(cold.rope_scaling_mode,
+                                     cold.rope_yarn_factor);
+    if (cold_tier_hash != active_rope_tier_hash_) {
+      continue;
+    }
+    if (active_rope_starts.contains(cold.original_rope_pos)) {
+      continue;
+    }
+
+    const U32 lp = cold.original_rope_pos / pt;
+    float semantic_score = 0.0F;
+    if (lp < logical_page_scores.size() &&
+        std::isfinite(logical_page_scores[lp])) {
+      semantic_score = std::max(0.0F, logical_page_scores[lp]);
+    }
+
+    const double dist =
+        (current_logical_rope_tokens > cold.original_rope_pos)
+            ? static_cast<double>(current_logical_rope_tokens -
+                                  cold.original_rope_pos)
+            : 0.0;
+    const float pos_prior = static_cast<float>(
+        1.0 / (1.0 + dist / static_cast<double>(pt * 64U)));
+    const float action_bonus =
+        cold.action_span ? (0.15F * options_.action_retention_weight) : 0.0F;
+    const float lrfu_prior =
+        std::isfinite(cold.last_lrfu_score)
+            ? std::max(0.0F, cold.last_lrfu_score) * 0.25F
+            : 0.0F;
+
+    const float total_score =
+        semantic_score + lrfu_prior + action_bonus + 0.05F * pos_prior;
+    results.push_back(ColdRecallCandidate{
+        .cold_index = idx,
+        .original_rope_pos = cold.original_rope_pos,
+        .token_count = cold.token_count ? cold.token_count : page_tokens_,
+        .screen_score = total_score,
+        .action_span = cold.action_span,
+        .nvme_handle = cold.nvme_handle,
+    });
+  }
+
+  std::stable_sort(results.begin(), results.end(),
+                   [](const ColdRecallCandidate &a,
+                      const ColdRecallCandidate &b) {
+                     if (std::abs(a.screen_score - b.screen_score) > 1e-6F) {
+                       return a.screen_score > b.screen_score;
+                     }
+                     if (a.action_span != b.action_span) {
+                       return a.action_span;
+                     }
+                     return a.original_rope_pos > b.original_rope_pos;
+                   });
+  if (results.size() > cap) {
+    results.resize(cap);
+  }
+  return results;
+}
+
 void ActKvLiteManager::populate_perdim_key_summary_f32(
     ColdKvPageSummary &dst, std::span<const float> keys_f32, U32 layer_count,
     U32 kv_heads, U32 head_dim, U32 valid_tokens) {

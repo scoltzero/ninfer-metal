@@ -473,6 +473,98 @@ void test_rope_scaling_tiers_and_yarn_math() {
          "canonical cache tag format");
 }
 
+void test_qwen4_qsa_hybrid_adapter_and_session_yarn() {
+  expect(try_parse_kv_arch_adapter_kind("qwen4_qsa_hybrid") ==
+             KvArchAdapterKind::qwen4_qsa_hybrid,
+         "parse qwen4_qsa_hybrid");
+  expect(try_parse_kv_arch_adapter_kind("QWEN4_QSA_HYBRID") ==
+             KvArchAdapterKind::qwen4_qsa_hybrid,
+         "case-insensitive parse qwen4_qsa_hybrid");
+
+  QwenModelConfig qwen4 = make_hybrid_config("qwen4_exp", 3, 12);
+  qwen4.is_qwen4_exp = true;
+  qwen4.head_dim = 256;
+  qwen4.partial_rotary_factor = 0.25;
+  qwen4.rope_theta = 10000000.0;
+  qwen4.max_position_embeddings = 262144;
+  qwen4.indexer_n_heads = 4;
+  qwen4.indexer_head_dim = 128;
+  qwen4.indexer_compress_ratio = 4;
+  qwen4.indexer_budget = 2048;
+
+  expect(detect_kv_arch_adapter_kind(qwen4) ==
+             KvArchAdapterKind::qwen4_qsa_hybrid,
+         "detect qwen4_qsa_hybrid");
+  auto adapter = create_kv_architecture_adapter(qwen4);
+  expect(adapter->kind() == KvArchAdapterKind::qwen4_qsa_hybrid &&
+             adapter->name() == "qwen4_qsa_hybrid",
+         "qwen4_qsa_hybrid adapter identity");
+  expect(adapter->evictable_layers().size() == 12U &&
+             adapter->exempt_layers().size() == 36U &&
+             adapter->has_recurrent_state() &&
+             adapter->allows_intra_session_cold_kv_recall() &&
+             adapter->never_backtrack_recurrent_on_recall(),
+         "qwen4_qsa_hybrid 12L evictable + 36L GDN exempt invariants");
+
+  for (const auto &pol : adapter->layer_policies()) {
+    if (pol.layer_type == LayerType::linear_attention) {
+      expect(pol.exempt_from_eviction &&
+                 pol.eviction_policy == KvLayerEvictionPolicy::exempt_from_eviction &&
+                 pol.requires_session_slab_checkpoint,
+             "qwen4 GDN layers strictly exempt from page eviction");
+    } else {
+      expect(!pol.exempt_from_eviction &&
+                 pol.eviction_policy ==
+                     KvLayerEvictionPolicy::participate_paged_eviction &&
+                 pol.allows_page_recall,
+             "qwen4 QSA full_attention layers participate in ActKV + KVMem");
+    }
+  }
+
+  for (const char *kv_dt : {"affine4_g128", "bf16"}) {
+    for (KvAccelMode mode : {KvAccelMode::actkv_lite, KvAccelMode::kvmem,
+                             KvAccelMode::kvmem_actkv}) {
+      KvAccelSupportQuery q;
+      q.max_context = 1048576U;
+      q.kv_dtype = kv_dt;
+      q.nvme_tier_ready = true;
+      q.config.mode = mode;
+      q.config.actkv_budget_tokens = 32768U;
+      q.config.kvmem_disk_gb = 32.0;
+      const auto res = adapter->resolve(q);
+      expect(res.active && res.effective_mode == mode &&
+                 res.inactive_reason.empty(),
+             "qwen4_qsa_hybrid must resolve active for ActKV-Lite and KVMem");
+    }
+  }
+
+  // Dynamic YaRN session length pre-selection (prevents mid-decode tier jump!).
+  RopeScalingConfig dyn_cfg;
+  dyn_cfg.mode = RopeScalingMode::dynamic_yarn;
+  const auto stay_1x = resolve_session_effective_rope_scaling(
+      dyn_cfg, 200000U, 32768, 262144U, 1048576U);
+  expect(!stay_1x.active && stay_1x.effective_factor == 1.0 &&
+             stay_1x.tier_index == 0U,
+         "200K + 32K <= 256K stays strictly 1.0x lossless");
+
+  const auto preselect_2x = resolve_session_effective_rope_scaling(
+      dyn_cfg, 250000U, 16384, 262144U, 524288U);
+  expect(preselect_2x.active && preselect_2x.effective_factor == 2.0 &&
+             preselect_2x.tier_index == 1U,
+         "250K prompt + 16K gen crosses 256K -> starts cleanly in tier=1 (s=2)");
+
+  const auto preselect_4x = resolve_session_effective_rope_scaling(
+      dyn_cfg, 515000U, 16384, 262144U, 1048576U);
+  expect(preselect_4x.active && preselect_4x.effective_factor == 4.0 &&
+             preselect_4x.tier_index == 2U,
+         "515K prompt + 16K gen crosses 512K -> starts cleanly in tier=2 (s=4)");
+
+  const auto capped_by_max_ctx = resolve_session_effective_rope_scaling(
+      dyn_cfg, 250000U, 100000, 262144U, 262144U);
+  expect(!capped_by_max_ctx.active && capped_by_max_ctx.effective_factor == 1.0,
+         "generation margin capped by max_context_tokens=256K stays 1.0x");
+}
+
 } // namespace
 
 int main() {
@@ -482,6 +574,7 @@ int main() {
     test_hybrid_gdn_full_attn_adapter();
     test_mla_latent_adapter();
     test_rope_scaling_tiers_and_yarn_math();
+    test_qwen4_qsa_hybrid_adapter_and_session_yarn();
     std::cout << "test_kv_arch_adapter passed\n";
     return 0;
   } catch (const std::exception &ex) {

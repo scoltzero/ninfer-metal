@@ -141,6 +141,9 @@ public:
   [[nodiscard]] std::uint32_t page_tokens() const;
   [[nodiscard]] std::uint32_t physical_slot(std::uint32_t logical) const;
   [[nodiscard]] const MetalBuffer &table_buffer() const;
+  void enable_logical_table(const MetalContext &context);
+  [[nodiscard]] bool has_logical_table() const noexcept;
+  [[nodiscard]] const MetalBuffer &logical_table_buffer() const;
   // Exact physical pages required for begin_append(count) (including COW tail
   // if shared), and atomic readiness check for streaming prefill chunking.
   [[nodiscard]] std::uint32_t
@@ -209,7 +212,8 @@ public:
   void install_shared_prefix(
       std::uint32_t token_count, std::span<const std::uint32_t> physical_slots,
       std::optional<std::uint32_t> logical_rope_tokens = std::nullopt,
-      bool mark_pinned = false);
+      bool mark_pinned = false,
+      std::span<const std::uint32_t> page_rope_positions = {});
 
 private:
   class Impl;

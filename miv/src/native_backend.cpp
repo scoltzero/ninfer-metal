@@ -2427,9 +2427,11 @@ public:
   }
 
   [[nodiscard]] EffectiveRopeScaling
-  resolve_session_rope_scaling(std::size_t prompt_len) const noexcept {
-    return resolve_effective_rope_scaling(
-        rope_scaling_config, static_cast<std::uint32_t>(prompt_len),
+  resolve_session_rope_scaling(std::size_t prompt_len,
+                               std::int32_t requested_max_new_tokens = 0)
+      const noexcept {
+    return resolve_session_effective_rope_scaling(
+        rope_scaling_config, prompt_len, requested_max_new_tokens,
         static_cast<std::uint32_t>(config.max_position_embeddings),
         max_context_tokens);
   }
@@ -2710,7 +2712,8 @@ public:
     for (auto token : request_.prompt_tokens)
       prompt_.push_back(std::uint32_t(token));
 
-    session_rope_scaling_ = owner_.resolve_session_rope_scaling(prompt_.size());
+    session_rope_scaling_ = owner_.resolve_session_rope_scaling(
+        prompt_.size(), request_.max_new_tokens);
     session_execution_identity_ =
         owner_.session_execution_identity_for(session_rope_scaling_);
     program().configure_rope_scaling(session_rope_scaling_);
@@ -3592,8 +3595,16 @@ public:
           headroom, owner_.kv_accel_config.kvmem_recall_top_pages);
       if (max_recall > 0U) {
         std::vector<ColdRecallCandidate> candidates;
+        if (owner_.config.is_qwen4_exp &&
+            !program().qsa_logical_page_scores().empty()) {
+          std::scoped_lock lock(owner_.kv_accel_cold_mutex);
+          candidates = actkv.screen_cold_pages_by_logical_scores(
+              program().qsa_logical_page_scores(),
+              program().logical_rope_tokens(), pool, max_recall);
+        }
         TailQueryVectors tail_q;
-        if (program().read_last_tail_query_vectors(
+        if (candidates.empty() &&
+            program().read_last_tail_query_vectors(
                 tail_q.layer_count, tail_q.query_heads, tail_q.kv_heads,
                 tail_q.head_dim, tail_q.window_tokens, tail_q.q_f32)) {
           std::scoped_lock lock(owner_.kv_accel_cold_mutex);
@@ -5821,8 +5832,8 @@ NativeBackend::start(SubmitRequest request,
     prompt_u32.reserve(request.prompt_tokens.size());
     for (auto token : request.prompt_tokens)
       prompt_u32.push_back(std::uint32_t(token));
-    const auto start_rope =
-        owner.resolve_session_rope_scaling(prompt_u32.size());
+    const auto start_rope = owner.resolve_session_rope_scaling(
+        prompt_u32.size(), request.max_new_tokens);
     const auto start_exec_id =
         owner.session_execution_identity_for(start_rope);
     if (const auto match = owner.prefix_cache.find_best(

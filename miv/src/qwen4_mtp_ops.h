@@ -740,7 +740,7 @@ std::vector<Ref> mtp_frontier_refs(U32 position) const {
     if (blocks)
       out.push_back({get("idx_pool").buffer, 0, U64(blocks) * d * 2});
     if (tail)
-      out.push_back({get("idx_raw").buffer, U64(position - tail) * d * 2,
+      out.push_back({get("idx_raw").buffer, U64((position - tail) & 63U) * d * 2,
                      U64(tail) * d * 2});
   }
   return out;

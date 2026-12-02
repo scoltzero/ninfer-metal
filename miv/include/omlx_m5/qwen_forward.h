@@ -291,6 +291,7 @@ struct QwenUmaContinuation {
   std::uint32_t active_kv_tokens = 0;
   std::uint64_t kv_lease = 0;
   std::vector<std::uint32_t> kv_pages;
+  std::vector<std::uint32_t> kv_page_rope_positions;
   std::uint64_t recurrent_bytes = 0;
   std::uint64_t feature_bytes = 0;
   std::uint64_t slab_bytes = 0;
@@ -529,6 +530,8 @@ public:
   [[nodiscard]] std::uint32_t logical_rope_tokens() const noexcept;
   [[nodiscard]] std::vector<float>
   read_and_reset_kv_page_scores(bool allow_obs_window_fallback = true);
+  [[nodiscard]] std::span<const float>
+  qsa_logical_page_scores() const noexcept;
   [[nodiscard]] std::vector<std::byte>
   read_kv_physical_page_all_layers(std::uint32_t physical_slot) const;
   void write_kv_physical_page_all_layers(std::uint32_t physical_slot,
@@ -559,7 +562,8 @@ public:
       std::uint32_t logical_position, std::uint32_t active_kv_tokens,
       std::uint32_t kv_page_count, std::uint64_t kv_page_bytes,
       std::span<const std::byte> kv_pages_blob,
-      std::span<const std::byte> uma_slab_blob);
+      std::span<const std::byte> uma_slab_blob,
+      std::span<const std::uint32_t> kv_page_rope_positions = {});
   void share_prefill_workspace(QwenForward &donor);
   void share_kv_arena(QwenForward &primary);
   [[nodiscard]] const MaterializedWeightView &embedding_weight() const;

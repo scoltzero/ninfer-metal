@@ -57,6 +57,7 @@ struct NvmeSessionCheckpointData {
   std::vector<std::byte> mtp_pending_trunk; // MTP pending trunk state
   std::vector<std::byte> anchor_logits;     // Optional BF16 anchor logits
   std::vector<std::byte> user_metadata;     // Optional caller metadata
+  std::vector<std::uint32_t> kv_page_rope_positions;
 };
 
 struct NvmeKvTierStats {

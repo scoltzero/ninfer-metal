@@ -163,24 +163,32 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
     const U64 width = multiply(h, positive(c.hc_count));
     for (auto name : {"hc_hidden", "hc_normed", "hc_up"})
       tensor(name, width);
-    if (max_context / c.indexer_compress_ratio >
-        U32(c.indexer_budget / c.indexer_compress_ratio)) {
+    const bool need_qsa_index =
+        c.indexer_compress_ratio > 0 && c.indexer_head_dim > 0 &&
+        c.indexer_n_heads > 0 &&
+        ((max_context / c.indexer_compress_ratio >
+          U32(c.indexer_budget / c.indexer_compress_ratio)) ||
+         allow_decoupled_kv_pool);
+    if (need_qsa_index) {
+      static constexpr U64 kQsaIndexRawRingTokens = 64ULL;
       const U64 d = positive(c.indexer_head_dim),
                 nh = positive(c.indexer_n_heads);
-      const U64 blocks = max_context / c.indexer_compress_ratio;
+      const U64 blocks =
+          std::max<U64>(1ULL, U64(max_context / c.indexer_compress_ratio));
+      const U64 topk = std::max<U64>(
+          1ULL, U64(c.indexer_budget / c.indexer_compress_ratio));
       tensor("index_qk", multiply(nh + 1, d));
       tensor("index_query", multiply(nh, d));
       if (feature_count)
-        tensor("index_taps", c.indexer_budget / c.indexer_compress_ratio,
-               feature_count, 4);
+        tensor("index_taps", topk, feature_count, 4);
       tensor("index_scores", blocks, 0, 4);
-      tensor("index_selected", c.indexer_budget / c.indexer_compress_ratio, 0,
-             4);
+      tensor("index_selected", topk, 0, 4);
       for (int layer = 0; layer < c.num_hidden_layers; ++layer) {
         if (c.layer_types[layer] != LayerType::full_attention)
           continue;
         const auto pre = "index." + std::to_string(layer) + ".";
-        append(pre + "raw", multiply(U64(max_context) * 2, d), true, true);
+        append(pre + "raw", multiply(kQsaIndexRawRingTokens * 2ULL, d), true,
+               true);
         append(pre + "pooled", multiply(blocks * 2, d), true, true);
       }
     }
@@ -407,8 +415,12 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
       c.head_dim == 256) {
     const auto align256 = [](U64 x) noexcept { return (x + 255ULL) & ~255ULL; };
     const U64 kvh = positive(c.num_key_value_heads);
+    const U64 sage2_kv_tokens =
+        (c.is_qwen4_exp && c.indexer_budget > 0)
+            ? std::min<U64>(effective_kv_tokens, U64(c.indexer_budget))
+            : effective_kv_tokens;
     const U64 max_kv_blocks =
-        std::max<U64>(1ULL, (effective_kv_tokens + 31ULL) / 32ULL);
+        std::max<U64>(1ULL, (sage2_kv_tokens + 31ULL) / 32ULL);
     const U64 pad_kv_blocks = (max_kv_blocks + 15ULL) & ~15ULL;
     const U64 k_int8_bytes =
         align256(multiply(multiply(kvh, max_kv_blocks), 4ULL * 32ULL * 64ULL));
