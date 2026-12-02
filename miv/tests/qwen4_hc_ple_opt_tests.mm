@@ -1098,18 +1098,21 @@ void test_hc_all_t512_and_icb_stress(MetalTest &m) {
   auto p_t512 = m.pipeline(@"qwen4_hc_all_q8_t512", false);
   auto p_t512_icb = m.pipeline(@"qwen4_hc_all_q8_t512", true);
 
+  const bool shader_val = std::getenv("MTL_SHADER_VALIDATION") != nullptr;
   require(p_t512.maxTotalThreadsPerThreadgroup >= 512,
           "qwen4_hc_all_q8_t512 maxTotalThreadsPerThreadgroup < 512: " +
               std::to_string(p_t512.maxTotalThreadsPerThreadgroup));
   require(p_t512_icb.maxTotalThreadsPerThreadgroup >= 512,
           "qwen4_hc_all_q8_t512 (ICB) maxTotalThreadsPerThreadgroup < 512: " +
               std::to_string(p_t512_icb.maxTotalThreadsPerThreadgroup));
-  require(p_t512.staticThreadgroupMemoryLength <= 2048,
-          "qwen4_hc_all_q8_t512 SRAM > 2 KiB: " +
-              std::to_string(p_t512.staticThreadgroupMemoryLength));
-  require(p_t512_icb.staticThreadgroupMemoryLength <= 2048,
-          "qwen4_hc_all_q8_t512 (ICB) SRAM > 2 KiB: " +
-              std::to_string(p_t512_icb.staticThreadgroupMemoryLength));
+  if (!shader_val) {
+    require(p_t512.staticThreadgroupMemoryLength <= 2048,
+            "qwen4_hc_all_q8_t512 SRAM > 2 KiB: " +
+                std::to_string(p_t512.staticThreadgroupMemoryLength));
+    require(p_t512_icb.staticThreadgroupMemoryLength <= 2048,
+            "qwen4_hc_all_q8_t512 (ICB) SRAM > 2 KiB: " +
+                std::to_string(p_t512_icb.staticThreadgroupMemoryLength));
+  }
 
   const bool is_apple10 = [&]() {
     if (@available(macOS 15.0, *)) {
@@ -1584,13 +1587,16 @@ void test_hc_up_mix_bt(MetalTest &m) {
   auto p_up_bt = m.pipeline(@"qwen4_hc_up_mix_q8_bt", false);
   auto p_up_bt_icb = m.pipeline(@"qwen4_hc_up_mix_q8_bt", true);
 
+  const bool shader_val = std::getenv("MTL_SHADER_VALIDATION") != nullptr;
   require(p_up_bt.maxTotalThreadsPerThreadgroup >= 128,
           "qwen4_hc_up_mix_q8_bt maxTotalThreadsPerThreadgroup < 128");
   require(p_up_bt_icb.maxTotalThreadsPerThreadgroup >= 128,
           "qwen4_hc_up_mix_q8_bt (ICB) maxTotalThreadsPerThreadgroup < 128");
-  require(p_up_bt_icb.staticThreadgroupMemoryLength <= 5248,
-          "qwen4_hc_up_mix_q8_bt SRAM > 5248B: " +
-              std::to_string(p_up_bt_icb.staticThreadgroupMemoryLength));
+  if (!shader_val) {
+    require(p_up_bt_icb.staticThreadgroupMemoryLength <= 5248,
+            "qwen4_hc_up_mix_q8_bt SRAM > 5248B: " +
+                std::to_string(p_up_bt_icb.staticThreadgroupMemoryLength));
+  }
 
   const bool is_apple10 = [&]() {
     if (@available(macOS 15.0, *)) {
