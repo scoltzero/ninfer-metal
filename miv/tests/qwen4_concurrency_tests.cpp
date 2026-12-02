@@ -435,6 +435,11 @@ void test_engine_concurrency_matrix(const std::filesystem::path &fixture_dir,
   if (ple_mode == "mmap") {
     require(final_stats.packed_batch_calls == 0U,
             "mmap qwen4_exp must not execute packed_batch_calls");
+  } else {
+    require(final_stats.packed_batch_calls > 0U,
+            "resident qwen4_exp Engine must execute packed_batch_calls > 0 "
+            "(mtp=" +
+                std::to_string(use_mtp) + ")");
   }
   if (use_mtp) {
     require(final_stats.spec_rounds > 0U,
