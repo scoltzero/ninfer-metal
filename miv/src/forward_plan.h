@@ -384,7 +384,9 @@ public:
   MetalDispatchDescriptor &emit(std::string lib, std::string function,
                                 MetalDispatchSize grid,
                                 MetalDispatchSize threads,
-                                std::initializer_list<Ref> refs) {
+                                std::initializer_list<Ref> refs,
+                                std::optional<bool> barrier_override =
+                                    std::nullopt) {
     last_library = lib;
     last_function = function;
     last_grid = grid;
@@ -446,21 +448,25 @@ public:
     }
     bool need_barrier = false;
     if (!descriptor.dispatches.empty()) {
-      need_barrier = unknown_access;
-      if (!need_barrier) {
-        for (const auto *buf : dispatch_reads) {
-          if (written_since_barrier.contains(buf)) {
-            need_barrier = true;
-            break;
+      if (barrier_override.has_value()) {
+        need_barrier = *barrier_override;
+      } else {
+        need_barrier = unknown_access;
+        if (!need_barrier) {
+          for (const auto *buf : dispatch_reads) {
+            if (written_since_barrier.contains(buf)) {
+              need_barrier = true;
+              break;
+            }
           }
         }
-      }
-      if (!need_barrier) {
-        for (const auto *buf : dispatch_writes) {
-          if (written_since_barrier.contains(buf) ||
-              read_since_barrier.contains(buf)) {
-            need_barrier = true;
-            break;
+        if (!need_barrier) {
+          for (const auto *buf : dispatch_writes) {
+            if (written_since_barrier.contains(buf) ||
+                read_since_barrier.contains(buf)) {
+              need_barrier = true;
+              break;
+            }
           }
         }
       }

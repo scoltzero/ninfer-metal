@@ -2850,7 +2850,7 @@ public:
   }
 
   bool allow_tdom_t1() const noexcept {
-    return !batch_enabled || tdom_batch_override_;
+    return config.is_qwen4_exp || !batch_enabled || tdom_batch_override_;
   }
 
   bool t_domain_active() const noexcept {
@@ -11092,10 +11092,16 @@ public:
 
         struct SlotQsaSetup {
           Ref q_s{};
+          Ref k_s{};
+          Ref v_s{};
           Ref gate_s{};
           Ref mix_s{};
           Ref qsa_table_ref{};
           U32 qsa_kv_mode = 0U;
+          bool fuse_qwen4_qk_kv = false;
+          bool qsa_affine = false;
+          bool qsa_planar_affine = false;
+          bool qsa_logical_table = false;
           PatchPositionKind qsa_pos_kind = PatchPositionKind::LogicalRope;
           std::vector<std::byte> attn_params;
         };
@@ -11160,8 +11166,8 @@ public:
                   "qwen_forward", "qwen4_qk_rope_kv_append_yarn",
                   {.width = 64, .height = U64(w_b) * (qh + kvh)}, {.width = 64},
                   {q_s, k_s, v_s, q_norm_ref, k_norm_ref, sb.state0, sb.state1,
-                   qsa_table_ref, sp.rope_yarn_table_ref_});
-              post.barrier_before = first_wave_a;
+                   qsa_table_ref, sp.rope_yarn_table_ref_},
+                  first_wave_a);
               first_wave_a = false;
               off_post = e.dynamic(post, 9, std::move(post_kv_words));
             } else {
@@ -11169,8 +11175,8 @@ public:
                   "qwen_forward", "qwen4_qk_rope_kv_append",
                   {.width = 64, .height = U64(w_b) * (qh + kvh)}, {.width = 64},
                   {q_s, k_s, v_s, q_norm_ref, k_norm_ref, sb.state0, sb.state1,
-                   qsa_table_ref});
-              post.barrier_before = first_wave_a;
+                   qsa_table_ref},
+                  first_wave_a);
               first_wave_a = false;
               off_post = e.dynamic(post, 8, std::move(post_kv_words));
             }
@@ -11186,54 +11192,75 @@ public:
               auto &post = e.emit(
                   "qwen_forward", "qwen4_qk_rope_yarn",
                   {.width = 64, .height = U64(w_b) * (qh + kvh)}, {.width = 64},
-                  {q_s, k_s, q_norm_ref, k_norm_ref, sp.rope_yarn_table_ref_});
-              post.barrier_before = first_wave_a;
+                  {q_s, k_s, q_norm_ref, k_norm_ref, sp.rope_yarn_table_ref_},
+                  first_wave_a);
               first_wave_a = false;
               off_post = e.dynamic(post, 5, std::move(post_words));
             } else {
               auto &post = e.emit(
                   "qwen_forward", "qwen4_qk_rope",
                   {.width = 64, .height = U64(w_b) * (qh + kvh)}, {.width = 64},
-                  {q_s, k_s, q_norm_ref, k_norm_ref});
-              post.barrier_before = first_wave_a;
+                  {q_s, k_s, q_norm_ref, k_norm_ref}, first_wave_a);
               first_wave_a = false;
               off_post = e.dynamic(post, 4, std::move(post_words));
             }
             push_pos_patch(U32(b_idx), off_post, 9U,
                            PatchPositionKind::LogicalRope);
-            if (qsa_planar_affine) {
-              std::vector<std::pair<U64, U32>> app_patches;
-              emit_paged_kv_append_affine4_g128(
-                  e, config, w_b, k_s, v_s, sb.state0, sb.state1, qsa_table_ref,
-                  attn_params, std::nullopt, std::nullopt, &app_patches,
-                  sp.kv_accel_decoupled_ && !qsa_logical_table);
-              for (const auto &[ao, aw] : app_patches) {
-                push_pos_patch(U32(b_idx), ao, aw, qsa_pos_kind);
-              }
-            } else {
-              auto &app =
-                  qsa_affine
-                      ? e.emit("qwen_forward",
-                               "omlx_m5_forward_paged_kv_append_affine4",
-                               {.width = 32, .height = U64(w_b) * kvh},
-                               {.width = 32},
-                               {k_s, v_s, sb.state0, sb.state1, qsa_table_ref})
-                      : e.emit("attention_postprocess",
-                               "omlx_m5_paged_kv_append",
-                               {.width = U64(w_b) * kv}, {.width = 128},
-                               {k_s, v_s, sb.state0, sb.state1, qsa_table_ref});
-              const U64 off_app = e.dynamic(app, 5, attn_params);
-              push_pos_patch(U32(b_idx), off_app, 4U, qsa_pos_kind);
-            }
           }
 
           qsa_setups[b_idx] = SlotQsaSetup{q_s,
+                                           k_s,
+                                           v_s,
                                            gate_s,
                                            mix_s,
                                            qsa_table_ref,
                                            qsa_kv_mode,
+                                           fuse_qwen4_qk_kv,
+                                           qsa_affine,
+                                           qsa_planar_affine,
+                                           qsa_logical_table,
                                            qsa_pos_kind,
                                            std::move(attn_params)};
+        }
+
+        bool emitted_sep_kv_app = false;
+        for (std::size_t b_idx = 0; b_idx < B; ++b_idx) {
+          const auto &su = qsa_setups[b_idx];
+          if (su.fuse_qwen4_qk_kv)
+            continue;
+          Impl &sp = *skey.slots[b_idx];
+          const Block &sb = sp.blocks.at(b.layer_index);
+          const U32 w_b = skey.widths[b_idx];
+          if (su.qsa_planar_affine) {
+            std::vector<std::pair<U64, U32>> app_patches;
+            emit_paged_kv_append_affine4_g128(
+                e, config, w_b, su.k_s, su.v_s, sb.state0, sb.state1,
+                su.qsa_table_ref, su.attn_params, std::nullopt, std::nullopt,
+                &app_patches,
+                sp.kv_accel_decoupled_ && !su.qsa_logical_table);
+            for (const auto &[ao, aw] : app_patches) {
+              push_pos_patch(U32(b_idx), ao, aw, su.qsa_pos_kind);
+            }
+            emitted_sep_kv_app = false;
+          } else {
+            auto &app =
+                su.qsa_affine
+                    ? e.emit("qwen_forward",
+                             "omlx_m5_forward_paged_kv_append_affine4",
+                             {.width = 32, .height = U64(w_b) * kvh},
+                             {.width = 32},
+                             {su.k_s, su.v_s, sb.state0, sb.state1,
+                              su.qsa_table_ref},
+                             !emitted_sep_kv_app)
+                    : e.emit("attention_postprocess", "omlx_m5_paged_kv_append",
+                             {.width = U64(w_b) * kv}, {.width = 128},
+                             {su.k_s, su.v_s, sb.state0, sb.state1,
+                              su.qsa_table_ref},
+                             !emitted_sep_kv_app);
+            emitted_sep_kv_app = true;
+            const U64 off_app = e.dynamic(app, 5, su.attn_params);
+            push_pos_patch(U32(b_idx), off_app, 4U, su.qsa_pos_kind);
+          }
         }
 
         // Wave A2: B concurrent emit_qwen4_index dispatches on slot-owned
@@ -11354,8 +11381,8 @@ public:
                   {.width = 256U, .height = U64(w_b) * U64(qh)},
                   {.width = 256U},
                   {su.q_s, su.gate_s, sb.state0, sb.state1, su.mix_s,
-                   su.qsa_table_ref, sel_ref});
-              att.barrier_before = first_wave_b1;
+                   su.qsa_table_ref, sel_ref},
+                  first_wave_b1);
               first_wave_b1 = false;
               const U64 off_a = e.dynamic(att, 7, su.attn_params);
               e.constant(att, 8, words({ratio, topk, kv_mode, 1U}));
@@ -11405,8 +11432,8 @@ public:
                     {.width = U64(mma_splits) * 128U, .height = mma_base_tgs},
                     {.width = 128U},
                     {su.q_s, sb.state0, sb.state1, sp.split_max, sp.split_sum,
-                     sp.split_output, su.qsa_table_ref, sel_ref});
-                partial.barrier_before = first_wave_b1;
+                     sp.split_output, su.qsa_table_ref, sel_ref},
+                    first_wave_b1);
                 first_wave_b1 = false;
                 const U64 off_p = e.dynamic(partial, 8, su.attn_params);
                 e.constant(partial, 9,
@@ -11435,8 +11462,8 @@ public:
                     {.width = 128U},
                     {su.q_s, su.gate_s, sb.state0, sb.state1, su.mix_s,
                      sp.split_max, sp.split_sum, sp.split_output, sdone,
-                     su.qsa_table_ref, sel_ref});
-                mma.barrier_before = first_wave_b1;
+                     su.qsa_table_ref, sel_ref},
+                    first_wave_b1);
                 first_wave_b1 = false;
                 const U64 off_m = e.dynamic(mma, 11, su.attn_params);
                 e.constant(mma, 12, words({ratio, topk, kv_mode, mma_splits}));
@@ -11491,8 +11518,8 @@ public:
                       {.width = 32U},
                       {su.q_s, su.gate_s, sb.state0, sb.state1, su.mix_s,
                        sp.split_max, sp.split_sum, sp.split_output, sdone,
-                       su.qsa_table_ref, sel_ref});
-                  fused.barrier_before = first_wave_b1;
+                       su.qsa_table_ref, sel_ref},
+                      first_wave_b1);
                   first_wave_b1 = false;
                   const U64 off_f = e.dynamic(fused, 11, su.attn_params);
                   e.constant(fused, 12,
@@ -11519,8 +11546,8 @@ public:
                  .height = U64(w_b) * U64(kvh * tgs_per_kv)},
                 {.width = tg_threads},
                 {su.q_s, su.gate_s, sb.state0, sb.state1, su.mix_s,
-                 su.qsa_table_ref, sel_ref});
-            att.barrier_before = first_wave_b1;
+                 su.qsa_table_ref, sel_ref},
+                first_wave_b1);
             first_wave_b1 = false;
             const U64 off_a = e.dynamic(att, 7, su.attn_params);
             e.constant(att, 8, words({ratio, topk, kv_mode, 1U}));
@@ -11537,8 +11564,8 @@ public:
                 {.width = 128U, .height = U64(pm.w_b) * U64(qh)},
                 {.width = 128U},
                 {su.gate_s, sp.split_max, sp.split_sum, sp.split_output,
-                 su.mix_s});
-            merge.barrier_before = (m_idx == 0U);
+                 su.mix_s},
+                (m_idx == 0U));
             const U64 off_m = e.dynamic(merge, 5, su.attn_params);
             e.constant(merge, 6, words({ratio, topk, pm.kv_mode, pm.splits}));
             push_pos_patch(pm.b_idx, off_m, 4U, su.qsa_pos_kind);
@@ -11562,8 +11589,8 @@ public:
                 {.width = 32U * qsa_hptg},
                 {su.q_s, su.gate_s, sb.state0, sb.state1, su.mix_s,
                  su.qsa_table_ref,
-                 sp.index_selected.buffer ? sp.index_selected : zero});
-            att.barrier_before = (b_idx == 0U);
+                 sp.index_selected.buffer ? sp.index_selected : zero},
+                (b_idx == 0U));
             const U64 off_att = e.dynamic(att, 7, su.attn_params);
             e.constant(att, 8, words({ratio, topk, su.qsa_kv_mode, 0U}));
             push_pos_patch(U32(b_idx), off_att, 4U, su.qsa_pos_kind);
@@ -11687,8 +11714,8 @@ public:
                    row_slice_ref(this->b, r_off, 1U, hv), a_log, dt_bias,
                    sb.state0, row_slice_ref(z, r_off, 1U, gv), gdn_norm,
                    row_slice_ref(mixer, r_off, 1U, gv),
-                   sp.gdn_t1_rec_scratch_buf_, sp.gdn_t1_done_buf_});
-              fused.barrier_before = (b_idx == 0U);
+                   sp.gdn_t1_rec_scratch_buf_, sp.gdn_t1_done_buf_},
+                  (b_idx == 0U));
               e.dynamic(fused, 13, gdn_t1_params);
             }
             e.profile.gdn_row_exact_eligible = true;
@@ -11746,8 +11773,8 @@ public:
                    sb.state0, row_slice_ref(z, r_off, w_b, gv), gdn_norm,
                    row_slice_ref(mixer, r_off, w_b, gv), sb.replay_qkv,
                    sb.replay_keys, sb.replay_decays, sb.replay_deltas,
-                   sp.gdn_t1_rec_scratch_buf_, sp.gdn_t1_done_buf_});
-              mega.barrier_before = (b_idx == 0U);
+                   sp.gdn_t1_rec_scratch_buf_, sp.gdn_t1_done_buf_},
+                  (b_idx == 0U));
               e.dynamic(mega, 17,
                         words({kh, hv, kd, vd, conv,
                                U32(config.linear_conv_kernel_dim), w_b,
@@ -11887,11 +11914,10 @@ public:
         const U32 w_b = skey.widths[b_idx];
         Ref src_hc = row_slice_ref(hc_hidden, r_off, w_b, w_hc);
         Ref dst_hc = row_slice_ref(sp.hc_hidden, 0U, w_b, w_hc);
-        auto &cp_hc = e.emit("qwen_forward", "omlx_m5_forward_copy_rows",
-                             {.width = U64(w_b) * w_hc}, {.width = 128},
-                             {src_hc, dst_hc});
-        if (!first_sec_hc)
-          cp_hc.barrier_before = false;
+        auto &cp_hc = e.emit(
+            "qwen_forward", "omlx_m5_forward_copy_rows",
+            {.width = U64(w_b) * w_hc}, {.width = 128}, {src_hc, dst_hc},
+            !first_sec_hc ? std::optional<bool>{false} : std::nullopt);
         first_sec_hc = false;
         e.dynamic(cp_hc, 2, words({w_b, w_hc, 0U}));
       }
@@ -13490,9 +13516,8 @@ public:
                  sb4[2]->state0, sb4[2]->replay_keys, sb4[2]->replay_decays,
                  sb4[2]->replay_deltas,
                  sb4[3]->state0, sb4[3]->replay_keys, sb4[3]->replay_decays,
-                 sb4[3]->replay_deltas});
-            if (sbase > 0U)
-              rec.barrier_before = false;
+                 sb4[3]->replay_deltas},
+                sbase > 0U ? std::optional<bool>{false} : std::nullopt);
             e.dynamic(rec, 22, sbase == 0U ? vp0 : make_verify_params(sbase));
           }
 

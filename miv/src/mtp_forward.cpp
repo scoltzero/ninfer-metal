@@ -3400,12 +3400,13 @@ public:
     }
     const std::optional<U32> m9_explicit_t =
         dynamic_rows ? std::nullopt : std::optional<U32>{rows};
+    const U32 m9_max_rows = dynamic_rows ? 24U : 0U;
     if (config.is_qwen4_exp && rows >= 1U && rows <= 24U &&
         !shared_expert_gate.planes.empty() &&
         can_moe9_mivfp4(moe_nax_ws, moe_gate, moe_up, moe_down,
                         shared_gate_proj, shared_up_proj, shared_down_proj,
                         mtp_affine_cache.get(), rows, h, f, shared_f, top,
-                        experts, get("expert_output"))) {
+                        experts, get("expert_output"), m9_max_rows)) {
       if (!moe_gate.has_fwht64() &&
           emit_moe9_mivfp4_fused_all_bt(
               e, moe_nax_ws, moe_router, &shared_expert_gate, moe_gate, moe_up,
@@ -3458,7 +3459,7 @@ public:
               get("route_ids"), get("route_scores"), get("shared_gate"),
               get("delta"), rows, h, f, m9_explicit_t, Ref{}, Ref{}, 0u,
               /*fuse_add_sq=*/false, top, experts, /*qwen4_round=*/true,
-              get("expert_output"))) {
+              get("expert_output"), m9_max_rows)) {
         return;
       }
     }
@@ -4604,9 +4605,8 @@ public:
               {slot_qs[b], slot_ks[b], slot_vs[b],
                direct(q_norm, U64(config.head_dim)),
                direct(k_norm, U64(config.head_dim)), sp.get("mtp_cache_key"),
-               sp.get("mtp_cache_value"), m.table_ref, sp.rope_yarn_table_ref});
-          if (b > 0U)
-            post.barrier_before = false;
+               sp.get("mtp_cache_value"), m.table_ref, sp.rope_yarn_table_ref},
+              (b == 0U));
           out_patches[b].qk_rope_offset = e.dynamic(post, 9, q4_kv_params);
         } else {
           auto &post = e.emit(
@@ -4618,9 +4618,8 @@ public:
               {slot_qs[b], slot_ks[b], slot_vs[b],
                direct(q_norm, U64(config.head_dim)),
                direct(k_norm, U64(config.head_dim)), sp.get("mtp_cache_key"),
-               sp.get("mtp_cache_value"), m.table_ref});
-          if (b > 0U)
-            post.barrier_before = false;
+               sp.get("mtp_cache_value"), m.table_ref},
+              (b == 0U));
           out_patches[b].qk_rope_offset = e.dynamic(post, 8, q4_kv_params);
         }
       } else {
@@ -4640,9 +4639,8 @@ public:
                                       config.num_key_value_heads)},
               {.width = 64},
               {slot_qs[b], slot_ks[b], direct(q_norm, U64(config.head_dim)),
-               direct(k_norm, U64(config.head_dim)), sp.rope_yarn_table_ref});
-          if (b > 0U)
-            post.barrier_before = false;
+               direct(k_norm, U64(config.head_dim)), sp.rope_yarn_table_ref},
+              (b == 0U));
           out_patches[b].qk_rope_offset = e.dynamic(post, 5, qk_params);
         } else {
           auto &post = e.emit(
@@ -4652,9 +4650,8 @@ public:
                                       config.num_key_value_heads)},
               {.width = 64},
               {slot_qs[b], slot_ks[b], direct(q_norm, U64(config.head_dim)),
-               direct(k_norm, U64(config.head_dim))});
-          if (b > 0U)
-            post.barrier_before = false;
+               direct(k_norm, U64(config.head_dim))},
+              (b == 0U));
           out_patches[b].qk_rope_offset = e.dynamic(post, 4, qk_params);
         }
       }
@@ -4711,13 +4708,13 @@ public:
                           .height = U64(rows) * config.num_key_value_heads},
                          {.width = 32},
                          {slot_ks[b], slot_vs[b], sp.get("mtp_cache_key"),
-                          sp.get("mtp_cache_value"), m.table_ref})
+                          sp.get("mtp_cache_value"), m.table_ref},
+                         !emitted_any_app)
                 : e.emit("attention_postprocess", "omlx_m5_paged_kv_append",
                          {.width = U64(rows) * kv}, {.width = 128},
                          {slot_ks[b], slot_vs[b], sp.get("mtp_cache_key"),
-                          sp.get("mtp_cache_value"), m.table_ref});
-        if (emitted_any_app)
-          app.barrier_before = false;
+                          sp.get("mtp_cache_value"), m.table_ref},
+                         !emitted_any_app);
         emitted_any_app = true;
         mtp_push_unique(out_patches[b].attn_param_offsets,
                         e.dynamic(app, 5, m.attn_params));
@@ -4774,8 +4771,8 @@ public:
                sp.get("mtp_cache_value"), slot_mixers[b],
                sp.get("mtp_split_max"), sp.get("mtp_split_sum"),
                sp.get("mtp_split_out"), sp.mtp_split_done_buf_, m.table_ref,
-               sp.get("idx_sel")});
-          fused.barrier_before = (b == 0U);
+               sp.get("idx_sel")},
+              (b == 0U));
           mtp_push_unique(out_patches[b].attn_param_offsets,
                           e.dynamic(fused, 11, m.attn_params));
           e.constant(fused, 12,
@@ -4798,8 +4795,8 @@ public:
             {.width = tg_threads},
             {slot_qs[b], gate_ref, sp.get("mtp_cache_key"),
              sp.get("mtp_cache_value"), slot_mixers[b], m.table_ref,
-             sp.get("idx_sel")});
-        att.barrier_before = (b == 0U);
+             sp.get("idx_sel")},
+            (b == 0U));
         mtp_push_unique(out_patches[b].attn_param_offsets,
                         e.dynamic(att, 7, m.attn_params));
         e.constant(att, 8, words({ratio, topk, m.q4_kv_mode, 1U}));
@@ -4817,8 +4814,8 @@ public:
           {.width = 32U * qsa_hptg},
           {slot_qs[b], gate_ref, sp.get("mtp_cache_key"),
            sp.get("mtp_cache_value"), slot_mixers[b], m.table_ref,
-           sp.get("idx_sel")});
-      att.barrier_before = (b == 0U);
+           sp.get("idx_sel")},
+          (b == 0U));
       mtp_push_unique(out_patches[b].attn_param_offsets,
                       e.dynamic(att, 7, m.attn_params));
       e.constant(att, 8, words({ratio, topk, m.q4_kv_mode, 0U}));
@@ -5015,14 +5012,12 @@ public:
         Ref dst_slot = mtp_row_slice_ref(
             pb_get("pb_slot_hyper"), b * kMaxPackedFoldTokens,
             kMaxPackedFoldTokens, w);
-        auto &sel = e.emit("qwen_forward", "qwen4_stem_select",
-                           {.width = U64(kMaxPackedFoldTokens) * w},
-                           {.width = 128U},
-                           {sp.local_trunk_ref, sp.get("pending_trunk_normed"),
-                            sp.get("chain_hidden"), dst_slot});
-        if (b > 0U) {
-          sel.barrier_before = false;
-        }
+        auto &sel = e.emit(
+            "qwen_forward", "qwen4_stem_select",
+            {.width = U64(kMaxPackedFoldTokens) * w}, {.width = 128U},
+            {sp.local_trunk_ref, sp.get("pending_trunk_normed"),
+             sp.get("chain_hidden"), dst_slot},
+            b > 0U ? std::optional<bool>{false} : std::nullopt);
         out.d0_stem_offsets[b] =
             e.dynamic(sel, 4, words({w, 1U, 0U, streams, 0xFF000000U | b}));
       }
@@ -5056,7 +5051,8 @@ public:
                           {.width = 128U},
                           {get("query"), get("key"), get("value"),
                            pb_get("pb_slot_query"), pb_get("pb_slot_key"),
-                           pb_get("pb_slot_value")});
+                           pb_get("pb_slot_value")},
+                          true);
         mtp_push_unique(out.d0_layout_offsets,
                         e.dynamic(sc, 6, struct_bytes(q4_layout_init)));
       }
@@ -5068,8 +5064,8 @@ public:
             {.width = grid_x, .height = U64(fold_cap)}, {.width = 128U},
             {get("idx_qk"), get("idx_qk"), get("idx_qk"),
              pb_get("pb_slot_idx_qk"), pb_get("pb_slot_idx_qk"),
-             pb_get("pb_slot_idx_qk")});
-        sc_idx.barrier_before = false;
+             pb_get("pb_slot_idx_qk")},
+            false);
         mtp_push_unique(out.d0_idx_layout_offsets,
                         e.dynamic(sc_idx, 6, struct_bytes(q4_idx_layout_init)));
       }

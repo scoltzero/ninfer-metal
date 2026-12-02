@@ -912,10 +912,10 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
       const U32 r_off = row_offs[s];
       const U32 pos_ph = 0xFF000000U | U32(s);
       Ref slot_toks = row_slice_ref(packed_input_tokens, r_off, w_s, 1U, 4U);
-      auto &copy = e.emit("qwen_forward", "qwen4_commit_tokens", {.width = w_s},
-                          {.width = 64}, {slot_toks, sp.ple_tokens});
-      if (s > 0U)
-        copy.barrier_before = false;
+      auto &copy = e.emit(
+          "qwen_forward", "qwen4_commit_tokens", {.width = w_s}, {.width = 64},
+          {slot_toks, sp.ple_tokens},
+          s > 0U ? std::optional<bool>{false} : std::nullopt);
       const U64 off_ct = e.dynamic(copy, 2, words({w_s, pos_ph}));
       on_pos_patch(U32(s), off_ct, 1U);
     }
@@ -947,8 +947,8 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
            batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
            batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
            batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
-           batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]});
-      d.barrier_before = first_lookup;
+           batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]},
+          first_lookup);
       first_lookup = false;
       const U64 off_lk = e.dynamic(
           d, 26,
@@ -990,8 +990,8 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
       auto &fused = e.emit("qwen_forward", "qwen4_ple_norm_gate_conv_t1",
                            {.width = tg_w, .height = streams}, {.width = tg_w},
                            {slot_key, slot_val, w_key, w_query, w_conv, conv_w,
-                            sb.conv_state, slot_hc});
-      fused.barrier_before = (s == 0U);
+                            sb.conv_state, slot_hc},
+                           (s == 0U));
       const U64 off_f = e.dynamic(
           fused, 8,
           words({1U, pos_ph, h, streams, taps, dilation, ring,
@@ -1004,8 +1004,8 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
   auto &ngn =
       e.emit("qwen_forward", "qwen4_ple_norm_gate_norm",
              {.width = tg_w, .height = U64(total_m) * streams}, {.width = tg_w},
-             {ple_key, hc_hidden, ple_value, w_key, w_query, w_conv, hc_normed});
-  ngn.barrier_before = true;
+             {ple_key, hc_hidden, ple_value, w_key, w_query, w_conv, hc_normed},
+             true);
   e.dynamic(ngn, 7, words({total_m, h, streams, word(float(config.rms_norm_eps))}));
 
   for (std::size_t s = 0; s < B; ++s) {
@@ -1019,8 +1019,8 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
     Ref slot_hc = row_slice_ref(hc_hidden, r_off, w_s, w);
     auto &conv_cmd =
         e.emit("qwen_forward", "qwen4_ple_conv", {.width = w}, {.width = 128},
-               {slot_x, conv_w, slot_gated, sb.conv_state, slot_hc});
-    conv_cmd.barrier_before = (s == 0U);
+               {slot_x, conv_w, slot_gated, sb.conv_state, slot_hc},
+               (s == 0U));
     const U64 off_cv =
         e.dynamic(conv_cmd, 5, words({w_s, pos_ph, w, taps, dilation, ring}));
     on_pos_patch(U32(s), off_cv, 1U);

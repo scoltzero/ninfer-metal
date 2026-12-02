@@ -2236,7 +2236,9 @@ inline U32 q4_moe9_bt_max_rows() noexcept {
     const unsigned long v = std::strtoul(env, nullptr, 10);
     return static_cast<U32>(std::clamp<unsigned long>(v, 8UL, 24UL));
   }
-  return 16u;
+  // Keep Qwen4 packed verify/fold M=1..24 on 3-dispatch moe9_mivfp4_bt
+  // (avoids 7-dispatch sparse BM=8 moe_nax fallback at M=17..24 for E=512).
+  return 24u;
 }
 
 inline bool can_moe9_mivfp4(
@@ -2246,8 +2248,9 @@ inline bool can_moe9_mivfp4(
     const MaterializedWeightView &shared_uw,
     const MaterializedWeightView &shared_dw, const AffineNaxCache *affine_cache,
     U32 t, U32 h, U32 f, U32 shared_f, U32 top_k = 8u, U32 num_experts = 256u,
-    Ref fallback_mid = {}) {
-  const U32 max_rows = q4_moe9_bt_max_rows();
+    Ref fallback_mid = {}, U32 max_allowed_rows = 0u) {
+  const U32 max_rows =
+      max_allowed_rows > 0u ? max_allowed_rows : q4_moe9_bt_max_rows();
   if (!moe9_t1_enabled() || (t >= 2u && !moe9_bt_enabled()) ||
       t < 1u || t > max_rows || top_k == 0u || top_k > 11u ||
       num_experts == 0u || num_experts > 512u || shared_f != f ||
@@ -2624,7 +2627,7 @@ inline bool emit_moe9_mivfp4_bt(
     Ref delta_out, U32 rows, U32 h, U32 f, std::optional<U32> explicit_t = {},
     Ref residual_add_in = {}, Ref rms_sq_buf = {}, U32 sq_slot = 0u,
     bool fuse_add_sq = false, U32 top_k = 8u, U32 num_experts = 256u,
-    bool qwen4_round = false, Ref fallback_mid = {}) {
+    bool qwen4_round = false, Ref fallback_mid = {}, U32 max_allowed_rows = 0u) {
   bool dedup_table_ready = false;
   {
     auto &st = moe9_tl_dedup_ready();
@@ -2643,7 +2646,7 @@ inline bool emit_moe9_mivfp4_bt(
   }
   if (!can_moe9_mivfp4(ws, gw, uw, dw, shared_gw, shared_uw, shared_dw,
                        affine_cache, rows, h, f, f, top_k, num_experts,
-                       fallback_mid)) {
+                       fallback_mid, max_allowed_rows)) {
     return false;
   }
   const Ref mid_buf = ws.active ? ws.mid_f16 : fallback_mid;

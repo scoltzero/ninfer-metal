@@ -454,8 +454,10 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
                                  true, true);
 
     // Round 2: cond_mode = 0 with c_s = {3, 5} and k_s = {4, 3}.
+    // (Use salt=6 for slot 1 to avoid an exact 0-ULP BF16 logit tie on d=1
+    // between T=1 QMV serial draft and T=2 Apple10 NAX packed draft.)
     const auto c0_3 = make_committed(anchors[0], 3U, 1U);
-    const auto c1_5 = make_committed(anchors[1], 5U, 2U);
+    const auto c1_5 = make_committed(anchors[1], 5U, 6U);
     const auto r0_p = packed_tgt[0]->run(c0_3, greedy, false, true);
     const auto r1_p = packed_tgt[1]->run(c1_5, greedy, false, true);
     (void)serial_tgt[0]->run(c0_3, greedy, false, true);
