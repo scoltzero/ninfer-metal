@@ -223,6 +223,15 @@ const char *mivfp4_concat_t1_fn(U32 cb, bool is4, bool hybrid_q8, bool use_r4,
                   : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_r2_t1");
 }
 
+const char *mivfp4_concat4_bn16_t128_fn(U32 cb, bool hybrid_q8) noexcept {
+  const bool g = (cb == 41U);
+  return hybrid_q8
+             ? (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_bn16_t128_t1"
+                  : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_hybrid_bn16_t128_t1")
+             : (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_bn16_t128_t1"
+                  : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_bn16_t128_t1");
+}
+
 } // namespace
 
 struct Q5High1Cache::Impl {
@@ -6630,15 +6639,26 @@ public:
           const bool has_q8 =
               (b0 == 8U || b1 == 8U || b2 == 8U || b3 == 8U);
           const bool use_r4 = ((q_out + 2U * kv + pending_idx->n) >= 2048U);
-          const U32 rptg = use_r4 ? 8U : 4U;
+          const char *t128_fn =
+              (use_r4 && !detail::forward::env_flag_enabled(
+                             "OMLX_M5_DISABLE_CONCAT4_T128"))
+                  ? mivfp4_concat4_bn16_t128_fn(miv_cb, has_q8)
+                  : nullptr;
+          const bool use_t128 =
+              (t128_fn != nullptr && has_optional_kernel("row_exact", t128_fn));
+          const U32 rptg = use_t128 ? 16U : (use_r4 ? 8U : 4U);
+          const U32 tptg = use_t128 ? 128U : 64U;
           const U32 tgs = ((q_out + rptg - 1U) / rptg) +
                           2U * ((kv + rptg - 1U) / rptg) +
                           ((pending_idx->n + rptg - 1U) / rptg);
-          const char *fn = mivfp4_concat_t1_fn(miv_cb, /*is4=*/true, has_q8,
-                                               use_r4, /*fwht=*/false,
-                                               /*norm=*/false);
-          auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U},
-                           {.width = 64U},
+          const char *fn = use_t128
+                               ? t128_fn
+                               : mivfp4_concat_t1_fn(miv_cb, /*is4=*/true,
+                                                     has_q8, use_r4,
+                                                     /*fwht=*/false,
+                                                     /*norm=*/false);
+          auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * U64(tptg)},
+                           {.width = tptg},
                            {norm, d0, h0, s0, d1, h1, s1, d2, h2, s2, d3, h3,
                             s3, query, key, value, pending_idx->out});
           e.dynamic(d, 17,
@@ -6864,6 +6884,35 @@ public:
   }
 
   Ref gdn_t1_done_buf_{};
+  std::unordered_map<std::string, bool> optional_kernel_cache_{};
+
+  bool has_optional_kernel(const std::string &lib, const std::string &fn) {
+    const std::string key = lib + "." + fn;
+    if (const auto it = optional_kernel_cache_.find(key);
+        it != optional_kernel_cache_.end()) {
+      return it->second;
+    }
+    bool ok = false;
+    const auto path = libraries / ("omlx_m5_" + lib + ".metallib");
+    if (std::filesystem::is_regular_file(path) && !context.warmup_sealed()) {
+      try {
+        const std::string lib_key = "qwen.forward.library." + lib;
+        context.register_library({.key = lib_key, .path = path});
+        (void)context.warmup_pipeline(
+            {.key = "qwen.forward." + fn,
+             .library_key = lib_key,
+             .function_name = fn,
+             .variant = "fixed-qwen",
+             .support_indirect_command_buffers =
+                 context.capabilities().profile.compute_icb_eligible});
+        ok = true;
+      } catch (const std::exception &) {
+        ok = false;
+      }
+    }
+    optional_kernel_cache_.emplace(key, ok);
+    return ok;
+  }
 
   void emit_gdn_state_step(Encoder &e, const Block &block,
                            const Block &state_block, Ref qkv_ref, Ref z_ref,
@@ -7025,6 +7074,9 @@ public:
       }
     }
 
+    const bool st_f16 =
+        (state_block.state0.bytes == U64(gv) * U64(kd) * 2ULL);
+
     if (allow_f16_out && !verify && !inspect_tensors_workspace && t == 1U &&
         (!sig_gate || q4) && kd == 128U && vd == 128U &&
         c.linear_conv_kernel_dim == 4U && (conv % 4U) == 0U &&
@@ -7034,39 +7086,62 @@ public:
         gv == U32(c.linear_num_value_heads) * 128U) {
       if (q4 && conv == 2U * U32(c.linear_num_key_heads) * 128U + gv) {
         if (!gdn_t1_done_buf_.buffer) {
-          const U64 done_bytes =
-              std::max<U64>(256ULL, (U64(c.linear_num_value_heads) +
-                                     U64(c.linear_num_key_heads)) * 4ULL);
+          // 128 B (32 uint32s) stride per head eliminates 2-die UltraFusion
+          // false-sharing for P4a `_p4`/`_f16state` kernels while remaining
+          // 100% backwards-compatible with legacy `inplace_s*` kernels.
+          const U64 done_bytes = std::max<U64>(
+              8192ULL,
+              (U64(c.linear_num_value_heads) + U64(c.linear_num_key_heads)) *
+                  128ULL);
           auto dbuf =
               std::make_unique<MetalBuffer>(context.make_buffer(done_bytes));
           dbuf->zero();
           gdn_t1_done_buf_ = Ref{dbuf.get(), 0, done_bytes};
           buffers.push_back(std::move(dbuf));
         }
-        const bool rec_ok =
-            (rec_ref.buffer != nullptr && rec_ref.bytes >= U64(gv) * 2ULL);
-        U32 slices = !rec_ok ? 1U : ((silicon_tuning.gpu_cores >= 64U) ? 8U : 4U);
+        const U32 hv = U32(c.linear_num_value_heads);
+        const bool use_p4 =
+            !st_f16 &&
+            !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_T1_P4") &&
+            has_optional_kernel(
+                "gdn_layer",
+                "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4_p4");
+        const bool p4_or_f16 = st_f16 || use_p4;
+        auto rec_ok_for = [&](U32 s) -> bool {
+          if (!rec_ref.buffer)
+            return false;
+          if (p4_or_f16 && s > 1U) {
+            return rec_ref.bytes >= U64(hv) * U64(s) * 128ULL;
+          }
+          return rec_ref.bytes >= U64(gv) * 2ULL;
+        };
+        U32 slices = (silicon_tuning.gpu_cores >= 64U) ? 8U : 4U;
         if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
           const int v = std::atoi(env_s);
-          if (v == 1 || (rec_ok && (v == 4 || v == 8))) {
+          if (v == 1 || v == 4 || v == 8) {
             slices = U32(v);
           }
         }
+        if (slices == 8U && !rec_ok_for(8U))
+          slices = 4U;
+        if (slices == 4U && !rec_ok_for(4U))
+          slices = 1U;
+        const bool rec_ok = rec_ok_for(slices);
         const U32 t1_threads = (slices == 1U) ? 512U : 128U;
         const Ref rec_arg = rec_ok ? rec_ref : zero;
+        std::string fused_fn =
+            "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace";
+        if (!sig_gate)
+          fused_fn += "_silu";
+        fused_fn += (slices == 8U) ? "_s8" : ((slices == 4U) ? "_s4" : "_s1");
+        if (out_f16)
+          fused_fn += "_f16";
+        if (st_f16) {
+          fused_fn += "_f16state";
+        } else if (use_p4) {
+          fused_fn += "_p4";
+        }
         if (out_f16) {
-          const char *fused_fn =
-              sig_gate
-                  ? ((slices == 8U)
-                         ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8_f16"
-                         : (slices == 4U)
-                               ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4_f16"
-                               : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s1_f16")
-                  : ((slices == 8U)
-                         ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s8_f16"
-                         : (slices == 4U)
-                               ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s4_f16"
-                               : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s1_f16");
           auto &fused = e.emit(
               "gdn_layer", fused_fn,
               {.width = U64(slices) * U64(t1_threads),
@@ -7079,18 +7154,6 @@ public:
           e.mark_sublayer("linear_gdn_out", U16(block.layer_index));
           linear_from_f16(e, out_w, f16_scratch, f16_ones_scale, delta, h, gv);
         } else {
-          const char *fused_fn =
-              sig_gate
-                  ? ((slices == 8U)
-                         ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8"
-                         : (slices == 4U)
-                               ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4"
-                               : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s1")
-                  : ((slices == 8U)
-                         ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s8"
-                         : (slices == 4U)
-                               ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s4"
-                               : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s1");
           auto &fused = e.emit(
               "gdn_layer", fused_fn,
               {.width = U64(slices) * U64(t1_threads),
@@ -7107,11 +7170,13 @@ public:
       }
       const U32 t1_threads = q4 ? 512U : 256U;
       if (out_f16) {
-        const char *fused_fn =
+        std::string fused_fn =
             q4 ? (sig_gate
                       ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_f16"
                       : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_silu_f16")
                : "omlx_m5_gdn_t1_conv_recurrent_norm_gate_f16";
+        if (st_f16)
+          fused_fn += "_f16state";
         auto &fused = e.emit(
             "gdn_layer", fused_fn,
             {.width = t1_threads, .height = U32(c.linear_num_value_heads)},
@@ -7126,11 +7191,13 @@ public:
         e.mark_sublayer("linear_gdn_out", U16(block.layer_index));
         linear_from_f16(e, out_w, f16_scratch, f16_ones_scale, delta, h, gv);
       } else {
-        const char *fused_fn =
+        std::string fused_fn =
             q4 ? (sig_gate
                       ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate"
                       : "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_silu")
                : "omlx_m5_gdn_t1_conv_recurrent_norm_gate";
+        if (st_f16)
+          fused_fn += "_f16state";
         auto &fused = e.emit(
             "gdn_layer", fused_fn,
             {.width = t1_threads, .height = U32(c.linear_num_value_heads)},
@@ -7170,8 +7237,11 @@ public:
         (c.linear_num_value_heads % c.linear_num_key_heads) == 0 &&
         gv == U32(c.linear_num_value_heads) * 128U) {
       if (out_f16 && !q4) {
+        std::string fused_fn = "omlx_m5_gdn_t1_recurrent_norm_gate_f16";
+        if (st_f16)
+          fused_fn += "_f16state";
         auto &fused = e.emit(
-            "gdn_layer", "omlx_m5_gdn_t1_recurrent_norm_gate_f16",
+            "gdn_layer", fused_fn,
             {.width = 256U, .height = U32(c.linear_num_value_heads)},
             {.width = 256U},
             {conv_ref, a_ref, b_ref, a_log, dt_bias, state_block.state0, z_ref,
@@ -7180,10 +7250,12 @@ public:
         e.mark_sublayer("linear_gdn_out", U16(block.layer_index));
         linear_from_f16(e, out_w, f16_scratch, f16_ones_scale, delta, h, gv);
       } else if (!out_f16) {
-        const char *fused_fn =
+        std::string fused_fn =
             q4 ? (sig_gate ? "omlx_m5_qwen4_gdn_t1_recurrent_norm_gate"
                            : "omlx_m5_qwen4_gdn_t1_recurrent_norm_gate_silu")
                : "omlx_m5_gdn_t1_recurrent_norm_gate";
+        if (st_f16)
+          fused_fn += "_f16state";
         auto &fused = e.emit(
             "gdn_layer", fused_fn,
             {.width = 256U, .height = U32(c.linear_num_value_heads)},
@@ -7210,11 +7282,13 @@ public:
             /*qwen4_l2=*/q4);
       } else {
         const bool use_4row = (kd == 128U && (vd % 4U) == 0U && (gv % 4U) == 0U);
-        const char *rec_fn =
+        std::string rec_fn =
             q4 ? (use_4row ? "omlx_m5_qwen4_gdn_recurrent_record_4row"
                            : "omlx_m5_qwen4_gdn_recurrent_record")
                : (use_4row ? "omlx_m5_gdn_recurrent_record_4row"
                            : "omlx_m5_gdn_recurrent_record");
+        if (st_f16)
+          rec_fn += "_f16state";
         auto &rec = e.emit(
             "gdn_layer", rec_fn,
             {.width = 32, .height = use_4row ? (gv / 4U) : gv}, {.width = 32},
@@ -7456,23 +7530,32 @@ public:
         const bool fwht = qkvz_parts[0].has_fwht64();
         const U32 miv_cb = mivfp4_hybrid_codebook_4(b0, b1, b2, b3);
         const bool use_r4 = ((conv + gv + 2U * hv) >= 2048U);
-        const U32 rptg = use_r4 ? 8U : 4U;
-        const U32 tgs = ((conv + rptg - 1U) / rptg) +
-                        ((gv + rptg - 1U) / rptg) +
-                        2U * ((hv + rptg - 1U) / rptg);
         const bool all_q456 = (b0 >= 4U && b0 <= 6U) && (b1 >= 4U && b1 <= 6U) &&
                               (b2 >= 4U && b2 <= 6U) && (b3 >= 4U && b3 <= 6U);
         const bool has_q8 = (b0 == 8U || b1 == 8U || b2 == 8U || b3 == 8U);
+        const char *t128_fn =
+            (use_r4 && !fwht && miv_cb != 0U &&
+             !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_CONCAT4_T128"))
+                ? mivfp4_concat4_bn16_t128_fn(miv_cb, has_q8)
+                : nullptr;
+        const bool use_t128 =
+            (t128_fn != nullptr && has_optional_kernel("row_exact", t128_fn));
+        const U32 rptg = use_t128 ? 16U : (use_r4 ? 8U : 4U);
+        const U32 tptg = use_t128 ? 128U : 64U;
+        const U32 tgs = ((conv + rptg - 1U) / rptg) +
+                        ((gv + rptg - 1U) / rptg) +
+                        2U * ((hv + rptg - 1U) / rptg);
         const char *fn =
-            (miv_cb != 0U && (!fwht || use_r4))
+            use_t128 ? t128_fn
+            : (miv_cb != 0U && (!fwht || use_r4))
                 ? mivfp4_concat_t1_fn(miv_cb, true, has_q8, use_r4, fwht, false)
             : (!fwht && all_q456)
                 ? (use_r4 ? "omlx_m5_pretiled_qmv_affine_concat4_q456_r4_t1"
                           : "omlx_m5_pretiled_qmv_affine_concat4_q456_r2_t1")
                 : (use_r4 ? "omlx_m5_pretiled_qmv_affine_concat4_r4_t1"
                           : "omlx_m5_pretiled_qmv_affine_concat4_r2_t1");
-        auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U},
-                         {.width = 64U},
+        auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * U64(tptg)},
+                         {.width = tptg},
                          {norm, qz_c0, qz_h0, qz_s0, qz_c1, qz_h1, qz_s1, ab_c0,
                           ab_h0, ab_s0, ab_c1, ab_h1, ab_s1, qkv, z, a, b});
         e.dynamic(d, 17,
@@ -10385,8 +10468,11 @@ public:
            kd, U32(config.linear_value_head_dim), conv,
            U32(config.linear_conv_kernel_dim), 8,
            word(float(config.rms_norm_eps))});
+      const bool st_f16 = (block.state0.bytes == U64(gv) * U64(kd) * 2ULL);
       if (disable_gdn_spec_fusion) {
-        auto &rec = e.emit("gdn_layer", "omlx_m5_gdn_replay_prefix",
+        auto &rec = e.emit("gdn_layer",
+                           st_f16 ? "omlx_m5_gdn_replay_prefix_f16state"
+                                  : "omlx_m5_gdn_replay_prefix",
                            {.width = U64(gv) * kd}, {.width = 128},
                            {block.state0, block.replay_keys,
                             block.replay_decays, block.replay_deltas});
@@ -10407,7 +10493,9 @@ public:
           hist_tgs = (U64(conv) + 127ULL) >> 7ULL;
         }
         auto &commit_d = e.emit(
-            "gdn_layer", "omlx_m5_gdn_replay_prefix_commit_history",
+            "gdn_layer",
+            st_f16 ? "omlx_m5_gdn_replay_prefix_commit_history_f16state"
+                   : "omlx_m5_gdn_replay_prefix_commit_history",
             {.width = (state_tgs + hist_tgs) * 128ULL}, {.width = 128U},
             {block.state0, block.replay_keys, block.replay_decays,
              block.replay_deltas, block.state1, block.replay_qkv});
@@ -10552,14 +10640,19 @@ public:
     const bool affine_xs_eligible =
         (!use_m2 && !single_t1_tdom && affine_nax_active() &&
          affine_nax_xs.buffer != nullptr && (h % 64U) == 0U && total_m > 1U);
+    const bool any_gdn_st_f16 = std::any_of(
+        blocks.begin(), blocks.end(), [&](const Block &blk) {
+          return blk.type == LayerType::linear_attention &&
+                 blk.state0.bytes == U64(gv) * U64(kd) * 2ULL;
+        });
     const bool can_batched_gdn_t1 =
-        (!skey.verify && B >= 2U && B <= 8U && all_w_eq_1 &&
+        (!any_gdn_st_f16 && !skey.verify && B >= 2U && B <= 8U && all_w_eq_1 &&
          !inspect_tensors_workspace && kd == 128U && vd == 128U &&
          config.linear_conv_kernel_dim == 4U && (conv % 4U) == 0U && kh > 0U &&
          hv >= kh && (hv % kh) == 0U && gv == hv * 128U);
     const bool can_batched_gdn_verify =
-        (skey.verify && B >= 2U && B <= 8U && max_w >= 1U && max_w <= 8U &&
-         !inspect_tensors_workspace &&
+        (!any_gdn_st_f16 && skey.verify && B >= 2U && B <= 8U && max_w >= 1U &&
+         max_w <= 8U && !inspect_tensors_workspace &&
          !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_SPEC_FUSION") &&
          kd == 128U && (vd % 4U) == 0U && (gv % 4U) == 0U && kh > 0U &&
          hv >= kh && (hv % kh) == 0U);
@@ -11540,17 +11633,28 @@ public:
               const bool fwht = qkvz_parts[0].has_fwht64();
               const U32 miv_cb = mivfp4_hybrid_codebook_4(b0, b1, b2, b3);
               const bool use_r4 = ((conv + gv + 2U * hv) >= 2048U);
-              const U32 rptg = use_r4 ? 8U : 4U;
-              const U32 tgs = ((conv + rptg - 1U) / rptg) +
-                              ((gv + rptg - 1U) / rptg) +
-                              2U * ((hv + rptg - 1U) / rptg);
               const bool all_q456 = (b0 >= 4U && b0 <= 6U) &&
                                     (b1 >= 4U && b1 <= 6U) &&
                                     (b2 >= 4U && b2 <= 6U) &&
                                     (b3 >= 4U && b3 <= 6U);
               const bool has_q8 = (b0 == 8U || b1 == 8U || b2 == 8U || b3 == 8U);
+              const char *t128_fn =
+                  (use_r4 && !fwht && miv_cb != 0U &&
+                   !detail::forward::env_flag_enabled(
+                       "OMLX_M5_DISABLE_CONCAT4_T128"))
+                      ? mivfp4_concat4_bn16_t128_fn(miv_cb, has_q8)
+                      : nullptr;
+              const bool use_t128 =
+                  (t128_fn != nullptr &&
+                   has_optional_kernel("row_exact", t128_fn));
+              const U32 rptg = use_t128 ? 16U : (use_r4 ? 8U : 4U);
+              const U32 tptg = use_t128 ? 128U : 64U;
+              const U32 tgs = ((conv + rptg - 1U) / rptg) +
+                              ((gv + rptg - 1U) / rptg) +
+                              2U * ((hv + rptg - 1U) / rptg);
               const char *fn =
-                  (miv_cb != 0U && (!fwht || use_r4))
+                  use_t128 ? t128_fn
+                  : (miv_cb != 0U && (!fwht || use_r4))
                       ? mivfp4_concat_t1_fn(miv_cb, true, has_q8, use_r4, fwht, false)
                   : (!fwht && all_q456)
                       ? (use_r4
@@ -11559,8 +11663,8 @@ public:
                       : (use_r4
                              ? "omlx_m5_pretiled_qmv_affine_concat4_r4_t1"
                              : "omlx_m5_pretiled_qmv_affine_concat4_r2_t1");
-              auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U},
-                               {.width = 64U},
+              auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * U64(tptg)},
+                               {.width = tptg},
                                {norm, qz_c0, qz_h0, qz_s0, qz_c1, qz_h1, qz_s1,
                                 ab_c0, ab_h0, ab_s0, ab_c1, ab_h1, ab_s1, qkv,
                                 z, a, b});

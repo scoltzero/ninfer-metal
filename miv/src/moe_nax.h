@@ -234,6 +234,7 @@ struct MoeNaxWorkspace {
   Ref x_f16;
   Ref row_scale;
   Ref mid_f16;
+  Ref mid_f32;
   Ref xsum;
   Ref mid_xsum;
   Ref mid_qa;
@@ -275,6 +276,10 @@ struct MoeNaxWorkspace {
     x_f16 = mk(U64(max_rows) * h * 2u);
     row_scale = mk(U64(max_rows) * 4u);
     mid_f16 = mk(U64(max_rows) * f * 2u);
+    // Dedicated FP32 pre-rotated intermediate buffer for P4d moe9 v3 (T=1..8,
+    // top_k<=11): 8 * 12 * f * 4 B (240 KiB for Qwen3.8 f=640).
+    mid_f32 =
+        mk(8ULL * U64(std::max<U32>(top_k + 1u, 12u)) * U64(f) * 4ULL);
     xsum = mk(U64(max_rows) * h_groups * 4u);
     mid_xsum = mk(U64(max_rows) * f_groups * 4u);
     mid_qa = mk(U64(max_rows) * f);
@@ -2435,6 +2440,33 @@ inline bool emit_moe9_router_qwen4_fused_bt(
   return true;
 }
 
+inline bool moe9_v3_enabled() {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MOE9_V3");
+  return !(env != nullptr && std::string_view(env) == "1");
+}
+
+inline constexpr U32 kMoe9V3SwigluThreads = 128u;
+inline constexpr U32 kMoe9V3DownBn16Threads = 128u;
+
+inline std::string moe_mivfp4_v3_swiglu_fn(const MaterializedWeightView &gw) {
+  const std::string cb = (gw.format == "mivfp4_gauss_g64_s16_v1")
+                             ? "mivfp4_gauss"
+                             : "mivfp4_e2m1";
+  const char *layout_tag =
+      is_moe_mivfp4_colocated_layout(gw.layout) ? "_coloc" : "_pretiled";
+  return "omlx_m5_moe9_" + cb + layout_tag + "_swiglu_fwht_v3_bt";
+}
+
+inline std::string moe_mivfp4_v3_down_fn(const MaterializedWeightView &dw,
+                                         bool fuse_add_sq) {
+  const std::string cb = (dw.format == "mivfp4_gauss_g64_s16_v1")
+                             ? "mivfp4_gauss"
+                             : "mivfp4_e2m1";
+  return "omlx_m5_moe9_" + cb +
+         (fuse_add_sq ? "_pretiled_down_v3_bn16_add_sq_bt"
+                      : "_pretiled_down_v3_bn16_bt");
+}
+
 inline bool emit_moe9_mivfp4_bt(
     Encoder &e, const MoeNaxWorkspace &ws, const MaterializedWeightView &gw,
     const MaterializedWeightView &uw, const MaterializedWeightView &dw,
@@ -2490,6 +2522,88 @@ inline bool emit_moe9_mivfp4_bt(
   const Ref uw_ms = coloc ? gw_ms : moe_mivfp4_ms_plane(uw);
   const std::optional<U32> tok_w8 =
       explicit_t.has_value() ? std::nullopt : std::optional<U32>{8u};
+  const U32 q4_flag = qwen4_round ? 16u : 0u;
+  const U32 fwht_flags =
+      (dw.has_fwht64() ? 4u : 0u) | (shared_dw.has_fwht64() ? 8u : 0u);
+
+  const Ref mid_f32_buf =
+      (ws.active && ws.mid_f32.buffer != nullptr) ? ws.mid_f32 : fallback_mid;
+  const bool use_v3 =
+      moe9_v3_enabled() && (f % 64u) == 0u &&
+      (coloc || is_moe_mivfp4_pretiled_layout(gw.layout)) &&
+      is_moe_mivfp4_pretiled_layout(dw.layout) && dn_smode != 0u &&
+      mid_f32_buf.buffer != nullptr && (mid_f32_buf.offset & 15ULL) == 0ULL &&
+      mid_f32_buf.bytes >= U64(rows) * U64(top_k + 1u) * U64(f) * 4ULL;
+
+  if (use_v3) {
+    const std::string up_fn = moe_mivfp4_v3_swiglu_fn(gw);
+    auto &up_d = e.emit(
+        "moe_nax", up_fn,
+        {.width = U64(f >> 6u) * U64(kMoe9V3SwigluThreads),
+         .height = U64(rows) * U64(top_k + 1u)},
+        {.width = kMoe9V3SwigluThreads},
+        {norm, route_ids, gw_c, gw_ms, uw_c, uw_ms, sgc, sgs, suc, sus,
+         mid_f32_buf});
+    e.dynamic(up_d, 11,
+              words({f, h, U32(gw.padded_k), up_spad, up_smode, num_experts,
+                     top_k, fwht_flags, rows}),
+              tok_w8);
+    e.record_weight(gw, f, h, "moe9_bt_v1", "moe9_mivfp4_swiglu_fwht_v3_bt", {},
+                    "legacy_route_v1", {}, false, explicit_t);
+    e.record_weight(uw, f, h, "moe9_bt_v1", "moe9_mivfp4_swiglu_fwht_v3_bt", {},
+                    "legacy_route_v1", {}, false, explicit_t);
+    e.record_weight(shared_gw, f, h, "moe9_bt_v1",
+                    "moe9_mivfp4_swiglu_fwht_v3_bt", {}, "legacy_route_v1", {},
+                    false, explicit_t);
+    e.record_weight(shared_uw, f, h, "moe9_bt_v1",
+                    "moe9_mivfp4_swiglu_fwht_v3_bt", {}, "legacy_route_v1", {},
+                    false, explicit_t);
+
+    const U64 dn_tgs = U64((h + 15u) / 16u);
+    if (fuse_add_sq) {
+      const std::string dn_fn = moe_mivfp4_v3_down_fn(dw, true);
+      const U32 dn_flags = (sq_slot << 8u) | fwht_flags | q4_flag;
+      auto &dn_d = e.emit(
+          "moe_nax", dn_fn,
+          {.width = dn_tgs * U64(kMoe9V3DownBn16Threads), .height = rows},
+          {.width = kMoe9V3DownBn16Threads},
+          {mid_f32_buf, route_ids, route_scores, shared_gate_logit, norm,
+           moe_mivfp4_codes_plane(dw), moe_mivfp4_ms_plane(dw), sdc, sds,
+           delta_out, rms_sq_buf});
+      e.dynamic(dn_d, 11,
+                words({f, h, U32(dw.padded_k), dn_spad, dn_smode, num_experts,
+                       top_k, dn_flags, rows}),
+                tok_w8);
+      e.record_weight(dw, h, f, "moe9_bt_v1",
+                      "moe9_mivfp4_down_v3_bn16_add_sq_bt", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+      e.record_weight(shared_dw, h, f, "moe9_bt_v1",
+                      "moe9_mivfp4_down_v3_bn16_add_sq_bt", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+    } else {
+      const std::string dn_fn = moe_mivfp4_v3_down_fn(dw, false);
+      const Ref norm_or_res = add_res ? residual_add_in : norm;
+      const U32 dn_flags = (add_res ? 2u : 0u) | fwht_flags | q4_flag;
+      auto &dn_d = e.emit(
+          "moe_nax", dn_fn,
+          {.width = dn_tgs * U64(kMoe9V3DownBn16Threads), .height = rows},
+          {.width = kMoe9V3DownBn16Threads},
+          {mid_f32_buf, route_ids, route_scores, shared_gate_logit, norm_or_res,
+           moe_mivfp4_codes_plane(dw), moe_mivfp4_ms_plane(dw), sdc, sds,
+           delta_out});
+      e.dynamic(dn_d, 10,
+                words({f, h, U32(dw.padded_k), dn_spad, dn_smode, num_experts,
+                       top_k, dn_flags, rows}),
+                tok_w8);
+      e.record_weight(dw, h, f, "moe9_bt_v1", "moe9_mivfp4_down_v3_bn16_bt", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+      e.record_weight(shared_dw, h, f, "moe9_bt_v1",
+                      "moe9_mivfp4_down_v3_bn16_bt", {}, "legacy_route_v1", {},
+                      false, explicit_t);
+    }
+    return true;
+  }
+
   const std::string up_fn =
       "omlx_m5_moe9_" + moe_mivfp4_prefix(gw) + "_swiglu_v2_bt";
   auto &up_d = e.emit(
@@ -2518,12 +2632,10 @@ inline bool emit_moe9_mivfp4_bt(
   }();
   const U32 down_rows_tg = use_down_r8 ? 8u : 4u;
   const char *down_r_tag = use_down_r8 ? "_down_v2_r8" : "_down_v2_r4";
-  const U32 q4_flag = qwen4_round ? 16u : 0u;
   if (fuse_add_sq) {
     const std::string dn_fn =
         "omlx_m5_moe9_" + moe_mivfp4_prefix(dw) + down_r_tag + "_add_sq_bt";
-    const U32 dn_flags = (sq_slot << 8u) | (dw.has_fwht64() ? 4u : 0u) |
-                         (shared_dw.has_fwht64() ? 8u : 0u) | q4_flag;
+    const U32 dn_flags = (sq_slot << 8u) | fwht_flags | q4_flag;
     auto &dn_d = e.emit(
         "moe_nax", dn_fn,
         {.width = U64((h + down_rows_tg - 1u) / down_rows_tg) * 64u,
@@ -2546,8 +2658,7 @@ inline bool emit_moe9_mivfp4_bt(
     const std::string dn_fn =
         "omlx_m5_moe9_" + moe_mivfp4_prefix(dw) + down_r_tag + "_bt";
     const Ref norm_or_res = add_res ? residual_add_in : norm;
-    const U32 dn_flags = (add_res ? 2u : 0u) | (dw.has_fwht64() ? 4u : 0u) |
-                         (shared_dw.has_fwht64() ? 8u : 0u) | q4_flag;
+    const U32 dn_flags = (add_res ? 2u : 0u) | fwht_flags | q4_flag;
     auto &dn_d = e.emit(
         "moe_nax", dn_fn,
         {.width = U64((h + down_rows_tg - 1u) / down_rows_tg) * 64u,

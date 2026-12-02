@@ -190,6 +190,15 @@ const char *mtp_mivfp4_concat_t1_fn(U32 cb, bool is4, bool hybrid_q8,
                   : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_r2_t1");
 }
 
+const char *mtp_mivfp4_concat4_bn16_t128_fn(U32 cb, bool hybrid_q8) noexcept {
+  const bool g = (cb == 41U);
+  return hybrid_q8
+             ? (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_bn16_t128_t1"
+                  : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_hybrid_bn16_t128_t1")
+             : (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_bn16_t128_t1"
+                  : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_bn16_t128_t1");
+}
+
 class MtpQ5High1Cache {
 public:
   void ensure_built(const MetalContext &ctx, const std::filesystem::path &libs,
@@ -2481,13 +2490,24 @@ public:
     const U32 packed_bits = b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
     const bool has_q8 = (b0 == 8U || b1 == 8U || b2 == 8U || b3 == 8U);
     const bool use_r4 = ((2U * q + 2U * kv + idx_n) >= 2048U);
-    const U32 rows_per_tg = use_r4 ? 8U : 4U;
+    const char *t128_fn =
+        (use_r4 &&
+         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_CONCAT4_T128"))
+            ? mtp_mivfp4_concat4_bn16_t128_fn(miv_cb, has_q8)
+            : nullptr;
+    const bool use_t128 =
+        (t128_fn != nullptr && has_optional_kernel("row_exact", t128_fn));
+    const U32 rows_per_tg = use_t128 ? 16U : (use_r4 ? 8U : 4U);
+    const U32 tptg = use_t128 ? 128U : 64U;
     const U32 tgs = ((2U * q + rows_per_tg - 1U) / rows_per_tg) +
                     2U * ((kv + rows_per_tg - 1U) / rows_per_tg) +
                     ((idx_n + rows_per_tg - 1U) / rows_per_tg);
-    const char *fn = mtp_mivfp4_concat_t1_fn(miv_cb, /*is4=*/true, has_q8,
-                                             use_r4, /*fwht=*/false);
-    auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U}, {.width = 64U},
+    const char *fn = use_t128
+                         ? t128_fn
+                         : mtp_mivfp4_concat_t1_fn(miv_cb, /*is4=*/true, has_q8,
+                                                   use_r4, /*fwht=*/false);
+    auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * U64(tptg)},
+                     {.width = tptg},
                      {get("norm"), d0, h0, s0, d1, h1, s1, d2, h2, s2, d3, h3,
                       s3, get("query"), get("key"), get("value"),
                       get("idx_qk")});
@@ -4684,6 +4704,35 @@ public:
   bool bf16_nax_enabled = false;
   bool kl32_enabled = false;
   MoeNaxWorkspace moe_nax_ws;
+  std::unordered_map<std::string, bool> optional_kernel_cache_{};
+
+  bool has_optional_kernel(const std::string &lib, const std::string &fn) {
+    const std::string key = lib + "." + fn;
+    if (const auto it = optional_kernel_cache_.find(key);
+        it != optional_kernel_cache_.end()) {
+      return it->second;
+    }
+    bool ok = false;
+    const auto path = libraries / ("omlx_m5_" + lib + ".metallib");
+    if (std::filesystem::is_regular_file(path) && !context.warmup_sealed()) {
+      try {
+        const std::string lib_key = "qwen.forward.library." + lib;
+        context.register_library({.key = lib_key, .path = path});
+        (void)context.warmup_pipeline(
+            {.key = "qwen.forward." + fn,
+             .library_key = lib_key,
+             .function_name = fn,
+             .variant = "fixed-qwen",
+             .support_indirect_command_buffers =
+                 context.capabilities().profile.compute_icb_eligible});
+        ok = true;
+      } catch (const std::exception &) {
+        ok = false;
+      }
+    }
+    optional_kernel_cache_.emplace(key, ok);
+    return ok;
+  }
   std::shared_ptr<Mxfp4NaxCache> head_mxfp4_cache, mtp_mxfp4_cache;
   std::shared_ptr<AffineNaxCache> head_affine_cache, mtp_affine_cache;
   std::shared_ptr<MtpQ5High1Cache> head_q5_cache, mtp_q5_cache;
