@@ -1681,9 +1681,12 @@ Json run_qwen_fixture_integration(const MetalContext &ctx,
   require(chunk_fwd.inspect_profile(8, true).gdn_numeric_contract_id ==
               "gdn.sequential.simd32.f32_state.conv_bf16.v1",
           std::string(label) + ": verify profile switched GDN contract");
+  const std::string expected_mega_contract =
+      gdn_state_fp16_enabled() ? "gdn.chunk64_bf16_nax.f16_state.mega_v1"
+                               : "gdn.chunk64_bf16_nax.f32_state.mega_v1";
   for (U32 cap : {64U, 128U, 512U, 1024U}) {
     require(chunk_fwd.inspect_profile(cap).gdn_numeric_contract_id ==
-                "gdn.chunk64_bf16_nax.f32_state.mega_v1",
+                expected_mega_contract,
             std::string(label) + ": T >= 64 profile did not install mega_v1 contract");
   }
 

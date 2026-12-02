@@ -6884,6 +6884,7 @@ public:
   }
 
   Ref gdn_t1_done_buf_{};
+  Ref gdn_t1_rec_scratch_buf_{};
   std::unordered_map<std::string, bool> optional_kernel_cache_{};
 
   bool has_optional_kernel(const std::string &lib, const std::string &fn) {
@@ -7100,6 +7101,18 @@ public:
           buffers.push_back(std::move(dbuf));
         }
         const U32 hv = U32(c.linear_num_value_heads);
+        if (!gdn_t1_rec_scratch_buf_.buffer) {
+          // Dedicated 128 B/slice scratch (>= 49,152 B for hv=48, s8) ensures
+          // P4a `_p4` and `_f16state` s4/s8 kernels never silently fall back
+          // to s1 when `workspace_rows < 4` or `rec_ref` is a 1-row slice.
+          const U64 rec_scratch_bytes =
+              std::max<U64>(49152ULL, U64(hv) * 8ULL * 128ULL);
+          auto rbuf = std::make_unique<MetalBuffer>(
+              context.make_buffer(rec_scratch_bytes));
+          rbuf->zero();
+          gdn_t1_rec_scratch_buf_ = Ref{rbuf.get(), 0, rec_scratch_bytes};
+          buffers.push_back(std::move(rbuf));
+        }
         const bool use_p4 =
             !st_f16 &&
             !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_T1_P4") &&
@@ -7107,13 +7120,15 @@ public:
                 "gdn_layer",
                 "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4_p4");
         const bool p4_or_f16 = st_f16 || use_p4;
+        const Ref rec_scratch =
+            p4_or_f16 ? gdn_t1_rec_scratch_buf_ : rec_ref;
         auto rec_ok_for = [&](U32 s) -> bool {
-          if (!rec_ref.buffer)
+          if (!rec_scratch.buffer)
             return false;
           if (p4_or_f16 && s > 1U) {
-            return rec_ref.bytes >= U64(hv) * U64(s) * 128ULL;
+            return rec_scratch.bytes >= U64(hv) * U64(s) * 128ULL;
           }
-          return rec_ref.bytes >= U64(gv) * 2ULL;
+          return rec_scratch.bytes >= U64(gv) * 2ULL;
         };
         U32 slices = (silicon_tuning.gpu_cores >= 64U) ? 8U : 4U;
         if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
@@ -7128,7 +7143,7 @@ public:
           slices = 1U;
         const bool rec_ok = rec_ok_for(slices);
         const U32 t1_threads = (slices == 1U) ? 512U : 128U;
-        const Ref rec_arg = rec_ok ? rec_ref : zero;
+        const Ref rec_arg = rec_ok ? rec_scratch : zero;
         std::string fused_fn =
             "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace";
         if (!sig_gate)
@@ -9732,6 +9747,31 @@ public:
              std::to_string(config.moe_topk_group) + ".rsf" +
              std::to_string(word(float(config.routed_scaling_factor)));
     }
+    const U32 gdn_kd = U32(config.linear_key_head_dim);
+    if (std::any_of(blocks.begin(), blocks.end(), [&](const Block &blk) {
+          return blk.type == LayerType::linear_attention &&
+                 blk.state0.bytes == U64(gv) * U64(gdn_kd) * 2ULL;
+        })) {
+      key += ".gdnfp16";
+    }
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_T1_P4")) {
+      key += ".gdnp4off";
+    }
+    if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
+      key += ".gdnt1s" + std::string(env_s);
+    }
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_CONCAT4_T128")) {
+      key += ".c4t128off";
+    }
+    if (hc_t1_mode() == HcT1Mode::SplitHiOcc) {
+      key += ".hcsplit";
+    }
+    if (!hc_all_bt_enabled()) {
+      key += ".hcbt0";
+    }
+    if (!moe9_v3_enabled()) {
+      key += ".m9v30";
+    }
     return key;
   }
 
@@ -10640,10 +10680,19 @@ public:
     const bool affine_xs_eligible =
         (!use_m2 && !single_t1_tdom && affine_nax_active() &&
          affine_nax_xs.buffer != nullptr && (h % 64U) == 0U && total_m > 1U);
-    const bool any_gdn_st_f16 = std::any_of(
-        blocks.begin(), blocks.end(), [&](const Block &blk) {
+    const bool any_gdn_st_f16 =
+        std::any_of(blocks.begin(), blocks.end(), [&](const Block &blk) {
           return blk.type == LayerType::linear_attention &&
                  blk.state0.bytes == U64(gv) * U64(kd) * 2ULL;
+        }) ||
+        std::any_of(skey.slots.begin(), skey.slots.end(), [&](const Impl *sp) {
+          return sp != nullptr &&
+                 std::any_of(sp->blocks.begin(), sp->blocks.end(),
+                             [&](const Block &blk) {
+                               return blk.type == LayerType::linear_attention &&
+                                      blk.state0.bytes ==
+                                          U64(gv) * U64(kd) * 2ULL;
+                             });
         });
     const bool can_batched_gdn_t1 =
         (!any_gdn_st_f16 && !skey.verify && B >= 2U && B <= 8U && all_w_eq_1 &&

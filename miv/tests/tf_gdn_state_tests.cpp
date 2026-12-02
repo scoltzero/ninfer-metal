@@ -204,14 +204,24 @@ void finite_state(const std::vector<std::byte> &bytes,
       (2ULL * c.linear_num_key_heads * c.linear_key_head_dim +
        std::uint64_t(c.linear_num_value_heads) * c.linear_value_head_dim) *
       (c.linear_conv_kernel_dim - 1);
+  const bool st_fp16 = gdn_state_fp16_enabled();
   std::uint64_t offset = 0;
   for (int layer = 0; layer < c.linear_attention_layers(); ++layer) {
-    for (std::uint64_t i = 0; i < state; ++i) {
-      float x;
-      std::memcpy(&x, bytes.data() + offset + i * 4, 4);
-      require(std::isfinite(x), "nonfinite FP32 recurrent state");
+    if (st_fp16) {
+      for (std::uint64_t i = 0; i < state; ++i) {
+        std::uint16_t bits;
+        std::memcpy(&bits, bytes.data() + offset + i * 2, 2);
+        require((bits & 0x7C00U) != 0x7C00U, "nonfinite FP16 recurrent state");
+      }
+      offset += state * 2;
+    } else {
+      for (std::uint64_t i = 0; i < state; ++i) {
+        float x;
+        std::memcpy(&x, bytes.data() + offset + i * 4, 4);
+        require(std::isfinite(x), "nonfinite FP32 recurrent state");
+      }
+      offset += state * 4;
     }
-    offset += state * 4;
     for (std::uint64_t i = 0; i < conv; ++i) {
       std::uint16_t bits;
       std::memcpy(&bits, bytes.data() + offset + i * 2, 2);

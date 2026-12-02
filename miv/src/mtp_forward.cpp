@@ -3953,6 +3953,12 @@ public:
     sig.u64(affine4_nax_ok ? 1ULL : 0ULL);
     sig.u64(flash_nax_prefill_ok ? 1ULL : 0ULL);
     sig.u64(split_attn_ok ? 1ULL : 0ULL);
+    sig.u64(mtp_hc_t1_mode() == MtpHcT1Mode::SplitHiOcc ? 1ULL : 0ULL);
+    sig.u64(mtp_hc_all_bt_enabled() ? 1ULL : 0ULL);
+    sig.u64(moe9_v3_enabled() ? 1ULL : 0ULL);
+    sig.u64(detail::forward::env_flag_enabled("OMLX_M5_DISABLE_CONCAT4_T128")
+                ? 1ULL
+                : 0ULL);
     if (rope_yarn_enabled) {
       sig.str(".yarn1");
     }
