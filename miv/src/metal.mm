@@ -1283,6 +1283,36 @@ MetalContext::warmup_pipeline(MetalPipelineDescriptor descriptor) const {
         throw std::runtime_error("Metal pipeline compilation failed: " +
                                  ns_string([error localizedDescription]));
       }
+      // On macOS Metal GPU Validation (`MTL_SHADER_VALIDATION=1`), a cached
+      // ShaderValidation pipeline entry may return a valid `pipeline` with
+      // `reflection == nil`. Re-query reflection via an alternate descriptor
+      // key without altering the executed `pipeline` or weakening validation.
+      if (reflection == nil) {
+        for (int attempt = 0; attempt < 2 && reflection == nil; ++attempt) {
+          MTLComputePipelineDescriptor *refl_desc =
+              [[MTLComputePipelineDescriptor alloc] init];
+          refl_desc.label = to_ns_string(descriptor.key + ".refl");
+          refl_desc.computeFunction = function;
+          refl_desc.supportIndirectCommandBuffers =
+              descriptor.support_indirect_command_buffers ? YES : NO;
+          if (attempt == 0 && pipeline.maxTotalThreadsPerThreadgroup > 0) {
+            refl_desc.maxTotalThreadsPerThreadgroup =
+                pipeline.maxTotalThreadsPerThreadgroup;
+          } else {
+            refl_desc.buffers[0].mutability = MTLMutabilityMutable;
+          }
+          NSError *refl_error = nil;
+          MTLAutoreleasedComputePipelineReflection recovered = nil;
+          id<MTLComputePipelineState> refl_pso = [state.device
+              newComputePipelineStateWithDescriptor:refl_desc
+                                            options:MTLPipelineOptionBindingInfo
+                                         reflection:&recovered
+                                              error:&refl_error];
+          if (refl_pso != nil && recovered != nil) {
+            reflection = recovered;
+          }
+        }
+      }
       MetalPipelineInfo info;
       info.descriptor = descriptor;
       info.thread_execution_width =
