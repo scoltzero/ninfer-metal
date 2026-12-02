@@ -3209,6 +3209,348 @@ void test_p2_fast_indexer_select(MetalEnv &m) {
   }
 }
 
+void test_p5b_bt_multi_fused_indexer(MetalEnv &m) {
+  constexpr uint32_t NH = 4, D = 128, RATIO = 4, TOPK = 512, ROT = 64;
+  constexpr uint32_t MAX_B = 8192, MAX_C = MAX_B * RATIO;
+  constexpr float EPS = 1e-6f, THETA = 10000000.f;
+
+  auto p_prep = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_prep");
+  auto p_prep_y =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_prep_yarn");
+  auto p_sc = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_scores");
+  auto p_sel = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select");
+  auto p_bt =
+      m.pipe_icb("omlx_m5_qwen_forward.metallib", @"qwen4_index_bt_multi_fused");
+  auto p_bt_y = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                           @"qwen4_index_bt_multi_fused_yarn");
+
+  require(p_bt.staticThreadgroupMemoryLength <= 16384u,
+          "qwen4_index_bt_multi_fused TG SRAM > 16384 B");
+  require(p_bt_y.staticThreadgroupMemoryLength <= 16384u,
+          "qwen4_index_bt_multi_fused_yarn TG SRAM > 16384 B");
+  std::cout << "[PSO] qwen4_index_bt_multi_fused: maxT="
+            << p_bt.maxTotalThreadsPerThreadgroup
+            << " sram=" << p_bt.staticThreadgroupMemoryLength
+            << " B | yarn sram=" << p_bt_y.staticThreadgroupMemoryLength
+            << " B\n";
+
+  std::mt19937 rng(20261202u);
+  std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+  auto q_nw = m.buf(D * 2), k_nw = m.buf(D * 2);
+  for (uint32_t i = 0; i < D; ++i) {
+    static_cast<uint16_t *>(q_nw.contents)[i] = float_to_bf16(dist(rng) * 0.25f);
+    static_cast<uint16_t *>(k_nw.contents)[i] = float_to_bf16(dist(rng) * 0.25f);
+  }
+  auto yarn_buf = m.buf(16 + (ROT / 2) * 8);
+  struct YarnHdr {
+    float mscale, attn_mul;
+    uint32_t flags, half_rot;
+  };
+  *static_cast<YarnHdr *>(yarn_buf.contents) = {1.18f, 1.3924f, 3u, ROT / 2};
+  auto *yp =
+      reinterpret_cast<float *>(static_cast<uint8_t *>(yarn_buf.contents) + 16);
+  for (uint32_t j = 0; j < ROT / 2; ++j) {
+    double inv = 1.0 / std::pow(double(THETA), double(j) / double(ROT / 2));
+    double turns = inv / (2.0 * M_PI);
+    float hi = float(turns);
+    float lo = float(turns - double(hi));
+    yp[2 * j] = hi;
+    yp[2 * j + 1] = lo;
+  }
+
+  constexpr uint32_t MAX_T = 8;
+  auto qk = m.buf(size_t(MAX_T) * (NH + 1) * D * 2);
+  auto q_ref_buf = m.buf(size_t(MAX_T) * NH * D * 2);
+  auto raw_ref = m.buf(size_t(MAX_C) * D * 2);
+  auto raw_new = m.buf(size_t(MAX_C) * D * 2);
+  auto pool_ref = m.buf(size_t(MAX_B) * D * 2);
+  auto pool_new = m.buf(size_t(MAX_B) * D * 2);
+  auto sc_ref = m.buf(size_t(MAX_T) * MAX_B * 4);
+  auto sc_new = m.buf(size_t(MAX_T) * MAX_B * 4);
+  auto sel_ref = m.buf(size_t(MAX_T) * TOPK * 4);
+  auto sel_new = m.buf(size_t(MAX_T) * TOPK * 4);
+  auto done_buf = m.buf(size_t(MAX_T) * 128);
+
+  for (size_t i = 0; i < size_t(MAX_C) * D; ++i) {
+    uint16_t v = float_to_bf16(dist(rng));
+    static_cast<uint16_t *>(raw_ref.contents)[i] = v;
+    static_cast<uint16_t *>(raw_new.contents)[i] = v;
+  }
+  for (size_t i = 0; i < size_t(MAX_B) * D; ++i) {
+    uint16_t v = float_to_bf16(dist(rng));
+    static_cast<uint16_t *>(pool_ref.contents)[i] = v;
+    static_cast<uint16_t *>(pool_new.contents)[i] = v;
+  }
+
+  struct BtCase {
+    uint32_t grid_rows;
+    uint32_t live_rows;
+    uint32_t start;
+    uint32_t multi_tgs;
+    bool use_yarn;
+  };
+  std::vector<BtCase> cases;
+  // Boundary crossing 512 -> 513 blocks (mixed dense & sparse rows in 1 batch!)
+  cases.push_back({4, 4, 2046, 16, false}); // counts: 511, 512, 512, 512 -> all dense
+  cases.push_back({4, 4, 2049, 16, false}); // counts: 512, 512, 513, 513 -> mixed!
+  cases.push_back({6, 6, 2047, 12, true});  // counts: 512..513 with YaRN!
+  // T = 2..8 across cnt = 550..8192 and all start % 4 alignments
+  for (uint32_t T : {2u, 3u, 4u, 5u, 6u, 8u}) {
+    for (uint32_t base_cnt : {513u, 550u, 1024u, 2048u, 4096u, 8190u}) {
+      const uint32_t align = (T + base_cnt) % 4u;
+      const uint32_t start = base_cnt * RATIO - 2u + align;
+      const uint32_t mtgs = (T <= 2u) ? 32u : ((T <= 4u) ? 20u : 12u);
+      cases.push_back({T, T, start, mtgs, (T == 4u || T == 6u)});
+    }
+  }
+  // Dynamic p.rows < grid.height (ICB capacity=6, live=4 and live=1)
+  cases.push_back({6, 4, 4095, 12, false});
+  cases.push_back({6, 1, 4095, 12, true});
+  // Single-TG edge case (multi_tgs == 1)
+  cases.push_back({4, 4, 4093, 1, false});
+
+  uint32_t checked_rows = 0;
+  for (const auto &cs : cases) {
+    for (size_t i = 0; i < size_t(cs.live_rows) * (NH + 1) * D; ++i) {
+      static_cast<uint16_t *>(qk.contents)[i] = float_to_bf16(dist(rng));
+    }
+    // Re-sync tail of raw & pool before each case so ref and new start identical.
+    const uint32_t sync_raw_lo = (cs.start >= 8u) ? (cs.start - 8u) : 0u;
+    const uint32_t sync_raw_hi =
+        std::min<uint32_t>(MAX_C, cs.start + cs.grid_rows + 4u);
+    std::memcpy(static_cast<uint16_t *>(raw_new.contents) + size_t(sync_raw_lo) * D,
+                static_cast<uint16_t *>(raw_ref.contents) + size_t(sync_raw_lo) * D,
+                size_t(sync_raw_hi - sync_raw_lo) * D * 2);
+    const uint32_t sync_p_lo = sync_raw_lo / RATIO;
+    const uint32_t sync_p_hi = std::min<uint32_t>(MAX_B, sync_raw_hi / RATIO + 2u);
+    std::memcpy(static_cast<uint16_t *>(pool_new.contents) + size_t(sync_p_lo) * D,
+                static_cast<uint16_t *>(pool_ref.contents) + size_t(sync_p_lo) * D,
+                size_t(sync_p_hi - sync_p_lo) * D * 2);
+
+    std::memset(sc_ref.contents, 0xCC, size_t(cs.grid_rows) * MAX_B * 4);
+    std::memset(sc_new.contents, 0xCC, size_t(cs.grid_rows) * MAX_B * 4);
+    std::memset(sel_ref.contents, 0xDD, size_t(cs.grid_rows) * TOPK * 4);
+    std::memset(sel_new.contents, 0xDD, size_t(cs.grid_rows) * TOPK * 4);
+    std::memset(done_buf.contents, 0, done_buf.length);
+
+    std::array<uint32_t, 10> ip{cs.live_rows, cs.start, NH, D, RATIO, TOPK,
+                                MAX_B, ROT, f32_bits(EPS), f32_bits(THETA)};
+
+    // 3-dispatch reference
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:cs.use_yarn ? p_prep_y : p_prep];
+      [enc setBuffer:qk offset:0 atIndex:0];
+      [enc setBuffer:q_nw offset:0 atIndex:1];
+      [enc setBuffer:k_nw offset:0 atIndex:2];
+      [enc setBuffer:raw_ref offset:0 atIndex:3];
+      [enc setBuffer:pool_ref offset:0 atIndex:4];
+      [enc setBuffer:q_ref_buf offset:0 atIndex:5];
+      if (cs.use_yarn) {
+        [enc setBuffer:yarn_buf offset:0 atIndex:6];
+        [enc setBytes:ip.data() length:sizeof(ip) atIndex:7];
+      } else {
+        [enc setBytes:ip.data() length:sizeof(ip) atIndex:6];
+      }
+      [enc dispatchThreads:MTLSizeMake(32, cs.live_rows * (NH + 1), 1)
+          threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      [enc setComputePipelineState:p_sc];
+      [enc setBuffer:q_ref_buf offset:0 atIndex:0];
+      [enc setBuffer:pool_ref offset:0 atIndex:1];
+      [enc setBuffer:sc_ref offset:0 atIndex:2];
+      [enc setBytes:ip.data() length:sizeof(ip) atIndex:3];
+      [enc dispatchThreads:MTLSizeMake(16 * 256, cs.live_rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      [enc setComputePipelineState:p_sel];
+      [enc setBuffer:sc_ref offset:0 atIndex:0];
+      [enc setBuffer:sel_ref offset:0 atIndex:1];
+      [enc setBytes:ip.data() length:sizeof(ip) atIndex:2];
+      [enc dispatchThreads:MTLSizeMake(256, cs.live_rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+
+    // 1-dispatch P5b-3 `qwen4_index_bt_multi_fused[_yarn]`
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:cs.use_yarn ? p_bt_y : p_bt];
+      [enc setBuffer:qk offset:0 atIndex:0];
+      [enc setBuffer:q_nw offset:0 atIndex:1];
+      [enc setBuffer:k_nw offset:0 atIndex:2];
+      [enc setBuffer:raw_new offset:0 atIndex:3];
+      [enc setBuffer:pool_new offset:0 atIndex:4];
+      [enc setBuffer:sc_new offset:0 atIndex:5];
+      [enc setBuffer:sel_new offset:0 atIndex:6];
+      [enc setBuffer:done_buf offset:0 atIndex:7];
+      if (cs.use_yarn) {
+        [enc setBuffer:yarn_buf offset:0 atIndex:8];
+        [enc setBytes:ip.data() length:sizeof(ip) atIndex:9];
+      } else {
+        [enc setBytes:ip.data() length:sizeof(ip) atIndex:8];
+      }
+      [enc dispatchThreads:MTLSizeMake(cs.multi_tgs * 256, cs.grid_rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+
+    // Verify ALL done_buf cachelines self-reset to 0u!
+    const auto *done_p = static_cast<const uint32_t *>(done_buf.contents);
+    for (uint32_t i = 0; i < MAX_T * 32u; ++i) {
+      require(done_p[i] == 0u,
+              "qwen4_index_bt_multi_fused left non-zero done_buf[" +
+                  std::to_string(i) + "]");
+    }
+
+    // Verify raw[start .. start + live_rows - 1] is 100% bit-exact!
+    require(std::memcmp(static_cast<const uint16_t *>(raw_ref.contents) +
+                            size_t(cs.start) * D,
+                        static_cast<const uint16_t *>(raw_new.contents) +
+                            size_t(cs.start) * D,
+                        size_t(cs.live_rows) * D * 2) == 0,
+            "qwen4_index_bt_multi_fused raw mismatch");
+
+    // Verify pooled[prior_blocks .. max_count - 1] is 100% bit-exact!
+    const uint32_t prior_b = cs.start / RATIO;
+    const uint32_t max_c = (cs.start + cs.live_rows) / RATIO;
+    if (max_c > prior_b) {
+      require(std::memcmp(static_cast<const uint16_t *>(pool_ref.contents) +
+                              size_t(prior_b) * D,
+                          static_cast<const uint16_t *>(pool_new.contents) +
+                              size_t(prior_b) * D,
+                          size_t(max_c - prior_b) * D * 2) == 0,
+              "qwen4_index_bt_multi_fused pooled mismatch");
+    }
+
+    // Verify per-row scores & selected (100% bit-exact vs 3-disp AND CPU ref)
+    for (uint32_t r = 0; r < cs.live_rows; ++r) {
+      const uint32_t cnt_r = (cs.start + r + 1u) / RATIO;
+      if (cnt_r <= TOPK)
+        continue;
+      const auto *sr = static_cast<const float *>(sc_ref.contents) + size_t(r) * MAX_B;
+      const auto *sn = static_cast<const float *>(sc_new.contents) + size_t(r) * MAX_B;
+      for (uint32_t b = 0; b < cnt_r; ++b) {
+        if (f32_bits(sr[b]) != f32_bits(sn[b])) {
+          std::ostringstream os;
+          os << "qwen4_index_bt_multi_fused score mismatch T=" << cs.live_rows
+             << " start=" << cs.start << " r=" << r << " b=" << b
+             << " ref=" << sr[b] << " new=" << sn[b];
+          throw std::runtime_error(os.str());
+        }
+      }
+      const auto *selr =
+          static_cast<const uint32_t *>(sel_ref.contents) + size_t(r) * TOPK;
+      const auto *seln =
+          static_cast<const uint32_t *>(sel_new.contents) + size_t(r) * TOPK;
+      require(std::memcmp(selr, seln, TOPK * 4) == 0,
+              "qwen4_index_bt_multi_fused selected != 3-disp ref T=" +
+                  std::to_string(cs.live_rows) + " r=" + std::to_string(r) +
+                  " cnt=" + std::to_string(cnt_r));
+      auto cpu_sel = cpu_ref_index_select(sn, cnt_r, TOPK);
+      require(std::memcmp(seln, cpu_sel.data(), TOPK * 4) == 0,
+              "qwen4_index_bt_multi_fused selected != cpu_ref T=" +
+                  std::to_string(cs.live_rows) + " r=" + std::to_string(r));
+      ++checked_rows;
+    }
+
+    // Verify inactive tail rows (r >= live_rows) were never overwritten!
+    for (uint32_t r = cs.live_rows; r < cs.grid_rows; ++r) {
+      const auto *seln =
+          static_cast<const uint32_t *>(sel_new.contents) + size_t(r) * TOPK;
+      for (uint32_t k = 0; k < TOPK; ++k) {
+        require(seln[k] == 0xDDDDDDDDu,
+                "qwen4_index_bt_multi_fused wrote out-of-range row r=" +
+                    std::to_string(r));
+      }
+    }
+  }
+  std::cout << "[PASS] P5b-3 qwen4_index_bt_multi_fused[_yarn] (T=2..8, "
+            << cases.size() << " cases, " << checked_rows
+            << " sparse rows 100% bit-exact vs 3-disp & CPU ref, boundary 512->513, dynamic rows)\n";
+
+  // 100-iter x 12L Metal ICB replay stress on T=4 at cnt=1024 and cnt=8192!
+  for (uint32_t cnt : {1024u, 8192u}) {
+    constexpr uint32_t T4 = 4u;
+    const uint32_t start = cnt * RATIO - 5u; // spans 2 blocks across T=4!
+    const uint32_t mtgs = 20u;
+    std::array<uint32_t, 10> ip_icb{T4, start, NH, D, RATIO, TOPK, MAX_B, ROT,
+                                    f32_bits(EPS), f32_bits(THETA)};
+    auto ip_buf = m.buf(sizeof(ip_icb));
+    std::memcpy(ip_buf.contents, ip_icb.data(), sizeof(ip_icb));
+    auto sel_gold = m.buf(size_t(T4) * TOPK * 4);
+    std::memset(done_buf.contents, 0, done_buf.length);
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_bt];
+      [enc setBuffer:qk offset:0 atIndex:0];
+      [enc setBuffer:q_nw offset:0 atIndex:1];
+      [enc setBuffer:k_nw offset:0 atIndex:2];
+      [enc setBuffer:raw_new offset:0 atIndex:3];
+      [enc setBuffer:pool_new offset:0 atIndex:4];
+      [enc setBuffer:sc_new offset:0 atIndex:5];
+      [enc setBuffer:sel_gold offset:0 atIndex:6];
+      [enc setBuffer:done_buf offset:0 atIndex:7];
+      [enc setBuffer:ip_buf offset:0 atIndex:8];
+      [enc dispatchThreads:MTLSizeMake(mtgs * 256, T4, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+
+    MTLIndirectCommandBufferDescriptor *icb_desc =
+        [[MTLIndirectCommandBufferDescriptor alloc] init];
+    icb_desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    icb_desc.inheritBuffers = NO;
+    icb_desc.inheritPipelineState = NO;
+    icb_desc.maxKernelBufferBindCount = 12;
+    id<MTLIndirectCommandBuffer> icb =
+        [m.device newIndirectCommandBufferWithDescriptor:icb_desc
+                                         maxCommandCount:12
+                                                 options:MTLResourceStorageModeShared];
+    require(icb != nil, "Failed to allocate P5b-3 bt_multi_fused ICB");
+    for (NSUInteger l = 0; l < 12; ++l) {
+      id<MTLIndirectComputeCommand> cmd = [icb indirectComputeCommandAtIndex:l];
+      [cmd setComputePipelineState:p_bt];
+      [cmd setKernelBuffer:qk offset:0 atIndex:0];
+      [cmd setKernelBuffer:q_nw offset:0 atIndex:1];
+      [cmd setKernelBuffer:k_nw offset:0 atIndex:2];
+      [cmd setKernelBuffer:raw_new offset:0 atIndex:3];
+      [cmd setKernelBuffer:pool_new offset:0 atIndex:4];
+      [cmd setKernelBuffer:sc_new offset:0 atIndex:5];
+      [cmd setKernelBuffer:sel_new offset:0 atIndex:6];
+      [cmd setKernelBuffer:done_buf offset:0 atIndex:7];
+      [cmd setKernelBuffer:ip_buf offset:0 atIndex:8];
+      if (l > 0)
+        [cmd setBarrier];
+      [cmd concurrentDispatchThreads:MTLSizeMake(mtgs * 256, T4, 1)
+               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    for (int iter = 0; iter < 100; ++iter) {
+      std::memset(sel_new.contents, 0xEE, size_t(T4) * TOPK * 4);
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc useResource:qk usage:MTLResourceUsageRead];
+        [enc useResource:q_nw usage:MTLResourceUsageRead];
+        [enc useResource:k_nw usage:MTLResourceUsageRead];
+        [enc useResource:raw_new usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:pool_new usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:sc_new usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:sel_new usage:MTLResourceUsageWrite];
+        [enc useResource:done_buf usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:ip_buf usage:MTLResourceUsageRead];
+        [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 12)];
+      });
+      require(std::memcmp(sel_new.contents, sel_gold.contents,
+                          size_t(T4) * TOPK * 4) == 0,
+              "P5b-3 bt_multi_fused ICB replay drift at cnt=" +
+                  std::to_string(cnt) + " iter=" + std::to_string(iter));
+      const auto *done_p = static_cast<const uint32_t *>(done_buf.contents);
+      for (uint32_t r = 0; r < T4; ++r) {
+        require(done_p[r * 32u] == 0u,
+                "P5b-3 bt_multi_fused ICB left non-zero done_buf");
+      }
+    }
+    std::cout << "[PASS] P5b-3 qwen4_index_bt_multi_fused T=4 cnt=" << cnt
+              << " 100-iter x 12L Metal ICB replay stress (0-ULP, 0 deadlocks)\n";
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -3221,6 +3563,7 @@ int main(int argc, char **argv) {
     test_qsa_attention_accuracy_and_perf(m);
     test_p2_gqa12_mma_split_fused(m);
     test_p2_fast_indexer_select(m);
+    test_p5b_bt_multi_fused_indexer(m);
     std::cout << "ALL QSA OPT TESTS PASSED\n";
     return 0;
   } catch (const std::exception &e) {

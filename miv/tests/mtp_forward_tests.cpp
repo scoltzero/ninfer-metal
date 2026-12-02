@@ -739,22 +739,202 @@ Json test_mlx_oracle_and_rollback(const MetalContext &ctx,
                        "packed PositionCoupledV1 top_k=48 step=" +
                            std::to_string(d));
     }
+
+    // Stage-4 P5e: d = 1..5 & c = 1..6 (incl. full-accept c=6, d=5, rollback,
+    // seal_post_verify_frontier c=6, fold_committed_only c=6, and B=2 packed
+    // batch with d=5 and c=6 fallback) ICB vs non-ICB exact parity!
+    {
+      const GpuSamplingOptions greedy_s{
+          .temperature = 0.0F,
+          .top_k = 1U,
+          .top_p = 1.0F,
+          .seed = 77ULL,
+          .contract = SamplingContract::PositionCoupledV1};
+      const std::vector<U32> full6{anchor_c1[0], 7U, 13U, 19U, 23U, 29U};
+      for (U32 d_try : {1U, 2U, 3U, 4U, 5U}) {
+        mtp.reset();
+        static_cast<void>(mtp.prime_prefill_chunk(prompt, true, true));
+        const auto r_icb = mtp.propose(anchor_c1, target.position(), d_try,
+                                       greedy_s, true, false);
+        mtp.reset();
+        static_cast<void>(mtp.prime_prefill_chunk(prompt, true, true));
+        const auto r_dir = mtp.propose(anchor_c1, target.position(), d_try,
+                                       greedy_s, false, false);
+        require(r_icb.width == d_try && r_icb.selection.tokens.size() == d_try &&
+                    r_icb.selection.tokens == r_dir.selection.tokens,
+                "P5e d=" + std::to_string(d_try) + " ICB vs non-ICB parity mismatch");
+        require(r_icb.draft_dispatches > 0U, "P5e missing draft_dispatches");
+      }
+
+      // Advance target by c = 6 tokens after d = 5 full acceptance, then fold c = 6 + propose d = 5!
+      for (U32 c_try : {1U, 2U, 3U, 4U, 5U, 6U}) {
+        const auto c_slice = std::span<const U32>(full6).first(c_try);
+        // Simulate target verify of c_try tokens so target_trunk_hidden holds c_try valid rows
+        target.reset();
+        static_cast<void>(target.run(prompt, greedy_s));
+        const U32 pos_after_prompt = target.position();
+        mtp.reset();
+        static_cast<void>(mtp.prime_prefill_chunk(prompt, true, true));
+        static_cast<void>(
+            mtp.propose(anchor_c1, pos_after_prompt, 5U, greedy_s, true, true));
+        static_cast<void>(target.run(c_slice, greedy_s));
+        const U32 pos_after_c = target.position();
+        const auto f_icb =
+            mtp.propose(c_slice, pos_after_c, 5U, greedy_s, true, false);
+        // Verify rollback & re-run non-ICB gives 100% bit-exact same d = 5 tokens!
+        target.reset();
+        static_cast<void>(target.run(prompt, greedy_s));
+        mtp.reset();
+        static_cast<void>(mtp.prime_prefill_chunk(prompt, true, true));
+        static_cast<void>(
+            mtp.propose(anchor_c1, pos_after_prompt, 5U, greedy_s, true, true));
+        static_cast<void>(target.run(c_slice, greedy_s));
+        const auto f_dir =
+            mtp.propose(c_slice, pos_after_c, 5U, greedy_s, false, false);
+        require(f_icb.selection.tokens.size() == 5U &&
+                    f_icb.selection.tokens == f_dir.selection.tokens,
+                "P5e fold c=" + std::to_string(c_try) +
+                    " d=5 ICB vs non-ICB parity mismatch");
+        require(mtp.committed_tokens() == pos_after_c,
+                "P5e committed_tokens mismatch after c=" + std::to_string(c_try));
+      }
+
+      // Exercise fold_committed_only(c=6) & seal_post_verify_frontier(c=6)
+      target.reset();
+      static_cast<void>(target.run(prompt, greedy_s));
+      mtp.reset();
+      static_cast<void>(mtp.prime_prefill_chunk(prompt, true, true));
+      static_cast<void>(
+          mtp.propose(anchor_c1, target.position(), 5U, greedy_s, true, true));
+      static_cast<void>(target.run(full6, greedy_s));
+      static_cast<void>(mtp.fold_committed_only(full6, true));
+      require(mtp.committed_tokens() == target.position(),
+              "P5e fold_committed_only(c=6) frontier mismatch");
+      static_cast<void>(target.run(full6, greedy_s));
+      static_cast<void>(mtp.seal_post_verify_frontier(full6, true));
+      require(mtp.has_pending_trunk() &&
+                  mtp.committed_tokens() + 1U == target.position(),
+              "P5e seal_post_verify_frontier(c=6) frontier mismatch");
+
+      // Packed batch B=2 with d=5 (c=1 native packed + c=6 fallback path!)
+      target.reset();
+      static_cast<void>(target.run(prompt, greedy_s));
+      mtp.reset();
+      mtp_slot2.reset();
+      static_cast<void>(mtp.prime_prefill_chunk(prompt, true, true));
+      static_cast<void>(mtp_slot2.prime_prefill_chunk(prompt, true, true));
+      const std::array<MtpPackedSlotSlice, 2> pb5_c1{{
+          {.slot_mtp = &mtp,
+           .committed_tokens = anchor_c1,
+           .target_position = target.position(),
+           .draft_tokens = 5U,
+           .sampling = greedy_s,
+           .tokens_only = false},
+          {.slot_mtp = &mtp_slot2,
+           .committed_tokens = anchor_c1,
+           .target_position = target.position(),
+           .draft_tokens = 5U,
+           .sampling = pc48,
+           .tokens_only = false},
+      }};
+      const auto pb5_res = mtp.propose_packed_batch(pb5_c1, true);
+      require(pb5_res.slot_results.size() == 2U &&
+                  pb5_res.slot_results[0].selection.tokens.size() == 5U &&
+                  pb5_res.slot_results[1].selection.tokens.size() == 5U,
+              "P5e packed batch d=5 width mismatch");
+      for (U32 d = 0U; d < 5U; ++d) {
+        verify_step_dist(pb5_res.slot_results[1].selection.steps[d], 48U,
+                         "P5e packed PositionCoupledV1 d=5 step=" +
+                             std::to_string(d));
+      }
+
+      // Now fold c=6 across B=2 packed batch (triggers batched-ICB c=6 fallback!)
+      static_cast<void>(target.run(full6, greedy_s));
+      const std::array<MtpPackedSlotSlice, 2> pb5_c6{{
+          {.slot_mtp = &mtp,
+           .committed_tokens = full6,
+           .target_position = target.position(),
+           .draft_tokens = 5U,
+           .sampling = greedy_s,
+           .tokens_only = true},
+          {.slot_mtp = &mtp_slot2,
+           .committed_tokens = full6,
+           .target_position = target.position(),
+           .draft_tokens = 5U,
+           .sampling = greedy_s,
+           .tokens_only = true},
+      }};
+      const auto pb6_res = mtp.propose_packed_batch(pb5_c6, true);
+      require(pb6_res.slot_results.size() == 2U &&
+                  pb6_res.slot_results[0].selection.tokens.size() == 5U &&
+                  pb6_res.slot_results[0].selection.tokens ==
+                      pb6_res.slot_results[1].selection.tokens,
+              "P5e packed batch c=6 d=5 fallback parity mismatch");
+    }
   }
 
   return {{"oracle_drafts", expected_drafts},
           {"legacy_norm_repair_verified", true},
           {"priming_seam_parity", true},
           {"multi_round_rollback_verified", true},
-          {"sampling_postprocess_parity_verified", true}};
+          {"sampling_postprocess_parity_verified", true},
+          {"p5e_depth5_fold6_verified", true}};
 }
 
 Json test_depth_controller() {
-  MtpDepthController fixed(4U, true);
-  require(fixed.select_depth(4U) == 4U && fixed.select_depth(2U) == 2U,
+  // Stage-4 P5e constants audit
+  require(kMaxMtpDraftTokens == 5U, "kMaxMtpDraftTokens must be 5");
+  require(MtpDepthController::kMaxSupportedDepth == 5U,
+          "MtpDepthController::kMaxSupportedDepth must be 5");
+  require(MtpDepthController::kDefaultMaxDepth == 5U,
+          "MtpDepthController::kDefaultMaxDepth must be 5");
+  require(std::abs(MtpDepthController::kDefaultMarginalMs - 0.95) < 1e-9,
+          "MtpDepthController::kDefaultMarginalMs must be 0.95");
+  require(MtpForward::kMaxDraftTokens == 5U && MtpForward::kMaxFoldTokens == 6U,
+          "MtpForward max draft/fold tokens must be 5/6");
+  require(MtpForward::kDefaultQwen4MaxDraftTokens == 5U,
+          "MtpForward::kDefaultQwen4MaxDraftTokens must be 5");
+
+  MtpDepthController fixed(5U, true);
+  require(fixed.select_depth(5U) == 5U && fixed.select_depth(2U) == 2U,
           "fixed MtpDepthController depth mismatch");
-  fixed.observe(4U, 0U, 25.0, true);
-  require(fixed.select_depth(4U) == 4U && !fixed.should_exit(),
+  fixed.observe(5U, 0U, 25.0, true);
+  require(fixed.select_depth(5U) == 5U && !fixed.should_exit(),
           "fixed MtpDepthController must never mutate depth or exit");
+
+  // Adaptive controller (max_depth=5): warmup sweeps 5, 4, 3, 2, 1 and promotes
+  // to d=5 at high survival with Stage-4 fast marginal ~0.95 ms!
+  MtpDepthController adaptive5(5U, false);
+  const std::array<U32, 5> expected_warmup5{5U, 4U, 3U, 2U, 1U};
+  for (std::size_t i = 0; i < expected_warmup5.size(); ++i) {
+    const U32 d = adaptive5.select_depth(5U);
+    require(d == expected_warmup5[i],
+            "adaptive5 warmup sequence mismatch at step " + std::to_string(i));
+    adaptive5.observe(d, d, 8.0 + 0.95 * double(d), true);
+  }
+  require(adaptive5.select_depth(5U) >= 3U && !adaptive5.should_exit(),
+          "adaptive5 controller dropped unexpectedly right after warmup");
+  // Feed sustained 100% survival so EMA survival p_j climbs from prior 0.60 -> >0.95;
+  // with Stage-4 marginal 0.95 ms (vs 8.0 ms base), controller must promote to K=5!
+  for (U32 step = 0U; step < 60U; ++step) {
+    const U32 d = adaptive5.select_depth(5U);
+    require(d >= 1U, "100%-survival adaptive5 unexpectedly dropped to K=0");
+    adaptive5.observe(d, d, 8.0 + 0.95 * double(d), true);
+  }
+  require(adaptive5.select_depth(5U) == 5U && !adaptive5.should_exit(),
+          "adaptive5 controller should promote to K=5 at sustained 100% survival, got " +
+              std::to_string(adaptive5.select_depth(5U)));
+  // Sustained ~90% survival (accepts d on 9/10 rounds, d-1 on 1/10): stays at d=4..5!
+  for (U32 step = 0U; step < 120U; ++step) {
+    const U32 d = adaptive5.select_depth(5U);
+    require(d >= 1U, "high-survival adaptive5 unexpectedly dropped to K=0");
+    const U32 acc = (step % 10U == 0U && d > 0U) ? (d - 1U) : d;
+    adaptive5.observe(d, acc, 8.0 + 0.95 * double(d), true);
+  }
+  const U32 settled_d = adaptive5.current_depth();
+  require(settled_d >= 4U && settled_d <= 5U && !adaptive5.should_exit(),
+          "adaptive5 failed to settle at d=4..5 under high survival, got " +
+              std::to_string(settled_d));
 
   // Adaptive controller: warmup sweeps 4, 3, 2, 1 with zero wasted K=0 steps on
   // healthy high-acceptance streams, and never probes K=0 during stale explore.
@@ -818,10 +998,29 @@ Json test_depth_controller() {
         detail::resolve_mtp_depth_policy(sidecar_opts, 5120U, 4U, 4U);
     require(pol7.max_draft_tokens == 4U && !pol7.fixed_depth,
             "sidecar draft_tokens=7 failed to clamp to 4 with adaptive depth");
+
+    // Stage-4 P5e default [1, 5] policy validation
+    const auto pol7_p5e = detail::resolve_mtp_depth_policy(sidecar_opts, 5120U);
+    require(pol7_p5e.max_draft_tokens == 5U && !pol7_p5e.fixed_depth,
+            "P5e default policy draft_tokens=7 failed to clamp to 5");
+    sidecar_opts.path_overrides["mtp_draft_tokens"] = "5";
+    const auto pol5_exp = detail::resolve_mtp_depth_policy(sidecar_opts, 5120U);
+    require(pol5_exp.max_draft_tokens == 5U && pol5_exp.fixed_depth,
+            "P5e explicit mtp_draft_tokens=5 failed");
+    sidecar_opts.path_overrides["mtp_draft_tokens"] = "6";
+    bool rejected6 = false;
+    try {
+      static_cast<void>(detail::resolve_mtp_depth_policy(sidecar_opts, 5120U));
+    } catch (const std::invalid_argument &) {
+      rejected6 = true;
+    }
+    require(rejected6, "P5e resolve_mtp_depth_policy accepted mtp_draft_tokens=6");
   }
 
   return {{"warmup_verified", true},
           {"high_accept_k4_verified", true},
+          {"high_accept_k5_verified", true},
+          {"kDefaultMarginalMs", MtpDepthController::kDefaultMarginalMs},
           {"sustained_loss_exit_verified", true},
           {"sidecar_adaptive_policy_verified", true}};
 }
@@ -1378,6 +1577,21 @@ Json test_end_to_end_engine_parity(const std::filesystem::path &qwen_fixtures,
       require(out_b.tokens.size() == 18U, "B=2 peer request incomplete");
       require(batch_mtp->stats().batched_verify_rounds > 0U,
               "High thinking_budget unexpectedly disabled B=2 batched MTP verification");
+      ++total_parity_checks;
+
+      // Stage-4 P5e: end-to-end Engine AR == MTP at d=5 (verify_t6, fold c<=6)
+      LoadOptions d5_opts = roll_mtp_opts;
+      d5_opts.path_overrides["mtp_draft_tokens"] = "5";
+      d5_opts.path_overrides["mtp_fixed_depth"] = "on";
+      auto d5_mtp = Engine::create(d5_opts);
+      require(d5_mtp->stats().max_draft_tokens == 5U,
+              "Engine d=5 stats max_draft_tokens != 5");
+      const auto mtp_d5_t1 = collect_request(*d5_mtp, d5_mtp->submit(t1));
+      require(mtp_d5_t1.tokens == ar_t1.tokens,
+              "Engine d=5 MTP greedy output differs from AR");
+      require(mtp_d5_t1.request_stats &&
+                  mtp_d5_t1.request_stats->spec_rounds > 0U,
+              "Engine d=5 MTP did not execute speculative rounds");
       ++total_parity_checks;
     }
   }

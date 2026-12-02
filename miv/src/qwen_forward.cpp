@@ -2355,7 +2355,7 @@ public:
       }
     }
     if (speculative_enabled) {
-      for (U32 capacity : {1U, 2U, 3U, 4U, 5U, 8U}) {
+      for (U32 capacity : {1U, 2U, 3U, 4U, 5U, 6U, 8U}) {
         if (capacity > workspace_rows_ || capacity > max_context)
           break;
         verify_profiles.push_back(compile(capacity, true));
@@ -2396,13 +2396,13 @@ public:
       std::ranges::sort(envelopes);
       envelopes.erase(std::unique(envelopes.begin(), envelopes.end()),
                       envelopes.end());
-      for (U32 capacity : {1U, 2U, 3U, 4U, 5U, 8U}) {
+      for (U32 capacity : {1U, 2U, 3U, 4U, 5U, 6U, 8U}) {
         if (capacity > workspace_rows_ || capacity > max_active_env)
           break;
         for (const U32 envelope : envelopes) {
           if (envelope < capacity)
             continue;
-          if (capacity != 3U && capacity != 5U) {
+          if (capacity != 3U && capacity != 5U && capacity != 6U) {
             split_profiles.push_back(compile(capacity, false, true, envelope));
             ensure_profile_icb(context, split_profiles.back());
             if (batch_enabled) {
@@ -3318,7 +3318,11 @@ public:
         (config.indexer_n_heads > 0 && config.indexer_head_dim > 0)
             ? U32(config.indexer_n_heads + 1) * U32(config.indexer_head_dim)
             : 0U;
-    if (config.is_qwen4_exp && e.profile.capacity == 1U &&
+    const bool defer_idx_t1 = (e.profile.capacity == 1U);
+    const bool defer_idx_bm8 =
+        (e.profile.capacity >= 2U && e.profile.capacity <= 8U &&
+         affine_nax_active() && affine_nax_concat4_bm8_enabled());
+    if (config.is_qwen4_exp && (defer_idx_t1 || defer_idx_bm8) &&
         !explicit_t.has_value() && !skip_fwht64 && idx_out > 0U &&
         n == idx_out && k == h && index_qk.buffer != nullptr &&
         y.buffer == index_qk.buffer && y.offset == index_qk.offset &&
@@ -4231,6 +4235,48 @@ public:
       }
     }
     return false;
+  }
+
+  bool try_hybrid_concat4_bm8_nax(
+      Encoder &e, std::span<const MaterializedWeightView> parts,
+      std::span<const U32> part_ns, U32 k, bool input_is_f16, Ref x_bf16,
+      std::span<const Ref> outs, std::optional<U32> explicit_t = {}) {
+    if (input_is_f16 || parts.size() < 2u || parts.size() > 4u ||
+        parts.size() != part_ns.size() || parts.size() != outs.size() ||
+        !affine_nax_active()) {
+      return false;
+    }
+    const U32 t = explicit_t.value_or(e.profile.capacity);
+    const U32 sel_t = nax_effective_select_t(e, explicit_t);
+    if (t < 2u || t > 8u || sel_t > 8u) {
+      return false;
+    }
+    std::array<const TiledAffineWeight *, 4> tws{};
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+      if (parts[i].has_fwht64() || !use_affine_nax_for_weight(parts[i], sel_t)) {
+        return false;
+      }
+      const auto *tw = affine_nax_cache->find(parts[i].object_id);
+      if (!tw || tw->n != part_ns[i] || tw->k != k) {
+        return false;
+      }
+      tws[i] = tw;
+    }
+    const auto tw_span =
+        std::span<const TiledAffineWeight *const>(tws.data(), parts.size());
+    if (!affine_nax_hybrid_concat4_bm8_eligible(e, tw_span, explicit_t,
+                                                silicon_tuning.gpu_cores)) {
+      return false;
+    }
+    linear_affine_nax_hybrid_concat4_bm8(e, tw_span, x_bf16, outs, explicit_t,
+                                         silicon_tuning.gpu_cores);
+    const std::string grp = affine_nax_hybrid_concat4_bm8_group(tw_span, k);
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+      e.record_weight(parts[i], part_ns[i], k, "affine_nax_m5_v1",
+                      "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1",
+                      grp, true, explicit_t);
+    }
+    return true;
   }
 
   void emit_split2(Encoder &e, Ref src, Ref dst0, Ref dst1, U32 n0, U32 n1,
@@ -5649,8 +5695,8 @@ public:
       // qwen4_qk_rope_kv_append) share barriers cleanly (-12..-24 ICB barriers
       // across 12 QSA layers with zero math change).
       if (interleave_qsa_index) {
-        qsa_index_body(e, block, state_block,
-                       state_owner ? *state_owner : *this);
+        qsa_index_body_p5(e, block, state_block,
+                          state_owner ? *state_owner : *this);
       }
       U64 off_post = 0;
       if (fuse_qwen4_qk_kv) {
@@ -6690,6 +6736,21 @@ public:
         }
       }
     }
+    if (pending_idx.has_value() && !fused_qkv_norm && !fused_qkv_idx &&
+        t >= 2U && t <= 8U && !input_is_f16 && !input_is_a4 && !input_is_a8) {
+      const std::array<MaterializedWeightView, 4> qkv_idx_parts{
+          parts[0], parts[1], parts[2], pending_idx->w};
+      const std::array<U32, 4> qkv_idx_ns{q_out, kv, kv, pending_idx->n};
+      const std::array<Ref, 4> qkv_idx_outs{query, key, value,
+                                            pending_idx->out};
+      if (try_hybrid_concat4_bm8_nax(e, qkv_idx_parts, qkv_idx_ns, h,
+                                     input_is_f16, norm, qkv_idx_outs)) {
+        emit_bypass_for_weight(e, pending_idx->w, pending_idx->in,
+                               pending_idx->out, pending_idx->n);
+        pending_idx.reset();
+        fused_qkv_idx = true;
+      }
+    }
     if (!fused_qkv_idx) {
       flush_pending_idx();
     }
@@ -6808,6 +6869,11 @@ public:
       if (!try_linear_w4a8_base(e, block.get("attention_v"), norm, value, kv,
                                 h))
         linear_base(e, block.get("attention_v"), norm, value, kv, h);
+    } else if (!qkv_emitted && t >= 2U && t <= 8U && !input_is_f16 &&
+               !input_is_a4 && !input_is_a8 &&
+               try_hybrid_concat4_bm8_nax(
+                   e, parts, part_ns, h, input_is_f16, norm,
+                   std::array<Ref, 3>{query, key, value})) {
     } else if (!qkv_emitted &&
                try_concat_nax(e, block.concat_qkv_id, parts, part_ns, h,
                               input_is_f16, norm, concat_out)) {
@@ -6896,7 +6962,46 @@ public:
 
   Ref gdn_t1_done_buf_{};
   Ref gdn_t1_rec_scratch_buf_{};
+  Ref qsa_index_bt_done_buf_{};
   std::unordered_map<std::string, bool> optional_kernel_cache_{};
+
+  void qsa_index_body_p5(Encoder &e, const Block &b, const Block &sb,
+                         const Impl &so) {
+    if (!sb.index_raw.buffer)
+      return;
+    const U32 t = e.profile.capacity, d = config.indexer_head_dim;
+    Ref idx_done{};
+    if (config.indexer_n_heads == 4 && d == 128 &&
+        std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") == nullptr) {
+      if (t == 1U) {
+        if (!qsa_index_done_buf_.buffer) {
+          auto dbuf = std::make_unique<MetalBuffer>(context.make_buffer(64ULL));
+          dbuf->zero();
+          qsa_index_done_buf_ = Ref{dbuf.get(), 0, 64ULL};
+          buffers.push_back(std::move(dbuf));
+        }
+        idx_done = qsa_index_done_buf_;
+      } else if (t >= 2U && t <= 8U &&
+                 !detail::forward::env_flag_enabled(
+                     "OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
+        if (!qsa_index_bt_done_buf_.buffer) {
+          constexpr U64 kBtDoneBytes = 8ULL * 128ULL;
+          auto dbuf =
+              std::make_unique<MetalBuffer>(context.make_buffer(kBtDoneBytes));
+          dbuf->zero();
+          qsa_index_bt_done_buf_ = Ref{dbuf.get(), 0, kBtDoneBytes};
+          buffers.push_back(std::move(dbuf));
+        }
+        idx_done = qsa_index_bt_done_buf_;
+      }
+    }
+    emit_qwen4_index(e, config, so.max_context, t, index_qk, sb.index_raw,
+                     sb.index_pooled, direct(b.get("index_q_layernorm"), d),
+                     direct(b.get("index_k_layernorm"), d), index_query,
+                     index_scores, index_selected, 0, 1,
+                     rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{},
+                     idx_done);
+  }
 
   bool has_optional_kernel(const std::string &lib, const std::string &fn) {
     const std::string key = lib + "." + fn;
@@ -7089,6 +7194,33 @@ public:
     const bool st_f16 =
         (state_block.state0.bytes == U64(gv) * U64(kd) * 2ULL);
 
+    auto ensure_gdn_mega_scratch = [&]() {
+      const U32 hv = U32(c.linear_num_value_heads);
+      const U32 kh = U32(c.linear_num_key_heads);
+      if (!gdn_t1_done_buf_.buffer) {
+        // 128 B (32 uint32s) stride per head eliminates 2-die UltraFusion
+        // false-sharing for P4a `_p4`/`_f16state` and P5a verify mega kernels.
+        const U64 done_bytes =
+            std::max<U64>(8192ULL, (U64(hv) + U64(kh)) * 128ULL);
+        auto dbuf =
+            std::make_unique<MetalBuffer>(context.make_buffer(done_bytes));
+        dbuf->zero();
+        gdn_t1_done_buf_ = Ref{dbuf.get(), 0, done_bytes};
+        buffers.push_back(std::move(dbuf));
+      }
+      if (!gdn_t1_rec_scratch_buf_.buffer) {
+        // 96 KiB min (>= hv * 2048 B) covers BOTH T=1 P4a (`hv * 8 * 128 B`)
+        // AND Stage-4 P5a T<=8 verify mega (`hv * 8 * 128 * 2 B` = 98,304 B).
+        const U64 rec_scratch_bytes =
+            std::max<U64>(98304ULL, U64(hv) * 2048ULL);
+        auto rbuf = std::make_unique<MetalBuffer>(
+            context.make_buffer(rec_scratch_bytes));
+        rbuf->zero();
+        gdn_t1_rec_scratch_buf_ = Ref{rbuf.get(), 0, rec_scratch_bytes};
+        buffers.push_back(std::move(rbuf));
+      }
+    };
+
     if (allow_f16_out && !verify && !inspect_tensors_workspace && t == 1U &&
         (!sig_gate || q4) && kd == 128U && vd == 128U &&
         c.linear_conv_kernel_dim == 4U && (conv % 4U) == 0U &&
@@ -7097,33 +7229,8 @@ public:
         (c.linear_num_value_heads % c.linear_num_key_heads) == 0 &&
         gv == U32(c.linear_num_value_heads) * 128U) {
       if (q4 && conv == 2U * U32(c.linear_num_key_heads) * 128U + gv) {
-        if (!gdn_t1_done_buf_.buffer) {
-          // 128 B (32 uint32s) stride per head eliminates 2-die UltraFusion
-          // false-sharing for P4a `_p4`/`_f16state` kernels while remaining
-          // 100% backwards-compatible with legacy `inplace_s*` kernels.
-          const U64 done_bytes = std::max<U64>(
-              8192ULL,
-              (U64(c.linear_num_value_heads) + U64(c.linear_num_key_heads)) *
-                  128ULL);
-          auto dbuf =
-              std::make_unique<MetalBuffer>(context.make_buffer(done_bytes));
-          dbuf->zero();
-          gdn_t1_done_buf_ = Ref{dbuf.get(), 0, done_bytes};
-          buffers.push_back(std::move(dbuf));
-        }
+        ensure_gdn_mega_scratch();
         const U32 hv = U32(c.linear_num_value_heads);
-        if (!gdn_t1_rec_scratch_buf_.buffer) {
-          // Dedicated 128 B/slice scratch (>= 49,152 B for hv=48, s8) ensures
-          // P4a `_p4` and `_f16state` s4/s8 kernels never silently fall back
-          // to s1 when `workspace_rows < 4` or `rec_ref` is a 1-row slice.
-          const U64 rec_scratch_bytes =
-              std::max<U64>(49152ULL, U64(hv) * 8ULL * 128ULL);
-          auto rbuf = std::make_unique<MetalBuffer>(
-              context.make_buffer(rec_scratch_bytes));
-          rbuf->zero();
-          gdn_t1_rec_scratch_buf_ = Ref{rbuf.get(), 0, rec_scratch_bytes};
-          buffers.push_back(std::move(rbuf));
-        }
         const bool use_p4 =
             !st_f16 &&
             !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_T1_P4") &&
@@ -7239,6 +7346,56 @@ public:
       }
       e.profile.gdn_row_exact_eligible = true;
       return;
+    }
+
+    // Stage-4 P5a: 1-Dispatch T=2..8 GDN Verify Mega-Kernel (auto-activates
+    // once gdn_layer.metal exposes omlx_m5_qwen4_gdn_verify_t8_{s4|s8}_mega*).
+    if (verify && fused_verify_conv && !inspect_tensors_workspace && q4 &&
+        t >= 2U && t <= 8U && kd == 128U && vd == 128U &&
+        c.linear_conv_kernel_dim == 4U && c.linear_num_key_heads > 0 &&
+        c.linear_num_value_heads >= c.linear_num_key_heads &&
+        (c.linear_num_value_heads % c.linear_num_key_heads) == 0 &&
+        gv == U32(c.linear_num_value_heads) * 128U &&
+        conv == 2U * U32(c.linear_num_key_heads) * 128U + gv &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_VERIFY_MEGA")) {
+      U32 slices = (silicon_tuning.gpu_cores >= 64U) ? 8U : 4U;
+      if (const char *env_s = std::getenv("OMLX_M5_GDN_VERIFY_SLICES")) {
+        const int v = std::atoi(env_s);
+        if (v == 4 || v == 8) {
+          slices = U32(v);
+        }
+      }
+      std::string mega_fn = "omlx_m5_qwen4_gdn_verify_t8_";
+      mega_fn += (slices == 8U) ? "s8_mega" : "s4_mega";
+      if (!sig_gate)
+        mega_fn += "_silu";
+      if (out_f16)
+        mega_fn += "_f16";
+      if (st_f16)
+        mega_fn += "_f16state";
+      if (has_optional_kernel("gdn_layer", mega_fn)) {
+        ensure_gdn_mega_scratch();
+        auto &mega = e.emit(
+            "gdn_layer", mega_fn,
+            {.width = U64(slices) * 128ULL,
+             .height = U64(c.linear_num_value_heads)},
+            {.width = 128U},
+            {qkv_ref, conv_w, state_block.state1, a_ref, b_ref, a_log, dt_bias,
+             state_block.state0, z_ref, gdn_norm,
+             out_f16 ? f16_scratch : mix_ref, state_block.replay_qkv,
+             state_block.replay_keys, state_block.replay_decays,
+             state_block.replay_deltas, gdn_t1_rec_scratch_buf_,
+             gdn_t1_done_buf_});
+        e.dynamic(mega, 17, params, tok_w6);
+        if (out_f16) {
+          e.mark_sublayer("linear_gdn_out", U16(block.layer_index));
+          linear_from_f16(e, out_w, f16_scratch, f16_ones_scale, delta, h, gv);
+        } else if (allow_f16_out) {
+          emit_gdn_out_bf16();
+        }
+        e.profile.gdn_row_exact_eligible = true;
+        return;
+      }
     }
 
     if (fused_verify_conv) {
@@ -7600,6 +7757,17 @@ public:
         e.record_weight(ab_parts[1], hv, h, "pretiled_qmv_t1",
                         "pretiled_affine_qmv_concat4_t1_v3", {},
                         "legacy_route_v1", {}, false);
+        fused_qkvzab = true;
+      }
+    }
+    if (!fused_qkvzab && !input_is_a4 && !input_is_a8 && !input_is_f16 &&
+        t >= 2U && t <= 8U) {
+      const std::array<MaterializedWeightView, 4> qkvzab_parts{
+          qkvz_parts[0], qkvz_parts[1], ab_parts[0], ab_parts[1]};
+      const std::array<U32, 4> qkvzab_ns{conv, gv, hv, hv};
+      const std::array<Ref, 4> qkvzab_outs{qkv, z, a, b};
+      if (try_hybrid_concat4_bm8_nax(e, qkvzab_parts, qkvzab_ns, h,
+                                     input_is_f16, norm, qkvzab_outs)) {
         fused_qkvzab = true;
       }
     }
@@ -9784,6 +9952,27 @@ public:
     } else if (moe9_swiglu_v3_enabled()) {
       key += ".m9sv3";
     }
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_VERIFY_MEGA")) {
+      key += ".gdnvm0";
+    }
+    if (const char *env_vs = std::getenv("OMLX_M5_GDN_VERIFY_SLICES")) {
+      key += ".gdnvs" + std::string(env_vs);
+    }
+    if (!affine_nax_concat4_bm8_enabled()) {
+      key += ".naxc4b0";
+    }
+    if (!affine_nax_inline_fwht_bm8_enabled()) {
+      key += ".naxfw0";
+    }
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
+      key += ".idxbt0";
+    }
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_MOE_DEDUP")) {
+      key += ".moedd0";
+    }
+    if (detail::forward::env_flag_enabled("OMLX_M5_ENABLE_MOE9_V3_T1")) {
+      key += ".m9v3t1";
+    }
     return key;
   }
 
@@ -11745,6 +11934,12 @@ public:
         if (!qkvzab_done && use_m2) {
           qkvzab_done = try_concat4_m2(e, qkvzab_parts, qkvzab_ns, h, norm, qkv,
                                        z, a, b);
+        }
+        if (!qkvzab_done && !in_f16 && total_m >= 2U && total_m <= 8U) {
+          const std::array<Ref, 4> qkvzab_outs{qkv, z, a, b};
+          qkvzab_done = try_hybrid_concat4_bm8_nax(
+              e, qkvzab_parts, qkvzab_ns, h, in_f16, norm, qkvzab_outs,
+              total_m);
         }
         if (!qkvzab_done) {
           const bool direct_strided_gdn =

@@ -44,14 +44,14 @@ enum class SpecSearchMode {
 }
 
 struct MtpDepthPolicy {
-  std::uint32_t max_draft_tokens = 4;
+  std::uint32_t max_draft_tokens = kMaxMtpDraftTokens;
   bool fixed_depth = false;
 };
 
 [[nodiscard]] inline MtpDepthPolicy
 resolve_mtp_depth_policy(const LoadOptions &options, std::uint32_t hidden_size,
-                         std::uint32_t max_supported = 4,
-                         std::uint32_t default_max = 4) {
+                         std::uint32_t max_supported = kMaxMtpDraftTokens,
+                         std::uint32_t default_max = kMaxMtpDraftTokens) {
   std::string_view raw;
   if (const auto it = options.path_overrides.find("mtp_draft_tokens");
       it != options.path_overrides.end()) {
@@ -68,7 +68,8 @@ resolve_mtp_depth_policy(const LoadOptions &options, std::uint32_t hidden_size,
         std::from_chars(raw.data(), raw.data() + raw.size(), parsed);
     if (err != std::errc{} || end != raw.data() + raw.size() || parsed == 0U ||
         parsed > max_supported) {
-      throw std::invalid_argument("mtp_draft_tokens must be in [1, 4]");
+      throw std::invalid_argument("mtp_draft_tokens must be in [1, " +
+                                  std::to_string(max_supported) + "]");
     }
     k = parsed;
     explicit_k = true;

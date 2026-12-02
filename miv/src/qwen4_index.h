@@ -88,6 +88,32 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
     return e.dynamic(fused, 8, params, tw, pw);
   }
 
+  // Stage-4 P5b-3: 1-dispatch zero-spin multi-TG fused T=2..8 indexer (ALL
+  // contexts > 2K) when a 128B-padded per-row zeroed `index_done` buffer
+  // (>= t * 128 B) is supplied: -24d/-24b across 12L QSA verify & MTP fold!
+  const bool disable_idx_bt_fused =
+      qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED") ||
+      (std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") != nullptr);
+  if (!disable_idx_bt_fused && t >= 2U && t <= 8U && nh == 4U && d == 128U &&
+      index_done.buffer != nullptr && index_done.bytes >= U64(t) * 128ULL) {
+    const U32 max_tgs_per_tok = (t <= 2U) ? 32U : ((t <= 4U) ? 20U : 12U);
+    const U32 multi_tgs = std::clamp<U32>(max_useful_tgs, 1U, max_tgs_per_tok);
+    if (yarn_table.buffer != nullptr) {
+      auto &fused = e.emit(
+          "qwen_forward", "qwen4_index_bt_multi_fused_yarn",
+          {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
+          {index_qk, q_norm, k_norm, raw, pooled, index_scores, index_selected,
+           index_done, yarn_table});
+      return e.dynamic(fused, 9, params, tw, pw);
+    }
+    auto &fused = e.emit(
+        "qwen_forward", "qwen4_index_bt_multi_fused",
+        {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
+        {index_qk, q_norm, k_norm, raw, pooled, index_scores, index_selected,
+         index_done});
+    return e.dynamic(fused, 8, params, tw, pw);
+  }
+
   const U32 score_useful_tgs = std::max<U32>(1U, (active_blocks + 7U) / 8U);
   const U32 target_tgs_per_tok = (t <= 1U)    ? 64U
                                  : (t <= 4U)  ? 16U

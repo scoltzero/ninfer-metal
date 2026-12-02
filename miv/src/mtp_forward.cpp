@@ -1175,10 +1175,11 @@ QwenForwardMemoryPlan plan_mtp_forward_memory(const QwenModelConfig &c,
   add_buf("argmax_parts", 64U * 16U);
   add_buf("rms_sq", 64U);
   add_buf("rms_moe_dummy", 16U);
-  add_buf("sampled", 4U * 8U);
-  add_buf("compact_ids", 4U * 64U * 4U);
-  add_buf("compact_scores", 4U * 64U * 4U);
-  add_buf("proposal_out", 8U * 4U);
+  add_buf("sampled", U64(MtpForward::kMaxDraftTokens) * 8ULL);
+  add_buf("compact_ids", U64(MtpForward::kMaxDraftTokens) * 64ULL * 4ULL);
+  add_buf("compact_scores", U64(MtpForward::kMaxDraftTokens) * 64ULL * 4ULL);
+  add_buf("proposal_out",
+          std::max<U64>(64ULL, U64(MtpForward::kMaxDraftTokens) * 8ULL));
   const U64 max_sum_k = std::max({2U * h, width, q, max_ffn});
   add_buf("sums", mul(mul(mlp_rows, (max_sum_k + 31U) / 32U), 4U));
   add_buf("mtp_attn_pos",
@@ -1540,9 +1541,11 @@ public:
     const_cast<MetalBuffer *>(get("zero").buffer)
         ->write(std::vector<std::byte>(256));
     if (config.is_qwen4_exp) {
-      auto idx_done = std::make_unique<MetalBuffer>(context.make_buffer(64ULL));
+      constexpr U64 kMtpIdxDoneBytes = 8ULL * 128ULL; // 128 B/row for T <= 8
+      auto idx_done =
+          std::make_unique<MetalBuffer>(context.make_buffer(kMtpIdxDoneBytes));
       idx_done->zero();
-      mtp_idx_done_buf_ = Ref{idx_done.get(), 0, 64ULL};
+      mtp_idx_done_buf_ = Ref{idx_done.get(), 0, kMtpIdxDoneBytes};
       clear_on_reset_buffers.push_back(idx_done.get());
       buffers.push_back(std::move(idx_done));
 
@@ -1576,7 +1579,7 @@ public:
               &spinquant_r1_cache->norm_final_w, anc_in, anc_post, anc_q,
               anc_k);
         }
-        const U32 sq_max_rows = std::max<U32>(priming_cap, 40U);
+        const U32 sq_max_rows = std::max<U32>(priming_cap, 48U);
         const U64 sq_rows_bytes = mul(mul(sq_max_rows, h), 2U);
         const U64 sq_head_bytes = mul(mul(8U, h), 2U);
         auto add_sq_buf = [&](std::string nm, U64 bytes) {
@@ -1754,7 +1757,7 @@ public:
       if ((head_affine_cache && head_affine_cache->active()) ||
           (mtp_affine_cache && mtp_affine_cache->active()) ||
           (spinquant_r1_cache && spinquant_r1_cache->nax_active())) {
-        const U32 max_mp = affine_nax_mp(std::max<U32>(priming_cap, 40U));
+        const U32 max_mp = affine_nax_mp(std::max<U32>(priming_cap, 48U));
         const U32 max_k = std::max({2U * h, trunk_width(), f, q, shared_f});
         const U64 xs_bytes = mul(mul(max_mp, std::max(1U, max_k / 64U)), 4U);
         auto xs_buf = std::make_unique<MetalBuffer>(
@@ -2665,6 +2668,80 @@ public:
     return false;
   }
 
+  bool try_hybrid_concat4_qkv_idx_bm8(Encoder &e,
+                                      std::optional<U32> explicit_t) {
+    if (!config.is_qwen4_exp || !refs.contains("idx_raw") || !mtp_affine_cache) {
+      return false;
+    }
+    const auto it = q4_weights.find("index_qk_proj");
+    if (it == q4_weights.end()) {
+      return false;
+    }
+    const MaterializedWeightView &idx_w = it->second;
+    const U32 idx_n =
+        U32(config.indexer_n_heads + 1) * U32(config.indexer_head_dim);
+    const std::array<MaterializedWeightView, 4> parts{q_proj, k_proj, v_proj,
+                                                      idx_w};
+    const std::array<U32, 4> part_ns{2U * q, kv, kv, idx_n};
+    const std::array<Ref, 4> outs{get("query"), get("key"), get("value"),
+                                  get("idx_qk")};
+    std::array<const TiledAffineWeight *, 4> tws{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      if (parts[i].has_fwht64() || !use_affine_nax(parts[i])) {
+        return false;
+      }
+      const auto *tw = mtp_affine_cache->find(parts[i].object_id);
+      if (!tw || tw->n != part_ns[i] || tw->k != h) {
+        return false;
+      }
+      tws[i] = tw;
+    }
+    if (!affine_nax_hybrid_concat4_bm8_eligible(e, tws, explicit_t, gpu_cores)) {
+      return false;
+    }
+    linear_affine_nax_hybrid_concat4_bm8(e, tws, get("norm"), outs, explicit_t,
+                                         gpu_cores);
+    const std::string grp = affine_nax_hybrid_concat4_bm8_group(tws, h);
+    for (std::size_t i = 0; i < 4; ++i) {
+      e.record_weight(parts[i], part_ns[i], h, "affine_nax_m5_v1",
+                      "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1",
+                      grp, true, explicit_t);
+    }
+    return true;
+  }
+
+  bool try_hybrid_concat3_qkv_bm8(Encoder &e, std::optional<U32> explicit_t) {
+    if (!mtp_affine_cache) {
+      return false;
+    }
+    const std::array<MaterializedWeightView, 3> parts{q_proj, k_proj, v_proj};
+    const std::array<U32, 3> part_ns{2U * q, kv, kv};
+    const std::array<Ref, 3> outs{get("query"), get("key"), get("value")};
+    std::array<const TiledAffineWeight *, 3> tws{};
+    for (std::size_t i = 0; i < 3; ++i) {
+      if (parts[i].has_fwht64() || !use_affine_nax(parts[i])) {
+        return false;
+      }
+      const auto *tw = mtp_affine_cache->find(parts[i].object_id);
+      if (!tw || tw->n != part_ns[i] || tw->k != h) {
+        return false;
+      }
+      tws[i] = tw;
+    }
+    if (!affine_nax_hybrid_concat4_bm8_eligible(e, tws, explicit_t, gpu_cores)) {
+      return false;
+    }
+    linear_affine_nax_hybrid_concat4_bm8(e, tws, get("norm"), outs, explicit_t,
+                                         gpu_cores);
+    const std::string grp = affine_nax_hybrid_concat4_bm8_group(tws, h);
+    for (std::size_t i = 0; i < 3; ++i) {
+      e.record_weight(parts[i], part_ns[i], h, "affine_nax_m5_v1",
+                      "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1",
+                      grp, true, explicit_t);
+    }
+    return true;
+  }
+
   void emit_split3(Encoder &e, Ref src, Ref dst0, Ref dst1, Ref dst2, U32 n0,
                    U32 n1, U32 n2, std::optional<U32> explicit_t) {
     const U32 t = explicit_t.value_or(e.profile.capacity);
@@ -2994,10 +3071,15 @@ public:
                     get("idx_qk"), (nh + 1) * d, h, fixed);
       }
       Ref idx_done{};
-      if (rows == 1U && !dynamic_rows && nh == 4U && d == 128U &&
-          sp.mtp_idx_done_buf_.buffer != nullptr &&
+      if (nh == 4U && d == 128U && sp.mtp_idx_done_buf_.buffer != nullptr &&
           std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") == nullptr) {
-        idx_done = sp.mtp_idx_done_buf_;
+        if (rows == 1U && !dynamic_rows) {
+          idx_done = sp.mtp_idx_done_buf_;
+        } else if (rows >= 2U && rows <= 8U &&
+                   sp.mtp_idx_done_buf_.bytes >= U64(rows) * 128ULL &&
+                   !qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
+          idx_done = sp.mtp_idx_done_buf_;
+        }
       }
       patches.index_offset = emit_qwen4_index(
           e, config, max_context, rows, get("idx_qk"), sp.get("idx_raw"),
@@ -3228,8 +3310,15 @@ public:
         std::getenv("OMLX_M5_DISABLE_QKV_IDX_CONCAT4") == nullptr &&
         try_concat4_qkv_idx_t1(e)) {
       fused_qkv_idx = true;
+    } else if (rows >= 2U && rows <= 8U && q4_has_idx &&
+               std::getenv("OMLX_M5_DISABLE_QKV_IDX_CONCAT4") == nullptr &&
+               try_hybrid_concat4_qkv_idx_bm8(e, explicit_t)) {
+      fused_qkv_idx = true;
     } else if (rows == 1U && !dynamic_rows && try_concat3_qkv_t1(e)) {
       // Q, K, V emitted in a single fused KL32 concat3 dispatch.
+    } else if (rows >= 2U && rows <= 8U &&
+               try_hybrid_concat3_qkv_bm8(e, explicit_t)) {
+      // Q, K, V emitted directly via BM=8 hybrid NAX (0 concat_out, 0 split3).
     } else if (try_concat_qkv_nax(e, explicit_t)) {
       emit_split3(e, get("qkv_concat"), get("query"), get("key"), get("value"),
                   2U * q, kv, kv, explicit_t);
@@ -3967,6 +4056,28 @@ public:
     sig.u64(moe9_v3_enabled() ? 1ULL : 0ULL);
     sig.u64(moe9_swiglu_v3_enabled() ? 1ULL : 0ULL);
     sig.u64(mtp_concat4_bn16_t128_enabled(gpu_cores) ? 1ULL : 0ULL);
+    std::string s4_flags;
+    if (!affine_nax_concat4_bm8_enabled()) {
+      s4_flags += ".naxc4b0";
+    }
+    if (!affine_nax_inline_fwht_bm8_enabled()) {
+      s4_flags += ".naxfw0";
+    }
+    if (qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
+      s4_flags += ".idxbt0";
+    }
+    if (qwen4_index_env_enabled("OMLX_M5_DISABLE_MOE_DEDUP")) {
+      s4_flags += ".moedd0";
+    }
+    if (qwen4_index_env_enabled("OMLX_M5_ENABLE_MOE9_V3_T1")) {
+      s4_flags += ".m9v3t1";
+    }
+    if (qwen4_index_env_enabled("OMLX_M5_DISABLE_GDN_VERIFY_MEGA")) {
+      s4_flags += ".gdnvm0";
+    }
+    if (!s4_flags.empty()) {
+      sig.str(s4_flags);
+    }
     if (rope_yarn_enabled) {
       sig.str(".yarn1");
     }
@@ -3974,7 +4085,7 @@ public:
       sig.str(".decoupled");
       sig.u64(U64(effective_kv_capacity_tokens()));
     }
-    return ".mtp.v3." + sig.hex();
+    return ".mtp.v3." + sig.hex() + s4_flags;
   }
 
   SaveTrunkProfile compile_save_trunk(Ref trunk_buf, std::string_view tag) {
@@ -4146,30 +4257,34 @@ public:
       (void)e.dynamic(smp2, 5, srow_init);
       e.constant(smp2, 6, words({v, 1U, 1U, 0U}));
 
-      // Latch sampled draft token (+ seed chain_token & chain_hidden for d+1).
-      const MtpLatchParamsHost latch_p{
-          .hidden = trunk_width(),
-          .src_row = deferred_final_norm ? 0U : (step_rows - 1U),
-          .step_index = d,
-          .sampled_mode = 0U,
-          .write_chain = (d + 1U < k_draft) ? 1U : 0U,
-          .norm_from_sq = deferred_final_norm ? 1U : 0U,
-          .sq_slot = 1U,
-          .inv_k = 1.0F / float(h),
-          .eps = float(config.rms_norm_eps),
-          .w_off = norm_offsets.final_norm,
-      };
-      const U64 latch_w = (d + 1U < k_draft) ? U64(trunk_width()) : 1ULL;
-      Ref latch_src = config.is_qwen4_exp   ? get("mtp_hyper")
-                      : deferred_final_norm ? get("hidden")
-                                            : get("norm");
-      auto &lt = e.emit(
-          "mtp_forward", "omlx_m5_mtp_latch_chain_step", {.width = latch_w},
-          {.width = std::min<U64>(256ULL, latch_w)},
-          {get("sampled"), latch_src, direct(mtp_final_norm, trunk_width()),
-           get("rms_sq"), get("proposal_out"), get("chain_token"),
-           get("chain_hidden")});
-      e.dynamic(lt, 7, struct_bytes(latch_p));
+      // Seed chain_token & chain_hidden for step d + 1 (only when d + 1 < k_draft;
+      // final step reads directly from `sampled`, saving 1 dispatch + 1 barrier
+      // and avoiding latch_chain_step's 4-slot proposal_out cap at d == 4).
+      if (d + 1U < k_draft) {
+        const MtpLatchParamsHost latch_p{
+            .hidden = trunk_width(),
+            .src_row = deferred_final_norm ? 0U : (step_rows - 1U),
+            .step_index = d,
+            .sampled_mode = 0U,
+            .write_chain = 1U,
+            .norm_from_sq = deferred_final_norm ? 1U : 0U,
+            .sq_slot = 1U,
+            .inv_k = 1.0F / float(h),
+            .eps = float(config.rms_norm_eps),
+            .w_off = norm_offsets.final_norm,
+        };
+        const U64 latch_w = U64(trunk_width());
+        Ref latch_src = config.is_qwen4_exp   ? get("mtp_hyper")
+                        : deferred_final_norm ? get("hidden")
+                                              : get("norm");
+        auto &lt = e.emit(
+            "mtp_forward", "omlx_m5_mtp_latch_chain_step", {.width = latch_w},
+            {.width = std::min<U64>(256ULL, latch_w)},
+            {get("sampled"), latch_src, direct(mtp_final_norm, trunk_width()),
+             get("rms_sq"), get("proposal_out"), get("chain_token"),
+             get("chain_hidden")});
+        e.dynamic(lt, 7, struct_bytes(latch_p));
+      }
     }
     e.profile.capacity = c_fold;
     out.profile = e.finish(true);
@@ -4377,10 +4492,12 @@ public:
                                    slot_attn_pos, max_rows, false, unique_tag);
   }
 
+  static constexpr U32 kMaxPackedFoldTokens = 5U;
+
   PackedBatchProfile compile_packed_batch(const PackedBatchKey &skey) {
     const U32 B = U32(skey.slots.size());
     const U32 max_k = skey.max_k;
-    const U32 fold_cap = kMaxFoldTokens * B;
+    const U32 fold_cap = kMaxPackedFoldTokens * B;
     Fnv1a64 kh;
     kh.u64(B);
     kh.u64(max_k);
@@ -4415,11 +4532,11 @@ public:
       Ref slot_trunk_ref = sp.local_trunk_ref;
       if (spinquant_r1_cache) {
         Ref dst_slot = mtp_row_slice_ref(
-            pb_get("pb_slot_trunk_unrot"), b * kMaxFoldTokens, kMaxFoldTokens,
-            h);
+            pb_get("pb_slot_trunk_unrot"), b * kMaxPackedFoldTokens,
+            kMaxPackedFoldTokens, h);
         linear_spinquant_r1(e, spinquant_r1_cache->emb_unrot_w,
                             spinquant_r1_cache->emb_unrot_tw,
-                            sp.local_trunk_ref, dst_slot, kMaxFoldTokens);
+                            sp.local_trunk_ref, dst_slot, kMaxPackedFoldTokens);
         slot_trunk_ref = dst_slot;
       }
       const MtpStemNormsOffsetParamsHost stem_p{
@@ -4436,7 +4553,7 @@ public:
       };
       auto &sn = e.emit(
           "mtp_forward", "omlx_m5_mtp_stem_norms_offset",
-          {.width = 128U, .height = kMaxFoldTokens, .depth = 2U},
+          {.width = 128U, .height = kMaxPackedFoldTokens, .depth = 2U},
           {.width = 128U, .height = 1U, .depth = 1U},
           {get("embed_out"), slot_trunk_ref,
            sp.get("pending_trunk_normed"), pb_get("pb_chain_hidden"),
@@ -4481,7 +4598,7 @@ public:
           mtp_row_slice_ref(pb_get("pb_slot_key"), 5U * b, 5U, kv),
           mtp_row_slice_ref(pb_get("pb_slot_value"), 5U * b, 5U, kv),
           mtp_row_slice_ref(pb_get("pb_slot_mixer"), 5U * b, 5U, q), slot_pos,
-          kMaxFoldTokens, 0xFF000000U | b);
+          kMaxPackedFoldTokens, 0xFF000000U | b);
     }
     {
       const U64 grid_x = U64((q + 127U) / 128U) * 128U;
@@ -4557,18 +4674,20 @@ public:
       e.constant(smp2, 6, words({v, B, B, 0U}));
 
       const bool write_chain = (d + 1U < max_k);
-      const MtpLatchBatchParamsHost latch_p{
-          .batch_size = B,
-          .hidden = h,
-          .step_index = d,
-          .write_chain = write_chain ? 1U : 0U};
-      const U64 latch_w = write_chain ? U64((h + 255U) / 256U) * 256ULL : 1ULL;
-      auto &lt = e.emit("mtp_forward", "omlx_m5_mtp_latch_chain_batch",
-                        {.width = latch_w, .height = B},
-                        {.width = std::min<U64>(256ULL, latch_w), .height = 1U},
-                        {step_sampled, head_in, pb_get("pb_proposal_out"),
-                         pb_get("pb_chain_tokens"), pb_get("pb_chain_hidden")});
-      e.dynamic(lt, 5, struct_bytes(latch_p));
+      if (write_chain) {
+        const MtpLatchBatchParamsHost latch_p{
+            .batch_size = B,
+            .hidden = h,
+            .step_index = d,
+            .write_chain = 1U};
+        const U64 latch_w = U64((h + 255U) / 256U) * 256ULL;
+        auto &lt = e.emit("mtp_forward", "omlx_m5_mtp_latch_chain_batch",
+                          {.width = latch_w, .height = B},
+                          {.width = std::min<U64>(256ULL, latch_w), .height = 1U},
+                          {step_sampled, head_in, pb_get("pb_proposal_out"),
+                           pb_get("pb_chain_tokens"), pb_get("pb_chain_hidden")});
+        e.dynamic(lt, 5, struct_bytes(latch_p));
+      }
     };
 
     e.profile.capacity = B;
@@ -5073,7 +5192,7 @@ MetalSubmission MtpForward::seal_post_verify_frontier(
   if (committed_round_tokens.empty() ||
       committed_round_tokens.size() > kMaxFoldTokens) {
     throw std::invalid_argument(
-        "MtpForward::seal_post_verify_frontier requires 1..5 tokens");
+        "MtpForward::seal_post_verify_frontier requires 1..6 tokens");
   }
   if (p.unprimed_broken) {
     return {};
@@ -5460,7 +5579,7 @@ MetalSubmission MtpForward::fold_committed_only(
   auto &p = *impl_;
   const U32 c = U32(committed_tokens.size());
   if (c == 0U || c > kMaxFoldTokens) {
-    throw std::invalid_argument("MtpForward::fold_committed_only requires 1..5 tokens");
+    throw std::invalid_argument("MtpForward::fold_committed_only requires 1..6 tokens");
   }
   if (p.unprimed_broken) {
     return {};
@@ -5519,7 +5638,7 @@ MtpForward::prepare_propose(std::span<const std::uint32_t> committed_tokens,
   if (c == 0U || c > kMaxFoldTokens || draft_tokens == 0U ||
       draft_tokens > kMaxDraftTokens) {
     throw std::invalid_argument(
-        "MtpForward::prepare_propose requires c in 1..5 and draft_tokens in 1..4");
+        "MtpForward::prepare_propose requires c in 1..6 and draft_tokens in 1..5");
   }
   if (p.unprimed_broken) {
     throw std::logic_error("MtpForward state is unprimed");
@@ -5644,15 +5763,15 @@ DFlash2DraftResult MtpForward::finish_propose(
   result.draft_dispatches = result.submission.dispatch_count;
 
   const U32 k = prepared.draft_tokens;
-  const auto raw = p.get("proposal_out").buffer->read(0U, 8U * 4U);
+  const auto raw = p.get("sampled").buffer->read(0U, U64(k) * 8ULL);
   result.host_read_bytes += raw.size();
-  std::array<U32, 8> out_words{};
-  std::memcpy(out_words.data(), raw.data(), raw.size());
+  std::array<U32, kMaxDraftTokens * 2U> sampled_words{};
+  std::memcpy(sampled_words.data(), raw.data(), raw.size());
   for (U32 d = 0U; d < k; ++d) {
-    if ((out_words[4U + d] & 2U) != 0U) {
+    if ((sampled_words[2U * d + 1U] & 2U) != 0U) {
       throw std::runtime_error("nonfinite MTP draft logits");
     }
-    if (out_words[d] >= p.v) {
+    if (sampled_words[2U * d] >= p.v) {
       throw std::runtime_error("MTP draft token out of vocabulary bounds");
     }
   }
@@ -5675,7 +5794,7 @@ DFlash2DraftResult MtpForward::finish_propose(
   result.selection.tokens.resize(k);
   result.selection.steps.resize(k);
   for (U32 d = 0U; d < k; ++d) {
-    const auto tok = std::int32_t(out_words[d]);
+    const auto tok = std::int32_t(sampled_words[2U * d]);
     result.selection.tokens[d] = tok;
     SelectorStep step{.token = tok};
     if (!prepared.tokens_only) {
@@ -5710,7 +5829,7 @@ bool MtpForward::can_propose_packed_batch(
     return false;
   }
   return !impl_->config.is_qwen4_exp && batch_size >= 2U && batch_size <= 8U &&
-         (kMaxFoldTokens * batch_size) <= impl_->priming_cap;
+         (Impl::kMaxPackedFoldTokens * batch_size) <= impl_->priming_cap;
 }
 
 MtpPackedBatchResult MtpForward::propose_packed_batch(
@@ -5729,10 +5848,11 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
   std::array<U32, 8> cond_modes{};
   std::array<U32, 8> hist_before{};
   std::vector<U32> flat_tokens;
-  flat_tokens.reserve(U64(B) * kMaxFoldTokens);
+  flat_tokens.reserve(U64(B) * Impl::kMaxPackedFoldTokens);
   U32 total_fold = 0U;
   U32 max_k = 0U;
   bool any_probs = false;
+  bool any_exceeds_packed_fold = false;
 
   for (U32 b = 0U; b < B; ++b) {
     const auto &sl = slices[b];
@@ -5756,7 +5876,10 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
     const U32 k = sl.draft_tokens;
     if (c == 0U || c > kMaxFoldTokens || k == 0U || k > kMaxDraftTokens) {
       throw std::invalid_argument(
-          "MtpForward::propose_packed_batch requires c in 1..5 and k in 1..4");
+          "MtpForward::propose_packed_batch requires c in 1..6 and k in 1..5");
+    }
+    if (c > Impl::kMaxPackedFoldTokens) {
+      any_exceeds_packed_fold = true;
     }
     if (sp.unprimed_broken) {
       throw std::logic_error("MtpForward packed slot state is unprimed");
@@ -5794,6 +5917,53 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
     }
   }
 
+  // Packed scatter/gather Metal kernels use a 5-row per-slot stride; when any
+  // slot folds c == 6 tokens (d == 5 full acceptance), fall back transparently
+  // to a single batched ICB replay across the per-slot chain profiles.
+  if (any_exceeds_packed_fold) {
+    MtpPackedBatchResult fallback;
+    fallback.slot_results.resize(B);
+    std::vector<MtpPreparedProposal> preps;
+    preps.reserve(B);
+    std::vector<MetalIcbProfile *> icbs;
+    icbs.reserve(B);
+    bool all_icb = use_icb;
+    for (U32 b = 0U; b < B; ++b) {
+      const auto &sl = slices[b];
+      preps.push_back(sl.slot_mtp->prepare_propose(
+          sl.committed_tokens, sl.target_position, sl.draft_tokens, sl.sampling,
+          use_icb, sl.tokens_only));
+      if (preps.back().icb == nullptr) {
+        all_icb = false;
+      } else {
+        icbs.push_back(preps.back().icb);
+      }
+    }
+    if (all_icb) {
+      fallback.submission = p.context.replay_icb_batch(icbs);
+      for (U32 b = 0U; b < B; ++b) {
+        MetalSubmission sub = fallback.submission;
+        sub.timing.gpu_ms /= double(B);
+        sub.timing.wall_ms /= double(B);
+        sub.dispatch_count /= B;
+        fallback.slot_results[b] =
+            slices[b].slot_mtp->finish_propose(std::move(preps[b]), true, sub);
+      }
+    } else {
+      for (U32 b = 0U; b < B; ++b) {
+        fallback.slot_results[b] =
+            slices[b].slot_mtp->finish_propose(std::move(preps[b]), false);
+        fallback.submission.timing.gpu_ms +=
+            fallback.slot_results[b].submission.timing.gpu_ms;
+        fallback.submission.timing.wall_ms +=
+            fallback.slot_results[b].submission.timing.wall_ms;
+        fallback.submission.dispatch_count +=
+            fallback.slot_results[b].submission.dispatch_count;
+      }
+    }
+    return fallback;
+  }
+
   p.ensure_packed_workspace();
   auto &pb = p.acquire_packed_batch({std::move(slot_ptrs), max_k});
   auto &prof = pb.profile;
@@ -5809,7 +5979,7 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
     }
   }
 
-  const bool d0_dual_fc = p.use_fc_dual_bf16(kMaxFoldTokens * B);
+  const bool d0_dual_fc = p.use_fc_dual_bf16(Impl::kMaxPackedFoldTokens * B);
   for (U32 b = 0U; b < B; ++b) {
     const MtpStemNormsOffsetParamsHost stem_p{
         .hidden = p.h,
@@ -5926,10 +6096,10 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
     out.submission = p.context.execute_batch(calls);
   }
 
-  const auto raw_prop =
-      p.pb_get("pb_proposal_out").buffer->read(0U, U64(B) * 8U * 4U);
-  std::vector<U32> prop_words(U64(B) * 8U);
-  std::memcpy(prop_words.data(), raw_prop.data(), raw_prop.size());
+  const auto raw_sampled =
+      p.pb_get("pb_sampled").buffer->read(0U, U64(max_k) * B * 8ULL);
+  std::vector<U32> sampled_words(U64(max_k) * B * 2ULL);
+  std::memcpy(sampled_words.data(), raw_sampled.data(), raw_sampled.size());
 
   std::vector<U32> all_cids;
   std::vector<float> all_cscores;
@@ -5947,7 +6117,7 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
     std::memcpy(all_cscores.data(), raw_sc.data(), raw_sc.size());
   }
 
-  const std::size_t total_read_bytes = raw_prop.size() + compact_read_bytes;
+  const std::size_t total_read_bytes = raw_sampled.size() + compact_read_bytes;
   out.slot_results.resize(B);
   for (U32 b = 0U; b < B; ++b) {
     const auto &sl = slices[b];
@@ -5964,12 +6134,12 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
     res.draft_dispatches = res.submission.dispatch_count;
     res.host_read_bytes = (b == 0U) ? total_read_bytes : 0U;
 
-    const U32 prop_base = b * 8U;
     for (U32 d = 0U; d < k; ++d) {
-      if ((prop_words[prop_base + 4U + d] & 2U) != 0U) {
+      const U64 s_idx = (U64(d) * B + U64(b)) * 2ULL;
+      if ((sampled_words[s_idx + 1ULL] & 2U) != 0U) {
         throw std::runtime_error("nonfinite packed MTP draft logits");
       }
-      if (prop_words[prop_base + d] >= p.v) {
+      if (sampled_words[s_idx] >= p.v) {
         throw std::runtime_error(
             "packed MTP draft token out of vocabulary bounds");
       }
@@ -5980,7 +6150,8 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
     res.selection.tokens.resize(k);
     res.selection.steps.resize(k);
     for (U32 d = 0U; d < k; ++d) {
-      const auto tok = std::int32_t(prop_words[prop_base + d]);
+      const U64 s_idx = (U64(d) * B + U64(b)) * 2ULL;
+      const auto tok = std::int32_t(sampled_words[s_idx]);
       res.selection.tokens[d] = tok;
       SelectorStep step{.token = tok};
       if (!sl.tokens_only) {

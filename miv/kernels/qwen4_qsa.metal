@@ -31,9 +31,9 @@ inline float qwen4_inv_freq(float theta, uint j, uint half_dim) {
   return 1.0f / pow(theta, float(j) / float(half_dim));
 }
 
-inline bool qwen4_yarn_sincos(device const uchar *yarn_table, uint pos, uint j,
-                              uint rot_dim, float theta, thread float &cs,
-                              thread float &sn, thread float &mscale) {
+__attribute__((always_inline)) inline bool qwen4_yarn_sincos(
+    device const uchar *yarn_table, uint pos, uint j, uint rot_dim, float theta,
+    thread float &cs, thread float &sn, thread float &mscale) {
   mscale = 1.0f;
   if (yarn_table != nullptr) {
     const RopeYarnGpuHeader hdr =
@@ -174,6 +174,52 @@ inline void qsa_append_pool_row(device const bfloat *qk,
       }
     } else {
       pooled[dest + d] = a_bf;
+    }
+  }
+}
+
+// Compute a single pooled compressed block [blk_pos .. blk_pos + ratio - 1]
+// bit-exactly into TG SRAM (`dst[0..d-1]`) reading only committed `raw`
+// (`pk < p.start`) and read-only `qk` (`pk >= p.start`), enabling zero-spin,
+// race-free 1-dispatch multi-token indexing across T = 2..8.
+template <bool UseYarn>
+inline void qsa_pool_block_to_tg(device const bfloat *qk,
+                                 device const bfloat *kw,
+                                 device const bfloat *raw,
+                                 threadgroup bfloat *dst,
+                                 device const uchar *yarn_table,
+                                 constant QsaParams &p, uint blk_pos,
+                                 uint lane) {
+  float ss = 0.0f;
+  for (uint d = lane; d < p.d; d += 32u) {
+    const float v = qsa_fused_pool_val(qk, raw, blk_pos, d, p);
+    ss = fma(v, v, ss);
+  }
+  const float inv = precise::rsqrt(simd_sum(ss) / float(p.d) + p.eps);
+  const uint half_dim = p.rotary / 2u;
+  for (uint d = lane; d < p.d; d += 32u) {
+#pragma clang fp contract(off)
+    const float w_scale = 1.0f + float(kw[d]);
+    const bfloat a_bf =
+        bfloat(w_scale * (qsa_fused_pool_val(qk, raw, blk_pos, d, p) * inv));
+    if (d < p.rotary) {
+      const uint j = d % half_dim;
+      const uint k = d < half_dim ? d + half_dim : d - half_dim;
+      const float wk_scale = 1.0f + float(kw[k]);
+      const bfloat b_bf =
+          bfloat(wk_scale * (qsa_fused_pool_val(qk, raw, blk_pos, k, p) * inv));
+      float cs = 1.0f, sn = 0.0f, mscale = 1.0f;
+      if (qwen4_yarn_sincos(UseYarn ? yarn_table : nullptr, blk_pos, j,
+                            p.rotary, p.theta, cs, sn, mscale)) {
+        const bfloat c_bf = bfloat(cs * mscale);
+        const bfloat s_bf = bfloat(sn * mscale);
+        dst[d] = a_bf * c_bf + (d < half_dim ? -b_bf : b_bf) * s_bf;
+      } else {
+        const float a = float(a_bf), b = float(b_bf);
+        dst[d] = bfloat(a * cs + (d < half_dim ? -b : b) * sn);
+      }
+    } else {
+      dst[d] = a_bf;
     }
   }
 }
@@ -1652,8 +1698,8 @@ inline void qsa_index_query_head_to_tg(device const bfloat *qk,
                                        threadgroup bfloat *dst,
                                        device const uchar *yarn_table,
                                        constant QsaParams &p, uint head,
-                                       uint lane) {
-  const ulong base = ulong(head) * p.d;
+                                       uint lane, uint t = 0u) {
+  const ulong base = (ulong(t) * (p.nh + 1u) + ulong(head)) * p.d;
   float ss = 0.0f;
   for (uint d = lane; d < p.d; d += 32u) {
     const float v = float(qk[base + d]);
@@ -1671,7 +1717,7 @@ inline void qsa_index_query_head_to_tg(device const bfloat *qk,
       const float wk_scale = 1.0f + float(qw[k]);
       const bfloat b_bf = bfloat(wk_scale * (float(qk[base + k]) * inv));
       float cs = 1.0f, sn = 0.0f, mscale = 1.0f;
-      if (qwen4_yarn_sincos(UseYarn ? yarn_table : nullptr, p.start, j,
+      if (qwen4_yarn_sincos(UseYarn ? yarn_table : nullptr, p.start + t, j,
                             p.rotary, p.theta, cs, sn, mscale)) {
         const bfloat c_bf = bfloat(cs * mscale);
         const bfloat s_bf = bfloat(sn * mscale);
@@ -2983,6 +3029,188 @@ kernel void qwen4_index_t1_multi_fused_yarn(
       qk, q_weight, k_weight, raw, pooled, scores_u32, selected, done_buf,
       yarn_table, p, tg_q, hist_banks, tg_cand_val, tg_cand_cnt, sg_totals,
       sg_offsets, tg_meta, tid, lane, sg, g, tgs);
+}
+
+// Stage-4 P5b-3: 1-Dispatch Zero-Spin Multi-TG Fused T=1..8 Indexer:
+// - Grid = {multi_tgs * 256, T}, TG = {256}.
+// - TG (g.x == 0, g.y = t) appends raw[p.start + t] & pooled[blk] via
+//   qsa_append_pool_row (independent per row, 0 cross-row race) and scores any
+//   newly completed blocks b in [prior_blocks .. count_t - 1] locally via
+//   qsa_pool_block_to_tg into 256 B `tg_pv` (ZERO spin-wait, ZERO deadlock!).
+// - All TGs (g.x = 0..tgs.x-1, g.y = t) compute `tg_q[4*128]` locally in 1 KiB
+//   TG SRAM and score all already-committed blocks b in [0 .. prior_blocks - 1].
+// - Producer-only fan-in on cacheline-padded `done_buf[t * 32u]` (self-resets
+//   to 0u) elects the last TG of row `t` to run coherent(device) uint4 radix
+//   top-K selection into `selected + t * p.topk`.
+template <bool UseYarn>
+inline void qwen4_index_bt_multi_fused_impl(
+    device const bfloat *qk, device const bfloat *q_weight,
+    device const bfloat *k_weight, device bfloat *raw, device bfloat *pooled,
+    device atomic_uint *scores_u32, device uint *selected,
+    device atomic_uint *done_buf, device const uchar *yarn_table,
+    constant QsaParams &p, threadgroup bfloat *tg_q, threadgroup bfloat *tg_pv,
+    threadgroup atomic_uint (&hist_banks)[4][256],
+    threadgroup uint *tg_cand_val, threadgroup atomic_uint &tg_cand_cnt,
+    threadgroup uint (&sg_totals)[2][8], threadgroup uint (&sg_offsets)[2][8],
+    threadgroup uint *tg_meta, uint tid, uint lane, uint sg, uint3 g,
+    uint3 tgs) {
+  const uint t = g.y;
+  if (t >= p.rows)
+    return;
+  const uint count = (p.start + t + 1u) / p.ratio;
+  if (count <= p.topk) {
+    if (g.x == 0u && sg == 0u) {
+      qsa_append_pool_row<UseYarn>(qk, k_weight, raw, pooled, yarn_table, p, t,
+                                   lane);
+    }
+    return;
+  }
+
+  if (sg < 4u) {
+    qsa_index_query_head_to_tg<UseYarn>(qk, q_weight, tg_q + sg * 128u,
+                                        yarn_table, p, sg, lane, t);
+  }
+  if (g.x == 0u && sg == 4u) {
+    qsa_append_pool_row<UseYarn>(qk, k_weight, raw, pooled, yarn_table, p, t,
+                                 lane);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float div = precise::sqrt(float(p.d));
+  const uint l4 = lane * 4u;
+  const float4 q0 = float4(float(tg_q[0u + l4]), float(tg_q[1u + l4]),
+                           float(tg_q[2u + l4]), float(tg_q[3u + l4]));
+  const float4 q1 = float4(float(tg_q[128u + l4]), float(tg_q[129u + l4]),
+                           float(tg_q[130u + l4]), float(tg_q[131u + l4]));
+  const float4 q2 = float4(float(tg_q[256u + l4]), float(tg_q[257u + l4]),
+                           float(tg_q[258u + l4]), float(tg_q[259u + l4]));
+  const float4 q3 = float4(float(tg_q[384u + l4]), float(tg_q[385u + l4]),
+                           float(tg_q[386u + l4]), float(tg_q[387u + l4]));
+
+  const uint max_blocks_clean = p.max_blocks & 0x7FFFFFFFu;
+  device atomic_uint *row_u32 = scores_u32 + ulong(t) * max_blocks_clean;
+  const uint prior_blocks = p.start / p.ratio;
+
+  if (g.x == 0u && sg == 0u) {
+    for (uint b = prior_blocks; b < count; ++b) {
+      qsa_pool_block_to_tg<UseYarn>(qk, k_weight, raw, tg_pv, yarn_table, p,
+                                    b * p.ratio, lane);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const float4 pv = float4(float(tg_pv[l4]), float(tg_pv[l4 + 1u]),
+                               float(tg_pv[l4 + 2u]), float(tg_pv[l4 + 3u]));
+      const float4 d0 = q0 * pv;
+      const float4 d1 = q1 * pv;
+      const float4 d2 = q2 * pv;
+      const float4 d3 = q3 * pv;
+      float sum = max(simd_sum((d0.x + d0.y) + (d0.z + d0.w)), 0.0f);
+      sum += max(simd_sum((d1.x + d1.y) + (d1.z + d1.w)), 0.0f);
+      sum += max(simd_sum((d2.x + d2.y) + (d2.z + d2.w)), 0.0f);
+      sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
+      if (lane == 0u) {
+        atomic_store_explicit(&row_u32[b],
+                              as_type<uint>(precise::divide(sum, div)),
+                              memory_order_relaxed);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  const uint stride_b = tgs.x * 8u;
+  for (uint b = g.x * 8u + sg; b < prior_blocks; b += stride_b) {
+    const float4 pv = float4(reinterpret_cast<device const bfloat4 *>(
+        pooled + ulong(b) * 128ul)[lane]);
+    const float4 d0 = q0 * pv;
+    const float4 d1 = q1 * pv;
+    const float4 d2 = q2 * pv;
+    const float4 d3 = q3 * pv;
+    float sum = max(simd_sum((d0.x + d0.y) + (d0.z + d0.w)), 0.0f);
+    sum += max(simd_sum((d1.x + d1.y) + (d1.z + d1.w)), 0.0f);
+    sum += max(simd_sum((d2.x + d2.y) + (d2.z + d2.w)), 0.0f);
+    sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
+    if (lane == 0u) {
+      atomic_store_explicit(&row_u32[b],
+                            as_type<uint>(precise::divide(sum, div)),
+                            memory_order_relaxed);
+    }
+  }
+
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                      thread_scope_device);
+  threadgroup_barrier(mem_flags::mem_device);
+  if (tid == 0u) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                        thread_scope_device);
+    const uint done_slot = t * 32u; // 128-byte cacheline stride per row
+    const uint prev = atomic_fetch_add_explicit(&done_buf[done_slot], 1u,
+                                                memory_order_relaxed);
+    if (prev == tgs.x - 1u) {
+      atomic_store_explicit(&done_buf[done_slot], 0u, memory_order_relaxed);
+      tg_meta[0] = 1u;
+    } else {
+      tg_meta[0] = 0u;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tg_meta[0] == 0u)
+    return;
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                      thread_scope_device);
+
+  const bool use_fast_select = ((p.max_blocks & 0x80000000u) == 0u);
+  qsa_index_select_from_atomic_u32(
+      row_u32, selected + ulong(t) * p.topk, count, p.topk, use_fast_select,
+      hist_banks, tg_cand_val, tg_cand_cnt, sg_totals, sg_offsets, tg_meta, tid,
+      lane, sg);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_bt_multi_fused(
+    device const bfloat *qk, device const bfloat *q_weight,
+    device const bfloat *k_weight, device bfloat *raw, device bfloat *pooled,
+    device atomic_uint *scores_u32, device uint *selected,
+    device atomic_uint *done_buf, constant QsaParams &p,
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]],
+    uint3 tgs [[threadgroups_per_grid]]) {
+  threadgroup bfloat tg_q[512];
+  threadgroup bfloat tg_pv[128];
+  threadgroup atomic_uint hist_banks[4][256];
+  threadgroup uint tg_cand_val[512];
+  threadgroup atomic_uint tg_cand_cnt;
+  threadgroup uint sg_totals[2][8];
+  threadgroup uint sg_offsets[2][8];
+  threadgroup uint tg_meta[6];
+  qwen4_index_bt_multi_fused_impl<false>(
+      qk, q_weight, k_weight, raw, pooled, scores_u32, selected, done_buf,
+      nullptr, p, tg_q, tg_pv, hist_banks, tg_cand_val, tg_cand_cnt, sg_totals,
+      sg_offsets, tg_meta, tid, lane, sg, g, tgs);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_bt_multi_fused_yarn(
+    device const bfloat *qk, device const bfloat *q_weight,
+    device const bfloat *k_weight, device bfloat *raw, device bfloat *pooled,
+    device atomic_uint *scores_u32, device uint *selected,
+    device atomic_uint *done_buf, device const uchar *yarn_table,
+    constant QsaParams &p, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]],
+    uint3 tgs [[threadgroups_per_grid]]) {
+  threadgroup bfloat tg_q[512];
+  threadgroup bfloat tg_pv[128];
+  threadgroup atomic_uint hist_banks[4][256];
+  threadgroup uint tg_cand_val[512];
+  threadgroup atomic_uint tg_cand_cnt;
+  threadgroup uint sg_totals[2][8];
+  threadgroup uint sg_offsets[2][8];
+  threadgroup uint tg_meta[6];
+  qwen4_index_bt_multi_fused_impl<true>(
+      qk, q_weight, k_weight, raw, pooled, scores_u32, selected, done_buf,
+      yarn_table, p, tg_q, tg_pv, hist_banks, tg_cand_val, tg_cand_cnt,
+      sg_totals, sg_offsets, tg_meta, tid, lane, sg, g, tgs);
 }
 
 // Prep variant that also clears `done_buf[t] = 0u` so `qwen4_index_scores_select`

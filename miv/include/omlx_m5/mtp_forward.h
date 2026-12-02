@@ -44,13 +44,13 @@ struct MtpNormOffsets {
     const MaterializedWeightView *anchor_q_norm = nullptr,
     const MaterializedWeightView *anchor_k_norm = nullptr);
 
-// Pure host-side adaptive MTP depth controller (K in 0..4), ported from
+// Pure host-side adaptive MTP depth controller (K in 0..5), ported from
 // omlx/patches/mlx_lm_mtp/batch_generator.py::_DepthController with zero extra
 // GPU syncs. Supports fixed_depth mode for deterministic tests / spec_search=off.
 class MtpDepthController final {
 public:
-  static constexpr std::uint32_t kMaxSupportedDepth = 4;
-  static constexpr std::uint32_t kDefaultMaxDepth = 4;
+  static constexpr std::uint32_t kMaxSupportedDepth = 5;
+  static constexpr std::uint32_t kDefaultMaxDepth = 5;
   static constexpr std::uint32_t kMaxBatchSize = 8;
   static constexpr double kAlpha = 0.08;
   static constexpr double kTauMs = 400.0;
@@ -61,7 +61,7 @@ public:
   static constexpr double kProbeMargin = 1.15;
   static constexpr double kSpikeRatio = 2.0;
   static constexpr double kSpikeDamp = 0.25;
-  static constexpr double kDefaultMarginalMs = 7.0;
+  static constexpr double kDefaultMarginalMs = 0.95;
   static constexpr double kHysteresis = 1.03;
   static constexpr double kDefaultExitMargin = 1.05;
   static constexpr std::uint32_t kExitStreak = 16;
@@ -90,7 +90,7 @@ public:
 
 private:
   struct BatchTimingState {
-    std::uint32_t cur = 4;
+    std::uint32_t cur = kDefaultMaxDepth;
     std::array<std::optional<double>, kMaxSupportedDepth + 1> t{};
     std::array<double, kMaxSupportedDepth + 1> t_age{};
     std::uint32_t probe_left = 0;
@@ -115,7 +115,7 @@ private:
   void update_time(BatchTimingState &bs, std::uint32_t used,
                    double cycle_ms) noexcept;
 
-  std::uint32_t max_depth_ = 4;
+  std::uint32_t max_depth_ = kDefaultMaxDepth;
   bool fixed_depth_ = false;
   double marginal_ms_ = kDefaultMarginalMs;
   double exit_margin_ = kDefaultExitMargin;
@@ -188,14 +188,14 @@ struct MtpPreparedProposal {
 // Native checkpoint-embedded Qwen3.5/3.6/3.8 Lightning MTP head executor.
 // Shares target embedding_weight(), head_weight(), final_norm_weight(), and
 // trunk_hidden_buffer() with 0 B vocabulary duplication, and executes both the
-// committed history fold (c in 1..5) and chained draft steps (d = 1..K-1)
+// committed history fold (c in 1..6) and chained draft steps (d = 1..K-1)
 // inside ONE single Compute ICB submission.
 class MtpForward final {
 public:
   static constexpr std::uint32_t kDefaultMaxDraftTokens = 4;
-  static constexpr std::uint32_t kDefaultQwen4MaxDraftTokens = 3;
-  static constexpr std::uint32_t kMaxDraftTokens = 4;
-  static constexpr std::uint32_t kMaxFoldTokens = 5;
+  static constexpr std::uint32_t kDefaultQwen4MaxDraftTokens = 5;
+  static constexpr std::uint32_t kMaxDraftTokens = 5;
+  static constexpr std::uint32_t kMaxFoldTokens = 6;
 
   MtpForward(const MetalContext &context, const MaterializedModel &mtp_weights,
              QwenModelConfig config, std::uint32_t max_context,

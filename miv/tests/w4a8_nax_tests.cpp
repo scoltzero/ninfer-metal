@@ -4690,6 +4690,430 @@ Json test_p4c_concat4_bn16_t128(const MetalContext &ctx,
           {"passed", true}};
 }
 
+// ============================================================================
+// Test 10: Stage-4 P5b-1 & P5b-2 — BM=8 Hybrid 4-Output Direct-Dest NAX GEMM
+//          + Inline FWHT-64 & Inline Q8 xsum (<= 1 BF16 ULP, <= 16 KiB SRAM)
+// ============================================================================
+Json test_p5b_bm8_hybrid_concat4_and_inline_fwht(
+    const MetalContext &ctx, const std::filesystem::path &libs) {
+  const auto nax_path = libs / "omlx_m5_affine_nax.metallib";
+  require(std::filesystem::is_regular_file(nax_path),
+          "missing affine_nax metallib");
+  ctx.register_library({.key = "p5b.audit.affine_nax", .path = nax_path});
+
+  // 1. Audit PSO compilation & TG SRAM (<= 16,384 B, ICB-eligible) for all new P5b kernels
+  std::vector<std::string> p5b_fns{
+      "omlx_m5_affine_nax_hybrid_concat4_bm8_bns16_sk4",
+      "omlx_m5_affine_nax_hybrid_concat4_bm8_bns16_sk8",
+  };
+  for (const char *tag : {"mivfp4_e2m1", "mivfp4_gauss", "q8"}) {
+    for (U32 bns : {16u, 32u}) {
+      for (U32 sk : {1u, 2u, 4u, 8u}) {
+        p5b_fns.push_back(std::string("omlx_m5_affine_nax_") + tag +
+                          "_zram_bm8_bns" + std::to_string(bns) + "_sk" +
+                          std::to_string(sk) + "_fwht64");
+        if (std::string_view(tag) == "q8") {
+          p5b_fns.push_back(std::string("omlx_m5_affine_nax_q8_zram_bm8_bns") +
+                            std::to_string(bns) + "_sk" + std::to_string(sk));
+        }
+      }
+    }
+  }
+  Json pso_stats = Json::object();
+  U64 max_tg_sram = 0ULL;
+  for (const auto &fn : p5b_fns) {
+    const auto info = ctx.warmup_pipeline(
+        {.key = "p5b.audit." + fn,
+         .library_key = "p5b.audit.affine_nax",
+         .function_name = fn,
+         .variant = "fixed-qwen",
+         .support_indirect_command_buffers =
+             ctx.capabilities().profile.compute_icb_eligible});
+    require(info.static_threadgroup_memory_bytes <= 16384ULL,
+            "P5b kernel exceeds 16 KiB TG SRAM: " + fn + " (" +
+                std::to_string(info.static_threadgroup_memory_bytes) + " B)");
+    if (ctx.capabilities().profile.compute_icb_eligible) {
+      require(info.indirect_command_buffers_enabled,
+              "P5b kernel not ICB-eligible: " + fn);
+    }
+    max_tg_sram = std::max(max_tg_sram, info.static_threadgroup_memory_bytes);
+    pso_stats[fn] = {
+        {"max_tptg", info.max_threads_per_threadgroup},
+        {"tg_sram_bytes", info.static_threadgroup_memory_bytes},
+    };
+  }
+
+  ScopedEnv force_a10("OMLX_M5_FORCE_NAX_APPLE10", "1");
+  ScopedEnv clr_c4("OMLX_M5_DISABLE_NAX_CONCAT4_BM8", nullptr);
+  ScopedEnv clr_fw("OMLX_M5_DISABLE_NAX_INLINE_FWHT_BM8", nullptr);
+  ScopedEnv clr_zr("OMLX_M5_DISABLE_MIVFP4_ZRAM", nullptr);
+  ScopedEnv clr_sk("OMLX_M5_AFFINE_NAX_SK", nullptr);
+
+  auto bf16_ord = [](std::uint16_t u) -> std::int32_t {
+    if ((u & 0x7FFFu) == 0u) return 0;
+    return (u & 0x8000u) ? -std::int32_t(u & 0x7FFFu) : std::int32_t(u & 0x7FFFu);
+  };
+  auto check_bf16_vs_f32 = [&](std::span<const std::uint16_t> got,
+                               std::span<const float> ref_f32, U32 max_ulp,
+                               const std::string &tag,
+                               float abs_tol = 1e-4f) -> U32 {
+    require(got.size() == ref_f32.size(), tag + " size mismatch");
+    U32 worst = 0u;
+    double dot_gr = 0.0, ng = 0.0, nr = 0.0;
+    float max_abs = 0.0f;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      const float g = bf16_val(got[i]);
+      require(std::isfinite(g), tag + " nonfinite output at " + std::to_string(i));
+      const float r = ref_f32[i];
+      dot_gr += double(g) * double(r);
+      ng += double(g) * double(g);
+      nr += double(r) * double(r);
+      const float ae = std::abs(g - r);
+      max_abs = std::max(max_abs, ae);
+      const std::uint16_t rb = float_to_bf16(r);
+      const U32 d = U32(std::abs(bf16_ord(got[i]) - bf16_ord(rb)));
+      if (d > max_ulp && ae > abs_tol) {
+        throw std::runtime_error(tag + " ULP=" + std::to_string(d) +
+                                 " > " + std::to_string(max_ulp) + " at " +
+                                 std::to_string(i) + " got=" + std::to_string(g) +
+                                 " ref=" + std::to_string(r) +
+                                 " abs_err=" + std::to_string(ae));
+      }
+      if (ae > abs_tol) {
+        worst = std::max(worst, d);
+      }
+    }
+    if (ng > 1e-6 && nr > 1e-6) {
+      const double cos = dot_gr / std::sqrt(ng * nr);
+      require(cos >= 0.9999, tag + " cosine=" + std::to_string(cos) + " < 0.9999");
+    }
+    return worst;
+  };
+  auto check_bf16_vs_u16 = [&](std::span<const std::uint16_t> got,
+                               std::span<const std::uint16_t> ref_u16,
+                               U32 max_ulp, const std::string &tag) -> U32 {
+    require(got.size() == ref_u16.size(), tag + " size mismatch");
+    U32 worst = 0u;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      const float g = bf16_val(got[i]);
+      const float r = bf16_val(ref_u16[i]);
+      require(std::isfinite(g), tag + " nonfinite output at " + std::to_string(i));
+      const U32 d = U32(std::abs(bf16_ord(got[i]) - bf16_ord(ref_u16[i])));
+      if (d > max_ulp && std::abs(g - r) > 1e-4f) {
+        throw std::runtime_error(tag + " ULP=" + std::to_string(d) +
+                                 " > " + std::to_string(max_ulp) + " at " +
+                                 std::to_string(i) + " got=" + std::to_string(g) +
+                                 " ref=" + std::to_string(r));
+      }
+      if (std::abs(g - r) > 1e-4f) {
+        worst = std::max(worst, d);
+      }
+    }
+    return worst;
+  };
+
+  auto zero_buf = ctx.make_buffer(256);
+  zero_buf.write(std::vector<std::byte>(256));
+  const Ref zero_ref{&zero_buf, 0, zero_buf.size()};
+  U32 wid = 9600u;
+  U32 checks = 0u;
+  U32 worst_ulp_overall = 0u;
+
+  // 2. P5b-1: Hybrid 2..4-Output Direct-Dest BM=8 NAX GEMM (MIVFP4 + Q8)
+  //    Test GDN-like, QSA-like, mixed e2m1/gauss/q8, odd tails, small k < 4 groups,
+  //    2-part & 3-part, direct_ms (row-major sb) vs sb_tiled, SK=4 & SK=8, T=1..8!
+  struct HybridCase {
+    const char *name;
+    std::vector<U32> ns;
+    std::vector<U32> bits;
+    U32 k;
+    std::vector<U32> ts;
+    U32 seed;
+  };
+  const std::vector<HybridCase> hcases{
+      {"gdn_qkvz_ab", {256u, 128u, 48u, 48u}, {41u, 41u, 8u, 8u}, 512u, {2u, 4u, 6u, 8u}, 7100u},
+      {"qsa_qkv_idx", {384u, 64u, 64u, 80u}, {41u, 41u, 8u, 8u}, 512u, {2u, 3u, 5u, 8u}, 7200u},
+      {"mixed_odd_k576", {35u, 19u, 17u, 13u}, {40u, 41u, 8u, 40u}, 576u, {1u, 4u, 7u, 8u}, 7300u},
+      {"concat2_miv_q8", {64u, 48u}, {41u, 8u}, 512u, {4u, 6u}, 7400u},
+      {"concat3_mixed", {80u, 32u, 48u}, {40u, 41u, 8u}, 512u, {2u, 5u}, 7500u},
+  };
+
+  for (const auto &hc : hcases) {
+    constexpr U32 kMaxT = 8u;
+    std::vector<std::uint16_t> x_u16;
+    const auto x_f32 = make_activations(kMaxT, hc.k, hc.seed, x_u16);
+    auto x_buf = ctx.upload(std::as_bytes(std::span(x_u16)));
+    const Ref x_ref{&x_buf, 0, x_buf.size()};
+
+    std::vector<OwnedWeight> ws;
+    ws.reserve(hc.ns.size());
+    for (std::size_t i = 0; i < hc.ns.size(); ++i) {
+      if (hc.bits[i] == 41u) {
+        ws.push_back(make_mivfp4_weight(ctx, wid++, hc.ns[i], hc.k, hc.seed + U32(i) + 1u, true));
+      } else if (hc.bits[i] == 40u) {
+        ws.push_back(make_mivfp4_weight(ctx, wid++, hc.ns[i], hc.k, hc.seed + U32(i) + 1u, false));
+      } else {
+        ws.push_back(make_affine_weight(ctx, wid++, hc.ns[i], hc.k, 8u, 64u,
+                                        hc.seed + U32(i) + 1u, true, 16u, false, true, false));
+      }
+    }
+
+    for (const bool direct_ms : {true, false}) {
+      ScopedEnv dis_dms("OMLX_M5_DISABLE_MIVFP4_DIRECT_MS", direct_ms ? nullptr : "1");
+      AffineNaxCache cache;
+      for (const auto &w : ws) {
+        cache.register_weight(w.view, zero_ref);
+      }
+      cache.build(ctx, libs, zero_ref);
+
+      std::vector<const TiledAffineWeight *> tws;
+      for (const auto &w : ws) {
+        const auto *tw = cache.find(w.view.object_id);
+        require(tw != nullptr, std::string("p5b missing cache entry for ") + hc.name);
+        tws.push_back(tw);
+      }
+
+      // Check disable flag gates eligibility cleanly
+      {
+        ScopedEnv dis_c4("OMLX_M5_DISABLE_NAX_CONCAT4_BM8", "1");
+        Encoder edis(ctx, libs, 4u, "p5b.dis_check");
+        require(!affine_nax_hybrid_concat4_bm8_eligible(edis, tws),
+                "OMLX_M5_DISABLE_NAX_CONCAT4_BM8=1 failed to disable hybrid_concat4_bm8");
+      }
+
+      for (const U32 sk_req : {4u, 8u}) {
+        if (sk_req == 8u && (hc.k / 64u) < 8u) {
+          continue;
+        }
+        ScopedEnv sk_env("OMLX_M5_AFFINE_NAX_SK", std::to_string(sk_req).c_str());
+
+        constexpr U32 kPad = 16u;
+        std::vector<MetalBuffer> y_bufs;
+        std::vector<MetalBuffer> y_ref_bufs;
+        std::vector<Ref> y_refs;
+        std::vector<Ref> y_ref_refs;
+        y_bufs.reserve(hc.ns.size());
+        y_ref_bufs.reserve(hc.ns.size());
+        for (std::size_t i = 0; i < hc.ns.size(); ++i) {
+          y_bufs.push_back(ctx.make_buffer((U64(kMaxT) * hc.ns[i] + kPad) * 2ULL));
+          y_refs.push_back(Ref{&y_bufs.back(), 0, y_bufs.back().size()});
+          y_ref_bufs.push_back(ctx.make_buffer((U64(kMaxT) * hc.ns[i] + kPad) * 2ULL));
+          y_ref_refs.push_back(Ref{&y_ref_bufs.back(), 0, y_ref_bufs.back().size()});
+        }
+        auto xs_c4 = ctx.make_private_buffer(U64(kMaxT + 8u) * (hc.k / 64u) * 4ULL);
+        const Ref xs_c4_ref{&xs_c4, 0, xs_c4.size()};
+
+        // Dynamic rows capacity=8 ICB tested across every T in hc.ts!
+        Encoder e(ctx, libs, kMaxT,
+                  std::string("p5b.c4.") + hc.name + ".sk" + std::to_string(sk_req));
+        e.begin_stage("hybrid_concat4");
+        require(affine_nax_hybrid_concat4_bm8_eligible(e, tws),
+                std::string("p5b hybrid_concat4_bm8 ineligible for ") + hc.name);
+        linear_affine_nax_hybrid_concat4_bm8(e, tws, x_ref, y_refs);
+        auto prof = e.finish(true);
+        require(prof.plan.dispatch_count() == 1u,
+                "p5b hybrid_concat4_bm8 must emit exactly 1 dispatch (0 xsum, 0 split)");
+
+        // Per-part single-output GPU reference profile (separate linear_affine_nax per part)
+        Encoder e_sep(ctx, libs, kMaxT,
+                      std::string("p5b.c4.sep.") + hc.name + ".sk" + std::to_string(sk_req));
+        e_sep.begin_stage("sep_parts");
+        for (std::size_t i = 0; i < hc.ns.size(); ++i) {
+          linear_affine_nax(e_sep, *tws[i], x_ref, xs_c4_ref, y_ref_refs[i],
+                            kMaxT, 64u);
+        }
+        auto prof_sep = e_sep.finish(true);
+
+        for (const U32 live_t : hc.ts) {
+          for (std::size_t i = 0; i < hc.ns.size(); ++i) {
+            fill_sentinel_bf16(y_bufs[i], U64(kMaxT) * hc.ns[i] + kPad);
+            fill_sentinel_bf16(y_ref_bufs[i], U64(kMaxT) * hc.ns[i] + kPad);
+          }
+          submit_profile(ctx, prof, live_t, true);
+          submit_profile(ctx, prof_sep, live_t, true);
+          for (std::size_t i = 0; i < hc.ns.size(); ++i) {
+            check_tail_sentinel(y_bufs[i], U64(live_t) * hc.ns[i],
+                                U64(kMaxT) * hc.ns[i] + kPad,
+                                std::string(hc.name) + ".t" + std::to_string(live_t) +
+                                    ".p" + std::to_string(i));
+            const auto got = read_u16(y_bufs[i], U64(live_t) * hc.ns[i]);
+            const auto ref_gpu = read_u16(y_ref_bufs[i], U64(live_t) * hc.ns[i]);
+            // Exact BF16-MMA CPU reference: MIVFP4 unpacks weights to bfloat4 before
+            // NAX MMA; Q8 unpacks uint8 exactly into bfloat4 and applies FP32 scale+bias.
+            std::vector<float> w_mma = ws[i].ref_w;
+            if (hc.bits[i] != 8u) {
+              for (float &v : w_mma) {
+                v = bf16_val(float_to_bf16(v));
+              }
+            }
+            const auto ref_mma = cpu_linear_ref(x_f32, w_mma, live_t, hc.ns[i], hc.k);
+            // 1) Exact <= 1 BF16 ULP vs per-part GPU linear_affine_nax reference!
+            const U32 ug = check_bf16_vs_u16(
+                got, ref_gpu, 1u,
+                std::string("p5b_c4_gpu_") + hc.name + "_sk" + std::to_string(sk_req) +
+                    "_t" + std::to_string(live_t) + "_p" + std::to_string(i));
+            // 2) Exact <= 1 BF16 ULP & cosine >= 0.9999 vs BF16-MMA CPU reference!
+            const U32 uc = check_bf16_vs_f32(
+                got, ref_mma, 1u,
+                std::string("p5b_c4_cpu_") + hc.name + "_sk" + std::to_string(sk_req) +
+                    "_t" + std::to_string(live_t) + "_p" + std::to_string(i));
+            worst_ulp_overall = std::max({worst_ulp_overall, ug, uc});
+            ++checks;
+          }
+        }
+      }
+    }
+  }
+
+  // 3. P5b-2: Inline FWHT-64 (MIVFP4 e2m1/gauss + Q8) & Inline Q8 xsum (BM=8)
+  {
+    constexpr U32 kK = 512u;
+    constexpr U32 kN = 128u;
+    constexpr U32 kMaxT = 8u;
+    std::vector<std::uint16_t> x_u16;
+    const auto x_f32 = make_activations(kMaxT, kK, 7600u, x_u16);
+    auto x_buf = ctx.upload(std::as_bytes(std::span(x_u16)));
+    const Ref x_ref{&x_buf, 0, x_buf.size()};
+    std::vector<float> x_rot_cpu = x_f32;
+    fwht64_rows_cpu(x_rot_cpu, kMaxT, kK);
+    for (float &v : x_rot_cpu) {
+      v = bf16_val(float_to_bf16(v));
+    }
+
+    auto x_rot_buf = ctx.make_buffer(U64(kMaxT) * kK * 2ULL);
+    const Ref x_rot_ref{&x_rot_buf, 0, x_rot_buf.size()};
+    auto xs_buf = ctx.make_private_buffer(U64(kMaxT + 8u) * (kK / 64u) * 4ULL);
+    const Ref xs_ref{&xs_buf, 0, xs_buf.size()};
+    auto y_new_buf = ctx.make_buffer(U64(kMaxT) * kN * 2ULL);
+    auto y_ref_buf = ctx.make_buffer(U64(kMaxT) * kN * 2ULL);
+    const Ref y_new_ref{&y_new_buf, 0, y_new_buf.size()};
+    const Ref y_ref_ref{&y_ref_buf, 0, y_ref_buf.size()};
+
+    OwnedWeight w_e2m1 = make_mivfp4_weight(ctx, wid++, kN, kK, 7610u, false);
+    OwnedWeight w_gauss = make_mivfp4_weight(ctx, wid++, kN, kK, 7620u, true);
+    OwnedWeight w_q8 = make_affine_weight(ctx, wid++, kN, kK, 8u, 64u, 7630u,
+                                          true, 16u, false, true, false);
+    AffineNaxCache ac;
+    ac.register_weight(w_e2m1.view, zero_ref);
+    ac.register_weight(w_gauss.view, zero_ref);
+    ac.register_weight(w_q8.view, zero_ref);
+    ac.build(ctx, libs, zero_ref);
+
+    const std::array<std::pair<const char *, const OwnedWeight *>, 3> items{{
+        {"mivfp4_e2m1", &w_e2m1},
+        {"mivfp4_gauss", &w_gauss},
+        {"q8", &w_q8},
+    }};
+
+    for (const auto &[label, ow] : items) {
+      const auto *tw = ac.find(ow->view.object_id);
+      require(tw != nullptr, std::string("p5b2 missing cache ") + label);
+      for (const U32 sk : {1u, 2u, 4u, 8u}) {
+        ScopedEnv sk_env("OMLX_M5_AFFINE_NAX_SK", std::to_string(sk).c_str());
+        for (const U32 t_cur : {1u, 2u, 4u, 6u, 8u}) {
+          // (a) Inline FWHT-64: 1 dispatch vs disabled 2-dispatch + CPU H_64 ref
+          {
+            Encoder e_in(ctx, libs, t_cur,
+                         std::string("p5b2.fwht.in.") + label + ".sk" +
+                             std::to_string(sk) + ".t" + std::to_string(t_cur));
+            e_in.begin_stage("lin_fwht_inline");
+            linear_affine_nax_fwht64(e_in, *tw, x_ref, x_rot_ref, xs_ref,
+                                     y_new_ref, t_cur, 64u);
+            auto p_in = e_in.finish(true);
+            require(p_in.plan.dispatch_count() == 1u,
+                    std::string("p5b2 inline fwht64 must emit 1 dispatch for ") +
+                        label);
+            submit_profile(ctx, p_in, t_cur, true);
+
+            // Reference: disable inline FWHT -> 2 dispatches (emit_fwht64 + linear)
+            {
+              ScopedEnv dis_fw("OMLX_M5_DISABLE_NAX_INLINE_FWHT_BM8", "1");
+              Encoder e_rf(ctx, libs, t_cur,
+                           std::string("p5b2.fwht.ref.") + label + ".sk" +
+                               std::to_string(sk) + ".t" + std::to_string(t_cur));
+              e_rf.begin_stage("lin_fwht_ref");
+              linear_affine_nax_fwht64(e_rf, *tw, x_ref, x_rot_ref, xs_ref,
+                                       y_ref_ref, t_cur, 64u);
+              auto p_rf = e_rf.finish(true);
+              require(p_rf.plan.dispatch_count() == 2u,
+                      std::string("p5b2 disabled inline fwht64 must fall back to 2 dispatches for ") +
+                          label);
+              submit_profile(ctx, p_rf, t_cur, true);
+            }
+
+            const auto got = read_u16(y_new_buf, U64(t_cur) * kN);
+            const auto ref_gpu = read_u16(y_ref_buf, U64(t_cur) * kN);
+            std::vector<float> w_mma = ow->ref_w;
+            if (std::string_view(label) != "q8") {
+              for (float &v : w_mma) {
+                v = bf16_val(float_to_bf16(v));
+              }
+            }
+            const auto ref_cpu = cpu_linear_ref(x_rot_cpu, w_mma, t_cur, kN, kK);
+            const U32 ug = check_bf16_vs_u16(
+                got, ref_gpu, 1u,
+                std::string("p5b2_fwht_gpu_") + label + "_sk" +
+                    std::to_string(sk) + "_t" + std::to_string(t_cur));
+            const U32 uc = check_bf16_vs_f32(
+                got, ref_cpu, 1u,
+                std::string("p5b2_fwht_cpu_") + label + "_sk" +
+                    std::to_string(sk) + "_t" + std::to_string(t_cur));
+            worst_ulp_overall = std::max({worst_ulp_overall, ug, uc});
+            ++checks;
+          }
+
+          // (b) Q8 inline xsum (no fwht64): 1 dispatch vs disabled 2-dispatch (xsum + q8)
+          if (std::string_view(label) == "q8" && t_cur >= 2u) {
+            Encoder e_q8(ctx, libs, t_cur,
+                         std::string("p5b2.q8.in.sk") + std::to_string(sk) +
+                             ".t" + std::to_string(t_cur));
+            e_q8.begin_stage("q8_inline_xsum");
+            linear_affine_nax(e_q8, *tw, x_ref, xs_ref, y_new_ref, t_cur, 64u);
+            auto p_q8 = e_q8.finish(true);
+            require(p_q8.plan.dispatch_count() == 1u,
+                    "p5b2 q8_zram_bm8 must emit 1 dispatch (0 standalone xsum_g64)");
+            submit_profile(ctx, p_q8, t_cur, true);
+
+            {
+              ScopedEnv dis_fw("OMLX_M5_DISABLE_NAX_INLINE_FWHT_BM8", "1");
+              Encoder e_rf(ctx, libs, t_cur,
+                           std::string("p5b2.q8.ref.sk") + std::to_string(sk) +
+                               ".t" + std::to_string(t_cur));
+              e_rf.begin_stage("q8_ref_xsum");
+              linear_affine_nax(e_rf, *tw, x_ref, xs_ref, y_ref_ref, t_cur, 64u);
+              auto p_rf = e_rf.finish(true);
+              require(p_rf.plan.dispatch_count() == 2u,
+                      "p5b2 disabled q8_zram_bm8 must fall back to 2 dispatches (xsum + q8)");
+              submit_profile(ctx, p_rf, t_cur, true);
+            }
+
+            const auto got = read_u16(y_new_buf, U64(t_cur) * kN);
+            const auto ref_gpu = read_u16(y_ref_buf, U64(t_cur) * kN);
+            const auto ref_cpu = cpu_linear_ref(x_f32, ow->ref_w, t_cur, kN, kK);
+            const U32 ug = check_bf16_vs_u16(
+                got, ref_gpu, 1u,
+                std::string("p5b2_q8_gpu_sk") + std::to_string(sk) + "_t" +
+                    std::to_string(t_cur));
+            const U32 uc = check_bf16_vs_f32(
+                got, ref_cpu, 1u,
+                std::string("p5b2_q8_cpu_sk") + std::to_string(sk) + "_t" +
+                    std::to_string(t_cur));
+            worst_ulp_overall = std::max({worst_ulp_overall, ug, uc});
+            ++checks;
+          }
+        }
+      }
+    }
+  }
+
+  return {{"checks", checks},
+          {"max_tg_sram_bytes", max_tg_sram},
+          {"worst_bf16_ulp", worst_ulp_overall},
+          {"pso_count", p5b_fns.size()},
+          {"pso_stats", pso_stats},
+          {"passed", true}};
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -4729,6 +5153,8 @@ int main(int argc, char **argv) {
         test_p1_q8_fwht_and_qsa_concat4_t1(ctx, libs);
     report["p4c_concat4_bn16_t128"] =
         test_p4c_concat4_bn16_t128(ctx, libs);
+    report["p5b_bm8_hybrid_concat4_and_inline_fwht"] =
+        test_p5b_bm8_hybrid_concat4_and_inline_fwht(ctx, libs);
     report["all_passed"] = true;
     std::cout << report.dump(2) << "\n";
     return 0;
