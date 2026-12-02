@@ -902,10 +902,10 @@ Json test_depth_controller() {
   require(fixed.select_depth(5U) == 5U && !fixed.should_exit(),
           "fixed MtpDepthController must never mutate depth or exit");
 
-  // Adaptive controller (max_depth=5): warmup sweeps 5, 4, 3, 2, 1 and promotes
-  // to d=5 at high survival with Stage-4 fast marginal ~0.95 ms!
+  // Adaptive controller (max_depth=5): warmup sweeps 3, 4, 5 (zero wasted low-depth
+  // rounds!) and promotes to d=5 at high survival with Stage-4 fast marginal ~0.95 ms!
   MtpDepthController adaptive5(5U, false);
-  const std::array<U32, 5> expected_warmup5{5U, 4U, 3U, 2U, 1U};
+  const std::array<U32, 3> expected_warmup5{3U, 4U, 5U};
   for (std::size_t i = 0; i < expected_warmup5.size(); ++i) {
     const U32 d = adaptive5.select_depth(5U);
     require(d == expected_warmup5[i],
@@ -914,11 +914,16 @@ Json test_depth_controller() {
   }
   require(adaptive5.select_depth(5U) >= 3U && !adaptive5.should_exit(),
           "adaptive5 controller dropped unexpectedly right after warmup");
-  // Feed sustained 100% survival so EMA survival p_j climbs from prior 0.60 -> >0.95;
+  // Feed sustained 100% survival so EMA survival p_j climbs from prior 0.78 -> >0.95;
   // with Stage-4 marginal 0.95 ms (vs 8.0 ms base), controller must promote to K=5!
   for (U32 step = 0U; step < 60U; ++step) {
     const U32 d = adaptive5.select_depth(5U);
     require(d >= 1U, "100%-survival adaptive5 unexpectedly dropped to K=0");
+    adaptive5.observe(d, d, 8.0 + 0.95 * double(d), true);
+  }
+  while (adaptive5.is_probing()) {
+    const U32 d = adaptive5.select_depth(5U);
+    require(d >= 1U, "100%-survival adaptive5 probe dropped to K=0");
     adaptive5.observe(d, d, 8.0 + 0.95 * double(d), true);
   }
   require(adaptive5.select_depth(5U) == 5U && !adaptive5.should_exit(),
@@ -931,15 +936,40 @@ Json test_depth_controller() {
     const U32 acc = (step % 10U == 0U && d > 0U) ? (d - 1U) : d;
     adaptive5.observe(d, acc, 8.0 + 0.95 * double(d), true);
   }
+  while (adaptive5.is_probing()) {
+    const U32 d = adaptive5.select_depth(5U);
+    adaptive5.observe(d, d, 8.0 + 0.95 * double(d), true);
+  }
   const U32 settled_d = adaptive5.current_depth();
   require(settled_d >= 4U && settled_d <= 5U && !adaptive5.should_exit(),
           "adaptive5 failed to settle at d=4..5 under high survival, got " +
               std::to_string(settled_d));
 
-  // Adaptive controller: warmup sweeps 4, 3, 2, 1 with zero wasted K=0 steps on
+  // Cross-request determinism: on_new_request() must deterministically reset
+  // controller trajectory so repeated requests (--repeat 2) pick identical depths.
+  {
+    MtpDepthController req_det(5U, false);
+    auto run_traj = [&](U32 ctx_toks) {
+      req_det.on_new_request(ctx_toks);
+      std::vector<U32> seq;
+      for (U32 step = 0U; step < 24U; ++step) {
+        const U32 d = req_det.select_depth(5U);
+        seq.push_back(d);
+        const U32 acc = (step % 4U == 0U && d > 0U) ? (d - 1U) : d;
+        req_det.observe(d, acc, 11.5 + 0.95 * double(d), true);
+      }
+      return seq;
+    };
+    const auto traj0 = run_traj(89U);
+    const auto traj1 = run_traj(89U);
+    require(traj0 == traj1,
+            "on_new_request failed cross-request depth trajectory determinism");
+  }
+
+  // Adaptive controller (max_depth=4): warmup sweeps 3, 4 with zero wasted K=0/1/2 steps on
   // healthy high-acceptance streams, and never probes K=0 during stale explore.
   MtpDepthController adaptive(4U, false);
-  const std::array<U32, 4> expected_warmup{4U, 3U, 2U, 1U};
+  const std::array<U32, 2> expected_warmup{3U, 4U};
   for (std::size_t i = 0; i < expected_warmup.size(); ++i) {
     const U32 d = adaptive.select_depth(4U);
     require(d == expected_warmup[i],
@@ -958,7 +988,7 @@ Json test_depth_controller() {
   // Batch-size isolation: solo B=1 timing (28.5ms) must never pollute B=4 timing (~10ms).
   MtpDepthController batched(4U, false);
   batched.observe(4U, 4U, 28.5, true, /*batch_size=*/1U);
-  for (U32 d : {4U, 3U, 2U, 1U}) {
+  for (U32 d : {3U, 4U}) {
     const U32 sel = batched.select_depth(4U, /*batch_size=*/4U);
     require(sel == d, "B=4 warmup polluted by prior B=1 step");
     batched.observe(sel, sel, 8.5 + 0.4 * double(sel), true, /*batch_size=*/4U);

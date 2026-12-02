@@ -54,7 +54,7 @@ public:
   static constexpr std::uint32_t kMaxBatchSize = 8;
   static constexpr double kAlpha = 0.08;
   static constexpr double kTauMs = 400.0;
-  static constexpr double kProbePeriodMs = 1000.0;
+  static constexpr double kProbePeriodMs = 300.0;
   static constexpr double kProbePeriodMaxMs = 5000.0;
   static constexpr std::uint32_t kProbeLen = 4;
   static constexpr double kProbeDuty = 0.15;

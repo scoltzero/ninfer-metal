@@ -3371,10 +3371,10 @@ kernel void qwen4_hc_inject_prefill_q8(
 struct HcAllBtSmem {
   union {
     float p1a_ss[16];
-    float part[5][4][16];
-    float mix_sh[5][4][32];
+    float part[6][4][16];
+    float mix_sh[6][4][32];
   } sh;
-  uint act_packed_sh[5][320u / 2u];
+  uint act_packed_sh[6][320u / 2u];
 };
 
 inline __attribute__((always_inline)) bfloat2
@@ -3564,7 +3564,7 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
   constexpr uint GROUPS_S = H / GS;
   constexpr uint GROUPS_R = R / GS;
   constexpr uint NUM_BLKS = 80u;
-  constexpr uint MAX_ROWS = 5u;
+  constexpr uint MAX_ROWS = 6u;
 
   const uint tg = group.y;
   const uint num_tgs = p.num_tgs;
@@ -3677,7 +3677,7 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
       const uint rn = (r_blk & 3u) * 4u + dr;
       const bool do_inj_blk = (p.inject != 0u) && (r_blk < HC);
 
-      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
 
       for (uint it = 0u; it < 5u; ++it) {
         const uint g_loc = k_q * 10u + it * 2u + g_pair;
@@ -3740,6 +3740,10 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
           hc_all_bt_down_accum_coh<Mode>(x_dn + 4ul * K + g_off, lane16, dr,
                                          down_mivfp4, w0, w1, w2, w3, sc, bi,
                                          a4);
+        if (rows > 5u)
+          hc_all_bt_down_accum_coh<Mode>(x_dn + 5ul * K + g_off, lane16, dr,
+                                         down_mivfp4, w0, w1, w2, w3, sc, bi,
+                                         a5);
       }
 
       hc_all_bt_stage_dn(smem, 0u, dr, sgi, g_pair, k_l, a0);
@@ -3751,6 +3755,8 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
         hc_all_bt_stage_dn(smem, 3u, dr, sgi, g_pair, k_l, a3);
       if (rows > 4u)
         hc_all_bt_stage_dn(smem, 4u, dr, sgi, g_pair, k_l, a4);
+      if (rows > 5u)
+        hc_all_bt_stage_dn(smem, 5u, dr, sgi, g_pair, k_l, a5);
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       if (sgi == 0u && lane < rows * 2u) {
@@ -3774,7 +3780,7 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
       // pressure on the down loop, zero broadcast shuffles, reuses part[r][0].
       if (do_inj_blk) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float i0 = 0.0f, i1 = 0.0f, i2 = 0.0f, i3 = 0.0f, i4 = 0.0f;
+        float i0 = 0.0f, i1 = 0.0f, i2 = 0.0f, i3 = 0.0f, i4 = 0.0f, i5 = 0.0f;
         for (uint it = 0u; it < 5u; ++it) {
           const uint g_loc = k_q * 10u + it * 2u + g_pair;
           const uint g = s * GROUPS_S + g_loc;
@@ -3811,6 +3817,9 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
           if (rows > 4u)
             hc_all_bt_inj_accum_coh(hc_normed + 4ul * K + g_off, lane16, iw_h4,
                                     sci, bii, i4);
+          if (rows > 5u)
+            hc_all_bt_inj_accum_coh(hc_normed + 5ul * K + g_off, lane16, iw_h4,
+                                    sci, bii, i5);
         }
         hc_all_bt_stage_inj(smem, 0u, sgi, lane, i0);
         if (rows > 1u)
@@ -3821,6 +3830,8 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
           hc_all_bt_stage_inj(smem, 3u, sgi, lane, i3);
         if (rows > 4u)
           hc_all_bt_stage_inj(smem, 4u, sgi, lane, i4);
+        if (rows > 5u)
+          hc_all_bt_stage_inj(smem, 5u, sgi, lane, i5);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sgi == 0u && lane < rows) {
           float v = float(bfloat(hc_all_bt_sum16(smem, lane, 0u)));
@@ -3846,10 +3857,13 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
     const uint total_g = rows * GROUPS_R;
     for (uint rg = sgi; rg < total_g; rg += 16u) {
       const uint r_st =
-          (rg >= 20u) ? 4u
-                      : ((rg >= 15u) ? 3u
-                                     : ((rg >= 10u) ? 2u
-                                                    : ((rg >= 5u) ? 1u : 0u)));
+          (rg >= 25u)
+              ? 5u
+              : ((rg >= 20u)
+                     ? 4u
+                     : ((rg >= 15u) ? 3u
+                                    : ((rg >= 10u) ? 2u
+                                                   : ((rg >= 5u) ? 1u : 0u))));
       const uint g_st = rg - r_st * GROUPS_R;
       uint pk = atomic_load_explicit(
           &act_u32[ulong(r_st) * 160ul + g_st * 32u + lane],
@@ -3883,7 +3897,7 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
       const ulong tile_n = ulong(st * 160u) + ulong(h_sg_base >> 4u);
       const uint rn = (h_sg_base & 15u) + dh;
 
-      float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f;
+      float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f, u5 = 0.0f;
 
       for (uint g = 0u; g < GROUPS_R; ++g) {
         half4 w0, w1, w2, w3;
@@ -3939,6 +3953,9 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
           if (rows > 4u)
             hc_all_bt_up_accum_miv(smem.act_packed_sh[4], base_u, w0, w1, w2,
                                    w3, sc, u4);
+          if (rows > 5u)
+            hc_all_bt_up_accum_miv(smem.act_packed_sh[5], base_u, w0, w1, w2,
+                                   w3, sc, u5);
         } else if (Mode != 2) {
           hc_all_bt_up_accum_q8(smem.act_packed_sh[0], base_u, w0, w1, w2, w3,
                                 sc, bi, u0);
@@ -3954,6 +3971,9 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
           if (rows > 4u)
             hc_all_bt_up_accum_q8(smem.act_packed_sh[4], base_u, w0, w1, w2, w3,
                                   sc, bi, u4);
+          if (rows > 5u)
+            hc_all_bt_up_accum_q8(smem.act_packed_sh[5], base_u, w0, w1, w2, w3,
+                                  sc, bi, u5);
         }
       }
 
@@ -3975,6 +3995,10 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
         u4 += simd_shuffle_xor(u4, 1u);
         u4 += simd_shuffle_xor(u4, 2u);
       }
+      if (rows > 5u) {
+        u5 += simd_shuffle_xor(u5, 1u);
+        u5 += simd_shuffle_xor(u5, 2u);
+      }
 
       if (k_l == 0u) {
         hc_all_bt_stage_mix(hc_normed, smem, 0u, st, out_row, local_h, u0);
@@ -3986,6 +4010,8 @@ inline __attribute__((always_inline)) void hc_all_bt_t512_impl(
           hc_all_bt_stage_mix(hc_normed, smem, 3u, st, out_row, local_h, u3);
         if (rows > 4u)
           hc_all_bt_stage_mix(hc_normed, smem, 4u, st, out_row, local_h, u4);
+        if (rows > 5u)
+          hc_all_bt_stage_mix(hc_normed, smem, 5u, st, out_row, local_h, u5);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 

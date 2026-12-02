@@ -630,15 +630,18 @@ void MtpDepthController::reset_batch_state(BatchTimingState &bs) {
   bs.ms_explore = 0.0;
   bs.warmup.clear();
   if (!fixed_depth_) {
-    for (std::uint32_t d = max_depth_; d >= 1U; --d) {
+    const std::uint32_t start_d = (max_depth_ >= 3U) ? 3U : 1U;
+    for (std::uint32_t d = start_d; d <= max_depth_; ++d) {
       bs.warmup.push_back(d);
+    }
+    if (!bs.warmup.empty()) {
+      bs.cur = bs.warmup.front();
     }
   }
 }
 
 void MtpDepthController::reset() {
-  p_.fill(std::nullopt);
-  p_[0] = 0.6;
+  p_.fill(0.78);
   cycles_ = 0;
   exit_streak_ = 0;
   streak_spec_ = 0;
@@ -653,50 +656,11 @@ void MtpDepthController::on_new_request(std::uint32_t context_tokens) noexcept {
   if (fixed_depth_) {
     return;
   }
-  if (cycles_ == 0U) {
-    try {
-      reset();
-    } catch (...) {
-    }
-    last_context_tokens_ = context_tokens;
-    return;
+  try {
+    reset();
+  } catch (...) {
   }
-  p_.fill(std::nullopt);
-  p_[0] = 0.6;
-  exit_streak_ = 0;
-  streak_spec_ = 0;
-
-  const std::uint32_t lo_ctx = std::min(context_tokens, last_context_tokens_);
-  const std::uint32_t hi_ctx = std::max(context_tokens, last_context_tokens_);
-  const bool context_shifted =
-      context_tokens > 0U && last_context_tokens_ > 0U &&
-      ((hi_ctx - lo_ctx) >= 1024U || (hi_ctx >= 512U && hi_ctx >= lo_ctx * 2U));
-  if (context_tokens > 0U) {
-    last_context_tokens_ = context_tokens;
-  }
-  if (context_shifted) {
-    try {
-      for (auto &bs : batch_) {
-        reset_batch_state(bs);
-      }
-    } catch (...) {
-    }
-    return;
-  }
-  for (auto &bs : batch_) {
-    // Never carry an unverified K=0 baseline from an earlier request into a
-    // new request (a shorter-context t[0] would falsely trip speculation_losing).
-    bs.t[0].reset();
-    bs.t_age[0] = 0.0;
-    bs.probe_left = 0;
-    bs.ms_probe = 0.0;
-    bs.ms_explore = 0.0;
-    if (!bs.warmup.empty()) {
-      bs.cur = bs.warmup.front();
-    } else {
-      bs.cur = best_depth(bs);
-    }
-  }
+  last_context_tokens_ = context_tokens;
 }
 
 std::uint32_t
@@ -739,7 +703,7 @@ double MtpDepthController::p_eff(std::uint32_t j) const noexcept {
   while (idx > 0U && !p_[idx].has_value()) {
     --idx;
   }
-  return p_[idx].value_or(0.6);
+  return p_[idx].value_or(0.78);
 }
 
 double
@@ -933,12 +897,13 @@ void MtpDepthController::observe(std::uint32_t used, std::uint32_t accepted,
   ++cycles_;
   used = std::min(used, max_depth_);
   accepted = std::min(accepted, used);
+  const double alpha = (cycles_ <= 16U) ? 0.20 : kAlpha;
   for (std::uint32_t j = 0U; j < used; ++j) {
     if (!p_[j].has_value()) {
       p_[j] = p_eff(j);
     }
     const double hit = (j < accepted) ? 1.0 : 0.0;
-    p_[j] = (1.0 - kAlpha) * (*p_[j]) + kAlpha * hit;
+    p_[j] = (1.0 - alpha) * (*p_[j]) + alpha * hit;
     if (j >= accepted) {
       break;
     }
@@ -4066,8 +4031,8 @@ public:
     if (qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
       s4_flags += ".idxbt0";
     }
-    if (qwen4_index_env_enabled("OMLX_M5_DISABLE_MOE_DEDUP")) {
-      s4_flags += ".moedd0";
+    if (moe9_dedup_enabled()) {
+      s4_flags += ".moedd1";
     }
     if (qwen4_index_env_enabled("OMLX_M5_ENABLE_MOE9_V3_T1")) {
       s4_flags += ".m9v3t1";

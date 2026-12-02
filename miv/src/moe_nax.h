@@ -2325,8 +2325,12 @@ inline constexpr U32 kMoe9DedupSwigluThreads = 64u;
 inline constexpr U32 kMoe9DedupDownThreads = 256u;
 
 inline bool moe9_dedup_enabled() {
-  const char *env = std::getenv("OMLX_M5_DISABLE_MOE_DEDUP");
-  return !(env != nullptr && std::string_view(env) == "1");
+  if (const char *dis = std::getenv("OMLX_M5_DISABLE_MOE_DEDUP");
+      dis != nullptr && std::string_view(dis) == "1") {
+    return false;
+  }
+  const char *en = std::getenv("OMLX_M5_ENABLE_MOE_DEDUP");
+  return en != nullptr && std::string_view(en) == "1";
 }
 
 inline bool moe9_v3_t1_env_enabled() {
@@ -2490,17 +2494,23 @@ inline bool emit_moe9_router_qwen4_fused_bt(
       shared_gate_out.buffer != nullptr ? shared_gate_out : router_logits_out;
   const U32 num_r_tgs = (num_experts + 7u) / 8u;
   const U32 grid_x_tgs = (sg_mode != 0u) ? (num_r_tgs + 1u) : num_r_tgs;
-  const char *router_fn = "omlx_m5_moe9_router_qwen4_qmv_fused_bt";
-  if (r_mode == 1u && (sg_mode == 0u || sg_mode == 2u)) {
-    router_fn = "omlx_m5_moe9_router_qwen4_q8_pretiled_fused_bt";
-  } else if (r_mode == 2u && (sg_mode == 0u || sg_mode == 3u)) {
-    router_fn = "omlx_m5_moe9_router_qwen4_q8_rowsplit_fused_bt";
-  }
   const bool build_dedup = moe9_dedup_enabled() &&
                            moe_tg_done_buf.bytes >= kMoe9RouterDedupMinBytes &&
                            rows >= 2u && rows <= kMoe9DedupMaxRows &&
                            top_k >= 1u && top_k <= 11u &&
                            num_experts <= 512u && moe_slot <= 7u;
+  const char *router_fn = build_dedup
+                              ? "omlx_m5_moe9_router_qwen4_qmv_fused_dedup_bt"
+                              : "omlx_m5_moe9_router_qwen4_qmv_fused_bt";
+  if (r_mode == 1u && (sg_mode == 0u || sg_mode == 2u)) {
+    router_fn = build_dedup
+                    ? "omlx_m5_moe9_router_qwen4_q8_pretiled_fused_dedup_bt"
+                    : "omlx_m5_moe9_router_qwen4_q8_pretiled_fused_bt";
+  } else if (r_mode == 2u && (sg_mode == 0u || sg_mode == 3u)) {
+    router_fn = build_dedup
+                    ? "omlx_m5_moe9_router_qwen4_q8_rowsplit_fused_dedup_bt"
+                    : "omlx_m5_moe9_router_qwen4_q8_rowsplit_fused_bt";
+  }
   const U32 norm_dedup_word =
       (norm_topk_prob ? 1u : 0u) | (build_dedup ? 2u : 0u);
   const std::optional<U32> tok_w13 =

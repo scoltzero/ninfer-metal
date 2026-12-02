@@ -1839,10 +1839,12 @@ inline bool affine_nax_hybrid_concat4_bm8_eligible(
 
 inline U32 affine_nax_hybrid_concat4_bm8_sk(U32 k) {
   const U32 groups = k / 64u;
-  U32 sk = 4u;
+  U32 sk = (groups >= 8u) ? 8u : 4u;
   if (const char *env = std::getenv("OMLX_M5_AFFINE_NAX_SK")) {
     const U32 v = U32(std::strtoul(env, nullptr, 10));
-    if (v == 8u && groups >= 8u) {
+    if (v == 4u) {
+      sk = 4u;
+    } else if (v == 8u && groups >= 8u) {
       sk = 8u;
     }
   }

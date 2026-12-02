@@ -265,6 +265,12 @@ Json test_pso_sram_and_moe_schedulers(const MetalContext &ctx,
     for (const char *rfn : {"omlx_m5_moe9_router_qwen4_qmv_fused_bt",
                             "omlx_m5_moe9_router_qwen4_q8_pretiled_fused_bt",
                             "omlx_m5_moe9_router_qwen4_q8_rowsplit_fused_bt"}) {
+      (void)check_pso("moe_nax", rfn, 48, 128);
+    }
+    for (const char *rfn :
+         {"omlx_m5_moe9_router_qwen4_qmv_fused_dedup_bt",
+          "omlx_m5_moe9_router_qwen4_q8_pretiled_fused_dedup_bt",
+          "omlx_m5_moe9_router_qwen4_q8_rowsplit_fused_dedup_bt"}) {
       (void)check_pso("moe_nax", rfn, 2064, 128);
     }
     for (const char *cb : {"mivfp4_gauss_coloc", "mivfp4_e2m1_coloc"}) {
@@ -4193,7 +4199,13 @@ Json test_p5d_moe9_dedup_and_t1_crossover(const MetalContext &ctx,
   // Ensure deterministic toggle testing even when the test binary itself is
   // invoked under OMLX_M5_DISABLE_MOE_DEDUP=1 or OMLX_M5_ENABLE_MOE9_V3_T1=1.
   ScopedEnv clear_disable_dedup("OMLX_M5_DISABLE_MOE_DEDUP", nullptr);
+  ScopedEnv clear_enable_dedup("OMLX_M5_ENABLE_MOE_DEDUP", nullptr);
   ScopedEnv clear_enable_v3_t1("OMLX_M5_ENABLE_MOE9_V3_T1", nullptr);
+  require(!moe9_dedup_enabled(),
+          "moe9_dedup_enabled should default false (opt-in via OMLX_M5_ENABLE_MOE_DEDUP=1)");
+  ScopedEnv enable_dedup("OMLX_M5_ENABLE_MOE_DEDUP", "1");
+  require(moe9_dedup_enabled(),
+          "OMLX_M5_ENABLE_MOE_DEDUP=1 failed to enable moe9_dedup_enabled");
 
   require(std::filesystem::is_regular_file(libs / "omlx_m5_moe_nax.metallib"),
           "P5d test requires omlx_m5_moe_nax.metallib");
@@ -5256,9 +5268,15 @@ Json test_p5d_moe9_dedup_and_t1_crossover(const MetalContext &ctx,
   // Part D: Stage-3b #155 T=1 down_v2_r4 Crossover Check + Env Toggles
   // -------------------------------------------------------------------------
   {
-    require(moe9_dedup_enabled(), "moe9_dedup_enabled should default true");
+    require(moe9_dedup_enabled(),
+            "moe9_dedup_enabled should be true under OMLX_M5_ENABLE_MOE_DEDUP=1");
     require(!moe9_v3_t1_env_enabled(),
             "moe9_v3_t1_env_enabled should default false");
+    {
+      ScopedEnv env_e("OMLX_M5_ENABLE_MOE_DEDUP", nullptr);
+      require(!moe9_dedup_enabled(),
+              "moe9_dedup_enabled should default false when OMLX_M5_ENABLE_MOE_DEDUP unset");
+    }
     {
       ScopedEnv env_d("OMLX_M5_DISABLE_MOE_DEDUP", "1");
       ScopedEnv env_t1("OMLX_M5_ENABLE_MOE9_V3_T1", "1");

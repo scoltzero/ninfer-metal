@@ -9967,8 +9967,8 @@ public:
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
       key += ".idxbt0";
     }
-    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_MOE_DEDUP")) {
-      key += ".moedd0";
+    if (detail::forward::moe9_dedup_enabled()) {
+      key += ".moedd1";
     }
     if (detail::forward::env_flag_enabled("OMLX_M5_ENABLE_MOE9_V3_T1")) {
       key += ".m9v3t1";

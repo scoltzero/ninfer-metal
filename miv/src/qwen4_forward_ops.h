@@ -518,11 +518,11 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
         *inj_slot = next_inj;
       return;
     }
-    // Pulled-forward P5c (T = 2..5): 1-dispatch weight-reusing bt_t512
-    // eliminates 194 dispatches & 194 UltraFusion barriers on verify_t4 while
-    // loading down_w, inject_w, nw, and up_w ONCE across all rows in 1..5.
+    // Pulled-forward P5c (T = 2..6): 1-dispatch weight-reusing bt_t512
+    // eliminates 194 dispatches & 194 UltraFusion barriers on verify_t4..t6 while
+    // loading down_w, inject_w, nw, and up_w ONCE across all rows in 1..6.
     const U32 all_bt_tgs =
-        (t >= 2u && t <= 5u && (!deferred || hc_src.buffer != hc_dst.buffer) &&
+        (t >= 2u && t <= 6u && (!deferred || hc_src.buffer != hc_dst.buffer) &&
          hc_all_bt_enabled())
             ? hc_all_select_grid_tgs(silicon_tuning.gpu_cores)
             : 0u;

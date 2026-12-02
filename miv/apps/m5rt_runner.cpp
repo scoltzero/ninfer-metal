@@ -202,9 +202,11 @@ Options parse(int argc, char **argv) {
   if (o.spec_backend != "auto" && o.spec_backend != "none" &&
       o.spec_backend != "mtp" && o.spec_backend != "dflash2")
     throw std::invalid_argument("unsupported spec backend");
-  if (o.spec_backend == "mtp" && (o.draft_tokens < 0 || o.draft_tokens > 4))
+  if (o.spec_backend == "mtp" &&
+      (o.draft_tokens < 0 ||
+       o.draft_tokens > static_cast<std::int32_t>(kMaxMtpDraftTokens)))
     throw std::invalid_argument(
-        "MTP draft depth must be 1..4 or 0 for default");
+        "MTP draft depth must be 1..5 or 0 for default");
   if(o.spec_backend=="none" && o.draft_tokens)throw std::invalid_argument("none requires draft tokens 0");
   if(o.spec_backend=="dflash2" && (o.draft_tokens<1 || o.draft_tokens>7 || o.draft_artifact.empty() || o.draft_config.empty() || o.plan_only))
     throw std::invalid_argument("dflash2 requires D1-7 and artifact/config; plan-only remains AR");
@@ -351,7 +353,7 @@ int main(int argc, char **argv) {
     if (o.spec_backend == "mtp")
       load.speculative = {
           .backend = SpeculativeBackend::mtp,
-          .draft_tokens = std::uint32_t(o.draft_tokens ? o.draft_tokens : 3)};
+          .draft_tokens = std::uint32_t(o.draft_tokens)};
     if(o.spec_backend=="dflash2")load.path_overrides["draft_artifact"]=o.draft_artifact.string();
     if(o.batch_enabled)load.path_overrides["batch_mode"]="on";
     if(o.projection_prototype)load.path_overrides["batch_projection_prototype"]="on";

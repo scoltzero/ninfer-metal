@@ -752,9 +752,11 @@ void test_wave2b_mtp_depth_spec_and_priming_plan() {
   {
     MtpDepthController ctrl(3U, false);
     ctrl.on_new_request(128U);
-    // Warmup 3, 2, 1 with temporarily low acceptance so t[0] gets sampled at 25ms.
-    for (std::uint32_t d : {3U, 2U, 1U}) {
-      require(ctrl.select_depth(3U) == d, "warmup order mismatch");
+    // Warmup starts at d=3 (max_depth=3); 3 zero-acceptance rounds drive p_eff(0) < 0.45
+    // so t[0] gets sampled at 25ms.
+    require(ctrl.select_depth(3U) == 3U, "warmup order mismatch");
+    for (std::uint32_t step = 0U; step < 3U; ++step) {
+      const std::uint32_t d = ctrl.select_depth(3U);
       ctrl.observe(d, 0U, 28.0 + 3.0 * double(d), true);
     }
     if (ctrl.select_depth(3U) == 0U) {
@@ -800,7 +802,8 @@ void test_wave2b_mtp_depth_spec_and_priming_plan() {
     {
       MtpDepthController mid_ctrl(3U, false);
       mid_ctrl.on_new_request(1900U);
-      for (std::uint32_t d : {3U, 2U, 1U}) {
+      for (std::uint32_t step = 0U; step < 3U; ++step) {
+        const std::uint32_t d = mid_ctrl.select_depth(3U);
         mid_ctrl.observe(d, 0U, 28.0 + 3.0 * double(d), true);
       }
       require(mid_ctrl.select_depth(3U) == 0U, "expected t[0] warmup probe");

@@ -8877,7 +8877,7 @@ OMLX_M5_MOE9_MIVFP4_INSTANTIATE(mivfp4_gauss_untiled, 1u, false)
 // ============================================================================
 
 template <uint Codebook>
-__attribute__((always_inline)) inline void moe9_init_miv_lut2(threadgroup half2 *lut2, uint tid, uint tptg) {
+inline void moe9_init_miv_lut2(threadgroup half2 *lut2, uint tid, uint tptg) {
   for (uint idx = tid; idx < 256u; idx += tptg) {
     lut2[idx] = half2(
         half(omlx_m5_mivfp4_decode_unit_f32<Codebook>(idx & 0xFu)),
@@ -10783,7 +10783,7 @@ struct Moe9RouterQwen4BtParams {
   uint rows;               // word 13 (dynamic token patch word)
 };
 
-__attribute__((always_inline)) inline void moe9_qwen4_route_from_atomic_u32(
+inline void moe9_qwen4_route_from_atomic_u32(
     device atomic_uint *logits_u32,
     device atomic_uint *ids,
     device bfloat *weights,
@@ -10791,38 +10791,35 @@ __attribute__((always_inline)) inline void moe9_qwen4_route_from_atomic_u32(
     uint top_k,
     uint norm_topk_prob,
     uint lane) {
-  // Zero-stack bit-exact qwen4_route_row using uint4 SSA registers (0 B spill!)
+  // Zero-stack bit-exact qwen4_route_row: 16 loads, 16 exp()s, 0 B spill!
+  float values[16];
   float hi = -INFINITY;
+  #pragma clang loop unroll(full)
   for (uint j = 0u; j < 16u; ++j) {
     const uint id = j * 32u + lane;
     if (id < num_experts) {
       const uint u = atomic_load_explicit(&logits_u32[id >> 1u], memory_order_relaxed);
       const ushort raw = (id & 1u) == 0u ? ushort(u & 0xFFFFu) : ushort(u >> 16u);
-      hi = max(hi, float(as_type<bfloat>(raw)));
+      values[j] = float(as_type<bfloat>(raw));
+    } else {
+      values[j] = -INFINITY;
     }
+    hi = max(hi, values[j]);
   }
   hi = simd_max(hi);
   float total = 0.0f;
+  #pragma clang loop unroll(full)
   for (uint j = 0u; j < 16u; ++j) {
-    const uint id = j * 32u + lane;
-    if (id < num_experts) {
-      const uint u = atomic_load_explicit(&logits_u32[id >> 1u], memory_order_relaxed);
-      const ushort raw = (id & 1u) == 0u ? ushort(u & 0xFFFFu) : ushort(u >> 16u);
-      total += exp(float(as_type<bfloat>(raw)) - hi);
-    }
+    values[j] = exp(values[j] - hi);
+    total += values[j];
   }
   total = simd_sum(total);
   uint4 pk0 = uint4(0u), pk1 = uint4(0u), pk2 = uint4(0u), pk3 = uint4(0u);
   #pragma clang loop unroll(full)
   for (uint j = 0u; j < 16u; ++j) {
     const uint id = j * 32u + lane;
-    uint pv = 0u;
-    if (id < num_experts) {
-      const uint u = atomic_load_explicit(&logits_u32[id >> 1u], memory_order_relaxed);
-      const ushort raw = (id & 1u) == 0u ? ushort(u & 0xFFFFu) : ushort(u >> 16u);
-      const uint bf = uint(as_type<ushort>(bfloat(exp(float(as_type<bfloat>(raw)) - hi) / total)));
-      pv = (bf << 16u) | (id + 1u);
-    }
+    const uint bf = uint(as_type<ushort>(bfloat(values[j] / total)));
+    const uint pv = id < num_experts ? ((bf << 16u) | (id + 1u)) : 0u;
     if (j == 0u) pk0.x = pv;
     else if (j == 1u) pk0.y = pv;
     else if (j == 2u) pk0.z = pv;
@@ -11008,8 +11005,8 @@ kernel void omlx_m5_moe9_build_dedup_table_bt(
 }
 
 // SPEC_MODE: 0=general, 1=fast pretiled Q8 (r_mode==1, sg_mode==0||2), 2=fast rowsplit Q8 (r_mode==2, sg_mode==0||3)
-template <uint SPEC_MODE>
-__attribute__((always_inline)) inline void moe9_router_qwen4_fused_bt_impl(
+template <uint SPEC_MODE, bool BuildDedup = false>
+inline void moe9_router_qwen4_fused_bt_impl(
     device const bfloat *x,
     device const uchar *r_codes,
     device const uchar *r_aux0,
@@ -11218,31 +11215,35 @@ __attribute__((always_inline)) inline void moe9_router_qwen4_fused_bt_impl(
             route_ids_out + ulong(b) * p.top_k,
             route_scores_out + ulong(b) * p.top_k,
             p.num_experts, p.top_k, p.norm_topk_prob & 1u, lane);
-        if ((p.norm_topk_prob & 2u) != 0u) {
-          const uint dedup_ctr_idx = 64u + p.moe_slot;
-          uint is_dedup_last = 0u;
-          if (lane == 0u) {
-            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
-                                thread_scope_device);
-            if (atomic_fetch_add_explicit(&moe_tg_done_buf[dedup_ctr_idx], 1u,
-                                          memory_order_acq_rel,
-                                          mem_flags::mem_device) ==
-                (p.rows - 1u)) {
-              is_dedup_last = 1u;
-            }
-          }
-          is_dedup_last = simd_broadcast_first(is_dedup_last);
-          if (is_dedup_last != 0u) {
-            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
-                                thread_scope_device);
+        if constexpr (BuildDedup) {
+          if ((p.norm_topk_prob & 2u) != 0u) {
+            const uint dedup_ctr_idx = 64u + p.moe_slot;
+            uint is_dedup_last = 0u;
             if (lane == 0u) {
-              atomic_store_explicit(&moe_tg_done_buf[dedup_ctr_idx], 0u,
-                                    memory_order_relaxed);
+              atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                                  thread_scope_device);
+              if (atomic_fetch_add_explicit(&moe_tg_done_buf[dedup_ctr_idx], 1u,
+                                            memory_order_acq_rel,
+                                            mem_flags::mem_device) ==
+                  (p.rows - 1u)) {
+                is_dedup_last = 1u;
+              }
             }
-            moe9_build_dedup_table_sg0(
-                route_ids_out, &moe_tg_done_buf[128u],
-                tg_dedup, p.rows, p.top_k, p.num_experts, lane);
+            is_dedup_last = simd_broadcast_first(is_dedup_last);
+            if (is_dedup_last != 0u) {
+              atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                                  thread_scope_device);
+              if (lane == 0u) {
+                atomic_store_explicit(&moe_tg_done_buf[dedup_ctr_idx], 0u,
+                                      memory_order_relaxed);
+              }
+              moe9_build_dedup_table_sg0(
+                  route_ids_out, &moe_tg_done_buf[128u],
+                  tg_dedup, p.rows, p.top_k, p.num_experts, lane);
+            }
           }
+        } else {
+          (void)tg_dedup;
         }
       }
     }
@@ -11340,8 +11341,35 @@ __attribute__((always_inline)) inline void moe9_router_qwen4_fused_bt_impl(
       uint sg [[simdgroup_index_in_threadgroup]],                               \
       uint3 tg [[threadgroup_position_in_grid]]) {                              \
     threadgroup float tg_sg[4];                                                 \
+    moe9_router_qwen4_fused_bt_impl<SPEC_MODE, false>(                          \
+        x, r_codes, r_aux0, r_aux1, sg_codes, sg_aux0, sg_aux1,                 \
+        router_logits_u32, route_ids_out, route_scores_out, shared_gate_out,    \
+        moe_tg_done_buf, tg_sg, nullptr, p, tid, lane, sg, tg);                 \
+  }
+
+#define OMLX_M5_MOE9_ROUTER_QWEN4_DEDUP_INSTANTIATE(NAME, SPEC_MODE)            \
+  [[max_total_threads_per_threadgroup(128)]]                                    \
+  kernel void NAME(                                                             \
+      device const bfloat *x [[buffer(0)]],                                     \
+      device const uchar *r_codes [[buffer(1)]],                                \
+      device const uchar *r_aux0 [[buffer(2)]],                                 \
+      device const uchar *r_aux1 [[buffer(3)]],                                 \
+      device const uchar *sg_codes [[buffer(4)]],                               \
+      device const uchar *sg_aux0 [[buffer(5)]],                                \
+      device const uchar *sg_aux1 [[buffer(6)]],                                \
+      device atomic_uint *router_logits_u32 [[buffer(7)]],                      \
+      device atomic_uint *route_ids_out [[buffer(8)]],                          \
+      device bfloat *route_scores_out [[buffer(9)]],                            \
+      device bfloat *shared_gate_out [[buffer(10)]],                            \
+      device atomic_uint *moe_tg_done_buf [[buffer(11)]],                       \
+      constant Moe9RouterQwen4BtParams &p [[buffer(12)]],                       \
+      uint tid [[thread_index_in_threadgroup]],                                 \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup float tg_sg[4];                                                 \
     threadgroup uint tg_dedup[512];                                             \
-    moe9_router_qwen4_fused_bt_impl<SPEC_MODE>(                                 \
+    moe9_router_qwen4_fused_bt_impl<SPEC_MODE, true>(                           \
         x, r_codes, r_aux0, r_aux1, sg_codes, sg_aux0, sg_aux1,                 \
         router_logits_u32, route_ids_out, route_scores_out, shared_gate_out,    \
         moe_tg_done_buf, tg_sg, tg_dedup, p, tid, lane, sg, tg);                \
@@ -11350,7 +11378,11 @@ __attribute__((always_inline)) inline void moe9_router_qwen4_fused_bt_impl(
 OMLX_M5_MOE9_ROUTER_QWEN4_INSTANTIATE(omlx_m5_moe9_router_qwen4_qmv_fused_bt, 0u)
 OMLX_M5_MOE9_ROUTER_QWEN4_INSTANTIATE(omlx_m5_moe9_router_qwen4_q8_pretiled_fused_bt, 1u)
 OMLX_M5_MOE9_ROUTER_QWEN4_INSTANTIATE(omlx_m5_moe9_router_qwen4_q8_rowsplit_fused_bt, 2u)
+OMLX_M5_MOE9_ROUTER_QWEN4_DEDUP_INSTANTIATE(omlx_m5_moe9_router_qwen4_qmv_fused_dedup_bt, 0u)
+OMLX_M5_MOE9_ROUTER_QWEN4_DEDUP_INSTANTIATE(omlx_m5_moe9_router_qwen4_q8_pretiled_fused_dedup_bt, 1u)
+OMLX_M5_MOE9_ROUTER_QWEN4_DEDUP_INSTANTIATE(omlx_m5_moe9_router_qwen4_q8_rowsplit_fused_dedup_bt, 2u)
 #undef OMLX_M5_MOE9_ROUTER_QWEN4_INSTANTIATE
+#undef OMLX_M5_MOE9_ROUTER_QWEN4_DEDUP_INSTANTIATE
 
 // 512 experts, 4 independent assignment chunks + parallel SIMD prefix sum.
 // 8.06 KiB of static TG memory (<= 10 KiB); preserves exact ascending token order.

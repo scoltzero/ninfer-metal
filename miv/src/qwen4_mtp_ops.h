@@ -526,10 +526,10 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
         mtp_hc_inj_slot_ = next_inj;
       return;
     }
-    // Pulled-forward P5c (MTP fold c in 2..5): 1-dispatch weight-reusing
+    // Pulled-forward P5c (MTP fold c in 2..6): 1-dispatch weight-reusing
     // bt_t512 eliminates 3..6 dispatches & barriers per MTP fold step!
     const U32 all_bt_tgs =
-        (rows >= 2u && rows <= 5u && mtp_hc_all_bt_enabled())
+        (rows >= 2u && rows <= 6u && mtp_hc_all_bt_enabled())
             ? mtp_hc_all_select_grid_tgs(gpu_cores)
             : 0u;
     if (all_bt_tgs > 0u && (any_mivfp4 ? mtp_hc_all_mivfp4_bt_t512_eligible()
