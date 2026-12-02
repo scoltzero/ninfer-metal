@@ -3899,6 +3899,379 @@ Json test_p31_nax_kernels_and_profiler(const MetalContext &ctx,
   return {{"checks", checks}, {"passed", true}};
 }
 
+// ============================================================================
+// 9. P1: Q8 + FWHT-64 T=1 Specialization & 4-Way QSA (q,k,v,index_qk_proj)
+//    concat4_hybrid_r4_t1 (0-ULP exact + 0 B static SRAM)
+// ============================================================================
+OwnedWeight make_mivfp4_gauss_weight(const MetalContext &ctx, U32 obj_id, U32 n,
+                                     U32 k, U32 seed) {
+  OwnedWeight w;
+  const U32 bn = affine_nax_bn(n);
+  const U32 padded_n = ((n + bn - 1u) / bn) * bn;
+  const U32 groups = k / 64u;
+  w.view = {.object_id = obj_id,
+            .name = "p1.mivfp4_gauss." + std::to_string(obj_id),
+            .format = "mivfp4_gauss_g64_s16_v1",
+            .layout = "mivfp4_nax_lane_g64_v2",
+            .parent_shape = {n, k},
+            .padded_k = k,
+            .row_count = n,
+            .in_features = k,
+            .input_transform = "none"};
+  std::vector<std::uint8_t> nax_codes(U64(padded_n / bn) * groups * bn * 32ULL,
+                                      0u);
+  std::vector<std::uint32_t> nax_ms(U64(groups) * padded_n, 0u);
+  w.ref_w.resize(U64(n) * k, 0.0f);
+
+  auto decode_gauss_unit = [](U32 nib) -> float {
+    const U32 m = nib & 7u;
+    const U32 mag = m + ((0xB7532100u >> (m * 4u)) & 0xFu);
+    return (nib & 8u) ? -float(mag) : float(mag);
+  };
+  auto pi64_col = [](U32 off) -> U32 {
+    const U32 s = (off >> 4u) & 3u;
+    const U32 q = (off >> 2u) & 3u;
+    const U32 c = off & 3u;
+    return (q << 4u) | (s << 2u) | c;
+  };
+
+  for (U32 r = 0; r < n; ++r) {
+    const U32 tn = r / bn;
+    const U32 rn = r % bn;
+    for (U32 g = 0; g < groups; ++g) {
+      const float super_sc =
+          0.0005f * float(1u + ((r * 3u + g * 7u + seed) % 7u));
+      const std::uint16_t sg_bf = float_to_bf16(super_sc);
+      const float sg_val = bf16_val(sg_bf);
+      U32 hi16 = 0u;
+      std::array<U32, 4> us{};
+      for (U32 s = 0; s < 4u; ++s) {
+        us[s] = 1u + ((r * 5u + g * 11u + s * 3u + seed) % 7u);
+        hi16 |= (us[s] & 0xFu) << (s * 4u);
+      }
+      nax_ms[U64(g) * padded_n + r] = U32(sg_bf) | (hi16 << 16u);
+      const U64 tile_idx = U64(tn) * groups + g;
+      auto *dst = nax_codes.data() + tile_idx * bn * 32ULL + rn * 32ULL;
+      for (U32 off = 0; off < 64u; ++off) {
+        const U32 nib = (r * 7u + g * 13u + off * 11u + seed * 17u) & 0xFu;
+        const U32 p_off = pi64_col(off);
+        dst[p_off >> 1u] |= std::uint8_t((nib & 0xFu) << ((p_off & 1u) * 4u));
+        w.ref_w[U64(r) * k + g * 64u + off] =
+            sg_val * float(us[off >> 4u]) * decode_gauss_unit(nib);
+      }
+    }
+  }
+  w.add_plane(ctx, "nax_codes", nax_codes.data(), nax_codes.size(), 32u);
+  w.add_plane(ctx, "nax_ms", nax_ms.data(), nax_ms.size() * 4ULL,
+              U64(padded_n) * 4ULL);
+  return w;
+}
+
+Json test_p1_q8_fwht_and_qsa_concat4_t1(const MetalContext &ctx,
+                                        const std::filesystem::path &libs) {
+  const auto row_exact_path = libs / "omlx_m5_row_exact.metallib";
+  require(std::filesystem::is_regular_file(row_exact_path),
+          "missing row_exact metallib");
+  ctx.register_library({.key = "p1.audit.row_exact", .path = row_exact_path});
+
+  U32 checks = 0u;
+  U64 r4_sram = 0, r2_sram = 0, c4_sram = 0;
+  {
+    const auto p_r4 = ctx.warmup_pipeline(
+        {.key = "p1.pso.q8_bn16_r4_fwht_t1",
+         .library_key = "p1.audit.row_exact",
+         .function_name = "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_fwht_t1",
+         .support_indirect_command_buffers = true});
+    const auto p_r2 = ctx.warmup_pipeline(
+        {.key = "p1.pso.q8_bn16_r2_fwht_t1",
+         .library_key = "p1.audit.row_exact",
+         .function_name = "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_fwht_t1",
+         .support_indirect_command_buffers = true});
+    const auto p_c4 = ctx.warmup_pipeline(
+        {.key = "p1.pso.mivfp4_gauss_concat4_hybrid_r4_t1",
+         .library_key = "p1.audit.row_exact",
+         .function_name =
+             "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r4_t1",
+         .support_indirect_command_buffers = true});
+    require(p_r4.max_threads_per_threadgroup >= 64ULL,
+            "q8_bn16_r4_fwht_t1 max_threads < 64");
+    require(p_r2.max_threads_per_threadgroup >= 64ULL,
+            "q8_bn16_r2_fwht_t1 max_threads < 64");
+    require(p_c4.max_threads_per_threadgroup >= 64ULL,
+            "mivfp4_gauss_concat4_hybrid_r4_t1 max_threads < 64");
+    const bool shader_val =
+        std::getenv("MTL_SHADER_VALIDATION") != nullptr &&
+        std::string_view(std::getenv("MTL_SHADER_VALIDATION")) == "1";
+    if (!shader_val) {
+      require(p_r4.static_threadgroup_memory_bytes == 0ULL,
+              "q8_bn16_r4_fwht_t1 expected 0 B static SRAM");
+      require(p_r2.static_threadgroup_memory_bytes == 0ULL,
+              "q8_bn16_r2_fwht_t1 expected 0 B static SRAM");
+    }
+    r4_sram = p_r4.static_threadgroup_memory_bytes;
+    r2_sram = p_r2.static_threadgroup_memory_bytes;
+    c4_sram = p_c4.static_threadgroup_memory_bytes;
+    ++checks;
+  }
+
+  auto zero_buf = ctx.make_buffer(256ULL);
+  zero_buf.zero();
+  const RowExactPlaneSlice zero_slice{&zero_buf, 0, zero_buf.size()};
+  U32 wid = 99000u;
+
+  // (a) omlx_m5_pretiled_qmv_affine_q8_bn16_{r4,r2}_fwht_t1 vs generic
+  //     omlx_m5_pretiled_qmv_affine_t1 (0-ULP bit-exact + CPU cosine >= 0.9999)
+  struct Q8FwhtCase {
+    U32 n;
+    U32 k;
+    const char *fn;
+    U32 rptg;
+    const char *tag;
+  };
+  for (const auto &tc : std::array<Q8FwhtCase, 4>{{
+           {2560u, 6144u, "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_fwht_t1", 8u,
+            "qwen4_o_proj_r4"},
+           {2048u, 576u, "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_fwht_t1", 8u,
+            "non_mult8_groups_r4"},
+           {640u, 2560u, "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_fwht_t1", 4u,
+            "qwen4_small_r2"},
+           {512u, 576u, "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_fwht_t1", 4u,
+            "non_mult8_groups_r2"},
+       }}) {
+    std::vector<std::uint16_t> x_u16;
+    const auto x_f32 = make_activations(1u, tc.k, 7300u + tc.n + tc.k, x_u16);
+    auto x_buf = ctx.upload(std::as_bytes(std::span(x_u16)));
+    const Ref x_ref{&x_buf, 0, x_buf.size()};
+
+    auto aw = make_affine_weight(ctx, wid++, tc.n, tc.k, 8u, 64u,
+                                 7400u + tc.n, true, 16u, false, true, true);
+    const std::array<MaterializedWeightView, 1> cand{aw.view};
+    const void *owner_tok = reinterpret_cast<const void *>(
+        std::uintptr_t(0xA10000u + aw.view.object_id));
+    auto q5_cache = Q5High1Cache::acquire(owner_tok, ctx, libs, cand);
+    const auto pl =
+        resolve_pretiled_kl32_affine_planes(aw.view, q5_cache.get(), zero_slice);
+    require(pl.has_value() && pl->has_fwht64 && pl->is_lane_v2,
+            std::string("p1 q8 fwht resolve failed: ") + tc.tag);
+
+    const Ref c_ref{pl->codes.buffer, pl->codes.offset, pl->codes.bytes};
+    const Ref h_ref{pl->high.buffer, pl->high.offset, pl->high.bytes};
+    const Ref sb_ref{pl->sb_tiled.buffer, pl->sb_tiled.offset,
+                     pl->sb_tiled.bytes};
+    const U32 k_flagged = tc.k | 0x40000000u | 0x80000000u;
+    const U32 tgs = (tc.n + tc.rptg - 1u) / tc.rptg;
+
+    auto y_spec = ctx.make_buffer(U64(tc.n) * 2ULL);
+    auto y_gen = ctx.make_buffer(U64(tc.n) * 2ULL);
+    y_spec.zero();
+    y_gen.zero();
+
+    {
+      Encoder e(ctx, libs, 1u, std::string("p1.q8fwht.spec.") + tc.tag);
+      e.begin_stage("spec");
+      auto &d = e.emit("row_exact", tc.fn, {.width = U64(tgs) * 64u},
+                       {.width = 64u},
+                       {x_ref, c_ref, h_ref, sb_ref,
+                        Ref{&y_spec, 0, y_spec.size()}});
+      e.dynamic(d, 5, words({tc.n, 1u, 0u, k_flagged, 8u}));
+      auto prof = e.finish(true);
+      submit_profile(ctx, prof, 1u, true);
+    }
+    {
+      Encoder e(ctx, libs, 1u, std::string("p1.q8fwht.gen.") + tc.tag);
+      e.begin_stage("gen");
+      auto &d = e.emit("row_exact", "omlx_m5_pretiled_qmv_affine_t1",
+                       {.width = U64(tgs) * 64u}, {.width = 64u},
+                       {x_ref, c_ref, h_ref, sb_ref,
+                        Ref{&y_gen, 0, y_gen.size()}});
+      e.dynamic(d, 5, words({tc.n, 1u, 0u, k_flagged, 8u}));
+      auto prof = e.finish(true);
+      submit_profile(ctx, prof, 1u, true);
+    }
+
+    const auto got_spec = read_u16(y_spec, tc.n);
+    const auto got_gen = read_u16(y_gen, tc.n);
+    require(got_spec == got_gen,
+            std::string("p1 q8_fwht spec != generic (must be 0-ULP exact): ") +
+                tc.tag);
+    const auto cpu_ref = cpu_linear_ref(x_f32, aw.ref_w, 1u, tc.n, tc.k);
+    const double cs = cosine_similarity_bf16(
+        got_spec, cpu_ref, std::string("p1_q8_fwht_") + tc.tag);
+    require(cs >= 0.9999,
+            std::string("p1 q8_fwht CPU cosine < 0.9999: ") + tc.tag);
+    ++checks;
+  }
+
+  // (b) omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r4_t1 on exact QSA
+  //     dimensions (12288 [41], 512 [41], 512 [8], 640 [8]) x 2560 vs
+  //     standalone concat3_hybrid_r4_t1 + q8_bn16_r2_t1 (0-ULP bit-exact!)
+  {
+    constexpr U32 kK = 2560u;
+    constexpr U32 kN0 = 12288u; // q_proj (mivfp4_gauss, 41)
+    constexpr U32 kN1 = 512u;   // k_proj (mivfp4_gauss, 41)
+    constexpr U32 kN2 = 512u;   // v_proj (q8, 8)
+    constexpr U32 kN3 = 640u;   // index_qk_proj (q8, 8)
+
+    std::vector<std::uint16_t> x_u16;
+    const auto x_f32 = make_activations(1u, kK, 8101u, x_u16);
+    auto x_buf = ctx.upload(std::as_bytes(std::span(x_u16)));
+    const Ref x_ref{&x_buf, 0, x_buf.size()};
+
+    auto w0 = make_mivfp4_gauss_weight(ctx, wid++, kN0, kK, 8201u);
+    auto w1 = make_mivfp4_gauss_weight(ctx, wid++, kN1, kK, 8202u);
+    auto w2 = make_affine_weight(ctx, wid++, kN2, kK, 8u, 64u, 8203u, true,
+                                 16u, false, true, false);
+    auto w3 = make_affine_weight(ctx, wid++, kN3, kK, 8u, 64u, 8204u, true,
+                                 16u, false, true, false);
+
+    const std::array<MaterializedWeightView, 4> cands{w0.view, w1.view, w2.view,
+                                                      w3.view};
+    const Ref zero_ref{&zero_buf, 0, zero_buf.size()};
+    const void *owner_tok_dms = reinterpret_cast<const void *>(
+        std::uintptr_t(0xA20000u + w0.view.object_id));
+    auto q5_cache_dms = Q5High1Cache::acquire(owner_tok_dms, ctx, libs, cands);
+
+    std::shared_ptr<Q5High1Cache> q5_cache_tiled;
+    {
+      ScopedEnv dis_dms("OMLX_M5_DISABLE_MIVFP4_DIRECT_MS", "1");
+      const void *owner_tok_tiled = reinterpret_cast<const void *>(
+          std::uintptr_t(0xA30000u + w0.view.object_id));
+      q5_cache_tiled = Q5High1Cache::acquire(owner_tok_tiled, ctx, libs, cands);
+    }
+
+    auto resolve_sb = [&](const MaterializedWeightView &w, bool direct_ms) {
+      const bool is_miv = is_mivfp4_bits(affine_nax_bits(w.format));
+      if (direct_ms && is_miv) {
+        return std::tuple<Ref, Ref, Ref>{plane(w, "nax_codes"), zero_ref,
+                                         plane(w, "nax_ms")};
+      }
+      const Q5High1Cache *cache_use =
+          direct_ms ? q5_cache_dms.get() : q5_cache_tiled.get();
+      const auto pl =
+          resolve_pretiled_kl32_affine_planes(w, cache_use, zero_slice);
+      require(pl.has_value() && pl->is_lane_v2, "p1 concat4 resolve failed");
+      const Ref c{pl->codes.buffer, pl->codes.offset, pl->codes.bytes};
+      const Ref h{pl->high.buffer, pl->high.offset, pl->high.bytes};
+      const Ref sb{pl->sb_tiled.buffer, pl->sb_tiled.offset,
+                   pl->sb_tiled.bytes};
+      return std::tuple<Ref, Ref, Ref>{c, h, sb};
+    };
+
+    for (const bool direct_ms : {true, false}) {
+      const auto [c0, h0, s0] = resolve_sb(w0.view, direct_ms);
+      const auto [c1, h1, s1] = resolve_sb(w1.view, direct_ms);
+      const auto [c2, h2, s2] = resolve_sb(w2.view, direct_ms);
+      const auto [c3, h3, s3] = resolve_sb(w3.view, direct_ms);
+      const U32 k_flags =
+          kK | (direct_ms ? 0x20000000u : 0u) | 0x40000000u;
+      const U32 bits3 = 41u | (41u << 8u) | (8u << 16u);
+      const U32 bits4 = 41u | (41u << 8u) | (8u << 16u) | (8u << 24u);
+
+      auto y0_c4 = ctx.make_buffer(U64(kN0) * 2ULL);
+      auto y1_c4 = ctx.make_buffer(U64(kN1) * 2ULL);
+      auto y2_c4 = ctx.make_buffer(U64(kN2) * 2ULL);
+      auto y3_c4 = ctx.make_buffer(U64(kN3) * 2ULL);
+      auto y0_ref = ctx.make_buffer(U64(kN0) * 2ULL);
+      auto y1_ref = ctx.make_buffer(U64(kN1) * 2ULL);
+      auto y2_ref = ctx.make_buffer(U64(kN2) * 2ULL);
+      auto y3_ref = ctx.make_buffer(U64(kN3) * 2ULL);
+      y0_c4.zero();
+      y1_c4.zero();
+      y2_c4.zero();
+      y3_c4.zero();
+      y0_ref.zero();
+      y1_ref.zero();
+      y2_ref.zero();
+      y3_ref.zero();
+
+      // 1-dispatch concat4_hybrid_r4_t1
+      {
+        const U32 tgs4 =
+            (kN0 + 7u) / 8u + (kN1 + 7u) / 8u + (kN2 + 7u) / 8u +
+            (kN3 + 7u) / 8u;
+        require(tgs4 == 1744u, "expected 1744 TGs for QSA concat4");
+        Encoder e(ctx, libs, 1u,
+                  direct_ms ? "p1.qsa.c4.dms" : "p1.qsa.c4.tiled");
+        e.begin_stage("concat4");
+        auto &d = e.emit(
+            "row_exact",
+            "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r4_t1",
+            {.width = U64(tgs4) * 64u}, {.width = 64u},
+            {x_ref, c0, h0, s0, c1, h1, s1, c2, h2, s2, c3, h3, s3,
+             Ref{&y0_c4, 0, y0_c4.size()}, Ref{&y1_c4, 0, y1_c4.size()},
+             Ref{&y2_c4, 0, y2_c4.size()}, Ref{&y3_c4, 0, y3_c4.size()}});
+        e.dynamic(d, 17, words({kN0, kN1, kN2, kN3, k_flags, bits4}));
+        auto prof = e.finish(true);
+        require(prof.plan.dispatch_count() == 1u,
+                "concat4 must emit exactly 1 dispatch");
+        submit_profile(ctx, prof, 1u, true);
+      }
+
+      // 2-dispatch baseline: concat3_hybrid_r4_t1 + q8_bn16_r2_t1
+      {
+        const U32 tgs3 =
+            (kN0 + 7u) / 8u + (kN1 + 7u) / 8u + (kN2 + 7u) / 8u;
+        const U32 tgs_idx = (kN3 + 3u) / 4u;
+        Encoder e(ctx, libs, 1u,
+                  direct_ms ? "p1.qsa.ref.dms" : "p1.qsa.ref.tiled");
+        e.begin_stage("ref");
+        auto &d3 = e.emit(
+            "row_exact",
+            "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_hybrid_r4_t1",
+            {.width = U64(tgs3) * 64u}, {.width = 64u},
+            {x_ref, c0, h0, s0, c1, h1, s1, c2, h2, s2,
+             Ref{&y0_ref, 0, y0_ref.size()}, Ref{&y1_ref, 0, y1_ref.size()},
+             Ref{&y2_ref, 0, y2_ref.size()}});
+        e.dynamic(d3, 13, words({kN0, kN1, kN2, k_flags, bits3}));
+        auto &d_idx = e.emit(
+            "row_exact", "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1",
+            {.width = U64(tgs_idx) * 64u}, {.width = 64u},
+            {x_ref, c3, h3, s3, Ref{&y3_ref, 0, y3_ref.size()}});
+        e.dynamic(d_idx, 5, words({kN3, 1u, 0u, k_flags, 8u}));
+        auto prof = e.finish(true);
+        require(prof.plan.dispatch_count() == 2u,
+                "baseline must emit exactly 2 dispatches");
+        submit_profile(ctx, prof, 1u, true);
+      }
+
+      const auto g0 = read_u16(y0_c4, kN0);
+      const auto g1 = read_u16(y1_c4, kN1);
+      const auto g2 = read_u16(y2_c4, kN2);
+      const auto g3 = read_u16(y3_c4, kN3);
+      require(g0 == read_u16(y0_ref, kN0), "p1 concat4 y0 (q) != concat3 (0-ULP)");
+      require(g1 == read_u16(y1_ref, kN1), "p1 concat4 y1 (k) != concat3 (0-ULP)");
+      require(g2 == read_u16(y2_ref, kN2), "p1 concat4 y2 (v) != concat3 (0-ULP)");
+      require(g3 == read_u16(y3_ref, kN3), "p1 concat4 y3 (idx) != q8_r2 (0-ULP)");
+
+      if (direct_ms) {
+        require(cosine_similarity_bf16(
+                    g0, cpu_linear_ref(x_f32, w0.ref_w, 1u, kN0, kK),
+                    "p1_c4_q") >= 0.9999,
+                "p1 concat4 y0 CPU cosine < 0.9999");
+        require(cosine_similarity_bf16(
+                    g1, cpu_linear_ref(x_f32, w1.ref_w, 1u, kN1, kK),
+                    "p1_c4_k") >= 0.9999,
+                "p1 concat4 y1 CPU cosine < 0.9999");
+        require(cosine_similarity_bf16(
+                    g2, cpu_linear_ref(x_f32, w2.ref_w, 1u, kN2, kK),
+                    "p1_c4_v") >= 0.9999,
+                "p1 concat4 y2 CPU cosine < 0.9999");
+        require(cosine_similarity_bf16(
+                    g3, cpu_linear_ref(x_f32, w3.ref_w, 1u, kN3, kK),
+                    "p1_c4_idx") >= 0.9999,
+                "p1 concat4 y3 CPU cosine < 0.9999");
+      }
+      ++checks;
+    }
+  }
+
+  return {{"checks", checks},
+          {"q8_r4_fwht_static_sram_bytes", r4_sram},
+          {"q8_r2_fwht_static_sram_bytes", r2_sram},
+          {"concat4_hybrid_static_sram_bytes", c4_sram},
+          {"passed", true}};
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -3934,6 +4307,8 @@ int main(int argc, char **argv) {
         test_wp3b_oq4e_dual_channel_and_int4b_exact(ctx, libs);
     report["p31_nax_kernels_and_profiler"] =
         test_p31_nax_kernels_and_profiler(ctx, libs);
+    report["p1_q8_fwht_and_qsa_concat4_t1"] =
+        test_p1_q8_fwht_and_qsa_concat4_t1(ctx, libs);
     report["all_passed"] = true;
     std::cout << report.dump(2) << "\n";
     return 0;

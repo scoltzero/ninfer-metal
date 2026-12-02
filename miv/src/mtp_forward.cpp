@@ -117,6 +117,79 @@ bool mtp_kl32_enabled() noexcept {
   return true;
 }
 
+U32 mtp_mivfp4_hybrid_codebook_3(U32 b0, U32 b1, U32 b2) noexcept {
+  U32 cb = 0U;
+  for (U32 b : {b0, b1, b2}) {
+    if (b == 40U || b == 41U) {
+      if (cb != 0U && cb != b)
+        return 0U;
+      cb = b;
+    } else if (b != 8U) {
+      return 0U;
+    }
+  }
+  return cb;
+}
+
+U32 mtp_mivfp4_hybrid_codebook_4(U32 b0, U32 b1, U32 b2, U32 b3) noexcept {
+  U32 cb = 0U;
+  for (U32 b : {b0, b1, b2, b3}) {
+    if (b == 40U || b == 41U) {
+      if (cb != 0U && cb != b)
+        return 0U;
+      cb = b;
+    } else if (b != 8U) {
+      return 0U;
+    }
+  }
+  return cb;
+}
+
+const char *mtp_mivfp4_concat_t1_fn(U32 cb, bool is4, bool hybrid_q8,
+                                    bool use_r4, bool fwht) noexcept {
+  const bool g = (cb == 41U);
+  if (!is4) {
+    if (fwht) {
+      return hybrid_q8
+                 ? (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_hybrid_r4_fwht_t1"
+                      : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat3_hybrid_r4_fwht_t1")
+                 : (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_r4_fwht_t1"
+                      : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat3_r4_fwht_t1");
+    }
+    if (use_r4) {
+      return hybrid_q8
+                 ? (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_hybrid_r4_t1"
+                      : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat3_hybrid_r4_t1")
+                 : (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_r4_t1"
+                      : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat3_r4_t1");
+    }
+    return hybrid_q8
+               ? (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_hybrid_r2_t1"
+                    : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat3_hybrid_r2_t1")
+               : (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_r2_t1"
+                    : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat3_r2_t1");
+  }
+  if (fwht) {
+    return hybrid_q8
+               ? (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r4_fwht_t1"
+                    : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_hybrid_r4_fwht_t1")
+               : (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_r4_fwht_t1"
+                    : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_r4_fwht_t1");
+  }
+  if (use_r4) {
+    return hybrid_q8
+               ? (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r4_t1"
+                    : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_hybrid_r4_t1")
+               : (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_r4_t1"
+                    : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_r4_t1");
+  }
+  return hybrid_q8
+             ? (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r2_t1"
+                  : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_hybrid_r2_t1")
+             : (g ? "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_r2_t1"
+                  : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_r2_t1");
+}
+
 class MtpQ5High1Cache {
 public:
   void ensure_built(const MetalContext &ctx, const std::filesystem::path &libs,
@@ -1447,6 +1520,20 @@ public:
     }
     const_cast<MetalBuffer *>(get("zero").buffer)
         ->write(std::vector<std::byte>(256));
+    if (config.is_qwen4_exp) {
+      auto idx_done = std::make_unique<MetalBuffer>(context.make_buffer(64ULL));
+      idx_done->zero();
+      mtp_idx_done_buf_ = Ref{idx_done.get(), 0, 64ULL};
+      clear_on_reset_buffers.push_back(idx_done.get());
+      buffers.push_back(std::move(idx_done));
+
+      auto split_done =
+          std::make_unique<MetalBuffer>(context.make_buffer(512ULL));
+      split_done->zero();
+      mtp_split_done_buf_ = Ref{split_done.get(), 0, 512ULL};
+      clear_on_reset_buffers.push_back(split_done.get());
+      buffers.push_back(std::move(split_done));
+    }
 
     effective_rope_scaling_ = resolve_effective_rope_scaling(
         rope_scaling_config, 0U, U32(config.max_position_embeddings),
@@ -2355,6 +2442,69 @@ public:
     return false;
   }
 
+  bool try_concat4_qkv_idx_t1(Encoder &e) {
+    if (!config.is_qwen4_exp || !q4_weights.contains("index_qk_proj") ||
+        !refs.contains("idx_qk")) {
+      return false;
+    }
+    const auto &idx_w = q4_weights.at("index_qk_proj");
+    const U32 idx_n =
+        (config.indexer_n_heads > 0 && config.indexer_head_dim > 0)
+            ? U32(config.indexer_n_heads + 1) * U32(config.indexer_head_dim)
+            : 0U;
+    if (idx_n == 0U || q_proj.row_count != 2U * q || k_proj.row_count != kv ||
+        v_proj.row_count != kv || idx_w.row_count != idx_n ||
+        q_proj.in_features != h || k_proj.in_features != h ||
+        v_proj.in_features != h || idx_w.in_features != h ||
+        2U * q >= 65536U || kv >= 65536U || idx_n >= 65536U ||
+        q_proj.has_fwht64() || k_proj.has_fwht64() || v_proj.has_fwht64() ||
+        idx_w.has_fwht64()) {
+      return false;
+    }
+    Ref d0{}, h0{}, s0{}, d1{}, h1{}, s1{}, d2{}, h2{}, s2{}, d3{}, h3{}, s3{};
+    bool lv0 = false, lv1 = false, lv2 = false, lv3 = false;
+    if (!resolve_pretiled_affine_t1(q_proj, 1U, &d0, &h0, &s0, &lv0) ||
+        !resolve_pretiled_affine_t1(k_proj, 1U, &d1, &h1, &s1, &lv1) ||
+        !resolve_pretiled_affine_t1(v_proj, 1U, &d2, &h2, &s2, &lv2) ||
+        !resolve_pretiled_affine_t1(idx_w, 1U, &d3, &h3, &s3, &lv3) || !lv0 ||
+        !lv1 || !lv2 || !lv3) {
+      return false;
+    }
+    const U32 b0 = affine_nax_bits(q_proj.format);
+    const U32 b1 = affine_nax_bits(k_proj.format);
+    const U32 b2 = affine_nax_bits(v_proj.format);
+    const U32 b3 = affine_nax_bits(idx_w.format);
+    const U32 miv_cb = mtp_mivfp4_hybrid_codebook_4(b0, b1, b2, b3);
+    if (miv_cb == 0U) {
+      return false;
+    }
+    const U32 packed_bits = b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
+    const bool has_q8 = (b0 == 8U || b1 == 8U || b2 == 8U || b3 == 8U);
+    const bool use_r4 = ((2U * q + 2U * kv + idx_n) >= 2048U);
+    const U32 rows_per_tg = use_r4 ? 8U : 4U;
+    const U32 tgs = ((2U * q + rows_per_tg - 1U) / rows_per_tg) +
+                    2U * ((kv + rows_per_tg - 1U) / rows_per_tg) +
+                    ((idx_n + rows_per_tg - 1U) / rows_per_tg);
+    const char *fn = mtp_mivfp4_concat_t1_fn(miv_cb, /*is4=*/true, has_q8,
+                                             use_r4, /*fwht=*/false);
+    auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U}, {.width = 64U},
+                     {get("norm"), d0, h0, s0, d1, h1, s1, d2, h2, s2, d3, h3,
+                      s3, get("query"), get("key"), get("value"),
+                      get("idx_qk")});
+    e.dynamic(d, 17,
+              words({2U * q, kv, kv, idx_n, pretiled_k_flags(h, lv0, false),
+                     packed_bits}));
+    const std::array<MaterializedWeightView, 4> parts{q_proj, k_proj, v_proj,
+                                                      idx_w};
+    const std::array<U32, 4> part_ns{2U * q, kv, kv, idx_n};
+    for (std::size_t i = 0; i < 4; ++i) {
+      e.record_weight(parts[i], part_ns[i], h, "pretiled_qmv_t1",
+                      "pretiled_affine_qmv_concat4_t1_v3", {},
+                      "legacy_route_v1", {}, false, 1U);
+    }
+    return true;
+  }
+
   bool try_concat3_qkv_t1(Encoder &e) {
     if (q_proj.row_count != 2U * q || k_proj.row_count != kv ||
         v_proj.row_count != kv || q_proj.in_features != h ||
@@ -2399,7 +2549,7 @@ public:
       const U32 b2 = affine_nax_bits(v_proj.format);
       const U32 packed_bits = b0 | (b1 << 8U) | (b2 << 16U);
       const bool fwht = q_proj.has_fwht64();
-      const bool miv_same = (b0 == b1 && b1 == b2 && (b0 == 40U || b0 == 41U));
+      const U32 miv_cb = mtp_mivfp4_hybrid_codebook_3(b0, b1, b2);
       const bool use_r4 = ((2U * q + 2U * kv) >= 2048U);
       const U32 rows_per_tg = use_r4 ? 8U : 4U;
       const U32 tgs = ((2U * q + rows_per_tg - 1U) / rows_per_tg) +
@@ -2407,16 +2557,10 @@ public:
       const bool all_q456 = (b0 >= 4U && b0 <= 6U) && (b1 >= 4U && b1 <= 6U) &&
                             (b2 >= 4U && b2 <= 6U);
       const char *fn = "omlx_m5_pretiled_qmv_affine_concat3_t1";
-      if (miv_same && !fwht) {
-        fn = use_r4 ? ((b0 == 40U)
-                           ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat3_r4_t1"
-                           : "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_r4_t1")
-                    : ((b0 == 40U)
-                           ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat3_r2_t1"
-                           : "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_r2_t1");
-      } else if (miv_same && fwht && use_r4) {
-        fn = (b0 == 40U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat3_r4_fwht_t1"
-                         : "omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_r4_fwht_t1";
+      if (miv_cb != 0U && (!fwht || use_r4)) {
+        const bool has_q8 = (b0 == 8U || b1 == 8U || b2 == 8U);
+        fn = mtp_mivfp4_concat_t1_fn(miv_cb, /*is4=*/false, has_q8, use_r4,
+                                     fwht);
       } else if (!fwht && use_r4 && b0 == b1 && b1 == b2 &&
                  (b0 == 4U || b0 == 5U || b0 == 6U || b0 == 8U)) {
         fn = (b0 == 5U)   ? "omlx_m5_pretiled_qmv_affine_concat3_q5_r4_t1"
@@ -2549,10 +2693,18 @@ public:
           fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q6_bn32_r4_t1"
                : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q6_bn16_r4_t1"
                               : "omlx_m5_pretiled_qmv_affine_q6_bn16_r2_t1";
-        } else if (!fwht && bits == 8U) {
-          fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q8_bn32_r4_t1"
-               : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_t1"
-                              : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1";
+        } else if (bits == 8U) {
+          if (fwht) {
+            if (lane_v2 && n < 65536U &&
+                std::getenv("OMLX_M5_DISABLE_Q8_FWHT_SPEC") == nullptr) {
+              fn = (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_fwht_t1"
+                                : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_fwht_t1";
+            }
+          } else {
+            fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q8_bn32_r4_t1"
+                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_t1"
+                                : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1";
+          }
         } else if (bits == 40U) {
           if (fwht) {
             fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_fwht_t1"
@@ -2671,7 +2823,8 @@ public:
                                            Ref slot_q, Ref slot_k, Ref slot_v,
                                            Ref slot_mixer, Ref attn_pos_ref,
                                            U32 rows, bool dynamic_rows,
-                                           U32 unique_tag) {
+                                           U32 unique_tag,
+                                           bool idx_qk_precomputed = false) {
     StepPatchOffsets patches{};
     const U32 rotary_dim = resolve_model_rotary_dim(config);
     const auto qk_params =
@@ -2807,15 +2960,23 @@ public:
     if (q4_has_idx) {
       const U32 d = config.indexer_head_dim, nh = config.indexer_n_heads;
       const auto fixed = dynamic_rows ? std::nullopt : std::optional<U32>{rows};
-      emit_linear(e, q4_weights.at("index_qk_proj"), get("norm"), get("idx_qk"),
-                  (nh + 1) * d, h, fixed);
+      if (!idx_qk_precomputed) {
+        emit_linear(e, q4_weights.at("index_qk_proj"), get("norm"),
+                    get("idx_qk"), (nh + 1) * d, h, fixed);
+      }
+      Ref idx_done{};
+      if (rows == 1U && !dynamic_rows && nh == 4U && d == 128U &&
+          sp.mtp_idx_done_buf_.buffer != nullptr &&
+          std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") == nullptr) {
+        idx_done = sp.mtp_idx_done_buf_;
+      }
       patches.index_offset = emit_qwen4_index(
           e, config, max_context, rows, get("idx_qk"), sp.get("idx_raw"),
           sp.get("idx_pool"), direct(q4_weights.at("q_layernorm"), d),
           direct(q4_weights.at("k_layernorm"), d), get("idx_q"),
           get("idx_scores"), get("idx_sel"),
           dynamic_rows ? std::optional<U32>{0} : std::nullopt, std::nullopt,
-          sp.rope_yarn_enabled ? sp.rope_yarn_table_ref : Ref{});
+          sp.rope_yarn_enabled ? sp.rope_yarn_table_ref : Ref{}, idx_done);
       if (!fuse_q4_qk_kv) {
         if (q4_planar_affine) {
           emit_paged_kv_append_affine4_g128(
@@ -2851,7 +3012,8 @@ public:
             has_mtp_split ? sp.get("mtp_split_max") : Ref{},
             has_mtp_split ? sp.get("mtp_split_sum") : Ref{},
             has_mtp_split ? sp.get("mtp_split_out") : Ref{}, attn_params,
-            tok_w3, pos_w4, gpu_cores, /*allow_split=*/rows <= 8U);
+            tok_w3, pos_w4, gpu_cores, /*allow_split=*/rows <= 8U,
+            has_mtp_split ? sp.mtp_split_done_buf_ : Ref{});
         for (const U64 off : offs)
           mtp_push_unique(patches.attn_param_offsets, off);
         for (const auto &[off, _] : raw_pos_patches)
@@ -3031,7 +3193,13 @@ public:
                 get("norm"), rows, dynamic_rows);
     }
 
-    if (rows == 1U && !dynamic_rows && try_concat3_qkv_t1(e)) {
+    bool fused_qkv_idx = false;
+    const bool q4_has_idx = config.is_qwen4_exp && refs.contains("idx_raw");
+    if (rows == 1U && !dynamic_rows && q4_has_idx &&
+        std::getenv("OMLX_M5_DISABLE_QKV_IDX_CONCAT4") == nullptr &&
+        try_concat4_qkv_idx_t1(e)) {
+      fused_qkv_idx = true;
+    } else if (rows == 1U && !dynamic_rows && try_concat3_qkv_t1(e)) {
       // Q, K, V emitted in a single fused KL32 concat3 dispatch.
     } else if (try_concat_qkv_nax(e, explicit_t)) {
       emit_split3(e, get("qkv_concat"), get("query"), get("key"), get("value"),
@@ -3047,7 +3215,7 @@ public:
     StepPatchOffsets patches =
         emit_mtp_attention_core(e, *this, get("query"), get("key"),
                                 get("value"), get("mixer"), attn_pos_ref, rows,
-                                dynamic_rows, 0U);
+                                dynamic_rows, 0U, fused_qkv_idx);
 
     if (!moe_layer && rows == 1U && !dynamic_rows &&
         can_linear_swiglu_norm_t1(mlp_gate, mlp_up, f, h) &&
@@ -4474,6 +4642,7 @@ public:
   std::shared_ptr<MtpQ5High1Cache> head_q5_cache, mtp_q5_cache;
   std::shared_ptr<SpinQuantR1Cache> spinquant_r1_cache;
   Ref f16_scratch{}, f16_row_scale{}, affine_nax_xs{}, fwht_scratch{};
+  Ref mtp_idx_done_buf_{}, mtp_split_done_buf_{};
 
   SaveTrunkProfile save_local_trunk;
   std::optional<SaveTrunkProfile> save_delegated_trunk;

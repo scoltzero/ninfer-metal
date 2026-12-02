@@ -3095,9 +3095,34 @@ public:
         true, explicit_t);
   }
 
+  struct PendingQsaIdxProj {
+    Encoder *enc = nullptr;
+    MaterializedWeightView w{};
+    Ref in{};
+    Ref out{};
+    U32 n = 0U;
+    U32 k = 0U;
+  };
+  std::optional<PendingQsaIdxProj> pending_qsa_idx_proj_{};
+
+  void flush_pending_qsa_idx_proj(Encoder *enc = nullptr) {
+    if (!pending_qsa_idx_proj_.has_value()) {
+      return;
+    }
+    auto p = std::exchange(pending_qsa_idx_proj_, std::nullopt);
+    if (enc != nullptr && p->enc != enc) {
+      return;
+    }
+    if (p->enc != nullptr) {
+      linear_base(*p->enc, p->w, p->in, p->out, p->n, p->k);
+      emit_bypass_for_weight(*p->enc, p->w, p->in, p->out, p->n);
+    }
+  }
+
   void linear_base(Encoder &e, const MaterializedWeightView &w, Ref x, Ref y,
                    U32 n, U32 k, std::optional<U32> explicit_t = {},
                    bool skip_fwht64 = false) {
+    flush_pending_qsa_idx_proj(&e);
     const U32 t = explicit_t.value_or(e.profile.capacity);
     const U32 sel_t = nax_effective_select_t(e, explicit_t);
     if (use_mxfp4_w4a4_for(sel_t) && !is_overridden(w)) {
@@ -3198,10 +3223,18 @@ public:
           fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q6_bn32_r4_t1"
                : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q6_bn16_r4_t1"
                               : "omlx_m5_pretiled_qmv_affine_q6_bn16_r2_t1";
-        } else if (!fwht && bits == 8U) {
-          fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q8_bn32_r4_t1"
-               : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_t1"
-                              : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1";
+        } else if (bits == 8U) {
+          if (fwht) {
+            if (lane_v2 && n < 65536U &&
+                std::getenv("OMLX_M5_DISABLE_Q8_FWHT_SPEC") == nullptr) {
+              fn = (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_fwht_t1"
+                                : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_fwht_t1";
+            }
+          } else {
+            fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q8_bn32_r4_t1"
+                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_t1"
+                                : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1";
+          }
         } else if (bits == 40U) {
           if (fwht) {
             fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_fwht_t1"
@@ -3259,6 +3292,22 @@ public:
   void linear(Encoder &e, const MaterializedWeightView &w, Ref x, Ref y, U32 n,
               U32 k, std::optional<U32> explicit_t = {},
               bool skip_fwht64 = false) {
+    flush_pending_qsa_idx_proj(&e);
+    const U32 idx_out =
+        (config.indexer_n_heads > 0 && config.indexer_head_dim > 0)
+            ? U32(config.indexer_n_heads + 1) * U32(config.indexer_head_dim)
+            : 0U;
+    if (config.is_qwen4_exp && e.profile.capacity == 1U &&
+        !explicit_t.has_value() && !skip_fwht64 && idx_out > 0U &&
+        n == idx_out && k == h && index_qk.buffer != nullptr &&
+        y.buffer == index_qk.buffer && y.offset == index_qk.offset &&
+        norm.buffer != nullptr && x.buffer == norm.buffer &&
+        x.offset == norm.offset &&
+        std::getenv("OMLX_M5_DISABLE_QKV_IDX_CONCAT4") == nullptr) {
+      pending_qsa_idx_proj_ = PendingQsaIdxProj{
+          .enc = &e, .w = w, .in = x, .out = y, .n = n, .k = k};
+      return;
+    }
     linear_base(e, w, x, y, n, k, explicit_t, skip_fwht64);
     emit_bypass_for_weight(e, w, x, y, n, explicit_t);
   }
@@ -4200,6 +4249,7 @@ public:
 
   void normalize(Encoder &e, const MaterializedWeightView &w, Ref x, Ref y,
                  std::optional<U32> explicit_rows = {}) {
+    flush_pending_qsa_idx_proj(&e);
     const U32 rows = explicit_rows.value_or(e.profile.capacity);
     auto &d = e.emit("rmsnorm_projection", "omlx_m5_rmsnorm_a16",
                      {.width = 128, .height = rows}, {.width = 128},
@@ -6435,6 +6485,21 @@ public:
                  const Impl *state_owner = nullptr) {
     const U32 t = e.profile.capacity;
     e.mark_sublayer("linear_attn_qkv", U16(block.layer_index));
+    std::optional<PendingQsaIdxProj> pending_idx;
+    if (pending_qsa_idx_proj_.has_value()) {
+      if (pending_qsa_idx_proj_->enc == &e) {
+        pending_idx = std::exchange(pending_qsa_idx_proj_, std::nullopt);
+      } else {
+        pending_qsa_idx_proj_.reset();
+      }
+    }
+    auto flush_pending_idx = [&]() {
+      if (pending_idx.has_value()) {
+        auto p = std::exchange(pending_idx, std::nullopt);
+        linear_base(*p->enc, p->w, p->in, p->out, p->n, p->k);
+        emit_bypass_for_weight(*p->enc, p->w, p->in, p->out, p->n);
+      }
+    };
     Ref q_ref = query, k_ref = key, v_ref = value;
     const std::array<MaterializedWeightView, 3> parts{
         block.get("attention_q"), block.get("attention_k"),
@@ -6446,6 +6511,7 @@ public:
     Ref h0{}, h1{}, h2{};
     bool fused_qkv_norm = false;
     if (io_sq_slot != nullptr && io_sq_slot->has_value()) {
+      flush_pending_idx();
       const U32 sq_in = **io_sq_slot;
       *io_sq_slot = std::nullopt;
       if (qkv_bypass == nullptr && t == 1U && !input_is_f16 && q_out < 65536U &&
@@ -6536,7 +6602,68 @@ public:
         normalize(e, block.get("input_norm"), hidden, norm);
       }
     }
-    if (!fused_qkv_norm && t == 1U && !input_is_f16 &&
+    bool fused_qkv_idx = false;
+    if (pending_idx.has_value() && !fused_qkv_norm && t == 1U &&
+        !input_is_f16 && qkv_bypass == nullptr && q_out < 65536U &&
+        kv < 65536U && pending_idx->n < 65536U &&
+        parts[0].row_count == q_out && parts[1].row_count == kv &&
+        parts[2].row_count == kv &&
+        pending_idx->w.row_count == pending_idx->n &&
+        parts[0].in_features == h && parts[1].in_features == h &&
+        parts[2].in_features == h && pending_idx->w.in_features == h &&
+        !parts[0].has_fwht64() && !parts[1].has_fwht64() &&
+        !parts[2].has_fwht64() && !pending_idx->w.has_fwht64()) {
+      Ref d3{}, h3{}, s3{};
+      bool lv0 = false, lv1 = false, lv2 = false, lv3 = false;
+      if (resolve_pretiled_affine_t1(parts[0], 1U, &d0, &h0, &s0, &lv0) &&
+          resolve_pretiled_affine_t1(parts[1], 1U, &d1, &h1, &s1, &lv1) &&
+          resolve_pretiled_affine_t1(parts[2], 1U, &d2, &h2, &s2, &lv2) &&
+          resolve_pretiled_affine_t1(pending_idx->w, 1U, &d3, &h3, &s3, &lv3) &&
+          lv0 && lv1 && lv2 && lv3) {
+        const U32 b0 = affine_nax_bits(parts[0].format);
+        const U32 b1 = affine_nax_bits(parts[1].format);
+        const U32 b2 = affine_nax_bits(parts[2].format);
+        const U32 b3 = affine_nax_bits(pending_idx->w.format);
+        const U32 miv_cb = mivfp4_hybrid_codebook_4(b0, b1, b2, b3);
+        if (miv_cb != 0U) {
+          const U32 packed_bits = b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
+          const bool has_q8 =
+              (b0 == 8U || b1 == 8U || b2 == 8U || b3 == 8U);
+          const bool use_r4 = ((q_out + 2U * kv + pending_idx->n) >= 2048U);
+          const U32 rptg = use_r4 ? 8U : 4U;
+          const U32 tgs = ((q_out + rptg - 1U) / rptg) +
+                          2U * ((kv + rptg - 1U) / rptg) +
+                          ((pending_idx->n + rptg - 1U) / rptg);
+          const char *fn = mivfp4_concat_t1_fn(miv_cb, /*is4=*/true, has_q8,
+                                               use_r4, /*fwht=*/false,
+                                               /*norm=*/false);
+          auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U},
+                           {.width = 64U},
+                           {norm, d0, h0, s0, d1, h1, s1, d2, h2, s2, d3, h3,
+                            s3, query, key, value, pending_idx->out});
+          e.dynamic(d, 17,
+                    words({q_out, kv, kv, pending_idx->n,
+                           pretiled_k_flags(h, lv0, false), packed_bits}));
+          for (std::size_t i = 0; i < 3; ++i) {
+            e.record_weight(parts[i], part_ns[i], h, "pretiled_qmv_t1",
+                            "pretiled_affine_qmv_concat4_t1_v3", {},
+                            "legacy_route_v1", {}, false);
+          }
+          e.record_weight(pending_idx->w, pending_idx->n, h, "pretiled_qmv_t1",
+                          "pretiled_affine_qmv_concat4_t1_v3", {},
+                          "legacy_route_v1", {}, false);
+          emit_bypass_for_weight(e, pending_idx->w, pending_idx->in,
+                                 pending_idx->out, pending_idx->n);
+          pending_idx.reset();
+          fused_qkv_idx = true;
+        }
+      }
+    }
+    if (!fused_qkv_idx) {
+      flush_pending_idx();
+    }
+    const bool qkv_emitted = fused_qkv_norm || fused_qkv_idx;
+    if (!qkv_emitted && t == 1U && !input_is_f16 &&
         !parts[0].has_fwht64() && !parts[1].has_fwht64() &&
         !parts[2].has_fwht64() &&
         parts[0].row_count == q_out &&
@@ -6562,7 +6689,7 @@ public:
                         "legacy_route_v1", {}, false);
       }
     } else if (bool lv0 = false, lv1 = false, lv2 = false;
-               !fused_qkv_norm && t == 1U && !input_is_f16 &&
+               !qkv_emitted && t == 1U && !input_is_f16 &&
                parts[0].row_count == q_out && parts[1].row_count == kv &&
                parts[2].row_count == kv && parts[0].in_features == h &&
                parts[1].in_features == h && parts[2].in_features == h &&
@@ -6610,11 +6737,11 @@ public:
                         "pretiled_affine_qmv_concat3_t1_v3", {},
                         "legacy_route_v1", {}, false);
       }
-    } else if (!fused_qkv_norm && input_is_a4 && !w4a4_keep_qk_a8_ &&
+    } else if (!qkv_emitted && input_is_a4 && !w4a4_keep_qk_a8_ &&
                try_concat_w4a4_nax(e, block.concat_qkv_id, parts, part_ns, h,
                                    norm, concat_out)) {
       emit_split3(e, concat_out, query, key, value, q_out, kv, kv);
-    } else if (!fused_qkv_norm && input_is_a4) {
+    } else if (!qkv_emitted && input_is_a4) {
       if (w4a4_keep_qk_a8_) {
         if (!try_linear_w4a8_base(e, block.get("attention_q"), norm, query,
                                   q_out, h) &&
@@ -6637,11 +6764,11 @@ public:
       if (!try_linear_w4a4_base(e, block.get("attention_v"), norm, value, kv,
                                 h))
         linear_base(e, block.get("attention_v"), norm, value, kv, h);
-    } else if (!fused_qkv_norm && input_is_a8 &&
+    } else if (!qkv_emitted && input_is_a8 &&
                try_concat_w4a8_nax(e, block.concat_qkv_id, parts, part_ns, h,
                                    norm, concat_out)) {
       emit_split3(e, concat_out, query, key, value, q_out, kv, kv);
-    } else if (!fused_qkv_norm && input_is_a8) {
+    } else if (!qkv_emitted && input_is_a8) {
       if (!try_linear_w4a8_base(e, block.get("attention_q"), norm, query, q_out,
                                 h))
         linear_base(e, block.get("attention_q"), norm, query, q_out, h);
@@ -6650,7 +6777,7 @@ public:
       if (!try_linear_w4a8_base(e, block.get("attention_v"), norm, value, kv,
                                 h))
         linear_base(e, block.get("attention_v"), norm, value, kv, h);
-    } else if (!fused_qkv_norm &&
+    } else if (!qkv_emitted &&
                try_concat_nax(e, block.concat_qkv_id, parts, part_ns, h,
                               input_is_f16, norm, concat_out)) {
       if (t == 1U) {
@@ -6660,14 +6787,14 @@ public:
       } else {
         emit_split3(e, concat_out, query, key, value, q_out, kv, kv);
       }
-    } else if (!fused_qkv_norm && input_is_f16) {
+    } else if (!qkv_emitted && input_is_f16) {
       linear_from_f16(e, block.get("attention_q"), f16_norm, f16_ones_scale,
                       query, q_out, h);
       linear_from_f16(e, block.get("attention_k"), f16_norm, f16_ones_scale,
                       key, kv, h);
       linear_from_f16(e, block.get("attention_v"), f16_norm, f16_ones_scale,
                       value, kv, h);
-    } else if (!fused_qkv_norm) {
+    } else if (!qkv_emitted) {
       linear_base(e, block.get("attention_q"), norm, query, q_out, h);
       linear_base(e, block.get("attention_k"), norm, key, kv, h);
       linear_base(e, block.get("attention_v"), norm, value, kv, h);
@@ -7144,6 +7271,7 @@ public:
            std::optional<U32> out_sq_slot = std::nullopt,
            bool input_is_a8 = false, bool input_is_a4 = false,
            const Impl *state_owner = nullptr) {
+    flush_pending_qsa_idx_proj(&e);
     const auto &c = config;
     const U32 t = e.profile.capacity;
     e.mark_sublayer("linear_gdn_qkvz_ab", U16(block.layer_index));
@@ -8388,6 +8516,7 @@ public:
            std::optional<U32> out_sq_slot = std::nullopt,
            bool allow_moe9_bt = false, bool input_is_a8 = false,
            bool verify = false, bool input_is_a4 = false) {
+    flush_pending_qsa_idx_proj(&e);
     const auto t = explicit_t.value_or(e.profile.capacity);
     if (!block.moe) {
       const U32 cur_f = dense_f;
@@ -9532,9 +9661,11 @@ public:
       };
       ScopedRefSwap swap_attn_pos{attention_positions, custom_attn_pos};
       ScopedRefSwap swap_akv_pos{active_kv_positions, custom_active_kv_pos};
+      pending_qsa_idx_proj_.reset();
       qwen4_layers(e, verify, split, context_envelope,
                    custom_token_ids.buffer ? custom_token_ids : token_ids,
                    state_owner);
+      flush_pending_qsa_idx_proj(&e);
     }
     const bool extract_last_row_head =
         !verify && !defer_sample &&

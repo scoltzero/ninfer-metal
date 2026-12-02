@@ -2864,7 +2864,7 @@ __attribute__((always_inline)) inline void pretiled_affine_load16_t1(
   }
 }
 
-template <uint ROWS_SG, uint BITS, uint BN, bool PROLOGUE_NORM = false, bool EPILOGUE_ADD_SQ = false, bool ALLOW_FWHT = false>
+template <uint ROWS_SG, uint BITS, uint BN, bool PROLOGUE_NORM = false, bool EPILOGUE_ADD_SQ = false, bool ALLOW_FWHT = false, bool FORCE_LANE_V2 = false, bool FORCE_FWHT = false>
 inline void pretiled_qmv_affine_kl32_impl(
     device const bfloat *x,
     device const uchar *nax_codes,
@@ -2888,8 +2888,8 @@ inline void pretiled_qmv_affine_kl32_impl(
   if (row_sg >= n) {
     return;
   }
-  const bool is_lane_v2 = (k & 0x40000000u) != 0u;
-  const bool do_fwht = ALLOW_FWHT && ((k & 0x80000000u) != 0u);
+  const bool is_lane_v2 = FORCE_LANE_V2 ? true : ((k & 0x40000000u) != 0u);
+  const bool do_fwht = ALLOW_FWHT && (FORCE_FWHT ? true : ((k & 0x80000000u) != 0u));
   const bool direct_ms = ((BITS == 40u || BITS == 41u) && ((k & 0x20000000u) != 0u));
   const uint k_eff = k & 0x1FFFFFFFu;
   const uint groups = k_eff / 64u;
@@ -3333,6 +3333,26 @@ OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q6_bn32_r4_t1, 4u, 6u, 32
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn16_r4_t1, 4u, 8u, 16u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1, 2u, 8u, 16u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn32_r4_t1, 4u, 8u, 32u)
+
+#define OMLX_M5_DEF_AFFINE_FWHT_T1_SPEC(NAME, ROWS_SG, BITS, BN)                \
+  [[max_total_threads_per_threadgroup(64)]]                                     \
+  kernel void NAME(                                                             \
+      device const bfloat *x [[buffer(0)]],                                     \
+      device const uchar *c [[buffer(1)]],                                      \
+      device const uchar *h [[buffer(2)]],                                      \
+      device const uint *sb [[buffer(3)]],                                      \
+      device bfloat *y [[buffer(4)]],                                           \
+      constant PretiledQmvAffineParams &p [[buffer(5)]],                        \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    if (p.n1 == 0u) return;                                                     \
+    pretiled_qmv_affine_kl32_impl<ROWS_SG, BITS, BN, false, false, true, true, true>( \
+        x, c, h, sb, y, p.n0, p.k, tg.x, sg, lane);                             \
+  }
+
+OMLX_M5_DEF_AFFINE_FWHT_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn16_r4_fwht_t1, 4u, 8u, 16u)
+OMLX_M5_DEF_AFFINE_FWHT_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn16_r2_fwht_t1, 2u, 8u, 16u)
 
 #define OMLX_M5_DEF_MIVFP4_T1_SPEC(NAME, ROWS_SG, BITS, BN, FWHT_MODE)          \
   [[max_total_threads_per_threadgroup(64)]]                                     \
