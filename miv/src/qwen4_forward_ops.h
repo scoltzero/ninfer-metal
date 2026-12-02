@@ -68,7 +68,31 @@ std::unique_ptr<MetalBuffer> hc_normed_fwht_buf_;
 U32 hc_sync_slot_cursor_ = 0u;
 std::optional<bool> hc_all_t512_supported_;
 std::optional<bool> hc_all_mivfp4_t512_supported_;
+std::optional<bool> hc_all_mivfp4_bt_t512_supported_;
+std::optional<bool> hc_all_q8_bt_t512_supported_;
 std::optional<bool> hc_down_mivfp4_bt_supported_;
+
+enum class HcT1Mode : U32 { FusedT512 = 0u, SplitHiOcc = 1u };
+
+static HcT1Mode hc_t1_mode() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_HC_MODE");
+      env != nullptr && std::string_view(env) == "split_hiocc") {
+    return HcT1Mode::SplitHiOcc;
+  }
+  return HcT1Mode::FusedT512;
+}
+
+static bool hc_all_bt_enabled() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_HC_ALL_BT");
+      env != nullptr && std::string_view(env) == "1") {
+    return false;
+  }
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_HC_T512");
+      env != nullptr && std::string_view(env) == "1") {
+    return false;
+  }
+  return true;
+}
 
 static bool hc_mivfp4_fused_enabled() noexcept {
   if (const char *env = std::getenv("OMLX_M5_DISABLE_HC_MIVFP4_FUSED");
@@ -129,6 +153,57 @@ bool hc_all_mivfp4_t512_eligible() {
         (pinfo.max_threads_per_threadgroup >= 512ULL);
   }
   return *hc_all_mivfp4_t512_supported_;
+}
+
+bool hc_all_mivfp4_bt_t512_eligible() {
+  if (!hc_all_bt_enabled()) {
+    return false;
+  }
+  if (!hc_all_mivfp4_bt_t512_supported_.has_value()) {
+    const std::string lib_key = "qwen.forward.library.qwen_forward";
+    context.register_library(
+        {.key = lib_key,
+         .path = libraries / "omlx_m5_qwen_forward.metallib"});
+    const bool icb = context.capabilities().profile.compute_icb_eligible;
+    const auto p_fwht = context.warmup_pipeline(
+        {.key = "qwen.forward.qwen4_hc_all_mivfp4_fwht_bt_t512",
+         .library_key = lib_key,
+         .function_name = "qwen4_hc_all_mivfp4_fwht_bt_t512",
+         .variant = "fixed-qwen",
+         .support_indirect_command_buffers = icb});
+    const auto p_mix = context.warmup_pipeline(
+        {.key = "qwen.forward.qwen4_hc_all_mivfp4_bt_t512",
+         .library_key = lib_key,
+         .function_name = "qwen4_hc_all_mivfp4_bt_t512",
+         .variant = "fixed-qwen",
+         .support_indirect_command_buffers = icb});
+    hc_all_mivfp4_bt_t512_supported_ =
+        (p_fwht.max_threads_per_threadgroup >= 512ULL &&
+         p_mix.max_threads_per_threadgroup >= 512ULL);
+  }
+  return *hc_all_mivfp4_bt_t512_supported_;
+}
+
+bool hc_all_q8_bt_t512_eligible() {
+  if (!hc_all_bt_enabled()) {
+    return false;
+  }
+  if (!hc_all_q8_bt_t512_supported_.has_value()) {
+    const std::string lib_key = "qwen.forward.library.qwen_forward";
+    context.register_library(
+        {.key = lib_key,
+         .path = libraries / "omlx_m5_qwen_forward.metallib"});
+    const auto pinfo = context.warmup_pipeline(
+        {.key = "qwen.forward.qwen4_hc_all_q8_bt_t512",
+         .library_key = lib_key,
+         .function_name = "qwen4_hc_all_q8_bt_t512",
+         .variant = "fixed-qwen",
+         .support_indirect_command_buffers =
+             context.capabilities().profile.compute_icb_eligible});
+    hc_all_q8_bt_t512_supported_ =
+        (pinfo.max_threads_per_threadgroup >= 512ULL);
+  }
+  return *hc_all_q8_bt_t512_supported_;
 }
 
 bool hc_down_mivfp4_bt_eligible() {
@@ -375,8 +450,41 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
     const U32 next_inj = cur_inj ^ 1u;
     const U32 inj_in_off = cur_inj * t * streams;
     const U32 inj_out_off = next_inj * t * streams;
-    // Empirical Apple10 M5 Ultra (80c) calibration: 1-dispatch mega-kernel wins
-    // at T == 1, while at T >= 2 (MTP verify / B=4) t80 + weight-reuse bt wins.
+    // Stage-3 P4b A/B mode: OMLX_M5_HC_MODE=split_hiocc runs spin-free
+    // high-occupancy 2-dispatch t160_down (160 TGs x 256 thr) + t320_up (320
+    // TGs x 128 thr = 4 TGs/core on 80c M5 Ultra) at T == 1.
+    if (t == 1u && hc_t1_mode() == HcT1Mode::SplitHiOcc) {
+      auto &d = e.emit(
+          "qwen_forward", "qwen4_hc_norm_down_inject_mivfp4_t160",
+          {.width = 32, .height = U64(rank / 2u) * 8ULL, .depth = 1},
+          {.width = 32, .height = 8},
+          {hc_src, delta, direct(nw, w), hc_dst, hc_normed, hc_code(down),
+           hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+           hc_bias(inj), hc_down, hc_inject});
+      e.dynamic(d, 13,
+                words({t, U32(injection != nullptr), U32(deferred),
+                       flags & 0x2Bu, inj_in_off, inj_out_off,
+                       word(float(config.rms_norm_eps)), 0u}),
+                0);
+      if (deferred && hc_in_up != nullptr)
+        *hc_in_up = !src_is_up;
+      if (injection != nullptr && inj_slot != nullptr)
+        *inj_slot = next_inj;
+      auto &up = e.emit(
+          "qwen_forward", "qwen4_hc_up_mix_mivfp4_t320",
+          {.width = 32, .height = U64(h / 8u) * 4ULL, .depth = 1},
+          {.width = 32, .height = 4},
+          {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+           norm});
+      e.dynamic(
+          up, 6,
+          words({t, U32(injection != nullptr), U32(eff_k(up_w)), flags}), 0);
+      return;
+    }
+    const bool pure_miv_fwht =
+        down_mivfp4 && up_mivfp4 && down.has_fwht64() && up_w.has_fwht64() &&
+        (!injection || is_hc_nax_v2(*injection));
+    // T == 1: 1-dispatch coherent mega-kernel (default fused_t512).
     const U32 all_tgs =
         (t == 1u && (!deferred || hc_src.buffer != hc_dst.buffer))
             ? hc_all_select_grid_tgs(silicon_tuning.gpu_cores)
@@ -384,9 +492,6 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
     if (all_tgs > 0u && (!any_mivfp4 || hc_all_mivfp4_t512_eligible())) {
       const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
       const bool use_t512 = any_mivfp4 || hc_all_t512_eligible();
-      const bool pure_miv_fwht =
-          down_mivfp4 && up_mivfp4 && down.has_fwht64() && up_w.has_fwht64() &&
-          (!injection || is_hc_nax_v2(*injection));
       const char *all_fn =
           pure_miv_fwht
               ? "qwen4_hc_all_mivfp4_fwht_t512"
@@ -405,6 +510,43 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       e.dynamic(all, 17,
                 words({t, U32(injection != nullptr), U32(deferred), flags,
                        U32(eff_k(up_w)), all_tgs, inj_in_off, inj_out_off,
+                       word(float(config.rms_norm_eps)), sync_slot}),
+                0);
+      if (deferred && hc_in_up != nullptr)
+        *hc_in_up = !src_is_up;
+      if (injection != nullptr && inj_slot != nullptr)
+        *inj_slot = next_inj;
+      return;
+    }
+    // Pulled-forward P5c (T = 2..5): 1-dispatch weight-reusing bt_t512
+    // eliminates 194 dispatches & 194 UltraFusion barriers on verify_t4 while
+    // loading down_w, inject_w, nw, and up_w ONCE across all rows in 1..5.
+    const U32 all_bt_tgs =
+        (t >= 2u && t <= 5u && (!deferred || hc_src.buffer != hc_dst.buffer) &&
+         hc_all_bt_enabled())
+            ? hc_all_select_grid_tgs(silicon_tuning.gpu_cores)
+            : 0u;
+    if (all_bt_tgs > 0u && (any_mivfp4 ? hc_all_mivfp4_bt_t512_eligible()
+                                       : hc_all_q8_bt_t512_eligible())) {
+      const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
+      const char *bt_fn =
+          pure_miv_fwht
+              ? "qwen4_hc_all_mivfp4_fwht_bt_t512"
+              : (any_mivfp4 ? "qwen4_hc_all_mivfp4_bt_t512"
+                            : "qwen4_hc_all_q8_bt_t512");
+      const Ref hc_fwht =
+          down.has_fwht64() ? ensure_hc_normed_fwht_buf(w) : hc_normed;
+      auto &all = e.emit(
+          "qwen_forward", bt_fn,
+          {.width = 32, .height = U64(all_bt_tgs) * 16ULL, .depth = 1},
+          {.width = 32, .height = 16},
+          {hc_src, delta, direct(nw, w), hc_dst, hc_code(down), hc_scale(down),
+           hc_bias(down), hc_code(inj), hc_scale(inj), hc_bias(inj),
+           hc_code(up_w), hc_scale(up_w), hc_bias(up_w), hc_down, hc_inject,
+           norm, ensure_hc_sync_buf(), hc_normed, hc_fwht});
+      e.dynamic(all, 19,
+                words({t, U32(injection != nullptr), U32(deferred), flags,
+                       U32(eff_k(up_w)), all_bt_tgs, inj_in_off, inj_out_off,
                        word(float(config.rms_norm_eps)), sync_slot}),
                 0);
       if (deferred && hc_in_up != nullptr)
