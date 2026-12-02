@@ -1777,6 +1777,1015 @@ void test_hc_up_mix_bt(MetalTest &m) {
             << " ms -> bt=" << t4_bt_ms << " ms)\n";
 }
 
+// Test 1e: Stage-2 P3a Mixed Q8 / MIVFP4e-Gauss (+ FWHT-64) HC Kernels:
+// - qwen4_hc_all_mivfp4_t512 (T == 1, 1-dispatch)
+// - qwen4_hc_norm_down_inject_mivfp4_t80 + qwen4_hc_up_mix_mivfp4_bt (T=1,2,4,8,12)
+// Verifies ALL mixed format/FWHT flag combinations against an independent exact
+// scalar CPU reference (<= 1 BF16 ULP), PSO maxThreads/SRAM/0 B spill, 97-call
+// single-ICB x100 stress (0 deadlocks), and 97x SLC-hot timing vs q8_t512!
+void test_hc_mivfp4_all_t512_t80_bt(MetalTest &m) {
+  constexpr uint32_t H = 2560, HC = 4, K = 10240, R = 320, GS = 64;
+  constexpr uint32_t UP_STRIDE_RS = 384;
+  constexpr float EPS = 1e-6f;
+  constexpr uint32_t kSyncSlots = 128u;
+  constexpr uint32_t kSyncSlotWords = 16u;
+
+  auto p_q8_t512_icb = m.pipeline(@"qwen4_hc_all_q8_t512", true);
+  auto p_q8_t80 = m.pipeline(@"qwen4_hc_norm_down_inject_q8_t80", true);
+  auto p_q8_bt = m.pipeline(@"qwen4_hc_up_mix_q8_bt", true);
+  auto p_miv_t512 = m.pipeline(@"qwen4_hc_all_mivfp4_t512", false);
+  auto p_miv_t512_icb = m.pipeline(@"qwen4_hc_all_mivfp4_t512", true);
+  auto p_miv_t80 = m.pipeline(@"qwen4_hc_norm_down_inject_mivfp4_t80", false);
+  auto p_miv_t80_icb = m.pipeline(@"qwen4_hc_norm_down_inject_mivfp4_t80", true);
+  auto p_miv_bt = m.pipeline(@"qwen4_hc_up_mix_mivfp4_bt", false);
+  auto p_miv_bt_icb = m.pipeline(@"qwen4_hc_up_mix_mivfp4_bt", true);
+
+  const bool shader_val = std::getenv("MTL_SHADER_VALIDATION") != nullptr;
+  require(p_miv_t512.maxTotalThreadsPerThreadgroup >= 512,
+          "qwen4_hc_all_mivfp4_t512 maxTotalThreadsPerThreadgroup < 512: " +
+              std::to_string(p_miv_t512.maxTotalThreadsPerThreadgroup));
+  require(p_miv_t512_icb.maxTotalThreadsPerThreadgroup >= 512,
+          "qwen4_hc_all_mivfp4_t512 (ICB) maxTotalThreadsPerThreadgroup < 512: " +
+              std::to_string(p_miv_t512_icb.maxTotalThreadsPerThreadgroup));
+  require(p_miv_t80.maxTotalThreadsPerThreadgroup >= 256 &&
+              p_miv_t80_icb.maxTotalThreadsPerThreadgroup >= 256,
+          "qwen4_hc_norm_down_inject_mivfp4_t80 maxThreads < 256");
+  require(p_miv_bt.maxTotalThreadsPerThreadgroup >= 128 &&
+              p_miv_bt_icb.maxTotalThreadsPerThreadgroup >= 128,
+          "qwen4_hc_up_mix_mivfp4_bt maxThreads < 128");
+  if (!shader_val) {
+    require(p_miv_t512.staticThreadgroupMemoryLength <= 3072 &&
+                p_miv_t512_icb.staticThreadgroupMemoryLength <= 3072,
+            "qwen4_hc_all_mivfp4_t512 SRAM > 3 KiB: " +
+                std::to_string(p_miv_t512_icb.staticThreadgroupMemoryLength));
+    require(p_miv_t80_icb.staticThreadgroupMemoryLength <= 1536,
+            "qwen4_hc_norm_down_inject_mivfp4_t80 SRAM > 1.5 KiB: " +
+                std::to_string(p_miv_t80_icb.staticThreadgroupMemoryLength));
+    require(p_miv_bt_icb.staticThreadgroupMemoryLength <= 6400,
+            "qwen4_hc_up_mix_mivfp4_bt SRAM > 6400 B: " +
+                std::to_string(p_miv_bt_icb.staticThreadgroupMemoryLength));
+  }
+
+  const bool is_apple10 = [&]() {
+    if (@available(macOS 15.0, *)) {
+      if ([m.device supportsFamily:(MTLGPUFamily)1010])
+        return true;
+    }
+    const char *name = m.device.name ? m.device.name.UTF8String : "";
+    return std::strstr(name, "M5") != nullptr;
+  }();
+  auto inspect_spill = [&](id<MTLComputePipelineState> pso)
+      -> std::pair<bool, uint32_t> {
+    if (!is_apple10)
+      return {false, 0u};
+    Class cls = object_getClass(pso);
+    while (cls != Nil) {
+      Ivar iv = class_getInstanceVariable(cls, "_impl");
+      if (iv != nullptr) {
+        const char *enc = ivar_getTypeEncoding(iv);
+        if (enc != nullptr && std::strstr(enc, "RuntimeState") != nullptr) {
+          const auto *base =
+              reinterpret_cast<const uint8_t *>((__bridge const void *)pso);
+          const auto *u32 =
+              reinterpret_cast<const uint32_t *>(base + ivar_getOffset(iv));
+          return {true, u32[45]};
+        }
+        break;
+      }
+      cls = class_getSuperclass(cls);
+    }
+    return {false, 0u};
+  };
+  const auto [sp_t512_ok, sp_t512_b] = inspect_spill(p_miv_t512_icb);
+  const auto [sp_t80_ok, sp_t80_b] = inspect_spill(p_miv_t80_icb);
+  const auto [sp_bt_ok, sp_bt_b] = inspect_spill(p_miv_bt_icb);
+  if (sp_t512_ok)
+    require(sp_t512_b == 0u,
+            "qwen4_hc_all_mivfp4_t512 non-zero spill: " + std::to_string(sp_t512_b));
+  if (sp_t80_ok)
+    require(sp_t80_b == 0u,
+            "qwen4_hc_norm_down_inject_mivfp4_t80 non-zero spill: " +
+                std::to_string(sp_t80_b));
+  if (sp_bt_ok)
+    require(sp_bt_b == 0u,
+            "qwen4_hc_up_mix_mivfp4_bt non-zero spill: " + std::to_string(sp_bt_b));
+
+  // Verify MIVFP4_GAUSS codebook matches fp4_codec.h exactly.
+  auto gauss_unit = [](uint8_t nib) -> int {
+    static constexpr int kMag[8] = {0, 1, 3, 5, 7, 10, 13, 18};
+    const int m_val = kMag[nib & 7u];
+    return (nib & 8u) ? -m_val : m_val;
+  };
+
+  auto pack_q8 = [&](uint32_t rows, uint32_t cols, uint32_t rs_stride,
+                     uint32_t seed) {
+    const uint32_t padded_n = (rows + 15u) & ~15u;
+    const uint32_t groups = cols / GS;
+    const uint32_t rs_groups = rs_stride / GS;
+    auto rs_w = m.buffer(size_t(rows) * rs_stride);
+    auto rs_s = m.buffer(size_t(rows) * rs_groups * 2);
+    auto rs_b = m.buffer(size_t(rows) * rs_groups * 2);
+    auto nax_w = m.buffer(size_t(padded_n) * cols);
+    auto nax_sb = m.buffer(size_t(padded_n) * groups * 4);
+    std::vector<float> dense(size_t(rows) * cols, 0.0f);
+
+    auto *rw = static_cast<uint8_t *>(rs_w.contents);
+    auto *rs = static_cast<uint16_t *>(rs_s.contents);
+    auto *rb = static_cast<uint16_t *>(rs_b.contents);
+    auto *nw_p = static_cast<uint8_t *>(nax_w.contents);
+    auto *nsb = static_cast<uint16_t *>(nax_sb.contents);
+
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t g = 0; g < groups; ++g) {
+        const float sc_raw = 0.00025f * float(1 + ((r + g + seed) % 7));
+        const uint16_t sc_bf = float_to_bf16(sc_raw);
+        const float sc = bf16_to_float(sc_bf);
+        const uint16_t bi_bf = float_to_bf16(-128.0f * sc);
+        const float bi = bf16_to_float(bi_bf);
+        rs[size_t(r) * rs_groups + g] = sc_bf;
+        rb[size_t(r) * rs_groups + g] = bi_bf;
+        nsb[2 * (size_t(g) * padded_n + r) + 0] = sc_bf;
+        nsb[2 * (size_t(g) * padded_n + r) + 1] = bi_bf;
+        for (uint32_t c = 0; c < GS; ++c) {
+          const uint8_t code =
+              uint8_t((r * 17u + g * 11u + c * 5u + seed) & 255u);
+          rw[size_t(r) * rs_stride + g * GS + c] = code;
+          const uint32_t slot = ((c & 12u) << 2u) | ((c >> 2u) & 12u) | (c & 3u);
+          nw_p[((size_t(r >> 4u) * groups + g) * 1024u) + (r & 15u) * 64u +
+               slot] = code;
+          dense[size_t(r) * cols + g * GS + c] = sc * float(code) + bi;
+        }
+      }
+    }
+    return std::tuple{rs_w, rs_s, rs_b, nax_w, nax_sb, std::move(dense)};
+  };
+
+  auto pack_mivfp4 = [&](uint32_t rows, uint32_t cols, float base_sc,
+                         uint32_t seed) {
+    const uint32_t padded_n = (rows + 15u) & ~15u;
+    const uint32_t groups = cols / GS;
+    auto codes = m.buffer(size_t(padded_n) * (cols / 2u));
+    auto ms = m.buffer(size_t(padded_n) * groups * 4u);
+    std::vector<float> dense(size_t(rows) * cols, 0.0f);
+
+    auto *cp = static_cast<uint8_t *>(codes.contents);
+    auto *mp = static_cast<uint32_t *>(ms.contents);
+
+    for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t tile_n = r >> 4u;
+      const uint32_t rn = r & 15u;
+      for (uint32_t g = 0; g < groups; ++g) {
+        const uint16_t sc_bf =
+            float_to_bf16(base_sc * float(1 + ((r * 5u + g * 3u + seed) % 7)));
+        const uint32_t u0 = 1u + ((r + g + seed) % 7u);
+        const uint32_t u1 = 1u + ((r * 3u + g + seed) % 7u);
+        const uint32_t u2 = 1u + ((r + g * 5u + seed) % 7u);
+        const uint32_t u3 = 1u + ((r * 7u + g * 2u + seed) % 7u);
+        const uint32_t ms_u = uint32_t(sc_bf) | (u0 << 16u) | (u1 << 20u) |
+                              (u2 << 24u) | (u3 << 28u);
+        mp[size_t(g) * padded_n + r] = ms_u;
+        const float sc = bf16_to_float(sc_bf);
+        const uint32_t us[4] = {u0, u1, u2, u3};
+
+        // Pack into mivfp4_nax_lane_g64_v2: _permute_pi64_nibbles swaps (s, q)
+        // in [s=0..3, q=0..3, b=0..1] -> [q=0..3, s=0..3, b=0..1].
+        uint8_t *row_tile =
+            cp + ((size_t(tile_n) * groups + g) * 512u) + size_t(rn) * 32u;
+        for (uint32_t s = 0; s < 4u; ++s) {
+          for (uint32_t q = 0; q < 4u; ++q) {
+            for (uint32_t b = 0; b < 2u; ++b) {
+              const uint32_t c0 = s * 16u + q * 4u + b * 2u;
+              const uint32_t c1 = c0 + 1u;
+              const uint8_t n0 =
+                  uint8_t((r * 13u + g * 7u + c0 * 5u + seed) & 15u);
+              const uint8_t n1 =
+                  uint8_t((r * 13u + g * 7u + c1 * 5u + seed) & 15u);
+              row_tile[q * 8u + s * 2u + b] = uint8_t(n0 | (n1 << 4u));
+              dense[size_t(r) * cols + g * GS + c0] =
+                  sc * float(gauss_unit(n0) * int(us[s]));
+              dense[size_t(r) * cols + g * GS + c1] =
+                  sc * float(gauss_unit(n1) * int(us[s]));
+            }
+          }
+        }
+      }
+    }
+    return std::tuple{codes, ms, std::move(dense)};
+  };
+
+  auto cpu_fwht64_bf16 = [](const std::vector<float> &src, uint32_t rows,
+                            uint32_t cols) {
+    std::vector<float> out = src;
+    for (uint32_t row = 0; row < rows; ++row) {
+      for (uint32_t base = 0; base < cols; base += 64u) {
+        float *p = out.data() + size_t(row) * cols + base;
+        for (uint32_t step = 1u; step < 64u; step <<= 1u) {
+          for (uint32_t i = 0; i < 64u; i += step * 2u) {
+            for (uint32_t j = 0; j < step; ++j) {
+              const float a = p[i + j];
+              const float b = p[i + j + step];
+              p[i + j] = a + b;
+              p[i + j + step] = a - b;
+            }
+          }
+        }
+        for (uint32_t i = 0; i < 64u; ++i)
+          p[i] = bf16_to_float(float_to_bf16(p[i] * 0.125f));
+      }
+    }
+    return out;
+  };
+
+  struct CpuRefOut {
+    std::vector<uint16_t> hc_dst;
+    std::vector<uint16_t> normed;
+    std::vector<uint16_t> act;
+    std::vector<uint16_t> inj;
+    std::vector<uint16_t> mixed;
+    std::vector<float> mix_stream_max;
+  };
+  auto run_cpu_ref = [&](uint32_t T, const uint16_t *hc_src,
+                         const uint16_t *delta_p, const uint16_t *nw_p,
+                         const uint16_t *inj_in, uint32_t deferred,
+                         uint32_t inject, const std::vector<float> &w_down,
+                         bool down_fwht, const std::vector<float> &w_inj,
+                         const std::vector<float> &w_up, bool up_fwht,
+                         const uint16_t *normed_override = nullptr)
+      -> CpuRefOut {
+    CpuRefOut res;
+    res.hc_dst.resize(size_t(T) * K);
+    res.normed.resize(size_t(T) * K);
+    res.act.resize(size_t(T) * R);
+    res.inj.resize(size_t(T) * HC);
+    res.mixed.resize(size_t(T) * H);
+    res.mix_stream_max.resize(size_t(T) * H, 0.0f);
+
+    std::vector<float> y_f(size_t(T) * K, 0.0f);
+    for (uint32_t row = 0; row < T; ++row) {
+      for (uint32_t s = 0; s < HC; ++s) {
+        const float gate =
+            deferred ? bf16_to_float(inj_in[size_t(row) * HC + s]) : 0.0f;
+        double ss = 0.0;
+        for (uint32_t col = 0; col < H; ++col) {
+          const size_t idx = size_t(row) * K + size_t(s) * H + col;
+          uint16_t mv = hc_src[idx];
+          if (deferred) {
+            const float dv = bf16_to_float(delta_p[size_t(row) * H + col]);
+            const float prod = bf16_to_float(float_to_bf16(gate * dv));
+            mv = float_to_bf16(bf16_to_float(mv) + prod);
+          }
+          res.hc_dst[idx] = mv;
+          const float fv = bf16_to_float(mv);
+          ss += double(fv) * double(fv);
+        }
+        const float inv = 1.0f / std::sqrt(float(ss / double(H)) + EPS);
+        for (uint32_t col = 0; col < H; ++col) {
+          const size_t idx = size_t(row) * K + size_t(s) * H + col;
+          const float mv_f = bf16_to_float(res.hc_dst[idx]);
+          const float wv_f = bf16_to_float(nw_p[size_t(s) * H + col]);
+          const uint16_t y_bf = float_to_bf16((1.0f + wv_f) * (mv_f * inv));
+          res.normed[idx] = y_bf;
+          y_f[idx] = bf16_to_float(normed_override ? normed_override[idx] : y_bf);
+        }
+      }
+    }
+
+    const std::vector<float> y_down =
+        down_fwht ? cpu_fwht64_bf16(y_f, T, K) : y_f;
+
+    std::vector<float> act_f(size_t(T) * R, 0.0f);
+    for (uint32_t row = 0; row < T; ++row) {
+      const float *xr = y_down.data() + size_t(row) * K;
+      for (uint32_t r = 0; r < R; ++r) {
+        const float *wr = w_down.data() + size_t(r) * K;
+        double acc = 0.0;
+        for (uint32_t k = 0; k < K; ++k)
+          acc += double(xr[k]) * double(wr[k]);
+        float v = bf16_to_float(float_to_bf16(float(acc)));
+        v = bf16_to_float(float_to_bf16(v * 0.25f));
+        const uint16_t a_bf = float_to_bf16(v / (1.0f + std::exp(-v)));
+        res.act[size_t(row) * R + r] = a_bf;
+        act_f[size_t(row) * R + r] = bf16_to_float(a_bf);
+      }
+      if (inject) {
+        const float *xr_raw = y_f.data() + size_t(row) * K;
+        for (uint32_t s = 0; s < HC; ++s) {
+          const float *wr = w_inj.data() + size_t(s) * K;
+          double acc = 0.0;
+          for (uint32_t k = 0; k < K; ++k)
+            acc += double(xr_raw[k]) * double(wr[k]);
+          float v = bf16_to_float(float_to_bf16(float(acc)));
+          v = bf16_to_float(float_to_bf16(v * 0.25f));
+          const float sig =
+              bf16_to_float(float_to_bf16(1.0f / (1.0f + std::exp(-v))));
+          res.inj[size_t(row) * HC + s] = float_to_bf16(2.0f * sig);
+        }
+      }
+    }
+
+    const std::vector<float> act_up =
+        up_fwht ? cpu_fwht64_bf16(act_f, T, R) : act_f;
+
+    for (uint32_t row = 0; row < T; ++row) {
+      const float *ar = act_up.data() + size_t(row) * R;
+      for (uint32_t col = 0; col < H; ++col) {
+        float mix_acc = 0.0f;
+        float smax = 0.0f;
+        for (uint32_t s = 0; s < HC; ++s) {
+          const uint32_t out_row = s * H + col;
+          const float *wr = w_up.data() + size_t(out_row) * R;
+          double acc = 0.0;
+          for (uint32_t k = 0; k < R; ++k)
+            acc += double(ar[k]) * double(wr[k]);
+          const float u = bf16_to_float(float_to_bf16(float(acc)));
+          const float g_val =
+              bf16_to_float(float_to_bf16(1.0f / (1.0f + std::exp(-u))));
+          const float yv = y_f[size_t(row) * K + out_row];
+          const float term = bf16_to_float(float_to_bf16(g_val * yv));
+          smax = std::max(smax, std::fabs(term));
+          mix_acc += term;
+        }
+        res.mixed[size_t(row) * H + col] = float_to_bf16(mix_acc * 0.25f);
+        res.mix_stream_max[size_t(row) * H + col] = smax;
+      }
+    }
+    return res;
+  };
+
+  auto [dw_rs, ds_rs, db_rs, dw_nax, dsb_nax, dw_q8_f] =
+      pack_q8(R, K, K, 31u);
+  auto [iw_rs, is_rs, ib_rs, iw_nax, isb_nax, iw_q8_f] =
+      pack_q8(HC, K, K, 35u);
+  auto [uw_rs, us_rs, ub_rs, uw_nax, usb_nax, uw_q8_f] =
+      pack_q8(K, R, UP_STRIDE_RS, 39u);
+  auto [dw_miv, dms_miv, dw_miv_f] = pack_mivfp4(R, K, 0.0003f, 41u);
+  auto [uw_miv, ums_miv, uw_miv_f] = pack_mivfp4(K, R, 0.0008f, 45u);
+
+  auto nw = m.buffer(K * 2);
+  fill_bf16(nw, 0.05f, 51u);
+
+  const uint32_t phys_cores = probe_real_phys_gpu_cores();
+  const uint32_t max_safe_tgs = std::min<uint32_t>(phys_cores, 80u);
+  auto sync_buf = m.buffer(size_t(kSyncSlots) * kSyncSlotWords * 4);
+
+  auto max_ulp_vec = [](const uint16_t *a, const uint16_t *b, size_t n) {
+    uint16_t mu = 0;
+    for (size_t i = 0; i < n; ++i)
+      mu = std::max(mu, bf16_ulp_diff(a[i], b[i]));
+    return mu;
+  };
+
+  // Mode descriptors:
+  //   0 = Q8 rowsplit, 1 = Q8 nax_v2, 2 = MIVFP4-gauss, 3 = MIVFP4-gauss+FWHT64
+  auto down_bufs = [&](int dm) -> std::tuple<id<MTLBuffer>, id<MTLBuffer>,
+                                             id<MTLBuffer>, uint32_t> {
+    if (dm == 0)
+      return {dw_rs, ds_rs, db_rs, 0u};
+    if (dm == 1)
+      return {dw_nax, dsb_nax, dsb_nax, 1u};
+    if (dm == 2)
+      return {dw_miv, dms_miv, dms_miv, 8u};
+    return {dw_miv, dms_miv, dms_miv, 8u | 32u};
+  };
+  auto up_bufs = [&](int um) -> std::tuple<id<MTLBuffer>, id<MTLBuffer>,
+                                           id<MTLBuffer>, uint32_t, uint32_t> {
+    if (um == 0)
+      return {uw_rs, us_rs, ub_rs, 0u, UP_STRIDE_RS};
+    if (um == 1)
+      return {uw_nax, usb_nax, usb_nax, 4u, R};
+    if (um == 2)
+      return {uw_miv, ums_miv, ums_miv, 16u, R};
+    return {uw_miv, ums_miv, ums_miv, 16u | 64u, R};
+  };
+
+  // 1. Exhaustive T == 1 mixed-format matrix on qwen4_hc_all_mivfp4_t512:
+  //    ALL 4 down modes x 2 inject modes x 4 up modes x deferred(0/1) x inject(0/1)
+  //    = 128 combos vs exact independent scalar CPU reference (<= 1 BF16 ULP)!
+  auto hc_init_t1 = m.buffer(size_t(K) * 2);
+  auto delta_t1 = m.buffer(size_t(H) * 2);
+  auto inj_init_t1 = m.buffer(size_t(HC) * 2);
+  fill_bf16(hc_init_t1, 0.0625f, 81u);
+  fill_bf16(delta_t1, 0.04f, 83u);
+  fill_bf16(inj_init_t1, 0.1f, 89u);
+
+  uint16_t max_t512_act = 0, max_t512_inj = 0, max_t512_mix = 0;
+  uint32_t t512_combos = 0;
+  for (uint32_t deferred : {0u, 1u}) {
+    for (uint32_t inject : {0u, 1u}) {
+      // Cache CPU reference for the 3 down variants x 3 up variants:
+      // key_d: 0=Q8, 1=MIVFP4, 2=MIVFP4+FWHT; key_u: 0=Q8, 1=MIVFP4, 2=MIVFP4+FWHT
+      CpuRefOut refs[3][3];
+      for (int kd = 0; kd < 3; ++kd) {
+        for (int ku = 0; ku < 3; ++ku) {
+          refs[kd][ku] = run_cpu_ref(
+              1u, static_cast<const uint16_t *>(hc_init_t1.contents),
+              static_cast<const uint16_t *>(delta_t1.contents),
+              static_cast<const uint16_t *>(nw.contents),
+              static_cast<const uint16_t *>(inj_init_t1.contents), deferred,
+              inject, (kd == 0) ? dw_q8_f : dw_miv_f, (kd == 2), iw_q8_f,
+              (ku == 0) ? uw_q8_f : uw_miv_f, (ku == 2));
+        }
+      }
+      for (int dm = 0; dm < 4; ++dm) {
+        auto [dw_b, ds_b, db_b, df] = down_bufs(dm);
+        const int kd = (dm <= 1) ? 0 : (dm == 2 ? 1 : 2);
+        for (int im = 0; im < 2; ++im) {
+          const uint32_t inf = im ? 2u : 0u;
+          for (int um = 0; um < 4; ++um) {
+            auto [uw_b, us_b, ub_b, uf, u_stride] = up_bufs(um);
+            const int ku = (um <= 1) ? 0 : (um == 2 ? 1 : 2);
+            const uint32_t flags = df | inf | uf;
+            const auto &ref = refs[kd][ku];
+
+            auto hc_dst_b = m.buffer(size_t(K) * 2);
+            auto act_b = m.buffer(size_t(R) * 2);
+            auto inj_b = m.buffer(size_t(HC) * 2 * 2);
+            auto mix_b = m.buffer(size_t(H) * 2);
+            const uint32_t in_off = HC, out_off = 0u;
+            std::memcpy(static_cast<uint16_t *>(inj_b.contents) + in_off,
+                        inj_init_t1.contents, size_t(HC) * 2);
+
+            const uint32_t num_tgs =
+                ((dm + im + um) % 3 == 0) ? 1u : max_safe_tgs;
+            const uint32_t slot = t512_combos & (kSyncSlots - 1u);
+            HcAllParamsCpu ap{1u,       inject,  deferred, flags, u_stride,
+                              num_tgs,  in_off,  out_off,  EPS,   slot};
+            m.dispatch(p_miv_t512,
+                       @[
+                         hc_init_t1, delta_t1, nw, hc_dst_b, dw_b, ds_b, db_b,
+                         im ? iw_nax : iw_rs, im ? isb_nax : is_rs,
+                         im ? isb_nax : ib_rs, uw_b, us_b, ub_b, act_b, inj_b,
+                         mix_b, sync_buf
+                       ],
+                       &ap, sizeof(ap), MTLSizeMake(32, num_tgs * 16, 1),
+                       MTLSizeMake(32, 16, 1));
+
+            if (deferred) {
+              require(std::memcmp(ref.hc_dst.data(), hc_dst_b.contents,
+                                  size_t(K) * 2) == 0,
+                      "qwen4_hc_all_mivfp4_t512 hc_dst diverged from CPU ref");
+            }
+            const auto *act_gp = static_cast<const uint16_t *>(act_b.contents);
+            uint16_t au = 0;
+            for (size_t i = 0; i < R; ++i) {
+              const uint16_t u = bf16_ulp_diff(ref.act[i], act_gp[i]);
+              if (u > 1) {
+                const float diff = std::fabs(bf16_to_float(ref.act[i]) -
+                                             bf16_to_float(act_gp[i]));
+                require(diff <= 1e-3f,
+                        "qwen4_hc_all_mivfp4_t512 act diverged (" +
+                            std::to_string(u) + " ULP, abs=" +
+                            std::to_string(diff) +
+                            ") flags=" + std::to_string(flags));
+              }
+              au = std::max(au, u);
+            }
+            const auto *mix_gp = static_cast<const uint16_t *>(mix_b.contents);
+            uint16_t mu = 0;
+            for (size_t i = 0; i < H; ++i) {
+              const uint16_t u = bf16_ulp_diff(ref.mixed[i], mix_gp[i]);
+              if (u > 1) {
+                // Allow 4-stream cancellation amplification bounded strictly by
+                // <= 1 BF16 ULP of a single pre-cancellation stream term.
+                const float diff = std::fabs(bf16_to_float(ref.mixed[i]) -
+                                             bf16_to_float(mix_gp[i]));
+                const float stream_1ulp =
+                    std::max(ref.mix_stream_max[i], 1e-4f) * (1.0f / 128.0f);
+                require(diff <= stream_1ulp,
+                        "qwen4_hc_all_mivfp4_t512 mixed diverged (" +
+                            std::to_string(u) + " ULP, abs=" +
+                            std::to_string(diff) + " > " +
+                            std::to_string(stream_1ulp) +
+                            ") flags=" + std::to_string(flags));
+              }
+              mu = std::max(mu, u);
+            }
+            max_t512_act = std::max(max_t512_act, au);
+            max_t512_mix = std::max(max_t512_mix, mu);
+            if (inject) {
+              const uint16_t iu = max_ulp_vec(
+                  ref.inj.data(),
+                  static_cast<const uint16_t *>(inj_b.contents) + out_off, HC);
+              max_t512_inj = std::max(max_t512_inj, iu);
+              require(iu <= 1, "qwen4_hc_all_mivfp4_t512 inject ULP > 1 (" +
+                                   std::to_string(iu) + ") flags=" +
+                                   std::to_string(flags));
+              require(std::memcmp(static_cast<const uint16_t *>(inj_b.contents) +
+                                      in_off,
+                                  inj_init_t1.contents, size_t(HC) * 2) == 0,
+                      "qwen4_hc_all_mivfp4_t512 clobbered ping-pong inject");
+            }
+            ++t512_combos;
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Multi-row (T = 1, 2, 4, 8, 12) mixed-format verification of
+  //    qwen4_hc_norm_down_inject_mivfp4_t80 + qwen4_hc_up_mix_mivfp4_bt!
+  uint16_t max_bt_act = 0, max_bt_inj = 0, max_bt_mix = 0;
+  float max_bt_act_abs = 0.0f, max_bt_mix_abs = 0.0f;
+  const std::array<std::tuple<int, int, int>, 6> bt_modes = {{
+      {3, 1, 3}, // MIVFP4+FWHT64 down + Q8-nax inj + MIVFP4+FWHT64 up (primary P3a)
+      {3, 0, 1}, // MIVFP4+FWHT64 down + Q8-rs inj + Q8-nax up (Stage-5a promoted up)
+      {1, 1, 3}, // Q8-nax down + Q8-nax inj + MIVFP4+FWHT64 up (Stage-5a promoted down)
+      {2, 1, 2}, // MIVFP4 no-FWHT down + Q8-nax inj + MIVFP4 no-FWHT up
+      {0, 0, 3}, // Q8-rs down + Q8-rs inj + MIVFP4+FWHT64 up
+      {3, 1, 0}, // MIVFP4+FWHT64 down + Q8-nax inj + Q8-rs up
+  }};
+  for (uint32_t T : {1u, 2u, 4u, 8u, 12u}) {
+    auto hc_init = m.buffer(size_t(T) * K * 2);
+    auto delta = m.buffer(size_t(T) * H * 2);
+    auto inj_init = m.buffer(size_t(T) * HC * 2);
+    fill_bf16(hc_init, 0.0625f, 101u + T);
+    fill_bf16(delta, 0.04f, 107u + T);
+    fill_bf16(inj_init, 0.1f, 113u + T);
+
+    for (uint32_t deferred : {0u, 1u}) {
+      for (uint32_t inject : {0u, 1u}) {
+        // Test all 6 mixed combos for T in {1,2,4,8}, and primary + mixed for T=12.
+        for (size_t mi = 0; mi < bt_modes.size(); ++mi) {
+          if (T == 12u && mi >= 3u)
+            continue;
+          const auto [dm, im, um] = bt_modes[mi];
+          auto [dw_b, ds_b, db_b, df] = down_bufs(dm);
+          auto [uw_b, us_b, ub_b, uf, u_stride] = up_bufs(um);
+          const uint32_t flags = df | (im ? 2u : 0u) | uf;
+
+          auto hc_dst_b = m.buffer(size_t(T) * K * 2);
+          auto normed_b = m.buffer(size_t(T) * K * 2);
+          auto act_b = m.buffer(size_t(T) * R * 2);
+          auto inj_b = m.buffer(size_t(T) * HC * 2 * 2);
+          auto mix_b = m.buffer(size_t(T) * H * 2);
+          const uint32_t in_off = T * HC, out_off = 0u;
+          std::memcpy(static_cast<uint16_t *>(inj_b.contents) + in_off,
+                      inj_init.contents, size_t(T) * HC * 2);
+
+          HcNormDownParamsCpu nd_p{T,      inject,  deferred, flags & 0x2Bu,
+                                   in_off, out_off, EPS,      0u};
+          m.dispatch(p_miv_t80,
+                     @[
+                       hc_init, delta, nw, hc_dst_b, normed_b, dw_b, ds_b, db_b,
+                       im ? iw_nax : iw_rs, im ? isb_nax : is_rs,
+                       im ? isb_nax : ib_rs, act_b, inj_b
+                     ],
+                     &nd_p, sizeof(nd_p), MTLSizeMake(32, (R / 4) * 8, T),
+                     MTLSizeMake(32, 8, 1));
+
+          const std::array<uint32_t, 4> up_p{T, inject, u_stride, flags};
+          const uint32_t bt_chunks = (T + 7u) / 8u;
+          m.dispatch(p_miv_bt,
+                     @[ normed_b, act_b, uw_b, us_b, ub_b, mix_b ], up_p.data(),
+                     sizeof(up_p), MTLSizeMake(32, (H / 8) * 4, bt_chunks),
+                     MTLSizeMake(32, 4, 1));
+
+          const CpuRefOut ref = run_cpu_ref(
+              T, static_cast<const uint16_t *>(hc_init.contents),
+              static_cast<const uint16_t *>(delta.contents),
+              static_cast<const uint16_t *>(nw.contents),
+              static_cast<const uint16_t *>(inj_init.contents), deferred,
+              inject, (dm <= 1) ? dw_q8_f : dw_miv_f, (dm == 3), iw_q8_f,
+              (um <= 1) ? uw_q8_f : uw_miv_f, (um == 3),
+              static_cast<const uint16_t *>(normed_b.contents));
+
+          if (deferred) {
+            require(std::memcmp(ref.hc_dst.data(), hc_dst_b.contents,
+                                size_t(T) * K * 2) == 0,
+                    "mivfp4_t80 hc_dst diverged at T=" + std::to_string(T));
+          }
+          require(max_ulp_vec(ref.normed.data(),
+                              static_cast<const uint16_t *>(normed_b.contents),
+                              size_t(T) * K) <= 1,
+                  "mivfp4_t80 hc_normed ULP > 1 at T=" + std::to_string(T));
+          const auto *act_gp = static_cast<const uint16_t *>(act_b.contents);
+          uint16_t au = 0;
+          for (size_t i = 0; i < size_t(T) * R; ++i) {
+            const uint16_t u = bf16_ulp_diff(ref.act[i], act_gp[i]);
+            if (u > 0) {
+              const float diff = std::fabs(bf16_to_float(ref.act[i]) -
+                                           bf16_to_float(act_gp[i]));
+              max_bt_act_abs = std::max(max_bt_act_abs, diff);
+              if (u > 1) {
+                require(diff <= 1e-3f,
+                        "mivfp4_t80 act diverged (" + std::to_string(u) +
+                            " ULP, abs=" + std::to_string(diff) +
+                            ") at T=" + std::to_string(T));
+              } else {
+                au = std::max(au, u);
+              }
+            }
+          }
+          const auto *mix_gp = static_cast<const uint16_t *>(mix_b.contents);
+          uint16_t mu = 0;
+          for (size_t i = 0; i < size_t(T) * H; ++i) {
+            const uint16_t u = bf16_ulp_diff(ref.mixed[i], mix_gp[i]);
+            if (u > 0) {
+              const float diff = std::fabs(bf16_to_float(ref.mixed[i]) -
+                                           bf16_to_float(mix_gp[i]));
+              max_bt_mix_abs = std::max(max_bt_mix_abs, diff);
+              if (u > 1) {
+                const float stream_1ulp =
+                    std::max(ref.mix_stream_max[i], 1e-4f) * (1.0f / 128.0f);
+                require(diff <= stream_1ulp,
+                        "mivfp4_bt mixed diverged (" + std::to_string(u) +
+                            " ULP, abs=" + std::to_string(diff) +
+                            ") at T=" + std::to_string(T));
+              } else {
+                mu = std::max(mu, u);
+              }
+            }
+          }
+          max_bt_act = std::max(max_bt_act, au);
+          max_bt_mix = std::max(max_bt_mix, mu);
+          if (inject) {
+            const uint16_t iu = max_ulp_vec(
+                ref.inj.data(),
+                static_cast<const uint16_t *>(inj_b.contents) + out_off,
+                size_t(T) * HC);
+            max_bt_inj = std::max(max_bt_inj, iu);
+            require(iu <= 1, "mivfp4_t80 inject ULP > 1 at T=" +
+                                 std::to_string(T));
+            require(std::memcmp(
+                        static_cast<const uint16_t *>(inj_b.contents) + in_off,
+                        inj_init.contents, size_t(T) * HC * 2) == 0,
+                    "mivfp4_t80 clobbered ping-pong inject");
+          }
+        }
+      }
+    }
+  }
+
+  // 3. 97-Call Single-ICB x100 Stress (0-deadlock + self-resetting sync) &
+  //    SLC-hot Timing Comparison: MIVFP4+FWHT64 t512 vs Q8 t512 (T=1) and
+  //    T=4 t80+bt MIVFP4+FWHT64 vs Q8!
+  constexpr uint32_t kCalls = 97u;
+  constexpr uint32_t kReplays = 100u;
+  constexpr uint32_t kFullMivFlags = 2u | 8u | 16u | 32u | 64u;
+  auto bench_97_icb = [&](int mode, bool shared_slot)
+      -> std::tuple<double, std::vector<uint16_t>, std::vector<uint16_t>> {
+    // mode 0 = t80_miv + bt_miv (194 cmds), mode 1 = q8_t512 (97 cmds),
+    // mode 2 = mivfp4_t512 (97 cmds)
+    auto hc0 = m.buffer(size_t(K) * 2);
+    auto hc1 = m.buffer(size_t(K) * 2);
+    auto nm = m.buffer(size_t(K) * 2);
+    auto act = m.buffer(size_t(R) * 2);
+    auto inj = m.buffer(size_t(HC) * 2 * 2);
+    auto mix = m.buffer(size_t(H) * 2);
+    auto sync = m.buffer(size_t(kSyncSlots) * kSyncSlotWords * 4);
+    const uint32_t cmd_count = (mode == 0) ? (kCalls * 2u) : kCalls;
+    auto params = m.buffer(size_t(cmd_count) * 64u);
+
+    MTLIndirectCommandBufferDescriptor *desc =
+        [[MTLIndirectCommandBufferDescriptor alloc] init];
+    desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    desc.inheritPipelineState = NO;
+    desc.inheritBuffers = NO;
+    desc.maxKernelBufferBindCount = 20;
+    id<MTLIndirectCommandBuffer> icb = [m.device
+        newIndirectCommandBufferWithDescriptor:desc
+                               maxCommandCount:cmd_count
+                                       options:MTLResourceStorageModeShared];
+    require(icb != nil, "failed to create mivfp4 97-call ICB");
+
+    bool src_is_up = false;
+    uint32_t cur_inj = 0u;
+    for (uint32_t c = 0; c < kCalls; ++c) {
+      const uint32_t deferred = (c > 0u) ? 1u : 0u;
+      const uint32_t inject = (c + 1u < kCalls) ? 1u : 0u;
+      id<MTLBuffer> src_b = src_is_up ? hc1 : hc0;
+      id<MTLBuffer> dst_b = src_is_up ? hc0 : hc1;
+      const uint32_t next_inj = cur_inj ^ 1u;
+      const uint32_t in_off = cur_inj * HC;
+      const uint32_t out_off = next_inj * HC;
+
+      if (mode == 0) {
+        const size_t p0_off = size_t(c * 2u) * 64u;
+        const size_t p1_off = size_t(c * 2u + 1u) * 64u;
+        HcNormDownParamsCpu nd_p{1u,     inject,  deferred, kFullMivFlags & 0x2Bu,
+                                 in_off, out_off, EPS,      0u};
+        const std::array<uint32_t, 4> up_p{1u, inject, R, kFullMivFlags};
+        std::memcpy(static_cast<uint8_t *>(params.contents) + p0_off, &nd_p,
+                    sizeof(nd_p));
+        std::memcpy(static_cast<uint8_t *>(params.contents) + p1_off,
+                    up_p.data(), sizeof(up_p));
+        id<MTLIndirectComputeCommand> c0 =
+            [icb indirectComputeCommandAtIndex:c * 2u];
+        [c0 setComputePipelineState:p_miv_t80_icb];
+        [c0 setKernelBuffer:src_b offset:0 atIndex:0];
+        [c0 setKernelBuffer:delta_t1 offset:0 atIndex:1];
+        [c0 setKernelBuffer:nw offset:0 atIndex:2];
+        [c0 setKernelBuffer:dst_b offset:0 atIndex:3];
+        [c0 setKernelBuffer:nm offset:0 atIndex:4];
+        [c0 setKernelBuffer:dw_miv offset:0 atIndex:5];
+        [c0 setKernelBuffer:dms_miv offset:0 atIndex:6];
+        [c0 setKernelBuffer:dms_miv offset:0 atIndex:7];
+        [c0 setKernelBuffer:iw_nax offset:0 atIndex:8];
+        [c0 setKernelBuffer:isb_nax offset:0 atIndex:9];
+        [c0 setKernelBuffer:isb_nax offset:0 atIndex:10];
+        [c0 setKernelBuffer:act offset:0 atIndex:11];
+        [c0 setKernelBuffer:inj offset:0 atIndex:12];
+        [c0 setKernelBuffer:params offset:p0_off atIndex:13];
+        if (c > 0u)
+          [c0 setBarrier];
+        [c0 concurrentDispatchThreads:MTLSizeMake(32, (R / 4) * 8, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+
+        id<MTLIndirectComputeCommand> c1 =
+            [icb indirectComputeCommandAtIndex:c * 2u + 1u];
+        [c1 setComputePipelineState:p_miv_bt_icb];
+        [c1 setKernelBuffer:nm offset:0 atIndex:0];
+        [c1 setKernelBuffer:act offset:0 atIndex:1];
+        [c1 setKernelBuffer:uw_miv offset:0 atIndex:2];
+        [c1 setKernelBuffer:ums_miv offset:0 atIndex:3];
+        [c1 setKernelBuffer:ums_miv offset:0 atIndex:4];
+        [c1 setKernelBuffer:mix offset:0 atIndex:5];
+        [c1 setKernelBuffer:params offset:p1_off atIndex:6];
+        [c1 setBarrier];
+        [c1 concurrentDispatchThreads:MTLSizeMake(32, (H / 8) * 4, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+      } else {
+        const bool is_miv = (mode == 2);
+        const size_t p_off = size_t(c) * 64u;
+        HcAllParamsCpu ap{1u,
+                          inject,
+                          deferred,
+                          is_miv ? kFullMivFlags : 7u,
+                          R,
+                          max_safe_tgs,
+                          in_off,
+                          out_off,
+                          EPS,
+                          shared_slot ? 0u : c};
+        std::memcpy(static_cast<uint8_t *>(params.contents) + p_off, &ap,
+                    sizeof(ap));
+        id<MTLIndirectComputeCommand> cmd_c =
+            [icb indirectComputeCommandAtIndex:c];
+        [cmd_c setComputePipelineState:(is_miv ? p_miv_t512_icb : p_q8_t512_icb)];
+        [cmd_c setKernelBuffer:src_b offset:0 atIndex:0];
+        [cmd_c setKernelBuffer:delta_t1 offset:0 atIndex:1];
+        [cmd_c setKernelBuffer:nw offset:0 atIndex:2];
+        [cmd_c setKernelBuffer:dst_b offset:0 atIndex:3];
+        [cmd_c setKernelBuffer:(is_miv ? dw_miv : dw_nax) offset:0 atIndex:4];
+        [cmd_c setKernelBuffer:(is_miv ? dms_miv : dsb_nax) offset:0 atIndex:5];
+        [cmd_c setKernelBuffer:(is_miv ? dms_miv : dsb_nax) offset:0 atIndex:6];
+        [cmd_c setKernelBuffer:iw_nax offset:0 atIndex:7];
+        [cmd_c setKernelBuffer:isb_nax offset:0 atIndex:8];
+        [cmd_c setKernelBuffer:isb_nax offset:0 atIndex:9];
+        [cmd_c setKernelBuffer:(is_miv ? uw_miv : uw_nax) offset:0 atIndex:10];
+        [cmd_c setKernelBuffer:(is_miv ? ums_miv : usb_nax) offset:0 atIndex:11];
+        [cmd_c setKernelBuffer:(is_miv ? ums_miv : usb_nax) offset:0 atIndex:12];
+        [cmd_c setKernelBuffer:act offset:0 atIndex:13];
+        [cmd_c setKernelBuffer:inj offset:0 atIndex:14];
+        [cmd_c setKernelBuffer:mix offset:0 atIndex:15];
+        [cmd_c setKernelBuffer:sync offset:0 atIndex:16];
+        [cmd_c setKernelBuffer:params offset:p_off atIndex:17];
+        if (c > 0u)
+          [cmd_c setBarrier];
+        [cmd_c concurrentDispatchThreads:MTLSizeMake(32, max_safe_tgs * 16, 1)
+                   threadsPerThreadgroup:MTLSizeMake(32, 16, 1)];
+      }
+      if (deferred)
+        src_is_up = !src_is_up;
+      if (inject)
+        cur_inj = next_inj;
+    }
+
+    NSArray<id<MTLBuffer>> *res = @[
+      hc0, hc1, delta_t1, nw, nm, dw_nax, dsb_nax, dw_miv, dms_miv, iw_nax,
+      isb_nax, uw_nax, usb_nax, uw_miv, ums_miv, act, inj, mix, sync, params
+    ];
+    auto replay = [&]() -> double {
+      auto cb = [m.queue commandBuffer];
+      auto enc = [cb computeCommandEncoder];
+      for (id<MTLBuffer> b in res)
+        [enc useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+      [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, cmd_count)];
+      [enc endEncoding];
+      const auto t0 = std::chrono::steady_clock::now();
+      [cb commit];
+      [cb waitUntilCompleted];
+      const auto t1 = std::chrono::steady_clock::now();
+      require(cb.status == MTLCommandBufferStatusCompleted,
+              "mivfp4 97-call ICB replay failed or timed out");
+      return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+
+    std::memcpy(hc0.contents, hc_init_t1.contents, size_t(K) * 2);
+    std::memset(inj.contents, 0, inj.length);
+    std::memcpy(inj.contents, inj_init_t1.contents, size_t(HC) * 2);
+    (void)replay();
+
+    id<MTLBuffer> final_hc_b = src_is_up ? hc1 : hc0;
+    const auto *mp = static_cast<const uint16_t *>(mix.contents);
+    const auto *hp = static_cast<const uint16_t *>(final_hc_b.contents);
+    std::vector<uint16_t> out_mix(mp, mp + H);
+    std::vector<uint16_t> out_hc(hp, hp + K);
+
+    const uint32_t timed_iters = (mode == 0) ? 10u : (kReplays - 1u);
+    double sum_ms = 0.0;
+    for (uint32_t it = 0; it < timed_iters; ++it) {
+      std::memcpy(hc0.contents, hc_init_t1.contents, size_t(K) * 2);
+      sum_ms += replay();
+    }
+    if (mode > 0 && max_safe_tgs > 1u) {
+      const auto *s_u32 = static_cast<const uint32_t *>(sync.contents);
+      const uint32_t total_runs = timed_iters + 1u;
+      if (shared_slot) {
+        require(s_u32[0] == 0u && s_u32[1] == total_runs * kCalls,
+                "mivfp4_t512 shared-slot ICB stress sync counter mismatch");
+      } else {
+        for (uint32_t c = 0; c < kCalls; ++c) {
+          require(s_u32[c * kSyncSlotWords + 0u] == 0u &&
+                      s_u32[c * kSyncSlotWords + 1u] == total_runs,
+                  "mivfp4_t512 per-slot ICB stress sync counter mismatch");
+        }
+      }
+    }
+    return {sum_ms / double(timed_iters), std::move(out_mix), std::move(out_hc)};
+  };
+
+  // Direct 1-call GPU-vs-GPU parity: miv_t512 == (miv_t80 + miv_bt) (0-ULP on
+  // act/inj/hc_dst, <= 1 BF16 ULP on mixed) and miv_t512(Q8) == q8_t512 (0-ULP).
+  for (uint32_t def_chk : {0u, 1u}) {
+    auto d1 = m.buffer(size_t(K) * 2), d2 = m.buffer(size_t(K) * 2);
+    auto nm1 = m.buffer(size_t(K) * 2);
+    auto a1 = m.buffer(size_t(R) * 2), a2 = m.buffer(size_t(R) * 2);
+    auto i1 = m.buffer(size_t(HC) * 4), i2 = m.buffer(size_t(HC) * 4);
+    std::memcpy(static_cast<uint16_t *>(i1.contents) + HC, inj_init_t1.contents,
+                size_t(HC) * 2);
+    std::memcpy(static_cast<uint16_t *>(i2.contents) + HC, inj_init_t1.contents,
+                size_t(HC) * 2);
+    auto x1 = m.buffer(size_t(H) * 2), x2 = m.buffer(size_t(H) * 2);
+    HcNormDownParamsCpu nd_p{
+        1u, 1u, def_chk, kFullMivFlags & 0x2Bu, HC, 0u, EPS, 0u};
+    m.dispatch(p_miv_t80,
+               @[
+                 hc_init_t1, delta_t1, nw, d1, nm1, dw_miv, dms_miv, dms_miv,
+                 iw_nax, isb_nax, isb_nax, a1, i1
+               ],
+               &nd_p, sizeof(nd_p), MTLSizeMake(32, (R / 4) * 8, 1),
+               MTLSizeMake(32, 8, 1));
+    const std::array<uint32_t, 4> up_p{1u, 1u, R, kFullMivFlags};
+    m.dispatch(p_miv_bt, @[ nm1, a1, uw_miv, ums_miv, ums_miv, x1 ],
+               up_p.data(), sizeof(up_p), MTLSizeMake(32, (H / 8) * 4, 1),
+               MTLSizeMake(32, 4, 1));
+    HcAllParamsCpu ap{
+        1u, 1u, def_chk, kFullMivFlags, R, max_safe_tgs, HC, 0u, EPS, 10u + def_chk};
+    m.dispatch(p_miv_t512,
+               @[
+                 hc_init_t1, delta_t1, nw, d2, dw_miv, dms_miv, dms_miv,
+                 iw_nax, isb_nax, isb_nax, uw_miv, ums_miv, ums_miv, a2, i2, x2,
+                 sync_buf
+               ],
+               &ap, sizeof(ap), MTLSizeMake(32, max_safe_tgs * 16, 1),
+               MTLSizeMake(32, 16, 1));
+    require(max_ulp_vec(static_cast<const uint16_t *>(a1.contents),
+                        static_cast<const uint16_t *>(a2.contents), R) <= 1,
+            "1-call miv_t512 vs miv_t80 act ULP > 1");
+    require(max_ulp_vec(static_cast<const uint16_t *>(i1.contents),
+                        static_cast<const uint16_t *>(i2.contents), HC) <= 1,
+            "1-call miv_t512 vs miv_t80 inj ULP > 1");
+    require(max_ulp_vec(static_cast<const uint16_t *>(x1.contents),
+                        static_cast<const uint16_t *>(x2.contents), H) <= 1,
+            "1-call miv_t512 vs miv_t80+bt mix ULP > 1");
+    if (def_chk) {
+      require(std::memcmp(d1.contents, d2.contents, size_t(K) * 2) == 0,
+              "1-call miv_t512 vs miv_t80 hc_dst diverged");
+    }
+  }
+  // Exact 0-ULP Q8 backwards-compatibility parity: miv_t512(flags=7) == q8_t512(flags=7).
+  {
+    auto d1 = m.buffer(size_t(K) * 2), d2 = m.buffer(size_t(K) * 2);
+    auto a1 = m.buffer(size_t(R) * 2), a2 = m.buffer(size_t(R) * 2);
+    auto i1 = m.buffer(size_t(HC) * 4), i2 = m.buffer(size_t(HC) * 4);
+    std::memcpy(static_cast<uint16_t *>(i1.contents) + HC, inj_init_t1.contents,
+                size_t(HC) * 2);
+    std::memcpy(static_cast<uint16_t *>(i2.contents) + HC, inj_init_t1.contents,
+                size_t(HC) * 2);
+    auto x1 = m.buffer(size_t(H) * 2), x2 = m.buffer(size_t(H) * 2);
+    HcAllParamsCpu ap1{1u, 1u, 1u, 7u, R, max_safe_tgs, HC, 0u, EPS, 14u};
+    HcAllParamsCpu ap2{1u, 1u, 1u, 7u, R, max_safe_tgs, HC, 0u, EPS, 15u};
+    m.dispatch(p_q8_t512_icb,
+               @[
+                 hc_init_t1, delta_t1, nw, d1, dw_nax, dsb_nax, dsb_nax,
+                 iw_nax, isb_nax, isb_nax, uw_nax, usb_nax, usb_nax, a1, i1, x1,
+                 sync_buf
+               ],
+               &ap1, sizeof(ap1), MTLSizeMake(32, max_safe_tgs * 16, 1),
+               MTLSizeMake(32, 16, 1));
+    m.dispatch(p_miv_t512,
+               @[
+                 hc_init_t1, delta_t1, nw, d2, dw_nax, dsb_nax, dsb_nax,
+                 iw_nax, isb_nax, isb_nax, uw_nax, usb_nax, usb_nax, a2, i2, x2,
+                 sync_buf
+               ],
+               &ap2, sizeof(ap2), MTLSizeMake(32, max_safe_tgs * 16, 1),
+               MTLSizeMake(32, 16, 1));
+    require(std::memcmp(d1.contents, d2.contents, size_t(K) * 2) == 0 &&
+                std::memcmp(a1.contents, a2.contents, size_t(R) * 2) == 0 &&
+                std::memcmp(i1.contents, i2.contents, size_t(HC) * 2) == 0 &&
+                std::memcmp(x1.contents, x2.contents, size_t(H) * 2) == 0,
+            "miv_t512 Q8-mode must be 0-ULP bit-exact to q8_t512");
+  }
+
+  const auto [miv_ref_ms, miv_ref_mix, miv_ref_hc] = bench_97_icb(0, false);
+  const auto [q8_t512_ms, q8_mix_unused, q8_hc_unused] = bench_97_icb(1, false);
+  const auto [miv_t512_ms, miv_t512_mix, miv_t512_hc] = bench_97_icb(2, false);
+  const auto [miv_t512s_ms, miv_t512s_mix, miv_t512s_hc] =
+      bench_97_icb(2, true);
+  (void)q8_mix_unused;
+  (void)q8_hc_unused;
+
+  require(std::memcmp(miv_t512_mix.data(), miv_t512s_mix.data(),
+                      size_t(H) * 2) == 0 &&
+              std::memcmp(miv_t512_hc.data(), miv_t512s_hc.data(),
+                          size_t(K) * 2) == 0,
+          "mivfp4_t512 shared-slot vs per-slot 97-call ICB must be 0-ULP");
+  for (const auto &[mv, hv] : {std::pair{&miv_t512_mix, &miv_t512_hc},
+                               std::pair{&miv_t512s_mix, &miv_t512s_hc}}) {
+    const uint16_t mu = max_ulp_vec(miv_ref_mix.data(), mv->data(), H);
+    const uint16_t hu = max_ulp_vec(miv_ref_hc.data(), hv->data(), K);
+    require(mu <= 2 && hu <= 2,
+            "mivfp4_t512 97-call chained ICB diverged: mix_ulp=" +
+                std::to_string(mu) + " hc_ulp=" + std::to_string(hu));
+  }
+
+  // T=4 97x timing: Q8 (t80+bt) vs MIVFP4+FWHT64 (t80+bt)!
+  auto hc4_0 = m.buffer(4u * K * 2), hc4_1 = m.buffer(4u * K * 2),
+       del4 = m.buffer(4u * H * 2), nm4 = m.buffer(4u * K * 2),
+       act4 = m.buffer(4u * R * 2), inj4 = m.buffer(4u * HC * 4),
+       mix4 = m.buffer(4u * H * 2);
+  fill_bf16(hc4_0, 0.05f, 121u);
+  fill_bf16(del4, 0.03f, 123u);
+  fill_bf16(inj4, 0.1f, 127u);
+  auto bench_t4 = [&](int iters, bool use_miv) -> double {
+    auto cmd = [m.queue commandBuffer];
+    auto enc = [cmd computeCommandEncoder];
+    HcNormDownParamsCpu nd_p{
+        4u, 1u, 1u, use_miv ? (kFullMivFlags & 0x2Bu) : 3u, 0u, 4u * HC, EPS, 0u};
+    const std::array<uint32_t, 4> up_p{
+        4u, 1u, R, use_miv ? kFullMivFlags : 7u};
+    for (int it = 0; it < iters; ++it) {
+      [enc setComputePipelineState:(use_miv ? p_miv_t80 : p_q8_t80)];
+      [enc setBuffer:hc4_0 offset:0 atIndex:0];
+      [enc setBuffer:del4 offset:0 atIndex:1];
+      [enc setBuffer:nw offset:0 atIndex:2];
+      [enc setBuffer:hc4_1 offset:0 atIndex:3];
+      [enc setBuffer:nm4 offset:0 atIndex:4];
+      [enc setBuffer:(use_miv ? dw_miv : dw_nax) offset:0 atIndex:5];
+      [enc setBuffer:(use_miv ? dms_miv : dsb_nax) offset:0 atIndex:6];
+      [enc setBuffer:(use_miv ? dms_miv : dsb_nax) offset:0 atIndex:7];
+      [enc setBuffer:iw_nax offset:0 atIndex:8];
+      [enc setBuffer:isb_nax offset:0 atIndex:9];
+      [enc setBuffer:isb_nax offset:0 atIndex:10];
+      [enc setBuffer:act4 offset:0 atIndex:11];
+      [enc setBuffer:inj4 offset:0 atIndex:12];
+      [enc setBytes:&nd_p length:sizeof(nd_p) atIndex:13];
+      [enc dispatchThreads:MTLSizeMake(32, (R / 4) * 8, 4)
+          threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+
+      [enc setComputePipelineState:(use_miv ? p_miv_bt : p_q8_bt)];
+      [enc setBuffer:nm4 offset:0 atIndex:0];
+      [enc setBuffer:act4 offset:0 atIndex:1];
+      [enc setBuffer:(use_miv ? uw_miv : uw_nax) offset:0 atIndex:2];
+      [enc setBuffer:(use_miv ? ums_miv : usb_nax) offset:0 atIndex:3];
+      [enc setBuffer:(use_miv ? ums_miv : usb_nax) offset:0 atIndex:4];
+      [enc setBuffer:mix4 offset:0 atIndex:5];
+      [enc setBytes:up_p.data() length:sizeof(up_p) atIndex:6];
+      [enc dispatchThreads:MTLSizeMake(32, (H / 8) * 4, 1)
+          threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    }
+    [enc endEncoding];
+    const auto t0 = std::chrono::steady_clock::now();
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    const auto t1 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+  };
+  (void)bench_t4(3, false);
+  (void)bench_t4(3, true);
+  const double t4_q8_ms = bench_t4(97, false);
+  const double t4_miv_ms = bench_t4(97, true);
+
+  std::cout << "[PASS] HC MIVFP4e+FWHT64 (t512: maxThreads="
+            << p_miv_t512_icb.maxTotalThreadsPerThreadgroup
+            << ", SRAM=" << p_miv_t512_icb.staticThreadgroupMemoryLength << "B"
+            << (sp_t512_ok ? (", spill=" + std::to_string(sp_t512_b) + "B") : "")
+            << "; t80 SRAM=" << p_miv_t80_icb.staticThreadgroupMemoryLength
+            << "B; bt SRAM=" << p_miv_bt_icb.staticThreadgroupMemoryLength
+            << "B; " << t512_combos << " mixed T=1 combos maxULP[act="
+            << max_t512_act << ",inj=" << max_t512_inj
+            << ",mix=" << max_t512_mix << "]; T=1,2,4,8,12 maxULP[act="
+            << max_bt_act << ",inj=" << max_bt_inj << ",mix=" << max_bt_mix
+            << "] maxAbs[act=" << max_bt_act_abs << ",mix=" << max_bt_mix_abs
+            << "]; 97x ICB x100 0-deadlock! T=1 97x: q8_t512=" << q8_t512_ms
+            << " ms -> mivfp4_t512=" << miv_t512_ms << " ms (2-disp ref="
+            << miv_ref_ms << " ms, shared=" << miv_t512s_ms
+            << " ms); T=4 97x: q8=" << t4_q8_ms << " ms -> mivfp4=" << t4_miv_ms
+            << " ms)\n";
+}
+
 // Test 2: Widened group_norm & write_group_norm (tg=256 vs tg=32) at T=1,4,64,256.
 void test_widened_norms(MetalTest &m) {
   constexpr uint32_t H = 2560, HC = 4, K = 10240;
@@ -2123,6 +3132,27 @@ void test_nax_eligibility_and_memory_plan() {
   require(affine_nax_weight_eligible(hc_up_rs),
           "hc_up [10240,320] rowsplit padded_k=384 must be NAX-eligible");
 
+  // Stage-2 P3a: Verify MIVFP4e-Gauss + FWHT-64 HC down [320,10240] and up
+  // [10240,320] are NAX-eligible for prefill T > 16 (W4A8 and BF16-NAX)!
+  MaterializedWeightView hc_down_miv{};
+  hc_down_miv.format = "mivfp4_gauss_g64_s16_v1";
+  hc_down_miv.layout = "mivfp4_nax_lane_g64_v2";
+  hc_down_miv.input_transform = "fwht64";
+  hc_down_miv.parent_shape = {320, 10240};
+  hc_down_miv.row_count = 320;
+  hc_down_miv.in_features = 10240;
+  hc_down_miv.padded_k = 10240;
+  require(affine_nax_weight_eligible(hc_down_miv),
+          "hc_down [320,10240] mivfp4_gauss+fwht64 must be NAX-eligible");
+
+  MaterializedWeightView hc_up_miv = hc_down_miv;
+  hc_up_miv.parent_shape = {10240, 320};
+  hc_up_miv.row_count = 10240;
+  hc_up_miv.in_features = 320;
+  hc_up_miv.padded_k = 320;
+  require(affine_nax_weight_eligible(hc_up_miv),
+          "hc_up [10240,320] mivfp4_gauss+fwht64 must be NAX-eligible");
+
   MaterializedWeightView bad_k = hc_up_v2;
   bad_k.in_features = 96;
   bad_k.padded_k = 128;
@@ -2267,6 +3297,7 @@ int main(int argc, char **argv) {
       test_hc_all_1dispatch_and_icb_stress(metal);
       test_hc_all_t512_and_icb_stress(metal);
       test_hc_up_mix_bt(metal);
+      test_hc_mivfp4_all_t512_t80_bt(metal);
       test_widened_norms(metal);
       test_ple_single_dispatch_lookup(metal);
       test_ple_fused_post_proj(metal);

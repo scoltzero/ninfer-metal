@@ -74,6 +74,7 @@ std::unique_ptr<MetalBuffer> mtp_hc_sync_buf_;
 std::unique_ptr<MetalBuffer> mtp_hc_inject_pp_buf_;
 U32 mtp_hc_sync_slot_cursor_ = 0u;
 std::optional<bool> mtp_hc_all_t512_supported_;
+std::optional<bool> mtp_hc_all_mivfp4_t512_supported_;
 bool mtp_hc_deferred_pending_ = false;
 bool mtp_hc_in_up_ = false;
 U32 mtp_hc_inj_slot_ = 0u;
@@ -81,6 +82,14 @@ bool mtp_hc_fused_active_ = false;
 
 static bool mtp_hc_fused_enabled() noexcept {
   if (const char *env = std::getenv("OMLX_M5_DISABLE_MTP_HC_FUSED");
+      env != nullptr && std::string_view(env) == "1") {
+    return false;
+  }
+  return true;
+}
+
+static bool mtp_hc_mivfp4_fused_enabled() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_HC_MIVFP4_FUSED");
       env != nullptr && std::string_view(env) == "1") {
     return false;
   }
@@ -115,6 +124,29 @@ bool mtp_hc_all_t512_eligible() {
     mtp_hc_all_t512_supported_ = (pinfo.max_threads_per_threadgroup >= 512ULL);
   }
   return *mtp_hc_all_t512_supported_;
+}
+
+bool mtp_hc_all_mivfp4_t512_eligible() {
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_HC_T512");
+      env != nullptr && std::string_view(env) == "1") {
+    return false;
+  }
+  if (!mtp_hc_all_mivfp4_t512_supported_.has_value()) {
+    const std::string lib_key = "qwen.forward.library.qwen_forward";
+    context.register_library(
+        {.key = lib_key,
+         .path = libraries / "omlx_m5_qwen_forward.metallib"});
+    const auto pinfo = context.warmup_pipeline(
+        {.key = "qwen.forward.qwen4_hc_all_mivfp4_t512",
+         .library_key = lib_key,
+         .function_name = "qwen4_hc_all_mivfp4_t512",
+         .variant = "fixed-qwen",
+         .support_indirect_command_buffers =
+             context.capabilities().profile.compute_icb_eligible});
+    mtp_hc_all_mivfp4_t512_supported_ =
+        (pinfo.max_threads_per_threadgroup >= 512ULL);
+  }
+  return *mtp_hc_all_mivfp4_t512_supported_;
 }
 
 static U32 mtp_hc_all_physical_gpu_cores() noexcept {
@@ -195,17 +227,26 @@ static bool mtp_hc_is_nax_v2(const MaterializedWeightView &v) {
          v.layout == "oq_nax_lane_g64_v2" && !v.has_fwht64();
 }
 
+static bool mtp_hc_is_mivfp4_v2(const MaterializedWeightView &v) {
+  return v.format == "mivfp4_gauss_g64_s16_v1" &&
+         v.layout == "mivfp4_nax_lane_g64_v2";
+}
+
 static bool mtp_hc_weight_eligible(const MaterializedWeightView &v) {
   return (v.format == "oq_affine_q8_g64_bf16_v1" &&
           v.layout == "oq_rowsplit_k128_v1" && !v.has_fwht64()) ||
          mtp_hc_is_nax_v2(v);
 }
 
+static bool mtp_hc_down_up_eligible(const MaterializedWeightView &v) {
+  return mtp_hc_weight_eligible(v) || mtp_hc_is_mivfp4_v2(v);
+}
+
 static U64 mtp_hc_eff_k(const MaterializedWeightView &v) {
   return v.padded_k ? v.padded_k : v.in_features;
 }
 
-bool mtp_hc_site_q8_eligible(const std::string &pre, bool inject) const {
+bool mtp_hc_site_fused_eligible(const std::string &pre, bool inject) const {
   const U32 streams = config.hc_count, w = trunk_width(),
             rank = config.hc_lowrank;
   if (streams != 4u || h != 2560u || rank != 320u)
@@ -217,10 +258,15 @@ bool mtp_hc_site_q8_eligible(const std::string &pre, bool inject) const {
     return false;
   const auto &down = dn_it->second;
   const auto &up_w = up_it->second;
-  if (!mtp_hc_weight_eligible(down) || !mtp_hc_weight_eligible(up_w) ||
+  const bool any_mivfp4 =
+      mtp_hc_is_mivfp4_v2(down) || mtp_hc_is_mivfp4_v2(up_w);
+  if (any_mivfp4 && !mtp_hc_mivfp4_fused_enabled())
+    return false;
+  if (!mtp_hc_down_up_eligible(down) || !mtp_hc_down_up_eligible(up_w) ||
       down.in_features != w || down.row_count != rank ||
       mtp_hc_eff_k(down) != w || up_w.in_features != rank ||
-      up_w.row_count != w || (mtp_hc_eff_k(up_w) % 64u) != 0u)
+      up_w.row_count != w || (mtp_hc_eff_k(up_w) % 64u) != 0u ||
+      (mtp_hc_is_mivfp4_v2(up_w) && mtp_hc_eff_k(up_w) != rank))
     return false;
   if (inject) {
     const auto inj_it = q4_weights.find(pre + "block_inject_weight");
@@ -234,13 +280,14 @@ bool mtp_hc_site_q8_eligible(const std::string &pre, bool inject) const {
   return true;
 }
 
-bool mtp_hc_all_sites_q8_eligible(U32 rows) const {
+bool mtp_hc_all_sites_fused_eligible(U32 rows) const {
   return mtp_hc_fused_enabled() && rows >= 1u && rows <= 16u &&
-         mtp_hc_site_q8_eligible(
+         mtp_hc_site_fused_eligible(
              mtp_prefix + "layers.0.attn_hyper_connection.", true) &&
-         mtp_hc_site_q8_eligible(
+         mtp_hc_site_fused_eligible(
              mtp_prefix + "layers.0.mlp_hyper_connection.", true) &&
-         mtp_hc_site_q8_eligible(mtp_prefix + "hyper_connection_mixer.", false);
+         mtp_hc_site_fused_eligible(mtp_prefix + "hyper_connection_mixer.",
+                                    false);
 }
 
 void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
@@ -256,29 +303,41 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
   const MaterializedWeightView *injection =
       inject ? &q4_weights.at(pre + "block_inject_weight") : nullptr;
   const auto hc_code = [&](const MaterializedWeightView &v) {
-    return plane(v, mtp_hc_is_nax_v2(v) ? "nax_codes" : "code");
+    return plane(v, (mtp_hc_is_nax_v2(v) || mtp_hc_is_mivfp4_v2(v))
+                        ? "nax_codes"
+                        : "code");
   };
   const auto hc_scale = [&](const MaterializedWeightView &v) {
+    if (mtp_hc_is_mivfp4_v2(v))
+      return plane(v, "nax_ms");
     return plane(v, mtp_hc_is_nax_v2(v) ? "nax_sb" : "scale");
   };
   const auto hc_bias = [&](const MaterializedWeightView &v) {
+    if (mtp_hc_is_mivfp4_v2(v))
+      return plane(v, "nax_ms");
     return plane(v, mtp_hc_is_nax_v2(v) ? "nax_sb" : "bias");
   };
   if (pre == mtp_prefix + "layers.0.attn_hyper_connection.") {
     mtp_hc_deferred_pending_ = false;
     mtp_hc_in_up_ = false;
     mtp_hc_inj_slot_ = 0u;
-    mtp_hc_fused_active_ = mtp_hc_all_sites_q8_eligible(rows);
+    mtp_hc_fused_active_ = mtp_hc_all_sites_fused_eligible(rows);
   }
   const bool use_fused =
       mtp_hc_fused_active_ ||
       (!mtp_hc_deferred_pending_ && !mtp_hc_in_up_ && mtp_hc_fused_enabled() &&
-       rows >= 1u && rows <= 16u && mtp_hc_site_q8_eligible(pre, inject));
+       rows >= 1u && rows <= 16u && mtp_hc_site_fused_eligible(pre, inject));
   if (use_fused) {
     const auto &inj = injection ? *injection : down;
+    const bool down_mivfp4 = mtp_hc_is_mivfp4_v2(down);
+    const bool up_mivfp4 = mtp_hc_is_mivfp4_v2(up_w);
+    const bool any_mivfp4 = down_mivfp4 || up_mivfp4;
     const U32 flags = U32(mtp_hc_is_nax_v2(down)) |
                       (U32(mtp_hc_is_nax_v2(inj)) << 1u) |
-                      (U32(mtp_hc_is_nax_v2(up_w)) << 2u);
+                      (U32(mtp_hc_is_nax_v2(up_w)) << 2u) |
+                      (U32(down_mivfp4) << 3u) | (U32(up_mivfp4) << 4u) |
+                      (U32(down.has_fwht64()) << 5u) |
+                      (U32(up_w.has_fwht64()) << 6u);
     const bool deferred = mtp_hc_deferred_pending_;
     mtp_hc_deferred_pending_ = false;
     const bool src_is_up = mtp_hc_in_up_;
@@ -292,18 +351,21 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
     const U32 inj_out_off =
         mtp_hc_fused_active_ ? (next_inj * rows * streams) : 0u;
 
-    // Gate 1-dispatch qwen4_hc_all_q8[_t512] strictly to T == 1 && !dynamic
-    // (MTP draft); T in 2..8 (MTP fold / verify) uses t80 + weight-reuse bt.
+    // Gate 1-dispatch mega-kernel strictly to T == 1 && !dynamic (MTP draft);
+    // T in 2..16 (MTP fold / verify) uses t80 + weight-reuse bt.
     const U32 all_tgs =
         (rows == 1u && !dynamic) ? mtp_hc_all_select_grid_tgs(gpu_cores) : 0u;
-    if (all_tgs > 0u) {
+    if (all_tgs > 0u && (!any_mivfp4 || mtp_hc_all_mivfp4_t512_eligible())) {
       const U32 sync_slot =
           (mtp_hc_sync_slot_cursor_++) & (kMtpHcSyncSlotCount - 1u);
-      const bool use_t512 = mtp_hc_all_t512_eligible();
+      const bool use_t512 = any_mivfp4 || mtp_hc_all_t512_eligible();
+      const char *all_fn = any_mivfp4
+                               ? "qwen4_hc_all_mivfp4_t512"
+                               : (use_t512 ? "qwen4_hc_all_q8_t512"
+                                           : "qwen4_hc_all_q8");
       const U64 tg_sgs = use_t512 ? 16ULL : 8ULL;
       auto &all = e.emit(
-          "qwen_forward",
-          use_t512 ? "qwen4_hc_all_q8_t512" : "qwen4_hc_all_q8",
+          "qwen_forward", all_fn,
           {.width = 32, .height = U64(all_tgs) * tg_sgs, .depth = 1},
           {.width = 32, .height = tg_sgs},
           {hc_src, get("delta"), direct(nw, w), hc_dst, hc_code(down),
@@ -322,15 +384,18 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
         mtp_hc_inj_slot_ = next_inj;
       return;
     }
+    const char *t80_fn = any_mivfp4 ? "qwen4_hc_norm_down_inject_mivfp4_t80"
+                                    : "qwen4_hc_norm_down_inject_q8_t80";
     auto &d = e.emit(
-        "qwen_forward", "qwen4_hc_norm_down_inject_q8_t80",
+        "qwen_forward", t80_fn,
         {.width = 32, .height = U64(rank / 4) * 8, .depth = rows},
         {.width = 32, .height = 8},
         {hc_src, get("delta"), direct(nw, w), hc_dst, get("mtp_hc_norm"),
          hc_code(down), hc_scale(down), hc_bias(down), hc_code(inj),
          hc_scale(inj), hc_bias(inj), get("mtp_hc_down"), inj_buf});
     e.dynamic(d, 13,
-              words({rows, U32(inject), U32(deferred), flags & 3u, inj_in_off,
+              words({rows, U32(inject), U32(deferred),
+                     any_mivfp4 ? (flags & 0x2Bu) : (flags & 3u), inj_in_off,
                      inj_out_off, word(float(config.rms_norm_eps)), 0u}),
               tw);
     if (deferred)
@@ -339,7 +404,16 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
       mtp_hc_inj_slot_ = next_inj;
     const auto up_p =
         words({rows, U32(inject), U32(mtp_hc_eff_k(up_w)), flags});
-    if (rows >= 2u && rows <= 8u && mtp_hc_up_mix_bt_enabled()) {
+    if (any_mivfp4) {
+      const U64 bt_chunks = (U64(rows) + 7ULL) / 8ULL;
+      auto &up = e.emit(
+          "qwen_forward", "qwen4_hc_up_mix_mivfp4_bt",
+          {.width = 32, .height = U64(h / 8u) * 4ULL, .depth = bt_chunks},
+          {.width = 32, .height = 4},
+          {get("mtp_hc_norm"), get("mtp_hc_down"), hc_code(up_w),
+           hc_scale(up_w), hc_bias(up_w), get("norm")});
+      e.dynamic(up, 6, up_p, tw);
+    } else if (rows >= 2u && rows <= 8u && mtp_hc_up_mix_bt_enabled()) {
       auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_bt",
                         {.width = 32, .height = U64(h / 8u) * 4ULL, .depth = 1},
                         {.width = 32, .height = 4},
