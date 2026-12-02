@@ -65,6 +65,37 @@ static constexpr U32 kHcSyncSlotCount = 128u;
 static constexpr U64 kHcSyncSlotBytes = 64ULL;
 std::unique_ptr<MetalBuffer> hc_sync_buf_;
 U32 hc_sync_slot_cursor_ = 0u;
+std::optional<bool> hc_all_t512_supported_;
+
+static bool hc_up_mix_bt_enabled() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_HC_BT");
+      env != nullptr && std::string_view(env) == "1") {
+    return false;
+  }
+  return true;
+}
+
+bool hc_all_t512_eligible() {
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_HC_T512");
+      env != nullptr && std::string_view(env) == "1") {
+    return false;
+  }
+  if (!hc_all_t512_supported_.has_value()) {
+    const std::string lib_key = "qwen.forward.library.qwen_forward";
+    context.register_library(
+        {.key = lib_key,
+         .path = libraries / "omlx_m5_qwen_forward.metallib"});
+    const auto pinfo = context.warmup_pipeline(
+        {.key = "qwen.forward.qwen4_hc_all_q8_t512",
+         .library_key = lib_key,
+         .function_name = "qwen4_hc_all_q8_t512",
+         .variant = "fixed-qwen",
+         .support_indirect_command_buffers =
+             context.capabilities().profile.compute_icb_eligible});
+    hc_all_t512_supported_ = (pinfo.max_threads_per_threadgroup >= 512ULL);
+  }
+  return *hc_all_t512_supported_;
+}
 
 static U32 hc_all_physical_gpu_cores() noexcept {
 #if defined(__APPLE__)
@@ -268,10 +299,13 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
             : 0u;
     if (all_tgs > 0u) {
       const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
+      const bool use_t512 = hc_all_t512_eligible();
+      const U64 tg_sgs = use_t512 ? 16ULL : 8ULL;
       auto &all = e.emit(
-          "qwen_forward", "qwen4_hc_all_q8",
-          {.width = 32, .height = U64(all_tgs) * 8ULL, .depth = 1},
-          {.width = 32, .height = 8},
+          "qwen_forward",
+          use_t512 ? "qwen4_hc_all_q8_t512" : "qwen4_hc_all_q8",
+          {.width = 32, .height = U64(all_tgs) * tg_sgs, .depth = 1},
+          {.width = 32, .height = tg_sgs},
           {hc_src, delta, direct(nw, w), hc_dst, hc_code(down), hc_scale(down),
            hc_bias(down), hc_code(inj), hc_scale(inj), hc_bias(inj),
            hc_code(up_w), hc_scale(up_w), hc_bias(up_w), hc_down, hc_inject,
@@ -305,12 +339,21 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       *inj_slot = next_inj;
     const auto up_p =
         words({t, U32(injection != nullptr), U32(eff_k(up_w)), flags});
-    auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_t640",
-                      {.width = 32, .height = h / 4, .depth = t},
-                      {.width = 32},
-                      {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w),
-                       hc_bias(up_w), norm});
-    e.dynamic(up, 6, up_p, 0);
+    if (t >= 2u && t <= 8u && hc_up_mix_bt_enabled()) {
+      auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_bt",
+                        {.width = 32, .height = U64(h / 8u) * 4ULL, .depth = 1},
+                        {.width = 32, .height = 4},
+                        {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w),
+                         hc_bias(up_w), norm});
+      e.dynamic(up, 6, up_p, 0);
+    } else {
+      auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_t640",
+                        {.width = 32, .height = h / 4, .depth = t},
+                        {.width = 32},
+                        {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w),
+                         hc_bias(up_w), norm});
+      e.dynamic(up, 6, up_p, 0);
+    }
     return;
   }
   if ((hc_in_up != nullptr && *hc_in_up) ||
@@ -356,12 +399,21 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
                {hc_normed, hc_code(down), hc_scale(down), hc_bias(down),
                 hc_code(inj), hc_scale(inj), hc_bias(inj), hc_down, hc_inject});
     e.dynamic(d, 9, p, 0);
-    auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_t640",
-                      {.width = 32, .height = h / 4, .depth = t},
-                      {.width = 32},
-                      {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w),
-                       hc_bias(up_w), norm});
-    e.dynamic(up, 6, p, 0);
+    if (t >= 2u && t <= 8u && hc_up_mix_bt_enabled()) {
+      auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_bt",
+                        {.width = 32, .height = U64(h / 8u) * 4ULL, .depth = 1},
+                        {.width = 32, .height = 4},
+                        {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w),
+                         hc_bias(up_w), norm});
+      e.dynamic(up, 6, p, 0);
+    } else {
+      auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_t640",
+                        {.width = 32, .height = h / 4, .depth = t},
+                        {.width = 32},
+                        {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w),
+                         hc_bias(up_w), norm});
+      e.dynamic(up, 6, p, 0);
+    }
     return;
   }
   if (!(use_w4a8 &&

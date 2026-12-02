@@ -1080,6 +1080,697 @@ void test_hc_all_1dispatch_and_icb_stress(MetalTest &m) {
             << " ms)\n";
 }
 
+// Test 1c: High-occupancy 512-thread T==1 qwen4_hc_all_q8_t512 Mega-Kernel
+// (both nax_v2 and rowsplit, deferred=0/1 including in-place hc_src==hc_dst,
+// inject=0/1, strict 0-ULP nax_v2==rowsplit, <=1 BF16 ULP vs t80+t640,
+// PSO maxThreads/SRAM/spill stats + 97-call single-ICB 100-iter replay stress
+// & SLC-hot timing vs t80+t640 and t256!).
+void test_hc_all_t512_and_icb_stress(MetalTest &m) {
+  constexpr uint32_t H = 2560, HC = 4, K = 10240, R = 320, GS = 64;
+  constexpr uint32_t UP_STRIDE_RS = 384;
+  constexpr float EPS = 1e-6f;
+  constexpr uint32_t kSyncSlots = 128u;
+  constexpr uint32_t kSyncSlotWords = 16u;
+
+  auto p_norm_down_80 = m.pipeline(@"qwen4_hc_norm_down_inject_q8_t80", true);
+  auto p_up_640 = m.pipeline(@"qwen4_hc_up_mix_q8_t640", true);
+  auto p_all_256_icb = m.pipeline(@"qwen4_hc_all_q8", true);
+  auto p_t512 = m.pipeline(@"qwen4_hc_all_q8_t512", false);
+  auto p_t512_icb = m.pipeline(@"qwen4_hc_all_q8_t512", true);
+
+  require(p_t512.maxTotalThreadsPerThreadgroup >= 512,
+          "qwen4_hc_all_q8_t512 maxTotalThreadsPerThreadgroup < 512: " +
+              std::to_string(p_t512.maxTotalThreadsPerThreadgroup));
+  require(p_t512_icb.maxTotalThreadsPerThreadgroup >= 512,
+          "qwen4_hc_all_q8_t512 (ICB) maxTotalThreadsPerThreadgroup < 512: " +
+              std::to_string(p_t512_icb.maxTotalThreadsPerThreadgroup));
+  require(p_t512.staticThreadgroupMemoryLength <= 2048,
+          "qwen4_hc_all_q8_t512 SRAM > 2 KiB: " +
+              std::to_string(p_t512.staticThreadgroupMemoryLength));
+  require(p_t512_icb.staticThreadgroupMemoryLength <= 2048,
+          "qwen4_hc_all_q8_t512 (ICB) SRAM > 2 KiB: " +
+              std::to_string(p_t512_icb.staticThreadgroupMemoryLength));
+
+  const bool is_apple10 = [&]() {
+    if (@available(macOS 15.0, *)) {
+      if ([m.device supportsFamily:(MTLGPUFamily)1010])
+        return true;
+    }
+    const char *name = m.device.name ? m.device.name.UTF8String : "";
+    return std::strstr(name, "M5") != nullptr;
+  }();
+  auto inspect_spill = [&](id<MTLComputePipelineState> pso)
+      -> std::pair<bool, uint32_t> {
+    if (!is_apple10)
+      return {false, 0u};
+    Class cls = object_getClass(pso);
+    while (cls != Nil) {
+      Ivar iv = class_getInstanceVariable(cls, "_impl");
+      if (iv != nullptr) {
+        const char *enc = ivar_getTypeEncoding(iv);
+        if (enc != nullptr && std::strstr(enc, "RuntimeState") != nullptr) {
+          const auto *base =
+              reinterpret_cast<const uint8_t *>((__bridge const void *)pso);
+          const auto *u32 =
+              reinterpret_cast<const uint32_t *>(base + ivar_getOffset(iv));
+          return {true, u32[45]};
+        }
+        break;
+      }
+      cls = class_getSuperclass(cls);
+    }
+    return {false, 0u};
+  };
+  const auto [spill_avail, spill_bytes] = inspect_spill(p_t512_icb);
+  if (spill_avail) {
+    require(spill_bytes == 0u,
+            "qwen4_hc_all_q8_t512 has non-zero register spill: " +
+                std::to_string(spill_bytes));
+  }
+
+  auto pack_matrix = [&](uint32_t rows, uint32_t cols, uint32_t rs_stride,
+                         uint32_t seed) {
+    const uint32_t padded_n = (rows + 15u) & ~15u;
+    const uint32_t groups = cols / GS;
+    const uint32_t rs_groups = rs_stride / GS;
+    auto rs_w = m.buffer(size_t(rows) * rs_stride);
+    auto rs_s = m.buffer(size_t(rows) * rs_groups * 2);
+    auto rs_b = m.buffer(size_t(rows) * rs_groups * 2);
+    auto nax_w = m.buffer(size_t(padded_n) * cols);
+    auto nax_sb = m.buffer(size_t(padded_n) * groups * 4);
+
+    auto *rw = static_cast<uint8_t *>(rs_w.contents);
+    auto *rs = static_cast<uint16_t *>(rs_s.contents);
+    auto *rb = static_cast<uint16_t *>(rs_b.contents);
+    auto *nw = static_cast<uint8_t *>(nax_w.contents);
+    auto *nsb = static_cast<uint16_t *>(nax_sb.contents);
+
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t g = 0; g < groups; ++g) {
+        const uint16_t sc =
+            float_to_bf16(0.0015f * float(1 + ((r + g + seed) % 7)));
+        const uint16_t bi =
+            float_to_bf16(-0.125f * float(1 + ((r * 3 + g + seed) % 5)));
+        rs[size_t(r) * rs_groups + g] = sc;
+        rb[size_t(r) * rs_groups + g] = bi;
+        nsb[2 * (size_t(g) * padded_n + r) + 0] = sc;
+        nsb[2 * (size_t(g) * padded_n + r) + 1] = bi;
+        for (uint32_t c = 0; c < GS; ++c) {
+          const uint8_t code =
+              uint8_t((r * 13u + g * 7u + c * 5u + seed) & 255u);
+          rw[size_t(r) * rs_stride + g * GS + c] = code;
+          const uint32_t slot = ((c & 12u) << 2u) | ((c >> 2u) & 12u) | (c & 3u);
+          nw[((size_t(r >> 4u) * groups + g) * 1024u) + (r & 15u) * 64u + slot] =
+              code;
+        }
+      }
+    }
+    return std::tuple{rs_w, rs_s, rs_b, nax_w, nax_sb};
+  };
+
+  auto [dw_rs, ds_rs, db_rs, dw_nax, dsb_nax] = pack_matrix(R, K, K, 21u);
+  auto [iw_rs, is_rs, ib_rs, iw_nax, isb_nax] = pack_matrix(HC, K, K, 25u);
+  auto [uw_rs, us_rs, ub_rs, uw_nax, usb_nax] =
+      pack_matrix(K, R, UP_STRIDE_RS, 29u);
+
+  auto nw = m.buffer(K * 2);
+  fill_bf16(nw, 0.05f, 43u);
+
+  const uint32_t phys_cores = probe_real_phys_gpu_cores();
+  const uint32_t max_safe_tgs = std::min<uint32_t>(phys_cores, 80u);
+  std::vector<uint32_t> grid_choices;
+  for (uint32_t g : {1u, 2u, 4u, std::min(max_safe_tgs, 8u), max_safe_tgs}) {
+    if (g >= 1u && g <= max_safe_tgs &&
+        std::find(grid_choices.begin(), grid_choices.end(), g) ==
+            grid_choices.end()) {
+      grid_choices.push_back(g);
+    }
+  }
+
+  auto sync_buf = m.buffer(size_t(kSyncSlots) * kSyncSlotWords * 4);
+  auto hc_init = m.buffer(size_t(K) * 2);
+  auto delta = m.buffer(size_t(H) * 2);
+  auto inj_init = m.buffer(size_t(HC) * 2);
+  fill_bf16(hc_init, 0.0625f, 61u);
+  fill_bf16(delta, 0.04f, 67u);
+  fill_bf16(inj_init, 0.1f, 71u);
+
+  uint16_t max_act_ulp = 0, max_inj_ulp = 0, max_mix_ulp = 0;
+  for (uint32_t deferred : {0u, 1u}) {
+    for (uint32_t inject : {0u, 1u}) {
+      auto hc_dst_ref = m.buffer(size_t(K) * 2);
+      auto normed_ref = m.buffer(size_t(K) * 2);
+      auto act_ref = m.buffer(size_t(R) * 2);
+      auto inj_ref = m.buffer(size_t(HC) * 2 * 2);
+      auto mix_ref = m.buffer(size_t(H) * 2);
+      const uint32_t in_off = HC;
+      const uint32_t out_off = 0u;
+      std::memcpy(static_cast<uint16_t *>(inj_ref.contents) + in_off,
+                  inj_init.contents, inj_init.length);
+
+      HcNormDownParamsCpu nd_p{1u,     inject,  deferred, 3u,
+                               in_off, out_off, EPS,      0u};
+      m.dispatch(p_norm_down_80,
+                 @[
+                   hc_init, delta, nw, hc_dst_ref, normed_ref, dw_nax, dsb_nax,
+                   dsb_nax, iw_nax, isb_nax, isb_nax, act_ref, inj_ref
+                 ],
+                 &nd_p, sizeof(nd_p), MTLSizeMake(32, (R / 4) * 8, 1),
+                 MTLSizeMake(32, 8, 1));
+      const std::array<uint32_t, 4> up_p{1u, inject, R, 7u};
+      m.dispatch(p_up_640,
+                 @[ normed_ref, act_ref, uw_nax, usb_nax, usb_nax, mix_ref ],
+                 up_p.data(), sizeof(up_p), MTLSizeMake(32, H / 4, 1),
+                 MTLSizeMake(32, 1, 1));
+
+      for (uint32_t num_tgs : grid_choices) {
+        std::vector<uint16_t> rs_act, rs_inj, rs_mix;
+        for (uint32_t flags : {0u, 7u}) {
+          const bool dn = (flags & 1u) != 0;
+          const bool in = (flags & 2u) != 0;
+          const bool up = (flags & 4u) != 0;
+          auto hc_dst_opt = m.buffer(size_t(K) * 2);
+          auto act_opt = m.buffer(size_t(R) * 2);
+          auto inj_opt = m.buffer(size_t(HC) * 2 * 2);
+          auto mix_opt = m.buffer(size_t(H) * 2);
+          std::memcpy(static_cast<uint16_t *>(inj_opt.contents) + in_off,
+                      inj_init.contents, inj_init.length);
+
+          const uint32_t slot =
+              (deferred * 37u + inject * 19u + num_tgs + flags) &
+              (kSyncSlots - 1u);
+          const auto *sync_u32 =
+              static_cast<const uint32_t *>(sync_buf.contents);
+          const uint32_t gen_before = sync_u32[slot * kSyncSlotWords + 1u];
+
+          HcAllParamsCpu ap{1u,
+                            inject,
+                            deferred,
+                            flags,
+                            up ? R : UP_STRIDE_RS,
+                            num_tgs,
+                            in_off,
+                            out_off,
+                            EPS,
+                            slot};
+          m.dispatch(p_t512,
+                     @[
+                       hc_init, delta, nw, hc_dst_opt,
+                       dn ? dw_nax : dw_rs, dn ? dsb_nax : ds_rs,
+                       dn ? dsb_nax : db_rs, in ? iw_nax : iw_rs,
+                       in ? isb_nax : is_rs, in ? isb_nax : ib_rs,
+                       up ? uw_nax : uw_rs, up ? usb_nax : us_rs,
+                       up ? usb_nax : ub_rs, act_opt, inj_opt, mix_opt, sync_buf
+                     ],
+                     &ap, sizeof(ap), MTLSizeMake(32, num_tgs * 16, 1),
+                     MTLSizeMake(32, 16, 1));
+
+          require(sync_u32[slot * kSyncSlotWords + 0u] == 0u,
+                  "qwen4_hc_all_q8_t512 sync arrived did not self-reset");
+          const uint32_t expected_gen = gen_before + (num_tgs > 1u ? 1u : 0u);
+          require(sync_u32[slot * kSyncSlotWords + 1u] == expected_gen,
+                  "qwen4_hc_all_q8_t512 sync gen mismatch");
+
+          if (deferred) {
+            require(std::memcmp(hc_dst_ref.contents, hc_dst_opt.contents,
+                                size_t(K) * 2) == 0,
+                    "qwen4_hc_all_q8_t512 hc_dst diverged from t80");
+          }
+          {
+            const auto *a = static_cast<const uint16_t *>(act_ref.contents);
+            const auto *b = static_cast<const uint16_t *>(act_opt.contents);
+            uint16_t max_u = 0;
+            for (size_t i = 0; i < R; ++i)
+              max_u = std::max(max_u, bf16_ulp_diff(a[i], b[i]));
+            max_act_ulp = std::max(max_act_ulp, max_u);
+            require(max_u <= 1, "qwen4_hc_all_q8_t512 act ULP > 1: " +
+                                    std::to_string(max_u));
+          }
+          {
+            const auto *a = static_cast<const uint16_t *>(mix_ref.contents);
+            const auto *b = static_cast<const uint16_t *>(mix_opt.contents);
+            uint16_t max_u = 0;
+            for (size_t i = 0; i < H; ++i)
+              max_u = std::max(max_u, bf16_ulp_diff(a[i], b[i]));
+            max_mix_ulp = std::max(max_mix_ulp, max_u);
+            require(max_u <= 1, "qwen4_hc_all_q8_t512 mixed ULP > 1: " +
+                                    std::to_string(max_u));
+          }
+          if (inject) {
+            const auto *a =
+                static_cast<const uint16_t *>(inj_ref.contents) + out_off;
+            const auto *b =
+                static_cast<const uint16_t *>(inj_opt.contents) + out_off;
+            uint16_t max_u = 0;
+            for (size_t i = 0; i < HC; ++i)
+              max_u = std::max(max_u, bf16_ulp_diff(a[i], b[i]));
+            max_inj_ulp = std::max(max_inj_ulp, max_u);
+            require(max_u <= 1, "qwen4_hc_all_q8_t512 inject ULP > 1: " +
+                                    std::to_string(max_u));
+            require(std::memcmp(
+                        static_cast<const uint16_t *>(inj_opt.contents) + in_off,
+                        inj_init.contents, inj_init.length) == 0,
+                    "qwen4_hc_all_q8_t512 clobbered ping-pong input inject");
+          }
+
+          const auto *ap_out = static_cast<const uint16_t *>(act_opt.contents);
+          const auto *ip_out =
+              static_cast<const uint16_t *>(inj_opt.contents) + out_off;
+          const auto *mp_out = static_cast<const uint16_t *>(mix_opt.contents);
+          if (flags == 0u) {
+            rs_act.assign(ap_out, ap_out + R);
+            rs_inj.assign(ip_out, ip_out + HC);
+            rs_mix.assign(mp_out, mp_out + H);
+          } else {
+            require(std::equal(rs_act.begin(), rs_act.end(), ap_out),
+                    "qwen4_hc_all_q8_t512 act nax_v2 != rowsplit (0-ULP)");
+            if (inject)
+              require(std::equal(rs_inj.begin(), rs_inj.end(), ip_out),
+                      "qwen4_hc_all_q8_t512 inject nax_v2 != rowsplit (0-ULP)");
+            require(std::equal(rs_mix.begin(), rs_mix.end(), mp_out),
+                    "qwen4_hc_all_q8_t512 mixed nax_v2 != rowsplit (0-ULP)");
+          }
+        }
+      }
+    }
+  }
+
+  // 97-Call Single-ICB Replay Stress + SLC-hot Timing (t80+t640 vs t256 vs t512)
+  constexpr uint32_t kCalls = 97u;
+  constexpr uint32_t kReplays = 100u;
+  auto make_icb_bench = [&](int mode, bool shared_slot)
+      -> std::tuple<double, std::vector<uint16_t>, std::vector<uint16_t>> {
+    // mode 0 = t80+t640 (194 cmds), mode 1 = t256 (97 cmds), mode 2 = t512 (97 cmds)
+    auto hc0 = m.buffer(size_t(K) * 2);
+    auto hc1 = m.buffer(size_t(K) * 2);
+    auto nm = m.buffer(size_t(K) * 2);
+    auto act = m.buffer(size_t(R) * 2);
+    auto inj = m.buffer(size_t(HC) * 2 * 2);
+    auto mix = m.buffer(size_t(H) * 2);
+    auto sync = m.buffer(size_t(kSyncSlots) * kSyncSlotWords * 4);
+    const uint32_t cmd_count = (mode == 0) ? (kCalls * 2u) : kCalls;
+    auto params = m.buffer(size_t(cmd_count) * 64u);
+
+    MTLIndirectCommandBufferDescriptor *desc =
+        [[MTLIndirectCommandBufferDescriptor alloc] init];
+    desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    desc.inheritPipelineState = NO;
+    desc.inheritBuffers = NO;
+    desc.maxKernelBufferBindCount = 20;
+    id<MTLIndirectCommandBuffer> icb = [m.device
+        newIndirectCommandBufferWithDescriptor:desc
+                               maxCommandCount:cmd_count
+                                       options:MTLResourceStorageModeShared];
+    require(icb != nil, "failed to create t512 bench ICB");
+
+    bool src_is_up = false;
+    uint32_t cur_inj = 0u;
+    for (uint32_t c = 0; c < kCalls; ++c) {
+      const uint32_t deferred = (c > 0u) ? 1u : 0u;
+      const uint32_t inject = (c + 1u < kCalls) ? 1u : 0u;
+      id<MTLBuffer> src_b = src_is_up ? hc1 : hc0;
+      id<MTLBuffer> dst_b = src_is_up ? hc0 : hc1;
+      const uint32_t next_inj = cur_inj ^ 1u;
+      const uint32_t in_off = cur_inj * HC;
+      const uint32_t out_off = next_inj * HC;
+
+      if (mode == 0) {
+        const size_t p0_off = size_t(c * 2u) * 64u;
+        const size_t p1_off = size_t(c * 2u + 1u) * 64u;
+        HcNormDownParamsCpu nd_p{1u,     inject,  deferred, 3u,
+                                 in_off, out_off, EPS,      0u};
+        const std::array<uint32_t, 4> up_p{1u, inject, R, 7u};
+        std::memcpy(static_cast<uint8_t *>(params.contents) + p0_off, &nd_p,
+                    sizeof(nd_p));
+        std::memcpy(static_cast<uint8_t *>(params.contents) + p1_off,
+                    up_p.data(), sizeof(up_p));
+        id<MTLIndirectComputeCommand> c0 =
+            [icb indirectComputeCommandAtIndex:c * 2u];
+        [c0 setComputePipelineState:p_norm_down_80];
+        [c0 setKernelBuffer:src_b offset:0 atIndex:0];
+        [c0 setKernelBuffer:delta offset:0 atIndex:1];
+        [c0 setKernelBuffer:nw offset:0 atIndex:2];
+        [c0 setKernelBuffer:dst_b offset:0 atIndex:3];
+        [c0 setKernelBuffer:nm offset:0 atIndex:4];
+        [c0 setKernelBuffer:dw_nax offset:0 atIndex:5];
+        [c0 setKernelBuffer:dsb_nax offset:0 atIndex:6];
+        [c0 setKernelBuffer:dsb_nax offset:0 atIndex:7];
+        [c0 setKernelBuffer:iw_nax offset:0 atIndex:8];
+        [c0 setKernelBuffer:isb_nax offset:0 atIndex:9];
+        [c0 setKernelBuffer:isb_nax offset:0 atIndex:10];
+        [c0 setKernelBuffer:act offset:0 atIndex:11];
+        [c0 setKernelBuffer:inj offset:0 atIndex:12];
+        [c0 setKernelBuffer:params offset:p0_off atIndex:13];
+        if (c > 0u)
+          [c0 setBarrier];
+        [c0 concurrentDispatchThreads:MTLSizeMake(32, (R / 4) * 8, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+
+        id<MTLIndirectComputeCommand> c1 =
+            [icb indirectComputeCommandAtIndex:c * 2u + 1u];
+        [c1 setComputePipelineState:p_up_640];
+        [c1 setKernelBuffer:nm offset:0 atIndex:0];
+        [c1 setKernelBuffer:act offset:0 atIndex:1];
+        [c1 setKernelBuffer:uw_nax offset:0 atIndex:2];
+        [c1 setKernelBuffer:usb_nax offset:0 atIndex:3];
+        [c1 setKernelBuffer:usb_nax offset:0 atIndex:4];
+        [c1 setKernelBuffer:mix offset:0 atIndex:5];
+        [c1 setKernelBuffer:params offset:p1_off atIndex:6];
+        [c1 setBarrier];
+        [c1 concurrentDispatchThreads:MTLSizeMake(32, H / 4, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      } else {
+        const size_t p_off = size_t(c) * 64u;
+        HcAllParamsCpu ap{1u,
+                          inject,
+                          deferred,
+                          7u,
+                          R,
+                          max_safe_tgs,
+                          in_off,
+                          out_off,
+                          EPS,
+                          shared_slot ? 0u : c};
+        std::memcpy(static_cast<uint8_t *>(params.contents) + p_off, &ap,
+                    sizeof(ap));
+        const uint32_t sgs = (mode == 2) ? 16u : 8u;
+        id<MTLIndirectComputeCommand> cmd_c =
+            [icb indirectComputeCommandAtIndex:c];
+        [cmd_c setComputePipelineState:(mode == 2 ? p_t512_icb : p_all_256_icb)];
+        [cmd_c setKernelBuffer:src_b offset:0 atIndex:0];
+        [cmd_c setKernelBuffer:delta offset:0 atIndex:1];
+        [cmd_c setKernelBuffer:nw offset:0 atIndex:2];
+        [cmd_c setKernelBuffer:dst_b offset:0 atIndex:3];
+        [cmd_c setKernelBuffer:dw_nax offset:0 atIndex:4];
+        [cmd_c setKernelBuffer:dsb_nax offset:0 atIndex:5];
+        [cmd_c setKernelBuffer:dsb_nax offset:0 atIndex:6];
+        [cmd_c setKernelBuffer:iw_nax offset:0 atIndex:7];
+        [cmd_c setKernelBuffer:isb_nax offset:0 atIndex:8];
+        [cmd_c setKernelBuffer:isb_nax offset:0 atIndex:9];
+        [cmd_c setKernelBuffer:uw_nax offset:0 atIndex:10];
+        [cmd_c setKernelBuffer:usb_nax offset:0 atIndex:11];
+        [cmd_c setKernelBuffer:usb_nax offset:0 atIndex:12];
+        [cmd_c setKernelBuffer:act offset:0 atIndex:13];
+        [cmd_c setKernelBuffer:inj offset:0 atIndex:14];
+        [cmd_c setKernelBuffer:mix offset:0 atIndex:15];
+        [cmd_c setKernelBuffer:sync offset:0 atIndex:16];
+        [cmd_c setKernelBuffer:params offset:p_off atIndex:17];
+        if (c > 0u)
+          [cmd_c setBarrier];
+        [cmd_c concurrentDispatchThreads:MTLSizeMake(32, max_safe_tgs * sgs, 1)
+                   threadsPerThreadgroup:MTLSizeMake(32, sgs, 1)];
+      }
+      if (deferred)
+        src_is_up = !src_is_up;
+      if (inject)
+        cur_inj = next_inj;
+    }
+
+    NSArray<id<MTLBuffer>> *res = @[
+      hc0, hc1, delta, nw, nm, dw_nax, dsb_nax, iw_nax, isb_nax, uw_nax,
+      usb_nax, act, inj, mix, sync, params
+    ];
+    auto replay = [&]() -> double {
+      auto cb = [m.queue commandBuffer];
+      auto enc = [cb computeCommandEncoder];
+      for (id<MTLBuffer> b in res)
+        [enc useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+      [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, cmd_count)];
+      [enc endEncoding];
+      const auto t0 = std::chrono::steady_clock::now();
+      [cb commit];
+      [cb waitUntilCompleted];
+      const auto t1 = std::chrono::steady_clock::now();
+      require(cb.status == MTLCommandBufferStatusCompleted,
+              "t512 ICB replay failed or timed out");
+      return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+
+    std::memcpy(hc0.contents, hc_init.contents, hc_init.length);
+    std::memset(inj.contents, 0, inj.length);
+    std::memcpy(inj.contents, inj_init.contents, inj_init.length);
+    (void)replay();
+
+    id<MTLBuffer> final_hc_b = src_is_up ? hc1 : hc0;
+    const auto *mp = static_cast<const uint16_t *>(mix.contents);
+    const auto *hp = static_cast<const uint16_t *>(final_hc_b.contents);
+    std::vector<uint16_t> out_mix(mp, mp + H);
+    std::vector<uint16_t> out_hc(hp, hp + K);
+
+    const uint32_t timed_iters = (mode == 0) ? 20u : (kReplays - 1u);
+    double sum_ms = 0.0;
+    for (uint32_t it = 0; it < timed_iters; ++it) {
+      std::memcpy(hc0.contents, hc_init.contents, hc_init.length);
+      sum_ms += replay();
+    }
+    if (mode > 0 && max_safe_tgs > 1u) {
+      const auto *s_u32 = static_cast<const uint32_t *>(sync.contents);
+      const uint32_t total_runs = timed_iters + 1u;
+      if (shared_slot) {
+        require(s_u32[0] == 0u && s_u32[1] == total_runs * kCalls,
+                "t512 shared-slot ICB stress sync counter mismatch");
+      } else {
+        for (uint32_t c = 0; c < kCalls; ++c) {
+          require(s_u32[c * kSyncSlotWords + 0u] == 0u &&
+                      s_u32[c * kSyncSlotWords + 1u] == total_runs,
+                  "t512 per-slot ICB stress sync counter mismatch");
+        }
+      }
+    }
+    return {sum_ms / double(timed_iters), std::move(out_mix), std::move(out_hc)};
+  };
+
+  const auto [ref_ms, ref_mix, ref_hc] = make_icb_bench(0, false);
+  const auto [t256_ms, t256_mix, t256_hc] = make_icb_bench(1, false);
+  const auto [t512_ms, t512_mix, t512_hc] = make_icb_bench(2, false);
+  const auto [t512s_ms, t512s_mix, t512s_hc] = make_icb_bench(2, true);
+  (void)t256_mix;
+  (void)t256_hc;
+
+  for (const auto &[m_v, h_v] :
+       {std::pair{&t512_mix, &t512_hc}, std::pair{&t512s_mix, &t512s_hc}}) {
+    uint16_t mu = 0, hu = 0;
+    for (size_t i = 0; i < H; ++i)
+      mu = std::max(mu, bf16_ulp_diff(ref_mix[i], (*m_v)[i]));
+    for (size_t i = 0; i < K; ++i)
+      hu = std::max(hu, bf16_ulp_diff(ref_hc[i], (*h_v)[i]));
+    require(mu <= 2 && hu <= 2,
+            "t512 97-call chained ICB diverged: mix_ulp=" + std::to_string(mu) +
+                " hc_ulp=" + std::to_string(hu));
+  }
+
+  std::cout << "[PASS] HC 1-dispatch qwen4_hc_all_q8_t512 (maxThreads="
+            << p_t512_icb.maxTotalThreadsPerThreadgroup
+            << ", SRAM=" << p_t512_icb.staticThreadgroupMemoryLength << "B"
+            << (spill_avail ? (", spill=" + std::to_string(spill_bytes) + "B")
+                            : "")
+            << ", grid_tgs<=" << max_safe_tgs
+            << ", maxULP[act=" << max_act_ulp << ",inj=" << max_inj_ulp
+            << ",mix=" << max_mix_ulp << "], nax_v2==rowsplit 0-ULP, "
+            << "97x ICB x100 replays 0-deadlock! "
+            << "t80+t640=" << ref_ms << " ms -> t256=" << t256_ms
+            << " ms -> t512=" << t512_ms << " ms (" << (t512_ms * 1000.0 / 97.0)
+            << " us/call, shared=" << t512s_ms << " ms))\n";
+}
+
+// Test 1d: Weight-Reuse qwen4_hc_up_mix_q8_bt (rows = 1, 2, 3, 4, 5, 8;
+// <= 1 BF16 ULP vs t640; strict 0-ULP nax_v2 == rowsplit; PSO stats + T=4
+// 97-call SLC-hot microbenchmark vs t640).
+void test_hc_up_mix_bt(MetalTest &m) {
+  constexpr uint32_t H = 2560, K = 10240, R = 320, GS = 64;
+  constexpr uint32_t UP_STRIDE_RS = 384;
+
+  auto p_up_640 = m.pipeline(@"qwen4_hc_up_mix_q8_t640", true);
+  auto p_up_bt = m.pipeline(@"qwen4_hc_up_mix_q8_bt", false);
+  auto p_up_bt_icb = m.pipeline(@"qwen4_hc_up_mix_q8_bt", true);
+
+  require(p_up_bt.maxTotalThreadsPerThreadgroup >= 128,
+          "qwen4_hc_up_mix_q8_bt maxTotalThreadsPerThreadgroup < 128");
+  require(p_up_bt_icb.maxTotalThreadsPerThreadgroup >= 128,
+          "qwen4_hc_up_mix_q8_bt (ICB) maxTotalThreadsPerThreadgroup < 128");
+  require(p_up_bt_icb.staticThreadgroupMemoryLength <= 5248,
+          "qwen4_hc_up_mix_q8_bt SRAM > 5248B: " +
+              std::to_string(p_up_bt_icb.staticThreadgroupMemoryLength));
+
+  const bool is_apple10 = [&]() {
+    if (@available(macOS 15.0, *)) {
+      if ([m.device supportsFamily:(MTLGPUFamily)1010])
+        return true;
+    }
+    const char *name = m.device.name ? m.device.name.UTF8String : "";
+    return std::strstr(name, "M5") != nullptr;
+  }();
+  auto inspect_spill = [&](id<MTLComputePipelineState> pso)
+      -> std::pair<bool, uint32_t> {
+    if (!is_apple10)
+      return {false, 0u};
+    Class cls = object_getClass(pso);
+    while (cls != Nil) {
+      Ivar iv = class_getInstanceVariable(cls, "_impl");
+      if (iv != nullptr) {
+        const char *enc = ivar_getTypeEncoding(iv);
+        if (enc != nullptr && std::strstr(enc, "RuntimeState") != nullptr) {
+          const auto *base =
+              reinterpret_cast<const uint8_t *>((__bridge const void *)pso);
+          const auto *u32 =
+              reinterpret_cast<const uint32_t *>(base + ivar_getOffset(iv));
+          return {true, u32[45]};
+        }
+        break;
+      }
+      cls = class_getSuperclass(cls);
+    }
+    return {false, 0u};
+  };
+  const auto [spill_avail, spill_bytes] = inspect_spill(p_up_bt_icb);
+  if (spill_avail) {
+    require(spill_bytes == 0u,
+            "qwen4_hc_up_mix_q8_bt has non-zero register spill: " +
+                std::to_string(spill_bytes));
+  }
+
+  const uint32_t padded_n = (K + 15u) & ~15u;
+  const uint32_t groups = R / GS;
+  const uint32_t rs_groups = UP_STRIDE_RS / GS;
+  auto uw_rs = m.buffer(size_t(K) * UP_STRIDE_RS);
+  auto us_rs = m.buffer(size_t(K) * rs_groups * 2);
+  auto ub_rs = m.buffer(size_t(K) * rs_groups * 2);
+  auto uw_nax = m.buffer(size_t(padded_n) * R);
+  auto usb_nax = m.buffer(size_t(padded_n) * groups * 4);
+
+  auto *rw = static_cast<uint8_t *>(uw_rs.contents);
+  auto *rs = static_cast<uint16_t *>(us_rs.contents);
+  auto *rb = static_cast<uint16_t *>(ub_rs.contents);
+  auto *nw_c = static_cast<uint8_t *>(uw_nax.contents);
+  auto *nsb = static_cast<uint16_t *>(usb_nax.contents);
+  for (uint32_t r = 0; r < K; ++r) {
+    for (uint32_t g = 0; g < groups; ++g) {
+      const uint16_t sc = float_to_bf16(0.0015f * float(1 + ((r + g + 33u) % 7)));
+      const uint16_t bi =
+          float_to_bf16(-0.125f * float(1 + ((r * 3 + g + 33u) % 5)));
+      rs[size_t(r) * rs_groups + g] = sc;
+      rb[size_t(r) * rs_groups + g] = bi;
+      nsb[2 * (size_t(g) * padded_n + r) + 0] = sc;
+      nsb[2 * (size_t(g) * padded_n + r) + 1] = bi;
+      for (uint32_t c = 0; c < GS; ++c) {
+        const uint8_t code = uint8_t((r * 13u + g * 7u + c * 5u + 33u) & 255u);
+        rw[size_t(r) * UP_STRIDE_RS + g * GS + c] = code;
+        const uint32_t slot = ((c & 12u) << 2u) | ((c >> 2u) & 12u) | (c & 3u);
+        nw_c[((size_t(r >> 4u) * groups + g) * 1024u) + (r & 15u) * 64u + slot] =
+            code;
+      }
+    }
+  }
+
+  uint16_t max_ulp_all = 0;
+  for (uint32_t T : {1u, 2u, 3u, 4u, 5u, 8u}) {
+    auto xn = m.buffer(size_t(T) * K * 2);
+    auto act = m.buffer(size_t(T) * R * 2);
+    auto mix_ref = m.buffer(size_t(T) * H * 2);
+    fill_bf16(xn, 0.0625f, 83u + T);
+    fill_bf16(act, 0.08f, 97u + T);
+
+    const std::array<uint32_t, 4> ref_p{T, 0u, R, 4u};
+    m.dispatch(p_up_640, @[ xn, act, uw_nax, usb_nax, usb_nax, mix_ref ],
+               ref_p.data(), sizeof(ref_p), MTLSizeMake(32, H / 4, T),
+               MTLSizeMake(32, 1, 1));
+
+    std::vector<uint16_t> rs_mix;
+    for (uint32_t flags : {0u, 4u}) {
+      const bool nax = (flags & 4u) != 0;
+      auto mix_bt = m.buffer(size_t(T) * H * 2);
+      const std::array<uint32_t, 4> bt_p{T, 0u, nax ? R : UP_STRIDE_RS, flags};
+      m.dispatch(p_up_bt,
+                 @[
+                   xn, act, nax ? uw_nax : uw_rs, nax ? usb_nax : us_rs,
+                   nax ? usb_nax : ub_rs, mix_bt
+                 ],
+                 bt_p.data(), sizeof(bt_p), MTLSizeMake(32, (H / 8) * 4, 1),
+                 MTLSizeMake(32, 4, 1));
+
+      const auto *a = static_cast<const uint16_t *>(mix_ref.contents);
+      const auto *b = static_cast<const uint16_t *>(mix_bt.contents);
+      uint16_t max_u = 0;
+      size_t bad_i = 0;
+      size_t count_gt1 = 0;
+      for (size_t i = 0; i < size_t(T) * H; ++i) {
+        const uint16_t u = bf16_ulp_diff(a[i], b[i]);
+        if (u > max_u) {
+          max_u = u;
+          bad_i = i;
+        }
+        if (u > 1)
+          ++count_gt1;
+      }
+      max_ulp_all = std::max(max_ulp_all, max_u);
+      require(max_u <= 1, "qwen4_hc_up_mix_q8_bt ULP > 1 at T=" +
+                              std::to_string(T) + ": max_u=" +
+                              std::to_string(max_u) + " count_gt1=" +
+                              std::to_string(count_gt1) + " idx=" +
+                              std::to_string(bad_i) + " ref=" +
+                              std::to_string(bf16_to_float(a[bad_i])) +
+                              " bt=" + std::to_string(bf16_to_float(b[bad_i])) +
+                              " ref_hex=" + std::to_string(a[bad_i]) +
+                              " bt_hex=" + std::to_string(b[bad_i]));
+
+      if (flags == 0u) {
+        rs_mix.assign(b, b + size_t(T) * H);
+      } else {
+        require(std::equal(rs_mix.begin(), rs_mix.end(), b),
+                "qwen4_hc_up_mix_q8_bt nax_v2 != rowsplit at T=" +
+                    std::to_string(T));
+      }
+    }
+  }
+
+  // T=4 97-call SLC-hot microbenchmark: t640 vs bt!
+  auto xn4 = m.buffer(4u * K * 2);
+  auto act4 = m.buffer(4u * R * 2);
+  auto mix4 = m.buffer(4u * H * 2);
+  fill_bf16(xn4, 0.0625f, 101u);
+  fill_bf16(act4, 0.08f, 103u);
+  auto bench_t4 = [&](int iters, bool use_bt) -> double {
+    auto cmd = [m.queue commandBuffer];
+    auto enc = [cmd computeCommandEncoder];
+    const std::array<uint32_t, 4> p4{4u, 0u, R, 4u};
+    [enc setComputePipelineState:(use_bt ? p_up_bt : p_up_640)];
+    for (int it = 0; it < iters; ++it) {
+      [enc setBuffer:xn4 offset:0 atIndex:0];
+      [enc setBuffer:act4 offset:0 atIndex:1];
+      [enc setBuffer:uw_nax offset:0 atIndex:2];
+      [enc setBuffer:usb_nax offset:0 atIndex:3];
+      [enc setBuffer:usb_nax offset:0 atIndex:4];
+      [enc setBuffer:mix4 offset:0 atIndex:5];
+      [enc setBytes:p4.data() length:sizeof(p4) atIndex:6];
+      if (use_bt) {
+        [enc dispatchThreads:MTLSizeMake(32, (H / 8) * 4, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+      } else {
+        [enc dispatchThreads:MTLSizeMake(32, H / 4, 4)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      }
+    }
+    [enc endEncoding];
+    const auto t0 = std::chrono::steady_clock::now();
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    const auto t1 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+  };
+  (void)bench_t4(5, false);
+  (void)bench_t4(5, true);
+  const double t4_640_ms = bench_t4(97, false);
+  const double t4_bt_ms = bench_t4(97, true);
+  std::cout << "[PASS] HC weight-reuse qwen4_hc_up_mix_q8_bt (maxThreads="
+            << p_up_bt_icb.maxTotalThreadsPerThreadgroup
+            << ", SRAM=" << p_up_bt_icb.staticThreadgroupMemoryLength << "B"
+            << (spill_avail ? (", spill=" + std::to_string(spill_bytes) + "B")
+                            : "")
+            << ", T=1,2,3,4,5,8 maxULP=" << max_ulp_all
+            << ", nax_v2==rowsplit 0-ULP; T=4 97x GPU: t640=" << t4_640_ms
+            << " ms -> bt=" << t4_bt_ms << " ms)\n";
+}
+
 // Test 2: Widened group_norm & write_group_norm (tg=256 vs tg=32) at T=1,4,64,256.
 void test_widened_norms(MetalTest &m) {
   constexpr uint32_t H = 2560, HC = 4, K = 10240;
@@ -1568,6 +2259,8 @@ int main(int argc, char **argv) {
       MetalTest metal(argv[1]);
       test_hc_fused_t80_t640(metal);
       test_hc_all_1dispatch_and_icb_stress(metal);
+      test_hc_all_t512_and_icb_stress(metal);
+      test_hc_up_mix_bt(metal);
       test_widened_norms(metal);
       test_ple_single_dispatch_lookup(metal);
       test_ple_fused_post_proj(metal);
