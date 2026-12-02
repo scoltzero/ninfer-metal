@@ -241,6 +241,7 @@ struct MoeNaxWorkspace {
   Ref mid_sa;
   Ref mid_ra;
   Ref router_done;
+  Ref dedup_table;
   Ref fused_sync;
   U32 max_t = 0;
   U32 max_rows = 0;
@@ -286,9 +287,15 @@ struct MoeNaxWorkspace {
     mid_sa = mk(U64(max_rows) * f_groups * 4u);
     mid_ra = mk(U64(max_rows) * f_groups * 4u);
     {
-      auto rbuf = std::make_unique<MetalBuffer>(ctx.make_buffer(256u));
+      // 4 KiB zero-initialized router completion + P5d dedup schedule buffer:
+      //   [0..255]    = per-row router TG arrival counters (uint[0..63])
+      //   [256..511]  = 128B-isolated cross-row dedup_arrived counter (uint[64])
+      //   [512..4095] = Moe9DedupTable (3,584 B >= 2,048 B: header + up to 89
+      //                 uint4 entries for rows <= 8, top_k <= 11)
+      auto rbuf = std::make_unique<MetalBuffer>(ctx.make_buffer(4096u));
       rbuf->zero();
-      router_done = Ref{rbuf.get(), 0, 256u};
+      router_done = Ref{rbuf.get(), 0, 4096u};
+      dedup_table = Ref{rbuf.get(), 512u, 3584u};
       buffers.push_back(std::move(rbuf));
     }
     {
@@ -2311,8 +2318,79 @@ inline bool can_moe9_router_qwen4_fused_bt(
   return false;
 }
 
+inline constexpr U64 kMoe9RouterDedupMinBytes = 4096ULL;
+inline constexpr U64 kMoe9DedupTableMinBytes = 2048ULL;
+inline constexpr U32 kMoe9DedupMaxRows = 8u;
+inline constexpr U32 kMoe9DedupSwigluThreads = 64u;
+inline constexpr U32 kMoe9DedupDownThreads = 256u;
+
+inline bool moe9_dedup_enabled() {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MOE_DEDUP");
+  return !(env != nullptr && std::string_view(env) == "1");
+}
+
+inline bool moe9_v3_t1_env_enabled() {
+  const char *env = std::getenv("OMLX_M5_ENABLE_MOE9_V3_T1");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+inline U32 moe9_fused_physical_gpu_cores() noexcept;
+
+struct Moe9DedupReadyState {
+  const Encoder *encoder = nullptr;
+  const MetalBuffer *done_buffer = nullptr;
+  U64 done_offset = 0ULL;
+  const MetalBuffer *route_ids_buffer = nullptr;
+  U64 route_ids_offset = 0ULL;
+  U32 rows = 0u;
+  U32 top_k = 0u;
+  U32 num_experts = 0u;
+  bool dynamic_rows = false;
+  bool valid = false;
+};
+
+inline Moe9DedupReadyState &moe9_tl_dedup_ready() noexcept {
+  thread_local Moe9DedupReadyState state{};
+  return state;
+}
+
+// Standalone 1-TG (32-thr) dedup schedule builder for unit tests / synthetic
+// route_ids callers that invoke emit_moe9_mivfp4_bt without router_qwen4_fused_bt.
+inline bool emit_moe9_build_dedup_table_bt(
+    Encoder &e, const MoeNaxWorkspace &ws, Ref route_ids, U32 rows,
+    U32 top_k, U32 num_experts, std::optional<U32> explicit_t = {}) {
+  moe9_tl_dedup_ready().valid = false;
+  if (!ws.active || !ws.router_done.buffer || !ws.dedup_table.buffer ||
+      ws.dedup_table.bytes < kMoe9DedupTableMinBytes || !route_ids.buffer ||
+      route_ids.bytes < U64(rows) * U64(top_k) * 4ULL || rows < 1u ||
+      rows > kMoe9DedupMaxRows || top_k == 0u || top_k > 11u ||
+      num_experts == 0u || num_experts > 512u) {
+    return false;
+  }
+  const std::optional<U32> tok_w0 =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>{0u};
+  auto &d = e.emit("moe_nax", "omlx_m5_moe9_build_dedup_table_bt",
+                   {.width = 32u, .height = 1u}, {.width = 32u},
+                   {route_ids, ws.dedup_table});
+  e.dynamic(d, 2, words({rows, top_k, num_experts, 0u}), tok_w0);
+  moe9_tl_dedup_ready() = Moe9DedupReadyState{
+      .encoder = &e,
+      .done_buffer = ws.router_done.buffer,
+      .done_offset = ws.router_done.offset,
+      .route_ids_buffer = route_ids.buffer,
+      .route_ids_offset = route_ids.offset,
+      .rows = rows,
+      .top_k = top_k,
+      .num_experts = num_experts,
+      .dynamic_rows = !explicit_t.has_value(),
+      .valid = true};
+  return true;
+}
+
 // Emits 1-dispatch fused Qwen4 router + softmax/bf16/top-k + concurrent shared_gate
-// for B=1..8 (static or dynamic rows). Self-resets done_buf[moe_slot*8 + b] to 0.
+// for B=1..8 (static or dynamic rows). Self-resets done_buf[moe_slot*8 + b] to 0
+// and, for rows in 2..8 when moe_tg_done_buf >= 4 KiB, builds ws.dedup_table at
+// offset 512 B in its epilogue with 0 extra dispatches / 0 extra barriers.
 inline bool emit_moe9_router_qwen4_fused_bt(
     Encoder &e, const MaterializedWeightView &router_w,
     const MaterializedWeightView *sgate_w, const AffineNaxCache *affine_cache,
@@ -2320,6 +2398,7 @@ inline bool emit_moe9_router_qwen4_fused_bt(
     Ref route_scores_out, Ref shared_gate_out, Ref moe_tg_done_buf, U32 rows,
     U32 h, U32 num_experts, U32 top_k, bool norm_topk_prob, U32 moe_slot = 0u,
     std::optional<U32> explicit_t = {}, bool *fused_shared_gate_out = nullptr) {
+  moe9_tl_dedup_ready().valid = false;
   if (fused_shared_gate_out) *fused_shared_gate_out = false;
   if (!moe_tg_done_buf.buffer ||
       !can_moe9_router_qwen4_fused_bt(router_w, affine_cache, rows, h,
@@ -2417,6 +2496,13 @@ inline bool emit_moe9_router_qwen4_fused_bt(
   } else if (r_mode == 2u && (sg_mode == 0u || sg_mode == 3u)) {
     router_fn = "omlx_m5_moe9_router_qwen4_q8_rowsplit_fused_bt";
   }
+  const bool build_dedup = moe9_dedup_enabled() &&
+                           moe_tg_done_buf.bytes >= kMoe9RouterDedupMinBytes &&
+                           rows >= 2u && rows <= kMoe9DedupMaxRows &&
+                           top_k >= 1u && top_k <= 11u &&
+                           num_experts <= 512u && moe_slot <= 7u;
+  const U32 norm_dedup_word =
+      (norm_topk_prob ? 1u : 0u) | (build_dedup ? 2u : 0u);
   const std::optional<U32> tok_w13 =
       explicit_t.has_value() ? std::nullopt : std::optional<U32>{13u};
   auto &d = e.emit(
@@ -2426,9 +2512,22 @@ inline bool emit_moe9_router_qwen4_fused_bt(
        route_ids_out, route_scores_out, out_sg, moe_tg_done_buf});
   e.dynamic(d, 12,
             words({h, r_pad_k, r_gs, r_mode, sg_pad_k, sg_gs, sg_pad_n, sg_mode,
-                   num_experts, top_k, norm_topk_prob ? 1u : 0u, r_pad_n,
+                   num_experts, top_k, norm_dedup_word, r_pad_n,
                    moe_slot, rows}),
             tok_w13);
+  if (build_dedup) {
+    moe9_tl_dedup_ready() = Moe9DedupReadyState{
+        .encoder = &e,
+        .done_buffer = moe_tg_done_buf.buffer,
+        .done_offset = moe_tg_done_buf.offset,
+        .route_ids_buffer = route_ids_out.buffer,
+        .route_ids_offset = route_ids_out.offset,
+        .rows = rows,
+        .top_k = top_k,
+        .num_experts = num_experts,
+        .dynamic_rows = !explicit_t.has_value(),
+        .valid = true};
+  }
   e.record_weight(router_w, num_experts, h, "moe9_bt_v1",
                   "moe9_router_qwen4_fused_bt_v1", {}, "legacy_route_v1", {},
                   false, explicit_t);
@@ -2476,6 +2575,24 @@ inline std::string moe_mivfp4_v3_down_fn(const MaterializedWeightView &dw,
          (fuse_add_sq ? "_add_sq_bt" : "_bt");
 }
 
+inline std::string moe_mivfp4_dedup_swiglu_fn(const MaterializedWeightView &gw) {
+  const std::string cb = (gw.format == "mivfp4_gauss_g64_s16_v1")
+                             ? "mivfp4_gauss"
+                             : "mivfp4_e2m1";
+  const char *layout_tag =
+      is_moe_mivfp4_colocated_layout(gw.layout) ? "_coloc" : "_pretiled";
+  return "omlx_m5_moe9_" + cb + layout_tag + "_swiglu_dedup_bt";
+}
+
+inline std::string moe_mivfp4_dedup_down_fn(const MaterializedWeightView &dw,
+                                            bool fuse_add_sq) {
+  const std::string cb = (dw.format == "mivfp4_gauss_g64_s16_v1")
+                             ? "mivfp4_gauss"
+                             : "mivfp4_e2m1";
+  return "omlx_m5_moe9_" + cb + "_pretiled_down_v3_bn16_dedup" +
+         (fuse_add_sq ? "_add_sq_bt" : "_bt");
+}
+
 inline bool emit_moe9_mivfp4_bt(
     Encoder &e, const MoeNaxWorkspace &ws, const MaterializedWeightView &gw,
     const MaterializedWeightView &uw, const MaterializedWeightView &dw,
@@ -2487,6 +2604,22 @@ inline bool emit_moe9_mivfp4_bt(
     Ref residual_add_in = {}, Ref rms_sq_buf = {}, U32 sq_slot = 0u,
     bool fuse_add_sq = false, U32 top_k = 8u, U32 num_experts = 256u,
     bool qwen4_round = false, Ref fallback_mid = {}) {
+  bool dedup_table_ready = false;
+  {
+    auto &st = moe9_tl_dedup_ready();
+    if (st.valid && st.encoder == &e && ws.active &&
+        ws.router_done.buffer != nullptr && ws.dedup_table.buffer != nullptr &&
+        ws.dedup_table.bytes >= kMoe9DedupTableMinBytes &&
+        st.done_buffer == ws.router_done.buffer &&
+        st.done_offset == ws.router_done.offset &&
+        st.route_ids_buffer == route_ids.buffer &&
+        st.route_ids_offset == route_ids.offset && st.rows == rows &&
+        st.top_k == top_k && st.num_experts == num_experts &&
+        st.dynamic_rows == !explicit_t.has_value()) {
+      dedup_table_ready = true;
+    }
+    st.valid = false;
+  }
   if (!can_moe9_mivfp4(ws, gw, uw, dw, shared_gw, shared_uw, shared_dw,
                        affine_cache, rows, h, f, f, top_k, num_experts,
                        fallback_mid)) {
@@ -2543,10 +2676,95 @@ inline bool emit_moe9_mivfp4_bt(
       is_moe_mivfp4_pretiled_layout(dw.layout) && dn_smode != 0u &&
       mid_f32_buf.buffer != nullptr && (mid_f32_buf.offset & 15ULL) == 0ULL &&
       mid_f32_buf.bytes >= U64(rows) * U64(top_k + 1u) * U64(f) * 4ULL;
-  const bool use_down_v3_bf16mid =
-      !use_swiglu_v3 && moe9_v3_enabled() && (f % 64u) == 0u &&
+  const bool use_dedup =
+      !use_swiglu_v3 && dedup_table_ready && moe9_v3_enabled() &&
+      moe9_dedup_enabled() && rows >= 2u && rows <= kMoe9DedupMaxRows &&
+      top_k <= 11u && num_experts <= 512u && (f % 64u) == 0u &&
+      (coloc || is_moe_mivfp4_pretiled_layout(gw.layout)) &&
       is_moe_mivfp4_pretiled_layout(dw.layout) && dn_smode != 0u &&
       mid_buf.buffer != nullptr && (mid_buf.offset & 7ULL) == 0ULL;
+  // Stage-3b M5 Ultra (80c) empirical occupancy crossover (#155):
+  // - rows >= 2: down_v3_bn16_bf16mid saturates >= 32 SGs/core (-0.351 ms).
+  // - rows == 1 on >= 64c: 160 TGs x 4 SGs = only 8 SGs/core; down_v2_r4
+  //   (640 TGs x 2 SGs = 16 SGs/core) wins by -0.316 ms (8.157 / 8.030 ms).
+  const U32 phys_cores = moe9_fused_physical_gpu_cores();
+  const bool use_down_v3_bf16mid =
+      !use_swiglu_v3 && !use_dedup && moe9_v3_enabled() &&
+      (rows >= 2u || phys_cores < 64u || moe9_v3_t1_env_enabled()) &&
+      (f % 64u) == 0u && is_moe_mivfp4_pretiled_layout(dw.layout) &&
+      dn_smode != 0u && mid_buf.buffer != nullptr &&
+      (mid_buf.offset & 7ULL) == 0ULL;
+
+  if (use_dedup) {
+    const std::string up_fn = moe_mivfp4_dedup_swiglu_fn(gw);
+    const U64 up_tgs = U64((f + 7u) / 8u);
+    auto &up_d = e.emit(
+        "moe_nax", up_fn,
+        {.width = up_tgs * U64(kMoe9DedupSwigluThreads),
+         .height = U64(rows) * U64(top_k) + 1u},
+        {.width = kMoe9DedupSwigluThreads},
+        {norm, ws.dedup_table, gw_c, gw_ms, uw_c, uw_ms, sgc, sgs, suc, sus,
+         mid_buf});
+    e.dynamic(up_d, 11,
+              words({f, h, U32(gw.padded_k), up_spad, up_smode, num_experts,
+                     top_k, 0u, rows}),
+              tok_w8);
+    e.record_weight(gw, f, h, "moe9_bt_v1", "moe9_mivfp4_swiglu_dedup_bt", {},
+                    "legacy_route_v1", {}, false, explicit_t);
+    e.record_weight(uw, f, h, "moe9_bt_v1", "moe9_mivfp4_swiglu_dedup_bt", {},
+                    "legacy_route_v1", {}, false, explicit_t);
+    e.record_weight(shared_gw, f, h, "moe9_bt_v1",
+                    "moe9_mivfp4_swiglu_dedup_bt", {}, "legacy_route_v1", {},
+                    false, explicit_t);
+    e.record_weight(shared_uw, f, h, "moe9_bt_v1",
+                    "moe9_mivfp4_swiglu_dedup_bt", {}, "legacy_route_v1", {},
+                    false, explicit_t);
+
+    const U64 dn_tgs = U64((h + 15u) / 16u);
+    if (fuse_add_sq) {
+      const std::string dn_fn = moe_mivfp4_dedup_down_fn(dw, true);
+      const U32 dn_flags = (sq_slot << 8u) | fwht_flags | q4_flag;
+      auto &dn_d = e.emit(
+          "moe_nax", dn_fn,
+          {.width = dn_tgs * U64(kMoe9DedupDownThreads), .height = 1u},
+          {.width = kMoe9DedupDownThreads},
+          {mid_buf, route_ids, route_scores, shared_gate_logit, norm,
+           moe_mivfp4_codes_plane(dw), moe_mivfp4_ms_plane(dw), sdc, sds,
+           ws.dedup_table, delta_out, rms_sq_buf});
+      e.dynamic(dn_d, 12,
+                words({f, h, U32(dw.padded_k), dn_spad, dn_smode, num_experts,
+                       top_k, dn_flags, rows}),
+                tok_w8);
+      e.record_weight(dw, h, f, "moe9_bt_v1",
+                      "moe9_mivfp4_down_v3_bn16_dedup_add_sq_bt", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+      e.record_weight(shared_dw, h, f, "moe9_bt_v1",
+                      "moe9_mivfp4_down_v3_bn16_dedup_add_sq_bt", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+    } else {
+      const std::string dn_fn = moe_mivfp4_dedup_down_fn(dw, false);
+      const Ref norm_or_res = add_res ? residual_add_in : norm;
+      const U32 dn_flags = (add_res ? 2u : 0u) | fwht_flags | q4_flag;
+      auto &dn_d = e.emit(
+          "moe_nax", dn_fn,
+          {.width = dn_tgs * U64(kMoe9DedupDownThreads), .height = 1u},
+          {.width = kMoe9DedupDownThreads},
+          {mid_buf, route_ids, route_scores, shared_gate_logit, norm_or_res,
+           moe_mivfp4_codes_plane(dw), moe_mivfp4_ms_plane(dw), sdc, sds,
+           ws.dedup_table, delta_out});
+      e.dynamic(dn_d, 11,
+                words({f, h, U32(dw.padded_k), dn_spad, dn_smode, num_experts,
+                       top_k, dn_flags, rows}),
+                tok_w8);
+      e.record_weight(dw, h, f, "moe9_bt_v1",
+                      "moe9_mivfp4_down_v3_bn16_dedup_bt", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+      e.record_weight(shared_dw, h, f, "moe9_bt_v1",
+                      "moe9_mivfp4_down_v3_bn16_dedup_bt", {},
+                      "legacy_route_v1", {}, false, explicit_t);
+    }
+    return true;
+  }
 
   if (use_swiglu_v3) {
     const std::string up_fn = moe_mivfp4_v3_swiglu_fn(gw);
