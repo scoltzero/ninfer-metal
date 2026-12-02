@@ -586,12 +586,14 @@ struct MIVProfileDetailCard: View {
         if let rawSpec = engine[MIVSpecBackend.key], !rawSpec.isEmpty {
             let mode = MIVSpecBackend.resolved(from: rawSpec)
             let depth = engine["draft_tokens"].flatMap(Int.init)
+            let suffix: String = {
+                guard let depth else { return "" }
+                return depth == 0 ? " (自适应)" : " (D=\(depth))"
+            }()
             switch mode {
             case .dflash2:
-                let suffix = depth.map { " (D=\($0))" } ?? ""
                 chips.append(("推理加速 · DFlash2\(suffix)", true))
             case .mtp:
-                let suffix = depth.map { " (D=\($0))" } ?? ""
                 chips.append(("推理加速 · MTP\(suffix)", true))
             case .none:
                 chips.append(("推理加速 · 关闭", false))
@@ -725,6 +727,8 @@ struct MIVProfilesSubpage: View {
     @Binding var globalProfiles: [MIVCustomConfigPreset]
     let inheritedEngine: [String: String]
     let preferredCompanionDraftDir: String?
+    let nativeContextTokens: Int?
+    let hasEmbeddedMTP: Bool
     let serverDefaultEngine: [String: String]
     let serverDefaultGeneration: [String: String]
     let defaults: UserDefaults
@@ -961,7 +965,11 @@ struct MIVProfilesSubpage: View {
         switch ref.scope {
         case .preset:
             guard let preset = MIVModelPreset(rawValue: ref.id) else { return }
-            preset.apply(to: &draft.engine, inherited: inheritedEngine, preferredDraftDir: preferredCompanionDraftDir)
+            preset.apply(to: &draft.engine,
+                         inherited: inheritedEngine,
+                         preferredDraftDir: preferredCompanionDraftDir,
+                         nativeContextTokens: nativeContextTokens,
+                         hasEmbeddedMTP: hasEmbeddedMTP)
             draft.activeProfile = MIVActiveProfileRef(scope: .preset, id: preset.rawValue, name: preset.chipTitle)
             onPersistModel()
             onMessage(String(format: String(localized: "settings.miv.kv_accel.preset.applied_msg",
@@ -1077,7 +1085,12 @@ struct MIVProfilesSubpage: View {
         switch ref.scope {
         case .preset:
             if let preset = MIVModelPreset(rawValue: ref.id) {
-                return (preset.chipTitle, preset.previewEngine(preferredDraftDir: preferredCompanionDraftDir), [:], preset.subtitle)
+                return (preset.chipTitle,
+                        preset.previewEngine(preferredDraftDir: preferredCompanionDraftDir,
+                                             nativeContextTokens: nativeContextTokens,
+                                             hasEmbeddedMTP: hasEmbeddedMTP),
+                        [:],
+                        preset.subtitle)
             }
             return (ref.name, [:], [:], nil)
         case .model:

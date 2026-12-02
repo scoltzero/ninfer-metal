@@ -1260,11 +1260,14 @@ private struct MIVModelSettings: View {
                     fields(ModelField.miv, title: "MIV 核心参数")
 
                 case .profiles:
+                    let meta = service.metadata(for: draft)
                     MIVProfilesSubpage(
                         draft: $draft,
                         globalProfiles: $globalProfiles,
                         inheritedEngine: inheritedEngine,
                         preferredCompanionDraftDir: preferredCompanionDraftDir,
+                        nativeContextTokens: meta.nativeContextLength,
+                        hasEmbeddedMTP: meta.hasEmbeddedMTP,
                         serverDefaultEngine: serverDefaultEngine,
                         serverDefaultGeneration: service.globalGeneration,
                         defaults: service.defaults,
@@ -1442,8 +1445,8 @@ private struct MIVModelSettings: View {
             get: { activeSpecMode },
             set: { newMode in
                 draft.engine[MIVSpecBackend.key] = newMode.rawValue
-                if newMode == .mtp, let raw = draft.engine["draft_tokens"], let n = Int(raw), n > 4 {
-                    draft.engine["draft_tokens"] = "4"
+                if newMode == .mtp, let raw = draft.engine["draft_tokens"], let n = Int(raw), n > 5 {
+                    draft.engine["draft_tokens"] = "5"
                 }
             }
         )
@@ -1531,12 +1534,13 @@ private struct MIVModelSettings: View {
                                  defaultValue: "联动设置上下文长度、Dynamic YaRN 与 KV 加速策略。"),
                 isLast: true) {
                 HStack(spacing: 6) {
+                    let nativeCtx = service.metadata(for: draft).nativeContextLength
                     ForEach(MIVContextExtensionPreset.allCases) { preset in
-                        let isCurrent = effectiveMaxContext == preset.maxContextTokens
+                        let isCurrent = effectiveMaxContext == preset.resolvedMaxContextTokens(nativeContextTokens: nativeCtx)
                             && (effectiveRopeMode ?? MIVRopeScalingMode.off.rawValue) == preset.ropeMode.rawValue
                             && (effectiveKvMode ?? MIVKVAccelMode.off.rawValue) == preset.kvMode.rawValue
                         Button(preset.title) {
-                            preset.apply(to: &draft.engine)
+                            preset.apply(to: &draft.engine, nativeContextTokens: nativeCtx)
                             message = String(
                                 format: String(localized: "settings.miv.kv_accel.preset.applied_msg",
                                                defaultValue: "已填入「%@」预设，保存并重新加载模型后生效。"),

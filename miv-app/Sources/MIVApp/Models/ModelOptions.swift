@@ -400,6 +400,28 @@ enum MIVRopeScalingMode: String, CaseIterable {
     }
 }
 
+private let mivPresetTransientKVRopeKeys: [String] = [
+    "actkv_budget_tokens",
+    "actkv_reserve_tokens",
+    "actkv_sink_pages",
+    "actkv_adaptive_budget",
+    "actkv_lrfu_decay",
+    "kvmem_disk_gb",
+    "kvmem_recall_top_pages",
+    "rolling_prefix_cache",
+    "rope_yarn_factor",
+    "rope_yarn_original_max_position_embeddings",
+    "rope_yarn_beta_fast",
+    "rope_yarn_beta_slow",
+    "rope_yarn_mscale"
+]
+
+private func clearPresetTransientKVRopeKeys(in engine: inout [String: String]) {
+    for key in mivPresetTransientKVRopeKeys {
+        engine.removeValue(forKey: key)
+    }
+}
+
 enum MIVContextExtensionPreset: String, CaseIterable, Identifiable {
     case native256K
     case dynamic512K
@@ -412,6 +434,15 @@ enum MIVContextExtensionPreset: String, CaseIterable, Identifiable {
         case .native256K: 262_144
         case .dynamic512K: 524_288
         case .dynamic1MKvMem: 1_048_576
+        }
+    }
+
+    func resolvedMaxContextTokens(nativeContextTokens: Int? = nil) -> Int {
+        switch self {
+        case .native256K:
+            (nativeContextTokens ?? 0) > 0 ? nativeContextTokens! : 262_144
+        case .dynamic512K, .dynamic1MKvMem:
+            maxContextTokens
         }
     }
 
@@ -458,8 +489,9 @@ enum MIVContextExtensionPreset: String, CaseIterable, Identifiable {
         }
     }
 
-    func apply(to engine: inout [String: String]) {
-        engine["max_context"] = String(maxContextTokens)
+    func apply(to engine: inout [String: String], nativeContextTokens: Int? = nil) {
+        clearPresetTransientKVRopeKeys(in: &engine)
+        engine["max_context"] = String(resolvedMaxContextTokens(nativeContextTokens: nativeContextTokens))
         engine[MIVRopeScalingMode.key] = ropeMode.rawValue
         engine["rope_yarn_factor"] = "0"
         switch self {
@@ -576,7 +608,7 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
                    defaultValue: "全速 MTP（256K）")
         case .longContext512K:
             String(localized: "settings.miv.preset.long_512k.title",
-                   defaultValue: "512K 长上下文高效（Dynamic YaRN + ActKV-Lite + 路线A）")
+                   defaultValue: "512K 长上下文高效（Dynamic YaRN + ActKV-Lite + 路线A+B）")
         case .extreme1MKvMem:
             String(localized: "settings.miv.preset.extreme_1m_kvmem.title",
                    defaultValue: "1M 极限上下文（Dynamic YaRN + KVMem + ActKV-Lite）")
@@ -606,9 +638,15 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
         }
     }
 
-    func previewEngine(preferredDraftDir: String? = nil) -> [String: String] {
+    func previewEngine(preferredDraftDir: String? = nil,
+                       nativeContextTokens: Int? = nil,
+                       hasEmbeddedMTP: Bool = false) -> [String: String] {
         var eng: [String: String] = [:]
-        apply(to: &eng, inherited: [:], preferredDraftDir: preferredDraftDir)
+        apply(to: &eng,
+              inherited: [:],
+              preferredDraftDir: preferredDraftDir,
+              nativeContextTokens: nativeContextTokens,
+              hasEmbeddedMTP: hasEmbeddedMTP)
         return eng
     }
 
@@ -619,13 +657,13 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
                    defaultValue: "256K · 全速预填（路线A+B）· Affine4 KV · DFlash2（D=7，自动匹配草稿），KVMem / ActKV-Lite / YaRN 默认关闭可按需开启。")
         case .fullSpeedMTP:
             String(localized: "settings.miv.preset.full_speed_mtp.sub",
-                   defaultValue: "256K · 全速预填（路线A+B）· Affine4 KV · 内置 MTP（D=4，无需外部草稿），KVMem / ActKV-Lite / YaRN 默认关闭可按需开启。")
+                   defaultValue: "256K · 全速预填（路线A+B）· Affine4 KV · 内置 MTP（自适应深度，无需外部草稿），KVMem / ActKV-Lite / YaRN 默认关闭可按需开启。")
         case .longContext512K:
             String(localized: "settings.miv.preset.long_512k.sub",
-                   defaultValue: "512K Dynamic YaRN + ActKV-Lite（16K 预算 / 2K 尾窗）+ 路线 A，兼顾超长上下文与吞吐。")
+                   defaultValue: "512K Dynamic YaRN + ActKV-Lite（16K 预算 / 2K 尾窗）+ 路线 A+B，兼顾超长上下文与吞吐。")
         case .extreme1MKvMem:
             String(localized: "settings.miv.preset.extreme_1m_kvmem.sub",
-                   defaultValue: "1M Dynamic YaRN + KVMem 32 GiB NVMe 冷归档 + ActKV-Lite 16K 预算 + 路线 A。")
+                   defaultValue: "1M Dynamic YaRN + KVMem 32 GiB NVMe 冷归档 + ActKV-Lite 16K 预算 + 路线 A+B。")
         case .strictNativeLossless:
             String(localized: "settings.miv.preset.strict_native_lossless.sub",
                    defaultValue: "BF16 KV + BF16 精确预填，关闭 YaRN、页级淘汰、稀疏与 ANE。")
@@ -676,10 +714,44 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
 
     func apply(to engine: inout [String: String],
                inherited: [String: String] = [:],
-               preferredDraftDir: String? = nil) {
+               preferredDraftDir: String? = nil,
+               nativeContextTokens: Int? = nil,
+               hasEmbeddedMTP: Bool = false) {
+        let resolvedNativeCtx = (nativeContextTokens ?? 0) > 0 ? nativeContextTokens! : 262_144
+
+        func applyLongContextSpecDefaults() {
+            let explicitSpec = engine[MIVSpecBackend.key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let inheritedSpec = inherited[MIVSpecBackend.key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let existingSpec = (explicitSpec?.isEmpty == false ? explicitSpec : nil)
+                ?? (inheritedSpec?.isEmpty == false ? inheritedSpec : nil)
+            if existingSpec == MIVSpecBackend.dflash2.rawValue || existingSpec == MIVSpecBackend.mtp.rawValue {
+                return
+            }
+            if hasEmbeddedMTP {
+                engine.removeValue(forKey: "draft_dir")
+                engine.removeValue(forKey: "draft_artifact")
+                engine[MIVSpecBackend.key] = MIVSpecBackend.mtp.rawValue
+                engine["draft_tokens"] = "0"
+            } else if let preferredDraftDir,
+                      !preferredDraftDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                engine.removeValue(forKey: "mtp_artifact")
+                engine[MIVSpecBackend.key] = MIVSpecBackend.dflash2.rawValue
+                engine["draft_tokens"] = "7"
+                engine["draft_dir"] = preferredDraftDir
+            } else {
+                engine.removeValue(forKey: MIVSpecBackend.key)
+                engine.removeValue(forKey: "draft_tokens")
+                engine.removeValue(forKey: "draft_dir")
+                engine.removeValue(forKey: "draft_artifact")
+                engine.removeValue(forKey: "mtp_artifact")
+            }
+        }
+
         switch self {
         case .fullSpeedDFlash2:
-            engine["max_context"] = "262144"
+            clearPresetTransientKVRopeKeys(in: &engine)
+            engine.removeValue(forKey: "mtp_artifact")
+            engine["max_context"] = String(resolvedNativeCtx)
             engine["kv_dtype"] = "affine4_g128"
             engine[MIVKVAccelMode.key] = MIVKVAccelMode.off.rawValue
             engine[MIVRopeScalingMode.key] = MIVRopeScalingMode.off.rawValue
@@ -695,23 +767,37 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
                 engine["draft_dir"] = preferredDraftDir
             }
         case .fullSpeedMTP:
-            engine["max_context"] = "262144"
+            clearPresetTransientKVRopeKeys(in: &engine)
+            engine.removeValue(forKey: "draft_dir")
+            engine.removeValue(forKey: "draft_artifact")
+            engine["max_context"] = String(resolvedNativeCtx)
             engine["kv_dtype"] = "affine4_g128"
             engine[MIVKVAccelMode.key] = MIVKVAccelMode.off.rawValue
             engine[MIVRopeScalingMode.key] = MIVRopeScalingMode.off.rawValue
             engine["rope_yarn_factor"] = "0"
             MIVPrefillQuickMode.fullSpeed.apply(to: &engine, inherited: inherited)
             engine[MIVSpecBackend.key] = MIVSpecBackend.mtp.rawValue
-            engine["draft_tokens"] = "4"
+            engine["draft_tokens"] = "0"
         case .longContext512K:
+            clearPresetTransientKVRopeKeys(in: &engine)
             MIVContextExtensionPreset.dynamic512K.apply(to: &engine)
             engine["kv_dtype"] = "affine4_g128"
-            MIVPrefillPreset.routeA.apply(to: &engine)
+            MIVPrefillQuickMode.fullSpeed.apply(to: &engine, inherited: inherited)
+            applyLongContextSpecDefaults()
         case .extreme1MKvMem:
+            clearPresetTransientKVRopeKeys(in: &engine)
             MIVContextExtensionPreset.dynamic1MKvMem.apply(to: &engine)
             engine["kv_dtype"] = "affine4_g128"
-            MIVPrefillPreset.routeA.apply(to: &engine)
+            MIVPrefillQuickMode.fullSpeed.apply(to: &engine, inherited: inherited)
+            applyLongContextSpecDefaults()
         case .strictNativeLossless:
+            clearPresetTransientKVRopeKeys(in: &engine)
+            engine.removeValue(forKey: "draft_tokens")
+            engine.removeValue(forKey: "draft_dir")
+            engine.removeValue(forKey: "draft_artifact")
+            engine.removeValue(forKey: "mtp_artifact")
+            engine["max_context"] = String(resolvedNativeCtx)
+            engine[MIVSpecBackend.key] = MIVSpecBackend.none.rawValue
             engine["kv_dtype"] = "bf16"
             engine[MIVKVAccelMode.key] = MIVKVAccelMode.off.rawValue
             engine[MIVRopeScalingMode.key] = MIVRopeScalingMode.off.rawValue
@@ -720,7 +806,9 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
         }
     }
 
-    static func matchingHero(engine: [String: String], inherited: [String: String] = [:]) -> MIVModelPreset? {
+    static func matchingHero(engine: [String: String],
+                             inherited: [String: String] = [:],
+                             nativeContextTokens: Int? = nil) -> MIVModelPreset? {
         func val(_ key: String) -> String? {
             if let explicit = engine[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
                 return explicit
@@ -730,7 +818,8 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
             }
             return nil
         }
-        guard val("max_context") == "262144",
+        let expectedCtx = String((nativeContextTokens ?? 0) > 0 ? nativeContextTokens! : 262_144)
+        guard val("max_context") == expectedCtx,
               val("kv_dtype") == "affine4_g128",
               (val(MIVKVAccelMode.key) ?? MIVKVAccelMode.off.rawValue) == MIVKVAccelMode.off.rawValue,
               (val(MIVRopeScalingMode.key) ?? MIVRopeScalingMode.off.rawValue) == MIVRopeScalingMode.off.rawValue,
@@ -739,7 +828,10 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
         }
         switch val(MIVSpecBackend.key) {
         case MIVSpecBackend.dflash2.rawValue: return .fullSpeedDFlash2
-        case MIVSpecBackend.mtp.rawValue: return .fullSpeedMTP
+        case MIVSpecBackend.mtp.rawValue:
+            let depth = val("draft_tokens")
+            guard depth == nil || depth == "0" || depth == "4" || depth == "5" else { return nil }
+            return .fullSpeedMTP
         default: return nil
         }
     }
@@ -1077,7 +1169,7 @@ struct ModelField: Identifiable {
     static let draftTokensField = ModelField(
         "draft_tokens",
         String(localized: "settings.miv.spec.field.draft_tokens.label", defaultValue: "每轮草稿 Token 数"),
-        String(localized: "settings.miv.spec.field.draft_tokens.detail", defaultValue: "0 由核心选择；MTP 最多 4，DFlash2 最多 7。"),
+        String(localized: "settings.miv.spec.field.draft_tokens.detail", defaultValue: "0 由核心选择；MTP 最多 5，DFlash2 最多 7。"),
         .integer(0...7)
     )
     static let draftDirField = ModelField(
@@ -1115,8 +1207,8 @@ struct ModelField: Identifiable {
             [
                 ModelField("draft_tokens",
                            String(localized: "settings.miv.spec.field.mtp_draft_tokens.label", defaultValue: "MTP 每轮预测 Token 数"),
-                           String(localized: "settings.miv.spec.field.mtp_draft_tokens.detail", defaultValue: "0 由核心自动选择；MTP 最多 4。"),
-                           .integer(0...4)),
+                           String(localized: "settings.miv.spec.field.mtp_draft_tokens.detail", defaultValue: "0 由核心自动选择；MTP 最多 5。"),
+                           .integer(0...5)),
                 mtpArtifactField
             ]
         case .dflash2:
@@ -1304,8 +1396,8 @@ struct ModelField: Identifiable {
                 } else { result[field.id] = raw }
             }
         }
-        if result["spec_backend"] as? String == "mtp", let depth = result["draft_tokens"] as? Int, depth > 4 {
-            throw CoreFailure("MTP 每轮最多 4 个草稿 token。")
+        if result["spec_backend"] as? String == "mtp", let depth = result["draft_tokens"] as? Int, depth > 5 {
+            throw CoreFailure("MTP 每轮最多 5 个草稿 token。")
         }
         if (result[MIVKVAccelMode.key] as? String) != MIVKVAccelMode.off.rawValue,
            let budget = result["actkv_budget_tokens"] as? Int, budget > 0,

@@ -22,6 +22,7 @@ struct MIVModelMetadata: Equatable, Sendable {
     var canConvertMIV: Bool = false
     var isInHFCache: Bool = false
     var nativeContextLength: Int? = nil
+    var hasEmbeddedMTP: Bool = false
     var capability: MIVModelCapabilityStatus = .unsupported
     var isDraft: Bool = false
     var canQuantize: Bool = false
@@ -673,6 +674,8 @@ extension CoreService {
         }
         meta.sizeBytes = totalBytes
         meta.canConvertMIV = hasSafetensors && !meta.hasNativeMIV
+        meta.hasEmbeddedMTP = fm.fileExists(atPath: url.appendingPathComponent("mtp.miv").path)
+            || fm.fileExists(atPath: url.appendingPathComponent("mtp.omlxm5").path)
 
         let folderLower = url.lastPathComponent.lowercased()
         var isMoE = false
@@ -683,6 +686,13 @@ extension CoreService {
             let textCfg = (cfg["text_config"] as? [String: Any]) ?? cfg
             if let maxPos = textCfg["max_position_embeddings"] as? Int {
                 meta.nativeContextLength = maxPos
+            }
+            if (cfg["mtp_num_hidden_layers"] as? Int
+                ?? textCfg["mtp_num_hidden_layers"] as? Int
+                ?? cfg["num_nextn_predict_layers"] as? Int
+                ?? textCfg["num_nextn_predict_layers"] as? Int
+                ?? 0) > 0 {
+                meta.hasEmbeddedMTP = true
             }
             let archs = (cfg["architectures"] as? [String]) ?? []
             if cfg["dflash_config"] != nil || archs.contains("DFlash2DraftModel") {

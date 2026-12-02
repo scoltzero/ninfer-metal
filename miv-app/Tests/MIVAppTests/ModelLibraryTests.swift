@@ -63,7 +63,8 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertThrowsError(try ModelField.typed(["temperature":"nan"], fields: ModelField.generation))
         XCTAssertThrowsError(try ModelField.typed(["top_p":"0"], fields: ModelField.generation))
         XCTAssertThrowsError(try ModelField.typed(["repetition_context_size":"4097"], fields: ModelField.generation))
-        XCTAssertThrowsError(try ModelField.typed(["spec_backend":"mtp","draft_tokens":"5"], fields: ModelField.engine))
+        XCTAssertEqual(try ModelField.typed(["spec_backend":"mtp","draft_tokens":"5"], fields: ModelField.engine)["draft_tokens"] as? Int, 5)
+        XCTAssertThrowsError(try ModelField.typed(["spec_backend":"mtp","draft_tokens":"6"], fields: ModelField.engine))
         XCTAssertThrowsError(try ModelField.typed(["prefix_cache_gb":"129"], fields: ModelField.engine))
         let typed = try ModelField.typed(["draft_tokens":"", "prefill_sparse_minference":"false",
                                         "prefill_attention_mode":"sage2", "prefix_cache_gb":"3.5"], fields: ModelField.engine)
@@ -499,8 +500,10 @@ final class ModelLibraryTests: XCTestCase {
         MIVModelPreset.fullSpeedDFlash2.apply(to: &customDraft.engine, preferredDraftDir: draftMIVFP4.directory)
         XCTAssertEqual(customDraft.engine["draft_dir"], draftQ8.directory)
 
-        // Preset 2: Full-Speed MTP (256K) — same 256K full-speed GPU prefill + built-in MTP (D=4).
+        // Preset 2: Full-Speed MTP (256K) — same 256K full-speed GPU prefill + built-in MTP (adaptive depth = 0).
         var fullMTP = MIVLibraryModel(directory: "/models/Qwen3.8-27B-MIVFP4e")
+        fullMTP.engine["draft_dir"] = draftMIVFP4.directory
+        fullMTP.engine["draft_artifact"] = "/models/draft.miv"
         MIVModelPreset.fullSpeedMTP.apply(to: &fullMTP.engine)
         XCTAssertEqual(fullMTP.engine["max_context"], "262144")
         XCTAssertEqual(fullMTP.engine["kv_dtype"], "affine4_g128")
@@ -512,8 +515,18 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(fullMTP.engine["prefill_sparse_minference"], "true")
         XCTAssertEqual(fullMTP.engine[MIVANEMode.key], "off")
         XCTAssertEqual(fullMTP.engine["spec_backend"], "mtp")
-        XCTAssertEqual(fullMTP.engine["draft_tokens"], "4")
+        XCTAssertEqual(fullMTP.engine["draft_tokens"], "0")
+        XCTAssertNil(fullMTP.engine["draft_dir"])
+        XCTAssertNil(fullMTP.engine["draft_artifact"])
         XCTAssertEqual(MIVModelPreset.matchingHero(engine: fullMTP.engine), .fullSpeedMTP)
+        for compatibleDepth in ["0", "4", "5", ""] {
+            var variant = fullMTP.engine
+            variant["draft_tokens"] = compatibleDepth
+            XCTAssertEqual(MIVModelPreset.matchingHero(engine: variant), .fullSpeedMTP, "depth=\(compatibleDepth)")
+        }
+        var nilDepthVariant = fullMTP.engine
+        nilDepthVariant.removeValue(forKey: "draft_tokens")
+        XCTAssertEqual(MIVModelPreset.matchingHero(engine: nilDepthVariant), .fullSpeedMTP)
 
         // Turning KVMem/ActKV-Lite ON clears hero active match cleanly.
         var optedIn = fullMTP.engine
@@ -968,5 +981,175 @@ final class ModelLibraryTests: XCTestCase {
         let mivMeta = CoreService.inspectModelDirectory(tmp, isInHFCache: false)
         XCTAssertTrue(mivMeta.hasNativeMIV)
         XCTAssertEqual(mivMeta.modelType, "vlm")
+        XCTAssertFalse(mivMeta.hasEmbeddedMTP)
+    }
+
+    func testPresetCrossSwitchingHygieneLongContextRouteABAndMTPRange() throws {
+        // (a) 1M -> strictNativeLossless resets max_context (262144 default and 131072 custom),
+        // disables spec_backend, clears transient KV/RoPE/spec keys, preserves user-owned keys,
+        // and passes MIVKVAccelValidation + ModelField.typed.
+        var engine: [String: String] = [
+            "max_concurrency": "4",
+            "memory_budget_gb": "96",
+            "ple_residency": "mmap",
+            "lora_adapter": "/models/lora-adapter",
+            "kvmem_disk_path": "/Volumes/nvme/kvmem",
+            "prefix_cache_gb": "12",
+            "draft_dir": "/models/draft",
+            "draft_artifact": "/models/draft/model.miv",
+            "mtp_artifact": "/models/mtp.miv",
+            "rope_yarn_original_max_position_embeddings": "262144",
+            "rope_yarn_beta_fast": "24.0",
+            "rope_yarn_beta_slow": "1.5",
+            "rope_yarn_mscale": "1.1"
+        ]
+        MIVModelPreset.extreme1MKvMem.apply(to: &engine, hasEmbeddedMTP: true)
+        XCTAssertEqual(engine["max_context"], "1048576")
+        XCTAssertEqual(engine["kv_accel_mode"], "kvmem_actkv")
+        XCTAssertEqual(engine["spec_backend"], "mtp")
+        XCTAssertEqual(engine["draft_tokens"], "0")
+
+        MIVModelPreset.strictNativeLossless.apply(to: &engine)
+        XCTAssertEqual(engine["max_context"], "262144")
+        XCTAssertEqual(engine["spec_backend"], "none")
+        XCTAssertEqual(engine["kv_dtype"], "bf16")
+        XCTAssertEqual(engine["kv_accel_mode"], "off")
+        XCTAssertEqual(engine["rope_scaling_mode"], "off")
+        XCTAssertEqual(engine["rope_yarn_factor"], "0")
+        XCTAssertEqual(engine["prefill_linear_mode"], "bf16")
+        XCTAssertEqual(engine["prefill_attention_mode"], "exact_nax")
+        XCTAssertEqual(engine["prefill_sparse_minference"], "false")
+        XCTAssertEqual(engine[MIVANEMode.key], "off")
+        for cleared in [
+            "actkv_budget_tokens", "actkv_reserve_tokens", "actkv_sink_pages",
+            "actkv_adaptive_budget", "actkv_lrfu_decay", "kvmem_disk_gb",
+            "kvmem_recall_top_pages", "rolling_prefix_cache",
+            "rope_yarn_original_max_position_embeddings", "rope_yarn_beta_fast",
+            "rope_yarn_beta_slow", "rope_yarn_mscale",
+            "draft_tokens", "draft_dir", "draft_artifact", "mtp_artifact"
+        ] {
+            XCTAssertNil(engine[cleared], "Expected \(cleared) to be cleared")
+        }
+        XCTAssertEqual(engine["max_concurrency"], "4")
+        XCTAssertEqual(engine["memory_budget_gb"], "96")
+        XCTAssertEqual(engine["ple_residency"], "mmap")
+        XCTAssertEqual(engine["lora_adapter"], "/models/lora-adapter")
+        XCTAssertEqual(engine["kvmem_disk_path"], "/Volumes/nvme/kvmem")
+        XCTAssertEqual(engine["prefix_cache_gb"], "12")
+        XCTAssertNil(MIVKVAccelValidation.warning(engine: engine))
+        _ = try ModelField.typed(engine, fields: ModelField.engine)
+
+        // Custom nativeContextTokens = 131072 respected by strictNativeLossless and native256K.
+        MIVModelPreset.extreme1MKvMem.apply(to: &engine, hasEmbeddedMTP: true)
+        MIVModelPreset.strictNativeLossless.apply(to: &engine, nativeContextTokens: 131_072)
+        XCTAssertEqual(engine["max_context"], "131072")
+        XCTAssertEqual(engine["spec_backend"], "none")
+        XCTAssertNil(MIVKVAccelValidation.warning(engine: engine))
+        _ = try ModelField.typed(engine, fields: ModelField.engine)
+
+        var ctxEngine: [String: String] = ["kvmem_disk_path": "/Volumes/nvme/kvmem"]
+        MIVContextExtensionPreset.dynamic1MKvMem.apply(to: &ctxEngine)
+        MIVContextExtensionPreset.native256K.apply(to: &ctxEngine, nativeContextTokens: 131_072)
+        XCTAssertEqual(ctxEngine["max_context"], "131072")
+        XCTAssertEqual(ctxEngine["kv_accel_mode"], "off")
+        XCTAssertNil(ctxEngine["actkv_budget_tokens"])
+        XCTAssertNil(ctxEngine["kvmem_disk_gb"])
+        XCTAssertNil(ctxEngine["rolling_prefix_cache"])
+        XCTAssertEqual(ctxEngine["kvmem_disk_path"], "/Volumes/nvme/kvmem")
+
+        // (b) 512K & 1M apply full Route A+B + smart MTP / preserved DFlash2 / generic fallback.
+        for preset in [MIVModelPreset.longContext512K, MIVModelPreset.extreme1MKvMem] {
+            // Embedded MTP auto-selected with adaptive depth 0 when unset or "none".
+            var mtpEng: [String: String] = [
+                "spec_backend": "none",
+                "draft_dir": "/models/stale-draft",
+                "draft_artifact": "/models/stale-draft/model.miv"
+            ]
+            preset.apply(to: &mtpEng, preferredDraftDir: "/models/Draft-MIVFP4", hasEmbeddedMTP: true)
+            XCTAssertEqual(mtpEng["kv_dtype"], "affine4_g128")
+            XCTAssertEqual(mtpEng["prefill_linear_mode"], "w4a8")
+            XCTAssertEqual(mtpEng["prefill_attention_mode"], "sage2")
+            XCTAssertEqual(mtpEng["prefill_sparse_minference"], "true")
+            XCTAssertEqual(mtpEng[MIVANEMode.key], "off")
+            XCTAssertEqual(mtpEng["spec_backend"], "mtp")
+            XCTAssertEqual(mtpEng["draft_tokens"], "0")
+            XCTAssertNil(mtpEng["draft_dir"])
+            XCTAssertNil(mtpEng["draft_artifact"])
+            XCTAssertNil(MIVKVAccelValidation.warning(engine: mtpEng))
+            _ = try ModelField.typed(mtpEng, fields: ModelField.engine)
+
+            // Existing DFlash2 is preserved (both explicit and inherited).
+            var dflashEng: [String: String] = [
+                "spec_backend": "dflash2",
+                "draft_tokens": "7",
+                "draft_dir": "/models/Custom-DFlash2"
+            ]
+            preset.apply(to: &dflashEng, preferredDraftDir: "/models/Other-DFlash2", hasEmbeddedMTP: true)
+            XCTAssertEqual(dflashEng["spec_backend"], "dflash2")
+            XCTAssertEqual(dflashEng["draft_tokens"], "7")
+            XCTAssertEqual(dflashEng["draft_dir"], "/models/Custom-DFlash2")
+
+            var inheritedDFlashEng: [String: String] = [:]
+            preset.apply(to: &inheritedDFlashEng,
+                         inherited: ["spec_backend": "dflash2"],
+                         hasEmbeddedMTP: true)
+            XCTAssertNil(inheritedDFlashEng["spec_backend"])
+
+            // Model without embedded MTP falls back to preferredDraftDir DFlash2 when available.
+            var fallbackDraftEng: [String: String] = [:]
+            preset.apply(to: &fallbackDraftEng, preferredDraftDir: "/models/Companion-DFlash2", hasEmbeddedMTP: false)
+            XCTAssertEqual(fallbackDraftEng["spec_backend"], "dflash2")
+            XCTAssertEqual(fallbackDraftEng["draft_tokens"], "7")
+            XCTAssertEqual(fallbackDraftEng["draft_dir"], "/models/Companion-DFlash2")
+
+            // Generic model without MTP or DFlash2 clears spec_backend & draft_tokens cleanly.
+            var genericEng: [String: String] = ["spec_backend": "none", "draft_tokens": "4"]
+            preset.apply(to: &genericEng, preferredDraftDir: nil, hasEmbeddedMTP: false)
+            XCTAssertNil(genericEng["spec_backend"])
+            XCTAssertNil(genericEng["draft_tokens"])
+            XCTAssertNil(MIVKVAccelValidation.warning(engine: genericEng))
+            _ = try ModelField.typed(genericEng, fields: ModelField.engine)
+
+            let preview = preset.previewEngine(preferredDraftDir: nil, nativeContextTokens: 262_144, hasEmbeddedMTP: true)
+            XCTAssertEqual(preview["spec_backend"], "mtp")
+            XCTAssertEqual(preview["draft_tokens"], "0")
+            XCTAssertEqual(preview["prefill_attention_mode"], "sage2")
+            XCTAssertEqual(preview["prefill_sparse_minference"], "true")
+        }
+
+        // (c) MTP draft_tokens accepts 0...5 and rejects 6 in both engine and MTP-conditional fields.
+        let mtpFields = ModelField.accelerationFields(for: .mtp)
+        XCTAssertEqual(try ModelField.typed(["draft_tokens": "5"], fields: mtpFields)["draft_tokens"] as? Int, 5)
+        XCTAssertThrowsError(try ModelField.typed(["draft_tokens": "6"], fields: mtpFields))
+        XCTAssertEqual(
+            try ModelField.typed(["spec_backend": "mtp", "draft_tokens": "5"], fields: ModelField.engine)["draft_tokens"] as? Int,
+            5
+        )
+        XCTAssertThrowsError(
+            try ModelField.typed(["spec_backend": "mtp", "draft_tokens": "6"], fields: ModelField.engine)
+        )
+
+        // (d) inspectModelDirectory detects embedded MTP from config.json and standalone mtp.miv / mtp.omlxm5.
+        let cases: [(name: String, cfg: [String: Any]?, file: String?, expected: Bool)] = [
+            ("top_mtp", ["mtp_num_hidden_layers": 1, "max_position_embeddings": 262_144], nil, true),
+            ("nested_mtp", ["text_config": ["mtp_num_hidden_layers": 1, "max_position_embeddings": 262_144]], nil, true),
+            ("nextn", ["text_config": ["num_nextn_predict_layers": 1]], nil, true),
+            ("mtp_miv", ["max_position_embeddings": 131_072], "mtp.miv", true),
+            ("mtp_omlxm5", nil, "mtp.omlxm5", true),
+            ("none", ["max_position_embeddings": 131_072], nil, false)
+        ]
+        for item in cases {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("miv-mtp-\(item.name)-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            if let cfg = item.cfg {
+                try JSONSerialization.data(withJSONObject: cfg).write(to: dir.appendingPathComponent("config.json"))
+            }
+            if let file = item.file {
+                try Data("mtp".utf8).write(to: dir.appendingPathComponent(file))
+            }
+            let meta = CoreService.inspectModelDirectory(dir, isInHFCache: false)
+            XCTAssertEqual(meta.hasEmbeddedMTP, item.expected, item.name)
+        }
     }
 }
