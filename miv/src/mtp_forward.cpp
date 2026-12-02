@@ -2906,7 +2906,8 @@ public:
                                            Ref slot_mixer, Ref attn_pos_ref,
                                            U32 rows, bool dynamic_rows,
                                            U32 unique_tag,
-                                           bool idx_qk_precomputed = false) {
+                                           bool idx_qk_precomputed = false,
+                                           Ref custom_idx_qk = {}) {
     StepPatchOffsets patches{};
     const U32 rotary_dim = resolve_model_rotary_dim(config);
     const auto qk_params =
@@ -3049,9 +3050,11 @@ public:
     if (q4_has_idx) {
       const U32 d = config.indexer_head_dim, nh = config.indexer_n_heads;
       const auto fixed = dynamic_rows ? std::nullopt : std::optional<U32>{rows};
+      const Ref idx_qk_ref =
+          custom_idx_qk.buffer ? custom_idx_qk : sp.get("idx_qk");
       if (!idx_qk_precomputed) {
         emit_linear(e, q4_weights.at("index_qk_proj"), get("norm"),
-                    get("idx_qk"), (nh + 1) * d, h, fixed);
+                    idx_qk_ref, (nh + 1) * d, h, fixed);
       }
       Ref idx_done{};
       if (nh == 4U && d == 128U && sp.mtp_idx_done_buf_.buffer != nullptr &&
@@ -3065,10 +3068,10 @@ public:
         }
       }
       patches.index_offset = emit_qwen4_index(
-          e, config, max_context, rows, get("idx_qk"), sp.get("idx_raw"),
+          e, config, sp.max_context, rows, idx_qk_ref, sp.get("idx_raw"),
           sp.get("idx_pool"), direct(q4_weights.at("q_layernorm"), d),
-          direct(q4_weights.at("k_layernorm"), d), get("idx_q"),
-          get("idx_scores"), get("idx_sel"),
+          direct(q4_weights.at("k_layernorm"), d), sp.get("idx_q"),
+          sp.get("idx_scores"), sp.get("idx_sel"),
           dynamic_rows ? std::optional<U32>{0} : std::nullopt, std::nullopt,
           sp.rope_yarn_enabled ? sp.rope_yarn_table_ref : Ref{}, idx_done,
           q4_logical_table ? table_ref : Ref{});
@@ -3103,7 +3106,7 @@ public:
         const auto offs = emit_qwen4_sparse_attention_hd256(
             e, config, rows, q4_kv_mode, slot_q, gate_ref,
             sp.get("mtp_cache_key"), sp.get("mtp_cache_value"), slot_mixer,
-            table_ref, get("idx_sel"),
+            table_ref, sp.get("idx_sel"),
             has_mtp_split ? sp.get("mtp_split_max") : Ref{},
             has_mtp_split ? sp.get("mtp_split_sum") : Ref{},
             has_mtp_split ? sp.get("mtp_split_out") : Ref{}, attn_params,
@@ -3126,7 +3129,7 @@ public:
           {.width = 32U * qsa_hptg, .height = U64(rows) * qsa_tgs_per_tok},
           {.width = 32U * qsa_hptg},
           {slot_q, gate_ref, sp.get("mtp_cache_key"), sp.get("mtp_cache_value"),
-           slot_mixer, table_ref, get("idx_sel")});
+           slot_mixer, table_ref, sp.get("idx_sel")});
       mtp_push_unique(patches.attn_param_offsets,
                       e.dynamic(att, 7, attn_params, tok_w3, pos_w4));
       e.constant(
@@ -3294,13 +3297,13 @@ public:
         std::getenv("OMLX_M5_DISABLE_QKV_IDX_CONCAT4") == nullptr &&
         try_concat4_qkv_idx_t1(e)) {
       fused_qkv_idx = true;
-    } else if (rows >= 2U && rows <= 8U && q4_has_idx &&
+    } else if (rows >= 2U && rows <= 24U && q4_has_idx &&
                std::getenv("OMLX_M5_DISABLE_QKV_IDX_CONCAT4") == nullptr &&
                try_hybrid_concat4_qkv_idx_bm8(e, explicit_t)) {
       fused_qkv_idx = true;
     } else if (rows == 1U && !dynamic_rows && try_concat3_qkv_t1(e)) {
       // Q, K, V emitted in a single fused KL32 concat3 dispatch.
-    } else if (rows >= 2U && rows <= 8U &&
+    } else if (rows >= 2U && rows <= 24U &&
                try_hybrid_concat3_qkv_bm8(e, explicit_t)) {
       // Q, K, V emitted directly via BM=8 hybrid NAX (0 concat_out, 0 split3).
     } else if (try_concat_qkv_nax(e, explicit_t)) {
@@ -3397,7 +3400,7 @@ public:
     }
     const std::optional<U32> m9_explicit_t =
         dynamic_rows ? std::nullopt : std::optional<U32>{rows};
-    if (config.is_qwen4_exp && rows >= 1U && rows <= 8U &&
+    if (config.is_qwen4_exp && rows >= 1U && rows <= 24U &&
         !shared_expert_gate.planes.empty() &&
         can_moe9_mivfp4(moe_nax_ws, moe_gate, moe_up, moe_down,
                         shared_gate_proj, shared_up_proj, shared_down_proj,
@@ -4324,8 +4327,10 @@ public:
                                         U32 rope_pos, U32 kv_pos) {
     const U32 eff_kv_pos = sp.qsa_use_rope_pos ? rope_pos : kv_pos;
     patch_u32(prof, sp.qk_rope_offset, 4U, rows);
-    if (sp.index_offset)
+    if (sp.index_offset) {
+      patch_u32(prof, *sp.index_offset, 0U, rows);
       patch_u32(prof, *sp.index_offset, 1U, eff_kv_pos);
+    }
     patch_u32(prof, sp.qk_rope_offset, 9U, rope_pos);
     for (const U64 off : sp.attn_param_offsets) {
       patch_u32(prof, off, 3U, rows);
@@ -4422,6 +4427,8 @@ public:
   struct PackedBatchKey {
     std::vector<const Impl *> slots;
     U32 max_k = 0;
+    std::uint8_t slot_yarn_mask = 0;
+    std::uint8_t slot_kv_accel_mask = 0;
     bool operator==(const PackedBatchKey &) const = default;
   };
 
@@ -4431,6 +4438,8 @@ public:
     std::size_t d0_patch_count = 0;
     std::vector<U64> d0_stem_offsets;
     std::vector<U64> d0_layout_offsets;
+    std::vector<U64> d0_hyper_layout_offsets;
+    std::vector<U64> d0_idx_layout_offsets;
     std::vector<StepPatchOffsets> d0_slot_attn;
     std::array<std::vector<StepPatchOffsets>, kMaxDraftTokens> chain_slot_attn;
     std::array<std::vector<U64>, kMaxDraftTokens> step_sample_offsets;
@@ -4449,13 +4458,14 @@ public:
       pb_refs.emplace(std::move(name), Ref{buf.get(), 0, aligned});
       pb_buffers.push_back(std::move(buf));
     };
-    const U64 max_fold = 40ULL; // 8 slots * 5 fold tokens
+    const U64 max_fold = 40ULL; // 8 slots * 5 fold tokens (>= 24 rows)
+    const U32 tw = trunk_width();
     add_pb("pb_slot_query", mul(mul(max_fold, 2U * q), 2U));
     add_pb("pb_slot_key", mul(mul(max_fold, kv), 2U));
     add_pb("pb_slot_value", mul(mul(max_fold, kv), 2U));
     add_pb("pb_slot_mixer", mul(mul(max_fold, q), 2U));
     add_pb("pb_chain_tokens", 8ULL * 4ULL);
-    add_pb("pb_chain_hidden", mul(mul(8ULL, h), 2U));
+    add_pb("pb_chain_hidden", mul(mul(8ULL, tw), 2U));
     add_pb("pb_last_norm", mul(mul(8ULL, h), 2U));
     add_pb("pb_logits", mul(mul(8ULL, v), 2U));
     add_pb("pb_argmax_parts", 8ULL * 64ULL * 16ULL);
@@ -4464,10 +4474,356 @@ public:
     add_pb("pb_compact_scores", U64(kMaxDraftTokens) * 8ULL * 64ULL * 4ULL);
     add_pb("pb_proposal_out", 8ULL * 8ULL * 4ULL);
     add_pb("pb_attn_pos", U64(kMaxDraftTokens) * 8ULL * 64ULL);
+    if (config.is_qwen4_exp) {
+      add_pb("pb_slot_hyper", mul(mul(max_fold, tw), 2U));
+      add_pb("pb_hc_hidden", mul(mul(max_fold, tw), 2U));
+      add_pb("pb_hc_up", mul(mul(max_fold, tw), 2U));
+      add_pb("pb_hc_normed", mul(mul(max_fold, tw), 2U));
+      add_pb("pb_hc_normed_fwht", mul(mul(max_fold, tw), 2U));
+      add_pb("pb_hc_down", mul(mul(max_fold, U32(config.hc_lowrank)), 2U));
+      add_pb("pb_hc_inject_pp",
+             mul(mul(max_fold, U32(config.hc_count) * 2U), 2U));
+      add_pb("pb_hc_inject", mul(mul(max_fold, U32(config.hc_count)), 2U));
+      if (refs.contains("idx_raw")) {
+        const U32 idx_cols =
+            U32(config.indexer_n_heads + 1) * U32(config.indexer_head_dim);
+        add_pb("pb_slot_idx_qk", mul(mul(max_fold, idx_cols), 2U));
+      }
+    }
     if (spinquant_r1_cache) {
       add_pb("pb_slot_trunk_unrot", mul(mul(max_fold, h), 2U));
       add_pb("pb_spinquant_head", mul(mul(8ULL, h), 2U));
     }
+  }
+
+  Q4HcBuffers make_packed_q4_hc_buffers(Ref hyper_ref, Ref out_norm_ref) const {
+    return Q4HcBuffers{
+        .hyper = hyper_ref,
+        .hc_up = pb_get("pb_hc_up"),
+        .hc_norm = pb_get("pb_hc_normed"),
+        .hc_norm_fwht = pb_get("pb_hc_normed_fwht"),
+        .hc_down = pb_get("pb_hc_down"),
+        .inject_pp = pb_get("pb_hc_inject_pp"),
+        .inject_unfused = pb_get("pb_hc_inject"),
+        .out_norm = out_norm_ref,
+    };
+  }
+
+  std::vector<StepPatchOffsets> emit_qwen4_packed_qsa_slots(
+      Encoder &e, const PackedBatchKey &skey, const std::vector<Ref> &slot_qs,
+      const std::vector<Ref> &slot_ks, const std::vector<Ref> &slot_vs,
+      const std::vector<Ref> &slot_idx_qks,
+      const std::vector<Ref> &slot_mixers,
+      const std::vector<Ref> &slot_attn_pos, U32 rows, U32 tag_base) {
+    const U32 B = U32(skey.slots.size());
+    std::vector<StepPatchOffsets> out_patches(B);
+    const bool q4_has_idx = refs.contains("idx_raw");
+    if (!q4_has_idx) {
+      for (U32 b = 0U; b < B; ++b) {
+        e.clear_dynamic_parameter_cache();
+        out_patches[b] = emit_mtp_attention_core(
+            e, *skey.slots[b], slot_qs[b], slot_ks[b], slot_vs[b],
+            slot_mixers[b], slot_attn_pos[b], rows, false, tag_base | b, false);
+      }
+      return out_patches;
+    }
+
+    const U32 rotary_dim = resolve_model_rotary_dim(config);
+    const U32 d = U32(config.indexer_head_dim);
+    const U32 nh = U32(config.indexer_n_heads);
+    const U32 ratio = U32(config.indexer_compress_ratio);
+    const U32 topk = U32(config.indexer_budget / config.indexer_compress_ratio);
+
+    struct SlotQsaMeta {
+      bool q4_logical_table = false;
+      bool use_yarn = false;
+      bool q4_affine = false;
+      bool q4_planar_affine = false;
+      bool fuse_q4_qk_kv = false;
+      U32 q4_kv_mode = 0U;
+      U32 kv_cap = 0U;
+      Ref table_ref{};
+      std::vector<std::byte> attn_params;
+    };
+    std::vector<SlotQsaMeta> metas(B);
+
+    // Wave A.1: Concurrent per-slot QK RMSNorm + RoPE [+ Paged KV Append].
+    for (U32 b = 0U; b < B; ++b) {
+      e.clear_dynamic_parameter_cache();
+      const auto &sp = *skey.slots[b];
+      auto &m = metas[b];
+      m.kv_cap = sp.effective_kv_capacity_tokens();
+      m.q4_logical_table =
+          ((skey.slot_kv_accel_mask & std::uint8_t(1U << b)) != 0U) &&
+          sp.mtp_kv_pool->has_logical_table();
+      m.use_yarn = ((skey.slot_yarn_mask & std::uint8_t(1U << b)) != 0U) &&
+                   sp.rope_yarn_enabled &&
+                   sp.rope_yarn_table_ref.buffer != nullptr;
+      out_patches[b].qsa_use_rope_pos = m.q4_logical_table;
+      m.table_ref = m.q4_logical_table
+                        ? Ref{&sp.mtp_kv_pool->logical_table_buffer(), 0,
+                              sp.mtp_kv_pool->logical_table_buffer().size()}
+                        : Ref{&sp.mtp_kv_pool->table_buffer(), 0,
+                              sp.mtp_kv_pool->table_buffer().size()};
+      m.q4_affine = (sp.kv_format == KvStorageFormat::Affine4Group128);
+      m.q4_planar_affine = m.q4_affine && sp.affine4_nax_ok;
+      m.q4_kv_mode = m.q4_affine ? (m.q4_planar_affine ? 2U : 1U) : 0U;
+      m.fuse_q4_qk_kv =
+          (!sp.allow_decoupled_kv_pool || m.q4_logical_table) &&
+          (!m.q4_affine || config.head_dim == 256 || config.head_dim == 128);
+      const U32 unique_tag = tag_base | b;
+      m.attn_params = words({U32(config.num_attention_heads),
+                             U32(config.num_key_value_heads),
+                             U32(config.head_dim),
+                             rows,
+                             unique_tag,
+                             m.q4_logical_table ? sp.max_context : m.kv_cap,
+                             64U,
+                             sp.mtp_kv_pool->physical_pages(),
+                             q * 2U,
+                             U32(config.head_dim * 2),
+                             kv,
+                             kv,
+                             q * 2U,
+                             U32(config.head_dim * 2)});
+
+      if (m.fuse_q4_qk_kv) {
+        const auto q4_kv_params = words(
+            {U32(config.num_attention_heads), U32(config.num_key_value_heads),
+             U32(config.head_dim), rotary_dim, rows, q * 2U,
+             U32(config.head_dim * 2), kv, U32(config.head_dim), unique_tag,
+             word(float(config.rms_norm_eps)), word(float(config.rope_theta)),
+             word(norm_offsets.q_norm), kv, 64U, m.q4_kv_mode, 0U});
+        if (m.use_yarn) {
+          auto &post = e.emit(
+              "qwen_forward", "qwen4_qk_rope_kv_append_yarn",
+              {.width = 64,
+               .height = U64(rows) * (config.num_attention_heads +
+                                      config.num_key_value_heads)},
+              {.width = 64},
+              {slot_qs[b], slot_ks[b], slot_vs[b],
+               direct(q_norm, U64(config.head_dim)),
+               direct(k_norm, U64(config.head_dim)), sp.get("mtp_cache_key"),
+               sp.get("mtp_cache_value"), m.table_ref, sp.rope_yarn_table_ref});
+          if (b > 0U)
+            post.barrier_before = false;
+          out_patches[b].qk_rope_offset = e.dynamic(post, 9, q4_kv_params);
+        } else {
+          auto &post = e.emit(
+              "qwen_forward", "qwen4_qk_rope_kv_append",
+              {.width = 64,
+               .height = U64(rows) * (config.num_attention_heads +
+                                      config.num_key_value_heads)},
+              {.width = 64},
+              {slot_qs[b], slot_ks[b], slot_vs[b],
+               direct(q_norm, U64(config.head_dim)),
+               direct(k_norm, U64(config.head_dim)), sp.get("mtp_cache_key"),
+               sp.get("mtp_cache_value"), m.table_ref});
+          if (b > 0U)
+            post.barrier_before = false;
+          out_patches[b].qk_rope_offset = e.dynamic(post, 8, q4_kv_params);
+        }
+      } else {
+        const auto qk_params =
+            words({U32(config.num_attention_heads),
+                   U32(config.num_key_value_heads), U32(config.head_dim),
+                   rotary_dim, rows, q * 2U, U32(config.head_dim * 2), kv,
+                   U32(config.head_dim), unique_tag,
+                   word(float(config.rms_norm_eps)),
+                   word(float(config.rope_theta)), word(norm_offsets.q_norm),
+                   word(norm_offsets.k_norm)});
+        if (m.use_yarn) {
+          auto &post = e.emit(
+              "qwen_forward", "qwen4_qk_rope_yarn",
+              {.width = 64,
+               .height = U64(rows) * (config.num_attention_heads +
+                                      config.num_key_value_heads)},
+              {.width = 64},
+              {slot_qs[b], slot_ks[b], direct(q_norm, U64(config.head_dim)),
+               direct(k_norm, U64(config.head_dim)), sp.rope_yarn_table_ref});
+          if (b > 0U)
+            post.barrier_before = false;
+          out_patches[b].qk_rope_offset = e.dynamic(post, 5, qk_params);
+        } else {
+          auto &post = e.emit(
+              "qwen_forward", "qwen4_qk_rope",
+              {.width = 64,
+               .height = U64(rows) * (config.num_attention_heads +
+                                      config.num_key_value_heads)},
+              {.width = 64},
+              {slot_qs[b], slot_ks[b], direct(q_norm, U64(config.head_dim)),
+               direct(k_norm, U64(config.head_dim))});
+          if (b > 0U)
+            post.barrier_before = false;
+          out_patches[b].qk_rope_offset = e.dynamic(post, 4, qk_params);
+        }
+      }
+    }
+
+    // Wave A.2: Concurrent per-slot QSA Indexer (slot-owned 64-tok idx_raw ring,
+    // idx_pool, idx_q/scores/sel, and mtp_idx_done_buf_ -> 0 cross-slot hazards).
+    for (U32 b = 0U; b < B; ++b) {
+      e.clear_dynamic_parameter_cache();
+      const auto &sp = *skey.slots[b];
+      const auto &m = metas[b];
+      Ref idx_done{};
+      if (nh == 4U && d == 128U && sp.mtp_idx_done_buf_.buffer != nullptr &&
+          std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") == nullptr) {
+        if (rows == 1U) {
+          idx_done = sp.mtp_idx_done_buf_;
+        } else if (rows >= 2U && rows <= 8U &&
+                   sp.mtp_idx_done_buf_.bytes >= U64(rows) * 128ULL &&
+                   !qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
+          idx_done = sp.mtp_idx_done_buf_;
+        }
+      }
+      out_patches[b].index_offset = emit_qwen4_index(
+          e, config, sp.max_context, rows, slot_idx_qks[b], sp.get("idx_raw"),
+          sp.get("idx_pool"), direct(q4_weights.at("q_layernorm"), d),
+          direct(q4_weights.at("k_layernorm"), d), sp.get("idx_q"),
+          sp.get("idx_scores"), sp.get("idx_sel"), std::nullopt, std::nullopt,
+          m.use_yarn ? sp.rope_yarn_table_ref : Ref{}, idx_done,
+          m.q4_logical_table ? m.table_ref : Ref{});
+    }
+
+    // Optional separate KV append if !fuse_q4_qk_kv (synthetic small head_dim).
+    bool emitted_any_app = false;
+    for (U32 b = 0U; b < B; ++b) {
+      const auto &sp = *skey.slots[b];
+      const auto &m = metas[b];
+      if (m.fuse_q4_qk_kv)
+        continue;
+      e.clear_dynamic_parameter_cache();
+      if (m.q4_planar_affine) {
+        std::vector<std::pair<U64, U32>> raw_pos_patches;
+        emit_paged_kv_append_affine4_g128(
+            e, config, rows, slot_ks[b], slot_vs[b], sp.get("mtp_cache_key"),
+            sp.get("mtp_cache_value"), m.table_ref, m.attn_params,
+            std::nullopt, std::nullopt, &raw_pos_patches);
+        for (const auto &[off, _] : raw_pos_patches)
+          mtp_push_unique(out_patches[b].attn_param_offsets, off);
+      } else {
+        auto &app =
+            m.q4_affine
+                ? e.emit("qwen_forward",
+                         "omlx_m5_forward_paged_kv_append_affine4",
+                         {.width = 32,
+                          .height = U64(rows) * config.num_key_value_heads},
+                         {.width = 32},
+                         {slot_ks[b], slot_vs[b], sp.get("mtp_cache_key"),
+                          sp.get("mtp_cache_value"), m.table_ref})
+                : e.emit("attention_postprocess", "omlx_m5_paged_kv_append",
+                         {.width = U64(rows) * kv}, {.width = 128},
+                         {slot_ks[b], slot_vs[b], sp.get("mtp_cache_key"),
+                          sp.get("mtp_cache_value"), m.table_ref});
+        if (emitted_any_app)
+          app.barrier_before = false;
+        emitted_any_app = true;
+        mtp_push_unique(out_patches[b].attn_param_offsets,
+                        e.dynamic(app, 5, m.attn_params));
+      }
+    }
+
+    // Wave B: Concurrent per-slot QSA Sparse Attention (1 barrier before b == 0;
+    // 0 inter-slot barriers across b = 0..B-1 via slot-owned split_* & split_done).
+    for (U32 b = 0U; b < B; ++b) {
+      e.clear_dynamic_parameter_cache();
+      const auto &sp = *skey.slots[b];
+      const auto &m = metas[b];
+      const Ref gate_ref = sub(slot_qs[b], U64(config.head_dim) * 2U);
+      if (config.head_dim == 256) {
+        const U32 qh = U32(config.num_attention_heads);
+        const U32 kvh = U32(config.num_key_value_heads);
+        const U32 gqa = qh / kvh;
+        const U32 fused_tgs_per_kv = (gqa + 2U) / 3U;
+        const U32 fused_base_tgs = rows * kvh * fused_tgs_per_kv;
+        const bool has_mtp_split = sp.refs.contains("mtp_split_max") &&
+                                   sp.refs.contains("mtp_split_sum") &&
+                                   sp.refs.contains("mtp_split_out");
+        U32 fused_splits = 0U;
+        if (rows <= 8U && has_mtp_split &&
+            sp.mtp_split_done_buf_.buffer != nullptr &&
+            sp.mtp_split_done_buf_.bytes >= U64(fused_base_tgs) * 4ULL &&
+            fused_base_tgs <= 128U) {
+          const U64 meta_unit = U64(rows) * U64(qh) * 4ULL;
+          const U64 out_unit = U64(rows) * U64(qh) * 256ULL * 2ULL;
+          const U64 max_meta =
+              std::min(sp.get("mtp_split_max").bytes,
+                       sp.get("mtp_split_sum").bytes) /
+              meta_unit;
+          const U64 max_out = sp.get("mtp_split_out").bytes / out_unit;
+          const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
+          const U32 target_tgs = (gpu_cores >= 64U) ? 160U : 128U;
+          const U32 target_splits = std::max<U32>(
+              1U, (target_tgs + fused_base_tgs - 1U) / fused_base_tgs);
+          fused_splits =
+              std::min({target_splits, max_fit, std::max<U32>(1U, topk)});
+        }
+        if (fused_splits >= 1U) {
+          const char *fused_fn =
+              (m.q4_kv_mode == 2U)
+                  ? "qwen4_sparse_attention_split_fused_affine4_planar_hd256"
+                  : (m.q4_kv_mode == 1U)
+                        ? "qwen4_sparse_attention_split_fused_affine4_legacy_hd256"
+                        : "qwen4_sparse_attention_split_fused_bf16_hd256";
+          auto &fused = e.emit(
+              "qwen_forward", fused_fn,
+              {.width = U64(fused_splits) * 32U, .height = fused_base_tgs},
+              {.width = 32U},
+              {slot_qs[b], gate_ref, sp.get("mtp_cache_key"),
+               sp.get("mtp_cache_value"), slot_mixers[b],
+               sp.get("mtp_split_max"), sp.get("mtp_split_sum"),
+               sp.get("mtp_split_out"), sp.mtp_split_done_buf_, m.table_ref,
+               sp.get("idx_sel")});
+          fused.barrier_before = (b == 0U);
+          mtp_push_unique(out_patches[b].attn_param_offsets,
+                          e.dynamic(fused, 11, m.attn_params));
+          e.constant(fused, 12,
+                     words({ratio, topk, m.q4_kv_mode, fused_splits}));
+          continue;
+        }
+        const U32 tgs_per_kv = (gqa + 11U) / 12U;
+        const U32 tgs_per_tok = kvh * tgs_per_kv;
+        const U32 num_sg = std::min<U32>(4U, (std::min<U32>(12U, gqa) + 2U) / 3U);
+        const U32 tg_threads = std::max<U32>(1U, num_sg) * 32U;
+        const char *prefill_fn =
+            (m.q4_kv_mode == 2U)
+                ? "qwen4_sparse_attention_prefill_affine4_planar_hd256"
+                : (m.q4_kv_mode == 1U)
+                      ? "qwen4_sparse_attention_prefill_affine4_legacy_hd256"
+                      : "qwen4_sparse_attention_prefill_bf16_hd256";
+        auto &att = e.emit(
+            "qwen_forward", prefill_fn,
+            {.width = tg_threads, .height = U64(rows) * U64(tgs_per_tok)},
+            {.width = tg_threads},
+            {slot_qs[b], gate_ref, sp.get("mtp_cache_key"),
+             sp.get("mtp_cache_value"), slot_mixers[b], m.table_ref,
+             sp.get("idx_sel")});
+        att.barrier_before = (b == 0U);
+        mtp_push_unique(out_patches[b].attn_param_offsets,
+                        e.dynamic(att, 7, m.attn_params));
+        e.constant(att, 8, words({ratio, topk, m.q4_kv_mode, 1U}));
+        continue;
+      }
+      const U32 qsa_gqa =
+          U32(config.num_attention_heads / config.num_key_value_heads);
+      const U32 qsa_hptg = std::min(8U, std::max(1U, qsa_gqa));
+      const U32 qsa_tgs_per_tok =
+          U32(config.num_key_value_heads) *
+          ((qsa_gqa + qsa_hptg - 1U) / qsa_hptg);
+      auto &att = e.emit(
+          "qwen_forward", "qwen4_sparse_attention",
+          {.width = 32U * qsa_hptg, .height = U64(rows) * qsa_tgs_per_tok},
+          {.width = 32U * qsa_hptg},
+          {slot_qs[b], gate_ref, sp.get("mtp_cache_key"),
+           sp.get("mtp_cache_value"), slot_mixers[b], m.table_ref,
+           sp.get("idx_sel")});
+      att.barrier_before = (b == 0U);
+      mtp_push_unique(out_patches[b].attn_param_offsets,
+                      e.dynamic(att, 7, m.attn_params));
+      e.constant(att, 8, words({ratio, topk, m.q4_kv_mode, 0U}));
+    }
+    return out_patches;
   }
 
   StepPatchOffsets emit_slot_attention_only(Encoder &e, const Impl &sp,
@@ -4487,6 +4843,8 @@ public:
     Fnv1a64 kh;
     kh.u64(B);
     kh.u64(max_k);
+    kh.u64(skey.slot_yarn_mask);
+    kh.u64(skey.slot_kv_accel_mask);
     for (const auto *sp : skey.slots) {
       kh.u64(sp->owner_id);
     }
@@ -4496,6 +4854,338 @@ public:
     Encoder e(context, libraries, fold_cap,
               "mtp.packed.b" + std::to_string(B) + ".k" +
                   std::to_string(max_k) + "." + kh.hex() + plan_key_suffix());
+
+    auto emit_shared_head_sample_latch = [&](U32 d, Ref head_in,
+                                             Ref chain_src = {},
+                                             U32 chain_cols = 0U,
+                                             bool copy_chain_hidden = true) {
+      e.begin_stage("packed.d" + std::to_string(d) + ".head_sample");
+      e.profile.capacity = B;
+      e.clear_dynamic_parameter_cache();
+      Ref head_proj_in = head_in;
+      if (spinquant_r1_cache) {
+        linear_spinquant_r1(e, spinquant_r1_cache->head_rot_w,
+                            spinquant_r1_cache->head_rot_tw, head_in,
+                            pb_get("pb_spinquant_head"), B);
+        head_proj_in = pb_get("pb_spinquant_head");
+      }
+      emit_linear(e, head, head_proj_in, pb_get("pb_logits"), v, h, B);
+
+      Ref step_sampled{pb_get("pb_sampled").buffer, U64(d) * B * 8ULL,
+                       U64(B) * 8ULL};
+      Ref step_cids{pb_get("pb_compact_ids").buffer, U64(d) * B * 64ULL * 4ULL,
+                    U64(B) * 64ULL * 4ULL};
+      Ref step_cscores{pb_get("pb_compact_scores").buffer,
+                       U64(d) * B * 64ULL * 4ULL, U64(B) * 64ULL * 4ULL};
+      std::vector<PositionSamplingRow> srow_init(B);
+      for (U32 b = 0U; b < B; ++b) {
+        srow_init[b].seed = 0x10000ULL + U64(d) * 16ULL + U64(b);
+      }
+      const auto srow_raw =
+          std::as_bytes(std::span<const PositionSamplingRow>(srow_init));
+      const std::vector<std::byte> srow_bytes(srow_raw.begin(), srow_raw.end());
+
+      auto &smp1 = e.emit("position_sampling",
+                          "omlx_m5_position_sample_logits_stage1",
+                          {.width = 64U * 256U, .height = B}, {.width = 256U},
+                          {pb_get("pb_logits"), pb_get("pb_argmax_parts")});
+      mtp_push_unique(out.step_sample_offsets[d], e.dynamic(smp1, 2, srow_bytes));
+      e.constant(smp1, 3, words({v, B, B, 0U}));
+
+      auto &smp2 = e.emit(
+          "position_sampling", "omlx_m5_position_sample_logits_stage2",
+          {.width = 256U, .height = B}, {.width = 256U},
+          {pb_get("pb_logits"), pb_get("pb_argmax_parts"), step_sampled,
+           step_cids, step_cscores});
+      mtp_push_unique(out.step_sample_offsets[d], e.dynamic(smp2, 5, srow_bytes));
+      e.constant(smp2, 6, words({v, B, B, 0U}));
+
+      const bool write_chain = (d + 1U < max_k);
+      if (write_chain) {
+        const Ref latch_src = chain_src.buffer ? chain_src : head_in;
+        const U32 eff_cols =
+            copy_chain_hidden ? (chain_cols ? chain_cols : h) : 0U;
+        const MtpLatchBatchParamsHost latch_p{.batch_size = B,
+                                              .hidden = eff_cols,
+                                              .step_index = d,
+                                              .write_chain = 1U};
+        const U64 latch_w =
+            copy_chain_hidden ? (U64((eff_cols + 255U) / 256U) * 256ULL) : 32ULL;
+        auto &lt = e.emit("mtp_forward", "omlx_m5_mtp_latch_chain_batch",
+                          {.width = latch_w, .height = B},
+                          {.width = std::min<U64>(256ULL, latch_w), .height = 1U},
+                          {step_sampled, latch_src, pb_get("pb_proposal_out"),
+                           pb_get("pb_chain_tokens"), pb_get("pb_chain_hidden")});
+        e.dynamic(lt, 5, struct_bytes(latch_p));
+      }
+    };
+
+    if (config.is_qwen4_exp) {
+      const U32 w = trunk_width();
+      const U32 streams = U32(config.hc_count);
+      const bool q4_has_idx = refs.contains("idx_raw");
+      const U32 idx_cols =
+          q4_has_idx
+              ? (U32(config.indexer_n_heads + 1) * U32(config.indexer_head_dim))
+              : 0U;
+      const MtpSlotLayoutParamsHost q4_layout_init{.batch_size = B,
+                                                   .q_cols = 2U * q,
+                                                   .kv_cols = kv,
+                                                   .mixer_cols = q,
+                                                   .hidden = w};
+      const MtpSlotLayoutParamsHost q4_hyper_layout_init{.batch_size = B,
+                                                         .q_cols = 0U,
+                                                         .kv_cols = 0U,
+                                                         .mixer_cols = w,
+                                                         .hidden = w};
+      const MtpSlotLayoutParamsHost q4_idx_layout_init{.batch_size = B,
+                                                       .q_cols = idx_cols,
+                                                       .kv_cols = 0U,
+                                                       .mixer_cols = 0U,
+                                                       .hidden = 0U};
+      const Q4HcBuffers pb_hc_bufs =
+          make_packed_q4_hc_buffers(pb_get("pb_hc_hidden"), get("norm"));
+
+      auto emit_q4_shared_qkv_idx = [&](std::optional<U32> explicit_t) {
+        const U32 t_rows = explicit_t.value_or(fold_cap);
+        if (t_rows >= 2U && t_rows <= 24U && q4_has_idx &&
+            std::getenv("OMLX_M5_DISABLE_QKV_IDX_CONCAT4") == nullptr &&
+            try_hybrid_concat4_qkv_idx_bm8(e, explicit_t)) {
+          return;
+        }
+        if (t_rows >= 2U && t_rows <= 24U &&
+            try_hybrid_concat3_qkv_bm8(e, explicit_t)) {
+          if (q4_has_idx) {
+            emit_linear(e, q4_weights.at("index_qk_proj"), get("norm"),
+                        get("idx_qk"), idx_cols, h, explicit_t);
+          }
+          return;
+        }
+        if (try_concat_qkv_nax(e, explicit_t)) {
+          emit_split3(e, get("qkv_concat"), get("query"), get("key"),
+                      get("value"), 2U * q, kv, kv, explicit_t);
+        } else {
+          emit_linear(e, q_proj, get("norm"), get("query"), 2U * q, h,
+                      explicit_t);
+          emit_linear(e, k_proj, get("norm"), get("key"), kv, h, explicit_t);
+          emit_linear(e, v_proj, get("norm"), get("value"), kv, h, explicit_t);
+        }
+        if (q4_has_idx) {
+          emit_linear(e, q4_weights.at("index_qk_proj"), get("norm"),
+                      get("idx_qk"), idx_cols, h, explicit_t);
+        }
+      };
+
+      auto emit_q4_shared_mlp = [&](U32 rows, bool dynamic_rows,
+                                    std::optional<U32> explicit_t) {
+        if (!moe_layer) {
+          if (!try_linear_swiglu(e, mlp_gate, mlp_up, get("norm"),
+                                 get("product"), f, h, explicit_t)) {
+            emit_linear(e, mlp_gate, get("norm"), get("gate"), f, h,
+                        explicit_t);
+            emit_linear(e, mlp_up, get("norm"), get("up"), f, h, explicit_t);
+            auto &sw = e.emit("mlp", "omlx_m5_swiglu_a16",
+                              {.width = 32U, .height = U64(rows) * (f / 32U)},
+                              {.width = 32U},
+                              {get("gate"), get("up"), get("product")});
+            if (dynamic_rows) {
+              e.dynamic(sw, 3, words({rows, f, f / 32U, 0U}), 0U, {}, 1U);
+            } else {
+              e.dynamic(sw, 3, words({rows, f, f / 32U, 0U}));
+            }
+          }
+          emit_linear(e, mlp_down, get("product"), get("delta"), h, f,
+                      explicit_t);
+        } else {
+          emit_moe_mlp(e, rows, dynamic_rows, explicit_t);
+        }
+      };
+
+      // -------------------------------------------------------------------
+      // Qwen4 Step d = 0: Packed 4-stream dynamic fold (M0 <= 5*B) + [B, V]
+      // -------------------------------------------------------------------
+      e.profile.capacity = fold_cap;
+      e.begin_stage("packed.d0.stem");
+      emit_embedding_only(e, get("fold_tokens"), fold_cap, true);
+
+      out.d0_stem_offsets.resize(B);
+      for (U32 b = 0U; b < B; ++b) {
+        e.clear_dynamic_parameter_cache();
+        const auto &sp = *skey.slots[b];
+        Ref dst_slot = mtp_row_slice_ref(
+            pb_get("pb_slot_hyper"), b * kMaxPackedFoldTokens,
+            kMaxPackedFoldTokens, w);
+        auto &sel = e.emit("qwen_forward", "qwen4_stem_select",
+                           {.width = U64(kMaxPackedFoldTokens) * w},
+                           {.width = 128U},
+                           {sp.local_trunk_ref, sp.get("pending_trunk_normed"),
+                            sp.get("chain_hidden"), dst_slot});
+        if (b > 0U) {
+          sel.barrier_before = false;
+        }
+        out.d0_stem_offsets[b] =
+            e.dynamic(sel, 4, words({w, 1U, 0U, streams, 0xFF000000U | b}));
+      }
+      {
+        e.clear_dynamic_parameter_cache();
+        const U64 grid_x = U64((w + 127U) / 128U) * 128U;
+        auto &gh = e.emit("mtp_forward", "omlx_m5_mtp_gather_mixer_slots",
+                          {.width = grid_x, .height = U64(fold_cap)},
+                          {.width = 128U},
+                          {pb_get("pb_slot_hyper"), pb_get("pb_hc_hidden")});
+        mtp_push_unique(out.d0_hyper_layout_offsets,
+                        e.dynamic(gh, 2, struct_bytes(q4_hyper_layout_init)));
+      }
+      e.clear_dynamic_parameter_cache();
+      q4_stem_from_hyper(e, pb_get("pb_hc_hidden"), pb_get("pb_hc_hidden"),
+                         pb_get("pb_hc_normed"), pb_get("pb_hc_up"), fold_cap,
+                         true);
+
+      e.begin_stage("packed.d0.layer0");
+      e.clear_dynamic_parameter_cache();
+      q4_hc_read_with(e, mtp_prefix + "layers.0.attn_hyper_connection.",
+                      fold_cap, true, true, pb_hc_bufs);
+      emit_q4_shared_qkv_idx(std::nullopt);
+
+      {
+        e.clear_dynamic_parameter_cache();
+        const U32 max_cols = std::max(2U * q, kv);
+        const U64 grid_x = U64((max_cols + 127U) / 128U) * 128U;
+        auto &sc = e.emit("mtp_forward", "omlx_m5_mtp_scatter_qkv_slots",
+                          {.width = grid_x, .height = U64(fold_cap)},
+                          {.width = 128U},
+                          {get("query"), get("key"), get("value"),
+                           pb_get("pb_slot_query"), pb_get("pb_slot_key"),
+                           pb_get("pb_slot_value")});
+        mtp_push_unique(out.d0_layout_offsets,
+                        e.dynamic(sc, 6, struct_bytes(q4_layout_init)));
+      }
+      if (q4_has_idx) {
+        e.clear_dynamic_parameter_cache();
+        const U64 grid_x = U64((idx_cols + 127U) / 128U) * 128U;
+        auto &sc_idx = e.emit(
+            "mtp_forward", "omlx_m5_mtp_scatter_qkv_slots",
+            {.width = grid_x, .height = U64(fold_cap)}, {.width = 128U},
+            {get("idx_qk"), get("idx_qk"), get("idx_qk"),
+             pb_get("pb_slot_idx_qk"), pb_get("pb_slot_idx_qk"),
+             pb_get("pb_slot_idx_qk")});
+        sc_idx.barrier_before = false;
+        mtp_push_unique(out.d0_idx_layout_offsets,
+                        e.dynamic(sc_idx, 6, struct_bytes(q4_idx_layout_init)));
+      }
+
+      {
+        std::vector<Ref> s_q(B), s_k(B), s_v(B), s_idx(B), s_mix(B), s_pos(B);
+        for (U32 b = 0U; b < B; ++b) {
+          s_q[b] = mtp_row_slice_ref(pb_get("pb_slot_query"), 5U * b, 5U, 2U * q);
+          s_k[b] = mtp_row_slice_ref(pb_get("pb_slot_key"), 5U * b, 5U, kv);
+          s_v[b] = mtp_row_slice_ref(pb_get("pb_slot_value"), 5U * b, 5U, kv);
+          if (q4_has_idx) {
+            s_idx[b] = mtp_row_slice_ref(pb_get("pb_slot_idx_qk"), 5U * b, 5U,
+                                         idx_cols);
+          }
+          s_mix[b] = mtp_row_slice_ref(pb_get("pb_slot_mixer"), 5U * b, 5U, q);
+          s_pos[b] = Ref{pb_get("pb_attn_pos").buffer, U64(b) * 64ULL, 64ULL};
+        }
+        out.d0_slot_attn = emit_qwen4_packed_qsa_slots(
+            e, skey, s_q, s_k, s_v, s_idx, s_mix, s_pos, kMaxPackedFoldTokens,
+            0xFF000000U);
+      }
+
+      {
+        e.clear_dynamic_parameter_cache();
+        const U64 grid_x = U64((q + 127U) / 128U) * 128U;
+        auto &ga = e.emit("mtp_forward", "omlx_m5_mtp_gather_mixer_slots",
+                          {.width = grid_x, .height = U64(fold_cap)},
+                          {.width = 128U},
+                          {pb_get("pb_slot_mixer"), get("mixer")});
+        mtp_push_unique(out.d0_layout_offsets,
+                        e.dynamic(ga, 2, struct_bytes(q4_layout_init)));
+      }
+
+      e.clear_dynamic_parameter_cache();
+      emit_linear(e, o_proj, get("mixer"), get("delta"), h, q, std::nullopt);
+      q4_write_with(e, fold_cap, true, pb_hc_bufs);
+      q4_hc_read_with(e, mtp_prefix + "layers.0.mlp_hyper_connection.",
+                      fold_cap, true, true, pb_hc_bufs);
+      emit_q4_shared_mlp(fold_cap, true, std::nullopt);
+      q4_materialize_post_mlp_hyper(e, fold_cap, true, pb_hc_bufs);
+      out.d0_patch_count = e.profile.patches.size();
+
+      e.profile.capacity = B;
+      e.clear_dynamic_parameter_cache();
+      {
+        const U64 grid_x = U64((w + 127U) / 128U) * 128U;
+        auto &ex = e.emit("mtp_forward", "omlx_m5_mtp_extract_last_rows",
+                          {.width = grid_x, .height = B}, {.width = 128U},
+                          {pb_get("pb_hc_hidden"), pb_get("pb_chain_hidden")});
+        mtp_push_unique(out.d0_layout_offsets,
+                        e.dynamic(ex, 2, struct_bytes(q4_layout_init)));
+      }
+      {
+        const Q4HcBuffers final_d0_bufs = make_packed_q4_hc_buffers(
+            pb_get("pb_chain_hidden"), pb_get("pb_last_norm"));
+        q4_hc_read_with(e, mtp_prefix + "hyper_connection_mixer.", B, false,
+                        false, final_d0_bufs);
+      }
+      emit_shared_head_sample_latch(0U, pb_get("pb_last_norm"),
+                                    pb_get("pb_chain_hidden"), w,
+                                    /*copy_chain_hidden=*/false);
+
+      // -------------------------------------------------------------------
+      // Qwen4 Steps d = 1 .. max_k - 1: Fixed [B, 4*H] chained drafts
+      // -------------------------------------------------------------------
+      for (U32 d = 1U; d < max_k; ++d) {
+        e.profile.capacity = B;
+        e.clear_dynamic_parameter_cache();
+        e.begin_stage("packed.d" + std::to_string(d) + ".stem");
+        emit_embedding_only(e, pb_get("pb_chain_tokens"), B, false);
+        q4_stem_from_hyper(e, pb_get("pb_chain_hidden"), pb_get("pb_hc_hidden"),
+                           pb_get("pb_hc_normed"), pb_get("pb_hc_up"), B,
+                           false);
+
+        e.begin_stage("packed.d" + std::to_string(d) + ".layer0");
+        e.clear_dynamic_parameter_cache();
+        q4_hc_read_with(e, mtp_prefix + "layers.0.attn_hyper_connection.", B,
+                        false, true, pb_hc_bufs);
+        emit_q4_shared_qkv_idx(B);
+
+        {
+          std::vector<Ref> s_q(B), s_k(B), s_v(B), s_idx(B), s_mix(B), s_pos(B);
+          for (U32 b = 0U; b < B; ++b) {
+            s_q[b] = mtp_row_slice_ref(get("query"), b, 1U, 2U * q);
+            s_k[b] = mtp_row_slice_ref(get("key"), b, 1U, kv);
+            s_v[b] = mtp_row_slice_ref(get("value"), b, 1U, kv);
+            if (q4_has_idx) {
+              s_idx[b] = mtp_row_slice_ref(get("idx_qk"), b, 1U, idx_cols);
+            }
+            s_mix[b] = mtp_row_slice_ref(get("mixer"), b, 1U, q);
+            s_pos[b] = Ref{pb_get("pb_attn_pos").buffer,
+                           U64(d * 8U + b) * 64ULL, 64ULL};
+          }
+          out.chain_slot_attn[d] = emit_qwen4_packed_qsa_slots(
+              e, skey, s_q, s_k, s_v, s_idx, s_mix, s_pos, 1U,
+              0xFF000000U | (d << 8U));
+        }
+
+        e.clear_dynamic_parameter_cache();
+        emit_linear(e, o_proj, get("mixer"), get("delta"), h, q, B);
+        q4_write_with(e, B, false, pb_hc_bufs);
+        q4_hc_read_with(e, mtp_prefix + "layers.0.mlp_hyper_connection.", B,
+                        false, true, pb_hc_bufs);
+        emit_q4_shared_mlp(B, false, B);
+        q4_write_with(e, B, false, pb_hc_bufs);
+        q4_hc_read_with(e, mtp_prefix + "hyper_connection_mixer.", B, false,
+                        false, pb_hc_bufs);
+
+        emit_shared_head_sample_latch(d, get("norm"), pb_get("pb_hc_hidden"), w,
+                                      /*copy_chain_hidden=*/true);
+      }
+
+      e.profile.capacity = fold_cap;
+      out.profile = e.finish(true);
+      return out;
+    }
 
     const MtpSlotLayoutParamsHost layout_init{
         .batch_size = B,
@@ -4617,64 +5307,6 @@ public:
     emit_add_norm(e, mtp_final_norm, norm_offsets.final_norm, get("hidden"),
                   get("delta"), get("norm"), fold_cap, true);
     out.d0_patch_count = e.profile.patches.size();
-
-    auto emit_shared_head_sample_latch = [&](U32 d, Ref head_in) {
-      e.begin_stage("packed.d" + std::to_string(d) + ".head_sample");
-      e.profile.capacity = B;
-      e.clear_dynamic_parameter_cache();
-      Ref head_proj_in = head_in;
-      if (spinquant_r1_cache) {
-        linear_spinquant_r1(e, spinquant_r1_cache->head_rot_w,
-                            spinquant_r1_cache->head_rot_tw, head_in,
-                            pb_get("pb_spinquant_head"), B);
-        head_proj_in = pb_get("pb_spinquant_head");
-      }
-      emit_linear(e, head, head_proj_in, pb_get("pb_logits"), v, h, B);
-
-      Ref step_sampled{pb_get("pb_sampled").buffer, U64(d) * B * 8ULL,
-                       U64(B) * 8ULL};
-      Ref step_cids{pb_get("pb_compact_ids").buffer, U64(d) * B * 64ULL * 4ULL,
-                    U64(B) * 64ULL * 4ULL};
-      Ref step_cscores{pb_get("pb_compact_scores").buffer,
-                       U64(d) * B * 64ULL * 4ULL, U64(B) * 64ULL * 4ULL};
-      std::vector<PositionSamplingRow> srow_init(B);
-      for (U32 b = 0U; b < B; ++b) {
-        srow_init[b].seed = 0x10000ULL + U64(d) * 16ULL + U64(b);
-      }
-      const auto srow_raw = std::as_bytes(std::span<const PositionSamplingRow>(srow_init));
-      const std::vector<std::byte> srow_bytes(srow_raw.begin(), srow_raw.end());
-
-      auto &smp1 = e.emit("position_sampling",
-                          "omlx_m5_position_sample_logits_stage1",
-                          {.width = 64U * 256U, .height = B}, {.width = 256U},
-                          {pb_get("pb_logits"), pb_get("pb_argmax_parts")});
-      mtp_push_unique(out.step_sample_offsets[d], e.dynamic(smp1, 2, srow_bytes));
-      e.constant(smp1, 3, words({v, B, B, 0U}));
-
-      auto &smp2 = e.emit(
-          "position_sampling", "omlx_m5_position_sample_logits_stage2",
-          {.width = 256U, .height = B}, {.width = 256U},
-          {pb_get("pb_logits"), pb_get("pb_argmax_parts"), step_sampled,
-           step_cids, step_cscores});
-      mtp_push_unique(out.step_sample_offsets[d], e.dynamic(smp2, 5, srow_bytes));
-      e.constant(smp2, 6, words({v, B, B, 0U}));
-
-      const bool write_chain = (d + 1U < max_k);
-      if (write_chain) {
-        const MtpLatchBatchParamsHost latch_p{
-            .batch_size = B,
-            .hidden = h,
-            .step_index = d,
-            .write_chain = 1U};
-        const U64 latch_w = U64((h + 255U) / 256U) * 256ULL;
-        auto &lt = e.emit("mtp_forward", "omlx_m5_mtp_latch_chain_batch",
-                          {.width = latch_w, .height = B},
-                          {.width = std::min<U64>(256ULL, latch_w), .height = 1U},
-                          {step_sampled, head_in, pb_get("pb_proposal_out"),
-                           pb_get("pb_chain_tokens"), pb_get("pb_chain_hidden")});
-        e.dynamic(lt, 5, struct_bytes(latch_p));
-      }
-    };
 
     e.profile.capacity = B;
     e.clear_dynamic_parameter_cache();
@@ -5814,7 +6446,10 @@ bool MtpForward::can_propose_packed_batch(
   if (!impl_) {
     return false;
   }
-  return !impl_->config.is_qwen4_exp && batch_size >= 2U && batch_size <= 8U &&
+  if (impl_->config.is_qwen4_exp && impl_->q4_weights.empty()) {
+    return false;
+  }
+  return batch_size >= 2U && batch_size <= 8U &&
          (Impl::kMaxPackedFoldTokens * batch_size) <= impl_->priming_cap;
 }
 
@@ -5837,6 +6472,8 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
   flat_tokens.reserve(U64(B) * Impl::kMaxPackedFoldTokens);
   U32 total_fold = 0U;
   U32 max_k = 0U;
+  std::uint8_t slot_yarn_mask = 0U;
+  std::uint8_t slot_kv_accel_mask = 0U;
   bool any_probs = false;
   bool any_exceeds_packed_fold = false;
 
@@ -5848,7 +6485,9 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
     }
     const auto &sp = *sl.slot_mtp->impl_;
     if (sp.h != p.h || sp.q != p.q || sp.kv != p.kv || sp.v != p.v ||
-        sp.moe_layer != p.moe_layer || sp.kv_format != p.kv_format) {
+        sp.moe_layer != p.moe_layer || sp.kv_format != p.kv_format ||
+        sp.config.is_qwen4_exp != p.config.is_qwen4_exp ||
+        sp.refs.contains("idx_raw") != p.refs.contains("idx_raw")) {
       throw std::invalid_argument(
           "MtpForward::propose_packed_batch incompatible slot geometry");
     }
@@ -5890,6 +6529,14 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
       throw std::out_of_range("MtpForward packed draft chain exceeds max_context");
     }
     slot_ptrs.push_back(&sp);
+    if (sp.rope_yarn_enabled && sp.rope_yarn_table_ref.buffer != nullptr &&
+        sp.effective_rope_scaling_.active) {
+      slot_yarn_mask |= std::uint8_t(1U << b);
+    }
+    if (p.config.is_qwen4_exp && sp.mtp_kv_pool &&
+        sp.mtp_kv_pool->has_logical_table()) {
+      slot_kv_accel_mask |= std::uint8_t(1U << b);
+    }
     fold_counts[b] = c;
     fold_offsets[b] = total_fold;
     cond_modes[b] = cond_mode;
@@ -5951,7 +6598,8 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
   }
 
   p.ensure_packed_workspace();
-  auto &pb = p.acquire_packed_batch({std::move(slot_ptrs), max_k});
+  auto &pb = p.acquire_packed_batch(
+      {std::move(slot_ptrs), max_k, slot_yarn_mask, slot_kv_accel_mask});
   auto &prof = pb.profile;
 
   const_cast<MetalBuffer *>(p.get("fold_tokens").buffer)
@@ -5965,35 +6613,89 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
     }
   }
 
-  const bool d0_dual_fc = p.use_fc_dual_bf16(Impl::kMaxPackedFoldTokens * B);
-  for (U32 b = 0U; b < B; ++b) {
-    const MtpStemNormsOffsetParamsHost stem_p{
-        .hidden = p.h,
-        .rows = fold_counts[b],
-        .cond_mode = cond_modes[b],
-        .write_concat = d0_dual_fc ? 0U : 1U,
-        .trunk_row_base = 0U,
-        .io_row_base = fold_offsets[b],
-        .epsilon = float(p.config.rms_norm_eps),
-        .target_norm_offset = p.effective_target_norm_offset(),
-        .emb_norm_offset = p.norm_offsets.pre_fc_norm_embedding,
-        .hid_norm_offset = p.norm_offsets.pre_fc_norm_hidden,
+  if (p.config.is_qwen4_exp) {
+    const U32 w = p.trunk_width();
+    const U32 streams = U32(p.config.hc_count);
+    for (U32 b = 0U; b < B; ++b) {
+      const std::array<U32, 5> q4_stem_p{w, fold_counts[b], cond_modes[b],
+                                         streams, 0U};
+      std::memcpy(prof.parameter_data.data() + pb.d0_stem_offsets[b],
+                  q4_stem_p.data(), sizeof(q4_stem_p));
+    }
+    MtpSlotLayoutParamsHost q4_layout_p{
+        .batch_size = B,
+        .q_cols = 2U * p.q,
+        .kv_cols = p.kv,
+        .mixer_cols = p.q,
+        .hidden = w,
     };
-    std::memcpy(prof.parameter_data.data() + pb.d0_stem_offsets[b], &stem_p,
-                sizeof(stem_p));
-  }
+    q4_layout_p.fold_counts = fold_counts;
+    q4_layout_p.fold_offsets = fold_offsets;
+    for (const U64 off : pb.d0_layout_offsets) {
+      std::memcpy(prof.parameter_data.data() + off, &q4_layout_p,
+                  sizeof(q4_layout_p));
+    }
+    MtpSlotLayoutParamsHost q4_hyper_p{
+        .batch_size = B,
+        .q_cols = 0U,
+        .kv_cols = 0U,
+        .mixer_cols = w,
+        .hidden = w,
+    };
+    q4_hyper_p.fold_counts = fold_counts;
+    q4_hyper_p.fold_offsets = fold_offsets;
+    for (const U64 off : pb.d0_hyper_layout_offsets) {
+      std::memcpy(prof.parameter_data.data() + off, &q4_hyper_p,
+                  sizeof(q4_hyper_p));
+    }
+    if (!pb.d0_idx_layout_offsets.empty()) {
+      const U32 idx_cols =
+          U32(p.config.indexer_n_heads + 1) * U32(p.config.indexer_head_dim);
+      MtpSlotLayoutParamsHost q4_idx_p{
+          .batch_size = B,
+          .q_cols = idx_cols,
+          .kv_cols = 0U,
+          .mixer_cols = 0U,
+          .hidden = 0U,
+      };
+      q4_idx_p.fold_counts = fold_counts;
+      q4_idx_p.fold_offsets = fold_offsets;
+      for (const U64 off : pb.d0_idx_layout_offsets) {
+        std::memcpy(prof.parameter_data.data() + off, &q4_idx_p,
+                    sizeof(q4_idx_p));
+      }
+    }
+  } else {
+    const bool d0_dual_fc = p.use_fc_dual_bf16(Impl::kMaxPackedFoldTokens * B);
+    for (U32 b = 0U; b < B; ++b) {
+      const MtpStemNormsOffsetParamsHost stem_p{
+          .hidden = p.h,
+          .rows = fold_counts[b],
+          .cond_mode = cond_modes[b],
+          .write_concat = d0_dual_fc ? 0U : 1U,
+          .trunk_row_base = 0U,
+          .io_row_base = fold_offsets[b],
+          .epsilon = float(p.config.rms_norm_eps),
+          .target_norm_offset = p.effective_target_norm_offset(),
+          .emb_norm_offset = p.norm_offsets.pre_fc_norm_embedding,
+          .hid_norm_offset = p.norm_offsets.pre_fc_norm_hidden,
+      };
+      std::memcpy(prof.parameter_data.data() + pb.d0_stem_offsets[b], &stem_p,
+                  sizeof(stem_p));
+    }
 
-  MtpSlotLayoutParamsHost layout_p{
-      .batch_size = B,
-      .q_cols = 2U * p.q,
-      .kv_cols = p.kv,
-      .mixer_cols = p.q,
-      .hidden = p.h,
-  };
-  layout_p.fold_counts = fold_counts;
-  layout_p.fold_offsets = fold_offsets;
-  for (const U64 off : pb.d0_layout_offsets) {
-    std::memcpy(prof.parameter_data.data() + off, &layout_p, sizeof(layout_p));
+    MtpSlotLayoutParamsHost layout_p{
+        .batch_size = B,
+        .q_cols = 2U * p.q,
+        .kv_cols = p.kv,
+        .mixer_cols = p.q,
+        .hidden = p.h,
+    };
+    layout_p.fold_counts = fold_counts;
+    layout_p.fold_offsets = fold_offsets;
+    for (const U64 off : pb.d0_layout_offsets) {
+      std::memcpy(prof.parameter_data.data() + off, &layout_p, sizeof(layout_p));
+    }
   }
 
   std::array<U32, 8> kv_before{};
@@ -6008,8 +6710,10 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
   {
     std::array<U32, kMaxDraftTokens * 8U * 16U> pb_pos{};
     for (U32 b = 0U; b < B; ++b) {
+      const U32 pos_base =
+          pb.d0_slot_attn[b].qsa_use_rope_pos ? hist_before[b] : kv_before[b];
       for (U32 r = 0U; r < fold_counts[b]; ++r) {
-        pb_pos[b * 16U + r] = kv_before[b] + r;
+        pb_pos[b * 16U + r] = pos_base + r;
       }
       Impl::patch_step_tokens_and_pos(prof, pb.d0_slot_attn[b], fold_counts[b],
                                       hist_before[b], kv_before[b]);
@@ -6022,7 +6726,8 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
             active ? (hist_before[b] + fold_counts[b] + (d - 1U)) : 0U;
         const U32 kv_pos_d =
             active ? (kv_before[b] + fold_counts[b] + (d - 1U)) : 0U;
-        pb_pos[(d * 8U + b) * 16U] = kv_pos_d;
+        pb_pos[(d * 8U + b) * 16U] =
+            pb.chain_slot_attn[d][b].qsa_use_rope_pos ? rope_pos_d : kv_pos_d;
         Impl::patch_step_tokens_and_pos(prof, pb.chain_slot_attn[d][b], tok_d,
                                         rope_pos_d, kv_pos_d);
       }

@@ -49,6 +49,12 @@ using U32 = std::uint32_t;
 
 namespace {
 
+[[nodiscard]] bool qwen4_packed_batch_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_QWEN4_PACKED_BATCH");
+  return env != nullptr &&
+         (std::string_view(env) == "1" || std::string_view(env) == "true");
+}
+
 class LoadProgressTracker final {
 public:
   explicit LoadProgressTracker(LoadProgressCallback cb) : cb_(std::move(cb)) {}
@@ -857,9 +863,10 @@ public:
         throw std::invalid_argument("batch_mode=on requires B>=2");
       slot_batch_enabled = it->second == "on";
     }
-    // Packed profiles assume a single residual stream. Independent slots still
-    // share immutable weights, while keeping their HC, PLE and QSA frontiers.
-    if (config.is_qwen4_exp)
+    // Qwen4 4-stream packed batch shares immutable weights across slots while
+    // keeping per-slot HC, PLE, GDN, and QSA frontiers isolated (unless
+    // explicitly disabled via OMLX_M5_DISABLE_QWEN4_PACKED_BATCH=1).
+    if (config.is_qwen4_exp && qwen4_packed_batch_disabled())
       slot_batch_enabled = false;
     if (const auto entry =
             options.path_overrides.find("batch_projection_prototype");
@@ -2519,6 +2526,18 @@ public:
   std::unique_ptr<MtpForward> mtp;
   std::vector<MtpDepthController> mtp_controllers;
   std::unique_ptr<TargetGpuVerifier> gpu_verifier;
+
+  [[nodiscard]] bool qwen4_needs_cpu_ple_staging() const noexcept {
+    if (!config.is_qwen4_exp)
+      return false;
+    for (const auto &layer : layers.layers()) {
+      if (layer.ple && !layer.ple->shards.empty() &&
+          !weights.has_object(layer.ple->shards.front().object_id)) {
+        return true;
+      }
+    }
+    return false;
+  }
   std::string artifact_id, route_table_id;
   DFlash2ModelConfig slot_draft_config;
   std::filesystem::path slot_libraries, slot_draft_libraries;
@@ -3725,13 +3744,19 @@ public:
   }
 
   [[nodiscard]] bool batchable() const {
-    if (!owner_.slot_batch_enabled || owner_.config.is_qwen4_exp)
+    if (!owner_.slot_batch_enabled)
+      return false;
+    if (owner_.config.is_qwen4_exp &&
+        (qwen4_packed_batch_disabled() ||
+         owner_.qwen4_needs_cpu_ple_staging()))
       return false;
     if (cancelled_->load(std::memory_order_acquire) ||
         in_flight_ar_.has_value() || in_flight_prefill_.has_value() ||
         in_flight_commit_.has_value())
       return false;
     if (offset_ < prompt_.size()) {
+      if (owner_.config.is_qwen4_exp)
+        return false;
       if (controls_ && controls_->needs_intervention_within(1U))
         return false;
       if (const std::size_t ta = open_thinking_anchor_offset(); ta > offset_)
@@ -3781,7 +3806,8 @@ public:
   prepare_batch_row(bool *out_wants_dflash_draft = nullptr,
                     bool *out_wants_mtp_draft = nullptr,
                     std::optional<SpecSlotDecision> assigned_spec = std::nullopt,
-                    std::uint32_t batch_slots_hint = 1U) {
+                    std::uint32_t batch_slots_hint = 1U,
+                    std::uint32_t mtp_slots_hint = 1U) {
     if (out_wants_dflash_draft)
       *out_wants_dflash_draft = false;
     if (out_wants_mtp_draft)
@@ -3842,6 +3868,10 @@ public:
       pending_max_k_ = max_allowed_k;
       pending_k_ = ctrl ? ctrl->select_depth(max_allowed_k, batch_slots_hint)
                         : max_allowed_k;
+      if (owner_.config.is_qwen4_exp && mtp_slots_hint >= 3U &&
+          !(ctrl && ctrl->fixed_depth())) {
+        pending_k_ = std::min<std::uint32_t>(pending_k_, 3U);
+      }
       pending_mtp_probe_ =
           (pending_k_ == 0U && max_allowed_k > 0U && was_probing);
       if (pending_k_ == 0U && max_allowed_k > 0U) {
@@ -6353,6 +6383,19 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
     bool wants_dflash_draft = false;
     bool wants_mtp_draft = false;
   };
+  std::uint32_t mtp_ready_hint = 0U;
+  for (std::size_t pos = 0; pos < eligible.size(); ++pos) {
+    const std::size_t i = eligible[pos];
+    if (outcomes[i])
+      continue;
+    auto *t = static_cast<NativeTask *>(tasks[i]);
+    if (t->offset_ >= t->prompt_.size() && t->mtp_active()) {
+      if (const auto *mc = owner.mtp_controller_at(t->slot_);
+          !(mc && mc->should_exit())) {
+        ++mtp_ready_hint;
+      }
+    }
+  }
   std::vector<DeferredRow> staged;
   staged.reserve(eligible.size());
   std::size_t spec_cursor = 0;
@@ -6370,7 +6413,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
       bool wants_df = false;
       bool wants_mtp = false;
       outcomes[i] = task->prepare_batch_row(&wants_df, &wants_mtp, assigned,
-                                            std::uint32_t(eligible.size()));
+                                            std::uint32_t(eligible.size()),
+                                            mtp_ready_hint);
       if (outcomes[i])
         continue;
       staged.push_back({i, task, wants_df, wants_mtp});
@@ -6538,6 +6582,14 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
         mtp_slices.reserve(mtp_idxs.size());
         for (std::size_t s : mtp_idxs) {
           auto *task = staged[s].task;
+          const auto *mc = task->mtp_controller();
+          const bool fixed_depth = mc != nullptr && mc->fixed_depth();
+          const U32 d_eff =
+              (owner.config.is_qwen4_exp && mtp_idxs.size() >= 3U &&
+               !fixed_depth)
+                  ? std::min<U32>(task->pending_k_, 3U)
+                  : task->pending_k_;
+          task->pending_k_ = d_eff;
           const bool tokens_only =
               owner.sampling_contract == SamplingContract::PositionCoupledV1 &&
               task->verifier() != nullptr;
@@ -6545,7 +6597,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
               .slot_mtp = task->mtp(),
               .committed_tokens = task->mtp_committed_tokens_,
               .target_position = task->program().position(),
-              .draft_tokens = task->pending_k_,
+              .draft_tokens = d_eff,
               .sampling = task->sampling_,
               .tokens_only = tokens_only,
           });
@@ -6680,8 +6732,16 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
 
   if (!pending.empty()) {
     try {
+      const bool all_single_token = std::all_of(
+          pending.begin(), pending.end(), [](const PendingItem &item) {
+            return item.task->pending_input_.size() == 1U;
+          });
       const bool use_packed_batch =
-          owner.slot_batch_enabled && !owner.config.is_qwen4_exp &&
+          owner.slot_batch_enabled &&
+          (!owner.config.is_qwen4_exp ||
+           (!qwen4_packed_batch_disabled() &&
+            !owner.qwen4_needs_cpu_ple_staging() &&
+            (all_verify || all_single_token))) &&
           pending.size() >= 2 && !owner.shared_head &&
           (all_verify || none_verify);
       MetalSubmission forward;

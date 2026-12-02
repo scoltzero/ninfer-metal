@@ -1,7 +1,18 @@
 // Family-specific input fusion and hyper-connections; uses the shared Metal
 // primitives.
-void q4_stem(Encoder &e, Ref trunk, U32 rows, U32 mode, bool dynamic,
-             U64 *stem_offset) {
+struct Q4HcBuffers {
+  Ref hyper{};
+  Ref hc_up{};
+  Ref hc_norm{};
+  Ref hc_norm_fwht{};
+  Ref hc_down{};
+  Ref inject_pp{};
+  Ref inject_unfused{};
+  Ref out_norm{};
+};
+
+void q4_stem_from_hyper(Encoder &e, Ref hyper_src, Ref hyper_dst, Ref hc_norm,
+                        Ref hc_up, U32 rows, bool dynamic) {
   mtp_hc_deferred_pending_ = false;
   mtp_hc_in_up_ = false;
   mtp_hc_inj_slot_ = 0u;
@@ -10,14 +21,6 @@ void q4_stem(Encoder &e, Ref trunk, U32 rows, U32 mode, bool dynamic,
   const std::optional<U32> tw = dynamic ? std::optional<U32>{0} : std::nullopt;
   const std::optional<U32> fixed =
       dynamic ? std::nullopt : std::optional<U32>{rows};
-  auto &sel = e.emit("qwen_forward", "qwen4_stem_select",
-                     {.width = U64(rows) * w}, {.width = 128},
-                     {trunk, get("pending_trunk_normed"), get("chain_hidden"),
-                      get("mtp_hyper")});
-  U64 off = e.dynamic(sel, 4, words({w, rows, mode, streams, 0}),
-                      dynamic ? std::optional<U32>{1} : std::nullopt);
-  if (stem_offset)
-    *stem_offset = off;
   auto norm = [&](Ref x, const MaterializedWeightView &weight, Ref y, U32 dim) {
     auto &n = e.emit("qwen_forward", "qwen4_group_norm",
                      {.width = 32, .height = rows}, {.width = 32},
@@ -26,11 +29,12 @@ void q4_stem(Encoder &e, Ref trunk, U32 rows, U32 mode, bool dynamic,
               tw);
   };
   norm(get("embed_out"), pre_fc_norm_embedding, get("stem_e"), h);
-  norm(get("mtp_hyper"), pre_fc_norm_hidden, get("mtp_hc_norm"), w);
+  norm(hyper_src, pre_fc_norm_hidden, hc_norm, w);
   emit_linear(e, fc_weight, get("stem_e"), get("hidden"), h, h, fixed);
   const U32 batched_rows = rows * streams;
   const bool can_batch_fc_hidden =
       !dynamic && streams > 1U && batched_rows <= priming_cap &&
+      U64(batched_rows) * U64(h) * 2ULL <= hc_up.bytes &&
       (!f16_row_scale.buffer ||
        U64(batched_rows) * 4ULL <= f16_row_scale.bytes) &&
       (!affine_nax_xs.buffer ||
@@ -40,17 +44,17 @@ void q4_stem(Encoder &e, Ref trunk, U32 rows, U32 mode, bool dynamic,
        U64(batched_rows) * U64(h) * 2ULL <= fwht_scratch.bytes) &&
       U64(batched_rows) * U64((h + 31U) / 32U) * 4ULL <= get("sums").bytes;
   if (can_batch_fc_hidden) {
-    // mtp_hc_norm is already contiguous [rows * streams, h]; project all HC
+    // hc_norm is already contiguous [rows * streams, h]; project all HC
     // streams in a single M = rows * streams GEMM instead of 4 serial loops.
-    emit_linear(e, fc_hidden, get("mtp_hc_norm"), get("mtp_hc_up"), h, h,
+    emit_linear(e, fc_hidden, hc_norm, hc_up, h, h,
                 std::optional<U32>{batched_rows});
     auto &tile = e.emit("qwen_forward", "qwen4_tile",
                         {.width = U64(rows) * w}, {.width = 128},
-                        {get("hidden"), get("mtp_hyper")});
+                        {get("hidden"), hyper_dst});
     e.dynamic(tile, 2, words({rows, h, streams, 0}));
     auto &add = e.emit("qwen_forward", "omlx_m5_forward_add",
                        {.width = U64(rows) * w}, {.width = 128},
-                       {get("mtp_hyper"), get("mtp_hc_up")});
+                       {hyper_dst, hc_up});
     e.dynamic(add, 2, words({rows, w}));
     return;
   }
@@ -58,14 +62,29 @@ void q4_stem(Encoder &e, Ref trunk, U32 rows, U32 mode, bool dynamic,
     const auto params = words({rows, h, streams, i});
     auto &g =
         e.emit("qwen_forward", "qwen4_stream_get", {.width = U64(rows) * h},
-               {.width = 128}, {get("mtp_hc_norm"), get("stem_h")});
+               {.width = 128}, {hc_norm, get("stem_h")});
     e.dynamic(g, 2, params, tw);
     emit_linear(e, fc_hidden, get("stem_h"), get("stem_e"), h, h, fixed);
     auto &p = e.emit("qwen_forward", "qwen4_stream_put",
                      {.width = U64(rows) * h}, {.width = 128},
-                     {get("stem_e"), get("hidden"), get("mtp_hyper")});
+                     {get("stem_e"), get("hidden"), hyper_dst});
     e.dynamic(p, 3, params, tw);
   }
+}
+
+void q4_stem(Encoder &e, Ref trunk, U32 rows, U32 mode, bool dynamic,
+             U64 *stem_offset) {
+  const U32 w = trunk_width(), streams = config.hc_count;
+  auto &sel = e.emit("qwen_forward", "qwen4_stem_select",
+                     {.width = U64(rows) * w}, {.width = 128},
+                     {trunk, get("pending_trunk_normed"), get("chain_hidden"),
+                      get("mtp_hyper")});
+  U64 off = e.dynamic(sel, 4, words({w, rows, mode, streams, 0}),
+                      dynamic ? std::optional<U32>{1} : std::nullopt);
+  if (stem_offset)
+    *stem_offset = off;
+  q4_stem_from_hyper(e, get("mtp_hyper"), get("mtp_hyper"), get("mtp_hc_norm"),
+                     get("mtp_hc_up"), rows, dynamic);
 }
 
 static constexpr U32 kMtpHcSyncSlotCount = 128u;
@@ -310,9 +329,11 @@ Ref ensure_mtp_hc_sync_buf() {
   return Ref{mtp_hc_sync_buf_.get(), 0, mtp_hc_sync_buf_->size()};
 }
 
+static constexpr U32 kMtpHcFusedMaxRows = 40u;
+
 Ref ensure_mtp_hc_inject_buf() {
   if (!mtp_hc_inject_pp_buf_) {
-    const U64 max_rows = std::max<U64>(U64(priming_cap), 16ULL);
+    const U64 max_rows = std::max<U64>(U64(priming_cap), U64(kMtpHcFusedMaxRows));
     const U64 bytes = max_rows * U64(config.hc_count) * 2ULL * 2ULL;
     auto buf = std::make_unique<MetalBuffer>(context.make_buffer(bytes));
     buf->zero();
@@ -322,7 +343,7 @@ Ref ensure_mtp_hc_inject_buf() {
 }
 
 Ref ensure_mtp_hc_normed_fwht_buf(U32 w) {
-  const U64 need = 16ULL * U64(w) * 2ULL;
+  const U64 need = U64(kMtpHcFusedMaxRows) * U64(w) * 2ULL;
   if (!mtp_hc_normed_fwht_buf_ || mtp_hc_normed_fwht_buf_->size() < need) {
     mtp_hc_normed_fwht_buf_ =
         std::make_unique<MetalBuffer>(context.make_private_buffer(need));
@@ -389,7 +410,7 @@ bool mtp_hc_site_fused_eligible(const std::string &pre, bool inject) const {
 }
 
 bool mtp_hc_all_sites_fused_eligible(U32 rows) const {
-  return mtp_hc_fused_enabled() && rows >= 1u && rows <= 16u &&
+  return mtp_hc_fused_enabled() && rows >= 1u && rows <= kMtpHcFusedMaxRows &&
          mtp_hc_site_fused_eligible(
              mtp_prefix + "layers.0.attn_hyper_connection.", true) &&
          mtp_hc_site_fused_eligible(
@@ -398,8 +419,21 @@ bool mtp_hc_all_sites_fused_eligible(U32 rows) const {
                                     false);
 }
 
-void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
-                bool inject) {
+Q4HcBuffers default_q4_hc_buffers() {
+  return Q4HcBuffers{
+      .hyper = get("mtp_hyper"),
+      .hc_up = get("mtp_hc_up"),
+      .hc_norm = get("mtp_hc_norm"),
+      .hc_norm_fwht = {},
+      .hc_down = get("mtp_hc_down"),
+      .inject_pp = {},
+      .inject_unfused = get("mtp_inject"),
+      .out_norm = get("norm"),
+  };
+}
+
+void q4_hc_read_with(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
+                     bool inject, const Q4HcBuffers &hb) {
   const U32 streams = config.hc_count, w = trunk_width(),
             rank = config.hc_lowrank;
   const std::optional<U32> tw = dynamic ? std::optional<U32>{0} : std::nullopt;
@@ -434,7 +468,8 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
   const bool use_fused =
       mtp_hc_fused_active_ ||
       (!mtp_hc_deferred_pending_ && !mtp_hc_in_up_ && mtp_hc_fused_enabled() &&
-       rows >= 1u && rows <= 16u && mtp_hc_site_fused_eligible(pre, inject));
+       rows >= 1u && rows <= kMtpHcFusedMaxRows &&
+       mtp_hc_site_fused_eligible(pre, inject));
   if (use_fused) {
     const auto &inj = injection ? *injection : down;
     const bool down_mivfp4 = mtp_hc_is_mivfp4_v2(down);
@@ -449,15 +484,20 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
     const bool deferred = mtp_hc_deferred_pending_;
     mtp_hc_deferred_pending_ = false;
     const bool src_is_up = mtp_hc_in_up_;
-    const Ref hc_src = src_is_up ? get("mtp_hc_up") : get("mtp_hyper");
-    const Ref hc_dst = src_is_up ? get("mtp_hyper") : get("mtp_hc_up");
-    const Ref inj_buf =
-        mtp_hc_fused_active_ ? ensure_mtp_hc_inject_buf() : get("mtp_inject");
+    const Ref hc_src = src_is_up ? hb.hc_up : hb.hyper;
+    const Ref hc_dst = src_is_up ? hb.hyper : hb.hc_up;
+    const Ref pp_buf =
+        hb.inject_pp.buffer ? hb.inject_pp : ensure_mtp_hc_inject_buf();
+    const Ref inj_buf = mtp_hc_fused_active_ ? pp_buf : hb.inject_unfused;
     const U32 cur_inj = mtp_hc_inj_slot_;
     const U32 next_inj = cur_inj ^ 1u;
     const U32 inj_in_off = mtp_hc_fused_active_ ? (cur_inj * rows * streams) : 0u;
     const U32 inj_out_off =
         mtp_hc_fused_active_ ? (next_inj * rows * streams) : 0u;
+    const auto resolve_fwht_buf = [&]() {
+      return hb.hc_norm_fwht.buffer ? hb.hc_norm_fwht
+                                    : ensure_mtp_hc_normed_fwht_buf(w);
+    };
 
     // Stage-3 P4b A/B mode: OMLX_M5_HC_MODE=split_hiocc runs spin-free
     // high-occupancy 2-dispatch t160_down + t320_up at T == 1 (MTP draft).
@@ -466,9 +506,9 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
           "qwen_forward", "qwen4_hc_norm_down_inject_mivfp4_t160",
           {.width = 32, .height = U64(rank / 2u) * 8ULL, .depth = 1},
           {.width = 32, .height = 8},
-          {hc_src, get("delta"), direct(nw, w), hc_dst, get("mtp_hc_norm"),
+          {hc_src, get("delta"), direct(nw, w), hc_dst, hb.hc_norm,
            hc_code(down), hc_scale(down), hc_bias(down), hc_code(inj),
-           hc_scale(inj), hc_bias(inj), get("mtp_hc_down"), inj_buf});
+           hc_scale(inj), hc_bias(inj), hb.hc_down, inj_buf});
       e.dynamic(d, 13,
                 words({rows, U32(inject), U32(deferred), flags & 0x2Bu,
                        inj_in_off, inj_out_off,
@@ -482,8 +522,8 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
           "qwen_forward", "qwen4_hc_up_mix_mivfp4_t320",
           {.width = 32, .height = U64(h / 8u) * 4ULL, .depth = 1},
           {.width = 32, .height = 4},
-          {get("mtp_hc_norm"), get("mtp_hc_down"), hc_code(up_w),
-           hc_scale(up_w), hc_bias(up_w), get("norm")});
+          {hb.hc_norm, hb.hc_down, hc_code(up_w),
+           hc_scale(up_w), hc_bias(up_w), hb.out_norm});
       e.dynamic(
           up, 6,
           words({rows, U32(inject), U32(mtp_hc_eff_k(up_w)), flags}), tw);
@@ -513,7 +553,7 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
           {hc_src, get("delta"), direct(nw, w), hc_dst, hc_code(down),
            hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
            hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
-           get("mtp_hc_down"), inj_buf, get("norm"), ensure_mtp_hc_sync_buf()});
+           hb.hc_down, inj_buf, hb.out_norm, ensure_mtp_hc_sync_buf()});
       e.dynamic(all, 17,
                 words({rows, U32(inject), U32(deferred), flags,
                        U32(mtp_hc_eff_k(up_w)), all_tgs, inj_in_off,
@@ -541,8 +581,7 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
               ? "qwen4_hc_all_mivfp4_fwht_bt_t512"
               : (any_mivfp4 ? "qwen4_hc_all_mivfp4_bt_t512"
                             : "qwen4_hc_all_q8_bt_t512");
-      const Ref hc_fwht =
-          down.has_fwht64() ? ensure_mtp_hc_normed_fwht_buf(w) : get("mtp_hc_norm");
+      const Ref hc_fwht = down.has_fwht64() ? resolve_fwht_buf() : hb.hc_norm;
       auto &all = e.emit(
           "qwen_forward", bt_fn,
           {.width = 32, .height = U64(all_bt_tgs) * 16ULL, .depth = 1},
@@ -550,8 +589,8 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
           {hc_src, get("delta"), direct(nw, w), hc_dst, hc_code(down),
            hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
            hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
-           get("mtp_hc_down"), inj_buf, get("norm"), ensure_mtp_hc_sync_buf(),
-           get("mtp_hc_norm"), hc_fwht});
+           hb.hc_down, inj_buf, hb.out_norm, ensure_mtp_hc_sync_buf(),
+           hb.hc_norm, hc_fwht});
       e.dynamic(all, 19,
                 words({rows, U32(inject), U32(deferred), flags,
                        U32(mtp_hc_eff_k(up_w)), all_bt_tgs, inj_in_off,
@@ -564,15 +603,16 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
         mtp_hc_inj_slot_ = next_inj;
       return;
     }
-    if (any_mivfp4 && rows >= 2u && mtp_hc_down_mivfp4_bt_eligible()) {
+    const bool use_chunked_bt =
+        (any_mivfp4 || rows > 6u) && rows >= 2u && mtp_hc_down_mivfp4_bt_eligible();
+    if (use_chunked_bt) {
       const bool down_fwht = down.has_fwht64();
-      const Ref hc_fwht =
-          down_fwht ? ensure_mtp_hc_normed_fwht_buf(w) : get("mtp_hc_norm");
+      const Ref hc_fwht = down_fwht ? resolve_fwht_buf() : hb.hc_norm;
       auto &nf = e.emit(
           "qwen_forward", "qwen4_hc_write_norm_fwht_t",
           {.width = 32, .height = U64(streams) * 8ULL, .depth = rows},
           {.width = 32, .height = 8},
-          {hc_src, get("delta"), direct(nw, w), hc_dst, get("mtp_hc_norm"),
+          {hc_src, get("delta"), direct(nw, w), hc_dst, hb.hc_norm,
            hc_fwht, inj_buf});
       e.dynamic(nf, 7,
                 words({rows, U32(deferred), U32(down_fwht), inj_in_off,
@@ -583,9 +623,9 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
           "qwen_forward", "qwen4_hc_down_inject_mivfp4_bt",
           {.width = 32, .height = U64(rank / 4) * 16ULL, .depth = bt_chunks},
           {.width = 32, .height = 16},
-          {hc_fwht, get("mtp_hc_norm"), hc_code(down), hc_scale(down),
+          {hc_fwht, hb.hc_norm, hc_code(down), hc_scale(down),
            hc_bias(down), hc_code(inj), hc_scale(inj), hc_bias(inj),
-           get("mtp_hc_down"), inj_buf});
+           hb.hc_down, inj_buf});
       e.dynamic(d, 10,
                 words({rows, U32(inject), flags & 0x0Bu, inj_out_off}), tw);
     } else {
@@ -595,9 +635,9 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
           "qwen_forward", t80_fn,
           {.width = 32, .height = U64(rank / 4) * 8, .depth = rows},
           {.width = 32, .height = 8},
-          {hc_src, get("delta"), direct(nw, w), hc_dst, get("mtp_hc_norm"),
+          {hc_src, get("delta"), direct(nw, w), hc_dst, hb.hc_norm,
            hc_code(down), hc_scale(down), hc_bias(down), hc_code(inj),
-           hc_scale(inj), hc_bias(inj), get("mtp_hc_down"), inj_buf});
+           hc_scale(inj), hc_bias(inj), hb.hc_down, inj_buf});
       e.dynamic(d, 13,
                 words({rows, U32(inject), U32(deferred),
                        any_mivfp4 ? (flags & 0x2Bu) : (flags & 3u), inj_in_off,
@@ -610,68 +650,99 @@ void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
       mtp_hc_inj_slot_ = next_inj;
     const auto up_p =
         words({rows, U32(inject), U32(mtp_hc_eff_k(up_w)), flags});
-    if (any_mivfp4) {
+    if (any_mivfp4 || (rows > 8u && use_chunked_bt)) {
       const U64 bt_chunks = (U64(rows) + 7ULL) / 8ULL;
       auto &up = e.emit(
           "qwen_forward", "qwen4_hc_up_mix_mivfp4_bt",
           {.width = 32, .height = U64(h / 8u) * 4ULL, .depth = bt_chunks},
           {.width = 32, .height = 4},
-          {get("mtp_hc_norm"), get("mtp_hc_down"), hc_code(up_w),
-           hc_scale(up_w), hc_bias(up_w), get("norm")});
+          {hb.hc_norm, hb.hc_down, hc_code(up_w),
+           hc_scale(up_w), hc_bias(up_w), hb.out_norm});
       e.dynamic(up, 6, up_p, tw);
     } else if (rows >= 2u && rows <= 8u && mtp_hc_up_mix_bt_enabled()) {
       auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_bt",
                         {.width = 32, .height = U64(h / 8u) * 4ULL, .depth = 1},
                         {.width = 32, .height = 4},
-                        {get("mtp_hc_norm"), get("mtp_hc_down"), hc_code(up_w),
-                         hc_scale(up_w), hc_bias(up_w), get("norm")});
+                        {hb.hc_norm, hb.hc_down, hc_code(up_w),
+                         hc_scale(up_w), hc_bias(up_w), hb.out_norm});
       e.dynamic(up, 6, up_p, tw);
     } else {
       auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_t640",
                         {.width = 32, .height = h / 4, .depth = rows},
                         {.width = 32},
-                        {get("mtp_hc_norm"), get("mtp_hc_down"), hc_code(up_w),
-                         hc_scale(up_w), hc_bias(up_w), get("norm")});
+                        {hb.hc_norm, hb.hc_down, hc_code(up_w),
+                         hc_scale(up_w), hc_bias(up_w), hb.out_norm});
       e.dynamic(up, 6, up_p, tw);
     }
     return;
   }
   auto &n = e.emit("qwen_forward", "qwen4_group_norm",
                    {.width = 32, .height = U64(rows) * streams}, {.width = 32},
-                   {get("mtp_hyper"), direct(nw, w), get("mtp_hc_norm")});
+                   {hb.hyper, direct(nw, w), hb.hc_norm});
   e.dynamic(n, 3, words({rows, h, streams, word(float(config.rms_norm_eps))}),
             tw);
-  emit_linear(e, down, get("mtp_hc_norm"), get("mtp_hc_down"), rank, w, fixed);
+  emit_linear(e, down, hb.hc_norm, hb.hc_down, rank, w, fixed);
   if (inject) {
     emit_linear(e, q4_weights.at(pre + "block_inject_weight"),
-                get("mtp_hc_norm"), get("mtp_inject"), streams, w, fixed);
+                hb.hc_norm, hb.inject_unfused, streams, w, fixed);
     auto &g = e.emit("qwen_forward", "qwen4_injection_weights",
                      {.width = U64(rows) * streams}, {.width = 32},
-                     {get("mtp_inject")});
+                     {hb.inject_unfused});
     e.dynamic(g, 1, words({rows, streams}), tw);
   }
   auto &a =
       e.emit("qwen_forward", "qwen4_mix_activation",
-             {.width = U64(rows) * rank}, {.width = 128}, {get("mtp_hc_down")});
+             {.width = U64(rows) * rank}, {.width = 128}, {hb.hc_down});
   e.dynamic(a, 1, words({rows, rank, streams, 0}), tw);
-  emit_linear(e, q4_weights.at(pre + "input_mix_weight_up"), get("mtp_hc_down"),
-              get("mtp_hc_up"), w, rank, fixed);
+  emit_linear(e, q4_weights.at(pre + "input_mix_weight_up"), hb.hc_down,
+              hb.hc_up, w, rank, fixed);
   auto &m = e.emit("qwen_forward", "qwen4_mix", {.width = U64(rows) * h},
                    {.width = 128},
-                   {get("mtp_hc_up"), get("mtp_hc_norm"), get("norm")});
+                   {hb.hc_up, hb.hc_norm, hb.out_norm});
   e.dynamic(m, 3, words({rows, h, streams, 0}), tw);
 }
 
-void q4_write(Encoder &e, U32 rows, bool dynamic) {
+void q4_hc_read(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
+                bool inject) {
+  q4_hc_read_with(e, pre, rows, dynamic, inject, default_q4_hc_buffers());
+}
+
+void q4_write_with(Encoder &e, U32 rows, bool dynamic, const Q4HcBuffers &hb) {
   if (mtp_hc_fused_active_) {
     mtp_hc_deferred_pending_ = true;
     return;
   }
   auto &w = e.emit("qwen_forward", "qwen4_inject",
                    {.width = U64(rows) * trunk_width()}, {.width = 128},
-                   {get("mtp_hyper"), get("delta"), get("mtp_inject")});
+                   {hb.hyper, get("delta"), hb.inject_unfused});
   e.dynamic(w, 3, words({rows, h, U32(config.hc_count), 0}),
             dynamic ? std::optional<U32>{0} : std::nullopt);
+}
+
+void q4_write(Encoder &e, U32 rows, bool dynamic) {
+  q4_write_with(e, rows, dynamic, default_q4_hc_buffers());
+}
+
+void q4_materialize_post_mlp_hyper(Encoder &e, U32 rows, bool dynamic,
+                                   const Q4HcBuffers &hb) {
+  const std::optional<U32> tw = dynamic ? std::optional<U32>{0} : std::nullopt;
+  if (mtp_hc_fused_active_) {
+    const U32 streams = config.hc_count;
+    const Ref src = mtp_hc_in_up_ ? hb.hc_up : hb.hyper;
+    const Ref pp_buf =
+        hb.inject_pp.buffer ? hb.inject_pp : ensure_mtp_hc_inject_buf();
+    const U32 inj_off = mtp_hc_inj_slot_ * rows * streams;
+    auto &inj = e.emit("qwen_forward", "qwen4_inject_out",
+                       {.width = U64(rows) * trunk_width()}, {.width = 128},
+                       {src, get("delta"), pp_buf, hb.hyper});
+    e.dynamic(inj, 4, words({rows, h, streams, inj_off}), tw);
+    mtp_hc_deferred_pending_ = false;
+    mtp_hc_in_up_ = false;
+    mtp_hc_inj_slot_ = 0u;
+    mtp_hc_fused_active_ = false;
+    return;
+  }
+  q4_write_with(e, rows, dynamic, hb);
 }
 
 void q4_moe_fallback(Encoder &e, Ref input, U32 rows, bool dynamic,
