@@ -199,6 +199,16 @@ const char *mtp_mivfp4_concat4_bn16_t128_fn(U32 cb, bool hybrid_q8) noexcept {
                   : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_bn16_t128_t1");
 }
 
+bool mtp_concat4_bn16_t128_enabled(U32 gpu_cores) noexcept {
+  if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_CONCAT4_T128")) {
+    return false;
+  }
+  if (detail::forward::env_flag_enabled("OMLX_M5_ENABLE_CONCAT4_T128")) {
+    return true;
+  }
+  return gpu_cores < 64U;
+}
+
 class MtpQ5High1Cache {
 public:
   void ensure_built(const MetalContext &ctx, const std::filesystem::path &libs,
@@ -2491,8 +2501,7 @@ public:
     const bool has_q8 = (b0 == 8U || b1 == 8U || b2 == 8U || b3 == 8U);
     const bool use_r4 = ((2U * q + 2U * kv + idx_n) >= 2048U);
     const char *t128_fn =
-        (use_r4 &&
-         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_CONCAT4_T128"))
+        (use_r4 && mtp_concat4_bn16_t128_enabled(gpu_cores))
             ? mtp_mivfp4_concat4_bn16_t128_fn(miv_cb, has_q8)
             : nullptr;
     const bool use_t128 =
@@ -3956,9 +3965,8 @@ public:
     sig.u64(mtp_hc_t1_mode() == MtpHcT1Mode::SplitHiOcc ? 1ULL : 0ULL);
     sig.u64(mtp_hc_all_bt_enabled() ? 1ULL : 0ULL);
     sig.u64(moe9_v3_enabled() ? 1ULL : 0ULL);
-    sig.u64(detail::forward::env_flag_enabled("OMLX_M5_DISABLE_CONCAT4_T128")
-                ? 1ULL
-                : 0ULL);
+    sig.u64(moe9_swiglu_v3_enabled() ? 1ULL : 0ULL);
+    sig.u64(mtp_concat4_bn16_t128_enabled(gpu_cores) ? 1ULL : 0ULL);
     if (rope_yarn_enabled) {
       sig.str(".yarn1");
     }

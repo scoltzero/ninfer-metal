@@ -10262,26 +10262,18 @@ template <uint Codebook>
 __attribute__((always_inline)) inline float4 moe9_v3_down4_eval_slot(
     bool is_routed,
     uint exp_id,
-    uint slot,
     uint cur_g,
-    uint b,
     uint tile_n,
     uint rn_sg,
     uint row_sg,
     uint k_l,
     constant Moe9GemmBtParams &p,
-    device const float *mid_f32,
+    float4 x0, float4 x1, float4 x2, float4 x3,
     device const uchar *routed_dc,
     device const uint *routed_dms,
     device const uchar *shared_dc,
     device const uint *shared_dms,
     threadgroup const half2 *lut2) {
-  device const float4 *xf4 = reinterpret_cast<device const float4 *>(
-      mid_f32 + ulong(b * (p.top_k + 1u) + slot) * p.f + ulong(cur_g) * 64ul);
-  const float4 x0 = xf4[0u + k_l];
-  const float4 x1 = xf4[4u + k_l];
-  const float4 x2 = xf4[8u + k_l];
-  const float4 x3 = xf4[12u + k_l];
   const uint padded_h = (p.h + 15u) & ~15u;
 
   if (is_routed || p.shared_tiled == 1u) {
@@ -10366,10 +10358,15 @@ __attribute__((always_inline)) inline void moe9_v3_commit_slot_tg(
 // - Only 1,328 B TG SRAM (per-SG lane-0 accumulators in 192 B SRAM -> 0 extra barriers,
 //   unified loop for all groups>=1 -> <= 64 GPRs, 0 B spill, 0 AIR allocas!)
 // - 98.2% active lanes on f=640 (groups=10, slots=11), 1 barrier total (2 for ADD_SQ).
-// - All 4 SGs read the exact same 512 B NAX tile & 256 B mid_f32 block in lockstep!
-template <uint Codebook, bool ADD_SQ>
+// - All 4 SGs read the exact same 512 B NAX tile & mid block in lockstep!
+// - PreRotatedMid=false (Stage-3b default paired with high-occupancy swiglu_v2_bt):
+//   reads BF16 mid_bf16 directly and runs 1x inline quartet-local FWHT64 (4x fewer
+//   mid reads & FWHTs than down_v2_r4 while keeping swiglu_v2's 880-TG occupancy!).
+// - PreRotatedMid=true (opt-in swiglu_fwht_v3_bt): reads pre-rotated FP32 mid_f32.
+template <uint Codebook, bool ADD_SQ, bool PreRotatedMid>
 __attribute__((always_inline)) inline void moe9_mivfp4_down_v3_bn16_bt_impl(
     device const float *mid_f32,
+    device const bfloat *mid_bf16,
     device const uint *route_ids,
     device const bfloat *route_scores,
     device const bfloat *shared_gate_buf,
@@ -10438,6 +10435,10 @@ __attribute__((always_inline)) inline void moe9_mivfp4_down_v3_bn16_bt_impl(
   const uint q_id = lane >> 2u; // 0..7 (8 quartets within this SG)
   const uint k_l = lane & 3u;   // 0..3 (4 lanes per group)
   const uint total_tasks = (p.top_k + 1u) * groups;
+  const bool routed_fwht = (p.flags & 4u) != 0u;
+  const bool shared_fwht = (p.flags & 8u) != 0u;
+  const bool any_fwht = routed_fwht || shared_fwht;
+  const bool uniform_fwht = routed_fwht && shared_fwht;
 
   uint slot = 0u;
   uint cur_g = q_id;
@@ -10453,11 +10454,58 @@ __attribute__((always_inline)) inline void moe9_mivfp4_down_v3_bn16_bt_impl(
         (active && !is_routed) ||
         (is_routed && exp_id < p.num_experts && tg_score[slot] != 0.0f);
 
+    float4 x0 = float4(0.0f), x1 = float4(0.0f), x2 = float4(0.0f), x3 = float4(0.0f);
+    if (work) {
+      if constexpr (PreRotatedMid) {
+        (void)mid_bf16;
+        device const float4 *xf4 = reinterpret_cast<device const float4 *>(
+            mid_f32 + ulong(b * (p.top_k + 1u) + slot) * p.f + ulong(cur_g) * 64ul);
+        x0 = xf4[0u + k_l];
+        x1 = xf4[4u + k_l];
+        x2 = xf4[8u + k_l];
+        x3 = xf4[12u + k_l];
+      } else {
+        (void)mid_f32;
+        device const bfloat4 *xb4 = reinterpret_cast<device const bfloat4 *>(
+            mid_bf16 + ulong(b * (p.top_k + 1u) + slot) * p.f + ulong(cur_g) * 64ul);
+        x0 = float4(xb4[0u + k_l]);
+        x1 = float4(xb4[4u + k_l]);
+        x2 = float4(xb4[8u + k_l]);
+        x3 = float4(xb4[12u + k_l]);
+      }
+    }
+    if constexpr (!PreRotatedMid) {
+      if (any_fwht) {
+        omlx_m5_fwht64_sub4_pi64_noscale(x0, x1, x2, x3, lane);
+        x0 *= 0.125f;
+        x1 *= 0.125f;
+        x2 *= 0.125f;
+        x3 *= 0.125f;
+        if (!uniform_fwht) {
+          const bool do_fwht = is_routed ? routed_fwht : shared_fwht;
+          if (work && !do_fwht) {
+            device const bfloat4 *xb4 = reinterpret_cast<device const bfloat4 *>(
+                mid_bf16 + ulong(b * (p.top_k + 1u) + slot) * p.f +
+                ulong(cur_g) * 64ul);
+            x0 = float4(xb4[0u + k_l]);
+            x1 = float4(xb4[4u + k_l]);
+            x2 = float4(xb4[8u + k_l]);
+            x3 = float4(xb4[12u + k_l]);
+          }
+        }
+      }
+    } else {
+      (void)routed_fwht;
+      (void)shared_fwht;
+      (void)any_fwht;
+      (void)uniform_fwht;
+    }
+
     float4 a = float4(0.0f);
     if (work) {
       a = moe9_v3_down4_eval_slot<Codebook>(
-          is_routed, exp_id, slot, cur_g, b, tile_n, rn_sg, row_sg, k_l, p,
-          mid_f32, routed_dc, routed_dms, shared_dc, shared_dms, lut2);
+          is_routed, exp_id, cur_g, tile_n, rn_sg, row_sg, k_l, p,
+          x0, x1, x2, x3, routed_dc, routed_dms, shared_dc, shared_dms, lut2);
     }
 
     // Reduce within each 4-lane quartet first (2 constant XOR stages),
@@ -10604,11 +10652,11 @@ __attribute__((always_inline)) inline void moe9_mivfp4_down_v3_bn16_bt_impl(
     threadgroup float4 tg_routed[4];                                             \
     threadgroup float4 tg_shared[4];                                             \
     threadgroup float4 tg_cur[4];                                                \
-    moe9_mivfp4_down_v3_bn16_bt_impl<CB, false>(                                 \
-        mid_f32, route_ids, route_scores, shared_gate_buf, norm_or_residual,     \
-        routed_dc, routed_dms, shared_dc, shared_dms, delta_out, nullptr, lut2,  \
-        tg_exp, tg_score, sg_scratch, tg_routed, tg_shared, tg_cur, p, tid,      \
-        lane, sg, tg);                                                           \
+    moe9_mivfp4_down_v3_bn16_bt_impl<CB, false, true>(                           \
+        mid_f32, nullptr, route_ids, route_scores, shared_gate_buf,              \
+        norm_or_residual, routed_dc, routed_dms, shared_dc, shared_dms,          \
+        delta_out, nullptr, lut2, tg_exp, tg_score, sg_scratch, tg_routed,       \
+        tg_shared, tg_cur, p, tid, lane, sg, tg);                                \
   }                                                                              \
   [[max_total_threads_per_threadgroup(128)]]                                     \
   kernel void omlx_m5_moe9_##PREFIX##_pretiled_down_v3_bn16_add_sq_bt(           \
@@ -10635,8 +10683,69 @@ __attribute__((always_inline)) inline void moe9_mivfp4_down_v3_bn16_bt_impl(
     threadgroup float4 tg_routed[4];                                             \
     threadgroup float4 tg_shared[4];                                             \
     threadgroup float4 tg_cur[4];                                                \
-    moe9_mivfp4_down_v3_bn16_bt_impl<CB, true>(                                  \
-        mid_f32, route_ids, route_scores, shared_gate_buf, norm_in,              \
+    moe9_mivfp4_down_v3_bn16_bt_impl<CB, true, true>(                            \
+        mid_f32, nullptr, route_ids, route_scores, shared_gate_buf, norm_in,     \
+        routed_dc, routed_dms, shared_dc, shared_dms, hidden_inout, rms_sq_buf,  \
+        lut2, tg_exp, tg_score, sg_scratch, tg_routed, tg_shared, tg_cur, p,     \
+        tid, lane, sg, tg);                                                      \
+  }                                                                              \
+  [[max_total_threads_per_threadgroup(128)]]                                     \
+  kernel void omlx_m5_moe9_##PREFIX##_pretiled_down_v3_bn16_bf16mid_bt(          \
+      device const bfloat *mid_bf16 [[buffer(0)]],                               \
+      device const uint *route_ids [[buffer(1)]],                                \
+      device const bfloat *route_scores [[buffer(2)]],                           \
+      device const bfloat *shared_gate_buf [[buffer(3)]],                        \
+      device const bfloat *norm_or_residual [[buffer(4)]],                       \
+      device const uchar *routed_dc [[buffer(5)]],                               \
+      device const uint *routed_dms [[buffer(6)]],                               \
+      device const uchar *shared_dc [[buffer(7)]],                               \
+      device const uint *shared_dms [[buffer(8)]],                               \
+      device bfloat *delta_out [[buffer(9)]],                                    \
+      constant Moe9GemmBtParams &p [[buffer(10)]],                               \
+      uint tid [[thread_index_in_threadgroup]],                                  \
+      uint lane [[thread_index_in_simdgroup]],                                   \
+      uint sg [[simdgroup_index_in_threadgroup]],                                \
+      uint3 tg [[threadgroup_position_in_grid]]) {                               \
+    threadgroup half2 lut2[256];                                                 \
+    threadgroup uint tg_exp[12];                                                 \
+    threadgroup float tg_score[12];                                              \
+    threadgroup float sg_scratch[4];                                             \
+    threadgroup float4 tg_routed[4];                                             \
+    threadgroup float4 tg_shared[4];                                             \
+    threadgroup float4 tg_cur[4];                                                \
+    moe9_mivfp4_down_v3_bn16_bt_impl<CB, false, false>(                          \
+        nullptr, mid_bf16, route_ids, route_scores, shared_gate_buf,             \
+        norm_or_residual, routed_dc, routed_dms, shared_dc, shared_dms,          \
+        delta_out, nullptr, lut2, tg_exp, tg_score, sg_scratch, tg_routed,       \
+        tg_shared, tg_cur, p, tid, lane, sg, tg);                                \
+  }                                                                              \
+  [[max_total_threads_per_threadgroup(128)]]                                     \
+  kernel void omlx_m5_moe9_##PREFIX##_pretiled_down_v3_bn16_bf16mid_add_sq_bt(   \
+      device const bfloat *mid_bf16 [[buffer(0)]],                               \
+      device const uint *route_ids [[buffer(1)]],                                \
+      device const bfloat *route_scores [[buffer(2)]],                           \
+      device const bfloat *shared_gate_buf [[buffer(3)]],                        \
+      device const bfloat *norm_in [[buffer(4)]],                                \
+      device const uchar *routed_dc [[buffer(5)]],                               \
+      device const uint *routed_dms [[buffer(6)]],                               \
+      device const uchar *shared_dc [[buffer(7)]],                               \
+      device const uint *shared_dms [[buffer(8)]],                               \
+      device bfloat *hidden_inout [[buffer(9)]],                                 \
+      device atomic_uint *rms_sq_buf [[buffer(10)]],                             \
+      constant Moe9GemmBtParams &p [[buffer(11)]],                               \
+      uint tid [[thread_index_in_threadgroup]],                                  \
+      uint lane [[thread_index_in_simdgroup]],                                   \
+      uint sg [[simdgroup_index_in_threadgroup]],                                \
+      uint3 tg [[threadgroup_position_in_grid]]) {                               \
+    threadgroup half2 lut2[256];                                                 \
+    threadgroup uint tg_exp[12];                                                 \
+    threadgroup float tg_score[12];                                              \
+    threadgroup float sg_scratch[4];                                             \
+    threadgroup float4 tg_routed[4];                                             \
+    threadgroup float4 tg_shared[4];                                             \
+    threadgroup float4 tg_cur[4];                                                \
+    moe9_mivfp4_down_v3_bn16_bt_impl<CB, true, false>(                           \
+        nullptr, mid_bf16, route_ids, route_scores, shared_gate_buf, norm_in,    \
         routed_dc, routed_dms, shared_dc, shared_dms, hidden_inout, rms_sq_buf,  \
         lut2, tg_exp, tg_score, sg_scratch, tg_routed, tg_shared, tg_cur, p,     \
         tid, lane, sg, tg);                                                      \

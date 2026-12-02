@@ -288,6 +288,14 @@ Json test_pso_sram_and_moe_schedulers(const MetalContext &ctx,
           "moe_nax",
           "omlx_m5_moe9_" + cbs + "_pretiled_down_v3_bn16_add_sq_bt", 16384,
           omlx::m5::detail::forward::kMoe9V3DownBn16Threads);
+      (void)check_pso(
+          "moe_nax",
+          "omlx_m5_moe9_" + cbs + "_pretiled_down_v3_bn16_bf16mid_bt", 16384,
+          omlx::m5::detail::forward::kMoe9V3DownBn16Threads);
+      (void)check_pso(
+          "moe_nax",
+          "omlx_m5_moe9_" + cbs + "_pretiled_down_v3_bn16_bf16mid_add_sq_bt",
+          16384, omlx::m5::detail::forward::kMoe9V3DownBn16Threads);
     }
     if (std::filesystem::is_regular_file(libs /
                                          "omlx_m5_w4a8_moe_nax.metallib")) {
@@ -3340,11 +3348,11 @@ Json test_p4d_moe9_swiglu_fwht_and_down_v3(const MetalContext &ctx,
   require(std::filesystem::is_regular_file(libs / "omlx_m5_moe_nax.metallib"),
           "P4d test requires omlx_m5_moe_nax.metallib");
 
-  // 1. Collect PSO stats for all 8 P4d kernels.
+  // 1. Collect PSO stats for all 12 P4d kernels.
   ctx.register_library(
       {.key = "p4d.lib.moe_nax", .path = libs / "omlx_m5_moe_nax.metallib"});
   Json pso_stats = Json::object();
-  const std::array<std::pair<std::string, U32>, 8> p4d_kernels = {{
+  const std::array<std::pair<std::string, U32>, 12> p4d_kernels = {{
       {"omlx_m5_moe9_mivfp4_gauss_coloc_swiglu_fwht_v3_bt",
        kMoe9V3SwigluThreads},
       {"omlx_m5_moe9_mivfp4_gauss_pretiled_swiglu_fwht_v3_bt",
@@ -3360,6 +3368,14 @@ Json test_p4d_moe9_swiglu_fwht_and_down_v3(const MetalContext &ctx,
       {"omlx_m5_moe9_mivfp4_e2m1_pretiled_down_v3_bn16_bt",
        kMoe9V3DownBn16Threads},
       {"omlx_m5_moe9_mivfp4_e2m1_pretiled_down_v3_bn16_add_sq_bt",
+       kMoe9V3DownBn16Threads},
+      {"omlx_m5_moe9_mivfp4_gauss_pretiled_down_v3_bn16_bf16mid_bt",
+       kMoe9V3DownBn16Threads},
+      {"omlx_m5_moe9_mivfp4_gauss_pretiled_down_v3_bn16_bf16mid_add_sq_bt",
+       kMoe9V3DownBn16Threads},
+      {"omlx_m5_moe9_mivfp4_e2m1_pretiled_down_v3_bn16_bf16mid_bt",
+       kMoe9V3DownBn16Threads},
+      {"omlx_m5_moe9_mivfp4_e2m1_pretiled_down_v3_bn16_bf16mid_add_sq_bt",
        kMoe9V3DownBn16Threads},
   }};
   for (const auto &[fn, req_tptg] : p4d_kernels) {
@@ -3678,11 +3694,17 @@ Json test_p4d_moe9_swiglu_fwht_and_down_v3(const MetalContext &ctx,
                                 const MaterializedWeightView &sgw,
                                 const MaterializedWeightView &suw,
                                 const MaterializedWeightView &sdw, U32 rows,
-                                bool fuse_add_sq) {
-      auto run_mode = [&](bool disable_v3, std::vector<float> &sq_out) {
-        std::optional<ScopedEnv> dis;
-        if (disable_v3) {
-          dis.emplace("OMLX_M5_DISABLE_MOE9_V3", "1");
+                                bool fuse_add_sq,
+                                bool also_check_swiglu_v3 = false) {
+      auto run_mode = [&](int mode, std::vector<float> &sq_out) {
+        // mode: 0=v2 (DISABLE_MOE9_V3=1), 1=default (swiglu_v2 + down_v3_bf16mid),
+        //       2=opt-in swiglu_v3 (MOE9_SWIGLU_V3=1)
+        std::optional<ScopedEnv> env_dis;
+        std::optional<ScopedEnv> env_sv3;
+        if (mode == 0) {
+          env_dis.emplace("OMLX_M5_DISABLE_MOE9_V3", "1");
+        } else if (mode == 2) {
+          env_sv3.emplace("OMLX_M5_MOE9_SWIGLU_V3", "1");
         }
         auto b_out = ctx.make_buffer(U64(rows) * H * 2ULL);
         auto b_sq = ctx.make_buffer(U64(rows + 8U) * 8ULL);
@@ -3693,8 +3715,8 @@ Json test_p4d_moe9_swiglu_fwht_and_down_v3(const MetalContext &ctx,
           b_out.zero();
         }
         b_sq.zero();
-        Encoder enc(ctx, libs, rows,
-                    "p4d." + tag + (disable_v3 ? ".v2" : ".v3"));
+        const char *mtag = (mode == 0) ? ".v2" : ((mode == 1) ? ".v3bf" : ".v3f32");
+        Encoder enc(ctx, libs, rows, "p4d." + tag + mtag);
         enc.begin_stage("moe9");
         const bool ok = emit_moe9_mivfp4_bt(
             enc, ws, gw, uw, dw, sgw, suw, sdw, nullptr,
@@ -3725,13 +3747,13 @@ Json test_p4d_moe9_swiglu_fwht_and_down_v3(const MetalContext &ctx,
         return b_out.read();
       };
       std::vector<float> sq_v2, sq_v3;
-      const auto out_v2 = run_mode(/*disable_v3=*/true, sq_v2);
-      const auto out_v3 = run_mode(/*disable_v3=*/false, sq_v3);
+      const auto out_v2 = run_mode(0, sq_v2);
+      const auto out_v3 = run_mode(1, sq_v3);
       require(has_nonzero_bf16(out_v3), "P4d v3 output zero for " + tag);
       const U32 ulp = max_bf16_ulp(out_v2, out_v3);
       if (ulp > worst_bf16_ulp_all) worst_bf16_ulp_all = ulp;
-      require(ulp <= 1U, "P4d v3 vs v2 BF16 mismatch (" + std::to_string(ulp) +
-                             " ULP > 1) for " + tag);
+      require(ulp == 0U, "P4d down_v3_bf16mid vs v2 BF16 mismatch (" +
+                             std::to_string(ulp) + " ULP != 0) for " + tag);
       if (fuse_add_sq) {
         for (U32 r = 0; r < rows; ++r) {
           double cpu_sq = 0.0;
@@ -3755,6 +3777,15 @@ Json test_p4d_moe9_swiglu_fwht_and_down_v3(const MetalContext &ctx,
         }
       }
       ++qwen38_parity_checks;
+      if (also_check_swiglu_v3) {
+        std::vector<float> sq_sv3;
+        const auto out_sv3 = run_mode(2, sq_sv3);
+        const U32 sulp = max_bf16_ulp(out_v2, out_sv3);
+        if (sulp > worst_bf16_ulp_all) worst_bf16_ulp_all = sulp;
+        require(sulp == 0U, "P4d swiglu_v3 vs v2 BF16 mismatch (" +
+                                std::to_string(sulp) + " ULP != 0) for " + tag);
+        ++qwen38_parity_checks;
+      }
     };
 
     // Part A1: Colocated gate+up (P3b layout) + 48L GPU Microbench!
@@ -3782,9 +3813,9 @@ Json test_p4d_moe9_swiglu_fwht_and_down_v3(const MetalContext &ctx,
       const auto uw_al_e = make_alias(65, "uw_al_e", kE2m1);
 
       compare_v3_vs_v2("coloc_gauss_miv_fw_t1", gw_cl_g, uw_al_g, dw_g_fw,
-                       sh_gw_g, sh_uw_g, sh_dw_miv_fw, 1U, false);
+                       sh_gw_g, sh_uw_g, sh_dw_miv_fw, 1U, false, true);
       compare_v3_vs_v2("coloc_gauss_miv_fw_t4", gw_cl_g, uw_al_g, dw_g_fw,
-                       sh_gw_g, sh_uw_g, sh_dw_miv_fw, 4U, false);
+                       sh_gw_g, sh_uw_g, sh_dw_miv_fw, 4U, false, true);
       compare_v3_vs_v2("coloc_gauss_q8_fw_t1", gw_cl_g, uw_al_g, dw_g_fw,
                        sh_gw_g, sh_uw_g, sh_dw_q8_fw, 1U, false);
       compare_v3_vs_v2("coloc_gauss_q8_fw_t4", gw_cl_g, uw_al_g, dw_g_fw,
@@ -3798,7 +3829,7 @@ Json test_p4d_moe9_swiglu_fwht_and_down_v3(const MetalContext &ctx,
       compare_v3_vs_v2("coloc_gauss_nofw_t1", gw_cl_g, uw_al_g, dw_g_no,
                        sh_gw_g, sh_uw_g, sh_dw_miv_no, 1U, false);
       compare_v3_vs_v2("coloc_gauss_addsq_t1", gw_cl_g, uw_al_g, dw_g_fw,
-                       sh_gw_g, sh_uw_g, sh_dw_miv_fw, 1U, true);
+                       sh_gw_g, sh_uw_g, sh_dw_miv_fw, 1U, true, true);
       compare_v3_vs_v2("coloc_gauss_addsq_t4", gw_cl_g, uw_al_g, dw_g_fw,
                        sh_gw_g, sh_uw_g, sh_dw_miv_fw, 4U, true);
       compare_v3_vs_v2("coloc_e2m1_miv_fw_t1", gw_cl_e, uw_al_e, dw_e_fw,
@@ -3881,12 +3912,12 @@ Json test_p4d_moe9_swiglu_fwht_and_down_v3(const MetalContext &ctx,
               } else {
                 auto &d = enc.emit(
                     "moe_nax",
-                    "omlx_m5_moe9_mivfp4_gauss_pretiled_down_v3_bn16_bt",
+                    "omlx_m5_moe9_mivfp4_gauss_pretiled_down_v3_bn16_bf16mid_bt",
                     {.width = U64((H + 15U) / 16U) *
                               U64(kMoe9V3DownBn16Threads),
                      .height = rows},
                     {.width = kMoe9V3DownBn16Threads},
-                    {ws.mid_f32, Ref{&b_rids, 0, U64(rows) * K * 4ULL},
+                    {ws.mid_f16, Ref{&b_rids, 0, U64(rows) * K * 4ULL},
                      Ref{&b_rsc, 0, U64(rows) * K * 2ULL},
                      Ref{&b_sgate, 0, U64(rows) * 2ULL},
                      Ref{&b_norm, 0, U64(rows) * H * 2ULL}, dw_c, dw_ms, sdc,

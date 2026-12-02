@@ -232,6 +232,18 @@ const char *mivfp4_concat4_bn16_t128_fn(U32 cb, bool hybrid_q8) noexcept {
                   : "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_bn16_t128_t1");
 }
 
+bool concat4_bn16_t128_enabled(U32 gpu_cores) noexcept {
+  if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_CONCAT4_T128")) {
+    return false;
+  }
+  if (detail::forward::env_flag_enabled("OMLX_M5_ENABLE_CONCAT4_T128")) {
+    return true;
+  }
+  // M5 Ultra (80c): barrier-free concat4_r4_t1 beats tg_x[128] t128_t1
+  // (+0.07..0.12 ms/tok); smaller GPUs (< 64c, e.g. M4 10c) win with BN=16.
+  return gpu_cores < 64U;
+}
+
 } // namespace
 
 struct Q5High1Cache::Impl {
@@ -6640,8 +6652,7 @@ public:
               (b0 == 8U || b1 == 8U || b2 == 8U || b3 == 8U);
           const bool use_r4 = ((q_out + 2U * kv + pending_idx->n) >= 2048U);
           const char *t128_fn =
-              (use_r4 && !detail::forward::env_flag_enabled(
-                             "OMLX_M5_DISABLE_CONCAT4_T128"))
+              (use_r4 && concat4_bn16_t128_enabled(silicon_tuning.gpu_cores))
                   ? mivfp4_concat4_bn16_t128_fn(miv_cb, has_q8)
                   : nullptr;
           const bool use_t128 =
@@ -7550,7 +7561,7 @@ public:
         const bool has_q8 = (b0 == 8U || b1 == 8U || b2 == 8U || b3 == 8U);
         const char *t128_fn =
             (use_r4 && !fwht && miv_cb != 0U &&
-             !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_CONCAT4_T128"))
+             concat4_bn16_t128_enabled(silicon_tuning.gpu_cores))
                 ? mivfp4_concat4_bn16_t128_fn(miv_cb, has_q8)
                 : nullptr;
         const bool use_t128 =
@@ -9760,9 +9771,8 @@ public:
     if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
       key += ".gdnt1s" + std::string(env_s);
     }
-    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_CONCAT4_T128")) {
-      key += ".c4t128off";
-    }
+    key += concat4_bn16_t128_enabled(silicon_tuning.gpu_cores) ? ".c4t128on"
+                                                               : ".c4t128off";
     if (hc_t1_mode() == HcT1Mode::SplitHiOcc) {
       key += ".hcsplit";
     }
@@ -9771,6 +9781,8 @@ public:
     }
     if (!moe9_v3_enabled()) {
       key += ".m9v30";
+    } else if (moe9_swiglu_v3_enabled()) {
+      key += ".m9sv3";
     }
     return key;
   }
@@ -11689,8 +11701,7 @@ public:
               const bool has_q8 = (b0 == 8U || b1 == 8U || b2 == 8U || b3 == 8U);
               const char *t128_fn =
                   (use_r4 && !fwht && miv_cb != 0U &&
-                   !detail::forward::env_flag_enabled(
-                       "OMLX_M5_DISABLE_CONCAT4_T128"))
+                   concat4_bn16_t128_enabled(silicon_tuning.gpu_cores))
                       ? mivfp4_concat4_bn16_t128_fn(miv_cb, has_q8)
                       : nullptr;
               const bool use_t128 =
