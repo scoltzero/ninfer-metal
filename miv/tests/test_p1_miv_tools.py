@@ -2160,26 +2160,30 @@ def test_p3_encoder_quantize_qwen4_hc_optin_preserves_default_and_inject_q8(
     enc_mod, _ = _import_encoder_and_repacker()
     bf16_dir = _make_mini_qwen4_bf16_checkpoint(tmp_path / "bf16_qwen4")
 
-    # 1) Default (flag omitted): all HC matrices remain Q8 without FWHT-64
-    out_default = tmp_path / "default_miv"
+    # 1) Explicit v1 compat (`quantize_qwen4_hc="q8"`, `colocate_moe_gate_up=False`):
+    #    all HC matrices remain Q8 without FWHT-64 and routed MoE stays split.
+    out_v1 = tmp_path / "v1_compat_miv"
     enc_mod.quantize_to_mivfp4(
         bf16_dir,
-        out_default,
+        out_v1,
         tier="mivfp4e",
         closed_loop=False,
         preserve_mtp=True,
         fwht64=True,
+        quantize_qwen4_hc="q8",
+        colocate_moe_gate_up=False,
         nax_pretile=True,
         jobs=1,
     )
-    _, man_def = m5_artifact.read_artifact(out_default / "model.miv", verify_payload=True)
-    for obj in man_def["objects"]:
+    _, man_v1 = m5_artifact.verify_artifact(out_v1 / "model.miv", verify_payload=True)
+    for obj in man_v1["objects"]:
         use = m5_artifact.infer_weight_use(obj["name"])
         if use in ("qwen4_hc_down", "qwen4_hc_up", "qwen4_hc_inject"):
             assert obj["format"] == "oq_affine_q8_g64_bf16_v1"
             assert obj.get("input_transform", "none") == "none"
 
-    # 2) Opt-in `--quantize-qwen4-hc=mivfp4_fwht64`: down/up -> MIVFP4+FWHT64, inject stays Q8
+    # 2) Explicit `quantize_qwen4_hc="mivfp4_fwht64"` + `keep_mtp_hc_q8=False`:
+    #    all 16 trunk + MTP HC down/up -> MIVFP4+FWHT64, inject stays Q8.
     plan = enc_mod.plan_mivfp4_encode(
         bf16_dir,
         tier="mivfp4e",
@@ -2188,6 +2192,7 @@ def test_p3_encoder_quantize_qwen4_hc_optin_preserves_default_and_inject_q8(
         fwht64=True,
         nax_pretile=True,
         quantize_qwen4_hc="mivfp4_fwht64",
+        keep_mtp_hc_q8=False,
     )
     assert plan["valid"] is True
 
@@ -2201,9 +2206,10 @@ def test_p3_encoder_quantize_qwen4_hc_optin_preserves_default_and_inject_q8(
         fwht64=True,
         nax_pretile=True,
         quantize_qwen4_hc="mivfp4_fwht64",
+        keep_mtp_hc_q8=False,
         jobs=1,
     )
-    _, man_hc = m5_artifact.read_artifact(out_hc / "model.miv", verify_payload=True)
+    _, man_hc = m5_artifact.verify_artifact(out_hc / "model.miv", verify_payload=True)
     hc_down_up_count = 0
     hc_inject_count = 0
     for obj in man_hc["objects"]:
@@ -2221,6 +2227,214 @@ def test_p3_encoder_quantize_qwen4_hc_optin_preserves_default_and_inject_q8(
     assert hc_inject_count == 6
     assert "qwen4_hc_down" in man_hc["format_features"]["fwht64_targets"]
     assert "qwen4_hc_up" in man_hc["format_features"]["fwht64_targets"]
+
+
+def test_p3_encoder_qwen4_default_single_pass_recipe_dry_run_snr_fallback_and_v1_compat(
+    tmp_path: Path,
+) -> None:
+    enc_mod, _ = _import_encoder_and_repacker()
+    bf16_dir = _make_mini_qwen4_bf16_checkpoint(tmp_path / "bf16_qwen4_clean")
+
+    # 1) CLI parser defaults on both encoder and packer CLIs match P3 defaults
+    enc_args = enc_mod._build_cli_parser().parse_args(["--source", str(bf16_dir)])
+    assert enc_args.quantize_qwen4_hc == "auto"
+    assert enc_args.keep_mtp_hc_q8 is True
+    assert enc_args.hc_snr_fallback_db == pytest.approx(18.0)
+    assert enc_args.colocate_moe_gate_up is None
+
+    pack_args = m5_artifact.build_parser().parse_args(
+        ["quantize-mivfp4", "--source", str(bf16_dir)]
+    )
+    assert pack_args.quantize_qwen4_hc == "auto"
+    assert pack_args.keep_mtp_hc_q8 is True
+    assert pack_args.hc_snr_fallback_db == pytest.approx(18.0)
+    assert pack_args.colocate_moe_gate_up is None
+
+    # 2) Default --dry-run (zero P3 flags) matches actual single-pass P3 encode 100%
+    dry_plan = enc_mod.plan_mivfp4_encode(
+        bf16_dir,
+        tier="mivfp4e",
+        closed_loop=False,
+        preserve_mtp=True,
+    )
+    assert dry_plan["valid"] is True
+    assert dry_plan["features"]["colocated_moe_gate_up"] is True
+    assert dry_plan["features"]["qwen4_hc_quant"] == "mivfp4_fwht64"
+    assert dry_plan["features"]["keep_mtp_hc_q8"] is True
+    assert dry_plan["pass2_artifact"]["colocated_moe_pairs"] == 3
+
+    out_p3 = tmp_path / "out_default_p3"
+    rep_p3 = enc_mod.quantize_to_mivfp4(
+        bf16_dir,
+        out_p3,
+        tier="mivfp4e",
+        closed_loop=False,
+        preserve_mtp=True,
+        jobs=2,
+    )
+    summary_p3, man_p3 = m5_artifact.verify_artifact(out_p3 / "model.miv", verify_payload=True)
+    p2 = dry_plan["pass2_artifact"]
+    assert len(man_p3["objects"]) == p2["object_count"]
+    assert len(man_p3["bindings"]) == p2["binding_count"]
+    assert summary_p3["payload_bytes"] == p2["base_payload_bytes"]
+    assert rep_p3["format_counts"] == p2["format_histogram"]
+    assert rep_p3["layout_counts"] == p2["layout_histogram"]
+    assert rep_p3["colocated_moe_pairs"] == 3
+    assert rep_p3["hc_snr_fallbacks"] == []
+    assert man_p3["format_features"]["colocated_moe_gate_up"] is True
+    assert man_p3["format_features"]["qwen4_hc_quant"] == "mivfp4_fwht64"
+
+    objs_p3 = {o["name"]: o for o in man_p3["objects"]}
+    trunk_hc_mivfp4 = 0
+    mtp_hc_q8 = 0
+    inject_q8 = 0
+    shared_indep = 0
+    for name, o in objs_p3.items():
+        use = m5_artifact.infer_weight_use(name)
+        is_mtp = m5_artifact._is_mtp_object_name(name)
+        if use in ("qwen4_hc_down", "qwen4_hc_up"):
+            if is_mtp:
+                mtp_hc_q8 += 1
+                assert o["format"] == "oq_affine_q8_g64_bf16_v1"
+                assert o["layout"] == "oq_nax_lane_g64_v2"
+                assert o.get("input_transform", "none") == "none"
+            else:
+                trunk_hc_mivfp4 += 1
+                assert o["format"] == "mivfp4_gauss_g64_s16_v1"
+                assert o["layout"] == "mivfp4_nax_lane_g64_v2"
+                assert o.get("input_transform") == "fwht64"
+        elif use == "qwen4_hc_inject":
+            inject_q8 += 1
+            assert o["format"] == "oq_affine_q8_g64_bf16_v1"
+            assert o.get("input_transform", "none") == "none"
+        elif use in ("moe_shared_expert_gate", "moe_shared_expert_up"):
+            shared_indep += 1
+            assert o["layout"] == "mivfp4_nax_lane_g64_v2"
+    assert trunk_hc_mivfp4 == 10
+    assert mtp_hc_q8 == 6
+    assert inject_q8 == 6
+    assert shared_indep == 6
+
+    expected_pairs = [
+        (
+            "model.language_model.layers.0.mlp.switch_mlp.gate_proj",
+            "model.language_model.layers.0.mlp.switch_mlp.up_proj",
+        ),
+        (
+            "model.language_model.layers.1.mlp.switch_mlp.gate_proj",
+            "model.language_model.layers.1.mlp.switch_mlp.up_proj",
+        ),
+        (
+            "mtp.layers.0.mlp.switch_mlp.gate_proj",
+            "mtp.layers.0.mlp.switch_mlp.up_proj",
+        ),
+    ]
+    for g_name, u_name in expected_pairs:
+        assert objs_p3[g_name]["layout"] == "mivfp4_expert_gate_up_colocated_g64_v1"
+        u_obj = objs_p3[u_name]
+        assert u_obj["layout"] == "mivfp4_expert_colocated_alias_v1"
+        assert u_obj["colocated_with"] == g_name
+        assert u_obj["object_bytes"] == 256
+        assert u_obj["planes"][0]["kind"] == "colocated_alias"
+        assert u_obj["planes"][0]["bytes"] == 256
+
+    # 3) Explicit `--quantize-qwen4-hc q8 --no-colocate-moe-gate-up` produces valid split v1
+    #    and matches single-pass co-located MoE gate/up rows bit-for-bit (0-ULP).
+    v1_args = enc_mod._build_cli_parser().parse_args(
+        [
+            "--source",
+            str(bf16_dir),
+            "--quantize-qwen4-hc",
+            "q8",
+            "--no-colocate-moe-gate-up",
+        ]
+    )
+    assert v1_args.quantize_qwen4_hc == "q8"
+    assert v1_args.colocate_moe_gate_up is False
+
+    out_v1 = tmp_path / "out_v1_split"
+    enc_mod.quantize_to_mivfp4(
+        bf16_dir,
+        out_v1,
+        tier="mivfp4e",
+        closed_loop=False,
+        preserve_mtp=True,
+        quantize_qwen4_hc="q8",
+        colocate_moe_gate_up=False,
+        jobs=1,
+    )
+    _, man_v1 = m5_artifact.verify_artifact(out_v1 / "model.miv", verify_payload=True)
+    assert not man_v1["format_features"].get("colocated_moe_gate_up", False)
+    objs_v1 = {o["name"]: o for o in man_v1["objects"]}
+    for g_name, u_name in expected_pairs:
+        assert objs_v1[g_name]["layout"] == "mivfp4_expert_nax_lane_g64_v2"
+        assert objs_v1[u_name]["layout"] == "mivfp4_expert_nax_lane_g64_v2"
+        num_e, n_rows, _ = objs_p3[g_name]["shape"]
+        pk = int(objs_p3[g_name]["padded_k"])
+        for e_idx in (0, num_e - 1):
+            for r_in_e in (0, n_rows - 1):
+                row = e_idx * n_rows + r_in_e
+                assert m5_artifact.decode_artifact_row(
+                    out_p3 / "model.miv", man_p3, g_name, row, 0, pk
+                ) == m5_artifact.decode_artifact_row(
+                    out_v1 / "model.miv", man_v1, g_name, row, 0, pk
+                )
+                assert m5_artifact.decode_artifact_row(
+                    out_p3 / "model.miv", man_p3, u_name, row, 0, pk
+                ) == m5_artifact.decode_artifact_row(
+                    out_v1 / "model.miv", man_v1, u_name, row, 0, pk
+                )
+
+    # 4) Per-matrix HC SNR fallback (< 18.0 dB) falls back cleanly to Q8 without breaking container
+    outlier_mod = "model.language_model.layers.1.mlp_hyper_connection.input_mix_weight_down"
+    bf16_outlier = _make_mini_qwen4_bf16_checkpoint(
+        tmp_path / "bf16_qwen4_outlier",
+        outlier_hc_tensor=outlier_mod + ".weight",
+    )
+    out_fb = tmp_path / "out_p3_snr_fallback"
+    rep_fb = enc_mod.quantize_to_mivfp4(
+        bf16_outlier,
+        out_fb,
+        tier="mivfp4e",
+        closed_loop=False,
+        preserve_mtp=True,
+        jobs=2,
+    )
+    _, man_fb = m5_artifact.verify_artifact(out_fb / "model.miv", verify_payload=True)
+    objs_fb = {o["name"]: o for o in man_fb["objects"]}
+    bindings_fb = {b["name"]: b for b in man_fb["bindings"]}
+    assert [e["name"] for e in rep_fb["hc_snr_fallbacks"]] == [outlier_mod]
+    assert rep_fb["hc_snr_fallbacks"][0]["effective_sqnr_db"] < 18.0
+    assert objs_fb[outlier_mod]["format"] == "oq_affine_q8_g64_bf16_v1"
+    assert objs_fb[outlier_mod]["layout"] == "oq_nax_lane_g64_v2"
+    assert objs_fb[outlier_mod].get("input_transform", "none") == "none"
+    assert bindings_fb[outlier_mod]["format"] == "oq_affine_q8_g64_bf16_v1"
+    assert man_fb["format_features"]["colocated_moe_gate_up"] is True
+    assert man_fb["format_features"]["qwen4_hc_quant"] == "mivfp4_fwht64"
+    # Verify decoded fallback row matches BF16 with Q8 fidelity (> 40 dB)
+    bf16_src = m5_artifact.SafeTensorSource(bf16_outlier, None, windowed=True)
+    try:
+        bf16_w = m5_artifact._read_raw_float_or_fp8_f32(bf16_src, outlier_mod + ".weight")
+        dec_row = np.asarray(
+            m5_artifact.decode_artifact_row(
+                out_fb / "model.miv", man_fb, outlier_mod, 0, 0, bf16_w.shape[1]
+            ),
+            dtype=np.float32,
+        )
+        fb_sqnr = 10.0 * np.log10(
+            float(np.sum(bf16_w[0] ** 2))
+            / max(float(np.sum((dec_row - bf16_w[0]) ** 2)), 1e-12)
+        )
+        assert fb_sqnr >= 40.0
+    finally:
+        bf16_src.close()
+
+    # 5) MIVFP4Manager estimate uses P3 auto defaults cleanly
+    est_p3 = enc_mod.estimate_mivfp4_job(bf16_dir, tier="mivfp4e", preserve_mtp=True)
+    est_v1 = enc_mod.estimate_mivfp4_job(
+        bf16_dir, tier="mivfp4e", preserve_mtp=True, quantize_qwen4_hc="q8"
+    )
+    assert est_p3["output_size_bytes"] < est_v1["output_size_bytes"]
 
 
 def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
@@ -2242,6 +2456,8 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
         closed_loop=False,
         preserve_mtp=True,
         fwht64=True,
+        quantize_qwen4_hc="q8",
+        colocate_moe_gate_up=False,
         nax_pretile=True,
         jobs=1,
     )

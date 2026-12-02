@@ -393,6 +393,8 @@ class MIVFP4Manager:
         preserve_mtp: bool = False,
         sensitivity_model_path: str = "",
         dflash2_quant: str = _DEFAULT_DFLASH2_QUANT,
+        quantize_qwen4_hc: str = "auto",
+        keep_mtp_hc_q8: bool = True,
     ) -> dict[str, Any]:
         _, mq = _ensure_miv_tools_importable()
         eff_df_q = _normalize_dflash2_quant(dflash2_quant)
@@ -403,6 +405,8 @@ class MIVFP4Manager:
             preserve_mtp=preserve_mtp,
             sensitivity_model_path=sensitivity_model_path,
             dflash2_quant=eff_df_q,
+            quantize_qwen4_hc=quantize_qwen4_hc,
+            keep_mtp_hc_q8=keep_mtp_hc_q8,
         )
         if isinstance(est, dict) and "dflash2_quant" not in est:
             est = {**est, "dflash2_quant": eff_df_q}
@@ -418,6 +422,10 @@ class MIVFP4Manager:
         sensitivity_model_path: str = "",
         dflash2_model_path: str = "",
         dflash2_quant: str = _DEFAULT_DFLASH2_QUANT,
+        quantize_qwen4_hc: str = "auto",
+        keep_mtp_hc_q8: bool = True,
+        hc_snr_fallback_db: float = 18.0,
+        colocate_moe_gate_up: Optional[bool] = None,
     ) -> QuantTask:
         _, mq = _ensure_miv_tools_importable()
         source = Path(model_path).expanduser()
@@ -506,6 +514,10 @@ class MIVFP4Manager:
             "tier": eff_tier,
             "closed_loop": bool(closed_loop and not is_dflash2_src),
             "fwht64": fwht64,
+            "quantize_qwen4_hc": str(quantize_qwen4_hc or "auto"),
+            "keep_mtp_hc_q8": bool(keep_mtp_hc_q8),
+            "hc_snr_fallback_db": float(hc_snr_fallback_db),
+            "colocate_moe_gate_up": colocate_moe_gate_up,
             "dflash2_model_path": eff_dflash2,
             "dflash2_quant": eff_df_q,
             "source_repo": model_name,
@@ -520,6 +532,10 @@ class MIVFP4Manager:
         eff_tier = str(meta.get("tier") or "mivfp4e")
         closed_loop = bool(meta.get("closed_loop", True))
         fwht64 = meta.get("fwht64", None)
+        quantize_qwen4_hc = str(meta.get("quantize_qwen4_hc") or "auto")
+        keep_mtp_hc_q8 = bool(meta.get("keep_mtp_hc_q8", True))
+        hc_snr_fallback_db = float(meta.get("hc_snr_fallback_db", 18.0))
+        colocate_moe_gate_up = meta.get("colocate_moe_gate_up", None)
         dflash2_path = str(meta.get("dflash2_model_path") or "")
         dflash2_quant = _normalize_dflash2_quant(meta.get("dflash2_quant"))
         source_repo = str(meta.get("source_repo") or task.model_name)
@@ -562,6 +578,10 @@ class MIVFP4Manager:
                     tier=eff_tier,
                     closed_loop=closed_loop,
                     fwht64=fwht64,
+                    quantize_qwen4_hc=quantize_qwen4_hc,
+                    keep_mtp_hc_q8=keep_mtp_hc_q8,
+                    hc_snr_fallback_db=hc_snr_fallback_db,
+                    colocate_moe_gate_up=colocate_moe_gate_up,
                     preserve_mtp=task.preserve_mtp,
                     sensitivity_model_path=task.sensitivity_model_path or None,
                     dflash2_dir=dflash2_path or None,

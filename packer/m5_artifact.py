@@ -7613,6 +7613,7 @@ def _write_artifact_container(
     artifact_version: int,
     flags: int,
     magic: bytes = MAGIC,
+    object_src_offsets: dict[int, int] | None = None,
 ) -> tuple[str, int, str]:
     if magic not in VALID_MAGICS:
         raise ValueError(f"unsupported artifact magic: {magic!r}")
@@ -7664,9 +7665,46 @@ def _write_artifact_container(
             if pad_bytes:
                 out_f.write(pad_bytes)
                 file_digest.update(pad_bytes)
-            while chunk := pay_f.read(16 * 1024 * 1024):
-                out_f.write(chunk)
-                file_digest.update(chunk)
+            if object_src_offsets is None:
+                while chunk := pay_f.read(16 * 1024 * 1024):
+                    out_f.write(chunk)
+                    file_digest.update(chunk)
+            else:
+                written_payload = 0
+                for rec in manifest["objects"]:
+                    dst_off = int(rec["object_offset"])
+                    obj_bytes = int(rec["object_bytes"])
+                    if dst_off < written_payload:
+                        raise ValueError(
+                            f"Relocated artifact object overlap on {rec.get('name')}"
+                        )
+                    gap = dst_off - written_payload
+                    if gap > 0:
+                        rem_gap = gap
+                        while rem_gap > 0:
+                            step = min(rem_gap, len(_ZERO_HASH_CHUNK))
+                            z = _ZERO_HASH_CHUNK[:step]
+                            out_f.write(z)
+                            file_digest.update(z)
+                            rem_gap -= step
+                        written_payload += gap
+                    src_off = int(object_src_offsets[int(rec["id"])])
+                    pay_f.seek(src_off)
+                    rem = obj_bytes
+                    while rem > 0:
+                        chunk = pay_f.read(min(rem, 16 * 1024 * 1024))
+                        if not chunk:
+                            raise IOError(
+                                f"Truncated payload reading {rec.get('name')} at {src_off}"
+                            )
+                        out_f.write(chunk)
+                        file_digest.update(chunk)
+                        rem -= len(chunk)
+                    written_payload += obj_bytes
+                if written_payload != payload_bytes:
+                    raise ValueError(
+                        f"Relocated payload size mismatch: {written_payload} != {payload_bytes}"
+                    )
             out_f.flush()
             os.fsync(out_f.fileno())
         os.replace(final_name, output_path)
@@ -12519,12 +12557,21 @@ def command_inspect_source(args: argparse.Namespace) -> None:
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
+def verify_artifact(path: Path | str, *, verify_payload: bool = True) -> tuple[dict, dict]:
+    """Verify `.miv` header, canonical manifest, object/colocated-alias contracts, and payload checksums."""
+    return read_artifact(Path(path), verify_payload=verify_payload)
+
+
 def command_quantize_mivfp4(args: argparse.Namespace) -> None:
     mq = _import_mivfp4_quantizer()
     raw_jobs = getattr(args, "jobs", None)
     jobs_arg = int(raw_jobs) if raw_jobs is not None else None
     res_prof = str(getattr(args, "resource_profile", "auto") or "auto")
     mem_budget = getattr(args, "memory_budget_gib", None)
+    hc_mode = str(getattr(args, "quantize_qwen4_hc", "auto") or "auto")
+    keep_mtp_hc_q8 = bool(getattr(args, "keep_mtp_hc_q8", True))
+    hc_snr_fallback_db = float(getattr(args, "hc_snr_fallback_db", 18.0))
+    colocate_moe_gate_up = getattr(args, "colocate_moe_gate_up", None)
     if getattr(args, "dry_run", False):
         plan = mq.plan_mivfp4_encode(
             args.source,
@@ -12539,7 +12586,10 @@ def command_quantize_mivfp4(args: argparse.Namespace) -> None:
             fwht64=args.fwht64,
             fwht64_o_proj=bool(args.fwht64_o_proj),
             fwht64_gdn_out=bool(args.fwht64_gdn_out),
-            quantize_qwen4_hc=str(getattr(args, "quantize_qwen4_hc", "q8") or "q8"),
+            quantize_qwen4_hc=hc_mode,
+            keep_mtp_hc_q8=keep_mtp_hc_q8,
+            hc_snr_fallback_db=hc_snr_fallback_db,
+            colocate_moe_gate_up=colocate_moe_gate_up,
             nax_pretile=bool(args.nax_pretile),
             force_requant_mivfp4=bool(args.force_requant_mivfp4),
             metal_encoder_dir=getattr(args, "metal_encoder_dir", None),
@@ -12574,7 +12624,10 @@ def command_quantize_mivfp4(args: argparse.Namespace) -> None:
         fwht64=args.fwht64,
         fwht64_o_proj=bool(args.fwht64_o_proj),
         fwht64_gdn_out=bool(args.fwht64_gdn_out),
-        quantize_qwen4_hc=str(getattr(args, "quantize_qwen4_hc", "q8") or "q8"),
+        quantize_qwen4_hc=hc_mode,
+        keep_mtp_hc_q8=keep_mtp_hc_q8,
+        hc_snr_fallback_db=hc_snr_fallback_db,
+        colocate_moe_gate_up=colocate_moe_gate_up,
         nax_pretile=bool(args.nax_pretile),
         calibration_samples=int(args.calibration_samples),
         calibration_seq_len=int(args.calibration_seq_len),
@@ -12750,9 +12803,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     quant_mivfp4.add_argument(
         "--quantize-qwen4-hc",
-        choices=("q8", "mivfp4_fwht64"),
-        default="q8",
-        help="Qwen4 hyper-connection down/up quantization mode: q8 (default) or mivfp4_fwht64 (keeps block_inject_weight in Q8)",
+        choices=("auto", "q8", "mivfp4_fwht64"),
+        default="auto",
+        help="Qwen4 hyper-connection down/up quantization mode: auto (default: mivfp4_fwht64 for qwen4_exp), q8, or mivfp4_fwht64 (keeps block_inject_weight in Q8)",
+    )
+    quant_mivfp4.add_argument(
+        "--keep-mtp-hc-q8",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep mtp.* hyper-connection down/up matrices in Q8 while quantizing trunk HC (default: True)",
+    )
+    quant_mivfp4.add_argument(
+        "--hc-snr-fallback-db",
+        type=float,
+        default=18.0,
+        help="Per-matrix SQNR threshold in dB below which Qwen4 HC MIVFP4+FWHT-64 falls back to Q8 (default: 18.0)",
+    )
+    quant_mivfp4.add_argument(
+        "--colocate-moe-gate-up",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Single-pass co-location of routed MoE (gate_proj, up_proj) into mivfp4_expert_gate_up_colocated_g64_v1 (default: auto True for qwen4_exp with --nax-pretile)",
     )
     quant_mivfp4.add_argument("--calibration-samples", type=int, default=12)
     quant_mivfp4.add_argument("--calibration-seq-len", type=int, default=96)
