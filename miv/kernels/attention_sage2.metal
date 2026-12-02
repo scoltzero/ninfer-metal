@@ -19,6 +19,7 @@
 //       * Flattened (q_tok, h_sub) packing in Dense mode (100% row fill on GQA 6 & 8).
 //       * Strict static_assert(sizeof(TgStorage) <= 15872) across ALL kernels.
 #include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -2149,3 +2150,895 @@ DEFINE_SAGE2_KERNEL(omlx_m5_paged_flash_prefill_sage2_mxfp8_bf16_hd256_wm2, 2u, 
 DEFINE_SAGE2_KERNEL(omlx_m5_paged_flash_prefill_sage2_minf_mxfp8_bf16_hd256_wm2, 2u, 256, false, true, true)
 
 #undef DEFINE_SAGE2_KERNEL
+
+// ============================================================================
+// Task 3: Qwen4 QSA Prefill Route B NAX-MMA Kernels (<= 15.5 KiB SRAM, 0 Spill)
+//   1. qwen4_index_scores_nax (8,256 B SRAM, 128 thr, BM=16 x BN=64 x KD=32 NAX)
+//   2. qwen4_sparse_attention_prefill_nax_{affine4_planar,bf16}_hd256
+//      (13,504 B SRAM, 128 thr, GQA-12 BK=16 16-bit MMA, 4 barriers/tile)
+// ============================================================================
+struct QsaIndexScoresNaxParams {
+  uint rows;
+  uint start;
+  uint nh;
+  uint d;
+  uint ratio;
+  uint topk;
+  uint max_blocks;
+  uint page_tokens;
+  uint flags;
+  uint reserved;
+};
+
+struct QsaPrefillNaxParams {
+  uint ratio;
+  uint topk;
+  uint kv_mode; // 0 = BF16, 2 = Affine4 planar
+  uint flags;
+};
+
+namespace qsa_rtb {
+
+struct QsaIndexScoresNaxTg {
+  union {
+    struct {
+      alignas(16) bfloat q[4u][16u * 32u]; // 4,096 B: 4 heads x [16, 32]
+      alignas(16) bfloat k[64u * 32u];     // 4,096 B: 64 pooled blocks x 32
+    } qk;
+    alignas(16) float s[4u][16u * 32u];    // 8,192 B: 4 heads x [16, 32] dots
+  } u;
+  alignas(16) uchar evicted[64u];          //    64 B: evicted-page mask
+};
+
+static_assert(sizeof(QsaIndexScoresNaxTg) == 8256u &&
+                  sizeof(QsaIndexScoresNaxTg) <= 15872u,
+              "QSA index_scores_nax SRAM must be <= 15.5 KiB");
+
+template <uint KV_MODE>
+struct QsaPrefillTraits {
+  using QkT = half;
+  using QkFragT = simdgroup_half8x8;
+};
+
+template <>
+struct QsaPrefillTraits<0u> {
+  using QkT = bfloat;
+  using QkFragT = simdgroup_bfloat8x8;
+};
+
+template <uint KV_MODE>
+struct QsaPrefillNaxTg {
+  using QkT = typename QsaPrefillTraits<KV_MODE>::QkT;
+  union {
+    alignas(16) QkT kv[16u * 256u];     // 8,192 B: prologue Q, then full K [16, 256]
+    alignas(16) half kv_h[16u * 256u];  // 8,192 B: full V [16, 256] in half for P@V
+    alignas(16) float out8[8u * 256u];  // 8,192 B: epilogue 8-row FP32 staging
+  } buf;
+  alignas(16) float s[4u][16u * 16u];   // 4,096 B: 4 SGs x [16, 16] partial Q@K^T
+  alignas(16) half p[16u * 16u];        //   512 B: FP16 softmax weights P [16, 16]
+  alignas(16) float diag[2u][8u * 8u];  //   512 B: 2 x [8, 8] diagonal rescale
+  alignas(16) float row_m[16u];         //    64 B: running row max
+  alignas(16) float row_l[16u];         //    64 B: running row sum
+  alignas(16) uint rescale_flags[4u];   //    16 B: per-SG rescale flags
+  alignas(16) uint meta[8u];            //    32 B: loop-invariant metadata
+  alignas(16) uchar col_valid[16u];     //    16 B: per-KV-slot causal+resident mask
+};
+
+static_assert(sizeof(QsaPrefillNaxTg<0u>) == 13504u &&
+                  sizeof(QsaPrefillNaxTg<0u>) <= 15872u,
+              "QSA prefill_nax BF16 SRAM must be <= 15.5 KiB");
+static_assert(sizeof(QsaPrefillNaxTg<2u>) == 13504u &&
+                  sizeof(QsaPrefillNaxTg<2u>) <= 15872u,
+              "QSA prefill_nax Affine4 planar SRAM must be <= 15.5 KiB");
+
+template <uint KV_MODE>
+SAGE2_ALWAYS_INLINE
+static inline void page_ptrs_hd256(
+    device const uchar *cache, uint phys, uint kvh, uint kh, uint page_tokens,
+    device const uchar *thread &codes_out,
+    device const KvAffine4VecMeta *thread &meta_out) {
+  if constexpr (KV_MODE == 0u) {
+    codes_out = cache + ulong(phys) * ulong(page_tokens) * ulong(kh) * 512ul;
+    meta_out = nullptr;
+  } else {
+    const ulong head_codes = ulong(page_tokens) * 128ul;
+    const ulong head_bytes = head_codes + ulong(page_tokens) * 16ul + 32ul;
+    const ulong page_bytes = ulong(kh) * head_bytes;
+    device const uchar *page_ptr = cache + ulong(phys) * page_bytes;
+    codes_out = page_ptr + ulong(kvh) * head_codes;
+    meta_out = reinterpret_cast<device const KvAffine4VecMeta *>(
+                   page_ptr + ulong(kh) * head_codes) +
+               ulong(kvh) * ulong(page_tokens);
+  }
+}
+
+template <uint KV_MODE>
+struct QsaPrefillOps;
+
+template <>
+struct QsaPrefillOps<2u> {
+  SAGE2_ALWAYS_INLINE
+  static inline void store_q_row(device const bfloat4 *q4,
+                                 threadgroup half *dst_row, uint v_local,
+                                 float scale) {
+    threadgroup half4 *dst_h4 = reinterpret_cast<threadgroup half4 *>(dst_row);
+    SAGE2_UNROLL
+    for (uint c = 0u; c < 8u; ++c) {
+      const uint idx = c * 8u + v_local;
+      dst_h4[idx] = half4(clamp(float4(q4[idx]) * scale, float4(-65504.0f),
+                                float4(65504.0f)));
+    }
+  }
+
+  SAGE2_ALWAYS_INLINE
+  static inline void load_kv256_half(device const uchar *cache, uint phys,
+                                     uint within, bool tok_valid, uint kvh,
+                                     uint kh, uint page_tokens, uint t_local,
+                                     uint v_local, threadgroup half *dst_kv) {
+    if (!tok_valid) {
+      threadgroup uint4 *dst_u4 =
+          reinterpret_cast<threadgroup uint4 *>(dst_kv + t_local * 256u);
+      dst_u4[v_local + 0u] = uint4(0u);
+      dst_u4[v_local + 8u] = uint4(0u);
+      dst_u4[v_local + 16u] = uint4(0u);
+      dst_u4[v_local + 24u] = uint4(0u);
+      return;
+    }
+    device const uchar *codes = nullptr;
+    device const KvAffine4VecMeta *meta = nullptr;
+    page_ptrs_hd256<2u>(cache, phys, kvh, kh, page_tokens, codes, meta);
+    {
+      const half4 hs = half4(meta[within].scale[0]);
+      const half4 hz = half4(meta[within].zero[0]);
+      const uint2 pk = reinterpret_cast<device const uint2 *>(
+          codes + ulong(within) * 64ul)[v_local];
+      threadgroup half4 *dst_h4 = reinterpret_cast<threadgroup half4 *>(
+          dst_kv + t_local * 256u + v_local * 16u);
+      const ushort lo0 = ushort(pk.x & 0xFFFFu);
+      const ushort hi0 = ushort(pk.x >> 16u);
+      const ushort lo1 = ushort(pk.y & 0xFFFFu);
+      const ushort hi1 = ushort(pk.y >> 16u);
+      dst_h4[0] = fma(half4(ushort4(lo0 & 15u, (lo0 >> 4u) & 15u,
+                                    (lo0 >> 8u) & 15u, lo0 >> 12u)),
+                      hs, hz);
+      dst_h4[1] = fma(half4(ushort4(hi0 & 15u, (hi0 >> 4u) & 15u,
+                                    (hi0 >> 8u) & 15u, hi0 >> 12u)),
+                      hs, hz);
+      dst_h4[2] = fma(half4(ushort4(lo1 & 15u, (lo1 >> 4u) & 15u,
+                                    (lo1 >> 8u) & 15u, lo1 >> 12u)),
+                      hs, hz);
+      dst_h4[3] = fma(half4(ushort4(hi1 & 15u, (hi1 >> 4u) & 15u,
+                                    (hi1 >> 8u) & 15u, hi1 >> 12u)),
+                      hs, hz);
+    }
+    {
+      const half4 hs = half4(meta[within].scale[1]);
+      const half4 hz = half4(meta[within].zero[1]);
+      const uint2 pk = reinterpret_cast<device const uint2 *>(
+          codes + (ulong(page_tokens) + ulong(within)) * 64ul)[v_local];
+      threadgroup half4 *dst_h4 = reinterpret_cast<threadgroup half4 *>(
+          dst_kv + t_local * 256u + 128u + v_local * 16u);
+      const ushort lo0 = ushort(pk.x & 0xFFFFu);
+      const ushort hi0 = ushort(pk.x >> 16u);
+      const ushort lo1 = ushort(pk.y & 0xFFFFu);
+      const ushort hi1 = ushort(pk.y >> 16u);
+      dst_h4[0] = fma(half4(ushort4(lo0 & 15u, (lo0 >> 4u) & 15u,
+                                    (lo0 >> 8u) & 15u, lo0 >> 12u)),
+                      hs, hz);
+      dst_h4[1] = fma(half4(ushort4(hi0 & 15u, (hi0 >> 4u) & 15u,
+                                    (hi0 >> 8u) & 15u, hi0 >> 12u)),
+                      hs, hz);
+      dst_h4[2] = fma(half4(ushort4(lo1 & 15u, (lo1 >> 4u) & 15u,
+                                    (lo1 >> 8u) & 15u, lo1 >> 12u)),
+                      hs, hz);
+      dst_h4[3] = fma(half4(ushort4(hi1 & 15u, (hi1 >> 4u) & 15u,
+                                    (hi1 >> 8u) & 15u, hi1 >> 12u)),
+                      hs, hz);
+    }
+  }
+
+  SAGE2_ALWAYS_INLINE
+  static inline void load_k256(device const uchar *kc, uint phys, uint within,
+                               bool tok_valid, uint kvh, uint kh,
+                               uint page_tokens, uint t_local, uint v_local,
+                               threadgroup half *dst_kv) {
+    load_kv256_half(kc, phys, within, tok_valid, kvh, kh, page_tokens, t_local,
+                    v_local, dst_kv);
+  }
+
+  SAGE2_ALWAYS_INLINE
+  static inline void load_v256(device const uchar *vc, uint phys, uint within,
+                               bool tok_valid, uint kvh, uint kh,
+                               uint page_tokens, uint t_local, uint v_local,
+                               threadgroup half *dst_kv_h) {
+    load_kv256_half(vc, phys, within, tok_valid, kvh, kh, page_tokens, t_local,
+                    v_local, dst_kv_h);
+  }
+
+  SAGE2_ALWAYS_INLINE
+  static inline float exp_score(float diff) {
+    return fast::exp2(diff * sage2::kLog2e);
+  }
+};
+
+template <>
+struct QsaPrefillOps<0u> {
+  SAGE2_ALWAYS_INLINE
+  static inline void store_q_row(device const bfloat4 *q4,
+                                 threadgroup bfloat *dst_row, uint v_local,
+                                 float scale) {
+    threadgroup bfloat4 *dst_bf4 =
+        reinterpret_cast<threadgroup bfloat4 *>(dst_row);
+    SAGE2_UNROLL
+    for (uint c = 0u; c < 8u; ++c) {
+      const uint idx = c * 8u + v_local;
+      dst_bf4[idx] = bfloat4(float4(q4[idx]) * scale);
+    }
+  }
+
+  SAGE2_ALWAYS_INLINE
+  static inline void load_k256(device const uchar *kc, uint phys, uint within,
+                               bool tok_valid, uint kvh, uint kh,
+                               uint page_tokens, uint t_local, uint v_local,
+                               threadgroup bfloat *dst_kv) {
+    threadgroup uint4 *dst_u4 =
+        reinterpret_cast<threadgroup uint4 *>(dst_kv + t_local * 256u);
+    if (!tok_valid) {
+      dst_u4[v_local + 0u] = uint4(0u);
+      dst_u4[v_local + 8u] = uint4(0u);
+      dst_u4[v_local + 16u] = uint4(0u);
+      dst_u4[v_local + 24u] = uint4(0u);
+      return;
+    }
+    device const uchar *codes = nullptr;
+    device const KvAffine4VecMeta *meta = nullptr;
+    page_ptrs_hd256<0u>(kc, phys, kvh, kh, page_tokens, codes, meta);
+    device const uint4 *src_u4 = reinterpret_cast<device const uint4 *>(
+        reinterpret_cast<device const bfloat *>(codes) +
+        (ulong(within) * ulong(kh) + ulong(kvh)) * 256ul);
+    dst_u4[v_local + 0u] = src_u4[v_local + 0u];
+    dst_u4[v_local + 8u] = src_u4[v_local + 8u];
+    dst_u4[v_local + 16u] = src_u4[v_local + 16u];
+    dst_u4[v_local + 24u] = src_u4[v_local + 24u];
+  }
+
+  SAGE2_ALWAYS_INLINE
+  static inline void load_v256(device const uchar *vc, uint phys, uint within,
+                               bool tok_valid, uint kvh, uint kh,
+                               uint page_tokens, uint t_local, uint v_local,
+                               threadgroup half *dst_kv_h) {
+    if (!tok_valid) {
+      threadgroup uint4 *dst_u4 =
+          reinterpret_cast<threadgroup uint4 *>(dst_kv_h + t_local * 256u);
+      dst_u4[v_local + 0u] = uint4(0u);
+      dst_u4[v_local + 8u] = uint4(0u);
+      dst_u4[v_local + 16u] = uint4(0u);
+      dst_u4[v_local + 24u] = uint4(0u);
+      return;
+    }
+    device const uchar *codes = nullptr;
+    device const KvAffine4VecMeta *meta = nullptr;
+    page_ptrs_hd256<0u>(vc, phys, kvh, kh, page_tokens, codes, meta);
+    device const bfloat4 *src_bf4 = reinterpret_cast<device const bfloat4 *>(
+        reinterpret_cast<device const bfloat *>(codes) +
+        (ulong(within) * ulong(kh) + ulong(kvh)) * 256ul);
+    threadgroup half4 *dst_h4 =
+        reinterpret_cast<threadgroup half4 *>(dst_kv_h + t_local * 256u);
+    SAGE2_UNROLL
+    for (uint c = 0u; c < 8u; ++c) {
+      const uint idx = c * 8u + v_local;
+      dst_h4[idx] = half4(
+          clamp(float4(src_bf4[idx]), float4(-65504.0f), float4(65504.0f)));
+    }
+  }
+
+  SAGE2_ALWAYS_INLINE
+  static inline float exp_score(float diff) {
+    return fast::exp2(diff * sage2::kLog2e);
+  }
+};
+
+SAGE2_ALWAYS_INLINE
+static inline void store_o_row8(simdgroup_float8x8 r0, simdgroup_float8x8 r1,
+                                simdgroup_float8x8 r2, simdgroup_float8x8 r3,
+                                simdgroup_float8x8 r4, simdgroup_float8x8 r5,
+                                simdgroup_float8x8 r6, simdgroup_float8x8 r7,
+                                uint sg, threadgroup float *out8) {
+  const uint base = sg * 64u;
+  simdgroup_store(r0, &out8[base + 0u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r1, &out8[base + 8u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r2, &out8[base + 16u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r3, &out8[base + 24u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r4, &out8[base + 32u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r5, &out8[base + 40u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r6, &out8[base + 48u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r7, &out8[base + 56u], 256ul, ulong2(0ul, 0ul), false);
+}
+
+template <uint KV_MODE>
+SAGE2_ALWAYS_INLINE
+static inline void sparse_attention_prefill_nax_hd256_impl(
+    device const bfloat *q, device const bfloat *gate, device const uchar *kc,
+    device const uchar *vc, device bfloat *out, device const uint *pages,
+    device const uint *selected, constant PagedAttentionParams &p,
+    constant QsaPrefillNaxParams &qsa,
+    threadgroup QsaPrefillNaxTg<KV_MODE> &tg, uint tid, uint lane, uint sg,
+    uint3 g) {
+  using QkFragT = typename QsaPrefillTraits<KV_MODE>::QkFragT;
+  using Ops = QsaPrefillOps<KV_MODE>;
+
+  if (p.tokens == 0u || p.query_heads == 0u || p.key_value_heads == 0u ||
+      qsa.ratio == 0u) {
+    return;
+  }
+  const uint gqa = p.query_heads / p.key_value_heads;
+  const uint gqa_groups_per_kv = (gqa + 11u) / 12u;
+  const uint tgs_per_tok = p.key_value_heads * gqa_groups_per_kv;
+  const uint base_id = g.y;
+  const uint t = base_id / tgs_per_tok;
+  if (t >= p.tokens) {
+    return;
+  }
+
+  const uint rem = base_id - t * tgs_per_tok;
+  const uint kvh = rem / gqa_groups_per_kv;
+  const uint sub = rem - kvh * gqa_groups_per_kv;
+  const uint kv_head_end = (kvh + 1u) * gqa;
+  const uint head0 = kvh * gqa + sub * 12u;
+  if (head0 >= kv_head_end) {
+    return;
+  }
+  const uint active_h = min(12u, kv_head_end - head0);
+
+  const uint end = p.cache_start + t + 1u;
+  const bool ratio4 = (qsa.ratio == 4u);
+  const uint complete = ratio4 ? (end >> 2u) : (end / qsa.ratio);
+  const uint tail = ratio4 ? (end & 3u) : (end - complete * qsa.ratio);
+  const bool is_sparse = (complete > qsa.topk);
+  const uint full_blocks = is_sparse ? qsa.topk : complete;
+  const uint total_valid_toks =
+      (ratio4 ? (full_blocks << 2u) : (full_blocks * qsa.ratio)) + tail;
+  const uint total_tiles = max(1u, (total_valid_toks + 15u) >> 4u);
+
+  constexpr float kInvSqrt256 = 0.0625f;
+
+  // Initialize metadata & stage scaled Q [16, 256] into tg.buf.kv once.
+  tg.diag[tid >> 6u][tid & 63u] = 0.0f;
+  if (tid < 16u) {
+    tg.row_m[tid] = sage2::kNegInf;
+    tg.row_l[tid] = 0.0f;
+  }
+  if (tid == 0u) {
+    tg.meta[0] = active_h;
+    tg.meta[1] = end;
+    tg.meta[2] = head0;
+    tg.meta[3] = t;
+    tg.meta[4] = kvh;
+    tg.meta[5] = full_blocks;
+    tg.meta[6] = total_valid_toks;
+    tg.meta[7] = (complete << 1u) | (is_sparse ? 1u : 0u);
+  }
+
+  const uint t_local = tid >> 3u;
+  const uint v_local = tid & 7u;
+  if (t_local < active_h) {
+    device const bfloat4 *q4 = reinterpret_cast<device const bfloat4 *>(
+        q + ulong(t) * ulong(p.query_token_stride) +
+        ulong(head0 + t_local) * ulong(p.query_head_stride));
+    Ops::store_q_row(q4, tg.buf.kv + t_local * 256u, v_local, kInvSqrt256);
+  } else {
+    threadgroup uint4 *dst_u4 =
+        reinterpret_cast<threadgroup uint4 *>(tg.buf.kv + t_local * 256u);
+    dst_u4[v_local + 0u] = uint4(0u);
+    dst_u4[v_local + 8u] = uint4(0u);
+    dst_u4[v_local + 16u] = uint4(0u);
+    dst_u4[v_local + 24u] = uint4(0u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Load scaled Q [16, 64] per SG into 16 explicit scalar fragments (0 allocas!).
+  const uint sg_col = sg * 64u;
+  QkFragT q00, q01, q02, q03, q04, q05, q06, q07;
+  QkFragT q10, q11, q12, q13, q14, q15, q16, q17;
+  simdgroup_load(q00, &tg.buf.kv[0u * 256u + sg_col + 0u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q01, &tg.buf.kv[0u * 256u + sg_col + 8u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q02, &tg.buf.kv[0u * 256u + sg_col + 16u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q03, &tg.buf.kv[0u * 256u + sg_col + 24u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q04, &tg.buf.kv[0u * 256u + sg_col + 32u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q05, &tg.buf.kv[0u * 256u + sg_col + 40u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q06, &tg.buf.kv[0u * 256u + sg_col + 48u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q07, &tg.buf.kv[0u * 256u + sg_col + 56u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q10, &tg.buf.kv[8u * 256u + sg_col + 0u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q11, &tg.buf.kv[8u * 256u + sg_col + 8u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q12, &tg.buf.kv[8u * 256u + sg_col + 16u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q13, &tg.buf.kv[8u * 256u + sg_col + 24u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q14, &tg.buf.kv[8u * 256u + sg_col + 32u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q15, &tg.buf.kv[8u * 256u + sg_col + 40u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q16, &tg.buf.kv[8u * 256u + sg_col + 48u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q17, &tg.buf.kv[8u * 256u + sg_col + 56u], 256ul, ulong2(0ul, 0ul), false);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 16 explicit scalar FP32 simdgroup_float8x8 accumulators (32 GPRs, 0 allocas!).
+  simdgroup_float8x8 o00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 o01 = o00, o02 = o00, o03 = o00;
+  simdgroup_float8x8 o04 = o00, o05 = o00, o06 = o00, o07 = o00;
+  simdgroup_float8x8 o10 = o00, o11 = o00, o12 = o00, o13 = o00;
+  simdgroup_float8x8 o14 = o00, o15 = o00, o16 = o00, o17 = o00;
+
+  const bool pt_pow2 = (p.page_tokens & (p.page_tokens - 1u)) == 0u;
+  const uint pt_shift = ctz(p.page_tokens);
+  const uint pt_mask = p.page_tokens - 1u;
+
+  for (uint ti = 0u; ti < total_tiles; ++ti) {
+    const uint m_end = tg.meta[1];
+    const uint m_kvh = tg.meta[4];
+    const uint m_full_blocks = tg.meta[5];
+    const uint m_total_valid = tg.meta[6];
+    const uint m_cflag = tg.meta[7];
+    const uint tile_valid_n = min(16u, m_total_valid - ti * 16u);
+    bool tok_valid = (t_local < tile_valid_n);
+    uint my_phys = 0u;
+    uint my_within = 0u;
+    if (tok_valid) {
+      const uint g_idx = ti * 16u + t_local;
+      const uint b_idx = ratio4 ? (g_idx >> 2u) : (g_idx / qsa.ratio);
+      const uint sub_tok = ratio4 ? (g_idx & 3u) : (g_idx - b_idx * qsa.ratio);
+      uint blk;
+      if (b_idx < m_full_blocks) {
+        blk = ((m_cflag & 1u) != 0u)
+                  ? selected[ulong(tg.meta[3]) * ulong(qsa.topk) + ulong(b_idx)]
+                  : b_idx;
+      } else {
+        blk = m_cflag >> 1u;
+      }
+      const uint at = ratio4 ? ((blk << 2u) + sub_tok) : (blk * qsa.ratio + sub_tok);
+      if (at >= m_end) {
+        tok_valid = false;
+      } else {
+        const uint lpage = pt_pow2 ? (at >> pt_shift) : (at / p.page_tokens);
+        my_phys = pages[lpage];
+        if (my_phys == 0xFFFFFFFFu) {
+          tok_valid = false;
+        } else {
+          my_within = pt_pow2 ? (at & pt_mask) : (at - lpage * p.page_tokens);
+        }
+      }
+    }
+    if (v_local == 0u) {
+      tg.col_valid[t_local] = tok_valid ? uchar(1u) : uchar(0u);
+    }
+
+    // 1. Load full K [16, 256] -> tg.buf.kv (Barrier #1).
+    Ops::load_k256(kc, my_phys, my_within, tok_valid, m_kvh, p.key_value_heads,
+                   p.page_tokens, t_local, v_local, tg.buf.kv);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. S_part[sg] = Q_reg [16, 64] @ K^T [64, 16] -> tg.s[sg] (Barrier #2).
+    simdgroup_float8x8 s00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 s01 = s00, s10 = s00, s11 = s00;
+#define QSA_PREFILL_QK_STEP(Q0, Q1, KOFF)                                      \
+  do {                                                                         \
+    QkFragT k0, k1;                                                            \
+    simdgroup_load(k0, &tg.buf.kv[0u * 256u + sg_col + (KOFF)], 256ul,         \
+                   ulong2(0ul, 0ul), true);                                    \
+    simdgroup_load(k1, &tg.buf.kv[8u * 256u + sg_col + (KOFF)], 256ul,         \
+                   ulong2(0ul, 0ul), true);                                    \
+    simdgroup_multiply_accumulate(s00, Q0, k0, s00);                           \
+    simdgroup_multiply_accumulate(s01, Q0, k1, s01);                           \
+    simdgroup_multiply_accumulate(s10, Q1, k0, s10);                           \
+    simdgroup_multiply_accumulate(s11, Q1, k1, s11);                           \
+  } while (0)
+    QSA_PREFILL_QK_STEP(q00, q10, 0u);
+    QSA_PREFILL_QK_STEP(q01, q11, 8u);
+    QSA_PREFILL_QK_STEP(q02, q12, 16u);
+    QSA_PREFILL_QK_STEP(q03, q13, 24u);
+    QSA_PREFILL_QK_STEP(q04, q14, 32u);
+    QSA_PREFILL_QK_STEP(q05, q15, 40u);
+    QSA_PREFILL_QK_STEP(q06, q16, 48u);
+    QSA_PREFILL_QK_STEP(q07, q17, 56u);
+#undef QSA_PREFILL_QK_STEP
+
+    simdgroup_store(s00, &tg.s[sg][0u * 16u + 0u], 16ul, ulong2(0ul, 0ul), false);
+    simdgroup_store(s01, &tg.s[sg][0u * 16u + 8u], 16ul, ulong2(0ul, 0ul), false);
+    simdgroup_store(s10, &tg.s[sg][8u * 16u + 0u], 16ul, ulong2(0ul, 0ul), false);
+    simdgroup_store(s11, &tg.s[sg][8u * 16u + 8u], 16ul, ulong2(0ul, 0ul), false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Overlapped full V [16, 256] load (-> tg.buf.kv_h) + 4-SG parallel
+    //    16-lane warp-reduce FP32 online softmax (tg.s -> tg.p/diag) (Barrier #3).
+    Ops::load_v256(vc, my_phys, my_within, tok_valid, m_kvh, p.key_value_heads,
+                   p.page_tokens, t_local, v_local, tg.buf.kv_h);
+    {
+      const uint m_active_h = tg.meta[0];
+      const uint half_sg = lane >> 4u;
+      const uint col = lane & 15u;
+      bool sg_need_rescale = false;
+      SAGE2_UNROLL
+      for (uint r = 0u; r < 2u; ++r) {
+        const uint row = sg * 4u + r * 2u + half_sg;
+        const bool row_ok = (row < m_active_h);
+        const bool c_valid = row_ok && (tg.col_valid[col] != 0u);
+        const float sv =
+            c_valid ? ((tg.s[0][row * 16u + col] + tg.s[1][row * 16u + col]) +
+                       (tg.s[2][row * 16u + col] + tg.s[3][row * 16u + col]))
+                    : sage2::kNegInf;
+        float tmax = sv;
+        tmax = max(tmax, simd_shuffle_xor(tmax, 8u));
+        tmax = max(tmax, simd_shuffle_xor(tmax, 4u));
+        tmax = max(tmax, simd_shuffle_xor(tmax, 2u));
+        tmax = max(tmax, simd_shuffle_xor(tmax, 1u));
+        const bool has_valid_score = row_ok && (tmax > sage2::kNegInfHalf);
+        const float prev_m = row_ok ? tg.row_m[row] : sage2::kNegInf;
+        const bool is_first = (prev_m <= sage2::kNegInfHalf);
+        const float new_m =
+            has_valid_score ? (is_first ? tmax : max(prev_m, tmax)) : prev_m;
+        const float alpha = (is_first || !has_valid_score)
+                                ? 0.0f
+                                : Ops::exp_score(prev_m - new_m);
+        const half pv_h =
+            c_valid ? half(Ops::exp_score(sv - new_m)) : half(0.0h);
+        float psum = float(pv_h);
+        psum += simd_shuffle_xor(psum, 8u);
+        psum += simd_shuffle_xor(psum, 4u);
+        psum += simd_shuffle_xor(psum, 2u);
+        psum += simd_shuffle_xor(psum, 1u);
+        tg.p[row * 16u + col] = pv_h;
+        if (col == 0u) {
+          if (row_ok) {
+            const float diag_val =
+                (is_first || !has_valid_score) ? 1.0f : alpha;
+            tg.diag[row >> 3u][(row & 7u) * 8u + (row & 7u)] = diag_val;
+            if (has_valid_score) {
+              tg.row_l[row] = fma(tg.row_l[row], alpha, psum);
+              tg.row_m[row] = new_m;
+            }
+            if (!is_first && has_valid_score && (alpha != 1.0f)) {
+              sg_need_rescale = true;
+            }
+          } else {
+            tg.diag[row >> 3u][(row & 7u) * 8u + (row & 7u)] = 1.0f;
+          }
+        }
+      }
+      const uint any_r = simd_any(sg_need_rescale) ? 1u : 0u;
+      if (lane == 0u) {
+        tg.rescale_flags[sg] = any_r;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. Diagonal rescale + full `half8x8 -> float8x8` P@V (Barrier #4).
+    if ((tg.rescale_flags[0] | tg.rescale_flags[1]) != 0u) {
+      simdgroup_float8x8 d_alpha;
+      const simdgroup_float8x8 zm =
+          make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_load(d_alpha, &tg.diag[0][0], 8ul, ulong2(0ul, 0ul), false);
+      simdgroup_multiply_accumulate(o00, d_alpha, o00, zm);
+      simdgroup_multiply_accumulate(o01, d_alpha, o01, zm);
+      simdgroup_multiply_accumulate(o02, d_alpha, o02, zm);
+      simdgroup_multiply_accumulate(o03, d_alpha, o03, zm);
+      simdgroup_multiply_accumulate(o04, d_alpha, o04, zm);
+      simdgroup_multiply_accumulate(o05, d_alpha, o05, zm);
+      simdgroup_multiply_accumulate(o06, d_alpha, o06, zm);
+      simdgroup_multiply_accumulate(o07, d_alpha, o07, zm);
+    }
+    if ((tg.rescale_flags[2] | tg.rescale_flags[3]) != 0u) {
+      simdgroup_float8x8 d_alpha;
+      const simdgroup_float8x8 zm =
+          make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_load(d_alpha, &tg.diag[1][0], 8ul, ulong2(0ul, 0ul), false);
+      simdgroup_multiply_accumulate(o10, d_alpha, o10, zm);
+      simdgroup_multiply_accumulate(o11, d_alpha, o11, zm);
+      simdgroup_multiply_accumulate(o12, d_alpha, o12, zm);
+      simdgroup_multiply_accumulate(o13, d_alpha, o13, zm);
+      simdgroup_multiply_accumulate(o14, d_alpha, o14, zm);
+      simdgroup_multiply_accumulate(o15, d_alpha, o15, zm);
+      simdgroup_multiply_accumulate(o16, d_alpha, o16, zm);
+      simdgroup_multiply_accumulate(o17, d_alpha, o17, zm);
+    }
+
+    simdgroup_half8x8 p00, p01, p10, p11;
+    simdgroup_load(p00, &tg.p[0u * 16u + 0u], 16ul, ulong2(0ul, 0ul), false);
+    simdgroup_load(p01, &tg.p[0u * 16u + 8u], 16ul, ulong2(0ul, 0ul), false);
+    simdgroup_load(p10, &tg.p[8u * 16u + 0u], 16ul, ulong2(0ul, 0ul), false);
+    simdgroup_load(p11, &tg.p[8u * 16u + 8u], 16ul, ulong2(0ul, 0ul), false);
+#define QSA_PREFILL_PV_COL2(O0, O1, VOFF)                                      \
+  do {                                                                         \
+    simdgroup_half8x8 v0, v1;                                                  \
+    simdgroup_load(v0, &tg.buf.kv_h[0u * 256u + sg_col + (VOFF)], 256ul,       \
+                   ulong2(0ul, 0ul), false);                                   \
+    simdgroup_load(v1, &tg.buf.kv_h[8u * 256u + sg_col + (VOFF)], 256ul,       \
+                   ulong2(0ul, 0ul), false);                                   \
+    simdgroup_multiply_accumulate(O0, p00, v0, O0);                            \
+    simdgroup_multiply_accumulate(O0, p01, v1, O0);                            \
+    simdgroup_multiply_accumulate(O1, p10, v0, O1);                            \
+    simdgroup_multiply_accumulate(O1, p11, v1, O1);                            \
+  } while (0)
+    QSA_PREFILL_PV_COL2(o00, o10, 0u);
+    QSA_PREFILL_PV_COL2(o01, o11, 8u);
+    QSA_PREFILL_PV_COL2(o02, o12, 16u);
+    QSA_PREFILL_PV_COL2(o03, o13, 24u);
+    QSA_PREFILL_PV_COL2(o04, o14, 32u);
+    QSA_PREFILL_PV_COL2(o05, o15, 40u);
+    QSA_PREFILL_PV_COL2(o06, o16, 48u);
+    QSA_PREFILL_PV_COL2(o07, o17, 56u);
+#undef QSA_PREFILL_PV_COL2
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Epilogue: normalize by 1/l and apply exact Qwen4 sigmoid output gate.
+  const uint e_active_h = tg.meta[0];
+  const uint e_head0 = tg.meta[2];
+  const uint e_t = tg.meta[3];
+  const bool has_gate = (p.gate_token_stride != 0u && p.gate_head_stride != 0u);
+
+  SAGE2_UNROLL
+  for (uint m8 = 0u; m8 < 2u; ++m8) {
+    const uint row_base = m8 * 8u;
+    if (row_base < e_active_h) {
+      if (m8 == 1u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      if (m8 == 0u) {
+        store_o_row8(o00, o01, o02, o03, o04, o05, o06, o07, sg, tg.buf.out8);
+      } else {
+        store_o_row8(o10, o11, o12, o13, o14, o15, o16, o17, sg, tg.buf.out8);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const uint n_rows_in_half = min(8u, e_active_h - row_base);
+      for (uint r_in_8 = sg; r_in_8 < n_rows_in_half; r_in_8 += 4u) {
+        const uint m = row_base + r_in_8;
+        const uint head = e_head0 + m;
+        const float den = tg.row_l[m];
+        const float inv_den = (den > 0.0f) ? (1.0f / den) : 0.0f;
+        threadgroup const float4 *o_src4 =
+            reinterpret_cast<threadgroup const float4 *>(tg.buf.out8 +
+                                                         r_in_8 * 256u);
+        const float4 r0 = o_src4[lane] * inv_den;
+        const float4 r1 = o_src4[32u + lane] * inv_den;
+        bfloat4 out0, out1;
+        if (has_gate) {
+          device const bfloat *g_row =
+              gate + ulong(e_t) * ulong(p.gate_token_stride) +
+              ulong(head) * ulong(p.gate_head_stride);
+          device const bfloat4 *g4 =
+              reinterpret_cast<device const bfloat4 *>(g_row);
+          const float4 s0 = 1.0f / (1.0f + exp(-float4(g4[lane])));
+          const float4 s1 = 1.0f / (1.0f + exp(-float4(g4[32u + lane])));
+          out0 = bfloat4(float4(bfloat4(r0)) * float4(bfloat4(s0)));
+          out1 = bfloat4(float4(bfloat4(r1)) * float4(bfloat4(s1)));
+        } else {
+          out0 = bfloat4(r0);
+          out1 = bfloat4(r1);
+        }
+        device bfloat4 *dst4 = reinterpret_cast<device bfloat4 *>(
+            out + (ulong(e_t) * ulong(p.query_heads) + ulong(head)) * 256ul);
+        dst4[lane] = out0;
+        dst4[32u + lane] = out1;
+      }
+    }
+  }
+}
+
+} // namespace qsa_rtb
+
+// ============================================================================
+// Qwen4 QSA Prefill Route B NAX-MMA Entry Points
+// ============================================================================
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_index_scores_nax(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *pooled [[buffer(1)]],
+    device float *scores [[buffer(2)]],
+    device const uint *pages [[buffer(3)]],
+    constant QsaIndexScoresNaxParams &p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  threadgroup qsa_rtb::QsaIndexScoresNaxTg tg_mem;
+  const uint max_blocks_clean = p.max_blocks & 0x7FFFFFFFu;
+  if (p.rows == 0u || p.nh != 4u || p.d != 128u || p.ratio == 0u ||
+      max_blocks_clean == 0u) {
+    return;
+  }
+
+  const uint t0 = tg.y * 16u;
+  const uint b0 = tg.x * 64u;
+  if (t0 >= p.rows || b0 >= max_blocks_clean) {
+    return;
+  }
+
+  const uint valid_m = min(16u, p.rows - t0);
+  const uint t_max = t0 + valid_m - 1u;
+  const uint count_max = min(
+      max_blocks_clean,
+      uint((ulong(p.start) + ulong(t_max) + 1ul) / ulong(p.ratio)));
+  if (count_max <= p.topk || b0 >= count_max) {
+    return;
+  }
+
+  const bool mask_evicted = ((p.flags & 1u) != 0u) && (p.page_tokens > 0u);
+  if (mask_evicted && tid < 64u) {
+    const uint blk = b0 + tid;
+    bool ev = false;
+    if (blk < count_max) {
+      const uint lpage =
+          uint((ulong(blk) * ulong(p.ratio)) / ulong(p.page_tokens));
+      ev = (pages[lpage] == 0xFFFFFFFFu);
+    }
+    tg_mem.evicted[tid] = ev ? uchar(1u) : uchar(0u);
+  }
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      16, 32, 32, false, true, false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroup> op_mul;
+  matmul2d<desc_acc, execution_simdgroup> op_acc;
+
+  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tQ_sg(
+      tg_mem.u.qk.q[sg], dextents<int32_t, 2>(32, 16));
+  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tK0(
+      tg_mem.u.qk.k, dextents<int32_t, 2>(32, 32));
+  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tK1(
+      tg_mem.u.qk.k + 32u * 32u, dextents<int32_t, 2>(32, 32));
+
+  auto ct_d0 = op_acc.template get_destination_cooperative_tensor<
+      decltype(tQ_sg), decltype(tK0), float>();
+  auto ct_d1 = op_acc.template get_destination_cooperative_tensor<
+      decltype(tQ_sg), decltype(tK1), float>();
+
+  const uint r_base = tid >> 3u;
+  const uint c4 = tid & 7u;
+
+  SAGE2_NOUNROLL
+  for (uint k_step = 0u; k_step < 4u; ++k_step) {
+    const uint d_off = k_step * 32u;
+    SAGE2_UNROLL
+    for (uint r4 = 0u; r4 < 4u; ++r4) {
+      const uint qh_row = r4 * 16u + r_base;
+      const uint t_loc = qh_row >> 2u;
+      const uint h_loc = qh_row & 3u;
+      threadgroup bfloat4 *q_dst = reinterpret_cast<threadgroup bfloat4 *>(
+          tg_mem.u.qk.q[h_loc] + t_loc * 32u);
+      if (t_loc < valid_m) {
+        device const bfloat4 *q_src = reinterpret_cast<device const bfloat4 *>(
+            query + (ulong(t0 + t_loc) * 4ul + ulong(h_loc)) * 128ul +
+            ulong(d_off));
+        q_dst[c4] = q_src[c4];
+      } else {
+        q_dst[c4] = bfloat4(bfloat(0.0f));
+      }
+
+      const uint b_loc = qh_row;
+      const uint blk = b0 + b_loc;
+      threadgroup bfloat4 *k_dst =
+          reinterpret_cast<threadgroup bfloat4 *>(tg_mem.u.qk.k + b_loc * 32u);
+      if (blk < count_max) {
+        device const bfloat4 *k_src = reinterpret_cast<device const bfloat4 *>(
+            pooled + ulong(blk) * 128ul + ulong(d_off));
+        k_dst[c4] = k_src[c4];
+      } else {
+        k_dst[c4] = bfloat4(bfloat(0.0f));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (k_step == 0u) {
+      op_mul.run(tQ_sg, tK0, ct_d0);
+      op_mul.run(tQ_sg, tK1, ct_d1);
+    } else {
+      op_acc.run(tQ_sg, tK0, ct_d0);
+      op_acc.run(tQ_sg, tK1, ct_d1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const float inv_sqrt_d = 1.0f / precise::sqrt(float(p.d));
+  const bool row_aligned4 = ((max_blocks_clean & 3u) == 0u);
+
+  SAGE2_UNROLL
+  for (uint half_n = 0u; half_n < 2u; ++half_n) {
+    const uint b_half = b0 + half_n * 32u;
+    if (b_half >= count_max) {
+      break;
+    }
+    if (half_n == 1u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    {
+      tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(
+          tg_mem.u.s[sg], dextents<int32_t, 2>(32, 16));
+      if (half_n == 0u) {
+        ct_d0.store(tS);
+      } else {
+        ct_d1.store(tS);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint t_loc = r_base;
+    if (t_loc < valid_m) {
+      const uint t_glob = t0 + t_loc;
+      const uint count_t = min(
+          max_blocks_clean,
+          uint((ulong(p.start) + ulong(t_glob) + 1ul) / ulong(p.ratio)));
+      const uint b_col = b_half + c4 * 4u;
+      if (count_t > p.topk && b_col < count_t) {
+        const uint idx4 = t_loc * 8u + c4;
+        const float4 s0 =
+            reinterpret_cast<const threadgroup float4 *>(tg_mem.u.s[0])[idx4];
+        const float4 s1 =
+            reinterpret_cast<const threadgroup float4 *>(tg_mem.u.s[1])[idx4];
+        const float4 s2 =
+            reinterpret_cast<const threadgroup float4 *>(tg_mem.u.s[2])[idx4];
+        const float4 s3 =
+            reinterpret_cast<const threadgroup float4 *>(tg_mem.u.s[3])[idx4];
+        float4 res = (max(s0, float4(0.0f)) + max(s1, float4(0.0f))) +
+                     (max(s2, float4(0.0f)) + max(s3, float4(0.0f)));
+        res *= inv_sqrt_d;
+        uint4 bits = as_type<uint4>(res);
+        if (mask_evicted) {
+          const uint ev_off = half_n * 32u + c4 * 4u;
+          if (tg_mem.evicted[ev_off + 0u] != 0u) bits.x = 0xFF800000u;
+          if (tg_mem.evicted[ev_off + 1u] != 0u) bits.y = 0xFF800000u;
+          if (tg_mem.evicted[ev_off + 2u] != 0u) bits.z = 0xFF800000u;
+          if (tg_mem.evicted[ev_off + 3u] != 0u) bits.w = 0xFF800000u;
+        }
+        device uint *out_u = reinterpret_cast<device uint *>(
+            scores + ulong(t_glob) * ulong(max_blocks_clean) + ulong(b_col));
+        if (row_aligned4 && ((reinterpret_cast<ulong>(out_u) & 15ul) == 0ul) &&
+            (b_col + 4u <= count_t)) {
+          *reinterpret_cast<device uint4 *>(out_u) = bits;
+        } else {
+          if (b_col + 0u < count_t) out_u[0] = bits.x;
+          if (b_col + 1u < count_t) out_u[1] = bits.y;
+          if (b_col + 2u < count_t) out_u[2] = bits.z;
+          if (b_col + 3u < count_t) out_u[3] = bits.w;
+        }
+      }
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_sparse_attention_prefill_nax_affine4_planar_hd256(
+    device const bfloat *q [[buffer(0)]],
+    device const bfloat *gate [[buffer(1)]],
+    device const uchar *kc [[buffer(2)]],
+    device const uchar *vc [[buffer(3)]],
+    device bfloat *out [[buffer(4)]],
+    device const uint *pages [[buffer(5)]],
+    device const uint *selected [[buffer(6)]],
+    constant PagedAttentionParams &p [[buffer(7)]],
+    constant QsaPrefillNaxParams &qsa [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup qsa_rtb::QsaPrefillNaxTg<2u> tg;
+  qsa_rtb::sparse_attention_prefill_nax_hd256_impl<2u>(
+      q, gate, kc, vc, out, pages, selected, p, qsa, tg, tid, lane, sg, g);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_sparse_attention_prefill_nax_bf16_hd256(
+    device const bfloat *q [[buffer(0)]],
+    device const bfloat *gate [[buffer(1)]],
+    device const uchar *kc [[buffer(2)]],
+    device const uchar *vc [[buffer(3)]],
+    device bfloat *out [[buffer(4)]],
+    device const uint *pages [[buffer(5)]],
+    device const uint *selected [[buffer(6)]],
+    constant PagedAttentionParams &p [[buffer(7)]],
+    constant QsaPrefillNaxParams &qsa [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup qsa_rtb::QsaPrefillNaxTg<0u> tg;
+  qsa_rtb::sparse_attention_prefill_nax_hd256_impl<0u>(
+      q, gate, kc, vc, out, pages, selected, p, qsa, tg, tid, lane, sg, g);
+}

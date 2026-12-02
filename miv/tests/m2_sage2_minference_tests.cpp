@@ -193,6 +193,25 @@ Json test_hardware_probes_and_sram(const MetalContext &ctx,
     sram[fn] = pi.static_threadgroup_memory_bytes;
     max_tptg[fn] = pi.max_threads_per_threadgroup;
   }
+  for (const char *fn : {
+           "qwen4_index_scores_nax",
+           "qwen4_sparse_attention_prefill_nax_affine4_planar_hd256",
+           "qwen4_sparse_attention_prefill_nax_bf16_hd256",
+       }) {
+    const auto pi = ctx.warmup_pipeline(
+        {.key = std::string("m2.qsa.") + fn,
+         .library_key = "m2.sage2",
+         .function_name = fn,
+         .variant = "v1"});
+    require(pi.static_threadgroup_memory_bytes <= sage2_sram_cap,
+            std::string(fn) + " exceeded 15.5 KiB SRAM cap: " +
+                std::to_string(pi.static_threadgroup_memory_bytes));
+    require(pi.max_threads_per_threadgroup >= 128ULL,
+            std::string(fn) + " max_threads_per_threadgroup < 128: " +
+                std::to_string(pi.max_threads_per_threadgroup));
+    sram[fn] = pi.static_threadgroup_memory_bytes;
+    max_tptg[fn] = pi.max_threads_per_threadgroup;
+  }
   for (const U32 wm : {2u}) {
     const U64 need_tptg = U64(wm) * 128ULL;
     for (const bool is_aff4 : {true, false}) {
@@ -1565,6 +1584,494 @@ Json test_wp2_memory_plan_accounting() {
           {"secondary_slot_bytes", plan_off.sage2_kv_workspace_bytes}};
 }
 
+// ============================================================================
+// Test 6: Qwen4 QSA Prefill Route B — `qwen4_index_scores_nax` Parity & Masking
+//   T in {32, 64}, num_blocks in {256, 2048}, with and without evicted pages.
+// ============================================================================
+Json test_qwen4_index_scores_nax(const MetalContext &ctx,
+                                 const std::filesystem::path &libs) {
+  constexpr U32 nh = 4u;
+  constexpr U32 d = 128u;
+  constexpr U32 ratio = 4u;
+  constexpr U32 page_tokens = 64u;
+  const auto ref_of = [](const MetalBuffer &b) {
+    return Ref{&b, 0u, b.size()};
+  };
+
+  Json cases = Json::array();
+  for (const U32 tokens : {32u, 64u}) {
+    for (const U32 num_blocks : {256u, 2048u}) {
+      const U32 max_context = num_blocks * ratio;
+      const U32 topk = (num_blocks >= 2048u) ? 512u : 64u;
+      const U32 start_pos = max_context - tokens;
+      const U32 num_pages = (max_context + page_tokens - 1u) / page_tokens;
+
+      QwenModelConfig cfg = make_cfg(24u, 2u, 256u);
+      cfg.is_qwen4_exp = true;
+      cfg.indexer_n_heads = int(nh);
+      cfg.indexer_head_dim = int(d);
+      cfg.indexer_compress_ratio = int(ratio);
+      cfg.indexer_budget = int(topk * ratio);
+
+      std::vector<std::uint16_t> q_bf16(U64(tokens) * nh * d);
+      std::vector<std::uint16_t> k_bf16(U64(num_blocks) * d);
+      for (U32 t = 0; t < tokens; ++t) {
+        for (U32 h = 0; h < nh; ++h) {
+          for (U32 j = 0; j < d; ++j) {
+            const float v =
+                float(int((t * 37u + h * 19u + j * 13u + 7u) % 251u) - 125) /
+                64.0f;
+            q_bf16[(U64(t) * nh + h) * d + j] = float_to_bf16(v);
+          }
+        }
+      }
+      for (U32 b = 0; b < num_blocks; ++b) {
+        // Modulate block norm so top-512 separation reflects real LLM indexer scores.
+        const float blk_gain =
+            ((b % 17u) == 0u) ? 2.4f : (((b % 5u) == 0u) ? 1.5f : 0.7f);
+        for (U32 j = 0; j < d; ++j) {
+          const float v =
+              blk_gain *
+              float(int((b * 29u + j * 11u + 5u) % 251u) - 125) / 64.0f;
+          k_bf16[U64(b) * d + j] = float_to_bf16(v);
+        }
+      }
+
+      std::vector<U32> pages(num_pages);
+      for (U32 lp = 0; lp < num_pages; ++lp) {
+        // Evict every 7th page (excluding page 0) when mask_evicted is enabled.
+        pages[lp] = ((lp > 0u) && ((lp % 7u) == 3u)) ? 0xFFFFFFFFu : lp;
+      }
+
+      const auto qb = ctx.upload(std::as_bytes(std::span(q_bf16)));
+      const auto kb = ctx.upload(std::as_bytes(std::span(k_bf16)));
+      const auto pb = ctx.upload(std::as_bytes(std::span(pages)));
+
+      for (const bool mask_evicted : {false, true}) {
+        constexpr float kSentinel = 12345.5f;
+        std::vector<float> init_scores(U64(tokens) * num_blocks, kSentinel);
+        auto sb = ctx.upload(std::as_bytes(std::span(init_scores)));
+
+        Encoder enc(ctx, libs, tokens,
+                    "m2.qsa.idx." + std::to_string(tokens) + "." +
+                        std::to_string(num_blocks) + "." +
+                        (mask_evicted ? "ev" : "plain"));
+        emit_qwen4_index_scores_nax(
+            enc, cfg, max_context, tokens, ref_of(qb), ref_of(kb), ref_of(sb),
+            std::nullopt, std::nullopt, mask_evicted ? ref_of(pb) : Ref{},
+            page_tokens, mask_evicted ? 1U : 0U, start_pos);
+        auto prof = enc.finish();
+        exec_profile(ctx, prof);
+
+        const auto gpu_scores = read_f32(sb, U64(tokens) * num_blocks);
+        const double inv_sqrt_d = 1.0 / std::sqrt(double(d));
+        double dot = 0.0, ng = 0.0, nr = 0.0, max_abs = 0.0;
+        U64 evicted_checked = 0;
+        double min_recall = 1.0;
+
+        for (U32 t = 0; t < tokens; ++t) {
+          const U32 count_t = (start_pos + t + 1u) / ratio;
+          require(count_t > topk && count_t <= num_blocks,
+                  "Unexpected QSA index test count_t");
+          std::vector<std::pair<float, U32>> ref_row(count_t);
+          std::vector<std::pair<float, U32>> gpu_row(count_t);
+
+          for (U32 b = 0; b < num_blocks; ++b) {
+            const float gv = gpu_scores[U64(t) * num_blocks + b];
+            if (b >= count_t) {
+              require(gv == kSentinel,
+                      "qwen4_index_scores_nax overwrote causal tail b >= count_t");
+              continue;
+            }
+            const U32 lpage = (b * ratio) / page_tokens;
+            const bool is_ev = mask_evicted && (pages[lpage] == 0xFFFFFFFFu);
+            if (is_ev) {
+              U32 gbits = 0u;
+              std::memcpy(&gbits, &gv, sizeof(U32));
+              require(gbits == 0xFF800000u && std::isinf(gv) && gv < 0.0f,
+                      "Evicted block was not strictly -INFINITY (0xFF800000u)");
+              ++evicted_checked;
+              ref_row[b] = {-INFINITY, b};
+              gpu_row[b] = {gv, b};
+              continue;
+            }
+            double sum = 0.0;
+            for (U32 h = 0; h < nh; ++h) {
+              double hd_dot = 0.0;
+              for (U32 j = 0; j < d; ++j) {
+                hd_dot += double(bf16_to_float(q_bf16[(U64(t) * nh + h) * d + j])) *
+                          double(bf16_to_float(k_bf16[U64(b) * d + j]));
+              }
+              if (hd_dot > 0.0) {
+                sum += hd_dot;
+              }
+            }
+            const double rv = sum * inv_sqrt_d;
+            require(std::isfinite(gv), "qwen4_index_scores_nax produced non-finite score");
+            dot += double(gv) * rv;
+            ng += double(gv) * double(gv);
+            nr += rv * rv;
+            max_abs = std::max(max_abs, std::abs(double(gv) - rv));
+            ref_row[b] = {float(rv), b};
+            gpu_row[b] = {gv, b};
+          }
+
+          if (num_blocks >= 2048u) {
+            auto cmp = [](const std::pair<float, U32> &a,
+                          const std::pair<float, U32> &b) {
+              if (a.first != b.first) return a.first > b.first;
+              return a.second > b.second;
+            };
+            std::partial_sort(ref_row.begin(), ref_row.begin() + topk,
+                              ref_row.end(), cmp);
+            std::partial_sort(gpu_row.begin(), gpu_row.begin() + topk,
+                              gpu_row.end(), cmp);
+            std::vector<U32> ref_ids(topk), gpu_ids(topk);
+            for (U32 i = 0; i < topk; ++i) {
+              ref_ids[i] = ref_row[i].second;
+              gpu_ids[i] = gpu_row[i].second;
+            }
+            std::sort(ref_ids.begin(), ref_ids.end());
+            std::sort(gpu_ids.begin(), gpu_ids.end());
+            U32 hit = 0u;
+            std::size_t ia = 0, ib = 0;
+            while (ia < topk && ib < topk) {
+              if (ref_ids[ia] == gpu_ids[ib]) {
+                ++hit;
+                ++ia;
+                ++ib;
+              } else if (ref_ids[ia] < gpu_ids[ib]) {
+                ++ia;
+              } else {
+                ++ib;
+              }
+            }
+            min_recall = std::min(min_recall, double(hit) / double(topk));
+          }
+        }
+
+        const double cos_sim =
+            (ng > 0.0 && nr > 0.0) ? (dot / std::sqrt(ng * nr)) : 1.0;
+        require(cos_sim >= 0.9999,
+                "qwen4_index_scores_nax cos_sim < 0.9999: " +
+                    std::to_string(cos_sim));
+        if (mask_evicted) {
+          require(evicted_checked > 0u, "No evicted blocks checked");
+        }
+        if (num_blocks >= 2048u) {
+          require(min_recall >= 0.995,
+                  "qwen4_index_scores_nax top-512 recall < 99.5%: " +
+                      std::to_string(min_recall));
+        }
+
+        cases.push_back({{"tokens", tokens},
+                         {"num_blocks", num_blocks},
+                         {"mask_evicted", mask_evicted},
+                         {"cos_sim", cos_sim},
+                         {"max_abs", max_abs},
+                         {"evicted_checked", evicted_checked},
+                         {"top512_min_recall", min_recall}});
+      }
+    }
+  }
+  return cases;
+}
+
+// ============================================================================
+// Test 7: Qwen4 QSA Prefill Route B —
+//   `qwen4_sparse_attention_prefill_nax_{affine4_planar,bf16}_hd256` Parity
+//   T = 32, pos = 2048, qh = 24, kvh = 2, hd = 256, ratio = 4, topk = 512.
+// ============================================================================
+Json test_qwen4_sparse_attention_prefill_nax_hd256(
+    const MetalContext &ctx, const std::filesystem::path &libs) {
+  constexpr U32 tokens = 32u;
+  constexpr U32 start_pos = 2048u;
+  constexpr U32 qh = 24u;
+  constexpr U32 kvh = 2u;
+  constexpr U32 hd = 256u;
+  constexpr U32 ratio = 4u;
+  constexpr U32 topk = 512u;
+  constexpr U32 page_tokens = 64u;
+  constexpr U32 total_kv = start_pos + tokens; // 2080 (complete = 512..520)
+  constexpr U32 pages = (total_kv + page_tokens - 1u) / page_tokens; // 33
+  constexpr U32 q_stride = qh * hd * 2u;
+  constexpr U32 kv_width = kvh * hd;
+  constexpr U32 repeat = qh / kvh;
+
+  QwenModelConfig cfg = make_cfg(qh, kvh, hd);
+  cfg.is_qwen4_exp = true;
+  cfg.indexer_n_heads = 4;
+  cfg.indexer_head_dim = 128;
+  cfg.indexer_compress_ratio = int(ratio);
+  cfg.indexer_budget = int(topk * ratio);
+
+  std::vector<U32> page_table(pages);
+  std::iota(page_table.begin(), page_table.end(), 0u);
+  std::reverse(page_table.begin(), page_table.end());
+
+  std::vector<std::uint16_t> query(U64(tokens) * q_stride);
+  for (U32 t = 0; t < tokens; ++t) {
+    for (U32 h = 0; h < qh; ++h) {
+      const U64 base = U64(t) * q_stride + U64(h) * 2u * hd;
+      for (U32 d = 0; d < hd; ++d) {
+        const float qv =
+            float(int((t * 17u + h * 29u + d * 13u + 7u) % 251u) - 125) / 80.0f;
+        const float gv =
+            float(int((t * 11u + h * 19u + d * 5u + 3u) % 211u) - 105) / 100.0f;
+        query[base + d] = float_to_bf16(qv);
+        query[base + hd + d] = float_to_bf16(gv);
+      }
+    }
+  }
+
+  std::vector<std::uint16_t> raw_k(U64(total_kv) * kv_width);
+  std::vector<std::uint16_t> raw_v(U64(total_kv) * kv_width);
+  for (U32 pos = 0; pos < total_kv; ++pos) {
+    for (U32 h = 0; h < kvh; ++h) {
+      const U64 base = (U64(pos) * kvh + h) * hd;
+      for (U32 d = 0; d < hd; ++d) {
+        const float kv =
+            float(int((pos * 23u + h * 37u + d * 11u + 19u) % 251u) - 125) /
+            96.0f;
+        const float vv =
+            0.35f * std::sin(0.05f * float(d) + 0.2f * float(pos & 31u)) +
+            float(int((pos * 13u + h * 41u + d * 7u + 29u) % 251u) - 125) /
+                140.0f;
+        raw_k[base + d] = float_to_bf16(kv);
+        raw_v[base + d] = float_to_bf16(vv);
+      }
+    }
+  }
+
+  // Build valid ascending sparse block selections for every token t.
+  std::vector<U32> selected(U64(tokens) * topk, 0u);
+  for (U32 t = 0; t < tokens; ++t) {
+    const U32 end = start_pos + t + 1u;
+    const U32 complete = end / ratio;
+    if (complete > topk) {
+      const U32 skip = complete - topk;
+      for (U32 i = 0; i < topk; ++i) {
+        // Keep sinks (0..3) and drop blocks near (4 + (t % skip)) so every row
+        // has a distinct sparse selection within [0, complete).
+        const U32 blk = (i < 4u) ? i : (i + skip);
+        selected[U64(t) * topk + i] = blk;
+      }
+    } else {
+      for (U32 i = 0; i < topk; ++i) {
+        selected[U64(t) * topk + i] = i;
+      }
+    }
+  }
+
+  const auto ref_of = [](const MetalBuffer &b) {
+    return Ref{&b, 0u, b.size()};
+  };
+  const auto qb = ctx.upload(std::as_bytes(std::span(query)));
+  const auto ptb = ctx.upload(std::as_bytes(std::span(page_table)));
+  const auto selb = ctx.upload(std::as_bytes(std::span(selected)));
+  const U64 out_elems = U64(tokens) * qh * hd;
+
+  auto f16_bits_to_float = [](std::uint16_t h) -> float {
+    const U32 s = (U32(h) & 0x8000u) << 16u;
+    const U32 e = (U32(h) >> 10u) & 0x1Fu;
+    const U32 m = U32(h) & 0x3FFu;
+    U32 f = 0u;
+    if (e == 0u) {
+      if (m != 0u) {
+        int exp = -14;
+        U32 mant = m;
+        while ((mant & 0x400u) == 0u) {
+          mant <<= 1u;
+          --exp;
+        }
+        mant &= 0x3FFu;
+        f = s | (U32(exp + 127) << 23u) | (mant << 13u);
+      } else {
+        f = s;
+      }
+    } else if (e == 31u) {
+      f = s | 0x7F800000u | (m << 13u);
+    } else {
+      f = s | ((e + 112u) << 23u) | (m << 13u);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &f, sizeof(float));
+    return out;
+  };
+
+  auto dequant_affine4_planar =
+      [&](const std::vector<std::byte> &raw, U32 phys, U32 within, U32 kvh_i,
+          std::array<float, hd> &dst) {
+        const U64 head_codes = U64(page_tokens) * 128ull;
+        const U64 head_bytes = head_codes + U64(page_tokens) * 16ull + 32ull;
+        const U64 page_bytes = U64(kvh) * head_bytes;
+        const auto *page_ptr =
+            reinterpret_cast<const std::uint8_t *>(raw.data()) +
+            U64(phys) * page_bytes;
+        const auto *codes = page_ptr + U64(kvh_i) * head_codes;
+        const auto *meta_u16 = reinterpret_cast<const std::uint16_t *>(
+            page_ptr + U64(kvh) * head_codes +
+            (U64(kvh_i) * page_tokens + within) * 16ull);
+        for (U32 grp = 0; grp < 2u; ++grp) {
+          const float sc = f16_bits_to_float(meta_u16[grp]);
+          const float zr = f16_bits_to_float(meta_u16[4u + grp]);
+          const auto *row_c = codes + (U64(grp) * page_tokens + within) * 64ull;
+          for (U32 j = 0; j < 128u; ++j) {
+            const U32 nib = (U32(row_c[j >> 1u]) >> ((j & 1u) * 4u)) & 15u;
+            dst[grp * 128u + j] = sc * float(nib) + zr;
+          }
+        }
+      };
+
+  Json results = Json::object();
+  for (const U32 kv_mode : {0u, 2u}) {
+    const bool is_aff4 = (kv_mode == 2u);
+    std::optional<MetalBuffer> kb_storage, vb_storage;
+    std::vector<float> ref_k_f32(U64(total_kv) * kv_width);
+    std::vector<float> ref_v_f32(U64(total_kv) * kv_width);
+
+    if (!is_aff4) {
+      std::vector<std::uint16_t> paged_k(U64(pages) * page_tokens * kv_width,
+                                         0u);
+      std::vector<std::uint16_t> paged_v(paged_k.size(), 0u);
+      for (U32 pos = 0; pos < total_kv; ++pos) {
+        const U64 phys = U64(page_table[pos / page_tokens]) * page_tokens +
+                         (pos % page_tokens);
+        std::copy_n(raw_k.begin() + U64(pos) * kv_width, kv_width,
+                    paged_k.begin() + phys * kv_width);
+        std::copy_n(raw_v.begin() + U64(pos) * kv_width, kv_width,
+                    paged_v.begin() + phys * kv_width);
+      }
+      kb_storage.emplace(ctx.upload(std::as_bytes(std::span(paged_k))));
+      vb_storage.emplace(ctx.upload(std::as_bytes(std::span(paged_v))));
+      for (std::size_t i = 0; i < raw_k.size(); ++i) {
+        ref_k_f32[i] = bf16_to_float(raw_k[i]);
+        ref_v_f32[i] = bf16_to_float(raw_v[i]);
+      }
+    } else {
+      const U64 pbytes = affine4_page_bytes(page_tokens, kvh, hd);
+      kb_storage.emplace(ctx.make_buffer(U64(pages) * pbytes));
+      vb_storage.emplace(ctx.make_buffer(U64(pages) * pbytes));
+      const auto k_in = ctx.upload(std::as_bytes(std::span(raw_k)));
+      const auto v_in = ctx.upload(std::as_bytes(std::span(raw_v)));
+      const auto app_params =
+          words({qh, kvh, hd, total_kv, 0u, pages * page_tokens, page_tokens,
+                 pages, q_stride, hd * 2u, kv_width, kv_width, q_stride,
+                 hd * 2u});
+      Encoder enc_app(ctx, libs, total_kv, "m2.qsa.prefill.aff4.append");
+      emit_paged_kv_append_affine4_g128(enc_app, cfg, total_kv, ref_of(k_in),
+                                        ref_of(v_in), ref_of(*kb_storage),
+                                        ref_of(*vb_storage), ref_of(ptb),
+                                        app_params);
+      auto prof_app = enc_app.finish();
+      exec_profile(ctx, prof_app);
+
+      const auto k_raw = kb_storage->read(0, kb_storage->size());
+      const auto v_raw = vb_storage->read(0, vb_storage->size());
+      for (U32 pos = 0; pos < total_kv; ++pos) {
+        const U32 phys = page_table[pos / page_tokens];
+        const U32 within = pos % page_tokens;
+        for (U32 h = 0; h < kvh; ++h) {
+          std::array<float, hd> kv_vec{}, vv_vec{};
+          dequant_affine4_planar(k_raw, phys, within, h, kv_vec);
+          dequant_affine4_planar(v_raw, phys, within, h, vv_vec);
+          const U64 base = (U64(pos) * kvh + h) * hd;
+          std::copy(kv_vec.begin(), kv_vec.end(), ref_k_f32.begin() + base);
+          std::copy(vv_vec.begin(), vv_vec.end(), ref_v_f32.begin() + base);
+        }
+      }
+    }
+
+    auto out_buf = ctx.make_buffer(out_elems * 2ULL);
+    const auto params = words({qh, kvh, hd, tokens, start_pos,
+                               pages * page_tokens, page_tokens, pages,
+                               q_stride, hd * 2u, kv_width, kv_width, q_stride,
+                               hd * 2u});
+    Encoder enc(ctx, libs, tokens,
+                is_aff4 ? "m2.qsa.prefill.aff4" : "m2.qsa.prefill.bf16");
+    emit_qwen4_sparse_attention_prefill_nax_hd256(
+        enc, cfg, tokens, kv_mode, ref_of(qb), sub(ref_of(qb), hd * 2u),
+        ref_of(*kb_storage), ref_of(*vb_storage), ref_of(out_buf), ref_of(ptb),
+        ref_of(selb), params);
+    auto prof = enc.finish();
+    exec_profile(ctx, prof);
+    const auto gpu_bits = read_u16(out_buf, out_elems);
+
+    // Exact FP64 CPU reference over the exact selected blocks + causal tail.
+    std::vector<float> cpu_ref(out_elems, 0.0f);
+    for (U32 t = 0; t < tokens; ++t) {
+      const U32 end = start_pos + t + 1u;
+      const U32 complete = end / ratio;
+      const U32 tail = end % ratio;
+      const bool is_sparse = (complete > topk);
+      const U32 full_blocks = is_sparse ? topk : complete;
+      std::vector<U32> kv_positions;
+      kv_positions.reserve(full_blocks * ratio + tail);
+      for (U32 bi = 0; bi < full_blocks; ++bi) {
+        const U32 blk = is_sparse ? selected[U64(t) * topk + bi] : bi;
+        for (U32 k = 0; k < ratio; ++k) {
+          kv_positions.push_back(blk * ratio + k);
+        }
+      }
+      for (U32 k = 0; k < tail; ++k) {
+        kv_positions.push_back(complete * ratio + k);
+      }
+
+      for (U32 h = 0; h < qh; ++h) {
+        const U32 kvh_i = h / repeat;
+        const U64 qb_off = U64(t) * q_stride + U64(h) * 2u * hd;
+        const U64 gb_off = qb_off + hd;
+        const U64 ob_off = (U64(t) * qh + h) * hd;
+        std::vector<double> sc(kv_positions.size());
+        double mx = -INFINITY;
+        for (std::size_t idx = 0; idx < kv_positions.size(); ++idx) {
+          const U32 pos = kv_positions[idx];
+          const U64 kb_off = (U64(pos) * kvh + kvh_i) * hd;
+          double dot = 0.0;
+          for (U32 d = 0; d < hd; ++d) {
+            dot += double(bf16_to_float(query[qb_off + d])) *
+                   double(ref_k_f32[kb_off + d]);
+          }
+          sc[idx] = dot / 16.0;
+          mx = std::max(mx, sc[idx]);
+        }
+        double denom = 0.0;
+        std::array<double, hd> acc{};
+        for (std::size_t idx = 0; idx < kv_positions.size(); ++idx) {
+          const double w = std::exp(sc[idx] - mx);
+          denom += w;
+          const U32 pos = kv_positions[idx];
+          const U64 vb_off = (U64(pos) * kvh + kvh_i) * hd;
+          for (U32 d = 0; d < hd; ++d) {
+            acc[d] += w * double(ref_v_f32[vb_off + d]);
+          }
+        }
+        for (U32 d = 0; d < hd; ++d) {
+          const double g = bf16_to_float(query[gb_off + d]);
+          const double sig = 1.0 / (1.0 + std::exp(-g));
+          cpu_ref[ob_off + d] = float((acc[d] / denom) * sig);
+        }
+      }
+    }
+
+    const auto m = compare_bf16_vs_f32(gpu_bits, cpu_ref);
+    const std::string tag = is_aff4 ? "affine4_planar" : "bf16";
+    require(m.non_finite == 0u,
+            "qwen4_sparse_attention_prefill_nax_" + tag +
+                "_hd256 produced non-finite values");
+    require(m.cos_sim >= 0.9995 && m.max_abs <= 1e-2,
+            "qwen4_sparse_attention_prefill_nax_" + tag +
+                "_hd256 parity failed: cos_sim=" + std::to_string(m.cos_sim) +
+                " max_abs=" + std::to_string(m.max_abs));
+    results[tag] = {{"kernel", prof.attention_kernel},
+                    {"cos_sim", m.cos_sim},
+                    {"max_abs", m.max_abs},
+                    {"rel_l2", m.rel_l2},
+                    {"non_finite", m.non_finite}};
+  }
+  return results;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1604,6 +2111,9 @@ int main(int argc, char **argv) {
         test_minference_reusable_profile_patch(ctx, libs);
     report["wide_span_cacheblend"] =
         test_minference_wide_span_cacheblend(ctx, libs);
+    report["qwen4_index_scores_nax"] = test_qwen4_index_scores_nax(ctx, libs);
+    report["qwen4_sparse_attention_prefill_nax_hd256"] =
+        test_qwen4_sparse_attention_prefill_nax_hd256(ctx, libs);
 
     report["passed"] = true;
     std::cout << report.dump(2) << '\n';

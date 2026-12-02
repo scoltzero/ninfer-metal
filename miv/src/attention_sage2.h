@@ -539,4 +539,105 @@ inline void emit_paged_flash_prefill_sage2(
                          use_active_kv_pos);
 }
 
+// ============================================================================
+// Task 3: Qwen4 QSA Prefill Route B NAX-MMA Host Helpers
+//   (`omlx_m5_attention_sage2.metallib`, library key "attention_sage2")
+// ============================================================================
+inline constexpr const char *kQwen4IndexScoresNaxKernel =
+    "qwen4_index_scores_nax";
+
+inline const char *qwen4_sparse_attention_prefill_nax_kernel_name(U32 kv_mode) {
+  if (kv_mode == 2U) {
+    return "qwen4_sparse_attention_prefill_nax_affine4_planar_hd256";
+  }
+  if (kv_mode == 0U) {
+    return "qwen4_sparse_attention_prefill_nax_bf16_hd256";
+  }
+  return nullptr;
+}
+
+inline U64 emit_qwen4_index_scores_nax(
+    Encoder &e, const QwenModelConfig &config, U32 max_context, U32 t,
+    Ref index_query, Ref pooled, Ref index_scores,
+    std::optional<U32> tw = std::nullopt,
+    std::optional<U32> pw = std::nullopt,
+    Ref page_table = {}, U32 page_tokens = 64U, U32 flags = 0U,
+    U32 start_pos = 0U, U32 active_blocks_override = 0U) {
+  const U32 nh = U32(config.indexer_n_heads);
+  const U32 d = U32(config.indexer_head_dim);
+  const U32 ratio = U32(config.indexer_compress_ratio);
+  const U32 budget = U32(config.indexer_budget);
+  if (nh != 4U || d != 128U || ratio == 0U) {
+    throw std::invalid_argument(
+        "qwen4_index_scores_nax requires indexer_n_heads==4, indexer_head_dim==128");
+  }
+  if ((flags & 1U) != 0U &&
+      (page_table.buffer == nullptr || page_tokens == 0U)) {
+    throw std::invalid_argument(
+        "qwen4_index_scores_nax evicted-page mask requires valid page_table and page_tokens");
+  }
+  const U32 topk = budget / ratio;
+  const U32 max_blocks = std::max<U32>(1U, max_context / ratio);
+  const U32 env = e.profile.context_envelope;
+  const U32 active_blocks =
+      (active_blocks_override > 0U)
+          ? std::min<U32>(max_blocks, active_blocks_override)
+          : ((env > 0U && env < max_context)
+                 ? std::min<U32>(max_blocks,
+                                 std::max<U32>(1U, (env + ratio - 1U) / ratio))
+                 : max_blocks);
+  const U32 m_tiles = std::max<U32>(1U, (t + 15U) / 16U);
+  const U32 n_tiles = std::max<U32>(1U, (active_blocks + 63U) / 64U);
+  const Ref pages_binding =
+      (page_table.buffer != nullptr) ? page_table : pooled;
+
+  const auto params = words({t, start_pos, nh, d, ratio, topk, max_blocks,
+                             page_tokens, flags, 0U});
+  auto &cmd = e.emit("attention_sage2", kQwen4IndexScoresNaxKernel,
+                     {.width = U64(n_tiles) * 128ULL, .height = U64(m_tiles)},
+                     {.width = 128U},
+                     {index_query, pooled, index_scores, pages_binding});
+  e.profile.used_sage2 = true;
+  return e.dynamic(cmd, 4, params, tw, pw);
+}
+
+inline U64 emit_qwen4_sparse_attention_prefill_nax_hd256(
+    Encoder &e, const QwenModelConfig &c, U32 t, U32 kv_mode, Ref q_ref,
+    Ref gate_ref, Ref state_k, Ref state_v, Ref mix_ref, Ref table_ref,
+    Ref selected_ref, std::vector<std::byte> params,
+    std::optional<U32> tok_word = std::nullopt,
+    std::optional<U32> pos_word = std::nullopt,
+    bool use_active_kv_pos = false) {
+  const char *fn = qwen4_sparse_attention_prefill_nax_kernel_name(kv_mode);
+  if (fn == nullptr || c.head_dim != 256 || c.num_key_value_heads == 0 ||
+      (c.num_attention_heads % c.num_key_value_heads) != 0) {
+    throw std::invalid_argument(
+        "qwen4_sparse_attention_prefill_nax_hd256 requires hd256 and kv_mode in {0, 2}");
+  }
+  const U32 qh = U32(c.num_attention_heads);
+  const U32 kvh = U32(c.num_key_value_heads);
+  const U32 gqa = qh / kvh;
+  const U32 tgs_per_kv = (gqa + 11U) / 12U;
+  const U32 tgs_per_tok = kvh * tgs_per_kv;
+  const U32 ratio = U32(c.indexer_compress_ratio);
+  const U32 topk = U32(c.indexer_budget / c.indexer_compress_ratio);
+  const Ref gate_binding = (gate_ref.buffer != nullptr) ? gate_ref : q_ref;
+  const Ref sel_binding =
+      (selected_ref.buffer != nullptr) ? selected_ref : table_ref;
+
+  auto &att = e.emit(
+      "attention_sage2", fn,
+      {.width = 128U, .height = U64(std::max<U32>(1U, t)) * U64(tgs_per_tok)},
+      {.width = 128U},
+      {q_ref, gate_binding, state_k, state_v, mix_ref, table_ref, sel_binding});
+  const U64 param_off = dynamic_attn_pos(e, att, 7, std::move(params), tok_word,
+                                         pos_word, use_active_kv_pos);
+  e.constant(att, 8, words({ratio, topk, kv_mode, 0U}));
+  e.profile.attention_kernel = fn;
+  e.profile.attention_grid = att.grid;
+  e.profile.attention_merge_kernel.clear();
+  e.profile.used_sage2 = true;
+  return param_off;
+}
+
 } // namespace omlx::m5::detail::forward
