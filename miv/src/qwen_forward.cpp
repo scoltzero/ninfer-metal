@@ -7847,6 +7847,43 @@ public:
                     "legacy_route_v1", {}, false, explicit_t);
   }
 
+  void emit_colocated_moe_swiglu_fallback(Encoder &e,
+                                          const MaterializedWeightView &gw,
+                                          const MaterializedWeightView &uw,
+                                          Ref x,
+                                          std::optional<U32> explicit_t = {}) {
+    const U32 num_exp = U32(config.num_experts);
+    const U32 top_k = U32(config.num_experts_per_token);
+    const U32 t = explicit_t.value_or(e.profile.capacity);
+    const auto up_params =
+        words({num_exp, top_k, f, h, U32(gw.padded_k), t, 0U, 0U});
+    const std::optional<U32> tok_w5 =
+        explicit_t.has_value() ? std::optional<U32>{} : std::optional<U32>{5U};
+    Ref eff_in = x;
+    if (gw.has_fwht64()) {
+      detail::forward::emit_fwht64_bf16(e, x, fwht_scratch, h, explicit_t);
+      eff_in = fwht_scratch;
+    }
+    const MetalDispatchSize up_grid{
+        .width = U64(t) * top_k * ((f + 15U) / 16U) * 128U};
+    const std::string up_tag =
+        std::string((gw.format == "mivfp4_e2m1_g64_s16_v1") ? "e2m1" : "gauss") +
+        "_coloc";
+    const Ref gw_c = moe_mivfp4_codes_plane(gw);
+    const Ref gw_ms = moe_mivfp4_ms_plane(gw);
+    auto &d1 = e.emit(
+        "moe", "omlx_m5_mivfp4_" + up_tag + "_moe_w4a16_swiglu_grouped",
+        up_grid, {.width = 128U},
+        {eff_in, route_ids, gw_c, gw_ms, gw_c, gw_ms, product});
+    e.dynamic(d1, 7, up_params, tok_w5);
+    e.record_weight(gw, f, h, "grouped_a16", "fused_mivfp4_swiglu_v1",
+                    "expert_candidate_unqualified", "legacy_route_v1", {},
+                    false, explicit_t);
+    e.record_weight(uw, f, h, "grouped_a16", "fused_mivfp4_swiglu_v1",
+                    "expert_candidate_unqualified", "legacy_route_v1", {},
+                    false, explicit_t);
+  }
+
   bool can_moe_nax_for(const Block &block, U32 t,
                        std::optional<U32> explicit_t = {}) const {
     if (moe_override || !moe_nax_ws.active || t > moe_nax_ws.max_t ||
@@ -7875,6 +7912,7 @@ public:
         (speculative_enabled ||
          linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
          is_moe_mivfp4_pretiled_layout(gw.layout) ||
+         is_moe_mivfp4_colocated_layout(gw.layout) ||
          explicit_t.value_or(0U) >= 2U || has_moe_min_env);
     const U32 eff_moe_min_t =
         has_moe_min_env
@@ -7945,6 +7983,7 @@ public:
         (speculative_enabled ||
          linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
          is_moe_mivfp4_pretiled_layout(gw.layout) ||
+         is_moe_mivfp4_colocated_layout(gw.layout) ||
          explicit_t.value_or(0U) >= 2U || has_moe_min_env);
     const U32 eff_moe_min_t =
         has_moe_min_env
@@ -8024,26 +8063,30 @@ public:
       return true;
     }
 
+    const bool coloc_miv = is_moe_mivfp4_colocated_pair(gw, uw);
     if (is_moe_mivfp4_format(gw.format) && is_moe_mivfp4_format(dw.format) &&
-        gw.layout == uw.layout &&
-        (is_moe_mivfp4_untiled_layout(gw.layout) ||
+        (coloc_miv || gw.layout == uw.layout) &&
+        (coloc_miv || is_moe_mivfp4_untiled_layout(gw.layout) ||
          is_moe_mivfp4_pretiled_layout(gw.layout)) &&
         (is_moe_mivfp4_untiled_layout(dw.layout) ||
          is_moe_mivfp4_pretiled_layout(dw.layout))) {
       const Ref eff_in = ensure_moe_in();
       const std::string up_tag =
           std::string((gw.format == "mivfp4_e2m1_g64_s16_v1") ? "e2m1" : "gauss") +
-          (is_moe_mivfp4_pretiled_layout(gw.layout) ? "_pretiled" : "");
+          (coloc_miv ? "_coloc"
+                     : (is_moe_mivfp4_pretiled_layout(gw.layout) ? "_pretiled" : ""));
       const std::string down_tag =
           std::string((dw.format == "mivfp4_e2m1_g64_s16_v1") ? "e2m1" : "gauss") +
           (is_moe_mivfp4_pretiled_layout(dw.layout) ? "_pretiled" : "");
+      const Ref gw_c = moe_mivfp4_codes_plane(gw);
+      const Ref gw_ms = moe_mivfp4_ms_plane(gw);
+      const Ref uw_c = coloc_miv ? gw_c : moe_mivfp4_codes_plane(uw);
+      const Ref uw_ms = coloc_miv ? gw_ms : moe_mivfp4_ms_plane(uw);
       auto &d1 = e.emit(
           "moe",
           "omlx_m5_mivfp4_" + up_tag + "_moe_w4a16_swiglu_grouped",
           up_grid, up_threads,
-          {eff_in, route_ids, moe_mivfp4_codes_plane(gw),
-           moe_mivfp4_ms_plane(gw), moe_mivfp4_codes_plane(uw),
-           moe_mivfp4_ms_plane(uw), product});
+          {eff_in, route_ids, gw_c, gw_ms, uw_c, uw_ms, product});
       e.dynamic(d1, 7, up_params, tok_w5);
       e.record_weight(gw, f, h, "grouped_a16", "fused_mivfp4_swiglu_v1",
                       "expert_candidate_unqualified", "legacy_route_v1", {},
@@ -9173,11 +9216,15 @@ public:
     if (!try_fused_moe_ffn(e, block, wrote_expert_output, reduced_dst,
                            fuse_router_nax ? router : Ref{}, explicit_t,
                            verify, input_is_a8, input_is_a4)) {
-      expert_linear(e, block.get("moe_expert_gate"), norm, gate, f, h, false,
-                    explicit_t);
-      expert_linear(e, block.get("moe_expert_up"), norm, up, f, h, false,
-                    explicit_t);
-      swiglu(e, t * top_k, f, explicit_t);
+      const auto &gw = block.get("moe_expert_gate");
+      const auto &uw = block.get("moe_expert_up");
+      if (is_moe_mivfp4_colocated_pair(gw, uw)) {
+        emit_colocated_moe_swiglu_fallback(e, gw, uw, norm, explicit_t);
+      } else {
+        expert_linear(e, gw, norm, gate, f, h, false, explicit_t);
+        expert_linear(e, uw, norm, up, f, h, false, explicit_t);
+        swiglu(e, t * top_k, f, explicit_t);
+      }
       if (block.get("moe_expert_down").has_fwht64()) {
         detail::forward::emit_fwht64_bf16(e, product, product, f, explicit_t,
                                           top_k);
@@ -13843,9 +13890,15 @@ public:
     if (!try_fused_moe_ffn(e, block, wrote_expert_output, reduced_dst,
                            fuse_router_nax ? router : Ref{}, std::nullopt,
                            /*verify=*/false, use_w4a8, use_w4a4)) {
-      expert_linear(e, block.get("moe_expert_gate"), norm, gate, f, h, false);
-      expert_linear(e, block.get("moe_expert_up"), norm, up, f, h, false);
-      swiglu(e, chunk_t * top_k, f);
+      const auto &gw = block.get("moe_expert_gate");
+      const auto &uw = block.get("moe_expert_up");
+      if (is_moe_mivfp4_colocated_pair(gw, uw)) {
+        emit_colocated_moe_swiglu_fallback(e, gw, uw, norm);
+      } else {
+        expert_linear(e, gw, norm, gate, f, h, false);
+        expert_linear(e, uw, norm, up, f, h, false);
+        swiglu(e, chunk_t * top_k, f);
+      }
       if (block.get("moe_expert_down").has_fwht64()) {
         detail::forward::emit_fwht64_bf16(e, product, product, f, std::nullopt,
                                           top_k);

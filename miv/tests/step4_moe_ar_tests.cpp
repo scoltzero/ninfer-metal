@@ -1,4 +1,5 @@
 #include "omlx_m5/artifact.h"
+#include "omlx_m5/dispatch.h"
 #include "omlx_m5/engine.h"
 #include "omlx_m5/execution_contract.h"
 #include "omlx_m5/kv_page_pool.h"
@@ -186,6 +187,10 @@ Json test_pso_sram_and_moe_schedulers(const MetalContext &ctx,
                   256);
   (void)check_pso("mlp", "omlx_m5_moe_topk_shared_combine", 0, 128);
   (void)check_pso("moe", "omlx_m5_mxfp4_moe_w4a16_swiglu_grouped", 0, 128);
+  (void)check_pso("moe", "omlx_m5_mivfp4_gauss_coloc_moe_w4a16_swiglu_grouped",
+                  0, 128);
+  (void)check_pso("moe", "omlx_m5_mivfp4_e2m1_coloc_moe_w4a16_swiglu_grouped",
+                  0, 128);
   for (int bits : {4, 5, 6, 8}) {
     for (int gs : {64, 128}) {
       const std::string fn = "omlx_m5_oq_q" + std::to_string(bits) + "_g" +
@@ -254,6 +259,33 @@ Json test_pso_sram_and_moe_schedulers(const MetalContext &ctx,
         (void)check_pso("moe_nax", pfx_dn + "_bm32_bn64_sk1", 16384, 128);
         (void)check_pso("moe_nax", pfx_up + "_bm64_bn64_sk1", 16384, 128);
         (void)check_pso("moe_nax", pfx_dn + "_bm64_bn64_sk1", 16384, 128);
+      }
+    }
+    for (const char *cb : {"mivfp4_gauss_coloc", "mivfp4_e2m1_coloc"}) {
+      const std::string cbs(cb);
+      (void)check_pso("moe_nax", "omlx_m5_moe9_" + cbs + "_swiglu_v2_bt", 1024,
+                      64);
+      (void)check_pso("moe_nax", "omlx_m5_moe_" + cbs + "_nax_swiglu_n16_sk4",
+                      16384, 128);
+      (void)check_pso("moe_nax",
+                      "omlx_m5_moe_" + cbs + "_nax_swiglu_bm32_bn64_sk1", 10240,
+                      128);
+      (void)check_pso("moe_nax",
+                      "omlx_m5_moe_" + cbs + "_nax_swiglu_bm64_bn64_sk1", 10240,
+                      128);
+    }
+    if (std::filesystem::is_regular_file(libs /
+                                         "omlx_m5_w4a8_moe_nax.metallib")) {
+      for (const char *cb : {"mivfp4_gauss_coloc", "mivfp4_e2m1_coloc"}) {
+        const std::string cbs(cb);
+        (void)check_pso(
+            "w4a8_moe_nax",
+            "omlx_m5_moe_" + cbs + "_w4a8_nax_swiglu_bm64_out64_sk1", 10240,
+            128);
+        (void)check_pso(
+            "w4a8_moe_nax",
+            "omlx_m5_moe_" + cbs + "_w4a8_nax_swiglu_bm64_out64_sk1_fwht64_a8",
+            10240, 128);
       }
     }
 
@@ -2455,6 +2487,830 @@ Json test_dimb_64tg_argmax_and_moe9_t1(const MetalContext &ctx,
           {"passed", true}};
 }
 
+// ---------------------------------------------------------------------------
+// Test 7: P3b Co-Located MoE (gate_proj, up_proj) 0-ULP Bit-Exact Parity
+//   - Qwen4 full dims (h=2560, f=640, top_k=10, E=512) moe9_swiglu_v2_bt T=1,4
+//   - Full emit_moe9_mivfp4_bt (gauss + e2m1, T=1,4, fuse_add_sq) & fused_ffn
+//   - All prefill MoE SwiGLU kernels (n16_sk4, bm32_bn64_sk1, bm64_bn64_sk1,
+//     W4A8 bm64_out64_sk1 & fwht64_a8, and moe.metal fallback)
+//   - End-to-end v2 .miv container roundtrip + decode_weight_row 0-ULP
+// ---------------------------------------------------------------------------
+Json test_p3b_moe_gate_up_colocated(const MetalContext &ctx,
+                                    const std::filesystem::path &libs,
+                                    const std::filesystem::path &tmp_dir) {
+  using namespace omlx::m5::detail::forward;
+
+  auto mix_u32 = [](U64 x) -> U32 {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    return static_cast<U32>(x ^ (x >> 31U));
+  };
+  auto make_ms_word = [&](U64 seed, U32 max_sub) -> U32 {
+    const U32 h = mix_u32(seed);
+    const float sc = 0.01f + float(h & 0x3FU) * 0.0015f;
+    const U32 sc_bf = U32(f32_to_bf16_bits(sc));
+    const U32 u0 = 1U + ((h >> 8U) % max_sub);
+    const U32 u1 = 1U + ((h >> 12U) % max_sub);
+    const U32 u2 = 1U + ((h >> 16U) % max_sub);
+    const U32 u3 = 1U + ((h >> 20U) % max_sub);
+    return sc_bf | (u0 << 16U) | (u1 << 20U) | (u2 << 24U) | (u3 << 28U);
+  };
+  auto fill_expert_split = [&](U32 e, U32 padded_n, U32 groups, U64 salt,
+                               U32 max_sub, std::vector<std::uint8_t> &c_out,
+                               std::vector<U32> &ms_out) {
+    const U32 tiles_n = padded_n / 16U;
+    c_out.resize(U64(tiles_n) * groups * 512ULL);
+    for (U64 i = 0; i < c_out.size(); i += 4ULL) {
+      const U32 w = mix_u32(salt ^ (U64(e) << 32U) ^ i);
+      std::memcpy(c_out.data() + i, &w, 4U);
+    }
+    ms_out.resize(U64(groups) * padded_n);
+    for (U32 g = 0; g < groups; ++g) {
+      for (U32 r = 0; r < padded_n; ++r) {
+        ms_out[U64(g) * padded_n + r] = make_ms_word(
+            salt ^ 0xA5A5A5A5ULL ^ (U64(e) << 24U) ^ (U64(g) << 12U) ^ r,
+            max_sub);
+      }
+    }
+  };
+  auto interleave_expert = [](const std::vector<std::uint8_t> &gc,
+                              const std::vector<std::uint8_t> &uc,
+                              const std::vector<U32> &gms,
+                              const std::vector<U32> &ums, U32 padded_n,
+                              U32 groups, std::vector<std::uint8_t> &cc_out,
+                              std::vector<U32> &cms_out) {
+    const U32 tiles_n = padded_n / 16U;
+    const U64 num_tiles = U64(tiles_n) * groups;
+    cc_out.resize(num_tiles * 1024ULL);
+    for (U64 t = 0; t < num_tiles; ++t) {
+      std::memcpy(cc_out.data() + t * 1024ULL, gc.data() + t * 512ULL, 512ULL);
+      std::memcpy(cc_out.data() + t * 1024ULL + 512ULL, uc.data() + t * 512ULL,
+                  512ULL);
+    }
+    const U32 n_r4 = padded_n / 4U;
+    cms_out.resize(U64(groups) * n_r4 * 8ULL);
+    for (U32 g = 0; g < groups; ++g) {
+      for (U32 r4 = 0; r4 < n_r4; ++r4) {
+        const U64 src_off = U64(g) * padded_n + U64(r4) * 4ULL;
+        const U64 dst_off = (U64(g) * n_r4 + r4) * 8ULL;
+        std::memcpy(cms_out.data() + dst_off, gms.data() + src_off, 16ULL);
+        std::memcpy(cms_out.data() + dst_off + 4ULL, ums.data() + src_off,
+                    16ULL);
+      }
+    }
+  };
+
+  auto has_nonzero_bf16 = [](const std::vector<std::byte> &bytes) -> bool {
+    for (std::size_t i = 0; i + 1 < bytes.size(); i += 2) {
+      std::uint16_t v = 0;
+      std::memcpy(&v, bytes.data() + i, 2);
+      if ((v & 0x7FFFU) != 0U) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const bool has_moe_nax =
+      std::filesystem::is_regular_file(libs / "omlx_m5_moe_nax.metallib");
+  const bool has_w4a8_moe =
+      std::filesystem::is_regular_file(libs / "omlx_m5_w4a8_moe_nax.metallib");
+  require(has_moe_nax, "P3b test requires omlx_m5_moe_nax.metallib");
+
+  // -------------------------------------------------------------------------
+  // Part A: Exact Qwen4 dims (E=512, h=2560, f=640, top_k=10) moe9_swiglu_v2_bt
+  //         T=1 & T=4, testing high expert IDs up to exp=511 (< 1 GiB peak!)
+  // -------------------------------------------------------------------------
+  bool qwen4_dims_verified = false;
+  {
+    constexpr U32 E = 512U, H = 2560U, F = 640U, K = 10U, TMAX = 4U;
+    constexpr U32 GROUPS = H / 64U;
+    constexpr U32 TILES_F = F / 16U;
+    const U64 exp_c_bytes = U64(TILES_F) * GROUPS * 512ULL;
+    const U64 exp_ms_bytes = U64(GROUPS) * F * 4ULL;
+
+    std::vector<std::uint16_t> norm_bf16(U64(TMAX) * H);
+    for (U64 i = 0; i < norm_bf16.size(); ++i) {
+      const float v = std::sin(float(i * 13U + 7U) * 0.017f) * 0.45f;
+      norm_bf16[i] = f32_to_bf16_bits(v);
+    }
+    std::vector<U32> route_ids(U64(TMAX) * K);
+    const std::array<U32, 16> active_exps = {
+        0U,   1U,   17U,  63U,  128U, 199U, 255U, 256U,
+        311U, 377U, 400U, 444U, 480U, 499U, 500U, 511U};
+    for (U32 b = 0; b < TMAX; ++b) {
+      for (U32 s = 0; s < K; ++s) {
+        route_ids[b * K + s] = active_exps[(b * 3U + s) % active_exps.size()];
+      }
+    }
+
+    auto b_norm = ctx.make_buffer(norm_bf16.size() * 2ULL);
+    b_norm.write(std::as_bytes(std::span(norm_bf16)));
+    auto b_rids = ctx.make_buffer(route_ids.size() * 4ULL);
+    b_rids.write(std::as_bytes(std::span(route_ids)));
+
+    // Shared expert [F, H] in standard mivfp4_nax_lane_g64_v2
+    std::vector<std::uint8_t> sh_gc, sh_uc;
+    std::vector<U32> sh_gms, sh_ums;
+    fill_expert_split(0U, F, GROUPS, 0x1111ULL, 7U, sh_gc, sh_gms);
+    fill_expert_split(0U, F, GROUPS, 0x2222ULL, 7U, sh_uc, sh_ums);
+    auto b_sh_gc = ctx.make_buffer(sh_gc.size());
+    auto b_sh_gms = ctx.make_buffer(sh_gms.size() * 4ULL);
+    auto b_sh_uc = ctx.make_buffer(sh_uc.size());
+    auto b_sh_ums = ctx.make_buffer(sh_ums.size() * 4ULL);
+    b_sh_gc.write(std::as_bytes(std::span(sh_gc)));
+    b_sh_gms.write(std::as_bytes(std::span(sh_gms)));
+    b_sh_uc.write(std::as_bytes(std::span(sh_uc)));
+    b_sh_ums.write(std::as_bytes(std::span(sh_ums)));
+
+    auto run_swiglu_v2 = [&](const std::string &fn, const MetalBuffer &gc_buf,
+                             const MetalBuffer &gms_buf,
+                             const MetalBuffer &uc_buf,
+                             const MetalBuffer &ums_buf,
+                             U32 rows) -> std::vector<std::byte> {
+      auto b_mid = ctx.make_buffer(U64(rows) * (K + 1U) * F * 2ULL);
+      b_mid.zero();
+      Encoder enc(ctx, libs, rows, "p3b.qwen4." + fn + ".t" + std::to_string(rows));
+      enc.begin_stage("swiglu");
+      auto &d = enc.emit(
+          "moe_nax", fn,
+          {.width = U64((F + 7U) / 8U) * 64ULL,
+           .height = U64(rows) * U64(K + 1U)},
+          {.width = 64ULL},
+          {Ref{&b_norm, 0, U64(rows) * H * 2ULL},
+           Ref{&b_rids, 0, U64(rows) * K * 4ULL},
+           Ref{&gc_buf, 0, gc_buf.size()}, Ref{&gms_buf, 0, gms_buf.size()},
+           Ref{&uc_buf, 0, uc_buf.size()}, Ref{&ums_buf, 0, ums_buf.size()},
+           Ref{&b_sh_gc, 0, b_sh_gc.size()},
+           Ref{&b_sh_gms, 0, b_sh_gms.size()},
+           Ref{&b_sh_uc, 0, b_sh_uc.size()},
+           Ref{&b_sh_ums, 0, b_sh_ums.size()},
+           Ref{&b_mid, 0, b_mid.size()}});
+      enc.dynamic(d, 11, words({F, H, H, H, 1U, E, K, 0U, rows}));
+      auto prof = enc.finish();
+      prof.parameters.write("step", prof.parameter_data);
+      const std::array inv{MetalCommandInvocation{
+          .plan = &prof.plan,
+          .bindings = prof.bindings,
+          .parameters = &prof.parameters}};
+      (void)ctx.execute_batch(inv);
+      return b_mid.read();
+    };
+
+    std::vector<std::byte> split_t1, split_t4, coloc_t1, coloc_t4;
+    {
+      auto b_gc = ctx.make_buffer(U64(E) * exp_c_bytes);
+      auto b_gms = ctx.make_buffer(U64(E) * exp_ms_bytes);
+      auto b_uc = ctx.make_buffer(U64(E) * exp_c_bytes);
+      auto b_ums = ctx.make_buffer(U64(E) * exp_ms_bytes);
+      std::vector<std::uint8_t> gc_e, uc_e;
+      std::vector<U32> gms_e, ums_e;
+      for (U32 e : active_exps) {
+        fill_expert_split(e, F, GROUPS, 0x3333ULL, 7U, gc_e, gms_e);
+        fill_expert_split(e, F, GROUPS, 0x4444ULL, 7U, uc_e, ums_e);
+        ctx.upload_into(b_gc, std::as_bytes(std::span(gc_e)),
+                        U64(e) * exp_c_bytes);
+        ctx.upload_into(b_gms, std::as_bytes(std::span(gms_e)),
+                        U64(e) * exp_ms_bytes);
+        ctx.upload_into(b_uc, std::as_bytes(std::span(uc_e)),
+                        U64(e) * exp_c_bytes);
+        ctx.upload_into(b_ums, std::as_bytes(std::span(ums_e)),
+                        U64(e) * exp_ms_bytes);
+      }
+      split_t1 = run_swiglu_v2("omlx_m5_moe9_mivfp4_gauss_swiglu_v2_bt", b_gc,
+                               b_gms, b_uc, b_ums, 1U);
+      split_t4 = run_swiglu_v2("omlx_m5_moe9_mivfp4_gauss_swiglu_v2_bt", b_gc,
+                               b_gms, b_uc, b_ums, 4U);
+    }
+    {
+      auto b_cc = ctx.make_buffer(U64(E) * exp_c_bytes * 2ULL);
+      auto b_cms = ctx.make_buffer(U64(E) * exp_ms_bytes * 2ULL);
+      std::vector<std::uint8_t> gc_e, uc_e, cc_e;
+      std::vector<U32> gms_e, ums_e, cms_e;
+      for (U32 e : active_exps) {
+        fill_expert_split(e, F, GROUPS, 0x3333ULL, 7U, gc_e, gms_e);
+        fill_expert_split(e, F, GROUPS, 0x4444ULL, 7U, uc_e, ums_e);
+        interleave_expert(gc_e, uc_e, gms_e, ums_e, F, GROUPS, cc_e, cms_e);
+        ctx.upload_into(b_cc, std::as_bytes(std::span(cc_e)),
+                        U64(e) * exp_c_bytes * 2ULL);
+        ctx.upload_into(b_cms, std::as_bytes(std::span(cms_e)),
+                        U64(e) * exp_ms_bytes * 2ULL);
+      }
+      coloc_t1 = run_swiglu_v2("omlx_m5_moe9_mivfp4_gauss_coloc_swiglu_v2_bt",
+                               b_cc, b_cms, b_cc, b_cms, 1U);
+      coloc_t4 = run_swiglu_v2("omlx_m5_moe9_mivfp4_gauss_coloc_swiglu_v2_bt",
+                               b_cc, b_cms, b_cc, b_cms, 4U);
+    }
+    require(has_nonzero_bf16(split_t1) && has_nonzero_bf16(split_t4),
+            "P3b Qwen4 moe9_swiglu_v2_bt output was unexpectedly all-zero");
+    require(coloc_t1 == split_t1,
+            "P3b Qwen4 dims (E=512,h=2560,f=640,k=10) T=1 moe9_swiglu_v2_bt "
+            "colocated != split (non-0-ULP)");
+    require(coloc_t4 == split_t4,
+            "P3b Qwen4 dims (E=512,h=2560,f=640,k=10) T=4 moe9_swiglu_v2_bt "
+            "colocated != split (non-0-ULP)");
+    qwen4_dims_verified = true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Part B: Full kernel-suite 0-ULP parity (E=512, h=128, f=128, top_k=10)
+  //         Covers emit_moe9_mivfp4_bt (gauss + e2m1, T=1,4, add_sq),
+  //         emit_moe9_mivfp4_fused_ffn_bt (T=1,4), emit_moe_nax_ffn
+  //         (n16_sk4, bm32_bn64_sk1, bm64_bn64_sk1), emit_moe_w4a8_nax_ffn
+  //         (bm64_out64_sk1 & fwht64_a8), and moe.metal fallback!
+  // -------------------------------------------------------------------------
+  U32 kernel_parity_checks = 0U;
+  {
+    constexpr U32 E = 512U, H = 128U, F = 128U, K = 10U, T_MAX = 256U;
+    constexpr U32 GROUPS_H = H / 64U;
+    constexpr U32 GROUPS_F = F / 64U;
+    const U64 exp_c_bytes = U64(F / 16U) * GROUPS_H * 512ULL;
+    const U64 exp_ms_bytes = U64(GROUPS_H) * F * 4ULL;
+    const U64 dn_c_bytes = U64(H / 16U) * GROUPS_F * 512ULL;
+    const U64 dn_ms_bytes = U64(GROUPS_F) * H * 4ULL;
+
+    std::vector<std::uint8_t> gc_all(U64(E) * exp_c_bytes);
+    std::vector<U32> gms_all(U64(E) * GROUPS_H * F);
+    std::vector<std::uint8_t> uc_all(U64(E) * exp_c_bytes);
+    std::vector<U32> ums_all(U64(E) * GROUPS_H * F);
+    std::vector<std::uint8_t> cc_all(U64(E) * exp_c_bytes * 2ULL);
+    std::vector<U32> cms_all(U64(E) * GROUPS_H * (F / 4U) * 8ULL);
+    std::vector<std::uint8_t> dc_all(U64(E) * dn_c_bytes);
+    std::vector<U32> dms_all(U64(E) * GROUPS_F * H);
+    std::vector<std::uint8_t> gc_e, uc_e, cc_e, dc_e;
+    std::vector<U32> gms_e, ums_e, cms_e, dms_e;
+    for (U32 e = 0; e < E; ++e) {
+      fill_expert_split(e, F, GROUPS_H, 0x5555ULL, 7U, gc_e, gms_e);
+      fill_expert_split(e, F, GROUPS_H, 0x6666ULL, 7U, uc_e, ums_e);
+      interleave_expert(gc_e, uc_e, gms_e, ums_e, F, GROUPS_H, cc_e, cms_e);
+      fill_expert_split(e, H, GROUPS_F, 0x7777ULL, 7U, dc_e, dms_e);
+      std::memcpy(gc_all.data() + U64(e) * exp_c_bytes, gc_e.data(),
+                  exp_c_bytes);
+      std::memcpy(gms_all.data() + U64(e) * GROUPS_H * F, gms_e.data(),
+                  exp_ms_bytes);
+      std::memcpy(uc_all.data() + U64(e) * exp_c_bytes, uc_e.data(),
+                  exp_c_bytes);
+      std::memcpy(ums_all.data() + U64(e) * GROUPS_H * F, ums_e.data(),
+                  exp_ms_bytes);
+      std::memcpy(cc_all.data() + U64(e) * exp_c_bytes * 2ULL, cc_e.data(),
+                  exp_c_bytes * 2ULL);
+      std::memcpy(cms_all.data() + U64(e) * GROUPS_H * (F / 4U) * 8ULL,
+                  cms_e.data(), exp_ms_bytes * 2ULL);
+      std::memcpy(dc_all.data() + U64(e) * dn_c_bytes, dc_e.data(), dn_c_bytes);
+      std::memcpy(dms_all.data() + U64(e) * GROUPS_F * H, dms_e.data(),
+                  dn_ms_bytes);
+    }
+
+    auto mk_buf = [&](auto &&vec) {
+      auto b = ctx.make_buffer(vec.size() * sizeof(vec[0]));
+      b.write(std::as_bytes(std::span(vec)));
+      return b;
+    };
+    auto b_gc = mk_buf(gc_all), b_gms = mk_buf(gms_all);
+    auto b_uc = mk_buf(uc_all), b_ums = mk_buf(ums_all);
+    auto b_cc = mk_buf(cc_all), b_cms = mk_buf(cms_all);
+    auto b_dc = mk_buf(dc_all), b_dms = mk_buf(dms_all);
+    auto b_alias = ctx.make_buffer(256ULL);
+    b_alias.zero();
+
+    std::vector<std::uint8_t> sh_gc, sh_uc, sh_dc;
+    std::vector<U32> sh_gms, sh_ums, sh_dms;
+    fill_expert_split(0U, F, GROUPS_H, 0x8888ULL, 7U, sh_gc, sh_gms);
+    fill_expert_split(0U, F, GROUPS_H, 0x9999ULL, 7U, sh_uc, sh_ums);
+    fill_expert_split(0U, H, GROUPS_F, 0xAAAAULL, 7U, sh_dc, sh_dms);
+    auto b_sh_gc = mk_buf(sh_gc), b_sh_gms = mk_buf(sh_gms);
+    auto b_sh_uc = mk_buf(sh_uc), b_sh_ums = mk_buf(sh_ums);
+    auto b_sh_dc = mk_buf(sh_dc), b_sh_dms = mk_buf(sh_dms);
+
+    auto make_3d = [](U32 id, std::string name, std::string fmt,
+                      std::string layout, U32 n, U32 k, const MetalBuffer &c,
+                      const MetalBuffer &ms, bool fwht = false) {
+      MaterializedWeightView w{};
+      w.object_id = id;
+      w.name = std::move(name);
+      w.format = std::move(fmt);
+      w.layout = std::move(layout);
+      w.parent_shape = {E, n, k};
+      w.row_count = U64(E) * n;
+      w.in_features = k;
+      w.padded_k = k;
+      w.input_transform = fwht ? "fwht64" : "none";
+      w.planes = {{.kind = "nax_codes", .buffer = &c, .offset = 0, .bytes = c.size()},
+                  {.kind = "nax_ms", .buffer = &ms, .offset = 0, .bytes = ms.size()}};
+      return w;
+    };
+    auto make_alias = [&](U32 id, std::string name, std::string fmt) {
+      MaterializedWeightView w{};
+      w.object_id = id;
+      w.name = std::move(name);
+      w.format = std::move(fmt);
+      w.layout = "mivfp4_expert_colocated_alias_v1";
+      w.parent_shape = {E, F, H};
+      w.row_count = U64(E) * F;
+      w.in_features = H;
+      w.padded_k = H;
+      w.planes = {{.kind = "colocated_alias",
+                   .buffer = &b_alias,
+                   .offset = 0,
+                   .bytes = 256ULL}};
+      return w;
+    };
+    auto make_2d = [](U32 id, std::string name, std::string fmt, U32 n, U32 k,
+                      const MetalBuffer &c, const MetalBuffer &ms,
+                      bool fwht = false) {
+      MaterializedWeightView w{};
+      w.object_id = id;
+      w.name = std::move(name);
+      w.format = std::move(fmt);
+      w.layout = "mivfp4_nax_lane_g64_v2";
+      w.parent_shape = {n, k};
+      w.row_count = n;
+      w.in_features = k;
+      w.padded_k = k;
+      w.input_transform = fwht ? "fwht64" : "none";
+      w.planes = {{.kind = "nax_codes", .buffer = &c, .offset = 0, .bytes = c.size()},
+                  {.kind = "nax_ms", .buffer = &ms, .offset = 0, .bytes = ms.size()}};
+      return w;
+    };
+
+    const std::string kGauss = "mivfp4_gauss_g64_s16_v1";
+    const std::string kE2m1 = "mivfp4_e2m1_g64_s16_v1";
+    const auto gw_sp_g = make_3d(1, "gw_sp", kGauss, "mivfp4_expert_nax_lane_g64_v2", F, H, b_gc, b_gms);
+    const auto uw_sp_g = make_3d(2, "uw_sp", kGauss, "mivfp4_expert_nax_lane_g64_v2", F, H, b_uc, b_ums);
+    const auto gw_cl_g = make_3d(3, "gw_cl", kGauss, "mivfp4_expert_gate_up_colocated_g64_v1", F, H, b_cc, b_cms);
+    const auto uw_al_g = make_alias(4, "uw_al", kGauss);
+    const auto dw_g = make_3d(5, "dw", kGauss, "mivfp4_expert_nax_lane_g64_v2", H, F, b_dc, b_dms, false);
+    const auto dw_g_fw = make_3d(6, "dw_fw", kGauss, "mivfp4_expert_nax_lane_g64_v2", H, F, b_dc, b_dms, true);
+    const auto sh_gw_g = make_2d(7, "sgw", kGauss, F, H, b_sh_gc, b_sh_gms);
+    const auto sh_uw_g = make_2d(8, "suw", kGauss, F, H, b_sh_uc, b_sh_ums);
+    const auto sh_dw_g = make_2d(9, "sdw", kGauss, H, F, b_sh_dc, b_sh_dms);
+
+    const auto gw_sp_e = make_3d(11, "gw_sp_e", kE2m1, "mivfp4_expert_nax_lane_g64_v2", F, H, b_gc, b_gms);
+    const auto uw_sp_e = make_3d(12, "uw_sp_e", kE2m1, "mivfp4_expert_nax_lane_g64_v2", F, H, b_uc, b_ums);
+    const auto gw_cl_e = make_3d(13, "gw_cl_e", kE2m1, "mivfp4_expert_gate_up_colocated_g64_v1", F, H, b_cc, b_cms);
+    const auto uw_al_e = make_alias(14, "uw_al_e", kE2m1);
+    const auto dw_e = make_3d(15, "dw_e", kE2m1, "mivfp4_expert_nax_lane_g64_v2", H, F, b_dc, b_dms);
+    const auto sh_gw_e = make_2d(17, "sgw_e", kE2m1, F, H, b_sh_gc, b_sh_gms);
+    const auto sh_uw_e = make_2d(18, "suw_e", kE2m1, F, H, b_sh_uc, b_sh_ums);
+    const auto sh_dw_e = make_2d(19, "sdw_e", kE2m1, H, F, b_sh_dc, b_sh_dms);
+
+    std::vector<std::unique_ptr<MetalBuffer>> ws_bufs;
+    MoeNaxWorkspace ws{};
+    ws.allocate(ctx, T_MAX, H, F, ws_bufs, E, K);
+    require(moe_nax_weight_eligible(gw_cl_g, uw_al_g, dw_g, H, F),
+            "moe_nax_weight_eligible rejected colocated pair");
+    require(can_moe9_mivfp4(ws, gw_cl_g, uw_al_g, dw_g, sh_gw_g, sh_uw_g,
+                            sh_dw_g, nullptr, 1U, H, F, F, K, E),
+            "can_moe9_mivfp4 rejected colocated pair");
+
+    std::vector<std::uint16_t> norm_all(U64(T_MAX) * H);
+    for (U64 i = 0; i < norm_all.size(); ++i) {
+      norm_all[i] = f32_to_bf16_bits(std::cos(float(i * 19U + 5U) * 0.023f) * 0.6f);
+    }
+    std::vector<U32> rids_all(U64(T_MAX) * K);
+    std::vector<std::uint16_t> rsc_all(U64(T_MAX) * K);
+    std::vector<std::uint16_t> sgate_all(T_MAX);
+    // Concentrate routes on a hot subset + high expert IDs (incl. 511) so wide
+    // BM=32/64 tiles exercise both <=32 and >32 valid_rows branches!
+    const std::array<U32, 16> hot_exps = {
+        0U, 1U, 2U, 3U, 7U, 15U, 31U, 63U, 127U, 128U, 255U, 256U, 383U, 444U, 500U, 511U};
+    for (U32 t = 0; t < T_MAX; ++t) {
+      sgate_all[t] = f32_to_bf16_bits(0.15f + 0.01f * float(t % 17U));
+      for (U32 s = 0; s < K; ++s) {
+        rids_all[U64(t) * K + s] = hot_exps[(t + s * 3U) % hot_exps.size()];
+        rsc_all[U64(t) * K + s] = f32_to_bf16_bits(0.05f + 0.01f * float(s + 1U));
+      }
+    }
+    auto b_norm = mk_buf(norm_all);
+    auto b_rids = mk_buf(rids_all);
+    auto b_rsc = mk_buf(rsc_all);
+    auto b_sgate = mk_buf(sgate_all);
+
+    // B1: emit_moe9_mivfp4_bt (T=1 & T=4, gauss + e2m1, standard + add_sq)
+    auto check_moe9_bt = [&](const std::string &tag,
+                             const MaterializedWeightView &g_sp,
+                             const MaterializedWeightView &u_sp,
+                             const MaterializedWeightView &g_cl,
+                             const MaterializedWeightView &u_al,
+                             const MaterializedWeightView &dw,
+                             const MaterializedWeightView &sgw,
+                             const MaterializedWeightView &suw,
+                             const MaterializedWeightView &sdw, U32 rows,
+                             bool fuse_add_sq) {
+      auto run_one = [&](const std::string &sub, const MaterializedWeightView &g,
+                         const MaterializedWeightView &u,
+                         std::vector<std::byte> &sq_out) {
+        auto b_out = ctx.make_buffer(U64(rows) * H * 2ULL);
+        auto b_sq = ctx.make_buffer(U64(rows + 8U) * 8ULL);
+        b_out.zero();
+        b_sq.zero();
+        Encoder enc(ctx, libs, rows, "p3b.m9." + tag + "." + sub);
+        enc.begin_stage("moe9");
+        const bool ok = emit_moe9_mivfp4_bt(
+            enc, ws, g, u, dw, sgw, suw, sdw, nullptr,
+            Ref{&b_norm, 0, U64(rows) * H * 2ULL},
+            Ref{&b_rids, 0, U64(rows) * K * 4ULL},
+            Ref{&b_rsc, 0, U64(rows) * K * 2ULL},
+            Ref{&b_sgate, 0, U64(rows) * 2ULL},
+            Ref{&b_out, 0, b_out.size()}, rows, H, F, rows, Ref{},
+            fuse_add_sq ? Ref{&b_sq, 0, b_sq.size()} : Ref{}, 0U, fuse_add_sq,
+            K, E, /*qwen4_round=*/true);
+        require(ok, "emit_moe9_mivfp4_bt failed for " + tag + "." + sub);
+        auto prof = enc.finish();
+        prof.parameters.write("step", prof.parameter_data);
+        const std::array inv{MetalCommandInvocation{
+            .plan = &prof.plan,
+            .bindings = prof.bindings,
+            .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(inv);
+        sq_out = b_sq.read();
+        return b_out.read();
+      };
+      std::vector<std::byte> sq_sp, sq_cl;
+      const auto out_sp = run_one("sp", g_sp, u_sp, sq_sp);
+      const auto out_cl = run_one("cl", g_cl, u_al, sq_cl);
+      require(has_nonzero_bf16(out_sp), "emit_moe9_mivfp4_bt output zero: " + tag);
+      require(out_cl == out_sp && (!fuse_add_sq || sq_cl == sq_sp),
+              "P3b emit_moe9_mivfp4_bt coloc != split for " + tag);
+      ++kernel_parity_checks;
+    };
+    check_moe9_bt("gauss_t1", gw_sp_g, uw_sp_g, gw_cl_g, uw_al_g, dw_g, sh_gw_g, sh_uw_g, sh_dw_g, 1U, false);
+    check_moe9_bt("gauss_t4", gw_sp_g, uw_sp_g, gw_cl_g, uw_al_g, dw_g, sh_gw_g, sh_uw_g, sh_dw_g, 4U, false);
+    check_moe9_bt("gauss_t1_addsq", gw_sp_g, uw_sp_g, gw_cl_g, uw_al_g, dw_g, sh_gw_g, sh_uw_g, sh_dw_g, 1U, true);
+    check_moe9_bt("e2m1_t1", gw_sp_e, uw_sp_e, gw_cl_e, uw_al_e, dw_e, sh_gw_e, sh_uw_e, sh_dw_e, 1U, false);
+    check_moe9_bt("e2m1_t4", gw_sp_e, uw_sp_e, gw_cl_e, uw_al_e, dw_e, sh_gw_e, sh_uw_e, sh_dw_e, 4U, false);
+
+    // B2: emit_moe9_mivfp4_fused_ffn_bt (opt-in persistent kernel, T=1 & T=4)
+    if (moe9_fused_grid_tgs(16U) > 0U) {
+      ScopedEnv enable_fuse("OMLX_M5_ENABLE_MOE9_FUSE", "1");
+      for (U32 rows : {1U, 4U}) {
+        auto run_fused = [&](const std::string &sub,
+                             const MaterializedWeightView &g,
+                             const MaterializedWeightView &u) {
+          auto b_out = ctx.make_buffer(U64(rows) * H * 2ULL);
+          b_out.zero();
+          Encoder enc(ctx, libs, rows,
+                      "p3b.m9f." + sub + ".t" + std::to_string(rows));
+          enc.begin_stage("moe9_fused");
+          const bool ok = emit_moe9_mivfp4_fused_ffn_bt(
+              enc, ws, g, u, dw_g, sh_gw_g, sh_uw_g, sh_dw_g, nullptr,
+              Ref{&b_norm, 0, U64(rows) * H * 2ULL},
+              Ref{&b_rids, 0, U64(rows) * K * 4ULL},
+              Ref{&b_rsc, 0, U64(rows) * K * 2ULL},
+              Ref{&b_sgate, 0, U64(rows) * 2ULL},
+              Ref{&b_out, 0, b_out.size()}, ws.fused_sync, rows, H, F, 0U, 8U,
+              rows, Ref{}, Ref{}, 0U, false, K, E, /*qwen4_round=*/true);
+          require(ok, "emit_moe9_mivfp4_fused_ffn_bt failed");
+          auto prof = enc.finish();
+          prof.parameters.write("step", prof.parameter_data);
+          const std::array inv{MetalCommandInvocation{
+              .plan = &prof.plan,
+              .bindings = prof.bindings,
+              .parameters = &prof.parameters}};
+          (void)ctx.execute_batch(inv);
+          return b_out.read();
+        };
+        const auto out_sp = run_fused("sp", gw_sp_g, uw_sp_g);
+        const auto out_cl = run_fused("cl", gw_cl_g, uw_al_g);
+        require(has_nonzero_bf16(out_sp) && out_cl == out_sp,
+                "P3b emit_moe9_mivfp4_fused_ffn_bt coloc != split at T=" +
+                    std::to_string(rows));
+        ++kernel_parity_checks;
+      }
+    }
+
+    // B3: emit_moe_nax_ffn across ALL 3 prefill SwiGLU tiers:
+    //     T=16 (n16_sk4), T=128 (bm32_bn64_sk1), T=256 (bm64_bn64_sk1)!
+    for (U32 t : {16U, 128U, 256U}) {
+      auto run_nax = [&](const std::string &sub,
+                         const MaterializedWeightView &g,
+                         const MaterializedWeightView &u) {
+        auto b_eout = ctx.make_buffer(U64(t) * K * H * 2ULL);
+        auto b_rout = ctx.make_buffer(U64(t) * H * 2ULL);
+        b_eout.zero();
+        b_rout.zero();
+        Encoder enc(ctx, libs, t, "p3b.nax." + sub + ".t" + std::to_string(t));
+        enc.begin_stage("moe_nax");
+        const bool ok = emit_moe_nax_ffn(
+            enc, ws, g, u, dw_g, Ref{&b_norm, 0, U64(t) * H * 2ULL},
+            Ref{&b_rids, 0, U64(t) * K * 4ULL},
+            Ref{&b_rsc, 0, U64(t) * K * 2ULL},
+            Ref{&b_eout, 0, b_eout.size()}, Ref{&b_rout, 0, b_rout.size()}, t,
+            H, F, K, E, /*gpu_cores=*/64U, std::nullopt, Ref{},
+            /*emit_reduce=*/true);
+        require(ok, "emit_moe_nax_ffn failed at T=" + std::to_string(t));
+        auto prof = enc.finish();
+        prof.parameters.write("step", prof.parameter_data);
+        const std::array inv{MetalCommandInvocation{
+            .plan = &prof.plan,
+            .bindings = prof.bindings,
+            .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(inv);
+        return b_rout.read();
+      };
+      const auto out_sp = run_nax("sp", gw_sp_g, uw_sp_g);
+      const auto out_cl = run_nax("cl", gw_cl_g, uw_al_g);
+      require(has_nonzero_bf16(out_sp) && out_cl == out_sp,
+              "P3b emit_moe_nax_ffn coloc != split at T=" + std::to_string(t));
+      ++kernel_parity_checks;
+    }
+
+    // B4: emit_moe_w4a8_nax_ffn (both bm64_out64_sk1 and fwht64_a8 modes!)
+    if (has_w4a8_moe) {
+      constexpr U32 T_W4 = 256U;
+      constexpr U32 A8_MP = T_W4;
+      std::vector<std::int8_t> qa_vec(U64(A8_MP) * H);
+      std::vector<float> sa_vec(U64(GROUPS_H) * A8_MP);
+      for (U32 t = 0; t < A8_MP; ++t) {
+        for (U32 g = 0; g < GROUPS_H; ++g) {
+          sa_vec[U64(g) * A8_MP + t] = 0.005f + 0.0007f * float((t + g * 5U) % 19U);
+          for (U32 c = 0; c < 64U; ++c) {
+            const int qv = int((mix_u32(0xBBBBULL ^ (U64(t) << 16U) ^ (g * 64U + c)) % 255U)) - 127;
+            qa_vec[U64(t) * H + g * 64U + c] = static_cast<std::int8_t>(qv);
+          }
+        }
+      }
+      auto b_qa = mk_buf(qa_vec);
+      auto b_sa = mk_buf(sa_vec);
+      auto b_ra = ctx.make_buffer(sa_vec.size() * 4ULL);
+      b_ra.zero();
+
+      for (bool use_fwht_a8 : {false, true}) {
+        const auto &dw_cur = use_fwht_a8 ? dw_g_fw : dw_g;
+        auto run_w4a8 = [&](const std::string &sub,
+                            const MaterializedWeightView &g,
+                            const MaterializedWeightView &u) {
+          auto b_eout = ctx.make_buffer(U64(T_W4) * K * H * 2ULL);
+          auto b_rout = ctx.make_buffer(U64(T_W4) * H * 2ULL);
+          b_eout.zero();
+          b_rout.zero();
+          Encoder enc(ctx, libs, T_W4,
+                      std::string("p3b.w4a8.") + (use_fwht_a8 ? "a8." : "f16.") +
+                          sub);
+          enc.begin_stage("moe_w4a8");
+          const bool ok = emit_moe_w4a8_nax_ffn(
+              enc, ws, g, u, dw_cur, Ref{&b_qa, 0, b_qa.size()},
+              Ref{&b_sa, 0, b_sa.size()}, Ref{&b_ra, 0, b_ra.size()}, A8_MP,
+              Ref{&b_rids, 0, U64(T_W4) * K * 4ULL},
+              Ref{&b_rsc, 0, U64(T_W4) * K * 2ULL},
+              Ref{&b_eout, 0, b_eout.size()}, Ref{&b_rout, 0, b_rout.size()},
+              T_W4, H, F, K, E, std::nullopt, Ref{}, /*emit_reduce=*/true,
+              /*w4a8_down_proj=*/use_fwht_a8);
+          require(ok, "emit_moe_w4a8_nax_ffn failed");
+          auto prof = enc.finish();
+          prof.parameters.write("step", prof.parameter_data);
+          const std::array inv{MetalCommandInvocation{
+              .plan = &prof.plan,
+              .bindings = prof.bindings,
+              .parameters = &prof.parameters}};
+          (void)ctx.execute_batch(inv);
+          return b_rout.read();
+        };
+        const auto out_sp = run_w4a8("sp", gw_sp_g, uw_sp_g);
+        const auto out_cl = run_w4a8("cl", gw_cl_g, uw_al_g);
+        require(has_nonzero_bf16(out_sp) && out_cl == out_sp,
+                std::string("P3b emit_moe_w4a8_nax_ffn coloc != split (fwht_a8=") +
+                    (use_fwht_a8 ? "true)" : "false)"));
+        ++kernel_parity_checks;
+      }
+    }
+
+    // B5: moe.metal fallback omlx_m5_mivfp4_gauss_coloc_moe_w4a16_swiglu_grouped
+    {
+      constexpr U32 T_FB = 4U;
+      auto run_fb = [&](const std::string &fn, const MetalBuffer &gc,
+                        const MetalBuffer &gms, const MetalBuffer &uc,
+                        const MetalBuffer &ums) {
+        auto b_prod = ctx.make_buffer(U64(T_FB) * K * F * 2ULL);
+        b_prod.zero();
+        Encoder enc(ctx, libs, T_FB, "p3b.fb." + fn);
+        enc.begin_stage("moe_fb");
+        auto &d = enc.emit(
+            "moe", fn,
+            {.width = U64(T_FB) * K * ((F + 15U) / 16U) * 128ULL},
+            {.width = 128ULL},
+            {Ref{&b_norm, 0, U64(T_FB) * H * 2ULL},
+             Ref{&b_rids, 0, U64(T_FB) * K * 4ULL},
+             Ref{&gc, 0, gc.size()}, Ref{&gms, 0, gms.size()},
+             Ref{&uc, 0, uc.size()}, Ref{&ums, 0, ums.size()},
+             Ref{&b_prod, 0, b_prod.size()}});
+        enc.dynamic(d, 7, words({E, K, F, H, H, T_FB, 0U, 0U}));
+        auto prof = enc.finish();
+        prof.parameters.write("step", prof.parameter_data);
+        const std::array inv{MetalCommandInvocation{
+            .plan = &prof.plan,
+            .bindings = prof.bindings,
+            .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(inv);
+        return b_prod.read();
+      };
+      const auto fb_sp = run_fb(
+          "omlx_m5_mivfp4_gauss_pretiled_moe_w4a16_swiglu_grouped", b_gc, b_gms,
+          b_uc, b_ums);
+      const auto fb_cl = run_fb(
+          "omlx_m5_mivfp4_gauss_coloc_moe_w4a16_swiglu_grouped", b_cc, b_cms,
+          b_cc, b_cms);
+      require(has_nonzero_bf16(fb_sp) && fb_cl == fb_sp,
+              "P3b moe.metal fallback coloc != split");
+      ++kernel_parity_checks;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Part C: End-to-End v2 .miv Container Loader + decode_weight_row + Dispatch
+  //         + Materialize roundtrip for colocated gate_proj + alias up_proj
+  // -------------------------------------------------------------------------
+  bool artifact_roundtrip_verified = false;
+  {
+    constexpr U32 E = 4U, N = 32U, K = 64U;
+    constexpr U32 GROUPS = K / 64U;
+    const U64 exp_c_bytes = U64(N / 16U) * GROUPS * 512ULL;
+    const U64 exp_ms_bytes = U64(GROUPS) * N * 4ULL;
+    std::vector<std::byte> split_gc(U64(E) * exp_c_bytes);
+    std::vector<std::byte> split_gms(U64(E) * exp_ms_bytes);
+    std::vector<std::byte> split_uc(U64(E) * exp_c_bytes);
+    std::vector<std::byte> split_ums(U64(E) * exp_ms_bytes);
+    std::vector<std::byte> coloc_c(U64(E) * exp_c_bytes * 2ULL);
+    std::vector<std::byte> coloc_ms(U64(E) * exp_ms_bytes * 2ULL);
+    std::vector<std::uint8_t> gc_e, uc_e, cc_e;
+    std::vector<U32> gms_e, ums_e, cms_e;
+    for (U32 e = 0; e < E; ++e) {
+      fill_expert_split(e, N, GROUPS, 0xC1C1ULL, 7U, gc_e, gms_e);
+      fill_expert_split(e, N, GROUPS, 0xD2D2ULL, 7U, uc_e, ums_e);
+      interleave_expert(gc_e, uc_e, gms_e, ums_e, N, GROUPS, cc_e, cms_e);
+      std::memcpy(split_gc.data() + U64(e) * exp_c_bytes, gc_e.data(), exp_c_bytes);
+      std::memcpy(split_gms.data() + U64(e) * exp_ms_bytes, gms_e.data(), exp_ms_bytes);
+      std::memcpy(split_uc.data() + U64(e) * exp_c_bytes, uc_e.data(), exp_c_bytes);
+      std::memcpy(split_ums.data() + U64(e) * exp_ms_bytes, ums_e.data(), exp_ms_bytes);
+      std::memcpy(coloc_c.data() + U64(e) * exp_c_bytes * 2ULL, cc_e.data(), exp_c_bytes * 2ULL);
+      std::memcpy(coloc_ms.data() + U64(e) * exp_ms_bytes * 2ULL, cms_e.data(), exp_ms_bytes * 2ULL);
+    }
+
+    auto write_miv_v2 = [&](const std::filesystem::path &out_path,
+                            bool colocated) {
+      std::vector<std::byte> payload;
+      auto align_payload = [&](U64 align) {
+        const U64 rem = payload.size() % align;
+        if (rem != 0ULL) {
+          payload.resize(payload.size() + (align - rem), std::byte{0});
+        }
+      };
+      auto hex8 = [](U32 v) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%08x", v);
+        return std::string(buf);
+      };
+      auto add_obj = [&](U32 id, std::string name, std::string layout,
+                         std::string coloc_with,
+                         const std::vector<std::pair<std::string, std::span<const std::byte>>> &planes) {
+        align_payload(256ULL);
+        const U64 obj_off = payload.size();
+        Json p_arr = Json::array();
+        for (const auto &[kind, data] : planes) {
+          align_payload(256ULL);
+          const U64 p_off = payload.size();
+          payload.insert(payload.end(), data.begin(), data.end());
+          p_arr.push_back({{"alignment", 256ULL},
+                           {"bytes", U64(data.size())},
+                           {"crc32", hex8(artifact_crc32(data))},
+                           {"kind", kind},
+                           {"offset", p_off},
+                           {"sha256", artifact_sha256_hex(data)}});
+        }
+        const U64 obj_bytes = payload.size() - obj_off;
+        const std::span<const std::byte> obj_span(payload.data() + obj_off,
+                                                  obj_bytes);
+        Json rec = {{"format", "mivfp4_gauss_g64_s16_v1"},
+                    {"id", id},
+                    {"input_transform", "none"},
+                    {"layout", layout},
+                    {"name", name},
+                    {"object_bytes", obj_bytes},
+                    {"object_offset", obj_off},
+                    {"object_sha256", artifact_sha256_hex(obj_span)},
+                    {"padded_k", U64(K)},
+                    {"planes", p_arr},
+                    {"shape", Json::array({E, N, K})},
+                    {"source_tensors", Json::array({name})}};
+        if (!coloc_with.empty()) {
+          rec["colocated_with"] = coloc_with;
+        }
+        return rec;
+      };
+
+      const std::string g_name = "model.layers.0.mlp.switch_mlp.gate_proj";
+      const std::string u_name = "model.layers.0.mlp.switch_mlp.up_proj";
+      std::vector<std::byte> alias_zeros(256ULL, std::byte{0});
+      Json objects = Json::array();
+      if (colocated) {
+        objects.push_back(add_obj(
+            0U, g_name, "mivfp4_expert_gate_up_colocated_g64_v1", "",
+            {{"nax_codes", coloc_c}, {"nax_ms", coloc_ms}}));
+        objects.push_back(add_obj(
+            1U, u_name, "mivfp4_expert_colocated_alias_v1", g_name,
+            {{"colocated_alias", alias_zeros}}));
+      } else {
+        objects.push_back(add_obj(
+            0U, g_name, "mivfp4_expert_nax_lane_g64_v2", "",
+            {{"nax_codes", split_gc}, {"nax_ms", split_gms}}));
+        objects.push_back(add_obj(
+            1U, u_name, "mivfp4_expert_nax_lane_g64_v2", "",
+            {{"nax_codes", split_uc}, {"nax_ms", split_ums}}));
+      }
+      Json bindings = Json::array({
+          {{"activation_policy", "A16Only"},
+           {"format", "mivfp4_gauss_g64_s16_v1"},
+           {"in_features", U64(K)},
+           {"leading_shape", Json::array({E})},
+           {"name", g_name},
+           {"object_id", 0U},
+           {"out_features", U64(N)},
+           {"use", "moe_expert_gate"}},
+          {{"activation_policy", "A16Only"},
+           {"format", "mivfp4_gauss_g64_s16_v1"},
+           {"in_features", U64(K)},
+           {"leading_shape", Json::array({E})},
+           {"name", u_name},
+           {"object_id", 1U},
+           {"out_features", U64(N)},
+           {"use", "moe_expert_up"}},
+      });
+      Json manifest = {
+          {"bindings", bindings},
+          {"container_version", 2U},
+          {"format_features", {{"colocated_moe_gate_up", colocated}}},
+          {"model", {{"source_profile", "p3b_test"}, {"source_repo", "test"}, {"source_revision", "0"}}},
+          {"objects", objects},
+          {"payload_bytes", U64(payload.size())},
+          {"schema", "miv-artifact-v2"},
+          {"views", Json::array()},
+      };
+      const std::string man_str = manifest.dump();
+      const U64 man_off = 64ULL;
+      const U64 man_bytes = man_str.size();
+      const U64 pay_off = ((man_off + man_bytes + 4095ULL) / 4096ULL) * 4096ULL;
+      std::array<std::byte, 64> hdr{};
+      auto put_u32 = [&](std::size_t o, U32 v) { std::memcpy(hdr.data() + o, &v, 4); };
+      auto put_u64 = [&](std::size_t o, U64 v) { std::memcpy(hdr.data() + o, &v, 8); };
+      std::memcpy(hdr.data(), kArtifactMagic.data(), 8);
+      put_u32(8, 2U);
+      put_u32(12, 64U);
+      put_u64(16, man_off);
+      put_u64(24, man_bytes);
+      put_u64(32, pay_off);
+      put_u64(40, payload.size());
+      put_u32(48, 2U);
+      put_u32(52, artifact_crc32(std::as_bytes(std::span(man_str.data(), man_str.size()))));
+      put_u32(56, artifact_crc32({hdr.data(), 56}));
+      put_u32(60, kArtifactFlagNaxLaneV2);
+      std::ofstream f(out_path, std::ios::binary | std::ios::trunc);
+      f.write(reinterpret_cast<const char *>(hdr.data()), hdr.size());
+      f.write(man_str.data(), static_cast<std::streamsize>(man_str.size()));
+      std::vector<char> pad(pay_off - (man_off + man_bytes), 0);
+      f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+      f.write(reinterpret_cast<const char *>(payload.data()),
+              static_cast<std::streamsize>(payload.size()));
+      require(f.good(), "failed to write synthetic .miv");
+    };
+
+    const auto sp_path = tmp_dir / "p3b_split.miv";
+    const auto cl_path = tmp_dir / "p3b_coloc.miv";
+    write_miv_v2(sp_path, false);
+    write_miv_v2(cl_path, true);
+    auto art_sp = ArtifactModel::open(sp_path, /*verify_payload=*/true);
+    auto art_cl = ArtifactModel::open(cl_path, /*verify_payload=*/true);
+    for (U32 row = 0; row < E * N; ++row) {
+      const auto g_sp = art_sp.decode_weight_row(art_sp.object(0U), row, 0U, K);
+      const auto g_cl = art_cl.decode_weight_row(art_cl.object(0U), row, 0U, K);
+      const auto u_sp = art_sp.decode_weight_row(art_sp.object(1U), row, 0U, K);
+      const auto u_cl = art_cl.decode_weight_row(art_cl.object(1U), row, 0U, K);
+      require(g_cl == g_sp, "P3b decode_weight_row gate_proj mismatch at row " + std::to_string(row));
+      require(u_cl == u_sp, "P3b decode_weight_row up_proj alias mismatch at row " + std::to_string(row));
+    }
+    // Validate dispatch.cpp make_kernel_key + materialize_model accept both!
+    for (U32 bi = 0; bi < 2U; ++bi) {
+      const auto key = make_kernel_key(
+          art_cl.bindings()[bi], art_cl.object(bi), 1U, ActivationProfile::a16,
+          KernelFusedOp::linear, KernelAlignmentClass::full, 2U);
+      require(key.geometry == KernelGeometry::moe_expert,
+              "P3b dispatch key geometry mismatch");
+    }
+    auto plan = plan_model_materialization(art_cl, ctx);
+    auto mat = materialize_model(art_cl, std::move(plan), ctx);
+    const auto mg = mat.parent_view(0U);
+    const auto mu = mat.parent_view(1U);
+    require(is_moe_mivfp4_colocated_pair(mg, mu),
+            "Materialized colocated pair not recognized");
+    artifact_roundtrip_verified = true;
+  }
+
+  return {{"qwen4_dims_verified", qwen4_dims_verified},
+          {"kernel_parity_checks", kernel_parity_checks},
+          {"artifact_roundtrip_verified", artifact_roundtrip_verified},
+          {"passed", true}};
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2484,6 +3340,7 @@ int main(int argc, char **argv) {
 
     auto ctx = MetalContext::create();
     const auto r1 = test_pso_sram_and_moe_schedulers(ctx, libs);
+    const auto r7 = test_p3b_moe_gate_up_colocated(ctx, libs, tmp_dir);
     const auto r6 = test_dimb_64tg_argmax_and_moe9_t1(ctx, libs);
     const auto r2 =
         test_pretiled_qmv_t1(ctx, libs, python_exe, repo_root, tmp_dir);
@@ -2495,6 +3352,7 @@ int main(int argc, char **argv) {
 
     std::cout << Json({{"schema", "omlx-m5-step4-moe-ar-tests-v1"},
                        {"pso_sram_and_moe_schedulers", r1},
+                       {"p3b_moe_gate_up_colocated", r7},
                        {"dimb_64tg_argmax_and_moe9_t1", r6},
                        {"pretiled_qmv_t1", r2},
                        {"shared_kv_arena_and_moe_packed_batch", r3},

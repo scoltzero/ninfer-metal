@@ -39,7 +39,8 @@ inline constexpr std::uint32_t kArtifactValidFlagsMask =
 [[nodiscard]] constexpr bool
 is_mivfp4_nax_v2_layout(std::string_view layout) noexcept {
   return layout == "mivfp4_nax_lane_g64_v2" ||
-         layout == "mivfp4_expert_nax_lane_g64_v2";
+         layout == "mivfp4_expert_nax_lane_g64_v2" ||
+         layout == "mivfp4_expert_gate_up_colocated_g64_v1";
 }
 
 struct ArtifactPlane {
@@ -64,6 +65,7 @@ struct ArtifactObject {
   std::vector<ArtifactPlane> planes;
   std::vector<std::string> source_tensors;
   std::string input_transform = "none";
+  std::string colocated_with;
 
   [[nodiscard]] bool has_fwht64() const noexcept {
     return input_transform == "fwht64";

@@ -3387,7 +3387,44 @@ public:
       wrote_expert_output = true;
     }
     if (!handled && config.is_qwen4_exp) {
-      q4_moe_fallback(e, moe_in, rows, dynamic_rows, explicit_t);
+      if (is_moe_mivfp4_colocated_pair(moe_gate, moe_up)) {
+        const std::string up_tag =
+            std::string((moe_gate.format == "mivfp4_e2m1_g64_s16_v1") ? "e2m1"
+                                                                      : "gauss") +
+            "_coloc";
+        const auto up_params =
+            words({experts, top, f, h, U32(moe_gate.padded_k), rows, 0U, 0U});
+        const Ref gw_c = moe_mivfp4_codes_plane(moe_gate);
+        const Ref gw_ms = moe_mivfp4_ms_plane(moe_gate);
+        auto &d1 = e.emit(
+            "moe", "omlx_m5_mivfp4_" + up_tag + "_moe_w4a16_swiglu_grouped",
+            {.width = U64(rows) * top * ((f + 15U) / 16U) * 128U},
+            {.width = 128U},
+            {moe_in, get("route_ids"), gw_c, gw_ms, gw_c, gw_ms,
+             get("product")});
+        e.dynamic(d1, 7, up_params, tok_w5);
+        if (moe_down.has_fwht64()) {
+          detail::forward::emit_fwht64_bf16(e, get("product"), get("product"),
+                                            f, explicit_t, top);
+        }
+        auto dn_name =
+            detail::forward::select_grouped_expert_kernel(moe_down.format);
+        if (is_moe_mivfp4_pretiled_layout(moe_down.layout)) {
+          dn_name.insert(dn_name.find("_moe_w4a16_"), "_pretiled");
+        }
+        const auto dn_params =
+            words({experts, top, h, f, U32(moe_down.padded_k), rows, 1U, 1U});
+        auto &d2 = e.emit(
+            "moe", dn_name,
+            {.width = U64(rows) * top * ((h + 3U) / 4U) * 128U},
+            {.width = 128U},
+            {get("product"), get("route_ids"), get("q4_ones"),
+             moe_mivfp4_codes_plane(moe_down), moe_mivfp4_ms_plane(moe_down),
+             get("expert_output")});
+        e.dynamic(d2, 6, dn_params, tok_w5);
+      } else {
+        q4_moe_fallback(e, moe_in, rows, dynamic_rows, explicit_t);
+      }
       handled = true;
       wrote_expert_output = true;
     }
@@ -3423,30 +3460,40 @@ public:
       e.dynamic(d2, 6, down_params, tok_w5);
       handled = true;
     }
+    const bool mtp_coloc_miv = is_moe_mivfp4_colocated_pair(moe_gate, moe_up);
     if (!handled && is_moe_mivfp4_format(moe_gate.format) &&
         is_moe_mivfp4_format(moe_down.format) &&
         moe_gate.format == moe_up.format &&
-        is_moe_mivfp4_untiled_layout(moe_gate.layout) &&
-        is_moe_mivfp4_untiled_layout(moe_up.layout) &&
-        is_moe_mivfp4_untiled_layout(moe_down.layout)) {
-      const char *up_tag = (moe_gate.format == "mivfp4_e2m1_g64_s16_v1")
-                               ? "e2m1"
-                               : "gauss";
-      const char *down_tag = (moe_down.format == "mivfp4_e2m1_g64_s16_v1")
-                                 ? "e2m1"
-                                 : "gauss";
+        (mtp_coloc_miv ||
+         (moe_gate.layout == moe_up.layout &&
+          (is_moe_mivfp4_untiled_layout(moe_gate.layout) ||
+           is_moe_mivfp4_pretiled_layout(moe_gate.layout)))) &&
+        (is_moe_mivfp4_untiled_layout(moe_down.layout) ||
+         is_moe_mivfp4_pretiled_layout(moe_down.layout))) {
+      const std::string up_tag =
+          std::string((moe_gate.format == "mivfp4_e2m1_g64_s16_v1") ? "e2m1"
+                                                                    : "gauss") +
+          (mtp_coloc_miv
+               ? "_coloc"
+               : (is_moe_mivfp4_pretiled_layout(moe_gate.layout) ? "_pretiled"
+                                                                 : ""));
+      const std::string down_tag =
+          std::string((moe_down.format == "mivfp4_e2m1_g64_s16_v1") ? "e2m1"
+                                                                    : "gauss") +
+          (is_moe_mivfp4_pretiled_layout(moe_down.layout) ? "_pretiled" : "");
       const auto up_params =
           words({256U, 8U, f, h, U32(moe_gate.padded_k), rows, 0U, 0U});
       const auto down_params =
           words({256U, 8U, h, f, U32(moe_down.padded_k), rows, 1U, 1U});
+      const Ref gw_c = moe_mivfp4_codes_plane(moe_gate);
+      const Ref gw_ms = moe_mivfp4_ms_plane(moe_gate);
+      const Ref uw_c = mtp_coloc_miv ? gw_c : moe_mivfp4_codes_plane(moe_up);
+      const Ref uw_ms = mtp_coloc_miv ? gw_ms : moe_mivfp4_ms_plane(moe_up);
       auto &d1 = e.emit(
           "moe",
-          std::string("omlx_m5_mivfp4_") + up_tag +
-              "_moe_w4a16_swiglu_grouped",
-          {.width = U64(rows) * 8U * ((f + 3U) / 4U) * 128U}, {.width = 128U},
-          {moe_in, get("route_ids"), moe_mivfp4_codes_plane(moe_gate),
-           moe_mivfp4_ms_plane(moe_gate), moe_mivfp4_codes_plane(moe_up),
-           moe_mivfp4_ms_plane(moe_up), get("product")});
+          "omlx_m5_mivfp4_" + up_tag + "_moe_w4a16_swiglu_grouped",
+          {.width = U64(rows) * 8U * ((f + 15U) / 16U) * 128U}, {.width = 128U},
+          {moe_in, get("route_ids"), gw_c, gw_ms, uw_c, uw_ms, get("product")});
       e.dynamic(d1, 7, up_params, tok_w5);
       if (moe_down.has_fwht64()) {
         detail::forward::emit_fwht64_bf16(e, get("product"), get("product"), f,
@@ -3454,7 +3501,7 @@ public:
       }
       auto &d2 = e.emit(
           "moe",
-          std::string("omlx_m5_mivfp4_") + down_tag + "_moe_w4a16_down_reduce",
+          "omlx_m5_mivfp4_" + down_tag + "_moe_w4a16_down_reduce",
           {.width = U64(rows) * ((h + 7U) / 8U) * 256U}, {.width = 256U},
           {get("product"), get("route_ids"), get("route_scores"),
            moe_mivfp4_codes_plane(moe_down), moe_mivfp4_ms_plane(moe_down),

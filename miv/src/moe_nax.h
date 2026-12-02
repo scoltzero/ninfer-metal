@@ -142,6 +142,25 @@ inline constexpr bool is_moe_mivfp4_pretiled_layout(
   return layout == "mivfp4_expert_nax_lane_g64_v2";
 }
 
+inline constexpr bool is_moe_mivfp4_colocated_layout(
+    std::string_view layout) noexcept {
+  return layout == "mivfp4_expert_gate_up_colocated_g64_v1";
+}
+
+inline constexpr bool is_moe_mivfp4_colocated_alias_layout(
+    std::string_view layout) noexcept {
+  return layout == "mivfp4_expert_colocated_alias_v1";
+}
+
+inline bool is_moe_mivfp4_colocated_pair(
+    const MaterializedWeightView &gw,
+    const MaterializedWeightView &uw) noexcept {
+  return is_moe_mivfp4_format(gw.format) && gw.format == uw.format &&
+         gw.padded_k == uw.padded_k &&
+         is_moe_mivfp4_colocated_layout(gw.layout) &&
+         is_moe_mivfp4_colocated_alias_layout(uw.layout);
+}
+
 inline constexpr bool is_moe_mivfp4_untiled_layout(
     std::string_view layout) noexcept {
   return layout == "mivfp4_expert_rowsplit_g64_v1" ||
@@ -152,27 +171,38 @@ inline std::string moe_mivfp4_prefix(const MaterializedWeightView &w) {
   const std::string base = (w.format == "mivfp4_gauss_g64_s16_v1")
                                ? "mivfp4_gauss"
                                : "mivfp4_e2m1";
+  if (is_moe_mivfp4_colocated_layout(w.layout)) {
+    return base + "_coloc";
+  }
   return is_moe_mivfp4_pretiled_layout(w.layout) ? base : (base + "_untiled");
 }
 
 inline Ref moe_mivfp4_codes_plane(const MaterializedWeightView &w) {
-  return plane(w, is_moe_mivfp4_pretiled_layout(w.layout) ? "nax_codes" : "codes");
+  return plane(w, (is_moe_mivfp4_pretiled_layout(w.layout) ||
+                   is_moe_mivfp4_colocated_layout(w.layout))
+                      ? "nax_codes"
+                      : "codes");
 }
 
 inline Ref moe_mivfp4_ms_plane(const MaterializedWeightView &w) {
-  return plane(w, is_moe_mivfp4_pretiled_layout(w.layout) ? "nax_ms" : "ms");
+  return plane(w, (is_moe_mivfp4_pretiled_layout(w.layout) ||
+                   is_moe_mivfp4_colocated_layout(w.layout))
+                      ? "nax_ms"
+                      : "ms");
 }
 
 inline bool moe_nax_weight_eligible(const MaterializedWeightView &gw,
                                     const MaterializedWeightView &uw,
                                     const MaterializedWeightView &dw, U32 h,
                                     U32 f) {
+  const bool coloc_mivfp4 = is_moe_mivfp4_colocated_pair(gw, uw);
   if (gw.format != uw.format || gw.padded_k != uw.padded_k ||
-      gw.layout != uw.layout) {
+      (!coloc_mivfp4 && gw.layout != uw.layout)) {
     return false;
   }
   if (is_moe_mivfp4_format(gw.format) && is_moe_mivfp4_format(dw.format)) {
-    const bool g_ok = is_moe_mivfp4_pretiled_layout(gw.layout) ||
+    const bool g_ok = coloc_mivfp4 ||
+                      is_moe_mivfp4_pretiled_layout(gw.layout) ||
                       is_moe_mivfp4_untiled_layout(gw.layout);
     const bool d_ok = is_moe_mivfp4_pretiled_layout(dw.layout) ||
                       is_moe_mivfp4_untiled_layout(dw.layout);
@@ -348,6 +378,11 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
   }
 
   if (is_moe_mivfp4_format(gw.format) && is_moe_mivfp4_format(dw.format)) {
+    const bool coloc = is_moe_mivfp4_colocated_pair(gw, uw);
+    const Ref gw_c = moe_mivfp4_codes_plane(gw);
+    const Ref gw_ms = moe_mivfp4_ms_plane(gw);
+    const Ref uw_c = coloc ? gw_c : moe_mivfp4_codes_plane(uw);
+    const Ref uw_ms = coloc ? gw_ms : moe_mivfp4_ms_plane(uw);
     const std::string up_pfx = moe_mivfp4_prefix(gw);
     const std::string dn_pfx = moe_mivfp4_prefix(dw);
     if (use_wide) {
@@ -361,8 +396,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
       auto &up_nax = e.emit(
           "moe_nax", up_fn, make_wide_grid(up_x_tiles, 128u), {.width = 128u},
           {norm, ws.tile_assign, ws.tile_expert, ws.tile_valid_rows,
-           ws.total_tiles, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
-           moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw), ws.mid_f16});
+           ws.total_tiles, gw_c, gw_ms, uw_c, uw_ms, ws.mid_f16});
       e.dynamic(up_nax, 10,
                 words({f, h, U32(gw.padded_k), gemm_max_tiles_word, top_k}));
       e.record_weight(gw, f, h, "moe_nax_m5_v1", up_tag, {}, "legacy_route_v1",
@@ -400,8 +434,7 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
           {.width = U64(up_x_tiles) * 128u, .height = max_tiles},
           {.width = 128u},
           {norm, ws.tile_assign, ws.tile_expert, ws.tile_valid_rows,
-           ws.total_tiles, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
-           moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw), ws.mid_f16});
+           ws.total_tiles, gw_c, gw_ms, uw_c, uw_ms, ws.mid_f16});
       e.dynamic(up_nax, 10, words({f, h, U32(gw.padded_k), max_tiles, top_k}));
       e.record_weight(gw, f, h, "moe_nax_m5_v1", "moe_mivfp4_nax_swiglu_v1", {},
                       "legacy_route_v1", {}, false, explicit_t);
@@ -789,6 +822,11 @@ inline bool emit_moe_w4a8_nax_ffn(
   const U32 up_x_tiles_32 = (f + 31u) / 32u;
   const U32 dn_x_tiles = (h + 63u) / 64u;
   if (is_mivfp4) {
+    const bool coloc = is_moe_mivfp4_colocated_pair(gw, uw);
+    const Ref gw_c = moe_mivfp4_codes_plane(gw);
+    const Ref gw_ms = moe_mivfp4_ms_plane(gw);
+    const Ref uw_c = coloc ? gw_c : moe_mivfp4_codes_plane(uw);
+    const Ref uw_ms = coloc ? gw_ms : moe_mivfp4_ms_plane(uw);
     const std::string up_pfx = moe_mivfp4_prefix(gw);
     const std::string dn_pfx = moe_mivfp4_prefix(dw);
     const Ref eff_mid_ra =
@@ -800,8 +838,7 @@ inline bool emit_moe_w4a8_nax_ffn(
           "w4a8_moe_nax", up_fn, make_wide_grid(up_x_tiles_64, 128u),
           {.width = 128u},
           {a8_qa, a8_sa, ws.tile_assign, ws.tile_expert, ws.tile_valid_rows,
-           ws.total_tiles, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
-           moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw), ws.mid_qa,
+           ws.total_tiles, gw_c, gw_ms, uw_c, uw_ms, ws.mid_qa,
            ws.mid_sa, eff_mid_ra});
       e.dynamic(up_nax, 13,
                 words({f, h, U32(gw.padded_k), gemm_max_tiles_word, packed_a8_mp,
@@ -834,8 +871,7 @@ inline bool emit_moe_w4a8_nax_ffn(
           "w4a8_moe_nax", up_fn, make_wide_grid(up_x_tiles_32, 128u),
           {.width = 128u},
           {a8_qa, a8_sa, ws.tile_assign, ws.tile_expert, ws.tile_valid_rows,
-           ws.total_tiles, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
-           moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw), ws.mid_f16});
+           ws.total_tiles, gw_c, gw_ms, uw_c, uw_ms, ws.mid_f16});
       e.dynamic(up_nax, 11,
                 words({f, h, U32(gw.padded_k), gemm_max_tiles_word, packed_a8_mp,
                        0u}));
@@ -2206,9 +2242,11 @@ inline bool can_moe9_mivfp4(
       (f % 64u) != 0u || (f % 16u) != 0u) {
     return false;
   }
+  const bool coloc_mivfp4 = is_moe_mivfp4_colocated_pair(gw, uw);
   if (!is_moe_mivfp4_format(gw.format) || gw.format != uw.format ||
-      gw.layout != uw.layout || !is_moe_mivfp4_format(dw.format) ||
-      !(is_moe_mivfp4_pretiled_layout(gw.layout) ||
+      (!coloc_mivfp4 && gw.layout != uw.layout) ||
+      !is_moe_mivfp4_format(dw.format) ||
+      !(coloc_mivfp4 || is_moe_mivfp4_pretiled_layout(gw.layout) ||
         is_moe_mivfp4_untiled_layout(gw.layout)) ||
       !(is_moe_mivfp4_pretiled_layout(dw.layout) ||
         is_moe_mivfp4_untiled_layout(dw.layout)) ||
@@ -2445,6 +2483,11 @@ inline bool emit_moe9_mivfp4_bt(
   (void)moe9_resolve_shared_mivfp4_or_q8(shared_dw, dn_cb, affine_cache, h, f,
                                          &sdc, &sds, &dn_smode, &dn_spad);
 
+  const bool coloc = is_moe_mivfp4_colocated_pair(gw, uw);
+  const Ref gw_c = moe_mivfp4_codes_plane(gw);
+  const Ref gw_ms = moe_mivfp4_ms_plane(gw);
+  const Ref uw_c = coloc ? gw_c : moe_mivfp4_codes_plane(uw);
+  const Ref uw_ms = coloc ? gw_ms : moe_mivfp4_ms_plane(uw);
   const std::optional<U32> tok_w8 =
       explicit_t.has_value() ? std::nullopt : std::optional<U32>{8u};
   const std::string up_fn =
@@ -2454,8 +2497,7 @@ inline bool emit_moe9_mivfp4_bt(
       {.width = U64((f + 7u) / 8u) * 64u,
        .height = U64(rows) * U64(top_k + 1u)},
       {.width = 64u},
-      {norm, route_ids, moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
-       moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw), sgc, sgs, suc, sus,
+      {norm, route_ids, gw_c, gw_ms, uw_c, uw_ms, sgc, sgs, suc, sus,
        mid_buf});
   e.dynamic(up_d, 11,
             words({f, h, U32(gw.padded_k), up_spad, up_smode, num_experts,
@@ -2645,9 +2687,13 @@ inline bool emit_moe9_mivfp4_fused_all_bt(
     U32 rows, U32 h, U32 f, U32 top_k, U32 num_experts, bool norm_topk_prob,
     bool qwen4_round, U32 layer_slot, U32 gpu_cores,
     std::optional<U32> explicit_t = {}, Ref fallback_mid = {}) {
+  const bool coloc = is_moe_mivfp4_colocated_pair(gw, uw);
+  const bool layout_compat =
+      coloc ? is_moe_mivfp4_pretiled_layout(dw.layout)
+            : (gw.layout == dw.layout);
   if (!moe9_fused_all_enabled() || !sync_buf.buffer ||
       sync_buf.bytes < kMoe9FusedSyncMinBytes || gw.has_fwht64() ||
-      gw.format != dw.format || gw.layout != dw.layout || sgate_w == nullptr) {
+      gw.format != dw.format || !layout_compat || sgate_w == nullptr) {
     return false;
   }
   if (!can_moe9_router_qwen4_fused_bt(router_w, affine_cache, rows, h,
@@ -2755,13 +2801,17 @@ inline bool emit_moe9_mivfp4_fused_all_bt(
     return false;
   }
 
-  const bool pretiled = is_moe_mivfp4_pretiled_layout(gw.layout);
+  const bool pretiled = is_moe_mivfp4_pretiled_layout(gw.layout) || coloc;
   const bool use_t512 = pretiled && moe9_fused_use_t512();
   const U32 tptg = use_t512 ? 512u : 256u;
   const U32 grid_tgs = moe9_fused_grid_tgs(gpu_cores);
   if (grid_tgs == 0u) {
     return false;
   }
+  const Ref gw_c = moe_mivfp4_codes_plane(gw);
+  const Ref gw_ms = moe_mivfp4_ms_plane(gw);
+  const Ref uw_c = coloc ? gw_c : moe_mivfp4_codes_plane(uw);
+  const Ref uw_ms = coloc ? gw_ms : moe_mivfp4_ms_plane(uw);
   const bool only_t1 = (rows == 1u);
   const std::string fn = "omlx_m5_moe9_" + moe_mivfp4_prefix(gw) +
                          (use_t512 ? "_all_fused_t512" : "_all_fused_t256") +
@@ -2775,8 +2825,7 @@ inline bool emit_moe9_mivfp4_fused_all_bt(
       "moe_nax", fn, {.width = U64(grid_tgs) * U64(tptg), .height = 1u},
       {.width = tptg},
       {norm, r_c, r_a0, r_a1, sg_c, sg_a0, sg_a1,
-       moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
-       moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw),
+       gw_c, gw_ms, uw_c, uw_ms,
        moe_mivfp4_codes_plane(dw), moe_mivfp4_ms_plane(dw),
        sgc, sgs, suc, sus, sdc, sds, router_logits_out, route_ids_out,
        route_scores_out, shared_gate_out, mid_buf, delta_out, sync_buf});
@@ -2822,9 +2871,13 @@ inline bool emit_moe9_mivfp4_fused_ffn_bt(
     Ref residual_add_in = {}, Ref rms_sq_buf = {}, U32 sq_slot = 0u,
     bool fuse_add_sq = false, U32 top_k = 8u, U32 num_experts = 256u,
     bool qwen4_round = false, Ref fallback_mid = {}) {
+  const bool coloc = is_moe_mivfp4_colocated_pair(gw, uw);
+  const bool layout_compat =
+      coloc ? is_moe_mivfp4_pretiled_layout(dw.layout)
+            : (gw.layout == dw.layout);
   if (!moe9_fused_enabled() || !sync_buf.buffer ||
       sync_buf.bytes < kMoe9FusedSyncMinBytes || gw.format != dw.format ||
-      gw.layout != dw.layout) {
+      !layout_compat) {
     return false;
   }
   if (!can_moe9_mivfp4(ws, gw, uw, dw, shared_gw, shared_uw, shared_dw,
@@ -2867,13 +2920,17 @@ inline bool emit_moe9_mivfp4_fused_ffn_bt(
     return false;
   }
 
-  const bool pretiled = is_moe_mivfp4_pretiled_layout(gw.layout);
+  const bool pretiled = is_moe_mivfp4_pretiled_layout(gw.layout) || coloc;
   const bool use_t512 = pretiled && moe9_fused_use_t512();
   const U32 tptg = use_t512 ? 512u : 256u;
   const U32 grid_tgs = moe9_fused_grid_tgs(gpu_cores);
   if (grid_tgs == 0u) {
     return false;
   }
+  const Ref gw_c = moe_mivfp4_codes_plane(gw);
+  const Ref gw_ms = moe_mivfp4_ms_plane(gw);
+  const Ref uw_c = coloc ? gw_c : moe_mivfp4_codes_plane(uw);
+  const Ref uw_ms = coloc ? gw_ms : moe_mivfp4_ms_plane(uw);
   const bool only_t1 = (rows == 1u);
   const std::string tag = use_t512 ? "_ffn_fused_t512" : "_ffn_fused_t256";
   const std::optional<U32> tok_w13 =
@@ -2889,8 +2946,7 @@ inline bool emit_moe9_mivfp4_fused_ffn_bt(
         "moe_nax", fn, {.width = U64(grid_tgs) * U64(tptg), .height = 1u},
         {.width = tptg},
         {norm, route_ids, route_scores, shared_gate_logit, norm,
-         moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
-         moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw),
+         gw_c, gw_ms, uw_c, uw_ms,
          moe_mivfp4_codes_plane(dw), moe_mivfp4_ms_plane(dw),
          sgc, sgs, suc, sus, sdc, sds, mid_buf, delta_out, sync_buf,
          rms_sq_buf});
@@ -2909,8 +2965,7 @@ inline bool emit_moe9_mivfp4_fused_ffn_bt(
         "moe_nax", fn, {.width = U64(grid_tgs) * U64(tptg), .height = 1u},
         {.width = tptg},
         {norm, route_ids, route_scores, shared_gate_logit, norm_or_res,
-         moe_mivfp4_codes_plane(gw), moe_mivfp4_ms_plane(gw),
-         moe_mivfp4_codes_plane(uw), moe_mivfp4_ms_plane(uw),
+         gw_c, gw_ms, uw_c, uw_ms,
          moe_mivfp4_codes_plane(dw), moe_mivfp4_ms_plane(dw),
          sgc, sgs, suc, sus, sdc, sds, mid_buf, delta_out, sync_buf});
     e.dynamic(d, 20,

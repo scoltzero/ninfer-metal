@@ -397,9 +397,24 @@ void validate_format_contract(const ArtifactObject &object,
   }
   const auto rows = flattened_rows(object);
   const auto padded_k = object.padded_k;
+  if (object.layout != "mivfp4_expert_colocated_alias_v1" &&
+      !object.colocated_with.empty()) {
+    throw std::runtime_error(
+        "artifact colocated_with is only valid for colocated alias layouts: " +
+        object.name);
+  }
   if (mivfp4 != nullptr) {
     if (container_version < kVersionV2) {
       throw std::runtime_error("artifact mivfp4 format requires container version 2");
+    }
+    if (object.layout == "mivfp4_expert_colocated_alias_v1") {
+      if (object.shape.size() != 3 || object.planes.size() != 1 ||
+          object.colocated_with.empty()) {
+        throw std::runtime_error(
+            "artifact mivfp4 colocated alias contract mismatch: " + object.name);
+      }
+      static_cast<void>(require_plane(object, 0, "colocated_alias", 256ULL));
+      return;
     }
     if (object.planes.size() != 2) {
       throw std::runtime_error("artifact mivfp4 plane count mismatch");
@@ -435,6 +450,26 @@ void validate_format_contract(const ArtifactObject &object,
           object, 1, "nax_ms",
           checked_multiply(total_padded_rows, (padded_k / 64) * 4,
                            "mivfp4 expert NAX ms")));
+      return;
+    }
+    if (object.layout == "mivfp4_expert_gate_up_colocated_g64_v1") {
+      if (object.shape.size() != 3) {
+        throw std::runtime_error(
+            "artifact mivfp4 3D colocated expert NAX geometry mismatch");
+      }
+      const auto experts = object.shape[0];
+      const auto expert_rows = object.shape[1];
+      const auto padded_n = ((expert_rows + 15) / 16) * 16;
+      const auto total_padded_rows =
+          checked_multiply(experts, padded_n, "mivfp4 expert padded rows");
+      static_cast<void>(require_plane(
+          object, 0, "nax_codes",
+          checked_multiply(total_padded_rows, padded_k,
+                           "mivfp4 colocated expert NAX codes")));
+      static_cast<void>(require_plane(
+          object, 1, "nax_ms",
+          checked_multiply(total_padded_rows, (padded_k / 64) * 8,
+                           "mivfp4 colocated expert NAX ms")));
       return;
     }
     const auto expected_layout = object.shape.size() == 2
@@ -1182,6 +1217,13 @@ ArtifactModel ArtifactModel::open(const std::filesystem::path &path,
     } else {
       object.input_transform = "none";
     }
+    if (record.contains("colocated_with")) {
+      if (!record.at("colocated_with").is_string()) {
+        throw std::runtime_error(
+            "artifact object colocated_with must be a string");
+      }
+      object.colocated_with = record.at("colocated_with").get<std::string>();
+    }
     if (object.id != index || object.name.empty() || object.object_bytes == 0 ||
         object.object_offset % kObjectAlignment != 0 ||
         object.object_offset < previous_object_end ||
@@ -1241,6 +1283,25 @@ ArtifactModel ArtifactModel::open(const std::filesystem::path &path,
   }
   if (previous_object_end != payload_bytes) {
     throw std::runtime_error("artifact payload has trailing bytes");
+  }
+  for (const auto &object : impl->objects) {
+    if (object.layout != "mivfp4_expert_colocated_alias_v1") {
+      continue;
+    }
+    const auto target_it = impl->object_ids.find(object.colocated_with);
+    if (target_it == impl->object_ids.end() || target_it->second == object.id) {
+      throw std::runtime_error(
+          "artifact colocated alias references missing or invalid target: " +
+          object.name);
+    }
+    const auto &target = impl->objects[target_it->second];
+    if (target.layout != "mivfp4_expert_gate_up_colocated_g64_v1" ||
+        target.format != object.format || target.shape != object.shape ||
+        target.padded_k != object.padded_k ||
+        target.input_transform != object.input_transform) {
+      throw std::runtime_error(
+          "artifact colocated alias target contract mismatch: " + object.name);
+    }
   }
   if (verify_payload) {
     verify_objects_parallel(impl->file.data() + payload_offset, impl->objects,
@@ -1527,6 +1588,51 @@ ArtifactModel::decode_weight_row(const ArtifactObject &selected_object,
         std::uint32_t ms_u = 0;
         std::memcpy(&ms_u,
                     ms.data() + e_ms_base + (g * padded_n + row_in_e) * 4, 4);
+        const auto super_scale =
+            bf16_to_float(static_cast<std::uint16_t>(ms_u & 0xFFFFU));
+        const auto u_sub = static_cast<std::int32_t>(
+            (ms_u >> (16U + static_cast<std::uint32_t>(sub) * 4U)) & 0x0FU);
+        const auto prod_i8 = decode_mivfp4_unit_i8(*mivfp4, nib) * u_sub;
+        result.push_back(super_scale * static_cast<float>(prod_i8));
+      }
+      return finalize_row(std::move(result));
+    }
+    if (selected_object.layout == "mivfp4_expert_gate_up_colocated_g64_v1" ||
+        selected_object.layout == "mivfp4_expert_colocated_alias_v1") {
+      const bool is_alias =
+          (selected_object.layout == "mivfp4_expert_colocated_alias_v1");
+      const ArtifactObject &backing =
+          is_alias ? object(selected_object.colocated_with) : selected_object;
+      const std::uint64_t half = is_alias ? 1ULL : 0ULL;
+      const auto expert_rows = selected_object.shape[1];
+      const auto expert_idx = row / expert_rows;
+      const auto row_in_e = row % expert_rows;
+      constexpr std::uint64_t bn = 16;
+      const auto padded_n = ((expert_rows + bn - 1) / bn) * bn;
+      const auto n_tiles = padded_n / bn;
+      const auto n_r4 = padded_n / 4;
+      const auto r4 = row_in_e / 4;
+      const auto sub_r = row_in_e % 4;
+      const auto codes = plane_bytes(backing, plane(backing, "nax_codes"));
+      const auto ms = plane_bytes(backing, plane(backing, "nax_ms"));
+      const auto rn = row_in_e % bn;
+      const auto tile_row = row_in_e / bn;
+      for (std::uint64_t column = decode_start;
+           column < decode_start + decode_count; ++column) {
+        const auto g = column / 64;
+        const auto col_in_g = column % 64;
+        const auto slot = pi64_slot(col_in_g);
+        const auto sub = col_in_g / 16;
+        const auto tile_idx = (expert_idx * n_tiles + tile_row) * groups + g;
+        const auto c_byte = static_cast<std::uint8_t>(
+            codes[tile_idx * 1024 + half * 512 + rn * 32 + slot / 2]);
+        const auto nib =
+            static_cast<std::uint8_t>((c_byte >> ((slot & 1U) * 4U)) & 0x0FU);
+        const auto ms_off =
+            (((expert_idx * groups + g) * n_r4 + r4) * 8 + half * 4 + sub_r) *
+            4;
+        std::uint32_t ms_u = 0;
+        std::memcpy(&ms_u, ms.data() + ms_off, 4);
         const auto super_scale =
             bf16_to_float(static_cast<std::uint16_t>(ms_u & 0xFFFFU));
         const auto u_sub = static_cast<std::int32_t>(

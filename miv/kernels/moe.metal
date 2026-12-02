@@ -1120,13 +1120,17 @@ inline void moe_mivfp4_w4a16_assignment(device const bfloat *input,
   }
 }
 
-template <uint Codebook, bool PreTiled>
+template <uint Codebook, bool PreTiled, bool Colocated = false>
 inline void moe_mivfp4_swiglu_grouped_impl(
     device const bfloat *input, device const uint *indices,
     device const uchar *g_codes, device const uint *g_ms,
     device const uchar *u_codes, device const uint *u_ms,
     device bfloat *output, constant MoeParams &params,
     uint lane, uint simdgroup, uint tg_x) {
+  if constexpr (Colocated) {
+    (void)u_codes;
+    (void)u_ms;
+  }
   const uint tiles_per_assign = (params.output_features + 15u) / 16u;
   const uint assignments = params.tokens * params.top_k;
   if (tiles_per_assign == 0u ||
@@ -1158,8 +1162,11 @@ inline void moe_mivfp4_swiglu_grouped_impl(
   const uint s_idx = PreTiled ? ((lane >> 1u) & 3u) : (lane >> 3u);
   const uint padded_n = (params.output_features + 15u) & ~15u;
   const ulong n_tiles = padded_n >> 4u;
-  const ulong e_codes_base = ulong(expert) * n_tiles * groups_per_row * 512ul;
+  const ulong tile_stride = Colocated ? 1024ul : 512ul;
+  const ulong e_codes_base = ulong(expert) * n_tiles * groups_per_row * tile_stride;
   const ulong e_ms_base = ulong(expert) * groups_per_row * ulong(padded_n);
+  const ulong n_r4 = ulong(padded_n >> 2u);
+  const ulong r4_base = ulong(row_base >> 2u);
   const ulong tile_row = tile;
   const ulong rn_base = simdgroup * 4u;
 
@@ -1177,20 +1184,26 @@ inline void moe_mivfp4_swiglu_grouped_impl(
       x0 = float(in_row[col0]);
     }
     const ulong pt_tile_off =
-        e_codes_base + (tile_row * groups_per_row + group) * 512ul;
-    const ulong pt_ms_off = e_ms_base + ulong(group) * ulong(padded_n) + row_base;
+        e_codes_base + (tile_row * groups_per_row + group) * tile_stride;
+    const ulong pt_ms_off = Colocated
+        ? (((ulong(expert) * groups_per_row + ulong(group)) * n_r4 + r4_base) * 8ul)
+        : (e_ms_base + ulong(group) * ulong(padded_n) + row_base);
     for (uint r = 0; r < valid_r; ++r) {
       const ulong frow = flattened_base + r;
       const uchar gb = PreTiled
                            ? g_codes[pt_tile_off + (rn_base + r) * 32ul + lane]
                            : g_codes[frow * code_row_bytes + ulong(group) * 32ul + lane];
-      const uchar ub = PreTiled
-                           ? u_codes[pt_tile_off + (rn_base + r) * 32ul + lane]
-                           : u_codes[frow * code_row_bytes + ulong(group) * 32ul + lane];
+      const uchar ub = Colocated
+                           ? g_codes[pt_tile_off + 512ul + (rn_base + r) * 32ul + lane]
+                           : (PreTiled
+                                  ? u_codes[pt_tile_off + (rn_base + r) * 32ul + lane]
+                                  : u_codes[frow * code_row_bytes + ulong(group) * 32ul + lane]);
       const uint gms = PreTiled ? g_ms[pt_ms_off + r]
                                 : g_ms[frow * groups_per_row + group];
-      const uint ums = PreTiled ? u_ms[pt_ms_off + r]
-                                : u_ms[frow * groups_per_row + group];
+      const uint ums = Colocated
+                           ? g_ms[pt_ms_off + 4ul + r]
+                           : (PreTiled ? u_ms[pt_ms_off + r]
+                                       : u_ms[frow * groups_per_row + group]);
       const float geff = omlx_m5_mivfp4_super_scale_f32(gms) *
                          float(omlx_m5_mivfp4_sub_scale_i8(gms, s_idx));
       const float ueff = omlx_m5_mivfp4_super_scale_f32(ums) *
@@ -1318,3 +1331,25 @@ DEFINE_MIVFP4_MOE_SET(e2m1, 0u, false)
 DEFINE_MIVFP4_MOE_SET(gauss, 1u, false)
 DEFINE_MIVFP4_MOE_SET(e2m1_pretiled, 0u, true)
 DEFINE_MIVFP4_MOE_SET(gauss_pretiled, 1u, true)
+
+#define DEFINE_MIVFP4_MOE_COLOC_SWIGLU(tag, codebook)                          \
+  kernel void omlx_m5_mivfp4_##tag##_moe_w4a16_swiglu_grouped(                 \
+      device const bfloat *input [[buffer(0)]],                                \
+      device const uint *indices [[buffer(1)]],                                \
+      device const uchar *g_codes [[buffer(2)]],                               \
+      device const uint *g_ms [[buffer(3)]],                                   \
+      device const uchar *u_codes [[buffer(4)]],                               \
+      device const uint *u_ms [[buffer(5)]],                                   \
+      device bfloat *output [[buffer(6)]],                                     \
+      constant MoeParams &params [[buffer(7)]],                                \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint simdgroup [[simdgroup_index_in_threadgroup]],                       \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                    \
+    moe_mivfp4_swiglu_grouped_impl<codebook, true, true>(                      \
+        input, indices, g_codes, g_ms, u_codes, u_ms, output, params, lane,    \
+        simdgroup, tg_position.x);                                             \
+  }
+
+DEFINE_MIVFP4_MOE_COLOC_SWIGLU(e2m1_coloc, 0u)
+DEFINE_MIVFP4_MOE_COLOC_SWIGLU(gauss_coloc, 1u)
+#undef DEFINE_MIVFP4_MOE_COLOC_SWIGLU

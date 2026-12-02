@@ -2743,7 +2743,7 @@ static_assert(sizeof(W4A8MoeDownMivfp4TgStorage) == 8576ul,
 static_assert(sizeof(W4A8MoeDownMivfp4TgStorage) <= kApple10HighOccTgSramBytes,
               "W4A8MoeDownMivfp4TgStorage exceeds 10.0 KiB");
 
-template <bool PreTiled>
+template <bool PreTiled, bool Colocated = false>
 inline void w4a8_moe_fetch_mivfp4_32(
     device const uchar *codes,
     device const uint *ms,
@@ -2754,14 +2754,29 @@ inline void w4a8_moe_fetch_mivfp4_32(
     uint g,
     uint half_k,
     thread uint4 &raw_out,
-    thread uint &ms_out) {
+    thread uint &ms_out,
+    bool is_up = false) {
   if (w_col >= n_rows) {
     raw_out = uint4(0u);
     ms_out = 0u;
     return;
   }
   const uint groups_phys = padded_k >> 6u;
-  if constexpr (PreTiled) {
+  if constexpr (Colocated) {
+    const uint padded_n = (n_rows + 15u) & ~15u;
+    const uint tiles_per_exp = padded_n >> 4u;
+    const uint tile_n = w_col >> 4u;
+    const uint rn = w_col & 15u;
+    const ulong tile_idx =
+        (ulong(expert) * ulong(tiles_per_exp) + ulong(tile_n)) * ulong(groups_phys) + ulong(g);
+    const ulong half_c = is_up ? 512ul : 0ul;
+    raw_out = reinterpret_cast<device const uint4 *>(
+        codes + tile_idx * 1024ul + half_c + ulong(rn) * 32ul)[half_k];
+    const ulong n_r4 = ulong(padded_n >> 2u);
+    const ulong ms_blk = (ulong(expert) * ulong(groups_phys) + ulong(g)) * n_r4 + ulong(w_col >> 2u);
+    ms_out = ms[ms_blk * 8ul + (is_up ? 4ul : 0ul) + ulong(w_col & 3u)];
+  } else if constexpr (PreTiled) {
+    (void)is_up;
     const uint padded_n = (n_rows + 15u) & ~15u;
     const uint tiles_per_exp = padded_n >> 4u;
     const uint tile_n = w_col >> 4u;
@@ -2772,6 +2787,7 @@ inline void w4a8_moe_fetch_mivfp4_32(
         codes + tile_idx * 512ul + ulong(rn) * 32ul)[half_k];
     ms_out = ms[(ulong(expert) * ulong(groups_phys) + ulong(g)) * ulong(padded_n) + ulong(w_col)];
   } else {
+    (void)is_up;
     const ulong exp_row = ulong(expert) * ulong(n_rows) + ulong(w_col);
     raw_out = *reinterpret_cast<device const uint4 *>(
         codes + exp_row * ulong(padded_k >> 1u) + ulong(g) * 32ul + ulong(half_k) * 16ul);
@@ -2894,7 +2910,7 @@ inline void w4a8_moe_swiglu_epilogue_a8_phase_opt_ra(
   }
 }
 
-template <uint Codebook, bool PreTiled, bool OutputA8>
+template <uint Codebook, bool PreTiled, bool OutputA8, bool Colocated = false>
 inline void moe_mivfp4_w4a8_nax_swiglu_bm64_out64_impl(
     device const int8_t *qa,
     device const float *sa,
@@ -2972,8 +2988,12 @@ inline void moe_mivfp4_w4a8_nax_swiglu_bm64_out64_impl(
 
     const bool sg_is_up = ((sg & 1u) != 0u);
     const uint groups = p.k >> 6u;
-    device const uchar *wc_ptr = (!sg_is_up) ? g_codes : u_codes;
-    device const uint *wms_ptr = (!sg_is_up) ? g_ms : u_ms;
+    device const uchar *wc_ptr = Colocated ? g_codes : ((!sg_is_up) ? g_codes : u_codes);
+    device const uint *wms_ptr = Colocated ? g_ms : ((!sg_is_up) ? g_ms : u_ms);
+    if constexpr (Colocated) {
+      (void)u_codes;
+      (void)u_ms;
+    }
 
     if (tg_mem.tg_meta[2] <= 32u) {
       #pragma clang loop unroll(full)
@@ -2996,8 +3016,8 @@ inline void moe_mivfp4_w4a8_nax_swiglu_bm64_out64_impl(
               : uint4(0u);
           uint4 raw_w;
           uint ms_u;
-          w4a8_moe_fetch_mivfp4_32<PreTiled>(
-              wc_ptr, wms_ptr, tg_mem.tg_meta[0], w_col, p.n, p.padded_k, g, half_k, raw_w, ms_u);
+          w4a8_moe_fetch_mivfp4_32<PreTiled, Colocated>(
+              wc_ptr, wms_ptr, tg_mem.tg_meta[0], w_col, p.n, p.padded_k, g, half_k, raw_w, ms_u, sg_is_up);
 
           threadgroup_barrier(mem_flags::mem_threadgroup);
           *reinterpret_cast<threadgroup uint4 *>(tg_mem.kloop.As_i8 + a_r0 * kW4A8MoeLinStride + a_col16) = qa0;
@@ -3165,8 +3185,8 @@ inline void moe_mivfp4_w4a8_nax_swiglu_bm64_out64_impl(
             : uint4(0u);
         uint4 raw_w;
         uint ms_u;
-        w4a8_moe_fetch_mivfp4_32<PreTiled>(
-            wc_ptr, wms_ptr, tg_mem.tg_meta[0], w_col, p.n, p.padded_k, g, half_k, raw_w, ms_u);
+        w4a8_moe_fetch_mivfp4_32<PreTiled, Colocated>(
+            wc_ptr, wms_ptr, tg_mem.tg_meta[0], w_col, p.n, p.padded_k, g, half_k, raw_w, ms_u, sg_is_up);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         *reinterpret_cast<threadgroup uint4 *>(tg_mem.kloop.As_i8 + a_r0 * kW4A8MoeLinStride + a_col16) = qa0;
@@ -3328,8 +3348,12 @@ inline void moe_mivfp4_w4a8_nax_swiglu_bm64_out64_impl(
   // Portable Apple9 fallback (zero stack allocas: 4 rows/pass)
   const uint groups = p.k >> 6u;
   const bool sg_is_up = ((sg & 1u) != 0u);
-  device const uchar *wc_ptr = (!sg_is_up) ? g_codes : u_codes;
-  device const uint *wms_ptr = (!sg_is_up) ? g_ms : u_ms;
+  device const uchar *wc_ptr = Colocated ? g_codes : ((!sg_is_up) ? g_codes : u_codes);
+  device const uint *wms_ptr = Colocated ? g_ms : ((!sg_is_up) ? g_ms : u_ms);
+  if constexpr (Colocated) {
+    (void)u_codes;
+    (void)u_ms;
+  }
   const uint half_k = lane & 1u;
   const uint w_row = sg * 16u + (lane >> 1u);
   const uint a_col16 = (lane & 3u) * 16u;
@@ -3363,8 +3387,8 @@ inline void moe_mivfp4_w4a8_nax_swiglu_bm64_out64_impl(
             : uint4(0u);
         uint4 raw_w;
         uint ms_u;
-        w4a8_moe_fetch_mivfp4_32<PreTiled>(
-            wc_ptr, wms_ptr, tg_mem.tg_meta[0], w_col, p.n, p.padded_k, g, half_k, raw_w, ms_u);
+        w4a8_moe_fetch_mivfp4_32<PreTiled, Colocated>(
+            wc_ptr, wms_ptr, tg_mem.tg_meta[0], w_col, p.n, p.padded_k, g, half_k, raw_w, ms_u, sg_is_up);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         *reinterpret_cast<threadgroup uint4 *>(tg_mem.kloop.As_i8 + a_r0 * kW4A8MoeLinStride + a_col16) = qa0;
         *reinterpret_cast<threadgroup uint4 *>(tg_mem.kloop.As_i8 + a_r1 * kW4A8MoeLinStride + a_col16) = qa1;
@@ -3814,6 +3838,60 @@ OMLX_M5_MOE_MIVFP4_W4A8_KERNELS(omlx_m5_moe_mivfp4_e2m1_w4a8_nax, 0u, true)
 OMLX_M5_MOE_MIVFP4_W4A8_KERNELS(omlx_m5_moe_mivfp4_gauss_w4a8_nax, 1u, true)
 OMLX_M5_MOE_MIVFP4_W4A8_KERNELS(omlx_m5_moe_mivfp4_e2m1_untiled_w4a8_nax, 0u, false)
 OMLX_M5_MOE_MIVFP4_W4A8_KERNELS(omlx_m5_moe_mivfp4_gauss_untiled_w4a8_nax, 1u, false)
+
+#define OMLX_M5_MOE_MIVFP4_W4A8_COLOC_SWIGLU(PREFIX, CB)                        \
+  [[max_total_threads_per_threadgroup(128)]]                                    \
+  kernel void PREFIX##_swiglu_bm64_out64_sk1(                                   \
+      device const int8_t *qa [[buffer(0)]],                                    \
+      device const float *sa [[buffer(1)]],                                     \
+      device const uint *tile_assign [[buffer(2)]],                             \
+      device const uint *tile_expert [[buffer(3)]],                             \
+      device const uint *tile_valid_rows [[buffer(4)]],                         \
+      device const uint *total_tiles [[buffer(5)]],                             \
+      device const uchar *g_codes [[buffer(6)]],                                \
+      device const uint *g_ms [[buffer(7)]],                                    \
+      device const uchar *u_codes [[buffer(8)]],                                \
+      device const uint *u_ms [[buffer(9)]],                                    \
+      device bfloat *mid_bf16 [[buffer(10)]],                                   \
+      constant W4A8MoeGemmParams &p [[buffer(11)]],                             \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup W4A8MoeMivfp4SwiTgStorage tg_mem;                               \
+    moe_mivfp4_w4a8_nax_swiglu_bm64_out64_impl<CB, true, false, true>(          \
+        qa, sa, tile_assign, tile_expert, tile_valid_rows, total_tiles,         \
+        g_codes, g_ms, u_codes, u_ms, mid_bf16, nullptr, nullptr, nullptr,      \
+        p, tg_mem, lane, sg, tg);                                               \
+  }                                                                             \
+  [[max_total_threads_per_threadgroup(128)]]                                    \
+  kernel void PREFIX##_swiglu_bm64_out64_sk1_fwht64_a8(                         \
+      device const int8_t *qa [[buffer(0)]],                                    \
+      device const float *sa [[buffer(1)]],                                     \
+      device const uint *tile_assign [[buffer(2)]],                             \
+      device const uint *tile_expert [[buffer(3)]],                             \
+      device const uint *tile_valid_rows [[buffer(4)]],                         \
+      device const uint *total_tiles [[buffer(5)]],                             \
+      device const uchar *g_codes [[buffer(6)]],                                \
+      device const uint *g_ms [[buffer(7)]],                                    \
+      device const uchar *u_codes [[buffer(8)]],                                \
+      device const uint *u_ms [[buffer(9)]],                                    \
+      device int8_t *mid_qa [[buffer(10)]],                                     \
+      device float *mid_sa [[buffer(11)]],                                      \
+      device float *mid_ra [[buffer(12)]],                                      \
+      constant W4A8MoeGemmParams &p [[buffer(13)]],                             \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup W4A8MoeMivfp4SwiTgStorage tg_mem;                               \
+    moe_mivfp4_w4a8_nax_swiglu_bm64_out64_impl<CB, true, true, true>(           \
+        qa, sa, tile_assign, tile_expert, tile_valid_rows, total_tiles,         \
+        g_codes, g_ms, u_codes, u_ms, nullptr, mid_qa, mid_sa, mid_ra,          \
+        p, tg_mem, lane, sg, tg);                                               \
+  }
+
+OMLX_M5_MOE_MIVFP4_W4A8_COLOC_SWIGLU(omlx_m5_moe_mivfp4_e2m1_coloc_w4a8_nax, 0u)
+OMLX_M5_MOE_MIVFP4_W4A8_COLOC_SWIGLU(omlx_m5_moe_mivfp4_gauss_coloc_w4a8_nax, 1u)
+#undef OMLX_M5_MOE_MIVFP4_W4A8_COLOC_SWIGLU
 
 // ============================================================================
 // MoE Compact TG-Staged W4A8 Kernel Entry Points (<= 10.00 KiB TG SRAM)

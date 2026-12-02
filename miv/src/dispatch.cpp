@@ -52,6 +52,8 @@ bool expert_layout(std::string_view layout) {
   return layout == "oq_expert_rowsplit_k128_v1" ||
          layout == "mx_expert_rowsplit_k128_v1" ||
          layout == "mivfp4_expert_nax_lane_g64_v2" ||
+         layout == "mivfp4_expert_gate_up_colocated_g64_v1" ||
+         layout == "mivfp4_expert_colocated_alias_v1" ||
          layout == "mivfp4_expert_rowsplit_g64_v1";
 }
 
@@ -96,6 +98,8 @@ void validate_layout(std::string_view format, std::string_view layout,
   if (geometry == KernelGeometry::moe_expert) {
     if (mivfp4(format)) {
       if (layout != "mivfp4_expert_nax_lane_g64_v2" &&
+          layout != "mivfp4_expert_gate_up_colocated_g64_v1" &&
+          layout != "mivfp4_expert_colocated_alias_v1" &&
           layout != "mivfp4_expert_rowsplit_g64_v1") {
         throw std::invalid_argument("MoE expert kernel requires expert layout");
       }
