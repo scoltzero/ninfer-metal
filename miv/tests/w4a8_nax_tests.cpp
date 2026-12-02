@@ -3903,15 +3903,18 @@ Json test_p31_nax_kernels_and_profiler(const MetalContext &ctx,
 // 9. P1: Q8 + FWHT-64 T=1 Specialization & 4-Way QSA (q,k,v,index_qk_proj)
 //    concat4_hybrid_r4_t1 (0-ULP exact + 0 B static SRAM)
 // ============================================================================
-OwnedWeight make_mivfp4_gauss_weight(const MetalContext &ctx, U32 obj_id, U32 n,
-                                     U32 k, U32 seed) {
+OwnedWeight make_mivfp4_weight(const MetalContext &ctx, U32 obj_id, U32 n,
+                               U32 k, U32 seed, bool is_gauss = true) {
   OwnedWeight w;
   const U32 bn = affine_nax_bn(n);
   const U32 padded_n = ((n + bn - 1u) / bn) * bn;
   const U32 groups = k / 64u;
   w.view = {.object_id = obj_id,
-            .name = "p1.mivfp4_gauss." + std::to_string(obj_id),
-            .format = "mivfp4_gauss_g64_s16_v1",
+            .name = std::string(is_gauss ? "p1.mivfp4_gauss."
+                                         : "p1.mivfp4_e2m1.") +
+                    std::to_string(obj_id),
+            .format = is_gauss ? "mivfp4_gauss_g64_s16_v1"
+                               : "mivfp4_e2m1_g64_s16_v1",
             .layout = "mivfp4_nax_lane_g64_v2",
             .parent_shape = {n, k},
             .padded_k = k,
@@ -3923,9 +3926,11 @@ OwnedWeight make_mivfp4_gauss_weight(const MetalContext &ctx, U32 obj_id, U32 n,
   std::vector<std::uint32_t> nax_ms(U64(groups) * padded_n, 0u);
   w.ref_w.resize(U64(n) * k, 0.0f);
 
-  auto decode_gauss_unit = [](U32 nib) -> float {
+  auto decode_unit = [is_gauss](U32 nib) -> float {
     const U32 m = nib & 7u;
-    const U32 mag = m + ((0xB7532100u >> (m * 4u)) & 0xFu);
+    const U32 mag = is_gauss
+                        ? (m + ((0xB7532100u >> (m * 4u)) & 0xFu))
+                        : ((0xC8643210u >> (m * 4u)) & 0xFu);
     return (nib & 8u) ? -float(mag) : float(mag);
   };
   auto pi64_col = [](U32 off) -> U32 {
@@ -3957,7 +3962,7 @@ OwnedWeight make_mivfp4_gauss_weight(const MetalContext &ctx, U32 obj_id, U32 n,
         const U32 p_off = pi64_col(off);
         dst[p_off >> 1u] |= std::uint8_t((nib & 0xFu) << ((p_off & 1u) * 4u));
         w.ref_w[U64(r) * k + g * 64u + off] =
-            sg_val * float(us[off >> 4u]) * decode_gauss_unit(nib);
+            sg_val * float(us[off >> 4u]) * decode_unit(nib);
       }
     }
   }
@@ -3965,6 +3970,11 @@ OwnedWeight make_mivfp4_gauss_weight(const MetalContext &ctx, U32 obj_id, U32 n,
   w.add_plane(ctx, "nax_ms", nax_ms.data(), nax_ms.size() * 4ULL,
               U64(padded_n) * 4ULL);
   return w;
+}
+
+OwnedWeight make_mivfp4_gauss_weight(const MetalContext &ctx, U32 obj_id, U32 n,
+                                     U32 k, U32 seed) {
+  return make_mivfp4_weight(ctx, obj_id, n, k, seed, true);
 }
 
 Json test_p1_q8_fwht_and_qsa_concat4_t1(const MetalContext &ctx,
@@ -4272,6 +4282,414 @@ Json test_p1_q8_fwht_and_qsa_concat4_t1(const MetalContext &ctx,
           {"passed", true}};
 }
 
+// ============================================================================
+// 10. Stage 3 P4c: Full-Tile BN=16, 128-Thread concat4[_hybrid]_bn16_t128_t1
+//     (0-ULP bit-exact vs concat4[_hybrid]_r4_t1 on exact Qwen3.8 GDN & QSA
+//      shapes, non-mult-16 tails, PSO maxT/SRAM audit, & 36L GDN + 12L QSA
+//      standalone GPU microbench)
+// ============================================================================
+Json test_p4c_concat4_bn16_t128(const MetalContext &ctx,
+                                const std::filesystem::path &libs) {
+  const auto row_exact_path = libs / "omlx_m5_row_exact.metallib";
+  require(std::filesystem::is_regular_file(row_exact_path),
+          "missing row_exact metallib");
+  ctx.register_library({.key = "p4c.audit.row_exact", .path = row_exact_path});
+
+  const bool shader_val =
+      std::getenv("MTL_SHADER_VALIDATION") != nullptr &&
+      std::string_view(std::getenv("MTL_SHADER_VALIDATION")) == "1";
+
+  U32 checks = 0u;
+  Json pso_stats = Json::object();
+  auto audit_pso = [&](const char *fn, U64 min_max_t, U64 max_sram_no_val) {
+    const auto p = ctx.warmup_pipeline(
+        {.key = std::string("p4c.pso.") + fn,
+         .library_key = "p4c.audit.row_exact",
+         .function_name = fn,
+         .support_indirect_command_buffers = true});
+    require(p.max_threads_per_threadgroup >= min_max_t,
+            std::string("p4c PSO maxT < required for ") + fn);
+    require(p.indirect_command_buffers_enabled,
+            std::string("p4c PSO ICB not enabled for ") + fn);
+    if (!shader_val) {
+      require(p.static_threadgroup_memory_bytes <= max_sram_no_val,
+              std::string("p4c PSO static SRAM > budget for ") + fn);
+    }
+    pso_stats[fn] = {
+        {"maxT", p.max_threads_per_threadgroup},
+        {"sram_bytes", p.static_threadgroup_memory_bytes},
+        {"simd_width", p.thread_execution_width},
+        {"icb", p.indirect_command_buffers_enabled},
+    };
+  };
+
+  audit_pso("omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_bn16_t128_t1",
+            128ULL, 2048ULL);
+  audit_pso("omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_bn16_t128_t1", 128ULL,
+            2048ULL);
+  audit_pso("omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_hybrid_bn16_t128_t1",
+            128ULL, 2048ULL);
+  audit_pso("omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_bn16_t128_t1", 128ULL,
+            2048ULL);
+  audit_pso("omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r4_t1", 64ULL,
+            2048ULL);
+  audit_pso("omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_t1", 64ULL, 2048ULL);
+  ++checks;
+
+  auto zero_buf = ctx.make_buffer(256ULL);
+  zero_buf.zero();
+  const RowExactPlaneSlice zero_slice{&zero_buf, 0, zero_buf.size()};
+  const Ref zero_ref{&zero_buf, 0, zero_buf.size()};
+  U32 wid = 109000u;
+
+  struct WeightSet {
+    OwnedWeight w0, w1, w2, w3;
+    std::shared_ptr<Q5High1Cache> cache_dms;
+    std::shared_ptr<Q5High1Cache> cache_tiled;
+  };
+  auto build_weights = [&](std::array<U32, 4> ns, std::array<U32, 4> bits,
+                           U32 k, U32 seed_base) -> WeightSet {
+    auto make_one = [&](U32 idx) -> OwnedWeight {
+      if (bits[idx] == 41u) {
+        return make_mivfp4_weight(ctx, wid++, ns[idx], k, seed_base + idx,
+                                  true);
+      }
+      if (bits[idx] == 40u) {
+        return make_mivfp4_weight(ctx, wid++, ns[idx], k, seed_base + idx,
+                                  false);
+      }
+      return make_affine_weight(ctx, wid++, ns[idx], k, bits[idx], 64u,
+                                seed_base + idx, true, 16u, false, true, false);
+    };
+    WeightSet ws{make_one(0u), make_one(1u), make_one(2u), make_one(3u), {},
+                 {}};
+    const std::array<MaterializedWeightView, 4> cands{
+        ws.w0.view, ws.w1.view, ws.w2.view, ws.w3.view};
+    const void *tok_dms = reinterpret_cast<const void *>(
+        std::uintptr_t(0xB10000u + ws.w0.view.object_id));
+    ws.cache_dms = Q5High1Cache::acquire(tok_dms, ctx, libs, cands);
+    {
+      ScopedEnv dis_dms("OMLX_M5_DISABLE_MIVFP4_DIRECT_MS", "1");
+      const void *tok_tiled = reinterpret_cast<const void *>(
+          std::uintptr_t(0xB20000u + ws.w0.view.object_id));
+      ws.cache_tiled = Q5High1Cache::acquire(tok_tiled, ctx, libs, cands);
+    }
+    return ws;
+  };
+
+  auto resolve_part = [&](const WeightSet &ws, const MaterializedWeightView &w,
+                          bool direct_ms) -> std::tuple<Ref, Ref, Ref> {
+    const bool is_miv = is_mivfp4_bits(affine_nax_bits(w.format));
+    if (direct_ms && is_miv) {
+      return {plane(w, "nax_codes"), zero_ref, plane(w, "nax_ms")};
+    }
+    const Q5High1Cache *c_use =
+        direct_ms ? ws.cache_dms.get() : ws.cache_tiled.get();
+    const auto pl = resolve_pretiled_kl32_affine_planes(w, c_use, zero_slice);
+    require(pl.has_value() && pl->is_lane_v2, "p4c resolve_part failed");
+    return {Ref{pl->codes.buffer, pl->codes.offset, pl->codes.bytes},
+            Ref{pl->high.buffer, pl->high.offset, pl->high.bytes},
+            Ref{pl->sb_tiled.buffer, pl->sb_tiled.offset, pl->sb_tiled.bytes}};
+  };
+
+  auto run_concat4_once =
+      [&](const char *fn, U32 rptg, U32 tg_threads, const Ref &x_ref,
+          const std::array<Ref, 4> &cs, const std::array<Ref, 4> &hs,
+          const std::array<Ref, 4> &sbs, const std::array<U32, 4> &ns,
+          U32 k_flags, U32 packed_bits, U32 pad_guard,
+          const std::string &tag) -> std::array<std::vector<std::uint16_t>, 4> {
+    const U32 tgs = ((ns[0] + rptg - 1u) / rptg) +
+                    ((ns[1] + rptg - 1u) / rptg) +
+                    ((ns[2] + rptg - 1u) / rptg) + ((ns[3] + rptg - 1u) / rptg);
+    std::array<MetalBuffer, 4> ys{
+        ctx.make_buffer(U64(ns[0] + pad_guard) * 2ULL),
+        ctx.make_buffer(U64(ns[1] + pad_guard) * 2ULL),
+        ctx.make_buffer(U64(ns[2] + pad_guard) * 2ULL),
+        ctx.make_buffer(U64(ns[3] + pad_guard) * 2ULL)};
+    for (U32 i = 0; i < 4u; ++i) {
+      fill_sentinel_bf16(ys[i], U64(ns[i] + pad_guard));
+    }
+    Encoder e(ctx, libs, 1u, tag);
+    e.begin_stage("concat4");
+    auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * tg_threads},
+                     {.width = tg_threads},
+                     {x_ref, cs[0], hs[0], sbs[0], cs[1], hs[1], sbs[1], cs[2],
+                      hs[2], sbs[2], cs[3], hs[3], sbs[3],
+                      Ref{&ys[0], 0, ys[0].size()},
+                      Ref{&ys[1], 0, ys[1].size()},
+                      Ref{&ys[2], 0, ys[2].size()},
+                      Ref{&ys[3], 0, ys[3].size()}});
+    e.dynamic(d, 17, words({ns[0], ns[1], ns[2], ns[3], k_flags, packed_bits}));
+    auto prof = e.finish(true);
+    submit_profile(ctx, prof, 1u, true);
+    std::array<std::vector<std::uint16_t>, 4> out;
+    for (U32 i = 0; i < 4u; ++i) {
+      if (pad_guard > 0u) {
+        check_tail_sentinel(ys[i], ns[i], ns[i] + pad_guard,
+                            tag + ".y" + std::to_string(i));
+      }
+      out[i] = read_u16(ys[i], ns[i]);
+    }
+    return out;
+  };
+
+  struct BenchPairResult {
+    double r4_min_ms = 0.0;
+    double r4_med_ms = 0.0;
+    double t128_min_ms = 0.0;
+    double t128_med_ms = 0.0;
+  };
+  auto bench_concat4_pair =
+      [&](const char *r4_fn, const char *t128_fn, U32 num_layers,
+          const Ref &x_ref, const std::array<Ref, 4> &cs,
+          const std::array<Ref, 4> &hs, const std::array<Ref, 4> &sbs,
+          const std::array<U32, 4> &ns, U32 k_flags, U32 packed_bits,
+          const std::string &tag) -> BenchPairResult {
+    std::array<MetalBuffer, 4> ys{
+        ctx.make_buffer(U64(ns[0]) * 2ULL), ctx.make_buffer(U64(ns[1]) * 2ULL),
+        ctx.make_buffer(U64(ns[2]) * 2ULL), ctx.make_buffer(U64(ns[3]) * 2ULL)};
+    auto build_icb = [&](const char *fn, U32 rptg, U32 tg_threads,
+                         const std::string &name) {
+      const U32 tgs = ((ns[0] + rptg - 1u) / rptg) +
+                      ((ns[1] + rptg - 1u) / rptg) +
+                      ((ns[2] + rptg - 1u) / rptg) +
+                      ((ns[3] + rptg - 1u) / rptg);
+      Encoder e(ctx, libs, 1u, name);
+      e.begin_stage("bench");
+      for (U32 l = 0; l < num_layers; ++l) {
+        auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * tg_threads},
+                         {.width = tg_threads},
+                         {x_ref, cs[0], hs[0], sbs[0], cs[1], hs[1], sbs[1],
+                          cs[2], hs[2], sbs[2], cs[3], hs[3], sbs[3],
+                          Ref{&ys[0], 0, ys[0].size()},
+                          Ref{&ys[1], 0, ys[1].size()},
+                          Ref{&ys[2], 0, ys[2].size()},
+                          Ref{&ys[3], 0, ys[3].size()}});
+        e.dynamic(d, 17,
+                  words({ns[0], ns[1], ns[2], ns[3], k_flags, packed_bits}));
+      }
+      auto prof = e.finish(true);
+      require(prof.icb.has_value(), "p4c bench expected ICB");
+      prof.parameters.write("step", prof.parameter_data);
+      return prof;
+    };
+    auto prof_r4 = build_icb(r4_fn, 8u, 64u, tag + ".r4");
+    auto prof_t128 = build_icb(t128_fn, 16u, 128u, tag + ".t128");
+    const U32 warmups = shader_val ? 1u : 3u;
+    const U32 iters = shader_val ? 1u : 9u;
+    for (U32 i = 0; i < warmups; ++i) {
+      (void)ctx.replay_icb(*prof_r4.icb);
+      (void)ctx.replay_icb(*prof_t128.icb);
+    }
+    std::vector<double> r4_samples, t128_samples;
+    r4_samples.reserve(iters);
+    t128_samples.reserve(iters);
+    for (U32 i = 0; i < iters; ++i) {
+      r4_samples.push_back(ctx.replay_icb(*prof_r4.icb).timing.gpu_ms);
+      t128_samples.push_back(ctx.replay_icb(*prof_t128.icb).timing.gpu_ms);
+    }
+    std::sort(r4_samples.begin(), r4_samples.end());
+    std::sort(t128_samples.begin(), t128_samples.end());
+    return {r4_samples.front(), r4_samples[r4_samples.size() / 2u],
+            t128_samples.front(), t128_samples[t128_samples.size() / 2u]};
+  };
+
+  // (a) Exact Qwen3.8 GDN (10240[41], 6144[41], 48[8], 48[8]) x 2560
+  //     and QSA (12288[41], 512[41], 512[8], 640[8]) x 2560
+  struct ShapeCase {
+    const char *name;
+    std::array<U32, 4> ns;
+    std::array<U32, 4> bits;
+    U32 k;
+    U32 expected_tgs_r4;
+    U32 expected_tgs_t128;
+    U32 layers;
+    U32 seed;
+  };
+  const std::array<ShapeCase, 2> qwen_shapes{{
+      {"gdn_qkvz_ab", {10240u, 6144u, 48u, 48u}, {41u, 41u, 8u, 8u}, 2560u,
+       2060u, 1030u, 36u, 9100u},
+      {"qsa_qkv_idx", {12288u, 512u, 512u, 640u}, {41u, 41u, 8u, 8u}, 2560u,
+       1744u, 872u, 12u, 9200u},
+  }};
+
+  Json bench_report = Json::object();
+  for (const auto &sc : qwen_shapes) {
+    const U32 tgs_r4 = (sc.ns[0] + 7u) / 8u + (sc.ns[1] + 7u) / 8u +
+                       (sc.ns[2] + 7u) / 8u + (sc.ns[3] + 7u) / 8u;
+    const U32 tgs_t128 = (sc.ns[0] + 15u) / 16u + (sc.ns[1] + 15u) / 16u +
+                         (sc.ns[2] + 15u) / 16u + (sc.ns[3] + 15u) / 16u;
+    require(tgs_r4 == sc.expected_tgs_r4, "unexpected r4 TG count");
+    require(tgs_t128 == sc.expected_tgs_t128, "unexpected t128 TG count");
+
+    std::vector<std::uint16_t> x_u16;
+    const auto x_f32 = make_activations(1u, sc.k, sc.seed, x_u16);
+    auto x_buf = ctx.upload(std::as_bytes(std::span(x_u16)));
+    const Ref x_ref{&x_buf, 0, x_buf.size()};
+    auto ws = build_weights(sc.ns, sc.bits, sc.k, sc.seed + 10u);
+    const U32 packed_bits = sc.bits[0] | (sc.bits[1] << 8u) |
+                            (sc.bits[2] << 16u) | (sc.bits[3] << 24u);
+
+    for (const bool direct_ms : {true, false}) {
+      const auto [c0, h0, s0] = resolve_part(ws, ws.w0.view, direct_ms);
+      const auto [c1, h1, s1] = resolve_part(ws, ws.w1.view, direct_ms);
+      const auto [c2, h2, s2] = resolve_part(ws, ws.w2.view, direct_ms);
+      const auto [c3, h3, s3] = resolve_part(ws, ws.w3.view, direct_ms);
+      const std::array<Ref, 4> cs{c0, c1, c2, c3};
+      const std::array<Ref, 4> hs{h0, h1, h2, h3};
+      const std::array<Ref, 4> sbs{s0, s1, s2, s3};
+      const U32 k_flags =
+          sc.k | (direct_ms ? 0x20000000u : 0u) | 0x40000000u;
+
+      const auto ref = run_concat4_once(
+          "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r4_t1", 8u, 64u,
+          x_ref, cs, hs, sbs, sc.ns, k_flags, packed_bits, 0u,
+          std::string("p4c.ref.") + sc.name);
+      const auto got = run_concat4_once(
+          "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_bn16_t128_t1", 16u,
+          128u, x_ref, cs, hs, sbs, sc.ns, k_flags, packed_bits, 0u,
+          std::string("p4c.t128.") + sc.name);
+      for (U32 i = 0; i < 4u; ++i) {
+        require(got[i] == ref[i],
+                std::string("p4c 0-ULP mismatch on ") + sc.name + " y" +
+                    std::to_string(i));
+      }
+      if (direct_ms) {
+        const std::array<const OwnedWeight *, 4> ws_ptrs{&ws.w0, &ws.w1, &ws.w2,
+                                                         &ws.w3};
+        for (U32 i = 0; i < 4u; ++i) {
+          require(cosine_similarity_bf16(
+                      got[i],
+                      cpu_linear_ref(x_f32, ws_ptrs[i]->ref_w, 1u, sc.ns[i],
+                                     sc.k),
+                      std::string("p4c_") + sc.name + "_y" +
+                          std::to_string(i)) >= 0.9999,
+                  "p4c CPU cosine < 0.9999");
+        }
+        // Standalone interleaved GPU microbenchmark (36L GDN / 12L QSA)
+        const auto bm = bench_concat4_pair(
+            "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r4_t1",
+            "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_bn16_t128_t1",
+            sc.layers, x_ref, cs, hs, sbs, sc.ns, k_flags, packed_bits,
+            std::string("p4c.bench.") + sc.name);
+        const U64 bytes_per_layer =
+            c0.bytes + s0.bytes + c1.bytes + s1.bytes + c2.bytes + s2.bytes +
+            c3.bytes + s3.bytes + x_ref.bytes;
+        const double total_gb =
+            double(bytes_per_layer) * double(sc.layers) / 1e9;
+        bench_report[sc.name] = {
+            {"layers", sc.layers},
+            {"tgs_r4", tgs_r4},
+            {"tgs_t128", tgs_t128},
+            {"mb_per_layer", double(bytes_per_layer) / 1e6},
+            {"r4_min_ms", bm.r4_min_ms},
+            {"r4_med_ms", bm.r4_med_ms},
+            {"r4_min_gbps", total_gb / (bm.r4_min_ms * 1e-3)},
+            {"t128_min_ms", bm.t128_min_ms},
+            {"t128_med_ms", bm.t128_med_ms},
+            {"t128_min_gbps", total_gb / (bm.t128_min_ms * 1e-3)},
+            {"speedup_min", bm.r4_min_ms / bm.t128_min_ms},
+            {"speedup_med", bm.r4_med_ms / bm.t128_med_ms},
+        };
+      }
+      ++checks;
+    }
+  }
+
+  // (b) Pure MIVFP4 (gauss & e2m1) + e2m1 hybrid + non-mult-16 tails &
+  //     non-mult-8 groups & K > 2560 (48 groups)
+  struct EdgeCase {
+    const char *tag;
+    const char *ref_fn;
+    const char *t128_fn;
+    std::array<U32, 4> ns;
+    std::array<U32, 4> bits;
+    U32 k;
+    U32 seed;
+  };
+  const std::array<EdgeCase, 6> edge_cases{{
+      {"tail_non_m16_g9",
+       "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r4_t1",
+       "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_bn16_t128_t1",
+       {35u, 19u, 17u, 13u},
+       {41u, 41u, 8u, 8u},
+       576u,
+       9301u},
+      {"tail_small_k_g3",
+       "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_r4_t1",
+       "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_bn16_t128_t1",
+       {48u, 32u, 19u, 13u},
+       {41u, 41u, 41u, 41u},
+       192u,
+       9311u},
+      {"large_k_g48",
+       "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r4_t1",
+       "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_bn16_t128_t1",
+       {64u, 48u, 32u, 16u},
+       {41u, 41u, 8u, 8u},
+       3072u,
+       9321u},
+      {"pure_gauss_mivfp4",
+       "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_r4_t1",
+       "omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_bn16_t128_t1",
+       {128u, 64u, 35u, 19u},
+       {41u, 41u, 41u, 41u},
+       1024u,
+       9331u},
+      {"pure_e2m1_mivfp4",
+       "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_r4_t1",
+       "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_bn16_t128_t1",
+       {96u, 50u, 32u, 17u},
+       {40u, 40u, 40u, 40u},
+       640u,
+       9341u},
+      {"hybrid_e2m1_q8",
+       "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_hybrid_r4_t1",
+       "omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_hybrid_bn16_t128_t1",
+       {80u, 37u, 24u, 15u},
+       {40u, 40u, 8u, 8u},
+       704u,
+       9351u},
+  }};
+
+  for (const auto &ec : edge_cases) {
+    std::vector<std::uint16_t> x_u16;
+    (void)make_activations(1u, ec.k, ec.seed, x_u16);
+    auto x_buf = ctx.upload(std::as_bytes(std::span(x_u16)));
+    const Ref x_ref{&x_buf, 0, x_buf.size()};
+    auto ws = build_weights(ec.ns, ec.bits, ec.k, ec.seed + 20u);
+    const U32 packed_bits = ec.bits[0] | (ec.bits[1] << 8u) |
+                            (ec.bits[2] << 16u) | (ec.bits[3] << 24u);
+    for (const bool direct_ms : {true, false}) {
+      const auto [c0, h0, s0] = resolve_part(ws, ws.w0.view, direct_ms);
+      const auto [c1, h1, s1] = resolve_part(ws, ws.w1.view, direct_ms);
+      const auto [c2, h2, s2] = resolve_part(ws, ws.w2.view, direct_ms);
+      const auto [c3, h3, s3] = resolve_part(ws, ws.w3.view, direct_ms);
+      const std::array<Ref, 4> cs{c0, c1, c2, c3};
+      const std::array<Ref, 4> hs{h0, h1, h2, h3};
+      const std::array<Ref, 4> sbs{s0, s1, s2, s3};
+      const U32 k_flags =
+          ec.k | (direct_ms ? 0x20000000u : 0u) | 0x40000000u;
+      const auto ref = run_concat4_once(
+          ec.ref_fn, 8u, 64u, x_ref, cs, hs, sbs, ec.ns, k_flags, packed_bits,
+          16u, std::string("p4c.edge.ref.") + ec.tag);
+      const auto got = run_concat4_once(
+          ec.t128_fn, 16u, 128u, x_ref, cs, hs, sbs, ec.ns, k_flags,
+          packed_bits, 16u, std::string("p4c.edge.t128.") + ec.tag);
+      for (U32 i = 0; i < 4u; ++i) {
+        require(got[i] == ref[i], std::string("p4c edge 0-ULP mismatch: ") +
+                                      ec.tag + " y" + std::to_string(i));
+      }
+      ++checks;
+    }
+  }
+
+  return {{"checks", checks},
+          {"pso_stats", pso_stats},
+          {"microbench", bench_report},
+          {"passed", true}};
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -4309,6 +4727,8 @@ int main(int argc, char **argv) {
         test_p31_nax_kernels_and_profiler(ctx, libs);
     report["p1_q8_fwht_and_qsa_concat4_t1"] =
         test_p1_q8_fwht_and_qsa_concat4_t1(ctx, libs);
+    report["p4c_concat4_bn16_t128"] =
+        test_p4c_concat4_bn16_t128(ctx, libs);
     report["all_passed"] = true;
     std::cout << report.dump(2) << "\n";
     return 0;

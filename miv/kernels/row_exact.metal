@@ -1999,15 +1999,11 @@ __attribute__((always_inline)) inline half4 pretiled_mivfp4_decode_u4_h4(uint ms
       0x6400u | ((ms_u >> 28u) & 0xFu))) - half4(1024.0h);
 }
 
-__attribute__((always_inline)) inline float pretiled_mivfp4_dot16_bf4_f32_lut_v2(
-    device const uchar *c_tile,
-    uint rn,
-    uint k_l,
+__attribute__((always_inline)) inline float pretiled_mivfp4_dot16_bf4_f32_lut_v2_cw(
+    uint2 cw,
     uint ms_u,
     bfloat4 b0, bfloat4 b1, bfloat4 b2, bfloat4 b3,
     threadgroup const half2 *lut2) {
-  const uint2 cw =
-      reinterpret_cast<device const uint2 *>(c_tile + ulong(rn) * 32ul)[k_l];
   const half4 uh = pretiled_mivfp4_decode_u4_h4(ms_u);
   half2 p0 = lut2[cw.x & 0xFFu];
   half2 p1 = lut2[(cw.x >> 8u) & 0xFFu];
@@ -2021,6 +2017,18 @@ __attribute__((always_inline)) inline float pretiled_mivfp4_dot16_bf4_f32_lut_v2
   p0 = lut2[(cw.y >> 16u) & 0xFFu];
   p1 = lut2[cw.y >> 24u];
   return fma(float(uh.w), fma(float(b3.w), float(p1.y), fma(float(b3.z), float(p1.x), fma(float(b3.y), float(p0.y), float(b3.x) * float(p0.x)))), d);
+}
+
+__attribute__((always_inline)) inline float pretiled_mivfp4_dot16_bf4_f32_lut_v2(
+    device const uchar *c_tile,
+    uint rn,
+    uint k_l,
+    uint ms_u,
+    bfloat4 b0, bfloat4 b1, bfloat4 b2, bfloat4 b3,
+    threadgroup const half2 *lut2) {
+  const uint2 cw =
+      reinterpret_cast<device const uint2 *>(c_tile + ulong(rn) * 32ul)[k_l];
+  return pretiled_mivfp4_dot16_bf4_f32_lut_v2_cw(cw, ms_u, b0, b1, b2, b3, lut2);
 }
 
 __attribute__((always_inline)) inline float pretiled_mivfp4_dot16_h4_lut_v2(
@@ -3915,6 +3923,326 @@ OMLX_M5_DEF_MIVFP4_CONCAT4_SPEC(omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_hybrid_
 OMLX_M5_DEF_MIVFP4_CONCAT4_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r4_t1, 4u, 41u, 0u, true)
 OMLX_M5_DEF_MIVFP4_CONCAT4_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r2_t1, 2u, 41u, 0u, true)
 OMLX_M5_DEF_MIVFP4_CONCAT4_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_r4_fwht_t1, 4u, 41u, 1u, true)
+
+// ============================================================================
+// Stage 3 P4c: Full-Tile BN=16, 128-Thread (4 SGs x 4 rows = 16 rows/TG)
+// MIVFP4 + Hybrid Q8 Concat4 T=1 QMV (0 AIR allocas, 0 dynamic shuffles,
+// 0-ULP bit-exact vs concat4[_hybrid]_r4_t1).
+// ============================================================================
+
+__attribute__((always_inline)) inline float pretiled_bf4_sum16(
+    bfloat4 b0, bfloat4 b1, bfloat4 b2, bfloat4 b3) {
+  float s = 0.0f;
+  { const float4 v = float4(b0); s += (v.x + v.y) + (v.z + v.w); }
+  { const float4 v = float4(b1); s += (v.x + v.y) + (v.z + v.w); }
+  { const float4 v = float4(b2); s += (v.x + v.y) + (v.z + v.w); }
+  { const float4 v = float4(b3); s += (v.x + v.y) + (v.z + v.w); }
+  return s;
+}
+
+__attribute__((always_inline)) inline float pretiled_affine_q8_dot16_bf4(
+    uint4 cb, bfloat4 b0, bfloat4 b1, bfloat4 b2, bfloat4 b3) {
+  float d = 0.0f;
+  {
+    const float4 x0 = float4(b0);
+    d = fma(x0.x, float(as_type<half>(ushort(0x6400u | (cb.x & 0xFFu)))), d);
+    d = fma(x0.y, float(as_type<half>(ushort(0x6400u | ((cb.x >> 8u) & 0xFFu)))), d);
+    d = fma(x0.z, float(as_type<half>(ushort(0x6400u | ((cb.x >> 16u) & 0xFFu)))), d);
+    d = fma(x0.w, float(as_type<half>(ushort(0x6400u | (cb.x >> 24u)))), d);
+  }
+  {
+    const float4 x1 = float4(b1);
+    d = fma(x1.x, float(as_type<half>(ushort(0x6400u | (cb.y & 0xFFu)))), d);
+    d = fma(x1.y, float(as_type<half>(ushort(0x6400u | ((cb.y >> 8u) & 0xFFu)))), d);
+    d = fma(x1.z, float(as_type<half>(ushort(0x6400u | ((cb.y >> 16u) & 0xFFu)))), d);
+    d = fma(x1.w, float(as_type<half>(ushort(0x6400u | (cb.y >> 24u)))), d);
+  }
+  {
+    const float4 x2 = float4(b2);
+    d = fma(x2.x, float(as_type<half>(ushort(0x6400u | (cb.z & 0xFFu)))), d);
+    d = fma(x2.y, float(as_type<half>(ushort(0x6400u | ((cb.z >> 8u) & 0xFFu)))), d);
+    d = fma(x2.z, float(as_type<half>(ushort(0x6400u | ((cb.z >> 16u) & 0xFFu)))), d);
+    d = fma(x2.w, float(as_type<half>(ushort(0x6400u | (cb.z >> 24u)))), d);
+  }
+  {
+    const float4 x3 = float4(b3);
+    d = fma(x3.x, float(as_type<half>(ushort(0x6400u | (cb.w & 0xFFu)))), d);
+    d = fma(x3.y, float(as_type<half>(ushort(0x6400u | ((cb.w >> 8u) & 0xFFu)))), d);
+    d = fma(x3.z, float(as_type<half>(ushort(0x6400u | ((cb.w >> 16u) & 0xFFu)))), d);
+    d = fma(x3.w, float(as_type<half>(ushort(0x6400u | (cb.w >> 24u)))), d);
+  }
+  return d;
+}
+
+__attribute__((always_inline)) inline void pretiled_mivfp4_bn16_step4(
+    device const uchar *c_row0,
+    device const uint *sb_row,
+    uint k_l,
+    bfloat4 b0, bfloat4 b1, bfloat4 b2, bfloat4 b3,
+    threadgroup const half2 *lut2,
+    thread float &a0, thread float &a1, thread float &a2, thread float &a3) {
+  const uint4 sb4 = *reinterpret_cast<device const uint4 *>(sb_row);
+  const uint2 cw0 = reinterpret_cast<device const uint2 *>(c_row0 + 0ul)[k_l];
+  const uint2 cw1 = reinterpret_cast<device const uint2 *>(c_row0 + 32ul)[k_l];
+  const uint2 cw2 = reinterpret_cast<device const uint2 *>(c_row0 + 64ul)[k_l];
+  const uint2 cw3 = reinterpret_cast<device const uint2 *>(c_row0 + 96ul)[k_l];
+  a0 = fma(as_type<float>((sb4.x & 0xFFFFu) << 16u), pretiled_mivfp4_dot16_bf4_f32_lut_v2_cw(cw0, sb4.x, b0, b1, b2, b3, lut2), a0);
+  a1 = fma(as_type<float>((sb4.y & 0xFFFFu) << 16u), pretiled_mivfp4_dot16_bf4_f32_lut_v2_cw(cw1, sb4.y, b0, b1, b2, b3, lut2), a1);
+  a2 = fma(as_type<float>((sb4.z & 0xFFFFu) << 16u), pretiled_mivfp4_dot16_bf4_f32_lut_v2_cw(cw2, sb4.z, b0, b1, b2, b3, lut2), a2);
+  a3 = fma(as_type<float>((sb4.w & 0xFFFFu) << 16u), pretiled_mivfp4_dot16_bf4_f32_lut_v2_cw(cw3, sb4.w, b0, b1, b2, b3, lut2), a3);
+}
+
+__attribute__((always_inline)) inline void pretiled_q8_bn16_step4(
+    device const uchar *c_row0,
+    device const uint *sb_row,
+    uint k_l,
+    bfloat4 b0, bfloat4 b1, bfloat4 b2, bfloat4 b3,
+    thread float &a0, thread float &a1, thread float &a2, thread float &a3) {
+  const float local_sum = pretiled_bf4_sum16(b0, b1, b2, b3);
+  {
+    const uint sp = sb_row[0u];
+    const uint4 cb = reinterpret_cast<device const uint4 *>(c_row0 + 0ul)[k_l];
+    const float sc = as_type<float>((sp & 0xFFFFu) << 16u);
+    const float bi = as_type<float>(sp & 0xFFFF0000u) - 1024.0f * sc;
+    a0 = fma(sc, pretiled_affine_q8_dot16_bf4(cb, b0, b1, b2, b3), fma(bi, local_sum, a0));
+  }
+  {
+    const uint sp = sb_row[1u];
+    const uint4 cb = reinterpret_cast<device const uint4 *>(c_row0 + 64ul)[k_l];
+    const float sc = as_type<float>((sp & 0xFFFFu) << 16u);
+    const float bi = as_type<float>(sp & 0xFFFF0000u) - 1024.0f * sc;
+    a1 = fma(sc, pretiled_affine_q8_dot16_bf4(cb, b0, b1, b2, b3), fma(bi, local_sum, a1));
+  }
+  {
+    const uint sp = sb_row[2u];
+    const uint4 cb = reinterpret_cast<device const uint4 *>(c_row0 + 128ul)[k_l];
+    const float sc = as_type<float>((sp & 0xFFFFu) << 16u);
+    const float bi = as_type<float>(sp & 0xFFFF0000u) - 1024.0f * sc;
+    a2 = fma(sc, pretiled_affine_q8_dot16_bf4(cb, b0, b1, b2, b3), fma(bi, local_sum, a2));
+  }
+  {
+    const uint sp = sb_row[3u];
+    const uint4 cb = reinterpret_cast<device const uint4 *>(c_row0 + 192ul)[k_l];
+    const float sc = as_type<float>((sp & 0xFFFFu) << 16u);
+    const float bi = as_type<float>(sp & 0xFFFF0000u) - 1024.0f * sc;
+    a3 = fma(sc, pretiled_affine_q8_dot16_bf4(cb, b0, b1, b2, b3), fma(bi, local_sum, a3));
+  }
+}
+
+// Full-tile BN=16, 128-thread (4 SGs x 4 rows = 16 rows/TG) MIVFP4 QMV:
+// - 2,048 B static TG SRAM: 1,024 B lut2[256] + 1,024 B cooperative tg_x[128]
+// - 0-bank-conflict XOR-swizzled tg_x staging (4x fewer x loads across 4 SGs)
+// - Hoisted 4-row cw0..cw3 burst loads (full 512 B BN=16 NAX tile per TG)
+// - 0 AIR allocas, 0 B spill, 0 dynamic shuffles, 0-ULP bit-exact vs r4_t1
+__attribute__((always_inline)) inline void pretiled_qmv_mivfp4_bn16_t128_impl(
+    device const bfloat *x,
+    device const uchar *nax_codes,
+    device const uint *nax_sb,
+    device bfloat *y,
+    uint n,
+    uint k,
+    uint tg_local,
+    uint sg,
+    uint lane,
+    threadgroup const half2 *lut2,
+    threadgroup bfloat4 *tg_x) {
+  const uint row_tg = tg_local * 16u;
+  if (row_tg >= n) {
+    return;
+  }
+  const uint rn0 = sg * 4u;
+  const uint row_sg = row_tg + rn0;
+  const bool direct_ms = (k & 0x20000000u) != 0u;
+  const uint groups = (k & 0x1FFFFFFFu) >> 6u;
+  const uint sb_stride = direct_ms ? ((n + 15u) & ~15u) : 16u;
+  const uint g_sub = lane >> 2u;
+  const uint k_l = lane & 3u;
+  device const uchar *c_cur =
+      nax_codes + (ulong(tg_local) * ulong(groups) + ulong(g_sub)) * 512ul + ulong(rn0) * 32ul;
+  device const uint *sb_cur =
+      nax_sb + (direct_ms ? ulong(row_sg) : (ulong(tg_local) * ulong(groups) * 16ul + ulong(rn0)))
+      + ulong(g_sub) * ulong(sb_stride);
+  const uint sb_step8 = sb_stride * 8u;
+  const uint tid = sg * 32u + lane;
+  const uint s_src = (tid >> 2u) & 3u;
+  const uint wr_idx = (s_src << 5u) | (((tid >> 4u) ^ s_src) << 2u) | (tid & 3u);
+  device const bfloat4 *x_cur = reinterpret_cast<device const bfloat4 *>(x) + tid;
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+  const uint g_full = groups & ~7u;
+  for (uint g = 0u; g < g_full; g += 8u) {
+    if (g > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    tg_x[wr_idx] = *x_cur;
+    x_cur += 128u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row_sg < n) {
+      const bfloat4 b0 = tg_x[lane];
+      const bfloat4 b1 = tg_x[32u + (lane ^ 4u)];
+      const bfloat4 b2 = tg_x[64u + (lane ^ 8u)];
+      const bfloat4 b3 = tg_x[96u + (lane ^ 12u)];
+      pretiled_mivfp4_bn16_step4(c_cur, sb_cur, k_l, b0, b1, b2, b3, lut2, a0, a1, a2, a3);
+      c_cur += 4096ul;
+      sb_cur += sb_step8;
+    }
+  }
+  if (g_full < groups) {
+    if (g_full > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < (groups - g_full) * 16u) {
+      tg_x[wr_idx] = *x_cur;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row_sg < n && (g_full + g_sub) < groups) {
+      const bfloat4 b0 = tg_x[lane];
+      const bfloat4 b1 = tg_x[32u + (lane ^ 4u)];
+      const bfloat4 b2 = tg_x[64u + (lane ^ 8u)];
+      const bfloat4 b3 = tg_x[96u + (lane ^ 12u)];
+      pretiled_mivfp4_bn16_step4(c_cur, sb_cur, k_l, b0, b1, b2, b3, lut2, a0, a1, a2, a3);
+    }
+  }
+
+  if (row_sg >= n) {
+    return;
+  }
+  const float v0 = simd_sum(a0);
+  const float v1 = simd_sum(a1);
+  const float v2 = simd_sum(a2);
+  const float v3 = simd_sum(a3);
+  if (lane == 0u) {
+    if (row_sg + 0u < n) y[row_sg + 0u] = bfloat(v0);
+    if (row_sg + 1u < n) y[row_sg + 1u] = bfloat(v1);
+    if (row_sg + 2u < n) y[row_sg + 2u] = bfloat(v2);
+    if (row_sg + 3u < n) y[row_sg + 3u] = bfloat(v3);
+  }
+}
+
+// Lean low-GPR Q8 BN=16 128-thread path (0 allocas, 0 dynamic shuffles,
+// keeps hybrid PSO at 59 GPRs / 0 B spill).
+__attribute__((always_inline)) inline void pretiled_qmv_affine_q8_bn16_t128_impl(
+    device const bfloat *x,
+    device const uchar *nax_codes,
+    device const uint *nax_sb,
+    device bfloat *y,
+    uint n,
+    uint k,
+    uint tg_local,
+    uint sg,
+    uint lane) {
+  const uint rn0 = sg * 4u;
+  const uint row_sg = tg_local * 16u + rn0;
+  if (row_sg >= n) {
+    return;
+  }
+  const bool is_lane_v2 = (k & 0x40000000u) != 0u;
+  const uint groups = (k & 0x1FFFFFFFu) >> 6u;
+  const uint g_sub = lane >> 2u;
+  const uint k_l = lane & 3u;
+  device const uchar *c_cur =
+      nax_codes + (ulong(tg_local) * ulong(groups) + ulong(g_sub)) * 1024ul + ulong(rn0) * 64ul;
+  device const uint *sb_cur =
+      nax_sb + (ulong(tg_local) * ulong(groups) + ulong(g_sub)) * 16ul + ulong(rn0);
+  device const bfloat4 *xb_cur =
+      reinterpret_cast<device const bfloat4 *>(x) + ulong(g_sub) * 16ul;
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (uint g = 0u; g < groups; g += 8u) {
+    if ((g + g_sub) < groups) {
+      const bfloat4 b0 = is_lane_v2 ? xb_cur[0u + k_l] : xb_cur[k_l * 4u + 0u];
+      const bfloat4 b1 = is_lane_v2 ? xb_cur[4u + k_l] : xb_cur[k_l * 4u + 1u];
+      const bfloat4 b2 = is_lane_v2 ? xb_cur[8u + k_l] : xb_cur[k_l * 4u + 2u];
+      const bfloat4 b3 = is_lane_v2 ? xb_cur[12u + k_l] : xb_cur[k_l * 4u + 3u];
+      pretiled_q8_bn16_step4(c_cur, sb_cur, k_l, b0, b1, b2, b3, a0, a1, a2, a3);
+      xb_cur += 128u;
+      c_cur += 8192ul;
+      sb_cur += 128u;
+    }
+  }
+  const float v0 = simd_sum(a0);
+  const float v1 = simd_sum(a1);
+  const float v2 = simd_sum(a2);
+  const float v3 = simd_sum(a3);
+  if (lane == 0u) {
+    if (row_sg + 0u < n) y[row_sg + 0u] = bfloat(v0);
+    if (row_sg + 1u < n) y[row_sg + 1u] = bfloat(v1);
+    if (row_sg + 2u < n) y[row_sg + 2u] = bfloat(v2);
+    if (row_sg + 3u < n) y[row_sg + 3u] = bfloat(v3);
+  }
+}
+
+#define OMLX_M5_DEF_MIVFP4_CONCAT4_BN16_T128_SPEC(NAME, BITS, HYBRID_Q8)        \
+  [[max_total_threads_per_threadgroup(128)]]                                    \
+  kernel void NAME(                                                             \
+      device const bfloat *x [[buffer(0)]],                                     \
+      device const uchar *c0 [[buffer(1)]],                                     \
+      device const uchar *h0 [[buffer(2)]],                                     \
+      device const uint *sb0 [[buffer(3)]],                                     \
+      device const uchar *c1 [[buffer(4)]],                                     \
+      device const uchar *h1 [[buffer(5)]],                                     \
+      device const uint *sb1 [[buffer(6)]],                                     \
+      device const uchar *c2 [[buffer(7)]],                                     \
+      device const uchar *h2 [[buffer(8)]],                                     \
+      device const uint *sb2 [[buffer(9)]],                                     \
+      device const uchar *c3 [[buffer(10)]],                                    \
+      device const uchar *h3 [[buffer(11)]],                                    \
+      device const uint *sb3 [[buffer(12)]],                                    \
+      device bfloat *y0 [[buffer(13)]],                                         \
+      device bfloat *y1 [[buffer(14)]],                                         \
+      device bfloat *y2 [[buffer(15)]],                                         \
+      device bfloat *y3 [[buffer(16)]],                                         \
+      constant PretiledQmvConcat4AffineParams &p [[buffer(17)]],                \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    (void)h0; (void)h1; (void)h2; (void)h3;                                     \
+    constexpr uint RPTG = 16u;                                                  \
+    const uint tgs0 = (p.n0 + RPTG - 1u) / RPTG;                                \
+    const uint tgs1 = (p.n1 + RPTG - 1u) / RPTG;                                \
+    const uint tgs2 = (p.n2 + RPTG - 1u) / RPTG;                                \
+    device const uchar *cs = c3;                                                \
+    device const uint *sbs = sb3;                                               \
+    device bfloat *ys = y3;                                                     \
+    uint ns = p.n3;                                                             \
+    uint tgl = tg.x - tgs0 - tgs1 - tgs2;                                       \
+    if (tg.x < tgs0) { cs = c0; sbs = sb0; ys = y0; ns = p.n0; tgl = tg.x; }    \
+    else if (tg.x < tgs0 + tgs1) { cs = c1; sbs = sb1; ys = y1; ns = p.n1; tgl = tg.x - tgs0; } \
+    else if (tg.x < tgs0 + tgs1 + tgs2) { cs = c2; sbs = sb2; ys = y2; ns = p.n2; tgl = tg.x - tgs0 - tgs1; } \
+    threadgroup half2 miv_lut_buf[256u];                                        \
+    threadgroup bfloat4 tg_x[128u];                                             \
+    if constexpr (HYBRID_Q8) {                                                  \
+      const uint b0 = p.bits & 0xFFu;                                           \
+      const uint b1_r = (p.bits >> 8u) & 0xFFu;                                 \
+      const uint b2_r = (p.bits >> 16u) & 0xFFu;                                \
+      const uint b3_r = (p.bits >> 24u) & 0xFFu;                                \
+      const uint b1 = (b1_r != 0u) ? b1_r : b0;                                 \
+      const uint b2 = (b2_r != 0u) ? b2_r : b0;                                 \
+      const uint b3 = (b3_r != 0u) ? b3_r : b0;                                 \
+      const uint bs = (tg.x < tgs0) ? b0 : ((tg.x < tgs0 + tgs1) ? b1 : ((tg.x < tgs0 + tgs1 + tgs2) ? b2 : b3)); \
+      if (bs == 8u) {                                                           \
+        pretiled_qmv_affine_q8_bn16_t128_impl(                                  \
+            x, cs, sbs, ys, ns, p.k, tgl, sg, lane);                            \
+        return;                                                                 \
+      }                                                                         \
+    }                                                                           \
+    const uint tid = sg * 32u + lane;                                           \
+    miv_lut_buf[tid] = half2(                                                   \
+        half(omlx_m5_mivfp4_decode_unit_f32<((BITS) == 41u) ? 1u : 0u>(tid & 0xFu)), \
+        half(omlx_m5_mivfp4_decode_unit_f32<((BITS) == 41u) ? 1u : 0u>(tid >> 4u))); \
+    const uint tid2 = tid + 128u;                                               \
+    miv_lut_buf[tid2] = half2(                                                  \
+        half(omlx_m5_mivfp4_decode_unit_f32<((BITS) == 41u) ? 1u : 0u>(tid2 & 0xFu)), \
+        half(omlx_m5_mivfp4_decode_unit_f32<((BITS) == 41u) ? 1u : 0u>(tid2 >> 4u))); \
+    pretiled_qmv_mivfp4_bn16_t128_impl(                                         \
+        x, cs, sbs, ys, ns, p.k, tgl, sg, lane, miv_lut_buf, tg_x);             \
+  }
+
+OMLX_M5_DEF_MIVFP4_CONCAT4_BN16_T128_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_hybrid_bn16_t128_t1, 41u, true)
+OMLX_M5_DEF_MIVFP4_CONCAT4_BN16_T128_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_concat4_bn16_t128_t1, 41u, false)
+OMLX_M5_DEF_MIVFP4_CONCAT4_BN16_T128_SPEC(omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_hybrid_bn16_t128_t1, 40u, true)
+OMLX_M5_DEF_MIVFP4_CONCAT4_BN16_T128_SPEC(omlx_m5_pretiled_qmv_mivfp4_e2m1_concat4_bn16_t128_t1, 40u, false)
 
 // One-time load-time GPU compaction of Q5 2-bit nax_high2 (16 B/row/tile) -> 1-bit q5_high1 (8 B/row/tile),
 // cutting Q5 high-plane DRAM reads in half (-873 MB/tok on Qwen3.8-27B-oQ4e!) at T=1.
