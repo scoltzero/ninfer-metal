@@ -1045,6 +1045,23 @@ public:
     slot_kv_dtype = std::string(kv_storage_format_name(kv_format));
 
     const bool affine4_kv = (kv_format == KvStorageFormat::Affine4Group128);
+    const bool force_mtp_aff4 = []() noexcept {
+      const char *e = std::getenv("OMLX_M5_FORCE_MTP_KV_AFFINE4");
+      return e != nullptr && std::string_view(e) == "1";
+    }();
+    // Qwen4's 1-layer MTP draft head has zero GDN layers and a single 2-KV-head
+    // QSA layer (2 KiB/tok BF16 = 64 MiB at 32K). Keeping non-decoupled <=64K
+    // MTP KV in BF16 preserves full draft-to-trunk acceptance while trunk keeps
+    // 12-layer affine4_g128 compression.
+    const KvStorageFormat mtp_kv_format =
+        (config.is_qwen4_exp && max_context <= 65536U &&
+         options.memory_budget_bytes == 0ULL && !force_mtp_aff4)
+            ? KvStorageFormat::BFloat16
+            : kv_format;
+    const bool mtp_affine4_kv =
+        (mtp_kv_format == KvStorageFormat::Affine4Group128);
+    const std::string mtp_kv_dtype =
+        std::string(kv_storage_format_name(mtp_kv_format));
     const bool coupled =
         sampling_contract == SamplingContract::PositionCoupledV1;
     const auto flash_nax_override =
@@ -1412,7 +1429,7 @@ public:
           draft_config.selector_rank * 4;
     } else if (mtp_enabled) {
       const std::uint64_t mtp_page_b = kv_page_bytes(
-          kv_format, 64u, std::uint32_t(config.num_key_value_heads),
+          mtp_kv_format, 64u, std::uint32_t(config.num_key_value_heads),
           std::uint32_t(config.head_dim));
       const std::uint64_t full_mtp_slab_bytes =
           std::uint64_t(logical_kv_pages) * mtp_page_b;
@@ -1445,7 +1462,7 @@ public:
       }
       try {
         auto mtp_memory = plan_mtp_forward_memory(
-            config, max_context, affine4_kv, planned_mtp_kv_pages,
+            config, max_context, mtp_affine4_kv, planned_mtp_kv_pages,
             mtp_decouple);
         mtp_ws_per_slot = mtp_memory.workspace_bytes;
         mtp_state_per_slot = mtp_memory.state_bytes;
@@ -1683,7 +1700,7 @@ public:
       // sharing), strictly clamped to Apple10's 2 GiB single-buffer ICB limit.
       const auto slots = std::uint64_t(options.max_concurrency);
       const std::uint64_t mtp_page_bytes = kv_page_bytes(
-          kv_format, 64U, std::uint32_t(config.num_key_value_heads),
+          mtp_kv_format, 64U, std::uint32_t(config.num_key_value_heads),
           std::uint32_t(config.head_dim));
       const auto buffer_limit = std::min<std::uint64_t>(
           context.capabilities().max_buffer_length, 2ULL << 30);
@@ -2041,7 +2058,7 @@ public:
           program->embedding_weight(), program->head_weight(),
           program->final_norm_weight(), program->trunk_hidden_buffer(),
           program->normalization_weight_offset(), libraries,
-          enable_m4_short_routes, lin_policy, sampling_contract, slot_kv_dtype,
+          enable_m4_short_routes, lin_policy, sampling_contract, mtp_kv_dtype,
           &layers, &weights, nullptr, nullptr, mtp_shared_kv_pages,
           mtp_rotation_basis, rope_scaling_config, mtp_decoupled_kv_pool);
       route_table_id += "+mtp-forward-v1:k" + std::to_string(mtp_draft_tokens);
@@ -2103,7 +2120,7 @@ public:
             slot.program->final_norm_weight(),
             slot.program->trunk_hidden_buffer(),
             slot.program->normalization_weight_offset(), slot_libraries,
-            slot_short_routes, lin_policy, sampling_contract, slot_kv_dtype,
+            slot_short_routes, lin_policy, sampling_contract, mtp_kv_dtype,
             &layers, &weights, &program->trunk_hidden_buffer(),
             mtp_shared_kv_pages != 0U ? mtp.get() : nullptr, 0U,
             slot_mtp_rotation_basis, rope_scaling_config,

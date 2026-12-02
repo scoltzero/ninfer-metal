@@ -10088,6 +10088,12 @@ public:
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
       key += ".idxbt0";
     }
+    if (detail::forward::qwen4_index_env_bool(
+            "OMLX_M5_QSA_GQA12_ENABLE_BT", silicon_tuning.gpu_cores >= 64U)) {
+      key += ".gqa12bt1";
+    } else {
+      key += ".gqa12bt0";
+    }
     if (detail::forward::moe9_dedup_enabled()) {
       key += ".moedd1";
     }
@@ -11342,8 +11348,9 @@ public:
               detail::forward::qwen4_index_env_bool("OMLX_M5_QSA_GQA12_2PASS",
                                                     true);
           const bool gqa12_enable_bt =
-              detail::forward::qwen4_index_env_enabled(
-                  "OMLX_M5_QSA_GQA12_ENABLE_BT");
+              detail::forward::qwen4_index_env_bool(
+                  "OMLX_M5_QSA_GQA12_ENABLE_BT",
+                  silicon_tuning.gpu_cores >= 64U);
 
           struct PendingMerge {
             U32 b_idx = 0U;

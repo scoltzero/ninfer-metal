@@ -4054,6 +4054,11 @@ public:
     if (qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
       s4_flags += ".idxbt0";
     }
+    if (qwen4_index_env_bool("OMLX_M5_QSA_GQA12_ENABLE_BT", gpu_cores >= 64U)) {
+      s4_flags += ".gqa12bt1";
+    } else {
+      s4_flags += ".gqa12bt0";
+    }
     if (moe9_dedup_enabled()) {
       s4_flags += ".moedd1";
     }
@@ -4732,11 +4737,58 @@ public:
         const U32 qh = U32(config.num_attention_heads);
         const U32 kvh = U32(config.num_key_value_heads);
         const U32 gqa = qh / kvh;
-        const U32 fused_tgs_per_kv = (gqa + 2U) / 3U;
-        const U32 fused_base_tgs = rows * kvh * fused_tgs_per_kv;
+        const U32 tgs_per_kv = (gqa + 11U) / 12U;
         const bool has_mtp_split = sp.refs.contains("mtp_split_max") &&
                                    sp.refs.contains("mtp_split_sum") &&
                                    sp.refs.contains("mtp_split_out");
+        const bool disable_gqa12_mma =
+            qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA");
+        const U32 mma_base_tgs = rows * kvh * tgs_per_kv;
+        if (!disable_gqa12_mma && rows == 1U && gqa >= 6U && gqa <= 12U &&
+            ratio == 4U && mma_base_tgs <= 128U && has_mtp_split &&
+            sp.mtp_split_done_buf_.buffer != nullptr &&
+            sp.mtp_split_done_buf_.bytes >= U64(mma_base_tgs) * 4ULL) {
+          const U64 meta_unit = U64(rows) * U64(qh) * 4ULL;
+          const U64 out_unit = U64(rows) * U64(qh) * 256ULL * 2ULL;
+          const U64 max_meta =
+              std::min(sp.get("mtp_split_max").bytes,
+                       sp.get("mtp_split_sum").bytes) /
+              meta_unit;
+          const U64 max_out = sp.get("mtp_split_out").bytes / out_unit;
+          const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
+          const U32 total_target_tgs = (gpu_cores >= 64U) ? 80U : 32U;
+          const U32 slot_target_tgs =
+              std::max<U32>(16U, total_target_tgs / std::max<U32>(1U, B));
+          const U32 target_splits = std::max<U32>(
+              1U, (slot_target_tgs + mma_base_tgs - 1U) / mma_base_tgs);
+          const U32 max_tiles = std::max<U32>(1U, (topk + 4U) / 4U);
+          const U32 mma_splits = std::min({target_splits, max_fit, max_tiles});
+          if (mma_splits >= 1U) {
+            const char *mma_fn =
+                (m.q4_kv_mode == 2U)
+                    ? "qwen4_sparse_attention_gqa12_mma_split_fused_affine4_planar_hd256"
+                    : (m.q4_kv_mode == 1U)
+                          ? "qwen4_sparse_attention_gqa12_mma_split_fused_affine4_legacy_hd256"
+                          : "qwen4_sparse_attention_gqa12_mma_split_fused_bf16_hd256";
+            auto &mma = e.emit(
+                "qwen_forward", mma_fn,
+                {.width = U64(mma_splits) * 128U, .height = mma_base_tgs},
+                {.width = 128U},
+                {slot_qs[b], gate_ref, sp.get("mtp_cache_key"),
+                 sp.get("mtp_cache_value"), slot_mixers[b],
+                 sp.get("mtp_split_max"), sp.get("mtp_split_sum"),
+                 sp.get("mtp_split_out"), sp.mtp_split_done_buf_, m.table_ref,
+                 sp.get("idx_sel")},
+                (b == 0U));
+            mtp_push_unique(out_patches[b].attn_param_offsets,
+                            e.dynamic(mma, 11, m.attn_params));
+            e.constant(mma, 12,
+                       words({ratio, topk, m.q4_kv_mode, mma_splits}));
+            continue;
+          }
+        }
+        const U32 fused_tgs_per_kv = (gqa + 2U) / 3U;
+        const U32 fused_base_tgs = rows * kvh * fused_tgs_per_kv;
         U32 fused_splits = 0U;
         if (rows <= 8U && has_mtp_split &&
             sp.mtp_split_done_buf_.buffer != nullptr &&
@@ -4779,7 +4831,6 @@ public:
                      words({ratio, topk, m.q4_kv_mode, fused_splits}));
           continue;
         }
-        const U32 tgs_per_kv = (gqa + 11U) / 12U;
         const U32 tgs_per_tok = kvh * tgs_per_kv;
         const U32 num_sg = std::min<U32>(4U, (std::min<U32>(12U, gqa) + 2U) / 3U);
         const U32 tg_threads = std::max<U32>(1U, num_sg) * 32U;

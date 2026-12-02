@@ -417,8 +417,9 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
   const bool gqa12_use_2pass =
       qwen4_index_env_bool("OMLX_M5_QSA_GQA12_2PASS", true);
   const bool gqa12_enable_bt =
-      qwen4_index_env_enabled("OMLX_M5_QSA_GQA12_ENABLE_BT");
-  const bool gqa12_token_eligible = (t == 1U) || gqa12_enable_bt;
+      qwen4_index_env_bool("OMLX_M5_QSA_GQA12_ENABLE_BT", gpu_cores >= 64U);
+  const bool gqa12_token_eligible =
+      (t == 1U) || (gqa12_enable_bt && !tok_word.has_value() && t <= 8U);
 
   // 0a. Short-Context T=1 Fast Path (`0 < env <= 512`, i.e. pos <= 511):
   //     Route directly to 0-atomic, 0-scratch `t1_single_pass_*_hd256`
