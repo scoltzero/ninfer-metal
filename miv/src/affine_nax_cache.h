@@ -1157,7 +1157,7 @@ inline bool affine_nax_q8_zram_bm8_eligible(const Encoder &e,
   }
   return tw.bits == 8u && (tw.bn == 16u || tw.bn == 32u) &&
          (tw.sb_tiled.buffer != nullptr || tw.sb.buffer != nullptr) &&
-         tw.k >= 64u && (tw.k % 64u) == 0u && sel_t <= 8u && t <= 8u;
+         tw.k >= 64u && (tw.k % 64u) == 0u && sel_t <= 24u && t <= 24u;
 }
 
 inline U32 affine_nax_q8_zram_bm8_sk(const TiledAffineWeight &tw) {
@@ -1815,7 +1815,7 @@ inline bool affine_nax_hybrid_concat4_bm8_eligible(
   }
   const U32 t = explicit_t.value_or(e.profile.capacity);
   const U32 sel_t = nax_effective_select_t(e, explicit_t);
-  if (t < 1u || t > 8u || sel_t > 8u) {
+  if (t < 1u || t > 24u || sel_t > 24u) {
     return false;
   }
   const U32 k = parts[0]->k;
@@ -1939,7 +1939,7 @@ inline bool affine_nax_inline_fwht_bm8_eligible(
   const bool is_slice = (row_offset > 0u) ||
                         (out_stride > 0u && out_stride != tw.n) ||
                         (slice_n > 0u && slice_n != tw.n);
-  if (is_slice || sel_t > 8u || t > 8u ||
+  if (is_slice || sel_t > 24u || t > 24u ||
       affine_nax_select_wide(tw, sel_t, sel_exp, gpu_cores) !=
           NaxWidePrefillTile::none) {
     return false;

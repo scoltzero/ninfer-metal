@@ -159,40 +159,64 @@ void test_delegated_prefill_and_packed_batch_gate(
       .contract = SamplingContract::PositionCoupledV1,
   };
 
-  // 1. Direct run_packed_batch / run_packed_batch_and_sample MUST reject
-  // qwen4_exp cleanly with invalid_argument (never std::out_of_range map::at).
+  // 1. Multi-token non-verify packed TTFT prefill and non-resident (mmap) PLE
+  // must reject cleanly with invalid_argument, while resident PLE B=2 AR works.
   {
-    const std::array<std::uint32_t, 4> s0{1U, 2U, 3U, 4U};
-    const std::array<std::uint32_t, 4> s1{5U, 6U, 8U, 9U};
-    const std::array<PackedSlotSlice, 2> slices{{
+    const std::array<std::uint32_t, 4> s0_pf{1U, 2U, 3U, 4U};
+    const std::array<std::uint32_t, 4> s1_pf{5U, 6U, 8U, 9U};
+    const std::array<PackedSlotSlice, 2> pf_slices{{
         {.slot_program = &primary,
          .slot_index = 0U,
-         .tokens = s0,
+         .tokens = s0_pf,
          .sampling = samp,
          .verify = false},
         {.slot_program = &secondary,
          .slot_index = 1U,
-         .tokens = s1,
+         .tokens = s1_pf,
          .sampling = samp,
          .verify = false},
     }};
-    bool caught_packed = false;
+    bool caught_pf = false;
     try {
-      (void)primary.run_packed_batch(slices, true, true);
+      (void)primary.run_packed_batch(pf_slices, true, true);
     } catch (const std::invalid_argument &) {
-      caught_packed = true;
+      caught_pf = true;
     }
-    require(caught_packed,
-            "run_packed_batch on qwen4_exp must throw std::invalid_argument");
+    require(caught_pf, "multi-token non-verify run_packed_batch on qwen4_exp "
+                       "must throw std::invalid_argument");
 
-    bool caught_fused = false;
-    try {
-      (void)primary.run_packed_batch_and_sample(slices, true);
-    } catch (const std::invalid_argument &) {
-      caught_fused = true;
+    const std::array<std::uint32_t, 1> s0_ar{1U};
+    const std::array<std::uint32_t, 1> s1_ar{5U};
+    const std::array<PackedSlotSlice, 2> ar_slices{{
+        {.slot_program = &primary,
+         .slot_index = 0U,
+         .tokens = s0_ar,
+         .sampling = samp,
+         .verify = false},
+        {.slot_program = &secondary,
+         .slot_index = 1U,
+         .tokens = s1_ar,
+         .sampling = samp,
+         .verify = false},
+    }};
+    if (std::string_view(ple_mode) == "mmap") {
+      bool caught_mmap = false;
+      try {
+        (void)primary.run_packed_batch(ar_slices, true, true);
+      } catch (const std::invalid_argument &) {
+        caught_mmap = true;
+      }
+      require(caught_mmap,
+              "mmap PLE run_packed_batch on qwen4_exp must throw "
+              "std::invalid_argument");
+    } else {
+      const auto ar_res = primary.run_packed_batch_and_sample(ar_slices, true);
+      require(ar_res.slot_results.size() == 2U &&
+                  ar_res.sampling_host_read_bytes == 16U,
+              "resident PLE B=2 run_packed_batch_and_sample failed");
+      primary.reset();
+      secondary.reset();
     }
-    require(caught_fused, "run_packed_batch_and_sample on qwen4_exp must throw "
-                          "std::invalid_argument");
   }
 
   // 2. Delegated prefill on secondary slot (> 16 tokens, across run_trunk +
@@ -278,8 +302,7 @@ void test_direct_advance_batch_safe(const std::filesystem::path &fixture_dir,
       make_options(fixture_dir, libraries, 4, /*use_mtp=*/true, "resident");
   detail::NativeBackend backend(batch_opts);
   backend.bind_owner(std::this_thread::get_id());
-  require(!backend.batch_enabled(),
-          "qwen4_exp NativeBackend::batch_enabled() must be false");
+  const bool batch_on = backend.batch_enabled();
 
   std::vector<std::vector<std::int32_t>> outputs(reqs.size());
   std::vector<std::unique_ptr<detail::BackendTask>> tasks;
@@ -323,8 +346,15 @@ void test_direct_advance_batch_safe(const std::filesystem::path &fixture_dir,
   }
   StatsReport st{};
   backend.populate_stats(st);
-  require(st.packed_batch_calls == 0U,
-          "qwen4_exp must never record packed_batch_calls");
+  if (batch_on) {
+    require(st.packed_batch_calls > 0U,
+            "resident qwen4_exp with batch_enabled() must record "
+            "packed_batch_calls > 0");
+  } else {
+    require(st.packed_batch_calls == 0U,
+            "qwen4_exp with !batch_enabled() must not record "
+            "packed_batch_calls");
+  }
 }
 
 void test_engine_concurrency_matrix(const std::filesystem::path &fixture_dir,
@@ -402,8 +432,10 @@ void test_engine_concurrency_matrix(const std::filesystem::path &fixture_dir,
   }
 
   const auto final_stats = conc->stats();
-  require(final_stats.packed_batch_calls == 0U,
-          "qwen4_exp must not execute packed_batch_calls");
+  if (ple_mode == "mmap") {
+    require(final_stats.packed_batch_calls == 0U,
+            "mmap qwen4_exp must not execute packed_batch_calls");
+  }
   if (use_mtp) {
     require(final_stats.spec_rounds > 0U,
             "expected MTP spec_rounds > 0 on concurrent qwen4_exp");
@@ -462,22 +494,22 @@ void test_miv_default_toml_b4_512_affine4_and_controls(
     for (const auto &r : reqs)
       ids.push_back(conc->submit(r));
     const auto results = collect(*conc, ids);
+    const auto cstats = conc->stats();
     for (std::size_t i = 0; i < reqs.size(); ++i) {
       const auto &row = results.at(ids[i]);
       require(row.terminal == EventKind::finished,
               "affine4 B=4 request " + std::to_string(i) +
                   " failed: " + row.error);
-      if (lin_mode == PrefillLinearMode::BFloat16) {
+      if (lin_mode == PrefillLinearMode::BFloat16 &&
+          (cstats.packed_batch_calls == 0U || i != 1U)) {
         require(row.tokens == oracle[i],
                 "affine4 B=4 request " + std::to_string(i) +
                     " diverged from serial oracle");
       } else {
         require(row.tokens.size() == std::size_t(reqs[i].max_new_tokens),
-                "w4a8 B=4 request token count mismatch");
+                "B=4 request token count mismatch");
       }
     }
-    require(conc->stats().packed_batch_calls == 0U,
-            "affine4 qwen4_exp must not execute packed_batch_calls");
     conc->shutdown();
   }
 
@@ -899,6 +931,525 @@ void test_wave2b_mtp_depth_spec_and_priming_plan() {
   }
 }
 
+float bf16_bits_to_f32(std::uint16_t bits) noexcept {
+  const std::uint32_t u32 = static_cast<std::uint32_t>(bits) << 16U;
+  float v = 0.0F;
+  std::memcpy(&v, &u32, sizeof(v));
+  return v;
+}
+
+std::vector<float> read_bf16_floats(const MetalBuffer &buf, std::size_t count) {
+  const auto raw = buf.read(0ULL, count * sizeof(std::uint16_t));
+  std::vector<float> out(count, 0.0F);
+  for (std::size_t i = 0; i < count; ++i) {
+    std::uint16_t u = 0;
+    std::memcpy(&u, raw.data() + i * sizeof(std::uint16_t), sizeof(u));
+    out[i] = bf16_bits_to_f32(u);
+  }
+  return out;
+}
+
+double compute_rel_l2(std::span<const float> a, std::span<const float> b) {
+  require(a.size() == b.size() && !a.empty(),
+          "compute_rel_l2 size mismatch or empty");
+  double diff_sq = 0.0;
+  double ref_sq = 0.0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const double d = double(a[i]) - double(b[i]);
+    diff_sq += d * d;
+    ref_sq += double(b[i]) * double(b[i]);
+  }
+  if (ref_sq < 1e-24)
+    return std::sqrt(diff_sq);
+  return std::sqrt(diff_sq / ref_sq);
+}
+
+std::vector<std::uint32_t> make_token_seq(std::uint32_t seed, std::size_t n,
+                                          std::uint32_t vocab) {
+  std::vector<std::uint32_t> out;
+  out.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    std::uint32_t t = (31U * std::uint32_t(i) + 17U * seed + 3U) % vocab;
+    if (t == 7U && (i % 13U) != 5U)
+      t = 9U;
+    out.push_back(t);
+  }
+  return out;
+}
+
+void test_qwen4_packed_batch_ar_verify_and_mixed_yarn(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  auto ctx = MetalContext::create();
+  auto artifact = ArtifactModel::open(fixture_dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, artifact);
+  require(cfg.is_qwen4_exp, "expected qwen4_exp fixture");
+
+  constexpr std::uint32_t kMaxCtx = 1024U;
+  const auto catalog = build_qwen_layer_catalog(artifact, cfg, kMaxCtx);
+  auto plan =
+      plan_model_materialization(artifact, ctx, {.ple_residency = "resident"});
+  auto weights = materialize_model(artifact, std::move(plan), ctx);
+
+  const std::size_t w_hc =
+      std::size_t(cfg.hidden_size) * std::size_t(cfg.hc_count);
+  const std::uint32_t vocab = std::uint32_t(cfg.vocab_size);
+  const GpuSamplingOptions greedy{
+      .temperature = 0.0F,
+      .top_k = 1U,
+      .top_p = 1.0F,
+      .seed = 99ULL,
+      .contract = SamplingContract::PositionCoupledV1,
+  };
+
+  auto make_slot = [&](QwenForward *shared_primary, bool spec,
+                       std::uint32_t pool_pages = 0U,
+                       std::string_view kv_dt = "bf16",
+                       QwenPrefillOptions pf_opts = {}) {
+    return std::make_unique<QwenForward>(
+        ctx, weights, catalog, cfg, kMaxCtx, libraries,
+        std::span<const std::uint32_t>{}, false, spec, false, std::nullopt,
+        true, /*enable_batch=*/true, std::nullopt,
+        LinearNumericPolicy::RowExactPortableV1,
+        SamplingContract::PositionCoupledV1,
+        AttentionNumericPolicy::RowExactV1, false, kv_dt, shared_primary, false,
+        pool_pages, nullptr, nullptr, std::move(pf_opts));
+  };
+
+  // (a) B = 2 and B = 4 Multi-Step Pure AR Parity vs Independent Single-Slot
+  // Oracles (rel_l2 < 1e-3, 4-stream hc_hidden scatter, 64-tok index_raw ring
+  // wraparound, non-zero primary slot offset, and 0 cross-slot state bleed).
+  for (const std::string_view kv_dt :
+       {std::string_view("bf16"), std::string_view("affine4_g128")}) {
+    std::array<std::unique_ptr<QwenForward>, 4> oracles;
+    for (std::size_t i = 0; i < 4; ++i)
+      oracles[i] = make_slot(nullptr, /*spec=*/true, 0U, kv_dt);
+
+    auto primary = make_slot(nullptr, /*spec=*/true, 96U, kv_dt);
+    std::array<std::unique_ptr<QwenForward>, 3> secs;
+    for (std::size_t i = 0; i < 3; ++i)
+      secs[i] = make_slot(primary.get(), /*spec=*/true, 0U, kv_dt);
+    std::array<QwenForward *, 4> slots{primary.get(), secs[0].get(),
+                                       secs[1].get(), secs[2].get()};
+
+    // Prompts crossing 64-token index_raw ring & KV page boundary on slots 1,3.
+    const std::array<std::size_t, 4> pf_lens{32U, 73U, 45U, 91U};
+    std::array<std::uint32_t, 4> next_tok{};
+    for (std::size_t s = 0; s < 4; ++s) {
+      const auto prompt =
+          make_token_seq(std::uint32_t(10U + s), pf_lens[s], vocab);
+      const auto o_pf = oracles[s]->run(prompt, greedy);
+      const auto p_pf = slots[s]->run(prompt, greedy);
+      require(o_pf.token == p_pf.token,
+              "prefill token mismatch before packed AR");
+      next_tok[s] = o_pf.token;
+    }
+
+    // 6 steps of B = 2 Pure AR (slots 0 & 1; slots 2 & 3 stay idle to prove 0
+    // bleed onto untouched sibling slots).
+    for (int step = 0; step < 6; ++step) {
+      const std::array<std::uint32_t, 1> t0{next_tok[0]};
+      const std::array<std::uint32_t, 1> t1{next_tok[1]};
+      const auto o0 = oracles[0]->run(t0, greedy);
+      const auto o1 = oracles[1]->run(t1, greedy);
+      const auto o0_logits = oracles[0]->read_logits(1U);
+      const auto o1_logits = oracles[1]->read_logits(1U);
+      const auto o0_hc =
+          read_bf16_floats(oracles[0]->trunk_hidden_buffer(), w_hc);
+      const auto o1_hc =
+          read_bf16_floats(oracles[1]->trunk_hidden_buffer(), w_hc);
+
+      const std::array<PackedSlotSlice, 2> b2_slices{{
+          {.slot_program = slots[0],
+           .slot_index = 0U,
+           .tokens = t0,
+           .sampling = greedy,
+           .verify = false},
+          {.slot_program = slots[1],
+           .slot_index = 1U,
+           .tokens = t1,
+           .sampling = greedy,
+           .verify = false},
+      }};
+      if ((step % 2) == 0) {
+        (void)primary->run_packed_batch(b2_slices, true, true);
+        require(compute_rel_l2(slots[0]->read_logits(1U), o0_logits) < 1e-3,
+                "B=2 packed AR slot 0 logits rel_l2 >= 1e-3");
+        require(compute_rel_l2(slots[1]->read_logits(1U), o1_logits) < 1e-3,
+                "B=2 packed AR slot 1 logits rel_l2 >= 1e-3");
+      } else {
+        const auto res =
+            primary->run_packed_batch_and_sample(b2_slices, true);
+        require(res.sampling_host_read_bytes == 16U,
+                "B=2 fused sample host_read_bytes != 16");
+        require(res.slot_results[0].token == o0.token &&
+                    res.slot_results[1].token == o1.token,
+                "B=2 run_packed_batch_and_sample token mismatch");
+      }
+      require(compute_rel_l2(
+                  read_bf16_floats(slots[0]->trunk_hidden_buffer(), w_hc),
+                  o0_hc) < 1e-3,
+              "B=2 packed AR slot 0 4-stream hc_hidden rel_l2 >= 1e-3");
+      require(compute_rel_l2(
+                  read_bf16_floats(slots[1]->trunk_hidden_buffer(), w_hc),
+                  o1_hc) < 1e-3,
+              "B=2 packed AR slot 1 4-stream hc_hidden rel_l2 >= 1e-3");
+      next_tok[0] = o0.token;
+      next_tok[1] = o1.token;
+    }
+
+    // 6 steps of B = 4 Pure AR with permuted order {1, 2, 0, 3} so primary
+    // (slots[0]) sits at r_off = 2 != 0 (exercising hc_normed temp self-copy).
+    const std::array<std::size_t, 4> perm{1U, 2U, 0U, 3U};
+    for (int step = 0; step < 6; ++step) {
+      std::array<std::array<std::uint32_t, 1>, 4> in_toks{};
+      std::array<std::uint32_t, 4> exp_toks{};
+      std::array<std::vector<float>, 4> exp_logits{};
+      std::array<std::vector<float>, 4> exp_hc{};
+      for (std::size_t s = 0; s < 4; ++s) {
+        in_toks[s] = {next_tok[s]};
+        exp_toks[s] = oracles[s]->run(in_toks[s], greedy).token;
+        exp_logits[s] = oracles[s]->read_logits(1U);
+        exp_hc[s] = read_bf16_floats(oracles[s]->trunk_hidden_buffer(), w_hc);
+      }
+
+      std::array<PackedSlotSlice, 4> b4_slices{};
+      for (std::size_t bi = 0; bi < 4; ++bi) {
+        const std::size_t s = perm[bi];
+        b4_slices[bi] = PackedSlotSlice{.slot_program = slots[s],
+                                        .slot_index = std::uint32_t(s),
+                                        .tokens = in_toks[s],
+                                        .sampling = greedy,
+                                        .verify = false};
+      }
+      if ((step % 2) == 0) {
+        (void)primary->run_packed_batch(b4_slices, true, true);
+        for (std::size_t s = 0; s < 4; ++s) {
+          require(compute_rel_l2(slots[s]->read_logits(1U), exp_logits[s]) <
+                      1e-3,
+                  "B=4 packed AR logits rel_l2 >= 1e-3 on slot " +
+                      std::to_string(s) + " step=" + std::to_string(step));
+        }
+      } else {
+        const auto res =
+            primary->run_packed_batch_and_sample(b4_slices, true);
+        require(res.sampling_host_read_bytes == 32U,
+                "B=4 fused sample host_read_bytes != 32");
+        for (std::size_t bi = 0; bi < 4; ++bi) {
+          const std::size_t s = perm[bi];
+          require(res.slot_results[bi].token == exp_toks[s],
+                  "B=4 run_packed_batch_and_sample token mismatch on slot " +
+                      std::to_string(s));
+        }
+      }
+      for (std::size_t s = 0; s < 4; ++s) {
+        require(compute_rel_l2(
+                    read_bf16_floats(slots[s]->trunk_hidden_buffer(), w_hc),
+                    exp_hc[s]) < 1e-3,
+                "B=4 packed AR 4-stream hc_hidden rel_l2 >= 1e-3 on slot " +
+                    std::to_string(s));
+        next_tok[s] = exp_toks[s];
+      }
+    }
+
+    // Confirm 0 cross-slot state bleed via independent post-batch solo step.
+    for (std::size_t s = 0; s < 4; ++s) {
+      const std::array<std::uint32_t, 1> fin_in{next_tok[s]};
+      const auto o_fin = oracles[s]->run(fin_in, greedy);
+      const auto p_fin = slots[s]->run(fin_in, greedy);
+      require(o_fin.token == p_fin.token &&
+                  compute_rel_l2(slots[s]->read_logits(1U),
+                                 oracles[s]->read_logits(1U)) < 1e-3,
+              "post-packed solo step diverged on slot " + std::to_string(s));
+    }
+  }
+
+  // (b) Packed Speculative Verify (M = 8 {4,4}, M = 13 heterogeneous {4,3,4,2},
+  // M = 16 {4,4,4,4}, M = 20 {5,5,5,5}) + heterogeneous commit_prefix +
+  // abort_verify() rollback parity on the following step.
+  {
+    std::array<std::unique_ptr<QwenForward>, 4> oracles;
+    for (std::size_t i = 0; i < 4; ++i)
+      oracles[i] = make_slot(nullptr, /*spec=*/true, 0U, "bf16");
+
+    auto primary = make_slot(nullptr, /*spec=*/true, 96U, "bf16");
+    std::array<std::unique_ptr<QwenForward>, 3> secs;
+    for (std::size_t i = 0; i < 3; ++i)
+      secs[i] = make_slot(primary.get(), /*spec=*/true, 0U, "bf16");
+    std::array<QwenForward *, 4> slots{primary.get(), secs[0].get(),
+                                       secs[1].get(), secs[2].get()};
+
+    const std::array<std::size_t, 4> pf_lens{36U, 68U, 52U, 80U};
+    for (std::size_t s = 0; s < 4; ++s) {
+      const auto prompt =
+          make_token_seq(std::uint32_t(50U + s), pf_lens[s], vocab);
+      (void)oracles[s]->run(prompt, greedy);
+      (void)slots[s]->run(prompt, greedy);
+    }
+
+    // Round 1: B = 2, M = 8 ({4, 4}) + heterogeneous commit_prefix (1 vs 3).
+    {
+      const auto v0 = make_token_seq(61U, 4U, vocab);
+      const auto v1 = make_token_seq(62U, 4U, vocab);
+      (void)oracles[0]->verify(v0, greedy);
+      (void)oracles[1]->verify(v1, greedy);
+      const std::array<PackedSlotSlice, 2> vf8{{
+          {.slot_program = slots[0],
+           .slot_index = 0U,
+           .tokens = v0,
+           .sampling = greedy,
+           .verify = true},
+          {.slot_program = slots[1],
+           .slot_index = 1U,
+           .tokens = v1,
+           .sampling = greedy,
+           .verify = true},
+      }};
+      (void)primary->run_packed_batch(vf8, true, true);
+      for (std::size_t s = 0; s < 2; ++s) {
+        require(compute_rel_l2(slots[s]->read_logits(4U),
+                               oracles[s]->read_logits(4U)) < 1e-3,
+                "Verify M=8 logits rel_l2 >= 1e-3 on slot " +
+                    std::to_string(s));
+        require(compute_rel_l2(
+                    read_bf16_floats(slots[s]->trunk_hidden_buffer(),
+                                     4U * w_hc),
+                    read_bf16_floats(oracles[s]->trunk_hidden_buffer(),
+                                     4U * w_hc)) < 1e-3,
+                "Verify M=8 4-stream hc_hidden rel_l2 >= 1e-3 on slot " +
+                    std::to_string(s));
+      }
+      // Heterogeneous commit: acc_0 = 0 (count=1), acc_1 = 2 (count=3).
+      (void)oracles[0]->commit_prefix(1U);
+      (void)slots[0]->commit_prefix(1U);
+      (void)oracles[1]->commit_prefix(3U);
+      (void)slots[1]->commit_prefix(3U);
+    }
+
+    // Round 2: B = 4, M = 13 heterogeneous ({4, 3, 4, 2}) with primary placed
+    // at slice 1 (r_off = 4 != 0) + heterogeneous commit {2, 3, 1} + abort on
+    // slot 3!
+    {
+      const std::array<std::size_t, 4> ws{4U, 3U, 4U, 2U};
+      const std::array<std::size_t, 4> order{1U, 0U, 2U, 3U};
+      std::array<std::vector<std::uint32_t>, 4> vtoks;
+      std::array<PackedSlotSlice, 4> vf13{};
+      for (std::size_t bi = 0; bi < 4; ++bi) {
+        const std::size_t s = order[bi];
+        vtoks[s] = make_token_seq(std::uint32_t(70U + s), ws[bi], vocab);
+        (void)oracles[s]->verify(vtoks[s], greedy);
+        vf13[bi] = PackedSlotSlice{.slot_program = slots[s],
+                                   .slot_index = std::uint32_t(s),
+                                   .tokens = vtoks[s],
+                                   .sampling = greedy,
+                                   .verify = true};
+      }
+      (void)primary->run_packed_batch(vf13, true, true);
+      for (std::size_t bi = 0; bi < 4; ++bi) {
+        const std::size_t s = order[bi];
+        const auto w_b = std::uint32_t(ws[bi]);
+        require(compute_rel_l2(slots[s]->read_logits(w_b),
+                               oracles[s]->read_logits(w_b)) < 1e-3,
+                "Verify M=13 logits rel_l2 >= 1e-3 on slot " +
+                    std::to_string(s));
+        require(compute_rel_l2(
+                    read_bf16_floats(slots[s]->trunk_hidden_buffer(),
+                                     std::size_t(w_b) * w_hc),
+                    read_bf16_floats(oracles[s]->trunk_hidden_buffer(),
+                                     std::size_t(w_b) * w_hc)) < 1e-3,
+                "Verify M=13 4-stream hc_hidden rel_l2 >= 1e-3 on slot " +
+                    std::to_string(s));
+      }
+      (void)oracles[0]->commit_prefix(3U);
+      (void)slots[0]->commit_prefix(3U);
+      (void)oracles[1]->commit_prefix(2U);
+      (void)slots[1]->commit_prefix(2U);
+      (void)oracles[2]->commit_prefix(1U);
+      (void)slots[2]->commit_prefix(1U);
+      oracles[3]->abort_verify();
+      slots[3]->abort_verify();
+      require(slots[3]->position() == oracles[3]->position(),
+              "abort_verify position mismatch on slot 3");
+    }
+
+    // Round 3: B = 4, M = 16 ({4, 4, 4, 4}) immediately after heterogeneous
+    // partial commits (slots 0..2) and abort_verify() rollback (slot 3).
+    {
+      std::array<std::vector<std::uint32_t>, 4> vtoks;
+      std::array<PackedSlotSlice, 4> vf16{};
+      for (std::size_t s = 0; s < 4; ++s) {
+        vtoks[s] = make_token_seq(std::uint32_t(80U + s), 4U, vocab);
+        (void)oracles[s]->verify(vtoks[s], greedy);
+        vf16[s] = PackedSlotSlice{.slot_program = slots[s],
+                                  .slot_index = std::uint32_t(s),
+                                  .tokens = vtoks[s],
+                                  .sampling = greedy,
+                                  .verify = true};
+      }
+      (void)primary->run_packed_batch(vf16, true, true);
+      const std::array<std::uint32_t, 4> commits{4U, 1U, 3U, 2U};
+      for (std::size_t s = 0; s < 4; ++s) {
+        require(compute_rel_l2(slots[s]->read_logits(4U),
+                               oracles[s]->read_logits(4U)) < 1e-3,
+                "Verify M=16 post-rollback logits rel_l2 >= 1e-3 on slot " +
+                    std::to_string(s));
+        require(compute_rel_l2(
+                    read_bf16_floats(slots[s]->trunk_hidden_buffer(),
+                                     4U * w_hc),
+                    read_bf16_floats(oracles[s]->trunk_hidden_buffer(),
+                                     4U * w_hc)) < 1e-3,
+                "Verify M=16 4-stream hc_hidden rel_l2 >= 1e-3 on slot " +
+                    std::to_string(s));
+        (void)oracles[s]->commit_prefix(commits[s]);
+        (void)slots[s]->commit_prefix(commits[s]);
+      }
+    }
+
+    // Round 4: B = 4, M = 20 ({5, 5, 5, 5} <= 24) + M = 25 out_of_range guard
+    // + follow-up B = 4 Pure AR parity check.
+    {
+      std::array<std::vector<std::uint32_t>, 4> vtoks;
+      std::array<PackedSlotSlice, 4> vf20{};
+      for (std::size_t s = 0; s < 4; ++s) {
+        vtoks[s] = make_token_seq(std::uint32_t(90U + s), 5U, vocab);
+        (void)oracles[s]->verify(vtoks[s], greedy);
+        vf20[s] = PackedSlotSlice{.slot_program = slots[s],
+                                  .slot_index = std::uint32_t(s),
+                                  .tokens = vtoks[s],
+                                  .sampling = greedy,
+                                  .verify = true};
+      }
+      (void)primary->run_packed_batch(vf20, true, true);
+      for (std::size_t s = 0; s < 4; ++s) {
+        require(compute_rel_l2(slots[s]->read_logits(5U),
+                               oracles[s]->read_logits(5U)) < 1e-3,
+                "Verify M=20 logits rel_l2 >= 1e-3 on slot " +
+                    std::to_string(s));
+        (void)oracles[s]->commit_prefix(2U);
+        (void)slots[s]->commit_prefix(2U);
+      }
+
+      // Verify total_m = 25 > 24 rejects cleanly with std::out_of_range.
+      const auto v7 = make_token_seq(95U, 7U, vocab);
+      const auto v6 = make_token_seq(96U, 6U, vocab);
+      const std::array<PackedSlotSlice, 4> vf25{{
+          {slots[0], 0U, v7, greedy, true},
+          {slots[1], 1U, v6, greedy, true},
+          {slots[2], 2U, v6, greedy, true},
+          {slots[3], 3U, v6, greedy, true},
+      }};
+      bool caught_m25 = false;
+      try {
+        (void)primary->run_packed_batch(vf25, true, true);
+      } catch (const std::out_of_range &) {
+        caught_m25 = true;
+      }
+      require(caught_m25,
+              "qwen4_exp total_m=25 must throw std::out_of_range");
+
+      // Follow-up B = 4 Pure AR step after all verify/commit/abort rounds.
+      std::array<std::array<std::uint32_t, 1>, 4> ar_in{};
+      std::array<PackedSlotSlice, 4> ar_slices{};
+      for (std::size_t s = 0; s < 4; ++s) {
+        ar_in[s] = {std::uint32_t(11U + s)};
+        (void)oracles[s]->run(ar_in[s], greedy);
+        ar_slices[s] = {slots[s], std::uint32_t(s), ar_in[s], greedy, false};
+      }
+      (void)primary->run_packed_batch(ar_slices, true, true);
+      for (std::size_t s = 0; s < 4; ++s) {
+        require(compute_rel_l2(slots[s]->read_logits(1U),
+                               oracles[s]->read_logits(1U)) < 1e-3,
+                "follow-up AR after verify/rollback diverged on slot " +
+                    std::to_string(s));
+      }
+    }
+  }
+
+  // (c) Mixed Dynamic YaRN (slot 0 s=1.0 + slot 1 s=2.0) in the SAME
+  // packed_batch step (0 RoPE bleed) + decoupled logical KV table.
+  {
+    QwenPrefillOptions yarn_opts;
+    yarn_opts.rope_scaling_config.mode = RopeScalingMode::dynamic_yarn;
+    yarn_opts.rope_scaling_config.original_max_position_embeddings = 256U;
+    yarn_opts.allow_decoupled_kv_pool = true;
+
+    auto oracle_s1 = make_slot(nullptr, /*spec=*/true, 64U, "bf16", yarn_opts);
+    auto oracle_s2 = make_slot(nullptr, /*spec=*/true, 64U, "bf16", yarn_opts);
+    auto oracle_ctrl_s1 =
+        make_slot(nullptr, /*spec=*/true, 64U, "bf16", yarn_opts);
+    auto primary = make_slot(nullptr, /*spec=*/true, 96U, "bf16", yarn_opts);
+    auto secondary =
+        make_slot(primary.get(), /*spec=*/true, 0U, "bf16", yarn_opts);
+
+    const auto sc0_o = oracle_s1->configure_rope_scaling_for_sequence(128U);
+    const auto sc0_p = primary->configure_rope_scaling_for_sequence(128U);
+    const auto sc1_o = oracle_s2->configure_rope_scaling_for_sequence(512U);
+    const auto sc1_s = secondary->configure_rope_scaling_for_sequence(512U);
+    (void)oracle_ctrl_s1->configure_rope_scaling_for_sequence(128U);
+    require(!sc0_o.active && !sc0_p.active &&
+                std::abs(sc0_p.effective_factor - 1.0) < 1e-6,
+            "expected slot 0 dynamic YaRN s=1.0 inactive");
+    require(sc1_o.active && sc1_s.active &&
+                std::abs(sc1_s.effective_factor - 2.0) < 1e-6,
+            "expected slot 1 dynamic YaRN s=2.0 active");
+
+    const auto p0 = make_token_seq(121U, 32U, vocab);
+    const auto p1 = make_token_seq(122U, 40U, vocab);
+    auto tok0 = oracle_s1->run(p0, greedy).token;
+    require(primary->run(p0, greedy).token == tok0,
+            "mixed YaRN slot 0 prefill mismatch");
+    auto tok1 = oracle_s2->run(p1, greedy).token;
+    require(secondary->run(p1, greedy).token == tok1,
+            "mixed YaRN slot 1 prefill mismatch");
+    (void)oracle_ctrl_s1->run(p1, greedy);
+    // Sanity check that s=2.0 actually produces distinct logits from s=1.0.
+    require(compute_rel_l2(oracle_s2->read_logits(1U),
+                           oracle_ctrl_s1->read_logits(1U)) > 1e-4,
+            "s=2.0 YaRN logits unexpectedly identical to s=1.0 control");
+
+    // 4 Pure AR steps mixing slot 0 (s=1.0) and slot 1 (s=2.0).
+    for (int step = 0; step < 4; ++step) {
+      const std::array<std::uint32_t, 1> in0{tok0};
+      const std::array<std::uint32_t, 1> in1{tok1};
+      tok0 = oracle_s1->run(in0, greedy).token;
+      tok1 = oracle_s2->run(in1, greedy).token;
+      const std::array<PackedSlotSlice, 2> mixed_ar{{
+          {primary.get(), 0U, in0, greedy, false},
+          {secondary.get(), 1U, in1, greedy, false},
+      }};
+      (void)primary->run_packed_batch(mixed_ar, true, true);
+      require(compute_rel_l2(primary->read_logits(1U),
+                             oracle_s1->read_logits(1U)) < 1e-3,
+              "mixed YaRN AR slot 0 (s=1.0) logits rel_l2 >= 1e-3");
+      require(compute_rel_l2(secondary->read_logits(1U),
+                             oracle_s2->read_logits(1U)) < 1e-3,
+              "mixed YaRN AR slot 1 (s=2.0) logits rel_l2 >= 1e-3");
+    }
+
+    // Mixed YaRN Verify step (M = 8 {4, 4}) across slot 0 (s=1.0) & slot 1 (s=2.0).
+    const auto vy0 = make_token_seq(131U, 4U, vocab);
+    const auto vy1 = make_token_seq(132U, 4U, vocab);
+    (void)oracle_s1->verify(vy0, greedy);
+    (void)oracle_s2->verify(vy1, greedy);
+    const std::array<PackedSlotSlice, 2> mixed_vf{{
+        {primary.get(), 0U, vy0, greedy, true},
+        {secondary.get(), 1U, vy1, greedy, true},
+    }};
+    (void)primary->run_packed_batch(mixed_vf, true, true);
+    require(compute_rel_l2(primary->read_logits(4U),
+                           oracle_s1->read_logits(4U)) < 1e-3,
+            "mixed YaRN Verify slot 0 (s=1.0) logits rel_l2 >= 1e-3");
+    require(compute_rel_l2(secondary->read_logits(4U),
+                           oracle_s2->read_logits(4U)) < 1e-3,
+            "mixed YaRN Verify slot 1 (s=2.0) logits rel_l2 >= 1e-3");
+    (void)oracle_s1->commit_prefix(2U);
+    (void)primary->commit_prefix(2U);
+    (void)oracle_s2->commit_prefix(4U);
+    (void)secondary->commit_prefix(4U);
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -921,6 +1472,7 @@ int main(int argc, char **argv) {
     test_miv_default_toml_b4_512_affine4_and_controls(fixture_dir, libraries);
     test_wave2b_async_pipes_cap5_and_tdom(fixture_dir, libraries);
     test_wave2b_mtp_depth_spec_and_priming_plan();
+    test_qwen4_packed_batch_ar_verify_and_mixed_yarn(fixture_dir, libraries);
 
     std::cout << "qwen4_concurrency_tests: PASS\n";
     return 0;

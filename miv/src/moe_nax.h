@@ -2230,6 +2230,15 @@ inline bool moe9_resolve_shared_mivfp4_or_q8(
   return false;
 }
 
+inline U32 q4_moe9_bt_max_rows() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_Q4_MOE9_BT_MAX_T");
+      env != nullptr && *env != '\0') {
+    const unsigned long v = std::strtoul(env, nullptr, 10);
+    return static_cast<U32>(std::clamp<unsigned long>(v, 8UL, 24UL));
+  }
+  return 16u;
+}
+
 inline bool can_moe9_mivfp4(
     const MoeNaxWorkspace &ws, const MaterializedWeightView &gw,
     const MaterializedWeightView &uw, const MaterializedWeightView &dw,
@@ -2238,9 +2247,10 @@ inline bool can_moe9_mivfp4(
     const MaterializedWeightView &shared_dw, const AffineNaxCache *affine_cache,
     U32 t, U32 h, U32 f, U32 shared_f, U32 top_k = 8u, U32 num_experts = 256u,
     Ref fallback_mid = {}) {
+  const U32 max_rows = q4_moe9_bt_max_rows();
   if (!moe9_t1_enabled() || (t >= 2u && !moe9_bt_enabled()) ||
-      t < 1u || t > 8u || top_k == 0u || top_k > 11u || num_experts == 0u ||
-      num_experts > 512u || shared_f != f ||
+      t < 1u || t > max_rows || top_k == 0u || top_k > 11u ||
+      num_experts == 0u || num_experts > 512u || shared_f != f ||
       gw.has_fwht64() != shared_gw.has_fwht64() ||
       uw.has_fwht64() != shared_uw.has_fwht64() ||
       gw.has_fwht64() != uw.has_fwht64()) {
@@ -2286,9 +2296,10 @@ inline bool can_moe9_mivfp4(
 
 inline bool can_moe9_router_qwen4_fused_bt(
     const MaterializedWeightView &router_w, const AffineNaxCache *affine_cache,
-    U32 rows, U32 h, U32 num_experts, U32 top_k) {
+    U32 rows, U32 h, U32 num_experts, U32 top_k, U32 moe_slot = 0u) {
+  const U32 max_rows = (moe_slot == 0u) ? 24u : 8u;
   if (!moe9_t1_enabled() || (rows >= 2u && !moe9_bt_enabled()) || rows < 1u ||
-      rows > 8u || num_experts == 0u || num_experts > 512u ||
+      rows > max_rows || num_experts == 0u || num_experts > 512u ||
       (num_experts % 2u) != 0u || top_k == 0u || top_k > 16u ||
       router_w.has_fwht64() || router_w.parent_shape.size() != 2u ||
       router_w.row_count != num_experts || router_w.in_features != h ||
@@ -2406,7 +2417,7 @@ inline bool emit_moe9_router_qwen4_fused_bt(
   if (fused_shared_gate_out) *fused_shared_gate_out = false;
   if (!moe_tg_done_buf.buffer ||
       !can_moe9_router_qwen4_fused_bt(router_w, affine_cache, rows, h,
-                                      num_experts, top_k)) {
+                                      num_experts, top_k, moe_slot)) {
     return false;
   }
   if (moe_tg_done_buf.bytes < U64(moe_slot * 8u + rows) * 4ULL ||
@@ -3047,7 +3058,7 @@ inline bool emit_moe9_mivfp4_fused_all_bt(
   const bool layout_compat =
       coloc ? is_moe_mivfp4_pretiled_layout(dw.layout)
             : (gw.layout == dw.layout);
-  if (!moe9_fused_all_enabled() || !sync_buf.buffer ||
+  if (!moe9_fused_all_enabled() || rows > 8u || !sync_buf.buffer ||
       sync_buf.bytes < kMoe9FusedSyncMinBytes || gw.has_fwht64() ||
       gw.format != dw.format || !layout_compat || sgate_w == nullptr) {
     return false;
@@ -3231,7 +3242,7 @@ inline bool emit_moe9_mivfp4_fused_ffn_bt(
   const bool layout_compat =
       coloc ? is_moe_mivfp4_pretiled_layout(dw.layout)
             : (gw.layout == dw.layout);
-  if (!moe9_fused_enabled() || !sync_buf.buffer ||
+  if (!moe9_fused_enabled() || rows > 8u || !sync_buf.buffer ||
       sync_buf.bytes < kMoe9FusedSyncMinBytes || gw.format != dw.format ||
       !layout_compat) {
     return false;

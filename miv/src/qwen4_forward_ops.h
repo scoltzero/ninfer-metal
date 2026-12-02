@@ -291,7 +291,7 @@ Ref ensure_hc_sync_buf() {
 }
 
 Ref ensure_hc_normed_fwht_buf(U32 w) {
-  const U64 need = 16ULL * U64(w) * 2ULL;
+  const U64 need = 24ULL * U64(w) * 2ULL;
   if (!hc_normed_fwht_buf_ || hc_normed_fwht_buf_->size() < need) {
     hc_normed_fwht_buf_ =
         std::make_unique<MetalBuffer>(context.make_private_buffer(need));
@@ -367,13 +367,18 @@ const std::vector<PleResidentBatch> &get_ple_resident_batches(const Block &b) {
       .first->second;
 }
 
-void hc_norm(Encoder &e, Ref x, const MaterializedWeightView &weight, Ref out) {
-  const U32 t = e.profile.capacity, streams = U32(config.hc_count);
+void hc_norm(Encoder &e, Ref x, const MaterializedWeightView &weight, Ref out,
+             std::optional<U32> explicit_t = {}) {
+  const U32 t = explicit_t.value_or(e.profile.capacity),
+            streams = U32(config.hc_count);
+  const std::optional<U32> tok_w0 =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>{0U};
   const U32 tg_w = (h >= 256U) ? 256U : 32U;
   auto &d = e.emit("qwen_forward", "qwen4_group_norm",
                    {.width = tg_w, .height = U64(t) * streams}, {.width = tg_w},
                    {x, direct(weight, U64(h) * streams), out});
-  e.dynamic(d, 3, words({t, h, streams, word(float(config.rms_norm_eps))}), 0);
+  e.dynamic(d, 3, words({t, h, streams, word(float(config.rms_norm_eps))}),
+            tok_w0);
 }
 
 void hc_read(Encoder &e, const MaterializedWeightView &nw,
@@ -381,9 +386,12 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
              const MaterializedWeightView &up_w,
              const MaterializedWeightView *injection, bool deferred = false,
              bool use_w4a8 = false, bool *hc_in_up = nullptr,
-             U32 *inj_slot = nullptr) {
-  const U32 t = e.profile.capacity, streams = config.hc_count, w = h * streams,
+             U32 *inj_slot = nullptr, std::optional<U32> explicit_t = {}) {
+  const U32 t = explicit_t.value_or(e.profile.capacity),
+            streams = config.hc_count, w = h * streams,
             rank = config.hc_lowrank;
+  const std::optional<U32> tok_w0 =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>{0U};
   const auto is_hc_nax_v2 = [](const MaterializedWeightView &v) {
     return v.format == "oq_affine_q8_g64_bf16_v1" &&
            v.layout == "oq_nax_lane_g64_v2" && !v.has_fwht64();
@@ -421,7 +429,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
   const bool up_mivfp4 = is_hc_mivfp4_v2(up_w);
   const bool any_mivfp4 = down_mivfp4 || up_mivfp4;
   const bool fused_hc =
-      t <= 16 && streams == 4 && h == 2560 && rank == 320 &&
+      t <= 24 && streams == 4 && h == 2560 && rank == 320 &&
       (!any_mivfp4 || hc_mivfp4_fused_enabled()) && down_up_eligible(down) &&
       down_up_eligible(up_w) && down.in_features == w &&
       down.row_count == rank && eff_k(down) == w && up_w.in_features == rank &&
@@ -465,7 +473,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
                 words({t, U32(injection != nullptr), U32(deferred),
                        flags & 0x2Bu, inj_in_off, inj_out_off,
                        word(float(config.rms_norm_eps)), 0u}),
-                0);
+                tok_w0);
       if (deferred && hc_in_up != nullptr)
         *hc_in_up = !src_is_up;
       if (injection != nullptr && inj_slot != nullptr)
@@ -478,7 +486,8 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
            norm});
       e.dynamic(
           up, 6,
-          words({t, U32(injection != nullptr), U32(eff_k(up_w)), flags}), 0);
+          words({t, U32(injection != nullptr), U32(eff_k(up_w)), flags}),
+          tok_w0);
       return;
     }
     const bool pure_miv_fwht =
@@ -511,7 +520,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
                 words({t, U32(injection != nullptr), U32(deferred), flags,
                        U32(eff_k(up_w)), all_tgs, inj_in_off, inj_out_off,
                        word(float(config.rms_norm_eps)), sync_slot}),
-                0);
+                tok_w0);
       if (deferred && hc_in_up != nullptr)
         *hc_in_up = !src_is_up;
       if (injection != nullptr && inj_slot != nullptr)
@@ -548,7 +557,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
                 words({t, U32(injection != nullptr), U32(deferred), flags,
                        U32(eff_k(up_w)), all_bt_tgs, inj_in_off, inj_out_off,
                        word(float(config.rms_norm_eps)), sync_slot}),
-                0);
+                tok_w0);
       if (deferred && hc_in_up != nullptr)
         *hc_in_up = !src_is_up;
       if (injection != nullptr && inj_slot != nullptr)
@@ -568,7 +577,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       e.dynamic(nf, 7,
                 words({t, U32(deferred), U32(down_fwht), inj_in_off,
                        word(float(config.rms_norm_eps)), 0u}),
-                0);
+                tok_w0);
       const U64 bt_chunks = (U64(t) + 7ULL) / 8ULL;
       auto &d = e.emit(
           "qwen_forward", "qwen4_hc_down_inject_mivfp4_bt",
@@ -579,7 +588,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       e.dynamic(d, 10,
                 words({t, U32(injection != nullptr), flags & 0x0Bu,
                        inj_out_off}),
-                0);
+                tok_w0);
     } else {
       const char *t80_fn = any_mivfp4 ? "qwen4_hc_norm_down_inject_mivfp4_t80"
                                       : "qwen4_hc_norm_down_inject_q8_t80";
@@ -594,7 +603,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
                 words({t, U32(injection != nullptr), U32(deferred),
                        any_mivfp4 ? (flags & 0x2Bu) : (flags & 3u), inj_in_off,
                        inj_out_off, word(float(config.rms_norm_eps)), 0u}),
-                0);
+                tok_w0);
     }
     if (deferred && hc_in_up != nullptr)
       *hc_in_up = !src_is_up;
@@ -610,21 +619,21 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
           {.width = 32, .height = 4},
           {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
            norm});
-      e.dynamic(up, 6, up_p, 0);
+      e.dynamic(up, 6, up_p, tok_w0);
     } else if (t >= 2u && t <= 8u && hc_up_mix_bt_enabled()) {
       auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_bt",
                         {.width = 32, .height = U64(h / 8u) * 4ULL, .depth = 1},
                         {.width = 32, .height = 4},
                         {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w),
                          hc_bias(up_w), norm});
-      e.dynamic(up, 6, up_p, 0);
+      e.dynamic(up, 6, up_p, tok_w0);
     } else {
       auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_t640",
                         {.width = 32, .height = h / 4, .depth = t},
                         {.width = 32},
                         {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w),
                          hc_bias(up_w), norm});
-      e.dynamic(up, 6, up_p, 0);
+      e.dynamic(up, 6, up_p, tok_w0);
     }
     return;
   }
@@ -632,13 +641,13 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       (deferred && inj_slot != nullptr && *inj_slot != 0u)) {
     if (deferred) {
       hc_write(e, hc_in_up != nullptr && *hc_in_up,
-               inj_slot != nullptr ? *inj_slot : 0u);
+               inj_slot != nullptr ? *inj_slot : 0u, explicit_t);
       deferred = false;
     } else {
       auto &cp = e.emit("qwen_forward", "qwen4_copy_bf16",
                         {.width = U64(t) * w}, {.width = 128},
                         {hc_up, hc_hidden});
-      e.dynamic(cp, 2, words({t, w}), 0);
+      e.dynamic(cp, 2, words({t, w}), tok_w0);
     }
     if (hc_in_up != nullptr)
       *hc_in_up = false;
@@ -652,9 +661,9 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
                      {.width = norm_tg_w},
                      {hc_hidden, delta, hc_inject, direct(nw, w), hc_normed});
     e.dynamic(n, 5, words({t, h, streams, word(float(config.rms_norm_eps))}),
-              0);
+              tok_w0);
   } else
-    hc_norm(e, hc_hidden, nw, hc_normed);
+    hc_norm(e, hc_hidden, nw, hc_normed, explicit_t);
   if (fused_hc && !any_mivfp4) {
     const auto &inj = injection ? *injection : down;
     const U32 flags = U32(is_hc_nax_v2(down)) |
@@ -670,42 +679,45 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
                {.width = 32, .height = 8},
                {hc_normed, hc_code(down), hc_scale(down), hc_bias(down),
                 hc_code(inj), hc_scale(inj), hc_bias(inj), hc_down, hc_inject});
-    e.dynamic(d, 9, p, 0);
+    e.dynamic(d, 9, p, tok_w0);
     if (t >= 2u && t <= 8u && hc_up_mix_bt_enabled()) {
       auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_bt",
                         {.width = 32, .height = U64(h / 8u) * 4ULL, .depth = 1},
                         {.width = 32, .height = 4},
                         {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w),
                          hc_bias(up_w), norm});
-      e.dynamic(up, 6, p, 0);
+      e.dynamic(up, 6, p, tok_w0);
     } else {
       auto &up = e.emit("qwen_forward", "qwen4_hc_up_mix_q8_t640",
                         {.width = 32, .height = h / 4, .depth = t},
                         {.width = 32},
                         {hc_normed, hc_down, hc_code(up_w), hc_scale(up_w),
                          hc_bias(up_w), norm});
-      e.dynamic(up, 6, p, 0);
+      e.dynamic(up, 6, p, tok_w0);
     }
     return;
   }
   if (!(use_w4a8 &&
-        try_linear_w4a8_base(e, down, hc_normed, hc_down, rank, w))) {
-    const U32 sel_t = nax_effective_select_t(e, {});
+        try_linear_w4a8_base(e, down, hc_normed, hc_down, rank, w,
+                             explicit_t))) {
+    const U32 sel_t = nax_effective_select_t(e, explicit_t);
     if (down.has_fwht64() && use_affine_nax_for_weight(down, sel_t) &&
         affine_nax_cache->find(down.object_id) != nullptr &&
         fwht_scratch.bytes < mul(U64(t) * w, 2ULL)) {
-      detail::forward::emit_fwht64_bf16(e, hc_normed, hc_up, w);
-      linear(e, down, hc_up, hc_down, rank, w, {}, /*skip_fwht64=*/true);
+      detail::forward::emit_fwht64_bf16(e, hc_normed, hc_up, w, explicit_t);
+      linear(e, down, hc_up, hc_down, rank, w, explicit_t,
+             /*skip_fwht64=*/true);
     } else {
-      linear(e, down, hc_normed, hc_down, rank, w);
+      linear(e, down, hc_normed, hc_down, rank, w, explicit_t);
     }
   }
   if (injection) {
     if (use_w4a8 && down.has_fwht64() == injection->has_fwht64() &&
-        try_linear_w4a8_base(e, *injection, hc_normed, hc_inject, streams, w)) {
+        try_linear_w4a8_base(e, *injection, hc_normed, hc_inject, streams, w,
+                             explicit_t)) {
       auto &g = e.emit("qwen_forward", "qwen4_injection_weights",
                        {.width = U64(t) * streams}, {.width = 32}, {hc_inject});
-      e.dynamic(g, 1, words({t, streams}), 0);
+      e.dynamic(g, 1, words({t, streams}), tok_w0);
     } else if (streams == 4u && h == 2560u && q8_eligible(*injection) &&
                injection->in_features == w &&
                injection->row_count == streams && eff_k(*injection) == w) {
@@ -715,39 +727,43 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
           {.width = 32, .height = 4, .depth = t}, {.width = 32, .height = 4},
           {hc_normed, hc_code(*injection), hc_scale(*injection),
            hc_bias(*injection), hc_inject});
-      e.dynamic(inj_d, 5, words({t, inj_flags}), 0);
+      e.dynamic(inj_d, 5, words({t, inj_flags}), tok_w0);
     } else {
-      linear(e, *injection, hc_normed, hc_inject, streams, w);
+      linear(e, *injection, hc_normed, hc_inject, streams, w, explicit_t);
       auto &g = e.emit("qwen_forward", "qwen4_injection_weights",
                        {.width = U64(t) * streams}, {.width = 32}, {hc_inject});
-      e.dynamic(g, 1, words({t, streams}), 0);
+      e.dynamic(g, 1, words({t, streams}), tok_w0);
     }
   }
   auto &act = e.emit("qwen_forward", "qwen4_mix_activation",
                      {.width = U64(t) * rank}, {.width = 128}, {hc_down});
-  e.dynamic(act, 1, words({t, rank, streams, 0}), 0);
+  e.dynamic(act, 1, words({t, rank, streams, 0}), tok_w0);
   if (!(use_w4a8 &&
-        try_linear_w4a8_base(e, up_w, hc_down, hc_up, w, rank)))
-    linear(e, up_w, hc_down, hc_up, w, rank);
+        try_linear_w4a8_base(e, up_w, hc_down, hc_up, w, rank, explicit_t)))
+    linear(e, up_w, hc_down, hc_up, w, rank, explicit_t);
   auto &mix = e.emit("qwen_forward", "qwen4_mix", {.width = U64(t) * h},
                      {.width = 128}, {hc_up, hc_normed, norm});
-  e.dynamic(mix, 3, words({t, h, streams, 0}), 0);
+  e.dynamic(mix, 3, words({t, h, streams, 0}), tok_w0);
 }
 
-void hc_write(Encoder &e, bool hc_in_up = false, U32 inj_slot = 0) {
-  const U32 t = e.profile.capacity, streams = config.hc_count;
+void hc_write(Encoder &e, bool hc_in_up = false, U32 inj_slot = 0,
+              std::optional<U32> explicit_t = {}) {
+  const U32 t = explicit_t.value_or(e.profile.capacity),
+            streams = config.hc_count;
+  const std::optional<U32> tok_w0 =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>{0U};
   if (!hc_in_up && inj_slot == 0u) {
     auto &d =
         e.emit("qwen_forward", "qwen4_inject", {.width = U64(t) * h * streams},
                {.width = 128}, {hc_hidden, delta, hc_inject});
-    e.dynamic(d, 3, words({t, h, streams, 0}), 0);
+    e.dynamic(d, 3, words({t, h, streams, 0}), tok_w0);
     return;
   }
   const Ref hc_src = hc_in_up ? hc_up : hc_hidden;
   auto &d = e.emit("qwen_forward", "qwen4_inject_out",
                    {.width = U64(t) * h * streams}, {.width = 128},
                    {hc_src, delta, hc_inject, hc_hidden});
-  e.dynamic(d, 4, words({t, h, streams, inj_slot * t * streams}), 0);
+  e.dynamic(d, 4, words({t, h, streams, inj_slot * t * streams}), tok_w0);
 }
 
 void ple_lookup(Encoder &e, const Block &b, const Impl &so) {
@@ -870,6 +886,145 @@ void ple_layer(Encoder &e, const Block &b, const Block &sb, const Impl &so,
              {hc_normed, direct(b.get("ple_conv1d"), U64(w) * taps), ple_key,
               sb.conv_state, hc_hidden});
   e.dynamic(conv_cmd, 5, words({t, 0, w, taps, dilation, ring}), 0, 1);
+}
+
+template <typename PosPatchFn>
+void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
+                                 std::span<Impl *const> slots,
+                                 std::span<const U32> row_offs,
+                                 std::span<const U32> widths, U32 total_m,
+                                 bool all_w_eq_1, Ref packed_input_tokens,
+                                 bool &ple_tokens_committed,
+                                 PosPatchFn &&on_pos_patch) {
+  if (!b.ple_resident) {
+    throw std::invalid_argument(
+        "Qwen4 packed PLE layer requires resident PLE shards");
+  }
+  const std::size_t B = slots.size();
+  const U32 streams = U32(config.hc_count), w = h * streams;
+  const U32 ple_k = U32(config.ple_embed_dim);
+
+  // 1. Commit packed input tokens into each slot's private ple_tokens history.
+  if (!ple_tokens_committed) {
+    for (std::size_t s = 0; s < B; ++s) {
+      Impl &sp = *slots[s];
+      const U32 w_s = widths[s];
+      const U32 r_off = row_offs[s];
+      const U32 pos_ph = 0xFF000000U | U32(s);
+      Ref slot_toks = row_slice_ref(packed_input_tokens, r_off, w_s, 1U, 4U);
+      auto &copy = e.emit("qwen_forward", "qwen4_commit_tokens", {.width = w_s},
+                          {.width = 64}, {slot_toks, sp.ple_tokens});
+      if (s > 0U)
+        copy.barrier_before = false;
+      const U64 off_ct = e.dynamic(copy, 2, words({w_s, pos_ph}));
+      on_pos_patch(U32(s), off_ct, 1U);
+    }
+    ple_tokens_committed = true;
+  }
+
+  // 2. B concurrent resident hash lookups writing disjoint slices of ple_embed.
+  const auto &table = *b.ple;
+  const U32 heads = ple_k / table.width;
+  const auto &batches = get_ple_resident_batches(b);
+  const U32 groups_per_head = (table.width + 31u) / 32u;
+  const Ref mul_ref = plane(b.get("layer_multipliers"), "data");
+  const Ref off_ref = plane(b.get("ngram_heads_offsets"), "data");
+  const Ref sz_ref = plane(b.get("ngram_heads_vocab_sizes"), "data");
+  bool first_lookup = true;
+  for (std::size_t s = 0; s < B; ++s) {
+    const Impl &sp = *slots[s];
+    const U32 w_s = widths[s];
+    const U32 r_off = row_offs[s];
+    const U32 pos_ph = 0xFF000000U | U32(s);
+    Ref slot_ple_embed = row_slice_ref(ple_embed, r_off, w_s, ple_k);
+    for (const auto &batch : batches) {
+      auto &d = e.emit(
+          "qwen_forward", "qwen4_ple_hash_lookup_resident",
+          {.width = 32, .height = U64(w_s) * heads * groups_per_head},
+          {.width = 32},
+          {sp.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, slot_ple_embed,
+           batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
+           batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
+           batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
+           batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
+           batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]});
+      d.barrier_before = first_lookup;
+      first_lookup = false;
+      const U64 off_lk = e.dynamic(
+          d, 26,
+          words({w_s, pos_ph, U32(config.ngram_size),
+                 U32(config.heads_per_ngram), U32(config.eos_token_id), heads,
+                 table.width, table.bits, batch.num_shards, groups_per_head,
+                 U32(batch.first_row), U32(batch.first_row >> 32),
+                 U32(batch.end_row), U32(batch.end_row >> 32),
+                 word(table.weight_scale), 0u}));
+      on_pos_patch(U32(s), off_lk, 1U);
+    }
+  }
+
+  // 3. Shared 1x kp + vp NAX GEMMs across all total_m rows.
+  const auto &kp = b.get("ple_key_proj");
+  const auto &vp = b.get("ple_value_proj");
+  linear(e, kp, ple_embed, ple_key, w, ple_k, total_m);
+  linear(e, vp, ple_embed, ple_value, h, ple_k, total_m);
+
+  // 4. Post-projection norm/gate + per-slot causal conv updating sb.conv_state.
+  const U32 taps = U32(config.ple_conv_kernel_size),
+            dilation = U32(config.ngram_size);
+  const U32 ring = (taps - 1U) * dilation + 8U;
+  const U32 tg_w = (h >= 256U) ? 256U : 32U;
+  const Ref w_key = direct(b.get("ple_norm_key"), w);
+  const Ref w_query = direct(b.get("ple_norm_query"), w);
+  const Ref w_conv = direct(b.get("ple_norm_conv"), w);
+  const Ref conv_w = direct(b.get("ple_conv1d"), U64(w) * taps);
+
+  if (all_w_eq_1) {
+    for (std::size_t s = 0; s < B; ++s) {
+      const Impl &sp = *slots[s];
+      const Block &sb = sp.blocks.at(b.layer_index);
+      const U32 r_off = row_offs[s];
+      const U32 pos_ph = 0xFF000000U | U32(s);
+      Ref slot_key = row_slice_ref(ple_key, r_off, 1U, w);
+      Ref slot_val = row_slice_ref(ple_value, r_off, 1U, h);
+      Ref slot_hc = row_slice_ref(hc_hidden, r_off, 1U, w);
+      auto &fused = e.emit("qwen_forward", "qwen4_ple_norm_gate_conv_t1",
+                           {.width = tg_w, .height = streams}, {.width = tg_w},
+                           {slot_key, slot_val, w_key, w_query, w_conv, conv_w,
+                            sb.conv_state, slot_hc});
+      fused.barrier_before = (s == 0U);
+      const U64 off_f = e.dynamic(
+          fused, 8,
+          words({1U, pos_ph, h, streams, taps, dilation, ring,
+                 word(float(config.rms_norm_eps))}));
+      on_pos_patch(U32(s), off_f, 1U);
+    }
+    return;
+  }
+
+  auto &ngn =
+      e.emit("qwen_forward", "qwen4_ple_norm_gate_norm",
+             {.width = tg_w, .height = U64(total_m) * streams}, {.width = tg_w},
+             {ple_key, hc_hidden, ple_value, w_key, w_query, w_conv, hc_normed});
+  ngn.barrier_before = true;
+  e.dynamic(ngn, 7, words({total_m, h, streams, word(float(config.rms_norm_eps))}));
+
+  for (std::size_t s = 0; s < B; ++s) {
+    const Impl &sp = *slots[s];
+    const Block &sb = sp.blocks.at(b.layer_index);
+    const U32 w_s = widths[s];
+    const U32 r_off = row_offs[s];
+    const U32 pos_ph = 0xFF000000U | U32(s);
+    Ref slot_x = row_slice_ref(hc_normed, r_off, w_s, w);
+    Ref slot_gated = row_slice_ref(ple_key, r_off, w_s, w);
+    Ref slot_hc = row_slice_ref(hc_hidden, r_off, w_s, w);
+    auto &conv_cmd =
+        e.emit("qwen_forward", "qwen4_ple_conv", {.width = w}, {.width = 128},
+               {slot_x, conv_w, slot_gated, sb.conv_state, slot_hc});
+    conv_cmd.barrier_before = (s == 0U);
+    const U64 off_cv =
+        e.dynamic(conv_cmd, 5, words({w_s, pos_ph, w, taps, dilation, ring}));
+    on_pos_patch(U32(s), off_cv, 1U);
+  }
 }
 
 Ref qsa_index_done_buf_{};
