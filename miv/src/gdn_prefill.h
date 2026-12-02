@@ -400,6 +400,120 @@ inline void emit_gdn_recurrent_verify(
   }
 }
 
+#define OMLX_M5_HAS_GDN_VERIFY_T8_MEGA 1
+
+[[nodiscard]] inline bool gdn_verify_mega_enabled() noexcept {
+  if (const char *disable = std::getenv("OMLX_M5_DISABLE_GDN_VERIFY_MEGA");
+      disable && std::string_view(disable) == "1") {
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] inline U32 gdn_verify_mega_slices(U32 gpu_cores = 80U) noexcept {
+  if (const char *env = std::getenv("OMLX_M5_GDN_VERIFY_SLICES")) {
+    const int v = std::atoi(env);
+    if (v == 4 || v == 8) {
+      return U32(v);
+    }
+  }
+  return (gpu_cores >= 64U) ? 8U : 4U;
+}
+
+[[nodiscard]] inline U64
+gdn_verify_mega_rec_scratch_bytes(U32 value_heads) noexcept {
+  return std::max<U64>(98304ULL, U64(value_heads) * 2048ULL);
+}
+
+[[nodiscard]] inline U64
+gdn_verify_mega_done_buf_bytes(U32 value_heads, U32 key_heads = 0U) noexcept {
+  return std::max<U64>(8192ULL, (U64(value_heads) + U64(key_heads)) * 128ULL);
+}
+
+[[nodiscard]] inline std::string
+gdn_verify_t8_mega_kernel_name(U32 slices, bool sigmoid_gate, bool out_f16,
+                               bool state_fp16) {
+  std::string fn = "omlx_m5_qwen4_gdn_verify_t8_";
+  fn += (slices == 8U) ? "s8_mega" : "s4_mega";
+  if (!sigmoid_gate) {
+    fn += "_silu";
+  }
+  if (out_f16) {
+    fn += "_f16";
+  }
+  if (state_fp16) {
+    fn += "_f16state";
+  }
+  return fn;
+}
+
+// Stage-4 Node P5a: 1-Dispatch Qwen4 GDN Speculative Verify Mega-Kernel (`T=1..8`).
+// Replaces `conv_silu_vec4_t8_verify_save` + `recurrent_record_4row` + `norm_gate`
+// with 1 dispatch/layer (-72 dispatches, -72 barriers across 36 GDN layers).
+// Auto-detects IEEE FP16 vs FP32 state via `gdn_state_is_fp16(state0, gv, key_dim)`,
+// keeps committed `state0` and `state1` strictly read-only, and writes 0-ULP
+// bit-exact `replay_qkv`, `replay_keys`, `replay_decays`, `replay_deltas`, and `dst_out`.
+[[nodiscard]] inline bool try_emit_gdn_verify_t8_mega(
+    Encoder &e, U32 capacity, U32 key_heads, U32 value_heads, U32 key_dim,
+    U32 value_dim, U32 conv_width, U32 conv_kernel, Ref qkv, Ref conv_weight,
+    Ref state1, Ref a, Ref b, Ref a_log, Ref dt_bias, Ref state0, Ref z,
+    Ref norm_weight, Ref dst_out, bool out_f16, Ref replay_qkv,
+    Ref replay_keys, Ref replay_decays, Ref replay_deltas, Ref rec_scratch,
+    Ref done_buf, const std::vector<std::byte> &params, bool dynamic_tokens,
+    bool qwen4_l2, bool sigmoid_gate, U32 gpu_cores = 80U,
+    bool state_fp16 = false) {
+  if (!qwen4_l2 || !gdn_verify_mega_enabled() || capacity < 1U ||
+      capacity > 8U || key_dim != 128U || value_dim != 128U ||
+      conv_kernel != 4U || key_heads == 0U || value_heads < key_heads ||
+      (value_heads % key_heads) != 0U || params.size() < 8U * sizeof(U32)) {
+    return false;
+  }
+  const U32 gv = value_heads * 128U;
+  const U32 gk = key_heads * 128U;
+  if (conv_width != 2U * gk + gv) {
+    return false;
+  }
+  const bool use_f16_state =
+      state_fp16 || gdn_state_is_fp16(state0, gv, key_dim);
+  const U64 min_state0_bytes =
+      U64(gv) * 128ULL * (use_f16_state ? 2ULL : 4ULL);
+  const U64 min_rec_bytes = U64(value_heads) * 2048ULL;
+  const U64 min_done_bytes = U64(value_heads) * 128ULL;
+  const U64 min_dst_bytes = (out_f16 ? 8ULL : U64(capacity)) * U64(gv) * 2ULL;
+  if (qkv.buffer == nullptr || conv_weight.buffer == nullptr ||
+      state1.buffer == nullptr || a.buffer == nullptr || b.buffer == nullptr ||
+      a_log.buffer == nullptr || dt_bias.buffer == nullptr ||
+      state0.buffer == nullptr || z.buffer == nullptr ||
+      norm_weight.buffer == nullptr || dst_out.buffer == nullptr ||
+      replay_qkv.buffer == nullptr || replay_keys.buffer == nullptr ||
+      replay_decays.buffer == nullptr || replay_deltas.buffer == nullptr ||
+      rec_scratch.buffer == nullptr || done_buf.buffer == nullptr ||
+      state0.bytes < min_state0_bytes ||
+      state1.bytes < 3ULL * U64(conv_width) * 2ULL ||
+      rec_scratch.bytes < min_rec_bytes || done_buf.bytes < min_done_bytes ||
+      replay_qkv.bytes < U64(capacity) * U64(conv_width) * 2ULL ||
+      replay_keys.bytes < U64(capacity) * U64(gk) * 4ULL ||
+      replay_decays.bytes < U64(capacity) * U64(value_heads) * 4ULL ||
+      replay_deltas.bytes < U64(capacity) * U64(gv) * 4ULL ||
+      dst_out.bytes < min_dst_bytes) {
+    return false;
+  }
+  const U32 slices = gdn_verify_mega_slices(gpu_cores);
+  const std::string fn = gdn_verify_t8_mega_kernel_name(
+      slices, sigmoid_gate, out_f16, use_f16_state);
+  const std::optional<U32> tok_word =
+      dynamic_tokens ? std::optional<U32>{6U} : std::optional<U32>{};
+  auto &d = e.emit(
+      "gdn_layer", fn,
+      {.width = U64(slices) * 128ULL, .height = U64(value_heads)},
+      {.width = 128U},
+      {qkv, conv_weight, state1, a, b, a_log, dt_bias, state0, z, norm_weight,
+       dst_out, replay_qkv, replay_keys, replay_decays, replay_deltas,
+       rec_scratch, done_buf});
+  e.dynamic(d, 17, params, tok_word);
+  return true;
+}
+
 // Monolithic Tier-1 GDN Prefill Subgraph (`C = 64`, `BF16-NAX + FP32/FP16-State`):
 // Fuses causal Conv1D+SiLU(qkv, history) + shared-key-head Q/K norm & NAX solve +
 // register-resident [128 x 128] FP32 recurrence + in-SRAM 0-ULP RMSNorm_128 * SiLU/Sigmoid(z)

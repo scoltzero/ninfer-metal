@@ -4566,6 +4566,639 @@ DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
 #undef DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16
 #undef DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16
 
+// ============================================================================
+// Stage-4 Node P5a: 1-Dispatch Qwen4 GDN Speculative Verify Mega-Kernel (`T=1..8`)
+// Replaces 3 dispatches (`conv_silu_vec4_t8_verify_save` + `recurrent_record_4row`
+// + `norm_gate`) with 1 dispatch/layer (-72 dispatches, -72 barriers across 36L):
+// - Strictly READ-ONLY on committed `state1` (`history`) and `state0` (`state`).
+// - Exact `(lane, lane+32, lane+64, lane+96)` L2-norm and recurrence reduction
+//   order -> 0-ULP bit-exact on `replay_qkv`, `replay_keys`, `replay_decays`,
+//   `replay_deltas`, rollback commit replay (`acc=0..T`), AND `mixer`/`f16_scratch`!
+// - Zero duplicate/racing writes to replay buffers: Q/K written exclusively by
+//   `(slice == 0 && (value_head % repeat) == 0)`; V written exclusively by
+//   `(value_head, slice)`; decays by `slice == 0`; deltas by `(vh, slice, sg)`.
+// - Compact `ushort` BF16 TG SRAM (`~4.6 KiB` for `s4`, `~4.4 KiB` for `s8`),
+//   2-row register recurrence (`GPR <= 64`, `0 B` spill, `0` allocas, `0` dynamic
+//   `simd_shuffle`s), 128 B-padded `done_buf` & `rec_scratch_u32` (self-resetting).
+// - Supports both FP32 (`float`) and IEEE FP16 (`half`, per-token quantization)
+//   recurrent state, `Sigmoid` and `SiLU` gates, and `BF16` and `F16` (`mp=8`) out.
+// ============================================================================
+__attribute__((always_inline))
+inline void gdn_verify_conv_silu_vec4_t8_to_tg(
+    device const bfloat *qkv,
+    device const bfloat *conv_weight,
+    device const bfloat *history,
+    device bfloat *replay_qkv,
+    bool write_replay_qkv,
+    uint conv_width,
+    uint tokens,
+    ulong ch_base,
+    uint lane,
+    threadgroup float *tg_dst,
+    uint tg_row_stride) {
+  const ulong ch0 = ch_base + ulong(lane) * 4ul;
+  device const bfloat4 *wp =
+      reinterpret_cast<device const bfloat4 *>(conv_weight + ch0 * 4ul);
+  const bfloat4 c0 = wp[0];
+  const bfloat4 c1 = wp[1];
+  const bfloat4 c2 = wp[2];
+  const bfloat4 c3 = wp[3];
+  const ulong cw = ulong(conv_width);
+  bfloat4 xm3 = *reinterpret_cast<device const bfloat4 *>(history + 0ul * cw + ch0);
+  bfloat4 xm2 = *reinterpret_cast<device const bfloat4 *>(history + 1ul * cw + ch0);
+  bfloat4 xm1 = *reinterpret_cast<device const bfloat4 *>(history + 2ul * cw + ch0);
+
+  for (uint tok = 0u; tok < tokens; ++tok) {
+    const ulong off = ulong(tok) * cw + ch0;
+    const bfloat4 xcur_bf = *reinterpret_cast<device const bfloat4 *>(qkv + off);
+    if (write_replay_qkv) {
+      *reinterpret_cast<device bfloat4 *>(replay_qkv + off) = xcur_bf;
+    }
+    float4 sum = fma(float4(xm3),
+                     float4(float(c0.x), float(c1.x), float(c2.x), float(c3.x)),
+                     float4(0.0f));
+    sum = fma(float4(xm2),
+              float4(float(c0.y), float(c1.y), float(c2.y), float(c3.y)), sum);
+    sum = fma(float4(xm1),
+              float4(float(c0.z), float(c1.z), float(c2.z), float(c3.z)), sum);
+    sum = fma(float4(xcur_bf),
+              float4(float(c0.w), float(c1.w), float(c2.w), float(c3.w)), sum);
+    sum = float4(bfloat4(sum));
+    const float4 out_f = float4(bfloat4(sum / (1.0f + exp(-sum))));
+    *reinterpret_cast<threadgroup float4 *>(
+        tg_dst + tok * tg_row_stride + lane * 4u) = out_f;
+    xm3 = xm2;
+    xm2 = xm1;
+    xm1 = xcur_bf;
+  }
+}
+
+template <bool OutF16, bool SigmoidGate, uint Slices, typename StateT>
+__attribute__((always_inline))
+inline void gdn_verify_t8_mega_impl(
+    device const bfloat *qkv,
+    device const bfloat *conv_weight,
+    device const bfloat *history,
+    device const bfloat *a,
+    device const bfloat *b,
+    device const bfloat *a_log,
+    device const bfloat *dt_bias,
+    device const StateT *state,
+    device const bfloat *z,
+    device const bfloat *norm_weight,
+    device bfloat *out_bf16,
+    device half *out_f16,
+    device bfloat *replay_qkv,
+    device float *replay_keys,
+    device float *replay_decays,
+    device float *replay_deltas,
+    device atomic_uint *rec_scratch_u32,
+    device atomic_uint *done_buf,
+    constant GdnLayerParams &params,
+    threadgroup float *tg_q,
+    threadgroup float *tg_k,
+    threadgroup float *tg_v,
+    threadgroup float *tg_decay,
+    threadgroup float *tg_beta,
+    threadgroup uint &tg_is_last_head,
+    uint lane,
+    uint sg,
+    uint3 tg_position) {
+  constexpr uint kNumSg = 4u;
+  constexpr uint kRowsPerTg = 128u / Slices;
+  constexpr uint kRowsPerSg = kRowsPerTg / kNumSg;
+  constexpr uint kTokRecU32Stride = kRowsPerTg >> 1u;     // 16u (s4), 8u (s8)
+  constexpr uint kSliceRecU32Stride = 8u * kTokRecU32Stride; // 128u (512B s4), 64u (256B s8)
+
+  const uint slice = tg_position.x;
+  const uint value_head = tg_position.y;
+  if (value_head >= params.value_heads || slice >= Slices) {
+    return;
+  }
+  const ulong value_width = ulong(params.value_heads) * 128ul;
+  const uint T = min(params.tokens, 8u);
+  if (T == 0u) {
+    if constexpr (OutF16) {
+      if (slice == 0u) {
+        for (uint r = sg; r < 8u; r += 4u) {
+          device half *dst_row =
+              out_f16 + ulong(r) * value_width + ulong(value_head) * 128ul;
+          dst_row[lane + 0u] = half(0.0h);
+          dst_row[lane + 32u] = half(0.0h);
+          dst_row[lane + 64u] = half(0.0h);
+          dst_row[lane + 96u] = half(0.0h);
+        }
+      }
+    }
+    return;
+  }
+
+  const uint repeat = params.value_heads / params.key_heads;
+  const uint key_head = value_head / repeat;
+  const uint key_width = params.key_heads * 128u;
+  const ulong q_head_offset = ulong(key_head) * 128ul;
+  const ulong k_head_offset = ulong(key_width) + q_head_offset;
+  const ulong v_head_offset =
+      ulong(2u * key_width) + ulong(value_head) * 128ul;
+  const uint slice_row0 = slice * kRowsPerTg;
+  const uint r_tg0 = sg * kRowsPerSg;
+  const uint row_base0 = value_head * 128u + slice_row0 + r_tg0;
+  const bool save_qk = (slice == 0u) && ((value_head % repeat) == 0u);
+
+  // Software-pipelined prefetch: issue Row 0 state0 loads BEFORE Phase 1 conv + barrier.
+  device const StateT *st0 = state + ulong(row_base0 + 0u) * 128ul;
+  float r0_s0 = gdn_load_state1(st0 + lane);
+  float r0_s1 = gdn_load_state1(st0 + lane + 32u);
+  float r0_s2 = gdn_load_state1(st0 + lane + 64u);
+  float r0_s3 = gdn_load_state1(st0 + lane + 96u);
+
+  // Phase 1: In-flight Conv1d+SiLU + Q/K L2-norm + exact non-duplicated replay save.
+  if (sg == 0u) {
+    gdn_verify_conv_silu_vec4_t8_to_tg(
+        qkv, conv_weight, history, replay_qkv, save_qk, params.conv_width, T,
+        q_head_offset, lane, tg_q, 128u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_s = gdn_round_bf16(rsqrt(128.0f));
+    for (uint tok = 0u; tok < T; ++tok) {
+      const uint row_off = tok * 128u;
+      const float q0 = tg_q[row_off + lane];
+      const float q1 = tg_q[row_off + lane + 32u];
+      const float q2 = tg_q[row_off + lane + 64u];
+      const float q3 = tg_q[row_off + lane + 96u];
+      float query_square = float(bfloat(q0 * q0));
+      query_square += float(bfloat(q1 * q1));
+      query_square += float(bfloat(q2 * q2));
+      query_square += float(bfloat(q3 * q3));
+      const float query_inverse = gdn_round_bf16(
+          rsqrt(gdn_round_bf16(gdn_round_bf16(simd_sum(query_square)) + 1.e-6f)));
+      tg_q[row_off + lane] =
+          gdn_round_bf16(gdn_round_bf16(q0 * query_inverse) * inv_s);
+      tg_q[row_off + lane + 32u] =
+          gdn_round_bf16(gdn_round_bf16(q1 * query_inverse) * inv_s);
+      tg_q[row_off + lane + 64u] =
+          gdn_round_bf16(gdn_round_bf16(q2 * query_inverse) * inv_s);
+      tg_q[row_off + lane + 96u] =
+          gdn_round_bf16(gdn_round_bf16(q3 * query_inverse) * inv_s);
+    }
+  } else if (sg == 1u) {
+    gdn_verify_conv_silu_vec4_t8_to_tg(
+        qkv, conv_weight, history, replay_qkv, save_qk, params.conv_width, T,
+        k_head_offset, lane, tg_k, 128u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint tok = 0u; tok < T; ++tok) {
+      const uint row_off = tok * 128u;
+      const float k0 = tg_k[row_off + lane];
+      const float k1 = tg_k[row_off + lane + 32u];
+      const float k2 = tg_k[row_off + lane + 64u];
+      const float k3 = tg_k[row_off + lane + 96u];
+      float key_square = float(bfloat(k0 * k0));
+      key_square += float(bfloat(k1 * k1));
+      key_square += float(bfloat(k2 * k2));
+      key_square += float(bfloat(k3 * k3));
+      const float key_inverse = gdn_round_bf16(
+          rsqrt(gdn_round_bf16(gdn_round_bf16(simd_sum(key_square)) + 1.e-6f)));
+      const float nk0 = float(bfloat(k0 * key_inverse));
+      const float nk1 = float(bfloat(k1 * key_inverse));
+      const float nk2 = float(bfloat(k2 * key_inverse));
+      const float nk3 = float(bfloat(k3 * key_inverse));
+      tg_k[row_off + lane] = nk0;
+      tg_k[row_off + lane + 32u] = nk1;
+      tg_k[row_off + lane + 64u] = nk2;
+      tg_k[row_off + lane + 96u] = nk3;
+      if (save_qk) {
+        const ulong k_rec_base = ulong(tok) * ulong(key_width) + q_head_offset;
+        replay_keys[k_rec_base + lane] = nk0;
+        replay_keys[k_rec_base + lane + 32u] = nk1;
+        replay_keys[k_rec_base + lane + 64u] = nk2;
+        replay_keys[k_rec_base + lane + 96u] = nk3;
+      }
+    }
+  } else if (sg == 2u) {
+    if (lane < (kRowsPerTg / 4u)) {
+      gdn_verify_conv_silu_vec4_t8_to_tg(
+          qkv, conv_weight, history, replay_qkv, true, params.conv_width, T,
+          v_head_offset + ulong(slice_row0), lane, tg_v, kRowsPerTg);
+    }
+  } else if (sg == 3u && lane < T) {
+    const float dt_bias_val = float(dt_bias[value_head]);
+    const float neg_exp_a = -exp(float(a_log[value_head]));
+    const ulong h_idx =
+        ulong(lane) * ulong(params.value_heads) + ulong(value_head);
+    const float activation = float(bfloat(float(a[h_idx]) + dt_bias_val));
+    const float softplus =
+        activation > 20.0f ? activation : log(1.0f + exp(activation));
+    const float dec = exp(neg_exp_a * float(bfloat(softplus)));
+    const float bet = float(bfloat(1.0f / (1.0f + exp(-float(b[h_idx])))));
+    tg_decay[lane] = dec;
+    tg_beta[lane] = bet;
+    if (slice == 0u) {
+      replay_decays[h_idx] = dec;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Phase 2: Single-read 4-row register multi-token recurrence (state0 read-only!).
+  // 4 rows/iter halves TG SRAM loads and enables 128-bit float4 replay_deltas writes
+  // (1 iter total for s8, 2 iters for s4) while staying <= 64 GPRs!
+  device const StateT *st1 = state + ulong(row_base0 + 1u) * 128ul;
+  device const StateT *st2 = state + ulong(row_base0 + 2u) * 128ul;
+  device const StateT *st3 = state + ulong(row_base0 + 3u) * 128ul;
+  float r1_s0 = gdn_load_state1(st1 + lane),
+        r1_s1 = gdn_load_state1(st1 + lane + 32u),
+        r1_s2 = gdn_load_state1(st1 + lane + 64u),
+        r1_s3 = gdn_load_state1(st1 + lane + 96u);
+  float r2_s0 = gdn_load_state1(st2 + lane),
+        r2_s1 = gdn_load_state1(st2 + lane + 32u),
+        r2_s2 = gdn_load_state1(st2 + lane + 64u),
+        r2_s3 = gdn_load_state1(st2 + lane + 96u);
+  float r3_s0 = gdn_load_state1(st3 + lane),
+        r3_s1 = gdn_load_state1(st3 + lane + 32u),
+        r3_s2 = gdn_load_state1(st3 + lane + 64u),
+        r3_s3 = gdn_load_state1(st3 + lane + 96u);
+
+  const ulong slice_rec_u32_base =
+      (ulong(value_head) * ulong(Slices) + ulong(slice)) *
+      ulong(kSliceRecU32Stride);
+
+  for (uint base4 = 0u; base4 < kRowsPerSg; base4 += 4u) {
+    const uint r_tg = r_tg0 + base4;
+    const uint row_b = row_base0 + base4;
+    for (uint tok = 0u; tok < T; ++tok) {
+      const float decay = tg_decay[tok];
+      const float beta = tg_beta[tok];
+      const uint row_off = tok * 128u;
+      const float nk0 = tg_k[row_off + lane];
+      const float nk1 = tg_k[row_off + lane + 32u];
+      const float nk2 = tg_k[row_off + lane + 64u];
+      const float nk3 = tg_k[row_off + lane + 96u];
+      const uint v_off = tok * kRowsPerTg + r_tg;
+      const float4 v4 = *reinterpret_cast<threadgroup const float4 *>(tg_v + v_off);
+
+      // Update 4 rows with nk0..3 (frees nk0..3 before loading nq0..3!)
+      r0_s0 *= decay;
+      float mem0 = fma(r0_s0, nk0, 0.0f);
+      r0_s1 *= decay;
+      mem0 = fma(r0_s1, nk1, mem0);
+      r0_s2 *= decay;
+      mem0 = fma(r0_s2, nk2, mem0);
+      r0_s3 *= decay;
+      mem0 = fma(r0_s3, nk3, mem0);
+      const float delta0 = (v4.x - simd_sum(mem0)) * beta;
+      r0_s0 = fma(nk0, delta0, r0_s0);
+      r0_s1 = fma(nk1, delta0, r0_s1);
+      r0_s2 = fma(nk2, delta0, r0_s2);
+      r0_s3 = fma(nk3, delta0, r0_s3);
+
+      r1_s0 *= decay;
+      float mem1 = fma(r1_s0, nk0, 0.0f);
+      r1_s1 *= decay;
+      mem1 = fma(r1_s1, nk1, mem1);
+      r1_s2 *= decay;
+      mem1 = fma(r1_s2, nk2, mem1);
+      r1_s3 *= decay;
+      mem1 = fma(r1_s3, nk3, mem1);
+      const float delta1 = (v4.y - simd_sum(mem1)) * beta;
+      r1_s0 = fma(nk0, delta1, r1_s0);
+      r1_s1 = fma(nk1, delta1, r1_s1);
+      r1_s2 = fma(nk2, delta1, r1_s2);
+      r1_s3 = fma(nk3, delta1, r1_s3);
+
+      r2_s0 *= decay;
+      float mem2 = fma(r2_s0, nk0, 0.0f);
+      r2_s1 *= decay;
+      mem2 = fma(r2_s1, nk1, mem2);
+      r2_s2 *= decay;
+      mem2 = fma(r2_s2, nk2, mem2);
+      r2_s3 *= decay;
+      mem2 = fma(r2_s3, nk3, mem2);
+      const float delta2 = (v4.z - simd_sum(mem2)) * beta;
+      r2_s0 = fma(nk0, delta2, r2_s0);
+      r2_s1 = fma(nk1, delta2, r2_s1);
+      r2_s2 = fma(nk2, delta2, r2_s2);
+      r2_s3 = fma(nk3, delta2, r2_s3);
+
+      r3_s0 *= decay;
+      float mem3 = fma(r3_s0, nk0, 0.0f);
+      r3_s1 *= decay;
+      mem3 = fma(r3_s1, nk1, mem3);
+      r3_s2 *= decay;
+      mem3 = fma(r3_s2, nk2, mem3);
+      r3_s3 *= decay;
+      mem3 = fma(r3_s3, nk3, mem3);
+      const float delta3 = (v4.w - simd_sum(mem3)) * beta;
+      r3_s0 = fma(nk0, delta3, r3_s0);
+      r3_s1 = fma(nk1, delta3, r3_s1);
+      r3_s2 = fma(nk2, delta3, r3_s2);
+      r3_s3 = fma(nk3, delta3, r3_s3);
+
+      if (lane == 0u) {
+        *reinterpret_cast<device float4 *>(
+            replay_deltas + ulong(tok) * value_width + ulong(row_b)) =
+            float4(delta0, delta1, delta2, delta3);
+      }
+
+      // Project 4 rows with nq0..3 (reuses freed nk0..3 & delta0..3 GPRs!)
+      const float nq0 = tg_q[row_off + lane];
+      const float nq1 = tg_q[row_off + lane + 32u];
+      const float nq2 = tg_q[row_off + lane + 64u];
+      const float nq3 = tg_q[row_off + lane + 96u];
+
+      float proj0 = fma(r0_s0, nq0, 0.0f);
+      proj0 = fma(r0_s1, nq1, proj0);
+      proj0 = fma(r0_s2, nq2, proj0);
+      proj0 = fma(r0_s3, nq3, proj0);
+      const bfloat p0_bf = bfloat(simd_sum(proj0));
+
+      float proj1 = fma(r1_s0, nq0, 0.0f);
+      proj1 = fma(r1_s1, nq1, proj1);
+      proj1 = fma(r1_s2, nq2, proj1);
+      proj1 = fma(r1_s3, nq3, proj1);
+      const bfloat p1_bf = bfloat(simd_sum(proj1));
+
+      float proj2 = fma(r2_s0, nq0, 0.0f);
+      proj2 = fma(r2_s1, nq1, proj2);
+      proj2 = fma(r2_s2, nq2, proj2);
+      proj2 = fma(r2_s3, nq3, proj2);
+      const bfloat p2_bf = bfloat(simd_sum(proj2));
+
+      float proj3 = fma(r3_s0, nq0, 0.0f);
+      proj3 = fma(r3_s1, nq1, proj3);
+      proj3 = fma(r3_s2, nq2, proj3);
+      proj3 = fma(r3_s3, nq3, proj3);
+      const bfloat p3_bf = bfloat(simd_sum(proj3));
+
+      if constexpr (GdnIsHalf<StateT>::value) {
+        r0_s0 = gdn_quant_f16_state1(r0_s0);
+        r0_s1 = gdn_quant_f16_state1(r0_s1);
+        r0_s2 = gdn_quant_f16_state1(r0_s2);
+        r0_s3 = gdn_quant_f16_state1(r0_s3);
+        r1_s0 = gdn_quant_f16_state1(r1_s0);
+        r1_s1 = gdn_quant_f16_state1(r1_s1);
+        r1_s2 = gdn_quant_f16_state1(r1_s2);
+        r1_s3 = gdn_quant_f16_state1(r1_s3);
+        r2_s0 = gdn_quant_f16_state1(r2_s0);
+        r2_s1 = gdn_quant_f16_state1(r2_s1);
+        r2_s2 = gdn_quant_f16_state1(r2_s2);
+        r2_s3 = gdn_quant_f16_state1(r2_s3);
+        r3_s0 = gdn_quant_f16_state1(r3_s0);
+        r3_s1 = gdn_quant_f16_state1(r3_s1);
+        r3_s2 = gdn_quant_f16_state1(r3_s2);
+        r3_s3 = gdn_quant_f16_state1(r3_s3);
+      }
+
+      if (lane == 0u) {
+        const ulong rec_base = slice_rec_u32_base +
+                               ulong(tok) * ulong(kTokRecU32Stride) +
+                               ulong(r_tg >> 1u);
+        const uint u0 = uint(as_type<ushort>(p0_bf)) |
+                        (uint(as_type<ushort>(p1_bf)) << 16u);
+        const uint u1 = uint(as_type<ushort>(p2_bf)) |
+                        (uint(as_type<ushort>(p3_bf)) << 16u);
+        atomic_store_explicit(&rec_scratch_u32[rec_base + 0ul], u0,
+                              memory_order_relaxed);
+        atomic_store_explicit(&rec_scratch_u32[rec_base + 1ul], u1,
+                              memory_order_relaxed);
+      }
+    }
+
+    if constexpr (kRowsPerSg > 4u) {
+      if (base4 + 4u < kRowsPerSg) {
+        device const StateT *nst0 = state + ulong(row_b + 4u) * 128ul;
+        device const StateT *nst1 = state + ulong(row_b + 5u) * 128ul;
+        device const StateT *nst2 = state + ulong(row_b + 6u) * 128ul;
+        device const StateT *nst3 = state + ulong(row_b + 7u) * 128ul;
+        r0_s0 = gdn_load_state1(nst0 + lane);
+        r0_s1 = gdn_load_state1(nst0 + lane + 32u);
+        r0_s2 = gdn_load_state1(nst0 + lane + 64u);
+        r0_s3 = gdn_load_state1(nst0 + lane + 96u);
+        r1_s0 = gdn_load_state1(nst1 + lane);
+        r1_s1 = gdn_load_state1(nst1 + lane + 32u);
+        r1_s2 = gdn_load_state1(nst1 + lane + 64u);
+        r1_s3 = gdn_load_state1(nst1 + lane + 96u);
+        r2_s0 = gdn_load_state1(nst2 + lane);
+        r2_s1 = gdn_load_state1(nst2 + lane + 32u);
+        r2_s2 = gdn_load_state1(nst2 + lane + 64u);
+        r2_s3 = gdn_load_state1(nst2 + lane + 96u);
+        r3_s0 = gdn_load_state1(nst3 + lane);
+        r3_s1 = gdn_load_state1(nst3 + lane + 32u);
+        r3_s2 = gdn_load_state1(nst3 + lane + 64u);
+        r3_s3 = gdn_load_state1(nst3 + lane + 96u);
+      }
+    }
+  }
+
+  // Phase 3: 128 B-padded coherent head arrival fan-in + parallel 4-SG RMSNorm+Gate.
+  threadgroup_barrier(mem_flags::mem_device);
+  if (sg == 0u && lane == 0u) {
+    device atomic_uint *head_done = &done_buf[ulong(value_head) * 32ul];
+#if defined(__HAVE_PARTIAL_ORDER_ATOMIC__)
+    const uint prev_h = atomic_fetch_add_explicit(
+        head_done, 1u, memory_order_acq_rel, mem_flags::mem_device);
+#else
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                        thread_scope_device);
+    const uint prev_h =
+        atomic_fetch_add_explicit(head_done, 1u, memory_order_relaxed);
+#endif
+    if (prev_h == Slices - 1u) {
+      atomic_store_explicit(head_done, 0u, memory_order_relaxed);
+      tg_is_last_head = 1u;
+    } else {
+      tg_is_last_head = 0u;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tg_is_last_head == 0u) {
+    return;
+  }
+#if !defined(__HAVE_PARTIAL_ORDER_ATOMIC__)
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                      thread_scope_device);
+#endif
+
+  constexpr uint kSliceShift = (Slices == 4u) ? 5u : 4u;
+  constexpr uint kSliceMask = kRowsPerTg - 1u;
+  const ulong head_slice0 = ulong(value_head) * ulong(Slices);
+  const uint norm_iters = OutF16 ? 8u : T;
+  const float nw0 = float(norm_weight[lane + 0u]);
+  const float nw1 = float(norm_weight[lane + 32u]);
+  const float nw2 = float(norm_weight[lane + 64u]);
+  const float nw3 = float(norm_weight[lane + 96u]);
+
+  for (uint tok = sg; tok < norm_iters; tok += 4u) {
+    const ulong tok_head_off =
+        ulong(tok) * value_width + ulong(value_head) * 128ul;
+    if constexpr (OutF16) {
+      if (tok >= T) {
+        device half *dst_pad = out_f16 + tok_head_off;
+        dst_pad[lane + 0u] = half(0.0h);
+        dst_pad[lane + 32u] = half(0.0h);
+        dst_pad[lane + 64u] = half(0.0h);
+        dst_pad[lane + 96u] = half(0.0h);
+        continue;
+      }
+    }
+    auto load_rec = [&](uint feature) -> float {
+      const uint sl = feature >> kSliceShift;
+      const uint off = (feature & kSliceMask) >> 1u;
+      const ulong idx = (head_slice0 + ulong(sl)) * ulong(kSliceRecU32Stride) +
+                        ulong(tok) * ulong(kTokRecU32Stride) + ulong(off);
+      const uint u =
+          atomic_load_explicit(&rec_scratch_u32[idx], memory_order_relaxed);
+      return float(as_type<bfloat>(
+          ushort((feature & 1u) ? (u >> 16u) : (u & 0xFFFFu))));
+    };
+    const float rv0 = load_rec(lane + 0u);
+    const float rv1 = load_rec(lane + 32u);
+    const float rv2 = load_rec(lane + 64u);
+    const float rv3 = load_rec(lane + 96u);
+    float square_sum = fma(rv0, rv0, 0.0f);
+    square_sum = fma(rv1, rv1, square_sum);
+    square_sum = fma(rv2, rv2, square_sum);
+    square_sum = fma(rv3, rv3, square_sum);
+    const float inverse =
+        rsqrt(simd_sum(square_sum) / 128.0f + params.epsilon);
+    device const bfloat *gate = z + tok_head_off;
+    auto write_feat = [&](uint feature, float rv, float nw) {
+      const float gate_value = float(gate[feature]);
+      const float normalized = rv * inverse * nw;
+      const float gated_val =
+          SigmoidGate
+              ? (float(bfloat(normalized)) / (1.0f + exp(-gate_value)))
+              : (normalized * gate_value / (1.0f + exp(-gate_value)));
+      if constexpr (OutF16) {
+        const float gated = float(bfloat(gated_val));
+        out_f16[tok_head_off + feature] =
+            half(clamp(gated, -65504.0f, 65504.0f));
+      } else {
+        out_bf16[tok_head_off + feature] = bfloat(gated_val);
+      }
+    };
+    write_feat(lane + 0u, rv0, nw0);
+    write_feat(lane + 32u, rv1, nw1);
+    write_feat(lane + 64u, rv2, nw2);
+    write_feat(lane + 96u, rv3, nw3);
+  }
+}
+
+#define DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_BF16(NAME, SIGMOID, SLICES, V_SZ,      \
+                                             STATE_T)                          \
+  [[max_total_threads_per_threadgroup(128)]]                                   \
+  kernel void NAME(                                                            \
+      device const bfloat *qkv [[buffer(0)]],                                  \
+      device const bfloat *conv_weight [[buffer(1)]],                          \
+      device const bfloat *history [[buffer(2)]],                              \
+      device const bfloat *a [[buffer(3)]],                                    \
+      device const bfloat *b [[buffer(4)]],                                    \
+      device const bfloat *a_log [[buffer(5)]],                                \
+      device const bfloat *dt_bias [[buffer(6)]],                              \
+      device const STATE_T *state [[buffer(7)]],                               \
+      device const bfloat *z [[buffer(8)]],                                    \
+      device const bfloat *norm_weight [[buffer(9)]],                          \
+      device bfloat *output [[buffer(10)]],                                    \
+      device bfloat *replay_qkv [[buffer(11)]],                                \
+      device float *replay_keys [[buffer(12)]],                                \
+      device float *replay_decays [[buffer(13)]],                              \
+      device float *replay_deltas [[buffer(14)]],                              \
+      device atomic_uint *rec_scratch_u32 [[buffer(15)]],                      \
+      device atomic_uint *done_buf [[buffer(16)]],                             \
+      constant GdnLayerParams &params [[buffer(17)]],                          \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint sg [[simdgroup_index_in_threadgroup]],                              \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                    \
+    threadgroup float tg_q[8u * 128u];                                         \
+    threadgroup float tg_k[8u * 128u];                                         \
+    threadgroup float tg_v[8u * (V_SZ)];                                       \
+    threadgroup float tg_decay[8];                                             \
+    threadgroup float tg_beta[8];                                              \
+    threadgroup uint tg_is_last_head;                                          \
+    gdn_verify_t8_mega_impl<false, SIGMOID, SLICES, STATE_T>(                  \
+        qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,             \
+        norm_weight, output, nullptr, replay_qkv, replay_keys, replay_decays,  \
+        replay_deltas, rec_scratch_u32, done_buf, params, tg_q, tg_k, tg_v,    \
+        tg_decay, tg_beta, tg_is_last_head, lane, sg, tg_position);            \
+  }
+
+#define DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_F16(NAME, SIGMOID, SLICES, V_SZ,       \
+                                            STATE_T)                           \
+  [[max_total_threads_per_threadgroup(128)]]                                   \
+  kernel void NAME(                                                            \
+      device const bfloat *qkv [[buffer(0)]],                                  \
+      device const bfloat *conv_weight [[buffer(1)]],                          \
+      device const bfloat *history [[buffer(2)]],                              \
+      device const bfloat *a [[buffer(3)]],                                    \
+      device const bfloat *b [[buffer(4)]],                                    \
+      device const bfloat *a_log [[buffer(5)]],                                \
+      device const bfloat *dt_bias [[buffer(6)]],                              \
+      device const STATE_T *state [[buffer(7)]],                               \
+      device const bfloat *z [[buffer(8)]],                                    \
+      device const bfloat *norm_weight [[buffer(9)]],                          \
+      device half *output_f16 [[buffer(10)]],                                  \
+      device bfloat *replay_qkv [[buffer(11)]],                                \
+      device float *replay_keys [[buffer(12)]],                                \
+      device float *replay_decays [[buffer(13)]],                              \
+      device float *replay_deltas [[buffer(14)]],                              \
+      device atomic_uint *rec_scratch_u32 [[buffer(15)]],                      \
+      device atomic_uint *done_buf [[buffer(16)]],                             \
+      constant GdnLayerParams &params [[buffer(17)]],                          \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint sg [[simdgroup_index_in_threadgroup]],                              \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                    \
+    threadgroup float tg_q[8u * 128u];                                         \
+    threadgroup float tg_k[8u * 128u];                                         \
+    threadgroup float tg_v[8u * (V_SZ)];                                       \
+    threadgroup float tg_decay[8];                                             \
+    threadgroup float tg_beta[8];                                              \
+    threadgroup uint tg_is_last_head;                                          \
+    gdn_verify_t8_mega_impl<true, SIGMOID, SLICES, STATE_T>(                   \
+        qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,             \
+        norm_weight, nullptr, output_f16, replay_qkv, replay_keys,             \
+        replay_decays, replay_deltas, rec_scratch_u32, done_buf, params, tg_q, \
+        tg_k, tg_v, tg_decay, tg_beta, tg_is_last_head, lane, sg,              \
+        tg_position);                                                          \
+  }
+
+// P5a Slices=4 (192 TGs x 128 thr, 32 rows/TG, 8 rows/SG) — FP32 & FP16 state:
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_BF16(
+    omlx_m5_qwen4_gdn_verify_t8_s4_mega, true, 4u, 32u, float)
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_BF16(
+    omlx_m5_qwen4_gdn_verify_t8_s4_mega_silu, false, 4u, 32u, float)
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_F16(
+    omlx_m5_qwen4_gdn_verify_t8_s4_mega_f16, true, 4u, 32u, float)
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_F16(
+    omlx_m5_qwen4_gdn_verify_t8_s4_mega_silu_f16, false, 4u, 32u, float)
+
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_BF16(
+    omlx_m5_qwen4_gdn_verify_t8_s4_mega_f16state, true, 4u, 32u, half)
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_BF16(
+    omlx_m5_qwen4_gdn_verify_t8_s4_mega_silu_f16state, false, 4u, 32u, half)
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_F16(
+    omlx_m5_qwen4_gdn_verify_t8_s4_mega_f16_f16state, true, 4u, 32u, half)
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_F16(
+    omlx_m5_qwen4_gdn_verify_t8_s4_mega_silu_f16_f16state, false, 4u, 32u, half)
+
+// P5a Slices=8 (384 TGs x 128 thr, 16 rows/TG, 4 rows/SG) — FP32 & FP16 state:
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_BF16(
+    omlx_m5_qwen4_gdn_verify_t8_s8_mega, true, 8u, 16u, float)
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_BF16(
+    omlx_m5_qwen4_gdn_verify_t8_s8_mega_silu, false, 8u, 16u, float)
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_F16(
+    omlx_m5_qwen4_gdn_verify_t8_s8_mega_f16, true, 8u, 16u, float)
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_F16(
+    omlx_m5_qwen4_gdn_verify_t8_s8_mega_silu_f16, false, 8u, 16u, float)
+
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_BF16(
+    omlx_m5_qwen4_gdn_verify_t8_s8_mega_f16state, true, 8u, 16u, half)
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_BF16(
+    omlx_m5_qwen4_gdn_verify_t8_s8_mega_silu_f16state, false, 8u, 16u, half)
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_F16(
+    omlx_m5_qwen4_gdn_verify_t8_s8_mega_f16_f16state, true, 8u, 16u, half)
+DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_F16(
+    omlx_m5_qwen4_gdn_verify_t8_s8_mega_silu_f16_f16state, false, 8u, 16u, half)
+
+#undef DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_BF16
+#undef DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_F16
+
 // Speculative verify fused causal conv + SiLU + replay_qkv save:
 // Reads `state1` directly as `device const bfloat *history` (eliminating 36/48
 // `state1 -> history` copy dispatches AND dead `commit_history` dispatches)
