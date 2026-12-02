@@ -38,6 +38,17 @@ U32 resolve_feature_ring_rows(U32 max_context, U32 requested_ring_rows) {
   const U32 clamped = std::min<U32>(max_context, 4096U);
   return std::max<U32>(std::bit_ceil(clamped), 64U);
 }
+
+// Opt-in IEEE FP16 (`half`) GDN recurrent state storage (`OMLX_M5_GDN_STATE_DTYPE=fp16`).
+// Default is FP32 until the 32K long-context promotion gate passes. BF16 is strictly banned.
+bool gdn_state_fp16_enabled() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_GDN_STATE_DTYPE")) {
+    const std::string_view sv(env);
+    return sv == "fp16" || sv == "FP16" || sv == "f16" || sv == "F16" ||
+           sv == "half" || sv == "HALF";
+  }
+  return false;
+}
 } // namespace
 
 U64 QwenForwardMemoryPlan::buffer_bytes() const {
@@ -442,9 +453,11 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
       append(prefix + ".0", mla_cache_bytes, true, true);
       append(prefix + ".1", 256ULL, true, true);
     } else {
+      const U64 gdn_state_elem_bytes = gdn_state_fp16_enabled() ? 2ULL : 4ULL;
       append(prefix + ".0",
-             multiply(multiply(gv, positive(c.linear_key_head_dim)), 4), true,
-             true);
+             multiply(multiply(gv, positive(c.linear_key_head_dim)),
+                      gdn_state_elem_bytes),
+             true, true);
       append(prefix + ".1",
              multiply(multiply(c.linear_conv_kernel_dim - 1, conv), 2), true,
              true);

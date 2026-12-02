@@ -89,6 +89,27 @@ struct GdnPrepareTgStorage {
 static_assert(sizeof(GdnPrepareTgStorage) <= kApple10MaxPrefillTgSramBytes,
               "GdnPrepareTgStorage exceeds 16,384 B!");
 
+// IEEE FP16 (`half`) vs FP32 (`float`) GDN state load/store helpers for P4a-2:
+inline float gdn_nax_load_state1(device const float *ptr) { return *ptr; }
+inline float gdn_nax_load_state1(device const half *ptr) { return float(*ptr); }
+inline void gdn_nax_store_state1(device float *ptr, float v) { *ptr = v; }
+inline void gdn_nax_store_state1(device half *ptr, float v) {
+  *ptr = half(clamp(v, -65504.0f, 65504.0f));
+}
+inline float4 gdn_nax_load_state4(device const float *ptr) {
+  return *reinterpret_cast<device const float4 *>(ptr);
+}
+inline float4 gdn_nax_load_state4(device const half *ptr) {
+  return float4(*reinterpret_cast<device const half4 *>(ptr));
+}
+inline void gdn_nax_store_state4(device float *ptr, float4 v) {
+  *reinterpret_cast<device float4 *>(ptr) = v;
+}
+inline void gdn_nax_store_state4(device half *ptr, float4 v) {
+  *reinterpret_cast<device half4 *>(ptr) =
+      half4(clamp(v, -65504.0f, 65504.0f));
+}
+
 struct GdnDv16TgStorage {
   union {
     float  f32[2560u];  // 10,240 B = 10.00 KiB (<= 10,240 B -> 3 TGs/core!)
@@ -1557,7 +1578,8 @@ inline void gdn_chunk_recurrence_c64_impl(
 // WP3.3 Stage 2 `dv16_flex` Core (`9.00 KiB` SRAM, 0 B spills -> 3 TGs/core!)
 // Handles ANY (hv, dv0, dv_valid <= 16): exact K_dv=8 (16) AND K_dv=10 (12..13)!
 // ============================================================================
-template <bool FuseConv, bool RoundConv = false, typename ParamsT>
+template <bool FuseConv, bool RoundConv = false, typename ParamsT,
+          typename StateT = float>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_recurrence_dv16_task_apple9(
     device const bfloat *qkv_or_conv,
@@ -1565,7 +1587,7 @@ inline void gdn_chunk_recurrence_dv16_task_apple9(
     device const bfloat *history,
     device const bfloat *qk_ws,
     device const uchar *ctrl_ws,
-    device float *state,
+    device StateT *state,
     device bfloat *out_bf16,
     constant ParamsT &params,
     threadgroup GdnDv16TgStorage &tg_mem,
@@ -1613,11 +1635,12 @@ inline void gdn_chunk_recurrence_dv16_task_apple9(
     }
 
     for (uint dv_l = sg; dv_l < dv_valid; dv_l += 4u) {
-      device float *s_row = state + ulong(out_tg_col_base + dv_l) * kKeyDim;
+      device StateT *s_row = state + ulong(out_tg_col_base + dv_l) * kKeyDim;
       for (uint r = 0u; r < clen; ++r) {
         float acc = 0.0f;
         for (uint k = lane; k < kKeyDim; k += 32u) {
-          acc = fma(float(ws_nk[r * kKeyDim + k]), float(bfloat(s_row[k])), acc);
+          acc = fma(float(ws_nk[r * kKeyDim + k]),
+                    float(bfloat(gdn_nax_load_state1(s_row + k))), acc);
         }
         const float pred = simd_sum(acc);
         if (lane == 0u) {
@@ -1645,7 +1668,8 @@ inline void gdn_chunk_recurrence_dv16_task_apple9(
       for (uint r = 0u; r < clen; ++r) {
         float acc_h = 0.0f;
         for (uint k = lane; k < kKeyDim; k += 32u) {
-          acc_h = fma(float(ws_nq[r * kKeyDim + k]), float(bfloat(s_row[k])), acc_h);
+          acc_h = fma(float(ws_nq[r * kKeyDim + k]),
+                      float(bfloat(gdn_nax_load_state1(s_row + k))), acc_h);
         }
         float h_val = simd_sum(acc_h) * ctrl_pref[r];
         float acc_m = 0.0f;
@@ -1660,19 +1684,20 @@ inline void gdn_chunk_recurrence_dv16_task_apple9(
         }
       }
       for (uint k = lane; k < kKeyDim; k += 32u) {
-        float val = s_row[k] * decay_last;
+        float val = gdn_nax_load_state1(s_row + k) * decay_last;
         for (uint r = 0u; r < clen; ++r) {
           val = fma(float(bfloat(ctrl_suff[r] * float(tg_deltaT[dv_l * kRhsPad + r]))),
                     float(ws_nk[r * kKeyDim + k]), val);
         }
-        s_row[k] = val;
+        gdn_nax_store_state1(s_row + k, val);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
-template <bool FuseConv, bool RoundConv = false, typename ParamsT>
+template <bool FuseConv, bool RoundConv = false, typename ParamsT,
+          typename StateT = float>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_recurrence_dv16_task(
     device const bfloat *qkv_or_conv,
@@ -1680,7 +1705,7 @@ inline void gdn_chunk_recurrence_dv16_task(
     device const bfloat *history,
     device const bfloat *qk_ws,
     device const uchar *ctrl_ws,
-    device float *state,
+    device StateT *state,
     device bfloat *out_bf16,
     constant ParamsT &params,
     threadgroup GdnDv16TgStorage &tg_mem,
@@ -1690,7 +1715,7 @@ inline void gdn_chunk_recurrence_dv16_task(
     uint dv0,
     uint dv_valid) {
   if (!gdn_has_apple10_nax_layout()) {
-    gdn_chunk_recurrence_dv16_task_apple9<FuseConv, RoundConv>(
+    gdn_chunk_recurrence_dv16_task_apple9<FuseConv, RoundConv, ParamsT, StateT>(
         qkv_or_conv, conv_weight, history, qk_ws, ctrl_ws, state, out_bf16,
         params, tg_mem, lane, sg, hv, dv0, dv_valid);
     return;
@@ -1710,9 +1735,9 @@ inline void gdn_chunk_recurrence_dv16_task(
   for (uint h = 0u; h < 2u; ++h) {
     const uint dv_l = fm + h * 8u;
     if (dv_l < dv_valid) {
-      const float4 f0 = *reinterpret_cast<device const float4 *>(
+      const float4 f0 = gdn_nax_load_state4(
           state + ulong(out_tg_col_base + dv_l) * kKeyDim + sg * 32u + fn);
-      const float4 f1 = *reinterpret_cast<device const float4 *>(
+      const float4 f1 = gdn_nax_load_state4(
           state + ulong(out_tg_col_base + dv_l) * kKeyDim + sg * 32u + 16u + fn);
       S0[h * 4u + 0u] = f0[0]; S0[h * 4u + 1u] = f0[1];
       S0[h * 4u + 2u] = f0[2]; S0[h * 4u + 3u] = f0[3];
@@ -2055,17 +2080,17 @@ inline void gdn_chunk_recurrence_dv16_task(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // Coalesced float4 writeback of persistent register-resident state S0, S1 ONCE!
+  // Coalesced float4/half4 writeback of persistent register-resident state S0, S1 ONCE!
   #pragma clang loop unroll(full)
   for (uint h = 0u; h < 2u; ++h) {
     const uint dv_l = fm + h * 8u;
     if (dv_l < dv_valid) {
-      *reinterpret_cast<device float4 *>(
-          state + ulong(out_tg_col_base + dv_l) * kKeyDim + sg * 32u + fn) =
-          float4(S0[h * 4u + 0u], S0[h * 4u + 1u], S0[h * 4u + 2u], S0[h * 4u + 3u]);
-      *reinterpret_cast<device float4 *>(
-          state + ulong(out_tg_col_base + dv_l) * kKeyDim + sg * 32u + 16u + fn) =
-          float4(S1[h * 4u + 0u], S1[h * 4u + 1u], S1[h * 4u + 2u], S1[h * 4u + 3u]);
+      gdn_nax_store_state4(
+          state + ulong(out_tg_col_base + dv_l) * kKeyDim + sg * 32u + fn,
+          float4(S0[h * 4u + 0u], S0[h * 4u + 1u], S0[h * 4u + 2u], S0[h * 4u + 3u]));
+      gdn_nax_store_state4(
+          state + ulong(out_tg_col_base + dv_l) * kKeyDim + sg * 32u + 16u + fn,
+          float4(S1[h * 4u + 0u], S1[h * 4u + 1u], S1[h * 4u + 2u], S1[h * 4u + 3u]));
     }
   }
 }
@@ -2074,7 +2099,8 @@ inline void gdn_chunk_recurrence_dv16_task(
 // WP3.3 Stage 2 `dv32_flex` Core (`16.00 KiB` SRAM, 0 B spills -> 2 TGs/core!)
 // Handles ANY (hv, dv0, dv_valid <= 32): exact K_dv=4 (32) AND K_dv=5 (25..26)!
 // ============================================================================
-template <bool FuseConv, bool RoundConv = false, typename ParamsT>
+template <bool FuseConv, bool RoundConv = false, typename ParamsT,
+          typename StateT = float>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_recurrence_dv32_task_apple9(
     device const bfloat *qkv_or_conv,
@@ -2082,7 +2108,7 @@ inline void gdn_chunk_recurrence_dv32_task_apple9(
     device const bfloat *history,
     device const bfloat *qk_ws,
     device const uchar *ctrl_ws,
-    device float *state,
+    device StateT *state,
     device bfloat *out_bf16,
     constant ParamsT &params,
     threadgroup GdnDv32TgStorage &tg_mem,
@@ -2130,11 +2156,12 @@ inline void gdn_chunk_recurrence_dv32_task_apple9(
     }
 
     for (uint dv_l = sg; dv_l < dv_valid; dv_l += 4u) {
-      device float *s_row = state + ulong(out_tg_col_base + dv_l) * kKeyDim;
+      device StateT *s_row = state + ulong(out_tg_col_base + dv_l) * kKeyDim;
       for (uint r = 0u; r < clen; ++r) {
         float acc = 0.0f;
         for (uint k = lane; k < kKeyDim; k += 32u) {
-          acc = fma(float(ws_nk[r * kKeyDim + k]), float(bfloat(s_row[k])), acc);
+          acc = fma(float(ws_nk[r * kKeyDim + k]),
+                    float(bfloat(gdn_nax_load_state1(s_row + k))), acc);
         }
         const float pred = simd_sum(acc);
         if (lane == 0u) {
@@ -2162,7 +2189,8 @@ inline void gdn_chunk_recurrence_dv32_task_apple9(
       for (uint r = 0u; r < clen; ++r) {
         float acc_h = 0.0f;
         for (uint k = lane; k < kKeyDim; k += 32u) {
-          acc_h = fma(float(ws_nq[r * kKeyDim + k]), float(bfloat(s_row[k])), acc_h);
+          acc_h = fma(float(ws_nq[r * kKeyDim + k]),
+                      float(bfloat(gdn_nax_load_state1(s_row + k))), acc_h);
         }
         float h_val = simd_sum(acc_h) * ctrl_pref[r];
         float acc_m = 0.0f;
@@ -2177,19 +2205,20 @@ inline void gdn_chunk_recurrence_dv32_task_apple9(
         }
       }
       for (uint k = lane; k < kKeyDim; k += 32u) {
-        float val = s_row[k] * decay_last;
+        float val = gdn_nax_load_state1(s_row + k) * decay_last;
         for (uint r = 0u; r < clen; ++r) {
           val = fma(float(bfloat(ctrl_suff[r] * float(tg_deltaT[dv_l * kRhsPad32 + r]))),
                     float(ws_nk[r * kKeyDim + k]), val);
         }
-        s_row[k] = val;
+        gdn_nax_store_state1(s_row + k, val);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
-template <bool FuseConv, bool RoundConv = false, typename ParamsT>
+template <bool FuseConv, bool RoundConv = false, typename ParamsT,
+          typename StateT = float>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_recurrence_dv32_task(
     device const bfloat *qkv_or_conv,
@@ -2197,7 +2226,7 @@ inline void gdn_chunk_recurrence_dv32_task(
     device const bfloat *history,
     device const bfloat *qk_ws,
     device const uchar *ctrl_ws,
-    device float *state,
+    device StateT *state,
     device bfloat *out_bf16,
     constant ParamsT &params,
     threadgroup GdnDv32TgStorage &tg_mem,
@@ -2207,7 +2236,7 @@ inline void gdn_chunk_recurrence_dv32_task(
     uint dv0,
     uint dv_valid) {
   if (!gdn_has_apple10_nax_layout()) {
-    gdn_chunk_recurrence_dv32_task_apple9<FuseConv, RoundConv>(
+    gdn_chunk_recurrence_dv32_task_apple9<FuseConv, RoundConv, ParamsT, StateT>(
         qkv_or_conv, conv_weight, history, qk_ws, ctrl_ws, state, out_bf16,
         params, tg_mem, lane, sg, hv, dv0, dv_valid);
     return;
@@ -2229,9 +2258,9 @@ inline void gdn_chunk_recurrence_dv32_task(
   for (uint h = 0u; h < 2u; ++h) {
     const uint dv_l0 = fm + h * 8u;
     if (dv_l0 < dv_valid) {
-      const float4 f0 = *reinterpret_cast<device const float4 *>(
+      const float4 f0 = gdn_nax_load_state4(
           state + ulong(out_tg_col_base + dv_l0) * kKeyDim + sg * 32u + fn);
-      const float4 f1 = *reinterpret_cast<device const float4 *>(
+      const float4 f1 = gdn_nax_load_state4(
           state + ulong(out_tg_col_base + dv_l0) * kKeyDim + sg * 32u + 16u + fn);
       S00[h * 4u + 0u] = f0[0]; S00[h * 4u + 1u] = f0[1];
       S00[h * 4u + 2u] = f0[2]; S00[h * 4u + 3u] = f0[3];
@@ -2283,9 +2312,9 @@ inline void gdn_chunk_recurrence_dv32_task(
           for (uint h = 0u; h < 2u; ++h) {
             const uint dv_l = 16u + fm + h * 8u;
             if (dv_l < dv_valid) {
-              const bfloat4 f0 = bfloat4(*reinterpret_cast<device const float4 *>(
+              const bfloat4 f0 = bfloat4(gdn_nax_load_state4(
                   state + ulong(out_tg_col_base + dv_l) * kKeyDim + sg * 32u + fn));
-              const bfloat4 f1 = bfloat4(*reinterpret_cast<device const float4 *>(
+              const bfloat4 f1 = bfloat4(gdn_nax_load_state4(
                   state + ulong(out_tg_col_base + dv_l) * kKeyDim + sg * 32u + 16u + fn));
               sb0[h * 4u + 0u] = f0[0]; sb0[h * 4u + 1u] = f0[1];
               sb0[h * 4u + 2u] = f0[2]; sb0[h * 4u + 3u] = f0[3];
@@ -2385,9 +2414,9 @@ inline void gdn_chunk_recurrence_dv32_task(
           for (uint h = 0u; h < 2u; ++h) {
             const uint dv_l = 16u + fm + h * 8u;
             if (dv_l < dv_valid) {
-              const bfloat4 f0 = bfloat4(*reinterpret_cast<device const float4 *>(
+              const bfloat4 f0 = bfloat4(gdn_nax_load_state4(
                   state + ulong(out_tg_col_base + dv_l) * kKeyDim + sg * 32u + fn));
-              const bfloat4 f1 = bfloat4(*reinterpret_cast<device const float4 *>(
+              const bfloat4 f1 = bfloat4(gdn_nax_load_state4(
                   state + ulong(out_tg_col_base + dv_l) * kKeyDim + sg * 32u + 16u + fn));
               sb0[h * 4u + 0u] = f0[0]; sb0[h * 4u + 1u] = f0[1];
               sb0[h * 4u + 2u] = f0[2]; sb0[h * 4u + 3u] = f0[3];
@@ -2617,10 +2646,10 @@ inline void gdn_chunk_recurrence_dv32_task(
     for (uint h = 0u; h < 2u; ++h) {
       const uint dv_l1 = 16u + fm + h * 8u;
       if (dv_l1 < dv_valid) {
-        const float4 f0 = *reinterpret_cast<device const float4 *>(
+        const float4 f0 = gdn_nax_load_state4(
             state + ulong(out_tg_col_base + dv_l1) * kKeyDim + sg * 32u + fn) *
             decay_last;
-        const float4 f1 = *reinterpret_cast<device const float4 *>(
+        const float4 f1 = gdn_nax_load_state4(
             state + ulong(out_tg_col_base + dv_l1) * kKeyDim + sg * 32u + 16u + fn) *
             decay_last;
         S10[h * 4u + 0u] = f0[0]; S10[h * 4u + 1u] = f0[1];
@@ -2649,33 +2678,33 @@ inline void gdn_chunk_recurrence_dv32_task(
     for (uint h = 0u; h < 2u; ++h) {
       const uint dv_l1 = 16u + fm + h * 8u;
       if (dv_l1 < dv_valid) {
-        *reinterpret_cast<device float4 *>(
-            state + ulong(out_tg_col_base + dv_l1) * kKeyDim + sg * 32u + fn) =
-            float4(S10[h * 4u + 0u], S10[h * 4u + 1u], S10[h * 4u + 2u], S10[h * 4u + 3u]);
-        *reinterpret_cast<device float4 *>(
-            state + ulong(out_tg_col_base + dv_l1) * kKeyDim + sg * 32u + 16u + fn) =
-            float4(S11[h * 4u + 0u], S11[h * 4u + 1u], S11[h * 4u + 2u], S11[h * 4u + 3u]);
+        gdn_nax_store_state4(
+            state + ulong(out_tg_col_base + dv_l1) * kKeyDim + sg * 32u + fn,
+            float4(S10[h * 4u + 0u], S10[h * 4u + 1u], S10[h * 4u + 2u], S10[h * 4u + 3u]));
+        gdn_nax_store_state4(
+            state + ulong(out_tg_col_base + dv_l1) * kKeyDim + sg * 32u + 16u + fn,
+            float4(S11[h * 4u + 0u], S11[h * 4u + 1u], S11[h * 4u + 2u], S11[h * 4u + 3u]));
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // Coalesced float4 writeback of persistent register-resident state S00/S01 ONCE!
+  // Coalesced float4/half4 writeback of persistent register-resident state S00/S01 ONCE!
   #pragma clang loop unroll(full)
   for (uint h = 0u; h < 2u; ++h) {
     const uint dv_l0 = fm + h * 8u;
     if (dv_l0 < dv_valid) {
-      *reinterpret_cast<device float4 *>(
-          state + ulong(out_tg_col_base + dv_l0) * kKeyDim + sg * 32u + fn) =
-          float4(S00[h * 4u + 0u], S00[h * 4u + 1u], S00[h * 4u + 2u], S00[h * 4u + 3u]);
-      *reinterpret_cast<device float4 *>(
-          state + ulong(out_tg_col_base + dv_l0) * kKeyDim + sg * 32u + 16u + fn) =
-          float4(S01[h * 4u + 0u], S01[h * 4u + 1u], S01[h * 4u + 2u], S01[h * 4u + 3u]);
+      gdn_nax_store_state4(
+          state + ulong(out_tg_col_base + dv_l0) * kKeyDim + sg * 32u + fn,
+          float4(S00[h * 4u + 0u], S00[h * 4u + 1u], S00[h * 4u + 2u], S00[h * 4u + 3u]));
+      gdn_nax_store_state4(
+          state + ulong(out_tg_col_base + dv_l0) * kKeyDim + sg * 32u + 16u + fn,
+          float4(S01[h * 4u + 0u], S01[h * 4u + 1u], S01[h * 4u + 2u], S01[h * 4u + 3u]));
     }
   }
 }
 
-template <bool FuseConv, bool RoundConv = false>
+template <bool FuseConv, bool RoundConv = false, typename StateT = float>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_recurrence_dv16_flex_impl(
     device const bfloat *qkv_or_conv,
@@ -2683,7 +2712,7 @@ inline void gdn_chunk_recurrence_dv16_flex_impl(
     device const bfloat *history,
     device const bfloat *qk_ws,
     device const uchar *ctrl_ws,
-    device float *state,
+    device StateT *state,
     device bfloat *out_bf16,
     constant GdnChunkFlexParams &params,
     threadgroup GdnDv16TgStorage &tg_mem,
@@ -2710,13 +2739,14 @@ inline void gdn_chunk_recurrence_dv16_flex_impl(
     if (task != tg.x) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    gdn_chunk_recurrence_dv16_task<FuseConv, RoundConv>(
+    gdn_chunk_recurrence_dv16_task<FuseConv, RoundConv, GdnChunkFlexParams,
+                                   StateT>(
         qkv_or_conv, conv_weight, history, qk_ws, ctrl_ws, state, out_bf16,
         params, tg_mem, lane, sg, hv, dv0, dv_valid);
   }
 }
 
-template <bool FuseConv, bool RoundConv = false>
+template <bool FuseConv, bool RoundConv = false, typename StateT = float>
 GDN_NAX_ALWAYS_INLINE
 inline void gdn_chunk_recurrence_dv32_flex_impl(
     device const bfloat *qkv_or_conv,
@@ -2724,7 +2754,7 @@ inline void gdn_chunk_recurrence_dv32_flex_impl(
     device const bfloat *history,
     device const bfloat *qk_ws,
     device const uchar *ctrl_ws,
-    device float *state,
+    device StateT *state,
     device bfloat *out_bf16,
     constant GdnChunkFlexParams &params,
     threadgroup GdnDv32TgStorage &tg_mem,
@@ -2751,7 +2781,8 @@ inline void gdn_chunk_recurrence_dv32_flex_impl(
     if (task != tg.x) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    gdn_chunk_recurrence_dv32_task<FuseConv, RoundConv>(
+    gdn_chunk_recurrence_dv32_task<FuseConv, RoundConv, GdnChunkFlexParams,
+                                   StateT>(
         qkv_or_conv, conv_weight, history, qk_ws, ctrl_ws, state, out_bf16,
         params, tg_mem, lane, sg, hv, dv0, dv_valid);
   }
@@ -3332,4 +3363,211 @@ kernel void omlx_m5_gdn_chunk_recurrence_mega_f16_c64(
   gdn_chunk_recurrence_c64_impl<true, 2u>(
       qkv, conv_weight, history, qk_ws, ctrl_ws, state, z, norm_weight,
       nullptr, output_f16, params, tg_mem, lane, sg, tg);
+}
+
+// ============================================================================
+// Stage-3 Node P4a-2: IEEE FP16 State Storage (`half4` I/O + FP32 Register Acc)
+// ============================================================================
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_dv16_flex_c64_f16state(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *qk_ws [[buffer(1)]],
+    device const uchar *ctrl_ws [[buffer(2)]],
+    device half *state [[buffer(3)]],
+    device bfloat *recurrent [[buffer(4)]],
+    constant GdnChunkFlexParams &params [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv16TgStorage tg_mem;
+  gdn_chunk_recurrence_dv16_flex_impl<false, false, half>(
+      convolved, nullptr, nullptr, qk_ws, ctrl_ws, state, recurrent, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_conv_dv16_flex_c64_f16state(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device half *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkFlexParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv16TgStorage tg_mem;
+  gdn_chunk_recurrence_dv16_flex_impl<true, false, half>(
+      qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv16_flex_c64_f16state(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device half *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkFlexParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv16TgStorage tg_mem;
+  gdn_chunk_recurrence_dv16_flex_impl<true, true, half>(
+      qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_dv32_flex_c64_f16state(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *qk_ws [[buffer(1)]],
+    device const uchar *ctrl_ws [[buffer(2)]],
+    device half *state [[buffer(3)]],
+    device bfloat *recurrent [[buffer(4)]],
+    constant GdnChunkFlexParams &params [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  gdn_chunk_recurrence_dv32_flex_impl<false, false, half>(
+      convolved, nullptr, nullptr, qk_ws, ctrl_ws, state, recurrent, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_conv_dv32_flex_c64_f16state(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device half *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkFlexParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  gdn_chunk_recurrence_dv32_flex_impl<true, false, half>(
+      qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv32_flex_c64_f16state(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device half *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkFlexParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  gdn_chunk_recurrence_dv32_flex_impl<true, true, half>(
+      qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_dv64_c64_f16state(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *qk_ws [[buffer(1)]],
+    device const uchar *ctrl_ws [[buffer(2)]],
+    device half *state [[buffer(3)]],
+    device bfloat *recurrent [[buffer(4)]],
+    constant GdnChunkLayerParams &params [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.x >= params.value_heads || tg.y >= 2u || sg >= 4u ||
+      params.key_dim != kKeyDim || params.value_dim != kValDim ||
+      params.tokens == 0u) {
+    return;
+  }
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  #pragma clang loop unroll(disable)
+  for (uint half_s = 0u; half_s < 2u; ++half_s) {
+    if (half_s > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    gdn_chunk_recurrence_dv32_task<false, false, GdnChunkLayerParams, half>(
+        convolved, nullptr, nullptr, qk_ws, ctrl_ws, state, recurrent, params,
+        tg_mem, lane, sg, tg.x, (tg.y * 2u + half_s) * kDvSlice32, kDvSlice32);
+  }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_gdn_chunk_recurrence_conv_dv64_c64_f16state(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device half *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkMegaParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.x >= params.value_heads || tg.y >= 2u || sg >= 4u ||
+      params.key_dim != kKeyDim || params.value_dim != kValDim ||
+      params.tokens == 0u) {
+    return;
+  }
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  #pragma clang loop unroll(disable)
+  for (uint half_s = 0u; half_s < 2u; ++half_s) {
+    if (half_s > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    gdn_chunk_recurrence_dv32_task<true, false, GdnChunkMegaParams, half>(
+        qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+        tg_mem, lane, sg, tg.x, (tg.y * 2u + half_s) * kDvSlice32, kDvSlice32);
+  }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv64_c64_f16state(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *history [[buffer(2)]],
+    device const bfloat *qk_ws [[buffer(3)]],
+    device const uchar *ctrl_ws [[buffer(4)]],
+    device half *state [[buffer(5)]],
+    device bfloat *recurrent_out [[buffer(6)]],
+    constant GdnChunkMegaParams &params [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.x >= params.value_heads || tg.y >= 2u || sg >= 4u ||
+      params.key_dim != kKeyDim || params.value_dim != kValDim ||
+      params.tokens == 0u) {
+    return;
+  }
+  alignas(16) threadgroup GdnDv32TgStorage tg_mem;
+  #pragma clang loop unroll(disable)
+  for (uint half_s = 0u; half_s < 2u; ++half_s) {
+    if (half_s > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    gdn_chunk_recurrence_dv32_task<true, true, GdnChunkMegaParams, half>(
+        qkv, conv_weight, history, qk_ws, ctrl_ws, state, recurrent_out, params,
+        tg_mem, lane, sg, tg.x, (tg.y * 2u + half_s) * kDvSlice32, kDvSlice32);
+  }
 }

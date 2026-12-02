@@ -17,6 +17,23 @@ inline constexpr U32 kGdnChunkNaxCtrlStrideBytes = 17152U;
 inline constexpr U32 kGdnChunkNaxCtrlStrideFloats = 4288U;
 inline constexpr U32 kGdnChunkNaxDefaultMinTokens = 64U;
 
+// Opt-in IEEE FP16 (`half`) GDN recurrent state storage (`OMLX_M5_GDN_STATE_DTYPE=fp16`).
+// Default is `fp32` until 32K long-context promotion gate passes; BF16 is strictly banned.
+[[nodiscard]] inline bool gdn_state_fp16_enabled() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_GDN_STATE_DTYPE")) {
+    const std::string_view sv(env);
+    return sv == "fp16" || sv == "FP16" || sv == "f16" || sv == "F16" ||
+           sv == "half" || sv == "HALF";
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool gdn_state_is_fp16(Ref state0, U32 gv,
+                                            U32 key_dim) noexcept {
+  return state0.buffer != nullptr && gv > 0U && key_dim > 0U &&
+         state0.bytes == U64(gv) * U64(key_dim) * 2ULL;
+}
+
 [[nodiscard]] inline bool gdn_tb8_enabled() noexcept {
   if (const char *disable = std::getenv("OMLX_M5_DISABLE_GDN_TB8");
       disable && std::string_view(disable) == "1") {
@@ -94,7 +111,8 @@ gdn_effective_gpu_cores(U32 detected_gpu_cores) noexcept {
 [[nodiscard]] inline GdnStage2Schedule
 select_gdn_stage2_schedule(U32 value_heads, U32 gpu_cores = 80U,
                            U32 value_dim = 128U,
-                           bool qwen4_round_conv = false) noexcept {
+                           bool qwen4_round_conv = false,
+                           bool state_fp16 = false) noexcept {
   const U32 cores = gdn_effective_gpu_cores(gpu_cores);
   GdnStage2Schedule sched{};
 
@@ -103,10 +121,16 @@ select_gdn_stage2_schedule(U32 value_heads, U32 gpu_cores = 80U,
     const std::string_view sv(env);
     if (sv == "64") {
       sched.kernel_conv =
-          qwen4_round_conv
-              ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv64_c64"
-              : "omlx_m5_gdn_chunk_recurrence_conv_dv64_c64";
-      sched.kernel_noconv = "omlx_m5_gdn_chunk_recurrence_dv64_c64";
+          state_fp16
+              ? (qwen4_round_conv
+                     ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv64_c64_f16state"
+                     : "omlx_m5_gdn_chunk_recurrence_conv_dv64_c64_f16state")
+              : (qwen4_round_conv
+                     ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv64_c64"
+                     : "omlx_m5_gdn_chunk_recurrence_conv_dv64_c64");
+      sched.kernel_noconv =
+          state_fp16 ? "omlx_m5_gdn_chunk_recurrence_dv64_c64_f16state"
+                     : "omlx_m5_gdn_chunk_recurrence_dv64_c64";
       sched.slices_per_head = 2U;
       sched.total_tasks = value_heads * 2U;
       sched.launch_tgs = value_heads;
@@ -169,17 +193,31 @@ select_gdn_stage2_schedule(U32 value_heads, U32 gpu_cores = 80U,
     }
   }
 
-  sched.kernel_conv =
-      sched.use_dv16
-          ? (qwen4_round_conv
-                 ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv16_flex_c64"
-                 : "omlx_m5_gdn_chunk_recurrence_conv_dv16_flex_c64")
-          : (qwen4_round_conv
-                 ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv32_flex_c64"
-                 : "omlx_m5_gdn_chunk_recurrence_conv_dv32_flex_c64");
-  sched.kernel_noconv = sched.use_dv16
-                            ? "omlx_m5_gdn_chunk_recurrence_dv16_flex_c64"
-                            : "omlx_m5_gdn_chunk_recurrence_dv32_flex_c64";
+  if (state_fp16) {
+    sched.kernel_conv =
+        sched.use_dv16
+            ? (qwen4_round_conv
+                   ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv16_flex_c64_f16state"
+                   : "omlx_m5_gdn_chunk_recurrence_conv_dv16_flex_c64_f16state")
+            : (qwen4_round_conv
+                   ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv32_flex_c64_f16state"
+                   : "omlx_m5_gdn_chunk_recurrence_conv_dv32_flex_c64_f16state");
+    sched.kernel_noconv =
+        sched.use_dv16 ? "omlx_m5_gdn_chunk_recurrence_dv16_flex_c64_f16state"
+                       : "omlx_m5_gdn_chunk_recurrence_dv32_flex_c64_f16state";
+  } else {
+    sched.kernel_conv =
+        sched.use_dv16
+            ? (qwen4_round_conv
+                   ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv16_flex_c64"
+                   : "omlx_m5_gdn_chunk_recurrence_conv_dv16_flex_c64")
+            : (qwen4_round_conv
+                   ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv32_flex_c64"
+                   : "omlx_m5_gdn_chunk_recurrence_conv_dv32_flex_c64");
+    sched.kernel_noconv = sched.use_dv16
+                              ? "omlx_m5_gdn_chunk_recurrence_dv16_flex_c64"
+                              : "omlx_m5_gdn_chunk_recurrence_dv32_flex_c64";
+  }
   sched.total_tasks = value_heads * sched.slices_per_head;
   sched.launch_tgs = sched.total_tasks;
   if (const char *pers = std::getenv("OMLX_M5_GDN_STAGE2_PERSISTENT");
@@ -330,21 +368,31 @@ inline void emit_gdn_recurrent_verify(
     Encoder &e, U32 gv, U32 key_dim, U32 value_dim, Ref convolved, Ref a, Ref b,
     Ref a_log, Ref dt_bias, Ref state0, Ref recurrent, Ref replay_keys,
     Ref replay_decays, Ref replay_deltas,
-    const std::vector<std::byte> &params, bool qwen4_l2 = false) {
+    const std::vector<std::byte> &params, bool qwen4_l2 = false,
+    bool state_fp16 = false) {
+  const bool use_f16_state = state_fp16 || gdn_state_is_fp16(state0, gv, key_dim);
   if (key_dim == 128U && (value_dim % 4U) == 0U && (gv % 4U) == 0U) {
+    const char *fn =
+        use_f16_state
+            ? (qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_record_4row_f16state"
+                        : "omlx_m5_gdn_recurrent_record_4row_f16state")
+            : (qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_record_4row"
+                        : "omlx_m5_gdn_recurrent_record_4row");
     auto &rec = e.emit(
-        "gdn_layer",
-        qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_record_4row"
-                 : "omlx_m5_gdn_recurrent_record_4row",
+        "gdn_layer", fn,
         {.width = 32, .height = gv / 4U}, {.width = 32},
         {convolved, a, b, a_log, dt_bias, state0, recurrent, replay_keys,
          replay_decays, replay_deltas});
     e.dynamic(rec, 10, params, 6);
   } else {
+    const char *fn =
+        use_f16_state
+            ? (qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_record_f16state"
+                        : "omlx_m5_gdn_recurrent_record_f16state")
+            : (qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_record"
+                        : "omlx_m5_gdn_recurrent_record");
     auto &rec = e.emit(
-        "gdn_layer",
-        qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_record"
-                 : "omlx_m5_gdn_recurrent_record",
+        "gdn_layer", fn,
         {.width = 32, .height = gv}, {.width = 32},
         {convolved, a, b, a_log, dt_bias, state0, recurrent, replay_keys,
          replay_decays, replay_deltas});
@@ -352,7 +400,7 @@ inline void emit_gdn_recurrent_verify(
   }
 }
 
-// Monolithic Tier-1 GDN Prefill Subgraph (`C = 64`, `BF16-NAX + FP32-State`):
+// Monolithic Tier-1 GDN Prefill Subgraph (`C = 64`, `BF16-NAX + FP32/FP16-State`):
 // Fuses causal Conv1D+SiLU(qkv, history) + shared-key-head Q/K norm & NAX solve +
 // register-resident [128 x 128] FP32 recurrence + in-SRAM 0-ULP RMSNorm_128 * SiLU/Sigmoid(z)
 // -> BF16 (`mixer`) or FP16 (`f16_scratch` + tail pad) or A8 (`qa/sa/ra`), eliminating
@@ -369,7 +417,7 @@ inline void emit_gdn_recurrent_verify(
     Ref a4_codes = {}, Ref a4_scales = {}, U32 a4_mp = 0U,
     bool a4_write_bf16 = false, bool a8_fwht64 = false,
     bool a8_skip_ra = false, bool qwen4_l2 = false,
-    bool sigmoid_gate = false) {
+    bool sigmoid_gate = false, bool state_fp16 = false) {
   if (!allow_chunk_nax || gdn_chunk_ws.buffer == nullptr ||
       !gdn_chunk_nax_enabled() || capacity < gdn_chunk_nax_min_tokens() ||
       key_dim != 128U || value_dim != 128U || key_heads == 0U ||
@@ -377,6 +425,7 @@ inline void emit_gdn_recurrent_verify(
       gv != value_heads * value_dim) {
     return false;
   }
+  const bool use_f16_state = state_fp16 || gdn_state_is_fp16(state0, gv, key_dim);
   const auto ws =
       gdn_chunk_nax_workspace_layout(capacity, key_heads, value_heads);
   if (ws.total_bytes > gdn_chunk_ws.bytes) {
@@ -398,7 +447,8 @@ inline void emit_gdn_recurrent_verify(
   e.dynamic(prep, 9, mega_params_9w, tok_word);
 
   const auto sched = select_gdn_stage2_schedule(value_heads, gpu_cores,
-                                                value_dim, qwen4_l2);
+                                                value_dim, qwen4_l2,
+                                                use_f16_state);
   if (sched.use_legacy_dv64) {
     auto &rec = e.emit(
         "gdn_chunk_nax", sched.kernel_conv,
@@ -471,28 +521,33 @@ inline void emit_gdn_recurrent_verify(
   e.dynamic(commit_hist, 2, params_8w, tok_word);
 
   e.profile.gdn_numeric_contract_id =
-      use_w4a4_stage3 ? "gdn.chunk64_bf16_nax.f32_state.mega_a4_v1"
-      : use_w4a8_stage3 ? "gdn.chunk64_bf16_nax.f32_state.mega_a8_v1"
-                        : "gdn.chunk64_bf16_nax.f32_state.mega_v1";
+      use_f16_state
+          ? (use_w4a4_stage3 ? "gdn.chunk64_bf16_nax.f16_state.mega_a4_v1"
+             : use_w4a8_stage3 ? "gdn.chunk64_bf16_nax.f16_state.mega_a8_v1"
+                               : "gdn.chunk64_bf16_nax.f16_state.mega_v1")
+          : (use_w4a4_stage3 ? "gdn.chunk64_bf16_nax.f32_state.mega_a4_v1"
+             : use_w4a8_stage3 ? "gdn.chunk64_bf16_nax.f32_state.mega_a8_v1"
+                               : "gdn.chunk64_bf16_nax.f32_state.mega_v1");
   return true;
 }
 
 // Emits standalone GDN forward/prefill recurrence (given pre-convolved QKV):
 // - When `allow_chunk_nax` is true, `capacity >= gdn_chunk_nax_min_tokens()`
 //   (default 64), and `key_dim == 128 && value_dim == 128`: emits two-stage
-//   C=64 BF16-NAX + FP32-state GDN prefill (`omlx_m5_[qwen4_]gdn_chunk_prepare_c64` +
-//   `omlx_m5_gdn_chunk_recurrence_*_c64`).
+//   C=64 BF16-NAX + FP32/FP16-state GDN prefill (`omlx_m5_[qwen4_]gdn_chunk_prepare_c64` +
+//   `omlx_m5_gdn_chunk_recurrence_*_c64[_f16state]`).
 // - Else when `capacity >= tb8_min_tokens` (default 8) and `key_dim == 128` and
 //   `(value_dim % 16) == 0`: emits exact-recurrence threadgroup-staged `TB=8`
-//   `omlx_m5_[qwen4_]gdn_recurrent_tb8` (0 ULP bit-identical to scalar).
-// - Otherwise: emits `omlx_m5_[qwen4_]gdn_recurrent`.
+//   `omlx_m5_[qwen4_]gdn_recurrent_tb8[_f16state]` (0 ULP bit-identical to scalar).
+// - Otherwise: emits `omlx_m5_[qwen4_]gdn_recurrent[_f16state]`.
 inline void emit_gdn_recurrent_forward(
     Encoder &e, U32 capacity, U32 gv, U32 key_dim, U32 value_dim, Ref convolved,
     Ref a, Ref b, Ref a_log, Ref dt_bias, Ref state0, Ref recurrent,
     const std::vector<std::byte> &params, U32 tb8_min_tokens = 8U,
     Ref gdn_chunk_ws = {}, bool allow_chunk_nax = false, U32 key_heads = 0U,
     U32 value_heads = 0U, bool dynamic_tokens = true, U32 gpu_cores = 80U,
-    bool qwen4_l2 = false) {
+    bool qwen4_l2 = false, bool state_fp16 = false) {
+  const bool use_f16_state = state_fp16 || gdn_state_is_fp16(state0, gv, key_dim);
   const std::optional<U32> tok_word =
       dynamic_tokens ? std::optional<U32>{6U} : std::optional<U32>{};
   if (allow_chunk_nax && gdn_chunk_ws.buffer != nullptr &&
@@ -516,8 +571,9 @@ inline void emit_gdn_recurrent_forward(
         {.width = 128U},
         {convolved, a, b, a_log, dt_bias, qk_ref, ctrl_ref});
     e.dynamic(prep, 7, params, tok_word);
-    const auto sched =
-        select_gdn_stage2_schedule(value_heads, gpu_cores, value_dim);
+    const auto sched = select_gdn_stage2_schedule(
+        value_heads, gpu_cores, value_dim, /*qwen4_round_conv=*/false,
+        use_f16_state);
     if (sched.use_legacy_dv64) {
       auto &rec = e.emit(
           "gdn_chunk_nax", sched.kernel_noconv,
@@ -534,22 +590,32 @@ inline void emit_gdn_recurrent_forward(
       e.dynamic(rec, 5, std::move(flex_params), tok_word);
     }
     e.profile.gdn_numeric_contract_id =
-        "gdn.chunk64_bf16_nax.f32_state.conv_bf16.v1";
+        use_f16_state ? "gdn.chunk64_bf16_nax.f16_state.conv_bf16.v1"
+                      : "gdn.chunk64_bf16_nax.f32_state.conv_bf16.v1";
     return;
   }
   if (capacity >= tb8_min_tokens && key_dim == 128U &&
       (value_dim % 16U) == 0U && (gv % 16U) == 0U && gdn_tb8_enabled()) {
+    const char *fn =
+        use_f16_state
+            ? (qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_tb8_f16state"
+                        : "omlx_m5_gdn_recurrent_tb8_f16state")
+            : (qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_tb8"
+                        : "omlx_m5_gdn_recurrent_tb8");
     auto &rec = e.emit(
-        "gdn_layer",
-        qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_tb8"
-                 : "omlx_m5_gdn_recurrent_tb8",
+        "gdn_layer", fn,
         {.width = 128, .height = gv / 16U}, {.width = 128},
         {convolved, a, b, a_log, dt_bias, state0, recurrent});
     e.dynamic(rec, 7, params, tok_word);
   } else {
+    const char *fn =
+        use_f16_state
+            ? (qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent_f16state"
+                        : "omlx_m5_gdn_recurrent_f16state")
+            : (qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent"
+                        : "omlx_m5_gdn_recurrent");
     auto &rec = e.emit(
-        "gdn_layer",
-        qwen4_l2 ? "omlx_m5_qwen4_gdn_recurrent" : "omlx_m5_gdn_recurrent",
+        "gdn_layer", fn,
         {.width = 32, .height = gv}, {.width = 32},
         {convolved, a, b, a_log, dt_bias, state0, recurrent});
     e.dynamic(rec, 7, params, tok_word);
