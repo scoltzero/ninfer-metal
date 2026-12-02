@@ -2013,88 +2013,49 @@ __attribute__((always_inline)) inline void qsa_index_radix_scan_step(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// Single-SG (0-barrier) exact `tg_rem`-th largest resolver over `<= 128`
-// survivor keys in `tg_cand_val[0..tg_cnt-1]` sharing top `(32 - match_shift)`
-// bits `match_prefix`. Writes exact `(thr_key, need_tie, total_eq)` to
-// `tg_meta[1..3]`. Uses pure scalar registers (0 stack allocas).
-__attribute__((always_inline)) inline void qsa_index_resolve_cand128_sg0(threadgroup const uint *tg_cand_val,
-                                          threadgroup uint *tg_meta,
-                                          uint match_prefix, uint match_shift,
-                                          uint tg_cnt, uint tg_rem, uint lane,
-                                          uint sg) {
-  if (sg == 0u) {
-    bool a0 = (lane + 0u < tg_cnt);
-    bool a1 = (lane + 32u < tg_cnt);
-    bool a2 = (lane + 64u < tg_cnt);
-    bool a3 = (lane + 96u < tg_cnt);
-    const uint v0 = a0 ? tg_cand_val[lane + 0u] : 0u;
-    const uint v1 = a1 ? tg_cand_val[lane + 32u] : 0u;
-    const uint v2 = a2 ? tg_cand_val[lane + 64u] : 0u;
-    const uint v3 = a3 ? tg_cand_val[lane + 96u] : 0u;
-    uint r = tg_rem;
-    uint lo_bits = 0u;
-    for (int bit = int(match_shift) - 1; bit >= 0; --bit) {
-      const uint mask = 1u << uint(bit);
-      const bool b0 = a0 && ((v0 & mask) != 0u);
-      const bool b1 = a1 && ((v1 & mask) != 0u);
-      const bool b2 = a2 && ((v2 & mask) != 0u);
-      const bool b3 = a3 && ((v3 & mask) != 0u);
-      const uint ones = simd_sum(uint(b0) + uint(b1) + uint(b2) + uint(b3));
-      if (ones >= r) {
-        lo_bits |= mask;
-        a0 = b0;
-        a1 = b1;
-        a2 = b2;
-        a3 = b3;
-      } else {
-        r -= ones;
-        a0 = a0 && !b0;
-        a1 = a1 && !b1;
-        a2 = a2 && !b2;
-        a3 = a3 && !b3;
-      }
-    }
-    const uint total_eq = simd_sum(uint(a0) + uint(a1) + uint(a2) + uint(a3));
-    if (lane == 0u) {
-      tg_meta[1] = (match_prefix << match_shift) | lo_bits;
-      tg_meta[2] = r;
-      tg_meta[3] = total_eq;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-__attribute__((always_inline)) inline uint4 qsa_index_load_chunk4(device atomic_uint *row_u32, uint b0,
-                                   uint count, thread uint &local_exact_zero) {
+// Coalesced device-coherent 128-bit `uint4` load (`@air.load.device_coherent.v4i32`)
+// over post-fence `scores_u32` (16B-aligned fast path covers 100% of T=1 and
+// aligned-max_blocks dispatches; falls back safely if an unaligned multi-token
+// row occurs). Avoids both 4x scalar atomic load overhead AND stale L1 reads!
+__attribute__((always_inline)) inline uint4 qsa_index_load_u4_plain(
+    device const coherent(device) uint *row_plain, bool aligned16, uint b0,
+    uint count) {
   if (b0 + 4u <= count) {
-    const uint k0 =
-        atomic_load_explicit(&row_u32[b0 + 0u], memory_order_relaxed);
-    const uint k1 =
-        atomic_load_explicit(&row_u32[b0 + 1u], memory_order_relaxed);
-    const uint k2 =
-        atomic_load_explicit(&row_u32[b0 + 2u], memory_order_relaxed);
-    const uint k3 =
-        atomic_load_explicit(&row_u32[b0 + 3u], memory_order_relaxed);
-    local_exact_zero +=
-        uint(k0 == 0u) + uint(k1 == 0u) + uint(k2 == 0u) + uint(k3 == 0u);
-    return uint4(k0, k1, k2, k3);
+    if (aligned16) {
+      return *reinterpret_cast<device const coherent(device) uint4 *>(
+          row_plain + b0);
+    }
+    return uint4(row_plain[b0 + 0u], row_plain[b0 + 1u], row_plain[b0 + 2u],
+                 row_plain[b0 + 3u]);
   }
   uint4 v(0u);
-  if (b0 + 0u < count) {
-    v.x = atomic_load_explicit(&row_u32[b0 + 0u], memory_order_relaxed);
-    local_exact_zero += uint(v.x == 0u);
-  }
-  if (b0 + 1u < count) {
-    v.y = atomic_load_explicit(&row_u32[b0 + 1u], memory_order_relaxed);
-    local_exact_zero += uint(v.y == 0u);
-  }
-  if (b0 + 2u < count) {
-    v.z = atomic_load_explicit(&row_u32[b0 + 2u], memory_order_relaxed);
-    local_exact_zero += uint(v.z == 0u);
-  }
-  if (b0 + 3u < count) {
-    v.w = atomic_load_explicit(&row_u32[b0 + 3u], memory_order_relaxed);
-    local_exact_zero += uint(v.w == 0u);
+  if (b0 + 0u < count)
+    v.x = row_plain[b0 + 0u];
+  if (b0 + 1u < count)
+    v.y = row_plain[b0 + 1u];
+  if (b0 + 2u < count)
+    v.z = row_plain[b0 + 2u];
+  if (b0 + 3u < count)
+    v.w = row_plain[b0 + 3u];
+  return v;
+}
+
+__attribute__((always_inline)) inline uint4 qsa_index_load_chunk4(
+    device const coherent(device) uint *row_plain, bool aligned16, uint b0,
+    uint count, thread uint &local_exact_zero) {
+  const uint4 v = qsa_index_load_u4_plain(row_plain, aligned16, b0, count);
+  if (b0 + 4u <= count) {
+    local_exact_zero += uint(v.x == 0u) + uint(v.y == 0u) + uint(v.z == 0u) +
+                        uint(v.w == 0u);
+  } else {
+    if (b0 + 0u < count)
+      local_exact_zero += uint(v.x == 0u);
+    if (b0 + 1u < count)
+      local_exact_zero += uint(v.y == 0u);
+    if (b0 + 2u < count)
+      local_exact_zero += uint(v.z == 0u);
+    if (b0 + 3u < count)
+      local_exact_zero += uint(v.w == 0u);
   }
   return v;
 }
@@ -2142,35 +2103,6 @@ __attribute__((always_inline)) inline void qsa_index_hist_filtered_chunk4(
   if (b0 + 3u < count && (v.w >> prev_shift) == prev)
     atomic_fetch_add_explicit(&hist_banks[0][(v.w >> shift) & 255u], 1u,
                               memory_order_relaxed);
-}
-
-__attribute__((always_inline)) inline void qsa_index_collect_cand128_chunk4(
-    uint4 v, uint b0, uint count, uint match_prefix, uint match_shift,
-    threadgroup uint *tg_cand_val, threadgroup atomic_uint &tg_cand_cnt) {
-  if (b0 + 0u < count && (v.x >> match_shift) == match_prefix) {
-    const uint pos =
-        atomic_fetch_add_explicit(&tg_cand_cnt, 1u, memory_order_relaxed);
-    if (pos < 128u)
-      tg_cand_val[pos] = v.x;
-  }
-  if (b0 + 1u < count && (v.y >> match_shift) == match_prefix) {
-    const uint pos =
-        atomic_fetch_add_explicit(&tg_cand_cnt, 1u, memory_order_relaxed);
-    if (pos < 128u)
-      tg_cand_val[pos] = v.y;
-  }
-  if (b0 + 2u < count && (v.z >> match_shift) == match_prefix) {
-    const uint pos =
-        atomic_fetch_add_explicit(&tg_cand_cnt, 1u, memory_order_relaxed);
-    if (pos < 128u)
-      tg_cand_val[pos] = v.z;
-  }
-  if (b0 + 3u < count && (v.w >> match_shift) == match_prefix) {
-    const uint pos =
-        atomic_fetch_add_explicit(&tg_cand_cnt, 1u, memory_order_relaxed);
-    if (pos < 128u)
-      tg_cand_val[pos] = v.w;
-  }
 }
 
 __attribute__((always_inline)) inline void qsa_index_compact_chunk4(
@@ -2250,8 +2182,9 @@ __attribute__((always_inline)) inline uint qsa_index_count_eq4(
          uint(b0 + 3u < count && v.w == target);
 }
 
-// Fast 100% bit-exact register-resident `uint4` 2-pass early-exit top-K
-// selector over coherent `device atomic_uint *row_u32` (0 stack allocas!).
+// Fast 100% bit-exact register-resident 128-bit `uint4` parallel radix top-K
+// selector over post-fence `device atomic_uint *row_u32` (0 stack allocas,
+// 8/8 SGs active on every pass, early exit on exact-zero/lo0/cnt==rem!).
 __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
     device atomic_uint *row_u32, device uint *sel_out, uint count, uint topk,
     bool use_fast_select, threadgroup atomic_uint (&hist_banks)[4][256],
@@ -2259,6 +2192,12 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
     threadgroup uint (&sg_totals)[2][8], threadgroup uint (&sg_offsets)[2][8],
     threadgroup uint *tg_meta, uint tid, uint lane, uint sg) {
   const uint bank = sg & 3u;
+  // Grid-level seq_cst acquire fence has already completed prior to entry;
+  // read via device-coherent 128-bit `uint4` loads (`coherent(device)`) so
+  // Apple AGX bypasses stale non-coherent L1 while keeping 4x load width!
+  device const coherent(device) uint *row_plain =
+      reinterpret_cast<device const coherent(device) uint *>(row_u32);
+  const bool aligned16 = ((reinterpret_cast<ulong>(row_plain) & 15ul) == 0ul);
 
   if (use_fast_select && count <= 4096u) {
     atomic_store_explicit(&hist_banks[0][tid], 0u, memory_order_relaxed);
@@ -2273,26 +2212,26 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
       tg_meta[5] = 0u;
     }
 
-    // 4 explicit uint4 registers (16 GPRs, 0 stack allocas!).
+    // 4 explicit uint4 registers (16 GPRs, 0 stack allocas, 1x coalesced load!).
     const uint n_chunks = (count + 1023u) >> 10u;
     uint local_exact_zero = 0u;
-    const uint4 kv0 =
-        qsa_index_load_chunk4(row_u32, 0u + tid * 4u, count, local_exact_zero);
-    const uint4 kv1 =
-        (n_chunks > 1u)
-            ? qsa_index_load_chunk4(row_u32, 1024u + tid * 4u, count,
-                                    local_exact_zero)
-            : uint4(0u);
-    const uint4 kv2 =
-        (n_chunks > 2u)
-            ? qsa_index_load_chunk4(row_u32, 2048u + tid * 4u, count,
-                                    local_exact_zero)
-            : uint4(0u);
-    const uint4 kv3 =
-        (n_chunks > 3u)
-            ? qsa_index_load_chunk4(row_u32, 3072u + tid * 4u, count,
-                                    local_exact_zero)
-            : uint4(0u);
+    const uint4 kv0 = qsa_index_load_chunk4(row_plain, aligned16, 0u + tid * 4u,
+                                            count, local_exact_zero);
+    const uint4 kv1 = (n_chunks > 1u)
+                          ? qsa_index_load_chunk4(row_plain, aligned16,
+                                                  1024u + tid * 4u, count,
+                                                  local_exact_zero)
+                          : uint4(0u);
+    const uint4 kv2 = (n_chunks > 2u)
+                          ? qsa_index_load_chunk4(row_plain, aligned16,
+                                                  2048u + tid * 4u, count,
+                                                  local_exact_zero)
+                          : uint4(0u);
+    const uint4 kv3 = (n_chunks > 3u)
+                          ? qsa_index_load_chunk4(row_plain, aligned16,
+                                                  3072u + tid * 4u, count,
+                                                  local_exact_zero)
+                          : uint4(0u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Pass 0 (bits 31..24) purely from registers.
@@ -2342,28 +2281,7 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
       }
     }
 
-    if (!resolved && cnt0 <= 128u) {
-      if (tid == 0u)
-        atomic_store_explicit(&tg_cand_cnt, 0u, memory_order_relaxed);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      qsa_index_collect_cand128_chunk4(kv0, 0u + tid * 4u, count, b0_dig, 24u,
-                                       tg_cand_val, tg_cand_cnt);
-      if (n_chunks > 1u)
-        qsa_index_collect_cand128_chunk4(kv1, 1024u + tid * 4u, count, b0_dig,
-                                         24u, tg_cand_val, tg_cand_cnt);
-      if (n_chunks > 2u)
-        qsa_index_collect_cand128_chunk4(kv2, 2048u + tid * 4u, count, b0_dig,
-                                         24u, tg_cand_val, tg_cand_cnt);
-      if (n_chunks > 3u)
-        qsa_index_collect_cand128_chunk4(kv3, 3072u + tid * 4u, count, b0_dig,
-                                         24u, tg_cand_val, tg_cand_cnt);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      qsa_index_resolve_cand128_sg0(tg_cand_val, tg_meta, b0_dig, 24u, cnt0,
-                                    rem0, lane, sg);
-      resolved = true;
-    }
-
-    // Pass 1 (bits 23..16) purely from registers.
+    // Pass 1 (bits 23..16) purely from registers (all 8 SGs active!).
     if (!resolved) {
       atomic_store_explicit(&hist_banks[0][tid], 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2393,29 +2311,7 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
           tg_meta[3] = rem1;
         }
         resolved = true;
-      } else if (cnt1 <= 128u) {
-        if (tid == 0u)
-          atomic_store_explicit(&tg_cand_cnt, 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        qsa_index_collect_cand128_chunk4(kv0, 0u + tid * 4u, count, prefix16,
-                                         16u, tg_cand_val, tg_cand_cnt);
-        if (n_chunks > 1u)
-          qsa_index_collect_cand128_chunk4(kv1, 1024u + tid * 4u, count,
-                                           prefix16, 16u, tg_cand_val,
-                                           tg_cand_cnt);
-        if (n_chunks > 2u)
-          qsa_index_collect_cand128_chunk4(kv2, 2048u + tid * 4u, count,
-                                           prefix16, 16u, tg_cand_val,
-                                           tg_cand_cnt);
-        if (n_chunks > 3u)
-          qsa_index_collect_cand128_chunk4(kv3, 3072u + tid * 4u, count,
-                                           prefix16, 16u, tg_cand_val,
-                                           tg_cand_cnt);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        qsa_index_resolve_cand128_sg0(tg_cand_val, tg_meta, prefix16, 16u, cnt1,
-                                      rem1, lane, sg);
-        resolved = true;
-      } else {
+      } else if (cnt1 > 128u) {
         const uint target = prefix16 << 16u;
         uint local_lo0 = qsa_index_count_eq4(kv0, 0u + tid * 4u, count, target);
         if (n_chunks > 1u)
@@ -2450,29 +2346,59 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
       }
     }
 
-    // Fallback Passes 2 & 3 purely from registers.
+    // Pass 2 (bits 15..8) purely from registers (8/8 SGs parallel, zero scatter!).
+    // Early-exits when `cnt2 == rem2` (catches `cnt2 == 1` on peaked real scores,
+    // skipping Pass 3 completely!).
     if (!resolved) {
-      for (uint pass = 2u; pass < 4u; ++pass) {
-        const uint shift = 24u - pass * 8u;
-        const uint prev_shift = shift + 8u;
-        const uint prev = tg_meta[1];
-        atomic_store_explicit(&hist_banks[0][tid], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        qsa_index_hist_filtered_chunk4(kv0, 0u + tid * 4u, count, prev,
-                                       prev_shift, shift, hist_banks);
-        if (n_chunks > 1u)
-          qsa_index_hist_filtered_chunk4(kv1, 1024u + tid * 4u, count, prev,
-                                         prev_shift, shift, hist_banks);
-        if (n_chunks > 2u)
-          qsa_index_hist_filtered_chunk4(kv2, 2048u + tid * 4u, count, prev,
-                                         prev_shift, shift, hist_banks);
-        if (n_chunks > 3u)
-          qsa_index_hist_filtered_chunk4(kv3, 3072u + tid * 4u, count, prev,
-                                         prev_shift, shift, hist_banks);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        qsa_index_radix_scan_step(hist_banks, sg_totals, sg_offsets, tg_meta,
-                                  false, prev, tid, lane, sg);
+      const uint prefix16 = tg_meta[1];
+      atomic_store_explicit(&hist_banks[0][tid], 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      qsa_index_hist_filtered_chunk4(kv0, 0u + tid * 4u, count, prefix16, 16u,
+                                     8u, hist_banks);
+      if (n_chunks > 1u)
+        qsa_index_hist_filtered_chunk4(kv1, 1024u + tid * 4u, count, prefix16,
+                                       16u, 8u, hist_banks);
+      if (n_chunks > 2u)
+        qsa_index_hist_filtered_chunk4(kv2, 2048u + tid * 4u, count, prefix16,
+                                       16u, 8u, hist_banks);
+      if (n_chunks > 3u)
+        qsa_index_hist_filtered_chunk4(kv3, 3072u + tid * 4u, count, prefix16,
+                                       16u, 8u, hist_banks);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      qsa_index_radix_scan_step(hist_banks, sg_totals, sg_offsets, tg_meta,
+                                false, prefix16, tid, lane, sg);
+      const uint prefix24 = tg_meta[1];
+      const uint rem2 = tg_meta[2];
+      const uint cnt2 = tg_meta[4];
+      if (cnt2 == rem2) {
+        if (tid == 0u) {
+          tg_meta[1] = prefix24 << 8u;
+          tg_meta[2] = rem2;
+          tg_meta[3] = rem2;
+        }
+        resolved = true;
       }
+    }
+
+    // Pass 3 (bits 7..0) purely from registers (only on rare 24-bit prefix ties).
+    if (!resolved) {
+      const uint prefix24 = tg_meta[1];
+      atomic_store_explicit(&hist_banks[0][tid], 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      qsa_index_hist_filtered_chunk4(kv0, 0u + tid * 4u, count, prefix24, 8u,
+                                     0u, hist_banks);
+      if (n_chunks > 1u)
+        qsa_index_hist_filtered_chunk4(kv1, 1024u + tid * 4u, count, prefix24,
+                                       8u, 0u, hist_banks);
+      if (n_chunks > 2u)
+        qsa_index_hist_filtered_chunk4(kv2, 2048u + tid * 4u, count, prefix24,
+                                       8u, 0u, hist_banks);
+      if (n_chunks > 3u)
+        qsa_index_hist_filtered_chunk4(kv3, 3072u + tid * 4u, count, prefix24,
+                                       8u, 0u, hist_banks);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      qsa_index_radix_scan_step(hist_banks, sg_totals, sg_offsets, tg_meta,
+                                false, prefix24, tid, lane, sg);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2518,33 +2444,25 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (use_fast_select) {
-    // Pass 0 (bits 31..24) with coalesced 4-element-per-thread loads + zero count.
+    // Pass 0 (bits 31..24) with coalesced 128-bit uint4 loads + zero count.
     uint local_exact_zero = 0u;
     for (uint b4 = tid; b4 < count4; b4 += 256u) {
-      const uint base = b4 << 2u;
-      const uint k0 =
-          atomic_load_explicit(&row_u32[base + 0u], memory_order_relaxed);
-      const uint k1 =
-          atomic_load_explicit(&row_u32[base + 1u], memory_order_relaxed);
-      const uint k2 =
-          atomic_load_explicit(&row_u32[base + 2u], memory_order_relaxed);
-      const uint k3 =
-          atomic_load_explicit(&row_u32[base + 3u], memory_order_relaxed);
-      local_exact_zero +=
-          uint(k0 == 0u) + uint(k1 == 0u) + uint(k2 == 0u) + uint(k3 == 0u);
-      atomic_fetch_add_explicit(&hist_banks[bank][(k0 >> 24u) & 255u], 1u,
+      const uint4 kv =
+          qsa_index_load_u4_plain(row_plain, aligned16, b4 << 2u, count);
+      local_exact_zero += uint(kv.x == 0u) + uint(kv.y == 0u) +
+                          uint(kv.z == 0u) + uint(kv.w == 0u);
+      atomic_fetch_add_explicit(&hist_banks[bank][(kv.x >> 24u) & 255u], 1u,
                                 memory_order_relaxed);
-      atomic_fetch_add_explicit(&hist_banks[bank][(k1 >> 24u) & 255u], 1u,
+      atomic_fetch_add_explicit(&hist_banks[bank][(kv.y >> 24u) & 255u], 1u,
                                 memory_order_relaxed);
-      atomic_fetch_add_explicit(&hist_banks[bank][(k2 >> 24u) & 255u], 1u,
+      atomic_fetch_add_explicit(&hist_banks[bank][(kv.z >> 24u) & 255u], 1u,
                                 memory_order_relaxed);
-      atomic_fetch_add_explicit(&hist_banks[bank][(k3 >> 24u) & 255u], 1u,
+      atomic_fetch_add_explicit(&hist_banks[bank][(kv.w >> 24u) & 255u], 1u,
                                 memory_order_relaxed);
     }
     const uint tail_b = (count4 << 2u) + tid;
     if (tail_b < count) {
-      const uint key =
-          atomic_load_explicit(&row_u32[tail_b], memory_order_relaxed);
+      const uint key = row_plain[tail_b];
       local_exact_zero += uint(key == 0u);
       atomic_fetch_add_explicit(&hist_banks[bank][(key >> 24u) & 255u], 1u,
                                 memory_order_relaxed);
@@ -2600,59 +2518,51 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       for (uint b4 = tid; b4 < count4; b4 += 256u) {
-        const uint base = b4 << 2u;
-        const uint k0 =
-            atomic_load_explicit(&row_u32[base + 0u], memory_order_relaxed);
-        const uint k1 =
-            atomic_load_explicit(&row_u32[base + 1u], memory_order_relaxed);
-        const uint k2 =
-            atomic_load_explicit(&row_u32[base + 2u], memory_order_relaxed);
-        const uint k3 =
-            atomic_load_explicit(&row_u32[base + 3u], memory_order_relaxed);
-        if ((k0 >> 24u) == b0_dig) {
-          atomic_fetch_add_explicit(&hist_banks[0][(k0 >> 16u) & 255u], 1u,
+        const uint4 kv =
+            qsa_index_load_u4_plain(row_plain, aligned16, b4 << 2u, count);
+        if ((kv.x >> 24u) == b0_dig) {
+          atomic_fetch_add_explicit(&hist_banks[0][(kv.x >> 16u) & 255u], 1u,
                                     memory_order_relaxed);
           if (collect_p1) {
             const uint pos = atomic_fetch_add_explicit(&tg_cand_cnt, 1u,
                                                        memory_order_relaxed);
             if (pos < 512u)
-              tg_cand_val[pos] = k0;
+              tg_cand_val[pos] = kv.x;
           }
         }
-        if ((k1 >> 24u) == b0_dig) {
-          atomic_fetch_add_explicit(&hist_banks[0][(k1 >> 16u) & 255u], 1u,
+        if ((kv.y >> 24u) == b0_dig) {
+          atomic_fetch_add_explicit(&hist_banks[0][(kv.y >> 16u) & 255u], 1u,
                                     memory_order_relaxed);
           if (collect_p1) {
             const uint pos = atomic_fetch_add_explicit(&tg_cand_cnt, 1u,
                                                        memory_order_relaxed);
             if (pos < 512u)
-              tg_cand_val[pos] = k1;
+              tg_cand_val[pos] = kv.y;
           }
         }
-        if ((k2 >> 24u) == b0_dig) {
-          atomic_fetch_add_explicit(&hist_banks[0][(k2 >> 16u) & 255u], 1u,
+        if ((kv.z >> 24u) == b0_dig) {
+          atomic_fetch_add_explicit(&hist_banks[0][(kv.z >> 16u) & 255u], 1u,
                                     memory_order_relaxed);
           if (collect_p1) {
             const uint pos = atomic_fetch_add_explicit(&tg_cand_cnt, 1u,
                                                        memory_order_relaxed);
             if (pos < 512u)
-              tg_cand_val[pos] = k2;
+              tg_cand_val[pos] = kv.z;
           }
         }
-        if ((k3 >> 24u) == b0_dig) {
-          atomic_fetch_add_explicit(&hist_banks[0][(k3 >> 16u) & 255u], 1u,
+        if ((kv.w >> 24u) == b0_dig) {
+          atomic_fetch_add_explicit(&hist_banks[0][(kv.w >> 16u) & 255u], 1u,
                                     memory_order_relaxed);
           if (collect_p1) {
             const uint pos = atomic_fetch_add_explicit(&tg_cand_cnt, 1u,
                                                        memory_order_relaxed);
             if (pos < 512u)
-              tg_cand_val[pos] = k3;
+              tg_cand_val[pos] = kv.w;
           }
         }
       }
       if (tail_b < count) {
-        const uint key =
-            atomic_load_explicit(&row_u32[tail_b], memory_order_relaxed);
+        const uint key = row_plain[tail_b];
         if ((key >> 24u) == b0_dig) {
           atomic_fetch_add_explicit(&hist_banks[0][(key >> 16u) & 255u], 1u,
                                     memory_order_relaxed);
@@ -2680,7 +2590,8 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
         }
         resolved = true;
       } else if (collect_p1) {
-        // Passes 2 & 3 purely in TG SRAM over `<= 512` captured candidates!
+        // Passes 2 & 3 purely in TG SRAM over `<= 512` captured candidates,
+        // with Pass 2 early exit when `cnt2 == rem2`!
         const uint cand_n =
             min(512u, atomic_load_explicit(&tg_cand_cnt, memory_order_relaxed));
         for (uint pass = 2u; pass < 4u; ++pass) {
@@ -2698,12 +2609,19 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
           threadgroup_barrier(mem_flags::mem_threadgroup);
           qsa_index_radix_scan_step(hist_banks, sg_totals, sg_offsets, tg_meta,
                                     false, prev, tid, lane, sg);
+          if (pass == 2u && tg_meta[4] == tg_meta[2]) {
+            if (tid == 0u) {
+              tg_meta[1] = tg_meta[1] << 8u;
+              tg_meta[3] = tg_meta[2];
+            }
+            break;
+          }
         }
         resolved = true;
       }
     }
 
-    // Passes 2 & 3 when `cnt0 > 512` (still captures `<= 512` in Pass 2).
+    // Passes 2 & 3 when `cnt0 > 512` (captures `<= 512` in Pass 2).
     if (!resolved) {
       const bool collect_p2 = (cnt1 <= 512u);
       atomic_store_explicit(&hist_banks[0][tid], 0u, memory_order_relaxed);
@@ -2712,59 +2630,51 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       for (uint b4 = tid; b4 < count4; b4 += 256u) {
-        const uint base = b4 << 2u;
-        const uint k0 =
-            atomic_load_explicit(&row_u32[base + 0u], memory_order_relaxed);
-        const uint k1 =
-            atomic_load_explicit(&row_u32[base + 1u], memory_order_relaxed);
-        const uint k2 =
-            atomic_load_explicit(&row_u32[base + 2u], memory_order_relaxed);
-        const uint k3 =
-            atomic_load_explicit(&row_u32[base + 3u], memory_order_relaxed);
-        if ((k0 >> 16u) == prefix16) {
-          atomic_fetch_add_explicit(&hist_banks[0][(k0 >> 8u) & 255u], 1u,
+        const uint4 kv =
+            qsa_index_load_u4_plain(row_plain, aligned16, b4 << 2u, count);
+        if ((kv.x >> 16u) == prefix16) {
+          atomic_fetch_add_explicit(&hist_banks[0][(kv.x >> 8u) & 255u], 1u,
                                     memory_order_relaxed);
           if (collect_p2) {
             const uint pos = atomic_fetch_add_explicit(&tg_cand_cnt, 1u,
                                                        memory_order_relaxed);
             if (pos < 512u)
-              tg_cand_val[pos] = k0;
+              tg_cand_val[pos] = kv.x;
           }
         }
-        if ((k1 >> 16u) == prefix16) {
-          atomic_fetch_add_explicit(&hist_banks[0][(k1 >> 8u) & 255u], 1u,
+        if ((kv.y >> 16u) == prefix16) {
+          atomic_fetch_add_explicit(&hist_banks[0][(kv.y >> 8u) & 255u], 1u,
                                     memory_order_relaxed);
           if (collect_p2) {
             const uint pos = atomic_fetch_add_explicit(&tg_cand_cnt, 1u,
                                                        memory_order_relaxed);
             if (pos < 512u)
-              tg_cand_val[pos] = k1;
+              tg_cand_val[pos] = kv.y;
           }
         }
-        if ((k2 >> 16u) == prefix16) {
-          atomic_fetch_add_explicit(&hist_banks[0][(k2 >> 8u) & 255u], 1u,
+        if ((kv.z >> 16u) == prefix16) {
+          atomic_fetch_add_explicit(&hist_banks[0][(kv.z >> 8u) & 255u], 1u,
                                     memory_order_relaxed);
           if (collect_p2) {
             const uint pos = atomic_fetch_add_explicit(&tg_cand_cnt, 1u,
                                                        memory_order_relaxed);
             if (pos < 512u)
-              tg_cand_val[pos] = k2;
+              tg_cand_val[pos] = kv.z;
           }
         }
-        if ((k3 >> 16u) == prefix16) {
-          atomic_fetch_add_explicit(&hist_banks[0][(k3 >> 8u) & 255u], 1u,
+        if ((kv.w >> 16u) == prefix16) {
+          atomic_fetch_add_explicit(&hist_banks[0][(kv.w >> 8u) & 255u], 1u,
                                     memory_order_relaxed);
           if (collect_p2) {
             const uint pos = atomic_fetch_add_explicit(&tg_cand_cnt, 1u,
                                                        memory_order_relaxed);
             if (pos < 512u)
-              tg_cand_val[pos] = k3;
+              tg_cand_val[pos] = kv.w;
           }
         }
       }
       if (tail_b < count) {
-        const uint key =
-            atomic_load_explicit(&row_u32[tail_b], memory_order_relaxed);
+        const uint key = row_plain[tail_b];
         if ((key >> 16u) == prefix16) {
           atomic_fetch_add_explicit(&hist_banks[0][(key >> 8u) & 255u], 1u,
                                     memory_order_relaxed);
@@ -2808,31 +2718,23 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
         atomic_store_explicit(&hist_banks[0][tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint b4 = tid; b4 < count4; b4 += 256u) {
-          const uint base = b4 << 2u;
-          const uint k0 =
-              atomic_load_explicit(&row_u32[base + 0u], memory_order_relaxed);
-          const uint k1 =
-              atomic_load_explicit(&row_u32[base + 1u], memory_order_relaxed);
-          const uint k2 =
-              atomic_load_explicit(&row_u32[base + 2u], memory_order_relaxed);
-          const uint k3 =
-              atomic_load_explicit(&row_u32[base + 3u], memory_order_relaxed);
-          if ((k0 >> 8u) == prefix24)
-            atomic_fetch_add_explicit(&hist_banks[0][k0 & 255u], 1u,
+          const uint4 kv =
+              qsa_index_load_u4_plain(row_plain, aligned16, b4 << 2u, count);
+          if ((kv.x >> 8u) == prefix24)
+            atomic_fetch_add_explicit(&hist_banks[0][kv.x & 255u], 1u,
                                       memory_order_relaxed);
-          if ((k1 >> 8u) == prefix24)
-            atomic_fetch_add_explicit(&hist_banks[0][k1 & 255u], 1u,
+          if ((kv.y >> 8u) == prefix24)
+            atomic_fetch_add_explicit(&hist_banks[0][kv.y & 255u], 1u,
                                       memory_order_relaxed);
-          if ((k2 >> 8u) == prefix24)
-            atomic_fetch_add_explicit(&hist_banks[0][k2 & 255u], 1u,
+          if ((kv.z >> 8u) == prefix24)
+            atomic_fetch_add_explicit(&hist_banks[0][kv.z & 255u], 1u,
                                       memory_order_relaxed);
-          if ((k3 >> 8u) == prefix24)
-            atomic_fetch_add_explicit(&hist_banks[0][k3 & 255u], 1u,
+          if ((kv.w >> 8u) == prefix24)
+            atomic_fetch_add_explicit(&hist_banks[0][kv.w & 255u], 1u,
                                       memory_order_relaxed);
         }
         if (tail_b < count) {
-          const uint key =
-              atomic_load_explicit(&row_u32[tail_b], memory_order_relaxed);
+          const uint key = row_plain[tail_b];
           if ((key >> 8u) == prefix24)
             atomic_fetch_add_explicit(&hist_banks[0][key & 255u], 1u,
                                       memory_order_relaxed);
@@ -2843,40 +2745,57 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-  } else {
-    // Legacy 4-pass radix fallback (for OMLX_M5_DISABLE_Q4_INDEX_FAST_SELECT=1).
-    for (uint pass = 0u; pass < 4u; ++pass) {
-      const uint shift = 24u - pass * 8u;
-      const uint prev = tg_meta[1];
-      if (pass > 0u) {
-        atomic_store_explicit(&hist_banks[0][tid], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-      if (pass == 0u) {
-        for (uint b = tid; b < count; b += 256u) {
-          const uint key =
-              atomic_load_explicit(&row_u32[b], memory_order_relaxed);
-          atomic_fetch_add_explicit(&hist_banks[bank][(key >> 24u) & 255u], 1u,
-                                    memory_order_relaxed);
-        }
-      } else {
-        const uint prev_shift = shift + 8u;
-        for (uint b = tid; b < count; b += 256u) {
-          const uint key =
-              atomic_load_explicit(&row_u32[b], memory_order_relaxed);
-          if ((key >> prev_shift) == prev) {
-            atomic_fetch_add_explicit(&hist_banks[0][(key >> shift) & 255u], 1u,
-                                      memory_order_relaxed);
-          }
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      qsa_index_radix_scan_step(hist_banks, sg_totals, sg_offsets, tg_meta,
-                                pass == 0u, prev, tid, lane, sg);
+
+    // Parallel 256-thread vectorized 128-bit uint4 compaction.
+    const uint thr_key = tg_meta[1];
+    const uint eq_skip =
+        (tg_meta[3] > tg_meta[2]) ? (tg_meta[3] - tg_meta[2]) : 0u;
+    uint out_cursor = 0u;
+    uint eq_seen = 0u;
+    uint ping = 0u;
+    for (uint base = 0u; base < count; base += 1024u) {
+      const uint b0 = base + tid * 4u;
+      const uint4 kv =
+          qsa_index_load_u4_plain(row_plain, aligned16, b0, count);
+      qsa_index_compact_chunk4(kv, b0, count, thr_key, eq_skip, sel_out,
+                               sg_totals, sg_offsets, out_cursor, eq_seen, ping,
+                               lane, sg);
     }
+    return;
   }
 
-  // Parallel 256-thread vectorized compaction (4 blocks/thread = 1024/chunk).
+  // Legacy 4-pass radix fallback (for OMLX_M5_DISABLE_Q4_INDEX_FAST_SELECT=1).
+  for (uint pass = 0u; pass < 4u; ++pass) {
+    const uint shift = 24u - pass * 8u;
+    const uint prev = tg_meta[1];
+    if (pass > 0u) {
+      atomic_store_explicit(&hist_banks[0][tid], 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (pass == 0u) {
+      for (uint b = tid; b < count; b += 256u) {
+        const uint key =
+            atomic_load_explicit(&row_u32[b], memory_order_relaxed);
+        atomic_fetch_add_explicit(&hist_banks[bank][(key >> 24u) & 255u], 1u,
+                                  memory_order_relaxed);
+      }
+    } else {
+      const uint prev_shift = shift + 8u;
+      for (uint b = tid; b < count; b += 256u) {
+        const uint key =
+            atomic_load_explicit(&row_u32[b], memory_order_relaxed);
+        if ((key >> prev_shift) == prev) {
+          atomic_fetch_add_explicit(&hist_banks[0][(key >> shift) & 255u], 1u,
+                                    memory_order_relaxed);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    qsa_index_radix_scan_step(hist_banks, sg_totals, sg_offsets, tg_meta,
+                              pass == 0u, prev, tid, lane, sg);
+  }
+
+  // Legacy parallel 256-thread vectorized compaction.
   const uint thr_key = tg_meta[1];
   const uint eq_skip =
       (tg_meta[3] > tg_meta[2]) ? (tg_meta[3] - tg_meta[2]) : 0u;
@@ -2896,66 +2815,9 @@ __attribute__((always_inline)) inline void qsa_index_select_from_atomic_u32(
         v2 ? atomic_load_explicit(&row_u32[b0 + 2u], memory_order_relaxed) : 0u;
     const uint k3 =
         v3 ? atomic_load_explicit(&row_u32[b0 + 3u], memory_order_relaxed) : 0u;
-    const bool gt0 = v0 && (k0 > thr_key), eq0 = v0 && (k0 == thr_key);
-    const bool gt1 = v1 && (k1 > thr_key), eq1 = v1 && (k1 == thr_key);
-    const bool gt2 = v2 && (k2 > thr_key), eq2 = v2 && (k2 == thr_key);
-    const bool gt3 = v3 && (k3 > thr_key), eq3 = v3 && (k3 == thr_key);
-
-    const uint t_gt = uint(gt0) + uint(gt1) + uint(gt2) + uint(gt3);
-    const uint t_eq = uint(eq0) + uint(eq1) + uint(eq2) + uint(eq3);
-    const uint packed = (t_gt << 16u) | t_eq;
-
-    const uint sg_incl = simd_prefix_inclusive_sum(packed);
-    if (lane == 31u)
-      sg_totals[ping][sg] = sg_incl;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0u) {
-      const uint sv = (lane < 8u) ? sg_totals[ping][lane] : 0u;
-      const uint so = simd_prefix_exclusive_sum(sv);
-      if (lane < 8u)
-        sg_offsets[ping][lane] = so;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint tot_packed = sg_offsets[ping][7] + sg_totals[ping][7];
-    const uint chunk_gt = tot_packed >> 16u;
-    const uint chunk_eq = tot_packed & 0xFFFFu;
-    const uint eq_floor = max(eq_seen, eq_skip);
-    const uint chunk_eq_end = eq_seen + chunk_eq;
-    const uint chunk_eq_kept =
-        (chunk_eq_end > eq_floor) ? (chunk_eq_end - eq_floor) : 0u;
-
-    if (chunk_gt != 0u || chunk_eq_kept != 0u) {
-      const uint excl_packed = sg_offsets[ping][sg] + (sg_incl - packed);
-      uint gt_run = excl_packed >> 16u;
-      uint eq_rank = eq_seen + (excl_packed & 0xFFFFu);
-      if (gt0 || (eq0 && eq_rank >= eq_skip)) {
-        const uint keq = (eq_rank > eq_floor) ? (eq_rank - eq_floor) : 0u;
-        sel_out[out_cursor + gt_run + keq] = b0 + 0u;
-      }
-      gt_run += uint(gt0);
-      eq_rank += uint(eq0);
-      if (gt1 || (eq1 && eq_rank >= eq_skip)) {
-        const uint keq = (eq_rank > eq_floor) ? (eq_rank - eq_floor) : 0u;
-        sel_out[out_cursor + gt_run + keq] = b0 + 1u;
-      }
-      gt_run += uint(gt1);
-      eq_rank += uint(eq1);
-      if (gt2 || (eq2 && eq_rank >= eq_skip)) {
-        const uint keq = (eq_rank > eq_floor) ? (eq_rank - eq_floor) : 0u;
-        sel_out[out_cursor + gt_run + keq] = b0 + 2u;
-      }
-      gt_run += uint(gt2);
-      eq_rank += uint(eq2);
-      if (gt3 || (eq3 && eq_rank >= eq_skip)) {
-        const uint keq = (eq_rank > eq_floor) ? (eq_rank - eq_floor) : 0u;
-        sel_out[out_cursor + gt_run + keq] = b0 + 3u;
-      }
-      out_cursor += chunk_gt + chunk_eq_kept;
-    }
-    eq_seen = chunk_eq_end;
-    ping ^= 1u;
+    qsa_index_compact_chunk4(uint4(k0, k1, k2, k3), b0, count, thr_key, eq_skip,
+                             sel_out, sg_totals, sg_offsets, out_cursor,
+                             eq_seen, ping, lane, sg);
   }
 }
 
@@ -3305,7 +3167,8 @@ inline void qsa_t1_single_pass_hd256_core(
   const uint total_blocks = is_sparse ? qsa.topk : complete;
   const uint tail = end - complete * qsa.ratio;
   const uint active_sgs = min(8u, max(1u, total_blocks));
-  const bool fast_1sg = (total_blocks <= 1u);
+  const bool fast_1sg = (total_blocks <= 2u);
+  const uint bi_step = fast_1sg ? 1u : 8u;
 
   if (fast_1sg && sg != 0u)
     return;
@@ -3329,7 +3192,7 @@ inline void qsa_t1_single_pass_hd256_core(
   if (sg < total_blocks) {
     if (qsa.ratio == 4u && (p.page_tokens & 3u) == 0u) {
       const uint blocks_per_page = p.page_tokens >> 2u;
-      for (uint bi = sg; bi < total_blocks; bi += 8u) {
+      for (uint bi = sg; bi < total_blocks; bi += bi_step) {
         const uint blk = is_sparse ? sel_row[bi] : bi;
         const uint lpage = blk / blocks_per_page;
         const uint within0 = (blk - lpage * blocks_per_page) << 2u;
@@ -3381,7 +3244,7 @@ inline void qsa_t1_single_pass_hd256_core(
         }
       }
     } else {
-      for (uint bi = sg; bi < total_blocks; bi += 8u) {
+      for (uint bi = sg; bi < total_blocks; bi += bi_step) {
         const uint blk = is_sparse ? sel_row[bi] : bi;
         const uint tok_base = blk * qsa.ratio;
         for (uint k = 0u; k < qsa.ratio; ++k) {
@@ -4010,66 +3873,62 @@ kernel void qwen4_sparse_attention_split_fused_affine4_planar_hd256(
 }
 
 // ----------------------------------------------------------------------------
-// P2: GQA-12 BK=16 `simdgroup_matrix` Self-Merging Flash-Decoding (hd == 256)
+// P2 (Stage-1b Overhaul): 4-Barrier Q-in-Registers GQA-12 BK=16
+// `simdgroup_matrix` Flash-Decoding (hd == 256)
 // - 128 threads (4 SGs) cooperatively serve ALL 12 Q-heads of 1 KV head
 //   (`BM=16`, padded rows 12..15 zeroed), reading & dequantizing each KV token
 //   ONLY ONCE (-75% KV traffic & dequant ALU vs 3-head `split_fused`!).
-// - `BK=16` tile = 4 compressed 4-token blocks (including tail block `seq%4`):
-//   * `KV_MODE == 0` (BF16): `simdgroup_bfloat8x8 -> float8x8` for Q@K^T,
-//     exact FP32 `simdgroup_float8x8` for P@V (`max_abs <= 1e-3`).
-//   * `KV_MODE == 1, 2` (Affine4 legacy/planar): coalesced 64B-cache-line
-//     dequant + `simdgroup_half8x8 -> float8x8` for Q@K^T, exact FP32 V
-//     dequant + `simdgroup_float8x8` for P@V (`max_abs <= 2.5e-3`).
-// - Zero-spill layout (Plan 3.2 Branch A): `Q [16, 256]` stays in `tg.q_out.q`
-//   (8 KiB, aliased with epilogue `out8[8, 256]`) and K/V/S share a 4 KiB
-//   `stage` union -> 14,000 B TG SRAM (<= 14 KiB, 0 AIR allocas!).
-// - Online softmax in FP32 with in-register diagonal MMA rescale
-//   (`simdgroup_multiply_accumulate(o_frag, d_alpha, o_frag, zero_m)`),
-//   writing `1/l`-normalized `half2` partials + producer-only self-resetting
-//   `split_done[base_id]` merge + fused `sigmoid(gate)` output.
+// - Scaled Q (`16 x 256`) stays resident in per-SG registers (`q00..q07,
+//   q10..q17` = 16 GPRs/thr -> 0 TG SRAM reads for Q inside the loop!).
+// - Full `[16, 256]` `K` / `V` staged in `tg.buf.kv` (8 KiB) disjoint from
+//   `tg.s[4][16*16]` (4 KiB) -> 13,488 B static TG SRAM (<= 14,336 B GQA cap,
+//   2 TGs/core capacity on Apple10 for 80-TG grid, 0 AIR allocas!).
+// - Fast 16-bit MMA for BOTH `Q@K^T` (`bfloat8x8`/`half8x8 -> float8x8`) AND
+//   `P@V` (`half8x8 -> float8x8`, 4x higher Apple10 MMA throughput than FP32!)
+//   with ONLY 4 `threadgroup_barrier`s per 16-token KV tile (down from 14!)
+//   and overlapped `V` load + 4-SG parallel 16-lane warp-reduce FP32 softmax!
+// - Exposes BOTH:
+//   * 2-pass `gqa12_mma_split_partial_*_hd256` (80 TGs = 40 splits x 2 KVH,
+//     0 cross-TG atomics, pairs with existing 24-TG `split_merge_hd256`!)
+//   * 1-pass `gqa12_mma_split_fused_*_hd256` (self-merging fallback/A/B).
 // ----------------------------------------------------------------------------
 template <uint KV_MODE>
 struct QsaMmaTraits {
   using QkT = half;
   using QkFragT = simdgroup_half8x8;
-  using PT = float;
 };
 
 template <>
 struct QsaMmaTraits<0u> {
   using QkT = bfloat;
   using QkFragT = simdgroup_bfloat8x8;
-  using PT = float;
 };
 
 template <uint KV_MODE>
 struct QsaMmaTgShared {
   using QkT = typename QsaMmaTraits<KV_MODE>::QkT;
-  using PT = typename QsaMmaTraits<KV_MODE>::PT;
   union {
-    QkT q[16 * 256];       // 8,192 B: resident scaled Q [16, 256]
-    float out8[8 * 256];   // 8,192 B: epilogue 8-row FP32 staging
-  } q_out;
-  union {
-    QkT qk128[16 * 128];   // 4,096 B: half-head K [16, 128]
-    float v64[16 * 64];    // 4,096 B: quarter-head exact FP32 V [16, 64]
-    float s[4][16 * 16];   // 4,096 B: 4 SGs x [16, 16] partial Q@K^T
-  } stage;
-  PT p[16 * 16];           // 1,024 B: FP32 softmax weights P [16, 16]
-  float diag[2][8 * 8];    //   512 B: 2 x [8, 8] diagonal rescale matrices
-  float row_m[16];         //    64 B: running row max
-  float row_l[16];         //    64 B: running row sum
-  uint rescale_flags[4];   //    16 B: per-SG rescale flags (0|1 -> m8=0, 2|3 -> m8=1)
-  uint meta[8];            //    32 B: loop-invariant metadata to save GPRs
+    QkT kv[16 * 256];       // 8,192 B: prologue Q, then full K [16, 256]
+    half kv_h[16 * 256];    // 8,192 B: full V [16, 256] in half for fast P@V
+    float out8[8 * 256];    // 8,192 B: epilogue 8-row FP32 staging
+  } buf;
+  float s[4][16 * 16];      // 4,096 B: 4 SGs x [16, 16] partial Q@K^T
+  half p[16 * 16];          //   512 B: FP16 softmax weights P [16, 16]
+  float diag[2][8 * 8];     //   512 B: 2 x [8, 8] diagonal rescale matrices
+  float row_m[16];          //    64 B: running row max
+  float row_l[16];          //    64 B: running row sum
+  uint rescale_flags[4];    //    16 B: per-SG rescale flags
+  uint meta[8];             //    32 B: loop-invariant metadata
 };
 
 template <uint KV_MODE>
 struct QsaMmaOps {
-  // Affine4 (KV_MODE == 1 or 2) specialization: QkT = half, PT = half.
-  __attribute__((always_inline)) static inline void store_q_row(device const bfloat4 *q4,
-                                 threadgroup half *dst_row, uint v_local,
-                                 float scale) {
+  // Affine4 (KV_MODE == 1 or 2): QkT = half, V = half (coalesced 64B lines).
+  __attribute__((always_inline)) static inline void store_q_row(
+      device const bfloat4 *q4, threadgroup half *dst_row, uint v_local,
+      float scale) {
     threadgroup half4 *dst_h4 = reinterpret_cast<threadgroup half4 *>(dst_row);
+    #pragma clang loop unroll(full)
     for (uint c = 0u; c < 8u; ++c) {
       const uint idx = c * 8u + v_local;
       dst_h4[idx] = half4(clamp(float4(q4[idx]) * scale, float4(-65504.0f),
@@ -4077,160 +3936,92 @@ struct QsaMmaOps {
     }
   }
 
-  __attribute__((always_inline)) static inline void load_k128(
-      device const uchar *codes, device const QfAffine4VecMeta *meta,
-      uint within, bool tok_valid, uint kvh, uint kh, uint page_tokens,
-      uint grp, uint t_local, uint v_local, threadgroup half *dst_qk128) {
-    (void)kvh;
-    (void)kh;
+  __attribute__((always_inline)) static inline void load_kv256_half(
+      device const uchar *cache, uint phys, uint within, bool tok_valid,
+      uint kvh, uint kh, uint page_tokens, uint t_local, uint v_local,
+      threadgroup half *dst_kv) {
     if (!tok_valid) {
       threadgroup uint4 *dst_u4 =
-          reinterpret_cast<threadgroup uint4 *>(dst_qk128 + t_local * 128u);
+          reinterpret_cast<threadgroup uint4 *>(dst_kv + t_local * 256u);
       dst_u4[v_local + 0u] = uint4(0u);
       dst_u4[v_local + 8u] = uint4(0u);
+      dst_u4[v_local + 16u] = uint4(0u);
+      dst_u4[v_local + 24u] = uint4(0u);
       return;
     }
-    const half4 hs = half4(meta[within].scale[grp]);
-    const half4 hz = half4(meta[within].zero[grp]);
-    // 8 threads (`v_local = 0..7`) read 8 contiguous `uint2`s = 1 exact 64B line!
-    const uint2 pk = reinterpret_cast<device const uint2 *>(
-        codes + (ulong(grp) * ulong(page_tokens) + ulong(within)) * 64ul)[v_local];
-    threadgroup half4 *dst_h4 = reinterpret_cast<threadgroup half4 *>(
-        dst_qk128 + t_local * 128u + v_local * 16u);
-    const ushort lo0 = ushort(pk.x & 0xFFFFu);
-    const ushort hi0 = ushort(pk.x >> 16u);
-    const ushort lo1 = ushort(pk.y & 0xFFFFu);
-    const ushort hi1 = ushort(pk.y >> 16u);
-    dst_h4[0] = fma(half4(ushort4(lo0 & 15u, (lo0 >> 4u) & 15u,
-                                  (lo0 >> 8u) & 15u, lo0 >> 12u)),
-                    hs, hz);
-    dst_h4[1] = fma(half4(ushort4(hi0 & 15u, (hi0 >> 4u) & 15u,
-                                  (hi0 >> 8u) & 15u, hi0 >> 12u)),
-                    hs, hz);
-    dst_h4[2] = fma(half4(ushort4(lo1 & 15u, (lo1 >> 4u) & 15u,
-                                  (lo1 >> 8u) & 15u, lo1 >> 12u)),
-                    hs, hz);
-    dst_h4[3] = fma(half4(ushort4(hi1 & 15u, (hi1 >> 4u) & 15u,
-                                  (hi1 >> 8u) & 15u, hi1 >> 12u)),
-                    hs, hz);
-  }
-
-  __attribute__((always_inline)) static inline void accum_pv_qtr(
-      device const uchar *codes, device const QfAffine4VecMeta *meta,
-      uint within, bool tok_valid, uint page_tokens, uint qtr, uint t_local,
-      uint v_local, uint sg, threadgroup QsaMmaTgShared<KV_MODE> &tg,
-      thread simdgroup_float8x8 &o00, thread simdgroup_float8x8 &o01,
-      thread simdgroup_float8x8 &o10, thread simdgroup_float8x8 &o11) {
-    threadgroup float4 *dst_f4 =
-        reinterpret_cast<threadgroup float4 *>(tg.stage.v64 + t_local * 64u);
-    if (tok_valid) {
-      const uint grp = qtr >> 1u;
-      const uint half_off = (qtr & 1u) * 32u;
-      const float4 fs = float4(float(meta[within].scale[grp]));
-      const float4 fz = float4(float(meta[within].zero[grp]));
-      const uint pk = reinterpret_cast<device const uint *>(
-          codes + (ulong(grp) * ulong(page_tokens) + ulong(within)) * 64ul +
-          ulong(half_off))[v_local];
-      const ushort lo = ushort(pk & 0xFFFFu);
-      const ushort hi = ushort(pk >> 16u);
-      dst_f4[v_local * 2u + 0u] = fma(
-          float4(float(lo & 15u), float((lo >> 4u) & 15u),
-                 float((lo >> 8u) & 15u), float(lo >> 12u)),
-          fs, fz);
-      dst_f4[v_local * 2u + 1u] = fma(
-          float4(float(hi & 15u), float((hi >> 4u) & 15u),
-                 float((hi >> 8u) & 15u), float(hi >> 12u)),
-          fs, fz);
-    } else {
-      dst_f4[v_local * 2u + 0u] = float4(0.0f);
-      dst_f4[v_local * 2u + 1u] = float4(0.0f);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_float8x8 p0, p1, v0, v1;
-    simdgroup_load(p0, &tg.p[0u * 16u + 0u], 16ul, ulong2(0ul, 0ul), false);
-    simdgroup_load(p1, &tg.p[0u * 16u + 8u], 16ul, ulong2(0ul, 0ul), false);
-    simdgroup_load(v0, &tg.stage.v64[0u * 64u + sg * 16u + 0u], 64ul,
-                   ulong2(0ul, 0ul), false);
-    simdgroup_load(v1, &tg.stage.v64[8u * 64u + sg * 16u + 0u], 64ul,
-                   ulong2(0ul, 0ul), false);
-    simdgroup_multiply_accumulate(o00, p0, v0, o00);
-    simdgroup_multiply_accumulate(o00, p1, v1, o00);
-    simdgroup_load(v0, &tg.stage.v64[0u * 64u + sg * 16u + 8u], 64ul,
-                   ulong2(0ul, 0ul), false);
-    simdgroup_load(v1, &tg.stage.v64[8u * 64u + sg * 16u + 8u], 64ul,
-                   ulong2(0ul, 0ul), false);
-    simdgroup_multiply_accumulate(o01, p0, v0, o01);
-    simdgroup_multiply_accumulate(o01, p1, v1, o01);
-
-    simdgroup_load(p0, &tg.p[8u * 16u + 0u], 16ul, ulong2(0ul, 0ul), false);
-    simdgroup_load(p1, &tg.p[8u * 16u + 8u], 16ul, ulong2(0ul, 0ul), false);
-    simdgroup_load(v0, &tg.stage.v64[0u * 64u + sg * 16u + 0u], 64ul,
-                   ulong2(0ul, 0ul), false);
-    simdgroup_load(v1, &tg.stage.v64[8u * 64u + sg * 16u + 0u], 64ul,
-                   ulong2(0ul, 0ul), false);
-    simdgroup_multiply_accumulate(o10, p0, v0, o10);
-    simdgroup_multiply_accumulate(o10, p1, v1, o10);
-    simdgroup_load(v0, &tg.stage.v64[0u * 64u + sg * 16u + 8u], 64ul,
-                   ulong2(0ul, 0ul), false);
-    simdgroup_load(v1, &tg.stage.v64[8u * 64u + sg * 16u + 8u], 64ul,
-                   ulong2(0ul, 0ul), false);
-    simdgroup_multiply_accumulate(o11, p0, v0, o11);
-    simdgroup_multiply_accumulate(o11, p1, v1, o11);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  __attribute__((always_inline)) static inline void accum_pv(device const uchar *vc, uint phys, uint within,
-                              bool tok_valid, uint kvh, uint kh,
-                              uint page_tokens, uint t_local, uint v_local,
-                              uint sg,
-                              threadgroup QsaMmaTgShared<KV_MODE> &tg,
-                              thread simdgroup_float8x8 &o00,
-                              thread simdgroup_float8x8 &o01,
-                              thread simdgroup_float8x8 &o02,
-                              thread simdgroup_float8x8 &o03,
-                              thread simdgroup_float8x8 &o04,
-                              thread simdgroup_float8x8 &o05,
-                              thread simdgroup_float8x8 &o06,
-                              thread simdgroup_float8x8 &o07,
-                              thread simdgroup_float8x8 &o10,
-                              thread simdgroup_float8x8 &o11,
-                              thread simdgroup_float8x8 &o12,
-                              thread simdgroup_float8x8 &o13,
-                              thread simdgroup_float8x8 &o14,
-                              thread simdgroup_float8x8 &o15,
-                              thread simdgroup_float8x8 &o16,
-                              thread simdgroup_float8x8 &o17) {
     device const uchar *codes = nullptr;
     device const QfAffine4VecMeta *meta = nullptr;
-    if (tok_valid) {
-      qsa_page_ptrs_hd256<KV_MODE>(vc, phys, kvh, kh, page_tokens, codes, meta);
+    qsa_page_ptrs_hd256<KV_MODE>(cache, phys, kvh, kh, page_tokens, codes,
+                                 meta);
+    // Group 0 (dims 0..127): 8 threads read 8 contiguous uint2s = 1 64B line.
+    {
+      const half4 hs = half4(meta[within].scale[0]);
+      const half4 hz = half4(meta[within].zero[0]);
+      const uint2 pk = reinterpret_cast<device const uint2 *>(
+          codes + ulong(within) * 64ul)[v_local];
+      threadgroup half4 *dst_h4 = reinterpret_cast<threadgroup half4 *>(
+          dst_kv + t_local * 256u + v_local * 16u);
+      const ushort lo0 = ushort(pk.x & 0xFFFFu);
+      const ushort hi0 = ushort(pk.x >> 16u);
+      const ushort lo1 = ushort(pk.y & 0xFFFFu);
+      const ushort hi1 = ushort(pk.y >> 16u);
+      dst_h4[0] = fma(half4(ushort4(lo0 & 15u, (lo0 >> 4u) & 15u,
+                                    (lo0 >> 8u) & 15u, lo0 >> 12u)),
+                      hs, hz);
+      dst_h4[1] = fma(half4(ushort4(hi0 & 15u, (hi0 >> 4u) & 15u,
+                                    (hi0 >> 8u) & 15u, hi0 >> 12u)),
+                      hs, hz);
+      dst_h4[2] = fma(half4(ushort4(lo1 & 15u, (lo1 >> 4u) & 15u,
+                                    (lo1 >> 8u) & 15u, lo1 >> 12u)),
+                      hs, hz);
+      dst_h4[3] = fma(half4(ushort4(hi1 & 15u, (hi1 >> 4u) & 15u,
+                                    (hi1 >> 8u) & 15u, hi1 >> 12u)),
+                      hs, hz);
     }
-    accum_pv_qtr(codes, meta, within, tok_valid, page_tokens, 0u, t_local,
-                 v_local, sg, tg, o00, o01, o10, o11);
-    accum_pv_qtr(codes, meta, within, tok_valid, page_tokens, 1u, t_local,
-                 v_local, sg, tg, o02, o03, o12, o13);
-    accum_pv_qtr(codes, meta, within, tok_valid, page_tokens, 2u, t_local,
-                 v_local, sg, tg, o04, o05, o14, o15);
-    accum_pv_qtr(codes, meta, within, tok_valid, page_tokens, 3u, t_local,
-                 v_local, sg, tg, o06, o07, o16, o17);
+    // Group 1 (dims 128..255): 8 threads read 8 contiguous uint2s = 1 64B line.
+    {
+      const half4 hs = half4(meta[within].scale[1]);
+      const half4 hz = half4(meta[within].zero[1]);
+      const uint2 pk = reinterpret_cast<device const uint2 *>(
+          codes + (ulong(page_tokens) + ulong(within)) * 64ul)[v_local];
+      threadgroup half4 *dst_h4 = reinterpret_cast<threadgroup half4 *>(
+          dst_kv + t_local * 256u + 128u + v_local * 16u);
+      const ushort lo0 = ushort(pk.x & 0xFFFFu);
+      const ushort hi0 = ushort(pk.x >> 16u);
+      const ushort lo1 = ushort(pk.y & 0xFFFFu);
+      const ushort hi1 = ushort(pk.y >> 16u);
+      dst_h4[0] = fma(half4(ushort4(lo0 & 15u, (lo0 >> 4u) & 15u,
+                                    (lo0 >> 8u) & 15u, lo0 >> 12u)),
+                      hs, hz);
+      dst_h4[1] = fma(half4(ushort4(hi0 & 15u, (hi0 >> 4u) & 15u,
+                                    (hi0 >> 8u) & 15u, hi0 >> 12u)),
+                      hs, hz);
+      dst_h4[2] = fma(half4(ushort4(lo1 & 15u, (lo1 >> 4u) & 15u,
+                                    (lo1 >> 8u) & 15u, lo1 >> 12u)),
+                      hs, hz);
+      dst_h4[3] = fma(half4(ushort4(hi1 & 15u, (hi1 >> 4u) & 15u,
+                                    (hi1 >> 8u) & 15u, hi1 >> 12u)),
+                      hs, hz);
+    }
   }
 
-  __attribute__((always_inline)) static inline void store_o_row8(simdgroup_float8x8 r0, simdgroup_float8x8 r1,
-                                  simdgroup_float8x8 r2, simdgroup_float8x8 r3,
-                                  simdgroup_float8x8 r4, simdgroup_float8x8 r5,
-                                  simdgroup_float8x8 r6, simdgroup_float8x8 r7,
-                                  uint sg, threadgroup float *out8) {
-    simdgroup_store(r0, &out8[0u + sg * 16u + 0u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r1, &out8[0u + sg * 16u + 8u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r2, &out8[64u + sg * 16u + 0u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r3, &out8[64u + sg * 16u + 8u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r4, &out8[128u + sg * 16u + 0u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r5, &out8[128u + sg * 16u + 8u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r6, &out8[192u + sg * 16u + 0u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r7, &out8[192u + sg * 16u + 8u], 256ul, ulong2(0ul, 0ul), false);
+  __attribute__((always_inline)) static inline void load_k256(
+      device const uchar *kc, uint phys, uint within, bool tok_valid, uint kvh,
+      uint kh, uint page_tokens, uint t_local, uint v_local,
+      threadgroup half *dst_kv) {
+    load_kv256_half(kc, phys, within, tok_valid, kvh, kh, page_tokens, t_local,
+                    v_local, dst_kv);
   }
 
-  static inline float exp_score(float diff) {
+  __attribute__((always_inline)) static inline void load_v256(
+      device const uchar *vc, uint phys, uint within, bool tok_valid, uint kvh,
+      uint kh, uint page_tokens, uint t_local, uint v_local,
+      threadgroup half *dst_kv_h) {
+    load_kv256_half(vc, phys, within, tok_valid, kvh, kh, page_tokens, t_local,
+                    v_local, dst_kv_h);
+  }
+
+  __attribute__((always_inline)) static inline float exp_score(float diff) {
     constexpr float kLog2E = 1.4426950408889634f;
     return fast::exp2(diff * kLog2E);
   }
@@ -4238,150 +4029,106 @@ struct QsaMmaOps {
 
 template <>
 struct QsaMmaOps<0u> {
-  // BF16 (KV_MODE == 0) specialization: QkT = bfloat, PT = float (exact FP32 P@V).
-  __attribute__((always_inline)) static inline void store_q_row(device const bfloat4 *q4,
-                                 threadgroup bfloat *dst_row, uint v_local,
-                                 float scale) {
+  // BF16 (KV_MODE == 0): bfloat8x8 for Q@K^T, half8x8 for P@V (10-bit P mantissa!).
+  __attribute__((always_inline)) static inline void store_q_row(
+      device const bfloat4 *q4, threadgroup bfloat *dst_row, uint v_local,
+      float scale) {
     threadgroup bfloat4 *dst_bf4 =
         reinterpret_cast<threadgroup bfloat4 *>(dst_row);
+    #pragma clang loop unroll(full)
     for (uint c = 0u; c < 8u; ++c) {
       const uint idx = c * 8u + v_local;
       dst_bf4[idx] = bfloat4(float4(q4[idx]) * scale);
     }
   }
 
-  __attribute__((always_inline)) static inline void load_k128(
-      device const uchar *codes, device const QfAffine4VecMeta *meta,
-      uint within, bool tok_valid, uint kvh, uint kh, uint page_tokens,
-      uint grp, uint t_local, uint v_local, threadgroup bfloat *dst_qk128) {
-    (void)meta;
-    (void)page_tokens;
+  __attribute__((always_inline)) static inline void load_k256(
+      device const uchar *kc, uint phys, uint within, bool tok_valid, uint kvh,
+      uint kh, uint page_tokens, uint t_local, uint v_local,
+      threadgroup bfloat *dst_kv) {
     threadgroup uint4 *dst_u4 =
-        reinterpret_cast<threadgroup uint4 *>(dst_qk128 + t_local * 128u);
+        reinterpret_cast<threadgroup uint4 *>(dst_kv + t_local * 256u);
     if (!tok_valid) {
       dst_u4[v_local + 0u] = uint4(0u);
       dst_u4[v_local + 8u] = uint4(0u);
+      dst_u4[v_local + 16u] = uint4(0u);
+      dst_u4[v_local + 24u] = uint4(0u);
       return;
     }
+    device const uchar *codes = nullptr;
+    device const QfAffine4VecMeta *meta = nullptr;
+    qsa_page_ptrs_hd256<0u>(kc, phys, kvh, kh, page_tokens, codes, meta);
     device const uint4 *src_u4 = reinterpret_cast<device const uint4 *>(
         reinterpret_cast<device const bfloat *>(codes) +
-        (ulong(within) * ulong(kh) + ulong(kvh)) * 256ul + ulong(grp) * 128ul);
+        (ulong(within) * ulong(kh) + ulong(kvh)) * 256ul);
     dst_u4[v_local + 0u] = src_u4[v_local + 0u];
     dst_u4[v_local + 8u] = src_u4[v_local + 8u];
+    dst_u4[v_local + 16u] = src_u4[v_local + 16u];
+    dst_u4[v_local + 24u] = src_u4[v_local + 24u];
   }
 
-  __attribute__((always_inline)) static inline void accum_pv_qtr(
-      device const bfloat4 *v_src4, bool tok_valid, uint qtr, uint t_local,
-      uint v_local, uint sg, threadgroup QsaMmaTgShared<0u> &tg,
-      thread simdgroup_float8x8 &o00, thread simdgroup_float8x8 &o01,
-      thread simdgroup_float8x8 &o10, thread simdgroup_float8x8 &o11) {
-    threadgroup float4 *dst_f4 =
-        reinterpret_cast<threadgroup float4 *>(tg.stage.v64 + t_local * 64u);
-    if (tok_valid) {
-      const uint base4 = qtr * 16u;
-      dst_f4[v_local + 0u] = float4(v_src4[base4 + v_local + 0u]);
-      dst_f4[v_local + 8u] = float4(v_src4[base4 + v_local + 8u]);
-    } else {
-      dst_f4[v_local + 0u] = float4(0.0f);
-      dst_f4[v_local + 8u] = float4(0.0f);
+  __attribute__((always_inline)) static inline void load_v256(
+      device const uchar *vc, uint phys, uint within, bool tok_valid, uint kvh,
+      uint kh, uint page_tokens, uint t_local, uint v_local,
+      threadgroup half *dst_kv_h) {
+    if (!tok_valid) {
+      threadgroup uint4 *dst_u4 =
+          reinterpret_cast<threadgroup uint4 *>(dst_kv_h + t_local * 256u);
+      dst_u4[v_local + 0u] = uint4(0u);
+      dst_u4[v_local + 8u] = uint4(0u);
+      dst_u4[v_local + 16u] = uint4(0u);
+      dst_u4[v_local + 24u] = uint4(0u);
+      return;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_float8x8 p0, p1, v0, v1;
-    simdgroup_load(p0, &tg.p[0u * 16u + 0u], 16ul, ulong2(0ul, 0ul), false);
-    simdgroup_load(p1, &tg.p[0u * 16u + 8u], 16ul, ulong2(0ul, 0ul), false);
-    simdgroup_load(v0, &tg.stage.v64[0u * 64u + sg * 16u + 0u], 64ul, ulong2(0ul, 0ul), false);
-    simdgroup_load(v1, &tg.stage.v64[8u * 64u + sg * 16u + 0u], 64ul, ulong2(0ul, 0ul), false);
-    simdgroup_multiply_accumulate(o00, p0, v0, o00);
-    simdgroup_multiply_accumulate(o00, p1, v1, o00);
-    simdgroup_load(v0, &tg.stage.v64[0u * 64u + sg * 16u + 8u], 64ul, ulong2(0ul, 0ul), false);
-    simdgroup_load(v1, &tg.stage.v64[8u * 64u + sg * 16u + 8u], 64ul, ulong2(0ul, 0ul), false);
-    simdgroup_multiply_accumulate(o01, p0, v0, o01);
-    simdgroup_multiply_accumulate(o01, p1, v1, o01);
-
-    simdgroup_load(p0, &tg.p[8u * 16u + 0u], 16ul, ulong2(0ul, 0ul), false);
-    simdgroup_load(p1, &tg.p[8u * 16u + 8u], 16ul, ulong2(0ul, 0ul), false);
-    simdgroup_load(v0, &tg.stage.v64[0u * 64u + sg * 16u + 0u], 64ul, ulong2(0ul, 0ul), false);
-    simdgroup_load(v1, &tg.stage.v64[8u * 64u + sg * 16u + 0u], 64ul, ulong2(0ul, 0ul), false);
-    simdgroup_multiply_accumulate(o10, p0, v0, o10);
-    simdgroup_multiply_accumulate(o10, p1, v1, o10);
-    simdgroup_load(v0, &tg.stage.v64[0u * 64u + sg * 16u + 8u], 64ul, ulong2(0ul, 0ul), false);
-    simdgroup_load(v1, &tg.stage.v64[8u * 64u + sg * 16u + 8u], 64ul, ulong2(0ul, 0ul), false);
-    simdgroup_multiply_accumulate(o11, p0, v0, o11);
-    simdgroup_multiply_accumulate(o11, p1, v1, o11);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  __attribute__((always_inline)) static inline void accum_pv(device const uchar *vc, uint phys, uint within,
-                              bool tok_valid, uint kvh, uint kh,
-                              uint page_tokens, uint t_local, uint v_local,
-                              uint sg, threadgroup QsaMmaTgShared<0u> &tg,
-                              thread simdgroup_float8x8 &o00,
-                              thread simdgroup_float8x8 &o01,
-                              thread simdgroup_float8x8 &o02,
-                              thread simdgroup_float8x8 &o03,
-                              thread simdgroup_float8x8 &o04,
-                              thread simdgroup_float8x8 &o05,
-                              thread simdgroup_float8x8 &o06,
-                              thread simdgroup_float8x8 &o07,
-                              thread simdgroup_float8x8 &o10,
-                              thread simdgroup_float8x8 &o11,
-                              thread simdgroup_float8x8 &o12,
-                              thread simdgroup_float8x8 &o13,
-                              thread simdgroup_float8x8 &o14,
-                              thread simdgroup_float8x8 &o15,
-                              thread simdgroup_float8x8 &o16,
-                              thread simdgroup_float8x8 &o17) {
-    device const bfloat4 *v_src4 = nullptr;
-    if (tok_valid) {
-      device const uchar *codes = nullptr;
-      device const QfAffine4VecMeta *meta = nullptr;
-      qsa_page_ptrs_hd256<0u>(vc, phys, kvh, kh, page_tokens, codes, meta);
-      v_src4 = reinterpret_cast<device const bfloat4 *>(
-          reinterpret_cast<device const bfloat *>(codes) +
-          (ulong(within) * ulong(kh) + ulong(kvh)) * 256ul);
+    device const uchar *codes = nullptr;
+    device const QfAffine4VecMeta *meta = nullptr;
+    qsa_page_ptrs_hd256<0u>(vc, phys, kvh, kh, page_tokens, codes, meta);
+    device const bfloat4 *src_bf4 = reinterpret_cast<device const bfloat4 *>(
+        reinterpret_cast<device const bfloat *>(codes) +
+        (ulong(within) * ulong(kh) + ulong(kvh)) * 256ul);
+    threadgroup half4 *dst_h4 =
+        reinterpret_cast<threadgroup half4 *>(dst_kv_h + t_local * 256u);
+    #pragma clang loop unroll(full)
+    for (uint c = 0u; c < 8u; ++c) {
+      const uint idx = c * 8u + v_local;
+      dst_h4[idx] = half4(
+          clamp(float4(src_bf4[idx]), float4(-65504.0f), float4(65504.0f)));
     }
-    accum_pv_qtr(v_src4, tok_valid, 0u, t_local, v_local, sg, tg, o00, o01,
-                 o10, o11);
-    accum_pv_qtr(v_src4, tok_valid, 1u, t_local, v_local, sg, tg, o02, o03,
-                 o12, o13);
-    accum_pv_qtr(v_src4, tok_valid, 2u, t_local, v_local, sg, tg, o04, o05,
-                 o14, o15);
-    accum_pv_qtr(v_src4, tok_valid, 3u, t_local, v_local, sg, tg, o06, o07,
-                 o16, o17);
   }
 
-  __attribute__((always_inline)) static inline void store_o_row8(simdgroup_float8x8 r0, simdgroup_float8x8 r1,
-                                  simdgroup_float8x8 r2, simdgroup_float8x8 r3,
-                                  simdgroup_float8x8 r4, simdgroup_float8x8 r5,
-                                  simdgroup_float8x8 r6, simdgroup_float8x8 r7,
-                                  uint sg, threadgroup float *out8) {
-    simdgroup_store(r0, &out8[0u + sg * 16u + 0u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r1, &out8[0u + sg * 16u + 8u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r2, &out8[64u + sg * 16u + 0u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r3, &out8[64u + sg * 16u + 8u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r4, &out8[128u + sg * 16u + 0u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r5, &out8[128u + sg * 16u + 8u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r6, &out8[192u + sg * 16u + 0u], 256ul, ulong2(0ul, 0ul), false);
-    simdgroup_store(r7, &out8[192u + sg * 16u + 8u], 256ul, ulong2(0ul, 0ul), false);
-  }
-
-  static inline float exp_score(float diff) {
+  __attribute__((always_inline)) static inline float exp_score(float diff) {
     return exp(diff);
   }
 };
 
-template <uint KV_MODE>
-__attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_hd256_core(
+__attribute__((always_inline)) inline void qsa_mma_store_o_row8(
+    simdgroup_float8x8 r0, simdgroup_float8x8 r1, simdgroup_float8x8 r2,
+    simdgroup_float8x8 r3, simdgroup_float8x8 r4, simdgroup_float8x8 r5,
+    simdgroup_float8x8 r6, simdgroup_float8x8 r7, uint sg,
+    threadgroup float *out8) {
+  const uint base = sg * 64u;
+  simdgroup_store(r0, &out8[base + 0u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r1, &out8[base + 8u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r2, &out8[base + 16u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r3, &out8[base + 24u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r4, &out8[base + 32u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r5, &out8[base + 40u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r6, &out8[base + 48u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_store(r7, &out8[base + 56u], 256ul, ulong2(0ul, 0ul), false);
+}
+
+template <uint KV_MODE, bool SELF_MERGE>
+__attribute__((always_inline)) inline void qsa_attention_gqa12_mma_hd256_core(
     device const bfloat *q, device const bfloat *gate, device const uchar *kc,
     device const uchar *vc, device bfloat *out,
-    device atomic_uint *partial_max_u32, device atomic_uint *partial_sum_u32,
-    device atomic_uint *partial_out_u32, device atomic_uint *split_done,
-    device const uint *pages, device const uint *selected,
-    constant QfPagedAttentionParams &p, constant QsaSplitParams &qsa,
-    threadgroup QsaMmaTgShared<KV_MODE> &tg, uint tid, uint lane, uint sg,
-    uint3 g) {
+    device float *partial_max_f, device float *partial_sum_f,
+    device half *partial_out_h, device atomic_uint *partial_max_u32,
+    device atomic_uint *partial_sum_u32, device atomic_uint *partial_out_u32,
+    device atomic_uint *split_done, device const uint *pages,
+    device const uint *selected, constant QfPagedAttentionParams &p,
+    constant QsaSplitParams &qsa, threadgroup QsaMmaTgShared<KV_MODE> &tg,
+    uint tid, uint lane, uint sg, uint3 g) {
   using QkFragT = typename QsaMmaTraits<KV_MODE>::QkFragT;
-  using PT = typename QsaMmaTraits<KV_MODE>::PT;
   using Ops = QsaMmaOps<KV_MODE>;
 
   const uint gqa = p.query_heads / p.key_value_heads;
@@ -4396,17 +4143,6 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
   if (split >= split_count)
     return;
 
-  const uint end = p.cache_start + t + 1u;
-  const uint complete = end >> 2u; // ratio == 4u
-  const uint tail = end & 3u;
-  const bool is_sparse = (complete > qsa.topk);
-  const uint full_blocks = is_sparse ? qsa.topk : complete;
-  const uint total_valid_toks = (full_blocks << 2u) + tail;
-  const uint total_tiles = max(1u, (total_valid_toks + 15u) >> 4u);
-  const uint active_splits = min(split_count, total_tiles);
-  if (split >= active_splits)
-    return;
-
   const uint rem = base_id - t * tgs_per_tok;
   const uint kvh = rem / gqa_groups_per_kv;
   const uint sub = rem - kvh * gqa_groups_per_kv;
@@ -4416,13 +4152,32 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
     return;
   const uint active_h = min(12u, kv_head_end - head0);
 
+  const uint end = p.cache_start + t + 1u;
+  const uint complete = end >> 2u; // ratio == 4u
+  const uint tail = end & 3u;
+  const bool is_sparse = (complete > qsa.topk);
+  const uint full_blocks = is_sparse ? qsa.topk : complete;
+  const uint total_valid_toks = (full_blocks << 2u) + tail;
+  const uint total_tiles = max(1u, (total_valid_toks + 15u) >> 4u);
+  const uint active_splits = min(split_count, total_tiles);
+  if (split >= active_splits) {
+    if (!SELF_MERGE && tid < active_h) {
+      const ulong rec =
+          (ulong(t) * p.query_heads + ulong(head0 + tid)) * ulong(split_count) +
+          ulong(split);
+      partial_max_f[rec] = -INFINITY;
+      partial_sum_f[rec] = 0.0f;
+    }
+    return;
+  }
+
   const uint tile_start = (split * total_tiles) / active_splits;
   const uint tile_end = ((split + 1u) * total_tiles) / active_splits;
 
   constexpr float kInvSqrt256 = 0.0625f;
   constexpr float kLog2E = 1.4426950408889634f;
 
-  // Store loop-invariant metadata in TG SRAM so GPRs stay free during main loop.
+  // Initialize metadata & stage scaled Q [16, 256] into tg.buf.kv once.
   tg.diag[tid >> 6u][tid & 63u] = 0.0f;
   if (tid < 16u) {
     tg.row_m[tid] = -INFINITY;
@@ -4445,15 +4200,38 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
     device const bfloat4 *q4 = reinterpret_cast<device const bfloat4 *>(
         q + ulong(t) * p.query_token_stride +
         ulong(head0 + t_local) * p.query_head_stride);
-    Ops::store_q_row(q4, tg.q_out.q + t_local * 256u, v_local, kInvSqrt256);
+    Ops::store_q_row(q4, tg.buf.kv + t_local * 256u, v_local, kInvSqrt256);
   } else {
     threadgroup uint4 *dst_u4 =
-        reinterpret_cast<threadgroup uint4 *>(tg.q_out.q + t_local * 256u);
+        reinterpret_cast<threadgroup uint4 *>(tg.buf.kv + t_local * 256u);
     dst_u4[v_local + 0u] = uint4(0u);
     dst_u4[v_local + 8u] = uint4(0u);
     dst_u4[v_local + 16u] = uint4(0u);
     dst_u4[v_local + 24u] = uint4(0u);
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Load scaled Q [16, 64] per SG into 16 explicit scalar fragments (16 GPRs,
+  // 0 AIR allocas) -> ZERO TG SRAM reads for Q inside the main KV loop!
+  const uint sg_col = sg * 64u;
+  QkFragT q00, q01, q02, q03, q04, q05, q06, q07;
+  QkFragT q10, q11, q12, q13, q14, q15, q16, q17;
+  simdgroup_load(q00, &tg.buf.kv[0u * 256u + sg_col + 0u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q01, &tg.buf.kv[0u * 256u + sg_col + 8u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q02, &tg.buf.kv[0u * 256u + sg_col + 16u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q03, &tg.buf.kv[0u * 256u + sg_col + 24u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q04, &tg.buf.kv[0u * 256u + sg_col + 32u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q05, &tg.buf.kv[0u * 256u + sg_col + 40u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q06, &tg.buf.kv[0u * 256u + sg_col + 48u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q07, &tg.buf.kv[0u * 256u + sg_col + 56u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q10, &tg.buf.kv[8u * 256u + sg_col + 0u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q11, &tg.buf.kv[8u * 256u + sg_col + 8u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q12, &tg.buf.kv[8u * 256u + sg_col + 16u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q13, &tg.buf.kv[8u * 256u + sg_col + 24u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q14, &tg.buf.kv[8u * 256u + sg_col + 32u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q15, &tg.buf.kv[8u * 256u + sg_col + 40u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q16, &tg.buf.kv[8u * 256u + sg_col + 48u], 256ul, ulong2(0ul, 0ul), false);
+  simdgroup_load(q17, &tg.buf.kv[8u * 256u + sg_col + 56u], 256ul, ulong2(0ul, 0ul), false);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // 16 explicit scalar FP32 simdgroup_float8x8 accumulators (32 GPRs, 0 allocas!).
@@ -4463,7 +4241,7 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
   simdgroup_float8x8 o10 = o00, o11 = o00, o12 = o00, o13 = o00;
   simdgroup_float8x8 o14 = o00, o15 = o00, o16 = o00, o17 = o00;
 
-  // Main BK=16 Flash-Decoding loop.
+  // Main BK=16 Flash-Decoding loop: EXACTLY 4 barriers per 16-token KV tile!
   const bool pt_pow2 = (p.page_tokens & (p.page_tokens - 1u)) == 0u;
   const uint pt_shift = ctz(p.page_tokens);
   const uint pt_mask = p.page_tokens - 1u;
@@ -4493,53 +4271,52 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
       my_within = pt_pow2 ? (at & pt_mask) : (at - lpage * p.page_tokens);
     }
 
-    // 1. S_part[sg] = Q [16, 256] @ K^T [256, 16] in 2 x 128-dim halves.
-    device const uchar *k_codes = nullptr;
-    device const QfAffine4VecMeta *k_meta = nullptr;
-    if (tok_valid) {
-      qsa_page_ptrs_hd256<KV_MODE>(kc, my_phys, m_kvh, p.key_value_heads,
-                                   p.page_tokens, k_codes, k_meta);
-    }
+    // 1. Load full K [16, 256] -> tg.buf.kv (Barrier #1).
+    Ops::load_k256(kc, my_phys, my_within, tok_valid, m_kvh, p.key_value_heads,
+                   p.page_tokens, t_local, v_local, tg.buf.kv);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. S_part[sg] = Q_reg [16, 64] @ K^T [64, 16] + store disjoint tg.s[sg]
+    //    (Barrier #2).
     simdgroup_float8x8 s00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 s01 = s00, s10 = s00, s11 = s00;
-    #pragma clang loop unroll(disable)
-    for (uint grp = 0u; grp < 2u; ++grp) {
-      Ops::load_k128(k_codes, k_meta, my_within, tok_valid, m_kvh,
-                     p.key_value_heads, p.page_tokens, grp, t_local, v_local,
-                     tg.stage.qk128);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      #pragma clang loop unroll(full)
-      for (uint k8 = 0u; k8 < 4u; ++k8) {
-        const uint d_off = grp * 128u + sg * 32u + k8 * 8u;
-        QkFragT q0, q1, k0, k1;
-        simdgroup_load(q0, &tg.q_out.q[0u * 256u + d_off], 256ul,
-                       ulong2(0ul, 0ul), false);
-        simdgroup_load(q1, &tg.q_out.q[8u * 256u + d_off], 256ul,
-                       ulong2(0ul, 0ul), false);
-        simdgroup_load(k0, &tg.stage.qk128[0u * 128u + sg * 32u + k8 * 8u],
-                       128ul, ulong2(0ul, 0ul), true);
-        simdgroup_load(k1, &tg.stage.qk128[8u * 128u + sg * 32u + k8 * 8u],
-                       128ul, ulong2(0ul, 0ul), true);
-        simdgroup_multiply_accumulate(s00, q0, k0, s00);
-        simdgroup_multiply_accumulate(s01, q0, k1, s01);
-        simdgroup_multiply_accumulate(s10, q1, k0, s10);
-        simdgroup_multiply_accumulate(s11, q1, k1, s11);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+#define QSA_MMA_QK_STEP(Q0, Q1, KOFF)                                          \
+  do {                                                                         \
+    QkFragT k0, k1;                                                            \
+    simdgroup_load(k0, &tg.buf.kv[0u * 256u + sg_col + (KOFF)], 256ul,         \
+                   ulong2(0ul, 0ul), true);                                    \
+    simdgroup_load(k1, &tg.buf.kv[8u * 256u + sg_col + (KOFF)], 256ul,         \
+                   ulong2(0ul, 0ul), true);                                    \
+    simdgroup_multiply_accumulate(s00, Q0, k0, s00);                           \
+    simdgroup_multiply_accumulate(s01, Q0, k1, s01);                           \
+    simdgroup_multiply_accumulate(s10, Q1, k0, s10);                           \
+    simdgroup_multiply_accumulate(s11, Q1, k1, s11);                           \
+  } while (0)
+    QSA_MMA_QK_STEP(q00, q10, 0u);
+    QSA_MMA_QK_STEP(q01, q11, 8u);
+    QSA_MMA_QK_STEP(q02, q12, 16u);
+    QSA_MMA_QK_STEP(q03, q13, 24u);
+    QSA_MMA_QK_STEP(q04, q14, 32u);
+    QSA_MMA_QK_STEP(q05, q15, 40u);
+    QSA_MMA_QK_STEP(q06, q16, 48u);
+    QSA_MMA_QK_STEP(q07, q17, 56u);
+#undef QSA_MMA_QK_STEP
 
-    // 2. Store partial S[sg] into aliased 4 KiB stage.s.
-    simdgroup_store(s00, &tg.stage.s[sg][0u * 16u + 0u], 16ul, ulong2(0ul, 0ul),
+    simdgroup_store(s00, &tg.s[sg][0u * 16u + 0u], 16ul, ulong2(0ul, 0ul),
                     false);
-    simdgroup_store(s01, &tg.stage.s[sg][0u * 16u + 8u], 16ul, ulong2(0ul, 0ul),
+    simdgroup_store(s01, &tg.s[sg][0u * 16u + 8u], 16ul, ulong2(0ul, 0ul),
                     false);
-    simdgroup_store(s10, &tg.stage.s[sg][8u * 16u + 0u], 16ul, ulong2(0ul, 0ul),
+    simdgroup_store(s10, &tg.s[sg][8u * 16u + 0u], 16ul, ulong2(0ul, 0ul),
                     false);
-    simdgroup_store(s11, &tg.stage.s[sg][8u * 16u + 8u], 16ul, ulong2(0ul, 0ul),
+    simdgroup_store(s11, &tg.s[sg][8u * 16u + 8u], 16ul, ulong2(0ul, 0ul),
                     false);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 3. 4-SG parallel 16-lane warp-reduce FP32 online softmax (all 128 thr active!).
+    // 3. Overlapped full V [16, 256] load (-> tg.buf.kv_h) + 4-SG parallel
+    //    16-lane warp-reduce FP32 online softmax (tg.s -> tg.p/diag)
+    //    (ZERO barrier between them; Barrier #3 after both!).
+    Ops::load_v256(vc, my_phys, my_within, tok_valid, m_kvh, p.key_value_heads,
+                   p.page_tokens, t_local, v_local, tg.buf.kv_h);
     {
       const uint m_active_h = tg.meta[0];
       const uint half_sg = lane >> 4u;
@@ -4551,10 +4328,8 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
         const bool row_ok = (row < m_active_h);
         const bool c_valid = row_ok && (col < tile_valid_n);
         const float sv =
-            c_valid ? ((tg.stage.s[0][row * 16u + col] +
-                        tg.stage.s[1][row * 16u + col]) +
-                       (tg.stage.s[2][row * 16u + col] +
-                        tg.stage.s[3][row * 16u + col]))
+            c_valid ? ((tg.s[0][row * 16u + col] + tg.s[1][row * 16u + col]) +
+                       (tg.s[2][row * 16u + col] + tg.s[3][row * 16u + col]))
                     : -INFINITY;
         float tmax = sv;
         tmax = max(tmax, simd_shuffle_xor(tmax, 8u));
@@ -4567,13 +4342,14 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
         const float alpha = (prev_m == -INFINITY || !has_valid_score)
                                 ? 0.0f
                                 : Ops::exp_score(prev_m - new_m);
-        const float pv = c_valid ? Ops::exp_score(sv - new_m) : 0.0f;
-        float psum = pv;
+        const half pv_h =
+            c_valid ? half(Ops::exp_score(sv - new_m)) : half(0.0h);
+        float psum = float(pv_h);
         psum += simd_shuffle_xor(psum, 8u);
         psum += simd_shuffle_xor(psum, 4u);
         psum += simd_shuffle_xor(psum, 2u);
         psum += simd_shuffle_xor(psum, 1u);
-        tg.p[row * 16u + col] = PT(pv);
+        tg.p[row * 16u + col] = pv_h;
         if (col == 0u) {
           if (row_ok) {
             const float diag_val =
@@ -4597,7 +4373,7 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 4. In-register diagonal MMA rescale of o00..o07, o10..o17.
+    // 4. Diagonal rescale + full `half8x8 -> float8x8` P@V (Barrier #4).
     if ((tg.rescale_flags[0] | tg.rescale_flags[1]) != 0u) {
       simdgroup_float8x8 d_alpha;
       const simdgroup_float8x8 zm =
@@ -4627,10 +4403,33 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
       simdgroup_multiply_accumulate(o17, d_alpha, o17, zm);
     }
 
-    // 5. O += P [16, 16] @ V [16, 256] (exits with TG barrier).
-    Ops::accum_pv(vc, my_phys, my_within, tok_valid, m_kvh, p.key_value_heads,
-                  p.page_tokens, t_local, v_local, sg, tg, o00, o01, o02, o03,
-                  o04, o05, o06, o07, o10, o11, o12, o13, o14, o15, o16, o17);
+    simdgroup_half8x8 p00, p01, p10, p11;
+    simdgroup_load(p00, &tg.p[0u * 16u + 0u], 16ul, ulong2(0ul, 0ul), false);
+    simdgroup_load(p01, &tg.p[0u * 16u + 8u], 16ul, ulong2(0ul, 0ul), false);
+    simdgroup_load(p10, &tg.p[8u * 16u + 0u], 16ul, ulong2(0ul, 0ul), false);
+    simdgroup_load(p11, &tg.p[8u * 16u + 8u], 16ul, ulong2(0ul, 0ul), false);
+#define QSA_MMA_PV_COL2(O0, O1, VOFF)                                          \
+  do {                                                                         \
+    simdgroup_half8x8 v0, v1;                                                  \
+    simdgroup_load(v0, &tg.buf.kv_h[0u * 256u + sg_col + (VOFF)], 256ul,       \
+                   ulong2(0ul, 0ul), false);                                   \
+    simdgroup_load(v1, &tg.buf.kv_h[8u * 256u + sg_col + (VOFF)], 256ul,       \
+                   ulong2(0ul, 0ul), false);                                   \
+    simdgroup_multiply_accumulate(O0, p00, v0, O0);                            \
+    simdgroup_multiply_accumulate(O0, p01, v1, O0);                            \
+    simdgroup_multiply_accumulate(O1, p10, v0, O1);                            \
+    simdgroup_multiply_accumulate(O1, p11, v1, O1);                            \
+  } while (0)
+    QSA_MMA_PV_COL2(o00, o10, 0u);
+    QSA_MMA_PV_COL2(o01, o11, 8u);
+    QSA_MMA_PV_COL2(o02, o12, 16u);
+    QSA_MMA_PV_COL2(o03, o13, 24u);
+    QSA_MMA_PV_COL2(o04, o14, 32u);
+    QSA_MMA_PV_COL2(o05, o15, 40u);
+    QSA_MMA_PV_COL2(o06, o16, 48u);
+    QSA_MMA_PV_COL2(o07, o17, 56u);
+#undef QSA_MMA_PV_COL2
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   const uint e_active_h = tg.meta[0];
@@ -4640,7 +4439,52 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
   const uint e_split = g.x;
   const uint e_split_count = max(1u, qsa.split_count);
 
-  // Fast single-split bypass: zero atomics, zero scratch traffic!
+  // 2-Pass Split-Partial Epilogue (ZERO cross-TG atomics, ZERO seq_cst fences;
+  // pairs directly with fast 24-TG `qwen4_sparse_attention_split_merge_hd256`!).
+  if (!SELF_MERGE) {
+    #pragma clang loop unroll(full)
+    for (uint m8 = 0u; m8 < 2u; ++m8) {
+      const uint row_base = m8 * 8u;
+      if (row_base < e_active_h) {
+        if (m8 == 1u)
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (m8 == 0u) {
+          qsa_mma_store_o_row8(o00, o01, o02, o03, o04, o05, o06, o07, sg,
+                               tg.buf.out8);
+        } else {
+          qsa_mma_store_o_row8(o10, o11, o12, o13, o14, o15, o16, o17, sg,
+                               tg.buf.out8);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint n_rows_in_half = min(8u, e_active_h - row_base);
+        for (uint r_in_8 = sg; r_in_8 < n_rows_in_half; r_in_8 += 4u) {
+          const uint m = row_base + r_in_8;
+          const uint head = e_head0 + m;
+          const ulong rec =
+              (ulong(e_t) * p.query_heads + ulong(head)) * ulong(e_split_count) +
+              ulong(e_split);
+          const float hm = tg.row_m[m];
+          const float den = tg.row_l[m];
+          if (lane == 0u) {
+            partial_max_f[rec] = hm;
+            partial_sum_f[rec] = den;
+          }
+          const float inv_den = (den > 0.0f) ? (1.0f / den) : 0.0f;
+          threadgroup const float4 *o_src4 =
+              reinterpret_cast<threadgroup const float4 *>(tg.buf.out8 +
+                                                           r_in_8 * 256u);
+          device half4 *po4 =
+              reinterpret_cast<device half4 *>(partial_out_h + rec * 256ul);
+          po4[lane] = half4(o_src4[lane] * inv_den);
+          po4[32u + lane] = half4(o_src4[32u + lane] * inv_den);
+        }
+      }
+    }
+    return;
+  }
+
+  // 1-Pass Self-Merging Epilogue: fast single-split bypass (zero atomics!).
   if (e_active_splits == 1u) {
     #pragma clang loop unroll(full)
     for (uint m8 = 0u; m8 < 2u; ++m8) {
@@ -4649,11 +4493,11 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
         if (m8 == 1u)
           threadgroup_barrier(mem_flags::mem_threadgroup);
         if (m8 == 0u) {
-          Ops::store_o_row8(o00, o01, o02, o03, o04, o05, o06, o07, sg,
-                            tg.q_out.out8);
+          qsa_mma_store_o_row8(o00, o01, o02, o03, o04, o05, o06, o07, sg,
+                               tg.buf.out8);
         } else {
-          Ops::store_o_row8(o10, o11, o12, o13, o14, o15, o16, o17, sg,
-                            tg.q_out.out8);
+          qsa_mma_store_o_row8(o10, o11, o12, o13, o14, o15, o16, o17, sg,
+                               tg.buf.out8);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4664,7 +4508,7 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
           const float den = tg.row_l[m];
           const float inv_den = (den > 0.0f) ? (1.0f / den) : 0.0f;
           threadgroup const float4 *o_src4 =
-              reinterpret_cast<threadgroup const float4 *>(tg.q_out.out8 +
+              reinterpret_cast<threadgroup const float4 *>(tg.buf.out8 +
                                                            r_in_8 * 256u);
           const float4 r0 = o_src4[lane] * inv_den;
           const float4 r1 = o_src4[32u + lane] * inv_den;
@@ -4693,8 +4537,8 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
     return;
   }
 
-  // Multi-split epilogue: store 1/l-normalized half2 partials (overflow-safe!)
-  // + partial_max + partial_sum via coherent device atomics.
+  // Multi-split self-merge epilogue: store 1/l-normalized half2 partials +
+  // self-resetting `split_done[g.y]` producer-only merge.
   #pragma clang loop unroll(full)
   for (uint m8 = 0u; m8 < 2u; ++m8) {
     const uint row_base = m8 * 8u;
@@ -4702,11 +4546,11 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
       if (m8 == 1u)
         threadgroup_barrier(mem_flags::mem_threadgroup);
       if (m8 == 0u) {
-        Ops::store_o_row8(o00, o01, o02, o03, o04, o05, o06, o07, sg,
-                          tg.q_out.out8);
+        qsa_mma_store_o_row8(o00, o01, o02, o03, o04, o05, o06, o07, sg,
+                             tg.buf.out8);
       } else {
-        Ops::store_o_row8(o10, o11, o12, o13, o14, o15, o16, o17, sg,
-                          tg.q_out.out8);
+        qsa_mma_store_o_row8(o10, o11, o12, o13, o14, o15, o16, o17, sg,
+                             tg.buf.out8);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4727,7 +4571,7 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
         }
         const float inv_den = (den > 0.0f) ? (1.0f / den) : 0.0f;
         threadgroup const float4 *o_src4 =
-            reinterpret_cast<threadgroup const float4 *>(tg.q_out.out8 +
+            reinterpret_cast<threadgroup const float4 *>(tg.buf.out8 +
                                                          r_in_8 * 256u);
         const half4 h0 = half4(o_src4[lane] * inv_den);
         const half4 h1 = half4(o_src4[32u + lane] * inv_den);
@@ -4765,8 +4609,6 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
                       thread_scope_device);
 
-  // Elected last split TG: all 4 SGs merge 3 Q-heads/SG in parallel with
-  // ZERO TG barriers and fused sigmoid(gate) output!
   for (uint m = sg; m < e_active_h; m += 4u) {
     const uint head = e_head0 + m;
     const ulong base_rec =
@@ -4858,6 +4700,60 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_split_fused_h
   }
 }
 
+// 2-Pass Split-Partial kernels (80 TGs = 40 splits x 2 KVH, 0 atomics,
+// pairs directly with existing 24-TG `qwen4_sparse_attention_split_merge_hd256`).
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_sparse_attention_gqa12_mma_split_partial_bf16_hd256(
+    device const bfloat *q, device const uchar *kc, device const uchar *vc,
+    device float *partial_max, device float *partial_sum,
+    device half *partial_output, device const uint *pages,
+    device const uint *selected, constant QfPagedAttentionParams &p,
+    constant QsaSplitParams &qsa, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup QsaMmaTgShared<0u> tg;
+  qsa_attention_gqa12_mma_hd256_core<0u, false>(
+      q, nullptr, kc, vc, nullptr, partial_max, partial_sum, partial_output,
+      nullptr, nullptr, nullptr, nullptr, pages, selected, p, qsa, tg, tid,
+      lane, sg, g);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256(
+    device const bfloat *q, device const uchar *kc, device const uchar *vc,
+    device float *partial_max, device float *partial_sum,
+    device half *partial_output, device const uint *pages,
+    device const uint *selected, constant QfPagedAttentionParams &p,
+    constant QsaSplitParams &qsa, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup QsaMmaTgShared<1u> tg;
+  qsa_attention_gqa12_mma_hd256_core<1u, false>(
+      q, nullptr, kc, vc, nullptr, partial_max, partial_sum, partial_output,
+      nullptr, nullptr, nullptr, nullptr, pages, selected, p, qsa, tg, tid,
+      lane, sg, g);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256(
+    device const bfloat *q, device const uchar *kc, device const uchar *vc,
+    device float *partial_max, device float *partial_sum,
+    device half *partial_output, device const uint *pages,
+    device const uint *selected, constant QfPagedAttentionParams &p,
+    constant QsaSplitParams &qsa, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup QsaMmaTgShared<2u> tg;
+  qsa_attention_gqa12_mma_hd256_core<2u, false>(
+      q, nullptr, kc, vc, nullptr, partial_max, partial_sum, partial_output,
+      nullptr, nullptr, nullptr, nullptr, pages, selected, p, qsa, tg, tid,
+      lane, sg, g);
+}
+
+// 1-Pass Self-Merging kernels (fallback / A/B via OMLX_M5_QSA_GQA12_2PASS=0).
 [[max_total_threads_per_threadgroup(128)]]
 kernel void qwen4_sparse_attention_gqa12_mma_split_fused_bf16_hd256(
     device const bfloat *q, device const bfloat *gate, device const uchar *kc,
@@ -4871,9 +4767,10 @@ kernel void qwen4_sparse_attention_gqa12_mma_split_fused_bf16_hd256(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 g [[threadgroup_position_in_grid]]) {
   threadgroup QsaMmaTgShared<0u> tg;
-  qsa_attention_gqa12_mma_split_fused_hd256_core<0u>(
-      q, gate, kc, vc, out, partial_max_u32, partial_sum_u32, partial_out_u32,
-      split_done, pages, selected, p, qsa, tg, tid, lane, sg, g);
+  qsa_attention_gqa12_mma_hd256_core<0u, true>(
+      q, gate, kc, vc, out, nullptr, nullptr, nullptr, partial_max_u32,
+      partial_sum_u32, partial_out_u32, split_done, pages, selected, p, qsa,
+      tg, tid, lane, sg, g);
 }
 
 [[max_total_threads_per_threadgroup(128)]]
@@ -4889,9 +4786,10 @@ kernel void qwen4_sparse_attention_gqa12_mma_split_fused_affine4_legacy_hd256(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 g [[threadgroup_position_in_grid]]) {
   threadgroup QsaMmaTgShared<1u> tg;
-  qsa_attention_gqa12_mma_split_fused_hd256_core<1u>(
-      q, gate, kc, vc, out, partial_max_u32, partial_sum_u32, partial_out_u32,
-      split_done, pages, selected, p, qsa, tg, tid, lane, sg, g);
+  qsa_attention_gqa12_mma_hd256_core<1u, true>(
+      q, gate, kc, vc, out, nullptr, nullptr, nullptr, partial_max_u32,
+      partial_sum_u32, partial_out_u32, split_done, pages, selected, p, qsa,
+      tg, tid, lane, sg, g);
 }
 
 [[max_total_threads_per_threadgroup(128)]]
@@ -4907,7 +4805,8 @@ kernel void qwen4_sparse_attention_gqa12_mma_split_fused_affine4_planar_hd256(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 g [[threadgroup_position_in_grid]]) {
   threadgroup QsaMmaTgShared<2u> tg;
-  qsa_attention_gqa12_mma_split_fused_hd256_core<2u>(
-      q, gate, kc, vc, out, partial_max_u32, partial_sum_u32, partial_out_u32,
-      split_done, pages, selected, p, qsa, tg, tid, lane, sg, g);
+  qsa_attention_gqa12_mma_hd256_core<2u, true>(
+      q, gate, kc, vc, out, nullptr, nullptr, nullptr, partial_max_u32,
+      partial_sum_u32, partial_out_u32, split_done, pages, selected, p, qsa,
+      tg, tid, lane, sg, g);
 }

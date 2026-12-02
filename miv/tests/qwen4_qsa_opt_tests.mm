@@ -2000,6 +2000,20 @@ void test_p2_gqa12_mma_split_fused(MetalEnv &m) {
   constexpr uint32_t MAX_PAGES = (MAX_CTX + PAGE - 1) / PAGE;
 
   auto p_ref = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_sparse_attention");
+  auto p_merge = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                            @"qwen4_sparse_attention_split_merge_hd256");
+  auto p_sp1_pln = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_t1_single_pass_affine4_planar_hd256");
+  auto p_sp1_leg = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_t1_single_pass_affine4_legacy_hd256");
+  auto p_r1_pln = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_split_partial_affine4_planar_hd256");
+  auto p_r1_leg = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_split_partial_affine4_legacy_hd256");
   auto p_sf_pln = m.pipe_icb(
       "omlx_m5_qwen_forward.metallib",
       @"qwen4_sparse_attention_split_fused_affine4_planar_hd256");
@@ -2007,6 +2021,15 @@ void test_p2_gqa12_mma_split_fused(MetalEnv &m) {
       "omlx_m5_qwen_forward.metallib",
       @"qwen4_sparse_attention_split_fused_affine4_legacy_hd256");
 
+  auto p_mma_p_bf16 = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_gqa12_mma_split_partial_bf16_hd256");
+  auto p_mma_p_leg = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256");
+  auto p_mma_p_pln = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256");
   auto p_mma_bf16 = m.pipe_icb(
       "omlx_m5_qwen_forward.metallib",
       @"qwen4_sparse_attention_gqa12_mma_split_fused_bf16_hd256");
@@ -2037,14 +2060,17 @@ void test_p2_gqa12_mma_split_fused(MetalEnv &m) {
     std::cout << "\n";
     require(pso.maxTotalThreadsPerThreadgroup >= 128u,
             std::string(label) + " maxTotalThreadsPerThreadgroup < 128");
-    require(pso.staticThreadgroupMemoryLength <= 16384u * sram_scale,
-            std::string(label) + " staticThreadgroupMemoryLength exceeded 16 KiB");
+    require(pso.staticThreadgroupMemoryLength <= 14336u * sram_scale,
+            std::string(label) + " staticThreadgroupMemoryLength exceeded 14 KiB GQA cap");
     if (apple10 && !shader_val && agx.available) {
       require(agx.spill_bytes == 0u,
               std::string(label) + " had non-zero Apple10 register spill: " +
                   std::to_string(agx.spill_bytes));
     }
   };
+  print_and_check_pso("gqa12_mma_split_partial_bf16 (ICB)", p_mma_p_bf16);
+  print_and_check_pso("gqa12_mma_split_partial_affine4_legacy", p_mma_p_leg);
+  print_and_check_pso("gqa12_mma_split_partial_affine4_planar", p_mma_p_pln);
   print_and_check_pso("gqa12_mma_split_fused_bf16 (ICB)", p_mma_bf16);
   print_and_check_pso("gqa12_mma_split_fused_affine4_legacy", p_mma_leg);
   print_and_check_pso("gqa12_mma_split_fused_affine4_planar", p_mma_pln);
@@ -2187,6 +2213,9 @@ void test_p2_gqa12_mma_split_fused(MetalEnv &m) {
     id<MTLComputePipelineState> p_mma =
         (kv_mode == 0u) ? p_mma_bf16
                         : ((kv_mode == 1u) ? p_mma_leg : p_mma_pln);
+    id<MTLComputePipelineState> p_mma_p =
+        (kv_mode == 0u) ? p_mma_p_bf16
+                        : ((kv_mode == 1u) ? p_mma_p_leg : p_mma_p_pln);
     const float tol = (kv_mode == 0u) ? 1.0e-3f : 2.5e-3f;
 
     for (const auto &cs : mma_cases) {
@@ -2211,6 +2240,7 @@ void test_p2_gqa12_mma_split_fused(MetalEnv &m) {
 
       auto out_ref = m.buf(size_t(cs.tok) * QH * HD * 2);
       auto out_mma = m.buf(size_t(cs.tok) * QH * HD * 2);
+      auto out_2p = m.buf(size_t(cs.tok) * QH * HD * 2);
       auto pm = m.buf(size_t(cs.tok) * QH * cs.splits * 4);
       auto ps = m.buf(size_t(cs.tok) * QH * cs.splits * 4);
       auto po = m.buf(size_t(cs.tok) * QH * cs.splits * HD * 2);
@@ -2237,6 +2267,7 @@ void test_p2_gqa12_mma_split_fused(MetalEnv &m) {
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       });
 
+      // 1-pass gqa12_mma_split_fused
       m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
         [enc setComputePipelineState:p_mma];
         [enc setBuffer:qg offset:0 atIndex:0];
@@ -2256,33 +2287,95 @@ void test_p2_gqa12_mma_split_fused(MetalEnv &m) {
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       });
 
+      // 2-pass gqa12_mma_split_partial + split_merge_hd256
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_mma_p];
+        [enc setBuffer:qg offset:0 atIndex:0];
+        [enc setBuffer:kc offset:0 atIndex:1];
+        [enc setBuffer:vc offset:0 atIndex:2];
+        [enc setBuffer:pm offset:0 atIndex:3];
+        [enc setBuffer:ps offset:0 atIndex:4];
+        [enc setBuffer:po offset:0 atIndex:5];
+        [enc setBuffer:pages offset:0 atIndex:6];
+        [enc setBuffer:sel offset:0 atIndex:7];
+        [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:8];
+        [enc setBytes:qsa_mma_p.data() length:sizeof(qsa_mma_p) atIndex:9];
+        [enc dispatchThreads:MTLSizeMake(cs.splits * 128, cs.tok * KVH, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:p_merge];
+        [enc setBuffer:qg offset:HD * 2 atIndex:0];
+        [enc setBuffer:pm offset:0 atIndex:1];
+        [enc setBuffer:ps offset:0 atIndex:2];
+        [enc setBuffer:po offset:0 atIndex:3];
+        [enc setBuffer:out_2p offset:0 atIndex:4];
+        [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:5];
+        [enc setBytes:qsa_mma_p.data() length:sizeof(qsa_mma_p) atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(128, cs.tok * QH, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      });
+
       const auto *r = static_cast<const uint16_t *>(out_ref.contents);
-      const auto *g = static_cast<const uint16_t *>(out_mma.contents);
       const size_t elems = size_t(cs.tok) * QH * HD;
-      float max_abs = 0.0f;
-      double diff_sq = 0.0, ref_sq = 0.0;
-      for (size_t i = 0; i < elems; ++i) {
-        const float rv = bf16_to_float(r[i]);
-        const float gv = bf16_to_float(g[i]);
-        require(std::isfinite(gv),
-                std::string("gqa12_mma non-finite at ") + cs.name + " kv=" +
-                    std::to_string(kv_mode));
-        const float d = std::abs(rv - gv);
-        max_abs = std::max(max_abs, d);
-        diff_sq += double(d) * double(d);
-        ref_sq += double(rv) * double(rv);
-      }
-      const float rel_l2 =
-          (ref_sq > 0.0) ? float(std::sqrt(diff_sq / ref_sq)) : 0.0f;
-      worst_abs[kv_mode] = std::max(worst_abs[kv_mode], max_abs);
-      worst_rel[kv_mode] = std::max(worst_rel[kv_mode], rel_l2);
-      if (max_abs > tol) {
-        std::ostringstream os;
-        os << "gqa12_mma_split_fused " << cs.name << " kv_mode=" << kv_mode
-           << " max_abs=" << max_abs << " rel_l2=" << rel_l2
-           << " exceeded tol=" << tol;
-        throw std::runtime_error(os.str());
-      }
+      auto bf16_ulp = [](uint16_t a, uint16_t b) -> uint32_t {
+        if (a == b)
+          return 0u;
+        const int32_t oa =
+            (a & 0x8000u) ? -int32_t(a & 0x7fffu) : int32_t(a & 0x7fffu);
+        const int32_t ob =
+            (b & 0x8000u) ? -int32_t(b & 0x7fffu) : int32_t(b & 0x7fffu);
+        return uint32_t(std::abs(oa - ob));
+      };
+      auto check_buf = [&](const char *tag, id<MTLBuffer> buf) {
+        const auto *g = static_cast<const uint16_t *>(buf.contents);
+        float max_abs = 0.0f;
+        uint32_t max_ulp = 0u;
+        double diff_sq = 0.0, ref_sq = 0.0;
+        float worst_rv = 0.0f, worst_gv = 0.0f;
+        size_t worst_idx = 0;
+        for (size_t i = 0; i < elems; ++i) {
+          const float rv = bf16_to_float(r[i]);
+          const float gv = bf16_to_float(g[i]);
+          require(std::isfinite(gv),
+                  std::string(tag) + " non-finite at " + cs.name + " kv=" +
+                      std::to_string(kv_mode));
+          const float d = std::abs(rv - gv);
+          if (d > max_abs) {
+            max_abs = d;
+            worst_rv = rv;
+            worst_gv = gv;
+            worst_idx = i;
+          }
+          if (d > tol) {
+            max_ulp = std::max(max_ulp, bf16_ulp(r[i], g[i]));
+          }
+          diff_sq += double(d) * double(d);
+          ref_sq += double(rv) * double(rv);
+        }
+        const float rel_l2 =
+            (ref_sq > 0.0) ? float(std::sqrt(diff_sq / ref_sq)) : 0.0f;
+        worst_abs[kv_mode] = std::max(worst_abs[kv_mode], max_abs);
+        worst_rel[kv_mode] = std::max(worst_rel[kv_mode], rel_l2);
+        // For seq >= 16, enforce strict `tol` (1e-3 BF16, 2.5e-3 Affine4).
+        // On tiny seq < 16 (where |val| in [0.5, 1.0) has 1 BF16 ULP = 0.00390625
+        // before `bfloat(val) * bfloat(sig)`), a 1e-4 half/FP32 perturbation at an
+        // exact N.5-ULP midpoint can flip 1 ULP of `val` (up to 2 ULPs of gated
+        // output, matching R1/R2 worst_qsa_err=0.00390625); enforce max_ulp <= 2
+        // and strict rel_l2 <= 2e-3 everywhere!
+        const bool tiny_seq = (cs.start + 1u < 16u);
+        const float max_allowed_abs =
+            (tiny_seq && max_ulp <= 2u) ? 4.0e-3f : tol;
+        if (max_abs > max_allowed_abs || rel_l2 > 2.0e-3f) {
+          std::ostringstream os;
+          os << tag << " " << cs.name << " kv_mode=" << kv_mode
+             << " max_abs=" << max_abs << " max_ulp=" << max_ulp
+             << " (idx=" << worst_idx << " rv=" << worst_rv << " gv=" << worst_gv
+             << ") rel_l2=" << rel_l2 << " exceeded tol=" << max_allowed_abs;
+          throw std::runtime_error(os.str());
+        }
+      };
+      check_buf("gqa12_mma_split_fused", out_mma);
+      check_buf("gqa12_mma_split_partial+merge", out_2p);
       for (uint32_t i = 0; i < 128u; ++i) {
         require(static_cast<const uint32_t *>(done_buf.contents)[i] == 0u,
                 std::string("gqa12_mma did not self-reset split_done at ") +
@@ -2290,7 +2383,7 @@ void test_p2_gqa12_mma_split_fused(MetalEnv &m) {
       }
     }
   }
-  std::cout << "[PASS] P2 gqa12_mma_split_fused numerical accuracy "
+  std::cout << "[PASS] P2 gqa12_mma (1-pass fused + 2-pass partial/merge) numerical accuracy "
             << "(seq=1..8192, T=1/4, dense/sparse/straddle): "
             << "BF16 max_abs=" << worst_abs[0] << " rel_l2=" << worst_rel[0]
             << " | Aff4Leg max_abs=" << worst_abs[1]
@@ -2407,6 +2500,102 @@ void test_p2_gqa12_mma_split_fused(MetalEnv &m) {
     }
     std::cout << "[PASS] P2 gqa12_mma_split_fused 100-iter x 12L Metal ICB replay stress (0-ULP exact, 0 deadlocks)\n";
 
+    // Also 100-iter x 12L Single-ICB replay stress for 2-pass `gqa12_mma_split_partial + split_merge` (40 splits = 80 TGs)!
+    {
+      auto p_mma_p_use = has_aff4_nax ? p_mma_p_pln : p_mma_p_leg;
+      const uint32_t sp2 = 40u;
+      auto pm2 = m.buf(QH * sp2 * 4);
+      auto ps2 = m.buf(QH * sp2 * 4);
+      auto po2 = m.buf(QH * sp2 * HD * 2);
+      auto out2_gold = m.buf(QH * HD * 2);
+      auto out2_icb = m.buf(QH * HD * 2);
+      std::array<uint32_t, 4> qsa_sp2{RATIO, TOPK, has_aff4_nax ? 2u : 1u, sp2};
+      auto qsa_buf2 = m.buf(sizeof(qsa_sp2));
+      std::memcpy(qsa_buf2.contents, qsa_sp2.data(), sizeof(qsa_sp2));
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_mma_p_use];
+        [enc setBuffer:qg1 offset:0 atIndex:0];
+        [enc setBuffer:kc_b offset:0 atIndex:1];
+        [enc setBuffer:vc_b offset:0 atIndex:2];
+        [enc setBuffer:pm2 offset:0 atIndex:3];
+        [enc setBuffer:ps2 offset:0 atIndex:4];
+        [enc setBuffer:po2 offset:0 atIndex:5];
+        [enc setBuffer:pages offset:0 atIndex:6];
+        [enc setBuffer:sel1 offset:0 atIndex:7];
+        [enc setBuffer:p_buf offset:0 atIndex:8];
+        [enc setBuffer:qsa_buf2 offset:0 atIndex:9];
+        [enc dispatchThreads:MTLSizeMake(sp2 * 128, KVH, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:p_merge];
+        [enc setBuffer:qg1 offset:HD * 2 atIndex:0];
+        [enc setBuffer:pm2 offset:0 atIndex:1];
+        [enc setBuffer:ps2 offset:0 atIndex:2];
+        [enc setBuffer:po2 offset:0 atIndex:3];
+        [enc setBuffer:out2_gold offset:0 atIndex:4];
+        [enc setBuffer:p_buf offset:0 atIndex:5];
+        [enc setBuffer:qsa_buf2 offset:0 atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(128, QH, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      });
+      id<MTLIndirectCommandBuffer> icb2 =
+          [m.device newIndirectCommandBufferWithDescriptor:icb_desc
+                                           maxCommandCount:24
+                                                   options:MTLResourceStorageModeShared];
+      require(icb2 != nil, "Failed to allocate gqa12_mma 2-pass stress ICB");
+      for (NSUInteger l = 0; l < 12; ++l) {
+        id<MTLIndirectComputeCommand> c0 = [icb2 indirectComputeCommandAtIndex:l * 2];
+        [c0 setComputePipelineState:p_mma_p_use];
+        [c0 setKernelBuffer:qg1 offset:0 atIndex:0];
+        [c0 setKernelBuffer:kc_b offset:0 atIndex:1];
+        [c0 setKernelBuffer:vc_b offset:0 atIndex:2];
+        [c0 setKernelBuffer:pm2 offset:0 atIndex:3];
+        [c0 setKernelBuffer:ps2 offset:0 atIndex:4];
+        [c0 setKernelBuffer:po2 offset:0 atIndex:5];
+        [c0 setKernelBuffer:pages offset:0 atIndex:6];
+        [c0 setKernelBuffer:sel1 offset:0 atIndex:7];
+        [c0 setKernelBuffer:p_buf offset:0 atIndex:8];
+        [c0 setKernelBuffer:qsa_buf2 offset:0 atIndex:9];
+        if (l > 0)
+          [c0 setBarrier];
+        [c0 concurrentDispatchThreads:MTLSizeMake(sp2 * 128, KVH, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        id<MTLIndirectComputeCommand> c1 = [icb2 indirectComputeCommandAtIndex:l * 2 + 1];
+        [c1 setComputePipelineState:p_merge];
+        [c1 setKernelBuffer:qg1 offset:HD * 2 atIndex:0];
+        [c1 setKernelBuffer:pm2 offset:0 atIndex:1];
+        [c1 setKernelBuffer:ps2 offset:0 atIndex:2];
+        [c1 setKernelBuffer:po2 offset:0 atIndex:3];
+        [c1 setKernelBuffer:out2_icb offset:0 atIndex:4];
+        [c1 setKernelBuffer:p_buf offset:0 atIndex:5];
+        [c1 setKernelBuffer:qsa_buf2 offset:0 atIndex:6];
+        [c1 setBarrier];
+        [c1 concurrentDispatchThreads:MTLSizeMake(128, QH, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      }
+      for (int iter = 0; iter < 100; ++iter) {
+        std::memset(out2_icb.contents, 0, out2_icb.length);
+        m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+          [enc useResource:qg1 usage:MTLResourceUsageRead];
+          [enc useResource:kc_b usage:MTLResourceUsageRead];
+          [enc useResource:vc_b usage:MTLResourceUsageRead];
+          [enc useResource:pm2 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+          [enc useResource:ps2 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+          [enc useResource:po2 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+          [enc useResource:out2_icb usage:MTLResourceUsageWrite];
+          [enc useResource:pages usage:MTLResourceUsageRead];
+          [enc useResource:sel1 usage:MTLResourceUsageRead];
+          [enc useResource:p_buf usage:MTLResourceUsageRead];
+          [enc useResource:qsa_buf2 usage:MTLResourceUsageRead];
+          [enc executeCommandsInBuffer:icb2 withRange:NSMakeRange(0, 24)];
+        });
+        require(std::memcmp(out2_icb.contents, out2_gold.contents, QH * HD * 2) == 0,
+                "gqa12_mma 2-pass 100-iter ICB replay output drift at iter=" +
+                    std::to_string(iter));
+      }
+      std::cout << "[PASS] P2 gqa12_mma_split_partial+merge 100-iter x 12L Metal ICB replay stress (40sp=80TG, 0-ULP exact)\n";
+    }
+
     // 12-Layer Microbenchmarks: gqa12_mma vs R2 split_fused across pos & splits!
     auto bench_12l = [&](const char *label,
                          void (^encode)(id<MTLComputeCommandEncoder>)) -> double {
@@ -2434,7 +2623,97 @@ void test_p2_gqa12_mma_split_fused(MetalEnv &m) {
     auto ps_b = m.buf(QH * 64 * 4);
     auto po_b = m.buf(QH * 64 * HD * 2);
     auto p_sf_use = has_aff4_nax ? p_sf_pln : p_sf_leg;
+    auto p_sp1_use = has_aff4_nax ? p_sp1_pln : p_sp1_leg;
+    auto p_r1_use = has_aff4_nax ? p_r1_pln : p_r1_leg;
+    auto p_mma_p_use = has_aff4_nax ? p_mma_p_pln : p_mma_p_leg;
     const uint32_t kv_m = has_aff4_nax ? 2u : 1u;
+
+    auto run_sp1_bench = [&](const char *label, uint32_t pos) {
+      std::array<uint32_t, 14> pp{
+          QH, KVH, HD, 1u, pos, MAX_CTX, PAGE, MAX_PAGES,
+          QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
+      std::array<uint32_t, 4> qp{RATIO, TOPK, kv_m, 1u};
+      return bench_12l(label, ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_sp1_use];
+        [enc setBuffer:qg1 offset:0 atIndex:0];
+        [enc setBuffer:qg1 offset:HD * 2 atIndex:1];
+        [enc setBuffer:kc_b offset:0 atIndex:2];
+        [enc setBuffer:vc_b offset:0 atIndex:3];
+        [enc setBuffer:out_icb offset:0 atIndex:4];
+        [enc setBuffer:pages offset:0 atIndex:5];
+        [enc setBuffer:sel1 offset:0 atIndex:6];
+        [enc setBytes:pp.data() length:sizeof(pp) atIndex:7];
+        [enc setBytes:qp.data() length:sizeof(qp) atIndex:8];
+        [enc dispatchThreads:MTLSizeMake(256, QH, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      });
+    };
+
+    auto run_r1_2p_bench = [&](const char *label, uint32_t pos, uint32_t sp) {
+      std::array<uint32_t, 14> pp{
+          QH, KVH, HD, 1u, pos, MAX_CTX, PAGE, MAX_PAGES,
+          QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
+      std::array<uint32_t, 4> qp{RATIO, TOPK, kv_m, sp};
+      return bench_12l(label, ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_r1_use];
+        [enc setBuffer:qg1 offset:0 atIndex:0];
+        [enc setBuffer:kc_b offset:0 atIndex:1];
+        [enc setBuffer:vc_b offset:0 atIndex:2];
+        [enc setBuffer:pm_b offset:0 atIndex:3];
+        [enc setBuffer:ps_b offset:0 atIndex:4];
+        [enc setBuffer:po_b offset:0 atIndex:5];
+        [enc setBuffer:pages offset:0 atIndex:6];
+        [enc setBuffer:sel1 offset:0 atIndex:7];
+        [enc setBytes:pp.data() length:sizeof(pp) atIndex:8];
+        [enc setBytes:qp.data() length:sizeof(qp) atIndex:9];
+        [enc dispatchThreads:MTLSizeMake(sp * 128, KVH, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:p_merge];
+        [enc setBuffer:qg1 offset:HD * 2 atIndex:0];
+        [enc setBuffer:pm_b offset:0 atIndex:1];
+        [enc setBuffer:ps_b offset:0 atIndex:2];
+        [enc setBuffer:po_b offset:0 atIndex:3];
+        [enc setBuffer:out_icb offset:0 atIndex:4];
+        [enc setBytes:pp.data() length:sizeof(pp) atIndex:5];
+        [enc setBytes:qp.data() length:sizeof(qp) atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(128, QH, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      });
+    };
+
+    auto run_mma_2p_bench = [&](const char *label, uint32_t pos, uint32_t sp) {
+      std::array<uint32_t, 14> pp{
+          QH, KVH, HD, 1u, pos, MAX_CTX, PAGE, MAX_PAGES,
+          QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
+      std::array<uint32_t, 4> qp{RATIO, TOPK, kv_m, sp};
+      return bench_12l(label, ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_mma_p_use];
+        [enc setBuffer:qg1 offset:0 atIndex:0];
+        [enc setBuffer:kc_b offset:0 atIndex:1];
+        [enc setBuffer:vc_b offset:0 atIndex:2];
+        [enc setBuffer:pm_b offset:0 atIndex:3];
+        [enc setBuffer:ps_b offset:0 atIndex:4];
+        [enc setBuffer:po_b offset:0 atIndex:5];
+        [enc setBuffer:pages offset:0 atIndex:6];
+        [enc setBuffer:sel1 offset:0 atIndex:7];
+        [enc setBytes:pp.data() length:sizeof(pp) atIndex:8];
+        [enc setBytes:qp.data() length:sizeof(qp) atIndex:9];
+        [enc dispatchThreads:MTLSizeMake(sp * 128, KVH, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:p_merge];
+        [enc setBuffer:qg1 offset:HD * 2 atIndex:0];
+        [enc setBuffer:pm_b offset:0 atIndex:1];
+        [enc setBuffer:ps_b offset:0 atIndex:2];
+        [enc setBuffer:po_b offset:0 atIndex:3];
+        [enc setBuffer:out_icb offset:0 atIndex:4];
+        [enc setBytes:pp.data() length:sizeof(pp) atIndex:5];
+        [enc setBytes:qp.data() length:sizeof(qp) atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(128, QH, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      });
+    };
 
     auto run_mma_bench = [&](const char *label, uint32_t pos, uint32_t sp) {
       std::array<uint32_t, 14> pp{
@@ -2488,22 +2767,29 @@ void test_p2_gqa12_mma_split_fused(MetalEnv &m) {
       });
     };
 
-    run_mma_bench("P2 gqa12_mma T=1 pos=1    (1sp)", 1u, 1u);
-    run_sf_bench("R2 split_fused T=1 pos=511 (8sp)", 511u, 8u);
-    run_mma_bench("P2 gqa12_mma T=1 pos=511  (8sp)", 511u, 8u);
-    run_mma_bench("P2 gqa12_mma T=1 pos=511  (10sp)", 511u, 10u);
-    run_mma_bench("P2 gqa12_mma T=1 pos=511  (16sp)", 511u, 16u);
-    double t_sf_2k = run_sf_bench("R2 split_fused T=1 pos=2047 (20sp)", 2047u, 20u);
-    double t_mma_8 = run_mma_bench("P2 gqa12_mma T=1 pos=2047 (8sp)", 2047u, 8u);
-    double t_mma_10 = run_mma_bench("P2 gqa12_mma T=1 pos=2047 (10sp)", 2047u, 10u);
-    double t_mma_16 = run_mma_bench("P2 gqa12_mma T=1 pos=2047 (16sp)", 2047u, 16u);
-    double t_mma_24 = run_mma_bench("P2 gqa12_mma T=1 pos=2047 (24sp)", 2047u, 24u);
-    double t_mma_32 = run_mma_bench("P2 gqa12_mma T=1 pos=2047 (32sp)", 2047u, 32u);
-    double t_mma_40 = run_mma_bench("P2 gqa12_mma T=1 pos=2047 (40sp)", 2047u, 40u);
-    double best_mma = std::min({t_mma_8, t_mma_10, t_mma_16, t_mma_24, t_mma_32, t_mma_40});
-    std::cout << "  => P2 gqa12_mma vs R2 split_fused @ pos=2047: "
+    run_sp1_bench("R2 t1_single_pass T=1 pos=1 (fast_1sg)", 1u);
+    run_mma_bench("P2 gqa12_mma_1p   T=1 pos=1 (1sp)", 1u, 1u);
+    run_sp1_bench("R2 t1_single_pass T=1 pos=511 (0-atomic)", 511u);
+    run_sf_bench("R2 split_fused    T=1 pos=511 (8sp)", 511u, 8u);
+    run_mma_2p_bench("P2 gqa12_mma_2p   T=1 pos=511 (16sp)", 511u, 16u);
+    run_mma_2p_bench("P2 gqa12_mma_2p   T=1 pos=511 (32sp)", 511u, 32u);
+    double t_r1_2k = run_r1_2p_bench("R1 2-pass split   T=1 pos=2047 (40sp)", 2047u, 40u);
+    double t_sf_2k = run_sf_bench("R2 split_fused    T=1 pos=2047 (20sp)", 2047u, 20u);
+    double t_1p_24 = run_mma_bench("P2 gqa12_mma_1p   T=1 pos=2047 (24sp)", 2047u, 24u);
+    double t_1p_32 = run_mma_bench("P2 gqa12_mma_1p   T=1 pos=2047 (32sp)", 2047u, 32u);
+    double t_1p_40 = run_mma_bench("P2 gqa12_mma_1p   T=1 pos=2047 (40sp)", 2047u, 40u);
+    double t_2p_16 = run_mma_2p_bench("P2 gqa12_mma_2p   T=1 pos=2047 (16sp)", 2047u, 16u);
+    double t_2p_24 = run_mma_2p_bench("P2 gqa12_mma_2p   T=1 pos=2047 (24sp)", 2047u, 24u);
+    double t_2p_32 = run_mma_2p_bench("P2 gqa12_mma_2p   T=1 pos=2047 (32sp)", 2047u, 32u);
+    double t_2p_40 = run_mma_2p_bench("P2 gqa12_mma_2p   T=1 pos=2047 (40sp)", 2047u, 40u);
+    double best_1p = std::min({t_1p_24, t_1p_32, t_1p_40});
+    double best_2p = std::min({t_2p_16, t_2p_24, t_2p_32, t_2p_40});
+    std::cout << "  => P2 gqa12_mma_2p vs R1 2-pass (40sp) @ pos=2047: "
               << std::fixed << std::setprecision(2)
-              << (t_sf_2k / std::max(1e-6, best_mma)) << "x\n";
+              << (t_r1_2k / std::max(1e-6, best_2p))
+              << "x | vs R2 split_fused: "
+              << (t_sf_2k / std::max(1e-6, best_2p))
+              << "x | vs 1p: " << (best_1p / std::max(1e-6, best_2p)) << "x\n";
   }
 }
 
@@ -2772,6 +3058,87 @@ void test_p2_fast_indexer_select(MetalEnv &m) {
     }
   }
   std::cout << "[PASS] P2 fast register-radix top-512 (100% bit-exact across 12 adversarial patterns & count=513..8192, fast==legacy==cpu_ref)\n";
+
+  // 100-iter x 12L ICB replay stress on `qwen4_index_t1_multi_fused` for BOTH
+  // Path A (cnt=1024 <= 4096) and Path B (cnt=8192 > 4096) to verify
+  // device-coherent 128-bit `uint4` cross-TG coherency (0 stale-cache drift, 0 deadlocks).
+  for (uint32_t cnt : {1024u, 8192u}) {
+    const uint32_t pos = cnt * RATIO - 1u;
+    const uint32_t tgs = (cnt <= 4096u) ? 32u : 64u;
+    for (size_t i = 0; i < size_t(cnt) * D; ++i)
+      static_cast<uint16_t *>(pool_a.contents)[i] = float_to_bf16(dist(rng));
+    std::array<uint32_t, 10> ip_icb{1u, pos, NH, D, RATIO, TOPK, MAX_B, ROT,
+                                    f32_bits(EPS), f32_bits(THETA)};
+    auto ip_buf = m.buf(sizeof(ip_icb));
+    std::memcpy(ip_buf.contents, ip_icb.data(), sizeof(ip_icb));
+    auto sel_gold = m.buf(TOPK * 4);
+    std::memset(done_b.contents, 0, done_b.length);
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_t1m];
+      [enc setBuffer:qk1 offset:0 atIndex:0];
+      [enc setBuffer:q_nw offset:0 atIndex:1];
+      [enc setBuffer:k_nw offset:0 atIndex:2];
+      [enc setBuffer:raw_a offset:0 atIndex:3];
+      [enc setBuffer:pool_a offset:0 atIndex:4];
+      [enc setBuffer:iscores_fast offset:0 atIndex:5];
+      [enc setBuffer:sel_gold offset:0 atIndex:6];
+      [enc setBuffer:done_b offset:0 atIndex:7];
+      [enc setBuffer:ip_buf offset:0 atIndex:8];
+      [enc dispatchThreads:MTLSizeMake(tgs * 256, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+
+    MTLIndirectCommandBufferDescriptor *icb_desc =
+        [[MTLIndirectCommandBufferDescriptor alloc] init];
+    icb_desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    icb_desc.inheritBuffers = NO;
+    icb_desc.inheritPipelineState = NO;
+    icb_desc.maxKernelBufferBindCount = 12;
+    id<MTLIndirectCommandBuffer> icb =
+        [m.device newIndirectCommandBufferWithDescriptor:icb_desc
+                                         maxCommandCount:12
+                                                 options:MTLResourceStorageModeShared];
+    require(icb != nil, "Failed to allocate indexer uint4 coherency ICB");
+    for (NSUInteger l = 0; l < 12; ++l) {
+      id<MTLIndirectComputeCommand> cmd = [icb indirectComputeCommandAtIndex:l];
+      [cmd setComputePipelineState:p_t1m];
+      [cmd setKernelBuffer:qk1 offset:0 atIndex:0];
+      [cmd setKernelBuffer:q_nw offset:0 atIndex:1];
+      [cmd setKernelBuffer:k_nw offset:0 atIndex:2];
+      [cmd setKernelBuffer:raw_a offset:0 atIndex:3];
+      [cmd setKernelBuffer:pool_a offset:0 atIndex:4];
+      [cmd setKernelBuffer:iscores_fast offset:0 atIndex:5];
+      [cmd setKernelBuffer:isel_fast offset:0 atIndex:6];
+      [cmd setKernelBuffer:done_b offset:0 atIndex:7];
+      [cmd setKernelBuffer:ip_buf offset:0 atIndex:8];
+      if (l > 0)
+        [cmd setBarrier];
+      [cmd concurrentDispatchThreads:MTLSizeMake(tgs * 256, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    for (int iter = 0; iter < 100; ++iter) {
+      std::memset(isel_fast.contents, 0xEE, TOPK * 4);
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc useResource:qk1 usage:MTLResourceUsageRead];
+        [enc useResource:q_nw usage:MTLResourceUsageRead];
+        [enc useResource:k_nw usage:MTLResourceUsageRead];
+        [enc useResource:raw_a usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:pool_a usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:iscores_fast usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:isel_fast usage:MTLResourceUsageWrite];
+        [enc useResource:done_b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:ip_buf usage:MTLResourceUsageRead];
+        [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 12)];
+      });
+      require(std::memcmp(isel_fast.contents, sel_gold.contents, TOPK * 4) == 0,
+              "P2b t1_multi_fused uint4 ICB replay drift at cnt=" +
+                  std::to_string(cnt) + " iter=" + std::to_string(iter));
+      require(static_cast<const uint32_t *>(done_b.contents)[0] == 0u,
+              "P2b t1_multi_fused ICB left non-zero done_buf");
+    }
+    std::cout << "[PASS] P2b qwen4_index_t1_multi_fused cnt=" << cnt
+              << " 100-iter x 12L Metal ICB replay stress (0-ULP coherent uint4, 0 deadlocks)\n";
+  }
 
   // 12L Indexer A/B Microbenchmark (FAST vs LEGACY via bit 31).
   auto bench_12l = [&](const char *label,

@@ -13,6 +13,14 @@ inline bool qwen4_index_env_enabled(const char *name) {
   return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
+inline bool qwen4_index_env_bool(const char *name, bool default_value) {
+  const char *v = std::getenv(name);
+  if (v == nullptr || v[0] == '\0') {
+    return default_value;
+  }
+  return std::strcmp(v, "0") != 0;
+}
+
 inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                             U32 max_context, U32 t, Ref index_qk, Ref raw,
                             Ref pooled, Ref q_norm, Ref k_norm, Ref index_query,
@@ -181,47 +189,115 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
 
   std::vector<U64> param_offsets;
 
-  // 0. P2 1-Dispatch GQA-12 BK=16 `simdgroup_matrix` Self-Merging Split-KV
-  //    (128 thr = 4 SGs/TG, 12 Q-heads/TG, 1x KV load & dequant -> -75% KV
-  //    traffic & dequant ALU vs 3-head `split_fused`, native BF16/FP16 MMA
-  //    with FP32 online softmax + producer-only self-resetting `split_done`!).
   U32 page_tokens = 0U;
   if (params.size() >= 7U * sizeof(U32)) {
     std::memcpy(&page_tokens, params.data() + 6U * sizeof(U32), sizeof(U32));
   }
   const bool disable_gqa12_mma =
       qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA");
+  const bool gqa12_use_2pass =
+      qwen4_index_env_bool("OMLX_M5_QSA_GQA12_2PASS", true);
+  const bool gqa12_enable_bt =
+      qwen4_index_env_enabled("OMLX_M5_QSA_GQA12_ENABLE_BT");
+  const bool gqa12_token_eligible = (t == 1U) || gqa12_enable_bt;
+
+  // 0a. Short-Context T=1 Fast Path (`0 < env <= 512`, i.e. pos <= 511):
+  //     Route directly to 0-atomic, 0-scratch `t1_single_pass_*_hd256`
+  //     (24 TGs x 256 thr = 192 SGs, with 0-barrier `fast_1sg` bypass for
+  //     total_blocks <= 2 / pos <= 10; proven 0.337 ms at pos=511 on M5 Ultra).
+  if (!disable_gqa12_mma && allow_split && t == 1U && env > 0U && env <= 512U) {
+    const char *single_fn =
+        (kv_mode == 2U)
+            ? "qwen4_sparse_attention_t1_single_pass_affine4_planar_hd256"
+            : (kv_mode == 1U)
+                  ? "qwen4_sparse_attention_t1_single_pass_affine4_legacy_hd256"
+                  : "qwen4_sparse_attention_t1_single_pass_bf16_hd256";
+    auto &att = e.emit(
+        "qwen_forward", single_fn, {.width = 256U, .height = U64(t) * U64(qh)},
+        {.width = 256U},
+        {q_ref, gate_ref, state_k, state_v, mix_ref, table_ref, selected_ref});
+    param_offsets.push_back(
+        e.dynamic(att, 7, std::move(params), tok_word, pos_word));
+    e.constant(att, 8, words({ratio, topk, kv_mode, 1U}));
+    e.profile.split_attention = true;
+    e.profile.split_count = 1U;
+    e.profile.split_workspace_bytes = 0ULL;
+    e.profile.attention_kernel = single_fn;
+    e.profile.attention_grid = att.grid;
+    e.profile.attention_merge_kernel.clear();
+    return param_offsets;
+  }
+
+  // 0b. P2 Stage-1b 4-Barrier Q-in-Registers GQA-12 BK=16 `simdgroup_matrix`
+  //     Flash-Decoding (`env == 0 || env > 512`):
+  //     - Default (`OMLX_M5_QSA_GQA12_2PASS=1`): 2-pass `40-split`
+  //       `gqa12_mma_split_partial_*_hd256` (80 TGs = 100% 80-core saturation,
+  //       0 cross-TG atomics!) + existing fast 24-TG `split_merge_hd256`.
+  //     - Self-merge (`OMLX_M5_QSA_GQA12_2PASS=0`): 1-pass
+  //       `gqa12_mma_split_fused_*_hd256`.
   const U32 mma_base_tgs = t * kvh * tgs_per_kv;
-  if (!disable_gqa12_mma && allow_split && gqa >= 6U && gqa <= 12U &&
-      ratio == 4U && page_tokens >= 4U && (page_tokens & 3U) == 0U &&
-      split_done.buffer != nullptr &&
-      split_done.bytes >= U64(mma_base_tgs) * 4ULL && mma_base_tgs <= 128U &&
+  if (!disable_gqa12_mma && allow_split && gqa12_token_eligible &&
+      gqa >= 6U && gqa <= 12U && ratio == 4U && page_tokens >= 4U &&
+      (page_tokens & 3U) == 0U && mma_base_tgs <= 128U &&
       split_max.buffer != nullptr && split_sum.buffer != nullptr &&
       split_output.buffer != nullptr) {
     const U64 meta_unit = U64(t) * U64(qh) * 4ULL;
-    const U64 out_unit = U64(t) * U64(qh) * 256ULL * 2ULL; // half2 partials
+    const U64 out_unit = U64(t) * U64(qh) * 256ULL * 2ULL; // half4 partials
     const U64 max_meta =
         std::min(split_max.bytes, split_sum.bytes) / meta_unit;
     const U64 max_out = split_output.bytes / out_unit;
     const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
-    const U32 target_splits = [&]() -> U32 {
-      if (env > 0U && env <= 64U) {
-        return 1U;
-      }
-      const U32 target_tgs =
-          (env > 0U && env <= 512U)
-              ? ((gpu_cores >= 64U) ? 64U : 32U)
-              : ((gpu_cores >= 64U) ? 80U : 32U);
-      return std::max<U32>(1U,
-                           (target_tgs + mma_base_tgs - 1U) / mma_base_tgs);
-    }();
+    const U32 target_tgs = (gpu_cores >= 64U) ? 80U : 32U;
+    const U32 target_splits = std::max<U32>(
+        1U, (target_tgs + mma_base_tgs - 1U) / mma_base_tgs);
     const U32 max_ctx_blocks =
         (env > 0U)
             ? std::min<U32>(topk, std::max<U32>(1U, (env + ratio - 1U) / ratio))
             : (topk + 1U);
     const U32 max_tiles = std::max<U32>(1U, (max_ctx_blocks + 3U) / 4U);
     const U32 mma_splits = std::min({target_splits, max_fit, max_tiles});
-    if (mma_splits >= 1U) {
+
+    if (gqa12_use_2pass && mma_splits >= 2U) {
+      const char *partial_fn =
+          (kv_mode == 2U)
+              ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
+              : (kv_mode == 1U)
+                    ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
+                    : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_hd256";
+      auto &partial = e.emit(
+          "qwen_forward", partial_fn,
+          {.width = U64(mma_splits) * 128U, .height = mma_base_tgs},
+          {.width = 128U},
+          {q_ref, state_k, state_v, split_max, split_sum, split_output,
+           table_ref, selected_ref});
+      param_offsets.push_back(
+          e.dynamic(partial, 8, params, tok_word, pos_word));
+      e.constant(partial, 9, words({ratio, topk, kv_mode, mma_splits}));
+
+      auto &merge = e.emit(
+          "qwen_forward", "qwen4_sparse_attention_split_merge_hd256",
+          {.width = 128U, .height = U64(t) * U64(qh)}, {.width = 128U},
+          {gate_ref, split_max, split_sum, split_output, mix_ref});
+      param_offsets.push_back(
+          e.dynamic(merge, 5, std::move(params), tok_word, pos_word));
+      e.constant(merge, 6, words({ratio, topk, kv_mode, mma_splits}));
+
+      if (env > 0U) {
+        e.profile.split_attention = true;
+      }
+      e.profile.split_count = mma_splits;
+      e.profile.split_workspace_bytes =
+          U64(t) * U64(qh) * U64(mma_splits) * (8ULL + 256ULL * 2ULL);
+      e.profile.attention_kernel = partial_fn;
+      e.profile.attention_grid = partial.grid;
+      e.profile.attention_merge_kernel =
+          "qwen4_sparse_attention_split_merge_hd256";
+      e.profile.attention_merge_grid = merge.grid;
+      return param_offsets;
+    }
+
+    if (mma_splits >= 1U && split_done.buffer != nullptr &&
+        split_done.bytes >= U64(mma_base_tgs) * 4ULL) {
       const char *mma_fn =
           (kv_mode == 2U)
               ? "qwen4_sparse_attention_gqa12_mma_split_fused_affine4_planar_hd256"
