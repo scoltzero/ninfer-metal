@@ -241,17 +241,17 @@ void test_load_validation() {
   load.speculative.backend = SpeculativeBackend::mtp;
   load.speculative.draft_tokens = 0;
   static_cast<void>(Engine::create_fake(load));
-  load.speculative.draft_tokens = 4;
+  load.speculative.draft_tokens = omlx::m5::kMaxMtpDraftTokens;
   static_cast<void>(Engine::create_fake(load));
 
-  load.speculative.draft_tokens = 5;
+  load.speculative.draft_tokens = omlx::m5::kMaxMtpDraftTokens + 1U;
   threw = false;
   try {
     static_cast<void>(Engine::create_fake(load));
   } catch (const std::invalid_argument &) {
     threw = true;
   }
-  expect(threw, "MTP accepted draft_tokens outside [0, 4]");
+  expect(threw, "MTP accepted draft_tokens outside [0, 5]");
 
   load = {};
   load.speculative.backend = SpeculativeBackend::dflash;
