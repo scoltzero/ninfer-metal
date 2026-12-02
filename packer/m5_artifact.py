@@ -92,7 +92,19 @@ _AFFINE_NAX_V2_LAYOUTS = ("oq_nax_lane_g64_v2", "oq_nax_lane_g128_v2")
 _AFFINE_NAX_ALL_LAYOUTS = ("oq_nax_tiled_g64_v1", *_AFFINE_NAX_V2_LAYOUTS)
 
 _MIVFP4_FORMATS = ("mivfp4_e2m1_g64_s16_v1", "mivfp4_gauss_g64_s16_v1")
-_MIVFP4_NAX_V2_LAYOUTS = ("mivfp4_nax_lane_g64_v2", "mivfp4_expert_nax_lane_g64_v2")
+_MIVFP4_COLOCATED_LAYOUT = "mivfp4_expert_gate_up_colocated_g64_v1"
+_MIVFP4_COLOCATED_ALIAS_LAYOUT = "mivfp4_expert_colocated_alias_v1"
+_MIVFP4_COLOCATED_ALIAS_PLANE_KIND = "colocated_alias"
+_MIVFP4_COLOCATED_ALIAS_BYTES = 256
+_MIVFP4_COLOCATED_ALIAS_ZEROS = b"\x00" * _MIVFP4_COLOCATED_ALIAS_BYTES
+_MIVFP4_COLOCATED_ALIAS_CRC32 = f"{(zlib.crc32(_MIVFP4_COLOCATED_ALIAS_ZEROS) & 0xFFFFFFFF):08x}"
+_MIVFP4_COLOCATED_ALIAS_SHA256 = hashlib.sha256(_MIVFP4_COLOCATED_ALIAS_ZEROS).hexdigest()
+_MIVFP4_NAX_V2_LAYOUTS = (
+    "mivfp4_nax_lane_g64_v2",
+    "mivfp4_expert_nax_lane_g64_v2",
+    _MIVFP4_COLOCATED_LAYOUT,
+    _MIVFP4_COLOCATED_ALIAS_LAYOUT,
+)
 _MIVFP4_ALL_LAYOUTS = (
     *_MIVFP4_NAX_V2_LAYOUTS,
     "mivfp4_rowsplit_g64_v1",
@@ -727,6 +739,7 @@ def is_fwht64_eligible(
     fwht64: bool,
     fwht64_o_proj: bool = True,
     fwht64_gdn_out: bool = False,
+    fwht64_qwen4_hc: bool = False,
     fwht64_all_projections: bool = False,
     allow_pad64: bool = False,
 ) -> bool:
@@ -746,6 +759,8 @@ def is_fwht64_eligible(
         if in_features < 64 or (in_features % 64) != 0:
             return False
     use = infer_weight_use(name)
+    if use in ("qwen4_hc_down", "qwen4_hc_up"):
+        return bool(fwht64_qwen4_hc) and in_features >= 64 and (in_features % 64) == 0
     if use.startswith("qwen4_") or use in (
         "embedding",
         "mla_kv_b",
@@ -1888,6 +1903,75 @@ def _pack_mivfp4_planes(
     raise ValueError(f"unsupported mivfp4 layout_id={layout_id!r}")
 
 
+def interleave_mivfp4_expert_gate_up_codes(
+    gate_codes: np.ndarray,
+    up_codes: np.ndarray,
+    *,
+    num_experts: int,
+    expert_rows: int,
+    padded_k: int,
+) -> np.ndarray:
+    """Losslessly interleave split `mivfp4_expert_nax_lane_g64_v2` `nax_codes` into
+    `mivfp4_expert_gate_up_colocated_g64_v1` `[E, tiles_n, groups, 2, 512]` (1,024 B/tile-group).
+    """
+    padded_n = align_up(int(expert_rows), 16)
+    tiles_n = padded_n // 16
+    groups = int(padded_k) // 64
+    g = np.asarray(gate_codes, dtype=np.uint8).reshape(int(num_experts), tiles_n, groups, 512)
+    u = np.asarray(up_codes, dtype=np.uint8).reshape(int(num_experts), tiles_n, groups, 512)
+    out = np.empty((int(num_experts), tiles_n, groups, 2, 512), dtype=np.uint8)
+    out[:, :, :, 0, :] = g
+    out[:, :, :, 1, :] = u
+    return out
+
+
+def interleave_mivfp4_expert_gate_up_ms(
+    gate_ms: np.ndarray,
+    up_ms: np.ndarray,
+    *,
+    num_experts: int,
+    expert_rows: int,
+    padded_k: int,
+) -> np.ndarray:
+    """Losslessly interleave split `mivfp4_expert_nax_lane_g64_v2` `nax_ms` into
+    `mivfp4_expert_gate_up_colocated_g64_v1` `[E, groups, padded_n // 4, 2, 4]` uint32 (32 B/row4).
+    """
+    padded_n = align_up(int(expert_rows), 16)
+    groups = int(padded_k) // 64
+    r4 = padded_n // 4
+    g = np.asarray(gate_ms, dtype=np.uint32).reshape(int(num_experts), groups, r4, 4)
+    u = np.asarray(up_ms, dtype=np.uint32).reshape(int(num_experts), groups, r4, 4)
+    out = np.empty((int(num_experts), groups, r4, 2, 4), dtype=np.uint32)
+    out[:, :, :, 0, :] = g
+    out[:, :, :, 1, :] = u
+    return out
+
+
+def deinterleave_mivfp4_expert_gate_up_planes(
+    coloc_codes: np.ndarray,
+    coloc_ms: np.ndarray,
+    *,
+    num_experts: int,
+    expert_rows: int,
+    padded_k: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact bit-for-bit inverse of `interleave_mivfp4_expert_gate_up_{codes,ms}`.
+
+    Returns `(gate_codes, up_codes, gate_ms, up_ms)` matching split `mivfp4_expert_nax_lane_g64_v2`.
+    """
+    padded_n = align_up(int(expert_rows), 16)
+    tiles_n = padded_n // 16
+    groups = int(padded_k) // 64
+    r4 = padded_n // 4
+    c = np.asarray(coloc_codes, dtype=np.uint8).reshape(int(num_experts), tiles_n, groups, 2, 512)
+    m = np.asarray(coloc_ms, dtype=np.uint32).reshape(int(num_experts), groups, r4, 2, 4)
+    gate_codes = np.ascontiguousarray(c[:, :, :, 0, :].reshape(int(num_experts), tiles_n, groups, 16, 32))
+    up_codes = np.ascontiguousarray(c[:, :, :, 1, :].reshape(int(num_experts), tiles_n, groups, 16, 32))
+    gate_ms = np.ascontiguousarray(m[:, :, :, 0, :].reshape(int(num_experts), groups, padded_n))
+    up_ms = np.ascontiguousarray(m[:, :, :, 1, :].reshape(int(num_experts), groups, padded_n))
+    return gate_codes, up_codes, gate_ms, up_ms
+
+
 def _pwrite_all(fd: int, data: memoryview | bytes | bytearray, offset: int) -> None:
     view = memoryview(data).cast("B")
     pos = 0
@@ -1949,11 +2033,20 @@ def _compute_v2_flags_and_features(
             for obj in objects
         ):
             targets.append("gdn_out")
+        for hc_use in ("qwen4_hc_down", "qwen4_hc_up"):
+            if any(
+                obj.get("input_transform") == "fwht64"
+                and infer_weight_use(str(obj.get("name", ""))) == hc_use
+                for obj in objects
+            ):
+                targets.append(hc_use)
     features: dict[str, Any] = {
         "fwht64_prerotated": has_fwht,
         "fwht64_targets": targets,
         "nax_lane_layout": "pi64_quartet_v2" if has_lane_v2 else "none",
     }
+    if any(obj.get("layout") == _MIVFP4_COLOCATED_LAYOUT for obj in objects):
+        features["colocated_moe_gate_up"] = True
     mivfp4_fmts = sorted(
         {str(obj["format"]) for obj in objects if obj.get("format") in _MIVFP4_FORMATS}
     )
@@ -8140,6 +8233,24 @@ def _expected_plane_bytes(record: dict) -> dict[str, int] | None:
                 "nax_codes": experts * padded_n * padded_k // 2,
                 "nax_ms": experts * padded_n * (padded_k // 64) * 4,
             }
+        if layout == _MIVFP4_COLOCATED_LAYOUT:
+            if len(record["shape"]) != 3:
+                raise ValueError("artifact mivfp4 3D expert colocated geometry mismatch")
+            experts = int(record["shape"][0])
+            expert_rows = int(record["shape"][1])
+            padded_n = align_up(expert_rows, 16)
+            tiles_n = padded_n // 16
+            groups = padded_k // 64
+            return {
+                "nax_codes": experts * tiles_n * groups * 1024,
+                "nax_ms": experts * groups * (padded_n // 4) * 32,
+            }
+        if layout == _MIVFP4_COLOCATED_ALIAS_LAYOUT:
+            if len(record["shape"]) != 3:
+                raise ValueError("artifact mivfp4 3D expert colocated alias geometry mismatch")
+            return {
+                _MIVFP4_COLOCATED_ALIAS_PLANE_KIND: _MIVFP4_COLOCATED_ALIAS_BYTES,
+            }
         return {
             "codes": rows * padded_k // 2,
             "ms": rows * (padded_k // 64) * 4,
@@ -8267,7 +8378,12 @@ def _validate_object_contract(
     if expected is not None:
         is_expert = len(record["shape"]) > 2
         allowed_layouts = (
-            ("mivfp4_expert_nax_lane_g64_v2", "mivfp4_expert_rowsplit_g64_v1")
+            (
+                "mivfp4_expert_nax_lane_g64_v2",
+                "mivfp4_expert_rowsplit_g64_v1",
+                _MIVFP4_COLOCATED_LAYOUT,
+                _MIVFP4_COLOCATED_ALIAS_LAYOUT,
+            )
             if (is_expert and fmt_id in _MIVFP4_FORMATS)
             else ("mivfp4_nax_lane_g64_v2", "mivfp4_rowsplit_g64_v1")
             if fmt_id in _MIVFP4_FORMATS
@@ -8285,6 +8401,10 @@ def _validate_object_contract(
             raise ValueError("artifact quantized layout contract mismatch")
         if any(plane["bytes"] != expected[plane["kind"]] for plane in planes):
             raise ValueError("artifact quantized plane size mismatch")
+        if layout_id == _MIVFP4_COLOCATED_ALIAS_LAYOUT:
+            coloc_target = record.get("colocated_with")
+            if not isinstance(coloc_target, str) or not coloc_target:
+                raise ValueError("artifact colocated alias missing colocated_with target")
     elif record["format"].startswith("direct_"):
         if record.get("layout") != "contiguous_le_v1" or kinds != ["data"]:
             raise ValueError("artifact direct layout contract mismatch")
@@ -8468,6 +8588,30 @@ def read_artifact(path: Path, verify_payload: bool = False) -> tuple[dict, dict]
             previous_end = object_end
         if previous_end != payload_bytes:
             raise ValueError("artifact payload has trailing bytes")
+        objects_by_name = {str(rec["name"]): rec for rec in manifest["objects"]}
+        for rec in manifest["objects"]:
+            if rec.get("layout") == _MIVFP4_COLOCATED_ALIAS_LAYOUT:
+                target_name = rec.get("colocated_with")
+                target = objects_by_name.get(str(target_name))
+                if (
+                    target is None
+                    or target.get("layout") != _MIVFP4_COLOCATED_LAYOUT
+                    or target.get("format") != rec.get("format")
+                    or target.get("shape") != rec.get("shape")
+                    or target.get("padded_k") != rec.get("padded_k")
+                    or target.get("input_transform", "none") != rec.get("input_transform", "none")
+                ):
+                    raise ValueError(
+                        f"artifact colocated alias target mismatch: {rec.get('name')} -> {target_name!r}"
+                    )
+                if verify_payload:
+                    alias_plane = rec["planes"][0]
+                    _verify_zero_range(
+                        handle,
+                        payload_offset + alias_plane["offset"],
+                        alias_plane["bytes"],
+                        f"artifact colocated alias stub ({rec['name']})",
+                    )
         primary_bound_ids: set[int] = set()
         bound_names: set[str] = set()
         for binding in manifest["bindings"]:
@@ -8670,6 +8814,69 @@ def decode_artifact_row(
                         read_plane(
                             "nax_ms", e_ms_base + (g * padded_n + row_in_e) * 4, 4
                         ),
+                        "little",
+                    )
+                    sg = _bf16_to_float((ms_u & 0xFFFF).to_bytes(2, "little"))
+                    u_sub = (ms_u >> (16 + sub * 4)) & 0xF
+                    mag = int(unit_mag[nib & 0x7])
+                    unit_i8 = -mag if (nib & 0x8) else mag
+                    values.append(float(sg * float(unit_i8 * u_sub)))
+                return _finalize(values)
+            if layout in (_MIVFP4_COLOCATED_LAYOUT, _MIVFP4_COLOCATED_ALIAS_LAYOUT):
+                is_up_half = layout == _MIVFP4_COLOCATED_ALIAS_LAYOUT
+                if is_up_half:
+                    target_name = record.get("colocated_with")
+                    targets = [
+                        item for item in manifest["objects"] if item["name"] == target_name
+                    ]
+                    if len(targets) != 1 or targets[0].get("layout") != _MIVFP4_COLOCATED_LAYOUT:
+                        raise ValueError(
+                            f"artifact colocated alias target missing: {object_name} -> {target_name!r}"
+                        )
+                    coloc_planes = {p["kind"]: p for p in targets[0]["planes"]}
+                else:
+                    coloc_planes = planes
+
+                def read_coloc_plane(kind: str, offset: int, size: int) -> bytes:
+                    plane = coloc_planes[kind]
+                    if offset < 0 or offset + size > plane["bytes"]:
+                        raise ValueError("artifact decode plane range is invalid")
+                    handle.seek(payload_offset + plane["offset"] + offset)
+                    return _read_exact(handle, size, f"artifact {kind} plane")
+
+                expert_rows = int(record["shape"][1])
+                expert_idx = row // expert_rows
+                row_in_e = row % expert_rows
+                bn = 16
+                padded_n = align_up(expert_rows, bn)
+                n_tiles = padded_n // bn
+                r4_count = padded_n // 4
+                e_codes_base = expert_idx * n_tiles * groups * 1024
+                half_code_off = 512 if is_up_half else 0
+                half_ms_off = 4 if is_up_half else 0
+                rn = row_in_e % bn
+                tile_row = row_in_e // bn
+                r4_idx = row_in_e // 4
+                r_in_4 = row_in_e % 4
+                for column in range(decode_start, decode_start + decode_count):
+                    g = column // 64
+                    col_in_g = column % 64
+                    slot = pi64_slot(col_in_g)
+                    sub = col_in_g // 16
+                    tile_idx = tile_row * groups + g
+                    c_byte = read_coloc_plane(
+                        "nax_codes",
+                        e_codes_base + tile_idx * 1024 + half_code_off + rn * 32 + slot // 2,
+                        1,
+                    )[0]
+                    nib = (c_byte >> ((slot & 1) * 4)) & 0xF
+                    ms_u32_idx = (
+                        ((expert_idx * groups + g) * r4_count + r4_idx) * 8
+                        + half_ms_off
+                        + r_in_4
+                    )
+                    ms_u = int.from_bytes(
+                        read_coloc_plane("nax_ms", ms_u32_idx * 4, 4),
                         "little",
                     )
                     sg = _bf16_to_float((ms_u & 0xFFFF).to_bytes(2, "little"))
@@ -12332,6 +12539,7 @@ def command_quantize_mivfp4(args: argparse.Namespace) -> None:
             fwht64=args.fwht64,
             fwht64_o_proj=bool(args.fwht64_o_proj),
             fwht64_gdn_out=bool(args.fwht64_gdn_out),
+            quantize_qwen4_hc=str(getattr(args, "quantize_qwen4_hc", "q8") or "q8"),
             nax_pretile=bool(args.nax_pretile),
             force_requant_mivfp4=bool(args.force_requant_mivfp4),
             metal_encoder_dir=getattr(args, "metal_encoder_dir", None),
@@ -12366,6 +12574,7 @@ def command_quantize_mivfp4(args: argparse.Namespace) -> None:
         fwht64=args.fwht64,
         fwht64_o_proj=bool(args.fwht64_o_proj),
         fwht64_gdn_out=bool(args.fwht64_gdn_out),
+        quantize_qwen4_hc=str(getattr(args, "quantize_qwen4_hc", "q8") or "q8"),
         nax_pretile=bool(args.nax_pretile),
         calibration_samples=int(args.calibration_samples),
         calibration_seq_len=int(args.calibration_seq_len),
@@ -12538,6 +12747,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--fwht64-gdn-out",
         action=argparse.BooleanOptionalAction,
         default=False,
+    )
+    quant_mivfp4.add_argument(
+        "--quantize-qwen4-hc",
+        choices=("q8", "mivfp4_fwht64"),
+        default="q8",
+        help="Qwen4 hyper-connection down/up quantization mode: q8 (default) or mivfp4_fwht64 (keeps block_inject_weight in Q8)",
     )
     quant_mivfp4.add_argument("--calibration-samples", type=int, default=12)
     quant_mivfp4.add_argument("--calibration-seq-len", type=int, default=96)

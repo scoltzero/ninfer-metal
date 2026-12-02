@@ -45,6 +45,17 @@ import m5_artifact as ma
 
 ProgressCallback = Callable[[str, float, str, dict[str, Any] | None], None]
 
+QWEN4_HC_QUANT_MODES = ("q8", "mivfp4_fwht64")
+
+
+def _resolve_quantize_qwen4_hc(mode: str | None) -> str:
+    val = "q8" if mode is None else str(mode).strip().lower()
+    if val not in QWEN4_HC_QUANT_MODES:
+        raise ValueError(
+            f"Unsupported quantize_qwen4_hc={mode!r}; expected one of {QWEN4_HC_QUANT_MODES}"
+        )
+    return val
+
 _TOKENIZER_SIDE_FILES = (
     "tokenizer.json",
     "tokenizer_config.json",
@@ -1941,8 +1952,11 @@ def estimate_mivfp4_job(
     strip_non_text: bool = False,
     sensitivity_model_path: str = "",
     dflash2_quant: str | None = None,
+    quantize_qwen4_hc: str = "q8",
 ) -> dict[str, Any]:
     """Fast header-only bpw, disk size & peak memory estimator for MIVFP4 / DFlash2 UI and CLI."""
+    hc_quant_mode = _resolve_quantize_qwen4_hc(quantize_qwen4_hc)
+    hc_mivfp4_fwht64 = hc_quant_mode == "mivfp4_fwht64"
     mdir = Path(model_path).expanduser()
     cls = classify_mivfp4_source(mdir)
     if cls.kind == "dflash2":
@@ -2057,8 +2071,14 @@ def estimate_mivfp4_job(
                         "qwen4_ple_proj",
                         "qwen4_qsa_indexer",
                     )
-                    or use.startswith("qwen4_hc_")
+                    or (
+                        use == "qwen4_hc_inject"
+                        if hc_mivfp4_fwht64
+                        else use.startswith("qwen4_hc_")
+                    )
                 )
+            ) or (
+                hc_mivfp4_fwht64 and use == "qwen4_hc_inject"
             ) or (cls.kind in ("mxfp4_fp8", "nvfp4_fp8") and info.dtype in ma._FP8_DTYPES):
                 q8_prot_weights += n_w
                 quant_weights += n_w
@@ -2152,6 +2172,7 @@ def plan_mivfp4_encode(
     fwht64: bool | None = None,
     fwht64_o_proj: bool = True,
     fwht64_gdn_out: bool = False,
+    quantize_qwen4_hc: str = "q8",
     nax_pretile: bool = True,
     force_requant_mivfp4: bool = False,
     source_plan: ma.SourcePlan | None = None,
@@ -2161,6 +2182,8 @@ def plan_mivfp4_encode(
     memory_budget_gib: float | None = None,
 ) -> dict[str, Any]:
     """Zero-weight (<50 ms) Pass 0 + Pass 1 + Pass 2 encoder dry-run preflight & layout planner."""
+    hc_quant_mode = _resolve_quantize_qwen4_hc(quantize_qwen4_hc)
+    hc_mivfp4_fwht64 = hc_quant_mode == "mivfp4_fwht64"
     t0 = time.perf_counter()
     src_path_str = ""
     if isinstance(source_dir_or_headers, dict):
@@ -2420,7 +2443,26 @@ def plan_mivfp4_encode(
                 (
                     route == "mivfp4e"
                     and len(eff_shape) == 2
-                    and (use in prot_q8_uses or use.startswith("qwen4_hc_"))
+                    and (
+                        use in prot_q8_uses
+                        or (
+                            use == "qwen4_hc_inject"
+                            if hc_mivfp4_fwht64
+                            else use.startswith("qwen4_hc_")
+                        )
+                    )
+                )
+                or (
+                    route != "transcode"
+                    and hc_mivfp4_fwht64
+                    and len(eff_shape) == 2
+                    and (
+                        use == "qwen4_hc_inject"
+                        or (
+                            use in ("qwen4_hc_down", "qwen4_hc_up")
+                            and (int(eff_shape[-1]) < 64 or (int(eff_shape[-1]) % 64) != 0)
+                        )
+                    )
                 )
                 or (route == "transcode" and qkind in ("fp8", "affine"))
             )
@@ -2495,14 +2537,16 @@ def plan_mivfp4_encode(
                 if did_pt:
                     pretiled_count += 1
                 padded_k = ma.align_up(int(eff_shape[-1]), 64)
+                hc_force_fwht = hc_mivfp4_fwht64 and use in ("qwen4_hc_down", "qwen4_hc_up")
                 do_rot = ma.is_fwht64_eligible(
                     name,
                     eff_shape,
                     fmt_id,
                     profile="oq_affine",
-                    fwht64=eff_fwht64,
+                    fwht64=(eff_fwht64 or hc_force_fwht),
                     fwht64_o_proj=fwht64_o_proj,
                     fwht64_gdn_out=fwht64_gdn_out,
+                    fwht64_qwen4_hc=hc_mivfp4_fwht64,
                     allow_pad64=True,
                 )
             if do_rot:
@@ -2581,6 +2625,7 @@ def quantize_to_mivfp4(
     fwht64: bool | None = None,
     fwht64_o_proj: bool = True,
     fwht64_gdn_out: bool = False,
+    quantize_qwen4_hc: str = "q8",
     nax_pretile: bool = True,
     calibration_samples: int = 12,
     calibration_seq_len: int = 96,
@@ -2593,6 +2638,7 @@ def quantize_to_mivfp4(
     metal_encoder_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run full 5-stage MIVFP4 / MIVFP4e pipeline (or fast lossless transcode / DFlash2 pack) and write `.miv` or model dir."""
+    hc_quant_mode = _resolve_quantize_qwen4_hc(quantize_qwen4_hc)
     t0 = time.monotonic()
     src_dir = Path(source_dir).expanduser().resolve()
     out_target = Path(output_path).expanduser().resolve()
@@ -2613,6 +2659,7 @@ def quantize_to_mivfp4(
         fwht64=fwht64,
         fwht64_o_proj=fwht64_o_proj,
         fwht64_gdn_out=fwht64_gdn_out,
+        quantize_qwen4_hc=hc_quant_mode,
         nax_pretile=nax_pretile,
         force_requant_mivfp4=force_requant_mivfp4,
         metal_encoder_dir=metal_encoder_dir,
@@ -2726,6 +2773,7 @@ def quantize_to_mivfp4(
             fwht64=eff_fwht64,
             fwht64_o_proj=fwht64_o_proj,
             fwht64_gdn_out=fwht64_gdn_out,
+            quantize_qwen4_hc=hc_quant_mode,
             nax_pretile=nax_pretile,
             calibration_samples=calibration_samples,
             calibration_seq_len=calibration_seq_len,
@@ -2879,6 +2927,7 @@ def _quantize_to_mivfp4_body(
     fwht64: bool,
     fwht64_o_proj: bool,
     fwht64_gdn_out: bool,
+    quantize_qwen4_hc: str = "q8",
     nax_pretile: bool,
     calibration_samples: int,
     calibration_seq_len: int,
@@ -2892,6 +2941,8 @@ def _quantize_to_mivfp4_body(
 ) -> dict[str, Any]:
     # Full 5-stage pipeline on BF16 / FP16 / F32 / FP8 source using TRUE two-pass layer-by-layer streaming
     # (peak RAM bounded to ~1 single transformer layer + SpinQuant workspace instead of full FP32 model).
+    hc_quant_mode = _resolve_quantize_qwen4_hc(quantize_qwen4_hc)
+    hc_mivfp4_fwht64 = hc_quant_mode == "mivfp4_fwht64"
     metal_fitter = None
     source = ma.SafeTensorSource(
         src_dir,
@@ -3381,11 +3432,27 @@ def _quantize_to_mivfp4_body(
                 "moe_shared_expert_up",
             }
         )
+        q8_excluded_uses = (
+            _Q8_EXCLUDED_USES | frozenset({"qwen4_hc_down", "qwen4_hc_up"})
+            if hc_mivfp4_fwht64
+            else _Q8_EXCLUDED_USES
+        )
         q8_modules: set[str] = set()
         total_quant_weights = sum(
             ma.product(spec["raw_shape"][:-1]) * ma.align_up(int(spec["raw_shape"][-1]), 64)
             for spec in linear_specs.values()
         )
+        if hc_mivfp4_fwht64:
+            for mod, spec in linear_specs.items():
+                use = ma.infer_weight_use(mod)
+                if len(spec["raw_shape"]) == 2 and (
+                    use == "qwen4_hc_inject"
+                    or (
+                        use in ("qwen4_hc_down", "qwen4_hc_up")
+                        and (int(spec["raw_shape"][-1]) < 64 or (int(spec["raw_shape"][-1]) % 64) != 0)
+                    )
+                ):
+                    q8_modules.add(mod)
         if tier == "mivfp4e" and total_quant_weights > 0:
             for mod, spec in linear_specs.items():
                 use = ma.infer_weight_use(mod)
@@ -3399,7 +3466,11 @@ def _quantize_to_mivfp4_body(
                         "qwen4_ple_proj",
                         "qwen4_qsa_indexer",
                     )
-                    or use.startswith("qwen4_hc_")
+                    or (
+                        use == "qwen4_hc_inject"
+                        if hc_mivfp4_fwht64
+                        else use.startswith("qwen4_hc_")
+                    )
                 ) and len(spec["raw_shape"]) == 2:
                     q8_modules.add(mod)
 
@@ -3427,7 +3498,7 @@ def _quantize_to_mivfp4_body(
                             mod in q8_modules
                             or w_arr.ndim != 2
                             or ma._is_mtp_object_name(mod)
-                            or ma.infer_weight_use(mod) in _Q8_EXCLUDED_USES
+                            or ma.infer_weight_use(mod) in q8_excluded_uses
                         ):
                             continue
                         sens_candidates.append(_score_candidate_module(mod, w_arr))
@@ -3444,7 +3515,7 @@ def _quantize_to_mivfp4_body(
                             mod in q8_modules
                             or len(linear_specs[mod]["raw_shape"]) != 2
                             or ma._is_mtp_object_name(mod)
-                            or ma.infer_weight_use(mod) in _Q8_EXCLUDED_USES
+                            or ma.infer_weight_use(mod) in q8_excluded_uses
                         ):
                             continue
                         w_arr = _load_linear_raw_f32(mod)
@@ -3598,14 +3669,19 @@ def _quantize_to_mivfp4_body(
                     if did_pt:
                         pretiled_count += 1
                     padded_k = ma.align_up(int(eff_shape[-1]), 64)
+                    hc_force_fwht = hc_mivfp4_fwht64 and ma.infer_weight_use(name) in (
+                        "qwen4_hc_down",
+                        "qwen4_hc_up",
+                    )
                     do_rot = ma.is_fwht64_eligible(
                         name,
                         eff_shape,
                         fmt_id,
                         profile="oq_affine",
-                        fwht64=fwht64,
+                        fwht64=(fwht64 or hc_force_fwht),
                         fwht64_o_proj=fwht64_o_proj,
                         fwht64_gdn_out=fwht64_gdn_out,
+                        fwht64_qwen4_hc=hc_mivfp4_fwht64,
                         allow_pad64=True,
                     )
                 plane_sizes = ma._plan_plane_specs(fmt_id, target_layout, eff_shape, padded_k)
@@ -4098,6 +4174,10 @@ def _quantize_to_mivfp4_body(
                                 act_map.pop(lp + "mlp.down_proj", None)
                                 act_map.pop(lp + "mlp.shared_expert.down_proj", None)
                                 act_map.pop(lp + "mlp.shared_experts.down_proj", None)
+                                for hc_blk in ("attn_hyper_connection", "mlp_hyper_connection"):
+                                    act_map.pop(lp + f"{hc_blk}.input_mix_weight_down", None)
+                                    act_map.pop(lp + f"{hc_blk}.input_mix_weight_up", None)
+                                    act_map.pop(lp + f"{hc_blk}.block_inject_weight", None)
                             gc.collect()
 
                         elif g_key == "mtp":
@@ -4186,6 +4266,8 @@ def _quantize_to_mivfp4_body(
             format_features["awq_smoothing"] = bool(closed_loop and (len(layer_awq_scales) > 0 or len(layer_gdn_scales) > 0))
             if coupled_pad_map:
                 format_features["coupled_ffn_padded_modules"] = len(coupled_pad_map)
+            if hc_mivfp4_fwht64:
+                format_features["qwen4_hc_quant"] = hc_quant_mode
 
             basis_info = _write_rotation_basis_safetensors(
                 art_out.parent / "miv_rotation_basis.safetensors",
@@ -4468,6 +4550,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--fwht64-o-proj", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fwht64-gdn-out", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument(
+        "--quantize-qwen4-hc",
+        choices=QWEN4_HC_QUANT_MODES,
+        default="q8",
+        help="Qwen4 hyper-connection down/up quantization mode: q8 (default) or mivfp4_fwht64 (keeps block_inject_weight in Q8)",
+    )
     p.add_argument("--nax-pretile", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--calibration-samples", type=int, default=12)
     p.add_argument("--calibration-seq-len", type=int, default=96)
@@ -4518,6 +4606,7 @@ def main() -> None:
             fwht64=args.fwht64,
             fwht64_o_proj=bool(args.fwht64_o_proj),
             fwht64_gdn_out=bool(args.fwht64_gdn_out),
+            quantize_qwen4_hc=str(args.quantize_qwen4_hc),
             nax_pretile=bool(args.nax_pretile),
             force_requant_mivfp4=bool(args.force_requant_mivfp4),
             metal_encoder_dir=args.metal_encoder_dir,
@@ -4551,6 +4640,7 @@ def main() -> None:
         fwht64=args.fwht64,
         fwht64_o_proj=bool(args.fwht64_o_proj),
         fwht64_gdn_out=bool(args.fwht64_gdn_out),
+        quantize_qwen4_hc=str(args.quantize_qwen4_hc),
         nax_pretile=bool(args.nax_pretile),
         calibration_samples=int(args.calibration_samples),
         calibration_seq_len=int(args.calibration_seq_len),

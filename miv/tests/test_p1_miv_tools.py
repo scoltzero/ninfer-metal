@@ -1877,3 +1877,663 @@ def test_dual_magic_and_schema_branding_interop(
         _rewrite_schema(paths[src_key], dst, bad_schema)
         with pytest.raises(ValueError, match="artifact manifest contract mismatch"):
             m5_artifact.read_artifact(dst, verify_payload=False)
+
+
+# ---------------------------------------------------------------------------
+# Stage-2 P3: Qwen4 HC MIVFP4+FWHT64, MoE Gate/Up Co-Location & Surgical Repack
+# ---------------------------------------------------------------------------
+
+
+def _import_encoder_and_repacker():
+    enc_dir = str(REPO_ROOT / "encoder")
+    tools_dir = str(REPO_ROOT / "tools")
+    for p in (enc_dir, tools_dir):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    import m5_mivfp4_quantize as enc_mod
+    import repack_qwen4_p3 as repack_mod
+
+    return enc_mod, repack_mod
+
+
+def _make_mini_qwen4_bf16_checkpoint(
+    model_dir: Path,
+    *,
+    outlier_hc_tensor: str | None = None,
+) -> Path:
+    """Create a synthetic mini-Qwen4 (Trunk 2L: GDN + QSA + MoE + final_hc + MTP L0 + mtp_hc)."""
+    rng = np.random.default_rng(20261202)
+    h, f, e, streams, rank = 128, 64, 4, 4, 64
+    cfg = dict(
+        model_type="qwen4_exp_text",
+        hidden_size=h,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_conv_kernel_dim=4,
+        hc_count=streams,
+        hc_lowrank=rank,
+        num_experts=e,
+        num_experts_per_tok=2,
+        moe_intermediate_size=f,
+        shared_expert_intermediate_size=f,
+        layer_types=["linear_attention", "qwen_sparse_attention"],
+        ple_layer_ids=[1],
+        ple_embed_dim=h,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        split_ngram_parts=2,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=32,
+        indexer_compress_ratio=2,
+        indexer_budget=4,
+        output_gate_type="sigmoid",
+        rms_norm_eps=1.0e-6,
+        max_position_embeddings=4096,
+        eos_token_id=7,
+        vocab_size=128,
+        hidden_act="silu",
+        partial_rotary_factor=0.5,
+        rope_theta=10000,
+        tie_word_embeddings=False,
+        mtp_num_hidden_layers=1,
+    )
+    tensors: dict[str, tuple[str, list[int], bytes]] = {}
+
+    def add_bf16(name: str, shape: tuple[int, ...], vals: np.ndarray | None = None) -> None:
+        arr = (
+            np.asarray(vals, dtype=np.float32)
+            if vals is not None
+            else rng.normal(0.0, 0.05, size=shape).astype(np.float32)
+        )
+        tensors[name] = ("BF16", list(shape), _bf16_bytes(arr))
+
+    def add_hc(prefix: str, inject: bool = True) -> None:
+        add_bf16(prefix + "hc_norm.weight", (streams * h,), np.full((streams * h,), 0.02, dtype=np.float32))
+        for leaf, shp in (
+            ("input_mix_weight_down.weight", (rank, streams * h)),
+            ("input_mix_weight_up.weight", (streams * h, rank)),
+        ):
+            tname = prefix + leaf
+            if tname == outlier_hc_tensor:
+                # Construct a post-FWHT64 high-outlier matrix: 1 spike (18.0) + 15 mid-gap values
+                # (2.0) per 16-element sub-group -> exact ~15.6 dB SQNR (<< 18.5 dB Auto-Q8 guard!).
+                sub16 = np.array([18.0] + [2.0] * 15, dtype=np.float32)
+                rot_pattern = np.tile(sub16, (shp[0], shp[1] // 16)).astype(np.float32)
+                # FWHT-64 is an involution: bf16_w = FWHT64(rot_pattern) => FWHT64(bf16_w) == rot_pattern
+                logical_w = rot_pattern.copy()
+                m5_artifact.fwht64_f32_inplace(logical_w)
+                add_bf16(tname, shp, logical_w)
+            else:
+                add_bf16(tname, shp)
+        if inject:
+            add_bf16(prefix + "block_inject_weight.weight", (streams, streams * h))
+
+    root = "model.language_model."
+    add_bf16(root + "embed_tokens.weight", (128, h))
+    add_bf16("lm_head.weight", (128, h))
+    add_hc(root + "hyper_connection_mixer.", inject=False)
+
+    for i in range(2):
+        lp = root + f"layers.{i}."
+        add_hc(lp + "attn_hyper_connection.", inject=True)
+        add_hc(lp + "mlp_hyper_connection.", inject=True)
+        if i == 0:
+            for leaf, n_out in (
+                ("in_proj_qkv", 256),
+                ("in_proj_z", 128),
+                ("in_proj_a", 4),
+                ("in_proj_b", 4),
+            ):
+                add_bf16(lp + f"linear_attn.{leaf}.weight", (n_out, h))
+            add_bf16(lp + "linear_attn.out_proj.weight", (h, 128))
+            add_bf16(lp + "linear_attn.norm.weight", (32,))
+            add_bf16(lp + "linear_attn.A_log", (4,))
+            add_bf16(lp + "linear_attn.dt_bias", (4,))
+            add_bf16(lp + "linear_attn.conv1d.weight", (256, 1, 4))
+
+            pre = lp + "ple."
+            for leaf, shp in (
+                ("key_proj", (streams * h, h)),
+                ("value_proj", (h, h)),
+                ("conv1d", (streams * h, 1, 4)),
+                ("norm_key", (streams * h,)),
+                ("norm_query", (streams * h,)),
+                ("norm_conv", (streams * h,)),
+            ):
+                add_bf16(pre + leaf + ".weight", shp)
+            ep = pre + "ple_embedding."
+            for leaf, vals in (
+                ("layer_multipliers", [2**62 + 17, 314159, 27183]),
+                ("ngram_heads_offsets", [0, 17, 36, 59]),
+                ("ngram_heads_vocab_sizes", [17, 19, 23, 29]),
+            ):
+                tensors[ep + leaf] = ("I64", [len(vals)], np.array(vals, dtype="<i8").tobytes())
+            for j in range(2):
+                add_bf16(ep + f"ngram_embedding.shard_{j}.weight", (24, 32))
+        else:
+            ap = lp + "self_attn."
+            for leaf, shp in (
+                ("q_proj", (256, h)),
+                ("k_proj", (64, h)),
+                ("v_proj", (64, h)),
+                ("o_proj", (h, 128)),
+                ("q_norm", (64,)),
+                ("k_norm", (64,)),
+                ("indexer.index_qk_proj", (96, h)),
+                ("indexer.q_layernorm", (32,)),
+                ("indexer.k_layernorm", (32,)),
+            ):
+                add_bf16(ap + leaf + ".weight", shp)
+        mp = lp + "mlp."
+        add_bf16(mp + "gate.weight", (e, h))
+        add_bf16(mp + "experts.gate_up_proj", (e, 2 * f, h))
+        add_bf16(mp + "experts.down_proj", (e, h, f))
+        add_bf16(mp + "shared_expert_gate.weight", (1, h))
+        for leaf, shp in (("gate_proj", (f, h)), ("up_proj", (f, h)), ("down_proj", (h, f))):
+            add_bf16(mp + "shared_expert." + leaf + ".weight", shp)
+
+    add_hc("mtp.hyper_connection_mixer.", inject=False)
+    for leaf, shp in (
+        ("pre_fc_norm_embedding", (h,)),
+        ("pre_fc_norm_hidden", (h * streams,)),
+        ("fc_embedding", (h, h)),
+        ("fc_hidden", (h, h)),
+    ):
+        add_bf16("mtp." + leaf + ".weight", shp)
+    src_l1_prefix = root + "layers.1."
+    for k, entry in list(tensors.items()):
+        if k.startswith(src_l1_prefix):
+            mtp_k = "mtp.layers.0." + k[len(src_l1_prefix) :]
+            if mtp_k == outlier_hc_tensor:
+                continue
+            # Ensure MTP HC weights don't accidentally inherit the trunk outlier matrix
+            if k == outlier_hc_tensor:
+                add_bf16(mtp_k, tuple(entry[1]))
+            else:
+                tensors[mtp_k] = entry
+
+    ckpt = _write_checkpoint(
+        model_dir,
+        revision="rev-mini-qwen4-p3",
+        config={"model_type": "qwen4_exp", "text_config": cfg},
+        tensors=tensors,
+    )
+    (ckpt / "tokenizer.json").write_text('{"version":"1.0"}\n', encoding="utf-8")
+    (ckpt / "tokenizer_config.json").write_text('{"model_max_length":4096}\n', encoding="utf-8")
+    return ckpt
+
+
+def test_p3_packer_hc_fwht64_eligibility_and_colocated_plane_specs() -> None:
+    fmt = "mivfp4_gauss_g64_s16_v1"
+    for hc_name, shp in (
+        ("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down", (320, 10240)),
+        ("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up", (10240, 320)),
+        ("model.language_model.hyper_connection_mixer.input_mix_weight_down", (320, 10240)),
+        ("mtp.layers.0.mlp_hyper_connection.input_mix_weight_up", (10240, 320)),
+        ("mtp.hyper_connection_mixer.input_mix_weight_down", (320, 10240)),
+    ):
+        # Default behavior: FWHT-64 remains disabled unless opted in
+        assert not m5_artifact.is_fwht64_eligible(
+            hc_name, shp, fmt, profile="oq_affine", fwht64=True
+        )
+        # Opt-in: enabled when K % 64 == 0
+        assert m5_artifact.is_fwht64_eligible(
+            hc_name, shp, fmt, profile="oq_affine", fwht64=True, fwht64_qwen4_hc=True
+        )
+        # Disabled if fwht64 itself is False
+        assert not m5_artifact.is_fwht64_eligible(
+            hc_name, shp, fmt, profile="oq_affine", fwht64=False, fwht64_qwen4_hc=True
+        )
+
+    # Non-divisible-by-64 K and block_inject_weight must stay ineligible
+    assert not m5_artifact.is_fwht64_eligible(
+        "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up",
+        (10240, 300),
+        fmt,
+        profile="oq_affine",
+        fwht64=True,
+        fwht64_qwen4_hc=True,
+        allow_pad64=True,
+    )
+    assert not m5_artifact.is_fwht64_eligible(
+        "model.language_model.layers.0.attn_hyper_connection.block_inject_weight",
+        (4, 10240),
+        fmt,
+        profile="oq_affine",
+        fwht64=True,
+        fwht64_qwen4_hc=True,
+    )
+
+    # Exact Qwen3.8-Flash-Next co-located plane byte formulas: [512, 640, 2560]
+    coloc_specs = m5_artifact._plan_plane_specs(
+        fmt, "mivfp4_expert_gate_up_colocated_g64_v1", [512, 640, 2560], 2560
+    )
+    assert coloc_specs == [
+        ("nax_codes", 512 * 40 * 40 * 1024),
+        ("nax_ms", 512 * 40 * 160 * 32),
+    ]
+    alias_specs = m5_artifact._plan_plane_specs(
+        fmt, "mivfp4_expert_colocated_alias_v1", [512, 640, 2560], 2560
+    )
+    assert alias_specs == [("colocated_alias", 256)]
+
+    # Bit-exact lossless interleave / de-interleave roundtrip (including padded N=20 -> 32)
+    rng = np.random.default_rng(99)
+    for num_e, n_rows, padded_k in ((4, 64, 128), (3, 20, 192)):
+        padded_n = m5_artifact.align_up(n_rows, 16)
+        tiles_n = padded_n // 16
+        groups = padded_k // 64
+        g_c = rng.integers(0, 256, size=(num_e, tiles_n, groups, 16, 32), dtype=np.uint8)
+        u_c = rng.integers(0, 256, size=(num_e, tiles_n, groups, 16, 32), dtype=np.uint8)
+        g_m = rng.integers(0, 2**32, size=(num_e, groups, padded_n), dtype=np.uint32)
+        u_m = rng.integers(0, 2**32, size=(num_e, groups, padded_n), dtype=np.uint32)
+
+        col_c = m5_artifact.interleave_mivfp4_expert_gate_up_codes(
+            g_c, u_c, num_experts=num_e, expert_rows=n_rows, padded_k=padded_k
+        )
+        col_m = m5_artifact.interleave_mivfp4_expert_gate_up_ms(
+            g_m, u_m, num_experts=num_e, expert_rows=n_rows, padded_k=padded_k
+        )
+        assert col_c.shape == (num_e, tiles_n, groups, 2, 512)
+        assert col_m.shape == (num_e, groups, padded_n // 4, 2, 4)
+
+        dg_c, du_c, dg_m, du_m = m5_artifact.deinterleave_mivfp4_expert_gate_up_planes(
+            col_c, col_m, num_experts=num_e, expert_rows=n_rows, padded_k=padded_k
+        )
+        assert np.array_equal(dg_c, g_c)
+        assert np.array_equal(du_c, u_c)
+        assert np.array_equal(dg_m, g_m)
+        assert np.array_equal(du_m, u_m)
+
+
+def test_p3_encoder_quantize_qwen4_hc_optin_preserves_default_and_inject_q8(
+    tmp_path: Path,
+) -> None:
+    enc_mod, _ = _import_encoder_and_repacker()
+    bf16_dir = _make_mini_qwen4_bf16_checkpoint(tmp_path / "bf16_qwen4")
+
+    # 1) Default (flag omitted): all HC matrices remain Q8 without FWHT-64
+    out_default = tmp_path / "default_miv"
+    enc_mod.quantize_to_mivfp4(
+        bf16_dir,
+        out_default,
+        tier="mivfp4e",
+        closed_loop=False,
+        preserve_mtp=True,
+        fwht64=True,
+        nax_pretile=True,
+        jobs=1,
+    )
+    _, man_def = m5_artifact.read_artifact(out_default / "model.miv", verify_payload=True)
+    for obj in man_def["objects"]:
+        use = m5_artifact.infer_weight_use(obj["name"])
+        if use in ("qwen4_hc_down", "qwen4_hc_up", "qwen4_hc_inject"):
+            assert obj["format"] == "oq_affine_q8_g64_bf16_v1"
+            assert obj.get("input_transform", "none") == "none"
+
+    # 2) Opt-in `--quantize-qwen4-hc=mivfp4_fwht64`: down/up -> MIVFP4+FWHT64, inject stays Q8
+    plan = enc_mod.plan_mivfp4_encode(
+        bf16_dir,
+        tier="mivfp4e",
+        closed_loop=False,
+        preserve_mtp=True,
+        fwht64=True,
+        nax_pretile=True,
+        quantize_qwen4_hc="mivfp4_fwht64",
+    )
+    assert plan["valid"] is True
+
+    out_hc = tmp_path / "hc_mivfp4_miv"
+    enc_mod.quantize_to_mivfp4(
+        bf16_dir,
+        out_hc,
+        tier="mivfp4e",
+        closed_loop=False,
+        preserve_mtp=True,
+        fwht64=True,
+        nax_pretile=True,
+        quantize_qwen4_hc="mivfp4_fwht64",
+        jobs=1,
+    )
+    _, man_hc = m5_artifact.read_artifact(out_hc / "model.miv", verify_payload=True)
+    hc_down_up_count = 0
+    hc_inject_count = 0
+    for obj in man_hc["objects"]:
+        use = m5_artifact.infer_weight_use(obj["name"])
+        if use in ("qwen4_hc_down", "qwen4_hc_up"):
+            hc_down_up_count += 1
+            assert obj["format"] == "mivfp4_gauss_g64_s16_v1"
+            assert obj["layout"] == "mivfp4_nax_lane_g64_v2"
+            assert obj.get("input_transform") == "fwht64"
+        elif use == "qwen4_hc_inject":
+            hc_inject_count += 1
+            assert obj["format"] == "oq_affine_q8_g64_bf16_v1"
+            assert obj.get("input_transform", "none") == "none"
+    assert hc_down_up_count == 16  # 2 trunk layers * 4 + final_hc * 2 + mtp L0 * 4 + mtp_hc * 2
+    assert hc_inject_count == 6
+    assert "qwen4_hc_down" in man_hc["format_features"]["fwht64_targets"]
+    assert "qwen4_hc_up" in man_hc["format_features"]["fwht64_targets"]
+
+
+def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
+    tmp_path: Path,
+) -> None:
+    enc_mod, repack_mod = _import_encoder_and_repacker()
+    outlier_mod = "model.language_model.layers.1.mlp_hyper_connection.input_mix_weight_down"
+    bf16_dir = _make_mini_qwen4_bf16_checkpoint(
+        tmp_path / "bf16_src",
+        outlier_hc_tensor=outlier_mod + ".weight",
+    )
+
+    # Build baseline v1-style Q8-HC / split-MoE .miv directory
+    src_miv_dir = tmp_path / "src_miv"
+    enc_mod.quantize_to_mivfp4(
+        bf16_dir,
+        src_miv_dir,
+        tier="mivfp4e",
+        closed_loop=False,
+        preserve_mtp=True,
+        fwht64=True,
+        nax_pretile=True,
+        jobs=1,
+    )
+    # Add a synthetic miv_rotation_basis.safetensors to verify sidecar copying
+    (src_miv_dir / "miv_rotation_basis.safetensors").write_bytes(b"SYNTHETIC_BASIS_STUB")
+    src_summary, src_manifest = m5_artifact.read_artifact(
+        src_miv_dir / "model.miv", verify_payload=True
+    )
+    src_objs = {o["name"]: o for o in src_manifest["objects"]}
+
+    # Optional calibration cache testing --calib-dir activation & Hessian ingestion
+    calib_dir = tmp_path / "calib_cache"
+    calib_dir.mkdir()
+    rng_cal = np.random.default_rng(77)
+    np.savez(
+        calib_dir / "hc_calib.npz",
+        **{
+            "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down": (
+                rng_cal.normal(0.0, 1.0, size=(32, 512)).astype(np.float32)
+            ),
+            "h_diag.model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up": (
+                np.ones(64, dtype=np.float32) * 1.5
+            ),
+        },
+    )
+
+    # 1) --dry-run inspects cleanly without creating output files
+    out_p3_dir = tmp_path / "out_p3"
+    dry_plan = repack_mod.repack_qwen4_p3(
+        src_miv=src_miv_dir,
+        bf16_dir=bf16_dir,
+        calib_dir=calib_dir,
+        hc_min_sqnr_db=18.5,
+        colocate_moe_gate_up=True,
+        include_mtp=True,
+        out_dir=out_p3_dir,
+        dry_run=True,
+    )
+    assert dry_plan["dry_run"] is True
+    assert not out_p3_dir.exists()
+    assert dry_plan["p3a_hc_candidates"] == 16
+    assert dry_plan["p3a_hc_inject_untouched"] == 6
+    assert dry_plan["p3b_moe_colocated_pairs"] == 3  # 2 trunk + 1 MTP
+    assert dry_plan["p3b_shared_experts_untouched"] == 6
+    assert dry_plan["calib_modules_matched"] == 2
+
+    # 2) Full P3a + P3b Trunk + MTP repack
+    report = repack_mod.repack_qwen4_p3(
+        src_miv=src_miv_dir,
+        bf16_dir=bf16_dir,
+        calib_dir=calib_dir,
+        hc_min_sqnr_db=18.5,
+        colocate_moe_gate_up=True,
+        include_mtp=True,
+        out_dir=out_p3_dir,
+        rehash_passthrough=True,
+        verify_output=True,
+    )
+    out_miv = out_p3_dir / "model.miv"
+    out_summary, out_manifest = m5_artifact.read_artifact(out_miv, verify_payload=True)
+    out_objs = {o["name"]: o for o in out_manifest["objects"]}
+
+    # (c) Manifest CRC32, sidecars, and quantization report checks
+    assert report["manifest_crc32"] == _header_manifest_crc(out_miv)
+    assert report["manifest_sha256"] == out_summary["manifest_sha256"]
+    assert out_manifest["format_features"]["colocated_moe_gate_up"] is True
+    assert out_manifest["format_features"]["qwen4_hc_quant"] == "mivfp4_fwht64"
+    for sidecar in (
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "model_pack.json",
+        "miv_rotation_basis.safetensors",
+        "model.miv.quantization.json",
+    ):
+        assert (out_p3_dir / sidecar).is_file(), f"Missing sidecar: {sidecar}"
+    q_report = json.loads((out_p3_dir / "model.miv.quantization.json").read_text(encoding="utf-8"))
+    assert len(q_report["p3a_hc"]["per_matrix"]) == 16
+
+    # (b) P3a HC quantization + Auto-Q8 guard on outlier matrix + inject untouched in Q8
+    assert report["p3a_hc"]["quantized_mivfp4_count"] == 15
+    assert report["p3a_hc"]["kept_q8_guard_count"] == 1
+    assert report["p3a_hc"]["kept_q8_inject_count"] == 6
+    assert report["p3a_hc"]["bytes_saved"] > 0
+
+    by_hc_name = {entry["name"]: entry for entry in report["p3a_hc"]["per_matrix"]}
+    assert by_hc_name[outlier_mod]["decision"] == "kept_q8_guard"
+    assert by_hc_name[outlier_mod]["effective_sqnr_db"] < 18.5
+    assert out_objs[outlier_mod]["format"] == "oq_affine_q8_g64_bf16_v1"
+    assert out_objs[outlier_mod]["object_sha256"] == src_objs[outlier_mod]["object_sha256"]
+    assert out_objs[outlier_mod].get("input_transform", "none") == "none"
+
+    for name, entry in by_hc_name.items():
+        if name == outlier_mod:
+            continue
+        assert entry["decision"] == "mivfp4_fwht64"
+        assert entry["effective_sqnr_db"] >= 18.5
+        assert out_objs[name]["format"] == "mivfp4_gauss_g64_s16_v1"
+        assert out_objs[name]["layout"] == "mivfp4_nax_lane_g64_v2"
+        assert out_objs[name]["input_transform"] == "fwht64"
+
+    # Verify decoded logical unrotated row matches BF16 weights with high fidelity (not Q8-dequantized noise)
+    bf16_src = m5_artifact.SafeTensorSource(bf16_dir, None, windowed=True)
+    try:
+        sample_hc = "mtp.hyper_connection_mixer.input_mix_weight_up"
+        bf16_w = m5_artifact._read_raw_float_or_fp8_f32(bf16_src, sample_hc + ".weight")
+        dec_row = np.asarray(
+            m5_artifact.decode_artifact_row(out_miv, out_manifest, sample_hc, 0, 0, bf16_w.shape[1]),
+            dtype=np.float32,
+        )
+        row_sqnr = 10.0 * np.log10(
+            float(np.sum(bf16_w[0] ** 2)) / max(float(np.sum((dec_row - bf16_w[0]) ** 2)), 1e-12)
+        )
+        assert row_sqnr >= 18.0
+    finally:
+        bf16_src.close()
+
+    # Verify all block_inject_weight untouched in Q8 bit-for-bit
+    for name, o in out_objs.items():
+        if m5_artifact.infer_weight_use(name) == "qwen4_hc_inject":
+            assert o["format"] == "oq_affine_q8_g64_bf16_v1"
+            assert o["object_sha256"] == src_objs[name]["object_sha256"]
+
+    # (a) 0-ULP bit-exact lossless de-interleave of co-located MoE gate/up planes (Trunk + MTP)
+    expected_moe_pairs = [
+        (
+            "model.language_model.layers.0.mlp.switch_mlp.gate_proj",
+            "model.language_model.layers.0.mlp.switch_mlp.up_proj",
+        ),
+        (
+            "model.language_model.layers.1.mlp.switch_mlp.gate_proj",
+            "model.language_model.layers.1.mlp.switch_mlp.up_proj",
+        ),
+        (
+            "mtp.layers.0.mlp.switch_mlp.gate_proj",
+            "mtp.layers.0.mlp.switch_mlp.up_proj",
+        ),
+    ]
+    src_pay_off = int(src_summary["payload_offset"])
+    out_pay_off = int(out_summary["payload_offset"])
+    with (src_miv_dir / "model.miv").open("rb") as sf, out_miv.open("rb") as of:
+        for g_name, u_name in expected_moe_pairs:
+            g_out = out_objs[g_name]
+            u_out = out_objs[u_name]
+            g_src = src_objs[g_name]
+            u_src = src_objs[u_name]
+
+            assert g_out["layout"] == "mivfp4_expert_gate_up_colocated_g64_v1"
+            assert u_out["layout"] == "mivfp4_expert_colocated_alias_v1"
+            assert u_out["colocated_with"] == g_name
+            assert u_out["object_bytes"] == 256
+            assert len(u_out["planes"]) == 1
+            assert u_out["planes"][0]["kind"] == "colocated_alias"
+            assert u_out["planes"][0]["bytes"] == 256
+
+            num_e, n_rows, _ = g_out["shape"]
+            pk = int(g_out["padded_k"])
+            g_out_p = {p["kind"]: p for p in g_out["planes"]}
+            g_src_p = {p["kind"]: p for p in g_src["planes"]}
+            u_src_p = {p["kind"]: p for p in u_src["planes"]}
+
+            of.seek(out_pay_off + g_out_p["nax_codes"]["offset"])
+            col_codes = np.frombuffer(of.read(g_out_p["nax_codes"]["bytes"]), dtype=np.uint8)
+            of.seek(out_pay_off + g_out_p["nax_ms"]["offset"])
+            col_ms = np.frombuffer(of.read(g_out_p["nax_ms"]["bytes"]), dtype=np.uint32)
+
+            sf.seek(src_pay_off + g_src_p["nax_codes"]["offset"])
+            orig_gc = np.frombuffer(sf.read(g_src_p["nax_codes"]["bytes"]), dtype=np.uint8)
+            sf.seek(src_pay_off + u_src_p["nax_codes"]["offset"])
+            orig_uc = np.frombuffer(sf.read(u_src_p["nax_codes"]["bytes"]), dtype=np.uint8)
+            sf.seek(src_pay_off + g_src_p["nax_ms"]["offset"])
+            orig_gm = np.frombuffer(sf.read(g_src_p["nax_ms"]["bytes"]), dtype=np.uint32)
+            sf.seek(src_pay_off + u_src_p["nax_ms"]["offset"])
+            orig_um = np.frombuffer(sf.read(u_src_p["nax_ms"]["bytes"]), dtype=np.uint32)
+
+            dg_c, du_c, dg_m, du_m = m5_artifact.deinterleave_mivfp4_expert_gate_up_planes(
+                col_codes, col_ms, num_experts=num_e, expert_rows=n_rows, padded_k=pk
+            )
+            assert np.array_equal(dg_c.reshape(-1), orig_gc)
+            assert np.array_equal(du_c.reshape(-1), orig_uc)
+            assert np.array_equal(dg_m.reshape(-1), orig_gm)
+            assert np.array_equal(du_m.reshape(-1), orig_um)
+
+            # Verify 0-ULP decode_artifact_row parity on BOTH gate_proj and aliased up_proj
+            for e_idx in (0, num_e - 1):
+                for r_in_e in (0, 5, 19, n_rows - 1):
+                    row = e_idx * n_rows + r_in_e
+                    assert m5_artifact.decode_artifact_row(
+                        out_miv, out_manifest, g_name, row, 0, pk
+                    ) == m5_artifact.decode_artifact_row(
+                        src_miv_dir / "model.miv", src_manifest, g_name, row, 0, pk
+                    )
+                    assert m5_artifact.decode_artifact_row(
+                        out_miv, out_manifest, u_name, row, 0, pk
+                    ) == m5_artifact.decode_artifact_row(
+                        src_miv_dir / "model.miv", src_manifest, u_name, row, 0, pk
+                    )
+
+    # Verify shared_expert.{gate,up}_proj and switch_mlp.down_proj untouched
+    for name, o in out_objs.items():
+        use = m5_artifact.infer_weight_use(name)
+        if use in ("moe_shared_expert_gate", "moe_shared_expert_up"):
+            assert o["layout"] == "mivfp4_nax_lane_g64_v2"
+            assert o["object_sha256"] == src_objs[name]["object_sha256"]
+        elif use == "moe_expert_down":
+            assert o["layout"] == "mivfp4_expert_nax_lane_g64_v2"
+            assert o["object_sha256"] == src_objs[name]["object_sha256"]
+
+    # 3) Isolated P3b mode (`--no-hc-quant`, no `--bf16-dir` required!)
+    out_p3b_dir = tmp_path / "out_p3b_only"
+    rep_p3b = repack_mod.repack_qwen4_p3(
+        src_miv=src_miv_dir,
+        bf16_dir=None,
+        colocate_moe_gate_up=True,
+        include_mtp=True,
+        no_hc_quant=True,
+        out_dir=out_p3b_dir,
+        verify_output=True,
+    )
+    assert rep_p3b["p3a_hc"]["total_candidates"] == 0
+    assert rep_p3b["p3b_moe"]["colocated_pairs_count"] == 3
+    _, man_p3b = m5_artifact.read_artifact(out_p3b_dir / "model.miv", verify_payload=True)
+    for o in man_p3b["objects"]:
+        if m5_artifact.infer_weight_use(o["name"]).startswith("qwen4_hc_"):
+            assert o["format"] == "oq_affine_q8_g64_bf16_v1"
+            assert o["object_sha256"] == src_objs[o["name"]]["object_sha256"]
+
+    # 4) Negative validator check: broken colocated_with target is rejected by read_artifact
+    bad_miv = tmp_path / "bad_coloc_alias.miv"
+    raw = out_miv.read_bytes()
+    hdr = m5_artifact.HEADER_STRUCT.unpack(raw[: m5_artifact.HEADER_BYTES])
+    magic, ver, _, m_off, m_len, old_pay_off, pay_len, _, _, _, flags = hdr
+    bad_man = json.loads(raw[m_off : m_off + m_len])
+    for o in bad_man["objects"]:
+        if o.get("layout") == "mivfp4_expert_colocated_alias_v1":
+            o["colocated_with"] = "nonexistent.gate_proj"
+            break
+    enc = m5_artifact.canonical_json(bad_man)
+    pay_off = m5_artifact.align_up(
+        m5_artifact.HEADER_BYTES + len(enc), m5_artifact.PAYLOAD_ALIGNMENT
+    )
+    m_crc = m5_artifact.crc32(enc)
+    pre = m5_artifact.HEADER_STRUCT.pack(
+        magic, ver, m5_artifact.HEADER_BYTES, m5_artifact.HEADER_BYTES,
+        len(enc), pay_off, pay_len, len(bad_man["objects"]), m_crc, 0, flags,
+    )
+    h_crc = m5_artifact.crc32(pre[:56])
+    full_hdr = m5_artifact.HEADER_STRUCT.pack(
+        magic, ver, m5_artifact.HEADER_BYTES, m5_artifact.HEADER_BYTES,
+        len(enc), pay_off, pay_len, len(bad_man["objects"]), m_crc, h_crc, flags,
+    )
+    bad_miv.write_bytes(
+        full_hdr
+        + enc
+        + bytes(pay_off - m5_artifact.HEADER_BYTES - len(enc))
+        + raw[old_pay_off : old_pay_off + pay_len]
+    )
+    with pytest.raises(ValueError, match="colocated alias target mismatch"):
+        m5_artifact.read_artifact(bad_miv, verify_payload=False)
+
+    # 5) CLI entrypoint smoke check (trunk-only without --include-mtp leaves MTP untouched)
+    out_trunk_only = tmp_path / "out_trunk_only"
+    repack_mod.main(
+        [
+            "--src-miv",
+            str(src_miv_dir),
+            "--bf16-dir",
+            str(bf16_dir),
+            "--hc-min-sqnr-db",
+            "18.5",
+            "--colocate-moe-gate-up",
+            "--out-dir",
+            str(out_trunk_only),
+        ]
+    )
+    _, man_trunk = m5_artifact.read_artifact(out_trunk_only / "model.miv", verify_payload=True)
+    trunk_objs = {o["name"]: o for o in man_trunk["objects"]}
+    assert (
+        trunk_objs["mtp.layers.0.mlp.switch_mlp.gate_proj"]["layout"]
+        == "mivfp4_expert_nax_lane_g64_v2"
+    )
+    assert (
+        trunk_objs["mtp.hyper_connection_mixer.input_mix_weight_down"]["format"]
+        == "oq_affine_q8_g64_bf16_v1"
+    )
+    assert (
+        trunk_objs["model.language_model.layers.0.mlp.switch_mlp.gate_proj"]["layout"]
+        == "mivfp4_expert_gate_up_colocated_g64_v1"
+    )
+    assert (
+        trunk_objs["model.language_model.hyper_connection_mixer.input_mix_weight_down"]["format"]
+        == "mivfp4_gauss_g64_s16_v1"
+    )
+
+
