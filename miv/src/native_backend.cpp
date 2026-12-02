@@ -1050,12 +1050,16 @@ public:
       return e != nullptr && std::string_view(e) == "1";
     }();
     // Qwen4's 1-layer MTP draft head has zero GDN layers and a single 2-KV-head
-    // QSA layer (2 KiB/tok BF16 = 64 MiB at 32K). Keeping non-decoupled <=64K
-    // MTP KV in BF16 preserves full draft-to-trunk acceptance while trunk keeps
-    // 12-layer affine4_g128 compression.
+    // QSA layer (2 KiB/tok BF16 = 64 MiB at 32K, 512 MiB at 256K). Keeping
+    // <=256K MTP KV in BF16 when UMA budget is unconstrained or >=64 GiB
+    // preserves full draft-to-trunk acceptance in both standalone Engine and
+    // ninfer-metal-serve / MIV.app (which pass ~207 GiB default UMA budget on
+    // 256 GiB M5 Ultra) while trunk keeps 12-layer affine4_g128 compression.
     const KvStorageFormat mtp_kv_format =
-        (config.is_qwen4_exp && max_context <= 65536U &&
-         options.memory_budget_bytes == 0ULL && !force_mtp_aff4)
+        (config.is_qwen4_exp && max_context <= 262144U &&
+         (options.memory_budget_bytes == 0ULL ||
+          options.memory_budget_bytes >= (64ULL << 30)) &&
+         !force_mtp_aff4)
             ? KvStorageFormat::BFloat16
             : kv_format;
     const bool mtp_affine4_kv =
