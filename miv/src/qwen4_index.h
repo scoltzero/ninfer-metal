@@ -3,9 +3,16 @@
 #include "omlx_m5/model_config.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace omlx::m5::detail::forward {
+inline bool qwen4_index_env_enabled(const char *name) {
+  const char *v = std::getenv(name);
+  return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                             U32 max_context, U32 t, Ref index_qk, Ref raw,
                             Ref pooled, Ref q_norm, Ref k_norm, Ref index_query,
@@ -17,8 +24,12 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
   const U32 budget = U32(config.indexer_budget);
   const U32 topk = budget / ratio;
   const U32 max_blocks = max_context / ratio;
+  const bool disable_fast_select =
+      qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_INDEX_FAST_SELECT");
+  const U32 max_blocks_word =
+      disable_fast_select ? (max_blocks | 0x80000000U) : max_blocks;
   const auto params =
-      words({t, 0, nh, d, ratio, topk, max_blocks,
+      words({t, 0, nh, d, ratio, topk, max_blocks_word,
              U32(std::llround(config.head_dim * config.partial_rotary_factor)),
              word(float(config.rms_norm_eps)), word(float(config.rope_theta))});
 
@@ -169,6 +180,78 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
   const U32 env = e.profile.context_envelope;
 
   std::vector<U64> param_offsets;
+
+  // 0. P2 1-Dispatch GQA-12 BK=16 `simdgroup_matrix` Self-Merging Split-KV
+  //    (128 thr = 4 SGs/TG, 12 Q-heads/TG, 1x KV load & dequant -> -75% KV
+  //    traffic & dequant ALU vs 3-head `split_fused`, native BF16/FP16 MMA
+  //    with FP32 online softmax + producer-only self-resetting `split_done`!).
+  U32 page_tokens = 0U;
+  if (params.size() >= 7U * sizeof(U32)) {
+    std::memcpy(&page_tokens, params.data() + 6U * sizeof(U32), sizeof(U32));
+  }
+  const bool disable_gqa12_mma =
+      qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA");
+  const U32 mma_base_tgs = t * kvh * tgs_per_kv;
+  if (!disable_gqa12_mma && allow_split && gqa >= 6U && gqa <= 12U &&
+      ratio == 4U && page_tokens >= 4U && (page_tokens & 3U) == 0U &&
+      split_done.buffer != nullptr &&
+      split_done.bytes >= U64(mma_base_tgs) * 4ULL && mma_base_tgs <= 128U &&
+      split_max.buffer != nullptr && split_sum.buffer != nullptr &&
+      split_output.buffer != nullptr) {
+    const U64 meta_unit = U64(t) * U64(qh) * 4ULL;
+    const U64 out_unit = U64(t) * U64(qh) * 256ULL * 2ULL; // half2 partials
+    const U64 max_meta =
+        std::min(split_max.bytes, split_sum.bytes) / meta_unit;
+    const U64 max_out = split_output.bytes / out_unit;
+    const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
+    const U32 target_splits = [&]() -> U32 {
+      if (env > 0U && env <= 64U) {
+        return 1U;
+      }
+      const U32 target_tgs =
+          (env > 0U && env <= 512U)
+              ? ((gpu_cores >= 64U) ? 64U : 32U)
+              : ((gpu_cores >= 64U) ? 80U : 32U);
+      return std::max<U32>(1U,
+                           (target_tgs + mma_base_tgs - 1U) / mma_base_tgs);
+    }();
+    const U32 max_ctx_blocks =
+        (env > 0U)
+            ? std::min<U32>(topk, std::max<U32>(1U, (env + ratio - 1U) / ratio))
+            : (topk + 1U);
+    const U32 max_tiles = std::max<U32>(1U, (max_ctx_blocks + 3U) / 4U);
+    const U32 mma_splits = std::min({target_splits, max_fit, max_tiles});
+    if (mma_splits >= 1U) {
+      const char *mma_fn =
+          (kv_mode == 2U)
+              ? "qwen4_sparse_attention_gqa12_mma_split_fused_affine4_planar_hd256"
+              : (kv_mode == 1U)
+                    ? "qwen4_sparse_attention_gqa12_mma_split_fused_affine4_legacy_hd256"
+                    : "qwen4_sparse_attention_gqa12_mma_split_fused_bf16_hd256";
+      auto &mma = e.emit(
+          "qwen_forward", mma_fn,
+          {.width = U64(mma_splits) * 128U, .height = mma_base_tgs},
+          {.width = 128U},
+          {q_ref, gate_ref, state_k, state_v, mix_ref, split_max, split_sum,
+           split_output, split_done, table_ref, selected_ref});
+      param_offsets.push_back(
+          e.dynamic(mma, 11, std::move(params), tok_word, pos_word));
+      e.constant(mma, 12, words({ratio, topk, kv_mode, mma_splits}));
+
+      if (env > 0U) {
+        e.profile.split_attention = true;
+      }
+      e.profile.split_count = mma_splits;
+      e.profile.split_workspace_bytes =
+          (mma_splits > 1U)
+              ? (U64(t) * U64(qh) * U64(mma_splits) * (8ULL + 256ULL * 2ULL))
+              : 0ULL;
+      e.profile.attention_kernel = mma_fn;
+      e.profile.attention_grid = mma.grid;
+      e.profile.attention_merge_kernel.clear();
+      return param_offsets;
+    }
+  }
 
   // 1. 1-Dispatch Self-Merging Split-KV (3 Q-heads/TG, 1 SG = 32 thr/TG,
   //    0 B TG SRAM, 0 TG barriers, 8 base TGs for T=1 -> 8-10 splits = 64-80

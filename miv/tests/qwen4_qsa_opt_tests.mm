@@ -1,6 +1,7 @@
 #include "omlx_m5/quantization.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1954,6 +1955,893 @@ void test_qsa_attention_accuracy_and_perf(MetalEnv &m) {
   }
 }
 
+struct AgxPsoInfo {
+  bool available = false;
+  uint32_t gpr_count = 0u;
+  uint32_t spill_bytes = 0u;
+};
+
+AgxPsoInfo inspect_agx_pso(id<MTLComputePipelineState> pso) {
+  AgxPsoInfo info{};
+  Class cls = object_getClass(pso);
+  while (cls != Nil) {
+    Ivar iv = class_getInstanceVariable(cls, "_impl");
+    if (iv != nullptr) {
+      const char *enc = ivar_getTypeEncoding(iv);
+      if (enc != nullptr && std::strstr(enc, "RuntimeState") != nullptr) {
+        const auto *base =
+            reinterpret_cast<const uint8_t *>((__bridge const void *)pso);
+        const auto *u32 =
+            reinterpret_cast<const uint32_t *>(base + ivar_getOffset(iv));
+        info.available = true;
+        info.gpr_count = u32[42];
+        info.spill_bytes = u32[45];
+      }
+      break;
+    }
+    cls = class_getSuperclass(cls);
+  }
+  return info;
+}
+
+bool is_apple10_gpu(id<MTLDevice> dev) {
+  if (@available(macOS 15.0, *)) {
+    if ([dev supportsFamily:(MTLGPUFamily)1010])
+      return true;
+  }
+  const char *name = dev.name ? dev.name.UTF8String : "";
+  return std::strstr(name, "M5") != nullptr;
+}
+
+void test_p2_gqa12_mma_split_fused(MetalEnv &m) {
+  constexpr uint32_t QH = 24, KVH = 2, HD = 256, PAGE = 64;
+  constexpr uint32_t RATIO = 4, BUDGET = 2048, TOPK = BUDGET / RATIO;
+  constexpr uint32_t MAX_CTX = 8192 + 256;
+  constexpr uint32_t MAX_PAGES = (MAX_CTX + PAGE - 1) / PAGE;
+
+  auto p_ref = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_sparse_attention");
+  auto p_sf_pln = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_split_fused_affine4_planar_hd256");
+  auto p_sf_leg = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_split_fused_affine4_legacy_hd256");
+
+  auto p_mma_bf16 = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_gqa12_mma_split_fused_bf16_hd256");
+  auto p_mma_leg = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_gqa12_mma_split_fused_affine4_legacy_hd256");
+  auto p_mma_pln = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_gqa12_mma_split_fused_affine4_planar_hd256");
+
+  const bool apple10 = is_apple10_gpu(m.device);
+  const bool shader_val = (std::getenv("MTL_SHADER_VALIDATION") != nullptr);
+  const NSUInteger sram_scale = shader_val ? 2u : 1u;
+
+  auto print_and_check_pso = [&](const char *label,
+                                 id<MTLComputePipelineState> pso) {
+    const auto agx = inspect_agx_pso(pso);
+    std::cout << "  [PSO] " << std::left << std::setw(42) << label
+              << " SRAM=" << pso.staticThreadgroupMemoryLength << "B"
+              << " maxT=" << pso.maxTotalThreadsPerThreadgroup
+              << " simd=" << pso.threadExecutionWidth;
+    if (agx.available) {
+      std::cout << " gpr=" << agx.gpr_count;
+      if (apple10) {
+        std::cout << " spill=" << agx.spill_bytes << "B";
+      }
+    }
+    std::cout << "\n";
+    require(pso.maxTotalThreadsPerThreadgroup >= 128u,
+            std::string(label) + " maxTotalThreadsPerThreadgroup < 128");
+    require(pso.staticThreadgroupMemoryLength <= 16384u * sram_scale,
+            std::string(label) + " staticThreadgroupMemoryLength exceeded 16 KiB");
+    if (apple10 && !shader_val && agx.available) {
+      require(agx.spill_bytes == 0u,
+              std::string(label) + " had non-zero Apple10 register spill: " +
+                  std::to_string(agx.spill_bytes));
+    }
+  };
+  print_and_check_pso("gqa12_mma_split_fused_bf16 (ICB)", p_mma_bf16);
+  print_and_check_pso("gqa12_mma_split_fused_affine4_legacy", p_mma_leg);
+  print_and_check_pso("gqa12_mma_split_fused_affine4_planar", p_mma_pln);
+  {
+    const auto sf_agx = inspect_agx_pso(p_sf_pln);
+    std::cout << "  [PSO] " << std::left << std::setw(42)
+              << "R2 split_fused_affine4_planar (ref)"
+              << " SRAM=" << p_sf_pln.staticThreadgroupMemoryLength << "B"
+              << " maxT=" << p_sf_pln.maxTotalThreadsPerThreadgroup
+              << " simd=" << p_sf_pln.threadExecutionWidth;
+    if (sf_agx.available) {
+      std::cout << " gpr=" << sf_agx.gpr_count;
+      if (apple10) {
+        std::cout << " spill=" << sf_agx.spill_bytes << "B";
+      }
+    }
+    std::cout << "\n";
+  }
+
+  const bool has_aff4_nax = m.has_lib("omlx_m5_attention_affine4.metallib");
+  auto p_app_bf16 =
+      m.pipe("omlx_m5_attention_postprocess.metallib", @"omlx_m5_paged_kv_append");
+  auto p_app_leg = m.pipe("omlx_m5_qwen_forward.metallib",
+                          @"omlx_m5_forward_paged_kv_append_affine4");
+
+  std::mt19937 rng(20261202);
+  std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+
+  auto pages = m.buf(MAX_PAGES * 4);
+  std::vector<uint32_t> perm(MAX_PAGES);
+  for (uint32_t i = 0; i < MAX_PAGES; ++i)
+    perm[i] = i;
+  std::shuffle(perm.begin(), perm.end(), rng);
+  std::memcpy(pages.contents, perm.data(), MAX_PAGES * 4);
+
+  auto k_src = m.buf(size_t(MAX_CTX) * KVH * HD * 2);
+  auto v_src = m.buf(size_t(MAX_CTX) * KVH * HD * 2);
+  for (size_t i = 0; i < size_t(MAX_CTX) * KVH * HD; ++i) {
+    static_cast<uint16_t *>(k_src.contents)[i] = float_to_bf16(dist(rng));
+    static_cast<uint16_t *>(v_src.contents)[i] = float_to_bf16(dist(rng));
+  }
+
+  const size_t bf16_page_b = size_t(PAGE) * KVH * HD * 2;
+  const size_t aff4_page_b = size_t(KVH) * (size_t(PAGE) * (HD / 2 + 16) + 32);
+  auto kc_bf16 = m.buf(MAX_PAGES * bf16_page_b),
+       vc_bf16 = m.buf(MAX_PAGES * bf16_page_b);
+  auto kc_leg = m.buf(MAX_PAGES * aff4_page_b),
+       vc_leg = m.buf(MAX_PAGES * aff4_page_b);
+  auto kc_pln = m.buf(MAX_PAGES * aff4_page_b),
+       vc_pln = m.buf(MAX_PAGES * aff4_page_b);
+
+  {
+    std::array<uint32_t, 14> app_p{
+        QH, KVH, HD, MAX_CTX, 0u, MAX_CTX, PAGE, MAX_PAGES,
+        QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_app_bf16];
+      [enc setBuffer:k_src offset:0 atIndex:0];
+      [enc setBuffer:v_src offset:0 atIndex:1];
+      [enc setBuffer:kc_bf16 offset:0 atIndex:2];
+      [enc setBuffer:vc_bf16 offset:0 atIndex:3];
+      [enc setBuffer:pages offset:0 atIndex:4];
+      [enc setBytes:app_p.data() length:sizeof(app_p) atIndex:5];
+      [enc dispatchThreads:MTLSizeMake(size_t(MAX_CTX) * KVH * HD, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      [enc setComputePipelineState:p_app_leg];
+      [enc setBuffer:k_src offset:0 atIndex:0];
+      [enc setBuffer:v_src offset:0 atIndex:1];
+      [enc setBuffer:kc_leg offset:0 atIndex:2];
+      [enc setBuffer:vc_leg offset:0 atIndex:3];
+      [enc setBuffer:pages offset:0 atIndex:4];
+      [enc setBytes:app_p.data() length:sizeof(app_p) atIndex:5];
+      [enc dispatchThreads:MTLSizeMake(32, size_t(MAX_CTX) * KVH, 1)
+          threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    });
+    if (has_aff4_nax) {
+      auto p_app_pln = m.pipe("omlx_m5_attention_affine4.metallib",
+                              @"omlx_m5_paged_kv_append_affine4_g128");
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_app_pln];
+        [enc setBuffer:k_src offset:0 atIndex:0];
+        [enc setBuffer:v_src offset:0 atIndex:1];
+        [enc setBuffer:kc_pln offset:0 atIndex:2];
+        [enc setBuffer:vc_pln offset:0 atIndex:3];
+        [enc setBuffer:pages offset:0 atIndex:4];
+        [enc setBytes:app_p.data() length:sizeof(app_p) atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(32, size_t(MAX_CTX) * KVH, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      });
+    }
+  }
+
+  // Test ALL required seq_len values {1, 3, 4, 7, 15, 16, 63, 64, 511, 2047,
+  // 2199, 4095} (plus boundary pos=2047/2199/4095/8191 & T=4 dense/sparse!).
+  struct MmaCase {
+    const char *name;
+    uint32_t start;
+    uint32_t tok;
+    uint32_t splits;
+  };
+  const std::vector<MmaCase> mma_cases{
+      {"seq=1 (T=1, 1sp)", 0u, 1u, 1u},
+      {"seq=1 (T=1, 32sp)", 0u, 1u, 32u},
+      {"seq=3 (T=1, tail=3)", 2u, 1u, 16u},
+      {"seq=4 (T=1, 1blk)", 3u, 1u, 16u},
+      {"seq=7 (T=1, 1blk+tail=3)", 6u, 1u, 16u},
+      {"seq=15 (T=1, 3blk+tail=3)", 14u, 1u, 16u},
+      {"seq=16 (T=1, 1tile exact)", 15u, 1u, 16u},
+      {"seq=63 (T=1, 4tile-1, 1sp)", 62u, 1u, 1u},
+      {"seq=63 (T=1, 4tile-1, 32sp)", 62u, 1u, 32u},
+      {"seq=64 (T=1, 4tile, 32sp)", 63u, 1u, 32u},
+      {"seq=511 (T=1, dense+tail=3)", 510u, 1u, 32u},
+      {"seq=512 (T=1, dense exact)", 511u, 1u, 32u},
+      {"seq=2047 (T=1, dense+tail=3)", 2046u, 1u, 40u},
+      {"seq=2048 (T=1, dense boundary)", 2047u, 1u, 40u},
+      {"seq=2199 (T=1, sparse+tail=3)", 2198u, 1u, 40u},
+      {"seq=2200 (T=1, sparse exact)", 2199u, 1u, 40u},
+      {"seq=4095 (T=1, sparse+tail=3)", 4094u, 1u, 40u},
+      {"seq=4096 (T=1, sparse exact)", 4095u, 1u, 40u},
+      {"seq=8192 (T=1, 8K sparse)", 8191u, 1u, 40u},
+      {"T=4 seq=13..16 (short)", 12u, 4u, 1u},
+      {"T=4 seq=61..64 (multi-split)", 60u, 4u, 8u},
+      {"T=4 seq=509..512 (dense)", 508u, 4u, 8u},
+      {"T=4 seq=2046..2049 (straddle 2048!)", 2045u, 4u, 10u},
+      {"T=4 seq=4093..4096 (sparse)", 4092u, 4u, 10u},
+  };
+
+  auto done_buf = m.buf(512);
+  std::array<float, 3> worst_abs{0.0f, 0.0f, 0.0f};
+  std::array<float, 3> worst_rel{0.0f, 0.0f, 0.0f};
+
+  for (uint32_t kv_mode = 0u; kv_mode <= 2u; ++kv_mode) {
+    if (kv_mode == 2u && !has_aff4_nax)
+      continue;
+    id<MTLBuffer> kc =
+        (kv_mode == 0u) ? kc_bf16 : ((kv_mode == 1u) ? kc_leg : kc_pln);
+    id<MTLBuffer> vc =
+        (kv_mode == 0u) ? vc_bf16 : ((kv_mode == 1u) ? vc_leg : vc_pln);
+    id<MTLComputePipelineState> p_mma =
+        (kv_mode == 0u) ? p_mma_bf16
+                        : ((kv_mode == 1u) ? p_mma_leg : p_mma_pln);
+    const float tol = (kv_mode == 0u) ? 1.0e-3f : 2.5e-3f;
+
+    for (const auto &cs : mma_cases) {
+      auto qg = m.buf(size_t(cs.tok) * QH * HD * 2 * 2);
+      for (size_t i = 0; i < size_t(cs.tok) * QH * HD * 2; ++i)
+        static_cast<uint16_t *>(qg.contents)[i] = float_to_bf16(dist(rng));
+
+      auto sel = m.buf(size_t(cs.tok) * TOPK * 4);
+      for (uint32_t t = 0; t < cs.tok; ++t) {
+        const uint32_t complete = (cs.start + t + 1u) / RATIO;
+        if (complete > TOPK) {
+          std::vector<uint32_t> blks(complete);
+          for (uint32_t b = 0; b < complete; ++b)
+            blks[b] = b;
+          std::shuffle(blks.begin(), blks.end(), rng);
+          blks.resize(TOPK);
+          std::sort(blks.begin(), blks.end());
+          std::memcpy(static_cast<uint32_t *>(sel.contents) + t * TOPK,
+                      blks.data(), TOPK * 4);
+        }
+      }
+
+      auto out_ref = m.buf(size_t(cs.tok) * QH * HD * 2);
+      auto out_mma = m.buf(size_t(cs.tok) * QH * HD * 2);
+      auto pm = m.buf(size_t(cs.tok) * QH * cs.splits * 4);
+      auto ps = m.buf(size_t(cs.tok) * QH * cs.splits * 4);
+      auto po = m.buf(size_t(cs.tok) * QH * cs.splits * HD * 2);
+      std::memset(done_buf.contents, 0, done_buf.length);
+
+      std::array<uint32_t, 14> attn_p{
+          QH, KVH, HD, cs.tok, cs.start, MAX_CTX, PAGE, MAX_PAGES,
+          QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
+      std::array<uint32_t, 4> qsa_ref_p{RATIO, TOPK, kv_mode, 0u};
+      std::array<uint32_t, 4> qsa_mma_p{RATIO, TOPK, kv_mode, cs.splits};
+
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_ref];
+        [enc setBuffer:qg offset:0 atIndex:0];
+        [enc setBuffer:qg offset:HD * 2 atIndex:1];
+        [enc setBuffer:kc offset:0 atIndex:2];
+        [enc setBuffer:vc offset:0 atIndex:3];
+        [enc setBuffer:out_ref offset:0 atIndex:4];
+        [enc setBuffer:pages offset:0 atIndex:5];
+        [enc setBuffer:sel offset:0 atIndex:6];
+        [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:7];
+        [enc setBytes:qsa_ref_p.data() length:sizeof(qsa_ref_p) atIndex:8];
+        [enc dispatchThreads:MTLSizeMake(256, cs.tok * 4, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      });
+
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_mma];
+        [enc setBuffer:qg offset:0 atIndex:0];
+        [enc setBuffer:qg offset:HD * 2 atIndex:1];
+        [enc setBuffer:kc offset:0 atIndex:2];
+        [enc setBuffer:vc offset:0 atIndex:3];
+        [enc setBuffer:out_mma offset:0 atIndex:4];
+        [enc setBuffer:pm offset:0 atIndex:5];
+        [enc setBuffer:ps offset:0 atIndex:6];
+        [enc setBuffer:po offset:0 atIndex:7];
+        [enc setBuffer:done_buf offset:0 atIndex:8];
+        [enc setBuffer:pages offset:0 atIndex:9];
+        [enc setBuffer:sel offset:0 atIndex:10];
+        [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:11];
+        [enc setBytes:qsa_mma_p.data() length:sizeof(qsa_mma_p) atIndex:12];
+        [enc dispatchThreads:MTLSizeMake(cs.splits * 128, cs.tok * KVH, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      });
+
+      const auto *r = static_cast<const uint16_t *>(out_ref.contents);
+      const auto *g = static_cast<const uint16_t *>(out_mma.contents);
+      const size_t elems = size_t(cs.tok) * QH * HD;
+      float max_abs = 0.0f;
+      double diff_sq = 0.0, ref_sq = 0.0;
+      for (size_t i = 0; i < elems; ++i) {
+        const float rv = bf16_to_float(r[i]);
+        const float gv = bf16_to_float(g[i]);
+        require(std::isfinite(gv),
+                std::string("gqa12_mma non-finite at ") + cs.name + " kv=" +
+                    std::to_string(kv_mode));
+        const float d = std::abs(rv - gv);
+        max_abs = std::max(max_abs, d);
+        diff_sq += double(d) * double(d);
+        ref_sq += double(rv) * double(rv);
+      }
+      const float rel_l2 =
+          (ref_sq > 0.0) ? float(std::sqrt(diff_sq / ref_sq)) : 0.0f;
+      worst_abs[kv_mode] = std::max(worst_abs[kv_mode], max_abs);
+      worst_rel[kv_mode] = std::max(worst_rel[kv_mode], rel_l2);
+      if (max_abs > tol) {
+        std::ostringstream os;
+        os << "gqa12_mma_split_fused " << cs.name << " kv_mode=" << kv_mode
+           << " max_abs=" << max_abs << " rel_l2=" << rel_l2
+           << " exceeded tol=" << tol;
+        throw std::runtime_error(os.str());
+      }
+      for (uint32_t i = 0; i < 128u; ++i) {
+        require(static_cast<const uint32_t *>(done_buf.contents)[i] == 0u,
+                std::string("gqa12_mma did not self-reset split_done at ") +
+                    cs.name);
+      }
+    }
+  }
+  std::cout << "[PASS] P2 gqa12_mma_split_fused numerical accuracy "
+            << "(seq=1..8192, T=1/4, dense/sparse/straddle): "
+            << "BF16 max_abs=" << worst_abs[0] << " rel_l2=" << worst_rel[0]
+            << " | Aff4Leg max_abs=" << worst_abs[1]
+            << " rel_l2=" << worst_rel[1];
+  if (has_aff4_nax) {
+    std::cout << " | Aff4Pln max_abs=" << worst_abs[2]
+              << " rel_l2=" << worst_rel[2];
+  }
+  std::cout << "\n";
+
+  // 100-Iteration 12-Layer Single-ICB Replay Stress Test for gqa12_mma!
+  {
+    auto p_mma_use = has_aff4_nax ? p_mma_pln : p_mma_leg;
+    id<MTLBuffer> kc_b = has_aff4_nax ? kc_pln : kc_leg;
+    id<MTLBuffer> vc_b = has_aff4_nax ? vc_pln : vc_leg;
+    const uint32_t splits = 32u;
+    auto qg1 = m.buf(QH * HD * 2 * 2);
+    for (size_t i = 0; i < QH * HD * 2; ++i)
+      static_cast<uint16_t *>(qg1.contents)[i] = float_to_bf16(dist(rng));
+    auto sel1 = m.buf(TOPK * 4);
+    for (uint32_t b = 0; b < TOPK; ++b)
+      static_cast<uint32_t *>(sel1.contents)[b] = b * 4u;
+    auto pm_icb = m.buf(QH * splits * 4);
+    auto ps_icb = m.buf(QH * splits * 4);
+    auto po_icb = m.buf(QH * splits * HD * 2);
+    auto done_icb = m.buf(512);
+    auto out_icb = m.buf(QH * HD * 2);
+    auto out_gold = m.buf(QH * HD * 2);
+    std::array<uint32_t, 14> p_8k{
+        QH, KVH, HD, 1u, 8191u, MAX_CTX, PAGE, MAX_PAGES,
+        QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
+    std::array<uint32_t, 4> qsa_sp{RATIO, TOPK, has_aff4_nax ? 2u : 1u, splits};
+    auto p_buf = m.buf(sizeof(p_8k));
+    auto qsa_buf = m.buf(sizeof(qsa_sp));
+    std::memcpy(p_buf.contents, p_8k.data(), sizeof(p_8k));
+    std::memcpy(qsa_buf.contents, qsa_sp.data(), sizeof(qsa_sp));
+
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_mma_use];
+      [enc setBuffer:qg1 offset:0 atIndex:0];
+      [enc setBuffer:qg1 offset:HD * 2 atIndex:1];
+      [enc setBuffer:kc_b offset:0 atIndex:2];
+      [enc setBuffer:vc_b offset:0 atIndex:3];
+      [enc setBuffer:out_gold offset:0 atIndex:4];
+      [enc setBuffer:pm_icb offset:0 atIndex:5];
+      [enc setBuffer:ps_icb offset:0 atIndex:6];
+      [enc setBuffer:po_icb offset:0 atIndex:7];
+      [enc setBuffer:done_icb offset:0 atIndex:8];
+      [enc setBuffer:pages offset:0 atIndex:9];
+      [enc setBuffer:sel1 offset:0 atIndex:10];
+      [enc setBuffer:p_buf offset:0 atIndex:11];
+      [enc setBuffer:qsa_buf offset:0 atIndex:12];
+      [enc dispatchThreads:MTLSizeMake(splits * 128, KVH, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    });
+
+    MTLIndirectCommandBufferDescriptor *icb_desc =
+        [[MTLIndirectCommandBufferDescriptor alloc] init];
+    icb_desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    icb_desc.inheritBuffers = NO;
+    icb_desc.inheritPipelineState = NO;
+    icb_desc.maxKernelBufferBindCount = 16;
+    id<MTLIndirectCommandBuffer> icb =
+        [m.device newIndirectCommandBufferWithDescriptor:icb_desc
+                                         maxCommandCount:12
+                                                 options:MTLResourceStorageModeShared];
+    require(icb != nil, "Failed to allocate gqa12_mma stress ICB");
+    for (NSUInteger l = 0; l < 12; ++l) {
+      id<MTLIndirectComputeCommand> cmd = [icb indirectComputeCommandAtIndex:l];
+      [cmd setComputePipelineState:p_mma_use];
+      [cmd setKernelBuffer:qg1 offset:0 atIndex:0];
+      [cmd setKernelBuffer:qg1 offset:HD * 2 atIndex:1];
+      [cmd setKernelBuffer:kc_b offset:0 atIndex:2];
+      [cmd setKernelBuffer:vc_b offset:0 atIndex:3];
+      [cmd setKernelBuffer:out_icb offset:0 atIndex:4];
+      [cmd setKernelBuffer:pm_icb offset:0 atIndex:5];
+      [cmd setKernelBuffer:ps_icb offset:0 atIndex:6];
+      [cmd setKernelBuffer:po_icb offset:0 atIndex:7];
+      [cmd setKernelBuffer:done_icb offset:0 atIndex:8];
+      [cmd setKernelBuffer:pages offset:0 atIndex:9];
+      [cmd setKernelBuffer:sel1 offset:0 atIndex:10];
+      [cmd setKernelBuffer:p_buf offset:0 atIndex:11];
+      [cmd setKernelBuffer:qsa_buf offset:0 atIndex:12];
+      if (l > 0)
+        [cmd setBarrier];
+      [cmd concurrentDispatchThreads:MTLSizeMake(splits * 128, KVH, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    for (int iter = 0; iter < 100; ++iter) {
+      std::memset(out_icb.contents, 0, out_icb.length);
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc useResource:qg1 usage:MTLResourceUsageRead];
+        [enc useResource:kc_b usage:MTLResourceUsageRead];
+        [enc useResource:vc_b usage:MTLResourceUsageRead];
+        [enc useResource:out_icb usage:MTLResourceUsageWrite];
+        [enc useResource:pm_icb usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:ps_icb usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:po_icb usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:done_icb usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:pages usage:MTLResourceUsageRead];
+        [enc useResource:sel1 usage:MTLResourceUsageRead];
+        [enc useResource:p_buf usage:MTLResourceUsageRead];
+        [enc useResource:qsa_buf usage:MTLResourceUsageRead];
+        [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 12)];
+      });
+      require(std::memcmp(out_icb.contents, out_gold.contents, QH * HD * 2) == 0,
+              "gqa12_mma 100-iter ICB replay output drift at iter=" +
+                  std::to_string(iter));
+      for (uint32_t i = 0; i < 64u; ++i) {
+        require(static_cast<const uint32_t *>(done_icb.contents)[i] == 0u,
+                "gqa12_mma 100-iter ICB left non-zero split_done");
+      }
+    }
+    std::cout << "[PASS] P2 gqa12_mma_split_fused 100-iter x 12L Metal ICB replay stress (0-ULP exact, 0 deadlocks)\n";
+
+    // 12-Layer Microbenchmarks: gqa12_mma vs R2 split_fused across pos & splits!
+    auto bench_12l = [&](const char *label,
+                         void (^encode)(id<MTLComputeCommandEncoder>)) -> double {
+      auto run12 = ^() {
+        return m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+          for (int l = 0; l < 12; ++l) {
+            encode(enc);
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          }
+        });
+      };
+      for (int w = 0; w < 3; ++w)
+        run12();
+      double sum = 0.0;
+      constexpr int ITERS = 10;
+      for (int i = 0; i < ITERS; ++i)
+        sum += run12();
+      double ms_12l = sum / ITERS;
+      std::cout << "  [BENCH 12L] " << std::left << std::setw(46) << label
+                << std::fixed << std::setprecision(3) << ms_12l << " ms\n";
+      return ms_12l;
+    };
+
+    auto pm_b = m.buf(QH * 64 * 4);
+    auto ps_b = m.buf(QH * 64 * 4);
+    auto po_b = m.buf(QH * 64 * HD * 2);
+    auto p_sf_use = has_aff4_nax ? p_sf_pln : p_sf_leg;
+    const uint32_t kv_m = has_aff4_nax ? 2u : 1u;
+
+    auto run_mma_bench = [&](const char *label, uint32_t pos, uint32_t sp) {
+      std::array<uint32_t, 14> pp{
+          QH, KVH, HD, 1u, pos, MAX_CTX, PAGE, MAX_PAGES,
+          QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
+      std::array<uint32_t, 4> qp{RATIO, TOPK, kv_m, sp};
+      std::memset(done_icb.contents, 0, done_icb.length);
+      return bench_12l(label, ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_mma_use];
+        [enc setBuffer:qg1 offset:0 atIndex:0];
+        [enc setBuffer:qg1 offset:HD * 2 atIndex:1];
+        [enc setBuffer:kc_b offset:0 atIndex:2];
+        [enc setBuffer:vc_b offset:0 atIndex:3];
+        [enc setBuffer:out_icb offset:0 atIndex:4];
+        [enc setBuffer:pm_b offset:0 atIndex:5];
+        [enc setBuffer:ps_b offset:0 atIndex:6];
+        [enc setBuffer:po_b offset:0 atIndex:7];
+        [enc setBuffer:done_icb offset:0 atIndex:8];
+        [enc setBuffer:pages offset:0 atIndex:9];
+        [enc setBuffer:sel1 offset:0 atIndex:10];
+        [enc setBytes:pp.data() length:sizeof(pp) atIndex:11];
+        [enc setBytes:qp.data() length:sizeof(qp) atIndex:12];
+        [enc dispatchThreads:MTLSizeMake(sp * 128, KVH, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      });
+    };
+
+    auto run_sf_bench = [&](const char *label, uint32_t pos, uint32_t sp) {
+      std::array<uint32_t, 14> pp{
+          QH, KVH, HD, 1u, pos, MAX_CTX, PAGE, MAX_PAGES,
+          QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
+      std::array<uint32_t, 4> qp{RATIO, TOPK, kv_m, sp};
+      std::memset(done_icb.contents, 0, done_icb.length);
+      return bench_12l(label, ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_sf_use];
+        [enc setBuffer:qg1 offset:0 atIndex:0];
+        [enc setBuffer:qg1 offset:HD * 2 atIndex:1];
+        [enc setBuffer:kc_b offset:0 atIndex:2];
+        [enc setBuffer:vc_b offset:0 atIndex:3];
+        [enc setBuffer:out_icb offset:0 atIndex:4];
+        [enc setBuffer:pm_b offset:0 atIndex:5];
+        [enc setBuffer:ps_b offset:0 atIndex:6];
+        [enc setBuffer:po_b offset:0 atIndex:7];
+        [enc setBuffer:done_icb offset:0 atIndex:8];
+        [enc setBuffer:pages offset:0 atIndex:9];
+        [enc setBuffer:sel1 offset:0 atIndex:10];
+        [enc setBytes:pp.data() length:sizeof(pp) atIndex:11];
+        [enc setBytes:qp.data() length:sizeof(qp) atIndex:12];
+        [enc dispatchThreads:MTLSizeMake(sp * 32, KVH * 4, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      });
+    };
+
+    run_mma_bench("P2 gqa12_mma T=1 pos=1    (1sp)", 1u, 1u);
+    run_sf_bench("R2 split_fused T=1 pos=511 (8sp)", 511u, 8u);
+    run_mma_bench("P2 gqa12_mma T=1 pos=511  (8sp)", 511u, 8u);
+    run_mma_bench("P2 gqa12_mma T=1 pos=511  (10sp)", 511u, 10u);
+    run_mma_bench("P2 gqa12_mma T=1 pos=511  (16sp)", 511u, 16u);
+    double t_sf_2k = run_sf_bench("R2 split_fused T=1 pos=2047 (20sp)", 2047u, 20u);
+    double t_mma_8 = run_mma_bench("P2 gqa12_mma T=1 pos=2047 (8sp)", 2047u, 8u);
+    double t_mma_10 = run_mma_bench("P2 gqa12_mma T=1 pos=2047 (10sp)", 2047u, 10u);
+    double t_mma_16 = run_mma_bench("P2 gqa12_mma T=1 pos=2047 (16sp)", 2047u, 16u);
+    double t_mma_24 = run_mma_bench("P2 gqa12_mma T=1 pos=2047 (24sp)", 2047u, 24u);
+    double t_mma_32 = run_mma_bench("P2 gqa12_mma T=1 pos=2047 (32sp)", 2047u, 32u);
+    double t_mma_40 = run_mma_bench("P2 gqa12_mma T=1 pos=2047 (40sp)", 2047u, 40u);
+    double best_mma = std::min({t_mma_8, t_mma_10, t_mma_16, t_mma_24, t_mma_32, t_mma_40});
+    std::cout << "  => P2 gqa12_mma vs R2 split_fused @ pos=2047: "
+              << std::fixed << std::setprecision(2)
+              << (t_sf_2k / std::max(1e-6, best_mma)) << "x\n";
+  }
+}
+
+void test_p2_fast_indexer_select(MetalEnv &m) {
+  constexpr uint32_t NH = 4, D = 128, RATIO = 4, TOPK = 512, ROT = 64;
+  constexpr uint32_t MAX_B = 8192, MAX_C = MAX_B * RATIO;
+  constexpr float EPS = 1e-6f, THETA = 10000000.f;
+
+  auto p_ss = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                         @"qwen4_index_scores_select");
+  auto p_t1m = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                          @"qwen4_index_t1_multi_fused");
+  auto p_t1m_y = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                            @"qwen4_index_t1_multi_fused_yarn");
+
+  const bool apple10 = is_apple10_gpu(m.device);
+  for (const auto &pr : std::vector<std::pair<const char *, id<MTLComputePipelineState>>>{
+           {"qwen4_index_scores_select (ICB)", p_ss},
+           {"qwen4_index_t1_multi_fused (ICB)", p_t1m},
+           {"qwen4_index_t1_multi_fused_yarn (ICB)", p_t1m_y}}) {
+    const auto agx = inspect_agx_pso(pr.second);
+    std::cout << "  [PSO] " << std::left << std::setw(42) << pr.first
+              << " SRAM=" << pr.second.staticThreadgroupMemoryLength << "B"
+              << " maxT=" << pr.second.maxTotalThreadsPerThreadgroup;
+    if (agx.available) {
+      std::cout << " gpr=" << agx.gpr_count;
+      if (apple10) {
+        std::cout << " spill=" << agx.spill_bytes << "B";
+      }
+    }
+    std::cout << "\n";
+  }
+
+  std::mt19937 rng(314159);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  auto iq = m.buf(NH * D * 2);
+  auto ipooled = m.buf(size_t(MAX_B) * D * 2);
+  auto iscores_fast = m.buf(size_t(MAX_B) * 4);
+  auto iscores_leg = m.buf(size_t(MAX_B) * 4);
+  auto isel_fast = m.buf(TOPK * 4);
+  auto isel_leg = m.buf(TOPK * 4);
+  auto done_b = m.buf(64);
+
+  // Set query head 0 dim 0..3 = 1.0 (BF16 exact), all other dims/heads = 0.0,
+  // so `score[b] = max(sum_{j=0..3} pooled[b][j], 0) / sqrt(128)`!
+  auto setup_controlled_query = [&]() {
+    std::memset(iq.contents, 0, iq.length);
+    auto *q16 = static_cast<uint16_t *>(iq.contents);
+    for (uint32_t j = 0; j < 4u; ++j)
+      q16[j] = float_to_bf16(1.0f);
+  };
+
+  const std::vector<uint32_t> counts{513u, 550u, 1024u, 2048u, 4096u, 8192u};
+  const std::vector<const char *> pat_names{
+      "random_pos",
+      "all_zero",
+      "sparse_100_pos",
+      "sparse_511_pos",
+      "sparse_512_pos",
+      "sparse_300_plus_10_subnormal",
+      "sparse_300_plus_220_subnormal",
+      "all_tied_nonzero_lo16",
+      "heavy_3way_tie",
+      "clustered_msb_gt128_ties",
+      "ascending",
+      "descending",
+  };
+
+  setup_controlled_query();
+  for (uint32_t count : counts) {
+    for (uint32_t pat = 0; pat < pat_names.size(); ++pat) {
+      std::memset(ipooled.contents, 0, size_t(count) * D * 2);
+      auto *p16 = static_cast<uint16_t *>(ipooled.contents);
+      for (uint32_t b = 0; b < count; ++b) {
+        auto set_row = [&](float v0, float v1 = 0.0f) {
+          p16[size_t(b) * D + 0] = float_to_bf16(v0);
+          p16[size_t(b) * D + 1] = float_to_bf16(v1);
+        };
+        switch (pat) {
+        case 0: // random positive
+          set_row(std::abs(dist(rng)) * 12.0f + 0.01f, std::abs(dist(rng)) * 0.5f);
+          break;
+        case 1: // all zero (ReLU clamps negative dots to exact 0.0f!)
+          set_row(-1.0f);
+          break;
+        case 2: // 100 positives, rest exact 0.0f
+          set_row((b % (count / 100u + 1u) == 0u && b / (count / 100u + 1u) < 100u)
+                      ? (1.0f + float(b) * 0.001f)
+                      : -1.0f);
+          break;
+        case 3: // 511 positives (< 512), rest exact 0.0f
+          set_row((b < 511u) ? (1.0f + float(b) * 0.01f) : -1.0f);
+          break;
+        case 4: // exact 512 positives, rest exact 0.0f (cnt0/exact boundary)
+          set_row((b < 512u) ? (1.0f + float(b) * 0.01f) : -1.0f);
+          break;
+        case 5: // 300 normal positives + 10 tiny b0==0 subnormals + rest 0.0f
+          if (b < 300u) {
+            set_row(2.0f + float(b) * 0.01f);
+          } else if (b < 310u) {
+            p16[size_t(b) * D + 0] = uint16_t(0x0080u + (b - 300u)); // tiny BF16 -> exp <= 1 after /sqrt(128)
+          } else {
+            set_row(-1.0f);
+          }
+          break;
+        case 6: // 300 normal + 220 tiny b0==0 positives (gt_zero >= rem!) + rest 0.0f
+          if (b < 300u) {
+            set_row(2.0f + float(b) * 0.01f);
+          } else if (b < 520u) {
+            p16[size_t(b) * D + 0] = uint16_t(0x0080u + ((b - 300u) & 63u));
+          } else {
+            set_row(-1.0f);
+          }
+          break;
+        case 7: // all tied at 8.0f / sqrt(128) (non-zero lower 16 bits -> Passes 2-3!)
+          set_row(8.0f);
+          break;
+        case 8: // heavy 3-way tie
+          set_row((b % 3u == 0u) ? 4.0f : ((b % 3u == 1u) ? 2.0f : 1.0f));
+          break;
+        case 9: // clustered MSB with >128 ties having non-zero lower 16 bits
+          set_row((b % 17u == 0u) ? 8.0625f : 8.0f);
+          break;
+        case 10: // ascending
+          set_row(float(b + 1u) * 0.01f);
+          break;
+        case 11: // descending
+          set_row(float(count - b) * 0.01f);
+          break;
+        }
+      }
+
+      std::array<uint32_t, 10> ip_fast{1u, count * RATIO - 1u, NH, D, RATIO,
+                                       TOPK, count, ROT, f32_bits(EPS),
+                                       f32_bits(THETA)};
+      std::array<uint32_t, 10> ip_leg = ip_fast;
+      ip_leg[6] = count | 0x80000000u; // OMLX_M5_DISABLE_Q4_INDEX_FAST_SELECT=1
+
+      std::memset(done_b.contents, 0, done_b.length);
+      std::memset(isel_fast.contents, 0xCC, isel_fast.length);
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_ss];
+        [enc setBuffer:iq offset:0 atIndex:0];
+        [enc setBuffer:ipooled offset:0 atIndex:1];
+        [enc setBuffer:iscores_fast offset:0 atIndex:2];
+        [enc setBuffer:isel_fast offset:0 atIndex:3];
+        [enc setBuffer:done_b offset:0 atIndex:4];
+        [enc setBytes:ip_fast.data() length:sizeof(ip_fast) atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(32 * 256, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      });
+      require(static_cast<const uint32_t *>(done_b.contents)[0] == 0u,
+              "scores_select fast did not self-reset done_buf");
+
+      std::memset(isel_leg.contents, 0xDD, isel_leg.length);
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_ss];
+        [enc setBuffer:iq offset:0 atIndex:0];
+        [enc setBuffer:ipooled offset:0 atIndex:1];
+        [enc setBuffer:iscores_leg offset:0 atIndex:2];
+        [enc setBuffer:isel_leg offset:0 atIndex:3];
+        [enc setBuffer:done_b offset:0 atIndex:4];
+        [enc setBytes:ip_leg.data() length:sizeof(ip_leg) atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(32 * 256, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      });
+      require(static_cast<const uint32_t *>(done_b.contents)[0] == 0u,
+              "scores_select legacy did not self-reset done_buf");
+
+      auto ref = cpu_ref_index_select(
+          static_cast<const float *>(iscores_fast.contents), count, TOPK);
+      const auto *got_fast = static_cast<const uint32_t *>(isel_fast.contents);
+      const auto *got_leg = static_cast<const uint32_t *>(isel_leg.contents);
+      for (uint32_t k = 0; k < TOPK; ++k) {
+        if (got_fast[k] != ref[k] || got_leg[k] != ref[k]) {
+          std::ostringstream os;
+          os << "P2 fast_select mismatch count=" << count
+             << " pat=" << pat_names[pat] << " k=" << k
+             << " fast=" << got_fast[k] << " leg=" << got_leg[k]
+             << " ref=" << ref[k];
+          throw std::runtime_error(os.str());
+        }
+      }
+    }
+  }
+
+  // Also test `qwen4_index_t1_multi_fused[_yarn]` FAST vs LEGACY across
+  // count in {513, 550, 1024, 2048, 4096, 8192} including all-zero pooled!
+  auto q_nw = m.buf(D * 2), k_nw = m.buf(D * 2);
+  for (uint32_t i = 0; i < D; ++i) {
+    static_cast<uint16_t *>(q_nw.contents)[i] = float_to_bf16(dist(rng) * 0.2f);
+    static_cast<uint16_t *>(k_nw.contents)[i] = float_to_bf16(dist(rng) * 0.2f);
+  }
+  auto qk1 = m.buf((NH + 1) * D * 2);
+  for (uint32_t i = 0; i < (NH + 1) * D; ++i)
+    static_cast<uint16_t *>(qk1.contents)[i] = float_to_bf16(dist(rng));
+  auto raw_a = m.buf(size_t(MAX_C) * D * 2);
+  auto raw_b = m.buf(size_t(MAX_C) * D * 2);
+  auto pool_a = m.buf(size_t(MAX_B) * D * 2);
+  auto pool_b = m.buf(size_t(MAX_B) * D * 2);
+  for (size_t i = 0; i < size_t(MAX_C) * D; ++i) {
+    uint16_t v = float_to_bf16(dist(rng));
+    static_cast<uint16_t *>(raw_a.contents)[i] = v;
+    static_cast<uint16_t *>(raw_b.contents)[i] = v;
+  }
+
+  for (bool all_zero_pool : {false, true}) {
+    for (uint32_t count : counts) {
+      const uint32_t pos = count * RATIO - 1u;
+      if (all_zero_pool) {
+        std::memset(pool_a.contents, 0, size_t(count) * D * 2);
+        std::memset(pool_b.contents, 0, size_t(count) * D * 2);
+      } else {
+        for (size_t i = 0; i < size_t(count) * D; ++i) {
+          uint16_t v = float_to_bf16(dist(rng));
+          static_cast<uint16_t *>(pool_a.contents)[i] = v;
+          static_cast<uint16_t *>(pool_b.contents)[i] = v;
+        }
+      }
+      std::array<uint32_t, 10> ip_fast{1u, pos, NH, D, RATIO, TOPK, MAX_B, ROT,
+                                       f32_bits(EPS), f32_bits(THETA)};
+      std::array<uint32_t, 10> ip_leg = ip_fast;
+      ip_leg[6] = MAX_B | 0x80000000u;
+
+      std::memset(done_b.contents, 0, done_b.length);
+      std::memset(isel_fast.contents, 0, isel_fast.length);
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_t1m];
+        [enc setBuffer:qk1 offset:0 atIndex:0];
+        [enc setBuffer:q_nw offset:0 atIndex:1];
+        [enc setBuffer:k_nw offset:0 atIndex:2];
+        [enc setBuffer:raw_a offset:0 atIndex:3];
+        [enc setBuffer:pool_a offset:0 atIndex:4];
+        [enc setBuffer:iscores_fast offset:0 atIndex:5];
+        [enc setBuffer:isel_fast offset:0 atIndex:6];
+        [enc setBuffer:done_b offset:0 atIndex:7];
+        [enc setBytes:ip_fast.data() length:sizeof(ip_fast) atIndex:8];
+        [enc dispatchThreads:MTLSizeMake(32 * 256, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      });
+      require(static_cast<const uint32_t *>(done_b.contents)[0] == 0u,
+              "t1_multi_fused fast did not self-reset done_buf");
+
+      std::memset(isel_leg.contents, 0, isel_leg.length);
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_t1m];
+        [enc setBuffer:qk1 offset:0 atIndex:0];
+        [enc setBuffer:q_nw offset:0 atIndex:1];
+        [enc setBuffer:k_nw offset:0 atIndex:2];
+        [enc setBuffer:raw_b offset:0 atIndex:3];
+        [enc setBuffer:pool_b offset:0 atIndex:4];
+        [enc setBuffer:iscores_leg offset:0 atIndex:5];
+        [enc setBuffer:isel_leg offset:0 atIndex:6];
+        [enc setBuffer:done_b offset:0 atIndex:7];
+        [enc setBytes:ip_leg.data() length:sizeof(ip_leg) atIndex:8];
+        [enc dispatchThreads:MTLSizeMake(32 * 256, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      });
+      require(std::memcmp(isel_fast.contents, isel_leg.contents, TOPK * 4) == 0,
+              "t1_multi_fused fast != legacy at count=" + std::to_string(count));
+      auto ref = cpu_ref_index_select(
+          static_cast<const float *>(iscores_fast.contents), count, TOPK);
+      require(std::memcmp(isel_fast.contents, ref.data(), TOPK * 4) == 0,
+              "t1_multi_fused fast != cpu_ref at count=" + std::to_string(count));
+    }
+  }
+  std::cout << "[PASS] P2 fast register-radix top-512 (100% bit-exact across 12 adversarial patterns & count=513..8192, fast==legacy==cpu_ref)\n";
+
+  // 12L Indexer A/B Microbenchmark (FAST vs LEGACY via bit 31).
+  auto bench_12l = [&](const char *label,
+                       void (^encode)(id<MTLComputeCommandEncoder>)) -> double {
+    auto run12 = ^() {
+      return m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        for (int l = 0; l < 12; ++l) {
+          encode(enc);
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+      });
+    };
+    for (int w = 0; w < 3; ++w)
+      run12();
+    double sum = 0.0;
+    constexpr int ITERS = 10;
+    for (int i = 0; i < ITERS; ++i)
+      sum += run12();
+    double ms_12l = sum / ITERS;
+    std::cout << "  [BENCH 12L] " << std::left << std::setw(46) << label
+              << std::fixed << std::setprecision(3) << ms_12l << " ms\n";
+    return ms_12l;
+  };
+
+  for (size_t i = 0; i < size_t(MAX_B) * D; ++i)
+    static_cast<uint16_t *>(pool_a.contents)[i] = float_to_bf16(dist(rng));
+  for (uint32_t cnt : {550u, 1024u, 4096u, 8192u}) {
+    const uint32_t pos = cnt * RATIO - 1u;
+    const uint32_t tgs = std::clamp<uint32_t>((cnt + 31u) / 32u, 16u, 64u);
+    std::array<uint32_t, 10> ip_fast{1u, pos, NH, D, RATIO, TOPK, MAX_B, ROT,
+                                     f32_bits(EPS), f32_bits(THETA)};
+    std::array<uint32_t, 10> ip_leg = ip_fast;
+    ip_leg[6] = MAX_B | 0x80000000u;
+    std::string l_leg = "Idx multi LEGACY 4-pass cnt=" + std::to_string(cnt);
+    std::string l_fast = "Idx multi P2 FAST reg   cnt=" + std::to_string(cnt);
+    std::memset(done_b.contents, 0, done_b.length);
+    double t_leg = bench_12l(l_leg.c_str(), ^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_t1m];
+      [enc setBuffer:qk1 offset:0 atIndex:0];
+      [enc setBuffer:q_nw offset:0 atIndex:1];
+      [enc setBuffer:k_nw offset:0 atIndex:2];
+      [enc setBuffer:raw_a offset:0 atIndex:3];
+      [enc setBuffer:pool_a offset:0 atIndex:4];
+      [enc setBuffer:iscores_leg offset:0 atIndex:5];
+      [enc setBuffer:isel_leg offset:0 atIndex:6];
+      [enc setBuffer:done_b offset:0 atIndex:7];
+      [enc setBytes:ip_leg.data() length:sizeof(ip_leg) atIndex:8];
+      [enc dispatchThreads:MTLSizeMake(tgs * 256, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+    double t_fast = bench_12l(l_fast.c_str(), ^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_t1m];
+      [enc setBuffer:qk1 offset:0 atIndex:0];
+      [enc setBuffer:q_nw offset:0 atIndex:1];
+      [enc setBuffer:k_nw offset:0 atIndex:2];
+      [enc setBuffer:raw_a offset:0 atIndex:3];
+      [enc setBuffer:pool_a offset:0 atIndex:4];
+      [enc setBuffer:iscores_fast offset:0 atIndex:5];
+      [enc setBuffer:isel_fast offset:0 atIndex:6];
+      [enc setBuffer:done_b offset:0 atIndex:7];
+      [enc setBytes:ip_fast.data() length:sizeof(ip_fast) atIndex:8];
+      [enc dispatchThreads:MTLSizeMake(tgs * 256, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+    std::cout << "  => Idx multi cnt=" << cnt << " speedup: " << std::fixed
+              << std::setprecision(2) << (t_leg / std::max(1e-6, t_fast))
+              << "x\n";
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1964,6 +2852,8 @@ int main(int argc, char **argv) {
     test_parallel_indexer_scores_and_select(m);
     test_fused_qk_rope_kv_append(m);
     test_qsa_attention_accuracy_and_perf(m);
+    test_p2_gqa12_mma_split_fused(m);
+    test_p2_fast_indexer_select(m);
     std::cout << "ALL QSA OPT TESTS PASSED\n";
     return 0;
   } catch (const std::exception &e) {
