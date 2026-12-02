@@ -2268,7 +2268,7 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
         },
     )
 
-    # 1) --dry-run inspects cleanly without creating output files
+    # 1) --dry-run inspects cleanly without creating output files (default keep_mtp_hc_q8=True)
     out_p3_dir = tmp_path / "out_p3"
     dry_plan = repack_mod.repack_qwen4_p3(
         src_miv=src_miv_dir,
@@ -2282,13 +2282,15 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
     )
     assert dry_plan["dry_run"] is True
     assert not out_p3_dir.exists()
-    assert dry_plan["p3a_hc_candidates"] == 16
+    assert dry_plan["options"]["keep_mtp_hc_q8"] is True
+    assert dry_plan["p3a_hc_candidates"] == 10  # 2 trunk layers * 4 + final_hc * 2 (MTP HC kept Q8)
+    assert dry_plan["p3a_hc_kept_q8_mtp"] == 6  # MTP L0 * 4 + mtp_hc * 2
     assert dry_plan["p3a_hc_inject_untouched"] == 6
     assert dry_plan["p3b_moe_colocated_pairs"] == 3  # 2 trunk + 1 MTP
     assert dry_plan["p3b_shared_experts_untouched"] == 6
     assert dry_plan["calib_modules_matched"] == 2
 
-    # 2) Full P3a + P3b Trunk + MTP repack
+    # 2) Default P3a + P3b Trunk + MTP repack (keep_mtp_hc_q8=True: MTP HC stays Q8, MTP MoE co-located)
     report = repack_mod.repack_qwen4_p3(
         src_miv=src_miv_dir,
         bf16_dir=bf16_dir,
@@ -2305,6 +2307,7 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
     out_objs = {o["name"]: o for o in out_manifest["objects"]}
 
     # (c) Manifest CRC32, sidecars, and quantization report checks
+    assert report["options"]["keep_mtp_hc_q8"] is True
     assert report["manifest_crc32"] == _header_manifest_crc(out_miv)
     assert report["manifest_sha256"] == out_summary["manifest_sha256"]
     assert out_manifest["format_features"]["colocated_moe_gate_up"] is True
@@ -2319,11 +2322,14 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
     ):
         assert (out_p3_dir / sidecar).is_file(), f"Missing sidecar: {sidecar}"
     q_report = json.loads((out_p3_dir / "model.miv.quantization.json").read_text(encoding="utf-8"))
-    assert len(q_report["p3a_hc"]["per_matrix"]) == 16
+    assert q_report["options"]["keep_mtp_hc_q8"] is True
+    assert len(q_report["p3a_hc"]["per_matrix"]) == 10
 
-    # (b) P3a HC quantization + Auto-Q8 guard on outlier matrix + inject untouched in Q8
-    assert report["p3a_hc"]["quantized_mivfp4_count"] == 15
+    # (b) P3a Trunk HC quantization + Auto-Q8 guard on outlier + MTP HC & inject kept Q8 verbatim
+    assert report["p3a_hc"]["total_candidates"] == 10
+    assert report["p3a_hc"]["quantized_mivfp4_count"] == 9
     assert report["p3a_hc"]["kept_q8_guard_count"] == 1
+    assert report["p3a_hc"]["kept_q8_mtp_count"] == 6
     assert report["p3a_hc"]["kept_q8_inject_count"] == 6
     assert report["p3a_hc"]["bytes_saved"] > 0
 
@@ -2335,6 +2341,7 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
     assert out_objs[outlier_mod].get("input_transform", "none") == "none"
 
     for name, entry in by_hc_name.items():
+        assert not m5_artifact._is_mtp_object_name(name)
         if name == outlier_mod:
             continue
         assert entry["decision"] == "mivfp4_fwht64"
@@ -2343,10 +2350,23 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
         assert out_objs[name]["layout"] == "mivfp4_nax_lane_g64_v2"
         assert out_objs[name]["input_transform"] == "fwht64"
 
+    # Verify all 6 MTP HC down/up matrices stayed untouched in Q8 verbatim by default
+    mtp_hc_kept = 0
+    for name, o in out_objs.items():
+        if m5_artifact._is_mtp_object_name(name) and m5_artifact.infer_weight_use(name) in (
+            "qwen4_hc_down",
+            "qwen4_hc_up",
+        ):
+            mtp_hc_kept += 1
+            assert o["format"] == "oq_affine_q8_g64_bf16_v1"
+            assert o.get("input_transform", "none") == "none"
+            assert o["object_sha256"] == src_objs[name]["object_sha256"]
+    assert mtp_hc_kept == 6
+
     # Verify decoded logical unrotated row matches BF16 weights with high fidelity (not Q8-dequantized noise)
     bf16_src = m5_artifact.SafeTensorSource(bf16_dir, None, windowed=True)
     try:
-        sample_hc = "mtp.hyper_connection_mixer.input_mix_weight_up"
+        sample_hc = "model.language_model.hyper_connection_mixer.input_mix_weight_up"
         bf16_w = m5_artifact._read_raw_float_or_fp8_f32(bf16_src, sample_hc + ".weight")
         dec_row = np.asarray(
             m5_artifact.decode_artifact_row(out_miv, out_manifest, sample_hc, 0, 0, bf16_w.shape[1]),
@@ -2449,6 +2469,86 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
         elif use == "moe_expert_down":
             assert o["layout"] == "mivfp4_expert_nax_lane_g64_v2"
             assert o["object_sha256"] == src_objs[name]["object_sha256"]
+
+    # 2b) Explicit --quantize-mtp-hc (and --keep-mtp-hc-q8 CLI flag verification)
+    parser = repack_mod._build_parser()
+    assert parser.parse_args(["--src-miv", str(src_miv_dir)]).keep_mtp_hc_q8 is True
+    assert (
+        parser.parse_args(["--src-miv", str(src_miv_dir), "--keep-mtp-hc-q8"]).keep_mtp_hc_q8
+        is True
+    )
+    assert (
+        parser.parse_args(["--src-miv", str(src_miv_dir), "--quantize-mtp-hc"]).keep_mtp_hc_q8
+        is False
+    )
+
+    out_qmtp_dir = tmp_path / "out_p3_quantize_mtp_hc"
+    repack_mod.main(
+        [
+            "--src-miv",
+            str(src_miv_dir),
+            "--bf16-dir",
+            str(bf16_dir),
+            "--hc-min-sqnr-db",
+            "18.5",
+            "--colocate-moe-gate-up",
+            "--include-mtp",
+            "--quantize-mtp-hc",
+            "--out-dir",
+            str(out_qmtp_dir),
+        ]
+    )
+    qmtp_miv = out_qmtp_dir / "model.miv"
+    _, qmtp_manifest = m5_artifact.read_artifact(qmtp_miv, verify_payload=True)
+    qmtp_objs = {o["name"]: o for o in qmtp_manifest["objects"]}
+    qmtp_report = json.loads(
+        (out_qmtp_dir / "model.miv.quantization.json").read_text(encoding="utf-8")
+    )
+    assert qmtp_report["options"]["keep_mtp_hc_q8"] is False
+    assert qmtp_report["p3a_hc"]["total_candidates"] == 16
+    assert qmtp_report["p3a_hc"]["quantized_mivfp4_count"] == 15
+    assert qmtp_report["p3a_hc"]["kept_q8_guard_count"] == 1
+    assert qmtp_report["p3a_hc"]["kept_q8_mtp_count"] == 0
+    assert qmtp_report["p3a_hc"]["kept_q8_inject_count"] == 6
+    assert qmtp_report["p3b_moe"]["colocated_pairs_count"] == 3
+
+    mtp_hc_quantized = 0
+    for name, o in qmtp_objs.items():
+        if m5_artifact._is_mtp_object_name(name) and m5_artifact.infer_weight_use(name) in (
+            "qwen4_hc_down",
+            "qwen4_hc_up",
+        ):
+            mtp_hc_quantized += 1
+            assert o["format"] == "mivfp4_gauss_g64_s16_v1"
+            assert o["layout"] == "mivfp4_nax_lane_g64_v2"
+            assert o["input_transform"] == "fwht64"
+    assert mtp_hc_quantized == 6
+    assert (
+        qmtp_objs["mtp.layers.0.mlp.switch_mlp.gate_proj"]["layout"]
+        == "mivfp4_expert_gate_up_colocated_g64_v1"
+    )
+    assert (
+        qmtp_objs["mtp.layers.0.mlp.switch_mlp.up_proj"]["layout"]
+        == "mivfp4_expert_colocated_alias_v1"
+    )
+
+    bf16_src_mtp = m5_artifact.SafeTensorSource(bf16_dir, None, windowed=True)
+    try:
+        mtp_sample_hc = "mtp.hyper_connection_mixer.input_mix_weight_up"
+        mtp_bf16_w = m5_artifact._read_raw_float_or_fp8_f32(bf16_src_mtp, mtp_sample_hc + ".weight")
+        mtp_dec_row = np.asarray(
+            m5_artifact.decode_artifact_row(
+                qmtp_miv, qmtp_manifest, mtp_sample_hc, 0, 0, mtp_bf16_w.shape[1]
+            ),
+            dtype=np.float32,
+        )
+        mtp_row_sqnr = 10.0 * np.log10(
+            float(np.sum(mtp_bf16_w[0] ** 2))
+            / max(float(np.sum((mtp_dec_row - mtp_bf16_w[0]) ** 2)), 1e-12)
+        )
+        assert mtp_row_sqnr >= 18.0
+    finally:
+        bf16_src_mtp.close()
 
     # 3) Isolated P3b mode (`--no-hc-quant`, no `--bf16-dir` required!)
     out_p3b_dir = tmp_path / "out_p3b_only"

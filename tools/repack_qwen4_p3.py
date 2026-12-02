@@ -905,6 +905,7 @@ def repack_qwen4_p3(
     hc_min_sqnr_db: float = 18.5,
     colocate_moe_gate_up: bool = False,
     include_mtp: bool = False,
+    keep_mtp_hc_q8: bool = True,
     no_hc_quant: bool = False,
     out_dir: Path | str | None = None,
     dry_run: bool = False,
@@ -973,7 +974,7 @@ def repack_qwen4_p3(
                 continue
 
             if not no_hc_quant and use in _HC_TARGET_USES:
-                if is_mtp and not include_mtp:
+                if is_mtp and keep_mtp_hc_q8:
                     hc_skipped_mtp.append(name)
                     continue
                 if len(shape) == 2 and shape[-1] >= 64 and (shape[-1] % 64) == 0:
@@ -1057,10 +1058,12 @@ def repack_qwen4_p3(
                 "hc_min_sqnr_db": float(hc_min_sqnr_db),
                 "colocate_moe_gate_up": bool(colocate_moe_gate_up),
                 "include_mtp": bool(include_mtp),
+                "keep_mtp_hc_q8": bool(keep_mtp_hc_q8),
             },
             "source_object_count": len(src_objects),
             "p3a_hc_candidates": len(hc_candidates),
             "p3a_hc_inject_untouched": len(hc_inject_kept),
+            "p3a_hc_kept_q8_mtp": len(hc_skipped_mtp),
             "p3a_hc_skipped_mtp": len(hc_skipped_mtp),
             "p3a_hc_bytes_before": hc_bytes_before,
             "p3a_hc_bytes_projected_all_mivfp4": hc_bytes_projected,
@@ -1446,6 +1449,7 @@ def repack_qwen4_p3(
                 "hc_min_sqnr_db": float(hc_min_sqnr_db),
                 "colocate_moe_gate_up": bool(colocate_moe_gate_up),
                 "include_mtp": bool(include_mtp),
+                "keep_mtp_hc_q8": bool(keep_mtp_hc_q8),
             },
             "artifact_bytes": int(out_summary["artifact_bytes"]),
             "manifest_crc32": f"{manifest_crc:08x}",
@@ -1467,6 +1471,7 @@ def repack_qwen4_p3(
                 "quantized_mivfp4_count": hc_quantized_count,
                 "kept_q8_guard_count": hc_kept_q8_count,
                 "kept_q8_inject_count": len(hc_inject_kept),
+                "kept_q8_mtp_count": len(hc_skipped_mtp),
                 "skipped_mtp_count": len(hc_skipped_mtp),
                 "hc_min_sqnr_db": float(hc_min_sqnr_db),
                 "mean_quantized_sqnr_db": (
@@ -1556,7 +1561,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--include-mtp",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Include MTP Layer 0 + mtp.hyper_connection_mixer in P3a HC quant and P3b MoE co-location",
+        help="Include MTP Layer 0 in P3b MoE co-location (MTP HC stays Q8 by default unless --quantize-mtp-hc)",
+    )
+    mtp_hc_group = p.add_mutually_exclusive_group()
+    mtp_hc_group.add_argument(
+        "--keep-mtp-hc-q8",
+        dest="keep_mtp_hc_q8",
+        action="store_true",
+        default=True,
+        help="Keep tiny MTP hyper-connection down/up matrices in Q8 verbatim from --src-miv (default: True)",
+    )
+    mtp_hc_group.add_argument(
+        "--quantize-mtp-hc",
+        dest="keep_mtp_hc_q8",
+        action="store_false",
+        help="Also quantize MTP hyper-connection down/up matrices to MIVFP4e+FWHT-64",
     )
     p.add_argument(
         "--no-hc-quant",
@@ -1619,6 +1638,7 @@ def main(argv: list[str] | None = None) -> None:
         hc_min_sqnr_db=float(args.hc_min_sqnr_db),
         colocate_moe_gate_up=bool(args.colocate_moe_gate_up),
         include_mtp=bool(args.include_mtp),
+        keep_mtp_hc_q8=bool(args.keep_mtp_hc_q8),
         no_hc_quant=bool(args.no_hc_quant),
         out_dir=args.out_dir,
         dry_run=bool(args.dry_run),
