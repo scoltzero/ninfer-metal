@@ -1455,6 +1455,53 @@ void test_qwen4_packed_batch_ar_verify_and_mixed_yarn(
   }
 }
 
+void test_dual_inproc_engine_memory_budget(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  auto ctx = MetalContext::create();
+  auto opts1 =
+      make_options(fixture_dir, libraries, 1, /*use_mtp=*/false, "resident");
+  auto eng1 = Engine::create(opts1);
+
+  // Hold a live in-process Metal allocation larger than opts2.memory_budget_bytes
+  // to replicate loading a 2nd inproc model after a large peer (e.g. Flash-Next
+  // 109 GiB resident while MultiModelHost passes remaining ~105 GiB budget).
+  constexpr std::uint64_t kPeerHoldBytes = 256ULL << 20;
+  constexpr std::uint64_t kSecondModelBudgetBytes = 192ULL << 20;
+  auto peer_hold = ctx.make_private_buffer(kPeerHoldBytes);
+  require(ctx.current_allocated_bytes() >= kPeerHoldBytes,
+          "expected Metal peer allocation to contribute to current_allocated_bytes");
+
+  auto opts2 =
+      make_options(fixture_dir, libraries, 1, /*use_mtp=*/false, "resident");
+  opts2.memory_budget_bytes = kSecondModelBudgetBytes;
+  auto eng2 = Engine::create(opts2);
+
+  const auto req = make_request(777U, 16U, 4);
+  const auto id2 = eng2->submit(req);
+  const auto res2 = collect(*eng2, {id2}).at(id2);
+  require(res2.terminal == EventKind::finished && !res2.tokens.empty(),
+          "dual-inproc 2nd engine generation failed: " + res2.error);
+
+  // A per-model cap smaller than the model's own requirement must still fail.
+  auto opts_tiny =
+      make_options(fixture_dir, libraries, 1, /*use_mtp=*/false, "resident");
+  opts_tiny.memory_budget_bytes = 1ULL << 20;
+  bool threw_budget = false;
+  try {
+    auto eng_fail = Engine::create(opts_tiny);
+    eng_fail->shutdown();
+  } catch (const std::exception &e) {
+    threw_budget =
+        std::string(e.what()).find("working-set budget") != std::string::npos;
+  }
+  require(threw_budget,
+          "expected tiny per-model memory_budget_bytes to be rejected");
+
+  eng2->shutdown();
+  eng1->shutdown();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1478,6 +1525,7 @@ int main(int argc, char **argv) {
     test_wave2b_async_pipes_cap5_and_tdom(fixture_dir, libraries);
     test_wave2b_mtp_depth_spec_and_priming_plan();
     test_qwen4_packed_batch_ar_verify_and_mixed_yarn(fixture_dir, libraries);
+    test_dual_inproc_engine_memory_budget(fixture_dir, libraries);
 
     std::cout << "qwen4_concurrency_tests: PASS\n";
     return 0;

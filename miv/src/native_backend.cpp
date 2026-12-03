@@ -1500,17 +1500,37 @@ public:
     }
     const std::uint64_t rec_ws_bytes =
         context.capabilities().recommended_working_set_bytes;
-    const std::uint64_t effective_ws_limit =
+    const std::uint64_t initial_alloc_bytes = context.current_allocated_bytes();
+    // options.memory_budget_bytes is a per-model allocation budget (passed by
+    // MultiModelHost as the remaining host UMA budget after already-loaded
+    // models, or by the user as per-model memory_budget_gb). Convert it to a
+    // total device working-set ceiling for qwen_load_budget() so already-loaded
+    // in-process peers on the same MTLDevice are not subtracted twice.
+    const std::uint64_t device_headroom_bytes =
+        rec_ws_bytes > initial_alloc_bytes
+            ? (rec_ws_bytes - initial_alloc_bytes)
+            : 0ULL;
+    const std::uint64_t per_model_budget_bytes =
         (options.memory_budget_bytes > 0)
-            ? std::min<std::uint64_t>(rec_ws_bytes, options.memory_budget_bytes)
+            ? std::min<std::uint64_t>(device_headroom_bytes,
+                                      options.memory_budget_bytes)
+            : device_headroom_bytes;
+    const std::uint64_t effective_ws_limit =
+        (options.memory_budget_bytes > 0 &&
+         initial_alloc_bytes <= std::numeric_limits<std::uint64_t>::max() -
+                                    options.memory_budget_bytes)
+            ? std::min<std::uint64_t>(rec_ws_bytes,
+                                      initial_alloc_bytes +
+                                          options.memory_budget_bytes)
             : rec_ws_bytes;
+    this->effective_ws_limit_bytes = effective_ws_limit;
     std::string effective_ple_residency = options.ple_residency;
     auto planned_weights =
         plan_model_materialization(*artifact, context,
                                    {.components = main_components,
                                     .require_verified_payload = false,
                                     .ple_residency = effective_ple_residency,
-                                    .memory_budget_bytes = effective_ws_limit});
+                                    .memory_budget_bytes = per_model_budget_bytes});
 
     if (options.max_concurrency > 1) {
       // Secondary slots share slot[0]'s 1024-row prefill workspace AND slot[0]'s
@@ -1570,7 +1590,7 @@ public:
           {.components = main_components,
            .require_verified_payload = false,
            .ple_residency = "mmap",
-           .memory_budget_bytes = effective_ws_limit});
+           .memory_budget_bytes = per_model_budget_bytes});
       if (mmap_weights.resident_bytes < planned_weights.resident_bytes) {
         effective_ple_residency = "mmap";
         planned_weights = std::move(mmap_weights);
@@ -1804,7 +1824,7 @@ public:
           {.components = main_components,
            .require_verified_payload = false,
            .ple_residency = "mmap",
-           .memory_budget_bytes = effective_ws_limit});
+           .memory_budget_bytes = per_model_budget_bytes});
       if (mmap_weights.resident_bytes < planned_weights.resident_bytes) {
         effective_ple_residency = "mmap";
         planned_weights = std::move(mmap_weights);
@@ -1845,7 +1865,7 @@ public:
                                      {.components = main_components,
                                       .require_verified_payload = false,
                                       .ple_residency = effective_ple_residency,
-                                      .memory_budget_bytes = effective_ws_limit});
+                                      .memory_budget_bytes = per_model_budget_bytes});
       budget = qwen_load_budget(ar_weights.resident_bytes + est_lora_bytes,
                                 memory, effective_ws_limit,
                                 context.current_allocated_bytes());
@@ -1874,7 +1894,7 @@ public:
                                    {.components = main_components,
                                     .require_verified_payload = true,
                                     .ple_residency = effective_ple_residency,
-                                    .memory_budget_bytes = effective_ws_limit});
+                                    .memory_budget_bytes = per_model_budget_bytes});
     const auto topology = describe_qwen_topology(
         *artifact, config, layers, max_context, 64,
         rope_scaling_config.mode != RopeScalingMode::off);
@@ -2568,6 +2588,7 @@ public:
   std::uint32_t slot_dflash_draft_tokens = 0;
   std::uint32_t slot_mtp_draft_tokens = 0;
   std::uint32_t mtp_shared_kv_pages = 0;
+  std::uint64_t effective_ws_limit_bytes = 0;
   bool slot_short_routes = false, slot_speculative = false,
        slot_mtp_enabled = false, slot_gpu_verify = false,
        slot_attention_split = false, slot_batch_enabled = false;
@@ -7571,8 +7592,8 @@ bool NativeBackend::reload_lora(const std::string &lora_adapter,
       const std::uint64_t rec_ws =
           owner.context.capabilities().recommended_working_set_bytes;
       const std::uint64_t ws_limit =
-          options_.memory_budget_bytes > 0
-              ? std::min<std::uint64_t>(rec_ws, options_.memory_budget_bytes)
+          owner.effective_ws_limit_bytes > 0
+              ? std::min<std::uint64_t>(rec_ws, owner.effective_ws_limit_bytes)
               : rec_ws;
       const std::uint64_t cur_alloc = owner.context.current_allocated_bytes();
       const std::uint64_t base_alloc =
