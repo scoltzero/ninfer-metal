@@ -4086,8 +4086,7 @@ public:
       }
       if (saved_think_anchor_id_ == 0ULL && owner_.rolling_prefix_cache &&
           owner_.prefix_cache.enabled() && !is_hard_aborted() &&
-          !request_.pin_prefix && request_.max_new_tokens > 1 &&
-          has_open_thinking_turn()) {
+          !request_.pin_prefix && request_.max_new_tokens > 1) {
         save_rolling_thinking_anchor(prompt_.size());
       }
       return;

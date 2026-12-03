@@ -32,6 +32,7 @@ struct RequestStream::State {
   std::deque<TokenEvent> events;
   bool closed = false;
   bool local_stopped = false;
+  bool soft_stopped = false;
   bool metric_finalized = false;
   std::uint64_t prompt_tokens = 0;
   std::uint64_t generated_tokens = 0;
@@ -53,7 +54,8 @@ RequestStream::RequestStream(RequestStream &&other) noexcept
     : router_(std::exchange(other.router_, nullptr)),
       request_id_(std::exchange(other.request_id_, 0)),
       state_(std::move(other.state_)),
-      terminal_delivered_(std::exchange(other.terminal_delivered_, true)) {}
+      terminal_delivered_(std::exchange(other.terminal_delivered_, true)),
+      soft_stopped_(std::exchange(other.soft_stopped_, false)) {}
 
 RequestStream &RequestStream::operator=(RequestStream &&other) noexcept {
   if (this != &other) {
@@ -62,6 +64,7 @@ RequestStream &RequestStream::operator=(RequestStream &&other) noexcept {
     request_id_ = std::exchange(other.request_id_, 0);
     state_ = std::move(other.state_);
     terminal_delivered_ = std::exchange(other.terminal_delivered_, true);
+    soft_stopped_ = std::exchange(other.soft_stopped_, false);
   }
   return *this;
 }
@@ -72,7 +75,7 @@ void RequestStream::release() {
   if (router_ == nullptr) {
     return;
   }
-  if (!terminal_delivered_) {
+  if (!terminal_delivered_ && !soft_stopped_) {
     cancel();
   }
   router_->unregister_stream(request_id_);
@@ -88,6 +91,11 @@ void RequestStream::cancel() {
 }
 
 bool RequestStream::stop_generation() {
+  soft_stopped_ = true;
+  if (state_ != nullptr) {
+    std::lock_guard lock(state_->mutex);
+    state_->soft_stopped = true;
+  }
   if (router_ != nullptr && request_id_ != 0) {
     return router_->stop_generation(request_id_);
   }
@@ -240,11 +248,17 @@ void EngineRouter::unregister_stream(std::uint64_t request_id) {
     std::lock_guard lock(state->mutex);
     if (!state->metric_finalized) {
       state->metric_finalized = true;
+      const EventKind final_kind =
+          state->soft_stopped ? EventKind::finished : EventKind::aborted;
       finalize_request_speed_metrics_locked(
-          *state, EventKind::aborted, state->prefix_restored_tokens,
+          *state, final_kind, state->prefix_restored_tokens,
           std::chrono::steady_clock::now());
       active_streams_.fetch_sub(1, std::memory_order_acq_rel);
-      requests_cancelled_.fetch_add(1, std::memory_order_relaxed);
+      if (state->soft_stopped) {
+        requests_succeeded_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        requests_cancelled_.fetch_add(1, std::memory_order_relaxed);
+      }
       decremented = true;
     }
     state->closed = true;
@@ -493,6 +507,10 @@ void EngineRouter::dispatch_event(TokenEvent event) {
       }
     } else {
       const auto now = std::chrono::steady_clock::now();
+      if (state->soft_stopped && event.kind == EventKind::aborted) {
+        event.kind = EventKind::finished;
+        event.finish_reason = "stop";
+      }
       // Terminal event from backend: flush any held-back non-matching tokens.
       if (!state->pending_tokens.empty()) {
         if (!state->has_first_token) {

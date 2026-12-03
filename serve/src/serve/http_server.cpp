@@ -2835,6 +2835,7 @@ struct ServeHttpServer::Impl {
       std::string_view route_label, OnTokenFn &&on_token) {
     NonStreamRunResult result;
     std::size_t token_count = 0;
+    bool soft_stopped = false;
     TokenEvent ev;
     while (true) {
       if (is_request_disconnected(req)) {
@@ -2862,11 +2863,13 @@ struct ServeHttpServer::Impl {
         continue;
       }
       if (ev.kind == EventKind::tokens) {
+        if (soft_stopped) {
+          continue;
+        }
         if (!result.saw_first_token && !ev.tokens.empty()) {
           result.saw_first_token = true;
           result.first_token_tp = std::chrono::steady_clock::now();
         }
-        bool soft_stopped = false;
         for (const std::int32_t tok : ev.tokens) {
           ++token_count;
           if ((token_count & 7U) == 0U && is_request_disconnected(req)) {
@@ -2883,9 +2886,6 @@ struct ServeHttpServer::Impl {
             req_stream->stop_generation();
             break;
           }
-        }
-        if (soft_stopped) {
-          break;
         }
       } else {
         result.backend_finish_reason = std::move(ev.finish_reason);
@@ -5255,6 +5255,9 @@ struct ServeHttpServer::Impl {
               continue;
             }
             if (ev.kind == EventKind::tokens) {
+              if (parser.stopped_by_string()) {
+                continue;
+              }
               for (const std::int32_t tok : ev.tokens) {
                 ++completion_tokens;
                 emitted_tokens.push_back(tok);
@@ -5277,7 +5280,7 @@ struct ServeHttpServer::Impl {
                   break;
                 }
               }
-              if (guard.client_disconnected || parser.stopped_by_string()) {
+              if (guard.client_disconnected) {
                 break;
               }
             } else {
@@ -5689,6 +5692,9 @@ struct ServeHttpServer::Impl {
               continue;
             }
             if (ev.kind == EventKind::tokens) {
+              if (parser.stopped_by_string()) {
+                continue;
+              }
               for (const std::int32_t tok : ev.tokens) {
                 ++completion_tokens;
                 if ((completion_tokens & 7U) == 0U &&
@@ -5710,7 +5716,7 @@ struct ServeHttpServer::Impl {
                   break;
                 }
               }
-              if (guard.client_disconnected || parser.stopped_by_string()) {
+              if (guard.client_disconnected) {
                 break;
               }
             } else {
@@ -6418,6 +6424,9 @@ struct ServeHttpServer::Impl {
               continue;
             }
             if (ev.kind == EventKind::tokens) {
+              if (parser.stopped_by_string()) {
+                continue;
+              }
               if (!ensure_message_start()) {
                 guard.mark_disconnected("start");
                 break;
@@ -6442,7 +6451,7 @@ struct ServeHttpServer::Impl {
                   break;
                 }
               }
-              if (guard.client_disconnected || parser.stopped_by_string()) break;
+              if (guard.client_disconnected) break;
             } else {
               backend_finish_reason = ev.finish_reason;
               if (ev.request_stats.has_value()) {

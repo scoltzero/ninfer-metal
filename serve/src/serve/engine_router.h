@@ -89,6 +89,7 @@ private:
   std::uint64_t request_id_ = 0;
   std::shared_ptr<State> state_;
   bool terminal_delivered_ = false;
+  bool soft_stopped_ = false;
 };
 
 class EngineRouter final {

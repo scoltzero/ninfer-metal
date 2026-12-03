@@ -2371,6 +2371,9 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
       }
 
       if (ev.kind == EventKind::tokens) {
+        if (parser.stopped_by_string()) {
+          continue;
+        }
         for (const std::int32_t tok_id : ev.tokens) {
           ++output_tokens;
           emitted_tokens.push_back(tok_id);
@@ -2394,9 +2397,6 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
             (void)stream_ptr->stop_generation();
             break;
           }
-        }
-        if (parser.stopped_by_string()) {
-          break;
         }
       } else if (ev.kind == EventKind::finished) {
         finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
@@ -2567,6 +2567,9 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
           }
 
           if (ev.kind == EventKind::tokens) {
+            if (parser.stopped_by_string()) {
+              continue;
+            }
             for (const std::int32_t tok_id : ev.tokens) {
               ++output_tokens;
               emitted_tokens.push_back(tok_id);
@@ -2600,9 +2603,6 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
                 }
                 return false;
               }
-            }
-            if (parser.stopped_by_string()) {
-              break;
             }
           } else if (ev.kind == EventKind::finished) {
             graceful_stop->store(true, std::memory_order_release);
