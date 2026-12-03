@@ -61,6 +61,9 @@ execute_embedding(const MetalContext &context, const EmbeddingPlan &plan,
                   const MetalBuffer &token_ids, std::uint64_t token_offset,
                   MetalBuffer &output, std::uint64_t output_offset);
 
+inline constexpr std::uint32_t kMaxGpuTopK = 256U;
+inline constexpr std::uint32_t kMaxLegacyVerifyTopK = 64U;
+
 struct GpuSamplingOptions {
   float temperature = 0.0F;
   std::uint32_t top_k = 0;
@@ -69,6 +72,7 @@ struct GpuSamplingOptions {
   std::uint64_t stream = 0;
   std::uint64_t absolute_position = 0;
   SamplingContract contract = SamplingContract::LegacyRejectionV1;
+  float min_p = 0.0F;
 };
 
 struct SamplingInfo {
@@ -76,7 +80,7 @@ struct SamplingInfo {
   std::uint64_t vocabulary = 0;
   std::uint64_t logits_bytes = 0;
   std::uint64_t output_bytes = 4;
-  std::uint32_t maximum_top_k = 64;
+  std::uint32_t maximum_top_k = kMaxGpuTopK;
   std::uint64_t dispatch_count = 1;
 };
 

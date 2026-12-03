@@ -25,6 +25,7 @@ public:
 
   [[nodiscard]] std::uint64_t submit(SubmitRequest request);
   [[nodiscard]] bool cancel(std::uint64_t request_id);
+  [[nodiscard]] bool stop_generation(std::uint64_t request_id);
   [[nodiscard]] std::vector<TokenEvent>
   poll_events(std::chrono::microseconds max_wait);
   [[nodiscard]] CapacityReport capacity() const;

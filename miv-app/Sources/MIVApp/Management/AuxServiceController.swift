@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct MIVWebSearchTestResult: Decodable {
@@ -50,9 +51,22 @@ struct MIVMCPStatusSnapshot {
     let configPath: String
 }
 
+struct AuxCoreRegistration {
+    let auxServiceURL: String
+    let auxServiceToken: String
+    let mcpExposeTools: Bool
+    let markitdownEnabled: Bool
+    let markitdownExposeModel: Bool
+    let mcpToolsOpenAI: [[String: Any]]
+    let reloadedMCPConfigPath: String?
+}
+
 /// Manages the bundled Python auxiliary loopback coprocessor (`aux_service.py`)
 /// that backs Audio, Embeddings, MarkItDown, Web Search (incl. AnySearch), and MCP
 /// behind ninfer-metal-serve's single HTTP port.
+///
+/// Lazy on-demand lifecycle: 0 MB Python footprint at boot unless MCP tools are
+/// explicitly enabled & non-empty or a user/API action triggers Web/MCP/MarkItDown/Audio.
 @MainActor
 final class AuxServiceController: ObservableObject {
     @Published private(set) var baseURL: String?
@@ -62,10 +76,11 @@ final class AuxServiceController: ObservableObject {
     private(set) var token = ""
     private var process: Process?
     private var configFileURL: URL?
+    var onCoreSync: ((AuxCoreRegistration) async -> Void)?
 
     var isAvailable: Bool { isRunning && baseURL != nil }
 
-    private static func locateRuntime() -> (python: URL, script: URL, toolsRoot: URL, sitePackages: URL)? {
+    nonisolated static func locateRuntime() -> (python: URL, script: URL, toolsRoot: URL, sitePackages: URL)? {
         let fm = FileManager.default
         let candidates: [URL] = [
             Bundle.main.resourceURL?.appendingPathComponent("ModelTools"),
@@ -83,7 +98,29 @@ final class AuxServiceController: ObservableObject {
         return nil
     }
 
-    func configPayload(settings: MIVManagementSettings, modelDirs: [String]) -> [String: Any] {
+    nonisolated static func hasNonEmptyMCPConfig(_ settings: MIVManagementSettings) -> Bool {
+        guard settings.mcpExposeTools else { return false }
+        let raw = settings.mcpConfigPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidatePath = raw.isEmpty
+            ? MIVManagement.root.appendingPathComponent("mcp.json").path
+            : (raw as NSString).expandingTildeInPath
+        guard FileManager.default.isReadableFile(atPath: candidatePath),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: candidatePath)),
+              !data.isEmpty else {
+            return false
+        }
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let servers = (obj["mcpServers"] as? [String: Any]) ?? (obj["servers"] as? [String: Any]) ?? [:]
+            return servers.values.contains { entry in
+                guard let dict = entry as? [String: Any] else { return true }
+                return (dict["disabled"] as? Bool) != true && (dict["enabled"] as? Bool ?? true)
+            }
+        }
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return !text.isEmpty && (text.contains("mcpServers:") || text.contains("servers:"))
+    }
+
+    nonisolated static func buildConfigPayload(settings: MIVManagementSettings, modelDirs: [String]) -> [String: Any] {
         [
             "model_dirs": modelDirs,
             "max_audio_upload_mb": MIVManagementSettings.parseSizeMB(settings.maxAudioUploadSize) ?? 100,
@@ -110,35 +147,34 @@ final class AuxServiceController: ObservableObject {
         ]
     }
 
-    /// Starts the aux coprocessor synchronously (reading its bound loopback port) so
-    /// `CoreService.start()` can hand `--aux-service-url` to `ninfer-metal-serve`.
+    func configPayload(settings: MIVManagementSettings, modelDirs: [String]) -> [String: Any] {
+        Self.buildConfigPayload(settings: settings, modelDirs: modelDirs)
+    }
+
     @discardableResult
-    func ensureStarted(settings: MIVManagementSettings, modelDirs: [String]) -> (url: String, token: String)? {
-        if let proc = process, proc.isRunning, let url = baseURL, !token.isEmpty {
-            Task { await self.pushConfig(settings: settings, modelDirs: modelDirs) }
-            return (url, token)
-        }
-        stop()
-
-        guard let rt = Self.locateRuntime() else {
-            lastError = "未找到内置 Python 协处理器运行时。"
-            return nil
-        }
-
-        let newToken = "aux-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    func writeConfigFile(settings: MIVManagementSettings, modelDirs: [String]) -> URL {
         let cfgDir = MIVManagement.root
         try? FileManager.default.createDirectory(at: cfgDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let cfgURL = cfgDir.appendingPathComponent("aux-config.json")
-        let payload = configPayload(settings: settings, modelDirs: modelDirs)
+        let payload = Self.buildConfigPayload(settings: settings, modelDirs: modelDirs)
         if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]) {
             try? data.write(to: cfgURL, options: .atomic)
         }
+        self.configFileURL = cfgURL
+        return cfgURL
+    }
 
+    private nonisolated static func spawnAuxProcess(
+        rt: (python: URL, script: URL, toolsRoot: URL, sitePackages: URL),
+        cfgURL: URL,
+        workerEnv: [String: String]
+    ) -> Result<(process: Process, url: String, token: String), CoreFailure> {
+        let newToken = "aux-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let proc = Process()
         proc.executableURL = rt.python
         proc.arguments = [rt.script.path, "--port", "0", "--token", newToken, "--config-file", cfgURL.path]
 
-        var env = MIVManagement.workerEnvironment()
+        var env = workerEnv
         env["PYTHONHOME"] = rt.toolsRoot.appendingPathComponent("Python/cpython-3.11").path
         env["PYTHONPATH"] = "\(rt.toolsRoot.path):\(rt.sitePackages.path)"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -150,23 +186,12 @@ final class AuxServiceController: ObservableObject {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        proc.terminationHandler = { [weak self] ended in
-            Task { @MainActor in
-                guard let self, self.process === ended else { return }
-                self.process = nil
-                self.isRunning = false
-                self.baseURL = nil
-            }
-        }
-
         do {
             try proc.run()
         } catch {
-            lastError = error.localizedDescription
-            return nil
+            return .failure(CoreFailure(error.localizedDescription))
         }
 
-        // Wait up to 4 seconds for the first stdout JSON line {"port": N}.
         let fd = outPipe.fileHandleForReading.fileDescriptor
         var lineBytes = Data()
         let deadline = Date().addingTimeInterval(4.0)
@@ -194,19 +219,83 @@ final class AuxServiceController: ObservableObject {
 
         guard let port = foundPort else {
             let errText = String(data: errPipe.fileHandleForReading.availableData, encoding: .utf8) ?? ""
-            lastError = errText.isEmpty ? "Python 协处理器启动超时。" : errText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = errText.isEmpty ? "Python 协处理器启动超时。" : errText.trimmingCharacters(in: .whitespacesAndNewlines)
             if proc.isRunning { proc.terminate() }
-            return nil
+            return .failure(CoreFailure(msg))
         }
 
-        let url = "http://127.0.0.1:\(port)"
+        return .success((proc, "http://127.0.0.1:\(port)", newToken))
+    }
+
+    private func adoptSpawned(process proc: Process, url: String, newToken: String, settings: MIVManagementSettings) {
+        proc.terminationHandler = { [weak self] ended in
+            Task { @MainActor in
+                guard let self, self.process === ended else { return }
+                self.process = nil
+                self.isRunning = false
+                self.baseURL = nil
+            }
+        }
         self.process = proc
-        self.configFileURL = cfgURL
         self.token = newToken
         self.baseURL = url
         self.isRunning = true
         self.lastError = nil
-        return (url, newToken)
+        Task { await self.notifyCoreRegistration(settings: settings, reloadedMCPConfigPath: nil) }
+    }
+
+    @discardableResult
+    func ensureStarted(settings: MIVManagementSettings, modelDirs: [String]) -> (url: String, token: String)? {
+        if let proc = process, proc.isRunning, let url = baseURL, !token.isEmpty {
+            Task { await self.pushConfig(settings: settings, modelDirs: modelDirs) }
+            return (url, token)
+        }
+        stop()
+
+        guard let rt = Self.locateRuntime() else {
+            lastError = "未找到内置 Python 协处理器运行时。"
+            return nil
+        }
+
+        let cfgURL = writeConfigFile(settings: settings, modelDirs: modelDirs)
+        let workerEnv = MIVManagement.workerEnvironment()
+        switch Self.spawnAuxProcess(rt: rt, cfgURL: cfgURL, workerEnv: workerEnv) {
+        case .success(let spawned):
+            adoptSpawned(process: spawned.process, url: spawned.url, newToken: spawned.token, settings: settings)
+            return (spawned.url, spawned.token)
+        case .failure(let err):
+            lastError = err.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    func ensureStartedAsync(settings: MIVManagementSettings, modelDirs: [String]) async -> (url: String, token: String)? {
+        if let proc = process, proc.isRunning, let url = baseURL, !token.isEmpty {
+            await pushConfig(settings: settings, modelDirs: modelDirs)
+            return (url, token)
+        }
+        stop()
+
+        guard let rt = Self.locateRuntime() else {
+            lastError = "未找到内置 Python 协处理器运行时。"
+            return nil
+        }
+
+        let cfgURL = writeConfigFile(settings: settings, modelDirs: modelDirs)
+        let workerEnv = MIVManagement.workerEnvironment()
+        let result = await Task.detached(priority: .utility) {
+            Self.spawnAuxProcess(rt: rt, cfgURL: cfgURL, workerEnv: workerEnv)
+        }.value
+
+        switch result {
+        case .success(let spawned):
+            adoptSpawned(process: spawned.process, url: spawned.url, newToken: spawned.token, settings: settings)
+            return (spawned.url, spawned.token)
+        case .failure(let err):
+            lastError = err.localizedDescription
+            return nil
+        }
     }
 
     func stop() {
@@ -243,18 +332,42 @@ final class AuxServiceController: ObservableObject {
         return data
     }
 
-    func pushConfig(settings: MIVManagementSettings, modelDirs: [String]) async {
-        let payload = configPayload(settings: settings, modelDirs: modelDirs)
-        if let cfgURL = configFileURL,
-           let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]) {
-            try? data.write(to: cfgURL, options: .atomic)
+    func fetchOpenAIMCPTools() async -> [[String: Any]] {
+        guard isAvailable else { return [] }
+        guard let data = try? await request(method: "GET", path: "/internal/mcp/tools?format=openai", timeout: 8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tools = obj["tools"] as? [[String: Any]] else {
+            return []
         }
-        guard isAvailable else { return }
-        _ = try? await request(method: "POST", path: "/internal/config", body: payload, timeout: 10)
+        return tools
+    }
+
+    func notifyCoreRegistration(settings: MIVManagementSettings, reloadedMCPConfigPath: String?) async {
+        guard let onCoreSync else { return }
+        let openaiTools = settings.mcpExposeTools ? await fetchOpenAIMCPTools() : []
+        let reg = AuxCoreRegistration(
+            auxServiceURL: baseURL ?? "",
+            auxServiceToken: token,
+            mcpExposeTools: settings.mcpExposeTools && !openaiTools.isEmpty,
+            markitdownEnabled: settings.markitdownEnabled,
+            markitdownExposeModel: settings.markitdownExposeModel,
+            mcpToolsOpenAI: openaiTools,
+            reloadedMCPConfigPath: reloadedMCPConfigPath
+        )
+        await onCoreSync(reg)
+    }
+
+    func pushConfig(settings: MIVManagementSettings, modelDirs: [String]) async {
+        _ = writeConfigFile(settings: settings, modelDirs: modelDirs)
+        if isAvailable {
+            let payload = configPayload(settings: settings, modelDirs: modelDirs)
+            _ = try? await request(method: "POST", path: "/internal/config", body: payload, timeout: 10)
+        }
+        await notifyCoreRegistration(settings: settings, reloadedMCPConfigPath: nil)
     }
 
     func testWebSearch(query: String, overrides: [String: Any], settings: MIVManagementSettings, modelDirs: [String]) async throws -> MIVWebSearchTestResult {
-        _ = ensureStarted(settings: settings, modelDirs: modelDirs)
+        _ = await ensureStartedAsync(settings: settings, modelDirs: modelDirs)
         var body = overrides
         body["query"] = query
         let data = try await request(method: "POST", path: "/internal/web-search/test", body: body, timeout: 30)
@@ -262,18 +375,24 @@ final class AuxServiceController: ObservableObject {
     }
 
     func reloadMCP(configPath: String, settings: MIVManagementSettings, modelDirs: [String]) async throws -> MIVMCPStatusSnapshot {
-        _ = ensureStarted(settings: settings, modelDirs: modelDirs)
+        _ = await ensureStartedAsync(settings: settings, modelDirs: modelDirs)
         let data = try await request(method: "POST", path: "/internal/mcp/reload", body: ["mcp_config_path": configPath], timeout: 30)
         struct ReloadResp: Decodable {
             let servers: [MIVMCPServerStatus]
             let tools: [MIVMCPToolItem]
         }
         let decoded = try JSONDecoder().decode(ReloadResp.self, from: data)
+        await notifyCoreRegistration(settings: settings, reloadedMCPConfigPath: configPath)
         return MIVMCPStatusSnapshot(servers: decoded.servers, tools: decoded.tools, configPath: configPath)
     }
 
-    func fetchMCPStatus(settings: MIVManagementSettings, modelDirs: [String]) async throws -> MIVMCPStatusSnapshot {
-        _ = ensureStarted(settings: settings, modelDirs: modelDirs)
+    func fetchMCPStatus(settings: MIVManagementSettings, modelDirs: [String], wakeIfNeeded: Bool = false) async throws -> MIVMCPStatusSnapshot {
+        if !isAvailable {
+            guard wakeIfNeeded || Self.hasNonEmptyMCPConfig(settings) else {
+                return MIVMCPStatusSnapshot(servers: [], tools: [], configPath: settings.mcpConfigPath)
+            }
+            _ = await ensureStartedAsync(settings: settings, modelDirs: modelDirs)
+        }
         async let sData = request(method: "GET", path: "/v1/mcp/servers", timeout: 10)
         async let tData = request(method: "GET", path: "/v1/mcp/tools", timeout: 10)
         struct SResp: Decodable { let servers: [MIVMCPServerStatus]; let config_path: String? }

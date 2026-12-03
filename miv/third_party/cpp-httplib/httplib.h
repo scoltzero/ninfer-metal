@@ -7494,16 +7494,16 @@ inline EncodingType encoding_type(const Request &req,
   if (s.empty()) { return EncodingType::None; }
 
   // Single-pass: iterate tokens and track the best supported encoding.
-  // Server preference breaks ties (br > gzip > zstd).
+  // Server preference breaks ties (zstd > br > gzip).
   EncodingType best = EncodingType::None;
   double best_q = 0.0; // q=0 means "not acceptable"
 
-  // Server preference: Brotli > Gzip > Zstd (lower = more preferred)
+  // Server preference: Zstd > Brotli > Gzip (lower = more preferred)
   auto priority = [](EncodingType t) -> int {
     switch (t) {
-    case EncodingType::Brotli: return 0;
-    case EncodingType::Gzip: return 1;
-    case EncodingType::Zstd: return 2;
+    case EncodingType::Zstd: return 0;
+    case EncodingType::Brotli: return 1;
+    case EncodingType::Gzip: return 2;
     default: return 3;
     }
   };

@@ -4,29 +4,32 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
 namespace omlx::m5 {
 namespace {
 using namespace detail::forward;
-constexpr U32 max_topk = 64, max_proposal_k = 32, max_width = 8;
+constexpr U32 max_topk = kMaxLegacyVerifyTopK, max_proposal_k = 32, max_width = 8;
 constexpr U32 chunk = 256;
 struct VerifyParams {
   U32 vocab, topk, blocks, groups, width, proposal_k, position;
   float temperature, top_p;
   float accept_uniform[7], correction_uniform[7], bonus_uniform;
+  float min_p = 0.0F;
 };
-static_assert(sizeof(VerifyParams) == 96);
+static_assert(sizeof(VerifyParams) == 100);
 } // namespace
 
 std::uint64_t target_gpu_verify_workspace_bytes(U32 vocabulary,SamplingContract contract) {
   if (!vocabulary)
     throw std::invalid_argument("target verifier vocabulary is empty");
-  if(contract==SamplingContract::PositionCoupledV1)return 7*4+8*4+16+8*8+2*8*64*4+8*64*16;
+  if(contract==SamplingContract::PositionCoupledV1)return 7*4+8*4+16+8*8+2ULL*8*kMaxGpuTopK*4+8*64*16;
   (void)sampling_contract_name(contract);
   const U64 blocks = (U64(vocabulary) + chunk - 1) / chunk;
   const U64 groups = (blocks + 31) / 32;
@@ -51,8 +54,8 @@ public:
         throw std::invalid_argument("position sampler geometry");
       allocate("parts",8*64*16);
       allocate("sampled",8*8);
-      allocate("compact_ids",8*64*4);
-      allocate("compact_scores",8*64*4);
+      allocate("compact_ids",8*kMaxGpuTopK*4);
+      allocate("compact_scores",8*kMaxGpuTopK*4);
       allocate("proposal_tokens",7*4);
       allocate("licensed",8*4);
       allocate("meta",16);
@@ -153,7 +156,8 @@ public:
   void validate_coupled_row(const PositionSamplingRow &r) const {
     if(!std::isfinite(r.temperature)||r.temperature<0||
        !std::isfinite(r.top_p)||r.top_p<0||r.top_p>1||
-       r.top_k>64||(r.temperature>0&&(!r.top_k||r.top_k>vocab))||r.valid>1||
+       !std::isfinite(r.min_p)||r.min_p<0||r.min_p>1||
+       r.top_k>kMaxGpuTopK||(r.temperature>0&&r.top_k>vocab)||r.valid>1||
        (r.purpose!=target_sampling_purpose&&r.purpose!=draft_sampling_purpose))
       throw std::invalid_argument("position sampling row/options invalid");
   }
@@ -165,18 +169,36 @@ public:
     for(U32 i=0;i<count;++i) {
       std::array<U32,2> m{};
       std::memcpy(m.data(),raw.data()+U64(i)*8,8);
-      if(m[1]&2)throw std::runtime_error("nonfinite coupled target logits");
-      if(m[1]&1) {
-        const U32 k=rows[i].top_k;
-        auto ib=get("compact_ids").buffer->read(U64(i)*64*4,U64(k)*4);
-        auto sb=get("compact_scores").buffer->read(U64(i)*64*4,U64(k)*4);
+      if(m[1]&2U)throw std::runtime_error("nonfinite coupled target logits");
+      if(m[1]&4U) {
+        auto rb=logits.read(U64(i)*vocab*2ULL,U64(vocab)*2ULL);
+        read_bytes+=rb.size();
+        std::vector<U32> all_ids(vocab);std::iota(all_ids.begin(),all_ids.end(),0U);
+        std::vector<float> all_scores(vocab);
+        for(U32 t=0;t<vocab;++t) {
+          std::uint16_t code=0;std::memcpy(&code,rb.data()+U64(t)*2ULL,2);
+          all_scores[t]=std::bit_cast<float>(U32(code)<<16U);
+        }
+        const U32 tok=position_sample_candidates(all_ids,all_scores,rows[i]);
+        const std::array<U32,2> resolved{tok,0U};
+        const_cast<MetalBuffer *>(get("sampled").buffer)
+            ->write(std::as_bytes(std::span(resolved)),U64(i)*8);
+      } else if(m[1]&1U) {
+        const U32 exported=m[1]>>8U;
+        const U32 eff_k=rows[i].top_k==0U?std::min<U32>(vocab,kMaxGpuTopK)
+                                         :std::min<U32>(rows[i].top_k,std::min<U32>(vocab,kMaxGpuTopK));
+        const U32 k=exported?std::min<U32>(exported,kMaxGpuTopK):eff_k;
+        auto ib=get("compact_ids").buffer->read(U64(i)*kMaxGpuTopK*4,U64(k)*4);
+        auto sb=get("compact_scores").buffer->read(U64(i)*kMaxGpuTopK*4,U64(k)*4);
         std::vector<U32> cids(k);
         std::vector<float> cscores(k);
         std::memcpy(cids.data(),ib.data(),ib.size());
         std::memcpy(cscores.data(),sb.data(),sb.size());
-        const U32 tok=position_sample_candidates(cids,cscores,rows[i]);
+        PositionSamplingRow sub_row=rows[i];
+        if(sub_row.top_k>k)sub_row.top_k=k;
+        const U32 tok=position_sample_candidates(cids,cscores,sub_row);
         read_bytes+=ib.size()+sb.size();
-        const std::array<U32,2> resolved{tok,0};
+        const std::array<U32,2> resolved{tok,0U};
         const_cast<MetalBuffer *>(get("sampled").buffer)
             ->write(std::as_bytes(std::span(resolved)),U64(i)*8);
       }
@@ -210,8 +232,8 @@ public:
       return m;
     };
     auto meta=read_meta();
-    if(meta[3]&2)throw std::runtime_error("nonfinite coupled target logits");
-    if(meta[3]&1) {
+    if(meta[3]&2U)throw std::runtime_error("nonfinite coupled target logits");
+    if(meta[3]&5U) {
       result.host_read_bytes+=resolve_coupled_compact_rows(rows);
       result.compact_cpu_fallback=true;
       auto rerun=run_equality_only(width,use_icb);
@@ -286,7 +308,8 @@ TargetGpuVerifier::enqueue_select(std::span<const SelectorStep> proposals,
                    .position = absolute_position + r + 1,
                    .top_k = sampling.top_k,
                    .temperature = sampling.temperature,
-                   .top_p = sampling.top_p};
+                   .top_p = sampling.top_p,
+                   .min_p = sampling.min_p};
     p.validate_coupled_row(out.rows[r]);
   }
   for (U32 r = 0; r < proposals.size(); ++r) {
@@ -341,7 +364,8 @@ TargetGpuVerifier::prepare_select(std::span<const SelectorStep> proposals,
                       .position = absolute_position + r + 1,
                       .top_k = sampling.top_k,
                       .temperature = sampling.temperature,
-                      .top_p = sampling.top_p};
+                      .top_p = sampling.top_p,
+                      .min_p = sampling.min_p};
       p.validate_coupled_row(prep.rows[r]);
     }
     for (U32 r = 0; r < proposals.size(); ++r) {
@@ -361,10 +385,15 @@ TargetGpuVerifier::prepare_select(std::span<const SelectorStep> proposals,
   if (width > max_width || absolute_position > UINT32_MAX ||
       !std::isfinite(sampling.temperature) || sampling.temperature < 0 ||
       !std::isfinite(sampling.top_p) || sampling.top_p < 0 ||
-      sampling.top_p > 1 || sampling.top_k > max_topk ||
-      (sampling.temperature > 0 && sampling.top_k == 0))
+      sampling.top_p > 1 || !std::isfinite(sampling.min_p) ||
+      sampling.min_p < 0 || sampling.min_p > 1 ||
+      sampling.top_k > kMaxGpuTopK)
     throw std::invalid_argument("target GPU verification request invalid");
-  const U32 topk = sampling.temperature > 0 ? sampling.top_k : 1;
+  const U32 topk =
+      sampling.temperature > 0
+          ? std::min<U32>(sampling.top_k == 0U ? max_topk : sampling.top_k,
+                          std::min<U32>(max_topk, p.vocab))
+          : 1U;
   const U32 proposal_k =
       proposals.empty() ? 0 : U32(proposals.front().candidate_ids.size());
   if (proposal_k > max_proposal_k || (!proposals.empty() && !proposal_k))
@@ -415,6 +444,7 @@ TargetGpuVerifier::prepare_select(std::span<const SelectorStep> proposals,
   }
   params.bonus_uniform = float(speculative_uniform(
       sampling.seed, absolute_position + proposals.size(), 0xB0A05EEDULL));
+  params.min_p = sampling.min_p;
   auto &profile = p.profile;
   std::memcpy(profile.parameter_data.data() + profile.sampling_offset, &params,
               sizeof(params));
@@ -486,10 +516,24 @@ TargetGpuVerifier::finish_prepared_select(TargetGpuPreparedSelect &&prep,
                   prep.legacy_topk * 4);
       std::memcpy(row_scores.data(), top_scores.data() + offset,
                   prep.legacy_topk * 4);
-      distributions.push_back(target_distribution_from_topk(
+      auto dist = target_distribution_from_topk(
           std::span(row_ids).first(prep.legacy_topk),
           std::span(row_scores).first(prep.legacy_topk), p.vocab,
-          prep.legacy_sampling.temperature, prep.legacy_sampling.top_p));
+          prep.legacy_sampling.temperature, prep.legacy_sampling.top_p);
+      if (prep.legacy_sampling.temperature > 0.0F &&
+          prep.legacy_sampling.min_p > 0.0F) {
+        const double s0 = double(row_scores[0]);
+        for (U32 i = 1U; i < prep.legacy_topk; ++i) {
+          if (row_ids[i] < p.vocab &&
+              (!std::isfinite(row_scores[i]) ||
+               std::exp((double(row_scores[i]) - s0) /
+                        double(prep.legacy_sampling.temperature)) <
+                   double(prep.legacy_sampling.min_p))) {
+            dist.probabilities[row_ids[i]] = 0.0F;
+          }
+        }
+      }
+      distributions.push_back(std::move(dist));
     }
     result.verification = verify_speculative(
         prep.legacy_proposals, distributions, prep.legacy_sampling.temperature,

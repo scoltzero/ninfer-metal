@@ -17,8 +17,10 @@ struct PositionSamplingRow {
   std::uint32_t top_k=0;
   float temperature=0,top_p=1;
   std::uint32_t valid=1;
+  float min_p=0.0F;
+  std::uint32_t reserved=0;
 };
-static_assert(sizeof(PositionSamplingRow)==40);
+static_assert(sizeof(PositionSamplingRow)==48);
 [[nodiscard]] float position_sampling_uniform(std::uint64_t seed,std::uint64_t position,
                                               std::uint32_t token,std::uint64_t purpose);
 // Canonical compact host fallback: float64 filtering/Gumbel over represented

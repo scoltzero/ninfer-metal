@@ -51,6 +51,7 @@ final class CoreService: ObservableObject {
     private var serverTransitions: [String: CoreModelTransition] = [:]
     private var reportedTransitionErrors: Set<String> = []
     private var fastPollTask: Task<Void, Never>?
+    private var auxWarmupTask: Task<Void, Never>?
     private var generation = 0
     private var lastSample: (time: TimeInterval, tokens: Double)?
     private static let defaultsKey = "coreSettings"
@@ -68,6 +69,9 @@ final class CoreService: ObservableObject {
         } ?? []
         settings = defaults.data(forKey: Self.defaultsKey)
             .flatMap { try? JSONDecoder().decode(CoreSettings.self, from: $0) } ?? CoreSettings()
+        auxService.onCoreSync = { [weak self] reg in
+            await self?.pushAuxRegistrationToCore(reg)
+        }
     }
 
     var browserURL: URL? { try? settings.baseURL() }
@@ -328,16 +332,26 @@ final class CoreService: ObservableObject {
         args.append("--explicit-providers-only")
         args.append("--allow-empty")
         args += MIVManagement.launchArguments()
-        if explicitExecutable == nil {
-            let dirs = libraryRoots.map(\.path)
-            if let aux = auxService.ensureStarted(settings: MIVManagement.settings, modelDirs: dirs) {
-                args += ["--aux-service-url", aux.url, "--aux-service-token", aux.token]
-            }
-        }
-        child.environment = try managementEnvironment(for: settings)
+        var childEnv = try managementEnvironment(for: settings)
         let adminToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
             + UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        child.environment?["MIV_ADMIN_TOKEN"] = adminToken
+        childEnv["MIV_ADMIN_TOKEN"] = adminToken
+        if explicitExecutable == nil {
+            let dirs = libraryRoots.map(\.path)
+            let mgmtSettings = MIVManagement.settings
+            let auxCfgURL = auxService.writeConfigFile(settings: mgmtSettings, modelDirs: dirs)
+            childEnv["MIV_AUX_CONFIG_FILE"] = auxCfgURL.path
+            if let rt = AuxServiceController.locateRuntime() {
+                childEnv["MIV_AUX_PYTHON"] = rt.python.path
+                childEnv["MIV_AUX_SCRIPT"] = rt.script.path
+                childEnv["MIV_AUX_PYTHONHOME"] = rt.toolsRoot.appendingPathComponent("Python/cpython-3.11").path
+                childEnv["MIV_AUX_PYTHONPATH"] = "\(rt.toolsRoot.path):\(rt.sitePackages.path)"
+            }
+            if auxService.isAvailable, let url = auxService.baseURL, !auxService.token.isEmpty {
+                args += ["--aux-service-url", url, "--aux-service-token", auxService.token]
+            }
+        }
+        child.environment = childEnv
         let routing = try createRoutingFile()
         defer {
             if process !== child { try? FileManager.default.removeItem(at: routing.deletingLastPathComponent()) }
@@ -390,6 +404,7 @@ final class CoreService: ObservableObject {
         isRunning = true
         isStopping = false
         ensureFastTransitionPolling()
+        schedulePostBootAuxSyncIfNeeded()
     }
 
     func clearRuntimeCache() async throws -> Int64 {
@@ -450,6 +465,8 @@ final class CoreService: ObservableObject {
         readLog(final: true)
         fastPollTask?.cancel()
         fastPollTask = nil
+        auxWarmupTask?.cancel()
+        auxWarmupTask = nil
         sessionAdminToken = nil
         outputTail = nil
         serverStartedAt = nil
@@ -475,6 +492,11 @@ final class CoreService: ObservableObject {
         guard let child = process, child.isRunning, !isStopping else { return }
         fastPollTask?.cancel()
         fastPollTask = nil
+        auxWarmupTask?.cancel()
+        auxWarmupTask = nil
+        if explicitExecutable == nil {
+            auxService.stop()
+        }
         isStopping = true
         invalidateSnapshot()
         child.terminate()
@@ -486,6 +508,64 @@ final class CoreService: ObservableObject {
         }
     }
 
+    private func schedulePostBootAuxSyncIfNeeded() {
+        auxWarmupTask?.cancel()
+        guard explicitExecutable == nil else {
+            auxWarmupTask = nil
+            return
+        }
+        auxWarmupTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let deadline = Date().addingTimeInterval(60)
+            while !Task.isCancelled && self.isRunning && !self.isStopping && !self.hasBoundListener && Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            guard !Task.isCancelled, self.isRunning, !self.isStopping, self.hasBoundListener else { return }
+            let mgmt = MIVManagement.settings
+            let dirs = self.libraryRoots.map(\.path)
+            if AuxServiceController.hasNonEmptyMCPConfig(mgmt) {
+                let rawCfg = mgmt.mcpConfigPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cfgPath = rawCfg.isEmpty ? MIVManagement.root.appendingPathComponent("mcp.json").path : rawCfg
+                _ = try? await self.auxService.reloadMCP(configPath: cfgPath, settings: mgmt, modelDirs: dirs)
+            } else {
+                await self.auxService.notifyCoreRegistration(settings: mgmt, reloadedMCPConfigPath: nil)
+            }
+        }
+    }
+
+    func pushAuxRegistrationToCore(_ reg: AuxCoreRegistration) async {
+        guard settings.mode != .managed || (isRunning && !isStopping && hasBoundListener) else { return }
+        guard let base = browserURL else { return }
+        let key = settings.mode == .managed && apiKey.isEmpty ? MIVManagement.localMasterKey() : apiKey
+        let admin = sessionAdminToken ?? ""
+
+        func postJSON(path: String, bodyObj: [String: Any]) async {
+            guard let body = try? JSONSerialization.data(withJSONObject: bodyObj) else { return }
+            var req = URLRequest(url: base.appendingPathComponent(path), timeoutInterval: 8)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if !admin.isEmpty { req.setValue(admin, forHTTPHeaderField: "X-MIV-Admin-Token") }
+            if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+            req.httpBody = body
+            _ = try? await URLSession.shared.data(for: req)
+        }
+
+        await postJSON(path: "internal/aux/register", bodyObj: [
+            "aux_service_url": reg.auxServiceURL,
+            "aux_service_token": reg.auxServiceToken,
+            "mcp_expose_tools": reg.mcpExposeTools,
+            "markitdown_enabled": reg.markitdownEnabled,
+            "markitdown_expose_model": reg.markitdownExposeModel,
+            "mcp_tools": reg.mcpToolsOpenAI,
+        ])
+
+        if let mcpPath = reg.reloadedMCPConfigPath {
+            await postJSON(path: "internal/mcp/reload", bodyObj: [
+                "mcp_config_path": mcpPath,
+            ])
+        }
+    }
+
     func syncAuxConfig() {
         guard explicitExecutable == nil else { return }
         let dirs = libraryRoots.map(\.path)
@@ -493,6 +573,8 @@ final class CoreService: ObservableObject {
     }
 
     func shutdown() {
+        auxWarmupTask?.cancel()
+        auxWarmupTask = nil
         auxService.stop()
         guard let child = process else { return }
         stop()
@@ -503,6 +585,290 @@ final class CoreService: ObservableObject {
         if child.isRunning { kill(child.processIdentifier, SIGKILL) }
         child.waitUntilExit()
         finished(child)
+    }
+}
+
+struct ServeTOMLPreviewModel: Equatable, Identifiable {
+    let id: String
+    let directory: String
+    let maxContext: Int
+    let maxConcurrency: Int
+    let kvDtype: String
+    let specBackend: String
+    let prefixCacheGB: Double?
+    let reasoningEfforts: [String]
+}
+
+struct ServeTOMLValidationResult: Equatable {
+    let valid: Bool
+    let errorMessage: String?
+    let errorLine: Int?
+    let errorField: String?
+    let estimatedMemoryGB: Double?
+    let models: [ServeTOMLPreviewModel]
+}
+
+extension CoreService {
+    private func coreAuthorizedRequest(path: String, method: String = "GET", body: Data? = nil, contentType: String = "application/json") throws -> URLRequest {
+        guard let base = browserURL else { throw CoreFailure("服务地址无效。") }
+        var req = URLRequest(url: base.appendingPathComponent(path), timeoutInterval: 10)
+        req.httpMethod = method
+        let key = settings.mode == .managed && apiKey.isEmpty ? MIVManagement.localMasterKey() : apiKey
+        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        if let admin = sessionAdminToken, !admin.isEmpty {
+            req.setValue(admin, forHTTPHeaderField: "X-MIV-Admin-Token")
+        }
+        if let body {
+            req.httpBody = body
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    func validateServeTOML(_ tomlText: String, baseDirectory: String? = nil) async throws -> ServeTOMLValidationResult {
+        let trimmed = tomlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ServeTOMLValidationResult(
+                valid: false,
+                errorMessage: "TOML 内容为空。",
+                errorLine: nil,
+                errorField: nil,
+                estimatedMemoryGB: nil,
+                models: []
+            )
+        }
+
+        let liveAvailable = settings.mode == .external || (isRunning && !isStopping && hasBoundListener)
+        if liveAvailable {
+            var payload: [String: Any] = ["toml": tomlText]
+            if let baseDirectory, !baseDirectory.isEmpty {
+                payload["base_dir"] = baseDirectory
+            }
+            if let body = try? JSONSerialization.data(withJSONObject: payload),
+               let req = try? coreAuthorizedRequest(path: "v1/config/validate-toml", method: "POST", body: body),
+               let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               http.statusCode != 404 {
+                return Self.parseTOMLValidationResponse(data: data, statusCode: http.statusCode)
+            }
+        }
+
+        // Offline fallback when server is stopped (or older core binary before /v1/config/validate-toml)
+        guard let executable = coreExecutable, FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw CoreFailure("核心服务未运行，且未找到本地 ninfer-metal-serve 可执行文件。")
+        }
+        return await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let tmpDir = fm.temporaryDirectory.appendingPathComponent("MIV-validate-" + UUID().uuidString)
+            try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            defer { try? fm.removeItem(at: tmpDir) }
+            let tmpFile = tmpDir.appendingPathComponent("ninfer-metal.toml")
+            do {
+                try tomlText.write(to: tmpFile, atomically: true, encoding: .utf8)
+                let proc = Process()
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.executableURL = executable
+                proc.arguments = ["--config", tmpFile.path, "--describe-models"]
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+                try proc.run()
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                if proc.terminationStatus != 0 {
+                    let errMsg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return ServeTOMLValidationResult(
+                        valid: false,
+                        errorMessage: errMsg.isEmpty ? "TOML 语法或字段校验失败。" : errMsg,
+                        errorLine: Self.extractLineNumber(from: errMsg),
+                        errorField: nil,
+                        estimatedMemoryGB: nil,
+                        models: []
+                    )
+                }
+                let models = Self.parseDescribeModelsArray(outData)
+                return ServeTOMLValidationResult(
+                    valid: true,
+                    errorMessage: nil,
+                    errorLine: nil,
+                    errorField: nil,
+                    estimatedMemoryGB: nil,
+                    models: models
+                )
+            } catch {
+                return ServeTOMLValidationResult(
+                    valid: false,
+                    errorMessage: error.localizedDescription,
+                    errorLine: nil,
+                    errorField: nil,
+                    estimatedMemoryGB: nil,
+                    models: []
+                )
+            }
+        }.value
+    }
+
+    func exportServeTOML() async throws -> String {
+        let liveAvailable = settings.mode == .external || (isRunning && !isStopping && hasBoundListener)
+        if liveAvailable,
+           let req = try? coreAuthorizedRequest(path: "v1/config/toml", method: "GET"),
+           let (data, resp) = try? await URLSession.shared.data(for: req),
+           let http = resp as? HTTPURLResponse,
+           (200...299).contains(http.statusCode) {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let toml = obj["toml"] as? String, !toml.isEmpty {
+                return toml
+            }
+            let raw = String(decoding: data, as: UTF8.self)
+            if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return raw
+            }
+        }
+        if let existing = effectiveConfigURL,
+           let content = try? String(contentsOf: existing, encoding: .utf8),
+           !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return content
+        }
+        return synthesizeFallbackServeTOML()
+    }
+
+    private func synthesizeFallbackServeTOML() -> String {
+        let mgmt = MIVManagement.settings
+        var lines: [String] = [
+            "# Generated by MIV.app",
+            "",
+            "[server]",
+            "host = \"\(settings.bindHost)\"",
+            "port = \(settings.port)",
+            "explicit_providers_only = true",
+            "sse_keepalive_mode = \"\(mgmt.sseKeepaliveMode)\"",
+        ]
+        if let maxConc = settings.maxConcurrency {
+            lines.append("max_concurrency = \(maxConc)")
+        }
+        lines.append("")
+        lines.append("[engine]")
+        if let ctx = settings.maxContext {
+            lines.append("max_context = \(ctx)")
+        }
+        if let kv = settings.kvDtype, !kv.isEmpty {
+            lines.append("kv_dtype = \"\(kv)\"")
+        }
+        if let budget = MIVManagement.resolvedMemoryBudgetGB(for: mgmt) {
+            lines.append(String(format: "memory_budget_gb = %.2f", budget))
+        }
+        if let prefixGB = mgmt.prefixBudget ?? MIVManagementSettings.parseSizeGB(mgmt.hotCacheMaxSize),
+           mgmt.prefixEnabled != false {
+            lines.append(String(format: "prefix_cache_gb = %.2f", prefixGB))
+        }
+        lines.append("chunked_prefill = \(mgmt.chunkedPrefill ? "true" : "false")")
+        lines.append("prefill_workspace_mode = \"\(mgmt.prefillWorkspaceMode)\"")
+        if let spec = settings.speculativeBackend, !spec.isEmpty {
+            lines.append("")
+            lines.append("[speculative]")
+            lines.append("backend = \"\(spec)\"")
+        }
+        let selectedModels = libraryRows.filter { isModelSelected($0) }
+        for item in selectedModels {
+            lines.append("")
+            lines.append("[[models]]")
+            lines.append("id = \"\(item.apiID)\"")
+            lines.append("directory = \"\(item.directory)\"")
+            if !item.alias.isEmpty {
+                lines.append("alias = \"\(item.alias)\"")
+            }
+            if let ctx = item.engine["max_context"], let v = Int(ctx) {
+                lines.append("max_context = \(v)")
+            }
+            if let kv = item.engine["kv_dtype"], !kv.isEmpty {
+                lines.append("kv_dtype = \"\(kv)\"")
+            }
+        }
+        lines.append("")
+        return lines.joined(separator: "\n")
+    }
+
+    private nonisolated static func extractLineNumber(from message: String) -> Int? {
+        guard let r = message.range(of: #"(?:line|行)\s*[:#]?\s*([0-9]+)"#, options: [.regularExpression, .caseInsensitive]) else {
+            return nil
+        }
+        let sub = String(message[r])
+        let digits = sub.filter(\.isNumber)
+        return Int(digits)
+    }
+
+    private nonisolated static func parseDescribeModelsArray(_ data: Data) -> [ServeTOMLPreviewModel] {
+        guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+        return arr.compactMap { parsePreviewModelDict($0) }
+    }
+
+    private nonisolated static func parsePreviewModelDict(_ dict: [String: Any]) -> ServeTOMLPreviewModel? {
+        guard let id = dict["id"] as? String, !id.isEmpty else { return nil }
+        let directory = (dict["directory"] as? String) ?? (dict["model_dir"] as? String) ?? ""
+        let maxCtx = (dict["max_context"] as? Int)
+            ?? (dict["max_model_len"] as? Int)
+            ?? (dict["context_window"] as? Int)
+            ?? (dict["native_max_position_embeddings"] as? Int)
+            ?? 262_144
+        let maxConc = (dict["max_concurrency"] as? Int) ?? 4
+        let kvDtype = (dict["kv_dtype"] as? String) ?? "bf16"
+        let specBackend = (dict["spec_backend"] as? String) ?? "auto"
+        let prefixGB = (dict["prefix_cache_gb"] as? Double)
+            ?? (dict["prefix_cache_bytes"] as? Double).map { $0 / Double(1 << 30) }
+        let efforts = (dict["reasoning_efforts"] as? [String]) ?? []
+        return ServeTOMLPreviewModel(
+            id: id,
+            directory: directory,
+            maxContext: maxCtx,
+            maxConcurrency: maxConc,
+            kvDtype: kvDtype,
+            specBackend: specBackend,
+            prefixCacheGB: prefixGB,
+            reasoningEfforts: efforts
+        )
+    }
+
+    private nonisolated static func parseTOMLValidationResponse(data: Data, statusCode: Int) -> ServeTOMLValidationResult {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return ServeTOMLValidationResult(
+                valid: (200...299).contains(statusCode),
+                errorMessage: (200...299).contains(statusCode) ? nil : (raw.isEmpty ? "HTTP \(statusCode)" : raw),
+                errorLine: extractLineNumber(from: raw),
+                errorField: nil,
+                estimatedMemoryGB: nil,
+                models: []
+            )
+        }
+        let validFlag = (obj["valid"] as? Bool) ?? (obj["ok"] as? Bool) ?? (200...299).contains(statusCode)
+        if !validFlag {
+            let errDict = obj["error"] as? [String: Any]
+            let msg = (errDict?["message"] as? String) ?? (obj["message"] as? String) ?? (obj["error"] as? String) ?? "TOML 校验未通过。"
+            let line = (errDict?["line"] as? Int) ?? (obj["line"] as? Int) ?? extractLineNumber(from: msg)
+            let field = (errDict?["field"] as? String) ?? (errDict?["param"] as? String) ?? (obj["field"] as? String)
+            return ServeTOMLValidationResult(
+                valid: false,
+                errorMessage: msg,
+                errorLine: line,
+                errorField: field,
+                estimatedMemoryGB: nil,
+                models: []
+            )
+        }
+        let rawModels = (obj["models"] as? [[String: Any]]) ?? []
+        let parsedModels = rawModels.compactMap { parsePreviewModelDict($0) }
+        let estMemGB = (obj["estimated_memory_gb"] as? Double)
+            ?? (obj["memory_budget_gb"] as? Double)
+            ?? (obj["estimated_memory_bytes"] as? Double).map { $0 / Double(1 << 30) }
+        return ServeTOMLValidationResult(
+            valid: true,
+            errorMessage: nil,
+            errorLine: nil,
+            errorField: nil,
+            estimatedMemoryGB: estMemGB,
+            models: parsedModels
+        )
     }
 }
 

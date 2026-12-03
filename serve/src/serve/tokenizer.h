@@ -20,6 +20,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -27,9 +28,15 @@
 
 namespace omlx::m5::serve {
 
+class RequestCancelledException : public std::runtime_error {
+public:
+  RequestCancelledException() : std::runtime_error("request_cancelled") {}
+};
+
 struct EncodeOptions {
   bool parse_added_tokens = true;
   std::size_t max_tokens = std::numeric_limits<std::size_t>::max();
+  std::function<bool()> is_cancelled = {};
 };
 
 struct DecodeOptions {

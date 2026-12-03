@@ -22,6 +22,11 @@ struct ExecutionResult {
   std::optional<RequestStats> request_stats;
 };
 
+struct WaitingPrefixMatch {
+  std::uint64_t entry_id = 0;
+  std::uint32_t matched_tokens = 0;
+};
+
 using EmitTokens = std::function<void(std::vector<std::int32_t>)>;
 
 // One non-preemptible operation per advance; nullopt yields to another ready
@@ -31,6 +36,9 @@ public:
   virtual ~BackendTask() = default;
   [[nodiscard]] virtual std::optional<ExecutionResult> advance() = 0;
   [[nodiscard]] virtual std::optional<RequestStats> request_stats() const {
+    return std::nullopt;
+  }
+  [[nodiscard]] virtual std::optional<RequestStats> consume_started_event() {
     return std::nullopt;
   }
 };
@@ -47,6 +55,24 @@ public:
   start(SubmitRequest, std::shared_ptr<std::atomic<bool>>, EmitTokens) {
     throw std::logic_error("backend does not support stepped requests");
   }
+  [[nodiscard]] virtual std::unique_ptr<BackendTask>
+  start(SubmitRequest request, std::shared_ptr<std::atomic<bool>> cancelled,
+        std::shared_ptr<std::atomic<std::uint8_t>> /*cancel_flags*/,
+        EmitTokens emit_tokens) {
+    return start(std::move(request), std::move(cancelled),
+                 std::move(emit_tokens));
+  }
+  [[nodiscard]] virtual bool cancel(std::uint64_t /*request_id*/) {
+    return false;
+  }
+  [[nodiscard]] virtual bool stop_generation(std::uint64_t request_id) {
+    return cancel(request_id);
+  }
+  [[nodiscard]] virtual WaitingPrefixMatch
+  acquire_waiting_prefix_lease(std::span<const std::int32_t> /*prompt_tokens*/) {
+    return {};
+  }
+  virtual void release_waiting_prefix_lease(std::uint64_t /*entry_id*/) noexcept {}
   [[nodiscard]] virtual bool batch_enabled() const { return false; }
   [[nodiscard]] virtual std::vector<std::optional<ExecutionResult>>
   advance_batch(std::span<BackendTask *const> tasks) {

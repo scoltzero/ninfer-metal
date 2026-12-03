@@ -4,6 +4,36 @@ import SwiftUI
 struct MIVFallbackPolicy: Codable, Equatable {
     var enabled = false
     var preferred = ""
+    public var fastModel: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case preferred
+        case fastModel
+        case fastModelSnake = "fast_model"
+    }
+
+    init(enabled: Bool = false, preferred: String = "", fastModel: String = "") {
+        self.enabled = enabled
+        self.preferred = preferred
+        self.fastModel = fastModel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        preferred = try c.decodeIfPresent(String.self, forKey: .preferred) ?? ""
+        fastModel = try c.decodeIfPresent(String.self, forKey: .fastModel)
+            ?? c.decodeIfPresent(String.self, forKey: .fastModelSnake)
+            ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(preferred, forKey: .preferred)
+        try c.encode(fastModel, forKey: .fastModel)
+    }
 }
 
 struct HFCachedModel: Equatable {
@@ -122,19 +152,37 @@ struct MIVFallbackRow: View {
     @ObservedObject var service: CoreService
     @State private var error: String?
     var body: some View {
+        let ids = Set(
+            service.libraryRows.map(\.apiID)
+            + service.models.map(\.id)
+            + [service.fallbackPolicy.preferred, service.fallbackPolicy.fastModel]
+        ).subtracting([""]).sorted()
         Row(label: "模型回退", sublabel: "推理请求指定的模型未加载时，路由到已加载的模型。", warning: error) {
-            RowSwitch(isOn: Binding(get: { service.fallbackPolicy.enabled },
-                                    set: { save(.init(enabled: $0, preferred: service.fallbackPolicy.preferred)) }))
+            RowSwitch(isOn: Binding(
+                get: { service.fallbackPolicy.enabled },
+                set: { save(.init(enabled: $0, preferred: service.fallbackPolicy.preferred, fastModel: service.fallbackPolicy.fastModel)) }
+            ))
         }
         if service.fallbackPolicy.enabled {
             Row(label: "优先回退模型", sublabel: "优先模型不可用时，按加载顺序选择首个可用模型。") {
-                let ids = Set(service.libraryRows.map(\.apiID) + service.models.map(\.id) + [service.fallbackPolicy.preferred]).subtracting([""])
-                Picker("优先回退模型", selection: Binding(get: { service.fallbackPolicy.preferred },
-                                                  set: { save(.init(enabled: true, preferred: $0)) })) {
+                Picker("优先回退模型", selection: Binding(
+                    get: { service.fallbackPolicy.preferred },
+                    set: { save(.init(enabled: true, preferred: $0, fastModel: service.fallbackPolicy.fastModel)) }
+                )) {
                     Text("按加载顺序").tag("")
-                    ForEach(ids.sorted(), id: \.self) { Text($0).tag($0) }
+                    ForEach(ids, id: \.self) { Text($0).tag($0) }
                 }.labelsHidden().frame(maxWidth: 190)
             }
+        }
+        Row(label: "快速辅助模型（Haiku / Mini / Fast 分流）",
+            sublabel: "同时加载主模型与小模型时，匹配 *haiku*、*mini*、*fast*、*small* 的辅助请求自动路由至该快模型。") {
+            Picker("快速辅助模型", selection: Binding(
+                get: { service.fallbackPolicy.fastModel },
+                set: { save(.init(enabled: service.fallbackPolicy.enabled, preferred: service.fallbackPolicy.preferred, fastModel: $0)) }
+            )) {
+                Text("不单独分流").tag("")
+                ForEach(ids, id: \.self) { Text($0).tag($0) }
+            }.labelsHidden().frame(maxWidth: 190)
         }
     }
     private func save(_ value: MIVFallbackPolicy) {

@@ -247,6 +247,8 @@ public:
     ++buffer_count_;
     buffer_bytes_ += bytes;
     peak_buffer_bytes_ = std::max(peak_buffer_bytes_, buffer_bytes_);
+    allocated_bytes_.store(buffer_bytes_ + heap_bytes_,
+                           std::memory_order_release);
   }
 
   void remove_buffer(std::uint64_t bytes) {
@@ -256,6 +258,8 @@ public:
     }
     --buffer_count_;
     buffer_bytes_ -= bytes;
+    allocated_bytes_.store(buffer_bytes_ + heap_bytes_,
+                           std::memory_order_release);
   }
 
   void add_heap(std::uint64_t bytes) {
@@ -263,6 +267,8 @@ public:
     ++heap_count_;
     heap_bytes_ += bytes;
     peak_heap_bytes_ = std::max(peak_heap_bytes_, heap_bytes_);
+    allocated_bytes_.store(buffer_bytes_ + heap_bytes_,
+                           std::memory_order_release);
   }
 
   void remove_heap(std::uint64_t bytes) {
@@ -272,6 +278,12 @@ public:
     }
     --heap_count_;
     heap_bytes_ -= bytes;
+    allocated_bytes_.store(buffer_bytes_ + heap_bytes_,
+                           std::memory_order_release);
+  }
+
+  [[nodiscard]] std::uint64_t allocated_bytes() const noexcept {
+    return allocated_bytes_.load(std::memory_order_acquire);
   }
 
   void record_upload(std::uint64_t bytes) {
@@ -302,6 +314,7 @@ private:
   std::uint64_t peak_heap_bytes_ = 0;
   std::uint64_t upload_count_ = 0;
   std::uint64_t uploaded_bytes_ = 0;
+  std::atomic<std::uint64_t> allocated_bytes_{0};
 };
 
 struct LibraryEntry {
@@ -939,6 +952,11 @@ const MetalCapabilities &MetalContext::capabilities() const {
 
 std::uint64_t MetalContext::current_allocated_bytes() const {
   return static_cast<std::uint64_t>(impl_->state->device.currentAllocatedSize);
+}
+std::uint64_t MetalContext::context_allocated_bytes() const noexcept {
+  return impl_ && impl_->state && impl_->state->ledger
+             ? impl_->state->ledger->allocated_bytes()
+             : 0;
 }
 std::weak_ptr<void> MetalContext::diagnostic_owner_lifetime() const {
   return impl_->state;

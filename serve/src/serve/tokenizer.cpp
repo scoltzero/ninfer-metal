@@ -737,21 +737,38 @@ load_byte_token_ids(const std::unordered_map<std::string, int> &token_to_id) {
   return ids;
 }
 
+constexpr std::size_t kCancelCheckByteStride = 16U * 1024U;
+
+inline void check_cancelled(const std::function<bool()> *is_cancelled) {
+  if (is_cancelled != nullptr && (*is_cancelled)()) {
+    throw RequestCancelledException();
+  }
+}
+
 bool append_normalized_bpe_ids(
     std::vector<int> &ids, std::string_view normalized,
     const BpePipeline &pipeline, const TokenBytesMap &whole_tokens,
     const BpeMergeTable &merge_rules,
     const std::array<int, 256> &byte_token_ids, std::size_t max_tokens,
     BpeScratch &scratch, std::vector<std::size_t> *token_ends = nullptr,
-    std::vector<BpeWordEnd> *word_ends = nullptr) {
+    std::vector<BpeWordEnd> *word_ends = nullptr,
+    const std::function<bool()> *is_cancelled = nullptr) {
   if (normalized.empty()) {
     return true;
   }
   if (ids.size() == max_tokens) {
     return false;
   }
+  check_cancelled(is_cancelled);
 
+  std::size_t next_cancel_check = kCancelCheckByteStride;
   for (std::size_t begin = 0; begin < normalized.size();) {
+    if (is_cancelled != nullptr && begin >= next_cancel_check) {
+      if ((*is_cancelled)()) {
+        throw RequestCancelledException();
+      }
+      next_cancel_check = begin + kCancelCheckByteStride;
+    }
     const std::size_t end = dispatch_word_end(pipeline.split, normalized, begin);
     const std::string_view word(normalized.data() + begin, end - begin);
     if (pipeline.ignore_merges) {
@@ -876,7 +893,8 @@ bool append_ordinary_text(
     const BpePipeline &pipeline, const TokenBytesMap &whole_tokens,
     const BpeMergeTable &merge_rules,
     const std::array<int, 256> &byte_token_ids, std::size_t max_tokens,
-    BpeScratch &scratch) {
+    BpeScratch &scratch,
+    const std::function<bool()> *is_cancelled = nullptr) {
   const std::size_t token_base = encoded.input_ids.size();
   if (text.empty()) {
     for (const IndexedByteBoundary boundary : boundaries) {
@@ -885,6 +903,7 @@ bool append_ordinary_text(
     }
     return true;
   }
+  check_cancelled(is_cancelled);
 
   const std::string nfc =
       pipeline.normalize_nfc ? uni::normalize_nfc(text) : std::string{};
@@ -904,7 +923,7 @@ bool append_ordinary_text(
           encoded.input_ids, normalized, pipeline, whole_tokens, merge_rules,
           byte_token_ids, max_tokens, scratch,
           has_internal_boundary ? &token_ends : nullptr,
-          has_internal_boundary ? &word_ends : nullptr)) {
+          has_internal_boundary ? &word_ends : nullptr, is_cancelled)) {
     return false;
   }
   const std::size_t token_end = encoded.input_ids.size();
@@ -1063,13 +1082,18 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
 
 std::vector<int> Tokenizer::encode(std::string_view text,
                                    EncodeOptions options) const {
-  BoundaryEncodedText encoded = encode_with_boundaries(text, {}, options);
+  BoundaryEncodedText encoded =
+      encode_with_boundaries(text, {}, std::move(options));
   return std::move(encoded.input_ids);
 }
 
 BoundaryEncodedText Tokenizer::encode_with_boundaries(
     std::string_view text, std::span<const std::size_t> byte_boundaries,
     EncodeOptions options, std::span<const ByteSpan> literal_spans) const {
+  const std::function<bool()> *is_cancelled =
+      options.is_cancelled ? &options.is_cancelled : nullptr;
+  check_cancelled(is_cancelled);
+
   std::size_t previous_end = 0;
   for (const auto span : literal_spans) {
     if (span.begin < previous_end || span.begin >= span.end ||
@@ -1114,7 +1138,7 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
         std::span<const IndexedByteBoundary>(boundaries)
             .subspan(boundary_cursor, request_end - boundary_cursor),
         pipeline_, whole_token_ids_, bpe_merge_rules_, byte_token_ids_,
-        options.max_tokens, scratch);
+        options.max_tokens, scratch, is_cancelled);
     boundary_cursor = request_end;
     return complete;
   };
@@ -1126,7 +1150,12 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
 
   std::size_t ordinary_begin = 0;
   std::size_t pos = 0;
+  std::size_t next_scan_cancel_check = kCancelCheckByteStride;
   while (pos < text.size()) {
+    if (is_cancelled != nullptr && pos >= next_scan_cancel_check) {
+      check_cancelled(is_cancelled);
+      next_scan_cancel_check = pos + kCancelCheckByteStride;
+    }
     const AddedToken *match_token = nullptr;
     const auto &candidates =
         added_token_candidates_[static_cast<unsigned char>(text[pos])];

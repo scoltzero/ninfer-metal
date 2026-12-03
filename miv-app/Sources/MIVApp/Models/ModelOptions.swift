@@ -408,7 +408,6 @@ private let mivPresetTransientKVRopeKeys: [String] = [
     "actkv_lrfu_decay",
     "kvmem_disk_gb",
     "kvmem_recall_top_pages",
-    "rolling_prefix_cache",
     "rope_yarn_factor",
     "rope_yarn_original_max_position_embeddings",
     "rope_yarn_beta_fast",

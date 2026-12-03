@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import urllib.parse
 
 # Model tools can write progress to stdout. Reserve the original descriptor
 # for JSON so Python and native extension diagnostics cannot corrupt a response.
@@ -15,6 +16,67 @@ os.dup2(2, 1)
 from omlx.admin.hf_downloader import HFDownloader
 from omlx.admin.ms_downloader import MSDownloader, MS_SDK_AVAILABLE
 from omlx.settings import get_system_memory
+
+
+def _parse_server_endpoint(address: str) -> tuple[str, int]:
+    raw = (address or "").strip()
+    if not raw:
+        return ("127.0.0.1", 8080)
+    if "://" not in raw:
+        raw = "http://" + raw
+    parsed = urllib.parse.urlparse(raw)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 8080)
+    return (host, int(port))
+
+
+def _build_models_status_map(params: dict, selected_model: str) -> dict[str, dict]:
+    status_map: dict[str, dict] = {}
+    raw_meta = params.get("models_metadata")
+    if isinstance(raw_meta, list):
+        for item in raw_meta:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "").strip()
+            if not mid:
+                continue
+            entry: dict = {
+                "id": mid,
+                "model_type": item.get("model_type") or "llm",
+            }
+            ctx = item.get("max_context_window") or item.get("context_window")
+            if isinstance(ctx, int) and ctx > 0:
+                entry["max_context_window"] = ctx
+            max_tok = item.get("max_tokens") or item.get("max_output_tokens")
+            if isinstance(max_tok, int) and max_tok > 0:
+                entry["max_tokens"] = max_tok
+            levels = item.get("reasoning_levels") or item.get("reasoning_efforts")
+            if isinstance(levels, list):
+                entry["reasoning_levels"] = [str(x) for x in levels if str(x)]
+            if "reasoning" in item and item["reasoning"] is not None:
+                entry["reasoning"] = bool(item["reasoning"])
+            elif entry.get("reasoning_levels"):
+                entry["reasoning"] = True
+            status_map[mid] = entry
+
+    catalog = params.get("catalog") or [selected_model]
+    for name in catalog:
+        mid = str(name or "").strip()
+        if not mid or mid in status_map:
+            continue
+        entry = {"id": mid, "model_type": params.get("model_type") or "llm"}
+        if mid == selected_model:
+            if isinstance(params.get("context_window"), int) and params["context_window"] > 0:
+                entry["max_context_window"] = params["context_window"]
+            if isinstance(params.get("max_tokens"), int) and params["max_tokens"] > 0:
+                entry["max_tokens"] = params["max_tokens"]
+            if isinstance(params.get("reasoning_levels"), list):
+                entry["reasoning_levels"] = [str(x) for x in params["reasoning_levels"] if str(x)]
+            if params.get("reasoning") is not None:
+                entry["reasoning"] = bool(params["reasoning"])
+        status_map[mid] = entry
+
+    return status_map
 
 
 class Workspace:
@@ -29,7 +91,6 @@ class Workspace:
         self.roots = [str(self.root)]
         self.quantizer = None
         self.uploader = None
-        self.relays = {}
         self.profiles = tempfile.TemporaryDirectory(prefix="miv-connections-")
 
     async def call(self, action, params):
@@ -39,29 +100,51 @@ class Workspace:
             return {key: {"installed": value.is_installed(), "hint": value.install_hint}
                     for key, value in INTEGRATIONS.items()}
         if group == "integrations" and op == "prepare":
-            from bridge import Relay
             from omlx.integrations import get_integration
             tool, model = params["tool"], params["model"]
-            if get_integration(tool) is None or not model: raise ValueError("请选择客户端和模型。")
-            aliases = tuple(("claude-"+tier, params[tier+"_model"]) for tier in ("opus","sonnet","haiku")
-                            if tool == "claude_desktop" and params.get(tier+"_model"))
-            handle = (params["address"], params.get("api_key", ""), model, aliases)
-            if handle not in self.relays:
-                relay = Relay(*handle)
-                await relay.start()
-                self.relays[handle] = relay
-            relay = self.relays[handle]
-            relay.available_models = set(params.get("catalog", [model]))
-            # Connection profile contains only a random per-session relay credential.
-            identity = hashlib.sha256((relay.key + json.dumps({k:v for k,v in params.items() if k != "api_key"},sort_keys=True)).encode()).hexdigest()[:16]
+            if get_integration(tool) is None or not model:
+                raise ValueError("请选择客户端和模型。")
+            host, port = _parse_server_endpoint(params.get("address", ""))
+            api_key = params.get("api_key") or ""
+            status_map = _build_models_status_map(params, model)
+
+            identity_payload = {
+                k: v for k, v in params.items() if k != "api_key"
+            }
+            identity = hashlib.sha256(
+                (f"{host}:{port}:" + json.dumps(identity_payload, sort_keys=True)).encode()
+            ).hexdigest()[:16]
             profile = Path(self.profiles.name) / (tool + "-" + identity + ".json")
-            fields = {k:v for k,v in params.items() if k in {"tools_profile","context_window","opus_model","sonnet_model","haiku_model"} and v}
-            fields["models_status_map"] = {name: {"model_type":"llm"} for name in relay.available_models}
-            fields.update(tool=tool,host="127.0.0.1",port=relay.port,api_key=relay.key,model=model,default_model=model)
+
+            allowed_keys = {
+                "tools_profile",
+                "context_window",
+                "max_tokens",
+                "model_type",
+                "reasoning",
+                "opus_model",
+                "sonnet_model",
+                "haiku_model",
+                "cross_session",
+            }
+            fields = {k: v for k, v in params.items() if k in allowed_keys and v is not None and v != ""}
+            extra_args = params.get("extra_args")
+            if isinstance(extra_args, list) and extra_args:
+                fields["extra_args"] = [str(x) for x in extra_args]
+            fields["models_status_map"] = status_map
+            fields.update(
+                tool=tool,
+                host=host,
+                port=port,
+                api_key=api_key,
+                model=model,
+                default_model=model,
+            )
             fd, scratch = tempfile.mkstemp(dir=self.profiles.name)
-            with os.fdopen(fd,"w") as out: json.dump(fields,out)
-            os.replace(scratch,profile)
-            return {"profile":str(profile)}
+            with os.fdopen(fd, "w") as out:
+                json.dump(fields, out)
+            os.replace(scratch, profile)
+            return {"profile": str(profile)}
         if group in {"hf", "ms"}:
             manager = self.hf if group == "hf" else self.ms
             if op == "status":
@@ -193,7 +276,6 @@ class Workspace:
         raise ValueError("任务不存在或当前状态不允许此操作。")
 
     async def close(self):
-        await asyncio.gather(*(relay.close() for relay in self.relays.values()))
         self.profiles.cleanup()
         await asyncio.gather(*(m.shutdown() for m in (self.hf,self.ms,self.quantizer,self.uploader) if m),
                              return_exceptions=True)

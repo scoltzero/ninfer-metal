@@ -80,8 +80,8 @@ std::string_view prefill_chunk_policy_id(SamplingContract contract) {
 std::size_t prefill_next_chunk(std::size_t position, std::size_t total, SamplingContract contract) {
   (void)sampling_contract_name(contract);
   if (position >= total) throw std::invalid_argument("prefill position outside prompt");
-  const auto room = contract == SamplingContract::PositionCoupledV1 ? 1024-position%1024 : 1024;
-  return std::min(room,total-position);
+  const auto room = (position % 1024U != 0U) ? (1024U - (position % 1024U)) : 1024U;
+  return std::min(room, total - position);
 }
 std::size_t prefill_next_uncontended_chunk(std::size_t position, std::size_t total, SamplingContract contract, std::size_t max_chunk_tokens) {
   (void)sampling_contract_name(contract);
@@ -91,13 +91,13 @@ std::size_t prefill_next_uncontended_chunk(std::size_t position, std::size_t tot
     return std::min(prefill_next_chunk(position, total, contract), cap);
   }
   const std::size_t rem = total - position;
-  const bool aligned =
-      (contract != SamplingContract::PositionCoupledV1 ||
-       (position % 1024 == 0));
-  if (max_chunk_tokens >= 4096 && rem >= 4096 && aligned) {
+  if (position % 1024U != 0U) {
+    return std::min(rem, 1024U - (position % 1024U));
+  }
+  if (max_chunk_tokens >= 4096 && rem >= 4096) {
     return 4096;
   }
-  if (rem >= 2048 && aligned) {
+  if (rem >= 2048) {
     return 2048;
   }
   return prefill_next_chunk(position, total, contract);

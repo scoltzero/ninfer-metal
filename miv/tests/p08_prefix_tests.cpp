@@ -55,10 +55,15 @@ LoadOptions options(const std::filesystem::path &fixtures,
   const auto root = fixtures / "affine";
   value.model_dir = (root / "source").string();
   value.max_context = 1024;
+  value.prefix_cache_nvme_spill = false;
+  value.prefix_cache_persist_on_shutdown = false;
   value.path_overrides["artifact"] = (root / "model.omlxm5").string();
   value.path_overrides["qwen_ar_metallib"] =
       (libraries / "omlx_m5_qwen_ar.metallib").string();
-  if (cache) value.path_overrides["prefix_cache_bytes"] = "67108864";
+  if (cache) {
+    value.path_overrides["prefix_cache_bytes"] = "67108864";
+    value.path_overrides["rolling_prefix_cache"] = "off";
+  }
   return value;
 }
 void page_restore(const MetalContext &context) {
@@ -828,12 +833,13 @@ void multiturn_engine_tests(const std::filesystem::path &fixtures,
     o.max_context = 2048;
     o.max_concurrency = max_conc;
     o.sampling_contract = "position_coupled_v1";
+    o.prefix_cache_nvme_spill = false;
+    o.prefix_cache_persist_on_shutdown = false;
     o.path_overrides["artifact"] = (root / "model.omlxm5").string();
     o.path_overrides["kernel_directory"] = libraries.string();
     if (cache)
       o.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
-    if (rolling)
-      o.path_overrides["rolling_prefix_cache"] = "on";
+    o.path_overrides["rolling_prefix_cache"] = rolling ? "on" : "off";
     if (max_conc > 1)
       o.path_overrides["batch_mode"] = "on";
     if (dflash_mode) {
@@ -848,7 +854,7 @@ void multiturn_engine_tests(const std::filesystem::path &fixtures,
     return o;
   };
 
-  // Verify rolling_prefix_cache execution identity isolation + env var fallback.
+  // Verify rolling_prefix_cache default-on behavior, identity isolation, and env var override.
   {
     auto non_rolling = Engine::create(make_opts(true, false, false, 1));
     auto explicit_rolling = Engine::create(make_opts(true, true, false, 1));
@@ -859,26 +865,33 @@ void multiturn_engine_tests(const std::filesystem::path &fixtures,
     const char *prev_env = std::getenv("OMLX_M5_ROLLING_PREFIX_CACHE");
     const std::optional<std::string> saved_env =
         prev_env ? std::optional<std::string>(prev_env) : std::nullopt;
-    setenv("OMLX_M5_ROLLING_PREFIX_CACHE", "1", 1);
-    auto env_rolling = Engine::create(make_opts(true, false, false, 1));
-    auto explicit_off_opts = make_opts(true, false, false, 1);
-    explicit_off_opts.path_overrides["rolling_prefix_cache"] = "off";
-    auto explicit_off = Engine::create(explicit_off_opts);
+    unsetenv("OMLX_M5_ROLLING_PREFIX_CACHE");
+    auto unset_opts = make_opts(true, false, false, 1);
+    unset_opts.path_overrides.erase("rolling_prefix_cache");
+    auto default_rolling = Engine::create(unset_opts);
+
+    setenv("OMLX_M5_ROLLING_PREFIX_CACHE", "0", 1);
+    auto env_off = Engine::create(unset_opts);
+    auto explicit_on = Engine::create(make_opts(true, true, false, 1));
     if (saved_env.has_value())
       setenv("OMLX_M5_ROLLING_PREFIX_CACHE", saved_env->c_str(), 1);
     else
       unsetenv("OMLX_M5_ROLLING_PREFIX_CACHE");
 
-    require(env_rolling->stats().execution_identity_id ==
+    require(default_rolling->stats().execution_identity_id ==
                 explicit_rolling->stats().execution_identity_id,
-            "P08 OMLX_M5_ROLLING_PREFIX_CACHE=1 env fallback did not activate");
-    require(explicit_off->stats().execution_identity_id ==
+            "P08 unset rolling_prefix_cache did not default to rolling when prefix_cache_bytes > 0");
+    require(env_off->stats().execution_identity_id ==
                 non_rolling->stats().execution_identity_id,
-            "P08 explicit rolling_prefix_cache=off did not override env var");
+            "P08 OMLX_M5_ROLLING_PREFIX_CACHE=0 env fallback did not disable rolling");
+    require(explicit_on->stats().execution_identity_id ==
+                explicit_rolling->stats().execution_identity_id,
+            "P08 explicit rolling_prefix_cache=on did not override env var 0");
     non_rolling->shutdown();
     explicit_rolling->shutdown();
-    env_rolling->shutdown();
-    explicit_off->shutdown();
+    default_rolling->shutdown();
+    env_off->shutdown();
+    explicit_on->shutdown();
   }
 
   // (a) 10-turn B=1 short chat (PositionCoupledV1 + rolling_prefix_cache="on",

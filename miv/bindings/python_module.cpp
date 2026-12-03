@@ -23,6 +23,10 @@ NB_MODULE(omlx_m5_native, module) {
   using omlx::m5::PrefillAneMode;
   using omlx::m5::PrefillAttentionMode;
   using omlx::m5::PrefillLinearMode;
+  using omlx::m5::PrefixCheckpointKind;
+  using omlx::m5::PrefixCheckpointTarget;
+  using omlx::m5::PromptLookupMode;
+  using omlx::m5::RequestPriority;
   using omlx::m5::RequestStats;
   using omlx::m5::SamplingSpec;
   using omlx::m5::SpeculativeBackend;
@@ -35,6 +39,7 @@ NB_MODULE(omlx_m5_native, module) {
   module.doc() = "Native and fake backends for the oMLX M5 runtime";
 
   nb::enum_<EventKind>(module, "EventKind")
+      .value("STARTED", EventKind::started)
       .value("TOKENS", EventKind::tokens)
       .value("FINISHED", EventKind::finished)
       .value("ABORTED", EventKind::aborted)
@@ -45,6 +50,28 @@ NB_MODULE(omlx_m5_native, module) {
       .value("MTP", SpeculativeBackend::mtp)
       .value("DFLASH", SpeculativeBackend::dflash)
       .value("DFLASH2", SpeculativeBackend::dflash2);
+
+  nb::enum_<PromptLookupMode>(module, "PromptLookupMode")
+      .value("OFF", PromptLookupMode::Off)
+      .value("AUTO", PromptLookupMode::Auto)
+      .value("ON", PromptLookupMode::On);
+
+  nb::enum_<PrefixCheckpointKind>(module, "PrefixCheckpointKind")
+      .value("SHARED_PINNED", PrefixCheckpointKind::SharedPinned)
+      .value("SESSION_ANCHOR", PrefixCheckpointKind::SessionAnchor)
+      .value("PRE_GEN_HISTORY", PrefixCheckpointKind::PreGenHistory)
+      .value("POST_DECODE", PrefixCheckpointKind::PostDecode);
+
+  nb::enum_<RequestPriority>(module, "RequestPriority")
+      .value("INTERACTIVE", RequestPriority::Interactive)
+      .value("NORMAL", RequestPriority::Normal)
+      .value("BACKGROUND", RequestPriority::Background);
+
+  nb::class_<PrefixCheckpointTarget>(module, "PrefixCheckpointTarget")
+      .def(nb::init<>())
+      .def_rw("token_offset", &PrefixCheckpointTarget::token_offset)
+      .def_rw("kind", &PrefixCheckpointTarget::kind)
+      .def_rw("pin", &PrefixCheckpointTarget::pin);
 
   nb::enum_<PrefillLinearMode>(module, "PrefillLinearMode")
       .value("BFLOAT16", PrefillLinearMode::BFloat16)
@@ -64,7 +91,8 @@ NB_MODULE(omlx_m5_native, module) {
   nb::class_<SpeculativeOptions>(module, "SpeculativeOptions")
       .def(nb::init<>())
       .def_rw("backend", &SpeculativeOptions::backend)
-      .def_rw("draft_tokens", &SpeculativeOptions::draft_tokens);
+      .def_rw("draft_tokens", &SpeculativeOptions::draft_tokens)
+      .def_rw("prompt_lookup", &SpeculativeOptions::prompt_lookup);
 
   nb::class_<LoadOptions>(module, "LoadOptions")
       .def(nb::init<>())
@@ -114,14 +142,22 @@ NB_MODULE(omlx_m5_native, module) {
       .def_rw("sampling", &SubmitRequest::sampling)
       .def_rw("stop_token_seqs", &SubmitRequest::stop_token_seqs)
       .def_rw("pin_prefix", &SubmitRequest::pin_prefix)
-      .def_rw("thinking_budget", &SubmitRequest::thinking_budget);
+      .def_rw("thinking_budget", &SubmitRequest::thinking_budget)
+      .def_rw("emit_started_event", &SubmitRequest::emit_started_event)
+      .def_rw("priority", &SubmitRequest::priority)
+      .def_rw("session_id", &SubmitRequest::session_id)
+      .def_rw("session_id_hash", &SubmitRequest::session_id_hash)
+      .def_rw("checkpoint_targets", &SubmitRequest::checkpoint_targets);
 
   nb::class_<RequestStats>(module, "RequestStats")
       .def_ro("prefix_restored_tokens", &RequestStats::prefix_restored_tokens)
       .def_ro("spec_rounds", &RequestStats::spec_rounds)
       .def_ro("ar_steps", &RequestStats::ar_steps)
       .def_ro("decode_mode", &RequestStats::decode_mode)
-      .def_ro("fallback_reason", &RequestStats::fallback_reason);
+      .def_ro("fallback_reason", &RequestStats::fallback_reason)
+      .def_ro("prefix_created_tokens", &RequestStats::prefix_created_tokens)
+      .def_ro("matched_checkpoint_kind",
+              &RequestStats::matched_checkpoint_kind);
 
   nb::class_<TokenEvent>(module, "TokenEvent")
       .def_ro("request_id", &TokenEvent::request_id)
@@ -307,6 +343,8 @@ NB_MODULE(omlx_m5_native, module) {
       .def("submit", &Engine::submit, "request"_a,
            nb::call_guard<nb::gil_scoped_release>())
       .def("cancel", &Engine::cancel, "request_id"_a,
+           nb::call_guard<nb::gil_scoped_release>())
+      .def("stop_generation", &Engine::stop_generation, "request_id"_a,
            nb::call_guard<nb::gil_scoped_release>())
       .def(
           "poll_events",

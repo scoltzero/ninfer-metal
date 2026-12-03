@@ -62,6 +62,15 @@ struct MIVServerScreen: View {
     @State private var isSaving = false
     @State private var showResetNotice = false
 
+    // TOML Import / Validate / Export
+    @State private var importedTOMLPath = ""
+    @State private var importedTOMLText = ""
+    @State private var tomlValidation: ServeTOMLValidationResult?
+    @State private var isValidatingTOML = false
+    @State private var isExportingTOML = false
+    @State private var isDropTargeted = false
+    @State private var tomlNotice: String?
+
     init(service: CoreService) {
         self.service = service
         let s = service.settings
@@ -235,6 +244,9 @@ struct MIVServerScreen: View {
                     CodeChip(value: effectiveBaseEndpoint + "/metrics")
                 }
             }
+
+            // MARK: TOML Configuration Import / Validate / Export
+            tomlManagementSection
 
             if startup.mode == .managed {
                 // MARK: Default Profile
@@ -627,6 +639,205 @@ struct MIVServerScreen: View {
         }
     }
 
+    // MARK: - TOML Import / Validate / Export Card
+
+    @ViewBuilder
+    private var tomlManagementSection: some View {
+        SectionHeader(
+            "TOML 配置管理",
+            subtitle: "拖拽或选择 .toml 在线校验模型窗口与 UMA 预算（/v1/config/validate-toml），或一键导出当前 ninfer-metal.toml。"
+        )
+        ListGroup {
+            Row(
+                label: "导入并校验 TOML",
+                sublabel: importedTOMLPath.isEmpty
+                    ? "支持拖拽 .toml 文件至此卡片，或点击浏览选择文件进行无副作用预检。"
+                    : importedTOMLPath
+            ) {
+                HStack(spacing: 6) {
+                    Button(isValidatingTOML ? "校验中…" : "选择 .toml…") {
+                        chooseAndValidateTOMLFile()
+                    }
+                    .buttonStyle(.omlx(.normal, size: .small))
+                    .disabled(isValidatingTOML)
+
+                    if let v = tomlValidation, v.valid, startup.mode == .managed {
+                        Button("确认应用") {
+                            Task { await applyValidatedTOML() }
+                        }
+                        .buttonStyle(.omlx(.primary, size: .small))
+                        .disabled(isSaving)
+                    }
+                }
+            }
+
+            Row(
+                label: "导出当前生效配置",
+                sublabel: "从 /v1/config/toml 导出完整 [server]、[engine]、[speculative] 与 [[models]] 配置。",
+                isLast: tomlValidation == nil && tomlNotice == nil
+            ) {
+                HStack(spacing: 6) {
+                    Button("复制 TOML") {
+                        Task { await copyCurrentTOML() }
+                    }
+                    .buttonStyle(.omlx(.normal, size: .small))
+                    .disabled(isExportingTOML)
+
+                    Button(isExportingTOML ? "导出中…" : "导出 ninfer-metal.toml…") {
+                        Task { await saveCurrentTOMLToFile() }
+                    }
+                    .buttonStyle(.omlx(.normal, size: .small))
+                    .disabled(isExportingTOML)
+                }
+            }
+
+            if tomlValidation != nil || tomlNotice != nil {
+                FreeRow(isLast: true) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let tomlNotice {
+                            Text(tomlNotice)
+                                .font(.omlxText(11.5))
+                                .foregroundStyle(theme.textSecondary)
+                        }
+                        if let v = tomlValidation {
+                            if v.valid {
+                                HStack(spacing: 8) {
+                                    StatusPill(status: .custom(color: theme.greenDot, label: "校验通过 · \(v.models.count) 个模型", fillBg: true))
+                                    if let estGB = v.estimatedMemoryGB, estGB > 0 {
+                                        StatusPill(status: .custom(
+                                            color: theme.accent,
+                                            label: String(format: "UMA 预算预估 %.1f GB", estGB),
+                                            fillBg: true
+                                        ))
+                                    }
+                                    Spacer()
+                                }
+                                ForEach(v.models) { m in
+                                    HStack(spacing: 8) {
+                                        Text(m.id)
+                                            .font(.omlxMono(12, weight: .medium))
+                                            .foregroundStyle(theme.text)
+                                        Text("ctx \(HarnessConfigGenerator.formatContextTokens(m.maxContext)) · \(m.kvDtype) · conc \(m.maxConcurrency)")
+                                            .font(.omlxMono(11))
+                                            .foregroundStyle(theme.textSecondary)
+                                        if !m.reasoningEfforts.isEmpty {
+                                            Text("thinking: \(m.reasoningEfforts.joined(separator: "/"))")
+                                                .font(.omlxMono(10.5))
+                                                .foregroundStyle(theme.accent)
+                                        }
+                                        Spacer()
+                                    }
+                                }
+                            } else {
+                                let locInfo: String = {
+                                    var parts: [String] = []
+                                    if let line = v.errorLine { parts.append("第 \(line) 行") }
+                                    if let field = v.errorField, !field.isEmpty { parts.append("字段 \(field)") }
+                                    return parts.isEmpty ? "" : "（\(parts.joined(separator: " · "))）"
+                                }()
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "xmark.octagon.fill")
+                                        .foregroundStyle(theme.redDot)
+                                    Text("TOML 校验失败\(locInfo)：\(v.errorMessage ?? "未知语法错误")")
+                                        .font(.omlxText(11.5))
+                                        .foregroundStyle(theme.redDot)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: theme.cornerRadius, style: .continuous)
+                .strokeBorder(isDropTargeted ? theme.accent : Color.clear, lineWidth: 1.5)
+        )
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            guard let first = providers.first else { return false }
+            _ = first.loadObject(ofClass: URL.self) { url, _ in
+                guard let url, url.pathExtension.lowercased() == "toml" else { return }
+                Task { @MainActor in
+                    await loadAndValidateTOML(at: url)
+                }
+            }
+            return true
+        }
+    }
+
+    private func chooseAndValidateTOMLFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "toml") ?? .plainText]
+        if panel.runModal() == .OK, let url = panel.url {
+            Task { await loadAndValidateTOML(at: url) }
+        }
+    }
+
+    private func loadAndValidateTOML(at url: URL) async {
+        isValidatingTOML = true
+        tomlNotice = nil
+        defer { isValidatingTOML = false }
+        do {
+            let content = try String(contentsOf: url, encoding: .utf8)
+            importedTOMLPath = url.path
+            importedTOMLText = content
+            tomlValidation = try await service.validateServeTOML(
+                content,
+                baseDirectory: url.deletingLastPathComponent().path
+            )
+        } catch {
+            tomlValidation = ServeTOMLValidationResult(
+                valid: false,
+                errorMessage: error.localizedDescription,
+                errorLine: nil,
+                errorField: nil,
+                estimatedMemoryGB: nil,
+                models: []
+            )
+        }
+    }
+
+    private func applyValidatedTOML() async {
+        guard !importedTOMLPath.isEmpty, tomlValidation?.valid == true else { return }
+        startup.configPath = importedTOMLPath
+        await applySettings()
+        if lastError == nil {
+            tomlNotice = "已应用 TOML 配置文件：\(importedTOMLPath)"
+        }
+    }
+
+    private func copyCurrentTOML() async {
+        isExportingTOML = true
+        defer { isExportingTOML = false }
+        do {
+            let text = try await service.exportServeTOML()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            tomlNotice = "已将当前 ninfer-metal.toml 复制到剪贴板。"
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    private func saveCurrentTOMLToFile() async {
+        isExportingTOML = true
+        defer { isExportingTOML = false }
+        do {
+            let text = try await service.exportServeTOML()
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "ninfer-metal.toml"
+            panel.canCreateDirectories = true
+            if panel.runModal() == .OK, let dest = panel.url {
+                try Data(text.utf8).write(to: dest, options: .atomic)
+                tomlNotice = "已导出配置文件至 \(dest.path)"
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
     private func resetToDefaults() {
         hostChoice = "127.0.0.1"
         startup.allowLAN = false
@@ -876,6 +1087,7 @@ struct MIVPerformanceScreen: View {
     @State private var memoryGuardCustomCeilingText: String
     @State private var idleTimeoutText: String
     @State private var modelFallback: Bool
+    @State private var fastModelChoice: String
 
     // Cache
     @State private var cacheEnabled: Bool
@@ -901,6 +1113,7 @@ struct MIVPerformanceScreen: View {
         _memoryGuardCustomCeilingText = State(initialValue: s.memoryGuardCustomCeilingGb.map { String(format: "%.0f", $0) } ?? "")
         _idleTimeoutText = State(initialValue: s.idleTimeoutSeconds.map(String.init) ?? "")
         _modelFallback = State(initialValue: service.fallbackPolicy.enabled)
+        _fastModelChoice = State(initialValue: service.fallbackPolicy.fastModel)
 
         _cacheEnabled = State(initialValue: s.prefixEnabled ?? true)
         _hotCacheMaxSize = State(initialValue: s.hotCacheMaxSize)
@@ -976,6 +1189,7 @@ struct MIVPerformanceScreen: View {
         let idleVal = Int(idleTimeoutText.trimmingCharacters(in: .whitespaces))
         if (idleVal == 0 ? nil : idleVal) != s.idleTimeoutSeconds { return true }
         if modelFallback != service.fallbackPolicy.enabled { return true }
+        if fastModelChoice != service.fallbackPolicy.fastModel { return true }
         if cacheEnabled != (s.prefixEnabled ?? true) { return true }
         if hotCacheMaxSize.trimmingCharacters(in: .whitespaces) != s.hotCacheMaxSize { return true }
         if initialCacheBlocksText.trimmingCharacters(in: .whitespaces) != s.initialCacheBlocks { return true }
@@ -1133,10 +1347,25 @@ struct MIVPerformanceScreen: View {
                 Row(
                     label: String(localized: "performance.memory.model_fallback", defaultValue: "Model Fallback"),
                     sublabel: String(localized: "performance.memory.model_fallback.sub",
-                                     defaultValue: "When the requested model isn't loaded, route to any loaded model instead of 404."),
-                    isLast: true
+                                     defaultValue: "When the requested model isn't loaded, route to any loaded model instead of 404.")
                 ) {
                     RowSwitch(isOn: $modelFallback)
+                }
+                Row(
+                    label: "快速辅助模型（Haiku / Mini / Fast 分流）",
+                    sublabel: "同时加载主模型与小模型时，模型名含 haiku / mini / fast / small 的辅助请求自动路由至该快模型并享 Interactive 优先级。",
+                    isLast: true
+                ) {
+                    let candidateIDs = Set(
+                        service.libraryRows.map(\.apiID)
+                        + service.models.map(\.id)
+                        + [fastModelChoice]
+                    ).subtracting([""]).sorted()
+                    Popup(
+                        selection: $fastModelChoice,
+                        width: .controlMedium,
+                        options: [("", "不单独分流")] + candidateIDs.map { ($0, $0) }
+                    )
                 }
             }
 
@@ -1212,6 +1441,7 @@ struct MIVPerformanceScreen: View {
         memoryGuardCustomCeilingText = ""
         idleTimeoutText = ""
         modelFallback = false
+        fastModelChoice = ""
         cacheEnabled = true
         hotCacheMaxSize = "4GB"
         initialCacheBlocksText = ""
@@ -1264,7 +1494,11 @@ struct MIVPerformanceScreen: View {
             nextPrefs.prefixBudget = parsedHot
             nextPrefs.initialCacheBlocks = initialCacheBlocksText.trimmingCharacters(in: .whitespaces)
 
-            try service.setFallbackPolicy(.init(enabled: modelFallback, preferred: service.fallbackPolicy.preferred))
+            try service.setFallbackPolicy(.init(
+                enabled: modelFallback,
+                preferred: service.fallbackPolicy.preferred,
+                fastModel: fastModelChoice
+            ))
 
             var nextCore = service.settings
             nextCore.maxConcurrency = conc

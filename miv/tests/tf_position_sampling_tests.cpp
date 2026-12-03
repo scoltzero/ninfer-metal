@@ -37,7 +37,7 @@ Json batch(const std::filesystem::path &libs,U32 vocab,U32 rows) {
   for(U32 r=0;r<rows;++r)check(reordered.tokens[r]==result.tokens[rows-1-r],"keyed row order changed draw");
   permuted[0].valid=0;auto masked=sampler.sample(permuted);for(U32 r=1;r<rows;++r)check(masked.tokens[r]==reordered.tokens[r],"inactive row consumed another RNG");
   auto invalid=opts[0];invalid.temperature=-1;denied([&]{(void)sampler.sample(std::span(&invalid,1));});
-  invalid=opts[0];invalid.temperature=1;invalid.top_k=0;denied([&]{(void)sampler.sample(std::span(&invalid,1));});
+  invalid=opts[0];invalid.temperature=1;invalid.top_k=257;denied([&]{(void)sampler.sample(std::span(&invalid,1));});
   invalid=opts[0];invalid.top_p=1.1f;denied([&]{(void)sampler.sample(std::span(&invalid,1));});
   invalid=opts[0];invalid.purpose=123;denied([&]{(void)sampler.sample(std::span(&invalid,1));});
   shuffled[0]=0x7fc0;gpu.write(std::as_bytes(std::span(shuffled)));permuted[0].valid=1;

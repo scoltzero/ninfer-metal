@@ -23,6 +23,12 @@ public:
                                         const EmitTokens &emit_tokens) override;
   [[nodiscard]] std::unique_ptr<BackendTask>
   start(SubmitRequest, std::shared_ptr<std::atomic<bool>>, EmitTokens) override;
+  [[nodiscard]] std::unique_ptr<BackendTask>
+  start(SubmitRequest, std::shared_ptr<std::atomic<bool>>,
+        std::shared_ptr<std::atomic<std::uint8_t>>, EmitTokens) override;
+  [[nodiscard]] WaitingPrefixMatch acquire_waiting_prefix_lease(
+      std::span<const std::int32_t> prompt_tokens) override;
+  void release_waiting_prefix_lease(std::uint64_t entry_id) noexcept override;
   [[nodiscard]] bool batch_enabled() const override;
   [[nodiscard]] std::vector<std::optional<ExecutionResult>>
   advance_batch(std::span<BackendTask *const>) override;

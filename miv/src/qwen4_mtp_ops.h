@@ -799,20 +799,18 @@ void q4_moe_fallback(Encoder &e, Ref input, U32 rows, bool dynamic,
   proj(moe_down, get("product"), get("expert_output"), h, f, true);
 }
 
-// Include the completed QSA block bank and only the unfinished raw-key tail.
-// Future speculative writes are beyond this logical frontier.
+// Include the completed QSA block bank and the full 64-token raw-key ring so
+// non-64-aligned MTP frontiers never wrap across the end of idx_raw.
 std::vector<Ref> mtp_frontier_refs(U32 position) const {
   std::vector<Ref> out{
       {get("pending_trunk_normed").buffer, 0, U64(trunk_width()) * 2}};
   if (refs.contains("idx_raw")) {
     const U32 ratio = config.indexer_compress_ratio,
               d = config.indexer_head_dim;
-    const U32 blocks = position / ratio, tail = position % ratio;
+    const U32 blocks = position / ratio;
     if (blocks)
       out.push_back({get("idx_pool").buffer, 0, U64(blocks) * d * 2});
-    if (tail)
-      out.push_back({get("idx_raw").buffer, U64((position - tail) & 63U) * d * 2,
-                     U64(tail) * d * 2});
+    out.push_back({get("idx_raw").buffer, 0, get("idx_raw").bytes});
   }
   return out;
 }

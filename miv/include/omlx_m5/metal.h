@@ -426,6 +426,7 @@ public:
 
   [[nodiscard]] const MetalCapabilities &capabilities() const;
   [[nodiscard]] std::uint64_t current_allocated_bytes() const;
+  [[nodiscard]] std::uint64_t context_allocated_bytes() const noexcept;
   // Test-only ownership probe; does not retain the registry or expose data.
   [[nodiscard]] std::weak_ptr<void> diagnostic_owner_lifetime() const;
   [[nodiscard]] MetalBuffer make_buffer(std::uint64_t length) const;

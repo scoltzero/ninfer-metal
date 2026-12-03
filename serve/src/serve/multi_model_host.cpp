@@ -98,6 +98,157 @@ std::string read_file_contents(const std::filesystem::path &path,
   return out.str();
 }
 
+std::optional<nlohmann::json>
+try_read_model_config_json(const std::filesystem::path &model_dir) noexcept {
+  try {
+    const std::string raw = read_file_contents(model_dir / "config.json", false);
+    if (raw.empty()) {
+      return std::nullopt;
+    }
+    auto parsed = nlohmann::json::parse(raw, nullptr, false);
+    if (!parsed.is_object()) {
+      return std::nullopt;
+    }
+    if (parsed.contains("text_config") && parsed.at("text_config").is_object()) {
+      return parsed.at("text_config");
+    }
+    return parsed;
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+std::uint32_t read_positive_u32(const nlohmann::json &obj,
+                                const char *key) noexcept {
+  const auto it = obj.find(key);
+  if (it == obj.end() || !it->is_number_integer()) {
+    return 0U;
+  }
+  const auto v = it->get<std::int64_t>();
+  return v > 0 ? static_cast<std::uint32_t>(v) : 0U;
+}
+
+ModelScaleProfile
+estimate_model_scale_profile(const std::filesystem::path &model_dir,
+                             std::uint64_t artifact_bytes) noexcept {
+  constexpr std::uint64_t kGiB = 1ULL << 30;
+  ModelScaleProfile profile{};
+  profile.resident_weight_bytes = artifact_bytes;
+  profile.active_weight_bytes_per_step = artifact_bytes;
+  profile.fair_share_weight = 1.0;
+
+  if (const auto cfg = try_read_model_config_json(model_dir)) {
+    std::uint32_t num_experts = read_positive_u32(*cfg, "num_experts");
+    if (num_experts == 0U) {
+      num_experts = read_positive_u32(*cfg, "n_routed_experts");
+    }
+    const std::uint32_t top_k = read_positive_u32(*cfg, "num_experts_per_tok");
+    if (num_experts > 1U && top_k > 0U && artifact_bytes > 0ULL) {
+      const double active_frac = std::clamp(
+          (static_cast<double>(top_k) / static_cast<double>(num_experts)) * 1.5 +
+              0.12,
+          0.15, 1.0);
+      profile.active_weight_bytes_per_step = static_cast<std::uint64_t>(
+          static_cast<double>(artifact_bytes) * active_frac);
+    }
+  }
+
+  if (artifact_bytes > 0ULL && artifact_bytes < 8ULL * kGiB) {
+    profile.target_slice_ms = 22.0;
+  } else if (artifact_bytes <= 25ULL * kGiB) {
+    profile.target_slice_ms = 35.0;
+  } else {
+    profile.target_slice_ms = 45.0;
+  }
+  return profile;
+}
+
+double estimate_prefix_cache_weight(const std::filesystem::path &model_dir,
+                                    std::string_view kv_dtype,
+                                    std::int32_t max_concurrency,
+                                    std::uint64_t artifact_bytes) noexcept {
+  const double slots = static_cast<double>(std::max<std::int32_t>(1, max_concurrency));
+  const double elem_bytes =
+      (kv_dtype == "affine4_g128") ? 0.5625 : 2.0; // bf16=2B, affine4~0.5625B
+
+  if (const auto cfg = try_read_model_config_json(model_dir)) {
+    const std::uint32_t layers = read_positive_u32(*cfg, "num_hidden_layers");
+    std::uint32_t kv_heads = read_positive_u32(*cfg, "num_key_value_heads");
+    const std::uint32_t attn_heads =
+        read_positive_u32(*cfg, "num_attention_heads");
+    if (kv_heads == 0U) {
+      kv_heads = attn_heads;
+    }
+    std::uint32_t head_dim = read_positive_u32(*cfg, "head_dim");
+    if (head_dim == 0U && attn_heads > 0U) {
+      const std::uint32_t hidden = read_positive_u32(*cfg, "hidden_size");
+      if (hidden > 0U) {
+        head_dim = hidden / attn_heads;
+      }
+    }
+    if (layers > 0U && kv_heads > 0U && head_dim > 0U) {
+      std::uint32_t full_layers = layers;
+      if (const auto lt = cfg->find("layer_types");
+          lt != cfg->end() && lt->is_array() && !lt->empty()) {
+        std::uint32_t count = 0U;
+        for (const auto &entry : *lt) {
+          if (entry.is_string() &&
+              entry.get<std::string>() == "full_attention") {
+            ++count;
+          }
+        }
+        if (count > 0U) {
+          full_layers = count;
+        }
+      } else if (const std::uint32_t interval =
+                     read_positive_u32(*cfg, "full_attention_interval");
+                 interval > 1U) {
+        full_layers = std::max<std::uint32_t>(1U, layers / interval);
+      }
+      // 64 tokens * 2 (K+V) * full_layers * kv_heads * head_dim * elem_bytes * slots
+      const double kv_page_bytes =
+          64.0 * 2.0 * static_cast<double>(full_layers) *
+          static_cast<double>(kv_heads) * static_cast<double>(head_dim) *
+          elem_bytes;
+      const double weight = (kv_page_bytes / (1024.0 * 1024.0)) * slots;
+      if (std::isfinite(weight) && weight > 0.0) {
+        return weight;
+      }
+    }
+  }
+
+  const double gib =
+      std::max(1.0, static_cast<double>(artifact_bytes) /
+                        static_cast<double>(1ULL << 30));
+  return gib * slots;
+}
+
+bool scheduler_hint_equals(const SchedulerHint &a,
+                           const SchedulerHint &b) noexcept {
+  return a.gpu_contended == b.gpu_contended &&
+         a.active_models == b.active_models &&
+         a.max_prefill_chunk_tokens == b.max_prefill_chunk_tokens &&
+         std::abs(a.target_gpu_slice_ms - b.target_gpu_slice_ms) < 1e-6 &&
+         std::abs(a.fair_share_weight - b.fair_share_weight) < 1e-6;
+}
+
+std::uint32_t contended_prefill_chunk_cap(const ModelScaleProfile &profile) noexcept {
+  constexpr std::uint64_t kGiB = 1ULL << 30;
+  if (profile.resident_weight_bytes > 0ULL &&
+      profile.resident_weight_bytes < 8ULL * kGiB) {
+    return 1024U;
+  }
+  // Sparse MoE models with large total weight but small active weight per step
+  // benefit from >=1024 chunks to amortize expert routing.
+  if (profile.resident_weight_bytes > 25ULL * kGiB &&
+      profile.active_weight_bytes_per_step > 0ULL &&
+      profile.active_weight_bytes_per_step * 2ULL <
+          profile.resident_weight_bytes) {
+    return 1024U;
+  }
+  return 512U;
+}
+
 } // namespace
 
 std::uint64_t detect_physical_memory_bytes() noexcept {
@@ -145,9 +296,84 @@ std::uint64_t default_uma_memory_budget_bytes() noexcept {
 MultiModelHost::MultiModelHost(std::uint64_t total_memory_budget_bytes)
     : total_memory_budget_bytes_(total_memory_budget_bytes > 0
                                      ? total_memory_budget_bytes
-                                     : default_uma_memory_budget_bytes()) {}
+                                     : default_uma_memory_budget_bytes()),
+      gpu_arbiter_(std::make_shared<GpuExecutionArbiter>()) {}
 
 MultiModelHost::~MultiModelHost() { stop_all(); }
+
+void MultiModelHost::set_shared_prefix_cache_budget_gb(double global_gb) noexcept {
+  const double sanitized =
+      (std::isfinite(global_gb) && global_gb > 0.0) ? global_gb : 0.0;
+  shared_prefix_cache_budget_gb_.store(sanitized, std::memory_order_relaxed);
+}
+
+double MultiModelHost::resolve_effective_prefix_cache_gb(
+    const ModelServeConfig &model_cfg,
+    std::span<const ModelServeConfig> planned_models) const {
+  if (model_cfg.prefix_cache_gb_explicit &&
+      model_cfg.prefix_cache_gb.has_value()) {
+    return *model_cfg.prefix_cache_gb;
+  }
+  double global_gb =
+      shared_prefix_cache_budget_gb_.load(std::memory_order_relaxed);
+  if (global_gb <= 0.0 && model_cfg.prefix_cache_gb.has_value()) {
+    global_gb = *model_cfg.prefix_cache_gb;
+  }
+  if (!std::isfinite(global_gb) || global_gb <= 0.0) {
+    return 0.0;
+  }
+
+  const std::string self_id = resolve_model_id(model_cfg);
+  const std::filesystem::path self_dir(expand_user_path(model_cfg.model_dir));
+  const std::uint64_t self_artifact_bytes =
+      estimate_model_artifact_bytes(self_dir, model_cfg.artifact);
+  const double self_weight = estimate_prefix_cache_weight(
+      self_dir, model_cfg.kv_dtype, model_cfg.max_concurrency,
+      self_artifact_bytes);
+
+  double total_weight = self_weight;
+  std::unordered_map<std::string, bool> counted_ids;
+  counted_ids.emplace(self_id, true);
+
+  {
+    std::lock_guard lock(models_mutex_);
+    for (const auto &m : model_order_) {
+      if (m == nullptr || m->id == self_id) {
+        continue;
+      }
+      counted_ids.emplace(m->id, true);
+      const auto mit = prefix_cache_meta_.find(m->id);
+      if (mit != prefix_cache_meta_.end()) {
+        if (!mit->second.explicit_gb) {
+          total_weight += std::max(0.01, mit->second.weight);
+        }
+      } else {
+        total_weight += static_cast<double>(std::max<std::int32_t>(1, m->max_concurrency));
+      }
+    }
+  }
+
+  for (const auto &planned : planned_models) {
+    if (planned.prefix_cache_gb_explicit) {
+      continue;
+    }
+    const std::string pid = resolve_model_id(planned);
+    if (counted_ids.contains(pid)) {
+      continue;
+    }
+    counted_ids.emplace(pid, true);
+    const std::filesystem::path pdir(expand_user_path(planned.model_dir));
+    const std::uint64_t partifact =
+        estimate_model_artifact_bytes(pdir, planned.artifact);
+    total_weight += estimate_prefix_cache_weight(
+        pdir, planned.kv_dtype, planned.max_concurrency, partifact);
+  }
+
+  if (total_weight <= 0.0) {
+    return global_gb;
+  }
+  return global_gb * (self_weight / total_weight);
+}
 
 std::uint64_t MultiModelHost::total_resident_memory_bytes() const {
   std::vector<std::shared_ptr<ModelInstance>> snapshot = models();
@@ -183,6 +409,10 @@ std::uint64_t MultiModelHost::trim_idle_caches(std::uint64_t target_free_bytes) 
         (target_free_bytes > total_freed) ? (target_free_bytes - total_freed) : 0;
     try {
       const auto report = m->router->trim_cache(need);
+      if (report.resident_bytes > 0) {
+        std::lock_guard lock(models_mutex_);
+        m->allocated_budget_bytes = report.resident_bytes;
+      }
       total_freed += report.freed_bytes;
     } catch (...) {
       // Best-effort trim across heterogeneous providers.
@@ -202,7 +432,12 @@ MultiModelHost::trim_model_cache(std::string_view model_id,
     throw std::invalid_argument("unknown model id for trim_cache: " +
                                 std::string(model_id));
   }
-  return model->router->trim_cache(target_free_bytes);
+  auto report = model->router->trim_cache(target_free_bytes);
+  if (report.resident_bytes > 0) {
+    std::lock_guard lock(models_mutex_);
+    model->allocated_budget_bytes = report.resident_bytes;
+  }
+  return report;
 }
 
 std::uint64_t
@@ -295,6 +530,26 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
           resolution.resolved_artifact_path;
     }
 
+    const ModelScaleProfile scale_profile =
+        estimate_model_scale_profile(model_dir, initial_est_bytes);
+    const double prefix_cache_weight = estimate_prefix_cache_weight(
+        model_dir, load_options.kv_dtype, load_options.max_concurrency,
+        initial_est_bytes);
+    const double effective_prefix_cache_gb =
+        resolve_effective_prefix_cache_gb(model_cfg);
+    if (!model_cfg.prefix_cache_gb_explicit &&
+        effective_prefix_cache_gb > 0.0) {
+      const auto bytes = static_cast<std::uint64_t>(
+          effective_prefix_cache_gb * static_cast<double>(1ULL << 30));
+      load_options.path_overrides["prefix_cache_bytes"] = std::to_string(bytes);
+    }
+    load_options.prefix_cache_nvme_spill = model_cfg.prefix_cache_nvme_spill;
+    load_options.prefix_cache_persist_on_shutdown =
+        model_cfg.prefix_cache_persist_on_shutdown;
+    if (!resolution.use_sidecar) {
+      load_options.gpu_arbiter = gpu_arbiter_;
+    }
+
     const std::uint64_t budget_bytes = compute_model_load_budget(model_cfg);
     load_options.memory_budget_bytes = budget_bytes;
 
@@ -384,7 +639,17 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
     inst.configured_ane_mode = effective_load_prefill_ane_mode(load_options);
     inst.configured_kv_accel_mode = load_options.kv_accel_mode;
     inst.configured_rope_scaling_mode = load_options.rope_scaling_mode;
+    inst.max_output_tokens = model_cfg.max_output_tokens;
+    inst.thinking_effort_budgets = model_cfg.thinking_effort_budgets;
+    inst.scale_profile = scale_profile;
     auto added = add_model(std::move(inst));
+    {
+      std::lock_guard lock(models_mutex_);
+      prefix_cache_meta_[model_id] = PrefixCacheShareMeta{
+          .explicit_gb = model_cfg.prefix_cache_gb_explicit,
+          .weight = prefix_cache_weight,
+      };
+    }
     clear_transition_state(model_id);
     emit_load_progress_stderr(ModelTransitionState{
         .id = model_id,
@@ -528,15 +793,19 @@ void MultiModelHost::update_contention_hints() {
   }
 
   const auto snapshot = models();
-  std::size_t active_models = 0;
+  std::uint32_t router_active_models = 0;
   for (const auto &m : snapshot) {
     if (m != nullptr && m->router != nullptr && m->router->is_running() &&
         m->router->active_requests() > 0) {
-      ++active_models;
+      ++router_active_models;
     }
   }
 
-  const bool contended = (active_models >= 2);
+  const std::uint32_t arbiter_active =
+      gpu_arbiter_ != nullptr ? gpu_arbiter_->active_model_count() : 0U;
+  const std::uint32_t effective_active =
+      std::max(router_active_models, arbiter_active);
+  const bool contended = (effective_active >= 2U);
   const bool prev_contended =
       gpu_contended_.exchange(contended, std::memory_order_acq_rel);
   if (prev_contended != contended) {
@@ -555,12 +824,21 @@ void MultiModelHost::update_contention_hints() {
       std::lock_guard mlock(models_mutex_);
       last_activity_epoch_s_[m->id] = now_s;
     }
-    const bool desired = contended && model_active;
-    const bool prev = last_contended_hint_[m->id];
-    if (desired != prev) {
-      last_contended_hint_[m->id] = desired;
+    const bool desired_contended = contended && model_active;
+    SchedulerHint hint{};
+    hint.gpu_contended = desired_contended;
+    hint.active_models = std::max<std::uint32_t>(1U, effective_active);
+    hint.target_gpu_slice_ms = m->scale_profile.target_slice_ms;
+    hint.max_prefill_chunk_tokens =
+        desired_contended ? contended_prefill_chunk_cap(m->scale_profile) : 0U;
+    hint.fair_share_weight = m->scale_profile.fair_share_weight;
+
+    const auto prev_it = last_scheduler_hint_.find(m->id);
+    if (prev_it == last_scheduler_hint_.end() ||
+        !scheduler_hint_equals(prev_it->second, hint)) {
+      last_scheduler_hint_[m->id] = hint;
       try {
-        m->router->set_scheduler_hint(SchedulerHint{.gpu_contended = desired});
+        m->router->set_scheduler_hint(hint);
       } catch (...) {
         // Ignore transient hint errors if backend is closing.
       }
@@ -600,6 +878,7 @@ bool MultiModelHost::unload_model(std::string_view model_id, bool force) {
       }
     }
     last_activity_epoch_s_.erase(victim->id);
+    prefix_cache_meta_.erase(victim->id);
     std::erase(model_order_, victim);
   }
   if (victim->router != nullptr) {
@@ -608,10 +887,11 @@ bool MultiModelHost::unload_model(std::string_view model_id, bool force) {
   }
   {
     std::lock_guard coord_lock(coord_mutex_);
-    last_contended_hint_.erase(victim->id);
+    last_scheduler_hint_.erase(victim->id);
   }
   const std::string unloaded_id = victim->id;
   victim.reset();
+  update_contention_hints();
   std::cerr << "[ninfer-metal-serve] Unloaded model '" << unloaded_id << "'\n";
   return true;
 }

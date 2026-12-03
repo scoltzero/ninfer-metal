@@ -1,5 +1,6 @@
 #pragma once
 
+#include "omlx_m5/gpu_arbiter.h"
 #include "serve/chat_template.h"
 #include "serve/config.h"
 #include "serve/engine_router.h"
@@ -10,9 +11,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -52,6 +55,9 @@ struct ModelInstance {
   std::optional<PrefillAneMode> configured_ane_mode;
   std::optional<KvAccelMode> configured_kv_accel_mode;
   std::optional<RopeScalingMode> configured_rope_scaling_mode;
+  std::int32_t max_output_tokens = 0;
+  std::map<std::string, std::int32_t> thinking_effort_budgets;
+  ModelScaleProfile scale_profile{};
 };
 
 // Queries total physical RAM via sysctl hw.memsize on Apple Silicon.
@@ -120,9 +126,23 @@ public:
   [[nodiscard]] std::uint64_t contention_transitions() const noexcept {
     return contention_transitions_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] std::shared_ptr<const omlx::m5::GpuExecutionArbiter>
+  gpu_arbiter() const noexcept {
+    return gpu_arbiter_;
+  }
 
-  // Recomputes active model count and dispatches set_scheduler_hint(true/false)
-  // to backends as contention begins/ends.
+  // Configures the server-wide shared prefix cache budget (GiB) distributed
+  // proportionally across loaded models without an explicit per-model setting.
+  void set_shared_prefix_cache_budget_gb(double global_gb) noexcept;
+  [[nodiscard]] double shared_prefix_cache_budget_gb() const noexcept {
+    return shared_prefix_cache_budget_gb_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] double resolve_effective_prefix_cache_gb(
+      const ModelServeConfig &model_cfg,
+      std::span<const ModelServeConfig> planned_models = {}) const;
+
+  // Recomputes active model count and dispatches SchedulerHint updates to
+  // backends as cross-model contention begins/changes/ends.
   void update_contention_hints();
 
   // Unloads a resident model cleanly, releasing its EngineRouter and GPU memory.
@@ -169,11 +189,19 @@ private:
   void lifecycle_worker_loop();
   void idle_reaper_loop();
 
+  struct PrefixCacheShareMeta {
+    bool explicit_gb = false;
+    double weight = 1.0;
+  };
+
   std::uint64_t total_memory_budget_bytes_ = 0;
+  std::shared_ptr<omlx::m5::GpuExecutionArbiter> gpu_arbiter_;
+  std::atomic<double> shared_prefix_cache_budget_gb_{0.0};
 
   mutable std::mutex models_mutex_;
   std::unordered_map<std::string, std::shared_ptr<ModelInstance>> models_by_id_;
   std::unordered_map<std::string, std::int64_t> last_activity_epoch_s_;
+  std::unordered_map<std::string, PrefixCacheShareMeta> prefix_cache_meta_;
   std::vector<std::shared_ptr<ModelInstance>> model_order_;
 
   mutable std::mutex transitions_mutex_;
@@ -186,7 +214,7 @@ private:
   std::thread lifecycle_thread_;
 
   std::mutex coord_mutex_;
-  std::unordered_map<std::string, bool> last_contended_hint_;
+  std::unordered_map<std::string, SchedulerHint> last_scheduler_hint_;
   std::atomic<bool> gpu_contended_{false};
   std::atomic<std::uint64_t> contention_transitions_{0};
   std::atomic<bool> stopping_{false};

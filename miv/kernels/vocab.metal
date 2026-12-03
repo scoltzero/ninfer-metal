@@ -23,6 +23,8 @@ struct SamplingParams {
   ulong seed;
   ulong stream;
   ulong absolute_position;
+  float min_p;
+  uint reserved;
 };
 
 inline uint vocab_affine_code(device const uchar *base,
@@ -402,13 +404,16 @@ inline void sample_logits_parallel(device const bfloat *logits,
     return;
   }
 
-  const uint top_k = min(sp.top_k, 64u);
+  const uint top_k =
+      (sp.top_k == 0u) ? min(sp.vocabulary, 256u)
+                       : min(sp.top_k, min(sp.vocabulary, 256u));
   if (top_k == 0) {
     if (thread_index == 0) {
       *out_token = 0xffffffffu;
     }
     return;
   }
+  uint extracted_k = top_k;
   if (top_k == 1) {
     float v0 = -INFINITY;
     uint i0 = sp.vocabulary;
@@ -455,6 +460,16 @@ inline void sample_logits_parallel(device const bfloat *logits,
       } else {
         vocab_reduce_argmax_256(v0, i0, sp.vocabulary, lane, sg, sg_max, sg_idx,
                                 &top_values[step], &top_indices[step]);
+        if (top_indices[step] >= sp.vocabulary || !isfinite(top_values[step])) {
+          extracted_k = step;
+          break;
+        }
+        if (sp.top_p >= 1.0f && sp.min_p > 0.0f &&
+            exp((top_values[step] - top_values[0]) / sp.temperature) <
+                sp.min_p - 2e-4f) {
+          extracted_k = step;
+          break;
+        }
       }
       const float win_v = top_values[step];
       const uint win_i = top_indices[step];
@@ -502,11 +517,11 @@ inline void sample_logits_parallel(device const bfloat *logits,
     *out_token = sp.vocabulary;
     return;
   }
-  float probabilities[64];
+  float probabilities[256];
   float total = 0.0f;
   const float max_logit = top_values[0];
   uint valid_count = 0;
-  for (uint index = 0; index < top_k; ++index) {
+  for (uint index = 0; index < extracted_k; ++index) {
     if (top_indices[index] >= sp.vocabulary || !isfinite(top_values[index])) {
       break;
     }
@@ -527,6 +542,17 @@ inline void sample_logits_parallel(device const bfloat *logits,
       retained = index + 1;
       break;
     }
+  }
+  if (sp.min_p > 0.0f) {
+    uint min_p_keep = 1u;
+    for (uint index = 1u; index < retained; ++index) {
+      if (probabilities[index] >= sp.min_p) {
+        min_p_keep = index + 1u;
+      } else {
+        break;
+      }
+    }
+    retained = min(retained, min_p_keep);
   }
   float retained_total = 0.0f;
   for (uint index = 0; index < retained; ++index) {
@@ -559,8 +585,8 @@ kernel void omlx_m5_sample_logits(device const bfloat *logits [[buffer(0)]],
   threadgroup uint sg_idx[8];
   threadgroup uint sg_bad[8];
   threadgroup uint any_bad;
-  threadgroup float top_values[64];
-  threadgroup uint top_indices[64];
+  threadgroup float top_values[256];
+  threadgroup uint top_indices[256];
   sample_logits_parallel(logits, selected_token, params, thread_index, lane, sg,
                          sg_max, sg_idx, sg_bad, &any_bad, top_values,
                          top_indices);
@@ -578,8 +604,8 @@ kernel void omlx_m5_sample_logits_feed(
   threadgroup uint sg_idx[8];
   threadgroup uint sg_bad[8];
   threadgroup uint any_bad;
-  threadgroup float top_values[64];
-  threadgroup uint top_indices[64];
+  threadgroup float top_values[256];
+  threadgroup uint top_indices[256];
   sample_logits_parallel(logits, selected_token, params, thread_index, lane, sg,
                          sg_max, sg_idx, sg_bad, &any_bad, top_values,
                          top_indices);
@@ -629,8 +655,8 @@ kernel void omlx_m5_sample_logits_batched(
   threadgroup uint sg_idx[8];
   threadgroup uint sg_bad[8];
   threadgroup uint any_bad;
-  threadgroup float top_values[64];
-  threadgroup uint top_indices[64];
+  threadgroup float top_values[256];
+  threadgroup uint top_indices[256];
   sample_logits_parallel(logits, selected_token + row, batch.sampling[row],
                          thread_index, lane, sg, sg_max, sg_idx, sg_bad,
                          &any_bad, top_values, top_indices);
@@ -749,9 +775,11 @@ inline void sample_logits_stage2_impl(
     }
     return;
   }
-  const uint top_k = min(sp.top_k, 64u);
-  if (sp.temperature <= 0.0f || top_k == 1u) {
-    if (sp.temperature > 0.0f && top_k == 0u) {
+  const uint eff_k =
+      (sp.top_k == 0u) ? min(sp.vocabulary, 256u)
+                       : min(sp.top_k, min(sp.vocabulary, 256u));
+  if (sp.temperature <= 0.0f || eff_k <= 1u) {
+    if (sp.temperature > 0.0f && eff_k == 0u) {
       if (tid == 0u) {
         *out_token = 0xffffffffu;
       }
@@ -818,8 +846,8 @@ kernel void omlx_m5_sample_logits_stage2(
   threadgroup uint sg_idx[8];
   threadgroup uint sg_bad[8];
   threadgroup uint any_bad;
-  threadgroup float top_values[64];
-  threadgroup uint top_indices[64];
+  threadgroup float top_values[256];
+  threadgroup uint top_indices[256];
   sample_logits_stage2_impl(logits, parts, selected_token, params, thread_index,
                             lane, sg, sg_max, sg_idx, sg_bad, &any_bad,
                             top_values, top_indices);
@@ -839,8 +867,8 @@ kernel void omlx_m5_sample_logits_feed_stage2(
   threadgroup uint sg_idx[8];
   threadgroup uint sg_bad[8];
   threadgroup uint any_bad;
-  threadgroup float top_values[64];
-  threadgroup uint top_indices[64];
+  threadgroup float top_values[256];
+  threadgroup uint top_indices[256];
   sample_logits_stage2_impl(logits, parts, selected_token, params, thread_index,
                             lane, sg, sg_max, sg_idx, sg_bad, &any_bad,
                             top_values, top_indices);

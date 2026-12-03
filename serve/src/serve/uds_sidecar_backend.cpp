@@ -186,6 +186,9 @@ std::string_view speculative_backend_to_string(SpeculativeBackend backend) {
 }
 
 EventKind parse_event_kind(std::string_view kind) {
+  if (kind == "started") {
+    return EventKind::started;
+  }
   if (kind == "tokens") {
     return EventKind::tokens;
   }
@@ -852,7 +855,7 @@ struct UdsSidecarBackend::Impl {
   }
 
   void record_event_locked(TokenEvent ev) {
-    if (ev.kind != EventKind::tokens) {
+    if (ev.kind != EventKind::tokens && ev.kind != EventKind::started) {
       if (active_request_ids.erase(ev.request_id) == 0) {
         early_terminal_request_ids.insert(ev.request_id);
       }

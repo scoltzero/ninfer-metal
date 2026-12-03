@@ -29,8 +29,15 @@ struct NvmeKvTierConfig {
   // Number of background async I/O worker threads.
   std::uint32_t io_threads = 2;
   // When false (default), shutdown deletes this instance's files cleanly so no
-  // orphans remain on disk.
+  // orphans remain on disk. When true, session checkpoints persist as
+  // content-addressed `psess_<scoped_key>.kvsc` files indexed by atomic
+  // `manifest.v2.bin` across server restarts.
   bool persist_on_shutdown = false;
+  // Optional model digest used to scope persistent caches into a deterministic
+  // per-model subdirectory (`<disk_path>/<model_digest_16>` or
+  // `~/Library/Caches/miv/kvmem/<model_digest_16>`). Empty preserves legacy
+  // flat directory placement for backward compatibility.
+  std::string model_digest;
 };
 
 struct NvmeSessionCheckpointData {
@@ -58,6 +65,29 @@ struct NvmeSessionCheckpointData {
   std::vector<std::byte> anchor_logits;     // Optional BF16 anchor logits
   std::vector<std::byte> user_metadata;     // Optional caller metadata
   std::vector<std::uint32_t> kv_page_rope_positions;
+  // Multi-frontier metadata persisted in v2 header + manifest.v2.bin.
+  std::uint64_t session_id_hash = 0;
+  std::uint8_t checkpoint_kind = 1; // PrefixCheckpointKind::SessionAnchor
+  bool pinned = false;
+};
+
+struct NvmePersistedSessionMeta {
+  std::uint64_t content_key = 0;
+  std::uint64_t scoped_key = 0;
+  std::uint64_t session_id_hash = 0;
+  std::uint8_t checkpoint_kind = 1;
+  bool pinned = false;
+  bool has_anchor_logits = false;
+  bool has_mtp = false;
+  RopeScalingMode rope_scaling_mode = RopeScalingMode::off;
+  double rope_yarn_factor = 1.0;
+  std::uint64_t disk_bytes = 0;
+  std::uint64_t last_access_unix_ms = 0;
+  std::uint32_t sampled_token = 0;
+  std::uint32_t header_crc32 = 0;
+  std::string compat_identity;
+  std::vector<std::uint32_t> prompt_tokens;
+  std::vector<std::byte> user_metadata;
 };
 
 struct NvmeKvTierStats {
@@ -75,6 +105,8 @@ struct NvmeKvTierStats {
   std::uint64_t page_recalls = 0;
   std::uint64_t session_restores = 0;
   bool nocache_enabled = false;
+  std::uint64_t stale_sessions_evicted = 0;
+  std::uint64_t persisted_sessions_loaded = 0;
 };
 
 // UMA-native 2-tier KV virtualization store (UMA MTLStorageModeShared <-> NVMe
@@ -94,9 +126,11 @@ public:
   NvmeKvTier &operator=(NvmeKvTier &&) = delete;
 
   [[nodiscard]] bool ready() const noexcept;
+  [[nodiscard]] bool persists_on_shutdown() const noexcept;
   [[nodiscard]] std::uint64_t quota_bytes() const noexcept;
   [[nodiscard]] const std::filesystem::path &root_dir() const noexcept;
   [[nodiscard]] const std::filesystem::path &page_file_path() const noexcept;
+  [[nodiscard]] std::filesystem::path manifest_file_path() const;
   [[nodiscard]] std::filesystem::path
   session_file_path(std::uint64_t session_key,
                     RopeScalingMode rope_mode = RopeScalingMode::off,
@@ -107,6 +141,24 @@ public:
   [[nodiscard]] static std::uint64_t
   scoped_session_key(std::uint64_t base_session_key, RopeScalingMode rope_mode,
                      double rope_yarn_factor) noexcept;
+
+  // Deterministic 64-bit content-addressed key over compatibility identity and
+  // prompt token sequence for cross-restart persisted checkpoints.
+  [[nodiscard]] static std::uint64_t
+  compute_content_session_key(std::string_view compat_identity,
+                              std::span<const std::uint32_t> tokens) noexcept;
+
+  // Startup metadata-only load of persisted sessions (`manifest.v2.bin` fast
+  // path with header-only `psess_*.kvsc` crash rebuild fallback). Unlinks stale
+  // files whose `compat_identity` mismatches `expected_compat_identity` when
+  // non-empty, enforces disk quota, and returns live metadata without reading
+  // KV/GDN/MTP payload blobs.
+  [[nodiscard]] std::vector<NvmePersistedSessionMeta>
+  load_persisted_index(std::string_view expected_compat_identity);
+
+  // Atomically persists `manifest.v2.bin` (`fsync` + `rename`) for all active
+  // persisted sessions. No-op returning true when `persist_on_shutdown` is false.
+  bool save_manifest();
 
   // Optional callback invoked when a cold page block is evicted by LRU or
   // invalidated due to CRC error so ActKvLiteManager can drop stale summaries.

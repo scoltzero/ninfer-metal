@@ -59,8 +59,10 @@ struct SampleParams {
   U32 vocabulary, top_k;
   float temperature, top_p;
   U64 seed, stream, absolute_position;
+  float min_p = 0.0F;
+  U32 reserved = 0;
 };
-static_assert(sizeof(SampleParams) == 40);
+static_assert(sizeof(SampleParams) == 48);
 
 inline U64 mul(U64 a, U64 b) {
   if (a && b > std::numeric_limits<U64>::max() / a)

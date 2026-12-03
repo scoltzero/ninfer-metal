@@ -1,14 +1,21 @@
+#include "serve/chat_template.h"
 #include "serve/config.h"
 #include "serve/http_server.h"
 #include "serve/multi_model_host.h"
 #include "serve/provider_registry.h"
+#include "serve/tokenizer.h"
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <cstdlib>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -17,6 +24,89 @@
 namespace {
 
 std::atomic<int> g_signal_pipe_write_fd{-1};
+
+std::optional<std::string>
+read_optional_text_file(const std::filesystem::path &path) {
+  std::ifstream in(path, std::ios::in | std::ios::binary);
+  if (!in.is_open()) {
+    return std::nullopt;
+  }
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+const char *thinking_mode_to_string(
+    omlx::m5::serve::ThinkingControlMode mode) noexcept {
+  switch (mode) {
+  case omlx::m5::serve::ThinkingControlMode::None:
+    return "none";
+  case omlx::m5::serve::ThinkingControlMode::TemplateNative:
+    return "template_native";
+  case omlx::m5::serve::ThinkingControlMode::BudgetSynthesized:
+    return "budget_synthesized";
+  }
+  return "none";
+}
+
+struct LightweightModelDescriptor {
+  std::int32_t native_max_position_embeddings = 0;
+  omlx::m5::serve::ThinkingCapabilities thinking;
+};
+
+LightweightModelDescriptor
+inspect_model_metadata_lightweight(const omlx::m5::serve::ModelServeConfig &m) {
+  LightweightModelDescriptor out;
+  if (m.model_dir.empty()) {
+    return out;
+  }
+  const std::filesystem::path model_dir(m.model_dir);
+  try {
+    if (const auto tok_json = read_optional_text_file(model_dir / "tokenizer.json");
+        tok_json.has_value() && !tok_json->empty()) {
+      const auto tok_cfg =
+          read_optional_text_file(model_dir / "tokenizer_config.json");
+      omlx::m5::serve::TokenizerResources res;
+      res.tokenizer_json = *tok_json;
+      if (tok_cfg.has_value()) {
+        res.tokenizer_config_json = *tok_cfg;
+      }
+      omlx::m5::serve::Tokenizer tokenizer(res);
+      const auto ct =
+          omlx::m5::serve::ChatTemplate::load(model_dir, tokenizer, m.chat_template);
+      out.native_max_position_embeddings = ct.metadata().max_position_embeddings;
+      out.thinking = ct.metadata().thinking;
+      return out;
+    }
+  } catch (...) {
+    // Fall back to config.json-only inspection below.
+  }
+
+  try {
+    if (const auto cfg_text = read_optional_text_file(model_dir / "config.json");
+        cfg_text.has_value() && !cfg_text->empty()) {
+      const auto cfg_json = nlohmann::json::parse(*cfg_text);
+      if (cfg_json.is_object()) {
+        if (cfg_json.contains("max_position_embeddings") &&
+            cfg_json.at("max_position_embeddings").is_number_integer()) {
+          out.native_max_position_embeddings =
+              cfg_json.at("max_position_embeddings").get<std::int32_t>();
+        }
+        if (cfg_json.contains("text_config") &&
+            cfg_json.at("text_config").is_object()) {
+          const auto &tc = cfg_json.at("text_config");
+          if (tc.contains("max_position_embeddings") &&
+              tc.at("max_position_embeddings").is_number_integer()) {
+            out.native_max_position_embeddings =
+                tc.at("max_position_embeddings").get<std::int32_t>();
+          }
+        }
+      }
+    }
+  } catch (...) {
+  }
+  return out;
+}
 
 extern "C" void handle_shutdown_signal(int /*signum*/) {
   const int fd = g_signal_pipe_write_fd.load(std::memory_order_relaxed);
@@ -99,10 +189,55 @@ int main(int argc, char **argv) {
         for (auto &[key, value] : engine.items()) {
           if (!value.is_string()) value = value.dump();
         }
-        list.push_back({{"engine", engine}, {"id", m.id}, {"directory", m.model_dir},
-                        {"max_context", m.max_context}, {"max_concurrency", m.max_concurrency},
-                        {"kv_dtype", m.kv_dtype}, {"spec_backend",
-                            omlx::m5::serve::spec_backend_name(m.spec_backend, m.spec_backend_auto)}});
+        const auto desc = inspect_model_metadata_lightweight(m);
+        const std::int32_t max_output_tokens =
+            m.max_output_tokens > 0
+                ? m.max_output_tokens
+                : std::min<std::int32_t>(
+                      32768, std::max<std::int32_t>(1, m.max_context / 2));
+        nlohmann::json reasoning_effort_obj = {
+            {"supported", desc.thinking.reasoning_effort.supported},
+            {"levels", desc.thinking.reasoning_effort.levels},
+            {"default", desc.thinking.reasoning_effort.default_level.empty()
+                            ? nlohmann::json(nullptr)
+                            : nlohmann::json(
+                                  desc.thinking.reasoning_effort.default_level)},
+        };
+        nlohmann::json thinking_obj = {
+            {"supported", desc.thinking.supported},
+            {"mode", thinking_mode_to_string(desc.thinking.mode)},
+            {"default_enabled", desc.thinking.default_enabled},
+            {"supports_thinking_budget", desc.thinking.supports_thinking_budget},
+            {"reasoning_effort", reasoning_effort_obj},
+        };
+        nlohmann::json capabilities_obj = {
+            {"tool_call", true},
+            {"structured_output", false},
+            {"json_object_best_effort", true},
+            {"stateful_responses", true},
+            {"prompt_caching", true},
+            {"zstd_compression", true},
+            {"thinking", thinking_obj},
+        };
+        list.push_back({
+            {"engine", engine},
+            {"id", m.id},
+            {"directory", m.model_dir},
+            {"max_context", m.max_context},
+            {"context_window", m.max_context},
+            {"context_length", m.max_context},
+            {"native_max_position_embeddings",
+             desc.native_max_position_embeddings},
+            {"max_output_tokens", max_output_tokens},
+            {"max_concurrency", m.max_concurrency},
+            {"kv_dtype", m.kv_dtype},
+            {"spec_backend",
+             omlx::m5::serve::spec_backend_name(m.spec_backend,
+                                                m.spec_backend_auto)},
+            {"thinking", std::move(thinking_obj)},
+            {"reasoning_efforts", desc.thinking.reasoning_effort.levels},
+            {"capabilities", std::move(capabilities_obj)},
+        });
       }
       std::cout << list.dump() << '\n';
       return 0;
@@ -139,6 +274,9 @@ int main(int argc, char **argv) {
     const std::uint64_t total_budget =
         omlx::m5::serve::resolve_total_memory_budget_bytes(config);
     auto host = std::make_shared<omlx::m5::serve::MultiModelHost>(total_budget);
+    if (config.prefix_cache_gb.has_value()) {
+      host->set_shared_prefix_cache_budget_gb(*config.prefix_cache_gb);
+    }
     const double budget_gib =
         static_cast<double>(host->total_memory_budget_bytes()) /
         static_cast<double>(1ULL << 30);
@@ -171,7 +309,14 @@ int main(int argc, char **argv) {
                          mcfg.rope_scaling_mode);
       }
       std::cerr << ")...\n";
-      auto inst = host->load_model(mcfg, registry);
+      auto effective_mcfg = mcfg;
+      if (!effective_mcfg.prefix_cache_gb_explicit &&
+          config.prefix_cache_gb.has_value() && model_configs.size() > 1) {
+        effective_mcfg.prefix_cache_gb =
+            host->resolve_effective_prefix_cache_gb(effective_mcfg,
+                                                    model_configs);
+      }
+      auto inst = host->load_model(effective_mcfg, registry);
       std::cerr << "[ninfer-metal-serve] Ready: '" << inst->id
                 << "' (provider=" << inst->provider_id
                 << ", mode=" << inst->backend_mode

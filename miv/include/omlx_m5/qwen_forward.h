@@ -612,7 +612,10 @@ public:
   void import_shared_prefix(const QwenSharedPrefixState &);
   void release(QwenContinuation &);
   void release_uma(QwenUmaContinuation &);
-  void trim_uma_checkpoint_pool(std::size_t max_pooled_slabs = 0);
+  void trim_uma_checkpoint_pool(std::size_t max_pooled_slabs = 0) noexcept;
+  std::uint64_t shrink_kv_pool_when_idle(std::uint32_t standby_pages = 64);
+  void expand_kv_pool_on_wake();
+  [[nodiscard]] bool is_kv_hibernated() const noexcept;
   void reset();
   void prefetch_ple(std::span<const std::uint32_t> preceding,
                     std::span<const std::uint32_t> upcoming) const;

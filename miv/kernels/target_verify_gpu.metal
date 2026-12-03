@@ -5,6 +5,7 @@ struct VerifyParams {
   uint vocab, topk, blocks, groups, width, proposal_k, position;
   float temperature, top_p;
   float accept_uniform[7], correction_uniform[7], bonus_uniform;
+  float min_p;
 };
 inline bool better(float score, uint id, float other, uint other_id) {
   return score > other || (score == other && id < other_id);
@@ -287,6 +288,26 @@ omlx_m5_target_verify_select(device const uint *ids [[buffer(0)]],
           break;
         }
       }
+      if (p.min_p > 0.0f) {
+        uint min_p_keep = 1u;
+        for (uint i = 1u; i < retained; ++i) {
+          if (fabs(raw[i] - p.min_p) < 1e-4f)
+            meta[3] = 1;
+          if (raw[i] >= p.min_p) {
+            min_p_keep = i + 1u;
+          } else {
+            break;
+          }
+        }
+        if (min_p_keep < retained) {
+          retained = min_p_keep;
+          retained_mass = 0.0f;
+          for (uint i = 0u; i < retained; ++i)
+            retained_mass += distribution[i];
+        }
+      }
+      if (!(retained_mass > 0.0f) || !isfinite(retained_mass))
+        meta[3] = 1;
       for (uint i = 0; i < retained; ++i)
         distribution[i] /= retained_mass;
     }

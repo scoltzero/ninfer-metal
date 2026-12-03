@@ -34,11 +34,13 @@
 #include "omlx_m5/dflash_forward.h"
 #include "omlx_m5/dispatch.h"
 #include "omlx_m5/execution_contract.h"
+#include "omlx_m5/gpu_arbiter.h"
 #include "omlx_m5/layer_schedule.h"
 #include "omlx_m5/lora.h"
 #include "omlx_m5/materialization.h"
 #include "omlx_m5/model_config.h"
 #include "omlx_m5/mtp_forward.h"
+#include "omlx_m5/prompt_lookup.h"
 #include "omlx_m5/qwen_forward.h"
 #include "omlx_m5/target_verify_gpu.h"
 #include "native_request_controls.h"
@@ -367,7 +369,8 @@ bool is_true_flag(std::string_view text) noexcept {
          text == "TRUE";
 }
 
-bool resolve_rolling_prefix_cache(const LoadOptions &options) {
+bool resolve_rolling_prefix_cache(const LoadOptions &options,
+                                  std::uint64_t cache_budget_bytes) {
   if (const auto it = options.path_overrides.find("rolling_prefix_cache");
       it != options.path_overrides.end()) {
     const std::string_view v = it->second;
@@ -388,7 +391,7 @@ bool resolve_rolling_prefix_cache(const LoadOptions &options) {
     throw std::invalid_argument(
         "OMLX_M5_ROLLING_PREFIX_CACHE must be on/1/true or off/0/false");
   }
-  return false;
+  return cache_budget_bytes > 0ULL;
 }
 
 std::optional<std::filesystem::path>
@@ -476,7 +479,7 @@ struct BatchSampleParams {
   std::array<std::uint32_t, 8> valid{}, slot{}, width{};
   std::array<detail::forward::SampleParams, 8> sampling{};
 };
-static_assert(sizeof(BatchSampleParams) == 424);
+static_assert(sizeof(BatchSampleParams) == 488);
 
 class NativeBatchSampler final {
 public:
@@ -595,11 +598,11 @@ public:
 
   std::uint32_t sample(std::size_t prompt_tokens,
                        const GpuSamplingOptions &sampling) {
-    if (!prompt_tokens || sampling.top_k > 64 ||
-        (sampling.temperature > 0 && sampling.top_k == 0) ||
+    if (!prompt_tokens || sampling.top_k > kMaxGpuTopK ||
         sampling.temperature < 0 || !std::isfinite(sampling.temperature) ||
         !std::isfinite(sampling.top_p) || sampling.top_p < 0 ||
-        sampling.top_p > 1)
+        sampling.top_p > 1 || !std::isfinite(sampling.min_p) ||
+        sampling.min_p < 0.0F || sampling.min_p > 1.0F)
       throw std::invalid_argument(
           "Qwen forward token/context/sampling request invalid");
     const detail::forward::SampleParams params{
@@ -609,7 +612,9 @@ public:
         sampling.top_p,
         sampling.seed,
         sampling.stream,
-        std::uint64_t(prompt_tokens - 1)};
+        std::uint64_t(prompt_tokens - 1),
+        sampling.min_p,
+        0U};
     std::memcpy(profile_.parameter_data.data() + offset_, &params,
                 sizeof(params));
     profile_.parameters.write("step", profile_.parameter_data);
@@ -639,10 +644,38 @@ private:
   detail::forward::Profile profile_;
 };
 
-// #5164 Decode-Protect Anti-Stall Scheduler state:
-// Calibrates contended prefill chunks targeting <= 45ms pause, enforces a
-// 10 tok/s/stream decode duty-cycle floor with max_bypass_skips=8 starvation
-// bound, and designates a progress_owner slot under KV pool pressure.
+// Model-scale-adaptive chunk policy (Module E.4.1):
+// Large sparse MoE (num_experts >= 256, e.g. qwen4_exp 512-expert top-10) must
+// never drop below 1024 tokens/chunk (>=20 tok/expert, above 16-row NAX MMA tile)
+// and unlocks 4096-token chunks when uncontended in Performance workspace mode.
+struct ModelChunkPolicy {
+  std::uint32_t uncontended_max = 2048U;
+  std::uint32_t contended_min = 512U;
+  std::uint32_t contended_target = 1024U;
+  std::uint32_t max_decode_credit_rounds = 4U;
+
+  [[nodiscard]] static ModelChunkPolicy
+  from_model(const QwenModelConfig &cfg, std::uint32_t slot_ws_rows) noexcept {
+    ModelChunkPolicy p{};
+    const std::uint32_t ws = std::max<std::uint32_t>(64U, slot_ws_rows);
+    p.uncontended_max = ws;
+    if (cfg.num_experts >= 256) {
+      p.contended_min = std::min<std::uint32_t>(1024U, ws);
+      p.contended_target = std::min<std::uint32_t>(2048U, ws);
+      p.max_decode_credit_rounds = 8U;
+    } else {
+      p.contended_min = std::min<std::uint32_t>(512U, ws);
+      p.contended_target = std::min<std::uint32_t>(1024U, ws);
+      p.max_decode_credit_rounds = 4U;
+    }
+    return p;
+  }
+};
+
+// Model-scale-adaptive Unified Token Budget & Decode-Protect Scheduler:
+// Preserves NAX W4A8 tile occupancy floor (512 dense / 1024 for >=256-expert MoE),
+// proportionally scales decode credit rounds by measured prefill chunk latency,
+// and bounds prefill starvation via max_bypass_skips=8.
 struct ContendedPrefillScheduler {
   enum class PriorityMode {
     Prefill,
@@ -655,7 +688,9 @@ struct ContendedPrefillScheduler {
   static constexpr std::uint32_t kMaxBypassSkips = 8;
 
   PriorityMode priority_mode = PriorityMode::Balanced;
-  double ema_prefill_ms_per_tok = 0.38; // ~390ms / 1024 tok initial prior
+  ModelChunkPolicy chunk_policy{};
+  double ema_prefill_ms_per_tok = 0.045;
+  double ema_decode_round_ms = 14.0;
   double ema_decode_tokens_per_step = 1.0;
   std::uint32_t decode_debt_rounds = 0;
   std::vector<std::uint32_t> bypass_skips;
@@ -663,39 +698,44 @@ struct ContendedPrefillScheduler {
 
   explicit ContendedPrefillScheduler(std::size_t max_slots = 1,
                                      std::uint32_t hidden_size = 5120,
-                                     PriorityMode mode = PriorityMode::Balanced)
-      : priority_mode(mode),
+                                     PriorityMode mode = PriorityMode::Balanced,
+                                     ModelChunkPolicy policy = {})
+      : priority_mode(mode), chunk_policy(policy),
         bypass_skips(std::max<std::size_t>(1, max_slots), 0u) {
-    if (hidden_size < 1024)
+    if (hidden_size < 1024) {
       ema_prefill_ms_per_tok = 0.01;
+      ema_decode_round_ms = 3.0;
+    }
   }
 
-  [[nodiscard]] std::size_t calibrated_contended_budget() const noexcept {
+  [[nodiscard]] std::size_t calibrated_contended_budget(
+      RequestPriority prio = RequestPriority::Normal,
+      std::size_t remaining_prefill = 0,
+      const SchedulerHint &hint = {}) const noexcept {
     if (priority_mode == PriorityMode::Prefill) {
       return 0; // Prefill-first: no contended chunk cap.
     }
-    const double target_ms = (priority_mode == PriorityMode::Decode)
-                                 ? 25.0
-                                 : kTargetPrefillPauseMs;
-    const double raw = target_ms / std::max(0.005, ema_prefill_ms_per_tok);
+    std::uint32_t budget =
+        (prio == RequestPriority::Interactive && remaining_prefill > 0 &&
+         remaining_prefill <= 4096U)
+            ? chunk_policy.contended_target
+            : chunk_policy.contended_min;
     if (priority_mode == PriorityMode::Decode) {
-      if (raw >= 448.0)
-        return 512;
-      if (raw >= 224.0)
-        return 256;
-      return 128;
+      budget = chunk_policy.contended_min;
     }
-    if (raw >= 896.0)
-      return 1024;
-    if (raw >= 448.0)
-      return 512;
-    if (raw >= 224.0)
-      return 256;
-    return 128;
+    if (hint.active_models > 1U && hint.max_prefill_chunk_tokens > 0U) {
+      // Never allow cross-model hint to fragment below hardware-efficient floor.
+      budget = std::min<std::uint32_t>(
+          budget,
+          std::max<std::uint32_t>(hint.max_prefill_chunk_tokens,
+                                  chunk_policy.contended_min));
+    }
+    return std::size_t(std::max<std::uint32_t>(64U, budget));
   }
 
-  void observe_prefill_chunk(std::size_t tokens, double ms,
-                             bool had_active_decodes) noexcept {
+  void observe_prefill_chunk(
+      std::size_t tokens, double ms, bool had_active_decodes,
+      RequestPriority prio = RequestPriority::Normal) noexcept {
     if (tokens > 0 && ms > 0.01 && std::isfinite(ms)) {
       const double per_tok = ms / double(tokens);
       ema_prefill_ms_per_tok = 0.75 * ema_prefill_ms_per_tok + 0.25 * per_tok;
@@ -704,26 +744,32 @@ struct ContendedPrefillScheduler {
       decode_debt_rounds = 0;
       return;
     }
-    const double target_ms = (priority_mode == PriorityMode::Decode)
-                                 ? 25.0
-                                 : kTargetPrefillPauseMs;
-    const double floor_tok_per_ms = (priority_mode == PriorityMode::Decode)
-                                        ? 0.025
-                                        : kDecodeFloorTokPerMs;
-    if (had_active_decodes && ms > target_ms) {
-      const double needed_toks = ms * floor_tok_per_ms;
-      const double per_round = std::max(1.0, ema_decode_tokens_per_step);
-      const auto debt = std::uint32_t(std::ceil(needed_toks / per_round));
-      const std::uint32_t min_d = (priority_mode == PriorityMode::Decode) ? 2u : 1u;
-      const std::uint32_t max_d = (priority_mode == PriorityMode::Decode) ? 8u : 6u;
-      decode_debt_rounds = std::clamp<std::uint32_t>(debt, min_d, max_d);
+    if (had_active_decodes && ms > 0.01 && std::isfinite(ms)) {
+      const double base_alpha =
+          (prio == RequestPriority::Background)
+              ? 0.90
+              : (prio == RequestPriority::Interactive ? 0.40 : 0.65);
+      const double mode_scale =
+          (priority_mode == PriorityMode::Decode) ? 1.35 : 1.0;
+      const double alpha = base_alpha * mode_scale;
+      const double dec_ms = std::max(1.0, ema_decode_round_ms);
+      const auto debt = std::uint32_t(std::ceil((ms * alpha) / dec_ms));
+      const std::uint32_t min_d =
+          (priority_mode == PriorityMode::Decode) ? 2u : 1u;
+      decode_debt_rounds = std::clamp<std::uint32_t>(
+          debt, min_d, chunk_policy.max_decode_credit_rounds);
     }
   }
 
-  void observe_decode_round(double avg_tokens_per_stream) noexcept {
+  void observe_decode_round(double avg_tokens_per_stream,
+                            double decode_round_ms = 0.0) noexcept {
     if (avg_tokens_per_step_valid(avg_tokens_per_stream)) {
       ema_decode_tokens_per_step =
           0.80 * ema_decode_tokens_per_step + 0.20 * avg_tokens_per_stream;
+    }
+    if (decode_round_ms > 0.05 && std::isfinite(decode_round_ms)) {
+      ema_decode_round_ms =
+          0.80 * ema_decode_round_ms + 0.20 * decode_round_ms;
     }
     if (decode_debt_rounds > 0)
       --decode_debt_rounds;
@@ -836,17 +882,18 @@ public:
     if (effective_lora_mode != "merge" && effective_lora_mode != "bypass") {
       throw std::invalid_argument("lora_mode must be merge or bypass");
     }
-    rolling_prefix_cache = resolve_rolling_prefix_cache(options);
+    rolling_prefix_cache =
+        resolve_rolling_prefix_cache(options, cache_budget_bytes);
+    prefix_cache_persist_on_shutdown = options.prefix_cache_persist_on_shutdown;
+    prompt_lookup_mode = options.speculative.prompt_lookup;
+    gpu_arbiter = options.gpu_arbiter;
     think_token_ids = resolve_think_token_ids(model_dir, config, options);
     if (options.max_concurrency < 1 || options.max_concurrency > 8)
       throw std::invalid_argument("max_concurrency must be in [1, 8]");
-    if (rolling_prefix_cache) {
-      const std::size_t per_slot_mult = think_token_ids.has_value() ? 4U : 2U;
-      const std::size_t min_cap = think_token_ids.has_value() ? 16U : 8U;
-      prefix_cache.set_max_unpinned_entries(std::max<std::size_t>(
-          min_cap, per_slot_mult * std::size_t(options.max_concurrency)));
-    }
     occupied.assign(std::size_t(options.max_concurrency), false);
+    slot_last_session_hash.assign(std::size_t(options.max_concurrency), 0ULL);
+    slot_last_used_tick.assign(std::size_t(options.max_concurrency), 0ULL);
+    slot_pld_drafters.resize(std::size_t(options.max_concurrency));
     slot_dflash_prefix.assign(std::size_t(options.max_concurrency), {});
     slot_mtp_think_frontier.assign(std::size_t(options.max_concurrency), {});
     slot_mtp_post_frontier.assign(std::size_t(options.max_concurrency), {});
@@ -964,7 +1011,9 @@ public:
                   default_mtp_draft_tokens)
             : MtpDepthPolicy{.max_draft_tokens = 0U, .fixed_depth = true};
     const std::uint32_t mtp_draft_tokens = mtp_depth_policy.max_draft_tokens;
-    bool any_speculative = speculative || mtp_enabled;
+    const bool pld_needs_verifier =
+        (prompt_lookup_mode == PromptLookupMode::On);
+    bool any_speculative = speculative || mtp_enabled || pld_needs_verifier;
 
     std::optional<ArtifactModel> ext_mtp_artifact;
     std::optional<ModelMaterializationPlan> ext_mtp_materialization;
@@ -1297,23 +1346,10 @@ public:
          (enable_w4a4_ws && w4a4_keep_qk_a8));
     kv_accel_config = load_options_kv_accel_config(options);
     rope_scaling_config = load_options_rope_scaling_config(options);
-    if (kv_accel_uses_kvmem(kv_accel_config.mode) &&
-        kv_accel_config.kvmem_disk_gb > 0.0) {
-      try {
-        auto tier = std::make_unique<NvmeKvTier>(NvmeKvTierConfig{
-            .disk_path = kv_accel_config.kvmem_disk_path,
-            .disk_gb = kv_accel_config.kvmem_disk_gb,
-            .io_threads = 2U,
-        });
-        if (tier->ready()) {
-          nvme_tier = std::move(tier);
-        }
-      } catch (...) {
-        nvme_tier.reset();
-      }
-    }
-    const bool kv_accel_nvme_ready =
-        (nvme_tier != nullptr && nvme_tier->ready());
+    const bool mount_nvme_tier =
+        (kv_accel_uses_kvmem(kv_accel_config.mode) ||
+         (options.prefix_cache_nvme_spill && cache_budget_bytes > 0ULL)) &&
+        kv_accel_config.kvmem_disk_gb > 0.0;
     this->max_context_tokens = max_context;
     const auto prelim_adapter = create_kv_architecture_adapter(config);
     const auto prelim_kv_res = prelim_adapter->resolve(KvAccelSupportQuery{
@@ -1323,7 +1359,7 @@ public:
         .page_tokens = 64u,
         .memory_budget_bytes = options.memory_budget_bytes,
         .paged_latent_kernel_ready = true,
-        .nvme_tier_ready = kv_accel_nvme_ready,
+        .nvme_tier_ready = mount_nvme_tier,
         .speculative_dflash2 = speculative,
         .speculative_mtp = mtp_enabled,
     });
@@ -1487,7 +1523,7 @@ public:
       } catch (const std::overflow_error &) {
         mtp_enabled = false;
         slot_mtp_enabled = false;
-        any_speculative = speculative;
+        any_speculative = speculative || pld_needs_verifier;
         mtp_decouple = false;
         planned_mtp_kv_pages = 0u;
         load_fallback_reason = "mtp_disabled_buffer_limit";
@@ -1772,12 +1808,18 @@ public:
           }
         } else {
           const std::uint64_t logical_pages = std::uint64_t(logical_kv_pages);
-          const std::uint64_t min_shared_pages = slots * (logical_pages + 1ULL);
+          // Module E.2.2 lossless 256K x B>=2 shared MTP arena floor:
+          // Never drop to 0 when B * (logical + 1) slightly exceeds max_buf_pages
+          // (e.g. 4 * 4097 = 16,388 > 16,384); allocate up to max_buf_pages!
+          const std::uint64_t floor_pages = std::min<std::uint64_t>(
+              max_buf_pages,
+              std::max<std::uint64_t>(logical_pages + 8ULL * slots, 1088ULL));
+          const std::uint64_t ideal_shared_pages = slots * (logical_pages + 1ULL);
           const std::uint64_t target_extra_pages =
               (shared_kv_pages > logical_kv_pages + 1u)
                   ? std::uint64_t(shared_kv_pages - (logical_kv_pages + 1u))
                   : 0ULL;
-          if (min_shared_pages <= max_buf_pages) {
+          if (floor_pages >= 8ULL && floor_pages <= max_buf_pages) {
             const std::uint64_t target_added_bytes =
                 (shared_kv_pages > logical_kv_pages + 1u &&
                  per_page_all_layers > 0ULL)
@@ -1794,14 +1836,16 @@ public:
             const std::uint64_t max_ws_pages =
                 baseline_mtp_pages + avail_for_mtp / (2ULL * mtp_page_bytes);
             const std::uint64_t desired_pages = std::min<std::uint64_t>(
-                {min_shared_pages + target_extra_pages, max_buf_pages,
-                 std::max(min_shared_pages, max_ws_pages)});
-            if (desired_pages >= min_shared_pages &&
+                {ideal_shared_pages + target_extra_pages, max_buf_pages,
+                 std::max(floor_pages, max_ws_pages)});
+            if (desired_pages >= floor_pages &&
                 desired_pages <= UINT32_MAX - 1) {
               mtp_shared_kv_pages = std::uint32_t(desired_pages);
-              mtp_shared_extra_bytes =
-                  2ULL * (desired_pages - baseline_mtp_pages) * mtp_page_bytes;
-              memory.state_bytes += mtp_shared_extra_bytes;
+              if (desired_pages > baseline_mtp_pages) {
+                mtp_shared_extra_bytes =
+                    2ULL * (desired_pages - baseline_mtp_pages) * mtp_page_bytes;
+                memory.state_bytes += mtp_shared_extra_bytes;
+              }
               memory.largest_buffer_bytes = std::max(
                   memory.largest_buffer_bytes, desired_pages * mtp_page_bytes);
             }
@@ -1854,7 +1898,7 @@ public:
       companion_weights = 0ULL;
       mtp_enabled = false;
       slot_mtp_enabled = false;
-      any_speculative = speculative;
+      any_speculative = speculative || pld_needs_verifier;
       mtp_shared_kv_pages = 0u;
       mtp_decouple = false;
       this->mtp_decoupled_kv_pool = false;
@@ -1936,6 +1980,25 @@ public:
     artifact_file_path = artifact->path();
     artifact_summary = artifact->summary();
     artifact.reset();
+
+    if (mount_nvme_tier) {
+      try {
+        auto tier = std::make_unique<NvmeKvTier>(NvmeKvTierConfig{
+            .disk_path = kv_accel_config.kvmem_disk_path,
+            .disk_gb = kv_accel_config.kvmem_disk_gb,
+            .io_threads = 2U,
+            .persist_on_shutdown = options.prefix_cache_persist_on_shutdown,
+            .model_digest = model_digest,
+        });
+        if (tier->ready()) {
+          nvme_tier = std::move(tier);
+        }
+      } catch (...) {
+        nvme_tier.reset();
+      }
+    }
+    const bool kv_accel_nvme_ready =
+        (nvme_tier != nullptr && nvme_tier->ready());
 
     if (loaded_lora.has_value()) {
       lora_adapter_path = options.lora_adapter;
@@ -2091,6 +2154,10 @@ public:
                             : apple9_or_newer
                                   ? ":verify-cpu-diagnostic"
                                   : ":verify-cpu-pending-target";
+    } else if (pld_needs_verifier && enable_gpu_verify) {
+      gpu_verifier = std::make_unique<TargetGpuVerifier>(
+          context, program->verification_logits_buffer(),
+          std::uint32_t(config.vocab_size), libraries, sampling_contract);
     }
     if (mtp_enabled) {
       mtp_controllers.reserve(std::size_t(options.max_concurrency));
@@ -2149,6 +2216,11 @@ public:
             mtp_shared_kv_pages != 0U ? mtp.get() : nullptr, 0U,
             slot_mtp_rotation_basis, rope_scaling_config,
             mtp_decoupled_kv_pool);
+      } else if (pld_needs_verifier && slot_gpu_verify) {
+        slot.verifier = std::make_unique<TargetGpuVerifier>(
+            context, slot.program->verification_logits_buffer(),
+            std::uint32_t(config.vocab_size), slot_libraries,
+            sampling_contract);
       }
     }
 
@@ -2218,8 +2290,20 @@ public:
     for (std::size_t index = 0; index < occupied.size(); ++index)
       program_at(index).bind_execution_identity(execution_identity);
 
-    if (kv_accel_resolution.p2_session_offload_enabled && nvme_tier != nullptr &&
-        nvme_tier->ready()) {
+    {
+      ExecutionIdentityFields nvme_fields = execution_fields;
+      nvme_fields.erase("slot_capacity");
+      nvme_fields.erase("batch_mode");
+      nvme_fields.erase("shared_projection");
+      nvme_fields.erase("mtp_draft_tokens");
+      nvme_fields.erase("draft_tokens");
+      nvme_fields.erase("route");
+      nvme_compat_identity = execution_identity_digest(nvme_fields);
+    }
+
+    if ((kv_accel_resolution.p2_session_offload_enabled ||
+         (options.prefix_cache_nvme_spill && cache_budget_bytes > 0ULL)) &&
+        nvme_tier != nullptr && nvme_tier->ready()) {
       prefix_cache.attach_nvme_tier(
           nvme_tier.get(),
           [this](const MtpPrefixCheckpoint &ckpt) -> std::vector<std::byte> {
@@ -2227,7 +2311,10 @@ public:
               return {};
             }
             return mtp->serialize_prefix_checkpoint(ckpt);
-          });
+          },
+          nvme_compat_identity);
+      static_cast<void>(prefix_cache.import_persisted_cold_index(
+          nvme_compat_identity, execution_identity));
     }
     if (kv_accel_resolution.p2_page_recall_enabled && nvme_tier != nullptr &&
         nvme_tier->ready()) {
@@ -2308,17 +2395,53 @@ public:
         priority_mode = ContendedPrefillScheduler::PriorityMode::Decode;
       }
     }
-    // Raise qwen4_exp 512-expert prefill chunks to 1024 (2048 on >=64c Ultra in
-    // Performance workspace mode) so MoE weight reads amortize across 20..40
-    // tokens/expert in the W4A8 compute-bound regime while staying well within
-    // Metal command-buffer deadlines.
-    if (config.is_qwen4_exp) {
-      configured_prefill_chunk_size =
-          (silicon_tuning.gpu_cores >= 64U &&
-           workspace_mode == PrefillWorkspaceMode::Performance)
-              ? 2048U
-              : 1024U;
+    // Precompile GPU-side save/restore profiles for slot 0's post-verify trunk
+    // hidden rows so secondary-slot delegated prefill preserves them with 0 CPU
+    // readback/writeback (Module E.2.2).
+    if (options.max_concurrency >= 2 && mtp_enabled && program != nullptr) {
+      const auto &trunk_buf = program->trunk_hidden_buffer();
+      const std::uint64_t row_cols =
+          config.is_qwen4_exp
+              ? (std::uint64_t(config.hidden_size) *
+                 std::uint64_t(config.hc_count))
+              : std::uint64_t(config.hidden_size);
+      const std::uint64_t backup_bytes = std::min<std::uint64_t>(
+          trunk_buf.size(),
+          std::uint64_t(MtpForward::kMaxFoldTokens) * row_cols * 2ULL);
+      if (backup_bytes > 0ULL) {
+        slot0_mtp_trunk_backup.emplace(context.make_buffer(backup_bytes));
+        auto build_copy_profile =
+            [&](std::string key, const MetalBuffer &src,
+                const MetalBuffer &dst) -> detail::forward::Profile {
+          detail::forward::Encoder e(context, slot_libraries, 1U,
+                                     std::move(key));
+          e.begin_stage("trunk_backup");
+          auto &d = e.emit("qwen_forward", "omlx_m5_forward_copy_bytes",
+                           {.width = (backup_bytes + 15ULL) / 16ULL},
+                           {.width = 256ULL},
+                           {detail::forward::Ref{&src, 0ULL, backup_bytes},
+                            detail::forward::Ref{&dst, 0ULL, backup_bytes}});
+          e.constant(d, 2U, detail::forward::words({U32(backup_bytes)}));
+          auto prof = e.finish();
+          if (context.capabilities().profile.compute_icb_eligible) {
+            prof.icb.emplace(context.prepare_icb_profile(
+                prof.plan.key(), {.plan = &prof.plan,
+                                  .bindings = prof.bindings,
+                                  .parameters = &prof.parameters}));
+          }
+          return prof;
+        };
+        slot0_trunk_save_profile.emplace(build_copy_profile(
+            "slot0.mtp_trunk.save", trunk_buf, *slot0_mtp_trunk_backup));
+        slot0_trunk_restore_profile.emplace(build_copy_profile(
+            "slot0.mtp_trunk.restore", *slot0_mtp_trunk_backup, trunk_buf));
+      }
     }
+
+    // Align default uncontended chunk ceiling with allocated primary_ws_rows
+    // (4096U on qwen4_exp Performance, 2048U Balanced / Dense) so 512-expert
+    // W4A8 MoE NAX MMA + gx32 swizzle runs at full peak throughput!
+    configured_prefill_chunk_size = primary_ws_rows;
     if (const auto cit = options.path_overrides.find("chunked_prefill");
         cit != options.path_overrides.end()) {
       chunked_prefill_enabled = (cit->second != "off");
@@ -2334,10 +2457,40 @@ public:
         lpit != options.path_overrides.end()) {
       long_prompt_speed_priority = (lpit->second == "speed");
     }
+    const auto chunk_policy = ModelChunkPolicy::from_model(
+        config,
+        configured_prefill_chunk_size > 0U
+            ? std::min<std::uint32_t>(primary_ws_rows,
+                                      configured_prefill_chunk_size)
+            : primary_ws_rows);
     scheduler = ContendedPrefillScheduler(
         std::size_t(options.max_concurrency),
-        std::uint32_t(config.hidden_size),
-        priority_mode);
+        std::uint32_t(config.hidden_size), priority_mode, chunk_policy);
+
+    if (gpu_arbiter != nullptr) {
+      const std::uint64_t resident_w =
+          planned_weights.resident_bytes + companion_weights;
+      std::uint64_t active_w = resident_w;
+      if (config.num_experts > 0 && config.num_experts_per_token > 0) {
+        const double frac =
+            std::min(1.0, (double(config.num_experts_per_token) /
+                           double(config.num_experts)) +
+                              0.08);
+        active_w = std::uint64_t(double(resident_w) * frac);
+      }
+      const double slice_ms =
+          (resident_w < (10ULL << 30))
+              ? 22.0
+              : ((resident_w < (40ULL << 30)) ? 35.0 : 50.0);
+      gpu_arbiter_client_id = gpu_arbiter->register_model(
+          artifact_id,
+          ModelScaleProfile{
+              .resident_weight_bytes = resident_w,
+              .active_weight_bytes_per_step = active_w,
+              .target_slice_ms = slice_ms,
+              .fair_share_weight = 1.0,
+          });
+    }
   }
 
   struct ExtraSlot {
@@ -2390,6 +2543,14 @@ public:
   }
 
   ~NativeQwenState() {
+    if (gpu_arbiter != nullptr && gpu_arbiter_client_id != 0U) {
+      try {
+        gpu_arbiter->set_model_active(gpu_arbiter_client_id, false);
+        gpu_arbiter->unregister_model(gpu_arbiter_client_id);
+      } catch (...) {
+      }
+      gpu_arbiter_client_id = 0U;
+    }
     for (auto &pending_vec : slot_pending_cold_pages) {
       for (auto &pw : pending_vec) {
         if (pw.handle_future.valid()) {
@@ -2406,12 +2567,17 @@ public:
         program->abort_verify();
         for (std::size_t i = 1; i < occupied.size(); ++i)
           program_at(i).abort_verify();
-        prefix_cache.clear_all(
-            [this](std::size_t s) -> QwenForward & { return program_at(s); });
+        std::scoped_lock lock(prefix_cache_mutex);
+        static_cast<void>(prefix_cache.shutdown_for_teardown(
+            [this](std::size_t s) -> QwenForward & { return program_at(s); },
+            prefix_cache_persist_on_shutdown));
       }
     } catch (...) {
     }
-    prefix_cache.detach_nvme_tier();
+    {
+      std::scoped_lock lock(prefix_cache_mutex);
+      prefix_cache.detach_nvme_tier();
+    }
     if (nvme_tier) {
       try {
         nvme_tier->set_page_eviction_callback({});
@@ -2419,6 +2585,73 @@ public:
       } catch (...) {
       }
     }
+  }
+
+  void update_arbiter_active() noexcept {
+    if (gpu_arbiter == nullptr || gpu_arbiter_client_id == 0U) {
+      return;
+    }
+    const bool now_active = (active_occupied_count() > 0U);
+    if (now_active != gpu_arbiter_active) {
+      gpu_arbiter_active = now_active;
+      try {
+        gpu_arbiter->set_model_active(gpu_arbiter_client_id, now_active);
+      } catch (...) {
+      }
+    }
+  }
+
+  void ensure_kv_awake_on_start() {
+    if (program && program->is_kv_hibernated()) {
+      program->expand_kv_pool_on_wake();
+    }
+    if (mtp && mtp->is_kv_hibernated()) {
+      mtp->expand_kv_pool_on_wake();
+    }
+  }
+
+  [[nodiscard]] SchedulerHint snapshot_scheduler_hint() const noexcept {
+    std::scoped_lock lock(scheduler_hint_mutex);
+    return last_scheduler_hint;
+  }
+
+  void save_slot0_trunk_gpu() {
+    if (!slot0_trunk_save_profile) {
+      return;
+    }
+    auto &prof = *slot0_trunk_save_profile;
+    if (prof.icb) {
+      static_cast<void>(context.replay_icb(*prof.icb));
+    } else {
+      const std::array calls{
+          MetalCommandInvocation{.plan = &prof.plan,
+                                 .bindings = prof.bindings,
+                                 .parameters = &prof.parameters}};
+      static_cast<void>(context.execute_batch(calls));
+    }
+  }
+
+  void restore_slot0_trunk_gpu() noexcept {
+    if (!slot0_trunk_restore_profile) {
+      return;
+    }
+    try {
+      auto &prof = *slot0_trunk_restore_profile;
+      if (prof.icb) {
+        static_cast<void>(context.replay_icb(*prof.icb));
+      } else {
+        const std::array calls{
+            MetalCommandInvocation{.plan = &prof.plan,
+                                   .bindings = prof.bindings,
+                                   .parameters = &prof.parameters}};
+        static_cast<void>(context.execute_batch(calls));
+      }
+    } catch (...) {
+    }
+  }
+
+  PromptLookupDrafter &pld_drafter_at(std::size_t index) {
+    return slot_pld_drafters.at(index);
   }
 
   std::uint32_t sample_anchor(std::span<const std::byte> logits_bytes,
@@ -2435,6 +2668,7 @@ public:
           .top_k = sampling.top_k,
           .temperature = sampling.temperature,
           .top_p = sampling.top_p,
+          .min_p = sampling.min_p,
       }};
       return coupled_anchor_sampler->sample(rows).tokens.at(0);
     }
@@ -2470,8 +2704,9 @@ public:
   }
 
   [[nodiscard]] SamplingContract effective_prefill_contract() const noexcept {
-    return rolling_prefix_cache ? SamplingContract::LegacyRejectionV1
-                                : sampling_contract;
+    return (rolling_prefix_cache || cache_budget_bytes > 0ULL)
+               ? SamplingContract::LegacyRejectionV1
+               : sampling_contract;
   }
 
   [[nodiscard]] EffectiveRopeScaling
@@ -2534,6 +2769,8 @@ public:
 
   SamplingContract sampling_contract = SamplingContract::LegacyRejectionV1;
   bool rolling_prefix_cache = false;
+  bool prefix_cache_persist_on_shutdown = true;
+  PromptLookupMode prompt_lookup_mode = PromptLookupMode::Auto;
   bool chunked_prefill_enabled = true;
   std::uint32_t configured_prefill_chunk_size = 0;
   bool long_prompt_speed_priority = false;
@@ -2547,11 +2784,15 @@ public:
   KvAccelResolution kv_accel_resolution{};
   std::unique_ptr<NvmeKvTier> nvme_tier;
   mutable std::mutex kv_accel_cold_mutex;
+  mutable std::mutex prefix_cache_mutex;
+  mutable std::mutex scheduler_hint_mutex;
+  SchedulerHint last_scheduler_hint{};
   std::vector<std::unique_ptr<ActKvLiteManager>> slot_actkv_managers;
   std::vector<std::vector<PendingColdPageWrite>> slot_pending_cold_pages;
   std::vector<std::uint32_t> slot_kv_active_ceiling_pages;
   ExecutionIdentityFields execution_fields;
   std::string execution_identity;
+  std::string nvme_compat_identity;
   std::uint64_t cache_budget_bytes = 0;
   std::size_t pin_prefix_min_tokens = 0;
   SharedPrefixCache<SamplingKey> prefix_cache;
@@ -2603,6 +2844,17 @@ public:
     }
   };
   std::vector<bool> occupied;
+  std::vector<std::uint64_t> slot_last_session_hash;
+  std::vector<std::uint64_t> slot_last_used_tick;
+  std::uint64_t slot_lru_clock = 0;
+  std::uint64_t next_anon_rolling_session_seq = 0;
+  std::vector<PromptLookupDrafter> slot_pld_drafters;
+  std::optional<MetalBuffer> slot0_mtp_trunk_backup;
+  std::optional<detail::forward::Profile> slot0_trunk_save_profile;
+  std::optional<detail::forward::Profile> slot0_trunk_restore_profile;
+  std::shared_ptr<GpuExecutionArbiter> gpu_arbiter;
+  std::uint32_t gpu_arbiter_client_id = 0;
+  bool gpu_arbiter_active = false;
   std::vector<std::vector<std::uint32_t>> slot_dflash_prefix;
   std::vector<SlotMtpFrontierSnapshot> slot_mtp_think_frontier;
   std::vector<SlotMtpFrontierSnapshot> slot_mtp_post_frontier;
@@ -2707,15 +2959,26 @@ private:
   bool stopped_ = false;
 };
 
-GpuSamplingOptions sampling_options(const SamplingSpec &sampling) {
-  if (sampling.min_p != 0.0F || sampling.top_k > 64) {
+GpuSamplingOptions sampling_options(
+    const SamplingSpec &sampling,
+    SamplingContract contract = SamplingContract::PositionCoupledV1,
+    bool speculative_verify = false) {
+  if (!std::isfinite(sampling.min_p) || sampling.min_p < 0.0F ||
+      sampling.min_p > 1.0F || sampling.top_k < 0 ||
+      std::uint32_t(sampling.top_k) > kMaxGpuTopK) {
     throw std::invalid_argument(
-        "native backend supports min_p=0 and top_k<=64 only");
+        "native backend supports min_p in [0,1] and top_k in [0,256] only");
+  }
+  if (contract == SamplingContract::LegacyRejectionV1 && speculative_verify &&
+      sampling.temperature > 0.0F && sampling.top_k > int32_t(kMaxLegacyVerifyTopK)) {
+    throw std::invalid_argument(
+        "legacy speculative verify supports top_k <= 64 only");
   }
   return {.temperature = sampling.temperature,
           .top_k = static_cast<std::uint32_t>(sampling.top_k),
           .top_p = sampling.top_p,
-          .seed = sampling.seed};
+          .seed = sampling.seed,
+          .min_p = sampling.min_p};
 }
 
 TargetDistribution target_distribution(std::span<const float> logits,
@@ -2725,9 +2988,12 @@ TargetDistribution target_distribution(std::span<const float> logits,
   for (auto value : logits)
     if (!std::isfinite(value))
       throw std::runtime_error("nonfinite target logits");
-  const auto count = sampling.temperature > 0
-                         ? std::min<std::size_t>(sampling.top_k, ids.size())
-                         : 1;
+  const auto count =
+      sampling.temperature > 0
+          ? (sampling.top_k == 0U
+                 ? ids.size()
+                 : std::min<std::size_t>(sampling.top_k, ids.size()))
+          : 1U;
   if (!count)
     throw std::invalid_argument("positive temperature requires target top-k");
   std::partial_sort(
@@ -2754,24 +3020,51 @@ class NativeTask final : public BackendTask {
   friend class NativeBackend;
 
 public:
-  NativeTask(NativeBackend &backend, NativeQwenState &owner, std::size_t slot,
-             SubmitRequest request,
-             std::shared_ptr<std::atomic<bool>> cancelled, EmitTokens emit,
-             GpuSamplingOptions sampling)
+  NativeTask(
+      NativeBackend &backend, NativeQwenState &owner, std::size_t slot,
+      SubmitRequest request, std::shared_ptr<std::atomic<bool>> cancelled,
+      EmitTokens emit, GpuSamplingOptions sampling,
+      std::shared_ptr<std::atomic<std::uint8_t>> cancel_flags = nullptr,
+      std::optional<SharedPrefixCache<SamplingKey>::PreMatchedPrefix>
+          pre_matched = std::nullopt)
       : backend_(backend), owner_(owner), slot_(slot),
         request_(std::move(request)), cancelled_(std::move(cancelled)),
-        emit_(std::move(emit)), publisher_(request_.stop_token_seqs, emit_),
-        sampling_(sampling) {
-    if (request_.sampling.has_penalties() || request_.thinking_budget)
+        cancel_flags_(std::move(cancel_flags)), emit_(std::move(emit)),
+        publisher_(request_.stop_token_seqs, emit_), sampling_(sampling) {
+    if (request_.sampling.has_penalties() || request_.thinking_budget ||
+        request_.grammar_constraint != nullptr) {
       controls_.emplace(request_, std::uint32_t(owner_.config.vocab_size));
+    }
+    effective_session_id_hash_ = request_.session_id_hash;
+    if (effective_session_id_hash_ == 0ULL && !request_.session_id.empty()) {
+      std::uint64_t h = 14695981039346656037ULL;
+      for (unsigned char ch : request_.session_id) {
+        h ^= std::uint64_t(ch);
+        h *= 1099511628211ULL;
+      }
+      effective_session_id_hash_ = h;
+    }
+    if (slot_ < owner_.slot_last_session_hash.size()) {
+      owner_.slot_last_session_hash[slot_] = effective_session_id_hash_;
+      owner_.slot_last_used_tick[slot_] = ++owner_.slot_lru_clock;
+    }
+    if (slot_ < owner_.slot_pld_drafters.size()) {
+      owner_.pld_drafter_at(slot_).reset();
+    }
+    owner_.update_arbiter_active();
     owner_.spec_controller.reset_slot(slot_);
     if (slot_ < owner_.scheduler.bypass_skips.size())
       owner_.scheduler.bypass_skips[slot_] = 0;
     program().abort_verify();
 
-    prompt_.reserve(request_.prompt_tokens.size());
-    for (auto token : request_.prompt_tokens)
-      prompt_.push_back(std::uint32_t(token));
+    if (pre_matched.has_value() &&
+        pre_matched->prompt_u32.size() == request_.prompt_tokens.size()) {
+      prompt_ = std::move(pre_matched->prompt_u32);
+    } else {
+      prompt_.reserve(request_.prompt_tokens.size());
+      for (auto token : request_.prompt_tokens)
+        prompt_.push_back(std::uint32_t(token));
+    }
 
     session_rope_scaling_ = owner_.resolve_session_rope_scaling(
         prompt_.size(), request_.max_new_tokens);
@@ -2797,20 +3090,52 @@ public:
       backend_.backend_stats_.rope_yarn_active = session_rope_scaling_.active;
     }
 
+    const bool has_control_override =
+        controls_ &&
+        (request_.sampling.has_penalties() || controls_->is_grammar_active() ||
+         controls_->forced_token().has_value());
     bool prefix_same_slot = false;
     bool restored_mtp_prefix = false;
+    std::uint64_t matched_unpinned_session_hash = 0ULL;
     if (owner_.prefix_cache.enabled()) {
-      const auto match = owner_.prefix_cache.find_best(
-          session_execution_identity_, prompt_,
-          owner_.effective_prefill_contract(),
-          owner_.mtp_shared_kv_pages != 0U);
+      std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+      owner_.prefix_cache.drain_completed_archives();
+      std::optional<SharedPrefixCache<SamplingKey>::MatchResult> match;
       std::optional<SharedPrefixCache<SamplingKey>::ColdMatchResult> cold_match;
-      if (owner_.kv_accel_resolution.p2_session_offload_enabled &&
-          owner_.prefix_cache.nvme_tier_active()) {
-        cold_match = owner_.prefix_cache.find_best_cold(
-            session_execution_identity_, prompt_,
+      if (pre_matched.has_value()) {
+        if (pre_matched->hot_match.has_value()) {
+          if (const auto idx = owner_.prefix_cache.find_entry_index_by_id(
+                  pre_matched->hot_match->entry_id);
+              idx.has_value()) {
+            match = pre_matched->hot_match;
+            match->entry_index = *idx;
+          } else {
+            match = owner_.prefix_cache.find_best_prehashed(
+                session_execution_identity_, prompt_, pre_matched->page_hashes,
+                owner_.effective_prefill_contract(),
+                owner_.mtp_shared_kv_pages != 0U);
+          }
+        }
+        if (pre_matched->cold_match.has_value()) {
+          cold_match = pre_matched->cold_match;
+        } else if (owner_.prefix_cache.nvme_tier_active()) {
+          cold_match = owner_.prefix_cache.find_best_cold_prehashed(
+              session_execution_identity_, prompt_, pre_matched->page_hashes,
+              owner_.effective_prefill_contract(),
+              owner_.mtp_shared_kv_pages != 0U);
+        }
+      } else {
+        const auto page_hashes = prefix_detail::compute_page_hashes(prompt_);
+        match = owner_.prefix_cache.find_best_prehashed(
+            session_execution_identity_, prompt_, page_hashes,
             owner_.effective_prefill_contract(),
             owner_.mtp_shared_kv_pages != 0U);
+        if (owner_.prefix_cache.nvme_tier_active()) {
+          cold_match = owner_.prefix_cache.find_best_cold_prehashed(
+              session_execution_identity_, prompt_, page_hashes,
+              owner_.effective_prefill_contract(),
+              owner_.mtp_shared_kv_pages != 0U);
+        }
       }
       bool restored_from_cold = false;
       if (cold_match.has_value() &&
@@ -2831,12 +3156,28 @@ public:
               restored_mtp_prefix = false;
             }
           }
+          if (restored_mtp_prefix && cold.promoted_entry_id != 0ULL &&
+              owner_.mtp_shared_kv_pages != 0U && mtp() != nullptr &&
+              mtp()->committed_tokens() + 1U == std::uint32_t(offset_) &&
+              mtp()->has_pending_trunk()) {
+            try {
+              if (auto ckpt = mtp()->checkpoint_prefix()) {
+                static_cast<void>(owner_.prefix_cache.attach_mtp_to_entry(
+                    cold.promoted_entry_id, std::move(*ckpt)));
+              }
+            } catch (...) {
+            }
+          }
           matched_tokens_ = offset_;
-          matched_entry_id_ = 0;
-          matched_pinned_prefix_ = false;
+          matched_entry_id_ = cold.promoted_entry_id;
+          matched_pinned_prefix_ = cold.pinned && (offset_ < prompt_.size());
+          matched_checkpoint_kind_ = cold.kind;
+          if (!cold.pinned && cold.session_id_hash != 0ULL) {
+            matched_unpinned_session_hash = cold.session_id_hash;
+          }
           committed_tokens_ = std::move(cold.tokens);
           if (offset_ == prompt_.size()) {
-            if (!request_.sampling.has_penalties() &&
+            if (!has_control_override &&
                 cold.sampled_key == make_sampling_key(request_.sampling)) {
               step_.token = cold.sampled_token;
             } else {
@@ -2867,9 +3208,13 @@ public:
         matched_tokens_ = offset_;
         matched_entry_id_ = hit.id;
         matched_pinned_prefix_ = hit.pinned && (offset_ < prompt_.size());
+        matched_checkpoint_kind_ = hit.kind;
+        if (!hit.pinned && hit.session_id_hash != 0ULL) {
+          matched_unpinned_session_hash = hit.session_id_hash;
+        }
         committed_tokens_.assign(hit.tokens.begin(), hit.tokens.end());
         if (offset_ == prompt_.size()) {
-          if (!request_.sampling.has_penalties() &&
+          if (!has_control_override &&
               hit.sampled_key == make_sampling_key(request_.sampling)) {
             step_.token = hit.sampled_token;
           } else {
@@ -2897,6 +3242,29 @@ public:
       matched_entry_id_ = 0;
       committed_tokens_.clear();
     }
+    if (owner_.rolling_prefix_cache && effective_session_id_hash_ == 0ULL) {
+      if (matched_unpinned_session_hash != 0ULL) {
+        effective_session_id_hash_ = matched_unpinned_session_hash;
+      } else {
+        const std::uint64_t seq = ++owner_.next_anon_rolling_session_seq;
+        effective_session_id_hash_ = 0x9E3779B97F4A7C15ULL ^ seq;
+        if (effective_session_id_hash_ == 0ULL) {
+          effective_session_id_hash_ = 1ULL;
+        }
+      }
+      if (slot_ < owner_.slot_last_session_hash.size()) {
+        owner_.slot_last_session_hash[slot_] = effective_session_id_hash_;
+      }
+    }
+    if (!committed_tokens_.empty() &&
+        slot_ < owner_.slot_pld_drafters.size() &&
+        owner_.prompt_lookup_mode != PromptLookupMode::Off) {
+      owner_.pld_drafter_at(slot_).ingest(committed_tokens_);
+    }
+    plan_checkpoint_targets();
+    request_stats_.prefix_restored_tokens = matched_tokens_;
+    request_stats_.prefix_created_tokens = prefix_created_tokens_;
+    request_stats_.matched_checkpoint_kind = matched_checkpoint_kind_;
     if (owner_.kv_accel_resolution.p1_actkv_enabled &&
         slot_ < owner_.slot_actkv_managers.size() &&
         owner_.slot_actkv_managers[slot_] != nullptr) {
@@ -2976,6 +3344,7 @@ public:
 
   ~NativeTask() override {
     const bool unwinding = std::uncaught_exceptions() > 0;
+    const bool hard_aborted = is_hard_aborted();
     try {
       drain_in_flight_prefill();
       drain_in_flight_ar();
@@ -2983,7 +3352,7 @@ public:
       program().abort_verify();
       if (draft()) {
         const bool keep_draft =
-            !unwinding && !cancelled_->load(std::memory_order_acquire) &&
+            !unwinding && !hard_aborted &&
             owner_.prefix_cache.enabled() &&
             slot_ < owner_.slot_dflash_prefix.size();
         const std::size_t df_front =
@@ -3003,7 +3372,7 @@ public:
       if (mtp()) {
         const bool keep_mtp =
             owner_.mtp_shared_kv_pages == 0U &&
-            !unwinding && !cancelled_->load(std::memory_order_acquire) &&
+            !unwinding && !hard_aborted &&
             owner_.prefix_cache.enabled() &&
             slot_ < owner_.slot_mtp_post_frontier.size() &&
             (!owner_.slot_mtp_post_frontier[slot_].tokens.empty() ||
@@ -3021,6 +3390,81 @@ public:
     if (owner_.scheduler.progress_owner_slot == slot_)
       owner_.scheduler.progress_owner_slot.reset();
     owner_.occupied.at(slot_) = false;
+    owner_.update_arbiter_active();
+  }
+
+  [[nodiscard]] std::uint8_t load_cancel_flags() const noexcept {
+    return cancel_flags_ ? cancel_flags_->load(std::memory_order_acquire)
+                         : CancelFlags::kNone;
+  }
+
+  [[nodiscard]] bool is_hard_aborted() const noexcept {
+    const auto flags = load_cancel_flags();
+    return ((flags & CancelFlags::kHardAbort) != 0U) ||
+           (cancelled_ != nullptr &&
+            cancelled_->load(std::memory_order_acquire));
+  }
+
+  [[nodiscard]] bool is_soft_stopped() const noexcept {
+    return !is_hard_aborted() &&
+           ((load_cancel_flags() & CancelFlags::kSoftStop) != 0U);
+  }
+
+  ExecutionResult handle_soft_stop() {
+    drain_in_flight_prefill();
+    drain_in_flight_ar();
+    drain_in_flight_commit();
+    if (pending_verify_) {
+      try {
+        program().abort_verify();
+      } catch (...) {
+      }
+      pending_verify_ = false;
+    }
+    publisher_.finish();
+    return finish_task(ExecutionResult{.kind = EventKind::finished,
+                                       .finish_reason = "stop"});
+  }
+
+  void maybe_save_aborted_prefill_anchor() {
+    if (!owner_.prefix_cache.enabled() || offset_ >= prompt_.size() ||
+        offset_ < matched_tokens_ + 1024U ||
+        committed_tokens_.size() != offset_) {
+      return;
+    }
+    if (const auto *pool = program().kv_page_pool();
+        pool != nullptr && pool->has_evicted_history()) {
+      return;
+    }
+    try {
+      const auto sub =
+          std::span<const std::uint32_t>(committed_tokens_).first(offset_);
+      std::uint64_t evicted = 0;
+      std::uint64_t pinned_after = 0;
+      {
+        std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+        evicted = owner_.prefix_cache.insert_checkpoint(
+            slot_, session_execution_identity_, sub, SamplingKey{}, 0u,
+            /*include_anchor_logits=*/false, /*pin_entry=*/false,
+            [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
+            nullptr, /*supersede_entry_id=*/0ULL, checkpoint_mtp(offset_),
+            PrefixCheckpointKind::SessionAnchor, effective_session_id_hash_);
+        pinned_after = owner_.prefix_cache.pinned_count();
+      }
+      std::scoped_lock lock(backend_.stats_mutex_);
+      backend_.backend_stats_.prefix_evictions += evicted;
+      backend_.backend_stats_.prefix_pinned_entries = pinned_after;
+    } catch (...) {
+      // Saving aborted prefill progress is best-effort.
+    }
+  }
+
+  [[nodiscard]] std::optional<RequestStats> consume_started_event() override {
+    if (!request_.emit_started_event || started_event_consumed_) {
+      return std::nullopt;
+    }
+    started_event_consumed_ = true;
+    return request_stats();
   }
 
   template <class Operation> auto with_page_pressure(Operation operation) {
@@ -3032,14 +3476,20 @@ public:
             "KV physical page pool exhausted") {
           throw;
         }
-        if (owner_.prefix_cache.evict_for_page_pressure(
-                slot_, [&](std::size_t s) -> QwenForward & {
-                  return owner_.program_at(s);
-                })) {
+        bool evicted_any = false;
+        std::uint64_t pinned_after = 0;
+        {
+          std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+          evicted_any = owner_.prefix_cache.evict_for_page_pressure(
+              slot_, [&](std::size_t s) -> QwenForward & {
+                return owner_.program_at(s);
+              });
+          pinned_after = owner_.prefix_cache.pinned_count();
+        }
+        if (evicted_any) {
           std::scoped_lock lock(backend_.stats_mutex_);
           ++backend_.backend_stats_.prefix_evictions;
-          backend_.backend_stats_.prefix_pinned_entries =
-              owner_.prefix_cache.pinned_count();
+          backend_.backend_stats_.prefix_pinned_entries = pinned_after;
           continue;
         }
         if (owner_.kv_accel_resolution.p1_actkv_enabled &&
@@ -3071,7 +3521,8 @@ public:
             .top_k = sampling_.top_k,
             .temperature = sampling_.temperature,
             .top_p = sampling_.top_p,
-            .valid = static_cast<std::uint32_t>(valid)};
+            .valid = static_cast<std::uint32_t>(valid),
+            .min_p = sampling_.min_p};
   }
 
   RequestGpuSampler &controlled_sampler() {
@@ -3085,18 +3536,27 @@ public:
       result.token = *forced;
       return;
     }
-    if (!request_.sampling.has_penalties())
+    std::vector<std::uint32_t> mask_words;
+    std::size_t mask_words_per_row = 0;
+    const std::uint32_t active_mask =
+        controls_->prepare_grammar_bitmasks({}, mask_words, mask_words_per_row);
+    if (!request_.sampling.has_penalties() && active_mask == 0U)
       return;
     std::vector<RequestPenaltyToken> penalties;
-    controls_->append_penalties(penalties);
+    if (request_.sampling.has_penalties()) {
+      controls_->append_penalties(penalties);
+    }
     const auto row = controlled_row(program().position());
     const std::array<std::uint32_t, 2> range{0U, std::uint32_t(penalties.size())};
     auto selected =
         cached ? controlled_sampler().sample_cached(
-                     row, pending_anchor_logits_, penalties)
+                     row, pending_anchor_logits_, penalties, mask_words,
+                     mask_words_per_row, active_mask)
                : controlled_sampler().sample(std::span(&row, 1),
                                              std::span(&range, 1), penalties,
-                                             program().last_logits_row());
+                                             program().last_logits_row(),
+                                             mask_words, mask_words_per_row,
+                                             active_mask);
     result.token = selected.tokens.front();
     result.host_read_bytes += selected.host_read_bytes;
     result.submission.dispatch_count += selected.submission.dispatch_count;
@@ -3105,8 +3565,10 @@ public:
   }
 
   void resolve_anchor_if_needed() {
-    const bool controlled_sample = controls_ &&
-        (request_.sampling.has_penalties() || controls_->forced_token().has_value());
+    const bool controlled_sample =
+        controls_ &&
+        (request_.sampling.has_penalties() || controls_->is_grammar_active() ||
+         controls_->forced_token().has_value());
     if (controlled_sample) {
       apply_controlled_sample(step_, needs_anchor_resample_);
       pending_anchor_logits_.clear();
@@ -3118,8 +3580,11 @@ public:
     step_.token = owner_.sample_anchor(pending_anchor_logits_, prompt_.size(),
                                        sampling_);
     const auto skey = make_sampling_key(request_.sampling);
-    owner_.prefix_cache.update_anchor_sample(session_execution_identity_,
-                                             prompt_, skey, step_.token);
+    {
+      std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+      owner_.prefix_cache.update_anchor_sample(session_execution_identity_,
+                                               prompt_, skey, step_.token);
+    }
     pending_anchor_logits_.clear();
     needs_anchor_resample_ = false;
   }
@@ -3145,17 +3610,17 @@ public:
   }
 
   [[nodiscard]] bool should_save_prefix() const noexcept {
-    if (!owner_.prefix_cache.enabled() ||
-        cancelled_->load(std::memory_order_acquire))
+    if (!owner_.prefix_cache.enabled() || is_hard_aborted())
       return false;
     // Skip redundant full-prompt save + read_last_logits_bf16 on unpinned warm
     // tail hits extending an already-pinned shared prefix (B=1 / B=4 CoW and
     // 2K..64K warm decode scaling), re-enabling 1-CB fused sampling!
     if (!request_.pin_prefix && matched_pinned_prefix_)
       return false;
-    // In rolling UMA mode, unpinned multi-token turns defer checkpointing to
-    // decode-end (save_post_decode_prefix), keeping 1-CB fused sampling active
-    // and avoiding double checkpoints / read_last_logits_bf16() on every turn.
+    // In rolling UMA mode, unpinned multi-token turns defer full-prompt
+    // anchor-logits checkpointing to decode-end (save_post_decode_prefix),
+    // while explicit checkpoint_targets (SharedPinned/PreGenHistory/SessionAnchor)
+    // are still saved along the prefill path.
     if (owner_.rolling_prefix_cache && !request_.pin_prefix &&
         request_.max_new_tokens > 1)
       return false;
@@ -3163,8 +3628,7 @@ public:
   }
 
   [[nodiscard]] bool will_save_sparse_anchor(std::size_t next_offset) const {
-    if (!owner_.prefix_cache.enabled() ||
-        cancelled_->load(std::memory_order_acquire))
+    if (!owner_.prefix_cache.enabled() || is_hard_aborted())
       return false;
     if (const auto *pool = program().kv_page_pool();
         pool != nullptr && pool->is_physical_decoupled())
@@ -3184,34 +3648,216 @@ public:
            program().non_kv_checkpoint_bytes() + est_kv;
   }
 
-  void maybe_save_sparse_anchor() {
-    const std::size_t think_anchor = open_thinking_anchor_offset();
-    if (think_anchor > 0U && offset_ == think_anchor &&
-        saved_think_anchor_id_ == 0ULL &&
-        !cancelled_->load(std::memory_order_acquire)) {
-      save_rolling_thinking_anchor(think_anchor);
+  void plan_checkpoint_targets() {
+    planned_checkpoint_targets_.clear();
+    prefix_created_tokens_ = 0;
+    if (!owner_.prefix_cache.enabled() || prompt_.empty()) {
       return;
     }
-    // Snapshot ONLY the single pre-tail 1024-aligned boundary so 0 -> pre_tail
-    // runs at full 2048/4096-chunk async pipelined speed with zero intermediate
-    // stalls or pin explosion.
-    if (!will_save_sparse_anchor(offset_))
+    const bool decoupled =
+        (program().kv_page_pool() != nullptr &&
+         program().kv_page_pool()->is_physical_decoupled());
+    bool has_explicit_pre_gen = false;
+    std::size_t history_len = prompt_.size();
+    for (const auto &t : request_.checkpoint_targets) {
+      if (t.token_offset > matched_tokens_ &&
+          t.token_offset <= prompt_.size()) {
+        planned_checkpoint_targets_.push_back(t);
+        if (t.kind == PrefixCheckpointKind::PreGenHistory) {
+          has_explicit_pre_gen = true;
+          history_len = std::min<std::size_t>(history_len, t.token_offset);
+        }
+      }
+    }
+    const std::size_t think_anchor = open_thinking_anchor_offset();
+    if (think_anchor > matched_tokens_ && think_anchor < prompt_.size() &&
+        !has_explicit_pre_gen) {
+      planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
+          .token_offset = static_cast<std::uint32_t>(think_anchor),
+          .kind = PrefixCheckpointKind::PreGenHistory,
+          .pin = false,
+      });
+      history_len = std::min<std::size_t>(history_len, think_anchor);
+    }
+    if (!decoupled && effective_session_id_hash_ != 0ULL) {
+      std::optional<std::uint32_t> dyn_lcp;
+      {
+        std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+        dyn_lcp = owner_.prefix_cache.compute_dynamic_lcp_anchor(
+            effective_session_id_hash_, prompt_, matched_tokens_, history_len);
+      }
+      if (dyn_lcp.has_value() && *dyn_lcp > matched_tokens_ &&
+          *dyn_lcp < prompt_.size()) {
+        planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
+            .token_offset = *dyn_lcp,
+            .kind = PrefixCheckpointKind::SessionAnchor,
+            .pin = false,
+        });
+      }
+    }
+    if (!decoupled && owner_.rolling_prefix_cache && !request_.pin_prefix &&
+        prompt_.size() > matched_tokens_ + 8192U) {
+      for (std::size_t off = ((matched_tokens_ / 8192U) + 1U) * 8192U;
+           off + 512U < prompt_.size(); off += 8192U) {
+        if (off > matched_tokens_) {
+          planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
+              .token_offset = static_cast<std::uint32_t>(off),
+              .kind = PrefixCheckpointKind::SessionAnchor,
+              .pin = false,
+          });
+        }
+      }
+    }
+    const std::size_t pre_tail = pre_tail_anchor_offset();
+    if (pre_tail > matched_tokens_ && pre_tail < prompt_.size() &&
+        will_save_sparse_anchor(pre_tail)) {
+      const bool pin_pre = should_pin_prefix(pre_tail);
+      planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
+          .token_offset = static_cast<std::uint32_t>(pre_tail),
+          .kind = pin_pre ? PrefixCheckpointKind::SharedPinned
+                          : PrefixCheckpointKind::SessionAnchor,
+          .pin = pin_pre,
+      });
+    }
+    auto kind_rank = [](PrefixCheckpointKind k) noexcept -> int {
+      switch (k) {
+      case PrefixCheckpointKind::SharedPinned:
+        return 3;
+      case PrefixCheckpointKind::PreGenHistory:
+        return 2;
+      case PrefixCheckpointKind::PostDecode:
+        return 1;
+      case PrefixCheckpointKind::SessionAnchor:
+        return 0;
+      }
+      return 0;
+    };
+    std::sort(planned_checkpoint_targets_.begin(),
+              planned_checkpoint_targets_.end(),
+              [](const PrefixCheckpointTarget &a,
+                 const PrefixCheckpointTarget &b) {
+                return a.token_offset < b.token_offset;
+              });
+    std::vector<PrefixCheckpointTarget> deduped;
+    deduped.reserve(planned_checkpoint_targets_.size());
+    for (const auto &t : planned_checkpoint_targets_) {
+      if (!deduped.empty() && deduped.back().token_offset == t.token_offset) {
+        auto &prev = deduped.back();
+        prev.pin = prev.pin || t.pin;
+        if (kind_rank(t.kind) > kind_rank(prev.kind)) {
+          prev.kind = t.kind;
+        }
+        if (prev.pin && prev.kind == PrefixCheckpointKind::SessionAnchor) {
+          prev.kind = PrefixCheckpointKind::SharedPinned;
+        }
+      } else {
+        deduped.push_back(t);
+      }
+    }
+    planned_checkpoint_targets_ = std::move(deduped);
+
+    std::size_t max_save_offset = matched_tokens_;
+    for (const auto &t : planned_checkpoint_targets_) {
+      max_save_offset =
+          std::max<std::size_t>(max_save_offset, std::size_t(t.token_offset));
+    }
+    if (owner_.rolling_prefix_cache || should_save_prefix()) {
+      max_save_offset = std::max<std::size_t>(max_save_offset, prompt_.size());
+    }
+    prefix_created_tokens_ =
+        (max_save_offset > matched_tokens_)
+            ? (max_save_offset - matched_tokens_)
+            : 0U;
+  }
+
+  [[nodiscard]] std::optional<PrefixCheckpointTarget>
+  next_mid_checkpoint_target(std::size_t pos) const noexcept {
+    for (const auto &t : planned_checkpoint_targets_) {
+      if (t.token_offset > pos && t.token_offset < prompt_.size()) {
+        return t;
+      }
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] std::optional<PrefixCheckpointTarget>
+  find_checkpoint_target_at(std::size_t pos) const noexcept {
+    for (const auto &t : planned_checkpoint_targets_) {
+      if (t.token_offset == pos) {
+        return t;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void save_checkpoint_target(const PrefixCheckpointTarget &target) {
+    if (!owner_.prefix_cache.enabled() || is_hard_aborted() ||
+        offset_ == 0U || offset_ > prompt_.size()) {
       return;
+    }
+    if (const auto *pool = program().kv_page_pool();
+        pool != nullptr && pool->has_evicted_history()) {
+      return;
+    }
     const auto sub = std::span<const std::uint32_t>(prompt_).first(offset_);
-    const bool pin_entry = should_pin_prefix(offset_);
+    const bool pin_entry =
+        target.pin || target.kind == PrefixCheckpointKind::SharedPinned ||
+        (offset_ == pre_tail_anchor_offset() && should_pin_prefix(offset_));
+    const PrefixCheckpointKind effective_kind =
+        pin_entry ? PrefixCheckpointKind::SharedPinned : target.kind;
     bool inserted = false;
-    const auto evicted = owner_.prefix_cache.insert_checkpoint(
-        slot_, session_execution_identity_, sub, SamplingKey{}, 0u, false,
-        pin_entry,
-        [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
-        &inserted, 0, checkpoint_mtp(offset_));
-    if (pin_entry && inserted)
+    std::uint64_t evicted = 0;
+    std::uint64_t inserted_id = 0;
+    std::uint64_t pinned_after = 0;
+    {
+      std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+      evicted = owner_.prefix_cache.insert_checkpoint(
+          slot_, session_execution_identity_, sub, SamplingKey{}, 0u,
+          /*include_anchor_logits=*/false, pin_entry,
+          [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
+          &inserted, /*supersede_entry_id=*/0ULL, checkpoint_mtp(offset_),
+          effective_kind, effective_session_id_hash_);
+      inserted_id = owner_.prefix_cache.last_inserted_id();
+      pinned_after = owner_.prefix_cache.pinned_count();
+    }
+    if (pin_entry && inserted && offset_ == pre_tail_anchor_offset()) {
       pre_tail_pinned_ = true;
+    }
+    if (inserted && effective_kind == PrefixCheckpointKind::PreGenHistory) {
+      saved_think_anchor_id_ = inserted_id;
+      if (slot_ < owner_.slot_rolling_think_anchor_ids.size()) {
+        owner_.slot_rolling_think_anchor_ids[slot_] = inserted_id;
+      }
+      if (owner_.mtp_shared_kv_pages == 0U &&
+          slot_ < owner_.slot_mtp_think_frontier.size()) {
+        owner_.slot_mtp_think_frontier[slot_].clear();
+        if (mtp_active() && offset_ > 0U &&
+            mtp()->committed_tokens() + 1U == std::uint32_t(offset_) &&
+            mtp()->has_pending_trunk()) {
+          auto snap = mtp()->snapshot_pending_trunk();
+          if (!snap.empty()) {
+            owner_.slot_mtp_think_frontier[slot_].tokens.assign(
+                prompt_.begin(), prompt_.begin() + std::ptrdiff_t(offset_));
+            owner_.slot_mtp_think_frontier[slot_].pending_trunk =
+                std::move(snap);
+            if (owner_.slot_mtp_post_frontier[slot_].tokens.size() > offset_) {
+              owner_.slot_mtp_post_frontier[slot_].clear();
+            }
+          }
+        }
+      }
+    }
     {
       std::scoped_lock lock(backend_.stats_mutex_);
       backend_.backend_stats_.prefix_evictions += evicted;
-      backend_.backend_stats_.prefix_pinned_entries =
-          owner_.prefix_cache.pinned_count();
+      backend_.backend_stats_.prefix_pinned_entries = pinned_after;
+    }
+  }
+
+  void maybe_save_sparse_anchor() {
+    if (const auto target = find_checkpoint_target_at(offset_)) {
+      save_checkpoint_target(*target);
+      return;
     }
   }
 
@@ -3245,17 +3891,24 @@ public:
   }
 
   void save_rolling_thinking_anchor(std::size_t prefix_len) {
-    release_prior_slot_rolling_pair_if_matched();
     const auto sub = std::span<const std::uint32_t>(prompt_).first(prefix_len);
     bool inserted = false;
-    const auto evicted = owner_.prefix_cache.insert_checkpoint(
-        slot_, session_execution_identity_, sub, SamplingKey{}, 0u,
-        /*include_anchor_logits=*/false, /*pin_entry=*/false,
-        [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
-        &inserted, /*supersede_entry_id=*/matched_entry_id_,
-        checkpoint_mtp(prefix_len));
+    std::uint64_t evicted = 0;
+    std::uint64_t inserted_id = 0;
+    std::uint64_t pinned_after = 0;
+    {
+      std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+      evicted = owner_.prefix_cache.insert_checkpoint(
+          slot_, session_execution_identity_, sub, SamplingKey{}, 0u,
+          /*include_anchor_logits=*/false, /*pin_entry=*/false,
+          [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
+          &inserted, /*supersede_entry_id=*/0ULL, checkpoint_mtp(prefix_len),
+          PrefixCheckpointKind::PreGenHistory, effective_session_id_hash_);
+      inserted_id = owner_.prefix_cache.last_inserted_id();
+      pinned_after = owner_.prefix_cache.pinned_count();
+    }
     if (inserted && slot_ < owner_.slot_rolling_think_anchor_ids.size()) {
-      saved_think_anchor_id_ = owner_.prefix_cache.last_inserted_id();
+      saved_think_anchor_id_ = inserted_id;
       owner_.slot_rolling_think_anchor_ids[slot_] = saved_think_anchor_id_;
       if (owner_.mtp_shared_kv_pages == 0U &&
           slot_ < owner_.slot_mtp_think_frontier.size()) {
@@ -3279,8 +3932,7 @@ public:
     }
     std::scoped_lock lock(backend_.stats_mutex_);
     backend_.backend_stats_.prefix_evictions += evicted;
-    backend_.backend_stats_.prefix_pinned_entries =
-        owner_.prefix_cache.pinned_count();
+    backend_.backend_stats_.prefix_pinned_entries = pinned_after;
   }
 
   [[nodiscard]] bool has_open_thinking_turn() const noexcept {
@@ -3325,10 +3977,14 @@ public:
   void save_prefix() {
     if (offset_ != prompt_.size())
       return;
+    const auto end_target = find_checkpoint_target_at(prompt_.size());
     if (!should_save_prefix()) {
+      if (end_target.has_value()) {
+        save_checkpoint_target(*end_target);
+        return;
+      }
       if (saved_think_anchor_id_ == 0ULL && owner_.rolling_prefix_cache &&
-          owner_.prefix_cache.enabled() &&
-          !cancelled_->load(std::memory_order_acquire) &&
+          owner_.prefix_cache.enabled() && !is_hard_aborted() &&
           !request_.pin_prefix && request_.max_new_tokens > 1 &&
           has_open_thinking_turn()) {
         save_rolling_thinking_anchor(prompt_.size());
@@ -3339,17 +3995,31 @@ public:
     // request, save the full prompt (+tail) unpinned so only the shared prefix
     // consumes pinned budget.
     const bool pin_entry =
-        !pre_tail_pinned_ && should_pin_prefix(prompt_.size());
-    const auto evicted = owner_.prefix_cache.insert_checkpoint(
-        slot_, session_execution_identity_, prompt_,
-        make_sampling_key(request_.sampling), step_.token, true, pin_entry,
-        [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
-        nullptr, 0, checkpoint_mtp(offset_));
+        (end_target.has_value() &&
+         (end_target->pin ||
+          end_target->kind == PrefixCheckpointKind::SharedPinned)) ||
+        (!pre_tail_pinned_ && should_pin_prefix(prompt_.size()));
+    const PrefixCheckpointKind save_kind =
+        pin_entry ? PrefixCheckpointKind::SharedPinned
+                  : (end_target.has_value()
+                         ? end_target->kind
+                         : PrefixCheckpointKind::PreGenHistory);
+    std::uint64_t evicted = 0;
+    std::uint64_t pinned_after = 0;
+    {
+      std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+      evicted = owner_.prefix_cache.insert_checkpoint(
+          slot_, session_execution_identity_, prompt_,
+          make_sampling_key(request_.sampling), step_.token, true, pin_entry,
+          [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
+          nullptr, /*supersede_entry_id=*/0ULL, checkpoint_mtp(offset_),
+          save_kind, effective_session_id_hash_);
+      pinned_after = owner_.prefix_cache.pinned_count();
+    }
     {
       std::scoped_lock lock(backend_.stats_mutex_);
       backend_.backend_stats_.prefix_evictions += evicted;
-      backend_.backend_stats_.prefix_pinned_entries =
-          owner_.prefix_cache.pinned_count();
+      backend_.backend_stats_.prefix_pinned_entries = pinned_after;
     }
   }
 
@@ -3377,8 +4047,7 @@ public:
 
   void save_post_decode_prefix() {
     if (!owner_.rolling_prefix_cache || !owner_.prefix_cache.enabled() ||
-        cancelled_->load(std::memory_order_acquire) || request_.pin_prefix ||
-        post_decode_saved_)
+        is_hard_aborted() || request_.pin_prefix || post_decode_saved_)
       return;
     post_decode_saved_ = true;
     drain_in_flight_commit();
@@ -3387,29 +4056,30 @@ public:
     const auto pos = std::size_t(program().position());
     if (pos <= matched_tokens_ || committed_tokens_.size() != pos)
       return;
-    if (saved_think_anchor_id_ == 0ULL) {
-      release_prior_slot_rolling_pair_if_matched();
+    if (const auto *pool = program().kv_page_pool();
+        pool != nullptr && pool->has_evicted_history()) {
+      return;
     }
-    const std::uint64_t supersede_id =
-        (saved_think_anchor_id_ != 0ULL) ? 0ULL : matched_entry_id_;
     if (owner_.mtp_shared_kv_pages != 0U)
       seal_mtp_after_decode(pos);
     bool inserted = false;
-    const auto evicted = owner_.prefix_cache.insert_checkpoint(
-        slot_, session_execution_identity_, committed_tokens_, SamplingKey{},
-        0u,
-        /*include_anchor_logits=*/false, /*pin_entry=*/false,
-        [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
-        &inserted, /*supersede_entry_id=*/supersede_id, checkpoint_mtp(pos));
+    std::uint64_t evicted = 0;
+    std::uint64_t inserted_id = 0;
+    std::uint64_t pinned_after = 0;
+    {
+      std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+      evicted = owner_.prefix_cache.insert_checkpoint(
+          slot_, session_execution_identity_, committed_tokens_, SamplingKey{},
+          0u,
+          /*include_anchor_logits=*/false, /*pin_entry=*/false,
+          [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
+          &inserted, /*supersede_entry_id=*/0ULL, checkpoint_mtp(pos),
+          PrefixCheckpointKind::PostDecode, effective_session_id_hash_);
+      inserted_id = owner_.prefix_cache.last_inserted_id();
+      pinned_after = owner_.prefix_cache.pinned_count();
+    }
     if (inserted && slot_ < owner_.slot_rolling_post_ids.size()) {
-      owner_.slot_rolling_post_ids[slot_] =
-          owner_.prefix_cache.last_inserted_id();
-      if (saved_think_anchor_id_ == 0ULL) {
-        owner_.slot_rolling_think_anchor_ids[slot_] = 0ULL;
-        if (slot_ < owner_.slot_mtp_think_frontier.size()) {
-          owner_.slot_mtp_think_frontier[slot_].clear();
-        }
-      }
+      owner_.slot_rolling_post_ids[slot_] = inserted_id;
       if (owner_.mtp_shared_kv_pages == 0U &&
           slot_ < owner_.slot_mtp_post_frontier.size()) {
         owner_.slot_mtp_post_frontier[slot_].clear();
@@ -3430,8 +4100,7 @@ public:
     {
       std::scoped_lock lock(backend_.stats_mutex_);
       backend_.backend_stats_.prefix_evictions += evicted;
-      backend_.backend_stats_.prefix_pinned_entries =
-          owner_.prefix_cache.pinned_count();
+      backend_.backend_stats_.prefix_pinned_entries = pinned_after;
     }
   }
 
@@ -3792,18 +4461,19 @@ public:
         (qwen4_packed_batch_disabled() ||
          owner_.qwen4_needs_cpu_ple_staging()))
       return false;
-    if (cancelled_->load(std::memory_order_acquire) ||
+    if (is_hard_aborted() || is_soft_stopped() ||
         in_flight_ar_.has_value() || in_flight_prefill_.has_value() ||
-        in_flight_commit_.has_value())
+        in_flight_mtp_prime_.has_value() || in_flight_commit_.has_value())
       return false;
     if (offset_ < prompt_.size()) {
       if (owner_.config.is_qwen4_exp)
         return false;
       if (controls_ && controls_->needs_intervention_within(1U))
         return false;
-      if (const std::size_t ta = open_thinking_anchor_offset(); ta > offset_)
+      if (next_mid_checkpoint_target(offset_).has_value())
         return false;
-      return prompt_.size() - offset_ <= 8;
+      const std::size_t max_tail = owner_.shared_head ? 8U : 64U;
+      return prompt_.size() - offset_ <= max_tail;
     }
     if (mtp_active()) {
       if (controls_ && controls_->needs_intervention_within(5U))
@@ -3824,7 +4494,7 @@ public:
   }
 
   [[nodiscard]] bool is_spec_verify_ready() const {
-    return !cancelled_->load(std::memory_order_acquire) &&
+    return !is_hard_aborted() && !is_soft_stopped() &&
            offset_ >= prompt_.size() && draft() != nullptr && produced_ > 0;
   }
 
@@ -3854,9 +4524,11 @@ public:
       *out_wants_dflash_draft = false;
     if (out_wants_mtp_draft)
       *out_wants_mtp_draft = false;
-    if (cancelled_->load(std::memory_order_acquire))
+    if (is_hard_aborted())
       return ExecutionResult{.kind = EventKind::aborted,
                              .finish_reason = "cancelled"};
+    if (is_soft_stopped())
+      return handle_soft_stop();
     pending_input_.clear();
     pending_mtp_probe_ = false;
     pending_prefill_ = offset_ < prompt_.size();
@@ -3882,7 +4554,7 @@ public:
     pending_verify_ = !pending_prefill_ && (draft() != nullptr || mtp_active());
     if (pending_prefill_) {
       const auto count = prompt_.size() - offset_;
-      if (count > 8)
+      if (count > 64)
         throw std::logic_error("P10 large prefill not batchable");
       pending_input_.insert(pending_input_.end(), prompt_.begin() + offset_,
                             prompt_.end());
@@ -4091,10 +4763,14 @@ public:
       stats.actual_t = stats.actual_m = std::uint32_t(pending_input_.size());
       stats.actual_k = pending_k_;
     }
-    if (cancelled_->load(std::memory_order_acquire)) {
+    if (is_hard_aborted()) {
       program().abort_verify();
       return ExecutionResult{.kind = EventKind::aborted,
                              .finish_reason = "cancelled"};
+    }
+    if (is_soft_stopped()) {
+      program().abort_verify();
+      return handle_soft_stop();
     }
     return std::nullopt;
   }
@@ -4149,10 +4825,14 @@ public:
       pending_cost_->add_select(RoundCostRecorder::milliseconds(sample_begin));
     }
     const auto count = publisher_.preview_count(verified.licensed_outputs);
-    if (cancelled_->load(std::memory_order_acquire)) {
+    if (is_hard_aborted()) {
       program().abort_verify();
       return ExecutionResult{.kind = EventKind::aborted,
                              .finish_reason = "cancelled"};
+    }
+    if (is_soft_stopped()) {
+      program().abort_verify();
+      return handle_soft_stop();
     }
     out_commit.icb = pending_cost_->measure(RoundCostRecorder::replay, [&] {
       return program().prepare_commit_prefix(std::uint32_t(count));
@@ -4244,9 +4924,11 @@ public:
           batch_total_m, pending_proposal_.context_rows_projected > 16U);
     }
 
-    if (cancelled_->load(std::memory_order_acquire))
+    if (is_hard_aborted())
       return ExecutionResult{.kind = EventKind::aborted,
                              .finish_reason = "cancelled"};
+    if (is_soft_stopped())
+      return handle_soft_stop();
     const bool stopped = pending_cost_->measure(RoundCostRecorder::publish, [&] {
       for (std::size_t i = 0; i < count; ++i)
         if (!publish_token(pc.verified.licensed_outputs[i]))
@@ -4278,12 +4960,22 @@ public:
 
   std::optional<ExecutionResult> advance_contended(std::size_t contended_cap,
                                                    bool had_active_decodes) {
-    if (cancelled_->load(std::memory_order_acquire)) {
+    if (is_hard_aborted()) {
       drain_in_flight_prefill();
       drain_in_flight_ar();
       drain_in_flight_commit();
+      if (offset_ < prompt_.size()) {
+        maybe_save_aborted_prefill_anchor();
+      }
       return ExecutionResult{.kind = EventKind::aborted,
                              .finish_reason = "cancelled"};
+    }
+    if (is_soft_stopped()) {
+      return handle_soft_stop();
+    }
+    {
+      std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+      owner_.prefix_cache.drain_completed_archives();
     }
     if (in_flight_commit_.has_value() &&
         (had_active_decodes || owner_.active_occupied_count() > 1U)) {
@@ -4296,6 +4988,18 @@ public:
           !had_active_decodes && owner_.active_occupied_count() == 1U &&
           !mtp_active() && !in_flight_prefill_.has_value()) {
         blend_attempted_ = true;
+        GpuExecutionArbiter::Lease arb_lease;
+        if (owner_.gpu_arbiter != nullptr && owner_.gpu_arbiter_client_id != 0U) {
+          arb_lease = owner_.gpu_arbiter->acquire(
+              owner_.gpu_arbiter_client_id, GpuWorkTier::Prefill,
+              owner_.scheduler.ema_prefill_ms_per_tok *
+                  double(prompt_.size() - offset_),
+              cancel_flags_.get());
+          if (arb_lease.cancelled()) {
+            return ExecutionResult{.kind = EventKind::aborted,
+                                   .finish_reason = "cancelled"};
+          }
+        }
         const auto pf_begin = RoundCostRecorder::Clock::now();
         step_ = with_page_pressure([&] {
           return program().run_blend_prefill(
@@ -4307,12 +5011,18 @@ public:
         const double pf_ms =
             step_.submission.timing.gpu_ms > 0.0 ? step_.submission.timing.gpu_ms
                                                  : pf_wall;
+        arb_lease.record_gpu_ms(pf_ms);
         owner_.scheduler.observe_prefill_chunk(consumed, pf_ms,
-                                               had_active_decodes);
+                                               had_active_decodes,
+                                               request_.priority);
         committed_tokens_.insert(
             committed_tokens_.end(),
             prompt_.begin() + static_cast<std::ptrdiff_t>(offset_),
             prompt_.end());
+        if (slot_ < owner_.slot_pld_drafters.size() &&
+            owner_.prompt_lookup_mode != PromptLookupMode::Off) {
+          owner_.pld_drafter_at(slot_).ingest(committed_tokens_);
+        }
         offset_ = prompt_.size();
         save_prefix();
         std::scoped_lock lock(backend_.stats_mutex_);
@@ -4378,8 +5088,7 @@ public:
       }
       const bool use_contended =
           owner_.chunked_prefill_enabled &&
-          (had_active_decodes || contended_cap != 0 ||
-           owner_.active_occupied_count() != 1U);
+          (had_active_decodes || contended_cap != 0);
       const std::size_t effective_contended_cap =
           contended_cap == 0
               ? std::size_t(uncontended_cap)
@@ -4395,14 +5104,10 @@ public:
       if (count > std::size_t(primary_ws_rows)) {
         count = std::size_t(primary_ws_rows);
       }
-      const std::size_t pre_tail = pre_tail_anchor_offset();
-      if (pre_tail > offset_ && offset_ + count > pre_tail &&
-          will_save_sparse_anchor(pre_tail)) {
-        count = pre_tail - offset_;
-      }
-      const std::size_t think_anchor = open_thinking_anchor_offset();
-      if (think_anchor > offset_ && offset_ + count > think_anchor) {
-        count = think_anchor - offset_;
+      if (const auto mid_target = next_mid_checkpoint_target(offset_);
+          mid_target.has_value() &&
+          offset_ + count > std::size_t(mid_target->token_offset)) {
+        count = std::size_t(mid_target->token_offset) - offset_;
       }
       const auto chunk_span = std::span(prompt_).subspan(offset_, count);
       if (owner_.config.is_qwen4_exp && offset_ + count < prompt_.size()) {
@@ -4414,8 +5119,7 @@ public:
       }
       const bool is_last_chunk = (offset_ + count == prompt_.size());
       const bool need_sync_anchor =
-          will_save_sparse_anchor(offset_ + count) ||
-          (think_anchor > 0U && offset_ + count == think_anchor);
+          find_checkpoint_target_at(offset_ + count).has_value();
 
       bool streaming_blocks_pipeline = false;
       if (owner_.kv_accel_resolution.p1_actkv_enabled &&
@@ -4437,22 +5141,30 @@ public:
                (pool->active_pages() + chunk_pages_needed >
                 hard_cap_pages + 64U));
           if (need_pre_evict) {
-            if (in_flight_prefill_.has_value()) {
+            if (in_flight_prefill_.has_value() ||
+                in_flight_mtp_prime_.has_value()) {
               flush_in_flight_prefill(had_active_decodes);
             }
             const std::uint32_t target = actkv.streaming_eviction_target_pages(
                 *pool, std::uint32_t(count), 2U);
             maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillChunk,
                                         target);
-            while (!pool->can_append(std::uint32_t(count)) &&
-                   owner_.prefix_cache.evict_for_page_pressure(
-                       slot_, [&](std::size_t s) -> QwenForward & {
-                         return owner_.program_at(s);
-                       })) {
+            while (!pool->can_append(std::uint32_t(count))) {
+              bool evicted_any = false;
+              std::uint64_t pinned_after = 0;
+              {
+                std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+                evicted_any = owner_.prefix_cache.evict_for_page_pressure(
+                    slot_, [&](std::size_t s) -> QwenForward & {
+                      return owner_.program_at(s);
+                    });
+                pinned_after = owner_.prefix_cache.pinned_count();
+              }
+              if (!evicted_any)
+                break;
               std::scoped_lock lock(backend_.stats_mutex_);
               ++backend_.backend_stats_.prefix_evictions;
-              backend_.backend_stats_.prefix_pinned_entries =
-                  owner_.prefix_cache.pinned_count();
+              backend_.backend_stats_.prefix_pinned_entries = pinned_after;
             }
           }
           if (pool->is_physical_decoupled() ||
@@ -4463,19 +5175,37 @@ public:
         }
       }
 
-      if (!is_last_chunk && !had_active_decodes &&
-          owner_.active_occupied_count() == 1U && !mtp_active() &&
+      const bool mtp_pipe_ok =
+          !mtp_active() ||
+          mtp()->can_pipeline_mtp_prime(count, was_first_chunk, slot_ != 0U);
+      const bool single_model_arb =
+          (owner_.gpu_arbiter == nullptr ||
+           owner_.gpu_arbiter->active_model_count() <= 1U);
+      if (!is_last_chunk && !had_active_decodes && single_model_arb &&
+          owner_.active_occupied_count() == 1U && mtp_pipe_ok &&
           !need_sync_anchor && !streaming_blocks_pipeline &&
           program().can_pipeline_prefill(count)) {
         auto next_pf = with_page_pressure(
             [&] { return program().enqueue_prefill_step(chunk_span); });
-        if (in_flight_prefill_.has_value()) {
+        std::optional<MtpAsyncPrimeStep> next_mtp;
+        if (mtp_active()) {
+          next_mtp = mtp()->enqueue_prime_prefill_chunk(
+              chunk_span, was_first_chunk, mtp_pipe_slot_, 0U, slot_ != 0U);
+          mtp_pipe_slot_ ^= 1U;
+        }
+        if (in_flight_prefill_.has_value() ||
+            in_flight_mtp_prime_.has_value()) {
           flush_in_flight_prefill(false);
         }
         in_flight_prefill_ = std::move(next_pf);
+        in_flight_mtp_prime_ = std::move(next_mtp);
         offset_ += count;
         committed_tokens_.insert(committed_tokens_.end(), chunk_span.begin(),
                                  chunk_span.end());
+        if (slot_ < owner_.slot_pld_drafters.size() &&
+            owner_.prompt_lookup_mode != PromptLookupMode::Off) {
+          owner_.pld_drafter_at(slot_).ingest(committed_tokens_);
+        }
         std::scoped_lock lock(backend_.stats_mutex_);
         auto &stats = backend_.backend_stats_;
         ++stats.ar_steps;
@@ -4485,8 +5215,21 @@ public:
         return std::nullopt;
       }
 
-      if (in_flight_prefill_.has_value()) {
+      if (in_flight_prefill_.has_value() || in_flight_mtp_prime_.has_value()) {
         flush_in_flight_prefill(had_active_decodes);
+      }
+
+      GpuExecutionArbiter::Lease arb_lease;
+      if (owner_.gpu_arbiter != nullptr && owner_.gpu_arbiter_client_id != 0U) {
+        arb_lease = owner_.gpu_arbiter->acquire(
+            owner_.gpu_arbiter_client_id, GpuWorkTier::Prefill,
+            owner_.scheduler.ema_prefill_ms_per_tok * double(count),
+            cancel_flags_.get());
+        if (arb_lease.cancelled()) {
+          maybe_save_aborted_prefill_anchor();
+          return ExecutionResult{.kind = EventKind::aborted,
+                                 .finish_reason = "cancelled"};
+        }
       }
 
       const auto pf_begin = RoundCostRecorder::Clock::now();
@@ -4511,39 +5254,25 @@ public:
 
       {
         // Delegated prefill on a secondary slot executes inside slot 0's shared
-        // workspace (clobbering slot 0's trunk_hidden_buffer). If slot 0 is
-        // actively decoding with MTP and still holds un-folded post-verify trunk
-        // rows (has_pending_trunk() == false), preserve those kMaxFoldTokens rows
-        // across this slot's delegated prefill + MTP priming.
+        // workspace (clobbering slot 0's trunk_hidden_buffer). Preserve slot 0's
+        // post-verify trunk rows via GPU-side copy (0 CPU readback/writeback).
         struct PrimaryTrunkGuard {
-          MetalBuffer *buf = nullptr;
-          std::vector<std::byte> saved;
+          NativeQwenState *owner = nullptr;
+          bool active = false;
           ~PrimaryTrunkGuard() {
-            if (buf && !saved.empty()) {
-              try {
-                buf->write(saved, 0U);
-              } catch (...) {
-              }
+            if (active && owner != nullptr) {
+              owner->restore_slot0_trunk_gpu();
             }
           }
         } primary_trunk_guard;
         if (slot_ != 0U && count > program().memory_plan().workspace_rows &&
             owner_.mtp != nullptr && owner_.occupied.at(0) &&
             !owner_.mtp->has_pending_trunk() &&
-            owner_.program_at(0).position() > 0U) {
-          const auto &trunk_buf = owner_.program_at(0).trunk_hidden_buffer();
-          const std::uint64_t row_cols =
-              owner_.config.is_qwen4_exp
-                  ? (std::uint64_t(owner_.config.hidden_size) *
-                     std::uint64_t(owner_.config.hc_count))
-                  : std::uint64_t(owner_.config.hidden_size);
-          const std::uint64_t save_bytes = std::min<std::uint64_t>(
-              trunk_buf.size(),
-              std::uint64_t(MtpForward::kMaxFoldTokens) * row_cols * 2ULL);
-          if (save_bytes > 0ULL) {
-            primary_trunk_guard.saved = trunk_buf.read(0U, save_bytes);
-            primary_trunk_guard.buf = const_cast<MetalBuffer *>(&trunk_buf);
-          }
+            owner_.program_at(0).position() > 0U &&
+            owner_.slot0_trunk_save_profile.has_value()) {
+          owner_.save_slot0_trunk_gpu();
+          primary_trunk_guard.owner = &owner_;
+          primary_trunk_guard.active = true;
         }
         if (split_for_token0_recall) {
           // Prefill count - 1 tokens so question tail queries populate
@@ -4614,10 +5343,16 @@ public:
           step_.submission.timing.gpu_ms > 0.0
               ? (step_.submission.timing.gpu_ms + mtp_prime_sub.timing.gpu_ms)
               : pf_wall;
-      owner_.scheduler.observe_prefill_chunk(count, pf_ms, had_active_decodes);
+      arb_lease.record_gpu_ms(pf_ms);
+      owner_.scheduler.observe_prefill_chunk(count, pf_ms, had_active_decodes,
+                                             request_.priority);
       offset_ += count;
       committed_tokens_.insert(committed_tokens_.end(), chunk_span.begin(),
                                chunk_span.end());
+      if (slot_ < owner_.slot_pld_drafters.size() &&
+          owner_.prompt_lookup_mode != PromptLookupMode::Off) {
+        owner_.pld_drafter_at(slot_).ingest(committed_tokens_);
+      }
       if (offset_ == prompt_.size()) {
         if (!prefill_kv_boundary_done_ &&
             owner_.kv_accel_resolution.p1_actkv_enabled) {
@@ -4675,7 +5410,7 @@ public:
       }
       return std::nullopt;
     }
-    if (in_flight_prefill_.has_value()) {
+    if (in_flight_prefill_.has_value() || in_flight_mtp_prime_.has_value()) {
       flush_in_flight_prefill(had_active_decodes);
     }
     if (!prefill_kv_boundary_done_) {
@@ -4684,8 +5419,21 @@ public:
     }
     if (produced_ == 0)
       resolve_anchor_if_needed();
+    GpuExecutionArbiter::Lease dec_lease;
+    if (owner_.gpu_arbiter != nullptr && owner_.gpu_arbiter_client_id != 0U) {
+      dec_lease = owner_.gpu_arbiter->acquire(
+          owner_.gpu_arbiter_client_id, GpuWorkTier::Decode,
+          owner_.scheduler.ema_decode_round_ms, cancel_flags_.get());
+      if (dec_lease.cancelled()) {
+        return ExecutionResult{.kind = EventKind::aborted,
+                               .finish_reason = "cancelled"};
+      }
+    }
+    const auto dec_begin = RoundCostRecorder::Clock::now();
     auto out = draft() ? advance_dflash()
                        : (mtp_active() ? advance_mtp() : advance_ar());
+    const double dec_wall = RoundCostRecorder::milliseconds(dec_begin);
+    dec_lease.record_gpu_ms(dec_wall);
     if (out.has_value() && out->kind == EventKind::finished) {
       drain_in_flight_commit();
       drain_in_flight_ar();
@@ -4697,16 +5445,24 @@ public:
   }
 
   std::optional<ExecutionResult> advance() override {
+    const auto hint = owner_.snapshot_scheduler_hint();
     const bool ext_contended =
-        owner_.external_gpu_contended.load(std::memory_order_acquire);
+        owner_.external_gpu_contended.load(std::memory_order_acquire) ||
+        hint.gpu_contended || hint.active_models > 1U;
+    const std::size_t rem =
+        offset_ < prompt_.size() ? (prompt_.size() - offset_) : 0U;
     const std::size_t cap =
-        ext_contended ? owner_.scheduler.calibrated_contended_budget() : 0;
+        ext_contended ? owner_.scheduler.calibrated_contended_budget(
+                            request_.priority, rem, hint)
+                      : 0U;
     return advance_contended(cap, ext_contended);
   }
 
   std::optional<RequestStats> request_stats() const override {
     RequestStats result = request_stats_;
     result.prefix_restored_tokens = matched_tokens_;
+    result.prefix_created_tokens = prefix_created_tokens_;
+    result.matched_checkpoint_kind = matched_checkpoint_kind_;
     if (result.spec_rounds == 0)
       result.decode_mode = "ar";
     else if (result.ar_steps > 0)
@@ -4750,15 +5506,32 @@ private:
   TargetGpuVerifier *verifier() { return owner_.verifier_at(slot_); }
 
   void flush_in_flight_prefill(bool had_active_decodes) {
-    if (!in_flight_prefill_.has_value())
+    if (!in_flight_prefill_.has_value() && !in_flight_mtp_prime_.has_value())
       return;
-    auto done = program().finish_prefill_step(std::move(*in_flight_prefill_));
-    in_flight_prefill_.reset();
-    const double pf_ms = done.submission.timing.gpu_ms > 0.0
-                             ? done.submission.timing.gpu_ms
-                             : done.submission.timing.wall_ms;
+    QwenForwardResult done{};
+    bool had_target = false;
+    if (in_flight_prefill_.has_value()) {
+      done = program().finish_prefill_step(std::move(*in_flight_prefill_));
+      in_flight_prefill_.reset();
+      had_target = true;
+    }
+    MetalSubmission mtp_done{};
+    if (in_flight_mtp_prime_.has_value()) {
+      if (mtp() != nullptr) {
+        mtp_done = mtp()->drain_prime_prefill_step(
+            std::move(*in_flight_mtp_prime_));
+      }
+      in_flight_mtp_prime_.reset();
+    }
+    if (!had_target)
+      return;
+    const double pf_ms =
+        done.submission.timing.gpu_ms > 0.0
+            ? (done.submission.timing.gpu_ms + mtp_done.timing.gpu_ms)
+            : (done.submission.timing.wall_ms + mtp_done.timing.wall_ms);
     owner_.scheduler.observe_prefill_chunk(done.tokens, pf_ms,
-                                           had_active_decodes);
+                                           had_active_decodes,
+                                           request_.priority);
     std::scoped_lock lock(backend_.stats_mutex_);
     auto &stats = backend_.backend_stats_;
     stats.short_matrix_calls += done.short_matrix_calls;
@@ -4767,7 +5540,8 @@ private:
     accumulate_prefill_telemetry_locked(stats, done.prefill_delta);
     if (done.submission.timing.gpu_ms > 0.0) {
       ++stats.ar_gpu_timed_steps;
-      stats.ar_prefill_gpu_ms += done.submission.timing.gpu_ms;
+      stats.ar_prefill_gpu_ms +=
+          done.submission.timing.gpu_ms + mtp_done.timing.gpu_ms;
     }
   }
 
@@ -4778,6 +5552,16 @@ private:
       } catch (...) {
       }
       in_flight_prefill_.reset();
+    }
+    if (in_flight_mtp_prime_.has_value()) {
+      try {
+        if (mtp() != nullptr) {
+          static_cast<void>(mtp()->drain_prime_prefill_step(
+              std::move(*in_flight_mtp_prime_)));
+        }
+      } catch (...) {
+      }
+      in_flight_mtp_prime_.reset();
     }
   }
 
@@ -4835,9 +5619,19 @@ private:
       std::array<std::optional<std::uint32_t>, 8> forced{};
       std::array<std::array<std::uint32_t, 2>, 8> ranges{};
       std::vector<RequestPenaltyToken> penalties;
+      std::vector<std::int32_t> draft_i32;
+      draft_i32.reserve(steps.size());
+      for (const auto &st : steps) {
+        draft_i32.push_back(st.token);
+      }
+      std::vector<std::uint32_t> mask_words;
+      std::size_t mask_words_per_row = 0;
+      const std::uint32_t active_mask = controls_->prepare_grammar_bitmasks(
+          draft_i32, mask_words, mask_words_per_row);
       const auto width = steps.size() + 1;
       const auto pos = prog.position();
-      bool has_controls = request_.sampling.has_penalties();
+      bool has_controls =
+          request_.sampling.has_penalties() || (active_mask != 0U);
       bool needs_sample = false;
       for (std::size_t i = 0; i < width; ++i) {
         forced.at(i) = trial.forced_token();
@@ -4845,7 +5639,7 @@ private:
         needs_sample |= !forced[i];
         rows[i] = controlled_row(pos + i + 1, !forced[i]);
         ranges[i][0] = std::uint32_t(penalties.size());
-        if (!forced[i])
+        if (!forced[i] && request_.sampling.has_penalties())
           trial.append_penalties(penalties);
         ranges[i][1] = std::uint32_t(penalties.size()) - ranges[i][0];
         if (i < steps.size())
@@ -4855,14 +5649,15 @@ private:
         step_ = cost.measure(RoundCostRecorder::verify, [&] {
           return with_page_pressure([&] { return prog.verify(input, sampling_); });
         });
-        if (cancelled_->load(std::memory_order_acquire))
+        if (is_hard_aborted() || is_soft_stopped())
           return true;
         const auto sample_begin = RoundCostRecorder::Clock::now();
         PositionSamplingResult selected;
         try {
           if (needs_sample)
-            selected = controlled_sampler().sample(std::span(rows).first(width),
-                std::span(ranges).first(width), penalties, 0U);
+            selected = controlled_sampler().sample(
+                std::span(rows).first(width), std::span(ranges).first(width),
+                penalties, 0U, mask_words, mask_words_per_row, active_mask);
         } catch (...) {
           prog.abort_verify();
           throw;
@@ -4909,7 +5704,7 @@ private:
           return prog.finish_verify(std::move(pend_ver),
                                     std::uint32_t(input.size()));
         });
-        if (cancelled_->load(std::memory_order_acquire)) {
+        if (is_hard_aborted() || is_soft_stopped()) {
           if (pend_sel->async_icb) {
             (void)owner_.context.wait_submission(std::move(pend_sel->pending));
           }
@@ -4949,6 +5744,281 @@ private:
     }
   }
 
+  std::optional<ExecutionResult>
+  try_advance_prompt_lookup(bool for_mtp, bool &out_handled) {
+    out_handled = false;
+    if (owner_.prompt_lookup_mode == PromptLookupMode::Off ||
+        verifier() == nullptr || slot_ >= owner_.slot_pld_drafters.size()) {
+      return std::nullopt;
+    }
+    const auto remaining = std::uint32_t(request_.max_new_tokens) - produced_;
+    const auto available =
+        std::uint32_t(backend_.options_.max_context) - program().position();
+    if (remaining <= 1U || available <= 1U) {
+      return std::nullopt;
+    }
+    const std::uint32_t hw_cap_k =
+        for_mtp ? (MtpForward::kMaxFoldTokens - 1U)
+                : PromptLookupDrafter::kMaxDraft;
+    const std::uint32_t max_pld_k =
+        std::min({hw_cap_k, remaining - 1U, available - 1U});
+    if (max_pld_k == 0U) {
+      return std::nullopt;
+    }
+
+    auto &pld = owner_.pld_drafter_at(slot_);
+    const std::uint32_t k =
+        pld.propose(committed_tokens_, anchor_, max_pld_k, pld_draft_);
+    if (k == 0U) {
+      return std::nullopt;
+    }
+    out_handled = true;
+
+    flush_in_flight_commit();
+    drain_in_flight_ar();
+    RoundCostRecorder cost(backend_.backend_stats_, backend_.stats_mutex_, k);
+    MetalSubmission fold_sub{};
+    if (for_mtp && !mtp_committed_tokens_.empty()) {
+      // Fold previous round's committed tokens BEFORE program().verify()
+      // overwrites target_trunk_hidden so MTP stays 100% warm on fallback.
+      fold_sub = cost.measure(RoundCostRecorder::draft, [&] {
+        return mtp()->fold_committed_only(mtp_committed_tokens_, true);
+      });
+      mtp_committed_tokens_.clear();
+    }
+
+    std::vector<std::uint32_t> input;
+    input.reserve(1U + k);
+    input.push_back(anchor_);
+    std::vector<SelectorStep> steps;
+    steps.reserve(k);
+    for (std::uint32_t i = 0U; i < k; ++i) {
+      const auto dtok = pld_draft_[i];
+      input.push_back(dtok);
+      steps.push_back(SelectorStep{
+          .token = std::int32_t(dtok),
+          .candidate_ids = {std::int32_t(dtok)},
+          .probabilities = {1.0F},
+      });
+    }
+
+    TargetGpuVerifyDecision preselected{};
+    const bool pipelined_vs = try_pipelined_verify_and_select(
+        program(), input, steps, cost, preselected);
+    record_spec_step(k, max_pld_k);
+    if (!pipelined_vs) {
+      step_ = cost.measure(RoundCostRecorder::verify, [&] {
+        return with_page_pressure(
+            [&] { return program().verify(input, sampling_); });
+      });
+    }
+    {
+      std::scoped_lock lock(backend_.stats_mutex_);
+      auto &stats = backend_.backend_stats_;
+      ++stats.spec_rounds;
+      ++stats.spec_target_verify_calls;
+      stats.spec_proposal_tokens += k;
+      stats.short_matrix_calls += step_.short_matrix_calls;
+      stats.short_lane_calls += step_.short_lane_calls;
+      stats.spec_host_read_bytes += step_.host_read_bytes;
+      stats.spec_draft_gpu_ms += fold_sub.timing.gpu_ms;
+      stats.spec_verify_gpu_ms += step_.submission.timing.gpu_ms;
+      stats.actual_t = stats.actual_m = std::uint32_t(input.size());
+      stats.actual_k = k;
+    }
+    if (is_hard_aborted()) {
+      program().abort_verify();
+      return ExecutionResult{.kind = EventKind::aborted,
+                             .finish_reason = "cancelled"};
+    }
+    if (is_soft_stopped()) {
+      program().abort_verify();
+      return handle_soft_stop();
+    }
+
+    VerificationResult verified;
+    bool selector_timed = false;
+    if (pipelined_vs) {
+      verified = std::move(preselected.verification);
+      selector_timed = preselected.submission.timing.gpu_ms > 0.0;
+      std::scoped_lock lock(backend_.stats_mutex_);
+      backend_.backend_stats_.spec_host_read_bytes +=
+          preselected.host_read_bytes;
+      backend_.backend_stats_.spec_verify_selector_gpu_ms +=
+          preselected.submission.timing.gpu_ms;
+    } else {
+      const auto sample_begin = RoundCostRecorder::Clock::now();
+      try {
+        auto selected =
+            verifier()->select(steps, sampling_, program().position());
+        verified = std::move(selected.verification);
+        selector_timed = selected.submission.timing.gpu_ms > 0.0;
+        std::scoped_lock lock(backend_.stats_mutex_);
+        backend_.backend_stats_.spec_host_read_bytes +=
+            selected.host_read_bytes;
+        backend_.backend_stats_.spec_verify_selector_gpu_ms +=
+            selected.submission.timing.gpu_ms;
+      } catch (...) {
+        program().abort_verify();
+        throw;
+      }
+      cost.add_select(RoundCostRecorder::milliseconds(sample_begin));
+    }
+
+    const auto count = publisher_.preview_count(verified.licensed_outputs);
+    if (is_hard_aborted()) {
+      program().abort_verify();
+      return ExecutionResult{.kind = EventKind::aborted,
+                             .finish_reason = "cancelled"};
+    }
+    if (is_soft_stopped()) {
+      program().abort_verify();
+      return handle_soft_stop();
+    }
+
+    const bool terminal_round =
+        (count < verified.licensed_outputs.size()) ||
+        (produced_ + count >= std::uint32_t(request_.max_new_tokens));
+    const bool other_timed =
+        step_.submission.timing.gpu_ms > 0.0 && selector_timed;
+    const bool need_kv_evict_sync =
+        owner_.kv_accel_resolution.p1_actkv_enabled &&
+        program().kv_page_pool() != nullptr &&
+        program().kv_page_pool()->active_kv_tokens() + std::uint32_t(count) >
+            owner_.kv_accel_resolution.resolved_budget_tokens;
+    MetalIcbProfile *async_commit_icb = nullptr;
+    if (!terminal_round && !need_kv_evict_sync && count > 0 &&
+        owner_.active_occupied_count() == 1U) {
+      async_commit_icb = cost.measure(RoundCostRecorder::replay, [&] {
+        return program().prepare_commit_prefix(std::uint32_t(count));
+      });
+    }
+    if (async_commit_icb != nullptr) {
+      auto pend_c = cost.measure(RoundCostRecorder::replay, [&] {
+        return owner_.context.replay_icb_async(*async_commit_icb);
+      });
+      (void)cost.measure(RoundCostRecorder::replay, [&] {
+        return program().finish_commit_prefix(std::uint32_t(count), true);
+      });
+      if (count > 0) {
+        committed_tokens_.insert(committed_tokens_.end(), input.begin(),
+                                 input.begin() + std::ptrdiff_t(count));
+      }
+      in_flight_commit_ = InFlightCommit{
+          .pending = std::move(pend_c), .other_phases_gpu_timed = other_timed};
+      cost.mark_committed(std::uint32_t(count));
+      std::scoped_lock lock(backend_.stats_mutex_);
+      auto &stats = backend_.backend_stats_;
+      ++stats.spec_replay_calls;
+      const std::size_t acc_n =
+          std::min(count, std::size_t(verified.accepted_proposals));
+      stats.spec_accepted_tokens += acc_n;
+      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
+    } else {
+      auto commit = cost.measure(RoundCostRecorder::replay, [&] {
+        return program().commit_prefix(std::uint32_t(count));
+      });
+      if (count > 0) {
+        committed_tokens_.insert(committed_tokens_.end(), input.begin(),
+                                 input.begin() + std::ptrdiff_t(count));
+      }
+      if (commit.timing.gpu_ms > 0.0) {
+        last_commit_gpu_ms_ = commit.timing.gpu_ms;
+      }
+      cost.mark_committed(std::uint32_t(count));
+      std::scoped_lock lock(backend_.stats_mutex_);
+      auto &stats = backend_.backend_stats_;
+      ++stats.spec_replay_calls;
+      if (other_timed && (count == 0 || commit.timing.gpu_ms > 0.0))
+        ++stats.spec_gpu_timed_rounds;
+      const std::size_t acc_n =
+          std::min(count, std::size_t(verified.accepted_proposals));
+      stats.spec_accepted_tokens += acc_n;
+      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
+      stats.spec_commit_gpu_ms += commit.timing.gpu_ms;
+    }
+    pld.record_accepted(
+        std::min<std::uint64_t>(count, verified.accepted_proposals));
+    pld.ingest(committed_tokens_);
+    if (async_commit_icb == nullptr && kv_accel_eviction_due()) {
+      maybe_run_kv_accel_boundary(KvEvictionBoundary::VerifyCommit);
+    }
+    if (for_mtp) {
+      if (count > 0) {
+        last_mtp_round_committed_.assign(input.begin(),
+                                         input.begin() + std::ptrdiff_t(count));
+      } else {
+        last_mtp_round_committed_.clear();
+      }
+    }
+    if (is_hard_aborted()) {
+      drain_in_flight_commit();
+      return ExecutionResult{.kind = EventKind::aborted,
+                             .finish_reason = "cancelled"};
+    }
+    if (is_soft_stopped()) {
+      return handle_soft_stop();
+    }
+
+    if (for_mtp) {
+      const bool stopped = cost.measure(RoundCostRecorder::publish, [&] {
+        for (std::size_t i = 0; i < count; ++i)
+          if (!publish_token(verified.licensed_outputs[i]))
+            return true;
+        if (produced_ + count == std::uint32_t(request_.max_new_tokens))
+          publisher_.finish();
+        return false;
+      });
+      cost.finish(std::uint32_t(count));
+      if (stopped) {
+        flush_in_flight_commit();
+        return ExecutionResult{.finish_reason = "stop"};
+      }
+      produced_ += std::uint32_t(count);
+      anchor_ = std::uint32_t(verified.licensed_outputs.at(count - 1));
+      mtp_committed_tokens_.clear();
+      mtp_committed_tokens_.reserve(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        mtp_committed_tokens_.push_back(
+            std::uint32_t(verified.licensed_outputs[i]));
+      }
+      if (produced_ == std::uint32_t(request_.max_new_tokens)) {
+        flush_in_flight_commit();
+        publisher_.finish();
+        return ExecutionResult{};
+      }
+      return std::nullopt;
+    }
+
+    // Non-MTP AR path: anchor_ was already published at advance_ar() entry.
+    // If terminal, publish all `count` outputs and finish; otherwise publish
+    // outputs[0..count-2] and hand outputs[count-1] to step_.token for next turn.
+    const std::size_t emit_n = terminal_round ? count : (count > 0 ? count - 1 : 0);
+    const bool stopped = cost.measure(RoundCostRecorder::publish, [&] {
+      for (std::size_t i = 0; i < emit_n; ++i)
+        if (!publish_token(verified.licensed_outputs[i]))
+          return true;
+      if (terminal_round &&
+          produced_ + count == std::uint32_t(request_.max_new_tokens)) {
+        publisher_.finish();
+      }
+      return false;
+    });
+    cost.finish(std::uint32_t(count));
+    if (stopped) {
+      flush_in_flight_commit();
+      return ExecutionResult{.finish_reason = "stop"};
+    }
+    produced_ += std::uint32_t(emit_n);
+    if (terminal_round) {
+      flush_in_flight_commit();
+      publisher_.finish();
+      return ExecutionResult{};
+    }
+    step_.token = std::uint32_t(verified.licensed_outputs.at(count - 1));
+    return std::nullopt;
+  }
+
   std::optional<ExecutionResult> advance_ar() {
     const auto token = std::int32_t(step_.token);
     if (!publish_token(token)) {
@@ -4960,6 +6030,16 @@ private:
       drain_in_flight_ar();
       publisher_.finish();
       return ExecutionResult{};
+    }
+    if (!in_flight_ar_.has_value() && verifier() != nullptr &&
+        owner_.prompt_lookup_mode != PromptLookupMode::Off &&
+        (!controls_ || !controls_->needs_intervention_within(8U))) {
+      anchor_ = std::uint32_t(token);
+      bool pld_handled = false;
+      auto pld_out = try_advance_prompt_lookup(/*for_mtp=*/false, pld_handled);
+      if (pld_handled) {
+        return pld_out;
+      }
     }
     const auto ar_begin = RoundCostRecorder::Clock::now();
     const bool solo_async =
@@ -5009,6 +6089,10 @@ private:
       maybe_run_kv_accel_boundary(KvEvictionBoundary::VerifyCommit);
     }
     const double ar_wall = RoundCostRecorder::milliseconds(ar_begin);
+    if (slot_ < owner_.slot_pld_drafters.size() &&
+        owner_.prompt_lookup_mode != PromptLookupMode::Off) {
+      owner_.pld_drafter_at(slot_).ingest(committed_tokens_);
+    }
     owner_.spec_controller.observe_ar_step(
         step_.submission.timing.gpu_ms > 0 ? step_.submission.timing.gpu_ms
                                            : ar_wall);
@@ -5105,10 +6189,14 @@ private:
       stats.actual_t = stats.actual_m = std::uint32_t(input.size());
       stats.actual_k = k;
     }
-    if (cancelled_->load(std::memory_order_acquire)) {
+    if (is_hard_aborted()) {
       program().abort_verify();
       return ExecutionResult{.kind = EventKind::aborted,
                              .finish_reason = "cancelled"};
+    }
+    if (is_soft_stopped()) {
+      program().abort_verify();
+      return handle_soft_stop();
     }
     VerificationResult verified;
     bool selector_timed = !verifier();
@@ -5157,10 +6245,14 @@ private:
       cost.add_select(RoundCostRecorder::milliseconds(sample_begin));
     }
     const auto count = publisher_.preview_count(verified.licensed_outputs);
-    if (cancelled_->load(std::memory_order_acquire)) {
+    if (is_hard_aborted()) {
       program().abort_verify();
       return ExecutionResult{.kind = EventKind::aborted,
                              .finish_reason = "cancelled"};
+    }
+    if (is_soft_stopped()) {
+      program().abort_verify();
+      return handle_soft_stop();
     }
     const bool terminal_round =
         (count < verified.licensed_outputs.size()) ||
@@ -5238,10 +6330,13 @@ private:
             cost.phase_ms(RoundCostRecorder::replay),
         std::uint32_t(input.size()), proposal.context_rows_projected > 16U);
 
-    if (cancelled_->load(std::memory_order_acquire)) {
+    if (is_hard_aborted()) {
       drain_in_flight_commit();
       return ExecutionResult{.kind = EventKind::aborted,
                              .finish_reason = "cancelled"};
+    }
+    if (is_soft_stopped()) {
+      return handle_soft_stop();
     }
     const bool stopped = cost.measure(RoundCostRecorder::publish, [&] {
       for (std::size_t i = 0; i < count; ++i)
@@ -5319,6 +6414,16 @@ private:
         stats.ar_decode_gpu_ms += step_.submission.timing.gpu_ms;
       }
       return std::nullopt;
+    }
+
+    if (owner_.prompt_lookup_mode != PromptLookupMode::Off &&
+        verifier() != nullptr &&
+        (!controls_ || !controls_->needs_intervention_within(6U))) {
+      bool pld_handled = false;
+      auto pld_out = try_advance_prompt_lookup(/*for_mtp=*/true, pld_handled);
+      if (pld_handled) {
+        return pld_out;
+      }
     }
 
     const std::uint32_t max_allowed_k =
@@ -5494,10 +6599,14 @@ private:
     }
 
     const auto count = publisher_.preview_count(verified.licensed_outputs);
-    if (cancelled_->load(std::memory_order_acquire)) {
+    if (is_hard_aborted()) {
       program().abort_verify();
       return ExecutionResult{.kind = EventKind::aborted,
                              .finish_reason = "cancelled"};
+    }
+    if (is_soft_stopped()) {
+      program().abort_verify();
+      return handle_soft_stop();
     }
     const bool terminal_round =
         (count < verified.licensed_outputs.size()) ||
@@ -5570,6 +6679,10 @@ private:
     if (count > 0) {
       last_mtp_round_committed_.assign(input.begin(),
                                        input.begin() + std::ptrdiff_t(count));
+      if (slot_ < owner_.slot_pld_drafters.size() &&
+          owner_.prompt_lookup_mode != PromptLookupMode::Off) {
+        owner_.pld_drafter_at(slot_).ingest(committed_tokens_);
+      }
     } else {
       last_mtp_round_committed_.clear();
     }
@@ -5590,10 +6703,13 @@ private:
                     unclipped);
     }
 
-    if (cancelled_->load(std::memory_order_acquire)) {
+    if (is_hard_aborted()) {
       drain_in_flight_commit();
       return ExecutionResult{.kind = EventKind::aborted,
                              .finish_reason = "cancelled"};
+    }
+    if (is_soft_stopped()) {
+      return handle_soft_stop();
     }
     const bool stopped = cost.measure(RoundCostRecorder::publish, [&] {
       for (std::size_t i = 0; i < count; ++i)
@@ -5652,13 +6768,15 @@ private:
   std::size_t slot_;
   SubmitRequest request_;
   std::shared_ptr<std::atomic<bool>> cancelled_;
+  std::shared_ptr<std::atomic<std::uint8_t>> cancel_flags_;
   EmitTokens emit_;
   TokenPublisher publisher_;
   GpuSamplingOptions sampling_;
   std::optional<RequestControlState> controls_;
   QwenForwardResult step_;
   std::vector<std::uint32_t> prompt_, pending_input_, mtp_committed_tokens_,
-      last_mtp_round_committed_, committed_tokens_;
+      last_mtp_round_committed_, committed_tokens_, pld_draft_;
+  std::vector<PrefixCheckpointTarget> planned_checkpoint_targets_;
   EffectiveRopeScaling session_rope_scaling_{};
   std::string session_execution_identity_;
   std::vector<std::byte> pending_anchor_logits_;
@@ -5667,16 +6785,21 @@ private:
        pending_mtp_probe_ = false, needs_anchor_resample_ = false,
        mtp_primed_ = false, mtp_exited_ = false, matched_pinned_prefix_ = false,
        pre_tail_pinned_ = false, post_decode_saved_ = false,
-       blend_attempted_ = false, prefill_kv_boundary_done_ = false;
-  std::uint32_t pending_k_ = 0, pending_max_k_ = 0;
+       blend_attempted_ = false, prefill_kv_boundary_done_ = false,
+       started_event_consumed_ = false;
+  std::uint32_t pending_k_ = 0, pending_max_k_ = 0, mtp_pipe_slot_ = 0;
   DFlash2DraftResult pending_proposal_;
   std::unique_ptr<RoundCostRecorder> pending_cost_;
   RequestStats request_stats_;
-  std::size_t offset_ = 0, matched_tokens_ = 0;
-  std::uint64_t matched_entry_id_ = 0, saved_think_anchor_id_ = 0;
+  std::size_t offset_ = 0, matched_tokens_ = 0, prefix_created_tokens_ = 0;
+  std::uint64_t matched_entry_id_ = 0, saved_think_anchor_id_ = 0,
+                effective_session_id_hash_ = 0;
+  PrefixCheckpointKind matched_checkpoint_kind_ =
+      PrefixCheckpointKind::SessionAnchor;
   std::uint32_t produced_ = 0, anchor_ = 0, in_flight_ar_token_ = 0;
   double last_commit_gpu_ms_ = 0.25;
   std::optional<QwenAsyncPrefillStep> in_flight_prefill_;
+  std::optional<MtpAsyncPrimeStep> in_flight_mtp_prime_;
   std::optional<QwenAsyncArStep> in_flight_ar_;
   std::optional<InFlightCommit> in_flight_commit_;
 };
@@ -5704,16 +6827,22 @@ NativeBackend::NativeBackend(const LoadOptions &options) : options_(options) {
   if (ar_program_->mtp_shared_kv_pages != 0U) {
     for (std::size_t slot = 0; slot < ar_program_->occupied.size(); ++slot) {
       ar_program_->mtp_at(slot)->set_kv_reclaimer([this] {
-        if (!ar_program_->prefix_cache.evict_for_mtp_page_pressure(
-                [this](std::size_t s) -> QwenForward & {
-                  return ar_program_->program_at(s);
-                })) {
+        bool evicted_any = false;
+        std::uint64_t pinned_after = 0;
+        {
+          std::scoped_lock cache_lock(ar_program_->prefix_cache_mutex);
+          evicted_any = ar_program_->prefix_cache.evict_for_mtp_page_pressure(
+              [this](std::size_t s) -> QwenForward & {
+                return ar_program_->program_at(s);
+              });
+          pinned_after = ar_program_->prefix_cache.pinned_count();
+        }
+        if (!evicted_any) {
           return false;
         }
         std::scoped_lock lock(stats_mutex_);
         ++backend_stats_.prefix_evictions;
-        backend_stats_.prefix_pinned_entries =
-            ar_program_->prefix_cache.pinned_count();
+        backend_stats_.prefix_pinned_entries = pinned_after;
         return true;
       });
     }
@@ -5831,8 +6960,12 @@ ExecutionResult NativeBackend::execute(std::uint64_t /*request_id*/,
   }
   GpuSamplingOptions sampling;
   try {
-    sampling = sampling_options(request.sampling);
-    sampling.contract = parse_sampling_contract(options_.sampling_contract);
+    const auto contract = parse_sampling_contract(options_.sampling_contract);
+    const bool spec_verify =
+        ar_program_->slot_speculative || ar_program_->slot_mtp_enabled ||
+        (ar_program_->prompt_lookup_mode == PromptLookupMode::On);
+    sampling = sampling_options(request.sampling, contract, spec_verify);
+    sampling.contract = contract;
   } catch (...) {
     std::scoped_lock lock(stats_mutex_);
     backend_stats_.fallback_reason = "unsupported_sampling";
@@ -5846,17 +6979,20 @@ ExecutionResult NativeBackend::execute(std::uint64_t /*request_id*/,
     return {.kind = EventKind::aborted, .finish_reason = "cancelled"};
 
   auto &owner = *ar_program_;
+  owner.ensure_kv_awake_on_start();
   if (owner.occupied.at(0))
     throw std::logic_error("P09 active slot 0 already occupied");
   owner.occupied.at(0) = true;
   struct Slot0Guard {
-    std::vector<bool> &occupied;
+    NativeQwenState &owner;
     bool armed = true;
     ~Slot0Guard() {
-      if (armed)
-        occupied.at(0) = false;
+      if (armed) {
+        owner.occupied.at(0) = false;
+        owner.update_arbiter_active();
+      }
     }
-  } slot0_guard{owner.occupied};
+  } slot0_guard{owner};
   // Non-owning aliasing shared_ptr: task lives strictly on this stack frame.
   std::shared_ptr<std::atomic<bool>> cancel_alias(
       std::shared_ptr<std::atomic<bool>>{},
@@ -5876,15 +7012,29 @@ std::unique_ptr<BackendTask>
 NativeBackend::start(SubmitRequest request,
                      std::shared_ptr<std::atomic<bool>> cancelled,
                      EmitTokens emit) {
+  return start(std::move(request), std::move(cancelled), nullptr,
+               std::move(emit));
+}
+
+std::unique_ptr<BackendTask>
+NativeBackend::start(SubmitRequest request,
+                     std::shared_ptr<std::atomic<bool>> cancelled,
+                     std::shared_ptr<std::atomic<std::uint8_t>> cancel_flags,
+                     EmitTokens emit) {
   assert_owner();
   if (request.prompt_tokens.empty() ||
       std::ranges::any_of(request.prompt_tokens,
                           [](std::int32_t token) { return token < 0; }))
     throw std::invalid_argument("native backend requires nonnegative prompt");
+  auto &owner = *ar_program_;
   GpuSamplingOptions sampling;
   try {
-    sampling = sampling_options(request.sampling);
-    sampling.contract = parse_sampling_contract(options_.sampling_contract);
+    const auto contract = parse_sampling_contract(options_.sampling_contract);
+    const bool spec_verify =
+        owner.slot_speculative || owner.slot_mtp_enabled ||
+        (owner.prompt_lookup_mode == PromptLookupMode::On);
+    sampling = sampling_options(request.sampling, contract, spec_verify);
+    sampling.contract = contract;
   } catch (...) {
     std::scoped_lock lock(stats_mutex_);
     backend_stats_.fallback_reason = "unsupported_sampling";
@@ -5894,37 +7044,151 @@ NativeBackend::start(SubmitRequest request,
     std::scoped_lock lock(stats_mutex_);
     backend_stats_.fallback_reason.clear();
   }
-  auto &owner = *ar_program_;
-  const auto found = std::ranges::find(owner.occupied, false);
-  if (found == owner.occupied.end())
+  owner.ensure_kv_awake_on_start();
+  bool any_free = false;
+  for (bool occ : owner.occupied) {
+    if (!occ) {
+      any_free = true;
+      break;
+    }
+  }
+  if (!any_free)
     throw std::logic_error("P09 active slot admission exceeded");
-  std::size_t slot = std::size_t(found - owner.occupied.begin());
+
+  std::uint64_t session_hash = request.session_id_hash;
+  if (session_hash == 0ULL && !request.session_id.empty()) {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (unsigned char ch : request.session_id) {
+      h ^= std::uint64_t(ch);
+      h *= 1099511628211ULL;
+    }
+    session_hash = h;
+  }
+
+  std::optional<SharedPrefixCache<SamplingKey>::PreMatchedPrefix> pre_matched;
+  std::optional<std::size_t> preferred_slot;
   if (owner.prefix_cache.enabled()) {
-    std::vector<std::uint32_t> prompt_u32;
-    prompt_u32.reserve(request.prompt_tokens.size());
-    for (auto token : request.prompt_tokens)
-      prompt_u32.push_back(std::uint32_t(token));
     const auto start_rope = owner.resolve_session_rope_scaling(
-        prompt_u32.size(), request.max_new_tokens);
+        request.prompt_tokens.size(), request.max_new_tokens);
     const auto start_exec_id =
         owner.session_execution_identity_for(start_rope);
-    if (const auto match = owner.prefix_cache.find_best(
-            start_exec_id, prompt_u32,
-            owner.effective_prefill_contract(), owner.mtp_shared_kv_pages != 0U)) {
-      if (match->preferred_slot < owner.occupied.size() &&
-          !owner.occupied[match->preferred_slot]) {
-        slot = match->preferred_slot; // Local zero-copy affinity when free.
+    std::scoped_lock cache_lock(owner.prefix_cache_mutex);
+    owner.prefix_cache.drain_completed_archives();
+    pre_matched = owner.prefix_cache.pre_match(
+        start_exec_id, request.prompt_tokens,
+        owner.effective_prefill_contract(), owner.mtp_shared_kv_pages != 0U,
+        /*include_cold=*/owner.prefix_cache.nvme_tier_active(),
+        /*take_waiting_lease=*/false);
+    if (pre_matched->hot_match.has_value()) {
+      preferred_slot = pre_matched->hot_match->preferred_slot;
+    }
+  }
+
+  // LCP + LRU idle slot selection (Module E.3):
+  // 1. Hot-match preferred_slot (zero-copy same-slot local affinity)
+  // 2. Idle slot last used by the same session_id_hash (newest first)
+  // 3. Idle slot with cold local draft/MTP frontier (oldest LRU first)
+  // 4. Global LRU idle slot
+  std::size_t slot = owner.occupied.size();
+  if (preferred_slot.has_value() && *preferred_slot < owner.occupied.size() &&
+      !owner.occupied[*preferred_slot]) {
+    slot = *preferred_slot;
+  }
+  if (slot >= owner.occupied.size() && session_hash != 0ULL) {
+    std::uint64_t best_tick = 0ULL;
+    for (std::size_t s = 0; s < owner.occupied.size(); ++s) {
+      if (owner.occupied[s])
+        continue;
+      if (s < owner.slot_last_session_hash.size() &&
+          owner.slot_last_session_hash[s] == session_hash &&
+          owner.slot_last_used_tick[s] >= best_tick) {
+        best_tick = owner.slot_last_used_tick[s];
+        slot = s;
       }
     }
   }
+  if (slot >= owner.occupied.size()) {
+    std::uint64_t oldest_cold_tick = UINT64_MAX;
+    std::size_t cold_slot = owner.occupied.size();
+    std::uint64_t oldest_any_tick = UINT64_MAX;
+    std::size_t any_slot = owner.occupied.size();
+    for (std::size_t s = 0; s < owner.occupied.size(); ++s) {
+      if (owner.occupied[s])
+        continue;
+      const std::uint64_t tick =
+          (s < owner.slot_last_used_tick.size()) ? owner.slot_last_used_tick[s]
+                                                 : 0ULL;
+      const bool cold_frontier =
+          (s >= owner.slot_dflash_prefix.size() ||
+           owner.slot_dflash_prefix[s].empty()) &&
+          (s >= owner.slot_mtp_post_frontier.size() ||
+           (owner.slot_mtp_post_frontier[s].tokens.empty() &&
+            owner.slot_mtp_think_frontier[s].tokens.empty()));
+      if (cold_frontier && tick < oldest_cold_tick) {
+        oldest_cold_tick = tick;
+        cold_slot = s;
+      }
+      if (tick < oldest_any_tick) {
+        oldest_any_tick = tick;
+        any_slot = s;
+      }
+    }
+    slot = (cold_slot < owner.occupied.size()) ? cold_slot : any_slot;
+  }
+
   owner.occupied[slot] = true;
   try {
-    return std::make_unique<NativeTask>(*this, owner, slot, std::move(request),
-                                        std::move(cancelled), std::move(emit),
-                                        sampling);
+    return std::make_unique<NativeTask>(
+        *this, owner, slot, std::move(request), std::move(cancelled),
+        std::move(emit), sampling, std::move(cancel_flags),
+        std::move(pre_matched));
   } catch (...) {
     owner.occupied[slot] = false;
+    owner.update_arbiter_active();
     throw;
+  }
+}
+
+WaitingPrefixMatch NativeBackend::acquire_waiting_prefix_lease(
+    std::span<const std::int32_t> prompt_tokens) {
+  if (!ar_program_ || prompt_tokens.empty()) {
+    return {};
+  }
+  auto &owner = *ar_program_;
+  if (!owner.prefix_cache.enabled()) {
+    return {};
+  }
+  const auto start_rope =
+      owner.resolve_session_rope_scaling(prompt_tokens.size(), 0);
+  const auto start_exec_id = owner.session_execution_identity_for(start_rope);
+  std::scoped_lock cache_lock(owner.prefix_cache_mutex);
+  const auto pm = owner.prefix_cache.pre_match(
+      start_exec_id, prompt_tokens, owner.effective_prefill_contract(),
+      owner.mtp_shared_kv_pages != 0U,
+      /*include_cold=*/owner.prefix_cache.nvme_tier_active(),
+      /*take_waiting_lease=*/true);
+  std::size_t best_matched = 0;
+  if (pm.hot_match.has_value()) {
+    best_matched = std::max(best_matched, pm.hot_match->matched_tokens);
+  }
+  if (pm.cold_match.has_value()) {
+    best_matched = std::max(best_matched, pm.cold_match->matched_tokens);
+  }
+  return WaitingPrefixMatch{
+      .entry_id = pm.waiting_lease_entry_id,
+      .matched_tokens = static_cast<std::uint32_t>(best_matched),
+  };
+}
+
+void NativeBackend::release_waiting_prefix_lease(
+    std::uint64_t entry_id) noexcept {
+  if (!ar_program_ || entry_id == 0ULL) {
+    return;
+  }
+  try {
+    std::scoped_lock cache_lock(ar_program_->prefix_cache_mutex);
+    static_cast<void>(ar_program_->prefix_cache.release_waiting_lease(entry_id));
+  } catch (...) {
   }
 }
 
@@ -5936,6 +7200,10 @@ std::vector<std::optional<ExecutionResult>>
 NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
   assert_owner();
   auto &owner = *ar_program_;
+  {
+    std::scoped_lock cache_lock(owner.prefix_cache_mutex);
+    owner.prefix_cache.drain_completed_archives();
+  }
   std::vector<std::optional<ExecutionResult>> outcomes(tasks.size());
   std::vector<std::size_t> eligible;
   std::vector<std::size_t> decode_slots;
@@ -5945,20 +7213,59 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
     auto *task = dynamic_cast<NativeTask *>(tasks[i]);
     if (!task)
       throw std::logic_error("P10 nonnative batch task");
-    if (tasks.size() >= 2) {
-      if (task->in_flight_prefill_.has_value()) {
-        task->flush_in_flight_prefill(false);
+    if (task->is_hard_aborted()) {
+      task->drain_in_flight_prefill();
+      task->drain_in_flight_ar();
+      task->drain_in_flight_commit();
+      if (task->pending_verify_) {
+        try {
+          task->program().abort_verify();
+        } catch (...) {
+        }
+        task->pending_verify_ = false;
       }
-      if (task->in_flight_commit_.has_value()) {
-        task->flush_in_flight_commit();
+      if (task->offset_ < task->prompt_.size()) {
+        task->maybe_save_aborted_prefill_anchor();
+      }
+      outcomes[i] = ExecutionResult{.kind = EventKind::aborted,
+                                    .finish_reason = "cancelled"};
+      continue;
+    }
+    if (task->is_soft_stopped()) {
+      try {
+        outcomes[i] = task->handle_soft_stop();
+      } catch (const std::exception &error) {
+        outcomes[i] = ExecutionResult{.kind = EventKind::failed,
+                                      .finish_reason = "error",
+                                      .error = error.what()};
+      }
+      continue;
+    }
+    if (tasks.size() >= 2) {
+      try {
+        if (task->in_flight_prefill_.has_value() ||
+            task->in_flight_mtp_prime_.has_value()) {
+          task->flush_in_flight_prefill(false);
+        }
+        if (task->in_flight_commit_.has_value()) {
+          task->flush_in_flight_commit();
+        }
+      } catch (const std::exception &error) {
+        task->drain_in_flight_prefill();
+        task->drain_in_flight_commit();
+        outcomes[i] = ExecutionResult{.kind = EventKind::failed,
+                                      .finish_reason = "error",
+                                      .error = error.what()};
+        continue;
       }
       if (task->in_flight_ar_.has_value()) {
-        const bool was_cancelled =
-            task->cancelled_->load(std::memory_order_acquire);
+        const bool was_cancelled = task->is_hard_aborted();
         try {
+          const auto dec_t0 = RoundCostRecorder::Clock::now();
           outcomes[i] = task->advance_contended(0, true);
+          const double dec_ms = RoundCostRecorder::milliseconds(dec_t0);
           if (!was_cancelled) {
-            owner.scheduler.observe_decode_round(1.0);
+            owner.scheduler.observe_decode_round(1.0, dec_ms);
             std::scoped_lock lock(stats_mutex_);
             ++backend_stats_.batch_fallback_steps;
           }
@@ -5974,7 +7281,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
         continue;
       }
     }
-    if (!task->cancelled_->load(std::memory_order_acquire) &&
+    if (!task->is_hard_aborted() && !task->is_soft_stopped() &&
         task->offset_ >= task->prompt_.size()) {
       decode_slots.push_back(task->slot_);
     }
@@ -6082,12 +7389,48 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
 
   owner.refresh_pressure_owner(decode_slots);
 
+  // StreamGate physical KV page watermark protection (Module E.4):
+  // When free pages drop below active_decode_slots * 4 (256 tokens/slot), pause
+  // prefill expansion so active decode streams finish and reclaim physical pages.
+  bool stream_gate_pause_prefill = false;
+  bool stream_gate_strict_owner = false;
+  if (!decode_slots.empty() && owner.program != nullptr) {
+    if (const auto *pool = owner.program->kv_page_pool();
+        pool != nullptr && pool->physical_pages() > 0U) {
+      const std::uint32_t free_p = pool->free_pages();
+      const std::uint32_t dec_n = static_cast<std::uint32_t>(decode_slots.size());
+      stream_gate_pause_prefill = (free_p < dec_n * 4U);
+      stream_gate_strict_owner = (dec_n > 1U && free_p < dec_n * 2U);
+      if (stream_gate_strict_owner &&
+          !owner.scheduler.progress_owner_slot.has_value()) {
+        std::size_t best_slot = decode_slots.front();
+        std::uint32_t max_pos = owner.program_at(best_slot).position();
+        for (std::size_t s : decode_slots) {
+          const auto pos = owner.program_at(s).position();
+          if (pos > max_pos) {
+            max_pos = pos;
+            best_slot = s;
+          }
+        }
+        owner.scheduler.progress_owner_slot = best_slot;
+      }
+    }
+  }
+  if (stream_gate_strict_owner &&
+      owner.scheduler.progress_owner_slot.has_value()) {
+    const std::size_t owner_slot = *owner.scheduler.progress_owner_slot;
+    std::erase_if(eligible, [&](std::size_t idx) {
+      auto *t = static_cast<NativeTask *>(tasks[idx]);
+      return t->slot_ != owner_slot;
+    });
+  }
+
   // Packed Multi-Slot TTFT Prefill: when no decodes are active and >= 2 fresh
-  // single-chunk prefills (rem <= 512, at least one > 8) fit inside the shared
-  // workspace_rows_, execute them together in 1 packed CB instead of 2B - 1
-  // serial prefill CBs! (Long > 512 prompts stay un-packed for fairness.)
+  // single-chunk prefills fit inside the shared workspace_rows_ (up to ws_cap),
+  // execute them together in 1 packed CB instead of 2B - 1 serial prefill CBs!
   if (owner.slot_batch_enabled && !owner.config.is_qwen4_exp &&
       decode_slots.empty() && !owner.shared_head && tasks.size() >= 2U) {
+    const std::size_t ws_cap = owner.program->memory_plan().workspace_rows;
     struct PrefillCand {
       std::size_t index = 0;
       NativeTask *task = nullptr;
@@ -6098,20 +7441,20 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
     cands.reserve(tasks.size());
     for (std::size_t i = 0; i < tasks.size(); ++i) {
       auto *task = static_cast<NativeTask *>(tasks[i]);
-      if (outcomes[i].has_value() ||
-          task->cancelled_->load(std::memory_order_acquire) ||
-          task->in_flight_ar_.has_value() ||
+      if (outcomes[i].has_value() || task->is_hard_aborted() ||
+          task->is_soft_stopped() || task->in_flight_ar_.has_value() ||
           task->in_flight_prefill_.has_value() ||
+          task->in_flight_mtp_prime_.has_value() ||
           task->in_flight_commit_.has_value() ||
           task->offset_ >= task->prompt_.size()) {
         continue;
       }
       const std::size_t rem = task->prompt_.size() - task->offset_;
-      if (rem == 0 || rem > 512U ||
-          rem != prefill_next_chunk(task->offset_, task->prompt_.size(),
-                                    owner.effective_prefill_contract()) ||
-          task->will_save_sparse_anchor(task->prompt_.size()) ||
-          task->open_thinking_anchor_offset() > task->offset_) {
+      const std::size_t next_uncontended = prefill_next_uncontended_chunk(
+          task->offset_, task->prompt_.size(),
+          owner.effective_prefill_contract(), std::uint32_t(ws_cap));
+      if (rem == 0 || rem > ws_cap || rem != next_uncontended ||
+          task->next_mid_checkpoint_target(task->offset_).has_value()) {
         continue;
       }
       cands.push_back({i, task, task->offset_, rem});
@@ -6120,7 +7463,6 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
               [](const PrefillCand &a, const PrefillCand &b) {
                 return a.task->slot_ < b.task->slot_;
               });
-    const std::size_t ws_cap = owner.program->memory_plan().workspace_rows;
     std::vector<PrefillCand> prefill_group;
     std::size_t packed_pf_tokens = 0;
     bool any_rem_gt_8 = false;
@@ -6137,6 +7479,12 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
       for (const auto &g : prefill_group)
         consumed[g.index] = true;
       try {
+        GpuExecutionArbiter::Lease pf_arb_lease;
+        if (owner.gpu_arbiter != nullptr && owner.gpu_arbiter_client_id != 0U) {
+          pf_arb_lease = owner.gpu_arbiter->acquire(
+              owner.gpu_arbiter_client_id, GpuWorkTier::Prefill,
+              owner.scheduler.ema_prefill_ms_per_tok * double(packed_pf_tokens));
+        }
         const auto pf_begin = RoundCostRecorder::Clock::now();
         std::vector<PackedSlotSlice> slices;
         std::vector<MtpPrimeSpec> mtp_specs;
@@ -6178,18 +7526,23 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
                   *owner.program, slices, true, can_fuse_sample,
                   need_scatter_logits, fused_sampled);
             } catch (const std::overflow_error &error) {
-              if (std::string_view(error.what()) !=
-                      "KV physical page pool exhausted" ||
-                  !owner.prefix_cache.evict_for_page_pressure(
-                      std::nullopt, [&](std::size_t s) -> QwenForward & {
-                        return owner.program_at(s);
-                      })) {
+              bool evicted_any = false;
+              std::uint64_t pinned_after = 0;
+              if (std::string_view(error.what()) ==
+                  "KV physical page pool exhausted") {
+                std::scoped_lock cache_lock(owner.prefix_cache_mutex);
+                evicted_any = owner.prefix_cache.evict_for_page_pressure(
+                    std::nullopt, [&](std::size_t s) -> QwenForward & {
+                      return owner.program_at(s);
+                    });
+                pinned_after = owner.prefix_cache.pinned_count();
+              }
+              if (!evicted_any) {
                 throw;
               }
               std::scoped_lock lock(stats_mutex_);
               ++backend_stats_.prefix_evictions;
-              backend_stats_.prefix_pinned_entries =
-                  owner.prefix_cache.pinned_count();
+              backend_stats_.prefix_pinned_entries = pinned_after;
             }
           }
         }();
@@ -6215,8 +7568,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
           keys.reserve(prefill_group.size());
           rows.reserve(prefill_group.size());
           for (const auto &g : prefill_group) {
-            const U32 valid =
-                g.task->cancelled_->load(std::memory_order_acquire) ? 0U : 1U;
+            const U32 valid = g.task->is_hard_aborted() ? 0U : 1U;
             rows.push_back({U32(g.task->slot_), 1U, valid});
             keys.push_back(PositionSamplingRow{
                 .seed = g.task->sampling_.seed,
@@ -6225,6 +7577,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
                 .temperature = g.task->sampling_.temperature,
                 .top_p = g.task->sampling_.top_p,
                 .valid = valid,
+                .min_p = g.task->sampling_.min_p,
             });
           }
           auto selected =
@@ -6256,7 +7609,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
                     (owner.sampling_contract ==
                              SamplingContract::PositionCoupledV1
                          ? 0U
-                         : 1U)};
+                         : 1U),
+                g.task->sampling_.min_p,
+                0U};
           }
           auto selected = owner.batch_sampler->sample(params);
           sampled_tokens = std::move(selected.first);
@@ -6266,11 +7621,16 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
 
         // Prime any MTP slots directly from primary.hidden while untouched!
         const auto mtp_prime_ms = prime_mtp_tasks(mtp_specs, true);
-        const double pf_wall_share = RoundCostRecorder::milliseconds(pf_begin) /
+        const double pf_wall_total = RoundCostRecorder::milliseconds(pf_begin);
+        const double pf_wall_share = pf_wall_total /
                                      double(prefill_group.size());
         const double fwd_gpu_share =
             (packed_out.submission.timing.gpu_ms + sample_gpu_ms) /
             double(prefill_group.size());
+        pf_arb_lease.record_gpu_ms(
+            packed_out.submission.timing.gpu_ms > 0.0
+                ? (packed_out.submission.timing.gpu_ms + sample_gpu_ms)
+                : pf_wall_total);
 
         std::uint64_t slot_read_sum = 0U;
         for (std::size_t k = 0; k < prefill_group.size(); ++k) {
@@ -6282,12 +7642,18 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
               std::span(g.task->prompt_).subspan(g.old_offset, g.rem);
           g.task->committed_tokens_.insert(g.task->committed_tokens_.end(),
                                            span.begin(), span.end());
+          if (g.task->slot_ < owner.slot_pld_drafters.size() &&
+              owner.prompt_lookup_mode != PromptLookupMode::Off) {
+            owner.pld_drafter_at(g.task->slot_)
+                .ingest(g.task->committed_tokens_);
+          }
           g.task->save_prefix();
           slot_read_sum += g.task->step_.host_read_bytes;
           const double pf_ms =
               fwd_gpu_share > 0.0 ? (fwd_gpu_share + mtp_prime_ms[k])
                                   : pf_wall_share;
-          owner.scheduler.observe_prefill_chunk(g.rem, pf_ms, false);
+          owner.scheduler.observe_prefill_chunk(g.rem, pf_ms, false,
+                                                g.task->request_.priority);
         }
 
         {
@@ -6345,17 +7711,24 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
   }
 
   const bool has_active_decodes = !decode_slots.empty();
+  const auto sched_hint = owner.snapshot_scheduler_hint();
 
   // Case 1: Fewer than 2 batchable tasks -> advance ready decode/short tasks
-  // FIRST so concurrent decodes never block behind a 1024-token prefill!
+  // FIRST so concurrent decodes never block behind a long prefill!
   if (eligible.size() < 2) {
     for (std::size_t i : eligible) {
       auto *task = static_cast<NativeTask *>(tasks[i]);
       const bool was_decode = task->offset_ >= task->prompt_.size();
+      if (stream_gate_pause_prefill && !was_decode) {
+        continue;
+      }
       try {
+        const auto t0 = RoundCostRecorder::Clock::now();
         outcomes[i] = task->advance();
-        if (was_decode)
-          owner.scheduler.observe_decode_round(1.0);
+        if (was_decode) {
+          owner.scheduler.observe_decode_round(
+              1.0, RoundCostRecorder::milliseconds(t0));
+        }
         std::scoped_lock lock(stats_mutex_);
         ++backend_stats_.batch_fallback_steps;
       } catch (const std::exception &error) {
@@ -6365,26 +7738,41 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
       }
     }
     const bool ext_contended =
-        owner.external_gpu_contended.load(std::memory_order_acquire);
+        owner.external_gpu_contended.load(std::memory_order_acquire) ||
+        sched_hint.gpu_contended || sched_hint.active_models > 1U;
     const bool prefill_contended = has_active_decodes || ext_contended;
-    const std::size_t pf_cap =
-        prefill_contended ? owner.scheduler.calibrated_contended_budget() : 0;
     for (bool decode_pass : {true, false}) {
       for (std::size_t i : non_batchable) {
         auto *task = static_cast<NativeTask *>(tasks[i]);
-        const bool cancelled = task->cancelled_->load(std::memory_order_acquire);
+        const bool cancelled =
+            task->is_hard_aborted() || task->is_soft_stopped();
         const bool was_decode =
             !cancelled && task->offset_ >= task->prompt_.size();
         if (was_decode != decode_pass)
           continue;
+        if (stream_gate_pause_prefill && !was_decode && !cancelled) {
+          continue;
+        }
         if (has_active_decodes && !was_decode && !cancelled &&
             owner.scheduler.should_defer_prefill(task->slot_)) {
           continue;
         }
+        const std::size_t rem =
+            task->offset_ < task->prompt_.size()
+                ? (task->prompt_.size() - task->offset_)
+                : 0U;
+        const std::size_t pf_cap =
+            prefill_contended
+                ? owner.scheduler.calibrated_contended_budget(
+                      task->request_.priority, rem, sched_hint)
+                : 0U;
         try {
+          const auto t0 = RoundCostRecorder::Clock::now();
           outcomes[i] = task->advance_contended(pf_cap, prefill_contended);
-          if (was_decode)
-            owner.scheduler.observe_decode_round(1.0);
+          if (was_decode) {
+            owner.scheduler.observe_decode_round(
+                1.0, RoundCostRecorder::milliseconds(t0));
+          }
           std::scoped_lock lock(stats_mutex_);
           ++backend_stats_.batch_fallback_steps;
         } catch (const std::exception &error) {
@@ -6395,6 +7783,35 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
       }
     }
     return outcomes;
+  }
+
+  // Guard non-packed prepare_batch (max width 8): if any eligible task will run
+  // speculative verify, demote >8-token prefill tails to non_batchable so mixed
+  // batches never exceed prepare_batch width 8 when use_packed_batch is false.
+  {
+    bool any_eligible_verify = false;
+    for (std::size_t i : eligible) {
+      auto *t = static_cast<NativeTask *>(tasks[i]);
+      if (t->offset_ >= t->prompt_.size() &&
+          (t->draft() != nullptr || t->mtp_active())) {
+        any_eligible_verify = true;
+        break;
+      }
+    }
+    if (any_eligible_verify) {
+      std::vector<std::size_t> kept;
+      kept.reserve(eligible.size());
+      for (std::size_t i : eligible) {
+        auto *t = static_cast<NativeTask *>(tasks[i]);
+        if (t->offset_ < t->prompt_.size() &&
+            (t->prompt_.size() - t->offset_) > 8U) {
+          non_batchable.push_back(i);
+        } else {
+          kept.push_back(i);
+        }
+      }
+      eligible = std::move(kept);
+    }
   }
 
   // Case 2: >= 2 batchable tasks -> run the cross-slot packed batch FIRST,
@@ -6773,6 +8190,13 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
   }
 
   if (!pending.empty()) {
+    GpuExecutionArbiter::Lease batch_arb_lease;
+    if (owner.gpu_arbiter != nullptr && owner.gpu_arbiter_client_id != 0U) {
+      batch_arb_lease = owner.gpu_arbiter->acquire(
+          owner.gpu_arbiter_client_id, GpuWorkTier::Decode,
+          owner.scheduler.ema_decode_round_ms);
+    }
+    const auto batch_round_begin = RoundCostRecorder::Clock::now();
     try {
       const bool all_single_token = std::all_of(
           pending.begin(), pending.end(), [](const PendingItem &item) {
@@ -6823,18 +8247,23 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
                   *owner.program, slices, true, can_fuse_sample,
                   scatter_slot_logits, fused_sampled);
             } catch (const std::overflow_error &error) {
-              if (std::string_view(error.what()) !=
-                      "KV physical page pool exhausted" ||
-                  !owner.prefix_cache.evict_for_page_pressure(
-                      std::nullopt, [&](std::size_t s) -> QwenForward & {
-                        return owner.program_at(s);
-                      })) {
+              bool evicted_any = false;
+              std::uint64_t pinned_after = 0;
+              if (std::string_view(error.what()) ==
+                  "KV physical page pool exhausted") {
+                std::scoped_lock cache_lock(owner.prefix_cache_mutex);
+                evicted_any = owner.prefix_cache.evict_for_page_pressure(
+                    std::nullopt, [&](std::size_t s) -> QwenForward & {
+                      return owner.program_at(s);
+                    });
+                pinned_after = owner.prefix_cache.pinned_count();
+              }
+              if (!evicted_any) {
                 throw;
               }
               std::scoped_lock lock(stats_mutex_);
               ++backend_stats_.prefix_evictions;
-              backend_stats_.prefix_pinned_entries =
-                  owner.prefix_cache.pinned_count();
+              backend_stats_.prefix_pinned_entries = pinned_after;
             }
           }
         }();
@@ -6934,7 +8363,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
           const auto row = ar_rows.size();
           params.valid[row] = 1;
           params.slot[row] = std::uint32_t(item.task->slot_);
-          params.width[row] = item.task->step_.tokens;
+          params.width[row] = use_packed_batch ? 1U : item.task->step_.tokens;
           params.sampling[row] = {
               item.task->program().vocabulary_size(),
               item.task->sampling_.top_k,
@@ -6946,7 +8375,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
                   (owner.sampling_contract ==
                            SamplingContract::PositionCoupledV1
                        ? 0
-                       : 1)};
+                       : 1),
+              item.task->sampling_.min_p,
+              0U};
           ar_rows.push_back(item.index);
         }
         double sample_gpu_ms = 0;
@@ -6970,8 +8401,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
               keys.reserve(ar_rows.size());
               for (U32 row = 0; row < ar_rows.size(); ++row) {
                 auto *task = static_cast<NativeTask *>(tasks[ar_rows[row]]);
-                const U32 valid =
-                    task->cancelled_->load(std::memory_order_acquire) ? 0U : 1U;
+                const U32 valid = task->is_hard_aborted() ? 0U : 1U;
                 rows.push_back({params.slot[row], params.width[row], valid});
                 const auto &key = params.sampling[row];
                 keys.push_back({.seed = key.seed,
@@ -6979,7 +8409,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
                                 .top_k = key.top_k,
                                 .temperature = key.temperature,
                                 .top_p = key.top_p,
-                                .valid = valid});
+                                .valid = valid,
+                                .min_p = key.min_p});
               }
               auto selected =
                   (use_packed_batch && none_verify &&
@@ -7183,11 +8614,19 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
               ++decode_ar_tokens;
           }
         }
+        const double batch_wall_ms =
+            RoundCostRecorder::milliseconds(batch_round_begin);
+        const double batch_gpu_ms_total =
+            forward.timing.gpu_ms + projection.timing.gpu_ms + sample_gpu_ms;
+        batch_arb_lease.record_gpu_ms(
+            batch_gpu_ms_total > 0.0 ? batch_gpu_ms_total : batch_wall_ms);
         if (decode_streams_in_batch > 0) {
           const double avg_tok_per_stream =
               double(decode_ar_tokens + total_committed_spec) /
               double(decode_streams_in_batch);
-          owner.scheduler.observe_decode_round(avg_tok_per_stream);
+          owner.scheduler.observe_decode_round(
+              avg_tok_per_stream,
+              batch_gpu_ms_total > 0.0 ? batch_gpu_ms_total : batch_wall_ms);
         }
 
         std::scoped_lock lock(stats_mutex_);
@@ -7242,24 +8681,38 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
   }
 
   // Service non-batchable long prefill tasks AFTER the ready decode batch,
-  // bounded by the #5164 contended chunk budget + decode-floor duty cycle.
+  // bounded by the model-scale-adaptive chunk policy + StreamGate watermark.
   const bool ext_contended =
-      owner.external_gpu_contended.load(std::memory_order_acquire);
+      owner.external_gpu_contended.load(std::memory_order_acquire) ||
+      sched_hint.gpu_contended || sched_hint.active_models > 1U;
   const bool prefill_contended = has_active_decodes || ext_contended;
-  const std::size_t pf_cap =
-      prefill_contended ? owner.scheduler.calibrated_contended_budget() : 0;
   for (std::size_t i : non_batchable) {
     auto *task = static_cast<NativeTask *>(tasks[i]);
-    const bool cancelled = task->cancelled_->load(std::memory_order_acquire);
+    const bool cancelled = task->is_hard_aborted() || task->is_soft_stopped();
     const bool was_decode = !cancelled && task->offset_ >= task->prompt_.size();
+    if (stream_gate_pause_prefill && !was_decode && !cancelled) {
+      continue;
+    }
     if (has_active_decodes && !was_decode && !cancelled &&
         owner.scheduler.should_defer_prefill(task->slot_)) {
       continue;
     }
+    const std::size_t rem =
+        task->offset_ < task->prompt_.size()
+            ? (task->prompt_.size() - task->offset_)
+            : 0U;
+    const std::size_t pf_cap =
+        prefill_contended
+            ? owner.scheduler.calibrated_contended_budget(
+                  task->request_.priority, rem, sched_hint)
+            : 0U;
     try {
+      const auto t0 = RoundCostRecorder::Clock::now();
       outcomes[i] = task->advance_contended(pf_cap, prefill_contended);
-      if (was_decode)
-        owner.scheduler.observe_decode_round(1.0);
+      if (was_decode) {
+        owner.scheduler.observe_decode_round(
+            1.0, RoundCostRecorder::milliseconds(t0));
+      }
       std::scoped_lock lock(stats_mutex_);
       ++backend_stats_.batch_fallback_steps;
     } catch (const std::exception &error) {
@@ -7478,48 +8931,97 @@ TrimCacheReport NativeBackend::trim_cache(std::uint64_t target_free_bytes) {
   if (!ar_program_ || !ar_program_->program) {
     return {};
   }
-  const std::uint64_t before_alloc =
-      ar_program_->context.current_allocated_bytes();
-  auto [evicted, freed_cached] = ar_program_->prefix_cache.trim_unpinned(
-      target_free_bytes, [this](std::size_t s) -> QwenForward & {
-        return ar_program_->program_at(s);
-      });
-  if (ar_program_->blend_cache && ar_program_->blend_cache->enabled() &&
+  auto &owner = *ar_program_;
+  const std::uint64_t before_alloc = owner.context.context_allocated_bytes();
+  auto prog_at = [&owner](std::size_t s) -> QwenForward & {
+    return owner.program_at(s);
+  };
+  std::uint64_t evicted = 0;
+  std::uint64_t freed_cached = 0;
+  std::uint64_t pinned_after = 0;
+  {
+    std::scoped_lock cache_lock(owner.prefix_cache_mutex);
+    std::tie(evicted, freed_cached) =
+        owner.prefix_cache.trim_unpinned(target_free_bytes, prog_at);
+    pinned_after = owner.prefix_cache.pinned_count();
+  }
+  if (owner.blend_cache && owner.blend_cache->enabled() &&
       freed_cached < target_free_bytes) {
-    const std::uint64_t blend_now = ar_program_->blend_cache->cached_bytes();
+    const std::uint64_t blend_now = owner.blend_cache->cached_bytes();
     const std::uint64_t need = target_free_bytes - freed_cached;
     const std::uint64_t target_blend =
         blend_now > need ? (blend_now - need) : 0ULL;
     const std::uint64_t blend_freed =
-        ar_program_->blend_cache->trim_to_bytes(target_blend);
+        owner.blend_cache->trim_to_bytes(target_blend);
     freed_cached += blend_freed;
   }
-  const std::uint64_t after_alloc =
-      ar_program_->context.current_allocated_bytes();
-  const std::uint64_t freed_alloc =
-      (before_alloc > after_alloc) ? (before_alloc - after_alloc) : 0ULL;
-  if (evicted > 0) {
-    for (std::size_t s = 0; s < ar_program_->slot_dflash_prefix.size(); ++s) {
-      if (s < ar_program_->occupied.size() && !ar_program_->occupied[s]) {
-        ar_program_->slot_dflash_prefix[s].clear();
-        if (s < ar_program_->slot_mtp_post_frontier.size()) {
-          ar_program_->slot_mtp_think_frontier[s].clear();
-          ar_program_->slot_mtp_post_frontier[s].clear();
+
+  // Module F.3 Idle KV/UMA Hibernation: when all slots are idle and more UMA
+  // must be reclaimed, spill remaining leaf/pinned checkpoints to NVMe, reset
+  // idle slots, trim pooled GDN slabs, and shrink primary KV & MTP arenas to
+  // standby capacity (64 pages) so multi-GB UMA returns cleanly to macOS.
+  const std::uint64_t mid_alloc = owner.context.context_allocated_bytes();
+  const std::uint64_t mid_freed =
+      (before_alloc > mid_alloc) ? (before_alloc - mid_alloc) : 0ULL;
+  if (owner.active_occupied_count() == 0U && target_free_bytes > 0ULL &&
+      std::max(mid_freed, freed_cached) < target_free_bytes) {
+    {
+      std::scoped_lock cache_lock(owner.prefix_cache_mutex);
+      while (owner.prefix_cache.size() > 0U &&
+             owner.prefix_cache.evict_for_page_pressure(std::nullopt, prog_at)) {
+        ++evicted;
+      }
+      owner.prefix_cache.flush_cold_writes();
+      pinned_after = owner.prefix_cache.pinned_count();
+    }
+    for (std::size_t s = 0; s < owner.occupied.size(); ++s) {
+      owner.program_at(s).reset();
+      if (s < owner.slot_dflash_prefix.size())
+        owner.slot_dflash_prefix[s].clear();
+      if (s < owner.slot_mtp_post_frontier.size()) {
+        owner.slot_mtp_think_frontier[s].clear();
+        owner.slot_mtp_post_frontier[s].clear();
+      }
+      if (s < owner.slot_rolling_think_anchor_ids.size()) {
+        owner.slot_rolling_think_anchor_ids[s] = 0ULL;
+        owner.slot_rolling_post_ids[s] = 0ULL;
+      }
+      if (auto *df = owner.draft_at(s))
+        df->reset();
+      if (auto *mt = owner.mtp_at(s))
+        mt->reset();
+    }
+    owner.program->trim_uma_checkpoint_pool(0);
+    freed_cached += owner.program->shrink_kv_pool_when_idle(64U);
+    if (owner.mtp) {
+      freed_cached += owner.mtp->shrink_kv_pool_when_idle(64U);
+    }
+  } else if (evicted > 0) {
+    for (std::size_t s = 0; s < owner.slot_dflash_prefix.size(); ++s) {
+      if (s < owner.occupied.size() && !owner.occupied[s]) {
+        owner.slot_dflash_prefix[s].clear();
+        if (s < owner.slot_mtp_post_frontier.size()) {
+          owner.slot_mtp_think_frontier[s].clear();
+          owner.slot_mtp_post_frontier[s].clear();
         }
-        if (s < ar_program_->slot_rolling_think_anchor_ids.size()) {
-          ar_program_->slot_rolling_think_anchor_ids[s] = 0ULL;
-          ar_program_->slot_rolling_post_ids[s] = 0ULL;
+        if (s < owner.slot_rolling_think_anchor_ids.size()) {
+          owner.slot_rolling_think_anchor_ids[s] = 0ULL;
+          owner.slot_rolling_post_ids[s] = 0ULL;
         }
-        if (auto *df = ar_program_->draft_at(s))
+        if (auto *df = owner.draft_at(s))
           df->reset();
-        if (auto *mt = ar_program_->mtp_at(s))
+        if (auto *mt = owner.mtp_at(s))
           mt->reset();
       }
     }
+  }
+  const std::uint64_t after_alloc = owner.context.context_allocated_bytes();
+  const std::uint64_t freed_alloc =
+      (before_alloc > after_alloc) ? (before_alloc - after_alloc) : 0ULL;
+  if (evicted > 0) {
     std::scoped_lock lock(stats_mutex_);
     backend_stats_.prefix_evictions += evicted;
-    backend_stats_.prefix_pinned_entries =
-        ar_program_->prefix_cache.pinned_count();
+    backend_stats_.prefix_pinned_entries = pinned_after;
   }
   return TrimCacheReport{
       .freed_bytes = std::max<std::uint64_t>(freed_alloc, freed_cached),
@@ -7530,8 +9032,13 @@ TrimCacheReport NativeBackend::trim_cache(std::uint64_t target_free_bytes) {
 
 void NativeBackend::set_scheduler_hint(const SchedulerHint &hint) {
   if (ar_program_) {
-    ar_program_->external_gpu_contended.store(hint.gpu_contended,
-                                              std::memory_order_release);
+    {
+      std::scoped_lock lock(ar_program_->scheduler_hint_mutex);
+      ar_program_->last_scheduler_hint = hint;
+    }
+    ar_program_->external_gpu_contended.store(
+        hint.gpu_contended || hint.active_models > 1U,
+        std::memory_order_release);
   }
 }
 
@@ -7610,9 +9117,12 @@ bool NativeBackend::reload_lora(const std::string &lora_adapter,
           owner.context, owner.weights, owner.layers, loaded);
     }
 
-    owner.prefix_cache.clear_all([&](std::size_t s) -> QwenForward & {
-      return owner.program_at(s);
-    });
+    {
+      std::scoped_lock cache_lock(owner.prefix_cache_mutex);
+      owner.prefix_cache.clear_all([&](std::size_t s) -> QwenForward & {
+        return owner.program_at(s);
+      });
+    }
     owner.execution_fields.erase("lora");
     owner.execution_fields.erase("lora_mode");
     if (new_bypass != nullptr) {

@@ -78,6 +78,10 @@ public:
   // Requests cancellation on the underlying backend (idempotent).
   void cancel();
 
+  // Requests a graceful soft-stop on the underlying backend so post-decode
+  // prefix and MTP frontier checkpoints are preserved (idempotent).
+  bool stop_generation();
+
 private:
   void release();
 
@@ -102,6 +106,7 @@ public:
 
   [[nodiscard]] RequestStream submit(SubmitRequest request);
   bool cancel(std::uint64_t request_id);
+  bool stop_generation(std::uint64_t request_id);
   void stop();
 
   void set_activity_callback(ActivityCallback cb);

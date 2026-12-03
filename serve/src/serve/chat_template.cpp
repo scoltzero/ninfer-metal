@@ -15,7 +15,6 @@ namespace omlx::m5::serve {
 namespace {
 
 using Json = nlohmann::json;
-using OrderedJson = nlohmann::ordered_json;
 
 std::optional<std::string> read_optional_file(const std::filesystem::path &p) {
   std::ifstream input(p, std::ios::in | std::ios::binary);
@@ -169,7 +168,68 @@ OrderedJson to_ordered_json(const Json &input) {
   return nullptr;
 }
 
-OrderedJson normalize_messages_for_template(const Json &messages) {
+void normalize_single_message_ordered(OrderedJson &norm) {
+  if (!norm.contains("content") || norm["content"].is_null()) {
+    norm["content"] = "";
+  } else if (norm["content"].is_array()) {
+    bool all_text = true;
+    std::string joined;
+    for (const auto &el : norm["content"]) {
+      if (el.is_string()) {
+        const auto &s = el.get_ref<const std::string &>();
+        if (!joined.empty() && !s.empty()) {
+          joined.push_back('\n');
+        }
+        joined.append(s);
+      } else if (el.is_object() &&
+                 (!el.contains("type") ||
+                  (el["type"].is_string() &&
+                   el["type"].get_ref<const std::string &>() == "text")) &&
+                 el.contains("text") && el["text"].is_string()) {
+        const auto &s = el["text"].get_ref<const std::string &>();
+        if (!joined.empty() && !s.empty()) {
+          joined.push_back('\n');
+        }
+        joined.append(s);
+      } else {
+        all_text = false;
+        break;
+      }
+    }
+    if (all_text) {
+      norm["content"] = std::move(joined);
+    }
+  }
+  // OpenAI API passes tool_calls[].function.arguments as a JSON-encoded
+  // string, while HuggingFace/Qwen Jinja templates iterate `arguments|items`.
+  if (norm.contains("tool_calls") && norm["tool_calls"].is_array()) {
+    for (auto &tc : norm["tool_calls"]) {
+      if (!tc.is_object()) {
+        continue;
+      }
+      if (tc.contains("function") && tc["function"].is_object()) {
+        auto &fn = tc["function"];
+        if (fn.contains("arguments") && fn["arguments"].is_string()) {
+          const std::string raw = fn["arguments"].get<std::string>();
+          if (!raw.empty()) {
+            try {
+              auto parsed = OrderedJson::parse(raw);
+              if (parsed.is_object()) {
+                fn["arguments"] = std::move(parsed);
+              }
+            } catch (...) {
+              // Leave as string if not valid JSON object.
+            }
+          } else {
+            fn["arguments"] = OrderedJson::object();
+          }
+        }
+      }
+    }
+  }
+}
+
+OrderedJson normalize_messages_for_template_ordered(const OrderedJson &messages) {
   if (!messages.is_array()) {
     throw std::invalid_argument("messages must be a JSON array");
   }
@@ -178,40 +238,23 @@ OrderedJson normalize_messages_for_template(const Json &messages) {
     if (!msg.is_object()) {
       throw std::invalid_argument("each message must be a JSON object");
     }
-    OrderedJson norm = to_ordered_json(msg);
-    if (!norm.contains("content") || norm["content"].is_null()) {
-      norm["content"] = "";
-    }
-    // OpenAI API passes tool_calls[].function.arguments as a JSON-encoded
-    // string, while HuggingFace/Qwen Jinja templates iterate `arguments|items`.
-    if (norm.contains("tool_calls") && norm["tool_calls"].is_array()) {
-      for (auto &tc : norm["tool_calls"]) {
-        if (!tc.is_object()) {
-          continue;
-        }
-        if (tc.contains("function") && tc["function"].is_object()) {
-          auto &fn = tc["function"];
-          if (fn.contains("arguments") && fn["arguments"].is_string()) {
-            const std::string raw = fn["arguments"].get<std::string>();
-            if (!raw.empty()) {
-              try {
-                auto parsed = OrderedJson::parse(raw);
-                if (parsed.is_object()) {
-                  fn["arguments"] = std::move(parsed);
-                }
-              } catch (...) {
-                // Leave as string if not valid JSON object.
-              }
-            } else {
-              fn["arguments"] = OrderedJson::object();
-            }
-          }
-        }
-      }
-    }
+    OrderedJson norm = msg;
+    normalize_single_message_ordered(norm);
     out.push_back(std::move(norm));
   }
   return out;
+}
+
+std::string normalize_legacy_preserve_thinking(std::string source) {
+  if (source.find("preserve_thinking") != std::string::npos ||
+      source.find("last_query_index") == std::string::npos) {
+    return source;
+  }
+  static const std::regex kLegacyLastQueryRe(
+      R"(\bloop\.index0\s*>\s*ns\.last_query_index\b)");
+  return std::regex_replace(
+      source, kLegacyLastQueryRe,
+      "(preserve_thinking or loop.index0 > ns.last_query_index)");
 }
 
 bool prompt_ends_with_open_think(std::string_view prompt) noexcept {
@@ -344,6 +387,8 @@ ThinkingCapabilities detect_thinking_capabilities(
       context["messages"] = OrderedJson::array(
           {OrderedJson({{"role", "user"}, {"content", "hi"}})});
       context["add_generation_prompt"] = true;
+      context["preserve_thinking"] = true;
+      context["clear_thinking"] = false;
       if (!metadata.bos_token.empty()) {
         context["bos_token"] = metadata.bos_token;
       }
@@ -394,6 +439,16 @@ ThinkingCapabilities detect_thinking_capabilities(
       caps.supported = true;
     }
   }
+  if (caps.reasoning_effort.supported) {
+    caps.mode = ThinkingControlMode::TemplateNative;
+  } else if (caps.supports_thinking_budget && caps.supported) {
+    caps.mode = ThinkingControlMode::BudgetSynthesized;
+    caps.reasoning_effort.supported = true;
+    caps.reasoning_effort.levels = {"low", "medium", "high", "xhigh"};
+    caps.reasoning_effort.default_level = "xhigh";
+  } else {
+    caps.mode = ThinkingControlMode::None;
+  }
   return caps;
 }
 
@@ -428,6 +483,7 @@ ChatTemplate ChatTemplate::from_source(std::string source,
       source.find("<think>") != std::string::npos ||
       source.find("</think>") != std::string::npos;
 
+  source = normalize_legacy_preserve_thinking(std::move(source));
   auto compiled =
       std::make_shared<JinjaTemplate>(std::move(source), std::move(source_name));
   metadata.thinking = detect_thinking_capabilities(
@@ -546,9 +602,25 @@ ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
 ChatRenderResult ChatTemplate::render(const Json &messages, const Json &tools,
                                       const Json &extra_kwargs,
                                       bool add_generation_prompt) const {
+  return render_ordered(to_ordered_json(messages),
+                        (tools.is_array() && !tools.empty())
+                            ? to_ordered_json(tools)
+                            : OrderedJson(),
+                        extra_kwargs.is_object() ? to_ordered_json(extra_kwargs)
+                                                 : OrderedJson::object(),
+                        add_generation_prompt);
+}
+
+ChatRenderResult
+ChatTemplate::render_ordered(const OrderedJson &messages,
+                             const OrderedJson &tools,
+                             const OrderedJson &extra_kwargs,
+                             bool add_generation_prompt) const {
   OrderedJson context = OrderedJson::object();
-  context["messages"] = normalize_messages_for_template(messages);
+  context["messages"] = normalize_messages_for_template_ordered(messages);
   context["add_generation_prompt"] = add_generation_prompt;
+  context["preserve_thinking"] = true;
+  context["clear_thinking"] = false;
   if (!metadata_.bos_token.empty()) {
     context["bos_token"] = metadata_.bos_token;
   }
@@ -556,14 +628,14 @@ ChatRenderResult ChatTemplate::render(const Json &messages, const Json &tools,
     context["eos_token"] = metadata_.eos_token;
   }
   if (tools.is_array() && !tools.empty()) {
-    context["tools"] = to_ordered_json(tools);
+    context["tools"] = tools;
   }
   if (extra_kwargs.is_object()) {
     for (const auto &item : extra_kwargs.items()) {
       if (item.key() == "messages" || item.key() == "add_generation_prompt") {
         continue;
       }
-      context[item.key()] = to_ordered_json(item.value());
+      context[item.key()] = item.value();
     }
   }
 

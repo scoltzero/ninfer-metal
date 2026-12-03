@@ -1,5 +1,15 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+struct IntegrationModelMeta: Encodable {
+    var id: String
+    var modelType: String
+    var maxContextWindow: Int
+    var maxTokens: Int
+    var reasoningLevels: [String]
+    var reasoning: Bool
+}
 
 struct IntegrationTarget: Encodable {
     var tool: String
@@ -7,11 +17,17 @@ struct IntegrationTarget: Encodable {
     var address: String
     var apiKey: String
     var contextWindow: Int?
+    var maxTokens: Int?
+    var modelType: String?
+    var reasoning: Bool?
+    var reasoningLevels: [String]?
     var toolsProfile: String?
     var catalog: [String]
+    var modelsMetadata: [IntegrationModelMeta]?
     var opusModel: String?
     var sonnetModel: String?
     var haikuModel: String?
+    var extraArgs: [String]?
 }
 
 struct IntegrationProfile: Decodable { var profile: String }
@@ -46,11 +62,14 @@ struct MIVIntegrationsScreen: View {
     // Applications
     @State private var selected: IntegrationTool?
     @AppStorage("miv.integration.models") private var savedModels = Data()
+    @AppStorage("miv.integration.efforts") private var savedEfforts = Data()
     @AppStorage("miv.integration.tools") private var toolsProfile = "coding"
     @AppStorage("miv.integration.claude.mode") private var claudeMode = "local"
     @AppStorage("miv.integration.claude.desktop") private var desktopEnabled = false
     @State private var availability: [String: ClientAvailability] = [:]
     @State private var commands: [String: Command] = [:]
+    @State private var showConfigPreview = false
+    @State private var actionNotice: String?
 
     // MCP
     @State private var mcpConfigPath: String
@@ -62,7 +81,11 @@ struct MIVIntegrationsScreen: View {
 
     @State private var result = ""
 
-    private struct Command { var text: String; var profile: String }
+    private struct Command {
+        var text: String
+        var profile: String
+        var bundle: HarnessGeneratedBundle?
+    }
 
     private static let ddgsBackends = ["duckduckgo", "bing", "brave", "google", "wikipedia", "yahoo", "yandex", "mojeek"]
 
@@ -93,18 +116,39 @@ struct MIVIntegrationsScreen: View {
         _mcpExposeTools = State(initialValue: s.mcpExposeTools)
     }
 
-    private var models: [(String, String)] { service.models.map { ($0.id, $0.id) } }
+    private var modelSpecs: [HarnessModelSpec] { HarnessConfigGenerator.resolveModels(from: service) }
+    private var models: [(String, String)] { modelSpecs.map { ($0.id, $0.id) } }
     private var saved: [String: String] { (try? JSONDecoder().decode([String: String].self, from: savedModels)) ?? [:] }
+    private var effortMap: [String: String] { (try? JSONDecoder().decode([String: String].self, from: savedEfforts)) ?? [:] }
     private var client: ModelToolsClient { ModelToolsClient(root: service.libraryRoot, roots: service.libraryRoots) }
 
-    private func selection(_ key: String) -> Binding<String> {
+    private func selection(_ key: String, defaultFallback: String? = nil) -> Binding<String> {
         Binding(get: {
-            if let preferred = saved[key], service.models.contains(where: { $0.id == preferred }) { return preferred }
-            return service.models.first?.id ?? ""
+            if let preferred = saved[key], modelSpecs.contains(where: { $0.id == preferred }) { return preferred }
+            if let defaultFallback, !defaultFallback.isEmpty, modelSpecs.contains(where: { $0.id == defaultFallback }) {
+                return defaultFallback
+            }
+            return modelSpecs.first?.id ?? ""
         }, set: { id in
             var prefs = saved
             prefs[key] = id
             if let data = try? JSONEncoder().encode(prefs) { savedModels = data }
+        })
+    }
+
+    private func effortSelection(for tool: IntegrationTool, spec: HarnessModelSpec?) -> Binding<String> {
+        let validEfforts = spec?.effectiveEfforts ?? []
+        let fallback = spec?.defaultEffort ?? validEfforts.last ?? ""
+        return Binding(get: {
+            if let stored = effortMap[tool.rawValue],
+               stored == "none" || validEfforts.contains(stored) {
+                return stored
+            }
+            return fallback
+        }, set: { next in
+            var nextMap = effortMap
+            nextMap[tool.rawValue] = next
+            if let data = try? JSONEncoder().encode(nextMap) { savedEfforts = data }
         })
     }
 
@@ -117,7 +161,10 @@ struct MIVIntegrationsScreen: View {
 
     private var requestIdentity: [String] {
         [selected?.rawValue ?? "", toolsProfile, claudeMode, String(desktopEnabled),
-         service.browserURL?.absoluteString ?? "", service.apiKey, savedModels.base64EncodedString()] + service.models.map(\.id)
+         service.browserURL?.absoluteString ?? "", service.apiKey,
+         service.fallbackPolicy.fastModel,
+         savedModels.base64EncodedString(),
+         savedEfforts.base64EncodedString()] + modelSpecs.map { "\($0.id):\($0.maxContext):\($0.effectiveEfforts.joined(separator: ","))" }
     }
 
     private var installedProviders: [(id: String, path: String, active: Bool)] {
@@ -145,7 +192,7 @@ struct MIVIntegrationsScreen: View {
             webSearchSection
             applicationsSection
             mcpSection
-            FooterBar(error: result.isEmpty ? nil : result)
+            FooterBar(hint: actionNotice, error: result.isEmpty ? nil : result)
         }
         .task(id: service.libraryRoot) {
             do { availability = try await client.get("/integrations/availability") }
@@ -155,7 +202,7 @@ struct MIVIntegrationsScreen: View {
         .task(id: requestIdentity) { await prepareCommands() }
     }
 
-    // MARK: - 1. Microkernels (Splash removed — MIV uses native Metal 4 / NAX + SPI v2)
+    // MARK: - 1. Microkernels
 
     @ViewBuilder
     private var externalEnginesSection: some View {
@@ -180,7 +227,7 @@ struct MIVIntegrationsScreen: View {
         }
     }
 
-    // MARK: - 2. MarkItDown — 1:1 oMLX
+    // MARK: - 2. MarkItDown
 
     @ViewBuilder
     private var markItDownSection: some View {
@@ -220,7 +267,7 @@ struct MIVIntegrationsScreen: View {
         }
     }
 
-    // MARK: - 3. Web Search — 1:1 oMLX
+    // MARK: - 3. Web Search
 
     @ViewBuilder
     private var webSearchSection: some View {
@@ -363,14 +410,13 @@ struct MIVIntegrationsScreen: View {
         }
     }
 
-    // MARK: - 4. Applications — 1:1 oMLX
+    // MARK: - 4. Applications
 
     @ViewBuilder
     private var applicationsSection: some View {
         SectionHeader(
             String(localized: "integrations.section.applications", defaultValue: "Applications"),
-            subtitle: String(localized: "integrations.section.applications.sub",
-                             defaultValue: "Model and launcher command for each tool that talks to MIV.")
+            subtitle: "直连 ninfer-metal-serve 固定端口（零中继损耗），自动写入真实上下文窗口、思考档位与有状态 /v1/responses 配置。"
         )
         ListGroup {
             FreeRow(verticalPadding: 12) {
@@ -378,6 +424,7 @@ struct MIVIntegrationsScreen: View {
                           alignment: .leading, spacing: 8) {
                     ForEach(IntegrationTool.allCases) { tool in
                         ApplicationTile(tool: tool, isSelected: selected == tool) {
+                            actionNotice = nil
                             selected = selected == tool ? nil : tool
                         }
                     }
@@ -387,7 +434,7 @@ struct MIVIntegrationsScreen: View {
                 panel(selected)
             } else {
                 FreeRow(isLast: true, verticalPadding: 8) {
-                    Text("选择应用以查看启动命令。")
+                    Text("选择应用以查看能力徽章、一键写入配置或启动客户端。")
                         .font(.omlxText(11.5))
                         .foregroundStyle(theme.textTertiary)
                 }
@@ -395,13 +442,13 @@ struct MIVIntegrationsScreen: View {
         }
     }
 
-    // MARK: - 5. MCP Servers — Live wired to Aux MCPClientManager
+    // MARK: - 5. MCP Servers
 
     @ViewBuilder
     private var mcpSection: some View {
         SectionHeader(
             String(localized: "integrations.section.mcp", defaultValue: "MCP Servers"),
-            subtitle: "支持标准 mcp.json / mcp.yaml（servers 或 mcpServers 结构），支持 stdio、SSE 与 Streamable HTTP。"
+            subtitle: "支持标准 mcp.json / mcp.yaml（servers 或 mcpServers 结构），按需懒启动并同步缓存至 C++ 零 RPC 热路径。"
         )
         ListGroup {
             Row(label: String(localized: "integrations.mcp.config_path", defaultValue: "Config file"),
@@ -426,7 +473,7 @@ struct MIVIntegrationsScreen: View {
                 }
             }
             Row(label: "自动向模型暴露 MCP 工具",
-                sublabel: "开启后在 /v1/chat/completions 与 /v1/messages 中自动合并已连接的 MCP 工具定义。",
+                sublabel: "开启后在 /v1/chat/completions、/v1/messages 与 /v1/responses 中自动合并内存态 MCP 工具定义。",
                 isLast: mcpServers.isEmpty && mcpStatusMessage == nil) {
                 RowSwitch(isOn: Binding(get: { mcpExposeTools }, set: { mcpExposeTools = $0; saveMCP() }))
             }
@@ -557,17 +604,32 @@ struct MIVIntegrationsScreen: View {
     }
 
     private func refreshMCPStatus() async {
-        guard !mcpConfigPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        if let snap = try? await service.auxService.fetchMCPStatus(settings: MIVManagement.settings, modelDirs: service.libraryRoots.map(\.path)) {
+        let settings = MIVManagement.settings
+        guard service.auxService.isAvailable || AuxServiceController.hasNonEmptyMCPConfig(settings) else { return }
+        if let snap = try? await service.auxService.fetchMCPStatus(
+            settings: settings,
+            modelDirs: service.libraryRoots.map(\.path),
+            wakeIfNeeded: false
+        ) {
             mcpServers = snap.servers
             mcpTools = snap.tools
         }
     }
 
-    // MARK: - Application launch panels
+    // MARK: - Application launch & native config panels
 
     @ViewBuilder private func panel(_ tool: IntegrationTool) -> some View {
-        FreeRow { ApplicationPanelHead(tool: tool) }
+        let currentModelID = selection(tool.rawValue).wrappedValue
+        let currentSpec = modelSpecs.first(where: { $0.id == currentModelID }) ?? modelSpecs.first
+
+        FreeRow {
+            HStack(spacing: 10) {
+                ApplicationPanelHead(tool: tool)
+                if let spec = currentSpec, (tool != .claude || claudeMode == "local") {
+                    capabilityBadges(for: spec, tool: tool)
+                }
+            }
+        }
         if tool == .claude {
             Row(label: "运行模式") {
                 Popup(selection: $claudeMode, width: .controlMedium, options: [("local", "本地模型"), ("cloud", "Claude 云端")])
@@ -575,10 +637,37 @@ struct MIVIntegrationsScreen: View {
         }
         if tool != .claude || claudeMode == "local" {
             modelRow("默认模型", key: tool.rawValue)
+            if let spec = currentSpec, !spec.effectiveEfforts.isEmpty {
+                Row(label: "默认思考档位", sublabel: "自动写入客户端配置或预算合成档位（切换档位零前缀缓存失效）。") {
+                    let opts = spec.effectiveEfforts.map { ($0, $0) } + [("none", "关闭思考 (none)")]
+                    Popup(selection: effortSelection(for: tool, spec: spec), width: .controlMedium, options: opts)
+                }
+            }
             if tool == .claude {
-                ForEach(["Opus", "Sonnet", "Haiku"], id: \.self) { tier in modelRow(tier, key: "claude." + tier) }
+                modelRow("Opus", key: "claude.Opus")
+                modelRow("Sonnet", key: "claude.Sonnet")
+                Row(label: "Haiku / Subagent",
+                    sublabel: service.fallbackPolicy.fastModel.isEmpty
+                        ? "可在「性能 → 快速辅助模型」绑定常驻小模型分流轻量任务。"
+                        : "默认绑定常驻快模型 \(service.fallbackPolicy.fastModel)。") {
+                    HStack(spacing: 6) {
+                        Popup(
+                            selection: selection("claude.Haiku", defaultFallback: service.fallbackPolicy.fastModel),
+                            width: .controlMedium,
+                            options: models.isEmpty ? [("", "暂无可用模型")] : models
+                        )
+                        .disabled(models.isEmpty)
+                        if !service.fallbackPolicy.fastModel.isEmpty,
+                           selection("claude.Haiku", defaultFallback: service.fallbackPolicy.fastModel).wrappedValue != service.fallbackPolicy.fastModel {
+                            Button("绑定快模型") {
+                                selection("claude.Haiku").wrappedValue = service.fallbackPolicy.fastModel
+                            }
+                            .buttonStyle(.omlx(.plain, size: .small))
+                        }
+                    }
+                }
                 Row(label: String(localized: "integrations.claude.desktop", defaultValue: "Claude Desktop"),
-                    sublabel: "通过本地网关连接桌面客户端。") {
+                    sublabel: "直连 ninfer-metal-serve 本地服务端口。") {
                     RowSwitch(isOn: $desktopEnabled)
                 }
             }
@@ -591,24 +680,78 @@ struct MIVIntegrationsScreen: View {
         }
         ForEach(variants, id: \.self) { variant in
             FreeRow(isLast: variant == variants.last) {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     if let command = commands[variant] {
                         CommandBlock(command: command.text, caption: label(variant))
+                        if let bundle = command.bundle, showConfigPreview {
+                            CommandBlock(command: bundle.primaryPreview, caption: bundle.primaryCaption)
+                        }
                     } else {
-                        Text(service.models.isEmpty ? "服务就绪并加载模型后可使用本地启动命令。" : "正在准备启动命令…")
+                        Text(modelSpecs.isEmpty ? "服务就绪并加载（或配置）模型后可生成接入配置与启动命令。" : "正在准备配置与启动命令…")
                             .font(.omlxText(11.5)).foregroundStyle(theme.textTertiary)
                     }
-                    HStack {
+                    HStack(spacing: 8) {
                         if let status = availability[variant] {
                             Text(status.installed ? "已安装" : "未检测到客户端。" + status.hint)
                                 .font(.omlxText(11)).foregroundStyle(theme.textSecondary).textSelection(.enabled)
                         }
                         Spacer()
-                        Button("在终端启动") { Task { await open(variant) } }
+                        if let bundle = commands[variant]?.bundle {
+                            Button(showConfigPreview ? "隐藏配置" : "预览配置") {
+                                showConfigPreview.toggle()
+                            }
+                            .buttonStyle(.omlx(.plain, size: .small))
+
+                            Button("复制配置") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(bundle.primaryPreview, forType: .string)
+                                actionNotice = "已复制 \(bundle.primaryCaption) 到剪贴板。"
+                            }
                             .buttonStyle(.omlx(.normal, size: .small))
-                            .disabled(commands[variant] == nil || availability[variant]?.installed != true)
+
+                            Button("导出配置…") {
+                                exportBundleFile(bundle)
+                            }
+                            .buttonStyle(.omlx(.normal, size: .small))
+
+                            Button("一键写入配置") {
+                                applyBundleToDisk(bundle)
+                            }
+                            .buttonStyle(.omlx(.normal, size: .small))
+                        }
+                        Button(commands[variant]?.bundle != nil ? "一键写入并启动" : "在终端启动") {
+                            Task { await applyAndOpen(variant) }
+                        }
+                        .buttonStyle(.omlx(.primary, size: .small))
+                        .disabled(commands[variant] == nil || (availability[variant]?.installed == false && tool != .crush))
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func capabilityBadges(for spec: HarnessModelSpec, tool: IntegrationTool) -> some View {
+        HStack(spacing: 6) {
+            StatusPill(status: .custom(
+                color: theme.accent,
+                label: "Context: \(spec.formattedContextLabel)",
+                fillBg: true
+            ))
+            let effortsLabel = spec.effectiveEfforts.isEmpty
+                ? "Thinking: Off"
+                : "Thinking: \(spec.effectiveEfforts.joined(separator: "/"))"
+            StatusPill(status: .custom(
+                color: spec.effectiveEfforts.isEmpty ? theme.textTertiary : theme.accent,
+                label: effortsLabel,
+                fillBg: true
+            ))
+            if spec.statefulResponses && (tool == .codex || tool == .dsh) {
+                StatusPill(status: .custom(
+                    color: theme.greenDot,
+                    label: "Responses Stateful",
+                    fillBg: true
+                ))
             }
         }
     }
@@ -628,35 +771,134 @@ struct MIVIntegrationsScreen: View {
         }
     }
 
+    private func applyBundleToDisk(_ bundle: HarnessGeneratedBundle) {
+        do {
+            let written = try HarnessConfigGenerator.applyToDisk(bundle)
+            result = ""
+            actionNotice = "已写入配置：\(written.joined(separator: "、"))"
+        } catch {
+            result = error.localizedDescription
+        }
+    }
+
+    private func exportBundleFile(_ bundle: HarnessGeneratedBundle) {
+        guard let primary = bundle.files.last ?? bundle.files.first else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = primary.targetURL.lastPathComponent
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let dest = panel.url {
+            do {
+                try Data(bundle.primaryPreview.utf8).write(to: dest, options: .atomic)
+                result = ""
+                actionNotice = "已导出配置至 \(dest.path)"
+            } catch {
+                result = error.localizedDescription
+            }
+        }
+    }
+
     private func prepareCommands() async {
         commands = [:]; result = ""
         guard let tool = selected else { return }
         if tool == .claude && claudeMode == "cloud" {
             let env = "env -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_DEFAULT_OPUS_MODEL -u ANTHROPIC_DEFAULT_SONNET_MODEL -u ANTHROPIC_DEFAULT_HAIKU_MODEL -u ANTHROPIC_MODEL -u API_TIMEOUT_MS -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC claude"
-            commands["claude"] = .init(text: env, profile: "")
+            commands["claude"] = .init(text: env, profile: "", bundle: nil)
             return
         }
         guard let address = service.browserURL?.absoluteString else { return }
-        let model = selection(tool.rawValue).wrappedValue
-        guard !model.isEmpty else { return }
+        let specs = modelSpecs
+        let modelID = selection(tool.rawValue).wrappedValue
+        guard !modelID.isEmpty, let spec = specs.first(where: { $0.id == modelID }) ?? specs.first else { return }
         let key = service.settings.mode == .managed && service.apiKey.isEmpty ? MIVManagement.localMasterKey() : service.apiKey
-        do {
-            let launcher = try ModelToolsRuntime.bundled().resources.appendingPathComponent("miv-launch").path
-            for variant in variants {
-                var target = IntegrationTarget(tool: variant, model: model, address: address, apiKey: key,
-                    contextWindow: service.models.first { $0.id == model }?.maxContext,
-                    toolsProfile: tool == .openclaw ? toolsProfile : nil, catalog: service.models.map(\.id))
-                if tool == .claude {
-                    target.opusModel = selection("claude.Opus").wrappedValue
-                    target.sonnetModel = selection("claude.Sonnet").wrappedValue
-                    target.haikuModel = selection("claude.Haiku").wrappedValue
+        let chosenEffort = effortSelection(for: tool, spec: spec).wrappedValue
+
+        let opus = tool == .claude ? selection("claude.Opus").wrappedValue : nil
+        let sonnet = tool == .claude ? selection("claude.Sonnet").wrappedValue : nil
+        let haiku = tool == .claude ? selection("claude.Haiku", defaultFallback: service.fallbackPolicy.fastModel).wrappedValue : nil
+
+        let nativeSupported: Set<IntegrationTool> = [.codex, .claude, .dsh, .opencode, .crush]
+        let metaList: [IntegrationModelMeta] = specs.map {
+            IntegrationModelMeta(
+                id: $0.id,
+                modelType: $0.modelType,
+                maxContextWindow: $0.maxContext,
+                maxTokens: $0.maxOutputTokens,
+                reasoningLevels: $0.effectiveEfforts,
+                reasoning: $0.thinkingSupported
+            )
+        }
+
+        for variant in variants {
+            let bundle: HarnessGeneratedBundle? = nativeSupported.contains(tool)
+                ? HarnessConfigGenerator.generate(
+                    client: variant,
+                    baseEndpoint: address,
+                    apiKey: key,
+                    selectedModel: spec,
+                    allModels: specs,
+                    selectedEffort: chosenEffort,
+                    opusModel: opus,
+                    sonnetModel: sonnet,
+                    haikuModel: haiku,
+                    fastModel: service.fallbackPolicy.fastModel
+                )
+                : nil
+
+            if tool == .crush, let bundle {
+                commands[variant] = .init(text: bundle.launchCommand, profile: "", bundle: bundle)
+                continue
+            }
+
+            do {
+                let launcher = try ModelToolsRuntime.bundled().resources.appendingPathComponent("miv-launch").path
+                var extraArgs: [String] = []
+                if (variant == "codex" || variant == "codex_app"), !chosenEffort.isEmpty, chosenEffort != "none" {
+                    extraArgs += ["-c", "model_reasoning_effort=\"\(chosenEffort)\""]
                 }
+                let target = IntegrationTarget(
+                    tool: variant,
+                    model: spec.id,
+                    address: address,
+                    apiKey: key,
+                    contextWindow: spec.maxContext,
+                    maxTokens: spec.maxOutputTokens,
+                    modelType: spec.modelType,
+                    reasoning: spec.thinkingSupported,
+                    reasoningLevels: spec.effectiveEfforts,
+                    toolsProfile: tool == .openclaw ? toolsProfile : nil,
+                    catalog: specs.map(\.id),
+                    modelsMetadata: metaList,
+                    opusModel: opus,
+                    sonnetModel: sonnet,
+                    haikuModel: haiku,
+                    extraArgs: extraArgs.isEmpty ? nil : extraArgs
+                )
                 let profile: IntegrationProfile = try await client.post("/integrations/prepare", body: target)
                 try Task.checkCancellation()
                 let cmd = [launcher, profile.profile].map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
-                commands[variant] = .init(text: cmd, profile: profile.profile)
+                commands[variant] = .init(text: cmd, profile: profile.profile, bundle: bundle)
+            } catch {
+                if let bundle {
+                    commands[variant] = .init(text: bundle.launchCommand, profile: "", bundle: bundle)
+                } else if !Task.isCancelled {
+                    result = error.localizedDescription
+                }
             }
-        } catch { if !Task.isCancelled { result = error.localizedDescription } }
+        }
+    }
+
+    private func applyAndOpen(_ variant: String) async {
+        guard let command = commands[variant] else { return }
+        if let bundle = command.bundle {
+            do {
+                let written = try HarnessConfigGenerator.applyToDisk(bundle)
+                actionNotice = "已写入配置：\(written.joined(separator: "、"))"
+            } catch {
+                result = error.localizedDescription
+                return
+            }
+        }
+        await open(variant)
     }
 
     private func open(_ variant: String) async {
@@ -666,7 +908,7 @@ struct MIVIntegrationsScreen: View {
             if command.profile.isEmpty {
                 let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-                url = dir.appendingPathComponent("Claude.command")
+                url = dir.appendingPathComponent("MIVLaunch.command")
             } else {
                 url = URL(fileURLWithPath: command.profile).deletingPathExtension().appendingPathExtension("command")
             }
@@ -682,7 +924,7 @@ struct MIVIntegrationsScreen: View {
 }
 
 private enum IntegrationTool: String, CaseIterable, Identifiable {
-    case claude, codex, dsh, opencode, openclaw, hermes, pi, vibe, copilot
+    case claude, codex, dsh, opencode, crush, openclaw, hermes, pi, vibe, copilot
 
     var id: String { rawValue }
 
@@ -692,6 +934,7 @@ private enum IntegrationTool: String, CaseIterable, Identifiable {
         case .codex: return "IntegrationCodex"
         case .dsh: return "IntegrationDsh"
         case .opencode: return "IntegrationOpenCode"
+        case .crush: return "IntegrationOpenCode"
         case .openclaw: return "IntegrationOpenClaw"
         case .hermes: return "IntegrationHermes"
         case .pi: return "IntegrationPi"
@@ -706,6 +949,7 @@ private enum IntegrationTool: String, CaseIterable, Identifiable {
         case .codex: return String(localized: "integrations.tool.codex", defaultValue: "Codex")
         case .dsh: return String(localized: "integrations.tool.dsh", defaultValue: "DeepSeek Harness")
         case .opencode: return String(localized: "integrations.tool.opencode", defaultValue: "OpenCode")
+        case .crush: return "Crush"
         case .openclaw: return String(localized: "integrations.tool.openclaw", defaultValue: "OpenClaw")
         case .hermes: return String(localized: "integrations.tool.hermes", defaultValue: "Hermes Agent")
         case .pi: return String(localized: "integrations.tool.pi", defaultValue: "Pi")
@@ -761,16 +1005,26 @@ private struct IntegrationIcon: View {
     var body: some View {
         let filename = asset + (theme.isDark ? "-dark" : "-light")
         let path = Bundle.main.resourceURL?.appendingPathComponent("ModelTools/Icons/").appendingPathComponent(filename + ".png")
-        let icon = path.flatMap { NSImage(contentsOf: $0) } ?? NSImage()
-        Image(nsImage: icon)
-            .resizable()
-            .interpolation(.high)
-            .scaledToFill()
-            .frame(width: size, height: size)
-            .background(chipBackground)
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(theme.groupBorder, lineWidth: 0.5))
-            .accessibilityHidden(true)
+        if let icon = path.flatMap({ NSImage(contentsOf: $0) }) {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+                .frame(width: size, height: size)
+                .background(chipBackground)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(theme.groupBorder, lineWidth: 0.5))
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: "terminal.fill")
+                .font(.system(size: size * 0.44, weight: .semibold))
+                .foregroundStyle(theme.accent)
+                .frame(width: size, height: size)
+                .background(chipBackground)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(theme.groupBorder, lineWidth: 0.5))
+                .accessibilityHidden(true)
+        }
     }
 }
 

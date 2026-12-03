@@ -858,7 +858,7 @@ void ple_layer(Encoder &e, const Block &b, const Block &sb, const Impl &so,
       linear(e, vp, ple_embed, ple_value, h, ple_k);
   }
   const U32 taps = config.ple_conv_kernel_size, dilation = config.ngram_size;
-  const U32 ring = (taps - 1) * dilation + 8;
+  const U32 ring = (taps - 1) * dilation + 32;
   const U32 tg_w = (h >= 256U) ? 256U : 32U;
   if (t == 1U) {
     auto &fused = e.emit(
@@ -971,7 +971,7 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
   // 4. Post-projection norm/gate + per-slot causal conv updating sb.conv_state.
   const U32 taps = U32(config.ple_conv_kernel_size),
             dilation = U32(config.ngram_size);
-  const U32 ring = (taps - 1U) * dilation + 8U;
+  const U32 ring = (taps - 1U) * dilation + 32U;
   const U32 tg_w = (h >= 256U) ? 256U : 32U;
   const Ref w_key = direct(b.get("ple_norm_key"), w);
   const Ref w_query = direct(b.get("ple_norm_query"), w);
@@ -1153,15 +1153,15 @@ std::vector<Ref> checkpoint_recurrent_refs(U32 position) const {
     if (b.index_raw.buffer) {
       const U32 ratio = config.indexer_compress_ratio,
                 d = config.indexer_head_dim;
-      const U32 complete = position / ratio, tail = position % ratio;
-      if (complete)
-        refs.push_back({b.index_pooled.buffer, 0, U64(complete) * d * 2});
-      if (tail)
-        refs.push_back({b.index_raw.buffer, U64((position - tail) & 63U) * d * 2,
-                        U64(tail) * d * 2});
+      const U32 complete = position / ratio;
+      refs.push_back({b.index_pooled.buffer, 0, U64(complete) * d * 2});
+      // Unconditionally snapshot the full 64-token (16 KiB) index_raw ring so
+      // non-64-aligned frontiers never hit a 64-slot ring wrap split and every
+      // checkpoint shares a fixed slot layout for static UMA copy plans.
+      refs.push_back({b.index_raw.buffer, 0, b.index_raw.bytes});
     }
   }
-  if (ple_tokens.buffer && position) {
+  if (ple_tokens.buffer) {
     const U32 n = std::min(position, U32(config.ngram_size - 1));
     refs.push_back({ple_tokens.buffer, U64(position - n) * 4, U64(n) * 4});
   }

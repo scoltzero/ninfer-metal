@@ -44,37 +44,61 @@ U32 mtp_proposal_k(const GpuSamplingOptions &sampling, bool tokens_only,
     return 0U;
   }
   const U32 contract_cap =
-      (sampling.contract == SamplingContract::LegacyRejectionV1) ? 32U : 64U;
-  return std::min<U32>(sampling.top_k, std::min<U32>(contract_cap, vocab));
+      (sampling.contract == SamplingContract::LegacyRejectionV1)
+          ? 32U
+          : kMaxGpuTopK;
+  const U32 eff_k = (sampling.top_k == 0U)
+                        ? contract_cap
+                        : std::min<U32>(sampling.top_k, contract_cap);
+  return std::min<U32>(eff_k, vocab);
 }
 
-void populate_mtp_proposal_step(SelectorStep &step, U32 proposal_k,
+void populate_mtp_proposal_step(SelectorStep &step, U32 proposal_k, U32 vocab,
                                 const U32 *cids, const float *cscores,
-                                float temperature, float top_p) {
-  step.candidate_ids.resize(proposal_k);
-  step.probabilities.resize(proposal_k);
+                                float temperature, float top_p, float min_p) {
+  step.candidate_ids.clear();
+  step.probabilities.clear();
+  step.candidate_ids.reserve(proposal_k);
+  std::vector<float> valid_scores;
+  valid_scores.reserve(proposal_k);
   float max_s = -INFINITY;
   for (U32 i = 0U; i < proposal_k; ++i) {
-    step.candidate_ids[i] = std::int32_t(cids[i]);
+    if (cids[i] >= vocab || !std::isfinite(cscores[i])) {
+      continue;
+    }
+    step.candidate_ids.push_back(std::int32_t(cids[i]));
+    valid_scores.push_back(cscores[i]);
     max_s = std::max(max_s, cscores[i]);
   }
+  if (step.candidate_ids.empty()) {
+    step.candidate_ids = {step.token};
+    step.probabilities = {1.0F};
+    return;
+  }
+  const U32 count = U32(step.candidate_ids.size());
+  step.probabilities.resize(count, 0.0F);
   // Match omlx_m5_position_sample_logits_stage2 FP32 arithmetic so the host
-  // top_p cutoff stays consistent with the GPU-sampled support set.
+  // min_p / top_p cutoffs stay consistent with the GPU-sampled support set.
   float total = 0.0F;
-  for (U32 i = 0U; i < proposal_k; ++i) {
-    const float e = std::exp((cscores[i] - max_s) / temperature);
-    step.probabilities[i] = e;
-    total += e;
+  for (U32 i = 0U; i < count; ++i) {
+    const float rel = std::exp((valid_scores[i] - max_s) / temperature);
+    if (min_p > 0.0F && i > 0U && rel < min_p &&
+        step.candidate_ids[i] != step.token) {
+      step.probabilities[i] = 0.0F;
+      continue;
+    }
+    step.probabilities[i] = rel;
+    total += rel;
   }
   if (total > 0.0F) {
-    for (U32 i = 0U; i < proposal_k; ++i) {
+    for (U32 i = 0U; i < count; ++i) {
       step.probabilities[i] /= total;
     }
   }
   if (top_p < 1.0F) {
     float cum = 0.0F;
-    U32 keep = proposal_k;
-    for (U32 i = 0U; i < proposal_k; ++i) {
+    U32 keep = count;
+    for (U32 i = 0U; i < count; ++i) {
       cum += step.probabilities[i];
       if (cum >= top_p) {
         keep = i + 1U;
@@ -83,14 +107,14 @@ void populate_mtp_proposal_step(SelectorStep &step, U32 proposal_k,
     }
     // Guard against 1-ULP GPU exp() vs host std::exp() drift on razor-edge
     // top_p cutoffs so step.token is never zeroed out (q_token == 0).
-    for (U32 i = keep; i < proposal_k; ++i) {
+    for (U32 i = keep; i < count; ++i) {
       if (step.candidate_ids[i] == step.token) {
         keep = i + 1U;
         break;
       }
     }
     float kept_sum = 0.0F;
-    for (U32 i = 0U; i < proposal_k; ++i) {
+    for (U32 i = 0U; i < count; ++i) {
       if (i >= keep) {
         step.probabilities[i] = 0.0F;
       } else {
@@ -1147,8 +1171,10 @@ QwenForwardMemoryPlan plan_mtp_forward_memory(const QwenModelConfig &c,
   add_buf("rms_sq", 64U);
   add_buf("rms_moe_dummy", 16U);
   add_buf("sampled", U64(MtpForward::kMaxDraftTokens) * 8ULL);
-  add_buf("compact_ids", U64(MtpForward::kMaxDraftTokens) * 64ULL * 4ULL);
-  add_buf("compact_scores", U64(MtpForward::kMaxDraftTokens) * 64ULL * 4ULL);
+  add_buf("compact_ids",
+          U64(MtpForward::kMaxDraftTokens) * U64(kMaxGpuTopK) * 4ULL);
+  add_buf("compact_scores",
+          U64(MtpForward::kMaxDraftTokens) * U64(kMaxGpuTopK) * 4ULL);
   add_buf("proposal_out",
           std::max<U64>(64ULL, U64(MtpForward::kMaxDraftTokens) * 8ULL));
   const U64 max_sum_k = std::max({2U * h, width, q, max_ffn});
@@ -1215,29 +1241,76 @@ const void *MtpPrefixCheckpoint::kv_allocator_id() const noexcept {
 std::uint64_t MtpPrefixCheckpoint::non_kv_bytes() const noexcept {
   // The retained lease and the cross-slot mapping each store page IDs.
   return sizeof(Lease) + pending_trunk.size() +
-         2ULL * kv_pages.size() * sizeof(std::uint32_t);
+         2ULL * kv_pages.size() * sizeof(std::uint32_t) +
+         kv_page_rope_positions.size() * sizeof(std::uint32_t);
 }
 
 class MtpForward::Impl {
 public:
   struct SharedKv {
-    SharedKv(const MetalContext &context, U32 pages, KvStorageFormat format,
+    SharedKv(const MetalContext &ctx, U32 pages, KvStorageFormat fmt,
              U32 kv_heads, U32 head_dim,
              const std::filesystem::path &libraries)
-        : allocator(std::make_shared<SharedPhysicalPageAllocator>(pages)),
-          key(context.make_buffer(kv_slab_bytes(format, pages, 64U, kv_heads,
-                                                head_dim))),
-          value(context.make_buffer(kv_slab_bytes(format, pages, 64U, kv_heads,
-                                                  head_dim))),
-          copier(context, key, value, format, 64U, kv_heads, head_dim, pages,
-                 libraries, "mtp.kv_cow." + std::string(kv_storage_format_name(format)) +
-                                "." + std::to_string(kv_heads) + "." +
-                                std::to_string(head_dim) + "." +
-                                std::to_string(pages)) {}
+        : context(ctx),
+          format(fmt),
+          one_page_bytes(kv_page_bytes(fmt, 64U, kv_heads, head_dim)),
+          cow_words16(kv_copy_words16_per_page(fmt, 64U, kv_heads, head_dim)),
+          allocator(std::make_shared<SharedPhysicalPageAllocator>(pages)),
+          key(ctx.make_buffer(kv_slab_bytes(fmt, pages, 64U, kv_heads,
+                                            head_dim))),
+          value(ctx.make_buffer(kv_slab_bytes(fmt, pages, 64U, kv_heads,
+                                              head_dim))) {
+      Encoder e(ctx, libraries, 1U,
+                "p05.kv.copy.mtp.kv_cow." +
+                    std::string(kv_storage_format_name(fmt)) + "." +
+                    std::to_string(kv_heads) + "." + std::to_string(head_dim) +
+                    "." + std::to_string(pages));
+      auto &d = e.emit("attention_postprocess", "omlx_m5_kv_page_copy",
+                       {.width = cow_words16}, {.width = 128U},
+                       {Ref{&key, 0, key.size()},
+                        Ref{&value, 0, value.size()}});
+      e.profile.sampling_offset =
+          e.dynamic(d, 2, words({0U, 0U, cow_words16}));
+      cow_profile = e.finish(true);
+    }
+
+    void execute_cow_copy(KvPageCopy move) {
+      const U32 phys = allocator->physical_pages();
+      if (move.source >= phys || move.destination >= phys ||
+          move.source == move.destination) {
+        throw std::invalid_argument("MTP KV copy page ID outside pool");
+      }
+      const std::array<U32, 3> params{move.source, move.destination,
+                                      cow_words16};
+      std::memcpy(cow_profile.parameter_data.data() +
+                      cow_profile.sampling_offset,
+                  params.data(), sizeof(params));
+      cow_profile.parameters.write("step", cow_profile.parameter_data);
+      if (cow_profile.icb) {
+        (void)context.replay_icb(*cow_profile.icb);
+      } else {
+        const std::array calls{
+            MetalCommandInvocation{.plan = &cow_profile.plan,
+                                   .bindings = cow_profile.bindings,
+                                   .parameters = &cow_profile.parameters}};
+        (void)context.execute_batch(calls);
+      }
+    }
+
+    const MetalContext &context;
+    KvStorageFormat format = KvStorageFormat::BFloat16;
+    U64 one_page_bytes = 0ULL;
+    U32 cow_words16 = 0U;
     std::shared_ptr<SharedPhysicalPageAllocator> allocator;
     MetalBuffer key;
     MetalBuffer value;
-    KvPageCopier copier;
+    Profile cow_profile;
+    bool cow_had_icb = false;
+    bool hibernated = false;
+    U64 full_key_bytes = 0ULL;
+    U64 full_val_bytes = 0ULL;
+    std::mutex owners_mu;
+    std::vector<Impl *> owners;
   };
 
   struct StepPatchOffsets {
@@ -1767,11 +1840,30 @@ public:
 
     reset();
 
-    // Compile immutable ICB profiles once at load time.
+    // Allocate slot-1 pipe staging buffers for double-buffered async MTP priming.
+    {
+      const U64 pipe_tok_bytes = std::max<U64>(64ULL, mul(priming_cap, 4U));
+      auto p1_tok =
+          std::make_unique<MetalBuffer>(context.make_buffer(pipe_tok_bytes));
+      p1_tok->zero();
+      fold_tokens_pipe1_ = Ref{p1_tok.get(), 0, pipe_tok_bytes};
+      buffers.push_back(std::move(p1_tok));
+
+      auto p1_pos =
+          std::make_unique<MetalBuffer>(context.make_buffer(pipe_tok_bytes));
+      p1_pos->zero();
+      mtp_attn_pos_pipe1_ = Ref{p1_pos.get(), 0, pipe_tok_bytes};
+      buffers.push_back(std::move(p1_pos));
+    }
+
+    // Compile immutable ICB profiles once at load time (pipe slot 0 + slot 1).
     save_local_trunk = compile_save_trunk(local_trunk_ref, "local");
+    save_local_trunk_pipe1 = compile_save_trunk(local_trunk_ref, "local.pipe1");
     if (delegated_trunk_ref.buffer != nullptr &&
         delegated_trunk_ref.buffer != local_trunk_ref.buffer) {
       save_delegated_trunk = compile_save_trunk(delegated_trunk_ref, "delegated");
+      save_delegated_trunk_pipe1 =
+          compile_save_trunk(delegated_trunk_ref, "delegated.pipe1");
     }
 
     const U32 local_trunk_max_rows = U32(std::min<U64>(
@@ -1785,11 +1877,17 @@ public:
         if (cap <= local_trunk_max_rows) {
           local_priming_profiles[cond_mode].push_back(
               compile_priming(cap, cond_mode, local_trunk_ref, false));
+          local_priming_profiles_pipe1[cond_mode].push_back(compile_priming(
+              cap, cond_mode, local_trunk_ref, false, fold_tokens_pipe1_,
+              mtp_attn_pos_pipe1_, ".pipe1"));
         }
         if (delegated_trunk_ref.buffer != nullptr &&
             delegated_trunk_ref.buffer != local_trunk_ref.buffer) {
           delegated_priming_profiles[cond_mode].push_back(
               compile_priming(cap, cond_mode, delegated_trunk_ref, true));
+          delegated_priming_profiles_pipe1[cond_mode].push_back(
+              compile_priming(cap, cond_mode, delegated_trunk_ref, true,
+                              fold_tokens_pipe1_, mtp_attn_pos_pipe1_, ".pipe1"));
         }
       }
       if (!local_priming_profiles[cond_mode].empty() &&
@@ -1797,6 +1895,9 @@ public:
               local_trunk_max_rows) {
         local_priming_profiles[cond_mode].push_back(compile_priming(
             local_trunk_max_rows, cond_mode, local_trunk_ref, false));
+        local_priming_profiles_pipe1[cond_mode].push_back(compile_priming(
+            local_trunk_max_rows, cond_mode, local_trunk_ref, false,
+            fold_tokens_pipe1_, mtp_attn_pos_pipe1_, ".pipe1"));
       }
       if (delegated_trunk_ref.buffer != nullptr &&
           delegated_trunk_ref.buffer != local_trunk_ref.buffer &&
@@ -1804,6 +1905,9 @@ public:
            delegated_priming_profiles[cond_mode].back().capacity < priming_cap)) {
         delegated_priming_profiles[cond_mode].push_back(
             compile_priming(priming_cap, cond_mode, delegated_trunk_ref, true));
+        delegated_priming_profiles_pipe1[cond_mode].push_back(compile_priming(
+            priming_cap, cond_mode, delegated_trunk_ref, true,
+            fold_tokens_pipe1_, mtp_attn_pos_pipe1_, ".pipe1"));
       }
     }
 
@@ -1825,6 +1929,18 @@ public:
           chain_profiles[1][0][k_draft - 1U] = compile_chain(1U, k_draft, 1U);
         }
       }
+    }
+    if (shared_kv) {
+      std::scoped_lock lock(shared_kv->owners_mu);
+      shared_kv->owners.push_back(this);
+    }
+  }
+
+  ~Impl() {
+    if (shared_kv) {
+      std::scoped_lock lock(shared_kv->owners_mu);
+      auto &v_own = shared_kv->owners;
+      v_own.erase(std::remove(v_own.begin(), v_own.end(), this), v_own.end());
     }
   }
 
@@ -4137,21 +4253,27 @@ public:
   }
 
   PrimingProfile compile_priming(U32 cap, U32 cond_mode, Ref trunk_buf,
-                                 bool is_delegated) {
+                                 bool is_delegated, Ref custom_fold_tokens = {},
+                                 Ref custom_attn_pos = {},
+                                 std::string_view pipe_tag = {}) {
     PrimingProfile out;
     out.capacity = cap;
     out.cond_mode = cond_mode;
     out.uses_delegated_trunk = is_delegated;
     Encoder e(context, libraries, cap,
               "mtp.prime.m" + std::to_string(cond_mode) +
-                  (is_delegated ? ".del" : ".loc") + plan_key_suffix());
+                  (is_delegated ? ".del" : ".loc") + std::string(pipe_tag) +
+                  plan_key_suffix());
     e.begin_stage("prime_stem");
-    emit_stem(e, get("fold_tokens"), trunk_buf, cap, cond_mode, true,
-              &out.embed_offset, &out.stem_offset, &out.has_fc_dual,
-              &out.fc_dual_offset, {}, &out.has_trunk_slice,
-              &out.trunk_slice_offset);
+    emit_stem(e,
+              custom_fold_tokens.buffer ? custom_fold_tokens
+                                        : get("fold_tokens"),
+              trunk_buf, cap, cond_mode, true, &out.embed_offset,
+              &out.stem_offset, &out.has_fc_dual, &out.fc_dual_offset, {},
+              &out.has_trunk_slice, &out.trunk_slice_offset);
     e.begin_stage("prime_layer0");
-    out.attn_patches = emit_mtp_layer0(e, cap, true);
+    out.attn_patches =
+        emit_mtp_layer0(e, cap, true, false, nullptr, custom_attn_pos);
     out.profile = e.finish(true);
     return out;
   }
@@ -4232,9 +4354,12 @@ public:
       // when stochastic so Stage 2 runs exact top-k/top-p sampling.
       Ref step_parts = get("argmax_parts");
       Ref step_sampled{get("sampled").buffer, U64(d) * 8U, 8U};
-      Ref step_cids{get("compact_ids").buffer, U64(d) * 64U * 4U, 64U * 4U};
-      Ref step_cscores{get("compact_scores").buffer, U64(d) * 64U * 4U,
-                       64U * 4U};
+      Ref step_cids{get("compact_ids").buffer,
+                    U64(d) * U64(kMaxGpuTopK) * 4ULL,
+                    U64(kMaxGpuTopK) * 4ULL};
+      Ref step_cscores{get("compact_scores").buffer,
+                       U64(d) * U64(kMaxGpuTopK) * 4ULL,
+                       U64(kMaxGpuTopK) * 4ULL};
       const std::vector<std::byte> srow_init(sizeof(PositionSamplingRow));
       auto &smp1 = e.emit(
           "position_sampling", "omlx_m5_position_sample_logits_stage1",
@@ -4411,7 +4536,7 @@ public:
       for (const auto &move : copies) {
         if (!shared_kv)
           throw std::logic_error("MTP private KV pool triggered unexpected COW");
-        (void)shared_kv->copier.execute(move);
+        shared_kv->execute_cow_copy(move);
       }
     } catch (...) {
       mtp_kv_pool->abort();
@@ -4420,7 +4545,15 @@ public:
     mtp_kv_pool->commit(append_tokens);
   }
 
+  void drain_async_prime_if_needed() {
+    if (prime_in_flight_count_ > 0U) {
+      (void)context.submit_barrier();
+      prime_in_flight_count_ = 0U;
+    }
+  }
+
   void reset() {
+    drain_async_prime_if_needed();
     mtp_kv_pool->reset();
     for (auto *buf : clear_on_reset_buffers) {
       buf->write(std::vector<std::byte>(buf->size()));
@@ -4476,8 +4609,10 @@ public:
     add_pb("pb_logits", mul(mul(8ULL, v), 2U));
     add_pb("pb_argmax_parts", 8ULL * 64ULL * 16ULL);
     add_pb("pb_sampled", U64(kMaxDraftTokens) * 8ULL * 8ULL);
-    add_pb("pb_compact_ids", U64(kMaxDraftTokens) * 8ULL * 64ULL * 4ULL);
-    add_pb("pb_compact_scores", U64(kMaxDraftTokens) * 8ULL * 64ULL * 4ULL);
+    add_pb("pb_compact_ids",
+           U64(kMaxDraftTokens) * 8ULL * U64(kMaxGpuTopK) * 4ULL);
+    add_pb("pb_compact_scores",
+           U64(kMaxDraftTokens) * 8ULL * U64(kMaxGpuTopK) * 4ULL);
     add_pb("pb_proposal_out", 8ULL * 8ULL * 4ULL);
     add_pb("pb_attn_pos", U64(kMaxDraftTokens) * 8ULL * 64ULL);
     if (config.is_qwen4_exp) {
@@ -4921,10 +5056,12 @@ public:
 
       Ref step_sampled{pb_get("pb_sampled").buffer, U64(d) * B * 8ULL,
                        U64(B) * 8ULL};
-      Ref step_cids{pb_get("pb_compact_ids").buffer, U64(d) * B * 64ULL * 4ULL,
-                    U64(B) * 64ULL * 4ULL};
+      Ref step_cids{pb_get("pb_compact_ids").buffer,
+                    U64(d) * B * U64(kMaxGpuTopK) * 4ULL,
+                    U64(B) * U64(kMaxGpuTopK) * 4ULL};
       Ref step_cscores{pb_get("pb_compact_scores").buffer,
-                       U64(d) * B * 64ULL * 4ULL, U64(B) * 64ULL * 4ULL};
+                       U64(d) * B * U64(kMaxGpuTopK) * 4ULL,
+                       U64(B) * U64(kMaxGpuTopK) * 4ULL};
       std::vector<PositionSamplingRow> srow_init(B);
       for (U32 b = 0U; b < B; ++b) {
         srow_init[b].seed = 0x10000ULL + U64(d) * 16ULL + U64(b);
@@ -5538,16 +5675,136 @@ public:
   Ref f16_scratch{}, f16_row_scale{}, affine_nax_xs{}, fwht_scratch{};
   Ref mtp_idx_done_buf_{}, mtp_split_done_buf_{};
 
+  Ref fold_tokens_pipe1_{}, mtp_attn_pos_pipe1_{};
   SaveTrunkProfile save_local_trunk;
+  SaveTrunkProfile save_local_trunk_pipe1;
   std::optional<SaveTrunkProfile> save_delegated_trunk;
+  std::optional<SaveTrunkProfile> save_delegated_trunk_pipe1;
   std::array<std::vector<PrimingProfile>, 2> local_priming_profiles;
+  std::array<std::vector<PrimingProfile>, 2> local_priming_profiles_pipe1;
   std::array<std::vector<PrimingProfile>, 2> delegated_priming_profiles;
+  std::array<std::vector<PrimingProfile>, 2> delegated_priming_profiles_pipe1;
   std::array<std::array<FoldOnlyProfile, kMaxFoldTokens>, 2>
       fold_only_profiles{};
   std::array<std::array<std::array<ChainProfile, kMaxDraftTokens>,
                         kMaxFoldTokens>,
              2>
       chain_profiles{};
+
+  U32 prime_in_flight_count_ = 0U;
+  bool private_kv_hibernated_ = false;
+  U64 private_full_key_bytes_ = 0ULL;
+  U64 private_full_val_bytes_ = 0ULL;
+  std::unordered_set<Profile *> hibernated_icb_profiles_;
+
+  [[nodiscard]] bool valid_sampling_options(
+      const GpuSamplingOptions &s) const noexcept {
+    if (!std::isfinite(s.temperature) || s.temperature < 0.0F)
+      return false;
+    if (!std::isfinite(s.top_p) || s.top_p < 0.0F || s.top_p > 1.0F)
+      return false;
+    if (!std::isfinite(s.min_p) || s.min_p < 0.0F || s.min_p > 1.0F)
+      return false;
+    if (s.top_k > kMaxGpuTopK)
+      return false;
+    return true;
+  }
+
+  void toggle_kv_icbs(const MetalBuffer *key_ptr, const MetalBuffer *val_ptr,
+                      bool rebuild_icbs) {
+    auto touch_one = [&](Profile &prof) {
+      if (prof.bindings.empty())
+        return;
+      bool uses_kv = false;
+      for (const auto &b : prof.bindings) {
+        if (b.buffer == key_ptr || b.buffer == val_ptr) {
+          uses_kv = true;
+          break;
+        }
+      }
+      if (!uses_kv)
+        return;
+      if (!rebuild_icbs) {
+        if (prof.icb.has_value()) {
+          hibernated_icb_profiles_.insert(&prof);
+          prof.icb.reset();
+        }
+      } else if (hibernated_icb_profiles_.contains(&prof)) {
+        ensure_profile_icb(context, prof);
+      }
+    };
+    touch_one(save_local_trunk.profile);
+    touch_one(save_local_trunk_pipe1.profile);
+    if (save_delegated_trunk)
+      touch_one(save_delegated_trunk->profile);
+    if (save_delegated_trunk_pipe1)
+      touch_one(save_delegated_trunk_pipe1->profile);
+    for (U32 m = 0U; m < 2U; ++m) {
+      for (auto &pr : local_priming_profiles[m])
+        touch_one(pr.profile);
+      for (auto &pr : local_priming_profiles_pipe1[m])
+        touch_one(pr.profile);
+      for (auto &pr : delegated_priming_profiles[m])
+        touch_one(pr.profile);
+      for (auto &pr : delegated_priming_profiles_pipe1[m])
+        touch_one(pr.profile);
+      for (auto &fp : fold_only_profiles[m])
+        touch_one(fp.profile);
+      for (auto &row : chain_profiles[m]) {
+        for (auto &cp : row)
+          touch_one(cp.profile);
+      }
+    }
+    for (auto &pb : packed_cache_) {
+      touch_one(pb.profile);
+    }
+    if (rebuild_icbs) {
+      hibernated_icb_profiles_.clear();
+    }
+  }
+
+  void ensure_kv_awake() {
+    if (shared_kv) {
+      if (!shared_kv->hibernated)
+        return;
+      const MetalBuffer *k_ptr = &shared_kv->key;
+      const MetalBuffer *v_ptr = &shared_kv->value;
+      shared_kv->key = MetalBuffer{};
+      shared_kv->value = MetalBuffer{};
+      shared_kv->key = context.make_buffer(shared_kv->full_key_bytes);
+      shared_kv->value = context.make_buffer(shared_kv->full_val_bytes);
+      if (shared_kv->cow_had_icb) {
+        ensure_profile_icb(context, shared_kv->cow_profile);
+        shared_kv->cow_had_icb = false;
+      }
+      {
+        std::scoped_lock lock(shared_kv->owners_mu);
+        for (Impl *own : shared_kv->owners) {
+          if (!own)
+            continue;
+          own->refs["mtp_cache_key"] =
+              Ref{k_ptr, 0, shared_kv->full_key_bytes};
+          own->refs["mtp_cache_value"] =
+              Ref{v_ptr, 0, shared_kv->full_val_bytes};
+          own->toggle_kv_icbs(k_ptr, v_ptr, /*rebuild_icbs=*/true);
+        }
+      }
+      shared_kv->hibernated = false;
+      return;
+    }
+    if (!private_kv_hibernated_)
+      return;
+    auto *k_buf = const_cast<MetalBuffer *>(get("mtp_cache_key").buffer);
+    auto *v_buf = const_cast<MetalBuffer *>(get("mtp_cache_value").buffer);
+    *k_buf = MetalBuffer{};
+    *v_buf = MetalBuffer{};
+    *k_buf = context.make_buffer(private_full_key_bytes_);
+    *v_buf = context.make_buffer(private_full_val_bytes_);
+    refs["mtp_cache_key"] = Ref{k_buf, 0, private_full_key_bytes_};
+    refs["mtp_cache_value"] = Ref{v_buf, 0, private_full_val_bytes_};
+    toggle_kv_icbs(k_buf, v_buf, /*rebuild_icbs=*/true);
+    private_kv_hibernated_ = false;
+  }
 
   U32 hist_offset = 0U;
   bool pending_trunk_valid = false;
@@ -5606,6 +5863,8 @@ void MtpForward::restore_frontier(
     std::uint32_t committed_hist_tokens,
     std::span<const std::byte> pending_trunk_bytes) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
+  p.drain_async_prime_if_needed();
   const U64 expected_bytes = p.mtp_frontier_size(committed_hist_tokens);
   if (committed_hist_tokens > p.mtp_kv_pool->tokens() ||
       committed_hist_tokens > p.max_context ||
@@ -5621,6 +5880,7 @@ void MtpForward::restore_frontier(
 
 std::optional<MtpPrefixCheckpoint> MtpForward::checkpoint_prefix() {
   auto &p = *impl_;
+  p.drain_async_prime_if_needed();
   if (!p.shared_kv || !p.pending_trunk_valid || p.unprimed_broken)
     return std::nullopt;
 
@@ -5635,6 +5895,11 @@ std::optional<MtpPrefixCheckpoint> MtpForward::checkpoint_prefix() {
       p.kv_format, 64U, U32(p.config.num_key_value_heads),
       U32(p.config.head_dim));
   snapshot.kv_pages = p.mtp_kv_pool->mapped_slots();
+  const auto metas = p.mtp_kv_pool->active_page_meta();
+  snapshot.kv_page_rope_positions.reserve(metas.size());
+  for (const auto &m : metas) {
+    snapshot.kv_page_rope_positions.push_back(m.original_rope_pos);
+  }
   snapshot.pending_trunk = snapshot_pending_trunk();
   snapshot.lease_ = std::make_shared<MtpPrefixCheckpoint::Lease>(p.mtp_kv_pool);
   return snapshot;
@@ -5643,6 +5908,8 @@ std::optional<MtpPrefixCheckpoint> MtpForward::checkpoint_prefix() {
 void MtpForward::restore_prefix(const MtpPrefixCheckpoint &checkpoint,
                                 std::uint32_t committed_hist_tokens) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
+  p.drain_async_prime_if_needed();
   if (!p.shared_kv || !checkpoint.lease_ ||
       checkpoint.kv_allocator_id() != p.shared_kv->allocator.get() ||
       checkpoint.tokens != committed_hist_tokens ||
@@ -5655,7 +5922,8 @@ void MtpForward::restore_prefix(const MtpPrefixCheckpoint &checkpoint,
                              ? checkpoint.active_kv_tokens
                              : checkpoint.tokens;
   p.mtp_kv_pool->install_shared_prefix(active_tok, checkpoint.kv_pages,
-                                       checkpoint.tokens);
+                                       checkpoint.tokens, false,
+                                       checkpoint.kv_page_rope_positions);
   p.write_mtp_frontier(checkpoint.tokens, checkpoint.pending_trunk);
   p.hist_offset = checkpoint.tokens;
   p.pending_trunk_valid = true;
@@ -5666,36 +5934,41 @@ namespace {
 
 struct MtpSerializedPrefixHeader {
   std::uint32_t magic = 0x4D545043U; // "MTPC"
-  std::uint32_t version = 1U;
+  std::uint32_t version = 2U;
   std::uint32_t tokens = 0U;
   std::uint32_t page_count = 0U;
   std::uint64_t single_plane_page_bytes = 0ULL;
   std::uint64_t pending_trunk_bytes = 0ULL;
   std::uint32_t kv_format = 0U;
-  std::uint32_t reserved = 0U;
+  std::uint32_t active_kv_tokens = 0U;
 };
 static_assert(sizeof(MtpSerializedPrefixHeader) == 40U);
 
 std::vector<std::byte> serialize_mtp_pages_blob(
     const MetalBuffer &key_buf, const MetalBuffer &val_buf,
     KvStorageFormat kv_format, std::uint32_t tokens,
-    std::span<const std::uint32_t> pages, std::uint64_t single_plane_page_bytes,
+    std::uint32_t active_kv_tokens, std::span<const std::uint32_t> pages,
+    std::span<const std::uint32_t> page_rope_positions,
+    std::uint64_t single_plane_page_bytes,
     std::span<const std::byte> pending_trunk) {
   const std::uint32_t page_count = static_cast<std::uint32_t>(pages.size());
+  const std::uint64_t rope_bytes =
+      static_cast<std::uint64_t>(page_count) * sizeof(std::uint32_t);
   const std::uint64_t kv_bytes_total =
       static_cast<std::uint64_t>(page_count) * single_plane_page_bytes * 2ULL;
-  const std::uint64_t total_bytes =
-      sizeof(MtpSerializedPrefixHeader) + pending_trunk.size() + kv_bytes_total;
+  const std::uint64_t total_bytes = sizeof(MtpSerializedPrefixHeader) +
+                                    pending_trunk.size() + rope_bytes +
+                                    kv_bytes_total;
   std::vector<std::byte> out(static_cast<std::size_t>(total_bytes));
   MtpSerializedPrefixHeader hdr{
       .magic = 0x4D545043U,
-      .version = 1U,
+      .version = 2U,
       .tokens = tokens,
       .page_count = page_count,
       .single_plane_page_bytes = single_plane_page_bytes,
       .pending_trunk_bytes = static_cast<std::uint64_t>(pending_trunk.size()),
       .kv_format = static_cast<std::uint32_t>(kv_format),
-      .reserved = 0U,
+      .active_kv_tokens = active_kv_tokens ? active_kv_tokens : tokens,
   };
   std::size_t cursor = 0;
   std::memcpy(out.data() + cursor, &hdr, sizeof(hdr));
@@ -5704,6 +5977,12 @@ std::vector<std::byte> serialize_mtp_pages_blob(
     std::memcpy(out.data() + cursor, pending_trunk.data(),
                 pending_trunk.size());
     cursor += pending_trunk.size();
+  }
+  for (std::uint32_t pg = 0U; pg < page_count; ++pg) {
+    const std::uint32_t rpos =
+        (pg < page_rope_positions.size()) ? page_rope_positions[pg] : (pg * 64U);
+    std::memcpy(out.data() + cursor, &rpos, sizeof(rpos));
+    cursor += sizeof(rpos);
   }
   for (const std::uint32_t phys : pages) {
     const std::uint64_t off =
@@ -5725,42 +6004,58 @@ std::vector<std::byte> serialize_mtp_pages_blob(
 std::vector<std::byte> MtpForward::serialize_prefix_checkpoint(
     const MtpPrefixCheckpoint &checkpoint) const {
   const auto &p = *impl_;
-  if (!p.shared_kv || !checkpoint.lease_ ||
-      checkpoint.kv_allocator_id() != p.shared_kv->allocator.get() ||
-      (checkpoint.active_kv_tokens != 0U &&
-       checkpoint.active_kv_tokens != checkpoint.tokens)) {
+  if (!p.shared_kv || p.shared_kv->hibernated || !checkpoint.lease_ ||
+      checkpoint.kv_allocator_id() != p.shared_kv->allocator.get()) {
     return {};
   }
+  const std::uint32_t active_tok = checkpoint.active_kv_tokens
+                                       ? checkpoint.active_kv_tokens
+                                       : checkpoint.tokens;
   const std::uint64_t single_plane = kv_page_bytes(
       p.kv_format, 64U, U32(p.config.num_key_value_heads),
       U32(p.config.head_dim));
-  const std::uint32_t expected_pages = (checkpoint.tokens + 63U) / 64U;
+  const std::uint32_t expected_pages = (active_tok + 63U) / 64U;
   if (checkpoint.kv_pages.size() != expected_pages ||
       checkpoint.pending_trunk.size() !=
           p.mtp_frontier_size(checkpoint.tokens)) {
     return {};
   }
-  return serialize_mtp_pages_blob(p.shared_kv->key, p.shared_kv->value,
-                                  p.kv_format, checkpoint.tokens,
-                                  checkpoint.kv_pages, single_plane,
-                                  checkpoint.pending_trunk);
+  return serialize_mtp_pages_blob(
+      p.shared_kv->key, p.shared_kv->value, p.kv_format, checkpoint.tokens,
+      active_tok, checkpoint.kv_pages, checkpoint.kv_page_rope_positions,
+      single_plane, checkpoint.pending_trunk);
 }
 
 std::vector<std::byte> MtpForward::serialize_live_prefix() const {
   const auto &p = *impl_;
   if (!p.pending_trunk_valid || p.unprimed_broken || !p.mtp_kv_pool ||
-      p.mtp_kv_pool->has_evicted_history()) {
+      is_kv_hibernated()) {
     return {};
   }
   if (p.mtp_kv_pool->tokens() < p.hist_offset) {
     return {};
   }
-  const std::uint32_t expected_pages = (p.hist_offset + 63U) / 64U;
+  const std::uint32_t spec_tail = p.mtp_kv_pool->tokens() - p.hist_offset;
+  if (spec_tail > 0U && p.mtp_kv_pool->has_evicted_history()) {
+    return {};
+  }
+  const std::uint32_t active_tok =
+      p.mtp_kv_pool->has_evicted_history()
+          ? p.mtp_kv_pool->active_kv_tokens()
+          : p.hist_offset;
+  const std::uint32_t expected_pages = (active_tok + 63U) / 64U;
   auto pages = p.mtp_kv_pool->mapped_slots();
   if (pages.size() < expected_pages) {
     return {};
   }
   pages.resize(expected_pages);
+  std::vector<std::uint32_t> rope_positions;
+  const auto metas = p.mtp_kv_pool->active_page_meta();
+  rope_positions.reserve(expected_pages);
+  for (std::uint32_t i = 0U; i < expected_pages; ++i) {
+    rope_positions.push_back(
+        i < metas.size() ? metas[i].original_rope_pos : (i * 64U));
+  }
   const std::uint64_t single_plane = kv_page_bytes(
       p.kv_format, 64U, U32(p.config.num_key_value_heads),
       U32(p.config.head_dim));
@@ -5768,41 +6063,54 @@ std::vector<std::byte> MtpForward::serialize_live_prefix() const {
   const auto k_ref = p.get("mtp_cache_key");
   const auto v_ref = p.get("mtp_cache_value");
   return serialize_mtp_pages_blob(*k_ref.buffer, *v_ref.buffer, p.kv_format,
-                                  p.hist_offset, pages, single_plane, trunk);
+                                  p.hist_offset, active_tok, pages,
+                                  rope_positions, single_plane, trunk);
 }
 
 bool MtpForward::restore_serialized_prefix(
     std::span<const std::byte> blob, std::uint32_t committed_hist_tokens) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
+  p.drain_async_prime_if_needed();
   if (blob.size() < sizeof(MtpSerializedPrefixHeader) || !p.mtp_kv_pool) {
     return false;
   }
   MtpSerializedPrefixHeader hdr{};
   std::memcpy(&hdr, blob.data(), sizeof(hdr));
+  if (hdr.magic != 0x4D545043U || (hdr.version != 1U && hdr.version != 2U)) {
+    return false;
+  }
+  const std::uint32_t active_tok =
+      (hdr.version >= 2U && hdr.active_kv_tokens != 0U)
+          ? hdr.active_kv_tokens
+          : hdr.tokens;
   const std::uint64_t expected_single = kv_page_bytes(
       p.kv_format, 64U, U32(p.config.num_key_value_heads),
       U32(p.config.head_dim));
-  const std::uint32_t expected_pages = (committed_hist_tokens + 63U) / 64U;
+  const std::uint32_t expected_pages = (active_tok + 63U) / 64U;
   const std::uint64_t expected_trunk = p.mtp_frontier_size(hdr.tokens);
-  if (hdr.magic != 0x4D545043U || hdr.version != 1U ||
-      hdr.tokens != committed_hist_tokens ||
-      hdr.tokens > p.max_context || hdr.page_count != expected_pages ||
+  if (hdr.tokens != committed_hist_tokens || hdr.tokens > p.max_context ||
+      active_tok > hdr.tokens || hdr.page_count != expected_pages ||
       hdr.single_plane_page_bytes != expected_single ||
       hdr.pending_trunk_bytes != expected_trunk ||
       hdr.kv_format != static_cast<std::uint32_t>(p.kv_format)) {
     return false;
   }
+  const std::uint64_t rope_bytes =
+      (hdr.version >= 2U)
+          ? (static_cast<std::uint64_t>(hdr.page_count) * sizeof(std::uint32_t))
+          : 0ULL;
   const std::uint64_t expected_total =
-      sizeof(MtpSerializedPrefixHeader) + hdr.pending_trunk_bytes +
+      sizeof(MtpSerializedPrefixHeader) + hdr.pending_trunk_bytes + rope_bytes +
       static_cast<std::uint64_t>(hdr.page_count) * expected_single * 2ULL;
   if (blob.size() != expected_total) {
     return false;
   }
   p.mtp_kv_pool->reset();
-  if (hdr.tokens > 0U) {
+  if (active_tok > 0U) {
     for (;;) {
       try {
-        static_cast<void>(p.mtp_kv_pool->begin_append(hdr.tokens));
+        static_cast<void>(p.mtp_kv_pool->begin_append(active_tok));
         break;
       } catch (const std::overflow_error &) {
         if (!p.kv_reclaimer || !p.kv_reclaimer()) {
@@ -5814,7 +6122,7 @@ bool MtpForward::restore_serialized_prefix(
         }
       }
     }
-    p.mtp_kv_pool->commit(hdr.tokens);
+    p.mtp_kv_pool->commit(active_tok);
   }
   const auto dst_pages = p.mtp_kv_pool->mapped_slots();
   if (dst_pages.size() != hdr.page_count) {
@@ -5828,6 +6136,20 @@ bool MtpForward::restore_serialized_prefix(
   const auto trunk_span =
       blob.subspan(cursor, static_cast<std::size_t>(hdr.pending_trunk_bytes));
   cursor += static_cast<std::size_t>(hdr.pending_trunk_bytes);
+  std::vector<std::uint32_t> rope_positions;
+  if (hdr.version >= 2U && hdr.page_count > 0U) {
+    rope_positions.resize(hdr.page_count);
+    std::memcpy(rope_positions.data(), blob.data() + cursor,
+                static_cast<std::size_t>(rope_bytes));
+    cursor += static_cast<std::size_t>(rope_bytes);
+  }
+  if (!rope_positions.empty() || active_tok != hdr.tokens) {
+    p.mtp_kv_pool->install_shared_prefix(active_tok, dst_pages, hdr.tokens,
+                                         false, rope_positions);
+    for (const std::uint32_t s : dst_pages) {
+      p.mtp_kv_pool->release_page(s);
+    }
+  }
   auto *key_buf = const_cast<MetalBuffer *>(p.get("mtp_cache_key").buffer);
   auto *val_buf = const_cast<MetalBuffer *>(p.get("mtp_cache_value").buffer);
   for (std::uint32_t pg = 0U; pg < hdr.page_count; ++pg) {
@@ -5854,6 +6176,8 @@ void MtpForward::set_kv_reclaimer(std::function<bool()> reclaimer) {
 MetalSubmission MtpForward::seal_post_verify_frontier(
     std::span<const std::uint32_t> committed_round_tokens, bool use_icb) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
+  p.drain_async_prime_if_needed();
   if (committed_round_tokens.empty() ||
       committed_round_tokens.size() > kMaxFoldTokens) {
     throw std::invalid_argument(
@@ -5993,6 +6317,8 @@ MtpForward::prime_prefill_chunk(std::span<const std::uint32_t> chunk_tokens,
                                 std::uint32_t trunk_row_offset,
                                 bool force_delegated) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
+  p.drain_async_prime_if_needed();
   if (chunk_tokens.empty()) {
     throw std::invalid_argument("MtpForward::prime_prefill_chunk empty chunk");
   }
@@ -6127,6 +6453,8 @@ std::optional<MtpPreparedPrime> MtpForward::prepare_prime_prefill_chunk(
     std::span<const std::uint32_t> chunk_tokens, bool is_first_chunk,
     bool use_icb, std::uint32_t trunk_row_offset, bool force_delegated) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
+  p.drain_async_prime_if_needed();
   if (!use_icb || chunk_tokens.empty()) {
     return std::nullopt;
   }
@@ -6239,9 +6567,356 @@ std::optional<MtpPreparedPrime> MtpForward::prepare_prime_prefill_chunk(
                           .fold_len = fold_total};
 }
 
+bool MtpForward::can_pipeline_mtp_prime(
+    std::size_t chunk_len, bool is_first_chunk,
+    bool force_delegated) const noexcept {
+  if (chunk_len == 0U ||
+      detail::forward::env_flag_enabled("OMLX_M5_DISABLE_ASYNC_PREFILL")) {
+    return false;
+  }
+  const_cast<Impl *>(impl_.get())->ensure_kv_awake();
+  const auto &p = *impl_;
+  if (p.prime_in_flight_count_ >= 2U) {
+    return false;
+  }
+  if (!is_first_chunk && (!p.pending_trunk_valid || p.unprimed_broken)) {
+    return false;
+  }
+
+  const U32 local_max_rows =
+      U32(p.local_trunk_ref.bytes / mul(p.trunk_width(), 2U));
+  const U32 delegated_max_rows =
+      p.delegated_trunk_ref.buffer
+          ? U32(p.delegated_trunk_ref.bytes / mul(p.trunk_width(), 2U))
+          : 0U;
+  const bool use_delegated =
+      (force_delegated || chunk_len > local_max_rows) &&
+      p.save_delegated_trunk.has_value() &&
+      p.save_delegated_trunk_pipe1.has_value();
+  const U32 trunk_max_rows = use_delegated ? delegated_max_rows : local_max_rows;
+  if (chunk_len > trunk_max_rows) {
+    return false;
+  }
+
+  const U32 fold_total =
+      is_first_chunk ? U32(chunk_len - 1U) : U32(chunk_len);
+  if (fold_total > p.priming_cap) {
+    return false;
+  }
+  const U32 base_hist = is_first_chunk ? 0U : p.hist_offset;
+  if (base_hist + fold_total > p.max_context) {
+    return false;
+  }
+
+  const auto &sv0 =
+      use_delegated ? *p.save_delegated_trunk : p.save_local_trunk;
+  const auto &sv1 =
+      use_delegated ? *p.save_delegated_trunk_pipe1 : p.save_local_trunk_pipe1;
+  if (!sv0.profile.icb || !sv1.profile.icb) {
+    return false;
+  }
+
+  if (fold_total > 0U) {
+    const U32 cond_mode = is_first_chunk ? 0U : 1U;
+    const auto &t0 = use_delegated ? p.delegated_priming_profiles[cond_mode]
+                                   : p.local_priming_profiles[cond_mode];
+    const auto &t1 = use_delegated
+                         ? p.delegated_priming_profiles_pipe1[cond_mode]
+                         : p.local_priming_profiles_pipe1[cond_mode];
+    const auto it0 = std::find_if(t0.begin(), t0.end(), [&](const auto &e) {
+      return e.capacity >= fold_total;
+    });
+    const auto it1 = std::find_if(t1.begin(), t1.end(), [&](const auto &e) {
+      return e.capacity >= fold_total;
+    });
+    if (it0 == t0.end() || !it0->profile.icb || it1 == t1.end() ||
+        !it1->profile.icb) {
+      return false;
+    }
+
+    if (!p.mtp_kv_pool) {
+      return false;
+    }
+    const U32 kv_cap = p.effective_kv_capacity_tokens();
+    if (is_first_chunk) {
+      const U32 needed_pages = (fold_total + 63U) / 64U;
+      if (fold_total > kv_cap ||
+          needed_pages > p.mtp_kv_pool->free_pages() +
+                             p.mtp_kv_pool->active_pages()) {
+        return false;
+      }
+    } else {
+      if (!p.mtp_kv_pool->can_append(fold_total) ||
+          p.mtp_kv_pool->active_kv_tokens() + fold_total > kv_cap) {
+        return false;
+      }
+      // Tail-page CoW guard: if the restored active frontier is not 64-token
+      // page-aligned and shares its partial tail page with a cached prefix
+      // (ref_count > 1), run this first chunk synchronously so CoW page copy
+      // never submits an inline execute_batch while target prefill is in-flight.
+      if ((p.mtp_kv_pool->active_kv_tokens() % 64U) != 0U) {
+        const U32 active_pages = p.mtp_kv_pool->active_pages();
+        if (active_pages > 0U) {
+          const U32 tail_slot =
+              p.mtp_kv_pool->physical_slot(active_pages - 1U);
+          if (tail_slot != KvPagePool::unmapped &&
+              p.mtp_kv_pool->ref_count(tail_slot) > 1U) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+MtpAsyncPrimeStep MtpForward::enqueue_prime_prefill_chunk(
+    std::span<const std::uint32_t> chunk_tokens, bool is_first_chunk,
+    std::uint32_t pipe_slot, std::uint32_t trunk_row_offset,
+    bool force_delegated) {
+  auto &p = *impl_;
+  p.ensure_kv_awake();
+  if (chunk_tokens.empty() ||
+      !can_pipeline_mtp_prime(chunk_tokens.size(), is_first_chunk,
+                              force_delegated)) {
+    throw std::invalid_argument(
+        "MtpForward::enqueue_prime_prefill_chunk ineligible");
+  }
+
+  const U32 slot_i = pipe_slot & 1U;
+  const U32 chunk_len = U32(chunk_tokens.size());
+  const U32 local_max_rows =
+      U32(p.local_trunk_ref.bytes / mul(p.trunk_width(), 2U));
+  const U32 delegated_max_rows =
+      p.delegated_trunk_ref.buffer
+          ? U32(p.delegated_trunk_ref.bytes / mul(p.trunk_width(), 2U))
+          : 0U;
+  const bool use_delegated =
+      (force_delegated || trunk_row_offset + chunk_len > local_max_rows) &&
+      p.save_delegated_trunk.has_value() &&
+      p.save_delegated_trunk_pipe1.has_value();
+  const U32 trunk_max_rows = use_delegated ? delegated_max_rows : local_max_rows;
+  if (trunk_row_offset + chunk_len > trunk_max_rows) {
+    throw std::out_of_range(
+        "MtpForward async prefill chunk exceeds trunk capacity");
+  }
+
+  if (is_first_chunk) {
+    p.reset();
+  }
+  p.rewind_speculative_tail();
+
+  const std::span<const U32> fold_toks =
+      is_first_chunk ? chunk_tokens.subspan(1U) : chunk_tokens;
+  const U32 fold_total = U32(fold_toks.size());
+
+  MtpAsyncPrimeStep step;
+  if (fold_total > 0U) {
+    const U32 cond_mode = is_first_chunk ? 0U : 1U;
+    auto &table =
+        (slot_i == 0U)
+            ? (use_delegated ? p.delegated_priming_profiles[cond_mode]
+                             : p.local_priming_profiles[cond_mode])
+            : (use_delegated ? p.delegated_priming_profiles_pipe1[cond_mode]
+                             : p.local_priming_profiles_pipe1[cond_mode]);
+    auto it = std::find_if(table.begin(), table.end(), [&](const auto &entry) {
+      return entry.capacity >= fold_total;
+    });
+    if (it == table.end() || !it->profile.icb) {
+      throw std::out_of_range("MtpForward async priming ICB unavailable");
+    }
+
+    const U32 kv_start = p.mtp_kv_pool->active_kv_tokens();
+    const Ref tok_ref =
+        (slot_i == 0U) ? p.get("fold_tokens") : p.fold_tokens_pipe1_;
+    const Ref pos_ref =
+        (slot_i == 0U) ? p.get("mtp_attn_pos") : p.mtp_attn_pos_pipe1_;
+
+    const_cast<MetalBuffer *>(tok_ref.buffer)
+        ->write(std::as_bytes(fold_toks), 0U);
+    {
+      std::array<U32, 1024> pos_buf{};
+      for (U32 r = 0U; r < fold_total; ++r) {
+        pos_buf[r] = kv_start + r;
+      }
+      const_cast<MetalBuffer *>(pos_ref.buffer)
+          ->write(std::as_bytes(std::span<const U32>(pos_buf).first(fold_total)),
+                  0U);
+    }
+
+    auto &prof = it->profile;
+    for (const auto &patch : prof.patches) {
+      const U32 val =
+          patch.position ? kv_start : fold_total * patch.multiplier;
+      Impl::patch_u32(prof, patch.offset, patch.word, val);
+    }
+    Impl::patch_u32(prof, it->embed_offset, 5U, fold_total);
+    Impl::patch_u32(prof, it->stem_offset, 1U, fold_total);
+    if (it->has_trunk_slice) {
+      const U32 slice_rows =
+          (it->cond_mode == 1U) ? (fold_total > 0U ? fold_total - 1U : 0U)
+                                : fold_total;
+      Impl::patch_u32(prof, it->trunk_slice_offset, 0U, slice_rows);
+      Impl::patch_u32(prof, it->trunk_slice_offset, 2U, trunk_row_offset);
+      Impl::patch_u32(prof, it->stem_offset, 4U, 0U);
+    } else {
+      Impl::patch_u32(prof, it->stem_offset, 4U, trunk_row_offset);
+    }
+    if (it->has_fc_dual) {
+      Impl::patch_u32(prof, it->fc_dual_offset, 2U, fold_total);
+    }
+    Impl::patch_step_position(prof, it->attn_patches, p.hist_offset, kv_start);
+    prof.parameters.write("step", prof.parameter_data);
+
+    p.reserve_and_commit_kv(fold_total);
+    step.prime_sub = p.context.replay_icb_async(*prof.icb);
+    p.hist_offset += fold_total;
+  }
+
+  auto &sv =
+      (slot_i == 0U)
+          ? (use_delegated ? *p.save_delegated_trunk : p.save_local_trunk)
+          : (use_delegated ? *p.save_delegated_trunk_pipe1
+                           : p.save_local_trunk_pipe1);
+  Impl::patch_u32(sv.profile, sv.save_params_offset, sv.src_row_word,
+                  trunk_row_offset + chunk_len - 1U);
+  sv.profile.parameters.write("step", sv.profile.parameter_data);
+  step.save_sub = p.context.replay_icb_async(*sv.profile.icb);
+  p.pending_trunk_valid = true;
+  ++p.prime_in_flight_count_;
+  return step;
+}
+
+MetalSubmission MtpForward::drain_prime_prefill_step(MtpAsyncPrimeStep &&step) {
+  auto &p = *impl_;
+  MetalSubmission total{};
+  const bool was_valid = step.valid();
+  if (step.prime_sub.valid()) {
+    const auto s = p.context.wait_submission(std::move(step.prime_sub));
+    total.dispatch_count += s.dispatch_count;
+    total.timing.gpu_ms += s.timing.gpu_ms;
+    total.timing.wall_ms += s.timing.wall_ms;
+    total.shared_event_value = s.shared_event_value;
+  }
+  if (step.save_sub.valid()) {
+    const auto s = p.context.wait_submission(std::move(step.save_sub));
+    total.dispatch_count += s.dispatch_count;
+    total.timing.gpu_ms += s.timing.gpu_ms;
+    total.timing.wall_ms += s.timing.wall_ms;
+    total.shared_event_value = s.shared_event_value;
+  }
+  if (was_valid && p.prime_in_flight_count_ > 0U) {
+    --p.prime_in_flight_count_;
+  }
+  return total;
+}
+
+std::uint64_t
+MtpForward::shrink_kv_pool_when_idle(std::uint32_t standby_pages) {
+  auto &p = *impl_;
+  if (!p.mtp_kv_pool || is_kv_hibernated()) {
+    return 0ULL;
+  }
+  const U32 standby = std::max<U32>(1U, standby_pages);
+  if (p.shared_kv) {
+    auto &skv = *p.shared_kv;
+    if (skv.allocator->free_pages() != skv.allocator->physical_pages() ||
+        standby >= skv.allocator->physical_pages()) {
+      return 0ULL;
+    }
+    {
+      std::scoped_lock lock(skv.owners_mu);
+      for (const Impl *own : skv.owners) {
+        if (!own)
+          continue;
+        if (own->hist_offset != 0U || own->pending_trunk_valid ||
+            own->prime_in_flight_count_ != 0U) {
+          return 0ULL;
+        }
+      }
+    }
+    const U64 full_k = skv.key.size();
+    const U64 full_v = skv.value.size();
+    const U64 standby_b = std::max<U64>(256ULL, mul(U64(standby), skv.one_page_bytes));
+    if (standby_b >= full_k || standby_b >= full_v) {
+      return 0ULL;
+    }
+    const MetalBuffer *k_ptr = &skv.key;
+    const MetalBuffer *v_ptr = &skv.value;
+    if (skv.cow_profile.icb.has_value()) {
+      skv.cow_had_icb = true;
+      skv.cow_profile.icb.reset();
+    }
+    {
+      std::scoped_lock lock(skv.owners_mu);
+      for (Impl *own : skv.owners) {
+        if (own)
+          own->toggle_kv_icbs(k_ptr, v_ptr, /*rebuild_icbs=*/false);
+      }
+    }
+    skv.full_key_bytes = full_k;
+    skv.full_val_bytes = full_v;
+    skv.key = MetalBuffer{};
+    skv.value = MetalBuffer{};
+    skv.key = p.context.make_buffer(standby_b);
+    skv.value = p.context.make_buffer(standby_b);
+    {
+      std::scoped_lock lock(skv.owners_mu);
+      for (Impl *own : skv.owners) {
+        if (!own)
+          continue;
+        own->refs["mtp_cache_key"] = Ref{k_ptr, 0, standby_b};
+        own->refs["mtp_cache_value"] = Ref{v_ptr, 0, standby_b};
+      }
+    }
+    skv.hibernated = true;
+    return (full_k - standby_b) + (full_v - standby_b);
+  }
+
+  if (p.hist_offset != 0U || p.pending_trunk_valid ||
+      p.prime_in_flight_count_ != 0U ||
+      p.mtp_kv_pool->free_pages() != p.mtp_kv_pool->physical_pages() ||
+      standby >= p.mtp_kv_pool->physical_pages()) {
+    return 0ULL;
+  }
+  const U64 one_page_b = kv_page_bytes(
+      p.kv_format, 64U, U32(p.config.num_key_value_heads),
+      U32(p.config.head_dim));
+  const U64 standby_b = std::max<U64>(256ULL, mul(U64(standby), one_page_b));
+  auto *k_buf = const_cast<MetalBuffer *>(p.get("mtp_cache_key").buffer);
+  auto *v_buf = const_cast<MetalBuffer *>(p.get("mtp_cache_value").buffer);
+  const U64 full_k = k_buf->size();
+  const U64 full_v = v_buf->size();
+  if (standby_b >= full_k || standby_b >= full_v) {
+    return 0ULL;
+  }
+  p.toggle_kv_icbs(k_buf, v_buf, /*rebuild_icbs=*/false);
+  p.private_full_key_bytes_ = full_k;
+  p.private_full_val_bytes_ = full_v;
+  *k_buf = MetalBuffer{};
+  *v_buf = MetalBuffer{};
+  *k_buf = p.context.make_buffer(standby_b);
+  *v_buf = p.context.make_buffer(standby_b);
+  p.refs["mtp_cache_key"] = Ref{k_buf, 0, standby_b};
+  p.refs["mtp_cache_value"] = Ref{v_buf, 0, standby_b};
+  p.private_kv_hibernated_ = true;
+  return (full_k - standby_b) + (full_v - standby_b);
+}
+
+void MtpForward::expand_kv_pool_on_wake() { impl_->ensure_kv_awake(); }
+
+bool MtpForward::is_kv_hibernated() const noexcept {
+  if (impl_->shared_kv) {
+    return impl_->shared_kv->hibernated;
+  }
+  return impl_->private_kv_hibernated_;
+}
+
 MetalSubmission MtpForward::fold_committed_only(
     std::span<const std::uint32_t> committed_tokens, bool use_icb) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
+  p.drain_async_prime_if_needed();
   const U32 c = U32(committed_tokens.size());
   if (c == 0U || c > kMaxFoldTokens) {
     throw std::invalid_argument("MtpForward::fold_committed_only requires 1..6 tokens");
@@ -6299,6 +6974,8 @@ MtpForward::prepare_propose(std::span<const std::uint32_t> committed_tokens,
                             const GpuSamplingOptions &sampling, bool use_icb,
                             bool tokens_only) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
+  p.drain_async_prime_if_needed();
   const U32 c = U32(committed_tokens.size());
   if (c == 0U || c > kMaxFoldTokens || draft_tokens == 0U ||
       draft_tokens > kMaxDraftTokens) {
@@ -6308,10 +6985,7 @@ MtpForward::prepare_propose(std::span<const std::uint32_t> committed_tokens,
   if (p.unprimed_broken) {
     throw std::logic_error("MtpForward state is unprimed");
   }
-  if (sampling.temperature < 0.0F || !std::isfinite(sampling.temperature) ||
-      !std::isfinite(sampling.top_p) || sampling.top_p < 0.0F ||
-      sampling.top_p > 1.0F || sampling.top_k > 64U ||
-      (sampling.temperature > 0.0F && sampling.top_k == 0U)) {
+  if (!p.valid_sampling_options(sampling)) {
     throw std::invalid_argument("MtpForward sampling options invalid");
   }
 
@@ -6357,7 +7031,9 @@ MtpForward::prepare_propose(std::span<const std::uint32_t> committed_tokens,
   const U32 eff_top_k =
       (sampling.temperature > 0.0F)
           ? (sampling.contract == SamplingContract::LegacyRejectionV1
-                 ? std::min<U32>(sampling.top_k, 32U)
+                 ? (sampling.top_k == 0U
+                        ? 32U
+                        : std::min<U32>(sampling.top_k, 32U))
                  : sampling.top_k)
           : 1U;
 
@@ -6377,6 +7053,7 @@ MtpForward::prepare_propose(std::span<const std::uint32_t> committed_tokens,
         .temperature = sampling.temperature,
         .top_p = sampling.top_p,
         .valid = 1U,
+        .min_p = sampling.min_p,
     };
     std::memcpy(prof.parameter_data.data() + cp.steps[d].sample_offset, &srow,
                 sizeof(srow));
@@ -6446,12 +7123,14 @@ DFlash2DraftResult MtpForward::finish_propose(
   const U32 proposal_k =
       mtp_proposal_k(prepared.sampling, prepared.tokens_only, p.v);
   if (proposal_k > 0U) {
-    const auto raw_ids = p.get("compact_ids").buffer->read(0U, U64(k) * 64U * 4U);
+    const U64 stride = U64(kMaxGpuTopK);
+    const auto raw_ids =
+        p.get("compact_ids").buffer->read(0U, U64(k) * stride * 4ULL);
     const auto raw_sc =
-        p.get("compact_scores").buffer->read(0U, U64(k) * 64U * 4U);
+        p.get("compact_scores").buffer->read(0U, U64(k) * stride * 4ULL);
     result.host_read_bytes += raw_ids.size() + raw_sc.size();
-    all_cids.resize(U64(k) * 64U);
-    all_cscores.resize(U64(k) * 64U);
+    all_cids.resize(U64(k) * stride);
+    all_cscores.resize(U64(k) * stride);
     std::memcpy(all_cids.data(), raw_ids.data(), raw_ids.size());
     std::memcpy(all_cscores.data(), raw_sc.data(), raw_sc.size());
   }
@@ -6467,11 +7146,12 @@ DFlash2DraftResult MtpForward::finish_propose(
         step.candidate_ids = {tok};
         step.probabilities = {1.0F};
       } else {
-        const U32 base = d * 64U;
-        populate_mtp_proposal_step(step, proposal_k, all_cids.data() + base,
+        const U32 base = d * kMaxGpuTopK;
+        populate_mtp_proposal_step(step, proposal_k, p.v, all_cids.data() + base,
                                    all_cscores.data() + base,
                                    prepared.sampling.temperature,
-                                   prepared.sampling.top_p);
+                                   prepared.sampling.top_p,
+                                   prepared.sampling.min_p);
       }
     }
     result.selection.steps[d] = std::move(step);
@@ -6503,6 +7183,8 @@ bool MtpForward::can_propose_packed_batch(
 MtpPackedBatchResult MtpForward::propose_packed_batch(
     std::span<const MtpPackedSlotSlice> slices, bool use_icb) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
+  p.drain_async_prime_if_needed();
   const U32 B = U32(slices.size());
   if (!can_propose_packed_batch(B)) {
     throw std::invalid_argument(
@@ -6553,13 +7235,12 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
     if (c > Impl::kMaxPackedFoldTokens) {
       any_exceeds_packed_fold = true;
     }
+    sl.slot_mtp->impl_->ensure_kv_awake();
+    sl.slot_mtp->impl_->drain_async_prime_if_needed();
     if (sp.unprimed_broken) {
       throw std::logic_error("MtpForward packed slot state is unprimed");
     }
-    if (sl.sampling.temperature < 0.0F || !std::isfinite(sl.sampling.temperature) ||
-        !std::isfinite(sl.sampling.top_p) || sl.sampling.top_p < 0.0F ||
-        sl.sampling.top_p > 1.0F || sl.sampling.top_k > 64U ||
-        (sl.sampling.temperature > 0.0F && sl.sampling.top_k == 0U)) {
+    if (!sp.valid_sampling_options(sl.sampling)) {
       throw std::invalid_argument(
           "MtpForward::propose_packed_batch sampling options invalid");
     }
@@ -6793,7 +7474,9 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
       const U32 eff_top_k =
           (sl.sampling.temperature > 0.0F)
               ? (sl.sampling.contract == SamplingContract::LegacyRejectionV1
-                     ? std::min<U32>(sl.sampling.top_k, 32U)
+                     ? (sl.sampling.top_k == 0U
+                            ? 32U
+                            : std::min<U32>(sl.sampling.top_k, 32U))
                      : sl.sampling.top_k)
               : 1U;
       srows[b] = PositionSamplingRow{
@@ -6807,6 +7490,7 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
           .temperature = sl.sampling.temperature,
           .top_p = sl.sampling.top_p,
           .valid = active ? 1U : 0U,
+          .min_p = sl.sampling.min_p,
       };
     }
     for (const U64 off : pb.step_sample_offsets[d]) {
@@ -6843,7 +7527,7 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
   std::vector<float> all_cscores;
   std::size_t compact_read_bytes = 0U;
   if (any_probs) {
-    const U64 n_entries = U64(max_k) * B * 64ULL;
+    const U64 n_entries = U64(max_k) * B * U64(kMaxGpuTopK);
     const auto raw_ids =
         p.pb_get("pb_compact_ids").buffer->read(0U, n_entries * 4ULL);
     const auto raw_sc =
@@ -6897,10 +7581,11 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
           step.candidate_ids = {tok};
           step.probabilities = {1.0F};
         } else {
-          const U64 base = (U64(d) * B + U64(b)) * 64ULL;
-          populate_mtp_proposal_step(step, proposal_k, all_cids.data() + base,
-                                     all_cscores.data() + base,
-                                     sl.sampling.temperature, sl.sampling.top_p);
+          const U64 base = (U64(d) * B + U64(b)) * U64(kMaxGpuTopK);
+          populate_mtp_proposal_step(
+              step, proposal_k, p.v, all_cids.data() + base,
+              all_cscores.data() + base, sl.sampling.temperature,
+              sl.sampling.top_p, sl.sampling.min_p);
         }
       }
       res.selection.steps[d] = std::move(step);

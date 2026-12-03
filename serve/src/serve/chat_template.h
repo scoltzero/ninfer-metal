@@ -14,6 +14,14 @@
 
 namespace omlx::m5::serve {
 
+using OrderedJson = nlohmann::ordered_json;
+
+enum class ThinkingControlMode : std::uint8_t {
+  None = 0,
+  TemplateNative = 1,
+  BudgetSynthesized = 2,
+};
+
 struct ReasoningEffortCapabilities {
   bool supported = false;
   std::vector<std::string> levels;
@@ -25,6 +33,7 @@ struct ThinkingCapabilities {
   bool default_enabled = false;
   bool supports_thinking_budget = false;
   ReasoningEffortCapabilities reasoning_effort;
+  ThinkingControlMode mode = ThinkingControlMode::None;
 };
 
 struct ChatTemplateMetadata {
@@ -56,6 +65,12 @@ public:
          const nlohmann::json &tools = nlohmann::json(),
          const nlohmann::json &extra_kwargs = nlohmann::json::object(),
          bool add_generation_prompt = true) const;
+
+  [[nodiscard]] ChatRenderResult
+  render_ordered(const OrderedJson &messages,
+                 const OrderedJson &tools = OrderedJson(),
+                 const OrderedJson &extra_kwargs = OrderedJson::object(),
+                 bool add_generation_prompt = true) const;
 
   [[nodiscard]] const ChatTemplateMetadata &metadata() const noexcept {
     return metadata_;

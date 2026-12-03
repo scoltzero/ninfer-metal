@@ -13,4 +13,7 @@ inline float position_uniform(ulong seed,ulong position,uint token,ulong purpose
 inline float position_gumbel(ulong seed,ulong pos,uint token,ulong purpose) {
   return -metal::log(-metal::log(position_uniform(seed,pos,token,purpose)));
 }
+inline uint position_is_bad_logit(float v) {
+  return uint(metal::isnan(v) || v == INFINITY);
+}
 #endif

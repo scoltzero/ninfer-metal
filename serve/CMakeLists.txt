@@ -56,6 +56,22 @@ file(READ "${_miv_web_dir}/dashboard.js" MIV_WEB_JS)
 file(READ "${_miv_logo}" MIV_WEB_LOGO)
 configure_file("${_miv_web_dir}/assets.h.in" generated/miv_dashboard.h @ONLY)
 
+find_package(ZLIB REQUIRED)
+find_path(
+  ZSTD_INCLUDE_DIR
+  NAMES zstd.h
+  HINTS /opt/homebrew/opt/zstd/include /usr/local/opt/zstd/include)
+find_library(
+  ZSTD_STATIC_LIB
+  NAMES libzstd.a
+  HINTS /opt/homebrew/opt/zstd/lib /usr/local/opt/zstd/lib)
+if(NOT ZSTD_STATIC_LIB)
+  find_library(
+    ZSTD_STATIC_LIB
+    NAMES zstd
+    HINTS /opt/homebrew/opt/zstd/lib /usr/local/opt/zstd/lib)
+endif()
+
 add_library(
   omlx_m5_serve_lib
   STATIC
@@ -65,8 +81,11 @@ add_library(
   src/serve/http_server.cpp
   src/serve/jinja.cpp
   src/serve/multi_model_host.cpp
+  src/serve/openai_responses.cpp
   src/serve/output_parser.cpp
+  src/serve/prompt_prep_cache.cpp
   src/serve/provider_registry.cpp
+  src/serve/responses_store.cpp
   src/serve/tokenizer.cpp
   src/serve/uds_sidecar_backend.cpp
   src/serve/unicode.cpp)
@@ -91,6 +110,11 @@ target_compile_definitions(
   NINFER_METAL_CODENAME="${NINFER_METAL_CODENAME}"
   NINFER_METAL_SEMVER="${NINFER_METAL_SEMVER}"
   NINFER_METAL_CORE_ABI=${NINFER_METAL_CORE_ABI}
+  CPPHTTPLIB_ZLIB_SUPPORT
+  CPPHTTPLIB_RECV_BUFSIZ=131072UL
+  CPPHTTPLIB_SEND_BUFSIZ=65536UL
+  CPPHTTPLIB_COMPRESSION_BUFSIZ=65536UL
+  CPPHTTPLIB_LISTEN_BACKLOG=512
   PRIVATE
   OMLX_M5_DEFAULT_METALLIB_DIR="${OMLX_M5_METAL_OUTPUT_DIR}")
 target_compile_options(
@@ -104,9 +128,27 @@ target_link_libraries(
   omlx_m5_serve_lib
   PUBLIC
   omlx_m5_core_runtime
+  ZLIB::ZLIB
   PRIVATE
   omlx_m5_jinja
   omlx_m5_utf8proc)
+if(ZSTD_INCLUDE_DIR AND ZSTD_STATIC_LIB)
+  target_include_directories(
+    omlx_m5_serve_lib
+    SYSTEM PUBLIC
+    ${ZSTD_INCLUDE_DIR})
+  target_compile_definitions(
+    omlx_m5_serve_lib
+    PUBLIC
+    CPPHTTPLIB_ZSTD_SUPPORT)
+  target_link_libraries(
+    omlx_m5_serve_lib
+    PUBLIC
+    ${ZSTD_STATIC_LIB})
+  message(STATUS "[omlx_m5_serve] HTTP Zstd compression enabled (${ZSTD_STATIC_LIB})")
+else()
+  message(STATUS "[omlx_m5_serve] libzstd not found; building with HTTP Gzip compression only")
+endif()
 
 add_executable(
   ninfer-metal-serve

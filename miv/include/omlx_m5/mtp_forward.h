@@ -144,6 +144,7 @@ struct MtpPrefixCheckpoint {
   std::uint64_t kv_page_bytes = 0;
   std::vector<std::uint32_t> kv_pages;
   std::vector<std::byte> pending_trunk;
+  std::vector<std::uint32_t> kv_page_rope_positions;
 
   [[nodiscard]] const void *kv_allocator_id() const noexcept;
   [[nodiscard]] std::uint64_t non_kv_bytes() const noexcept;
@@ -158,6 +159,15 @@ struct MtpPreparedPrime {
   MetalIcbProfile *prime_icb = nullptr;
   MetalIcbProfile *save_icb = nullptr;
   std::uint32_t fold_len = 0;
+};
+
+struct MtpAsyncPrimeStep {
+  MetalPendingSubmission prime_sub;
+  MetalPendingSubmission save_sub;
+
+  [[nodiscard]] bool valid() const noexcept {
+    return prime_sub.valid() || save_sub.valid();
+  }
 };
 
 struct MtpPackedSlotSlice {
@@ -242,6 +252,22 @@ public:
                               bool is_first_chunk, bool use_icb = true,
                               std::uint32_t trunk_row_offset = 0U,
                               bool force_delegated = false);
+
+  [[nodiscard]] bool
+  can_pipeline_mtp_prime(std::size_t chunk_len, bool is_first_chunk,
+                         bool force_delegated = false) const noexcept;
+
+  [[nodiscard]] MtpAsyncPrimeStep
+  enqueue_prime_prefill_chunk(std::span<const std::uint32_t> chunk_tokens,
+                              bool is_first_chunk, std::uint32_t pipe_slot,
+                              std::uint32_t trunk_row_offset = 0U,
+                              bool force_delegated = false);
+
+  MetalSubmission drain_prime_prefill_step(MtpAsyncPrimeStep &&step);
+
+  std::uint64_t shrink_kv_pool_when_idle(std::uint32_t standby_pages = 64);
+  void expand_kv_pool_on_wake();
+  [[nodiscard]] bool is_kv_hibernated() const noexcept;
 
   // Synchronizes MTP state when a prefix-cache restore jumps target position
   // without running prefill chunks. Rewinds/clears stale state cleanly.

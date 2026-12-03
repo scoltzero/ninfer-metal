@@ -221,7 +221,7 @@ void test_sampling(omlx::m5::MetalContext &context) {
   expect(read_token(output) == first,
          "GPU sampled token is not counter deterministic");
   auto invalid = sampled;
-  invalid.top_k = 65;
+  invalid.top_k = 257;
   expect_throws(
       [&] {
         static_cast<void>(omlx::m5::execute_sampling(context, plan, logits, 0,
@@ -284,8 +284,10 @@ void test_sampling(omlx::m5::MetalContext &context) {
     std::uint64_t seed;
     std::uint64_t stream;
     std::uint64_t absolute_position;
+    float min_p = 0.0F;
+    std::uint32_t reserved = 0;
   };
-  static_assert(sizeof(StageSamplingParams) == 40);
+  static_assert(sizeof(StageSamplingParams) == 48);
   const StageSamplingParams sp{
       .vocabulary = stage_vocab,
       .top_k = 1U,

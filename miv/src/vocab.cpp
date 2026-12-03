@@ -31,10 +31,12 @@ struct SamplingParams {
   std::uint64_t seed = 0;
   std::uint64_t stream = 0;
   std::uint64_t absolute_position = 0;
+  float min_p = 0.0F;
+  std::uint32_t reserved = 0;
 };
 
 static_assert(sizeof(EmbeddingParams) == 32);
-static_assert(sizeof(SamplingParams) == 40);
+static_assert(sizeof(SamplingParams) == 48);
 
 std::uint32_t checked_u32(std::uint64_t value, const char *label) {
   if (value > std::numeric_limits<std::uint32_t>::max()) {
@@ -439,8 +441,10 @@ execute_sampling(const MetalContext &context, const SamplingPlan &plan,
       token_offset % 4 != 0 || !std::isfinite(options.temperature) ||
       options.temperature < 0.0F || !std::isfinite(options.top_p) ||
       options.top_p <= 0.0F || options.top_p > 1.0F ||
+      !std::isfinite(options.min_p) || options.min_p < 0.0F ||
+      options.min_p > 1.0F ||
       (options.temperature > 0.0F &&
-       (options.top_k == 0 || options.top_k > plan.impl_->info.maximum_top_k ||
+       (options.top_k > plan.impl_->info.maximum_top_k ||
         options.top_k > plan.impl_->info.vocabulary))) {
     throw std::invalid_argument("sampling invocation is invalid");
   }
@@ -452,6 +456,7 @@ execute_sampling(const MetalContext &context, const SamplingPlan &plan,
       .seed = options.seed,
       .stream = options.stream,
       .absolute_position = options.absolute_position,
+      .min_p = options.min_p,
   };
   std::vector<std::byte> params_bytes(sizeof(params));
   std::memcpy(params_bytes.data(), &params, sizeof(params));

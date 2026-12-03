@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <string>
@@ -12,6 +13,27 @@
 #include <vector>
 
 namespace omlx::m5::serve {
+
+enum class UnsupportedMediaPolicy : std::uint8_t {
+  StripHistorical = 0,
+  PlaceholderAll = 1,
+  Error = 2,
+};
+
+[[nodiscard]] UnsupportedMediaPolicy
+parse_unsupported_media_policy(std::string_view value);
+[[nodiscard]] const char *
+unsupported_media_policy_to_string(UnsupportedMediaPolicy policy) noexcept;
+
+enum class StrictJsonSchemaPolicy : std::uint8_t {
+  Reject = 0,
+  BestEffort = 1,
+};
+
+[[nodiscard]] StrictJsonSchemaPolicy
+parse_strict_json_schema_policy(std::string_view value);
+[[nodiscard]] const char *
+strict_json_schema_policy_to_string(StrictJsonSchemaPolicy policy) noexcept;
 
 struct ModelServeConfig {
   std::string id;
@@ -96,6 +118,18 @@ struct ModelServeConfig {
   bool rope_yarn_beta_fast_explicit = false;
   bool rope_yarn_beta_slow_explicit = false;
   bool rope_yarn_mscale_explicit = false;
+
+  bool prefix_cache_gb_explicit = false;
+  bool prefix_cache_nvme_spill = true;
+  bool prefix_cache_nvme_spill_explicit = false;
+  bool prefix_cache_persist_on_shutdown = true;
+  bool prefix_cache_persist_on_shutdown_explicit = false;
+  std::string prompt_lookup = "auto";
+  std::int32_t max_output_tokens = 0; // 0 = default min(32768, max_context / 2)
+  std::map<std::string, std::int32_t> thinking_effort_budgets = {
+      {"minimal", 512}, {"low", 1024}, {"medium", 4096},
+      {"high", 16384},  {"xhigh", 0},  {"max", 0},
+  };
 };
 
 struct SidecarModelOverride {
@@ -147,6 +181,11 @@ struct SidecarModelOverride {
   std::optional<double> rope_yarn_beta_fast;
   std::optional<double> rope_yarn_beta_slow;
   std::optional<double> rope_yarn_mscale;
+
+  std::optional<bool> prefix_cache_nvme_spill;
+  std::optional<bool> prefix_cache_persist_on_shutdown;
+  std::optional<std::string> prompt_lookup;
+  std::optional<std::int32_t> max_output_tokens;
 };
 
 struct ServeConfig {
@@ -154,7 +193,7 @@ struct ServeConfig {
   bool show_version = false;
   bool show_help = false;
   bool describe_models = false;
-  bool explicit_providers_only = false;
+  bool explicit_providers_only = true;
   std::string model_fallback_file;
   bool no_default_config = false;
   bool config_auto_discovered = false;
@@ -174,6 +213,14 @@ struct ServeConfig {
   std::vector<std::string> providers_dirs;
   std::optional<double> memory_budget_gb;
   std::uint64_t server_memory_budget_bytes = 0;
+  bool clamp_max_tokens = true;
+  bool clamp_sampling_params = true;
+  UnsupportedMediaPolicy unsupported_media_policy =
+      UnsupportedMediaPolicy::StripHistorical;
+  StrictJsonSchemaPolicy strict_json_schema_policy =
+      StrictJsonSchemaPolicy::Reject;
+  std::string fast_model;
+  bool prefix_cache_gb_explicit = false;
 
   // [model] (single-model / default template)
   std::string model_dir;
@@ -281,6 +328,16 @@ struct ServeConfig {
   SpeculativeBackend spec_backend = SpeculativeBackend::none;
   bool spec_backend_auto = false;
   std::uint32_t draft_tokens = 0;
+  std::string prompt_lookup = "auto";
+
+  // Prefix cache NVMe persistence & thinking effort budget defaults ([engine])
+  bool prefix_cache_nvme_spill = true;
+  bool prefix_cache_persist_on_shutdown = true;
+  std::int32_t max_output_tokens = 0;
+  std::map<std::string, std::int32_t> thinking_effort_budgets = {
+      {"minimal", 512}, {"low", 1024}, {"medium", 4096},
+      {"high", 16384},  {"xhigh", 0},  {"max", 0},
+  };
 
   // [sidecar.models."<id>"] per-model overrides
   std::map<std::string, SidecarModelOverride> sidecar_models;
@@ -312,6 +369,15 @@ std::optional<std::string> discover_default_serve_config_path();
 
 // Loads a ninfer-metal.toml file directly into an existing config.
 void load_serve_toml_file(const std::string &path, ServeConfig &config);
+
+// Parses a TOML configuration string without side effects (for /v1/config/validate-toml).
+[[nodiscard]] ServeConfig
+parse_serve_toml_string(std::string_view toml_text,
+                        const std::filesystem::path &base_dir = {});
+
+// Serializes an active ServeConfig to standard commented ninfer-metal.toml text.
+[[nodiscard]] std::string
+serialize_serve_config_to_toml(const ServeConfig &config);
 
 // Expands a leading "~/" using $HOME when present.
 std::string expand_user_path(const std::string &path);

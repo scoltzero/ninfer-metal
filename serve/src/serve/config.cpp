@@ -539,6 +539,16 @@ void validate_model_config(const ModelServeConfig &model_cfg) {
        !std::isfinite(*model_cfg.memory_budget_gb))) {
     throw std::invalid_argument("memory_budget_gb must be non-negative");
   }
+  if (model_cfg.max_output_tokens < 0) {
+    throw std::invalid_argument("max_output_tokens must be non-negative");
+  }
+  static_cast<void>(parse_prompt_lookup_mode(model_cfg.prompt_lookup));
+  for (const auto &[tier, budget] : model_cfg.thinking_effort_budgets) {
+    if (budget < 0) {
+      throw std::invalid_argument("thinking_effort_budgets." + tier +
+                                  " must be non-negative");
+    }
+  }
   validate_kv_accel_fields(
       model_cfg.kv_accel_mode, model_cfg.actkv_budget_tokens,
       model_cfg.actkv_reserve_tokens, model_cfg.actkv_sink_pages,
@@ -616,6 +626,16 @@ void validate_serve_config(const ServeConfig &config) {
       (*config.engine_memory_budget_gb < 0.0 ||
        !std::isfinite(*config.engine_memory_budget_gb))) {
     throw std::invalid_argument("engine.memory_budget_gb must be non-negative");
+  }
+  if (config.max_output_tokens < 0) {
+    throw std::invalid_argument("max_output_tokens must be non-negative");
+  }
+  static_cast<void>(parse_prompt_lookup_mode(config.prompt_lookup));
+  for (const auto &[tier, budget] : config.thinking_effort_budgets) {
+    if (budget < 0) {
+      throw std::invalid_argument("thinking_effort_budgets." + tier +
+                                  " must be non-negative");
+    }
   }
   validate_kv_accel_fields(
       config.kv_accel_mode, config.actkv_budget_tokens,
@@ -766,9 +786,9 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
       !(respect_cli_overrides && config.cli_rolling_prefix_cache_override)) {
     m.rolling_prefix_cache = *ov->rolling_prefix_cache;
   }
-  if (ov->prefix_cache_gb.has_value() &&
-      !(respect_cli_overrides && config.cli_prefix_cache_gb_override)) {
+  if (ov->prefix_cache_gb.has_value()) {
     m.prefix_cache_gb = *ov->prefix_cache_gb;
+    m.prefix_cache_gb_explicit = true;
   }
   if (ov->batch_mode.has_value()) {
     m.batch_mode = *ov->batch_mode;
@@ -866,6 +886,20 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
     m.rope_yarn_mscale = *ov->rope_yarn_mscale;
     m.rope_yarn_mscale_explicit = true;
   }
+  if (ov->prefix_cache_nvme_spill.has_value()) {
+    m.prefix_cache_nvme_spill = *ov->prefix_cache_nvme_spill;
+    m.prefix_cache_nvme_spill_explicit = true;
+  }
+  if (ov->prefix_cache_persist_on_shutdown.has_value()) {
+    m.prefix_cache_persist_on_shutdown = *ov->prefix_cache_persist_on_shutdown;
+    m.prefix_cache_persist_on_shutdown_explicit = true;
+  }
+  if (ov->prompt_lookup.has_value()) {
+    m.prompt_lookup = *ov->prompt_lookup;
+  }
+  if (ov->max_output_tokens.has_value()) {
+    m.max_output_tokens = *ov->max_output_tokens;
+  }
 }
 
 void apply_sidecar_model_override(ModelServeConfig &m,
@@ -942,6 +976,11 @@ ModelServeConfig default_model_from_serve_config(const ServeConfig &config,
   m.rope_yarn_beta_fast = config.rope_yarn_beta_fast;
   m.rope_yarn_beta_slow = config.rope_yarn_beta_slow;
   m.rope_yarn_mscale = config.rope_yarn_mscale;
+  m.prefix_cache_nvme_spill = config.prefix_cache_nvme_spill;
+  m.prefix_cache_persist_on_shutdown = config.prefix_cache_persist_on_shutdown;
+  m.prompt_lookup = config.prompt_lookup;
+  m.max_output_tokens = config.max_output_tokens;
+  m.thinking_effort_budgets = config.thinking_effort_budgets;
   if (apply_sidecar_override) {
     apply_sidecar_model_override(m, config, /*respect_cli_overrides=*/true);
   }
@@ -1249,6 +1288,21 @@ SidecarModelOverride parse_sidecar_model_override(const toml::table &entry,
   read_toml_optional_double(entry, "rope_yarn_beta_slow",
                             ov.rope_yarn_beta_slow);
   read_toml_optional_double(entry, "rope_yarn_mscale", ov.rope_yarn_mscale);
+  read_toml_optional_bool_or_on_off(entry, "prefix_cache_nvme_spill",
+                                    ov.prefix_cache_nvme_spill);
+  read_toml_optional_bool_or_on_off(entry, "prefix_cache_persist_on_shutdown",
+                                    ov.prefix_cache_persist_on_shutdown);
+  if (const auto v = read_toml_optional_string(entry, "prompt_lookup")) {
+    static_cast<void>(parse_prompt_lookup_mode(*v));
+    ov.prompt_lookup = *v;
+  }
+  if (const auto v = entry["max_output_tokens"].value<std::int64_t>()) {
+    if (*v < 0) {
+      throw std::invalid_argument(std::string(section) +
+                                  ".max_output_tokens must be non-negative");
+    }
+    ov.max_output_tokens = static_cast<std::int32_t>(*v);
+  }
   return ov;
 }
 
@@ -1268,9 +1322,10 @@ nlohmann::json generation_defaults(const nlohmann::json &object, const std::stri
   auto values = object.value(key, Json::object());
   if (!values.is_object()) throw std::invalid_argument(key + " must be an object");
   static const std::unordered_set<std::string> supported{
-      "max_tokens", "temperature", "top_p", "top_k", "seed", "repetition_penalty",
-      "presence_penalty", "frequency_penalty", "repetition_context_size",
-      "enable_thinking", "thinking_budget", "reasoning_effort", "chat_template_kwargs", "stop"};
+      "max_tokens", "temperature", "top_p", "min_p", "top_k", "seed",
+      "repetition_penalty", "presence_penalty", "frequency_penalty",
+      "repetition_context_size", "enable_thinking", "thinking_budget",
+      "reasoning_effort", "chat_template_kwargs", "stop"};
   for (const auto &[name, value] : values.items()) {
     if (!supported.contains(name))
       throw std::invalid_argument("Unsupported generation default: " + name);
@@ -1667,15 +1722,131 @@ const char *spec_backend_name(SpeculativeBackend backend,
   return "none";
 }
 
-void load_serve_toml_file(const std::string &path, ServeConfig &config) {
-  const std::string expanded_path = expand_user_path(path);
-  toml::table tbl;
-  try {
-    tbl = toml::parse_file(expanded_path);
-  } catch (const toml::parse_error &err) {
-    throw std::runtime_error("failed to parse TOML config '" + expanded_path +
-                             "': " + std::string(err.description()));
+UnsupportedMediaPolicy parse_unsupported_media_policy(std::string_view value) {
+  if (value == "strip_historical" || value == "STRIP_HISTORICAL") {
+    return UnsupportedMediaPolicy::StripHistorical;
   }
+  if (value == "placeholder_all" || value == "PLACEHOLDER_ALL") {
+    return UnsupportedMediaPolicy::PlaceholderAll;
+  }
+  if (value == "error" || value == "ERROR") {
+    return UnsupportedMediaPolicy::Error;
+  }
+  throw std::invalid_argument(
+      "unsupported_media_policy must be 'strip_historical', "
+      "'placeholder_all', or 'error', got: " +
+      std::string(value));
+}
+
+const char *
+unsupported_media_policy_to_string(UnsupportedMediaPolicy policy) noexcept {
+  switch (policy) {
+  case UnsupportedMediaPolicy::StripHistorical:
+    return "strip_historical";
+  case UnsupportedMediaPolicy::PlaceholderAll:
+    return "placeholder_all";
+  case UnsupportedMediaPolicy::Error:
+    return "error";
+  }
+  return "strip_historical";
+}
+
+StrictJsonSchemaPolicy parse_strict_json_schema_policy(std::string_view value) {
+  if (value == "reject" || value == "REJECT" || value == "reject_strict") {
+    return StrictJsonSchemaPolicy::Reject;
+  }
+  if (value == "best_effort" || value == "BEST_EFFORT") {
+    return StrictJsonSchemaPolicy::BestEffort;
+  }
+  throw std::invalid_argument(
+      "strict_json_schema_policy must be 'reject' or 'best_effort', got: " +
+      std::string(value));
+}
+
+const char *
+strict_json_schema_policy_to_string(StrictJsonSchemaPolicy policy) noexcept {
+  switch (policy) {
+  case StrictJsonSchemaPolicy::Reject:
+    return "reject";
+  case StrictJsonSchemaPolicy::BestEffort:
+    return "best_effort";
+  }
+  return "reject";
+}
+
+namespace {
+
+std::string resolve_relative_to_base(const std::string &path,
+                                     const std::filesystem::path &base_dir) {
+  if (path.empty() || base_dir.empty() || path.front() == '~') {
+    return path;
+  }
+  const std::filesystem::path p(path);
+  if (p.is_absolute()) {
+    return path;
+  }
+  return (base_dir / p).lexically_normal().string();
+}
+
+std::string escape_toml_string(std::string_view value) {
+  std::string out;
+  out.reserve(value.size() + 2);
+  out.push_back('"');
+  for (const char ch : value) {
+    switch (ch) {
+    case '\\':
+      out += "\\\\";
+      break;
+    case '"':
+      out += "\\\"";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    case '\r':
+      out += "\\r";
+      break;
+    case '\t':
+      out += "\\t";
+      break;
+    default:
+      out.push_back(ch);
+      break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+} // namespace
+
+void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
+                            const std::filesystem::path &base_dir = {}) {
+  const auto read_thinking_effort_budgets =
+      [](const toml::table &parent, std::map<std::string, std::int32_t> &out,
+         std::string_view section) {
+        const auto *tbl_budgets = parent["thinking_effort_budgets"].as_table();
+        if (tbl_budgets == nullptr) {
+          return;
+        }
+        for (const auto &[k, node] : *tbl_budgets) {
+          const auto val = node.value<std::int64_t>();
+          if (!val.has_value() || *val < 0 ||
+              *val > std::numeric_limits<std::int32_t>::max()) {
+            throw std::invalid_argument(std::string(section) +
+                                        ".thinking_effort_budgets." +
+                                        std::string(k.str()) +
+                                        " must be a non-negative integer");
+          }
+          std::string key(k.str());
+          for (char &ch : key) {
+            if (ch >= 'A' && ch <= 'Z') {
+              ch = static_cast<char>(ch - 'A' + 'a');
+            }
+          }
+          out[std::move(key)] = static_cast<std::int32_t>(*val);
+        }
+      };
 
   if (const auto *server = tbl["server"].as_table()) {
     if (const auto v = (*server)["host"].value<std::string>()) {
@@ -1689,6 +1860,32 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
     }
     read_toml_bool_or_on_off(*server, "cors", config.cors);
     read_toml_bool_or_on_off(*server, "allow_empty", config.allow_empty);
+    read_toml_bool_or_on_off(*server, "explicit_providers_only",
+                             config.explicit_providers_only);
+    read_toml_bool_or_on_off(*server, "clamp_max_tokens",
+                             config.clamp_max_tokens);
+    read_toml_bool_or_on_off(*server, "clamp_sampling_params",
+                             config.clamp_sampling_params);
+    if (const auto v =
+            read_toml_optional_string(*server, "unsupported_media_policy")) {
+      config.unsupported_media_policy = parse_unsupported_media_policy(*v);
+    } else {
+      std::optional<bool> strip_hist;
+      read_toml_optional_bool_or_on_off(
+          *server, "strip_unsupported_media_in_history", strip_hist);
+      if (strip_hist.has_value()) {
+        config.unsupported_media_policy =
+            *strip_hist ? UnsupportedMediaPolicy::StripHistorical
+                        : UnsupportedMediaPolicy::Error;
+      }
+    }
+    if (const auto v =
+            read_toml_optional_string(*server, "strict_json_schema_policy")) {
+      config.strict_json_schema_policy = parse_strict_json_schema_policy(*v);
+    }
+    if (const auto v = (*server)["fast_model"].value<std::string>()) {
+      config.fast_model = *v;
+    }
     if (const auto v = (*server)["sse_keepalive_mode"].value<std::string>()) {
       config.sse_keepalive_mode = *v;
     }
@@ -1715,6 +1912,12 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
             "TOML server.memory_budget_bytes must be non-negative");
       }
       config.server_memory_budget_bytes = static_cast<std::uint64_t>(*v);
+    }
+  }
+
+  if (const auto *routing = tbl["routing"].as_table()) {
+    if (const auto v = (*routing)["fast_model"].value<std::string>()) {
+      config.fast_model = *v;
     }
   }
 
@@ -1829,8 +2032,24 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
     }
     read_toml_optional_bool_or_on_off(*engine, "rolling_prefix_cache",
                                       config.rolling_prefix_cache);
-    read_toml_optional_double(*engine, "prefix_cache_gb",
-                              config.prefix_cache_gb);
+    if (engine->get("prefix_cache_gb") != nullptr) {
+      read_toml_optional_double(*engine, "prefix_cache_gb",
+                                config.prefix_cache_gb);
+      config.prefix_cache_gb_explicit = config.prefix_cache_gb.has_value();
+    }
+    read_toml_bool_or_on_off(*engine, "prefix_cache_nvme_spill",
+                             config.prefix_cache_nvme_spill);
+    read_toml_bool_or_on_off(*engine, "prefix_cache_persist_on_shutdown",
+                             config.prefix_cache_persist_on_shutdown);
+    if (const auto v = (*engine)["max_output_tokens"].value<std::int64_t>()) {
+      if (*v < 0) {
+        throw std::invalid_argument(
+            "TOML engine.max_output_tokens must be non-negative");
+      }
+      config.max_output_tokens = static_cast<std::int32_t>(*v);
+    }
+    read_thinking_effort_budgets(*engine, config.thinking_effort_budgets,
+                                 "TOML engine");
     read_toml_optional_double(*engine, "memory_budget_gb",
                               config.engine_memory_budget_gb);
     read_toml_optional_bool_or_on_off(*engine, "chunked_prefill",
@@ -1951,6 +2170,10 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
                    (*spec)["draft_artifact_path"].value<std::string>()) {
       config.draft_artifact = *v2;
     }
+    if (const auto v = read_toml_optional_string(*spec, "prompt_lookup")) {
+      static_cast<void>(parse_prompt_lookup_mode(*v));
+      config.prompt_lookup = *v;
+    }
   }
 
   if (const auto *sidecar = tbl["sidecar"].as_table()) {
@@ -2029,8 +2252,11 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
     }
     read_toml_optional_bool_or_on_off(*sidecar, "rolling_prefix_cache",
                                       config.rolling_prefix_cache);
-    read_toml_optional_double(*sidecar, "prefix_cache_gb",
-                              config.prefix_cache_gb);
+    if (sidecar->get("prefix_cache_gb") != nullptr) {
+      read_toml_optional_double(*sidecar, "prefix_cache_gb",
+                                config.prefix_cache_gb);
+      config.prefix_cache_gb_explicit = config.prefix_cache_gb.has_value();
+    }
     if (const auto v = (*sidecar)["batch_mode"].value<std::string>()) {
       config.batch_mode = *v;
     }
@@ -2226,7 +2452,40 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
     }
     read_toml_optional_bool_or_on_off(entry, "rolling_prefix_cache",
                                       m.rolling_prefix_cache);
-    read_toml_optional_double(entry, "prefix_cache_gb", m.prefix_cache_gb);
+    if (entry.get("prefix_cache_gb") != nullptr) {
+      read_toml_optional_double(entry, "prefix_cache_gb", m.prefix_cache_gb);
+      m.prefix_cache_gb_explicit = m.prefix_cache_gb.has_value();
+    }
+    {
+      std::optional<bool> nvme_spill;
+      read_toml_optional_bool_or_on_off(entry, "prefix_cache_nvme_spill",
+                                        nvme_spill);
+      if (nvme_spill.has_value()) {
+        m.prefix_cache_nvme_spill = *nvme_spill;
+        m.prefix_cache_nvme_spill_explicit = true;
+      }
+    }
+    {
+      std::optional<bool> persist_shutdown;
+      read_toml_optional_bool_or_on_off(entry, "prefix_cache_persist_on_shutdown",
+                                        persist_shutdown);
+      if (persist_shutdown.has_value()) {
+        m.prefix_cache_persist_on_shutdown = *persist_shutdown;
+        m.prefix_cache_persist_on_shutdown_explicit = true;
+      }
+    }
+    if (const auto v = read_toml_optional_string(entry, "prompt_lookup")) {
+      static_cast<void>(parse_prompt_lookup_mode(*v));
+      m.prompt_lookup = *v;
+    }
+    if (const auto v = entry["max_output_tokens"].value<std::int64_t>()) {
+      if (*v < 0) {
+        throw std::invalid_argument(std::string(section) +
+                                    ".max_output_tokens must be non-negative");
+      }
+      m.max_output_tokens = static_cast<std::int32_t>(*v);
+    }
+    read_thinking_effort_budgets(entry, m.thinking_effort_budgets, section);
     std::optional<bool> batch_mode;
     read_toml_optional_bool_or_on_off(entry, "batch_mode", batch_mode);
     if (batch_mode.has_value()) {
@@ -2331,7 +2590,273 @@ void load_serve_toml_file(const std::string &path, ServeConfig &config) {
     }
   }
 
+  if (!base_dir.empty()) {
+    config.model_dir = resolve_relative_to_base(config.model_dir, base_dir);
+    config.draft_dir = resolve_relative_to_base(config.draft_dir, base_dir);
+    config.artifact = resolve_relative_to_base(config.artifact, base_dir);
+    config.draft_artifact =
+        resolve_relative_to_base(config.draft_artifact, base_dir);
+    config.mtp_artifact =
+        resolve_relative_to_base(config.mtp_artifact, base_dir);
+    config.kernel_dir = resolve_relative_to_base(config.kernel_dir, base_dir);
+    config.chat_template =
+        resolve_relative_to_base(config.chat_template, base_dir);
+    config.lora_adapter =
+        resolve_relative_to_base(config.lora_adapter, base_dir);
+    for (auto &m : config.models) {
+      m.model_dir = resolve_relative_to_base(m.model_dir, base_dir);
+      m.draft_dir = resolve_relative_to_base(m.draft_dir, base_dir);
+      m.artifact = resolve_relative_to_base(m.artifact, base_dir);
+      m.draft_artifact = resolve_relative_to_base(m.draft_artifact, base_dir);
+      m.mtp_artifact = resolve_relative_to_base(m.mtp_artifact, base_dir);
+      m.kernel_dir = resolve_relative_to_base(m.kernel_dir, base_dir);
+      m.chat_template = resolve_relative_to_base(m.chat_template, base_dir);
+      m.lora_adapter = resolve_relative_to_base(m.lora_adapter, base_dir);
+    }
+  }
   expand_serve_config_paths(config);
+}
+
+void load_serve_toml_file(const std::string &path, ServeConfig &config) {
+  const std::string expanded_path = expand_user_path(path);
+  toml::table tbl;
+  try {
+    tbl = toml::parse_file(expanded_path);
+  } catch (const toml::parse_error &err) {
+    throw std::runtime_error("failed to parse TOML config '" + expanded_path +
+                             "': " + std::string(err.description()));
+  }
+  apply_serve_toml_table(tbl, config);
+}
+
+ServeConfig parse_serve_toml_string(std::string_view toml_text,
+                                    const std::filesystem::path &base_dir) {
+  toml::table tbl;
+  try {
+    tbl = toml::parse(toml_text);
+  } catch (const toml::parse_error &err) {
+    const auto &beg = err.source().begin;
+    throw std::invalid_argument(
+        "TOML parse error at line " + std::to_string(beg.line) + ", column " +
+        std::to_string(beg.column) + ": " + std::string(err.description()));
+  }
+  ServeConfig config;
+  apply_serve_toml_table(tbl, config, base_dir);
+  validate_serve_config(config);
+  return config;
+}
+
+std::string serialize_serve_config_to_toml(const ServeConfig &config) {
+  std::ostringstream out;
+  out << "# Generated by ninfer-metal-serve\n\n";
+  out << "[server]\n";
+  out << "host = " << escape_toml_string(config.host) << "\n";
+  out << "port = " << config.port << "\n";
+  if (!config.api_key.empty()) {
+    out << "api_key = " << escape_toml_string(config.api_key) << "\n";
+  }
+  out << "cors = " << (config.cors ? "true" : "false") << "\n";
+  out << "allow_empty = " << (config.allow_empty ? "true" : "false") << "\n";
+  out << "explicit_providers_only = "
+      << (config.explicit_providers_only ? "true" : "false") << "\n";
+  out << "clamp_max_tokens = " << (config.clamp_max_tokens ? "true" : "false")
+      << "\n";
+  out << "clamp_sampling_params = "
+      << (config.clamp_sampling_params ? "true" : "false") << "\n";
+  out << "unsupported_media_policy = "
+      << escape_toml_string(
+             unsupported_media_policy_to_string(config.unsupported_media_policy))
+      << "\n";
+  out << "strict_json_schema_policy = "
+      << escape_toml_string(strict_json_schema_policy_to_string(
+             config.strict_json_schema_policy))
+      << "\n";
+  out << "sse_keepalive_mode = " << escape_toml_string(config.sse_keepalive_mode)
+      << "\n";
+  out << "max_audio_upload_mb = " << config.max_audio_upload_mb << "\n";
+  if (!config.server_aliases.empty()) {
+    out << "server_aliases = [";
+    for (std::size_t i = 0; i < config.server_aliases.size(); ++i) {
+      if (i > 0) out << ", ";
+      out << escape_toml_string(config.server_aliases[i]);
+    }
+    out << "]\n";
+  }
+  if (config.memory_budget_gb.has_value()) {
+    out << "memory_budget_gb = " << *config.memory_budget_gb << "\n";
+  }
+  if (config.server_memory_budget_bytes > 0) {
+    out << "memory_budget_bytes = " << config.server_memory_budget_bytes << "\n";
+  }
+  if (!config.fast_model.empty()) {
+    out << "\n[routing]\n";
+    out << "fast_model = " << escape_toml_string(config.fast_model) << "\n";
+  }
+
+  out << "\n[engine]\n";
+  out << "max_concurrency = " << config.max_concurrency << "\n";
+  out << "max_context = " << config.max_context << "\n";
+  if (config.max_output_tokens > 0) {
+    out << "max_output_tokens = " << config.max_output_tokens << "\n";
+  }
+  out << "kv_dtype = " << escape_toml_string(config.kv_dtype) << "\n";
+  out << "ple_residency = " << escape_toml_string(config.ple_residency) << "\n";
+  out << "prefill_engine = " << escape_toml_string(config.prefill_engine)
+      << "\n";
+  out << "prefill_linear_mode = "
+      << escape_toml_string(
+             prefill_linear_mode_to_string(config.prefill_linear_mode))
+      << "\n";
+  out << "prefill_attention_mode = "
+      << escape_toml_string(
+             prefill_attention_mode_to_string(config.prefill_attention_mode))
+      << "\n";
+  out << "prefill_sparse_minference = "
+      << (config.prefill_sparse_minference ? "true" : "false") << "\n";
+  out << "prefill_cache_blend = "
+      << (config.prefill_cache_blend ? "true" : "false") << "\n";
+  out << "prefill_ane_mode = "
+      << escape_toml_string(prefill_ane_mode_to_string(config.prefill_ane_mode))
+      << "\n";
+  out << "prefill_workspace_mode = "
+      << escape_toml_string(config.prefill_workspace_mode) << "\n";
+  out << "spec_search = " << escape_toml_string(config.spec_search) << "\n";
+  out << "sampling_contract = " << escape_toml_string(config.sampling_contract)
+      << "\n";
+  if (config.rolling_prefix_cache.has_value()) {
+    out << "rolling_prefix_cache = "
+        << (*config.rolling_prefix_cache ? "true" : "false") << "\n";
+  }
+  if (config.prefix_cache_gb.has_value()) {
+    out << "prefix_cache_gb = " << *config.prefix_cache_gb << "\n";
+  }
+  out << "prefix_cache_nvme_spill = "
+      << (config.prefix_cache_nvme_spill ? "true" : "false") << "\n";
+  out << "prefix_cache_persist_on_shutdown = "
+      << (config.prefix_cache_persist_on_shutdown ? "true" : "false") << "\n";
+  if (config.chunked_prefill.has_value()) {
+    out << "chunked_prefill = " << (*config.chunked_prefill ? "true" : "false")
+        << "\n";
+  }
+  if (config.prefill_chunk_size.has_value()) {
+    out << "prefill_chunk_size = " << *config.prefill_chunk_size << "\n";
+  }
+  out << "concurrent_priority = "
+      << escape_toml_string(config.concurrent_priority) << "\n";
+  out << "long_prompt_handling = "
+      << escape_toml_string(config.long_prompt_handling) << "\n";
+  out << "idle_timeout_seconds = " << config.idle_timeout_seconds << "\n";
+  out << "initial_cache_blocks = " << config.initial_cache_blocks << "\n";
+  out << "embedding_batch_size = " << config.embedding_batch_size << "\n";
+  out << "kv_accel_mode = "
+      << escape_toml_string(kv_accel_mode_to_string(config.kv_accel_mode))
+      << "\n";
+  if (!config.kvmem_disk_path.empty()) {
+    out << "kvmem_disk_path = " << escape_toml_string(config.kvmem_disk_path)
+        << "\n";
+  }
+  out << "kvmem_disk_gb = " << config.kvmem_disk_gb << "\n";
+  out << "rope_scaling_mode = "
+      << escape_toml_string(rope_scaling_mode_to_string(config.rope_scaling_mode))
+      << "\n";
+  if (config.rope_yarn_factor > 0.0) {
+    out << "rope_yarn_factor = " << config.rope_yarn_factor << "\n";
+  }
+
+  if (!config.thinking_effort_budgets.empty()) {
+    out << "\n[engine.thinking_effort_budgets]\n";
+    for (const auto &[tier, budget] : config.thinking_effort_budgets) {
+      out << tier << " = " << budget << "\n";
+    }
+  }
+
+  out << "\n[speculative]\n";
+  out << "backend = "
+      << escape_toml_string(
+             spec_backend_name(config.spec_backend, config.spec_backend_auto))
+      << "\n";
+  out << "draft_tokens = " << config.draft_tokens << "\n";
+  out << "prompt_lookup = " << escape_toml_string(config.prompt_lookup) << "\n";
+  if (!config.draft_dir.empty()) {
+    out << "draft_dir = " << escape_toml_string(config.draft_dir) << "\n";
+  }
+  if (!config.draft_artifact.empty()) {
+    out << "draft_artifact = " << escape_toml_string(config.draft_artifact)
+        << "\n";
+  }
+
+  if (!config.models.empty()) {
+    for (const auto &m : config.models) {
+      out << "\n[[models]]\n";
+      if (!m.id.empty()) {
+        out << "id = " << escape_toml_string(m.id) << "\n";
+      }
+      out << "model_dir = " << escape_toml_string(m.model_dir) << "\n";
+      if (!m.provider.empty() && m.provider != "auto") {
+        out << "provider = " << escape_toml_string(m.provider) << "\n";
+      }
+      if (!m.artifact.empty()) {
+        out << "artifact = " << escape_toml_string(m.artifact) << "\n";
+      }
+      if (!m.chat_template.empty()) {
+        out << "chat_template = " << escape_toml_string(m.chat_template) << "\n";
+      }
+      if (!m.lora_adapter.empty()) {
+        out << "lora_adapter = " << escape_toml_string(m.lora_adapter) << "\n";
+        out << "lora_mode = " << escape_toml_string(m.lora_mode) << "\n";
+      }
+      out << "max_concurrency = " << m.max_concurrency << "\n";
+      out << "max_context = " << m.max_context << "\n";
+      if (m.max_output_tokens > 0) {
+        out << "max_output_tokens = " << m.max_output_tokens << "\n";
+      }
+      out << "kv_dtype = " << escape_toml_string(m.kv_dtype) << "\n";
+      out << "spec_backend = "
+          << escape_toml_string(
+                 spec_backend_name(m.spec_backend, m.spec_backend_auto))
+          << "\n";
+      out << "draft_tokens = " << m.draft_tokens << "\n";
+      out << "prompt_lookup = " << escape_toml_string(m.prompt_lookup) << "\n";
+      if (m.rolling_prefix_cache.has_value()) {
+        out << "rolling_prefix_cache = "
+            << (*m.rolling_prefix_cache ? "true" : "false") << "\n";
+      }
+      if (m.prefix_cache_gb.has_value()) {
+        out << "prefix_cache_gb = " << *m.prefix_cache_gb << "\n";
+      }
+      out << "prefix_cache_nvme_spill = "
+          << (m.prefix_cache_nvme_spill ? "true" : "false") << "\n";
+      out << "prefix_cache_persist_on_shutdown = "
+          << (m.prefix_cache_persist_on_shutdown ? "true" : "false") << "\n";
+      if (m.memory_budget_gb.has_value()) {
+        out << "memory_budget_gb = " << *m.memory_budget_gb << "\n";
+      }
+      out << "kv_accel_mode = "
+          << escape_toml_string(kv_accel_mode_to_string(m.kv_accel_mode))
+          << "\n";
+      out << "rope_scaling_mode = "
+          << escape_toml_string(rope_scaling_mode_to_string(m.rope_scaling_mode))
+          << "\n";
+      if (m.rope_yarn_factor > 0.0) {
+        out << "rope_yarn_factor = " << m.rope_yarn_factor << "\n";
+      }
+    }
+  } else if (!config.model_dir.empty()) {
+    out << "\n[model]\n";
+    out << "model_dir = " << escape_toml_string(config.model_dir) << "\n";
+    if (!config.model_id.empty()) {
+      out << "model_id = " << escape_toml_string(config.model_id) << "\n";
+    }
+    if (!config.artifact.empty()) {
+      out << "artifact = " << escape_toml_string(config.artifact) << "\n";
+    }
+    if (!config.chat_template.empty()) {
+      out << "chat_template = " << escape_toml_string(config.chat_template)
+          << "\n";
+    }
+  }
+
+  return out.str();
 }
 
 ServeConfig parse_serve_config(int argc, char **argv) {
@@ -2420,6 +2945,10 @@ ServeConfig parse_serve_config(int argc, char **argv) {
     bool rope_yarn_beta_fast = false;
     bool rope_yarn_beta_slow = false;
     bool rope_yarn_mscale = false;
+    bool prompt_lookup = false;
+    bool prefix_cache_nvme_spill = false;
+    bool prefix_cache_persist_on_shutdown = false;
+    bool max_output_tokens = false;
   } cli_overrides;
 
   struct EnvKvAccelOverrides {
@@ -2747,8 +3276,35 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       config.cli_rolling_prefix_cache_override = true;
     } else if (flag == "--prefix-cache-gb") {
       config.prefix_cache_gb = parse_double_arg(next_val(), flag);
+      config.prefix_cache_gb_explicit = true;
       cli_overrides.prefix_cache_gb = true;
       config.cli_prefix_cache_gb_override = true;
+    } else if (flag == "--prefix-cache-nvme-spill") {
+      config.prefix_cache_nvme_spill = parse_on_off(next_val(), flag);
+      cli_overrides.prefix_cache_nvme_spill = true;
+    } else if (flag == "--prefix-cache-persist-on-shutdown") {
+      config.prefix_cache_persist_on_shutdown = parse_on_off(next_val(), flag);
+      cli_overrides.prefix_cache_persist_on_shutdown = true;
+    } else if (flag == "--prompt-lookup") {
+      const std::string val(next_val());
+      static_cast<void>(parse_prompt_lookup_mode(val));
+      config.prompt_lookup = val;
+      cli_overrides.prompt_lookup = true;
+    } else if (flag == "--max-output-tokens") {
+      config.max_output_tokens = parse_int_arg(next_val(), flag);
+      cli_overrides.max_output_tokens = true;
+    } else if (flag == "--clamp-max-tokens") {
+      config.clamp_max_tokens = parse_on_off(next_val(), flag);
+    } else if (flag == "--clamp-sampling-params") {
+      config.clamp_sampling_params = parse_on_off(next_val(), flag);
+    } else if (flag == "--unsupported-media-policy") {
+      config.unsupported_media_policy =
+          parse_unsupported_media_policy(next_val());
+    } else if (flag == "--strict-json-schema-policy") {
+      config.strict_json_schema_policy =
+          parse_strict_json_schema_policy(next_val());
+    } else if (flag == "--fast-model") {
+      config.fast_model = std::string(next_val());
     } else if (flag == "--sampling-contract") {
       config.sampling_contract = std::string(next_val());
       cli_overrides.sampling_contract = true;
@@ -3011,8 +3567,23 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       if (cli_overrides.rolling_prefix_cache) {
         m.rolling_prefix_cache = config.rolling_prefix_cache;
       }
-      if (cli_overrides.prefix_cache_gb) {
+      if (cli_overrides.prefix_cache_gb && !m.prefix_cache_gb_explicit) {
         m.prefix_cache_gb = config.prefix_cache_gb;
+      }
+      if (cli_overrides.prefix_cache_nvme_spill &&
+          !m.prefix_cache_nvme_spill_explicit) {
+        m.prefix_cache_nvme_spill = config.prefix_cache_nvme_spill;
+      }
+      if (cli_overrides.prefix_cache_persist_on_shutdown &&
+          !m.prefix_cache_persist_on_shutdown_explicit) {
+        m.prefix_cache_persist_on_shutdown =
+            config.prefix_cache_persist_on_shutdown;
+      }
+      if (cli_overrides.prompt_lookup) {
+        m.prompt_lookup = config.prompt_lookup;
+      }
+      if (cli_overrides.max_output_tokens) {
+        m.max_output_tokens = config.max_output_tokens;
       }
       if (cli_overrides.sampling_contract) {
         m.sampling_contract = config.sampling_contract;
@@ -3326,6 +3897,11 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   }
   opts.speculative.backend = resolved.spec_backend;
   opts.speculative.draft_tokens = resolved.draft_tokens;
+  opts.speculative.prompt_lookup =
+      parse_prompt_lookup_mode(resolved.prompt_lookup);
+  opts.prefix_cache_nvme_spill = resolved.prefix_cache_nvme_spill;
+  opts.prefix_cache_persist_on_shutdown =
+      resolved.prefix_cache_persist_on_shutdown;
   if (resolved.spec_backend == SpeculativeBackend::none) {
     opts.path_overrides["enable_mtp"] = "off";
   }

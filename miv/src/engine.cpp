@@ -1,5 +1,6 @@
 #include "omlx_m5/engine.h"
 #include "omlx_m5/position_sampling.h"
+#include "omlx_m5/vocab.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -23,10 +25,22 @@ namespace omlx::m5 {
 
 namespace {
 
+struct CancellationHandle {
+  std::shared_ptr<std::atomic<bool>> cancelled;
+  std::shared_ptr<std::atomic<std::uint8_t>> cancel_flags;
+};
+
 struct RequestItem {
   std::uint64_t id = 0;
+  std::uint64_t arrival_seq = 0;
   SubmitRequest request;
   std::shared_ptr<std::atomic<bool>> cancelled;
+  std::shared_ptr<std::atomic<std::uint8_t>> cancel_flags;
+  std::uint64_t waiting_entry_id = 0;
+  std::uint32_t uncached_tokens = 0;
+  std::uint32_t bypass_count = 0;
+  bool emit_started_event = false;
+  bool started_emitted = false;
 };
 
 } // namespace
@@ -113,8 +127,10 @@ public:
         request.sampling.min_p < 0.0F || request.sampling.min_p > 1.0F) {
       throw std::invalid_argument("min_p must be finite and in [0, 1]");
     }
-    if (request.sampling.top_k < 0) {
-      throw std::invalid_argument("top_k must not be negative");
+    if (request.sampling.top_k < 0 ||
+        request.sampling.top_k > static_cast<std::int32_t>(kMaxGpuTopK)) {
+      throw std::invalid_argument(
+          "top_k must be 0 (unlimited) or in [1, 256]");
     }
     const auto &sampling = request.sampling;
     if (!std::isfinite(sampling.repetition_penalty) ||
@@ -153,33 +169,135 @@ public:
     }
 
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
-    std::lock_guard lock(request_mutex_);
-    if (!accepting_) {
-      throw std::runtime_error("engine is shut down");
+    auto cancel_flags =
+        std::make_shared<std::atomic<std::uint8_t>>(CancelFlags::kNone);
+    detail::WaitingPrefixMatch waiting_match{};
+    try {
+      waiting_match =
+          backend_->acquire_waiting_prefix_lease(request.prompt_tokens);
+    } catch (...) {
+      waiting_match = {};
     }
-    if (load_options_.max_concurrency > 1 &&
-        request_queue_.size() >= std::size_t(load_options_.max_concurrency) * 4)
-      throw std::runtime_error("bounded request queue is full");
-    const auto id = next_request_id_++;
-    cancellations_.emplace(id, cancelled);
-    request_queue_.push_back({
-        .id = id,
-        .request = std::move(request),
-        .cancelled = std::move(cancelled),
-    });
-    submitted_.fetch_add(1, std::memory_order_relaxed);
+
+    const std::size_t prompt_len = request.prompt_tokens.size();
+    const std::size_t matched =
+        std::min<std::size_t>(prompt_len, waiting_match.matched_tokens);
+    const auto uncached_tokens = static_cast<std::uint32_t>(prompt_len - matched);
+    const bool emit_started_event = request.emit_started_event;
+
+    std::uint64_t id = 0;
+    const char *reject_reason = nullptr;
+    {
+      std::lock_guard lock(request_mutex_);
+      if (!accepting_) {
+        reject_reason = "engine is shut down";
+      } else if (request_queue_.size() >= max_queue_depth()) {
+        reject_reason = "server_overloaded: request queue is full";
+      } else {
+        id = next_request_id_++;
+        const std::uint64_t arrival_seq = next_arrival_seq_++;
+        cancellations_.emplace(id, CancellationHandle{cancelled, cancel_flags});
+        request_queue_.push_back(RequestItem{
+            .id = id,
+            .arrival_seq = arrival_seq,
+            .request = std::move(request),
+            .cancelled = std::move(cancelled),
+            .cancel_flags = std::move(cancel_flags),
+            .waiting_entry_id = waiting_match.entry_id,
+            .uncached_tokens = uncached_tokens,
+            .bypass_count = 0,
+            .emit_started_event = emit_started_event,
+            .started_emitted = false,
+        });
+        submitted_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (reject_reason != nullptr) {
+      if (waiting_match.entry_id != 0U) {
+        backend_->release_waiting_prefix_lease(waiting_match.entry_id);
+      }
+      throw std::runtime_error(reject_reason);
+    }
     request_cv_.notify_one();
     return id;
   }
 
   bool cancel(std::uint64_t request_id) {
-    std::lock_guard lock(request_mutex_);
-    const auto it = cancellations_.find(request_id);
-    if (it == cancellations_.end()) {
-      return false;
+    bool removed_from_queue = false;
+    std::uint64_t released_waiting_entry_id = 0;
+    {
+      std::lock_guard lock(request_mutex_);
+      const auto it = cancellations_.find(request_id);
+      if (it == cancellations_.end()) {
+        return false;
+      }
+      it->second.cancel_flags->fetch_or(CancelFlags::kHardAbort,
+                                        std::memory_order_release);
+      it->second.cancelled->store(true, std::memory_order_release);
+      const auto q_it = std::find_if(
+          request_queue_.begin(), request_queue_.end(),
+          [request_id](const RequestItem &item) { return item.id == request_id; });
+      if (q_it != request_queue_.end()) {
+        released_waiting_entry_id = q_it->waiting_entry_id;
+        request_queue_.erase(q_it);
+        cancellations_.erase(it);
+        removed_from_queue = true;
+      } else {
+        request_cv_.notify_one();
+      }
     }
-    it->second->store(true, std::memory_order_release);
-    request_cv_.notify_one();
+    if (released_waiting_entry_id != 0U) {
+      backend_->release_waiting_prefix_lease(released_waiting_entry_id);
+    }
+    if (removed_from_queue) {
+      aborted_.fetch_add(1, std::memory_order_relaxed);
+      push_event({
+          .request_id = request_id,
+          .kind = EventKind::aborted,
+          .finish_reason = "cancelled",
+      });
+    } else {
+      (void)backend_->cancel(request_id);
+    }
+    return true;
+  }
+
+  bool stop_generation(std::uint64_t request_id) {
+    bool removed_from_queue = false;
+    std::uint64_t released_waiting_entry_id = 0;
+    {
+      std::lock_guard lock(request_mutex_);
+      const auto it = cancellations_.find(request_id);
+      if (it == cancellations_.end()) {
+        return false;
+      }
+      it->second.cancel_flags->fetch_or(CancelFlags::kSoftStop,
+                                        std::memory_order_release);
+      const auto q_it = std::find_if(
+          request_queue_.begin(), request_queue_.end(),
+          [request_id](const RequestItem &item) { return item.id == request_id; });
+      if (q_it != request_queue_.end()) {
+        released_waiting_entry_id = q_it->waiting_entry_id;
+        request_queue_.erase(q_it);
+        cancellations_.erase(it);
+        removed_from_queue = true;
+      } else {
+        request_cv_.notify_one();
+      }
+    }
+    if (released_waiting_entry_id != 0U) {
+      backend_->release_waiting_prefix_lease(released_waiting_entry_id);
+    }
+    if (removed_from_queue) {
+      completed_.fetch_add(1, std::memory_order_relaxed);
+      push_event({
+          .request_id = request_id,
+          .kind = EventKind::finished,
+          .finish_reason = "stop",
+      });
+    } else {
+      (void)backend_->stop_generation(request_id);
+    }
     return true;
   }
 
@@ -206,10 +324,7 @@ public:
         .max_concurrency = load_options_.max_concurrency,
         .active_requests = active_count_,
         .queued_requests = static_cast<std::int32_t>(request_queue_.size()),
-        .accepting = accepting_ &&
-            (load_options_.max_concurrency == 1 ||
-             request_queue_.size() <
-                 std::size_t(load_options_.max_concurrency) * 4),
+        .accepting = accepting_ && (request_queue_.size() < max_queue_depth()),
     };
   }
 
@@ -294,8 +409,10 @@ public:
       std::lock_guard lock(request_mutex_);
       accepting_ = false;
       stop_requested_ = true;
-      for (auto &[_, cancellation] : cancellations_) {
-        cancellation->store(true, std::memory_order_release);
+      for (auto &[_, handle] : cancellations_) {
+        handle.cancel_flags->fetch_or(CancelFlags::kHardAbort,
+                                      std::memory_order_release);
+        handle.cancelled->store(true, std::memory_order_release);
       }
     }
     request_cv_.notify_all();
@@ -372,6 +489,65 @@ private:
     event_cv_.notify_all();
   }
 
+  [[nodiscard]] std::size_t max_queue_depth() const noexcept {
+    return std::max<std::size_t>(
+        64U, static_cast<std::size_t>(load_options_.max_concurrency) * 16U);
+  }
+
+  void release_waiting_lease(std::uint64_t &entry_id) noexcept {
+    if (entry_id != 0U) {
+      backend_->release_waiting_prefix_lease(entry_id);
+      entry_id = 0U;
+    }
+  }
+
+  void maybe_emit_started_event(RequestItem &item, detail::BackendTask &task) {
+    if (!item.emit_started_event || item.started_emitted) {
+      return;
+    }
+    if (auto started_stats = task.consume_started_event()) {
+      item.started_emitted = true;
+      push_event({
+          .request_id = item.id,
+          .kind = EventKind::started,
+          .request_stats = std::move(*started_stats),
+      });
+    }
+  }
+
+  RequestItem dequeue_next_request_locked() {
+    constexpr std::size_t kScanWindow = 16U;
+    const std::uint32_t max_bypass =
+        static_cast<std::uint32_t>(load_options_.max_concurrency) * 2U;
+    std::size_t best_idx = 0U;
+
+    if (request_queue_.front().bypass_count < max_bypass) {
+      const std::size_t limit = std::min(request_queue_.size(), kScanWindow);
+      auto rank_of = [](const RequestItem &item) {
+        return std::tuple<std::uint8_t, std::uint32_t, std::uint64_t>(
+            static_cast<std::uint8_t>(item.request.priority),
+            item.uncached_tokens / 512U, item.arrival_seq);
+      };
+      auto best_rank = rank_of(request_queue_[0]);
+      for (std::size_t i = 1U; i < limit; ++i) {
+        const auto candidate_rank = rank_of(request_queue_[i]);
+        if (candidate_rank < best_rank) {
+          best_rank = candidate_rank;
+          best_idx = i;
+        }
+      }
+    }
+
+    for (std::size_t j = 0U; j < best_idx; ++j) {
+      ++request_queue_[j].bypass_count;
+    }
+
+    RequestItem chosen = std::move(request_queue_[best_idx]);
+    request_queue_.erase(request_queue_.begin() +
+                         static_cast<std::ptrdiff_t>(best_idx));
+    return chosen;
+  }
+
   void finish_request(const RequestItem &item,
                       const detail::ExecutionResult &result) {
     switch (result.kind) {
@@ -385,6 +561,7 @@ private:
       failed_.fetch_add(1, std::memory_order_relaxed);
       break;
     case EventKind::tokens:
+    case EventKind::started:
       throw std::logic_error("backend returned a non-terminal result");
     }
     {
@@ -406,73 +583,7 @@ private:
 
   void worker_loop() {
     backend_->bind_owner(std::this_thread::get_id());
-    if (load_options_.max_concurrency > 1) {
-      worker_loop_interleaved();
-      return;
-    }
-    for (;;) {
-      process_pending_trims();
-      RequestItem item;
-      {
-        std::unique_lock lock(request_mutex_);
-        request_cv_.wait(lock, [this] {
-          return stop_requested_ || !request_queue_.empty() ||
-                 !trim_queue_.empty() || !lora_reload_queue_.empty();
-        });
-        if (!trim_queue_.empty() || !lora_reload_queue_.empty()) {
-          continue;
-        }
-        if (request_queue_.empty()) {
-          if (stop_requested_) {
-            break;
-          }
-          continue;
-        }
-        item = std::move(request_queue_.front());
-        request_queue_.pop_front();
-        active_request_id_ = item.id;
-        ++active_count_;
-      }
-
-      if (item.cancelled->load(std::memory_order_acquire)) {
-        finish_request(item, {
-                                 .kind = EventKind::aborted,
-                                 .finish_reason = "cancelled",
-                             });
-        continue;
-      }
-
-      detail::ExecutionResult result;
-      try {
-        result = backend_->execute(
-            item.id, item.request, *item.cancelled,
-            [this, request_id = item.id](std::vector<std::int32_t> tokens) {
-              emitted_tokens_.fetch_add(tokens.size(),
-                                        std::memory_order_relaxed);
-              push_event({
-                  .request_id = request_id,
-                  .tokens = std::move(tokens),
-                  .kind = EventKind::tokens,
-              });
-            });
-      } catch (const std::exception &error) {
-        result = {
-            .kind = EventKind::failed,
-            .finish_reason = "error",
-            .error = error.what(),
-        };
-      } catch (...) {
-        result = {
-            .kind = EventKind::failed,
-            .finish_reason = "error",
-            .error = "unknown backend failure",
-        };
-      }
-      finish_request(item, result);
-    }
-    fail_pending_trims();
-    worker_done_.store(true, std::memory_order_release);
-    event_cv_.notify_all();
+    worker_loop_interleaved();
   }
 
   void worker_loop_interleaved() {
@@ -493,18 +604,19 @@ private:
                      !trim_queue_.empty() || !lora_reload_queue_.empty();
             });
           if (request_queue_.empty()) break;
-          item = std::move(request_queue_.front());
-          request_queue_.pop_front();
+          item = dequeue_next_request_locked();
+          active_request_id_ = item.id;
           ++active_count_;
         }
         if (item.cancelled->load(std::memory_order_acquire)) {
+          release_waiting_lease(item.waiting_entry_id);
           finish_request(item, {.kind = EventKind::aborted,
                                 .finish_reason = "cancelled"});
           continue;
         }
         try {
           auto task = backend_->start(
-              item.request, item.cancelled,
+              std::move(item.request), item.cancelled, item.cancel_flags,
               [this, request_id = item.id](std::vector<std::int32_t> tokens) {
                 emitted_tokens_.fetch_add(tokens.size(),
                                           std::memory_order_relaxed);
@@ -512,12 +624,16 @@ private:
                             .tokens = std::move(tokens),
                             .kind = EventKind::tokens});
               });
+          release_waiting_lease(item.waiting_entry_id);
+          maybe_emit_started_event(item, *task);
           ready.push_back({std::move(item), std::move(task)});
         } catch (const std::exception &error) {
+          release_waiting_lease(item.waiting_entry_id);
           finish_request(item, {.kind = EventKind::failed,
                                 .finish_reason = "error",
                                 .error = error.what()});
         } catch (...) {
+          release_waiting_lease(item.waiting_entry_id);
           finish_request(item, {.kind = EventKind::failed,
                                 .finish_reason = "error",
                                 .error = "unknown backend failure"});
@@ -553,6 +669,7 @@ private:
         for (std::size_t index = 0; index < count; ++index) {
           auto current = std::move(ready.front());
           ready.pop_front();
+          maybe_emit_started_event(current.item, *current.task);
           if (outcomes[index]) {
             outcomes[index]->request_stats = current.task->request_stats();
             current.task.reset();
@@ -581,6 +698,7 @@ private:
                                          .finish_reason = "error",
                                          .error = "unknown backend failure"};
       }
+      maybe_emit_started_event(current.item, *current.task);
       if (result) {
         result->request_stats = current.task->request_stats();
         current.task.reset(); // release slot before a new request starts
@@ -588,6 +706,21 @@ private:
       } else {
         ready.push_back(std::move(current));
       }
+    }
+    std::vector<std::uint64_t> leftover_leases;
+    {
+      std::lock_guard lock(request_mutex_);
+      leftover_leases.reserve(request_queue_.size());
+      for (auto &item : request_queue_) {
+        if (item.waiting_entry_id != 0U) {
+          leftover_leases.push_back(item.waiting_entry_id);
+          item.waiting_entry_id = 0U;
+        }
+      }
+      request_queue_.clear();
+    }
+    for (const std::uint64_t entry_id : leftover_leases) {
+      backend_->release_waiting_prefix_lease(entry_id);
     }
     fail_pending_trims();
     worker_done_.store(true, std::memory_order_release);
@@ -602,9 +735,9 @@ private:
   std::deque<RequestItem> request_queue_;
   std::deque<PendingTrim> trim_queue_;
   std::deque<PendingLoraReload> lora_reload_queue_;
-  std::unordered_map<std::uint64_t, std::shared_ptr<std::atomic<bool>>>
-      cancellations_;
+  std::unordered_map<std::uint64_t, CancellationHandle> cancellations_;
   std::uint64_t next_request_id_ = 1;
+  std::uint64_t next_arrival_seq_ = 1;
   std::uint64_t active_request_id_ = 0;
   std::int32_t active_count_ = 0;
   bool accepting_ = true;
@@ -665,6 +798,10 @@ std::uint64_t Engine::submit(SubmitRequest request) {
 
 bool Engine::cancel(std::uint64_t request_id) {
   return impl_->cancel(request_id);
+}
+
+bool Engine::stop_generation(std::uint64_t request_id) {
+  return impl_->stop_generation(request_id);
 }
 
 std::vector<TokenEvent>

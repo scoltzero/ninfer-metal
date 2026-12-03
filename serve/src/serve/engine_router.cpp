@@ -11,6 +11,19 @@ namespace {
 
 std::atomic<std::uint64_t> g_speed_metric_update_seq{0};
 
+[[nodiscard]] bool is_terminal_event_kind(EventKind kind) noexcept {
+  switch (kind) {
+  case EventKind::tokens:
+  case EventKind::started:
+    return false;
+  case EventKind::finished:
+  case EventKind::aborted:
+  case EventKind::failed:
+    return true;
+  }
+  return true;
+}
+
 } // namespace
 
 struct RequestStream::State {
@@ -74,6 +87,13 @@ void RequestStream::cancel() {
   }
 }
 
+bool RequestStream::stop_generation() {
+  if (router_ != nullptr && request_id_ != 0) {
+    return router_->stop_generation(request_id_);
+  }
+  return false;
+}
+
 std::optional<TokenEvent> RequestStream::next_event() {
   if (terminal_delivered_ || state_ == nullptr) {
     return std::nullopt;
@@ -87,7 +107,7 @@ std::optional<TokenEvent> RequestStream::next_event() {
   }
   TokenEvent ev = std::move(state_->events.front());
   state_->events.pop_front();
-  if (ev.kind != EventKind::tokens) {
+  if (is_terminal_event_kind(ev.kind)) {
     terminal_delivered_ = true;
   }
   return ev;
@@ -111,7 +131,7 @@ RequestStream::next_event_for(std::chrono::milliseconds timeout,
   }
   out = std::move(state_->events.front());
   state_->events.pop_front();
-  if (out.kind != EventKind::tokens) {
+  if (is_terminal_event_kind(out.kind)) {
     terminal_delivered_ = true;
   }
   return PollStatus::Event;
@@ -199,6 +219,10 @@ RequestStream EngineRouter::submit(SubmitRequest request) {
 
 bool EngineRouter::cancel(std::uint64_t request_id) {
   return backend_->cancel(request_id);
+}
+
+bool EngineRouter::stop_generation(std::uint64_t request_id) {
+  return backend_->stop_generation(request_id);
 }
 
 void EngineRouter::unregister_stream(std::uint64_t request_id) {
@@ -367,7 +391,7 @@ void EngineRouter::dispatch_event(TokenEvent event) {
     state = it->second;
   }
 
-  bool trigger_cancel = false;
+  bool trigger_soft_stop = false;
   bool decremented = false;
   {
     std::lock_guard lock(state->mutex);
@@ -380,7 +404,9 @@ void EngineRouter::dispatch_event(TokenEvent event) {
           event.request_stats->prefix_restored_tokens;
     }
 
-    if (event.kind == EventKind::tokens) {
+    if (event.kind == EventKind::started) {
+      state->events.push_back(std::move(event));
+    } else if (event.kind == EventKind::tokens) {
       const auto now = std::chrono::steady_clock::now();
       if (!event.tokens.empty()) {
         if (!state->has_first_token) {
@@ -437,7 +463,7 @@ void EngineRouter::dispatch_event(TokenEvent event) {
             requests_succeeded_.fetch_add(1, std::memory_order_relaxed);
             decremented = true;
           }
-          trigger_cancel = true;
+          trigger_soft_stop = true;
           break;
         }
 
@@ -455,7 +481,7 @@ void EngineRouter::dispatch_event(TokenEvent event) {
         }
       }
 
-      if (!trigger_cancel && !ready.empty()) {
+      if (!trigger_soft_stop && !ready.empty()) {
         state->generated_tokens += ready.size();
         generated_tokens_total_.fetch_add(ready.size(),
                                           std::memory_order_relaxed);
@@ -501,6 +527,7 @@ void EngineRouter::dispatch_event(TokenEvent event) {
           requests_failed_.fetch_add(1, std::memory_order_relaxed);
           break;
         case EventKind::tokens:
+        case EventKind::started:
           break;
         }
       }
@@ -510,8 +537,8 @@ void EngineRouter::dispatch_event(TokenEvent event) {
     state->cv.notify_all();
   }
 
-  if (trigger_cancel) {
-    (void)backend_->cancel(event.request_id);
+  if (trigger_soft_stop) {
+    (void)backend_->stop_generation(event.request_id);
   }
   if (decremented) {
     notify_activity_changed();

@@ -39,6 +39,9 @@ public:
 
   [[nodiscard]] virtual std::uint64_t submit(SubmitRequest request) = 0;
   [[nodiscard]] virtual bool cancel(std::uint64_t request_id) = 0;
+  [[nodiscard]] virtual bool stop_generation(std::uint64_t request_id) {
+    return cancel(request_id);
+  }
   [[nodiscard]] virtual std::vector<TokenEvent>
   poll_events(std::chrono::microseconds max_wait) = 0;
   [[nodiscard]] virtual CapacityReport capacity() const = 0;
@@ -84,6 +87,10 @@ public:
 
   [[nodiscard]] bool cancel(std::uint64_t request_id) override {
     return engine_->cancel(request_id);
+  }
+
+  [[nodiscard]] bool stop_generation(std::uint64_t request_id) override {
+    return engine_->stop_generation(request_id);
   }
 
   [[nodiscard]] std::vector<TokenEvent>

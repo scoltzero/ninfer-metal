@@ -86,6 +86,7 @@ add_library(
   src/engine.cpp
   src/execution_contract.cpp
   src/fake_backend.cpp
+  src/gpu_arbiter.cpp
   src/hw_counters.mm
   src/kv_arch_adapter.cpp
   src/kv_page_pool.cpp

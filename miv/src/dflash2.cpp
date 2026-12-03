@@ -140,16 +140,24 @@ TargetDistribution target_distribution_from_topk(
     output.probabilities[ids[0]] = 1;
     return output;
   }
+  if (ids[0] >= vocabulary || !std::isfinite(scores[0]))
+    throw std::invalid_argument("target top-k value invalid");
   double total = 0;
-  std::vector<double> values(ids.size());
+  std::vector<double> values(ids.size(), 0.0);
   for (std::size_t i = 0; i < ids.size(); ++i) {
-    if (ids[i] >= vocabulary || !std::isfinite(scores[i]))
+    if (std::isnan(scores[i]) || scores[i] == INFINITY)
+      throw std::invalid_argument("target top-k value invalid");
+    if (scores[i] == -INFINITY && (ids[i] == 0xffffffffU || ids[i] < vocabulary))
+      continue;
+    if (ids[i] >= vocabulary)
       throw std::invalid_argument("target top-k value invalid");
     values[i] = std::exp((double(scores[i]) - scores[0]) / temperature);
     total += values[i];
   }
   double cumulative = 0;
   for (std::size_t i = 0; i < ids.size(); ++i) {
+    if (ids[i] >= vocabulary || values[i] == 0.0)
+      continue;
     output.probabilities[ids[i]] = float(values[i] / total);
     cumulative += values[i] / total;
     if (top_p < 1 && cumulative >= top_p)

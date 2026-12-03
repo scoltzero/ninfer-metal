@@ -779,6 +779,8 @@ void test_http_server_e2e() {
       auto sse = parse_sse_body(sse_res->body);
       check(sse.saw_done, "XML tool SSE missing [DONE]");
       bool saw_tool_delta = false;
+      std::string tool_name;
+      std::string tool_args;
       std::string finish_reason;
       for (const auto &c : sse.chunks) {
         if (c.at("choices").empty()) {
@@ -788,12 +790,13 @@ void test_http_server_e2e() {
         if (delta.contains("tool_calls")) {
           saw_tool_delta = true;
           const auto &tc = delta.at("tool_calls")[0];
-          check(tc.at("function").at("name") == "get_weather",
-                "XML SSE tool name mismatch");
-          auto a = Json::parse(
-              tc.at("function").at("arguments").get<std::string>());
-          check(a.at("city") == "Tokyo" && a.at("days") == 3,
-                "XML SSE tool args mismatch");
+          const auto &fn = tc.at("function");
+          if (fn.contains("name") && fn.at("name").is_string()) {
+            tool_name = fn.at("name").get<std::string>();
+          }
+          if (fn.contains("arguments") && fn.at("arguments").is_string()) {
+            tool_args += fn.at("arguments").get<std::string>();
+          }
         }
         if (!c.at("choices")[0].at("finish_reason").is_null()) {
           finish_reason =
@@ -801,6 +804,10 @@ void test_http_server_e2e() {
         }
       }
       check(saw_tool_delta, "XML tool SSE missing tool_calls delta");
+      check(tool_name == "get_weather", "XML SSE tool name mismatch");
+      auto a = Json::parse(tool_args);
+      check(a.at("city") == "Tokyo" && a.at("days") == 3,
+            "XML SSE tool args mismatch: " + tool_args);
       check(finish_reason == "tool_calls",
             "XML tool SSE finish_reason must be tool_calls");
 
@@ -2587,8 +2594,8 @@ void test_mivr5_sampling_defaults_and_validation() {
             "completions temperature=0.5 should default top_k=64");
     }
 
-    // 3) Explicit top_k=0 with temperature > 0 maps to 64; explicit top_k=16
-    //    is preserved; greedy temperature=0 keeps top_k=0; min_p=0 accepted.
+    // 3) Explicit top_k=0/-1 maps to unlimited (0); explicit top_k=16 is
+    //    preserved; greedy temperature=0 keeps top_k=0; min_p in [0,1] accepted.
     {
       Json req_zero = {
           {"model", "qwen-sampling-test"},
@@ -2600,8 +2607,21 @@ void test_mivr5_sampling_defaults_and_validation() {
       auto r1 = client.Post("/v1/chat/completions", req_zero.dump(),
                             "application/json");
       check(r1 && r1->status == 200, "temperature=0.8 top_k=0 must succeed");
-      check(backend->recorded().back().sampling.top_k == 64,
-            "temperature=0.8 top_k=0 must map to 64");
+      check(backend->recorded().back().sampling.top_k == 0,
+            "explicit top_k=0 must map to unlimited (0)");
+
+      Json req_neg1 = {
+          {"model", "qwen-sampling-test"},
+          {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+          {"temperature", 0.8},
+          {"top_k", -1},
+      };
+      auto r_neg1 = client.Post("/v1/chat/completions", req_neg1.dump(),
+                                "application/json");
+      check(r_neg1 && r_neg1->status == 200,
+            "temperature=0.8 top_k=-1 must succeed");
+      check(backend->recorded().back().sampling.top_k == 0,
+            "explicit top_k=-1 must map to unlimited (0)");
 
       Json req_16 = {
           {"model", "qwen-sampling-test"},
@@ -2627,51 +2647,82 @@ void test_mivr5_sampling_defaults_and_validation() {
             "greedy temperature=0 should keep top_k=0");
     }
 
-    // 4) Unsupported min_p > 0 and top_k > 64 must be rejected with HTTP 400
-    //    at the HTTP layer before backend submission.
-    const std::size_t count_before = backend->recorded().size();
+    // 4) Native min_p > 0, top_k in [1, 256], and top_k > 256 clamping -> 200 OK;
+    //    out-of-range min_p / top_k < -1 must still be rejected with HTTP 400.
     {
-      Json bad_min_p = {
+      Json ok_min_p = {
           {"model", "qwen-sampling-test"},
           {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+          {"temperature", 0.7},
           {"min_p", 0.05},
       };
-      auto r = client.Post("/v1/chat/completions", bad_min_p.dump(),
+      auto r = client.Post("/v1/chat/completions", ok_min_p.dump(),
                            "application/json");
-      check(r && r->status == 400, "chat min_p=0.05 must return HTTP 400");
-      check(Json::parse(r->body).at("error").at("type") ==
-                "invalid_request_error",
-            "chat min_p=0.05 error type mismatch");
+      check(r && r->status == 200, "chat min_p=0.05 must return HTTP 200");
+      check(std::abs(backend->recorded().back().sampling.min_p - 0.05F) < 1e-5F &&
+                backend->recorded().back().sampling.top_k == 0,
+            "chat min_p=0.05 should preserve min_p and default top_k=0");
 
-      Json bad_min_p_cmpl = {
+      Json ok_min_p_cmpl = {
           {"model", "qwen-sampling-test"},
           {"prompt", Json::array({300})},
           {"min_p", 0.1},
       };
-      auto r2 = client.Post("/v1/completions", bad_min_p_cmpl.dump(),
+      auto r2 = client.Post("/v1/completions", ok_min_p_cmpl.dump(),
                             "application/json");
-      check(r2 && r2->status == 400,
-            "completions min_p=0.1 must return HTTP 400");
+      check(r2 && r2->status == 200,
+            "completions min_p=0.1 must return HTTP 200");
+      check(std::abs(backend->recorded().back().sampling.min_p - 0.1F) < 1e-5F,
+            "completions min_p=0.1 mismatch");
 
-      Json bad_top_k = {
+      Json ok_top_k_65 = {
           {"model", "qwen-sampling-test"},
           {"messages", {{{"role", "user"}, {"content", "hi"}}}},
           {"temperature", 0.7},
           {"top_k", 65},
       };
-      auto r3 = client.Post("/v1/chat/completions", bad_top_k.dump(),
+      auto r3 = client.Post("/v1/chat/completions", ok_top_k_65.dump(),
                             "application/json");
-      check(r3 && r3->status == 400, "chat top_k=65 must return HTTP 400");
+      check(r3 && r3->status == 200 &&
+                backend->recorded().back().sampling.top_k == 65,
+            "chat top_k=65 must return HTTP 200 and preserve 65");
 
-      Json bad_top_k_cmpl = {
+      Json clamped_top_k = {
           {"model", "qwen-sampling-test"},
           {"prompt", Json::array({300})},
-          {"top_k", 128},
+          {"temperature", 0.7},
+          {"top_k", 500},
       };
-      auto r4 = client.Post("/v1/completions", bad_top_k_cmpl.dump(),
+      auto r4 = client.Post("/v1/completions", clamped_top_k.dump(),
                             "application/json");
-      check(r4 && r4->status == 400,
-            "completions top_k=128 must return HTTP 400");
+      check(r4 && r4->status == 200 &&
+                r4->get_header_value("X-MIV-Clamped-Top-K") == "256" &&
+                backend->recorded().back().sampling.top_k == 256,
+            "completions top_k=500 must clamp to 256 with X-MIV-Clamped-Top-K");
+    }
+
+    const std::size_t count_before = backend->recorded().size();
+    {
+      Json bad_min_p = {
+          {"model", "qwen-sampling-test"},
+          {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+          {"min_p", 1.5},
+      };
+      auto r = client.Post("/v1/chat/completions", bad_min_p.dump(),
+                           "application/json");
+      check(r && r->status == 400, "chat min_p=1.5 must return HTTP 400");
+      check(Json::parse(r->body).at("error").at("type") ==
+                "invalid_request_error",
+            "chat min_p=1.5 error type mismatch");
+
+      Json bad_top_k = {
+          {"model", "qwen-sampling-test"},
+          {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+          {"top_k", -2},
+      };
+      auto r2 = client.Post("/v1/chat/completions", bad_top_k.dump(),
+                            "application/json");
+      check(r2 && r2->status == 400, "chat top_k=-2 must return HTTP 400");
     }
     check(backend->recorded().size() == count_before,
           "invalid sampling requests must not reach backend->submit");
@@ -6917,17 +6968,20 @@ void test_thinking_capabilities_and_reasoning_effort_e2e() {
               "Qwen3.8 capabilities.thinking.reasoning_effort mismatch: " + re.dump());
       };
       auto check_qwen36_meta = [](const Json &m) {
-        check(m.at("reasoning_efforts") == Json::array(),
-              "Qwen3.6 reasoning_efforts must be empty: " + m.dump());
+        check(m.at("reasoning_efforts") ==
+                  Json::array({"low", "medium", "high", "xhigh"}),
+              "Qwen3.6 BudgetSynthesized reasoning_efforts mismatch: " + m.dump());
         const auto &th = m.at("capabilities").at("thinking");
         check(th.at("supported") == true &&
+                  th.at("mode") == "budget_synthesized" &&
                   th.at("default_enabled") == true &&
                   th.at("supports_thinking_budget") == true,
               "Qwen3.6 capabilities.thinking mismatch: " + th.dump());
         const auto &re = th.at("reasoning_effort");
-        check(re.at("supported") == false &&
-                  re.at("levels") == Json::array() &&
-                  re.at("default").is_null(),
+        check(re.at("supported") == true &&
+                  re.at("levels") ==
+                      Json::array({"low", "medium", "high", "xhigh"}) &&
+                  re.at("default") == "xhigh",
               "Qwen3.6 capabilities.thinking.reasoning_effort mismatch: " + re.dump());
       };
 
@@ -6943,7 +6997,8 @@ void test_thinking_capabilities_and_reasoning_effort_e2e() {
       {
         const auto &th35 = by_id.at("qwen35-off-test").at("capabilities").at("thinking");
         check(th35.at("supported") == true && th35.at("default_enabled") == false &&
-                  th35.at("reasoning_effort").at("supported") == false,
+                  th35.at("mode") == "budget_synthesized" &&
+                  th35.at("reasoning_effort").at("supported") == true,
               "Qwen3.5 default-off thinking capabilities mismatch: " + th35.dump());
       }
 
@@ -7062,7 +7117,7 @@ void test_thinking_capabilities_and_reasoning_effort_e2e() {
               "thinking.budget_tokens did not propagate ThinkingBudget");
       }
 
-      // Qwen3.6 with reasoning_effort="high" -> safely erased, HTTP 200
+      // Qwen3.6 with reasoning_effort="high" -> BudgetSynthesized budget=16384, prompt unchanged, HTTP 200
       {
         const Json req = {{"model", "qwen36-test"}, {"messages", base_msgs},
                           {"max_tokens", 16}, {"reasoning_effort", "high"}};
@@ -7071,7 +7126,10 @@ void test_thinking_capabilities_and_reasoning_effort_e2e() {
               "Qwen3.6 reasoning_effort=high failed: " +
                   (res ? std::to_string(res->status) + " " + res->body : "no response"));
         check(qwen36_backend->last_prompt_text().ends_with("<think>\n"),
-              "Qwen3.6 should keep default thinking enabled when reasoning_effort is unsupported");
+              "Qwen3.6 should keep default thinking enabled with BudgetSynthesized effort");
+        const auto budget = qwen36_backend->last_thinking_budget();
+        check(budget.has_value() && budget->budget == 16384,
+              "Qwen3.6 BudgetSynthesized effort=high should set thinking_budget=16384");
       }
     }
 
@@ -7161,6 +7219,184 @@ void test_thinking_capabilities_and_reasoning_effort_e2e() {
   }
 }
 
+void test_responses_context_media_and_models_e2e() {
+  auto assets = build_synthetic_assets();
+  auto backend = std::make_shared<RecordingServeBackend>();
+  auto router = std::make_shared<EngineRouter>(backend, assets.eos_ids);
+
+  ServeConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.model_id = "qwen-protocol-e2e";
+  config.max_concurrency = 4;
+  config.max_context = 128;
+
+  ServeHttpServer server(config, router, assets.tokenizer, assets.chat_template);
+  const int port = server.bind();
+  check(port > 0, "protocol E2E server bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) server_thread.join();
+    router->stop();
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // 1) /v1/models honest capability exposure & window metadata
+    {
+      auto r = client.Get("/v1/models");
+      check(r && r->status == 200, "GET /v1/models failed");
+      const auto m = Json::parse(r->body).at("data").at(0);
+      check(m.at("context_length") == 128 && m.at("context_window") == 128 &&
+                m.at("max_output_tokens").get<int>() > 0,
+            "/v1/models context/output fields mismatch: " + m.dump());
+      const auto &caps = m.at("capabilities");
+      check(caps.at("structured_output") == false &&
+                caps.at("json_object_best_effort") == true &&
+                caps.at("stateful_responses") == true,
+            "/v1/models capabilities mismatch: " + caps.dump());
+    }
+
+    // 2) /v1/responses + previous_response_id + input_tokens + GET/DELETE
+    {
+      Json turn1 = {
+          {"model", "qwen-protocol-e2e"},
+          {"input", "hello"},
+          {"max_output_tokens", 16},
+      };
+      auto r1 = client.Post("/v1/responses", turn1.dump(), "application/json");
+      check(r1 && r1->status == 200,
+            "POST /v1/responses turn1 failed: " +
+                (r1 ? std::to_string(r1->status) + " " + r1->body : "null"));
+      const auto b1 = Json::parse(r1->body);
+      const std::string id1 = b1.at("id").get<std::string>();
+      check(id1.starts_with("resp_") && b1.at("status") == "completed",
+            "turn1 response shape mismatch: " + b1.dump());
+
+      Json turn2 = {
+          {"model", "qwen-protocol-e2e"},
+          {"previous_response_id", id1},
+          {"input", "next turn"},
+          {"max_output_tokens", 16},
+      };
+      auto r2 = client.Post("/v1/responses", turn2.dump(), "application/json");
+      check(r2 && r2->status == 200,
+            "POST /v1/responses turn2 failed: " +
+                (r2 ? std::to_string(r2->status) + " " + r2->body : "null"));
+      const auto b2 = Json::parse(r2->body);
+      check(b2.at("previous_response_id") == id1,
+            "turn2 previous_response_id mismatch: " + b2.dump());
+
+      auto cnt = client.Post("/v1/responses/input_tokens", turn2.dump(),
+                             "application/json");
+      check(cnt && cnt->status == 200 &&
+                Json::parse(cnt->body).at("input_tokens").get<std::size_t>() > 0,
+            "POST /v1/responses/input_tokens failed");
+
+      auto g1 = client.Get("/v1/responses/" + id1);
+      check(g1 && g1->status == 200 && Json::parse(g1->body).at("id") == id1,
+            "GET /v1/responses/{id} failed");
+
+      auto d1 = client.Delete("/v1/responses/" + id1);
+      check(d1 && d1->status == 200, "DELETE /v1/responses/{id} failed");
+      auto g_gone = client.Get("/v1/responses/" + id1);
+      check(g_gone && g_gone->status == 404,
+            "deleted response must return 404");
+    }
+
+    // 3) Context clamping (X-MIV-Clamped-Max-Tokens) & context_length_exceeded
+    {
+      Json clamp_req = {
+          {"model", "qwen-protocol-e2e"},
+          {"messages", {{{"role", "user"}, {"content", "short"}}}},
+          {"max_tokens", 9999},
+      };
+      auto rc = client.Post("/v1/chat/completions", clamp_req.dump(),
+                            "application/json");
+      check(rc && rc->status == 200 &&
+                !rc->get_header_value("X-MIV-Clamped-Max-Tokens").empty(),
+            "oversized max_tokens should clamp with X-MIV-Clamped-Max-Tokens");
+
+      const std::string huge(200, 'a');
+      Json overflow_req = {
+          {"model", "qwen-protocol-e2e"},
+          {"messages", {{{"role", "user"}, {"content", huge}}}},
+          {"max_tokens", 8},
+      };
+      auto ro = client.Post("/v1/chat/completions", overflow_req.dump(),
+                            "application/json");
+      check(ro && ro->status == 400, "prompt overflow must return HTTP 400");
+      const auto err_oai = Json::parse(ro->body).at("error");
+      check(err_oai.at("code") == "context_length_exceeded" &&
+                err_oai.at("param") == "messages",
+            "OpenAI overflow error mismatch: " + err_oai.dump());
+
+      auto ra = client.Post("/v1/messages", overflow_req.dump(),
+                            "application/json");
+      check(ra && ra->status == 400 &&
+                ra->body.find("prompt is too long:") != std::string::npos,
+            "Anthropic overflow error mismatch: " + (ra ? ra->body : "null"));
+    }
+
+    // 4) Historical media stripping (200 + X-MIV-Media-Stripped) vs active-turn 400
+    {
+      Json hist_media = {
+          {"model", "qwen-protocol-e2e"},
+          {"max_tokens", 8},
+          {"messages",
+           Json::array({
+               {{"role", "user"},
+                {"content",
+                 Json::array({{{"type", "text"}, {"text", "old"}},
+                              {{"type", "image_url"},
+                               {"image_url", {{"url", "https://x/a.png"}}}}})}},
+               {{"role", "assistant"}, {"content", "noted"}},
+               {{"role", "user"}, {"content", "next question"}},
+           })},
+      };
+      auto rh = client.Post("/v1/chat/completions", hist_media.dump(),
+                            "application/json");
+      check(rh && rh->status == 200 &&
+                rh->get_header_value("X-MIV-Media-Stripped") == "1",
+            "historical media must be stripped with X-MIV-Media-Stripped: 1");
+
+      Json strict_so = {
+          {"model", "qwen-protocol-e2e"},
+          {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+          {"response_format",
+           {{"type", "json_schema"},
+            {"json_schema",
+             {{"name", "x"}, {"strict", true}, {"schema", {{"type", "object"}}}}}}},
+      };
+      auto rs = client.Post("/v1/chat/completions", strict_so.dump(),
+                            "application/json");
+      check(rs && rs->status == 400 &&
+                Json::parse(rs->body).at("error").at("code") ==
+                    "structured_output_not_supported",
+            "strict json_schema must return 400 structured_output_not_supported");
+
+      Json best_so = {
+          {"model", "qwen-protocol-e2e"},
+          {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+          {"response_format", {{"type", "json_object"}}},
+      };
+      auto rb = client.Post("/v1/chat/completions", best_so.dump(),
+                            "application/json");
+      check(rb && rb->status == 200 &&
+                rb->get_header_value("X-MIV-Structured-Output-Mode") ==
+                    "best_effort_unconstrained",
+            "json_object should succeed with best_effort_unconstrained header");
+    }
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -7215,8 +7451,13 @@ int main(int argc, char **argv) {
                  "metrics (prefix-cached subtraction + zero idle drift)\n";
 
     test_mivr5_sampling_defaults_and_validation();
-    std::cout << "[serve_e2e] PASS: MIVR-5 OpenAI temperature>0 default "
-                 "top_k=64 & min_p/top_k HTTP 400 validation\n";
+    std::cout << "[serve_e2e] PASS: MIVR-5 OpenAI sampling defaults, native "
+                 "min_p/top_k, X-MIV-Clamped-Top-K & HTTP 400 validation\n";
+
+    test_responses_context_media_and_models_e2e();
+    std::cout << "[serve_e2e] PASS: /v1/responses previous_response_id, "
+                 "context_length_exceeded/clamping, historical media strip, "
+                 "structured_output guard & /v1/models metadata\n";
 
     test_streaming_backend_failure_sse();
     std::cout << "[serve_e2e] PASS: Streaming SSE backend failure error events "

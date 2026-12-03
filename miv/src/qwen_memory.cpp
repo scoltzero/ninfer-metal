@@ -200,7 +200,7 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
       tensor("ple_value", h);
       const U64 heads =
           multiply(positive(c.ngram_size - 1), positive(c.heads_per_ngram));
-      const U64 ring = (c.ple_conv_kernel_size - 1ULL) * c.ngram_size + 8;
+      const U64 ring = (c.ple_conv_kernel_size - 1ULL) * c.ngram_size + 32;
       for (const auto layer : c.ple_layer_ids) {
         const auto pre = "ple." + std::to_string(layer) + ".";
         tensor(pre + "indices", heads, 0, 8);
@@ -320,8 +320,8 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
   tensor("last_logits", v, 1);
   tensor("sampled", 1, 1, position_sampling ? 8 : 4);
   if (position_sampling) {
-    tensor("position_sample_ids", 64, 1, 4);
-    tensor("position_sample_scores", 64, 1, 4);
+    tensor("position_sample_ids", kMaxGpuTopK, 1, 4);
+    tensor("position_sample_scores", kMaxGpuTopK, 1, 4);
   }
   if (feature_count)
     tensor("features", multiply(h, feature_count));

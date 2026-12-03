@@ -1563,16 +1563,18 @@ public:
     }
 
     if (!shared_primary_) {
+      constexpr U64 kPackedSampVecBytes = 8ULL * U64(kMaxGpuTopK) * 4ULL;
       auto ps_parts =
           std::make_unique<MetalBuffer>(context.make_private_buffer(8192U));
       auto ps_meta = std::make_unique<MetalBuffer>(context.make_buffer(64U));
-      auto ps_ids = std::make_unique<MetalBuffer>(context.make_buffer(2048U));
+      auto ps_ids =
+          std::make_unique<MetalBuffer>(context.make_buffer(kPackedSampVecBytes));
       auto ps_scores =
-          std::make_unique<MetalBuffer>(context.make_buffer(2048U));
+          std::make_unique<MetalBuffer>(context.make_buffer(kPackedSampVecBytes));
       packed_samp_parts = Ref{ps_parts.get(), 0, 8192U};
       packed_samp_meta = Ref{ps_meta.get(), 0, 64U};
-      packed_samp_ids = Ref{ps_ids.get(), 0, 2048U};
-      packed_samp_scores = Ref{ps_scores.get(), 0, 2048U};
+      packed_samp_ids = Ref{ps_ids.get(), 0, kPackedSampVecBytes};
+      packed_samp_scores = Ref{ps_scores.get(), 0, kPackedSampVecBytes};
       track_extra_workspace("packed_samp_parts", *ps_parts);
       track_extra_workspace("packed_samp_meta", *ps_meta);
       track_extra_workspace("packed_samp_ids", *ps_ids);
@@ -2216,6 +2218,10 @@ public:
 
     ensure_bypass_scratch();
     rebuild_profiles();
+    if (shared_primary_ != nullptr && shared_primary_->impl_) {
+      std::scoped_lock lock(shared_primary_->impl_->shared_secondaries_mu_);
+      shared_primary_->impl_->shared_secondaries_.push_back(this);
+    }
 
     ExecutionIdentityFields base_fields{
         {"source", std::string(execution_source_id())},
@@ -2291,6 +2297,14 @@ public:
     if (this->moe_override && !moe_override_matched)
       throw std::invalid_argument(
           "MoE A/B override key matches no weight/profile");
+  }
+
+  ~Impl() {
+    if (shared_primary_ != nullptr && shared_primary_->impl_) {
+      std::scoped_lock lock(shared_primary_->impl_->shared_secondaries_mu_);
+      auto &sec = shared_primary_->impl_->shared_secondaries_;
+      sec.erase(std::remove(sec.begin(), sec.end(), this), sec.end());
+    }
   }
 
   void ensure_bypass_scratch() {
@@ -2636,6 +2650,7 @@ public:
         }
       }
     }
+    init_uma_checkpoint_copy_plans();
   }
 
   Ref allocate(std::string_view name) {
@@ -8645,28 +8660,35 @@ public:
       std::vector<std::pair<U64, U32>> *pos_patches_out = nullptr,
       Ref table_override = {},
       std::vector<std::pair<U64, U32>> *active_kv_patches_out = nullptr,
-      Ref tail_q_ring_override = {}, Ref rope_yarn_table_override = {}) {
+      Ref tail_q_ring_override = {}, Ref rope_yarn_table_override = {},
+      const Impl *state_owner = nullptr) {
     const U32 t = explicit_t.value_or(e.profile.capacity);
+    const Impl &so = state_owner ? *state_owner : *this;
+    const Block &state_block =
+        state_owner ? state_owner->blocks.at(block.layer_index) : block;
+    const KvPagePool *slot_pool =
+        state_owner ? state_owner->page_pool.get() : page_pool.get();
     const Ref x_in = norm_in_override.buffer ? norm_in_override : norm;
     const Ref y_out = delta_out_override.buffer ? delta_out_override : delta;
-    const Ref latent_cache = cache_override.buffer ? cache_override : block.state0;
+    const Ref latent_cache =
+        cache_override.buffer ? cache_override : state_block.state0;
     const Ref tail_q_ring_ref = tail_q_ring_override.buffer
                                     ? tail_q_ring_override
-                                    : block.kv_tail_q_ring;
+                                    : state_block.kv_tail_q_ring;
     const Ref mla_yarn_ref = rope_yarn_table_override.buffer
                                  ? rope_yarn_table_override
-                                 : rope_yarn_table_ref_;
+                                 : so.rope_yarn_table_ref_;
     const bool use_mla_yarn =
-        rope_yarn_enabled_ && (mla_yarn_ref.buffer != nullptr);
+        so.rope_yarn_enabled_ && (mla_yarn_ref.buffer != nullptr);
     const bool use_paged_mla =
-        mla_paged_active_ &&
-        (table_override.buffer != nullptr || page_pool != nullptr);
+        so.mla_paged_active_ &&
+        (table_override.buffer != nullptr || slot_pool != nullptr);
     const Ref mla_table_ref =
         use_paged_mla
             ? (table_override.buffer
                    ? table_override
-                   : Ref{&page_pool->table_buffer(), 0,
-                         page_pool->table_buffer().size()})
+                   : Ref{&slot_pool->table_buffer(), 0,
+                         slot_pool->table_buffer().size()})
             : Ref{};
     auto *mla_kv_patches =
         (use_paged_mla && active_kv_patches_out != nullptr)
@@ -10376,15 +10398,16 @@ public:
                   layer_fuse ? std::optional<U32>{2U * layer_index}
                              : std::optional<U32>{},
                   layer_w4a8, attn_route_override, layer_w4a4,
-                  custom_active_kv_pos);
+                  custom_active_kv_pos, state_owner);
       else if (block.type == LayerType::mla_attention)
         mla_attention(e, block, layer_w4a8, layer_w4a4, {},
-                      layer_fuse ? &pending_sq_slot : nullptr);
+                      layer_fuse ? &pending_sq_slot : nullptr, {}, {}, {},
+                      nullptr, {}, nullptr, {}, {}, state_owner);
       else
         gdn(e, block, verify, in_f16, layer_fuse ? &pending_sq_slot : nullptr,
             layer_fuse ? std::optional<U32>{2U * layer_index}
                        : std::optional<U32>{},
-            layer_w4a8, layer_w4a4);
+            layer_w4a8, layer_w4a4, state_owner);
       e.begin_stage("layer." + std::to_string(layer_index) + ".mlp");
       e.mark_sublayer("rmsnorm_a8", U16(layer_index));
       if (!pending_sq_slot.has_value()) {
@@ -14060,60 +14083,177 @@ public:
     return packed_cache_.front();
   }
 
-  struct Qwen4DelegatedKey {
+  [[nodiscard]] bool valid_sampling_options(const GpuSamplingOptions &s,
+                                            bool is_verify) const noexcept {
+    const U32 max_tk =
+        (is_verify && sampling_contract == SamplingContract::LegacyRejectionV1)
+            ? kMaxLegacyVerifyTopK
+            : kMaxGpuTopK;
+    if (s.contract != sampling_contract || s.top_k > max_tk)
+      return false;
+    if (is_verify && sampling_contract == SamplingContract::LegacyRejectionV1 &&
+        s.temperature > 0.0F && s.top_k == 0U)
+      return false;
+    if (!std::isfinite(s.temperature) || s.temperature < 0.0F)
+      return false;
+    if (!std::isfinite(s.top_p) || s.top_p < 0.0F || s.top_p > 1.0F)
+      return false;
+    if (!std::isfinite(s.min_p) || s.min_p < 0.0F || s.min_p > 1.0F)
+      return false;
+    return true;
+  }
+
+  [[nodiscard]] U32 resolve_position_sampled_token(
+      U32 gpu_tok, U32 flag, const GpuSamplingOptions &sampling, U64 sample_pos,
+      const MetalBuffer *ids_buf, U64 ids_byte_offset,
+      const MetalBuffer *scores_buf, U64 scores_byte_offset, Ref logits_row_ref,
+      U64 &io_host_read_bytes, U32 *io_compact_fallbacks = nullptr) const {
+    if (flag & 2U)
+      throw std::runtime_error("nonfinite position target logits");
+    if ((flag & 4U) && logits_row_ref.buffer != nullptr &&
+        logits_row_ref.bytes >= mul(U64(v), 2ULL)) {
+      const auto raw =
+          logits_row_ref.buffer->read(logits_row_ref.offset, mul(U64(v), 2ULL));
+      std::vector<U32> ids(v);
+      std::vector<float> scores(v);
+      for (U32 i = 0U; i < v; ++i) {
+        std::uint16_t code = 0U;
+        std::memcpy(&code, raw.data() + U64(i) * 2ULL, 2);
+        ids[i] = i;
+        scores[i] = std::bit_cast<float>(U32(code) << 16U);
+      }
+      io_host_read_bytes += raw.size();
+      if (io_compact_fallbacks)
+        *io_compact_fallbacks += 1U;
+      return position_sample_candidates(ids, scores,
+                                        {.seed = sampling.seed,
+                                         .position = sample_pos,
+                                         .top_k = sampling.top_k,
+                                         .temperature = sampling.temperature,
+                                         .top_p = sampling.top_p,
+                                         .min_p = sampling.min_p});
+    }
+    if (flag & (1U | 4U)) {
+      const U32 exported = (flag & 1U) ? (flag >> 8U) : 0U;
+      const U32 eff_k =
+          std::min<U32>(kMaxGpuTopK, sampling.top_k == 0U ? v : sampling.top_k);
+      const U32 cand_k =
+          exported ? std::min<U32>(exported, kMaxGpuTopK) : eff_k;
+      if (cand_k == 0U)
+        return gpu_tok;
+      auto ib = ids_buf->read(ids_byte_offset, U64(cand_k) * 4ULL);
+      auto sb = scores_buf->read(scores_byte_offset, U64(cand_k) * 4ULL);
+      std::vector<U32> raw_ids(cand_k);
+      std::vector<float> raw_scores(cand_k);
+      std::memcpy(raw_ids.data(), ib.data(), ib.size());
+      std::memcpy(raw_scores.data(), sb.data(), sb.size());
+      std::vector<U32> ids;
+      std::vector<float> scores;
+      ids.reserve(cand_k);
+      scores.reserve(cand_k);
+      for (U32 i = 0U; i < cand_k; ++i) {
+        if (raw_ids[i] < v && std::isfinite(raw_scores[i])) {
+          ids.push_back(raw_ids[i]);
+          scores.push_back(raw_scores[i]);
+        }
+      }
+      io_host_read_bytes += ib.size() + sb.size();
+      if (io_compact_fallbacks)
+        *io_compact_fallbacks += 1U;
+      if (ids.empty())
+        return gpu_tok;
+      const U32 sub_tk =
+          (sampling.top_k > U32(ids.size())) ? U32(ids.size()) : sampling.top_k;
+      return position_sample_candidates(ids, scores,
+                                        {.seed = sampling.seed,
+                                         .position = sample_pos,
+                                         .top_k = sub_tk,
+                                         .temperature = sampling.temperature,
+                                         .top_p = sampling.top_p,
+                                         .min_p = sampling.min_p});
+    }
+    return gpu_tok;
+  }
+
+  struct DelegatedPrefillKey {
     U64 slot_owner_id = 0;
     U32 capacity = 0;
+    U32 context_envelope = 0;
+    ChunkAttentionRoute attn_route = ChunkAttentionRoute::ExactNax;
     bool trunk_only = false;
-    bool operator==(const Qwen4DelegatedKey &) const = default;
+    bool operator==(const DelegatedPrefillKey &) const = default;
   };
-  struct CachedQwen4DelegatedProfile {
-    Qwen4DelegatedKey key;
+  struct CachedDelegatedPrefillProfile {
+    DelegatedPrefillKey key;
     Profile profile;
   };
 
-  Profile &acquire_qwen4_delegated_profile(const Impl &slot, U32 cap,
-                                           bool trunk_only) {
-    const Qwen4DelegatedKey key{slot.owner_id, cap, trunk_only};
+  Profile &acquire_delegated_prefill_profile(const Impl &slot, U32 count,
+                                             U32 active_start_pos,
+                                             bool trunk_only) {
+    const U32 cap = select_forward_bucket_capacity(count, slot.max_context);
+    const U32 end_pos = active_start_pos + count;
+    const bool needs_lc = needs_long_ctx_prefill_profile(count, active_start_pos);
+    const U32 env = needs_lc
+                        ? std::min(select_long_ctx_envelope(end_pos),
+                                   slot.effective_kv_capacity_tokens())
+                        : 0U;
+    const ChunkAttentionRoute route =
+        needs_lc ? select_chunk_attention_route(count, active_start_pos)
+                 : ChunkAttentionRoute::ExactNax;
+    const DelegatedPrefillKey key{slot.owner_id, cap, env, route, trunk_only};
     for (auto it = qwen4_delegated_cache_.begin();
          it != qwen4_delegated_cache_.end(); ++it) {
       if (it->key == key) {
         if (it != qwen4_delegated_cache_.begin()) {
-          CachedQwen4DelegatedProfile hit = std::move(*it);
+          CachedDelegatedPrefillProfile hit = std::move(*it);
           qwen4_delegated_cache_.erase(it);
           qwen4_delegated_cache_.push_front(std::move(hit));
         }
         return qwen4_delegated_cache_.front().profile;
       }
     }
-    if (qwen4_delegated_cache_.size() >= 32U) {
+    if (context.warmup_sealed()) {
+      for (auto &entry : qwen4_delegated_cache_) {
+        if (entry.key.slot_owner_id == slot.owner_id &&
+            entry.key.trunk_only == trunk_only &&
+            entry.key.attn_route == route && entry.key.capacity >= count &&
+            (entry.key.context_envelope == 0U ||
+             entry.key.context_envelope >= end_pos)) {
+          return entry.profile;
+        }
+      }
+    }
+    if (qwen4_delegated_cache_.size() >= 64U) {
       qwen4_delegated_cache_.pop_back();
     }
-    Profile prof = compile(cap, /*verify=*/false, /*split=*/false,
-                           /*context_envelope=*/0U, /*defer_sample=*/false,
-                           /*custom_sampled=*/{}, /*custom_attn_pos=*/{},
-                           /*feed_next_token=*/{},
-                           ".q4del.s" + std::to_string(slot.owner_id),
-                           trunk_only, /*custom_token_ids=*/{},
-                           /*attn_route_override=*/std::nullopt,
-                           /*custom_active_kv_pos=*/{}, &slot);
+    Profile prof = compile(
+        cap, /*verify=*/false, /*split=*/false,
+        /*context_envelope=*/env, /*defer_sample=*/false,
+        /*custom_sampled=*/{}, /*custom_attn_pos=*/{},
+        /*feed_next_token=*/{}, ".del.s" + std::to_string(slot.owner_id),
+        trunk_only, /*custom_token_ids=*/{},
+        needs_lc ? std::optional<ChunkAttentionRoute>{route} : std::nullopt,
+        /*custom_active_kv_pos=*/{}, &slot);
     ensure_profile_icb(context, prof);
     qwen4_delegated_cache_.push_front(
-        CachedQwen4DelegatedProfile{key, std::move(prof)});
+        CachedDelegatedPrefillProfile{key, std::move(prof)});
     return qwen4_delegated_cache_.front().profile;
   }
 
   QwenForwardResult
-  execute_qwen4_delegated_prefill(QwenForward &secondary_slot,
-                                  std::span<const U32> tokens,
-                                  const GpuSamplingOptions &sampling,
-                                  bool use_icb, bool trunk_only) {
+  execute_delegated_prefill_unified(QwenForward &secondary_slot,
+                                    std::span<const U32> tokens,
+                                    const GpuSamplingOptions &sampling,
+                                    bool use_icb, bool trunk_only) {
     if (shared_primary_ != nullptr) {
-      return shared_primary_->impl_->execute_qwen4_delegated_prefill(
+      return shared_primary_->impl_->execute_delegated_prefill_unified(
           secondary_slot, tokens, sampling, use_icb, trunk_only);
     }
-    require_no_async_in_flight("execute_qwen4_delegated_prefill");
+    ensure_kv_awake();
+    require_no_async_in_flight("execute_delegated_prefill");
     auto &sp = *secondary_slot.impl_;
-    sp.require_no_async_in_flight("execute_qwen4_delegated_prefill");
+    sp.require_no_async_in_flight("execute_delegated_prefill");
     execution_started = true;
     sp.execution_started = true;
     if (sp.pending_verify)
@@ -14125,12 +14265,7 @@ public:
       throw std::invalid_argument(
           "Qwen delegated prefill token/context request invalid");
     }
-    if (!trunk_only &&
-        (sampling.contract != sp.sampling_contract || sampling.top_k > 64U ||
-         (sampling.temperature > 0.0F && sampling.top_k == 0U) ||
-         sampling.temperature < 0.0F || !std::isfinite(sampling.temperature) ||
-         !std::isfinite(sampling.top_p) || sampling.top_p < 0.0F ||
-         sampling.top_p > 1.0F)) {
+    if (!trunk_only && !sp.valid_sampling_options(sampling, /*is_verify=*/false)) {
       throw std::invalid_argument("Qwen delegated prefill sampling invalid");
     }
     if (sp.shared_contract_identity != shared_contract_identity) {
@@ -14141,8 +14276,8 @@ public:
     const U32 count = U32(tokens.size());
     const U32 start_pos = sp.next_position;
     const U32 active_start_pos = sp.current_active_kv_tokens();
-    const U32 cap = select_forward_bucket_capacity(count, sp.max_context);
-    auto &profile = acquire_qwen4_delegated_profile(sp, cap, trunk_only);
+    auto &profile = acquire_delegated_prefill_profile(
+        sp, count, active_start_pos, trunk_only);
 
     auto *slot_pool = sp.page_pool.get();
     if (slot_pool && slot_pool->tokens() != sp.next_position)
@@ -14194,7 +14329,8 @@ public:
                                       .position = U64(start_pos) + count,
                                       .top_k = sampling.top_k,
                                       .temperature = sampling.temperature,
-                                      .top_p = sampling.top_p};
+                                      .top_p = sampling.top_p,
+                                      .min_p = sampling.min_p};
         std::memcpy(profile.parameter_data.data() + profile.sampling_offset,
                     &row, sizeof(row));
       } else {
@@ -14204,7 +14340,9 @@ public:
                                   sampling.top_p,
                                   sampling.seed,
                                   sampling.stream,
-                                  U32(start_pos + count - 1U)};
+                                  U64(start_pos + count - 1U),
+                                  sampling.min_p,
+                                  0U};
         std::memcpy(profile.parameter_data.data() + profile.sampling_offset,
                     &params, sizeof(params));
       }
@@ -14232,24 +14370,10 @@ public:
       if (sampling_contract == SamplingContract::PositionCoupledV1) {
         U32 flag = 0;
         std::memcpy(&flag, token.data() + 4, 4);
-        if (flag & 2)
-          throw std::runtime_error("nonfinite position target logits");
-        if (flag & 1) {
-          auto ib = position_ids.buffer->read(0, U64(sampling.top_k) * 4);
-          auto sb = position_scores.buffer->read(0, U64(sampling.top_k) * 4);
-          std::vector<U32> ids(sampling.top_k);
-          std::vector<float> scores(sampling.top_k);
-          std::memcpy(ids.data(), ib.data(), ib.size());
-          std::memcpy(scores.data(), sb.data(), sb.size());
-          result.token = position_sample_candidates(
-              ids, scores,
-              {.seed = sampling.seed,
-               .position = U64(start_pos) + count,
-               .top_k = sampling.top_k,
-               .temperature = sampling.temperature,
-               .top_p = sampling.top_p});
-          result.host_read_bytes += ib.size() + sb.size();
-        }
+        result.token = resolve_position_sampled_token(
+            result.token, flag, sampling, U64(start_pos) + count,
+            position_ids.buffer, 0ULL, position_scores.buffer, 0ULL,
+            Ref{sp.logits.buffer, 0, mul(v, 2)}, result.host_read_bytes);
       } else if (result.token >= v) {
         throw std::runtime_error("nonfinite or invalid legacy sampled token");
       }
@@ -14274,87 +14398,8 @@ public:
   execute_delegated_prefill(QwenForward &secondary_slot,
                             std::span<const U32> tokens,
                             const GpuSamplingOptions &sampling, bool use_icb) {
-    if (config.is_qwen4_exp) {
-      return execute_qwen4_delegated_prefill(secondary_slot, tokens, sampling,
+    return execute_delegated_prefill_unified(secondary_slot, tokens, sampling,
                                              use_icb, /*trunk_only=*/false);
-    }
-    const std::array<PackedSlotSlice, 1> slice{{
-        PackedSlotSlice{.slot_program = &secondary_slot,
-                        .slot_index = 0U,
-                        .tokens = tokens,
-                        .sampling = sampling,
-                        .verify = false},
-    }};
-    const U32 start_pos = secondary_slot.position();
-    auto packed = run_packed_batch_impl(slice, use_icb);
-    QwenForwardResult res = std::move(packed.slot_results.front());
-    res.submission = packed.submission;
-
-    // Sample token from row0 of primary's logits (which already holds secondary's last row!).
-    auto &sprof = delegated_sampler_profile;
-    if (sampling_contract == SamplingContract::PositionCoupledV1) {
-      const PositionSamplingRow row{.seed = sampling.seed,
-                                    .position = start_pos + tokens.size(),
-                                    .top_k = sampling.top_k,
-                                    .temperature = sampling.temperature,
-                                    .top_p = sampling.top_p};
-      std::memcpy(sprof.parameter_data.data() + sprof.sampling_offset, &row,
-                  sizeof(row));
-    } else {
-      const SampleParams sp{v,
-                            sampling.top_k,
-                            sampling.temperature,
-                            sampling.top_p,
-                            sampling.seed,
-                            sampling.stream,
-                            start_pos + tokens.size() - 1};
-      std::memcpy(sprof.parameter_data.data() + sprof.sampling_offset, &sp,
-                  sizeof(sp));
-    }
-    sprof.parameters.write("step", sprof.parameter_data);
-    MetalSubmission samp_sub;
-    if (use_icb && sprof.icb) {
-      samp_sub = context.replay_icb(*sprof.icb);
-    } else {
-      const std::array calls{MetalCommandInvocation{.plan = &sprof.plan,
-                                                    .bindings = sprof.bindings,
-                                                    .parameters =
-                                                        &sprof.parameters}};
-      samp_sub = context.execute_batch(calls);
-    }
-    res.submission.timing.gpu_ms += samp_sub.timing.gpu_ms;
-    res.submission.timing.wall_ms += samp_sub.timing.wall_ms;
-    res.submission.dispatch_count += samp_sub.dispatch_count;
-
-    const auto tok_raw = sampled.buffer->read(
-        0, sampling_contract == SamplingContract::PositionCoupledV1 ? 8 : 4);
-    std::memcpy(&res.token, tok_raw.data(), 4);
-    res.host_read_bytes = tok_raw.size();
-    if (sampling_contract == SamplingContract::PositionCoupledV1) {
-      U32 flag = 0;
-      std::memcpy(&flag, tok_raw.data() + 4, 4);
-      if (flag & 2)
-        throw std::runtime_error("nonfinite position target logits");
-      if (flag & 1) {
-        auto ib = position_ids.buffer->read(0, U64(sampling.top_k) * 4);
-        auto sb = position_scores.buffer->read(0, U64(sampling.top_k) * 4);
-        std::vector<U32> ids(sampling.top_k);
-        std::vector<float> scores(sampling.top_k);
-        std::memcpy(ids.data(), ib.data(), ib.size());
-        std::memcpy(scores.data(), sb.data(), sb.size());
-        res.token = position_sample_candidates(
-            ids, scores,
-            {.seed = sampling.seed,
-             .position = start_pos + tokens.size(),
-             .top_k = sampling.top_k,
-             .temperature = sampling.temperature,
-             .top_p = sampling.top_p});
-        res.host_read_bytes += ib.size() + sb.size();
-      }
-    } else if (res.token >= v) {
-      throw std::runtime_error("nonfinite or invalid legacy sampled token");
-    }
-    return res;
   }
 
   PackedBatchResult
@@ -14418,14 +14463,9 @@ public:
           (config.is_qwen4_exp && !verify && s.tokens.size() != 1U) ||
           (verify && (!sp.speculative_enabled || s.tokens.size() > 8U)) ||
           s.tokens.size() > sp.max_context - sp.next_position ||
-          s.sampling.contract != sp.sampling_contract ||
+          !sp.valid_sampling_options(s.sampling, verify) ||
           std::any_of(s.tokens.begin(), s.tokens.end(),
-                      [&](U32 id) { return id >= sp.v; }) ||
-          s.sampling.top_k > 64 ||
-          (s.sampling.temperature > 0 && s.sampling.top_k == 0) ||
-          s.sampling.temperature < 0 || !std::isfinite(s.sampling.temperature) ||
-          !std::isfinite(s.sampling.top_p) || s.sampling.top_p < 0 ||
-          s.sampling.top_p > 1) {
+                      [&](U32 id) { return id >= sp.v; })) {
         throw std::invalid_argument("Qwen packed batch slice contract invalid");
       }
       if (sp.shared_contract_identity != shared_contract_identity) {
@@ -14543,7 +14583,8 @@ public:
               .top_k = slices[b_idx].sampling.top_k,
               .temperature = slices[b_idx].sampling.temperature,
               .top_p = slices[b_idx].sampling.top_p,
-              .valid = 1U};
+              .valid = 1U,
+              .min_p = slices[b_idx].sampling.min_p};
         }
         for (const U64 opt_off : entry.sample_opt_offsets) {
           std::memcpy(prof.parameter_data.data() + opt_off, srows.data(),
@@ -14559,7 +14600,9 @@ public:
                                      slices[b_idx].sampling.top_p,
                                      slices[b_idx].sampling.seed,
                                      slices[b_idx].sampling.stream,
-                                     sp.next_position + w_b - 1U};
+                                     sp.next_position + w_b - 1U,
+                                     slices[b_idx].sampling.min_p,
+                                     0U};
           std::memcpy(prof.parameter_data.data() +
                           entry.sample_opt_offsets[b_idx],
                       &sparams, sizeof(sparams));
@@ -14678,38 +14721,29 @@ public:
           packed_samp_meta.buffer->read(0, U64(slices.size()) * 8U);
       out.sampling_host_read_bytes = meta_bytes.size();
       if (sampling_contract == SamplingContract::PositionCoupledV1) {
+        U32 row_cursor = 0U;
         for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
           const auto &sp = *slices[b_idx].slot_program->impl_;
           const U32 w_b = U32(slices[b_idx].tokens.size());
           U32 tok = 0U, flag = 0U;
           std::memcpy(&tok, meta_bytes.data() + b_idx * 8U, 4);
           std::memcpy(&flag, meta_bytes.data() + b_idx * 8U + 4U, 4);
-          U64 row_rb = 8U;
-          if (flag & 2U)
-            throw std::runtime_error("nonfinite position target logits");
-          if (flag & 1U) {
-            const U32 tk = slices[b_idx].sampling.top_k;
-            auto ib = packed_samp_ids.buffer->read(U64(b_idx) * 64U * 4U,
-                                                   U64(tk) * 4U);
-            auto sb = packed_samp_scores.buffer->read(U64(b_idx) * 64U * 4U,
-                                                      U64(tk) * 4U);
-            std::vector<U32> ids(tk);
-            std::vector<float> scores(tk);
-            std::memcpy(ids.data(), ib.data(), ib.size());
-            std::memcpy(scores.data(), sb.data(), sb.size());
-            tok = position_sample_candidates(
-                ids, scores,
-                {.seed = slices[b_idx].sampling.seed,
-                 .position = sp.next_position + w_b,
-                 .top_k = tk,
-                 .temperature = slices[b_idx].sampling.temperature,
-                 .top_p = slices[b_idx].sampling.top_p});
-            row_rb += ib.size() + sb.size();
-            out.sampling_host_read_bytes += ib.size() + sb.size();
-            out.compact_fallback_rows += 1U;
+          U64 extra_rb = 0U;
+          const U64 vec_off = U64(b_idx) * U64(kMaxGpuTopK) * 4ULL;
+          const U64 logits_off = mul(U64(row_cursor + w_b - 1U), mul(v, 2U));
+          Ref row_logits_ref{};
+          if (logits.buffer && logits_off + mul(v, 2U) <= logits.bytes) {
+            row_logits_ref = Ref{logits.buffer, logits.offset + logits_off,
+                                 mul(v, 2U)};
           }
+          tok = resolve_position_sampled_token(
+              tok, flag, slices[b_idx].sampling, sp.next_position + w_b,
+              packed_samp_ids.buffer, vec_off, packed_samp_scores.buffer,
+              vec_off, row_logits_ref, extra_rb, &out.compact_fallback_rows);
+          out.sampling_host_read_bytes += extra_rb;
           sampled_tokens[b_idx] = tok;
-          sampled_read_bytes[b_idx] = row_rb;
+          sampled_read_bytes[b_idx] = 8U + extra_rb;
+          row_cursor += w_b;
         }
       } else {
         for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
@@ -16452,7 +16486,8 @@ public:
                                       .position = start_pos + count,
                                       .top_k = sampling.top_k,
                                       .temperature = sampling.temperature,
-                                      .top_p = sampling.top_p};
+                                      .top_p = sampling.top_p,
+                                      .min_p = sampling.min_p};
         std::memcpy(hp.parameter_data.data() + hp.sampling_offset, &row,
                     sizeof(row));
       } else {
@@ -16462,7 +16497,9 @@ public:
                               sampling.top_p,
                               sampling.seed,
                               sampling.stream,
-                              start_pos + count - 1U};
+                              start_pos + count - 1U,
+                              sampling.min_p,
+                              0U};
         std::memcpy(hp.parameter_data.data() + hp.sampling_offset, &sp,
                     sizeof(sp));
       }
@@ -16552,24 +16589,10 @@ public:
       if (sampling_contract == SamplingContract::PositionCoupledV1) {
         U32 flag = 0;
         std::memcpy(&flag, tok_bytes.data() + 4, 4);
-        if (flag & 2U)
-          throw std::runtime_error("nonfinite position target logits");
-        if (flag & 1U) {
-          auto ib = position_ids.buffer->read(0, U64(sampling.top_k) * 4);
-          auto sb = position_scores.buffer->read(0, U64(sampling.top_k) * 4);
-          std::vector<U32> ids(sampling.top_k);
-          std::vector<float> scores(sampling.top_k);
-          std::memcpy(ids.data(), ib.data(), ib.size());
-          std::memcpy(scores.data(), sb.data(), sb.size());
-          result.token = position_sample_candidates(
-              ids, scores,
-              {.seed = sampling.seed,
-               .position = start_pos + count,
-               .top_k = sampling.top_k,
-               .temperature = sampling.temperature,
-               .top_p = sampling.top_p});
-          result.host_read_bytes += ib.size() + sb.size();
-        }
+        result.token = resolve_position_sampled_token(
+            result.token, flag, sampling, start_pos + count,
+            position_ids.buffer, 0ULL, position_scores.buffer, 0ULL,
+            Ref{logits.buffer, 0, mul(v, 2)}, result.host_read_bytes);
       } else if (result.token >= v) {
         throw std::runtime_error("nonfinite or invalid legacy sampled token");
       }
@@ -17136,7 +17159,8 @@ public:
                                       .position = start_pos + count,
                                       .top_k = sampling.top_k,
                                       .temperature = sampling.temperature,
-                                      .top_p = sampling.top_p};
+                                      .top_p = sampling.top_p,
+                                      .min_p = sampling.min_p};
         std::memcpy(hp.parameter_data.data() + hp.sampling_offset, &row,
                     sizeof(row));
       } else {
@@ -17146,7 +17170,9 @@ public:
                               sampling.top_p,
                               sampling.seed,
                               sampling.stream,
-                              start_pos + count - 1U};
+                              start_pos + count - 1U,
+                              sampling.min_p,
+                              0U};
         std::memcpy(hp.parameter_data.data() + hp.sampling_offset, &sp,
                     sizeof(sp));
       }
@@ -17258,24 +17284,10 @@ public:
       if (sampling_contract == SamplingContract::PositionCoupledV1) {
         U32 flag = 0;
         std::memcpy(&flag, tok_bytes.data() + 4, 4);
-        if (flag & 2U)
-          throw std::runtime_error("nonfinite position target logits");
-        if (flag & 1U) {
-          auto ib = position_ids.buffer->read(0, U64(sampling.top_k) * 4);
-          auto sb = position_scores.buffer->read(0, U64(sampling.top_k) * 4);
-          std::vector<U32> ids(sampling.top_k);
-          std::vector<float> scores(sampling.top_k);
-          std::memcpy(ids.data(), ib.data(), ib.size());
-          std::memcpy(scores.data(), sb.data(), sb.size());
-          result.token = position_sample_candidates(
-              ids, scores,
-              {.seed = sampling.seed,
-               .position = start_pos + count,
-               .top_k = sampling.top_k,
-               .temperature = sampling.temperature,
-               .top_p = sampling.top_p});
-          result.host_read_bytes += ib.size() + sb.size();
-        }
+        result.token = resolve_position_sampled_token(
+            result.token, flag, sampling, start_pos + count,
+            position_ids.buffer, 0ULL, position_scores.buffer, 0ULL,
+            Ref{logits.buffer, 0, mul(v, 2)}, result.host_read_bytes);
       } else if (result.token >= v) {
         throw std::runtime_error("nonfinite or invalid legacy sampled token");
       }
@@ -18776,7 +18788,8 @@ public:
                                         .position = win_end,
                                         .top_k = sampling.top_k,
                                         .temperature = sampling.temperature,
-                                        .top_p = sampling.top_p};
+                                        .top_p = sampling.top_p,
+                                        .min_p = sampling.min_p};
           std::memcpy(hp.parameter_data.data() + hp.sampling_offset, &row,
                       sizeof(row));
         } else {
@@ -18786,7 +18799,9 @@ public:
                                 sampling.top_p,
                                 sampling.seed,
                                 sampling.stream,
-                                win_end - 1U};
+                                win_end - 1U,
+                                sampling.min_p,
+                                0U};
           std::memcpy(hp.parameter_data.data() + hp.sampling_offset, &sp,
                       sizeof(sp));
         }
@@ -19841,24 +19856,10 @@ public:
         if (sampling_contract == SamplingContract::PositionCoupledV1) {
           U32 flag = 0;
           std::memcpy(&flag, tok_bytes.data() + 4, 4);
-          if (flag & 2U)
-            throw std::runtime_error("nonfinite position target logits");
-          if (flag & 1U) {
-            auto ib = position_ids.buffer->read(0, U64(sampling.top_k) * 4);
-            auto sb = position_scores.buffer->read(0, U64(sampling.top_k) * 4);
-            std::vector<U32> ids(sampling.top_k);
-            std::vector<float> scores(sampling.top_k);
-            std::memcpy(ids.data(), ib.data(), ib.size());
-            std::memcpy(scores.data(), sb.data(), sb.size());
-            result.token = position_sample_candidates(
-                ids, scores,
-                {.seed = sampling.seed,
-                 .position = win_end,
-                 .top_k = sampling.top_k,
-                 .temperature = sampling.temperature,
-                 .top_p = sampling.top_p});
-            result.host_read_bytes += ib.size() + sb.size();
-          }
+          result.token = resolve_position_sampled_token(
+              result.token, flag, sampling, win_end, position_ids.buffer, 0ULL,
+              position_scores.buffer, 0ULL, Ref{logits.buffer, 0, mul(v, 2)},
+              result.host_read_bytes);
         } else if (result.token >= v) {
           throw std::runtime_error("nonfinite or invalid legacy sampled token");
         }
@@ -20017,7 +20018,7 @@ public:
   std::vector<Profile> split_profiles, split_verify_profiles,
       split_batch_profiles;
   std::deque<CachedPackedProfile> packed_cache_;
-  std::deque<CachedQwen4DelegatedProfile> qwen4_delegated_cache_;
+  std::deque<CachedDelegatedPrefillProfile> qwen4_delegated_cache_;
   std::vector<U32> token_staging;
   std::vector<U32> feature_layers;
   bool inspect_routes_enabled = false;
@@ -20275,6 +20276,20 @@ public:
       while (free_slabs.size() > keep_max)
         free_slabs.pop_back();
     }
+
+    U64 trim_free_list() noexcept {
+      std::vector<std::shared_ptr<MetalBuffer>> dropped;
+      {
+        std::scoped_lock lock(mutex);
+        dropped.swap(free_slabs);
+      }
+      U64 freed = 0ULL;
+      for (const auto &s : dropped) {
+        if (s)
+          freed += s->size();
+      }
+      return freed;
+    }
   };
 
   std::shared_ptr<UmaCheckpointPool> uma_pool_shared() const {
@@ -20288,11 +20303,291 @@ public:
     return uma_ckpt_pool_;
   }
 
+  struct UmaGdnCopyBucket {
+    U32 max_position = 0U;
+    std::optional<MetalCommandPlan> plan;
+  };
   mutable std::shared_ptr<UmaCheckpointPool> uma_ckpt_pool_;
-  mutable std::optional<MetalCommandPlan> uma_gdn_copy_plan_;
+  std::array<UmaGdnCopyBucket, 4> uma_gdn_copy_buckets_{};
+  std::size_t uma_gdn_copy_bucket_count_ = 0U;
+  mutable std::optional<MetalParameterTable> uma_gdn_copy_params_;
   mutable std::map<U64, MetalCommandPlan> uma_feat_copy_plans_;
   mutable std::optional<MetalParameterTable> uma_feat_copy_params_;
   mutable std::set<U64> uma_live_epochs_;
+
+  void init_uma_checkpoint_copy_plans() {
+    uma_gdn_copy_buckets_ = {};
+    uma_gdn_copy_bucket_count_ = 0U;
+    uma_gdn_copy_params_.reset();
+    uma_feat_copy_plans_.clear();
+    uma_feat_copy_params_.reset();
+
+    const auto sample_refs = checkpoint_recurrent_refs(max_context);
+    const bool need_feat =
+        (feature_history.buffer != nullptr && feature_ring_rows_ > 0U &&
+         !feature_layers.empty());
+    if (sample_refs.empty() && !need_feat)
+      return;
+
+    const std::string lib_key = "qwen.forward.library.qwen_forward";
+    context.register_library(
+        {.key = lib_key,
+         .path = libraries / "omlx_m5_qwen_forward.metallib"});
+    static_cast<void>(context.warmup_pipeline(
+        {.key = "qwen.forward.omlx_m5_forward_copy_bytes",
+         .library_key = lib_key,
+         .function_name = "omlx_m5_forward_copy_bytes",
+         .variant = "fixed-qwen",
+         .support_indirect_command_buffers =
+             context.capabilities().profile.compute_icb_eligible}));
+
+    if (!sample_refs.empty()) {
+      const U64 param_raw = U64(sample_refs.size()) * 4ULL;
+      const U64 param_aligned = std::max<U64>(256ULL, ((param_raw + 255ULL) & ~255ULL));
+      uma_gdn_copy_params_ = context.make_parameter_table(
+          {.key = "qwen.uma.gdn_params." + std::to_string(owner_id),
+           .byte_size = param_aligned,
+           .fields = {{.key = "counts",
+                       .offset = 0,
+                       .size = param_raw,
+                       .alignment = 4}}});
+
+      std::vector<U32> bucket_caps;
+      if (config.is_qwen4_exp) {
+        for (U32 c : {4096U, 16384U, 65536U, max_context}) {
+          const U32 clamped = std::min(c, max_context);
+          if (bucket_caps.empty() || bucket_caps.back() < clamped)
+            bucket_caps.push_back(clamped);
+        }
+      } else {
+        bucket_caps.push_back(max_context);
+      }
+
+      for (std::size_t b_i = 0; b_i < bucket_caps.size(); ++b_i) {
+        const U32 b_pos = bucket_caps[b_i];
+        const auto b_refs = checkpoint_recurrent_refs(b_pos);
+        MetalCommandPlanDescriptor desc;
+        desc.key = "qwen.uma.gdn_copy." + std::to_string(owner_id) + ".b" +
+                   std::to_string(b_pos);
+        desc.icb_qualified = false;
+        desc.dispatches.reserve(b_refs.size());
+        for (std::size_t i = 0; i < b_refs.size(); ++i) {
+          const U64 max_sz = b_refs[i].bytes;
+          if (max_sz > UINT32_MAX) {
+            throw std::overflow_error(
+                "Qwen UMA recurrent state buffer exceeds 4GiB copy limit");
+          }
+          const U64 grid_w = std::max<U64>(1ULL, (max_sz + 15ULL) / 16ULL);
+          MetalDispatchDescriptor d;
+          d.pipeline_key = "qwen.forward.omlx_m5_forward_copy_bytes";
+          d.kind = MetalDispatchKind::threads;
+          d.barrier_before = false;
+          d.grid = {.width = grid_w, .height = 1, .depth = 1};
+          d.threads_per_threadgroup = {.width = 256, .height = 1, .depth = 1};
+          d.resources = {
+              {.argument_index = 0,
+               .resource_slot = U32(2 * i),
+               .minimum_bytes = 1},
+              {.argument_index = 1,
+               .resource_slot = U32(2 * i + 1),
+               .minimum_bytes = 1},
+          };
+          d.dynamic_arguments = {{.argument_index = 2,
+                                  .parameter_offset = U32(i * 4U),
+                                  .minimum_bytes = 4}};
+          desc.dispatches.push_back(std::move(d));
+        }
+        uma_gdn_copy_buckets_[b_i].max_position = b_pos;
+        uma_gdn_copy_buckets_[b_i].plan =
+            context.prepare_command_plan(std::move(desc));
+      }
+      uma_gdn_copy_bucket_count_ = bucket_caps.size();
+    }
+
+    if (need_feat) {
+      uma_feat_copy_params_ = context.make_parameter_table(
+          {.key = "qwen.uma.feat_params." + std::to_string(owner_id),
+           .byte_size = 256,
+           .fields = {{.key = "count", .offset = 0, .size = 4, .alignment = 4}}});
+      const U64 max_feat_bytes =
+          U64(feature_ring_rows_) * feature_layers.size() * h * 2ULL;
+      const U64 max_threads =
+          std::max<U64>(256ULL, std::bit_ceil((max_feat_bytes + 15ULL) / 16ULL));
+      for (U64 g = 256ULL; g <= max_threads; g <<= 1U) {
+        MetalCommandPlanDescriptor desc;
+        desc.key = "qwen.uma.feat_copy." + std::to_string(owner_id) + ".g" +
+                   std::to_string(g);
+        desc.icb_qualified = false;
+        MetalDispatchDescriptor d;
+        d.pipeline_key = "qwen.forward.omlx_m5_forward_copy_bytes";
+        d.kind = MetalDispatchKind::threads;
+        d.barrier_before = false;
+        d.grid = {.width = g, .height = 1, .depth = 1};
+        d.threads_per_threadgroup = {.width = 256, .height = 1, .depth = 1};
+        d.resources = {
+            {.argument_index = 0, .resource_slot = 0, .minimum_bytes = 1},
+            {.argument_index = 1, .resource_slot = 1, .minimum_bytes = 1},
+        };
+        d.dynamic_arguments = {
+            {.argument_index = 2, .parameter_offset = 0, .minimum_bytes = 4}};
+        desc.dispatches.push_back(std::move(d));
+        uma_feat_copy_plans_.emplace(g, context.prepare_command_plan(std::move(desc)));
+        if (g > (UINT64_MAX >> 1U))
+          break;
+      }
+    }
+  }
+
+  struct HibernatedKvSlab {
+    std::size_t block_index = 0U;
+    bool is_state1 = false;
+    std::size_t buffers_vec_idx = 0U;
+    U64 full_bytes = 0ULL;
+    U64 standby_bytes = 0ULL;
+  };
+  bool kv_hibernated_ = false;
+  std::vector<HibernatedKvSlab> hibernated_kv_slabs_;
+  std::unordered_set<Profile *> hibernated_icb_profiles_;
+  std::mutex shared_secondaries_mu_;
+  std::vector<Impl *> shared_secondaries_;
+
+  void rebind_all_profiles(
+      const std::unordered_map<const MetalBuffer *, const MetalBuffer *> &ptr_map,
+      bool rebuild_icbs) {
+    if (ptr_map.empty())
+      return;
+    for (auto *&st_ptr : states) {
+      if (auto it = ptr_map.find(st_ptr); it != ptr_map.end()) {
+        st_ptr = const_cast<MetalBuffer *>(it->second);
+      }
+    }
+    auto rebind_one = [&](Profile &prof) {
+      if (prof.bindings.empty())
+        return;
+      bool touched = false;
+      for (auto &b : prof.bindings) {
+        if (auto it = ptr_map.find(b.buffer); it != ptr_map.end()) {
+          b.buffer = it->second;
+          touched = true;
+        }
+      }
+      if (touched && prof.icb.has_value()) {
+        hibernated_icb_profiles_.insert(&prof);
+        prof.icb.reset();
+      }
+      if (rebuild_icbs && hibernated_icb_profiles_.contains(&prof)) {
+        ensure_profile_icb(context, prof);
+      }
+    };
+    auto rebind_vec = [&](std::vector<Profile> &vec) {
+      for (auto &pr : vec)
+        rebind_one(pr);
+    };
+    rebind_vec(profiles);
+    rebind_vec(batch_profiles);
+    rebind_vec(verify_profiles);
+    rebind_vec(split_profiles);
+    rebind_vec(split_verify_profiles);
+    rebind_vec(split_batch_profiles);
+    if (has_commit_profile)
+      rebind_one(commit_profile);
+    if (page_pool)
+      rebind_one(kv_cow_profile);
+    rebind_one(inspect_norm_profile);
+    rebind_one(inspect_head_chunk_profile);
+    rebind_one(delegated_sampler_profile);
+    for (auto &ap : ar_pipe_)
+      rebind_vec(ap.profiles);
+    for (auto &pp : prefill_pipe_)
+      rebind_vec(pp.profiles);
+    for (auto &[_, prof] : long_ctx_profiles_)
+      rebind_one(prof);
+    for (auto &entry : packed_cache_)
+      rebind_one(entry.profile);
+    for (auto &entry : qwen4_delegated_cache_)
+      rebind_one(entry.profile);
+    auto rebind_opt = [&](std::optional<Profile> &opt) {
+      if (opt.has_value())
+        rebind_one(*opt);
+    };
+    for (auto &[_, plan] : ane_layer_plans_) {
+      rebind_opt(plan.embed_norm0);
+      for (auto &lp : plan.layers) {
+        rebind_opt(lp.attn_pre_o);
+        rebind_opt(lp.attn_o_gpu);
+        rebind_opt(lp.gdn_qkv_ab);
+        rebind_opt(lp.gdn_z_gpu);
+        rebind_opt(lp.gdn_rec);
+        rebind_opt(lp.gdn_out_gpu);
+        rebind_opt(lp.post_norm);
+        rebind_opt(lp.mlp_gu_gpu);
+        rebind_opt(lp.mlp_down_gpu);
+        rebind_opt(lp.next_norm);
+      }
+      rebind_opt(plan.head_sample);
+    }
+    for (auto &[_, uplan] : ane_ultra_plans_) {
+      rebind_opt(uplan.embed_norm0);
+      for (auto &lp : uplan.layers) {
+        rebind_opt(lp.pre_mlp);
+        rebind_opt(lp.mlp_gu_gpu);
+        rebind_opt(lp.post_mlp);
+      }
+      rebind_opt(uplan.head_sample);
+    }
+    if (rebuild_icbs) {
+      hibernated_icb_profiles_.clear();
+    }
+  }
+
+  void ensure_kv_awake() {
+    if (shared_primary_ != nullptr && shared_primary_->impl_) {
+      shared_primary_->impl_->ensure_kv_awake();
+      return;
+    }
+    if (!kv_hibernated_)
+      return;
+    std::unordered_map<const MetalBuffer *, const MetalBuffer *> ptr_map;
+    ptr_map.reserve(hibernated_kv_slabs_.size());
+    for (const auto &rec : hibernated_kv_slabs_) {
+      auto &slot_uptr = buffers.at(rec.buffers_vec_idx);
+      const MetalBuffer *old_ptr = slot_uptr.get();
+      *slot_uptr = MetalBuffer{};
+      auto restored =
+          std::make_unique<MetalBuffer>(context.make_buffer(rec.full_bytes));
+      const MetalBuffer *new_ptr = restored.get();
+      ptr_map.emplace(old_ptr, new_ptr);
+      slot_uptr = std::move(restored);
+      auto &blk = blocks.at(rec.block_index);
+      if (rec.is_state1) {
+        blk.state1 = Ref{new_ptr, 0, rec.full_bytes};
+      } else {
+        blk.state0 = Ref{new_ptr, 0, rec.full_bytes};
+      }
+    }
+    rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
+    {
+      std::scoped_lock lock(shared_secondaries_mu_);
+      for (Impl *sec : shared_secondaries_) {
+        if (!sec)
+          continue;
+        for (const auto &rec : hibernated_kv_slabs_) {
+          if (rec.block_index >= sec->blocks.size())
+            continue;
+          auto &sblk = sec->blocks[rec.block_index];
+          const auto &pblk = blocks[rec.block_index];
+          if (rec.is_state1) {
+            sblk.state1 = pblk.state1;
+          } else {
+            sblk.state0 = pblk.state0;
+          }
+        }
+        sec->rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
+      }
+    }
+    hibernated_kv_slabs_.clear();
+    kv_hibernated_ = false;
+  }
 };
 
 struct QwenAsyncArStep::Impl {
@@ -20554,6 +20849,7 @@ bool QwenForward::can_pipeline_ar(
     const GpuSamplingOptions &sampling) const noexcept {
   if (impl_->qwen4_needs_cpu_ple_staging())
     return false;
+  const_cast<Impl *>(impl_.get())->ensure_kv_awake();
   const auto &p = *impl_;
   if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_ASYNC_AR"))
     return false;
@@ -20565,17 +20861,13 @@ bool QwenForward::can_pipeline_ar(
       !p.ar_pipe_[0].profiles.front().icb.has_value() ||
       !p.ar_pipe_[1].profiles.front().icb.has_value())
     return false;
-  if (sampling.contract != p.sampling_contract || sampling.top_k > 64U ||
-      (sampling.temperature > 0.0F && sampling.top_k == 0U) ||
-      sampling.temperature < 0.0F || !std::isfinite(sampling.temperature) ||
-      !std::isfinite(sampling.top_p) || sampling.top_p < 0.0F ||
-      sampling.top_p > 1.0F)
+  if (!p.valid_sampling_options(sampling, /*is_verify=*/false))
     return false;
   // Require GPU-authoritative sampling so device-fed token_ids[0] is 0-ULP exact:
   // LegacyRejectionV1 is 100% GPU-authoritative at all temperatures;
-  // PositionCoupledV1 is 100% GPU-authoritative when greedy (temp <= 0 or top_k <= 1).
+  // PositionCoupledV1 is 100% GPU-authoritative when greedy (temp <= 0 or top_k == 1).
   if (sampling.contract == SamplingContract::PositionCoupledV1 &&
-      sampling.temperature > 0.0F && sampling.top_k > 1U)
+      sampling.temperature > 0.0F && sampling.top_k != 1U)
     return false;
   return true;
 }
@@ -20632,13 +20924,14 @@ QwenAsyncArStep QwenForward::enqueue_ar_step(const GpuSamplingOptions &sampling,
                                   .position = vpos + 1U,
                                   .top_k = sampling.top_k,
                                   .temperature = sampling.temperature,
-                                  .top_p = sampling.top_p};
+                                  .top_p = sampling.top_p,
+                                  .min_p = sampling.min_p};
     std::memcpy(profile.parameter_data.data() + profile.sampling_offset, &row,
                 sizeof(row));
   } else {
-    const SampleParams params{p.v,          sampling.top_k, sampling.temperature,
+    const SampleParams params{p.v,            sampling.top_k, sampling.temperature,
                               sampling.top_p, sampling.seed,  sampling.stream,
-                              vpos};
+                              vpos,           sampling.min_p, 0U};
     std::memcpy(profile.parameter_data.data() + profile.sampling_offset,
                 &params, sizeof(params));
   }
@@ -20743,6 +21036,7 @@ void QwenForward::drain_ar_step(QwenAsyncArStep &&step) {
 bool QwenForward::can_pipeline_prefill(std::size_t count) const noexcept {
   if (impl_->qwen4_needs_cpu_ple_staging())
     return false;
+  const_cast<Impl *>(impl_.get())->ensure_kv_awake();
   const auto &p = *impl_;
   if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_ASYNC_PREFILL"))
     return false;
@@ -20944,11 +21238,11 @@ void QwenForward::drain_prefill_step(QwenAsyncPrefillStep &&step) {
 QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
                                          bool use_icb) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
   p.require_no_async_in_flight("run_trunk");
-  if (p.shared_primary_ != nullptr && p.config.is_qwen4_exp &&
-      tokens.size() > p.workspace_rows_) {
+  if (p.shared_primary_ != nullptr && tokens.size() > p.workspace_rows_) {
     GpuSamplingOptions unused_samp{.contract = p.sampling_contract};
-    return p.shared_primary_->impl_->execute_qwen4_delegated_prefill(
+    return p.shared_primary_->impl_->execute_delegated_prefill_unified(
         *this, tokens, unused_samp, use_icb, /*trunk_only=*/true);
   }
   if (p.shared_primary_ != nullptr || p.inspect_routes_enabled ||
@@ -21270,18 +21564,14 @@ QwenPreparedStep QwenForward::prepare_batch(std::span<const U32> tokens,
                                             const GpuSamplingOptions &sampling,
                                             bool verify) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
   p.require_no_async_in_flight("prepare_batch");
   p.execution_started = true;
-  if (sampling.contract != p.sampling_contract || !p.batch_enabled ||
+  if (!p.valid_sampling_options(sampling, verify) || !p.batch_enabled ||
       p.pending_verify || tokens.empty() || tokens.size() > 8 ||
       tokens.size() > p.max_context - p.next_position ||
       std::any_of(tokens.begin(), tokens.end(),
-                  [&](U32 id) { return id >= p.v; }) ||
-      sampling.top_k > 64 ||
-      (sampling.temperature > 0 && sampling.top_k == 0) ||
-      sampling.temperature < 0 || !std::isfinite(sampling.temperature) ||
-      !std::isfinite(sampling.top_p) || sampling.top_p < 0 ||
-      sampling.top_p > 1)
+                  [&](U32 id) { return id >= p.v; }))
     throw std::invalid_argument("Qwen batch token/context/sampling invalid");
   auto &profiles = p.split_attention_enabled
                        ? (verify ? p.split_verify_profiles
@@ -21423,6 +21713,7 @@ QwenForwardResult QwenForward::verify(std::span<const U32> tokens,
 bool QwenForward::can_enqueue_verify(std::size_t count) const noexcept {
   if (impl_->qwen4_needs_cpu_ple_staging())
     return false;
+  const_cast<Impl *>(impl_.get())->ensure_kv_awake();
   const auto &p = *impl_;
   if (!p.speculative_enabled || p.pending_verify != 0U ||
       p.ar_in_flight_count_ != 0U || p.prefill_in_flight_count_ != 0U ||
@@ -21458,11 +21749,7 @@ QwenForward::enqueue_verify(std::span<const U32> tokens,
       !can_enqueue_verify(tokens.size()) ||
       std::any_of(tokens.begin(), tokens.end(),
                   [&](U32 id) { return id >= p.v; }) ||
-      sampling.top_k > 64 ||
-      (sampling.temperature > 0 && sampling.top_k == 0) ||
-      sampling.temperature < 0 || !std::isfinite(sampling.temperature) ||
-      !std::isfinite(sampling.top_p) || sampling.top_p < 0 ||
-      sampling.top_p > 1 || sampling.contract != p.sampling_contract) {
+      !p.valid_sampling_options(sampling, /*is_verify=*/true)) {
     throw std::invalid_argument(
         "Qwen async verify token/context/sampling invalid");
   }
@@ -21560,6 +21847,7 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
                                        bool inspect_tensors, bool use_icb,
                                        bool verify, bool profile_stages) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
   p.require_no_async_in_flight("execute");
   p.execution_started = true;
   if (p.pending_verify)
@@ -21567,20 +21855,16 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
   const U32 max_forward_rows = p.shared_primary_ != nullptr
                                    ? p.shared_primary_->impl_->workspace_rows_
                                    : p.workspace_rows_;
+  if (sampling.contract != p.sampling_contract)
+    throw std::invalid_argument(
+        "sampling invocation contract differs from installed Program");
   if (tokens.empty() || tokens.size() > max_forward_rows ||
       tokens.size() > p.max_context - p.next_position ||
       std::any_of(tokens.begin(), tokens.end(),
                   [&](U32 id) { return id >= p.v; }) ||
-      sampling.top_k > 64 ||
-      (sampling.temperature > 0 && sampling.top_k == 0) ||
-      sampling.temperature < 0 || !std::isfinite(sampling.temperature) ||
-      !std::isfinite(sampling.top_p) || sampling.top_p < 0 ||
-      sampling.top_p > 1)
+      !p.valid_sampling_options(sampling, verify))
     throw std::invalid_argument(
         "Qwen forward token/context/sampling request invalid");
-  if (sampling.contract != p.sampling_contract)
-    throw std::invalid_argument(
-        "sampling invocation contract differs from installed Program");
 
   // Secondary 16-row slot prefill delegation (>16 tokens) via primary's 1024-row workspace!
   if (p.shared_primary_ != nullptr && tokens.size() > p.workspace_rows_) {
@@ -21684,7 +21968,9 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
                       sampling.top_p,
                       sampling.seed,
                       sampling.stream,
-                      p.next_position + tokens.size() - 1};
+                      p.next_position + tokens.size() - 1,
+                      sampling.min_p,
+                      0U};
   if (p.attention_positions.buffer) {
     std::array<U32, 4096> positions{};
     for (U32 i = 0; i < tokens.size(); ++i)
@@ -21705,7 +21991,8 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
                                     .position = p.next_position + tokens.size(),
                                     .top_k = sampling.top_k,
                                     .temperature = sampling.temperature,
-                                    .top_p = sampling.top_p};
+                                    .top_p = sampling.top_p,
+                                    .min_p = sampling.min_p};
       std::memcpy(profile.parameter_data.data() + profile.sampling_offset, &row,
                   sizeof(row));
     } else {
@@ -21795,24 +22082,15 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
     if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
       U32 flag = 0;
       std::memcpy(&flag, token.data() + 4, 4);
-      if (flag & 2)
-        throw std::runtime_error("nonfinite position target logits");
-      if (flag & 1) {
-        auto ib = p.position_ids.buffer->read(0, U64(sampling.top_k) * 4);
-        auto sb = p.position_scores.buffer->read(0, U64(sampling.top_k) * 4);
-        std::vector<U32> ids(sampling.top_k);
-        std::vector<float> scores(sampling.top_k);
-        std::memcpy(ids.data(), ib.data(), ib.size());
-        std::memcpy(scores.data(), sb.data(), sb.size());
-        result.token = position_sample_candidates(
-            ids, scores,
-            {.seed = sampling.seed,
-             .position = p.next_position + tokens.size(),
-             .top_k = sampling.top_k,
-             .temperature = sampling.temperature,
-             .top_p = sampling.top_p});
-        result.host_read_bytes += ib.size() + sb.size();
-      }
+      const Ref sample_logits_ref =
+          (tokens.size() == 1U ||
+           (!p.inspect_tensors_workspace && tokens.size() > 8U))
+              ? Ref{p.logits.buffer, 0, mul(p.v, 2)}
+              : Ref{p.last_logits.buffer, 0, mul(p.v, 2)};
+      result.token = p.resolve_position_sampled_token(
+          result.token, flag, sampling, p.next_position + tokens.size(),
+          p.position_ids.buffer, 0ULL, p.position_scores.buffer, 0ULL,
+          sample_logits_ref, result.host_read_bytes);
     } else if (result.token >= p.v) {
       throw std::runtime_error("nonfinite or invalid legacy sampled token");
     }
@@ -22309,7 +22587,9 @@ QwenContinuation QwenForward::checkpoint() const {
   snapshot.position = p.next_position;
   snapshot.accounted_bytes = checkpoint_bytes();
   for (const auto ref : p.checkpoint_recurrent_refs(snapshot.position)) {
-    snapshot.recurrent.push_back(ref.buffer->read(ref.offset, ref.bytes));
+    snapshot.recurrent.push_back(ref.bytes
+                                     ? ref.buffer->read(ref.offset, ref.bytes)
+                                     : std::vector<std::byte>{});
   }
   if (p.feature_history.buffer && p.feature_ring_rows_) {
     const U32 rows = std::min<U32>(snapshot.position, p.feature_ring_rows_);
@@ -22326,6 +22606,7 @@ QwenContinuation QwenForward::checkpoint() const {
 
 void QwenForward::restore(const QwenContinuation &snapshot) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
   if (p.pending_verify || snapshot.owner_id != p.owner_id ||
       snapshot.execution_identity != p.execution_identity ||
       snapshot.payload_digest != continuation_payload_digest(snapshot) ||
@@ -22378,8 +22659,10 @@ void QwenForward::restore_shared(const QwenContinuation &snapshot,
     return;
   }
   auto &p = *impl_;
+  p.ensure_kv_awake();
   if (!source_owner)
     throw std::invalid_argument("Qwen cross-slot restore requires source_owner");
+  source_owner->impl_->ensure_kv_awake();
   const auto &src = *source_owner->impl_;
   if (p.pending_verify || snapshot.owner_id != src.owner_id ||
       snapshot.execution_identity != src.execution_identity ||
@@ -22508,6 +22791,7 @@ QwenForward::export_shared_prefix(bool include_recurrent) const {
 
 void QwenForward::import_shared_prefix(const QwenSharedPrefixState &state) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
   if (p.pending_verify || !state.position || state.position > p.max_context)
     throw std::invalid_argument("Qwen shared prefix import frontier invalid");
   p.drain_and_invalidate_async_steps();
@@ -22585,89 +22869,75 @@ UmaSlabLayout compute_uma_slab_layout(const ImplType &p, U32 position) {
   layout.feature_bytes =
       feat_rows ? U64(feat_rows) * p.feature_layers.size() * p.h * 2ULL : 0ULL;
   layout.feature_slab_offset = cursor;
-  layout.total_slab_bytes =
+  const U64 raw_total =
       cursor + (layout.feature_bytes ? align_uma_slice_256(layout.feature_bytes)
                                      : 0ULL);
+  // Append 256B tail guard whenever any recurrent/feature slot exists so zero-length
+  // trailing refs (e.g. ple_tokens at pos==0) still satisfy slab_off + 1 <= slab.size().
+  layout.total_slab_bytes =
+      (!layout.gdn_refs.empty() || layout.feature_bytes > 0ULL)
+          ? (raw_total + 256ULL)
+          : 0ULL;
   return layout;
 }
 
 template <class ImplType>
 void execute_uma_slab_copy(const ImplType &p, const UmaSlabLayout &layout,
-                           const MetalBuffer &slab, bool pack_to_slab) {
+                           const MetalBuffer &slab, bool pack_to_slab,
+                           U32 position) {
   if (layout.gdn_refs.empty() && layout.feature_bytes == 0ULL)
     return;
   if (layout.total_slab_bytes > slab.size())
     throw std::out_of_range("Qwen UMA checkpoint slab too small");
 
-  const auto ensure_copy_pso = [&]() {
-    const std::string lib_key = "qwen.forward.library.qwen_forward";
-    p.context.register_library(
-        {.key = lib_key,
-         .path = p.libraries / "omlx_m5_qwen_forward.metallib"});
-    static_cast<void>(p.context.warmup_pipeline(
-        {.key = "qwen.forward.omlx_m5_forward_copy_bytes",
-         .library_key = lib_key,
-         .function_name = "omlx_m5_forward_copy_bytes",
-         .variant = "fixed-qwen",
-         .support_indirect_command_buffers =
-             p.context.capabilities().profile.compute_icb_eligible}));
-  };
-
   std::vector<MetalCommandInvocation> invocations;
   invocations.reserve(2);
 
   if (!layout.gdn_refs.empty()) {
-    if (p.config.is_qwen4_exp || !p.uma_gdn_copy_plan_.has_value()) {
-      ensure_copy_pso();
-      MetalCommandPlanDescriptor desc;
-      desc.key = "qwen.uma.gdn_copy." + std::to_string(p.owner_id);
-      if (p.config.is_qwen4_exp) {
-        for (auto ref : layout.gdn_refs)
-          desc.key += "." + std::to_string(ref.bytes);
+    const MetalCommandPlan *selected_plan = nullptr;
+    for (std::size_t b_i = 0; b_i < p.uma_gdn_copy_bucket_count_; ++b_i) {
+      if (position <= p.uma_gdn_copy_buckets_[b_i].max_position &&
+          p.uma_gdn_copy_buckets_[b_i].plan.has_value()) {
+        selected_plan = &*p.uma_gdn_copy_buckets_[b_i].plan;
+        break;
       }
-      desc.icb_qualified = false;
-      desc.dispatches.reserve(layout.gdn_refs.size());
-      for (std::size_t i = 0; i < layout.gdn_refs.size(); ++i) {
-        const U64 sz = layout.gdn_refs[i].bytes;
-        if (sz == 0ULL || sz > UINT32_MAX)
-          throw std::overflow_error(
-              "Qwen UMA recurrent state buffer exceeds 4GiB copy limit");
-        MetalDispatchDescriptor d;
-        d.pipeline_key = "qwen.forward.omlx_m5_forward_copy_bytes";
-        d.kind = MetalDispatchKind::threads;
-        d.barrier_before = false;
-        d.grid = {.width = (sz + 15ULL) / 16ULL, .height = 1, .depth = 1};
-        d.threads_per_threadgroup = {.width = 256, .height = 1, .depth = 1};
-        d.resources = {
-            {.argument_index = 0,
-             .resource_slot = U32(2 * i),
-             .minimum_bytes = sz},
-            {.argument_index = 1,
-             .resource_slot = U32(2 * i + 1),
-             .minimum_bytes = sz},
-        };
-        d.constant_arguments = {{.argument_index = 2, .bytes = words({U32(sz)})}};
-        desc.dispatches.push_back(std::move(d));
-      }
-      p.uma_gdn_copy_plan_ = p.context.prepare_command_plan(std::move(desc));
+    }
+    if (!selected_plan && p.uma_gdn_copy_bucket_count_ > 0U &&
+        p.uma_gdn_copy_buckets_[p.uma_gdn_copy_bucket_count_ - 1U]
+            .plan.has_value()) {
+      selected_plan =
+          &*p.uma_gdn_copy_buckets_[p.uma_gdn_copy_bucket_count_ - 1U].plan;
+    }
+    if (!selected_plan || !p.uma_gdn_copy_params_.has_value()) {
+      throw std::logic_error("Qwen static UMA GDN copy plan uninitialized");
     }
 
+    std::vector<U32> counts(layout.gdn_refs.size(), 0U);
     std::vector<MetalBufferBinding> gdn_bindings;
     gdn_bindings.reserve(layout.gdn_refs.size() * 2);
     for (std::size_t i = 0; i < layout.gdn_refs.size(); ++i) {
       const auto &ref = layout.gdn_refs[i];
+      if (ref.bytes > UINT32_MAX) {
+        throw std::overflow_error(
+            "Qwen UMA recurrent state buffer exceeds 4GiB copy limit");
+      }
+      counts[i] = U32(ref.bytes);
+      const U64 safe_ref_off =
+          (ref.bytes == 0ULL && ref.offset >= ref.buffer->size()) ? 0ULL
+                                                                  : ref.offset;
       const U64 slab_off = layout.gdn_slab_offsets[i];
       if (pack_to_slab) {
-        gdn_bindings.push_back({U32(2 * i), ref.buffer, ref.offset});
+        gdn_bindings.push_back({U32(2 * i), ref.buffer, safe_ref_off});
         gdn_bindings.push_back({U32(2 * i + 1), &slab, slab_off});
       } else {
         gdn_bindings.push_back({U32(2 * i), &slab, slab_off});
-        gdn_bindings.push_back({U32(2 * i + 1), ref.buffer, ref.offset});
+        gdn_bindings.push_back({U32(2 * i + 1), ref.buffer, safe_ref_off});
       }
     }
-    invocations.push_back({.plan = &*p.uma_gdn_copy_plan_,
+    p.uma_gdn_copy_params_->write("counts", std::as_bytes(std::span(counts)));
+    invocations.push_back({.plan = selected_plan,
                            .bindings = std::move(gdn_bindings),
-                           .parameters = nullptr});
+                           .parameters = &*p.uma_gdn_copy_params_});
   }
 
   if (layout.feature_bytes > 0ULL) {
@@ -22681,35 +22951,16 @@ void execute_uma_slab_copy(const ImplType &p, const UmaSlabLayout &layout,
     const U64 bucket_threads =
         std::max<U64>(256ULL, std::bit_ceil(exact_threads));
     auto plan_it = p.uma_feat_copy_plans_.find(bucket_threads);
-    if (plan_it == p.uma_feat_copy_plans_.end()) {
-      ensure_copy_pso();
-      MetalCommandPlanDescriptor desc;
-      desc.key = "qwen.uma.feat_copy." + std::to_string(p.owner_id) + ".g" +
-                 std::to_string(bucket_threads);
-      desc.icb_qualified = false;
-      MetalDispatchDescriptor d;
-      d.pipeline_key = "qwen.forward.omlx_m5_forward_copy_bytes";
-      d.kind = MetalDispatchKind::threads;
-      d.barrier_before = false;
-      d.grid = {.width = bucket_threads, .height = 1, .depth = 1};
-      d.threads_per_threadgroup = {.width = 256, .height = 1, .depth = 1};
-      d.resources = {
-          {.argument_index = 0, .resource_slot = 0, .minimum_bytes = 1},
-          {.argument_index = 1, .resource_slot = 1, .minimum_bytes = 1},
-      };
-      d.dynamic_arguments = {
-          {.argument_index = 2, .parameter_offset = 0, .minimum_bytes = 4}};
-      desc.dispatches.push_back(std::move(d));
-      plan_it = p.uma_feat_copy_plans_
-                    .emplace(bucket_threads,
-                             p.context.prepare_command_plan(std::move(desc)))
-                    .first;
+    if (plan_it == p.uma_feat_copy_plans_.end() &&
+        !p.uma_feat_copy_plans_.empty()) {
+      auto lb = p.uma_feat_copy_plans_.lower_bound(bucket_threads);
+      if (lb != p.uma_feat_copy_plans_.end())
+        plan_it = lb;
     }
-    if (!p.uma_feat_copy_params_.has_value()) {
-      p.uma_feat_copy_params_ = p.context.make_parameter_table(
-          {.key = "qwen.uma.feat_params." + std::to_string(p.owner_id),
-           .byte_size = 256,
-           .fields = {{.key = "count", .offset = 0, .size = 4, .alignment = 4}}});
+    if (plan_it == p.uma_feat_copy_plans_.end() ||
+        !p.uma_feat_copy_params_.has_value()) {
+      throw std::logic_error(
+          "Qwen static UMA feature_history copy plan uninitialized");
     }
     p.uma_feat_copy_params_->write("count", words({U32(layout.feature_bytes)}));
     std::vector<MetalBufferBinding> feat_bindings;
@@ -22754,18 +23005,19 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
   snapshot.accounted_bytes = non_kv_checkpoint_bytes();
 
   if (layout.total_slab_bytes > 0ULL) {
-    // When DFlash2 feature_history is present, align slab capacity to a coarse
-    // quantum (32 MiB on real models, 64 KiB on small test fixtures) so
-    // monotonic multi-turn growth resizes at most 1-2 times instead of every
-    // turn while preserving exact slab recycling.
+    // Align variable-size UMA slabs (DFlash2 feature_history or Qwen4 QSA
+    // index_pooled) to a coarse 16 MiB quantum on real models (64 KiB on tiny
+    // fixtures) so monotonic multi-turn growth recycles slabs without per-turn
+    // reallocations.
     const U64 slab_quantum =
-        layout.feature_bytes == 0ULL
+        (layout.feature_bytes == 0ULL && !p.config.is_qwen4_exp)
             ? 4096ULL
-            : (p.h >= 1024U ? (32ULL << 20) : (64ULL << 10));
+            : (p.h >= 1024U ? (16ULL << 20) : (64ULL << 10));
     snapshot.uma_slab =
         pool->acquire(p.context, layout.total_slab_bytes, slab_quantum);
     try {
-      execute_uma_slab_copy(p, layout, *snapshot.uma_slab, true);
+      execute_uma_slab_copy(p, layout, *snapshot.uma_slab, true,
+                            snapshot.position);
     } catch (...) {
       pool->recycle(std::move(snapshot.uma_slab));
       throw;
@@ -22801,6 +23053,7 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
 
 void QwenForward::restore_uma(const QwenUmaContinuation &snapshot) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
   if (p.pending_verify || snapshot.owner_id != p.owner_id ||
       snapshot.execution_identity != p.execution_identity ||
       snapshot.uma_epoch_id == 0ULL ||
@@ -22824,7 +23077,8 @@ void QwenForward::restore_uma(const QwenUmaContinuation &snapshot) {
     if (p.page_pool)
       p.page_pool->restore_prefix(snapshot.kv_lease);
     if (layout.total_slab_bytes > 0ULL)
-      execute_uma_slab_copy(p, layout, *snapshot.uma_slab, false);
+      execute_uma_slab_copy(p, layout, *snapshot.uma_slab, false,
+                            snapshot.position);
     p.ar_in_flight_count_ = 0U;
     p.ar_pipe_cursor_ = 0U;
     p.prefill_in_flight_count_ = 0U;
@@ -22849,9 +23103,11 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
     return;
   }
   auto &p = *impl_;
+  p.ensure_kv_awake();
   if (!source_owner)
     throw std::invalid_argument(
         "Qwen UMA cross-slot restore requires source_owner");
+  source_owner->impl_->ensure_kv_awake();
   const auto &src = *source_owner->impl_;
   if (p.pending_verify || snapshot.owner_id != src.owner_id ||
       snapshot.execution_identity != src.execution_identity ||
@@ -22953,15 +23209,12 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
                                    .bindings = cp_prof.bindings,
                                    .parameters = &cp_prof.parameters}};
         static_cast<void>(p.context.execute_batch(calls));
-        if (snapshot.position != active_tok) {
-          p.page_pool->install_shared_prefix(active_tok, dst_pages,
-                                             snapshot.position);
-        }
       }
     }
 
     if (layout.total_slab_bytes > 0ULL)
-      execute_uma_slab_copy(p, layout, *snapshot.uma_slab, false);
+      execute_uma_slab_copy(p, layout, *snapshot.uma_slab, false,
+                            snapshot.position);
     p.ar_in_flight_count_ = 0U;
     p.ar_pipe_cursor_ = 0U;
     p.prefill_in_flight_count_ = 0U;
@@ -23010,13 +23263,183 @@ void QwenForward::release_uma(QwenUmaContinuation &snapshot) {
   snapshot.accounted_bytes = 0;
 }
 
-void QwenForward::trim_uma_checkpoint_pool(std::size_t max_pooled_slabs) {
-  if (impl_->uma_ckpt_pool_) {
-    impl_->uma_ckpt_pool_->trim(max_pooled_slabs);
-  } else if (impl_->shared_primary_ && impl_->shared_primary_->impl_ &&
-             impl_->shared_primary_->impl_->uma_ckpt_pool_) {
-    impl_->shared_primary_->impl_->uma_ckpt_pool_->trim(max_pooled_slabs);
+void QwenForward::trim_uma_checkpoint_pool(
+    std::size_t max_pooled_slabs) noexcept {
+  auto *pool = impl_->uma_ckpt_pool_.get();
+  if (!pool && impl_->shared_primary_ && impl_->shared_primary_->impl_) {
+    pool = impl_->shared_primary_->impl_->uma_ckpt_pool_.get();
   }
+  if (!pool)
+    return;
+  if (max_pooled_slabs == 0U) {
+    static_cast<void>(pool->trim_free_list());
+  } else {
+    pool->trim(max_pooled_slabs);
+  }
+}
+
+std::uint64_t
+QwenForward::shrink_kv_pool_when_idle(std::uint32_t standby_pages) {
+  auto &p = *impl_;
+  if (p.shared_primary_ != nullptr) {
+    return p.shared_primary_->shrink_kv_pool_when_idle(standby_pages);
+  }
+  U64 freed_bytes = 0ULL;
+  if (p.uma_ckpt_pool_) {
+    freed_bytes += p.uma_ckpt_pool_->trim_free_list();
+  }
+  if (!p.page_pool || p.kv_hibernated_)
+    return freed_bytes;
+  if (p.next_position != 0U || p.pending_verify != 0U ||
+      p.ar_in_flight_count_ != 0U || p.prefill_in_flight_count_ != 0U ||
+      !p.lease_pages_.empty()) {
+    return freed_bytes;
+  }
+  if (p.page_pool->free_pages() != p.page_pool->physical_pages()) {
+    return freed_bytes;
+  }
+  {
+    std::scoped_lock lock(p.shared_secondaries_mu_);
+    for (const Impl *sec : p.shared_secondaries_) {
+      if (!sec)
+        continue;
+      if (sec->next_position != 0U || sec->pending_verify != 0U ||
+          sec->ar_in_flight_count_ != 0U ||
+          sec->prefill_in_flight_count_ != 0U || !sec->lease_pages_.empty()) {
+        return freed_bytes;
+      }
+    }
+  }
+  const U32 phys_pages = p.page_pool->physical_pages();
+  const U32 standby = std::max<U32>(1U, standby_pages);
+  if (standby >= phys_pages) {
+    return freed_bytes;
+  }
+
+  const U64 full_kv_page_b =
+      kv_page_bytes(p.kv_format_, 64U, U32(p.config.num_key_value_heads),
+                    U32(p.config.head_dim));
+  const U64 mla_page_b = mul(mul(64ULL, U64(p.mla_latent)), 2ULL);
+
+  auto find_buffer_idx = [&](const MetalBuffer *target) -> std::optional<std::size_t> {
+    for (std::size_t i = 0; i < p.buffers.size(); ++i) {
+      if (p.buffers[i].get() == target)
+        return i;
+    }
+    return std::nullopt;
+  };
+
+  std::unordered_map<const MetalBuffer *, const MetalBuffer *> ptr_map;
+  p.hibernated_kv_slabs_.clear();
+  p.hibernated_icb_profiles_.clear();
+
+  auto shrink_one_plane = [&](std::size_t blk_i, bool is_s1, Ref &plane_ref,
+                              U64 page_b) {
+    if (!plane_ref.buffer || page_b == 0ULL)
+      return;
+    const auto buf_idx = find_buffer_idx(plane_ref.buffer);
+    if (!buf_idx.has_value())
+      return;
+    const U64 full_b = p.buffers[*buf_idx]->size();
+    const U64 standby_b = std::max<U64>(256ULL, mul(U64(standby), page_b));
+    if (standby_b >= full_b)
+      return;
+    const MetalBuffer *old_ptr = p.buffers[*buf_idx].get();
+    *p.buffers[*buf_idx] = MetalBuffer{};
+    auto tiny_buf =
+        std::make_unique<MetalBuffer>(p.context.make_buffer(standby_b));
+    const MetalBuffer *new_ptr = tiny_buf.get();
+    ptr_map.emplace(old_ptr, new_ptr);
+    p.hibernated_kv_slabs_.push_back(Impl::HibernatedKvSlab{
+        .block_index = blk_i,
+        .is_state1 = is_s1,
+        .buffers_vec_idx = *buf_idx,
+        .full_bytes = full_b,
+        .standby_bytes = standby_b,
+    });
+    plane_ref = Ref{new_ptr, 0, standby_b};
+    p.buffers[*buf_idx] = std::move(tiny_buf);
+    freed_bytes += (full_b - standby_b);
+  };
+
+  // First detach any recorded ICBs referencing the old KV slabs before dropping
+  // their owning unique_ptrs so Metal releases physical UMA pages immediately.
+  std::unordered_set<const MetalBuffer *> target_kv_ptrs;
+  for (std::size_t l = 0; l < p.blocks.size(); ++l) {
+    if (!p.block_uses_kv_page_pool(p.blocks[l]))
+      continue;
+    if (p.blocks[l].state0.buffer)
+      target_kv_ptrs.insert(p.blocks[l].state0.buffer);
+    if (p.blocks[l].type != LayerType::mla_attention &&
+        p.blocks[l].state1.buffer) {
+      target_kv_ptrs.insert(p.blocks[l].state1.buffer);
+    }
+  }
+  if (target_kv_ptrs.empty())
+    return freed_bytes;
+
+  std::unordered_map<const MetalBuffer *, const MetalBuffer *> identity_touch;
+  for (const auto *ptr : target_kv_ptrs)
+    identity_touch.emplace(ptr, ptr);
+  p.rebind_all_profiles(identity_touch, /*rebuild_icbs=*/false);
+  {
+    std::scoped_lock lock(p.shared_secondaries_mu_);
+    for (Impl *sec : p.shared_secondaries_) {
+      if (sec)
+        sec->rebind_all_profiles(identity_touch, /*rebuild_icbs=*/false);
+    }
+  }
+
+  for (std::size_t l = 0; l < p.blocks.size(); ++l) {
+    if (!p.block_uses_kv_page_pool(p.blocks[l]))
+      continue;
+    const bool is_mla = (p.blocks[l].type == LayerType::mla_attention);
+    const U64 pb = is_mla ? mla_page_b : full_kv_page_b;
+    shrink_one_plane(l, /*is_s1=*/false, p.blocks[l].state0, pb);
+    if (!is_mla) {
+      shrink_one_plane(l, /*is_s1=*/true, p.blocks[l].state1, pb);
+    }
+  }
+  if (p.hibernated_kv_slabs_.empty()) {
+    // Restore any detached ICBs if no slab actually shrank.
+    p.rebind_all_profiles(identity_touch, /*rebuild_icbs=*/true);
+    std::scoped_lock lock(p.shared_secondaries_mu_);
+    for (Impl *sec : p.shared_secondaries_) {
+      if (sec)
+        sec->rebind_all_profiles(identity_touch, /*rebuild_icbs=*/true);
+    }
+    return freed_bytes;
+  }
+
+  p.rebind_all_profiles(ptr_map, /*rebuild_icbs=*/false);
+  {
+    std::scoped_lock lock(p.shared_secondaries_mu_);
+    for (Impl *sec : p.shared_secondaries_) {
+      if (!sec)
+        continue;
+      for (const auto &rec : p.hibernated_kv_slabs_) {
+        if (rec.block_index >= sec->blocks.size())
+          continue;
+        if (rec.is_state1) {
+          sec->blocks[rec.block_index].state1 = p.blocks[rec.block_index].state1;
+        } else {
+          sec->blocks[rec.block_index].state0 = p.blocks[rec.block_index].state0;
+        }
+      }
+      sec->rebind_all_profiles(ptr_map, /*rebuild_icbs=*/false);
+    }
+  }
+  p.kv_hibernated_ = true;
+  return freed_bytes;
+}
+
+void QwenForward::expand_kv_pool_on_wake() { impl_->ensure_kv_awake(); }
+
+bool QwenForward::is_kv_hibernated() const noexcept {
+  if (impl_->shared_primary_ != nullptr && impl_->shared_primary_->impl_) {
+    return impl_->shared_primary_->impl_->kv_hibernated_;
+  }
+  return impl_->kv_hibernated_;
 }
 U64 QwenForward::diagnostic_retain_kv_pages() {
   if (!impl_->page_pool)
@@ -24417,6 +24840,7 @@ void QwenForward::restore_from_cold_session_blobs(
     std::span<const std::byte> uma_slab_blob,
     std::span<const U32> kv_page_rope_positions) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
   p.require_no_async_in_flight("restore_from_cold_session_blobs");
   if (p.pending_verify) {
     throw std::logic_error("Qwen cold restore requires no pending verify");

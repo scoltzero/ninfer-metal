@@ -22,13 +22,15 @@ public:
   RequestControlState(const SubmitRequest &request, std::uint32_t vocabulary)
       : sampling_(&request.sampling),
         budget_(request.thinking_budget ? &*request.thinking_budget : nullptr),
+        grammar_(request.grammar_constraint.get()),
         window_(request.sampling.has_penalties()
                     ? std::max<std::size_t>(
                           20, request.sampling.repetition_penalty != 1.0F
                                   ? request.sampling.repetition_context_size
                                   : 20)
                     : 0),
-        thinking_open_(budget_ && budget_->start_in_thinking) {
+        thinking_open_(budget_ && budget_->start_in_thinking),
+        owns_grammar_commit_(true) {
     if (budget_) {
       const auto valid = [vocabulary](const auto &ids) {
         return std::all_of(ids.begin(), ids.end(), [vocabulary](auto id) {
@@ -48,6 +50,41 @@ public:
       history_.push_back(std::uint32_t(request.prompt_tokens[i]));
   }
 
+  // Copies are used for speculative lookahead trials (`auto trial = *controls_`)
+  // and must never commit tentative draft tokens to `grammar_`.
+  RequestControlState(const RequestControlState &other)
+      : sampling_(other.sampling_),
+        budget_(other.budget_),
+        grammar_(other.grammar_),
+        window_(other.window_),
+        marker_width_(other.marker_width_),
+        forced_index_(other.forced_index_),
+        thinking_open_(other.thinking_open_),
+        owns_grammar_commit_(false),
+        thinking_count_(other.thinking_count_),
+        history_(other.history_),
+        recent_(other.recent_) {}
+
+  RequestControlState &operator=(const RequestControlState &other) {
+    if (this != &other) {
+      sampling_ = other.sampling_;
+      budget_ = other.budget_;
+      grammar_ = other.grammar_;
+      window_ = other.window_;
+      marker_width_ = other.marker_width_;
+      forced_index_ = other.forced_index_;
+      thinking_open_ = other.thinking_open_;
+      owns_grammar_commit_ = false;
+      thinking_count_ = other.thinking_count_;
+      history_ = other.history_;
+      recent_ = other.recent_;
+    }
+    return *this;
+  }
+
+  RequestControlState(RequestControlState &&) noexcept = default;
+  RequestControlState &operator=(RequestControlState &&) noexcept = default;
+
   [[nodiscard]] std::optional<std::uint32_t> forced_token() const {
     if (!thinking_open_ ||
         thinking_count_ < std::max(0, budget_->budget - 1))
@@ -57,6 +94,9 @@ public:
   }
 
   void accept(std::int32_t token) {
+    if (owns_grammar_commit_ && grammar_ != nullptr) {
+      grammar_->accept_committed(std::span<const std::int32_t>(&token, 1));
+    }
     if (window_ != 0) {
       history_.push_back(std::uint32_t(token));
       if (history_.size() > window_)
@@ -89,6 +129,38 @@ public:
     }
   }
 
+  [[nodiscard]] bool has_grammar() const noexcept { return grammar_ != nullptr; }
+  [[nodiscard]] GrammarConstraint *grammar() const noexcept { return grammar_; }
+  [[nodiscard]] bool is_grammar_active() const noexcept {
+    return grammar_ != nullptr && grammar_->is_active();
+  }
+  [[nodiscard]] bool is_grammar_terminated() const noexcept {
+    return grammar_ != nullptr && grammar_->is_terminated();
+  }
+
+  [[nodiscard]] std::uint32_t prepare_grammar_bitmasks(
+      std::span<const std::int32_t> draft_tokens,
+      std::vector<std::uint32_t> &out_words,
+      std::size_t &out_mask_words_per_row) const {
+    out_words.clear();
+    out_mask_words_per_row = 0;
+    if (!grammar_ || grammar_->is_terminated())
+      return 0U;
+    const std::size_t words = grammar_->mask_words();
+    if (words == 0)
+      return 0U;
+    const std::size_t rows = 1U + draft_tokens.size();
+    out_words.assign(rows * words, 0xFFFFFFFFU);
+    std::uint32_t active_mask = 0U;
+    grammar_->fill_lookahead_bitmasks(draft_tokens, out_words, active_mask);
+    if (active_mask == 0U) {
+      out_words.clear();
+      return 0U;
+    }
+    out_mask_words_per_row = words;
+    return active_mask;
+  }
+
   void append_penalties(std::vector<RequestPenaltyToken> &entries) const {
     if (history_.empty())
       return;
@@ -118,10 +190,13 @@ public:
 
   [[nodiscard]] std::size_t max_penalty_tokens() const { return window_; }
 
-  // Returns true if this request may require penalty adjustment or a forced
-  // thinking close within the next `lookahead` sampled tokens.
+  // Returns true if this request may require penalty adjustment, grammar
+  // bitmask intervention, or a forced thinking close within the next
+  // `lookahead` sampled tokens.
   [[nodiscard]] bool needs_intervention_within(std::size_t lookahead) const noexcept {
     if (window_ != 0)
+      return true;
+    if (grammar_ != nullptr && (grammar_->is_active() || lookahead > 1U))
       return true;
     if (!budget_)
       return false;
@@ -151,8 +226,10 @@ private:
 
   const SamplingSpec *sampling_;
   const ThinkingBudget *budget_;
+  GrammarConstraint *grammar_ = nullptr;
   std::size_t window_, marker_width_ = 0, forced_index_ = 0;
   bool thinking_open_;
+  bool owns_grammar_commit_ = true;
   std::int32_t thinking_count_ = 0;
   std::deque<std::uint32_t> history_;
   std::deque<std::int32_t> recent_;
@@ -191,10 +268,25 @@ public:
       adjust.reset();
   }
 
+  void ensure_bitmask_capacity(std::size_t words_per_row) {
+    const std::size_t required = std::max<std::size_t>(
+        words_per_row, (std::size_t(vocabulary_) + 31U) / 32U);
+    if (required == 0 || (bitmasks_ && required == mask_words_per_row_))
+      return;
+    mask_words_per_row_ = required;
+    bitmasks_.emplace(context_.make_buffer(
+        std::uint64_t(mask_words_per_row_) * 8U * sizeof(std::uint32_t)));
+    for (auto &k : bitmask_kernels_)
+      k.reset();
+  }
+
   [[nodiscard]] PositionSamplingResult sample(
       std::span<const PositionSamplingRow> rows,
       std::span<const std::array<std::uint32_t, 2>> ranges,
-      std::span<const RequestPenaltyToken> entries, std::uint32_t source_row) {
+      std::span<const RequestPenaltyToken> entries, std::uint32_t source_row,
+      std::span<const std::uint32_t> bitmask_words = {},
+      std::size_t mask_words_per_row = 0,
+      std::uint32_t active_rows_mask = 0U) {
     auto &copy = copies_.at(rows.size() - 1);
     if (!copy)
       copy.emplace(make_copy(rows.size()));
@@ -220,6 +312,39 @@ public:
       pre.timing.gpu_ms += update.timing.gpu_ms;
       pre.timing.wall_ms += update.timing.wall_ms;
     }
+    const std::uint32_t row_mask =
+        active_rows_mask & ((1U << width) - 1U);
+    if (row_mask != 0U && !bitmask_words.empty() && mask_words_per_row > 0) {
+      ensure_bitmask_capacity(mask_words_per_row);
+      if (!bitmasks_ ||
+          bitmask_words.size() < std::size_t(width) * mask_words_per_row ||
+          bitmask_words.size_bytes() > bitmasks_->size()) {
+        throw std::logic_error("request grammar bitmask staging invalid");
+      }
+      if (mask_words_per_row == mask_words_per_row_) {
+        bitmasks_->write(std::as_bytes(
+            bitmask_words.first(std::size_t(width) * mask_words_per_row)));
+      } else {
+        std::vector<std::uint32_t> padded(
+            std::size_t(width) * mask_words_per_row_, 0xFFFFFFFFU);
+        for (std::uint32_t r = 0; r < width; ++r) {
+          std::memcpy(padded.data() + std::size_t(r) * mask_words_per_row_,
+                      bitmask_words.data() + std::size_t(r) * mask_words_per_row,
+                      mask_words_per_row * sizeof(std::uint32_t));
+        }
+        bitmasks_->write(std::as_bytes(std::span<const std::uint32_t>(padded)));
+      }
+      auto &mask_k = bitmask_kernels_.at(width - 1);
+      if (!mask_k)
+        mask_k.emplace(make_bitmask(width));
+      std::memcpy(mask_k->profile.parameter_data.data() + mask_k->source_offset,
+                  &row_mask, sizeof(row_mask));
+      mask_k->profile.parameters.write("step", mask_k->profile.parameter_data);
+      const auto masked = dispatch(mask_k->profile);
+      pre.dispatch_count += masked.dispatch_count;
+      pre.timing.gpu_ms += masked.timing.gpu_ms;
+      pre.timing.wall_ms += masked.timing.wall_ms;
+    }
     auto result = sampler_.sample(rows);
     result.submission.dispatch_count += pre.dispatch_count;
     result.submission.timing.gpu_ms += pre.timing.gpu_ms;
@@ -229,7 +354,10 @@ public:
 
   [[nodiscard]] PositionSamplingResult sample_cached(
       const PositionSamplingRow &row, std::span<const std::byte> raw,
-      std::span<const RequestPenaltyToken> entries) {
+      std::span<const RequestPenaltyToken> entries,
+      std::span<const std::uint32_t> bitmask_words = {},
+      std::size_t mask_words_per_row = 0,
+      std::uint32_t active_rows_mask = 0U) {
     if (raw.size_bytes() != std::uint64_t(vocabulary_) * 2U)
       throw std::logic_error("cached request anchor logits unavailable");
     scratch_.write(raw);
@@ -248,6 +376,26 @@ public:
                   range.data(), sizeof(range));
       adjust->profile.parameters.write("step", adjust->profile.parameter_data);
       updated = dispatch(adjust->profile);
+    }
+    const std::uint32_t row_mask = active_rows_mask & 1U;
+    if (row_mask != 0U && !bitmask_words.empty() && mask_words_per_row > 0) {
+      ensure_bitmask_capacity(mask_words_per_row);
+      if (!bitmasks_ || bitmask_words.size() < mask_words_per_row ||
+          mask_words_per_row * sizeof(std::uint32_t) > bitmasks_->size()) {
+        throw std::logic_error("cached request grammar bitmask staging invalid");
+      }
+      bitmasks_->write(
+          std::as_bytes(bitmask_words.first(mask_words_per_row)));
+      auto &mask_k = bitmask_kernels_.front();
+      if (!mask_k)
+        mask_k.emplace(make_bitmask(1));
+      std::memcpy(mask_k->profile.parameter_data.data() + mask_k->source_offset,
+                  &row_mask, sizeof(row_mask));
+      mask_k->profile.parameters.write("step", mask_k->profile.parameter_data);
+      const auto masked = dispatch(mask_k->profile);
+      updated.dispatch_count += masked.dispatch_count;
+      updated.timing.gpu_ms += masked.timing.gpu_ms;
+      updated.timing.wall_ms += masked.timing.wall_ms;
     }
     auto result = sampler_.sample(std::span(&row, 1));
     result.submission.dispatch_count += updated.dispatch_count;
@@ -285,6 +433,20 @@ private:
     return {program.finish(true), offset};
   }
 
+  [[nodiscard]] Kernel make_bitmask(std::size_t rows) {
+    forward::Encoder program(context_, libraries_, std::uint32_t(rows),
+                             plan_key_ + ".bitmask." + std::to_string(rows));
+    auto &apply = program.emit("position_sampling", "omlx_m5_position_apply_logit_bitmask",
+                               {.width = vocabulary_, .height = rows}, {.width = 256},
+                               {{&scratch_, 0, scratch_.size()},
+                                {&*bitmasks_, 0, bitmasks_->size()}});
+    const auto offset = program.dynamic(apply, 2, forward::words({0U}));
+    program.constant(apply, 3,
+                     forward::words({vocabulary_, std::uint32_t(rows),
+                                     std::uint32_t(mask_words_per_row_), 0U}));
+    return {program.finish(true), offset};
+  }
+
   [[nodiscard]] MetalSubmission dispatch(forward::Profile &profile) const {
     if (profile.icb)
       return context_.replay_icb(*profile.icb);
@@ -298,11 +460,13 @@ private:
   const MetalBuffer &raw_;
   std::uint32_t vocabulary_;
   std::size_t max_penalties_;
+  std::size_t mask_words_per_row_ = 0;
   std::string plan_key_;
   MetalBuffer scratch_;
   std::optional<MetalBuffer> penalties_;
+  std::optional<MetalBuffer> bitmasks_;
   PositionKeyedSampler sampler_;
-  std::array<std::optional<Kernel>, 8> copies_{}, adjustments_{};
+  std::array<std::optional<Kernel>, 8> copies_{}, adjustments_{}, bitmask_kernels_{};
 };
 
 } // namespace omlx::m5::detail

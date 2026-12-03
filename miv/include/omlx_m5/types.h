@@ -1,9 +1,12 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -12,6 +15,12 @@
 #include "omlx_m5/kv_accel.h"
 
 namespace omlx::m5 {
+
+namespace CancelFlags {
+inline constexpr std::uint8_t kNone = 0x00;
+inline constexpr std::uint8_t kSoftStop = 0x01;
+inline constexpr std::uint8_t kHardAbort = 0x02;
+} // namespace CancelFlags
 
 inline constexpr char kDefaultServingSamplingContract[] = "position_coupled_v1";
 inline constexpr std::uint32_t kMaxMtpDraftTokens = 5;
@@ -210,17 +219,138 @@ enum class SpeculativeBackend {
   dflash2,
 };
 
+enum class PromptLookupMode : std::uint8_t {
+  Off = 0,  // "off"
+  Auto = 1, // "auto"
+  On = 2,   // "on"
+};
+
+[[nodiscard]] constexpr const char *
+prompt_lookup_mode_to_string(PromptLookupMode mode) noexcept {
+  switch (mode) {
+  case PromptLookupMode::Off:
+    return "off";
+  case PromptLookupMode::Auto:
+    return "auto";
+  case PromptLookupMode::On:
+    return "on";
+  }
+  return "auto";
+}
+
+[[nodiscard]] constexpr const char *to_string(PromptLookupMode mode) noexcept {
+  return prompt_lookup_mode_to_string(mode);
+}
+
+[[nodiscard]] constexpr std::optional<PromptLookupMode>
+try_parse_prompt_lookup_mode(std::string_view value) noexcept {
+  if (detail::ascii_iequals(value, "off") ||
+      detail::ascii_iequals(value, "false") ||
+      detail::ascii_iequals(value, "0")) {
+    return PromptLookupMode::Off;
+  }
+  if (detail::ascii_iequals(value, "auto")) {
+    return PromptLookupMode::Auto;
+  }
+  if (detail::ascii_iequals(value, "on") ||
+      detail::ascii_iequals(value, "true") ||
+      detail::ascii_iequals(value, "1")) {
+    return PromptLookupMode::On;
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] inline PromptLookupMode
+parse_prompt_lookup_mode(std::string_view value) {
+  if (const auto parsed = try_parse_prompt_lookup_mode(value)) {
+    return *parsed;
+  }
+  throw std::invalid_argument(
+      "prompt_lookup must be 'off', 'auto', or 'on', got: " +
+      std::string(value));
+}
+
 struct SpeculativeOptions {
   SpeculativeBackend backend = SpeculativeBackend::none;
   std::uint32_t draft_tokens = 0;
+  PromptLookupMode prompt_lookup = PromptLookupMode::Auto;
 };
 
 enum class EventKind {
+  started,
   tokens,
   finished,
   aborted,
   failed,
 };
+
+enum class PrefixCheckpointKind : std::uint8_t {
+  SharedPinned = 0,
+  SessionAnchor = 1,
+  PreGenHistory = 2,
+  PostDecode = 3,
+};
+
+[[nodiscard]] constexpr const char *
+prefix_checkpoint_kind_to_string(PrefixCheckpointKind kind) noexcept {
+  switch (kind) {
+  case PrefixCheckpointKind::SharedPinned:
+    return "shared_pinned";
+  case PrefixCheckpointKind::SessionAnchor:
+    return "session_anchor";
+  case PrefixCheckpointKind::PreGenHistory:
+    return "pre_gen_history";
+  case PrefixCheckpointKind::PostDecode:
+    return "post_decode";
+  }
+  return "session_anchor";
+}
+
+[[nodiscard]] constexpr const char *
+to_string(PrefixCheckpointKind kind) noexcept {
+  return prefix_checkpoint_kind_to_string(kind);
+}
+
+struct PrefixCheckpointTarget {
+  std::uint32_t token_offset = 0;
+  PrefixCheckpointKind kind = PrefixCheckpointKind::SessionAnchor;
+  bool pin = false;
+};
+
+enum class RequestPriority : std::uint8_t {
+  Interactive = 0,
+  Normal = 1,
+  Background = 2,
+};
+
+[[nodiscard]] constexpr const char *
+request_priority_to_string(RequestPriority priority) noexcept {
+  switch (priority) {
+  case RequestPriority::Interactive:
+    return "interactive";
+  case RequestPriority::Normal:
+    return "normal";
+  case RequestPriority::Background:
+    return "background";
+  }
+  return "normal";
+}
+
+class GrammarConstraint {
+public:
+  virtual ~GrammarConstraint() = default;
+  [[nodiscard]] virtual std::size_t mask_words() const noexcept = 0;
+  [[nodiscard]] virtual bool is_active() const noexcept = 0;
+  [[nodiscard]] virtual bool is_terminated() const noexcept = 0;
+  virtual void fill_lookahead_bitmasks(
+      std::span<const std::int32_t> draft_tokens,
+      std::span<std::uint32_t> out_words,
+      std::uint32_t &out_active_rows_bitmask) = 0;
+  virtual void accept_committed(
+      std::span<const std::int32_t> committed_tokens) = 0;
+};
+
+class GpuExecutionArbiter;
 
 struct LoadProgress {
   std::string phase;             // "preparing" | "verifying" | "uploading" | "initializing" | "draft_verifying" | "draft_uploading" | "ready"
@@ -271,6 +401,10 @@ struct LoadOptions {
   double rope_yarn_mscale = 0.0;
 
   LoadProgressCallback progress_callback;
+
+  bool prefix_cache_nvme_spill = true;
+  bool prefix_cache_persist_on_shutdown = true;
+  std::shared_ptr<GpuExecutionArbiter> gpu_arbiter;
 };
 
 struct TrimCacheReport {
@@ -281,6 +415,10 @@ struct TrimCacheReport {
 
 struct SchedulerHint {
   bool gpu_contended = false;
+  std::uint32_t active_models = 1;
+  double target_gpu_slice_ms = 0.0;
+  std::uint32_t max_prefill_chunk_tokens = 0;
+  double fair_share_weight = 1.0;
 };
 
 struct SamplingSpec {
@@ -315,6 +453,12 @@ struct SubmitRequest {
   std::vector<std::vector<std::int32_t>> stop_token_seqs;
   bool pin_prefix = false;
   std::optional<ThinkingBudget> thinking_budget;
+  bool emit_started_event = false;
+  RequestPriority priority = RequestPriority::Normal;
+  std::string session_id;
+  std::uint64_t session_id_hash = 0;
+  std::vector<PrefixCheckpointTarget> checkpoint_targets;
+  std::shared_ptr<GrammarConstraint> grammar_constraint;
 };
 
 struct RequestStats {
@@ -323,6 +467,9 @@ struct RequestStats {
   std::uint64_t ar_steps = 0;
   std::string decode_mode;
   std::string fallback_reason;
+  std::uint64_t prefix_created_tokens = 0;
+  PrefixCheckpointKind matched_checkpoint_kind =
+      PrefixCheckpointKind::SessionAnchor;
 };
 
 struct TokenEvent {
