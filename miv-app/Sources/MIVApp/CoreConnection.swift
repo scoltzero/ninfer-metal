@@ -100,6 +100,27 @@ struct CoreHealth: Decodable {
     let loadingModels: [CoreModelTransition]?
 }
 
+struct CoreReasoningEffortCapabilities: Decodable, Equatable {
+    let supported: Bool?
+    let levels: [String]?
+    let defaultLevel: String?
+    enum CodingKeys: String, CodingKey {
+        case supported, levels
+        case defaultLevel = "default"
+    }
+}
+
+struct CoreThinkingCapabilities: Decodable, Equatable {
+    let supported: Bool?
+    let defaultEnabled: Bool?
+    let supportsThinkingBudget: Bool?
+    let reasoningEffort: CoreReasoningEffortCapabilities?
+}
+
+struct CoreModelCapabilities: Decodable, Equatable {
+    let thinking: CoreThinkingCapabilities?
+}
+
 struct CoreModel: Decodable, Identifiable {
     let id: String
     let maxModelLen, maxContext, maxConcurrency, activeRequests, residentMemoryBytes: Int?
@@ -114,6 +135,8 @@ struct CoreModel: Decodable, Identifiable {
     let ropeYarnFactorEffective: Double?
     let ropeYarnActive: Bool?
     let kvPhysicalPoolPages, kvLogicalMaxPages: UInt64?
+    let reasoningEfforts: [String]?
+    let capabilities: CoreModelCapabilities?
 }
 
 struct CoreFailure: LocalizedError {

@@ -181,6 +181,103 @@ final class CoreServiceTests: XCTestCase {
         XCTAssertNil(mla.kvLogicalMaxPages)
     }
 
+    func testCoreModelDecodesReasoningEffortCapabilitiesAndLegacyFallback() throws {
+        struct ModelList: Decodable { let data: [CoreModel] }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+
+        let payload = #"""
+        {
+            "data": [
+                {
+                    "id": "qwen3.8-flash-next",
+                    "max_model_len": 262144,
+                    "reasoning_efforts": ["low", "medium", "xhigh"],
+                    "capabilities": {
+                        "thinking": {
+                            "supported": true,
+                            "default_enabled": true,
+                            "supports_thinking_budget": true,
+                            "reasoning_effort": {
+                                "supported": true,
+                                "levels": ["low", "medium", "xhigh"],
+                                "default": "xhigh"
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "qwen3.6-35b-a3b",
+                    "max_model_len": 262144,
+                    "reasoning_efforts": [],
+                    "capabilities": {
+                        "thinking": {
+                            "supported": true,
+                            "default_enabled": true,
+                            "supports_thinking_budget": true,
+                            "reasoning_effort": {
+                                "supported": false,
+                                "levels": [],
+                                "default": null
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "legacy-model",
+                    "max_model_len": 32768
+                }
+            ]
+        }
+        """#
+
+        let models = try decoder.decode(ModelList.self, from: Data(payload.utf8)).data
+        XCTAssertEqual(models.count, 3)
+
+        let qwen38 = models[0]
+        XCTAssertEqual(qwen38.id, "qwen3.8-flash-next")
+        XCTAssertEqual(qwen38.reasoningEfforts, ["low", "medium", "xhigh"])
+        XCTAssertEqual(
+            qwen38.capabilities,
+            CoreModelCapabilities(
+                thinking: CoreThinkingCapabilities(
+                    supported: true,
+                    defaultEnabled: true,
+                    supportsThinkingBudget: true,
+                    reasoningEffort: CoreReasoningEffortCapabilities(
+                        supported: true,
+                        levels: ["low", "medium", "xhigh"],
+                        defaultLevel: "xhigh"
+                    )
+                )
+            )
+        )
+
+        let qwen36 = models[1]
+        XCTAssertEqual(qwen36.id, "qwen3.6-35b-a3b")
+        XCTAssertEqual(qwen36.reasoningEfforts, [])
+        XCTAssertEqual(
+            qwen36.capabilities,
+            CoreModelCapabilities(
+                thinking: CoreThinkingCapabilities(
+                    supported: true,
+                    defaultEnabled: true,
+                    supportsThinkingBudget: true,
+                    reasoningEffort: CoreReasoningEffortCapabilities(
+                        supported: false,
+                        levels: [],
+                        defaultLevel: nil
+                    )
+                )
+            )
+        )
+
+        let legacy = models[2]
+        XCTAssertEqual(legacy.id, "legacy-model")
+        XCTAssertNil(legacy.reasoningEfforts)
+        XCTAssertNil(legacy.capabilities)
+    }
+
     func testOlderCoreAndRejectedKeyRemainDistinctFromHealth() async throws {
         let connection = client(host: "older.test", key: "wrong")
         let health = try await connection.health()

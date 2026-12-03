@@ -971,6 +971,15 @@ private struct MIVModelSettings: View {
     }
 
     private var running: CoreModel? { service.models.first { $0.id == draft.apiID } }
+    private var reportedReasoningEfforts: [String] {
+        if let levels = running?.capabilities?.thinking?.reasoningEffort?.levels, !levels.isEmpty {
+            return levels
+        }
+        return running?.reasoningEfforts ?? []
+    }
+    private var reportedDefaultReasoningEffort: String? {
+        running?.capabilities?.thinking?.reasoningEffort?.defaultLevel
+    }
     private var configured: MIVConfiguredModel? {
         service.configuredModels.first { CoreService.normalPath($0.directory) == draft.directory && (draft.sourceID == nil || $0.id == draft.sourceID) }
     }
@@ -1839,7 +1848,23 @@ private struct MIVModelSettings: View {
                 .buttonStyle(.omlx(.plain, size: .small))
             }
         default:
-            TextInput(text: value, placeholder: inherited(field, generation: generation), mono: true, width: .controlCompact)
+            if field.id == "reasoning_effort", !reportedReasoningEfforts.isEmpty {
+                let current = value.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                VStack(alignment: .trailing, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Button("继承") { value.wrappedValue = "" }
+                            .buttonStyle(.omlx(current.isEmpty ? .primary : .normal, size: .small))
+                        ForEach(reportedReasoningEfforts, id: \.self) { level in
+                            let label = level == reportedDefaultReasoningEffort ? "\(level) (默认)" : level
+                            Button(label) { value.wrappedValue = level }
+                                .buttonStyle(.omlx(current == level ? .primary : .normal, size: .small))
+                        }
+                    }
+                    TextInput(text: value, placeholder: inherited(field, generation: generation), mono: true, width: .controlCompact)
+                }
+            } else {
+                TextInput(text: value, placeholder: inherited(field, generation: generation), mono: true, width: .controlCompact)
+            }
         }
     }
 
