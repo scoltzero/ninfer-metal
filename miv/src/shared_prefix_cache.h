@@ -1452,9 +1452,39 @@ public:
         break;
       }
     }
-    if (target_free_bytes > 0 && evicted > 0) {
+    if (evicted > 0 || has_in_flight_archives()) {
       flush_cold_writes();
     }
+    try {
+      program_at(0).trim_uma_checkpoint_pool(0);
+    } catch (...) {
+    }
+    const std::uint64_t freed_bytes =
+        (before_bytes > cached_bytes()) ? (before_bytes - cached_bytes())
+                                        : 0ULL;
+    return {evicted, freed_bytes};
+  }
+
+  template <class SlotProgramFn>
+  std::pair<std::uint64_t, std::uint64_t>
+  trim_all_resident(SlotProgramFn &&program_at) noexcept {
+    drain_completed_archives();
+    const std::uint64_t before_bytes = cached_bytes();
+    std::uint64_t evicted = 0;
+    while (!entries_.empty()) {
+      const std::size_t before_n = entries_.size();
+      try {
+        if (!evict_for_page_pressure(std::nullopt, program_at)) {
+          break;
+        }
+        if (entries_.size() < before_n) {
+          ++evicted;
+        }
+      } catch (...) {
+        break;
+      }
+    }
+    flush_cold_writes();
     try {
       program_at(0).trim_uma_checkpoint_pool(0);
     } catch (...) {

@@ -23158,9 +23158,6 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
           p.page_pool->install_shared_prefix(active_tok, dst_pages,
                                              snapshot.position, false,
                                              snapshot.kv_page_rope_positions);
-          for (U32 s : dst_pages) {
-            p.page_pool->release_page(s);
-          }
         }
 
         const U64 page_bytes = kv_page_bytes(p.kv_format_, 64U,

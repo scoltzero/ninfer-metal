@@ -1314,12 +1314,14 @@ Json test_end_to_end_engine_parity(const std::filesystem::path &qwen_fixtures,
     roll_ar_opts.max_context = 2048;
     roll_ar_opts.sampling_contract = "position_coupled_v1";
     roll_ar_opts.spec_search = "off";
+    roll_ar_opts.kvmem_disk_path = (work_dir / "nvme_cache").string();
     roll_ar_opts.path_overrides = {
         {"artifact", (work_dir / "qwen_affine_bundled_mtp.omlxm5").string()},
         {"qwen_ar_metallib", qwen_metallib},
         {"enable_mtp", "0"},
         {"prefix_cache_bytes", "67108864"},
         {"rolling_prefix_cache", "on"},
+        {"kvmem_disk_path", (work_dir / "nvme_cache").string()},
     };
     auto roll_ar = Engine::create(roll_ar_opts);
 
@@ -1423,6 +1425,20 @@ Json test_end_to_end_engine_parity(const std::filesystem::path &qwen_fixtures,
       std::vector<std::int32_t> seed_tokens;
       auto seed = start(t1, seed_tokens);
       while (!seed->advance()) {
+      }
+      // Warm slot 1 with a short dummy turn while seed still holds slot 0 so
+      // both slots have warm frontiers and slot_last_used_tick[1] > [0]; then
+      // blocker deterministically selects slot 0 (oldest LRU), forcing warm
+      // onto slot 1 for a true cross-slot prefix hit.
+      {
+        SubmitRequest warm_slot1;
+        warm_slot1.prompt_tokens = make_prompt_i32(5U, 131U, 257U);
+        warm_slot1.max_new_tokens = 1;
+        std::vector<std::int32_t> dummy_tokens;
+        auto dummy = start(warm_slot1, dummy_tokens);
+        while (!dummy->advance()) {
+        }
+        dummy.reset();
       }
       seed.reset();
       require(seed_tokens == ar_t1.tokens, "B=2 MTP seed differs from AR");

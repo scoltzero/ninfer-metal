@@ -459,6 +459,7 @@ struct SubmitRequest {
   std::uint64_t session_id_hash = 0;
   std::vector<PrefixCheckpointTarget> checkpoint_targets;
   std::shared_ptr<GrammarConstraint> grammar_constraint;
+  std::optional<PromptLookupMode> prompt_lookup;
 };
 
 struct RequestStats {
@@ -470,6 +471,8 @@ struct RequestStats {
   std::uint64_t prefix_created_tokens = 0;
   PrefixCheckpointKind matched_checkpoint_kind =
       PrefixCheckpointKind::SessionAnchor;
+  std::int32_t slot_id = -1;
+  double prefill_tps = 0.0;
 };
 
 struct TokenEvent {
@@ -651,6 +654,10 @@ struct StatsReport {
   bool rope_yarn_effective_reported = false;
   bool rope_yarn_active_reported = false;
   bool kv_pool_geometry_reported = false;
+
+  double nvme_index_load_ms = 0.0;
+  std::uint64_t nvme_index_entries = 0;
+  std::uint64_t mtp_shared_kv_pages = 0;
 };
 
 using RuntimeStats = StatsReport;

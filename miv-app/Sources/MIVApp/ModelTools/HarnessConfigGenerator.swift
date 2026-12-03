@@ -475,6 +475,7 @@ enum HarnessConfigGenerator {
             "      miv:",
             "        displayName: MIV",
             "        api: openai-responses",
+            "        transport: sse",
             "        baseURL: \(tomlQuote(openAIBase))",
             "        apiKeyEnv: MIV_API_KEY",
             "        models:",
@@ -484,19 +485,19 @@ enum HarnessConfigGenerator {
             yamlLines.append("            name: \(tomlQuote("\(m.id) (\(m.formattedContextLabel))"))")
             yamlLines.append("            contextWindow: \(m.maxContext)")
             yamlLines.append("            maxTokens: \(m.maxOutputTokens)")
-            yamlLines.append("            reasoning: \(m.thinkingSupported ? "true" : "false")")
-            yamlLines.append("            input:")
-            yamlLines.append("              - text")
-            if m.modelType == "vlm" {
-                yamlLines.append("              - image")
+            let efforts = m.effectiveEfforts
+            if !efforts.isEmpty {
+                let mapping = efforts.map { "\($0): \($0)" }.joined(separator: ", ")
+                yamlLines.append("            reasoningEfforts: {\(mapping)}")
             }
+            let modalities = m.modelType == "vlm" ? "[text, image]" : "[text]"
+            yamlLines.append("            input: \(modalities)")
         }
-        yamlLines.append("")
-        yamlLines.append("# Default model for new sessions")
         yamlLines.append("- id: agent-default-model")
         yamlLines.append("  name: \"@deepseek-ai/dsh-agent-default-model\"")
         yamlLines.append("  config:")
-        yamlLines.append("    defaultModel: \(tomlQuote("miv/\(selectedModel.id)"))")
+        yamlLines.append("    provider: miv")
+        yamlLines.append("    model: \(tomlQuote(selectedModel.id))")
         let patchYAML = yamlLines.joined(separator: "\n") + "\n"
 
         let credsYAML = buildDSHCredentialsYAML(

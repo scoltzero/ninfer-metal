@@ -408,6 +408,7 @@ private let mivPresetTransientKVRopeKeys: [String] = [
     "actkv_lrfu_decay",
     "kvmem_disk_gb",
     "kvmem_recall_top_pages",
+    "rolling_prefix_cache",
     "rope_yarn_factor",
     "rope_yarn_original_max_position_embeddings",
     "rope_yarn_beta_fast",
@@ -723,7 +724,16 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
             let inheritedSpec = inherited[MIVSpecBackend.key]?.trimmingCharacters(in: .whitespacesAndNewlines)
             let existingSpec = (explicitSpec?.isEmpty == false ? explicitSpec : nil)
                 ?? (inheritedSpec?.isEmpty == false ? inheritedSpec : nil)
-            if existingSpec == MIVSpecBackend.dflash2.rawValue || existingSpec == MIVSpecBackend.mtp.rawValue {
+            if existingSpec == MIVSpecBackend.mtp.rawValue {
+                engine.removeValue(forKey: "draft_dir")
+                engine.removeValue(forKey: "draft_artifact")
+                if let curDepth = engine["draft_tokens"].flatMap(Int.init), curDepth > 5 {
+                    engine["draft_tokens"] = "0"
+                }
+                return
+            }
+            if existingSpec == MIVSpecBackend.dflash2.rawValue {
+                engine.removeValue(forKey: "mtp_artifact")
                 return
             }
             if hasEmbeddedMTP {
@@ -907,6 +917,15 @@ enum MIVModelPresetStore {
         return decoded.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    private static func persistGlobalProfiles(_ list: [MIVCustomConfigPreset], to defaults: UserDefaults) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(list)
+        if defaults.data(forKey: defaultsKey) != data {
+            defaults.set(data, forKey: defaultsKey)
+        }
+    }
+
     @discardableResult
     static func save(name: String,
                      engine: [String: String],
@@ -914,7 +933,7 @@ enum MIVModelPresetStore {
                      to defaults: UserDefaults) throws -> [MIVCustomConfigPreset] {
         var existing = load(from: defaults)
         _ = try saveModelProfile(name: name, engine: engine, generation: generation, into: &existing)
-        defaults.set(try JSONEncoder().encode(existing), forKey: defaultsKey)
+        try persistGlobalProfiles(existing, to: defaults)
         return existing
     }
 
@@ -925,7 +944,7 @@ enum MIVModelPresetStore {
                        in defaults: UserDefaults) throws -> [MIVCustomConfigPreset] {
         var existing = load(from: defaults)
         _ = try updateModelProfile(id: id, engine: engine, generation: generation, in: &existing)
-        defaults.set(try JSONEncoder().encode(existing), forKey: defaultsKey)
+        try persistGlobalProfiles(existing, to: defaults)
         return existing
     }
 
@@ -935,7 +954,7 @@ enum MIVModelPresetStore {
                        in defaults: UserDefaults) throws -> [MIVCustomConfigPreset] {
         var existing = load(from: defaults)
         _ = try renameModelProfile(id: id, to: newName, in: &existing)
-        defaults.set(try JSONEncoder().encode(existing), forKey: defaultsKey)
+        try persistGlobalProfiles(existing, to: defaults)
         return existing
     }
 
@@ -943,9 +962,7 @@ enum MIVModelPresetStore {
     static func delete(id: String, from defaults: UserDefaults) -> [MIVCustomConfigPreset] {
         var remaining = load(from: defaults)
         deleteModelProfile(id: id, from: &remaining)
-        if let data = try? JSONEncoder().encode(remaining) {
-            defaults.set(data, forKey: defaultsKey)
-        }
+        try? persistGlobalProfiles(remaining, to: defaults)
         return remaining
     }
 
@@ -1395,8 +1412,17 @@ struct ModelField: Identifiable {
                 } else { result[field.id] = raw }
             }
         }
-        if result["spec_backend"] as? String == "mtp", let depth = result["draft_tokens"] as? Int, depth > 5 {
-            throw CoreFailure("MTP 每轮最多 5 个草稿 token。")
+        if result["spec_backend"] as? String == "none" {
+            result["draft_tokens"] = 0
+            result.removeValue(forKey: "draft_dir")
+            result.removeValue(forKey: "draft_artifact")
+            result.removeValue(forKey: "mtp_artifact")
+        } else if result["spec_backend"] as? String == "mtp" {
+            result.removeValue(forKey: "draft_dir")
+            result.removeValue(forKey: "draft_artifact")
+            if let depth = result["draft_tokens"] as? Int, depth > 5 {
+                throw CoreFailure("MTP 每轮最多 5 个草稿 token。")
+            }
         }
         if (result[MIVKVAccelMode.key] as? String) != MIVKVAccelMode.off.rawValue,
            let budget = result["actkv_budget_tokens"] as? Int, budget > 0,

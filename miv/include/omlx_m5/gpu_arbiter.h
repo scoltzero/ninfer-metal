@@ -68,6 +68,9 @@ public:
   [[nodiscard]] std::uint32_t active_model_count() const noexcept {
     return active_models_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] std::uint32_t registered_model_count() const noexcept {
+    return registered_models_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] double recommended_slice_ms(std::uint32_t client_id) const noexcept;
 
   // Zero-lock fast path when active_models_ <= 1: returns no-op Lease immediately.
@@ -114,6 +117,7 @@ private:
   mutable std::mutex mu_;
   std::condition_variable cv_;
   std::atomic<std::uint32_t> active_models_{0};
+  std::atomic<std::uint32_t> registered_models_{0};
   std::atomic<std::uint64_t> total_wait_ns_{0};
   std::atomic<std::uint64_t> total_grants_{0};
 

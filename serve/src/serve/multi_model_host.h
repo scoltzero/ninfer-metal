@@ -58,6 +58,7 @@ struct ModelInstance {
   std::int32_t max_output_tokens = 0;
   std::map<std::string, std::int32_t> thinking_effort_budgets;
   ModelScaleProfile scale_profile{};
+  ModelServeConfig source_config{};
 };
 
 // Queries total physical RAM via sysctl hw.memsize on Apple Silicon.

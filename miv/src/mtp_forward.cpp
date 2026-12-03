@@ -6146,9 +6146,6 @@ bool MtpForward::restore_serialized_prefix(
   if (!rope_positions.empty() || active_tok != hdr.tokens) {
     p.mtp_kv_pool->install_shared_prefix(active_tok, dst_pages, hdr.tokens,
                                          false, rope_positions);
-    for (const std::uint32_t s : dst_pages) {
-      p.mtp_kv_pool->release_page(s);
-    }
   }
   auto *key_buf = const_cast<MetalBuffer *>(p.get("mtp_cache_key").buffer);
   auto *val_buf = const_cast<MetalBuffer *>(p.get("mtp_cache_value").buffer);

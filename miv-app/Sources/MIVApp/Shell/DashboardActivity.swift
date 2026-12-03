@@ -101,8 +101,15 @@ import SwiftUI
     private var hourlyByOrigin: [String: [Int: UsageHour]]
     private var lastModelCounters: [String: (requests: Double, output: Double)] = [:]
     private var historyDirty = false
-    private var lastSave = 0.0
+    private var recordsDirty = false
+    private var lastSave = ProcessInfo.processInfo.systemUptime
     private static let key = "dashboard.observedUsage.v1"
+
+    private static func makeSortedEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -194,6 +201,7 @@ import SwiftUI
                     lifetime.activePromptSeconds += activePromptDelta
                     lifetime.activeGenerationSeconds += activeGenDelta
                     records[origin] = lifetime
+                    recordsDirty = true
                 }
                 if delta != Usage() {
                     let hour = Int(Date().timeIntervalSince1970 / 3600)
@@ -230,7 +238,10 @@ import SwiftUI
                 }
             }
 
-            if now - lastSave > 30 { save(); lastSave = now }
+            if (historyDirty || recordsDirty) && now - lastSave > 30 {
+                save()
+                lastSave = now
+            }
         } else if let (_, counts) = previous, sample.prompt < counts.prompt || sample.output < counts.output {
             // Core restarted and monotonic counters reset.
             session = Record()
@@ -267,7 +278,10 @@ import SwiftUI
             lifetime = Record()
             savedHours = [:]
             historyDirty = true
-            if let origin { records[origin] = lifetime }
+            if let origin {
+                records[origin] = lifetime
+                recordsDirty = true
+            }
             save()
         } else {
             baseline = previous?.1 ?? Usage()
@@ -284,13 +298,23 @@ import SwiftUI
     }
 
     func save() {
+        let encoder = Self.makeSortedEncoder()
         if historyDirty, let origin {
             hourlyByOrigin[origin] = savedHours
-            if let data = try? JSONEncoder().encode(hourlyByOrigin) {
-                defaults.set(data, forKey: "dashboard.hours.v1")
+            if let data = try? encoder.encode(hourlyByOrigin) {
+                if defaults.data(forKey: "dashboard.hours.v1") != data {
+                    defaults.set(data, forKey: "dashboard.hours.v1")
+                }
                 historyDirty = false
             }
         }
-        if let data = try? JSONEncoder().encode(records) { defaults.set(data, forKey: Self.key) }
+        if recordsDirty {
+            if let data = try? encoder.encode(records) {
+                if defaults.data(forKey: Self.key) != data {
+                    defaults.set(data, forKey: Self.key)
+                }
+                recordsDirty = false
+            }
+        }
     }
 }

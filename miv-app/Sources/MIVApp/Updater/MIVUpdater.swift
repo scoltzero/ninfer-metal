@@ -427,6 +427,9 @@ final class MIVUpdateController: ObservableObject {
         MIVAppUpdater.cleanupStaged()
         scheduleTimer()
         if MIVManagement.settings.autoCheckUpdates {
+            if let last = lastCheckedDate, abs(Date().timeIntervalSince(last)) < 24 * 3600 {
+                return
+            }
             Task { await checkForUpdates(userInitiated: false) }
         }
     }

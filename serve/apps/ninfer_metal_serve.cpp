@@ -223,6 +223,7 @@ int main(int argc, char **argv) {
             {"engine", engine},
             {"id", m.id},
             {"directory", m.model_dir},
+            {"max_model_len", m.max_context},
             {"max_context", m.max_context},
             {"context_window", m.max_context},
             {"context_length", m.max_context},
@@ -236,6 +237,11 @@ int main(int argc, char **argv) {
                                                 m.spec_backend_auto)},
             {"thinking", std::move(thinking_obj)},
             {"reasoning_efforts", desc.thinking.reasoning_effort.levels},
+            {"supported_endpoints",
+             nlohmann::json::array({"/v1/responses", "/v1/messages",
+                                    "/v1/messages/count_tokens",
+                                    "/v1/chat/completions",
+                                    "/v1/completions"})},
             {"capabilities", std::move(capabilities_obj)},
         });
       }

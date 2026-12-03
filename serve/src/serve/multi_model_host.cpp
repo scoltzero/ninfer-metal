@@ -642,6 +642,7 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
     inst.max_output_tokens = model_cfg.max_output_tokens;
     inst.thinking_effort_budgets = model_cfg.thinking_effort_budgets;
     inst.scale_profile = scale_profile;
+    inst.source_config = model_cfg;
     auto added = add_model(std::move(inst));
     {
       std::lock_guard lock(models_mutex_);
@@ -962,6 +963,7 @@ MultiModelHost::start_async_load(ModelServeConfig model_cfg,
                                 model_dir.string());
   }
   const std::string model_id = resolve_model_id(model_cfg);
+  (void)to_load_options(model_cfg);
   const ProviderResolution resolution = resolve_provider(model_cfg, registry);
   const std::uint64_t est_bytes = estimate_model_artifact_bytes(
       model_dir, resolution.resolved_artifact_path);
@@ -1109,23 +1111,78 @@ void MultiModelHost::lifecycle_worker_loop() {
     }
 
     // LifecycleJob::Kind::Load
-    if (job.replace_existing && find_model(job.model_id) != nullptr) {
-      set_transition_state(ModelTransitionState{
+    try {
+      (void)to_load_options(job.model_cfg);
+    } catch (const std::exception &ex) {
+      ModelTransitionState failed{
           .id = job.model_id,
           .api_alias = job.model_cfg.api_alias,
           .model_dir = job.model_cfg.model_dir,
-          .state = "unloading",
-          .phase = "unloading",
-          .progress = 0.0,
+          .state = "failed",
+          .phase = "failed",
+          .error = ex.what(),
           .updated_at_ms = steady_now_ms(),
-      });
-      (void)unload_model(job.model_id, /*force=*/true);
+      };
+      set_transition_state(failed);
+      emit_load_progress_stderr(failed);
+      std::cerr << "[ninfer-metal-serve] Invalid load options for '"
+                << job.model_id << "': " << ex.what() << '\n';
+      continue;
+    }
+
+    std::optional<ModelServeConfig> rollback_cfg;
+    if (job.replace_existing) {
+      if (const auto existing = find_model(job.model_id); existing != nullptr) {
+        if (!existing->source_config.model_dir.empty()) {
+          rollback_cfg = existing->source_config;
+        }
+        set_transition_state(ModelTransitionState{
+            .id = job.model_id,
+            .api_alias = job.model_cfg.api_alias,
+            .model_dir = job.model_cfg.model_dir,
+            .state = "unloading",
+            .phase = "unloading",
+            .progress = 0.0,
+            .updated_at_ms = steady_now_ms(),
+        });
+        (void)unload_model(job.model_id, /*force=*/true);
+      }
     }
 
     if (stopping_.load(std::memory_order_acquire)) {
       clear_transition_state(job.model_id);
       break;
     }
+
+    const auto restore_on_failure = [&](std::string_view err_msg) {
+      if (!rollback_cfg.has_value() ||
+          stopping_.load(std::memory_order_acquire) ||
+          find_model(job.model_id) != nullptr) {
+        return;
+      }
+      ModelTransitionState failed_snapshot{
+          .id = job.model_id,
+          .api_alias = job.model_cfg.api_alias,
+          .model_dir = job.model_cfg.model_dir,
+          .state = "failed",
+          .phase = "failed",
+          .error = std::string(err_msg),
+          .updated_at_ms = steady_now_ms(),
+      };
+      std::cerr << "[ninfer-metal-serve] Warning: replacement load of '"
+                << job.model_id << "' failed (" << err_msg
+                << "); restoring previous model configuration...\n";
+      try {
+        (void)load_model(*rollback_cfg, job.registry);
+      } catch (const std::exception &rex) {
+        std::cerr << "[ninfer-metal-serve] Rollback reload of '"
+                  << job.model_id << "' also failed: " << rex.what() << '\n';
+      } catch (...) {
+        std::cerr << "[ninfer-metal-serve] Rollback reload of '"
+                  << job.model_id << "' also failed: unknown error\n";
+      }
+      set_transition_state(failed_snapshot);
+    };
 
     try {
       std::cerr << "[ninfer-metal-serve] Loading model '" << job.model_id
@@ -1141,9 +1198,11 @@ void MultiModelHost::lifecycle_worker_loop() {
     } catch (const std::exception &ex) {
       std::cerr << "[ninfer-metal-serve] Failed to load model '" << job.model_id
                 << "': " << ex.what() << '\n';
+      restore_on_failure(ex.what());
     } catch (...) {
       std::cerr << "[ninfer-metal-serve] Failed to load model '" << job.model_id
                 << "': unknown error\n";
+      restore_on_failure("unknown error while loading model");
     }
   }
 }

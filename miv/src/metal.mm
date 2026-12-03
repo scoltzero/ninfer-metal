@@ -1025,10 +1025,15 @@ MetalHeap MetalContext::make_heap(std::uint64_t size) const {
 
 MetalParameterTable MetalContext::make_parameter_table(
     MetalParameterTableDescriptor descriptor) const {
+  const auto max_buffer_length = impl_->state->capabilities.max_buffer_length;
   if (descriptor.key.empty() || descriptor.byte_size == 0 ||
-      descriptor.byte_size > impl_->state->capabilities.max_buffer_length ||
+      descriptor.byte_size > max_buffer_length ||
       descriptor.fields.empty()) {
-    throw std::invalid_argument("Metal parameter table descriptor is invalid");
+    throw std::invalid_argument(
+        "Metal parameter table descriptor is invalid (key='" + descriptor.key +
+        "', byte_size=" + std::to_string(descriptor.byte_size) +
+        ", fields=" + std::to_string(descriptor.fields.size()) +
+        ", max_buffer_length=" + std::to_string(max_buffer_length) + ")");
   }
   std::set<std::string> keys;
   std::vector<std::pair<std::uint64_t, std::uint64_t>> intervals;

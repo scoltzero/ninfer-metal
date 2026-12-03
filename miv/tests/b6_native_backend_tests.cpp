@@ -131,7 +131,7 @@ void test_ar_native(const std::filesystem::path &fixtures,
          "native token-stop boundary failed");
 
   request.stop_token_seqs.clear();
-  request.sampling.min_p = 0.1F;
+  request.sampling.top_k = 512;
   const auto unsupported = collect(*engine, engine->submit(request));
   expect(unsupported.size() == 1 &&
              unsupported.front().kind == EventKind::failed &&

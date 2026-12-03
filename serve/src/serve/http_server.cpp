@@ -260,6 +260,43 @@ struct SamplingResolution {
   std::optional<std::int32_t> clamped_top_k;
 };
 
+std::uint64_t generate_nonzero_sampling_seed() noexcept {
+  static const std::uint64_t kProcessSalt = []() noexcept {
+    std::random_device rd;
+    const std::uint64_t hi = static_cast<std::uint64_t>(rd());
+    const std::uint64_t lo = static_cast<std::uint64_t>(rd());
+    return (hi << 32U) ^ lo ^ 0x9e3779b97f4a7c15ULL;
+  }();
+  static std::atomic<std::uint64_t> counter{1};
+  const std::uint64_t seq = counter.fetch_add(1U, std::memory_order_relaxed);
+  const std::uint64_t ts = static_cast<std::uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  std::uint64_t z = kProcessSalt + (seq * 0x9e3779b97f4a7c15ULL) + ts;
+  z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
+  z ^= (z >> 31U);
+  return z != 0ULL ? z : 1ULL;
+}
+
+std::optional<PromptLookupMode>
+parse_optional_prompt_lookup(const OrderedJson &body) {
+  const auto it = body.find("prompt_lookup");
+  if (it == body.end() || it->is_null()) {
+    return std::nullopt;
+  }
+  if (it->is_boolean()) {
+    return it->get<bool>() ? PromptLookupMode::On : PromptLookupMode::Off;
+  }
+  if (it->is_string()) {
+    if (const auto parsed =
+            try_parse_prompt_lookup_mode(it->get_ref<const std::string &>())) {
+      return *parsed;
+    }
+  }
+  throw std::invalid_argument(
+      "prompt_lookup must be 'off', 'auto', or 'on'");
+}
+
 SamplingResolution resolve_sampling_spec(const OrderedJson &body,
                                          bool clamp_sampling_params) {
   SamplingResolution out;
@@ -330,6 +367,8 @@ SamplingResolution resolve_sampling_spec(const OrderedJson &body,
       const auto s = body.at("seed").get<std::int64_t>();
       spec.seed = static_cast<std::uint64_t>(s);
     }
+  } else if (spec.temperature > 0.0F) {
+    spec.seed = generate_nonzero_sampling_seed();
   }
   const auto set_penalty = [&](const char *key, float &dest) {
     const auto value = body.find(key);
@@ -619,11 +658,19 @@ bool send_anthropic_sse(httplib::DataSink &sink, std::string_view event,
 }
 
 void write_anthropic_error(httplib::Response &res, int status,
-                           std::string_view type, std::string_view message) {
-  write_json_response(
-      res, status,
-      {{"type", "error"},
-       {"error", {{"type", std::string(type)}, {"message", std::string(message)}}}});
+                           std::string_view type, std::string_view message,
+                           std::string_view code = {},
+                           std::string_view param = {}) {
+  Json err_obj = {{"type", std::string(type)},
+                  {"message", std::string(message)}};
+  if (!code.empty()) {
+    err_obj["code"] = std::string(code);
+  }
+  if (!param.empty()) {
+    err_obj["param"] = std::string(param);
+  }
+  write_json_response(res, status,
+                      {{"type", "error"}, {"error", std::move(err_obj)}});
 }
 
 std::string map_anthropic_stop_reason(const std::string &openai_reason,
@@ -1496,10 +1543,53 @@ std::optional<std::int32_t> lookup_effort_budget(
   return std::nullopt;
 }
 
+std::optional<std::int32_t> scale_effort_budget_for_max_tokens(
+    const ThinkingCapabilities &caps, std::string_view effort,
+    const std::map<std::string, std::int32_t> &budgets,
+    std::int32_t max_new_tokens) {
+  if (!caps.supported || !caps.supports_thinking_budget || effort.empty()) {
+    return std::nullopt;
+  }
+  std::string key(effort);
+  if (key == "med" || key == "auto") key = "medium";
+  if (key == "ultra") key = "max";
+  if (key == "xhigh" || key == "max") {
+    if (const auto it = budgets.find(key); it != budgets.end() && it->second > 0) {
+      return it->second;
+    }
+    return std::nullopt;
+  }
+  const auto base = lookup_effort_budget(key, budgets);
+  if (!base.has_value() || *base <= 0) {
+    return std::nullopt;
+  }
+  const std::int32_t cfg_val = *base;
+  if (max_new_tokens < 64) {
+    return caps.mode == ThinkingControlMode::BudgetSynthesized
+               ? std::optional<std::int32_t>(cfg_val)
+               : std::nullopt;
+  }
+  std::int32_t scaled = cfg_val;
+  if (key == "minimal") {
+    scaled = std::min(cfg_val, std::max<std::int32_t>(16, max_new_tokens / 5));
+  } else if (key == "low") {
+    scaled =
+        std::min(cfg_val, std::max<std::int32_t>(32, (max_new_tokens * 3) / 10));
+  } else if (key == "medium") {
+    scaled =
+        std::min(cfg_val, std::max<std::int32_t>(64, (max_new_tokens * 3) / 5));
+  } else if (key == "high") {
+    scaled =
+        std::min(cfg_val, std::max<std::int32_t>(128, (max_new_tokens * 4) / 5));
+  }
+  return scaled > 0 ? std::optional<std::int32_t>(scaled) : std::nullopt;
+}
+
 void normalize_thinking_and_effort_kwargs(
     const ThinkingCapabilities &caps, OrderedJson &extra_kwargs,
     const std::map<std::string, std::int32_t> &effort_budgets = {},
-    std::optional<std::int32_t> *out_synthesized_budget = nullptr) {
+    std::optional<std::int32_t> *out_synthesized_budget = nullptr,
+    std::string *out_effective_effort = nullptr) {
   if (!extra_kwargs.is_object()) {
     return;
   }
@@ -1527,6 +1617,9 @@ void normalize_thinking_and_effort_kwargs(
       !extra_kwargs.at("enable_thinking").get<bool>()) {
     extra_kwargs.erase("reasoning_effort");
     return;
+  }
+  if (out_effective_effort != nullptr) {
+    *out_effective_effort = raw;
   }
   if (caps.mode == ThinkingControlMode::BudgetSynthesized) {
     if (out_synthesized_budget != nullptr) {
@@ -1603,7 +1696,8 @@ OrderedJson extract_anthropic_thinking_kwargs(
     OrderedJson &body, const ThinkingCapabilities &caps,
     const std::map<std::string, std::int32_t> &effort_budgets,
     bool apply_budget,
-    std::optional<std::int32_t> *out_synthesized_budget = nullptr) {
+    std::optional<std::int32_t> *out_synthesized_budget = nullptr,
+    std::string *out_effective_effort = nullptr) {
   OrderedJson extra_kwargs = OrderedJson::object();
   if (body.contains("chat_template_kwargs") &&
       !body.at("chat_template_kwargs").is_null()) {
@@ -1645,7 +1739,8 @@ OrderedJson extract_anthropic_thinking_kwargs(
   }
   normalize_thinking_and_effort_kwargs(
       caps, extra_kwargs, effort_budgets,
-      apply_budget ? out_synthesized_budget : nullptr);
+      apply_budget ? out_synthesized_budget : nullptr,
+      apply_budget ? out_effective_effort : nullptr);
   return extra_kwargs;
 }
 
@@ -2477,6 +2572,9 @@ struct ServeHttpServer::Impl {
     if (!stats.speculative_backend.empty()) {
       model["spec_backend"] = stats.speculative_backend;
     }
+    model["mtp_shared_kv_pages"] = stats.mtp_shared_kv_pages;
+    model["nvme_index_load_ms"] = stats.nvme_index_load_ms;
+    model["nvme_index_entries"] = stats.nvme_index_entries;
     if (stats.max_context > 0) {
       model["max_context"] =
           std::min(model.at("max_context").get<int>(), stats.max_context);
@@ -2745,8 +2843,10 @@ struct ServeHttpServer::Impl {
         result.status = NonStreamRunStatus::Disconnected;
         return result;
       }
-      const auto poll =
-          req_stream->next_event_for(kDisconnectPollInterval, ev);
+      const auto poll_interval = result.saw_first_token
+                                     ? kDisconnectPollInterval
+                                     : std::chrono::milliseconds(50);
+      const auto poll = req_stream->next_event_for(poll_interval, ev);
       if (poll == RequestStream::PollStatus::Closed) {
         break;
       }
@@ -2802,6 +2902,7 @@ struct ServeHttpServer::Impl {
   }
 
   struct StreamGuardContext {
+    const httplib::Request *http_req = nullptr;
     std::shared_ptr<RequestStream> req_stream;
     std::shared_ptr<std::atomic<bool>> disconnect_recorded;
     std::shared_ptr<std::atomic<bool>> graceful_stop;
@@ -2809,6 +2910,13 @@ struct ServeHttpServer::Impl {
     const Impl *owner = nullptr;
     std::string route_label;
     bool client_disconnected = false;
+
+    [[nodiscard]] bool is_disconnected(httplib::DataSink &sink) const noexcept {
+      if (!sink.is_writable()) {
+        return true;
+      }
+      return http_req != nullptr && is_request_disconnected(*http_req);
+    }
 
     void mark_graceful_stop() noexcept {
       if (graceful_stop) {
@@ -2844,8 +2952,9 @@ struct ServeHttpServer::Impl {
 
   template <typename StreamBodyFn>
   void execute_stream_with_disconnect_guard(
-      httplib::Response &res, std::shared_ptr<RequestStream> req_stream,
-      std::string route_label, StreamBodyFn &&body_fn) {
+      const httplib::Request &req, httplib::Response &res,
+      std::shared_ptr<RequestStream> req_stream, std::string route_label,
+      StreamBodyFn &&body_fn) {
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
     res.set_header("X-Accel-Buffering", "no");
@@ -2855,6 +2964,7 @@ struct ServeHttpServer::Impl {
     auto releaser_stream = req_stream;
 
     StreamGuardContext ctx{
+        .http_req = &req,
         .req_stream = std::move(req_stream),
         .disconnect_recorded = disconnect_recorded,
         .graceful_stop = graceful_stop,
@@ -2932,7 +3042,20 @@ struct ServeHttpServer::Impl {
 
   void handle_get_config_toml(const httplib::Request &req,
                               httplib::Response &res) const {
-    const std::string toml = serialize_serve_config_to_toml(config);
+    ServeConfig effective_cfg = config;
+    if (host_->model_count() > 0) {
+      std::vector<ModelServeConfig> live_models;
+      for (const auto &m : host_->models()) {
+        if (m && !m->source_config.model_dir.empty()) {
+          live_models.push_back(m->source_config);
+        }
+      }
+      if (!live_models.empty()) {
+        effective_cfg.models = std::move(live_models);
+        effective_cfg.model_dir.clear();
+      }
+    }
+    const std::string toml = serialize_serve_config_to_toml(effective_cfg);
     if (req.has_param("format") && req.get_param_value("format") == "json") {
       write_json_response(res, 200, {{"toml", toml}});
       return;
@@ -3152,16 +3275,38 @@ struct ServeHttpServer::Impl {
       target_path = "~/.dsh/profiles/desktop/cordis.patch.yml";
       format = "yaml";
       std::ostringstream oss;
-      oss << "providers:\n"
-          << "  miv:\n"
-          << "    api: openai-responses\n"
-          << "    baseURL: \"" << base_url << "/v1\"\n"
-          << "    models:\n"
-          << "      - id: \"" << model_id << "\"\n"
-          << "        contextWindow: " << max_ctx << "\n"
-          << "        maxTokens: " << max_out << "\n"
-          << "        reasoning: " << (caps.supported ? "true" : "false")
-          << "\n";
+      oss << "- id: llm-pi-ai\n"
+          << "  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n"
+          << "  config:\n"
+          << "    providers:\n"
+          << "      miv:\n"
+          << "        displayName: MIV\n"
+          << "        api: openai-responses\n"
+          << "        transport: sse\n"
+          << "        baseURL: \"" << base_url << "/v1\"\n"
+          << "        apiKeyEnv: MIV_API_KEY\n"
+          << "        models:\n"
+          << "          - id: \"" << model_id << "\"\n"
+          << "            name: \"" << model_id << "\"\n"
+          << "            contextWindow: " << max_ctx << "\n"
+          << "            maxTokens: " << max_out << "\n";
+      if (!caps.reasoning_effort.levels.empty()) {
+        oss << "            reasoningEfforts: {";
+        for (std::size_t i = 0; i < caps.reasoning_effort.levels.size(); ++i) {
+          if (i > 0) {
+            oss << ", ";
+          }
+          const auto &lvl = caps.reasoning_effort.levels[i];
+          oss << lvl << ": " << lvl;
+        }
+        oss << "}\n";
+      }
+      oss << "            input: [text]\n"
+          << "- id: agent-default-model\n"
+          << "  name: \"@deepseek-ai/dsh-agent-default-model\"\n"
+          << "  config:\n"
+          << "    provider: miv\n"
+          << "    model: \"" << model_id << "\"\n";
       content = oss.str();
     } else if (client == "opencode") {
       target_path = "~/.config/opencode/opencode.json";
@@ -3614,10 +3759,28 @@ struct ServeHttpServer::Impl {
                 });
 
     server.Post("/v1/cache/clear",
-                [this](const httplib::Request &, httplib::Response &res) {
+                [this](const httplib::Request &req, httplib::Response &res) {
                   prompt_prep_cache_.clear();
-                  const auto freed = host_->trim_idle_caches(0);
-                  write_json_response(res, 200, {{"freed_bytes", freed}});
+                  bool hibernate = false;
+                  if (req.has_param("hibernate")) {
+                    const std::string hv =
+                        trim_and_lower_ascii(req.get_param_value("hibernate"));
+                    hibernate = (hv == "true" || hv == "1" || hv == "yes" ||
+                                 hv == "on");
+                  } else if (!req.body.empty()) {
+                    const Json b = Json::parse(req.body, nullptr, false);
+                    if (b.is_object() && b.contains("hibernate") &&
+                        b.at("hibernate").is_boolean()) {
+                      hibernate = b.at("hibernate").get<bool>();
+                    }
+                  }
+                  const std::uint64_t target_bytes =
+                      hibernate ? std::numeric_limits<std::uint64_t>::max()
+                                : 0ULL;
+                  const auto freed = host_->trim_idle_caches(target_bytes);
+                  write_json_response(res, 200,
+                                      {{"freed_bytes", freed},
+                                       {"hibernate", hibernate}});
                 });
   }
 
@@ -3664,6 +3827,7 @@ struct ServeHttpServer::Impl {
     const bool replace = body.value("replace", false);
     try {
       auto mcfg = resolve_dynamic_model_config(config, model_entry, defaults);
+      (void)to_load_options(mcfg);
       const auto state =
           host_->start_async_load(std::move(mcfg), registry_, replace);
       write_json_response(res, 202, transition_object(state));
@@ -3949,6 +4113,12 @@ struct ServeHttpServer::Impl {
           snap.engine_stats.kv_physical_pool_pages;
       agg.engine_stats.kv_logical_max_pages +=
           snap.engine_stats.kv_logical_max_pages;
+      agg.engine_stats.nvme_index_load_ms +=
+          snap.engine_stats.nvme_index_load_ms;
+      agg.engine_stats.nvme_index_entries +=
+          snap.engine_stats.nvme_index_entries;
+      agg.engine_stats.mtp_shared_kv_pages +=
+          snap.engine_stats.mtp_shared_kv_pages;
       per_model.push_back(PerModelSnapshot{
           .model = m,
           .snap = std::move(snap),
@@ -4139,6 +4309,19 @@ struct ServeHttpServer::Impl {
         << "# TYPE ninfer_metal_kv_logical_max_pages gauge\n"
         << "ninfer_metal_kv_logical_max_pages "
         << agg.engine_stats.kv_logical_max_pages << "\n"
+        << "# HELP ninfer_metal_nvme_index_load_seconds Wall-clock seconds spent loading NVMe prefix-cache manifest index at boot.\n"
+        << "# TYPE ninfer_metal_nvme_index_load_seconds gauge\n"
+        << "ninfer_metal_nvme_index_load_seconds "
+        << format_prometheus_double(agg.engine_stats.nvme_index_load_ms / 1000.0)
+        << "\n"
+        << "# HELP ninfer_metal_nvme_index_entries Total persisted NVMe prefix-cache index entries loaded at boot.\n"
+        << "# TYPE ninfer_metal_nvme_index_entries gauge\n"
+        << "ninfer_metal_nvme_index_entries "
+        << agg.engine_stats.nvme_index_entries << "\n"
+        << "# HELP ninfer_metal_mtp_shared_kv_pages Total shared lossless MTP KV pool pages allocated across loaded models.\n"
+        << "# TYPE ninfer_metal_mtp_shared_kv_pages gauge\n"
+        << "ninfer_metal_mtp_shared_kv_pages "
+        << agg.engine_stats.mtp_shared_kv_pages << "\n"
         << "# HELP ninfer_metal_phys_footprint_bytes Process physical memory "
            "footprint in bytes.\n"
         << "# TYPE ninfer_metal_phys_footprint_bytes gauge\n"
@@ -4508,6 +4691,7 @@ struct ServeHttpServer::Impl {
     bool stream = false;
     bool include_usage = false;
     SamplingSpec sampling;
+    std::optional<PromptLookupMode> prompt_lookup;
     std::vector<std::string> stop_strings;
     PreparedPromptPlan prompt_plan;
     std::int32_t max_new_tokens = 1;
@@ -4525,6 +4709,7 @@ struct ServeHttpServer::Impl {
         res.set_header("X-MIV-Clamped-Top-K",
                        std::to_string(*samp_res.clamped_top_k));
       }
+      prompt_lookup = parse_optional_prompt_lookup(body);
       stop_strings = parse_stop_strings(body);
       so_req = parse_structured_output_request(
           body, config.strict_json_schema_policy, /*is_anthropic=*/false);
@@ -4620,10 +4805,13 @@ struct ServeHttpServer::Impl {
           !body.at("reasoning_effort").is_null()) {
         extra_kwargs["reasoning_effort"] = body.at("reasoning_effort");
       }
+      const ThinkingCapabilities chat_thinking_caps =
+          resolve_thinking_capabilities(*target);
       std::optional<std::int32_t> synthesized_budget;
+      std::string effective_effort;
       normalize_thinking_and_effort_kwargs(
-          resolve_thinking_capabilities(*target), extra_kwargs,
-          target->thinking_effort_budgets, &synthesized_budget);
+          chat_thinking_caps, extra_kwargs, target->thinking_effort_budgets,
+          &synthesized_budget, &effective_effort);
       if (!tools_enabled) {
         tools = OrderedJson();
         extra_kwargs.erase("tools");
@@ -4662,6 +4850,11 @@ struct ServeHttpServer::Impl {
       if (max_tok_res.clamped) {
         res.set_header("X-MIV-Clamped-Max-Tokens",
                        std::to_string(max_new_tokens));
+      }
+      if (!effective_effort.empty()) {
+        synthesized_budget = scale_effort_budget_for_max_tokens(
+            chat_thinking_caps, effective_effort,
+            target->thinking_effort_budgets, max_new_tokens);
       }
       thinking_budget = parse_thinking_budget(
           body, *target->tokenizer, *prompt_plan.prompt_tokens,
@@ -4715,6 +4908,7 @@ struct ServeHttpServer::Impl {
     submit_req.session_id = prompt_plan.session_id;
     submit_req.session_id_hash = prompt_plan.session_id_hash;
     submit_req.checkpoint_targets = prompt_plan.checkpoint_targets;
+    submit_req.prompt_lookup = prompt_lookup;
 
     if (is_request_disconnected(req)) {
       (stream ? client_disconnects_stream : client_disconnects_non_stream)
@@ -4860,6 +5054,10 @@ struct ServeHttpServer::Impl {
                {"predicted_per_second", predicted_tps},
            }},
       };
+      if (effective_stats.has_value() && effective_stats->slot_id >= 0) {
+        res.set_header("X-MIV-Slot-Id",
+                       std::to_string(effective_stats->slot_id));
+      }
       write_json_response(res, 200, response);
       return;
     }
@@ -4870,7 +5068,7 @@ struct ServeHttpServer::Impl {
     const bool best_effort_json = so_req.best_effort_json;
 
     execute_stream_with_disconnect_guard(
-        res, std::move(req_stream), "/v1/chat/completions",
+        req, res, std::move(req_stream), "/v1/chat/completions",
         [this, tokenizer = std::move(tokenizer),
          parser_opts = std::move(parser_opts),
          prompt_plan = std::move(prompt_plan), completion_id, created,
@@ -5005,9 +5203,12 @@ struct ServeHttpServer::Impl {
           auto last_emit = std::chrono::steady_clock::now();
           TokenEvent ev;
           while (true) {
+            const auto poll_interval = completion_tokens == 0
+                                           ? std::chrono::milliseconds(50)
+                                           : kDisconnectPollInterval;
             const auto poll =
-                guard.req_stream->next_event_for(kDisconnectPollInterval, ev);
-            if (!sink.is_writable()) {
+                guard.req_stream->next_event_for(poll_interval, ev);
+            if (guard.is_disconnected(sink)) {
               guard.mark_disconnected("poll");
               break;
             }
@@ -5055,7 +5256,8 @@ struct ServeHttpServer::Impl {
               for (const std::int32_t tok : ev.tokens) {
                 ++completion_tokens;
                 emitted_tokens.push_back(tok);
-                if ((completion_tokens & 7U) == 0U && !sink.is_writable()) {
+                if ((completion_tokens & 7U) == 0U &&
+                    guard.is_disconnected(sink)) {
                   guard.mark_disconnected("decode");
                   break;
                 }
@@ -5175,6 +5377,7 @@ struct ServeHttpServer::Impl {
     bool include_usage = false;
     bool echo = false;
     SamplingSpec sampling;
+    std::optional<PromptLookupMode> prompt_lookup;
     std::vector<std::string> stop_strings;
     std::string prompt_text;
     std::vector<std::int32_t> prompt_tokens;
@@ -5197,6 +5400,7 @@ struct ServeHttpServer::Impl {
         res.set_header("X-MIV-Clamped-Top-K",
                        std::to_string(*samp_res.clamped_top_k));
       }
+      prompt_lookup = parse_optional_prompt_lookup(body);
       stop_strings = parse_stop_strings(body);
 
       if (is_request_disconnected(req)) {
@@ -5294,6 +5498,7 @@ struct ServeHttpServer::Impl {
     submit_req.thinking_budget = std::move(thinking_budget);
     submit_req.emit_started_event = true;
     submit_req.priority = resolved.priority;
+    submit_req.prompt_lookup = prompt_lookup;
 
     if (is_request_disconnected(req)) {
       (stream ? client_disconnects_stream : client_disconnects_non_stream)
@@ -5374,6 +5579,9 @@ struct ServeHttpServer::Impl {
           {"usage",
            completion_usage(prompt_token_count, completion_tokens, eff_stats)},
       };
+      if (eff_stats.has_value() && eff_stats->slot_id >= 0) {
+        res.set_header("X-MIV-Slot-Id", std::to_string(eff_stats->slot_id));
+      }
       write_json_response(res, 200, response);
       return;
     }
@@ -5382,7 +5590,7 @@ struct ServeHttpServer::Impl {
     const std::string model_name = target->id;
 
     execute_stream_with_disconnect_guard(
-        res, std::move(req_stream), "/v1/completions",
+        req, res, std::move(req_stream), "/v1/completions",
         [tokenizer = std::move(tokenizer), parser_opts = std::move(parser_opts),
          completion_id, created, model_name, prompt_token_count, include_usage,
          echo, prompt_text, keepalive_mode = config.sse_keepalive_mode](
@@ -5447,9 +5655,12 @@ struct ServeHttpServer::Impl {
           auto last_emit = std::chrono::steady_clock::now();
           TokenEvent ev;
           while (true) {
+            const auto poll_interval = completion_tokens == 0
+                                           ? std::chrono::milliseconds(50)
+                                           : kDisconnectPollInterval;
             const auto poll =
-                guard.req_stream->next_event_for(kDisconnectPollInterval, ev);
-            if (!sink.is_writable()) {
+                guard.req_stream->next_event_for(poll_interval, ev);
+            if (guard.is_disconnected(sink)) {
               guard.mark_disconnected("poll");
               break;
             }
@@ -5478,7 +5689,8 @@ struct ServeHttpServer::Impl {
             if (ev.kind == EventKind::tokens) {
               for (const std::int32_t tok : ev.tokens) {
                 ++completion_tokens;
-                if ((completion_tokens & 7U) == 0U && !sink.is_writable()) {
+                if ((completion_tokens & 7U) == 0U &&
+                    guard.is_disconnected(sink)) {
                   guard.mark_disconnected("decode");
                   break;
                 }
@@ -5640,7 +5852,8 @@ struct ServeHttpServer::Impl {
                             "tokenize");
       res.status = 499;
     } catch (const HttpStructuredError &err) {
-      write_anthropic_error(res, err.status, err.type, err.what());
+      write_anthropic_error(res, err.status, err.type, err.what(), err.code,
+                            err.param);
     } catch (const std::exception &err) {
       write_anthropic_error(res, 400, "invalid_request_error", err.what());
     }
@@ -5685,6 +5898,7 @@ struct ServeHttpServer::Impl {
 
     bool stream = false;
     SamplingSpec sampling;
+    std::optional<PromptLookupMode> prompt_lookup;
     std::vector<std::string> stop_strings;
     PreparedPromptPlan prompt_plan;
     std::int32_t max_new_tokens = 1;
@@ -5701,6 +5915,7 @@ struct ServeHttpServer::Impl {
         res.set_header("X-MIV-Clamped-Top-K",
                        std::to_string(*samp_res.clamped_top_k));
       }
+      prompt_lookup = parse_optional_prompt_lookup(body);
       if (body.contains("stop_sequences") &&
           body.at("stop_sequences").is_array()) {
         for (const auto &s : body.at("stop_sequences")) {
@@ -5758,11 +5973,13 @@ struct ServeHttpServer::Impl {
         merge_cached_mcp_tools_openai(tools);
       }
 
+      const ThinkingCapabilities anth_thinking_caps =
+          resolve_thinking_capabilities(*target);
       std::optional<std::int32_t> synthesized_budget;
+      std::string effective_effort;
       const OrderedJson extra_kwargs = extract_anthropic_thinking_kwargs(
-          body, resolve_thinking_capabilities(*target),
-          target->thinking_effort_budgets, /*apply_budget=*/true,
-          &synthesized_budget);
+          body, anth_thinking_caps, target->thinking_effort_budgets,
+          /*apply_budget=*/true, &synthesized_budget, &effective_effort);
 
       const std::string explicit_session =
           extract_explicit_session_id(req, body, converted.messages);
@@ -5783,6 +6000,11 @@ struct ServeHttpServer::Impl {
       if (max_tok_res.clamped) {
         res.set_header("X-MIV-Clamped-Max-Tokens",
                        std::to_string(max_new_tokens));
+      }
+      if (!effective_effort.empty()) {
+        synthesized_budget = scale_effort_budget_for_max_tokens(
+            anth_thinking_caps, effective_effort,
+            target->thinking_effort_budgets, max_new_tokens);
       }
       thinking_budget = parse_thinking_budget(
           body, *target->tokenizer, *prompt_plan.prompt_tokens,
@@ -5825,7 +6047,8 @@ struct ServeHttpServer::Impl {
                                 std::to_string(err.max_context) + " maximum");
       return;
     } catch (const HttpStructuredError &err) {
-      write_anthropic_error(res, err.status, err.type, err.what());
+      write_anthropic_error(res, err.status, err.type, err.what(), err.code,
+                            err.param);
       return;
     } catch (const std::exception &err) {
       write_anthropic_error(res, 400, "invalid_request_error", err.what());
@@ -5848,6 +6071,7 @@ struct ServeHttpServer::Impl {
     submit_req.session_id = prompt_plan.session_id;
     submit_req.session_id_hash = prompt_plan.session_id_hash;
     submit_req.checkpoint_targets = prompt_plan.checkpoint_targets;
+    submit_req.prompt_lookup = prompt_lookup;
 
     if (is_request_disconnected(req)) {
       (stream ? client_disconnects_stream : client_disconnects_non_stream)
@@ -5955,6 +6179,9 @@ struct ServeHttpServer::Impl {
 
       const auto &eff_stats =
           run.final_stats.has_value() ? run.final_stats : run.started_stats;
+      if (eff_stats.has_value() && eff_stats->slot_id >= 0) {
+        res.set_header("X-MIV-Slot-Id", std::to_string(eff_stats->slot_id));
+      }
       const Json stop_seq_json =
           parser.matched_stop_string().has_value()
               ? Json(*parser.matched_stop_string())
@@ -5979,7 +6206,7 @@ struct ServeHttpServer::Impl {
     const bool best_effort_json = so_req.best_effort_json;
 
     execute_stream_with_disconnect_guard(
-        res, std::move(req_stream), "/v1/messages",
+        req, res, std::move(req_stream), "/v1/messages",
         [this, tokenizer = std::move(tokenizer),
          parser_opts = std::move(parser_opts),
          prompt_plan = std::move(prompt_plan), message_id, model_name,
@@ -6147,9 +6374,12 @@ struct ServeHttpServer::Impl {
           auto last_emit = std::chrono::steady_clock::now();
           TokenEvent ev;
           while (true) {
+            const auto poll_interval = completion_tokens == 0
+                                           ? std::chrono::milliseconds(50)
+                                           : kDisconnectPollInterval;
             const auto poll =
-                guard.req_stream->next_event_for(kDisconnectPollInterval, ev);
-            if (!sink.is_writable()) {
+                guard.req_stream->next_event_for(poll_interval, ev);
+            if (guard.is_disconnected(sink)) {
               guard.mark_disconnected("poll");
               break;
             }
@@ -6193,7 +6423,8 @@ struct ServeHttpServer::Impl {
               for (const std::int32_t tok : ev.tokens) {
                 ++completion_tokens;
                 emitted_tokens.push_back(tok);
-                if ((completion_tokens & 7U) == 0U && !sink.is_writable()) {
+                if ((completion_tokens & 7U) == 0U &&
+                    guard.is_disconnected(sink)) {
                   guard.mark_disconnected("decode");
                   break;
                 }

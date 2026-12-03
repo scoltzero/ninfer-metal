@@ -245,13 +245,22 @@ extension CoreService {
             $0.id != model.id && !(model.sourceID != nil && $0.sourceID == nil && $0.directory == model.directory)
         }
         records.append(model)
-        defaults.set(try JSONEncoder().encode(records), forKey: "modelLibrary")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(records)
+        if defaults.data(forKey: "modelLibrary") != data {
+            defaults.set(data, forKey: "modelLibrary")
+        }
         modelLibrary = records
     }
 
     func removeModelRecord(_ model: MIVLibraryModel) {
         let records = modelLibrary.filter { $0.id != model.id }
-        defaults.set(try? JSONEncoder().encode(records), forKey: "modelLibrary")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(records), defaults.data(forKey: "modelLibrary") != data {
+            defaults.set(data, forKey: "modelLibrary")
+        }
         modelLibrary = records
     }
 
@@ -804,7 +813,7 @@ extension CoreService {
         guard !modelLibrary.isEmpty || !globalGeneration.isEmpty else { return nil }
         let contents: [String: Any] = ["models": try modelLibrary.map { try $0.overlay() },
             "defaults": try ModelField.typed(globalGeneration, fields: ModelField.generation)]
-        let data = try JSONSerialization.data(withJSONObject: contents)
+        let data = try JSONSerialization.data(withJSONObject: contents, options: [.sortedKeys])
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MIV-models-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let file = directory.appendingPathComponent("models.json")

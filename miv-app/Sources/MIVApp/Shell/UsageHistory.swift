@@ -2,7 +2,7 @@ import SwiftUI
 
 // Store deltas in hourly buckets. The public core reports input/cache totals
 // globally, and requests/output per model, so never apportion input by guess.
-struct UsageHour: Codable {
+struct UsageHour: Codable, Equatable {
     var all = DashboardActivity.Usage()
     var models: [String: DashboardActivity.Usage] = [:]
 }

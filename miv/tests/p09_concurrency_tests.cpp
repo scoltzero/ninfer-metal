@@ -198,7 +198,7 @@ void check_native(const std::filesystem::path &fixtures,
                 stopped_oracle.reason == "stop",
             "P09 stop boundary differs from serial");
     auto invalid = reuse;
-    invalid.sampling.top_k = 65;
+    invalid.sampling.top_k = 512;
     const auto invalid_id = parallel->submit(invalid);
     require(collect(*parallel, {invalid_id}).at(invalid_id).terminal ==
                 EventKind::failed &&
@@ -333,8 +333,8 @@ void check_queue_bound() {
     std::this_thread::sleep_for(1ms);
   require(engine->capacity().active_requests == 2,
           "P09 two active slots were not admitted");
-  for (int i = 0; i < 8; ++i) ids.push_back(engine->submit(input));
-  require(engine->capacity().queued_requests == 8 &&
+  for (int i = 0; i < 64; ++i) ids.push_back(engine->submit(input));
+  require(engine->capacity().queued_requests == 64 &&
               !engine->capacity().accepting,
           "P09 bounded FIFO capacity did not close");
   bool rejected = false;

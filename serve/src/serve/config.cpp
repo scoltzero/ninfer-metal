@@ -804,6 +804,32 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
       !(respect_cli_overrides && config.cli_spec_backend_override)) {
     m.spec_backend = *ov->spec_backend;
     m.spec_backend_auto = ov->spec_backend_auto.value_or(false);
+    if (!m.spec_backend_auto) {
+      if (m.spec_backend == SpeculativeBackend::none) {
+        if (!ov->draft_tokens.has_value()) {
+          m.draft_tokens = 0;
+        }
+        if (!ov->draft_dir.has_value()) {
+          m.draft_dir.clear();
+        }
+        if (!ov->draft_artifact.has_value()) {
+          m.draft_artifact.clear();
+        }
+        if (!ov->mtp_artifact.has_value()) {
+          m.mtp_artifact.clear();
+        }
+      } else if (m.spec_backend == SpeculativeBackend::mtp) {
+        if (!ov->draft_dir.has_value()) {
+          m.draft_dir.clear();
+        }
+        if (!ov->draft_artifact.has_value()) {
+          m.draft_artifact.clear();
+        }
+        if (!ov->draft_tokens.has_value() && m.draft_tokens > 4) {
+          m.draft_tokens = 0;
+        }
+      }
+    }
   }
   if (ov->draft_tokens.has_value() &&
       !(respect_cli_overrides && config.cli_draft_tokens_override)) {
@@ -1584,10 +1610,18 @@ void resolve_auto_speculative(ModelServeConfig &model_cfg) {
   }
 
   // 2) MTP external artifact (`mtp.miv` / `mtp.omlxm5`) or embedded MTP weights.
-  if (!model_cfg.mtp_artifact.empty() &&
-      std::filesystem::is_regular_file(model_cfg.mtp_artifact, ec)) {
+  const auto finalize_auto_mtp = [&]() {
     model_cfg.spec_backend = SpeculativeBackend::mtp;
     model_cfg.spec_backend_auto = false;
+    model_cfg.draft_dir.clear();
+    model_cfg.draft_artifact.clear();
+    if (model_cfg.draft_tokens > 4) {
+      model_cfg.draft_tokens = 0;
+    }
+  };
+  if (!model_cfg.mtp_artifact.empty() &&
+      std::filesystem::is_regular_file(model_cfg.mtp_artifact, ec)) {
+    finalize_auto_mtp();
     return;
   }
   if (!model_cfg.model_dir.empty()) {
@@ -1595,9 +1629,8 @@ void resolve_auto_speculative(ModelServeConfig &model_cfg) {
     for (const char *mtp_name : {"mtp.miv", "mtp.omlxm5"}) {
       const auto mtp_file = model_dir / mtp_name;
       if (std::filesystem::is_regular_file(mtp_file, ec)) {
-        model_cfg.spec_backend = SpeculativeBackend::mtp;
         model_cfg.mtp_artifact = mtp_file.string();
-        model_cfg.spec_backend_auto = false;
+        finalize_auto_mtp();
         return;
       }
     }
@@ -1616,8 +1649,7 @@ void resolve_auto_speculative(ModelServeConfig &model_cfg) {
         const auto art = ArtifactModel::open(target_art, false);
         inspected_real_artifact = true;
         if (has_mtp_weights(art)) {
-          model_cfg.spec_backend = SpeculativeBackend::mtp;
-          model_cfg.spec_backend_auto = false;
+          finalize_auto_mtp();
           return;
         }
       } catch (...) {
@@ -1687,13 +1719,11 @@ void resolve_auto_speculative(ModelServeConfig &model_cfg) {
       }
       if (st_has_mtp.has_value()) {
         if (*st_has_mtp) {
-          model_cfg.spec_backend = SpeculativeBackend::mtp;
-          model_cfg.spec_backend_auto = false;
+          finalize_auto_mtp();
           return;
         }
       } else if (config_json_has_mtp(model_dir / "config.json")) {
-        model_cfg.spec_backend = SpeculativeBackend::mtp;
-        model_cfg.spec_backend_auto = false;
+        finalize_auto_mtp();
         return;
       }
     }
@@ -1702,6 +1732,7 @@ void resolve_auto_speculative(ModelServeConfig &model_cfg) {
   // 3) No speculative companion found -> standard AR (`none`).
   model_cfg.spec_backend = SpeculativeBackend::none;
   model_cfg.spec_backend_auto = false;
+  model_cfg.draft_tokens = 0;
 }
 
 const char *spec_backend_name(SpeculativeBackend backend,
@@ -3897,6 +3928,32 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   }
   opts.speculative.backend = resolved.spec_backend;
   opts.speculative.draft_tokens = resolved.draft_tokens;
+  if (opts.speculative.draft_tokens < 0) {
+    throw std::invalid_argument("draft_tokens must be non-negative");
+  }
+  switch (opts.speculative.backend) {
+  case SpeculativeBackend::none:
+    if (opts.speculative.draft_tokens != 0) {
+      throw std::invalid_argument(
+          "disabled speculative decoding requires draft_tokens=0");
+    }
+    break;
+  case SpeculativeBackend::dflash2:
+    if (opts.speculative.draft_tokens > kMaxDFlash2DraftTokens) {
+      throw std::invalid_argument(
+          "DFlash2 requires draft_tokens in [0, 7] (0 = auto)");
+    }
+    break;
+  case SpeculativeBackend::mtp:
+    if (opts.speculative.draft_tokens > kMaxMtpDraftTokens) {
+      throw std::invalid_argument(
+          "MTP requires draft_tokens in [0, 4] (0 = auto)");
+    }
+    break;
+  case SpeculativeBackend::dflash:
+    throw std::invalid_argument(
+        "selected speculative backend is declared but not implemented in R1");
+  }
   opts.speculative.prompt_lookup =
       parse_prompt_lookup_mode(resolved.prompt_lookup);
   opts.prefix_cache_nvme_spill = resolved.prefix_cache_nvme_spill;

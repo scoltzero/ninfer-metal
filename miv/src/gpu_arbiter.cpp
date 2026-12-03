@@ -108,6 +108,7 @@ std::uint32_t GpuExecutionArbiter::register_model(std::string model_id,
   state.active = false;
   state.virtual_time_ms = min_active_virtual_time_locked();
   clients_.emplace(id, std::move(state));
+  registered_models_.fetch_add(1U, std::memory_order_release);
   return id;
 }
 
@@ -122,6 +123,10 @@ void GpuExecutionArbiter::unregister_model(std::uint32_t client_id) {
       }
     }
     clients_.erase(it);
+    const auto prev_reg = registered_models_.load(std::memory_order_relaxed);
+    if (prev_reg > 0U) {
+      registered_models_.store(prev_reg - 1U, std::memory_order_release);
+    }
   }
   if (burst_owner_client_id_ == client_id) {
     burst_owner_client_id_ = 0;

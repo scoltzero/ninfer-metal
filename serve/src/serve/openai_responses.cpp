@@ -145,6 +145,44 @@ struct ResolvedSampling {
   std::optional<std::int32_t> clamped_top_k;
 };
 
+std::uint64_t generate_nonzero_random_seed() noexcept {
+  static const std::uint64_t kProcessSalt = []() noexcept {
+    std::random_device rd;
+    const std::uint64_t hi = static_cast<std::uint64_t>(rd());
+    const std::uint64_t lo = static_cast<std::uint64_t>(rd());
+    return (hi << 32U) ^ lo ^ 0x9e3779b97f4a7c15ULL;
+  }();
+  static std::atomic<std::uint64_t> counter{1};
+  const std::uint64_t seq = counter.fetch_add(1U, std::memory_order_relaxed);
+  const std::uint64_t ts = static_cast<std::uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  std::uint64_t z = kProcessSalt + (seq * 0x9e3779b97f4a7c15ULL) + ts;
+  z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
+  z ^= (z >> 31U);
+  return z != 0ULL ? z : 1ULL;
+}
+
+std::optional<PromptLookupMode>
+parse_responses_prompt_lookup(const OrderedJson &body) {
+  const auto it = body.find("prompt_lookup");
+  if (it == body.end() || it->is_null()) {
+    return std::nullopt;
+  }
+  if (it->is_boolean()) {
+    return it->get<bool>() ? PromptLookupMode::On : PromptLookupMode::Off;
+  }
+  if (it->is_string()) {
+    if (const auto parsed =
+            try_parse_prompt_lookup_mode(it->get_ref<const std::string &>())) {
+      return *parsed;
+    }
+  }
+  throw ResponsesHttpError(
+      400, "prompt_lookup must be 'off', 'auto', or 'on'",
+      "invalid_request_error", "invalid_parameter", "prompt_lookup");
+}
+
 ResolvedSampling parse_responses_sampling(const OrderedJson &body,
                                           bool clamp_sampling_params) {
   ResolvedSampling out;
@@ -241,6 +279,8 @@ ResolvedSampling parse_responses_sampling(const OrderedJson &body,
     } else {
       spec.seed = static_cast<std::uint64_t>(body.at("seed").get<std::int64_t>());
     }
+  } else if (spec.temperature > 0.0F) {
+    spec.seed = generate_nonzero_random_seed();
   }
 
   const auto read_penalty = [&](const char *key, float &dst) {
@@ -903,6 +943,7 @@ void append_best_effort_json_suffix(OrderedJson &messages,
 struct ReasoningResolution {
   OrderedJson template_kwargs = OrderedJson::object();
   std::optional<std::string> requested_effort;
+  std::optional<std::int32_t> explicit_budget_tokens;
   std::optional<ThinkingBudget> thinking_budget;
 };
 
@@ -929,11 +970,77 @@ std::optional<ThinkingBudget> build_thinking_budget(
   return tb;
 }
 
+std::optional<std::int32_t> compute_scaled_responses_effort_budget(
+    std::string_view effort,
+    const std::map<std::string, std::int32_t> &budgets,
+    std::int32_t max_new_tokens,
+    ThinkingControlMode mode) {
+  std::string key(effort);
+  if (key == "med" || key == "auto") key = "medium";
+  if (key == "ultra") key = "max";
+  if (key == "xhigh" || key == "max") {
+    if (const auto it = budgets.find(key); it != budgets.end() && it->second > 0) {
+      return it->second;
+    }
+    return std::nullopt;
+  }
+  std::int32_t cfg_val = 0;
+  if (const auto it = budgets.find(key); it != budgets.end()) {
+    cfg_val = it->second;
+  } else if (key == "minimal") {
+    cfg_val = 512;
+  } else if (key == "low") {
+    cfg_val = 1024;
+  } else if (key == "medium") {
+    cfg_val = 4096;
+  } else if (key == "high") {
+    cfg_val = 16384;
+  } else {
+    return std::nullopt;
+  }
+  if (cfg_val <= 0) {
+    return std::nullopt;
+  }
+  if (max_new_tokens < 64) {
+    return mode == ThinkingControlMode::BudgetSynthesized
+               ? std::optional<std::int32_t>(cfg_val)
+               : std::nullopt;
+  }
+  std::int32_t scaled = cfg_val;
+  if (key == "minimal") {
+    scaled = std::min(cfg_val, std::max<std::int32_t>(16, max_new_tokens / 5));
+  } else if (key == "low") {
+    scaled =
+        std::min(cfg_val, std::max<std::int32_t>(32, (max_new_tokens * 3) / 10));
+  } else if (key == "medium") {
+    scaled =
+        std::min(cfg_val, std::max<std::int32_t>(64, (max_new_tokens * 3) / 5));
+  } else if (key == "high") {
+    scaled =
+        std::min(cfg_val, std::max<std::int32_t>(128, (max_new_tokens * 4) / 5));
+  }
+  return scaled > 0 ? std::optional<std::int32_t>(scaled) : std::nullopt;
+}
+
 ReasoningResolution resolve_responses_reasoning(const OrderedJson &body,
                                                 const ModelInstance &target) {
   ReasoningResolution out;
   out.template_kwargs["preserve_thinking"] = true;
   out.template_kwargs["clear_thinking"] = false;
+
+  if (const auto tb_it = body.find("thinking_budget");
+      tb_it != body.end() && !tb_it->is_null()) {
+    if (!tb_it->is_number_integer()) {
+      throw ResponsesHttpError(400, "thinking_budget must be an integer",
+                               "invalid_request_error", std::nullopt,
+                               "thinking_budget");
+    }
+    const auto v = tb_it->get<std::int64_t>();
+    if (v >= 0) {
+      out.explicit_budget_tokens = static_cast<std::int32_t>(
+          std::min<std::int64_t>(v, std::numeric_limits<std::int32_t>::max()));
+    }
+  }
 
   if (const auto kw_it = body.find("chat_template_kwargs");
       kw_it != body.end() && !kw_it->is_null()) {
@@ -964,6 +1071,14 @@ ReasoningResolution resolve_responses_reasoning(const OrderedJson &body,
       }
       effort = to_lower_ascii(e_it->get_ref<const std::string &>());
     }
+    if (const auto bt_it = r_it->find("budget_tokens");
+        bt_it != r_it->end() && !bt_it->is_null() && bt_it->is_number_integer()) {
+      const auto v = bt_it->get<std::int64_t>();
+      if (v >= 0) {
+        out.explicit_budget_tokens = static_cast<std::int32_t>(
+            std::min<std::int64_t>(v, std::numeric_limits<std::int32_t>::max()));
+      }
+    }
   } else if (const auto re_it = body.find("reasoning_effort");
              re_it != body.end() && re_it->is_string()) {
     effort = to_lower_ascii(re_it->get_ref<const std::string &>());
@@ -977,6 +1092,7 @@ ReasoningResolution resolve_responses_reasoning(const OrderedJson &body,
 
   if (*effort == "none" || *effort == "off" || *effort == "disabled") {
     out.template_kwargs["enable_thinking"] = false;
+    out.requested_effort.reset();
     return out;
   }
 
@@ -1004,29 +1120,6 @@ ReasoningResolution resolve_responses_reasoning(const OrderedJson &body,
     }
     out.template_kwargs["reasoning_effort"] = mapped;
     return out;
-  }
-
-  if (caps.mode == ThinkingControlMode::BudgetSynthesized &&
-      caps.supports_thinking_budget) {
-    std::int32_t budget = 0;
-    if (const auto bit = target.thinking_effort_budgets.find(*effort);
-        bit != target.thinking_effort_budgets.end()) {
-      budget = bit->second;
-    } else if (*effort == "minimal") {
-      budget = 512;
-    } else if (*effort == "low") {
-      budget = 1024;
-    } else if (*effort == "medium") {
-      budget = 4096;
-    } else if (*effort == "high") {
-      budget = 16384;
-    } else {
-      budget = 0; // xhigh / max => unlimited
-    }
-    if (budget > 0) {
-      out.thinking_budget =
-          build_thinking_budget(budget, *target.tokenizer, false);
-    }
   }
 
   return out;
@@ -1130,6 +1223,7 @@ struct PreparedResponsesRequest {
   std::vector<PrefixCheckpointTarget> checkpoint_targets;
   bool prompt_opens_think = false;
   bool used_token_chain_fast_path = false;
+  std::optional<PromptLookupMode> prompt_lookup;
 };
 
 OrderedJson build_response_envelope(
@@ -1444,6 +1538,7 @@ bool prepare_responses_request(
     out.text_format =
         parse_responses_text_format(body, config.strict_json_schema_policy);
     out.sampling = parse_responses_sampling(body, config.clamp_sampling_params);
+    out.prompt_lookup = parse_responses_prompt_lookup(body);
     out.stop_strings = parse_stop_strings(body);
     out.tools = normalize_responses_tools(body, cbs.merge_mcp_tools);
     out.reasoning = resolve_responses_reasoning(body, *target);
@@ -1665,11 +1760,25 @@ bool prepare_responses_request(
       out.max_new_tokens = requested_max;
     }
 
-    if (out.reasoning.thinking_budget.has_value()) {
-      out.reasoning.thinking_budget->start_in_thinking = out.prompt_opens_think;
-      if (out.reasoning.thinking_budget->budget >= out.max_new_tokens) {
+    const auto &caps = target->chat_template->metadata().thinking;
+    if (out.reasoning.explicit_budget_tokens.has_value()) {
+      out.reasoning.thinking_budget = build_thinking_budget(
+          *out.reasoning.explicit_budget_tokens, *target->tokenizer,
+          out.prompt_opens_think);
+      if (out.clamped_max_tokens.has_value() &&
+          out.reasoning.thinking_budget.has_value() &&
+          out.reasoning.thinking_budget->budget >= out.max_new_tokens) {
         out.reasoning.thinking_budget->budget =
             std::max<std::int32_t>(0, out.max_new_tokens - 256);
+      }
+    } else if (caps.supported && caps.supports_thinking_budget &&
+               out.reasoning.requested_effort.has_value()) {
+      if (const auto scaled_budget = compute_scaled_responses_effort_budget(
+              *out.reasoning.requested_effort, target->thinking_effort_budgets,
+              out.max_new_tokens, caps.mode);
+          scaled_budget.has_value()) {
+        out.reasoning.thinking_budget = build_thinking_budget(
+            *scaled_budget, *target->tokenizer, out.prompt_opens_think);
       }
     }
   } catch (const RequestCancelledException &) {
@@ -1721,6 +1830,7 @@ SubmitRequest build_submit_request(const PreparedResponsesRequest &req,
   submit_req.session_id = req.root_session_id;
   submit_req.session_id_hash = req.session_id_hash;
   submit_req.checkpoint_targets = req.checkpoint_targets;
+  submit_req.prompt_lookup = req.prompt_lookup;
   if (cbs.resolve_priority) {
     submit_req.priority = cbs.resolve_priority(*req.target, raw_body);
   }
@@ -2221,6 +2331,7 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
     std::size_t output_tokens = 0;
     std::size_t reasoning_tokens = 0;
     std::uint64_t cached_tokens = 0;
+    std::int32_t slot_id = -1;
     std::string finish_reason = "stop";
     std::string backend_error;
     bool aborted = false;
@@ -2248,6 +2359,9 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
       if (ev.request_stats.has_value()) {
         cached_tokens =
             std::max(cached_tokens, ev.request_stats->prefix_restored_tokens);
+        if (ev.request_stats->slot_id >= 0) {
+          slot_id = ev.request_stats->slot_id;
+        }
       }
 
       if (ev.kind == EventKind::started) {
@@ -2366,6 +2480,9 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
         parser.stopped_by_string(), reasoning_acc, content_acc, tool_calls,
         call_ids, emitted_tokens);
 
+    if (slot_id >= 0) {
+      res.set_header("X-MIV-Slot-Id", std::to_string(slot_id));
+    }
     write_json_response(res, 200, final_body);
     return;
   }

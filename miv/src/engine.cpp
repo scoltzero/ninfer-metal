@@ -1,6 +1,5 @@
 #include "omlx_m5/engine.h"
 #include "omlx_m5/position_sampling.h"
-#include "omlx_m5/vocab.h"
 
 #include <algorithm>
 #include <atomic>
@@ -127,10 +126,8 @@ public:
         request.sampling.min_p < 0.0F || request.sampling.min_p > 1.0F) {
       throw std::invalid_argument("min_p must be finite and in [0, 1]");
     }
-    if (request.sampling.top_k < 0 ||
-        request.sampling.top_k > static_cast<std::int32_t>(kMaxGpuTopK)) {
-      throw std::invalid_argument(
-          "top_k must be 0 (unlimited) or in [1, 256]");
+    if (request.sampling.top_k < 0) {
+      throw std::invalid_argument("top_k must be non-negative");
     }
     const auto &sampling = request.sampling;
     if (!std::isfinite(sampling.repetition_penalty) ||
