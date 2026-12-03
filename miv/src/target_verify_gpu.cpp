@@ -15,7 +15,8 @@
 namespace omlx::m5 {
 namespace {
 using namespace detail::forward;
-constexpr U32 max_topk = kMaxLegacyVerifyTopK, max_proposal_k = 32, max_width = 8;
+constexpr U32 max_topk = kMaxLegacyVerifyTopK, max_proposal_k = 32,
+              max_legacy_width = 8, max_coupled_rows = kMaxVerifyRows;
 constexpr U32 chunk = 256;
 struct VerifyParams {
   U32 vocab, topk, blocks, groups, width, proposal_k, position;
@@ -29,12 +30,17 @@ static_assert(sizeof(VerifyParams) == 100);
 std::uint64_t target_gpu_verify_workspace_bytes(U32 vocabulary,SamplingContract contract) {
   if (!vocabulary)
     throw std::invalid_argument("target verifier vocabulary is empty");
-  if(contract==SamplingContract::PositionCoupledV1)return 7*4+8*4+16+8*8+2ULL*8*kMaxGpuTopK*4+8*64*16;
+  if (contract == SamplingContract::PositionCoupledV1) {
+    return (max_coupled_rows - 1ULL) * 4ULL + max_coupled_rows * 4ULL + 16ULL +
+           max_coupled_rows * 8ULL +
+           2ULL * max_coupled_rows * kMaxGpuTopK * 4ULL +
+           max_coupled_rows * 64ULL * 16ULL;
+  }
   (void)sampling_contract_name(contract);
   const U64 blocks = (U64(vocabulary) + chunk - 1) / chunk;
   const U64 groups = (blocks + 31) / 32;
-  return (2 * max_width * (blocks + groups + 1) * max_topk + max_width + 7 +
-          2 * 7 * max_proposal_k + 4) *
+  return (2 * max_legacy_width * (blocks + groups + 1) * max_topk +
+          max_legacy_width + 7 + 2 * 7 * max_proposal_k + 4) *
          4;
 }
 
@@ -52,17 +58,20 @@ public:
     if(contract==SamplingContract::PositionCoupledV1) {
       if(!vocab || logits.size()<mul(mul(8U,vocab),2U))
         throw std::invalid_argument("position sampler geometry");
-      allocate("parts",8*64*16);
-      allocate("sampled",8*8);
-      allocate("compact_ids",8*kMaxGpuTopK*4);
-      allocate("compact_scores",8*kMaxGpuTopK*4);
-      allocate("proposal_tokens",7*4);
-      allocate("licensed",8*4);
-      allocate("meta",16);
+      const U64 row_bytes = mul(U64(vocab), 2ULL);
+      max_coupled_width = std::min<U32>(
+          max_coupled_rows, U32(logits.size() / row_bytes));
+      allocate("parts", U64(max_coupled_width) * 64ULL * 16ULL);
+      allocate("sampled", U64(max_coupled_width) * 8ULL);
+      allocate("compact_ids", U64(max_coupled_width) * kMaxGpuTopK * 4ULL);
+      allocate("compact_scores", U64(max_coupled_width) * kMaxGpuTopK * 4ULL);
+      allocate("proposal_tokens", U64(max_coupled_width - 1U) * 4ULL);
+      allocate("licensed", U64(max_coupled_width) * 4ULL);
+      allocate("meta", 16ULL);
       const Ref logits_ref{&logits,0,logits.size()};
-      for(U32 w=1;w<=8;++w) {
+      for(U32 w=1;w<=max_coupled_width;++w) {
         auto &cp=coupled_profiles[w-1];
-        Encoder e(context,libraries,w,"target.verify.position-coupled-v2.w"+std::to_string(w));
+        Encoder e(context,libraries,w,"target.verify.position-coupled-v2.mcw"+std::to_string(max_coupled_width)+".ls"+std::to_string(logits.size())+".w"+std::to_string(w));
         const std::vector<std::byte> init_opts(U64(w)*sizeof(PositionSamplingRow));
         const auto geom=words({vocab,w,w,0});
         e.begin_stage("sample_logits");
@@ -83,44 +92,45 @@ public:
         cp.profile=e.finish(true);
       }
       {
-        Encoder e(context,libraries,8,"target.verify.position-coupled-v2.eq-only");
+        Encoder e(context,libraries,max_coupled_width,"target.verify.position-coupled-v2.eq-only.mcw"+std::to_string(max_coupled_width)+".ls"+std::to_string(logits.size()));
         auto &d=e.emit("position_sampling","omlx_m5_position_verify_equality",
           {.width=1U},{.width=32U},
           {get("sampled"),get("proposal_tokens"),get("licensed"),get("meta")});
-        e.profile.sampling_offset=e.dynamic(d,4,words({8}));
+        e.profile.sampling_offset=e.dynamic(d,4,words({max_coupled_width}));
         equality_only_profile=e.finish(true);
       }
       return;
     }
-    if (vocab < max_topk || U64(max_width) * vocab * 2 > logits.size() ||
+    if (vocab < max_topk || U64(max_legacy_width) * vocab * 2 > logits.size() ||
         target_gpu_verify_workspace_bytes(vocab) >
             context.capabilities().max_buffer_length)
       throw std::invalid_argument("target verifier resource geometry invalid");
     const U64 blocks = (U64(vocab) + chunk - 1) / chunk;
     const U64 groups = (blocks + 31) / 32;
-    allocate("partial_ids", max_width * blocks * max_topk * 4);
-    allocate("partial_scores", max_width * blocks * max_topk * 4);
-    allocate("group_ids", max_width * groups * max_topk * 4);
-    allocate("group_scores", max_width * groups * max_topk * 4);
-    allocate("ids", max_width * max_topk * 4);
-    allocate("scores", max_width * max_topk * 4);
+    allocate("partial_ids", max_legacy_width * blocks * max_topk * 4);
+    allocate("partial_scores", max_legacy_width * blocks * max_topk * 4);
+    allocate("group_ids", max_legacy_width * groups * max_topk * 4);
+    allocate("group_scores", max_legacy_width * groups * max_topk * 4);
+    allocate("ids", max_legacy_width * max_topk * 4);
+    allocate("scores", max_legacy_width * max_topk * 4);
     allocate("proposal_tokens", 7 * 4);
     allocate("proposal_ids", 7 * max_proposal_k * 4);
     allocate("proposal_q", 7 * max_proposal_k * 4);
-    allocate("licensed", max_width * 4);
+    allocate("licensed", max_legacy_width * 4);
     allocate("meta", 4 * 4);
-    Encoder e(context, libraries, 8, "target.verify.selector.v1");
+    Encoder e(context, libraries, 8,
+              "target.verify.selector.v1.ls" + std::to_string(logits.size()));
     const VerifyParams initial{.vocab = vocab,
                                .topk = max_topk,
                                .blocks = U32(blocks),
                                .groups = U32(groups),
-                               .width = max_width};
+                               .width = max_legacy_width};
     const auto raw = std::as_bytes(std::span(&initial, 1));
     const std::vector<std::byte> params(raw.begin(), raw.end());
     e.begin_stage("target_topk_chunks");
     auto &chunks =
         e.emit("target_verify_gpu", "omlx_m5_target_topk_chunks",
-               {.width = blocks, .height = max_width}, {.width = 128},
+               {.width = blocks, .height = max_legacy_width}, {.width = 128},
                {{&logits, 0, logits.size()},
                 get("partial_ids"),
                 get("partial_scores")});
@@ -128,14 +138,14 @@ public:
     e.begin_stage("target_topk_reduce");
     auto &reduce =
         e.emit("target_verify_gpu", "omlx_m5_target_topk_reduce32",
-               {.width = groups, .height = max_width}, {.width = 128},
+               {.width = groups, .height = max_legacy_width}, {.width = 128},
                {get("partial_ids"), get("partial_scores"), get("group_ids"),
                 get("group_scores")});
     e.dynamic(reduce, 4, params);
     e.begin_stage("target_topk_merge");
     auto &merge = e.emit(
-        "target_verify_gpu", "omlx_m5_target_topk_merge", {.width = max_width},
-        {.width = 32},
+        "target_verify_gpu", "omlx_m5_target_topk_merge",
+        {.width = max_legacy_width}, {.width = 32},
         {get("group_ids"), get("group_scores"), get("ids"), get("scores")});
     e.dynamic(merge, 4, params);
     e.begin_stage("target_verify_decision");
@@ -262,10 +272,11 @@ public:
   const MetalContext &context;
   const MetalBuffer &logits;
   U32 vocab;
+  U32 max_coupled_width = max_coupled_rows;
   std::vector<std::unique_ptr<MetalBuffer>> buffers;
   std::map<std::string, Ref> refs;
   Profile profile;
-  std::array<CoupledProfile, 8> coupled_profiles{};
+  std::array<CoupledProfile, max_coupled_rows> coupled_profiles{};
   Profile equality_only_profile;
   SamplingContract contract;
 };
@@ -295,14 +306,14 @@ TargetGpuVerifier::enqueue_select(std::span<const SelectorStep> proposals,
   const U32 width = U32(proposals.size()) + 1;
   if (sampling.contract != p.contract)
     throw std::invalid_argument("target verification contract mismatch");
-  if (width > 8 || absolute_position > UINT64_MAX - width)
+  if (width > p.max_coupled_width || absolute_position > UINT64_MAX - width)
     throw std::invalid_argument("position verify width/position overflow");
   TargetGpuPendingSelect out;
   out.rows.resize(width);
   out.width = width;
   out.proposal_count = U32(proposals.size());
   out.use_icb = use_icb;
-  std::array<U32, 7> tokens{};
+  std::array<U32, max_coupled_rows - 1U> tokens{};
   for (U32 r = 0; r < width; ++r) {
     out.rows[r] = {.seed = sampling.seed,
                    .position = absolute_position + r + 1,
@@ -318,7 +329,7 @@ TargetGpuVerifier::enqueue_select(std::span<const SelectorStep> proposals,
     tokens[r] = U32(proposals[r].token);
   }
   const_cast<MetalBuffer *>(p.get("proposal_tokens").buffer)
-      ->write(std::as_bytes(std::span(tokens)));
+      ->write(std::as_bytes(std::span(tokens).first(p.max_coupled_width - 1U)));
   auto &cp = p.coupled_profiles[width - 1];
   std::memcpy(cp.profile.parameter_data.data() + cp.options_offset,
               out.rows.data(), std::span(out.rows).size_bytes());
@@ -354,11 +365,11 @@ TargetGpuVerifier::prepare_select(std::span<const SelectorStep> proposals,
   prep.proposal_count = U32(proposals.size());
   prep.use_icb = use_icb;
   if (p.contract == SamplingContract::PositionCoupledV1) {
-    if (width > 8 || absolute_position > UINT64_MAX - width)
+    if (width > p.max_coupled_width || absolute_position > UINT64_MAX - width)
       throw std::invalid_argument("position verify width/position overflow");
     prep.coupled = true;
     prep.rows.resize(width);
-    std::array<U32, 7> tokens{};
+    std::array<U32, max_coupled_rows - 1U> tokens{};
     for (U32 r = 0; r < width; ++r) {
       prep.rows[r] = {.seed = sampling.seed,
                       .position = absolute_position + r + 1,
@@ -374,7 +385,7 @@ TargetGpuVerifier::prepare_select(std::span<const SelectorStep> proposals,
       tokens[r] = U32(proposals[r].token);
     }
     const_cast<MetalBuffer *>(p.get("proposal_tokens").buffer)
-        ->write(std::as_bytes(std::span(tokens)));
+        ->write(std::as_bytes(std::span(tokens).first(p.max_coupled_width - 1U)));
     auto &cp = p.coupled_profiles[width - 1];
     std::memcpy(cp.profile.parameter_data.data() + cp.options_offset,
                 prep.rows.data(), std::span(prep.rows).size_bytes());
@@ -382,7 +393,7 @@ TargetGpuVerifier::prepare_select(std::span<const SelectorStep> proposals,
     prep.icb = (use_icb && cp.profile.icb) ? &(*cp.profile.icb) : nullptr;
     return prep;
   }
-  if (width > max_width || absolute_position > UINT32_MAX ||
+  if (width > max_legacy_width || absolute_position > UINT32_MAX ||
       !std::isfinite(sampling.temperature) || sampling.temperature < 0 ||
       !std::isfinite(sampling.top_p) || sampling.top_p < 0 ||
       sampling.top_p > 1 || !std::isfinite(sampling.min_p) ||

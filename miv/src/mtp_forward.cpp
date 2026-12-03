@@ -4421,12 +4421,14 @@ public:
   }
 
   void upload_rope_yarn_table(const EffectiveRopeScaling &scaling) {
+    const bool scaling_applied =
+        (scaling.effective_factor > 1.0F || scaling.tier_index > 0U);
     effective_rope_scaling_ = scaling;
     if (!rope_yarn_enabled || rope_yarn_table_ref.buffer == nullptr) {
       return;
     }
     std::vector<std::byte> bytes(kRopeYarnTableStrideBytes, std::byte{0});
-    if (scaling.active) {
+    if (scaling_applied) {
       const U32 rot_dim = resolve_model_rotary_dim(config);
       const YarnRopeTable tbl = build_yarn_rope_table(
           rot_dim, config.rope_theta, rope_scaling_config, scaling);
@@ -4555,8 +4557,11 @@ public:
   void reset() {
     drain_async_prime_if_needed();
     mtp_kv_pool->reset();
-    for (auto *buf : clear_on_reset_buffers) {
-      buf->write(std::vector<std::byte>(buf->size()));
+    if (state_dirty_) {
+      for (auto *buf : clear_on_reset_buffers) {
+        buf->zero();
+      }
+      state_dirty_ = false;
     }
     hist_offset = 0U;
     pending_trunk_valid = false;
@@ -5803,11 +5808,13 @@ public:
     refs["mtp_cache_key"] = Ref{k_buf, 0, private_full_key_bytes_};
     refs["mtp_cache_value"] = Ref{v_buf, 0, private_full_val_bytes_};
     toggle_kv_icbs(k_buf, v_buf, /*rebuild_icbs=*/true);
+    state_dirty_ = true;
     private_kv_hibernated_ = false;
   }
 
   U32 hist_offset = 0U;
   bool pending_trunk_valid = false;
+  bool state_dirty_ = true;
   bool unprimed_broken = false;
 };
 std::atomic<U64> MtpForward::Impl::next_owner_id_{1ULL};
@@ -5876,6 +5883,7 @@ void MtpForward::restore_frontier(
   p.hist_offset = committed_hist_tokens;
   p.pending_trunk_valid = true;
   p.unprimed_broken = false;
+  p.state_dirty_ = true;
 }
 
 std::optional<MtpPrefixCheckpoint> MtpForward::checkpoint_prefix() {
@@ -5928,6 +5936,7 @@ void MtpForward::restore_prefix(const MtpPrefixCheckpoint &checkpoint,
   p.hist_offset = checkpoint.tokens;
   p.pending_trunk_valid = true;
   p.unprimed_broken = false;
+  p.state_dirty_ = true;
 }
 
 namespace {
@@ -6163,6 +6172,7 @@ bool MtpForward::restore_serialized_prefix(
   p.hist_offset = hdr.tokens;
   p.pending_trunk_valid = true;
   p.unprimed_broken = false;
+  p.state_dirty_ = true;
   return true;
 }
 
@@ -6250,6 +6260,7 @@ MetalSubmission MtpForward::seal_post_verify_frontier(
     accumulate_sub(p.context.execute_batch(calls));
   }
   p.pending_trunk_valid = true;
+  p.state_dirty_ = true;
   return total_sub;
 }
 
@@ -6278,7 +6289,24 @@ bool MtpForward::ready_for_target_position(
 }
 
 void MtpForward::configure_rope_scaling(const EffectiveRopeScaling &scaling) {
-  impl_->upload_rope_yarn_table(scaling);
+  auto &p = *impl_;
+  const bool prev_applied = (p.effective_rope_scaling_.effective_factor > 1.0F ||
+                             p.effective_rope_scaling_.tier_index > 0U);
+  const bool next_applied =
+      (scaling.effective_factor > 1.0F || scaling.tier_index > 0U);
+  const bool table_changed =
+      (prev_applied != next_applied) ||
+      (next_applied &&
+       (p.effective_rope_scaling_.tier_index != scaling.tier_index ||
+        p.effective_rope_scaling_.effective_factor != scaling.effective_factor ||
+        p.effective_rope_scaling_.effective_mscale != scaling.effective_mscale ||
+        p.effective_rope_scaling_.attn_scale_multiplier !=
+            scaling.attn_scale_multiplier));
+  if (!table_changed) {
+    p.effective_rope_scaling_ = scaling;
+    return;
+  }
+  p.upload_rope_yarn_table(scaling);
 }
 
 const EffectiveRopeScaling &
@@ -6443,6 +6471,7 @@ MtpForward::prime_prefill_chunk(std::span<const std::uint32_t> chunk_tokens,
     accumulate_sub(p.context.execute_batch(calls));
   }
   p.pending_trunk_valid = true;
+  p.state_dirty_ = true;
   return total_sub;
 }
 
@@ -6507,6 +6536,7 @@ std::optional<MtpPreparedPrime> MtpForward::prepare_prime_prefill_chunk(
   if (is_first_chunk) {
     p.reset();
   }
+  p.state_dirty_ = true;
   p.rewind_speculative_tail();
 
   MetalIcbProfile *prime_icb = nullptr;
@@ -6701,6 +6731,7 @@ MtpAsyncPrimeStep MtpForward::enqueue_prime_prefill_chunk(
   if (is_first_chunk) {
     p.reset();
   }
+  p.state_dirty_ = true;
   p.rewind_speculative_tail();
 
   const std::span<const U32> fold_toks =
@@ -6961,6 +6992,7 @@ MetalSubmission MtpForward::fold_committed_only(
   }
   p.hist_offset += c;
   p.pending_trunk_valid = false;
+  p.state_dirty_ = true;
   return sub;
 }
 
@@ -6973,6 +7005,7 @@ MtpForward::prepare_propose(std::span<const std::uint32_t> committed_tokens,
   auto &p = *impl_;
   p.ensure_kv_awake();
   p.drain_async_prime_if_needed();
+  p.state_dirty_ = true;
   const U32 c = U32(committed_tokens.size());
   if (c == 0U || c > kMaxFoldTokens || draft_tokens == 0U ||
       draft_tokens > kMaxDraftTokens) {
@@ -7233,6 +7266,7 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
       any_exceeds_packed_fold = true;
     }
     sl.slot_mtp->impl_->ensure_kv_awake();
+    sl.slot_mtp->impl_->state_dirty_ = true;
     sl.slot_mtp->impl_->drain_async_prime_if_needed();
     if (sp.unprimed_broken) {
       throw std::logic_error("MtpForward packed slot state is unprimed");
@@ -7255,7 +7289,8 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
     }
     slot_ptrs.push_back(&sp);
     if (sp.rope_yarn_enabled && sp.rope_yarn_table_ref.buffer != nullptr &&
-        sp.effective_rope_scaling_.active) {
+        (sp.effective_rope_scaling_.effective_factor > 1.0F ||
+         sp.effective_rope_scaling_.tier_index > 0U)) {
       slot_yarn_mask |= std::uint8_t(1U << b);
     }
     if (p.config.is_qwen4_exp && sp.mtp_kv_pool &&

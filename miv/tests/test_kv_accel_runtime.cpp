@@ -2126,9 +2126,10 @@ void test_dynamic_yarn_tier_switching_cache_isolation_and_mtp_inheritance(
                         nullptr, false, 0, nullptr, nullptr, dyn_opts);
 
     const auto sc_1x = fwd_dyn.configure_rope_scaling_for_sequence(192U);
-    require(!sc_1x.active && std::abs(sc_1x.effective_factor - 1.0) < 1e-9 &&
+    require(sc_1x.active && !sc_1x.scaling_applied && sc_1x.tier_index == 0U &&
+                std::abs(sc_1x.effective_factor - 1.0) < 1e-9 &&
                 std::abs(sc_1x.effective_mscale - 1.0) < 1e-9,
-            "dynamic_yarn at seq <= orig_max must stay 1.0x inactive");
+            "dynamic_yarn at seq <= orig_max must stay armed at lossless 1.0x");
 
     const auto r_off = fwd_off.run(prompt192, greedy, /*inspect_tensors=*/true);
     const auto r_dyn = fwd_dyn.run(prompt192, greedy, /*inspect_tensors=*/true);
@@ -2231,7 +2232,8 @@ void test_dynamic_yarn_tier_switching_cache_isolation_and_mtp_inheritance(
       return prompt;
     };
 
-    // Turn 1: 192 <= 256 -> 1.0x inactive (miss, saves 196-tok 1.0x rolling ckpt).
+    // Turn 1: 192 <= 256 -> armed (rope_yarn_active=true) at lossless 1.0x
+    // (miss, saves 196-tok 1.0x rolling ckpt).
     std::vector<std::int32_t> p1;
     p1.reserve(192U);
     for (std::size_t i = 0; i < 192U; ++i) {
@@ -2241,8 +2243,8 @@ void test_dynamic_yarn_tier_switching_cache_isolation_and_mtp_inheritance(
     const auto s1 = eng->stats();
     require(t1.size() == 4U && s1.rope_scaling_mode == "dynamic_yarn" &&
                 std::abs(s1.rope_yarn_factor_effective - 1.0) < 1e-6 &&
-                !s1.rope_yarn_active && s1.prefix_misses == 1U,
-            "Turn 1 (1.0x) Dynamic YaRN stats mismatch");
+                s1.rope_yarn_active && s1.prefix_misses == 1U,
+            "Turn 1 (1.0x armed) Dynamic YaRN stats mismatch");
 
     // Turn 2: p1 + t1 + 28 = 224 <= 256 -> MUST HIT 1.0x rolling prefix cache!
     const auto p2 = append_extra(p1, t1, 224U);
@@ -2250,7 +2252,7 @@ void test_dynamic_yarn_tier_switching_cache_isolation_and_mtp_inheritance(
     const auto s2 = eng->stats();
     require(t2.size() == 4U && s2.prefix_hits >= 1U &&
                 std::abs(s2.rope_yarn_factor_effective - 1.0) < 1e-6 &&
-                !s2.rope_yarn_active,
+                s2.rope_yarn_active,
             "Turn 2 (same 1.0x tier) must hit warm prefix cache");
 
     // Turn 3: p2 + t2 + 92 = 320 > 256 (<= 512) -> 2.0x active, MUST MISS 1.0x cache!
@@ -2476,8 +2478,8 @@ void test_decoupled_kv_pool_streaming_prefill_eviction_and_nvme_recall(
                   st1.kv_accel_mode_effective == "kvmem_actkv",
               tag + " kvmem_actkv must stay active during streaming");
       require(st1.rope_yarn_active &&
-                  std::abs(st1.rope_yarn_factor_effective - 2.0) < 1e-6,
-              tag + " expected 2.0x Dynamic YaRN at 1024 > 512");
+                  std::abs(st1.rope_yarn_factor_effective - 4.0) < 1e-6,
+              tag + " expected 4.0x Dynamic YaRN at 1024 + 16 = 1040 > 2*512");
       require(st1.kv_evicted_pages_total >= 8U,
               tag + " expected streaming prefill eviction >= 8 pages, got " +
                   std::to_string(st1.kv_evicted_pages_total));

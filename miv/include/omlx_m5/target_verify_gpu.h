@@ -13,6 +13,8 @@
 
 namespace omlx::m5 {
 
+inline constexpr std::uint32_t kMaxVerifyRows = 32U;
+
 struct TargetGpuVerifyDecision {
   VerificationResult verification;
   MetalSubmission submission;

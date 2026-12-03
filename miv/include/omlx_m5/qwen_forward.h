@@ -422,7 +422,8 @@ public:
                                       const GpuSamplingOptions & = {},
                                       bool inspect_tensors = false,
                                       bool use_icb = true,
-                                      bool profile_stages = false);
+                                      bool profile_stages = false,
+                                      bool verify_parity_t1 = false);
   [[nodiscard]] QwenForwardResult
   run_trunk(std::span<const std::uint32_t> tokens, bool use_icb = true);
   [[nodiscard]] QwenForwardResult run_blend_prefill(
@@ -626,7 +627,8 @@ private:
   friend class QwenAsyncArStep;
   friend class QwenAsyncPrefillStep;
   QwenForwardResult execute(std::span<const std::uint32_t>,
-                            const GpuSamplingOptions &, bool, bool, bool, bool);
+                            const GpuSamplingOptions &, bool, bool, bool, bool,
+                            bool verify_parity_t1 = false);
   class Impl;
   std::unique_ptr<Impl> impl_;
 };

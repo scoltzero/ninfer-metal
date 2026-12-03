@@ -345,9 +345,15 @@ struct EffectiveRopeScaling {
   double effective_mscale = 1.0;
   double attn_scale_multiplier = 1.0;
   std::uint32_t original_max_position_embeddings = 0;
+  // True when YaRN scaling is armed for extended context (Dynamic YaRN with
+  // target_max_context > orig_max or active tier > 0, or Static YaRN with
+  // effective_factor > 1.0).
   bool active = false;
   // Discrete tier id (0 = native 1.0x, 1 = 2.0x, 2 = 4.0x, >=3 = ceil(L/L0)).
   std::uint32_t tier_index = 0;
+  // True only when frequency/mscale scaling is actually applied
+  // (effective_factor > 1.0); false for Dynamic YaRN <= orig_max (lossless 1x).
+  bool scaling_applied = false;
 
   [[nodiscard]] friend bool
   operator==(const EffectiveRopeScaling &,

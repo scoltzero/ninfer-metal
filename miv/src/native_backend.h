@@ -33,6 +33,7 @@ public:
   [[nodiscard]] std::vector<std::optional<ExecutionResult>>
   advance_batch(std::span<BackendTask *const>) override;
   void populate_stats(StatsReport &stats) const override;
+  [[nodiscard]] std::uint64_t resident_memory_bytes() const override;
   [[nodiscard]] TrimCacheReport
   trim_cache(std::uint64_t target_free_bytes) override;
   void set_scheduler_hint(const SchedulerHint &hint) override;

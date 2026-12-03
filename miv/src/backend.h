@@ -82,6 +82,9 @@ public:
     return results;
   }
   virtual void populate_stats(StatsReport &stats) const = 0;
+  [[nodiscard]] virtual std::uint64_t resident_memory_bytes() const {
+    return 0;
+  }
   [[nodiscard]] virtual TrimCacheReport
   trim_cache(std::uint64_t /*target_free_bytes*/) {
     return {};

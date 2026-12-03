@@ -69,6 +69,28 @@ struct NvmeSessionCheckpointData {
   std::uint64_t session_id_hash = 0;
   std::uint8_t checkpoint_kind = 1; // PrefixCheckpointKind::SessionAnchor
   bool pinned = false;
+  // Optional zero-copy backing storage (e.g. AlignedByteBuffer from
+  // read_session) for large KV/GDN payloads without vector allocation/memcpy.
+  // Readers should access via kv_pages_span() / gdn_uma_slab_span().
+  std::shared_ptr<void> backing_owner;
+  const std::byte *kv_pages_ptr = nullptr;
+  std::size_t kv_pages_size = 0;
+  const std::byte *gdn_uma_slab_ptr = nullptr;
+  std::size_t gdn_uma_slab_size = 0;
+
+  [[nodiscard]] std::span<const std::byte> kv_pages_span() const noexcept {
+    if (kv_pages_ptr != nullptr) {
+      return {kv_pages_ptr, kv_pages_size};
+    }
+    return kv_pages_blob;
+  }
+
+  [[nodiscard]] std::span<const std::byte> gdn_uma_slab_span() const noexcept {
+    if (gdn_uma_slab_ptr != nullptr) {
+      return {gdn_uma_slab_ptr, gdn_uma_slab_size};
+    }
+    return gdn_uma_slab_blob;
+  }
 };
 
 struct NvmePersistedSessionMeta {

@@ -107,6 +107,7 @@ public:
     if (session_id_hash == 0ULL || prompt.empty()) {
       return 0U;
     }
+    std::lock_guard<std::mutex> lock(mutex_);
     if (const auto it = by_session_.find(session_id_hash);
         it != by_session_.end()) {
       const std::size_t lcp =
@@ -133,6 +134,7 @@ public:
     if (session_id_hash == 0ULL || prompt.empty()) {
       return 0U;
     }
+    std::lock_guard<std::mutex> lock(mutex_);
     const auto it = by_session_.find(session_id_hash);
     if (it == by_session_.end()) {
       return 0U;
@@ -146,17 +148,22 @@ public:
   }
 
   void clear() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
     by_session_.clear();
     lru_.clear();
   }
 
-  [[nodiscard]] std::size_t size() const noexcept { return lru_.size(); }
+  [[nodiscard]] std::size_t size() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lru_.size();
+  }
 
 private:
   struct Record {
     std::uint64_t session_id_hash = 0;
     std::vector<std::uint32_t> tokens;
   };
+  mutable std::mutex mutex_;
   std::list<Record> lru_;
   std::unordered_map<std::uint64_t, typename std::list<Record>::iterator>
       by_session_;
@@ -919,7 +926,7 @@ public:
           data.active_kv_tokens ? data.active_kv_tokens : logical_pos;
       dst_prog.restore_from_cold_session_blobs(
           logical_pos, active_tok, data.kv_page_count, data.kv_page_bytes,
-          data.kv_pages_blob, data.gdn_uma_slab_blob,
+          data.kv_pages_span(), data.gdn_uma_slab_span(),
           data.kv_page_rope_positions);
     } catch (...) {
       return out;
@@ -1444,7 +1451,8 @@ public:
         break;
       }
       try {
-        if (!evict_best_victim(program_at, false, /*sync_release=*/false)) {
+        if (!evict_best_victim(program_at, false, /*sync_release=*/false,
+                               /*allow_nvme_archive=*/target_free_bytes > 0ULL)) {
           break;
         }
         ++evicted;
@@ -1452,11 +1460,15 @@ public:
         break;
       }
     }
+    if (target_free_bytes == 0ULL) {
+      session_states_.clear();
+    }
     if (evicted > 0 || has_in_flight_archives()) {
       flush_cold_writes();
     }
     try {
-      program_at(0).trim_uma_checkpoint_pool(0);
+      program_at(0).trim_uma_checkpoint_pool(target_free_bytes == 0ULL ? 2U
+                                                                       : 0U);
     } catch (...) {
     }
     const std::uint64_t freed_bytes =
@@ -1484,6 +1496,7 @@ public:
         break;
       }
     }
+    session_states_.clear();
     flush_cold_writes();
     try {
       program_at(0).trim_uma_checkpoint_pool(0);
@@ -2503,7 +2516,8 @@ private:
 
   template <class SlotProgramFn>
   bool evict_best_victim(SlotProgramFn &&program_at, bool allow_pinned,
-                         bool sync_release = false) {
+                         bool sync_release = false,
+                         bool allow_nvme_archive = true) {
     bool is_ancestor = false;
     const std::size_t idx =
         select_victim_index(allow_pinned, std::nullopt, false, &is_ancestor);
@@ -2517,8 +2531,7 @@ private:
       return true;
     }
     record_wakman_eviction(idx);
-    release_entry(idx, program_at, true, /*allow_nvme_archive=*/true,
-                  sync_release);
+    release_entry(idx, program_at, true, allow_nvme_archive, sync_release);
     return true;
   }
 

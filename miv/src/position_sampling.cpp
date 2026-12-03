@@ -80,7 +80,7 @@ struct PositionKeyedSampler::Impl {
     ids=c.make_buffer(U64(rows)*kMaxGpuTopK*4);scores=c.make_buffer(ids.size());
     static std::atomic<U64> id{0};
     Encoder e(c,libs,rows,plan_key.empty() ? "position.sampler.v2."+std::to_string(++id)
-                                          : std::string(plan_key));
+                                          : std::string(plan_key)+".ls"+std::to_string(x.size()));
     const std::vector<std::byte> init_opts(U64(rows)*sizeof(PositionSamplingRow));
     const auto init_geom=words({v,rows,rows,0});
     auto &d1=e.emit("position_sampling","omlx_m5_position_sample_logits_stage1",{.width=64U*256U,.height=rows},{.width=256},

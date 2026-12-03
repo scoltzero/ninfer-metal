@@ -124,6 +124,11 @@ public:
   }
 
   [[nodiscard]] std::uint64_t resident_memory_bytes() const override {
+    const std::uint64_t live =
+        engine_ != nullptr ? engine_->resident_memory_bytes() : 0ULL;
+    if (live > 0) {
+      return live;
+    }
     const std::uint64_t tracked =
         resident_bytes_.load(std::memory_order_relaxed);
     if (tracked > 0) {

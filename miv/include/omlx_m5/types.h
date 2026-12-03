@@ -431,6 +431,8 @@ struct SamplingSpec {
   float presence_penalty = 0.0F;
   float frequency_penalty = 0.0F;
   std::int32_t repetition_context_size = 20;
+  bool explicit_seed = false;
+  bool auto_generated_seed = false;
 
   [[nodiscard]] bool has_penalties() const noexcept {
     return repetition_penalty != 1.0F || presence_penalty != 0.0F ||

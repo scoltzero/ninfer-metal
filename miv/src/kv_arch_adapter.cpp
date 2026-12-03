@@ -779,6 +779,7 @@ resolve_effective_rope_scaling(const RopeScalingConfig &cfg, U32 seq_len,
   res.attn_scale_multiplier = 1.0;
   res.active = false;
   res.tier_index = 0U;
+  res.scaling_applied = false;
 
   if (cfg.mode == RopeScalingMode::off) {
     return res;
@@ -787,6 +788,10 @@ resolve_effective_rope_scaling(const RopeScalingConfig &cfg, U32 seq_len,
   if (cfg.mode == RopeScalingMode::dynamic_yarn) {
     if (seq_len <= orig_max) {
       // Strictly lossless native RoPE for all contexts <= orig_max (e.g. <=256K).
+      // Report active=true when Dynamic YaRN is armed for target_max_context > orig_max,
+      // while keeping scaling_applied=false, effective_factor=1.0, tier_index=0.
+      res.active = (target_max_context > orig_max);
+      res.scaling_applied = false;
       return res;
     }
     if (U64(seq_len) <= 2ULL * U64(orig_max)) {
@@ -801,7 +806,8 @@ resolve_effective_rope_scaling(const RopeScalingConfig &cfg, U32 seq_len,
       res.tier_index =
           static_cast<U32>(std::min<U64>(mult, U64(std::numeric_limits<U32>::max())));
     }
-    res.active = true;
+    res.scaling_applied = (res.effective_factor > 1.0);
+    res.active = (target_max_context > orig_max) || res.scaling_applied;
   } else if (cfg.mode == RopeScalingMode::static_yarn) {
     if (std::isfinite(cfg.yarn_factor) && cfg.yarn_factor > 1.0F) {
       res.effective_factor = static_cast<double>(cfg.yarn_factor);
@@ -814,8 +820,9 @@ resolve_effective_rope_scaling(const RopeScalingConfig &cfg, U32 seq_len,
         res.effective_factor = 1.0;
       }
     }
-    res.active = (res.effective_factor > 1.0);
-    if (res.active) {
+    res.scaling_applied = (res.effective_factor > 1.0);
+    res.active = res.scaling_applied;
+    if (res.scaling_applied) {
       const double c = std::ceil(res.effective_factor);
       res.tier_index =
           (c >= static_cast<double>(std::numeric_limits<U32>::max()))
@@ -824,7 +831,7 @@ resolve_effective_rope_scaling(const RopeScalingConfig &cfg, U32 seq_len,
     }
   }
 
-  if (res.active && res.effective_factor > 1.0) {
+  if (res.scaling_applied && res.effective_factor > 1.0) {
     if (std::isfinite(cfg.mscale) && cfg.mscale > 0.0F) {
       res.effective_mscale = static_cast<double>(cfg.mscale);
     } else {
@@ -885,7 +892,7 @@ YarnRopeTable build_yarn_rope_table(U32 rotary_dim, double rope_theta,
   table.freq_over_2pi_hi.resize(half);
   table.freq_over_2pi_lo.resize(half);
 
-  const bool yarn_active = scaling.active && scaling.effective_factor > 1.0;
+  const bool yarn_active = scaling.effective_factor > 1.0;
   double corr_low = 0.0;
   double corr_high = static_cast<double>(rotary_dim - 1U);
   if (yarn_active) {

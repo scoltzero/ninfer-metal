@@ -279,8 +279,10 @@ ResolvedSampling parse_responses_sampling(const OrderedJson &body,
     } else {
       spec.seed = static_cast<std::uint64_t>(body.at("seed").get<std::int64_t>());
     }
+    spec.explicit_seed = true;
   } else if (spec.temperature > 0.0F) {
     spec.seed = generate_nonzero_random_seed();
+    spec.auto_generated_seed = true;
   }
 
   const auto read_penalty = [&](const char *key, float &dst) {

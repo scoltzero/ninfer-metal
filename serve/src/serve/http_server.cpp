@@ -367,8 +367,10 @@ SamplingResolution resolve_sampling_spec(const OrderedJson &body,
       const auto s = body.at("seed").get<std::int64_t>();
       spec.seed = static_cast<std::uint64_t>(s);
     }
+    spec.explicit_seed = true;
   } else if (spec.temperature > 0.0F) {
     spec.seed = generate_nonzero_sampling_seed();
+    spec.auto_generated_seed = true;
   }
   const auto set_penalty = [&](const char *key, float &dest) {
     const auto value = body.find(key);

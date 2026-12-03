@@ -344,6 +344,10 @@ public:
     return result;
   }
 
+  std::uint64_t resident_memory_bytes() const {
+    return backend_->resident_memory_bytes();
+  }
+
   TrimCacheReport trim_cache(std::uint64_t target_free_bytes) {
     if (worker_done_.load(std::memory_order_acquire)) {
       return {};
@@ -809,6 +813,10 @@ Engine::poll_events(std::chrono::microseconds max_wait) {
 CapacityReport Engine::capacity() const { return impl_->capacity(); }
 
 StatsReport Engine::stats() const { return impl_->stats(); }
+
+std::uint64_t Engine::resident_memory_bytes() const {
+  return impl_->resident_memory_bytes();
+}
 
 TrimCacheReport Engine::trim_cache(std::uint64_t target_free_bytes) {
   return impl_->trim_cache(target_free_bytes);

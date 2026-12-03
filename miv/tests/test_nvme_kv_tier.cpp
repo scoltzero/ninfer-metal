@@ -185,9 +185,11 @@ void test_session_checkpoint_roundtrip_and_crc() {
     expect(restored->sampled_token == ckpt.sampled_token, "sampled_token");
     expect(restored->has_anchor_logits == ckpt.has_anchor_logits, "anchor flag");
     expect(restored->prompt_tokens == ckpt.prompt_tokens, "prompt_tokens");
-    expect(restored->kv_pages_blob == ckpt.kv_pages_blob, "kv_pages_blob");
-    expect(restored->gdn_uma_slab_blob == ckpt.gdn_uma_slab_blob,
-           "gdn_uma_slab_blob");
+    expect(std::ranges::equal(restored->kv_pages_span(), ckpt.kv_pages_blob),
+           "kv_pages_span");
+    expect(std::ranges::equal(restored->gdn_uma_slab_span(),
+                              ckpt.gdn_uma_slab_blob),
+           "gdn_uma_slab_span");
     expect(restored->mtp_kv_blob == ckpt.mtp_kv_blob, "mtp_kv_blob");
     expect(restored->mtp_pending_trunk == ckpt.mtp_pending_trunk,
            "mtp_pending_trunk");
@@ -423,15 +425,18 @@ void test_yarn_tier_cache_isolation() {
         tier.read_session(kSharedKey, RopeScalingMode::dynamic_yarn, 2.0);
     const auto r_s2 =
         tier.read_session(kSharedKey, RopeScalingMode::static_yarn, 2.0);
-    expect(r_d1.has_value() && r_d1->kv_pages_blob == s_d1.kv_pages_blob &&
+    expect(r_d1.has_value() &&
+               std::ranges::equal(r_d1->kv_pages_span(), s_d1.kv_pages_blob) &&
                r_d1->rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
                r_d1->rope_yarn_factor == 1.0,
            "dynamic_yarn 1.0 session roundtrip exact");
-    expect(r_d2.has_value() && r_d2->kv_pages_blob == s_d2.kv_pages_blob &&
+    expect(r_d2.has_value() &&
+               std::ranges::equal(r_d2->kv_pages_span(), s_d2.kv_pages_blob) &&
                r_d2->rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
                r_d2->rope_yarn_factor == 2.0,
            "dynamic_yarn 2.0 session roundtrip exact");
-    expect(r_s2.has_value() && r_s2->kv_pages_blob == s_s2.kv_pages_blob &&
+    expect(r_s2.has_value() &&
+               std::ranges::equal(r_s2->kv_pages_span(), s_s2.kv_pages_blob) &&
                r_s2->rope_scaling_mode == RopeScalingMode::static_yarn &&
                r_s2->rope_yarn_factor == 2.0,
            "static_yarn 2.0 session roundtrip exact");

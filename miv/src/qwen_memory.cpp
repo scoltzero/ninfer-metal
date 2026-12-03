@@ -267,8 +267,10 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
     const U64 max_splits =
         (!affine4_kv && !bf16_two_pass) ? std::min<U64>(256ULL, raw_splits)
                                         : raw_splits;
+    const U64 split_rows = speculative ? 32ULL : 8ULL;
     const U64 records =
-        multiply(multiply(8, positive(c.num_attention_heads)), max_splits);
+        multiply(multiply(split_rows, positive(c.num_attention_heads)),
+                 max_splits);
     append("attention_split_max", multiply(records, 4));
     if (!bf16_two_pass) {
       append("attention_split_sum", multiply(records, 4));
@@ -279,7 +281,7 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
         const U64 qh = positive(c.num_attention_heads);
         const U64 kvh = positive(c.num_key_value_heads);
         const U64 repeat = std::max<U64>(1ULL, qh / kvh);
-        const U64 n_rblks = (8ULL * repeat + 15ULL) / 16ULL;
+        const U64 n_rblks = (split_rows * repeat + 15ULL) / 16ULL;
         const U64 r_stride = n_rblks * 16ULL;
         const U64 partial_half = multiply(multiply(records, 256ULL), 2ULL);
         const U64 q_half = multiply(kvh, multiply(2ULL * r_stride, 256ULL));
@@ -315,7 +317,9 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
     }
   }
   const U64 max_logits_rows =
-      inspect_tensors ? U64(workspace_rows) : std::min<U64>(workspace_rows, 8ULL);
+      inspect_tensors
+          ? U64(workspace_rows)
+          : std::min<U64>(workspace_rows, speculative ? 32ULL : 8ULL);
   tensor("logits", v, max_logits_rows);
   tensor("last_logits", v, 1);
   tensor("sampled", 1, 1, position_sampling ? 8 : 4);
@@ -478,10 +482,10 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
         // `state.0` as `device const float*` without mutating it.
         append(prefix + ".history",
                multiply(multiply(c.linear_conv_kernel_dim - 1, conv), 2));
-        tensor(prefix + ".qkv", conv, 8);
-        tensor(prefix + ".keys", gk, 8, 4);
-        tensor(prefix + ".decays", c.linear_num_value_heads, 8, 4);
-        tensor(prefix + ".deltas", gv, 8, 4);
+        tensor(prefix + ".qkv", conv, 32);
+        tensor(prefix + ".keys", gk, 32, 4);
+        tensor(prefix + ".decays", c.linear_num_value_heads, 32, 4);
+        tensor(prefix + ".deltas", gv, 32, 4);
       }
     }
   }

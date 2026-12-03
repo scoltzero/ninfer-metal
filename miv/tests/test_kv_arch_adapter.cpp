@@ -353,18 +353,38 @@ void test_rope_scaling_tiers_and_yarn_math() {
   rcfg.yarn_factor = 0.0F;
   rcfg.original_max_position_embeddings = 0U;
 
-  // <= 256K MUST force factor = 1.0, mscale = 1.0, active = false!
+  // <= 256K MUST force factor = 1.0, mscale = 1.0, scaling_applied = false;
+  // active = false when target_max_context <= orig_max (or omitted/0), and
+  // active = true when armed for target_max_context > orig_max.
   for (std::uint32_t len : {1U, 4096U, 131072U, 262144U}) {
     const auto s = resolve_effective_rope_scaling(rcfg, len, 262144U);
-    expect(!s.active && s.effective_factor == 1.0 && s.effective_mscale == 1.0 &&
-               s.attn_scale_multiplier == 1.0 && s.tier_index == 0U,
-           "dynamic_yarn <= orig_max must be strictly native 1.0x");
+    expect(!s.active && !s.scaling_applied && s.effective_factor == 1.0 &&
+               s.effective_mscale == 1.0 && s.attn_scale_multiplier == 1.0 &&
+               s.tier_index == 0U,
+           "dynamic_yarn <= orig_max without extended target must be inactive 1.0x");
+    const auto s_armed =
+        resolve_effective_rope_scaling(rcfg, len, 262144U, 524288U);
+    expect(s_armed.active && !s_armed.scaling_applied &&
+               s_armed.effective_factor == 1.0 &&
+               s_armed.effective_mscale == 1.0 &&
+               s_armed.attn_scale_multiplier == 1.0 && s_armed.tier_index == 0U,
+           "dynamic_yarn <= orig_max armed for >orig_max must report active=true, scaling_applied=false, 1.0x");
+  }
+  {
+    RopeScalingConfig off_cfg;
+    off_cfg.mode = RopeScalingMode::off;
+    const auto s_off =
+        resolve_effective_rope_scaling(off_cfg, 4096U, 262144U, 524288U);
+    expect(!s_off.active && !s_off.scaling_applied &&
+               s_off.effective_factor == 1.0 && s_off.tier_index == 0U,
+           "rope_scaling_mode=off must always report active=false");
   }
   // (256K, 512K] -> factor = 2.0
   for (std::uint32_t len : {262145U, 400000U, 524288U}) {
     const auto s = resolve_effective_rope_scaling(rcfg, len, 262144U);
     const double exp_m = 0.1 * std::log(2.0) + 1.0;
-    expect(s.active && s.effective_factor == 2.0 && s.tier_index == 1U &&
+    expect(s.active && s.scaling_applied && s.effective_factor == 2.0 &&
+               s.tier_index == 1U &&
                std::abs(s.effective_mscale - exp_m) < 1e-12 &&
                std::abs(s.attn_scale_multiplier - exp_m * exp_m) < 1e-12,
            "dynamic_yarn (256K, 512K] must resolve to 2.0x");
@@ -373,14 +393,16 @@ void test_rope_scaling_tiers_and_yarn_math() {
   for (std::uint32_t len : {524289U, 786432U, 1048576U}) {
     const auto s = resolve_effective_rope_scaling(rcfg, len, 262144U);
     const double exp_m = 0.1 * std::log(4.0) + 1.0;
-    expect(s.active && s.effective_factor == 4.0 && s.tier_index == 2U &&
+    expect(s.active && s.scaling_applied && s.effective_factor == 4.0 &&
+               s.tier_index == 2U &&
                std::abs(s.effective_mscale - exp_m) < 1e-12,
            "dynamic_yarn (512K, 1M] must resolve to 4.0x");
   }
   // > 1M -> ceil(seq_len / orig_max)
   {
     const auto s = resolve_effective_rope_scaling(rcfg, 1048577U, 262144U);
-    expect(s.active && s.effective_factor == 5.0 && s.tier_index == 5U,
+    expect(s.active && s.scaling_applied && s.effective_factor == 5.0 &&
+               s.tier_index == 5U,
            "dynamic_yarn > 4*orig_max must use ceil(seq/orig)");
   }
 
@@ -390,13 +412,13 @@ void test_rope_scaling_tiers_and_yarn_math() {
     sc.mode = RopeScalingMode::static_yarn;
     sc.yarn_factor = 3.0F;
     const auto s = resolve_effective_rope_scaling(sc, 1024U, 262144U);
-    expect(s.active && s.effective_factor == 3.0,
+    expect(s.active && s.scaling_applied && s.effective_factor == 3.0,
            "static_yarn applies explicit factor even for short seq_len");
 
     sc.yarn_factor = 0.0F;
     const auto sa =
         resolve_effective_rope_scaling(sc, 1024U, 262144U, 1048576U);
-    expect(sa.active && sa.effective_factor == 4.0,
+    expect(sa.active && sa.scaling_applied && sa.effective_factor == 4.0,
            "static_yarn auto factor resolves from target_max_context");
   }
 
@@ -543,26 +565,29 @@ void test_qwen4_qsa_hybrid_adapter_and_session_yarn() {
   dyn_cfg.mode = RopeScalingMode::dynamic_yarn;
   const auto stay_1x = resolve_session_effective_rope_scaling(
       dyn_cfg, 200000U, 32768, 262144U, 1048576U);
-  expect(!stay_1x.active && stay_1x.effective_factor == 1.0 &&
-             stay_1x.tier_index == 0U,
-         "200K + 32K <= 256K stays strictly 1.0x lossless");
+  expect(stay_1x.active && !stay_1x.scaling_applied &&
+             stay_1x.effective_factor == 1.0 && stay_1x.tier_index == 0U,
+         "200K + 32K <= 256K armed for 1M stays strictly 1.0x lossless with active=true");
 
   const auto preselect_2x = resolve_session_effective_rope_scaling(
       dyn_cfg, 250000U, 16384, 262144U, 524288U);
-  expect(preselect_2x.active && preselect_2x.effective_factor == 2.0 &&
+  expect(preselect_2x.active && preselect_2x.scaling_applied &&
+             preselect_2x.effective_factor == 2.0 &&
              preselect_2x.tier_index == 1U,
          "250K prompt + 16K gen crosses 256K -> starts cleanly in tier=1 (s=2)");
 
   const auto preselect_4x = resolve_session_effective_rope_scaling(
       dyn_cfg, 515000U, 16384, 262144U, 1048576U);
-  expect(preselect_4x.active && preselect_4x.effective_factor == 4.0 &&
+  expect(preselect_4x.active && preselect_4x.scaling_applied &&
+             preselect_4x.effective_factor == 4.0 &&
              preselect_4x.tier_index == 2U,
          "515K prompt + 16K gen crosses 512K -> starts cleanly in tier=2 (s=4)");
 
   const auto capped_by_max_ctx = resolve_session_effective_rope_scaling(
       dyn_cfg, 250000U, 100000, 262144U, 262144U);
-  expect(!capped_by_max_ctx.active && capped_by_max_ctx.effective_factor == 1.0,
-         "generation margin capped by max_context_tokens=256K stays 1.0x");
+  expect(!capped_by_max_ctx.active && !capped_by_max_ctx.scaling_applied &&
+             capped_by_max_ctx.effective_factor == 1.0,
+         "generation margin capped by max_context_tokens=256K stays inactive 1.0x");
 }
 
 } // namespace

@@ -30,6 +30,7 @@ public:
   poll_events(std::chrono::microseconds max_wait);
   [[nodiscard]] CapacityReport capacity() const;
   [[nodiscard]] StatsReport stats() const;
+  [[nodiscard]] std::uint64_t resident_memory_bytes() const;
   [[nodiscard]] TrimCacheReport trim_cache(std::uint64_t target_free_bytes = 0);
   void set_scheduler_hint(const SchedulerHint &hint);
   [[nodiscard]] bool reload_lora(const std::string &lora_adapter,

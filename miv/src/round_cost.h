@@ -13,8 +13,7 @@ public:
  enum Phase : std::size_t {draft,verify,sampling,replay,publish};
  using Clock=std::chrono::steady_clock;
  RoundCostRecorder(StatsReport &stats,std::mutex &mutex,std::uint32_t depth)
-  :stats_(stats),mutex_(mutex),depth_(depth),start_(Clock::now()) {
-   if(depth>7)throw std::invalid_argument("round cost depth outside D0-7");
+  :stats_(stats),mutex_(mutex),depth_(std::min<std::uint32_t>(depth, 7U)),start_(Clock::now()) {
  }
  RoundCostRecorder(const RoundCostRecorder&)=delete;
  RoundCostRecorder &operator=(const RoundCostRecorder&)=delete;

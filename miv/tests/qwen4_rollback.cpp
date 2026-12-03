@@ -227,11 +227,11 @@ void exercise_qwen4_kvmem_actkv_engine(const std::filesystem::path &dir,
   require(st2.kvmem_session_restores_total >= 1ULL,
           "expected cold NVMe session checkpoint restore on Qwen4");
 
-  // Turn 3: Short prompt (32 + 4 <= 256) stays strictly at factor=1.0 (active=false)!
+  // Turn 3: Short prompt (32 + 4 <= 256) stays strictly at factor=1.0 (armed active=true)!
   std::vector<std::int32_t> p_short(32, 11);
   (void)run_req(p_short, 4);
   const auto st3 = engine->stats();
-  require(!st3.rope_yarn_active && st3.rope_yarn_factor_effective == 1.0,
+  require(st3.rope_yarn_active && st3.rope_yarn_factor_effective == 1.0,
           "expected short session <= orig_max=256 to stay strictly at factor=1.0");
 
   engine->shutdown();
@@ -677,9 +677,10 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
         rope_cfg, 88U, 128U, yarn_max_ctx);
     const auto s_2x = resolve_effective_rope_scaling(
         rope_cfg, 180U, 128U, yarn_max_ctx);
-    require(!s_1x.active && s_1x.effective_factor == 1.0 && s_2x.active &&
-                s_2x.effective_factor == 2.0,
-            "expected Dynamic YaRN s=1.0 (inactive) and s=2.0 (active)");
+    require(s_1x.active && !s_1x.scaling_applied &&
+                s_1x.effective_factor == 1.0 && s_2x.active &&
+                s_2x.scaling_applied && s_2x.effective_factor == 2.0,
+            "expected Dynamic YaRN s=1.0 (armed, unscaled) and s=2.0 (scaled)");
 
     y_ptgt[0]->configure_rope_scaling(s_1x);
     y_pmtp[0]->configure_rope_scaling(s_1x);

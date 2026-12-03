@@ -27,6 +27,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+
 namespace omlx::m5 {
 namespace {
 
@@ -54,7 +58,132 @@ U64 unix_now_ms() noexcept {
   return ms > 0 ? static_cast<U64>(ms) : 0ULL;
 }
 
-// IEEE 802.3 CRC32 table computed at compile time.
+constexpr std::size_t kParallelIoThreshold = 16ULL << 20;
+constexpr std::size_t kParallelSlices = 4U;
+
+// Exact GF(2) IEEE 802.3 (0xEDB88320) CRC32 combine for combining independent
+// slices in O(log(len2)) with zero external library linkage dependencies.
+U32 gf2_matrix_times(const U32 mat[32], U32 vec) noexcept {
+  U32 sum = 0U;
+  for (int i = 0; vec != 0U; ++i, vec >>= 1U) {
+    if ((vec & 1U) != 0U) {
+      sum ^= mat[i];
+    }
+  }
+  return sum;
+}
+
+void gf2_matrix_square(U32 square[32], const U32 mat[32]) noexcept {
+  for (int n = 0; n < 32; ++n) {
+    square[n] = gf2_matrix_times(mat, mat[n]);
+  }
+}
+
+U32 crc32_combine_u64(U32 crc1, U32 crc2, U64 len2) noexcept {
+  if (len2 == 0ULL) {
+    return crc1;
+  }
+  U32 odd[32];
+  U32 even[32];
+  odd[0] = 0xEDB88320U;
+  U32 row = 1U;
+  for (int n = 1; n < 32; ++n) {
+    odd[n] = row;
+    row <<= 1U;
+  }
+  gf2_matrix_square(even, odd);
+  gf2_matrix_square(odd, even);
+  do {
+    gf2_matrix_square(even, odd);
+    if ((len2 & 1ULL) != 0ULL) {
+      crc1 = gf2_matrix_times(even, crc1);
+    }
+    len2 >>= 1ULL;
+    if (len2 == 0ULL) {
+      break;
+    }
+    gf2_matrix_square(odd, even);
+    if ((len2 & 1ULL) != 0ULL) {
+      crc1 = gf2_matrix_times(odd, crc1);
+    }
+    len2 >>= 1ULL;
+  } while (len2 != 0ULL);
+  return crc1 ^ crc2;
+}
+
+#if defined(__ARM_FEATURE_CRC32)
+U32 crc32_hw_serial(const std::uint8_t *p, std::size_t n, U32 seed) noexcept {
+  U32 c = seed ^ 0xFFFFFFFFU;
+  std::size_t i = 0U;
+  while (i < n && ((reinterpret_cast<std::uintptr_t>(p + i) & 7U) != 0U)) {
+    c = __crc32b(c, p[i++]);
+  }
+  while (i + 32U <= n) {
+    U64 v0, v1, v2, v3;
+    std::memcpy(&v0, p + i, 8U);
+    std::memcpy(&v1, p + i + 8U, 8U);
+    std::memcpy(&v2, p + i + 16U, 8U);
+    std::memcpy(&v3, p + i + 24U, 8U);
+    c = __crc32d(c, v0);
+    c = __crc32d(c, v1);
+    c = __crc32d(c, v2);
+    c = __crc32d(c, v3);
+    i += 32U;
+  }
+  while (i + 8U <= n) {
+    U64 v;
+    std::memcpy(&v, p + i, 8U);
+    c = __crc32d(c, v);
+    i += 8U;
+  }
+  if (i + 4U <= n) {
+    U32 v;
+    std::memcpy(&v, p + i, 4U);
+    c = __crc32w(c, v);
+    i += 4U;
+  }
+  if (i + 2U <= n) {
+    std::uint16_t v;
+    std::memcpy(&v, p + i, 2U);
+    c = __crc32h(c, v);
+    i += 2U;
+  }
+  if (i < n) {
+    c = __crc32b(c, p[i]);
+  }
+  return c ^ 0xFFFFFFFFU;
+}
+
+// 3-way ILP ARMv8 hardware CRC32 saturating Apple Silicon CRC pipelines.
+U32 crc32_chunk_fast(const std::uint8_t *p, std::size_t n, U32 seed) noexcept {
+  if (n < 3072U) {
+    return crc32_hw_serial(p, n, seed);
+  }
+  const std::size_t s0 = (n / 3U) & ~std::size_t(7U);
+  const std::size_t s1 = s0;
+  const std::size_t s2 = n - s0 - s1;
+  U32 c0 = seed ^ 0xFFFFFFFFU;
+  U32 c1 = 0xFFFFFFFFU;
+  U32 c2 = 0xFFFFFFFFU;
+  const std::uint8_t *p0 = p;
+  const std::uint8_t *p1 = p + s0;
+  const std::uint8_t *p2 = p + s0 + s1;
+  for (std::size_t i = 0U; i < s0; i += 8U) {
+    U64 v0, v1, v2;
+    std::memcpy(&v0, p0 + i, 8U);
+    std::memcpy(&v1, p1 + i, 8U);
+    std::memcpy(&v2, p2 + i, 8U);
+    c0 = __crc32d(c0, v0);
+    c1 = __crc32d(c1, v1);
+    c2 = __crc32d(c2, v2);
+  }
+  const U32 r0 = c0 ^ 0xFFFFFFFFU;
+  const U32 r1 = c1 ^ 0xFFFFFFFFU;
+  const U32 r2 = crc32_hw_serial(p2 + s0, s2 - s0, c2 ^ 0xFFFFFFFFU);
+  return crc32_combine_u64(crc32_combine_u64(r0, r1, s1), r2, s2);
+}
+#else
+// Portable IEEE 802.3 CRC32 table fallback for non-ARMv8-CRC platforms.
 constexpr std::array<U32, 256> make_crc32_table() noexcept {
   std::array<U32, 256> table{};
   for (U32 i = 0; i < 256U; ++i) {
@@ -69,23 +198,45 @@ constexpr std::array<U32, 256> make_crc32_table() noexcept {
 
 inline constexpr auto kCrc32Table = make_crc32_table();
 
+U32 crc32_chunk_fast(const std::uint8_t *p, std::size_t n, U32 seed) noexcept {
+  U32 c = seed ^ 0xFFFFFFFFU;
+  for (std::size_t i = 0U; i < n; ++i) {
+    const U32 idx = (c ^ static_cast<U32>(p[i])) & 0xFFU;
+    c = kCrc32Table[idx] ^ (c >> 8U);
+  }
+  return c ^ 0xFFFFFFFFU;
+}
+#endif
+
 // 4 KiB-aligned byte buffer for direct F_NOCACHE pread/pwrite transfers
 // without polluting macOS unified page cache.
 class AlignedByteBuffer final {
 public:
-  explicit AlignedByteBuffer(std::size_t bytes) : size_(bytes) {
+  enum class InitMode : std::uint8_t { ZeroFill, Uninitialized };
+
+  explicit AlignedByteBuffer(std::size_t bytes,
+                             InitMode mode = InitMode::ZeroFill)
+      : size_(bytes) {
     if (bytes > 0U) {
       const std::size_t alloc_bytes =
           static_cast<std::size_t>(align_up(bytes, kAlign));
-      data_ = static_cast<std::byte *>(
-          ::operator new(alloc_bytes, std::align_val_t(kAlign)));
+      void *ptr = nullptr;
+      if (::posix_memalign(&ptr, kAlign, alloc_bytes) != 0 || ptr == nullptr) {
+        throw std::bad_alloc();
+      }
+      data_ = static_cast<std::byte *>(ptr);
       alloc_size_ = alloc_bytes;
-      std::memset(data_, 0, alloc_size_);
+      if (mode == InitMode::ZeroFill) {
+        std::memset(data_, 0, alloc_size_);
+      } else if (alloc_size_ > size_) {
+        // Zero ONLY the trailing < 4 KiB alignment padding tail.
+        std::memset(data_ + size_, 0, alloc_size_ - size_);
+      }
     }
   }
   ~AlignedByteBuffer() {
     if (data_ != nullptr) {
-      ::operator delete(data_, std::align_val_t(kAlign));
+      std::free(data_);
     }
   }
   AlignedByteBuffer(const AlignedByteBuffer &) = delete;
@@ -260,6 +411,56 @@ bool pread_all(int fd, std::byte *buf, std::size_t len, off_t offset) noexcept {
   return true;
 }
 
+bool pread_all_parallel(int fd, std::byte *buf, std::size_t len,
+                        off_t offset) noexcept {
+  if (len < kParallelIoThreshold) {
+    return pread_all(fd, buf, len, offset);
+  }
+  const std::size_t slice_bytes =
+      (len / kParallelSlices) & ~std::size_t(kAlign - 1U);
+  if (slice_bytes < kAlign) {
+    return pread_all(fd, buf, len, offset);
+  }
+  std::array<std::size_t, kParallelSlices> offs{};
+  std::array<std::size_t, kParallelSlices> lens{};
+  for (std::size_t s = 0U; s < kParallelSlices; ++s) {
+    offs[s] = s * slice_bytes;
+    lens[s] = (s + 1U == kParallelSlices) ? (len - offs[s]) : slice_bytes;
+  }
+  std::array<bool, kParallelSlices> ok{};
+  std::array<std::thread, kParallelSlices - 1U> workers;
+  std::size_t spawned = 0U;
+  try {
+    for (std::size_t s = 1U; s < kParallelSlices; ++s) {
+      workers[s - 1U] = std::thread([fd, buf, offset, s, &offs, &lens, &ok]() {
+        ok[s] = pread_all(fd, buf + offs[s], lens[s],
+                          offset + static_cast<off_t>(offs[s]));
+      });
+      ++spawned;
+    }
+    ok[0] = pread_all(fd, buf + offs[0], lens[0],
+                      offset + static_cast<off_t>(offs[0]));
+  } catch (...) {
+    for (std::size_t i = 0U; i < spawned; ++i) {
+      if (workers[i].joinable()) {
+        workers[i].join();
+      }
+    }
+    return pread_all(fd, buf, len, offset);
+  }
+  for (std::size_t i = 0U; i < spawned; ++i) {
+    if (workers[i].joinable()) {
+      workers[i].join();
+    }
+  }
+  for (bool s_ok : ok) {
+    if (!s_ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
 std::string sanitize_model_subdir(std::string_view model_digest) {
   std::string out;
   out.reserve(16U);
@@ -417,12 +618,50 @@ U32 pack_session_flags(bool has_anchor_logits, bool pinned, bool has_mtp,
 } // namespace
 
 U32 NvmeKvTier::crc32(std::span<const std::byte> data, U32 seed) noexcept {
-  U32 c = seed ^ 0xFFFFFFFFU;
-  for (std::byte b : data) {
-    const U32 idx = (c ^ static_cast<U32>(b)) & 0xFFU;
-    c = kCrc32Table[idx] ^ (c >> 8U);
+  if (data.empty()) {
+    return seed;
   }
-  return c ^ 0xFFFFFFFFU;
+  const auto *ptr = reinterpret_cast<const std::uint8_t *>(data.data());
+  const std::size_t n = data.size();
+  if (n < kParallelIoThreshold) {
+    return crc32_chunk_fast(ptr, n, seed);
+  }
+  const std::size_t base = (n / kParallelSlices) & ~std::size_t(63U);
+  std::array<std::size_t, kParallelSlices> offs{};
+  std::array<std::size_t, kParallelSlices> lens{};
+  for (std::size_t s = 0U; s < kParallelSlices; ++s) {
+    offs[s] = s * base;
+    lens[s] = (s + 1U == kParallelSlices) ? (n - offs[s]) : base;
+  }
+  std::array<U32, kParallelSlices> partial{};
+  std::array<std::thread, kParallelSlices - 1U> workers;
+  std::size_t spawned = 0U;
+  try {
+    for (std::size_t s = 1U; s < kParallelSlices; ++s) {
+      workers[s - 1U] = std::thread([ptr, s, &offs, &lens, &partial]() {
+        partial[s] = crc32_chunk_fast(ptr + offs[s], lens[s], 0U);
+      });
+      ++spawned;
+    }
+    partial[0] = crc32_chunk_fast(ptr + offs[0], lens[0], seed);
+  } catch (...) {
+    for (std::size_t i = 0U; i < spawned; ++i) {
+      if (workers[i].joinable()) {
+        workers[i].join();
+      }
+    }
+    return crc32_chunk_fast(ptr, n, seed);
+  }
+  for (std::size_t i = 0U; i < spawned; ++i) {
+    if (workers[i].joinable()) {
+      workers[i].join();
+    }
+  }
+  U32 acc = partial[0];
+  for (std::size_t s = 1U; s < kParallelSlices; ++s) {
+    acc = crc32_combine_u64(acc, partial[s], lens[s]);
+  }
+  return acc;
 }
 
 U64 NvmeKvTier::compute_content_session_key(
@@ -1365,7 +1604,8 @@ public:
     post_eviction_cleanup(evicted_slots, unlink_paths);
 
     // Format 4 KiB-aligned disk block (header + payload + zero tail).
-    AlignedByteBuffer io_buf(static_cast<std::size_t>(stride));
+    AlignedByteBuffer io_buf(static_cast<std::size_t>(stride),
+                             AlignedByteBuffer::InitMode::Uninitialized);
     PageBlockDiskHeader hdr;
     hdr.magic = kPageMagic;
     hdr.version = kPageFormatVersion;
@@ -1379,6 +1619,11 @@ public:
 
     std::memcpy(io_buf.data(), &hdr, sizeof(hdr));
     std::memcpy(io_buf.data() + sizeof(hdr), data.data(), payload_size);
+    const std::size_t used_block_bytes = sizeof(hdr) + payload_size;
+    if (io_buf.size() > used_block_bytes) {
+      std::memset(io_buf.data() + used_block_bytes, 0,
+                  io_buf.size() - used_block_bytes);
+    }
 
     const bool ok = pwrite_all(fd, io_buf.data(), static_cast<std::size_t>(stride),
                                static_cast<off_t>(offset));
@@ -1470,7 +1715,8 @@ public:
       return false;
     }
 
-    AlignedByteBuffer io_buf(static_cast<std::size_t>(stride));
+    AlignedByteBuffer io_buf(static_cast<std::size_t>(stride),
+                             AlignedByteBuffer::InitMode::Uninitialized);
     if (!pread_all(fd, io_buf.data(), static_cast<std::size_t>(stride),
                    static_cast<off_t>(offset))) {
       return false;
@@ -1543,14 +1789,16 @@ public:
             ? data.rope_yarn_factor
             : 1.0;
 
+    const auto kv_pages = data.kv_pages_span();
+    const auto gdn_slab = data.gdn_uma_slab_span();
     const U64 prompt_bytes =
         static_cast<U64>(data.prompt_tokens.size()) * sizeof(U32);
     const U64 rope_pos_bytes =
         static_cast<U64>(data.kv_page_rope_positions.size()) * sizeof(U32);
     const U64 payload_bytes =
         static_cast<U64>(data.execution_identity.size()) + prompt_bytes +
-        static_cast<U64>(data.kv_pages_blob.size()) +
-        static_cast<U64>(data.gdn_uma_slab_blob.size()) +
+        static_cast<U64>(kv_pages.size()) +
+        static_cast<U64>(gdn_slab.size()) +
         static_cast<U64>(data.mtp_kv_blob.size()) +
         static_cast<U64>(data.mtp_pending_trunk.size()) +
         static_cast<U64>(data.anchor_logits.size()) +
@@ -1597,7 +1845,9 @@ public:
     // v2 payload layout places (execution_identity, prompt_tokens, user_metadata)
     // immediately after the 4 KiB header so startup crash rebuild reads ONLY
     // the leading metadata pages without touching multi-GB KV/GDN/MTP blobs.
-    AlignedByteBuffer io_buf(static_cast<std::size_t>(total_file_bytes));
+    AlignedByteBuffer io_buf(static_cast<std::size_t>(total_file_bytes),
+                             AlignedByteBuffer::InitMode::Uninitialized);
+    std::memset(io_buf.data(), 0, kAlign);
     std::byte *cursor = io_buf.data() + kAlign;
     const auto append_bytes = [&](const void *src, std::size_t n) {
       if (n > 0U) {
@@ -1608,13 +1858,18 @@ public:
     append_bytes(data.execution_identity.data(), data.execution_identity.size());
     append_bytes(data.prompt_tokens.data(), static_cast<std::size_t>(prompt_bytes));
     append_bytes(data.user_metadata.data(), data.user_metadata.size());
-    append_bytes(data.kv_pages_blob.data(), data.kv_pages_blob.size());
-    append_bytes(data.gdn_uma_slab_blob.data(), data.gdn_uma_slab_blob.size());
+    append_bytes(kv_pages.data(), kv_pages.size());
+    append_bytes(gdn_slab.data(), gdn_slab.size());
     append_bytes(data.mtp_kv_blob.data(), data.mtp_kv_blob.size());
     append_bytes(data.mtp_pending_trunk.data(), data.mtp_pending_trunk.size());
     append_bytes(data.anchor_logits.data(), data.anchor_logits.size());
     append_bytes(data.kv_page_rope_positions.data(),
                  static_cast<std::size_t>(rope_pos_bytes));
+    const std::size_t payload_end =
+        kAlign + static_cast<std::size_t>(payload_bytes);
+    if (io_buf.size() > payload_end) {
+      std::memset(io_buf.data() + payload_end, 0, io_buf.size() - payload_end);
+    }
 
     const U32 payload_crc = NvmeKvTier::crc32(std::span<const std::byte>(
         io_buf.data() + kAlign, static_cast<std::size_t>(payload_bytes)));
@@ -1639,8 +1894,8 @@ public:
                                    has_mtp_payload, data.checkpoint_kind);
     hdr.identity_bytes = static_cast<U32>(data.execution_identity.size());
     hdr.prompt_token_count = static_cast<U32>(data.prompt_tokens.size());
-    hdr.kv_pages_blob_bytes = static_cast<U64>(data.kv_pages_blob.size());
-    hdr.gdn_uma_slab_bytes = static_cast<U64>(data.gdn_uma_slab_blob.size());
+    hdr.kv_pages_blob_bytes = static_cast<U64>(kv_pages.size());
+    hdr.gdn_uma_slab_bytes = static_cast<U64>(gdn_slab.size());
     hdr.mtp_kv_blob_bytes = static_cast<U64>(data.mtp_kv_blob.size());
     hdr.mtp_pending_trunk_bytes = static_cast<U64>(data.mtp_pending_trunk.size());
     hdr.anchor_logits_bytes = static_cast<U64>(data.anchor_logits.size());
@@ -1810,9 +2065,11 @@ public:
       return std::nullopt;
     }
 
-    AlignedByteBuffer io_buf(static_cast<std::size_t>(file_size));
-    const bool read_ok =
-        pread_all(fd, io_buf.data(), static_cast<std::size_t>(file_size), 0);
+    auto io_buf = std::make_shared<AlignedByteBuffer>(
+        static_cast<std::size_t>(file_size),
+        AlignedByteBuffer::InitMode::Uninitialized);
+    const bool read_ok = pread_all_parallel(
+        fd, io_buf->data(), static_cast<std::size_t>(file_size), 0);
     ::close(fd);
     if (!read_ok) {
       invalidate_corrupted_session(scoped_key, path);
@@ -1820,7 +2077,7 @@ public:
     }
 
     SessionDiskHeader hdr;
-    std::memcpy(&hdr, io_buf.data(), sizeof(hdr));
+    std::memcpy(&hdr, io_buf->data(), sizeof(hdr));
     const bool version_ok = (hdr.version == kSessionFormatVersion ||
                              hdr.version == kSessionFormatVersionV1);
     const U32 expected_hdr_crc =
@@ -1851,7 +2108,7 @@ public:
     }
 
     const U32 actual_crc = NvmeKvTier::crc32(std::span<const std::byte>(
-        io_buf.data() + kAlign, static_cast<std::size_t>(hdr.total_payload_bytes)));
+        io_buf->data() + kAlign, static_cast<std::size_t>(hdr.total_payload_bytes)));
     if (actual_crc != hdr.payload_crc32) {
       invalidate_corrupted_session(scoped_key, path);
       return std::nullopt;
@@ -1879,11 +2136,19 @@ public:
     out.rope_scaling_mode = static_cast<RopeScalingMode>(hdr.rope_scaling_mode);
     out.rope_yarn_factor = hdr.rope_yarn_factor;
 
-    const std::byte *cursor = io_buf.data() + kAlign;
+    const std::byte *cursor = io_buf->data() + kAlign;
     const auto read_vec = [&](std::vector<std::byte> &dst, U64 n) {
       dst.resize(static_cast<std::size_t>(n));
       if (n > 0ULL) {
         std::memcpy(dst.data(), cursor, static_cast<std::size_t>(n));
+        cursor += n;
+      }
+    };
+    const auto bind_zero_copy = [&](const std::byte *&ptr, std::size_t &sz,
+                                    U64 n) {
+      if (n > 0ULL) {
+        ptr = cursor;
+        sz = static_cast<std::size_t>(n);
         cursor += n;
       }
     };
@@ -1901,14 +2166,18 @@ public:
     }
     if (hdr.version == kSessionFormatVersion) {
       read_vec(out.user_metadata, hdr.user_metadata_bytes);
-      read_vec(out.kv_pages_blob, hdr.kv_pages_blob_bytes);
-      read_vec(out.gdn_uma_slab_blob, hdr.gdn_uma_slab_bytes);
+      bind_zero_copy(out.kv_pages_ptr, out.kv_pages_size,
+                     hdr.kv_pages_blob_bytes);
+      bind_zero_copy(out.gdn_uma_slab_ptr, out.gdn_uma_slab_size,
+                     hdr.gdn_uma_slab_bytes);
       read_vec(out.mtp_kv_blob, hdr.mtp_kv_blob_bytes);
       read_vec(out.mtp_pending_trunk, hdr.mtp_pending_trunk_bytes);
       read_vec(out.anchor_logits, hdr.anchor_logits_bytes);
     } else {
-      read_vec(out.kv_pages_blob, hdr.kv_pages_blob_bytes);
-      read_vec(out.gdn_uma_slab_blob, hdr.gdn_uma_slab_bytes);
+      bind_zero_copy(out.kv_pages_ptr, out.kv_pages_size,
+                     hdr.kv_pages_blob_bytes);
+      bind_zero_copy(out.gdn_uma_slab_ptr, out.gdn_uma_slab_size,
+                     hdr.gdn_uma_slab_bytes);
       read_vec(out.mtp_kv_blob, hdr.mtp_kv_blob_bytes);
       read_vec(out.mtp_pending_trunk, hdr.mtp_pending_trunk_bytes);
       read_vec(out.anchor_logits, hdr.anchor_logits_bytes);
@@ -1920,6 +2189,9 @@ public:
     if (rope_pos_bytes_in > 0U) {
       std::memcpy(out.kv_page_rope_positions.data(), cursor, rope_pos_bytes_in);
       cursor += rope_pos_bytes_in;
+    }
+    if (out.kv_pages_ptr != nullptr || out.gdn_uma_slab_ptr != nullptr) {
+      out.backing_owner = std::move(io_buf);
     }
 
     {
