@@ -848,6 +848,168 @@ std::string to_lower_ascii(std::string s) {
   return s;
 }
 
+std::string trim_and_lower_ascii(std::string_view sv) {
+  std::size_t start = 0;
+  while (start < sv.size() &&
+         (sv[start] == ' ' || sv[start] == '\t' || sv[start] == '\r' ||
+          sv[start] == '\n')) {
+    ++start;
+  }
+  std::size_t end = sv.size();
+  while (end > start &&
+         (sv[end - 1] == ' ' || sv[end - 1] == '\t' || sv[end - 1] == '\r' ||
+          sv[end - 1] == '\n')) {
+    --end;
+  }
+  return to_lower_ascii(std::string(sv.substr(start, end - start)));
+}
+
+ThinkingCapabilities resolve_thinking_capabilities(const ModelInstance &m) {
+  ThinkingCapabilities caps;
+  if (m.chat_template != nullptr) {
+    caps = m.chat_template->metadata().thinking;
+  }
+  if (!caps.supports_thinking_budget && m.tokenizer != nullptr) {
+    caps.supports_thinking_budget =
+        m.tokenizer->lookup_token_id("<think>").has_value() &&
+        m.tokenizer->lookup_token_id("</think>").has_value();
+  }
+  return caps;
+}
+
+void normalize_thinking_and_effort_kwargs(const ThinkingCapabilities &caps,
+                                          Json &extra_kwargs) {
+  if (!extra_kwargs.is_object()) {
+    return;
+  }
+  const auto eff_it = extra_kwargs.find("reasoning_effort");
+  if (eff_it == extra_kwargs.end()) {
+    return;
+  }
+  if (eff_it->is_null() || !eff_it->is_string()) {
+    extra_kwargs.erase("reasoning_effort");
+    return;
+  }
+  const std::string raw =
+      trim_and_lower_ascii(eff_it->get_ref<const std::string &>());
+  if (raw.empty()) {
+    extra_kwargs.erase("reasoning_effort");
+    return;
+  }
+  if (raw == "none" || raw == "off" || raw == "disabled") {
+    extra_kwargs["enable_thinking"] = false;
+    extra_kwargs.erase("reasoning_effort");
+    return;
+  }
+  if (extra_kwargs.contains("enable_thinking") &&
+      extra_kwargs.at("enable_thinking").is_boolean() &&
+      !extra_kwargs.at("enable_thinking").get<bool>()) {
+    extra_kwargs.erase("reasoning_effort");
+    return;
+  }
+  if (!caps.reasoning_effort.supported) {
+    extra_kwargs.erase("reasoning_effort");
+    return;
+  }
+  const auto &levels = caps.reasoning_effort.levels;
+  if (levels.empty()) {
+    extra_kwargs["reasoning_effort"] = raw;
+    return;
+  }
+  const auto has_level = [&](std::string_view candidate) {
+    return std::find(levels.begin(), levels.end(), candidate) != levels.end();
+  };
+  if (has_level(raw)) {
+    extra_kwargs["reasoning_effort"] = raw;
+    return;
+  }
+  const auto lowest_active_level = [&]() -> const std::string & {
+    for (const auto &lvl : levels) {
+      if (lvl != "none" && lvl != "off") {
+        return lvl;
+      }
+    }
+    return levels.front();
+  };
+  if (raw == "minimal" || raw == "low") {
+    extra_kwargs["reasoning_effort"] = lowest_active_level();
+    return;
+  }
+  if (raw == "high") {
+    if (has_level("xhigh")) {
+      extra_kwargs["reasoning_effort"] = "xhigh";
+    } else if (has_level("max")) {
+      extra_kwargs["reasoning_effort"] = "max";
+    } else if (has_level("medium")) {
+      extra_kwargs["reasoning_effort"] = "medium";
+    } else {
+      extra_kwargs["reasoning_effort"] = levels.back();
+    }
+    return;
+  }
+  if (raw == "max" || raw == "ultra" || raw == "xhigh") {
+    extra_kwargs["reasoning_effort"] = levels.back();
+    return;
+  }
+  if (raw == "med" || raw == "auto") {
+    if (has_level("medium")) {
+      extra_kwargs["reasoning_effort"] = "medium";
+      return;
+    }
+  }
+  if (!caps.reasoning_effort.default_level.empty()) {
+    extra_kwargs["reasoning_effort"] = caps.reasoning_effort.default_level;
+  } else {
+    extra_kwargs.erase("reasoning_effort");
+  }
+}
+
+Json extract_anthropic_thinking_kwargs(Json &body,
+                                       const ThinkingCapabilities &caps,
+                                       bool apply_budget) {
+  Json extra_kwargs = Json::object();
+  if (body.contains("chat_template_kwargs") &&
+      !body.at("chat_template_kwargs").is_null()) {
+    if (!body.at("chat_template_kwargs").is_object()) {
+      throw std::invalid_argument("chat_template_kwargs must be an object");
+    }
+    extra_kwargs = body.at("chat_template_kwargs");
+  }
+  if (body.contains("thinking") && !body.at("thinking").is_null()) {
+    if (!body.at("thinking").is_object()) {
+      throw std::invalid_argument("thinking must be an object");
+    }
+    const auto &th = body.at("thinking");
+    if (th.contains("type") && !th.at("type").is_null()) {
+      if (!th.at("type").is_string()) {
+        throw std::invalid_argument("thinking.type must be a string");
+      }
+      const std::string ttype =
+          trim_and_lower_ascii(th.at("type").get_ref<const std::string &>());
+      if (ttype == "enabled" || ttype == "adaptive") {
+        extra_kwargs["enable_thinking"] = true;
+        if (apply_budget && th.contains("budget_tokens") &&
+            !th.at("budget_tokens").is_null()) {
+          body["thinking_budget"] = th.at("budget_tokens");
+        }
+      } else if (ttype == "disabled") {
+        extra_kwargs["enable_thinking"] = false;
+      }
+    }
+  }
+  if (body.contains("output_config") && !body.at("output_config").is_null()) {
+    if (!body.at("output_config").is_object()) {
+      throw std::invalid_argument("output_config must be an object");
+    }
+    const auto &oc = body.at("output_config");
+    if (oc.contains("effort") && !oc.at("effort").is_null()) {
+      extra_kwargs["reasoning_effort"] = oc.at("effort");
+    }
+  }
+  normalize_thinking_and_effort_kwargs(caps, extra_kwargs);
+  return extra_kwargs;
+}
+
 } // namespace
 
 struct ServeHttpServer::Impl {
@@ -1171,6 +1333,26 @@ struct ServeHttpServer::Impl {
     result["lora_mode"] = std::move(lora_mode);
     result["lora_buffer_bytes"] = lora_buffer_bytes;
     result["lora_adapted_layers"] = lora_adapted_layers;
+    const ThinkingCapabilities thinking_caps = resolve_thinking_capabilities(m);
+    result["reasoning_efforts"] = thinking_caps.reasoning_effort.levels;
+    result["capabilities"] = {
+        {"thinking",
+         {
+             {"supported", thinking_caps.supported},
+             {"default_enabled", thinking_caps.default_enabled},
+             {"supports_thinking_budget",
+              thinking_caps.supports_thinking_budget},
+             {"reasoning_effort",
+              {
+                  {"supported", thinking_caps.reasoning_effort.supported},
+                  {"levels", thinking_caps.reasoning_effort.levels},
+                  {"default",
+                   thinking_caps.reasoning_effort.default_level.empty()
+                       ? Json(nullptr)
+                       : Json(thinking_caps.reasoning_effort.default_level)},
+              }},
+         }},
+    };
     return result;
   }
 
@@ -2407,14 +2589,53 @@ struct ServeHttpServer::Impl {
         }
         extra_kwargs = body.at("chat_template_kwargs");
       }
+      if (body.contains("thinking") && !body.at("thinking").is_null()) {
+        if (!body.at("thinking").is_object()) {
+          throw std::invalid_argument("thinking must be an object");
+        }
+        const auto &th = body.at("thinking");
+        if (th.contains("type") && !th.at("type").is_null()) {
+          if (!th.at("type").is_string()) {
+            throw std::invalid_argument("thinking.type must be a string");
+          }
+          const std::string ttype = trim_and_lower_ascii(
+              th.at("type").get_ref<const std::string &>());
+          if (ttype == "enabled" || ttype == "adaptive") {
+            extra_kwargs["enable_thinking"] = true;
+            if (th.contains("budget_tokens") &&
+                !th.at("budget_tokens").is_null()) {
+              body["thinking_budget"] = th.at("budget_tokens");
+            }
+          } else if (ttype == "disabled") {
+            extra_kwargs["enable_thinking"] = false;
+          }
+        } else if (th.contains("budget_tokens") &&
+                   !th.at("budget_tokens").is_null()) {
+          body["thinking_budget"] = th.at("budget_tokens");
+        }
+      }
       if (body.contains("enable_thinking") &&
           !body.at("enable_thinking").is_null()) {
+        if (!body.at("enable_thinking").is_boolean()) {
+          throw std::invalid_argument("enable_thinking must be a boolean");
+        }
         extra_kwargs["enable_thinking"] = body.at("enable_thinking");
+      }
+      if (body.contains("reasoning") && !body.at("reasoning").is_null()) {
+        if (!body.at("reasoning").is_object()) {
+          throw std::invalid_argument("reasoning must be an object");
+        }
+        const auto &reasoning = body.at("reasoning");
+        if (reasoning.contains("effort") && !reasoning.at("effort").is_null()) {
+          extra_kwargs["reasoning_effort"] = reasoning.at("effort");
+        }
       }
       if (body.contains("reasoning_effort") &&
           !body.at("reasoning_effort").is_null()) {
         extra_kwargs["reasoning_effort"] = body.at("reasoning_effort");
       }
+      normalize_thinking_and_effort_kwargs(
+          resolve_thinking_capabilities(*target), extra_kwargs);
       if (!tools_enabled) {
         tools = nullptr;
         extra_kwargs.erase("tools");
@@ -3226,19 +3447,12 @@ struct ServeHttpServer::Impl {
     }
     const auto target = resolve_target_model(body, res);
     if (target == nullptr) return;
+    apply_generation_defaults(body, target->generation_defaults);
     try {
       const Json openai_msgs = convert_anthropic_messages_to_openai(body);
       const Json tools = convert_anthropic_tools_to_openai(body);
-      Json extra_kwargs = Json::object();
-      if (body.contains("thinking") && body.at("thinking").is_object()) {
-        const auto &th = body.at("thinking");
-        const std::string ttype = th.value("type", "");
-        if (ttype == "enabled" || ttype == "adaptive") {
-          extra_kwargs["enable_thinking"] = true;
-        } else if (ttype == "disabled") {
-          extra_kwargs["enable_thinking"] = false;
-        }
-      }
+      const Json extra_kwargs = extract_anthropic_thinking_kwargs(
+          body, resolve_thinking_capabilities(*target), /*apply_budget=*/false);
       const auto rendered = target->chat_template->render(
           openai_msgs, tools, extra_kwargs, true);
       const auto encoded = target->tokenizer->encode_with_boundaries(
@@ -3321,19 +3535,8 @@ struct ServeHttpServer::Impl {
       if (tools_enabled && aux_enabled()) {
         merge_aux_mcp_tools_anthropic(tools);
       }
-      Json extra_kwargs = Json::object();
-      if (body.contains("thinking") && body.at("thinking").is_object()) {
-        const auto &th = body.at("thinking");
-        const std::string ttype = th.value("type", "");
-        if (ttype == "enabled" || ttype == "adaptive") {
-          extra_kwargs["enable_thinking"] = true;
-          if (th.contains("budget_tokens") && th.at("budget_tokens").is_number_integer()) {
-            body["thinking_budget"] = th.at("budget_tokens");
-          }
-        } else if (ttype == "disabled") {
-          extra_kwargs["enable_thinking"] = false;
-        }
-      }
+      const Json extra_kwargs = extract_anthropic_thinking_kwargs(
+          body, resolve_thinking_capabilities(*target), /*apply_budget=*/true);
 
       rendered = target->chat_template->render(openai_msgs, tools, extra_kwargs, true);
       auto encoded = target->tokenizer->encode_with_boundaries(

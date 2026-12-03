@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <optional>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -222,6 +224,179 @@ bool prompt_ends_with_open_think(std::string_view prompt) noexcept {
   return trimmed.ends_with("<think>");
 }
 
+std::string to_lower_trimmed_ascii(std::string_view sv) {
+  std::size_t start = 0;
+  while (start < sv.size() &&
+         (sv[start] == ' ' || sv[start] == '\t' || sv[start] == '\r' ||
+          sv[start] == '\n')) {
+    ++start;
+  }
+  std::size_t end = sv.size();
+  while (end > start &&
+         (sv[end - 1] == ' ' || sv[end - 1] == '\t' || sv[end - 1] == '\r' ||
+          sv[end - 1] == '\n')) {
+    --end;
+  }
+  std::string out(sv.substr(start, end - start));
+  for (char &ch : out) {
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<char>(ch - 'A' + 'a');
+    }
+  }
+  return out;
+}
+
+int canonical_effort_rank(std::string_view level) noexcept {
+  if (level == "none") return 0;
+  if (level == "off") return 1;
+  if (level == "minimal") return 2;
+  if (level == "low") return 3;
+  if (level == "medium") return 4;
+  if (level == "high") return 5;
+  if (level == "xhigh") return 6;
+  if (level == "max") return 7;
+  return 100;
+}
+
+ReasoningEffortCapabilities
+parse_reasoning_effort_capabilities(const std::string &source) {
+  ReasoningEffortCapabilities caps;
+  static const std::regex kIdentRe(R"(\breasoning_effort\b)");
+  if (!std::regex_search(source, kIdentRe)) {
+    return caps;
+  }
+  caps.supported = true;
+
+  static const std::regex kDefaultFilterRe(
+      R"(\breasoning_effort\s*\|\s*(?:default|d)\s*\(\s*['"]([A-Za-z0-9_-]+)['"])");
+  static const std::regex kDefaultOrRe(
+      R"(\breasoning_effort\s+or\s+['"]([A-Za-z0-9_-]+)['"])");
+  static const std::regex kDefaultIfUndefinedRe(
+      R"(\breasoning_effort\s+is\s+(?:not\s+defined|undefined)[^%]*%\}[^{]*\{%-?\s*set\s+(?:[A-Za-z0-9_]*_)?reasoning_effort\s*=\s*['"]([A-Za-z0-9_-]+)['"])");
+
+  std::smatch match;
+  if (std::regex_search(source, match, kDefaultFilterRe) ||
+      std::regex_search(source, match, kDefaultOrRe) ||
+      std::regex_search(source, match, kDefaultIfUndefinedRe)) {
+    caps.default_level = to_lower_trimmed_ascii(match[1].str());
+  }
+
+  std::vector<std::string> levels;
+  auto add_level = [&](std::string_view raw) {
+    std::string norm = to_lower_trimmed_ascii(raw);
+    if (norm.empty()) {
+      return;
+    }
+    if (std::find(levels.begin(), levels.end(), norm) == levels.end()) {
+      levels.push_back(std::move(norm));
+    }
+  };
+
+  static const std::regex kInTupleRe(
+      R"(\b(?:[A-Za-z0-9_]*_)?reasoning_effort\s+(?:not\s+)?in\s*[\(\[]([^\)\]]+)[\)\]])");
+  static const std::regex kQuotedItemRe(R"(['"]([A-Za-z0-9_-]+)['"])");
+  for (std::sregex_iterator it(source.begin(), source.end(), kInTupleRe), end;
+       it != end; ++it) {
+    const std::string inner = it->str(1);
+    for (std::sregex_iterator item_it(inner.begin(), inner.end(),
+                                      kQuotedItemRe);
+         item_it != end; ++item_it) {
+      add_level(item_it->str(1));
+    }
+  }
+
+  static const std::regex kEqRe(
+      R"(\b(?:[A-Za-z0-9_]*_)?reasoning_effort\s*==\s*['"]([A-Za-z0-9_-]+)['"])");
+  for (std::sregex_iterator it(source.begin(), source.end(), kEqRe), end;
+       it != end; ++it) {
+    add_level(it->str(1));
+  }
+
+  if (!caps.default_level.empty()) {
+    add_level(caps.default_level);
+  }
+
+  std::stable_sort(levels.begin(), levels.end(),
+                   [](const std::string &a, const std::string &b) {
+                     return canonical_effort_rank(a) < canonical_effort_rank(b);
+                   });
+  caps.levels = std::move(levels);
+  return caps;
+}
+
+ThinkingCapabilities detect_thinking_capabilities(
+    const JinjaTemplate &compiled, const ChatTemplateMetadata &metadata,
+    ReasoningEffortCapabilities effort_caps, bool mentions_enable_thinking,
+    bool mentions_think_tags, bool supports_thinking_budget) {
+  ThinkingCapabilities caps;
+  caps.supports_thinking_budget = supports_thinking_budget;
+  caps.reasoning_effort = std::move(effort_caps);
+
+  struct ProbeResult {
+    bool ok = false;
+    bool opens_think = false;
+    std::string text;
+  };
+  auto run_probe = [&](std::optional<bool> enable_thinking_opt) -> ProbeResult {
+    ProbeResult res;
+    try {
+      OrderedJson context = OrderedJson::object();
+      context["messages"] = OrderedJson::array(
+          {OrderedJson({{"role", "user"}, {"content", "hi"}})});
+      context["add_generation_prompt"] = true;
+      if (!metadata.bos_token.empty()) {
+        context["bos_token"] = metadata.bos_token;
+      }
+      if (!metadata.eos_token.empty()) {
+        context["eos_token"] = metadata.eos_token;
+      }
+      if (enable_thinking_opt.has_value()) {
+        context["enable_thinking"] = *enable_thinking_opt;
+      }
+      const std::vector<std::string> control_vars{"bos_token", "eos_token"};
+      TemplateRenderOptions opts;
+      opts.control_variables = control_vars;
+      TemplateOutput rendered = compiled.render(context, opts);
+      res.ok = true;
+      res.opens_think = prompt_ends_with_open_think(rendered.text);
+      res.text = std::move(rendered.text);
+    } catch (...) {
+      res.ok = false;
+    }
+    return res;
+  };
+
+  const ProbeResult default_probe = run_probe(std::nullopt);
+  if (default_probe.ok && default_probe.opens_think) {
+    caps.supported = true;
+    caps.default_enabled = true;
+  } else {
+    const ProbeResult enabled_probe = run_probe(true);
+    if (enabled_probe.ok && enabled_probe.opens_think) {
+      caps.supported = true;
+      caps.default_enabled = false;
+    } else if (!default_probe.ok || !enabled_probe.ok) {
+      caps.supported = mentions_enable_thinking || mentions_think_tags ||
+                       caps.reasoning_effort.supported;
+      caps.default_enabled = false;
+    } else if (mentions_enable_thinking) {
+      if (enabled_probe.text != default_probe.text) {
+        caps.supported = true;
+        caps.default_enabled = false;
+      } else {
+        const ProbeResult disabled_probe = run_probe(false);
+        if (disabled_probe.ok && disabled_probe.text != default_probe.text) {
+          caps.supported = true;
+          caps.default_enabled = true;
+        }
+      }
+    } else if (caps.reasoning_effort.supported) {
+      caps.supported = true;
+    }
+  }
+  return caps;
+}
+
 } // namespace
 
 std::string ChatTemplate::default_chatml_template() {
@@ -244,8 +419,20 @@ ChatTemplate ChatTemplate::from_source(std::string source,
   if (metadata.source_name.empty()) {
     metadata.source_name = source_name;
   }
+  const bool prev_budget = metadata.thinking.supports_thinking_budget;
+  ReasoningEffortCapabilities effort_caps =
+      parse_reasoning_effort_capabilities(source);
+  const bool mentions_enable_thinking =
+      source.find("enable_thinking") != std::string::npos;
+  const bool mentions_think_tags =
+      source.find("<think>") != std::string::npos ||
+      source.find("</think>") != std::string::npos;
+
   auto compiled =
       std::make_shared<JinjaTemplate>(std::move(source), std::move(source_name));
+  metadata.thinking = detect_thinking_capabilities(
+      *compiled, metadata, std::move(effort_caps), mentions_enable_thinking,
+      mentions_think_tags, prev_budget);
   return ChatTemplate(std::move(compiled), std::move(metadata));
 }
 
@@ -348,6 +535,9 @@ ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
     source_name = "chatml_fallback";
   }
 
+  metadata.thinking.supports_thinking_budget =
+      tokenizer.lookup_token_id("<think>").has_value() &&
+      tokenizer.lookup_token_id("</think>").has_value();
   metadata.source_name = source_name;
   return from_source(std::move(template_source), std::move(source_name),
                      std::move(metadata));

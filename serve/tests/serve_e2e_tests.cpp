@@ -6599,6 +6599,568 @@ void test_m5_uma_budget_tiers_and_prefill_workspace_mode() {
         "--help text must document --prefill-workspace-mode");
 }
 
+void test_thinking_capabilities_and_reasoning_effort_e2e() {
+  // Build a byte-level synthetic tokenizer that also includes <think> and </think>
+  // so supports_thinking_budget and exact prompt-token decoding are exercised.
+  Json vocab = Json::object();
+  for (int b = 0; b < 256; ++b) {
+    vocab[byte_to_gpt2_utf8(b)] = b;
+  }
+  auto add_vocab_piece = [&](int id, std::string_view raw_bytes) {
+    vocab[encode_gpt2_bytes(raw_bytes)] = id;
+  };
+  add_vocab_piece(301, "inner thought</think>\n\nAnswer.");
+  add_vocab_piece(302, "Plain.");
+
+  auto mk_added = [](int id, const char *content, bool special) {
+    return Json{
+        {"id", id},
+        {"content", content},
+        {"single_word", false},
+        {"lstrip", false},
+        {"rstrip", false},
+        {"normalized", false},
+        {"special", special},
+    };
+  };
+  Json added = Json::array({
+      mk_added(290, "<|im_start|>", true),
+      mk_added(291, "<|im_end|>", true),
+      mk_added(292, "<think>", false),
+      mk_added(293, "</think>", false),
+  });
+  Json tok_json = {
+      {"version", "1.0"},
+      {"normalizer", {{"type", "NFC"}}},
+      {"pre_tokenizer",
+       {{"type", "Sequence"},
+        {"pretokenizers",
+         Json::array(
+             {{{"type", "Split"},
+               {"pattern",
+                {{"Regex",
+                  R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)"}}},
+               {"behavior", "Isolated"},
+               {"invert", false}},
+              {{"type", "ByteLevel"},
+               {"add_prefix_space", false},
+               {"trim_offsets", true},
+               {"use_regex", false}}})}}},
+      {"decoder", {{"type", "ByteLevel"}}},
+      {"post_processor", nullptr},
+      {"added_tokens", std::move(added)},
+      {"model",
+       {{"type", "BPE"},
+        {"dropout", nullptr},
+        {"unk_token", nullptr},
+        {"continuing_subword_prefix", ""},
+        {"end_of_word_suffix", ""},
+        {"byte_fallback", false},
+        {"ignore_merges", false},
+        {"vocab", std::move(vocab)},
+        {"merges", Json::array()}}},
+  };
+  auto tokenizer = std::make_shared<Tokenizer>(TokenizerResources{
+      .tokenizer_json = tok_json.dump(),
+      .tokenizer_config_json = "{}",
+  });
+
+  // Real Qwen3.8 chat template reasoning_effort + enable_thinking logic.
+  const std::string qwen38_tmpl_source =
+      "{%- set reasoning_instructions = '' %}"
+      "{%- if enable_thinking is undefined or enable_thinking is true %}"
+      "    {%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}"
+      "    {%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}"
+      "        {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported types are xhigh (default), medium, and low.') }}"
+      "    {%- endif %}"
+      "    {%- if resolved_reasoning_effort == 'xhigh' %}"
+      "        {%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.' %}"
+      "    {%- elif resolved_reasoning_effort == 'low' %}"
+      "        {%- set reasoning_instructions = 'Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.' %}"
+      "    {%- endif %}"
+      "{%- endif %}"
+      "{%- if messages[0].role == 'system' %}"
+      "    {{- '<|im_start|>system\\n' + (reasoning_instructions + '\\n\\n' if reasoning_instructions else '') + messages[0].content + '<|im_end|>\\n' }}"
+      "{%- elif reasoning_instructions %}"
+      "    {{- '<|im_start|>system\\n' + reasoning_instructions + '<|im_end|>\\n' }}"
+      "{%- endif %}"
+      "{%- for message in messages %}"
+      "    {%- if message.role != 'system' %}"
+      "        {{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}"
+      "    {%- endif %}"
+      "{%- endfor %}"
+      "{%- if add_generation_prompt %}"
+      "    {{- '<|im_start|>assistant\\n' }}"
+      "    {%- if enable_thinking is defined and enable_thinking is false %}"
+      "        {{- '<think>\\n\\n</think>\\n\\n' }}"
+      "    {%- else %}"
+      "        {{- '<think>\\n' }}"
+      "    {%- endif %}"
+      "{%- endif %}";
+
+  // Real Qwen3.6 chat template (thinking default enabled, no reasoning_effort).
+  const std::string qwen36_tmpl_source =
+      "{%- for message in messages %}"
+      "    {{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}"
+      "{%- endfor %}"
+      "{%- if add_generation_prompt %}"
+      "    {{- '<|im_start|>assistant\\n' }}"
+      "    {%- if enable_thinking is defined and enable_thinking is false %}"
+      "        {{- '<think>\\n\\n</think>\\n\\n' }}"
+      "    {%- else %}"
+      "        {{- '<think>\\n' }}"
+      "    {%- endif %}"
+      "{%- endif %}";
+
+  // Qwen3.5-0.8B style chat template (thinking default disabled, no reasoning_effort).
+  const std::string qwen35_off_tmpl_source =
+      "{%- for message in messages %}"
+      "    {{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}"
+      "{%- endfor %}"
+      "{%- if add_generation_prompt %}"
+      "    {{- '<|im_start|>assistant\\n' }}"
+      "    {%- if enable_thinking is defined and enable_thinking is true %}"
+      "        {{- '<think>\\n' }}"
+      "    {%- else %}"
+      "        {{- '<think>\\n\\n</think>\\n\\n' }}"
+      "    {%- endif %}"
+      "{%- endif %}";
+
+  // Unit-verify canonical effort ordering + unknown encounter order + `or` default.
+  {
+    const std::string custom_tmpl =
+        "{%- set resolved_reasoning_effort = reasoning_effort or 'medium' %}"
+        "{%- if resolved_reasoning_effort in ['custom_b', 'high', 'custom_a', 'low'] %}{% endif %}"
+        "{%- for m in messages %}{{ m.content }}{%- endfor %}"
+        "{%- if add_generation_prompt %}<think>\n{%- endif %}";
+    const auto ct = ChatTemplate::from_source(custom_tmpl, "custom_effort");
+    const auto &re = ct.metadata().thinking.reasoning_effort;
+    check(re.supported && re.default_level == "medium" &&
+              re.levels == std::vector<std::string>(
+                               {"low", "medium", "high", "custom_b", "custom_a"}),
+          "unexpected canonical/unknown reasoning_effort level sorting");
+  }
+
+  class PromptRecordingBackend final : public ServeBackend {
+  public:
+    explicit PromptRecordingBackend(std::shared_ptr<Tokenizer> tok)
+        : tokenizer_(std::move(tok)) {}
+
+    std::uint64_t submit(SubmitRequest req) override {
+      std::lock_guard lock(mu_);
+      const std::uint64_t id = ++next_id_;
+      last_prompt_tokens_ = req.prompt_tokens;
+      last_thinking_budget_ = req.thinking_budget;
+      const std::string decoded = tokenizer_->decode(
+          std::vector<int>(req.prompt_tokens.begin(), req.prompt_tokens.end()));
+      last_prompt_text_ = decoded;
+      std::string_view trimmed = decoded;
+      while (!trimmed.empty() &&
+             (trimmed.back() == '\n' || trimmed.back() == '\r')) {
+        trimmed.remove_suffix(1);
+      }
+      const std::int32_t out_tok = trimmed.ends_with("<think>") ? 301 : 302;
+      pending_.push_back({id, out_tok});
+      cv_.notify_all();
+      return id;
+    }
+
+    bool cancel(std::uint64_t) override { return true; }
+
+    std::vector<TokenEvent> poll_events(std::chrono::microseconds max_wait) override {
+      std::unique_lock lock(mu_);
+      cv_.wait_for(lock, max_wait, [&] { return stopped_ || !pending_.empty(); });
+      if (stopped_ || pending_.empty()) return {};
+      const auto item = pending_.front();
+      pending_.pop_front();
+      return {
+          TokenEvent{.request_id = item.id, .tokens = {item.tok}, .kind = EventKind::tokens},
+          TokenEvent{.request_id = item.id, .kind = EventKind::finished, .finish_reason = "stop"},
+      };
+    }
+
+    CapacityReport capacity() const override { return CapacityReport{.max_concurrency = 4}; }
+    StatsReport stats() const override { return {}; }
+    TrimCacheReport trim_cache(std::uint64_t) override { return {}; }
+    void set_scheduler_hint(const SchedulerHint &) override {}
+    std::uint64_t resident_memory_bytes() const override { return 0; }
+    void shutdown() override {
+      std::lock_guard lock(mu_);
+      stopped_ = true;
+      cv_.notify_all();
+    }
+    std::string provider_id() const override { return "io.test.recording"; }
+    std::string backend_mode() const override { return "inproc"; }
+
+    std::string last_prompt_text() const {
+      std::lock_guard lock(mu_);
+      return last_prompt_text_;
+    }
+    std::vector<std::int32_t> last_prompt_tokens() const {
+      std::lock_guard lock(mu_);
+      return last_prompt_tokens_;
+    }
+    std::optional<ThinkingBudget> last_thinking_budget() const {
+      std::lock_guard lock(mu_);
+      return last_thinking_budget_;
+    }
+
+  private:
+    struct Pending {
+      std::uint64_t id;
+      std::int32_t tok;
+    };
+    std::shared_ptr<Tokenizer> tokenizer_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Pending> pending_;
+    std::uint64_t next_id_ = 0;
+    bool stopped_ = false;
+    std::string last_prompt_text_;
+    std::vector<std::int32_t> last_prompt_tokens_;
+    std::optional<ThinkingBudget> last_thinking_budget_;
+  };
+
+  auto make_template = [](const std::string &src, const std::string &name) {
+    ChatTemplateMetadata meta;
+    meta.source_name = name;
+    meta.eos_token = "<|im_end|>";
+    meta.eos_token_ids = {291};
+    meta.max_position_embeddings = 4096;
+    return std::make_shared<ChatTemplate>(
+        ChatTemplate::from_source(src, name, meta));
+  };
+
+  auto qwen38_backend = std::make_shared<PromptRecordingBackend>(tokenizer);
+  auto qwen36_backend = std::make_shared<PromptRecordingBackend>(tokenizer);
+  auto qwen35_backend = std::make_shared<PromptRecordingBackend>(tokenizer);
+  auto qwen38_defaults_backend = std::make_shared<PromptRecordingBackend>(tokenizer);
+
+  auto qwen38_tmpl = make_template(qwen38_tmpl_source, "qwen38_template");
+  auto qwen36_tmpl = make_template(qwen36_tmpl_source, "qwen36_template");
+  auto qwen35_tmpl = make_template(qwen35_off_tmpl_source, "qwen35_off_template");
+
+  auto host = std::make_shared<MultiModelHost>(8ULL << 30);
+  host->add_model(ModelInstance{
+      .id = "qwen38-test",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(qwen38_backend, std::vector<std::int32_t>{291}),
+      .tokenizer = tokenizer,
+      .chat_template = qwen38_tmpl,
+      .max_context = 4096,
+      .max_concurrency = 4,
+  });
+  host->add_model(ModelInstance{
+      .id = "qwen36-test",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(qwen36_backend, std::vector<std::int32_t>{291}),
+      .tokenizer = tokenizer,
+      .chat_template = qwen36_tmpl,
+      .max_context = 4096,
+      .max_concurrency = 4,
+  });
+  host->add_model(ModelInstance{
+      .id = "qwen35-off-test",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(qwen35_backend, std::vector<std::int32_t>{291}),
+      .tokenizer = tokenizer,
+      .chat_template = qwen35_tmpl,
+      .max_context = 4096,
+      .max_concurrency = 4,
+  });
+  host->add_model(ModelInstance{
+      .id = "qwen38-defaults-test",
+      .generation_defaults = {{"chat_template_kwargs", {{"reasoning_effort", "low"}}}},
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(qwen38_defaults_backend, std::vector<std::int32_t>{291}),
+      .tokenizer = tokenizer,
+      .chat_template = qwen38_tmpl,
+      .max_context = 4096,
+      .max_concurrency = 4,
+  });
+
+  ServeConfig http_cfg;
+  http_cfg.host = "127.0.0.1";
+  http_cfg.port = 0;
+  ServeHttpServer server(http_cfg, host);
+  const int port = server.bind();
+  check(port > 0, "thinking/effort E2E server bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto stop_server = [&] {
+    server.stop();
+    if (server_thread.joinable()) server_thread.join();
+    host->stop_all();
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // 1) GET /v1/models and GET /v1/models/{id}: verify capabilities.thinking and reasoning_efforts.
+    {
+      auto check_qwen38_meta = [](const Json &m) {
+        check(m.at("reasoning_efforts") == Json::array({"low", "medium", "xhigh"}),
+              "Qwen3.8 reasoning_efforts mismatch: " + m.dump());
+        const auto &th = m.at("capabilities").at("thinking");
+        check(th.at("supported") == true &&
+                  th.at("default_enabled") == true &&
+                  th.at("supports_thinking_budget") == true,
+              "Qwen3.8 capabilities.thinking mismatch: " + th.dump());
+        const auto &re = th.at("reasoning_effort");
+        check(re.at("supported") == true &&
+                  re.at("levels") == Json::array({"low", "medium", "xhigh"}) &&
+                  re.at("default") == "xhigh",
+              "Qwen3.8 capabilities.thinking.reasoning_effort mismatch: " + re.dump());
+      };
+      auto check_qwen36_meta = [](const Json &m) {
+        check(m.at("reasoning_efforts") == Json::array(),
+              "Qwen3.6 reasoning_efforts must be empty: " + m.dump());
+        const auto &th = m.at("capabilities").at("thinking");
+        check(th.at("supported") == true &&
+                  th.at("default_enabled") == true &&
+                  th.at("supports_thinking_budget") == true,
+              "Qwen3.6 capabilities.thinking mismatch: " + th.dump());
+        const auto &re = th.at("reasoning_effort");
+        check(re.at("supported") == false &&
+                  re.at("levels") == Json::array() &&
+                  re.at("default").is_null(),
+              "Qwen3.6 capabilities.thinking.reasoning_effort mismatch: " + re.dump());
+      };
+
+      auto list_res = client.Get("/v1/models");
+      check(list_res && list_res->status == 200, "GET /v1/models failed");
+      const Json list_body = Json::parse(list_res->body);
+      std::unordered_map<std::string, Json> by_id;
+      for (const auto &entry : list_body.at("data")) {
+        by_id.emplace(entry.at("id").get<std::string>(), entry);
+      }
+      check_qwen38_meta(by_id.at("qwen38-test"));
+      check_qwen36_meta(by_id.at("qwen36-test"));
+      {
+        const auto &th35 = by_id.at("qwen35-off-test").at("capabilities").at("thinking");
+        check(th35.at("supported") == true && th35.at("default_enabled") == false &&
+                  th35.at("reasoning_effort").at("supported") == false,
+              "Qwen3.5 default-off thinking capabilities mismatch: " + th35.dump());
+      }
+
+      auto id38 = client.Get("/v1/models/qwen38-test");
+      check(id38 && id38->status == 200, "GET /v1/models/qwen38-test failed");
+      check_qwen38_meta(Json::parse(id38->body));
+
+      auto id36 = client.Get("/v1/models/qwen36-test");
+      check(id36 && id36->status == 200, "GET /v1/models/qwen36-test failed");
+      check_qwen36_meta(Json::parse(id36->body));
+    }
+
+    // 2) POST /v1/chat/completions on Qwen3.8 & Qwen3.6 with effort & thinking normalization.
+    std::size_t xhigh_prompt_tokens = 0;
+    std::size_t low_prompt_tokens = 0;
+    {
+      const Json base_msgs = Json::array({{{"role", "user"}, {"content", "Solve 2+2"}}});
+
+      // reasoning_effort="high" -> mapped to "xhigh"
+      {
+        const Json req = {{"model", "qwen38-test"}, {"messages", base_msgs},
+                          {"max_tokens", 16}, {"reasoning_effort", "high"}};
+        auto res = client.Post("/v1/chat/completions", req.dump(), "application/json");
+        check(res && res->status == 200,
+              "Qwen3.8 reasoning_effort=high failed: " +
+                  (res ? std::to_string(res->status) + " " + res->body : "no response"));
+        const Json body = Json::parse(res->body);
+        const std::string prompt = qwen38_backend->last_prompt_text();
+        check(prompt.find("Reasoning effort is set to xhigh.") != std::string::npos &&
+                  prompt.ends_with("<think>\n"),
+              "reasoning_effort=high did not map to xhigh with open <think>: " + prompt);
+        check(body.at("choices")[0].at("message").at("reasoning_content") == "inner thought" &&
+                  body.at("choices")[0].at("message").at("content") == "Answer.",
+              "Qwen3.8 high reasoning response mismatch: " + body.dump());
+        xhigh_prompt_tokens = body.at("usage").at("prompt_tokens").get<std::size_t>();
+      }
+
+      // reasoning_effort="minimal" -> mapped to "low"
+      {
+        const Json req = {{"model", "qwen38-test"}, {"messages", base_msgs},
+                          {"max_tokens", 16}, {"reasoning_effort", "minimal"}};
+        auto res = client.Post("/v1/chat/completions", req.dump(), "application/json");
+        check(res && res->status == 200, "Qwen3.8 reasoning_effort=minimal failed");
+        const Json body = Json::parse(res->body);
+        const std::string prompt = qwen38_backend->last_prompt_text();
+        check(prompt.find("Reasoning effort is set to low.") != std::string::npos &&
+                  prompt.ends_with("<think>\n"),
+              "reasoning_effort=minimal did not map to low: " + prompt);
+        low_prompt_tokens = body.at("usage").at("prompt_tokens").get<std::size_t>();
+        check(low_prompt_tokens < xhigh_prompt_tokens,
+              "expected low prompt tokens < xhigh prompt tokens");
+      }
+
+      // reasoning_effort="none" -> enable_thinking=false, strips reasoning_effort
+      {
+        const Json req = {{"model", "qwen38-test"}, {"messages", base_msgs},
+                          {"max_tokens", 16}, {"reasoning_effort", "none"}};
+        auto res = client.Post("/v1/chat/completions", req.dump(), "application/json");
+        check(res && res->status == 200, "Qwen3.8 reasoning_effort=none failed");
+        const Json body = Json::parse(res->body);
+        const std::string prompt = qwen38_backend->last_prompt_text();
+        check(prompt.find("Reasoning effort is set to") == std::string::npos &&
+                  prompt.ends_with("<think>\n\n</think>\n\n"),
+              "reasoning_effort=none did not disable thinking cleanly: " + prompt);
+        const auto &msg = body.at("choices")[0].at("message");
+        check(!msg.contains("reasoning_content") && msg.at("content") == "Plain.",
+              "reasoning_effort=none must return non-thinking answer: " + body.dump());
+        const auto none_prompt_tokens =
+            body.at("usage").at("prompt_tokens").get<std::size_t>();
+        check(none_prompt_tokens < low_prompt_tokens,
+              "expected none prompt tokens < low prompt tokens");
+      }
+
+      // nested reasoning={"effort": "high"} -> mapped to "xhigh"
+      {
+        const Json req = {{"model", "qwen38-test"}, {"messages", base_msgs},
+                          {"max_tokens", 16}, {"reasoning", {{"effort", "high"}}}};
+        auto res = client.Post("/v1/chat/completions", req.dump(), "application/json");
+        check(res && res->status == 200, "Qwen3.8 reasoning.effort=high failed");
+        const Json body = Json::parse(res->body);
+        const std::string prompt = qwen38_backend->last_prompt_text();
+        check(prompt.find("Reasoning effort is set to xhigh.") != std::string::npos &&
+                  body.at("usage").at("prompt_tokens").get<std::size_t>() == xhigh_prompt_tokens,
+              "reasoning.effort=high did not produce identical xhigh prompt");
+      }
+
+      // thinking={"type": "disabled"} (+ stale reasoning_effort) -> disabled cleanly
+      {
+        const Json req = {{"model", "qwen38-test"},
+                          {"messages", base_msgs},
+                          {"max_tokens", 16},
+                          {"thinking", {{"type", "disabled"}}},
+                          {"chat_template_kwargs", {{"reasoning_effort", "high"}}}};
+        auto res = client.Post("/v1/chat/completions", req.dump(), "application/json");
+        check(res && res->status == 200, "Qwen3.8 thinking=disabled failed");
+        const Json body = Json::parse(res->body);
+        const std::string prompt = qwen38_backend->last_prompt_text();
+        check(prompt.find("Reasoning effort is set to") == std::string::npos &&
+                  prompt.ends_with("<think>\n\n</think>\n\n"),
+              "thinking=disabled did not disable thinking cleanly: " + prompt);
+        check(!body.at("choices")[0].at("message").contains("reasoning_content") &&
+                  body.at("choices")[0].at("message").at("content") == "Plain.",
+              "thinking=disabled response mismatch: " + body.dump());
+      }
+
+      // DeepSeek/dsh thinking={"type": "enabled", "budget_tokens": 64} on /v1/chat/completions
+      {
+        const Json req = {{"model", "qwen38-test"},
+                          {"messages", base_msgs},
+                          {"max_tokens", 16},
+                          {"thinking", {{"type", "enabled"}, {"budget_tokens", 64}}}};
+        auto res = client.Post("/v1/chat/completions", req.dump(), "application/json");
+        check(res && res->status == 200, "Qwen3.8 thinking.budget_tokens failed");
+        const auto budget = qwen38_backend->last_thinking_budget();
+        check(budget.has_value() && budget->budget == 64 && budget->start_in_thinking,
+              "thinking.budget_tokens did not propagate ThinkingBudget");
+      }
+
+      // Qwen3.6 with reasoning_effort="high" -> safely erased, HTTP 200
+      {
+        const Json req = {{"model", "qwen36-test"}, {"messages", base_msgs},
+                          {"max_tokens", 16}, {"reasoning_effort", "high"}};
+        auto res = client.Post("/v1/chat/completions", req.dump(), "application/json");
+        check(res && res->status == 200,
+              "Qwen3.6 reasoning_effort=high failed: " +
+                  (res ? std::to_string(res->status) + " " + res->body : "no response"));
+        check(qwen36_backend->last_prompt_text().ends_with("<think>\n"),
+              "Qwen3.6 should keep default thinking enabled when reasoning_effort is unsupported");
+      }
+    }
+
+    // 3) POST /v1/messages & /v1/messages/count_tokens on Qwen3.8 with
+    //    thinking={"type":"adaptive"} + output_config={"effort":"high"} vs {"effort":"low"}.
+    {
+      const Json base_msgs = Json::array({{{"role", "user"}, {"content", "Explain Quicksort"}}});
+
+      const Json req_high = {
+          {"model", "qwen38-test"},
+          {"max_tokens", 32},
+          {"thinking", {{"type", "adaptive"}}},
+          {"output_config", {{"effort", "high"}}},
+          {"messages", base_msgs},
+      };
+      auto msg_high = client.Post("/v1/messages", req_high.dump(), "application/json");
+      check(msg_high && msg_high->status == 200,
+            "Anthropic /v1/messages effort=high failed: " +
+                (msg_high ? std::to_string(msg_high->status) + " " + msg_high->body
+                          : "no response"));
+      const Json body_high = Json::parse(msg_high->body);
+      const std::string prompt_high = qwen38_backend->last_prompt_text();
+      check(prompt_high.find("Reasoning effort is set to xhigh.") != std::string::npos &&
+                prompt_high.ends_with("<think>\n"),
+            "Anthropic output_config.effort=high did not map to xhigh: " + prompt_high);
+      const auto high_input_tokens =
+          body_high.at("usage").at("input_tokens").get<std::size_t>();
+
+      auto cnt_high = client.Post("/v1/messages/count_tokens", req_high.dump(), "application/json");
+      check(cnt_high && cnt_high->status == 200,
+            "Anthropic /v1/messages/count_tokens effort=high failed");
+      check(Json::parse(cnt_high->body).at("input_tokens").get<std::size_t>() ==
+                high_input_tokens,
+            "count_tokens effort=high mismatch with /v1/messages input_tokens");
+
+      const Json req_low = {
+          {"model", "qwen38-test"},
+          {"max_tokens", 32},
+          {"thinking", {{"type", "adaptive"}}},
+          {"output_config", {{"effort", "low"}}},
+          {"messages", base_msgs},
+      };
+      auto msg_low = client.Post("/v1/messages", req_low.dump(), "application/json");
+      check(msg_low && msg_low->status == 200, "Anthropic /v1/messages effort=low failed");
+      const Json body_low = Json::parse(msg_low->body);
+      const std::string prompt_low = qwen38_backend->last_prompt_text();
+      check(prompt_low.find("Reasoning effort is set to low.") != std::string::npos &&
+                prompt_low.ends_with("<think>\n"),
+            "Anthropic output_config.effort=low did not map to low: " + prompt_low);
+      const auto low_input_tokens =
+          body_low.at("usage").at("input_tokens").get<std::size_t>();
+      check(low_input_tokens < high_input_tokens,
+            "expected Anthropic effort=low input_tokens < effort=high input_tokens");
+
+      auto cnt_low = client.Post("/v1/messages/count_tokens", req_low.dump(), "application/json");
+      check(cnt_low && cnt_low->status == 200,
+            "Anthropic /v1/messages/count_tokens effort=low failed");
+      check(Json::parse(cnt_low->body).at("input_tokens").get<std::size_t>() ==
+                low_input_tokens,
+            "count_tokens effort=low mismatch with /v1/messages input_tokens");
+
+      // Verify model generation_defaults (chat_template_kwargs.reasoning_effort="low")
+      // apply to /v1/messages and /v1/messages/count_tokens and are overridden by output_config.
+      const Json req_default = {
+          {"model", "qwen38-defaults-test"},
+          {"max_tokens", 32},
+          {"thinking", {{"type", "adaptive"}}},
+          {"messages", base_msgs},
+      };
+      auto msg_def = client.Post("/v1/messages", req_default.dump(), "application/json");
+      check(msg_def && msg_def->status == 200, "Anthropic default effort failed");
+      check(qwen38_defaults_backend->last_prompt_text().find(
+                "Reasoning effort is set to low.") != std::string::npos,
+            "generation_defaults reasoning_effort=low did not apply on /v1/messages");
+      auto cnt_def =
+          client.Post("/v1/messages/count_tokens", req_default.dump(), "application/json");
+      check(cnt_def && cnt_def->status == 200 &&
+                Json::parse(cnt_def->body).at("input_tokens").get<std::size_t>() ==
+                    low_input_tokens,
+            "generation_defaults reasoning_effort=low did not apply on count_tokens");
+    }
+
+    stop_server();
+  } catch (...) {
+    stop_server();
+    throw;
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6643,6 +7205,10 @@ int main(int argc, char **argv) {
     std::cout << "[serve_e2e] PASS: Anthropic /v1/messages + /v1/chat/completions "
                  "leading system/developer coalescing, mid-conversation "
                  "<system-reminder> rewrite & thinking=adaptive\n";
+
+    test_thinking_capabilities_and_reasoning_effort_e2e();
+    std::cout << "[serve_e2e] PASS: Thinking capability detection, /v1/models "
+                 "metadata & OpenAI/Anthropic reasoning_effort normalization\n";
 
     test_active_and_last_request_speed_metrics();
     std::cout << "[serve_e2e] PASS: Active-time & last-request speed Prometheus "

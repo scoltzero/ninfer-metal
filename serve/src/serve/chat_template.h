@@ -14,12 +14,26 @@
 
 namespace omlx::m5::serve {
 
+struct ReasoningEffortCapabilities {
+  bool supported = false;
+  std::vector<std::string> levels;
+  std::string default_level;
+};
+
+struct ThinkingCapabilities {
+  bool supported = false;
+  bool default_enabled = false;
+  bool supports_thinking_budget = false;
+  ReasoningEffortCapabilities reasoning_effort;
+};
+
 struct ChatTemplateMetadata {
   std::string source_name;
   std::string bos_token;
   std::string eos_token;
   std::vector<std::int32_t> eos_token_ids;
   std::int32_t max_position_embeddings = 0;
+  ThinkingCapabilities thinking;
 };
 
 struct ChatRenderResult {
