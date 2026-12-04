@@ -4573,6 +4573,8 @@ public:
     if (offset_ < prompt_.size()) {
       if (owner_.config.is_qwen4_exp)
         return false;
+      if (use_verify_parity_t1() && prompt_.size() - offset_ == 1U)
+        return false;
       if (controls_ && controls_->needs_intervention_within(1U))
         return false;
       if (next_mid_checkpoint_target(offset_).has_value())
@@ -4583,9 +4585,11 @@ public:
     if (mtp_active()) {
       if (controls_ && controls_->needs_intervention_within(5U))
         return false;
-      if (const auto *mc = owner_.mtp_controller_at(slot_);
-          mc && mc->should_exit())
-        return false;
+      if (!use_verify_parity_t1()) {
+        if (const auto *mc = owner_.mtp_controller_at(slot_);
+            mc && mc->should_exit())
+          return false;
+      }
       return produced_ > 0;
     }
     if (draft()) {
@@ -4593,6 +4597,8 @@ public:
         return false;
       return produced_ > 0;
     }
+    if (use_verify_parity_t1())
+      return false;
     if (controls_ && controls_->needs_intervention_within(2U))
       return false;
     return true;
@@ -4643,7 +4649,7 @@ public:
     pending_mtp_verify_ = !pending_prefill_ && mtp_active();
     if (pending_mtp_verify_) {
       auto *ctrl = mtp_controller();
-      if (ctrl && ctrl->should_exit()) {
+      if (!use_verify_parity_t1() && ctrl && ctrl->should_exit()) {
         mtp_exited_ = true;
         last_mtp_round_committed_.clear();
         deferred_pld_tokens_.clear();
@@ -4686,11 +4692,14 @@ public:
       const std::uint32_t max_allowed_k = std::min(
           {owner_.slot_mtp_draft_tokens, remaining - 1U, available - 1U});
       auto *ctrl = mtp_controller();
-      const bool was_probing = ctrl && ctrl->is_probing(batch_slots_hint);
+      const bool det_spec = use_verify_parity_t1();
+      const bool was_probing =
+          !det_spec && ctrl && ctrl->is_probing(batch_slots_hint);
       pending_max_k_ = max_allowed_k;
-      pending_k_ = ctrl ? ctrl->select_depth(max_allowed_k, batch_slots_hint)
-                        : max_allowed_k;
-      if (owner_.config.is_qwen4_exp && mtp_slots_hint >= 3U &&
+      pending_k_ = (!det_spec && ctrl)
+                       ? ctrl->select_depth(max_allowed_k, batch_slots_hint)
+                       : max_allowed_k;
+      if (!det_spec && owner_.config.is_qwen4_exp && mtp_slots_hint >= 3U &&
           !(ctrl && ctrl->fixed_depth())) {
         pending_k_ = std::min<std::uint32_t>(pending_k_, 3U);
       }
@@ -4736,9 +4745,11 @@ public:
     } else if (pending_verify_) {
       const auto query = make_spec_query();
       const SpecSlotDecision decision =
-          assigned_spec.has_value()
-              ? *assigned_spec
-              : owner_.spec_controller.select_single_depth(query);
+          use_verify_parity_t1()
+              ? SpecSlotDecision{.k = query.max_k}
+              : (assigned_spec.has_value()
+                     ? *assigned_spec
+                     : owner_.spec_controller.select_single_depth(query));
       pending_max_k_ = query.max_k;
       pending_k_ = decision.k;
       if (decision.gated && pending_k_ == 0)
@@ -6353,7 +6364,9 @@ private:
     }
     const auto spec_query = make_spec_query();
     const auto decision =
-        owner_.spec_controller.select_single_depth(spec_query);
+        use_verify_parity_t1()
+            ? SpecSlotDecision{.k = spec_query.max_k}
+            : owner_.spec_controller.select_single_depth(spec_query);
     const auto k = decision.k;
     if (decision.gated && k == 0)
       note_fallback("adaptive_gate");
@@ -6609,7 +6622,7 @@ private:
       throw std::out_of_range("MTP target context exhausted");
 
     auto *ctrl = mtp_controller();
-    if (ctrl && ctrl->should_exit()) {
+    if (!use_verify_parity_t1() && ctrl && ctrl->should_exit()) {
       mtp_exited_ = true;
       last_mtp_round_committed_.clear();
       deferred_pld_tokens_.clear();
@@ -6727,9 +6740,11 @@ private:
 
     const std::uint32_t max_allowed_k =
         std::min({owner_.slot_mtp_draft_tokens, remaining - 1U, available - 1U});
-    const bool was_probing = ctrl && ctrl->is_probing(1U);
-    const std::uint32_t k =
-        ctrl ? ctrl->select_depth(max_allowed_k, 1U) : max_allowed_k;
+    const bool det_spec = use_verify_parity_t1();
+    const bool was_probing = !det_spec && ctrl && ctrl->is_probing(1U);
+    const std::uint32_t k = (!det_spec && ctrl)
+                                ? ctrl->select_depth(max_allowed_k, 1U)
+                                : max_allowed_k;
 
     if (k == 0U) {
       if (max_allowed_k > 0U) {
@@ -8134,7 +8149,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
   std::vector<std::size_t> spec_eligible_pos;
   for (std::size_t pos = 0; pos < eligible.size(); ++pos) {
     auto *task = static_cast<NativeTask *>(tasks[eligible[pos]]);
-    if (task->is_spec_verify_ready()) {
+    if (task->is_spec_verify_ready() && !task->use_verify_parity_t1()) {
       try {
         spec_queries.push_back(task->make_spec_query());
         spec_eligible_pos.push_back(pos);
@@ -8164,7 +8179,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
     auto *t = static_cast<NativeTask *>(tasks[i]);
     if (t->offset_ >= t->prompt_.size() && t->mtp_active()) {
       if (const auto *mc = owner.mtp_controller_at(t->slot_);
-          !(mc && mc->should_exit())) {
+          t->use_verify_parity_t1() || !(mc && mc->should_exit())) {
         ++mtp_ready_hint;
       }
     }
@@ -8216,8 +8231,11 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
     const bool cpu_sel =
         owner.context.capabilities().profile.probe.apple_gpu_family < 9;
     const U32 df_ctx_cap = std::min<U32>(U32(options_.max_context), 1024U);
+    const bool any_df_verify_parity = std::any_of(
+        df_idxs.begin(), df_idxs.end(),
+        [&](std::size_t s) { return staged[s].task->use_verify_parity_t1(); });
     if (df_idxs.size() >= 2U && owner.draft != nullptr &&
-        8U * df_idxs.size() <= df_ctx_cap) {
+        !any_df_verify_parity && 8U * df_idxs.size() <= df_ctx_cap) {
       try {
         std::vector<DFlashPackedSlotSlice> df_slices;
         df_slices.reserve(df_idxs.size());
@@ -8348,7 +8366,11 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
       if (staged[s].wants_mtp_draft && !outcomes[staged[s].index])
         mtp_idxs.push_back(s);
     }
+    const bool any_mtp_verify_parity = std::any_of(
+        mtp_idxs.begin(), mtp_idxs.end(),
+        [&](std::size_t s) { return staged[s].task->use_verify_parity_t1(); });
     if (mtp_idxs.size() >= 2U && owner.mtp != nullptr &&
+        !any_mtp_verify_parity &&
         owner.mtp->can_propose_packed_batch(U32(mtp_idxs.size()))) {
       try {
         std::vector<MtpPackedSlotSlice> mtp_slices;
@@ -8358,8 +8380,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
           const auto *mc = task->mtp_controller();
           const bool fixed_depth = mc != nullptr && mc->fixed_depth();
           const U32 d_eff =
-              (owner.config.is_qwen4_exp && mtp_idxs.size() >= 3U &&
-               !fixed_depth)
+              (!task->use_verify_parity_t1() && owner.config.is_qwen4_exp &&
+               mtp_idxs.size() >= 3U && !fixed_depth)
                   ? std::min<U32>(task->pending_k_, 3U)
                   : task->pending_k_;
           task->pending_k_ = d_eff;
@@ -8516,8 +8538,12 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
           pending.begin(), pending.end(), [](const PendingItem &item) {
             return item.task->pending_input_.size() == 1U;
           });
+      const bool any_verify_parity = std::any_of(
+          pending.begin(), pending.end(), [](const PendingItem &item) {
+            return item.task->use_verify_parity_t1();
+          });
       const bool use_packed_batch =
-          owner.slot_batch_enabled &&
+          !any_verify_parity && owner.slot_batch_enabled &&
           (!owner.config.is_qwen4_exp ||
            (!qwen4_packed_batch_disabled() &&
             !owner.qwen4_needs_cpu_ple_staging() &&
