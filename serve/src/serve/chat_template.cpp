@@ -1,6 +1,7 @@
 #include "serve/chat_template.h"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -543,10 +544,45 @@ ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
     }
   }
 
-  if (generation_config.has_value() &&
-      generation_config->contains("eos_token_id")) {
-    extract_eos_ids_from_value(generation_config->at("eos_token_id"),
-                               metadata.eos_token_ids, tokenizer);
+  if (generation_config.has_value() && generation_config->is_object()) {
+    if (generation_config->contains("eos_token_id")) {
+      extract_eos_ids_from_value(generation_config->at("eos_token_id"),
+                                 metadata.eos_token_ids, tokenizer);
+    }
+    if (generation_config->contains("do_sample") &&
+        generation_config->at("do_sample").is_boolean() &&
+        !generation_config->at("do_sample").get<bool>()) {
+      metadata.generation_sampling_defaults["temperature"] = 0.0;
+    } else {
+      if (generation_config->contains("temperature") &&
+          generation_config->at("temperature").is_number()) {
+        const double v = generation_config->at("temperature").get<double>();
+        if (std::isfinite(v) && v >= 0.0) {
+          metadata.generation_sampling_defaults["temperature"] = v;
+        }
+      }
+      if (generation_config->contains("top_p") &&
+          generation_config->at("top_p").is_number()) {
+        const double v = generation_config->at("top_p").get<double>();
+        if (std::isfinite(v) && v > 0.0 && v <= 1.0) {
+          metadata.generation_sampling_defaults["top_p"] = v;
+        }
+      }
+      if (generation_config->contains("min_p") &&
+          generation_config->at("min_p").is_number()) {
+        const double v = generation_config->at("min_p").get<double>();
+        if (std::isfinite(v) && v >= 0.0 && v <= 1.0) {
+          metadata.generation_sampling_defaults["min_p"] = v;
+        }
+      }
+      if (generation_config->contains("top_k") &&
+          generation_config->at("top_k").is_number_integer()) {
+        const auto v = generation_config->at("top_k").get<std::int64_t>();
+        if (v >= -1) {
+          metadata.generation_sampling_defaults["top_k"] = v;
+        }
+      }
+    }
   }
 
   // Fallback EOS detection from common special tokens if configs omitted them.

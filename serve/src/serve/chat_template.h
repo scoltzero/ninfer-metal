@@ -43,6 +43,7 @@ struct ChatTemplateMetadata {
   std::vector<std::int32_t> eos_token_ids;
   std::int32_t max_position_embeddings = 0;
   ThinkingCapabilities thinking;
+  nlohmann::json generation_sampling_defaults = nlohmann::json::object();
 };
 
 struct ChatRenderResult {

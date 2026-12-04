@@ -129,13 +129,31 @@ std::string message_role_of(const OrderedJson &msg) {
 }
 
 void apply_generation_defaults(OrderedJson &body,
-                               const nlohmann::json &defaults) {
-  if (!defaults.is_object()) {
-    return;
+                               const nlohmann::json &defaults,
+                               const ChatTemplate *chat_template = nullptr) {
+  if (defaults.is_object()) {
+    for (const auto &item : defaults.items()) {
+      if (!body.contains(item.key()) || body.at(item.key()).is_null()) {
+        body[item.key()] = OrderedJson::parse(item.value().dump());
+      }
+    }
   }
-  for (const auto &item : defaults.items()) {
-    if (!body.contains(item.key()) || body.at(item.key()).is_null()) {
-      body[item.key()] = OrderedJson::parse(item.value().dump());
+  if (chat_template != nullptr &&
+      (!body.contains("temperature") || body.at("temperature").is_null())) {
+    const auto &model_defaults =
+        chat_template->metadata().generation_sampling_defaults;
+    if (model_defaults.is_object() && !model_defaults.empty()) {
+      const bool caller_has_positive_min_p =
+          body.contains("min_p") && body.at("min_p").is_number() &&
+          body.at("min_p").get<double>() > 0.0;
+      for (const auto &item : model_defaults.items()) {
+        if (item.key() == "top_k" && caller_has_positive_min_p) {
+          continue;
+        }
+        if (!body.contains(item.key()) || body.at(item.key()).is_null()) {
+          body[item.key()] = OrderedJson::parse(item.value().dump());
+        }
+      }
     }
   }
 }
@@ -1460,7 +1478,8 @@ bool prepare_responses_request(
   }
 
   host.touch_model_activity(target->id);
-  apply_generation_defaults(body, target->generation_defaults);
+  apply_generation_defaults(body, target->generation_defaults,
+                            target->chat_template.get());
 
   out.target = target;
   out.requested_model =

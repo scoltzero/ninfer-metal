@@ -229,26 +229,44 @@ std::int32_t parse_control_integer(
   return static_cast<std::int32_t>(number);
 }
 
-void apply_generation_defaults(OrderedJson &body, const Json &defaults) {
-  if (!defaults.is_object()) {
-    return;
-  }
-  for (const auto &[name, value] : defaults.items()) {
-    // The request can use either OpenAI spelling for the output-token limit.
-    if (name == "max_tokens" &&
-        ((body.contains("max_completion_tokens") &&
-          !body.at("max_completion_tokens").is_null()) ||
-         (body.contains("max_output_tokens") &&
-          !body.at("max_output_tokens").is_null()))) {
-      continue;
+void apply_generation_defaults(OrderedJson &body, const Json &defaults,
+                               const ChatTemplate *chat_template = nullptr) {
+  if (defaults.is_object()) {
+    for (const auto &[name, value] : defaults.items()) {
+      // The request can use either OpenAI spelling for the output-token limit.
+      if (name == "max_tokens" &&
+          ((body.contains("max_completion_tokens") &&
+            !body.at("max_completion_tokens").is_null()) ||
+           (body.contains("max_output_tokens") &&
+            !body.at("max_output_tokens").is_null()))) {
+        continue;
+      }
+      if (!body.contains(name) || body.at(name).is_null()) {
+        body[name] = json_to_ordered(value);
+      } else if (name == "chat_template_kwargs" && body.at(name).is_object() &&
+                 value.is_object()) {
+        for (const auto &[key, fallback] : value.items()) {
+          if (!body.at(name).contains(key)) {
+            body[name][key] = json_to_ordered(fallback);
+          }
+        }
+      }
     }
-    if (!body.contains(name) || body.at(name).is_null()) {
-      body[name] = json_to_ordered(value);
-    } else if (name == "chat_template_kwargs" && body.at(name).is_object() &&
-               value.is_object()) {
-      for (const auto &[key, fallback] : value.items()) {
-        if (!body.at(name).contains(key)) {
-          body[name][key] = json_to_ordered(fallback);
+  }
+  if (chat_template != nullptr &&
+      (!body.contains("temperature") || body.at("temperature").is_null())) {
+    const auto &model_defaults =
+        chat_template->metadata().generation_sampling_defaults;
+    if (model_defaults.is_object() && !model_defaults.empty()) {
+      const bool caller_has_positive_min_p =
+          body.contains("min_p") && body.at("min_p").is_number() &&
+          body.at("min_p").get<double>() > 0.0;
+      for (const auto &[name, value] : model_defaults.items()) {
+        if (name == "top_k" && caller_has_positive_min_p) {
+          continue;
+        }
+        if (!body.contains(name) || body.at(name).is_null()) {
+          body[name] = json_to_ordered(value);
         }
       }
     }
@@ -4634,7 +4652,8 @@ struct ServeHttpServer::Impl {
       return;
     }
     host_->touch_model_activity(target->id);
-    apply_generation_defaults(body, target->generation_defaults);
+    apply_generation_defaults(body, target->generation_defaults,
+                              target->chat_template.get());
     if (!body.contains("messages") || !body.at("messages").is_array() ||
         body.at("messages").empty()) {
       write_openai_error(res, 400, "messages must be a non-empty JSON array",
@@ -5371,7 +5390,8 @@ struct ServeHttpServer::Impl {
       return;
     }
     host_->touch_model_activity(target->id);
-    apply_generation_defaults(body, target->generation_defaults);
+    apply_generation_defaults(body, target->generation_defaults,
+                              target->chat_template.get());
     if (!body.contains("prompt") || body.at("prompt").is_null()) {
       write_openai_error(res, 400, "prompt is required",
                          "invalid_request_error", "missing_prompt");
@@ -5796,7 +5816,8 @@ struct ServeHttpServer::Impl {
     const auto resolved = resolve_target_model(body, res, &req);
     const auto &target = resolved.model;
     if (target == nullptr) return;
-    apply_generation_defaults(body, target->generation_defaults);
+    apply_generation_defaults(body, target->generation_defaults,
+                              target->chat_template.get());
     try {
       if (is_request_disconnected(req)) {
         client_disconnects_non_stream.fetch_add(1, std::memory_order_relaxed);
@@ -5902,7 +5923,8 @@ struct ServeHttpServer::Impl {
     const auto &target = resolved.model;
     if (target == nullptr) return;
     host_->touch_model_activity(target->id);
-    apply_generation_defaults(body, target->generation_defaults);
+    apply_generation_defaults(body, target->generation_defaults,
+                              target->chat_template.get());
 
     bool stream = false;
     SamplingSpec sampling;
