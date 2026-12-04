@@ -156,20 +156,29 @@ int main(int argc, char **argv) {
       shared_weight_bytes += plane.bytes;
     for (const auto &plane : head.view.planes)
       shared_weight_bytes += plane.bytes;
+    const auto make_skey = [](float temp, std::uint64_t seed) {
+      return omlx::m5::SamplingCouplingKey{
+          .seed = seed,
+          .purpose = omlx::m5::draft_sampling_purpose,
+          .temperature = temp,
+          .contract = omlx::m5::SamplingContract::LegacyRejectionV1,
+      };
+    };
     if (paired) {
       nlohmann::json comparisons = nlohmann::json::array();
       for (const auto context_tokens :
            {32U, std::min(512U, max_context), max_context}) {
         program.reset();
         static_cast<void>(program.propose(7, context_tokens, draft_tokens,
-                                          paired_temperature, 17, true, true,
-                                          true));
+                                          make_skey(paired_temperature, 17),
+                                          true, true, true));
         for (std::uint32_t i = 0; i < warmups; ++i) {
-          static_cast<void>(program.propose(7, context_tokens, draft_tokens,
-                                            paired_temperature, 123 + i, true,
-                                            true, true));
-          static_cast<void>(program.propose(7, context_tokens, draft_tokens,
-                                            paired_temperature, 123 + i));
+          static_cast<void>(program.propose(
+              7, context_tokens, draft_tokens,
+              make_skey(paired_temperature, 123 + i), true, true, true));
+          static_cast<void>(program.propose(
+              7, context_tokens, draft_tokens,
+              make_skey(paired_temperature, 123 + i)));
         }
         std::vector<double> cpu_gpu, gpu_gpu, cpu_wall, gpu_wall;
         std::uint64_t cpu_read = 0, gpu_read = 0;
@@ -180,8 +189,8 @@ int main(int argc, char **argv) {
           const auto run = [&](bool use_gpu) {
             const auto started = std::chrono::steady_clock::now();
             auto result = program.propose(7, context_tokens, draft_tokens,
-                                          paired_temperature, seed, true,
-                                          !use_gpu, !use_gpu);
+                                          make_skey(paired_temperature, seed),
+                                          true, !use_gpu, !use_gpu);
             const auto elapsed = std::chrono::duration<double, std::milli>(
                                      std::chrono::steady_clock::now() - started)
                                      .count();
@@ -256,12 +265,12 @@ int main(int argc, char **argv) {
           continue;
         program.reset();
         const auto cold =
-            program.propose(7, context_tokens, draft_tokens, 0, 17, use_icb,
-                            !gpu_selector, !gpu_selector);
+            program.propose(7, context_tokens, draft_tokens, make_skey(0.0F, 17),
+                            use_icb, !gpu_selector, !gpu_selector);
         for (std::uint32_t i = 0; i < warmups; ++i)
-          static_cast<void>(program.propose(7, context_tokens, draft_tokens, 0,
-                                            123 + i, use_icb, !gpu_selector,
-                                            !gpu_selector));
+          static_cast<void>(program.propose(7, context_tokens, draft_tokens,
+                                            make_skey(0.0F, 123 + i), use_icb,
+                                            !gpu_selector, !gpu_selector));
         std::vector<double> gpu_ms, wall_ms;
         gpu_ms.reserve(repeats);
         wall_ms.reserve(repeats);
@@ -273,9 +282,9 @@ int main(int argc, char **argv) {
         std::vector<float> first_hot_logits;
         for (std::uint32_t i = 0; i < repeats; ++i) {
           const auto started = std::chrono::steady_clock::now();
-          const auto result =
-              program.propose(7, context_tokens, draft_tokens, 0, 1000 + i,
-                              use_icb, !gpu_selector, !gpu_selector);
+          const auto result = program.propose(
+              7, context_tokens, draft_tokens, make_skey(0.0F, 1000 + i),
+              use_icb, !gpu_selector, !gpu_selector);
           const auto elapsed = std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - started)
                                    .count();

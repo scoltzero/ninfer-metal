@@ -24,14 +24,6 @@ struct SelectorParams {
   float uniforms[7];
 };
 static_assert(sizeof(SelectorParams) == 68);
-struct SelectorPositionKeyHost {
-  U64 seed = 0, position = 0, purpose = 0;
-  U32 sample_top_k = 0;
-  float top_p = 1.0f;
-  float min_p = 0.0f;
-  U32 pad = 0;
-};
-static_assert(sizeof(SelectorPositionKeyHost) == 40);
 struct ContextGatherOffsetHost {
   U32 tokens = 0, width = 0, position = 0, ring_rows = 0;
   U32 dst_row_offset = 0, pad0 = 0, pad1 = 0, pad2 = 0;
@@ -1464,7 +1456,7 @@ public:
     U64 keyed_off = 0;
     if (sampling_contract == SamplingContract::PositionCoupledV1)
       keyed_off = e.dynamic(select, 9,
-                            std::vector<std::byte>(sizeof(SelectorPositionKeyHost)));
+                            std::vector<std::byte>(sizeof(SelectorPositionKey)));
     return keyed_off;
   }
   Profile compile(bool gpu_selector, U64 &out_keyed_offset) {
@@ -2215,7 +2207,7 @@ public:
       if (sampling_contract == SamplingContract::PositionCoupledV1) {
         out.selector_keys_offset = e.dynamic(
             select, 9,
-            std::vector<std::byte>(U64(B) * sizeof(SelectorPositionKeyHost)));
+            std::vector<std::byte>(U64(B) * sizeof(SelectorPositionKey)));
       }
     }
 
@@ -2399,11 +2391,13 @@ std::vector<QwenStageTiming> DFlashForward::profile_stages() {
   return timings;
 }
 DFlashPreparedProposal DFlashForward::prepare_propose(
-    U32 anchor, U32 context_tokens, U32 draft_tokens, float temperature,
-    U64 seed, bool use_icb, bool inspect_tensors, bool cpu_selector,
-    bool tokens_only, U32 sample_top_k, float top_p, float min_p) {
+    U32 anchor, U32 context_tokens, U32 draft_tokens,
+    const SamplingCouplingKey &sampling, bool use_icb, bool inspect_tensors,
+    bool cpu_selector, bool tokens_only) {
   auto &p = *impl_;
   const auto &c = p.config;
+  const float temperature = sampling.temperature;
+  const U64 seed = sampling.seed;
   if (anchor >= c.vocabulary_size || !context_tokens ||
       context_tokens > p.max_context || !draft_tokens || draft_tokens > 7 ||
       draft_tokens + 1 > c.block_size || !std::isfinite(temperature) ||
@@ -2426,14 +2420,14 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
   prep.context_tokens = context_tokens;
   prep.draft_tokens = draft_tokens;
   prep.width = width;
-  prep.temperature = temperature;
-  prep.seed = seed;
+  prep.sampling = sampling;
+  prep.sampling.contract = p.sampling_contract;
+  if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
+    prep.sampling.purpose = target_sampling_purpose;
+  }
   prep.inspect_tensors = inspect_tensors;
   prep.cpu_selector = cpu_selector;
   prep.tokens_only = tokens_only;
-  prep.sample_top_k = sample_top_k;
-  prep.top_p = top_p;
-  prep.min_p = min_p;
   auto &result = prep.partial;
   const U32 first = context_tokens >= c.sliding_window
                         ? context_tokens - c.sliding_window + 1
@@ -2561,14 +2555,8 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
       std::memcpy(fprof.parameter_data.data() + fprof.sampling_offset,
                   &selector_params, sizeof(selector_params));
       if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
-        const SelectorPositionKeyHost key{
-            .seed = seed,
-            .position = U64(context_tokens) + 1ULL,
-            .purpose = target_sampling_purpose,
-            .sample_top_k = sample_top_k,
-            .top_p = top_p,
-            .min_p = min_p,
-        };
+        const SelectorPositionKey key =
+            make_selector_position_key(prep.sampling, U64(context_tokens) + 1ULL);
         std::memcpy(fprof.parameter_data.data() + fp.keyed_sampling_offset,
                     &key, sizeof(key));
       }
@@ -2597,14 +2585,8 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
                 &selector_params, sizeof(selector_params));
   if (!cpu_selector &&
       p.sampling_contract == SamplingContract::PositionCoupledV1) {
-    const SelectorPositionKeyHost key{
-        .seed = seed,
-        .position = U64(context_tokens) + 1ULL,
-        .purpose = target_sampling_purpose,
-        .sample_top_k = sample_top_k,
-        .top_p = top_p,
-        .min_p = min_p,
-    };
+    const SelectorPositionKey key =
+        make_selector_position_key(prep.sampling, U64(context_tokens) + 1ULL);
     std::memcpy(profile.parameter_data.data() + p.keyed_sampling_offset, &key,
                 sizeof(key));
   }
@@ -2627,8 +2609,11 @@ DFlash2DraftResult DFlashForward::finish_propose(
   const U32 draft_tokens = prep.draft_tokens;
   const U32 anchor = prep.anchor;
   const U32 context_tokens = prep.context_tokens;
-  const float temperature = prep.temperature;
-  const U64 seed = prep.seed;
+  SamplingCouplingKey sampling_key = prep.sampling;
+  sampling_key.contract = p.sampling_contract;
+  if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
+    sampling_key.purpose = target_sampling_purpose;
+  }
   const bool inspect_tensors = prep.inspect_tensors;
   const bool cpu_selector = prep.cpu_selector;
   const bool tokens_only = prep.tokens_only && !inspect_tensors;
@@ -2687,10 +2672,9 @@ DFlash2DraftResult DFlashForward::finish_propose(
     }
     result.selection = select_candidate_path(
         anchor, result.candidate_rows, p.predecessor, p.successor,
-        c.vocabulary_size, c.selector_rank, temperature, seed,
+        c.vocabulary_size, c.selector_rank, sampling_key,
         U64(context_tokens) +
-            U64(p.sampling_contract == SamplingContract::PositionCoupledV1),
-        p.sampling_contract, prep.sample_top_k, prep.top_p, prep.min_p);
+            U64(p.sampling_contract == SamplingContract::PositionCoupledV1));
   } else {
     const auto read = [&](std::string_view name, U64 offset, U64 bytes) {
       result.host_read_bytes += bytes;
@@ -2727,10 +2711,9 @@ DFlash2DraftResult DFlashForward::finish_propose(
       }
       result.selection = select_candidate_path(
           anchor, result.candidate_rows, p.predecessor, p.successor,
-          c.vocabulary_size, c.selector_rank, temperature, seed,
+          c.vocabulary_size, c.selector_rank, sampling_key,
           U64(context_tokens) +
-              U64(p.sampling_contract == SamplingContract::PositionCoupledV1),
-          p.sampling_contract, prep.sample_top_k, prep.top_p, prep.min_p);
+              U64(p.sampling_contract == SamplingContract::PositionCoupledV1));
     } else if (tokens_only) {
       const auto tokens = read("selector_tokens", 4, U64(draft_tokens) * 4);
       result.selection.tokens.reserve(draft_tokens);
@@ -2784,15 +2767,13 @@ DFlash2DraftResult DFlashForward::finish_propose(
   return result;
 }
 DFlash2DraftResult DFlashForward::propose(U32 anchor, U32 context_tokens,
-                                          U32 draft_tokens, float temperature,
-                                          U64 seed, bool use_icb,
-                                          bool inspect_tensors,
-                                          bool cpu_selector, bool tokens_only,
-                                          U32 sample_top_k, float top_p,
-                                          float min_p) {
-  auto prep = prepare_propose(anchor, context_tokens, draft_tokens, temperature,
-                              seed, use_icb, inspect_tensors, cpu_selector,
-                              tokens_only, sample_top_k, top_p, min_p);
+                                          U32 draft_tokens,
+                                          const SamplingCouplingKey &sampling,
+                                          bool use_icb, bool inspect_tensors,
+                                          bool cpu_selector, bool tokens_only) {
+  auto prep =
+      prepare_propose(anchor, context_tokens, draft_tokens, sampling, use_icb,
+                      inspect_tensors, cpu_selector, tokens_only);
   return finish_propose(std::move(prep), false);
 }
 
@@ -2843,7 +2824,8 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
     if (sl.anchor >= c.vocabulary_size || !sl.context_tokens ||
         sl.context_tokens > sp.max_context || !sl.draft_tokens ||
         sl.draft_tokens > 7 || sl.draft_tokens + 1 > c.block_size ||
-        !std::isfinite(sl.temperature) || sl.temperature < 0)
+        !std::isfinite(sl.sampling.temperature) ||
+        sl.sampling.temperature < 0)
       throw std::invalid_argument("DFlash packed proposal request invalid");
 
     skey.slots.push_back(&sp);
@@ -3051,9 +3033,14 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
       const U32 groups = U32((U64(c.vocabulary_size) + selector_chunk * 32 - 1) /
                              (selector_chunk * 32));
       std::vector<SelectorParams> sp_arr(B);
-      std::vector<SelectorPositionKeyHost> keys_arr(B);
+      std::vector<SelectorPositionKey> keys_arr(B);
       for (U32 b = 0; b < B; ++b) {
         const auto &sl = slices[b];
+        SamplingCouplingKey sl_key = sl.sampling;
+        sl_key.contract = p.sampling_contract;
+        if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
+          sl_key.purpose = target_sampling_purpose;
+        }
         SelectorParams sp_b{.vocab = c.vocabulary_size,
                             .hidden = c.hidden_size,
                             .rank = c.selector_rank,
@@ -3063,20 +3050,14 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
                             .width = widths[b],
                             .anchor = sl.anchor,
                             .position = sl.context_tokens,
-                            .temperature = sl.temperature};
+                            .temperature = sl_key.temperature};
         for (U32 t = 0; t < sl.draft_tokens; ++t) {
-          sp_b.uniforms[t] = float(
-              candidate_selector_uniform(sl.seed, U64(sl.context_tokens) + t));
+          sp_b.uniforms[t] = float(candidate_selector_uniform(
+              sl_key.seed, U64(sl.context_tokens) + t));
         }
         sp_arr[b] = sp_b;
-        keys_arr[b] = SelectorPositionKeyHost{
-            .seed = sl.seed,
-            .position = U64(sl.context_tokens) + 1ULL,
-            .purpose = target_sampling_purpose,
-            .sample_top_k = sl.sample_top_k,
-            .top_p = sl.top_p,
-            .min_p = sl.min_p,
-        };
+        keys_arr[b] =
+            make_selector_position_key(sl_key, U64(sl.context_tokens) + 1ULL);
       }
       for (U64 off : entry.selector_params_offsets) {
         std::memcpy(prof.parameter_data.data() + off, sp_arr.data(),
@@ -3166,12 +3147,16 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
                 all_hidden[grow * c.hidden_size + f_i], row.projected_hidden[r]);
         res.candidate_rows.push_back(std::move(row));
       }
+      SamplingCouplingKey sl_key = sl.sampling;
+      sl_key.contract = p.sampling_contract;
+      if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
+        sl_key.purpose = target_sampling_purpose;
+      }
       res.selection = select_candidate_path(
           sl.anchor, res.candidate_rows, p.predecessor, p.successor,
-          c.vocabulary_size, c.selector_rank, sl.temperature, sl.seed,
+          c.vocabulary_size, c.selector_rank, sl_key,
           U64(sl.context_tokens) +
-              U64(p.sampling_contract == SamplingContract::PositionCoupledV1),
-          p.sampling_contract, sl.sample_top_k, sl.top_p, sl.min_p);
+              U64(p.sampling_contract == SamplingContract::PositionCoupledV1));
     }
   } else {
     const auto fb_raw =
@@ -3236,12 +3221,16 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
                       U64(c.selector_rank) * 4);
           res.candidate_rows.push_back(std::move(row));
         }
+        SamplingCouplingKey sl_key = sl.sampling;
+        sl_key.contract = p.sampling_contract;
+        if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
+          sl_key.purpose = target_sampling_purpose;
+        }
         res.selection = select_candidate_path(
             sl.anchor, res.candidate_rows, p.predecessor, p.successor,
-            c.vocabulary_size, c.selector_rank, sl.temperature, sl.seed,
+            c.vocabulary_size, c.selector_rank, sl_key,
             U64(sl.context_tokens) +
-                U64(p.sampling_contract == SamplingContract::PositionCoupledV1),
-            p.sampling_contract, sl.sample_top_k, sl.top_p, sl.min_p);
+                U64(p.sampling_contract == SamplingContract::PositionCoupledV1));
       } else if (sl.tokens_only) {
         res.selection.tokens.reserve(sl.draft_tokens);
         res.selection.steps.reserve(sl.draft_tokens);

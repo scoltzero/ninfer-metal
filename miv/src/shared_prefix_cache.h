@@ -432,6 +432,95 @@ public:
     return std::nullopt;
   }
 
+  static constexpr std::size_t kGlobalRecentPromptRingCap = 16U;
+  static constexpr std::size_t kGlobalRecentPromptMaxPages = 512U; // 32K tokens
+
+  // Session-independent global page-hash LCP detector across recent prompts.
+  // Finds the longest common page-aligned prefix (>= min_tokens, with 64 tokens
+  // per KV page) shared with ANY recent prompt in the ring buffer, then records
+  // `page_hashes` (up to the first 512 pages = 32K tokens) in the ring buffer.
+  [[nodiscard]] std::size_t
+  compute_global_prefix_anchor(std::span<const std::uint64_t> page_hashes,
+                               std::size_t min_tokens = 1024U) {
+    const std::size_t min_pages = (min_tokens + 63U) / 64U;
+    const std::size_t capped_len =
+        std::min<std::size_t>(page_hashes.size(), kGlobalRecentPromptMaxPages);
+    if (capped_len < min_pages || min_pages == 0U) {
+      return 0U;
+    }
+    const auto prefix_pages = page_hashes.first(capped_len);
+    std::size_t best_lcp_pages = 0U;
+    bool exact_present = false;
+    for (std::size_t i = 0U; i < global_recent_prompt_count_; ++i) {
+      const auto &cand = global_recent_prompts_[i].page_hashes;
+      const std::size_t lim = std::min<std::size_t>(cand.size(), capped_len);
+      std::size_t lcp = 0U;
+      while (lcp < lim && cand[lcp] == prefix_pages[lcp]) {
+        ++lcp;
+      }
+      if (lcp > best_lcp_pages) {
+        best_lcp_pages = lcp;
+      }
+      if (lcp == capped_len && cand.size() == capped_len) {
+        exact_present = true;
+      }
+    }
+    if (!exact_present) {
+      auto &dst = global_recent_prompts_[global_recent_prompt_cursor_];
+      dst.page_hashes.assign(prefix_pages.begin(), prefix_pages.end());
+      global_recent_prompt_cursor_ =
+          (global_recent_prompt_cursor_ + 1U) % kGlobalRecentPromptRingCap;
+      if (global_recent_prompt_count_ < kGlobalRecentPromptRingCap) {
+        ++global_recent_prompt_count_;
+      }
+    }
+    return (best_lcp_pages >= min_pages) ? (best_lcp_pages * 64U) : 0U;
+  }
+
+  [[nodiscard]] bool
+  has_shared_pinned_covering(std::string_view execution_identity,
+                             std::span<const std::uint32_t> prompt,
+                             std::span<const std::uint64_t> page_hashes,
+                             std::size_t anchor_tok) const noexcept {
+    if (anchor_tok == 0U || anchor_tok > prompt.size()) {
+      return false;
+    }
+    const std::size_t min_pages = anchor_tok / 64U;
+    for (const auto &e : entries_) {
+      if (!e.pinned || e.identity != execution_identity ||
+          e.tokens.size() < anchor_tok || e.tokens.size() > prompt.size()) {
+        continue;
+      }
+      if (e.page_hashes.size() >= min_pages &&
+          page_hashes.size() >= min_pages &&
+          !std::equal(e.page_hashes.begin(),
+                      e.page_hashes.begin() + std::ptrdiff_t(min_pages),
+                      page_hashes.begin())) {
+        continue;
+      }
+      if (std::equal(e.tokens.begin(), e.tokens.end(), prompt.begin())) {
+        return true;
+      }
+    }
+    for (const auto &c : cold_sessions_) {
+      if (!c.pinned || !cold_identity_matches(c, execution_identity) ||
+          c.tokens.size() < anchor_tok || c.tokens.size() > prompt.size()) {
+        continue;
+      }
+      if (c.page_hashes.size() >= min_pages &&
+          page_hashes.size() >= min_pages &&
+          !std::equal(c.page_hashes.begin(),
+                      c.page_hashes.begin() + std::ptrdiff_t(min_pages),
+                      page_hashes.begin())) {
+        continue;
+      }
+      if (std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   [[nodiscard]] std::uint64_t cached_bytes() const noexcept {
     return total_non_kv_bytes_ + total_unique_kv_bytes_;
   }
@@ -1594,6 +1683,11 @@ public:
     radix_root_ = RadixNode{};
     retained_kv_pages_.clear();
     session_states_.clear();
+    for (auto &rp : global_recent_prompts_) {
+      rp.page_hashes.clear();
+    }
+    global_recent_prompt_count_ = 0U;
+    global_recent_prompt_cursor_ = 0U;
     total_non_kv_bytes_ = 0;
     total_unique_kv_bytes_ = 0;
     if (count > 0) {
@@ -1633,6 +1727,11 @@ public:
     radix_root_ = RadixNode{};
     retained_kv_pages_.clear();
     session_states_.clear();
+    for (auto &rp : global_recent_prompts_) {
+      rp.page_hashes.clear();
+    }
+    global_recent_prompt_count_ = 0U;
+    global_recent_prompt_cursor_ = 0U;
     total_non_kv_bytes_ = 0;
     total_unique_kv_bytes_ = 0;
     if (count > 0) {
@@ -2560,6 +2659,13 @@ private:
   std::unordered_map<std::uint64_t, std::size_t> entry_index_by_id_;
   RadixNode radix_root_;
   SessionStateTable session_states_;
+  struct RecentPromptPages {
+    std::vector<std::uint64_t> page_hashes;
+  };
+  std::array<RecentPromptPages, kGlobalRecentPromptRingCap>
+      global_recent_prompts_{};
+  std::size_t global_recent_prompt_count_ = 0U;
+  std::size_t global_recent_prompt_cursor_ = 0U;
   HitTelemetry hit_telemetry_{};
 
   NvmeKvTier *nvme_tier_ = nullptr;

@@ -160,10 +160,8 @@ private:
     std::int32_t anchor_token, std::span<const CandidateRow> rows,
     std::span<const float> predecessor_codebook,
     std::span<const float> successor_codebook, std::uint32_t vocab_size,
-    std::uint32_t rank, float temperature, std::uint64_t seed,
-    std::uint64_t absolute_position,
-    SamplingContract contract = SamplingContract::LegacyRejectionV1,
-    std::uint32_t sample_top_k = 0U, float top_p = 1.0F, float min_p = 0.0F);
+    std::uint32_t rank, const SamplingCouplingKey &sampling,
+    std::uint64_t absolute_position);
 
 struct TargetDistribution {
   std::vector<float> probabilities;

@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstdio>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace omlx::m5::serve {
@@ -105,13 +106,6 @@ private:
 Hash128 hash_json_128(const OrderedJson &value) noexcept {
   DualHasher h;
   h.feed_json(value);
-  return h.finish();
-}
-
-Hash128 hash_string_128(std::string_view tag, std::string_view s) noexcept {
-  DualHasher h;
-  h.feed_bytes(tag);
-  h.feed_bytes(s);
   return h.finish();
 }
 
@@ -321,40 +315,6 @@ std::vector<PrefixCheckpointTarget> normalize_checkpoints(
   return merged;
 }
 
-std::pair<std::string, std::uint64_t> resolve_session_identity(
-    std::string_view model_id, const OrderedJson &normalized_tools,
-    const OrderedJson &normalized_messages, std::string explicit_session_id) {
-  if (!explicit_session_id.empty()) {
-    const Hash128 h = hash_string_128("sid", explicit_session_id);
-    return {std::move(explicit_session_id), h.lo};
-  }
-  DualHasher h;
-  h.feed_bytes("auto_session");
-  h.feed_bytes(model_id);
-  h.feed_json(normalized_tools);
-  if (normalized_messages.is_array()) {
-    bool saw_system = false;
-    bool saw_first_turn = false;
-    for (const auto &msg : normalized_messages) {
-      const std::string role = message_role(msg);
-      if (role == "system" && !saw_system) {
-        h.feed_bytes("sys");
-        h.feed_json(msg);
-        saw_system = true;
-      } else if (role != "system" && !saw_first_turn) {
-        h.feed_bytes("first");
-        h.feed_json(msg);
-        saw_first_turn = true;
-      }
-      if (saw_system && saw_first_turn) {
-        break;
-      }
-    }
-  }
-  const Hash128 digest = h.finish();
-  return {"auto_" + hex16(digest.lo), digest.lo};
-}
-
 bool template_kwargs_clear_history_thinking(const OrderedJson &kwargs) {
   if (!kwargs.is_object()) {
     return false;
@@ -383,6 +343,85 @@ std::vector<std::int32_t> to_int32_tokens(const std::vector<int> &src) {
 
 std::uint64_t hash_ordered_json_64(const OrderedJson &value) noexcept {
   return hash_json_128(value).lo;
+}
+
+std::uint64_t PromptPreparationCache::compute_system_tools_sig_hash(
+    const OrderedJson &normalized_messages,
+    const OrderedJson &normalized_tools,
+    bool suppress_thinking) noexcept {
+  DualHasher h;
+  h.feed_bytes("sys_tools_sig_v1");
+  if (normalized_messages.is_array()) {
+    for (const auto &msg : normalized_messages) {
+      const std::string role = message_role(msg);
+      if (role == "system" || role == "developer") {
+        h.feed_bytes(role);
+        if (msg.contains("content")) {
+          h.feed_json(msg.at("content"));
+        } else {
+          h.feed_u8(0);
+        }
+      } else {
+        break;
+      }
+    }
+  }
+  if (normalized_tools.is_array() && !normalized_tools.empty()) {
+    h.feed_json(normalized_tools);
+  } else {
+    h.feed_u8(0);
+  }
+  h.feed_u8(suppress_thinking ? 1U : 0U);
+  const std::uint64_t lo = h.finish().lo;
+  return lo != 0ULL ? lo : 1ULL;
+}
+
+std::pair<std::string, std::uint64_t>
+PromptPreparationCache::resolve_session_identity(
+    std::string_view model_id,
+    const OrderedJson &normalized_tools,
+    const OrderedJson &normalized_messages,
+    std::string explicit_session_id,
+    std::uint64_t system_tools_sig_hash,
+    RequestIntentKind intent_kind) {
+  (void)normalized_tools;
+  auto ensure_nonzero = [](std::uint64_t v) noexcept -> std::uint64_t {
+    return v != 0ULL ? v : 1ULL;
+  };
+  if (!explicit_session_id.empty()) {
+    DualHasher h;
+    h.feed_bytes("sid_v2");
+    h.feed_bytes(explicit_session_id);
+    h.feed_u64(system_tools_sig_hash);
+    h.feed_u8(static_cast<std::uint8_t>(intent_kind));
+    const std::uint64_t digest = ensure_nonzero(h.finish().lo);
+    std::string derived_id = std::move(explicit_session_id);
+    if (intent_kind == RequestIntentKind::StructuredClassifier) {
+      derived_id += "#classifier";
+    } else if (intent_kind == RequestIntentKind::BoundedAuxiliary) {
+      derived_id += "#aux";
+    }
+    return {std::move(derived_id), digest};
+  }
+
+  DualHasher h;
+  h.feed_bytes("auto_session_v2");
+  h.feed_bytes(model_id);
+  h.feed_u64(system_tools_sig_hash);
+  h.feed_u8(static_cast<std::uint8_t>(intent_kind));
+  if (intent_kind == RequestIntentKind::MainInteractive &&
+      normalized_messages.is_array()) {
+    for (const auto &msg : normalized_messages) {
+      const std::string role = message_role(msg);
+      if (role != "system" && role != "developer") {
+        h.feed_bytes("first");
+        h.feed_json(msg);
+        break;
+      }
+    }
+  }
+  const std::uint64_t digest = ensure_nonzero(h.finish().lo);
+  return {"auto_" + hex16(digest), digest};
 }
 
 PromptPreparationCache::PromptPreparationCache(
@@ -560,7 +599,8 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
     const OrderedJson &template_kwargs,
     std::span<const std::size_t> explicit_cache_control_msg_indices,
     bool tools_pinned, bool system_pinned, std::string explicit_session_id,
-    const std::function<bool()> &is_cancelled) {
+    const std::function<bool()> &is_cancelled,
+    RequestIntentKind intent_kind) {
   check_cancelled(is_cancelled);
 
   // Deduplicate & cap explicit cache_control message indices (max 4, preserving ascending order).
@@ -627,9 +667,21 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
   }
   full_hasher.feed_u8(tools_pinned ? 1U : 0U);
   full_hasher.feed_u8(system_pinned ? 1U : 0U);
-  full_hasher.feed_bytes(explicit_session_id);
   const Hash128 full_digest = full_hasher.finish();
   const L1Key l1_key{.lo = full_digest.lo, .hi = full_digest.hi};
+
+  const bool suppress_thinking =
+      (intent_kind == RequestIntentKind::StructuredClassifier) ||
+      (template_kwargs.is_object() &&
+       template_kwargs.contains("enable_thinking") &&
+       template_kwargs.at("enable_thinking").is_boolean() &&
+       !template_kwargs.at("enable_thinking").get<bool>());
+  const std::uint64_t system_tools_sig_hash = compute_system_tools_sig_hash(
+      normalized_messages, normalized_tools, suppress_thinking);
+
+  auto [session_id, session_id_hash] = resolve_session_identity(
+      model_id, normalized_tools, normalized_messages,
+      std::move(explicit_session_id), system_tools_sig_hash, intent_kind);
 
   const auto now = std::chrono::steady_clock::now();
 
@@ -641,16 +693,16 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
       if (now - it->second->stored_at <= l1_ttl_) {
         l1_lru_.splice(l1_lru_.begin(), l1_lru_, it->second);
         l1_hits_.fetch_add(1U, std::memory_order_relaxed);
-        return it->second->plan;
+        PreparedPromptPlan cached_plan = it->second->plan;
+        cached_plan.system_tools_sig_hash = system_tools_sig_hash;
+        cached_plan.session_id = std::move(session_id);
+        cached_plan.session_id_hash = session_id_hash;
+        return cached_plan;
       }
       l1_lru_.erase(it->second);
       l1_index_.erase(it);
     }
   }
-
-  auto [session_id, session_id_hash] = resolve_session_identity(
-      model_id, normalized_tools, normalized_messages,
-      std::move(explicit_session_id));
 
   auto store_l1_and_l2 =
       [&](const PreparedPromptPlan &plan,
@@ -861,6 +913,7 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
 
         PreparedPromptPlan plan;
         plan.full_request_hash = full_digest.lo;
+        plan.system_tools_sig_hash = system_tools_sig_hash;
         plan.session_id_hash = session_id_hash;
         plan.session_id = std::move(session_id);
         plan.prompt_tokens = std::make_shared<const std::vector<std::int32_t>>(
@@ -908,11 +961,95 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
   const std::size_t scan_limit =
       history_byte_end.value_or(rendered.prompt_text.size());
 
-  // 2. Locate system_tools_byte_end (initial <|im_start|>system...<|im_end|>\n).
-  const std::optional<std::size_t> system_tools_byte_end =
+  // 2. Locate system_tools_byte_end:
+  //    Fast path: ChatML <|im_start|>system...<|im_end|>\n.
+  //    Fallback: Template-agnostic prefix render for Gemma-4, Llama-3, Mistral,
+  //    or custom Jinja templates when tools or leading system/developer exist.
+  const std::optional<std::size_t> chatml_system_byte_end =
       find_system_tools_byte_end(rendered.prompt_text, scan_limit,
                                  tmpl.metadata().bos_token,
                                  rendered.literal_spans);
+  std::optional<std::size_t> system_tools_byte_end = chatml_system_byte_end;
+  if (!system_tools_byte_end.has_value()) {
+    const bool has_tools =
+        normalized_tools.is_array() && !normalized_tools.empty();
+    std::size_t sys_k = 0U;
+    while (sys_k < msg_count) {
+      const std::string role = message_role(normalized_messages[sys_k]);
+      if (role == "system" || role == "developer") {
+        ++sys_k;
+      } else {
+        break;
+      }
+    }
+    if (has_tools || sys_k > 0U) {
+      if (sys_k == msg_count) {
+        if (history_byte_end.has_value() && *history_byte_end > 0U) {
+          system_tools_byte_end = *history_byte_end;
+        }
+      } else {
+        OrderedJson sys_slice = OrderedJson::array();
+        for (std::size_t i = 0U; i < sys_k; ++i) {
+          sys_slice.push_back(normalized_messages[i]);
+        }
+        try {
+          const ChatRenderResult sys_rendered = tmpl.render_ordered(
+              sys_slice, normalized_tools, template_kwargs,
+              /*add_generation_prompt=*/false);
+          if (!sys_rendered.prompt_text.empty() &&
+              sys_rendered.prompt_text.size() <= scan_limit &&
+              rendered.prompt_text.starts_with(sys_rendered.prompt_text)) {
+            system_tools_byte_end = sys_rendered.prompt_text.size();
+          }
+        } catch (...) {
+        }
+
+        if (!system_tools_byte_end.has_value()) {
+          static constexpr std::string_view kSysProbe =
+              "__MIV_SYS_PROBE_ANCHOR__";
+          OrderedJson probe_msgs = std::move(sys_slice);
+          probe_msgs.push_back(OrderedJson{
+              {"role", "user"},
+              {"content", std::string(kSysProbe)},
+          });
+          try {
+            const ChatRenderResult probe = tmpl.render_ordered(
+                probe_msgs, normalized_tools, template_kwargs,
+                /*add_generation_prompt=*/false);
+            const std::size_t marker_pos = probe.prompt_text.find(kSysProbe);
+            bool has_real_prefix = (sys_k > 0U);
+            if (!has_real_prefix && has_tools &&
+                marker_pos != std::string::npos) {
+              const ChatRenderResult probe_no_tools = tmpl.render_ordered(
+                  probe_msgs, OrderedJson(), template_kwargs,
+                  /*add_generation_prompt=*/false);
+              const std::size_t no_tools_pos =
+                  probe_no_tools.prompt_text.find(kSysProbe);
+              has_real_prefix =
+                  (no_tools_pos != marker_pos) ||
+                  (probe.prompt_text.substr(0U, marker_pos) !=
+                   probe_no_tools.prompt_text.substr(
+                       0U, std::min(no_tools_pos,
+                                    probe_no_tools.prompt_text.size())));
+            }
+            if (has_real_prefix && marker_pos != std::string::npos &&
+                marker_pos > 0U) {
+              const std::size_t max_cmp = std::min(marker_pos, scan_limit);
+              std::size_t common = 0U;
+              while (common < max_cmp &&
+                     rendered.prompt_text[common] == probe.prompt_text[common]) {
+                ++common;
+              }
+              if (common > 0U) {
+                system_tools_byte_end = common;
+              }
+            }
+          } catch (...) {
+          }
+        }
+      }
+    }
+  }
 
   // 3. Collect all byte boundaries for a SINGLE encode_with_boundaries pass.
   struct PendingBoundary {
@@ -940,7 +1077,7 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
     const auto turn_ends = collect_turn_end_offsets(
         rendered.prompt_text, scan_limit, rendered.literal_spans);
     const auto mapping = build_logical_turn_mapping(
-        normalized_messages, system_tools_byte_end.has_value());
+        normalized_messages, chatml_system_byte_end.has_value());
     const bool turns_match = (turn_ends.size() == mapping.total_turns);
     for (const std::size_t msg_idx : explicit_indices) {
       std::size_t byte_off = 0;
@@ -1055,6 +1192,7 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
 
   PreparedPromptPlan plan;
   plan.full_request_hash = full_digest.lo;
+  plan.system_tools_sig_hash = system_tools_sig_hash;
   plan.session_id_hash = session_id_hash;
   plan.session_id = std::move(session_id);
   plan.prompt_tokens = std::make_shared<const std::vector<std::int32_t>>(

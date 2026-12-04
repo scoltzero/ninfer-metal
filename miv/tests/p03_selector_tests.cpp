@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "omlx_m5/position_sampling.h"
 #include "omlx_m5/quantization.h"
 
 using namespace omlx::m5;
@@ -144,15 +145,6 @@ void check_ties(const std::filesystem::path &libraries, U32 vocabulary) {
     }
   }
 }
-struct SelectorPositionKey {
-  U64 seed, position, purpose;
-  U32 sample_top_k = 0;
-  float top_p = 1.0F;
-  float min_p = 0.0F;
-  U32 pad = 0;
-};
-static_assert(sizeof(SelectorPositionKey) == 40);
-
 void check_topk16_unaligned(const std::filesystem::path &libraries,
                             U32 vocabulary) {
   constexpr U32 rows = 8, top_k = 16, batch = 2;
@@ -362,6 +354,81 @@ void check_finish_sentinels(const std::filesystem::path &libraries) {
       for (float temp : {0.0F, 0.8F}) {
         run_variant(position, batched, temp, 0U);
         run_variant(position, batched, temp, 0xffffffffU);
+      }
+    }
+  }
+
+  // Verify PositionCoupledV1 sample_top_k == 1 greedy argmax and filtered
+  // support probabilities (top_k / top_p / min_p) in row_probs.
+  {
+    SelectorParams p0{.vocab = vocab,
+                      .hidden = 0,
+                      .rank = rank,
+                      .top_k = top_k,
+                      .width = width,
+                      .anchor = 0U,
+                      .temperature = 1.5F};
+    const auto p_raw = std::as_bytes(std::span(&p0, 1));
+    const std::vector<std::byte> p_bytes(p_raw.begin(), p_raw.end());
+
+    const auto run_key = [&](const SamplingCouplingKey &ckey) {
+      const SelectorPositionKey skey = make_selector_position_key(ckey, 10ULL);
+      const auto k_raw = std::as_bytes(std::span(&skey, 1));
+      const std::vector<std::byte> k_bytes(k_raw.begin(), k_raw.end());
+      Encoder enc(context, libraries, width,
+                  "p03.coupled.filter." + std::to_string(ckey.top_k) + "." +
+                      std::to_string(int(ckey.min_p * 100.0F)));
+      auto &d = enc.emit("dflash_forward", "omlx_m5_selector_finish_position",
+                         {.width = 1024ULL, .height = 1ULL}, {.width = 1024ULL},
+                         {ref(ids), ref(unary), ref(proj), ref(pred), ref(succ),
+                          ref(selected), ref(probs), ref(fallback)});
+      enc.dynamic(d, 8, p_bytes);
+      enc.dynamic(d, 9, k_bytes);
+      auto prof = enc.finish();
+      const std::array call{MetalCommandInvocation{
+          .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+      static_cast<void>(context.execute_batch(call));
+      const auto sel_raw = selected.read(0, width * 4ULL);
+      const auto pr_raw = probs.read(0, U64(width) * top_k * 4ULL);
+      std::vector<U32> sel(width);
+      std::vector<float> pr(U64(width) * top_k);
+      std::memcpy(sel.data(), sel_raw.data(), sel_raw.size());
+      std::memcpy(pr.data(), pr_raw.data(), pr_raw.size());
+      return std::pair{std::move(sel), std::move(pr)};
+    };
+
+    // sample_top_k == 1 at T=1.5 must deterministically pick argmax (token 3)
+    // with one-hot row_probs.
+    const auto [sel_k1, pr_k1] = run_key(SamplingCouplingKey{
+        .seed = 999ULL, .temperature = 1.5F, .top_k = 1U});
+    for (U32 r = 1; r < width; ++r) {
+      if (sel_k1[r] != 3U) {
+        throw std::runtime_error("PositionCoupledV1 sample_top_k=1 not greedy");
+      }
+      for (U32 c = 0; c < top_k; ++c) {
+        const float expected_p = (c == 3U) ? 1.0F : 0.0F;
+        if (std::abs(pr_k1[U64(r) * top_k + c] - expected_p) > 1e-6F) {
+          throw std::runtime_error("PositionCoupledV1 sample_top_k=1 row_probs not one-hot");
+        }
+      }
+    }
+
+    // sample_top_k == 2 must zero out lower candidates (tokens 0 and 1) and
+    // renormalize tokens 2 and 3 to sum to 1.0.
+    const auto [sel_k2, pr_k2] = run_key(SamplingCouplingKey{
+        .seed = 999ULL, .temperature = 1.5F, .top_k = 2U});
+    for (U32 r = 1; r < width; ++r) {
+      if (sel_k2[r] != 2U && sel_k2[r] != 3U) {
+        throw std::runtime_error("PositionCoupledV1 sample_top_k=2 picked truncated token");
+      }
+      if (pr_k2[U64(r) * top_k + 0U] != 0.0F ||
+          pr_k2[U64(r) * top_k + 1U] != 0.0F) {
+        throw std::runtime_error("PositionCoupledV1 sample_top_k=2 leaked non-zero prob");
+      }
+      const float sum23 =
+          pr_k2[U64(r) * top_k + 2U] + pr_k2[U64(r) * top_k + 3U];
+      if (std::abs(sum23 - 1.0F) > 1e-5F) {
+        throw std::runtime_error("PositionCoupledV1 sample_top_k=2 probs not normalized");
       }
     }
   }

@@ -17,14 +17,10 @@ struct DFlashPreparedProposal {
   std::uint32_t context_tokens = 0;
   std::uint32_t draft_tokens = 0;
   std::uint32_t width = 0;
-  float temperature = 0.0f;
-  std::uint64_t seed = 0;
+  SamplingCouplingKey sampling;
   bool inspect_tensors = false;
   bool cpu_selector = false;
   bool tokens_only = false;
-  std::uint32_t sample_top_k = 0;
-  float top_p = 1.0f;
-  float min_p = 0.0f;
 };
 
 class DFlashForward;
@@ -34,12 +30,8 @@ struct DFlashPackedSlotSlice {
   std::uint32_t anchor = 0;
   std::uint32_t context_tokens = 0;
   std::uint32_t draft_tokens = 0;
-  float temperature = 0.0f;
-  std::uint64_t seed = 0;
+  SamplingCouplingKey sampling;
   bool tokens_only = false;
-  std::uint32_t sample_top_k = 0;
-  float top_p = 1.0f;
-  float min_p = 0.0f;
 };
 
 struct DFlashPackedBatchResult {
@@ -66,18 +58,15 @@ public:
   ~DFlashForward();
   [[nodiscard]] DFlash2DraftResult
   propose(std::uint32_t anchor, std::uint32_t context_tokens,
-          std::uint32_t draft_tokens, float temperature, std::uint64_t seed,
+          std::uint32_t draft_tokens, const SamplingCouplingKey &sampling,
           bool use_icb = true, bool inspect_tensors = false,
-          bool cpu_selector = false, bool tokens_only = false,
-          std::uint32_t sample_top_k = 0, float top_p = 1.0f,
-          float min_p = 0.0f);
+          bool cpu_selector = false, bool tokens_only = false);
   [[nodiscard]] DFlashPreparedProposal
   prepare_propose(std::uint32_t anchor, std::uint32_t context_tokens,
-                  std::uint32_t draft_tokens, float temperature,
-                  std::uint64_t seed, bool use_icb = true,
+                  std::uint32_t draft_tokens,
+                  const SamplingCouplingKey &sampling, bool use_icb = true,
                   bool inspect_tensors = false, bool cpu_selector = false,
-                  bool tokens_only = false, std::uint32_t sample_top_k = 0,
-                  float top_p = 1.0f, float min_p = 0.0f);
+                  bool tokens_only = false);
   [[nodiscard]] DFlash2DraftResult
   finish_propose(DFlashPreparedProposal &&prepared, bool already_executed,
                  MetalSubmission batched_submission = {});

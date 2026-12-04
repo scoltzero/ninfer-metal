@@ -2,6 +2,7 @@
 
 #include "omlx_m5/vocab.h"
 #include "serve/output_parser.h"
+#include "serve/request_intent.h"
 
 #include <algorithm>
 #include <atomic>
@@ -9,11 +10,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -65,6 +68,22 @@ std::string to_lower_ascii(std::string_view input) {
     }
   }
   return out;
+}
+
+std::string trim_and_lower_ascii(std::string_view sv) {
+  std::size_t start = 0;
+  while (start < sv.size() &&
+         (sv[start] == ' ' || sv[start] == '\t' || sv[start] == '\r' ||
+          sv[start] == '\n')) {
+    ++start;
+  }
+  std::size_t end = sv.size();
+  while (end > start &&
+         (sv[end - 1] == ' ' || sv[end - 1] == '\t' || sv[end - 1] == '\r' ||
+          sv[end - 1] == '\n')) {
+    --end;
+  }
+  return to_lower_ascii(sv.substr(start, end - start));
 }
 
 void write_json_response(httplib::Response &res, int status,
@@ -126,36 +145,6 @@ std::string message_role_of(const OrderedJson &msg) {
     return {};
   }
   return it->get<std::string>();
-}
-
-void apply_generation_defaults(OrderedJson &body,
-                               const nlohmann::json &defaults,
-                               const ChatTemplate *chat_template = nullptr) {
-  if (defaults.is_object()) {
-    for (const auto &item : defaults.items()) {
-      if (!body.contains(item.key()) || body.at(item.key()).is_null()) {
-        body[item.key()] = OrderedJson::parse(item.value().dump());
-      }
-    }
-  }
-  if (chat_template != nullptr &&
-      (!body.contains("temperature") || body.at("temperature").is_null())) {
-    const auto &model_defaults =
-        chat_template->metadata().generation_sampling_defaults;
-    if (model_defaults.is_object() && !model_defaults.empty()) {
-      const bool caller_has_positive_min_p =
-          body.contains("min_p") && body.at("min_p").is_number() &&
-          body.at("min_p").get<double>() > 0.0;
-      for (const auto &item : model_defaults.items()) {
-        if (item.key() == "top_k" && caller_has_positive_min_p) {
-          continue;
-        }
-        if (!body.contains(item.key()) || body.at(item.key()).is_null()) {
-          body[item.key()] = OrderedJson::parse(item.value().dump());
-        }
-      }
-    }
-  }
 }
 
 struct ResolvedSampling {
@@ -410,7 +399,13 @@ ParsedTextFormat parse_responses_text_format(const OrderedJson &body,
     }
     bool strict = false;
     if (const auto strict_it = fmt_it->find("strict");
-        strict_it != fmt_it->end() && strict_it->is_boolean()) {
+        strict_it != fmt_it->end() && !strict_it->is_null()) {
+      if (!strict_it->is_boolean()) {
+        throw ResponsesHttpError(
+            400, "text.format.strict must be a boolean",
+            "invalid_request_error", "invalid_response_format",
+            "text.format.strict");
+      }
       strict = strict_it->get<bool>();
     }
     if (strict && policy == StrictJsonSchemaPolicy::Reject) {
@@ -424,6 +419,9 @@ ParsedTextFormat parse_responses_text_format(const OrderedJson &body,
     }
     out.best_effort_json = true;
     out.json_schema_hint = schema_it->dump();
+    if (out.json_schema_hint.size() > 2048U) {
+      out.json_schema_hint.resize(2048U);
+    }
     return out;
   }
 
@@ -881,6 +879,13 @@ NormalizedResponsesInput normalize_responses_input(
           asst["reasoning_content"] = item.at("reasoning_content");
         }
       } else {
+        if (role == "system") {
+          text = strip_client_budget_markers(
+              strip_leading_billing_header_line(text));
+          if (is_ascii_whitespace_only(text)) {
+            continue;
+          }
+        }
         flush_pending_assistant();
         OrderedJson msg = OrderedJson::object();
         msg["role"] = std::move(role);
@@ -932,34 +937,6 @@ OrderedJson prepend_instructions_to_messages(
   return out;
 }
 
-void append_best_effort_json_suffix(OrderedJson &messages,
-                                    const ParsedTextFormat &fmt) {
-  if (!fmt.best_effort_json || !messages.is_array() || messages.empty()) {
-    return;
-  }
-  // Only append to the trailing active user turn so SharedPinned system+tools
-  // and historical PreGenHistory prefix caches remain 100% untouched.
-  for (std::size_t idx = messages.size(); idx > 0U; --idx) {
-    auto &msg = messages[idx - 1U];
-    if (message_role_of(msg) == "user" && msg.contains("content") &&
-        msg.at("content").is_string()) {
-      std::string text = msg.at("content").get<std::string>();
-      const std::string lower = to_lower_ascii(text);
-      if (fmt.json_schema_hint.empty()) {
-        if (lower.find("json") == std::string::npos) {
-          text += "\n\nRespond with a valid JSON object only.";
-          msg["content"] = std::move(text);
-        }
-      } else {
-        text += "\n\nRespond with a valid JSON object matching this schema: " +
-                fmt.json_schema_hint;
-        msg["content"] = std::move(text);
-      }
-      return;
-    }
-  }
-}
-
 struct ReasoningResolution {
   OrderedJson template_kwargs = OrderedJson::object();
   std::optional<std::string> requested_effort;
@@ -983,9 +960,12 @@ std::optional<ThinkingBudget> build_thinking_budget(
   }
   tb.end_token_ids = {static_cast<std::int32_t>(*end_id)};
   const auto force_ids = tok.encode("\n</think>\n\n");
-  tb.force_token_ids.reserve(force_ids.size());
-  for (const int id : force_ids) {
-    tb.force_token_ids.push_back(static_cast<std::int32_t>(id));
+  if (std::find(force_ids.begin(), force_ids.end(), *end_id) !=
+      force_ids.end()) {
+    tb.force_token_ids.reserve(force_ids.size());
+    for (const int id : force_ids) {
+      tb.force_token_ids.push_back(static_cast<std::int32_t>(id));
+    }
   }
   return tb;
 }
@@ -1042,24 +1022,34 @@ std::optional<std::int32_t> compute_scaled_responses_effort_budget(
   return scaled > 0 ? std::optional<std::int32_t>(scaled) : std::nullopt;
 }
 
-ReasoningResolution resolve_responses_reasoning(const OrderedJson &body,
-                                                const ModelInstance &target) {
+ReasoningResolution resolve_responses_reasoning(
+    const OrderedJson &body, const ThinkingCapabilities &caps,
+    bool caller_had_thinking_budget) {
   ReasoningResolution out;
   out.template_kwargs["preserve_thinking"] = true;
   out.template_kwargs["clear_thinking"] = false;
 
+  auto parse_nonneg_budget = [&](const OrderedJson &val,
+                                 const char *param_name) {
+    if (!val.is_number_integer()) {
+      throw ResponsesHttpError(400,
+                               std::string(param_name) + " must be an integer",
+                               "invalid_request_error", std::nullopt,
+                               param_name);
+    }
+    const auto v = val.get<std::int64_t>();
+    if (v < 0) {
+      throw ResponsesHttpError(400, std::string(param_name) + " must be >= 0",
+                               "invalid_request_error", std::nullopt,
+                               param_name);
+    }
+    out.explicit_budget_tokens = static_cast<std::int32_t>(
+        std::min<std::int64_t>(v, std::numeric_limits<std::int32_t>::max()));
+  };
+
   if (const auto tb_it = body.find("thinking_budget");
       tb_it != body.end() && !tb_it->is_null()) {
-    if (!tb_it->is_number_integer()) {
-      throw ResponsesHttpError(400, "thinking_budget must be an integer",
-                               "invalid_request_error", std::nullopt,
-                               "thinking_budget");
-    }
-    const auto v = tb_it->get<std::int64_t>();
-    if (v >= 0) {
-      out.explicit_budget_tokens = static_cast<std::int32_t>(
-          std::min<std::int64_t>(v, std::numeric_limits<std::int32_t>::max()));
-    }
+    parse_nonneg_budget(*tb_it, "thinking_budget");
   }
 
   if (const auto kw_it = body.find("chat_template_kwargs");
@@ -1074,7 +1064,50 @@ ReasoningResolution resolve_responses_reasoning(const OrderedJson &body,
     }
   }
 
-  std::optional<std::string> effort;
+  if (const auto th_it = body.find("thinking");
+      th_it != body.end() && !th_it->is_null()) {
+    if (!th_it->is_object()) {
+      throw ResponsesHttpError(400, "thinking must be an object",
+                               "invalid_request_error", std::nullopt,
+                               "thinking");
+    }
+    if (const auto type_it = th_it->find("type");
+        type_it != th_it->end() && !type_it->is_null()) {
+      if (!type_it->is_string()) {
+        throw ResponsesHttpError(400, "thinking.type must be a string",
+                                 "invalid_request_error", std::nullopt,
+                                 "thinking.type");
+      }
+      const std::string ttype =
+          trim_and_lower_ascii(type_it->get_ref<const std::string &>());
+      if (ttype == "enabled" || ttype == "adaptive") {
+        out.template_kwargs["enable_thinking"] = true;
+        if (const auto bt_it = th_it->find("budget_tokens");
+            bt_it != th_it->end() && !bt_it->is_null()) {
+          parse_nonneg_budget(*bt_it, "thinking.budget_tokens");
+          caller_had_thinking_budget = true;
+        }
+      } else if (ttype == "disabled") {
+        out.template_kwargs["enable_thinking"] = false;
+      }
+    } else if (const auto bt_it = th_it->find("budget_tokens");
+               bt_it != th_it->end() && !bt_it->is_null()) {
+      parse_nonneg_budget(*bt_it, "thinking.budget_tokens");
+      caller_had_thinking_budget = true;
+    }
+  }
+
+  if (const auto et_it = body.find("enable_thinking");
+      et_it != body.end() && !et_it->is_null()) {
+    if (!et_it->is_boolean()) {
+      throw ResponsesHttpError(400, "enable_thinking must be a boolean",
+                               "invalid_request_error", std::nullopt,
+                               "enable_thinking");
+    }
+    out.template_kwargs["enable_thinking"] = et_it->get<bool>();
+  }
+
+  bool has_top_reasoning_effort = false;
   if (const auto r_it = body.find("reasoning");
       r_it != body.end() && !r_it->is_null()) {
     if (!r_it->is_object()) {
@@ -1089,59 +1122,137 @@ ReasoningResolution resolve_responses_reasoning(const OrderedJson &body,
                                  "invalid_request_error", std::nullopt,
                                  "reasoning.effort");
       }
-      effort = to_lower_ascii(e_it->get_ref<const std::string &>());
+      out.template_kwargs["reasoning_effort"] = e_it->get<std::string>();
+      has_top_reasoning_effort = true;
     }
     if (const auto bt_it = r_it->find("budget_tokens");
-        bt_it != r_it->end() && !bt_it->is_null() && bt_it->is_number_integer()) {
-      const auto v = bt_it->get<std::int64_t>();
-      if (v >= 0) {
-        out.explicit_budget_tokens = static_cast<std::int32_t>(
-            std::min<std::int64_t>(v, std::numeric_limits<std::int32_t>::max()));
-      }
+        bt_it != r_it->end() && !bt_it->is_null()) {
+      parse_nonneg_budget(*bt_it, "reasoning.budget_tokens");
+      caller_had_thinking_budget = true;
+    } else if (const auto mt_it = r_it->find("max_tokens");
+               mt_it != r_it->end() && !mt_it->is_null()) {
+      parse_nonneg_budget(*mt_it, "reasoning.max_tokens");
+      caller_had_thinking_budget = true;
     }
-  } else if (const auto re_it = body.find("reasoning_effort");
-             re_it != body.end() && re_it->is_string()) {
-    effort = to_lower_ascii(re_it->get_ref<const std::string &>());
+  }
+  if (!has_top_reasoning_effort) {
+    if (const auto re_it = body.find("reasoning_effort");
+        re_it != body.end() && !re_it->is_null()) {
+      if (!re_it->is_string()) {
+        throw ResponsesHttpError(400, "reasoning_effort must be a string",
+                                 "invalid_request_error", std::nullopt,
+                                 "reasoning_effort");
+      }
+      out.template_kwargs["reasoning_effort"] = re_it->get<std::string>();
+    }
   }
 
-  out.requested_effort = effort;
-  const auto &caps = target.chat_template->metadata().thinking;
-  if (!effort.has_value() || !caps.supported) {
+  const bool thinking_explicitly_disabled =
+      out.template_kwargs.contains("enable_thinking") &&
+      out.template_kwargs.at("enable_thinking").is_boolean() &&
+      !out.template_kwargs.at("enable_thinking").get<bool>();
+  if (thinking_explicitly_disabled && !caller_had_thinking_budget) {
+    out.explicit_budget_tokens.reset();
+  }
+
+  const auto eff_it = out.template_kwargs.find("reasoning_effort");
+  if (eff_it == out.template_kwargs.end()) {
     return out;
   }
-
-  if (*effort == "none" || *effort == "off" || *effort == "disabled") {
+  if (eff_it->is_null() || !eff_it->is_string()) {
+    out.template_kwargs.erase("reasoning_effort");
+    return out;
+  }
+  const std::string raw =
+      trim_and_lower_ascii(eff_it->get_ref<const std::string &>());
+  if (raw.empty()) {
+    out.template_kwargs.erase("reasoning_effort");
+    return out;
+  }
+  if (raw == "none" || raw == "off" || raw == "disabled") {
     out.template_kwargs["enable_thinking"] = false;
+    out.template_kwargs.erase("reasoning_effort");
+    out.requested_effort.reset();
+    if (!caller_had_thinking_budget) {
+      out.explicit_budget_tokens.reset();
+    }
+    return out;
+  }
+  if (thinking_explicitly_disabled) {
+    out.template_kwargs.erase("reasoning_effort");
     out.requested_effort.reset();
     return out;
   }
 
-  out.template_kwargs["enable_thinking"] = true;
-
-  if (caps.mode == ThinkingControlMode::TemplateNative &&
-      caps.reasoning_effort.supported) {
-    auto has_level = [&](std::string_view lvl) {
-      return std::find(caps.reasoning_effort.levels.begin(),
-                       caps.reasoning_effort.levels.end(),
-                       lvl) != caps.reasoning_effort.levels.end();
-    };
-    std::string mapped = *effort;
-    if (!has_level(mapped)) {
-      if ((mapped == "minimal" || mapped == "low") && has_level("low")) {
-        mapped = "low";
-      } else if ((mapped == "high" || mapped == "max" || mapped == "xhigh") &&
-                 has_level("xhigh")) {
-        mapped = "xhigh";
-      } else if ((mapped == "xhigh" || mapped == "max") && has_level("high")) {
-        mapped = "high";
-      } else if (!caps.reasoning_effort.default_level.empty()) {
-        mapped = caps.reasoning_effort.default_level;
-      }
+  out.requested_effort = raw;
+  if (!caps.supported) {
+    out.template_kwargs.erase("reasoning_effort");
+    return out;
+  }
+  if (caps.mode == ThinkingControlMode::BudgetSynthesized) {
+    if (!out.template_kwargs.contains("enable_thinking") &&
+        !caps.default_enabled) {
+      out.template_kwargs["enable_thinking"] = true;
     }
-    out.template_kwargs["reasoning_effort"] = mapped;
+    out.template_kwargs.erase("reasoning_effort");
     return out;
   }
 
+  out.template_kwargs["enable_thinking"] = true;
+  if (!caps.reasoning_effort.supported) {
+    out.template_kwargs.erase("reasoning_effort");
+    return out;
+  }
+
+  const auto &levels = caps.reasoning_effort.levels;
+  if (levels.empty()) {
+    out.template_kwargs["reasoning_effort"] = raw;
+    return out;
+  }
+  const auto has_level = [&](std::string_view lvl) {
+    return std::find(levels.begin(), levels.end(), lvl) != levels.end();
+  };
+  if (has_level(raw)) {
+    out.template_kwargs["reasoning_effort"] = raw;
+    return out;
+  }
+  const auto lowest_active_level = [&]() -> const std::string & {
+    for (const auto &lvl : levels) {
+      if (lvl != "none" && lvl != "off") {
+        return lvl;
+      }
+    }
+    return levels.front();
+  };
+  if (raw == "minimal" || raw == "low") {
+    out.template_kwargs["reasoning_effort"] = lowest_active_level();
+    return out;
+  }
+  if (raw == "high") {
+    if (has_level("xhigh")) {
+      out.template_kwargs["reasoning_effort"] = "xhigh";
+    } else if (has_level("max")) {
+      out.template_kwargs["reasoning_effort"] = "max";
+    } else if (has_level("medium")) {
+      out.template_kwargs["reasoning_effort"] = "medium";
+    } else {
+      out.template_kwargs["reasoning_effort"] = levels.back();
+    }
+    return out;
+  }
+  if (raw == "max" || raw == "ultra" || raw == "xhigh") {
+    out.template_kwargs["reasoning_effort"] = levels.back();
+    return out;
+  }
+  if ((raw == "med" || raw == "auto") && has_level("medium")) {
+    out.template_kwargs["reasoning_effort"] = "medium";
+    return out;
+  }
+  if (!caps.reasoning_effort.default_level.empty()) {
+    out.template_kwargs["reasoning_effort"] = caps.reasoning_effort.default_level;
+  } else {
+    out.template_kwargs.erase("reasoning_effort");
+  }
   return out;
 }
 
@@ -1214,6 +1325,7 @@ struct PreparedResponsesRequest {
   std::shared_ptr<ModelInstance> target;
   std::string requested_model;
   std::optional<std::string> instructions;
+  std::optional<std::string> wire_instructions;
   std::optional<std::string> previous_response_id;
   std::shared_ptr<const StoredResponseRecord> parent_record;
   bool store = true;
@@ -1224,7 +1336,9 @@ struct PreparedResponsesRequest {
   NormalizedToolsResult tools;
   ParsedTextFormat text_format;
   ResolvedSampling sampling;
+  ThinkingCapabilities thinking_caps;
   ReasoningResolution reasoning;
+  RequestIntentProfile intent;
   std::vector<std::string> stop_strings;
   std::optional<std::int32_t> requested_max_output_tokens;
   std::int32_t max_new_tokens = 1;
@@ -1232,12 +1346,14 @@ struct PreparedResponsesRequest {
   std::size_t stripped_media_count = 0;
 
   std::uint64_t prefix_env_hash = 0;
+  std::uint64_t system_tools_sig_hash = 0;
   std::string root_session_id;
   std::uint64_t session_id_hash = 0;
   bool preserve_thinking = true;
 
   std::vector<OrderedJson> delta_input_chat_messages;
   std::vector<OrderedJson> stored_input_items;
+  OrderedJson session_identity_messages = OrderedJson::array();
 
   std::shared_ptr<const std::vector<std::int32_t>> prompt_tokens;
   std::vector<PrefixCheckpointTarget> checkpoint_targets;
@@ -1245,6 +1361,45 @@ struct PreparedResponsesRequest {
   bool used_token_chain_fast_path = false;
   std::optional<PromptLookupMode> prompt_lookup;
 };
+
+std::string extract_responses_explicit_session_id(
+    const httplib::Request &http_req, const OrderedJson &body,
+    const std::vector<OrderedJson> &chat_msgs, RequestIntentKind kind) {
+  if (body.contains("prompt_cache_key") &&
+      body.at("prompt_cache_key").is_string()) {
+    const auto &s = body.at("prompt_cache_key").get_ref<const std::string &>();
+    if (!s.empty()) {
+      return s;
+    }
+  }
+  if (const auto h = http_req.get_header_value("X-Session-Id"); !h.empty()) {
+    return h;
+  }
+  if (const auto h = http_req.get_header_value("anthropic-session-id");
+      !h.empty()) {
+    return h;
+  }
+  if (body.contains("metadata") && body.at("metadata").is_object()) {
+    const auto &md = body.at("metadata");
+    if (md.contains("user_id") && md.at("user_id").is_string()) {
+      const auto &uid = md.at("user_id").get_ref<const std::string &>();
+      if (!uid.empty()) {
+        if (kind != RequestIntentKind::MainInteractive) {
+          return uid;
+        }
+        std::uint64_t fp = 0;
+        for (const auto &m : chat_msgs) {
+          if (m.is_object() && message_role_of(m) != "system") {
+            fp = hash_ordered_json_64(m);
+            break;
+          }
+        }
+        return uid + ":" + std::to_string(fp);
+      }
+    }
+  }
+  return {};
+}
 
 OrderedJson build_response_envelope(
     const std::string &response_id, std::int64_t created_at,
@@ -1261,8 +1416,8 @@ OrderedJson build_response_envelope(
                               : OrderedJson(nullptr);
   r["error"] = error_obj;
   r["incomplete_details"] = incomplete_details;
-  r["instructions"] = req.instructions.has_value()
-                          ? OrderedJson(*req.instructions)
+  r["instructions"] = req.wire_instructions.has_value()
+                          ? OrderedJson(*req.wire_instructions)
                           : OrderedJson(nullptr);
   r["max_output_tokens"] = req.requested_max_output_tokens.has_value()
                                ? OrderedJson(*req.requested_max_output_tokens)
@@ -1418,6 +1573,8 @@ void store_completed_response(
   StoredResponseRecord rec;
   rec.id = response_id;
   rec.root_session_id = req.root_session_id;
+  rec.session_id_hash = req.session_id_hash;
+  rec.stream_role = to_session_stream_role(req.intent.kind);
   rec.model_id = req.target->id;
   rec.prefix_env_hash = req.prefix_env_hash;
   rec.preserve_thinking = req.preserve_thinking;
@@ -1478,36 +1635,12 @@ bool prepare_responses_request(
   }
 
   host.touch_model_activity(target->id);
-  const bool caller_explicit_thinking = [&]() {
-    for (const char *k :
-         {"thinking", "thinking_budget", "enable_thinking", "reasoning",
-          "reasoning_effort"}) {
-      if (body.contains(k) && !body.at(k).is_null()) {
-        return true;
-      }
-    }
-    if (body.contains("chat_template_kwargs") &&
-        body.at("chat_template_kwargs").is_object()) {
-      const auto &kw = body.at("chat_template_kwargs");
-      for (const char *k : {"enable_thinking", "reasoning_effort"}) {
-        if (kw.contains(k) && !kw.at(k).is_null()) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }();
-  const bool caller_explicit_max_tokens = [&]() {
-    for (const char *k :
-         {"max_output_tokens", "max_completion_tokens", "max_tokens"}) {
-      if (body.contains(k) && !body.at(k).is_null()) {
-        return true;
-      }
-    }
-    return false;
-  }();
-  apply_generation_defaults(body, target->generation_defaults,
-                            target->chat_template.get());
+  const bool caller_explicit_thinking = has_explicit_thinking_config(body);
+  const bool caller_had_thinking_budget =
+      body.contains("thinking_budget") && !body.at("thinking_budget").is_null();
+  const bool caller_explicit_max_tokens = has_explicit_max_tokens_config(body);
+  apply_generation_defaults_ordered(body, target->generation_defaults,
+                                    target->chat_template.get());
 
   out.target = target;
   out.requested_model =
@@ -1560,7 +1693,13 @@ bool prepare_responses_request(
                                  "invalid_request_error", std::nullopt,
                                  "instructions");
       }
-      out.instructions = inst_it->get<std::string>();
+      const std::string raw_inst = inst_it->get<std::string>();
+      out.wire_instructions = raw_inst;
+      std::string cleaned_inst =
+          strip_client_budget_markers(strip_leading_billing_header_line(raw_inst));
+      if (!is_ascii_whitespace_only(cleaned_inst)) {
+        out.instructions = std::move(cleaned_inst);
+      }
     }
 
     if (const auto prev_it = body.find("previous_response_id");
@@ -1590,23 +1729,37 @@ bool prepare_responses_request(
     out.prompt_lookup = parse_responses_prompt_lookup(body);
     out.stop_strings = parse_stop_strings(body);
     out.tools = normalize_responses_tools(body, cbs.merge_mcp_tools);
-    out.reasoning = resolve_responses_reasoning(body, *target);
-    if (out.text_format.best_effort_json && !caller_explicit_thinking) {
-      out.reasoning.template_kwargs["enable_thinking"] = false;
-      out.reasoning.template_kwargs.erase("reasoning_effort");
-      out.reasoning.requested_effort.reset();
-    }
-
-    if (const auto pt = out.reasoning.template_kwargs.find("preserve_thinking");
-        pt != out.reasoning.template_kwargs.end() && pt->is_boolean()) {
-      out.preserve_thinking = pt->get<bool>();
-    }
+    out.thinking_caps = resolve_model_thinking_capabilities(
+        target->chat_template.get(), target->tokenizer.get());
+    out.reasoning = resolve_responses_reasoning(body, out.thinking_caps,
+                                                caller_had_thinking_budget);
 
     NormalizedResponsesInput norm_input = normalize_responses_input(
         body, out.parent_record != nullptr, config.unsupported_media_policy);
     out.stripped_media_count = norm_input.stripped_media_count;
     out.delta_input_chat_messages = std::move(norm_input.chat_messages);
     out.stored_input_items = std::move(norm_input.stored_input_items);
+
+    OrderedJson delta_msgs_json = OrderedJson::array();
+    for (const auto &m : out.delta_input_chat_messages) {
+      delta_msgs_json.push_back(m);
+    }
+    const bool tools_empty = !out.tools.openai_tools.is_array() ||
+                             out.tools.openai_tools.empty();
+    out.intent = classify_request_intent_prerender(
+        caller_explicit_thinking, out.text_format.best_effort_json, out.stream,
+        tools_empty, delta_msgs_json, out.instructions.value_or(""));
+    if (out.intent.suppress_thinking) {
+      apply_intent_thinking_suppression(out.intent, out.thinking_caps,
+                                        out.reasoning.template_kwargs);
+      out.reasoning.requested_effort.reset();
+      out.reasoning.explicit_budget_tokens.reset();
+    }
+
+    if (const auto pt = out.reasoning.template_kwargs.find("preserve_thinking");
+        pt != out.reasoning.template_kwargs.end() && pt->is_boolean()) {
+      out.preserve_thinking = pt->get<bool>();
+    }
 
     // Compute prefix_env_hash = Hash(model_id, instructions, ordered_tools, effective_header_kwargs).
     OrderedJson env_obj = OrderedJson::object();
@@ -1618,18 +1771,20 @@ bool prepare_responses_request(
     env_obj["template_kwargs"] = out.reasoning.template_kwargs;
     out.prefix_env_hash = hash_ordered_json_64(env_obj);
 
-    // Derive stable session_id: parent chain -> prompt_cache_key -> X-Session-Id -> auto.
+    const bool inherit_parent_session =
+        out.parent_record != nullptr &&
+        out.parent_record->session_id_hash != 0ULL &&
+        !(out.intent.kind == RequestIntentKind::StructuredClassifier &&
+          out.parent_record->stream_role !=
+              SessionStreamRole::StructuredClassifier);
+
+    // Derive stable session_id: parent chain -> prompt_cache_key -> X-Session-Id -> anthropic-session-id -> metadata.user_id -> auto.
     std::string explicit_sid;
-    if (out.parent_record != nullptr &&
-        !out.parent_record->root_session_id.empty()) {
+    if (inherit_parent_session && !out.parent_record->root_session_id.empty()) {
       explicit_sid = out.parent_record->root_session_id;
-    } else if (body.contains("prompt_cache_key") &&
-               body.at("prompt_cache_key").is_string() &&
-               !body.at("prompt_cache_key").get_ref<const std::string &>().empty()) {
-      explicit_sid = body.at("prompt_cache_key").get<std::string>();
-    } else if (const auto h = http_req.get_header_value("X-Session-Id");
-               !h.empty()) {
-      explicit_sid = h;
+    } else {
+      explicit_sid = extract_responses_explicit_session_id(
+          http_req, body, out.delta_input_chat_messages, out.intent.kind);
     }
 
     // --- O(delta) Token-Chain Continuation Fast Path ---
@@ -1697,11 +1852,23 @@ bool prepare_responses_request(
         out.prompt_tokens = std::move(combined);
         out.checkpoint_targets = std::move(ckpts);
         out.prompt_opens_think = delta_res->prompt_opens_think;
-        out.root_session_id = explicit_sid.empty()
-                                  ? generate_prefixed_id("sess")
-                                  : explicit_sid;
-        out.session_id_hash =
-            hash_ordered_json_64(OrderedJson(out.root_session_id));
+        if (inherit_parent_session) {
+          out.root_session_id = out.parent_record->root_session_id;
+          out.session_id_hash = out.parent_record->session_id_hash;
+        } else {
+          OrderedJson sys_only = OrderedJson::array();
+          if (out.instructions.has_value() && !out.instructions->empty()) {
+            sys_only.push_back(
+                OrderedJson{{"role", "system"}, {"content", *out.instructions}});
+          }
+          out.system_tools_sig_hash =
+              PromptPreparationCache::compute_system_tools_sig_hash(
+                  sys_only, out.tools.openai_tools, out.intent.suppress_thinking);
+          std::tie(out.root_session_id, out.session_id_hash) =
+              PromptPreparationCache::resolve_session_identity(
+                  target->id, out.tools.openai_tools, delta_arr, explicit_sid,
+                  out.system_tools_sig_hash, out.intent.kind);
+        }
         out.used_token_chain_fast_path = true;
         fast_path_done = true;
       }
@@ -1723,19 +1890,28 @@ bool prepare_responses_request(
       }
       OrderedJson ordered_msgs =
           prepend_instructions_to_messages(out.instructions, std::move(full_msgs));
-      append_best_effort_json_suffix(ordered_msgs, out.text_format);
+      append_best_effort_json_hint(ordered_msgs,
+                                   out.text_format.best_effort_json,
+                                   out.text_format.json_schema_hint);
 
       PreparedPromptPlan plan = prep_cache.prepare_chat_prompt(
           target->id, *target->chat_template, *target->tokenizer, ordered_msgs,
           out.tools.openai_tools, out.reasoning.template_kwargs, {},
           /*tools_pinned=*/false, /*system_pinned=*/false, explicit_sid,
-          is_cancelled);
+          is_cancelled, out.intent.kind);
 
       out.prompt_tokens = std::move(plan.prompt_tokens);
       out.checkpoint_targets = std::move(plan.checkpoint_targets);
       out.prompt_opens_think = plan.prompt_opens_think;
-      out.root_session_id = std::move(plan.session_id);
-      out.session_id_hash = plan.session_id_hash;
+      out.system_tools_sig_hash = plan.system_tools_sig_hash;
+      out.session_identity_messages = std::move(ordered_msgs);
+      if (inherit_parent_session) {
+        out.root_session_id = out.parent_record->root_session_id;
+        out.session_id_hash = out.parent_record->session_id_hash;
+      } else {
+        out.root_session_id = std::move(plan.session_id);
+        out.session_id_hash = plan.session_id_hash;
+      }
     }
 
     if (out.prompt_tokens == nullptr || out.prompt_tokens->empty()) {
@@ -1814,41 +1990,58 @@ bool prepare_responses_request(
       out.max_new_tokens = requested_max;
     }
 
-    const auto &caps = target->chat_template->metadata().thinking;
-    if (out.reasoning.explicit_budget_tokens.has_value()) {
-      out.reasoning.thinking_budget = build_thinking_budget(
-          *out.reasoning.explicit_budget_tokens, *target->tokenizer,
-          out.prompt_opens_think);
-    } else if (caps.supported && caps.supports_thinking_budget &&
-               out.reasoning.requested_effort.has_value()) {
-      if (const auto scaled_budget = compute_scaled_responses_effort_budget(
-              *out.reasoning.requested_effort, target->thinking_effort_budgets,
-              out.max_new_tokens, caps.mode);
-          scaled_budget.has_value()) {
+    if (!out.intent.suppress_thinking) {
+      if (out.reasoning.explicit_budget_tokens.has_value()) {
         out.reasoning.thinking_budget = build_thinking_budget(
-            *scaled_budget, *target->tokenizer, out.prompt_opens_think);
+            *out.reasoning.explicit_budget_tokens, *target->tokenizer,
+            out.prompt_opens_think);
+      } else if (out.thinking_caps.supported &&
+                 out.thinking_caps.supports_thinking_budget &&
+                 out.reasoning.requested_effort.has_value()) {
+        if (const auto scaled_budget = compute_scaled_responses_effort_budget(
+                *out.reasoning.requested_effort,
+                target->thinking_effort_budgets, out.max_new_tokens,
+                out.thinking_caps.mode);
+            scaled_budget.has_value()) {
+          out.reasoning.thinking_budget = build_thinking_budget(
+              *scaled_budget, *target->tokenizer, out.prompt_opens_think);
+        }
       }
     }
-    if (out.prompt_opens_think) {
-      if (out.clamped_max_tokens.has_value()) {
-        const std::int32_t reserve =
-            std::min<std::int32_t>(256, out.max_new_tokens / 2);
-        const std::int32_t cap =
-            std::max<std::int32_t>(0, out.max_new_tokens - reserve);
-        if (out.reasoning.thinking_budget.has_value()) {
-          out.reasoning.thinking_budget->budget =
-              std::min(out.reasoning.thinking_budget->budget, cap);
-        } else {
-          out.reasoning.thinking_budget = build_thinking_budget(
-              std::min(cap, out.max_new_tokens / 3), *target->tokenizer,
-              out.prompt_opens_think);
-        }
-      } else if (!out.reasoning.thinking_budget.has_value() &&
-                 !caller_explicit_thinking && caller_explicit_max_tokens &&
-                 out.max_new_tokens >= 256 && out.max_new_tokens <= 4096) {
+
+    const std::optional<std::int32_t> existing_budget =
+        out.reasoning.thinking_budget.has_value()
+            ? std::optional<std::int32_t>(out.reasoning.thinking_budget->budget)
+            : std::nullopt;
+    finalize_request_intent_postrender(
+        out.intent, caller_explicit_thinking, caller_explicit_max_tokens,
+        out.prompt_opens_think, out.max_new_tokens,
+        out.clamped_max_tokens.has_value(), out.sampling.spec.explicit_seed,
+        existing_budget);
+    if (out.intent.kind == RequestIntentKind::BoundedAuxiliary) {
+      if (out.intent.synthesized_thinking_budget.has_value()) {
         out.reasoning.thinking_budget = build_thinking_budget(
-            out.max_new_tokens / 3, *target->tokenizer, out.prompt_opens_think);
+            *out.intent.synthesized_thinking_budget, *target->tokenizer,
+            out.prompt_opens_think);
       }
+      if (!inherit_parent_session) {
+        const std::string aux_sid = extract_responses_explicit_session_id(
+            http_req, body, out.delta_input_chat_messages,
+            RequestIntentKind::BoundedAuxiliary);
+        std::tie(out.root_session_id, out.session_id_hash) =
+            PromptPreparationCache::resolve_session_identity(
+                target->id, out.tools.openai_tools,
+                out.session_identity_messages, aux_sid,
+                out.system_tools_sig_hash, RequestIntentKind::BoundedAuxiliary);
+      }
+    } else if (out.clamped_max_tokens.has_value() && out.prompt_opens_think &&
+               out.reasoning.thinking_budget.has_value()) {
+      const std::int32_t cap =
+          out.max_new_tokens >= 256
+              ? (out.max_new_tokens - 256)
+              : std::max<std::int32_t>(0, out.max_new_tokens / 2);
+      out.reasoning.thinking_budget->budget =
+          std::min(out.reasoning.thinking_budget->budget, cap);
     }
   } catch (const RequestCancelledException &) {
     if (cbs.on_client_disconnect) {
@@ -1896,6 +2089,7 @@ SubmitRequest build_submit_request(const PreparedResponsesRequest &req,
   submit_req.sampling = req.sampling.spec;
   submit_req.thinking_budget = req.reasoning.thinking_budget;
   submit_req.emit_started_event = true;
+  submit_req.stream_role = to_session_stream_role(req.intent.kind);
   submit_req.session_id = req.root_session_id;
   submit_req.session_id_hash = req.session_id_hash;
   submit_req.checkpoint_targets = req.checkpoint_targets;
@@ -2739,6 +2933,9 @@ void OpenAIResponsesHandler::handle_input_tokens(const httplib::Request &req,
   if (prepared.stripped_media_count > 0U) {
     res.set_header("X-MIV-Media-Stripped",
                    std::to_string(prepared.stripped_media_count));
+  }
+  if (prepared.text_format.best_effort_json) {
+    res.set_header("X-MIV-Structured-Output-Mode", "best_effort_unconstrained");
   }
   OrderedJson resp = OrderedJson::object();
   resp["object"] = "response.input_tokens";

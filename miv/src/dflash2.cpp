@@ -249,9 +249,14 @@ SelectorResult select_candidate_path(
     std::int32_t anchor_token, std::span<const CandidateRow> rows,
     std::span<const float> predecessor_codebook,
     std::span<const float> successor_codebook, std::uint32_t vocab_size,
-    std::uint32_t rank, float temperature, std::uint64_t seed,
-    std::uint64_t absolute_position, SamplingContract contract,
-    std::uint32_t sample_top_k, float top_p, float min_p) {
+    std::uint32_t rank, const SamplingCouplingKey &sampling,
+    std::uint64_t absolute_position) {
+  const float temperature = sampling.temperature;
+  const std::uint64_t seed = sampling.seed;
+  const SamplingContract contract = sampling.contract;
+  const std::uint32_t sample_top_k = sampling.top_k;
+  const float top_p = sampling.top_p;
+  const float min_p = sampling.min_p;
   (void)sampling_contract_name(contract);
   if (anchor_token < 0 ||
       static_cast<std::uint32_t>(anchor_token) >= vocab_size ||
@@ -297,28 +302,91 @@ SelectorResult select_candidate_path(
 
     std::vector<float> probabilities(row.token_ids.size(), 0.0F);
     std::size_t selected = 0;
-    if (temperature <= 0.0F) {
-      selected = lowest_argmax(energies);
-      if(contract==SamplingContract::PositionCoupledV1) {
-        std::vector<std::uint32_t> ids(row.token_ids.begin(),row.token_ids.end());
-        auto token=position_sample_candidates(ids,energies,{.seed=seed,.position=absolute_position+position,
-          .purpose=target_sampling_purpose,.temperature=0});
-        selected=std::find(row.token_ids.begin(),row.token_ids.end(),std::int32_t(token))-row.token_ids.begin();
+    if (contract == SamplingContract::PositionCoupledV1) {
+      std::vector<std::uint32_t> ids(row.token_ids.begin(),
+                                     row.token_ids.end());
+      SamplingCouplingKey eff_key = sampling;
+      eff_key.contract = SamplingContract::PositionCoupledV1;
+      eff_key.purpose = target_sampling_purpose;
+      if (temperature <= 0.0F) {
+        eff_key.temperature = 0.0F;
+        eff_key.top_k = 0U;
+      } else {
+        eff_key.top_k = sample_top_k == 0U
+                            ? std::uint32_t(ids.size())
+                            : std::min<std::uint32_t>(
+                                  sample_top_k, std::uint32_t(ids.size()));
       }
+      const auto token = position_sample_candidates(
+          ids, energies,
+          make_position_sampling_row(eff_key, absolute_position + position));
+      selected = std::size_t(
+          std::find(row.token_ids.begin(), row.token_ids.end(),
+                    std::int32_t(token)) -
+          row.token_ids.begin());
+      if (temperature <= 0.0F || eff_key.top_k <= 1U) {
+        probabilities[selected] = 1.0F;
+      } else {
+        std::vector<std::uint32_t> order(ids.size());
+        std::iota(order.begin(), order.end(), 0U);
+        std::sort(order.begin(), order.end(),
+                  [&](std::uint32_t a, std::uint32_t b) {
+                    return energies[a] > energies[b] ||
+                           (energies[a] == energies[b] && ids[a] < ids[b]);
+                  });
+        order.resize(eff_key.top_k);
+        while (order.size() > 1U && !std::isfinite(energies[order.back()])) {
+          order.pop_back();
+        }
+        std::vector<double> rel(order.size(), 0.0);
+        double sub_total = 0.0;
+        const double max_e = double(energies[order[0]]);
+        for (std::size_t j = 0; j < order.size(); ++j) {
+          rel[j] =
+              std::exp((double(energies[order[j]]) - max_e) / double(temperature));
+          sub_total += rel[j];
+        }
+        std::size_t retained = order.size();
+        if (top_p < 1.0F && sub_total > 0.0) {
+          double cum = 0.0;
+          for (std::size_t j = 0; j < order.size(); ++j) {
+            cum += rel[j] / sub_total;
+            if (cum >= double(top_p)) {
+              retained = j + 1U;
+              break;
+            }
+          }
+        }
+        if (min_p > 0.0F) {
+          std::size_t min_p_keep = 1U;
+          for (std::size_t j = 1U; j < retained; ++j) {
+            if (rel[j] >= double(min_p)) {
+              min_p_keep = j + 1U;
+            } else {
+              break;
+            }
+          }
+          retained = std::min(retained, min_p_keep);
+        }
+        double kept_total = 0.0;
+        for (std::size_t j = 0; j < retained; ++j) {
+          kept_total += rel[j];
+        }
+        if (kept_total > 0.0 && std::isfinite(kept_total)) {
+          for (std::size_t j = 0; j < retained; ++j) {
+            probabilities[order[j]] = float(rel[j] / kept_total);
+          }
+        } else {
+          probabilities[selected] = 1.0F;
+        }
+      }
+    } else if (temperature <= 0.0F) {
+      selected = lowest_argmax(energies);
       probabilities[selected] = 1.0F;
     } else {
       probabilities = softmax(energies, temperature);
-      if(contract==SamplingContract::PositionCoupledV1) {
-        std::vector<std::uint32_t> ids(row.token_ids.begin(),row.token_ids.end());
-        const std::uint32_t eff_top_k =
-            sample_top_k == 0U
-                ? std::uint32_t(ids.size())
-                : std::min<std::uint32_t>(sample_top_k, std::uint32_t(ids.size()));
-        auto token=position_sample_candidates(ids,energies,{.seed=seed,.position=absolute_position+position,
-          .purpose=target_sampling_purpose,.top_k=eff_top_k,.temperature=temperature,
-          .top_p=top_p,.min_p=min_p});
-        selected=std::find(row.token_ids.begin(),row.token_ids.end(),std::int32_t(token))-row.token_ids.begin();
-      } else selected = sample_index(probabilities,
+      selected = sample_index(
+          probabilities,
           candidate_selector_uniform(seed, absolute_position + position));
     }
     predecessor = row.token_ids[selected];

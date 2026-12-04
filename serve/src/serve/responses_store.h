@@ -26,6 +26,8 @@ struct ResponseContextNode {
 struct StoredResponseRecord {
   std::string id;                    // "resp_<32hex>"
   std::string root_session_id;       // Stable session ID across previous_response_id chain
+  std::uint64_t session_id_hash = 0; // Inherited across previous_response_id continuations
+  SessionStreamRole stream_role = SessionStreamRole::MainInteractive;
   std::string model_id;
   std::uint64_t prefix_env_hash = 0; // Hash(model_id, instructions, ordered_tools, thinking_header)
   bool preserve_thinking = true;

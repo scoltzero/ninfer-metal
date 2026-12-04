@@ -448,6 +448,12 @@ struct ThinkingBudget {
   std::vector<std::int32_t> force_token_ids;
 };
 
+enum class SessionStreamRole : std::uint8_t {
+  MainInteractive = 0,
+  StructuredClassifier = 1,
+  BoundedAuxiliary = 2,
+};
+
 struct SubmitRequest {
   std::vector<std::int32_t> prompt_tokens;
   std::int32_t max_new_tokens = 1;
@@ -459,6 +465,7 @@ struct SubmitRequest {
   RequestPriority priority = RequestPriority::Normal;
   std::string session_id;
   std::uint64_t session_id_hash = 0;
+  SessionStreamRole stream_role = SessionStreamRole::MainInteractive;
   std::vector<PrefixCheckpointTarget> checkpoint_targets;
   std::shared_ptr<GrammarConstraint> grammar_constraint;
   std::optional<PromptLookupMode> prompt_lookup;

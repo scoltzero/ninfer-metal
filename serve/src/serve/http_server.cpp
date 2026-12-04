@@ -4,6 +4,7 @@
 #include "serve/openai_responses.h"
 #include "serve/output_parser.h"
 #include "serve/prompt_prep_cache.h"
+#include "serve/request_intent.h"
 #include "serve/responses_store.h"
 #include "miv_dashboard.h"
 
@@ -54,6 +55,7 @@ extern char **environ;
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -150,39 +152,6 @@ struct HttpStructuredError final : public std::runtime_error {
         code(std::move(cd)), param(std::move(pm)) {}
 };
 
-OrderedJson json_to_ordered(const Json &value) {
-  if (value.is_object()) {
-    OrderedJson out = OrderedJson::object();
-    for (const auto &[k, v] : value.items()) {
-      out[k] = json_to_ordered(v);
-    }
-    return out;
-  }
-  if (value.is_array()) {
-    OrderedJson out = OrderedJson::array();
-    for (const auto &el : value) {
-      out.push_back(json_to_ordered(el));
-    }
-    return out;
-  }
-  if (value.is_string()) {
-    return OrderedJson(value.get<std::string>());
-  }
-  if (value.is_boolean()) {
-    return OrderedJson(value.get<bool>());
-  }
-  if (value.is_number_integer()) {
-    return OrderedJson(value.get<std::int64_t>());
-  }
-  if (value.is_number_unsigned()) {
-    return OrderedJson(value.get<std::uint64_t>());
-  }
-  if (value.is_number_float()) {
-    return OrderedJson(value.get<double>());
-  }
-  return OrderedJson(nullptr);
-}
-
 std::vector<std::string> parse_stop_strings(const OrderedJson &body) {
   std::vector<std::string> stops;
   if (!body.contains("stop") || body.at("stop").is_null()) {
@@ -231,46 +200,7 @@ std::int32_t parse_control_integer(
 
 void apply_generation_defaults(OrderedJson &body, const Json &defaults,
                                const ChatTemplate *chat_template = nullptr) {
-  if (defaults.is_object()) {
-    for (const auto &[name, value] : defaults.items()) {
-      // The request can use either OpenAI spelling for the output-token limit.
-      if (name == "max_tokens" &&
-          ((body.contains("max_completion_tokens") &&
-            !body.at("max_completion_tokens").is_null()) ||
-           (body.contains("max_output_tokens") &&
-            !body.at("max_output_tokens").is_null()))) {
-        continue;
-      }
-      if (!body.contains(name) || body.at(name).is_null()) {
-        body[name] = json_to_ordered(value);
-      } else if (name == "chat_template_kwargs" && body.at(name).is_object() &&
-                 value.is_object()) {
-        for (const auto &[key, fallback] : value.items()) {
-          if (!body.at(name).contains(key)) {
-            body[name][key] = json_to_ordered(fallback);
-          }
-        }
-      }
-    }
-  }
-  if (chat_template != nullptr &&
-      (!body.contains("temperature") || body.at("temperature").is_null())) {
-    const auto &model_defaults =
-        chat_template->metadata().generation_sampling_defaults;
-    if (model_defaults.is_object() && !model_defaults.empty()) {
-      const bool caller_has_positive_min_p =
-          body.contains("min_p") && body.at("min_p").is_number() &&
-          body.at("min_p").get<double>() > 0.0;
-      for (const auto &[name, value] : model_defaults.items()) {
-        if (name == "top_k" && caller_has_positive_min_p) {
-          continue;
-        }
-        if (!body.contains(name) || body.at(name).is_null()) {
-          body[name] = json_to_ordered(value);
-        }
-      }
-    }
-  }
+  apply_generation_defaults_ordered(body, defaults, chat_template);
 }
 
 struct SamplingResolution {
@@ -462,78 +392,6 @@ std::optional<ThinkingBudget> parse_thinking_budget(
     return build_thinking_budget(*synthesized_budget, tokenizer, prompt_tokens);
   }
   return std::nullopt;
-}
-
-bool has_explicit_thinking_config(const OrderedJson &body) {
-  if (!body.is_object()) {
-    return false;
-  }
-  for (const char *key : {"thinking", "thinking_budget", "enable_thinking",
-                          "reasoning", "reasoning_effort"}) {
-    if (body.contains(key) && !body.at(key).is_null()) {
-      return true;
-    }
-  }
-  if (body.contains("output_config") && body.at("output_config").is_object()) {
-    const auto &oc = body.at("output_config");
-    if (oc.contains("effort") && !oc.at("effort").is_null()) {
-      return true;
-    }
-  }
-  if (body.contains("chat_template_kwargs") &&
-      body.at("chat_template_kwargs").is_object()) {
-    const auto &kw = body.at("chat_template_kwargs");
-    for (const char *key : {"enable_thinking", "reasoning_effort"}) {
-      if (kw.contains(key) && !kw.at(key).is_null()) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-bool has_explicit_max_tokens_config(const OrderedJson &body) {
-  if (!body.is_object()) {
-    return false;
-  }
-  for (const char *key :
-       {"max_tokens", "max_completion_tokens", "max_output_tokens"}) {
-    if (body.contains(key) && !body.at(key).is_null()) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void apply_auxiliary_thinking_budget_guard(
-    std::optional<ThinkingBudget> &thinking_budget, bool prompt_opens_think,
-    bool caller_explicit_thinking, bool caller_explicit_max_tokens,
-    std::int32_t max_new_tokens, bool clamped, const Tokenizer &tokenizer,
-    std::span<const std::int32_t> prompt_tokens) {
-  if (!prompt_opens_think) {
-    return;
-  }
-  if (clamped) {
-    const std::int32_t reserve =
-        std::min<std::int32_t>(256, max_new_tokens / 2);
-    const std::int32_t cap = std::max<std::int32_t>(0, max_new_tokens - reserve);
-    if (thinking_budget.has_value()) {
-      thinking_budget->budget = std::min(thinking_budget->budget, cap);
-    } else if (tokenizer.lookup_token_id("<think>").has_value() &&
-               tokenizer.lookup_token_id("</think>").has_value()) {
-      thinking_budget = build_thinking_budget(
-          std::min(cap, max_new_tokens / 3), tokenizer, prompt_tokens);
-    }
-    return;
-  }
-  if (!thinking_budget.has_value() && !caller_explicit_thinking &&
-      caller_explicit_max_tokens && max_new_tokens >= 256 &&
-      max_new_tokens <= 4096 &&
-      tokenizer.lookup_token_id("<think>").has_value() &&
-      tokenizer.lookup_token_id("</think>").has_value()) {
-    thinking_budget =
-        build_thinking_budget(max_new_tokens / 3, tokenizer, prompt_tokens);
-  }
 }
 
 bool parse_stream_flag(const OrderedJson &body) {
@@ -817,9 +675,25 @@ StructuredOutputRequest parse_structured_output_request(
               "response_format.json_schema must be a JSON object");
         }
         const auto &js = rf.at("json_schema");
-        const bool strict = js.contains("strict") &&
-                            js.at("strict").is_boolean() &&
-                            js.at("strict").get<bool>();
+        bool strict = false;
+        if (const auto strict_it = js.find("strict");
+            strict_it != js.end() && !strict_it->is_null()) {
+          if (!strict_it->is_boolean()) {
+            throw HttpStructuredError(
+                400, "invalid_request_error", "invalid_response_format",
+                "response_format.json_schema.strict",
+                "response_format.json_schema.strict must be a boolean");
+          }
+          strict = strict_it->get<bool>();
+        }
+        if (const auto schema_it = js.find("schema");
+            schema_it != js.end() && !schema_it->is_null() &&
+            !schema_it->is_object()) {
+          throw HttpStructuredError(
+              400, "invalid_request_error", "invalid_response_format",
+              "response_format.json_schema.schema",
+              "response_format.json_schema.schema must be a JSON object");
+        }
         if (strict && strict_policy == StrictJsonSchemaPolicy::Reject) {
           throw HttpStructuredError(
               400, "invalid_request_error", "structured_output_not_supported",
@@ -864,9 +738,70 @@ StructuredOutputRequest parse_structured_output_request(
         return out;
       }
       if (type == "json_schema") {
-        const bool strict = fmt.contains("strict") &&
-                            fmt.at("strict").is_boolean() &&
-                            fmt.at("strict").get<bool>();
+        const OrderedJson *nested_js = nullptr;
+        if (const auto js_it = fmt.find("json_schema");
+            js_it != fmt.end() && !js_it->is_null()) {
+          if (!js_it->is_object()) {
+            throw HttpStructuredError(
+                400, "invalid_request_error", "invalid_response_format",
+                "output_config.format.json_schema",
+                "output_config.format.json_schema must be a JSON object");
+          }
+          nested_js = &(*js_it);
+        }
+
+        bool strict = false;
+        if (const auto strict_it = fmt.find("strict");
+            strict_it != fmt.end() && !strict_it->is_null()) {
+          if (!strict_it->is_boolean()) {
+            throw HttpStructuredError(
+                400, "invalid_request_error", "invalid_response_format",
+                "output_config.format.strict",
+                "output_config.format.strict must be a boolean");
+          }
+          strict = strict_it->get<bool>();
+        } else if (nested_js != nullptr) {
+          if (const auto nstrict_it = nested_js->find("strict");
+              nstrict_it != nested_js->end() && !nstrict_it->is_null()) {
+            if (!nstrict_it->is_boolean()) {
+              throw HttpStructuredError(
+                  400, "invalid_request_error", "invalid_response_format",
+                  "output_config.format.json_schema.strict",
+                  "output_config.format.json_schema.strict must be a boolean");
+            }
+            strict = nstrict_it->get<bool>();
+          }
+        }
+
+        const OrderedJson *schema_ptr = nullptr;
+        if (const auto schema_it = fmt.find("schema");
+            schema_it != fmt.end() && !schema_it->is_null()) {
+          if (!schema_it->is_object()) {
+            throw HttpStructuredError(
+                400, "invalid_request_error", "invalid_response_format",
+                "output_config.format.schema",
+                "output_config.format.schema must be a JSON object");
+          }
+          schema_ptr = &(*schema_it);
+        } else if (nested_js != nullptr) {
+          if (const auto nschema_it = nested_js->find("schema");
+              nschema_it != nested_js->end() && !nschema_it->is_null()) {
+            if (!nschema_it->is_object()) {
+              throw HttpStructuredError(
+                  400, "invalid_request_error", "invalid_response_format",
+                  "output_config.format.json_schema.schema",
+                  "output_config.format.json_schema.schema must be a JSON object");
+            }
+            schema_ptr = &(*nschema_it);
+          }
+        }
+        if (schema_ptr == nullptr) {
+          throw HttpStructuredError(
+              400, "invalid_request_error", "invalid_response_format",
+              "output_config.format.schema",
+              "output_config.format json_schema requires a schema JSON object");
+        }
+
         if (strict && strict_policy == StrictJsonSchemaPolicy::Reject) {
           throw HttpStructuredError(
               400, "invalid_request_error", "structured_output_not_supported",
@@ -875,11 +810,9 @@ StructuredOutputRequest parse_structured_output_request(
               "tool calling");
         }
         out.best_effort_json = true;
-        if (fmt.contains("schema") && fmt.at("schema").is_object()) {
-          out.schema_hint = fmt.at("schema").dump();
-          if (out.schema_hint.size() > 2048U) {
-            out.schema_hint.resize(2048U);
-          }
+        out.schema_hint = schema_ptr->dump();
+        if (out.schema_hint.size() > 2048U) {
+          out.schema_hint.resize(2048U);
         }
         return out;
       }
@@ -891,31 +824,6 @@ StructuredOutputRequest parse_structured_output_request(
     }
   }
   return out;
-}
-
-void append_json_hint_to_last_user_message(OrderedJson &messages,
-                                           const StructuredOutputRequest &so) {
-  if (!so.best_effort_json || !messages.is_array()) {
-    return;
-  }
-  std::string hint = "\n\nRespond with a valid JSON object only.";
-  if (!so.schema_hint.empty()) {
-    hint += " Match this JSON schema: " + so.schema_hint;
-  }
-  for (std::size_t i = messages.size(); i-- > 0;) {
-    auto &msg = messages[i];
-    if (!msg.is_object() || msg.value("role", "") != "user") {
-      continue;
-    }
-    if (!msg.contains("content") || msg.at("content").is_null()) {
-      msg["content"] = hint;
-    } else if (msg.at("content").is_string()) {
-      msg["content"] = msg.at("content").get<std::string>() + hint;
-    } else if (msg.at("content").is_array()) {
-      msg["content"].push_back(OrderedJson{{"type", "text"}, {"text", hint}});
-    }
-    return;
-  }
 }
 
 void strip_outer_json_markdown_fence(std::string &text) {
@@ -970,13 +878,14 @@ std::string trim_and_lower_ascii(std::string_view sv) {
   return to_lower_ascii(std::string(sv.substr(start, end - start)));
 }
 
-std::string extract_message_text_content(const OrderedJson &msg) {
+std::string extract_cleaned_system_message_text(const OrderedJson &msg) {
   const auto it = msg.find("content");
   if (it == msg.end() || it->is_null()) {
     return {};
   }
   if (it->is_string()) {
-    return it->get<std::string>();
+    return strip_client_budget_markers(
+        strip_leading_billing_header_line(it->get_ref<const std::string &>()));
   }
   if (it->is_array()) {
     std::string acc;
@@ -984,20 +893,45 @@ std::string extract_message_text_content(const OrderedJson &msg) {
       if (blk.is_object() && blk.contains("text") &&
           blk.at("text").is_string() &&
           (!blk.contains("type") || blk.value("type", "") == "text")) {
-        if (!acc.empty()) acc += "\n";
-        acc += blk.at("text").get<std::string>();
+        const auto &btext = blk.at("text").get_ref<const std::string &>();
+        if (is_billing_header_system_block(btext)) {
+          continue;
+        }
+        const std::string piece = strip_client_budget_markers(btext);
+        if (!piece.empty()) {
+          if (!acc.empty()) {
+            acc += "\n";
+          }
+          acc += piece;
+        }
       }
     }
-    return acc;
+    return strip_client_budget_markers(acc);
   }
-  return it->dump();
+  return strip_client_budget_markers(it->dump());
+}
+
+bool system_message_has_volatile_noise(const OrderedJson &msg) {
+  const auto it = msg.find("content");
+  if (it == msg.end() || it->is_null()) {
+    return false;
+  }
+  if (it->is_string()) {
+    const auto &s = it->get_ref<const std::string &>();
+    return is_billing_header_system_block(s) ||
+           s.find("<total_tokens>") != std::string::npos;
+  }
+  if (it->is_array()) {
+    return true;
+  }
+  return false;
 }
 
 // Strict chat templates (e.g. Qwen3/3.5/3.6/3.8) require any system message to
 // appear only at index 0. Coalesce leading system/developer messages into
-// out[0], and convert any mid-conversation system/developer message into a
-// chronological user <system-reminder> turn so out[0] KV prefix caching stays
-// intact while preserving exact turn ordering.
+// out[0], strip volatile client headers/budget markers, and convert any
+// non-empty mid-conversation system/developer message into a chronological user
+// <system-reminder> turn while preserving cache_control breakpoints cleanly.
 OrderedJson normalize_system_messages_for_template(
     const OrderedJson &messages,
     std::vector<std::size_t> *cache_control_indices = nullptr) {
@@ -1012,7 +946,8 @@ OrderedJson normalize_system_messages_for_template(
       continue;
     }
     const std::string &role = msg.at("role").get_ref<const std::string &>();
-    if (role == "developer" || (role == "system" && i > 0)) {
+    if (role == "developer" || (role == "system" && i > 0) ||
+        (role == "system" && system_message_has_volatile_noise(msg))) {
       needs_normalize = true;
       break;
     }
@@ -1041,15 +976,18 @@ OrderedJson normalize_system_messages_for_template(
     if (msg.is_object() && msg.contains("role") && msg.at("role").is_string()) {
       const std::string &role = msg.at("role").get_ref<const std::string &>();
       if (role == "system" || role == "developer") {
-        const std::string text = extract_message_text_content(msg);
+        const std::string text = extract_cleaned_system_message_text(msg);
+        const bool keep = !is_ascii_whitespace_only(text);
         if (!seen_non_system) {
-          if (!leading_system.empty() && !text.empty()) {
-            leading_system += "\n";
-          }
-          leading_system += text;
-          has_leading_system = true;
           leading_system_marked = leading_system_marked || is_marked;
-        } else if (!text.empty()) {
+          if (keep) {
+            if (!leading_system.empty()) {
+              leading_system += "\n";
+            }
+            leading_system += text;
+            has_leading_system = true;
+          }
+        } else if (keep) {
           if (is_marked) {
             tail_marked.push_back(tail.size());
           }
@@ -1058,6 +996,14 @@ OrderedJson normalize_system_messages_for_template(
               {"content",
                "<system-reminder>\n" + text + "\n</system-reminder>"},
           });
+        } else if (is_marked) {
+          // Marker-only inline system message dropped: preserve breakpoint on
+          // the immediately preceding kept message (or leading system).
+          if (!tail.empty()) {
+            tail_marked.push_back(tail.size() - 1U);
+          } else {
+            leading_system_marked = true;
+          }
         }
         continue;
       }
@@ -1083,7 +1029,11 @@ OrderedJson normalize_system_messages_for_template(
   }
   if (cache_control_indices != nullptr) {
     for (const std::size_t idx : tail_marked) {
-      remapped.push_back(tail_offset + idx);
+      const std::size_t mapped = tail_offset + idx;
+      if (std::find(remapped.begin(), remapped.end(), mapped) ==
+          remapped.end()) {
+        remapped.push_back(mapped);
+      }
     }
     *cache_control_indices = std::move(remapped);
   }
@@ -1203,7 +1153,8 @@ AnthropicConvertedMessages convert_anthropic_messages_to_openai(
     const auto &sys = body.at("system");
     std::string sys_text;
     if (sys.is_string()) {
-      sys_text = sys.get<std::string>();
+      sys_text = strip_client_budget_markers(
+          strip_leading_billing_header_line(sys.get_ref<const std::string &>()));
     } else if (sys.is_array()) {
       for (const auto &blk : sys) {
         if (!blk.is_object()) continue;
@@ -1212,12 +1163,20 @@ AnthropicConvertedMessages convert_anthropic_messages_to_openai(
         }
         if (blk.value("type", "") == "text" && blk.contains("text") &&
             blk.at("text").is_string()) {
-          if (!sys_text.empty()) sys_text += "\n";
-          sys_text += blk.at("text").get<std::string>();
+          const auto &raw_text = blk.at("text").get_ref<const std::string &>();
+          if (is_billing_header_system_block(raw_text)) {
+            continue;
+          }
+          const std::string cleaned = strip_client_budget_markers(raw_text);
+          if (!cleaned.empty()) {
+            if (!sys_text.empty()) sys_text += "\n";
+            sys_text += cleaned;
+          }
         }
       }
+      sys_text = strip_client_budget_markers(sys_text);
     }
-    if (!sys_text.empty()) {
+    if (!is_ascii_whitespace_only(sys_text)) {
       out.push_back(OrderedJson{{"role", "system"}, {"content", sys_text}});
     }
   }
@@ -1540,9 +1499,10 @@ bool is_anthropic_web_search_request(const OrderedJson &body) {
   return false;
 }
 
-std::string extract_explicit_session_id(const httplib::Request &req,
-                                        const OrderedJson &body,
-                                        const OrderedJson &normalized_msgs) {
+std::string extract_explicit_session_id(
+    const httplib::Request &req, const OrderedJson &body,
+    const OrderedJson &normalized_msgs,
+    RequestIntentKind kind = RequestIntentKind::MainInteractive) {
   if (body.contains("prompt_cache_key") &&
       body.at("prompt_cache_key").is_string()) {
     const auto &s = body.at("prompt_cache_key").get_ref<const std::string &>();
@@ -1559,6 +1519,9 @@ std::string extract_explicit_session_id(const httplib::Request &req,
     if (md.contains("user_id") && md.at("user_id").is_string()) {
       const auto &uid = md.at("user_id").get_ref<const std::string &>();
       if (!uid.empty()) {
+        if (kind != RequestIntentKind::MainInteractive) {
+          return uid;
+        }
         std::uint64_t fp = 0;
         if (normalized_msgs.is_array()) {
           for (const auto &m : normalized_msgs) {
@@ -1596,26 +1559,8 @@ const char *thinking_control_mode_to_string(ThinkingControlMode mode) noexcept {
 }
 
 ThinkingCapabilities resolve_thinking_capabilities(const ModelInstance &m) {
-  ThinkingCapabilities caps;
-  if (m.chat_template != nullptr) {
-    caps = m.chat_template->metadata().thinking;
-  }
-  if (!caps.supports_thinking_budget && m.tokenizer != nullptr) {
-    caps.supports_thinking_budget =
-        m.tokenizer->lookup_token_id("<think>").has_value() &&
-        m.tokenizer->lookup_token_id("</think>").has_value();
-  }
-  if (caps.mode == ThinkingControlMode::None) {
-    if (caps.reasoning_effort.supported) {
-      caps.mode = ThinkingControlMode::TemplateNative;
-    } else if (caps.supports_thinking_budget && caps.supported) {
-      caps.mode = ThinkingControlMode::BudgetSynthesized;
-      caps.reasoning_effort.supported = true;
-      caps.reasoning_effort.levels = {"low", "medium", "high", "xhigh"};
-      caps.reasoning_effort.default_level = "xhigh";
-    }
-  }
-  return caps;
+  return resolve_model_thinking_capabilities(m.chat_template.get(),
+                                             m.tokenizer.get());
 }
 
 std::optional<std::int32_t> lookup_effort_budget(
@@ -1818,6 +1763,9 @@ OrderedJson extract_anthropic_thinking_kwargs(
       } else if (ttype == "disabled") {
         extra_kwargs["enable_thinking"] = false;
       }
+    } else if (apply_budget && th.contains("budget_tokens") &&
+               !th.at("budget_tokens").is_null()) {
+      body["thinking_budget"] = th.at("budget_tokens");
     }
   }
   if (body.contains("output_config") && !body.at("output_config").is_null()) {
@@ -1834,6 +1782,63 @@ OrderedJson extract_anthropic_thinking_kwargs(
       apply_budget ? out_synthesized_budget : nullptr,
       apply_budget ? out_effective_effort : nullptr);
   return extra_kwargs;
+}
+
+std::optional<ThinkingBudget> finalize_chat_intent_and_thinking_budget(
+    RequestIntentProfile &intent, bool caller_explicit_thinking,
+    bool caller_explicit_max_tokens, const httplib::Request &req,
+    const OrderedJson &body, const OrderedJson &normalized_msgs,
+    const OrderedJson &tools, const ModelInstance &target,
+    const ThinkingCapabilities &thinking_caps,
+    const std::string &effective_effort,
+    std::optional<std::int32_t> synthesized_budget,
+    std::int32_t max_new_tokens, bool max_tokens_clamped, bool explicit_seed,
+    PreparedPromptPlan &prompt_plan) {
+  std::optional<ThinkingBudget> thinking_budget;
+  if (!intent.suppress_thinking) {
+    if (!effective_effort.empty()) {
+      synthesized_budget = scale_effort_budget_for_max_tokens(
+          thinking_caps, effective_effort, target.thinking_effort_budgets,
+          max_new_tokens);
+    }
+    thinking_budget = parse_thinking_budget(
+        body, *target.tokenizer, *prompt_plan.prompt_tokens,
+        synthesized_budget);
+  }
+  const std::optional<std::int32_t> existing_budget =
+      thinking_budget.has_value()
+          ? std::optional<std::int32_t>(thinking_budget->budget)
+          : std::nullopt;
+  finalize_request_intent_postrender(
+      intent, caller_explicit_thinking, caller_explicit_max_tokens,
+      prompt_plan.prompt_opens_think, max_new_tokens, max_tokens_clamped,
+      explicit_seed, existing_budget);
+  if (intent.kind == RequestIntentKind::BoundedAuxiliary) {
+    const std::string aux_session = extract_explicit_session_id(
+        req, body, normalized_msgs, RequestIntentKind::BoundedAuxiliary);
+    std::tie(prompt_plan.session_id, prompt_plan.session_id_hash) =
+        PromptPreparationCache::resolve_session_identity(
+            target.id, tools, normalized_msgs, aux_session,
+            prompt_plan.system_tools_sig_hash,
+            RequestIntentKind::BoundedAuxiliary);
+    if (intent.synthesized_thinking_budget.has_value()) {
+      if (thinking_budget.has_value()) {
+        thinking_budget->budget = *intent.synthesized_thinking_budget;
+      } else if (target.tokenizer->lookup_token_id("<think>").has_value() &&
+                 target.tokenizer->lookup_token_id("</think>").has_value()) {
+        thinking_budget = build_thinking_budget(
+            *intent.synthesized_thinking_budget, *target.tokenizer,
+            *prompt_plan.prompt_tokens);
+      }
+    }
+  } else if (max_tokens_clamped && prompt_plan.prompt_opens_think &&
+             thinking_budget.has_value()) {
+    const std::int32_t cap =
+        max_new_tokens >= 256 ? (max_new_tokens - 256)
+                              : std::max<std::int32_t>(0, max_new_tokens / 2);
+    thinking_budget->budget = std::min(thinking_budget->budget, cap);
+  }
+  return thinking_budget;
 }
 
 void maybe_record_l3_assistant_turn(
@@ -2896,6 +2901,23 @@ struct ServeHttpServer::Impl {
     }
     if (auto fallback = fallback_model(policy)) {
       return {fallback, classify_request_priority(*fallback, body, req)};
+    }
+    if (req != nullptr && req->path.find("/v1/messages") != std::string::npos) {
+      const std::string lower_req = trim_and_lower_ascii(requested);
+      if (lower_req.starts_with("claude-") || lower_req == "sonnet" ||
+          lower_req == "opus" || lower_req == "haiku") {
+        if (!policy.preferred.empty()) {
+          if (const auto pref = host_->find_model(policy.preferred);
+              is_model_available(pref)) {
+            return {pref, classify_request_priority(*pref, body, req)};
+          }
+        }
+        for (const auto &m : host_->models()) {
+          if (is_model_available(m)) {
+            return {m, classify_request_priority(*m, body, req)};
+          }
+        }
+      }
     }
     write_openai_error(res, 404, "Model '" + requested + "' not found",
                        "invalid_request_error", "model_not_found");
@@ -4793,6 +4815,7 @@ struct ServeHttpServer::Impl {
     std::optional<ThinkingBudget> thinking_budget;
     OutputParserOptions parser_opts;
     StructuredOutputRequest so_req;
+    RequestIntentProfile intent;
 
     try {
       stream = parse_stream_flag(body);
@@ -4904,10 +4927,6 @@ struct ServeHttpServer::Impl {
           resolve_thinking_capabilities(*target);
       std::optional<std::int32_t> synthesized_budget;
       std::string effective_effort;
-      if (so_req.best_effort_json && !caller_explicit_thinking) {
-        extra_kwargs["enable_thinking"] = false;
-        extra_kwargs.erase("reasoning_effort");
-      }
       normalize_thinking_and_effort_kwargs(
           chat_thinking_caps, extra_kwargs, target->thinking_effort_budgets,
           &synthesized_budget, &effective_effort);
@@ -4927,17 +4946,28 @@ struct ServeHttpServer::Impl {
 
       OrderedJson normalized_msgs =
           normalize_system_messages_for_template(body.at("messages"));
-      if (so_req.best_effort_json) {
-        append_json_hint_to_last_user_message(normalized_msgs, so_req);
+      append_best_effort_json_hint(normalized_msgs, so_req.best_effort_json,
+                                   so_req.schema_hint);
+
+      const bool tools_empty = !tools.is_array() || tools.empty();
+      intent = classify_request_intent_prerender(
+          caller_explicit_thinking, so_req.best_effort_json, stream,
+          tools_empty, normalized_msgs);
+      if (intent.suppress_thinking) {
+        apply_intent_thinking_suppression(intent, chat_thinking_caps,
+                                          extra_kwargs);
+        synthesized_budget.reset();
+        effective_effort.clear();
+        body.erase("thinking_budget");
       }
 
-      const std::string explicit_session =
-          extract_explicit_session_id(req, body, normalized_msgs);
+      const std::string explicit_session = extract_explicit_session_id(
+          req, body, normalized_msgs, intent.kind);
       prompt_plan = prompt_prep_cache_.prepare_chat_prompt(
           target->id, *target->chat_template, *target->tokenizer,
           normalized_msgs, tools, extra_kwargs, {}, /*tools_pinned=*/false,
           /*system_pinned=*/false, explicit_session,
-          [&req]() { return is_request_disconnected(req); });
+          [&req]() { return is_request_disconnected(req); }, intent.kind);
       if (!prompt_plan.prompt_tokens || prompt_plan.prompt_tokens->empty()) {
         throw std::invalid_argument("rendered prompt produced zero tokens");
       }
@@ -4950,18 +4980,11 @@ struct ServeHttpServer::Impl {
         res.set_header("X-MIV-Clamped-Max-Tokens",
                        std::to_string(max_new_tokens));
       }
-      if (!effective_effort.empty()) {
-        synthesized_budget = scale_effort_budget_for_max_tokens(
-            chat_thinking_caps, effective_effort,
-            target->thinking_effort_budgets, max_new_tokens);
-      }
-      thinking_budget = parse_thinking_budget(
-          body, *target->tokenizer, *prompt_plan.prompt_tokens,
-          synthesized_budget);
-      apply_auxiliary_thinking_budget_guard(
-          thinking_budget, prompt_plan.prompt_opens_think,
-          caller_explicit_thinking, caller_explicit_max_tokens, max_new_tokens,
-          max_tok_res.clamped, *target->tokenizer, *prompt_plan.prompt_tokens);
+      thinking_budget = finalize_chat_intent_and_thinking_budget(
+          intent, caller_explicit_thinking, caller_explicit_max_tokens, req,
+          body, normalized_msgs, tools, *target, chat_thinking_caps,
+          effective_effort, synthesized_budget, max_new_tokens,
+          max_tok_res.clamped, sampling.explicit_seed, prompt_plan);
 
       parser_opts.enable_thinking_split = true;
       parser_opts.initial_in_thinking = prompt_plan.prompt_opens_think;
@@ -5003,6 +5026,7 @@ struct ServeHttpServer::Impl {
     submit_req.thinking_budget = std::move(thinking_budget);
     submit_req.emit_started_event = true;
     submit_req.priority = resolved.priority;
+    submit_req.stream_role = to_session_stream_role(intent.kind);
     submit_req.session_id = prompt_plan.session_id;
     submit_req.session_id_hash = prompt_plan.session_id_hash;
     submit_req.checkpoint_targets = prompt_plan.checkpoint_targets;
@@ -5875,6 +5899,110 @@ struct ServeHttpServer::Impl {
         });
   }
 
+  struct AnthropicPreparedPlan {
+    bool stream = false;
+    bool caller_explicit_thinking = false;
+    bool caller_explicit_max_tokens = false;
+    bool tools_enabled = true;
+    bool tools_pinned = false;
+    StructuredOutputRequest so_req;
+    AnthropicConvertedMessages converted;
+    OrderedJson tools;
+    ThinkingCapabilities thinking_caps;
+    OrderedJson extra_kwargs;
+    std::optional<std::int32_t> synthesized_budget;
+    std::string effective_effort;
+    RequestIntentProfile intent;
+    PreparedPromptPlan prompt_plan;
+    bool disconnected_pre_render = false;
+  };
+
+  // Single shared Anthropic prompt preparation path used by BOTH
+  // /v1/messages/count_tokens and /v1/messages to guarantee 100% token parity.
+  AnthropicPreparedPlan prepare_anthropic_messages_plan(
+      const httplib::Request &req, httplib::Response &res, OrderedJson &body,
+      const ModelInstance &target, const char *endpoint_path) {
+    AnthropicPreparedPlan out;
+    out.caller_explicit_thinking = has_explicit_thinking_config(body);
+    out.caller_explicit_max_tokens = has_explicit_max_tokens_config(body);
+    apply_generation_defaults(body, target.generation_defaults,
+                              target.chat_template.get());
+    out.stream = parse_stream_flag(body);
+    if (body.contains("messages")) {
+      const auto media_san = sanitize_messages_for_text_only_model(
+          body.at("messages"), config.unsupported_media_policy);
+      if (media_san.stripped_count > 0) {
+        res.set_header("X-MIV-Media-Stripped",
+                       std::to_string(media_san.stripped_count));
+      }
+    }
+    out.so_req = parse_structured_output_request(
+        body, config.strict_json_schema_policy, /*is_anthropic=*/true);
+    if (out.so_req.best_effort_json) {
+      res.set_header("X-MIV-Structured-Output-Mode",
+                     "best_effort_unconstrained");
+    }
+
+    if (is_request_disconnected(req)) {
+      (out.stream ? client_disconnects_stream : client_disconnects_non_stream)
+          .fetch_add(1, std::memory_order_relaxed);
+      log_client_disconnect(endpoint_path,
+                            out.stream ? "stream" : "non_stream", "pre_render");
+      res.status = 499;
+      out.disconnected_pre_render = true;
+      return out;
+    }
+
+    out.converted = convert_anthropic_messages_to_openai(body);
+    append_best_effort_json_hint(out.converted.messages,
+                                 out.so_req.best_effort_json,
+                                 out.so_req.schema_hint);
+
+    std::string forced_tool_name;
+    if (body.contains("tool_choice") && body.at("tool_choice").is_object()) {
+      const std::string tct = body.at("tool_choice").value("type", "");
+      if (tct == "none") {
+        out.tools_enabled = false;
+      } else if (tct == "tool") {
+        forced_tool_name = body.at("tool_choice").value("name", "");
+      }
+    }
+    out.tools = out.tools_enabled
+                    ? convert_anthropic_tools_to_openai(body, out.tools_pinned,
+                                                        forced_tool_name)
+                    : OrderedJson();
+    if (out.tools_enabled && forced_tool_name.empty()) {
+      merge_cached_mcp_tools_openai(out.tools);
+    }
+
+    out.thinking_caps = resolve_thinking_capabilities(target);
+    out.extra_kwargs = extract_anthropic_thinking_kwargs(
+        body, out.thinking_caps, target.thinking_effort_budgets,
+        /*apply_budget=*/true, &out.synthesized_budget, &out.effective_effort);
+
+    const bool tools_empty = !out.tools.is_array() || out.tools.empty();
+    out.intent = classify_request_intent_prerender(
+        out.caller_explicit_thinking, out.so_req.best_effort_json, out.stream,
+        tools_empty, out.converted.messages);
+    if (out.intent.suppress_thinking) {
+      apply_intent_thinking_suppression(out.intent, out.thinking_caps,
+                                        out.extra_kwargs);
+      out.synthesized_budget.reset();
+      out.effective_effort.clear();
+      body.erase("thinking_budget");
+    }
+
+    const std::string explicit_session = extract_explicit_session_id(
+        req, body, out.converted.messages, out.intent.kind);
+    out.prompt_plan = prompt_prep_cache_.prepare_chat_prompt(
+        target.id, *target.chat_template, *target.tokenizer,
+        out.converted.messages, out.tools, out.extra_kwargs,
+        out.converted.cache_control_msg_indices, out.tools_pinned,
+        out.converted.system_pinned, explicit_session,
+        [&req]() { return is_request_disconnected(req); }, out.intent.kind);
+    return out;
+  }
+
   void handle_anthropic_count_tokens(const httplib::Request &req,
                                      httplib::Response &res) {
     OrderedJson body;
@@ -5893,74 +6021,24 @@ struct ServeHttpServer::Impl {
     const auto resolved = resolve_target_model(body, res, &req);
     const auto &target = resolved.model;
     if (target == nullptr) return;
-    const bool caller_explicit_thinking = has_explicit_thinking_config(body);
-    apply_generation_defaults(body, target->generation_defaults,
-                              target->chat_template.get());
+    bool stream_flag = false;
     try {
-      if (is_request_disconnected(req)) {
-        client_disconnects_non_stream.fetch_add(1, std::memory_order_relaxed);
-        log_client_disconnect("/v1/messages/count_tokens", "non_stream",
-                              "pre_render");
-        res.status = 499;
+      const auto prepared = prepare_anthropic_messages_plan(
+          req, res, body, *target, "/v1/messages/count_tokens");
+      stream_flag = prepared.stream;
+      if (prepared.disconnected_pre_render) {
         return;
       }
-      if (body.contains("messages")) {
-        const auto media_san = sanitize_messages_for_text_only_model(
-            body.at("messages"), config.unsupported_media_policy);
-        if (media_san.stripped_count > 0) {
-          res.set_header("X-MIV-Media-Stripped",
-                         std::to_string(media_san.stripped_count));
-        }
-      }
-      const auto so_req = parse_structured_output_request(
-          body, config.strict_json_schema_policy, /*is_anthropic=*/true);
-      auto converted = convert_anthropic_messages_to_openai(body);
-      if (so_req.best_effort_json) {
-        append_json_hint_to_last_user_message(converted.messages, so_req);
-      }
-
-      bool tools_enabled = true;
-      std::string forced_tool_name;
-      if (body.contains("tool_choice") && body.at("tool_choice").is_object()) {
-        const std::string tct = body.at("tool_choice").value("type", "");
-        if (tct == "none") {
-          tools_enabled = false;
-        } else if (tct == "tool") {
-          forced_tool_name = body.at("tool_choice").value("name", "");
-        }
-      }
-      bool tools_pinned = false;
-      OrderedJson tools =
-          tools_enabled
-              ? convert_anthropic_tools_to_openai(body, tools_pinned,
-                                                  forced_tool_name)
-              : OrderedJson();
-      if (tools_enabled && forced_tool_name.empty()) {
-        merge_cached_mcp_tools_openai(tools);
-      }
-
-      OrderedJson extra_kwargs = extract_anthropic_thinking_kwargs(
-          body, resolve_thinking_capabilities(*target),
-          target->thinking_effort_budgets, /*apply_budget=*/false);
-      if (so_req.best_effort_json && !caller_explicit_thinking) {
-        extra_kwargs["enable_thinking"] = false;
-        extra_kwargs.erase("reasoning_effort");
-      }
-      const std::string explicit_session =
-          extract_explicit_session_id(req, body, converted.messages);
-      const PreparedPromptPlan plan = prompt_prep_cache_.prepare_chat_prompt(
-          target->id, *target->chat_template, *target->tokenizer,
-          converted.messages, tools, extra_kwargs,
-          converted.cache_control_msg_indices, tools_pinned,
-          converted.system_pinned, explicit_session,
-          [&req]() { return is_request_disconnected(req); });
       const std::size_t input_tokens =
-          plan.prompt_tokens ? plan.prompt_tokens->size() : 0U;
+          prepared.prompt_plan.prompt_tokens
+              ? prepared.prompt_plan.prompt_tokens->size()
+              : 0U;
       write_json_response(res, 200, {{"input_tokens", input_tokens}});
     } catch (const RequestCancelledException &) {
-      client_disconnects_non_stream.fetch_add(1, std::memory_order_relaxed);
-      log_client_disconnect("/v1/messages/count_tokens", "non_stream",
-                            "tokenize");
+      (stream_flag ? client_disconnects_stream : client_disconnects_non_stream)
+          .fetch_add(1, std::memory_order_relaxed);
+      log_client_disconnect("/v1/messages/count_tokens",
+                            stream_flag ? "stream" : "non_stream", "tokenize");
       res.status = 499;
     } catch (const HttpStructuredError &err) {
       write_anthropic_error(res, err.status, err.type, err.what(), err.code,
@@ -6005,10 +6083,6 @@ struct ServeHttpServer::Impl {
     const auto &target = resolved.model;
     if (target == nullptr) return;
     host_->touch_model_activity(target->id);
-    const bool caller_explicit_thinking = has_explicit_thinking_config(body);
-    const bool caller_explicit_max_tokens = has_explicit_max_tokens_config(body);
-    apply_generation_defaults(body, target->generation_defaults,
-                              target->chat_template.get());
 
     bool stream = false;
     SamplingSpec sampling;
@@ -6019,9 +6093,18 @@ struct ServeHttpServer::Impl {
     std::optional<ThinkingBudget> thinking_budget;
     OutputParserOptions parser_opts;
     StructuredOutputRequest so_req;
+    RequestIntentProfile intent;
 
     try {
-      stream = parse_stream_flag(body);
+      auto prepared = prepare_anthropic_messages_plan(req, res, body, *target,
+                                                      "/v1/messages");
+      stream = prepared.stream;
+      if (prepared.disconnected_pre_render) {
+        return;
+      }
+      so_req = std::move(prepared.so_req);
+      intent = prepared.intent;
+
       const auto samp_res =
           resolve_sampling_spec(body, config.clamp_sampling_params);
       sampling = samp_res.spec;
@@ -6038,77 +6121,8 @@ struct ServeHttpServer::Impl {
           }
         }
       }
-      if (body.contains("messages")) {
-        const auto media_san = sanitize_messages_for_text_only_model(
-            body.at("messages"), config.unsupported_media_policy);
-        if (media_san.stripped_count > 0) {
-          res.set_header("X-MIV-Media-Stripped",
-                         std::to_string(media_san.stripped_count));
-        }
-      }
-      so_req = parse_structured_output_request(
-          body, config.strict_json_schema_policy, /*is_anthropic=*/true);
-      if (so_req.best_effort_json) {
-        res.set_header("X-MIV-Structured-Output-Mode",
-                       "best_effort_unconstrained");
-      }
 
-      if (is_request_disconnected(req)) {
-        (stream ? client_disconnects_stream : client_disconnects_non_stream)
-            .fetch_add(1, std::memory_order_relaxed);
-        log_client_disconnect("/v1/messages",
-                              stream ? "stream" : "non_stream", "pre_render");
-        res.status = 499;
-        return;
-      }
-
-      auto converted = convert_anthropic_messages_to_openai(body);
-      if (so_req.best_effort_json) {
-        append_json_hint_to_last_user_message(converted.messages, so_req);
-      }
-
-      bool tools_enabled = true;
-      std::string forced_tool_name;
-      if (body.contains("tool_choice") && body.at("tool_choice").is_object()) {
-        const std::string tct = body.at("tool_choice").value("type", "");
-        if (tct == "none") {
-          tools_enabled = false;
-        } else if (tct == "tool") {
-          forced_tool_name = body.at("tool_choice").value("name", "");
-        }
-      }
-      bool tools_pinned = false;
-      OrderedJson tools =
-          tools_enabled
-              ? convert_anthropic_tools_to_openai(body, tools_pinned,
-                                                  forced_tool_name)
-              : OrderedJson();
-      if (tools_enabled && forced_tool_name.empty()) {
-        merge_cached_mcp_tools_openai(tools);
-      }
-
-      const ThinkingCapabilities anth_thinking_caps =
-          resolve_thinking_capabilities(*target);
-      std::optional<std::int32_t> synthesized_budget;
-      std::string effective_effort;
-      OrderedJson extra_kwargs = extract_anthropic_thinking_kwargs(
-          body, anth_thinking_caps, target->thinking_effort_budgets,
-          /*apply_budget=*/true, &synthesized_budget, &effective_effort);
-      if (so_req.best_effort_json && !caller_explicit_thinking) {
-        extra_kwargs["enable_thinking"] = false;
-        extra_kwargs.erase("reasoning_effort");
-        synthesized_budget.reset();
-        effective_effort.clear();
-      }
-
-      const std::string explicit_session =
-          extract_explicit_session_id(req, body, converted.messages);
-      prompt_plan = prompt_prep_cache_.prepare_chat_prompt(
-          target->id, *target->chat_template, *target->tokenizer,
-          converted.messages, tools, extra_kwargs,
-          converted.cache_control_msg_indices, tools_pinned,
-          converted.system_pinned, explicit_session,
-          [&req]() { return is_request_disconnected(req); });
+      prompt_plan = std::move(prepared.prompt_plan);
       if (!prompt_plan.prompt_tokens || prompt_plan.prompt_tokens->empty()) {
         throw std::invalid_argument("rendered prompt produced zero tokens");
       }
@@ -6121,18 +6135,13 @@ struct ServeHttpServer::Impl {
         res.set_header("X-MIV-Clamped-Max-Tokens",
                        std::to_string(max_new_tokens));
       }
-      if (!effective_effort.empty()) {
-        synthesized_budget = scale_effort_budget_for_max_tokens(
-            anth_thinking_caps, effective_effort,
-            target->thinking_effort_budgets, max_new_tokens);
-      }
-      thinking_budget = parse_thinking_budget(
-          body, *target->tokenizer, *prompt_plan.prompt_tokens,
-          synthesized_budget);
-      apply_auxiliary_thinking_budget_guard(
-          thinking_budget, prompt_plan.prompt_opens_think,
-          caller_explicit_thinking, caller_explicit_max_tokens, max_new_tokens,
-          max_tok_res.clamped, *target->tokenizer, *prompt_plan.prompt_tokens);
+      thinking_budget = finalize_chat_intent_and_thinking_budget(
+          intent, prepared.caller_explicit_thinking,
+          prepared.caller_explicit_max_tokens, req, body,
+          prepared.converted.messages, prepared.tools, *target,
+          prepared.thinking_caps, prepared.effective_effort,
+          prepared.synthesized_budget, max_new_tokens, max_tok_res.clamped,
+          sampling.explicit_seed, prompt_plan);
 
       bool eager_tool = true;
       if (body.contains("eager_input_streaming") &&
@@ -6142,10 +6151,10 @@ struct ServeHttpServer::Impl {
 
       parser_opts.enable_thinking_split = true;
       parser_opts.initial_in_thinking = prompt_plan.prompt_opens_think;
-      parser_opts.enable_tool_parsing = tools_enabled;
+      parser_opts.enable_tool_parsing = prepared.tools_enabled;
       parser_opts.eager_tool_streaming = eager_tool;
       parser_opts.stop_strings = std::move(stop_strings);
-      parser_opts.tool_param_types = extract_tool_param_types(tools);
+      parser_opts.tool_param_types = extract_tool_param_types(prepared.tools);
     } catch (const RequestCancelledException &) {
       (stream ? client_disconnects_stream : client_disconnects_non_stream)
           .fetch_add(1, std::memory_order_relaxed);
@@ -6187,6 +6196,7 @@ struct ServeHttpServer::Impl {
     submit_req.thinking_budget = std::move(thinking_budget);
     submit_req.emit_started_event = true;
     submit_req.priority = resolved.priority;
+    submit_req.stream_role = to_session_stream_role(intent.kind);
     submit_req.session_id = prompt_plan.session_id;
     submit_req.session_id_hash = prompt_plan.session_id_hash;
     submit_req.checkpoint_targets = prompt_plan.checkpoint_targets;

@@ -1,0 +1,117 @@
+#pragma once
+
+#include "omlx_m5/types.h"
+#include "serve/chat_template.h"
+#include "serve/tokenizer.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace omlx::m5::serve {
+
+enum class RequestIntentKind : std::uint8_t {
+  MainInteractive = 0,
+  StructuredClassifier = 1,
+  BoundedAuxiliary = 2,
+};
+
+[[nodiscard]] constexpr omlx::m5::SessionStreamRole
+to_session_stream_role(RequestIntentKind kind) noexcept {
+  switch (kind) {
+  case RequestIntentKind::MainInteractive:
+    return omlx::m5::SessionStreamRole::MainInteractive;
+  case RequestIntentKind::StructuredClassifier:
+    return omlx::m5::SessionStreamRole::StructuredClassifier;
+  case RequestIntentKind::BoundedAuxiliary:
+    return omlx::m5::SessionStreamRole::BoundedAuxiliary;
+  }
+  return omlx::m5::SessionStreamRole::MainInteractive;
+}
+
+[[nodiscard]] constexpr const char *
+request_intent_kind_to_string(RequestIntentKind kind) noexcept {
+  switch (kind) {
+  case RequestIntentKind::MainInteractive:
+    return "main_interactive";
+  case RequestIntentKind::StructuredClassifier:
+    return "structured_classifier";
+  case RequestIntentKind::BoundedAuxiliary:
+    return "bounded_auxiliary";
+  }
+  return "main_interactive";
+}
+
+struct RequestIntentProfile {
+  RequestIntentKind kind = RequestIntentKind::MainInteractive;
+  bool suppress_thinking = false;
+  std::optional<std::int32_t> synthesized_thinking_budget;
+  bool auto_mode_classifier = false;
+};
+
+// Returns true only when the caller explicitly requested thinking/reasoning
+// controls, ignoring empty wrapper objects like {"thinking": {}},
+// {"reasoning": {}}, or {"reasoning": {"summary": "auto"}}.
+[[nodiscard]] bool has_explicit_thinking_config(const OrderedJson &body);
+
+// Returns true when max_tokens / max_completion_tokens / max_output_tokens is
+// explicitly present and non-null on the raw request body.
+[[nodiscard]] bool has_explicit_max_tokens_config(const OrderedJson &body);
+
+// Applies per-model generation_defaults and chat_template sampling defaults
+// consistently across /v1/chat/completions, /v1/messages, and /v1/responses.
+void apply_generation_defaults_ordered(
+    OrderedJson &body, const nlohmann::json &defaults,
+    const ChatTemplate *chat_template = nullptr);
+
+// Resolves full ThinkingCapabilities including tokenizer <think>/</think>
+// support and BudgetSynthesized fallback mode.
+[[nodiscard]] ThinkingCapabilities
+resolve_model_thinking_capabilities(const ChatTemplate *chat_template,
+                                    const Tokenizer *tokenizer);
+
+// Volatile client noise helpers for Claude Code / Anthropic / OpenAI system text.
+[[nodiscard]] bool is_ascii_whitespace_only(std::string_view text) noexcept;
+[[nodiscard]] bool is_billing_header_system_block(std::string_view text) noexcept;
+[[nodiscard]] std::string strip_leading_billing_header_line(std::string_view text);
+[[nodiscard]] std::string strip_client_budget_markers(std::string_view text);
+
+// Case-insensitive check for Claude Code auto-mode safety classifier system prompt.
+[[nodiscard]] bool
+contains_auto_mode_classifier_marker(std::string_view system_text);
+
+// Pre-render classification: detects StructuredClassifier (best-effort JSON or
+// Claude Code auto-mode safety classifier) when !caller_explicit_thinking.
+[[nodiscard]] RequestIntentProfile classify_request_intent_prerender(
+    bool caller_explicit_thinking, bool best_effort_json, bool stream,
+    bool tools_empty, const OrderedJson &normalized_messages,
+    std::string_view extra_instructions = {});
+
+// Applies StructuredClassifier thinking suppression to template kwargs.
+void apply_intent_thinking_suppression(const RequestIntentProfile &intent,
+                                       const ThinkingCapabilities &caps,
+                                       OrderedJson &extra_kwargs);
+
+// Computes the BoundedAuxiliary thinking budget according to exact reserve rules.
+[[nodiscard]] std::int32_t compute_bounded_auxiliary_thinking_budget(
+    std::int32_t max_new_tokens, bool clamped,
+    std::optional<std::int32_t> existing_budget = std::nullopt) noexcept;
+
+// Post-render classification: upgrades MainInteractive -> BoundedAuxiliary when
+// !caller_explicit_thinking && prompt_opens_think && (clamped ||
+// (caller_explicit_max_tokens && 256 <= max_new_tokens <= 4096 && !explicit_seed)).
+void finalize_request_intent_postrender(
+    RequestIntentProfile &intent, bool caller_explicit_thinking,
+    bool caller_explicit_max_tokens, bool prompt_opens_think,
+    std::int32_t max_new_tokens, bool clamped, bool explicit_seed,
+    std::optional<std::int32_t> existing_budget = std::nullopt) noexcept;
+
+// Appends best-effort JSON hint (with 2048-byte capped schema hint) to the
+// trailing user message, supporting null, string, and array content formats.
+void append_best_effort_json_hint(OrderedJson &messages, bool best_effort_json,
+                                  std::string_view schema_hint);
+
+} // namespace omlx::m5::serve

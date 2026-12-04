@@ -3,6 +3,7 @@
 #include "omlx_m5/types.h"
 #include "serve/byte_span.h"
 #include "serve/chat_template.h"
+#include "serve/request_intent.h"
 #include "serve/tokenizer.h"
 
 #include <atomic>
@@ -27,6 +28,7 @@ namespace omlx::m5::serve {
 
 struct PreparedPromptPlan {
   std::uint64_t full_request_hash = 0; // Hash of (model_id, tools, messages, template_kwargs)
+  std::uint64_t system_tools_sig_hash = 0; // Deterministic hash of (leading system/dev, tools, suppress_thinking)
   std::uint64_t session_id_hash = 0;   // Stable session lineage hash
   std::string session_id;              // Explicit or derived session affinity ID
   std::shared_ptr<const std::vector<std::int32_t>> prompt_tokens;
@@ -84,6 +86,20 @@ public:
       std::span<const std::size_t> extra_delta_msg_indices = {},
       const std::function<bool()> &is_cancelled = {});
 
+  [[nodiscard]] static std::uint64_t compute_system_tools_sig_hash(
+      const OrderedJson &normalized_messages,
+      const OrderedJson &normalized_tools,
+      bool suppress_thinking) noexcept;
+
+  [[nodiscard]] static std::pair<std::string, std::uint64_t>
+  resolve_session_identity(
+      std::string_view model_id,
+      const OrderedJson &normalized_tools,
+      const OrderedJson &normalized_messages,
+      std::string explicit_session_id,
+      std::uint64_t system_tools_sig_hash,
+      RequestIntentKind intent_kind = RequestIntentKind::MainInteractive);
+
   [[nodiscard]] PreparedPromptPlan prepare_chat_prompt(
       std::string_view model_id,
       const ChatTemplate &tmpl,
@@ -95,7 +111,8 @@ public:
       bool tools_pinned,
       bool system_pinned,
       std::string explicit_session_id,
-      const std::function<bool()> &is_cancelled = {});
+      const std::function<bool()> &is_cancelled = {},
+      RequestIntentKind intent_kind = RequestIntentKind::MainInteractive);
 
   void record_assistant_turn_tokens(
       const OrderedJson &assistant_message,

@@ -85,6 +85,7 @@ add_library(
   src/serve/output_parser.cpp
   src/serve/prompt_prep_cache.cpp
   src/serve/provider_registry.cpp
+  src/serve/request_intent.cpp
   src/serve/responses_store.cpp
   src/serve/tokenizer.cpp
   src/serve/uds_sidecar_backend.cpp

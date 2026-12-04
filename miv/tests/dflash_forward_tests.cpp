@@ -103,12 +103,22 @@ int main(int argc, char **argv) {
         context);
     auto test_features = context.make_buffer(4096 * 256 * 2);
     const auto before_draft = context.registry_stats();
+    const auto contract = position ? SamplingContract::PositionCoupledV1
+                                   : SamplingContract::LegacyRejectionV1;
+    const auto skey = [&](float temp, std::uint64_t seed) {
+      return SamplingCouplingKey{
+          .seed = seed,
+          .purpose = position ? target_sampling_purpose : draft_sampling_purpose,
+          .temperature = temp,
+          .contract = contract,
+      };
+    };
     DFlashForward draft(context, draft_weights, draft_config, 4096,
                         target.embedding_weight(), target.head_weight(),
                         test_features, argv[3], false,
                         row_exact ? LinearNumericPolicy::RowExactPortableV1
                                   : LinearNumericPolicy::Legacy,
-                        position?SamplingContract::PositionCoupledV1:SamplingContract::LegacyRejectionV1);
+                        contract);
     const auto installed = context.registry_stats();
     const auto draft_memory = plan_dflash_forward_memory(draft_config, 4096);
     const auto numeric_profile = draft.inspect_profile();
@@ -151,12 +161,12 @@ int main(int argc, char **argv) {
       for (size_t i = 0; i < raw.size(); ++i)
         raw[i] = std::bit_cast<std::uint32_t>(features[i]) >> 16;
       test_features.write(std::as_bytes(std::span(raw)));
-      auto cpu = draft.propose(7, test.at("context"), test.at("k"), 0, 123,
-                               false, true, true);
-      auto direct = draft.propose(7, test.at("context"), test.at("k"), 0, 123,
-                                  false, true);
-      auto icb = draft.propose(7, test.at("context"), test.at("k"), 0, 123,
-                               true, true);
+      auto cpu = draft.propose(7, test.at("context"), test.at("k"),
+                               skey(0.0F, 123), false, true, true);
+      auto direct = draft.propose(7, test.at("context"), test.at("k"),
+                                  skey(0.0F, 123), false, true);
+      auto icb = draft.propose(7, test.at("context"), test.at("k"),
+                               skey(0.0F, 123), true, true);
       if (direct.hidden != icb.hidden || direct.logits != icb.logits ||
           direct.selection.tokens != icb.selection.tokens ||
           direct.selection.tokens != cpu.selection.tokens ||
@@ -187,12 +197,12 @@ int main(int argc, char **argv) {
         auto selected = temperature == 0
                             ? direct
                             : draft.propose(7, test.at("context"), test.at("k"),
-                                            temperature, 123, true, true);
+                                            skey(temperature, 123), true, true);
         auto reference =
             temperature == 0
                 ? cpu
                 : draft.propose(7, test.at("context"), test.at("k"),
-                                temperature, 123, true, true, true);
+                                skey(temperature, 123), true, true, true);
         if (selected.selection.tokens != reference.selection.tokens ||
             selected.selection.steps.size() != reference.selection.steps.size())
           throw std::runtime_error("GPU conditional selector token mismatch");
@@ -244,8 +254,8 @@ int main(int argc, char **argv) {
       for (float temperature : {0.0F, 0.7F}) {
         const auto seed = 123U + 17U * k;
         const auto cpu =
-            draft.propose(7, 33, k, temperature, seed, true, true, true);
-        const auto gpu = draft.propose(7, 33, k, temperature, seed);
+            draft.propose(7, 33, k, skey(temperature, seed), true, true, true);
+        const auto gpu = draft.propose(7, 33, k, skey(temperature, seed));
         if (!gpu.hidden.empty() || !gpu.logits.empty() || !gpu.gpu_selector ||
             gpu.compact_cpu_fallback ||
             gpu.selection.tokens != cpu.selection.tokens ||
@@ -272,7 +282,7 @@ int main(int argc, char **argv) {
              {"tokens", gpu.selection.tokens}});
       }
     const auto edge_reference =
-        draft.propose(7, 33, 1, 2.0F, 0, true, true, true);
+        draft.propose(7, 33, 1, skey(2.0F, 0), true, true, true);
     const auto &edge_q = edge_reference.selection.steps.front().probabilities;
     std::uint64_t edge_seed = 0;
     for (std::uint64_t seed = 1; seed < 200000 && !edge_seed; ++seed) {
@@ -300,8 +310,8 @@ int main(int argc, char **argv) {
     if (!edge_seed)
       throw std::runtime_error("P03 could not exercise random boundary");
     const auto edge_cpu =
-        draft.propose(7, 33, 1, 2.0F, edge_seed, true, true, true);
-    const auto edge_gpu = draft.propose(7, 33, 1, 2.0F, edge_seed);
+        draft.propose(7, 33, 1, skey(2.0F, edge_seed), true, true, true);
+    const auto edge_gpu = draft.propose(7, 33, 1, skey(2.0F, edge_seed));
     if (!edge_gpu.compact_cpu_fallback ||
         edge_gpu.selection.tokens != edge_cpu.selection.tokens ||
         edge_gpu.selection.steps.front().candidate_ids !=
@@ -322,7 +332,8 @@ int main(int argc, char **argv) {
     for (unsigned length : {1U, 3U, 7U, 12U, 20U, 32U, 33U, 63U, 64U, 65U, 127U,
                             128U, 129U, 1023U, 1024U, 1025U, 2048U, 2049U,
                             4096U}) {
-      auto incremental = draft.propose(7, length, 7, 0, 123, true, true);
+      auto incremental =
+          draft.propose(7, length, 7, skey(0.0F, 123), true, true);
       const unsigned first = length >= draft_config.sliding_window
                                  ? length - draft_config.sliding_window + 1
                                  : 0;
@@ -331,14 +342,14 @@ int main(int argc, char **argv) {
           incremental.context_rows_launched > 2 * std::max(1U, expected_new))
         throw std::runtime_error(
             "draft incremental context work disagrees with frontier");
-      auto hot = draft.propose(7, length, 7, 0, 123, true, true);
+      auto hot = draft.propose(7, length, 7, skey(0.0F, 123), true, true);
       if (hot.context_rows_projected || hot.hidden != incremental.hidden ||
           hot.logits != incremental.logits ||
           hot.selection.tokens != incremental.selection.tokens)
         throw std::runtime_error(
             "hot draft repeated context or changed outputs");
       draft.reset();
-      auto cold = draft.propose(7, length, 7, 0, 123, true, true);
+      auto cold = draft.propose(7, length, 7, skey(0.0F, 123), true, true);
       if (incremental.hidden != cold.hidden ||
           incremental.logits != cold.logits ||
           incremental.selection.tokens != cold.selection.tokens)
@@ -356,14 +367,14 @@ int main(int argc, char **argv) {
     }
     bool rewind_rejected = false;
     try {
-      static_cast<void>(draft.propose(7, 1, 7, 0, 123));
+      static_cast<void>(draft.propose(7, 1, 7, skey(0.0F, 123)));
     } catch (const std::invalid_argument &) {
       rewind_rejected = true;
     }
     if (!rewind_rejected)
       throw std::runtime_error("draft reused a rewound sequence");
     draft.reset();
-    static_cast<void>(draft.propose(7, 1, 7, 0, 123));
+    static_cast<void>(draft.propose(7, 1, 7, skey(0.0F, 123)));
     const auto after = context.registry_stats();
     if (installed.pipelines_compiled != after.pipelines_compiled ||
         installed.command_plans_built != after.command_plans_built ||
@@ -569,7 +580,8 @@ int main(int argc, char **argv) {
     // M5 Pro 20-GPU core scaling (OMLX_M5_GPU_CORES=20 -> target_sk=2).
     {
       draft.reset();
-      const auto base_ref = draft.propose(7, 33, 4, 0.0F, 123, true, true);
+      const auto base_ref =
+          draft.propose(7, 33, 4, skey(0.0F, 123), true, true);
       ScopedEnv pro_cores("OMLX_M5_GPU_CORES", "20");
       DFlashForward pro_draft(
           context, draft_weights, draft_config, 256, target.embedding_weight(),
@@ -600,8 +612,9 @@ int main(int argc, char **argv) {
         }
       }
       const auto pro_direct =
-          pro_draft.propose(7, 33, 4, 0.0F, 123, false, true);
-      const auto pro_icb = pro_draft.propose(7, 33, 4, 0.0F, 123, true, true);
+          pro_draft.propose(7, 33, 4, skey(0.0F, 123), false, true);
+      const auto pro_icb =
+          pro_draft.propose(7, 33, 4, skey(0.0F, 123), true, true);
       if (pro_direct.hidden != pro_icb.hidden ||
           pro_direct.logits != pro_icb.logits ||
           pro_direct.selection.tokens != pro_icb.selection.tokens ||

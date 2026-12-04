@@ -175,65 +175,59 @@ inline void sync_draft_target_epoch(Drafter &draft, std::uint64_t epoch) {
 template <class Drafter>
 inline DFlash2DraftResult invoke_draft_propose(
     Drafter &draft, std::uint32_t anchor, std::uint32_t context_tokens,
-    std::uint32_t draft_tokens, float temperature, std::uint64_t seed,
-    bool use_icb, bool inspect_tensors, bool cpu_selector, bool tokens_only,
-    std::uint32_t sample_top_k = 0U, float top_p = 1.0F, float min_p = 0.0F) {
+    std::uint32_t draft_tokens, const SamplingCouplingKey &sampling,
+    bool use_icb, bool inspect_tensors, bool cpu_selector, bool tokens_only) {
   if constexpr (requires {
-                  draft.propose(anchor, context_tokens, draft_tokens,
-                                temperature, seed, use_icb, inspect_tensors,
-                                cpu_selector, tokens_only, sample_top_k, top_p,
-                                min_p);
+                  draft.propose(anchor, context_tokens, draft_tokens, sampling,
+                                use_icb, inspect_tensors, cpu_selector,
+                                tokens_only);
                 }) {
-    return draft.propose(anchor, context_tokens, draft_tokens, temperature,
-                         seed, use_icb, inspect_tensors, cpu_selector,
-                         tokens_only, sample_top_k, top_p, min_p);
+    return draft.propose(anchor, context_tokens, draft_tokens, sampling,
+                         use_icb, inspect_tensors, cpu_selector, tokens_only);
   } else if constexpr (requires {
                          draft.propose(anchor, context_tokens, draft_tokens,
-                                       temperature, seed, use_icb,
-                                       inspect_tensors, cpu_selector,
+                                       sampling.temperature, sampling.seed,
+                                       use_icb, inspect_tensors, cpu_selector,
                                        tokens_only);
                        }) {
-    return draft.propose(anchor, context_tokens, draft_tokens, temperature,
-                         seed, use_icb, inspect_tensors, cpu_selector,
-                         tokens_only);
+    return draft.propose(anchor, context_tokens, draft_tokens,
+                         sampling.temperature, sampling.seed, use_icb,
+                         inspect_tensors, cpu_selector, tokens_only);
   } else {
     (void)tokens_only;
-    return draft.propose(anchor, context_tokens, draft_tokens, temperature,
-                         seed, use_icb, inspect_tensors, cpu_selector);
+    return draft.propose(anchor, context_tokens, draft_tokens,
+                         sampling.temperature, sampling.seed, use_icb,
+                         inspect_tensors, cpu_selector);
   }
 }
 
 template <class Drafter>
 inline DFlashPreparedProposal invoke_draft_prepare_propose(
     Drafter &draft, std::uint32_t anchor, std::uint32_t context_tokens,
-    std::uint32_t draft_tokens, float temperature, std::uint64_t seed,
-    bool use_icb, bool inspect_tensors, bool cpu_selector, bool tokens_only,
-    std::uint32_t sample_top_k = 0U, float top_p = 1.0F, float min_p = 0.0F) {
+    std::uint32_t draft_tokens, const SamplingCouplingKey &sampling,
+    bool use_icb, bool inspect_tensors, bool cpu_selector, bool tokens_only) {
   if constexpr (requires {
                   draft.prepare_propose(anchor, context_tokens, draft_tokens,
-                                        temperature, seed, use_icb,
-                                        inspect_tensors, cpu_selector,
-                                        tokens_only, sample_top_k, top_p,
-                                        min_p);
+                                        sampling, use_icb, inspect_tensors,
+                                        cpu_selector, tokens_only);
                 }) {
-    return draft.prepare_propose(anchor, context_tokens, draft_tokens,
-                                 temperature, seed, use_icb, inspect_tensors,
-                                 cpu_selector, tokens_only, sample_top_k, top_p,
-                                 min_p);
+    return draft.prepare_propose(anchor, context_tokens, draft_tokens, sampling,
+                                 use_icb, inspect_tensors, cpu_selector,
+                                 tokens_only);
   } else if constexpr (requires {
-                         draft.prepare_propose(anchor, context_tokens,
-                                               draft_tokens, temperature, seed,
-                                               use_icb, inspect_tensors,
-                                               cpu_selector, tokens_only);
+                         draft.prepare_propose(
+                             anchor, context_tokens, draft_tokens,
+                             sampling.temperature, sampling.seed, use_icb,
+                             inspect_tensors, cpu_selector, tokens_only);
                        }) {
     return draft.prepare_propose(anchor, context_tokens, draft_tokens,
-                                 temperature, seed, use_icb, inspect_tensors,
-                                 cpu_selector, tokens_only);
+                                 sampling.temperature, sampling.seed, use_icb,
+                                 inspect_tensors, cpu_selector, tokens_only);
   } else {
     (void)tokens_only;
     return draft.prepare_propose(anchor, context_tokens, draft_tokens,
-                                 temperature, seed, use_icb, inspect_tensors,
-                                 cpu_selector);
+                                 sampling.temperature, sampling.seed, use_icb,
+                                 inspect_tensors, cpu_selector);
   }
 }
 
@@ -917,6 +911,8 @@ public:
       throw std::invalid_argument("max_concurrency must be in [1, 8]");
     occupied.assign(std::size_t(options.max_concurrency), false);
     slot_last_session_hash.assign(std::size_t(options.max_concurrency), 0ULL);
+    slot_last_stream_role.assign(std::size_t(options.max_concurrency),
+                                 SessionStreamRole::MainInteractive);
     slot_last_used_tick.assign(std::size_t(options.max_concurrency), 0ULL);
     slot_pld_drafters.resize(std::size_t(options.max_concurrency));
     slot_dflash_prefix.assign(std::size_t(options.max_concurrency), {});
@@ -2693,14 +2689,9 @@ public:
       throw std::logic_error("prefix anchor logits unavailable");
     anchor_logits->write(logits_bytes);
     if (sampling_contract == SamplingContract::PositionCoupledV1) {
-      const std::array rows{PositionSamplingRow{
-          .seed = sampling.seed,
-          .position = std::uint64_t(prompt_tokens),
-          .top_k = sampling.top_k,
-          .temperature = sampling.temperature,
-          .top_p = sampling.top_p,
-          .min_p = sampling.min_p,
-      }};
+      const std::array rows{make_position_sampling_row(
+          make_target_coupling_key(sampling, sampling_contract),
+          std::uint64_t(prompt_tokens))};
       return coupled_anchor_sampler->sample(rows).tokens.at(0);
     }
     return legacy_anchor_sampler->sample(prompt_tokens, sampling);
@@ -2878,6 +2869,7 @@ public:
   };
   std::vector<bool> occupied;
   std::vector<std::uint64_t> slot_last_session_hash;
+  std::vector<SessionStreamRole> slot_last_stream_role;
   std::vector<std::uint64_t> slot_last_used_tick;
   std::uint64_t slot_lru_clock = 0;
   std::uint64_t next_anon_rolling_session_seq = 0;
@@ -3038,9 +3030,61 @@ TargetDistribution target_distribution(std::span<const float> logits,
   scores.reserve(count);
   for (auto id : ids)
     scores.push_back(logits[id]);
-  return target_distribution_from_topk(ids, scores,
-                                       std::uint32_t(logits.size()),
-                                       sampling.temperature, sampling.top_p);
+  auto dist = target_distribution_from_topk(
+      ids, scores, std::uint32_t(logits.size()), sampling.temperature,
+      sampling.top_p);
+  if (sampling.temperature > 0.0F && sampling.min_p > 0.0F &&
+      !scores.empty()) {
+    const double max_score = double(scores[0]);
+    for (std::size_t i = 1U; i < scores.size(); ++i) {
+      const double rel =
+          std::exp((double(scores[i]) - max_score) / double(sampling.temperature));
+      if (rel < double(sampling.min_p)) {
+        dist.probabilities[ids[i]] = 0.0F;
+      }
+    }
+    double kept_sum = 0.0;
+    for (auto id : ids) {
+      kept_sum += double(dist.probabilities[id]);
+    }
+    if (kept_sum > 0.0 && std::isfinite(kept_sum)) {
+      for (auto id : ids) {
+        dist.probabilities[id] =
+            float(double(dist.probabilities[id]) / kept_sum);
+      }
+    } else {
+      dist.probabilities[ids[0]] = 1.0F;
+    }
+  }
+  return dist;
+}
+
+[[nodiscard]] std::uint64_t
+mix_stream_role_session_hash(std::uint64_t base_hash,
+                             SessionStreamRole role) noexcept {
+  if (base_hash == 0ULL || role == SessionStreamRole::MainInteractive) {
+    return base_hash;
+  }
+  std::uint64_t h =
+      base_hash ^
+      (0x53545245414D524FULL + std::uint64_t(role) * 0x9E3779B97F4A7C15ULL);
+  h = (h ^ (h >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+  h = (h ^ (h >> 27U)) * 0x94D049BB133111EBULL;
+  h ^= (h >> 31U);
+  return (h == 0ULL) ? 1ULL : h;
+}
+
+[[nodiscard]] std::uint64_t
+compute_request_session_hash(const SubmitRequest &req) noexcept {
+  std::uint64_t h = req.session_id_hash;
+  if (h == 0ULL && !req.session_id.empty()) {
+    h = 14695981039346656037ULL;
+    for (unsigned char ch : req.session_id) {
+      h ^= std::uint64_t(ch);
+      h *= 1099511628211ULL;
+    }
+  }
+  return mix_stream_role_session_hash(h, req.stream_role);
 }
 
 } // namespace
@@ -3068,17 +3112,10 @@ public:
         request_.grammar_constraint != nullptr) {
       controls_.emplace(request_, std::uint32_t(owner_.config.vocab_size));
     }
-    effective_session_id_hash_ = request_.session_id_hash;
-    if (effective_session_id_hash_ == 0ULL && !request_.session_id.empty()) {
-      std::uint64_t h = 14695981039346656037ULL;
-      for (unsigned char ch : request_.session_id) {
-        h ^= std::uint64_t(ch);
-        h *= 1099511628211ULL;
-      }
-      effective_session_id_hash_ = h;
-    }
+    effective_session_id_hash_ = compute_request_session_hash(request_);
     if (slot_ < owner_.slot_last_session_hash.size()) {
       owner_.slot_last_session_hash[slot_] = effective_session_id_hash_;
+      owner_.slot_last_stream_role[slot_] = request_.stream_role;
       owner_.slot_last_used_tick[slot_] = ++owner_.slot_lru_clock;
     }
     if (slot_ < owner_.slot_pld_drafters.size()) {
@@ -3161,8 +3198,9 @@ public:
               owner_.effective_prefill_contract(),
               owner_.mtp_shared_kv_pages != 0U);
         }
+        pre_matched_page_hashes_ = std::move(pre_matched->page_hashes);
       } else {
-        const auto page_hashes = prefix_detail::compute_page_hashes(prompt_);
+        auto page_hashes = prefix_detail::compute_page_hashes(prompt_);
         match = owner_.prefix_cache.find_best_prehashed(
             session_execution_identity_, prompt_, page_hashes,
             owner_.effective_prefill_contract(),
@@ -3173,6 +3211,7 @@ public:
               owner_.effective_prefill_contract(),
               owner_.mtp_shared_kv_pages != 0U);
         }
+        pre_matched_page_hashes_ = std::move(page_hashes);
       }
       bool restored_from_cold = false;
       if (cold_match.has_value() &&
@@ -3279,15 +3318,19 @@ public:
       matched_entry_id_ = 0;
       committed_tokens_.clear();
     }
-    if (owner_.rolling_prefix_cache && effective_session_id_hash_ == 0ULL) {
-      if (matched_unpinned_session_hash != 0ULL) {
+    if (!is_structured_classifier() && owner_.rolling_prefix_cache &&
+        effective_session_id_hash_ == 0ULL) {
+      if (request_.stream_role == SessionStreamRole::MainInteractive &&
+          matched_unpinned_session_hash != 0ULL) {
         effective_session_id_hash_ = matched_unpinned_session_hash;
       } else {
         const std::uint64_t seq = ++owner_.next_anon_rolling_session_seq;
-        effective_session_id_hash_ = 0x9E3779B97F4A7C15ULL ^ seq;
-        if (effective_session_id_hash_ == 0ULL) {
-          effective_session_id_hash_ = 1ULL;
+        std::uint64_t raw_hash = 0x9E3779B97F4A7C15ULL ^ seq;
+        if (raw_hash == 0ULL) {
+          raw_hash = 1ULL;
         }
+        effective_session_id_hash_ =
+            mix_stream_role_session_hash(raw_hash, request_.stream_role);
       }
       if (slot_ < owner_.slot_last_session_hash.size()) {
         owner_.slot_last_session_hash[slot_] = effective_session_id_hash_;
@@ -3553,9 +3596,13 @@ public:
     }
   }
 
+  [[nodiscard]] bool is_structured_classifier() const noexcept {
+    return request_.stream_role == SessionStreamRole::StructuredClassifier;
+  }
+
   void maybe_save_aborted_prefill_anchor() {
-    if (!owner_.prefix_cache.enabled() || offset_ >= prompt_.size() ||
-        offset_ < matched_tokens_ + 512U ||
+    if (is_structured_classifier() || !owner_.prefix_cache.enabled() ||
+        offset_ >= prompt_.size() || offset_ < matched_tokens_ + 512U ||
         committed_tokens_.size() != offset_) {
       return;
     }
@@ -3644,13 +3691,73 @@ public:
 
   [[nodiscard]] PositionSamplingRow controlled_row(
       std::uint64_t position, bool valid = true) const {
-    return {.seed = sampling_.seed,
-            .position = position,
-            .top_k = sampling_.top_k,
-            .temperature = sampling_.temperature,
-            .top_p = sampling_.top_p,
-            .valid = static_cast<std::uint32_t>(valid),
-            .min_p = sampling_.min_p};
+    return make_position_sampling_row(
+        make_target_coupling_key(sampling_, SamplingContract::PositionCoupledV1),
+        position, valid);
+  }
+
+  [[nodiscard]] SamplingCouplingKey draft_coupling_key() const noexcept {
+    return make_target_coupling_key(sampling_, owner_.sampling_contract,
+                                    /*legacy_draft=*/true);
+  }
+
+  [[nodiscard]] VerificationResult verify_cpu_fallback(
+      std::span<const SelectorStep> steps, std::size_t width) {
+    auto logits = program().read_logits(std::uint32_t(width));
+    {
+      std::scoped_lock lock(backend_.stats_mutex_);
+      backend_.backend_stats_.spec_host_read_bytes += logits.size() * 2;
+    }
+    const std::size_t vocab = owner_.config.vocab_size;
+    if (owner_.sampling_contract == SamplingContract::PositionCoupledV1) {
+      if (width != steps.size() + 1U) {
+        throw std::invalid_argument("target verification width mismatch");
+      }
+      for (float v : logits) {
+        if (!std::isfinite(v)) {
+          throw std::runtime_error("nonfinite target logits");
+        }
+      }
+      std::vector<std::uint32_t> all_ids(vocab);
+      std::iota(all_ids.begin(), all_ids.end(), 0U);
+      const SamplingCouplingKey ckey = make_target_coupling_key(
+          sampling_, SamplingContract::PositionCoupledV1);
+      const std::uint64_t abs_pos = program().position();
+      VerificationResult out;
+      for (std::size_t r = 0; r < steps.size(); ++r) {
+        if (steps[r].token < 0 || std::size_t(steps[r].token) >= vocab) {
+          throw std::invalid_argument("position proposal token invalid");
+        }
+        const auto row_logits =
+            std::span<const float>(logits).subspan(r * vocab, vocab);
+        const std::uint32_t sampled = position_sample_candidates(
+            all_ids, row_logits,
+            make_position_sampling_row(ckey, abs_pos + r + 1ULL));
+        out.licensed_outputs.push_back(std::int32_t(sampled));
+        if (std::int32_t(sampled) != steps[r].token) {
+          out.used_correction = true;
+          return out;
+        }
+        ++out.accepted_proposals;
+      }
+      const auto bonus_logits =
+          std::span<const float>(logits).subspan(steps.size() * vocab, vocab);
+      const std::uint32_t bonus = position_sample_candidates(
+          all_ids, bonus_logits,
+          make_position_sampling_row(ckey, abs_pos + steps.size() + 1ULL));
+      out.licensed_outputs.push_back(std::int32_t(bonus));
+      return out;
+    }
+    std::vector<TargetDistribution> distributions;
+    distributions.reserve(width);
+    for (std::size_t row = 0; row < width; ++row) {
+      distributions.push_back(target_distribution(
+          std::span<const float>(logits).subspan(row * vocab, vocab),
+          sampling_));
+    }
+    return verify_speculative(steps, distributions,
+                              request_.sampling.temperature,
+                              request_.sampling.seed, program().position());
   }
 
   RequestGpuSampler &controlled_sampler() {
@@ -3740,6 +3847,8 @@ public:
   [[nodiscard]] bool should_save_prefix() const noexcept {
     if (!owner_.prefix_cache.enabled() || is_hard_aborted())
       return false;
+    if (is_structured_classifier() && !request_.pin_prefix)
+      return false;
     // Skip redundant full-prompt save + read_last_logits_bf16 on unpinned warm
     // tail hits extending an already-pinned shared prefix (B=1 / B=4 CoW and
     // 2K..64K warm decode scaling), re-enabling 1-CB fused sampling!
@@ -3789,6 +3898,32 @@ public:
            program().non_kv_checkpoint_bytes() + est_kv;
   }
 
+  [[nodiscard]] bool can_fit_auto_pinned_anchor(std::size_t anchor_tok) const {
+    if (!owner_.prefix_cache.enabled() || is_hard_aborted() || anchor_tok == 0U)
+      return false;
+    if (const auto *pool = program().kv_page_pool();
+        pool != nullptr && pool->is_physical_decoupled() &&
+        !owner_.prefix_cache.nvme_tier_active() && pool->free_pages() < 4U)
+      return false;
+    if (owner_.prefix_cache.nvme_tier_active())
+      return true;
+    std::uint64_t est_pages = (std::uint64_t(anchor_tok) + 63ULL) / 64ULL;
+    if (owner_.kv_accel_resolution.p1_actkv_enabled) {
+      const std::uint64_t hard_cap_pages =
+          (std::uint64_t(owner_.kv_accel_resolution.resolved_budget_tokens) +
+           std::uint64_t(owner_.kv_accel_resolution.resolved_reserve_tokens) +
+           63ULL) /
+          64ULL;
+      if (hard_cap_pages > 0ULL) {
+        est_pages = std::min<std::uint64_t>(est_pages, hard_cap_pages);
+      }
+    }
+    const std::uint64_t est_kv =
+        est_pages * program().kv_page_all_layers_bytes();
+    return owner_.prefix_cache.budget_bytes() >=
+           program().non_kv_checkpoint_bytes() + est_kv;
+  }
+
   void plan_checkpoint_targets() {
     planned_checkpoint_targets_.clear();
     prefix_created_tokens_ = 0;
@@ -3798,9 +3933,15 @@ public:
     const bool decoupled =
         (program().kv_page_pool() != nullptr &&
          program().kv_page_pool()->is_physical_decoupled());
+    const bool classifier = is_structured_classifier();
     bool has_explicit_pre_gen = false;
     std::size_t history_len = prompt_.size();
     for (const auto &t : request_.checkpoint_targets) {
+      const bool target_pinned =
+          t.pin || t.kind == PrefixCheckpointKind::SharedPinned;
+      if (classifier && !target_pinned) {
+        continue;
+      }
       if (!t.pin && t.token_offset < prompt_.size() && prompt_.size() < 64U) {
         continue;
       }
@@ -3813,42 +3954,45 @@ public:
         }
       }
     }
-    const std::size_t think_anchor = open_thinking_anchor_offset();
-    if (prompt_.size() >= 64U && think_anchor > matched_tokens_ &&
-        think_anchor < prompt_.size() && !has_explicit_pre_gen) {
-      planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
-          .token_offset = static_cast<std::uint32_t>(think_anchor),
-          .kind = PrefixCheckpointKind::PreGenHistory,
-          .pin = false,
-      });
-      history_len = std::min<std::size_t>(history_len, think_anchor);
-    }
-    if (!decoupled && effective_session_id_hash_ != 0ULL) {
-      std::optional<std::uint32_t> dyn_lcp;
-      {
-        std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
-        dyn_lcp = owner_.prefix_cache.compute_dynamic_lcp_anchor(
-            effective_session_id_hash_, prompt_, matched_tokens_, history_len);
-      }
-      if (dyn_lcp.has_value() && *dyn_lcp > matched_tokens_ &&
-          *dyn_lcp < prompt_.size()) {
+    if (!classifier) {
+      const std::size_t think_anchor = open_thinking_anchor_offset();
+      if (prompt_.size() >= 64U && think_anchor > matched_tokens_ &&
+          think_anchor < prompt_.size() && !has_explicit_pre_gen) {
         planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
-            .token_offset = *dyn_lcp,
-            .kind = PrefixCheckpointKind::SessionAnchor,
+            .token_offset = static_cast<std::uint32_t>(think_anchor),
+            .kind = PrefixCheckpointKind::PreGenHistory,
             .pin = false,
         });
+        history_len = std::min<std::size_t>(history_len, think_anchor);
       }
-    }
-    if (!decoupled && owner_.rolling_prefix_cache && !request_.pin_prefix &&
-        prompt_.size() > matched_tokens_ + 8192U) {
-      for (std::size_t off = ((matched_tokens_ / 8192U) + 1U) * 8192U;
-           off + 512U < prompt_.size(); off += 8192U) {
-        if (off > matched_tokens_) {
+      if (!decoupled && effective_session_id_hash_ != 0ULL) {
+        std::optional<std::uint32_t> dyn_lcp;
+        {
+          std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+          dyn_lcp = owner_.prefix_cache.compute_dynamic_lcp_anchor(
+              effective_session_id_hash_, prompt_, matched_tokens_,
+              history_len);
+        }
+        if (dyn_lcp.has_value() && *dyn_lcp > matched_tokens_ &&
+            *dyn_lcp < prompt_.size()) {
           planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
-              .token_offset = static_cast<std::uint32_t>(off),
+              .token_offset = *dyn_lcp,
               .kind = PrefixCheckpointKind::SessionAnchor,
               .pin = false,
           });
+        }
+      }
+      if (!decoupled && owner_.rolling_prefix_cache && !request_.pin_prefix &&
+          prompt_.size() > matched_tokens_ + 8192U) {
+        for (std::size_t off = ((matched_tokens_ / 8192U) + 1U) * 8192U;
+             off + 512U < prompt_.size(); off += 8192U) {
+          if (off > matched_tokens_) {
+            planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
+                .token_offset = static_cast<std::uint32_t>(off),
+                .kind = PrefixCheckpointKind::SessionAnchor,
+                .pin = false,
+            });
+          }
         }
       }
     }
@@ -3856,12 +4000,53 @@ public:
     if (pre_tail > matched_tokens_ && pre_tail < prompt_.size() &&
         will_save_sparse_anchor(pre_tail)) {
       const bool pin_pre = should_pin_prefix(pre_tail);
-      planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
-          .token_offset = static_cast<std::uint32_t>(pre_tail),
-          .kind = pin_pre ? PrefixCheckpointKind::SharedPinned
-                          : PrefixCheckpointKind::SessionAnchor,
-          .pin = pin_pre,
-      });
+      if (!classifier || pin_pre) {
+        planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
+            .token_offset = static_cast<std::uint32_t>(pre_tail),
+            .kind = pin_pre ? PrefixCheckpointKind::SharedPinned
+                            : PrefixCheckpointKind::SessionAnchor,
+            .pin = pin_pre,
+        });
+      }
+    }
+    if (pre_matched_page_hashes_.size() >= 16U) {
+      std::size_t global_anchor_tok = 0U;
+      bool already_covered = false;
+      {
+        std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+        const std::size_t raw_anchor =
+            owner_.prefix_cache.compute_global_prefix_anchor(
+                pre_matched_page_hashes_, 1024U);
+        if (raw_anchor >= 1024U) {
+          global_anchor_tok =
+              (raw_anchor < prompt_.size())
+                  ? raw_anchor
+                  : (((prompt_.size() - 1U) / 64U) * 64U);
+          if (global_anchor_tok >= 1024U &&
+              global_anchor_tok < prompt_.size()) {
+            already_covered = owner_.prefix_cache.has_shared_pinned_covering(
+                session_execution_identity_, prompt_, pre_matched_page_hashes_,
+                global_anchor_tok);
+          }
+        }
+      }
+      if (global_anchor_tok >= 1024U && global_anchor_tok > matched_tokens_ &&
+          global_anchor_tok < prompt_.size() && !already_covered) {
+        const bool planned_covers = std::any_of(
+            planned_checkpoint_targets_.begin(),
+            planned_checkpoint_targets_.end(),
+            [global_anchor_tok](const PrefixCheckpointTarget &t) {
+              return (t.pin || t.kind == PrefixCheckpointKind::SharedPinned) &&
+                     std::size_t(t.token_offset) >= global_anchor_tok;
+            });
+        if (!planned_covers && can_fit_auto_pinned_anchor(global_anchor_tok)) {
+          planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
+              .token_offset = static_cast<std::uint32_t>(global_anchor_tok),
+              .kind = PrefixCheckpointKind::SharedPinned,
+              .pin = true,
+          });
+        }
+      }
     }
     auto kind_rank = [](PrefixCheckpointKind k) noexcept -> int {
       switch (k) {
@@ -3905,7 +4090,7 @@ public:
       max_save_offset =
           std::max<std::size_t>(max_save_offset, std::size_t(t.token_offset));
     }
-    if (owner_.rolling_prefix_cache || should_save_prefix()) {
+    if ((!classifier && owner_.rolling_prefix_cache) || should_save_prefix()) {
       max_save_offset = std::max<std::size_t>(max_save_offset, prompt_.size());
     }
     prefix_created_tokens_ =
@@ -4098,7 +4283,7 @@ public:
   }
 
   void release_prior_slot_rolling_pair_if_matched() {
-    if (matched_entry_id_ == 0ULL ||
+    if (is_structured_classifier() || matched_entry_id_ == 0ULL ||
         slot_ >= owner_.slot_rolling_think_anchor_ids.size())
       return;
     const std::uint64_t prev_think =
@@ -4128,9 +4313,10 @@ public:
         save_checkpoint_target(*end_target);
         return;
       }
-      if (saved_think_anchor_id_ == 0ULL && owner_.rolling_prefix_cache &&
-          owner_.prefix_cache.enabled() && !is_hard_aborted() &&
-          !request_.pin_prefix && request_.max_new_tokens > 1) {
+      if (!is_structured_classifier() && saved_think_anchor_id_ == 0ULL &&
+          owner_.rolling_prefix_cache && owner_.prefix_cache.enabled() &&
+          !is_hard_aborted() && !request_.pin_prefix &&
+          request_.max_new_tokens > 1) {
         save_rolling_thinking_anchor(prompt_.size());
       }
       return;
@@ -4191,8 +4377,9 @@ public:
   }
 
   void save_post_decode_prefix() {
-    if (!owner_.rolling_prefix_cache || !owner_.prefix_cache.enabled() ||
-        is_hard_aborted() || request_.pin_prefix || post_decode_saved_)
+    if (is_structured_classifier() || !owner_.rolling_prefix_cache ||
+        !owner_.prefix_cache.enabled() || is_hard_aborted() ||
+        request_.pin_prefix || post_decode_saved_)
       return;
     post_decode_saved_ = true;
     drain_in_flight_commit();
@@ -4730,7 +4917,8 @@ public:
       return prompt_.size() - offset_ <= max_tail;
     }
     if (mtp_active()) {
-      if (controls_ && controls_->needs_intervention_within(5U))
+      if (controls_ &&
+          controls_->needs_intervention_within(owner_.slot_mtp_draft_tokens + 1U))
         return false;
       if (!use_verify_parity_t1()) {
         if (const auto *mc = owner_.mtp_controller_at(slot_);
@@ -4740,7 +4928,9 @@ public:
       return produced_ > 0;
     }
     if (draft()) {
-      if (controls_ && controls_->needs_intervention_within(8U))
+      if (controls_ &&
+          controls_->needs_intervention_within(
+              backend_.options_.speculative.draft_tokens + 1U))
         return false;
       return produced_ > 0;
     }
@@ -4762,9 +4952,13 @@ public:
         std::uint32_t(backend_.options_.max_context) - program().position();
     if (!available)
       throw std::out_of_range("DFlash target context exhausted");
-    const auto max_k =
+    const auto raw_max_k =
         std::min({backend_.options_.speculative.draft_tokens, remaining - 1,
                   available - 1});
+    const auto max_k =
+        (controls_ && controls_->needs_intervention_within(raw_max_k + 1U))
+            ? std::min<std::uint32_t>(raw_max_k, 7U)
+            : raw_max_k;
     return SpecSlotQuery{
         .slot = slot_,
         .max_k = max_k,
@@ -4926,9 +5120,7 @@ public:
             pending_cost_->measure(RoundCostRecorder::draft, [&] {
               return invoke_draft_propose(
                   *draft(), anchor_, program().position(), pending_k_,
-                  sampling_.temperature, sampling_.seed, true, false, cpu_sel,
-                  tokens_only, sampling_.top_k, sampling_.top_p,
-                  sampling_.min_p);
+                  draft_coupling_key(), true, false, cpu_sel, tokens_only);
             });
       }
       pending_input_.push_back(anchor_);
@@ -5072,21 +5264,8 @@ public:
         backend_.backend_stats_.spec_host_read_bytes += selected.host_read_bytes;
         backend_.backend_stats_.spec_verify_selector_gpu_ms += selector_gpu_ms;
       } else {
-        auto logits = program().read_logits(std::uint32_t(pending_input_.size()));
-        {
-          std::scoped_lock lock(backend_.stats_mutex_);
-          backend_.backend_stats_.spec_host_read_bytes += logits.size() * 2;
-        }
-        std::vector<TargetDistribution> distributions;
-        for (std::size_t row = 0; row < pending_input_.size(); ++row)
-          distributions.push_back(target_distribution(
-              std::span(logits).subspan(row * owner_.config.vocab_size,
-                                        owner_.config.vocab_size),
-              sampling_));
-        verified = verify_speculative(
-            pending_proposal_.selection.steps, distributions,
-            request_.sampling.temperature, request_.sampling.seed,
-            program().position());
+        verified = verify_cpu_fallback(pending_proposal_.selection.steps,
+                                       pending_input_.size());
       }
     } catch (...) {
       program().abort_verify();
@@ -5933,7 +6112,10 @@ private:
       ProgT &prog, std::span<const std::uint32_t> input,
       std::span<const SelectorStep> steps, RoundCostRecorder &cost,
       TargetGpuVerifyDecision &out_selected) {
-    if (controls_) {
+    if (controls_ &&
+        (request_.sampling.has_penalties() ||
+         request_.grammar_constraint != nullptr ||
+         controls_->needs_intervention_within(steps.size() + 1U))) {
       auto trial = *controls_;
       std::array<PositionSamplingRow, 32> rows{};
       std::array<std::optional<std::uint32_t>, 32> forced{};
@@ -6082,9 +6264,17 @@ private:
     if (remaining <= 1U || available <= 1U) {
       return std::nullopt;
     }
-    const bool auto_mtp_gate =
-        for_mtp && effective_prompt_lookup_mode() == PromptLookupMode::Auto;
-    if (auto_mtp_gate && pld_cooldown_remaining_ > 0U) {
+    const bool has_neural_companion = for_mtp || (draft() != nullptr);
+    const bool auto_companion_gate =
+        has_neural_companion &&
+        effective_prompt_lookup_mode() == PromptLookupMode::Auto;
+    if (auto_companion_gate && !for_mtp && draft() != nullptr &&
+        sampling_.temperature > 0.0F) {
+      // DFlash2 already drafts 7 PositionCoupledV1 Gumbel-coupled tokens in one
+      // fused ICB; uncoupled deterministic PLD degrades T>0 acceptance & ICB fusion.
+      return std::nullopt;
+    }
+    if (auto_companion_gate && pld_cooldown_remaining_ > 0U) {
       --pld_cooldown_remaining_;
       return std::nullopt;
     }
@@ -6115,11 +6305,14 @@ private:
     if (proposal.count == 0U) {
       return std::nullopt;
     }
-    if (auto_mtp_gate) {
+    if (auto_companion_gate) {
       const bool strong_proposal =
-          proposal.count >= 4U &&
-          (proposal.matched_order >= 5U || proposal.from_generated ||
-           proposal.raw_count >= 8U);
+          (!for_mtp && draft() != nullptr)
+              ? (proposal.count >= 8U && proposal.matched_order >= 6U &&
+                 proposal.raw_count >= 12U)
+              : (proposal.count >= 4U &&
+                 (proposal.matched_order >= 5U || proposal.from_generated ||
+                  proposal.raw_count >= 8U));
       if (!strong_proposal) {
         return std::nullopt;
       }
@@ -6316,7 +6509,7 @@ private:
             pld_draft_[acc_draft]);
       }
     }
-    if (auto_mtp_gate) {
+    if (auto_companion_gate) {
       if (acc_draft <= 1U && k >= 6U) {
         pld_backoff_level_ =
             std::min<std::uint32_t>(pld_backoff_level_ + 1U, 3U);
@@ -6360,7 +6553,7 @@ private:
       return handle_soft_stop();
     }
 
-    if (for_mtp) {
+    if (has_neural_companion) {
       const bool stopped = cost.measure(RoundCostRecorder::publish, [&] {
         for (std::size_t i = 0; i < count; ++i)
           if (!publish_token(verified.licensed_outputs[i]))
@@ -6376,15 +6569,19 @@ private:
       }
       produced_ += std::uint32_t(count);
       anchor_ = std::uint32_t(verified.licensed_outputs.at(count - 1));
-      mtp_committed_tokens_.assign(1U, anchor_);
+      if (for_mtp) {
+        mtp_committed_tokens_.assign(1U, anchor_);
+      }
       if (produced_ == std::uint32_t(request_.max_new_tokens)) {
         flush_in_flight_commit();
         publisher_.finish();
         return ExecutionResult{};
       }
-      const std::size_t deferred_flush_limit = (slot_ == 0U ? 4096U : 256U);
-      if (deferred_pld_tokens_.size() >= deferred_flush_limit) {
-        flush_deferred_pld_to_mtp();
+      if (for_mtp) {
+        const std::size_t deferred_flush_limit = (slot_ == 0U ? 4096U : 256U);
+        if (deferred_pld_tokens_.size() >= deferred_flush_limit) {
+          flush_deferred_pld_to_mtp();
+        }
       }
       return std::nullopt;
     }
@@ -6434,7 +6631,8 @@ private:
         effective_prompt_lookup_mode() != PromptLookupMode::Off &&
         verifier() != nullptr;
     if (!in_flight_ar_.has_value() && pld_active &&
-        (!controls_ || !controls_->needs_intervention_within(24U))) {
+        (!controls_ || (!controls_->forced_token().has_value() &&
+                        !controls_->needs_intervention_within(2U)))) {
       anchor_ = std::uint32_t(token);
       bool pld_handled = false;
       auto pld_out = try_advance_prompt_lookup(/*for_mtp=*/false, pld_handled);
@@ -6533,6 +6731,17 @@ private:
       }
       return std::nullopt;
     }
+    if (!use_verify_parity_t1() &&
+        effective_prompt_lookup_mode() != PromptLookupMode::Off &&
+        verifier() != nullptr &&
+        (!controls_ || (!controls_->forced_token().has_value() &&
+                        !controls_->needs_intervention_within(2U)))) {
+      bool pld_handled = false;
+      auto pld_out = try_advance_prompt_lookup(/*for_mtp=*/false, pld_handled);
+      if (pld_handled) {
+        return pld_out;
+      }
+    }
     const auto spec_query = make_spec_query();
     const auto decision =
         use_verify_parity_t1()
@@ -6559,10 +6768,9 @@ private:
           verifier() != nullptr;
       sync_draft_target_epoch(*draft(), program().feature_epoch());
       proposal = cost.measure(RoundCostRecorder::draft, [&] {
-        return invoke_draft_propose(
-            *draft(), anchor_, program().position(), k, sampling_.temperature,
-            sampling_.seed, true, false, cpu_sel, tokens_only, sampling_.top_k,
-            sampling_.top_p, sampling_.min_p);
+        return invoke_draft_propose(*draft(), anchor_, program().position(), k,
+                                    draft_coupling_key(), true, false, cpu_sel,
+                                    tokens_only);
       });
       flush_in_flight_commit();
     }
@@ -6633,21 +6841,7 @@ private:
               selected.submission.timing.gpu_ms;
           selector_timed = selected.submission.timing.gpu_ms > 0;
         } else {
-          auto logits = program().read_logits(std::uint32_t(input.size()));
-          {
-            std::scoped_lock lock(backend_.stats_mutex_);
-            backend_.backend_stats_.spec_host_read_bytes += logits.size() * 2;
-          }
-          std::vector<TargetDistribution> distributions;
-          for (std::size_t row = 0; row < input.size(); ++row)
-            distributions.push_back(target_distribution(
-                std::span(logits).subspan(row * owner_.config.vocab_size,
-                                          owner_.config.vocab_size),
-                sampling_));
-          verified = verify_speculative(
-              proposal.selection.steps, distributions,
-              request_.sampling.temperature, request_.sampling.seed,
-              program().position());
+          verified = verify_cpu_fallback(proposal.selection.steps, input.size());
         }
       } catch (...) {
         program().abort_verify();
@@ -6729,6 +6923,10 @@ private:
     }
     if (async_commit_icb == nullptr && kv_accel_eviction_due()) {
       maybe_run_kv_accel_boundary(KvEvictionBoundary::VerifyCommit);
+    }
+    if (count > 0 && slot_ < owner_.slot_pld_drafters.size() &&
+        effective_prompt_lookup_mode() != PromptLookupMode::Off) {
+      owner_.pld_drafter_at(slot_).ingest(committed_tokens_);
     }
     const bool unclipped =
         (count == verified.licensed_outputs.size()) &&
@@ -6834,7 +7032,8 @@ private:
 
     if (effective_prompt_lookup_mode() != PromptLookupMode::Off &&
         verifier() != nullptr &&
-        (!controls_ || !controls_->needs_intervention_within(24U))) {
+        (!controls_ || (!controls_->forced_token().has_value() &&
+                        !controls_->needs_intervention_within(2U)))) {
       bool pld_handled = false;
       auto pld_out = try_advance_prompt_lookup(/*for_mtp=*/true, pld_handled);
       if (pld_handled) {
@@ -7063,21 +7262,7 @@ private:
               selected.host_read_bytes;
           backend_.backend_stats_.spec_verify_selector_gpu_ms += sel_gpu_ms;
         } else {
-          auto logits = program().read_logits(std::uint32_t(input.size()));
-          {
-            std::scoped_lock lock(backend_.stats_mutex_);
-            backend_.backend_stats_.spec_host_read_bytes += logits.size() * 2;
-          }
-          std::vector<TargetDistribution> distributions;
-          for (std::size_t row = 0; row < input.size(); ++row)
-            distributions.push_back(target_distribution(
-                std::span(logits).subspan(row * owner_.config.vocab_size,
-                                          owner_.config.vocab_size),
-                sampling_));
-          verified = verify_speculative(
-              proposal.selection.steps, distributions,
-              request_.sampling.temperature, request_.sampling.seed,
-              program().position());
+          verified = verify_cpu_fallback(proposal.selection.steps, input.size());
         }
       } catch (...) {
         program().abort_verify();
@@ -7269,6 +7454,7 @@ private:
   std::uint32_t pld_cooldown_remaining_ = 0U, pld_backoff_level_ = 0U,
                 pld_streak_bridge_misses_ = 0U;
   std::vector<PrefixCheckpointTarget> planned_checkpoint_targets_;
+  std::vector<std::uint64_t> pre_matched_page_hashes_;
   EffectiveRopeScaling session_rope_scaling_{};
   std::string session_execution_identity_;
   std::vector<std::byte> pending_anchor_logits_;
@@ -7553,15 +7739,8 @@ NativeBackend::start(SubmitRequest request,
   if (!any_free)
     throw std::logic_error("P09 active slot admission exceeded");
 
-  std::uint64_t session_hash = request.session_id_hash;
-  if (session_hash == 0ULL && !request.session_id.empty()) {
-    std::uint64_t h = 14695981039346656037ULL;
-    for (unsigned char ch : request.session_id) {
-      h ^= std::uint64_t(ch);
-      h *= 1099511628211ULL;
-    }
-    session_hash = h;
-  }
+  const std::uint64_t session_hash = compute_request_session_hash(request);
+  const SessionStreamRole req_role = request.stream_role;
 
   std::optional<SharedPrefixCache<SamplingKey>::PreMatchedPrefix> pre_matched;
   std::optional<std::size_t> preferred_slot;
@@ -7582,56 +7761,141 @@ NativeBackend::start(SubmitRequest request,
     }
   }
 
-  // LCP + LRU idle slot selection (Module E.3):
-  // 1. Hot-match preferred_slot (zero-copy same-slot local affinity)
-  // 2. Idle slot last used by the same session_id_hash (newest first)
-  // 3. Idle slot with cold local draft/MTP frontier (oldest LRU first)
-  // 4. Global LRU idle slot
-  std::size_t slot = owner.occupied.size();
-  if (preferred_slot.has_value() && *preferred_slot < owner.occupied.size() &&
-      !owner.occupied[*preferred_slot]) {
-    slot = *preferred_slot;
-  }
-  if (slot >= owner.occupied.size() && session_hash != 0ULL) {
-    std::uint64_t best_tick = 0ULL;
-    for (std::size_t s = 0; s < owner.occupied.size(); ++s) {
-      if (owner.occupied[s])
-        continue;
-      if (s < owner.slot_last_session_hash.size() &&
-          owner.slot_last_session_hash[s] == session_hash &&
-          owner.slot_last_used_tick[s] >= best_tick) {
-        best_tick = owner.slot_last_used_tick[s];
-        slot = s;
+  const std::size_t num_slots = owner.occupied.size();
+  const auto slot_role_at = [&](std::size_t s) noexcept -> SessionStreamRole {
+    return (s < owner.slot_last_stream_role.size())
+               ? owner.slot_last_stream_role[s]
+               : SessionStreamRole::MainInteractive;
+  };
+  const auto slot_hash_at = [&](std::size_t s) noexcept -> std::uint64_t {
+    return (s < owner.slot_last_session_hash.size())
+               ? owner.slot_last_session_hash[s]
+               : 0ULL;
+  };
+  const auto slot_tick_at = [&](std::size_t s) noexcept -> std::uint64_t {
+    return (s < owner.slot_last_used_tick.size())
+               ? owner.slot_last_used_tick[s]
+               : 0ULL;
+  };
+  const auto slot_cold_frontier = [&](std::size_t s) noexcept -> bool {
+    return (s >= owner.slot_dflash_prefix.size() ||
+            owner.slot_dflash_prefix[s].empty()) &&
+           (s >= owner.slot_mtp_post_frontier.size() ||
+            (owner.slot_mtp_post_frontier[s].tokens.empty() &&
+             owner.slot_mtp_think_frontier[s].tokens.empty()));
+  };
+
+  std::size_t slot = num_slots;
+  if (req_role == SessionStreamRole::MainInteractive) {
+    // MainInteractive slot selection:
+    // 1. Warm MainInteractive session affinity (or same-role hot-match slot)
+    // 2. Slot 0 when cold/free (or last used by auxiliary)
+    // 3. Auxiliary-last-used idle slot before stealing another MainInteractive
+    // 4. Cold-frontier LRU idle slot -> Global LRU idle slot
+    if (session_hash != 0ULL) {
+      std::uint64_t best_tick = 0ULL;
+      for (std::size_t s = 0; s < num_slots; ++s) {
+        if (owner.occupied[s])
+          continue;
+        if (slot_hash_at(s) == session_hash &&
+            slot_role_at(s) == SessionStreamRole::MainInteractive &&
+            slot_tick_at(s) >= best_tick) {
+          best_tick = slot_tick_at(s);
+          slot = s;
+        }
       }
     }
-  }
-  if (slot >= owner.occupied.size()) {
-    std::uint64_t oldest_cold_tick = UINT64_MAX;
-    std::size_t cold_slot = owner.occupied.size();
-    std::uint64_t oldest_any_tick = UINT64_MAX;
-    std::size_t any_slot = owner.occupied.size();
-    for (std::size_t s = 0; s < owner.occupied.size(); ++s) {
-      if (owner.occupied[s])
-        continue;
-      const std::uint64_t tick =
-          (s < owner.slot_last_used_tick.size()) ? owner.slot_last_used_tick[s]
-                                                 : 0ULL;
-      const bool cold_frontier =
-          (s >= owner.slot_dflash_prefix.size() ||
-           owner.slot_dflash_prefix[s].empty()) &&
-          (s >= owner.slot_mtp_post_frontier.size() ||
-           (owner.slot_mtp_post_frontier[s].tokens.empty() &&
-            owner.slot_mtp_think_frontier[s].tokens.empty()));
-      if (cold_frontier && tick < oldest_cold_tick) {
-        oldest_cold_tick = tick;
-        cold_slot = s;
+    if (slot >= num_slots && preferred_slot.has_value() &&
+        *preferred_slot < num_slots && !owner.occupied[*preferred_slot] &&
+        (*preferred_slot == 0U ||
+         slot_role_at(*preferred_slot) == SessionStreamRole::MainInteractive)) {
+      slot = *preferred_slot;
+    }
+    if (slot >= num_slots && num_slots > 0U && !owner.occupied[0U] &&
+        (slot_hash_at(0U) == 0ULL ||
+         slot_role_at(0U) != SessionStreamRole::MainInteractive ||
+         slot_cold_frontier(0U))) {
+      slot = 0U;
+    }
+    if (slot >= num_slots) {
+      std::uint64_t oldest_aux_tick = UINT64_MAX;
+      std::size_t aux_slot = num_slots;
+      std::uint64_t oldest_cold_tick = UINT64_MAX;
+      std::size_t cold_slot = num_slots;
+      std::uint64_t oldest_any_tick = UINT64_MAX;
+      std::size_t any_slot = num_slots;
+      for (std::size_t s = 0; s < num_slots; ++s) {
+        if (owner.occupied[s])
+          continue;
+        const std::uint64_t tick = slot_tick_at(s);
+        if (slot_role_at(s) != SessionStreamRole::MainInteractive &&
+            tick < oldest_aux_tick) {
+          oldest_aux_tick = tick;
+          aux_slot = s;
+        }
+        if (slot_cold_frontier(s) && tick < oldest_cold_tick) {
+          oldest_cold_tick = tick;
+          cold_slot = s;
+        }
+        if (tick < oldest_any_tick) {
+          oldest_any_tick = tick;
+          any_slot = s;
+        }
       }
-      if (tick < oldest_any_tick) {
-        oldest_any_tick = tick;
-        any_slot = s;
+      if (aux_slot < num_slots) {
+        slot = aux_slot;
+      } else if (cold_slot < num_slots) {
+        slot = cold_slot;
+      } else {
+        slot = any_slot;
       }
     }
-    slot = (cold_slot < owner.occupied.size()) ? cold_slot : any_slot;
+  } else {
+    // StructuredClassifier / BoundedAuxiliary Slot 0 protection:
+    // 1. Idle slot s >= 1 (or s == 0 only when 1..N-1 are all busy) matching
+    //    (slot_last_session_hash[s] == session_hash && slot_last_stream_role[s] == req_role)
+    // 2. Idle slot s >= 1 (from max_concurrency - 1 down to 1) whose
+    //    slot_last_stream_role[s] != MainInteractive or slot_last_session_hash[s] == 0
+    //    (or LRU idle s >= 1 if all idle s >= 1 hold warm MainInteractive state)
+    // 3. Only use slot 0 if max_concurrency == 1 or all slots 1..N-1 are busy.
+    if (session_hash != 0ULL && num_slots >= 2U) {
+      std::uint64_t best_tick = 0ULL;
+      for (std::size_t s = num_slots; s-- > 1U;) {
+        if (owner.occupied[s])
+          continue;
+        if (slot_hash_at(s) == session_hash && slot_role_at(s) == req_role &&
+            slot_tick_at(s) >= best_tick) {
+          best_tick = slot_tick_at(s);
+          slot = s;
+        }
+      }
+    }
+    if (slot >= num_slots && num_slots >= 2U) {
+      std::size_t non_main_slot = num_slots;
+      std::uint64_t oldest_non_main_tick = UINT64_MAX;
+      std::size_t any_secondary_slot = num_slots;
+      std::uint64_t oldest_secondary_tick = UINT64_MAX;
+      for (std::size_t s = num_slots; s-- > 1U;) {
+        if (owner.occupied[s])
+          continue;
+        const std::uint64_t tick = slot_tick_at(s);
+        if (slot_role_at(s) != SessionStreamRole::MainInteractive ||
+            slot_hash_at(s) == 0ULL) {
+          if (tick < oldest_non_main_tick) {
+            oldest_non_main_tick = tick;
+            non_main_slot = s;
+          }
+        }
+        if (tick < oldest_secondary_tick) {
+          oldest_secondary_tick = tick;
+          any_secondary_slot = s;
+        }
+      }
+      slot = (non_main_slot < num_slots) ? non_main_slot : any_secondary_slot;
+    }
+    if (slot >= num_slots) {
+      slot = 0U;
+    }
   }
 
   owner.occupied[slot] = true;
@@ -8066,17 +8330,12 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
           keys.reserve(prefill_group.size());
           rows.reserve(prefill_group.size());
           for (const auto &g : prefill_group) {
-            const U32 valid = g.task->is_hard_aborted() ? 0U : 1U;
-            rows.push_back({U32(g.task->slot_), 1U, valid});
-            keys.push_back(PositionSamplingRow{
-                .seed = g.task->sampling_.seed,
-                .position = std::uint64_t(g.task->program().position()),
-                .top_k = g.task->sampling_.top_k,
-                .temperature = g.task->sampling_.temperature,
-                .top_p = g.task->sampling_.top_p,
-                .valid = valid,
-                .min_p = g.task->sampling_.min_p,
-            });
+            const bool valid = !g.task->is_hard_aborted();
+            rows.push_back({U32(g.task->slot_), 1U, valid ? 1U : 0U});
+            keys.push_back(make_position_sampling_row(
+                make_target_coupling_key(g.task->sampling_,
+                                         SamplingContract::PositionCoupledV1),
+                std::uint64_t(g.task->program().position()), valid));
           }
           auto selected =
               owner.coupled_batch_sampler->can_sample_contiguous()
@@ -8420,12 +8679,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
               .anchor = task->anchor_,
               .context_tokens = task->program().position(),
               .draft_tokens = task->pending_k_,
-              .temperature = task->sampling_.temperature,
-              .seed = task->sampling_.seed,
+              .sampling = task->draft_coupling_key(),
               .tokens_only = tokens_only,
-              .sample_top_k = task->sampling_.top_k,
-              .top_p = task->sampling_.top_p,
-              .min_p = task->sampling_.min_p,
           });
         }
         const auto draft_begin = RoundCostRecorder::Clock::now();
@@ -8462,10 +8717,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
           preps[k] = task->pending_cost_->measure(RoundCostRecorder::draft, [&] {
             return invoke_draft_prepare_propose(
                 *task->draft(), task->anchor_, task->program().position(),
-                task->pending_k_, task->sampling_.temperature,
-                task->sampling_.seed, true, false, cpu_sel, tokens_only,
-                task->sampling_.top_k, task->sampling_.top_p,
-                task->sampling_.min_p);
+                task->pending_k_, task->draft_coupling_key(), true, false,
+                cpu_sel, tokens_only);
           });
           if (preps[k]->icb) {
             draft_icbs.push_back(preps[k]->icb);
@@ -8520,10 +8773,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
         auto res = task->pending_cost_->measure(RoundCostRecorder::draft, [&] {
           return invoke_draft_propose(
               *task->draft(), task->anchor_, task->program().position(),
-              task->pending_k_, task->sampling_.temperature,
-              task->sampling_.seed, true, false, cpu_sel, tokens_only,
-              task->sampling_.top_k, task->sampling_.top_p,
-              task->sampling_.min_p);
+              task->pending_k_, task->draft_coupling_key(), true, false,
+              cpu_sel, tokens_only);
         });
         task->apply_draft_result(std::move(res));
       } catch (const std::exception &error) {
@@ -8924,16 +9175,14 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
               keys.reserve(ar_rows.size());
               for (U32 row = 0; row < ar_rows.size(); ++row) {
                 auto *task = static_cast<NativeTask *>(tasks[ar_rows[row]]);
-                const U32 valid = task->is_hard_aborted() ? 0U : 1U;
-                rows.push_back({params.slot[row], params.width[row], valid});
+                const bool valid = !task->is_hard_aborted();
+                rows.push_back(
+                    {params.slot[row], params.width[row], valid ? 1U : 0U});
                 const auto &key = params.sampling[row];
-                keys.push_back({.seed = key.seed,
-                                .position = key.absolute_position,
-                                .top_k = key.top_k,
-                                .temperature = key.temperature,
-                                .top_p = key.top_p,
-                                .valid = valid,
-                                .min_p = key.min_p});
+                keys.push_back(make_position_sampling_row(
+                    make_target_coupling_key(
+                        task->sampling_, SamplingContract::PositionCoupledV1),
+                    key.absolute_position, valid));
               }
               auto selected =
                   (use_packed_batch && none_verify &&

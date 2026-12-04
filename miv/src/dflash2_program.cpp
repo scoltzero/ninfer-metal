@@ -597,7 +597,11 @@ DFlash2DraftResult DFlash2DraftProgram::propose(
   auto selection = select_candidate_path(
       anchor_token, rows, impl_->predecessor_codebook,
       impl_->successor_codebook, config.vocabulary_size, config.selector_rank,
-      temperature, seed, absolute_position);
+      SamplingCouplingKey{.seed = seed,
+                          .purpose = draft_sampling_purpose,
+                          .temperature = temperature,
+                          .contract = SamplingContract::LegacyRejectionV1},
+      absolute_position);
   ++impl_->stats.rounds;
   ++impl_->stats.metal_dispatches;
   impl_->stats.context_tokens += context_tokens;

@@ -14191,13 +14191,10 @@ public:
       io_host_read_bytes += raw.size();
       if (io_compact_fallbacks)
         *io_compact_fallbacks += 1U;
-      return position_sample_candidates(ids, scores,
-                                        {.seed = sampling.seed,
-                                         .position = sample_pos,
-                                         .top_k = sampling.top_k,
-                                         .temperature = sampling.temperature,
-                                         .top_p = sampling.top_p,
-                                         .min_p = sampling.min_p});
+      const SamplingCouplingKey ckey =
+          make_target_coupling_key(sampling, SamplingContract::PositionCoupledV1);
+      return position_sample_candidates(
+          ids, scores, make_position_sampling_row(ckey, sample_pos));
     }
     if (flag & (1U | 4U)) {
       const U32 exported = (flag & 1U) ? (flag >> 8U) : 0U;
@@ -14228,15 +14225,13 @@ public:
         *io_compact_fallbacks += 1U;
       if (ids.empty())
         return gpu_tok;
-      const U32 sub_tk =
-          (sampling.top_k > U32(ids.size())) ? U32(ids.size()) : sampling.top_k;
-      return position_sample_candidates(ids, scores,
-                                        {.seed = sampling.seed,
-                                         .position = sample_pos,
-                                         .top_k = sub_tk,
-                                         .temperature = sampling.temperature,
-                                         .top_p = sampling.top_p,
-                                         .min_p = sampling.min_p});
+      SamplingCouplingKey sub_key =
+          make_target_coupling_key(sampling, SamplingContract::PositionCoupledV1);
+      if (sub_key.top_k > U32(ids.size())) {
+        sub_key.top_k = U32(ids.size());
+      }
+      return position_sample_candidates(
+          ids, scores, make_position_sampling_row(sub_key, sample_pos));
     }
     return gpu_tok;
   }
@@ -14393,12 +14388,9 @@ public:
     }
     if (!trunk_only) {
       if (sampling_contract == SamplingContract::PositionCoupledV1) {
-        const PositionSamplingRow row{.seed = sampling.seed,
-                                      .position = U64(start_pos) + count,
-                                      .top_k = sampling.top_k,
-                                      .temperature = sampling.temperature,
-                                      .top_p = sampling.top_p,
-                                      .min_p = sampling.min_p};
+        const PositionSamplingRow row = make_position_sampling_row(
+            make_target_coupling_key(sampling, sampling_contract),
+            U64(start_pos) + count);
         std::memcpy(profile.parameter_data.data() + profile.sampling_offset,
                     &row, sizeof(row));
       } else {
@@ -14648,14 +14640,10 @@ public:
         for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
           const auto &sp = *slices[b_idx].slot_program->impl_;
           const U32 w_b = U32(slices[b_idx].tokens.size());
-          srows[b_idx] = PositionSamplingRow{
-              .seed = slices[b_idx].sampling.seed,
-              .position = sp.next_position + w_b,
-              .top_k = slices[b_idx].sampling.top_k,
-              .temperature = slices[b_idx].sampling.temperature,
-              .top_p = slices[b_idx].sampling.top_p,
-              .valid = 1U,
-              .min_p = slices[b_idx].sampling.min_p};
+          srows[b_idx] = make_position_sampling_row(
+              make_target_coupling_key(slices[b_idx].sampling,
+                                       sampling_contract),
+              sp.next_position + w_b);
         }
         for (const U64 opt_off : entry.sample_opt_offsets) {
           std::memcpy(prof.parameter_data.data() + opt_off, srows.data(),
@@ -16560,12 +16548,9 @@ public:
     if (!trunk_only && plan.head_sample.has_value()) {
       auto &hp = *plan.head_sample;
       if (sampling_contract == SamplingContract::PositionCoupledV1) {
-        const PositionSamplingRow row{.seed = sampling.seed,
-                                      .position = start_pos + count,
-                                      .top_k = sampling.top_k,
-                                      .temperature = sampling.temperature,
-                                      .top_p = sampling.top_p,
-                                      .min_p = sampling.min_p};
+        const PositionSamplingRow row = make_position_sampling_row(
+            make_target_coupling_key(sampling, sampling_contract),
+            start_pos + count);
         std::memcpy(hp.parameter_data.data() + hp.sampling_offset, &row,
                     sizeof(row));
       } else {
@@ -17233,12 +17218,9 @@ public:
     if (!trunk_only && plan.head_sample.has_value()) {
       auto &hp = *plan.head_sample;
       if (sampling_contract == SamplingContract::PositionCoupledV1) {
-        const PositionSamplingRow row{.seed = sampling.seed,
-                                      .position = start_pos + count,
-                                      .top_k = sampling.top_k,
-                                      .temperature = sampling.temperature,
-                                      .top_p = sampling.top_p,
-                                      .min_p = sampling.min_p};
+        const PositionSamplingRow row = make_position_sampling_row(
+            make_target_coupling_key(sampling, sampling_contract),
+            start_pos + count);
         std::memcpy(hp.parameter_data.data() + hp.sampling_offset, &row,
                     sizeof(row));
       } else {
@@ -18863,12 +18845,8 @@ public:
 
       auto patch_stage2_sampling = [&](Profile &hp) {
         if (sampling_contract == SamplingContract::PositionCoupledV1) {
-          const PositionSamplingRow row{.seed = sampling.seed,
-                                        .position = win_end,
-                                        .top_k = sampling.top_k,
-                                        .temperature = sampling.temperature,
-                                        .top_p = sampling.top_p,
-                                        .min_p = sampling.min_p};
+          const PositionSamplingRow row = make_position_sampling_row(
+              make_target_coupling_key(sampling, sampling_contract), win_end);
           std::memcpy(hp.parameter_data.data() + hp.sampling_offset, &row,
                       sizeof(row));
         } else {
@@ -21013,12 +20991,8 @@ QwenAsyncArStep QwenForward::enqueue_ar_step(const GpuSamplingOptions &sampling,
         ->write(std::as_bytes(std::span(&v_active_pos, 1)));
   }
   if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
-    const PositionSamplingRow row{.seed = sampling.seed,
-                                  .position = vpos + 1U,
-                                  .top_k = sampling.top_k,
-                                  .temperature = sampling.temperature,
-                                  .top_p = sampling.top_p,
-                                  .min_p = sampling.min_p};
+    const PositionSamplingRow row = make_position_sampling_row(
+        make_target_coupling_key(sampling, p.sampling_contract), vpos + 1U);
     std::memcpy(profile.parameter_data.data() + profile.sampling_offset, &row,
                 sizeof(row));
   } else {
@@ -22097,12 +22071,9 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
   }
   if (!verify) {
     if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
-      const PositionSamplingRow row{.seed = sampling.seed,
-                                    .position = p.next_position + tokens.size(),
-                                    .top_k = sampling.top_k,
-                                    .temperature = sampling.temperature,
-                                    .top_p = sampling.top_p,
-                                    .min_p = sampling.min_p};
+      const PositionSamplingRow row = make_position_sampling_row(
+          make_target_coupling_key(sampling, p.sampling_contract),
+          p.next_position + tokens.size());
       std::memcpy(profile.parameter_data.data() + profile.sampling_offset, &row,
                   sizeof(row));
     } else {

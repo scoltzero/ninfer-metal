@@ -1166,9 +1166,9 @@ void test_speculative_isolation_dflash2_and_mtp(
           "MTP priming state mismatch");
 
   // Run DFlash2 draft before eviction so its sliding_window context cache is warm.
-  const auto df_before =
-      dflash.propose(full_prompt.back(), target.logical_rope_tokens(), 4U, 0.0F,
-                     123U);
+  const auto df_before = dflash.propose(
+      full_prompt.back(), target.logical_rope_tokens(), 4U,
+      SamplingCouplingKey{.seed = 123U, .temperature = 0.0F});
   require(df_before.selection.tokens.size() == 4U, "DFlash2 draft width mismatch");
   const U32 cached_before = dflash.cached_context();
   require(cached_before > 0U, "DFlash2 sliding_window context must be populated");
@@ -1188,9 +1188,9 @@ void test_speculative_isolation_dflash2_and_mtp(
                                       target.feature_epoch());
   require(dflash.cached_context() == cached_before,
           "DFlash2 sliding_window cache must stay isolated from main-model KV eviction");
-  const auto df_after =
-      dflash.propose(full_prompt.back(), target.logical_rope_tokens(), 4U, 0.0F,
-                     123U);
+  const auto df_after = dflash.propose(
+      full_prompt.back(), target.logical_rope_tokens(), 4U,
+      SamplingCouplingKey{.seed = 123U, .temperature = 0.0F});
   require(df_after.selection.tokens == df_before.selection.tokens,
           "DFlash2 proposals must remain deterministic after main-model KV eviction");
 
@@ -2336,30 +2336,32 @@ void test_dflash2_extended_context_local_rope_reanchoring(
   const GpuSamplingOptions greedy{.temperature = 0.0F, .top_k = 1U, .top_p = 1.0F};
   const auto all_toks = make_tokens(640U, 73U, 128U);
 
+  const SamplingCouplingKey df_greedy{.seed = 99U, .temperature = 0.0F};
+
   // Phase 1: context <= draft max_position_embeddings (192 <= 256) -> rope_anchor_base == 0!
   (void)target.configure_rope_scaling_for_sequence(192U);
   (void)target.run(std::span<const U32>(all_toks).first(192U), greedy);
-  const auto p1 = dflash.propose(all_toks[191U], 192U, 4U, 0.0F, 99U);
+  const auto p1 = dflash.propose(all_toks[191U], 192U, 4U, df_greedy);
   require(p1.selection.tokens.size() == 4U, "DFlash2 <=256 proposal width mismatch");
   require(dflash.rope_anchor_base() == 0U,
           "DFlash2 <= max_position_embeddings MUST keep rope_anchor_base == 0 (0-ULP)");
 
   // Phase 2: advance past draft max_position_embeddings (320 > 256) -> local re-anchor!
   (void)target.run(std::span<const U32>(all_toks).subspan(192U, 128U), greedy);
-  const auto p2 = dflash.propose(all_toks[319U], 320U, 4U, 0.0F, 99U);
+  const auto p2 = dflash.propose(all_toks[319U], 320U, 4U, df_greedy);
   require(p2.selection.tokens.size() == 4U, "DFlash2 >256 proposal width mismatch");
   const U32 anchor_320 = dflash.rope_anchor_base();
   require(anchor_320 > 0U && (anchor_320 % kSlidingWindow) == 0U &&
               320U >= anchor_320 && (320U - anchor_320) <= kOrigMax,
           "DFlash2 > max_position_embeddings must ring-align local rope_anchor_base");
   // Deterministic repeat at same frontier:
-  const auto p2_rep = dflash.propose(all_toks[319U], 320U, 4U, 0.0F, 99U);
+  const auto p2_rep = dflash.propose(all_toks[319U], 320U, 4U, df_greedy);
   require(p2.selection.tokens == p2_rep.selection.tokens,
           "DFlash2 re-anchored proposals must be deterministic");
 
   // Phase 3: advance past another horizon (640 > 512) -> anchor advances cleanly!
   (void)target.run(std::span<const U32>(all_toks).subspan(320U, 320U), greedy);
-  const auto p3 = dflash.propose(all_toks[639U], 640U, 4U, 0.0F, 99U);
+  const auto p3 = dflash.propose(all_toks[639U], 640U, 4U, df_greedy);
   require(p3.selection.tokens.size() == 4U, "DFlash2 640 proposal width mismatch");
   const U32 anchor_640 = dflash.rope_anchor_base();
   require(anchor_640 > anchor_320 && (anchor_640 % kSlidingWindow) == 0U &&

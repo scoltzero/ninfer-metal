@@ -17,6 +17,23 @@ std::string_view sampling_contract_name(SamplingContract c) {
   if(c==SamplingContract::PositionCoupledV1)return "position_coupled_v1";
   throw std::invalid_argument("unknown sampling contract");
 }
+SamplingCouplingKey make_target_coupling_key(const GpuSamplingOptions &s,
+                                             SamplingContract contract,
+                                             bool legacy_draft) noexcept {
+  const std::uint64_t purpose =
+      (contract == SamplingContract::PositionCoupledV1 || !legacy_draft)
+          ? target_sampling_purpose
+          : draft_sampling_purpose;
+  return SamplingCouplingKey{
+      .seed = s.seed,
+      .purpose = purpose,
+      .temperature = s.temperature,
+      .top_k = s.top_k,
+      .top_p = s.top_p,
+      .min_p = s.min_p,
+      .contract = contract,
+  };
+}
 namespace {
 U64 mix(U64 v){v=(v^(v>>30))*0xBF58476D1CE4E5B9ULL;v=(v^(v>>27))*0x94D049BB133111EBULL;return v^(v>>31);}
 void validate(const PositionSamplingRow &p,U32 candidates) {
@@ -47,8 +64,9 @@ U32 position_sample_candidates(std::span<const U32> ids,std::span<const float> s
   std::sort(order.begin(),order.end(),[&](U32 a,U32 b){return scores[a]>scores[b]||(scores[a]==scores[b]&&ids[a]<ids[b]);});
   if(!std::isfinite(scores[order[0]]))
     throw std::invalid_argument("position candidate IDs/scores invalid");
-  if(p.temperature==0)return ids[order[0]];
+  if(p.temperature<=0.0F)return ids[order[0]];
   const U32 eff_k=p.top_k==0U?U32(order.size()):std::min<U32>(p.top_k,U32(order.size()));
+  if(eff_k<=1U)return ids[order[0]];
   order.resize(eff_k);
   while(order.size()>1U && !std::isfinite(scores[order.back()]))order.pop_back();
   std::vector<double> scaled(order.size()),prob(order.size());double total=0;

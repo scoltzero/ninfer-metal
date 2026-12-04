@@ -1610,21 +1610,13 @@ kernel void omlx_m5_selector_finish(device const uint *ids [[buffer(0)]],
   }
 }
 
-struct SelectorPositionKey {
-  ulong seed, position, purpose;
-  uint sample_top_k;
-  float top_p;
-  float min_p;
-  uint pad;
-};
-
 inline uint selector_choose_position_coupled(
     device const uint *row_ids, threadgroup const float *tg_energies,
     threadgroup float *tg_values, device float *row_probs,
     constant SelectorParams &p, constant SelectorPositionKey &key, uint row,
     float maximum, thread uint &out_fallback) {
   uint chosen = 0u;
-  if (p.temperature <= 0.0f) {
+  if (p.temperature <= 0.0f || key.sample_top_k == 1u || p.top_k <= 1u) {
     for (uint i = 1u; i < p.top_k; ++i) {
       const uint id_i = row_ids[i];
       const uint id_b = row_ids[chosen];
@@ -1654,7 +1646,7 @@ inline uint selector_choose_position_coupled(
 
   const bool has_filter =
       (key.sample_top_k > 0u && key.sample_top_k < p.top_k) ||
-      (key.top_p > 0.0f && key.top_p < 1.0f) || (key.min_p > 0.0f);
+      (key.top_p < 1.0f) || (key.min_p > 0.0f);
   if (!has_filter) {
     float best = -INFINITY, runner = -INFINITY;
     bool has_valid = false;
@@ -1703,6 +1695,8 @@ inline uint selector_choose_position_coupled(
     order[pos] = i;
   }
   if (valid_n == 0u || !(total > 0.0f) || !isfinite(total)) {
+    for (uint i = 0u; i < p.top_k; ++i)
+      row_probs[i] = 0.0f;
     out_fallback = 1u;
     return 0u;
   }
@@ -1716,6 +1710,8 @@ inline uint selector_choose_position_coupled(
     sub_total += sub_prob[j];
   }
   if (!(sub_total > 0.0f) || !isfinite(sub_total)) {
+    for (uint i = 0u; i < p.top_k; ++i)
+      row_probs[i] = (i == order[0]) ? 1.0f : 0.0f;
     out_fallback = 1u;
     return order[0];
   }
@@ -1744,6 +1740,20 @@ inline uint selector_choose_position_coupled(
     }
     retained = min(retained, min_p_keep);
   }
+  float kept_total = 0.0f;
+  for (uint j = 0u; j < retained; ++j)
+    kept_total += sub_prob[j];
+  for (uint i = 0u; i < p.top_k; ++i)
+    row_probs[i] = 0.0f;
+  if (!(kept_total > 0.0f) || !isfinite(kept_total)) {
+    row_probs[order[0]] = 1.0f;
+    out_fallback = 1u;
+    return order[0];
+  }
+  for (uint j = 0u; j < retained; ++j)
+    row_probs[order[j]] = sub_prob[j] / kept_total;
+  if (retained <= 1u)
+    return order[0];
   chosen = order[0];
   float best = -INFINITY, runner = -INFINITY;
   for (uint j = 0u; j < retained; ++j) {

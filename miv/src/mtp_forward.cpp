@@ -77,55 +77,54 @@ void populate_mtp_proposal_step(SelectorStep &step, U32 proposal_k, U32 vocab,
   }
   const U32 count = U32(step.candidate_ids.size());
   step.probabilities.resize(count, 0.0F);
-  // Match omlx_m5_position_sample_logits_stage2 FP32 arithmetic so the host
-  // min_p / top_p cutoffs stay consistent with the GPU-sampled support set.
+  // Canonical top_k -> top_p -> min_p filtering matching
+  // omlx_m5_position_sample_logits_stage2 FP32 arithmetic.
+  std::vector<float> rel(count, 0.0F);
   float total = 0.0F;
   for (U32 i = 0U; i < count; ++i) {
-    const float rel = std::exp((valid_scores[i] - max_s) / temperature);
-    if (min_p > 0.0F && i > 0U && rel < min_p &&
-        step.candidate_ids[i] != step.token) {
-      step.probabilities[i] = 0.0F;
-      continue;
-    }
-    step.probabilities[i] = rel;
-    total += rel;
+    rel[i] = std::exp((valid_scores[i] - max_s) / temperature);
+    total += rel[i];
   }
-  if (total > 0.0F) {
-    for (U32 i = 0U; i < count; ++i) {
-      step.probabilities[i] /= total;
-    }
-  }
-  if (top_p < 1.0F) {
+  U32 keep = count;
+  if (top_p < 1.0F && total > 0.0F) {
     float cum = 0.0F;
-    U32 keep = count;
     for (U32 i = 0U; i < count; ++i) {
-      cum += step.probabilities[i];
+      cum += rel[i] / total;
       if (cum >= top_p) {
         keep = i + 1U;
         break;
       }
     }
-    // Guard against 1-ULP GPU exp() vs host std::exp() drift on razor-edge
-    // top_p cutoffs so step.token is never zeroed out (q_token == 0).
-    for (U32 i = keep; i < count; ++i) {
-      if (step.candidate_ids[i] == step.token) {
-        keep = i + 1U;
+  }
+  if (min_p > 0.0F) {
+    U32 min_p_keep = 1U;
+    for (U32 i = 1U; i < keep; ++i) {
+      if (rel[i] >= min_p) {
+        min_p_keep = i + 1U;
+      } else {
         break;
       }
     }
-    float kept_sum = 0.0F;
-    for (U32 i = 0U; i < count; ++i) {
-      if (i >= keep) {
-        step.probabilities[i] = 0.0F;
-      } else {
-        kept_sum += step.probabilities[i];
-      }
+    keep = std::min(keep, min_p_keep);
+  }
+  // Guard against 1-ULP GPU exp() vs host std::exp() drift on razor-edge
+  // top_p / min_p cutoffs so step.token is never zeroed out (q_token == 0).
+  for (U32 i = keep; i < count; ++i) {
+    if (step.candidate_ids[i] == step.token) {
+      keep = i + 1U;
+      break;
     }
-    if (kept_sum > 0.0F) {
-      for (U32 i = 0U; i < keep; ++i) {
-        step.probabilities[i] /= kept_sum;
-      }
+  }
+  float kept_sum = 0.0F;
+  for (U32 i = 0U; i < keep; ++i) {
+    kept_sum += rel[i];
+  }
+  if (kept_sum > 0.0F) {
+    for (U32 i = 0U; i < keep; ++i) {
+      step.probabilities[i] = rel[i] / kept_sum;
     }
+  } else {
+    step.probabilities[0] = 1.0F;
   }
 }
 
@@ -7067,24 +7066,18 @@ MtpForward::prepare_propose(std::span<const std::uint32_t> committed_tokens,
                  : sampling.top_k)
           : 1U;
 
+  SamplingCouplingKey ckey =
+      make_target_coupling_key(sampling, sampling.contract, /*legacy_draft=*/true);
+  ckey.top_k = eff_top_k;
+
   for (U32 d = 0U; d < draft_tokens; ++d) {
     const U32 rope_pos =
         (d == 0U) ? p.hist_offset : (p.hist_offset + c + (d - 1U));
     const U32 kv_pos = (d == 0U) ? kv_start : (kv_start + c + (d - 1U));
     Impl::patch_step_position(prof, cp.steps[d], rope_pos, kv_pos);
 
-    const PositionSamplingRow srow{
-        .seed = sampling.seed,
-        .position = U64(target_position) + U64(d) + 1ULL,
-        .purpose = (sampling.contract == SamplingContract::PositionCoupledV1)
-                       ? target_sampling_purpose
-                       : draft_sampling_purpose,
-        .top_k = eff_top_k,
-        .temperature = sampling.temperature,
-        .top_p = sampling.top_p,
-        .valid = 1U,
-        .min_p = sampling.min_p,
-    };
+    const PositionSamplingRow srow = make_position_sampling_row(
+        ckey, U64(target_position) + U64(d) + 1ULL);
     std::memcpy(prof.parameter_data.data() + cp.steps[d].sample_offset, &srow,
                 sizeof(srow));
   }
@@ -7511,19 +7504,11 @@ MtpPackedBatchResult MtpForward::propose_packed_batch(
                             : std::min<U32>(sl.sampling.top_k, 32U))
                      : sl.sampling.top_k)
               : 1U;
-      srows[b] = PositionSamplingRow{
-          .seed = sl.sampling.seed,
-          .position = U64(sl.target_position) + U64(d) + 1ULL,
-          .purpose =
-              (sl.sampling.contract == SamplingContract::PositionCoupledV1)
-                  ? target_sampling_purpose
-                  : draft_sampling_purpose,
-          .top_k = eff_top_k,
-          .temperature = sl.sampling.temperature,
-          .top_p = sl.sampling.top_p,
-          .valid = active ? 1U : 0U,
-          .min_p = sl.sampling.min_p,
-      };
+      SamplingCouplingKey ckey = make_target_coupling_key(
+          sl.sampling, sl.sampling.contract, /*legacy_draft=*/true);
+      ckey.top_k = eff_top_k;
+      srows[b] = make_position_sampling_row(
+          ckey, U64(sl.target_position) + U64(d) + 1ULL, active);
     }
     for (const U64 off : pb.step_sample_offsets[d]) {
       std::memcpy(prof.parameter_data.data() + off, srows.data(),

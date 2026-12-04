@@ -5,7 +5,9 @@
 #include "serve/http_server.h"
 #include "serve/multi_model_host.h"
 #include "serve/output_parser.h"
+#include "serve/prompt_prep_cache.h"
 #include "serve/provider_registry.h"
+#include "serve/request_intent.h"
 #include "serve/serve_backend.h"
 #include "serve/tokenizer.h"
 #include "serve/uds_sidecar_backend.h"
@@ -7424,6 +7426,792 @@ void test_responses_context_media_and_models_e2e() {
   cleanup();
 }
 
+void test_stage1_intent_session_and_auto_anchor_e2e() {
+  // 1) Unit checks: has_explicit_thinking_config, volatile noise helpers,
+  //    BoundedAuxiliary reserve math, and TemplateNative suppression levels.
+  {
+    check(!has_explicit_thinking_config(OrderedJson::parse(R"({})")),
+          "empty body must not count as explicit thinking");
+    check(!has_explicit_thinking_config(
+              OrderedJson::parse(R"({"thinking": {}})")) &&
+              !has_explicit_thinking_config(
+                  OrderedJson::parse(R"({"reasoning": {}})")) &&
+              !has_explicit_thinking_config(OrderedJson::parse(
+                  R"({"reasoning": {"summary": "auto"}})")) &&
+              !has_explicit_thinking_config(OrderedJson::parse(
+                  R"({"output_config": {"format": {"type": "json_object"}}})")),
+          "empty/summary-only thinking wrappers must not count as explicit thinking");
+
+    check(has_explicit_thinking_config(
+              OrderedJson::parse(R"({"thinking": {"type": "enabled"}})")) &&
+              has_explicit_thinking_config(OrderedJson::parse(
+                  R"({"thinking": {"budget_tokens": 512}})")) &&
+              has_explicit_thinking_config(
+                  OrderedJson::parse(R"({"reasoning": {"effort": "high"}})")) &&
+              has_explicit_thinking_config(OrderedJson::parse(
+                  R"({"reasoning": {"max_tokens": 256}})")) &&
+              has_explicit_thinking_config(
+                  OrderedJson::parse(R"({"enable_thinking": false})")) &&
+              has_explicit_thinking_config(
+                  OrderedJson::parse(R"({"thinking_budget": 128})")) &&
+              has_explicit_thinking_config(
+                  OrderedJson::parse(R"({"output_config": {"effort": "low"}})")),
+          "explicit thinking controls must be detected");
+
+    check(is_billing_header_system_block(
+              "  x-anthropic-billing-header: cc_version=2.1.88; cc_entrypoint=cli  "),
+          "billing header prefix detection failed");
+    check(strip_client_budget_markers(
+              "Keep rules.\n\n<total_tokens>194812 tokens left</total_tokens>\nDone.") ==
+              "Keep rules.\nDone.",
+          "strip_client_budget_markers mid-string failed");
+    check(strip_client_budget_markers(
+              "\n<total_tokens>0 tokens left</total_tokens>") == "",
+          "strip_client_budget_markers marker-only failed");
+    check(strip_client_budget_markers(
+              "literal <total_tokens>abc tokens left</total_tokens>") ==
+              "literal <total_tokens>abc tokens left</total_tokens>",
+          "non-numeric total_tokens tag must remain untouched");
+
+    check(compute_bounded_auxiliary_thinking_budget(256, false) == 0,
+          "max_new_tokens=256 must synthesize budget=0 so all 256 tokens remain for body");
+    check(compute_bounded_auxiliary_thinking_budget(300, false) == 44,
+          "max_new_tokens=300 must synthesize budget=min(100,44)=44");
+    check(compute_bounded_auxiliary_thinking_budget(600, false) == 200,
+          "max_new_tokens=600 must synthesize budget=min(200,344)=200");
+    check(compute_bounded_auxiliary_thinking_budget(600, false, 120) == 120,
+          "existing_budget=120 must clamp synthesized budget to 120");
+    check(compute_bounded_auxiliary_thinking_budget(180, true) == 60,
+          "clamped<256 must synthesize min(180/3, 180/2)=60");
+
+    ThinkingCapabilities native_none_caps;
+    native_none_caps.supported = true;
+    native_none_caps.mode = ThinkingControlMode::TemplateNative;
+    native_none_caps.reasoning_effort.supported = true;
+    native_none_caps.reasoning_effort.levels = {"none", "low", "medium", "high"};
+    RequestIntentProfile cls_intent;
+    cls_intent.kind = RequestIntentKind::StructuredClassifier;
+    cls_intent.suppress_thinking = true;
+    OrderedJson kw = {{"reasoning_effort", "high"}};
+    apply_intent_thinking_suppression(cls_intent, native_none_caps, kw);
+    check(kw.at("enable_thinking") == false &&
+              kw.at("reasoning_effort") == "none",
+          "TemplateNative with 'none' level must set reasoning_effort='none'");
+
+    native_none_caps.reasoning_effort.levels = {"off", "low", "high"};
+    apply_intent_thinking_suppression(cls_intent, native_none_caps, kw);
+    check(kw.at("reasoning_effort") == "off",
+          "TemplateNative with 'off' level must set reasoning_effort='off'");
+
+    native_none_caps.reasoning_effort.levels = {"low", "medium", "xhigh"};
+    apply_intent_thinking_suppression(cls_intent, native_none_caps, kw);
+    check(kw.at("enable_thinking") == false && !kw.contains("reasoning_effort"),
+          "TemplateNative without none/off must erase reasoning_effort");
+  }
+
+  auto assets = build_synthetic_assets();
+  auto think_tokenizer = [&]() {
+    Json vocab = Json::object();
+    for (int b = 0; b < 256; ++b) {
+      vocab[byte_to_gpt2_utf8(b)] = b;
+    }
+    vocab[encode_gpt2_bytes("plan</think>\n\n{}")] = 301;
+    vocab[encode_gpt2_bytes("{}")] = 302;
+    auto mk_added = [](int id, const char *content, bool special) {
+      return Json{
+          {"id", id},
+          {"content", content},
+          {"single_word", false},
+          {"lstrip", false},
+          {"rstrip", false},
+          {"normalized", false},
+          {"special", special},
+      };
+    };
+    Json added = Json::array({
+        mk_added(290, "<|im_start|>", true),
+        mk_added(291, "<|im_end|>", true),
+        mk_added(292, "<think>", false),
+        mk_added(293, "</think>", false),
+    });
+    Json tok_json = {
+        {"version", "1.0"},
+        {"normalizer", {{"type", "NFC"}}},
+        {"pre_tokenizer",
+         {{"type", "Sequence"},
+          {"pretokenizers",
+           Json::array(
+               {{{"type", "Split"},
+                 {"pattern",
+                  {{"Regex",
+                    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)"}}},
+                 {"behavior", "Isolated"},
+                 {"invert", false}},
+                {{"type", "ByteLevel"},
+                 {"add_prefix_space", false},
+                 {"trim_offsets", true},
+                 {"use_regex", false}}})}}},
+        {"decoder", {{"type", "ByteLevel"}}},
+        {"post_processor", nullptr},
+        {"added_tokens", std::move(added)},
+        {"model",
+         {{"type", "BPE"},
+          {"dropout", nullptr},
+          {"unk_token", nullptr},
+          {"continuing_subword_prefix", ""},
+          {"end_of_word_suffix", ""},
+          {"byte_fallback", false},
+          {"ignore_merges", false},
+          {"vocab", std::move(vocab)},
+          {"merges", Json::array()}}},
+    };
+    return std::make_shared<Tokenizer>(TokenizerResources{
+        .tokenizer_json = tok_json.dump(),
+        .tokenizer_config_json = "{}",
+    });
+  }();
+
+  // 2) Template-agnostic auto SharedPinned prefix anchor without cache_control
+  //    on non-ChatML templates (Gemma-4 <|turn|>system & Llama-3 <|start_header_id|>).
+  {
+    const std::string gemma_tmpl_src =
+        "{%- for m in messages %}"
+        "{%- if m['role'] == 'system' %}"
+        "{{- '<|turn|>system\\n' + m['content'] }}"
+        "{%- if tools %}{{- '\\nTools: ' + (tools | tojson) }}{%- endif %}"
+        "{{- '<|turn|>\\n' }}"
+        "{%- elif m['role'] == 'user' %}"
+        "{{- '<|turn|>user\\n' + m['content'] + '<|turn|>\\n' }}"
+        "{%- elif m['role'] == 'assistant' %}"
+        "{{- '<|turn|>model\\n' + m['content'] + '<|turn|>\\n' }}"
+        "{%- endif %}"
+        "{%- endfor %}"
+        "{%- if add_generation_prompt %}{{- '<|turn|>model\\n' }}{%- endif %}";
+    ChatTemplateMetadata gemma_meta;
+    gemma_meta.source_name = "gemma4_non_chatml";
+    auto gemma_tmpl = ChatTemplate::from_source(gemma_tmpl_src,
+                                                "gemma4_non_chatml", gemma_meta);
+
+    std::string long_rubric;
+    for (int i = 0; i < 180; ++i) {
+      long_rubric += "Security policy rule " + std::to_string(i) + ": verify safe command execution. ";
+    }
+    OrderedJson rubric_msgs = OrderedJson::array({
+        {{"role", "system"}, {"content", long_rubric}},
+        {{"role", "user"}, {"content", "ls -la"}},
+    });
+
+    PromptPreparationCache cache;
+    const auto plan = cache.prepare_chat_prompt(
+        "gemma4-test", gemma_tmpl, *assets.tokenizer, rubric_msgs, OrderedJson(),
+        OrderedJson::object(), {}, /*tools_pinned=*/false,
+        /*system_pinned=*/false, "sess-gemma", {},
+        RequestIntentKind::StructuredClassifier);
+    check(plan.prompt_tokens != nullptr && plan.prompt_tokens->size() > 1024U,
+          "expected >= 1024 tokens for classifier rubric test");
+    bool found_shared_pinned = false;
+    for (const auto &ckpt : plan.checkpoint_targets) {
+      if (ckpt.kind == PrefixCheckpointKind::SharedPinned && ckpt.pin &&
+          ckpt.token_offset >= 1024U &&
+          ckpt.token_offset < plan.prompt_tokens->size()) {
+        found_shared_pinned = true;
+      }
+    }
+    check(found_shared_pinned,
+          "non-ChatML >=1024-token rubric without cache_control must emit SharedPinned checkpoint");
+
+    // Also test Llama-3 template with >=256 tokens in system+tools without cache_control.
+    const std::string llama3_tmpl_src =
+        "{%- for m in messages %}"
+        "{{- '<|start_header_id|>' + m['role'] + '<|end_header_id|>\\n\\n' + m['content'] }}"
+        "{%- if m['role'] == 'system' and tools %}{{- '\\n' + (tools | tojson) }}{%- endif %}"
+        "{{- '<|eot_id|>' }}"
+        "{%- endfor %}"
+        "{%- if add_generation_prompt %}{{- '<|start_header_id|>assistant<|end_header_id|>\\n\\n' }}{%- endif %}";
+    ChatTemplateMetadata llama_meta;
+    llama_meta.source_name = "llama3_non_chatml";
+    auto llama_tmpl = ChatTemplate::from_source(llama3_tmpl_src,
+                                                "llama3_non_chatml", llama_meta);
+    std::string sys_300(420, 'A');
+    OrderedJson llama_msgs = OrderedJson::array({
+        {{"role", "system"}, {"content", sys_300}},
+        {{"role", "user"}, {"content", "ping"}},
+    });
+    OrderedJson llama_tools = OrderedJson::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "read_file"},
+           {"description", "Read file contents"},
+           {"parameters", {{"type", "object"}}}}}},
+    });
+    const auto llama_plan = cache.prepare_chat_prompt(
+        "llama3-test", llama_tmpl, *assets.tokenizer, llama_msgs, llama_tools,
+        OrderedJson::object(), {}, /*tools_pinned=*/false,
+        /*system_pinned=*/false, "sess-llama", {},
+        RequestIntentKind::MainInteractive);
+    bool llama_pinned = false;
+    for (const auto &ckpt : llama_plan.checkpoint_targets) {
+      if (ckpt.kind == PrefixCheckpointKind::SharedPinned && ckpt.pin &&
+          ckpt.token_offset >= 256U) {
+        llama_pinned = true;
+      }
+    }
+    check(llama_pinned,
+          "Llama-3 non-ChatML system+tools >=256 tokens must auto-pin SharedPinned checkpoint");
+  }
+
+  // 3) Full HTTP E2E across /v1/chat/completions, /v1/messages (+ count_tokens),
+  //    and /v1/responses (+ input_tokens + previous_response_id).
+  class IntentInspectingBackend final : public ServeBackend {
+  public:
+    explicit IntentInspectingBackend(std::shared_ptr<Tokenizer> tok)
+        : tokenizer_(std::move(tok)) {}
+
+    std::uint64_t submit(SubmitRequest req) override {
+      std::lock_guard lock(mu_);
+      const std::uint64_t id = ++next_id_;
+      last_submit_ = req;
+      last_prompt_text_ = tokenizer_->decode(
+          std::vector<int>(req.prompt_tokens.begin(), req.prompt_tokens.end()));
+      std::string_view trimmed = last_prompt_text_;
+      while (!trimmed.empty() &&
+             (trimmed.back() == '\n' || trimmed.back() == '\r')) {
+        trimmed.remove_suffix(1U);
+      }
+      const std::int32_t out_tok = trimmed.ends_with("<think>") ? 301 : 302;
+      pending_.push_back({id, out_tok});
+      cv_.notify_all();
+      return id;
+    }
+
+    bool cancel(std::uint64_t) override { return true; }
+
+    std::vector<TokenEvent>
+    poll_events(std::chrono::microseconds max_wait) override {
+      std::unique_lock lock(mu_);
+      cv_.wait_for(lock, max_wait,
+                   [&] { return stopped_ || !pending_.empty(); });
+      if (stopped_ || pending_.empty()) {
+        return {};
+      }
+      const auto item = pending_.front();
+      pending_.pop_front();
+      return {
+          TokenEvent{.request_id = item.id,
+                     .tokens = {item.tok},
+                     .kind = EventKind::tokens},
+          TokenEvent{.request_id = item.id,
+                     .kind = EventKind::finished,
+                     .finish_reason = "stop"},
+      };
+    }
+
+    CapacityReport capacity() const override {
+      return CapacityReport{.max_concurrency = 4};
+    }
+    StatsReport stats() const override { return {}; }
+    TrimCacheReport trim_cache(std::uint64_t) override { return {}; }
+    void set_scheduler_hint(const SchedulerHint &) override {}
+    std::uint64_t resident_memory_bytes() const override { return 0; }
+    void shutdown() override {
+      std::lock_guard lock(mu_);
+      stopped_ = true;
+      cv_.notify_all();
+    }
+    std::string provider_id() const override { return "io.test.intent"; }
+    std::string backend_mode() const override { return "inproc"; }
+
+    SubmitRequest last_submit() const {
+      std::lock_guard lock(mu_);
+      return last_submit_;
+    }
+    std::string last_prompt_text() const {
+      std::lock_guard lock(mu_);
+      return last_prompt_text_;
+    }
+
+  private:
+    struct PendingItem {
+      std::uint64_t id;
+      std::int32_t tok;
+    };
+    std::shared_ptr<Tokenizer> tokenizer_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<PendingItem> pending_;
+    std::uint64_t next_id_ = 0;
+    bool stopped_ = false;
+    SubmitRequest last_submit_;
+    std::string last_prompt_text_;
+  };
+
+  // Qwen3.6-style thinking-default-on ChatML template that opens <think>\n unless enable_thinking == false.
+  const std::string thinking_chatml_src =
+      "{%- if messages and messages[0]['role'] == 'system' %}"
+      "{{- '<|im_start|>system\\n' + messages[0]['content'] + '<|im_end|>\\n' }}"
+      "{%- set loop_messages = messages[1:] %}"
+      "{%- else %}"
+      "{%- set loop_messages = messages %}"
+      "{%- endif %}"
+      "{%- for m in loop_messages %}"
+      "{{- '<|im_start|>' + m['role'] + '\\n' + (m['content'] or '') + '<|im_end|>\\n' }}"
+      "{%- endfor %}"
+      "{%- if add_generation_prompt %}"
+      "{%- if enable_thinking is defined and enable_thinking is false %}"
+      "{{- '<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}"
+      "{%- else %}"
+      "{{- '<|im_start|>assistant\\n<think>\\n' }}"
+      "{%- endif %}"
+      "{%- endif %}";
+  ChatTemplateMetadata think_meta;
+  think_meta.source_name = "qwen36_intent_e2e";
+  think_meta.eos_token = "<|im_end|>";
+  think_meta.eos_token_ids = {291};
+  think_meta.max_position_embeddings = 8192;
+  auto think_tmpl = std::make_shared<ChatTemplate>(
+      ChatTemplate::from_source(thinking_chatml_src, "qwen36_intent_e2e", think_meta));
+
+  auto main_backend = std::make_shared<IntentInspectingBackend>(think_tokenizer);
+  auto defaults_backend =
+      std::make_shared<IntentInspectingBackend>(think_tokenizer);
+
+  auto host = std::make_shared<MultiModelHost>(8ULL << 30);
+  host->add_model(ModelInstance{
+      .id = "intent-model",
+      .provider_id = "io.test.intent",
+      .backend_mode = "inproc",
+      .router =
+          std::make_shared<EngineRouter>(main_backend, std::vector<std::int32_t>{291}),
+      .tokenizer = think_tokenizer,
+      .chat_template = think_tmpl,
+      .max_context = 8192,
+      .max_concurrency = 4,
+  });
+  host->add_model(ModelInstance{
+      .id = "intent-defaults-budget-model",
+      .generation_defaults = {{"thinking_budget", 1500}},
+      .provider_id = "io.test.intent",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(defaults_backend,
+                                               std::vector<std::int32_t>{291}),
+      .tokenizer = think_tokenizer,
+      .chat_template = think_tmpl,
+      .max_context = 8192,
+      .max_concurrency = 4,
+  });
+
+  ServeConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  ServeHttpServer server(cfg, host);
+  const int port = server.bind();
+  check(port > 0, "stage1 intent E2E server bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) {
+      server_thread.join();
+    }
+    host->stop_all();
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // 3a) Non-boolean strict & invalid Anthropic schema -> HTTP 400 across all 3 APIs.
+    {
+      Json chat_bad_strict = {
+          {"model", "intent-model"},
+          {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+          {"response_format",
+           {{"type", "json_schema"},
+            {"json_schema",
+             {{"name", "s"},
+              {"strict", "true"},
+              {"schema", {{"type", "object"}}}}}}},
+      };
+      auto r_chat = client.Post("/v1/chat/completions", chat_bad_strict.dump(),
+                                "application/json");
+      check(r_chat && r_chat->status == 400 &&
+                Json::parse(r_chat->body).at("error").at("code") ==
+                    "invalid_response_format",
+            "chat non-boolean strict must return 400 invalid_response_format");
+
+      Json anth_bad_strict = {
+          {"model", "intent-model"},
+          {"max_tokens", 32},
+          {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+          {"output_config",
+           {{"format",
+             {{"type", "json_schema"},
+              {"strict", 1},
+              {"schema", {{"type", "object"}}}}}}},
+      };
+      auto r_anth = client.Post("/v1/messages", anth_bad_strict.dump(),
+                                "application/json");
+      auto r_anth_cnt = client.Post("/v1/messages/count_tokens",
+                                    anth_bad_strict.dump(), "application/json");
+      check(r_anth && r_anth->status == 400 && r_anth_cnt &&
+                r_anth_cnt->status == 400,
+            "Anthropic non-boolean strict must return 400 on messages & count_tokens");
+
+      Json anth_missing_schema = {
+          {"model", "intent-model"},
+          {"max_tokens", 32},
+          {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+          {"output_config", {{"format", {{"type", "json_schema"}}}}},
+      };
+      auto r_no_schema = client.Post(
+          "/v1/messages", anth_missing_schema.dump(), "application/json");
+      check(r_no_schema && r_no_schema->status == 400 &&
+                Json::parse(r_no_schema->body).at("error").at("code") ==
+                    "invalid_response_format",
+            "Anthropic json_schema without schema object must return 400");
+
+      Json resp_bad_strict = {
+          {"model", "intent-model"},
+          {"input", "hi"},
+          {"text",
+           {{"format",
+             {{"type", "json_schema"},
+              {"name", "s"},
+              {"strict", "false"},
+              {"schema", {{"type", "object"}}}}}}},
+      };
+      auto r_resp = client.Post("/v1/responses", resp_bad_strict.dump(),
+                                "application/json");
+      auto r_resp_cnt = client.Post(
+          "/v1/responses/input_tokens", resp_bad_strict.dump(),
+          "application/json");
+      check(r_resp && r_resp->status == 400 && r_resp_cnt &&
+                r_resp_cnt->status == 400,
+            "Responses non-boolean strict must return 400 on create & input_tokens");
+    }
+
+    // 3b) StructuredClassifier clears generation_defaults thinking_budget & suppresses <think>,
+    //     even when empty {"thinking": {}} or {"reasoning": {"summary": "auto"}} is present!
+    {
+      Json req_so = {
+          {"model", "intent-defaults-budget-model"},
+          {"max_tokens", 64},
+          {"thinking", Json::object()},
+          {"messages", {{{"role", "user"}, {"content", "classify"}}}},
+          {"output_config",
+           {{"format",
+             {{"type", "json_schema"},
+              {"strict", false},
+              {"schema", {{"type", "object"}}}}}}},
+      };
+      auto r = client.Post("/v1/messages", req_so.dump(), "application/json");
+      check(r && r->status == 200, "StructuredClassifier /v1/messages failed");
+      const auto sub = defaults_backend->last_submit();
+      check(sub.stream_role == SessionStreamRole::StructuredClassifier,
+            "expected stream_role == StructuredClassifier on best-effort json_schema");
+      check(!sub.thinking_budget.has_value(),
+            "StructuredClassifier must clear generation_defaults thinking_budget");
+      check(defaults_backend->last_prompt_text().ends_with(
+                "<think>\n\n</think>\n\n"),
+            "StructuredClassifier must suppress open <think>");
+
+      auto cnt = client.Post("/v1/messages/count_tokens", req_so.dump(),
+                             "application/json");
+      check(cnt && cnt->status == 200 &&
+                Json::parse(cnt->body).at("input_tokens").get<std::size_t>() ==
+                    sub.prompt_tokens.size(),
+            "count_tokens parity mismatch on StructuredClassifier");
+    }
+
+    // 3c) Claude Code auto-mode safety classifier + volatile billing/budget noise stripping +
+    //     15-call session_id_hash cohesion vs MainInteractive & BoundedAuxiliary isolation!
+    {
+      const Json tools_arr = Json::array({
+          {{"name", "Bash"},
+           {"description", "Execute shell command"},
+           {"input_schema", {{"type", "object"}}}},
+      });
+
+      // MainInteractive call with metadata.user_id = "cc_uid_99"
+      Json main_req = {
+          {"model", "intent-model"},
+          {"max_tokens", 6000},
+          {"stream", false},
+          {"metadata", {{"user_id", "cc_uid_99"}}},
+          {"tools", tools_arr},
+          {"system",
+           Json::array({
+               {{"type", "text"},
+                {"text",
+                 "x-anthropic-billing-header: cc_version=2.1.88; cc_entrypoint=cli"},
+                {"cache_control", {{"type", "ephemeral"}}}},
+               {{"type", "text"},
+                {"text",
+                 "You are Claude Code, an interactive CLI coding assistant.\n\n<total_tokens>192000 tokens left</total_tokens>"}},
+           })},
+          {"messages", {{{"role", "user"}, {"content", "Fix bug in server"}}}},
+      };
+      auto r_main =
+          client.Post("/v1/messages", main_req.dump(), "application/json");
+      check(r_main && r_main->status == 200, "MainInteractive /v1/messages failed");
+      const auto sub_main = main_backend->last_submit();
+      const std::string main_prompt = main_backend->last_prompt_text();
+      check(sub_main.stream_role == SessionStreamRole::MainInteractive,
+            "expected MainInteractive stream_role");
+      check(main_prompt.find("x-anthropic-billing-header") == std::string::npos &&
+                main_prompt.find("<total_tokens>") == std::string::npos,
+            "billing header and <total_tokens> must be stripped from rendered prompt: " +
+                main_prompt);
+      bool saw_pinned_from_skipped_billing = false;
+      for (const auto &ckpt : sub_main.checkpoint_targets) {
+        if (ckpt.kind == PrefixCheckpointKind::SharedPinned && ckpt.pin) {
+          saw_pinned_from_skipped_billing = true;
+        }
+      }
+      check(saw_pinned_from_skipped_billing,
+            "cache_control on skipped x-anthropic-billing-header block must preserve system_pinned=true");
+
+      // Changing volatile billing version & <total_tokens> count must produce identical count_tokens!
+      Json main_req_mutated = main_req;
+      main_req_mutated["system"][0]["text"] =
+          "x-anthropic-billing-header: cc_version=2.1.99; cc_MsgId=volatile_uuid_1234";
+      main_req_mutated["system"][1]["text"] =
+          "You are Claude Code, an interactive CLI coding assistant.\n<total_tokens>143210 tokens left</total_tokens>";
+      auto cnt_mut = client.Post("/v1/messages/count_tokens",
+                                 main_req_mutated.dump(), "application/json");
+      check(cnt_mut && cnt_mut->status == 200 &&
+                Json::parse(cnt_mut->body).at("input_tokens").get<std::size_t>() ==
+                    sub_main.prompt_tokens.size(),
+            "count_tokens must be invariant across volatile billing/<total_tokens> mutations and match /v1/messages");
+
+      // 15 repeated Claude Code auto-mode safety classifier calls with changing messages[0] commands:
+      std::uint64_t expected_cls_hash = 0;
+      for (int i = 0; i < 15; ++i) {
+        Json auto_cls = {
+            {"model", "intent-defaults-budget-model"},
+            {"max_tokens", 256},
+            {"stream", false},
+            {"metadata", {{"user_id", "cc_uid_99"}}},
+            {"system",
+             Json::array({
+                 {{"type", "text"},
+                  {"text",
+                   "x-anthropic-billing-header: cc_version=2.1.88; req=" +
+                       std::to_string(i)}},
+                 {{"type", "text"},
+                  {"text",
+                   "You are a security monitor for autonomous AI coding agents. Evaluate the action.\n\n<total_tokens>" +
+                       std::to_string(180000 - i * 17) +
+                       " tokens left</total_tokens>"}},
+             })},
+            {"messages",
+             {{{"role", "user"},
+               {"content",
+                "Evaluate bash command #" + std::to_string(i) + ": git status"}}}},
+        };
+        if (i == 0) {
+          auto cnt_cls = client.Post("/v1/messages/count_tokens",
+                                     auto_cls.dump(), "application/json");
+          auto r_cls =
+              client.Post("/v1/messages", auto_cls.dump(), "application/json");
+          check(cnt_cls && cnt_cls->status == 200 && r_cls &&
+                    r_cls->status == 200,
+                "auto-mode classifier /v1/messages or count_tokens failed");
+          const auto sub_cls = defaults_backend->last_submit();
+          check(Json::parse(cnt_cls->body).at("input_tokens").get<std::size_t>() ==
+                    sub_cls.prompt_tokens.size(),
+                "auto-mode classifier count_tokens must match /v1/messages exact token count");
+          check(sub_cls.stream_role == SessionStreamRole::StructuredClassifier,
+                "auto-mode classifier must set stream_role=StructuredClassifier");
+          check(!sub_cls.thinking_budget.has_value() &&
+                    defaults_backend->last_prompt_text().ends_with(
+                        "<think>\n\n</think>\n\n"),
+                "auto-mode classifier must suppress thinking and clear defaults thinking_budget");
+          expected_cls_hash = sub_cls.session_id_hash;
+          check(expected_cls_hash != 0 &&
+                    expected_cls_hash != sub_main.session_id_hash,
+                "StructuredClassifier session_id_hash must not collide with MainInteractive");
+        } else {
+          auto r_cls =
+              client.Post("/v1/messages", auto_cls.dump(), "application/json");
+          check(r_cls && r_cls->status == 200,
+                "auto-mode classifier iteration failed");
+          const auto sub_cls = defaults_backend->last_submit();
+          check(sub_cls.session_id_hash == expected_cls_hash,
+                "all 15 auto-mode classifier calls for the same Claude Code uid must share ONE cohesive session_id_hash");
+        }
+      }
+
+      // BoundedAuxiliary calls (max_tokens=256 -> budget=0, max_tokens=600 -> budget=200)
+      // with the same metadata.user_id="cc_uid_99" share one BoundedAuxiliary track disjoint from Main & Classifier!
+      Json aux_256 = {
+          {"model", "intent-model"},
+          {"max_tokens", 256},
+          {"metadata", {{"user_id", "cc_uid_99"}}},
+          {"system", "Summarize conversation history concisely."},
+          {"messages", {{{"role", "user"}, {"content", "Turn batch A"}}}},
+      };
+      auto r_aux1 =
+          client.Post("/v1/messages", aux_256.dump(), "application/json");
+      check(r_aux1 && r_aux1->status == 200, "BoundedAuxiliary 256 failed");
+      const auto sub_aux1 = main_backend->last_submit();
+      check(sub_aux1.stream_role == SessionStreamRole::BoundedAuxiliary &&
+                sub_aux1.thinking_budget.has_value() &&
+                sub_aux1.thinking_budget->budget == 0,
+            "max_tokens=256 must map to BoundedAuxiliary with thinking_budget=0");
+
+      Json aux_600 = aux_256;
+      aux_600["max_tokens"] = 600;
+      aux_600["messages"] =
+          Json::array({{{"role", "user"}, {"content", "Turn batch B"}}});
+      auto r_aux2 =
+          client.Post("/v1/messages", aux_600.dump(), "application/json");
+      check(r_aux2 && r_aux2->status == 200, "BoundedAuxiliary 600 failed");
+      const auto sub_aux2 = main_backend->last_submit();
+      check(sub_aux2.stream_role == SessionStreamRole::BoundedAuxiliary &&
+                sub_aux2.thinking_budget.has_value() &&
+                sub_aux2.thinking_budget->budget == 200,
+            "max_tokens=600 must map to BoundedAuxiliary with thinking_budget=200");
+      check(sub_aux1.session_id_hash == sub_aux2.session_id_hash &&
+                sub_aux1.session_id_hash != sub_main.session_id_hash &&
+                sub_aux1.session_id_hash != expected_cls_hash,
+            "BoundedAuxiliary track must be cohesive across calls and isolated from MainInteractive & StructuredClassifier");
+
+      // Cold fixed-seed / <=128-token guard: max_tokens=128 and explicit seed=42 at max_tokens=512 stay MainInteractive!
+      Json short_128 = {
+          {"model", "intent-model"},
+          {"max_tokens", 128},
+          {"messages", {{{"role", "user"}, {"content", "short test"}}}},
+      };
+      auto r_128 = client.Post("/v1/chat/completions", short_128.dump(),
+                               "application/json");
+      check(r_128 && r_128->status == 200, "max_tokens=128 chat failed");
+      const auto sub_128 = main_backend->last_submit();
+      check(sub_128.stream_role == SessionStreamRole::MainInteractive &&
+                !sub_128.thinking_budget.has_value(),
+            "max_tokens=128 must remain MainInteractive without synthesized thinking budget");
+
+      Json seeded_512 = {
+          {"model", "intent-model"},
+          {"max_tokens", 512},
+          {"seed", 42},
+          {"messages",
+           {{{"role", "system"},
+             {"content", "\n<total_tokens>5000 tokens left</total_tokens>"}},
+            {{"role", "user"}, {"content", "deterministic benchmark"}}}},
+      };
+      auto r_seed = client.Post("/v1/chat/completions", seeded_512.dump(),
+                                "application/json");
+      check(r_seed && r_seed->status == 200, "seeded max_tokens=512 chat failed");
+      const auto sub_seed = main_backend->last_submit();
+      check(sub_seed.stream_role == SessionStreamRole::MainInteractive &&
+                !sub_seed.thinking_budget.has_value() &&
+                main_backend->last_prompt_text().find("<total_tokens>") ==
+                    std::string::npos,
+            "explicit seed must remain MainInteractive and drop marker-only inline system message");
+    }
+
+    // 3d) /v1/responses multi-turn previous_response_id session_id_hash stability +
+    //     array content JSON hint & input_tokens parity + top-level enable_thinking=false.
+    {
+      Json r_turn1 = {
+          {"model", "intent-model"},
+          {"instructions",
+           "Be helpful.\n\n<total_tokens>88888 tokens left</total_tokens>"},
+          {"reasoning", {{"summary", "auto"}}},
+          {"input", "Turn 1 hello"},
+          {"max_output_tokens", 64},
+      };
+      auto res1 =
+          client.Post("/v1/responses", r_turn1.dump(), "application/json");
+      check(res1 && res1->status == 200, "/v1/responses turn1 failed");
+      const auto sub_r1 = main_backend->last_submit();
+      const std::string resp1_id =
+          Json::parse(res1->body).at("id").get<std::string>();
+      check(sub_r1.session_id_hash != 0 &&
+                main_backend->last_prompt_text().find("<total_tokens>") ==
+                    std::string::npos,
+            "turn1 session_id_hash must be non-zero and strip <total_tokens> from instructions");
+
+      Json r_turn2 = {
+          {"model", "intent-model"},
+          {"previous_response_id", resp1_id},
+          {"instructions", "Be helpful."},
+          {"input", "Turn 2 follow-up"},
+          {"max_output_tokens", 64},
+      };
+      auto res2 =
+          client.Post("/v1/responses", r_turn2.dump(), "application/json");
+      check(res2 && res2->status == 200, "/v1/responses turn2 failed");
+      const auto sub_r2 = main_backend->last_submit();
+      check(sub_r2.session_id_hash == sub_r1.session_id_hash &&
+                sub_r2.session_id == sub_r1.session_id,
+            "previous_response_id continuation must preserve exact session_id_hash without drift");
+
+      // Also test standard DAG fallback path (when instructions change on Turn 3) preserves session_id_hash!
+      Json r_turn3 = {
+          {"model", "intent-model"},
+          {"previous_response_id", resp1_id},
+          {"instructions", "Updated instructions for fallback path."},
+          {"input", "Turn 3 fallback"},
+          {"max_output_tokens", 64},
+      };
+      auto res3 =
+          client.Post("/v1/responses", r_turn3.dump(), "application/json");
+      check(res3 && res3->status == 200, "/v1/responses turn3 fallback failed");
+      const auto sub_r3 = main_backend->last_submit();
+      check(sub_r3.session_id_hash == sub_r1.session_id_hash,
+            "previous_response_id DAG fallback path must also inherit parent session_id_hash");
+
+      // Verify /v1/responses + /v1/responses/input_tokens parity with >2048B schema & top-level enable_thinking=false
+      Json big_props = Json::object();
+      for (int i = 0; i < 90; ++i) {
+        big_props["field_long_identifier_" + std::to_string(i)] = {
+            {"type", "string"}, {"description", "detailed field description"}};
+      }
+      Json resp_so = {
+          {"model", "intent-defaults-budget-model"},
+          {"enable_thinking", false},
+          {"input",
+           Json::array({
+               {{"type", "message"},
+                {"role", "developer"},
+                {"content", "\n<total_tokens>1234 tokens left</total_tokens>"}},
+               {{"type", "message"},
+                {"role", "user"},
+                {"content",
+                 Json::array({{{"type", "input_text"},
+                               {"text", "Extract structured record"}}})}},
+           })},
+          {"text",
+           {{"format",
+             {{"type", "json_schema"},
+              {"name", "big_record"},
+              {"schema", {{"type", "object"}, {"properties", big_props}}}}}}},
+          {"max_output_tokens", 64},
+      };
+      auto r_so_cnt = client.Post("/v1/responses/input_tokens",
+                                  resp_so.dump(), "application/json");
+      auto r_so_run =
+          client.Post("/v1/responses", resp_so.dump(), "application/json");
+      check(r_so_cnt && r_so_cnt->status == 200 && r_so_run &&
+                r_so_run->status == 200,
+            "/v1/responses structured schema or input_tokens failed");
+      const auto sub_rso = defaults_backend->last_submit();
+      check(Json::parse(r_so_cnt->body).at("input_tokens").get<std::size_t>() ==
+                sub_rso.prompt_tokens.size(),
+            "/v1/responses/input_tokens must match /v1/responses prompt_tokens exactly");
+      check(!sub_rso.thinking_budget.has_value() &&
+                defaults_backend->last_prompt_text().ends_with(
+                    "<think>\n\n</think>\n\n"),
+            "top-level enable_thinking=false on /v1/responses must disable thinking and clear defaults budget");
+    }
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -7485,6 +8273,12 @@ int main(int argc, char **argv) {
     std::cout << "[serve_e2e] PASS: /v1/responses previous_response_id, "
                  "context_length_exceeded/clamping, historical media strip, "
                  "structured_output guard & /v1/models metadata\n";
+
+    test_stage1_intent_session_and_auto_anchor_e2e();
+    std::cout << "[serve_e2e] PASS: Stage 1 RequestIntentProfile, volatile "
+                 "header/<total_tokens> stripping, count_tokens parity, "
+                 "multi-stream session isolation & template-agnostic auto "
+                 "SharedPinned anchor\n";
 
     test_streaming_backend_failure_sse();
     std::cout << "[serve_e2e] PASS: Streaming SSE backend failure error events "

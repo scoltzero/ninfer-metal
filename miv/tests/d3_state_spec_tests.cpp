@@ -194,16 +194,27 @@ void test_selector_and_verification() {
       },
   };
   const auto selected = omlx::m5::select_candidate_path(
-      1, rows, predecessor, successor, vocab, rank, 0.0F, 7, 10);
+      1, rows, predecessor, successor, vocab, rank,
+      omlx::m5::SamplingCouplingKey{
+          .seed = 7,
+          .purpose = omlx::m5::draft_sampling_purpose,
+          .temperature = 0.0F,
+          .contract = omlx::m5::SamplingContract::LegacyRejectionV1},
+      10);
   expect(selected.tokens == std::vector<std::int32_t>({2, 3}),
          "greedy conditional candidate path mismatch");
   expect(selected.steps[0].probabilities == std::vector<float>({0.0F, 1.0F}),
          "greedy proposal q is not one-hot");
 
+  const omlx::m5::SamplingCouplingKey legacy_sampled{
+      .seed = 99,
+      .purpose = omlx::m5::draft_sampling_purpose,
+      .temperature = 0.7F,
+      .contract = omlx::m5::SamplingContract::LegacyRejectionV1};
   const auto sampled_a = omlx::m5::select_candidate_path(
-      1, rows, predecessor, successor, vocab, rank, 0.7F, 99, 10);
+      1, rows, predecessor, successor, vocab, rank, legacy_sampled, 10);
   const auto sampled_b = omlx::m5::select_candidate_path(
-      1, rows, predecessor, successor, vocab, rank, 0.7F, 99, 10);
+      1, rows, predecessor, successor, vocab, rank, legacy_sampled, 10);
   expect(sampled_a.tokens == sampled_b.tokens,
          "selector RNG is not batch-independent and deterministic");
 

@@ -314,13 +314,10 @@ TargetGpuVerifier::enqueue_select(std::span<const SelectorStep> proposals,
   out.proposal_count = U32(proposals.size());
   out.use_icb = use_icb;
   std::array<U32, max_coupled_rows - 1U> tokens{};
+  const SamplingCouplingKey ckey =
+      make_target_coupling_key(sampling, p.contract);
   for (U32 r = 0; r < width; ++r) {
-    out.rows[r] = {.seed = sampling.seed,
-                   .position = absolute_position + r + 1,
-                   .top_k = sampling.top_k,
-                   .temperature = sampling.temperature,
-                   .top_p = sampling.top_p,
-                   .min_p = sampling.min_p};
+    out.rows[r] = make_position_sampling_row(ckey, absolute_position + r + 1);
     p.validate_coupled_row(out.rows[r]);
   }
   for (U32 r = 0; r < proposals.size(); ++r) {
@@ -370,13 +367,11 @@ TargetGpuVerifier::prepare_select(std::span<const SelectorStep> proposals,
     prep.coupled = true;
     prep.rows.resize(width);
     std::array<U32, max_coupled_rows - 1U> tokens{};
+    const SamplingCouplingKey ckey =
+        make_target_coupling_key(sampling, p.contract);
     for (U32 r = 0; r < width; ++r) {
-      prep.rows[r] = {.seed = sampling.seed,
-                      .position = absolute_position + r + 1,
-                      .top_k = sampling.top_k,
-                      .temperature = sampling.temperature,
-                      .top_p = sampling.top_p,
-                      .min_p = sampling.min_p};
+      prep.rows[r] =
+          make_position_sampling_row(ckey, absolute_position + r + 1);
       p.validate_coupled_row(prep.rows[r]);
     }
     for (U32 r = 0; r < proposals.size(); ++r) {
