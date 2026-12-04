@@ -1612,7 +1612,160 @@ kernel void omlx_m5_selector_finish(device const uint *ids [[buffer(0)]],
 
 struct SelectorPositionKey {
   ulong seed, position, purpose;
+  uint sample_top_k;
+  float top_p;
+  float min_p;
+  uint pad;
 };
+
+inline uint selector_choose_position_coupled(
+    device const uint *row_ids, threadgroup const float *tg_energies,
+    threadgroup float *tg_values, device float *row_probs,
+    constant SelectorParams &p, constant SelectorPositionKey &key, uint row,
+    float maximum, thread uint &out_fallback) {
+  uint chosen = 0u;
+  if (p.temperature <= 0.0f) {
+    for (uint i = 1u; i < p.top_k; ++i) {
+      const uint id_i = row_ids[i];
+      const uint id_b = row_ids[chosen];
+      if (id_i < p.vocab &&
+          (id_b >= p.vocab || tg_energies[i] > tg_energies[chosen] ||
+           (tg_energies[i] == tg_energies[chosen] && id_i < id_b)))
+        chosen = i;
+    }
+    for (uint i = 0u; i < p.top_k; ++i)
+      row_probs[i] = i == chosen ? 1.0f : 0.0f;
+    return chosen;
+  }
+
+  float total = 0.0f;
+  for (uint i = 0u; i < p.top_k; ++i) {
+    const bool valid_i = row_ids[i] < p.vocab && isfinite(maximum);
+    tg_values[i] =
+        valid_i ? exp((tg_energies[i] - maximum) / p.temperature) : 0.0f;
+    total += tg_values[i];
+  }
+  for (uint i = 0u; i < p.top_k; ++i) {
+    const uint id_i = row_ids[i];
+    row_probs[i] = (id_i < p.vocab && total > 0.0f && isfinite(total))
+                       ? (tg_values[i] / total)
+                       : 0.0f;
+  }
+
+  const bool has_filter =
+      (key.sample_top_k > 0u && key.sample_top_k < p.top_k) ||
+      (key.top_p > 0.0f && key.top_p < 1.0f) || (key.min_p > 0.0f);
+  if (!has_filter) {
+    float best = -INFINITY, runner = -INFINITY;
+    bool has_valid = false;
+    for (uint i = 0u; i < p.top_k; ++i) {
+      const uint id_i = row_ids[i];
+      if (id_i >= p.vocab || !isfinite(maximum))
+        continue;
+      const float score =
+          (tg_energies[i] - maximum) / p.temperature +
+          position_gumbel(key.seed, key.position + row - 1u, id_i, key.purpose);
+      if (!has_valid || score > best ||
+          (score == best && id_i < row_ids[chosen])) {
+        runner = best;
+        best = score;
+        chosen = i;
+        has_valid = true;
+      } else {
+        runner = max(runner, score);
+      }
+    }
+    if (!has_valid || !(total > 0.0f) || !isfinite(total) ||
+        best - runner < 2e-4f)
+      out_fallback = 1u;
+    return chosen;
+  }
+
+  uint order[32];
+  uint valid_n = 0u;
+  const uint cap = min(p.top_k, 32u);
+  for (uint i = 0u; i < cap; ++i) {
+    const uint id_i = row_ids[i];
+    const float e_i = tg_energies[i];
+    if (id_i >= p.vocab || !isfinite(e_i))
+      continue;
+    uint pos = valid_n++;
+    while (pos > 0u) {
+      const uint prev = order[pos - 1u];
+      const float e_prev = tg_energies[prev];
+      if (e_i > e_prev || (e_i == e_prev && id_i < row_ids[prev])) {
+        order[pos] = prev;
+        --pos;
+      } else {
+        break;
+      }
+    }
+    order[pos] = i;
+  }
+  if (valid_n == 0u || !(total > 0.0f) || !isfinite(total)) {
+    out_fallback = 1u;
+    return 0u;
+  }
+  const uint eff_k =
+      (key.sample_top_k == 0u) ? valid_n : min(key.sample_top_k, valid_n);
+  const float max_e = tg_energies[order[0]];
+  float sub_prob[32];
+  float sub_total = 0.0f;
+  for (uint j = 0u; j < eff_k; ++j) {
+    sub_prob[j] = exp((tg_energies[order[j]] - max_e) / p.temperature);
+    sub_total += sub_prob[j];
+  }
+  if (!(sub_total > 0.0f) || !isfinite(sub_total)) {
+    out_fallback = 1u;
+    return order[0];
+  }
+  uint retained = eff_k;
+  if (key.top_p < 1.0f) {
+    float cum = 0.0f;
+    for (uint j = 0u; j < eff_k; ++j) {
+      cum += sub_prob[j] / sub_total;
+      if (fabs(cum - key.top_p) < 2e-4f)
+        out_fallback = 1u;
+      if (cum >= key.top_p) {
+        retained = j + 1u;
+        break;
+      }
+    }
+  }
+  if (key.min_p > 0.0f) {
+    uint min_p_keep = 1u;
+    for (uint j = 1u; j < retained; ++j) {
+      if (fabs(sub_prob[j] - key.min_p) < 2e-4f)
+        out_fallback = 1u;
+      if (sub_prob[j] >= key.min_p)
+        min_p_keep = j + 1u;
+      else
+        break;
+    }
+    retained = min(retained, min_p_keep);
+  }
+  chosen = order[0];
+  float best = -INFINITY, runner = -INFINITY;
+  for (uint j = 0u; j < retained; ++j) {
+    const uint idx = order[j];
+    const uint id_j = row_ids[idx];
+    const float score =
+        (tg_energies[idx] - max_e) / p.temperature +
+        position_gumbel(key.seed, key.position + row - 1u, id_j, key.purpose);
+    if (j == 0u || score > best ||
+        (score == best && id_j < row_ids[chosen])) {
+      runner = best;
+      best = score;
+      chosen = idx;
+    } else {
+      runner = max(runner, score);
+    }
+  }
+  if (retained > 1u && best - runner < 2e-4f)
+    out_fallback = 1u;
+  return chosen;
+}
+
 kernel void omlx_m5_selector_finish_position(
     device const uint *ids [[buffer(0)]],
     device const float *unary [[buffer(1)]],
@@ -1652,65 +1805,23 @@ kernel void omlx_m5_selector_finish_position(
         cache_pp, tg_pred_proj, tg_energies, lane, sg, tid, threads_in_tg);
     if (tid == 0u) {
       const ulong row_off = ulong(row) * p.top_k;
+      uint fb = 0u;
       if (previous >= p.vocab) {
-        fallback[0] = 1u;
+        fb = 1u;
       }
       float maximum = -INFINITY;
       for (uint i = 0; i < p.top_k; ++i) {
         const uint id_i = ids[row_off + i];
         if (id_i >= p.vocab || !isfinite(tg_energies[i]))
-          fallback[0] = 1;
+          fb = 1u;
         if (id_i < p.vocab)
           maximum = max(maximum, tg_energies[i]);
       }
-      uint chosen = 0;
-      if (p.temperature <= 0.0f) {
-        for (uint i = 1; i < p.top_k; ++i) {
-          const uint id_i = ids[row_off + i];
-          const uint id_b = ids[row_off + chosen];
-          if (id_i < p.vocab &&
-              (id_b >= p.vocab || tg_energies[i] > tg_energies[chosen] ||
-               (tg_energies[i] == tg_energies[chosen] && id_i < id_b)))
-            chosen = i;
-        }
-        for (uint i = 0; i < p.top_k; ++i)
-          probabilities[row_off + i] = i == chosen ? 1.f : 0.f;
-      } else {
-        float total = 0.0f;
-        for (uint i = 0; i < p.top_k; ++i) {
-          const bool valid_i = ids[row_off + i] < p.vocab && isfinite(maximum);
-          tg_values[i] =
-              valid_i ? exp((tg_energies[i] - maximum) / p.temperature) : 0.0f;
-          total += tg_values[i];
-        }
-        float best = -INFINITY, runner = -INFINITY;
-        bool has_valid = false;
-        for (uint i = 0; i < p.top_k; ++i) {
-          const uint id_i = ids[row_off + i];
-          probabilities[row_off + i] =
-              (id_i < p.vocab && total > 0.0f && isfinite(total))
-                  ? (tg_values[i] / total)
-                  : 0.0f;
-          if (id_i >= p.vocab || !isfinite(maximum))
-            continue;
-          const float score =
-              (tg_energies[i] - maximum) / p.temperature +
-              position_gumbel(key.seed, key.position + row - 1, id_i,
-                              key.purpose);
-          if (!has_valid || score > best ||
-              (score == best && id_i < ids[row_off + chosen])) {
-            runner = best;
-            best = score;
-            chosen = i;
-            has_valid = true;
-          } else {
-            runner = max(runner, score);
-          }
-        }
-        if (!has_valid || !(total > 0.0f) || !isfinite(total) ||
-            best - runner < 2e-4f)
-          fallback[0] = 1;
-      }
+      const uint chosen = selector_choose_position_coupled(
+          ids + row_off, tg_energies, tg_values, probabilities + row_off, p,
+          key, row, maximum, fb);
+      if (fb)
+        fallback[0] = 1u;
       uint next_token = ids[row_off + chosen];
       if (next_token >= p.vocab || !isfinite(tg_energies[chosen])) {
         fallback[0] = 1u;
@@ -2606,65 +2717,23 @@ kernel void omlx_m5_selector_finish_position_batched(
         cache_pp, tg_pred_proj, tg_energies, lane, sg, tid, threads_in_tg);
     if (tid == 0u) {
       const ulong row_off = ulong(row) * p.top_k;
+      uint fb = 0u;
       if (previous >= p.vocab) {
-        fallback[slot] = 1u;
+        fb = 1u;
       }
       float maximum = -INFINITY;
       for (uint i = 0u; i < p.top_k; ++i) {
         const uint id_i = s_ids[row_off + i];
         if (id_i >= p.vocab || !isfinite(tg_energies[i]))
-          fallback[slot] = 1u;
+          fb = 1u;
         if (id_i < p.vocab)
           maximum = max(maximum, tg_energies[i]);
       }
-      uint chosen = 0u;
-      if (p.temperature <= 0.0f) {
-        for (uint i = 1u; i < p.top_k; ++i) {
-          const uint id_i = s_ids[row_off + i];
-          const uint id_b = s_ids[row_off + chosen];
-          if (id_i < p.vocab &&
-              (id_b >= p.vocab || tg_energies[i] > tg_energies[chosen] ||
-               (tg_energies[i] == tg_energies[chosen] && id_i < id_b)))
-            chosen = i;
-        }
-        for (uint i = 0u; i < p.top_k; ++i)
-          s_probs[row_off + i] = i == chosen ? 1.0f : 0.0f;
-      } else {
-        float total = 0.0f;
-        for (uint i = 0u; i < p.top_k; ++i) {
-          const bool valid_i = s_ids[row_off + i] < p.vocab && isfinite(maximum);
-          tg_values[i] =
-              valid_i ? exp((tg_energies[i] - maximum) / p.temperature) : 0.0f;
-          total += tg_values[i];
-        }
-        float best = -INFINITY, runner = -INFINITY;
-        bool has_valid = false;
-        for (uint i = 0u; i < p.top_k; ++i) {
-          const uint id_i = s_ids[row_off + i];
-          s_probs[row_off + i] =
-              (id_i < p.vocab && total > 0.0f && isfinite(total))
-                  ? (tg_values[i] / total)
-                  : 0.0f;
-          if (id_i >= p.vocab || !isfinite(maximum))
-            continue;
-          const float score =
-              (tg_energies[i] - maximum) / p.temperature +
-              position_gumbel(key.seed, key.position + row - 1u, id_i,
-                              key.purpose);
-          if (!has_valid || score > best ||
-              (score == best && id_i < s_ids[row_off + chosen])) {
-            runner = best;
-            best = score;
-            chosen = i;
-            has_valid = true;
-          } else {
-            runner = max(runner, score);
-          }
-        }
-        if (!has_valid || !(total > 0.0f) || !isfinite(total) ||
-            best - runner < 2e-4f)
-          fallback[slot] = 1u;
-      }
+      const uint chosen = selector_choose_position_coupled(
+          s_ids + row_off, tg_energies, tg_values, s_probs + row_off, p, key,
+          row, maximum, fb);
+      if (fb)
+        fallback[slot] = 1u;
       uint next_token = s_ids[row_off + chosen];
       if (next_token >= p.vocab || !isfinite(tg_energies[chosen])) {
         fallback[slot] = 1u;

@@ -170,17 +170,26 @@ inline void sync_draft_target_epoch(Drafter &draft, std::uint64_t epoch) {
 }
 
 template <class Drafter>
-inline DFlash2DraftResult
-invoke_draft_propose(Drafter &draft, std::uint32_t anchor,
-                     std::uint32_t context_tokens, std::uint32_t draft_tokens,
-                     float temperature, std::uint64_t seed, bool use_icb,
-                     bool inspect_tensors, bool cpu_selector,
-                     bool tokens_only) {
+inline DFlash2DraftResult invoke_draft_propose(
+    Drafter &draft, std::uint32_t anchor, std::uint32_t context_tokens,
+    std::uint32_t draft_tokens, float temperature, std::uint64_t seed,
+    bool use_icb, bool inspect_tensors, bool cpu_selector, bool tokens_only,
+    std::uint32_t sample_top_k = 0U, float top_p = 1.0F, float min_p = 0.0F) {
   if constexpr (requires {
                   draft.propose(anchor, context_tokens, draft_tokens,
                                 temperature, seed, use_icb, inspect_tensors,
-                                cpu_selector, tokens_only);
+                                cpu_selector, tokens_only, sample_top_k, top_p,
+                                min_p);
                 }) {
+    return draft.propose(anchor, context_tokens, draft_tokens, temperature,
+                         seed, use_icb, inspect_tensors, cpu_selector,
+                         tokens_only, sample_top_k, top_p, min_p);
+  } else if constexpr (requires {
+                         draft.propose(anchor, context_tokens, draft_tokens,
+                                       temperature, seed, use_icb,
+                                       inspect_tensors, cpu_selector,
+                                       tokens_only);
+                       }) {
     return draft.propose(anchor, context_tokens, draft_tokens, temperature,
                          seed, use_icb, inspect_tensors, cpu_selector,
                          tokens_only);
@@ -195,13 +204,25 @@ template <class Drafter>
 inline DFlashPreparedProposal invoke_draft_prepare_propose(
     Drafter &draft, std::uint32_t anchor, std::uint32_t context_tokens,
     std::uint32_t draft_tokens, float temperature, std::uint64_t seed,
-    bool use_icb, bool inspect_tensors, bool cpu_selector, bool tokens_only) {
+    bool use_icb, bool inspect_tensors, bool cpu_selector, bool tokens_only,
+    std::uint32_t sample_top_k = 0U, float top_p = 1.0F, float min_p = 0.0F) {
   if constexpr (requires {
                   draft.prepare_propose(anchor, context_tokens, draft_tokens,
                                         temperature, seed, use_icb,
                                         inspect_tensors, cpu_selector,
-                                        tokens_only);
+                                        tokens_only, sample_top_k, top_p,
+                                        min_p);
                 }) {
+    return draft.prepare_propose(anchor, context_tokens, draft_tokens,
+                                 temperature, seed, use_icb, inspect_tensors,
+                                 cpu_selector, tokens_only, sample_top_k, top_p,
+                                 min_p);
+  } else if constexpr (requires {
+                         draft.prepare_propose(anchor, context_tokens,
+                                               draft_tokens, temperature, seed,
+                                               use_icb, inspect_tensors,
+                                               cpu_selector, tokens_only);
+                       }) {
     return draft.prepare_propose(anchor, context_tokens, draft_tokens,
                                  temperature, seed, use_icb, inspect_tensors,
                                  cpu_selector, tokens_only);
@@ -4779,8 +4800,9 @@ public:
             pending_cost_->measure(RoundCostRecorder::draft, [&] {
               return invoke_draft_propose(
                   *draft(), anchor_, program().position(), pending_k_,
-                  request_.sampling.temperature, request_.sampling.seed, true,
-                  false, cpu_sel, tokens_only);
+                  sampling_.temperature, sampling_.seed, true, false, cpu_sel,
+                  tokens_only, sampling_.top_k, sampling_.top_p,
+                  sampling_.min_p);
             });
       }
       pending_input_.push_back(anchor_);
@@ -5924,9 +5946,15 @@ private:
       return std::nullopt;
     }
     const std::uint32_t ws_rows = program().memory_plan().workspace_rows;
+    const bool pld_controls_clean =
+        !controls_ ||
+        (!request_.sampling.has_penalties() &&
+         request_.grammar_constraint == nullptr &&
+         !controls_->needs_intervention_within(PromptLookupDrafter::kMaxDraft +
+                                               1U));
     const std::uint32_t verify_cap_k =
         (owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
-         !controls_)
+         pld_controls_clean)
             ? PromptLookupDrafter::kMaxDraft
             : 7U;
     const std::uint32_t hw_cap_k =
@@ -6389,9 +6417,9 @@ private:
       sync_draft_target_epoch(*draft(), program().feature_epoch());
       proposal = cost.measure(RoundCostRecorder::draft, [&] {
         return invoke_draft_propose(
-            *draft(), anchor_, program().position(), k,
-            request_.sampling.temperature, request_.sampling.seed, true, false,
-            cpu_sel, tokens_only);
+            *draft(), anchor_, program().position(), k, sampling_.temperature,
+            sampling_.seed, true, false, cpu_sel, tokens_only, sampling_.top_k,
+            sampling_.top_p, sampling_.min_p);
       });
       flush_in_flight_commit();
     }
@@ -8249,9 +8277,12 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
               .anchor = task->anchor_,
               .context_tokens = task->program().position(),
               .draft_tokens = task->pending_k_,
-              .temperature = task->request_.sampling.temperature,
-              .seed = task->request_.sampling.seed,
+              .temperature = task->sampling_.temperature,
+              .seed = task->sampling_.seed,
               .tokens_only = tokens_only,
+              .sample_top_k = task->sampling_.top_k,
+              .top_p = task->sampling_.top_p,
+              .min_p = task->sampling_.min_p,
           });
         }
         const auto draft_begin = RoundCostRecorder::Clock::now();
@@ -8288,9 +8319,10 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
           preps[k] = task->pending_cost_->measure(RoundCostRecorder::draft, [&] {
             return invoke_draft_prepare_propose(
                 *task->draft(), task->anchor_, task->program().position(),
-                task->pending_k_, task->request_.sampling.temperature,
-                task->request_.sampling.seed, true, false, cpu_sel,
-                tokens_only);
+                task->pending_k_, task->sampling_.temperature,
+                task->sampling_.seed, true, false, cpu_sel, tokens_only,
+                task->sampling_.top_k, task->sampling_.top_p,
+                task->sampling_.min_p);
           });
           if (preps[k]->icb) {
             draft_icbs.push_back(preps[k]->icb);
@@ -8345,8 +8377,10 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks) {
         auto res = task->pending_cost_->measure(RoundCostRecorder::draft, [&] {
           return invoke_draft_propose(
               *task->draft(), task->anchor_, task->program().position(),
-              task->pending_k_, task->request_.sampling.temperature,
-              task->request_.sampling.seed, true, false, cpu_sel, tokens_only);
+              task->pending_k_, task->sampling_.temperature,
+              task->sampling_.seed, true, false, cpu_sel, tokens_only,
+              task->sampling_.top_k, task->sampling_.top_p,
+              task->sampling_.min_p);
         });
         task->apply_draft_result(std::move(res));
       } catch (const std::exception &error) {

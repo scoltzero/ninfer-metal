@@ -408,7 +408,7 @@ ParsedTextFormat parse_responses_text_format(const OrderedJson &body,
           "invalid_request_error", "invalid_response_format",
           "text.format.schema");
     }
-    bool strict = true;
+    bool strict = false;
     if (const auto strict_it = fmt_it->find("strict");
         strict_it != fmt_it->end() && strict_it->is_boolean()) {
       strict = strict_it->get<bool>();
@@ -1478,6 +1478,34 @@ bool prepare_responses_request(
   }
 
   host.touch_model_activity(target->id);
+  const bool caller_explicit_thinking = [&]() {
+    for (const char *k :
+         {"thinking", "thinking_budget", "enable_thinking", "reasoning",
+          "reasoning_effort"}) {
+      if (body.contains(k) && !body.at(k).is_null()) {
+        return true;
+      }
+    }
+    if (body.contains("chat_template_kwargs") &&
+        body.at("chat_template_kwargs").is_object()) {
+      const auto &kw = body.at("chat_template_kwargs");
+      for (const char *k : {"enable_thinking", "reasoning_effort"}) {
+        if (kw.contains(k) && !kw.at(k).is_null()) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }();
+  const bool caller_explicit_max_tokens = [&]() {
+    for (const char *k :
+         {"max_output_tokens", "max_completion_tokens", "max_tokens"}) {
+      if (body.contains(k) && !body.at(k).is_null()) {
+        return true;
+      }
+    }
+    return false;
+  }();
   apply_generation_defaults(body, target->generation_defaults,
                             target->chat_template.get());
 
@@ -1563,6 +1591,11 @@ bool prepare_responses_request(
     out.stop_strings = parse_stop_strings(body);
     out.tools = normalize_responses_tools(body, cbs.merge_mcp_tools);
     out.reasoning = resolve_responses_reasoning(body, *target);
+    if (out.text_format.best_effort_json && !caller_explicit_thinking) {
+      out.reasoning.template_kwargs["enable_thinking"] = false;
+      out.reasoning.template_kwargs.erase("reasoning_effort");
+      out.reasoning.requested_effort.reset();
+    }
 
     if (const auto pt = out.reasoning.template_kwargs.find("preserve_thinking");
         pt != out.reasoning.template_kwargs.end() && pt->is_boolean()) {
@@ -1786,12 +1819,6 @@ bool prepare_responses_request(
       out.reasoning.thinking_budget = build_thinking_budget(
           *out.reasoning.explicit_budget_tokens, *target->tokenizer,
           out.prompt_opens_think);
-      if (out.clamped_max_tokens.has_value() &&
-          out.reasoning.thinking_budget.has_value() &&
-          out.reasoning.thinking_budget->budget >= out.max_new_tokens) {
-        out.reasoning.thinking_budget->budget =
-            std::max<std::int32_t>(0, out.max_new_tokens - 256);
-      }
     } else if (caps.supported && caps.supports_thinking_budget &&
                out.reasoning.requested_effort.has_value()) {
       if (const auto scaled_budget = compute_scaled_responses_effort_budget(
@@ -1800,6 +1827,27 @@ bool prepare_responses_request(
           scaled_budget.has_value()) {
         out.reasoning.thinking_budget = build_thinking_budget(
             *scaled_budget, *target->tokenizer, out.prompt_opens_think);
+      }
+    }
+    if (out.prompt_opens_think) {
+      if (out.clamped_max_tokens.has_value()) {
+        const std::int32_t reserve =
+            std::min<std::int32_t>(256, out.max_new_tokens / 2);
+        const std::int32_t cap =
+            std::max<std::int32_t>(0, out.max_new_tokens - reserve);
+        if (out.reasoning.thinking_budget.has_value()) {
+          out.reasoning.thinking_budget->budget =
+              std::min(out.reasoning.thinking_budget->budget, cap);
+        } else {
+          out.reasoning.thinking_budget = build_thinking_budget(
+              std::min(cap, out.max_new_tokens / 3), *target->tokenizer,
+              out.prompt_opens_think);
+        }
+      } else if (!out.reasoning.thinking_budget.has_value() &&
+                 !caller_explicit_thinking && caller_explicit_max_tokens &&
+                 out.max_new_tokens >= 256 && out.max_new_tokens <= 4096) {
+        out.reasoning.thinking_budget = build_thinking_budget(
+            out.max_new_tokens / 3, *target->tokenizer, out.prompt_opens_think);
       }
     }
   } catch (const RequestCancelledException &) {

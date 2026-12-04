@@ -250,7 +250,8 @@ SelectorResult select_candidate_path(
     std::span<const float> predecessor_codebook,
     std::span<const float> successor_codebook, std::uint32_t vocab_size,
     std::uint32_t rank, float temperature, std::uint64_t seed,
-    std::uint64_t absolute_position, SamplingContract contract) {
+    std::uint64_t absolute_position, SamplingContract contract,
+    std::uint32_t sample_top_k, float top_p, float min_p) {
   (void)sampling_contract_name(contract);
   if (anchor_token < 0 ||
       static_cast<std::uint32_t>(anchor_token) >= vocab_size ||
@@ -301,7 +302,7 @@ SelectorResult select_candidate_path(
       if(contract==SamplingContract::PositionCoupledV1) {
         std::vector<std::uint32_t> ids(row.token_ids.begin(),row.token_ids.end());
         auto token=position_sample_candidates(ids,energies,{.seed=seed,.position=absolute_position+position,
-          .purpose=draft_sampling_purpose,.temperature=0});
+          .purpose=target_sampling_purpose,.temperature=0});
         selected=std::find(row.token_ids.begin(),row.token_ids.end(),std::int32_t(token))-row.token_ids.begin();
       }
       probabilities[selected] = 1.0F;
@@ -309,8 +310,13 @@ SelectorResult select_candidate_path(
       probabilities = softmax(energies, temperature);
       if(contract==SamplingContract::PositionCoupledV1) {
         std::vector<std::uint32_t> ids(row.token_ids.begin(),row.token_ids.end());
+        const std::uint32_t eff_top_k =
+            sample_top_k == 0U
+                ? std::uint32_t(ids.size())
+                : std::min<std::uint32_t>(sample_top_k, std::uint32_t(ids.size()));
         auto token=position_sample_candidates(ids,energies,{.seed=seed,.position=absolute_position+position,
-          .purpose=draft_sampling_purpose,.top_k=std::uint32_t(ids.size()),.temperature=temperature});
+          .purpose=target_sampling_purpose,.top_k=eff_top_k,.temperature=temperature,
+          .top_p=top_p,.min_p=min_p});
         selected=std::find(row.token_ids.begin(),row.token_ids.end(),std::int32_t(token))-row.token_ids.begin();
       } else selected = sample_index(probabilities,
           candidate_selector_uniform(seed, absolute_position + position));

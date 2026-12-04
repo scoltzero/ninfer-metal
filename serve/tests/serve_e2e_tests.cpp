@@ -7389,6 +7389,33 @@ void test_responses_context_media_and_models_e2e() {
                 rb->get_header_value("X-MIV-Structured-Output-Mode") ==
                     "best_effort_unconstrained",
             "json_object should succeed with best_effort_unconstrained header");
+
+      Json anth_best_so = {
+          {"model", "qwen-protocol-e2e"},
+          {"max_tokens", 32},
+          {"messages", {{{"role", "user"}, {"content", "classify command"}}}},
+          {"output_config",
+           {{"format",
+             {{"type", "json_schema"},
+              {"schema", {{"type", "object"}}}}}}},
+      };
+      auto rab = client.Post("/v1/messages", anth_best_so.dump(),
+                             "application/json");
+      check(rab && rab->status == 200 &&
+                rab->get_header_value("X-MIV-Structured-Output-Mode") ==
+                    "best_effort_unconstrained",
+            "Anthropic output_config.format json_schema without strict must "
+            "succeed with best_effort_unconstrained");
+
+      Json anth_strict_so = anth_best_so;
+      anth_strict_so["output_config"]["format"]["strict"] = true;
+      auto ras = client.Post("/v1/messages", anth_strict_so.dump(),
+                             "application/json");
+      check(ras && ras->status == 400 &&
+                Json::parse(ras->body).at("error").at("code") ==
+                    "structured_output_not_supported",
+            "Anthropic output_config.format json_schema with strict=true must "
+            "return 400 structured_output_not_supported");
     }
   } catch (...) {
     cleanup();

@@ -456,12 +456,84 @@ std::optional<ThinkingBudget> parse_thinking_budget(
     const auto budget = parse_control_integer(*value, "thinking_budget", 0);
     return build_thinking_budget(budget, tokenizer, prompt_tokens);
   }
-  if (synthesized_budget.has_value() && *synthesized_budget > 0 &&
+  if (synthesized_budget.has_value() && *synthesized_budget >= 0 &&
       tokenizer.lookup_token_id("<think>").has_value() &&
       tokenizer.lookup_token_id("</think>").has_value()) {
     return build_thinking_budget(*synthesized_budget, tokenizer, prompt_tokens);
   }
   return std::nullopt;
+}
+
+bool has_explicit_thinking_config(const OrderedJson &body) {
+  if (!body.is_object()) {
+    return false;
+  }
+  for (const char *key : {"thinking", "thinking_budget", "enable_thinking",
+                          "reasoning", "reasoning_effort"}) {
+    if (body.contains(key) && !body.at(key).is_null()) {
+      return true;
+    }
+  }
+  if (body.contains("output_config") && body.at("output_config").is_object()) {
+    const auto &oc = body.at("output_config");
+    if (oc.contains("effort") && !oc.at("effort").is_null()) {
+      return true;
+    }
+  }
+  if (body.contains("chat_template_kwargs") &&
+      body.at("chat_template_kwargs").is_object()) {
+    const auto &kw = body.at("chat_template_kwargs");
+    for (const char *key : {"enable_thinking", "reasoning_effort"}) {
+      if (kw.contains(key) && !kw.at(key).is_null()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool has_explicit_max_tokens_config(const OrderedJson &body) {
+  if (!body.is_object()) {
+    return false;
+  }
+  for (const char *key :
+       {"max_tokens", "max_completion_tokens", "max_output_tokens"}) {
+    if (body.contains(key) && !body.at(key).is_null()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void apply_auxiliary_thinking_budget_guard(
+    std::optional<ThinkingBudget> &thinking_budget, bool prompt_opens_think,
+    bool caller_explicit_thinking, bool caller_explicit_max_tokens,
+    std::int32_t max_new_tokens, bool clamped, const Tokenizer &tokenizer,
+    std::span<const std::int32_t> prompt_tokens) {
+  if (!prompt_opens_think) {
+    return;
+  }
+  if (clamped) {
+    const std::int32_t reserve =
+        std::min<std::int32_t>(256, max_new_tokens / 2);
+    const std::int32_t cap = std::max<std::int32_t>(0, max_new_tokens - reserve);
+    if (thinking_budget.has_value()) {
+      thinking_budget->budget = std::min(thinking_budget->budget, cap);
+    } else if (tokenizer.lookup_token_id("<think>").has_value() &&
+               tokenizer.lookup_token_id("</think>").has_value()) {
+      thinking_budget = build_thinking_budget(
+          std::min(cap, max_new_tokens / 3), tokenizer, prompt_tokens);
+    }
+    return;
+  }
+  if (!thinking_budget.has_value() && !caller_explicit_thinking &&
+      caller_explicit_max_tokens && max_new_tokens >= 256 &&
+      max_new_tokens <= 4096 &&
+      tokenizer.lookup_token_id("<think>").has_value() &&
+      tokenizer.lookup_token_id("</think>").has_value()) {
+    thinking_budget =
+        build_thinking_budget(max_new_tokens / 3, tokenizer, prompt_tokens);
+  }
 }
 
 bool parse_stream_flag(const OrderedJson &body) {
@@ -792,8 +864,8 @@ StructuredOutputRequest parse_structured_output_request(
         return out;
       }
       if (type == "json_schema") {
-        const bool strict = !fmt.contains("strict") ||
-                            !fmt.at("strict").is_boolean() ||
+        const bool strict = fmt.contains("strict") &&
+                            fmt.at("strict").is_boolean() &&
                             fmt.at("strict").get<bool>();
         if (strict && strict_policy == StrictJsonSchemaPolicy::Reject) {
           throw HttpStructuredError(
@@ -4652,6 +4724,8 @@ struct ServeHttpServer::Impl {
       return;
     }
     host_->touch_model_activity(target->id);
+    const bool caller_explicit_thinking = has_explicit_thinking_config(body);
+    const bool caller_explicit_max_tokens = has_explicit_max_tokens_config(body);
     apply_generation_defaults(body, target->generation_defaults,
                               target->chat_template.get());
     if (!body.contains("messages") || !body.at("messages").is_array() ||
@@ -4830,6 +4904,10 @@ struct ServeHttpServer::Impl {
           resolve_thinking_capabilities(*target);
       std::optional<std::int32_t> synthesized_budget;
       std::string effective_effort;
+      if (so_req.best_effort_json && !caller_explicit_thinking) {
+        extra_kwargs["enable_thinking"] = false;
+        extra_kwargs.erase("reasoning_effort");
+      }
       normalize_thinking_and_effort_kwargs(
           chat_thinking_caps, extra_kwargs, target->thinking_effort_budgets,
           &synthesized_budget, &effective_effort);
@@ -4880,11 +4958,10 @@ struct ServeHttpServer::Impl {
       thinking_budget = parse_thinking_budget(
           body, *target->tokenizer, *prompt_plan.prompt_tokens,
           synthesized_budget);
-      if (max_tok_res.clamped && thinking_budget.has_value() &&
-          thinking_budget->budget >= max_tok_res.remaining_context) {
-        thinking_budget->budget =
-            std::max<std::int32_t>(0, max_tok_res.remaining_context - 256);
-      }
+      apply_auxiliary_thinking_budget_guard(
+          thinking_budget, prompt_plan.prompt_opens_think,
+          caller_explicit_thinking, caller_explicit_max_tokens, max_new_tokens,
+          max_tok_res.clamped, *target->tokenizer, *prompt_plan.prompt_tokens);
 
       parser_opts.enable_thinking_split = true;
       parser_opts.initial_in_thinking = prompt_plan.prompt_opens_think;
@@ -5816,6 +5893,7 @@ struct ServeHttpServer::Impl {
     const auto resolved = resolve_target_model(body, res, &req);
     const auto &target = resolved.model;
     if (target == nullptr) return;
+    const bool caller_explicit_thinking = has_explicit_thinking_config(body);
     apply_generation_defaults(body, target->generation_defaults,
                               target->chat_template.get());
     try {
@@ -5861,9 +5939,13 @@ struct ServeHttpServer::Impl {
         merge_cached_mcp_tools_openai(tools);
       }
 
-      const OrderedJson extra_kwargs = extract_anthropic_thinking_kwargs(
+      OrderedJson extra_kwargs = extract_anthropic_thinking_kwargs(
           body, resolve_thinking_capabilities(*target),
           target->thinking_effort_budgets, /*apply_budget=*/false);
+      if (so_req.best_effort_json && !caller_explicit_thinking) {
+        extra_kwargs["enable_thinking"] = false;
+        extra_kwargs.erase("reasoning_effort");
+      }
       const std::string explicit_session =
           extract_explicit_session_id(req, body, converted.messages);
       const PreparedPromptPlan plan = prompt_prep_cache_.prepare_chat_prompt(
@@ -5923,6 +6005,8 @@ struct ServeHttpServer::Impl {
     const auto &target = resolved.model;
     if (target == nullptr) return;
     host_->touch_model_activity(target->id);
+    const bool caller_explicit_thinking = has_explicit_thinking_config(body);
+    const bool caller_explicit_max_tokens = has_explicit_max_tokens_config(body);
     apply_generation_defaults(body, target->generation_defaults,
                               target->chat_template.get());
 
@@ -6007,9 +6091,15 @@ struct ServeHttpServer::Impl {
           resolve_thinking_capabilities(*target);
       std::optional<std::int32_t> synthesized_budget;
       std::string effective_effort;
-      const OrderedJson extra_kwargs = extract_anthropic_thinking_kwargs(
+      OrderedJson extra_kwargs = extract_anthropic_thinking_kwargs(
           body, anth_thinking_caps, target->thinking_effort_budgets,
           /*apply_budget=*/true, &synthesized_budget, &effective_effort);
+      if (so_req.best_effort_json && !caller_explicit_thinking) {
+        extra_kwargs["enable_thinking"] = false;
+        extra_kwargs.erase("reasoning_effort");
+        synthesized_budget.reset();
+        effective_effort.clear();
+      }
 
       const std::string explicit_session =
           extract_explicit_session_id(req, body, converted.messages);
@@ -6039,11 +6129,10 @@ struct ServeHttpServer::Impl {
       thinking_budget = parse_thinking_budget(
           body, *target->tokenizer, *prompt_plan.prompt_tokens,
           synthesized_budget);
-      if (max_tok_res.clamped && thinking_budget.has_value() &&
-          thinking_budget->budget >= max_tok_res.remaining_context) {
-        thinking_budget->budget =
-            std::max<std::int32_t>(0, max_tok_res.remaining_context - 256);
-      }
+      apply_auxiliary_thinking_budget_guard(
+          thinking_budget, prompt_plan.prompt_opens_think,
+          caller_explicit_thinking, caller_explicit_max_tokens, max_new_tokens,
+          max_tok_res.clamped, *target->tokenizer, *prompt_plan.prompt_tokens);
 
       bool eager_tool = true;
       if (body.contains("eager_input_streaming") &&

@@ -162,7 +162,8 @@ private:
     std::span<const float> successor_codebook, std::uint32_t vocab_size,
     std::uint32_t rank, float temperature, std::uint64_t seed,
     std::uint64_t absolute_position,
-    SamplingContract contract=SamplingContract::LegacyRejectionV1);
+    SamplingContract contract = SamplingContract::LegacyRejectionV1,
+    std::uint32_t sample_top_k = 0U, float top_p = 1.0F, float min_p = 0.0F);
 
 struct TargetDistribution {
   std::vector<float> probabilities;

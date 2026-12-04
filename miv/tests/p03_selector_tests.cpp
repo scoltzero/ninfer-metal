@@ -146,8 +146,12 @@ void check_ties(const std::filesystem::path &libraries, U32 vocabulary) {
 }
 struct SelectorPositionKey {
   U64 seed, position, purpose;
+  U32 sample_top_k = 0;
+  float top_p = 1.0F;
+  float min_p = 0.0F;
+  U32 pad = 0;
 };
-static_assert(sizeof(SelectorPositionKey) == 24);
+static_assert(sizeof(SelectorPositionKey) == 40);
 
 void check_topk16_unaligned(const std::filesystem::path &libraries,
                             U32 vocabulary) {

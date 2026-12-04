@@ -280,7 +280,7 @@ int main(int argc, char **argv) {
         double best=-INFINITY,second=-INFINITY;
         const auto &ids=edge_reference.selection.steps.front().candidate_ids;
         for(std::size_t i=0;i<edge_q.size();++i) {
-          const double u=position_sampling_uniform(seed,34,std::uint32_t(ids[i]),draft_sampling_purpose);
+          const double u=position_sampling_uniform(seed,34,std::uint32_t(ids[i]),target_sampling_purpose);
           const double score=std::log(double(edge_q[i]))-std::log(-std::log(u));
           if(score>best){second=best;best=score;}else second=std::max(second,score);
         }

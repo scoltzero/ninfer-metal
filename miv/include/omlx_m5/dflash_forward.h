@@ -22,6 +22,9 @@ struct DFlashPreparedProposal {
   bool inspect_tensors = false;
   bool cpu_selector = false;
   bool tokens_only = false;
+  std::uint32_t sample_top_k = 0;
+  float top_p = 1.0f;
+  float min_p = 0.0f;
 };
 
 class DFlashForward;
@@ -34,6 +37,9 @@ struct DFlashPackedSlotSlice {
   float temperature = 0.0f;
   std::uint64_t seed = 0;
   bool tokens_only = false;
+  std::uint32_t sample_top_k = 0;
+  float top_p = 1.0f;
+  float min_p = 0.0f;
 };
 
 struct DFlashPackedBatchResult {
@@ -62,13 +68,16 @@ public:
   propose(std::uint32_t anchor, std::uint32_t context_tokens,
           std::uint32_t draft_tokens, float temperature, std::uint64_t seed,
           bool use_icb = true, bool inspect_tensors = false,
-          bool cpu_selector = false, bool tokens_only = false);
+          bool cpu_selector = false, bool tokens_only = false,
+          std::uint32_t sample_top_k = 0, float top_p = 1.0f,
+          float min_p = 0.0f);
   [[nodiscard]] DFlashPreparedProposal
   prepare_propose(std::uint32_t anchor, std::uint32_t context_tokens,
                   std::uint32_t draft_tokens, float temperature,
                   std::uint64_t seed, bool use_icb = true,
                   bool inspect_tensors = false, bool cpu_selector = false,
-                  bool tokens_only = false);
+                  bool tokens_only = false, std::uint32_t sample_top_k = 0,
+                  float top_p = 1.0f, float min_p = 0.0f);
   [[nodiscard]] DFlash2DraftResult
   finish_propose(DFlashPreparedProposal &&prepared, bool already_executed,
                  MetalSubmission batched_submission = {});
