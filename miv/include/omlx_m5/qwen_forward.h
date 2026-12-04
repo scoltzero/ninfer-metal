@@ -292,6 +292,8 @@ struct QwenUmaContinuation {
   std::uint64_t kv_lease = 0;
   std::vector<std::uint32_t> kv_pages;
   std::vector<std::uint32_t> kv_page_rope_positions;
+  std::vector<KvParkedPage> kv_l1_parked_pages;
+  std::vector<ColdKvPageSummary> kv_evicted_summaries;
   std::uint64_t recurrent_bytes = 0;
   std::uint64_t feature_bytes = 0;
   std::uint64_t slab_bytes = 0;
@@ -584,8 +586,12 @@ public:
       std::uint32_t &out_window_tokens, std::vector<float> &out_q_f32) const;
   [[nodiscard]] std::vector<std::byte>
   read_kv_pages_blob(std::span<const std::uint32_t> physical_slots) const;
+  void gather_kv_pages_into(std::span<const std::uint32_t> physical_slots,
+                            std::byte *dst, std::size_t dst_bytes) const;
   [[nodiscard]] std::vector<std::byte>
   read_uma_slab_blob(const QwenUmaContinuation &snapshot) const;
+  void copy_uma_slab_into(const QwenUmaContinuation &snapshot, std::byte *dst,
+                          std::size_t dst_bytes) const;
   void restore_from_cold_session_blobs(
       std::uint32_t logical_position, std::uint32_t active_kv_tokens,
       std::uint32_t kv_page_count, std::uint64_t kv_page_bytes,
@@ -632,9 +638,10 @@ public:
   void restore(const QwenContinuation &);
   void restore_shared(const QwenContinuation &,
                       QwenForward *source_owner = nullptr);
-  void restore_uma(const QwenUmaContinuation &);
+  void restore_uma(const QwenUmaContinuation &, bool mark_pinned = false);
   void restore_shared_uma(const QwenUmaContinuation &,
-                          QwenForward *source_owner = nullptr);
+                          QwenForward *source_owner = nullptr,
+                          bool mark_pinned = false);
   [[nodiscard]] QwenSharedPrefixState
   export_shared_prefix(bool include_recurrent = true) const;
   void import_shared_prefix(const QwenSharedPrefixState &);

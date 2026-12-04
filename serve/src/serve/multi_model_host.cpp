@@ -251,53 +251,15 @@ std::uint32_t contended_prefill_chunk_cap(const ModelScaleProfile &profile) noex
 
 } // namespace
 
-std::uint64_t detect_physical_memory_bytes() noexcept {
-#ifdef __APPLE__
-  std::uint64_t memsize = 0;
-  std::size_t len = sizeof(memsize);
-  if (::sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0 &&
-      memsize > 0) {
-    return memsize;
-  }
-#endif
-  return 0;
-}
-
-std::uint64_t compute_default_uma_memory_budget_bytes(
-    std::uint64_t phys_bytes, std::uint64_t recommended_ws_bytes) noexcept {
-  if (phys_bytes == 0) {
-    return 0;
-  }
-  const std::uint64_t phys_gib = phys_bytes / (1ULL << 30);
-  double ratio = 0.81;
-  if (phys_gib <= 24ULL) {
-    ratio = 0.65;
-  } else if (phys_gib <= 36ULL) {
-    ratio = 0.72;
-  } else if (phys_gib <= 48ULL) {
-    ratio = 0.75;
-  } else if (phys_gib <= 64ULL) {
-    ratio = 0.78;
-  } else {
-    ratio = 0.81;
-  }
-  const auto tiered =
-      static_cast<std::uint64_t>(static_cast<double>(phys_bytes) * ratio);
-  if (recommended_ws_bytes > 0) {
-    return std::min(tiered, recommended_ws_bytes);
-  }
-  return tiered;
-}
-
-std::uint64_t default_uma_memory_budget_bytes() noexcept {
-  return compute_default_uma_memory_budget_bytes(detect_physical_memory_bytes());
-}
-
 MultiModelHost::MultiModelHost(std::uint64_t total_memory_budget_bytes)
     : total_memory_budget_bytes_(total_memory_budget_bytes > 0
                                      ? total_memory_budget_bytes
                                      : default_uma_memory_budget_bytes()),
-      gpu_arbiter_(std::make_shared<GpuExecutionArbiter>()) {}
+      gpu_arbiter_(std::make_shared<GpuExecutionArbiter>()),
+      uma_arbiter_(total_memory_budget_bytes_ > 0
+                       ? std::make_shared<UmaMemoryArbiter>(
+                             total_memory_budget_bytes_)
+                       : nullptr) {}
 
 MultiModelHost::~MultiModelHost() { stop_all(); }
 
@@ -548,6 +510,16 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
         model_cfg.prefix_cache_persist_on_shutdown;
     if (!resolution.use_sidecar) {
       load_options.gpu_arbiter = gpu_arbiter_;
+      load_options.uma_arbiter = uma_arbiter_;
+    }
+
+    if (uma_arbiter_ != nullptr && initial_est_bytes > 0ULL) {
+      // Proactively trigger cross-model warm reclamation via UmaMemoryArbiter
+      // if Pinned + Warm + new model artifact exceeds high-watermark, then
+      // release the transient reservation immediately so Engine::create sees
+      // the full reclaimed UMA headroom without double-counting.
+      auto transient_res = uma_arbiter_->reserve_pinned(initial_est_bytes);
+      transient_res.release();
     }
 
     const std::uint64_t budget_bytes = compute_model_load_budget(model_cfg);

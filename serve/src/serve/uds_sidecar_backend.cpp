@@ -1317,11 +1317,16 @@ StatsReport UdsSidecarBackend::stats() const {
   };
   st.kv_accel_counters_reported =
       has_u64_field("kv_active_pages") ||
+      has_u64_field("kv_l1_parked_pages") ||
+      has_u64_field("kv_l1_recalled_pages_total") ||
       has_u64_field("kv_evicted_pages_total") ||
       has_u64_field("kvmem_offloaded_bytes") ||
       has_u64_field("kvmem_recalled_pages_total") ||
       has_u64_field("kvmem_session_restores_total");
   st.kv_active_pages = read_u64_field(res, "kv_active_pages");
+  st.kv_l1_parked_pages = read_u64_field(res, "kv_l1_parked_pages");
+  st.kv_l1_recalled_pages_total =
+      read_u64_field(res, "kv_l1_recalled_pages_total");
   st.kv_evicted_pages_total = read_u64_field(res, "kv_evicted_pages_total");
   st.kvmem_offloaded_bytes = read_u64_field(res, "kvmem_offloaded_bytes");
   st.kvmem_recalled_pages_total =

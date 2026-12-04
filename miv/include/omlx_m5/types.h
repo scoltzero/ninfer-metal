@@ -351,6 +351,7 @@ public:
 };
 
 class GpuExecutionArbiter;
+class UmaMemoryArbiter;
 
 struct LoadProgress {
   std::string phase;             // "preparing" | "verifying" | "uploading" | "initializing" | "draft_verifying" | "draft_uploading" | "ready"
@@ -405,6 +406,7 @@ struct LoadOptions {
   bool prefix_cache_nvme_spill = true;
   bool prefix_cache_persist_on_shutdown = true;
   std::shared_ptr<GpuExecutionArbiter> gpu_arbiter;
+  std::shared_ptr<UmaMemoryArbiter> uma_arbiter;
 };
 
 struct TrimCacheReport {
@@ -667,6 +669,12 @@ struct StatsReport {
   double nvme_index_load_ms = 0.0;
   std::uint64_t nvme_index_entries = 0;
   std::uint64_t mtp_shared_kv_pages = 0;
+
+  std::uint64_t kv_l1_parked_pages = 0;
+  std::uint64_t kv_l1_recalled_pages_total = 0;
+  std::uint64_t uma_pinned_bytes = 0;
+  std::uint64_t uma_warm_reclaimable_bytes = 0;
+  std::uint64_t uma_free_headroom_bytes = 0;
 };
 
 using RuntimeStats = StatsReport;

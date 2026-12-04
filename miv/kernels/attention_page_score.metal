@@ -110,6 +110,14 @@ struct TailQueryRingCaptureParams {
   uint ring_rows;
 };
 
+// 16 B = 4 x uint32
+struct TailQueryRingUnpackParams {
+  uint row_elems;
+  uint window_len;
+  uint start_pos;
+  uint ring_rows;
+};
+
 // 56 B = 14 x uint32
 struct AttentionObsPageScoreParams {
   uint query_heads;
@@ -928,7 +936,8 @@ kernel void omlx_m5_refresh_kv_page_summary_affine4_g128(
     uint lane [[thread_index_in_simdgroup]],
     uint3 tg [[threadgroup_position_in_grid]]) {
   if (params.key_value_heads == 0u || params.page_tokens == 0u ||
-      (params.head_dim != 256u && params.head_dim != 128u)) {
+      (params.head_dim != 256u && params.head_dim != 128u &&
+       params.head_dim != 64u)) {
     return;
   }
   const uint kvh = tg.y % params.key_value_heads;
@@ -968,8 +977,10 @@ kernel void omlx_m5_refresh_kv_page_summary_affine4_g128(
       ulong(params.key_value_heads) * head_code_bytes;
   const ulong all_meta_bytes =
       ulong(params.key_value_heads) * ulong(params.page_tokens) * 16ul;
-  const uint sb_width = params.head_dim / 8u; // 32 (HD=256) or 16 (HD=128)
-  const uint sbs_per_grp = 128u / sb_width;   // 4 (HD=256) or 8 (HD=128)
+  const uint gs = min(params.head_dim, 128u);
+  const ulong row_code_bytes = ulong(gs / 2u);
+  const uint sb_width = params.head_dim / 8u; // 32 (HD=256), 16 (HD=128), 8 (HD=64)
+  const uint sbs_per_grp = gs / sb_width;     // 4 (HD=256) or 8 (HD=128/64)
 
   auto refresh_plane = [&](device uchar *plane_base, bool copy_compact) {
     device uchar *page_ptr = plane_base + ulong(phys_page) * page_bytes;
@@ -1001,7 +1012,7 @@ kernel void omlx_m5_refresh_kv_page_summary_affine4_g128(
         for (uint w = 0u; w < valid; ++w) {
           const uchar packed =
               codes_head[(ulong(g) * ulong(params.page_tokens) + ulong(w)) *
-                             64ul +
+                             row_code_bytes +
                          byte_in_vec];
           const float q = float((uint(packed) >> nib_shift) & 0xFu);
           const float val = fma(q, float(meta_head[w].scale[g]),
@@ -1054,7 +1065,8 @@ kernel void omlx_m5_extract_kv_page_perdim_and_summary_affine4_g128(
     uint3 tg [[threadgroup_position_in_grid]]) {
   if (params.key_value_heads == 0u || params.page_tokens == 0u ||
       params.num_layers == 0u || params.layer_index >= params.num_layers ||
-      (params.head_dim != 256u && params.head_dim != 128u)) {
+      (params.head_dim != 256u && params.head_dim != 128u &&
+       params.head_dim != 64u)) {
     return;
   }
   const uint kvh = tg.y % params.key_value_heads;
@@ -1086,6 +1098,7 @@ kernel void omlx_m5_extract_kv_page_perdim_and_summary_affine4_g128(
                                                         all_codes_bytes) +
       ulong(kvh) * params.page_tokens;
 
+  const ulong row_code_bytes = ulong(min(params.head_dim, 128u) / 2u);
   const bool active_dim = (tid < params.head_dim);
   float lo = 65504.0f;
   float hi = -65504.0f;
@@ -1096,7 +1109,8 @@ kernel void omlx_m5_extract_kv_page_perdim_and_summary_affine4_g128(
     const uint nib_shift = (dim_in_g & 1u) * 4u;
     for (uint w = 0u; w < valid; ++w) {
       const uchar packed =
-          codes_head[(ulong(g) * ulong(params.page_tokens) + ulong(w)) * 64ul +
+          codes_head[(ulong(g) * ulong(params.page_tokens) + ulong(w)) *
+                         row_code_bytes +
                      byte_in_vec];
       const float q = float((uint(packed) >> nib_shift) & 0xFu);
       const float val =
@@ -1137,7 +1151,7 @@ kernel void omlx_m5_extract_kv_page_perdim_and_summary_affine4_g128(
           compact_sum->subband_max[sg] = hmax;
         }
       }
-    } else if (sg < 4u) {
+    } else if (params.head_dim == 128u && sg < 4u) {
       float h_lo = lo;
       float h_hi = hi;
       for (ushort off = 8u; off > 0u; off >>= 1u) {
@@ -1146,6 +1160,28 @@ kernel void omlx_m5_extract_kv_page_perdim_and_summary_affine4_g128(
       }
       if ((lane & 15u) == 0u) {
         const uint sb = sg * 2u + (lane >> 4u);
+        const float sb_min = (valid > 0u) ? h_lo : 0.0f;
+        const float sb_max = (valid > 0u) ? h_hi : 0.0f;
+        const half hmin = half(clamp(sb_min, -65504.0f, 65504.0f));
+        const half hmax = half(clamp(sb_max, -65504.0f, 65504.0f));
+        if (update_inline) {
+          inline_sum->subband_min[sb] = hmin;
+          inline_sum->subband_max[sb] = hmax;
+        }
+        if (write_compact) {
+          compact_sum->subband_min[sb] = hmin;
+          compact_sum->subband_max[sb] = hmax;
+        }
+      }
+    } else if (params.head_dim == 64u && sg < 2u) {
+      float h_lo = lo;
+      float h_hi = hi;
+      for (ushort off = 4u; off > 0u; off >>= 1u) {
+        h_lo = min(h_lo, simd_shuffle_xor(h_lo, off));
+        h_hi = max(h_hi, simd_shuffle_xor(h_hi, off));
+      }
+      if ((lane & 7u) == 0u) {
+        const uint sb = sg * 4u + (lane >> 3u);
         const float sb_min = (valid > 0u) ? h_lo : 0.0f;
         const float sb_max = (valid > 0u) ? h_hi : 0.0f;
         const half hmin = half(clamp(sb_min, -65504.0f, 65504.0f));
@@ -1206,7 +1242,7 @@ kernel void omlx_m5_extract_kv_page_perdim_and_summary_bf16(
     uint3 tg [[threadgroup_position_in_grid]]) {
   if (params.key_value_heads == 0u || params.page_tokens == 0u ||
       params.num_layers == 0u || params.layer_index >= params.num_layers ||
-      params.head_dim == 0u || params.head_dim > 512u) {
+      params.head_dim == 0u || params.head_dim > 1024u) {
     return;
   }
   const uint kvh = tg.y % params.key_value_heads;
@@ -1215,8 +1251,8 @@ kernel void omlx_m5_extract_kv_page_perdim_and_summary_bf16(
     return;
   }
 
-  threadgroup float tg_lo[512];
-  threadgroup float tg_hi[512];
+  threadgroup float tg_lo[1024];
+  threadgroup float tg_hi[1024];
   threadgroup float sg_abs_max[8];
 
   const uint phys_page = page_ids[rel_page];
@@ -1335,6 +1371,34 @@ kernel void omlx_m5_capture_tail_queries_ring_bf16(
   for (uint d = tid; d < p.copy_dim; d += 128u) {
     dst[d] = src[d];
   }
+}
+
+// ============================================================================
+// 8b. Unpack Post-RoPE Tail-Query Ring (BF16) -> Contiguous FP32.
+//     Unpacks `[window_len, row_elems]` rows from `src_ring` at
+//     `ring_r = (start_pos + w) % ring_rows` into contiguous `out_q_f32`
+//     (one layer per dispatch, batched across all full-attn layers in 1 CB).
+//     Launch: grid = {ceil_div(row_elems, 256) * 256, window_len}, tptg = {256}
+//     Static TG SRAM: 0 B. Register spill: 0 B.
+// ============================================================================
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_unpack_tail_query_ring_bf16(
+    device const bfloat *src_ring [[buffer(0)]],
+    device float *out_q_f32 [[buffer(1)]],
+    constant TailQueryRingUnpackParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (p.row_elems == 0u || p.window_len == 0u || p.ring_rows == 0u) {
+    return;
+  }
+  const uint col = gid.x;
+  const uint w = gid.y;
+  if (col >= p.row_elems || w >= p.window_len) {
+    return;
+  }
+  const uint ring_r =
+      uint((ulong(p.start_pos) + ulong(w)) % ulong(p.ring_rows));
+  out_q_f32[ulong(w) * ulong(p.row_elems) + ulong(col)] =
+      float(src_ring[ulong(ring_r) * ulong(p.row_elems) + ulong(col)]);
 }
 
 struct Obs32x32QkTile {

@@ -486,6 +486,7 @@ inline constexpr std::uint32_t kActionSpan = 1U << 2;
 inline constexpr std::uint32_t kSummaryValid = 1U << 3;
 inline constexpr std::uint32_t kArchivedNvme = 1U << 4;
 inline constexpr std::uint32_t kRecalledFromNvme = 1U << 5;
+inline constexpr std::uint32_t kRecalledFromL1 = 1U << 6;
 } // namespace kv_page_flag
 
 // Lightweight per-logical-page metadata tracked alongside KvPagePool::mapping_.
@@ -499,6 +500,13 @@ struct KvPageMeta {
   bool action_span = false;
   bool summary_dirty = true;
   NvmePageHandle nvme_handle{};
+};
+
+// L1 UMA Parked Page entry: evicted from L0 active attention scan mapping[]
+// while remaining resident in-place inside KvPagePool with a live physical ref.
+struct KvParkedPage {
+  std::uint32_t physical_slot = UINT32_MAX;
+  KvPageMeta meta{};
 };
 
 // Lightweight UMA-resident screening descriptor retained after a cold KV page
@@ -516,12 +524,19 @@ struct ColdKvPageSummary {
   std::uint32_t kv_heads = 0;
   RopeScalingMode rope_scaling_mode = RopeScalingMode::off;
   double rope_yarn_factor = 1.0;
+  bool is_l1_parked = false;
+  std::uint32_t l1_physical_slot = UINT32_MAX;
   NvmePageHandle nvme_handle{};
   std::vector<std::uint16_t> subband_minmax_f16;
   std::uint32_t perdim_head_dim = 0;
   std::vector<float> perdim_scales;        // [layer_count * kv_heads] (max_abs / 127.0f)
   std::vector<std::int8_t> perdim_kmin_i8; // [layer_count * kv_heads * perdim_head_dim]
   std::vector<std::int8_t> perdim_kmax_i8; // [layer_count * kv_heads * perdim_head_dim]
+
+  [[nodiscard]] bool has_backing() const noexcept {
+    return (is_l1_parked && l1_physical_slot != UINT32_MAX) ||
+           nvme_handle.valid();
+  }
 };
 
 struct KvEvictedPageInfo {

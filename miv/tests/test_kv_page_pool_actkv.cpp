@@ -1,15 +1,19 @@
 #include "actkv_manager.h"
 #include "omlx_m5/kv_accel.h"
 #include "omlx_m5/kv_page_pool.h"
+#include "omlx_m5/uma_memory_arbiter.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace omlx::m5;
@@ -835,6 +839,164 @@ void test_quest_perdim_sparse_head_multi_needle_recall(const MetalContext &ctx) 
          "empty per-dim summaries fall back cleanly to 8-subband screening");
 }
 
+void test_stage2_l1_uma_parked_and_uma_memory_arbiter(const MetalContext &ctx) {
+  // 1) KvPagePool L0 <-> L1 zero-copy demotion, COW lease retention, Quest
+  //    L1 screening, cached full-page summary reuse, and L1 -> L2 transition.
+  KvPagePool pool(ctx, 1024, 64, 24, KvStorageFormat::Affine4Group128);
+  append_tokens(pool, 659); // 10 full pages + 19 tail tokens
+  pool.set_page_pinned(3, true);
+  pool.set_page_action_span(4, true);
+  pool.set_page_lrfu_score(2, 0.2F, 1);
+  pool.set_page_lrfu_score(4, 2.5F, 1);
+  pool.set_page_lrfu_score(6, 0.9F, 1);
+  pool.set_page_lrfu_score(7, 0.1F, 1);
+
+  const std::uint32_t slot_p2 = pool.physical_slot(2);
+  const std::uint32_t slot_p4 = pool.physical_slot(4);
+  const std::uint32_t slot_p6 = pool.physical_slot(6);
+  const std::uint32_t slot_p7 = pool.physical_slot(7);
+  const std::uint32_t free_before = pool.free_pages();
+
+  const std::array<std::uint32_t, 1> keep_only{5U};
+  const auto demoted = pool.demote_active_pages_to_l1(keep_only, /*sink=*/2U,
+                                                      /*reserve_tokens=*/128U);
+  expect(demoted.evicted_page_count == 4U, "L1 demote evicted 4 pages");
+  expect(pool.l1_parked_pages() == 4U, "4 pages parked in L1");
+  expect(pool.free_pages() == free_before,
+         "L0->L1 demotion retains physical refs (0 free_pages change)");
+  expect(pool.ref_count(slot_p2) == 1U && pool.ref_count(slot_p4) == 1U &&
+             pool.ref_count(slot_p6) == 1U && pool.ref_count(slot_p7) == 1U,
+         "L1 parked physical slots maintain ref_count == 1");
+
+  // Retain prefix lease -> both L0 and L1 parked pages bump ref_count to 2!
+  const auto lease = pool.retain_prefix();
+  expect(pool.ref_count(slot_p4) == 2U, "retain_prefix bumps L1 parked ref");
+
+  // Register L1 pages in ActKvLiteManager WITHOUT nvme_handle, verify Quest
+  // L1 recall + persistent 64-token summary cache!
+  KvAccelConfig cfg{};
+  cfg.mode = KvAccelMode::actkv_lite;
+  cfg.actkv_budget_tokens = 384U;
+  cfg.actkv_reserve_tokens = 128U;
+  cfg.actkv_sink_pages = 2U;
+  cfg.kvmem_recall_top_pages = 2U;
+  ActKvLiteManager mgr(cfg, 384U, 128U, 64U);
+  for (const auto &ev : demoted.evicted_pages) {
+    ColdKvPageSummary s{};
+    s.original_rope_pos = ev.original_rope_pos;
+    s.token_count = ev.token_count;
+    s.last_lrfu_score = ev.lrfu_score;
+    s.action_span = ev.action_span;
+    s.is_l1_parked = true;
+    s.l1_physical_slot = ev.physical_slot;
+    s.layer_count = 1U;
+    s.kv_heads = 1U;
+    const float v = (ev.original_rope_pos == 256U) ? 8.0F : 0.1F;
+    s.subband_minmax_f16.assign(16U, ActKvLiteManager::float_to_f16_bits(v));
+    mgr.register_cold_page(std::move(s));
+  }
+  expect(mgr.find_cached_full_page_summary(256U, RopeScalingMode::off, 1.0) !=
+             nullptr,
+         "immutable 64-token page summary cached on L1 registration");
+
+  std::array<QuerySubbandHeadProfile, 1> qprof{};
+  qprof[0].q_pos[0] = 1.0F;
+  const auto cands = mgr.screen_cold_pages(qprof, pool.logical_rope_tokens(),
+                                           &pool, 1U);
+  expect(cands.size() == 1U && cands[0].is_l1_parked &&
+             cands[0].original_rope_pos == 256U &&
+             cands[0].l1_physical_slot == slot_p4,
+         "Quest L1 screening selected needle page 256 without NVMe handle");
+
+  const std::array<std::uint32_t, 1> promote_pos{256U};
+  const std::uint32_t promoted = pool.promote_l1_pages_to_l0(promote_pos, 2U);
+  expect(promoted == 1U && pool.l1_parked_pages() == 3U,
+         "promote_l1_pages_to_l0 spliced page 256 back into L0");
+  expect(mgr.remove_cold_page(256U), "removed promoted page from evicted set");
+  expect(mgr.find_cached_full_page_summary(256U, RopeScalingMode::off, 1.0) !=
+             nullptr,
+         "cached full-page summary persists across L1->L0 promotion");
+
+  // Coldest L1 extraction + L1->L2 transition + release_page.
+  const auto coldest = pool.take_coldest_l1_pages(2U);
+  expect(coldest.size() == 2U && coldest[0].meta.original_rope_pos == 448U &&
+             coldest[1].meta.original_rope_pos == 128U,
+         "take_coldest_l1_pages ordered lowest LRFU non-action pages first");
+  expect(pool.l1_parked_pages() == 1U, "1 L1 page remains after taking 2");
+  NvmePageHandle mock_l2{};
+  mock_l2.slot_id = 42ULL;
+  mock_l2.generation = 1ULL;
+  mock_l2.byte_size = 4096U;
+  expect(mgr.transition_l1_to_l2(coldest[0].meta.original_rope_pos, mock_l2),
+         "transition_l1_to_l2 updated backing handle cleanly");
+  for (const auto &c : coldest) {
+    pool.release_page(c.physical_slot);
+  }
+  pool.release_prefix(lease);
+  expect(pool.free_pages() == free_before + 2U,
+         "releasing 2 L1->L2 pages + lease freed exactly 2 physical slots");
+
+  // 2) UmaMemoryArbiter 3-ledger accounting, async 85%->75% high-watermark
+  //    drain, and cross-model reserve_pinned reclamation.
+  constexpr std::uint64_t kMiB = 1ULL << 20;
+  UmaMemoryArbiter arbiter(100ULL * kMiB, 0.85, 0.75);
+  std::atomic<std::uint64_t> warm_a{45ULL * kMiB};
+  std::atomic<std::uint64_t> warm_b{15ULL * kMiB};
+  const auto cid_a = arbiter.register_client(
+      "model_a",
+      UmaMemoryClientCallbacks{
+          .pinned_bytes = [] { return 30ULL * kMiB; },
+          .warm_bytes = [&] { return warm_a.load(); },
+          .reclaim_warm_bytes =
+              [&](std::uint64_t target, bool) {
+                std::uint64_t cur = warm_a.load();
+                const std::uint64_t take = std::min(cur, target);
+                warm_a.store(cur - take);
+                return take;
+              },
+      });
+  const auto cid_b = arbiter.register_client(
+      "model_b",
+      UmaMemoryClientCallbacks{
+          .pinned_bytes = [] { return 10ULL * kMiB; },
+          .warm_bytes = [&] { return warm_b.load(); },
+          .reclaim_warm_bytes =
+              [&](std::uint64_t target, bool) {
+                std::uint64_t cur = warm_b.load();
+                const std::uint64_t take = std::min(cur, target);
+                warm_b.store(cur - take);
+                return take;
+              },
+      });
+  // Total = (30 + 10) pinned + (45 + 15) warm = 100 MiB > 85 MiB high-watermark!
+  expect(arbiter.above_high_watermark(), "100 MiB > 85 MiB triggers high-watermark");
+  arbiter.notify_usage_changed();
+  for (int i = 0; i < 100; ++i) {
+    const auto s = arbiter.snapshot();
+    if (s.pinned_bytes + s.warm_reclaimable_bytes <= 75ULL * kMiB) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const auto after_drain = arbiter.snapshot();
+  expect(after_drain.pinned_bytes + after_drain.warm_reclaimable_bytes <=
+             75ULL * kMiB &&
+             arbiter.high_watermark_drains() >= 1ULL &&
+             arbiter.total_reclaimed_bytes() >= 25ULL * kMiB,
+         "background async high-watermark worker drained warm UMA to <= 75%");
+
+  // Cross-client reserve_pinned(35 MiB): 40 MiB pinned + 35 MiB new = 75 MiB,
+  // so remaining warm memory must be reclaimed down to fit!
+  auto res_ok = arbiter.reserve_pinned(35ULL * kMiB);
+  expect(bool(res_ok), "reserve_pinned(35 MiB) succeeded after cross-client reclaim");
+  auto res_too_big = arbiter.reserve_pinned(30ULL * kMiB);
+  expect(!bool(res_too_big),
+         "reserve_pinned exceeding rigid budget safely declined");
+  res_ok.release();
+  arbiter.unregister_client(cid_a);
+  arbiter.unregister_client(cid_b);
+}
+
 } // namespace
 
 int main() {
@@ -848,6 +1010,7 @@ int main() {
     test_decoupled_physical_lt_logical_1m_streaming(ctx);
     test_streaming_lrfu_no_seniority_wall(ctx);
     test_quest_perdim_sparse_head_multi_needle_recall(ctx);
+    test_stage2_l1_uma_parked_and_uma_memory_arbiter(ctx);
     std::cout << "test_kv_page_pool_actkv passed\n";
     return 0;
   } catch (const std::exception &ex) {

@@ -169,6 +169,37 @@ public:
       std::uint32_t protect_sink_pages = 0,
       std::uint32_t protect_reserve_tokens = 0);
 
+  // Zero-copy L0 -> L1 UMA demotion: removes evicted pages from active scan
+  // `mapping[]` while retaining their physical slot references in `l1_parked`
+  // (0 byte copies, 0 serialization, 0 disk I/O).
+  [[nodiscard]] KvCompactionResult demote_active_pages_to_l1(
+      std::span<const std::uint32_t> keep_logical_pages,
+      std::uint32_t protect_sink_pages = 0,
+      std::uint32_t protect_reserve_tokens = 0);
+
+  [[nodiscard]] std::uint32_t l1_parked_pages() const noexcept;
+  [[nodiscard]] std::span<const KvParkedPage>
+  parked_page_entries() const noexcept;
+  [[nodiscard]] std::optional<KvParkedPage>
+  find_l1_parked_page(std::uint32_t original_rope_pos) const noexcept;
+
+  // Zero-copy L1 -> L0 UMA promotion: splices parked pages matching
+  // `original_rope_positions` back into active `mapping[]`, transferring their
+  // existing physical references directly (0 byte copies, 0 disk I/O).
+  [[nodiscard]] std::uint32_t promote_l1_pages_to_l0(
+      std::span<const std::uint32_t> original_rope_positions,
+      std::uint32_t protect_sink_pages = 0);
+
+  // Detaches up to `max_pages` coldest L1 parked pages (lowest LRFU, non-action
+  // preferred) while keeping each returned `KvParkedPage::physical_slot`
+  // ref-counted (+1) so the caller can gather to L2 NVMe and then call
+  // `release_page(slot)`.
+  [[nodiscard]] std::vector<KvParkedPage>
+  take_coldest_l1_pages(std::uint32_t max_pages);
+
+  // Drops a specific L1 parked page and releases its physical slot reference.
+  bool release_l1_page(std::uint32_t original_rope_pos);
+
   // Allocate a standalone physical slot for P2 NVMe recall (ref_count = 1),
   // then splice full recalled pages into the active table without moving
   // existing GPU page data or altering logical_rope_tokens.
@@ -213,7 +244,8 @@ public:
       std::uint32_t token_count, std::span<const std::uint32_t> physical_slots,
       std::optional<std::uint32_t> logical_rope_tokens = std::nullopt,
       bool mark_pinned = false,
-      std::span<const std::uint32_t> page_rope_positions = {});
+      std::span<const std::uint32_t> page_rope_positions = {},
+      std::span<const KvParkedPage> l1_parked_pages = {});
 
 private:
   class Impl;

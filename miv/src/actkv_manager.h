@@ -57,6 +57,8 @@ struct ColdRecallCandidate {
   std::uint32_t token_count = 0;
   float screen_score = 0.0F;
   bool action_span = false;
+  bool is_l1_parked = false;
+  std::uint32_t l1_physical_slot = UINT32_MAX;
   NvmePageHandle nvme_handle{};
 };
 
@@ -149,12 +151,24 @@ public:
     return active_rope_tier_hash_;
   }
 
-  // P2 cold-page archive index & semantic+positional recall screening.
+  // P1/P2 evicted-page index (tracks both L1 UMA Parked pages and L2 NVMe Cold
+  // pages) & semantic+positional Quest recall screening.
   void register_cold_page(ColdKvPageSummary summary);
+  bool transition_l1_to_l2(std::uint32_t original_rope_pos,
+                           NvmePageHandle handle);
   bool remove_cold_page(std::uint32_t original_rope_pos);
   bool remove_cold_page_by_slot(std::uint64_t nvme_slot_id);
   void prune_cold_pages_from(std::uint32_t min_original_rope_pos);
   void clear_cold_pages();
+
+  // Persistent full-64-token page summary cache across L0 <-> L1 transitions so
+  // re-evicting a previously summarized full page skips the GPU kernel.
+  void cache_full_page_summary(const ColdKvPageSummary &summary);
+  [[nodiscard]] const ColdKvPageSummary *
+  find_cached_full_page_summary(std::uint32_t original_rope_pos,
+                                RopeScalingMode rope_mode,
+                                double rope_yarn_factor) const noexcept;
+  void restore_evicted_summaries(std::span<const ColdKvPageSummary> summaries);
   void record_recalled_pages(std::uint64_t count) noexcept {
     total_recalled_pages_ += count;
   }
@@ -235,6 +249,7 @@ private:
       rope_scaling_tier_hash(RopeScalingMode::off, 1.0);
   std::deque<float> confidence_window_;
   std::vector<ColdKvPageSummary> cold_pages_;
+  std::vector<ColdKvPageSummary> cached_full_page_summaries_;
 };
 
 } // namespace omlx::m5

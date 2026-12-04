@@ -20071,6 +20071,7 @@ public:
   std::vector<Block> blocks;
   std::unique_ptr<KvPagePool> page_pool;
   mutable std::map<U64, std::vector<U32>> lease_pages_;
+  mutable std::map<U64, std::vector<KvParkedPage>> lease_parked_;
   std::vector<Profile> profiles, batch_profiles, verify_parity_t1_profiles;
   std::vector<Profile> split_profiles, split_verify_profiles,
       split_verify_parity_t1_profiles, split_batch_profiles;
@@ -20127,6 +20128,7 @@ public:
   mutable std::unique_ptr<MetalBuffer> kv_mla_obs_q_buf_;
   mutable std::unique_ptr<MetalBuffer> kv_mla_obs_q_rope_buf_;
   mutable std::unique_ptr<MetalBuffer> kv_mla_obs_q_abs_buf_;
+  mutable std::unique_ptr<MetalBuffer> kv_tail_q_unpack_f32_buf_;
   std::unique_ptr<KvArchitectureAdapter> kv_adapter_;
   KvAccelResolution kv_accel_resolution_{};
   bool kv_accel_decoupled_ = false;
@@ -22865,6 +22867,7 @@ QwenForward::export_shared_prefix(bool include_recurrent) const {
     st.kv_pages = impl_->page_pool->mapped_slots();
     impl_->page_pool->release_prefix(ckpt.kv_lease);
     impl_->lease_pages_.erase(ckpt.kv_lease);
+    impl_->lease_parked_.erase(ckpt.kv_lease);
   }
   if (include_recurrent) {
     st.recurrent = std::move(ckpt.recurrent);
@@ -22914,6 +22917,7 @@ void QwenForward::release(QwenContinuation &snapshot) {
       throw std::logic_error("Qwen continuation belongs to a different owner");
     impl_->page_pool->release_prefix(snapshot.kv_lease);
     impl_->lease_pages_.erase(snapshot.kv_lease);
+    impl_->lease_parked_.erase(snapshot.kv_lease);
     snapshot.kv_lease = 0;
   }
   snapshot.owner_id = 0;
@@ -23117,7 +23121,10 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
       for (const auto &m : metas) {
         snapshot.kv_page_rope_positions.push_back(m.original_rope_pos);
       }
+      const auto parked = p.page_pool->parked_page_entries();
+      snapshot.kv_l1_parked_pages.assign(parked.begin(), parked.end());
       p.lease_pages_[snapshot.kv_lease] = snapshot.kv_pages;
+      p.lease_parked_[snapshot.kv_lease] = snapshot.kv_l1_parked_pages;
     }
     const U64 epoch = pool->next_epoch.fetch_add(1ULL, std::memory_order_relaxed);
     snapshot.uma_epoch_id = epoch ? epoch : 1ULL;
@@ -23129,6 +23136,7 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
       } catch (...) {
       }
       p.lease_pages_.erase(snapshot.kv_lease);
+      p.lease_parked_.erase(snapshot.kv_lease);
     }
     pool->recycle(std::move(snapshot.uma_slab));
     throw;
@@ -23136,7 +23144,8 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
   return snapshot;
 }
 
-void QwenForward::restore_uma(const QwenUmaContinuation &snapshot) {
+void QwenForward::restore_uma(const QwenUmaContinuation &snapshot,
+                              bool mark_pinned) {
   auto &p = *impl_;
   p.ensure_kv_awake();
   if (p.pending_verify || snapshot.owner_id != p.owner_id ||
@@ -23159,8 +23168,12 @@ void QwenForward::restore_uma(const QwenUmaContinuation &snapshot) {
 
   try {
     p.drain_and_invalidate_async_steps();
-    if (p.page_pool)
+    if (p.page_pool) {
       p.page_pool->restore_prefix(snapshot.kv_lease);
+      if (mark_pinned) {
+        p.page_pool->pin_prefix_pages(p.page_pool->active_pages());
+      }
+    }
     if (layout.total_slab_bytes > 0ULL)
       execute_uma_slab_copy(p, layout, *snapshot.uma_slab, false,
                             snapshot.position);
@@ -23183,9 +23196,10 @@ void QwenForward::restore_uma(const QwenUmaContinuation &snapshot) {
 }
 
 void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
-                                     QwenForward *source_owner) {
+                                     QwenForward *source_owner,
+                                     bool mark_pinned) {
   if (source_owner == this) {
-    restore_uma(snapshot);
+    restore_uma(snapshot, mark_pinned);
     return;
   }
   auto &p = *impl_;
@@ -23231,19 +23245,56 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
 
       if (p.page_pool->shared_allocator() != nullptr && src.page_pool &&
           p.page_pool->shared_allocator() == src.page_pool->shared_allocator()) {
-        p.page_pool->install_shared_prefix(active_tok, src_pages,
-                                           snapshot.position, false,
-                                           snapshot.kv_page_rope_positions);
+        p.page_pool->install_shared_prefix(
+            active_tok, src_pages, snapshot.position, mark_pinned,
+            snapshot.kv_page_rope_positions, snapshot.kv_l1_parked_pages);
       } else {
         p.page_pool->reset();
         static_cast<void>(p.page_pool->begin_append(active_tok));
         p.page_pool->commit(active_tok);
         const auto dst_pages = p.page_pool->mapped_slots();
-        if (!snapshot.kv_page_rope_positions.empty() ||
-            active_tok != snapshot.position) {
-          p.page_pool->install_shared_prefix(active_tok, dst_pages,
-                                             snapshot.position, false,
-                                             snapshot.kv_page_rope_positions);
+
+        std::vector<U32> alloc_parked_slots;
+        std::vector<KvParkedPage> dst_parked;
+        struct ParkedAllocGuard {
+          KvPagePool *pool = nullptr;
+          std::vector<U32> *slots = nullptr;
+          bool release_all = true;
+          ~ParkedAllocGuard() {
+            if (release_all && pool && slots) {
+              for (U32 s : *slots) {
+                try {
+                  pool->release_page(s);
+                } catch (...) {
+                }
+              }
+            }
+          }
+        } parked_guard{p.page_pool.get(), &alloc_parked_slots, true};
+
+        if (!snapshot.kv_l1_parked_pages.empty()) {
+          alloc_parked_slots.reserve(snapshot.kv_l1_parked_pages.size());
+          dst_parked.reserve(snapshot.kv_l1_parked_pages.size());
+          for (const auto &src_pk : snapshot.kv_l1_parked_pages) {
+            const auto slot = p.page_pool->try_allocate_physical_page();
+            if (!slot.has_value()) {
+              throw std::overflow_error(
+                  "KV physical page pool exhausted during L1 parked restore");
+            }
+            alloc_parked_slots.push_back(*slot);
+            dst_parked.push_back(KvParkedPage{*slot, src_pk.meta});
+          }
+        }
+
+        if (mark_pinned || !snapshot.kv_page_rope_positions.empty() ||
+            active_tok != snapshot.position || !dst_parked.empty()) {
+          p.page_pool->install_shared_prefix(
+              active_tok, dst_pages, snapshot.position, mark_pinned,
+              snapshot.kv_page_rope_positions, dst_parked);
+          for (U32 s : alloc_parked_slots) {
+            p.page_pool->release_page(s);
+          }
+          parked_guard.release_all = false;
         }
 
         const U64 page_bytes = kv_page_bytes(p.kv_format_, 64U,
@@ -23263,9 +23314,9 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
           const bool is_mla_blk =
               (p.blocks[l].type == LayerType::mla_attention);
           const U64 pb = is_mla_blk ? mla_page_bytes : page_bytes;
-          for (U32 pg = 0; pg < num_pages; ++pg) {
-            const U64 s_off = U64(src_pages[pg]) * pb;
-            const U64 d_off = U64(dst_pages[pg]) * pb;
+          auto emit_page_copy = [&](U32 src_slot, U32 dst_slot) {
+            const U64 s_off = U64(src_slot) * pb;
+            const U64 d_off = U64(dst_slot) * pb;
             auto &d0 = enc.emit(
                 "qwen_forward", "omlx_m5_forward_copy_bytes",
                 {.width = (pb + 15) / 16}, {.width = 256},
@@ -23284,6 +23335,13 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
                        p.blocks[l].state1.offset + d_off, pb}});
               enc.dynamic(d1, 2, words({U32(pb)}));
             }
+          };
+          for (U32 pg = 0; pg < num_pages; ++pg) {
+            emit_page_copy(src_pages[pg], dst_pages[pg]);
+          }
+          for (std::size_t pk_i = 0; pk_i < dst_parked.size(); ++pk_i) {
+            emit_page_copy(snapshot.kv_l1_parked_pages[pk_i].physical_slot,
+                           dst_parked[pk_i].physical_slot);
           }
         }
         auto cp_prof = enc.finish();
@@ -23327,6 +23385,7 @@ void QwenForward::release_uma(QwenUmaContinuation &snapshot) {
           "Qwen UMA continuation belongs to a different owner");
     p.page_pool->release_prefix(snapshot.kv_lease);
     p.lease_pages_.erase(snapshot.kv_lease);
+    p.lease_parked_.erase(snapshot.kv_lease);
     snapshot.kv_lease = 0;
   }
   if (snapshot.uma_epoch_id) {
@@ -23338,6 +23397,9 @@ void QwenForward::release_uma(QwenUmaContinuation &snapshot) {
     snapshot.uma_slab.reset();
   }
   snapshot.kv_pages.clear();
+  snapshot.kv_page_rope_positions.clear();
+  snapshot.kv_l1_parked_pages.clear();
+  snapshot.kv_evicted_summaries.clear();
   snapshot.owner_id = 0;
   snapshot.position = 0;
   snapshot.active_kv_tokens = 0;
@@ -23376,7 +23438,7 @@ QwenForward::shrink_kv_pool_when_idle(std::uint32_t standby_pages) {
     return freed_bytes;
   if (p.next_position != 0U || p.pending_verify != 0U ||
       p.ar_in_flight_count_ != 0U || p.prefill_in_flight_count_ != 0U ||
-      !p.lease_pages_.empty()) {
+      !p.lease_pages_.empty() || !p.lease_parked_.empty()) {
     return freed_bytes;
   }
   if (p.page_pool->free_pages() != p.page_pool->physical_pages()) {
@@ -23389,7 +23451,8 @@ QwenForward::shrink_kv_pool_when_idle(std::uint32_t standby_pages) {
         continue;
       if (sec->next_position != 0U || sec->pending_verify != 0U ||
           sec->ar_in_flight_count_ != 0U ||
-          sec->prefill_in_flight_count_ != 0U || !sec->lease_pages_.empty()) {
+          sec->prefill_in_flight_count_ != 0U || !sec->lease_pages_.empty() ||
+          !sec->lease_parked_.empty()) {
         return freed_bytes;
       }
     }
@@ -24078,7 +24141,7 @@ void QwenForward::refresh_kv_page_summaries_gpu(
   }
   const U32 hd = U32(p.config.head_dim);
   const U32 kvh = U32(p.config.num_key_value_heads);
-  if ((hd != 128U && hd != 256U) || kvh == 0U) {
+  if ((hd != 64U && hd != 128U && hd != 256U) || kvh == 0U) {
     return;
   }
   const U32 max_phys = p.page_pool->physical_pages();
@@ -24148,6 +24211,221 @@ void QwenForward::refresh_kv_page_summaries_gpu(
   }
 }
 
+namespace {
+
+struct TailQueryRingUnpackParams {
+  U32 row_elems = 0;
+  U32 window_len = 0;
+  U32 start_pos = 0;
+  U32 ring_rows = 64;
+};
+static_assert(sizeof(TailQueryRingUnpackParams) == 16);
+
+template <class ImplType>
+bool dispatch_gpu_kv_offload_summaries(
+    const ImplType &p, std::span<const U32> physical_slots,
+    std::span<const U32> valid_vec, bool update_inline_aff4,
+    QwenForward::KvPageBatchOffloadSummaries &out) {
+  if (!p.page_score_metallib_present_ || physical_slots.empty()) {
+    return false;
+  }
+  const U32 num_pages = static_cast<U32>(physical_slots.size());
+  LayerType target_type = LayerType::full_attention;
+  U32 eff_layers = 0U;
+  U32 eff_kvh = 0U;
+  U32 eff_hd = 0U;
+  bool is_aff4 = false;
+  bool is_bf16 = false;
+
+  const U32 full_layers = U32(p.config.full_attention_layers());
+  if (full_layers > 0U) {
+    target_type = LayerType::full_attention;
+    eff_layers = full_layers;
+    eff_kvh = U32(p.config.num_key_value_heads);
+    eff_hd = U32(p.config.head_dim);
+    is_aff4 = (p.kv_format_ == KvStorageFormat::Affine4Group128 &&
+               (eff_hd == 64U || eff_hd == 128U || eff_hd == 256U));
+    is_bf16 = (p.kv_format_ == KvStorageFormat::BFloat16 && eff_hd > 0U &&
+               eff_hd <= 1024U);
+  } else if (p.mla_paged_active_ && p.config.mla_attention_layers() > 0 &&
+             p.mla_latent > 0U && p.mla_latent <= 1024U) {
+    target_type = LayerType::mla_attention;
+    eff_layers = U32(p.config.mla_attention_layers());
+    eff_kvh = 1U;
+    eff_hd = p.mla_latent;
+    is_aff4 = false;
+    is_bf16 = true;
+  }
+
+  if (eff_layers == 0U || eff_kvh == 0U || (!is_aff4 && !is_bf16)) {
+    return false;
+  }
+
+  const U64 heads_per_page = U64(eff_layers) * U64(eff_kvh);
+  const U64 dims_per_page = heads_per_page * U64(eff_hd);
+  out.num_pages = num_pages;
+  out.layer_count = eff_layers;
+  out.kv_heads = eff_kvh;
+  out.head_dim = eff_hd;
+  out.has_subband = true;
+  out.has_perdim = true;
+  out.subband_summaries.resize(U64(num_pages) * heads_per_page);
+  out.perdim_scales.resize(U64(num_pages) * heads_per_page);
+  out.perdim_kmin_i8.resize(U64(num_pages) * dims_per_page);
+  out.perdim_kmax_i8.resize(U64(num_pages) * dims_per_page);
+
+  constexpr U32 kMaxBatchPages = 512U;
+  const U32 cap_pages = std::min<U32>(num_pages, kMaxBatchPages);
+  const U64 list_bytes = std::max<U64>(256ULL, mul(U64(cap_pages), 4ULL));
+  const U64 sum_bytes = std::max<U64>(
+      256ULL,
+      mul(U64(cap_pages) * heads_per_page, sizeof(KvAffine4PageSummary)));
+  const U64 scales_bytes =
+      std::max<U64>(256ULL, mul(U64(cap_pages) * heads_per_page, 4ULL));
+  const U64 kbox_bytes =
+      std::max<U64>(256ULL, U64(cap_pages) * dims_per_page);
+
+  auto ensure_buf = [&](std::unique_ptr<MetalBuffer> &buf, U64 need) {
+    if (!buf || buf->size() < need) {
+      buf = std::make_unique<MetalBuffer>(p.context.make_buffer(need));
+    }
+  };
+  ensure_buf(p.kv_summary_dirty_ids_buf_, list_bytes);
+  ensure_buf(p.kv_summary_dirty_valid_buf_, list_bytes);
+  ensure_buf(p.kv_perdim_compact_sum_buf_, sum_bytes);
+  ensure_buf(p.kv_perdim_scales_buf_, scales_bytes);
+  ensure_buf(p.kv_perdim_kmin_buf_, kbox_bytes);
+  ensure_buf(p.kv_perdim_kmax_buf_, kbox_bytes);
+
+  const char *kernel_name =
+      is_aff4 ? "omlx_m5_extract_kv_page_perdim_and_summary_affine4_g128"
+              : "omlx_m5_extract_kv_page_perdim_and_summary_bf16";
+  const U32 flags =
+      kKvPerdimFlagWriteCompactSummary |
+      ((is_aff4 && update_inline_aff4) ? kKvPerdimFlagUpdateInlineSummary : 0U);
+
+  for (U32 base = 0U; base < num_pages; base += kMaxBatchPages) {
+    const U32 chunk_n = std::min<U32>(kMaxBatchPages, num_pages - base);
+    p.kv_summary_dirty_ids_buf_->write(
+        std::as_bytes(physical_slots.subspan(base, chunk_n)), 0);
+    p.kv_summary_dirty_valid_buf_->write(
+        std::as_bytes(valid_vec.subspan(base, chunk_n)), 0);
+
+    const U64 chunk_list_b = mul(U64(chunk_n), 4ULL);
+    const U64 chunk_heads = U64(chunk_n) * heads_per_page;
+    const U64 chunk_dims = U64(chunk_n) * dims_per_page;
+    const Ref ids_ref{p.kv_summary_dirty_ids_buf_.get(), 0, chunk_list_b};
+    const Ref val_ref{p.kv_summary_dirty_valid_buf_.get(), 0, chunk_list_b};
+    const Ref sum_ref{p.kv_perdim_compact_sum_buf_.get(), 0,
+                      chunk_heads * sizeof(KvAffine4PageSummary)};
+    const Ref sc_ref{p.kv_perdim_scales_buf_.get(), 0, chunk_heads * 4ULL};
+    const Ref kmin_ref{p.kv_perdim_kmin_buf_.get(), 0, chunk_dims};
+    const Ref kmax_ref{p.kv_perdim_kmax_buf_.get(), 0, chunk_dims};
+
+    Encoder enc(p.context, p.libraries, 1U,
+                "qwen.kv_offload_perdim" + p.plan_key_suffix());
+    U32 layer_idx = 0U;
+    for (const auto &blk : p.blocks) {
+      if (blk.type != target_type) {
+        continue;
+      }
+      KvPerdimBoxExtractParams kp{};
+      kp.key_value_heads = eff_kvh;
+      kp.head_dim = eff_hd;
+      kp.page_tokens = 64U;
+      kp.num_pages = chunk_n;
+      kp.num_layers = eff_layers;
+      kp.layer_index = layer_idx++;
+      kp.flags = flags;
+      kp.reserved = 0U;
+      auto &d = enc.emit("attention_page_score", kernel_name,
+                         {.width = 256U, .height = U64(chunk_n) * U64(eff_kvh)},
+                         {.width = 256U},
+                         {blk.state0, ids_ref, val_ref, sum_ref, sc_ref,
+                          kmin_ref, kmax_ref});
+      enc.dynamic(d, 7, ImplType::pod_bytes(kp));
+    }
+    auto prof = enc.finish();
+    const std::array calls{
+        MetalCommandInvocation{.plan = &prof.plan,
+                               .bindings = prof.bindings,
+                               .parameters = &prof.parameters}};
+    static_cast<void>(p.context.execute_batch(calls));
+
+    const auto sum_view = p.kv_perdim_compact_sum_buf_->view(0, sum_ref.bytes);
+    const auto sc_view = p.kv_perdim_scales_buf_->view(0, sc_ref.bytes);
+    const auto kmin_view = p.kv_perdim_kmin_buf_->view(0, kmin_ref.bytes);
+    const auto kmax_view = p.kv_perdim_kmax_buf_->view(0, kmax_ref.bytes);
+    std::memcpy(out.subband_summaries.data() + U64(base) * heads_per_page,
+                sum_view.data(), sum_ref.bytes);
+    std::memcpy(out.perdim_scales.data() + U64(base) * heads_per_page,
+                sc_view.data(), sc_ref.bytes);
+    std::memcpy(out.perdim_kmin_i8.data() + U64(base) * dims_per_page,
+                kmin_view.data(), kmin_ref.bytes);
+    std::memcpy(out.perdim_kmax_i8.data() + U64(base) * dims_per_page,
+                kmax_view.data(), kmax_ref.bytes);
+  }
+  return true;
+}
+
+template <class ImplType>
+std::span<const float> unpack_tail_queries_f32_gpu(const ImplType &p,
+                                                   U32 n_full, U32 qh, U32 hd,
+                                                   U32 window_len) {
+  if (!p.page_score_metallib_present_ || n_full == 0U || qh == 0U || hd == 0U ||
+      window_len == 0U) {
+    return {};
+  }
+  const U64 row_elems = U64(qh) * U64(hd);
+  const U64 layer_elems = U64(window_len) * row_elems;
+  const U64 total_elems = U64(n_full) * layer_elems;
+  const U64 total_bytes = mul(total_elems, sizeof(float));
+  const U64 need_bytes = std::max<U64>(256ULL, total_bytes);
+  if (!p.kv_tail_q_unpack_f32_buf_ ||
+      p.kv_tail_q_unpack_f32_buf_->size() < need_bytes) {
+    p.kv_tail_q_unpack_f32_buf_ =
+        std::make_unique<MetalBuffer>(p.context.make_buffer(need_bytes));
+  }
+
+  TailQueryRingUnpackParams up{};
+  up.row_elems = static_cast<U32>(row_elems);
+  up.window_len = window_len;
+  up.start_pos = p.next_position - window_len;
+  up.ring_rows = ImplType::kKvTailRingRows;
+  const auto up_bytes = ImplType::pod_bytes(up);
+  const U64 grid_w = ((row_elems + 255ULL) / 256ULL) * 256ULL;
+  const U64 layer_bytes = mul(layer_elems, sizeof(float));
+
+  Encoder enc(p.context, p.libraries, 1U,
+              "qwen.kv_unpack_tail_q" + p.plan_key_suffix());
+  U32 layer_idx = 0U;
+  for (const auto &blk : p.blocks) {
+    if (blk.type != LayerType::full_attention) {
+      continue;
+    }
+    const Ref dst_ref{p.kv_tail_q_unpack_f32_buf_.get(),
+                      U64(layer_idx) * layer_bytes, layer_bytes};
+    auto &d = enc.emit("attention_page_score",
+                       "omlx_m5_unpack_tail_query_ring_bf16",
+                       {.width = grid_w, .height = window_len}, {.width = 256U},
+                       {blk.kv_tail_q_ring, dst_ref});
+    enc.dynamic(d, 2, up_bytes);
+    ++layer_idx;
+  }
+  auto prof = enc.finish();
+  const std::array calls{
+      MetalCommandInvocation{.plan = &prof.plan,
+                             .bindings = prof.bindings,
+                             .parameters = &prof.parameters}};
+  static_cast<void>(p.context.execute_batch(calls));
+
+  const auto span_bytes = p.kv_tail_q_unpack_f32_buf_->view(0, total_bytes);
+  return {reinterpret_cast<const float *>(span_bytes.data()),
+          static_cast<std::size_t>(total_elems)};
+}
+
+} // namespace
+
 QwenForward::KvPageBatchOffloadSummaries
 QwenForward::extract_kv_pages_offload_summaries_gpu(
     std::span<const U32> physical_slots, std::span<const U32> valid_tokens) {
@@ -24170,125 +24448,16 @@ QwenForward::extract_kv_pages_offload_summaries_gpu(
     }
   }
 
-  const U32 n_layers = U32(p.config.full_attention_layers());
-  const U32 kvh = U32(p.config.num_key_value_heads);
-  const U32 hd = U32(p.config.head_dim);
-  const bool is_aff4 =
-      (p.kv_format_ == KvStorageFormat::Affine4Group128 &&
-       (hd == 128U || hd == 256U));
-  const bool is_bf16 =
-      (p.kv_format_ == KvStorageFormat::BFloat16 && hd > 0U && hd <= 512U);
-
-  if (n_layers > 0U && kvh > 0U && p.page_score_metallib_present_ &&
-      (is_aff4 || is_bf16)) {
-    const U64 heads_per_page = U64(n_layers) * U64(kvh);
-    const U64 dims_per_page = heads_per_page * U64(hd);
-    out.layer_count = n_layers;
-    out.kv_heads = kvh;
-    out.head_dim = hd;
-    out.has_subband = true;
-    out.has_perdim = true;
-    out.subband_summaries.resize(U64(num_pages) * heads_per_page);
-    out.perdim_scales.resize(U64(num_pages) * heads_per_page);
-    out.perdim_kmin_i8.resize(U64(num_pages) * dims_per_page);
-    out.perdim_kmax_i8.resize(U64(num_pages) * dims_per_page);
-
-    constexpr U32 kMaxBatchPages = 512U;
-    const U32 cap_pages = std::min<U32>(num_pages, kMaxBatchPages);
-    const U64 list_bytes = std::max<U64>(256ULL, mul(U64(cap_pages), 4ULL));
-    const U64 sum_bytes = std::max<U64>(
-        256ULL,
-        mul(U64(cap_pages) * heads_per_page, sizeof(KvAffine4PageSummary)));
-    const U64 scales_bytes =
-        std::max<U64>(256ULL, mul(U64(cap_pages) * heads_per_page, 4ULL));
-    const U64 kbox_bytes =
-        std::max<U64>(256ULL, U64(cap_pages) * dims_per_page);
-
-    auto ensure_buf = [&](std::unique_ptr<MetalBuffer> &buf, U64 need) {
-      if (!buf || buf->size() < need) {
-        buf = std::make_unique<MetalBuffer>(p.context.make_buffer(need));
-      }
-    };
-    ensure_buf(p.kv_summary_dirty_ids_buf_, list_bytes);
-    ensure_buf(p.kv_summary_dirty_valid_buf_, list_bytes);
-    ensure_buf(p.kv_perdim_compact_sum_buf_, sum_bytes);
-    ensure_buf(p.kv_perdim_scales_buf_, scales_bytes);
-    ensure_buf(p.kv_perdim_kmin_buf_, kbox_bytes);
-    ensure_buf(p.kv_perdim_kmax_buf_, kbox_bytes);
-
-    const char *kernel_name =
-        is_aff4 ? "omlx_m5_extract_kv_page_perdim_and_summary_affine4_g128"
-                : "omlx_m5_extract_kv_page_perdim_and_summary_bf16";
-    const U32 flags = kKvPerdimFlagWriteCompactSummary |
-                      (is_aff4 ? kKvPerdimFlagUpdateInlineSummary : 0U);
-
-    for (U32 base = 0U; base < num_pages; base += kMaxBatchPages) {
-      const U32 chunk_n = std::min<U32>(kMaxBatchPages, num_pages - base);
-      p.kv_summary_dirty_ids_buf_->write(
-          std::as_bytes(physical_slots.subspan(base, chunk_n)), 0);
-      p.kv_summary_dirty_valid_buf_->write(
-          std::as_bytes(std::span<const U32>(valid_vec).subspan(base, chunk_n)),
-          0);
-
-      const U64 chunk_list_b = mul(U64(chunk_n), 4ULL);
-      const U64 chunk_heads = U64(chunk_n) * heads_per_page;
-      const U64 chunk_dims = U64(chunk_n) * dims_per_page;
-      const Ref ids_ref{p.kv_summary_dirty_ids_buf_.get(), 0, chunk_list_b};
-      const Ref val_ref{p.kv_summary_dirty_valid_buf_.get(), 0, chunk_list_b};
-      const Ref sum_ref{p.kv_perdim_compact_sum_buf_.get(), 0,
-                        chunk_heads * sizeof(KvAffine4PageSummary)};
-      const Ref sc_ref{p.kv_perdim_scales_buf_.get(), 0, chunk_heads * 4ULL};
-      const Ref kmin_ref{p.kv_perdim_kmin_buf_.get(), 0, chunk_dims};
-      const Ref kmax_ref{p.kv_perdim_kmax_buf_.get(), 0, chunk_dims};
-
-      Encoder enc(p.context, p.libraries, 1U,
-                  "qwen.kv_offload_perdim" + p.plan_key_suffix());
-      U32 layer_idx = 0U;
-      for (const auto &blk : p.blocks) {
-        if (blk.type != LayerType::full_attention) {
-          continue;
-        }
-        KvPerdimBoxExtractParams kp{};
-        kp.key_value_heads = kvh;
-        kp.head_dim = hd;
-        kp.page_tokens = 64U;
-        kp.num_pages = chunk_n;
-        kp.num_layers = n_layers;
-        kp.layer_index = layer_idx++;
-        kp.flags = flags;
-        kp.reserved = 0U;
-        auto &d = enc.emit("attention_page_score", kernel_name,
-                           {.width = 256U, .height = U64(chunk_n) * U64(kvh)},
-                           {.width = 256U},
-                           {blk.state0, ids_ref, val_ref, sum_ref, sc_ref,
-                            kmin_ref, kmax_ref});
-        enc.dynamic(d, 7, Impl::pod_bytes(kp));
-      }
-      auto prof = enc.finish();
-      const std::array calls{
-          MetalCommandInvocation{.plan = &prof.plan,
-                                 .bindings = prof.bindings,
-                                 .parameters = &prof.parameters}};
-      static_cast<void>(p.context.execute_batch(calls));
-
-      const auto sum_view =
-          p.kv_perdim_compact_sum_buf_->view(0, sum_ref.bytes);
-      const auto sc_view = p.kv_perdim_scales_buf_->view(0, sc_ref.bytes);
-      const auto kmin_view = p.kv_perdim_kmin_buf_->view(0, kmin_ref.bytes);
-      const auto kmax_view = p.kv_perdim_kmax_buf_->view(0, kmax_ref.bytes);
-      std::memcpy(out.subband_summaries.data() + U64(base) * heads_per_page,
-                  sum_view.data(), sum_ref.bytes);
-      std::memcpy(out.perdim_scales.data() + U64(base) * heads_per_page,
-                  sc_view.data(), sc_ref.bytes);
-      std::memcpy(out.perdim_kmin_i8.data() + U64(base) * dims_per_page,
-                  kmin_view.data(), kmin_ref.bytes);
-      std::memcpy(out.perdim_kmax_i8.data() + U64(base) * dims_per_page,
-                  kmax_view.data(), kmax_ref.bytes);
-    }
+  if (dispatch_gpu_kv_offload_summaries(
+          p, physical_slots, std::span<const U32>(valid_vec),
+          /*update_inline_aff4=*/true, out)) {
     return out;
   }
 
-  // Fallback for MLA-only or non-standard head_dim (>512).
+  // Fallback when page_score metallib is absent or head_dim > 1024.
+  const U32 n_layers = U32(p.config.full_attention_layers());
+  const U32 kvh = U32(p.config.num_key_value_heads);
+  const U32 hd = U32(p.config.head_dim);
   if (n_layers > 0U && kvh > 0U && hd > 0U) {
     const U64 heads_per_page = U64(n_layers) * U64(kvh);
     const U64 dims_per_page = heads_per_page * U64(hd);
@@ -24303,7 +24472,7 @@ QwenForward::extract_kv_pages_offload_summaries_gpu(
     }
     out.has_subband =
         (out.subband_summaries.size() == U64(num_pages) * heads_per_page);
-    if (hd <= 512U) {
+    if (hd <= 1024U) {
       out.perdim_scales.resize(U64(num_pages) * heads_per_page);
       out.perdim_kmin_i8.resize(U64(num_pages) * dims_per_page);
       out.perdim_kmax_i8.resize(U64(num_pages) * dims_per_page);
@@ -24483,6 +24652,41 @@ QwenForward::extract_kv_page_summaries(
     const U32 hd = U32(p.config.head_dim);
     const U32 sb_width = std::max<U32>(1U, hd / 8U);
     const U64 plane_bytes = kv_page_bytes(p.kv_format_, 64U, kvh, hd);
+    const bool is_aff4 =
+        (p.kv_format_ == KvStorageFormat::Affine4Group128 &&
+         (hd == 64U || hd == 128U || hd == 256U));
+    if (is_aff4 && use_precomputed_affine4_summary &&
+        p.page_score_kernels_ready_) {
+      const U64 head_code_bytes = 64ULL * U64(hd / 2U);
+      const U64 all_codes_bytes = U64(kvh) * head_code_bytes;
+      const U64 summary_offset = all_codes_bytes + U64(kvh) * 64ULL * 16ULL;
+      const U64 summary_bytes = U64(kvh) * sizeof(KvAffine4PageSummary);
+      if (summary_offset + summary_bytes <= plane_bytes) {
+        out.reserve(U64(p.config.full_attention_layers()) * kvh);
+        for (const auto &blk : p.blocks) {
+          if (blk.type != LayerType::full_attention) {
+            continue;
+          }
+          const auto k_span = blk.state0.buffer->view(
+              blk.state0.offset + U64(physical_slot) * plane_bytes, plane_bytes);
+          const std::size_t base_idx = out.size();
+          out.resize(base_idx + kvh);
+          std::memcpy(out.data() + base_idx, k_span.data() + summary_offset,
+                      summary_bytes);
+        }
+        return out;
+      }
+    }
+
+    KvPageBatchOffloadSummaries gpu_batch;
+    const std::array<U32, 1> slots_one{physical_slot};
+    const std::array<U32, 1> valid_one{tok_cnt};
+    if (dispatch_gpu_kv_offload_summaries(
+            p, slots_one, valid_one, /*update_inline_aff4=*/false, gpu_batch) &&
+        gpu_batch.has_subband) {
+      return std::move(gpu_batch.subband_summaries);
+    }
+
     out.reserve(U64(p.config.full_attention_layers()) * kvh);
     for (const auto &blk : p.blocks) {
       if (blk.type != LayerType::full_attention) {
@@ -24490,22 +24694,12 @@ QwenForward::extract_kv_page_summaries(
       }
       const auto k_span = blk.state0.buffer->view(
           blk.state0.offset + U64(physical_slot) * plane_bytes, plane_bytes);
-      if (p.kv_format_ == KvStorageFormat::Affine4Group128 &&
-          (hd == 128U || hd == 256U)) {
+      if (is_aff4) {
         const U64 head_code_bytes = 64ULL * U64(hd / 2U);
         const U64 all_codes_bytes = U64(kvh) * head_code_bytes;
-        const U64 summary_offset = all_codes_bytes + U64(kvh) * 64ULL * 16ULL;
-        const U64 summary_bytes = U64(kvh) * sizeof(KvAffine4PageSummary);
-        if (use_precomputed_affine4_summary &&
-            p.page_score_kernels_ready_ &&
-            summary_offset + summary_bytes <= plane_bytes) {
-          const std::size_t base_idx = out.size();
-          out.resize(base_idx + kvh);
-          std::memcpy(out.data() + base_idx, k_span.data() + summary_offset,
-                      summary_bytes);
-          continue;
-        }
-        const U32 sbs_per_grp = 128U / sb_width;
+        const U32 gs = std::min<U32>(hd, 128U);
+        const U64 row_code_bytes = U64(gs / 2U);
+        const U32 sbs_per_grp = gs / sb_width;
         const auto *raw = reinterpret_cast<const std::uint8_t *>(k_span.data());
         for (U32 h_idx = 0U; h_idx < kvh; ++h_idx) {
           KvAffine4PageSummary sum{};
@@ -24525,7 +24719,7 @@ QwenForward::extract_kv_page_summaries(
               const float sc = kv_fp16_to_f32(scale_h);
               const float zr = kv_fp16_to_f32(zero_h);
               const std::uint8_t *row_codes =
-                  codes_head + (U64(g) * 64ULL + U64(w)) * 64ULL;
+                  codes_head + (U64(g) * 64ULL + U64(w)) * row_code_bytes;
               for (U32 d = 0U; d < sb_width; ++d) {
                 const U32 dim_in_g = sb_in_g * sb_width + d;
                 const std::uint8_t packed = row_codes[dim_in_g >> 1U];
@@ -24570,6 +24764,15 @@ QwenForward::extract_kv_page_summaries(
 
   if (p.mla_paged_active_ && p.config.mla_attention_layers() > 0 &&
       p.mla_latent > 0U) {
+    KvPageBatchOffloadSummaries gpu_batch;
+    const std::array<U32, 1> slots_one{physical_slot};
+    const std::array<U32, 1> valid_one{tok_cnt};
+    if (dispatch_gpu_kv_offload_summaries(
+            p, slots_one, valid_one, /*update_inline_aff4=*/false, gpu_batch) &&
+        gpu_batch.has_subband) {
+      return std::move(gpu_batch.subband_summaries);
+    }
+
     const U64 plane_bytes = mul(mul(64ULL, U64(p.mla_latent)), 2ULL);
     const U32 sb_width = std::max<U32>(1U, p.mla_latent / 8U);
     out.reserve(U64(p.config.mla_attention_layers()));
@@ -24621,14 +24824,15 @@ bool QwenForward::extract_kv_page_perdim_box(
   const bool gpu_eligible =
       p.page_score_metallib_present_ && kvh > 0U &&
       ((p.kv_format_ == KvStorageFormat::Affine4Group128 &&
-        (hd == 128U || hd == 256U)) ||
-       (p.kv_format_ == KvStorageFormat::BFloat16 && hd > 0U && hd <= 512U));
+        (hd == 64U || hd == 128U || hd == 256U)) ||
+       (p.kv_format_ == KvStorageFormat::BFloat16 && hd > 0U && hd <= 1024U));
   if (gpu_eligible) {
+    KvPageBatchOffloadSummaries batch;
     const std::array<U32, 1> slots{physical_slot};
     const std::array<U32, 1> vtoks{std::clamp<U32>(valid_tokens, 1U, 64U)};
-    auto batch = const_cast<QwenForward *>(this)
-                     ->extract_kv_pages_offload_summaries_gpu(slots, vtoks);
-    if (batch.has_perdim) {
+    if (dispatch_gpu_kv_offload_summaries(
+            p, slots, vtoks, /*update_inline_aff4=*/false, batch) &&
+        batch.has_perdim) {
       out_head_dim = batch.head_dim;
       out_scales = std::move(batch.perdim_scales);
       out_kmin_i8 = std::move(batch.perdim_kmin_i8);
@@ -24657,7 +24861,7 @@ bool QwenForward::extract_kv_page_perdim_box_cpu(
   const U32 n_layers = U32(p.config.full_attention_layers());
   const U32 kvh = U32(p.config.num_key_value_heads);
   const U32 hd = U32(p.config.head_dim);
-  if (kvh == 0U || hd == 0U || hd > 512U) {
+  if (kvh == 0U || hd == 0U || hd > 1024U) {
     return false;
   }
   const U32 tok_cnt = std::clamp<U32>(valid_tokens, 1U, 64U);
@@ -24672,7 +24876,7 @@ bool QwenForward::extract_kv_page_perdim_box_cpu(
   std::vector<float> hi_buf(U64(kvh) * U64(hd));
   const bool is_aff4 =
       (p.kv_format_ == KvStorageFormat::Affine4Group128 &&
-       (hd == 128U || hd == 256U));
+       (hd == 64U || hd == 128U || hd == 256U));
 
   U32 layer_idx = 0U;
   for (const auto &blk : p.blocks) {
@@ -24687,7 +24891,9 @@ bool QwenForward::extract_kv_page_perdim_box_cpu(
     if (is_aff4) {
       const U64 head_code_bytes = 64ULL * U64(hd / 2U);
       const U64 all_codes_bytes = U64(kvh) * head_code_bytes;
-      const U32 n_groups = hd / 128U;
+      const U32 gs = std::min<U32>(hd, 128U);
+      const U32 n_groups = std::max<U32>(1U, hd / 128U);
+      const U64 row_code_bytes = U64(gs / 2U);
       const auto *raw = reinterpret_cast<const std::uint8_t *>(k_span.data());
       for (U32 h_idx = 0U; h_idx < kvh; ++h_idx) {
         const std::uint8_t *codes_head = raw + U64(h_idx) * head_code_bytes;
@@ -24696,8 +24902,8 @@ bool QwenForward::extract_kv_page_perdim_box_cpu(
         float *lo_h = lo_buf.data() + U64(h_idx) * U64(hd);
         float *hi_h = hi_buf.data() + U64(h_idx) * U64(hd);
         for (U32 g = 0U; g < n_groups; ++g) {
-          float *lo_g = lo_h + U64(g) * 128ULL;
-          float *hi_g = hi_h + U64(g) * 128ULL;
+          float *lo_g = lo_h + U64(g) * U64(gs);
+          float *hi_g = hi_h + U64(g) * U64(gs);
           for (U32 w = 0U; w < tok_cnt; ++w) {
             std::uint16_t scale_h = 0U;
             std::uint16_t zero_h = 0U;
@@ -24708,8 +24914,8 @@ bool QwenForward::extract_kv_page_perdim_box_cpu(
             const float sc = kv_fp16_to_f32(scale_h);
             const float zr = kv_fp16_to_f32(zero_h);
             const std::uint8_t *row_codes =
-                codes_head + (U64(g) * 64ULL + U64(w)) * 64ULL;
-            for (U32 b = 0U; b < 64U; ++b) {
+                codes_head + (U64(g) * 64ULL + U64(w)) * row_code_bytes;
+            for (U32 b = 0U; b < U32(row_code_bytes); ++b) {
               const U32 packed = U32(row_codes[b]);
               const float v0 = float(packed & 0xFU) * sc + zr;
               const float v1 = float(packed >> 4U) * sc + zr;
@@ -24808,12 +25014,21 @@ bool QwenForward::read_last_tail_query_vectors(
 
   const U64 row_elems = U64(qh) * U64(hd);
   const U64 layer_elems = U64(window_len) * row_elems;
+  const U64 total_elems = U64(n_full) * layer_elems;
   out_layer_count = n_full;
   out_query_heads = qh;
   out_kv_heads = kvh;
   out_head_dim = hd;
   out_window_tokens = window_len;
-  out_q_f32.resize(U64(n_full) * layer_elems);
+  out_q_f32.resize(total_elems);
+
+  const auto gpu_span =
+      unpack_tail_queries_f32_gpu(p, n_full, qh, hd, window_len);
+  if (gpu_span.size() == total_elems) {
+    std::memcpy(out_q_f32.data(), gpu_span.data(),
+                total_elems * sizeof(float));
+    return true;
+  }
 
   U32 layer_idx = 0U;
   for (const auto &blk : p.blocks) {
@@ -24856,7 +25071,7 @@ QwenForward::read_last_query_subband_profiles() const {
     const U32 window_len = std::min<U32>(
         {p.kv_tail_q_valid_rows_, p.next_position, Impl::kKvTailObsWindow});
 
-    // Prefer per-layer 40-row rolling post-RoPE query rings: returns exact
+    // Prefer per-layer rolling post-RoPE query rings: returns exact
     // layer-aligned `[n_full_attn_layers * kvh]` profiles (1:1 aligned with
     // `extract_kv_page_summaries` / `ColdKvPageSummary::subband_minmax_f16`).
     bool all_rings_ready = (window_len > 0U);
@@ -24876,6 +25091,63 @@ QwenForward::read_last_query_subband_profiles() const {
         prof.fill(0.0F);
       }
       const float scale_div = inv_scale / (float(repeat) * float(window_len));
+      const U64 row_elems = U64(qh) * U64(hd);
+      const U64 layer_elems = U64(window_len) * row_elems;
+      const auto gpu_span =
+          unpack_tail_queries_f32_gpu(p, n_full, qh, hd, window_len);
+      if (gpu_span.size() == U64(n_full) * layer_elems) {
+        const float *q_all = gpu_span.data();
+        std::array<float, 16> *prof_ptr = profiles.data();
+        auto reduce_layer = [&](std::size_t li) {
+          const float *q_layer = q_all + U64(li) * layer_elems;
+          std::array<float, 16> *dst_base = prof_ptr + U64(li) * U64(kvh);
+          for (U32 w = 0U; w < window_len; ++w) {
+            const float *row_f32 = q_layer + U64(w) * row_elems;
+            for (U32 q_idx = 0U; q_idx < qh; ++q_idx) {
+              const U32 k_idx = q_idx / repeat;
+              const float *q_head = row_f32 + U64(q_idx) * U64(hd);
+              auto &dst = dst_base[k_idx];
+              for (U32 sb = 0U; sb < 8U; ++sb) {
+                const U32 d_begin = sb * sb_width;
+                const U32 d_end = std::min<U32>(hd, d_begin + sb_width);
+                float pos_sum = 0.0F;
+                float neg_sum = 0.0F;
+                for (U32 d = d_begin; d < d_end; ++d) {
+                  const float v = q_head[d];
+                  if (v >= 0.0F) {
+                    pos_sum += v;
+                  } else {
+                    neg_sum += v;
+                  }
+                }
+                dst[sb] += pos_sum;
+                dst[8U + sb] += neg_sum;
+              }
+            }
+          }
+          for (U32 k_idx = 0U; k_idx < kvh; ++k_idx) {
+            for (float &v : dst_base[k_idx]) {
+              v *= scale_div;
+            }
+          }
+        };
+#if defined(__APPLE__)
+        if (n_full >= 4U) {
+          const auto &reduce_fn = reduce_layer;
+          dispatch_apply(n_full,
+                         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                         ^(std::size_t li) {
+                           reduce_fn(li);
+                         });
+          return profiles;
+        }
+#endif
+        for (U32 li = 0U; li < n_full; ++li) {
+          reduce_layer(li);
+        }
+        return profiles;
+      }
+
       U32 layer_idx = 0U;
       for (const auto &blk : p.blocks) {
         if (blk.type != LayerType::full_attention) {
@@ -25163,14 +25435,55 @@ QwenForward::read_last_query_subband_profiles() const {
   return {};
 }
 
+void QwenForward::gather_kv_pages_into(std::span<const U32> physical_slots,
+                                       std::byte *dst,
+                                       std::size_t dst_bytes) const {
+  const U64 page_b = kv_page_all_layers_bytes();
+  const auto *pool = impl_->page_pool.get();
+  if (physical_slots.empty() || page_b == 0ULL || !pool) {
+    if (dst_bytes != 0U) {
+      throw std::invalid_argument(
+          "KV pages gather destination buffer size mismatch");
+    }
+    return;
+  }
+  const U64 expected_bytes = mul(U64(physical_slots.size()), page_b);
+  if (dst_bytes != expected_bytes) {
+    throw std::invalid_argument(
+        "KV pages gather destination buffer size mismatch");
+  }
+  if (dst == nullptr) {
+    throw std::invalid_argument("KV pages gather destination is null");
+  }
+  const U32 max_phys = pool->physical_pages();
+  for (U32 s : physical_slots) {
+    if (s >= max_phys) {
+      throw std::out_of_range("KV physical_slot outside pool");
+    }
+  }
+#if defined(__APPLE__)
+  if (physical_slots.size() >= 4U) {
+    const U32 *slots_ptr = physical_slots.data();
+    dispatch_apply(physical_slots.size(),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                   ^(std::size_t i) {
+                     gather_kv_physical_page_into(
+                         slots_ptr[i], dst + U64(i) * page_b, page_b);
+                   });
+    return;
+  }
+#endif
+  for (std::size_t i = 0; i < physical_slots.size(); ++i) {
+    gather_kv_physical_page_into(physical_slots[i], dst + U64(i) * page_b,
+                                 page_b);
+  }
+}
+
 std::vector<std::byte> QwenForward::read_kv_pages_blob(
     std::span<const U32> physical_slots) const {
   const U64 page_b = kv_page_all_layers_bytes();
-  if (physical_slots.empty() || page_b == 0ULL) {
-    return {};
-  }
   const auto *pool = impl_->page_pool.get();
-  if (!pool) {
+  if (physical_slots.empty() || page_b == 0ULL || !pool) {
     return {};
   }
   const U32 max_phys = pool->physical_pages();
@@ -25179,25 +25492,32 @@ std::vector<std::byte> QwenForward::read_kv_pages_blob(
       throw std::out_of_range("KV physical_slot outside pool");
     }
   }
-  std::vector<std::byte> blob(mul(U64(physical_slots.size()), page_b));
-#if defined(__APPLE__)
-  if (physical_slots.size() >= 4U) {
-    std::byte *dst_base = blob.data();
-    const U32 *slots_ptr = physical_slots.data();
-    dispatch_apply(physical_slots.size(),
-                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                   ^(std::size_t i) {
-                     gather_kv_physical_page_into(
-                         slots_ptr[i], dst_base + U64(i) * page_b, page_b);
-                   });
-    return blob;
-  }
-#endif
-  for (std::size_t i = 0; i < physical_slots.size(); ++i) {
-    gather_kv_physical_page_into(physical_slots[i], blob.data() + U64(i) * page_b,
-                                 page_b);
-  }
+  const U64 total_b = mul(U64(physical_slots.size()), page_b);
+  std::vector<std::byte> blob(total_b);
+  gather_kv_pages_into(physical_slots, blob.data(), total_b);
   return blob;
+}
+
+void QwenForward::copy_uma_slab_into(const QwenUmaContinuation &snapshot,
+                                     std::byte *dst,
+                                     std::size_t dst_bytes) const {
+  if (!snapshot.uma_slab || snapshot.slab_bytes == 0ULL) {
+    if (dst_bytes != 0U) {
+      throw std::invalid_argument("Qwen UMA slab destination size mismatch");
+    }
+    return;
+  }
+  if (snapshot.slab_bytes > snapshot.uma_slab->size()) {
+    throw std::out_of_range("Qwen UMA slab exceeds buffer length");
+  }
+  if (dst_bytes != snapshot.slab_bytes) {
+    throw std::invalid_argument("Qwen UMA slab destination size mismatch");
+  }
+  if (dst == nullptr) {
+    throw std::invalid_argument("Qwen UMA slab destination is null");
+  }
+  const auto span = snapshot.uma_slab->view(0, snapshot.slab_bytes);
+  std::memcpy(dst, span.data(), snapshot.slab_bytes);
 }
 
 std::vector<std::byte>
@@ -25208,8 +25528,9 @@ QwenForward::read_uma_slab_blob(const QwenUmaContinuation &snapshot) const {
   if (snapshot.slab_bytes > snapshot.uma_slab->size()) {
     throw std::out_of_range("Qwen UMA slab exceeds buffer length");
   }
-  const auto span = snapshot.uma_slab->view(0, snapshot.slab_bytes);
-  return std::vector<std::byte>(span.begin(), span.end());
+  std::vector<std::byte> out(snapshot.slab_bytes);
+  copy_uma_slab_into(snapshot, out.data(), snapshot.slab_bytes);
+  return out;
 }
 
 std::span<const float> QwenForward::qsa_logical_page_scores() const noexcept {

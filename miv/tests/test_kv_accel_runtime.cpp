@@ -14,6 +14,7 @@
 #include "omlx_m5/mtp_forward.h"
 #include "omlx_m5/qwen_forward.h"
 #include "omlx_m5/types.h"
+#include "omlx_m5/uma_memory_arbiter.h"
 #include "shared_prefix_cache.h"
 
 #include <nlohmann/json.hpp>
@@ -372,14 +373,15 @@ struct LoadedSyntheticModel {
 
 LoadedSyntheticModel build_pure_full_attn_model(const MetalContext &ctx,
                                                 const std::filesystem::path &dir,
-                                                U32 max_context) {
+                                                U32 max_context,
+                                                U32 head_dim = 128U) {
   std::filesystem::create_directories(dir);
   constexpr U32 H = 256U;
   constexpr U32 F = 256U;
   constexpr U32 V = 128U;
   constexpr U32 QH = 4U;
   constexpr U32 KVH = 2U;
-  constexpr U32 HD = 128U;
+  const U32 HD = head_dim;
 
   Json cfg_json = {
       {"model_type", "llama"},
@@ -2011,19 +2013,15 @@ void test_engine_solo_async_ar_eviction_and_no_thrash(
                 tag + " solo_async T1 must not thrash/recall same-call evicted pages, got " +
                     std::to_string(st1.kvmem_recalled_pages_total));
 
-        // 3) Multi-turn kvmem_actkv follow-up: Turn 2 hits hot prefix cache on
-        //    slot 0, recalls Turn 1's cold page from NVMe at PrefillEnd, and
-        //    decodes 24 tokens in solo_async with ZERO evict/recall thrashing!
-        if (mode == KvAccelMode::kvmem_actkv) {
-          // Wait briefly for Turn 1's async NVMe page writes to complete.
-          for (int wait_i = 0; wait_i < 100; ++wait_i) {
-            if (eng_async->stats().kvmem_offloaded_bytes > 0U) {
-              break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-          }
-          require(eng_async->stats().kvmem_offloaded_bytes > 0U,
-                  tag + " Turn 1 evicted pages were not offloaded to NVMe");
+        // 3) Multi-turn follow-up under ample UMA headroom (BOTH actkv_lite and
+        //    kvmem_actkv): Turn 1 parks evicted pages in L1 UMA with ZERO NVMe
+        //    disk writes (`kvmem_offloaded_bytes == 0`), and Turn 2 recalls
+        //    Turn 1's parked page zero-copy from L1 -> L0 (`kv_l1_recalled_pages_total >= 1`)
+        //    with ZERO evict/recall thrashing!
+        {
+          require(st1.kvmem_offloaded_bytes == 0U,
+                  tag + " unconstrained UMA Turn 1 must park in L1 with 0 NVMe writes, got " +
+                      std::to_string(st1.kvmem_offloaded_bytes));
 
           std::vector<std::int32_t> prompt_t2 = prompt_t1;
           prompt_t2.insert(prompt_t2.end(), async_t1.begin(), async_t1.end());
@@ -2033,10 +2031,13 @@ void test_engine_solo_async_ar_eviction_and_no_thrash(
           const auto async_t2 = run_engine_greedy(*eng_async, prompt_t2, 24);
           const StatsReport st2 = eng_async->stats();
           require(async_t2.size() == 24U, tag + " Turn 2 token count mismatch");
-          require(st2.kvmem_recalled_pages_total >= 1U &&
-                      st2.kvmem_recalled_pages_total <= 2U,
-                  tag + " Turn 2 expected bounded recall (1..2 pages), got " +
-                      std::to_string(st2.kvmem_recalled_pages_total));
+          require(st2.kvmem_offloaded_bytes == 0U,
+                  tag + " unconstrained UMA Turn 2 must keep 0 NVMe writes, got " +
+                      std::to_string(st2.kvmem_offloaded_bytes));
+          require(st2.kv_l1_recalled_pages_total >= 1U &&
+                      st2.kv_l1_recalled_pages_total <= 2U,
+                  tag + " Turn 2 expected bounded zero-copy L1->L0 recall (1..2 pages), got " +
+                      std::to_string(st2.kv_l1_recalled_pages_total));
           require(st2.kv_evicted_pages_total == 2U,
                   tag + " Turn 2 decode must not re-evict recalled pages (thrash detected), got " +
                       std::to_string(st2.kv_evicted_pages_total));
@@ -2737,6 +2738,152 @@ void test_decoupled_kv_pool_streaming_prefill_eviction_and_nvme_recall(
   }
 }
 
+void test_stage2_uma_arbiter_pressure_l1_to_l2_and_head_dim64_gpu_summaries(
+    const MetalContext &ctx, const std::filesystem::path &metallibs,
+    const std::filesystem::path &tmp_root) {
+  std::cout << "[11/11] Testing Stage 2 Affine4 head_dim=64 GPU summaries & synthetic UmaMemoryArbiter L1->L2 pressure...\n";
+
+  // 1) Affine4Group128 head_dim=64 GPU perdim_box + 8-subband parity vs CPU.
+  {
+    auto hd64_model = build_pure_full_attn_model(
+        ctx, tmp_root / "pure_hd64_aff4", 512U, /*head_dim=*/64U);
+    QwenPrefillOptions pf{};
+    pf.kv_accel_config.mode = KvAccelMode::actkv_lite;
+    pf.kv_accel_config.actkv_budget_tokens = 256U;
+    pf.kv_accel_config.actkv_reserve_tokens = 64U;
+    pf.kv_accel_config.actkv_sink_pages = 1U;
+    QwenForward fwd(ctx, hd64_model.weights, hd64_model.catalog,
+                    hd64_model.config, 512U, metallibs, {}, false, true, false,
+                    std::nullopt, false, false, std::nullopt,
+                    LinearNumericPolicy::Legacy,
+                    SamplingContract::LegacyRejectionV1,
+                    AttentionNumericPolicy::Legacy, false, "affine4_g128",
+                    nullptr, false, 0U, nullptr, nullptr, pf);
+    const auto p = make_tokens(100U, 73U, 128U);
+    const GpuSamplingOptions greedy{
+        .temperature = 0.0F, .top_k = 1U, .top_p = 1.0F};
+    (void)fwd.run(p, greedy);
+    const std::array<U32, 2> slots{fwd.kv_page_pool()->physical_slot(0U),
+                                   fwd.kv_page_pool()->physical_slot(1U)};
+    const std::array<U32, 2> vtoks{64U, 36U};
+    const auto gpu_out = fwd.extract_kv_pages_offload_summaries_gpu(slots, vtoks);
+    require(gpu_out.has_perdim && gpu_out.has_subband &&
+                gpu_out.head_dim == 64U && gpu_out.num_pages == 2U,
+            "head_dim=64 Affine4 GPU summary extraction did not run on GPU");
+    U32 cpu_hd = 0U;
+    std::vector<float> cpu_sc;
+    std::vector<std::int8_t> cpu_mn, cpu_mx;
+    require(fwd.extract_kv_page_perdim_box_cpu(slots[1], 36U, cpu_hd, cpu_sc,
+                                               cpu_mn, cpu_mx) &&
+                cpu_hd == 64U,
+            "head_dim=64 CPU reference extraction failed");
+    const std::size_t hpp = cpu_sc.size();
+    const std::size_t dpp = cpu_mn.size();
+    for (std::size_t i = 0; i < hpp; ++i) {
+      require(std::abs(gpu_out.perdim_scales[hpp + i] - cpu_sc[i]) <=
+                  1e-5F * std::max(1.0F, std::abs(cpu_sc[i])),
+              "head_dim=64 Affine4 GPU vs CPU perdim scale mismatch");
+    }
+    for (std::size_t i = 0; i < dpp; ++i) {
+      require(std::abs(int(gpu_out.perdim_kmin_i8[dpp + i]) - int(cpu_mn[i])) <=
+                      1 &&
+                  std::abs(int(gpu_out.perdim_kmax_i8[dpp + i]) -
+                           int(cpu_mx[i])) <= 1,
+              "head_dim=64 Affine4 GPU vs CPU perdim kmin/kmax >1 LSB drift");
+    }
+  }
+
+  // 2) Synthetic tight UmaMemoryArbiter budget (>85% high-watermark) drives
+  //    async L1 -> L2 NVMe cold spill + L2 -> L0 Quest recall, AND cross-model
+  //    `reserve_pinned` reclaims warm prefix/L1 residency cleanly.
+  {
+    constexpr U32 kMaxCtx = 1024U;
+    auto hybrid = build_hybrid_gdn_full_attn_model(
+        ctx, tmp_root / "stage2_uma_pressure_hybrid", kMaxCtx, false);
+
+    // Construct a shared 192 MiB UmaMemoryArbiter so Engine::create fits its
+    // 64 MiB runtime reserve cleanly, then pin a sibling plugin reservation up
+    // to (high_watermark - 1 KiB) so Turn 1's L1 warm pages cross >85% HWM!
+    auto shared_arb =
+        std::make_shared<UmaMemoryArbiter>(192ULL << 20, 0.85, 0.75);
+
+    LoadOptions opts;
+    opts.model_dir = hybrid.dir.string();
+    opts.max_context = kMaxCtx;
+    opts.max_concurrency = 1;
+    opts.kv_dtype = "affine4_g128";
+    opts.sampling_contract = kDefaultServingSamplingContract;
+    opts.uma_arbiter = shared_arb;
+    opts.path_overrides["prefix_cache_bytes"] = std::to_string(4ULL << 20);
+    opts.path_overrides["rolling_prefix_cache"] = "on";
+    opts.kv_accel_mode = KvAccelMode::kvmem_actkv;
+    opts.actkv_budget_tokens = 256U;
+    opts.actkv_reserve_tokens = 64U;
+    opts.actkv_sink_pages = 1U;
+    opts.actkv_adaptive_budget = false;
+    opts.kvmem_disk_gb = 0.05;
+    opts.kvmem_disk_path = (tmp_root / "stage2_tight_nvme").string();
+    opts.kvmem_recall_top_pages = 2U;
+    opts.path_overrides["artifact"] = hybrid.artifact_path.string();
+    opts.path_overrides["kernel_directory"] = metallibs.string();
+
+    auto eng = Engine::create(opts);
+    const auto init_snap = shared_arb->snapshot();
+    require(init_snap.pinned_bytes > 0ULL,
+            "UmaMemoryArbiter failed to report engine pinned_bytes");
+    const U64 sibling_pin_bytes =
+        (init_snap.high_watermark_bytes > init_snap.pinned_bytes + 512ULL)
+            ? (init_snap.high_watermark_bytes - init_snap.pinned_bytes - 512ULL)
+            : 0ULL;
+    auto sibling_pin = shared_arb->reserve_pinned(sibling_pin_bytes);
+    require(bool(sibling_pin), "sibling plugin pinned reservation failed");
+
+    const auto raw_p = make_tokens(384U, 91U, 128U);
+    std::vector<std::int32_t> prompt_t1(raw_p.begin(), raw_p.end());
+    const auto out_t1 = run_engine_greedy(*eng, prompt_t1, 16);
+    require(out_t1.size() == 16U, "tight UmaMemoryArbiter T1 decode failed");
+
+    for (int w = 0; w < 100; ++w) {
+      if (eng->stats().kvmem_offloaded_bytes > 0U) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const StatsReport st1 = eng->stats();
+    require(st1.kvmem_offloaded_bytes > 0U,
+            "tight UmaMemoryArbiter (>85% high-watermark) failed to offload L1 pages to L2 NVMe");
+
+    std::vector<std::int32_t> prompt_t2 = prompt_t1;
+    prompt_t2.insert(prompt_t2.end(), out_t1.begin(), out_t1.end());
+    for (U32 k = 0U; k < 16U; ++k) {
+      prompt_t2.push_back(static_cast<std::int32_t>((3U + k * 5U) % 128U));
+    }
+    const auto out_t2 = run_engine_greedy(*eng, prompt_t2, 12);
+    require(out_t2.size() == 12U, "tight UmaMemoryArbiter T2 decode failed");
+    const StatsReport st2 = eng->stats();
+    require(st2.kvmem_recalled_pages_total + st2.kv_l1_recalled_pages_total >= 1U,
+            "tight UmaMemoryArbiter T2 failed to recall evicted page");
+
+    // Cross-client reserve_pinned triggers warm cache reclamation on `eng`.
+    const auto snap_before = shared_arb->snapshot();
+    if (snap_before.warm_reclaimable_bytes > 0ULL) {
+      const U64 ask =
+          (snap_before.effective_budget_bytes > snap_before.pinned_bytes + 4096ULL)
+              ? (snap_before.effective_budget_bytes - snap_before.pinned_bytes -
+                 4096ULL)
+              : 0ULL;
+      if (ask > 0ULL) {
+        auto pin_res = shared_arb->reserve_pinned(ask);
+        require(bool(pin_res) && shared_arb->total_reclaimed_bytes() > 0ULL,
+                "UmaMemoryArbiter::reserve_pinned failed to reclaim warm bytes from live Engine");
+        pin_res.release();
+      }
+    }
+    sibling_pin.release();
+    eng->shutdown();
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2772,6 +2919,8 @@ int main(int argc, char **argv) {
     test_dflash2_extended_context_local_rope_reanchoring(ctx, metallibs,
                                                          tmp_guard.path);
     test_decoupled_kv_pool_streaming_prefill_eviction_and_nvme_recall(
+        ctx, metallibs, tmp_guard.path);
+    test_stage2_uma_arbiter_pressure_l1_to_l2_and_head_dim64_gpu_summaries(
         ctx, metallibs, tmp_guard.path);
 
     std::cout << "ALL KV ACCEL RUNTIME TESTS PASSED\n";

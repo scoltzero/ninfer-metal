@@ -18,6 +18,15 @@ namespace {
 using U32 = std::uint32_t;
 using U64 = std::uint64_t;
 
+constexpr std::size_t kMaxCachedFullPageSummaries = 16384U;
+
+U64 summary_rope_tier_hash(const ColdKvPageSummary &s) noexcept {
+  if (s.nvme_handle.valid() && s.nvme_handle.rope_tier_hash != 0ULL) {
+    return s.nvme_handle.rope_tier_hash;
+  }
+  return rope_scaling_tier_hash(s.rope_scaling_mode, s.rope_yarn_factor);
+}
+
 U32 pages_for(U32 tokens, U32 page_tokens) noexcept {
   if (page_tokens == 0U || tokens == 0U) {
     return 0U;
@@ -218,6 +227,7 @@ void ActKvLiteManager::reset() {
   step_ = 0;
   confidence_window_.clear();
   cold_pages_.clear();
+  cached_full_page_summaries_.clear();
 }
 
 void ActKvLiteManager::observe_step_confidence(float top1_confidence) {
@@ -355,11 +365,7 @@ void ActKvLiteManager::set_active_rope_scaling(RopeScalingMode mode,
     // Drop any cold-page summaries from previous YaRN tiers so Post-RoPE KV
     // from different frequency tiers can never be recalled together.
     std::erase_if(cold_pages_, [&](const ColdKvPageSummary &s) {
-      const U64 h = s.nvme_handle.rope_tier_hash != 0ULL
-                        ? s.nvme_handle.rope_tier_hash
-                        : rope_scaling_tier_hash(s.rope_scaling_mode,
-                                                 s.rope_yarn_factor);
-      return h != active_rope_tier_hash_;
+      return summary_rope_tier_hash(s) != active_rope_tier_hash_;
     });
   }
 }
@@ -527,16 +533,26 @@ KvCompactionResult ActKvLiteManager::maybe_evict(KvPagePool &pool,
 }
 
 void ActKvLiteManager::register_cold_page(ColdKvPageSummary summary) {
-  if (!summary.nvme_handle.valid()) {
+  if (!summary.has_backing()) {
     return;
   }
-  if (summary.nvme_handle.rope_tier_hash == 0ULL) {
+  if (summary.nvme_handle.valid() && summary.nvme_handle.rope_tier_hash == 0ULL) {
     summary.nvme_handle.rope_tier_hash = rope_scaling_tier_hash(
         summary.rope_scaling_mode, summary.rope_yarn_factor);
   }
-  if (summary.nvme_handle.rope_tier_hash != active_rope_tier_hash_) {
+  if (summary_rope_tier_hash(summary) != active_rope_tier_hash_) {
     // Reject cold pages belonging to a different YaRN tier.
     return;
+  }
+  if (summary.token_count >= page_tokens_) {
+    cache_full_page_summary(summary);
+  }
+  if (summary.nvme_handle.valid()) {
+    std::erase_if(cold_pages_, [&](const ColdKvPageSummary &existing) {
+      return existing.original_rope_pos != summary.original_rope_pos &&
+             existing.nvme_handle.valid() &&
+             existing.nvme_handle.slot_id == summary.nvme_handle.slot_id;
+    });
   }
   for (auto &existing : cold_pages_) {
     if (existing.original_rope_pos == summary.original_rope_pos) {
@@ -545,6 +561,34 @@ void ActKvLiteManager::register_cold_page(ColdKvPageSummary summary) {
     }
   }
   cold_pages_.push_back(std::move(summary));
+}
+
+bool ActKvLiteManager::transition_l1_to_l2(U32 original_rope_pos,
+                                           NvmePageHandle handle) {
+  if (!handle.valid()) {
+    return false;
+  }
+  std::erase_if(cold_pages_, [&](const ColdKvPageSummary &existing) {
+    return existing.original_rope_pos != original_rope_pos &&
+           existing.nvme_handle.valid() &&
+           existing.nvme_handle.slot_id == handle.slot_id;
+  });
+  const auto it = std::find_if(
+      cold_pages_.begin(), cold_pages_.end(),
+      [&](const ColdKvPageSummary &s) {
+        return s.original_rope_pos == original_rope_pos;
+      });
+  if (it == cold_pages_.end()) {
+    return false;
+  }
+  if (handle.rope_tier_hash == 0ULL) {
+    handle.rope_tier_hash =
+        rope_scaling_tier_hash(it->rope_scaling_mode, it->rope_yarn_factor);
+  }
+  it->is_l1_parked = false;
+  it->l1_physical_slot = UINT32_MAX;
+  it->nvme_handle = handle;
+  return true;
 }
 
 bool ActKvLiteManager::remove_cold_page(U32 original_rope_pos) {
@@ -564,7 +608,7 @@ bool ActKvLiteManager::remove_cold_page_by_slot(U64 nvme_slot_id) {
   const auto it = std::find_if(
       cold_pages_.begin(), cold_pages_.end(),
       [&](const ColdKvPageSummary &s) {
-        return s.nvme_handle.slot_id == nvme_slot_id;
+        return s.nvme_handle.valid() && s.nvme_handle.slot_id == nvme_slot_id;
       });
   if (it == cold_pages_.end()) {
     return false;
@@ -577,9 +621,75 @@ void ActKvLiteManager::prune_cold_pages_from(U32 min_original_rope_pos) {
   std::erase_if(cold_pages_, [&](const ColdKvPageSummary &s) {
     return s.original_rope_pos >= min_original_rope_pos;
   });
+  std::erase_if(cached_full_page_summaries_, [&](const ColdKvPageSummary &s) {
+    return s.original_rope_pos >= min_original_rope_pos;
+  });
 }
 
 void ActKvLiteManager::clear_cold_pages() { cold_pages_.clear(); }
+
+void ActKvLiteManager::cache_full_page_summary(
+    const ColdKvPageSummary &summary) {
+  if (summary.token_count < page_tokens_) {
+    return;
+  }
+  ColdKvPageSummary clean = summary;
+  clean.is_l1_parked = false;
+  clean.l1_physical_slot = UINT32_MAX;
+  clean.nvme_handle.reset();
+
+  const U64 target_tier = rope_scaling_tier_hash(clean.rope_scaling_mode,
+                                                 clean.rope_yarn_factor);
+  for (auto &existing : cached_full_page_summaries_) {
+    if (existing.original_rope_pos == clean.original_rope_pos &&
+        rope_scaling_tier_hash(existing.rope_scaling_mode,
+                               existing.rope_yarn_factor) == target_tier) {
+      if (clean.subband_minmax_f16.empty() &&
+          !existing.subband_minmax_f16.empty()) {
+        clean.subband_minmax_f16 = std::move(existing.subband_minmax_f16);
+      }
+      if (clean.perdim_scales.empty() && !existing.perdim_scales.empty()) {
+        clean.perdim_head_dim = existing.perdim_head_dim;
+        clean.perdim_scales = std::move(existing.perdim_scales);
+        clean.perdim_kmin_i8 = std::move(existing.perdim_kmin_i8);
+        clean.perdim_kmax_i8 = std::move(existing.perdim_kmax_i8);
+      }
+      existing = std::move(clean);
+      return;
+    }
+  }
+  if (cached_full_page_summaries_.size() >= kMaxCachedFullPageSummaries) {
+    cached_full_page_summaries_.erase(cached_full_page_summaries_.begin());
+  }
+  cached_full_page_summaries_.push_back(std::move(clean));
+}
+
+const ColdKvPageSummary *ActKvLiteManager::find_cached_full_page_summary(
+    U32 original_rope_pos, RopeScalingMode rope_mode,
+    double rope_yarn_factor) const noexcept {
+  const U64 target_tier = rope_scaling_tier_hash(rope_mode, rope_yarn_factor);
+  for (const auto &s : cached_full_page_summaries_) {
+    if (s.original_rope_pos == original_rope_pos &&
+        rope_scaling_tier_hash(s.rope_scaling_mode, s.rope_yarn_factor) ==
+            target_tier) {
+      return &s;
+    }
+  }
+  return nullptr;
+}
+
+void ActKvLiteManager::restore_evicted_summaries(
+    std::span<const ColdKvPageSummary> summaries) {
+  cold_pages_.clear();
+  for (const auto &s : summaries) {
+    if (s.token_count >= page_tokens_) {
+      cache_full_page_summary(s);
+    }
+    if (s.has_backing()) {
+      register_cold_page(s);
+    }
+  }
+}
 
 float ActKvLiteManager::f16_bits_to_float(std::uint16_t bits) noexcept {
   const U32 sign = (static_cast<U32>(bits) & 0x8000U) << 16U;
@@ -702,14 +812,10 @@ std::vector<ColdRecallCandidate> ActKvLiteManager::screen_cold_pages(
   results.reserve(cold_pages_.size());
   for (std::size_t idx = 0; idx < cold_pages_.size(); ++idx) {
     const auto &cold = cold_pages_[idx];
-    if (!cold.nvme_handle.valid()) {
+    if (!cold.has_backing()) {
       continue;
     }
-    const U64 cold_tier_hash =
-        cold.nvme_handle.rope_tier_hash != 0ULL
-            ? cold.nvme_handle.rope_tier_hash
-            : rope_scaling_tier_hash(cold.rope_scaling_mode,
-                                     cold.rope_yarn_factor);
+    const U64 cold_tier_hash = summary_rope_tier_hash(cold);
     if (cold_tier_hash != active_rope_tier_hash_) {
       continue;
     }
@@ -769,6 +875,8 @@ std::vector<ColdRecallCandidate> ActKvLiteManager::screen_cold_pages(
         .token_count = cold.token_count ? cold.token_count : page_tokens_,
         .screen_score = total_score,
         .action_span = cold.action_span,
+        .is_l1_parked = cold.is_l1_parked,
+        .l1_physical_slot = cold.l1_physical_slot,
         .nvme_handle = cold.nvme_handle,
     });
   }
@@ -819,14 +927,10 @@ ActKvLiteManager::screen_cold_pages_by_logical_scores(
   results.reserve(cold_pages_.size());
   for (std::size_t idx = 0; idx < cold_pages_.size(); ++idx) {
     const auto &cold = cold_pages_[idx];
-    if (!cold.nvme_handle.valid()) {
+    if (!cold.has_backing()) {
       continue;
     }
-    const U64 cold_tier_hash =
-        cold.nvme_handle.rope_tier_hash != 0ULL
-            ? cold.nvme_handle.rope_tier_hash
-            : rope_scaling_tier_hash(cold.rope_scaling_mode,
-                                     cold.rope_yarn_factor);
+    const U64 cold_tier_hash = summary_rope_tier_hash(cold);
     if (cold_tier_hash != active_rope_tier_hash_) {
       continue;
     }
@@ -863,6 +967,8 @@ ActKvLiteManager::screen_cold_pages_by_logical_scores(
         .token_count = cold.token_count ? cold.token_count : page_tokens_,
         .screen_score = total_score,
         .action_span = cold.action_span,
+        .is_l1_parked = cold.is_l1_parked,
+        .l1_physical_slot = cold.l1_physical_slot,
         .nvme_handle = cold.nvme_handle,
     });
   }
@@ -1015,14 +1121,10 @@ std::vector<ColdRecallCandidate> ActKvLiteManager::screen_cold_pages(
   perdim_indices.reserve(cold_pages_.size());
   for (std::size_t idx = 0; idx < cold_pages_.size(); ++idx) {
     const auto &cold = cold_pages_[idx];
-    if (!cold.nvme_handle.valid()) {
+    if (!cold.has_backing()) {
       continue;
     }
-    const U64 cold_tier_hash =
-        cold.nvme_handle.rope_tier_hash != 0ULL
-            ? cold.nvme_handle.rope_tier_hash
-            : rope_scaling_tier_hash(cold.rope_scaling_mode,
-                                     cold.rope_yarn_factor);
+    const U64 cold_tier_hash = summary_rope_tier_hash(cold);
     if (cold_tier_hash != active_rope_tier_hash_) {
       continue;
     }
@@ -1397,6 +1499,8 @@ std::vector<ColdRecallCandidate> ActKvLiteManager::screen_cold_pages(
         .token_count = cold.token_count ? cold.token_count : page_tokens_,
         .screen_score = total_score,
         .action_span = cold.action_span,
+        .is_l1_parked = cold.is_l1_parked,
+        .l1_physical_slot = cold.l1_physical_slot,
         .nvme_handle = cold.nvme_handle,
     });
   }
@@ -1408,6 +1512,8 @@ std::vector<ColdRecallCandidate> ActKvLiteManager::screen_cold_pages(
         .token_count = cold.token_count ? cold.token_count : page_tokens_,
         .screen_score = make_prior(cold),
         .action_span = cold.action_span,
+        .is_l1_parked = cold.is_l1_parked,
+        .l1_physical_slot = cold.l1_physical_slot,
         .nvme_handle = cold.nvme_handle,
     });
   }

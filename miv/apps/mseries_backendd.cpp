@@ -1025,6 +1025,8 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"kv_accel_active", value.kv_accel_active},
       {"kv_accel_inactive_reason", value.kv_accel_inactive_reason},
       {"kv_active_pages", value.kv_active_pages},
+      {"kv_l1_parked_pages", value.kv_l1_parked_pages},
+      {"kv_l1_recalled_pages_total", value.kv_l1_recalled_pages_total},
       {"kv_evicted_pages_total", value.kv_evicted_pages_total},
       {"kvmem_offloaded_bytes", value.kvmem_offloaded_bytes},
       {"kvmem_recalled_pages_total", value.kvmem_recalled_pages_total},

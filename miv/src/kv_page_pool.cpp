@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -109,6 +110,7 @@ public:
     U32 logical_tokens = 0;
     std::vector<U32> pages;
     std::vector<KvPageMeta> metas;
+    std::vector<KvParkedPage> parked;
   };
   struct Before {
     U32 active_tokens = 0;
@@ -126,6 +128,7 @@ public:
   std::shared_ptr<SharedPhysicalPageAllocator> alloc;
   std::vector<U32> mapping;
   std::vector<KvPageMeta> page_meta;
+  std::vector<KvParkedPage> l1_parked;
   std::vector<U32> uploaded;
   std::map<std::uint64_t, Lease> leases;
   std::uint64_t next_lease = 1;
@@ -299,11 +302,24 @@ KvPagePool::~KvPagePool() {
     if (slot != unmapped && slot < p.alloc->refs_.size() && p.alloc->refs_[slot])
       Impl::release_locked(*p.alloc, slot);
   }
+  for (const auto &parked : p.l1_parked) {
+    if (parked.physical_slot != unmapped &&
+        parked.physical_slot < p.alloc->refs_.size() &&
+        p.alloc->refs_[parked.physical_slot])
+      Impl::release_locked(*p.alloc, parked.physical_slot);
+  }
+  p.l1_parked.clear();
   for (auto &[id, lease] : p.leases) {
     (void)id;
     for (U32 slot : lease.pages) {
       if (slot < p.alloc->refs_.size() && p.alloc->refs_[slot])
         Impl::release_locked(*p.alloc, slot);
+    }
+    for (const auto &parked : lease.parked) {
+      if (parked.physical_slot != unmapped &&
+          parked.physical_slot < p.alloc->refs_.size() &&
+          p.alloc->refs_[parked.physical_slot])
+        Impl::release_locked(*p.alloc, parked.physical_slot);
     }
   }
 }
@@ -580,7 +596,16 @@ void KvPagePool::truncate(U32 count) {
         p.mapping[logical] = unmapped;
       }
     }
+    for (const auto &entry : p.l1_parked) {
+      if (entry.meta.original_rope_pos >= count &&
+          entry.physical_slot != unmapped) {
+        Impl::release_locked(*p.alloc, entry.physical_slot);
+      }
+    }
   }
+  std::erase_if(p.l1_parked, [&](const KvParkedPage &entry) {
+    return entry.meta.original_rope_pos >= count;
+  });
   for (U32 logical = keep_pages; logical < old_pages; ++logical) {
     p.page_meta[logical] = KvPageMeta{};
   }
@@ -733,6 +758,362 @@ KvCompactionResult KvPagePool::compact_active_pages(
   result.new_active_kv_tokens = new_active_tokens;
   result.evicted_page_count = static_cast<U32>(result.evicted_pages.size());
   return result;
+}
+
+KvCompactionResult KvPagePool::demote_active_pages_to_l1(
+    std::span<const U32> keep_logical_pages, U32 protect_sink_pages,
+    U32 protect_reserve_tokens) {
+  auto &p = *impl_;
+  if (p.before)
+    throw std::logic_error("KV cannot demote pages during pending append");
+
+  const U32 n_active = pages_for(p.active_kv_tokens, p.page_size);
+  KvCompactionResult result;
+  result.old_active_pages = n_active;
+  result.old_active_kv_tokens = p.active_kv_tokens;
+  result.logical_rope_tokens = p.logical_rope_tokens;
+  result.old_to_new_logical.assign(n_active, unmapped);
+
+  if (n_active == 0U) {
+    result.new_active_pages = 0U;
+    result.new_active_kv_tokens = 0U;
+    return result;
+  }
+
+  std::vector<bool> keep(n_active, false);
+  for (U32 idx : keep_logical_pages) {
+    if (idx >= n_active)
+      throw std::out_of_range("KV demotion keep index outside active pages");
+    keep[idx] = true;
+  }
+
+  const U32 sink_end = std::min<U32>(protect_sink_pages, n_active);
+  for (U32 i = 0; i < sink_end; ++i) {
+    keep[i] = true;
+    p.page_meta[i].flags |= kv_page_flag::kSink;
+  }
+
+  for (U32 i = 0; i < n_active; ++i) {
+    if (p.page_meta[i].pinned ||
+        (p.page_meta[i].flags &
+         (kv_page_flag::kSink | kv_page_flag::kPinnedPrefix)) != 0U) {
+      keep[i] = true;
+    }
+  }
+
+  if (protect_reserve_tokens > 0U) {
+    const U32 reserve_start_tok =
+        (p.active_kv_tokens > protect_reserve_tokens)
+            ? (p.active_kv_tokens - protect_reserve_tokens)
+            : 0U;
+    const U32 first_reserve_page = reserve_start_tok / p.page_size;
+    for (U32 i = first_reserve_page; i < n_active; ++i) {
+      keep[i] = true;
+    }
+  }
+
+  if ((p.active_kv_tokens % p.page_size) != 0U) {
+    keep[n_active - 1U] = true;
+  }
+
+  std::vector<U32> kept_slots;
+  std::vector<KvPageMeta> kept_meta;
+  std::vector<KvParkedPage> newly_parked;
+  kept_slots.reserve(n_active);
+  kept_meta.reserve(n_active);
+  U32 evicted_tokens = 0U;
+
+  for (U32 old_idx = 0; old_idx < n_active; ++old_idx) {
+    const U32 slot = p.mapping[old_idx];
+    if (slot == unmapped)
+      throw std::logic_error("KV active logical page is unmapped");
+    if (keep[old_idx]) {
+      const U32 write_idx = static_cast<U32>(kept_slots.size());
+      kept_slots.push_back(slot);
+      kept_meta.push_back(p.page_meta[old_idx]);
+      result.old_to_new_logical[old_idx] = write_idx;
+    } else {
+      KvPageMeta meta = p.page_meta[old_idx];
+      const U32 page_tok = meta.token_count ? meta.token_count : p.page_size;
+      meta.token_count = page_tok;
+      evicted_tokens += page_tok;
+      result.evicted_pages.push_back(KvEvictedPageInfo{
+          .old_logical_page = old_idx,
+          .physical_slot = slot,
+          .original_rope_pos = meta.original_rope_pos,
+          .token_count = page_tok,
+          .lrfu_score = meta.lrfu_score,
+          .action_span = meta.action_span,
+          .released_to_pool = false,
+      });
+      newly_parked.push_back(KvParkedPage{
+          .physical_slot = slot,
+          .meta = meta,
+      });
+    }
+  }
+
+  if (result.evicted_pages.empty()) {
+    result.new_active_pages = n_active;
+    result.new_active_kv_tokens = p.active_kv_tokens;
+    result.evicted_page_count = 0U;
+    return result;
+  }
+
+  if (evicted_tokens > p.active_kv_tokens)
+    throw std::logic_error("KV demotion evicted more tokens than active");
+
+  // Transfer active physical references directly into l1_parked (0 allocator
+  // mutations unless replacing an older parked entry with the same rope_pos).
+  {
+    std::scoped_lock lock(p.alloc->mutex_);
+    for (const auto &np : newly_parked) {
+      auto it = std::lower_bound(
+          p.l1_parked.begin(), p.l1_parked.end(), np.meta.original_rope_pos,
+          [](const KvParkedPage &entry, U32 rope_pos) {
+            return entry.meta.original_rope_pos < rope_pos;
+          });
+      if (it != p.l1_parked.end() &&
+          it->meta.original_rope_pos == np.meta.original_rope_pos) {
+        Impl::release_locked(*p.alloc, it->physical_slot);
+        *it = np;
+      } else {
+        p.l1_parked.insert(it, np);
+      }
+    }
+  }
+
+  const U32 new_active_tokens = p.active_kv_tokens - evicted_tokens;
+  const U32 write_idx = static_cast<U32>(kept_slots.size());
+
+  for (U32 i = 0; i < write_idx; ++i) {
+    p.mapping[i] = kept_slots[i];
+    p.page_meta[i] = kept_meta[i];
+  }
+  for (U32 i = write_idx; i < n_active; ++i) {
+    p.mapping[i] = unmapped;
+    p.page_meta[i] = KvPageMeta{};
+  }
+  p.upload_range(0, n_active);
+  p.active_kv_tokens = new_active_tokens;
+  p.sync_logical_table(new_active_tokens, p.logical_rope_tokens, write_idx);
+
+  result.new_active_pages = write_idx;
+  result.new_active_kv_tokens = new_active_tokens;
+  result.evicted_page_count = static_cast<U32>(result.evicted_pages.size());
+  return result;
+}
+
+U32 KvPagePool::l1_parked_pages() const noexcept {
+  return static_cast<U32>(impl_->l1_parked.size());
+}
+
+std::span<const KvParkedPage>
+KvPagePool::parked_page_entries() const noexcept {
+  return impl_->l1_parked;
+}
+
+std::optional<KvParkedPage>
+KvPagePool::find_l1_parked_page(U32 original_rope_pos) const noexcept {
+  const auto &parked = impl_->l1_parked;
+  const auto it = std::lower_bound(
+      parked.begin(), parked.end(), original_rope_pos,
+      [](const KvParkedPage &entry, U32 rope_pos) {
+        return entry.meta.original_rope_pos < rope_pos;
+      });
+  if (it != parked.end() && it->meta.original_rope_pos == original_rope_pos) {
+    return *it;
+  }
+  return std::nullopt;
+}
+
+U32 KvPagePool::promote_l1_pages_to_l0(
+    std::span<const U32> original_rope_positions, U32 protect_sink_pages) {
+  auto &p = *impl_;
+  if (p.before)
+    throw std::logic_error("KV cannot promote parked pages during append");
+  if (original_rope_positions.empty() || p.l1_parked.empty())
+    return 0U;
+
+  std::vector<U32> req(original_rope_positions.begin(),
+                       original_rope_positions.end());
+  std::sort(req.begin(), req.end());
+  req.erase(std::unique(req.begin(), req.end()), req.end());
+
+  const U32 n_active = pages_for(p.active_kv_tokens, p.page_size);
+  auto is_already_active = [&](U32 rope_pos) noexcept {
+    for (U32 i = 0; i < n_active; ++i) {
+      if (p.page_meta[i].original_rope_pos == rope_pos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::vector<std::size_t> promote_indices;
+  promote_indices.reserve(req.size());
+  for (U32 rope_pos : req) {
+    if (rope_pos >= p.logical_rope_tokens || is_already_active(rope_pos))
+      continue;
+    const auto it = std::lower_bound(
+        p.l1_parked.begin(), p.l1_parked.end(), rope_pos,
+        [](const KvParkedPage &entry, U32 target) {
+          return entry.meta.original_rope_pos < target;
+        });
+    if (it != p.l1_parked.end() && it->meta.original_rope_pos == rope_pos) {
+      promote_indices.push_back(
+          static_cast<std::size_t>(std::distance(p.l1_parked.begin(), it)));
+    }
+  }
+
+  if (promote_indices.empty())
+    return 0U;
+
+  const U64 added_pages = promote_indices.size();
+  const U64 added_tokens = added_pages * U64(p.page_size);
+  if (U64(n_active) + added_pages > p.mapping.size() ||
+      U64(p.active_kv_tokens) + added_tokens > p.capacity) {
+    throw std::overflow_error(
+        "KV promoted L1 pages exceed logical table capacity");
+  }
+
+  const bool has_partial_tail = (p.active_kv_tokens % p.page_size) != 0U;
+  const U32 full_count = has_partial_tail ? (n_active - 1U) : n_active;
+  const U32 sink_end = std::min<U32>(protect_sink_pages, full_count);
+
+  struct SlotWithMeta {
+    U32 slot = unmapped;
+    KvPageMeta meta{};
+  };
+
+  std::vector<SlotWithMeta> middle;
+  middle.reserve((full_count - sink_end) + promote_indices.size());
+  for (U32 i = sink_end; i < full_count; ++i) {
+    middle.push_back(SlotWithMeta{p.mapping[i], p.page_meta[i]});
+  }
+
+  std::vector<bool> remove_mask(p.l1_parked.size(), false);
+  for (std::size_t idx : promote_indices) {
+    remove_mask[idx] = true;
+    const auto &parked = p.l1_parked[idx];
+    KvPageMeta meta = parked.meta;
+    meta.token_count = p.page_size;
+    meta.flags |= kv_page_flag::kRecalledFromL1;
+    middle.push_back(SlotWithMeta{parked.physical_slot, meta});
+  }
+
+  std::stable_sort(middle.begin(), middle.end(),
+                   [](const SlotWithMeta &a, const SlotWithMeta &b) {
+                     return a.meta.original_rope_pos < b.meta.original_rope_pos;
+                   });
+
+  // Erase promoted entries from l1_parked (remaining stay sorted; refs_[slot]
+  // transfers 1:1 from l1_parked into mapping[] with zero allocator calls).
+  std::size_t out_parked = 0U;
+  for (std::size_t i = 0U; i < p.l1_parked.size(); ++i) {
+    if (!remove_mask[i]) {
+      if (out_parked != i) {
+        p.l1_parked[out_parked] = p.l1_parked[i];
+      }
+      ++out_parked;
+    }
+  }
+  p.l1_parked.resize(out_parked);
+
+  const U32 tail_slot = has_partial_tail ? p.mapping[n_active - 1U] : unmapped;
+  const KvPageMeta tail_meta =
+      has_partial_tail ? p.page_meta[n_active - 1U] : KvPageMeta{};
+
+  U32 write_idx = sink_end;
+  for (const auto &item : middle) {
+    p.mapping[write_idx] = item.slot;
+    p.page_meta[write_idx] = item.meta;
+    ++write_idx;
+  }
+  if (has_partial_tail) {
+    p.mapping[write_idx] = tail_slot;
+    p.page_meta[write_idx] = tail_meta;
+    ++write_idx;
+  }
+
+  p.upload_range(sink_end, write_idx);
+  p.active_kv_tokens += static_cast<U32>(added_tokens);
+  if (p.logical_rope_tokens < p.active_kv_tokens) {
+    p.logical_rope_tokens = p.active_kv_tokens;
+  }
+  p.sync_logical_table(p.active_kv_tokens, p.logical_rope_tokens, write_idx);
+  return static_cast<U32>(added_pages);
+}
+
+std::vector<KvParkedPage> KvPagePool::take_coldest_l1_pages(U32 max_pages) {
+  auto &p = *impl_;
+  if (p.before)
+    throw std::logic_error("KV cannot take parked pages during append");
+  if (max_pages == 0U || p.l1_parked.empty())
+    return {};
+
+  const std::size_t total = p.l1_parked.size();
+  std::vector<std::size_t> order(total);
+  std::iota(order.begin(), order.end(), 0U);
+  auto clean_score = [](float s) noexcept {
+    return std::isfinite(s) ? s : 0.0F;
+  };
+  std::sort(order.begin(), order.end(), [&](std::size_t ia, std::size_t ib) {
+    const auto &a = p.l1_parked[ia];
+    const auto &b = p.l1_parked[ib];
+    if (a.meta.action_span != b.meta.action_span) {
+      return !a.meta.action_span;
+    }
+    const float sa = clean_score(a.meta.lrfu_score);
+    const float sb = clean_score(b.meta.lrfu_score);
+    if (sa != sb) {
+      return sa < sb;
+    }
+    return a.meta.original_rope_pos < b.meta.original_rope_pos;
+  });
+
+  const std::size_t take_n = std::min<std::size_t>(max_pages, total);
+  std::vector<KvParkedPage> taken;
+  taken.reserve(take_n);
+  std::vector<bool> chosen(total, false);
+  for (std::size_t k = 0U; k < take_n; ++k) {
+    const std::size_t idx = order[k];
+    chosen[idx] = true;
+    taken.push_back(p.l1_parked[idx]);
+  }
+
+  std::size_t out_idx = 0U;
+  for (std::size_t i = 0U; i < total; ++i) {
+    if (!chosen[i]) {
+      if (out_idx != i) {
+        p.l1_parked[out_idx] = p.l1_parked[i];
+      }
+      ++out_idx;
+    }
+  }
+  p.l1_parked.resize(out_idx);
+  return taken;
+}
+
+bool KvPagePool::release_l1_page(U32 original_rope_pos) {
+  auto &p = *impl_;
+  if (p.before)
+    throw std::logic_error("KV cannot release parked page during append");
+  const auto it = std::lower_bound(
+      p.l1_parked.begin(), p.l1_parked.end(), original_rope_pos,
+      [](const KvParkedPage &entry, U32 rope_pos) {
+        return entry.meta.original_rope_pos < rope_pos;
+      });
+  if (it == p.l1_parked.end() ||
+      it->meta.original_rope_pos != original_rope_pos) {
+    return false;
+  }
+  {
+    std::scoped_lock lock(p.alloc->mutex_);
+    Impl::release_locked(*p.alloc, it->physical_slot);
+  }
+  p.l1_parked.erase(it);
+  return true;
 }
 
 std::optional<U32> KvPagePool::try_allocate_physical_page() {
@@ -966,9 +1347,13 @@ std::uint64_t KvPagePool::retain_prefix() {
   std::vector<U32> pages(p.mapping.begin(), p.mapping.begin() + active_cnt);
   std::vector<KvPageMeta> metas(p.page_meta.begin(),
                                 p.page_meta.begin() + active_cnt);
+  std::vector<KvParkedPage> parked = p.l1_parked;
   for (auto slot : pages)
     if (slot == unmapped)
       throw std::logic_error("KV snapshot has an unmapped committed page");
+  for (const auto &pk : parked)
+    if (pk.physical_slot == unmapped)
+      throw std::logic_error("KV snapshot has an unmapped parked page");
   if (p.next_lease == UINT64_MAX)
     throw std::overflow_error("KV page lease ID exhausted");
   const auto id = p.next_lease;
@@ -976,10 +1361,12 @@ std::uint64_t KvPagePool::retain_prefix() {
     std::scoped_lock lock(p.alloc->mutex_);
     for (auto slot : pages)
       ++p.alloc->refs_[slot];
+    for (const auto &pk : parked)
+      ++p.alloc->refs_[pk.physical_slot];
   }
   auto [entry, inserted] = p.leases.emplace(
       id, Impl::Lease{p.active_kv_tokens, p.logical_rope_tokens,
-                      std::move(pages), std::move(metas)});
+                      std::move(pages), std::move(metas), std::move(parked)});
   if (!inserted)
     throw std::logic_error("KV page lease ID duplicated");
   (void)entry;
@@ -1001,11 +1388,25 @@ void KvPagePool::restore_prefix(std::uint64_t lease) {
     for (auto slot : found->second.pages) {
       if (!p.alloc->refs_[slot])
         throw std::logic_error("KV retained page lost its lease");
+    }
+    for (const auto &pk : found->second.parked) {
+      if (pk.physical_slot >= p.alloc->physical_ ||
+          !p.alloc->refs_[pk.physical_slot])
+        throw std::logic_error("KV retained parked page lost its lease");
+    }
+    for (auto slot : found->second.pages) {
       ++p.alloc->refs_[slot];
+    }
+    for (const auto &pk : found->second.parked) {
+      ++p.alloc->refs_[pk.physical_slot];
     }
     for (U32 i = 0; i < old_pages; ++i) {
       if (p.mapping[i] != unmapped)
         Impl::release_locked(*p.alloc, p.mapping[i]);
+    }
+    for (const auto &pk : p.l1_parked) {
+      if (pk.physical_slot != unmapped)
+        Impl::release_locked(*p.alloc, pk.physical_slot);
     }
   }
   std::copy(found->second.pages.begin(), found->second.pages.end(),
@@ -1016,6 +1417,7 @@ void KvPagePool::restore_prefix(std::uint64_t lease) {
     p.mapping[i] = unmapped;
     p.page_meta[i] = KvPageMeta{};
   }
+  p.l1_parked = found->second.parked;
   p.upload_range(0, std::max(old_pages, new_pages));
   p.active_kv_tokens = found->second.active_tokens;
   p.logical_rope_tokens = found->second.logical_tokens;
@@ -1031,6 +1433,8 @@ void KvPagePool::release_prefix(std::uint64_t lease) {
     std::scoped_lock lock(p.alloc->mutex_);
     for (auto slot : found->second.pages)
       Impl::release_locked(*p.alloc, slot);
+    for (const auto &pk : found->second.parked)
+      Impl::release_locked(*p.alloc, pk.physical_slot);
   }
   p.leases.erase(found);
 }
@@ -1096,7 +1500,8 @@ std::vector<U32> KvPagePool::mapped_slots() const {
 void KvPagePool::install_shared_prefix(
     U32 token_count, std::span<const U32> physical_slots,
     std::optional<U32> logical_rope_tokens, bool mark_pinned,
-    std::span<const U32> page_rope_positions) {
+    std::span<const U32> page_rope_positions,
+    std::span<const KvParkedPage> l1_parked_pages) {
   auto &p = *impl_;
   if (p.before)
     throw std::logic_error("KV cannot install shared prefix during append");
@@ -1110,6 +1515,30 @@ void KvPagePool::install_shared_prefix(
   if (logical_tok < token_count)
     throw std::invalid_argument(
         "KV shared prefix logical_rope_tokens cannot be less than active tokens");
+
+  std::vector<KvParkedPage> sorted_parked;
+  if (!l1_parked_pages.empty()) {
+    sorted_parked.assign(l1_parked_pages.begin(), l1_parked_pages.end());
+    std::stable_sort(sorted_parked.begin(), sorted_parked.end(),
+                     [](const KvParkedPage &a, const KvParkedPage &b) {
+                       return a.meta.original_rope_pos <
+                              b.meta.original_rope_pos;
+                     });
+    // Keep last entry per original_rope_pos if duplicates were passed.
+    std::vector<KvParkedPage> dedup_parked;
+    dedup_parked.reserve(sorted_parked.size());
+    for (const auto &pk : sorted_parked) {
+      if (!dedup_parked.empty() &&
+          dedup_parked.back().meta.original_rope_pos ==
+              pk.meta.original_rope_pos) {
+        dedup_parked.back() = pk;
+      } else {
+        dedup_parked.push_back(pk);
+      }
+    }
+    sorted_parked = std::move(dedup_parked);
+  }
+
   const U32 old_pages = pages_for(p.active_kv_tokens, p.page_size);
   const U32 new_pages = static_cast<U32>(physical_slots.size());
   {
@@ -1118,14 +1547,29 @@ void KvPagePool::install_shared_prefix(
       if (slot >= p.alloc->physical_ || p.alloc->refs_[slot] == 0)
         throw std::invalid_argument("KV shared prefix references invalid page");
     }
+    for (const auto &pk : sorted_parked) {
+      if (pk.physical_slot >= p.alloc->physical_ ||
+          p.alloc->refs_[pk.physical_slot] == 0)
+        throw std::invalid_argument(
+            "KV shared prefix references invalid L1 parked page");
+    }
     for (U32 slot : physical_slots) {
       if (p.alloc->refs_[slot] == UINT32_MAX)
         throw std::overflow_error("KV page reference count overflow");
       ++p.alloc->refs_[slot];
     }
+    for (const auto &pk : sorted_parked) {
+      if (p.alloc->refs_[pk.physical_slot] == UINT32_MAX)
+        throw std::overflow_error("KV parked page reference count overflow");
+      ++p.alloc->refs_[pk.physical_slot];
+    }
     for (U32 i = 0; i < old_pages; ++i) {
       if (p.mapping[i] != unmapped)
         Impl::release_locked(*p.alloc, p.mapping[i]);
+    }
+    for (const auto &pk : p.l1_parked) {
+      if (pk.physical_slot != unmapped)
+        Impl::release_locked(*p.alloc, pk.physical_slot);
     }
   }
   std::copy(physical_slots.begin(), physical_slots.end(), p.mapping.begin());
@@ -1144,6 +1588,7 @@ void KvPagePool::install_shared_prefix(
     p.mapping[i] = unmapped;
     p.page_meta[i] = KvPageMeta{};
   }
+  p.l1_parked = std::move(sorted_parked);
   p.upload_range(0, std::max(old_pages, new_pages));
   p.active_kv_tokens = token_count;
   p.logical_rope_tokens = logical_tok;

@@ -1792,11 +1792,12 @@ public:
     return handle;
   }
 
-  bool read_page_block_impl(const NvmePageHandle &handle,
-                            std::span<std::byte> dst,
-                            std::optional<RopeScalingMode> expected_rope_mode,
-                            double expected_yarn_factor) {
-    if (!handle.valid() || dst.size() < handle.byte_size) {
+  bool read_page_block_zerocopy_impl(
+      const NvmePageHandle &handle,
+      const std::function<void(std::span<const std::byte>)> &consumer,
+      std::optional<RopeScalingMode> expected_rope_mode,
+      double expected_yarn_factor) {
+    if (!handle.valid() || !consumer) {
       return false;
     }
 
@@ -1864,10 +1865,10 @@ public:
         hdr.rope_scaling_mode == entry_rope_mode &&
         hdr.header_crc32 == compute_page_header_crc(hdr);
 
+    const auto payload_span =
+        std::span<const std::byte>(io_buf.data() + sizeof(hdr), handle.byte_size);
     bool payload_ok = false;
     if (header_ok) {
-      const auto payload_span = std::span<const std::byte>(
-          io_buf.data() + sizeof(hdr), handle.byte_size);
       const U32 actual_crc = NvmeKvTier::crc32(payload_span);
       payload_ok = (actual_crc == hdr.payload_crc32 && actual_crc == handle.crc32);
     }
@@ -1900,13 +1901,28 @@ public:
       return false;
     }
 
-    std::memcpy(dst.data(), io_buf.data() + sizeof(hdr), handle.byte_size);
+    consumer(payload_span);
     {
       std::scoped_lock lock(state_mutex);
       total_bytes_read += stride;
       ++page_recalls;
     }
     return true;
+  }
+
+  bool read_page_block_impl(const NvmePageHandle &handle,
+                            std::span<std::byte> dst,
+                            std::optional<RopeScalingMode> expected_rope_mode,
+                            double expected_yarn_factor) {
+    if (!handle.valid() || dst.size() < handle.byte_size) {
+      return false;
+    }
+    return read_page_block_zerocopy_impl(
+        handle,
+        [dst](std::span<const std::byte> payload) {
+          std::memcpy(dst.data(), payload.data(), payload.size());
+        },
+        expected_rope_mode, expected_yarn_factor);
   }
 
   bool write_session_impl(U64 session_key,
@@ -2511,6 +2527,26 @@ bool NvmeKvTier::read_page_block(
     double expected_yarn_factor) {
   return impl_->read_page_block_impl(handle, dst, expected_rope_mode,
                                      expected_yarn_factor);
+}
+
+bool NvmeKvTier::read_page_block_zerocopy(
+    const NvmePageHandle &handle,
+    const std::function<void(std::span<const std::byte>)> &consumer,
+    std::optional<RopeScalingMode> expected_rope_mode,
+    double expected_yarn_factor) {
+  return impl_->read_page_block_zerocopy_impl(
+      handle, consumer, expected_rope_mode, expected_yarn_factor);
+}
+
+std::pair<std::shared_ptr<void>, std::byte *>
+NvmeKvTier::allocate_uninitialized_buffer(std::size_t bytes) {
+  if (bytes == 0U) {
+    return {nullptr, nullptr};
+  }
+  auto owner = std::make_shared<AlignedByteBuffer>(
+      bytes, AlignedByteBuffer::InitMode::Uninitialized);
+  std::byte *ptr = owner->data();
+  return {std::move(owner), ptr};
 }
 
 std::future<bool> NvmeKvTier::read_page_block_async(

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "omlx_m5/gpu_arbiter.h"
+#include "omlx_m5/uma_memory_arbiter.h"
 #include "serve/chat_template.h"
 #include "serve/config.h"
 #include "serve/engine_router.h"
@@ -61,18 +62,9 @@ struct ModelInstance {
   ModelServeConfig source_config{};
 };
 
-// Queries total physical RAM via sysctl hw.memsize on Apple Silicon.
-std::uint64_t detect_physical_memory_bytes() noexcept;
-
-// Computes tiered default safe UMA memory cap from physical RAM
-// (<=24 GiB: 65%, <=36 GiB: 72%, <=48 GiB: 75%, <=64 GiB: 78%, >64 GiB: 81%),
-// optionally capped by Metal recommendedMaxWorkingSetSize when provided.
-std::uint64_t compute_default_uma_memory_budget_bytes(
-    std::uint64_t phys_bytes,
-    std::uint64_t recommended_ws_bytes = 0) noexcept;
-
-// Computes default safe UMA memory cap for this host's physical RAM.
-std::uint64_t default_uma_memory_budget_bytes() noexcept;
+using omlx::m5::compute_default_uma_memory_budget_bytes;
+using omlx::m5::default_uma_memory_budget_bytes;
+using omlx::m5::detect_physical_memory_bytes;
 
 class MultiModelHost final {
 public:
@@ -130,6 +122,10 @@ public:
   [[nodiscard]] std::shared_ptr<const omlx::m5::GpuExecutionArbiter>
   gpu_arbiter() const noexcept {
     return gpu_arbiter_;
+  }
+  [[nodiscard]] std::shared_ptr<omlx::m5::UmaMemoryArbiter>
+  uma_arbiter() const noexcept {
+    return uma_arbiter_;
   }
 
   // Configures the server-wide shared prefix cache budget (GiB) distributed
@@ -197,6 +193,7 @@ private:
 
   std::uint64_t total_memory_budget_bytes_ = 0;
   std::shared_ptr<omlx::m5::GpuExecutionArbiter> gpu_arbiter_;
+  std::shared_ptr<omlx::m5::UmaMemoryArbiter> uma_arbiter_;
   std::atomic<double> shared_prefix_cache_budget_gb_{0.0};
 
   mutable std::mutex models_mutex_;

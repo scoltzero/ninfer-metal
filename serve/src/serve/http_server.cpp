@@ -2643,6 +2643,8 @@ struct ServeHttpServer::Impl {
       model["kv_accel_inactive_reason"] = stats.kv_accel_inactive_reason;
     if (stats.kv_accel_counters_reported) {
       model["kv_active_pages"] = stats.kv_active_pages;
+      model["kv_l1_parked_pages"] = stats.kv_l1_parked_pages;
+      model["kv_l1_recalled_pages_total"] = stats.kv_l1_recalled_pages_total;
       model["kv_evicted_pages_total"] = stats.kv_evicted_pages_total;
       model["kvmem_offloaded_bytes"] = stats.kvmem_offloaded_bytes;
       model["kvmem_recalled_pages_total"] = stats.kvmem_recalled_pages_total;
@@ -4215,6 +4217,10 @@ struct ServeHttpServer::Impl {
       agg.engine_stats.prefill_ane_fallback_tokens +=
           snap.engine_stats.prefill_ane_fallback_tokens;
       agg.engine_stats.kv_active_pages += snap.engine_stats.kv_active_pages;
+      agg.engine_stats.kv_l1_parked_pages +=
+          snap.engine_stats.kv_l1_parked_pages;
+      agg.engine_stats.kv_l1_recalled_pages_total +=
+          snap.engine_stats.kv_l1_recalled_pages_total;
       agg.engine_stats.kv_evicted_pages_total +=
           snap.engine_stats.kv_evicted_pages_total;
       agg.engine_stats.kvmem_offloaded_bytes +=
@@ -4399,6 +4405,14 @@ struct ServeHttpServer::Impl {
         << "# TYPE ninfer_metal_kv_active_pages gauge\n"
         << "ninfer_metal_kv_active_pages "
         << agg.engine_stats.kv_active_pages << "\n"
+        << "# HELP ninfer_metal_kv_l1_parked_pages Current L1 UMA-parked KV pages across loaded models.\n"
+        << "# TYPE ninfer_metal_kv_l1_parked_pages gauge\n"
+        << "ninfer_metal_kv_l1_parked_pages "
+        << agg.engine_stats.kv_l1_parked_pages << "\n"
+        << "# HELP ninfer_metal_kv_l1_recalled_pages_total Total L1 UMA-parked KV pages promoted zero-copy back to L0.\n"
+        << "# TYPE ninfer_metal_kv_l1_recalled_pages_total counter\n"
+        << "ninfer_metal_kv_l1_recalled_pages_total "
+        << agg.engine_stats.kv_l1_recalled_pages_total << "\n"
         << "# HELP ninfer_metal_kv_evicted_pages_total Total KV pages evicted by ActKV-Lite.\n"
         << "# TYPE ninfer_metal_kv_evicted_pages_total counter\n"
         << "ninfer_metal_kv_evicted_pages_total "
@@ -4714,6 +4728,36 @@ struct ServeHttpServer::Impl {
            "arbiter lease grants.\n"
         << "# TYPE ninfer_metal_gpu_arbiter_grants_total counter\n"
         << "ninfer_metal_gpu_arbiter_grants_total " << arbiter_grants << "\n";
+
+    UmaMemorySnapshot uma_snap{};
+    std::uint64_t uma_reclaimed_total = 0;
+    std::uint64_t uma_hwm_drains_total = 0;
+    if (const auto uma_arb = host_->uma_arbiter(); uma_arb != nullptr) {
+      uma_snap = uma_arb->snapshot();
+      uma_reclaimed_total = uma_arb->total_reclaimed_bytes();
+      uma_hwm_drains_total = uma_arb->high_watermark_drains();
+    }
+    oss << "# HELP ninfer_metal_uma_budget_bytes System-wide UmaMemoryArbiter budget bytes.\n"
+        << "# TYPE ninfer_metal_uma_budget_bytes gauge\n"
+        << "ninfer_metal_uma_budget_bytes " << uma_snap.total_budget_bytes << "\n"
+        << "# HELP ninfer_metal_uma_pinned_bytes Rigid non-reclaimable UMA bytes tracked by UmaMemoryArbiter.\n"
+        << "# TYPE ninfer_metal_uma_pinned_bytes gauge\n"
+        << "ninfer_metal_uma_pinned_bytes " << uma_snap.pinned_bytes << "\n"
+        << "# HELP ninfer_metal_uma_warm_reclaimable_bytes Elastic warm reclaimable UMA bytes (L1 parked + dynamic prefixes).\n"
+        << "# TYPE ninfer_metal_uma_warm_reclaimable_bytes gauge\n"
+        << "ninfer_metal_uma_warm_reclaimable_bytes "
+        << uma_snap.warm_reclaimable_bytes << "\n"
+        << "# HELP ninfer_metal_uma_free_headroom_bytes Free UMA headroom bytes before budget cap.\n"
+        << "# TYPE ninfer_metal_uma_free_headroom_bytes gauge\n"
+        << "ninfer_metal_uma_free_headroom_bytes "
+        << uma_snap.free_headroom_bytes << "\n"
+        << "# HELP ninfer_metal_uma_reclaimed_bytes_total Cumulative warm UMA bytes reclaimed by UmaMemoryArbiter.\n"
+        << "# TYPE ninfer_metal_uma_reclaimed_bytes_total counter\n"
+        << "ninfer_metal_uma_reclaimed_bytes_total " << uma_reclaimed_total << "\n"
+        << "# HELP ninfer_metal_uma_high_watermark_drains_total Total async high-watermark UMA drain cycles.\n"
+        << "# TYPE ninfer_metal_uma_high_watermark_drains_total counter\n"
+        << "ninfer_metal_uma_high_watermark_drains_total " << uma_hwm_drains_total
+        << "\n";
 
     res.status = 200;
     res.set_content(oss.str(), "text/plain; version=0.0.4; charset=utf-8");

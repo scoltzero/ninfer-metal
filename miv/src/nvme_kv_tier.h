@@ -252,6 +252,18 @@ public:
   read_page_block(const NvmePageHandle &handle, std::span<std::byte> dst,
                   std::optional<RopeScalingMode> expected_rope_mode = std::nullopt,
                   double expected_yarn_factor = 1.0);
+  // Zero-copy L2 page read: reads into an uninitialized 4 KiB-aligned I/O
+  // buffer, verifies CRC32, and invokes `consumer(payload_span)` directly
+  // without zero-initialized std::vector staging or intermediate memcpy.
+  [[nodiscard]] bool read_page_block_zerocopy(
+      const NvmePageHandle &handle,
+      const std::function<void(std::span<const std::byte>)> &consumer,
+      std::optional<RopeScalingMode> expected_rope_mode = std::nullopt,
+      double expected_yarn_factor = 1.0);
+  // Allocates an uninitialized byte buffer owned by `std::shared_ptr<void>` for
+  // zero-init-free NvmeSessionCheckpointData (`kv_pages_ptr` / `gdn_uma_slab_ptr`).
+  [[nodiscard]] static std::pair<std::shared_ptr<void>, std::byte *>
+  allocate_uninitialized_buffer(std::size_t bytes);
   [[nodiscard]] std::future<bool>
   read_page_block_async(
       const NvmePageHandle &handle, std::span<std::byte> dst,

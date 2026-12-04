@@ -107,7 +107,8 @@ add_library(
   src/safetensors.cpp
   src/state.cpp
   src/target_verify_gpu.cpp
-  src/topology_profile.cpp)
+  src/topology_profile.cpp
+  src/uma_memory_arbiter.cpp)
 target_include_directories(
   omlx_m5_core_runtime
   PUBLIC
