@@ -2462,8 +2462,51 @@ void test_decoupled_kv_pool_streaming_prefill_eviction_and_nvme_recall(
                   std::to_string(st0.kv_physical_pool_pages) + " / " +
                   std::to_string(st0.kv_logical_max_pages));
 
-      // Stream 1024-token prompt (16 pages = 2x physical pool!) + 16 decode tokens!
-      const auto gen = run_engine_greedy(*eng, prompt_1024, 16);
+      auto submit_and_collect = [&](SubmitRequest req) {
+        using namespace std::chrono_literals;
+        const U64 req_id = eng->submit(std::move(req));
+        std::vector<std::int32_t> out_toks;
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        while (std::chrono::steady_clock::now() < deadline) {
+          const auto events = eng->poll_events(50ms);
+          bool finished = false;
+          for (const auto &ev : events) {
+            if (ev.request_id != req_id) {
+              continue;
+            }
+            if (ev.kind == EventKind::failed) {
+              throw std::runtime_error("Engine request failed: " + ev.error);
+            }
+            if (!ev.tokens.empty()) {
+              out_toks.insert(out_toks.end(), ev.tokens.begin(),
+                              ev.tokens.end());
+            }
+            if (ev.kind == EventKind::finished) {
+              finished = true;
+            }
+          }
+          if (finished) {
+            return out_toks;
+          }
+        }
+        throw std::runtime_error("Engine request timed out");
+      };
+
+      // Stream 1024-token prompt (16 pages = 2x physical pool!) + 16 decode tokens,
+      // with a SharedPinned tool-prefix checkpoint at 896 tokens (after ActKV eviction)!
+      SubmitRequest req1;
+      req1.prompt_tokens = prompt_1024;
+      req1.max_new_tokens = 16;
+      req1.sampling.temperature = 0.0F;
+      req1.sampling.top_k = 1;
+      req1.sampling.top_p = 1.0F;
+      req1.session_id = "sess_tools_a";
+      req1.checkpoint_targets.push_back(PrefixCheckpointTarget{
+          .token_offset = 896U,
+          .kind = PrefixCheckpointKind::SharedPinned,
+          .pin = true,
+      });
+      const auto gen = submit_and_collect(std::move(req1));
       require(gen.size() == 16U, tag + " expected 16 streamed decode tokens");
       for (int wait_i = 0; wait_i < 100; ++wait_i) {
         if (eng->stats().kvmem_offloaded_bytes > 0U) {
@@ -2471,6 +2514,29 @@ void test_decoupled_kv_pool_streaming_prefill_eviction_and_nvme_recall(
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
+
+      // Verify a second independent session sharing the 896-token SharedPinned
+      // prefix restores >= 896 tokens from NVMe cold session tier despite
+      // `has_evicted_history() == true`!
+      const U64 restored_before = eng->stats().prefix_restored_tokens;
+      SubmitRequest req2;
+      req2.prompt_tokens = prompt_1024;
+      req2.prompt_tokens.back() = (req2.prompt_tokens.back() + 1) % 64 + 4;
+      req2.max_new_tokens = 4;
+      req2.sampling.temperature = 0.0F;
+      req2.sampling.top_k = 1;
+      req2.sampling.top_p = 1.0F;
+      req2.session_id = "sess_tools_b";
+      const auto gen2 = submit_and_collect(std::move(req2));
+      require(gen2.size() == 4U,
+              tag + " req2 cross-session SharedPinned continuation failed");
+      const U64 restored_delta =
+          eng->stats().prefix_restored_tokens - restored_before;
+      require(restored_delta >= 896U,
+              tag + " SharedPinned checkpoint after ActKV eviction was not "
+                    "reused across sessions (restored=" +
+                  std::to_string(restored_delta) + ")");
+
       const StatsReport st1 = eng->stats();
       eng->shutdown();
 
@@ -2550,22 +2616,80 @@ void test_decoupled_kv_pool_streaming_prefill_eviction_and_nvme_recall(
     require(mtp.committed_tokens() == 1023U && mtp.has_pending_trunk(),
             "direct MtpForward decoupled streaming frontier mismatch");
 
-    // Verify per-dim Quest key-box & tail query vector extraction on GPU.
-    U32 pd_hd = 0U;
-    std::vector<float> pd_scales;
-    std::vector<std::int8_t> pd_min, pd_max;
+    // Verify per-dim Quest key-box & 8-subband batch GPU extraction vs CPU reference.
+    U32 pd_hd = 0U, cpu_hd = 0U;
+    std::vector<float> pd_scales, cpu_scales;
+    std::vector<std::int8_t> pd_min, pd_max, cpu_min, cpu_max;
     const U32 phys0 = target.kv_page_pool()->physical_slot(0U);
     require(target.extract_kv_page_perdim_box(phys0, 64U, pd_hd, pd_scales,
                                               pd_min, pd_max),
             "extract_kv_page_perdim_box failed on " + std::string(kv_dtype));
-    require(pd_hd == U32(hybrid.config.head_dim) &&
-                pd_scales.size() == U64(hybrid.config.full_attention_layers()) *
-                                        U64(hybrid.config.num_key_value_heads) &&
-                pd_min.size() == pd_scales.size() * pd_hd &&
-                pd_max.size() == pd_min.size(),
+    require(target.extract_kv_page_perdim_box_cpu(
+                phys0, 64U, cpu_hd, cpu_scales, cpu_min, cpu_max),
+            "extract_kv_page_perdim_box_cpu failed on " + std::string(kv_dtype));
+    require(pd_hd == U32(hybrid.config.head_dim) && pd_hd == cpu_hd &&
+                pd_scales.size() == cpu_scales.size() &&
+                pd_min.size() == cpu_min.size() &&
+                pd_max.size() == cpu_max.size(),
             "per-dim key-box dimensions mismatch");
+    for (std::size_t i = 0; i < pd_scales.size(); ++i) {
+      require(std::abs(pd_scales[i] - cpu_scales[i]) <=
+                  1e-5F * std::max(1.0F, std::abs(cpu_scales[i])),
+              "GPU vs CPU perdim_scales mismatch on " + std::string(kv_dtype));
+    }
     for (std::size_t i = 0; i < pd_min.size(); ++i) {
       require(pd_min[i] <= pd_max[i], "per-dim key-box kmin > kmax");
+      require(std::abs(int(pd_min[i]) - int(cpu_min[i])) <= 1 &&
+                  std::abs(int(pd_max[i]) - int(cpu_max[i])) <= 1,
+              "GPU vs CPU perdim_kmin/kmax >1 LSB drift on " +
+                  std::string(kv_dtype));
+    }
+    const U32 phys1 = target.kv_page_pool()->physical_slot(1U);
+    const std::array<U32, 2> b_slots{phys0, phys1};
+    const std::array<U32, 2> b_vtoks{64U, 37U};
+    const auto b_out =
+        target.extract_kv_pages_offload_summaries_gpu(b_slots, b_vtoks);
+    require(b_out.has_perdim && b_out.has_subband && b_out.num_pages == 2U,
+            "batched GPU offload summary extraction failed on " +
+                std::string(kv_dtype));
+    U32 cpu1_hd = 0U;
+    std::vector<float> cpu1_scales;
+    std::vector<std::int8_t> cpu1_min, cpu1_max;
+    require(target.extract_kv_page_perdim_box_cpu(
+                phys1, 37U, cpu1_hd, cpu1_scales, cpu1_min, cpu1_max),
+            "CPU partial-page perdim failed");
+    const std::size_t hpp = cpu1_scales.size();
+    const std::size_t dpp = cpu1_min.size();
+    for (std::size_t i = 0; i < hpp; ++i) {
+      require(std::abs(b_out.perdim_scales[hpp + i] - cpu1_scales[i]) <=
+                  1e-5F * std::max(1.0F, std::abs(cpu1_scales[i])),
+              "batched partial-page GPU vs CPU scale mismatch");
+    }
+    for (std::size_t i = 0; i < dpp; ++i) {
+      require(std::abs(int(b_out.perdim_kmin_i8[dpp + i]) - int(cpu1_min[i])) <=
+                      1 &&
+                  std::abs(int(b_out.perdim_kmax_i8[dpp + i]) -
+                           int(cpu1_max[i])) <= 1,
+              "batched partial-page GPU vs CPU kmin/kmax >1 LSB drift");
+    }
+    const auto cpu1_sb = target.extract_kv_page_summaries(phys1, 37U, false);
+    require(cpu1_sb.size() == hpp, "CPU partial-page subband count mismatch");
+    for (std::size_t h = 0; h < hpp; ++h) {
+      for (std::size_t sb = 0; sb < 8U; ++sb) {
+        const auto fp16_close = [](std::uint16_t a, std::uint16_t b) {
+          if ((a & 0x7FFFU) == 0U && (b & 0x7FFFU) == 0U) {
+            return true;
+          }
+          return std::abs(int(a) - int(b)) <= 1;
+        };
+        require(fp16_close(b_out.subband_summaries[hpp + h].subband_min_f16[sb],
+                           cpu1_sb[h].subband_min_f16[sb]) &&
+                    fp16_close(
+                        b_out.subband_summaries[hpp + h].subband_max_f16[sb],
+                        cpu1_sb[h].subband_max_f16[sb]),
+                "batched GPU vs CPU 8-subband fp16 summary >1 ULP mismatch on " +
+                    std::string(kv_dtype));
+      }
     }
 
     TailQueryVectors tq;

@@ -1146,9 +1146,12 @@ public:
         direct_cold.rope_scaling_mode = prog.effective_rope_scaling().mode;
         direct_cold.rope_yarn_factor =
             prog.effective_rope_scaling().effective_factor;
+        const bool tight_decoupled =
+            pool != nullptr && pool->is_physical_decoupled() &&
+            pool->free_pages() < 4U;
         archive_entry_to_nvme_async(std::move(direct_cold), prog,
                                     /*force_skip_ancestor_check=*/pin_entry,
-                                    /*sync_release=*/false);
+                                    /*sync_release=*/tight_decoupled);
         if (out_inserted) {
           *out_inserted = true;
         }

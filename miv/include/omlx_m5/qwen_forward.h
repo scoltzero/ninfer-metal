@@ -535,9 +535,31 @@ public:
   qsa_logical_page_scores() const noexcept;
   [[nodiscard]] std::vector<std::byte>
   read_kv_physical_page_all_layers(std::uint32_t physical_slot) const;
+  void gather_kv_physical_page_into(std::uint32_t physical_slot,
+                                    std::byte *dst,
+                                    std::size_t dst_bytes) const;
   void write_kv_physical_page_all_layers(std::uint32_t physical_slot,
                                          std::span<const std::byte> data);
   void refresh_kv_page_summaries_gpu(
+      std::span<const std::uint32_t> physical_slots,
+      std::span<const std::uint32_t> valid_tokens);
+  struct KvPageBatchOffloadSummaries {
+    std::uint32_t num_pages = 0;
+    std::uint32_t layer_count = 0;
+    std::uint32_t kv_heads = 0;
+    std::uint32_t head_dim = 0;
+    bool has_subband = false;
+    bool has_perdim = false;
+    // Flattened page-major: [num_pages][layer_count * kv_heads]
+    std::vector<KvAffine4PageSummary> subband_summaries;
+    // Flattened page-major: [num_pages][layer_count * kv_heads]
+    std::vector<float> perdim_scales;
+    // Flattened page-major: [num_pages][layer_count * kv_heads * head_dim]
+    std::vector<std::int8_t> perdim_kmin_i8;
+    std::vector<std::int8_t> perdim_kmax_i8;
+  };
+  [[nodiscard]] KvPageBatchOffloadSummaries
+  extract_kv_pages_offload_summaries_gpu(
       std::span<const std::uint32_t> physical_slots,
       std::span<const std::uint32_t> valid_tokens);
   [[nodiscard]] std::vector<KvAffine4PageSummary>
@@ -545,6 +567,11 @@ public:
                             std::uint32_t valid_tokens = 64U,
                             bool use_precomputed_affine4_summary = false) const;
   [[nodiscard]] bool extract_kv_page_perdim_box(
+      std::uint32_t physical_slot, std::uint32_t valid_tokens,
+      std::uint32_t &out_head_dim, std::vector<float> &out_scales,
+      std::vector<std::int8_t> &out_kmin_i8,
+      std::vector<std::int8_t> &out_kmax_i8) const;
+  [[nodiscard]] bool extract_kv_page_perdim_box_cpu(
       std::uint32_t physical_slot, std::uint32_t valid_tokens,
       std::uint32_t &out_head_dim, std::vector<float> &out_scales,
       std::vector<std::int8_t> &out_kmin_i8,

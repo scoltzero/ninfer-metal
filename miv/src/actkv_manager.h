@@ -153,6 +153,7 @@ public:
   void register_cold_page(ColdKvPageSummary summary);
   bool remove_cold_page(std::uint32_t original_rope_pos);
   bool remove_cold_page_by_slot(std::uint64_t nvme_slot_id);
+  void prune_cold_pages_from(std::uint32_t min_original_rope_pos);
   void clear_cold_pages();
   void record_recalled_pages(std::uint64_t count) noexcept {
     total_recalled_pages_ += count;

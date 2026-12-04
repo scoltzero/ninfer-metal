@@ -8,6 +8,9 @@
 #include "spec_controller.h"
 
 #include <algorithm>
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
 #include <array>
 #include <bit>
 #include <charconv>
@@ -2732,7 +2735,7 @@ public:
   }
 
   [[nodiscard]] SamplingContract effective_prefill_contract() const noexcept {
-    return (rolling_prefix_cache || cache_budget_bytes > 0ULL)
+    return (rolling_prefix_cache || prefix_cache.enabled())
                ? SamplingContract::LegacyRejectionV1
                : sampling_contract;
   }
@@ -3310,6 +3313,11 @@ public:
         owner_.harvest_cold_page_writes(slot_, true);
         std::scoped_lock lock(owner_.kv_accel_cold_mutex);
         owner_.slot_actkv_managers[slot_]->reset();
+      } else {
+        owner_.harvest_cold_page_writes(slot_, true);
+        std::scoped_lock lock(owner_.kv_accel_cold_mutex);
+        owner_.slot_actkv_managers[slot_]->prune_cold_pages_from(
+            static_cast<std::uint32_t>(offset_));
       }
     }
     if (draft()) {
@@ -3552,7 +3560,8 @@ public:
       return;
     }
     if (const auto *pool = program().kv_page_pool();
-        pool != nullptr && pool->has_evicted_history()) {
+        pool != nullptr && pool->is_physical_decoupled() &&
+        !owner_.prefix_cache.nvme_tier_active() && pool->free_pages() < 4U) {
       return;
     }
     try {
@@ -3750,7 +3759,8 @@ public:
     if (!owner_.prefix_cache.enabled() || is_hard_aborted())
       return false;
     if (const auto *pool = program().kv_page_pool();
-        pool != nullptr && pool->is_physical_decoupled())
+        pool != nullptr && pool->is_physical_decoupled() &&
+        !owner_.prefix_cache.nvme_tier_active() && pool->free_pages() < 4U)
       return false;
     const std::size_t pre_tail = pre_tail_anchor_offset();
     if (pre_tail == 0 || next_offset != pre_tail || matched_tokens_ >= pre_tail)
@@ -3760,9 +3770,21 @@ public:
     if (owner_.rolling_prefix_cache && !request_.pin_prefix &&
         request_.max_new_tokens > 1)
       return false;
+    if (owner_.prefix_cache.nvme_tier_active())
+      return true;
+    std::uint64_t est_pages = (std::uint64_t(pre_tail) + 63ULL) / 64ULL;
+    if (owner_.kv_accel_resolution.p1_actkv_enabled) {
+      const std::uint64_t hard_cap_pages =
+          (std::uint64_t(owner_.kv_accel_resolution.resolved_budget_tokens) +
+           std::uint64_t(owner_.kv_accel_resolution.resolved_reserve_tokens) +
+           63ULL) /
+          64ULL;
+      if (hard_cap_pages > 0ULL) {
+        est_pages = std::min<std::uint64_t>(est_pages, hard_cap_pages);
+      }
+    }
     const std::uint64_t est_kv =
-        ((std::uint64_t(pre_tail) + 63ULL) / 64ULL) *
-        program().kv_page_all_layers_bytes();
+        est_pages * program().kv_page_all_layers_bytes();
     return owner_.prefix_cache.budget_bytes() >=
            program().non_kv_checkpoint_bytes() + est_kv;
   }
@@ -3918,7 +3940,8 @@ public:
       return;
     }
     if (const auto *pool = program().kv_page_pool();
-        pool != nullptr && pool->has_evicted_history()) {
+        pool != nullptr && pool->is_physical_decoupled() &&
+        !owner_.prefix_cache.nvme_tier_active() && pool->free_pages() < 4U) {
       return;
     }
     const auto sub = std::span<const std::uint32_t>(prompt_).first(offset_);
@@ -4326,80 +4349,183 @@ public:
         // BEFORE compact_active_pages releases the physical slots back to pool.
         if (owner_.kv_accel_resolution.p2_page_recall_enabled &&
             owner_.nvme_tier != nullptr && owner_.nvme_tier->ready()) {
-          // Batch-refresh Affine4Group128 32 B/head summaries on GPU in one CB
-          // so host-side summary extraction is a pure memcpy (<1 ms for 900+
-          // pages instead of ~500 ms CPU dequant).
+          std::vector<std::uint32_t> evict_lps;
           std::vector<std::uint32_t> evict_phys_slots;
           std::vector<std::uint32_t> evict_valid_toks;
+          evict_lps.reserve(plan.evict_logical_pages.size());
           evict_phys_slots.reserve(plan.evict_logical_pages.size());
           evict_valid_toks.reserve(plan.evict_logical_pages.size());
           for (const std::uint32_t lp : plan.evict_logical_pages) {
             try {
-              evict_phys_slots.push_back(pool->physical_slot(lp));
+              const std::uint32_t phys = pool->physical_slot(lp);
               const auto &meta = pool->page_meta(lp);
+              evict_lps.push_back(lp);
+              evict_phys_slots.push_back(phys);
               evict_valid_toks.push_back(meta.token_count ? meta.token_count
                                                           : 64U);
             } catch (...) {
             }
           }
-          bool gpu_summaries_ready = false;
+
           if (!evict_phys_slots.empty()) {
+            // 1. Batched GPU extraction of BOTH 8-subband summaries AND int8
+            // per-dim Quest key bounding boxes across all evicted pages &
+            // layers in one CB (eliminates ~9B scalar CPU dequant ops).
+            QwenForward::KvPageBatchOffloadSummaries batch_sums;
             try {
-              program().refresh_kv_page_summaries_gpu(evict_phys_slots,
-                                                      evict_valid_toks);
-              gpu_summaries_ready = true;
+              batch_sums = program().extract_kv_pages_offload_summaries_gpu(
+                  evict_phys_slots, evict_valid_toks);
             } catch (...) {
-              gpu_summaries_ready = false;
+              batch_sums = {};
             }
-          }
-          for (const std::uint32_t lp : plan.evict_logical_pages) {
-            try {
-              const std::uint32_t phys = pool->physical_slot(lp);
-              const auto &meta = pool->page_meta(lp);
-              const std::uint32_t valid_tok =
-                  meta.token_count ? meta.token_count : 64U;
-              auto page_blob = program().read_kv_physical_page_all_layers(phys);
-              auto summaries = program().extract_kv_page_summaries(
-                  phys, valid_tok, gpu_summaries_ready);
-              ColdKvPageSummary cold_sum;
-              cold_sum.original_rope_pos = meta.original_rope_pos;
-              cold_sum.token_count = valid_tok;
-              cold_sum.action_span = meta.action_span;
-              cold_sum.last_lrfu_score = meta.lrfu_score;
+
+            const std::size_t evict_cnt = evict_phys_slots.size();
+            const std::uint64_t page_bytes_u64 =
+                program().kv_page_all_layers_bytes();
+            if (page_bytes_u64 > 0ULL &&
+                page_bytes_u64 <= std::numeric_limits<std::uint32_t>::max()) {
+              const auto page_bytes_u32 =
+                  static_cast<std::uint32_t>(page_bytes_u64);
               const auto kv_rope_mode = effective_session_kv_rope_mode();
-              cold_sum.rope_scaling_mode = kv_rope_mode;
-              cold_sum.rope_yarn_factor =
-                  session_rope_scaling_.effective_factor;
+              const double yarn_factor = session_rope_scaling_.effective_factor;
               const auto &adapter = program().kv_arch_adapter();
-              cold_sum.layer_count =
+              const auto n_evict_layers =
                   static_cast<std::uint32_t>(adapter.evictable_layers().size());
-              cold_sum.kv_heads =
-                  (cold_sum.layer_count > 0U && !summaries.empty())
-                      ? static_cast<std::uint32_t>(summaries.size() /
-                                                   cold_sum.layer_count)
-                      : 0U;
-              cold_sum.subband_minmax_f16.reserve(summaries.size() * 16U);
-              for (const auto &s : summaries) {
-                for (std::size_t sb = 0; sb < 8U; ++sb) {
-                  cold_sum.subband_minmax_f16.push_back(s.subband_min_f16[sb]);
+
+              struct PreparedOffloadItem {
+                ColdKvPageSummary summary;
+                NvmePreframedPageBuffer buffer;
+                std::uint32_t payload_crc = 0;
+                bool ok = false;
+              };
+              std::vector<PreparedOffloadItem> staged_items(evict_cnt);
+
+              auto prepare_one = [&](std::size_t idx) {
+                try {
+                  const std::uint32_t lp = evict_lps[idx];
+                  const std::uint32_t phys = evict_phys_slots[idx];
+                  const std::uint32_t valid_tok = evict_valid_toks[idx];
+                  const auto &meta = pool->page_meta(lp);
+
+                  NvmePreframedPageBuffer framed(page_bytes_u32);
+                  program().gather_kv_physical_page_into(
+                      phys, framed.payload_data(), page_bytes_u32);
+                  const std::uint32_t crc = NvmeKvTier::crc32(
+                      {framed.payload_data(), page_bytes_u32});
+
+                  ColdKvPageSummary cold_sum;
+                  cold_sum.original_rope_pos = meta.original_rope_pos;
+                  cold_sum.token_count = valid_tok;
+                  cold_sum.action_span = meta.action_span;
+                  cold_sum.last_lrfu_score = meta.lrfu_score;
+                  cold_sum.rope_scaling_mode = kv_rope_mode;
+                  cold_sum.rope_yarn_factor = yarn_factor;
+                  cold_sum.layer_count = n_evict_layers;
+
+                  if (batch_sums.has_subband && batch_sums.layer_count > 0U &&
+                      batch_sums.kv_heads > 0U) {
+                    const std::size_t heads_per_page =
+                        std::size_t(batch_sums.layer_count) *
+                        std::size_t(batch_sums.kv_heads);
+                    cold_sum.kv_heads = batch_sums.kv_heads;
+                    cold_sum.subband_minmax_f16.reserve(heads_per_page * 16U);
+                    const auto *s_ptr =
+                        batch_sums.subband_summaries.data() + idx * heads_per_page;
+                    for (std::size_t h = 0; h < heads_per_page; ++h) {
+                      for (std::size_t sb = 0; sb < 8U; ++sb) {
+                        cold_sum.subband_minmax_f16.push_back(
+                            s_ptr[h].subband_min_f16[sb]);
+                      }
+                      for (std::size_t sb = 0; sb < 8U; ++sb) {
+                        cold_sum.subband_minmax_f16.push_back(
+                            s_ptr[h].subband_max_f16[sb]);
+                      }
+                    }
+                  } else {
+                    auto summaries =
+                        program().extract_kv_page_summaries(phys, valid_tok, false);
+                    cold_sum.kv_heads =
+                        (cold_sum.layer_count > 0U && !summaries.empty())
+                            ? static_cast<std::uint32_t>(summaries.size() /
+                                                         cold_sum.layer_count)
+                            : 0U;
+                    cold_sum.subband_minmax_f16.reserve(summaries.size() * 16U);
+                    for (const auto &s : summaries) {
+                      for (std::size_t sb = 0; sb < 8U; ++sb) {
+                        cold_sum.subband_minmax_f16.push_back(s.subband_min_f16[sb]);
+                      }
+                      for (std::size_t sb = 0; sb < 8U; ++sb) {
+                        cold_sum.subband_minmax_f16.push_back(s.subband_max_f16[sb]);
+                      }
+                    }
+                  }
+
+                  if (batch_sums.has_perdim && batch_sums.head_dim > 0U) {
+                    const std::size_t heads_per_page =
+                        std::size_t(batch_sums.layer_count) *
+                        std::size_t(batch_sums.kv_heads);
+                    const std::size_t dims_per_page =
+                        heads_per_page * std::size_t(batch_sums.head_dim);
+                    cold_sum.perdim_head_dim = batch_sums.head_dim;
+                    cold_sum.perdim_scales.assign(
+                        batch_sums.perdim_scales.data() + idx * heads_per_page,
+                        batch_sums.perdim_scales.data() +
+                            (idx + 1U) * heads_per_page);
+                    cold_sum.perdim_kmin_i8.assign(
+                        batch_sums.perdim_kmin_i8.data() + idx * dims_per_page,
+                        batch_sums.perdim_kmin_i8.data() +
+                            (idx + 1U) * dims_per_page);
+                    cold_sum.perdim_kmax_i8.assign(
+                        batch_sums.perdim_kmax_i8.data() + idx * dims_per_page,
+                        batch_sums.perdim_kmax_i8.data() +
+                            (idx + 1U) * dims_per_page);
+                  } else {
+                    (void)program().extract_kv_page_perdim_box_cpu(
+                        phys, valid_tok, cold_sum.perdim_head_dim,
+                        cold_sum.perdim_scales, cold_sum.perdim_kmin_i8,
+                        cold_sum.perdim_kmax_i8);
+                  }
+
+                  staged_items[idx].summary = std::move(cold_sum);
+                  staged_items[idx].buffer = std::move(framed);
+                  staged_items[idx].payload_crc = crc;
+                  staged_items[idx].ok = true;
+                } catch (...) {
                 }
-                for (std::size_t sb = 0; sb < 8U; ++sb) {
-                  cold_sum.subband_minmax_f16.push_back(s.subband_max_f16[sb]);
+              };
+
+#if defined(__APPLE__)
+              if (evict_cnt >= 4U) {
+                auto *fn_ptr = &prepare_one;
+                dispatch_apply(
+                    evict_cnt,
+                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                    ^(std::size_t idx) { (*fn_ptr)(idx); });
+              } else {
+                for (std::size_t idx = 0; idx < evict_cnt; ++idx) {
+                  prepare_one(idx);
                 }
               }
-              (void)program().extract_kv_page_perdim_box(
-                  phys, valid_tok, cold_sum.perdim_head_dim,
-                  cold_sum.perdim_scales, cold_sum.perdim_kmin_i8,
-                  cold_sum.perdim_kmax_i8);
-              auto fut = owner_.nvme_tier->write_page_block_async(
-                  std::move(page_blob), kv_rope_mode,
-                  session_rope_scaling_.effective_factor);
-              owner_.slot_pending_cold_pages[slot_].push_back(
-                  NativeQwenState::PendingColdPageWrite{
-                      .summary = std::move(cold_sum),
-                      .handle_future = std::move(fut),
-                  });
-            } catch (...) {
+#else
+              for (std::size_t idx = 0; idx < evict_cnt; ++idx) {
+                prepare_one(idx);
+              }
+#endif
+
+              auto &pend_vec = owner_.slot_pending_cold_pages[slot_];
+              pend_vec.reserve(pend_vec.size() + evict_cnt);
+              for (auto &item : staged_items) {
+                if (!item.ok) {
+                  continue;
+                }
+                auto fut = owner_.nvme_tier->write_preframed_page_block_async(
+                    std::move(item.buffer), item.payload_crc, kv_rope_mode,
+                    yarn_factor);
+                pend_vec.push_back(NativeQwenState::PendingColdPageWrite{
+                    .summary = std::move(item.summary),
+                    .handle_future = std::move(fut),
+                });
+              }
             }
           }
         }
@@ -5289,13 +5415,20 @@ public:
               64U;
           const std::uint32_t chunk_pages_needed =
               pool->pages_needed_for_append(std::uint32_t(count));
+          const std::uint32_t free_slack =
+              (pool->free_pages() > chunk_pages_needed + 16U)
+                  ? (pool->free_pages() - chunk_pages_needed - 16U)
+                  : 0U;
+          const std::uint32_t stream_hysteresis = std::min<std::uint32_t>(
+              std::max<std::uint32_t>(256U, hard_cap_pages), free_slack);
+          const std::uint32_t stream_watermark =
+              hard_cap_pages + stream_hysteresis;
           const bool need_pre_evict =
               pool->active_pages() > 0U &&
               (!pool->can_append(std::uint32_t(count)) ||
                (pool->is_physical_decoupled() &&
                 pool->free_pages() < chunk_pages_needed + 2U) ||
-               (pool->active_pages() + chunk_pages_needed >
-                hard_cap_pages + 64U));
+               (pool->active_pages() + chunk_pages_needed > stream_watermark));
           if (need_pre_evict) {
             if (in_flight_prefill_.has_value() ||
                 in_flight_mtp_prime_.has_value()) {
@@ -5324,9 +5457,12 @@ public:
             }
           }
           if (pool->is_physical_decoupled() ||
-              pool->active_pages() + chunk_pages_needed * 2U > hard_cap_pages) {
+              pool->active_pages() + chunk_pages_needed * 2U >
+                  stream_watermark) {
             streaming_blocks_pipeline =
-                (pool->free_pages() < chunk_pages_needed * 2U + 4U);
+                (pool->free_pages() < chunk_pages_needed * 2U + 4U) ||
+                (pool->active_pages() + chunk_pages_needed * 2U >
+                 stream_watermark);
           }
         }
       }
@@ -5522,8 +5658,7 @@ public:
       if (offset_ == prompt_.size()) {
         if (!prefill_kv_boundary_done_ &&
             owner_.kv_accel_resolution.p1_actkv_enabled) {
-          if (const auto *pool = program().kv_page_pool();
-              pool != nullptr && pool->is_physical_decoupled()) {
+          if (const auto *pool = program().kv_page_pool(); pool != nullptr) {
             prefill_kv_boundary_done_ = true;
             maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillEnd);
           }
@@ -5544,7 +5679,15 @@ public:
                 prompt_.size() - offset_, std::size_t(uncontended_cap));
             const std::uint32_t next_pages =
                 pool->pages_needed_for_append(std::uint32_t(next_est));
-            if (pool->active_pages() > hard_cap_pages ||
+            const std::uint32_t free_slack =
+                (pool->free_pages() > next_pages + 16U)
+                    ? (pool->free_pages() - next_pages - 16U)
+                    : 0U;
+            const std::uint32_t stream_hysteresis = std::min<std::uint32_t>(
+                std::max<std::uint32_t>(256U, hard_cap_pages), free_slack);
+            const std::uint32_t stream_watermark =
+                hard_cap_pages + stream_hysteresis;
+            if (pool->active_pages() > stream_watermark ||
                 !pool->can_append(std::uint32_t(next_est)) ||
                 (pool->is_physical_decoupled() &&
                  pool->free_pages() < next_pages + 2U)) {

@@ -18,6 +18,9 @@
 #include "w4a8_nax.h"
 
 #include <algorithm>
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
 #include <array>
 #include <atomic>
 #include <bit>
@@ -721,10 +724,10 @@ public:
     kv_accel_decoupled_ = kv_accel_resolution_.p1_actkv_enabled;
     mla_paged_active_ =
         has_mla && kv_accel_resolution_.active && mla_paged_kernel_ready;
+    page_score_metallib_present_ = std::filesystem::is_regular_file(
+        libraries / "omlx_m5_attention_page_score.metallib");
     page_score_kernels_ready_ =
-        kv_accel_decoupled_ &&
-        std::filesystem::is_regular_file(
-            libraries / "omlx_m5_attention_page_score.metallib");
+        kv_accel_decoupled_ && page_score_metallib_present_;
     rope_scaling_config_ = prefill_options_.rope_scaling_config;
     check_rope_scaling_config(rope_scaling_config_);
     rope_yarn_enabled_ = (rope_scaling_config_.mode != RopeScalingMode::off);
@@ -20137,8 +20140,12 @@ public:
   U32 kv_tail_q_valid_rows_ = 0U;
   std::unique_ptr<MetalBuffer> kv_obs_page_lse_buf_;
   std::unique_ptr<MetalBuffer> kv_obs_global_lse_buf_;
-  std::unique_ptr<MetalBuffer> kv_summary_dirty_ids_buf_;
-  std::unique_ptr<MetalBuffer> kv_summary_dirty_valid_buf_;
+  mutable std::unique_ptr<MetalBuffer> kv_summary_dirty_ids_buf_;
+  mutable std::unique_ptr<MetalBuffer> kv_summary_dirty_valid_buf_;
+  mutable std::unique_ptr<MetalBuffer> kv_perdim_compact_sum_buf_;
+  mutable std::unique_ptr<MetalBuffer> kv_perdim_scales_buf_;
+  mutable std::unique_ptr<MetalBuffer> kv_perdim_kmin_buf_;
+  mutable std::unique_ptr<MetalBuffer> kv_perdim_kmax_buf_;
   mutable std::unique_ptr<MetalBuffer> kv_mla_obs_q_buf_;
   mutable std::unique_ptr<MetalBuffer> kv_mla_obs_q_rope_buf_;
   mutable std::unique_ptr<MetalBuffer> kv_mla_obs_q_abs_buf_;
@@ -20146,6 +20153,7 @@ public:
   KvAccelResolution kv_accel_resolution_{};
   bool kv_accel_decoupled_ = false;
   bool mla_paged_active_ = false;
+  bool page_score_metallib_present_ = false;
   bool page_score_kernels_ready_ = false;
   RopeScalingConfig rope_scaling_config_{};
   EffectiveRopeScaling active_rope_scaling_{};
@@ -24169,19 +24177,223 @@ void QwenForward::refresh_kv_page_summaries_gpu(
   }
 }
 
-std::vector<std::byte>
-QwenForward::read_kv_physical_page_all_layers(U32 physical_slot) const {
+QwenForward::KvPageBatchOffloadSummaries
+QwenForward::extract_kv_pages_offload_summaries_gpu(
+    std::span<const U32> physical_slots, std::span<const U32> valid_tokens) {
+  KvPageBatchOffloadSummaries out;
+  auto &p = *impl_;
+  if (!p.page_pool || physical_slots.empty()) {
+    return out;
+  }
+  const U32 num_pages = static_cast<U32>(physical_slots.size());
+  out.num_pages = num_pages;
+  const U32 max_phys = p.page_pool->physical_pages();
+  std::vector<U32> valid_vec(num_pages, 64U);
+  for (U32 i = 0U; i < num_pages; ++i) {
+    if (physical_slots[i] >= max_phys) {
+      throw std::out_of_range(
+          "KV physical_slot outside pool during GPU offload summary extract");
+    }
+    if (i < valid_tokens.size() && valid_tokens[i] > 0U) {
+      valid_vec[i] = std::min<U32>(valid_tokens[i], 64U);
+    }
+  }
+
+  const U32 n_layers = U32(p.config.full_attention_layers());
+  const U32 kvh = U32(p.config.num_key_value_heads);
+  const U32 hd = U32(p.config.head_dim);
+  const bool is_aff4 =
+      (p.kv_format_ == KvStorageFormat::Affine4Group128 &&
+       (hd == 128U || hd == 256U));
+  const bool is_bf16 =
+      (p.kv_format_ == KvStorageFormat::BFloat16 && hd > 0U && hd <= 512U);
+
+  if (n_layers > 0U && kvh > 0U && p.page_score_metallib_present_ &&
+      (is_aff4 || is_bf16)) {
+    const U64 heads_per_page = U64(n_layers) * U64(kvh);
+    const U64 dims_per_page = heads_per_page * U64(hd);
+    out.layer_count = n_layers;
+    out.kv_heads = kvh;
+    out.head_dim = hd;
+    out.has_subband = true;
+    out.has_perdim = true;
+    out.subband_summaries.resize(U64(num_pages) * heads_per_page);
+    out.perdim_scales.resize(U64(num_pages) * heads_per_page);
+    out.perdim_kmin_i8.resize(U64(num_pages) * dims_per_page);
+    out.perdim_kmax_i8.resize(U64(num_pages) * dims_per_page);
+
+    constexpr U32 kMaxBatchPages = 512U;
+    const U32 cap_pages = std::min<U32>(num_pages, kMaxBatchPages);
+    const U64 list_bytes = std::max<U64>(256ULL, mul(U64(cap_pages), 4ULL));
+    const U64 sum_bytes = std::max<U64>(
+        256ULL,
+        mul(U64(cap_pages) * heads_per_page, sizeof(KvAffine4PageSummary)));
+    const U64 scales_bytes =
+        std::max<U64>(256ULL, mul(U64(cap_pages) * heads_per_page, 4ULL));
+    const U64 kbox_bytes =
+        std::max<U64>(256ULL, U64(cap_pages) * dims_per_page);
+
+    auto ensure_buf = [&](std::unique_ptr<MetalBuffer> &buf, U64 need) {
+      if (!buf || buf->size() < need) {
+        buf = std::make_unique<MetalBuffer>(p.context.make_buffer(need));
+      }
+    };
+    ensure_buf(p.kv_summary_dirty_ids_buf_, list_bytes);
+    ensure_buf(p.kv_summary_dirty_valid_buf_, list_bytes);
+    ensure_buf(p.kv_perdim_compact_sum_buf_, sum_bytes);
+    ensure_buf(p.kv_perdim_scales_buf_, scales_bytes);
+    ensure_buf(p.kv_perdim_kmin_buf_, kbox_bytes);
+    ensure_buf(p.kv_perdim_kmax_buf_, kbox_bytes);
+
+    const char *kernel_name =
+        is_aff4 ? "omlx_m5_extract_kv_page_perdim_and_summary_affine4_g128"
+                : "omlx_m5_extract_kv_page_perdim_and_summary_bf16";
+    const U32 flags = kKvPerdimFlagWriteCompactSummary |
+                      (is_aff4 ? kKvPerdimFlagUpdateInlineSummary : 0U);
+
+    for (U32 base = 0U; base < num_pages; base += kMaxBatchPages) {
+      const U32 chunk_n = std::min<U32>(kMaxBatchPages, num_pages - base);
+      p.kv_summary_dirty_ids_buf_->write(
+          std::as_bytes(physical_slots.subspan(base, chunk_n)), 0);
+      p.kv_summary_dirty_valid_buf_->write(
+          std::as_bytes(std::span<const U32>(valid_vec).subspan(base, chunk_n)),
+          0);
+
+      const U64 chunk_list_b = mul(U64(chunk_n), 4ULL);
+      const U64 chunk_heads = U64(chunk_n) * heads_per_page;
+      const U64 chunk_dims = U64(chunk_n) * dims_per_page;
+      const Ref ids_ref{p.kv_summary_dirty_ids_buf_.get(), 0, chunk_list_b};
+      const Ref val_ref{p.kv_summary_dirty_valid_buf_.get(), 0, chunk_list_b};
+      const Ref sum_ref{p.kv_perdim_compact_sum_buf_.get(), 0,
+                        chunk_heads * sizeof(KvAffine4PageSummary)};
+      const Ref sc_ref{p.kv_perdim_scales_buf_.get(), 0, chunk_heads * 4ULL};
+      const Ref kmin_ref{p.kv_perdim_kmin_buf_.get(), 0, chunk_dims};
+      const Ref kmax_ref{p.kv_perdim_kmax_buf_.get(), 0, chunk_dims};
+
+      Encoder enc(p.context, p.libraries, 1U,
+                  "qwen.kv_offload_perdim" + p.plan_key_suffix());
+      U32 layer_idx = 0U;
+      for (const auto &blk : p.blocks) {
+        if (blk.type != LayerType::full_attention) {
+          continue;
+        }
+        KvPerdimBoxExtractParams kp{};
+        kp.key_value_heads = kvh;
+        kp.head_dim = hd;
+        kp.page_tokens = 64U;
+        kp.num_pages = chunk_n;
+        kp.num_layers = n_layers;
+        kp.layer_index = layer_idx++;
+        kp.flags = flags;
+        kp.reserved = 0U;
+        auto &d = enc.emit("attention_page_score", kernel_name,
+                           {.width = 256U, .height = U64(chunk_n) * U64(kvh)},
+                           {.width = 256U},
+                           {blk.state0, ids_ref, val_ref, sum_ref, sc_ref,
+                            kmin_ref, kmax_ref});
+        enc.dynamic(d, 7, Impl::pod_bytes(kp));
+      }
+      auto prof = enc.finish();
+      const std::array calls{
+          MetalCommandInvocation{.plan = &prof.plan,
+                                 .bindings = prof.bindings,
+                                 .parameters = &prof.parameters}};
+      static_cast<void>(p.context.execute_batch(calls));
+
+      const auto sum_view =
+          p.kv_perdim_compact_sum_buf_->view(0, sum_ref.bytes);
+      const auto sc_view = p.kv_perdim_scales_buf_->view(0, sc_ref.bytes);
+      const auto kmin_view = p.kv_perdim_kmin_buf_->view(0, kmin_ref.bytes);
+      const auto kmax_view = p.kv_perdim_kmax_buf_->view(0, kmax_ref.bytes);
+      std::memcpy(out.subband_summaries.data() + U64(base) * heads_per_page,
+                  sum_view.data(), sum_ref.bytes);
+      std::memcpy(out.perdim_scales.data() + U64(base) * heads_per_page,
+                  sc_view.data(), sc_ref.bytes);
+      std::memcpy(out.perdim_kmin_i8.data() + U64(base) * dims_per_page,
+                  kmin_view.data(), kmin_ref.bytes);
+      std::memcpy(out.perdim_kmax_i8.data() + U64(base) * dims_per_page,
+                  kmax_view.data(), kmax_ref.bytes);
+    }
+    return out;
+  }
+
+  // Fallback for MLA-only or non-standard head_dim (>512).
+  if (n_layers > 0U && kvh > 0U && hd > 0U) {
+    const U64 heads_per_page = U64(n_layers) * U64(kvh);
+    const U64 dims_per_page = heads_per_page * U64(hd);
+    out.layer_count = n_layers;
+    out.kv_heads = kvh;
+    out.head_dim = hd;
+    out.subband_summaries.reserve(U64(num_pages) * heads_per_page);
+    for (U32 i = 0U; i < num_pages; ++i) {
+      auto sums = extract_kv_page_summaries(physical_slots[i], valid_vec[i], false);
+      out.subband_summaries.insert(out.subband_summaries.end(), sums.begin(),
+                                   sums.end());
+    }
+    out.has_subband =
+        (out.subband_summaries.size() == U64(num_pages) * heads_per_page);
+    if (hd <= 512U) {
+      out.perdim_scales.resize(U64(num_pages) * heads_per_page);
+      out.perdim_kmin_i8.resize(U64(num_pages) * dims_per_page);
+      out.perdim_kmax_i8.resize(U64(num_pages) * dims_per_page);
+      bool all_ok = true;
+      for (U32 i = 0U; i < num_pages; ++i) {
+        U32 pd_hd = 0U;
+        std::vector<float> sc;
+        std::vector<std::int8_t> mn, mx;
+        if (!extract_kv_page_perdim_box_cpu(physical_slots[i], valid_vec[i],
+                                            pd_hd, sc, mn, mx)) {
+          all_ok = false;
+          break;
+        }
+        std::memcpy(out.perdim_scales.data() + U64(i) * heads_per_page,
+                    sc.data(), heads_per_page * 4ULL);
+        std::memcpy(out.perdim_kmin_i8.data() + U64(i) * dims_per_page,
+                    mn.data(), dims_per_page);
+        std::memcpy(out.perdim_kmax_i8.data() + U64(i) * dims_per_page,
+                    mx.data(), dims_per_page);
+      }
+      out.has_perdim = all_ok;
+    }
+    return out;
+  }
+
+  if (p.mla_paged_active_ && p.config.mla_attention_layers() > 0 &&
+      p.mla_latent > 0U) {
+    const U32 mla_layers = U32(p.config.mla_attention_layers());
+    out.layer_count = mla_layers;
+    out.kv_heads = 1U;
+    out.subband_summaries.reserve(U64(num_pages) * U64(mla_layers));
+    for (U32 i = 0U; i < num_pages; ++i) {
+      auto sums = extract_kv_page_summaries(physical_slots[i], valid_vec[i], false);
+      out.subband_summaries.insert(out.subband_summaries.end(), sums.begin(),
+                                   sums.end());
+    }
+    out.has_subband =
+        (out.subband_summaries.size() == U64(num_pages) * U64(mla_layers));
+  }
+  return out;
+}
+
+void QwenForward::gather_kv_physical_page_into(U32 physical_slot,
+                                               std::byte *dst,
+                                               std::size_t dst_bytes) const {
   const auto &p = *impl_;
   if (!p.page_pool) {
-    return {};
+    if (dst_bytes != 0U) {
+      throw std::logic_error("QwenForward has no KV page pool");
+    }
+    return;
   }
   if (physical_slot >= p.page_pool->physical_pages()) {
     throw std::out_of_range("KV physical_slot outside pool");
   }
   const U64 total_bytes = kv_page_all_layers_bytes();
-  std::vector<std::byte> out(total_bytes);
-  if (total_bytes == 0ULL) {
-    return out;
+  if (dst_bytes != total_bytes) {
+    throw std::invalid_argument("KV gather destination buffer size mismatch");
+  }
+  if (total_bytes == 0ULL || dst == nullptr) {
+    return;
   }
   const U64 full_plane_bytes =
       (p.config.full_attention_layers() > 0)
@@ -24203,17 +24415,33 @@ QwenForward::read_kv_physical_page_all_layers(U32 physical_slot) const {
           blk.state0.buffer->view(blk.state0.offset + off, full_plane_bytes);
       const auto v_span =
           blk.state1.buffer->view(blk.state1.offset + off, full_plane_bytes);
-      std::memcpy(out.data() + cursor, k_span.data(), full_plane_bytes);
+      std::memcpy(dst + cursor, k_span.data(), full_plane_bytes);
       cursor += full_plane_bytes;
-      std::memcpy(out.data() + cursor, v_span.data(), full_plane_bytes);
+      std::memcpy(dst + cursor, v_span.data(), full_plane_bytes);
       cursor += full_plane_bytes;
     } else if (blk.type == LayerType::mla_attention) {
       const U64 off = U64(physical_slot) * mla_plane_bytes;
       const auto lat_span =
           blk.state0.buffer->view(blk.state0.offset + off, mla_plane_bytes);
-      std::memcpy(out.data() + cursor, lat_span.data(), mla_plane_bytes);
+      std::memcpy(dst + cursor, lat_span.data(), mla_plane_bytes);
       cursor += mla_plane_bytes;
     }
+  }
+}
+
+std::vector<std::byte>
+QwenForward::read_kv_physical_page_all_layers(U32 physical_slot) const {
+  const auto &p = *impl_;
+  if (!p.page_pool) {
+    return {};
+  }
+  if (physical_slot >= p.page_pool->physical_pages()) {
+    throw std::out_of_range("KV physical_slot outside pool");
+  }
+  const U64 total_bytes = kv_page_all_layers_bytes();
+  std::vector<std::byte> out(total_bytes);
+  if (total_bytes > 0ULL) {
+    gather_kv_physical_page_into(physical_slot, out.data(), total_bytes);
   }
   return out;
 }
@@ -24405,6 +24633,44 @@ QwenForward::extract_kv_page_summaries(
 }
 
 bool QwenForward::extract_kv_page_perdim_box(
+    U32 physical_slot, U32 valid_tokens, U32 &out_head_dim,
+    std::vector<float> &out_scales, std::vector<std::int8_t> &out_kmin_i8,
+    std::vector<std::int8_t> &out_kmax_i8) const {
+  out_head_dim = 0U;
+  out_scales.clear();
+  out_kmin_i8.clear();
+  out_kmax_i8.clear();
+  const auto &p = *impl_;
+  if (!p.page_pool || physical_slot >= p.page_pool->physical_pages() ||
+      p.config.full_attention_layers() <= 0) {
+    return false;
+  }
+  const U32 hd = U32(p.config.head_dim);
+  const U32 kvh = U32(p.config.num_key_value_heads);
+  const bool gpu_eligible =
+      p.page_score_metallib_present_ && kvh > 0U &&
+      ((p.kv_format_ == KvStorageFormat::Affine4Group128 &&
+        (hd == 128U || hd == 256U)) ||
+       (p.kv_format_ == KvStorageFormat::BFloat16 && hd > 0U && hd <= 512U));
+  if (gpu_eligible) {
+    const std::array<U32, 1> slots{physical_slot};
+    const std::array<U32, 1> vtoks{std::clamp<U32>(valid_tokens, 1U, 64U)};
+    auto batch = const_cast<QwenForward *>(this)
+                     ->extract_kv_pages_offload_summaries_gpu(slots, vtoks);
+    if (batch.has_perdim) {
+      out_head_dim = batch.head_dim;
+      out_scales = std::move(batch.perdim_scales);
+      out_kmin_i8 = std::move(batch.perdim_kmin_i8);
+      out_kmax_i8 = std::move(batch.perdim_kmax_i8);
+      return true;
+    }
+  }
+  return extract_kv_page_perdim_box_cpu(physical_slot, valid_tokens,
+                                        out_head_dim, out_scales, out_kmin_i8,
+                                        out_kmax_i8);
+}
+
+bool QwenForward::extract_kv_page_perdim_box_cpu(
     U32 physical_slot, U32 valid_tokens, U32 &out_head_dim,
     std::vector<float> &out_scales, std::vector<std::int8_t> &out_kmin_i8,
     std::vector<std::int8_t> &out_kmax_i8) const {
@@ -24932,13 +25198,33 @@ std::vector<std::byte> QwenForward::read_kv_pages_blob(
   if (physical_slots.empty() || page_b == 0ULL) {
     return {};
   }
-  std::vector<std::byte> blob(mul(U64(physical_slots.size()), page_b));
-  for (std::size_t i = 0; i < physical_slots.size(); ++i) {
-    const auto pg = read_kv_physical_page_all_layers(physical_slots[i]);
-    if (pg.size() != page_b) {
-      throw std::logic_error("KV page size mismatch during session archive");
+  const auto *pool = impl_->page_pool.get();
+  if (!pool) {
+    return {};
+  }
+  const U32 max_phys = pool->physical_pages();
+  for (U32 s : physical_slots) {
+    if (s >= max_phys) {
+      throw std::out_of_range("KV physical_slot outside pool");
     }
-    std::memcpy(blob.data() + U64(i) * page_b, pg.data(), page_b);
+  }
+  std::vector<std::byte> blob(mul(U64(physical_slots.size()), page_b));
+#if defined(__APPLE__)
+  if (physical_slots.size() >= 4U) {
+    std::byte *dst_base = blob.data();
+    const U32 *slots_ptr = physical_slots.data();
+    dispatch_apply(physical_slots.size(),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                   ^(std::size_t i) {
+                     gather_kv_physical_page_into(
+                         slots_ptr[i], dst_base + U64(i) * page_b, page_b);
+                   });
+    return blob;
+  }
+#endif
+  for (std::size_t i = 0; i < physical_slots.size(); ++i) {
+    gather_kv_physical_page_into(physical_slots[i], blob.data() + U64(i) * page_b,
+                                 page_b);
   }
   return blob;
 }

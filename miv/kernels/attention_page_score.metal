@@ -82,6 +82,21 @@ struct KvAffine4SummaryRefreshParams {
   uint reserved;
 };
 
+constant constexpr uint kPerdimFlagUpdateInlineSummary = 1u << 0;
+constant constexpr uint kPerdimFlagWriteCompactSummary = 1u << 1;
+
+// 32 B = 8 x uint32
+struct KvPerdimBoxExtractParams {
+  uint key_value_heads;
+  uint head_dim;
+  uint page_tokens;
+  uint num_pages;
+  uint num_layers;
+  uint layer_index;
+  uint flags;
+  uint reserved;
+};
+
 // 36 B = 9 x uint32 (dynamic ICB words: tokens = word 5, start_pos = word 6)
 struct TailQueryRingCaptureParams {
   uint query_heads;
@@ -1013,6 +1028,274 @@ kernel void omlx_m5_refresh_kv_page_summary_affine4_g128(
   refresh_plane(cache_key, write_compact);
   if (refresh_val) {
     refresh_plane(cache_value, false);
+  }
+}
+
+// ============================================================================
+// 7b. Batched GPU Per-Dimension Quest Key Bounding-Box + 8-Subband Summary
+//     Extraction for Evicted Cold KV Pages (Affine4Group128 & BF16).
+//     Outputs page-major contiguous arrays `[num_pages][num_layers][kv_heads]`
+//     so host offload performs a single memcpy with zero CPU dequantization.
+//     Launch: grid = {256, num_pages * key_value_heads}, tptg = {256}
+// ============================================================================
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_extract_kv_page_perdim_and_summary_affine4_g128(
+    device uchar *cache_key [[buffer(0)]],
+    device const uint *page_ids [[buffer(1)]],
+    device const uint *dirty_valid_tokens [[buffer(2)]],
+    device KvAffine4PageSummary *compact_key_summaries [[buffer(3)]],
+    device float *out_scales [[buffer(4)]],
+    device char *out_kmin_i8 [[buffer(5)]],
+    device char *out_kmax_i8 [[buffer(6)]],
+    constant KvPerdimBoxExtractParams &params [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (params.key_value_heads == 0u || params.page_tokens == 0u ||
+      params.num_layers == 0u || params.layer_index >= params.num_layers ||
+      (params.head_dim != 256u && params.head_dim != 128u)) {
+    return;
+  }
+  const uint kvh = tg.y % params.key_value_heads;
+  const uint rel_page = tg.y / params.key_value_heads;
+  if (rel_page >= params.num_pages) {
+    return;
+  }
+
+  threadgroup float sg_abs_max[8];
+
+  const uint phys_page = page_ids[rel_page];
+  const uint raw_valid = dirty_valid_tokens[rel_page];
+  const uint valid = (raw_valid == 0u) ? params.page_tokens
+                                       : min(params.page_tokens, raw_valid);
+
+  const ulong page_bytes = affine4_page_byte_stride(
+      params.page_tokens, params.key_value_heads, params.head_dim);
+  const ulong head_code_bytes =
+      ulong(params.page_tokens) * ulong(params.head_dim / 2u);
+  const ulong all_codes_bytes =
+      ulong(params.key_value_heads) * head_code_bytes;
+  const ulong all_meta_bytes =
+      ulong(params.key_value_heads) * ulong(params.page_tokens) * 16ul;
+
+  device uchar *page_ptr = cache_key + ulong(phys_page) * page_bytes;
+  device const uchar *codes_head = page_ptr + ulong(kvh) * head_code_bytes;
+  device const KvAffine4VecMeta *meta_head =
+      reinterpret_cast<device const KvAffine4VecMeta *>(page_ptr +
+                                                        all_codes_bytes) +
+      ulong(kvh) * params.page_tokens;
+
+  const bool active_dim = (tid < params.head_dim);
+  float lo = 65504.0f;
+  float hi = -65504.0f;
+  if (active_dim) {
+    const uint g = tid >> 7u;
+    const uint dim_in_g = tid & 127u;
+    const uint byte_in_vec = dim_in_g >> 1u;
+    const uint nib_shift = (dim_in_g & 1u) * 4u;
+    for (uint w = 0u; w < valid; ++w) {
+      const uchar packed =
+          codes_head[(ulong(g) * ulong(params.page_tokens) + ulong(w)) * 64ul +
+                     byte_in_vec];
+      const float q = float((uint(packed) >> nib_shift) & 0xFu);
+      const float val =
+          fma(q, float(meta_head[w].scale[g]), float(meta_head[w].zero[g]));
+      lo = min(lo, val);
+      hi = max(hi, val);
+    }
+  }
+
+  const ulong head_flat =
+      (ulong(rel_page) * ulong(params.num_layers) + ulong(params.layer_index)) *
+          ulong(params.key_value_heads) +
+      ulong(kvh);
+
+  const bool update_inline =
+      (params.flags & kPerdimFlagUpdateInlineSummary) != 0u;
+  const bool write_compact =
+      (params.flags & kPerdimFlagWriteCompactSummary) != 0u;
+  if (update_inline || write_compact) {
+    device KvAffine4PageSummary *inline_sum =
+        reinterpret_cast<device KvAffine4PageSummary *>(
+            page_ptr + all_codes_bytes + all_meta_bytes) +
+        ulong(kvh);
+    device KvAffine4PageSummary *compact_sum =
+        compact_key_summaries + head_flat;
+    if (params.head_dim == 256u) {
+      const float sb_min = (valid > 0u) ? simd_min(lo) : 0.0f;
+      const float sb_max = (valid > 0u) ? simd_max(hi) : 0.0f;
+      if (lane == 0u) {
+        const half hmin = half(clamp(sb_min, -65504.0f, 65504.0f));
+        const half hmax = half(clamp(sb_max, -65504.0f, 65504.0f));
+        if (update_inline) {
+          inline_sum->subband_min[sg] = hmin;
+          inline_sum->subband_max[sg] = hmax;
+        }
+        if (write_compact) {
+          compact_sum->subband_min[sg] = hmin;
+          compact_sum->subband_max[sg] = hmax;
+        }
+      }
+    } else if (sg < 4u) {
+      float h_lo = lo;
+      float h_hi = hi;
+      for (ushort off = 8u; off > 0u; off >>= 1u) {
+        h_lo = min(h_lo, simd_shuffle_xor(h_lo, off));
+        h_hi = max(h_hi, simd_shuffle_xor(h_hi, off));
+      }
+      if ((lane & 15u) == 0u) {
+        const uint sb = sg * 2u + (lane >> 4u);
+        const float sb_min = (valid > 0u) ? h_lo : 0.0f;
+        const float sb_max = (valid > 0u) ? h_hi : 0.0f;
+        const half hmin = half(clamp(sb_min, -65504.0f, 65504.0f));
+        const half hmax = half(clamp(sb_max, -65504.0f, 65504.0f));
+        if (update_inline) {
+          inline_sum->subband_min[sb] = hmin;
+          inline_sum->subband_max[sb] = hmax;
+        }
+        if (write_compact) {
+          compact_sum->subband_min[sb] = hmin;
+          compact_sum->subband_max[sb] = hmax;
+        }
+      }
+    }
+  }
+
+  const float my_abs =
+      (active_dim && valid > 0u) ? max(fabs(lo), fabs(hi)) : 0.0f;
+  const float warp_abs = simd_max(my_abs);
+  if (lane == 0u) {
+    sg_abs_max[sg] = warp_abs;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float abs_max = 0.0f;
+  for (uint s = 0u; s < 8u; ++s) {
+    abs_max = max(abs_max, sg_abs_max[s]);
+  }
+  const float scale = (abs_max > 1e-8f) ? (abs_max / 127.0f) : 1.0f;
+  const float inv_scale = 1.0f / scale;
+  if (tid == 0u) {
+    out_scales[head_flat] = scale;
+  }
+  if (active_dim) {
+    const ulong dim_idx = head_flat * ulong(params.head_dim) + ulong(tid);
+    const float qlo =
+        (valid > 0u) ? clamp(floor(lo * inv_scale), -127.0f, 127.0f) : 0.0f;
+    const float qhi =
+        (valid > 0u) ? clamp(ceil(hi * inv_scale), -127.0f, 127.0f) : 0.0f;
+    out_kmin_i8[dim_idx] = char(int(qlo));
+    out_kmax_i8[dim_idx] = char(int(qhi));
+  }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_extract_kv_page_perdim_and_summary_bf16(
+    device const bfloat *cache_key [[buffer(0)]],
+    device const uint *page_ids [[buffer(1)]],
+    device const uint *dirty_valid_tokens [[buffer(2)]],
+    device KvAffine4PageSummary *compact_key_summaries [[buffer(3)]],
+    device float *out_scales [[buffer(4)]],
+    device char *out_kmin_i8 [[buffer(5)]],
+    device char *out_kmax_i8 [[buffer(6)]],
+    constant KvPerdimBoxExtractParams &params [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (params.key_value_heads == 0u || params.page_tokens == 0u ||
+      params.num_layers == 0u || params.layer_index >= params.num_layers ||
+      params.head_dim == 0u || params.head_dim > 512u) {
+    return;
+  }
+  const uint kvh = tg.y % params.key_value_heads;
+  const uint rel_page = tg.y / params.key_value_heads;
+  if (rel_page >= params.num_pages) {
+    return;
+  }
+
+  threadgroup float tg_lo[512];
+  threadgroup float tg_hi[512];
+  threadgroup float sg_abs_max[8];
+
+  const uint phys_page = page_ids[rel_page];
+  const uint raw_valid = dirty_valid_tokens[rel_page];
+  const uint valid = (raw_valid == 0u) ? params.page_tokens
+                                       : min(params.page_tokens, raw_valid);
+
+  const ulong kv_w = ulong(params.key_value_heads) * ulong(params.head_dim);
+  const ulong page_elems = ulong(params.page_tokens) * kv_w;
+  device const bfloat *page_ptr =
+      cache_key + ulong(phys_page) * page_elems + ulong(kvh) * params.head_dim;
+
+  float my_abs = 0.0f;
+  for (uint d = tid; d < params.head_dim; d += 256u) {
+    float lo = 65504.0f;
+    float hi = -65504.0f;
+    for (uint w = 0u; w < valid; ++w) {
+      const float v = float(page_ptr[ulong(w) * kv_w + ulong(d)]);
+      lo = min(lo, v);
+      hi = max(hi, v);
+    }
+    tg_lo[d] = lo;
+    tg_hi[d] = hi;
+    if (valid > 0u) {
+      my_abs = max(my_abs, max(fabs(lo), fabs(hi)));
+    }
+  }
+  const float warp_abs = simd_max(my_abs);
+  if (lane == 0u) {
+    sg_abs_max[sg] = warp_abs;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const ulong head_flat =
+      (ulong(rel_page) * ulong(params.num_layers) + ulong(params.layer_index)) *
+          ulong(params.key_value_heads) +
+      ulong(kvh);
+
+  if ((params.flags & kPerdimFlagWriteCompactSummary) != 0u) {
+    const uint sb_width = max(1u, params.head_dim / 8u);
+    const uint d_begin = sg * sb_width;
+    const uint d_end = min(params.head_dim, d_begin + sb_width);
+    float sb_lo = 65504.0f;
+    float sb_hi = -65504.0f;
+    for (uint d = d_begin + lane; d < d_end; d += 32u) {
+      sb_lo = min(sb_lo, tg_lo[d]);
+      sb_hi = max(sb_hi, tg_hi[d]);
+    }
+    const float red_lo =
+        (valid > 0u && d_begin < d_end) ? simd_min(sb_lo) : 65504.0f;
+    const float red_hi =
+        (valid > 0u && d_begin < d_end) ? simd_max(sb_hi) : -65504.0f;
+    if (lane == 0u) {
+      compact_key_summaries[head_flat].subband_min[sg] =
+          half(clamp(red_lo, -65504.0f, 65504.0f));
+      compact_key_summaries[head_flat].subband_max[sg] =
+          half(clamp(red_hi, -65504.0f, 65504.0f));
+    }
+  }
+
+  float abs_max = 0.0f;
+  for (uint s = 0u; s < 8u; ++s) {
+    abs_max = max(abs_max, sg_abs_max[s]);
+  }
+  const float scale = (abs_max > 1e-8f) ? (abs_max / 127.0f) : 1.0f;
+  const float inv_scale = 1.0f / scale;
+  if (tid == 0u) {
+    out_scales[head_flat] = scale;
+  }
+  for (uint d = tid; d < params.head_dim; d += 256u) {
+    const ulong dim_idx = head_flat * ulong(params.head_dim) + ulong(d);
+    const float lo = tg_lo[d];
+    const float hi = tg_hi[d];
+    const float qlo =
+        (valid > 0u) ? clamp(floor(lo * inv_scale), -127.0f, 127.0f) : 0.0f;
+    const float qhi =
+        (valid > 0u) ? clamp(ceil(hi * inv_scale), -127.0f, 127.0f) : 0.0f;
+    out_kmin_i8[dim_idx] = char(int(qlo));
+    out_kmax_i8[dim_idx] = char(int(qhi));
   }
 }
 

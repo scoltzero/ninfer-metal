@@ -303,6 +303,22 @@ struct KvAffine4SummaryRefreshParams {
 };
 static_assert(sizeof(KvAffine4SummaryRefreshParams) == 32);
 
+constexpr std::uint32_t kKvPerdimFlagUpdateInlineSummary = 1U << 0;
+constexpr std::uint32_t kKvPerdimFlagWriteCompactSummary = 1U << 1;
+
+// Matches `KvPerdimBoxExtractParams` in `attention_page_score.metal`.
+struct KvPerdimBoxExtractParams {
+  std::uint32_t key_value_heads = 0;
+  std::uint32_t head_dim = 0;
+  std::uint32_t page_tokens = 64;
+  std::uint32_t num_pages = 0;
+  std::uint32_t num_layers = 0;
+  std::uint32_t layer_index = 0;
+  std::uint32_t flags = 0;
+  std::uint32_t reserved = 0;
+};
+static_assert(sizeof(KvPerdimBoxExtractParams) == 32);
+
 // Matches `TailQueryRingCaptureParams` in `attention_page_score.metal`.
 struct TailQueryRingCaptureParams {
   std::uint32_t query_heads = 0;

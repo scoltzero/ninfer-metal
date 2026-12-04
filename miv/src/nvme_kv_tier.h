@@ -27,7 +27,7 @@ struct NvmeKvTierConfig {
   // from the first written page block (4 KiB aligned).
   std::uint32_t page_block_bytes = 0;
   // Number of background async I/O worker threads.
-  std::uint32_t io_threads = 2;
+  std::uint32_t io_threads = 4;
   // When false (default), shutdown deletes this instance's files cleanly so no
   // orphans remain on disk. When true, session checkpoints persist as
   // content-addressed `psess_<scoped_key>.kvsc` files indexed by atomic
@@ -131,6 +131,45 @@ struct NvmeKvTierStats {
   std::uint64_t persisted_sessions_loaded = 0;
 };
 
+// Uninitialized 4 KiB-aligned pre-framed page buffer (`[64 B header][payload][pad]`)
+// enabling parallel multi-core UMA gather + hardware CRC32 + zero-copy `pwrite`
+// without std::vector zero-initialization or secondary staging allocations.
+class NvmePreframedPageBuffer final {
+public:
+  static constexpr std::size_t kHeaderBytes = 64;
+  static constexpr std::size_t kAlignment = 4096;
+
+  NvmePreframedPageBuffer() noexcept = default;
+  explicit NvmePreframedPageBuffer(std::uint32_t payload_bytes);
+  ~NvmePreframedPageBuffer();
+
+  NvmePreframedPageBuffer(NvmePreframedPageBuffer &&other) noexcept;
+  NvmePreframedPageBuffer &operator=(NvmePreframedPageBuffer &&other) noexcept;
+  NvmePreframedPageBuffer(const NvmePreframedPageBuffer &) = delete;
+  NvmePreframedPageBuffer &operator=(const NvmePreframedPageBuffer &) = delete;
+
+  [[nodiscard]] bool valid() const noexcept { return data_ != nullptr; }
+  [[nodiscard]] std::byte *raw_data() noexcept { return data_; }
+  [[nodiscard]] const std::byte *raw_data() const noexcept { return data_; }
+  [[nodiscard]] std::byte *payload_data() noexcept {
+    return data_ ? (data_ + kHeaderBytes) : nullptr;
+  }
+  [[nodiscard]] const std::byte *payload_data() const noexcept {
+    return data_ ? (data_ + kHeaderBytes) : nullptr;
+  }
+  [[nodiscard]] std::uint32_t payload_bytes() const noexcept {
+    return payload_bytes_;
+  }
+  [[nodiscard]] std::size_t framed_bytes() const noexcept {
+    return framed_bytes_;
+  }
+
+private:
+  std::byte *data_ = nullptr;
+  std::uint32_t payload_bytes_ = 0;
+  std::size_t framed_bytes_ = 0;
+};
+
 // UMA-native 2-tier KV virtualization store (UMA MTLStorageModeShared <-> NVMe
 // SSD; STRICTLY NO VRAM <-> HostRAM tier).
 // Uses 4 KiB-aligned binary layouts, POSIX pread/pwrite with macOS F_NOCACHE,
@@ -198,6 +237,11 @@ public:
   write_page_block_async(std::vector<std::byte> data,
                          RopeScalingMode rope_mode = RopeScalingMode::off,
                          double rope_yarn_factor = 1.0);
+  [[nodiscard]] std::future<NvmePageHandle>
+  write_preframed_page_block_async(
+      NvmePreframedPageBuffer buffer, std::uint32_t payload_crc32,
+      RopeScalingMode rope_mode = RopeScalingMode::off,
+      double rope_yarn_factor = 1.0);
 
   // Reads directly into caller-owned UMA span `dst` (must be >= handle.byte_size).
   // When `expected_rope_mode` is set, strictly rejects handles/blocks from any

@@ -573,6 +573,12 @@ bool ActKvLiteManager::remove_cold_page_by_slot(U64 nvme_slot_id) {
   return true;
 }
 
+void ActKvLiteManager::prune_cold_pages_from(U32 min_original_rope_pos) {
+  std::erase_if(cold_pages_, [&](const ColdKvPageSummary &s) {
+    return s.original_rope_pos >= min_original_rope_pos;
+  });
+}
+
 void ActKvLiteManager::clear_cold_pages() { cold_pages_.clear(); }
 
 float ActKvLiteManager::f16_bits_to_float(std::uint16_t bits) noexcept {

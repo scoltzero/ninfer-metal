@@ -1660,6 +1660,138 @@ public:
     return handle;
   }
 
+  NvmePageHandle write_preframed_page_block_impl(
+      NvmePreframedPageBuffer &buf, U32 payload_crc, RopeScalingMode rope_mode,
+      double rope_yarn_factor) {
+    static_assert(sizeof(PageBlockDiskHeader) ==
+                  NvmePreframedPageBuffer::kHeaderBytes);
+    if (!buf.valid() || buf.payload_bytes() == 0U) {
+      return NvmePageHandle{};
+    }
+
+    const U32 payload_size = buf.payload_bytes();
+    const U64 expected_stride =
+        align_up(sizeof(PageBlockDiskHeader) + U64(payload_size), kAlign);
+    if (buf.framed_bytes() != expected_stride) {
+      return write_page_block_impl({buf.payload_data(), payload_size},
+                                   rope_mode, rope_yarn_factor);
+    }
+
+    U64 slot_id = NvmePageHandle::kInvalidSlot;
+    U64 generation = 0;
+    U64 offset = 0;
+    U64 stride = 0;
+    int fd = -1;
+    std::vector<U64> evicted_slots;
+    std::vector<std::filesystem::path> unlink_paths;
+
+    const U32 mode_u32 = static_cast<U32>(rope_mode);
+    const U64 tier_hash = rope_scaling_tier_hash(rope_mode, rope_yarn_factor);
+
+    {
+      std::scoped_lock lock(state_mutex);
+      if (!ready || page_fd < 0) {
+        return NvmePageHandle{};
+      }
+      if (slot_stride_bytes == 0ULL) {
+        slot_stride_bytes = expected_stride;
+      } else if (expected_stride != slot_stride_bytes) {
+        // Fallback if custom fixed page_block_bytes differs from expected_stride.
+      }
+      stride = slot_stride_bytes;
+      if (stride != expected_stride) {
+        // Unlock and reuse padded staging path.
+        fd = -2;
+      } else {
+        if (!evict_lru_for_bytes_locked(stride, evicted_slots, unlink_paths)) {
+          return NvmePageHandle{};
+        }
+        if (!free_page_slots.empty()) {
+          slot_id = free_page_slots.back();
+          free_page_slots.pop_back();
+          auto &entry = page_slots[static_cast<std::size_t>(slot_id)];
+          ++entry.generation;
+          generation = entry.generation;
+          offset = slot_id * stride;
+          entry.byte_offset = offset;
+        } else {
+          slot_id = static_cast<U64>(page_slots.size());
+          generation = 1ULL;
+          offset = slot_id * stride;
+          PageSlotEntry entry;
+          entry.slot_id = slot_id;
+          entry.generation = generation;
+          entry.byte_offset = offset;
+          page_slots.push_back(entry);
+        }
+        auto &entry = page_slots[static_cast<std::size_t>(slot_id)];
+        entry.occupied = true;
+        entry.payload_bytes = payload_size;
+        entry.crc32 = payload_crc;
+        entry.rope_scaling_mode = mode_u32;
+        entry.rope_tier_hash = tier_hash;
+        entry.disk_bytes = stride;
+        entry.last_access_tick = ++clock_tick;
+        page_used_bytes += stride;
+        ++active_page_blocks;
+        fd = page_fd;
+      }
+    }
+
+    if (fd == -2) {
+      return write_page_block_impl({buf.payload_data(), payload_size},
+                                   rope_mode, rope_yarn_factor);
+    }
+
+    post_eviction_cleanup(evicted_slots, unlink_paths);
+
+    PageBlockDiskHeader hdr;
+    hdr.magic = kPageMagic;
+    hdr.version = kPageFormatVersion;
+    hdr.slot_id = slot_id;
+    hdr.generation = generation;
+    hdr.payload_bytes = payload_size;
+    hdr.payload_crc32 = payload_crc;
+    hdr.rope_scaling_mode = mode_u32;
+    hdr.rope_tier_hash = tier_hash;
+    hdr.header_crc32 = compute_page_header_crc(hdr);
+    std::memcpy(buf.raw_data(), &hdr, sizeof(hdr));
+
+    const bool ok = pwrite_all(fd, buf.raw_data(), static_cast<std::size_t>(stride),
+                               static_cast<off_t>(offset));
+    if (!ok) {
+      std::scoped_lock lock(state_mutex);
+      if (slot_id < page_slots.size()) {
+        auto &entry = page_slots[static_cast<std::size_t>(slot_id)];
+        if (entry.occupied && entry.generation == generation) {
+          entry.occupied = false;
+          ++entry.generation;
+          page_used_bytes -= std::min(page_used_bytes, entry.disk_bytes);
+          entry.disk_bytes = 0ULL;
+          if (active_page_blocks > 0ULL) {
+            --active_page_blocks;
+          }
+          free_page_slots.push_back(slot_id);
+        }
+      }
+      return NvmePageHandle{};
+    }
+
+    {
+      std::scoped_lock lock(state_mutex);
+      total_bytes_written += stride;
+    }
+
+    NvmePageHandle handle;
+    handle.slot_id = slot_id;
+    handle.generation = generation;
+    handle.byte_offset = offset;
+    handle.byte_size = payload_size;
+    handle.crc32 = payload_crc;
+    handle.rope_tier_hash = tier_hash;
+    return handle;
+  }
+
   bool read_page_block_impl(const NvmePageHandle &handle,
                             std::span<std::byte> dst,
                             std::optional<RopeScalingMode> expected_rope_mode,
@@ -2283,6 +2415,55 @@ NvmePageHandle NvmeKvTier::write_page_block(std::span<const std::byte> data,
   return impl_->write_page_block_impl(data, rope_mode, rope_yarn_factor);
 }
 
+NvmePreframedPageBuffer::NvmePreframedPageBuffer(std::uint32_t payload_bytes)
+    : payload_bytes_(payload_bytes) {
+  if (payload_bytes > 0U) {
+    const std::size_t used = kHeaderBytes + static_cast<std::size_t>(payload_bytes);
+    const std::size_t alloc_bytes =
+        static_cast<std::size_t>(align_up(used, kAlignment));
+    void *ptr = nullptr;
+    if (::posix_memalign(&ptr, kAlignment, alloc_bytes) != 0 || ptr == nullptr) {
+      throw std::bad_alloc();
+    }
+    data_ = static_cast<std::byte *>(ptr);
+    framed_bytes_ = alloc_bytes;
+    if (alloc_bytes > used) {
+      std::memset(data_ + used, 0, alloc_bytes - used);
+    }
+  }
+}
+
+NvmePreframedPageBuffer::~NvmePreframedPageBuffer() {
+  if (data_ != nullptr) {
+    std::free(data_);
+  }
+}
+
+NvmePreframedPageBuffer::NvmePreframedPageBuffer(
+    NvmePreframedPageBuffer &&other) noexcept
+    : data_(other.data_), payload_bytes_(other.payload_bytes_),
+      framed_bytes_(other.framed_bytes_) {
+  other.data_ = nullptr;
+  other.payload_bytes_ = 0;
+  other.framed_bytes_ = 0;
+}
+
+NvmePreframedPageBuffer &
+NvmePreframedPageBuffer::operator=(NvmePreframedPageBuffer &&other) noexcept {
+  if (this != &other) {
+    if (data_ != nullptr) {
+      std::free(data_);
+    }
+    data_ = other.data_;
+    payload_bytes_ = other.payload_bytes_;
+    framed_bytes_ = other.framed_bytes_;
+    other.data_ = nullptr;
+    other.payload_bytes_ = 0;
+    other.framed_bytes_ = 0;
+  }
+  return *this;
+}
+
 std::future<NvmePageHandle>
 NvmeKvTier::write_page_block_async(std::vector<std::byte> data,
                                    RopeScalingMode rope_mode,
@@ -2297,6 +2478,27 @@ NvmeKvTier::write_page_block_async(std::vector<std::byte> data,
                        rope_yarn_factor, p = promise]() mutable {
         p->set_value(
             impl_->write_page_block_impl(buf, rope_mode, rope_yarn_factor));
+      })) {
+    promise->set_value(NvmePageHandle{});
+  }
+  return future;
+}
+
+std::future<NvmePageHandle> NvmeKvTier::write_preframed_page_block_async(
+    NvmePreframedPageBuffer buffer, std::uint32_t payload_crc32,
+    RopeScalingMode rope_mode, double rope_yarn_factor) {
+  auto promise = std::make_shared<std::promise<NvmePageHandle>>();
+  auto future = promise->get_future();
+  if (!ready() || !buffer.valid()) {
+    promise->set_value(NvmePageHandle{});
+    return future;
+  }
+  auto holder =
+      std::make_shared<NvmePreframedPageBuffer>(std::move(buffer));
+  if (!impl_->enqueue([this, holder, payload_crc32, rope_mode,
+                       rope_yarn_factor, p = promise]() mutable {
+        p->set_value(impl_->write_preframed_page_block_impl(
+            *holder, payload_crc32, rope_mode, rope_yarn_factor));
       })) {
     promise->set_value(NvmePageHandle{});
   }
