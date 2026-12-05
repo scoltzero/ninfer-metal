@@ -1,0 +1,2902 @@
+#[cfg(test)]
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::{borrow::Cow, sync::Arc, time::Duration};
+
+use dashmap::DashMap;
+use llm_tokenizer::cache::{cache_activity_stats, CacheActivityStats};
+use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
+use once_cell::sync::Lazy;
+use smg_external_router::metrics::Metrics as RouterMetrics;
+pub use smg_external_router::metrics::{
+    bool_to_static_str, intern_model_label, intern_tool_label, metrics_labels, STREAMING_FALSE,
+    STREAMING_TRUE,
+};
+
+// Interned strings are never freed; only intern low-cardinality, server-controlled
+// labels (model IDs, worker URLs, normalized paths), never user-controlled input.
+
+/// Global string interner for metric labels.
+/// Uses DashMap for lock-free concurrent access.
+static STRING_INTERNER: Lazy<DashMap<String, Arc<str>>> = Lazy::new(DashMap::new);
+
+/// Intern a string, returning a cheaply-cloneable Arc<str>.
+///
+/// This function is designed for high-throughput scenarios where the same
+/// strings (model IDs, worker URLs) appear repeatedly. The first call allocates,
+/// subsequent calls just clone the Arc (very cheap - just a ref count increment).
+pub(crate) fn intern_string(s: &str) -> Arc<str> {
+    // Fast path: check if already interned
+    if let Some(entry) = STRING_INTERNER.get(s) {
+        return Arc::clone(entry.value());
+    }
+
+    // Slow path: intern the string
+    // Use entry API to avoid TOCTOU race
+    STRING_INTERNER
+        .entry(s.to_string())
+        .or_insert_with(|| Arc::from(s))
+        .clone()
+}
+
+#[cfg(test)]
+pub(crate) fn interner_size() -> usize {
+    STRING_INTERNER.len()
+}
+
+// =============================================================================
+// STATIC STRING CONSTANTS
+// =============================================================================
+
+/// Static lookup table for common HTTP status codes to avoid allocations.
+/// Returns a static string for known codes, or None for unknown codes.
+#[inline]
+pub fn status_code_to_static_str(code: u16) -> Option<&'static str> {
+    // Using a match with explicit arms is faster than a lookup table for this size
+    match code {
+        200 => Some("200"),
+        201 => Some("201"),
+        204 => Some("204"),
+        400 => Some("400"),
+        401 => Some("401"),
+        403 => Some("403"),
+        404 => Some("404"),
+        408 => Some("408"),
+        422 => Some("422"),
+        429 => Some("429"),
+        500 => Some("500"),
+        502 => Some("502"),
+        503 => Some("503"),
+        504 => Some("504"),
+        _ => None,
+    }
+}
+
+/// Static HTTP method strings to avoid allocations on every request.
+pub(crate) mod http_methods {
+    pub const GET: &str = "GET";
+    pub const POST: &str = "POST";
+    pub const PUT: &str = "PUT";
+    pub const DELETE: &str = "DELETE";
+    pub const PATCH: &str = "PATCH";
+    pub const HEAD: &str = "HEAD";
+    pub const OPTIONS: &str = "OPTIONS";
+}
+
+/// Convert HTTP method to static string. Returns the method as-is for unknown methods.
+#[inline]
+pub fn method_to_static_str(method: &str) -> &'static str {
+    match method {
+        "GET" => http_methods::GET,
+        "POST" => http_methods::POST,
+        "PUT" => http_methods::PUT,
+        "DELETE" => http_methods::DELETE,
+        "PATCH" => http_methods::PATCH,
+        "HEAD" => http_methods::HEAD,
+        "OPTIONS" => http_methods::OPTIONS,
+        _ => "OTHER",
+    }
+}
+
+/// Get status code as Cow - static for common codes, allocated for rare ones.
+#[inline]
+pub fn status_code_to_cow(code: u16) -> Cow<'static, str> {
+    match status_code_to_static_str(code) {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(code.to_string()),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PrometheusConfig {
+    pub port: u16,
+    pub host: String,
+    pub duration_buckets: Option<Vec<f64>>,
+}
+
+impl Default for PrometheusConfig {
+    fn default() -> Self {
+        Self {
+            port: 29000,
+            host: "0.0.0.0".to_string(),
+            duration_buckets: None,
+        }
+    }
+}
+
+/// Upkeep interval for histogram maintenance. Must match the value passed to
+/// `PrometheusBuilder::upkeep_timeout()` in `start_prometheus`.
+pub(crate) const UPKEEP_INTERVAL_SECS: u64 = 5 * 60;
+
+/// Histogram buckets for `smg_cache_aware_match_ratio`. The ratio is
+/// dimensionless (matched/input, 0..1), so it takes deciles instead of the
+/// duration buckets; `le="0"` isolates requests with no cached prefix at all.
+pub(crate) const CACHE_AWARE_MATCH_RATIO_BUCKETS: &[f64] =
+    &[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+
+/// Histogram buckets for `smg_kv_index_lookup_seconds` and
+/// `smg_kv_event_apply_seconds`: a lookup takes microseconds and a batch
+/// apply tens of microseconds, below the request-latency buckets' first
+/// edge, so these double from half a microsecond to a quarter of a second.
+pub(crate) const KV_INDEX_MICRO_BUCKETS: &[f64] = &[
+    0.000_000_5,
+    0.000_001,
+    0.000_002,
+    0.000_004,
+    0.000_008,
+    0.000_016,
+    0.000_032,
+    0.000_064,
+    0.000_128,
+    0.000_256,
+    0.000_512,
+    0.001_024,
+    0.002_048,
+    0.004_096,
+    0.008_192,
+    0.016_384,
+    0.065_536,
+    0.262_144,
+];
+
+/// Marks jemalloc as the final artifact's Rust global allocator.
+///
+/// Call this before [`start_prometheus`] only from a binary or extension that
+/// declares `tikv_jemallocator::Jemalloc` with `#[global_allocator]`. Keeping
+/// this registration at the artifact boundary prevents `smg` rlib consumers
+/// that use the system allocator from publishing statistics for an unused
+/// linked jemalloc instance.
+pub fn register_jemalloc_as_global_allocator() {
+    #[cfg(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    ))]
+    allocator_stats::register_global_allocator();
+}
+
+pub(crate) fn init_metrics() {
+    describe_counter!("smg_tokenizer_cache_lookups_total", "Tokenizer cache lookups by layer and result; L1 includes inputs without cacheable boundaries and excludes L0 hits");
+    describe_counter!(
+        "smg_tokenizer_cache_evictions_total",
+        "Tokenizer cache entries removed for capacity; excludes clear, drop and replacement"
+    );
+    describe_counter!("smg_tokenizer_cache_reused_bytes_total", "UTF-8 input bytes served by tokenizer cache hits: whole inputs for L0, matched prefixes for L1; not memory usage");
+
+    #[cfg(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    ))]
+    allocator_stats::describe();
+
+    // Layer 1: HTTP metrics
+    describe_counter!(
+        "smg_http_requests_total",
+        "Total HTTP requests by method and path"
+    );
+    describe_histogram!(
+        "smg_http_request_duration_seconds",
+        "HTTP request duration by method and path"
+    );
+    describe_gauge!(
+        "smg_http_inflight_request_age_count",
+        "In-flight HTTP requests per age bucket (gt < age <= le, non-cumulative)"
+    );
+    describe_counter!(
+        "smg_http_responses_total",
+        "Total HTTP responses by path, status_code and error_code"
+    );
+    describe_gauge!(
+        "smg_http_connections_active",
+        "Currently active HTTP connections"
+    );
+    describe_counter!(
+        "smg_http_rate_limit_total",
+        "Rate limiting decisions by result (allowed/rejected)"
+    );
+    describe_gauge!(
+        "smg_admission_queue_depth",
+        "Requests currently parked in the admission queue"
+    );
+    describe_counter!(
+        "smg_admission_queue_rejected_total",
+        "Requests rejected at admission by reason (full/timeout)"
+    );
+    describe_gauge!(
+        "smg_admission_inflight",
+        "Requests currently holding an admission token"
+    );
+
+    // Layer 2: Router metrics
+    describe_counter!(
+        "smg_router_requests_total",
+        "Total routed requests by router_type, backend_type, connection_mode, model, endpoint, streaming"
+    );
+    describe_histogram!(
+        "smg_router_request_duration_seconds",
+        "Router request duration by router_type, backend_type, connection_mode, model, endpoint"
+    );
+    describe_counter!(
+        "smg_router_request_errors_total",
+        "Router errors by router_type, backend_type, connection_mode, model, endpoint, error_type"
+    );
+    describe_histogram!(
+        "smg_router_stage_duration_seconds",
+        "Pipeline stage duration by router_type and stage (gRPC only)"
+    );
+    describe_counter!(
+        "smg_router_upstream_responses_total",
+        "Upstream backend HTTP responses by router_type, status_code, error_code"
+    );
+    describe_counter!(
+        "smg_router_request_buffers_released_early_bytes_total",
+        "Serialized size of request buffers freed at dispatch instead of response completion (retries disabled)"
+    );
+    describe_counter!(
+        "smg_router_request_body_path_total",
+        "Per-request body-path decisions by path (streamed/buffered) and dominant reason"
+    );
+
+    // Layer 2: Router inference metrics (gRPC only)
+    describe_histogram!(
+        "smg_router_ttft_seconds",
+        "Time to first token by router_type, backend_type, model, endpoint (gRPC only)"
+    );
+    describe_histogram!(
+        "smg_router_tpot_seconds",
+        "Time per output token by router_type, backend_type, model, endpoint (gRPC only)"
+    );
+    describe_counter!(
+        "smg_router_tokens_total",
+        "Total tokens processed by router_type, backend_type, model, endpoint, token_type (gRPC only)"
+    );
+    describe_histogram!(
+        "smg_router_generation_duration_seconds",
+        "Total generation time by router_type, backend_type, model, endpoint (gRPC only)"
+    );
+
+    // Layer 2: PD disaggregation metrics (signals only SMG can measure — it is the
+    // only component that observes both the prefill and decode legs of a request).
+    describe_histogram!(
+        "smg_pd_prefill_duration_seconds",
+        "Prefill-leg RPC duration by backend_type, model, runtime"
+    );
+    describe_histogram!(
+        "smg_pd_kv_transfer_duration_seconds",
+        "KV-transfer window (prefill drain to decode send) by backend_type, model, runtime (vLLM sequential PD)"
+    );
+    describe_histogram!(
+        "smg_pd_ttft_seconds",
+        "Honest end-to-end TTFT (prefill start to first decode token) by backend_type, model, runtime"
+    );
+    describe_counter!(
+        "smg_pd_kv_connector_mode_total",
+        "KV connector mode decisions by mode (mooncake/nixl/moriio/passthrough)"
+    );
+    describe_counter!(
+        "smg_pd_bootstrap_failures_total",
+        "PD bootstrap injection failures"
+    );
+    describe_counter!(
+        "smg_pd_kv_transfer_failures_total",
+        "PD KV-transfer failures (missing connector params at decode handoff)"
+    );
+    describe_gauge!(
+        "smg_pd_prefill_admission_inflight",
+        "Prefill requests admitted by SMG per worker"
+    );
+    describe_gauge!(
+        "smg_pd_prefill_admission_queued",
+        "Requests waiting in the SMG Prefill admission queue"
+    );
+    describe_histogram!(
+        "smg_pd_prefill_admission_wait_seconds",
+        "Time spent waiting in the SMG Prefill admission queue"
+    );
+    describe_counter!(
+        "smg_pd_prefill_admission_rejections_total",
+        "Prefill admission rejections by reason"
+    );
+
+    // Layer 3: Worker metrics
+    describe_gauge!(
+        "smg_worker_pool_size",
+        "Current worker pool size by worker_type, connection_mode, model"
+    );
+    describe_gauge!(
+        "smg_worker_connections_active",
+        "Active connections to workers by worker_type, connection_mode"
+    );
+    describe_gauge!(
+        "smg_worker_requests_active",
+        "Currently running requests per worker"
+    );
+    describe_gauge!(
+        "smg_worker_health",
+        "Worker health status (1=healthy, 0=unhealthy)"
+    );
+    describe_gauge!(
+        "smg_worker_http2",
+        "Whether the router speaks HTTP/2 to the worker (1=HTTP/2, 0=HTTP/1.1)"
+    );
+    describe_counter!(
+        "smg_worker_health_checks_total",
+        "Health check results by worker_type and result"
+    );
+    describe_counter!(
+        "smg_worker_selection_total",
+        "Worker selection events by worker_type, connection_mode, model, policy"
+    );
+    describe_counter!(
+        "smg_worker_errors_total",
+        "Worker-level errors by worker_type, connection_mode, error_type"
+    );
+    describe_counter!(
+        "smg_kv_event_subscription_failures_total",
+        "KV event subscription task failures by worker and reason \
+         (panic, join_error, intern_failed)"
+    );
+    describe_counter!(
+        "smg_kv_event_subscriptions_total",
+        "KV event streams connected, by worker; a reconnect counts again"
+    );
+    describe_counter!(
+        "smg_kv_event_batches_total",
+        "KV event batches by worker and disposition (applied, stale, tail_overflow, snapshot)"
+    );
+    describe_counter!(
+        "smg_engine_load_polls_total",
+        "Load-monitor tick decisions by worker and mode: poll (no pushed load record on file), \
+         fallback (pushed records older than the tick interval), skipped_fresh_push (the \
+         worker's KV-event stream pushed its load within the interval; no GetLoads RPC)"
+    );
+    describe_counter!(
+        "smg_kv_event_gaps_total",
+        "KV event sequence gaps by worker and outcome (replay_requested, \
+         unrecovered_kept, unrecovered_cleared)"
+    );
+    describe_counter!(
+        "smg_kv_event_missed_batches_total",
+        "KV event batches the publisher skipped and could not replay, by worker"
+    );
+    describe_counter!(
+        "smg_kv_event_resyncs_total",
+        "KV event rank resyncs by worker and reason (out_of_range, data_loss, \
+         publisher_restart, gap_cleared, snapshot)"
+    );
+    describe_histogram!(
+        "smg_kv_event_lag_seconds",
+        "Age of a KV event batch when applied: now minus the publisher timestamp, by worker"
+    );
+    describe_counter!(
+        "smg_kv_event_parentless_stores_total",
+        "Stores whose parent block the index did not hold for the worker, placed as a \
+         new chain from the root instead (a parent evicted, dropped, or cleared), by worker"
+    );
+    describe_counter!(
+        "smg_kv_event_parentless_blocks_total",
+        "Blocks of the parent-less stores, by worker"
+    );
+    describe_counter!(
+        "smg_kv_event_blocks_total",
+        "Blocks named by applied KV events, by worker and op (stored, removed)"
+    );
+    describe_histogram!(
+        "smg_kv_event_apply_seconds",
+        "Time to apply one KV event batch to the index, by worker"
+    );
+    describe_histogram!(
+        "smg_kv_index_lookup_seconds",
+        "Time of one KV index lookup (overlap scoring of a request's block hashes) \
+         in cache-aware routing, by index kind (positional, chain)"
+    );
+    describe_gauge!(
+        "smg_kv_event_degraded_ranks",
+        "KV event ranks whose index may be stale after an unreplayed gap, by worker"
+    );
+    describe_gauge!(
+        "smg_kv_event_tail_depth",
+        "Live KV event batches held while a snapshot resync is in flight, by worker"
+    );
+    describe_gauge!(
+        "smg_log_dropped_lines",
+        "Log lines the lossy writer queue dropped since the process started, by sink \
+         (stdout, file)"
+    );
+    describe_gauge!(
+        "smg_kv_index_memberships",
+        "Blocks the KV index holds across a model's workers (a block two workers hold \
+         counts twice), by model; published every 30 s"
+    );
+    describe_gauge!(
+        "smg_kv_index_entries",
+        "Distinct entries in the KV index, by model: (position, content hash) pairs in \
+         the positional indexer, distinct blocks on a chain in the chain index"
+    );
+    describe_gauge!(
+        "smg_kv_index_runs_live",
+        "Runs linked in the chain index, by model (blocks_live over runs_live is the \
+         mean run length; a falling ratio under steady traffic is fragmentation)"
+    );
+    describe_gauge!(
+        "smg_kv_index_blocks_live",
+        "Content hashes held by the chain index's live runs, by model"
+    );
+    describe_gauge!(
+        "smg_kv_index_arena_bytes",
+        "Bytes the chain index's word arena has handed out (hash arrays, child tables, \
+         free lists included), by model"
+    );
+    describe_gauge!(
+        "smg_kv_index_arena_free_bytes",
+        "Bytes of the chain index's word arena sitting in free lists, by model"
+    );
+    describe_gauge!(
+        "smg_kv_index_slab_bytes",
+        "Bytes the chain index's run slab holds from the allocator, by model"
+    );
+    describe_gauge!(
+        "smg_kv_index_moved_hashes",
+        "Stores that moved a held engine hash to another place in the chain index \
+         (cumulative), by model"
+    );
+    describe_gauge!(
+        "smg_kv_index_engine_conflicts",
+        "Stored blocks whose engine hash differed from the one the chain index holds for \
+         the block, a fleet whose engines do not name content alike (cumulative), by model"
+    );
+    describe_gauge!(
+        "smg_kv_index_blocks",
+        "Blocks the positional index holds for a worker, as the index counts them; \
+         set when a KV event batch is applied, when the worker's state is reset \
+         and when the worker is removed"
+    );
+    describe_gauge!(
+        "smg_workers_overloaded",
+        "Workers currently flagged overloaded and excluded from routing, by model"
+    );
+    describe_gauge!(
+        "smg_worker_stalled",
+        "Liveness veto on a worker: 1 while routing skips it, by worker and reason"
+    );
+    describe_counter!(
+        "smg_worker_stall_transitions_total",
+        "Times the liveness veto was set on a worker, by worker and reason"
+    );
+    describe_counter!(
+        "smg_worker_overload_shed_total",
+        "Requests shed because every worker for the model is overloaded, by stage \
+         (selection, dispatch)"
+    );
+    describe_counter!(
+        "smg_worker_overload_fallback_total",
+        "Requests routed to the least-loaded worker because every worker for the model is \
+         overloaded and shedding is off, by stage"
+    );
+    describe_counter!(
+        "smg_worker_liveness_fallback_total",
+        "Requests routed to the least-loaded ready worker because every worker for the model \
+         is vetoed and the ready ones are vetoed by the liveness tracker, by stage"
+    );
+    describe_gauge!(
+        "smg_manual_policy_cache_entries",
+        "Number of routing entries in manual policy cache"
+    );
+    describe_gauge!(
+        "smg_cache_tree_chars",
+        "Cache-aware string tree cached characters by model (summed across tenants)"
+    );
+    describe_gauge!(
+        "smg_cache_tree_tokens",
+        "Cache-aware token tree cached tokens by model (summed across tenants)"
+    );
+    describe_gauge!(
+        "smg_cache_tree_tenants",
+        "Cache-aware tree tenant count by model and tree (string/token)"
+    );
+    describe_gauge!(
+        "smg_cache_placement_entries",
+        "Cache-aware hash-index placement entries by model (keys with a live holder)"
+    );
+    describe_counter!(
+        "smg_cache_aware_policy_branch_total",
+        "Cache-aware tree-mode selection branch (tree_match, spill, expected_wait_fallback, \
+         first_healthy_fallback)"
+    );
+    describe_counter!(
+        "smg_policy_inflight_reconciled_total",
+        "Policy bookings released at the per-poll in-flight reconciliation because their \
+         completion never arrived, by policy"
+    );
+    describe_histogram!(
+        "smg_cache_aware_match_ratio",
+        "Cache-aware tree-mode best prefix match ratio per request (matched/input, 0..1)"
+    );
+
+    // Layer 3: Worker resilience metrics (circuit breaker)
+    describe_gauge!(
+        "smg_worker_cb_state",
+        "Circuit breaker state per worker (0=closed, 1=open, 2=half_open)"
+    );
+    describe_counter!(
+        "smg_worker_cb_transitions_total",
+        "Circuit breaker state transitions by worker, from, to"
+    );
+    describe_counter!(
+        "smg_worker_cb_outcomes_total",
+        "Circuit breaker outcomes by worker and outcome (success/failure)"
+    );
+    describe_gauge!(
+        "smg_worker_cb_consecutive_failures",
+        "Current consecutive failure count per worker"
+    );
+    describe_gauge!(
+        "smg_worker_cb_consecutive_successes",
+        "Current consecutive success count per worker"
+    );
+
+    // Layer 3: Worker resilience metrics (retry)
+    describe_counter!(
+        "smg_worker_retries_total",
+        "Total retry attempts by worker_type and endpoint"
+    );
+    describe_counter!(
+        "smg_worker_retries_exhausted_total",
+        "Requests that exhausted all retries by worker_type and endpoint"
+    );
+    describe_histogram!(
+        "smg_worker_retry_backoff_seconds",
+        "Retry backoff duration by attempt number"
+    );
+
+    // Layer 3: Engine load re-export (from the GetLoads poll loop)
+    describe_gauge!(
+        "smg_engine_running_requests",
+        "Engine-reported running requests by worker, model, dp_rank"
+    );
+    describe_gauge!(
+        "smg_engine_waiting_requests",
+        "Engine-reported waiting requests by worker, model, dp_rank"
+    );
+    describe_gauge!(
+        "smg_engine_token_usage",
+        "Engine-reported KV token usage ratio (0.0-1.0) by worker, model, dp_rank"
+    );
+    describe_gauge!(
+        "smg_engine_gen_throughput",
+        "Engine-reported generation throughput (tokens/s) by worker, model, dp_rank"
+    );
+    describe_gauge!(
+        "smg_engine_cache_hit_rate",
+        "Engine-reported prefix cache hit rate (0.0-1.0) by worker, model, dp_rank"
+    );
+    describe_gauge!(
+        "smg_engine_pd_kv_transfer_latency_ms",
+        "Engine-reported PD KV transfer latency (ms) by worker, role, dp_rank"
+    );
+    describe_gauge!(
+        "smg_engine_pd_kv_transfer_speed_gb_s",
+        "Engine-reported PD KV transfer speed (GB/s) by worker, role, dp_rank"
+    );
+    describe_gauge!(
+        "smg_engine_pd_prefill_queue_reqs",
+        "Engine-reported PD prefill queue depth by worker, role, dp_rank"
+    );
+    describe_gauge!(
+        "smg_engine_pd_decode_queue_reqs",
+        "Engine-reported PD decode queue depth by worker, role, dp_rank"
+    );
+
+    // Layer 4: Discovery metrics
+    describe_counter!(
+        "smg_discovery_registrations_total",
+        "Worker registration attempts by source and result"
+    );
+    describe_counter!(
+        "smg_discovery_deregistrations_total",
+        "Worker deregistration events by source and reason"
+    );
+    describe_histogram!(
+        "smg_discovery_sync_duration_seconds",
+        "Discovery sync duration by source"
+    );
+    describe_gauge!(
+        "smg_discovery_workers_discovered",
+        "Workers known via discovery by source"
+    );
+
+    // Layer 5: MCP metrics
+    describe_counter!(
+        "smg_mcp_tool_calls_total",
+        "Total MCP tool invocations by model, tool_name, result"
+    );
+    describe_histogram!(
+        "smg_mcp_tool_duration_seconds",
+        "MCP tool execution duration by model, tool_name"
+    );
+    describe_gauge!("smg_mcp_servers_active", "Active MCP server connections");
+    describe_counter!(
+        "smg_mcp_tool_iterations_total",
+        "Tool loop iterations in Responses API by model"
+    );
+
+    // Layer 6: Database metrics
+    describe_counter!(
+        "smg_db_operations_total",
+        "Total database operations by storage_type, operation, result"
+    );
+    describe_histogram!(
+        "smg_db_operation_duration_seconds",
+        "Database operation duration by storage_type, operation"
+    );
+    describe_gauge!(
+        "smg_db_connections_active",
+        "Active database connections by storage_type"
+    );
+    describe_counter!("smg_db_items_stored", "Total items stored by storage_type");
+
+    // Multimodal tensor transport (shm vs inline), labeled by runtime.
+    describe_counter!(
+        "smg_mm_tensors_total",
+        "Multimodal tensors sent, by runtime and transport path (shm/inline)"
+    );
+    describe_counter!(
+        "smg_mm_tensor_bytes_total",
+        "Multimodal tensor bytes sent, by runtime and transport path (shm/inline)"
+    );
+    describe_counter!(
+        "smg_mm_shm_write_failures_total",
+        "SHM tensor write attempts that failed and fell back to inline, by runtime"
+    );
+    describe_counter!(
+        "smg_mm_processing_total",
+        "Multimodal requests by processing location (router/worker) and resolution reason"
+    );
+    describe_gauge!(
+        "smg_mm_turbojpeg_available",
+        "1 when JPEGs decode through libjpeg-turbo (PIL's pixels), 0 through the pure-Rust fallback"
+    );
+    describe_counter!(
+        "smg_responses_stream_failures_total",
+        "Responses streams that ended with a response.failed terminal, by model and reason"
+    );
+
+    // Layer 0: Tokio runtime self-observability (event-loop canary + sampler).
+    super::runtime_metrics::describe();
+
+    // Initialize mesh metrics
+    smg_mesh::init_mesh_metrics();
+
+    // RL control plane metrics (emit only when the plane is enabled).
+    smg_rl::init_rl_metrics();
+
+    // Priority scheduler metrics (no-op at scrape time unless the scheduler
+    // is enabled and recording).
+    use crate::middleware::scheduler::metrics as scheduler_metrics;
+    scheduler_metrics::describe();
+}
+
+/// Publish process-lifetime totals without scanning or retaining tokenizer instances.
+pub(super) fn record_tokenizer_cache_activity() {
+    for stats in cache_activity_stats() {
+        record_tokenizer_cache_activity_snapshot(stats);
+    }
+}
+
+fn record_tokenizer_cache_activity_snapshot(stats: CacheActivityStats) {
+    counter!("smg_tokenizer_cache_lookups_total", "layer" => stats.layer, "result" => "hit")
+        .absolute(stats.hits);
+    counter!("smg_tokenizer_cache_lookups_total", "layer" => stats.layer, "result" => "miss")
+        .absolute(stats.misses);
+    counter!("smg_tokenizer_cache_evictions_total", "layer" => stats.layer)
+        .absolute(stats.evictions);
+    counter!("smg_tokenizer_cache_reused_bytes_total", "layer" => stats.layer)
+        .absolute(stats.reused_bytes);
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "startup initialization — metrics exporter must be installed or the process cannot serve metrics"
+)]
+pub fn start_prometheus(config: PrometheusConfig) -> PrometheusHandle {
+    init_metrics();
+
+    let duration_matcher = Matcher::Suffix(String::from("duration_seconds"));
+    let duration_bucket: Vec<f64> = config.duration_buckets.unwrap_or_else(|| {
+        vec![
+            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 45.0,
+            60.0, 90.0, 120.0, 180.0, 240.0, 300.0, 480.0, 900.0, 1200.0, 1800.0, 2700.0, 3600.0,
+            5400.0, 7200.0,
+        ]
+    });
+
+    // The event-loop canary needs its own buckets: its name does not end in
+    // `duration_seconds`, and the request-latency buckets above are far too
+    // coarse for 0-1s wake drift. Without explicit buckets the recorder would
+    // render it as a summary.
+    let canary_matcher = Matcher::Full(super::runtime_metrics::EVENT_LOOP_DELAY_SECONDS.into());
+
+    // TTFT and TPOT (per-request mean inter-token latency) end in `_seconds`
+    // but NOT `duration_seconds`, so without explicit buckets the recorder
+    // renders them as summaries (quantile lines only) — not heatmap-able. Reuse
+    // the request-latency buckets: they span 0.001-7200s, fine for both the
+    // sub-second-to-seconds TTFT and the tens-of-ms TPOT.
+    let ttft_matcher = Matcher::Suffix(String::from("ttft_seconds"));
+    let tpot_matcher = Matcher::Suffix(String::from("tpot_seconds"));
+
+    // The cache-aware match ratio is a dimensionless 0..1 value: no `_seconds`
+    // matcher applies, so it also needs its own buckets or it renders as a
+    // summary.
+    let match_ratio_matcher = Matcher::Full(String::from("smg_cache_aware_match_ratio"));
+
+    // The KV index's lookup and apply times are microseconds: their own
+    // buckets, or the recorder renders them as summaries.
+    let kv_lookup_matcher = Matcher::Full(String::from("smg_kv_index_lookup_seconds"));
+    let kv_apply_matcher = Matcher::Full(String::from("smg_kv_event_apply_seconds"));
+
+    PrometheusBuilder::new()
+        .upkeep_timeout(Duration::from_secs(UPKEEP_INTERVAL_SECS))
+        .set_buckets_for_metric(duration_matcher, &duration_bucket)
+        .expect("failed to set duration bucket")
+        .set_buckets_for_metric(ttft_matcher, &duration_bucket)
+        .expect("failed to set ttft bucket")
+        .set_buckets_for_metric(tpot_matcher, &duration_bucket)
+        .expect("failed to set tpot bucket")
+        .set_buckets_for_metric(
+            canary_matcher,
+            super::runtime_metrics::EVENT_LOOP_DELAY_BUCKETS,
+        )
+        .expect("failed to set event loop delay buckets")
+        .set_buckets_for_metric(match_ratio_matcher, CACHE_AWARE_MATCH_RATIO_BUCKETS)
+        .expect("failed to set cache-aware match ratio buckets")
+        .set_buckets_for_metric(kv_lookup_matcher, KV_INDEX_MICRO_BUCKETS)
+        .expect("failed to set KV index lookup buckets")
+        .set_buckets_for_metric(kv_apply_matcher, KV_INDEX_MICRO_BUCKETS)
+        .expect("failed to set KV event apply buckets")
+        .install_recorder()
+        .inspect(|_| {
+            #[cfg(all(
+                feature = "jemalloc-stats",
+                not(target_env = "msvc"),
+                not(target_env = "musl")
+            ))]
+            allocator_stats::start_reporting();
+        })
+        .expect("failed to install Prometheus recorder")
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+pub(crate) mod allocator_stats {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use metrics::{describe_gauge, gauge};
+
+    static JEMALLOC_IS_GLOBAL: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn register_global_allocator() {
+        JEMALLOC_IS_GLOBAL.store(true, Ordering::Release);
+    }
+
+    fn is_global_allocator() -> bool {
+        JEMALLOC_IS_GLOBAL.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn describe() {
+        if !is_global_allocator() {
+            return;
+        }
+        describe_gauge!(
+            "smg_allocator_allocated_bytes",
+            "Bytes in live Rust allocations managed by SMG's jemalloc instance"
+        );
+        describe_gauge!(
+            "smg_allocator_active_bytes",
+            "Bytes in active pages for SMG's Rust jemalloc heap"
+        );
+        describe_gauge!(
+            "smg_allocator_resident_bytes",
+            "Upper bound on resident bytes for SMG's Rust jemalloc heap"
+        );
+        describe_gauge!(
+            "smg_allocator_metadata_bytes",
+            "Metadata bytes for SMG's Rust jemalloc instance"
+        );
+    }
+
+    fn record() {
+        use tikv_jemalloc_ctl::{epoch, stats};
+        if epoch::advance().is_err() {
+            return;
+        }
+        if let Ok(v) = stats::allocated::read() {
+            gauge!("smg_allocator_allocated_bytes").set(v as f64);
+        }
+        if let Ok(v) = stats::active::read() {
+            gauge!("smg_allocator_active_bytes").set(v as f64);
+        }
+        if let Ok(v) = stats::resident::read() {
+            gauge!("smg_allocator_resident_bytes").set(v as f64);
+        }
+        if let Ok(v) = stats::metadata::read() {
+            gauge!("smg_allocator_metadata_bytes").set(v as f64);
+        }
+    }
+
+    /// Registration at the final-artifact boundary keeps these gauges tied to
+    /// Rust's actual global allocator.
+    pub(crate) fn start_reporting() {
+        if !is_global_allocator() {
+            return;
+        }
+        record();
+        // Plain thread: metrics must not depend on a runtime being alive.
+        let _ = std::thread::Builder::new()
+            .name("smg-allocator-stats".into())
+            .spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                record();
+            });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn jemalloc_stats_interface_readable() {
+            use tikv_jemalloc_ctl::{epoch, stats};
+            epoch::advance().expect("epoch advance");
+            stats::allocated::read().expect("stats.allocated readable");
+            stats::active::read().expect("stats.active readable");
+            stats::resident::read().expect("stats.resident readable");
+            stats::metadata::read().expect("stats.metadata readable");
+        }
+    }
+}
+
+/// SMG Metrics helper struct for the new layered metrics architecture.
+///
+/// Design principles for low overhead:
+/// - Dynamic labels use string interning (single allocation per unique value)
+/// - Static labels use the metrics crate's internal caching
+pub struct Metrics;
+
+/// Parameters for recording streaming metrics.
+pub struct StreamingMetricsParams<'a> {
+    /// Router type label (e.g., "grpc", "http")
+    pub router_type: &'static str,
+    /// Backend type label (e.g., "regular", "pd")
+    pub backend_type: &'static str,
+    /// Model identifier (will be converted to owned String for metrics)
+    pub model_id: &'a str,
+    /// Endpoint label (e.g., "chat", "generate")
+    pub endpoint: &'static str,
+    /// Time to first token (None if no tokens were generated)
+    pub ttft: Option<Duration>,
+    /// Total generation time
+    pub generation_duration: Duration,
+    /// Input token count (None for endpoints that don't track this)
+    pub input_tokens: Option<u64>,
+    /// Output token count
+    pub output_tokens: u64,
+}
+
+impl Metrics {
+    pub fn record_router_request(
+        router_type: &'static str,
+        backend_type: &'static str,
+        connection_mode: &'static str,
+        model_id: &str,
+        endpoint: &'static str,
+        streaming: &'static str,
+    ) {
+        RouterMetrics::record_router_request(
+            router_type,
+            backend_type,
+            connection_mode,
+            model_id,
+            endpoint,
+            streaming,
+        );
+    }
+    pub fn record_router_duration(
+        router_type: &'static str,
+        backend_type: &'static str,
+        connection_mode: &'static str,
+        model_id: &str,
+        endpoint: &'static str,
+        duration: Duration,
+    ) {
+        RouterMetrics::record_router_duration(
+            router_type,
+            backend_type,
+            connection_mode,
+            model_id,
+            endpoint,
+            duration,
+        );
+    }
+    pub fn record_router_error(
+        router_type: &'static str,
+        backend_type: &'static str,
+        connection_mode: &'static str,
+        model_id: &str,
+        endpoint: &'static str,
+        error_type: &'static str,
+    ) {
+        RouterMetrics::record_router_error(
+            router_type,
+            backend_type,
+            connection_mode,
+            model_id,
+            endpoint,
+            error_type,
+        );
+    }
+    pub fn record_router_tokens(
+        router_type: &'static str,
+        backend_type: &'static str,
+        model_id: &str,
+        endpoint: &'static str,
+        token_type: &'static str,
+        count: u64,
+    ) {
+        RouterMetrics::record_router_tokens(
+            router_type,
+            backend_type,
+            model_id,
+            endpoint,
+            token_type,
+            count,
+        );
+    }
+    pub fn record_worker_retry(worker_type: &'static str, endpoint: &'static str) {
+        RouterMetrics::record_worker_retry(worker_type, endpoint);
+    }
+    pub fn record_worker_retries_exhausted(worker_type: &'static str, endpoint: &'static str) {
+        RouterMetrics::record_worker_retries_exhausted(worker_type, endpoint);
+    }
+    pub fn record_worker_retry_backoff(attempt: u32, duration: Duration) {
+        RouterMetrics::record_worker_retry_backoff(attempt, duration);
+    }
+    pub fn record_mcp_tool_call(model_id: &str, tool_name: &str, result: &'static str) {
+        RouterMetrics::record_mcp_tool_call(model_id, tool_name, result);
+    }
+    pub fn record_mcp_tool_duration(model_id: &str, tool_name: &str, duration: Duration) {
+        RouterMetrics::record_mcp_tool_duration(model_id, tool_name, duration);
+    }
+    pub fn record_mcp_tool_iteration(model_id: &str) {
+        RouterMetrics::record_mcp_tool_iteration(model_id);
+    }
+    /// Record an HTTP request.
+    /// Here we want a metric to directly reflect user's experience ("I am sending a request")
+    /// when viewing the router as a blackbox, and is bumped immediately when the request arrives.
+    pub fn record_http_request(method: &'static str, path: &str) {
+        let path_interned = intern_string(path);
+        counter!(
+            "smg_http_requests_total",
+            "method" => method,
+            "path" => path_interned,
+        )
+        .increment(1);
+    }
+
+    /// Record HTTP request duration.
+    /// For best performance, pass static strings for method.
+    pub fn record_http_duration(method: &'static str, path: &str, duration: Duration) {
+        let path_interned = intern_string(path);
+        histogram!(
+            "smg_http_request_duration_seconds",
+            "method" => method,
+            "path" => path_interned
+        )
+        .record(duration.as_secs_f64());
+    }
+
+    /// Set active HTTP connections count
+    pub fn set_http_connections_active(count: usize) {
+        gauge!("smg_http_connections_active").set(count as f64);
+    }
+
+    /// Record HTTP response.
+    pub fn record_http_response(path: &str, status_code: u16, error_code: &str) {
+        let path_interned = intern_string(path);
+        let status_str: Cow<'static, str> = status_code_to_cow(status_code);
+        let error_interned = intern_string(error_code);
+        counter!(
+            "smg_http_responses_total",
+            "path" => path_interned,
+            "status_code" => status_str,
+            "error_code" => error_interned
+        )
+        .increment(1);
+    }
+
+    /// Record rate limit decision.
+    pub fn record_http_rate_limit(result: &'static str) {
+        counter!(
+            "smg_http_rate_limit_total",
+            "result" => result
+        )
+        .increment(1);
+    }
+
+    /// Track a request entering the admission queue.
+    pub fn record_admission_queue_entered() {
+        gauge!("smg_admission_queue_depth").increment(1.0);
+    }
+
+    /// Track a request leaving the admission queue (admitted, rejected, or cancelled).
+    pub fn record_admission_queue_exited() {
+        gauge!("smg_admission_queue_depth").decrement(1.0);
+    }
+
+    /// Record a request rejected at admission.
+    pub fn record_admission_rejected(reason: &'static str) {
+        counter!(
+            "smg_admission_queue_rejected_total",
+            "reason" => reason
+        )
+        .increment(1);
+    }
+
+    /// Track acquisition of an admission token.
+    pub fn record_admission_inflight_acquired() {
+        gauge!("smg_admission_inflight").increment(1.0);
+    }
+
+    /// Track release of an admission token.
+    pub fn record_admission_inflight_released() {
+        gauge!("smg_admission_inflight").decrement(1.0);
+    }
+
+    /// Record one multimodal tensor sent over `path` ("inline"|"shm"|"remote") for `runtime`.
+    pub fn record_mm_tensor(runtime: &'static str, path: &'static str, nbytes: usize) {
+        counter!("smg_mm_tensors_total", "runtime" => runtime, "path" => path).increment(1);
+        counter!("smg_mm_tensor_bytes_total", "runtime" => runtime, "path" => path)
+            .increment(nbytes as u64);
+    }
+
+    /// Record a SHM tensor write that failed and fell back to inline, for `runtime`.
+    pub fn record_mm_shm_write_failure(runtime: &'static str) {
+        counter!("smg_mm_shm_write_failures_total", "runtime" => runtime).increment(1);
+    }
+
+    pub fn set_mm_turbojpeg_available(available: bool) {
+        gauge!("smg_mm_turbojpeg_available").set(if available { 1.0 } else { 0.0 });
+    }
+
+    /// Record where a multimodal request's media is processed and why.
+    /// Count a Responses stream whose terminal event was `response.failed`.
+    ///
+    /// `reason` is a bounded label (`stream_error`, `server_error`, `other`).
+    pub fn record_responses_stream_failure(model_id: &str, reason: &'static str) {
+        let model = intern_model_label(model_id);
+        counter!(
+            "smg_responses_stream_failures_total",
+            "model" => model,
+            "reason" => reason
+        )
+        .increment(1);
+    }
+
+    pub fn record_mm_processing(model_id: &str, mode: &'static str, reason: &'static str) {
+        let model = intern_model_label(model_id);
+        counter!(
+            "smg_mm_processing_total",
+            "model" => model,
+            "mode" => mode,
+            "reason" => reason
+        )
+        .increment(1);
+    }
+
+    // ========================================================================
+    // Layer 2: Router metrics
+    // ========================================================================
+
+    /// Record pipeline stage duration (gRPC only).
+    /// All labels are static, so this is very fast.
+    pub fn record_router_stage_duration(
+        router_type: &'static str,
+        stage: &'static str,
+        duration: Duration,
+    ) {
+        histogram!(
+            "smg_router_stage_duration_seconds",
+            "router_type" => router_type,
+            "stage" => stage
+        )
+        .record(duration.as_secs_f64());
+    }
+
+    /// Record a single-shot resend after a pre-response transport failure.
+    pub fn record_upstream_send_retry(router_type: &'static str) {
+        counter!(
+            "smg_router_upstream_send_retries_total",
+            "router_type" => router_type
+        )
+        .increment(1);
+    }
+
+    /// Record one per-request body-path decision with its dominant reason.
+    pub fn record_request_body_path(path: &'static str, reason: &'static str) {
+        counter!(
+            "smg_router_request_body_path_total",
+            "path" => path,
+            "reason" => reason
+        )
+        .increment(1);
+    }
+
+    /// Record request buffers freed at dispatch (retries disabled), sized by
+    /// the serialized upstream body.
+    pub fn record_request_buffers_released_early(bytes: usize) {
+        counter!("smg_router_request_buffers_released_early_bytes_total").increment(bytes as u64);
+    }
+
+    /// Record upstream backend response.
+    /// Uses static strings for common status codes and interning for error_code.
+    pub fn record_router_upstream_response(
+        router_type: &'static str,
+        status_code: u16,
+        error_code: &str,
+    ) {
+        let status_str: Cow<'static, str> = status_code_to_cow(status_code);
+        let error_interned = intern_string(error_code);
+        counter!(
+            "smg_router_upstream_responses_total",
+            "router_type" => router_type,
+            "status_code" => status_str,
+            "error_code" => error_interned
+        )
+        .increment(1);
+    }
+
+    // ========================================================================
+    // Layer 2: Router inference metrics (gRPC only)
+    // ========================================================================
+
+    /// Record time to first token.
+    /// Uses string interning for model_id.
+    pub fn record_router_ttft(
+        router_type: &'static str,
+        backend_type: &'static str,
+        model_id: &str,
+        endpoint: &'static str,
+        duration: Duration,
+    ) {
+        let model = intern_model_label(model_id);
+        histogram!(
+            "smg_router_ttft_seconds",
+            "router_type" => router_type,
+            "backend_type" => backend_type,
+            "model" => model,
+            "endpoint" => endpoint
+        )
+        .record(duration.as_secs_f64());
+    }
+
+    /// Record time per output token
+    pub fn record_router_tpot(
+        router_type: &'static str,
+        backend_type: &'static str,
+        model_id: &str,
+        endpoint: &'static str,
+        duration: Duration,
+    ) {
+        let model = intern_model_label(model_id);
+        histogram!(
+            "smg_router_tpot_seconds",
+            "router_type" => router_type,
+            "backend_type" => backend_type,
+            "model" => model,
+            "endpoint" => endpoint
+        )
+        .record(duration.as_secs_f64());
+    }
+
+    /// Record total generation duration.
+    /// Uses string interning for model_id.
+    pub fn record_router_generation_duration(
+        router_type: &'static str,
+        backend_type: &'static str,
+        model_id: &str,
+        endpoint: &'static str,
+        duration: Duration,
+    ) {
+        let model = intern_model_label(model_id);
+        histogram!(
+            "smg_router_generation_duration_seconds",
+            "router_type" => router_type,
+            "backend_type" => backend_type,
+            "model" => model,
+            "endpoint" => endpoint
+        )
+        .record(duration.as_secs_f64());
+    }
+
+    /// Record all streaming metrics in a single batch call.
+    ///
+    /// This consolidates TTFT, TPOT, generation duration, and token metrics
+    /// into one function, handling TPOT calculation internally.
+    pub fn record_streaming_metrics(params: StreamingMetricsParams<'_>) {
+        let StreamingMetricsParams {
+            router_type,
+            backend_type,
+            model_id,
+            endpoint,
+            ttft,
+            generation_duration,
+            input_tokens,
+            output_tokens,
+        } = params;
+
+        // Intern model string once - Arc::clone is just a ref count increment
+        let model = intern_model_label(model_id);
+
+        // TTFT and TPOT (only if we have a first token time)
+        if let Some(ttft_duration) = ttft {
+            histogram!(
+                "smg_router_ttft_seconds",
+                "router_type" => router_type,
+                "backend_type" => backend_type,
+                "model" => Arc::clone(&model),
+                "endpoint" => endpoint
+            )
+            .record(ttft_duration.as_secs_f64());
+
+            // TPOT - only meaningful with >1 output token
+            if output_tokens > 1 {
+                let time_after_first = generation_duration.saturating_sub(ttft_duration);
+                let tpot = time_after_first / (output_tokens as u32 - 1);
+                histogram!(
+                    "smg_router_tpot_seconds",
+                    "router_type" => router_type,
+                    "backend_type" => backend_type,
+                    "model" => Arc::clone(&model),
+                    "endpoint" => endpoint
+                )
+                .record(tpot.as_secs_f64());
+            }
+        }
+
+        // Generation duration (always recorded)
+        histogram!(
+            "smg_router_generation_duration_seconds",
+            "router_type" => router_type,
+            "backend_type" => backend_type,
+            "model" => Arc::clone(&model),
+            "endpoint" => endpoint
+        )
+        .record(generation_duration.as_secs_f64());
+
+        // Input tokens (if available)
+        if let Some(input) = input_tokens {
+            counter!(
+                "smg_router_tokens_total",
+                "router_type" => router_type,
+                "backend_type" => backend_type,
+                "model" => Arc::clone(&model),
+                "endpoint" => endpoint,
+                "token_type" => metrics_labels::TOKEN_INPUT
+            )
+            .increment(input);
+        }
+
+        // Output tokens (always recorded - move model on final use)
+        counter!(
+            "smg_router_tokens_total",
+            "router_type" => router_type,
+            "backend_type" => backend_type,
+            "model" => model,
+            "endpoint" => endpoint,
+            "token_type" => metrics_labels::TOKEN_OUTPUT
+        )
+        .increment(output_tokens);
+    }
+
+    // ========================================================================
+    // Layer 2: PD disaggregation metrics
+    //
+    // Per-request, engine-agnostic signals that no backend can self-report: SMG
+    // is the only component that sees both the prefill and decode legs. All
+    // durations come from a monotonic clock and are recorded once per request
+    // (never per retry attempt).
+    // ========================================================================
+
+    /// Record prefill-leg RPC duration.
+    /// Uses string interning for model_id; runtime is a static label.
+    pub fn record_pd_prefill_duration(
+        backend_type: &'static str,
+        model_id: &str,
+        runtime: &'static str,
+        duration: Duration,
+    ) {
+        let model = intern_model_label(model_id);
+        histogram!(
+            "smg_pd_prefill_duration_seconds",
+            "backend_type" => backend_type,
+            "model" => model,
+            "runtime" => runtime
+        )
+        .record(duration.as_secs_f64());
+    }
+
+    /// Record the KV-transfer window (prefill drain to decode send) for vLLM
+    /// sequential PD. Uses string interning for model_id; runtime is a static label.
+    pub fn record_pd_kv_transfer_duration(
+        backend_type: &'static str,
+        model_id: &str,
+        runtime: &'static str,
+        duration: Duration,
+    ) {
+        let model = intern_model_label(model_id);
+        histogram!(
+            "smg_pd_kv_transfer_duration_seconds",
+            "backend_type" => backend_type,
+            "model" => model,
+            "runtime" => runtime
+        )
+        .record(duration.as_secs_f64());
+    }
+
+    /// Record honest end-to-end TTFT: prefill start to first decode token.
+    ///
+    /// INVARIANT: this is the user-facing complement to
+    /// `smg_router_ttft_seconds{backend_type="pd"}`, which measures only the
+    /// decode leg (first decode token minus decode-send). For sequential PD the
+    /// two differ by the prefill + KV-transfer time; both are kept on purpose.
+    /// Uses string interning for model_id; runtime is a static label.
+    pub fn record_pd_ttft(
+        backend_type: &'static str,
+        model_id: &str,
+        runtime: &'static str,
+        duration: Duration,
+    ) {
+        let model = intern_model_label(model_id);
+        histogram!(
+            "smg_pd_ttft_seconds",
+            "backend_type" => backend_type,
+            "model" => model,
+            "runtime" => runtime
+        )
+        .record(duration.as_secs_f64());
+    }
+
+    /// Record a KV connector mode decision (mooncake/nixl/moriio/passthrough).
+    pub fn record_pd_kv_connector_mode(mode: &'static str) {
+        counter!(
+            "smg_pd_kv_connector_mode_total",
+            "mode" => mode
+        )
+        .increment(1);
+    }
+
+    /// Record a PD bootstrap injection failure.
+    pub fn record_pd_bootstrap_failure() {
+        counter!("smg_pd_bootstrap_failures_total").increment(1);
+    }
+
+    /// Record a PD KV-transfer failure (missing connector params at handoff).
+    pub fn record_pd_kv_transfer_failure() {
+        counter!("smg_pd_kv_transfer_failures_total").increment(1);
+    }
+
+    /// Record a PD dispatch that had to wait for a decode admission slot.
+    pub fn record_pd_admission_wait() {
+        counter!("smg_pd_admission_waits_total").increment(1);
+    }
+
+    /// Record a PD dispatch shed because no decode slot freed in time.
+    pub fn record_pd_admission_shed() {
+        counter!("smg_pd_admission_sheds_total").increment(1);
+    }
+
+    /// Set the number of requests SMG has admitted to a prefill worker.
+    pub fn set_pd_prefill_admission_inflight(worker_url: &str, count: usize) {
+        let worker = intern_string(worker_url);
+        gauge!(
+            "smg_pd_prefill_admission_inflight",
+            "worker" => worker
+        )
+        .set(count as f64);
+    }
+
+    /// Set the depth of the Router-wide Prefill admission queue.
+    pub fn set_pd_prefill_admission_queued(depth: usize) {
+        gauge!("smg_pd_prefill_admission_queued").set(depth as f64);
+    }
+
+    /// Record how long a request waited in the Prefill admission queue.
+    pub fn record_pd_prefill_admission_wait(duration: Duration) {
+        histogram!("smg_pd_prefill_admission_wait_seconds").record(duration.as_secs_f64());
+    }
+
+    /// Record a Prefill admission rejection (queue full or timeout).
+    pub fn record_pd_prefill_admission_rejection(reason: &'static str) {
+        counter!(
+            "smg_pd_prefill_admission_rejections_total",
+            "reason" => reason
+        )
+        .increment(1);
+    }
+
+    // ========================================================================
+    // Layer 3: Worker metrics
+    // ========================================================================
+
+    /// Set worker pool size
+    pub fn set_worker_pool_size(
+        worker_type: &'static str,
+        connection_mode: &'static str,
+        model_id: &str,
+        size: usize,
+    ) {
+        let model = intern_model_label(model_id);
+        gauge!(
+            "smg_worker_pool_size",
+            "worker_type" => worker_type,
+            "connection_mode" => connection_mode,
+            "model" => model
+        )
+        .set(size as f64);
+    }
+
+    /// Set active worker connections
+    pub fn set_worker_connections_active(
+        worker_type: &'static str,
+        connection_mode: &'static str,
+        count: usize,
+    ) {
+        gauge!(
+            "smg_worker_connections_active",
+            "worker_type" => worker_type,
+            "connection_mode" => connection_mode
+        )
+        .set(count as f64);
+    }
+
+    /// Record health check result
+    pub fn record_worker_health_check(worker_type: &'static str, result: &'static str) {
+        counter!(
+            "smg_worker_health_checks_total",
+            "worker_type" => worker_type,
+            "result" => result
+        )
+        .increment(1);
+    }
+
+    /// Record worker selection
+    pub fn record_worker_selection(
+        worker_type: &'static str,
+        connection_mode: &'static str,
+        model_id: &str,
+        policy: &'static str,
+    ) {
+        let model = intern_model_label(model_id);
+        counter!(
+            "smg_worker_selection_total",
+            "worker_type" => worker_type,
+            "connection_mode" => connection_mode,
+            "model" => model,
+            "policy" => policy
+        )
+        .increment(1);
+    }
+
+    /// Record worker error
+    pub fn record_worker_error(
+        worker_type: &'static str,
+        connection_mode: &'static str,
+        error_type: &'static str,
+    ) {
+        counter!(
+            "smg_worker_errors_total",
+            "worker_type" => worker_type,
+            "connection_mode" => connection_mode,
+            "error_type" => error_type
+        )
+        .increment(1);
+    }
+
+    /// Set the count of workers a model currently has vetoed by the absolute
+    /// overload guard. Written only when a worker's flag transitions.
+    pub fn set_workers_overloaded(model_id: &str, count: usize) {
+        let model = intern_model_label(model_id);
+        gauge!("smg_workers_overloaded", "model" => model).set(count as f64);
+    }
+
+    /// Record a request shed because every worker for the model is overloaded.
+    /// `stage` is "selection" or "dispatch".
+    pub fn record_worker_overload_shed(stage: &'static str) {
+        counter!(
+            "smg_worker_overload_shed_total",
+            "stage" => stage
+        )
+        .increment(1);
+    }
+
+    /// Record a request steered to the least-loaded worker because every
+    /// worker for the model is overloaded and shedding is off.
+    pub fn record_worker_overload_fallback(stage: &'static str) {
+        counter!(
+            "smg_worker_overload_fallback_total",
+            "stage" => stage
+        )
+        .increment(1);
+    }
+
+    /// Record a request steered to the least-loaded ready worker because
+    /// every worker for the model is vetoed and the ready ones are vetoed by
+    /// the liveness tracker.
+    pub fn record_worker_liveness_fallback(stage: &'static str) {
+        counter!(
+            "smg_worker_liveness_fallback_total",
+            "stage" => stage
+        )
+        .increment(1);
+    }
+
+    /// Record manual policy execution branch for routing decisions
+    pub fn record_worker_manual_policy_branch(branch: &'static str) {
+        counter!(
+            "smg_manual_policy_branch_total",
+            "branch" => branch
+        )
+        .increment(1);
+    }
+
+    /// Set manual policy cache entries count
+    pub fn set_manual_policy_cache_entries(count: usize) {
+        gauge!("smg_manual_policy_cache_entries").set(count as f64);
+    }
+
+    /// Record which source supplied the sticky routing key for a keyed request
+    pub fn record_routing_key_source(source: &'static str) {
+        counter!(
+            "smg_routing_key_source_total",
+            "source" => source
+        )
+        .increment(1);
+    }
+
+    /// Set cache-aware string-tree cached characters for a model
+    pub fn set_cache_tree_chars(model_id: &str, chars: usize) {
+        let model = intern_model_label(model_id);
+        gauge!("smg_cache_tree_chars", "model" => model).set(chars as f64);
+    }
+
+    /// Set cache-aware token-tree cached tokens for a model
+    pub fn set_cache_tree_tokens(model_id: &str, tokens: usize) {
+        let model = intern_model_label(model_id);
+        gauge!("smg_cache_tree_tokens", "model" => model).set(tokens as f64);
+    }
+
+    /// Set cache-aware tree tenant count for a model and tree kind ("string"/"token")
+    pub fn set_cache_tree_tenants(model_id: &str, tree: &'static str, count: usize) {
+        let model = intern_model_label(model_id);
+        gauge!("smg_cache_tree_tenants", "model" => model, "tree" => tree).set(count as f64);
+    }
+
+    /// Set cache-aware hash-index placement entry count for a model
+    pub fn set_cache_placement_entries(model_id: &str, count: usize) {
+        let model = intern_model_label(model_id);
+        gauge!("smg_cache_placement_entries", "model" => model).set(count as f64);
+    }
+
+    /// Record cache-aware policy execution branch for tree-mode routing decisions
+    pub fn record_worker_cache_aware_policy_branch(branch: &'static str) {
+        counter!(
+            "smg_cache_aware_policy_branch_total",
+            "branch" => branch
+        )
+        .increment(1);
+    }
+
+    /// Record bookings a policy released at the in-flight reconciliation
+    /// tick: dispatches whose completion never reached it.
+    pub fn record_policy_inflight_reconciled(policy: &'static str, released: usize) {
+        counter!(
+            "smg_policy_inflight_reconciled_total",
+            "policy" => policy
+        )
+        .increment(released as u64);
+    }
+
+    /// Record the best prefix match ratio (matched/input, 0..1) of a cache-aware
+    /// tree-mode routing decision
+    pub fn record_cache_aware_match_ratio(ratio: f64) {
+        histogram!("smg_cache_aware_match_ratio").record(ratio);
+    }
+
+    /// Record consistent hashing policy execution branch for routing decisions
+    pub fn record_worker_consistent_hashing_policy_branch(branch: &'static str) {
+        counter!(
+            "smg_consistent_hashing_policy_branch_total",
+            "branch" => branch
+        )
+        .increment(1);
+    }
+
+    /// Record prefix hash policy execution branch for routing decisions
+    pub fn record_worker_prefix_hash_policy_branch(branch: &'static str) {
+        counter!(
+            "smg_prefix_hash_policy_branch_total",
+            "branch" => branch
+        )
+        .increment(1);
+    }
+
+    /// Set running requests per worker
+    pub fn set_worker_requests_active(worker: &str, count: usize) {
+        let worker_interned = intern_string(worker);
+        gauge!(
+            "smg_worker_requests_active",
+            "worker" => worker_interned
+        )
+        .set(count as f64);
+    }
+
+    /// Set active routing keys per worker
+    pub fn set_worker_routing_keys_active(worker: &str, count: usize) {
+        let worker_interned = intern_string(worker);
+        gauge!(
+            "smg_worker_routing_keys_active",
+            "worker" => worker_interned
+        )
+        .set(count as f64);
+    }
+
+    /// Flip the liveness veto gauge for a worker; count the transition when
+    /// the veto is set.
+    pub fn set_worker_stalled(worker_url: &str, reason: &'static str, stalled: bool) {
+        let worker = intern_string(worker_url);
+        gauge!(
+            "smg_worker_stalled",
+            "worker" => Arc::clone(&worker),
+            "reason" => reason
+        )
+        .set(if stalled { 1.0 } else { 0.0 });
+        if stalled {
+            counter!(
+                "smg_worker_stall_transitions_total",
+                "worker" => worker,
+                "reason" => reason
+            )
+            .increment(1);
+        }
+    }
+
+    /// Set worker health status
+    pub fn set_worker_health(worker_url: &str, healthy: bool) {
+        let worker_interned = intern_string(worker_url);
+        gauge!(
+            "smg_worker_health",
+            "worker" => worker_interned
+        )
+        .set(if healthy { 1.0 } else { 0.0 });
+    }
+
+    pub fn set_worker_http2(worker_url: &str, http2: bool) {
+        let worker_interned = intern_string(worker_url);
+        gauge!(
+            "smg_worker_http2",
+            "worker" => worker_interned
+        )
+        .set(if http2 { 1.0 } else { 0.0 });
+    }
+
+    /// Record a KV event subscription task failure (panic, join error, or
+    /// worker-id intern failure)
+    pub fn record_kv_event_subscription_failure(worker_url: &str, reason: &'static str) {
+        let worker_interned = intern_string(worker_url);
+        counter!(
+            "smg_kv_event_subscription_failures_total",
+            "worker" => worker_interned,
+            "reason" => reason
+        )
+        .increment(1);
+    }
+
+    /// Count a KV event stream connected: the first time and every reconnect,
+    /// so a drill can time a resubscription without reading the log.
+    pub fn record_kv_event_subscription(worker_url: &str) {
+        counter!(
+            "smg_kv_event_subscriptions_total",
+            "worker" => intern_string(worker_url)
+        )
+        .increment(1);
+    }
+
+    /// Count a KV event batch by what the subscriber did with it.
+    /// One load-monitor tick decision for a worker (see `PollMode`).
+    pub fn record_engine_load_poll(worker_url: &str, mode: &'static str) {
+        counter!(
+            "smg_engine_load_polls_total",
+            "worker" => intern_string(worker_url),
+            "mode" => mode
+        )
+        .increment(1);
+    }
+
+    pub fn record_kv_event_batch(worker_url: &str, disposition: &'static str) {
+        counter!(
+            "smg_kv_event_batches_total",
+            "worker" => intern_string(worker_url),
+            "disposition" => disposition
+        )
+        .increment(1);
+    }
+
+    /// Count a sequence gap and the batches it skipped.
+    pub fn record_kv_event_gap(worker_url: &str, outcome: &'static str, missed: u64) {
+        let worker_interned = intern_string(worker_url);
+        counter!(
+            "smg_kv_event_gaps_total",
+            "worker" => Arc::clone(&worker_interned),
+            "outcome" => outcome
+        )
+        .increment(1);
+        if missed > 0 {
+            counter!("smg_kv_event_missed_batches_total", "worker" => worker_interned)
+                .increment(missed);
+        }
+    }
+
+    /// Count a rank resync (its index state dropped) by reason.
+    pub fn record_kv_event_resync(worker_url: &str, reason: &'static str) {
+        counter!(
+            "smg_kv_event_resyncs_total",
+            "worker" => intern_string(worker_url),
+            "reason" => reason
+        )
+        .increment(1);
+    }
+
+    /// Observe how old a batch was when it was applied.
+    pub fn record_kv_event_lag(worker_url: &str, seconds: f64) {
+        histogram!("smg_kv_event_lag_seconds", "worker" => intern_string(worker_url))
+            .record(seconds);
+    }
+
+    /// Count the blocks an applied batch's events named (`stored` or
+    /// `removed`), before the monitor's tier and group filters: the rate the
+    /// index is offered.
+    pub fn record_kv_event_blocks(worker_url: &str, op: &'static str, blocks: usize) {
+        counter!(
+            "smg_kv_event_blocks_total",
+            "worker" => intern_string(worker_url),
+            "op" => op
+        )
+        .increment(blocks as u64);
+    }
+
+    /// Count the stores a batch placed without their parent (as new chains
+    /// from the root) and the blocks they carried.
+    pub fn record_kv_event_parentless(worker_url: &str, stores: u64, blocks: u64) {
+        let worker = intern_string(worker_url);
+        counter!("smg_kv_event_parentless_stores_total", "worker" => worker.clone())
+            .increment(stores);
+        counter!("smg_kv_event_parentless_blocks_total", "worker" => worker).increment(blocks);
+    }
+
+    /// Time to apply one batch to the index.
+    pub fn record_kv_event_apply(worker_url: &str, seconds: f64) {
+        histogram!("smg_kv_event_apply_seconds", "worker" => intern_string(worker_url))
+            .record(seconds);
+    }
+
+    /// Time of one index lookup on the routing path, recorded after the
+    /// lookup returned and outside any lock.
+    pub fn record_kv_index_lookup(index: &'static str, seconds: f64) {
+        histogram!("smg_kv_index_lookup_seconds", "index" => index).record(seconds);
+    }
+
+    /// Ranks of this worker whose index may be stale.
+    pub fn set_kv_event_degraded_ranks(worker_url: &str, count: usize) {
+        gauge!("smg_kv_event_degraded_ranks", "worker" => intern_string(worker_url))
+            .set(count as f64);
+    }
+
+    /// Live batches held for a worker while a snapshot resync is in flight.
+    pub fn set_kv_event_tail_depth(worker_url: &str, depth: usize) {
+        gauge!("smg_kv_event_tail_depth", "worker" => intern_string(worker_url)).set(depth as f64);
+    }
+
+    /// Publish the blocks the positional index holds for a worker. Called from
+    /// the KV event subscriber where it already counts applied batches, never
+    /// from the lookup path, so routing reads nothing that writes.
+    pub fn set_kv_index_blocks(worker_url: &str, blocks: usize) {
+        gauge!("smg_kv_index_blocks", "worker" => intern_string(worker_url)).set(blocks as f64);
+    }
+
+    /// Publish the lines a log writer's queue has dropped so far, by sink.
+    pub fn set_log_dropped_lines(sink: &'static str, dropped: usize) {
+        gauge!("smg_log_dropped_lines", "sink" => sink).set(dropped as f64);
+    }
+
+    /// Publish a model's KV index size: memberships across workers and
+    /// distinct entries. Called from the monitor's periodic stats task, never
+    /// from the lookup path.
+    pub fn set_kv_index_size(model_id: &str, memberships: usize, entries: usize) {
+        let model = intern_string(model_id);
+        gauge!("smg_kv_index_memberships", "model" => model.clone()).set(memberships as f64);
+        gauge!("smg_kv_index_entries", "model" => model).set(entries as f64);
+    }
+
+    /// Publish the chain index's shape and memory for a model, from its own
+    /// counters: live runs and blocks, arena and slab bytes, moved hashes and
+    /// engine conflicts.
+    pub fn set_kv_index_chain_stats(model_id: &str, stats: &kv_index::ChainIndexStats) {
+        let model = intern_string(model_id);
+        gauge!("smg_kv_index_runs_live", "model" => model.clone()).set(stats.runs_live as f64);
+        gauge!("smg_kv_index_blocks_live", "model" => model.clone()).set(stats.blocks_live as f64);
+        gauge!("smg_kv_index_arena_bytes", "model" => model.clone()).set(stats.arena_bytes as f64);
+        gauge!("smg_kv_index_arena_free_bytes", "model" => model.clone())
+            .set(stats.arena_free_bytes as f64);
+        gauge!("smg_kv_index_slab_bytes", "model" => model.clone()).set(stats.slab_bytes as f64);
+        gauge!("smg_kv_index_moved_hashes", "model" => model.clone())
+            .set(stats.moved_hashes as f64);
+        gauge!("smg_kv_index_engine_conflicts", "model" => model)
+            .set(stats.engine_conflicts as f64);
+    }
+
+    // ========================================================================
+    // Layer 3: Worker resilience metrics (circuit breaker)
+    // ========================================================================
+
+    /// Set circuit breaker state (0=closed, 1=open, 2=half_open)
+    pub fn set_worker_cb_state(worker: &str, state_code: u8) {
+        let worker_interned = intern_string(worker);
+        gauge!(
+            "smg_worker_cb_state",
+            "worker" => worker_interned
+        )
+        .set(state_code as f64);
+    }
+
+    /// Record circuit breaker state transition
+    pub fn record_worker_cb_transition(worker: &str, from: &'static str, to: &'static str) {
+        let worker_interned = intern_string(worker);
+        counter!(
+            "smg_worker_cb_transitions_total",
+            "worker" => worker_interned,
+            "from" => from,
+            "to" => to
+        )
+        .increment(1);
+    }
+
+    /// Record circuit breaker outcome
+    pub fn record_worker_cb_outcome(worker: &str, outcome: &'static str) {
+        let worker_interned = intern_string(worker);
+        counter!(
+            "smg_worker_cb_outcomes_total",
+            "worker" => worker_interned,
+            "outcome" => outcome
+        )
+        .increment(1);
+    }
+
+    /// Set circuit breaker consecutive failures
+    pub fn set_worker_cb_consecutive_failures(worker: &str, count: u32) {
+        let worker_interned = intern_string(worker);
+        gauge!(
+            "smg_worker_cb_consecutive_failures",
+            "worker" => worker_interned
+        )
+        .set(count as f64);
+    }
+
+    /// Set circuit breaker consecutive successes
+    pub fn set_worker_cb_consecutive_successes(worker: &str, count: u32) {
+        let worker_interned = intern_string(worker);
+        gauge!(
+            "smg_worker_cb_consecutive_successes",
+            "worker" => worker_interned
+        )
+        .set(count as f64);
+    }
+
+    // ========================================================================
+    // Layer 3: Worker resilience metrics (retry)
+    // ========================================================================
+
+    // ========================================================================
+    // Layer 4: Discovery metrics
+    // ========================================================================
+
+    /// Record worker registration attempt
+    pub fn record_discovery_registration(source: &'static str, result: &'static str) {
+        counter!(
+            "smg_discovery_registrations_total",
+            "source" => source,
+            "result" => result
+        )
+        .increment(1);
+    }
+
+    /// Record worker deregistration
+    pub fn record_discovery_deregistration(source: &'static str, reason: &'static str) {
+        counter!(
+            "smg_discovery_deregistrations_total",
+            "source" => source,
+            "reason" => reason
+        )
+        .increment(1);
+    }
+
+    /// Record discovery sync duration
+    pub fn record_discovery_sync_duration(source: &'static str, duration: Duration) {
+        histogram!(
+            "smg_discovery_sync_duration_seconds",
+            "source" => source
+        )
+        .record(duration.as_secs_f64());
+    }
+
+    /// Set workers discovered count
+    pub fn set_discovery_workers_discovered(source: &'static str, count: usize) {
+        gauge!(
+            "smg_discovery_workers_discovered",
+            "source" => source
+        )
+        .set(count as f64);
+    }
+
+    // ========================================================================
+    // Layer 5: MCP metrics
+    // ========================================================================
+
+    /// Set active MCP servers count
+    pub fn set_mcp_servers_active(count: usize) {
+        gauge!("smg_mcp_servers_active").set(count as f64);
+    }
+
+    // ========================================================================
+    // Layer 6: Database metrics
+    // ========================================================================
+
+    /// Record database operation
+    pub fn record_db_operation(
+        storage_type: &'static str,
+        operation: &'static str,
+        result: &'static str,
+    ) {
+        counter!(
+            "smg_db_operations_total",
+            "storage_type" => storage_type,
+            "operation" => operation,
+            "result" => result
+        )
+        .increment(1);
+    }
+
+    /// Record database operation duration
+    pub fn record_db_operation_duration(
+        storage_type: &'static str,
+        operation: &'static str,
+        duration: Duration,
+    ) {
+        histogram!(
+            "smg_db_operation_duration_seconds",
+            "storage_type" => storage_type,
+            "operation" => operation
+        )
+        .record(duration.as_secs_f64());
+    }
+
+    /// Set active database connections
+    pub fn set_db_connections_active(storage_type: &'static str, count: usize) {
+        gauge!(
+            "smg_db_connections_active",
+            "storage_type" => storage_type
+        )
+        .set(count as f64);
+    }
+
+    /// Record item stored
+    pub fn increment_db_items_stored(storage_type: &'static str) {
+        counter!(
+            "smg_db_items_stored",
+            "storage_type" => storage_type
+        )
+        .increment(1);
+    }
+
+    // ========================================================================
+    // Layer 3: Engine load re-export
+    // ========================================================================
+
+    /// Re-export a worker's `GetLoads` snapshot as `smg_engine_*` gauges.
+    ///
+    /// Core gauges are per DP rank (`dp_rank` bounded by dp_size). PD gauges
+    /// are emitted only for ranks that carry a `disagg` section, labeled by the
+    /// engine-reported role (`prefill`/`decode`/`null`).
+    pub fn record_engine_load(
+        worker_url: &str,
+        model_id: &str,
+        response: &openai_protocol::worker::WorkerLoadResponse,
+    ) {
+        let worker = intern_string(worker_url);
+        let model = intern_model_label(model_id);
+
+        for load in &response.loads {
+            let dp_rank = intern_string(&load.dp_rank.to_string());
+
+            gauge!(
+                "smg_engine_running_requests",
+                "worker" => Arc::clone(&worker),
+                "model" => Arc::clone(&model),
+                "dp_rank" => Arc::clone(&dp_rank),
+            )
+            .set(load.num_running_reqs as f64);
+            gauge!(
+                "smg_engine_waiting_requests",
+                "worker" => Arc::clone(&worker),
+                "model" => Arc::clone(&model),
+                "dp_rank" => Arc::clone(&dp_rank),
+            )
+            .set(load.num_waiting_reqs as f64);
+            gauge!(
+                "smg_engine_token_usage",
+                "worker" => Arc::clone(&worker),
+                "model" => Arc::clone(&model),
+                "dp_rank" => Arc::clone(&dp_rank),
+            )
+            .set(load.token_usage);
+            gauge!(
+                "smg_engine_gen_throughput",
+                "worker" => Arc::clone(&worker),
+                "model" => Arc::clone(&model),
+                "dp_rank" => Arc::clone(&dp_rank),
+            )
+            .set(load.gen_throughput);
+            gauge!(
+                "smg_engine_cache_hit_rate",
+                "worker" => Arc::clone(&worker),
+                "model" => Arc::clone(&model),
+                "dp_rank" => Arc::clone(&dp_rank),
+            )
+            .set(load.cache_hit_rate);
+
+            // PD gauges only when the engine reported a disagg section. Labeled
+            // by dp_rank too, so DP ranks sharing a role don't overwrite.
+            let Some(role) = load.disagg_mode.as_deref() else {
+                continue;
+            };
+            let role = intern_string(role);
+            if let Some(latency) = load.kv_transfer_latency_ms {
+                gauge!(
+                    "smg_engine_pd_kv_transfer_latency_ms",
+                    "worker" => Arc::clone(&worker),
+                    "role" => Arc::clone(&role),
+                    "dp_rank" => Arc::clone(&dp_rank),
+                )
+                .set(latency);
+            }
+            if let Some(speed) = load.kv_transfer_speed_gb_s {
+                gauge!(
+                    "smg_engine_pd_kv_transfer_speed_gb_s",
+                    "worker" => Arc::clone(&worker),
+                    "role" => Arc::clone(&role),
+                    "dp_rank" => Arc::clone(&dp_rank),
+                )
+                .set(speed);
+            }
+            if let Some(reqs) = load.prefill_queue_reqs {
+                gauge!(
+                    "smg_engine_pd_prefill_queue_reqs",
+                    "worker" => Arc::clone(&worker),
+                    "role" => Arc::clone(&role),
+                    "dp_rank" => Arc::clone(&dp_rank),
+                )
+                .set(reqs as f64);
+            }
+            if let Some(reqs) = load.decode_queue_reqs {
+                gauge!(
+                    "smg_engine_pd_decode_queue_reqs",
+                    "worker" => Arc::clone(&worker),
+                    "role" => role,
+                    "dp_rank" => dp_rank,
+                )
+                .set(reqs as f64);
+            }
+        }
+    }
+
+    // ========================================================================
+    // Worker cleanup
+    // ========================================================================
+
+    pub fn remove_worker_metrics(worker_url: &str) {
+        // Intern once, clone (cheap) for each metric
+        let worker = intern_string(worker_url);
+
+        gauge!("smg_worker_cb_consecutive_failures", "worker" => Arc::clone(&worker)).set(0.0);
+        gauge!("smg_worker_cb_consecutive_successes", "worker" => Arc::clone(&worker)).set(0.0);
+        gauge!("smg_worker_requests_active", "worker" => Arc::clone(&worker)).set(0.0);
+        gauge!("smg_pd_prefill_admission_inflight", "worker" => Arc::clone(&worker)).set(0.0);
+
+        // Zero for these metrics have special valid meaning, thus we set to -1 temporarily
+        // (and will remove them completely after https://github.com/metrics-rs/metrics/issues/653)
+        gauge!("smg_worker_cb_state", "worker" => Arc::clone(&worker)).set(-1.0);
+        gauge!("smg_worker_health", "worker" => worker).set(-1.0);
+    }
+
+    /// Sentinel-out `smg_engine_*` series for a removed worker.
+    ///
+    /// metrics-rs cannot delete series, so per the `remove_worker_metrics`
+    /// convention we set each to -1 (an impossible value for these gauges, whose
+    /// 0 is meaningful) until <https://github.com/metrics-rs/metrics/issues/653>.
+    /// `dp_size` bounds the rank labels; the role label is unknown at teardown,
+    /// so the full `dp_rank` × role (prefill/decode/null) space is cleared. The
+    /// label set must exactly match `record_engine_load` (including `model` and
+    /// `dp_rank`) or a fresh series is created instead of overwriting the live one.
+    pub fn remove_engine_load_metrics(worker_url: &str, model_id: &str, dp_size: usize) {
+        let worker = intern_string(worker_url);
+        let model = intern_model_label(model_id);
+
+        for rank in 0..dp_size.max(1) {
+            let dp_rank = intern_string(&rank.to_string());
+            for name in [
+                "smg_engine_running_requests",
+                "smg_engine_waiting_requests",
+                "smg_engine_token_usage",
+                "smg_engine_gen_throughput",
+                "smg_engine_cache_hit_rate",
+            ] {
+                gauge!(
+                    name,
+                    "worker" => Arc::clone(&worker),
+                    "model" => Arc::clone(&model),
+                    "dp_rank" => Arc::clone(&dp_rank),
+                )
+                .set(-1.0);
+            }
+
+            // PD gauges are labeled {worker, role, dp_rank}; the role is unknown
+            // at teardown, so clear every role for this rank.
+            for role in ["prefill", "decode", "null"] {
+                for name in [
+                    "smg_engine_pd_kv_transfer_latency_ms",
+                    "smg_engine_pd_kv_transfer_speed_gb_s",
+                    "smg_engine_pd_prefill_queue_reqs",
+                    "smg_engine_pd_decode_queue_reqs",
+                ] {
+                    gauge!(
+                        name,
+                        "worker" => Arc::clone(&worker),
+                        "role" => role,
+                        "dp_rank" => Arc::clone(&dp_rank),
+                    )
+                    .set(-1.0);
+                }
+            }
+        }
+    }
+}
+
+/// Metrics helpers for tests elsewhere in the crate.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    /// Run `f` under a thread-local Prometheus recorder and return the
+    /// rendered `/metrics` text — the same scrape output the :29000 endpoint
+    /// serves in production.
+    pub(crate) fn render_with_recorder(f: impl FnOnce()) -> String {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, f);
+        handle.render()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    use super::{test_support::render_with_recorder, *};
+
+    #[test]
+    fn tokenizer_activity_registers_both_layers_on_scrape() {
+        let rendered = render_with_recorder(|| {
+            init_metrics();
+            record_tokenizer_cache_activity();
+        });
+        for layer in ["l0", "l1"] {
+            for name in [
+                "smg_tokenizer_cache_lookups_total",
+                "smg_tokenizer_cache_evictions_total",
+                "smg_tokenizer_cache_reused_bytes_total",
+            ] {
+                assert!(rendered
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{name}{{"))
+                        && line.contains(&format!("layer=\"{layer}\""))));
+            }
+        }
+    }
+
+    #[test]
+    fn tokenizer_activity_exports_monotonic_totals_without_double_counting() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            init_metrics();
+            for layer in ["l0", "l1"] {
+                for (hits, misses, evictions, reused_bytes) in [(7, 3, 2, 1024), (9, 4, 3, 2048)] {
+                    let snapshot = CacheActivityStats {
+                        layer,
+                        hits,
+                        misses,
+                        evictions,
+                        reused_bytes,
+                    };
+                    record_tokenizer_cache_activity_snapshot(snapshot);
+                    record_tokenizer_cache_activity_snapshot(snapshot);
+                    // An older concurrent scrape must not decrease counters either.
+                    record_tokenizer_cache_activity_snapshot(CacheActivityStats {
+                        hits: 0,
+                        misses: 0,
+                        evictions: 0,
+                        reused_bytes: 0,
+                        ..snapshot
+                    });
+                    let rendered = handle.render();
+                    for (name, result, value) in [
+                        ("smg_tokenizer_cache_lookups_total", Some("hit"), hits),
+                        ("smg_tokenizer_cache_lookups_total", Some("miss"), misses),
+                        ("smg_tokenizer_cache_evictions_total", None, evictions),
+                        ("smg_tokenizer_cache_reused_bytes_total", None, reused_bytes),
+                    ] {
+                        assert!(rendered.contains(&format!("# TYPE {name} counter")));
+                        assert!(
+                            rendered.lines().any(|line| {
+                                line.starts_with(&format!("{name}{{"))
+                                    && line.contains(&format!("layer=\"{layer}\""))
+                                    && result
+                                        .is_none_or(|r| line.contains(&format!("result=\"{r}\"")))
+                                    && line.ends_with(&format!(" {value}"))
+                            }),
+                            "missing {name} for {layer}: {rendered}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn prefill_worker_removal_resets_admission_gauge() {
+        let rendered = render_with_recorder(|| {
+            Metrics::set_pd_prefill_admission_inflight("http://removed-prefill", 7);
+            Metrics::remove_worker_metrics("http://removed-prefill");
+        });
+        assert_metric(
+            &rendered,
+            "smg_pd_prefill_admission_inflight",
+            &[r#"worker="http://removed-prefill""#],
+            "0",
+        );
+    }
+
+    /// Core engine gauges share these labels for the snapshot fixtures.
+    const CORE_LABELS: [&str; 3] = ["dp_rank=\"2\"", "model=\"m\"", "worker=\"http://w:1\""];
+
+    /// Assert the rendered scrape has a line for `name` carrying every label in
+    /// `labels` and ending in `value`. Label order is exporter-defined, so this
+    /// matches on substrings rather than a fixed label set.
+    fn assert_metric(rendered: &str, name: &str, labels: &[&str], value: &str) {
+        let line = rendered
+            .lines()
+            .find(|l| l.starts_with(&format!("{name}{{")))
+            .unwrap_or_else(|| panic!("metric {name} missing; rendered:\n{rendered}"));
+        for label in labels {
+            assert!(line.contains(label), "{name} missing label {label}: {line}");
+        }
+        assert!(
+            line.ends_with(&format!(" {value}")),
+            "{name} expected value {value}: {line}"
+        );
+    }
+
+    #[test]
+    fn record_engine_load_sets_core_gauges_per_dp_rank() {
+        let response = WorkerLoadResponse {
+            timestamp: "t".to_string(),
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 2,
+                num_running_reqs: 7,
+                num_waiting_reqs: 3,
+                token_usage: 0.5,
+                gen_throughput: 42.0,
+                cache_hit_rate: 0.25,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let rendered = render_with_recorder(|| {
+            Metrics::record_engine_load("http://w:1", "m", &response);
+        });
+
+        // The exporter renders labels in insertion order, so assert on the
+        // metric line's components rather than a fixed label ordering.
+        assert_metric(&rendered, "smg_engine_running_requests", &CORE_LABELS, "7");
+        assert_metric(&rendered, "smg_engine_waiting_requests", &CORE_LABELS, "3");
+        assert_metric(&rendered, "smg_engine_gen_throughput", &CORE_LABELS, "42");
+        // PD gauges absent when no disagg section was reported.
+        assert!(
+            !rendered.contains("smg_engine_pd_"),
+            "PD gauges must not appear without a disagg section; rendered:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn record_engine_load_sets_pd_gauges_when_disagg_present() {
+        let response = WorkerLoadResponse {
+            timestamp: "t".to_string(),
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                disagg_mode: Some("prefill".to_string()),
+                kv_transfer_latency_ms: Some(3.5),
+                kv_transfer_speed_gb_s: Some(12.0),
+                prefill_queue_reqs: Some(9),
+                decode_queue_reqs: Some(4),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let rendered = render_with_recorder(|| {
+            Metrics::record_engine_load("http://w:1", "m", &response);
+        });
+
+        let pd_labels = ["role=\"prefill\"", "worker=\"http://w:1\"", "dp_rank=\"0\""];
+        assert_metric(
+            &rendered,
+            "smg_engine_pd_kv_transfer_latency_ms",
+            &pd_labels,
+            "3.5",
+        );
+        assert_metric(
+            &rendered,
+            "smg_engine_pd_prefill_queue_reqs",
+            &pd_labels,
+            "9",
+        );
+        assert_metric(
+            &rendered,
+            "smg_engine_pd_decode_queue_reqs",
+            &pd_labels,
+            "4",
+        );
+    }
+
+    #[test]
+    fn cache_tree_setters_emit_per_model_gauges() {
+        let rendered = render_with_recorder(|| {
+            Metrics::set_cache_tree_chars("m", 120);
+            Metrics::set_cache_tree_tokens("m", 64);
+            Metrics::set_cache_tree_tenants("m", "string", 3);
+            Metrics::set_cache_tree_tenants("m", "token", 2);
+        });
+
+        assert_metric(&rendered, "smg_cache_tree_chars", &["model=\"m\""], "120");
+        assert_metric(&rendered, "smg_cache_tree_tokens", &["model=\"m\""], "64");
+        // Two tenant series (one per tree kind); series order within the
+        // family is exporter-defined, so match each line independently.
+        for (tree, value) in [("string", "3"), ("token", "2")] {
+            let label = format!("tree=\"{tree}\"");
+            assert!(
+                rendered.lines().any(|l| {
+                    l.starts_with("smg_cache_tree_tenants{")
+                        && l.contains("model=\"m\"")
+                        && l.contains(&label)
+                        && l.ends_with(&format!(" {value}"))
+                }),
+                "smg_cache_tree_tenants {tree} series missing; rendered:\n{rendered}"
+            );
+        }
+    }
+
+    /// The match ratio must render as a real histogram (`_bucket{le=...}`
+    /// lines) once its buckets are registered the way `start_prometheus` does;
+    /// without them the recorder falls back to a summary.
+    #[test]
+    fn cache_aware_decision_metrics_render_counter_and_bucketed_histogram() {
+        let recorder = PrometheusBuilder::new()
+            .set_buckets_for_metric(
+                Matcher::Full(String::from("smg_cache_aware_match_ratio")),
+                CACHE_AWARE_MATCH_RATIO_BUCKETS,
+            )
+            .expect("bucket override")
+            .build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            Metrics::record_worker_cache_aware_policy_branch("tree_match");
+            Metrics::record_worker_cache_aware_policy_branch("tree_match");
+            Metrics::record_worker_cache_aware_policy_branch("spill");
+            Metrics::record_cache_aware_match_ratio(0.0);
+            Metrics::record_cache_aware_match_ratio(0.75);
+        });
+        let rendered = handle.render();
+
+        for (branch, value) in [("tree_match", "2"), ("spill", "1")] {
+            let series =
+                format!("smg_cache_aware_policy_branch_total{{branch=\"{branch}\"}} {value}");
+            assert!(
+                rendered.lines().any(|l| l == series),
+                "{series} missing; rendered:\n{rendered}"
+            );
+        }
+        for (le, count) in [
+            ("0", "1"),
+            ("0.7", "1"),
+            ("0.8", "2"),
+            ("1", "2"),
+            ("+Inf", "2"),
+        ] {
+            let series = format!("smg_cache_aware_match_ratio_bucket{{le=\"{le}\"}} {count}");
+            assert!(
+                rendered.lines().any(|l| l == series),
+                "{series} missing; rendered:\n{rendered}"
+            );
+        }
+        assert!(
+            rendered
+                .lines()
+                .any(|l| l == "smg_cache_aware_match_ratio_count 2"),
+            "histogram count missing; rendered:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("smg_cache_aware_match_ratio{quantile="),
+            "match ratio rendered as a summary; rendered:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn test_prometheus_config_default() {
+        let config = PrometheusConfig::default();
+        assert_eq!(config.port, 29000);
+        assert_eq!(config.host, "0.0.0.0");
+    }
+
+    #[test]
+    fn test_prometheus_config_custom() {
+        let config = PrometheusConfig {
+            port: 8080,
+            host: "127.0.0.1".to_string(),
+            duration_buckets: None,
+        };
+        assert_eq!(config.port, 8080);
+        assert_eq!(config.host, "127.0.0.1");
+    }
+
+    #[test]
+    fn test_prometheus_config_clone() {
+        let config = PrometheusConfig {
+            port: 9090,
+            host: "192.168.1.1".to_string(),
+            duration_buckets: None,
+        };
+        let cloned = config.clone();
+        assert_eq!(cloned.port, config.port);
+        assert_eq!(cloned.host, config.host);
+    }
+
+    #[test]
+    fn test_valid_ipv4_parsing() {
+        let test_cases = vec!["127.0.0.1", "192.168.1.1", "0.0.0.0"];
+
+        for ip_str in test_cases {
+            let config = PrometheusConfig {
+                port: 29000,
+                host: ip_str.to_string(),
+                duration_buckets: None,
+            };
+
+            let ip_addr: IpAddr = config.host.parse().unwrap();
+            assert!(matches!(ip_addr, IpAddr::V4(_)));
+        }
+    }
+
+    #[test]
+    fn test_valid_ipv6_parsing() {
+        let test_cases = vec!["::1", "2001:db8::1", "::"];
+
+        for ip_str in test_cases {
+            let config = PrometheusConfig {
+                port: 29000,
+                host: ip_str.to_string(),
+                duration_buckets: None,
+            };
+
+            let ip_addr: IpAddr = config.host.parse().unwrap();
+            assert!(matches!(ip_addr, IpAddr::V6(_)));
+        }
+    }
+
+    #[test]
+    fn test_invalid_ip_parsing() {
+        let test_cases = vec!["invalid", "256.256.256.256", "hostname"];
+
+        for ip_str in test_cases {
+            let config = PrometheusConfig {
+                port: 29000,
+                host: ip_str.to_string(),
+                duration_buckets: None,
+            };
+
+            let ip_addr: IpAddr = config
+                .host
+                .parse()
+                .unwrap_or(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)));
+
+            assert_eq!(ip_addr, IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)));
+        }
+    }
+
+    #[test]
+    fn test_socket_addr_creation() {
+        let test_cases = vec![("127.0.0.1", 8080), ("0.0.0.0", 29000), ("::1", 9090)];
+
+        for (host, port) in test_cases {
+            let config = PrometheusConfig {
+                port,
+                host: host.to_string(),
+                duration_buckets: None,
+            };
+
+            let ip_addr: IpAddr = config.host.parse().unwrap();
+            let socket_addr = SocketAddr::new(ip_addr, config.port);
+
+            assert_eq!(socket_addr.port(), port);
+            assert_eq!(socket_addr.ip().to_string(), host);
+        }
+    }
+
+    #[test]
+    fn test_socket_addr_with_different_ports() {
+        let ports = vec![0, 80, 8080, 65535];
+
+        for port in ports {
+            let config = PrometheusConfig {
+                port,
+                host: "127.0.0.1".to_string(),
+                duration_buckets: None,
+            };
+
+            let ip_addr: IpAddr = config.host.parse().unwrap();
+            let socket_addr = SocketAddr::new(ip_addr, config.port);
+
+            assert_eq!(socket_addr.port(), port);
+        }
+    }
+
+    #[test]
+    fn test_duration_bucket_coverage() {
+        let test_cases: [(f64, &str); 7] = [
+            (0.0005, "sub-millisecond"),
+            (0.005, "5ms"),
+            (0.05, "50ms"),
+            (1.0, "1s"),
+            (10.0, "10s"),
+            (60.0, "1m"),
+            (240.0, "4m"),
+        ];
+
+        let buckets: [f64; 20] = [
+            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 45.0,
+            60.0, 90.0, 120.0, 180.0, 240.0,
+        ];
+
+        for (duration, label) in test_cases {
+            let bucket_found = buckets
+                .iter()
+                .any(|&b| (b - duration).abs() < 0.0001 || b > duration);
+            assert!(bucket_found, "No bucket found for {duration} ({label})");
+        }
+    }
+
+    #[test]
+    fn test_duration_suffix_matcher() {
+        let matcher = Matcher::Suffix(String::from("duration_seconds"));
+
+        let _matching_metrics = [
+            "request_duration_seconds",
+            "response_duration_seconds",
+            "smg_request_duration_seconds",
+        ];
+
+        let _non_matching_metrics = ["duration_total", "duration_seconds_total", "other_metric"];
+
+        match matcher {
+            Matcher::Suffix(suffix) => assert_eq!(suffix, "duration_seconds"),
+            _ => panic!("Expected Suffix matcher"),
+        }
+    }
+
+    #[test]
+    fn test_prometheus_builder_configuration() {
+        let _config = PrometheusConfig::default();
+
+        let duration_matcher = Matcher::Suffix(String::from("duration_seconds"));
+        let duration_bucket = [
+            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 45.0,
+            60.0, 90.0, 120.0, 180.0, 240.0,
+        ];
+
+        assert_eq!(duration_bucket.len(), 20);
+
+        match duration_matcher {
+            Matcher::Suffix(s) => assert_eq!(s, "duration_seconds"),
+            _ => panic!("Expected Suffix matcher"),
+        }
+    }
+
+    #[test]
+    fn test_upkeep_timeout_duration() {
+        let timeout = Duration::from_secs(5 * 60);
+        assert_eq!(timeout.as_secs(), 300);
+    }
+
+    #[test]
+    fn test_custom_buckets_for_different_metrics() {
+        let request_buckets = [0.001, 0.01, 0.1, 1.0, 10.0];
+        let generate_buckets = [0.1, 0.5, 1.0, 5.0, 30.0, 60.0];
+
+        assert_eq!(request_buckets.len(), 5);
+        assert_eq!(generate_buckets.len(), 6);
+
+        for i in 1..request_buckets.len() {
+            assert!(request_buckets[i] > request_buckets[i - 1]);
+        }
+
+        for i in 1..generate_buckets.len() {
+            assert!(generate_buckets[i] > generate_buckets[i - 1]);
+        }
+    }
+
+    #[test]
+    fn test_port_already_in_use() {
+        let port = 29123;
+
+        if let Ok(_listener) = TcpListener::bind(("127.0.0.1", port)) {
+            let config = PrometheusConfig {
+                port,
+                host: "127.0.0.1".to_string(),
+                duration_buckets: None,
+            };
+
+            assert_eq!(config.port, port);
+        }
+    }
+
+    #[test]
+    fn test_metrics_endpoint_accessibility() {
+        let config = PrometheusConfig {
+            port: 29000,
+            host: "127.0.0.1".to_string(),
+            duration_buckets: None,
+        };
+
+        let ip_addr: IpAddr = config.host.parse().unwrap();
+        let socket_addr = SocketAddr::new(ip_addr, config.port);
+
+        assert_eq!(socket_addr.to_string(), "127.0.0.1:29000");
+    }
+
+    // ========================================================================
+    // String interning tests
+    // ========================================================================
+
+    #[test]
+    fn test_intern_string_returns_same_arc() {
+        let s1 = intern_string("test_model");
+        let s2 = intern_string("test_model");
+
+        // Should return the same Arc (pointer equality)
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(&*s1, "test_model");
+    }
+
+    #[test]
+    fn test_intern_string_different_strings() {
+        let s1 = intern_string("model_a");
+        let s2 = intern_string("model_b");
+
+        // Different strings should have different Arcs
+        assert!(!Arc::ptr_eq(&s1, &s2));
+        assert_eq!(&*s1, "model_a");
+        assert_eq!(&*s2, "model_b");
+    }
+
+    #[test]
+    fn test_intern_string_empty() {
+        let s1 = intern_string("");
+        let s2 = intern_string("");
+
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(&*s1, "");
+    }
+
+    #[test]
+    fn test_interner_size_grows() {
+        let initial_size = interner_size();
+
+        // Intern some unique strings
+        let unique = format!("unique_test_string_{initial_size}");
+        intern_string(&unique);
+
+        assert!(interner_size() > initial_size);
+    }
+
+    #[test]
+    fn test_bool_to_static_str() {
+        assert_eq!(bool_to_static_str(true), "true");
+        assert_eq!(bool_to_static_str(false), "false");
+    }
+
+    #[test]
+    fn test_status_code_to_static_str() {
+        // Common codes should return static strings
+        assert_eq!(status_code_to_static_str(200), Some("200"));
+        assert_eq!(status_code_to_static_str(404), Some("404"));
+        assert_eq!(status_code_to_static_str(500), Some("500"));
+
+        // Uncommon codes should return None
+        assert_eq!(status_code_to_static_str(418), None);
+        assert_eq!(status_code_to_static_str(999), None);
+    }
+
+    #[test]
+    fn test_status_code_to_cow() {
+        // Common codes should be borrowed
+        let cow_200 = status_code_to_cow(200);
+        assert!(matches!(cow_200, Cow::Borrowed(_)));
+        assert_eq!(cow_200, "200");
+
+        // Uncommon codes should be owned
+        let cow_418 = status_code_to_cow(418);
+        assert!(matches!(cow_418, Cow::Owned(_)));
+        assert_eq!(cow_418, "418");
+    }
+
+    #[test]
+    fn test_method_to_static_str() {
+        assert_eq!(method_to_static_str("GET"), "GET");
+        assert_eq!(method_to_static_str("POST"), "POST");
+        assert_eq!(method_to_static_str("UNKNOWN"), "OTHER");
+    }
+
+    // ========================================================================
+    // PD disaggregation metric tests
+    // ========================================================================
+
+    /// Run `f` with a Prometheus recorder installed thread-locally and return
+    /// the rendered /metrics text. Mirrors the helper in `runtime_metrics`.
+    fn with_test_recorder<T>(f: impl FnOnce() -> T) -> (String, T) {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let result = metrics::with_local_recorder(&recorder, f);
+        (handle.render(), result)
+    }
+
+    #[test]
+    fn test_record_pd_prefill_duration_emits_histogram() {
+        let (rendered, ()) = with_test_recorder(|| {
+            Metrics::record_pd_prefill_duration(
+                metrics_labels::BACKEND_PD,
+                "test-model",
+                "vllm",
+                Duration::from_millis(42),
+            );
+        });
+        assert!(
+            rendered.contains("smg_pd_prefill_duration_seconds_count{")
+                && rendered.contains(r#"backend_type="pd""#)
+                && rendered.contains(r#"model="test-model""#)
+                && rendered.contains(r#"runtime="vllm""#),
+            "prefill duration histogram not emitted; rendered:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn test_record_pd_kv_transfer_duration_emits_histogram() {
+        let (rendered, ()) = with_test_recorder(|| {
+            Metrics::record_pd_kv_transfer_duration(
+                metrics_labels::BACKEND_PD,
+                "m",
+                "vllm",
+                Duration::from_millis(7),
+            );
+        });
+        assert!(
+            rendered.contains("smg_pd_kv_transfer_duration_seconds_count"),
+            "kv transfer histogram not emitted; rendered:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn test_record_pd_ttft_emits_histogram() {
+        let (rendered, ()) = with_test_recorder(|| {
+            Metrics::record_pd_ttft(
+                metrics_labels::BACKEND_PD,
+                "m",
+                "sglang",
+                Duration::from_millis(123),
+            );
+        });
+        assert!(
+            rendered.contains("smg_pd_ttft_seconds_count")
+                && rendered.contains(r#"runtime="sglang""#),
+            "pd ttft histogram not emitted; rendered:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn test_record_pd_kv_connector_mode_counts_by_mode() {
+        let (rendered, ()) = with_test_recorder(|| {
+            Metrics::record_pd_kv_connector_mode(metrics_labels::KV_CONNECTOR_MOONCAKE);
+            Metrics::record_pd_kv_connector_mode(metrics_labels::KV_CONNECTOR_MOONCAKE);
+            Metrics::record_pd_kv_connector_mode(metrics_labels::KV_CONNECTOR_NIXL);
+        });
+        assert!(
+            rendered.contains(r#"smg_pd_kv_connector_mode_total{mode="mooncake"} 2"#),
+            "mooncake connector counter wrong; rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(r#"smg_pd_kv_connector_mode_total{mode="nixl"} 1"#),
+            "nixl connector counter wrong; rendered:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn test_record_pd_failure_counters() {
+        let (rendered, ()) = with_test_recorder(|| {
+            Metrics::record_pd_bootstrap_failure();
+            Metrics::record_pd_kv_transfer_failure();
+            Metrics::record_pd_kv_transfer_failure();
+        });
+        assert!(
+            rendered.contains("smg_pd_bootstrap_failures_total 1"),
+            "bootstrap failure counter wrong; rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("smg_pd_kv_transfer_failures_total 2"),
+            "kv transfer failure counter wrong; rendered:\n{rendered}"
+        );
+    }
+}

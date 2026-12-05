@@ -1,0 +1,47 @@
+[package]
+name = "data-connector"
+version = "2.3.4"
+edition = "2021"
+description = "Storage backends for conversations and responses"
+license = "Apache-2.0"
+repository = "https://github.com/smg-project/smg"
+authors = [
+    "Simo Lin <linsimo.mark@gmail.com>",
+    "Chang Su <mckvtl@gmail.com>",
+    "Keyang Ru <rukeyang@gmail.com>",
+]
+keywords = ["storage", "database", "postgres", "redis", "oracle"]
+categories = ["database", "asynchronous"]
+
+[features]
+default = []
+oracle = ["dep:oracle"]
+postgres = ["dep:deadpool", "dep:deadpool-postgres", "dep:tokio-postgres"]
+redis = ["dep:deadpool", "dep:deadpool-redis", "dep:redis"]
+
+[dependencies]
+async-trait.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+parking_lot.workspace = true
+rand.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "rt-multi-thread"] }
+tracing.workspace = true
+ulid = "1.2.1"
+url = "2.5"
+
+# Optional datacenter database backends (disabled by default for single-node macOS)
+deadpool = { version = "0.13", features = ["managed", "rt_tokio_1"], optional = true }
+deadpool-postgres = { version = "0.14.1", optional = true }
+deadpool-redis = { version = "0.23.0", optional = true }
+oracle = { version = "0.6.3", features = ["chrono"], optional = true }
+redis = { version = "1.2.4", features = ["tokio-comp", "json", "connection-manager"], optional = true }
+tokio-postgres = { version = "0.7.18", features = ["runtime", "with-chrono-0_4", "with-serde_json-1", "array-impls"], optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

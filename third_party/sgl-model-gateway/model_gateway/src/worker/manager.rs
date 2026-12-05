@@ -1,0 +1,2329 @@
+//! Worker Management Module
+//!
+//! Provides worker lifecycle operations and fan-out request utilities.
+
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::response::{IntoResponse, Response};
+use chrono::Utc;
+use futures::stream::{self, FuturesUnordered, StreamExt};
+use http::StatusCode;
+use openai_protocol::worker::{
+    EngineAggregateMetricsSnapshot, FlushCacheResult, HealthCheckConfig, ProfileOptions,
+    ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
+};
+use tokio::{
+    sync::{broadcast, mpsc, Notify},
+    task::JoinHandle,
+};
+use tracing::{debug, error, info, warn};
+
+use crate::{
+    observability::metrics::{metrics_labels, Metrics},
+    worker::{
+        event::{WorkerConnected, WorkerEvent},
+        liveness,
+        load_state::LoadSnapshot,
+        metrics_aggregator::{self, MetricPack},
+        registry::{WorkerDescriptor, WorkerId},
+        worker::WorkerTypeExt,
+        ConnectionMode, Worker, WorkerOrigin, WorkerRegistry, WorkerResult, WorkerType,
+    },
+    workflow::{steps::local::discover_grpc_kv_engine_id, Job, JobQueue},
+};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT: usize = 32;
+const MAX_CONCURRENT_HEALTH_PROBES: usize = 128;
+
+/// Result of a fan-out request to a single worker
+struct WorkerResponse {
+    url: String,
+    result: Result<reqwest::Response, reqwest::Error>,
+}
+
+/// Fan out requests to workers in parallel
+///
+/// Requests are addressed to `worker.base_url()`, so under `--dp-aware`
+/// every rank of the same base worker targets the rank-free endpoint —
+/// `worker.url()` carries an `@{dp_rank}` suffix that is SMG-internal and
+/// not a valid server address (#1993). Callers that want one request per
+/// base worker must dedupe by base URL first (see `get_engine_metrics`).
+async fn fan_out(
+    workers: &[Arc<dyn Worker>],
+    endpoint: &str,
+    method: reqwest::Method,
+) -> Vec<WorkerResponse> {
+    let futures: Vec<_> = workers
+        .iter()
+        .map(|worker| {
+            let client = worker.http_client().clone();
+            let url = worker.base_url().to_string();
+            let full_url = format!("{url}/{endpoint}");
+            let api_key = worker.api_key().cloned();
+            let method = method.clone();
+
+            async move {
+                let mut req = client.request(method, &full_url).timeout(REQUEST_TIMEOUT);
+                if let Some(key) = api_key {
+                    req = req.bearer_auth(key);
+                }
+                WorkerResponse {
+                    url,
+                    result: req.send().await,
+                }
+            }
+        })
+        .collect();
+
+    stream::iter(futures)
+        .buffer_unordered(MAX_CONCURRENT)
+        .collect()
+        .await
+}
+
+pub enum EngineMetricsResult {
+    Ok(String),
+    Err(String),
+}
+
+impl IntoResponse for EngineMetricsResult {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Ok(text) => (StatusCode::OK, text).into_response(),
+            Self::Err(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+        }
+    }
+}
+
+/// Lifecycle coordinator for the worker fleet.
+///
+/// Owns the background health check loop, applies the state machine to
+/// probe outcomes, and triggers removal of `Failed` workers when
+/// `--remove-unhealthy-workers` is set. Subscribes to `WorkerRegistry`
+/// events to keep its internal schedule in sync with registrations,
+/// removals, and replacements.
+///
+/// The static helpers (`get_worker_urls`, `flush_cache_all`,
+/// `get_engine_metrics`, `fleet_loads`) are operational commands that
+/// don't depend on lifecycle state and remain associated functions.
+pub struct WorkerManager {
+    handle: Option<JoinHandle<()>>,
+    shutdown_notify: Arc<Notify>,
+}
+
+impl std::fmt::Debug for WorkerManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerManager").finish()
+    }
+}
+
+/// Configuration for the WorkerManager health check loop.
+#[derive(Debug, Clone)]
+pub struct WorkerManagerConfig {
+    /// Default check interval used when a worker has no override.
+    pub default_check_interval_secs: u64,
+    /// If true, submit `Job::RemoveWorker` for workers that reach Failed.
+    pub remove_unhealthy: bool,
+}
+
+impl WorkerManager {
+    /// Start the manager only if the background loop has work to do.
+    ///
+    /// The loop serves two roles: health polling and consuming the connect
+    /// signal that promotes workers waiting on a backend handshake (the
+    /// manager is that signal's sole consumer). When health checks are
+    /// globally disabled AND the ZMQ transport is off AND no worker is already
+    /// awaiting the connect signal, the loop would idle with nothing to
+    /// service, so it is skipped and `None` is returned.
+    ///
+    /// `zmq_transport_enabled` is decided from configuration up front, not from
+    /// the registry, because config workers register in the background after
+    /// this call — the registry snapshot here cannot be trusted to already show
+    /// them. When ZMQ is configured the loop starts regardless of the
+    /// health-check flag so it is ready to consume the connect signal the
+    /// instant a ZMQ worker's handshake lands. Health polling continues to
+    /// honor each worker's own disable flag, so starting the loop with global
+    /// health checks off does not resurrect polling for other transports.
+    pub fn maybe_start(
+        registry: Arc<WorkerRegistry>,
+        config: WorkerManagerConfig,
+        job_queue: Option<Arc<JobQueue>>,
+        health_checks_enabled: bool,
+        zmq_transport_enabled: bool,
+    ) -> Option<Self> {
+        if !health_checks_enabled
+            && !zmq_transport_enabled
+            && !registry.has_workers_awaiting_connect_signal()
+        {
+            info!(
+                "Global health checks disabled, ZMQ transport off, and no workers await the \
+                 connect signal; skipping WorkerManager"
+            );
+            return None;
+        }
+        let default_check_interval_secs = config.default_check_interval_secs;
+        let manager = Self::start(registry, config, job_queue);
+        debug!("Started WorkerManager loop with {default_check_interval_secs}s default interval");
+        Some(manager)
+    }
+
+    /// Create and start the WorkerManager background loop.
+    ///
+    /// Spawns a single task that:
+    ///   - Subscribes to `WorkerRegistry` events to maintain a per-worker
+    ///     deadline schedule.
+    ///   - Probes due workers via `Worker::check_health_async()`.
+    ///   - Applies the state machine to probe outcomes and calls
+    ///     `WorkerRegistry::transition_status()` to publish StatusChanged.
+    ///   - Submits `Job::RemoveWorker` for Failed workers when removal is
+    ///     enabled.
+    pub fn start(
+        registry: Arc<WorkerRegistry>,
+        config: WorkerManagerConfig,
+        job_queue: Option<Arc<JobQueue>>,
+    ) -> Self {
+        let shutdown_notify = Arc::new(Notify::new());
+        let shutdown_clone = shutdown_notify.clone();
+
+        // Subscribe BEFORE snapshotting the registry. Any registration that
+        // lands after this line either (a) is already in the snapshot below
+        // because it happened synchronously on this thread, or (b) arrives
+        // as a Registered event in the broadcast buffer and is idempotently
+        // applied by the event loop. The "a or b" dichotomy is what makes
+        // startup deterministic regardless of task scheduling.
+        let events_rx = registry.subscribe_events();
+
+        // Run the bootstrap reconcile synchronously on the caller's thread
+        // so the initial schedule is captured deterministically — not
+        // whenever the spawned task happens to be scheduled. A worker
+        // registered between WorkerManager::start() returning and the task
+        // running (e.g. the mesh replay loop in server.rs, which runs
+        // synchronously right after start()) would otherwise race the
+        // task's own reconcile call.
+        let mut next_check: HashMap<WorkerId, tokio::time::Instant> = HashMap::new();
+        reconcile_from_registry(&registry, &mut next_check, &config);
+
+        // Drain the connect-readiness signal (workers wake us the instant
+        // their backend handshake lands). Taken once — a second manager on
+        // the same registry would simply run poll-only.
+        let connect_rx = registry.take_connect_signal_receiver();
+
+        let job_queue = if config.remove_unhealthy {
+            job_queue
+        } else {
+            None
+        };
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "WorkerManager loop runs for the lifetime of the registry; handle is stored and abort() runs on drop"
+        )]
+        let handle = tokio::spawn(async move {
+            run_health_loop(
+                registry,
+                events_rx,
+                connect_rx,
+                next_check,
+                config,
+                job_queue,
+                shutdown_clone,
+            )
+            .await;
+        });
+
+        Self {
+            handle: Some(handle),
+            shutdown_notify,
+        }
+    }
+
+    /// Gracefully shut down the WorkerManager loop, awaiting the task.
+    /// Prefer this over dropping when an async context is available — it
+    /// lets the in-flight probe iteration finish instead of aborting.
+    pub async fn shutdown(&mut self) {
+        self.shutdown_notify.notify_one();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for WorkerManager {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct ProbeCompletion {
+    worker_id: WorkerId,
+    worker: Arc<dyn Worker>,
+    expected_revision: u64,
+    launched_status: WorkerStatus,
+    health_config: HealthCheckConfig,
+    probe_result: WorkerResult<()>,
+}
+
+struct RemovalCandidate {
+    worker_id: WorkerId,
+    url: String,
+    expected_revision: u64,
+}
+
+enum ProbeApplyResult {
+    Applied(Option<(WorkerStatus, WorkerStatus)>),
+    Stale,
+}
+
+type ProbeFutures = FuturesUnordered<Pin<Box<dyn Future<Output = ProbeCompletion> + Send>>>;
+
+/// Background task body: deadline-driven probe loop + event subscription.
+///
+/// The loop keeps deadline scheduling, in-flight probe tracking, and event
+/// handling in one place. Probes run concurrently via `FuturesUnordered` so a
+/// slow worker does not block unrelated health checks or registry events.
+///
+/// `next_check` is seeded by `WorkerManager::start()` via a synchronous
+/// `reconcile_from_registry` call, so this function never runs a bootstrap
+/// reconcile of its own — by the time the task is scheduled, the caller's
+/// thread has already captured a consistent registry snapshot. The only
+/// in-loop reconcile is the lag-recovery rebuild triggered by
+/// `RecvError::Lagged`.
+async fn run_health_loop(
+    registry: Arc<WorkerRegistry>,
+    mut events_rx: broadcast::Receiver<WorkerEvent>,
+    mut connect_rx: Option<mpsc::UnboundedReceiver<WorkerConnected>>,
+    mut next_check: HashMap<WorkerId, tokio::time::Instant>,
+    config: WorkerManagerConfig,
+    job_queue: Option<Arc<JobQueue>>,
+    shutdown: Arc<Notify>,
+) {
+    let mut probes: ProbeFutures = FuturesUnordered::new();
+    let mut in_flight: HashSet<WorkerId> = HashSet::new();
+
+    loop {
+        let now = tokio::time::Instant::now();
+        let removals = queue_due_probes(
+            &registry,
+            &config,
+            &mut next_check,
+            &mut in_flight,
+            &mut probes,
+            now,
+        );
+        for removal in removals {
+            if let Some(jq) = job_queue.as_ref() {
+                submit_removal_job(
+                    &registry,
+                    &removal.worker_id,
+                    &removal.url,
+                    removal.expected_revision,
+                    jq,
+                )
+                .await;
+            }
+        }
+
+        let sleep_until = next_check
+            .values()
+            .min()
+            .copied()
+            .unwrap_or_else(|| now + Duration::from_secs(config.default_check_interval_secs));
+
+        tokio::select! {
+            Some(completion) = probes.next(), if !probes.is_empty() => {
+                let worker_id = completion.worker_id.clone();
+                in_flight.remove(&worker_id);
+                if matches!(
+                    apply_probe_completion(&registry, completion, job_queue.as_ref()).await,
+                    ProbeApplyResult::Applied(Some((_, WorkerStatus::Failed)))
+                ) && config.remove_unhealthy
+                {
+                    // Removal is in flight; stop probing. Without removal the
+                    // worker stays scheduled so a restart rejoins.
+                    next_check.remove(&worker_id);
+                }
+            }
+            () = tokio::time::sleep_until(sleep_until) => {}
+            signal = recv_connect_signal(&mut connect_rx) => {
+                match signal {
+                    Some(connected) => {
+                        apply_connect_signal(&registry, connected, &mut next_check, &config);
+                    }
+                    // Every sender lives on the registry (Arc), so recv() only
+                    // returns None if the registry itself is gone. Drop the
+                    // branch so the loop stops polling a dead channel.
+                    None => connect_rx = None,
+                }
+            }
+            event = events_rx.recv() => {
+                match event {
+                    Ok(WorkerEvent::Registered { worker_id, worker }) => {
+                        schedule_worker_at(
+                            &mut next_check,
+                            worker_id,
+                            worker.status(),
+                            &worker.metadata().health_config,
+                            &config,
+                            tokio::time::Instant::now(),
+                            true,
+                        );
+                    }
+                    Ok(WorkerEvent::Removed { worker_id, .. }) => {
+                        next_check.remove(&worker_id);
+                    }
+                    Ok(WorkerEvent::Replaced { worker_id, new, .. }) => {
+                        schedule_worker_at(
+                            &mut next_check,
+                            worker_id,
+                            new.status(),
+                            &new.metadata().health_config,
+                            &config,
+                            tokio::time::Instant::now(),
+                            true,
+                        );
+                    }
+                    Ok(WorkerEvent::StatusChanged { .. }) => {
+                        // Self-published; nothing to do.
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(
+                            "WorkerManager lagged {n} events; rebuilding schedule from registry"
+                        );
+                        next_check.clear();
+                        reconcile_from_registry(&registry, &mut next_check, &config);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        debug!("WorkerEvent channel closed; WorkerManager exiting");
+                        return;
+                    }
+                }
+            }
+            () = shutdown.notified() => {
+                debug!("WorkerManager received shutdown signal");
+                return;
+            }
+        }
+    }
+}
+
+/// Side-effect-free startup reconcile: rebuild the schedule from the
+/// current registry snapshot without publishing new events or removals.
+fn reconcile_from_registry(
+    registry: &Arc<WorkerRegistry>,
+    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    config: &WorkerManagerConfig,
+) {
+    let now = tokio::time::Instant::now();
+    for descriptor in registry.reconcile_snapshot() {
+        schedule_descriptor_at(next_check, descriptor, config, now, false);
+    }
+}
+
+fn queue_due_probes(
+    registry: &Arc<WorkerRegistry>,
+    config: &WorkerManagerConfig,
+    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    in_flight: &mut HashSet<WorkerId>,
+    probes: &mut ProbeFutures,
+    now: tokio::time::Instant,
+) -> Vec<RemovalCandidate> {
+    let capacity = MAX_CONCURRENT_HEALTH_PROBES.saturating_sub(in_flight.len());
+    if capacity == 0 {
+        return Vec::new();
+    }
+
+    let due_ids: Vec<WorkerId> = next_check
+        .iter()
+        .filter(|(worker_id, deadline)| now >= **deadline && !in_flight.contains(*worker_id))
+        .map(|(worker_id, _)| worker_id.clone())
+        .take(capacity)
+        .collect();
+
+    let mut removals = Vec::new();
+    for worker_id in due_ids {
+        let Some(worker) = registry.get(&worker_id) else {
+            next_check.remove(&worker_id);
+            continue;
+        };
+
+        let health_config = worker.metadata().health_config.clone();
+        if health_config.disable_health_check {
+            next_check.remove(&worker_id);
+            continue;
+        }
+
+        let launched_status = worker.status();
+        let expected_revision = worker.revision();
+        if launched_status == WorkerStatus::Failed && config.remove_unhealthy {
+            // Removal takes it from here. A Failed worker that is not being
+            // removed keeps its probe slot below, so an engine that comes back
+            // on the same address is noticed and promoted.
+            next_check.remove(&worker_id);
+            removals.push(RemovalCandidate {
+                worker_id: worker_id.clone(),
+                url: worker.base_url().to_string(),
+                expected_revision,
+            });
+            continue;
+        }
+        if launched_status == WorkerStatus::Draining {
+            // Drain is owned by the worker_removal workflow's
+            // DrainWorkersStep — probing here would only churn metrics
+            // and `compute_next_status` is a no-op for Draining anyway.
+            // Don't push a removal: the workflow already has one in flight.
+            next_check.remove(&worker_id);
+            continue;
+        }
+
+        let next_deadline = now
+            + Duration::from_secs(resolved_interval_secs(
+                &health_config,
+                config.default_check_interval_secs,
+            ));
+        next_check.insert(worker_id.clone(), next_deadline);
+        in_flight.insert(worker_id.clone());
+        probes.push(Box::pin(async move {
+            let probe_result = worker.check_health_async().await;
+            if probe_result.is_ok() && engine_id_may_be_stale(launched_status, worker.as_ref()) {
+                let timeout = Duration::from_secs(health_config.timeout_secs.max(1));
+                refresh_kv_engine_id_after_recovery(&worker, timeout).await;
+            }
+            ProbeCompletion {
+                worker_id,
+                worker,
+                expected_revision,
+                launched_status,
+                health_config,
+                probe_result,
+            }
+        }));
+    }
+
+    removals
+}
+
+async fn apply_probe_completion(
+    registry: &Arc<WorkerRegistry>,
+    completion: ProbeCompletion,
+    job_queue: Option<&Arc<JobQueue>>,
+) -> ProbeApplyResult {
+    let ProbeCompletion {
+        worker_id,
+        worker,
+        expected_revision,
+        launched_status,
+        health_config,
+        probe_result,
+    } = completion;
+
+    let probe_ok = match probe_result {
+        Ok(()) => true,
+        Err(err) => {
+            warn!(
+                worker_url = %worker.url(),
+                error = %err,
+                "Health probe failed"
+            );
+            false
+        }
+    };
+    Metrics::record_worker_health_check(
+        worker.worker_type().as_metric_label(),
+        if probe_ok {
+            metrics_labels::CB_SUCCESS
+        } else {
+            metrics_labels::CB_FAILURE
+        },
+    );
+    if probe_ok {
+        liveness::on_probe_passed(&worker);
+    }
+
+    let Some(((), transition)) =
+        registry.apply_if_revision(&worker_id, expected_revision, |current_worker| {
+            if launched_status == WorkerStatus::Pending {
+                current_worker.total_pending_probes_increment();
+            }
+            (
+                (),
+                compute_next_status(current_worker, probe_ok, &health_config),
+            )
+        })
+    else {
+        debug!(
+            worker_url = %worker.url(),
+            expected_revision,
+            "Discarding stale probe outcome after worker replacement"
+        );
+        return ProbeApplyResult::Stale;
+    };
+
+    if let Some((old, new)) = transition {
+        debug!(
+            worker_url = %worker.url(),
+            ?old,
+            ?new,
+            "Worker status transition"
+        );
+        if new == WorkerStatus::Failed {
+            if let Some(jq) = job_queue {
+                submit_removal_job(
+                    registry,
+                    &worker_id,
+                    worker.base_url(),
+                    expected_revision,
+                    jq,
+                )
+                .await;
+            }
+        }
+    }
+
+    ProbeApplyResult::Applied(transition)
+}
+
+/// Await the next connect-readiness signal, or park forever when there is no
+/// receiver (health checks disabled, or a second manager already took it). The
+/// `pending()` arm keeps this `select!` branch dormant instead of busy-looping.
+async fn recv_connect_signal(
+    rx: &mut Option<mpsc::UnboundedReceiver<WorkerConnected>>,
+) -> Option<WorkerConnected> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Promote a worker whose backend handshake just completed, or that the
+/// health checker demoted and that has just answered a contact (see
+/// `worker::liveness::on_contact`), without waiting for its next scheduled
+/// poll. Resolves the URL to a live worker id and flips the status through the
+/// revision-checked setter, so a signal that lost a race with a same-URL
+/// replacement — or a worker already removed — is discarded.
+fn apply_connect_signal(
+    registry: &Arc<WorkerRegistry>,
+    connected: WorkerConnected,
+    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    config: &WorkerManagerConfig,
+) {
+    let WorkerConnected { url, revision } = connected;
+    let Some(worker_id) = registry.get_id_by_url(&url) else {
+        debug!(worker_url = %url, "Connect signal for an unknown worker; ignoring");
+        return;
+    };
+    // A Failed worker under removal is on its way out: the contact that
+    // signalled it was a last poll, not a return.
+    if config.remove_unhealthy
+        && registry
+            .get(&worker_id)
+            .is_some_and(|worker| worker.status() == WorkerStatus::Failed)
+    {
+        debug!(worker_url = %url, "Connect signal for a worker being removed; ignoring");
+        return;
+    }
+    match registry.transition_status_if_revision(&worker_id, revision, WorkerStatus::Ready) {
+        Some((old, new)) => {
+            debug!(worker_url = %url, ?old, ?new, "Promoted worker on connect signal");
+            // A Failed worker may have been dropped from the schedule (removal
+            // enabled); a promoted one is serving traffic, so it must be probed
+            // again — otherwise a later
+            // engine death would leave it Ready with a dead client forever.
+            if let Some(worker) = registry.get(&worker_id) {
+                schedule_worker_at(
+                    next_check,
+                    worker_id,
+                    new,
+                    &worker.metadata().health_config,
+                    config,
+                    tokio::time::Instant::now(),
+                    false,
+                );
+            }
+        }
+        None => {
+            // No transition: already Ready (idempotent), or a stale revision
+            // after a same-URL replacement. Polling covers either case.
+            debug!(worker_url = %url, "Connect signal applied no transition");
+        }
+    }
+}
+
+fn resolved_interval_secs(health_config: &HealthCheckConfig, default_interval_secs: u64) -> u64 {
+    if health_config.check_interval_secs > 0 {
+        health_config.check_interval_secs
+    } else {
+        default_interval_secs
+    }
+}
+
+fn schedule_descriptor_at(
+    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    descriptor: WorkerDescriptor,
+    config: &WorkerManagerConfig,
+    now: tokio::time::Instant,
+    immediate: bool,
+) {
+    if descriptor.disable_health_check {
+        next_check.remove(&descriptor.worker_id);
+        return;
+    }
+    if descriptor.status == WorkerStatus::Failed && config.remove_unhealthy {
+        // Startup reconcile and lagged rebuild must be side-effect-free, and
+        // scheduling a Failed worker under removal would queue its removal.
+        // Without removal the probe is the only effect, and it is how a
+        // restarted engine rejoins.
+        next_check.remove(&descriptor.worker_id);
+        return;
+    }
+
+    let delay = if immediate {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(if descriptor.check_interval_secs > 0 {
+            descriptor.check_interval_secs
+        } else {
+            config.default_check_interval_secs
+        })
+    };
+    next_check.insert(descriptor.worker_id, now + delay);
+}
+
+fn schedule_worker_at(
+    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    worker_id: WorkerId,
+    status: WorkerStatus,
+    health_config: &HealthCheckConfig,
+    config: &WorkerManagerConfig,
+    now: tokio::time::Instant,
+    immediate: bool,
+) {
+    schedule_descriptor_at(
+        next_check,
+        WorkerDescriptor {
+            worker_id,
+            status,
+            disable_health_check: health_config.disable_health_check,
+            check_interval_secs: health_config.check_interval_secs,
+        },
+        config,
+        now,
+        immediate,
+    );
+}
+
+/// Whether a probe launched at `launched_status` that succeeds should re-read
+/// the worker's KV engine id: after a failure (the engine may be a new
+/// process), while a worker that registered before its engine reported an id
+/// is still pending, or while a Ready worker's last recovery re-read has not
+/// been confirmed. A Draining worker, or a pending one that already has an
+/// id, is the same process registration read.
+fn engine_id_may_be_stale(launched_status: WorkerStatus, worker: &dyn Worker) -> bool {
+    match launched_status {
+        WorkerStatus::Failed | WorkerStatus::NotReady => true,
+        WorkerStatus::Pending => worker.kv_engine_id().is_none(),
+        WorkerStatus::Ready => !worker.kv_engine_id_confirmed(),
+        WorkerStatus::Draining => false,
+    }
+}
+
+/// A PD worker that answers its probe again may be a new engine process on
+/// the same address, with a new KV transfer engine id (#2491); a worker
+/// registered while its engine was still coming up may have none at all.
+/// Re-read the id before the worker is promoted, so the next handoff is
+/// minted for the engine that is actually there. Only gRPC engines report
+/// the id. The read is bounded by the probe timeout: one that fails or
+/// expires keeps the previous id, says so, and is retried on the next probe;
+/// one that completes without an id keeps the previous id and is not
+/// retried. A stale id is a better outcome than a probe slot held forever or
+/// a handoff with no id at all, and an id the engine does report wins over
+/// the spec's: it is the one a handoff must target.
+async fn refresh_kv_engine_id_after_recovery(worker: &Arc<dyn Worker>, timeout: Duration) {
+    let spec = &worker.metadata().spec;
+    if !matches!(spec.worker_type, WorkerType::Prefill | WorkerType::Decode)
+        || *worker.connection_mode() != ConnectionMode::Grpc
+        || spec.kv_connector.is_none()
+    {
+        return;
+    }
+    let read = tokio::time::timeout(
+        timeout,
+        discover_grpc_kv_engine_id(worker.url(), spec.runtime_type.as_str()),
+    )
+    .await;
+    // A read that did not complete leaves the id unconfirmed, so the next
+    // probe retries instead of the worker serving with a possibly stale id
+    // until its next outage. A completed read confirms it, whether or not
+    // the engine reports an id: there is nothing to retry.
+    worker.set_kv_engine_id_confirmed(false);
+    match read {
+        Ok(Ok(Some(discovered))) => {
+            let previous = worker.kv_engine_id();
+            if worker.refresh_kv_engine_id(Some(discovered.clone())) {
+                info!(
+                    worker_url = %worker.url(),
+                    ?previous,
+                    discovered,
+                    "Recovered PD worker reports a new KV engine id"
+                );
+            }
+            worker.set_kv_engine_id_confirmed(true);
+        }
+        // The engine completed the read and reports no id (a servicer that
+        // predates it, or a connector without one). A known id is kept, never
+        // cleared, and nothing is retried.
+        Ok(Ok(None)) => {
+            match worker.kv_engine_id() {
+                Some(previous) => warn!(
+                    worker_url = %worker.url(),
+                    previous,
+                    "Recovered PD worker reports no KV engine id; keeping the previous one"
+                ),
+                None => debug!(
+                    worker_url = %worker.url(),
+                    "PD worker reports no KV engine id; handoffs carry none"
+                ),
+            }
+            worker.set_kv_engine_id_confirmed(true);
+        }
+        Ok(Err(error)) => warn!(
+            worker_url = %worker.url(),
+            %error,
+            "Could not re-read the KV engine id of a recovered PD worker; keeping the previous one and retrying on the next probe"
+        ),
+        Err(_) => warn!(
+            worker_url = %worker.url(),
+            timeout_secs = timeout.as_secs(),
+            "Re-reading the KV engine id of a recovered PD worker timed out; keeping the previous one and retrying on the next probe"
+        ),
+    }
+}
+
+/// Apply the state machine to a probe outcome. Returns the next status if
+/// a transition is needed, `None` if the worker stays in its current state.
+///
+/// State machine rules:
+///   - Pending → Ready on `success_threshold` consecutive successes
+///   - Pending → Failed on `max_pending_probes` (10 × failure_threshold) total
+///   - NotReady → Ready on `success_threshold` consecutive successes
+///   - NotReady → Failed on `liveness_failure_threshold` (3 × failure_threshold)
+///   - Ready → NotReady on `failure_threshold` consecutive failures
+///   - Failed → Ready on `success_threshold` consecutive successes: the engine
+///     came back on the same address (a restart), and without
+///     `--remove-unhealthy-workers` this is the only way it rejoins
+///   - Failed stays Failed on failure; Draining never transitions here
+fn compute_next_status(
+    worker: &Arc<dyn Worker>,
+    probe_ok: bool,
+    health_config: &HealthCheckConfig,
+) -> Option<WorkerStatus> {
+    let current_status = worker.status();
+    let success_threshold = health_config.success_threshold as usize;
+    let failure_threshold = health_config.failure_threshold as usize;
+    // Liveness threshold: tolerate longer outages before declaring Failed,
+    // analogous to K8s having separate readiness and liveness probes.
+    let liveness_threshold = failure_threshold * 3;
+    // Pending cap: prevent misconfigured URLs from sitting in Pending forever.
+    let max_pending_probes = failure_threshold * 10;
+
+    if probe_ok {
+        worker.consecutive_failures_reset();
+        let successes = worker.consecutive_successes_increment();
+
+        if matches!(
+            current_status,
+            WorkerStatus::Pending | WorkerStatus::NotReady | WorkerStatus::Failed
+        ) && successes >= success_threshold
+        {
+            worker.consecutive_successes_reset();
+            worker.total_pending_probes_reset();
+            return Some(WorkerStatus::Ready);
+        }
+
+        // Even on a successful probe, enforce the Pending cap. A worker
+        // that flaps F,S,F,S,... never reaches success_threshold and would
+        // otherwise grow `total_pending_probes` without bound.
+        if current_status == WorkerStatus::Pending
+            && worker.total_pending_probes() >= max_pending_probes
+        {
+            worker.consecutive_successes_reset();
+            worker.consecutive_failures_reset();
+            return Some(WorkerStatus::Failed);
+        }
+
+        None
+    } else {
+        worker.consecutive_successes_reset();
+        let failures = worker.consecutive_failures_increment();
+
+        match current_status {
+            WorkerStatus::Ready => {
+                if failures >= failure_threshold {
+                    worker.consecutive_failures_reset();
+                    return Some(WorkerStatus::NotReady);
+                }
+            }
+            WorkerStatus::NotReady => {
+                if failures >= liveness_threshold {
+                    worker.consecutive_failures_reset();
+                    return Some(WorkerStatus::Failed);
+                }
+            }
+            WorkerStatus::Pending => {
+                if worker.total_pending_probes() >= max_pending_probes {
+                    worker.consecutive_failures_reset();
+                    return Some(WorkerStatus::Failed);
+                }
+            }
+            WorkerStatus::Failed | WorkerStatus::Draining => {
+                // Nowhere further down to go. Failed is removed by
+                // `--remove-unhealthy-workers` and otherwise stays probed so
+                // a restart is noticed; Draining is removed by the discovery
+                // drain timer once in-flight requests settle.
+            }
+        }
+
+        None
+    }
+}
+
+/// Failed mesh-imported workers stay registered (demoted, unroutable):
+/// they are owner-managed, and a local removal only desynchronizes this
+/// node — the live CRDT key re-imports the worker on the next reconcile,
+/// probes fail again, and the remove/re-import loop churns forever.
+fn should_remove_failed(registry: &Arc<WorkerRegistry>, worker_id: &WorkerId) -> bool {
+    registry.origin_of(worker_id) != Some(WorkerOrigin::Mesh)
+}
+
+async fn submit_removal_job(
+    registry: &Arc<WorkerRegistry>,
+    worker_id: &WorkerId,
+    worker_url: &str,
+    expected_revision: u64,
+    job_queue: &Arc<JobQueue>,
+) {
+    if !should_remove_failed(registry, worker_id) {
+        debug!(
+            worker_id = %worker_id.as_str(),
+            "skipping removal of failed mesh-imported worker (owner-managed)"
+        );
+        return;
+    }
+    let url = worker_url.to_string();
+    warn!(
+        worker_id = %worker_id.as_str(),
+        worker_url = %url,
+        expected_revision,
+        "Removing failed worker from registry"
+    );
+    // Guard the failed worker by its own id. The url is a DP base, so the
+    // removal step matches the whole rank group; a bare revision would take
+    // out every sibling that happens to sit at the same revision.
+    let expected_revisions = HashMap::from([(worker_id.as_str().to_string(), expected_revision)]);
+    if let Err(e) = job_queue
+        .submit(Job::RemoveWorker {
+            url: url.clone(),
+            expected_revisions: Some(expected_revisions),
+        })
+        .await
+    {
+        error!(
+            worker_url = %url,
+            error = %e,
+            "Failed to submit worker removal job"
+        );
+    }
+}
+
+impl WorkerManager {
+    pub fn get_worker_urls(registry: &Arc<WorkerRegistry>) -> Vec<String> {
+        registry
+            .get_all()
+            .iter()
+            .map(|w| w.url().to_string())
+            .collect()
+    }
+
+    /// Fan an admin operation out to workers in parallel, collecting
+    /// successful worker URLs and per-worker failure messages.
+    ///
+    /// The connection-mode dispatch (HTTP endpoint vs gRPC RPC) lives in
+    /// the [`Worker`] admin methods, so the fan-out is uniform.
+    async fn admin_fan_out<F, Fut>(
+        workers: Vec<Arc<dyn Worker>>,
+        op: F,
+    ) -> (Vec<String>, Vec<(String, String)>)
+    where
+        F: Fn(Arc<dyn Worker>) -> Fut,
+        Fut: Future<Output = WorkerResult<()>>,
+    {
+        let futures: Vec<_> = workers
+            .into_iter()
+            .map(|worker| {
+                let url = worker.url().to_string();
+                let fut = op(worker);
+                async move { (url, fut.await) }
+            })
+            .collect();
+
+        let results: Vec<(String, WorkerResult<()>)> = stream::iter(futures)
+            .buffer_unordered(MAX_CONCURRENT)
+            .collect()
+            .await;
+
+        let mut successful = Vec::new();
+        let mut failed = Vec::new();
+        for (url, result) in results {
+            match result {
+                Ok(()) => successful.push(url),
+                Err(e) => failed.push((url, e.to_string())),
+            }
+        }
+        (successful, failed)
+    }
+
+    /// Workers targeted by an admin op: all registered workers, or only
+    /// the worker(s) whose URL matches the filter.
+    fn admin_target_workers(
+        worker_registry: &WorkerRegistry,
+        url_filter: Option<&str>,
+    ) -> Vec<Arc<dyn Worker>> {
+        let workers = worker_registry.get_all();
+        match url_filter {
+            Some(url) => workers.into_iter().filter(|w| w.url() == url).collect(),
+            None => workers,
+        }
+    }
+
+    pub async fn flush_cache_all(worker_registry: &WorkerRegistry) -> FlushCacheResult {
+        let all_workers = worker_registry.get_all();
+        let total_workers = all_workers.len();
+        let http_workers = all_workers
+            .iter()
+            .filter(|w| matches!(w.connection_mode(), ConnectionMode::Http))
+            .count();
+        // ZMQ engines have no cache-flush RPC; fan out only to workers that can
+        // succeed instead of reporting every ZMQ worker as failed.
+        let (workers, zmq_workers): (Vec<_>, Vec<_>) = all_workers
+            .into_iter()
+            .partition(|w| !matches!(w.connection_mode(), ConnectionMode::Zmq));
+        let zmq_skipped = zmq_workers.len();
+        let grpc_workers = total_workers - http_workers - zmq_skipped;
+
+        if workers.is_empty() {
+            let message = if zmq_skipped > 0 {
+                format!(
+                    "No cache-flush-capable workers available \
+                     ({zmq_skipped} ZMQ workers skipped: no cache-flush RPC)"
+                )
+            } else {
+                "No workers available for cache flush".to_string()
+            };
+            info!("{}", message);
+            return FlushCacheResult {
+                successful: vec![],
+                failed: vec![],
+                total_workers,
+                http_workers,
+                grpc_workers,
+                zmq_workers: zmq_skipped,
+                message,
+            };
+        }
+
+        info!(
+            "Flushing cache on {} workers ({} HTTP, {} gRPC, {} ZMQ skipped)",
+            workers.len(),
+            http_workers,
+            grpc_workers,
+            zmq_skipped
+        );
+
+        let (successful, failed) =
+            Self::admin_fan_out(workers, |w| async move { w.flush_cache().await }).await;
+
+        let mut message = if failed.is_empty() {
+            format!(
+                "Successfully flushed cache on all {} workers",
+                successful.len()
+            )
+        } else {
+            format!(
+                "Cache flush: {} succeeded, {} failed",
+                successful.len(),
+                failed.len()
+            )
+        };
+        if zmq_skipped > 0 {
+            message.push_str(&format!(
+                " ({zmq_skipped} ZMQ workers skipped: no cache-flush RPC)"
+            ));
+        }
+
+        info!("{}", message);
+
+        FlushCacheResult {
+            successful,
+            failed,
+            total_workers,
+            http_workers,
+            grpc_workers,
+            zmq_workers: zmq_skipped,
+            message,
+        }
+    }
+
+    /// Start a profiling run on all workers, or on the single worker
+    /// matching `worker_url`.
+    pub async fn start_profile_all(
+        worker_registry: &WorkerRegistry,
+        options: &ProfileOptions,
+        worker_url: Option<&str>,
+    ) -> ProfileResult {
+        let workers = Self::admin_target_workers(worker_registry, worker_url);
+        let total_workers = workers.len();
+
+        if workers.is_empty() {
+            return ProfileResult {
+                successful: vec![],
+                failed: vec![],
+                total_workers,
+                message: match worker_url {
+                    Some(url) => format!("No worker matching url '{url}'"),
+                    None => "No workers available for profiling".to_string(),
+                },
+            };
+        }
+
+        info!("Starting profiling on {} workers", total_workers);
+
+        let options = options.clone();
+        let (successful, failed) = Self::admin_fan_out(workers, move |w| {
+            let options = options.clone();
+            async move { w.start_profile(&options).await }
+        })
+        .await;
+
+        let message = if failed.is_empty() {
+            format!(
+                "Successfully started profiling on all {} workers",
+                successful.len()
+            )
+        } else {
+            format!(
+                "Profile start: {} succeeded, {} failed",
+                successful.len(),
+                failed.len()
+            )
+        };
+
+        info!("{}", message);
+
+        ProfileResult {
+            successful,
+            failed,
+            total_workers,
+            message,
+        }
+    }
+
+    /// Stop the in-flight profiling run on all workers, or on the single
+    /// worker matching `worker_url`.
+    pub async fn stop_profile_all(
+        worker_registry: &WorkerRegistry,
+        worker_url: Option<&str>,
+    ) -> ProfileResult {
+        let workers = Self::admin_target_workers(worker_registry, worker_url);
+        let total_workers = workers.len();
+
+        if workers.is_empty() {
+            return ProfileResult {
+                successful: vec![],
+                failed: vec![],
+                total_workers,
+                message: match worker_url {
+                    Some(url) => format!("No worker matching url '{url}'"),
+                    None => "No workers available for profiling".to_string(),
+                },
+            };
+        }
+
+        info!("Stopping profiling on {} workers", total_workers);
+
+        let (successful, failed) =
+            Self::admin_fan_out(workers, |w| async move { w.stop_profile().await }).await;
+
+        let message = if failed.is_empty() {
+            format!(
+                "Successfully stopped profiling on all {} workers",
+                successful.len()
+            )
+        } else {
+            format!(
+                "Profile stop: {} succeeded, {} failed",
+                successful.len(),
+                failed.len()
+            )
+        };
+
+        info!("{}", message);
+
+        ProfileResult {
+            successful,
+            failed,
+            total_workers,
+            message,
+        }
+    }
+
+    /// Build the fleet-wide load body from the monitor's published
+    /// snapshot: the same numbers the routing policies are acting on.
+    ///
+    /// No request reaches a worker. That is what makes the route safe to
+    /// stack — a gateway registered as a worker under another gateway
+    /// answers from its cache instead of fanning one upstream poll out
+    /// across its whole fleet.
+    ///
+    /// Workers the monitor has no load for are left out rather than reported
+    /// as idle, so a gateway that has not polled yet answers with an empty
+    /// `loads` array.
+    pub(crate) fn fleet_loads(
+        worker_registry: &WorkerRegistry,
+        snapshot: &LoadSnapshot,
+        model_id: Option<&str>,
+    ) -> WorkerLoadResponse {
+        let mut workers = worker_registry.get_all();
+        workers.sort_by(|a, b| a.url().cmp(b.url()));
+
+        let mut loads = Vec::new();
+        for worker in workers {
+            if model_id.is_some_and(|model| !worker.supports_model(model)) {
+                continue;
+            }
+            let Some(report) = snapshot.get(worker.url()) else {
+                continue;
+            };
+            let worker_type = worker.worker_type().to_string();
+            loads.extend(report.loads.iter().map(|rank| SchedulerLoadSnapshot {
+                worker: Some(worker.url().to_string()),
+                worker_type: Some(worker_type.clone()),
+                ..rank.clone()
+            }));
+        }
+
+        WorkerLoadResponse {
+            timestamp: Utc::now().to_rfc3339(),
+            version: format!("smg-{}", env!("CARGO_PKG_VERSION")),
+            dp_rank_count: loads.len() as i32,
+            aggregate: EngineAggregateMetricsSnapshot::from_ranks(&loads),
+            loads,
+            sampled_at: None,
+        }
+    }
+
+    pub async fn get_engine_metrics(worker_registry: &WorkerRegistry) -> EngineMetricsResult {
+        let workers = worker_registry.get_all();
+
+        if workers.is_empty() {
+            return EngineMetricsResult::Err("No available workers".to_string());
+        }
+
+        // Scrape each base worker once: under `--dp-aware` all ranks share
+        // the base URL, so per-rank fan-out would repeat identical scrapes
+        // (#1993).
+        let mut seen = HashSet::new();
+        let workers: Vec<Arc<dyn Worker>> = workers
+            .into_iter()
+            .filter(|w| seen.insert(w.base_url().to_string()))
+            .collect();
+
+        let responses = fan_out(&workers, "metrics", reqwest::Method::GET).await;
+
+        let mut metric_packs = Vec::new();
+        for resp in responses {
+            if let Ok(r) = resp.result {
+                if r.status().is_success() {
+                    if let Ok(text) = r.text().await {
+                        metric_packs.push(MetricPack {
+                            labels: vec![("worker_addr".into(), resp.url)],
+                            metrics_text: text,
+                        });
+                    }
+                }
+            }
+        }
+
+        if metric_packs.is_empty() {
+            return EngineMetricsResult::Err("All backend requests failed".to_string());
+        }
+
+        match metrics_aggregator::aggregate_metrics(metric_packs) {
+            Ok(text) => EngineMetricsResult::Ok(text),
+            Err(e) => EngineMetricsResult::Err(format!("Failed to aggregate metrics: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    /// The re-read gate: after a failure always, while pending only without
+    /// an id, while Ready only until a re-read has confirmed the id, never
+    /// while draining.
+    #[test]
+    fn the_engine_id_is_re_read_after_a_failure_while_pending_without_one_or_until_confirmed() {
+        let worker = |kv_engine_id: Option<&str>| -> Arc<dyn Worker> {
+            let mut builder = BasicWorkerBuilder::new("grpc://p:1")
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector("MooncakeConnector");
+            if let Some(id) = kv_engine_id {
+                builder = builder.kv_engine_id(id);
+            }
+            Arc::new(builder.build())
+        };
+        let with_id = worker(Some("eng"));
+        let without_id = worker(None);
+        let unconfirmed = worker(Some("eng"));
+        unconfirmed.set_kv_engine_id_confirmed(false);
+        let cases = [
+            (WorkerStatus::Failed, &with_id, true),
+            (WorkerStatus::NotReady, &with_id, true),
+            (WorkerStatus::Pending, &with_id, false),
+            (WorkerStatus::Pending, &without_id, true),
+            (WorkerStatus::Ready, &with_id, false),
+            (WorkerStatus::Ready, &without_id, false),
+            (WorkerStatus::Ready, &unconfirmed, true),
+            (WorkerStatus::Draining, &unconfirmed, false),
+        ];
+        for (status, worker, expected) in cases {
+            assert_eq!(
+                engine_id_may_be_stale(status, worker.as_ref()),
+                expected,
+                "{status:?} with id {:?}",
+                worker.kv_engine_id()
+            );
+        }
+    }
+
+    /// A recovered worker whose engine accepts the connection but never
+    /// answers the metadata read must not hold the probe slot: the read
+    /// expires and the previous engine id stays (#2491).
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the held connections live for the duration of the test"
+    )]
+    async fn a_hanging_engine_id_read_expires_and_keeps_the_previous_id() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback listener");
+        let port = listener.local_addr().expect("listener address").port();
+        // Accept every connection and never answer on it.
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                if let Ok((socket, _)) = listener.accept().await {
+                    held.push(socket);
+                }
+            }
+        });
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector("MooncakeConnector")
+                .kv_engine_id("eng-old")
+                .build(),
+        );
+
+        let started = std::time::Instant::now();
+        refresh_kv_engine_id_after_recovery(&worker, Duration::from_millis(300)).await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the re-read must be bounded by the timeout"
+        );
+        assert_eq!(worker.kv_engine_id().as_deref(), Some("eng-old"));
+        // Not confirmed: a later Ready probe re-reads instead of giving up.
+        assert!(!worker.kv_engine_id_confirmed());
+        assert!(engine_id_may_be_stale(WorkerStatus::Ready, worker.as_ref()));
+        hold.abort();
+    }
+
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, WorkerStatus},
+    };
+
+    use super::*;
+    use crate::worker::{
+        BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker, WorkerError, WorkerRegistry,
+        WorkerType,
+    };
+
+    fn make_worker(url: &str, success_threshold: u32, failure_threshold: u32) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .health_config(HealthCheckConfig {
+                    success_threshold,
+                    failure_threshold,
+                    timeout_secs: 1,
+                    check_interval_secs: 1,
+                    disable_health_check: false,
+                    drain_settle_secs: 0,
+                })
+                .build(),
+        )
+    }
+
+    fn test_config() -> WorkerManagerConfig {
+        WorkerManagerConfig {
+            default_check_interval_secs: 5,
+            remove_unhealthy: false,
+        }
+    }
+
+    fn make_zmq_worker(url: &str) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .build(),
+        )
+    }
+
+    #[tokio::test]
+    async fn maybe_start_skips_when_health_disabled_and_no_pending_zmq() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = make_worker("http://w:1", 2, 3);
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(worker).unwrap();
+
+        let manager = WorkerManager::maybe_start(
+            registry,
+            WorkerManagerConfig {
+                default_check_interval_secs: 3600,
+                remove_unhealthy: false,
+            },
+            None,
+            false,
+            false,
+        );
+        assert!(
+            manager.is_none(),
+            "no health polling and no connect-signal consumers needed"
+        );
+    }
+
+    #[tokio::test]
+    async fn maybe_start_runs_when_health_disabled_but_zmq_pending() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let zmq = make_zmq_worker("ipc:///tmp/w.ipc");
+        assert_eq!(zmq.status(), WorkerStatus::Pending);
+        registry.register(zmq).unwrap();
+
+        let mut manager = WorkerManager::maybe_start(
+            registry,
+            WorkerManagerConfig {
+                default_check_interval_secs: 3600,
+                remove_unhealthy: false,
+            },
+            None,
+            false,
+            false,
+        )
+        .expect("manager must run to consume the connect signal for the pending ZMQ worker");
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn maybe_start_runs_when_health_enabled() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = make_worker("http://w:1", 2, 3);
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(worker).unwrap();
+
+        let mut manager = WorkerManager::maybe_start(
+            registry,
+            WorkerManagerConfig {
+                default_check_interval_secs: 3600,
+                remove_unhealthy: false,
+            },
+            None,
+            true,
+            false,
+        )
+        .expect("manager must run when health checks are enabled");
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn maybe_start_runs_when_zmq_transport_enabled_even_with_empty_registry() {
+        // Config workers register in the background after startup, so the
+        // registry is empty when maybe_start runs. With ZMQ configured the
+        // manager must still start — otherwise those late ZMQ workers would
+        // fire the connect signal at a manager that never took the receiver.
+        let registry = Arc::new(WorkerRegistry::new());
+        let mut manager = WorkerManager::maybe_start(
+            registry,
+            WorkerManagerConfig {
+                default_check_interval_secs: 3600,
+                remove_unhealthy: false,
+            },
+            None,
+            false,
+            true,
+        )
+        .expect("manager must run when the ZMQ transport is configured");
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn manager_loop_promotes_zmq_worker_on_connect_signal() {
+        // End-to-end promotion through the running loop: the signal travels the
+        // registry sender -> manager select! -> apply_connect_signal, flipping
+        // the pending ZMQ worker to Ready. The worker starts Pending and its
+        // health probe (against a socket with no backend) can only fail, so the
+        // connect signal is the sole path to Ready under test.
+        let registry = Arc::new(WorkerRegistry::new());
+        let zmq = make_zmq_worker("ipc:///tmp/connect.ipc");
+        let revision = zmq.revision();
+        registry.register(zmq.clone()).unwrap();
+        assert_eq!(zmq.status(), WorkerStatus::Pending);
+
+        let mut manager = WorkerManager::maybe_start(
+            registry.clone(),
+            WorkerManagerConfig {
+                default_check_interval_secs: 3600,
+                remove_unhealthy: false,
+            },
+            None,
+            false,
+            true,
+        )
+        .expect("manager must run to consume the connect signal");
+
+        registry
+            .connect_signal_sender()
+            .send(WorkerConnected {
+                url: "ipc:///tmp/connect.ipc".to_string(),
+                revision,
+            })
+            .expect("connect signal must reach the manager loop");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while zmq.status() != WorkerStatus::Ready {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "manager loop did not promote the ZMQ worker in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        manager.shutdown().await;
+    }
+
+    fn make_dp_worker(base: &str, rank: usize, size: usize) -> Arc<dyn Worker> {
+        let spec: openai_protocol::worker::WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": format!("{base}@{rank}"),
+            "dp_base_url": base,
+            "dp_rank": rank,
+            "dp_size": size,
+        }))
+        .expect("dp worker spec");
+        Arc::new(BasicWorkerBuilder::from_spec(spec).build())
+    }
+
+    #[test]
+    fn apply_connect_signal_promotes_pending_worker() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = make_worker("http://w:1", 2, 3);
+        assert_eq!(worker.status(), WorkerStatus::Pending);
+        let revision = worker.revision();
+        registry.register(worker.clone()).unwrap();
+
+        let mut next_check = HashMap::new();
+        apply_connect_signal(
+            &registry,
+            WorkerConnected {
+                url: "http://w:1".to_string(),
+                revision,
+            },
+            &mut next_check,
+            &test_config(),
+        );
+
+        assert_eq!(
+            worker.status(),
+            WorkerStatus::Ready,
+            "a matching connect signal must promote a Pending worker immediately"
+        );
+    }
+
+    #[test]
+    fn apply_connect_signal_reschedules_a_promoted_worker() {
+        // A worker that hit the Pending cap is dropped from the schedule. A
+        // late handshake promotes it to Ready, so it must re-enter the probe
+        // schedule — otherwise it would serve traffic unmonitored forever.
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = make_worker("http://w:1", 2, 3);
+        worker.set_status(WorkerStatus::Failed);
+        let revision = worker.revision();
+        let worker_id = registry.register(worker.clone()).unwrap();
+
+        let mut next_check = HashMap::new();
+        apply_connect_signal(
+            &registry,
+            WorkerConnected {
+                url: "http://w:1".to_string(),
+                revision,
+            },
+            &mut next_check,
+            &test_config(),
+        );
+
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+        assert!(
+            next_check.contains_key(&worker_id),
+            "a promoted worker must be probed again"
+        );
+    }
+
+    #[test]
+    fn apply_connect_signal_ignores_stale_revision() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = make_worker("http://w:1", 2, 3);
+        let stale_revision = worker.revision();
+        let worker_id = registry.register(worker).unwrap();
+
+        // A same-URL replace bumps the revision; a handshake that started
+        // against the old worker must not promote its replacement.
+        let replacement = make_worker("http://w:1", 2, 3);
+        assert!(registry.replace(&worker_id, replacement));
+        let current = registry.get(&worker_id).unwrap();
+        assert_eq!(current.revision(), stale_revision + 1);
+        assert_eq!(current.status(), WorkerStatus::Pending);
+
+        apply_connect_signal(
+            &registry,
+            WorkerConnected {
+                url: "http://w:1".to_string(),
+                revision: stale_revision,
+            },
+            &mut HashMap::new(),
+            &test_config(),
+        );
+
+        assert_eq!(
+            registry.get(&worker_id).unwrap().status(),
+            WorkerStatus::Pending,
+            "a stale connect signal must not promote a replaced worker"
+        );
+    }
+
+    #[test]
+    fn apply_connect_signal_ignores_unknown_url() {
+        // A signal for a worker that was removed before its handshake landed
+        // must be a silent no-op, not a panic.
+        let registry = Arc::new(WorkerRegistry::new());
+        apply_connect_signal(
+            &registry,
+            WorkerConnected {
+                url: "http://ghost:1".to_string(),
+                revision: 0,
+            },
+            &mut HashMap::new(),
+            &test_config(),
+        );
+    }
+
+    /// Tiny HTTP stub counting GET /metrics hits; returns its base URL.
+    async fn start_metrics_stub(hits: Arc<AtomicUsize>) -> String {
+        let app = axum::Router::new().route(
+            "/metrics",
+            axum::routing::get(move || {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    "# HELP test_metric stub\n# TYPE test_metric gauge\ntest_metric 1\n"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub address");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("stub serve");
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn engine_metrics_scrapes_dp_workers_via_base_url_once() {
+        // Two DP ranks share one base worker. The `@{rank}` suffix in
+        // worker.url() is not a valid endpoint; metrics must be scraped
+        // from base_url(), once per base worker (#1993).
+        let hits = Arc::new(AtomicUsize::new(0));
+        let base = start_metrics_stub(hits.clone()).await;
+
+        let registry = WorkerRegistry::new();
+        registry.register(make_dp_worker(&base, 0, 2)).unwrap();
+        registry.register(make_dp_worker(&base, 1, 2)).unwrap();
+
+        let result = WorkerManager::get_engine_metrics(&registry).await;
+
+        assert!(
+            matches!(result, EngineMetricsResult::Ok(_)),
+            "expected metrics scrape to succeed"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "base worker must be scraped once, not per DP rank"
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_metrics_scrapes_each_distinct_base_worker() {
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let base_a = start_metrics_stub(hits_a.clone()).await;
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let base_b = start_metrics_stub(hits_b.clone()).await;
+
+        let registry = WorkerRegistry::new();
+        registry.register(make_dp_worker(&base_a, 0, 2)).unwrap();
+        registry.register(make_dp_worker(&base_a, 1, 2)).unwrap();
+        registry.register(make_dp_worker(&base_b, 0, 1)).unwrap();
+
+        let result = WorkerManager::get_engine_metrics(&registry).await;
+
+        assert!(matches!(result, EngineMetricsResult::Ok(_)));
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+    }
+
+    fn cfg(success_threshold: u32, failure_threshold: u32) -> HealthCheckConfig {
+        HealthCheckConfig {
+            success_threshold,
+            failure_threshold,
+            timeout_secs: 1,
+            check_interval_secs: 1,
+            disable_health_check: false,
+            drain_settle_secs: 0,
+        }
+    }
+
+    #[test]
+    fn failed_mesh_imported_workers_are_not_removed() {
+        let registry = Arc::new(WorkerRegistry::new());
+
+        let local_id = registry
+            .register(make_worker("http://local:1", 1, 1))
+            .unwrap();
+        assert!(
+            should_remove_failed(&registry, &local_id),
+            "failed local workers are removable"
+        );
+
+        registry.on_remote_worker_state(&smg_mesh::WorkerState {
+            worker_id: "peer-w1".to_string(),
+            model_id: "m".to_string(),
+            url: "http://remote:1".to_string(),
+            health: true,
+            load: 0.0,
+            version: 1,
+            spec: vec![],
+        });
+        let mesh_id = registry.get_id_by_url("http://remote:1").unwrap();
+        assert!(
+            !should_remove_failed(&registry, &mesh_id),
+            "failed mesh-imported workers stay registered (owner-managed)"
+        );
+    }
+
+    #[test]
+    fn test_state_machine_pending_to_ready_after_success_threshold() {
+        let worker = make_worker("http://w:1", 2, 3);
+        assert_eq!(worker.status(), WorkerStatus::Pending);
+
+        // First success: not yet promoted (1 < 2)
+        assert_eq!(compute_next_status(&worker, true, &cfg(2, 3)), None);
+        assert_eq!(worker.status(), WorkerStatus::Pending);
+
+        // Second success: promoted Pending → Ready
+        let next = compute_next_status(&worker, true, &cfg(2, 3));
+        assert_eq!(next, Some(WorkerStatus::Ready));
+    }
+
+    #[test]
+    fn test_state_machine_ready_to_notready_after_failure_threshold() {
+        let worker = make_worker("http://w:1", 2, 3);
+        worker.set_status(WorkerStatus::Ready);
+
+        // 1 fail, 2 fail: still Ready
+        assert_eq!(compute_next_status(&worker, false, &cfg(2, 3)), None);
+        assert_eq!(compute_next_status(&worker, false, &cfg(2, 3)), None);
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+
+        // 3rd fail: Ready → NotReady
+        assert_eq!(
+            compute_next_status(&worker, false, &cfg(2, 3)),
+            Some(WorkerStatus::NotReady)
+        );
+    }
+
+    #[test]
+    fn test_state_machine_notready_to_failed_after_liveness_threshold() {
+        let worker = make_worker("http://w:1", 2, 3);
+        worker.set_status(WorkerStatus::NotReady);
+
+        // liveness_threshold = 3 × failure_threshold = 9
+        for i in 1..9 {
+            assert_eq!(
+                compute_next_status(&worker, false, &cfg(2, 3)),
+                None,
+                "iteration {i}"
+            );
+        }
+
+        // 9th consecutive failure → Failed
+        assert_eq!(
+            compute_next_status(&worker, false, &cfg(2, 3)),
+            Some(WorkerStatus::Failed)
+        );
+    }
+
+    #[test]
+    fn test_state_machine_pending_to_failed_after_max_pending_probes() {
+        let worker = make_worker("http://w:1", 2, 3);
+        // max_pending_probes = 10 × failure_threshold = 30
+
+        // Simulate 30 failed probes — increment counter manually since the
+        // loop usually does this before calling compute_next_status.
+        for _ in 0..29 {
+            worker.total_pending_probes_increment();
+            assert_eq!(compute_next_status(&worker, false, &cfg(2, 3)), None);
+        }
+        worker.total_pending_probes_increment();
+        // 30th: Pending → Failed
+        assert_eq!(
+            compute_next_status(&worker, false, &cfg(2, 3)),
+            Some(WorkerStatus::Failed)
+        );
+    }
+
+    #[test]
+    fn test_state_machine_pending_to_failed_on_success_when_cap_exceeded() {
+        // Flapping pattern: a Pending worker that flaps F,S,F,S,... and
+        // never reaches success_threshold should still hit max_pending_probes.
+        let worker = make_worker("http://w:1", 2, 3);
+
+        // Simulate 30 attempts with the counter, then call compute on success.
+        for _ in 0..30 {
+            worker.total_pending_probes_increment();
+        }
+        // Even on success, the cap fires.
+        assert_eq!(
+            compute_next_status(&worker, true, &cfg(2, 3)),
+            Some(WorkerStatus::Failed)
+        );
+    }
+
+    #[test]
+    fn test_state_machine_failed_recovers_after_success_threshold() {
+        let worker = make_worker("http://w:1", 2, 3);
+        worker.set_status(WorkerStatus::Failed);
+
+        // Failures keep it Failed.
+        assert_eq!(compute_next_status(&worker, false, &cfg(2, 3)), None);
+        assert_eq!(worker.status(), WorkerStatus::Failed);
+
+        // The engine came back on the same address: success_threshold
+        // consecutive successes promote it exactly like NotReady, because a
+        // static fleet has no other way to rejoin.
+        assert_eq!(compute_next_status(&worker, true, &cfg(2, 3)), None);
+        assert_eq!(
+            compute_next_status(&worker, true, &cfg(2, 3)),
+            Some(WorkerStatus::Ready)
+        );
+    }
+
+    #[test]
+    fn test_state_machine_notready_to_ready_on_success_threshold() {
+        let worker = make_worker("http://w:1", 2, 3);
+        worker.set_status(WorkerStatus::NotReady);
+
+        assert_eq!(compute_next_status(&worker, true, &cfg(2, 3)), None);
+        assert_eq!(
+            compute_next_status(&worker, true, &cfg(2, 3)),
+            Some(WorkerStatus::Ready)
+        );
+    }
+
+    #[test]
+    fn test_state_machine_success_resets_failure_counter() {
+        let worker = make_worker("http://w:1", 2, 3);
+        worker.set_status(WorkerStatus::Ready);
+
+        // 2 failures (not yet at threshold)
+        assert_eq!(compute_next_status(&worker, false, &cfg(2, 3)), None);
+        assert_eq!(compute_next_status(&worker, false, &cfg(2, 3)), None);
+
+        // Single success resets the counter
+        assert_eq!(compute_next_status(&worker, true, &cfg(2, 3)), None);
+
+        // Now 2 failures again — still no transition because counter was reset
+        assert_eq!(compute_next_status(&worker, false, &cfg(2, 3)), None);
+        assert_eq!(compute_next_status(&worker, false, &cfg(2, 3)), None);
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+
+        // 3rd failure now triggers transition
+        assert_eq!(
+            compute_next_status(&worker, false, &cfg(2, 3)),
+            Some(WorkerStatus::NotReady)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_removal_candidate_strips_dp_rank_suffix() {
+        // Regression test: a DP-aware worker is registered under
+        // "{base}@{rank}", but the removal workflow prefix-matches
+        // "{url}@" in dp_aware mode. Submitting the registered (suffixed)
+        // URL made the prefix "{base}@{rank}@", which matched nothing, so
+        // unhealthy DP workers were never removed.
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://10.130.99.80:30000")
+                .worker_type(WorkerType::Regular)
+                .health_config(cfg(2, 3))
+                .dp_config(1, 4)
+                .build(),
+        );
+        assert_eq!(worker.url(), "http://10.130.99.80:30000@1");
+        worker.set_status(WorkerStatus::Failed);
+        let worker_id = registry.register(worker).unwrap();
+
+        let mut next_check = HashMap::new();
+        next_check.insert(worker_id, tokio::time::Instant::now());
+        let mut in_flight = HashSet::new();
+        let mut probes: ProbeFutures = FuturesUnordered::new();
+
+        let removals = queue_due_probes(
+            &registry,
+            &WorkerManagerConfig {
+                default_check_interval_secs: 5,
+                remove_unhealthy: true,
+            },
+            &mut next_check,
+            &mut in_flight,
+            &mut probes,
+            tokio::time::Instant::now(),
+        );
+
+        assert_eq!(removals.len(), 1);
+        assert_eq!(removals[0].url, "http://10.130.99.80:30000");
+    }
+
+    #[test]
+    fn test_reconcile_from_registry_skips_failed_workers_on_bootstrap() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let failed_worker = make_worker("http://failed:1", 2, 3);
+        failed_worker.set_status(WorkerStatus::Failed);
+        let failed_id = registry.register(failed_worker).unwrap();
+
+        let mut next_check = HashMap::new();
+        reconcile_from_registry(
+            &registry,
+            &mut next_check,
+            &WorkerManagerConfig {
+                default_check_interval_secs: 5,
+                remove_unhealthy: true,
+            },
+        );
+
+        assert!(
+            !next_check.contains_key(&failed_id),
+            "bootstrap reconcile must not reschedule failed workers"
+        );
+    }
+
+    #[test]
+    fn test_reconcile_from_registry_keeps_failed_workers_probed_without_removal() {
+        // Without --remove-unhealthy-workers a Failed worker is kept on the
+        // schedule: the probe is how a restart on the same address rejoins.
+        let registry = Arc::new(WorkerRegistry::new());
+        let failed_worker = make_worker("http://failed:1", 2, 3);
+        failed_worker.set_status(WorkerStatus::Failed);
+        let failed_id = registry.register(failed_worker).unwrap();
+        let mut next_check = HashMap::new();
+        reconcile_from_registry(
+            &registry,
+            &mut next_check,
+            &WorkerManagerConfig {
+                default_check_interval_secs: 5,
+                remove_unhealthy: false,
+            },
+        );
+        assert!(
+            next_check.contains_key(&failed_id),
+            "a failed worker that is not being removed must keep being probed"
+        );
+    }
+
+    #[test]
+    fn test_reconcile_from_registry_captures_pending_and_ready_workers() {
+        // Positive complement to the "skips failed" test: the startup
+        // reconcile must pick up Pending (not-yet-probed) and Ready
+        // workers that existed at registry snapshot time. This is what
+        // makes WorkerManager::start() deterministic — the schedule is
+        // captured on the caller's thread, not whenever the spawned task
+        // happens to run.
+        let registry = Arc::new(WorkerRegistry::new());
+
+        let pending_worker = make_worker("http://pending:1", 2, 3);
+        assert_eq!(pending_worker.status(), WorkerStatus::Pending);
+        let pending_id = registry.register(pending_worker).unwrap();
+
+        let ready_worker = make_worker("http://ready:1", 2, 3);
+        ready_worker.set_status(WorkerStatus::Ready);
+        let ready_id = registry.register(ready_worker).unwrap();
+
+        let mut next_check = HashMap::new();
+        reconcile_from_registry(
+            &registry,
+            &mut next_check,
+            &WorkerManagerConfig {
+                default_check_interval_secs: 5,
+                remove_unhealthy: true,
+            },
+        );
+
+        assert!(
+            next_check.contains_key(&pending_id),
+            "pending worker must be in the bootstrap schedule"
+        );
+        assert!(
+            next_check.contains_key(&ready_id),
+            "ready worker must be in the bootstrap schedule"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_worker_manager_start_is_deterministic_with_preexisting_workers() {
+        // End-to-end contract for fix #2: a worker that exists in the
+        // registry before WorkerManager::start() returns must be on the
+        // schedule the moment the spawned task begins running — no race
+        // with task scheduling. We can't observe `next_check` directly,
+        // so we run the full start/shutdown lifecycle with a very long
+        // probe interval (so no probe actually fires) and verify the
+        // happy path doesn't panic. Together with the reconcile unit
+        // test above, this covers both the "reconcile captures workers"
+        // and "start() calls reconcile synchronously" invariants.
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = make_worker("http://pre-existing:1", 2, 3);
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(worker).unwrap();
+
+        let mut manager = WorkerManager::start(
+            registry,
+            WorkerManagerConfig {
+                default_check_interval_secs: 3600,
+                remove_unhealthy: false,
+            },
+            None,
+        );
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_apply_probe_completion_discards_stale_probe_after_replace() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = make_worker("http://w:1", 1, 1);
+        worker.set_status(WorkerStatus::Ready);
+        let worker_id = registry.register(worker.clone()).unwrap();
+        let expected_revision = worker.revision();
+
+        let completion = ProbeCompletion {
+            worker_id: worker_id.clone(),
+            worker: worker.clone(),
+            expected_revision,
+            launched_status: WorkerStatus::Ready,
+            health_config: cfg(1, 1),
+            probe_result: Err(WorkerError::HealthCheckFailed {
+                url: worker.url().to_string(),
+                reason: "stale probe".to_string(),
+            }),
+        };
+
+        let replacement = make_worker("http://w:1", 1, 1);
+        assert!(registry.replace(&worker_id, replacement));
+
+        let current = registry.get(&worker_id).unwrap();
+        assert_eq!(current.status(), WorkerStatus::Ready);
+        assert_eq!(current.revision(), expected_revision + 1);
+
+        let result = apply_probe_completion(&registry, completion, None).await;
+        assert!(matches!(result, ProbeApplyResult::Stale));
+        assert_eq!(
+            registry.get(&worker_id).unwrap().status(),
+            WorkerStatus::Ready
+        );
+    }
+
+    /// Spawn a loopback HTTP server stubbing the engine admin endpoints,
+    /// answering every admin POST with the given status.
+    async fn spawn_admin_stub(status: StatusCode) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/flush_cache",
+                axum::routing::post(move || async move { status }),
+            )
+            .route(
+                "/start_profile",
+                axum::routing::post(move || async move { status }),
+            )
+            .route(
+                "/stop_profile",
+                axum::routing::post(move || async move { status }),
+            );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn test_flush_cache_all_aggregates_mixed_results() {
+        let ok_url = spawn_admin_stub(StatusCode::OK).await;
+        let fail_url = spawn_admin_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+
+        let registry = WorkerRegistry::new();
+        registry.register(make_worker(&ok_url, 1, 1)).unwrap();
+        registry.register(make_worker(&fail_url, 1, 1)).unwrap();
+
+        let result = WorkerManager::flush_cache_all(&registry).await;
+
+        assert_eq!(result.total_workers, 2);
+        assert_eq!(result.http_workers, 2);
+        assert_eq!(result.grpc_workers, 0);
+        assert_eq!(result.successful, vec![ok_url]);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].0, fail_url);
+        assert!(
+            result.failed[0].1.contains("500"),
+            "failure reason should carry the HTTP status: {}",
+            result.failed[0].1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_flush_cache_all_no_workers() {
+        let registry = WorkerRegistry::new();
+        let result = WorkerManager::flush_cache_all(&registry).await;
+        assert_eq!(result.total_workers, 0);
+        assert!(result.successful.is_empty());
+        assert!(result.failed.is_empty());
+        assert_eq!(result.message, "No workers available for cache flush");
+    }
+
+    #[tokio::test]
+    async fn test_profile_all_targets_single_worker_via_url_filter() {
+        let url_a = spawn_admin_stub(StatusCode::OK).await;
+        let url_b = spawn_admin_stub(StatusCode::OK).await;
+
+        let registry = WorkerRegistry::new();
+        registry.register(make_worker(&url_a, 1, 1)).unwrap();
+        registry.register(make_worker(&url_b, 1, 1)).unwrap();
+
+        let options = ProfileOptions::default();
+        let result =
+            WorkerManager::start_profile_all(&registry, &options, Some(url_a.as_str())).await;
+        assert_eq!(result.total_workers, 1);
+        assert_eq!(result.successful, vec![url_a.clone()]);
+        assert!(result.failed.is_empty());
+
+        let result = WorkerManager::stop_profile_all(&registry, Some(url_a.as_str())).await;
+        assert_eq!(result.total_workers, 1);
+        assert_eq!(result.successful, vec![url_a]);
+    }
+
+    fn load_report(ranks: &[(i32, i32, i32, f64)]) -> WorkerLoadResponse {
+        let loads: Vec<SchedulerLoadSnapshot> = ranks
+            .iter()
+            .map(
+                |&(dp_rank, num_running_reqs, num_waiting_reqs, token_usage)| {
+                    SchedulerLoadSnapshot {
+                        dp_rank,
+                        num_running_reqs,
+                        num_waiting_reqs,
+                        token_usage,
+                        ..Default::default()
+                    }
+                },
+            )
+            .collect();
+        WorkerLoadResponse {
+            timestamp: "2026-09-03T00:00:00Z".to_string(),
+            version: "engine-test".to_string(),
+            dp_rank_count: loads.len() as i32,
+            aggregate: None,
+            loads,
+            sampled_at: None,
+        }
+    }
+
+    fn make_model_worker(url: &str, model: &str) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new(model)])
+                .build(),
+        )
+    }
+
+    #[test]
+    fn fleet_loads_tags_ranks_and_aggregates() {
+        let registry = WorkerRegistry::new();
+        // Registered out of order to prove the response sorts by URL.
+        registry.register(make_worker("http://w:2", 1, 1)).unwrap();
+        registry.register(make_worker("http://w:1", 1, 1)).unwrap();
+
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![
+            (
+                "http://w:1".to_string(),
+                load_report(&[(0, 4, 1, 0.25), (1, 6, 3, 0.75)]),
+            ),
+            ("http://w:2".to_string(), load_report(&[(0, 2, 0, 0.5)])),
+        ]);
+
+        let body = WorkerManager::fleet_loads(&registry, &snapshot, None);
+
+        assert_eq!(body.dp_rank_count, 3);
+        assert_eq!(body.loads.len(), 3);
+        assert!(body.version.starts_with("smg-"));
+        assert!(!body.timestamp.is_empty());
+
+        let tagged: Vec<(&str, &str, i32)> = body
+            .loads
+            .iter()
+            .map(|rank| {
+                (
+                    rank.worker.as_deref().expect("worker url"),
+                    rank.worker_type.as_deref().expect("worker type"),
+                    rank.dp_rank,
+                )
+            })
+            .collect();
+        assert_eq!(
+            tagged,
+            vec![
+                ("http://w:1", "regular", 0),
+                ("http://w:1", "regular", 1),
+                ("http://w:2", "regular", 0),
+            ]
+        );
+
+        let aggregate = body.aggregate.expect("aggregate");
+        assert_eq!(aggregate.total_running_reqs, 12);
+        assert_eq!(aggregate.total_waiting_reqs, 4);
+        assert_eq!(aggregate.total_reqs, 16);
+        assert_eq!(aggregate.avg_token_usage, 0.5);
+    }
+
+    #[test]
+    fn fleet_loads_filters_by_model() {
+        let registry = WorkerRegistry::new();
+        registry
+            .register(make_model_worker("http://a:1", "gpt-4o"))
+            .unwrap();
+        registry
+            .register(make_model_worker("http://b:1", "o3"))
+            .unwrap();
+
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![
+            ("http://a:1".to_string(), load_report(&[(0, 5, 0, 0.5)])),
+            ("http://b:1".to_string(), load_report(&[(0, 9, 0, 0.9)])),
+        ]);
+
+        let body = WorkerManager::fleet_loads(&registry, &snapshot, Some("gpt-4o"));
+
+        assert_eq!(body.dp_rank_count, 1);
+        assert_eq!(body.loads[0].worker.as_deref(), Some("http://a:1"));
+        assert_eq!(body.aggregate.expect("aggregate").total_running_reqs, 5);
+    }
+
+    #[test]
+    fn fleet_loads_omits_workers_without_a_report() {
+        let registry = WorkerRegistry::new();
+        registry.register(make_worker("http://w:1", 1, 1)).unwrap();
+        registry.register(make_worker("http://w:2", 1, 1)).unwrap();
+
+        // Only one worker has been polled: the other must be absent rather
+        // than reported as idle.
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![(
+            "http://w:2".to_string(),
+            load_report(&[(0, 7, 2, 0.4)]),
+        )]);
+
+        let body = WorkerManager::fleet_loads(&registry, &snapshot, None);
+
+        assert_eq!(body.dp_rank_count, 1);
+        assert_eq!(body.loads[0].worker.as_deref(), Some("http://w:2"));
+    }
+
+    #[test]
+    fn fleet_loads_with_no_polled_workers_has_no_aggregate() {
+        let registry = WorkerRegistry::new();
+        registry.register(make_worker("http://w:1", 1, 1)).unwrap();
+
+        let body = WorkerManager::fleet_loads(&registry, &LoadSnapshot::default(), None);
+
+        assert_eq!(body.dp_rank_count, 0);
+        assert!(body.loads.is_empty());
+        assert!(body.aggregate.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_profile_all_url_filter_without_match() {
+        let registry = WorkerRegistry::new();
+        registry.register(make_worker("http://w:1", 1, 1)).unwrap();
+
+        let options = ProfileOptions::default();
+        let result =
+            WorkerManager::start_profile_all(&registry, &options, Some("http://absent:1")).await;
+        assert_eq!(result.total_workers, 0);
+        assert!(result.successful.is_empty());
+        assert!(result.failed.is_empty());
+        assert!(result.message.contains("No worker matching"));
+    }
+}

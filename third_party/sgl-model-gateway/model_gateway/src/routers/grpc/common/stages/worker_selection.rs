@@ -1,0 +1,2523 @@
+//! Worker selection stage: Select appropriate worker(s) based on routing mode
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::{
+    http::{HeaderMap, HeaderValue},
+    response::Response,
+};
+use tracing::{error, warn};
+
+use super::PipelineStage;
+use crate::{
+    observability::metrics::{metrics_labels, Metrics},
+    policies::{CacheNamespace, LoadBalancingPolicy, PolicyRegistry, SelectWorkerInfo, WorkerLeg},
+    routers::{
+        common::{
+            placement::{self, PairFailure, PlacementFailure, PlacementInputs},
+            retry::mark_non_retryable,
+        },
+        error,
+        grpc::{
+            context::{
+                DispatchContext, EncodeWorkerAssignment, RequestContext, RequestType,
+                RoutingSnapshot, WireConstraint, WorkerSelection,
+            },
+            multimodal,
+        },
+        prefill_queue_full, prefill_queue_timeout,
+    },
+    worker::{
+        acquire_prefill, ConnectionMode, ConnectionModeExt, HashRing, ModelWorkerSnapshot, PdWire,
+        PrefillAcquireError, PrefillAdmission, PrefillAdmissionRejection, PrefillCandidateError,
+        PrefillLoadGuard, PrefillSelectionContext, RoutingPool, RuntimeType, Worker,
+        WorkerRegistry, WorkerType,
+    },
+};
+
+/// Result type for PD worker pair selection: (prefill, decode, runtime_type)
+type PdWorkerPair = (Arc<dyn Worker>, Arc<dyn Worker>, RuntimeType);
+
+/// Why an EPD selection produced nothing. Only a full Prefill leg is told
+/// apart, for admission; every other failure is judged per leg afterwards by
+/// [`WorkerSelectionStage::selection_failure`].
+#[derive(Clone, Copy)]
+enum EpdSelectionFailure {
+    Unavailable,
+    PrefillAtCapacity,
+}
+
+impl PrefillCandidateError for EpdSelectionFailure {
+    fn is_at_capacity(&self) -> bool {
+        matches!(self, Self::PrefillAtCapacity)
+    }
+}
+
+/// Result type for EPD worker selection: (encode assignments, prefill, decode, runtime_type).
+type EncodePrefillDecodeWorkerSelection = (
+    Vec<EncodeWorkerAssignment>,
+    Arc<dyn Worker>,
+    Arc<dyn Worker>,
+    RuntimeType,
+);
+
+/// Worker selection stage: Select appropriate worker(s) based on routing mode
+pub(crate) struct WorkerSelectionStage {
+    worker_registry: Arc<WorkerRegistry>,
+    policy_registry: Arc<PolicyRegistry>,
+    mode: WorkerSelectionMode,
+    prefill_admission: Option<Arc<PrefillAdmission>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerSelectionMode {
+    /// Regular mode: select single worker
+    Regular,
+    /// PD mode: select prefill + decode workers
+    PrefillDecode,
+    /// EPD mode: select encode + prefill + decode workers
+    EncodePrefillDecode,
+}
+
+impl WorkerSelectionStage {
+    pub fn new(
+        worker_registry: Arc<WorkerRegistry>,
+        policy_registry: Arc<PolicyRegistry>,
+        mode: WorkerSelectionMode,
+        prefill_admission: Option<Arc<PrefillAdmission>>,
+    ) -> Self {
+        Self {
+            worker_registry,
+            policy_registry,
+            mode,
+            prefill_admission,
+        }
+    }
+}
+
+fn disaggregated((prefill, decode, runtime_type): PdWorkerPair) -> WorkerSelection {
+    WorkerSelection::Disaggregated {
+        encode_assignments: None,
+        prefill,
+        decode,
+        runtime_type,
+    }
+}
+
+#[async_trait]
+impl PipelineStage for WorkerSelectionStage {
+    async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
+        let prep = ctx.state.preparation.as_ref().ok_or_else(|| {
+            error!(
+                function = "WorkerSelectionStage::execute",
+                "Preparation stage not completed"
+            );
+            error::internal_error(
+                "preparation_stage_not_completed",
+                "Preparation stage not completed",
+            )
+        })?;
+
+        let intermediate = ctx.state.multimodal_intermediate.as_ref();
+        // Media references only go to workers that advertise worker-side processing.
+        let media_refs = ctx.state.multimodal_refs.is_some();
+
+        let text = prep.routing_text();
+
+        // Get tokens for PrefixHash policy support
+        let ids = prep.token_ids();
+        let tokens = if ids.is_empty() { None } else { Some(ids) };
+
+        let headers = ctx.input.headers.as_ref();
+        let rid_key = self
+            .policy_registry
+            .derive_rid_key(ctx.input.request_type.rid())
+            .map(str::to_string);
+        ctx.state.sticky_key = self
+            .policy_registry
+            .sticky_key(headers, rid_key.as_deref())
+            .map(str::to_string);
+
+        // Selection inputs that survive the request drop: retry attempts
+        // re-select from these. Text is copied only when a configured policy
+        // would actually read it (tokens win otherwise).
+        let keep_text =
+            tokens.is_none() || self.policy_registry.any_policy_needs_request_text(headers);
+        // The typed engine wires (gRPC servicers, direct ZMQ) do not carry the
+        // request's cache-partition fields yet, so the engine's prefix cache
+        // is unpartitioned on this path and the router must not split
+        // affinity for it: a namespace here would cost cache hits for every
+        // request that sets a salt today. The snapshot carries the field so
+        // the forwarding change can derive it (as the HTTP proxy path does via
+        // `GenerationRequest::cache_partition`) without touching selection.
+        let cache_namespace: Option<CacheNamespace> = None;
+        ctx.state.routing_snapshot = Some(RoutingSnapshot {
+            routing_text: keep_text.then(|| text.map(str::to_string)).flatten(),
+            token_ids: ids.to_vec(),
+            rid_key: rid_key.clone(),
+            cache_namespace,
+        });
+        let rid_key = rid_key.as_deref();
+        let inputs = PlacementInputs {
+            text,
+            tokens,
+            headers,
+            rid_key,
+            cache_namespace,
+            candidate_filter: media_refs.then_some(accepts_media_refs),
+        };
+        let sticky_key = ctx.state.sticky_key.as_deref();
+
+        let model_id = ctx.input.model_id.as_str();
+        // Decisions needs selected-token scoring, currently supported only by
+        // SGLang gRPC. Retries retain the selected wire via DispatchContext.
+        let wire =
+            matches!(ctx.input.request_type, RequestType::Decisions(_)).then_some(WireConstraint {
+                runtime: RuntimeType::Sglang,
+                connection: ConnectionMode::Grpc,
+                requires_media_refs: false,
+            });
+        let workers = match self.mode {
+            WorkerSelectionMode::Regular => {
+                match self.select_single_worker(
+                    model_id,
+                    text,
+                    tokens,
+                    headers,
+                    rid_key,
+                    cache_namespace,
+                    wire,
+                    media_refs,
+                ) {
+                    Some(w) => WorkerSelection::Single { worker: w },
+                    None => {
+                        return Err(self.selection_failure(
+                            model_id,
+                            &[WorkerType::Regular],
+                            wire,
+                            media_refs,
+                        ))
+                    }
+                }
+            }
+            WorkerSelectionMode::PrefillDecode => {
+                let (pair, guard) = self
+                    .admit_pd_pair(model_id, inputs, sticky_key, None)
+                    .await?;
+                ctx.state.pd_prefill_guard = Some(guard);
+                disaggregated(pair)
+            }
+            WorkerSelectionMode::EncodePrefillDecode => {
+                // Encode workers never process references: refuse strict
+                // worker mode here rather than silently bypass the encode fleet.
+                if media_refs {
+                    let err = multimodal::MmRefsError::EncodeNotSupported;
+                    return Err(error::bad_request(err.code(), err.to_string()));
+                }
+                let encode_item_hashes = match encode_item_hashes(intermediate) {
+                    Ok(hashes) => hashes,
+                    Err(err) => {
+                        error!(
+                            function = "WorkerSelectionStage::execute",
+                            error = %err,
+                            "Failed to derive encode item routing hashes"
+                        );
+                        return Err(error::internal_error(
+                            "encode_routing_hash_failed",
+                            format!("Failed to derive encode routing hashes: {err}"),
+                        ));
+                    }
+                };
+                let ((encode_assignments, prefill, decode, runtime_type), guard) = self
+                    .admit_encode_prefill_decode_workers(
+                        model_id,
+                        inputs,
+                        sticky_key,
+                        &encode_item_hashes,
+                    )
+                    .await?;
+                ctx.state.pd_prefill_guard = Some(guard);
+                WorkerSelection::Disaggregated {
+                    encode_assignments: if encode_assignments.is_empty() {
+                        None
+                    } else {
+                        Some(encode_assignments)
+                    },
+                    prefill,
+                    decode,
+                    runtime_type,
+                }
+            }
+        };
+
+        // Reject an unsupported (backend, modality) combination now that the
+        // runtime is known, before request building assembles the payload only
+        // to fail deep in assembly. The prefill leg builds the request in
+        // disaggregated mode, so its runtime is the one that must support the
+        // request's modalities.
+        if let Some(intermediate) = intermediate {
+            if let Err(err) = multimodal::ensure_backend_supports_modalities(
+                selection_runtime(&workers),
+                intermediate,
+            ) {
+                return Err(error::bad_request(
+                    "multimodal_not_supported",
+                    format!("{err}"),
+                ));
+            }
+        }
+
+        if let Some(plan) = ctx.state.multimodal_refs.as_ref() {
+            if let Err(err) = multimodal::ensure_selection_supports_media_refs(&workers, plan) {
+                return Err(error::bad_request(err.code(), err.to_string()));
+            }
+        }
+
+        ctx.state.workers = Some(workers);
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "WorkerSelection"
+    }
+}
+
+impl WorkerSelectionStage {
+    #[cfg(test)]
+    pub(crate) fn signature(&self) -> String {
+        format!("WorkerSelectionStage({:?})", self.mode)
+    }
+
+    /// Per-attempt re-selection from the routing snapshot, after the request
+    /// dropped at build. Candidates are pinned to the retained plan's wire
+    /// (runtime + transport): the plan cannot be rebuilt for another flavor.
+    /// EPD re-selects only the prefill/decode pair — the first dispatch
+    /// already launched the encode jobs, and the plan carries their
+    /// bootstrap rooms. A disaggregated retry takes a fresh Prefill
+    /// admission slot for its new prefill worker.
+    pub(crate) async fn reselect(&self, ctx: &mut DispatchContext) -> Result<(), Response> {
+        let text = ctx.routing.routing_text.as_deref();
+        let tokens = if ctx.routing.token_ids.is_empty() {
+            None
+        } else {
+            Some(ctx.routing.token_ids.as_slice())
+        };
+        let rid_key = ctx.routing.rid_key.as_deref();
+        let cache_namespace = ctx.routing.cache_namespace;
+        let headers = ctx.headers.as_ref();
+        let model_id = ctx.model_id.as_str();
+        // The retained wire carries the media-refs pin; the helpers derive it.
+        let wire = Some(ctx.wire);
+
+        let workers = match self.mode {
+            WorkerSelectionMode::Regular => {
+                match self.select_single_worker(
+                    model_id,
+                    text,
+                    tokens,
+                    headers,
+                    rid_key,
+                    cache_namespace,
+                    wire,
+                    false,
+                ) {
+                    Some(w) => WorkerSelection::Single { worker: w },
+                    None => {
+                        return Err(self.selection_failure(
+                            model_id,
+                            &[WorkerType::Regular],
+                            wire,
+                            false,
+                        ))
+                    }
+                }
+            }
+            WorkerSelectionMode::PrefillDecode | WorkerSelectionMode::EncodePrefillDecode => {
+                let inputs = PlacementInputs {
+                    text,
+                    tokens,
+                    headers,
+                    rid_key,
+                    cache_namespace,
+                    candidate_filter: wire
+                        .filter(|w| w.requires_media_refs)
+                        .map(|_| accepts_media_refs as fn(&dyn Worker) -> bool),
+                };
+                let (pair, guard) = self
+                    .admit_pd_pair(model_id, inputs, ctx.sticky_key.as_deref(), wire)
+                    .await?;
+                ctx.pd_prefill_guard = Some(guard);
+                disaggregated(pair)
+            }
+        };
+
+        ctx.workers = Some(workers);
+        Ok(())
+    }
+
+    /// Select a PD pair and take its Prefill admission slot. With admission
+    /// enabled the selection runs at the head of the admission queue, so a
+    /// queued request commits to a worker only once it is admitted.
+    async fn admit_pd_pair(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        sticky_key: Option<&str>,
+        wire: Option<WireConstraint>,
+    ) -> Result<(PdWorkerPair, PrefillLoadGuard), Response> {
+        acquire_prefill(
+            self.prefill_admission.as_deref(),
+            sticky_key,
+            |(prefill, _, _): &PdWorkerPair| prefill,
+            |capacity| self.select_pd_pair(model_id, inputs, wire, capacity),
+        )
+        .await
+        .map_err(|error| {
+            self.acquire_failure(model_id, error, |failure| {
+                self.pd_pair_failure(model_id, *failure, inputs.candidate_filter.is_some())
+            })
+        })
+    }
+
+    /// EPD counterpart of [`Self::admit_pd_pair`].
+    async fn admit_encode_prefill_decode_workers(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        sticky_key: Option<&str>,
+        encode_item_hashes: &[Vec<u8>],
+    ) -> Result<(EncodePrefillDecodeWorkerSelection, PrefillLoadGuard), Response> {
+        acquire_prefill(
+            self.prefill_admission.as_deref(),
+            sticky_key,
+            |(_, prefill, _, _): &EncodePrefillDecodeWorkerSelection| prefill,
+            |capacity| {
+                self.select_encode_prefill_decode_workers(
+                    model_id,
+                    inputs,
+                    encode_item_hashes,
+                    capacity,
+                )
+            },
+        )
+        .await
+        .map_err(|error| {
+            self.acquire_failure(model_id, error, |_| {
+                // Encode is a demanded leg only when the request carries
+                // encode items; an idle-but-vetoed encode pool must not shed
+                // a text-only request.
+                let legs: &[WorkerType] = if encode_item_hashes.is_empty() {
+                    &[WorkerType::Prefill, WorkerType::Decode]
+                } else {
+                    &[WorkerType::Prefill, WorkerType::Decode, WorkerType::Encode]
+                };
+                self.selection_failure(model_id, legs, None, false)
+            })
+        })
+    }
+
+    /// The response for a failed admission: the selection's own verdict when
+    /// selection ran, a 429 when the queue refused the request.
+    fn acquire_failure<E>(
+        &self,
+        model_id: &str,
+        error: PrefillAcquireError<E>,
+        candidate: impl FnOnce(E) -> Response,
+    ) -> Response {
+        match error {
+            PrefillAcquireError::Candidate(error) => candidate(error),
+            PrefillAcquireError::Rejected(PrefillAdmissionRejection::QueueFull) => {
+                prefill_queue_full()
+            }
+            PrefillAcquireError::Rejected(PrefillAdmissionRejection::QueueTimeout) => {
+                prefill_queue_timeout()
+            }
+            PrefillAcquireError::Rejected(PrefillAdmissionRejection::Unavailable) => {
+                self.workers_unavailable(model_id)
+            }
+        }
+    }
+}
+
+/// Candidate predicate for requests carrying media references.
+fn accepts_media_refs(worker: &dyn Worker) -> bool {
+    multimodal::worker_accepts_media_refs(worker)
+}
+
+/// Runtime of the leg that builds the generate request: the sole worker in
+/// regular mode, the prefill worker in disaggregated (PD/EPD) mode.
+fn selection_runtime(workers: &WorkerSelection) -> RuntimeType {
+    match workers {
+        WorkerSelection::Single { worker } => worker.metadata().spec.runtime_type,
+        WorkerSelection::Disaggregated { runtime_type, .. } => *runtime_type,
+    }
+}
+
+impl WorkerSelectionStage {
+    /// Response for a selection that produced nothing: a 503 shed when a leg's
+    /// whole candidate pool is vetoed, the existing 404 otherwise.
+    ///
+    /// `legs` must be exactly the legs this selection demanded — the verdict is
+    /// per leg because a whole-model predicate is false exactly when one
+    /// saturated leg made the set unselectable, and an undemanded leg (EPD
+    /// without encode items) must not be able to shed a request that never
+    /// needed it.
+    /// `wire` narrows the verdict to the retained plan's runtime/transport on
+    /// the retry path: a drained pinned pool must not answer 404 just because
+    /// other runtimes still serve the model.
+    fn selection_failure(
+        &self,
+        model_id: &str,
+        legs: &[WorkerType],
+        wire: Option<WireConstraint>,
+        media_refs: bool,
+    ) -> Response {
+        let media_refs = media_refs || wire.is_some_and(|w| w.requires_media_refs);
+        if media_refs {
+            return self.media_refs_failure(model_id, legs, wire);
+        }
+        let mut unavailable = false;
+        for leg in legs {
+            let verdict = match leg {
+                // The regular leg is judged from exactly the pool the shared
+                // placement drew from.
+                WorkerType::Regular => placement::single_failure(
+                    &self.worker_registry,
+                    model_id,
+                    RoutingPool::GrpcPipelineRegular,
+                    wire,
+                ),
+                WorkerType::Prefill => {
+                    self.disaggregated_leg_verdict(model_id, RoutingPool::GrpcPrefill, wire)
+                }
+                WorkerType::Decode => {
+                    self.disaggregated_leg_verdict(model_id, RoutingPool::GrpcDecode, wire)
+                }
+                WorkerType::Encode => {
+                    self.disaggregated_leg_verdict(model_id, RoutingPool::GrpcEncode, wire)
+                }
+            };
+            match verdict {
+                PlacementFailure::AllOverloaded(shed) => return shed,
+                PlacementFailure::Unavailable
+                | PlacementFailure::PolicyDeclined(_)
+                | PlacementFailure::NoCompatiblePair { .. }
+                | PlacementFailure::PrefillAtCapacity => {
+                    unavailable = true;
+                }
+                PlacementFailure::NoCandidates => {}
+            }
+        }
+        if unavailable {
+            return self.workers_unavailable(model_id);
+        }
+        error!(
+            function = "WorkerSelectionStage::execute",
+            mode = ?self.mode,
+            model_id = %model_id,
+            "No worker serves model"
+        );
+        error::model_not_found(model_id)
+    }
+
+    /// Selection failure for a request carrying media references, judged
+    /// from the capability-filtered pool: an absent model stays 404, an
+    /// overloaded capable pool keeps its shed, and only a leg with candidates
+    /// but no capable one is the capability shed.
+    fn media_refs_failure(
+        &self,
+        model_id: &str,
+        legs: &[WorkerType],
+        wire: Option<WireConstraint>,
+    ) -> Response {
+        let mut unavailable = false;
+        for leg in legs {
+            let pool = match leg {
+                WorkerType::Regular => RoutingPool::GrpcPipelineRegular,
+                WorkerType::Prefill => RoutingPool::GrpcPrefill,
+                WorkerType::Decode => RoutingPool::GrpcDecode,
+                WorkerType::Encode => RoutingPool::GrpcEncode,
+            };
+            let candidates = placement::candidates(&self.worker_registry, model_id, pool, wire);
+            let candidates = candidates.as_slice();
+            if candidates.is_empty() {
+                continue;
+            }
+            let capable: Vec<Arc<dyn Worker>> = candidates
+                .iter()
+                .filter(|w| accepts_media_refs(w.as_ref()))
+                .cloned()
+                .collect();
+            if capable.is_empty() {
+                return self.media_refs_shed(model_id);
+            }
+            match placement::failure_from(
+                &capable,
+                model_id,
+                self.worker_registry.overload_shed_enabled(),
+            ) {
+                PlacementFailure::AllOverloaded(shed) => return shed,
+                PlacementFailure::Unavailable
+                | PlacementFailure::PolicyDeclined(_)
+                | PlacementFailure::NoCompatiblePair { .. }
+                | PlacementFailure::PrefillAtCapacity => unavailable = true,
+                PlacementFailure::NoCandidates => {}
+            }
+        }
+        if unavailable {
+            return self.workers_unavailable(model_id);
+        }
+        error!(
+            function = "WorkerSelectionStage::execute",
+            mode = ?self.mode,
+            model_id = %model_id,
+            "No worker serves model"
+        );
+        error::model_not_found(model_id)
+    }
+
+    /// Workers serve the model but none advertises worker-side multimodal
+    /// processing. Terminal: capability cannot change within a retry window.
+    fn media_refs_shed(&self, model_id: &str) -> Response {
+        error!(
+            function = "WorkerSelectionStage::execute",
+            mode = ?self.mode,
+            model_id = %model_id,
+            "No worker advertising worker-side multimodal processing"
+        );
+        let mut response = error::service_unavailable(
+            "no_media_ref_capable_worker",
+            format!(
+                "model {model_id} has vLLM gRPC workers but none advertises mm_processor; set \
+                 SMG_VLLM_MM_PROCESSOR on the workers or SMG_MM_PROCESSING=router on the router"
+            ),
+        );
+        mark_non_retryable(&mut response);
+        response
+    }
+
+    /// Workers serve the model but none can take the request right now
+    /// (unhealthy, circuit breaker open, or the policy declined). A 503 with
+    /// the same code the HTTP router uses: the model exists, the client should
+    /// retry, and nothing about its request is wrong. Answering 404 here told
+    /// clients the model was gone while its workers restarted.
+    fn workers_unavailable(&self, model_id: &str) -> Response {
+        error!(
+            function = "WorkerSelectionStage::execute",
+            mode = ?self.mode,
+            model_id = %model_id,
+            "No available workers for model"
+        );
+        error::service_unavailable(
+            "no_available_workers",
+            format!("All workers for model '{model_id}' are unavailable (unhealthy or circuit breaker open)"),
+        )
+    }
+
+    /// The response for a failed pair placement. The verdict was judged from
+    /// the leg's own candidates inside the placement, so a shed is answered
+    /// as it was built and counted once; a leg nobody serves is a 404, and a
+    /// leg whose workers are all unavailable is the 503 the HTTP router gives.
+    fn pair_failure(&self, model_id: &str, failure: PairFailure) -> Response {
+        match failure.verdict {
+            PlacementFailure::AllOverloaded(shed) => shed,
+            // Admission turns a capacity verdict into a wait before it gets here.
+            PlacementFailure::Unavailable
+            | PlacementFailure::PolicyDeclined(_)
+            | PlacementFailure::PrefillAtCapacity => self.workers_unavailable(model_id),
+            PlacementFailure::NoCompatiblePair {
+                prefill,
+                decode,
+                mismatches,
+            } => {
+                error!(
+                    function = "WorkerSelectionStage::execute",
+                    mode = ?self.mode,
+                    model_id = %model_id,
+                    ?mismatches,
+                    ?prefill,
+                    ?decode,
+                    "No prefill/decode pair shares a KV transfer protocol"
+                );
+                error::service_unavailable(
+                    "no_compatible_pd_pair",
+                    format!(
+                        "No prefill/decode pair for model '{model_id}' shares a KV transfer \
+                         protocol (mismatch on {mismatches:?}; prefill: {prefill:?}, decode: \
+                         {decode:?})"
+                    ),
+                )
+            }
+            PlacementFailure::NoCandidates => {
+                error!(
+                    function = "WorkerSelectionStage::execute",
+                    mode = ?self.mode,
+                    model_id = %model_id,
+                    leg = ?failure.leg,
+                    "No worker serves model"
+                );
+                error::model_not_found(model_id)
+            }
+        }
+    }
+
+    /// The verdict for one disaggregated leg, judged from the pool it
+    /// selected over *before* the `is_available()` filter. The legs are
+    /// gRPC-only (no KV rendezvous on ZMQ), so a retry pins the runtime alone;
+    /// the regular leg is judged by [`placement::single_failure`] instead.
+    /// Failure path only.
+    fn disaggregated_leg_verdict(
+        &self,
+        model_id: &str,
+        pool: RoutingPool,
+        wire: Option<WireConstraint>,
+    ) -> PlacementFailure {
+        let candidates: Vec<Arc<dyn Worker>> = self
+            .worker_registry
+            .get_routing_pool(model_id, pool)
+            .iter()
+            .filter(|w| wire.is_none_or(|c| w.metadata().spec.runtime_type == c.runtime))
+            .cloned()
+            .collect();
+        placement::failure_from(
+            &candidates,
+            model_id,
+            self.worker_registry.overload_shed_enabled(),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "selection threads every routing input the policy consumes"
+    )]
+    fn select_single_worker(
+        &self,
+        model_id: &str,
+        text: Option<&str>,
+        tokens: Option<&[u32]>,
+        headers: Option<&HeaderMap>,
+        rid_key: Option<&str>,
+        cache_namespace: Option<CacheNamespace>,
+        wire: Option<WireConstraint>,
+        media_refs: bool,
+    ) -> Option<Arc<dyn Worker>> {
+        let media_refs = media_refs || wire.is_some_and(|w| w.requires_media_refs);
+        // The gRPC router serves both gRPC and direct-ZMQ workers, so the pool
+        // accepts either transport (not HTTP). A retry pins the retained wire.
+        placement::select_single(
+            &self.worker_registry,
+            &self.policy_registry,
+            model_id,
+            RoutingPool::GrpcPipelineRegular,
+            wire,
+            PlacementInputs {
+                text,
+                tokens,
+                headers,
+                rid_key,
+                cache_namespace,
+                candidate_filter: media_refs.then_some(accepts_media_refs),
+            },
+        )
+    }
+
+    /// Workers from one leg pool of `snapshot` that also pass the live
+    /// `is_available()` check (health, circuit breaker, overload veto).
+    fn available_workers(
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
+    ) -> Vec<Arc<dyn Worker>> {
+        snapshot
+            .pool(pool)
+            .iter()
+            .filter(|w| w.is_available())
+            .cloned()
+            .collect()
+    }
+
+    fn pd_pair_failure(&self, model_id: &str, failure: PairFailure, media_refs: bool) -> Response {
+        if media_refs {
+            let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+            let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+            let pool = match failure.leg {
+                WorkerLeg::Prefill => &pairs.prefill_pool,
+                _ => &pairs.decode_pool,
+            };
+            if !pool.is_empty() && !pool.iter().any(|w| accepts_media_refs(w.as_ref())) {
+                return self.media_refs_shed(model_id);
+            }
+        }
+        self.pair_failure(model_id, failure)
+    }
+
+    fn select_pd_pair(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        wire: Option<WireConstraint>,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    ) -> Result<PdWorkerPair, Box<PairFailure>> {
+        // Both legs derive from ONE membership snapshot: separate pool
+        // lookups could straddle a concurrent replacement and pair workers
+        // that never coexisted. The pools are strictly gRPC (a ZMQ leg would
+        // silently drop the PD bootstrap info, see `RoutingPool::GrpcPrefill`;
+        // the wildcard model maps to the global snapshot). The legs must
+        // share a runtime, the rendezvous being runtime-specific, and a retry
+        // pins both to the retained plan's runtime.
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        let pair = placement::select_pair(
+            &self.worker_registry,
+            &self.policy_registry,
+            model_id,
+            &pairs,
+            wire,
+            true,
+            prefill_capacity,
+            inputs,
+        )?;
+        Ok((pair.prefill, pair.decode, pair.runtime))
+    }
+
+    /// Select per-item encode workers + a prefill/decode pair for EPD routing.
+    ///
+    /// Mirrors `select_pd_pair` but also assigns each multimodal item to an
+    /// encode worker. prefill+decode are selected as a normal PD pair. All pools
+    /// are filtered to a runtime shared by the selected encode/prefill/decode
+    /// legs.
+    ///
+    /// The error only tells a full Prefill leg apart from every other
+    /// failure; those are judged per leg by [`Self::selection_failure`].
+    fn select_encode_prefill_decode_workers(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        encode_item_hashes: &[Vec<u8>],
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    ) -> Result<EncodePrefillDecodeWorkerSelection, EpdSelectionFailure> {
+        let PlacementInputs {
+            text,
+            tokens,
+            headers,
+            rid_key,
+            cache_namespace,
+            ..
+        } = inputs;
+        // All three legs derive from ONE membership snapshot (see
+        // select_pd_pair). The pools are strictly gRPC — encode dispatch is
+        // a gRPC encoder RPC the direct-ZMQ worker has no path for, and the
+        // ZMQ wire carries no KV-transfer rendezvous for the prefill/decode
+        // legs; the wildcard model maps to the global snapshot. Availability
+        // stays a live per-request check.
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let all_encode = Self::available_workers(&snapshot, RoutingPool::GrpcEncode);
+        let all_prefill = Self::available_workers(&snapshot, RoutingPool::GrpcPrefill);
+        let all_decode = Self::available_workers(&snapshot, RoutingPool::GrpcDecode);
+
+        let needs_encode = !encode_item_hashes.is_empty();
+        if needs_encode && all_encode.is_empty() {
+            warn!("No available encode workers");
+            return Err(EpdSelectionFailure::Unavailable);
+        }
+        if all_prefill.is_empty() {
+            warn!("No available prefill workers");
+            return Err(EpdSelectionFailure::Unavailable);
+        }
+        if all_decode.is_empty() {
+            warn!("No available decode workers");
+            return Err(EpdSelectionFailure::Unavailable);
+        }
+
+        // Disaggregated legs must share a runtime. Pick a runtime that has at
+        // least one available worker in every required EPD pool instead of
+        // blindly using the first prefill runtime.
+        let Some(target_runtime) = all_prefill
+            .iter()
+            .map(|w| w.metadata().spec.runtime_type)
+            .find(|runtime| {
+                // The current EPD multimodal encoder adapter is TokenSpeed-
+                // specific. Do not select a shared SGLang/vLLM runtime only to
+                // reject it later during request building.
+                (!needs_encode || *runtime == RuntimeType::TokenSpeed)
+                    && all_decode
+                        .iter()
+                        .any(|w| w.metadata().spec.runtime_type == *runtime)
+                    && (!needs_encode
+                        || all_encode
+                            .iter()
+                            .any(|w| w.metadata().spec.runtime_type == *runtime))
+            })
+        else {
+            warn!("No available encode/prefill/decode worker set with a shared runtime");
+            return Err(EpdSelectionFailure::Unavailable);
+        };
+
+        let mixed = all_prefill
+            .iter()
+            .chain(all_decode.iter())
+            .any(|w| w.metadata().spec.runtime_type != target_runtime)
+            || (needs_encode
+                && all_encode
+                    .iter()
+                    .any(|w| w.metadata().spec.runtime_type != target_runtime));
+        if mixed {
+            warn!(
+                "Mixed runtime types in encode/prefill/decode workers. Using {:?}.",
+                target_runtime
+            );
+        }
+
+        // Filter all three pools to the target runtime
+        let available_encode: Vec<_> = all_encode
+            .into_iter()
+            .filter(|w| w.metadata().spec.runtime_type == target_runtime)
+            .collect();
+        let mut available_prefill: Vec<_> = all_prefill
+            .into_iter()
+            .filter(|w| w.metadata().spec.runtime_type == target_runtime)
+            .collect();
+        let available_decode: Vec<_> = all_decode
+            .into_iter()
+            .filter(|w| w.metadata().spec.runtime_type == target_runtime)
+            .collect();
+
+        if (needs_encode && available_encode.is_empty())
+            || available_prefill.is_empty()
+            || available_decode.is_empty()
+        {
+            warn!(
+                "No available encode/prefill/decode worker set for runtime {:?}",
+                target_runtime
+            );
+            return Err(EpdSelectionFailure::Unavailable);
+        }
+
+        // Select encode, prefill, and decode via their per-role policies. Encode
+        // defaults to consistent hashing over each item's content hash; prefill
+        // and decode fall back to the main policy when unset.
+        let encode_policy = self.policy_registry.get_encode_policy();
+        let prefill_policy = self.policy_registry.get_prefill_policy();
+        let decode_policy = self.policy_registry.get_decode_policy();
+
+        // Get cached hash ring for consistent hashing (O(log n) lookup)
+        let hash_ring = self.worker_registry.get_hash_ring(model_id);
+
+        // Under Prefill admission, full prefill workers leave the candidate
+        // set before the policy runs (see `placement::select_pair`).
+        if let Some(capacity) = prefill_capacity
+            .filter(|_| placement::admission_prefilters(prefill_policy.as_ref(), headers))
+        {
+            available_prefill.retain(|w| capacity.has_capacity(w));
+            if available_prefill.is_empty() {
+                return Err(EpdSelectionFailure::PrefillAtCapacity);
+            }
+        }
+
+        let mut info = SelectWorkerInfo {
+            request_text: text,
+            tokens,
+            headers,
+            routing_key: self.policy_registry.resolve_routing_key(headers),
+            rid_key,
+            cache_namespace,
+            hash_ring: hash_ring.clone(),
+            leg: WorkerLeg::Prefill,
+        };
+        let prefill_idx = self
+            .policy_registry
+            .select_worker_for_model(&prefill_policy, model_id, &available_prefill, &info)
+            .ok_or(EpdSelectionFailure::Unavailable)?;
+        if prefill_capacity
+            .is_some_and(|capacity| !capacity.has_capacity(&available_prefill[prefill_idx]))
+        {
+            return Err(EpdSelectionFailure::PrefillAtCapacity);
+        }
+        info.leg = WorkerLeg::Decode;
+        let decode_idx = self
+            .policy_registry
+            .select_worker_for_model(&decode_policy, model_id, &available_decode, &info)
+            .ok_or(EpdSelectionFailure::Unavailable)?;
+
+        let encode_assignments = assign_encode_workers(
+            &available_encode,
+            encode_item_hashes,
+            model_id,
+            encode_policy.as_ref(),
+            hash_ring.clone(),
+        )
+        .ok_or(EpdSelectionFailure::Unavailable)?;
+
+        // Record worker selection metrics for prefill and decode, each tagged
+        // with the policy that picked it. Encode item assignment metrics are
+        // recorded in assign_encode_workers.
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_PREFILL,
+            available_prefill[prefill_idx]
+                .connection_mode()
+                .as_metric_label(),
+            model_id,
+            prefill_policy.name(),
+        );
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_DECODE,
+            available_decode[decode_idx]
+                .connection_mode()
+                .as_metric_label(),
+            model_id,
+            decode_policy.name(),
+        );
+
+        Ok((
+            encode_assignments,
+            available_prefill[prefill_idx].clone(),
+            available_decode[decode_idx].clone(),
+            target_runtime,
+        ))
+    }
+}
+
+fn encode_item_hashes(
+    intermediate: Option<&multimodal::MultimodalIntermediate>,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let Some(intermediate) = intermediate else {
+        return Ok(Vec::new());
+    };
+    multimodal::encode_routing_hashes(intermediate)
+}
+
+fn assign_encode_workers(
+    encode_workers: &[Arc<dyn Worker>],
+    item_hashes: &[Vec<u8>],
+    model_id: &str,
+    policy: &dyn LoadBalancingPolicy,
+    hash_ring: Option<Arc<HashRing>>,
+) -> Option<Vec<EncodeWorkerAssignment>> {
+    if item_hashes.is_empty() {
+        return Some(Vec::new());
+    }
+
+    item_hashes
+        .iter()
+        .enumerate()
+        .map(|(item_index, content_hash)| {
+            let routing_headers = encode_routing_headers(content_hash);
+            let info = SelectWorkerInfo {
+                request_text: None,
+                tokens: None,
+                headers: Some(&routing_headers),
+                routing_key: None,
+                // Encode items key by media-content hash; a conversation key
+                // here would defeat per-item encode reuse.
+                rid_key: None,
+                cache_namespace: None,
+                hash_ring: hash_ring.clone(),
+                leg: WorkerLeg::Single,
+            };
+            let worker_idx = policy.select_worker(encode_workers, &info)?;
+            let worker = encode_workers[worker_idx].clone();
+            Metrics::record_worker_selection(
+                metrics_labels::WORKER_ENCODE,
+                metrics_labels::CONNECTION_GRPC,
+                model_id,
+                policy.name(),
+            );
+            Some(EncodeWorkerAssignment { item_index, worker })
+        })
+        .collect()
+}
+
+fn encode_routing_headers(content_hash: &[u8]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let key = hex_encode(content_hash);
+    if let Ok(value) = HeaderValue::from_str(&key) {
+        headers.insert("x-smg-routing-key", value);
+    }
+    headers
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, time::Duration};
+
+    use axum::http::StatusCode;
+    use openai_protocol::worker::HealthCheckConfig;
+
+    use super::*;
+    use crate::{
+        config::types::PolicyConfig,
+        mesh::adapters::tree_sync::RepairEntry,
+        policies::{CacheAwareConfig, CacheAwarePolicy, PolicyFactory, TreeHandle, TreeKind},
+        routers::{common::retry::is_retryable_response, PD_PREFILL_QUEUE_FULL},
+        worker::{BasicWorkerBuilder, ConnectionMode, ModelCard, PrefillReservation},
+    };
+
+    fn no_health_check() -> HealthCheckConfig {
+        HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        }
+    }
+
+    fn register_pd_workers(
+        registry: &WorkerRegistry,
+        model_id: &str,
+        n: usize,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut prefill_urls = Vec::with_capacity(n);
+        let mut decode_urls = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let url = format!("grpc://127.0.0.1:{}", 8000 + i);
+            prefill_urls.push(url.clone());
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .model(ModelCard::new(model_id))
+                        .worker_type(WorkerType::Prefill)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .health_config(no_health_check())
+                        .build(),
+                ))
+                .unwrap();
+        }
+
+        for i in 0..n {
+            let url = format!("grpc://127.0.0.1:{}", 8100 + i);
+            decode_urls.push(url.clone());
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .model(ModelCard::new(model_id))
+                        .worker_type(WorkerType::Decode)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .health_config(no_health_check())
+                        .build(),
+                ))
+                .unwrap();
+        }
+
+        (prefill_urls, decode_urls)
+    }
+
+    fn worker(url: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("test-model"))
+                .worker_type(worker_type)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        )
+    }
+
+    fn pd_stage(
+        worker_registry: Arc<WorkerRegistry>,
+        policy_registry: Arc<PolicyRegistry>,
+        prefill_admission: Arc<PrefillAdmission>,
+    ) -> WorkerSelectionStage {
+        WorkerSelectionStage::new(
+            worker_registry,
+            policy_registry,
+            WorkerSelectionMode::PrefillDecode,
+            Some(prefill_admission),
+        )
+    }
+
+    /// Occupy one of `worker`'s admission slots.
+    async fn occupy(admission: &PrefillAdmission, worker: &Arc<dyn Worker>) -> PrefillReservation {
+        let worker = Arc::clone(worker);
+        admission
+            .admit(None, move |capacity| {
+                capacity.select(Arc::clone(&worker), ())
+            })
+            .await
+            .map(|admitted| admitted.reservation)
+            .unwrap_or_else(|_| panic!("admission of an idle worker should succeed"))
+    }
+
+    fn token_tree_has_tenant(policy: &CacheAwarePolicy, tokens: &[u32], worker_url: &str) -> bool {
+        policy
+            .open_repair_stream("test-model", TreeKind::Token)
+            .expect("token tree should be initialized")
+            .any(|entry| {
+                matches!(
+                    entry,
+                    RepairEntry::Token {
+                        tokens: path,
+                        tenants,
+                    } if path == tokens
+                        && tenants
+                            .iter()
+                            .any(|(tenant, _)| tenant.as_ref() == worker_url)
+                )
+            })
+    }
+
+    async fn wait_for_queued(admission: &PrefillAdmission, expected: usize) {
+        for _ in 0..1_000 {
+            if admission.queued_requests() == expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("admission queue never reached {expected} requests");
+    }
+
+    #[tokio::test]
+    async fn admission_filters_full_prefill_before_policy_selection() {
+        let model_id = "test-model";
+        let registry = Arc::new(WorkerRegistry::new());
+        let full = worker("grpc://prefill-full:30000", WorkerType::Prefill);
+        let available = worker("grpc://prefill-available:30000", WorkerType::Prefill);
+        let decode = worker("grpc://decode:30000", WorkerType::Decode);
+        for worker in [&full, &available, &decode] {
+            registry.register(Arc::clone(worker)).unwrap();
+        }
+
+        let admission = Arc::new(PrefillAdmission::new(1, 0, Duration::from_secs(1)));
+        let occupied = occupy(&admission, &full).await;
+        let stage = pd_stage(
+            registry,
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::clone(&admission),
+        );
+
+        let ((prefill, selected_decode, _), guard) = stage
+            .admit_pd_pair(model_id, PlacementInputs::default(), None, None)
+            .await
+            .unwrap_or_else(|_| panic!("admission should select the non-full prefill worker"));
+
+        assert_eq!(prefill.url(), available.url());
+        assert_eq!(selected_decode.url(), decode.url());
+        assert_eq!(full.load(), 1);
+        assert_eq!(available.load(), 1);
+        assert_eq!(decode.load(), 0);
+        drop(guard);
+        drop(occupied);
+        assert_eq!(full.load(), 0);
+        assert_eq!(available.load(), 0);
+    }
+
+    #[tokio::test]
+    async fn queued_cache_aware_request_commits_only_after_final_worker_selection() {
+        let model_id = "test-model";
+        let registry = Arc::new(WorkerRegistry::new());
+        let first = worker("grpc://prefill-cache-1:30000", WorkerType::Prefill);
+        let second = worker("grpc://prefill-cache-2:30000", WorkerType::Prefill);
+        let decode = worker("grpc://decode-cache:30000", WorkerType::Decode);
+        for worker in [&first, &second, &decode] {
+            registry.register(Arc::clone(worker)).unwrap();
+        }
+
+        let cache_policy = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        }));
+        cache_policy.init_workers(&[Arc::clone(&first), Arc::clone(&second)]);
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        policy_registry.set_prefill_policy(cache_policy.clone());
+
+        let admission = Arc::new(PrefillAdmission::new(1, 1, Duration::from_secs(5)));
+        let occupied_first = occupy(&admission, &first).await;
+        let occupied_second = occupy(&admission, &second).await;
+        let stage = Arc::new(pd_stage(registry, policy_registry, Arc::clone(&admission)));
+        let tokens: Vec<u32> = (1..=16).collect();
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test waiter task is joined before the test ends"
+        )]
+        let queued = tokio::spawn({
+            let stage = Arc::clone(&stage);
+            let tokens = tokens.clone();
+            async move {
+                let inputs = PlacementInputs {
+                    tokens: Some(&tokens),
+                    ..PlacementInputs::default()
+                };
+                stage.admit_pd_pair(model_id, inputs, None, None).await
+            }
+        });
+        wait_for_queued(&admission, 1).await;
+        assert_eq!(first.processed_requests(), 0);
+        assert_eq!(second.processed_requests(), 0);
+        assert!(!token_tree_has_tenant(&cache_policy, &tokens, first.url()));
+        assert!(!token_tree_has_tenant(&cache_policy, &tokens, second.url()));
+
+        drop(occupied_second);
+        let ((selected_prefill, _, _), guard) = queued
+            .await
+            .expect("waiter should join")
+            .unwrap_or_else(|_| panic!("queued admission should complete after capacity frees"));
+
+        assert_eq!(selected_prefill.url(), second.url());
+        assert_eq!(first.processed_requests(), 0);
+        assert_eq!(second.processed_requests(), 1);
+        assert!(!token_tree_has_tenant(&cache_policy, &tokens, first.url()));
+        assert!(token_tree_has_tenant(&cache_policy, &tokens, second.url()));
+
+        drop(guard);
+        drop(occupied_first);
+    }
+
+    #[tokio::test]
+    async fn admission_does_not_reassign_a_full_explicit_target() {
+        let model_id = "test-model";
+        let registry = Arc::new(WorkerRegistry::new());
+        let first = worker("grpc://prefill-1:30000", WorkerType::Prefill);
+        let second = worker("grpc://prefill-2:30000", WorkerType::Prefill);
+        let decode = worker("grpc://decode:30000", WorkerType::Decode);
+        for worker in [&first, &second, &decode] {
+            registry.register(Arc::clone(worker)).unwrap();
+        }
+
+        // The target header indexes the prefill pool in registry order.
+        let ordered_prefill = registry.get_routing_pool(model_id, RoutingPool::GrpcPrefill);
+        assert_eq!(ordered_prefill.len(), 2);
+        let target = Arc::clone(&ordered_prefill[0]);
+        let alternative = Arc::clone(&ordered_prefill[1]);
+
+        let admission = Arc::new(PrefillAdmission::new(1, 0, Duration::from_secs(1)));
+        let occupied = occupy(&admission, &target).await;
+        let stage = pd_stage(
+            registry,
+            Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
+            Arc::clone(&admission),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("x-smg-target-worker", "0".parse().unwrap());
+        let inputs = PlacementInputs {
+            headers: Some(&headers),
+            ..PlacementInputs::default()
+        };
+
+        let response = stage
+            .admit_pd_pair(model_id, inputs, None, None)
+            .await
+            .err()
+            .expect("full explicit target must wait or reject, not reassign");
+
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            PD_PREFILL_QUEUE_FULL
+        );
+        assert_eq!(target.load(), 1);
+        assert_eq!(alternative.load(), 0);
+        assert_eq!(decode.load(), 0);
+        drop(occupied);
+    }
+
+    fn hit_counts_in_order(urls: &[String], hits: &HashMap<String, usize>) -> Vec<usize> {
+        urls.iter()
+            .map(|url| hits.get(url).copied().unwrap_or(0))
+            .collect()
+    }
+
+    /// Correctness bar for PD round-robin: every worker in both pools is hit
+    /// equally across 40 `select_pd_pair` calls.
+    fn assert_even_pd_round_robin_coverage(
+        prefill_urls: &[String],
+        decode_urls: &[String],
+        prefill_hits: &HashMap<String, usize>,
+        decode_hits: &HashMap<String, usize>,
+    ) {
+        assert_eq!(
+            hit_counts_in_order(prefill_urls, prefill_hits),
+            vec![10, 10, 10, 10],
+            "even PD round-robin coverage: every prefill worker should get 10/40"
+        );
+        assert_eq!(
+            hit_counts_in_order(decode_urls, decode_hits),
+            vec![10, 10, 10, 10],
+            "even PD round-robin coverage: every decode worker should get 10/40"
+        );
+    }
+
+    /// Drive `select_pd_pair` through the stage (uses `get_prefill_policy` /
+    /// `get_decode_policy` internally) and count selections by worker URL.
+    fn count_select_pd_pair_hits(
+        stage: &WorkerSelectionStage,
+        model_id: &str,
+        iterations: usize,
+    ) -> (HashMap<String, usize>, HashMap<String, usize>) {
+        let mut prefill_hits = HashMap::new();
+        let mut decode_hits = HashMap::new();
+        for _ in 0..iterations {
+            let (prefill, decode, _) = stage
+                .select_pd_pair(model_id, PlacementInputs::default(), None, None)
+                .expect("select_pd_pair should return a pair");
+            *prefill_hits.entry(prefill.url().to_string()).or_default() += 1;
+            *decode_hits.entry(decode.url().to_string()).or_default() += 1;
+        }
+        (prefill_hits, decode_hits)
+    }
+
+    /// A saturated prefill leg is a pressure condition, not model absence.
+    ///
+    /// The model's decode workers stay unflagged, so a whole-model shed
+    /// predicate reads "not all overloaded" and the request would fall through
+    /// to 404 — the exact answer this feature exists to replace, and worse than
+    /// the pre-feature behaviour where the prefill worker still served.
+    #[test]
+    fn a_fully_vetoed_prefill_leg_sheds_rather_than_404s() {
+        let model_id = "test-model-prefill-veto";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        worker_registry.set_overload_shed(true);
+        let (prefill_urls, _) = register_pd_workers(&worker_registry, model_id, 4);
+
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        assert!(stage
+            .select_pd_pair(model_id, PlacementInputs::default(), None, None)
+            .is_ok());
+
+        for url in &prefill_urls {
+            let worker = worker_registry.get_by_url(url).expect("registered");
+            worker_registry.set_worker_overloaded(&worker, true);
+        }
+
+        assert!(
+            stage
+                .select_pd_pair(model_id, PlacementInputs::default(), None, None)
+                .is_err(),
+            "the veto empties the prefill pool"
+        );
+        let response = stage.selection_failure(
+            model_id,
+            &[WorkerType::Prefill, WorkerType::Decode],
+            None,
+            false,
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "worker_overload_protection_shed"
+        );
+        assert!(
+            !is_retryable_response(&response),
+            "a shed must be terminal for the retry layer"
+        );
+    }
+
+    /// An undemanded leg cannot shed: a text-only EPD request that fails for a
+    /// non-overload reason must not 503 just because the (unused) encode pool
+    /// is saturated.
+    #[test]
+    fn an_undemanded_encode_leg_cannot_shed() {
+        let model_id = "test-model-encode-veto";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let encode: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:8460")
+                .model(ModelCard::new(model_id))
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        worker_registry.register(Arc::clone(&encode)).unwrap();
+        worker_registry.set_worker_overloaded(&encode, true);
+
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+
+        // No prefill/decode workers registered: with encode undemanded this is
+        // model absence (404), not pressure.
+        let text_only = stage.selection_failure(
+            model_id,
+            &[WorkerType::Prefill, WorkerType::Decode],
+            None,
+            false,
+        );
+        assert_eq!(text_only.status(), StatusCode::NOT_FOUND);
+
+        // With encode demanded, the saturated encode pool is a shed.
+        let with_encode = stage.selection_failure(
+            model_id,
+            &[WorkerType::Prefill, WorkerType::Decode, WorkerType::Encode],
+            None,
+            false,
+        );
+        assert_eq!(with_encode.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A model nobody serves is still a 404 — the shed must not swallow real
+    /// misconfiguration.
+    #[test]
+    fn an_unserved_model_still_reports_not_found() {
+        let stage = WorkerSelectionStage::new(
+            Arc::new(WorkerRegistry::new()),
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        assert_eq!(
+            stage
+                .selection_failure(
+                    "nobody",
+                    &[WorkerType::Prefill, WorkerType::Decode],
+                    None,
+                    false
+                )
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn select_pd_pair_shared_round_robin_keeps_each_leg_even() {
+        // Same correctness bar as the independent test. One shared RoundRobin
+        // Arc for P/D used to advance a single counter twice per request and
+        // pin each leg to half its workers; the rotation is per candidate
+        // set now, so even a shared instance covers both legs evenly.
+        let model_id = "test-model-shared";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let (prefill_urls, decode_urls) = register_pd_workers(&worker_registry, model_id, 4);
+
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let shared = PolicyFactory::create_from_config(&PolicyConfig::RoundRobin);
+        policy_registry.set_prefill_policy(Arc::clone(&shared));
+        policy_registry.set_decode_policy(shared);
+        assert!(Arc::ptr_eq(
+            &policy_registry.get_prefill_policy(),
+            &policy_registry.get_decode_policy()
+        ));
+
+        let stage = WorkerSelectionStage::new(
+            worker_registry,
+            policy_registry,
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        let (prefill_hits, decode_hits) = count_select_pd_pair_hits(&stage, model_id, 40);
+        assert_even_pd_round_robin_coverage(
+            &prefill_urls,
+            &decode_urls,
+            &prefill_hits,
+            &decode_hits,
+        );
+    }
+
+    #[test]
+    fn select_pd_pair_independent_round_robin_passes_even_coverage() {
+        // Production PD startup: two independent RoundRobinPolicy instances.
+        // Same correctness bar; this configuration must pass.
+        let model_id = "test-model-independent";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let (prefill_urls, decode_urls) = register_pd_workers(&worker_registry, model_id, 4);
+
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        policy_registry
+            .set_prefill_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
+        policy_registry
+            .set_decode_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
+        assert!(!Arc::ptr_eq(
+            &policy_registry.get_prefill_policy(),
+            &policy_registry.get_decode_policy()
+        ));
+
+        let stage = WorkerSelectionStage::new(
+            worker_registry,
+            policy_registry,
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        let (prefill_hits, decode_hits) = count_select_pd_pair_hits(&stage, model_id, 40);
+        assert_even_pd_round_robin_coverage(
+            &prefill_urls,
+            &decode_urls,
+            &prefill_hits,
+            &decode_hits,
+        );
+    }
+
+    #[test]
+    fn select_pd_pair_ignores_zmq_legs() {
+        // The ZMQ wire carries no KV-transfer rendezvous, so ZMQ prefill/decode
+        // workers must never be paired even if they reach the registry.
+        let model_id = "test-model-zmq";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for (port, worker_type) in [(9000, WorkerType::Prefill), (9100, WorkerType::Decode)] {
+            worker_registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(format!("ipc:///tmp/smg-zmq/{port}.ipc"))
+                        .model(ModelCard::new(model_id))
+                        .worker_type(worker_type)
+                        .connection_mode(ConnectionMode::Zmq)
+                        .health_config(no_health_check())
+                        .build(),
+                ))
+                .unwrap();
+        }
+
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        policy_registry
+            .set_prefill_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
+        policy_registry
+            .set_decode_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            Arc::clone(&policy_registry),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+
+        assert!(
+            stage
+                .select_pd_pair(model_id, PlacementInputs::default(), None, None)
+                .is_err(),
+            "ZMQ-only PD pools must not yield a pair"
+        );
+
+        // Adding gRPC legs makes selection succeed, and it never picks the ZMQ ones.
+        let (prefill_urls, decode_urls) = register_pd_workers(&worker_registry, model_id, 4);
+        let (prefill, decode, _) = stage
+            .select_pd_pair(model_id, PlacementInputs::default(), None, None)
+            .expect("gRPC PD pair should be selected");
+        assert!(prefill_urls.contains(&prefill.url().to_string()));
+        assert!(decode_urls.contains(&decode.url().to_string()));
+    }
+
+    /// gRPC selection honors the conversation header across fresh request IDs.
+    #[test]
+    fn grpc_selection_pins_by_header_key_under_override() {
+        use crate::config::types::{ManualAssignmentMode, RoutingKeyOverrideConfig};
+
+        let model_id = "test-model-rid-sticky";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for i in 0..2 {
+            worker_registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", 8300 + i))
+                        .model(ModelCard::new(model_id))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .health_config(no_health_check())
+                        .build(),
+                ))
+                .unwrap();
+        }
+        let policy_registry = Arc::new(PolicyRegistry::with_override(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig {
+                enabled: true,
+                assignment_mode: ManualAssignmentMode::Delegate,
+                ..Default::default()
+            },
+        ));
+        let stage = WorkerSelectionStage::new(
+            worker_registry,
+            policy_registry.clone(),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+
+        let rid_key = policy_registry.derive_rid_key(Some("conv7_t1"));
+        assert_eq!(rid_key, Some("conv7"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-smg-routing-key", "conversation-42".parse().unwrap());
+        let first = stage
+            .select_single_worker(
+                model_id,
+                None,
+                None,
+                Some(&headers),
+                rid_key,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        for rid in ["request-2", "request-3", "request-4"] {
+            let again = stage
+                .select_single_worker(
+                    model_id,
+                    None,
+                    None,
+                    Some(&headers),
+                    policy_registry.derive_rid_key(Some(rid)),
+                    None,
+                    None,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(again.url(), first.url(), "follow-up must pin by header key");
+        }
+    }
+
+    /// The gRPC transport must shed an all-overloaded model with the same
+    /// distinct overload 503 the HTTP router uses. Its usual empty-pool answer
+    /// is a 404, which would both misreport pressure as model absence and skip
+    /// the retry path (404 is not retryable).
+    #[test]
+    fn grpc_all_overloaded_sheds_503_instead_of_404() {
+        use crate::routers::error::extract_error_code_from_response;
+
+        let model_id = "test-model-overload-shed";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        worker_registry.set_overload_shed(true);
+        let mut workers = Vec::new();
+        for i in 0..2 {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", 8400 + i))
+                    .model(ModelCard::new(model_id))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            worker_registry.register(Arc::clone(&worker)).unwrap();
+            workers.push(worker);
+        }
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            policy_registry,
+            WorkerSelectionMode::Regular,
+            None,
+        );
+
+        assert!(stage
+            .select_single_worker(model_id, None, None, None, None, None, None, false)
+            .is_some());
+
+        worker_registry.set_worker_overloaded(&workers[0], true);
+        assert!(
+            stage
+                .select_single_worker(model_id, None, None, None, None, None, None, false)
+                .is_some(),
+            "one eligible worker left still serves"
+        );
+
+        worker_registry.set_worker_overloaded(&workers[1], true);
+        assert!(
+            stage
+                .select_single_worker(model_id, None, None, None, None, None, None, false)
+                .is_none(),
+            "the veto empties the candidate pool"
+        );
+
+        let response = stage.selection_failure(model_id, &[WorkerType::Regular], None, false);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            extract_error_code_from_response(&response),
+            "worker_overload_protection_shed"
+        );
+
+        // Recovery re-admits, and the failure response goes back to 404 for a
+        // genuinely absent model.
+        worker_registry.set_worker_overloaded(&workers[0], false);
+        assert!(stage
+            .select_single_worker(model_id, None, None, None, None, None, None, false)
+            .is_some());
+        assert_eq!(
+            stage
+                .selection_failure("no-such-model", &[WorkerType::Regular], None, false)
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// Workers serve the model but none is available: a 503 with the HTTP
+    /// router's code, not the 404 that told clients the model was gone while
+    /// its workers restarted.
+    #[test]
+    fn an_unavailable_regular_worker_answers_503_not_404() {
+        use openai_protocol::worker::WorkerStatus;
+
+        use crate::routers::error::extract_error_code_from_response;
+        let model_id = "test-model-unavailable";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:8470")
+                .model(ModelCard::new(model_id))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        worker_registry.register(Arc::clone(&worker)).unwrap();
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+        // Any status but Ready is unavailable to routing.
+        worker.set_status(WorkerStatus::NotReady);
+        assert!(stage
+            .select_single_worker(model_id, None, None, None, None, None, None, false)
+            .is_none());
+
+        let response = stage.selection_failure(model_id, &[WorkerType::Regular], None, false);
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            extract_error_code_from_response(&response),
+            "no_available_workers"
+        );
+        // A model nobody serves stays a 404.
+        assert_eq!(
+            stage
+                .selection_failure("no-such-model", &[WorkerType::Regular], None, false)
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// A disaggregated leg whose only worker is down is the same 503, both
+    /// through the per-leg fallback and through the pair verdict.
+    #[test]
+    fn an_unavailable_decode_leg_answers_503_not_404() {
+        use openai_protocol::worker::WorkerStatus;
+
+        use crate::{policies::WorkerLeg, routers::error::extract_error_code_from_response};
+        let model_id = "test-model-decode-down";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        register_pd_workers(&worker_registry, model_id, 1);
+        let decode = worker_registry
+            .get_routing_pool(model_id, RoutingPool::GrpcDecode)
+            .first()
+            .cloned()
+            .expect("one decode worker registered");
+        decode.set_status(WorkerStatus::NotReady);
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+
+        let fallback = stage.selection_failure(
+            model_id,
+            &[WorkerType::Prefill, WorkerType::Decode],
+            None,
+            false,
+        );
+        let pair = stage.pair_failure(
+            model_id,
+            PairFailure {
+                leg: WorkerLeg::Decode,
+                verdict: PlacementFailure::Unavailable,
+            },
+        );
+
+        for response in [fallback, pair] {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                extract_error_code_from_response(&response),
+                "no_available_workers"
+            );
+        }
+        let absent = stage.pair_failure(
+            model_id,
+            PairFailure {
+                leg: WorkerLeg::Decode,
+                verdict: PlacementFailure::NoCandidates,
+            },
+        );
+        assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn dispatch_ctx(model_id: &str, wire: WireConstraint) -> DispatchContext {
+        DispatchContext {
+            root_request_id: None,
+            cache_trace: None,
+            attempt: 0,
+            model_id: model_id.to_string(),
+            dispatch_model: model_id.to_string(),
+            streaming: false,
+            headers: None,
+            rate_limit_cell: None,
+            routing: RoutingSnapshot {
+                routing_text: None,
+                token_ids: vec![1, 2, 3],
+                rid_key: None,
+                cache_namespace: None,
+            },
+            wire,
+            tokenizer: None,
+            workers: None,
+            sticky_key: None,
+            clients: None,
+            encode_outputs: None,
+            dispatch: None,
+            load_guards: None,
+            multimodal_inflight: None,
+            pd_prefill_guard: None,
+            response: Default::default(),
+        }
+    }
+
+    /// Retry re-selection must never leave the retained plan's wire: the
+    /// runtime AND transport filters both apply, or a retry could pick a
+    /// worker the plan's proto flavor cannot be dispatched to.
+    #[tokio::test]
+    async fn reselect_pins_regular_candidates_to_the_retained_wire() {
+        let model_id = "wire-pin-model";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for (url, runtime, connection) in [
+            (
+                "grpc://127.0.0.1:9300",
+                RuntimeType::Sglang,
+                ConnectionMode::Grpc,
+            ),
+            (
+                "grpc://127.0.0.1:9301",
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+            ),
+            (
+                "ipc:///tmp/smg-wire-pin",
+                RuntimeType::Vllm,
+                ConnectionMode::Zmq,
+            ),
+        ] {
+            worker_registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .model(ModelCard::new(model_id))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(connection)
+                        .runtime_type(runtime)
+                        .health_config(no_health_check())
+                        .build(),
+                ))
+                .unwrap();
+        }
+        let stage = WorkerSelectionStage::new(
+            worker_registry,
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+
+        let mut ctx = dispatch_ctx(
+            model_id,
+            WireConstraint {
+                runtime: RuntimeType::Vllm,
+                connection: ConnectionMode::Grpc,
+                requires_media_refs: false,
+            },
+        );
+        for _ in 0..8 {
+            stage.reselect(&mut ctx).await.unwrap();
+            match ctx.workers.as_ref().unwrap() {
+                WorkerSelection::Single { worker } => {
+                    assert_eq!(
+                        worker.url(),
+                        "grpc://127.0.0.1:9301",
+                        "reselect must stay on the retained runtime and transport"
+                    );
+                }
+                WorkerSelection::Disaggregated { .. } => panic!("expected single selection"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reselect_pins_pd_pair_to_the_retained_runtime() {
+        let model_id = "wire-pin-pd-model";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for (url, worker_type, runtime) in [
+            (
+                "grpc://127.0.0.1:9310",
+                WorkerType::Prefill,
+                RuntimeType::Sglang,
+            ),
+            (
+                "grpc://127.0.0.1:9311",
+                WorkerType::Decode,
+                RuntimeType::Sglang,
+            ),
+            (
+                "grpc://127.0.0.1:9312",
+                WorkerType::Prefill,
+                RuntimeType::Vllm,
+            ),
+            (
+                "grpc://127.0.0.1:9313",
+                WorkerType::Decode,
+                RuntimeType::Vllm,
+            ),
+        ] {
+            worker_registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .model(ModelCard::new(model_id))
+                        .worker_type(worker_type)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(runtime)
+                        .health_config(no_health_check())
+                        .build(),
+                ))
+                .unwrap();
+        }
+        let stage = WorkerSelectionStage::new(
+            worker_registry,
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+
+        let mut ctx = dispatch_ctx(
+            model_id,
+            WireConstraint {
+                runtime: RuntimeType::Vllm,
+                connection: ConnectionMode::Grpc,
+                requires_media_refs: false,
+            },
+        );
+        for _ in 0..8 {
+            stage.reselect(&mut ctx).await.unwrap();
+            match ctx.workers.as_ref().unwrap() {
+                WorkerSelection::Disaggregated {
+                    prefill,
+                    decode,
+                    runtime_type,
+                    ..
+                } => {
+                    assert_eq!(*runtime_type, RuntimeType::Vllm);
+                    assert_eq!(prefill.url(), "grpc://127.0.0.1:9312");
+                    assert_eq!(decode.url(), "grpc://127.0.0.1:9313");
+                }
+                WorkerSelection::Single { .. } => panic!("expected PD selection"),
+            }
+        }
+    }
+
+    /// A drained pinned pool must shed (503), not answer 404 just because
+    /// another runtime still serves the model: 404 is non-retryable and would
+    /// end the retry loop on a lie.
+    #[tokio::test]
+    async fn reselect_verdict_reflects_the_pinned_pool() {
+        let model_id = "wire-verdict-model";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let mut pinned = None;
+        for (url, runtime) in [
+            ("grpc://127.0.0.1:9320", RuntimeType::Sglang),
+            ("grpc://127.0.0.1:9321", RuntimeType::Vllm),
+        ] {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new(model_id))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(runtime)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            worker_registry.register(worker.clone()).unwrap();
+            if runtime == RuntimeType::Vllm {
+                pinned = Some(worker);
+            }
+        }
+        worker_registry.set_worker_overloaded(&pinned.expect("vllm worker registered"), true);
+        // Under shedding; the steering default would route the retry to the
+        // vetoed worker instead, which is the other test's subject.
+        worker_registry.set_overload_shed(true);
+
+        let stage = WorkerSelectionStage::new(
+            worker_registry,
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+        let mut ctx = dispatch_ctx(
+            model_id,
+            WireConstraint {
+                runtime: RuntimeType::Vllm,
+                connection: ConnectionMode::Grpc,
+                requires_media_refs: false,
+            },
+        );
+
+        let response = stage
+            .reselect(&mut ctx)
+            .await
+            .expect_err("the pinned pool is fully vetoed");
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "verdict must reflect the pinned pool, not every runtime"
+        );
+    }
+
+    /// The namespace lives on the routing snapshot so a retry re-selects in
+    /// the same cache partition: the retained snapshot, not a re-derivation
+    /// from a request that may already be released, decides the key.
+    #[tokio::test]
+    async fn reselect_keys_affinity_under_the_retained_cache_namespace() {
+        use openai_protocol::common::CachePartition;
+
+        let model_id = "namespace-retry-model";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let workers: Vec<Arc<dyn Worker>> = ["grpc://127.0.0.1:9401", "grpc://127.0.0.1:9402"]
+            .iter()
+            .map(|url| {
+                Arc::new(
+                    BasicWorkerBuilder::new(*url)
+                        .model(ModelCard::new(model_id))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::Vllm)
+                        .health_config(no_health_check())
+                        .build(),
+                ) as Arc<dyn Worker>
+            })
+            .collect();
+        for worker in &workers {
+            worker_registry.register(Arc::clone(worker)).unwrap();
+        }
+        let stage = WorkerSelectionStage::new(
+            worker_registry,
+            Arc::new(PolicyRegistry::new(PolicyConfig::CacheAware {
+                cache_threshold: 0.5,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 1.1,
+                eviction_interval_secs: 0,
+                max_tree_size: 4096,
+                block_size: 16,
+                balance_token_usage_threshold: 1.0,
+                overload_token_usage_threshold: 1.0,
+                overlap_decay: 0.0,
+                selection_temperature: 0.0,
+                cache_index: Default::default(),
+                cache_ttl_secs: 180,
+                cache_boundaries: Vec::new(),
+                selection_policy: None,
+                selection_accounting_ttl_ms: 0,
+            })),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+        let wire = WireConstraint {
+            runtime: RuntimeType::Vllm,
+            connection: ConnectionMode::Grpc,
+            requires_media_refs: false,
+        };
+        let namespace = |salt: &str| {
+            CacheNamespace::derive(&CachePartition {
+                cache_salt: Some(salt),
+                extra_key: None,
+                lora_path: None,
+            })
+        };
+        let selected = |ctx: &DispatchContext| match ctx.workers.as_ref().unwrap() {
+            WorkerSelection::Single { worker } => worker.url().to_string(),
+            WorkerSelection::Disaggregated { .. } => panic!("expected single selection"),
+        };
+        let prompt: Vec<u32> = (1..33).collect();
+
+        // Worker 1 is busier, so tenant A's first selection lands on worker 2.
+        workers[0].increment_load();
+        let mut ctx = dispatch_ctx(model_id, wire);
+        ctx.routing.token_ids = prompt.clone();
+        ctx.routing.cache_namespace = namespace("tenant-a");
+        stage.reselect(&mut ctx).await.unwrap();
+        assert_eq!(selected(&ctx), "grpc://127.0.0.1:9402");
+
+        // A retry from the retained snapshot stays in tenant A's partition
+        // even once worker 2 is the busier one...
+        workers[1].increment_load();
+        workers[1].increment_load();
+        stage.reselect(&mut ctx).await.unwrap();
+        assert_eq!(selected(&ctx), "grpc://127.0.0.1:9402");
+
+        // ...while a retained snapshot for tenant B misses and takes the
+        // least-loaded worker 1.
+        let mut other = dispatch_ctx(model_id, wire);
+        other.routing.token_ids = prompt;
+        other.routing.cache_namespace = namespace("tenant-b");
+        stage.reselect(&mut other).await.unwrap();
+        assert_eq!(selected(&other), "grpc://127.0.0.1:9401");
+    }
+
+    fn vllm_grpc_worker(
+        url: &str,
+        model_id: &str,
+        worker_type: WorkerType,
+        advertise_refs: bool,
+    ) -> Arc<dyn Worker> {
+        let mut builder = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(model_id))
+            .worker_type(worker_type)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check());
+        if advertise_refs {
+            builder = builder
+                .label("mm_processor", "inprocess")
+                .label("mm_media_ref_schemes", "http,https,data");
+        }
+        Arc::new(builder.build())
+    }
+
+    /// Media references only reach workers advertising worker-side processing,
+    /// on first selection and on the wire-pinned retry path alike.
+    #[test]
+    fn media_refs_selection_filters_to_advertising_workers() {
+        let model_id = "test-model-media-refs";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let plain_url = "grpc://127.0.0.1:8700";
+        let capable_url = "grpc://127.0.0.1:8701";
+        for (url, advertise) in [(plain_url, false), (capable_url, true)] {
+            worker_registry
+                .register(vllm_grpc_worker(
+                    url,
+                    model_id,
+                    WorkerType::Regular,
+                    advertise,
+                ))
+                .unwrap();
+        }
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            Arc::clone(&policy_registry),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+
+        for _ in 0..4 {
+            let worker = stage
+                .select_single_worker(model_id, None, None, None, None, None, None, true)
+                .expect("advertising worker is selectable");
+            assert_eq!(worker.url(), capable_url);
+        }
+
+        let wire = WireConstraint {
+            runtime: RuntimeType::Vllm,
+            connection: ConnectionMode::Grpc,
+            requires_media_refs: true,
+        };
+        let worker = stage
+            .select_single_worker(
+                model_id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(wire),
+                wire.requires_media_refs,
+            )
+            .expect("retry re-selection stays on advertising workers");
+        assert_eq!(worker.url(), capable_url);
+
+        let mut seen = HashMap::new();
+        for _ in 0..4 {
+            let worker = stage
+                .select_single_worker(model_id, None, None, None, None, None, None, false)
+                .expect("any worker without refs");
+            *seen.entry(worker.url().to_string()).or_insert(0) += 1;
+        }
+        assert_eq!(seen.len(), 2, "without refs both workers are eligible");
+    }
+
+    #[test]
+    fn media_refs_selection_sheds_when_no_worker_advertises() {
+        let model_id = "test-model-media-refs-none";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        worker_registry
+            .register(vllm_grpc_worker(
+                "grpc://127.0.0.1:8710",
+                model_id,
+                WorkerType::Regular,
+                false,
+            ))
+            .unwrap();
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            Arc::clone(&policy_registry),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+
+        assert!(stage
+            .select_single_worker(model_id, None, None, None, None, None, None, true)
+            .is_none());
+        let response = stage.selection_failure(model_id, &[WorkerType::Regular], None, true);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "no_media_ref_capable_worker"
+        );
+        assert!(
+            !is_retryable_response(&response),
+            "capability cannot change inside a retry window"
+        );
+        // The wire pin alone carries the media-refs fact on retries.
+        let wire = WireConstraint {
+            runtime: RuntimeType::Vllm,
+            connection: ConnectionMode::Grpc,
+            requires_media_refs: true,
+        };
+        assert!(stage
+            .select_single_worker(model_id, None, None, None, None, None, Some(wire), false)
+            .is_none());
+        let response = stage.selection_failure(model_id, &[WorkerType::Regular], Some(wire), false);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "no_media_ref_capable_worker"
+        );
+
+        // An absent model stays a 404 even in worker mode.
+        let response = stage.selection_failure("no-such-model", &[WorkerType::Regular], None, true);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// The steering default: with every worker over the thresholds the gRPC
+    /// path routes to the least-loaded one instead of refusing, on the single
+    /// path and on both PD legs.
+    #[test]
+    fn grpc_all_overloaded_steers_to_the_least_loaded_by_default() {
+        let model_id = "test-model-overload-steer";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let mut workers = Vec::new();
+        for i in 0..2 {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", 8450 + i))
+                    .model(ModelCard::new(model_id))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            worker_registry.register(Arc::clone(&worker)).unwrap();
+            workers.push(worker);
+        }
+        workers[0].increment_load();
+        workers[0].increment_load();
+        workers[1].increment_load();
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+        for worker in &workers {
+            worker_registry.set_worker_overloaded(worker, true);
+        }
+        let selected = stage
+            .select_single_worker(model_id, None, None, None, None, None, None, false)
+            .expect("the all-overloaded pool is steered, not refused");
+        assert_eq!(
+            selected.url(),
+            "grpc://127.0.0.1:8451",
+            "the least-loaded serves"
+        );
+
+        // PD: both legs vetoed still pair up.
+        let pd_model = "test-model-overload-steer-pd";
+        let pd_registry = Arc::new(WorkerRegistry::new());
+        let (prefill_urls, decode_urls) = register_pd_workers(&pd_registry, pd_model, 2);
+        let pd_stage = WorkerSelectionStage::new(
+            Arc::clone(&pd_registry),
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        for url in prefill_urls.iter().chain(decode_urls.iter()) {
+            let worker = pd_registry.get_by_url(url).expect("registered");
+            pd_registry.set_worker_overloaded(&worker, true);
+        }
+        let (prefill, decode, _) = pd_stage
+            .select_pd_pair(pd_model, PlacementInputs::default(), None, None)
+            .expect("both legs over the thresholds still pair");
+        assert!(prefill_urls.contains(&prefill.url().to_string()));
+        assert!(decode_urls.contains(&decode.url().to_string()));
+    }
+
+    /// Capable but overloaded workers keep the overload shed: its code,
+    /// Retry-After and non-retryable marking survive worker mode.
+    #[test]
+    fn media_refs_overloaded_capable_workers_keep_the_overload_shed() {
+        let model_id = "test-model-media-refs-overload";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        worker_registry.set_overload_shed(true);
+        let mut workers = Vec::new();
+        for i in 0..2 {
+            let worker = vllm_grpc_worker(
+                &format!("grpc://127.0.0.1:{}", 8740 + i),
+                model_id,
+                WorkerType::Regular,
+                true,
+            );
+            worker_registry.register(Arc::clone(&worker)).unwrap();
+            workers.push(worker);
+        }
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            Arc::clone(&policy_registry),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+        for worker in &workers {
+            worker_registry.set_worker_overloaded(worker, true);
+        }
+        assert!(stage
+            .select_single_worker(model_id, None, None, None, None, None, None, true)
+            .is_none());
+        let response = stage.selection_failure(model_id, &[WorkerType::Regular], None, true);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_ne!(
+            error::extract_error_code_from_response(&response),
+            "no_media_ref_capable_worker"
+        );
+        assert!(response.headers().contains_key("retry-after"));
+        assert!(!is_retryable_response(&response));
+    }
+
+    /// Both PD legs process the references, so both must advertise.
+    /// A leg with no members is "no worker serves the model", not a capability
+    /// shed: the PD path judges emptiness before capability, like the single path.
+    #[test]
+    fn media_refs_pd_selection_empty_leg_keeps_its_own_verdict() {
+        let model_id = "test-model-media-refs-pd-empty-leg";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        worker_registry
+            .register(vllm_grpc_worker(
+                "grpc://127.0.0.1:8740",
+                model_id,
+                WorkerType::Decode,
+                true,
+            ))
+            .unwrap();
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        policy_registry
+            .set_prefill_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
+        policy_registry
+            .set_decode_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            Arc::clone(&policy_registry),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+
+        let response = stage
+            .select_pd_pair(
+                model_id,
+                PlacementInputs {
+                    candidate_filter: Some(accepts_media_refs),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .map_err(|failure| stage.pd_pair_failure(model_id, *failure, true))
+            .expect_err("no prefill worker at all");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_ne!(
+            error::extract_error_code_from_response(&response),
+            "no_media_ref_capable_worker"
+        );
+    }
+
+    #[test]
+    fn media_refs_pd_selection_requires_both_legs() {
+        let model_id = "test-model-media-refs-pd";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        worker_registry
+            .register(vllm_grpc_worker(
+                "grpc://127.0.0.1:8720",
+                model_id,
+                WorkerType::Prefill,
+                false,
+            ))
+            .unwrap();
+        worker_registry
+            .register(vllm_grpc_worker(
+                "grpc://127.0.0.1:8721",
+                model_id,
+                WorkerType::Prefill,
+                true,
+            ))
+            .unwrap();
+        worker_registry
+            .register(vllm_grpc_worker(
+                "grpc://127.0.0.1:8730",
+                model_id,
+                WorkerType::Decode,
+                false,
+            ))
+            .unwrap();
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        policy_registry
+            .set_prefill_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
+        policy_registry
+            .set_decode_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            Arc::clone(&policy_registry),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+
+        let response = stage
+            .select_pd_pair(
+                model_id,
+                PlacementInputs {
+                    candidate_filter: Some(accepts_media_refs),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .map_err(|failure| stage.pd_pair_failure(model_id, *failure, true))
+            .expect_err("no advertising decode worker yet");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "no_media_ref_capable_worker"
+        );
+
+        worker_registry
+            .register(vllm_grpc_worker(
+                "grpc://127.0.0.1:8731",
+                model_id,
+                WorkerType::Decode,
+                true,
+            ))
+            .unwrap();
+        for _ in 0..3 {
+            let (prefill, decode, _) = stage
+                .select_pd_pair(
+                    model_id,
+                    PlacementInputs {
+                        candidate_filter: Some(accepts_media_refs),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                )
+                .map_err(|failure| stage.pd_pair_failure(model_id, *failure, true))
+                .expect("advertising pair");
+            assert_eq!(prefill.url(), "grpc://127.0.0.1:8721");
+            assert_eq!(decode.url(), "grpc://127.0.0.1:8731");
+        }
+    }
+}
