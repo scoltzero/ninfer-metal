@@ -386,7 +386,9 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
              const MaterializedWeightView &up_w,
              const MaterializedWeightView *injection, bool deferred = false,
              bool use_w4a8 = false, bool *hc_in_up = nullptr,
-             U32 *inj_slot = nullptr, std::optional<U32> explicit_t = {}) {
+             U32 *inj_slot = nullptr, std::optional<U32> explicit_t = {},
+             Ref custom_hc_in = {},
+             std::optional<bool> mix_a8_fwht = std::nullopt) {
   const U32 t = explicit_t.value_or(e.profile.capacity),
             streams = config.hc_count, w = h * streams,
             rank = config.hc_lowrank;
@@ -452,7 +454,8 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
                       (U32(down.has_fwht64()) << 5u) |
                       (U32(up_w.has_fwht64()) << 6u);
     const bool src_is_up = (hc_in_up != nullptr) ? *hc_in_up : false;
-    const Ref hc_src = src_is_up ? hc_up : hc_hidden;
+    const Ref hc_src =
+        custom_hc_in.buffer ? custom_hc_in : (src_is_up ? hc_up : hc_hidden);
     const Ref hc_dst = src_is_up ? hc_hidden : hc_up;
     const U32 cur_inj = (inj_slot != nullptr) ? *inj_slot : 0u;
     const U32 next_inj = cur_inj ^ 1u;
@@ -654,16 +657,27 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
     if (inj_slot != nullptr)
       *inj_slot = 0u;
   }
+  const Ref hc_in_ref = custom_hc_in.buffer ? custom_hc_in : hc_hidden;
   const U32 norm_tg_w = (h >= 256U) ? 256U : 32U;
-  if (deferred) {
+  const bool fuse_gn_a8 =
+      use_w4a8 && !(fused_hc && !any_mivfp4) && (h % 64U) == 0U &&
+      !has_bypass_lora(down) && can_w4a8_weight(down, rank, w) &&
+      a8_sa.buffer != nullptr && a8_ra.buffer != nullptr;
+  if (fuse_gn_a8) {
+    detail::forward::emit_qwen4_group_norm_a8_g64(
+        e, deferred, hc_in_ref, delta, hc_inject, direct(nw, w), hc_normed,
+        a8_qa, a8_sa, a8_ra, h, streams, float(config.rms_norm_eps),
+        down.has_fwht64(), explicit_t);
+    e.set_a8_quant(make_a8_key(e, hc_normed, w, explicit_t, down.has_fwht64()));
+  } else if (deferred) {
     auto &n = e.emit("qwen_forward", "qwen4_write_group_norm",
                      {.width = norm_tg_w, .height = U64(t) * streams},
                      {.width = norm_tg_w},
-                     {hc_hidden, delta, hc_inject, direct(nw, w), hc_normed});
+                     {hc_in_ref, delta, hc_inject, direct(nw, w), hc_normed});
     e.dynamic(n, 5, words({t, h, streams, word(float(config.rms_norm_eps))}),
               tok_w0);
   } else
-    hc_norm(e, hc_hidden, nw, hc_normed, explicit_t);
+    hc_norm(e, hc_in_ref, nw, hc_normed, explicit_t);
   if (fused_hc && !any_mivfp4) {
     const auto &inj = injection ? *injection : down;
     const U32 flags = U32(is_hc_nax_v2(down)) |
@@ -697,7 +711,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
     }
     return;
   }
-  if (!(use_w4a8 &&
+  if (!(use_w4a8 && !has_bypass_lora(down) &&
         try_linear_w4a8_base(e, down, hc_normed, hc_down, rank, w,
                              explicit_t))) {
     const U32 sel_t = nax_effective_select_t(e, explicit_t);
@@ -712,7 +726,8 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
     }
   }
   if (injection) {
-    if (use_w4a8 && down.has_fwht64() == injection->has_fwht64() &&
+    if (use_w4a8 && !has_bypass_lora(*injection) &&
+        down.has_fwht64() == injection->has_fwht64() &&
         try_linear_w4a8_base(e, *injection, hc_normed, hc_inject, streams, w,
                              explicit_t)) {
       auto &g = e.emit("qwen_forward", "qwen4_injection_weights",
@@ -735,15 +750,37 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       e.dynamic(g, 1, words({t, streams}), tok_w0);
     }
   }
-  auto &act = e.emit("qwen_forward", "qwen4_mix_activation",
-                     {.width = U64(t) * rank}, {.width = 128}, {hc_down});
-  e.dynamic(act, 1, words({t, rank, streams, 0}), tok_w0);
-  if (!(use_w4a8 &&
+  const bool fuse_act_a8 =
+      use_w4a8 && (rank % 64U) == 0U && !has_bypass_lora(up_w) &&
+      can_w4a8_weight(up_w, w, rank) && a8_sa.buffer != nullptr &&
+      a8_ra.buffer != nullptr;
+  if (fuse_act_a8) {
+    detail::forward::emit_qwen4_mix_activation_a8_g64(
+        e, hc_down, a8_qa, a8_sa, a8_ra, rank, streams,
+        inspect_tensors_workspace, up_w.has_fwht64(), explicit_t);
+    e.set_a8_quant(make_a8_key(e, hc_down, rank, explicit_t, up_w.has_fwht64()));
+  } else {
+    auto &act = e.emit("qwen_forward", "qwen4_mix_activation",
+                       {.width = U64(t) * rank}, {.width = 128}, {hc_down});
+    e.dynamic(act, 1, words({t, rank, streams, 0}), tok_w0);
+  }
+  if (!(use_w4a8 && !has_bypass_lora(up_w) &&
         try_linear_w4a8_base(e, up_w, hc_down, hc_up, w, rank, explicit_t)))
     linear(e, up_w, hc_down, hc_up, w, rank, explicit_t);
-  auto &mix = e.emit("qwen_forward", "qwen4_mix", {.width = U64(t) * h},
-                     {.width = 128}, {hc_up, hc_normed, norm});
-  e.dynamic(mix, 3, words({t, h, streams, 0}), tok_w0);
+  const bool fuse_mix_a8 =
+      use_w4a8 && mix_a8_fwht.has_value() && w4a8_nax_enabled_ &&
+      (h % 64U) == 0U && a8_qa.buffer != nullptr && a8_sa.buffer != nullptr &&
+      a8_ra.buffer != nullptr;
+  if (fuse_mix_a8) {
+    detail::forward::emit_qwen4_mix_a8_g64(
+        e, hc_up, hc_normed, norm, a8_qa, a8_sa, a8_ra, h, streams,
+        *mix_a8_fwht, explicit_t);
+    e.set_a8_quant(make_a8_key(e, norm, h, explicit_t, *mix_a8_fwht));
+  } else {
+    auto &mix = e.emit("qwen_forward", "qwen4_mix", {.width = U64(t) * h},
+                       {.width = 128}, {hc_up, hc_normed, norm});
+    e.dynamic(mix, 3, words({t, h, streams, 0}), tok_w0);
+  }
 }
 
 void hc_write(Encoder &e, bool hc_in_up = false, U32 inj_slot = 0,
@@ -1059,7 +1096,8 @@ void qsa_index_taps(Encoder &e, const Block &b, const Block &sb,
 }
 
 void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
-                  Ref input_tokens, const Impl *state_owner = nullptr) {
+                  Ref input_tokens, const Impl *state_owner = nullptr,
+                  bool trunk_only = false, bool skip_final_hc = false) {
   const Impl &so = state_owner ? *state_owner : *this;
   const U32 t = e.profile.capacity, streams = config.hc_count;
   const bool q4_w4a4 = use_w4a4_prefill(e, verify);
@@ -1081,6 +1119,9 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
                         {.width = 64}, {input_tokens, so.ple_tokens});
     e.dynamic(copy, 2, words({t, 0}), 0, 1);
   }
+  const U32 shared_f_q4 = config.shared_expert_intermediate_size > 0
+                              ? U32(config.shared_expert_intermediate_size)
+                              : 0U;
   for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
     const auto &b = blocks[bi];
     const auto &sb = so.blocks.at(bi);
@@ -1100,10 +1141,20 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
       }
       ple_layer(e, b, sb, so, q4_w4a8);
     }
+    std::optional<bool> attn_mix_a8 = std::nullopt;
+    if (q4_w4a8 && !block_input_w4a8_mixed_fwht(b)) {
+      if (b.type == LayerType::full_attention) {
+        if (can_w4a8_weight(b.get("attention_q"), q_out, h)) {
+          attn_mix_a8 = b.get("attention_q").has_fwht64();
+        }
+      } else if (can_w4a8_weight(b.get("gdn_qkv"), conv, h)) {
+        attn_mix_a8 = b.get("gdn_qkv").has_fwht64();
+      }
+    }
     hc_read(e, b.get("attn_hc_norm"), b.get("attn_input_mix_weight_down"),
             b.get("attn_input_mix_weight_up"),
             &b.get("attn_block_inject_weight"), pending, q4_w4a8, &hc_in_up,
-            &inj_slot);
+            &inj_slot, std::nullopt, Ref{}, attn_mix_a8);
     if (b.type == LayerType::full_attention) {
       e.mark_sublayer("linear_attn_qkv", U16(b.layer_index));
       qsa_index_proj(e, b, sb);
@@ -1113,9 +1164,27 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
       gdn(e, b, verify, false, nullptr, std::nullopt, q4_w4a8, q4_w4a4,
           state_owner);
     e.begin_stage("layer." + std::to_string(b.layer_index) + ".mlp");
+    std::optional<bool> mlp_mix_a8 = std::nullopt;
+    if (q4_w4a8) {
+      if (b.moe) {
+        const auto &egw = b.get("moe_expert_gate");
+        const bool sh_ok =
+            shared_f_q4 > 0U && b.operands.contains("moe_shared_mlp_gate") &&
+            can_w4a8_weight(b.get("moe_shared_mlp_gate"), shared_f_q4, h) &&
+            b.get("moe_shared_mlp_gate").has_fwht64() == egw.has_fwht64();
+        if (!moe_override &&
+            (moe_w4a8_nax_runtime_eligible(context, libraries) || sh_ok)) {
+          mlp_mix_a8 = egw.has_fwht64();
+        }
+      } else if (!block_mlp_w4a8_mixed_fwht(b) &&
+                 can_w4a8_weight(b.get("mlp_gate"), dense_f, h)) {
+        mlp_mix_a8 = b.get("mlp_gate").has_fwht64();
+      }
+    }
     hc_read(e, b.get("mlp_hc_norm"), b.get("mlp_input_mix_weight_down"),
             b.get("mlp_input_mix_weight_up"), &b.get("mlp_block_inject_weight"),
-            true, q4_w4a8, &hc_in_up, &inj_slot);
+            true, q4_w4a8, &hc_in_up, &inj_slot, std::nullopt, Ref{},
+            mlp_mix_a8);
     mlp(e, b, b.layer_index, false, {}, nullptr, std::nullopt, false, q4_w4a8,
         verify, q4_w4a4);
     pending = true;
@@ -1130,6 +1199,17 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
                  {.width = U64(t) * h}, {.width = 128}, {norm, features});
       e.dynamic(cap, 2, words({t, h, U32(feature_layers.size()), tap}), 0);
     }
+  }
+  if (trunk_only || skip_final_hc) {
+    if (pending) {
+      hc_write(e, hc_in_up, inj_slot);
+    } else if (hc_in_up) {
+      auto &cp = e.emit("qwen_forward", "qwen4_copy_bf16",
+                        {.width = U64(t) * h * streams}, {.width = 128},
+                        {hc_up, hc_hidden});
+      e.dynamic(cp, 2, words({t, h * streams}), 0);
+    }
+    return;
   }
   hc_read(e, final_norm, final_hc_down, final_hc_up, nullptr, pending, q4_w4a8,
           &hc_in_up, &inj_slot);

@@ -509,4 +509,78 @@ inline void linear_mxfp4_w4a8_nax_swiglu_fwht64_a8(
             tokens_patch);
 }
 
+// Single-pass Qwen4 4-stream HC [Write+]GroupNorm -> BF16 hc_normed + GS64 INT8 (Qa, Sa, Ra).
+inline void emit_qwen4_group_norm_a8_g64(
+    Encoder &e, bool deferred, Ref hc_x, Ref branch, Ref inject, Ref weight,
+    Ref y_bf16, Ref qa_out, Ref sa_out, Ref ra_out, U32 h, U32 streams,
+    float eps, bool fwht64, std::optional<U32> explicit_t = {},
+    std::optional<U32> mp_override = {}) {
+  if ((h % 64u) != 0u || h == 0u || streams == 0u) {
+    throw std::invalid_argument(
+        "emit_qwen4_group_norm_a8_g64 requires h % 64 == 0 and streams > 0");
+  }
+  const U32 t = explicit_t.value_or(e.profile.capacity);
+  const U32 mp = mp_override.value_or(w4a8_nax_mp(t));
+  const std::optional<U32> tokens_patch =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>(0u);
+  const U32 flags = fwht64 ? 1u : 0u;
+  if (deferred) {
+    auto &d = e.emit("w4a8_nax", "omlx_m5_qwen4_write_group_norm_a8_g64",
+                     {.width = 256u, .height = U64(mp) * U64(streams)},
+                     {.width = 256u},
+                     {hc_x, branch, inject, weight, y_bf16, qa_out, sa_out,
+                      ra_out});
+    e.dynamic(d, 8, words({t, h, streams, mp, word(eps), flags}), tokens_patch);
+  } else {
+    auto &d = e.emit("w4a8_nax", "omlx_m5_qwen4_group_norm_a8_g64",
+                     {.width = 256u, .height = U64(mp) * U64(streams)},
+                     {.width = 256u},
+                     {hc_x, weight, y_bf16, qa_out, sa_out, ra_out});
+    e.dynamic(d, 6, words({t, h, streams, mp, word(eps), flags}), tokens_patch);
+  }
+}
+
+// Single-pass Qwen4 HC mix_activation -> optional BF16 hc_down + GS64 INT8 (Qa, Sa, Ra).
+inline void emit_qwen4_mix_activation_a8_g64(
+    Encoder &e, Ref hc_down, Ref qa_out, Ref sa_out, Ref ra_out, U32 rank,
+    U32 streams, bool write_bf16, bool fwht64,
+    std::optional<U32> explicit_t = {},
+    std::optional<U32> mp_override = {}) {
+  if ((rank % 64u) != 0u || rank == 0u || streams == 0u) {
+    throw std::invalid_argument(
+        "emit_qwen4_mix_activation_a8_g64 requires rank % 64 == 0");
+  }
+  const U32 t = explicit_t.value_or(e.profile.capacity);
+  const U32 mp = mp_override.value_or(w4a8_nax_mp(t));
+  const std::optional<U32> tokens_patch =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>(0u);
+  const U32 flags = (write_bf16 ? 1u : 0u) | (fwht64 ? 2u : 0u);
+  auto &d = e.emit("w4a8_nax", "omlx_m5_qwen4_mix_activation_a8_g64",
+                   {.width = U64(rank / 64u) * 32u, .height = mp},
+                   {.width = 32u}, {hc_down, qa_out, sa_out, ra_out});
+  e.dynamic(d, 4, words({t, rank, streams, mp, flags}), tokens_patch);
+}
+
+// Single-pass Qwen4 HC stream mix -> BF16 norm + GS64 INT8 (Qa, Sa, Ra).
+inline void emit_qwen4_mix_a8_g64(
+    Encoder &e, Ref hc_up, Ref hc_normed, Ref norm_out, Ref qa_out, Ref sa_out,
+    Ref ra_out, U32 h, U32 streams, bool fwht64,
+    std::optional<U32> explicit_t = {},
+    std::optional<U32> mp_override = {}) {
+  if ((h % 64u) != 0u || h == 0u || streams == 0u) {
+    throw std::invalid_argument(
+        "emit_qwen4_mix_a8_g64 requires h % 64 == 0 and streams > 0");
+  }
+  const U32 t = explicit_t.value_or(e.profile.capacity);
+  const U32 mp = mp_override.value_or(w4a8_nax_mp(t));
+  const std::optional<U32> tokens_patch =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>(0u);
+  const U32 flags = fwht64 ? 1u : 0u;
+  auto &d = e.emit("w4a8_nax", "omlx_m5_qwen4_mix_a8_g64",
+                   {.width = U64(h / 64u) * 32u, .height = mp},
+                   {.width = 32u},
+                   {hc_up, hc_normed, norm_out, qa_out, sa_out, ra_out});
+  e.dynamic(d, 6, words({t, h, streams, mp, flags}), tokens_patch);
+}
+
 } // namespace omlx::m5::detail::forward

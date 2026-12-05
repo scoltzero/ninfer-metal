@@ -5758,20 +5758,297 @@ kernel void omlx_m5_w4a8_split4_cols(
     }
     return;
   }
-  #pragma clang loop unroll(full)
-  for (uint j = 0u; j < 4u; ++j) {
-    const uint c = col + j;
-    if (c < stride) {
-      const bfloat val = src[src_row + c];
-      if (c < p.n0) {
-        dst0[ulong(row) * ulong(p.n0) + c] = val;
-      } else if (c < c01) {
-        dst1[ulong(row) * ulong(p.n1) + (c - p.n0)] = val;
-      } else if (c < c012) {
-        dst2[ulong(row) * ulong(p.n2) + (c - c01)] = val;
-      } else {
-        dst3[ulong(row) * ulong(p.n3) + (c - c012)] = val;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) {
+      const uint c = col + j;
+      if (c < stride) {
+        const bfloat val = src[src_row + c];
+        if (c < p.n0) {
+          dst0[ulong(row) * ulong(p.n0) + c] = val;
+        } else if (c < c01) {
+          dst1[ulong(row) * ulong(p.n1) + (c - p.n0)] = val;
+        } else if (c < c012) {
+          dst2[ulong(row) * ulong(p.n2) + (c - c01)] = val;
+        } else {
+          dst3[ulong(row) * ulong(p.n3) + (c - c012)] = val;
+        }
       }
     }
+}
+
+struct W4A8Qwen4GroupNormParams {
+  uint rows;    // word 0 (dynamic token patch)
+  uint h;       // word 1 (% 64 == 0)
+  uint streams; // word 2
+  uint mp;      // word 3
+  float eps;    // word 4
+  uint flags;   // word 5 (bit 0: fwht64)
+};
+
+struct W4A8Qwen4MixActParams {
+  uint rows;    // word 0 (dynamic token patch)
+  uint k;       // word 1 (% 64 == 0)
+  uint streams; // word 2
+  uint mp;      // word 3
+  uint flags;   // word 4 (bit 0: write_bf16, bit 1: fwht64)
+};
+
+struct W4A8Qwen4MixParams {
+  uint rows;    // word 0 (dynamic token patch)
+  uint h;       // word 1 (% 64 == 0)
+  uint streams; // word 2
+  uint mp;      // word 3
+  uint flags;   // word 4 (bit 0: fwht64)
+};
+
+template <bool Deferred, typename XPtr>
+inline void w4a8_qwen4_group_norm_a8_g64_impl(
+    XPtr x,
+    device const bfloat *branch,
+    device const bfloat *inject,
+    device const bfloat *weight,
+    device bfloat *y,
+    device int8_t *qa_out,
+    device float *sa_out,
+    device float *ra_out,
+    constant W4A8Qwen4GroupNormParams &p,
+    threadgroup float *sg_ss,
+    uint tid,
+    uint lane,
+    uint sgi,
+    uint num_sg,
+    uint3 g) {
+  const uint row = g.y / p.streams;
+  const uint s = g.y % p.streams;
+  if (row >= p.mp) {
+    return;
   }
+  const uint w = p.h * p.streams;
+  const uint groups_per_stream = p.h / 64u;
+  if (row >= p.rows) {
+    for (uint gl = sgi; gl < groups_per_stream; gl += num_sg) {
+      const uint g_idx = s * groups_per_stream + gl;
+      const ulong col_off = ulong(row) * ulong(w) + ulong(g_idx) * 64ul;
+      reinterpret_cast<device char2 *>(qa_out + col_off)[lane] = char2(0);
+      if (lane == 0u) {
+        sa_out[ulong(g_idx) * ulong(p.mp) + row] = 0.0f;
+        ra_out[ulong(g_idx) * ulong(p.mp) + row] = 0.0f;
+      }
+    }
+    return;
+  }
+
+  const ulong base = ulong(g.y) * ulong(p.h);
+  const uint wb = s * p.h;
+  const uint h4 = p.h >> 2u;
+  const uint step = num_sg * 32u;
+  float ss = 0.0f;
+  if constexpr (Deferred) {
+    const float gate = float(inject[g.y]);
+    device bfloat4 *x4 = reinterpret_cast<device bfloat4 *>(x + base);
+    const device bfloat4 *b4 =
+        reinterpret_cast<const device bfloat4 *>(branch + ulong(row) * ulong(p.h));
+    for (uint j = tid; j < h4; j += step) {
+      const bfloat4 xv = x4[j];
+      const bfloat4 bv = b4[j];
+      const bfloat4 v = bfloat4(
+          bfloat(float(xv.x) + float(bfloat(gate * float(bv.x)))),
+          bfloat(float(xv.y) + float(bfloat(gate * float(bv.y)))),
+          bfloat(float(xv.z) + float(bfloat(gate * float(bv.z)))),
+          bfloat(float(xv.w) + float(bfloat(gate * float(bv.w)))));
+      x4[j] = v;
+      const float4 fv = float4(v);
+      ss = fma(fv.x, fv.x, fma(fv.y, fv.y, fma(fv.z, fv.z, fma(fv.w, fv.w, ss))));
+    }
+  } else {
+    const device bfloat4 *x4 =
+        reinterpret_cast<const device bfloat4 *>(x + base);
+    for (uint j = tid; j < h4; j += step) {
+      const float4 v = float4(x4[j]);
+      ss = fma(v.x, v.x, ss);
+      ss = fma(v.y, v.y, ss);
+      ss = fma(v.z, v.z, ss);
+      ss = fma(v.w, v.w, ss);
+    }
+  }
+  ss = simd_sum(ss);
+  if (num_sg > 1u) {
+    if (lane == 0u) {
+      sg_ss[sgi] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ss = 0.0f;
+    for (uint k = 0u; k < num_sg; ++k) {
+      ss += sg_ss[k];
+    }
+  }
+  const float inv = precise::rsqrt(ss / float(p.h) + p.eps);
+  const bool do_fwht = (p.flags & 1u) != 0u;
+  for (uint gl = sgi; gl < groups_per_stream; gl += num_sg) {
+    const uint g_idx = s * groups_per_stream + gl;
+    const uint elem_off = gl * 64u;
+    const bfloat2 xv2 =
+        reinterpret_cast<const device bfloat2 *>(x + base + elem_off)[lane];
+    const bfloat2 wv2 =
+        reinterpret_cast<const device bfloat2 *>(weight + wb + elem_off)[lane];
+    bfloat2 yv2;
+    {
+#pragma clang fp contract(off)
+      const float2 scale2 = 1.0f + float2(wv2);
+      yv2 = bfloat2(scale2 * (float2(xv2) * inv));
+    }
+    reinterpret_cast<device bfloat2 *>(y + base + elem_off)[lane] = yv2;
+    float v0 = float(yv2.x);
+    float v1 = float(yv2.y);
+    if (do_fwht) {
+      omlx_m5_fwht64_sg32(v0, v1, lane);
+    }
+    const ulong qa_off = ulong(row) * ulong(w) + ulong(g_idx) * 64ul;
+    w4a8_quantize_pair_g64(
+        float2(v0, v1), lane, qa_out + qa_off,
+        sa_out + ulong(g_idx) * ulong(p.mp) + row,
+        ra_out + ulong(g_idx) * ulong(p.mp) + row);
+  }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_qwen4_group_norm_a8_g64(
+    device const bfloat *x [[buffer(0)]],
+    device const bfloat *weight [[buffer(1)]],
+    device bfloat *y [[buffer(2)]],
+    device int8_t *qa_out [[buffer(3)]],
+    device float *sa_out [[buffer(4)]],
+    device float *ra_out [[buffer(5)]],
+    constant W4A8Qwen4GroupNormParams &p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sgi [[simdgroup_index_in_threadgroup]],
+    uint num_sg [[simdgroups_per_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup float sg_ss[8];
+  w4a8_qwen4_group_norm_a8_g64_impl<false>(
+      x, nullptr, nullptr, weight, y, qa_out, sa_out, ra_out, p, sg_ss, tid,
+      lane, sgi, num_sg, g);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_qwen4_write_group_norm_a8_g64(
+    device bfloat *x [[buffer(0)]],
+    device const bfloat *branch [[buffer(1)]],
+    device const bfloat *inject [[buffer(2)]],
+    device const bfloat *weight [[buffer(3)]],
+    device bfloat *y [[buffer(4)]],
+    device int8_t *qa_out [[buffer(5)]],
+    device float *sa_out [[buffer(6)]],
+    device float *ra_out [[buffer(7)]],
+    constant W4A8Qwen4GroupNormParams &p [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sgi [[simdgroup_index_in_threadgroup]],
+    uint num_sg [[simdgroups_per_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup float sg_ss[8];
+  w4a8_qwen4_group_norm_a8_g64_impl<true>(
+      x, branch, inject, weight, y, qa_out, sa_out, ra_out, p, sg_ss, tid, lane,
+      sgi, num_sg, g);
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_qwen4_mix_activation_a8_g64(
+    device bfloat *down [[buffer(0)]],
+    device int8_t *qa_out [[buffer(1)]],
+    device float *sa_out [[buffer(2)]],
+    device float *ra_out [[buffer(3)]],
+    constant W4A8Qwen4MixActParams &p [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint g = tg.x;
+  const uint row = tg.y;
+  const uint groups = p.k / 64u;
+  if (g >= groups || row >= p.mp) {
+    return;
+  }
+  const ulong col_off = ulong(row) * ulong(p.k) + ulong(g) * 64ul;
+  if (row >= p.rows) {
+    reinterpret_cast<device char2 *>(qa_out + col_off)[lane] = char2(0);
+    if (lane == 0u) {
+      sa_out[ulong(g) * ulong(p.mp) + row] = 0.0f;
+      ra_out[ulong(g) * ulong(p.mp) + row] = 0.0f;
+    }
+    return;
+  }
+  const bfloat2 d2 =
+      reinterpret_cast<device const bfloat2 *>(down + col_off)[lane];
+  const float s_den = float(p.streams);
+  const float u0 = float(bfloat(float(d2.x) / s_den));
+  const float u1 = float(bfloat(float(d2.y) / s_den));
+  const bfloat2 act2 = bfloat2(bfloat(u0 / (1.0f + exp(-u0))),
+                               bfloat(u1 / (1.0f + exp(-u1))));
+  if ((p.flags & 1u) != 0u) {
+    reinterpret_cast<device bfloat2 *>(down + col_off)[lane] = act2;
+  }
+  float v0 = float(act2.x);
+  float v1 = float(act2.y);
+  if ((p.flags & 2u) != 0u) {
+    omlx_m5_fwht64_sg32(v0, v1, lane);
+  }
+  w4a8_quantize_pair_g64(
+      float2(v0, v1), lane, qa_out + col_off,
+      sa_out + ulong(g) * ulong(p.mp) + row,
+      ra_out + ulong(g) * ulong(p.mp) + row);
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_qwen4_mix_a8_g64(
+    device const bfloat *up [[buffer(0)]],
+    device const bfloat *normed [[buffer(1)]],
+    device bfloat *out [[buffer(2)]],
+    device int8_t *qa_out [[buffer(3)]],
+    device float *sa_out [[buffer(4)]],
+    device float *ra_out [[buffer(5)]],
+    constant W4A8Qwen4MixParams &p [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint g = tg.x;
+  const uint row = tg.y;
+  const uint groups = p.h / 64u;
+  if (g >= groups || row >= p.mp) {
+    return;
+  }
+  const ulong out_off = ulong(row) * ulong(p.h) + ulong(g) * 64ul;
+  if (row >= p.rows) {
+    reinterpret_cast<device char2 *>(qa_out + out_off)[lane] = char2(0);
+    if (lane == 0u) {
+      sa_out[ulong(g) * ulong(p.mp) + row] = 0.0f;
+      ra_out[ulong(g) * ulong(p.mp) + row] = 0.0f;
+    }
+    return;
+  }
+  const ulong stream_row_base =
+      ulong(row) * ulong(p.streams) * ulong(p.h) + ulong(g) * 64ul;
+  float2 sum2 = float2(0.0f);
+  for (uint s = 0u; s < p.streams; ++s) {
+    const ulong off = stream_row_base + ulong(s) * ulong(p.h);
+    const bfloat2 up2 =
+        reinterpret_cast<device const bfloat2 *>(up + off)[lane];
+    const bfloat2 nm2 =
+        reinterpret_cast<device const bfloat2 *>(normed + off)[lane];
+    const bfloat g0 = bfloat(1.0f / (1.0f + exp(-float(up2.x))));
+    const bfloat g1 = bfloat(1.0f / (1.0f + exp(-float(up2.y))));
+    sum2.x += float(bfloat(float(g0) * float(nm2.x)));
+    sum2.y += float(bfloat(float(g1) * float(nm2.y)));
+  }
+  const float s_den = float(p.streams);
+  const bfloat2 out2 =
+      bfloat2(bfloat(sum2.x / s_den), bfloat(sum2.y / s_den));
+  reinterpret_cast<device bfloat2 *>(out + out_off)[lane] = out2;
+  float v0 = float(out2.x);
+  float v1 = float(out2.y);
+  if ((p.flags & 1u) != 0u) {
+    omlx_m5_fwht64_sg32(v0, v1, lane);
+  }
+  w4a8_quantize_pair_g64(
+      float2(v0, v1), lane, qa_out + out_off,
+      sa_out + ulong(g) * ulong(p.mp) + row,
+      ra_out + ulong(g) * ulong(p.mp) + row);
 }
