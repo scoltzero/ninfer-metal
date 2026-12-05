@@ -52,7 +52,9 @@ impl BridgeTokenizer {
             special[id] = t.special;
             pieces[id] = bytes;
         }
-        let template = ChatTemplateState::new((!meta.chat_template.is_empty()).then(|| meta.chat_template.clone()))?;
+        let template = ChatTemplateState::new(
+            (!meta.chat_template.is_empty()).then(|| sanitize_hf_chat_template(&meta.chat_template)),
+        )?;
         let non_empty = |s: &String| (!s.is_empty()).then(|| s.clone());
         Ok(Self {
             bridge,
@@ -154,10 +156,100 @@ impl Tokenizer for BridgeTokenizer {
     }
 
     fn set_chat_template(&mut self, template: String) -> Result<()> {
-        self.template.set(template)
+        self.template.set(sanitize_hf_chat_template(&template))
     }
 
     fn eos_token_ids(&self) -> &[TokenIdType] {
         &self.eos_ids
+    }
+}
+
+/// Replaces HuggingFace's Jinja2 `{% generation %}` / `{% endgeneration %}`
+/// assistant-mask extension tags (unsupported by minijinja) with no-op Jinja
+/// comments preserving any `-`/`+` whitespace trim modifiers.
+pub(crate) fn sanitize_hf_chat_template(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{%") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end_rel) = after_open.find("%}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let raw_inner = &after_open[..end_rel];
+        let (left_mod, after_left) = match raw_inner.as_bytes().first() {
+            Some(b'-') => ("-", &raw_inner[1..]),
+            Some(b'+') => ("+", &raw_inner[1..]),
+            _ => ("", raw_inner),
+        };
+        let (right_mod, core) = match after_left.as_bytes().last() {
+            Some(b'-') => ("-", &after_left[..after_left.len() - 1]),
+            Some(b'+') => ("+", &after_left[..after_left.len() - 1]),
+            _ => ("", after_left),
+        };
+        if matches!(core.trim(), "generation" | "endgeneration") {
+            out.push_str("{#");
+            out.push_str(left_mod);
+            out.push(' ');
+            out.push_str(right_mod);
+            out.push_str("#}");
+        } else {
+            out.push_str(&rest[start..start + 2 + end_rel + 2]);
+        }
+        rest = &after_open[end_rel + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen38_generation_tags_compile_and_render() {
+        let tpl = r#"{%- set image_count = namespace(value=0) %}
+{%- set ns = namespace(last_query_index=messages|length - 1) %}
+{%- for message in messages %}
+    {%- if message.role == "user" %}
+        {{- '<|im_start|>user\n' + message.content + '<|im_end|>\n' }}
+    {%- elif message.role == "assistant" %}
+        {{- '<|im_start|>assistant\n' }}
+        {%- generation %}
+        {{- message.content }}
+        {{- '<|im_end|>' }}
+        {%- endgeneration %}
+        {{- '\n' }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is defined and enable_thinking is false %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- else %}
+        {{- '<think>\n' }}
+    {%- endif %}
+{%- endif %}"#;
+        let state = ChatTemplateState::new(Some(sanitize_hf_chat_template(tpl))).expect("template compiles");
+        assert!(state.think_in_prefill());
+        let msgs = vec![
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({"role": "assistant", "content": "hello"}),
+            serde_json::json!({"role": "user", "content": "next"}),
+        ];
+        let rendered = state
+            .apply(
+                &msgs,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+            )
+            .expect("template renders");
+        assert_eq!(
+            rendered,
+            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nhello<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
     }
 }
