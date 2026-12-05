@@ -44,6 +44,13 @@ struct ChatTemplateMetadata {
   std::int32_t max_position_embeddings = 0;
   ThinkingCapabilities thinking;
   nlohmann::json generation_sampling_defaults = nlohmann::json::object();
+  bool openai_content = false;
+  bool structured_content_only = false;
+  bool think_in_prefill = false;
+  bool uses_qwen_xml_tools = false;
+  std::string thinking_key_name;
+  std::vector<std::string> native_reasoning_effort_values;
+  std::vector<std::string> native_reasoning_effort_off_values;
 };
 
 struct ChatRenderResult {

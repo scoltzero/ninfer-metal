@@ -369,6 +369,21 @@ extern "C" {
         out_json: *mut *mut c_char,
         out_len: *mut usize,
     ) -> i32;
+    fn miv_bridge_render_chat_template(
+        ctx: *const MivGatewayContext,
+        model_id: *const c_char,
+        model_id_len: usize,
+        messages_json: *const c_char,
+        messages_len: usize,
+        tools_json: *const c_char,
+        tools_len: usize,
+        extra_kwargs_json: *const c_char,
+        extra_kwargs_len: usize,
+        add_generation_prompt: bool,
+        out_prompt: *mut *mut c_char,
+        out_len: *mut usize,
+        out_error: *mut MivStructuredErrorOut,
+    ) -> i32;
     fn miv_bridge_encode_text(
         ctx: *const MivGatewayContext,
         model_id: *const c_char,
@@ -526,7 +541,17 @@ pub struct LoadedModelMetadata {
     #[serde(default)]
     pub aliases: Vec<String>,
     #[serde(default)]
-    pub chat_template: String,
+    pub chat_template_content_format: String,
+    #[serde(default)]
+    pub thinking_toggle: String,
+    #[serde(default)]
+    pub thinking_key_name: Option<String>,
+    #[serde(default)]
+    pub think_in_prefill: bool,
+    #[serde(default)]
+    pub native_reasoning_effort_values: Vec<String>,
+    #[serde(default)]
+    pub native_reasoning_effort_off_values: Vec<String>,
     #[serde(default)]
     pub bos_token: String,
     #[serde(default)]
@@ -812,6 +837,40 @@ impl Bridge {
         }
         s.and_then(|j| serde_json::from_str(&j).ok())
             .unwrap_or_default()
+    }
+
+    pub fn render_chat_template(
+        &self,
+        model_id: &str,
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        extra_kwargs: &serde_json::Map<String, serde_json::Value>,
+        add_generation_prompt: bool,
+    ) -> anyhow::Result<String> {
+        let messages = serde_json::to_vec(messages)?;
+        let tools = tools.map(serde_json::to_vec).transpose()?.unwrap_or_default();
+        let kwargs = serde_json::to_vec(extra_kwargs)?;
+        let mut prompt = ptr::null_mut();
+        let mut len = 0;
+        let mut err = MivStructuredErrorOut::default();
+        let rc = unsafe {
+            miv_bridge_render_chat_template(
+                self.ctx,
+                model_id.as_ptr().cast(), model_id.len(),
+                messages.as_ptr().cast(), messages.len(),
+                tools.as_ptr().cast(), tools.len(),
+                kwargs.as_ptr().cast(), kwargs.len(),
+                add_generation_prompt, &mut prompt, &mut len, &mut err,
+            )
+        };
+        let prompt = unsafe { take_c_string(prompt, len) };
+        let message = unsafe { owned_string(err.message, err.message_len) };
+        unsafe { miv_structured_error_out_free(&mut err) };
+        match (rc, prompt) {
+            (MIV_BRIDGE_OK, Some(prompt)) => Ok(prompt),
+            (_, _) if !message.is_empty() => Err(anyhow::anyhow!("{message}")),
+            _ => Err(anyhow::anyhow!("chat template bridge failed ({rc})")),
+        }
     }
 
     pub fn export_model_vocab(&self, model_id: &str) -> Option<ModelVocab> {

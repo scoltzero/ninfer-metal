@@ -469,8 +469,8 @@ bool miv_bridge_is_anthropic_web_search_request(
 uint64_t miv_bridge_models_generation(const MivGatewayContext *ctx) MIV_FFI_NOEXCEPT;
 
 // Returns JSON array describing all currently loaded models:
-// id, alias, model_dir, tokenizer_path, chat_template (full Jinja source),
-// chat_template_source_name, max_context, max_output_tokens, max_concurrency,
+// id, alias, model_dir, tokenizer_path, chat_template_source, max_context,
+// max_output_tokens, max_concurrency, template format and thinking controls,
 // vocab_size, bos_token, eos_token, eos_token_ids, generation_defaults,
 // generation_sampling_defaults, thinking_effort_budgets, thinking capabilities,
 // reasoning_parser, tool_parser, capabilities.
@@ -493,6 +493,16 @@ int32_t miv_bridge_resolve_model(
     char **out_resolved_id,
     size_t *out_resolved_id_len,
     uint8_t *out_priority,
+    MivStructuredErrorOut *out_error) MIV_FFI_NOEXCEPT;
+
+// Renders the loaded model's C++ chat template. Free out_prompt with
+// miv_bridge_free_string and out_error with miv_structured_error_out_free.
+int32_t miv_bridge_render_chat_template(
+    const MivGatewayContext *ctx, const char *model_id, size_t model_id_len,
+    const char *messages_json, size_t messages_len,
+    const char *tools_json, size_t tools_len,
+    const char *extra_kwargs_json, size_t extra_kwargs_len,
+    bool add_generation_prompt, char **out_prompt, size_t *out_len,
     MivStructuredErrorOut *out_error) MIV_FFI_NOEXCEPT;
 
 // Encodes UTF-8 text using the loaded C++ Tokenizer (works for both disk models

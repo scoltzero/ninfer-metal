@@ -22,20 +22,16 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <random>
 #include <span>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <tuple>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -238,50 +234,6 @@ std::string base64_encode(std::string_view input) {
     out.push_back('=');
   }
   return out;
-}
-
-std::optional<std::string> read_optional_file(const std::filesystem::path &p) {
-  std::ifstream in(p, std::ios::in | std::ios::binary);
-  if (!in.is_open()) {
-    return std::nullopt;
-  }
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  return ss.str();
-}
-
-std::optional<std::string>
-extract_chat_template_from_tokenizer_config(const Json &tok_cfg) {
-  if (!tok_cfg.is_object() || !tok_cfg.contains("chat_template") ||
-      tok_cfg.at("chat_template").is_null()) {
-    return std::nullopt;
-  }
-  const auto &ct = tok_cfg.at("chat_template");
-  if (ct.is_string()) {
-    const std::string s = ct.get<std::string>();
-    return s.empty() ? std::nullopt : std::optional<std::string>(s);
-  }
-  if (ct.is_array()) {
-    std::optional<std::string> fallback;
-    for (const auto &entry : ct) {
-      if (!entry.is_object() || !entry.contains("template") ||
-          !entry.at("template").is_string()) {
-        continue;
-      }
-      const std::string tmpl = entry.at("template").get<std::string>();
-      if (tmpl.empty()) {
-        continue;
-      }
-      if (entry.value("name", std::string{}) == "default") {
-        return tmpl;
-      }
-      if (!fallback.has_value()) {
-        fallback = tmpl;
-      }
-    }
-    return fallback;
-  }
-  return std::nullopt;
 }
 
 std::string_view safe_decode_token_bytes(const Tokenizer &tokenizer,
@@ -1488,87 +1440,11 @@ struct MivGatewayContext {
   PromptPreparationCache prompt_prep_cache;
   MivControlPlane control_plane;
 
-  std::mutex template_cache_mutex;
-  std::unordered_map<std::string, std::string> template_source_cache;
-
   MivGatewayContext(ServeConfig cfg, std::shared_ptr<MultiModelHost> h,
                     ProviderRegistry reg)
       : config(cfg), host(std::move(h)), registry(reg), prompt_prep_cache(),
         control_plane(std::move(cfg), host, std::move(reg),
                       &prompt_prep_cache) {}
-
-  std::string resolve_chat_template_source(const ModelInstance &m) {
-    const std::string source_name =
-        m.chat_template != nullptr ? m.chat_template->metadata().source_name
-                                   : std::string{};
-    const std::string cache_key = m.id + "\n" + source_name;
-    {
-      std::lock_guard lock(template_cache_mutex);
-      if (const auto it = template_source_cache.find(cache_key);
-          it != template_source_cache.end()) {
-        return it->second;
-      }
-    }
-
-    std::string resolved;
-    if (!m.source_config.chat_template.empty()) {
-      if (auto s = read_optional_file(
-              expand_user_path(m.source_config.chat_template));
-          s.has_value() && !s->empty()) {
-        resolved = std::move(*s);
-      }
-    }
-    std::filesystem::path model_dir;
-    if (!m.source_config.model_dir.empty()) {
-      model_dir = expand_user_path(m.source_config.model_dir);
-    } else if (!source_name.empty()) {
-      std::error_code ec;
-      const std::filesystem::path sn_path(source_name);
-      if (std::filesystem::is_regular_file(sn_path, ec)) {
-        model_dir = sn_path.parent_path();
-      }
-    }
-    if (resolved.empty() && !model_dir.empty()) {
-      if (auto s = read_optional_file(model_dir / "chat_template.jinja");
-          s.has_value() && !s->empty()) {
-        resolved = std::move(*s);
-      } else if (auto tc_raw =
-                     read_optional_file(model_dir / "tokenizer_config.json");
-                 tc_raw.has_value() && !tc_raw->empty()) {
-        const auto tc = Json::parse(*tc_raw, nullptr, false);
-        if (auto emb = extract_chat_template_from_tokenizer_config(tc);
-            emb.has_value()) {
-          resolved = std::move(*emb);
-        }
-      }
-    }
-    if (resolved.empty() && !source_name.empty()) {
-      std::error_code ec;
-      const std::filesystem::path sn_path(source_name);
-      if (std::filesystem::is_regular_file(sn_path, ec)) {
-        if (auto s = read_optional_file(sn_path); s.has_value() && !s->empty()) {
-          if (sn_path.filename() == "tokenizer_config.json") {
-            const auto tc = Json::parse(*s, nullptr, false);
-            if (auto emb = extract_chat_template_from_tokenizer_config(tc);
-                emb.has_value()) {
-              resolved = std::move(*emb);
-            }
-          } else {
-            resolved = std::move(*s);
-          }
-        }
-      }
-    }
-    if (resolved.empty()) {
-      resolved = ChatTemplate::default_chatml_template();
-    }
-
-    {
-      std::lock_guard lock(template_cache_mutex);
-      template_source_cache[cache_key] = resolved;
-    }
-    return resolved;
-  }
 };
 
 struct MivStreamHandle {
@@ -2466,7 +2342,6 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
     for (const auto &m : ctx->host->models()) {
       if (m == nullptr) continue;
       Json model_obj = ctx->control_plane.build_model_object(*m);
-      const std::string tmpl_src = ctx->resolve_chat_template_source(*m);
 
       std::filesystem::path model_dir;
       if (!m->source_config.model_dir.empty()) {
@@ -2499,17 +2374,22 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
         aliases.push_back(m->api_alias);
       }
 
-      const bool uses_qwen_xml_tools =
-          tmpl_src.find("<function=") != std::string::npos;
-
       Json entry = {
           {"id", m->id},
           {"alias", m->api_alias},
           {"aliases", std::move(aliases)},
           {"model_dir", model_dir.string()},
           {"tokenizer_path", tokenizer_path},
-          {"chat_template", tmpl_src},
           {"chat_template_source", meta.source_name},
+          {"chat_template_content_format", meta.openai_content ? "openai" : "string"},
+          {"thinking_toggle", !caps.supported || meta.thinking_key_name.empty()
+                                  ? "none"
+                                  : caps.default_enabled ? "default_on" : "default_off"},
+          {"thinking_key_name", meta.thinking_key_name.empty()
+                                    ? Json(nullptr) : Json(meta.thinking_key_name)},
+          {"think_in_prefill", meta.think_in_prefill},
+          {"native_reasoning_effort_values", meta.native_reasoning_effort_values},
+          {"native_reasoning_effort_off_values", meta.native_reasoning_effort_off_values},
           {"max_context", model_obj.at("max_context")},
           {"max_output_tokens", model_obj.at("max_output_tokens")},
           {"max_concurrency", model_obj.at("max_concurrency")},
@@ -2528,7 +2408,7 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
           {"reasoning_parser",
            (caps.supported || caps.supports_thinking_budget) ? Json("qwen3")
                                                              : Json(nullptr)},
-          {"tool_parser", uses_qwen_xml_tools ? "qwen3_coder" : "qwen25"},
+          {"tool_parser", meta.uses_qwen_xml_tools ? "qwen3_coder" : "qwen25"},
           {"capabilities", model_obj.at("capabilities")},
       };
       arr.push_back(std::move(entry));
@@ -2576,6 +2456,69 @@ int32_t miv_bridge_resolve_model(
                               err.what());
     return MIV_BRIDGE_ERR_INTERNAL;
   } catch (...) {
+    return MIV_BRIDGE_ERR_INTERNAL;
+  }
+}
+
+int32_t miv_bridge_render_chat_template(
+    const MivGatewayContext *ctx, const char *model_id, size_t model_id_len,
+    const char *messages_json, size_t messages_len,
+    const char *tools_json, size_t tools_len,
+    const char *extra_kwargs_json, size_t extra_kwargs_len,
+    bool add_generation_prompt, char **out_prompt, size_t *out_len,
+    MivStructuredErrorOut *out_error) noexcept {
+  if (out_prompt != nullptr) *out_prompt = nullptr;
+  if (out_len != nullptr) *out_len = 0;
+  if (out_error != nullptr) *out_error = {};
+  if (ctx == nullptr || out_prompt == nullptr || out_len == nullptr) {
+    return MIV_BRIDGE_ERR_INVALID_ARG;
+  }
+  try {
+    const auto model = ctx->host->find_model(sv_from_c(model_id, model_id_len));
+    if (model == nullptr || model->chat_template == nullptr) {
+      populate_structured_error(out_error, 400, "invalid_request_error",
+                                "chat_template_unavailable", "model",
+                                "Model is not loaded or has no chat template");
+      return MIV_BRIDGE_ERR_HTTP_STATUS;
+    }
+    const auto messages = OrderedJson::parse(sv_from_c(messages_json, messages_len));
+    const auto tools_text = sv_from_c(tools_json, tools_len);
+    const auto kwargs_text = sv_from_c(extra_kwargs_json, extra_kwargs_len);
+    const auto tools = tools_text.empty() ? OrderedJson::array()
+                                         : OrderedJson::parse(tools_text);
+    auto kwargs = kwargs_text.empty() ? OrderedJson::object()
+                                      : OrderedJson::parse(kwargs_text);
+    if (!messages.is_array() || !tools.is_array() || !kwargs.is_object()) {
+      throw std::invalid_argument("chat template expects messages/tools arrays and a kwargs object");
+    }
+    // SMG performs a render before invoking the C++ scheduler. Apply the
+    // same protocol-to-template effort mapping as the actual prompt path.
+    const auto &meta = model->chat_template->metadata();
+    const auto effort = kwargs.find("reasoning_effort");
+    const bool known_native_effort = effort != kwargs.end() && effort->is_string() &&
+        meta.thinking.mode == ThinkingControlMode::TemplateNative &&
+        std::find(meta.thinking.reasoning_effort.levels.begin(),
+                  meta.thinking.reasoning_effort.levels.end(),
+                  effort->get_ref<const std::string &>()) !=
+            meta.thinking.reasoning_effort.levels.end();
+    if (!known_native_effort) {
+      normalize_thinking_and_effort_kwargs(meta.thinking, kwargs);
+    }
+    // The model snapshot keeps its immutable compiled program alive across
+    // unload; llama-jinja creates a separate execution context for each render.
+    const auto rendered = model->chat_template->render_ordered(
+        normalize_system_messages_for_template(messages), tools, kwargs,
+        add_generation_prompt);
+    *out_prompt = alloc_c_string(rendered.prompt_text, out_len);
+    return MIV_BRIDGE_OK;
+  } catch (const std::exception &err) {
+    populate_structured_error(out_error, 400, "invalid_request_error",
+                              "chat_template_render_failed", {}, err.what());
+    return MIV_BRIDGE_ERR_HTTP_STATUS;
+  } catch (...) {
+    populate_structured_error(out_error, 500, "server_error",
+                              "chat_template_render_failed", {},
+                              "Unknown chat template rendering error");
     return MIV_BRIDGE_ERR_INTERNAL;
   }
 }

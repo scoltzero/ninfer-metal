@@ -2,17 +2,49 @@
 //! gateway always match the engine exactly (including synthetic in-memory test
 //! models that have no `tokenizer.json` on disk).
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use smg::llm_tokenizer::{
-    chat_template::{ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle},
+    chat_template::{
+        ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle,
+    },
     traits::{Decoder, Encoder, Encoding, SpecialTokens, TokenIdType, Tokenizer},
-    ChatTemplateState,
 };
 
+use serde_json::{Map, Value};
+
 use crate::ffi::{Bridge, LoadedModelMetadata};
+
+// The upstream trait requires static slices. Deduplicate them across model
+// reloads, with an upper bound even when templates use custom effort words.
+fn static_efforts(values: &[String]) -> Result<&'static [&'static str]> {
+    type Efforts = &'static [&'static str];
+    static CACHE: OnceLock<Mutex<HashMap<Vec<String>, Efforts>>> = OnceLock::new();
+    if values.is_empty() {
+        return Ok(&[]);
+    }
+    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap();
+    if let Some(&cached) = cache.get(values) {
+        return Ok(cached);
+    }
+    if cache.len() >= 1024 || values.len() > 64 || values.iter().any(|s| s.len() > 128) {
+        return Err(anyhow!(
+            "chat template native reasoning effort cache limit exceeded"
+        ));
+    }
+    let stored: Efforts = values
+        .iter()
+        .map(|s| -> &'static str { Box::leak(s.clone().into_boxed_str()) })
+        .collect::<Vec<_>>()
+        .leak();
+    cache.insert(values.to_vec(), stored);
+    Ok(stored)
+}
 
 pub struct BridgeTokenizer {
     bridge: Arc<Bridge>,
@@ -22,7 +54,12 @@ pub struct BridgeTokenizer {
     by_text: HashMap<String, TokenIdType>,
     special_tokens: SpecialTokens,
     eos_ids: Vec<TokenIdType>,
-    template: ChatTemplateState,
+    content_format: ChatTemplateContentFormat,
+    thinking_toggle: ThinkingToggle,
+    thinking_key: Option<ThinkingKeyName>,
+    think_in_prefill: bool,
+    effort_on: &'static [&'static str],
+    effort_off: &'static [&'static str],
 }
 
 impl BridgeTokenizer {
@@ -37,7 +74,9 @@ impl BridgeTokenizer {
         let mut additional = Vec::new();
         let b64 = base64::engine::general_purpose::STANDARD;
         for t in vocab.tokens {
-            let Ok(bytes) = b64.decode(t.bytes_b64.as_bytes()) else { continue };
+            let Ok(bytes) = b64.decode(t.bytes_b64.as_bytes()) else {
+                continue;
+            };
             let id = t.id as usize;
             if id >= pieces.len() {
                 pieces.resize(id + 1, Vec::new());
@@ -52,9 +91,7 @@ impl BridgeTokenizer {
             special[id] = t.special;
             pieces[id] = bytes;
         }
-        let template = ChatTemplateState::new(
-            (!meta.chat_template.is_empty()).then(|| sanitize_hf_chat_template(&meta.chat_template)),
-        )?;
+
         let non_empty = |s: &String| (!s.is_empty()).then(|| s.clone());
         Ok(Self {
             bridge,
@@ -68,8 +105,30 @@ impl BridgeTokenizer {
                 additional_special_tokens: additional,
                 ..Default::default()
             },
-            eos_ids: meta.eos_token_ids.iter().filter_map(|&e| u32::try_from(e).ok()).collect(),
-            template,
+            eos_ids: meta
+                .eos_token_ids
+                .iter()
+                .filter_map(|&e| u32::try_from(e).ok())
+                .collect(),
+            content_format: match meta.chat_template_content_format.as_str() {
+                "openai" => ChatTemplateContentFormat::OpenAI,
+                _ => ChatTemplateContentFormat::String,
+            },
+            thinking_toggle: match meta.thinking_toggle.as_str() {
+                "default_on" => ThinkingToggle::DefaultOn,
+                "default_off" => ThinkingToggle::DefaultOff,
+                _ => ThinkingToggle::None,
+            },
+            thinking_key: match meta.thinking_key_name.as_deref() {
+                Some("enable_thinking") => Some(ThinkingKeyName::EnableThinking),
+                Some("thinking") => Some(ThinkingKeyName::Thinking),
+                Some("thinking_mode") => Some(ThinkingKeyName::ThinkingMode),
+                Some("reasoning_effort") => Some(ThinkingKeyName::ReasoningEffort),
+                _ => None,
+            },
+            think_in_prefill: meta.think_in_prefill,
+            effort_on: static_efforts(&meta.native_reasoning_effort_values)?,
+            effort_off: static_efforts(&meta.native_reasoning_effort_off_values)?,
         })
     }
 }
@@ -84,7 +143,10 @@ impl Encoder for BridgeTokenizer {
     }
 
     fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>> {
-        inputs.iter().map(|s| self.encode(s, add_special_tokens)).collect()
+        inputs
+            .iter()
+            .map(|s| self.encode(s, add_special_tokens))
+            .collect()
     }
 }
 
@@ -127,129 +189,92 @@ impl Tokenizer for BridgeTokenizer {
         self
     }
 
-    fn apply_chat_template(&self, messages: &[serde_json::Value], params: ChatTemplateParams) -> Result<String> {
-        self.template.apply(messages, params)
+    fn apply_chat_template(
+        &self,
+        messages: &[Value],
+        params: ChatTemplateParams,
+    ) -> Result<String> {
+        let mut kwargs = Map::new();
+        if let Some(tokens) = params.special_tokens {
+            for (name, value) in [
+                ("bos_token", &tokens.bos_token),
+                ("eos_token", &tokens.eos_token),
+                ("unk_token", &tokens.unk_token),
+                ("pad_token", &tokens.pad_token),
+            ] {
+                if let Some(value) = value {
+                    kwargs.insert(name.into(), Value::String(value.clone()));
+                }
+            }
+        }
+        if let Some(documents) = params.documents {
+            kwargs.insert("documents".into(), Value::Array(documents.to_vec()));
+        }
+        kwargs.extend(
+            params
+                .template_kwargs
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        if let (Some(thinking), Some(key)) = (params.thinking, self.thinking_key) {
+            let name = key.as_kwarg();
+            if !kwargs.contains_key(name) {
+                let value = match key {
+                    ThinkingKeyName::EnableThinking | ThinkingKeyName::Thinking => {
+                        Some(Value::Bool(thinking))
+                    }
+                    ThinkingKeyName::ThinkingMode => {
+                        Some(Value::from(if thinking { "enabled" } else { "disabled" }))
+                    }
+                    ThinkingKeyName::ReasoningEffort => {
+                        let values = if thinking {
+                            self.effort_on
+                        } else {
+                            self.effort_off
+                        };
+                        values.first().map(|&value| Value::from(value))
+                    }
+                };
+                if let Some(value) = value {
+                    kwargs.insert(name.into(), value);
+                }
+            }
+        }
+        self.bridge.render_chat_template(
+            &self.model_id,
+            messages,
+            params.tools,
+            &kwargs,
+            params.add_generation_prompt,
+        )
     }
 
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {
-        self.template.content_format()
+        self.content_format
     }
 
     fn thinking_toggle(&self) -> ThinkingToggle {
-        self.template.thinking_toggle()
+        self.thinking_toggle
     }
 
     fn thinking_key_name(&self) -> Option<ThinkingKeyName> {
-        self.template.thinking_key_name()
+        self.thinking_key
     }
 
     fn native_reasoning_effort_values(&self) -> &'static [&'static str] {
-        self.template.native_reasoning_effort_values()
+        self.effort_on
     }
 
     fn native_reasoning_effort_off_values(&self) -> &'static [&'static str] {
-        self.template.native_reasoning_effort_off_values()
+        self.effort_off
     }
 
     fn think_in_prefill(&self) -> bool {
-        self.template.think_in_prefill()
-    }
-
-    fn set_chat_template(&mut self, template: String) -> Result<()> {
-        self.template.set(sanitize_hf_chat_template(&template))
+        self.think_in_prefill
     }
 
     fn eos_token_ids(&self) -> &[TokenIdType] {
         &self.eos_ids
-    }
-}
-
-/// Replaces HuggingFace's Jinja2 `{% generation %}` / `{% endgeneration %}`
-/// assistant-mask extension tags (unsupported by minijinja) with no-op Jinja
-/// comments preserving any `-`/`+` whitespace trim modifiers.
-pub(crate) fn sanitize_hf_chat_template(template: &str) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(start) = rest.find("{%") {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + 2..];
-        let Some(end_rel) = after_open.find("%}") else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let raw_inner = &after_open[..end_rel];
-        let (left_mod, after_left) = match raw_inner.as_bytes().first() {
-            Some(b'-') => ("-", &raw_inner[1..]),
-            Some(b'+') => ("+", &raw_inner[1..]),
-            _ => ("", raw_inner),
-        };
-        let (right_mod, core) = match after_left.as_bytes().last() {
-            Some(b'-') => ("-", &after_left[..after_left.len() - 1]),
-            Some(b'+') => ("+", &after_left[..after_left.len() - 1]),
-            _ => ("", after_left),
-        };
-        if matches!(core.trim(), "generation" | "endgeneration") {
-            out.push_str("{#");
-            out.push_str(left_mod);
-            out.push(' ');
-            out.push_str(right_mod);
-            out.push_str("#}");
-        } else {
-            out.push_str(&rest[start..start + 2 + end_rel + 2]);
-        }
-        rest = &after_open[end_rel + 2..];
-    }
-    out.push_str(rest);
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn qwen38_generation_tags_compile_and_render() {
-        let tpl = r#"{%- set image_count = namespace(value=0) %}
-{%- set ns = namespace(last_query_index=messages|length - 1) %}
-{%- for message in messages %}
-    {%- if message.role == "user" %}
-        {{- '<|im_start|>user\n' + message.content + '<|im_end|>\n' }}
-    {%- elif message.role == "assistant" %}
-        {{- '<|im_start|>assistant\n' }}
-        {%- generation %}
-        {{- message.content }}
-        {{- '<|im_end|>' }}
-        {%- endgeneration %}
-        {{- '\n' }}
-    {%- endif %}
-{%- endfor %}
-{%- if add_generation_prompt %}
-    {{- '<|im_start|>assistant\n' }}
-    {%- if enable_thinking is defined and enable_thinking is false %}
-        {{- '<think>\n\n</think>\n\n' }}
-    {%- else %}
-        {{- '<think>\n' }}
-    {%- endif %}
-{%- endif %}"#;
-        let state = ChatTemplateState::new(Some(sanitize_hf_chat_template(tpl))).expect("template compiles");
-        assert!(state.think_in_prefill());
-        let msgs = vec![
-            serde_json::json!({"role": "user", "content": "hi"}),
-            serde_json::json!({"role": "assistant", "content": "hello"}),
-            serde_json::json!({"role": "user", "content": "next"}),
-        ];
-        let rendered = state
-            .apply(
-                &msgs,
-                ChatTemplateParams {
-                    add_generation_prompt: true,
-                    ..Default::default()
-                },
-            )
-            .expect("template renders");
-        assert_eq!(
-            rendered,
-            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nhello<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
-        );
     }
 }

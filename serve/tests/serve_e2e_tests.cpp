@@ -1,6 +1,7 @@
 #include "omlx_m5/engine.h"
 #include "omlx_m5/request_stats_json.h"
 #include "serve/chat_template.h"
+#include "serve/c_bridge.h"
 #include "serve/config.h"
 #include "serve/engine_router.h"
 #include "serve/http_server.h"
@@ -6838,6 +6839,7 @@ void test_thinking_capabilities_and_reasoning_effort_e2e() {
 
   // Real Qwen3.8 chat template reasoning_effort + enable_thinking logic.
   const std::string qwen38_tmpl_source =
+      "{%- set ns = namespace(assistant='assistant') %}"
       "{%- set reasoning_instructions = '' %}"
       "{%- if enable_thinking is undefined or enable_thinking is true %}"
       "    {%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}"
@@ -6860,13 +6862,17 @@ void test_thinking_capabilities_and_reasoning_effort_e2e() {
       "        {{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}"
       "    {%- endif %}"
       "{%- endfor %}"
+      "{%- if tools is defined %}{{- '<tools>' + tools[0].function.name + '</tools>' }}{%- endif %}"
+      "{%- if documents is defined %}{{- documents[0].title }}{%- endif %}"
       "{%- if add_generation_prompt %}"
-      "    {{- '<|im_start|>assistant\\n' }}"
+      "    {%- generation %}"
+      "    {{- '<|im_start|>' + ns.assistant + '\\n' }}"
       "    {%- if enable_thinking is defined and enable_thinking is false %}"
       "        {{- '<think>\\n\\n</think>\\n\\n' }}"
       "    {%- else %}"
       "        {{- '<think>\\n' }}"
       "    {%- endif %}"
+      "    {%- endgeneration %}"
       "{%- endif %}";
 
   // Real Qwen3.6 chat template (thinking default enabled, no reasoning_effort).
@@ -7057,6 +7063,91 @@ void test_thinking_capabilities_and_reasoning_effort_e2e() {
   ServeConfig http_cfg;
   http_cfg.host = "127.0.0.1";
   http_cfg.port = 0;
+  {
+    std::unique_ptr<MivGatewayContext, decltype(&miv_gateway_context_destroy)>
+        ctx(miv_gateway_context_create_cpp(http_cfg, host),
+            miv_gateway_context_destroy);
+    char *raw = nullptr;
+    std::size_t len = 0;
+    const auto rc = miv_bridge_list_loaded_models_metadata_json(ctx.get(), &raw, &len);
+    std::unique_ptr<char, decltype(&miv_bridge_free_string)> metadata(raw, miv_bridge_free_string);
+    check(rc == MIV_BRIDGE_OK && metadata != nullptr, "bridge model metadata unavailable");
+    const auto meta = Json::parse(std::string_view(metadata.get(), len)).at(0);
+    check(meta.at("chat_template_content_format") == "string" &&
+              meta.at("thinking_key_name") == "enable_thinking" &&
+              meta.at("thinking_toggle") == "default_on" &&
+              meta.at("think_in_prefill") == true &&
+              meta.at("native_reasoning_effort_values") == Json::array({"low", "medium", "xhigh"}) &&
+              meta.at("native_reasoning_effort_off_values").empty() &&
+              !meta.contains("chat_template"),
+          "bridge capabilities must come from the loaded C++ template: " + meta.dump());
+
+    const auto render = [&](std::string_view model_id, std::string_view messages,
+                            std::string_view tools, std::string_view kwargs, bool generate) {
+      MivStructuredErrorOut err{};
+      char *prompt = nullptr;
+      std::size_t prompt_len = 0;
+      const auto status = miv_bridge_render_chat_template(
+          ctx.get(), model_id.data(), model_id.size(), messages.data(), messages.size(),
+          tools.data(), tools.size(), kwargs.data(), kwargs.size(), generate,
+          &prompt, &prompt_len, &err);
+      std::string text, error;
+      if (prompt != nullptr) text.assign(prompt, prompt_len);
+      if (err.message != nullptr) error.assign(err.message, err.message_len);
+      miv_bridge_free_string(prompt);
+      miv_structured_error_out_free(&err);
+      return std::make_tuple(status, std::move(text), std::move(error));
+    };
+    constexpr auto messages = R"([{"role":"user","content":"hi"}])";
+    constexpr auto tools = R"([{"type":"function","function":{"name":"echo"}}])";
+    const auto [render_rc, prompt, error] = render("qwen38-test", messages, tools,
+        R"({"enable_thinking":false,"documents":[{"title":"DOC"}]})", true);
+    check(render_rc == MIV_BRIDGE_OK &&
+              prompt.find("<tools>echo</tools>DOC") != std::string::npos &&
+              prompt.find("<|im_start|>assistant\n<think>\n\n</think>") != std::string::npos,
+          "llama-jinja bridge lost generation/namespace/tools/documents or thinking kwargs: " + error);
+    const auto [default_rc, default_prompt, default_error] =
+        render("qwen38-test", messages, {}, {}, true);
+    check(default_rc == MIV_BRIDGE_OK && default_prompt.ends_with("<think>\n"),
+          "bridge default generation must open thinking: " + default_error);
+    const auto [history_rc, history, history_error] =
+        render("qwen38-test", messages, {}, {}, false);
+    check(history_rc == MIV_BRIDGE_OK && history.find("assistant") == std::string::npos,
+          "bridge rendered a generation prompt when disabled: " + history_error);
+    const auto [invalid_rc, invalid_prompt, invalid_error] =
+        render("qwen38-test", "{", {}, {}, true);
+    check(invalid_rc != MIV_BRIDGE_OK && invalid_prompt.empty() && !invalid_error.empty(),
+          "invalid template JSON must be returned as a structured FFI error");
+    const auto [missing_rc, missing_prompt, missing_error] =
+        render("missing", messages, {}, {}, true);
+    check(missing_rc != MIV_BRIDGE_OK && missing_prompt.empty() && !missing_error.empty(),
+          "missing model must be reported by the template bridge");
+  }
+
+  {
+    const auto structured = ChatTemplate::from_source(
+        "{%- for message in messages %}{%- for part in message.content %}"
+        "{%- if part.type == 'text' %}{{ part.text }}"
+        "{%- elif part.type == 'image' %}<image>{%- endif %}"
+        "{%- endfor %}{%- endfor %}", "structured_content");
+    check(structured.metadata().openai_content &&
+              structured.metadata().structured_content_only,
+          "llama-jinja content probe must detect block-only templates");
+    check(structured.render(Json::array({{{"role", "user"}, {"content", "hi"}}})).prompt_text == "hi" &&
+              structured.render(Json::parse(R"([{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image"}]}])"))
+                  .prompt_text == "hi<image>",
+          "structured templates must accept plain text and preserve media blocks");
+    const auto effort = ChatTemplate::from_source(
+        "{%- set resolved_reasoning_effort = reasoning_effort|default('high') %}"
+        "{%- for m in messages %}{{ m.content }}{%- endfor %}"
+        "{%- if add_generation_prompt and resolved_reasoning_effort == 'high' %}<think>"
+        "{%- elif resolved_reasoning_effort == 'no_think' %}</think>{%- endif %}", "native_effort");
+    check(effort.metadata().thinking_key_name == "reasoning_effort" &&
+              effort.metadata().native_reasoning_effort_values == std::vector<std::string>{"high"} &&
+              effort.metadata().native_reasoning_effort_off_values == std::vector<std::string>{"no_think"},
+          "llama-jinja metadata must keep renderer-specific effort on/off words");
+  }
+
   ServeHttpServer server(http_cfg, host);
   const int port = server.bind();
   check(port > 0, "thinking/effort E2E server bind failed");

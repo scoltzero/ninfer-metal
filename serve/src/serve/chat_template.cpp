@@ -169,10 +169,15 @@ OrderedJson to_ordered_json(const Json &input) {
   return nullptr;
 }
 
-void normalize_single_message_ordered(OrderedJson &norm) {
+void normalize_single_message_ordered(OrderedJson &norm,
+                                      const ChatTemplateMetadata &metadata) {
   if (!norm.contains("content") || norm["content"].is_null()) {
-    norm["content"] = "";
-  } else if (norm["content"].is_array()) {
+    norm["content"] = metadata.structured_content_only ? OrderedJson::array()
+                                                       : OrderedJson("");
+  } else if (metadata.structured_content_only && norm["content"].is_string()) {
+    norm["content"] = OrderedJson::array(
+        {{{"type", "text"}, {"text", norm["content"]}}});
+  } else if (!metadata.openai_content && norm["content"].is_array()) {
     bool all_text = true;
     std::string joined;
     for (const auto &el : norm["content"]) {
@@ -230,7 +235,8 @@ void normalize_single_message_ordered(OrderedJson &norm) {
   }
 }
 
-OrderedJson normalize_messages_for_template_ordered(const OrderedJson &messages) {
+OrderedJson normalize_messages_for_template_ordered(
+    const OrderedJson &messages, const ChatTemplateMetadata &metadata) {
   if (!messages.is_array()) {
     throw std::invalid_argument("messages must be a JSON array");
   }
@@ -240,7 +246,7 @@ OrderedJson normalize_messages_for_template_ordered(const OrderedJson &messages)
       throw std::invalid_argument("each message must be a JSON object");
     }
     OrderedJson norm = msg;
-    normalize_single_message_ordered(norm);
+    normalize_single_message_ordered(norm, metadata);
     out.push_back(std::move(norm));
   }
   return out;
@@ -368,77 +374,88 @@ parse_reasoning_effort_capabilities(const std::string &source) {
   return caps;
 }
 
-ThinkingCapabilities detect_thinking_capabilities(
-    const JinjaTemplate &compiled, const ChatTemplateMetadata &metadata,
-    ReasoningEffortCapabilities effort_caps, bool mentions_enable_thinking,
-    bool mentions_think_tags, bool supports_thinking_budget) {
-  ThinkingCapabilities caps;
-  caps.supports_thinking_budget = supports_thinking_budget;
-  caps.reasoning_effort = std::move(effort_caps);
+void detect_template_capabilities(ChatTemplateMetadata &metadata,
+                                  const ChatTemplate &chat_template,
+                                  const std::string &source) {
+  auto &caps = metadata.thinking;
+  caps.reasoning_effort = parse_reasoning_effort_capabilities(source);
+  caps.supported = false;
+  caps.default_enabled = false;
+  metadata.uses_qwen_xml_tools = source.find("<function=") != std::string::npos;
 
-  struct ProbeResult {
-    bool ok = false;
-    bool opens_think = false;
-    std::string text;
-  };
-  auto run_probe = [&](std::optional<bool> enable_thinking_opt) -> ProbeResult {
-    ProbeResult res;
+  const auto probe = [&](const OrderedJson &content,
+                         const OrderedJson &kwargs = OrderedJson::object())
+      -> std::optional<ChatRenderResult> {
     try {
-      OrderedJson context = OrderedJson::object();
-      context["messages"] = OrderedJson::array(
-          {OrderedJson({{"role", "user"}, {"content", "hi"}})});
-      context["add_generation_prompt"] = true;
-      context["preserve_thinking"] = true;
-      context["clear_thinking"] = false;
-      if (!metadata.bos_token.empty()) {
-        context["bos_token"] = metadata.bos_token;
-      }
-      if (!metadata.eos_token.empty()) {
-        context["eos_token"] = metadata.eos_token;
-      }
-      if (enable_thinking_opt.has_value()) {
-        context["enable_thinking"] = *enable_thinking_opt;
-      }
-      const std::vector<std::string> control_vars{"bos_token", "eos_token"};
-      TemplateRenderOptions opts;
-      opts.control_variables = control_vars;
-      TemplateOutput rendered = compiled.render(context, opts);
-      res.ok = true;
-      res.opens_think = prompt_ends_with_open_think(rendered.text);
-      res.text = std::move(rendered.text);
+      return chat_template.render_ordered(
+          OrderedJson::array({{{"role", "user"}, {"content", content}}}),
+          {}, kwargs, true);
     } catch (...) {
-      res.ok = false;
+      return std::nullopt;
     }
-    return res;
   };
+  // Exercise the actual renderer so macro/namespace aliases work too. A raw
+  // list repr also contains the marker, but would print the unused field.
+  constexpr auto marker = "miv_template_content_probe";
+  constexpr auto unused = "miv_template_unused_field";
+  metadata.openai_content = true;
+  metadata.structured_content_only = false;
+  const auto structured = probe(OrderedJson::array(
+      {{{"type", "text"}, {"text", marker}, {unused, true}}}));
+  const auto plain = probe(marker);
+  metadata.openai_content = structured &&
+      structured->prompt_text.find(marker) != std::string::npos &&
+      structured->prompt_text.find(unused) == std::string::npos;
+  metadata.structured_content_only = metadata.openai_content &&
+      (!plain || plain->prompt_text.find(marker) == std::string::npos);
 
-  const ProbeResult default_probe = run_probe(std::nullopt);
-  if (default_probe.ok && default_probe.opens_think) {
-    caps.supported = true;
-    caps.default_enabled = true;
-  } else {
-    const ProbeResult enabled_probe = run_probe(true);
-    if (enabled_probe.ok && enabled_probe.opens_think) {
+  static const std::regex kEnableThinking(R"(\benable_thinking\b)");
+  static const std::regex kThinking(R"(\bthinking\b)");
+  static const std::regex kThinkingMode(R"(\bthinking_mode\b)");
+  auto &key = metadata.thinking_key_name;
+  key.clear();
+  OrderedJson enabled = true;
+  OrderedJson disabled = false;
+  if (std::regex_search(source, kEnableThinking)) {
+    key = "enable_thinking";
+  } else if (std::regex_search(source, kThinkingMode)) {
+    key = "thinking_mode";
+    enabled = "enabled";
+    disabled = "disabled";
+  } else if (std::regex_search(source, kThinking)) {
+    key = "thinking";
+  }
+  auto &on = metadata.native_reasoning_effort_values;
+  auto &off = metadata.native_reasoning_effort_off_values;
+  on.clear();
+  off.clear();
+  for (const auto &level : caps.reasoning_effort.levels) {
+    auto &values = level == "none" || level == "off" || level == "no_think" ||
+                           level == "disabled" ? off : on;
+    values.push_back(level);
+  }
+  if (key.empty() && !on.empty()) {
+    key = "reasoning_effort";
+    enabled = on.front();
+    disabled = off.empty() ? OrderedJson("none") : OrderedJson(off.front());
+  }
+
+  const auto default_probe = probe("hi");
+  metadata.think_in_prefill = default_probe && default_probe->prompt_opens_think;
+  caps.default_enabled = metadata.think_in_prefill;
+  caps.supported = caps.default_enabled || caps.reasoning_effort.supported;
+  if (!caps.default_enabled && !key.empty()) {
+    const auto enabled_probe = probe("hi", {{key, enabled}});
+    if (!default_probe || !enabled_probe || enabled_probe->prompt_opens_think ||
+        enabled_probe->prompt_text != default_probe->prompt_text) {
       caps.supported = true;
-      caps.default_enabled = false;
-    } else if (!default_probe.ok || !enabled_probe.ok) {
-      caps.supported = mentions_enable_thinking || mentions_think_tags ||
-                       caps.reasoning_effort.supported;
-      caps.default_enabled = false;
-    } else if (mentions_enable_thinking) {
-      if (enabled_probe.text != default_probe.text) {
-        caps.supported = true;
-        caps.default_enabled = false;
-      } else {
-        const ProbeResult disabled_probe = run_probe(false);
-        if (disabled_probe.ok && disabled_probe.text != default_probe.text) {
-          caps.supported = true;
-          caps.default_enabled = true;
-        }
-      }
-    } else if (caps.reasoning_effort.supported) {
+    } else if (const auto disabled_probe = probe("hi", {{key, disabled}});
+               disabled_probe && disabled_probe->prompt_text != default_probe->prompt_text) {
       caps.supported = true;
+      caps.default_enabled = true;
     }
+  } else if (!default_probe && source.find("<think>") != std::string::npos) {
+    caps.supported = true;
   }
   if (caps.reasoning_effort.supported) {
     caps.mode = ThinkingControlMode::TemplateNative;
@@ -450,7 +467,6 @@ ThinkingCapabilities detect_thinking_capabilities(
   } else {
     caps.mode = ThinkingControlMode::None;
   }
-  return caps;
 }
 
 } // namespace
@@ -475,22 +491,11 @@ ChatTemplate ChatTemplate::from_source(std::string source,
   if (metadata.source_name.empty()) {
     metadata.source_name = source_name;
   }
-  const bool prev_budget = metadata.thinking.supports_thinking_budget;
-  ReasoningEffortCapabilities effort_caps =
-      parse_reasoning_effort_capabilities(source);
-  const bool mentions_enable_thinking =
-      source.find("enable_thinking") != std::string::npos;
-  const bool mentions_think_tags =
-      source.find("<think>") != std::string::npos ||
-      source.find("</think>") != std::string::npos;
-
   source = normalize_legacy_preserve_thinking(std::move(source));
-  auto compiled =
-      std::make_shared<JinjaTemplate>(std::move(source), std::move(source_name));
-  metadata.thinking = detect_thinking_capabilities(
-      *compiled, metadata, std::move(effort_caps), mentions_enable_thinking,
-      mentions_think_tags, prev_budget);
-  return ChatTemplate(std::move(compiled), std::move(metadata));
+  auto compiled = std::make_shared<JinjaTemplate>(source, std::move(source_name));
+  ChatTemplate result(std::move(compiled), std::move(metadata));
+  detect_template_capabilities(result.metadata_, result, source);
+  return result;
 }
 
 ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
@@ -653,7 +658,7 @@ ChatTemplate::render_ordered(const OrderedJson &messages,
                              const OrderedJson &extra_kwargs,
                              bool add_generation_prompt) const {
   OrderedJson context = OrderedJson::object();
-  context["messages"] = normalize_messages_for_template_ordered(messages);
+  context["messages"] = normalize_messages_for_template_ordered(messages, metadata_);
   context["add_generation_prompt"] = add_generation_prompt;
   context["preserve_thinking"] = true;
   context["clear_thinking"] = false;
