@@ -453,6 +453,8 @@ omlx::m5::LoadOptions load_options(const Json &value,
   result.ple_residency = value.value("ple_residency", std::string("auto"));
   result.kv_dtype = value.value("kv_dtype", is_fake ? "bf16" : "affine4_g128");
   result.prefill_engine = value.value("prefill_engine", "auto");
+  result.prefix_cache_nvme_spill = value.value("prefix_cache_nvme_spill", result.prefix_cache_nvme_spill);
+  result.prefix_cache_persist_on_shutdown = value.value("prefix_cache_persist_on_shutdown", result.prefix_cache_persist_on_shutdown);
   result.spec_search = value.value("spec_search", "auto");
   result.sampling_contract = value.value(
       "sampling_contract", is_fake ? "legacy_rejection_v1"
@@ -833,6 +835,12 @@ omlx::m5::SubmitRequest submit_request(const Json &value) {
   result.prompt_tokens =
       value.at("prompt_tokens").get<std::vector<std::int32_t>>();
   result.max_new_tokens = value.value("max_new_tokens", 1);
+  if (const auto it = value.find("stream_role"); it != value.end()) {
+    if (!it->is_number_integer() || *it < 0 ||
+        *it > static_cast<int>(omlx::m5::SessionStreamRole::BoundedAuxiliary))
+      throw std::invalid_argument("invalid stream_role");
+    result.stream_role = static_cast<omlx::m5::SessionStreamRole>(it->get<int>());
+  }
   const auto sampling = value.value("sampling", Json::object());
   if (!sampling.is_object()) {
     throw std::invalid_argument("sampling must be an object");
@@ -842,6 +850,8 @@ omlx::m5::SubmitRequest submit_request(const Json &value) {
   result.sampling.min_p = sampling.value("min_p", 0.0F);
   result.sampling.top_k = sampling.value("top_k", 0);
   result.sampling.seed = sampling.value("seed", 0ULL);
+  result.sampling.explicit_seed = sampling.value("explicit_seed", false);
+  result.sampling.auto_generated_seed = sampling.value("auto_generated_seed", false);
   result.sampling.repetition_penalty = sampling.value("repetition_penalty", 1.0F);
   result.sampling.presence_penalty = sampling.value("presence_penalty", 0.0F);
   result.sampling.frequency_penalty = sampling.value("frequency_penalty", 0.0F);
@@ -977,6 +987,7 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"prefix_shared_hits", value.prefix_shared_hits},
       {"prefix_pinned_entries", value.prefix_pinned_entries},
       {"contended_prefill_chunks", value.contended_prefill_chunks},
+      {"packed_mtp_classifier_calls", value.packed_mtp_classifier_calls},
       {"packed_batch_calls", value.packed_batch_calls},
       {"packed_batch_tokens", value.packed_batch_tokens},
       {"packed_mixed_batch_calls", value.packed_mixed_batch_calls},
@@ -1399,6 +1410,8 @@ bool base_load_options_equal(const omlx::m5::LoadOptions &a,
          a.speculative.backend == b.speculative.backend &&
          a.speculative.draft_tokens == b.speculative.draft_tokens &&
          a.ple_residency == b.ple_residency && a.kv_dtype == b.kv_dtype &&
+         a.prefix_cache_nvme_spill == b.prefix_cache_nvme_spill &&
+         a.prefix_cache_persist_on_shutdown == b.prefix_cache_persist_on_shutdown &&
          a.prefill_engine == b.prefill_engine &&
          a.prefill_linear_mode == b.prefill_linear_mode &&
          a.prefill_attention_mode == b.prefill_attention_mode &&

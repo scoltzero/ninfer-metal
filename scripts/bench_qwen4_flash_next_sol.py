@@ -10,11 +10,12 @@ import subprocess
 import time
 import traceback
 import urllib.request
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 ROOT = Path("/Users/scoltc/.cache/ninfer-checks/qwen4-5fixes-sol")
-RES = ROOT / "results"
+RES = Path(os.environ.get("QWEN4_SOL_RESULTS", str(ROOT / "results")))
 RES.mkdir(parents=True, exist_ok=True)
 
 BUILD_BASE = ROOT / "build-base"
@@ -83,7 +84,7 @@ def parse_prom(text: str) -> dict[str, float]:
 
 # ---------------- Prod :8080 Guard ----------------
 
-def snapshot_and_pause_prod() -> dict[str, Any]:
+def snapshot_and_pause_prod(on_pause_attempt: Callable[[], None]) -> dict[str, Any]:
     # Wait up to 180s for two consecutive idle readings (2s apart)
     h2: dict[str, Any] = {}
     for attempt in range(36):
@@ -113,8 +114,13 @@ def snapshot_and_pause_prod() -> dict[str, Any]:
         "models_json": models_json,
     }
     save_json("prod_8080_snapshot.json", snap)
+    current = http_get_json(f"{PROD_URL}/health", timeout=5.0)
+    if current.get("status") != "ok" or current.get("active_requests") != 0:
+        raise RuntimeError("Prod :8080 is not healthy and idle immediately before quit")
     log("Saved prod :8080 snapshot. Quitting MIV.app gracefully...")
-    subprocess.run(["osascript", "-e", 'tell application "MIV" to quit'], check=False)
+    # Once quit is attempted, recovery is needed even if exit confirmation fails.
+    on_pause_attempt()
+    subprocess.run(["osascript", "-e", 'tell application "MIV" to quit'], check=True)
     for _ in range(45):
         ps_now = subprocess.check_output(["ps", "-axo", "pid,command"], text=True)
         still = [
@@ -444,12 +450,34 @@ def spec_delta(mb: dict[str, float], ma: dict[str, float]) -> dict[str, Any]:
     }
 
 
+@lru_cache(maxsize=1)
+def passkey_tokenizer():
+    from tokenizers import Tokenizer
+
+    return Tokenizer.from_file(str(Path(MODEL_P3) / "tokenizer.json"))
+
+
 def build_passkey_doc(target_tokens: int, seed_tag: str) -> tuple[str, list[tuple[str, str]]]:
     filler = (
         f"Archive {seed_tag}: regional cluster telemetry nominal, thermal margin steady, "
         "storage latency stable, zero packet drops across backbone links.\n"
     )
-    n_lines = max(200, int(target_tokens / 23.5))
+    def count(text: str) -> int:
+        return len(passkey_tokenizer().encode(text, add_special_tokens=False).ids)
+
+    # Reserve room for the chat template, the question and the requested output.
+    budget = target_tokens - 160
+    n_lines = budget // count(f"[row 000000] {filler}")
+    for _ in range(4):
+        doc, queries = passkey_rows(n_lines, seed_tag, filler)
+        measured = count(doc)
+        if 0 <= budget - measured <= 128:
+            return doc, queries
+        n_lines += (budget - measured) * n_lines // measured
+    raise RuntimeError(f"Cannot size {seed_tag} archive: {measured} tokens, budget {budget}")
+
+
+def passkey_rows(n_lines: int, seed_tag: str, filler: str) -> tuple[str, list[tuple[str, str]]]:
     hops = [
         (int(n_lines * 0.12), int(n_lines * 0.15),
          f"KEY-LINK-1 ({seed_tag}): Project ORION is assigned to Vault-Alpha-71.",
@@ -499,6 +527,8 @@ def run_phase_c_serve() -> dict[str, Any]:
         "--sampling-contract", "position_coupled_v1",
         "--rolling-prefix-cache", "on",
         "--prefix-cache-gb", "16",
+        # Exercise the shipping spill/persistence defaults, but never the production cache.
+        "--kvmem-disk-path", str(RES / "kvmem"),
         "--prefill-linear-mode", "w4a8",
         "--prefill-attention-mode", "sage2",
         "--host", "127.0.0.1",
@@ -523,9 +553,9 @@ def run_phase_c_serve() -> dict[str, Any]:
             "ple_residency_effective": d0.get("ple_residency_effective", h0.get("ple_residency_effective")),
             "ple_resident_bytes": d0.get("ple_resident_bytes", h0.get("ple_resident_bytes")),
             "ple_rows_read": d0.get("ple_rows_read", h0.get("ple_rows_read")),
-            "kvmem_written_bytes_total": int(p.get("ninfer_metal_kvmem_written_bytes_total", 0)),
-            "kvmem_offloaded_bytes": int(p.get("ninfer_metal_kvmem_offloaded_bytes", 0)),
-            "kv_evicted_pages_total": int(p.get("ninfer_metal_kv_evicted_pages_total", 0)),
+            "kvmem_written_bytes_total": int(p["ninfer_metal_kvmem_written_bytes_total"]),
+            "kvmem_offloaded_bytes": int(p["ninfer_metal_kvmem_offloaded_bytes"]),
+            "kv_evicted_pages_total": int(p["ninfer_metal_kv_evicted_pages_total"]),
             "prefix_restored_tokens_total": int(p.get("ninfer_metal_prefix_cache_restored_tokens_total", 0)),
             "prefix_hits_total": int(p.get("ninfer_metal_prefix_cache_hits_total", 0)),
             "prefix_partial_hits_total": int(p.get("ninfer_metal_prefix_cache_partial_hits_total", 0)),
@@ -581,6 +611,14 @@ def run_phase_c_serve() -> dict[str, Any]:
                     "stream": True,
                     "stream_options": {"include_usage": True},
                     "chat_template_kwargs": {"enable_thinking": True},
+                }),
+                ("T0.7_direct_chat", {
+                    "model": mid,
+                    "messages": [{"role": "user", "content": "Explain how a thread-safe bounded queue works and give a complete implementation example."}],
+                    "max_tokens": 256,
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                    "chat_template_kwargs": {"enable_thinking": False},
                 }),
             ]
             for name, payload in b1_cases:
@@ -638,14 +676,14 @@ def run_phase_c_serve() -> dict[str, Any]:
             s1_p = {
                 "model": mid,
                 "messages": [
-                    {"role": "system", "content": "You are a security monitor for autonomous AI coding agents. Summarize the action concisely in 6 bullet points."},
+                    {"role": "system", "content": "Summarize the action in a JSON object with a summary and six observations."},
                     {"role": "user", "content": "Action: run ninja build and ctest for qwen4 sparse attention verification on local workspace."},
                 ],
                 "max_tokens": 128,
-                "temperature": 1.0,
+                "temperature": 0.0,
+                "response_format": {"type": "json_object"},
                 "stream": True,
                 "stream_options": {"include_usage": True},
-                "chat_template_kwargs": {"enable_thinking": False},
             }
             mb = parse_prom(http_get_text(f"{base_url}/metrics"))
             t0 = time.perf_counter()
@@ -663,6 +701,7 @@ def run_phase_c_serve() -> dict[str, Any]:
                 "aggregate_tok_s": round(tot / wall, 2),
                 "slot0_mtp_tok_s": r0["decode_tok_s"],
                 "slot1_aux_tok_s": r1["decode_tok_s"],
+                "packed_mtp_classifier_calls": int(ma["ninfer_metal_packed_mtp_classifier_calls_total"] - mb["ninfer_metal_packed_mtp_classifier_calls_total"]),
                 "slot0_tokens": r0["completion_tokens"],
                 "slot1_tokens": r1["completion_tokens"],
                 "spec": spec_delta(mb, ma),
@@ -671,7 +710,7 @@ def run_phase_c_serve() -> dict[str, Any]:
             log(f"  B=2 het (HTTP): agg={agg_het} tok/s (s0={r0['decode_tok_s']}, s1={r1['decode_tok_s']})")
 
             # 4) 32K warm SharedPinned prefix-cache TTFT
-            doc32, _ = build_passkey_doc(32500, "WARM32K")
+            doc32, _ = build_passkey_doc(32768, "WARM32K")
             sys32 = {"role": "system", "content": f"Context archive:\n\n{doc32}"}
             mb = parse_prom(http_get_text(f"{base_url}/metrics"))
             r_cold32 = stream_chat(base_url, {
@@ -703,7 +742,7 @@ def run_phase_c_serve() -> dict[str, Any]:
             sample_mem()
 
             # 5) 128K & 256K 3-hop Passkey + warm SharedPinned TTFT
-            for label, target in (("128k", 130000), ("256k", 256000)):
+            for label, target in (("128k", 131072), ("256k", 262144)):
                 doc, queries = build_passkey_doc(target, label.upper())
                 sys_m = {"role": "system", "content": f"Read the archive carefully.\n\n{doc}"}
                 trials = []
@@ -716,7 +755,7 @@ def run_phase_c_serve() -> dict[str, Any]:
                         "max_tokens": 24, "temperature": 0.0, "stream": True,
                         "stream_options": {"include_usage": True}, "chat_template_kwargs": {"enable_thinking": False},
                     }, timeout=1800.0)
-                    ok = expected in r["content"]
+                    ok = r["content"].strip() == expected
                     if ok:
                         hits += 1
                     trials.append({
@@ -775,6 +814,7 @@ def run_phase_c_serve() -> dict[str, Any]:
 class UdsClient:
     def __init__(self, sock_path: str):
         self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.settimeout(180.0)
         self.s.connect(sock_path)
         self.f = self.s.makefile("rwb", buffering=0)
         self.rid = 0
@@ -806,6 +846,8 @@ def run_uds_requests(cli: UdsClient, reqs: list[dict[str, Any]]) -> tuple[dict[i
     tokens: dict[int, list[int]] = {i: [] for i in ids}
     done: set[int] = set()
     while len(done) < len(ids):
+        if time.perf_counter() - t0 > 180.0:
+            raise TimeoutError(f"UDS requests did not complete: {sorted(done)}/{ids}")
         ev = cli.call("poll", {"max_wait_us": 50000})["events"]
         for e in ev:
             rid = int(e["request_id"])
@@ -824,7 +866,7 @@ def run_uds_requests(cli: UdsClient, reqs: list[dict[str, Any]]) -> tuple[dict[i
 def stats_diff(s0: dict[str, Any], s1: dict[str, Any]) -> dict[str, Any]:
     keys = [
         "emitted_tokens", "batch_submissions", "batched_ar_steps", "batched_verify_rounds",
-        "packed_batch_calls", "packed_mixed_batch_calls", "packed_mixed_batch_tokens",
+        "packed_batch_calls", "packed_mixed_batch_calls", "packed_mixed_batch_tokens", "packed_mtp_classifier_calls",
         "spec_rounds", "spec_proposal_tokens", "spec_accepted_tokens",
     ]
     out: dict[str, Any] = {k: int(s1.get(k, 0)) - int(s0.get(k, 0)) for k in keys}
@@ -841,6 +883,7 @@ def stats_diff(s0: dict[str, Any], s1: dict[str, Any]) -> dict[str, Any]:
 
 def run_phase_d_uds() -> dict[str, Any]:
     log("=== Phase D: mseries_backendd UDS telemetry (depth_rounds, packed_mixed_batch_calls, resident & mmap) ===")
+    # A fixed seed selects verify-parity T=1 and intentionally disables packed decode.
     p_base = [760, 6511, 314, 9338, 369, 11751, 13, 561, 6511, 314, 9564, 369, 763, 345, 13, 198] * 4
     p_alt = [760, 6511, 314, 14898, 369, 21047, 13, 561, 6511, 314, 17163, 369, 23327, 13, 198, 760] * 4
     results: dict[str, Any] = {}
@@ -865,12 +908,13 @@ def run_phase_d_uds() -> dict[str, Any]:
                     log(f"Loading mseries_backendd ple_residency={ple_mode}...")
                     cli.call("load", {
                         "artifact_path": str(Path(MODEL_P3) / "model.miv"),
-                        "config_path": str(Path(MODEL_P3) / "config.json"),
+                        "model_dir": MODEL_P3,
                         "kernel_directory": str(BUILD_CAND / "miv" / "metallib"),
                         "max_concurrency": 2,
                         "max_context": 32768,
                         "kv_dtype": "affine4_g128",
                         "kv_accel_mode": "off",
+                        "kvmem_disk_gb": 0,
                         "ple_residency": ple_mode,
                         "speculative_backend": "mtp",
                         "draft_tokens": 0,
@@ -879,12 +923,12 @@ def run_phase_d_uds() -> dict[str, Any]:
                     mode_res: dict[str, Any] = {}
 
                     if ple_mode == "auto":
-                        for tlabel, temp in (("T0.2", 0.2), ("T0.4", 0.4), ("T0.6", 0.6)):
+                        for tlabel, temp in (("T0.2", 0.2), ("T0.4", 0.4), ("T0.6", 0.6), ("T0.7", 0.7)):
                             s0 = cli.call("stats")
                             toks, wall = run_uds_requests(cli, [{
                                 "prompt_tokens": p_base,
                                 "max_new_tokens": 128,
-                                "sampling": {"temperature": temp, "top_k": 64, "seed": 42},
+                                "sampling": {"temperature": temp, "top_k": 64},
                             }])
                             s1 = cli.call("stats")
                             diff = stats_diff(s0, s1)
@@ -897,8 +941,8 @@ def run_phase_d_uds() -> dict[str, Any]:
 
                     s0 = cli.call("stats")
                     toks, wall = run_uds_requests(cli, [
-                        {"prompt_tokens": p_base, "max_new_tokens": 128, "sampling": {"temperature": 0.2, "top_k": 64, "seed": 11}},
-                        {"prompt_tokens": p_alt, "max_new_tokens": 128, "sampling": {"temperature": 0.2, "top_k": 64, "seed": 22}},
+                        {"prompt_tokens": p_base, "max_new_tokens": 128, "sampling": {"temperature": 0.2, "top_k": 64}},
+                        {"prompt_tokens": p_alt, "max_new_tokens": 128, "sampling": {"temperature": 0.2, "top_k": 64}},
                     ])
                     s1 = cli.call("stats")
                     diff = stats_diff(s0, s1)
@@ -911,8 +955,8 @@ def run_phase_d_uds() -> dict[str, Any]:
 
                     s0 = cli.call("stats")
                     toks, wall = run_uds_requests(cli, [
-                        {"prompt_tokens": p_base, "max_new_tokens": 128, "sampling": {"temperature": 0.2, "top_k": 64, "seed": 33}},
-                        {"prompt_tokens": p_alt, "max_new_tokens": 128, "sampling": {"temperature": 1.0, "top_k": 64, "repetition_penalty": 1.05, "seed": 44}},
+                        {"prompt_tokens": p_base, "max_new_tokens": 128, "sampling": {"temperature": 0.2, "top_k": 64}},
+                        {"prompt_tokens": p_alt, "max_new_tokens": 128, "stream_role": 1, "sampling": {"temperature": 0.0, "top_k": 64}},
                     ])
                     s1 = cli.call("stats")
                     diff = stats_diff(s0, s1)
@@ -920,10 +964,10 @@ def run_phase_d_uds() -> dict[str, Any]:
                     diff["tokens"] = n_tok
                     diff["wall_s"] = round(wall, 3)
                     diff["aggregate_tok_s"] = round(n_tok / wall, 2)
-                    tot_b = max(diff["packed_batch_calls"], 1)
-                    diff["mixed_batch_hit_rate"] = round(diff["packed_mixed_batch_calls"] / tot_b, 4)
+                    packs = diff["packed_batch_calls"]
+                    diff["mixed_batch_hit_rate"] = round(diff["packed_mtp_classifier_calls"] / packs, 4) if packs else 0.0
                     mode_res["b2_heterogeneous"] = diff
-                    log(f"  UDS {ple_mode} B=2 het: agg={diff['aggregate_tok_s']} tok/s, mixed={diff['packed_mixed_batch_calls']}/{diff['packed_batch_calls']} ({diff['mixed_batch_hit_rate']*100:.1f}%)")
+                    log(f"  UDS {ple_mode} B=2 het: agg={diff['aggregate_tok_s']} tok/s, MTP+classifier={diff['packed_mtp_classifier_calls']}/{diff['packed_batch_calls']} ({diff['mixed_batch_hit_rate']*100:.1f}%)")
 
                     results[ple_mode] = mode_res
                 finally:
@@ -960,11 +1004,15 @@ def main() -> int:
 
     vm_all_0 = read_vm_stat()
     summary: dict[str, Any] = {"phases_requested": sorted(wanted)}
-    paused = False
+    pause_attempted = False
+
+    def mark_pause_attempt() -> None:
+        nonlocal pause_attempted
+        pause_attempted = True
+
     try:
         if not args.no_pause_prod:
-            summary["prod_snapshot"] = snapshot_and_pause_prod()["health"]
-            paused = True
+            summary["prod_snapshot"] = snapshot_and_pause_prod(mark_pause_attempt)["health"]
         if "a" in wanted:
             summary["phase_a_qsa"] = run_phase_a_qsa()
         if "b" in wanted:
@@ -978,12 +1026,18 @@ def main() -> int:
         traceback.print_exc()
         raise
     finally:
-        vm_all_1 = read_vm_stat()
-        summary["total_vm_delta"] = vm_delta(vm_all_0, vm_all_1)
-        if paused:
-            summary["prod_restored"] = restore_prod()
-        save_json("stage2_full_summary.json", summary)
-        log("Saved stage2_full_summary.json")
+        try:
+            summary["total_vm_delta"] = vm_delta(vm_all_0, read_vm_stat())
+        finally:
+            try:
+                if pause_attempted:
+                    summary["prod_restored"] = restore_prod()
+            except Exception as e:
+                summary["restore_error"] = f"{type(e).__name__}: {e}"
+                raise
+            finally:
+                save_json("stage2_full_summary.json", summary)
+                log("Saved stage2_full_summary.json")
     return 0
 
 

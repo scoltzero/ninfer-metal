@@ -4873,7 +4873,7 @@ void test_lora_cli_toml_precedence_and_observability(
           << "                    with lock:\n"
           << "                        la = p.get('lora_adapter', '')\n"
           << "                        lm = p.get('lora_mode', 'merge')\n"
-          << "                        state['loads'].append({'lora_adapter': la, 'lora_mode': lm})\n"
+          << "                        state['loads'].append(dict(p))\n"
           << "                        state['lora_adapter'] = la\n"
           << "                        state['lora_mode'] = lm if la else ''\n"
           << "                        state['lora_buffer_bytes'] = 131072 if la else 0\n"
@@ -4933,6 +4933,8 @@ void test_lora_cli_toml_precedence_and_observability(
     sc_opts.provider_id = "io.test.lora-sc";
     sc_opts.binary_path = lora_sc_script;
     sc_opts.load_options.model_dir = "/tmp/model-sc";
+    sc_opts.load_options.prefix_cache_nvme_spill = false;
+    sc_opts.load_options.prefix_cache_persist_on_shutdown = false;
     sc_opts.load_options.lora_adapter = "/tmp/sc-lora-init";
     sc_opts.load_options.lora_mode = "bypass";
 
@@ -4959,6 +4961,9 @@ void test_lora_cli_toml_precedence_and_observability(
               audit.at("loads")[0].at("lora_mode") == "bypass",
           "UdsSidecarBackend load payload did not forward LoRA params: " +
               audit.dump());
+    check(audit.at("loads")[0].at("prefix_cache_nvme_spill") == false &&
+              audit.at("loads")[0].at("prefix_cache_persist_on_shutdown") == false,
+          "sidecar silently enabled disk caching");
     check(audit.at("reloads").size() == 1 &&
               audit.at("reloads")[0].at("lora_adapter") == "/tmp/sc-lora-hot" &&
               audit.at("reloads")[0].at("lora_mode") == "bypass",

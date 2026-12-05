@@ -4208,6 +4208,7 @@ struct ServeHttpServer::Impl {
       agg.engine_stats.prefix_evictions += snap.engine_stats.prefix_evictions;
       agg.engine_stats.prefix_restored_tokens +=
           snap.engine_stats.prefix_restored_tokens;
+      agg.engine_stats.packed_mtp_classifier_calls += snap.engine_stats.packed_mtp_classifier_calls;
       agg.engine_stats.spec_rounds += snap.engine_stats.spec_rounds;
       agg.engine_stats.spec_proposal_tokens +=
           snap.engine_stats.spec_proposal_tokens;
@@ -4367,6 +4368,9 @@ struct ServeHttpServer::Impl {
         << "# TYPE ninfer_metal_prefix_cache_restored_tokens_total counter\n"
         << "ninfer_metal_prefix_cache_restored_tokens_total "
         << agg.engine_stats.prefix_restored_tokens << "\n"
+        << "# HELP ninfer_metal_packed_mtp_classifier_calls_total Packed forwards containing MTP verification and classifier AR.\n"
+        << "# TYPE ninfer_metal_packed_mtp_classifier_calls_total counter\n"
+        << "ninfer_metal_packed_mtp_classifier_calls_total " << agg.engine_stats.packed_mtp_classifier_calls << "\n"
         << "# HELP ninfer_metal_spec_rounds_total Speculative decoding "
            "rounds.\n"
         << "# TYPE ninfer_metal_spec_rounds_total counter\n"

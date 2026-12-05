@@ -464,6 +464,13 @@ def run_session(
                 "max_new_tokens": 8,
                 "sampling": {"temperature": 0, "top_p": 1, "seed": 7},
             }
+            for invalid_role in (-1, 3, 1.5, "1"):
+                try:
+                    client.call("submit", dict(request, stream_role=invalid_role))
+                except RuntimeError as error:
+                    assert "invalid stream_role" in str(error)
+                else:
+                    raise AssertionError(f"accepted invalid stream_role {invalid_role!r}")
             request_id = client.call("submit", request)["request_id"]
             tokens, terminal = collect(client, request_id)
             assert len(tokens) == 8

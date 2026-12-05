@@ -2582,8 +2582,11 @@ public:
             return mtp->serialize_prefix_checkpoint(ckpt);
           },
           nvme_compat_identity,
-          /*online_mirror_shared_pinned=*/!kv_accel_uses_actkv(
-              kv_accel_config.mode));
+          // Low-concurrency resident Qwen4 keeps pinned checkpoints in UMA. Keep the tier for
+          // actual eviction and orderly shutdown, not a duplicate on every pin.
+          /*online_mirror_shared_pinned=*/!kv_accel_uses_actkv(kv_accel_config.mode) &&
+              !(config.is_qwen4_exp && options.max_concurrency <= 2 &&
+                effective_ple_residency == "resident" && kv_accel_config.mode == KvAccelMode::off));
       const auto nvme_idx_t0 = std::chrono::steady_clock::now();
       const std::size_t loaded_entries = prefix_cache.import_persisted_cold_index(
           nvme_compat_identity, execution_identity);
@@ -10942,6 +10945,15 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
           backend_stats_.packed_batch_tokens += total_batch_tokens;
           if (is_mixed_packed) {
             ++backend_stats_.packed_mixed_batch_calls;
+            // Two verify slices of different widths are mixed, but not MTP + classifier AR.
+            if (!all_verify && !none_verify &&
+                std::ranges::any_of(pending, [](const PendingItem &item) {
+                  return item.task->pending_mtp_verify_ && item.task->pending_verify_;
+                }) && std::ranges::any_of(pending, [](const PendingItem &item) {
+                  return item.task->is_structured_classifier() && !item.task->pending_prefill_ &&
+                         !item.task->pending_verify_ && item.task->pending_input_.size() == 1U;
+                }))
+              ++backend_stats_.packed_mtp_classifier_calls;
             backend_stats_.packed_mixed_batch_tokens += total_batch_tokens;
           }
         }
@@ -11565,6 +11577,7 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
   stats.prefix_shared_hits = backend_stats_.prefix_shared_hits;
   stats.prefix_pinned_entries = backend_stats_.prefix_pinned_entries;
   stats.contended_prefill_chunks = backend_stats_.contended_prefill_chunks;
+  stats.packed_mtp_classifier_calls = backend_stats_.packed_mtp_classifier_calls;
   stats.packed_batch_calls = backend_stats_.packed_batch_calls;
   stats.packed_batch_tokens = backend_stats_.packed_batch_tokens;
   stats.packed_mixed_batch_calls = backend_stats_.packed_mixed_batch_calls;

@@ -674,6 +674,8 @@ struct UdsSidecarBackend::Impl {
         {"max_context", lo.max_context},
         {"kv_dtype", lo.kv_dtype},
         {"ple_residency", lo.ple_residency},
+        {"prefix_cache_nvme_spill", lo.prefix_cache_nvme_spill},
+        {"prefix_cache_persist_on_shutdown", lo.prefix_cache_persist_on_shutdown},
         {"prefill_engine", lo.prefill_engine},
         {"prefill_linear_mode",
          std::string(prefill_linear_mode_to_string(lo.prefill_linear_mode))},
@@ -1067,6 +1069,7 @@ std::uint64_t UdsSidecarBackend::submit(SubmitRequest request) {
         "sampling penalties are not supported by this sidecar and sampling contract");
   }
   Json params = {
+      {"stream_role", static_cast<int>(request.stream_role)},
       {"prompt_tokens", request.prompt_tokens},
       {"max_new_tokens", request.max_new_tokens},
       {"sampling",
@@ -1076,6 +1079,8 @@ std::uint64_t UdsSidecarBackend::submit(SubmitRequest request) {
            {"min_p", request.sampling.min_p},
            {"top_k", request.sampling.top_k},
            {"seed", request.sampling.seed},
+           {"explicit_seed", request.sampling.explicit_seed},
+           {"auto_generated_seed", request.sampling.auto_generated_seed},
        }},
       {"stop_token_seqs", request.stop_token_seqs},
       {"pin_prefix", request.pin_prefix},
@@ -1217,6 +1222,7 @@ StatsReport UdsSidecarBackend::stats() const {
   st.prefix_misses = read_u64_field(res, "prefix_misses");
   st.prefix_evictions = read_u64_field(res, "prefix_evictions");
   st.prefix_restored_tokens = read_u64_field(res, "prefix_restored_tokens");
+  st.packed_mtp_classifier_calls = read_u64_field(res, "packed_mtp_classifier_calls");
   st.spec_rounds = read_u64_field(res, "spec_rounds");
   st.spec_proposal_tokens = read_u64_field(res, "spec_proposal_tokens");
   st.spec_accepted_tokens = read_u64_field(res, "spec_accepted_tokens");

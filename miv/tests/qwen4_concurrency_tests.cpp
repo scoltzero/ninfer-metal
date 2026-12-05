@@ -1982,6 +1982,7 @@ void test_qwen4_heterogeneous_mixed_verify_ar_packed_batch(
                   st.packed_mixed_batch_calls > 0U &&
                   st.packed_mixed_batch_tokens > 0U,
               "expected packed_mixed_batch_calls > 0 on staggered B=2 MTP");
+      require(st.packed_mtp_classifier_calls == 0U, "two MTP slots are not classifier AR");
     }
   }
 
@@ -2094,6 +2095,7 @@ void test_qwen4_heterogeneous_mixed_verify_ar_packed_batch(
                     st.packed_mixed_batch_calls > 0U &&
                     st.packed_mixed_batch_tokens > 0U,
                 "expected packed_mixed_batch_calls > 0 on B=2 MTP + T=1 AR");
+        require(st.packed_mtp_classifier_calls > 0U, "missing verified classifier AR batch");
         require(st.batched_verify_rounds > 0U && st.batched_ar_steps > 0U,
                 "expected both batched_verify_rounds > 0 and batched_ar_steps > 0");
       }
