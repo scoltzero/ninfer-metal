@@ -25,7 +25,7 @@
 namespace omlx::m5::serve {
 namespace {
 
-constexpr auto kDisconnectPollInterval = std::chrono::milliseconds(150);
+constexpr auto kDisconnectPollInterval = std::chrono::milliseconds(50);
 constexpr auto kKeepAliveInterval = std::chrono::seconds(15);
 
 std::int64_t unix_timestamp_now() noexcept {
@@ -1348,6 +1348,9 @@ struct PreparedResponsesRequest {
   std::uint64_t prefix_env_hash = 0;
   std::uint64_t system_tools_sig_hash = 0;
   std::string root_session_id;
+  std::string explicit_thread_id;
+  std::string supersede_key;
+  bool background_auxiliary = false;
   std::uint64_t session_id_hash = 0;
   bool preserve_thinking = true;
 
@@ -1362,43 +1365,21 @@ struct PreparedResponsesRequest {
   std::optional<PromptLookupMode> prompt_lookup;
 };
 
-std::string extract_responses_explicit_session_id(
+ClientSessionIdentity extract_responses_session_identity(
     const httplib::Request &http_req, const OrderedJson &body,
     const std::vector<OrderedJson> &chat_msgs, RequestIntentKind kind) {
-  if (body.contains("prompt_cache_key") &&
-      body.at("prompt_cache_key").is_string()) {
-    const auto &s = body.at("prompt_cache_key").get_ref<const std::string &>();
-    if (!s.empty()) {
-      return s;
+  std::uint64_t fp = 0;
+  for (const auto &m : chat_msgs) {
+    if (m.is_object() && message_role_of(m) != "system") {
+      fp = hash_ordered_json_64(m);
+      break;
     }
   }
-  if (const auto h = http_req.get_header_value("X-Session-Id"); !h.empty()) {
-    return h;
-  }
-  if (const auto h = http_req.get_header_value("anthropic-session-id");
-      !h.empty()) {
-    return h;
-  }
-  if (body.contains("metadata") && body.at("metadata").is_object()) {
-    const auto &md = body.at("metadata");
-    if (md.contains("user_id") && md.at("user_id").is_string()) {
-      const auto &uid = md.at("user_id").get_ref<const std::string &>();
-      if (!uid.empty()) {
-        if (kind != RequestIntentKind::MainInteractive) {
-          return uid;
-        }
-        std::uint64_t fp = 0;
-        for (const auto &m : chat_msgs) {
-          if (m.is_object() && message_role_of(m) != "system") {
-            fp = hash_ordered_json_64(m);
-            break;
-          }
-        }
-        return uid + ":" + std::to_string(fp);
-      }
-    }
-  }
-  return {};
+  return resolve_client_session_identity(
+      [&http_req](std::string_view key) {
+        return http_req.get_header_value(std::string(key));
+      },
+      body, fp, kind);
 }
 
 OrderedJson build_response_envelope(
@@ -1573,6 +1554,7 @@ void store_completed_response(
   StoredResponseRecord rec;
   rec.id = response_id;
   rec.root_session_id = req.root_session_id;
+  rec.explicit_thread_id = req.explicit_thread_id;
   rec.session_id_hash = req.session_id_hash;
   rec.stream_role = to_session_stream_role(req.intent.kind);
   rec.model_id = req.target->id;
@@ -1780,13 +1762,20 @@ bool prepare_responses_request(
           out.parent_record->stream_role !=
               SessionStreamRole::StructuredClassifier);
 
-    // Derive stable session_id: parent chain -> prompt_cache_key -> X-Session-Id -> anthropic-session-id -> metadata.user_id -> auto.
+    // Derive stable session_id & explicit thread identity across parent chain + headers.
+    ClientSessionIdentity sid_info = extract_responses_session_identity(
+        http_req, body, out.delta_input_chat_messages, out.intent.kind);
+    out.background_auxiliary = sid_info.background_auxiliary;
+    out.explicit_thread_id = std::move(sid_info.explicit_thread_id);
     std::string explicit_sid;
     if (inherit_parent_session && !out.parent_record->root_session_id.empty()) {
       explicit_sid = out.parent_record->root_session_id;
+      if (out.explicit_thread_id.empty() &&
+          !out.parent_record->explicit_thread_id.empty()) {
+        out.explicit_thread_id = out.parent_record->explicit_thread_id;
+      }
     } else {
-      explicit_sid = extract_responses_explicit_session_id(
-          http_req, body, out.delta_input_chat_messages, out.intent.kind);
+      explicit_sid = std::move(sid_info.explicit_session_id);
     }
 
     // --- O(delta) Token-Chain Continuation Fast Path ---
@@ -2027,9 +2016,11 @@ bool prepare_responses_request(
             out.prompt_opens_think);
       }
       if (!inherit_parent_session) {
-        const std::string aux_sid = extract_responses_explicit_session_id(
-            http_req, body, out.delta_input_chat_messages,
-            RequestIntentKind::BoundedAuxiliary);
+        const std::string aux_sid =
+            extract_responses_session_identity(
+                http_req, body, out.delta_input_chat_messages,
+                RequestIntentKind::BoundedAuxiliary)
+                .explicit_session_id;
         std::tie(out.root_session_id, out.session_id_hash) =
             PromptPreparationCache::resolve_session_identity(
                 target->id, out.tools.openai_tools,
@@ -2045,6 +2036,9 @@ bool prepare_responses_request(
       out.reasoning.thinking_budget->budget =
           std::min(out.reasoning.thinking_budget->budget, cap);
     }
+    out.supersede_key = build_turn_supersede_key(
+        out.explicit_thread_id, out.intent, out.background_auxiliary,
+        caller_explicit_max_tokens, out.max_new_tokens);
     const bool caller_explicit_top_k =
         body.contains("top_k") && !body.at("top_k").is_null();
     const bool has_tools_or_structured =
@@ -2321,6 +2315,14 @@ public:
                        OrderedJson{{"response", std::move(body)}});
   }
 
+  bool emit_cancelled(httplib::DataSink &sink) {
+    OrderedJson body = build_response_envelope(
+        response_id_, created_at_, req_, "cancelled", OrderedJson::array(),
+        OrderedJson(nullptr), OrderedJson(nullptr), OrderedJson(nullptr));
+    return write_event(sink, "response.cancelled",
+                       OrderedJson{{"response", std::move(body)}});
+  }
+
   [[nodiscard]] const std::string &reasoning_text() const noexcept {
     return reasoning_text_;
   }
@@ -2580,10 +2582,14 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
       extract_tool_param_types(prepared->tools.openai_tools);
   parser_opts.eager_tool_streaming = true;
 
+  const std::string response_id = generate_prefixed_id("resp");
+  const std::int64_t created_at = unix_timestamp_now();
+
   std::shared_ptr<RequestStream> stream_ptr;
   try {
     stream_ptr = std::make_shared<RequestStream>(
-        prepared->target->router->submit(std::move(submit_req)));
+        prepared->target->router->submit(std::move(submit_req),
+                                         prepared->supersede_key));
   } catch (const std::exception &err) {
     const std::string msg = err.what();
     if (msg.find("queue is full") != std::string::npos ||
@@ -2597,11 +2603,42 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
     return;
   }
 
-  const std::string response_id = generate_prefixed_id("resp");
-  const std::int64_t created_at = unix_timestamp_now();
+  auto api_cancelled = std::make_shared<std::atomic<bool>>(false);
+  {
+    InFlightEntry entry;
+    entry.stream = stream_ptr;
+    entry.created_at = created_at;
+    entry.initial_envelope = build_response_envelope(
+        response_id, created_at, *prepared, "in_progress",
+        OrderedJson::array(), OrderedJson(nullptr), OrderedJson(nullptr),
+        OrderedJson(nullptr));
+    entry.input_items = prepared->stored_input_items;
+    entry.store_enabled = prepared->store;
+    entry.root_session_id = prepared->root_session_id;
+    entry.explicit_thread_id = prepared->explicit_thread_id;
+    entry.session_id_hash = prepared->session_id_hash;
+    entry.stream_role = to_session_stream_role(prepared->intent.kind);
+    entry.model_id = prepared->target->id;
+    entry.prefix_env_hash = prepared->prefix_env_hash;
+    entry.preserve_thinking = prepared->preserve_thinking;
+    entry.api_cancelled = api_cancelled;
+    std::lock_guard lock(in_flight_mutex_);
+    in_flight_[response_id] = std::move(entry);
+  }
+
   attach_advisory_headers(res, *prepared);
 
   if (!prepared->stream) {
+    struct InFlightUnregisterGuard {
+      OpenAIResponsesHandler *self = nullptr;
+      std::string id;
+      ~InFlightUnregisterGuard() {
+        if (self != nullptr && !id.empty()) {
+          std::lock_guard lock(self->in_flight_mutex_);
+          self->in_flight_.erase(id);
+        }
+      }
+    } unregister_guard{this, response_id};
     OutputParser parser(std::move(parser_opts));
     std::string reasoning_acc;
     std::string content_acc;
@@ -2693,6 +2730,14 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
       return;
     }
     if (aborted) {
+      if (api_cancelled->load(std::memory_order_acquire)) {
+        OrderedJson cancelled_body = build_response_envelope(
+            response_id, created_at, *prepared, "cancelled",
+            OrderedJson::array(), OrderedJson(nullptr), OrderedJson(nullptr),
+            OrderedJson(nullptr));
+        write_json_response(res, 200, cancelled_body);
+        return;
+      }
       res.status = 499;
       return;
     }
@@ -2778,7 +2823,7 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
 
   res.set_chunked_content_provider(
       "text/event-stream; charset=utf-8",
-      [this, prepared, stream_ptr, graceful_stop,
+      [this, prepared, stream_ptr, graceful_stop, api_cancelled,
        parser_opts = std::move(parser_opts), response_id, created_at,
        send_keepalive, is_disc, on_disc,
        &req](std::size_t /*offset*/, httplib::DataSink &sink) mutable -> bool {
@@ -2896,13 +2941,18 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
         }
 
         if (aborted) {
+          graceful_stop->store(true, std::memory_order_release);
+          if (api_cancelled->load(std::memory_order_acquire)) {
+            (void)sse.emit_cancelled(sink);
+          }
           sink.done();
-          return false;
+          return true;
         }
         if (!backend_error.empty()) {
+          graceful_stop->store(true, std::memory_order_release);
           (void)sse.emit_failed(sink, backend_error);
           sink.done();
-          return false;
+          return true;
         }
 
         const OutputDelta tail = parser.finish();
@@ -2929,9 +2979,13 @@ void OpenAIResponsesHandler::handle_create(const httplib::Request &req,
                   sse.content_text(), tool_calls, call_ids, emitted_tokens);
             });
         sink.done();
-        return false;
+        return true;
       },
-      [stream_ptr, graceful_stop](bool /*success*/) {
+      [this, response_id, stream_ptr, graceful_stop](bool /*success*/) {
+        {
+          std::lock_guard lock(in_flight_mutex_);
+          in_flight_.erase(response_id);
+        }
         if (!graceful_stop->load(std::memory_order_acquire)) {
           stream_ptr->cancel();
         }
@@ -2962,20 +3016,102 @@ void OpenAIResponsesHandler::handle_input_tokens(const httplib::Request &req,
 void OpenAIResponsesHandler::handle_get(const httplib::Request & /*req*/,
                                         httplib::Response &res,
                                         const std::string &response_id) {
-  const auto rec = store_.get(response_id);
-  if (rec == nullptr) {
-    write_openai_error(res, 404, "Response '" + response_id + "' not found",
-                       "invalid_request_error", "response_not_found",
+  if (const auto rec = store_.get(response_id); rec != nullptr) {
+    write_json_response(res, 200, rec->response_body);
+    return;
+  }
+  {
+    std::lock_guard lock(in_flight_mutex_);
+    if (const auto it = in_flight_.find(response_id); it != in_flight_.end()) {
+      write_json_response(res, 200, it->second.initial_envelope);
+      return;
+    }
+  }
+  write_openai_error(res, 404, "Response '" + response_id + "' not found",
+                     "invalid_request_error", "response_not_found",
+                     "response_id");
+}
+
+void OpenAIResponsesHandler::handle_cancel(const httplib::Request & /*req*/,
+                                           httplib::Response &res,
+                                           const std::string &response_id) {
+  std::optional<InFlightEntry> active_entry;
+  {
+    std::lock_guard lock(in_flight_mutex_);
+    const auto it = in_flight_.find(response_id);
+    if (it != in_flight_.end()) {
+      active_entry = it->second;
+      if (it->second.api_cancelled) {
+        it->second.api_cancelled->store(true, std::memory_order_release);
+      }
+      in_flight_.erase(it);
+    }
+  }
+  if (active_entry.has_value()) {
+    if (auto sp = active_entry->stream.lock()) {
+      sp->cancel();
+    }
+    OrderedJson cancelled_body = active_entry->initial_envelope;
+    cancelled_body["status"] = "cancelled";
+    if (active_entry->store_enabled) {
+      StoredResponseRecord rec;
+      rec.id = response_id;
+      rec.root_session_id = active_entry->root_session_id;
+      rec.explicit_thread_id = active_entry->explicit_thread_id;
+      rec.session_id_hash = active_entry->session_id_hash;
+      rec.stream_role = active_entry->stream_role;
+      rec.model_id = active_entry->model_id;
+      rec.prefix_env_hash = active_entry->prefix_env_hash;
+      rec.preserve_thinking = active_entry->preserve_thinking;
+      rec.response_body = cancelled_body;
+      rec.input_items = active_entry->input_items;
+      rec.created_at = std::chrono::steady_clock::now();
+      store_.put(std::move(rec));
+    }
+    write_json_response(res, 200, cancelled_body);
+    return;
+  }
+
+  if (const auto rec = store_.get(response_id); rec != nullptr) {
+    if (rec->response_body.value("status", "") == "cancelled") {
+      write_json_response(res, 200, rec->response_body);
+      return;
+    }
+    write_openai_error(res, 400,
+                       "Cannot cancel a response with terminal status '" +
+                           rec->response_body.value("status", "completed") + "'",
+                       "invalid_request_error", "cannot_cancel_response",
                        "response_id");
     return;
   }
-  write_json_response(res, 200, rec->response_body);
+
+  write_openai_error(res, 404, "Response '" + response_id + "' not found",
+                     "invalid_request_error", "response_not_found",
+                     "response_id");
 }
 
 void OpenAIResponsesHandler::handle_delete(const httplib::Request & /*req*/,
                                            httplib::Response &res,
                                            const std::string &response_id) {
-  if (!store_.erase(response_id)) {
+  std::shared_ptr<RequestStream> active_stream;
+  bool found_in_flight = false;
+  {
+    std::lock_guard lock(in_flight_mutex_);
+    const auto it = in_flight_.find(response_id);
+    if (it != in_flight_.end()) {
+      found_in_flight = true;
+      if (it->second.api_cancelled) {
+        it->second.api_cancelled->store(true, std::memory_order_release);
+      }
+      active_stream = it->second.stream.lock();
+      in_flight_.erase(it);
+    }
+  }
+  if (active_stream != nullptr) {
+    active_stream->cancel();
+  }
+  const bool erased_stored = store_.erase(response_id);
+  if (!found_in_flight && !erased_stored) {
     write_openai_error(res, 404, "Response '" + response_id + "' not found",
                        "invalid_request_error", "response_not_found",
                        "response_id");
@@ -2991,12 +3127,25 @@ void OpenAIResponsesHandler::handle_delete(const httplib::Request & /*req*/,
 void OpenAIResponsesHandler::handle_input_items(
     const httplib::Request &req, httplib::Response &res,
     const std::string &response_id) {
-  const auto rec = store_.get(response_id);
-  if (rec == nullptr) {
-    write_openai_error(res, 404, "Response '" + response_id + "' not found",
-                       "invalid_request_error", "response_not_found",
-                       "response_id");
-    return;
+  std::vector<OrderedJson> items;
+  if (const auto rec = store_.get(response_id); rec != nullptr) {
+    items = rec->input_items;
+  } else {
+    bool found = false;
+    {
+      std::lock_guard lock(in_flight_mutex_);
+      if (const auto it = in_flight_.find(response_id);
+          it != in_flight_.end()) {
+        items = it->second.input_items;
+        found = true;
+      }
+    }
+    if (!found) {
+      write_openai_error(res, 404, "Response '" + response_id + "' not found",
+                         "invalid_request_error", "response_not_found",
+                         "response_id");
+      return;
+    }
   }
 
   std::size_t limit = 20U;
@@ -3026,7 +3175,6 @@ void OpenAIResponsesHandler::handle_input_items(
     }
   }
 
-  std::vector<OrderedJson> items = rec->input_items;
   if (order == "desc") {
     std::reverse(items.begin(), items.end());
   }

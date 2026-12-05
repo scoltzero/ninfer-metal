@@ -1511,43 +1511,32 @@ bool is_anthropic_web_search_request(const OrderedJson &body) {
   return false;
 }
 
+ClientSessionIdentity extract_session_identity(
+    const httplib::Request &req, const OrderedJson &body,
+    const OrderedJson &normalized_msgs,
+    RequestIntentKind kind = RequestIntentKind::MainInteractive) {
+  std::uint64_t fp = 0;
+  if (normalized_msgs.is_array()) {
+    for (const auto &m : normalized_msgs) {
+      if (m.is_object() && m.value("role", "") != "system") {
+        fp = hash_ordered_json_64(m);
+        break;
+      }
+    }
+  }
+  return resolve_client_session_identity(
+      [&req](std::string_view key) {
+        return req.get_header_value(std::string(key));
+      },
+      body, fp, kind);
+}
+
 std::string extract_explicit_session_id(
     const httplib::Request &req, const OrderedJson &body,
     const OrderedJson &normalized_msgs,
     RequestIntentKind kind = RequestIntentKind::MainInteractive) {
-  if (body.contains("prompt_cache_key") &&
-      body.at("prompt_cache_key").is_string()) {
-    const auto &s = body.at("prompt_cache_key").get_ref<const std::string &>();
-    if (!s.empty()) return s;
-  }
-  if (const auto h = req.get_header_value("X-Session-Id"); !h.empty()) {
-    return h;
-  }
-  if (const auto h = req.get_header_value("anthropic-session-id"); !h.empty()) {
-    return h;
-  }
-  if (body.contains("metadata") && body.at("metadata").is_object()) {
-    const auto &md = body.at("metadata");
-    if (md.contains("user_id") && md.at("user_id").is_string()) {
-      const auto &uid = md.at("user_id").get_ref<const std::string &>();
-      if (!uid.empty()) {
-        if (kind != RequestIntentKind::MainInteractive) {
-          return uid;
-        }
-        std::uint64_t fp = 0;
-        if (normalized_msgs.is_array()) {
-          for (const auto &m : normalized_msgs) {
-            if (m.is_object() && m.value("role", "") != "system") {
-              fp = hash_ordered_json_64(m);
-              break;
-            }
-          }
-        }
-        return uid + ":" + std::to_string(fp);
-      }
-    }
-  }
-  return {};
+  return extract_session_identity(req, body, normalized_msgs, kind)
+      .explicit_session_id;
 }
 
 bool is_fast_model_alias(std::string_view requested) {
@@ -2002,7 +1991,7 @@ struct ServeHttpServer::Impl {
   std::unique_ptr<OpenAIResponsesHandler> responses_handler_;
 
   static constexpr auto kDisconnectPollInterval =
-      std::chrono::milliseconds(150);
+      std::chrono::milliseconds(50);
 
   static bool is_request_disconnected(const httplib::Request &req) {
     return static_cast<bool>(req.is_connection_closed) &&
@@ -3857,6 +3846,11 @@ struct ServeHttpServer::Impl {
                   [this](const httplib::Request &req, httplib::Response &res) {
                     responses_handler_->handle_input_tokens(req, res);
                   });
+      server.Post(base + R"(/([^/]+)/cancel)",
+                  [this](const httplib::Request &req, httplib::Response &res) {
+                    responses_handler_->handle_cancel(req, res,
+                                                      req.matches[1].str());
+                  });
       server.Post(base,
                   [this](const httplib::Request &req, httplib::Response &res) {
                     responses_handler_->handle_create(req, res);
@@ -4883,6 +4877,7 @@ struct ServeHttpServer::Impl {
     OutputParserOptions parser_opts;
     StructuredOutputRequest so_req;
     RequestIntentProfile intent;
+    std::string supersede_key;
 
     try {
       stream = parse_stream_flag(body);
@@ -5028,12 +5023,12 @@ struct ServeHttpServer::Impl {
         body.erase("thinking_budget");
       }
 
-      const std::string explicit_session = extract_explicit_session_id(
-          req, body, normalized_msgs, intent.kind);
+      const ClientSessionIdentity sid_info =
+          extract_session_identity(req, body, normalized_msgs, intent.kind);
       prompt_plan = prompt_prep_cache_.prepare_chat_prompt(
           target->id, *target->chat_template, *target->tokenizer,
           normalized_msgs, tools, extra_kwargs, {}, /*tools_pinned=*/false,
-          /*system_pinned=*/false, explicit_session,
+          /*system_pinned=*/false, sid_info.explicit_session_id,
           [&req]() { return is_request_disconnected(req); }, intent.kind);
       if (!prompt_plan.prompt_tokens || prompt_plan.prompt_tokens->empty()) {
         throw std::invalid_argument("rendered prompt produced zero tokens");
@@ -5052,6 +5047,9 @@ struct ServeHttpServer::Impl {
           body, normalized_msgs, tools, *target, chat_thinking_caps,
           effective_effort, synthesized_budget, max_new_tokens,
           max_tok_res.clamped, sampling.explicit_seed, prompt_plan);
+      supersede_key = build_turn_supersede_key(
+          sid_info.explicit_thread_id, intent, sid_info.background_auxiliary,
+          caller_explicit_max_tokens, max_new_tokens);
       const bool caller_explicit_top_k =
           body.contains("top_k") && !body.at("top_k").is_null();
       const bool has_tools_or_structured =
@@ -5124,7 +5122,8 @@ struct ServeHttpServer::Impl {
     std::shared_ptr<RequestStream> req_stream;
     try {
       req_stream = std::make_shared<RequestStream>(
-          target->router->submit(std::move(submit_req)));
+          target->router->submit(std::move(submit_req),
+                                 std::move(supersede_key)));
     } catch (const std::invalid_argument &err) {
       write_openai_error(res, 400, err.what(), "invalid_request_error");
       return;
@@ -5994,6 +5993,7 @@ struct ServeHttpServer::Impl {
     std::optional<std::int32_t> synthesized_budget;
     std::string effective_effort;
     RequestIntentProfile intent;
+    ClientSessionIdentity session_identity;
     PreparedPromptPlan prompt_plan;
     bool disconnected_pre_render = false;
   };
@@ -6075,13 +6075,13 @@ struct ServeHttpServer::Impl {
       body.erase("thinking_budget");
     }
 
-    const std::string explicit_session = extract_explicit_session_id(
+    out.session_identity = extract_session_identity(
         req, body, out.converted.messages, out.intent.kind);
     out.prompt_plan = prompt_prep_cache_.prepare_chat_prompt(
         target.id, *target.chat_template, *target.tokenizer,
         out.converted.messages, out.tools, out.extra_kwargs,
         out.converted.cache_control_msg_indices, out.tools_pinned,
-        out.converted.system_pinned, explicit_session,
+        out.converted.system_pinned, out.session_identity.explicit_session_id,
         [&req]() { return is_request_disconnected(req); }, out.intent.kind);
     return out;
   }
@@ -6183,6 +6183,7 @@ struct ServeHttpServer::Impl {
     OutputParserOptions parser_opts;
     StructuredOutputRequest so_req;
     RequestIntentProfile intent;
+    std::string supersede_key;
 
     try {
       auto prepared = prepare_anthropic_messages_plan(req, res, body, *target,
@@ -6231,6 +6232,10 @@ struct ServeHttpServer::Impl {
           prepared.thinking_caps, prepared.effective_effort,
           prepared.synthesized_budget, max_new_tokens, max_tok_res.clamped,
           sampling.explicit_seed, prompt_plan);
+      supersede_key = build_turn_supersede_key(
+          prepared.session_identity.explicit_thread_id, intent,
+          prepared.session_identity.background_auxiliary,
+          prepared.caller_explicit_max_tokens, max_new_tokens);
       const bool caller_explicit_top_k =
           body.contains("top_k") && !body.at("top_k").is_null();
       const bool has_tools_or_structured =
@@ -6326,7 +6331,8 @@ struct ServeHttpServer::Impl {
     std::shared_ptr<RequestStream> req_stream;
     try {
       req_stream = std::make_shared<RequestStream>(
-          target->router->submit(std::move(submit_req)));
+          target->router->submit(std::move(submit_req),
+                                 std::move(supersede_key)));
     } catch (const std::invalid_argument &err) {
       write_anthropic_error(res, 400, "invalid_request_error", err.what());
       return;

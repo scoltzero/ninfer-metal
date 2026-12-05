@@ -8362,6 +8362,324 @@ void test_stage1_intent_session_and_auto_anchor_e2e() {
   cleanup();
 }
 
+void test_subagent_turn_supersede_and_responses_cancel_e2e() {
+  const auto assets = build_synthetic_assets();
+
+  ServeConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.model_id = "supersede-model";
+  config.max_concurrency = 2;
+  config.max_context = 4096;
+
+  LoadOptions load_opts;
+  load_opts.max_concurrency = 2;
+  load_opts.max_context = 4096;
+
+  FakeBackendOptions fake_opts;
+  fake_opts.event_batch_size = 1;
+  fake_opts.step_delay_us = 25'000; // 25ms/token -> 200 tokens = 5.0s if not cancelled
+  fake_opts.vocab_size = assets.vocab_size;
+
+  std::shared_ptr<Engine> engine(Engine::create_fake(load_opts, fake_opts));
+  auto router = std::make_shared<EngineRouter>(engine, assets.eos_ids);
+  ServeHttpServer server(config, router, assets.tokenizer, assets.chat_template);
+  const int port = server.bind();
+  check(port > 0, "supersede e2e bind failed");
+
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) {
+      server_thread.join();
+    }
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(10, 0);
+
+    // 1. Codex subagent Turn 1 stays connected (simulating detached process_sse
+    //    holding TCP open), then Turn 2 arrives on the same threadId: Turn 1 must
+    //    be immediately hard-aborted with zero zombie concurrency leak.
+    std::atomic<bool> turn1_started{false};
+    std::atomic<bool> turn1_finished{false};
+    std::string turn1_sse;
+    std::thread t_turn1([&] {
+      httplib::Client c1("127.0.0.1", port);
+      c1.set_read_timeout(10, 0);
+      httplib::Request req;
+      req.method = "POST";
+      req.path = "/v1/responses";
+      req.headers = {
+          {"Content-Type", "application/json"},
+          {"session_id", "subagent-thread-alpha"},
+          {"x-codex-parent-thread-id", "parent-thread-root"},
+          {"x-openai-subagent", "collab_spawn"},
+          {"x-codex-turn-metadata",
+           R"({"threadId":"subagent-thread-alpha","turnId":"turn-1"})"},
+      };
+      req.body = Json{
+          {"model", "supersede-model"},
+          {"input", "Long subagent investigation turn 1"},
+          {"max_output_tokens", 200},
+          {"stream", true},
+      }
+                     .dump();
+      req.content_receiver = [&](const char *data, std::size_t len,
+                                 std::uint64_t, std::uint64_t) {
+        turn1_sse.append(data, len);
+        if (turn1_sse.find("response.created") != std::string::npos) {
+          turn1_started.store(true, std::memory_order_release);
+        }
+        return true; // Intentionally keep TCP socket open!
+      };
+      httplib::Response res;
+      httplib::Error err = httplib::Error::Success;
+      (void)c1.send(req, res, err);
+      turn1_finished.store(true, std::memory_order_release);
+    });
+
+    for (int i = 0; i < 100 && !turn1_started.load(std::memory_order_acquire);
+         ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(turn1_started.load(std::memory_order_acquire),
+          "subagent turn 1 must start streaming");
+
+    const auto t2_begin = std::chrono::steady_clock::now();
+    httplib::Headers turn2_headers = {
+        {"session_id", "subagent-thread-alpha"},
+        {"x-codex-parent-thread-id", "parent-thread-root"},
+        {"x-openai-subagent", "collab_spawn"},
+        {"x-codex-turn-metadata",
+         R"({"threadId":"subagent-thread-alpha","turnId":"turn-2"})"},
+    };
+    auto r_turn2 = client.Post(
+        "/v1/responses", turn2_headers,
+        Json{
+            {"model", "supersede-model"},
+            {"input", "Redirected subagent turn 2"},
+            {"max_output_tokens", 4},
+            {"stream", false},
+        }
+            .dump(),
+        "application/json");
+    const auto t2_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t2_begin)
+                           .count();
+    t_turn1.join();
+
+    check(r_turn2 && r_turn2->status == 200,
+          "superseded subagent turn 2 must return HTTP 200");
+    check(t2_ms < 1500,
+          "turn 2 must preempt 5.0s turn 1 immediately rather than waiting");
+    check(turn1_sse.find("response.completed") == std::string::npos,
+          "preempted turn 1 must abort before response.completed");
+    check(router->active_requests() == 0U &&
+              router->metrics_snapshot().requests_cancelled >= 1U,
+          "preempted subagent turn must release active_requests cleanly");
+
+    // 2. Background compaction (x-openai-subagent: compact) on the same session_id
+    //    must NOT cancel the active interactive turn (and vice versa).
+    std::atomic<bool> main_started{false};
+    int main_status = 0;
+    std::string main_sse;
+    std::thread t_main([&] {
+      httplib::Client cm("127.0.0.1", port);
+      cm.set_read_timeout(10, 0);
+      httplib::Request req;
+      req.method = "POST";
+      req.path = "/v1/responses";
+      req.headers = {
+          {"Content-Type", "application/json"},
+          {"session_id", "shared-main-thread"},
+      };
+      req.body = Json{
+          {"model", "supersede-model"},
+          {"input", "Interactive work"},
+          {"max_output_tokens", 20},
+          {"stream", true},
+      }
+                     .dump();
+      req.content_receiver = [&](const char *data, std::size_t len,
+                                 std::uint64_t, std::uint64_t) {
+        main_sse.append(data, len);
+        if (main_sse.find("response.created") != std::string::npos) {
+          main_started.store(true, std::memory_order_release);
+        }
+        return true;
+      };
+      httplib::Response res;
+      httplib::Error err = httplib::Error::Success;
+      if (cm.send(req, res, err)) {
+        main_status = res.status;
+      }
+    });
+
+    for (int i = 0; i < 100 && !main_started.load(std::memory_order_acquire);
+         ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    httplib::Headers compact_headers = {
+        {"session_id", "shared-main-thread"},
+        {"x-openai-subagent", "compact"},
+    };
+    auto r_compact = client.Post(
+        "/v1/responses", compact_headers,
+        Json{
+            {"model", "supersede-model"},
+            {"input", "Compact history"},
+            {"max_output_tokens", 3},
+            {"stream", false},
+        }
+            .dump(),
+        "application/json");
+    t_main.join();
+    check(r_compact && r_compact->status == 200,
+          "background compact subagent call must succeed");
+    check(main_status == 200 &&
+              main_sse.find("response.completed") != std::string::npos,
+          "background compact subagent must not cancel active interactive turn");
+
+    // 3. In-flight GET /v1/responses/{id}, POST /v1/responses/{id}/cancel,
+    //    and active DELETE /v1/responses/{id}.
+    std::mutex rid_mu;
+    std::string active_rid;
+    std::string cancel_sse;
+    std::thread t_cancellable([&] {
+      httplib::Client cc("127.0.0.1", port);
+      cc.set_read_timeout(10, 0);
+      httplib::Request req;
+      req.method = "POST";
+      req.path = "/v1/responses";
+      req.headers = {{"Content-Type", "application/json"}};
+      req.body = Json{
+          {"model", "supersede-model"},
+          {"input", "Cancel me via POST /cancel"},
+          {"max_output_tokens", 200},
+          {"stream", true},
+      }
+                     .dump();
+      req.content_receiver = [&](const char *data, std::size_t len,
+                                 std::uint64_t, std::uint64_t) {
+        cancel_sse.append(data, len);
+        std::lock_guard lk(rid_mu);
+        if (active_rid.empty()) {
+          const auto pos = cancel_sse.find("\"id\":\"resp_");
+          if (pos != std::string::npos) {
+            const auto start = pos + 6U;
+            const auto end = cancel_sse.find('"', start);
+            if (end != std::string::npos) {
+              active_rid = cancel_sse.substr(start, end - start);
+            }
+          }
+        }
+        return true;
+      };
+      httplib::Response res;
+      httplib::Error err = httplib::Error::Success;
+      (void)cc.send(req, res, err);
+    });
+
+    std::string rid_copy;
+    for (int i = 0; i < 100; ++i) {
+      {
+        std::lock_guard lk(rid_mu);
+        rid_copy = active_rid;
+      }
+      if (!rid_copy.empty()) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(!rid_copy.empty(), "must capture in-flight response_id from SSE");
+
+    auto r_inprog = client.Get("/v1/responses/" + rid_copy);
+    check(r_inprog && r_inprog->status == 200 &&
+              Json::parse(r_inprog->body).value("status", "") == "in_progress",
+          "GET /v1/responses/{id} must report in_progress while running");
+
+    auto r_cancel =
+        client.Post("/v1/responses/" + rid_copy + "/cancel", "", "application/json");
+    t_cancellable.join();
+    check(r_cancel && r_cancel->status == 200 &&
+              Json::parse(r_cancel->body).value("status", "") == "cancelled",
+          "POST /v1/responses/{id}/cancel must return status=cancelled");
+    check(cancel_sse.find("response.cancelled") != std::string::npos,
+          "cancelled SSE stream must emit response.cancelled before closing");
+
+    auto r_after_cancel = client.Get("/v1/responses/" + rid_copy);
+    check(r_after_cancel && r_after_cancel->status == 200 &&
+              Json::parse(r_after_cancel->body).value("status", "") ==
+                  "cancelled",
+          "cancelled response must remain retrievable as cancelled");
+
+    // Active DELETE /v1/responses/{id} must also abort in-flight generation.
+    std::string active_rid2;
+    std::string del_sse;
+    std::thread t_deletable([&] {
+      httplib::Client cd("127.0.0.1", port);
+      cd.set_read_timeout(10, 0);
+      httplib::Request req;
+      req.method = "POST";
+      req.path = "/v1/responses";
+      req.headers = {{"Content-Type", "application/json"}};
+      req.body = Json{
+          {"model", "supersede-model"},
+          {"input", "Delete me while in flight"},
+          {"max_output_tokens", 200},
+          {"stream", true},
+      }
+                     .dump();
+      req.content_receiver = [&](const char *data, std::size_t len,
+                                 std::uint64_t, std::uint64_t) {
+        del_sse.append(data, len);
+        std::lock_guard lk(rid_mu);
+        if (active_rid2.empty()) {
+          const auto pos = del_sse.find("\"id\":\"resp_");
+          if (pos != std::string::npos) {
+            const auto start = pos + 6U;
+            const auto end = del_sse.find('"', start);
+            if (end != std::string::npos) {
+              active_rid2 = del_sse.substr(start, end - start);
+            }
+          }
+        }
+        return true;
+      };
+      httplib::Response res;
+      httplib::Error err = httplib::Error::Success;
+      (void)cd.send(req, res, err);
+    });
+
+    std::string rid2_copy;
+    for (int i = 0; i < 100; ++i) {
+      {
+        std::lock_guard lk(rid_mu);
+        rid2_copy = active_rid2;
+      }
+      if (!rid2_copy.empty()) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(!rid2_copy.empty(), "must capture second in-flight response_id");
+
+    auto r_del = client.Delete("/v1/responses/" + rid2_copy);
+    t_deletable.join();
+    check(r_del && r_del->status == 200 &&
+              Json::parse(r_del->body).value("deleted", false),
+          "DELETE /v1/responses/{id} on active stream must succeed");
+    check(router->active_requests() == 0U,
+          "active_requests must return to 0 after cancel & delete");
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -8431,6 +8749,10 @@ int main(int argc, char **argv) {
                  "header/<total_tokens> stripping, count_tokens parity, "
                  "multi-stream session isolation & template-agnostic auto "
                  "SharedPinned anchor\n";
+
+    test_subagent_turn_supersede_and_responses_cancel_e2e();
+    std::cout << "[serve_e2e] PASS: Codex subagent same-thread turn supersede, "
+                 "compact coexistence & /v1/responses in-flight GET/cancel/DELETE\n";
 
     test_streaming_backend_failure_sse();
     std::cout << "[serve_e2e] PASS: Streaming SSE backend failure error events "

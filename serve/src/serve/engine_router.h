@@ -105,7 +105,8 @@ public:
   EngineRouter(const EngineRouter &) = delete;
   EngineRouter &operator=(const EngineRouter &) = delete;
 
-  [[nodiscard]] RequestStream submit(SubmitRequest request);
+  [[nodiscard]] RequestStream submit(SubmitRequest request,
+                                     std::string supersede_key = {});
   bool cancel(std::uint64_t request_id);
   bool stop_generation(std::uint64_t request_id);
   void stop();

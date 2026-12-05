@@ -44,6 +44,7 @@ struct RequestStream::State {
   std::vector<std::vector<std::int32_t>> stop_token_seqs;
   std::size_t max_stop_len = 0;
   std::vector<std::int32_t> pending_tokens;
+  std::string supersede_key;
 };
 
 RequestStream::RequestStream(EngineRouter *router, std::uint64_t request_id,
@@ -179,9 +180,46 @@ void EngineRouter::notify_activity_changed() {
   }
 }
 
-RequestStream EngineRouter::submit(SubmitRequest request) {
+RequestStream EngineRouter::submit(SubmitRequest request,
+                                   std::string supersede_key) {
   if (stopping_.load(std::memory_order_acquire)) {
     throw std::runtime_error("server is shutting down");
+  }
+
+  // Preempt any still-running or queued turn belonging to the exact same
+  // explicit client thread/subagent before admitting its replacement turn,
+  // waiting briefly for the backend to release its concurrency & warm KV slot.
+  if (!supersede_key.empty()) {
+    std::vector<std::pair<std::uint64_t, std::shared_ptr<RequestStream::State>>>
+        predecessors;
+    {
+      std::lock_guard lock(streams_mutex_);
+      for (const auto &[existing_id, existing_state] : streams_) {
+        if (existing_state != nullptr &&
+            existing_state->supersede_key == supersede_key) {
+          predecessors.emplace_back(existing_id, existing_state);
+        }
+      }
+    }
+    for (const auto &[old_id, old_state] : predecessors) {
+      bool should_cancel = false;
+      {
+        std::lock_guard slock(old_state->mutex);
+        should_cancel = !old_state->closed;
+      }
+      if (should_cancel) {
+        (void)backend_->cancel(old_id);
+      }
+    }
+    for (const auto &[old_id, old_state] : predecessors) {
+      (void)old_id;
+      std::unique_lock slock(old_state->mutex);
+      old_state->cv.wait_for(
+          slock, std::chrono::milliseconds(500), [&] {
+            return old_state->closed ||
+                   stopping_.load(std::memory_order_acquire);
+          });
+    }
   }
 
   // Merge model EOS token IDs into stop_token_seqs (deduplicated).
@@ -203,6 +241,7 @@ RequestStream EngineRouter::submit(SubmitRequest request) {
   const std::uint64_t prompt_count = request.prompt_tokens.size();
   state->prompt_tokens = prompt_count;
   state->submit_time = std::chrono::steady_clock::now();
+  state->supersede_key = std::move(supersede_key);
 
   std::uint64_t request_id = 0;
   {

@@ -633,4 +633,142 @@ void append_best_effort_json_hint(OrderedJson &messages, bool best_effort_json,
   }
 }
 
+ClientSessionIdentity resolve_client_session_identity(
+    const HeaderValueLookupFn &get_header, const OrderedJson &body,
+    std::uint64_t first_non_system_msg_fp, RequestIntentKind intent_kind) {
+  ClientSessionIdentity out;
+
+  auto lookup = [&](std::string_view key) -> std::string {
+    if (!get_header) {
+      return {};
+    }
+    const std::string raw = get_header(key);
+    const std::string_view trimmed = trim_ascii_sv(raw);
+    return std::string(trimmed);
+  };
+
+  if (!lookup("x-codex-guardian").empty()) {
+    out.background_auxiliary = true;
+  } else {
+    const std::string subagent = lookup("x-openai-subagent");
+    if (!subagent.empty()) {
+      std::string lowered;
+      lowered.reserve(subagent.size());
+      for (const char c : subagent) {
+        lowered.push_back(to_lower_char(c));
+      }
+      if (lowered == "compact" || lowered == "memory_consolidation" ||
+          lowered == "guardian") {
+        out.background_auxiliary = true;
+      }
+    }
+  }
+
+  std::string codex_thread_id;
+  if (const std::string meta_hdr = lookup("x-codex-turn-metadata");
+      !meta_hdr.empty()) {
+    const nlohmann::json parsed =
+        nlohmann::json::parse(meta_hdr, nullptr, /*allow_exceptions=*/false);
+    if (parsed.is_object()) {
+      if (const auto it = parsed.find("threadId");
+          it != parsed.end() && it->is_string()) {
+        codex_thread_id =
+            std::string(trim_ascii_sv(it->get_ref<const std::string &>()));
+      } else if (const auto it2 = parsed.find("thread_id");
+                 it2 != parsed.end() && it2->is_string()) {
+        codex_thread_id =
+            std::string(trim_ascii_sv(it2->get_ref<const std::string &>()));
+      }
+    }
+  }
+
+  std::string prompt_cache_key;
+  if (body.is_object() && body.contains("prompt_cache_key") &&
+      body.at("prompt_cache_key").is_string()) {
+    prompt_cache_key = std::string(
+        trim_ascii_sv(body.at("prompt_cache_key").get_ref<const std::string &>()));
+  }
+
+  std::string header_thread_id;
+  for (std::string_view hname :
+       {"session_id", "X-Session-Id", "conversation_id", "X-Conversation-Id"}) {
+    header_thread_id = lookup(hname);
+    if (!header_thread_id.empty()) {
+      break;
+    }
+  }
+
+  // Session affinity keeps prompt_cache_key priority when explicitly supplied,
+  // while falling back cleanly to Codex/OpenAI thread & session headers.
+  if (!prompt_cache_key.empty()) {
+    out.explicit_session_id = prompt_cache_key;
+  } else if (!codex_thread_id.empty()) {
+    out.explicit_session_id = codex_thread_id;
+  } else if (!header_thread_id.empty()) {
+    out.explicit_session_id = header_thread_id;
+  }
+
+  // Most specific per-thread UUID wins for turn preemption.
+  if (!codex_thread_id.empty()) {
+    out.explicit_thread_id = std::move(codex_thread_id);
+  } else if (!prompt_cache_key.empty()) {
+    out.explicit_thread_id = std::move(prompt_cache_key);
+  } else if (!header_thread_id.empty()) {
+    out.explicit_thread_id = std::move(header_thread_id);
+  }
+
+  if (!out.explicit_session_id.empty()) {
+    return out;
+  }
+
+  if (const std::string anth_sid = lookup("anthropic-session-id");
+      !anth_sid.empty()) {
+    out.explicit_session_id = anth_sid;
+    return out;
+  }
+
+  if (body.is_object() && body.contains("metadata") &&
+      body.at("metadata").is_object()) {
+    const auto &md = body.at("metadata");
+    if (md.contains("user_id") && md.at("user_id").is_string()) {
+      const std::string uid(
+          trim_ascii_sv(md.at("user_id").get_ref<const std::string &>()));
+      if (!uid.empty()) {
+        if (intent_kind != RequestIntentKind::MainInteractive) {
+          out.explicit_session_id = uid;
+        } else {
+          out.explicit_session_id =
+              uid + ":" + std::to_string(first_non_system_msg_fp);
+        }
+        return out;
+      }
+    }
+  }
+
+  return out;
+}
+
+std::string build_turn_supersede_key(
+    std::string_view explicit_thread_id, const RequestIntentProfile &intent,
+    bool background_auxiliary, bool caller_explicit_max_tokens,
+    std::int32_t max_new_tokens) {
+  if (explicit_thread_id.empty() || background_auxiliary ||
+      intent.kind == RequestIntentKind::StructuredClassifier ||
+      intent.auto_mode_classifier) {
+    return {};
+  }
+  // Small explicit max_tokens helper requests (e.g. title/summary generators)
+  // may run concurrently alongside an active interactive turn.
+  if (caller_explicit_max_tokens && max_new_tokens > 0 &&
+      max_new_tokens <= 4096 &&
+      intent.kind == RequestIntentKind::BoundedAuxiliary) {
+    return {};
+  }
+  std::string key;
+  key.reserve(7U + explicit_thread_id.size());
+  key.append("thread:");
+  key.append(explicit_thread_id);
+  return key;
+}
+
 } // namespace omlx::m5::serve

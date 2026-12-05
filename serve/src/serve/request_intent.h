@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -157,5 +158,36 @@ void finalize_request_intent_postrender(
 // trailing user message, supporting null, string, and array content formats.
 void append_best_effort_json_hint(OrderedJson &messages, bool best_effort_json,
                                   std::string_view schema_hint);
+
+struct ClientSessionIdentity {
+  // Explicit session affinity string passed to PromptPreparationCache (e.g.
+  // threadId, prompt_cache_key, session_id, X-Session-Id, anthropic-session-id,
+  // or metadata.user_id[:fp]).
+  std::string explicit_session_id;
+  // Raw explicit per-thread ID (only set for dedicated per-thread identifiers
+  // such as x-codex-turn-metadata.threadId, prompt_cache_key, session_id,
+  // X-Session-Id, conversation_id, X-Conversation-Id).
+  std::string explicit_thread_id;
+  // True when request headers mark a background auxiliary/compaction/guardian
+  // request that runs concurrently alongside the thread's interactive turn.
+  bool background_auxiliary = false;
+};
+
+using HeaderValueLookupFn = std::function<std::string(std::string_view)>;
+
+// Unified harness-agnostic session & thread identity extractor shared across
+// /v1/responses, /v1/chat/completions, and /v1/messages.
+[[nodiscard]] ClientSessionIdentity resolve_client_session_identity(
+    const HeaderValueLookupFn &get_header, const OrderedJson &body,
+    std::uint64_t first_non_system_msg_fp, RequestIntentKind intent_kind);
+
+// Computes the EngineRouter turn-supersede key when a sequential interactive
+// thread starts a new turn; returns empty string for background classifiers,
+// compactions, bounded small-token helpers, or requests without an explicit
+// per-thread identifier.
+[[nodiscard]] std::string build_turn_supersede_key(
+    std::string_view explicit_thread_id, const RequestIntentProfile &intent,
+    bool background_auxiliary, bool caller_explicit_max_tokens,
+    std::int32_t max_new_tokens);
 
 } // namespace omlx::m5::serve

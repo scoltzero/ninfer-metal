@@ -651,6 +651,26 @@ private:
     };
     for (;;) {
       process_pending_trims();
+      // Step 0: Reap hard-aborted tasks in `ready` before admitting queued
+      // requests so superseded/cancelled turns immediately free their physical
+      // KV/GDN slot and concurrency budget instead of overlapping with their
+      // replacement turn.
+      for (std::size_t idx = 0, n = ready.size(); idx < n; ++idx) {
+        auto current = std::move(ready.front());
+        ready.pop_front();
+        if (current.item.cancelled->load(std::memory_order_acquire)) {
+          maybe_emit_started_event(current.item, *current.task);
+          detail::ExecutionResult aborted_res{
+              .kind = EventKind::aborted,
+              .finish_reason = "cancelled",
+              .request_stats = current.task->request_stats(),
+          };
+          current.task.reset();
+          finish_request(current.item, aborted_res);
+        } else {
+          ready.push_back(std::move(current));
+        }
+      }
       while (ready.size() < std::size_t(load_options_.max_concurrency)) {
         RequestItem item;
         {

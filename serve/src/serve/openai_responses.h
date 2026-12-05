@@ -7,9 +7,13 @@
 
 #include <cpp-httplib/httplib.h>
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace omlx::m5::serve {
 
@@ -52,6 +56,10 @@ public:
   void handle_get(const httplib::Request &req, httplib::Response &res,
                   const std::string &response_id);
 
+  // POST /v1/responses/{id}/cancel
+  void handle_cancel(const httplib::Request &req, httplib::Response &res,
+                     const std::string &response_id);
+
   // DELETE /v1/responses/{id}
   void handle_delete(const httplib::Request &req, httplib::Response &res,
                      const std::string &response_id);
@@ -61,11 +69,29 @@ public:
                           const std::string &response_id);
 
 private:
+  struct InFlightEntry {
+    std::weak_ptr<RequestStream> stream;
+    std::int64_t created_at = 0;
+    OrderedJson initial_envelope;
+    std::vector<OrderedJson> input_items;
+    bool store_enabled = true;
+    std::string root_session_id;
+    std::string explicit_thread_id;
+    std::uint64_t session_id_hash = 0;
+    SessionStreamRole stream_role = SessionStreamRole::MainInteractive;
+    std::string model_id;
+    std::uint64_t prefix_env_hash = 0;
+    bool preserve_thinking = true;
+    std::shared_ptr<std::atomic<bool>> api_cancelled;
+  };
+
   const ServeConfig &config_;
   MultiModelHost &host_;
   ResponsesStore &store_;
   PromptPreparationCache &prep_cache_;
   OpenAIResponsesCallbacks callbacks_;
+  mutable std::mutex in_flight_mutex_;
+  std::unordered_map<std::string, InFlightEntry> in_flight_;
 };
 
 } // namespace omlx::m5::serve
