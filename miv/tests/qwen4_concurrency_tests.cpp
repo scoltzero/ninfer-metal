@@ -159,8 +159,9 @@ void test_delegated_prefill_and_packed_batch_gate(
       .contract = SamplingContract::PositionCoupledV1,
   };
 
-  // 1. Multi-token non-verify packed TTFT prefill and non-resident (mmap) PLE
-  // must reject cleanly with invalid_argument, while resident PLE B=2 AR works.
+  // 1. Multi-token non-verify packed TTFT prefill works on resident PLE within
+  // per-slot (<= 16 secondary) and packed (<= 24 total) workspace caps, while
+  // over-cap slices or non-resident (mmap) PLE reject cleanly.
   {
     const std::array<std::uint32_t, 4> s0_pf{1U, 2U, 3U, 4U};
     const std::array<std::uint32_t, 4> s1_pf{5U, 6U, 8U, 9U};
@@ -176,14 +177,73 @@ void test_delegated_prefill_and_packed_batch_gate(
          .sampling = samp,
          .verify = false},
     }};
-    bool caught_pf = false;
-    try {
-      (void)primary.run_packed_batch(pf_slices, true, true);
-    } catch (const std::invalid_argument &) {
-      caught_pf = true;
+    if (std::string_view(ple_mode) == "mmap") {
+      bool caught_pf = false;
+      try {
+        (void)primary.run_packed_batch(pf_slices, true, true);
+      } catch (const std::invalid_argument &) {
+        caught_pf = true;
+      }
+      require(caught_pf, "mmap PLE multi-token run_packed_batch on qwen4_exp "
+                         "must throw std::invalid_argument");
+    } else {
+      const auto pf_res = primary.run_packed_batch_and_sample(pf_slices, true);
+      require(pf_res.slot_results.size() == 2U &&
+                  pf_res.sampling_host_read_bytes == 16U,
+              "resident PLE B=2 packed TTFT run_packed_batch_and_sample failed");
+      primary.reset();
+      secondary.reset();
+
+      const std::array<std::uint32_t, 17> s1_over_slot{
+          1U, 2U, 3U, 4U, 5U, 6U, 8U, 9U, 1U, 2U, 3U, 4U, 5U, 6U, 8U, 9U, 1U};
+      const std::array<PackedSlotSlice, 2> over_slot_slices{{
+          {.slot_program = &primary,
+           .slot_index = 0U,
+           .tokens = s0_pf,
+           .sampling = samp,
+           .verify = false},
+          {.slot_program = &secondary,
+           .slot_index = 1U,
+           .tokens = s1_over_slot,
+           .sampling = samp,
+           .verify = false},
+      }};
+      bool caught_over_slot = false;
+      try {
+        (void)primary.run_packed_batch(over_slot_slices, true, true);
+      } catch (const std::invalid_argument &) {
+        caught_over_slot = true;
+      }
+      require(caught_over_slot,
+              "secondary slice > 16 rows must throw std::invalid_argument");
+
+      const std::array<std::uint32_t, 16> s0_16{
+          1U, 2U, 3U, 4U, 5U, 6U, 8U, 9U, 1U, 2U, 3U, 4U, 5U, 6U, 8U, 9U};
+      const std::array<std::uint32_t, 9> s1_9{1U, 2U, 3U, 4U, 5U,
+                                              6U, 8U, 9U, 1U};
+      const std::array<PackedSlotSlice, 2> over_tot_slices{{
+          {.slot_program = &primary,
+           .slot_index = 0U,
+           .tokens = s0_16,
+           .sampling = samp,
+           .verify = false},
+          {.slot_program = &secondary,
+           .slot_index = 1U,
+           .tokens = s1_9,
+           .sampling = samp,
+           .verify = false},
+      }};
+      bool caught_over_tot = false;
+      try {
+        (void)primary.run_packed_batch(over_tot_slices, true, true);
+      } catch (const std::out_of_range &) {
+        caught_over_tot = true;
+      }
+      require(caught_over_tot,
+              "packed prefill total_m > 24 must throw std::out_of_range");
+      primary.reset();
+      secondary.reset();
     }
-    require(caught_pf, "multi-token non-verify run_packed_batch on qwen4_exp "
-                       "must throw std::invalid_argument");
 
     const std::array<std::uint32_t, 1> s0_ar{1U};
     const std::array<std::uint32_t, 1> s1_ar{5U};

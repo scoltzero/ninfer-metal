@@ -991,3 +991,72 @@ kernel void qwen4_shared_combine(device const bfloat *experts,
   out[i] =
       bfloat(float(bfloat(sum)) + float(bfloat(float(g) * float(shared_y[i]))));
 }
+
+// Single-pass 0-ULP fused expert route-score weighting + top-k reduction +
+// gated shared-expert combine (eliminates 2x [T, top_k, H] DRAM round-trip).
+kernel void qwen4_weighted_shared_combine(device const bfloat *experts,
+                                          device const bfloat *scores,
+                                          device const bfloat *shared_y,
+                                          device const bfloat *shared_gate,
+                                          device bfloat *out, constant uint4 &p,
+                                          uint i [[thread_position_in_grid]]) {
+  if ((p.z & 3u) == 0u) {
+    const uint h4 = p.z >> 2u;
+    if (i >= p.x * h4)
+      return;
+    const uint t = i / h4, j4 = i % h4;
+    float4 sum = float4(0.0f);
+    const device bfloat4 *exp4 = reinterpret_cast<const device bfloat4 *>(experts);
+    for (uint k = 0; k < p.y; ++k) {
+      const float sc = float(scores[ulong(t) * p.y + k]);
+      const bfloat4 ev = exp4[(ulong(t) * p.y + k) * h4 + j4];
+      sum += float4(bfloat4(float4(ev) * sc));
+    }
+    const float g = float(bfloat(1.f / (1.f + exp(-float(shared_gate[t])))));
+    const bfloat4 sv = reinterpret_cast<const device bfloat4 *>(shared_y)[i];
+    reinterpret_cast<device bfloat4 *>(out)[i] =
+        bfloat4(float4(bfloat4(sum)) + float4(bfloat4(float4(sv) * g)));
+    return;
+  }
+  if (i >= p.x * p.z)
+    return;
+  uint t = i / p.z, j = i % p.z;
+  float sum = 0;
+  for (uint k = 0; k < p.y; ++k) {
+    const float sc = float(scores[ulong(t) * p.y + k]);
+    sum += float(bfloat(float(experts[(ulong(t) * p.y + k) * p.z + j]) * sc));
+  }
+  bfloat g = bfloat(1.f / (1.f + exp(-float(shared_gate[t]))));
+  out[i] =
+      bfloat(float(bfloat(sum)) + float(bfloat(float(g) * float(shared_y[i]))));
+}
+
+kernel void qwen4_weighted_topk_reduce(device const bfloat *experts,
+                                       device const bfloat *scores,
+                                       device bfloat *out, constant uint4 &p,
+                                       uint i [[thread_position_in_grid]]) {
+  if ((p.z & 3u) == 0u) {
+    const uint h4 = p.z >> 2u;
+    if (i >= p.x * h4)
+      return;
+    const uint t = i / h4, j4 = i % h4;
+    float4 sum = float4(0.0f);
+    const device bfloat4 *exp4 = reinterpret_cast<const device bfloat4 *>(experts);
+    for (uint k = 0; k < p.y; ++k) {
+      const float sc = float(scores[ulong(t) * p.y + k]);
+      const bfloat4 ev = exp4[(ulong(t) * p.y + k) * h4 + j4];
+      sum += float4(bfloat4(float4(ev) * sc));
+    }
+    reinterpret_cast<device bfloat4 *>(out)[i] = bfloat4(sum);
+    return;
+  }
+  if (i >= p.x * p.z)
+    return;
+  uint t = i / p.z, j = i % p.z;
+  float sum = 0;
+  for (uint k = 0; k < p.y; ++k) {
+    const float sc = float(scores[ulong(t) * p.y + k]);
+    sum += float(bfloat(float(experts[(ulong(t) * p.y + k) * p.z + j]) * sc));
+  }
+  out[i] = bfloat(sum);
+}

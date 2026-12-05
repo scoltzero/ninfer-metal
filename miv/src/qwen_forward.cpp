@@ -1277,8 +1277,8 @@ public:
 
     if (mxfp4_nax_runtime_eligible(context, libraries) &&
         (linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
-         w4a8_requested || w4a4_requested || mxfp4_w4a4_prefill_enabled() ||
-         has_pretiled_mxfp4 ||
+         config.is_qwen4_exp || w4a8_requested || w4a4_requested ||
+         mxfp4_w4a4_prefill_enabled() || has_pretiled_mxfp4 ||
          (t_domain_active() && pretiled_qmv_t1_enabled()))) {
       mxfp4_nax_cache = Mxfp4NaxCache::acquire(
           cache_owner_key, context, libraries, candidates,
@@ -1386,7 +1386,7 @@ public:
 
     if (affine_nax_runtime_eligible(context, libraries) &&
         (linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
-         w4a8_requested || has_pretiled_affine ||
+         config.is_qwen4_exp || w4a8_requested || has_pretiled_affine ||
          (t_domain_active() && pretiled_qmv_t1_enabled()))) {
       affine_nax_cache = AffineNaxCache::acquire(
           cache_owner_key, context, libraries, zero, candidates,
@@ -3146,7 +3146,8 @@ public:
     // under LinearNumericPolicy::Legacy or OMLX_M5_T_DOMAIN_DISPATCH=1.
     if (w.layout == "mx_nax_tiled_bk128_v1")
       return true;
-    if (linear_policy != LinearNumericPolicy::RowExactPortableV1)
+    if (linear_policy != LinearNumericPolicy::RowExactPortableV1 &&
+        !(config.is_qwen4_exp && !diagnostic_override))
       return false;
     if (t == 1u && t_domain_active())
       return false;
@@ -3161,7 +3162,8 @@ public:
     // Bug #1 fix: keep NAX active unconditionally on pre-tiled weights.
     if (is_oq_nax_pretiled_layout(w.layout))
       return true;
-    if (linear_policy != LinearNumericPolicy::RowExactPortableV1)
+    if (linear_policy != LinearNumericPolicy::RowExactPortableV1 &&
+        !(config.is_qwen4_exp && !diagnostic_override))
       return false;
     if (t == 1u && t_domain_active())
       return false;
@@ -3269,7 +3271,7 @@ public:
       linear_bf16_nax(e, w, x_in, y, n, k, explicit_t, silicon_tuning.gpu_cores);
       return;
     }
-    if (e.profile.capacity == 1U && w.row_count == n && w.in_features == k) {
+    if (t == 1U && sel_t == 1U && w.row_count == n && w.in_features == k) {
       Ref mx_c{}, mx_s{};
       if (resolve_pretiled_mxfp4_t1(w, t, &mx_c, &mx_s) &&
           (!w.has_fwht64() || n < 65536U)) {
@@ -9709,18 +9711,20 @@ public:
                     f, true, explicit_t);
       wrote_expert_output = true;
     }
-    if (config.is_qwen4_exp && wrote_expert_output) {
-      auto &scale = e.emit("qwen_forward", "qwen4_weight_experts",
-                           {.width = U64(t) * top_k * h}, {.width = 128},
-                           {expert_output, route_scores});
-      e.dynamic(scale, 2, words({t, top_k, h, 0}), tok_w0);
-    }
+    const U64 q4_comb_w = ((h & 3U) == 0U) ? (U64(t) * (h >> 2U)) : (U64(t) * h);
     if (!has_shared) {
       if (wrote_expert_output) {
-        auto &red = e.emit("mlp", "omlx_m5_moe_topk_reduce",
-                           {.width = U64(t) * h}, {.width = 128},
-                           {expert_output, delta});
-        e.dynamic(red, 2, words({t, top_k, h, 0}), tok_w0);
+        if (config.is_qwen4_exp) {
+          auto &red = e.emit("qwen_forward", "qwen4_weighted_topk_reduce",
+                             {.width = q4_comb_w}, {.width = 128},
+                             {expert_output, route_scores, delta});
+          e.dynamic(red, 3, words({t, top_k, h, 0}), tok_w0);
+        } else {
+          auto &red = e.emit("mlp", "omlx_m5_moe_topk_reduce",
+                             {.width = U64(t) * h}, {.width = 128},
+                             {expert_output, delta});
+          e.dynamic(red, 2, words({t, top_k, h, 0}), tok_w0);
+        }
       }
       return;
     }
@@ -9806,13 +9810,19 @@ public:
                explicit_t);
       }
       if (wrote_expert_output) {
-        auto &combine =
-            e.emit(config.is_qwen4_exp ? "qwen_forward" : "mlp",
-                   config.is_qwen4_exp ? "qwen4_shared_combine"
-                                       : "omlx_m5_moe_topk_shared_combine",
-                   {.width = U64(t) * h}, {.width = 128},
-                   {expert_output, shared, shared_gate, delta});
-        e.dynamic(combine, 4, words({t, top_k, h, 0}), tok_w0);
+        if (config.is_qwen4_exp) {
+          auto &combine =
+              e.emit("qwen_forward", "qwen4_weighted_shared_combine",
+                     {.width = q4_comb_w}, {.width = 128},
+                     {expert_output, route_scores, shared, shared_gate, delta});
+          e.dynamic(combine, 5, words({t, top_k, h, 0}), tok_w0);
+        } else {
+          auto &combine =
+              e.emit("mlp", "omlx_m5_moe_topk_shared_combine",
+                     {.width = U64(t) * h}, {.width = 128},
+                     {expert_output, shared, shared_gate, delta});
+          e.dynamic(combine, 4, words({t, top_k, h, 0}), tok_w0);
+        }
       } else {
         auto &combine =
             e.emit("mlp", "omlx_m5_moe_shared_combine", {.width = U64(t) * h},
@@ -9821,10 +9831,17 @@ public:
       }
     } else {
       if (wrote_expert_output) {
-        auto &red = e.emit("mlp", "omlx_m5_moe_topk_reduce",
-                           {.width = U64(t) * h}, {.width = 128},
-                           {expert_output, delta});
-        e.dynamic(red, 2, words({t, top_k, h, 0}), tok_w0);
+        if (config.is_qwen4_exp) {
+          auto &red = e.emit("qwen_forward", "qwen4_weighted_topk_reduce",
+                             {.width = q4_comb_w}, {.width = 128},
+                             {expert_output, route_scores, delta});
+          e.dynamic(red, 3, words({t, top_k, h, 0}), tok_w0);
+        } else {
+          auto &red = e.emit("mlp", "omlx_m5_moe_topk_reduce",
+                             {.width = U64(t) * h}, {.width = 128},
+                             {expert_output, delta});
+          e.dynamic(red, 2, words({t, top_k, h, 0}), tok_w0);
+        }
       }
       auto &add_sh = e.emit("qwen_forward", "omlx_m5_forward_add",
                             {.width = U64(t) * h}, {.width = 128},
@@ -10266,6 +10283,15 @@ public:
     embedding_lookup(e, embedding,
                      custom_token_ids.buffer ? custom_token_ids : token_ids,
                      hidden, zero, v, h);
+    const bool extract_last_row_head =
+        !verify && !defer_sample &&
+        (state_owner != nullptr || (!inspect_tensors_workspace && t > 8U));
+    const bool nax_head =
+        !has_bypass_lora(head) && !head.has_fwht64() &&
+        use_mxfp4_nax_for_weight(head, extract_last_row_head ? 1U : t) && [&] {
+          const auto *tw = mxfp4_nax_cache->find(head.object_id);
+          return tw && tw->n == v && tw->k == h;
+        }();
     if (config.is_qwen4_exp) {
       struct ScopedRefSwap {
         Ref &slot;
@@ -10281,18 +10307,9 @@ public:
       pending_qsa_idx_proj_.reset();
       qwen4_layers(e, verify, split, context_envelope,
                    custom_token_ids.buffer ? custom_token_ids : token_ids,
-                   state_owner);
+                   state_owner, trunk_only, extract_last_row_head);
       flush_pending_qsa_idx_proj(&e);
     }
-    const bool extract_last_row_head =
-        !verify && !defer_sample &&
-        (state_owner != nullptr || (!inspect_tensors_workspace && t > 8U));
-    const bool nax_head =
-        !config.is_qwen4_exp && !has_bypass_lora(head) &&
-        use_mxfp4_nax_for_weight(head, extract_last_row_head ? 1U : t) && [&] {
-          const auto *tw = mxfp4_nax_cache->find(head.object_id);
-          return tw && tw->n == v && tw->k == h;
-        }();
     const bool layer_w4a4 = !config.is_qwen4_exp && use_w4a4_prefill(e, verify);
     const bool layer_w4a8 =
         !config.is_qwen4_exp && !layer_w4a4 && use_w4a8_prefill(e, verify);
@@ -10620,22 +10637,41 @@ public:
       append_features(e, so.feature_history, so.feature_ring_rows_);
     Ref sample_logits = last_logits;
     if (extract_last_row_head) {
-      Ref last_hidden{delta.buffer, 0, mul(h, 2)};
-      Ref last_norm{norm.buffer, 0, mul(h, 2)};
       Ref row0_logits{so.logits.buffer, 0, mul(v, 2)};
-      auto &extract = e.emit(
-          "qwen_forward", "omlx_m5_forward_last_row", {.width = h},
-          {.width = 256}, {config.is_qwen4_exp ? norm : hidden, last_hidden});
-      e.dynamic(extract, 2, words({t, h}), 0);
-      if (nax_head) {
-        normalize_f16(e, final_norm, last_hidden, f16_norm, 1U);
-        linear_from_f16(e, head, f16_norm, f16_ones_scale, row0_logits, v, h,
-                        1U);
+      if (config.is_qwen4_exp) {
+        const U32 w_hc = h * U32(config.hc_count);
+        Ref last_hc{hc_up.buffer, 0, mul(w_hc, 2)};
+        Ref last_norm{norm.buffer, 0, mul(h, 2)};
+        auto &extract = e.emit("qwen_forward", "omlx_m5_forward_last_row",
+                               {.width = w_hc}, {.width = 256},
+                               {hc_hidden, last_hc});
+        e.dynamic(extract, 2, words({t, w_hc}), 0);
+        hc_read(e, final_norm, final_hc_down, final_hc_up, nullptr,
+                /*deferred=*/false, /*use_w4a8=*/false, nullptr, nullptr, 1U,
+                last_hc);
+        if (nax_head) {
+          ensure_f16_cast(e, last_norm, f16_scratch, f16_row_scale, h, 1U,
+                          false);
+          linear_from_f16(e, head, f16_scratch, f16_row_scale, row0_logits, v,
+                          h, 1U);
+        } else {
+          linear(e, head, last_norm, row0_logits, v, h, 1U);
+        }
       } else {
-        if (!config.is_qwen4_exp)
+        Ref last_hidden{delta.buffer, 0, mul(h, 2)};
+        Ref last_norm{norm.buffer, 0, mul(h, 2)};
+        auto &extract =
+            e.emit("qwen_forward", "omlx_m5_forward_last_row", {.width = h},
+                   {.width = 256}, {hidden, last_hidden});
+        e.dynamic(extract, 2, words({t, h}), 0);
+        if (nax_head) {
+          normalize_f16(e, final_norm, last_hidden, f16_norm, 1U);
+          linear_from_f16(e, head, f16_norm, f16_ones_scale, row0_logits, v, h,
+                          1U);
+        } else {
           normalize(e, final_norm, last_hidden, last_norm, 1U);
-        linear(e, head, config.is_qwen4_exp ? last_hidden : last_norm,
-               row0_logits, v, h, 1U);
+          linear(e, head, last_norm, row0_logits, v, h, 1U);
+        }
       }
       sample_logits = row0_logits;
     } else {
@@ -10655,10 +10691,11 @@ public:
         }
       }
       if (!head_done) {
-        if (nax_head)
+        if (nax_head && !config.is_qwen4_exp) {
           linear_from_f16(e, head, f16_norm, f16_ones_scale, logits, v, h);
-        else
+        } else {
           linear(e, head, norm, logits, v, h);
+        }
       }
       if (verify)
         return e.finish();
@@ -14598,7 +14635,8 @@ public:
       sp.state_dirty_ = true;
       if (s.verify != verify || sp.pending_verify || s.tokens.empty() ||
           (config.is_qwen4_exp && sp.qwen4_needs_cpu_ple_staging()) ||
-          (config.is_qwen4_exp && !verify && s.tokens.size() != 1U) ||
+          (config.is_qwen4_exp && !verify &&
+           s.tokens.size() > sp.workspace_rows_) ||
           (verify && (!sp.speculative_enabled || s.tokens.size() > 8U)) ||
           s.tokens.size() > sp.max_context - sp.next_position ||
           !sp.valid_sampling_options(s.sampling, verify) ||

@@ -6198,15 +6198,15 @@ public:
         in_flight_mtp_prime_.has_value())
       return false;
     if (offset_ < prompt_.size()) {
-      if (owner_.config.is_qwen4_exp)
-        return false;
       if (use_verify_parity_t1() && prompt_.size() - offset_ == 1U)
         return false;
       if (controls_ && controls_->needs_intervention_within(1U))
         return false;
       if (next_mid_checkpoint_target(offset_).has_value())
         return false;
-      const std::size_t max_tail = owner_.shared_head ? 8U : 64U;
+      const std::size_t max_tail = std::min<std::size_t>(
+          owner_.config.is_qwen4_exp ? 1U : (owner_.shared_head ? 8U : 64U),
+          program().memory_plan().workspace_rows);
       return prompt_.size() - offset_ <= max_tail;
     }
     if (mtp_active()) {
@@ -9456,6 +9456,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
   };
   auto prime_mtp_tasks = [&](std::span<const MtpPrimeSpec> specs,
                              bool from_packed_primary) -> std::vector<double> {
+    if (owner.config.is_qwen4_exp) {
+      from_packed_primary = false;
+    }
     std::vector<double> prime_gpu_ms(specs.size(), 0.0);
     std::vector<std::size_t> active;
     active.reserve(specs.size());
@@ -9584,9 +9587,16 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
   // Packed Multi-Slot TTFT Prefill: when no decodes are active and >= 2 fresh
   // single-chunk prefills fit inside the shared workspace_rows_ (up to ws_cap),
   // execute them together in 1 packed CB instead of 2B - 1 serial prefill CBs!
-  if (owner.slot_batch_enabled && !owner.config.is_qwen4_exp &&
+  if (owner.slot_batch_enabled &&
+      (!owner.config.is_qwen4_exp ||
+       (!qwen4_packed_batch_disabled() &&
+        !owner.qwen4_needs_cpu_ple_staging())) &&
       decode_slots.empty() && !owner.shared_head && tasks.size() >= 2U) {
-    const std::size_t ws_cap = owner.program->memory_plan().workspace_rows;
+    const std::size_t ws_cap =
+        owner.config.is_qwen4_exp
+            ? std::min<std::size_t>(
+                  owner.program->memory_plan().workspace_rows, 24U)
+            : owner.program->memory_plan().workspace_rows;
     struct PrefillCand {
       std::size_t index = 0;
       NativeTask *task = nullptr;
@@ -9605,11 +9615,13 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
           task->offset_ >= task->prompt_.size()) {
         continue;
       }
+      const std::size_t slot_ws_cap = std::min<std::size_t>(
+          ws_cap, task->program().memory_plan().workspace_rows);
       const std::size_t rem = task->prompt_.size() - task->offset_;
       const std::size_t next_uncontended = prefill_next_uncontended_chunk(
           task->offset_, task->prompt_.size(),
-          owner.effective_prefill_contract(), std::uint32_t(ws_cap));
-      if (rem == 0 || rem > ws_cap || rem != next_uncontended ||
+          owner.effective_prefill_contract(), std::uint32_t(slot_ws_cap));
+      if (rem == 0 || rem > slot_ws_cap || rem != next_uncontended ||
           task->next_mid_checkpoint_target(task->offset_).has_value()) {
         continue;
       }
@@ -9630,7 +9642,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       if (c.rem > 8U)
         any_rem_gt_8 = true;
     }
-    if (prefill_group.size() >= 2U && any_rem_gt_8) {
+    if (prefill_group.size() >= 2U &&
+        (any_rem_gt_8 || owner.config.is_qwen4_exp)) {
       prefill_step_done = true;
       std::vector<bool> consumed(tasks.size(), false);
       for (const auto &g : prefill_group)
@@ -10089,7 +10102,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       for (std::size_t i : eligible) {
         auto *t = static_cast<NativeTask *>(tasks[i]);
         if (t->offset_ < t->prompt_.size() &&
-            (t->prompt_.size() - t->offset_) > 8U) {
+            (owner.config.is_qwen4_exp ||
+             (t->prompt_.size() - t->offset_) > 8U)) {
           non_batchable.push_back(i);
         } else {
           kept.push_back(i);
