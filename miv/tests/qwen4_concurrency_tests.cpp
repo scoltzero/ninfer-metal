@@ -160,9 +160,9 @@ void test_delegated_prefill_and_packed_batch_gate(
       .contract = SamplingContract::PositionCoupledV1,
   };
 
-  // 1. Multi-token non-verify packed TTFT prefill works on resident PLE within
-  // per-slot (<= 16 secondary) and packed (<= 24 total) workspace caps, while
-  // over-cap slices or non-resident (mmap) PLE reject cleanly.
+  // 1. Multi-token non-verify packed TTFT prefill works on both resident and
+  // staged mmap PLE within per-slot (<= 16 secondary) and packed (<= 24 total)
+  // workspace caps, while over-cap slices reject cleanly.
   {
     const std::array<std::uint32_t, 4> s0_pf{1U, 2U, 3U, 4U};
     const std::array<std::uint32_t, 4> s1_pf{5U, 6U, 8U, 9U};
@@ -178,20 +178,11 @@ void test_delegated_prefill_and_packed_batch_gate(
          .sampling = samp,
          .verify = false},
     }};
-    if (std::string_view(ple_mode) == "mmap") {
-      bool caught_pf = false;
-      try {
-        (void)primary.run_packed_batch(pf_slices, true, true);
-      } catch (const std::invalid_argument &) {
-        caught_pf = true;
-      }
-      require(caught_pf, "mmap PLE multi-token run_packed_batch on qwen4_exp "
-                         "must throw std::invalid_argument");
-    } else {
+    {
       const auto pf_res = primary.run_packed_batch_and_sample(pf_slices, true);
       require(pf_res.slot_results.size() == 2U &&
                   pf_res.sampling_host_read_bytes == 16U,
-              "resident PLE B=2 packed TTFT run_packed_batch_and_sample failed");
+              "B=2 packed TTFT run_packed_batch_and_sample failed");
       primary.reset();
       secondary.reset();
 

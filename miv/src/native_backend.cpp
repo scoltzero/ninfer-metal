@@ -9864,9 +9864,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
   // single-chunk prefills fit inside the shared workspace_rows_ (up to ws_cap),
   // execute them together in 1 packed CB instead of 2B - 1 serial prefill CBs!
   if (owner.slot_batch_enabled &&
-      (!owner.config.is_qwen4_exp ||
-       (!qwen4_packed_batch_disabled() &&
-        !owner.qwen4_needs_cpu_ple_staging())) &&
+      (!owner.config.is_qwen4_exp || !qwen4_packed_batch_disabled()) &&
       decode_slots.empty() && !owner.shared_head && tasks.size() >= 2U) {
     const std::size_t ws_cap =
         owner.config.is_qwen4_exp
