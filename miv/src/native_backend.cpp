@@ -2331,8 +2331,11 @@ public:
     if (mtp_enabled) {
       mtp_controllers.reserve(std::size_t(options.max_concurrency));
       for (int s_idx = 0; s_idx < options.max_concurrency; ++s_idx) {
-        mtp_controllers.emplace_back(mtp_draft_tokens,
-                                     mtp_depth_policy.fixed_depth);
+        mtp_controllers.emplace_back(
+            mtp_draft_tokens, mtp_depth_policy.fixed_depth,
+            MtpDepthController::kDefaultMarginalMs,
+            MtpDepthController::kDefaultExitMargin, config.is_qwen4_exp,
+            silicon_tuning.bandwidth_scale_vs_ultra);
       }
     }
 
@@ -3880,7 +3883,7 @@ public:
       owner_.pld_drafter_at(slot_).reset();
     }
     owner_.update_arbiter_active();
-    owner_.spec_controller.reset_slot(slot_);
+    owner_.spec_controller.reset_slot(slot_, sampling_.temperature);
     if (slot_ < owner_.scheduler.bypass_skips.size())
       owner_.scheduler.bypass_skips[slot_] = 0;
     program().abort_verify();
@@ -4159,7 +4162,7 @@ public:
     }
     if (mtp()) {
       if (auto *mc = mtp_controller())
-        mc->on_new_request(std::uint32_t(prompt_.size()));
+        mc->on_new_request(std::uint32_t(prompt_.size()), sampling_.temperature);
       bool reused_mtp_kv = restored_mtp_prefix;
       if (owner_.mtp_shared_kv_pages == 0U && prefix_same_slot && offset_ > 0U &&
           slot_ < owner_.slot_mtp_post_frontier.size()) {
@@ -6256,6 +6259,7 @@ public:
         .slot = slot_,
         .max_k = max_k,
         .context_tokens = program().position(),
+        .temperature = sampling_.temperature,
     };
   }
 
@@ -6264,7 +6268,9 @@ public:
                     bool *out_wants_mtp_draft = nullptr,
                     std::optional<SpecSlotDecision> assigned_spec = std::nullopt,
                     std::uint32_t batch_slots_hint = 1U,
-                    std::uint32_t mtp_slots_hint = 1U) {
+                    std::uint32_t mtp_slots_hint = 1U,
+                    std::optional<std::uint32_t> assigned_mtp_k = std::nullopt,
+                    bool heterogeneous_mtp = false) {
     if (out_wants_dflash_draft)
       *out_wants_dflash_draft = false;
     if (out_wants_mtp_draft)
@@ -6276,6 +6282,7 @@ public:
       return handle_soft_stop();
     pending_input_.clear();
     pending_mtp_probe_ = false;
+    pending_mtp_heterogeneous_ = heterogeneous_mtp;
     pending_prefill_ = offset_ < prompt_.size();
     pending_was_first_chunk_ = pending_prefill_ && (offset_ == 0);
     if (!pending_prefill_)
@@ -6328,14 +6335,22 @@ public:
       auto *ctrl = mtp_controller();
       const bool det_spec = use_verify_parity_t1();
       const bool was_probing =
-          !det_spec && ctrl && ctrl->is_probing(batch_slots_hint);
+          !det_spec && ctrl &&
+          ctrl->is_probing(batch_slots_hint, heterogeneous_mtp);
       pending_max_k_ = max_allowed_k;
-      pending_k_ = (!det_spec && ctrl)
-                       ? ctrl->select_depth(max_allowed_k, batch_slots_hint)
-                       : max_allowed_k;
-      if (!det_spec && owner_.config.is_qwen4_exp && mtp_slots_hint >= 3U &&
-          !(ctrl && ctrl->fixed_depth())) {
-        pending_k_ = std::min<std::uint32_t>(pending_k_, 3U);
+      if (det_spec) {
+        pending_k_ = max_allowed_k;
+      } else if (assigned_mtp_k.has_value()) {
+        pending_k_ = std::min(*assigned_mtp_k, max_allowed_k);
+      } else {
+        pending_k_ = ctrl ? ctrl->select_depth(max_allowed_k, batch_slots_hint,
+                                               heterogeneous_mtp)
+                          : max_allowed_k;
+        if (owner_.config.is_qwen4_exp && mtp_slots_hint >= 2U &&
+            !(ctrl && ctrl->fixed_depth())) {
+          pending_k_ = std::min<std::uint32_t>(
+              pending_k_, detail::qwen4_symmetric_max_k(mtp_slots_hint));
+        }
       }
       pending_mtp_probe_ =
           (pending_k_ == 0U && max_allowed_k > 0U && was_probing);
@@ -6683,7 +6698,7 @@ public:
             pending_cost_->phase_ms(RoundCostRecorder::replay);
         ctrl->observe(pending_k_, std::uint32_t(pc.verified.accepted_proposals),
                       cycle_gpu_ms > 0.0 ? cycle_gpu_ms : cycle_wall_ms,
-                      unclipped, batch_slots);
+                      unclipped, batch_slots, pending_mtp_heterogeneous_);
       }
     } else {
       const double draft_scale =
@@ -6698,7 +6713,8 @@ public:
           (pending_cost_->phase_ms(RoundCostRecorder::sampling) +
            pending_cost_->phase_ms(RoundCostRecorder::replay)) *
               commit_scale,
-          batch_total_m, pending_proposal_.context_rows_projected > 16U);
+          batch_total_m, pending_proposal_.context_rows_projected > 16U,
+          batch_slots);
     }
 
     if (is_hard_aborted()) {
@@ -8781,7 +8797,8 @@ private:
   std::vector<std::byte> pending_anchor_logits_;
   bool pending_prefill_ = false, pending_was_first_chunk_ = false,
        pending_verify_ = false, pending_mtp_verify_ = false,
-       pending_mtp_probe_ = false, needs_anchor_resample_ = false,
+       pending_mtp_probe_ = false, pending_mtp_heterogeneous_ = false,
+       needs_anchor_resample_ = false,
        mtp_primed_ = false, mtp_exited_ = false, matched_pinned_prefix_ = false,
        restored_pinned_prefix_ = false,
        pre_tail_pinned_ = false, post_decode_saved_ = false,
@@ -10128,21 +10145,82 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
     bool wants_mtp_draft = false;
   };
   std::uint32_t mtp_ready_hint = 0U;
+  std::uint32_t non_mtp_rows = 0U;
+  std::vector<std::size_t> q4_mtp_eligible_pos;
+  std::vector<detail::Qwen4MtpBatchSlotInput> q4_mtp_inputs;
+  std::size_t spec_scan_cursor = 0U;
   for (std::size_t pos = 0; pos < eligible.size(); ++pos) {
     const std::size_t i = eligible[pos];
+    const bool is_spec_pos =
+        spec_scan_cursor < spec_eligible_pos.size() &&
+        spec_eligible_pos[spec_scan_cursor] == pos;
+    const std::size_t spec_idx = spec_scan_cursor;
+    if (is_spec_pos) {
+      ++spec_scan_cursor;
+    }
     if (outcomes[i])
       continue;
     auto *t = static_cast<NativeTask *>(tasks[i]);
-    if (t->offset_ >= t->prompt_.size() && t->mtp_active()) {
-      if (const auto *mc = owner.mtp_controller_at(t->slot_);
-          t->use_verify_parity_t1() || !(mc && mc->should_exit())) {
+    if (t->offset_ < t->prompt_.size()) {
+      non_mtp_rows += std::uint32_t(t->prompt_.size() - t->offset_);
+    } else if (t->mtp_active()) {
+      const auto *mc = owner.mtp_controller_at(t->slot_);
+      if (t->use_verify_parity_t1() || !(mc && mc->should_exit())) {
         ++mtp_ready_hint;
+        if (owner.config.is_qwen4_exp && eligible.size() >= 2U) {
+          q4_mtp_eligible_pos.push_back(pos);
+        }
+      } else {
+        ++non_mtp_rows; // exiting MTP falls back to T=1 AR row
       }
+    } else if (is_spec_pos) {
+      non_mtp_rows += spec_decisions[spec_idx].k + 1U;
+    } else {
+      ++non_mtp_rows; // T=1 non-speculative decode row
     }
+  }
+  const bool q4_heterogeneous_mtp =
+      owner.config.is_qwen4_exp && eligible.size() >= 2U &&
+      !q4_mtp_eligible_pos.empty() && non_mtp_rows > 0U;
+  std::vector<std::uint32_t> q4_mtp_assigned_k;
+  if (owner.config.is_qwen4_exp && eligible.size() >= 2U &&
+      !q4_mtp_eligible_pos.empty()) {
+    q4_mtp_inputs.reserve(q4_mtp_eligible_pos.size());
+    const std::uint32_t batch_slots_u32 = std::uint32_t(eligible.size());
+    for (const std::size_t pos : q4_mtp_eligible_pos) {
+      auto *t = static_cast<NativeTask *>(tasks[eligible[pos]]);
+      const auto *mc = owner.mtp_controller_at(t->slot_);
+      const std::uint32_t rem =
+          std::uint32_t(t->request_.max_new_tokens) > t->produced_
+              ? (std::uint32_t(t->request_.max_new_tokens) - t->produced_)
+              : 1U;
+      const std::uint32_t avail =
+          std::uint32_t(options_.max_context) > t->program().position()
+              ? (std::uint32_t(options_.max_context) - t->program().position())
+              : 1U;
+      const std::uint32_t max_k =
+          std::min({owner.slot_mtp_draft_tokens, rem - 1U, avail - 1U});
+      const bool det_spec = t->use_verify_parity_t1();
+      detail::Qwen4MtpBatchSlotInput slot_in;
+      slot_in.max_allowed_k = max_k;
+      slot_in.fixed_depth = det_spec || (mc != nullptr && mc->fixed_depth());
+      slot_in.preferred_k =
+          (!det_spec && mc != nullptr)
+              ? mc->select_depth(max_k, batch_slots_u32, q4_heterogeneous_mtp)
+              : max_k;
+      for (std::uint32_t j = 0U; j < kMaxMtpDraftTokens; ++j) {
+        slot_in.marginal_survival[j] =
+            mc != nullptr ? mc->position_survival(j) : 0.72;
+      }
+      q4_mtp_inputs.push_back(slot_in);
+    }
+    q4_mtp_assigned_k = detail::allocate_qwen4_mtp_batch_depths(
+        q4_mtp_inputs, non_mtp_rows, batch_slots_u32);
   }
   std::vector<DeferredRow> staged;
   staged.reserve(eligible.size());
   std::size_t spec_cursor = 0;
+  std::size_t q4_mtp_cursor = 0;
   for (std::size_t pos = 0; pos < eligible.size(); ++pos) {
     const std::size_t i = eligible[pos];
     if (outcomes[i])
@@ -10153,12 +10231,17 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         spec_eligible_pos[spec_cursor] == pos) {
       assigned = spec_decisions[spec_cursor++];
     }
+    std::optional<std::uint32_t> assigned_mtp_k;
+    if (q4_mtp_cursor < q4_mtp_eligible_pos.size() &&
+        q4_mtp_eligible_pos[q4_mtp_cursor] == pos) {
+      assigned_mtp_k = q4_mtp_assigned_k[q4_mtp_cursor++];
+    }
     try {
       bool wants_df = false;
       bool wants_mtp = false;
-      outcomes[i] = task->prepare_batch_row(&wants_df, &wants_mtp, assigned,
-                                            std::uint32_t(eligible.size()),
-                                            mtp_ready_hint);
+      outcomes[i] = task->prepare_batch_row(
+          &wants_df, &wants_mtp, assigned, std::uint32_t(eligible.size()),
+          mtp_ready_hint, assigned_mtp_k, q4_heterogeneous_mtp);
       if (outcomes[i])
         continue;
       staged.push_back({i, task, wants_df, wants_mtp});
@@ -10331,14 +10414,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         mtp_slices.reserve(mtp_idxs.size());
         for (std::size_t s : mtp_idxs) {
           auto *task = staged[s].task;
-          const auto *mc = task->mtp_controller();
-          const bool fixed_depth = mc != nullptr && mc->fixed_depth();
-          const U32 d_eff =
-              (!task->use_verify_parity_t1() && owner.config.is_qwen4_exp &&
-               mtp_idxs.size() >= 3U && !fixed_depth)
-                  ? std::min<U32>(task->pending_k_, 3U)
-                  : task->pending_k_;
-          task->pending_k_ = d_eff;
+          const U32 d_eff = task->pending_k_;
           const bool tokens_only =
               owner.sampling_contract == SamplingContract::PositionCoupledV1 &&
               task->verifier() != nullptr;

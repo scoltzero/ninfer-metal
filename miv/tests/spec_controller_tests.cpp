@@ -1,0 +1,432 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "omlx_m5/mtp_forward.h"
+#include "spec_controller.h"
+
+namespace {
+
+using namespace omlx::m5;
+using namespace omlx::m5::detail;
+
+void require(bool cond, const std::string &msg) {
+  if (!cond) {
+    throw std::runtime_error("spec_controller_tests FAILED: " + msg);
+  }
+}
+
+SpecControllerConfig make_qwen4_cfg(SpecSearchMode mode = SpecSearchMode::On,
+                                    std::uint32_t max_slots = 2U) {
+  SpecControllerConfig cfg;
+  cfg.mode = mode;
+  cfg.max_draft_tokens = 5U;
+  cfg.max_slots = max_slots;
+  cfg.hidden_size = 2560U;
+  cfg.num_layers = 48U;
+  cfg.full_attn_layers = 12U;
+  cfg.num_experts = kQwen4NumExperts;
+  cfg.experts_per_token = kQwen4TopK;
+  cfg.warmup_rounds = 4U;
+  cfg.max_batch_verify_tokens = 24U;
+  cfg.gpu_cores = 80U;
+  cfg.bandwidth_scale_vs_ultra = 1.0;
+  cfg.is_qwen4_exp = true;
+  cfg.qsa_kv_budget = 2048U;
+  return cfg;
+}
+
+// Feeds deterministic acceptance rounds matching target step survival p into
+// AdaptiveSpecController so slot EMA settles cleanly around p^1..p^K.
+void feed_acceptance_profile(AdaptiveSpecController &ctrl, std::size_t slot,
+                             std::uint32_t k_obs,
+                             std::span<const std::uint32_t> pattern,
+                             std::uint32_t repeats,
+                             std::uint32_t active_slots = 1U,
+                             std::uint32_t batch_m = 0U) {
+  const std::uint32_t eff_m = (batch_m > 0U) ? batch_m : (k_obs + 1U);
+  const double v_ms =
+      kQwen4ArBaseMs * qwen4_verify_cost_multiplier(eff_m, active_slots);
+  const double d_ms = kQwen4DraftBaseMs + kQwen4DraftTokMs * double(k_obs);
+  for (std::uint32_t r = 0U; r < repeats; ++r) {
+    for (const std::uint32_t acc : pattern) {
+      ctrl.observe_round(slot, k_obs, std::min(acc, k_obs), true, d_ms, v_ms,
+                         kQwen4CommitMs, eff_m, false, active_slots);
+    }
+  }
+}
+
+void test_qwen4_unique_experts_and_cost_cliffs() {
+  // 1. 512x10 unique-expert divergence must be strictly steeper than 256x8 (ratio U(M)/top_k).
+  const double u1_q4 = AdaptiveSpecController::expected_unique_experts(
+      512U, 10U, 1U, kQwen4TokenCorrelation, 1U);
+  const double u4_q4 = AdaptiveSpecController::expected_unique_experts(
+      512U, 10U, 4U, kQwen4TokenCorrelation, 1U);
+  const double u8_q4 = AdaptiveSpecController::expected_unique_experts(
+      512U, 10U, 8U, kQwen4TokenCorrelation, 1U);
+  const double u8_q35 = AdaptiveSpecController::expected_unique_experts(
+      256U, 8U, 8U, AdaptiveSpecController::kDefaultTokenCorrelation, 1U);
+  require(std::abs(u1_q4 - 10.0) < 1e-9, "512x10 U(1) must equal 10");
+  require(u4_q4 > 33.0 && u4_q4 < 36.0, "512x10 U(4) out of calibrated range");
+  require(u8_q4 > 63.0 && u8_q4 < 67.0, "512x10 U(8) out of calibrated range");
+  require((u8_q4 / 10.0) > (u8_q35 / 8.0) + 0.5,
+          "512x10 U(8)/top_k must diverge steeper than 256x8");
+
+  // 2. Concurrent B=2 independent slot heads increase unique experts vs solo B=1.
+  const double u2_b1 = AdaptiveSpecController::expected_unique_experts(
+      512U, 10U, 2U, kQwen4TokenCorrelation, 1U);
+  const double u2_b2 = AdaptiveSpecController::expected_unique_experts(
+      512U, 10U, 2U, kQwen4TokenCorrelation, 2U);
+  require(u2_b2 > u2_b1 + 1.0,
+          "B=2 independent slot heads must produce higher U(2) than solo B=1");
+
+  // 3. Verify step cliffs at BM=8 (M=8 -> M=9) and moe9_bt (M=24 -> M=25).
+  AdaptiveSpecController ctrl(make_qwen4_cfg());
+  const double m1 = ctrl.verify_cost_multiplier(1U, 1U);
+  const double m6 = ctrl.verify_cost_multiplier(6U, 1U);
+  const double m7 = ctrl.verify_cost_multiplier(7U, 1U);
+  const double m8 = ctrl.verify_cost_multiplier(8U, 1U);
+  const double m9 = ctrl.verify_cost_multiplier(9U, 1U);
+  const double m16 = ctrl.verify_cost_multiplier(16U, 1U);
+  const double m17 = ctrl.verify_cost_multiplier(17U, 1U);
+  const double m24 = ctrl.verify_cost_multiplier(24U, 1U);
+  const double m25 = ctrl.verify_cost_multiplier(25U, 1U);
+
+  require(std::abs(m1 - 1.0) < 1e-9, "M=1 multiplier must be 1.0");
+  require(m6 < m7 && m7 < m8 && m8 < m9 && m16 < m17 && m24 < m25,
+          "verify_cost_multiplier must be strictly monotonic");
+  const double step_7_8 = m8 - m7;
+  const double cliff_8_9 = m9 - m8;
+  require(cliff_8_9 > 2.0 * step_7_8,
+          "BM8 + moe9_ffn_fused cliff at M=8->9 must exceed intra-BM8 step");
+  const double step_23_24 = m24 - ctrl.verify_cost_multiplier(23U, 1U);
+  const double cliff_24_25 = m25 - m24;
+  require(cliff_24_25 > 2.5 * step_23_24,
+          "moe9_bt ceiling cliff at M=24->25 must exceed intra-moe9 step");
+}
+
+void test_qwen4_b1_temperature_routing_and_ema() {
+  // Auto-mode warmup respects 4-way temperature caps at B=1.
+  {
+    AdaptiveSpecController warm_ctrl(make_qwen4_cfg(SpecSearchMode::Auto, 2U));
+    const auto d_t02 = warm_ctrl.select_single_depth({0U, 5U, 4096U, 0.2F});
+    warm_ctrl.reset_slot(0U, 0.4F);
+    const auto d_t04 = warm_ctrl.select_single_depth({0U, 5U, 4096U, 0.4F});
+    warm_ctrl.reset_slot(0U, 0.6F);
+    const auto d_t06 = warm_ctrl.select_single_depth({0U, 5U, 4096U, 0.6F});
+    warm_ctrl.reset_slot(0U, 0.7F);
+    const auto d_t07 = warm_ctrl.select_single_depth({0U, 5U, 4096U, 0.7F});
+    require(d_t02.k == 4U && d_t04.k == 3U && d_t06.k == 2U && d_t07.k == 1U,
+            "B=1 Auto warmup caps must follow 4-way temperature routing");
+  }
+
+  // Steady-state EMA depth selection across T=0.2 (high) / T=0.4 (mid) /
+  // T=0.6 (moderate) / low-acceptance collapse.
+  AdaptiveSpecController ctrl(make_qwen4_cfg(SpecSearchMode::On, 2U));
+
+  // T=0.2 code/tools (high acceptance ~86-90%): pushes to K=3..4.
+  ctrl.reset_slot(0U, 0.2F);
+  const std::array<std::uint32_t, 5> high_pat{5U, 4U, 4U, 3U, 5U};
+  feed_acceptance_profile(ctrl, 0U, 5U, high_pat, 6U);
+  const auto dec_high = ctrl.select_single_depth({0U, 5U, 8192U, 0.2F});
+  require(!dec_high.gated && dec_high.k >= 3U && dec_high.k <= 5U,
+          "B=1 T=0.2 high-acceptance stream must select K in 3..5, got " +
+              std::to_string(dec_high.k));
+
+  // T=0.4 thinking+tools (medium acceptance ~72-76%): trims to K=2..3.
+  ctrl.reset_slot(0U, 0.4F);
+  const std::array<std::uint32_t, 5> mid_pat{2U, 3U, 2U, 1U, 3U};
+  feed_acceptance_profile(ctrl, 0U, 4U, mid_pat, 6U);
+  const auto dec_mid = ctrl.select_single_depth({0U, 5U, 8192U, 0.4F});
+  require(!dec_mid.gated && dec_mid.k >= 2U && dec_mid.k <= 3U &&
+              dec_mid.k <= dec_high.k,
+          "B=1 T=0.4 medium-acceptance stream must select K in 2..3, got " +
+              std::to_string(dec_mid.k));
+
+  // T=0.6 pure thinking (moderate acceptance ~60-65%): conservative K=1..2.
+  ctrl.reset_slot(0U, 0.6F);
+  const std::array<std::uint32_t, 5> mod_pat{2U, 1U, 1U, 2U, 0U};
+  feed_acceptance_profile(ctrl, 0U, 4U, mod_pat, 6U);
+  const auto dec_mod = ctrl.select_single_depth({0U, 5U, 8192U, 0.6F});
+  require(!dec_mod.gated && dec_mod.k >= 1U && dec_mod.k <= 2U &&
+              dec_mod.k <= dec_mid.k,
+          "B=1 T=0.6 moderate-acceptance stream must select K in 1..2, got " +
+              std::to_string(dec_mod.k));
+
+  // T=0.7 / low-acceptance stream (~20%): gates to K=0 to protect 512x10 MoE BW.
+  ctrl.reset_slot(0U, 0.7F);
+  const std::array<std::uint32_t, 5> low_pat{0U, 0U, 1U, 0U, 0U};
+  feed_acceptance_profile(ctrl, 0U, 4U, low_pat, 6U);
+  const auto dec_low = ctrl.select_single_depth({0U, 5U, 8192U, 0.7F});
+  require(dec_low.k == 0U && dec_low.gated,
+          "B=1 low-acceptance stream must gate to K=0, got k=" +
+              std::to_string(dec_low.k));
+}
+
+void test_qwen4_b2_homogeneous_vs_heterogeneous() {
+  // 1. B=2 Auto-mode warmup must immediately enforce BM8 (M_total <= 8), no M=12 storm.
+  {
+    AdaptiveSpecController auto_b2(make_qwen4_cfg(SpecSearchMode::Auto, 2U));
+    const std::array<SpecSlotQuery, 2> q_homo{{
+        {0U, 5U, 4096U, 0.2F},
+        {1U, 5U, 4096U, 0.2F},
+    }};
+    const auto decs = auto_b2.select_batch_depths(q_homo);
+    const std::uint32_t m_total = (decs[0].k + 1U) + (decs[1].k + 1U);
+    require(m_total <= kQwen4Bm8SweetSpotRows && decs[0].k >= 2U &&
+                decs[1].k >= 2U && decs[0].k <= 3U && decs[1].k <= 3U,
+            "B=2 Auto warmup must keep dual MTP within BM8 (M<=8, K=2..3)");
+  }
+
+  // 2. B=2 Homogeneous steady-state (both high-acceptance T=0.2): stays at M_total <= 8 (K=3,3).
+  {
+    AdaptiveSpecController ctrl(make_qwen4_cfg(SpecSearchMode::On, 2U));
+    ctrl.reset_slot(0U, 0.2F);
+    ctrl.reset_slot(1U, 0.2F);
+    const std::array<std::uint32_t, 4> very_high{5U, 5U, 5U, 4U};
+    feed_acceptance_profile(ctrl, 0U, 5U, very_high, 6U, 2U, 8U);
+    feed_acceptance_profile(ctrl, 1U, 5U, very_high, 6U, 2U, 8U);
+    const std::array<SpecSlotQuery, 2> q_homo{{
+        {0U, 5U, 8192U, 0.2F},
+        {1U, 5U, 8192U, 0.2F},
+    }};
+    const auto decs = ctrl.select_batch_depths(q_homo);
+    const std::uint32_t m_total = (decs[0].k + 1U) + (decs[1].k + 1U);
+    require(!decs[0].gated && !decs[1].gated &&
+                m_total <= kQwen4Bm8SweetSpotRows && decs[0].k == 3U &&
+                decs[1].k == 3U,
+            "B=2 homogeneous high-acceptance must lock onto (3,3) M=8 BM8 sweet spot, got (" +
+                std::to_string(decs[0].k) + "," + std::to_string(decs[1].k) + ")");
+  }
+
+  // 3. B=2 Heterogeneous (Slot 0 main MTP T=0.2 + Slot 1 T=1 auxiliary max_k=0):
+  //    Slot 0 uses freed BM8 budget (K0 >= 4, M_total <= 8) instead of clamping to 2..3!
+  {
+    AdaptiveSpecController ctrl(make_qwen4_cfg(SpecSearchMode::On, 2U));
+    ctrl.reset_slot(0U, 0.2F);
+    ctrl.reset_slot(1U, 0.7F);
+    const std::array<std::uint32_t, 4> very_high{5U, 5U, 4U, 5U};
+    feed_acceptance_profile(ctrl, 0U, 5U, very_high, 6U, 2U, 6U);
+    const std::array<SpecSlotQuery, 2> q_het{{
+        {0U, 5U, 8192U, 0.2F},
+        {1U, 0U, 2048U, 0.7F},
+    }};
+    const auto decs = ctrl.select_batch_depths(q_het);
+    const std::uint32_t m_total = (decs[0].k + 1U) + (decs[1].k + 1U);
+    require(!decs[0].gated && decs[1].k == 0U && decs[0].k >= 4U &&
+                m_total <= kQwen4Bm8SweetSpotRows,
+            "B=2 heterogeneous MTP+T=1 must grant Slot 0 K>=4 within M<=8, got k0=" +
+                std::to_string(decs[0].k));
+  }
+
+  // 4. B=2 Heterogeneous T=0.4 medium-acceptance MTP + T=1 aux: must still win (K0>=2)
+  //    thanks to speculable-fraction plain_margin scaling.
+  {
+    AdaptiveSpecController ctrl(make_qwen4_cfg(SpecSearchMode::On, 2U));
+    ctrl.reset_slot(0U, 0.4F);
+    const std::array<std::uint32_t, 4> mid_high{3U, 2U, 3U, 2U};
+    feed_acceptance_profile(ctrl, 0U, 4U, mid_high, 6U, 2U, 4U);
+    const std::array<SpecSlotQuery, 2> q_het_mid{{
+        {0U, 5U, 8192U, 0.4F},
+        {1U, 0U, 2048U, 0.7F},
+    }};
+    const auto decs = ctrl.select_batch_depths(q_het_mid);
+    require(!decs[0].gated && decs[0].k >= 2U && decs[1].k == 0U,
+            "B=2 heterogeneous T=0.4 MTP+T=1 must stay active at K0>=2, got k0=" +
+                std::to_string(decs[0].k));
+  }
+}
+
+void test_qwen4_mtp_depth_controller_and_batch_allocator() {
+  // 1. B=1 temperature-routed warmup & steady-state depth selection in MtpDepthController.
+  {
+    MtpDepthController ctrl_t02(5U, false, MtpDepthController::kDefaultMarginalMs,
+                                MtpDepthController::kDefaultExitMargin, true);
+    ctrl_t02.on_new_request(4096U, 0.2F);
+    require(ctrl_t02.select_depth(5U, 1U) == 3U,
+            "qwen4 T=0.2 B=1 warmup must start at K=3");
+    ctrl_t02.observe(3U, 3U, qwen4_mtp_cycle_cost_ms(3U, 1U), true, 1U);
+    require(ctrl_t02.select_depth(5U, 1U) == 4U,
+            "qwen4 T=0.2 B=1 warmup step 2 must probe K=4");
+    ctrl_t02.observe(4U, 4U, qwen4_mtp_cycle_cost_ms(4U, 1U), true, 1U);
+    for (std::uint32_t r = 0U; r < 40U; ++r) {
+      const std::uint32_t d = ctrl_t02.select_depth(5U, 1U);
+      const std::uint32_t acc = (r % 6U == 0U && d > 2U) ? (d - 1U) : d;
+      ctrl_t02.observe(d, acc, qwen4_mtp_cycle_cost_ms(d, 1U), true, 1U);
+    }
+    while (ctrl_t02.is_probing(1U)) {
+      const std::uint32_t d = ctrl_t02.select_depth(5U, 1U);
+      ctrl_t02.observe(d, d, qwen4_mtp_cycle_cost_ms(d, 1U), true, 1U);
+    }
+    const std::uint32_t settled_t02 = ctrl_t02.current_depth(1U);
+    require(settled_t02 >= 3U && settled_t02 <= 5U && !ctrl_t02.should_exit(),
+            "qwen4 T=0.2 high-accept MtpDepthController must settle at K=3..5, got " +
+                std::to_string(settled_t02));
+
+    // T=0.6 moderate thinking stream warms up at {1, 2} and settles at K=1..2.
+    MtpDepthController ctrl_t06(5U, false, MtpDepthController::kDefaultMarginalMs,
+                                MtpDepthController::kDefaultExitMargin, true);
+    ctrl_t06.on_new_request(4096U, 0.6F);
+    require(ctrl_t06.select_depth(5U, 1U) == 1U,
+            "qwen4 T=0.6 B=1 warmup must start at K=1");
+    for (std::uint32_t r = 0U; r < 48U; ++r) {
+      const std::uint32_t d = ctrl_t06.select_depth(5U, 1U);
+      const std::uint32_t acc =
+          (d == 0U) ? 0U : std::min<std::uint32_t>(d, (r % 3U == 0U) ? 2U : 1U);
+      ctrl_t06.observe(d, acc, qwen4_mtp_cycle_cost_ms(d, 1U), true, 1U);
+    }
+    while (ctrl_t06.is_probing(1U)) {
+      const std::uint32_t d = ctrl_t06.select_depth(5U, 1U);
+      const std::uint32_t acc = (d == 0U) ? 0U : 1U;
+      ctrl_t06.observe(d, acc, qwen4_mtp_cycle_cost_ms(d, 1U), true, 1U);
+    }
+    const std::uint32_t settled_t06 = ctrl_t06.current_depth(1U);
+    require(settled_t06 >= 1U && settled_t06 <= 2U && !ctrl_t06.should_exit(),
+            "qwen4 T=0.6 moderate-accept MtpDepthController must settle at K=1..2, got " +
+                std::to_string(settled_t06));
+
+    // T=0.7 / 0% collapse triggers early K=0 probe and clean exit.
+    MtpDepthController ctrl_collapse(
+        5U, false, MtpDepthController::kDefaultMarginalMs,
+        MtpDepthController::kDefaultExitMargin, true);
+    ctrl_collapse.on_new_request(4096U, 0.7F);
+    for (std::uint32_t r = 0U; r < 64U && !ctrl_collapse.should_exit(); ++r) {
+      const std::uint32_t d = ctrl_collapse.select_depth(5U, 1U);
+      ctrl_collapse.observe(d, 0U, qwen4_mtp_cycle_cost_ms(d, 1U), true, 1U);
+    }
+    require(ctrl_collapse.should_exit(),
+            "qwen4 MtpDepthController must exit on sustained 0% acceptance collapse");
+  }
+
+  // 2. B=2 homogeneous vs B=2 heterogeneous (MTP + T=1) isolation in MtpDepthController.
+  {
+    MtpDepthController ctrl(5U, false, MtpDepthController::kDefaultMarginalMs,
+                            MtpDepthController::kDefaultExitMargin, true);
+    ctrl.on_new_request(8192U, 0.2F);
+
+    // B=2 homogeneous warmup stays inside K in {2, 3} -> M_total <= 8.
+    require(ctrl.select_depth(5U, 2U, false) == 2U,
+            "qwen4 B=2 homo T=0.2 warmup must start at K=2");
+    ctrl.observe(2U, 2U, qwen4_mtp_cycle_cost_ms(2U, 2U, 0U), true, 2U, false);
+    require(ctrl.select_depth(5U, 2U, false) == 3U,
+            "qwen4 B=2 homo T=0.2 warmup step 2 must be K=3");
+    for (std::uint32_t r = 0U; r < 30U; ++r) {
+      const std::uint32_t d = ctrl.select_depth(5U, 2U, false);
+      require(d <= 3U, "qwen4 B=2 homogeneous depth must not exceed BM8 cap K=3");
+      ctrl.observe(d, d, qwen4_mtp_cycle_cost_ms(d, 2U, 0U), true, 2U, false);
+    }
+
+    // B=2 heterogeneous (MTP + T=1 aux) uses isolated het_batch_ and reaches K=4..5!
+    require(ctrl.select_depth(5U, 2U, true) == 3U,
+            "qwen4 B=2 het T=0.2 warmup must start at K=3 (isolated from B=2 homo)");
+    ctrl.observe(3U, 3U, qwen4_mtp_cycle_cost_ms(3U, 2U, 1U), true, 2U, true);
+    require(ctrl.select_depth(5U, 2U, true) == 4U,
+            "qwen4 B=2 het T=0.2 warmup step 2 must reach K=4");
+    for (std::uint32_t r = 0U; r < 30U; ++r) {
+      const std::uint32_t d = ctrl.select_depth(5U, 2U, true);
+      ctrl.observe(d, d, qwen4_mtp_cycle_cost_ms(d, 2U, 1U), true, 2U, true);
+    }
+    while (ctrl.is_probing(2U, true)) {
+      const std::uint32_t d = ctrl.select_depth(5U, 2U, true);
+      ctrl.observe(d, d, qwen4_mtp_cycle_cost_ms(d, 2U, 1U), true, 2U, true);
+    }
+    require(ctrl.current_depth(2U, true) >= 4U,
+            "qwen4 B=2 heterogeneous MTP+T=1 high-accept must allow K>=4, got " +
+                std::to_string(ctrl.current_depth(2U, true)));
+  }
+
+  // 3. Joint BM8 row-budget allocator: homogeneous B=2 vs asymmetric B=2 vs heterogeneous B=2.
+  {
+    auto make_surv = [](double p) {
+      std::array<double, kMaxMtpDraftTokens> s{};
+      double run = 1.0;
+      for (std::size_t i = 0; i < kMaxMtpDraftTokens; ++i) {
+        run *= p;
+        s[i] = run;
+      }
+      return s;
+    };
+
+    // Symmetric B=2 both preferring K=5 -> trimmed fairly to (3, 3), M_total = 8.
+    const std::array<Qwen4MtpBatchSlotInput, 2> sym{{
+        {.max_allowed_k = 5U, .preferred_k = 5U, .marginal_survival = make_surv(0.86)},
+        {.max_allowed_k = 5U, .preferred_k = 5U, .marginal_survival = make_surv(0.86)},
+    }};
+    const auto ks_sym = allocate_qwen4_mtp_batch_depths(sym, 0U, 2U);
+    require(ks_sym.size() == 2U && ks_sym[0] == 3U && ks_sym[1] == 3U,
+            "symmetric B=2 allocator must converge to (3,3) M=8");
+
+    // Asymmetric B=2 (Slot 0 T=0.2 p=0.90 prefers 5, Slot 1 T=0.6 p=0.58 prefers 2):
+    // trims lower marginal survival token first -> (5, 1) M_total = 8.
+    const std::array<Qwen4MtpBatchSlotInput, 2> asym{{
+        {.max_allowed_k = 5U, .preferred_k = 5U, .marginal_survival = make_surv(0.90)},
+        {.max_allowed_k = 5U, .preferred_k = 2U, .marginal_survival = make_surv(0.58)},
+    }};
+    const auto ks_asym = allocate_qwen4_mtp_batch_depths(asym, 0U, 2U);
+    require(ks_asym.size() == 2U && ks_asym[0] == 5U && ks_asym[1] == 1U &&
+                (ks_asym[0] + 1U + ks_asym[1] + 1U) == kQwen4Bm8SweetSpotRows,
+            "asymmetric B=2 allocator must prioritize higher marginal survival within M<=8");
+
+    // Heterogeneous B=2 (1 MTP slot + 1 T=1 aux slot -> non_mtp_rows=1):
+    // remaining budget is 7 rows -> main MTP slot keeps full K=5 (M_total=7 <= 8).
+    const std::array<Qwen4MtpBatchSlotInput, 1> het{{
+        {.max_allowed_k = 5U, .preferred_k = 5U, .marginal_survival = make_surv(0.90)},
+    }};
+    const auto ks_het = allocate_qwen4_mtp_batch_depths(het, 1U, 2U);
+    require(ks_het.size() == 1U && ks_het[0] == 5U,
+            "heterogeneous B=2 MTP+T=1 allocator must preserve full K=5 (M_total=7 <= 8)");
+  }
+}
+
+void test_legacy_non_qwen4_invariants() {
+  // 256x8 H1-M U(M) invariants unchanged.
+  const double u1 = AdaptiveSpecController::expected_unique_experts(256U, 8U, 1U);
+  const double u8 = AdaptiveSpecController::expected_unique_experts(256U, 8U, 8U);
+  const double u32 = AdaptiveSpecController::expected_unique_experts(256U, 8U, 32U);
+  require(std::abs(u1 - 8.0) < 1e-6 && u8 > 40.0 && u8 < 50.0 &&
+              u32 > 125.0 && u32 < 145.0,
+          "256x8 U(M) calibrated invariants regressed");
+
+  // Qwen4 QSA KV clamping at budget preserved.
+  {
+    AdaptiveSpecController q4_ctrl(make_qwen4_cfg(SpecSearchMode::On, 4U));
+    const std::array<SpecSlotQuery, 1> q2k{{{0U, 3U, 2048U}}};
+    const std::array<SpecSlotQuery, 1> q32k{{{0U, 3U, 32768U}}};
+    const std::array<std::uint32_t, 1> k2{2U};
+    require(std::abs(q4_ctrl.predict_batch_ms(q2k, k2) -
+                     q4_ctrl.predict_batch_ms(q32k, k2)) < 1e-9,
+            "qwen4 QSA KV budget clamping regressed");
+  }
+
+  // Default non-qwen4 MtpDepthController warmup {3,4,5} & kDefaultMarginalMs=0.95 unchanged.
+  require(std::abs(MtpDepthController::kDefaultMarginalMs - 0.95) < 1e-9,
+          "MtpDepthController::kDefaultMarginalMs must remain 0.95");
+  MtpDepthController legacy5(5U, false);
+  for (std::uint32_t expected : {3U, 4U, 5U}) {
+    const std::uint32_t d = legacy5.select_depth(5U);
+    require(d == expected, "legacy MtpDepthController warmup {3,4,5} regressed");
+    legacy5.observe(d, d, 8.0 + 0.95 * double(d), true);
+  }
+}
+
+} // namespace
+
+int main() {
+  try {
+    test_qwen4_unique_experts_and_cost_cliffs();
+    test_qwen4_b1_temperature_routing_and_ema();
+    test_qwen4_b2_homogeneous_vs_heterogeneous();
+    test_qwen4_mtp_depth_controller_and_batch_allocator();
+    test_legacy_non_qwen4_invariants();
+    std::cout << "{\"passed\":true,\"suite\":\"qwen4_spec_controller\"}\n";
+    return 0;
+  } catch (const std::exception &ex) {
+    std::cerr << ex.what() << '\n';
+    return 1;
+  }
+}

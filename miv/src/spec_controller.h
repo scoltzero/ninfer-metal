@@ -138,6 +138,7 @@ struct SpecSlotQuery {
   std::size_t slot = 0;
   std::uint32_t max_k = 0;
   std::uint32_t context_tokens = 0;
+  float temperature = -1.0F;
 };
 
 struct SpecSlotDecision {
@@ -146,28 +147,264 @@ struct SpecSlotDecision {
   bool probe = false;
 };
 
+// Qwen3.8-Flash-Next (is_qwen4_exp: 48L = 36L GDN + 12L QSA + 4-stream HC +
+// 512x10 MoE + 1L MTP) calibrated physical cost model shared by
+// AdaptiveSpecController and MtpDepthController.
+inline constexpr std::uint32_t kQwen4NumExperts = 512U;
+inline constexpr std::uint32_t kQwen4TopK = 10U;
+// Finer-grained 512x10 routing pool (F=640, top_k/E=1.95% vs 3.13% on 256x8)
+// exhibits steeper cross-token unique-expert divergence than 35B-A3B (0.727).
+inline constexpr double kQwen4TokenCorrelation = 0.84;
+// M=1 routed expert bytes = 48L * 10 * 3 * 2560 * 640 * 0.5625 B = 1.327 GB
+// vs ~2.66 GB non-routed P3 traffic (36L GDN + 12L QSA + P3a HC + shared +
+// router + lm_head + GDN state RW); time-weighted share ~0.36 accounting for
+// scattered 68 GiB expert gathers vs coalesced dense NAX tiles.
+inline constexpr double kQwen4RoutedWeightShare = 0.36;
+inline constexpr std::uint32_t kQwen4Bm8SweetSpotRows = 8U;
+inline constexpr std::uint32_t kQwen4Moe9MaxRows = 24U;
+inline constexpr double kQwen4ArBaseMs = 6.5;
+inline constexpr double kQwen4DraftBaseMs = 0.55;
+inline constexpr double kQwen4DraftTokMs = 0.42;
+inline constexpr double kQwen4CommitMs = 0.25;
+inline constexpr double kQwen4DefaultMtpMarginalMs = 2.35;
+
+// Maps the 4-way temperature routing table (request_intent.h: 0.2 direct/tools,
+// 0.4 thinking+tools, 0.6 thinking chat, 0.7 direct chat) to an initial
+// per-step survival prior before online EMA overrides it.
+[[nodiscard]] constexpr double
+qwen4_temperature_survival_prior(float temperature) noexcept {
+  if (temperature < 0.0F) {
+    return 0.72;
+  }
+  if (temperature <= 0.25F) {
+    return 0.84;
+  }
+  if (temperature <= 0.45F) {
+    return 0.72;
+  }
+  if (temperature <= 0.65F) {
+    return 0.62;
+  }
+  return 0.52;
+}
+
+// Non-routed (dense NAX + 4-stream HC + 36L GDN + 12L QSA) dispatch-tier factor
+// for is_qwen4_exp across actual Metal kernel row cutoffs:
+// - M == 1:     t1 fused kernels (hc_all_t512, concat4_qkv_idx_t1)
+// - M in 2..6:  BM=8 NAX + hc_all_mivfp4_bt_t512 (t <= 6) + fused GDN/QSA (t <= 8)
+// - M in 7..8:  BM=8 NAX + hc_up_mix_bt (t <= 8, steps off hc_all_bt t <= 6)
+// - M in 9..16: BM=16 NAX + unfused HC/GDN/QSA (crosses BM=8 cliff)
+// - M in 17..24: BM=32 NAX
+// - M > 24:     BM=32/64 NAX + unfused router
+[[nodiscard]] constexpr double
+qwen4_non_routed_factor(std::uint32_t total_tokens) noexcept {
+  if (total_tokens <= 1U) {
+    return 1.00;
+  }
+  if (total_tokens <= 6U) {
+    return 1.05;
+  }
+  if (total_tokens <= 8U) {
+    return 1.10;
+  }
+  if (total_tokens <= 16U) {
+    return 1.30;
+  }
+  if (total_tokens <= 24U) {
+    return 1.58;
+  }
+  return 2.00 + 0.02 * double(total_tokens - 24U);
+}
+
+// Routed 512x10 MoE kernel dispatch tier multiplier for is_qwen4_exp:
+// - M <= 8:   single-dispatch moe9_mivfp4_ffn_fused_t512_bt (moe_nax.h:3248)
+// - M 9..24:  3-dispatch moe9_mivfp4_bt (q4_moe9_bt_max_rows == 24)
+// - M > 24:   7-dispatch sparse BM=8 moe_nax fallback (bucket_512_bm8)
+[[nodiscard]] constexpr double
+qwen4_moe_dispatch_factor(std::uint32_t total_tokens) noexcept {
+  if (total_tokens <= kQwen4Bm8SweetSpotRows) {
+    return 1.00;
+  }
+  if (total_tokens <= kQwen4Moe9MaxRows) {
+    return 1.12;
+  }
+  return 1.30;
+}
+
+[[nodiscard]] constexpr std::uint32_t
+qwen4_symmetric_max_k(std::uint32_t active_slots) noexcept {
+  if (active_slots <= 1U) {
+    return kMaxMtpDraftTokens;
+  }
+  if (active_slots <= 3U) {
+    return 3U; // B=2 -> M<=8 (BM8); B=3 -> M<=12 (BM16)
+  }
+  return 2U; // B>=4 -> M<=12..16
+}
+
+struct Qwen4MtpBatchSlotInput {
+  std::uint32_t max_allowed_k = 0;
+  std::uint32_t preferred_k = 0;
+  std::array<double, kMaxMtpDraftTokens> marginal_survival{};
+  bool fixed_depth = false;
+};
+
+// Coordinates per-slot MTP draft depths for concurrent is_qwen4_exp batches
+// against the BM=8 + moe9_ffn_fused_t512_bt sweet-spot budget:
+// - B=2 (2 MTP slots, non_mtp_rows=0): enforces M_total <= 8 (e.g. (3,3) or
+//   (4,2)/(5,1) when slot entropies differ).
+// - B=2 heterogeneous (1 MTP slot + 1 T=1 slot, non_mtp_rows=1): remaining
+//   budget is 8 - 1 = 7 rows (M_slot0 <= 7 -> K_0 up to 5!).
+// - B=3..4: enforces M_total <= 16 (BM16); hard ceiling <= 24 (moe9_bt).
+// When over budget, trims the draft token with the lowest marginal cumulative
+// survival S(k-1) first, maximizing total expected committed tokens.
+[[nodiscard]] inline std::vector<std::uint32_t>
+allocate_qwen4_mtp_batch_depths(
+    std::span<const Qwen4MtpBatchSlotInput> mtp_slots,
+    std::uint32_t non_mtp_rows,
+    std::uint32_t total_active_slots) noexcept {
+  std::vector<std::uint32_t> ks(mtp_slots.size(), 0U);
+  for (std::size_t i = 0; i < mtp_slots.size(); ++i) {
+    ks[i] = std::min(mtp_slots[i].preferred_k, mtp_slots[i].max_allowed_k);
+  }
+  if (mtp_slots.empty() || total_active_slots <= 1U) {
+    return ks;
+  }
+  const std::uint32_t row_budget =
+      (total_active_slots <= 2U)
+          ? kQwen4Bm8SweetSpotRows
+          : (total_active_slots <= 4U ? 16U : kQwen4Moe9MaxRows);
+  std::uint32_t total_rows = non_mtp_rows + std::uint32_t(mtp_slots.size());
+  for (const std::uint32_t k : ks) {
+    total_rows += k;
+  }
+  while (total_rows > row_budget) {
+    std::size_t trim_idx = mtp_slots.size();
+    double lowest_marginal = 2.0;
+    std::uint32_t deepest_tie = 0U;
+    for (std::size_t i = 0; i < mtp_slots.size(); ++i) {
+      if (mtp_slots[i].fixed_depth || ks[i] == 0U) {
+        continue;
+      }
+      const std::size_t pos =
+          std::min<std::size_t>(ks[i] - 1U, kMaxMtpDraftTokens - 1U);
+      const double marg = mtp_slots[i].marginal_survival[pos];
+      if (trim_idx == mtp_slots.size() || marg < lowest_marginal - 1e-9 ||
+          (std::abs(marg - lowest_marginal) <= 1e-9 && ks[i] > deepest_tie)) {
+        trim_idx = i;
+        lowest_marginal = marg;
+        deepest_tie = ks[i];
+      }
+    }
+    if (trim_idx == mtp_slots.size()) {
+      break;
+    }
+    --ks[trim_idx];
+    --total_rows;
+  }
+  return ks;
+}
+
+[[nodiscard]] inline double
+compute_expected_unique_experts(std::uint32_t num_experts, std::uint32_t top_k,
+                                std::uint32_t total_tokens, double token_corr,
+                                std::uint32_t active_slots = 1U) noexcept {
+  if (num_experts == 0U || top_k == 0U || total_tokens == 0U) {
+    return 0.0;
+  }
+  if (top_k >= num_experts) {
+    return double(num_experts);
+  }
+  if (total_tokens == 1U) {
+    return double(top_k);
+  }
+  // Independent concurrent slots contribute 1.0 draw each at their slot head,
+  // while intra-slot continuation tokens diverge at rate `token_corr`.
+  const std::uint32_t slots =
+      std::clamp<std::uint32_t>(active_slots, 1U, total_tokens);
+  const double m_eff =
+      double(slots) + token_corr * double(total_tokens - slots);
+  const double miss_one = 1.0 - double(top_k) / double(num_experts);
+  const double unique =
+      double(num_experts) * (1.0 - std::pow(miss_one, m_eff));
+  return std::clamp(unique, double(top_k), double(num_experts));
+}
+
+[[nodiscard]] inline double qwen4_verify_cost_multiplier(
+    std::uint32_t total_tokens, std::uint32_t active_slots = 1U,
+    std::uint32_t num_experts = kQwen4NumExperts,
+    std::uint32_t top_k = kQwen4TopK) noexcept {
+  if (total_tokens <= 1U) {
+    return 1.0;
+  }
+  const std::uint32_t eff_experts =
+      num_experts > 0U ? num_experts : kQwen4NumExperts;
+  const std::uint32_t eff_top_k = top_k > 0U ? top_k : kQwen4TopK;
+  const double u_m = compute_expected_unique_experts(
+      eff_experts, eff_top_k, total_tokens, kQwen4TokenCorrelation,
+      active_slots);
+  const double expert_ratio = u_m / double(eff_top_k);
+  return (1.0 - kQwen4RoutedWeightShare) *
+             qwen4_non_routed_factor(total_tokens) +
+         kQwen4RoutedWeightShare * expert_ratio *
+             qwen4_moe_dispatch_factor(total_tokens);
+}
+
+// Per-slot amortized MTP cycle cost estimate (ms) for Qwen3.8-Flash-Next.
+// When `other_rows == 0`, models a homogeneous `active_slots`-slot batch of
+// depth `depth_k` (M_total = active_slots * (depth_k + 1)).
+// When `other_rows > 0`, models a heterogeneous batch where this MTP slot runs
+// alongside non-MTP peer rows (e.g. B=2 MTP + T=1 aux -> other_rows=1,
+// M_total = depth_k + 2).
+[[nodiscard]] inline double qwen4_mtp_cycle_cost_ms(
+    std::uint32_t depth_k, std::uint32_t active_slots = 1U,
+    std::uint32_t other_rows = 0U, double ar_base_ms = kQwen4ArBaseMs,
+    double draft_base_ms = kQwen4DraftBaseMs,
+    double draft_tok_ms = kQwen4DraftTokMs,
+    double commit_ms = kQwen4CommitMs) noexcept {
+  const std::uint32_t slots = std::max<std::uint32_t>(1U, active_slots);
+  const std::uint32_t total_m =
+      (other_rows > 0U) ? (depth_k + 1U + other_rows) : (slots * (depth_k + 1U));
+  const std::uint32_t active_drafts =
+      (depth_k == 0U) ? 0U : (other_rows > 0U ? 1U : slots);
+  const double verify_ms =
+      ar_base_ms * qwen4_verify_cost_multiplier(total_m, slots);
+  const double draft_ms =
+      (active_drafts == 0U)
+          ? 0.0
+          : (draft_base_ms + draft_tok_ms * double(depth_k)) *
+                (1.0 + 0.35 * double(active_drafts - 1U));
+  const double c_ms =
+      (active_drafts == 0U)
+          ? 0.0
+          : commit_ms * (1.0 + 0.15 * double(active_drafts - 1U));
+  return std::max(0.05, (verify_ms + draft_ms + c_ms) / double(slots));
+}
+
 // Adaptive speculative depth & MoE bandwidth controller combining:
 // 1. SpecSearch online position-conditional survival S(1..K) EMA.
 // 2. TensorFold DraftDepth plain_guard (plain_margin = 1.05) + exponential probe backoff.
-// 3. P12 / H1-M calibrated MoE unique-expert coupon-collector cost U(M).
-// 4. Non-concave lookahead batch goodput allocator across concurrent slots (M <= 48).
+// 3. P12 / H1-M calibrated MoE unique-expert coupon-collector cost U(M)
+//    (256x8 rho=0.727 and Qwen3.8-Flash-Next 512x10 rho=0.84 + BM8/moe9 cliffs).
+// 4. Non-concave lookahead (and exact B=2) batch goodput allocator.
 class AdaptiveSpecController final {
 public:
   static constexpr std::size_t kMaxDepth = 7;
   // Calibrated to M5 Ultra H1-M Qwen3.6-35B-A3B route trace:
   // M=1 -> U(1)=8.00, M=8 -> U(8)=45.00, M=32 -> U(32)=134.8.
   static constexpr double kDefaultTokenCorrelation = 0.727;
+  static constexpr double kQwen4TokenCorrelationParam = kQwen4TokenCorrelation;
 
   explicit AdaptiveSpecController(const SpecControllerConfig &cfg = {})
       : cfg_(cfg), slots_(std::max<std::size_t>(1, cfg.max_slots)) {
     const bool is_moe = cfg_.num_experts > 0 && cfg_.experts_per_token > 0;
     if (cfg_.is_qwen4_exp) {
-      // Priors calibrated to Qwen3.8-Flash-Next (180B-A6.04B, 512x10 MoE +
-      // 36L GDN + 12L QSA + 4-stream HC) on Apple M5 Ultra.
-      ema_ar_base_ms_ = 5.5;
-      ema_draft_base_ms_ = 0.60;
-      ema_draft_tok_ms_ = 0.45;
-      ema_commit_ms_ = 0.25;
+      // Priors calibrated to Qwen3.8-Flash-Next-MIVFP4e-P3 (180B-A6.04B,
+      // 512x10 MoE + 36L GDN + 12L QSA + 4-stream HC + 1L MTP) on M5 Ultra.
+      ema_ar_base_ms_ = kQwen4ArBaseMs;
+      ema_draft_base_ms_ = kQwen4DraftBaseMs;
+      ema_draft_tok_ms_ = kQwen4DraftTokMs;
+      ema_commit_ms_ = kQwen4CommitMs;
     } else if (is_moe) {
       // Priors calibrated from M5 Ultra 35B-A3B + parallel block-diffusion DFlash2:
       // DFlash2 proposes all K<=7 tokens in ONE BM=8 NAX forward + ~0.03ms/tok selector.
@@ -201,9 +438,12 @@ public:
     const double bw_inv = 1.0 / bw_scale;
     ema_ar_base_ms_ *= bw_inv;
     ema_draft_base_ms_ *= bw_inv;
+    if (cfg_.is_qwen4_exp) {
+      ema_draft_tok_ms_ *= bw_inv;
+    }
     kv_unit_base_ms_ = 0.085 * bw_inv;
     for (auto &slot : slots_)
-      reset_slot_state(slot);
+      reset_slot_state(slot, -1.0F);
   }
 
   [[nodiscard]] SpecSearchMode mode() const noexcept { return cfg_.mode; }
@@ -217,25 +457,20 @@ public:
     return ema_draft_base_ms_;
   }
 
-  void reset_slot(std::size_t slot_idx) {
-    if (slot_idx < slots_.size())
-      reset_slot_state(slots_[slot_idx]);
+  void reset_slot(std::size_t slot_idx, float temperature = -1.0F) {
+    if (slot_idx < slots_.size()) {
+      reset_slot_state(slots_[slot_idx],
+                       cfg_.is_qwen4_exp ? temperature : -1.0F);
+    }
   }
 
   [[nodiscard]] static double
   expected_unique_experts(std::uint32_t num_experts, std::uint32_t top_k,
                           std::uint32_t total_tokens,
-                          double token_corr = kDefaultTokenCorrelation) noexcept {
-    if (num_experts == 0 || top_k == 0 || total_tokens == 0)
-      return 0.0;
-    if (top_k >= num_experts)
-      return double(num_experts);
-    if (total_tokens == 1)
-      return double(top_k);
-    const double m_eff = 1.0 + token_corr * double(total_tokens - 1);
-    const double miss_one = 1.0 - double(top_k) / double(num_experts);
-    const double unique = double(num_experts) * (1.0 - std::pow(miss_one, m_eff));
-    return std::clamp(unique, double(top_k), double(num_experts));
+                          double token_corr = kDefaultTokenCorrelation,
+                          std::uint32_t active_slots = 1U) noexcept {
+    return compute_expected_unique_experts(num_experts, top_k, total_tokens,
+                                           token_corr, active_slots);
   }
 
   [[nodiscard]] static double nax_band_factor(std::uint32_t total_tokens) noexcept {
@@ -252,6 +487,28 @@ public:
     return 2.35 + 0.015 * double(total_tokens - 48);
   }
 
+  [[nodiscard]] double
+  verify_cost_multiplier(std::uint32_t total_m,
+                         std::uint32_t active_slots = 1U) const noexcept {
+    if (total_m <= 1U)
+      return 1.0;
+    const bool is_moe = cfg_.num_experts > 0U && cfg_.experts_per_token > 0U;
+    if (!is_moe)
+      return nax_band_factor(total_m);
+    if (cfg_.is_qwen4_exp) {
+      return qwen4_verify_cost_multiplier(total_m, active_slots,
+                                          cfg_.num_experts,
+                                          cfg_.experts_per_token);
+    }
+    // 256x8 MoE: ~40% shared/attention/router + ~60% routed expert weights at M=1.
+    // Expert weight bytes scale directly with unique routed experts U(M) / top_k.
+    const double u_m = expected_unique_experts(
+        cfg_.num_experts, cfg_.experts_per_token, total_m,
+        kDefaultTokenCorrelation, active_slots);
+    const double expert_ratio = u_m / double(cfg_.experts_per_token);
+    return 0.40 * nax_band_factor(total_m) + 0.60 * expert_ratio;
+  }
+
   [[nodiscard]] SpecSlotDecision select_single_depth(const SpecSlotQuery &query) {
     const std::array<SpecSlotQuery, 1> batch{query};
     return select_batch_depths(batch).front();
@@ -262,6 +519,20 @@ public:
     std::vector<SpecSlotDecision> out(queries.size());
     if (queries.empty())
       return out;
+
+    // Seed temperature-routed survival priors on fresh is_qwen4_exp slots
+    // before any observed rounds arrive.
+    if (cfg_.is_qwen4_exp) {
+      for (const auto &q : queries) {
+        if (q.temperature >= 0.0F && q.slot < slots_.size()) {
+          auto &st = slots_[q.slot];
+          if (st.observed_rounds == 0U && !st.temp_seeded) {
+            seed_survival_prior(st, qwen4_temperature_survival_prior(q.temperature));
+            st.temp_seeded = true;
+          }
+        }
+      }
+    }
 
     // Off mode, tiny unit-test fixtures, or dense DFlash2 up to
     // B <= max_bounded_slots in Auto mode: deterministic fixed max_k. On dense
@@ -310,9 +581,10 @@ public:
 
     const std::uint32_t B = std::uint32_t(queries.size());
 
-    // Check if all active slots with max_k > 0 are still in initial warmup.
-    // Exception: under MoE concurrency (B >= 3), apply bandwidth-aware allocation
-    // immediately even during warmup to avoid a 32-token expert-read storm.
+    // Check if any active slot with max_k > 0 is still in initial warmup.
+    // Exceptions: under 256x8 MoE concurrency (B >= 3) or Qwen4 512x10 MoE
+    // concurrency (B >= 2), apply bandwidth-aware allocation immediately even
+    // during warmup to avoid crossing BM8 / causing an expert-read storm.
     bool any_warmup = false;
     for (const auto &q : queries) {
       if (q.max_k > 0 && q.slot < slots_.size() &&
@@ -321,13 +593,29 @@ public:
         break;
       }
     }
-    if (cfg_.mode == SpecSearchMode::Auto && any_warmup && !(is_moe && B >= 3)) {
+    const bool skip_warmup_for_budget =
+        (is_moe && B >= 3U) || (cfg_.is_qwen4_exp && B >= 2U);
+    if (cfg_.mode == SpecSearchMode::Auto && any_warmup &&
+        !skip_warmup_for_budget) {
       std::uint32_t total_m = B;
       for (std::size_t i = 0; i < queries.size(); ++i) {
+        std::uint32_t warm_limit = queries[i].max_k;
+        if (cfg_.is_qwen4_exp && queries[i].temperature >= 0.0F) {
+          const float temp = queries[i].temperature;
+          if (temp <= 0.25F) {
+            warm_limit = std::min(warm_limit, 4U);
+          } else if (temp <= 0.45F) {
+            warm_limit = std::min(warm_limit, 3U);
+          } else if (temp <= 0.65F) {
+            warm_limit = std::min(warm_limit, 2U);
+          } else {
+            warm_limit = std::min(warm_limit, 1U);
+          }
+        }
         const std::uint32_t cap =
             total_m < cfg_.max_batch_verify_tokens
                 ? std::min<std::uint32_t>(
-                      {queries[i].max_k, std::uint32_t(kMaxDepth),
+                      {warm_limit, std::uint32_t(kMaxDepth),
                        cfg_.max_batch_verify_tokens - total_m})
                 : 0u;
         out[i].k = cap;
@@ -376,9 +664,33 @@ public:
       current_goodput = best_goodput;
     }
 
-    // Joint uniform lookahead across all slots prevents 1-coordinate greedy
-    // search from getting trapped below a nax_band_factor step cliff (e.g. M=16->32).
-    if (queries.size() >= 2U) {
+    // Exact 2-slot search (<= 64 pairs) prevents asymmetric B=2 allocations
+    // (e.g. T=0.2 + T=0.4 or MTP + T=1) from getting trapped near BM8 / HC cliffs.
+    if (queries.size() == 2U) {
+      const std::uint32_t lim0 =
+          std::min<std::uint32_t>(queries[0].max_k, std::uint32_t(kMaxDepth));
+      const std::uint32_t lim1 =
+          std::min<std::uint32_t>(queries[1].max_k, std::uint32_t(kMaxDepth));
+      std::array<std::uint32_t, 2> pair_k{0U, 0U};
+      for (std::uint32_t k0 = 0U; k0 <= lim0; ++k0) {
+        for (std::uint32_t k1 = 0U; k1 <= lim1; ++k1) {
+          const std::uint32_t cand_m = 2U + k0 + k1;
+          if (cand_m > cfg_.max_batch_verify_tokens) {
+            break;
+          }
+          pair_k = {k0, k1};
+          const double g = evaluate_batch_goodput(queries, pair_k);
+          if (g > current_goodput + 1e-9) {
+            current_goodput = g;
+            k_alloc[0] = k0;
+            k_alloc[1] = k1;
+            total_m = cand_m;
+          }
+        }
+      }
+    } else if (queries.size() > 2U) {
+      // Joint uniform lookahead across >=3 slots prevents 1-coordinate greedy
+      // search from getting trapped below a nax_band_factor step cliff (e.g. M=16->32).
       std::vector<std::uint32_t> uniform_k(queries.size(), 0u);
       for (std::uint32_t cand_k = 1u; cand_k <= std::uint32_t(kMaxDepth); ++cand_k) {
         std::uint32_t cand_m = B;
@@ -399,8 +711,28 @@ public:
       }
     }
 
+    // Scale plain_margin by the fraction of speculable slots (max_k > 0) so
+    // heterogeneous batches (e.g. B=2 MTP + T=1 auxiliary stream) are not
+    // unfairly gated when the non-speculative peer dilutes the aggregate ratio.
+    std::uint32_t speculable_slots = 0U;
+    for (const auto &q : queries) {
+      if (q.max_k > 0U) {
+        ++speculable_slots;
+      }
+    }
+    const double eff_plain_margin =
+        (speculable_slots > 0U && speculable_slots < B)
+            ? (1.0 + (cfg_.plain_margin - 1.0) *
+                         (double(speculable_slots) / double(B)))
+            : cfg_.plain_margin;
     const bool wins_over_plain =
-        current_goodput >= cfg_.plain_margin * r0 && total_m > B;
+        current_goodput >= eff_plain_margin * r0 && total_m > B;
+
+    const std::uint32_t probe_row_cap =
+        (cfg_.is_qwen4_exp && B == 2U)
+            ? std::min(cfg_.max_batch_verify_tokens, kQwen4Bm8SweetSpotRows)
+            : cfg_.max_batch_verify_tokens;
+    const std::uint32_t max_probe_k = (cfg_.is_qwen4_exp && B >= 2U) ? 2U : 3U;
 
     bool probe_scheduled = false;
     for (std::size_t i = 0; i < queries.size(); ++i) {
@@ -428,10 +760,11 @@ public:
           out[i].k = 0;
           out[i].gated = true;
         } else if (!probe_scheduled &&
-                   total_m + std::min<std::uint32_t>(3u, limit) <=
-                       cfg_.max_batch_verify_tokens) {
-          // Periodic lightweight K<=3 probe to detect reasoning -> code transition.
-          const std::uint32_t probe_k = std::min<std::uint32_t>(3u, limit);
+                   total_m + std::min<std::uint32_t>(max_probe_k, limit) <=
+                       probe_row_cap) {
+          // Periodic lightweight probe to detect reasoning -> code transition.
+          const std::uint32_t probe_k =
+              std::min<std::uint32_t>(max_probe_k, limit);
           out[i].k = probe_k;
           out[i].probe = true;
           total_m += probe_k;
@@ -457,7 +790,8 @@ public:
                      std::uint32_t accepted_proposals, bool unclipped_by_budget,
                      double draft_ms, double verify_ms, double commit_ms,
                      std::uint32_t batch_total_m = 0,
-                     bool cold_context_projection = false) noexcept {
+                     bool cold_context_projection = false,
+                     std::uint32_t active_slots = 1U) noexcept {
     auto &st = slots_[std::min(slot_idx, slots_.size() - 1)];
     if (depth_k > 0) {
       ++st.observed_rounds;
@@ -495,7 +829,7 @@ public:
     const std::uint32_t eff_m =
         batch_total_m > 0 ? batch_total_m : (depth_k + 1u);
     if (verify_ms > 0.01 && std::isfinite(verify_ms)) {
-      const double cost_mult = verify_cost_multiplier(eff_m);
+      const double cost_mult = verify_cost_multiplier(eff_m, active_slots);
       const double implied_ar = verify_ms / std::max(1.0, cost_mult);
       ema_ar_base_ms_ = 0.80 * ema_ar_base_ms_ + 0.20 * implied_ar;
     }
@@ -538,13 +872,15 @@ public:
       kv_ms += (double(eff_ctx) / 1024.0) * kv_unit_ms * row_tiles;
     }
 
+    const std::uint32_t active_slots =
+        std::max<std::uint32_t>(1U, std::uint32_t(queries.size()));
     const double draft_ms =
         active_drafts == 0
             ? 0.0
             : (ema_draft_base_ms_ + ema_draft_tok_ms_ * double(max_k)) *
                   (1.0 + 0.35 * double(active_drafts - 1));
     const double verify_ms =
-        ema_ar_base_ms_ * verify_cost_multiplier(total_m) + kv_ms;
+        ema_ar_base_ms_ * verify_cost_multiplier(total_m, active_slots) + kv_ms;
     const double commit_ms =
         active_drafts == 0
             ? 0.0
@@ -558,39 +894,30 @@ private:
     std::uint32_t observed_rounds = 0;
     bool in_gated_backoff = false;
     bool concur_k_trimmed = false;
+    bool temp_seeded = false;
     std::uint32_t backoff_interval = 8;
     std::uint32_t backoff_remaining = 0;
   };
 
-  static void reset_slot_state(SlotState &st) noexcept {
+  static void seed_survival_prior(SlotState &st, double step_prior) noexcept {
     double p = 1.0;
     for (std::size_t j = 0; j < kMaxDepth; ++j) {
-      p *= 0.72;
+      p *= step_prior;
       st.survival[j] = p;
     }
+  }
+
+  static void reset_slot_state(SlotState &st, float temperature) noexcept {
+    const double step_prior = (temperature >= 0.0F)
+                                  ? qwen4_temperature_survival_prior(temperature)
+                                  : 0.72;
+    seed_survival_prior(st, step_prior);
     st.observed_rounds = 0;
     st.in_gated_backoff = false;
     st.concur_k_trimmed = false;
+    st.temp_seeded = (temperature >= 0.0F);
     st.backoff_interval = 8;
     st.backoff_remaining = 0;
-  }
-
-  [[nodiscard]] double verify_cost_multiplier(std::uint32_t total_m) const noexcept {
-    if (total_m <= 1)
-      return 1.0;
-    const bool is_moe = cfg_.num_experts > 0 && cfg_.experts_per_token > 0;
-    if (!is_moe)
-      return nax_band_factor(total_m);
-    // MoE: ~40% shared/attention/router + ~60% routed expert weights at M=1
-    // for 256x8 models; Qwen4 (512x10 + 36L GDN + HC + QSA + lm_head) is
-    // ~70% non-routed / ~30% routed expert traffic (1.327 GB / 4.444 GB).
-    // Expert weight bytes scale directly with unique routed experts U(M) / top_k.
-    const double u_m = expected_unique_experts(
-        cfg_.num_experts, cfg_.experts_per_token, total_m);
-    const double expert_ratio = u_m / double(cfg_.experts_per_token);
-    const double routed_share = cfg_.is_qwen4_exp ? 0.30 : 0.60;
-    return (1.0 - routed_share) * nax_band_factor(total_m) +
-           routed_share * expert_ratio;
   }
 
   [[nodiscard]] double evaluate_batch_goodput(

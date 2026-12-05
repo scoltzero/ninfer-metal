@@ -8,6 +8,7 @@
 #include "moe_nax.h"
 #include "mxfp4_nax_cache.h"
 #include "silicon_tuning.h"
+#include "spec_controller.h"
 #include "spinquant_r1_cache.h"
 #include "omlx_m5/attention.h"
 #include "omlx_m5/kv_page_pool.h"
@@ -636,16 +637,61 @@ MtpNormOffsets repair_legacy_head_norms(
 
 MtpDepthController::MtpDepthController(std::uint32_t max_depth,
                                        bool fixed_depth, double marginal_ms,
-                                       double exit_margin)
+                                       double exit_margin, bool is_qwen4_exp,
+                                       double bandwidth_scale_vs_ultra)
     : max_depth_(std::clamp<std::uint32_t>(max_depth, 1U, kMaxSupportedDepth)),
       fixed_depth_(fixed_depth),
       marginal_ms_(marginal_ms > 0.0 ? marginal_ms : kDefaultMarginalMs),
-      exit_margin_(std::clamp(exit_margin, 1.0, 2.0)) {
+      exit_margin_(std::clamp(exit_margin, 1.0, 2.0)),
+      is_qwen4_exp_(is_qwen4_exp) {
+  const double bw_scale =
+      (std::isfinite(bandwidth_scale_vs_ultra) &&
+       bandwidth_scale_vs_ultra > 0.0)
+          ? std::clamp(bandwidth_scale_vs_ultra, 0.08, 2.0)
+          : 1.0;
+  bw_inv_ = 1.0 / bw_scale;
+  if (is_qwen4_exp_ && std::abs(marginal_ms_ - kDefaultMarginalMs) < 1e-9) {
+    marginal_ms_ = detail::kQwen4DefaultMtpMarginalMs * bw_inv_;
+  }
   reset();
 }
 
-void MtpDepthController::reset_batch_state(BatchTimingState &bs) {
-  bs.cur = max_depth_;
+const MtpDepthController::BatchTimingState &
+MtpDepthController::batch_state(std::uint32_t batch_size,
+                                bool heterogeneous) const noexcept {
+  if (heterogeneous && batch_size >= 2U) {
+    return het_batch_;
+  }
+  const std::uint32_t b_idx =
+      std::clamp<std::uint32_t>(batch_size, 1U, kMaxBatchSize) - 1U;
+  return batch_[b_idx];
+}
+
+MtpDepthController::BatchTimingState &
+MtpDepthController::batch_state(std::uint32_t batch_size,
+                                bool heterogeneous) noexcept {
+  if (heterogeneous && batch_size >= 2U) {
+    return het_batch_;
+  }
+  const std::uint32_t b_idx =
+      std::clamp<std::uint32_t>(batch_size, 1U, kMaxBatchSize) - 1U;
+  return batch_[b_idx];
+}
+
+std::uint32_t
+MtpDepthController::effective_max_depth(std::uint32_t batch_size,
+                                        bool heterogeneous) const noexcept {
+  if (!is_qwen4_exp_ || batch_size <= 1U || heterogeneous) {
+    return max_depth_;
+  }
+  return std::min(max_depth_, detail::qwen4_symmetric_max_k(batch_size));
+}
+
+void MtpDepthController::reset_batch_state(BatchTimingState &bs,
+                                           std::uint32_t batch_size,
+                                           bool heterogeneous) {
+  const std::uint32_t eff_max = effective_max_depth(batch_size, heterogeneous);
+  bs.cur = eff_max;
   bs.t.fill(std::nullopt);
   bs.t_age.fill(0.0);
   bs.probe_left = 0;
@@ -653,9 +699,39 @@ void MtpDepthController::reset_batch_state(BatchTimingState &bs) {
   bs.ms_explore = 0.0;
   bs.warmup.clear();
   if (!fixed_depth_) {
-    const std::uint32_t start_d = (max_depth_ >= 3U) ? 3U : 1U;
-    for (std::uint32_t d = start_d; d <= max_depth_; ++d) {
-      bs.warmup.push_back(d);
+    if (is_qwen4_exp_) {
+      auto push_unique = [&](std::uint32_t d) {
+        const std::uint32_t clamped = std::clamp<std::uint32_t>(d, 1U, eff_max);
+        if (bs.warmup.empty() || bs.warmup.back() != clamped) {
+          bs.warmup.push_back(clamped);
+        }
+      };
+      if (batch_size >= 2U && !heterogeneous) {
+        if (request_temperature_ > 0.45F) {
+          push_unique(1U);
+          push_unique(2U);
+        } else {
+          push_unique(2U);
+          push_unique(3U);
+        }
+      } else {
+        if (request_temperature_ >= 0.0F && request_temperature_ <= 0.25F) {
+          push_unique(3U);
+          push_unique(4U);
+        } else if (request_temperature_ < 0.0F ||
+                   request_temperature_ <= 0.45F) {
+          push_unique(2U);
+          push_unique(3U);
+        } else {
+          push_unique(1U);
+          push_unique(2U);
+        }
+      }
+    } else {
+      const std::uint32_t start_d = (eff_max >= 3U) ? 3U : 1U;
+      for (std::uint32_t d = start_d; d <= eff_max; ++d) {
+        bs.warmup.push_back(d);
+      }
     }
     if (!bs.warmup.empty()) {
       bs.cur = bs.warmup.front();
@@ -664,21 +740,27 @@ void MtpDepthController::reset_batch_state(BatchTimingState &bs) {
 }
 
 void MtpDepthController::reset() {
-  p_.fill(0.78);
+  p_.fill(is_qwen4_exp_
+              ? detail::qwen4_temperature_survival_prior(request_temperature_)
+              : 0.78);
   cycles_ = 0;
   exit_streak_ = 0;
   streak_spec_ = 0;
   active_batch_ = 1;
+  active_heterogeneous_ = false;
   last_context_tokens_ = 0;
-  for (auto &bs : batch_) {
-    reset_batch_state(bs);
+  for (std::uint32_t b = 0U; b < kMaxBatchSize; ++b) {
+    reset_batch_state(batch_[b], b + 1U, false);
   }
+  reset_batch_state(het_batch_, 2U, true);
 }
 
-void MtpDepthController::on_new_request(std::uint32_t context_tokens) noexcept {
+void MtpDepthController::on_new_request(std::uint32_t context_tokens,
+                                        float temperature) noexcept {
   if (fixed_depth_) {
     return;
   }
+  request_temperature_ = temperature;
   try {
     reset();
   } catch (...) {
@@ -688,36 +770,33 @@ void MtpDepthController::on_new_request(std::uint32_t context_tokens) noexcept {
 
 std::uint32_t
 MtpDepthController::select_depth(std::uint32_t max_allowed_k,
-                                 std::uint32_t batch_size) const noexcept {
+                                 std::uint32_t batch_size,
+                                 bool heterogeneous) const noexcept {
   if (max_allowed_k == 0U) {
     return 0U;
   }
   if (fixed_depth_) {
     return std::min(max_allowed_k, max_depth_);
   }
-  const std::uint32_t b_idx =
-      std::clamp<std::uint32_t>(batch_size, 1U, kMaxBatchSize) - 1U;
-  const auto &bs = batch_[b_idx];
+  const auto &bs = batch_state(batch_size, heterogeneous);
   const std::uint32_t target =
       !bs.warmup.empty() ? bs.warmup.front() : bs.cur;
   return std::min(target, max_allowed_k);
 }
 
-bool MtpDepthController::is_probing(std::uint32_t batch_size) const noexcept {
+bool MtpDepthController::is_probing(std::uint32_t batch_size,
+                                    bool heterogeneous) const noexcept {
   if (fixed_depth_) {
     return false;
   }
-  const std::uint32_t b_idx =
-      std::clamp<std::uint32_t>(batch_size, 1U, kMaxBatchSize) - 1U;
-  const auto &bs = batch_[b_idx];
+  const auto &bs = batch_state(batch_size, heterogeneous);
   return !bs.warmup.empty() || bs.probe_left > 0U;
 }
 
 std::uint32_t
-MtpDepthController::current_depth(std::uint32_t batch_size) const noexcept {
-  const std::uint32_t b_idx =
-      std::clamp<std::uint32_t>(batch_size, 1U, kMaxBatchSize) - 1U;
-  const auto &bs = batch_[b_idx];
+MtpDepthController::current_depth(std::uint32_t batch_size,
+                                  bool heterogeneous) const noexcept {
+  const auto &bs = batch_state(batch_size, heterogeneous);
   return !bs.warmup.empty() ? bs.warmup.front() : bs.cur;
 }
 
@@ -726,7 +805,22 @@ double MtpDepthController::p_eff(std::uint32_t j) const noexcept {
   while (idx > 0U && !p_[idx].has_value()) {
     --idx;
   }
-  return p_[idx].value_or(0.78);
+  const double fallback =
+      is_qwen4_exp_
+          ? detail::qwen4_temperature_survival_prior(request_temperature_)
+          : 0.78;
+  return p_[idx].value_or(fallback);
+}
+
+double MtpDepthController::position_survival(std::uint32_t pos) const noexcept {
+  if (pos >= max_depth_) {
+    return 0.0;
+  }
+  double run = 1.0;
+  for (std::uint32_t j = 0U; j <= pos; ++j) {
+    run *= p_eff(j);
+  }
+  return run;
 }
 
 double
@@ -749,8 +843,9 @@ MtpDepthController::marginal_est(const BatchTimingState &bs) const noexcept {
   return marginal_ms_;
 }
 
-double MtpDepthController::t_est(const BatchTimingState &bs,
-                                 std::uint32_t d) const noexcept {
+double MtpDepthController::t_est(const BatchTimingState &bs, std::uint32_t d,
+                                 std::uint32_t batch_size,
+                                 bool heterogeneous) const noexcept {
   if (d <= max_depth_ && bs.t[d].has_value()) {
     return *bs.t[d];
   }
@@ -770,6 +865,25 @@ double MtpDepthController::t_est(const BatchTimingState &bs,
       closest_d = cand;
     }
   }
+  if (is_qwen4_exp_) {
+    const std::uint32_t eff_slots = std::max<std::uint32_t>(1U, batch_size);
+    const std::uint32_t other_rows =
+        (heterogeneous && eff_slots >= 2U) ? 1U : 0U;
+    const double ar_ms = detail::kQwen4ArBaseMs * bw_inv_;
+    const double draft_base = detail::kQwen4DraftBaseMs * bw_inv_;
+    const double draft_tok = detail::kQwen4DraftTokMs * bw_inv_;
+    const double tgt_model = detail::qwen4_mtp_cycle_cost_ms(
+        d, eff_slots, other_rows, ar_ms, draft_base, draft_tok,
+        detail::kQwen4CommitMs);
+    if (!any) {
+      return tgt_model;
+    }
+    const double ref_model = detail::qwen4_mtp_cycle_cost_ms(
+        closest_d, eff_slots, other_rows, ar_ms, draft_base, draft_tok,
+        detail::kQwen4CommitMs);
+    return std::max(1e-3, (*bs.t[closest_d]) *
+                              (tgt_model / std::max(1e-6, ref_model)));
+  }
   if (!any) {
     return 30.0 + marginal_ms_ * double(d);
   }
@@ -782,35 +896,37 @@ double MtpDepthController::t_est(const BatchTimingState &bs,
 }
 
 double MtpDepthController::score_for(const BatchTimingState &bs,
-                                     std::uint32_t d) const noexcept {
+                                     std::uint32_t d, std::uint32_t batch_size,
+                                     bool heterogeneous) const noexcept {
   double expected = 1.0;
   double run = 1.0;
   for (std::uint32_t j = 0U; j < d && j < max_depth_; ++j) {
     run *= p_eff(j);
     expected += run;
   }
-  return expected / std::max(1e-6, t_est(bs, d));
+  return expected / std::max(1e-6, t_est(bs, d, batch_size, heterogeneous));
 }
 
-double MtpDepthController::score(std::uint32_t d,
-                                 std::uint32_t batch_size) const noexcept {
-  const std::uint32_t b_idx =
-      std::clamp<std::uint32_t>(batch_size, 1U, kMaxBatchSize) - 1U;
-  return score_for(batch_[b_idx], d);
+double MtpDepthController::score(std::uint32_t d, std::uint32_t batch_size,
+                                 bool heterogeneous) const noexcept {
+  const auto &bs = batch_state(batch_size, heterogeneous);
+  return score_for(bs, d, batch_size, heterogeneous);
 }
 
 bool MtpDepthController::speculation_losing(
-    const BatchTimingState &bs) const noexcept {
+    const BatchTimingState &bs, std::uint32_t batch_size,
+    bool heterogeneous) const noexcept {
   if (!bs.warmup.empty() || !bs.t[0].has_value()) {
     return false;
   }
-  const double base = score_for(bs, 0U);
+  const double base = score_for(bs, 0U, batch_size, heterogeneous);
   if (base <= 0.0) {
     return false;
   }
+  const std::uint32_t eff_max = effective_max_depth(batch_size, heterogeneous);
   double best = 0.0;
-  for (std::uint32_t d = 1U; d <= max_depth_; ++d) {
-    best = std::max(best, score_for(bs, d));
+  for (std::uint32_t d = 1U; d <= eff_max; ++d) {
+    best = std::max(best, score_for(bs, d, batch_size, heterogeneous));
   }
   return best < base * exit_margin_;
 }
@@ -820,23 +936,24 @@ bool MtpDepthController::should_exit() const noexcept {
       streak_spec_ < kExitConfirm) {
     return false;
   }
-  const auto &bs =
-      batch_[std::clamp<std::uint32_t>(active_batch_, 1U, kMaxBatchSize) - 1U];
+  const auto &bs = batch_state(active_batch_, active_heterogeneous_);
   return bs.t[0].has_value() && bs.t_age[0] <= kProbePeriodMaxMs;
 }
 
 std::uint32_t
-MtpDepthController::best_depth(const BatchTimingState &bs) const noexcept {
+MtpDepthController::best_depth(const BatchTimingState &bs,
+                               std::uint32_t batch_size,
+                               bool heterogeneous) const noexcept {
+  const std::uint32_t eff_max = effective_max_depth(batch_size, heterogeneous);
   std::uint32_t best_d =
-      (bs.cur <= max_depth_ && (bs.cur > 0U || bs.t[0].has_value())) ? bs.cur
-                                                                     : 1U;
-  double best_s = score_for(bs, best_d);
+      (bs.cur <= eff_max && (bs.cur > 0U || bs.t[0].has_value())) ? bs.cur : 1U;
+  double best_s = score_for(bs, best_d, batch_size, heterogeneous);
   const std::uint32_t first_d = bs.t[0].has_value() ? 0U : 1U;
-  for (std::uint32_t d = first_d; d <= max_depth_; ++d) {
+  for (std::uint32_t d = first_d; d <= eff_max; ++d) {
     if (d == best_d) {
       continue;
     }
-    const double s = score_for(bs, d);
+    const double s = score_for(bs, d, batch_size, heterogeneous);
     const double thresh = (d == bs.cur) ? best_s : (best_s * kHysteresis);
     if (s > thresh) {
       best_d = d;
@@ -847,21 +964,25 @@ MtpDepthController::best_depth(const BatchTimingState &bs) const noexcept {
 }
 
 std::optional<std::uint32_t>
-MtpDepthController::best_rival(const BatchTimingState &bs) const noexcept {
-  const double cur_s = score_for(bs, bs.cur);
+MtpDepthController::best_rival(const BatchTimingState &bs,
+                               std::uint32_t batch_size,
+                               bool heterogeneous) const noexcept {
+  const double cur_s = score_for(bs, bs.cur, batch_size, heterogeneous);
   if (cur_s <= 0.0) {
-    return most_stale(bs);
+    return most_stale(bs, batch_size, heterogeneous);
   }
-  const bool allow_zero = p_eff(0) < 0.45;
-  const std::uint32_t max_idx = allow_zero ? max_depth_ : (max_depth_ - 1U);
+  const std::uint32_t eff_max = effective_max_depth(batch_size, heterogeneous);
+  const double zero_thr = is_qwen4_exp_ ? 0.58 : 0.45;
+  const bool allow_zero = p_eff(0) < zero_thr;
+  const std::uint32_t max_idx = allow_zero ? eff_max : (eff_max - 1U);
   std::optional<std::uint32_t> rival;
   double rival_s = 0.0;
   for (std::uint32_t idx = 0U; idx <= max_idx; ++idx) {
-    const std::uint32_t d = (idx < max_depth_) ? (idx + 1U) : 0U;
+    const std::uint32_t d = (idx < eff_max) ? (idx + 1U) : 0U;
     if (d == bs.cur) {
       continue;
     }
-    const double s = score_for(bs, d);
+    const double s = score_for(bs, d, batch_size, heterogeneous);
     if (s > rival_s) {
       rival = d;
       rival_s = s;
@@ -874,13 +995,17 @@ MtpDepthController::best_rival(const BatchTimingState &bs) const noexcept {
 }
 
 std::optional<std::uint32_t>
-MtpDepthController::most_stale(const BatchTimingState &bs) const noexcept {
-  const bool allow_zero = p_eff(0) < 0.45;
-  const std::uint32_t max_idx = allow_zero ? max_depth_ : (max_depth_ - 1U);
+MtpDepthController::most_stale(const BatchTimingState &bs,
+                               std::uint32_t batch_size,
+                               bool heterogeneous) const noexcept {
+  const std::uint32_t eff_max = effective_max_depth(batch_size, heterogeneous);
+  const double zero_thr = is_qwen4_exp_ ? 0.58 : 0.45;
+  const bool allow_zero = p_eff(0) < zero_thr;
+  const std::uint32_t max_idx = allow_zero ? eff_max : (eff_max - 1U);
   std::optional<std::uint32_t> target;
   double max_age = -1.0;
   for (std::uint32_t idx = 0U; idx <= max_idx; ++idx) {
-    const std::uint32_t d = (idx < max_depth_) ? (idx + 1U) : 0U;
+    const std::uint32_t d = (idx < eff_max) ? (idx + 1U) : 0U;
     if (d == bs.cur) {
       continue;
     }
@@ -916,7 +1041,8 @@ void MtpDepthController::update_time(BatchTimingState &bs, std::uint32_t used,
 
 void MtpDepthController::observe(std::uint32_t used, std::uint32_t accepted,
                                  double cycle_ms, bool time_sample,
-                                 std::uint32_t batch_size) noexcept {
+                                 std::uint32_t batch_size,
+                                 bool heterogeneous) noexcept {
   ++cycles_;
   used = std::min(used, max_depth_);
   accepted = std::min(accepted, used);
@@ -936,7 +1062,12 @@ void MtpDepthController::observe(std::uint32_t used, std::uint32_t accepted,
   }
 
   active_batch_ = std::clamp<std::uint32_t>(batch_size, 1U, kMaxBatchSize);
-  auto &bs = batch_[active_batch_ - 1U];
+  active_heterogeneous_ = heterogeneous && active_batch_ >= 2U;
+  auto &bs = batch_state(active_batch_, active_heterogeneous_);
+  const std::uint32_t eff_max =
+      effective_max_depth(active_batch_, active_heterogeneous_);
+  const double zero_probe_thr = is_qwen4_exp_ ? 0.58 : 0.45;
+  const double zero_warmup_thr = is_qwen4_exp_ ? 0.60 : 0.48;
 
   cycle_ms = std::max(0.0, cycle_ms);
   if (time_sample) {
@@ -953,7 +1084,7 @@ void MtpDepthController::observe(std::uint32_t used, std::uint32_t accepted,
   bs.ms_probe += cycle_ms;
   bs.ms_explore += cycle_ms;
 
-  if (speculation_losing(bs)) {
+  if (speculation_losing(bs, active_batch_, active_heterogeneous_)) {
     ++exit_streak_;
     if (used > 0U && time_sample) {
       ++streak_spec_;
@@ -968,7 +1099,8 @@ void MtpDepthController::observe(std::uint32_t used, std::uint32_t accepted,
       return;
     }
     bs.warmup.erase(bs.warmup.begin());
-    if (bs.warmup.empty() && !bs.t[0].has_value() && p_eff(0) < 0.48) {
+    if (bs.warmup.empty() && !bs.t[0].has_value() &&
+        p_eff(0) < zero_warmup_thr) {
       try {
         bs.warmup.push_back(0U);
       } catch (...) {
@@ -978,12 +1110,13 @@ void MtpDepthController::observe(std::uint32_t used, std::uint32_t accepted,
       bs.cur = bs.warmup.front();
       return;
     }
-    bs.cur = best_depth(bs);
+    bs.cur = best_depth(bs, active_batch_, active_heterogeneous_);
     bs.ms_probe = 0.0;
     return;
   }
 
-  if (!bs.t[0].has_value() && p_eff(0) < 0.45 && bs.probe_left == 0U) {
+  if (!bs.t[0].has_value() && p_eff(0) < zero_probe_thr &&
+      bs.probe_left == 0U) {
     bs.cur = 0U;
     bs.probe_left = 1U;
     bs.ms_probe = 0.0;
@@ -1003,9 +1136,9 @@ void MtpDepthController::observe(std::uint32_t used, std::uint32_t accepted,
   if (bs.probe_left == 0U && exit_streak_ >= kExitStreak &&
       streak_spec_ < kExitConfirm) {
     std::uint32_t best_spec = 1U;
-    double best_s = score_for(bs, 1U);
-    for (std::uint32_t d = 2U; d <= max_depth_; ++d) {
-      const double s = score_for(bs, d);
+    double best_s = score_for(bs, 1U, active_batch_, active_heterogeneous_);
+    for (std::uint32_t d = 2U; d <= eff_max; ++d) {
+      const double s = score_for(bs, d, active_batch_, active_heterogeneous_);
       if (s > best_s) {
         best_s = s;
         best_spec = d;
@@ -1020,20 +1153,23 @@ void MtpDepthController::observe(std::uint32_t used, std::uint32_t accepted,
   if (bs.probe_left > 0U) {
     --bs.probe_left;
     if (bs.probe_left == 0U) {
-      bs.cur = best_depth(bs);
+      bs.cur = best_depth(bs, active_batch_, active_heterogeneous_);
       bs.ms_probe = 0.0;
     }
     return;
   }
 
-  bs.cur = best_depth(bs);
-  if (max_depth_ > 1U) {
+  bs.cur = best_depth(bs, active_batch_, active_heterogeneous_);
+  if (eff_max > 1U) {
     const double period =
         std::max(kProbePeriodMs, double(kProbeLen) * cycle_ms / kProbeDuty);
     if (bs.ms_probe >= period) {
       const bool explore_due =
           bs.ms_explore >= std::max(kProbePeriodMaxMs, 2.0 * period);
-      const auto target = explore_due ? most_stale(bs) : best_rival(bs);
+      const auto target =
+          explore_due
+              ? most_stale(bs, active_batch_, active_heterogeneous_)
+              : best_rival(bs, active_batch_, active_heterogeneous_);
       if (target.has_value()) {
         bs.cur = *target;
         bs.probe_left = kProbeLen;

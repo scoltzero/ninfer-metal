@@ -70,23 +70,35 @@ public:
   explicit MtpDepthController(std::uint32_t max_depth = kDefaultMaxDepth,
                               bool fixed_depth = false,
                               double marginal_ms = kDefaultMarginalMs,
-                              double exit_margin = kDefaultExitMargin);
+                              double exit_margin = kDefaultExitMargin,
+                              bool is_qwen4_exp = false,
+                              double bandwidth_scale_vs_ultra = 1.0);
 
   void reset();
-  void on_new_request(std::uint32_t context_tokens = 0) noexcept;
+  void on_new_request(std::uint32_t context_tokens = 0,
+                      float temperature = -1.0F) noexcept;
   [[nodiscard]] std::uint32_t
   select_depth(std::uint32_t max_allowed_k,
-               std::uint32_t batch_size = 1U) const noexcept;
-  [[nodiscard]] bool is_probing(std::uint32_t batch_size = 1U) const noexcept;
+               std::uint32_t batch_size = 1U,
+               bool heterogeneous = false) const noexcept;
+  [[nodiscard]] bool is_probing(std::uint32_t batch_size = 1U,
+                                bool heterogeneous = false) const noexcept;
   void observe(std::uint32_t used, std::uint32_t accepted, double cycle_ms,
-               bool time_sample = true,
-               std::uint32_t batch_size = 1U) noexcept;
+               bool time_sample = true, std::uint32_t batch_size = 1U,
+               bool heterogeneous = false) noexcept;
   [[nodiscard]] bool should_exit() const noexcept;
   [[nodiscard]] bool fixed_depth() const noexcept { return fixed_depth_; }
-  [[nodiscard]] std::uint32_t current_depth(std::uint32_t batch_size = 1U) const noexcept;
+  [[nodiscard]] bool is_qwen4_exp() const noexcept { return is_qwen4_exp_; }
+  [[nodiscard]] std::uint32_t
+  current_depth(std::uint32_t batch_size = 1U,
+                bool heterogeneous = false) const noexcept;
   [[nodiscard]] std::uint64_t cycles() const noexcept { return cycles_; }
   [[nodiscard]] double score(std::uint32_t depth,
-                             std::uint32_t batch_size = 1U) const noexcept;
+                             std::uint32_t batch_size = 1U,
+                             bool heterogeneous = false) const noexcept;
+  // Cumulative survival S(pos) = prod_{j=0..pos} p_eff(j): marginal expected
+  // accepted tokens added by draft position `pos` (0-indexed).
+  [[nodiscard]] double position_survival(std::uint32_t pos) const noexcept;
 
 private:
   struct BatchTimingState {
@@ -99,19 +111,35 @@ private:
     std::vector<std::uint32_t> warmup;
   };
 
-  void reset_batch_state(BatchTimingState &bs);
+  void reset_batch_state(BatchTimingState &bs, std::uint32_t batch_size,
+                         bool heterogeneous);
+  [[nodiscard]] const BatchTimingState &
+  batch_state(std::uint32_t batch_size, bool heterogeneous) const noexcept;
+  [[nodiscard]] BatchTimingState &
+  batch_state(std::uint32_t batch_size, bool heterogeneous) noexcept;
+  [[nodiscard]] std::uint32_t
+  effective_max_depth(std::uint32_t batch_size,
+                      bool heterogeneous) const noexcept;
   [[nodiscard]] double p_eff(std::uint32_t j) const noexcept;
   [[nodiscard]] double marginal_est(const BatchTimingState &bs) const noexcept;
-  [[nodiscard]] double t_est(const BatchTimingState &bs,
-                             std::uint32_t d) const noexcept;
-  [[nodiscard]] double score_for(const BatchTimingState &bs,
-                                 std::uint32_t d) const noexcept;
-  [[nodiscard]] bool speculation_losing(const BatchTimingState &bs) const noexcept;
-  [[nodiscard]] std::uint32_t best_depth(const BatchTimingState &bs) const noexcept;
+  [[nodiscard]] double t_est(const BatchTimingState &bs, std::uint32_t d,
+                             std::uint32_t batch_size,
+                             bool heterogeneous) const noexcept;
+  [[nodiscard]] double score_for(const BatchTimingState &bs, std::uint32_t d,
+                                 std::uint32_t batch_size,
+                                 bool heterogeneous) const noexcept;
+  [[nodiscard]] bool speculation_losing(const BatchTimingState &bs,
+                                        std::uint32_t batch_size,
+                                        bool heterogeneous) const noexcept;
+  [[nodiscard]] std::uint32_t best_depth(const BatchTimingState &bs,
+                                         std::uint32_t batch_size,
+                                         bool heterogeneous) const noexcept;
   [[nodiscard]] std::optional<std::uint32_t>
-  best_rival(const BatchTimingState &bs) const noexcept;
+  best_rival(const BatchTimingState &bs, std::uint32_t batch_size,
+             bool heterogeneous) const noexcept;
   [[nodiscard]] std::optional<std::uint32_t>
-  most_stale(const BatchTimingState &bs) const noexcept;
+  most_stale(const BatchTimingState &bs, std::uint32_t batch_size,
+             bool heterogeneous) const noexcept;
   void update_time(BatchTimingState &bs, std::uint32_t used,
                    double cycle_ms) noexcept;
 
@@ -119,10 +147,15 @@ private:
   bool fixed_depth_ = false;
   double marginal_ms_ = kDefaultMarginalMs;
   double exit_margin_ = kDefaultExitMargin;
+  bool is_qwen4_exp_ = false;
+  double bw_inv_ = 1.0;
+  float request_temperature_ = -1.0F;
 
   std::array<std::optional<double>, kMaxSupportedDepth> p_{};
   std::array<BatchTimingState, kMaxBatchSize> batch_{};
+  BatchTimingState het_batch_{};
   std::uint32_t active_batch_ = 1;
+  bool active_heterogeneous_ = false;
   std::uint32_t last_context_tokens_ = 0;
   std::uint64_t cycles_ = 0;
   std::uint32_t exit_streak_ = 0;
