@@ -550,9 +550,6 @@ struct MIVProfileDetailCard: View {
 
     private var samplingEntries: [(label: String, value: Double, min: Double, max: Double, fmt: String)] {
         var list: [(String, Double, Double, Double, String)] = []
-        if let v = generation["temperature"].flatMap(Double.init) {
-            list.append((String(localized: "profile.detail.sampling.temperature", defaultValue: "温度"), v, 0, 2, "%.2f"))
-        }
         if let v = generation["top_p"].flatMap(Double.init) {
             list.append((String(localized: "profile.detail.sampling.top_p", defaultValue: "TOP P"), v, 0, 1, "%.2f"))
         }

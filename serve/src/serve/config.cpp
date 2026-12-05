@@ -1351,10 +1351,18 @@ nlohmann::json generation_defaults(const nlohmann::json &object, const std::stri
       "max_tokens", "temperature", "top_p", "min_p", "top_k", "seed",
       "repetition_penalty", "presence_penalty", "frequency_penalty",
       "repetition_context_size", "enable_thinking", "thinking_budget",
-      "reasoning_effort", "chat_template_kwargs", "stop"};
+      "reasoning_effort", "chat_template_kwargs", "stop",
+      "temp_route_thinking_tools", "temp_route_thinking_chat",
+      "temp_route_direct_tools", "temp_route_direct_chat"};
   for (const auto &[name, value] : values.items()) {
     if (!supported.contains(name))
       throw std::invalid_argument("Unsupported generation default: " + name);
+    if (name.starts_with("temp_route_") && !value.is_null()) {
+      if (!value.is_number() || !std::isfinite(value.get<double>()) ||
+          value.get<double>() < 0.0) {
+        throw std::invalid_argument(name + " must be a finite number >= 0");
+      }
+    }
   }
   if (values.contains("chat_template_kwargs") && !values.at("chat_template_kwargs").is_object())
     throw std::invalid_argument("chat_template_kwargs must be an object");

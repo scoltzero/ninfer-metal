@@ -39,7 +39,6 @@ struct MIVServerScreen: View {
     // Default Profile
     @State private var samplingContextText: String
     @State private var samplingMaxTokensText: String
-    @State private var samplingTemperatureText: String
     @State private var samplingTopPText: String
     @State private var samplingTopKText: String
     @State private var samplingRepetitionPenaltyText: String
@@ -84,7 +83,6 @@ struct MIVServerScreen: View {
 
         _samplingContextText = State(initialValue: s.maxContext.map(String.init) ?? "")
         _samplingMaxTokensText = State(initialValue: gen["max_tokens"] ?? "")
-        _samplingTemperatureText = State(initialValue: gen["temperature"] ?? "")
         _samplingTopPText = State(initialValue: gen["top_p"] ?? "")
         _samplingTopKText = State(initialValue: gen["top_k"] ?? "")
         _samplingRepetitionPenaltyText = State(initialValue: gen["repetition_penalty"] ?? "")
@@ -136,7 +134,6 @@ struct MIVServerScreen: View {
             if (Int(samplingContextText.trimmingCharacters(in: .whitespaces))) != service.settings.maxContext { return true }
             let gen = service.globalGeneration
             if samplingMaxTokensText.trimmingCharacters(in: .whitespaces) != (gen["max_tokens"] ?? "") { return true }
-            if samplingTemperatureText.trimmingCharacters(in: .whitespaces) != (gen["temperature"] ?? "") { return true }
             if samplingTopPText.trimmingCharacters(in: .whitespaces) != (gen["top_p"] ?? "") { return true }
             if samplingTopKText.trimmingCharacters(in: .whitespaces) != (gen["top_k"] ?? "") { return true }
             if samplingRepetitionPenaltyText.trimmingCharacters(in: .whitespaces) != (gen["repetition_penalty"] ?? "") { return true }
@@ -402,11 +399,6 @@ struct MIVServerScreen: View {
                     sublabel: String(localized: "server.profile.max_tokens.sub", defaultValue: "Server-wide cap on generated tokens."),
                     mivSetting: true) {
                     TextInput(text: $samplingMaxTokensText, mono: true, suffix: "tk", width: .controlCompact)
-                }
-                Row(label: String(localized: "server.profile.temperature", defaultValue: "Temperature"),
-                    sublabel: String(localized: "server.profile.temperature.sub", defaultValue: "Sampling randomness (0–2)."),
-                    mivSetting: true) {
-                    TextInput(text: $samplingTemperatureText, placeholder: "0.7", mono: true, width: .controlNarrow)
                 }
                 Row(label: String(localized: "server.profile.top_p", defaultValue: "Top P"),
                     sublabel: String(localized: "server.profile.top_p.sub", defaultValue: "Nucleus sampling cutoff (0–1)."),
@@ -845,7 +837,6 @@ struct MIVServerScreen: View {
         portText = "8080"
         samplingContextText = ""
         samplingMaxTokensText = ""
-        samplingTemperatureText = ""
         samplingTopPText = ""
         samplingTopKText = ""
         samplingRepetitionPenaltyText = ""
@@ -881,8 +872,8 @@ struct MIVServerScreen: View {
                 _ = try nextSettings.launchArguments()
 
                 var gen = service.globalGeneration
+                gen.removeValue(forKey: "temperature")
                 gen["max_tokens"] = samplingMaxTokensText.trimmingCharacters(in: .whitespaces)
-                gen["temperature"] = samplingTemperatureText.trimmingCharacters(in: .whitespaces)
                 gen["top_p"] = samplingTopPText.trimmingCharacters(in: .whitespaces)
                 gen["top_k"] = samplingTopKText.trimmingCharacters(in: .whitespaces)
                 gen["repetition_penalty"] = samplingRepetitionPenaltyText.trimmingCharacters(in: .whitespaces)

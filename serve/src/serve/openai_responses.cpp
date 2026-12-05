@@ -2045,9 +2045,20 @@ bool prepare_responses_request(
       out.reasoning.thinking_budget->budget =
           std::min(out.reasoning.thinking_budget->budget, cap);
     }
-    apply_default_thinking_temperature_if_active(
-        out.sampling.spec, omitted_temp_candidate, out.intent,
-        out.prompt_opens_think, out.reasoning.thinking_budget);
+    const bool caller_explicit_top_k =
+        body.contains("top_k") && !body.at("top_k").is_null();
+    const bool has_tools_or_structured =
+        (out.tools.tools_enabled && !tools_empty) ||
+        out.text_format.best_effort_json;
+    apply_routed_temperature_if_omitted(
+        out.sampling.spec, omitted_temp_candidate, target->generation_defaults,
+        out.intent, has_tools_or_structured, out.prompt_opens_think,
+        out.reasoning.thinking_budget, caller_explicit_top_k);
+    if (out.sampling.spec.temperature > 0.0F &&
+        !out.sampling.spec.explicit_seed && out.sampling.spec.seed == 0ULL) {
+      out.sampling.spec.seed = generate_nonzero_random_seed();
+      out.sampling.spec.auto_generated_seed = true;
+    }
   } catch (const RequestCancelledException &) {
     if (cbs.on_client_disconnect) {
       cbs.on_client_disconnect(out.stream);

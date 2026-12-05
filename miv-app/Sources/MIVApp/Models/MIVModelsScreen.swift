@@ -964,7 +964,9 @@ private struct MIVModelSettings: View {
 
     init(service: CoreService, initial: MIVLibraryModel, initialPage: ModelPage = .overview, back: @escaping () -> Void) {
         self.service = service
-        _draft = State(initialValue: initial.migratingLegacyANE)
+        var migrated = initial.migratingLegacyANE
+        MIVTemperatureRoute.populateMissingDefaults(in: &migrated.generation)
+        _draft = State(initialValue: migrated)
         _page = State(initialValue: initialPage)
         _globalProfiles = State(initialValue: MIVModelPresetStore.load(from: service.defaults))
         self.back = back
@@ -1226,7 +1228,7 @@ private struct MIVModelSettings: View {
                         pageRow(.acceleration, symbol: "bolt.fill", gradient: SquircleGradient.performance, value: specSummary)
                         pageRow(.kvAccel, symbol: "cylinder.split.1x2.fill", gradient: SquircleGradient.throughputBench, value: kvAccelSummary)
                         pageRow(.advanced, symbol: "gearshape.fill", gradient: SquircleGradient.server)
-                        pageRow(.miv, symbol: "cpu.fill", gradient: SquircleGradient.quantization, last: true)
+                        pageRow(.miv, symbol: "cpu.fill", gradient: SquircleGradient.quantization, value: MIVTemperatureRoute.summary(in: draft.generation), last: true)
                     }
                     .padding(.top, 8)
 
@@ -1257,7 +1259,39 @@ private struct MIVModelSettings: View {
                            title: "对话模板参数", generation: true)
 
                 case .miv:
-                    SectionHeader("配置来源", subtitle: "单模型设置优先于本机启动默认值及 TOML。留空继承原配置；调整这些参数需要重新加载模型。")
+                    HStack(alignment: .firstTextBaseline) {
+                        SectionHeader(
+                            String(localized: "settings.miv.temp_route.section.title", defaultValue: "模型温度路由"),
+                            subtitle: String(localized: "settings.miv.temp_route.section.sub",
+                                             defaultValue: "当客户端请求未显式指定 temperature 时，按「思考状态 × 工具调用」自动选择温度。")
+                        )
+                        Spacer()
+                        Button(String(localized: "settings.miv.temp_route.restore_defaults", defaultValue: "恢复推荐值")) {
+                            MIVTemperatureRoute.applyRecommendedDefaults(to: &draft.generation)
+                            message = String(localized: "settings.miv.temp_route.restored_msg",
+                                             defaultValue: "已恢复推荐温度路由（0.4 / 0.6 / 0.2 / 0.7），保存后生效。")
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                        .padding(.trailing, 14)
+                    }
+                    ListGroup {
+                        ForEach(MIVTemperatureRoute.allCases) { route in
+                            let binding = Binding<String>(
+                                get: { draft.generation[route.rawValue] ?? "" },
+                                set: { draft.generation[route.rawValue] = $0 }
+                            )
+                            Row(label: route.label,
+                                sublabel: route.detail,
+                                mivSetting: true,
+                                isLast: route == MIVTemperatureRoute.allCases.last) {
+                                TextInput(text: binding, placeholder: route.recommendedValue, mono: true, width: .controlCompact)
+                            }
+                        }
+                    }
+
+                    fields(ModelField.miv, title: String(localized: "settings.miv.engram.section.title", defaultValue: "Engram 与外部存储"))
+
+                    SectionHeader("配置来源", subtitle: "单模型设置优先于本机启动默认值及 TOML。留空继承原配置；调整存储位置需要重新加载模型。")
                     ListGroup {
                         Row(label: "外部配置文件", sublabel: service.effectiveConfigURL?.path ?? "使用核心内置默认值", isLast: true) {
                             if let url = service.effectiveConfigURL {
@@ -1266,7 +1300,6 @@ private struct MIVModelSettings: View {
                             }
                         }
                     }
-                    fields(ModelField.miv, title: "MIV 核心参数")
 
                 case .profiles:
                     let meta = service.metadata(for: draft)
@@ -1902,7 +1935,6 @@ private struct MIVModelSettings: View {
                 values[field.id] = String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
             }
         }
-        if object["do_sample"] as? Bool == false { values["temperature"] = "0" }
         guard !values.isEmpty else { throw CoreFailure("该文件没有可用于 MIV 的生成参数。") }
         _ = try ModelField.typed(values, fields: ModelField.generation)
         return values
@@ -1929,7 +1961,9 @@ private struct MIVModelSettings: View {
         let keys: [ModelField]
         switch page {
         case .overview:
-            draft.generation = [:]
+            for field in ModelField.generation where !["reasoning_effort", "chat_template_kwargs"].contains(field.id) {
+                draft.generation.removeValue(forKey: field.id)
+            }
             draft.displayName = ""
             draft.alias = ""
             draft.favorite = false
@@ -1941,7 +1975,9 @@ private struct MIVModelSettings: View {
             draft.generation.removeValue(forKey: "chat_template_kwargs")
             draft.generation.removeValue(forKey: "reasoning_effort")
             keys = ModelField.advanced
-        case .miv: keys = ModelField.miv
+        case .miv:
+            MIVTemperatureRoute.applyRecommendedDefaults(to: &draft.generation)
+            keys = ModelField.miv
         case .profiles:
             draft.activeProfile = nil
             message = String(localized: "profile.banner.detached_msg", defaultValue: "已解除配置档绑定，当前参数保留在模型编辑中。")

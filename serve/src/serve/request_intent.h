@@ -67,18 +67,45 @@ void apply_generation_defaults_ordered(
     OrderedJson &body, const nlohmann::json &defaults,
     const ChatTemplate *chat_template = nullptr);
 
-inline constexpr float kDefaultThinkingTemperature = 0.6F;
+inline constexpr float kDefaultTempThinkingTools = 0.4F;
+inline constexpr float kDefaultTempThinkingChat = 0.6F;
+inline constexpr float kDefaultTempDirectTools = 0.2F;
+inline constexpr float kDefaultTempDirectChat = 0.7F;
+inline constexpr float kDefaultThinkingTemperature = kDefaultTempThinkingChat;
+
+inline constexpr std::string_view kTempRouteThinkingToolsKey =
+    "temp_route_thinking_tools";
+inline constexpr std::string_view kTempRouteThinkingChatKey =
+    "temp_route_thinking_chat";
+inline constexpr std::string_view kTempRouteDirectToolsKey =
+    "temp_route_direct_tools";
+inline constexpr std::string_view kTempRouteDirectChatKey =
+    "temp_route_direct_chat";
+
+[[nodiscard]] bool is_temperature_route_key(std::string_view key) noexcept;
 
 // Returns true before apply_generation_defaults_ordered() mutates `raw_body`
 // when the client omitted `temperature`, server `generation_defaults` did not
-// pin `temperature`, and the model's `generation_config.json` ships a default
-// `temperature >= 1.0` (e.g. Qwen3.8 `temperature: 1.0`).
+// pin a legacy scalar `temperature`, and either `temp_route_*` is configured or
+// the model's `generation_config.json` enables positive-temperature sampling.
 [[nodiscard]] bool is_omitted_thinking_temperature_candidate(
     const OrderedJson &raw_body, const nlohmann::json &generation_defaults,
     const ChatTemplate *chat_template) noexcept;
 
-// Applies `kDefaultThinkingTemperature` (`0.6`) post-render when the request is
-// an omitted-temperature candidate and thinking mode is active.
+// Applies the 4-way Model Temperature Routing table post-render when the caller
+// omitted `temperature`:
+// - thinking + tools/structured -> temp_route_thinking_tools (default 0.4)
+// - thinking + chat (no tools)  -> temp_route_thinking_chat  (default 0.6)
+// - direct   + tools/structured -> temp_route_direct_tools   (default 0.2)
+// - direct   + chat (no tools)  -> temp_route_direct_chat    (default 0.7)
+void apply_routed_temperature_if_omitted(
+    SamplingSpec &sampling, bool omitted_temp_candidate,
+    const nlohmann::json &generation_defaults,
+    const RequestIntentProfile &intent, bool has_tools_or_structured,
+    bool prompt_opens_think,
+    const std::optional<ThinkingBudget> &thinking_budget,
+    bool caller_explicit_top_k = false) noexcept;
+
 void apply_default_thinking_temperature_if_active(
     SamplingSpec &sampling, bool omitted_temp_candidate,
     const RequestIntentProfile &intent, bool prompt_opens_think,

@@ -97,7 +97,10 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
     var migratingLegacyANE: Self {
         let needsANE = engine[MIVANEMode.legacyKey] != nil || engine[MIVANEMode.key]?.isEmpty == true
         let needsSpec = engine[MIVSpecBackend.key] == "auto"
-        guard needsANE || needsSpec else { return self }
+        let retiredEngineKeys = ["artifact", "metallib_dir", "batch_mode", "sampling_contract"]
+        let hasRetiredEngine = retiredEngineKeys.contains { engine[$0] != nil }
+        let hasLegacyTemp = generation["temperature"] != nil
+        guard needsANE || needsSpec || hasRetiredEngine || hasLegacyTemp else { return self }
         var model = self
         if needsANE {
             model.engine[MIVANEMode.key] = MIVANEMode.selection(in: engine)
@@ -106,13 +109,18 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
         if needsSpec {
             model.engine.removeValue(forKey: MIVSpecBackend.key)
         }
+        for key in retiredEngineKeys {
+            model.engine.removeValue(forKey: key)
+        }
+        model.generation.removeValue(forKey: "temperature")
         return model
     }
 
     func overlay() throws -> [String: Any] {
+        let cleaned = migratingLegacyANE
         var record: [String: Any] = ["directory": directory,
-                                      "engine": try ModelField.typed(migratingLegacyANE.engine, fields: ModelField.engine),
-                                      "generation": try ModelField.typed(generation, fields: ModelField.generation)]
+                                      "engine": try ModelField.typed(cleaned.engine, fields: ModelField.engine),
+                                      "generation": try ModelField.typed(cleaned.generation, fields: ModelField.generationAll)]
         if let sourceID { record["source_id"] = sourceID }
         if let enabled { record["enabled"] = enabled }
         if !alias.isEmpty { record["alias"] = alias }
@@ -232,8 +240,10 @@ extension CoreService {
     }
 
     func setGlobalGeneration(_ values: [String: String]) throws {
-        _ = try ModelField.typed(values, fields: ModelField.generation)
-        let cleaned = values.filter { !$0.value.isEmpty }
+        var sanitized = values
+        sanitized.removeValue(forKey: "temperature")
+        _ = try ModelField.typed(sanitized, fields: ModelField.generationAll)
+        let cleaned = sanitized.filter { !$0.value.isEmpty }
         defaults.set(cleaned, forKey: "globalGeneration")
         globalGeneration = cleaned
     }
@@ -495,7 +505,9 @@ extension CoreService {
                 let serverTransition: CoreModelTransition
                 if loaded {
                     let overlay = try next.overlay()
-                    let typedDefaults = try ModelField.typed(globalGeneration, fields: ModelField.generation)
+                    var sanitizedDefaults = globalGeneration
+                    sanitizedDefaults.removeValue(forKey: "temperature")
+                    let typedDefaults = try ModelField.typed(sanitizedDefaults, fields: ModelField.generationAll)
                     serverTransition = try await conn.loadModel(
                         modelOverlay: overlay,
                         defaults: typedDefaults,
@@ -811,8 +823,10 @@ extension CoreService {
 
     func writeModelOverlay() throws -> URL? {
         guard !modelLibrary.isEmpty || !globalGeneration.isEmpty else { return nil }
+        var sanitizedDefaults = globalGeneration
+        sanitizedDefaults.removeValue(forKey: "temperature")
         let contents: [String: Any] = ["models": try modelLibrary.map { try $0.overlay() },
-            "defaults": try ModelField.typed(globalGeneration, fields: ModelField.generation)]
+            "defaults": try ModelField.typed(sanitizedDefaults, fields: ModelField.generationAll)]
         let data = try JSONSerialization.data(withJSONObject: contents, options: [.sortedKeys])
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MIV-models-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

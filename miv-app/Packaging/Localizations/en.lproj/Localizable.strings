@@ -2242,3 +2242,17 @@
 "settings.engram.auto" = "Automatic";
 "settings.engram.ssd" = "Read from SSD";
 "settings.engram.resident" = "Keep in unified memory";
+
+"settings.miv.temp_route.section.title" = "Model Temperature Routing";
+"settings.miv.temp_route.section.sub" = "Automatically selects temperature by (Thinking × Tools) whenever a client omits explicit temperature.";
+"settings.miv.temp_route.restore_defaults" = "Restore Recommended";
+"settings.miv.temp_route.restored_msg" = "Restored recommended temperature routes (0.4 / 0.6 / 0.2 / 0.7). Save to apply.";
+"settings.miv.temp_route.thinking_tools.label" = "Thinking + Tools / Coding";
+"settings.miv.temp_route.thinking_tools.detail" = "Temperature when thinking is enabled with tools or structured output (e.g. Claude Code main/subagents). Recommended: 0.4.";
+"settings.miv.temp_route.thinking_chat.label" = "Pure Thinking (No Tools)";
+"settings.miv.temp_route.thinking_chat.detail" = "Temperature for open-ended reasoning without tools. Recommended: 0.6.";
+"settings.miv.temp_route.direct_tools.label" = "Direct Coding / Tools (No Thinking)";
+"settings.miv.temp_route.direct_tools.detail" = "Temperature for direct coding, tool calls, or classification with thinking disabled. Recommended: 0.2.";
+"settings.miv.temp_route.direct_chat.label" = "General Chat (No Thinking, No Tools)";
+"settings.miv.temp_route.direct_chat.detail" = "Temperature for everyday Q&A and conversation with thinking disabled. Recommended: 0.7.";
+"settings.miv.engram.section.title" = "Engram & External Storage";

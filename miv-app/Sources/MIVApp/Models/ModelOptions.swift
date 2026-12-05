@@ -1,5 +1,82 @@
 import Foundation
 
+enum MIVTemperatureRoute: String, CaseIterable, Identifiable {
+    case thinkingTools = "temp_route_thinking_tools"
+    case thinkingChat = "temp_route_thinking_chat"
+    case directTools = "temp_route_direct_tools"
+    case directChat = "temp_route_direct_chat"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .thinkingTools:
+            String(localized: "settings.miv.temp_route.thinking_tools.label",
+                   defaultValue: "思考 + 工具 / 代码")
+        case .thinkingChat:
+            String(localized: "settings.miv.temp_route.thinking_chat.label",
+                   defaultValue: "纯思考推理（无工具）")
+        case .directTools:
+            String(localized: "settings.miv.temp_route.direct_tools.label",
+                   defaultValue: "直出代码 / 工具（关思考）")
+        case .directChat:
+            String(localized: "settings.miv.temp_route.direct_chat.label",
+                   defaultValue: "日常对话（关思考、无工具）")
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .thinkingTools:
+            String(localized: "settings.miv.temp_route.thinking_tools.detail",
+                   defaultValue: "开启思考且携带工具或结构化输出（如 Claude Code 主/子代理）时的采样温度；推荐 0.4。")
+        case .thinkingChat:
+            String(localized: "settings.miv.temp_route.thinking_chat.detail",
+                   defaultValue: "开启思考且无工具调用时的开放推理采样温度；推荐 0.6。")
+        case .directTools:
+            String(localized: "settings.miv.temp_route.direct_tools.detail",
+                   defaultValue: "关闭思考进行代码编写、工具调用或结构化分类时的温度；推荐 0.2。")
+        case .directChat:
+            String(localized: "settings.miv.temp_route.direct_chat.detail",
+                   defaultValue: "关闭思考进行普通问答与日常对话时的采样温度；推荐 0.7。")
+        }
+    }
+
+    var recommendedValue: String {
+        switch self {
+        case .thinkingTools: "0.4"
+        case .thinkingChat: "0.6"
+        case .directTools: "0.2"
+        case .directChat: "0.7"
+        }
+    }
+
+    var field: ModelField {
+        ModelField(rawValue, label, detail, .number)
+    }
+
+    static func populateMissingDefaults(in generation: inout [String: String]) {
+        for route in allCases {
+            if generation[route.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                generation[route.rawValue] = route.recommendedValue
+            }
+        }
+    }
+
+    static func applyRecommendedDefaults(to generation: inout [String: String]) {
+        for route in allCases {
+            generation[route.rawValue] = route.recommendedValue
+        }
+    }
+
+    static func summary(in generation: [String: String]) -> String {
+        allCases.map { route in
+            let raw = generation[route.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (raw?.isEmpty == false) ? raw! : route.recommendedValue
+        }.joined(separator: " / ")
+    }
+}
+
 enum MIVANEMode: String, CaseIterable {
     case off, auto
     case compactInt8 = "compact_int8"
@@ -898,9 +975,12 @@ enum MIVModelPresetStore {
         if cleanedEngine[MIVSpecBackend.key] == "auto" {
             cleanedEngine.removeValue(forKey: MIVSpecBackend.key)
         }
-        let cleanedGeneration = generation.filter { !$0.value.isEmpty }
+        let cleanedGeneration = generation.filter { !$0.value.isEmpty && $0.key != "temperature" }
+        for legacyKey in ["artifact", "metallib_dir", "batch_mode", "sampling_contract"] {
+            cleanedEngine.removeValue(forKey: legacyKey)
+        }
         _ = try ModelField.typed(cleanedEngine, fields: ModelField.engine)
-        _ = try ModelField.typed(cleanedGeneration, fields: ModelField.generation)
+        _ = try ModelField.typed(cleanedGeneration, fields: ModelField.generationAll)
         if let kvErr = MIVKVAccelValidation.warning(engine: cleanedEngine) {
             throw CoreFailure(kvErr)
         }
@@ -1161,7 +1241,6 @@ struct ModelField: Identifiable {
 
     static let generation = [
         ModelField("max_tokens","最大输出","客户端未指定上限时，本次最多生成多少个 token。",.integer(1...Int(Int32.max))),
-        ModelField("temperature","温度","0 使用贪心解码，较高的值增加随机性。",.number),
         ModelField("top_p","Top P","保留累计概率达到阈值的候选；范围 (0, 1]。",.number),
         ModelField("top_k","Top K","保留的高概率候选数，0 使用核心默认。",.integer(0...64)),
         ModelField("seed","随机种子","固定采样的随机数种子。",.integer(Int.min...Int.max)),
@@ -1175,6 +1254,9 @@ struct ModelField: Identifiable {
         ModelField("reasoning_effort","推理强度","将该值提供给对话模板；可用档位取决于模型模板。",.text),
         ModelField("chat_template_kwargs","自定义模板参数","填入 JSON 对象。请求传入的同名模板参数优先。",.text)
     ]
+
+    static let temperatureRouting: [ModelField] = MIVTemperatureRoute.allCases.map(\.field)
+    static let generationAll: [ModelField] = generation + temperatureRouting
 
     static let specBackendField = ModelField(
         MIVSpecBackend.key,
@@ -1363,11 +1445,7 @@ struct ModelField: Identifiable {
                    String(localized: "settings.engram.detail", defaultValue: "Qwen3.8-Flash-Next 重载后生效。SSD 模式按需读取 N-gram 行。"),
                    .choice([("auto", String(localized: "settings.engram.auto", defaultValue: "自动")),
                             ("mmap", String(localized: "settings.engram.ssd", defaultValue: "SSD 按需读取")),
-                            ("resident", String(localized: "settings.engram.resident", defaultValue: "常驻统一内存"))])),
-        ModelField("artifact","主模型权重文件","覆盖自动发现的 model.miv 或 model.omlxm5。",.file),
-        ModelField("metallib_dir","Metal 着色器目录","选择此模型加载的预编译 Metal 内核目录。",.directory),
-        ModelField("batch_mode","批处理","允许核心将兼容的并发请求组合到同一批次。",.choice([("on","开启"),("off","关闭")])),
-        ModelField("sampling_contract","推测采样契约","位置耦合在 GPU 上校验；旧版拒绝采样用于对照调试。",.choice([("position_coupled_v1","位置耦合 v1"),("legacy_rejection_v1","旧版拒绝采样 v1")]))
+                            ("resident", String(localized: "settings.engram.resident", defaultValue: "常驻统一内存"))]))
     ]
 
     static let engine = overviewLoading + acceleration + kvAccel + advanced + miv
@@ -1385,8 +1463,11 @@ struct ModelField: Identifiable {
             case .number:
                 guard let n = Double(text), n.isFinite, abs(n) <= Double(Float.greatestFiniteMagnitude) else { throw invalid }
                 switch field.id {
-                case "temperature", "memory_budget_gb", "kvmem_disk_gb", "rope_yarn_factor", "rope_yarn_mscale":
+                case "memory_budget_gb", "kvmem_disk_gb", "rope_yarn_factor", "rope_yarn_mscale":
                     guard n >= 0 else { throw invalid }
+                case "temp_route_thinking_tools", "temp_route_thinking_chat",
+                     "temp_route_direct_tools", "temp_route_direct_chat":
+                    guard n >= 0, n <= 2 else { throw invalid }
                 case "top_p", "actkv_lrfu_decay": guard n > 0, n <= 1 else { throw invalid }
                 case "prefix_cache_gb": guard (0...128).contains(n) else { throw invalid }
                 case "repetition_penalty", "rope_yarn_beta_fast", "rope_yarn_beta_slow":

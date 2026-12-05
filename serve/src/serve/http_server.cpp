@@ -5052,9 +5052,19 @@ struct ServeHttpServer::Impl {
           body, normalized_msgs, tools, *target, chat_thinking_caps,
           effective_effort, synthesized_budget, max_new_tokens,
           max_tok_res.clamped, sampling.explicit_seed, prompt_plan);
-      apply_default_thinking_temperature_if_active(
-          sampling, omitted_temp_candidate, intent,
-          prompt_plan.prompt_opens_think, thinking_budget);
+      const bool caller_explicit_top_k =
+          body.contains("top_k") && !body.at("top_k").is_null();
+      const bool has_tools_or_structured =
+          (tools_enabled && !tools_empty) || so_req.best_effort_json;
+      apply_routed_temperature_if_omitted(
+          sampling, omitted_temp_candidate, target->generation_defaults, intent,
+          has_tools_or_structured, prompt_plan.prompt_opens_think,
+          thinking_budget, caller_explicit_top_k);
+      if (sampling.temperature > 0.0F && !sampling.explicit_seed &&
+          sampling.seed == 0ULL) {
+        sampling.seed = generate_nonzero_sampling_seed();
+        sampling.auto_generated_seed = true;
+      }
 
       parser_opts.enable_thinking_split = true;
       parser_opts.initial_in_thinking = prompt_plan.prompt_opens_think;
@@ -6221,9 +6231,22 @@ struct ServeHttpServer::Impl {
           prepared.thinking_caps, prepared.effective_effort,
           prepared.synthesized_budget, max_new_tokens, max_tok_res.clamped,
           sampling.explicit_seed, prompt_plan);
-      apply_default_thinking_temperature_if_active(
-          sampling, prepared.omitted_temp_candidate, intent,
-          prompt_plan.prompt_opens_think, thinking_budget);
+      const bool caller_explicit_top_k =
+          body.contains("top_k") && !body.at("top_k").is_null();
+      const bool has_tools_or_structured =
+          (prepared.tools_enabled && prepared.tools.is_array() &&
+           !prepared.tools.empty()) ||
+          prepared.so_req.best_effort_json;
+      apply_routed_temperature_if_omitted(
+          sampling, prepared.omitted_temp_candidate,
+          target->generation_defaults, intent, has_tools_or_structured,
+          prompt_plan.prompt_opens_think, thinking_budget,
+          caller_explicit_top_k);
+      if (sampling.temperature > 0.0F && !sampling.explicit_seed &&
+          sampling.seed == 0ULL) {
+        sampling.seed = generate_nonzero_sampling_seed();
+        sampling.auto_generated_seed = true;
+      }
 
       bool eager_tool = true;
       if (body.contains("eager_input_streaming") &&

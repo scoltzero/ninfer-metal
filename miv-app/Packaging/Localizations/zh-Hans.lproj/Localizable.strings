@@ -2242,3 +2242,17 @@
 "settings.engram.auto" = "自动";
 "settings.engram.ssd" = "SSD 按需读取";
 "settings.engram.resident" = "常驻统一内存";
+
+"settings.miv.temp_route.section.title" = "模型温度路由";
+"settings.miv.temp_route.section.sub" = "当客户端请求未显式指定 temperature 时，按「思考状态 × 工具调用」自动选择温度。";
+"settings.miv.temp_route.restore_defaults" = "恢复推荐值";
+"settings.miv.temp_route.restored_msg" = "已恢复推荐温度路由（0.4 / 0.6 / 0.2 / 0.7），保存后生效。";
+"settings.miv.temp_route.thinking_tools.label" = "思考 + 工具 / 代码";
+"settings.miv.temp_route.thinking_tools.detail" = "开启思考且携带工具或结构化输出（如 Claude Code 主/子代理）时的采样温度；推荐 0.4。";
+"settings.miv.temp_route.thinking_chat.label" = "纯思考推理（无工具）";
+"settings.miv.temp_route.thinking_chat.detail" = "开启思考且无工具调用时的开放推理采样温度；推荐 0.6。";
+"settings.miv.temp_route.direct_tools.label" = "直出代码 / 工具（关思考）";
+"settings.miv.temp_route.direct_tools.detail" = "关闭思考进行代码编写、工具调用或结构化分类时的温度；推荐 0.2。";
+"settings.miv.temp_route.direct_chat.label" = "日常对话（关思考、无工具）";
+"settings.miv.temp_route.direct_chat.detail" = "关闭思考进行普通问答与日常对话时的采样温度；推荐 0.7。";
+"settings.miv.engram.section.title" = "Engram 与外部存储";

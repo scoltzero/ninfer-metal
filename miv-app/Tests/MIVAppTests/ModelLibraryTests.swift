@@ -60,7 +60,8 @@ final class ModelLibraryTests: XCTestCase {
     }
 
     func testModelOptionsRejectInvalidNumbersAndPreserveInheritedFields() throws {
-        XCTAssertThrowsError(try ModelField.typed(["temperature":"nan"], fields: ModelField.generation))
+        XCTAssertThrowsError(try ModelField.typed(["temp_route_thinking_tools":"nan"], fields: ModelField.generationAll))
+        XCTAssertThrowsError(try ModelField.typed(["temp_route_direct_chat":"2.5"], fields: ModelField.generationAll))
         XCTAssertThrowsError(try ModelField.typed(["top_p":"0"], fields: ModelField.generation))
         XCTAssertThrowsError(try ModelField.typed(["repetition_context_size":"4097"], fields: ModelField.generation))
         XCTAssertEqual(try ModelField.typed(["spec_backend":"mtp","draft_tokens":"5"], fields: ModelField.engine)["draft_tokens"] as? Int, 5)
@@ -125,14 +126,21 @@ final class ModelLibraryTests: XCTestCase {
                        Set(["prefill_linear_mode", "prefill_attention_mode",
                             "prefill_sparse_minference", MIVANEMode.key, "prefill_cache_blend"]))
 
-        // MIV Core tab is ultra-clean: zero prefill fields remain in ModelField.miv.
-        XCTAssertEqual(Set(ModelField.miv.map(\.id)),
-                       Set(["artifact", "metallib_dir", "batch_mode", "sampling_contract", "ple_residency"]))
-        for prefillKey in ["prefill_linear_mode", "prefill_attention_mode", "prefill_sparse_minference",
+        // MIV Core tab retains only Engram storage in engine fields; legacy debug/path fields are retired.
+        XCTAssertEqual(Set(ModelField.miv.map(\.id)), Set(["ple_residency"]))
+        for retiredKey in ["artifact", "metallib_dir", "batch_mode", "sampling_contract",
+                           "prefill_linear_mode", "prefill_attention_mode", "prefill_sparse_minference",
                            "prefill_cache_blend", MIVANEMode.key] {
-            XCTAssertFalse(ModelField.miv.contains { $0.id == prefillKey },
-                           "Prefill field \(prefillKey) must not remain in ModelField.miv")
+            XCTAssertFalse(ModelField.miv.contains { $0.id == retiredKey },
+                           "Field \(retiredKey) must not appear in ModelField.miv")
         }
+        XCTAssertFalse(ModelField.generation.contains { $0.id == "temperature" },
+                       "Scalar temperature must be removed from generation defaults in favor of Model Temperature Routing")
+        XCTAssertEqual(MIVTemperatureRoute.allCases.map(\.rawValue),
+                       ["temp_route_thinking_tools", "temp_route_thinking_chat",
+                        "temp_route_direct_tools", "temp_route_direct_chat"])
+        XCTAssertEqual(MIVTemperatureRoute.allCases.map(\.recommendedValue),
+                       ["0.4", "0.6", "0.2", "0.7"])
 
         if case .directory = ModelField.kvMemAdvanced.first(where: { $0.id == "kvmem_disk_path" })?.kind {
             // Expected directory picker control.
@@ -336,7 +344,7 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertFalse(SettingsSearch.results(for: "DFlash2").filter {
             $0.section == .models && $0.modelPage == ModelPage.acceleration.rawValue
         }.isEmpty)
-        XCTAssertFalse(SettingsSearch.results(for: "sampling_contract").filter {
+        XCTAssertFalse(SettingsSearch.results(for: "模型温度路由").filter {
             $0.section == .models && $0.modelPage == ModelPage.miv.rawValue
         }.isEmpty)
     }
@@ -548,7 +556,7 @@ final class ModelLibraryTests: XCTestCase {
         let saved = try MIVModelPresetStore.save(
             name: "Daily Coding 256K",
             engine: fullDFlash.engine,
-            generation: ["temperature": "0.2", "max_tokens": "4096"],
+            generation: ["temp_route_direct_tools": "0.2", "max_tokens": "4096"],
             to: defaults
         )
         XCTAssertEqual(saved.count, 1)
@@ -560,7 +568,7 @@ final class ModelLibraryTests: XCTestCase {
         loaded[0].apply(to: &target)
         XCTAssertEqual(target.engine["max_context"], "262144")
         XCTAssertEqual(target.engine["spec_backend"], "dflash2")
-        XCTAssertEqual(target.generation["temperature"], "0.2")
+        XCTAssertEqual(target.generation["temp_route_direct_tools"], "0.2")
 
         // Overwrite by same name keeps single entry.
         let updated = try MIVModelPresetStore.save(
@@ -751,7 +759,7 @@ final class ModelLibraryTests: XCTestCase {
         model.favorite = true
         model.pinned = true
         MIVModelPreset.fullSpeedDFlash2.apply(to: &model.engine)
-        model.generation = ["temperature": "0.3", "top_p": "0.9", "max_tokens": "4096"]
+        model.generation = ["temp_route_thinking_tools": "0.4", "top_p": "0.9", "max_tokens": "4096"]
 
         // Model-specific profiles (PRIMARY): add, rename, duplicate rejection, update, apply, delete, persist.
         let p1 = try MIVModelPresetStore.saveModelProfile(
@@ -763,7 +771,7 @@ final class ModelLibraryTests: XCTestCase {
         let p2 = try MIVModelPresetStore.saveModelProfile(
             name: "Creative",
             engine: ["max_context": "262144", "kv_dtype": "affine4_g128"],
-            generation: ["temperature": "0.9"],
+            generation: ["temp_route_direct_chat": "0.8"],
             into: &model.modelProfiles
         )
         XCTAssertEqual(model.modelProfiles.map(\.name), ["Coding Fast", "Creative"])
@@ -775,11 +783,11 @@ final class ModelLibraryTests: XCTestCase {
         let updated = try MIVModelPresetStore.updateModelProfile(
             id: p2.id,
             engine: ["max_context": "524288", "kv_dtype": "affine4_g128"],
-            generation: ["temperature": "1.1"],
+            generation: ["temp_route_direct_chat": "0.85"],
             in: &model.modelProfiles
         )
         XCTAssertEqual(updated.engine["max_context"], "524288")
-        XCTAssertEqual(updated.generation["temperature"], "1.1")
+        XCTAssertEqual(updated.generation["temp_route_direct_chat"], "0.85")
 
         model.activeProfile = MIVActiveProfileRef(scope: .model, id: p1.id, name: renamed.name)
 
@@ -794,7 +802,7 @@ final class ModelLibraryTests: XCTestCase {
         let globals = try MIVModelPresetStore.save(
             name: "Global Default",
             engine: ["max_context": "262144"],
-            generation: ["temperature": "0.7"],
+            generation: ["temp_route_direct_chat": "0.7"],
             to: defaults
         )
         let gid = try XCTUnwrap(globals.first?.id)
@@ -803,7 +811,7 @@ final class ModelLibraryTests: XCTestCase {
         let updatedGlobals = try MIVModelPresetStore.update(
             id: gid,
             engine: ["max_context": "524288"],
-            generation: ["temperature": "0.5"],
+            generation: ["temp_route_direct_chat": "0.65"],
             in: defaults
         )
         XCTAssertEqual(updatedGlobals.first?.engine["max_context"], "524288")

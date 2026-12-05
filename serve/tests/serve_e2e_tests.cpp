@@ -457,29 +457,61 @@ void test_default_thinking_temperature() {
   main_intent.suppress_thinking = false;
 
   SamplingSpec s_think_on{.temperature = 1.0F};
-  apply_default_thinking_temperature_if_active(s_think_on, true, main_intent,
-                                               /*prompt_opens_think=*/true,
-                                               std::nullopt);
-  check(std::abs(s_think_on.temperature - kDefaultThinkingTemperature) < 1e-6F &&
-            std::abs(s_think_on.temperature - 0.6F) < 1e-6F,
-        "omitted temperature with active thinking must resolve to 0.6");
+  apply_routed_temperature_if_omitted(
+      s_think_on, true, empty_defaults, main_intent,
+      /*has_tools_or_structured=*/false, /*prompt_opens_think=*/true,
+      std::nullopt, /*caller_explicit_top_k=*/true);
+  check(std::abs(s_think_on.temperature - 0.6F) < 1e-6F,
+        "omitted temperature with active thinking (no tools) must resolve to 0.6");
+
+  SamplingSpec s_think_tools{.temperature = 1.0F};
+  apply_routed_temperature_if_omitted(
+      s_think_tools, true, empty_defaults, main_intent,
+      /*has_tools_or_structured=*/true, /*prompt_opens_think=*/true,
+      std::nullopt, /*caller_explicit_top_k=*/true);
+  check(std::abs(s_think_tools.temperature - 0.4F) < 1e-6F,
+        "omitted temperature with active thinking + tools must resolve to 0.4");
+
+  SamplingSpec s_direct_tools{.temperature = 1.0F};
+  apply_routed_temperature_if_omitted(
+      s_direct_tools, true, empty_defaults, main_intent,
+      /*has_tools_or_structured=*/true, /*prompt_opens_think=*/false,
+      std::nullopt, /*caller_explicit_top_k=*/true);
+  check(std::abs(s_direct_tools.temperature - 0.2F) < 1e-6F,
+        "omitted temperature with disabled thinking + tools must resolve to 0.2");
 
   SamplingSpec s_think_off{.temperature = 1.0F};
-  apply_default_thinking_temperature_if_active(s_think_off, true, main_intent,
-                                               /*prompt_opens_think=*/false,
-                                               std::nullopt);
-  check(std::abs(s_think_off.temperature - 1.0F) < 1e-6F,
-        "omitted temperature with thinking disabled must preserve model default 1.0");
+  apply_routed_temperature_if_omitted(
+      s_think_off, true, empty_defaults, main_intent,
+      /*has_tools_or_structured=*/false, /*prompt_opens_think=*/false,
+      std::nullopt, /*caller_explicit_top_k=*/true);
+  check(std::abs(s_think_off.temperature - 0.7F) < 1e-6F,
+        "omitted temperature with disabled thinking (chat) must resolve to 0.7");
 
   RequestIntentProfile cls_intent;
   cls_intent.kind = RequestIntentKind::StructuredClassifier;
   cls_intent.suppress_thinking = true;
   SamplingSpec s_cls{.temperature = 1.0F};
-  apply_default_thinking_temperature_if_active(s_cls, true, cls_intent,
-                                               /*prompt_opens_think=*/true,
-                                               std::nullopt);
-  check(std::abs(s_cls.temperature - 1.0F) < 1e-6F,
-        "suppressed thinking intent must preserve model default temperature");
+  apply_routed_temperature_if_omitted(
+      s_cls, true, empty_defaults, cls_intent,
+      /*has_tools_or_structured=*/false, /*prompt_opens_think=*/true,
+      std::nullopt, /*caller_explicit_top_k=*/true);
+  check(std::abs(s_cls.temperature - 0.2F) < 1e-6F,
+        "suppressed classifier intent must route to direct_tools 0.2");
+
+  const Json custom_routes = Json{
+      {"temp_route_thinking_tools", 0.35},
+      {"temp_route_thinking_chat", 0.55},
+      {"temp_route_direct_tools", 0.15},
+      {"temp_route_direct_chat", 0.75},
+  };
+  SamplingSpec s_custom{.temperature = 1.0F};
+  apply_routed_temperature_if_omitted(
+      s_custom, true, custom_routes, main_intent,
+      /*has_tools_or_structured=*/true, /*prompt_opens_think=*/true,
+      std::nullopt, /*caller_explicit_top_k=*/true);
+  check(std::abs(s_custom.temperature - 0.35F) < 1e-6F,
+        "custom temp_route_thinking_tools override must take effect");
 }
 
 void test_shared_provider_contract() {

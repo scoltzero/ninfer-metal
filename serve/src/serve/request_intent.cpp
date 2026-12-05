@@ -214,6 +214,9 @@ void apply_generation_defaults_ordered(OrderedJson &body,
                                        const ChatTemplate *chat_template) {
   if (defaults.is_object()) {
     for (const auto &[name, value] : defaults.items()) {
+      if (is_temperature_route_key(name)) {
+        continue;
+      }
       if (name == "max_tokens" &&
           ((body.contains("max_completion_tokens") &&
             !body.at("max_completion_tokens").is_null()) ||
@@ -253,6 +256,52 @@ void apply_generation_defaults_ordered(OrderedJson &body,
   }
 }
 
+bool is_temperature_route_key(std::string_view key) noexcept {
+  return key == kTempRouteThinkingToolsKey ||
+         key == kTempRouteThinkingChatKey ||
+         key == kTempRouteDirectToolsKey || key == kTempRouteDirectChatKey;
+}
+
+namespace {
+
+[[nodiscard]] bool has_any_temperature_route_override(
+    const nlohmann::json &generation_defaults) noexcept {
+  if (!generation_defaults.is_object()) {
+    return false;
+  }
+  for (const std::string_view key :
+       {kTempRouteThinkingToolsKey, kTempRouteThinkingChatKey,
+        kTempRouteDirectToolsKey, kTempRouteDirectChatKey}) {
+    const auto it = generation_defaults.find(std::string(key));
+    if (it != generation_defaults.end() && it->is_number()) {
+      const double v = it->get<double>();
+      if (std::isfinite(v) && v >= 0.0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] float resolve_route_temperature_value(
+    const nlohmann::json &generation_defaults, std::string_view key,
+    float fallback) noexcept {
+  if (!generation_defaults.is_object()) {
+    return fallback;
+  }
+  const auto it = generation_defaults.find(std::string(key));
+  if (it == generation_defaults.end() || !it->is_number()) {
+    return fallback;
+  }
+  const double v = it->get<double>();
+  if (!std::isfinite(v) || v < 0.0) {
+    return fallback;
+  }
+  return static_cast<float>(v);
+}
+
+} // namespace
+
 bool is_omitted_thinking_temperature_candidate(
     const OrderedJson &raw_body, const nlohmann::json &generation_defaults,
     const ChatTemplate *chat_template) noexcept {
@@ -268,6 +317,9 @@ bool is_omitted_thinking_temperature_candidate(
         it != generation_defaults.end() && !it->is_null()) {
       return false;
     }
+    if (has_any_temperature_route_override(generation_defaults)) {
+      return true;
+    }
   }
   if (chat_template == nullptr) {
     return false;
@@ -282,26 +334,71 @@ bool is_omitted_thinking_temperature_candidate(
     return false;
   }
   const double model_temp = temp_it->get<double>();
-  return std::isfinite(model_temp) && model_temp >= (1.0 - 1e-6);
+  return std::isfinite(model_temp) && model_temp > 0.0;
+}
+
+void apply_routed_temperature_if_omitted(
+    SamplingSpec &sampling, bool omitted_temp_candidate,
+    const nlohmann::json &generation_defaults,
+    const RequestIntentProfile &intent, bool has_tools_or_structured,
+    bool prompt_opens_think,
+    const std::optional<ThinkingBudget> &thinking_budget,
+    bool caller_explicit_top_k) noexcept {
+  if (!omitted_temp_candidate) {
+    return;
+  }
+  const bool thinking_active =
+      !intent.suppress_thinking &&
+      !(thinking_budget.has_value() && thinking_budget->budget <= 0) &&
+      (prompt_opens_think ||
+       (thinking_budget.has_value() && thinking_budget->budget > 0));
+  const bool tools_or_structured =
+      has_tools_or_structured ||
+      intent.kind == RequestIntentKind::StructuredClassifier ||
+      intent.kind == RequestIntentKind::BoundedAuxiliary;
+
+  float target_temp = kDefaultTempDirectChat;
+  if (thinking_active) {
+    target_temp = tools_or_structured
+                      ? resolve_route_temperature_value(
+                            generation_defaults, kTempRouteThinkingToolsKey,
+                            kDefaultTempThinkingTools)
+                      : resolve_route_temperature_value(
+                            generation_defaults, kTempRouteThinkingChatKey,
+                            kDefaultTempThinkingChat);
+  } else {
+    target_temp = tools_or_structured
+                      ? resolve_route_temperature_value(
+                            generation_defaults, kTempRouteDirectToolsKey,
+                            kDefaultTempDirectTools)
+                      : resolve_route_temperature_value(
+                            generation_defaults, kTempRouteDirectChatKey,
+                            kDefaultTempDirectChat);
+  }
+
+  sampling.temperature = target_temp;
+  if (target_temp <= 0.0F) {
+    if (!sampling.explicit_seed) {
+      sampling.seed = 0ULL;
+      sampling.auto_generated_seed = false;
+    }
+    if (!caller_explicit_top_k) {
+      sampling.top_k = 0;
+    }
+  } else if (!caller_explicit_top_k && sampling.top_k == 0 &&
+             sampling.min_p <= 0.0F) {
+    sampling.top_k = 64;
+  }
 }
 
 void apply_default_thinking_temperature_if_active(
     SamplingSpec &sampling, bool omitted_temp_candidate,
     const RequestIntentProfile &intent, bool prompt_opens_think,
     const std::optional<ThinkingBudget> &thinking_budget) noexcept {
-  if (!omitted_temp_candidate || intent.suppress_thinking) {
-    return;
-  }
-  if (thinking_budget.has_value() && thinking_budget->budget <= 0) {
-    return;
-  }
-  const bool thinking_active =
-      prompt_opens_think ||
-      (thinking_budget.has_value() && thinking_budget->budget > 0);
-  if (!thinking_active) {
-    return;
-  }
-  sampling.temperature = kDefaultThinkingTemperature;
+  apply_routed_temperature_if_omitted(
+      sampling, omitted_temp_candidate, nlohmann::json::object(), intent,
+      /*has_tools_or_structured=*/false, prompt_opens_think, thinking_budget,
+      /*caller_explicit_top_k=*/true);
 }
 
 ThinkingCapabilities
