@@ -5,7 +5,6 @@
 #include "serve/engine_router.h"
 #include "serve/http_server.h"
 #include "serve/multi_model_host.h"
-#include "serve/output_parser.h"
 #include "serve/prompt_prep_cache.h"
 #include "serve/provider_registry.h"
 #include "serve/request_intent.h"
@@ -286,43 +285,6 @@ ParsedSse parse_sse_body(const std::string &body) {
     result.chunks.push_back(Json::parse(payload));
   }
   return result;
-}
-
-void test_output_parser_utf8_and_formats() {
-  // 1) Byte-by-byte UTF-8 multibyte reconstruction (CJK + 4-byte emoji)
-  {
-    OutputParser parser({.enable_thinking_split = true,
-                         .initial_in_thinking = false,
-                         .enable_tool_parsing = true});
-    const std::string sample = "<think>思考中</think>\n\n你好🚀";
-    std::string reasoning;
-    std::string content;
-    for (char ch : sample) {
-      auto d = parser.feed_bytes(std::string_view(&ch, 1));
-      reasoning += d.reasoning;
-      content += d.content;
-    }
-    auto tail = parser.finish();
-    reasoning += tail.reasoning;
-    content += tail.content;
-    check(reasoning == "思考中",
-          "UTF-8 byte-by-byte reasoning mismatch: " + reasoning);
-    check(content == "你好🚀",
-          "UTF-8 byte-by-byte content mismatch: " + content);
-  }
-
-  // 2) Initial in-thinking mode (Qwen3.5/3.8 template pre-appends <think>\n)
-  {
-    OutputParser parser({.enable_thinking_split = true,
-                         .initial_in_thinking = true,
-                         .enable_tool_parsing = true});
-    auto d1 = parser.feed_bytes("inner thought</think>\n\nanswer");
-    auto d2 = parser.finish();
-    check(d1.reasoning + d2.reasoning == "inner thought",
-          "initial_in_thinking reasoning mismatch");
-    check(d1.content + d2.content == "answer",
-          "initial_in_thinking content mismatch");
-  }
 }
 
 void test_toml_and_cli_config() {
@@ -819,10 +781,11 @@ void test_http_server_e2e() {
               "SSE chunk object must be chat.completion.chunk");
         if (!c.at("choices").empty()) {
           const auto &delta = c.at("choices")[0].at("delta");
-          if (delta.contains("reasoning_content")) {
+          if (delta.contains("reasoning_content") &&
+              delta.at("reasoning_content").is_string()) {
             reasoning += delta.at("reasoning_content").get<std::string>();
           }
-          if (delta.contains("content")) {
+          if (delta.contains("content") && delta.at("content").is_string()) {
             content += delta.at("content").get<std::string>();
           }
           if (!c.at("choices")[0].at("finish_reason").is_null()) {
@@ -973,9 +936,12 @@ void test_http_server_e2e() {
         const auto &choices = chunk.at("choices");
         if (!choices.empty()) {
           const auto &delta = choices[0].at("delta");
-          check(!delta.contains("tool_calls"),
+          check(!delta.contains("tool_calls") ||
+                    delta.at("tool_calls").is_null(),
                 "chat tool_choice=none SSE emitted tool_calls");
-          disabled_content += delta.value("content", "");
+          if (delta.contains("content") && delta.at("content").is_string()) {
+            disabled_content += delta.at("content").get<std::string>();
+          }
         }
       }
       check(disabled_sse.saw_done && disabled_content == expected,
@@ -984,9 +950,20 @@ void test_http_server_e2e() {
 
     // 9) Qwen JSON <tool_call> (sync + SSE)
     {
+      Json json_tools = Json::array({{
+          {"type", "function"},
+          {"function",
+           {{"name", "lookup_stock"},
+            {"parameters",
+             {{"type", "object"},
+              {"properties",
+               {{"ticker", {{"type", "string"}}},
+                {"limit", {{"type", "integer"}}}}}}}}},
+      }});
       Json req = {
           {"model", "qwen-e2e-fake"},
           {"messages", {{{"role", "user"}, {"content", "Lookup AAPL"}}}},
+          {"tools", json_tools},
           {"max_tokens", 32},
           {"chat_template_kwargs", {{"scenario", "json_tool"}}},
       };
@@ -1046,6 +1023,15 @@ void test_http_server_e2e() {
                 {"max_tokens", 32},
                 {"chat_template_kwargs", {{"scenario", scenarios[i]}}},
             };
+            if (scenarios[i] == "xml_tool" || scenarios[i] == "json_tool") {
+              req["tools"] = Json::array({{
+                  {"type", "function"},
+                  {"function",
+                   {{"name", scenarios[i] == "xml_tool" ? "get_weather"
+                                                        : "lookup_stock"},
+                    {"parameters", {{"type", "object"}}}}},
+              }});
+            }
             auto r = c.Post("/v1/chat/completions", auth_headers, req.dump(),
                             "application/json");
             check(r && r->status == 200, "B=4 request failed");
@@ -2544,10 +2530,71 @@ public:
   std::uint64_t submit(SubmitRequest request) override {
     std::lock_guard lock(mutex_);
     const std::uint64_t id = next_id_++;
+    std::vector<std::int32_t> out_tokens = {301};
+    if (request.grammar_constraint != nullptr &&
+        request.grammar_constraint->is_active()) {
+      auto &gc = *request.grammar_constraint;
+      const std::size_t words = gc.mask_words();
+      check(words > 0, "grammar_constraint mask_words() must be > 0");
+      auto bit_allowed = [](const std::vector<std::uint32_t> &mask,
+                            std::size_t row_words, std::size_t row,
+                            int tok) -> bool {
+        const auto u = static_cast<std::uint32_t>(tok);
+        const std::size_t idx = row * row_words + (u >> 5U);
+        return idx < mask.size() && ((mask[idx] >> (u & 31U)) & 1U) != 0U;
+      };
+
+      // 1) Rejected speculative draft lookahead stops after row 0 & rolls back.
+      {
+        const std::array<std::int32_t, 2> bad_draft = {'x', 'y'};
+        std::vector<std::uint32_t> mask(3U * words, 0U);
+        std::uint32_t active = 0U;
+        gc.fill_lookahead_bitmasks(bad_draft, mask, active);
+        check(active == 0x1U,
+              "rejected draft[0]='x' must leave only row 0 active");
+        check(bit_allowed(mask, words, 0, '{') &&
+                  !bit_allowed(mask, words, 0, 'x'),
+              "JSON object grammar row 0 must allow '{' and disallow 'x'");
+      }
+
+      // 2) Valid speculative draft lookahead populates multi-row masks cleanly
+      //    without mutating committed state.
+      {
+        const std::array<std::int32_t, 2> ok_draft = {'{', '"'};
+        std::vector<std::uint32_t> mask(3U * words, 0U);
+        std::uint32_t active = 0U;
+        gc.fill_lookahead_bitmasks(ok_draft, mask, active);
+        check(active == 0x7U,
+              "valid draft {'{','\"'} must activate rows 0, 1, and 2");
+        check(bit_allowed(mask, words, 0, '{') &&
+                  bit_allowed(mask, words, 1, '"'),
+              "lookahead rows 0/1 must allow '{' then '\"'");
+      }
+
+      // 3) Step committed state through `{"ok":true}` using real bitmasks.
+      out_tokens.clear();
+      constexpr std::string_view kTarget = R"({"ok":true})";
+      std::vector<std::uint32_t> row0(words, 0U);
+      for (unsigned char ch : kTarget) {
+        std::uint32_t active = 0U;
+        gc.fill_lookahead_bitmasks({}, row0, active);
+        const int tok = static_cast<int>(ch);
+        check((active & 0x1U) != 0U && bit_allowed(row0, words, 0, tok),
+              std::string("expected token '") + static_cast<char>(ch) +
+                  "' to be allowed by llguidance bitmask");
+        const std::array<std::int32_t, 1> committed = {tok};
+        gc.accept_committed(committed);
+        out_tokens.push_back(tok);
+      }
+      std::uint32_t final_active = 0U;
+      gc.fill_lookahead_bitmasks({}, row0, final_active);
+      check(bit_allowed(row0, words, 0, 291),
+            "EOS token 291 must be allowed after complete JSON object");
+    }
     recorded_.push_back(request);
     events_.push_back(TokenEvent{
         .request_id = id,
-        .tokens = {301},
+        .tokens = std::move(out_tokens),
         .kind = EventKind::tokens,
     });
     events_.push_back(TokenEvent{
@@ -4014,47 +4061,9 @@ RawHttpChunkedResponse raw_tcp_read_chunked_response(int fd, std::string &buf,
 }
 
 void test_mivr14_mivr15_mivr16_p2_fixes() {
-  // 1) MIVR-16: OutputParser must preserve bare trailing "<tool_call>" on
-  //    finish() and stop_strings without silently dropping it.
-  {
-    OutputParser p1({.enable_thinking_split = true,
-                     .initial_in_thinking = false,
-                     .enable_tool_parsing = true});
-    auto d1 = p1.feed_bytes("<tool_call>");
-    auto t1 = p1.finish();
-    check(d1.content + t1.content == "<tool_call>",
-          "MIVR-16 bare <tool_call> was dropped: '" + d1.content + t1.content +
-              "'");
-    check(p1.tool_call_count() == 0,
-          "MIVR-16 bare <tool_call> must not count as a parsed tool call");
-
-    OutputParser p2({.enable_thinking_split = true,
-                     .initial_in_thinking = false,
-                     .enable_tool_parsing = true});
-    std::string acc;
-    const std::string sample = "prefix <tool_call>";
-    for (char ch : sample) {
-      acc += p2.feed_bytes(std::string_view(&ch, 1)).content;
-    }
-    acc += p2.finish().content;
-    check(acc == "prefix <tool_call>",
-          "MIVR-16 byte-by-byte trailing <tool_call> mismatch: '" + acc + "'");
-
-    OutputParser p3({.enable_thinking_split = false,
-                     .initial_in_thinking = false,
-                     .enable_tool_parsing = true,
-                     .stop_strings = {"STOP"}});
-    auto d3 = p3.feed_bytes("hello <tool_call>STOP");
-    auto t3 = p3.finish();
-    check(d3.stopped_by_string, "MIVR-16 stop string did not trigger");
-    check(d3.content + t3.content == "hello <tool_call>",
-          "MIVR-16 stop-string bare <tool_call> mismatch: '" + d3.content +
-              t3.content + "'");
-  }
-
-  // 2) MIVR-14 (out-of-range/padding output token IDs across all 4 endpoints)
-  //    & MIVR-15 (HTTP/1.1 Keep-Alive connection reuse across sequential SSE
-  //    requests on a single TCP socket).
+  // MIVR-14 (out-of-range/padding output token IDs across all 4 endpoints)
+  // & MIVR-15 (HTTP/1.1 Keep-Alive connection reuse across sequential SSE
+  // requests on a single TCP socket).
   auto assets = build_synthetic_assets();
   auto backend = std::make_shared<PaddingTokenServeBackend>();
   auto router = std::make_shared<EngineRouter>(backend, assets.eos_ids);
@@ -7175,7 +7184,9 @@ void test_thinking_capabilities_and_reasoning_effort_e2e() {
                   prompt.ends_with("<think>\n\n</think>\n\n"),
               "reasoning_effort=none did not disable thinking cleanly: " + prompt);
         const auto &msg = body.at("choices")[0].at("message");
-        check(!msg.contains("reasoning_content") && msg.at("content") == "Plain.",
+        check((!msg.contains("reasoning_content") ||
+               msg.at("reasoning_content").is_null()) &&
+                  msg.at("content") == "Plain.",
               "reasoning_effort=none must return non-thinking answer: " + body.dump());
         const auto none_prompt_tokens =
             body.at("usage").at("prompt_tokens").get<std::size_t>();
@@ -7210,8 +7221,10 @@ void test_thinking_capabilities_and_reasoning_effort_e2e() {
         check(prompt.find("Reasoning effort is set to") == std::string::npos &&
                   prompt.ends_with("<think>\n\n</think>\n\n"),
               "thinking=disabled did not disable thinking cleanly: " + prompt);
-        check(!body.at("choices")[0].at("message").contains("reasoning_content") &&
-                  body.at("choices")[0].at("message").at("content") == "Plain.",
+        const auto &disabled_msg = body.at("choices")[0].at("message");
+        check((!disabled_msg.contains("reasoning_content") ||
+               disabled_msg.at("reasoning_content").is_null()) &&
+                  disabled_msg.at("content") == "Plain.",
               "thinking=disabled response mismatch: " + body.dump());
       }
 
@@ -7365,7 +7378,7 @@ void test_responses_context_media_and_models_e2e() {
                 m.at("max_output_tokens").get<int>() > 0,
             "/v1/models context/output fields mismatch: " + m.dump());
       const auto &caps = m.at("capabilities");
-      check(caps.at("structured_output") == false &&
+      check(caps.at("structured_output") == true &&
                 caps.at("json_object_best_effort") == true &&
                 caps.at("stateful_responses") == true,
             "/v1/models capabilities mismatch: " + caps.dump());
@@ -7474,20 +7487,30 @@ void test_responses_context_media_and_models_e2e() {
                 rh->get_header_value("X-MIV-Media-Stripped") == "1",
             "historical media must be stripped with X-MIV-Media-Stripped: 1");
 
+      const Json ok_schema = {
+          {"type", "object"},
+          {"properties", {{"ok", {{"type", "boolean"}}}}},
+          {"required", Json::array({"ok"})},
+          {"additionalProperties", false},
+      };
       Json strict_so = {
           {"model", "qwen-protocol-e2e"},
           {"messages", {{{"role", "user"}, {"content", "hi"}}}},
           {"response_format",
            {{"type", "json_schema"},
             {"json_schema",
-             {{"name", "x"}, {"strict", true}, {"schema", {{"type", "object"}}}}}}},
+             {{"name", "x"}, {"strict", true}, {"schema", ok_schema}}}}},
       };
       auto rs = client.Post("/v1/chat/completions", strict_so.dump(),
                             "application/json");
-      check(rs && rs->status == 400 &&
-                Json::parse(rs->body).at("error").at("code") ==
-                    "structured_output_not_supported",
-            "strict json_schema must return 400 structured_output_not_supported");
+      check(rs && rs->status == 200,
+            "strict json_schema must succeed with 200: " +
+                (rs ? std::to_string(rs->status) + " " + rs->body : "null"));
+      const auto rs_json = Json::parse(
+          Json::parse(rs->body).at("choices")[0].at("message").at("content").get<std::string>());
+      check(rs_json.at("ok") == true &&
+                backend->recorded().back().grammar_constraint != nullptr,
+            "strict json_schema must constrain output via GrammarConstraint");
 
       Json best_so = {
           {"model", "qwen-protocol-e2e"},
@@ -7497,9 +7520,13 @@ void test_responses_context_media_and_models_e2e() {
       auto rb = client.Post("/v1/chat/completions", best_so.dump(),
                             "application/json");
       check(rb && rb->status == 200 &&
-                rb->get_header_value("X-MIV-Structured-Output-Mode") ==
-                    "best_effort_unconstrained",
-            "json_object should succeed with best_effort_unconstrained header");
+                Json::parse(Json::parse(rb->body)
+                                .at("choices")[0]
+                                .at("message")
+                                .at("content")
+                                .get<std::string>())
+                        .at("ok") == true,
+            "json_object should succeed with grammar-constrained JSON");
 
       Json anth_best_so = {
           {"model", "qwen-protocol-e2e"},
@@ -7508,25 +7535,49 @@ void test_responses_context_media_and_models_e2e() {
           {"output_config",
            {{"format",
              {{"type", "json_schema"},
-              {"schema", {{"type", "object"}}}}}}},
+              {"schema", ok_schema}}}}},
       };
       auto rab = client.Post("/v1/messages", anth_best_so.dump(),
                              "application/json");
       check(rab && rab->status == 200 &&
-                rab->get_header_value("X-MIV-Structured-Output-Mode") ==
-                    "best_effort_unconstrained",
+                Json::parse(Json::parse(rab->body)
+                                .at("content")[0]
+                                .at("text")
+                                .get<std::string>())
+                        .at("ok") == true,
             "Anthropic output_config.format json_schema without strict must "
-            "succeed with best_effort_unconstrained");
+            "succeed with constrained JSON");
 
       Json anth_strict_so = anth_best_so;
       anth_strict_so["output_config"]["format"]["strict"] = true;
       auto ras = client.Post("/v1/messages", anth_strict_so.dump(),
                              "application/json");
-      check(ras && ras->status == 400 &&
-                Json::parse(ras->body).at("error").at("code") ==
-                    "structured_output_not_supported",
+      check(ras && ras->status == 200 &&
+                Json::parse(Json::parse(ras->body)
+                                .at("content")[0]
+                                .at("text")
+                                .get<std::string>())
+                        .at("ok") == true,
             "Anthropic output_config.format json_schema with strict=true must "
-            "return 400 structured_output_not_supported");
+            "succeed with constrained JSON");
+
+      Json resp_strict_so = {
+          {"model", "qwen-protocol-e2e"},
+          {"input", "hi"},
+          {"max_output_tokens", 32},
+          {"text",
+           {{"format",
+             {{"type", "json_schema"},
+              {"name", "ans"},
+              {"strict", true},
+              {"schema", ok_schema}}}}},
+      };
+      auto rresp = client.Post("/v1/responses", resp_strict_so.dump(),
+                               "application/json");
+      check(rresp && rresp->status == 200,
+            "Responses text.format json_schema must return 200: " +
+                (rresp ? std::to_string(rresp->status) + " " + rresp->body
+                       : "null"));
     }
   } catch (...) {
     cleanup();
@@ -8382,7 +8433,8 @@ void test_subagent_turn_supersede_and_responses_cancel_e2e() {
   fake_opts.vocab_size = assets.vocab_size;
 
   std::shared_ptr<Engine> engine(Engine::create_fake(load_opts, fake_opts));
-  auto router = std::make_shared<EngineRouter>(engine, assets.eos_ids);
+  auto router =
+      std::make_shared<EngineRouter>(engine, std::vector<std::int32_t>{291, 359});
   ServeHttpServer server(config, router, assets.tokenizer, assets.chat_template);
   const int port = server.bind();
   check(port > 0, "supersede e2e bind failed");
@@ -8396,6 +8448,18 @@ void test_subagent_turn_supersede_and_responses_cancel_e2e() {
   };
 
   try {
+    struct ThreadJoinGuard {
+      ServeHttpServer *srv = nullptr;
+      std::thread *t = nullptr;
+      ~ThreadJoinGuard() {
+        if (t != nullptr && t->joinable()) {
+          if (srv != nullptr && std::uncaught_exceptions() > 0) {
+            srv->stop();
+          }
+          t->join();
+        }
+      }
+    };
     httplib::Client client("127.0.0.1", port);
     client.set_read_timeout(10, 0);
 
@@ -8439,6 +8503,7 @@ void test_subagent_turn_supersede_and_responses_cancel_e2e() {
       (void)c1.send(req, res, err);
       turn1_finished.store(true, std::memory_order_release);
     });
+    ThreadJoinGuard g_turn1{&server, &t_turn1};
 
     for (int i = 0; i < 100 && !turn1_started.load(std::memory_order_acquire);
          ++i) {
@@ -8498,7 +8563,7 @@ void test_subagent_turn_supersede_and_responses_cancel_e2e() {
       req.body = Json{
           {"model", "supersede-model"},
           {"input", "Interactive work"},
-          {"max_output_tokens", 20},
+          {"max_output_tokens", 60},
           {"stream", true},
       }
                      .dump();
@@ -8516,6 +8581,7 @@ void test_subagent_turn_supersede_and_responses_cancel_e2e() {
         main_status = res.status;
       }
     });
+    ThreadJoinGuard g_main{&server, &t_main};
 
     for (int i = 0; i < 100 && !main_started.load(std::memory_order_acquire);
          ++i) {
@@ -8581,6 +8647,7 @@ void test_subagent_turn_supersede_and_responses_cancel_e2e() {
       httplib::Error err = httplib::Error::Success;
       (void)cc.send(req, res, err);
     });
+    ThreadJoinGuard g_cancellable{&server, &t_cancellable};
 
     std::string rid_copy;
     for (int i = 0; i < 100; ++i) {
@@ -8652,6 +8719,7 @@ void test_subagent_turn_supersede_and_responses_cancel_e2e() {
       httplib::Error err = httplib::Error::Success;
       (void)cd.send(req, res, err);
     });
+    ThreadJoinGuard g_deletable{&server, &t_deletable};
 
     std::string rid2_copy;
     for (int i = 0; i < 100; ++i) {
@@ -8684,9 +8752,6 @@ void test_subagent_turn_supersede_and_responses_cancel_e2e() {
 
 int main(int argc, char **argv) {
   try {
-    test_output_parser_utf8_and_formats();
-    std::cout << "[serve_e2e] PASS: OutputParser UTF-8 & thinking states\n";
-
     test_toml_and_cli_config();
     test_sidecar_request_stats();
     test_default_thinking_temperature();

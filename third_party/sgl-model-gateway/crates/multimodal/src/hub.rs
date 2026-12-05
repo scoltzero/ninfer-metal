@@ -22,6 +22,14 @@ pub async fn resolve_model_config_dir(source: &str) -> anyhow::Result<PathBuf> {
     if path.join("config.json").exists() {
         return Ok(path.to_path_buf());
     }
+    if source.is_empty()
+        || source == "miv-inproc"
+        || path.is_absolute()
+        || path.exists()
+        || !source.contains('/')
+    {
+        anyhow::bail!("local or in-process model source '{source}' has no config.json");
+    }
 
     let mut builder = ApiBuilder::from_env().with_progress(false);
     if let Ok(token) = std::env::var(HF_TOKEN_ENV) {

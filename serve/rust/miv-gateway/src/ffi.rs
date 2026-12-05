@@ -571,6 +571,8 @@ pub struct PreparedSubmit {
     pub clamped_top_k: i32,
     pub media_stripped_count: u32,
     pub prompt_opens_think: bool,
+    pub session_id: String,
+    pub session_id_hash: u64,
 }
 
 /// Thread-safe handle to the C++ `MivGatewayContext` (owned by C++ caller).
@@ -942,6 +944,8 @@ unsafe fn finish_submit(
                 clamped_top_k: prepared.clamped_top_k,
                 media_stripped_count: prepared.media_stripped_count,
                 prompt_opens_think: prepared.prompt_opens_think,
+                session_id: unsafe { owned_string(prepared.session_id, prepared.session_id_len) },
+                session_id_hash: prepared.session_id_hash,
             },
             (!stream.is_null()).then_some(StreamHandle { raw: stream }),
         ))

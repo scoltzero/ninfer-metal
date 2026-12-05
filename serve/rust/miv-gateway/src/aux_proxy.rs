@@ -6,7 +6,7 @@ use std::{
     io,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -22,12 +22,17 @@ use futures_util::StreamExt;
 use crate::{error_json::openai_error_response, server::GatewayAppState};
 
 pub fn build_aux_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .read_timeout(Duration::from_secs(600))
-        .no_proxy()
-        .build()
-        .unwrap_or_default()
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .read_timeout(Duration::from_secs(600))
+                .no_proxy()
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
 }
 
 fn too_large(limit_mb: u64) -> Response<Body> {

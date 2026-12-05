@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::CString,
     net::TcpListener as StdTcpListener,
     sync::{
@@ -27,23 +27,21 @@ use crate::{
     control_routes::handle_control,
     ffi::{Bridge, MivGatewayContext, StreamHandle},
     grammar::GrammarEnvCache,
-    inference::{handle_count_tokens, inference_ctx_layer},
+    inference::{
+        handle_cancel_response, handle_count_tokens, handle_delete_response, handle_get_response,
+        inference_ctx_layer, InFlightResponse,
+    },
     middleware::{MivPreRoutingLayer, PeerAddr},
     scheduler::SmgPlane,
 };
 
-fn runtime() -> Result<&'static Runtime, String> {
-    static RT: OnceLock<Result<Runtime, String>> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8)))
-            .thread_name("miv-gateway")
-            .enable_all()
-            .build()
-            .map_err(|e| format!("failed to start Tokio runtime: {e}"))
-    })
-    .as_ref()
-    .map_err(Clone::clone)
+fn build_runtime() -> Result<Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8)))
+        .thread_name("miv-gateway")
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to start Tokio runtime: {e}"))
 }
 
 pub struct GatewayAppState {
@@ -54,12 +52,23 @@ pub struct GatewayAppState {
     pub grammar: GrammarEnvCache,
     /// smg request id -> live engine stream (for `Abort` RPCs and shutdown).
     pub active_streams: Mutex<HashMap<String, Arc<StreamHandle>>>,
+    /// In-flight `/v1/responses` streams keyed by `resp_*` id.
+    pub active_responses: Mutex<HashMap<String, Arc<InFlightResponse>>>,
+    /// Responses cancelled via `POST /v1/responses/{id}/cancel`.
+    pub cancelled_responses: Mutex<HashMap<String, serde_json::Value>>,
+    /// Responses deleted via `DELETE /v1/responses/{id}` while in flight.
+    pub deleted_responses: Mutex<HashSet<String>>,
+    /// `resp_*` id -> `(session_id, session_id_hash)` for `previous_response_id` inheritance.
+    pub response_sessions: Mutex<HashMap<String, (String, u64)>>,
     plane: OnceLock<Arc<SmgPlane>>,
     models_generation: AtomicU64,
     sync_lock: tokio::sync::Mutex<()>,
 }
 
 impl GatewayAppState {
+    pub fn plane(&self) -> Option<&Arc<SmgPlane>> {
+        self.plane.get()
+    }
     /// Mirrors C++ loaded models into smg's worker/tokenizer registries.
     /// Cheap when nothing changed (one FFI fingerprint read).
     pub async fn sync_models(self: &Arc<Self>) {
@@ -92,12 +101,25 @@ impl GatewayAppState {
 }
 
 pub struct MivGatewayServer {
+    rt: Mutex<Option<Runtime>>,
     state: Arc<GatewayAppState>,
     listener: Mutex<Option<StdTcpListener>>,
+    app: Mutex<Option<Router>>,
     port: AtomicI32,
     stopped: AtomicBool,
-    shutdown: Notify,
+    shutdown: Arc<Notify>,
     last_error: Mutex<CString>,
+}
+
+impl Drop for MivGatewayServer {
+    fn drop(&mut self) {
+        self.stop();
+        if let Ok(mut g) = self.rt.lock() {
+            if let Some(rt) = g.take() {
+                rt.shutdown_background();
+            }
+        }
+    }
 }
 
 impl MivGatewayServer {
@@ -113,17 +135,27 @@ impl MivGatewayServer {
             aux_client: build_aux_http_client(),
             grammar: GrammarEnvCache::default(),
             active_streams: Mutex::new(HashMap::new()),
+            active_responses: Mutex::new(HashMap::new()),
+            cancelled_responses: Mutex::new(HashMap::new()),
+            deleted_responses: Mutex::new(HashSet::new()),
+            response_sessions: Mutex::new(HashMap::new()),
             plane: OnceLock::new(),
             models_generation: AtomicU64::new(u64::MAX),
             sync_lock: tokio::sync::Mutex::new(()),
         });
+        let (rt, init_err) = match build_runtime() {
+            Ok(rt) => (Some(rt), CString::default()),
+            Err(e) => (None, CString::new(e.replace('\0', " ")).unwrap_or_default()),
+        };
         Self {
+            rt: Mutex::new(rt),
             state,
             listener: Mutex::new(None),
+            app: Mutex::new(None),
             port: AtomicI32::new(0),
             stopped: AtomicBool::new(false),
-            shutdown: Notify::new(),
-            last_error: Mutex::new(CString::default()),
+            shutdown: Arc::new(Notify::new()),
+            last_error: Mutex::new(init_err),
         }
     }
 
@@ -141,6 +173,12 @@ impl MivGatewayServer {
         self.port.load(Ordering::Acquire)
     }
 
+    fn with_rt<R>(&self, f: impl FnOnce(&Runtime) -> Result<R, String>) -> Result<R, String> {
+        let guard = self.rt.lock().map_err(|_| "runtime lock poisoned".to_string())?;
+        let rt = guard.as_ref().ok_or_else(|| "Tokio runtime unavailable".to_string())?;
+        f(rt)
+    }
+
     pub fn bind(&self, host: &str, port: u16) -> Result<u16, String> {
         let l = StdTcpListener::bind((host, port)).map_err(|e| {
             if port == 0 {
@@ -153,6 +191,20 @@ impl MivGatewayServer {
         let bound = l.local_addr().map_err(|e| e.to_string())?.port();
         self.port.store(i32::from(bound), Ordering::Release);
         self.state.bridge.set_bound_port(bound);
+        if tokio::runtime::Handle::try_current().is_err() && self.state.plane.get().is_none() {
+            let state = self.state.clone();
+            let built = self.with_rt(|rt| {
+                rt.block_on(async move {
+                    let (plane, smg_app) = SmgPlane::build().await?;
+                    let _ = state.plane.set(plane);
+                    state.sync_models().await;
+                    Ok::<Router, String>(build_router(state, smg_app))
+                })
+            })?;
+            if let Ok(mut g) = self.app.lock() {
+                *g = Some(built);
+            }
+        }
         if let Ok(mut g) = self.listener.lock() {
             *g = Some(l);
         }
@@ -171,24 +223,48 @@ impl MivGatewayServer {
             .map_err(|_| "listener lock poisoned".to_string())?
             .take()
             .ok_or_else(|| "listen_after_bind() called before bind()".to_string())?;
-        runtime()?.block_on(self.serve(l))
+        let prebuilt = self.app.lock().ok().and_then(|mut g| g.take());
+        let state = self.state.clone();
+        let shutdown = self.shutdown.clone();
+        let already_stopped = self.stopped.load(Ordering::Acquire);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        self.with_rt(|rt| {
+            rt.spawn(async move {
+                let res = Self::serve_task(state, shutdown, already_stopped, l, prebuilt).await;
+                let _ = done_tx.send(res);
+            });
+            done_rx.blocking_recv().map_err(|_| "gateway accept task cancelled".to_string())?
+        })
     }
 
-    async fn serve(&self, l: StdTcpListener) -> Result<(), String> {
-        let stop = self.shutdown.notified();
+    async fn serve_task(
+        state: Arc<GatewayAppState>,
+        shutdown: Arc<Notify>,
+        already_stopped: bool,
+        l: StdTcpListener,
+        prebuilt: Option<Router>,
+    ) -> Result<(), String> {
+        let stop = shutdown.notified();
         tokio::pin!(stop);
         stop.as_mut().enable();
-        if self.stopped.load(Ordering::Acquire) {
+        if already_stopped {
+            if let Some(plane) = state.plane.get() {
+                plane.shutdown().await;
+            }
             return Ok(());
         }
         let listener = TcpListener::from_std(l).map_err(|e| e.to_string())?;
 
-        let (plane, smg_app) = SmgPlane::build().await?;
-        let _ = self.state.plane.set(plane);
-        self.state.sync_models().await;
-        let app = build_router(self.state.clone(), smg_app);
+        let app = if let Some(built) = prebuilt {
+            built
+        } else {
+            let (plane, smg_app) = SmgPlane::build().await?;
+            let _ = state.plane.set(plane);
+            state.sync_models().await;
+            build_router(state.clone(), smg_app)
+        };
         let svc = ServiceBuilder::new()
-            .layer(MivPreRoutingLayer { state: self.state.clone() })
+            .layer(MivPreRoutingLayer { state: state.clone() })
             .service(app);
 
         let graceful = GracefulShutdown::new();
@@ -218,10 +294,13 @@ impl MivGatewayServer {
             }
         }
         drop(listener);
-        self.state.cancel_all_streams();
-        let _ = tokio::time::timeout(Duration::from_secs(1), graceful.shutdown()).await;
+        state.cancel_all_streams();
+        let _ = tokio::time::timeout(Duration::from_millis(50), graceful.shutdown()).await;
         conns.abort_all();
         while conns.join_next().await.is_some() {}
+        if let Some(plane) = state.plane.get() {
+            plane.shutdown().await;
+        }
         Ok(())
     }
 }
@@ -245,9 +324,11 @@ fn build_router(state: Arc<GatewayAppState>, smg_app: Router) -> Router {
         .route("/v1/integrations/snippet", any(handle_control))
         .route("/internal/aux/register", any(handle_control))
         .route("/internal/mcp/reload", any(handle_control))
-        // Token counting with exact MIV prompt parity (not provided by smg's gRPC router).
+        // Token counting & in-flight /v1/responses lifecycle.
         .route("/v1/messages/count_tokens", post(handle_count_tokens))
         .route("/v1/responses/input_tokens", post(handle_count_tokens))
+        .route("/v1/responses/{id}", get(handle_get_response).delete(handle_delete_response))
+        .route("/v1/responses/{id}/cancel", post(handle_cancel_response))
         // Streaming auxiliary sidecar proxy.
         .route("/v1/audio/transcriptions", post(handle_aux_audio_upload))
         .route("/v1/audio/translations", post(handle_aux_audio_upload))

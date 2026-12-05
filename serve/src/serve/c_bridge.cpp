@@ -1688,6 +1688,12 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
 
   const bool caller_explicit_thinking = has_explicit_thinking_config(body);
   const bool caller_explicit_max_tokens = has_explicit_max_tokens_config(body);
+  const bool caller_had_thinking_budget =
+      (body.contains("thinking_budget") &&
+       !body.at("thinking_budget").is_null()) ||
+      (body.contains("thinking") && body.at("thinking").is_object() &&
+       body.at("thinking").contains("budget_tokens") &&
+       !body.at("thinking").at("budget_tokens").is_null());
   const bool omitted_temp_candidate = is_omitted_thinking_temperature_candidate(
       body, target->generation_defaults, target->chat_template.get());
 
@@ -1892,11 +1898,25 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
 
   const ThinkingCapabilities thinking_caps = resolve_model_thinking_capabilities(
       target->chat_template.get(), target->tokenizer.get());
+  if (extra_kwargs.contains("enable_thinking") &&
+      extra_kwargs.at("enable_thinking").is_boolean() &&
+      !extra_kwargs.at("enable_thinking").get<bool>()) {
+    extra_kwargs.erase("reasoning_effort");
+    if (!caller_had_thinking_budget) {
+      body.erase("thinking_budget");
+    }
+  }
   std::optional<std::int32_t> synthesized_budget;
   std::string effective_effort;
   normalize_thinking_and_effort_kwargs(
       thinking_caps, extra_kwargs, target->thinking_effort_budgets,
       &synthesized_budget, &effective_effort);
+  if (extra_kwargs.contains("enable_thinking") &&
+      extra_kwargs.at("enable_thinking").is_boolean() &&
+      !extra_kwargs.at("enable_thinking").get<bool>() &&
+      !caller_had_thinking_budget) {
+    body.erase("thinking_budget");
+  }
   if (!tools_enabled) {
     extra_kwargs.erase("tools");
   }
@@ -1934,6 +1954,20 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
   if (!out.prompt_plan.prompt_tokens ||
       out.prompt_plan.prompt_tokens->empty()) {
     throw std::invalid_argument("rendered prompt produced zero tokens");
+  }
+  if (sid_info.explicit_session_id.empty()) {
+    const std::string inherited = get_header("x-miv-inherited-session");
+    if (const auto sep = inherited.rfind('|');
+        sep != std::string::npos && sep > 0U && sep + 1U < inherited.size()) {
+      try {
+        const auto h = std::stoull(inherited.substr(sep + 1U));
+        if (h != 0ULL) {
+          out.prompt_plan.session_id = inherited.substr(0U, sep);
+          out.prompt_plan.session_id_hash = h;
+        }
+      } catch (...) {
+      }
+    }
   }
 
   const std::int32_t fallback_max_tokens =
@@ -2059,6 +2093,12 @@ extern "C" {
 
 void miv_gateway_context_destroy(MivGatewayContext *ctx) noexcept {
   delete ctx;
+}
+
+void miv_bridge_stop_managed_aux(const MivGatewayContext *ctx) noexcept {
+  if (ctx != nullptr) {
+    ctx->control_plane.stop_managed_aux();
+  }
 }
 
 void miv_bridge_set_bound_port(MivGatewayContext *ctx, int32_t port) noexcept {
@@ -2855,33 +2895,37 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
     const bool omitted_temp_candidate =
         params->temperature_omitted &&
         is_omitted_thinking_temperature_candidate(
-            OrderedJson::object(), target->generation_defaults,
+            raw_body, target->generation_defaults,
             target->chat_template.get());
 
-    OrderedJson effective_sampling_json = OrderedJson::object();
-    if (!params->temperature_omitted) {
-      effective_sampling_json["temperature"] = params->temperature;
-    }
-    if (params->top_p > 0.0F) {
-      effective_sampling_json["top_p"] = params->top_p;
-    }
-    if (params->min_p > 0.0F) {
-      effective_sampling_json["min_p"] = params->min_p;
-    }
-    if (params->caller_explicit_top_k || params->top_k >= 0) {
-      effective_sampling_json["top_k"] = params->top_k;
-    }
-    if (params->explicit_seed) {
-      effective_sampling_json["seed"] = params->seed;
-    }
-    if (params->repetition_penalty > 0.0F) {
-      effective_sampling_json["repetition_penalty"] = params->repetition_penalty;
-    }
-    effective_sampling_json["presence_penalty"] = params->presence_penalty;
-    effective_sampling_json["frequency_penalty"] = params->frequency_penalty;
-    if (params->repetition_context_size > 0) {
-      effective_sampling_json["repetition_context_size"] =
-          params->repetition_context_size;
+    OrderedJson effective_sampling_json =
+        !raw_body.empty() ? raw_body : OrderedJson::object();
+    if (raw_body.empty()) {
+      if (!params->temperature_omitted) {
+        effective_sampling_json["temperature"] = params->temperature;
+      }
+      if (params->top_p > 0.0F) {
+        effective_sampling_json["top_p"] = params->top_p;
+      }
+      if (params->min_p > 0.0F) {
+        effective_sampling_json["min_p"] = params->min_p;
+      }
+      if (params->caller_explicit_top_k || params->top_k >= 0) {
+        effective_sampling_json["top_k"] = params->top_k;
+      }
+      if (params->explicit_seed) {
+        effective_sampling_json["seed"] = params->seed;
+      }
+      if (params->repetition_penalty > 0.0F) {
+        effective_sampling_json["repetition_penalty"] =
+            params->repetition_penalty;
+      }
+      effective_sampling_json["presence_penalty"] = params->presence_penalty;
+      effective_sampling_json["frequency_penalty"] = params->frequency_penalty;
+      if (params->repetition_context_size > 0) {
+        effective_sampling_json["repetition_context_size"] =
+            params->repetition_context_size;
+      }
     }
     apply_generation_defaults_ordered(effective_sampling_json,
                                       target->generation_defaults,
@@ -2892,6 +2936,9 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
     if (samp_res.clamped_top_k.has_value()) {
       clamped_top_k = *samp_res.clamped_top_k;
     }
+    const auto parsed_prompt_lookup =
+        !raw_body.empty() ? parse_optional_prompt_lookup(raw_body)
+                          : std::optional<PromptLookupMode>{};
 
     // Checkpoints & prompt_opens_think.
     std::vector<PrefixCheckpointTarget> checkpoints;
@@ -3051,7 +3098,10 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
     submit_req.session_id_hash = session_id_hash;
     submit_req.checkpoint_targets = checkpoints;
     submit_req.grammar_constraint = std::move(grammar_holder);
-    if (params->prompt_lookup_mode >= 0 && params->prompt_lookup_mode <= 2) {
+    if (parsed_prompt_lookup.has_value()) {
+      submit_req.prompt_lookup = *parsed_prompt_lookup;
+    } else if (params->prompt_lookup_mode >= 0 &&
+               params->prompt_lookup_mode <= 2) {
       submit_req.prompt_lookup =
           static_cast<PromptLookupMode>(params->prompt_lookup_mode);
     }
@@ -3320,10 +3370,22 @@ int32_t miv_stream_start_push(
       } guard{user_ctx, on_done};
 
       std::string decoded_buf;
-      while (!stream->cancelled.load(std::memory_order_acquire)) {
+      bool saw_terminal = false;
+      auto cancel_deadline = std::chrono::steady_clock::time_point::max();
+      while (true) {
+        const bool is_cancelled =
+            stream->cancelled.load(std::memory_order_acquire);
+        if (is_cancelled) {
+          if (cancel_deadline == std::chrono::steady_clock::time_point::max()) {
+            cancel_deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(100);
+          } else if (std::chrono::steady_clock::now() >= cancel_deadline) {
+            break;
+          }
+        }
         TokenEvent ev;
         const auto st = stream->req_stream.next_event_for(
-            std::chrono::milliseconds(25), ev);
+            std::chrono::milliseconds(is_cancelled ? 5 : 25), ev);
         if (st == RequestStream::PollStatus::Timeout) {
           continue;
         }
@@ -3366,6 +3428,7 @@ int32_t miv_stream_start_push(
             (ev.kind == EventKind::finished || ev.kind == EventKind::aborted ||
              ev.kind == EventKind::failed);
         if (is_terminal) {
+          saw_terminal = true;
           break;
         }
         if (!keep_going) {
@@ -3373,8 +3436,18 @@ int32_t miv_stream_start_push(
               stream->router != nullptr && stream->request_id != 0) {
             (void)stream->router->cancel(stream->request_id);
           }
+          saw_terminal = true;
           break;
         }
+      }
+      if (!saw_terminal && stream->cancelled.load(std::memory_order_acquire)) {
+        static constexpr std::string_view kCancelled = "cancelled";
+        MivStreamEventView view{};
+        view.request_id = stream->request_id;
+        view.kind = MIV_EVENT_ABORTED;
+        view.finish_reason = kCancelled.data();
+        view.finish_reason_len = kCancelled.size();
+        (void)on_event(user_ctx, &view);
       }
     });
     return MIV_BRIDGE_OK;

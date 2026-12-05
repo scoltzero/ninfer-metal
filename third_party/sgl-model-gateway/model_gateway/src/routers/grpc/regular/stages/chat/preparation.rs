@@ -75,15 +75,20 @@ pub(crate) async fn prepare_chat_like(
         // Step 1: Filter tools if needed
         let body_ref = utils::filter_chat_request_by_tool_choice(request);
 
-        // Resolve media-part ordering from the model registry so it stays owned
-        // by the per-model spec. Falls back to vLLM-compatible media-first when
-        // the model has no multimodal components or matches no spec.
+        // Normalize media once. The same plan drives placeholder resolution,
+        // rendering, fetching, preprocessing, and final count validation.
+        let media_plan = multimodal::media_plan_chat(&request.messages);
+
+        // Resolve media-part ordering from the model registry only when media
+        // parts are actually present; text-only requests never consult remote/local
+        // multimodal model configs.
         let model_id = ctx.input.model_id.as_str();
-        let tokenizer_entry = ctx
-            .components
-            .tokenizer_registry
-            .get_by_name(model_id)
-            .or_else(|| ctx.components.tokenizer_registry.get_by_id(model_id));
+        let tokenizer_entry = (!media_plan.is_empty()).then(|| {
+            ctx.components
+                .tokenizer_registry
+                .get_by_name(model_id)
+                .or_else(|| ctx.components.tokenizer_registry.get_by_id(model_id))
+        }).flatten();
         let media_order = match (ctx.components.multimodal.as_ref(), tokenizer_entry.as_ref()) {
             (Some(mm_components), Some(entry)) => {
                 multimodal::resolve_media_part_order(
@@ -97,10 +102,6 @@ pub(crate) async fn prepare_chat_like(
             }
             _ => llm_multimodal::MediaPartOrder::MediaFirst,
         };
-
-        // Normalize media once. The same plan drives placeholder resolution,
-        // rendering, fetching, preprocessing, and final count validation.
-        let media_plan = multimodal::media_plan_chat(&request.messages);
         let (placeholder_tokens, mm_context) = if media_plan.is_empty() {
             (None, None)
         } else if let Some(mm_components) = ctx.components.multimodal.as_ref() {

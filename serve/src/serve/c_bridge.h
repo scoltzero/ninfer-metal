@@ -398,6 +398,9 @@ void miv_bridge_set_responses_store_count(
     MivGatewayContext *ctx,
     uint64_t count) MIV_FFI_NOEXCEPT;
 
+void miv_bridge_stop_managed_aux(
+    const MivGatewayContext *ctx) MIV_FFI_NOEXCEPT;
+
 // ---------------------------------------------------------------------------
 // Control Plane, Auth, Dashboard & Aux Sidecar FFI
 // ---------------------------------------------------------------------------
