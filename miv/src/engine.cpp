@@ -5,11 +5,15 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -29,6 +33,37 @@ struct CancellationHandle {
   std::shared_ptr<std::atomic<std::uint8_t>> cancel_flags;
 };
 
+struct ColdClassifierPrefix {
+  std::uint32_t token_count;
+  std::size_t fingerprint;
+  bool operator==(const ColdClassifierPrefix &) const = default;
+};
+
+std::optional<ColdClassifierPrefix>
+cold_classifier_prefix(const SubmitRequest &request, std::size_t matched) {
+  static const bool enabled = [] {
+    const char *value = std::getenv("OMLX_M5_EXPERIMENT_SHARE_COLD_CLASSIFIER_PREFIX");
+    return value && std::string_view(value) == "1";
+  }();
+  if (!enabled || request.stream_role != SessionStreamRole::StructuredClassifier)
+    return std::nullopt;
+  std::optional<std::uint32_t> boundary;
+  for (const auto &target : request.checkpoint_targets) {
+    if (target.kind == PrefixCheckpointKind::SharedPinned && target.pin &&
+        target.token_offset <= request.prompt_tokens.size() &&
+        target.token_offset >= matched + 16384U &&
+        (!boundary || target.token_offset < *boundary))
+      boundary = target.token_offset;
+  }
+  if (!boundary)
+    return std::nullopt;
+  const std::string_view bytes(
+      reinterpret_cast<const char *>(request.prompt_tokens.data()),
+      std::size_t(*boundary) * sizeof(std::int32_t));
+  // The fingerprint controls admission only. Restore still compares the tokens.
+  return ColdClassifierPrefix{*boundary, std::hash<std::string_view>{}(bytes)};
+}
+
 struct RequestItem {
   std::uint64_t id = 0;
   std::uint64_t arrival_seq = 0;
@@ -36,6 +71,7 @@ struct RequestItem {
   std::shared_ptr<std::atomic<bool>> cancelled;
   std::shared_ptr<std::atomic<std::uint8_t>> cancel_flags;
   std::uint64_t waiting_entry_id = 0;
+  std::optional<ColdClassifierPrefix> cold_classifier;
   std::uint32_t uncached_tokens = 0;
   std::uint32_t bypass_count = 0;
   bool emit_started_event = false;
@@ -181,6 +217,7 @@ public:
         std::min<std::size_t>(prompt_len, waiting_match.matched_tokens);
     const auto uncached_tokens = static_cast<std::uint32_t>(prompt_len - matched);
     const bool emit_started_event = request.emit_started_event;
+    const auto cold_classifier = cold_classifier_prefix(request, matched);
 
     std::uint64_t id = 0;
     const char *reject_reason = nullptr;
@@ -201,6 +238,7 @@ public:
             .cancelled = std::move(cancelled),
             .cancel_flags = std::move(cancel_flags),
             .waiting_entry_id = waiting_match.entry_id,
+            .cold_classifier = cold_classifier,
             .uncached_tokens = uncached_tokens,
             .bypass_count = 0,
             .emit_started_event = emit_started_event,
@@ -516,21 +554,30 @@ private:
     }
   }
 
-  RequestItem dequeue_next_request_locked() {
+  template <class CanStart>
+  std::optional<RequestItem> dequeue_next_request_locked(CanStart &&can_start) {
     constexpr std::size_t kScanWindow = 16U;
     const std::uint32_t max_bypass =
         static_cast<std::uint32_t>(load_options_.max_concurrency) * 2U;
-    std::size_t best_idx = 0U;
+    const auto first = std::find_if(request_queue_.begin(), request_queue_.end(),
+                                   can_start);
+    if (first == request_queue_.end())
+      return std::nullopt;
+    const auto first_idx = std::size_t(first - request_queue_.begin());
+    std::size_t best_idx = first_idx;
 
-    if (request_queue_.front().bypass_count < max_bypass) {
-      const std::size_t limit = std::min(request_queue_.size(), kScanWindow);
+    if (first->bypass_count < max_bypass) {
+      const std::size_t limit =
+          std::min(request_queue_.size(), first_idx + kScanWindow);
       auto rank_of = [](const RequestItem &item) {
         return std::tuple<std::uint8_t, std::uint32_t, std::uint64_t>(
             static_cast<std::uint8_t>(item.request.priority),
             item.uncached_tokens / 512U, item.arrival_seq);
       };
-      auto best_rank = rank_of(request_queue_[0]);
-      for (std::size_t i = 1U; i < limit; ++i) {
+      auto best_rank = rank_of(*first);
+      for (std::size_t i = first_idx + 1U; i < limit; ++i) {
+        if (!can_start(request_queue_[i]))
+          continue;
         const auto candidate_rank = rank_of(request_queue_[i]);
         if (candidate_rank < best_rank) {
           best_rank = candidate_rank;
@@ -539,8 +586,9 @@ private:
       }
     }
 
-    for (std::size_t j = 0U; j < best_idx; ++j) {
-      ++request_queue_[j].bypass_count;
+    for (std::size_t j = first_idx; j < best_idx; ++j) {
+      if (can_start(request_queue_[j]))
+        ++request_queue_[j].bypass_count;
     }
 
     RequestItem chosen = std::move(request_queue_[best_idx]);
@@ -593,6 +641,14 @@ private:
       std::unique_ptr<detail::BackendTask> task;
     };
     std::deque<Active> ready;
+    const std::function<bool()> warm_admission_pending = [this] {
+      std::scoped_lock lock(request_mutex_);
+      return std::ranges::any_of(request_queue_, [](const auto &item) {
+        return item.request.stream_role == SessionStreamRole::MainInteractive &&
+               item.uncached_tokens < 1024U &&
+               item.uncached_tokens < item.request.prompt_tokens.size();
+      });
+    };
     for (;;) {
       process_pending_trims();
       while (ready.size() < std::size_t(load_options_.max_concurrency)) {
@@ -605,7 +661,15 @@ private:
                      !trim_queue_.empty() || !lora_reload_queue_.empty();
             });
           if (request_queue_.empty()) break;
-          item = dequeue_next_request_locked();
+          auto next = dequeue_next_request_locked([&ready](const RequestItem &pending) {
+            return !pending.cold_classifier ||
+                   std::none_of(ready.begin(), ready.end(), [&](const Active &active) {
+                     return active.item.cold_classifier == pending.cold_classifier;
+                   });
+          });
+          if (!next)
+            break;
+          item = std::move(*next);
           active_request_id_ = item.id;
           ++active_count_;
         }
@@ -652,7 +716,7 @@ private:
         for (auto &entry : ready) tasks.push_back(entry.task.get());
         std::vector<std::optional<detail::ExecutionResult>> outcomes;
         try {
-          outcomes = backend_->advance_batch(tasks);
+          outcomes = backend_->advance_batch(tasks, warm_admission_pending);
           if (outcomes.size() != ready.size())
             throw std::logic_error("backend batch result count mismatch");
         } catch (const std::exception &error) {

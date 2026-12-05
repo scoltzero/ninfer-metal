@@ -1639,6 +1639,8 @@ bool prepare_responses_request(
   const bool caller_had_thinking_budget =
       body.contains("thinking_budget") && !body.at("thinking_budget").is_null();
   const bool caller_explicit_max_tokens = has_explicit_max_tokens_config(body);
+  const bool omitted_temp_candidate = is_omitted_thinking_temperature_candidate(
+      body, target->generation_defaults, target->chat_template.get());
   apply_generation_defaults_ordered(body, target->generation_defaults,
                                     target->chat_template.get());
 
@@ -2043,6 +2045,9 @@ bool prepare_responses_request(
       out.reasoning.thinking_budget->budget =
           std::min(out.reasoning.thinking_budget->budget, cap);
     }
+    apply_default_thinking_temperature_if_active(
+        out.sampling.spec, omitted_temp_candidate, out.intent,
+        out.prompt_opens_think, out.reasoning.thinking_budget);
   } catch (const RequestCancelledException &) {
     if (cbs.on_client_disconnect) {
       cbs.on_client_disconnect(out.stream);

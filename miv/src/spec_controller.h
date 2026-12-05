@@ -279,8 +279,32 @@ public:
     if (cfg_.mode == SpecSearchMode::Off ||
         (cfg_.mode == SpecSearchMode::Auto && small_fixture) ||
         auto_dense_bounded) {
-      for (std::size_t i = 0; i < queries.size(); ++i)
-        out[i].k = std::min<std::uint32_t>(queries[i].max_k, kMaxDepth);
+      const bool allow_concur_tile_trim =
+          (cfg_.mode == SpecSearchMode::Auto && !small_fixture &&
+           auto_dense_bounded && queries.size() >= 2U);
+      for (std::size_t i = 0; i < queries.size(); ++i) {
+        const std::uint32_t limit =
+            std::min<std::uint32_t>(queries[i].max_k, kMaxDepth);
+        std::uint32_t chosen_k = limit;
+        if (allow_concur_tile_trim && limit > 3U &&
+            queries[i].context_tokens >= 8192U &&
+            queries[i].slot < slots_.size()) {
+          auto &st = slots_[queries[i].slot];
+          if (st.observed_rounds >= cfg_.warmup_rounds) {
+            if (st.survival[2] < 0.24) {
+              st.concur_k_trimmed = true;
+            } else if (st.survival[2] >= 0.30) {
+              st.concur_k_trimmed = false;
+            }
+            if (st.concur_k_trimmed) {
+              chosen_k = (st.survival[1] < 0.36)
+                             ? 3U
+                             : std::min<std::uint32_t>(4U, limit);
+            }
+          }
+        }
+        out[i].k = chosen_k;
+      }
       return out;
     }
 
@@ -454,6 +478,13 @@ public:
           const double prev = st.survival[j - 1];
           st.survival[j] = std::min(st.survival[j], prev * 0.85);
         }
+      } else if (unclipped_by_budget && accepted_proposals == depth_k &&
+                 depth_k < kMaxDepth) {
+        for (std::size_t j = depth_k; j < kMaxDepth; ++j) {
+          const double prev = st.survival[j - 1];
+          st.survival[j] =
+              std::min(prev, 0.82 * st.survival[j] + 0.18 * (prev * 0.82));
+        }
       }
       if (!cold_context_projection && draft_ms > 0.01 &&
           std::isfinite(draft_ms)) {
@@ -526,6 +557,7 @@ private:
     std::array<double, kMaxDepth> survival{};
     std::uint32_t observed_rounds = 0;
     bool in_gated_backoff = false;
+    bool concur_k_trimmed = false;
     std::uint32_t backoff_interval = 8;
     std::uint32_t backoff_remaining = 0;
   };
@@ -538,6 +570,7 @@ private:
     }
     st.observed_rounds = 0;
     st.in_gated_backoff = false;
+    st.concur_k_trimmed = false;
     st.backoff_interval = 8;
     st.backoff_remaining = 0;
   }

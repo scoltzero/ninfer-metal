@@ -9,6 +9,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
@@ -729,7 +730,8 @@ public:
   U64 page_used_bytes = 0;
   U64 session_used_bytes = 0;
   U64 active_page_blocks = 0;
-  U64 total_bytes_written = 0;
+  U64 page_bytes_written = 0;
+  U64 session_bytes_written = 0;
   U64 total_bytes_read = 0;
   U64 lru_evictions = 0;
   U64 crc_errors = 0;
@@ -1647,7 +1649,7 @@ public:
 
     {
       std::scoped_lock lock(state_mutex);
-      total_bytes_written += stride;
+      page_bytes_written += stride;
     }
 
     NvmePageHandle handle;
@@ -1779,7 +1781,7 @@ public:
 
     {
       std::scoped_lock lock(state_mutex);
-      total_bytes_written += stride;
+      page_bytes_written += stride;
     }
 
     NvmePageHandle handle;
@@ -2144,7 +2146,7 @@ public:
           .persisted_meta = std::move(meta_opt),
       };
       session_used_bytes += total_file_bytes;
-      total_bytes_written += total_file_bytes;
+      session_bytes_written += total_file_bytes;
       if (config.persist_on_shutdown) {
         manifest_dirty = true;
         if (std::chrono::steady_clock::now() - last_manifest_save >=
@@ -2711,24 +2713,38 @@ void NvmeKvTier::flush() { impl_->flush_impl(); }
 void NvmeKvTier::shutdown() { impl_->shutdown_impl(); }
 
 NvmeKvTierStats NvmeKvTier::stats() const {
-  std::scoped_lock lock(impl_->state_mutex);
   NvmeKvTierStats st;
-  st.quota_bytes = impl_->quota_bytes;
-  st.page_used_bytes = impl_->page_used_bytes;
-  st.session_used_bytes = impl_->session_used_bytes;
-  st.used_bytes = impl_->page_used_bytes + impl_->session_used_bytes;
-  st.active_page_blocks = impl_->active_page_blocks;
-  st.active_sessions = impl_->sessions.size();
-  st.total_bytes_written = impl_->total_bytes_written;
-  st.total_bytes_read = impl_->total_bytes_read;
-  st.lru_evictions = impl_->lru_evictions;
-  st.crc_errors = impl_->crc_errors;
-  st.orphans_cleaned = impl_->orphans_cleaned;
-  st.page_recalls = impl_->page_recalls;
-  st.session_restores = impl_->session_restores;
-  st.nocache_enabled = impl_->nocache_enabled;
-  st.stale_sessions_evicted = impl_->stale_sessions_evicted;
-  st.persisted_sessions_loaded = impl_->persisted_sessions_loaded;
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    st.quota_bytes = impl_->quota_bytes;
+    st.page_used_bytes = impl_->page_used_bytes;
+    st.session_used_bytes = impl_->session_used_bytes;
+    st.used_bytes = impl_->page_used_bytes + impl_->session_used_bytes;
+    st.active_page_blocks = impl_->active_page_blocks;
+    st.active_sessions = impl_->sessions.size();
+    st.page_bytes_written = impl_->page_bytes_written;
+    st.session_bytes_written = impl_->session_bytes_written;
+    st.total_bytes_written = st.page_bytes_written + st.session_bytes_written;
+    st.total_bytes_read = impl_->total_bytes_read;
+    st.lru_evictions = impl_->lru_evictions;
+    st.crc_errors = impl_->crc_errors;
+    st.orphans_cleaned = impl_->orphans_cleaned;
+    st.page_recalls = impl_->page_recalls;
+    st.session_restores = impl_->session_restores;
+    st.nocache_enabled = impl_->nocache_enabled;
+    st.stale_sessions_evicted = impl_->stale_sessions_evicted;
+    st.persisted_sessions_loaded = impl_->persisted_sessions_loaded;
+  }
+  static const bool trace_writes = [] {
+    const char *value = std::getenv("OMLX_M5_TRACE_NVME_WRITES");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+  }();
+  if (trace_writes) {
+    std::fprintf(stderr, "miv nvme_written page_bytes=%llu session_bytes=%llu total_bytes=%llu\n",
+                 static_cast<unsigned long long>(st.page_bytes_written),
+                 static_cast<unsigned long long>(st.session_bytes_written),
+                 static_cast<unsigned long long>(st.total_bytes_written));
+  }
   return st;
 }
 

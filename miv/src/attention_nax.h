@@ -983,15 +983,17 @@ inline void emit_paged_attention_affine4_g128(
   if (split && hd == 256u) {
     // Unified 512-token splits for T=1..8 (0-ULP AR == DFlash2); Base 2.2 short
     // tails (T>8) pick the smallest split_tokens in {512..8192} fitting scratch.
+    const U32 eff_context_envelope =
+        (context_envelope > 0u) ? context_envelope : max_context;
     const U32 split_tokens =
         (t <= 8u)
             ? 512u
-            : affine4_short_tail_split_tokens(t, qh, kvh, context_envelope,
+            : affine4_short_tail_split_tokens(t, qh, kvh, eff_context_envelope,
                                               split_max.bytes, split_sum.bytes,
                                               split_output.bytes);
     const U32 eff_split_tokens = split_tokens ? split_tokens : 512u;
     const U32 splits =
-        (context_envelope + eff_split_tokens - 1u) / eff_split_tokens;
+        (eff_context_envelope + eff_split_tokens - 1u) / eff_split_tokens;
     const auto lo =
         affine4_split_scratch_layout(t, qh, kvh, splits, split_output.bytes);
     if (!splits || !lo.fits || U64(t) * qh * splits * 4u > split_max.bytes ||
@@ -1007,6 +1009,9 @@ inline void emit_paged_attention_affine4_g128(
                         split_output.offset + lo.q_sum_offset, lo.q_sum_bytes};
     e.profile.split_attention = true;
     e.profile.split_count = splits;
+    if (e.profile.context_envelope < eff_context_envelope) {
+      e.profile.context_envelope = eff_context_envelope;
+    }
     e.profile.split_workspace_bytes =
         U64(t) * qh * splits * 8u + lo.q_sum_offset + lo.q_sum_bytes;
     auto split_params = make_split_params(splits, eff_split_tokens);

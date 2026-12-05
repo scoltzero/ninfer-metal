@@ -826,6 +826,33 @@ Json test_spec_controller_and_native_e2e(
                           [](const auto &d) { return d.k == 7 && !d.gated; }),
           "Dense B=4 DFlash2 Auto mode falsely gated reasoning streams");
 
+  const std::array<detail::SpecSlotQuery, 4> b4_long_queries{{
+      {0, 7, 49152},
+      {1, 7, 49152},
+      {2, 7, 49152},
+      {3, 7, 49152},
+  }};
+  for (U32 r = 0; r < 6; ++r) {
+    for (U32 s = 0; s < 4; ++s) {
+      dense_b4_auto.observe_round(s, 7, 1, true, 4.3, 47.0, 0.8, 32);
+    }
+  }
+  const auto b4_long_trim = dense_b4_auto.select_batch_depths(b4_long_queries);
+  require(b4_long_trim.size() == 4 &&
+              std::all_of(b4_long_trim.begin(), b4_long_trim.end(),
+                          [](const auto &d) { return d.k == 3 && !d.gated; }),
+          "Dense B=4 48K low-survival Auto mode did not trim K to 3");
+  for (U32 r = 0; r < 4; ++r) {
+    for (U32 s = 0; s < 4; ++s) {
+      dense_b4_auto.observe_round(s, 3, 3, true, 4.1, 38.0, 0.8, 16);
+    }
+  }
+  const auto b4_long_rec = dense_b4_auto.select_batch_depths(b4_long_queries);
+  require(b4_long_rec.size() == 4 &&
+              std::all_of(b4_long_rec.begin(), b4_long_rec.end(),
+                          [](const auto &d) { return d.k == 7 && !d.gated; }),
+          "Dense B=4 48K Auto mode did not recover K=7 after full-accept streak");
+
   detail::AdaptiveSpecController dense_b4_on(detail::SpecControllerConfig{
       .mode = detail::SpecSearchMode::On,
       .max_draft_tokens = 7,
@@ -1026,6 +1053,7 @@ Json test_spec_controller_and_native_e2e(
     req.sampling.top_k = 16;
     req.sampling.top_p = 0.9f;
     req.sampling.seed = 777 + s * 111;
+    req.sampling.auto_generated_seed = true;
     rids[s] = batch_eng->submit(req);
   }
   std::size_t done = 0;

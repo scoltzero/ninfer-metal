@@ -1611,10 +1611,12 @@ kernel void omlx_m5_selector_finish(device const uint *ids [[buffer(0)]],
 }
 
 inline uint selector_choose_position_coupled(
-    device const uint *row_ids, threadgroup const float *tg_energies,
-    threadgroup float *tg_values, device float *row_probs,
-    constant SelectorParams &p, constant SelectorPositionKey &key, uint row,
-    float maximum, thread uint &out_fallback) {
+    device const uint *row_ids, device const float *row_unary,
+    threadgroup const float *tg_energies, threadgroup float *tg_values,
+    device float *row_probs, constant SelectorParams &p,
+    constant SelectorPositionKey &key, uint row, float maximum,
+    thread uint &out_fallback) {
+  const bool tokens_only_mode = (key.pad != 0u);
   uint chosen = 0u;
   if (p.temperature <= 0.0f || key.sample_top_k == 1u || p.top_k <= 1u) {
     for (uint i = 1u; i < p.top_k; ++i) {
@@ -1625,8 +1627,180 @@ inline uint selector_choose_position_coupled(
            (tg_energies[i] == tg_energies[chosen] && id_i < id_b)))
         chosen = i;
     }
-    for (uint i = 0u; i < p.top_k; ++i)
-      row_probs[i] = i == chosen ? 1.0f : 0.0f;
+    if (!tokens_only_mode) {
+      for (uint i = 0u; i < p.top_k; ++i)
+        row_probs[i] = i == chosen ? 1.0f : 0.0f;
+    }
+    return chosen;
+  }
+
+  const bool has_filter =
+      (key.sample_top_k > 0u && key.sample_top_k < p.top_k) ||
+      (key.top_p < 1.0f) || (key.min_p > 0.0f);
+
+  if (tokens_only_mode) {
+    if (!isfinite(maximum)) {
+      out_fallback = 1u;
+      return 0u;
+    }
+    // Compensate MASK-marginalization logit shrinkage on rows >= 2 while
+    // keeping concrete-anchor row 1 at exact Target temperature scale.
+    const float temp_scale =
+        (row <= 1u) ? 1.0f : ((row <= 3u) ? 0.80f : 0.88f);
+    const float inv_eff_temp = 1.0f / (p.temperature * temp_scale);
+    if (!has_filter) {
+      float best = -INFINITY;
+      bool has_valid = false;
+      for (uint i = 0u; i < p.top_k; ++i) {
+        const uint id_i = row_ids[i];
+        const float e_i = tg_energies[i];
+        if (id_i >= p.vocab || !isfinite(e_i))
+          continue;
+        const float score =
+            (e_i - maximum) * inv_eff_temp +
+            position_gumbel(key.seed, key.position + row - 1u, id_i,
+                            key.purpose);
+        if (!has_valid || score > best ||
+            (score == best && id_i < row_ids[chosen])) {
+          best = score;
+          chosen = i;
+          has_valid = true;
+        }
+      }
+      if (!has_valid)
+        out_fallback = 1u;
+      return chosen;
+    }
+
+    uint order[32];
+    uint valid_n = 0u;
+    const uint cap = min(p.top_k, 32u);
+    for (uint i = 0u; i < cap; ++i) {
+      const uint id_i = row_ids[i];
+      const float e_i = tg_energies[i];
+      const float u_i = row_unary[i];
+      if (id_i >= p.vocab || !isfinite(e_i) || !isfinite(u_i))
+        continue;
+      uint pos = valid_n++;
+      while (pos > 0u) {
+        const uint prev = order[pos - 1u];
+        const float e_prev = tg_energies[prev];
+        if (e_i > e_prev || (e_i == e_prev && id_i < row_ids[prev])) {
+          order[pos] = prev;
+          --pos;
+        } else {
+          break;
+        }
+      }
+      order[pos] = i;
+    }
+    if (valid_n == 0u) {
+      out_fallback = 1u;
+      return 0u;
+    }
+    const uint top_cond_idx = order[0];
+    const float max_e = tg_energies[top_cond_idx];
+    const uint eff_k =
+        (key.sample_top_k == 0u) ? valid_n : min(key.sample_top_k, valid_n);
+    if (eff_k <= 1u)
+      return top_cond_idx;
+
+    // Calibrated nucleus logits: blend shared-lm_head unary and conditional
+    // energy (u + 0.5*interaction) to avoid double-counted variance collapse
+    // on moderate-entropy steps while keeping peaked nuclei at retained == 1.
+    for (uint j = 0u; j < eff_k; ++j) {
+      const uint idx = order[j];
+      tg_values[idx] = 0.5f * (row_unary[idx] + tg_energies[idx]);
+    }
+    for (uint j = 1u; j < eff_k; ++j) {
+      const uint cur = order[j];
+      const float cur_v = tg_values[cur];
+      const uint cur_id = row_ids[cur];
+      uint pos = j;
+      while (pos > 0u) {
+        const uint prev = order[pos - 1u];
+        const float prev_v = tg_values[prev];
+        if (cur_v > prev_v || (cur_v == prev_v && cur_id < row_ids[prev])) {
+          order[pos] = prev;
+          --pos;
+        } else {
+          break;
+        }
+      }
+      order[pos] = cur;
+    }
+
+    const float max_nuc = tg_values[order[0]];
+    float sub_prob[32];
+    float sub_total = 0.0f;
+    for (uint j = 0u; j < eff_k; ++j) {
+      sub_prob[j] = exp((tg_values[order[j]] - max_nuc) / p.temperature);
+      sub_total += sub_prob[j];
+    }
+    if (!(sub_total > 0.0f) || !isfinite(sub_total)) {
+      out_fallback = 1u;
+      return top_cond_idx;
+    }
+    uint retained = eff_k;
+    if (key.top_p < 1.0f) {
+      const uint target_k =
+          (key.sample_top_k == 0u) ? min(p.vocab, valid_n + 16u)
+                                   : min(key.sample_top_k, p.vocab);
+      float denom = sub_total;
+      if (target_k > eff_k) {
+        const float tail_w =
+            (eff_k >= 2u)
+                ? (0.5f * (sub_prob[eff_k - 2u] + sub_prob[eff_k - 1u]))
+                : sub_prob[eff_k - 1u];
+        denom += float(target_k - eff_k) * 0.8f * tail_w;
+      }
+      float cum = 0.0f;
+      for (uint j = 0u; j < eff_k; ++j) {
+        cum += sub_prob[j] / denom;
+        if (cum >= key.top_p) {
+          retained = j + 1u;
+          break;
+        }
+      }
+    }
+    if (key.min_p > 0.0f) {
+      uint min_p_keep = 1u;
+      for (uint j = 1u; j < retained; ++j) {
+        if (sub_prob[j] >= key.min_p)
+          min_p_keep = j + 1u;
+        else
+          break;
+      }
+      retained = min(retained, min_p_keep);
+    }
+    if (retained <= 1u && order[0] == top_cond_idx)
+      return top_cond_idx;
+
+    chosen = order[0];
+    float best = -INFINITY;
+    bool seen_top_cond = false;
+    for (uint j = 0u; j < retained; ++j) {
+      const uint idx = order[j];
+      if (idx == top_cond_idx)
+        seen_top_cond = true;
+      const uint id_j = row_ids[idx];
+      const float score =
+          (tg_energies[idx] - max_e) * inv_eff_temp +
+          position_gumbel(key.seed, key.position + row - 1u, id_j, key.purpose);
+      if (j == 0u || score > best ||
+          (score == best && id_j < row_ids[chosen])) {
+        best = score;
+        chosen = idx;
+      }
+    }
+    if (!seen_top_cond) {
+      const uint id_tc = row_ids[top_cond_idx];
+      const float score_tc =
+          position_gumbel(key.seed, key.position + row - 1u, id_tc, key.purpose);
+      if (score_tc > best || (score_tc == best && id_tc < row_ids[chosen])) {
+        chosen = top_cond_idx;
+      }
+    }
     return chosen;
   }
 
@@ -1644,9 +1818,6 @@ inline uint selector_choose_position_coupled(
                        : 0.0f;
   }
 
-  const bool has_filter =
-      (key.sample_top_k > 0u && key.sample_top_k < p.top_k) ||
-      (key.top_p < 1.0f) || (key.min_p > 0.0f);
   if (!has_filter) {
     float best = -INFINITY, runner = -INFINITY;
     bool has_valid = false;
@@ -1828,8 +1999,8 @@ kernel void omlx_m5_selector_finish_position(
           maximum = max(maximum, tg_energies[i]);
       }
       const uint chosen = selector_choose_position_coupled(
-          ids + row_off, tg_energies, tg_values, probabilities + row_off, p,
-          key, row, maximum, fb);
+          ids + row_off, unary + row_off, tg_energies, tg_values,
+          probabilities + row_off, p, key, row, maximum, fb);
       if (fb)
         fallback[0] = 1u;
       uint next_token = ids[row_off + chosen];
@@ -2740,8 +2911,8 @@ kernel void omlx_m5_selector_finish_position_batched(
           maximum = max(maximum, tg_energies[i]);
       }
       const uint chosen = selector_choose_position_coupled(
-          s_ids + row_off, tg_energies, tg_values, s_probs + row_off, p, key,
-          row, maximum, fb);
+          s_ids + row_off, s_unary + row_off, tg_energies, tg_values,
+          s_probs + row_off, p, key, row, maximum, fb);
       if (fb)
         fallback[slot] = 1u;
       uint next_token = s_ids[row_off + chosen];
@@ -2802,4 +2973,780 @@ kernel void omlx_m5_draft_cache_reanchor_rope(
     cache_keys[off + pair] = bfloat(fma(-right, cs.y, left * cs.x));
     cache_keys[off + half_dim + pair] = bfloat(fma(left, cs.y, right * cs.x));
   }
+}
+
+// ============================================================================
+// 64-TG-per-row Parallel Top-K (K <= 32) + 0-ULP PositionCoupledV1 Verifier
+// Kernels for TargetGpuVerifier: saturates all M5 Ultra GPU cores via bfloat4
+// coalesced SLC reads for both greedy (T <= 0 / top_k == 1) and stochastic
+// top_k <= 32 (e.g. standard top_k = 20), with exact fallback for top_k > 32
+// or unlimited_k (top_k == 0).
+// ============================================================================
+struct CoupledVerifyRow {
+  ulong seed, position, purpose;
+  uint top_k;
+  float temperature, top_p;
+  uint valid;
+  float min_p;
+  uint reserved;
+};
+
+struct CoupledVerifyGeometry {
+  uint vocab, rows, max_rows, reserved;
+};
+
+struct CoupledVerifyPart {
+  float value;
+  uint index;
+  uint invalid;
+  uint reserved;
+};
+
+__attribute__((always_inline)) inline void coupled_verify_scan_thread(
+    device const bfloat *row_logits, uint vocab, uint chunk, uint tid,
+    bool has_upper_bound, float bound_v, uint bound_i, thread uint &out_invalid,
+    thread float &v0, thread uint &i0, thread float &v1, thread uint &i1,
+    thread float &v2, thread uint &i2, thread float &v3, thread uint &i3) {
+  v0 = -INFINITY;
+  v1 = -INFINITY;
+  v2 = -INFINITY;
+  v3 = -INFINITY;
+  i0 = 0xffffffffu;
+  i1 = 0xffffffffu;
+  i2 = 0xffffffffu;
+  i3 = 0xffffffffu;
+  uint invalid = 0u;
+  const uint vocab4 = vocab >> 2u;
+  const bool aligned4 = (reinterpret_cast<ulong>(row_logits) & 7ul) == 0ul;
+  const uint start_vec = chunk * 256u + tid;
+  if (aligned4) {
+    device const bfloat4 *row_logits4 =
+        reinterpret_cast<device const bfloat4 *>(row_logits);
+    for (uint vec = start_vec; vec < vocab4; vec += 64u * 256u) {
+      const float4 fv = float4(row_logits4[vec]);
+      const uint base = vec << 2u;
+      if (!has_upper_bound) {
+        invalid |= position_is_bad_logit(fv.x) | position_is_bad_logit(fv.y) |
+                   position_is_bad_logit(fv.z) | position_is_bad_logit(fv.w);
+      }
+      if (isfinite(fv.x) &&
+          (!has_upper_bound || selector_better(bound_v, bound_i, fv.x, base + 0u)))
+        selector_insert_top4(fv.x, base + 0u, v0, i0, v1, i1, v2, i2, v3, i3);
+      if (isfinite(fv.y) &&
+          (!has_upper_bound || selector_better(bound_v, bound_i, fv.y, base + 1u)))
+        selector_insert_top4(fv.y, base + 1u, v0, i0, v1, i1, v2, i2, v3, i3);
+      if (isfinite(fv.z) &&
+          (!has_upper_bound || selector_better(bound_v, bound_i, fv.z, base + 2u)))
+        selector_insert_top4(fv.z, base + 2u, v0, i0, v1, i1, v2, i2, v3, i3);
+      if (isfinite(fv.w) &&
+          (!has_upper_bound || selector_better(bound_v, bound_i, fv.w, base + 3u)))
+        selector_insert_top4(fv.w, base + 3u, v0, i0, v1, i1, v2, i2, v3, i3);
+    }
+  } else {
+    for (uint vec = start_vec; vec < vocab4; vec += 64u * 256u) {
+      const uint base = vec << 2u;
+      const float vx = float(row_logits[base + 0u]);
+      const float vy = float(row_logits[base + 1u]);
+      const float vz = float(row_logits[base + 2u]);
+      const float vw = float(row_logits[base + 3u]);
+      if (!has_upper_bound) {
+        invalid |= position_is_bad_logit(vx) | position_is_bad_logit(vy) |
+                   position_is_bad_logit(vz) | position_is_bad_logit(vw);
+      }
+      if (isfinite(vx) &&
+          (!has_upper_bound || selector_better(bound_v, bound_i, vx, base + 0u)))
+        selector_insert_top4(vx, base + 0u, v0, i0, v1, i1, v2, i2, v3, i3);
+      if (isfinite(vy) &&
+          (!has_upper_bound || selector_better(bound_v, bound_i, vy, base + 1u)))
+        selector_insert_top4(vy, base + 1u, v0, i0, v1, i1, v2, i2, v3, i3);
+      if (isfinite(vz) &&
+          (!has_upper_bound || selector_better(bound_v, bound_i, vz, base + 2u)))
+        selector_insert_top4(vz, base + 2u, v0, i0, v1, i1, v2, i2, v3, i3);
+      if (isfinite(vw) &&
+          (!has_upper_bound || selector_better(bound_v, bound_i, vw, base + 3u)))
+        selector_insert_top4(vw, base + 3u, v0, i0, v1, i1, v2, i2, v3, i3);
+    }
+  }
+  if ((vocab & 3u) != 0u && (vocab4 & (64u * 256u - 1u)) == start_vec) {
+    for (uint t = vocab4 << 2u; t < vocab; ++t) {
+      const float v = float(row_logits[t]);
+      if (!has_upper_bound)
+        invalid |= position_is_bad_logit(v);
+      if (isfinite(v) &&
+          (!has_upper_bound || selector_better(bound_v, bound_i, v, t)))
+        selector_insert_top4(v, t, v0, i0, v1, i1, v2, i2, v3, i3);
+    }
+  }
+  out_invalid = invalid;
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_coupled_verify_stage1(
+    device const bfloat *logits [[buffer(0)]],
+    device CoupledVerifyPart *parts [[buffer(1)]],
+    device uint *partial_ids [[buffer(2)]],
+    device float *partial_scores [[buffer(3)]],
+    constant CoupledVerifyRow *options [[buffer(4)]],
+    constant CoupledVerifyGeometry &g [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint chunk = tg.x;
+  const uint row = tg.y;
+  if (chunk >= 64u || row >= g.rows || row >= g.max_rows)
+    return;
+  const CoupledVerifyRow p = options[row];
+  if (!p.valid)
+    return;
+  if (g.vocab == 0u) {
+    if (tid == 0u)
+      parts[ulong(row) * 64ul + chunk] =
+          CoupledVerifyPart{-INFINITY, 0u, 0u, 0u};
+    return;
+  }
+  const bool unlimited_k = (p.top_k == 0u);
+  const uint eff_k = unlimited_k ? g.vocab : min(p.top_k, g.vocab);
+  const bool greedy = (p.temperature <= 0.0f || eff_k <= 1u);
+  if (!greedy && (unlimited_k || eff_k > 32u))
+    return;
+
+  threadgroup float sg_v[2][8];
+  threadgroup uint sg_i[2][8];
+  threadgroup uint sg_bad[8];
+
+  device const bfloat *row_logits = logits + ulong(row) * g.vocab;
+  if (greedy) {
+    const bool aligned4 = ((ulong(row) * g.vocab) & 3ul) == 0ul &&
+                          (reinterpret_cast<ulong>(logits) & 7ul) == 0ul;
+    const uint vocab4 = g.vocab >> 2u;
+    float v0 = -INFINITY;
+    uint i0 = g.vocab;
+    uint invalid = 0u;
+    if (aligned4) {
+      device const bfloat4 *row_logits4 =
+          reinterpret_cast<device const bfloat4 *>(row_logits);
+      for (uint vec_idx = chunk * 256u + tid; vec_idx < vocab4;
+           vec_idx += 64u * 256u) {
+        const float4 fv = float4(row_logits4[vec_idx]);
+        const uint base = vec_idx << 2u;
+        invalid |= position_is_bad_logit(fv.x) | position_is_bad_logit(fv.y) |
+                   position_is_bad_logit(fv.z) | position_is_bad_logit(fv.w);
+        if (selector_better(fv.x, base + 0u, v0, i0)) {
+          v0 = fv.x;
+          i0 = base + 0u;
+        }
+        if (selector_better(fv.y, base + 1u, v0, i0)) {
+          v0 = fv.y;
+          i0 = base + 1u;
+        }
+        if (selector_better(fv.z, base + 2u, v0, i0)) {
+          v0 = fv.z;
+          i0 = base + 2u;
+        }
+        if (selector_better(fv.w, base + 3u, v0, i0)) {
+          v0 = fv.w;
+          i0 = base + 3u;
+        }
+      }
+      if (chunk == 0u) {
+        const uint t = (vocab4 << 2u) + tid;
+        if (t < g.vocab) {
+          const float v = float(row_logits[t]);
+          invalid |= position_is_bad_logit(v);
+          if (selector_better(v, t, v0, i0)) {
+            v0 = v;
+            i0 = t;
+          }
+        }
+      }
+    } else {
+      for (uint t = chunk * 256u + tid; t < g.vocab; t += 64u * 256u) {
+        const float v = float(row_logits[t]);
+        invalid |= position_is_bad_logit(v);
+        if (selector_better(v, t, v0, i0)) {
+          v0 = v;
+          i0 = t;
+        }
+      }
+    }
+    for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+      const float ov = simd_shuffle_down(v0, offset);
+      const uint oi = simd_shuffle_down(i0, offset);
+      invalid |= simd_shuffle_down(invalid, offset);
+      if (selector_better(ov, oi, v0, i0)) {
+        v0 = ov;
+        i0 = oi;
+      }
+    }
+    if (lane == 0u) {
+      sg_v[0][sg] = v0;
+      sg_i[0][sg] = i0;
+      sg_bad[sg] = invalid;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      float red_v = lane < 8u ? sg_v[0][lane] : -INFINITY;
+      uint red_i = lane < 8u ? sg_i[0][lane] : g.vocab;
+      uint red_bad = lane < 8u ? sg_bad[lane] : 0u;
+      for (ushort offset = 4u; offset > 0u; offset >>= 1u) {
+        const float ov = simd_shuffle_down(red_v, offset);
+        const uint oi = simd_shuffle_down(red_i, offset);
+        red_bad |= simd_shuffle_down(red_bad, offset);
+        if (selector_better(ov, oi, red_v, red_i)) {
+          red_v = ov;
+          red_i = oi;
+        }
+      }
+      if (lane == 0u) {
+        parts[ulong(row) * 64ul + chunk] =
+            CoupledVerifyPart{red_v, red_i, red_bad, 0u};
+      }
+    }
+    return;
+  }
+
+  float v0, v1, v2, v3;
+  uint i0, i1, i2, i3;
+  uint invalid = 0u;
+  coupled_verify_scan_thread(row_logits, g.vocab, chunk, tid, false, 0.0f, 0u,
+                             invalid, v0, i0, v1, i1, v2, i2, v3, i3);
+  const ulong row_base = ulong(row) * 32ul;
+  uint popped = 0u;
+  uint unused_inv = 0u;
+
+  for (uint step = 0u; step < eff_k; ++step) {
+    const uint buf = step & 1u;
+    float rv = v0;
+    uint ri = i0;
+    uint rbad = (step == 0u) ? invalid : 0u;
+#pragma clang loop unroll(full)
+    for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+      const float ov = simd_shuffle_down(rv, offset);
+      const uint oi = simd_shuffle_down(ri, offset);
+      if (step == 0u)
+        rbad |= simd_shuffle_down(rbad, offset);
+      if (selector_better(ov, oi, rv, ri)) {
+        rv = ov;
+        ri = oi;
+      }
+    }
+    if (lane == 0u) {
+      sg_v[buf][sg] = rv;
+      sg_i[buf][sg] = ri;
+      if (step == 0u)
+        sg_bad[sg] = rbad;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float red_v = (lane < 8u) ? sg_v[buf][lane] : -INFINITY;
+    uint red_i = (lane < 8u) ? sg_i[buf][lane] : 0xffffffffu;
+    uint red_bad = (step == 0u && lane < 8u) ? sg_bad[lane] : 0u;
+#pragma clang loop unroll(full)
+    for (ushort offset = 4u; offset > 0u; offset >>= 1u) {
+      const float ov = simd_shuffle_down(red_v, offset);
+      const uint oi = simd_shuffle_down(red_i, offset);
+      if (step == 0u)
+        red_bad |= simd_shuffle_down(red_bad, offset);
+      if (selector_better(ov, oi, red_v, red_i)) {
+        red_v = ov;
+        red_i = oi;
+      }
+    }
+    const float win_v = simd_broadcast(red_v, 0u);
+    const uint win_i = simd_broadcast(red_i, 0u);
+    const uint chunk_bad = (step == 0u) ? simd_broadcast(red_bad, 0u) : 0u;
+
+    if (tid == 0u) {
+      if (step == 0u) {
+        parts[ulong(row) * 64ul + chunk] =
+            CoupledVerifyPart{win_v, win_i, chunk_bad, 0u};
+      }
+      const ulong out_idx = (row_base + step) * 64ul + chunk;
+      partial_ids[out_idx] = win_i;
+      partial_scores[out_idx] = win_v;
+    }
+    if (chunk_bad != 0u || win_i == 0xffffffffu) {
+      if (tid == 0u) {
+        for (uint s = step + 1u; s < eff_k; ++s) {
+          const ulong out_idx = (row_base + s) * 64ul + chunk;
+          partial_ids[out_idx] = 0xffffffffu;
+          partial_scores[out_idx] = -INFINITY;
+        }
+      }
+      break;
+    }
+    if (((win_i >> 2u) & 255u) == tid) {
+      ++popped;
+      if (popped < 4u) {
+        v0 = v1;
+        i0 = i1;
+        v1 = v2;
+        i1 = i2;
+        v2 = v3;
+        i2 = i3;
+        v3 = -INFINITY;
+        i3 = 0xffffffffu;
+      } else if (step + 1u < eff_k) {
+        coupled_verify_scan_thread(row_logits, g.vocab, chunk, tid, true, win_v,
+                                   win_i, unused_inv, v0, i0, v1, i1, v2, i2,
+                                   v3, i3);
+        popped = 0u;
+      }
+    }
+  }
+}
+
+inline void coupled_verify_reduce_argmax_256(
+    float cur_v, uint cur_i, uint vocab, uint lane, uint sg,
+    threadgroup float *sg_max, threadgroup uint *sg_idx,
+    threadgroup float *out_val, threadgroup uint *out_idx) {
+  for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+    const float ov = simd_shuffle_down(cur_v, offset);
+    const uint oi = simd_shuffle_down(cur_i, offset);
+    if (selector_better(ov, oi, cur_v, cur_i)) {
+      cur_v = ov;
+      cur_i = oi;
+    }
+  }
+  if (lane == 0u) {
+    sg_max[sg] = cur_v;
+    sg_idx[sg] = cur_i;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    float red_v = lane < 8u ? sg_max[lane] : -INFINITY;
+    uint red_i = lane < 8u ? sg_idx[lane] : vocab;
+    for (ushort offset = 4u; offset > 0u; offset >>= 1u) {
+      const float ov = simd_shuffle_down(red_v, offset);
+      const uint oi = simd_shuffle_down(red_i, offset);
+      if (selector_better(ov, oi, red_v, red_i)) {
+        red_v = ov;
+        red_i = oi;
+      }
+    }
+    if (lane == 0u) {
+      *out_val = red_v;
+      *out_idx = red_i;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline void coupled_verify_finalize_sample(
+    uint row, uint extracted_k, bool exhausted_finite, bool unlimited_k,
+    float full_vocab_z, threadgroup const float *values,
+    threadgroup const uint *ids, CoupledVerifyRow p, uint vocab,
+    device uint2 *result, device uint *compact_ids,
+    device float *compact_scores) {
+  float prob[256];
+  float sub_total = 0.0f;
+  const float max_val = values[0];
+  for (uint i = 0u; i < extracted_k; ++i) {
+    const uint id_i = ids[i];
+    const float val_i = values[i];
+    compact_ids[ulong(row) * 256ul + i] = id_i;
+    compact_scores[ulong(row) * 256ul + i] = val_i;
+    prob[i] = exp((val_i - max_val) / p.temperature);
+    sub_total += prob[i];
+  }
+  const float denom = unlimited_k ? full_vocab_z : sub_total;
+  if (!(denom > 0.0f) || !isfinite(denom)) {
+    result[row] = uint2(0u, 2u);
+    return;
+  }
+  uint retained = extracted_k, flag = 0u;
+  bool top_p_closed = !(p.top_p < 1.0f);
+  if (p.top_p < 1.0f) {
+    float cumulative = 0.0f;
+    for (uint i = 0u; i < extracted_k; ++i) {
+      cumulative += prob[i] / denom;
+      if (fabs(cumulative - p.top_p) < 2e-4f)
+        flag |= 1u;
+      if (cumulative >= p.top_p) {
+        retained = i + 1u;
+        top_p_closed = true;
+        break;
+      }
+    }
+  }
+  bool min_p_closed = false;
+  if (p.min_p > 0.0f) {
+    uint min_p_keep = 1u;
+    for (uint i = 1u; i < retained; ++i) {
+      if (fabs(prob[i] - p.min_p) < 2e-4f)
+        flag |= 1u;
+      if (prob[i] >= p.min_p) {
+        min_p_keep = i + 1u;
+      } else {
+        min_p_closed = true;
+        break;
+      }
+    }
+    if (retained == 1u && extracted_k > 1u &&
+        fabs(prob[1] - p.min_p) < 2e-4f) {
+      flag |= 1u;
+    }
+    retained = min(retained, min_p_keep);
+  }
+  if (unlimited_k && extracted_k == 256u && vocab > 256u &&
+      !exhausted_finite && !top_p_closed && !min_p_closed) {
+    flag |= 4u;
+  }
+  float score = -INFINITY, runner = -INFINITY;
+  uint selected = ids[0];
+  for (uint i = 0u; i < retained; ++i) {
+    const uint id_i = ids[i];
+    const float v = (values[i] - max_val) / p.temperature +
+                    position_gumbel(p.seed, p.position, id_i, p.purpose);
+    if (v > score || (v == score && id_i < selected)) {
+      runner = score;
+      score = v;
+      selected = id_i;
+    } else {
+      runner = max(runner, v);
+    }
+  }
+  if (retained > 1u && score - runner < 2e-4f)
+    flag |= 1u;
+  if (unlimited_k && (flag & 1u) != 0u)
+    flag = 4u;
+  const uint status = (flag == 1u) ? (1u | (extracted_k << 8u)) : flag;
+  result[row] = uint2(selected, status);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_coupled_verify_stage2(
+    device const bfloat *logits [[buffer(0)]],
+    device const CoupledVerifyPart *parts [[buffer(1)]],
+    device const uint *partial_ids [[buffer(2)]],
+    device const float *partial_scores [[buffer(3)]],
+    device uint2 *result [[buffer(4)]],
+    device uint *compact_ids [[buffer(5)]],
+    device float *compact_scores [[buffer(6)]],
+    constant CoupledVerifyRow *options [[buffer(7)]],
+    constant CoupledVerifyGeometry &g [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint row = tg.y;
+  if (row >= g.rows || row >= g.max_rows)
+    return;
+  const CoupledVerifyRow p = options[row];
+  if (!p.valid) {
+    if (tid == 0u)
+      result[row] = uint2(0u, 0u);
+    return;
+  }
+  if (g.vocab == 0u) {
+    if (tid == 0u)
+      result[row] = uint2(0u, 2u);
+    return;
+  }
+
+  const bool unlimited_k = (p.top_k == 0u);
+  const uint eff_k = unlimited_k ? g.vocab : min(p.top_k, g.vocab);
+  const uint top_k = min(eff_k, 256u);
+  const bool greedy = (p.temperature <= 0.0f || eff_k <= 1u);
+
+  threadgroup float sg_max[8];
+  threadgroup uint sg_idx[8];
+  threadgroup uint sg_bad[8];
+  threadgroup float values[256];
+  threadgroup uint ids[256];
+
+  if (greedy) {
+    float cur_v = -INFINITY;
+    uint cur_i = g.vocab;
+    uint cur_bad = 0u;
+    if (tid < 64u) {
+      const CoupledVerifyPart pt = parts[ulong(row) * 64ul + tid];
+      cur_v = pt.value;
+      cur_i = pt.index;
+      cur_bad = pt.invalid;
+    }
+    if (sg_id < 2u) {
+      for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+        const float ov = simd_shuffle_down(cur_v, offset);
+        const uint oi = simd_shuffle_down(cur_i, offset);
+        cur_bad |= simd_shuffle_down(cur_bad, offset);
+        if (selector_better(ov, oi, cur_v, cur_i)) {
+          cur_v = ov;
+          cur_i = oi;
+        }
+      }
+      if (lane == 0u) {
+        sg_max[sg_id] = cur_v;
+        sg_idx[sg_id] = cur_i;
+        sg_bad[sg_id] = cur_bad;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      float win_v = sg_max[0];
+      uint win_i = sg_idx[0];
+      if (selector_better(sg_max[1], sg_idx[1], win_v, win_i)) {
+        win_v = sg_max[1];
+        win_i = sg_idx[1];
+      }
+      const uint win_bad = sg_bad[0] | sg_bad[1];
+      const bool bad =
+          (win_bad != 0u) || (win_i >= g.vocab) || !isfinite(win_v);
+      if (!bad && p.temperature > 0.0f) {
+        compact_ids[ulong(row) * 256ul] = win_i;
+        compact_scores[ulong(row) * 256ul] = win_v;
+      }
+      result[row] = bad ? uint2(0u, 2u) : uint2(win_i, 0u);
+    }
+    return;
+  }
+
+  if (!unlimited_k && eff_k <= 32u) {
+    uint my_bad = (tid < 64u) ? parts[ulong(row) * 64ul + tid].invalid : 0u;
+    if (sg_id < 2u) {
+      for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+        my_bad |= simd_shuffle_down(my_bad, offset);
+      }
+      if (lane == 0u)
+        sg_bad[sg_id] = my_bad;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((sg_bad[0] | sg_bad[1]) != 0u) {
+      if (tid == 0u)
+        result[row] = uint2(0u, 2u);
+      return;
+    }
+
+    threadgroup float sg_v2[2][2];
+    threadgroup uint sg_i2[2][2];
+    const ulong row_base = ulong(row) * 32ul;
+    uint cursor = 0u;
+    uint cur_i =
+        (tid < 64u) ? partial_ids[row_base * 64ul + tid] : 0xffffffffu;
+    float cur_v =
+        (tid < 64u) ? partial_scores[row_base * 64ul + tid] : -INFINITY;
+    uint extracted_k = eff_k;
+    float max_v0 = -INFINITY;
+    bool exhausted_finite = false;
+
+    for (uint step = 0u; step < eff_k; ++step) {
+      const uint buf = step & 1u;
+      if (sg_id < 2u) {
+        float rv = cur_v;
+        uint ri = cur_i;
+#pragma clang loop unroll(full)
+        for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+          const float ov = simd_shuffle_down(rv, offset);
+          const uint oi = simd_shuffle_down(ri, offset);
+          if (selector_better(ov, oi, rv, ri)) {
+            rv = ov;
+            ri = oi;
+          }
+        }
+        if (lane == 0u) {
+          sg_v2[buf][sg_id] = rv;
+          sg_i2[buf][sg_id] = ri;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      float win_v = sg_v2[buf][0];
+      uint win_i = sg_i2[buf][0];
+      if (selector_better(sg_v2[buf][1], sg_i2[buf][1], win_v, win_i)) {
+        win_v = sg_v2[buf][1];
+        win_i = sg_i2[buf][1];
+      }
+      if (win_i >= g.vocab || !isfinite(win_v)) {
+        extracted_k = step;
+        exhausted_finite = true;
+        break;
+      }
+      if (step == 0u) {
+        max_v0 = win_v;
+      } else if (p.top_p >= 1.0f && p.min_p > 0.0f &&
+                 exp((win_v - max_v0) / p.temperature) < p.min_p - 2e-4f) {
+        extracted_k = step;
+        break;
+      }
+      if (tid == 0u) {
+        values[step] = win_v;
+        ids[step] = win_i;
+      }
+      if (tid < 64u && cur_i == win_i) {
+        ++cursor;
+        if (cursor < eff_k) {
+          const ulong idx = (row_base + cursor) * 64ul + tid;
+          cur_i = partial_ids[idx];
+          cur_v = partial_scores[idx];
+        } else {
+          cur_i = 0xffffffffu;
+          cur_v = -INFINITY;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0u)
+      return;
+    if (extracted_k == 0u || ids[0] >= g.vocab || !isfinite(values[0])) {
+      result[row] = uint2(0u, 2u);
+      return;
+    }
+    coupled_verify_finalize_sample(row, extracted_k, exhausted_finite, false,
+                                   0.0f, values, ids, p, g.vocab, result,
+                                   compact_ids, compact_scores);
+    return;
+  }
+
+  // Fallback for unlimited_k (top_k == 0) or top_k > 32: exact 256-thread scan.
+  device const bfloat *row_logits = logits + ulong(row) * g.vocab;
+  threadgroup uint shared_bad[1];
+  float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY, v3 = -INFINITY;
+  uint i0 = g.vocab, i1 = g.vocab, i2 = g.vocab, i3 = g.vocab;
+  uint invalid = 0u;
+  for (uint t = tid; t < g.vocab; t += 256u) {
+    const float v = float(row_logits[t]);
+    invalid |= position_is_bad_logit(v);
+    if (selector_better(v, t, v3, i3)) {
+      selector_insert_top4(v, t, v0, i0, v1, i1, v2, i2, v3, i3);
+    }
+  }
+
+  float cur_v = v0;
+  uint cur_i = i0;
+  uint cur_bad = invalid;
+  for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+    const float ov = simd_shuffle_down(cur_v, offset);
+    const uint oi = simd_shuffle_down(cur_i, offset);
+    cur_bad |= simd_shuffle_down(cur_bad, offset);
+    if (selector_better(ov, oi, cur_v, cur_i)) {
+      cur_v = ov;
+      cur_i = oi;
+    }
+  }
+  if (lane == 0u) {
+    sg_max[sg_id] = cur_v;
+    sg_idx[sg_id] = cur_i;
+    sg_bad[sg_id] = cur_bad;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg_id == 0u) {
+    float red_v = lane < 8u ? sg_max[lane] : -INFINITY;
+    uint red_i = lane < 8u ? sg_idx[lane] : g.vocab;
+    uint red_bad = lane < 8u ? sg_bad[lane] : 0u;
+    for (ushort offset = 4u; offset > 0u; offset >>= 1u) {
+      const float ov = simd_shuffle_down(red_v, offset);
+      const uint oi = simd_shuffle_down(red_i, offset);
+      red_bad |= simd_shuffle_down(red_bad, offset);
+      if (selector_better(ov, oi, red_v, red_i)) {
+        red_v = ov;
+        red_i = oi;
+      }
+    }
+    if (lane == 0u) {
+      values[0] = red_v;
+      ids[0] = red_i;
+      shared_bad[0] = red_bad;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (shared_bad[0] || ids[0] >= g.vocab || !isfinite(values[0])) {
+    if (tid == 0u)
+      result[row] = uint2(0u, 2u);
+    return;
+  }
+
+  float full_vocab_z = 0.0f;
+  if (unlimited_k) {
+    const float max_v0 = values[0];
+    float local_z = 0.0f;
+    for (uint t = tid; t < g.vocab; t += 256u) {
+      const float v = float(row_logits[t]);
+      if (isfinite(v))
+        local_z += exp((v - max_v0) / p.temperature);
+    }
+    local_z = simd_sum(local_z);
+    if (lane == 0u)
+      sg_max[sg_id] = local_z;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    full_vocab_z = sg_max[0] + sg_max[1] + sg_max[2] + sg_max[3] +
+                   sg_max[4] + sg_max[5] + sg_max[6] + sg_max[7];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  uint popped = 0u;
+  {
+    const uint win_i = ids[0];
+    if (win_i < g.vocab && (win_i & 255u) == tid) {
+      popped = 1u;
+      v0 = v1;
+      i0 = i1;
+      v1 = v2;
+      i1 = i2;
+      v2 = v3;
+      i2 = i3;
+      v3 = -INFINITY;
+      i3 = g.vocab;
+    }
+  }
+  uint extracted_k = top_k;
+  float running_z = 1.0f;
+  bool exhausted_finite = false;
+  for (uint step = 1u; step < top_k; ++step) {
+    coupled_verify_reduce_argmax_256(v0, i0, g.vocab, lane, sg_id, sg_max,
+                                     sg_idx, &values[step], &ids[step]);
+    const float win_v = values[step];
+    const uint win_i = ids[step];
+    if (win_i >= g.vocab || !isfinite(win_v)) {
+      extracted_k = step;
+      exhausted_finite = true;
+      break;
+    }
+    const float rel_p = exp((win_v - values[0]) / p.temperature);
+    if ((unlimited_k || p.top_p >= 1.0f) && p.min_p > 0.0f &&
+        rel_p < p.min_p - 2e-4f) {
+      extracted_k = step;
+      break;
+    }
+    if (unlimited_k && p.top_p > 0.0f && p.top_p < 1.0f &&
+        full_vocab_z > 0.0f && (running_z / full_vocab_z) >= p.top_p + 2e-4f) {
+      extracted_k = step;
+      break;
+    }
+    running_z += rel_p;
+    if (win_i < g.vocab && (win_i & 255u) == tid) {
+      ++popped;
+      if (popped < 4u) {
+        v0 = v1;
+        i0 = i1;
+        v1 = v2;
+        i1 = i2;
+        v2 = v3;
+        i2 = i3;
+        v3 = -INFINITY;
+        i3 = g.vocab;
+      } else if (step + 1u < top_k) {
+        v0 = -INFINITY;
+        v1 = -INFINITY;
+        v2 = -INFINITY;
+        v3 = -INFINITY;
+        i0 = g.vocab;
+        i1 = g.vocab;
+        i2 = g.vocab;
+        i3 = g.vocab;
+        for (uint t = tid; t < g.vocab; t += 256u) {
+          const float v = float(row_logits[t]);
+          if (!selector_better(win_v, win_i, v, t))
+            continue;
+          selector_insert_top4(v, t, v0, i0, v1, i1, v2, i2, v3, i3);
+        }
+        popped = 0u;
+      }
+    }
+  }
+  if (tid != 0u)
+    return;
+  coupled_verify_finalize_sample(row, extracted_k, exhausted_finite,
+                                 unlimited_k, full_vocab_z, values, ids, p,
+                                 g.vocab, result, compact_ids, compact_scores);
 }

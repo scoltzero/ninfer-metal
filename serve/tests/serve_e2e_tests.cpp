@@ -1,4 +1,5 @@
 #include "omlx_m5/engine.h"
+#include "omlx_m5/request_stats_json.h"
 #include "serve/chat_template.h"
 #include "serve/config.h"
 #include "serve/engine_router.h"
@@ -405,6 +406,80 @@ void test_toml_and_cli_config() {
         "to_load_options batch_mode should be on for B=2");
   check(!load_opts.path_overrides.at("prefix_cache_bytes").empty(),
         "to_load_options prefix_cache_bytes missing");
+}
+
+void test_sidecar_request_stats() {
+  RequestStats stats;
+  stats.slot_id = 1;
+  stats.prefill_computed_tokens = 41;
+  stats.prefix_created_tokens = 36;
+  stats.packed_verify_rounds = 3;
+  stats.grouped_verify_rounds = 2;
+  stats.spec_rounds = 5;
+  stats.thinking_draft_positions.observe(7, 4, true, true);
+  const Json wire = stats;
+  const auto restored = wire.get<RequestStats>();
+  check(restored.slot_id == 1 && restored.prefill_computed_tokens == 41 &&
+            restored.prefix_created_tokens == 36 && restored.packed_verify_rounds == 3 &&
+            restored.grouped_verify_rounds == 2 &&
+            restored.thinking_draft_positions.accepted == stats.thinking_draft_positions.accepted,
+        "SPI request statistics lost cache, route, or position counters");
+  const auto legacy = Json{{"prefix_restored_tokens", 64}, {"spec_rounds", 5},
+                           {"ar_steps", 1}, {"decode_mode", "mixed"},
+                           {"fallback_reason", ""}}.get<RequestStats>();
+  check(legacy.prefix_restored_tokens == 64 && legacy.spec_rounds == 5 &&
+            legacy.decode_mode == "mixed" && legacy.slot_id == -1 &&
+            legacy.packed_verify_rounds == 0,
+        "SPI v2 request statistics missing optional fields must retain defaults");
+}
+
+void test_default_thinking_temperature() {
+  ChatTemplateMetadata meta;
+  meta.source_name = "qwen3_thinking_default_temp";
+  meta.generation_sampling_defaults = Json{{"temperature", 1.0}, {"top_p", 0.95}};
+  auto tmpl = ChatTemplate::from_source("{{ messages[0]['content'] }}",
+                                        "qwen3_thinking_default_temp", meta);
+
+  const OrderedJson raw_omitted = {{"model", "qwen3"}, {"messages", OrderedJson::array()}};
+  const OrderedJson raw_explicit = {{"model", "qwen3"}, {"temperature", 1.0}};
+  const Json empty_defaults = Json::object();
+  const Json pinned_defaults = Json{{"temperature", 0.85}};
+
+  check(is_omitted_thinking_temperature_candidate(raw_omitted, empty_defaults, &tmpl),
+        "omitted temperature with model generation_config temperature=1.0 must be a candidate");
+  check(!is_omitted_thinking_temperature_candidate(raw_explicit, empty_defaults, &tmpl),
+        "explicit caller temperature must not be overridden");
+  check(!is_omitted_thinking_temperature_candidate(raw_omitted, pinned_defaults, &tmpl),
+        "server-pinned generation_defaults temperature must not be overridden");
+
+  RequestIntentProfile main_intent;
+  main_intent.kind = RequestIntentKind::MainInteractive;
+  main_intent.suppress_thinking = false;
+
+  SamplingSpec s_think_on{.temperature = 1.0F};
+  apply_default_thinking_temperature_if_active(s_think_on, true, main_intent,
+                                               /*prompt_opens_think=*/true,
+                                               std::nullopt);
+  check(std::abs(s_think_on.temperature - kDefaultThinkingTemperature) < 1e-6F &&
+            std::abs(s_think_on.temperature - 0.6F) < 1e-6F,
+        "omitted temperature with active thinking must resolve to 0.6");
+
+  SamplingSpec s_think_off{.temperature = 1.0F};
+  apply_default_thinking_temperature_if_active(s_think_off, true, main_intent,
+                                               /*prompt_opens_think=*/false,
+                                               std::nullopt);
+  check(std::abs(s_think_off.temperature - 1.0F) < 1e-6F,
+        "omitted temperature with thinking disabled must preserve model default 1.0");
+
+  RequestIntentProfile cls_intent;
+  cls_intent.kind = RequestIntentKind::StructuredClassifier;
+  cls_intent.suppress_thinking = true;
+  SamplingSpec s_cls{.temperature = 1.0F};
+  apply_default_thinking_temperature_if_active(s_cls, true, cls_intent,
+                                               /*prompt_opens_think=*/true,
+                                               std::nullopt);
+  check(std::abs(s_cls.temperature - 1.0F) < 1e-6F,
+        "suppressed thinking intent must preserve model default temperature");
 }
 
 void test_shared_provider_contract() {
@@ -5712,6 +5787,7 @@ void test_kv_accel_config_spi_http_and_metrics(
             {"kv_active_pages", 128ULL},
             {"kv_evicted_pages_total", 42ULL},
             {"kvmem_offloaded_bytes", 262144ULL},
+            {"kvmem_written_bytes_total", 524288ULL},
             {"kvmem_recalled_pages_total", 7ULL},
             {"kvmem_session_restores_total", 3ULL},
             {"rope_scaling_mode", "dynamic_yarn"},
@@ -5738,6 +5814,7 @@ void test_kv_accel_config_spi_http_and_metrics(
                  "ninfer_metal_kv_active_pages 128\n",
                  "ninfer_metal_kv_evicted_pages_total 42\n",
                  "ninfer_metal_kvmem_offloaded_bytes 262144\n",
+                 "ninfer_metal_kvmem_written_bytes_total 524288\n",
                  "ninfer_metal_kvmem_recalled_pages_total 7\n",
                  "ninfer_metal_kvmem_session_restores_total 3\n",
                  "ninfer_metal_kv_physical_pool_pages 384\n",
@@ -7942,7 +8019,7 @@ void test_stage1_intent_session_and_auto_anchor_e2e() {
            Json::array({
                {{"type", "text"},
                 {"text",
-                 "x-anthropic-billing-header: cc_version=2.1.88; cc_entrypoint=cli"},
+                 "x-anthropic-billing-header: cc_version=2.1.88; cc_entrypoint=cli\nKeep this system instruction."},
                 {"cache_control", {{"type", "ephemeral"}}}},
                {{"type", "text"},
                 {"text",
@@ -7961,19 +8038,21 @@ void test_stage1_intent_session_and_auto_anchor_e2e() {
                 main_prompt.find("<total_tokens>") == std::string::npos,
             "billing header and <total_tokens> must be stripped from rendered prompt: " +
                 main_prompt);
-      bool saw_pinned_from_skipped_billing = false;
+      check(main_prompt.find("Keep this system instruction.") != std::string::npos,
+            "system instruction after an array block's billing header was lost");
+      bool saw_pinned_from_billing_block = false;
       for (const auto &ckpt : sub_main.checkpoint_targets) {
         if (ckpt.kind == PrefixCheckpointKind::SharedPinned && ckpt.pin) {
-          saw_pinned_from_skipped_billing = true;
+          saw_pinned_from_billing_block = true;
         }
       }
-      check(saw_pinned_from_skipped_billing,
-            "cache_control on skipped x-anthropic-billing-header block must preserve system_pinned=true");
+      check(saw_pinned_from_billing_block,
+            "cache_control on the billing header block must preserve system_pinned=true");
 
       // Changing volatile billing version & <total_tokens> count must produce identical count_tokens!
       Json main_req_mutated = main_req;
       main_req_mutated["system"][0]["text"] =
-          "x-anthropic-billing-header: cc_version=2.1.99; cc_MsgId=volatile_uuid_1234";
+          "x-anthropic-billing-header: cc_version=2.1.99; cc_MsgId=volatile_uuid_1234\nKeep this system instruction.";
       main_req_mutated["system"][1]["text"] =
           "You are Claude Code, an interactive CLI coding assistant.\n<total_tokens>143210 tokens left</total_tokens>";
       auto cnt_mut = client.Post("/v1/messages/count_tokens",
@@ -7982,6 +8061,45 @@ void test_stage1_intent_session_and_auto_anchor_e2e() {
                 Json::parse(cnt_mut->body).at("input_tokens").get<std::size_t>() ==
                     sub_main.prompt_tokens.size(),
             "count_tokens must be invariant across volatile billing/<total_tokens> mutations and match /v1/messages");
+
+      Json mixed = main_req;
+      mixed["messages"].push_back(
+          {{"role", "assistant"},
+           {"content", Json::array({
+               {{"type", "tool_use"}, {"id", "tool_a"}, {"name", "Read"},
+                {"input", Json::object()}},
+               {{"type", "tool_use"}, {"id", "tool_b"}, {"name", "Read"},
+                {"input", Json::object()}},
+           })}});
+      mixed["messages"].push_back(
+          {{"role", "user"},
+           {"content", Json::array({
+               {{"type", "text"}, {"text", "before-first"}},
+               {{"type", "tool_result"}, {"tool_use_id", "tool_a"},
+                {"content", "first-result"}},
+               {{"type", "text"},
+                {"text", "<system-reminder>between-results</system-reminder>"}},
+               {{"type", "tool_result"}, {"tool_use_id", "tool_b"},
+                {"content", "second-result"}, {"is_error", true}},
+               {{"type", "text"}, {"text", "after-last"}},
+           })}});
+      auto mixed_reply = client.Post("/v1/messages", mixed.dump(), "application/json");
+      check(mixed_reply && mixed_reply->status == 200, "mixed tool turn failed");
+      const auto mixed_prompt = main_backend->last_prompt_text();
+      std::size_t mixed_order = 0;
+      for (std::string_view marker : {"before-first", "first-result",
+                                      "between-results", "[tool_error] second-result",
+                                      "after-last"}) {
+        const auto next = mixed_prompt.find(marker, mixed_order);
+        check(next != std::string::npos, "mixed tool turn lost original block order");
+        mixed_order = next + marker.size();
+      }
+      auto mixed_count =
+          client.Post("/v1/messages/count_tokens", mixed.dump(), "application/json");
+      check(mixed_count && mixed_count->status == 200 &&
+                Json::parse(mixed_count->body).at("input_tokens").get<std::size_t>() ==
+                    main_backend->last_submit().prompt_tokens.size(),
+            "mixed tool turn count and generation must use the same prompt");
 
       // 15 repeated Claude Code auto-mode safety classifier calls with changing messages[0] commands:
       std::uint64_t expected_cls_hash = 0;
@@ -8220,6 +8338,8 @@ int main(int argc, char **argv) {
     std::cout << "[serve_e2e] PASS: OutputParser UTF-8 & thinking states\n";
 
     test_toml_and_cli_config();
+    test_sidecar_request_stats();
+    test_default_thinking_temperature();
     test_shared_provider_contract();
     std::cout << "[serve_e2e] PASS: TOML config & CLI overrides\n";
 

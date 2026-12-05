@@ -1,4 +1,5 @@
 #include "serve/uds_sidecar_backend.h"
+#include "omlx_m5/request_stats_json.h"
 
 #include <nlohmann/json.hpp>
 
@@ -219,13 +220,7 @@ TokenEvent parse_token_event(const Json &ev) {
   }
   const auto stats = ev.find("request_stats");
   if (stats != ev.end() && stats->is_object()) {
-    out.request_stats = RequestStats{
-        .prefix_restored_tokens = stats->value("prefix_restored_tokens", 0ULL),
-        .spec_rounds = stats->value("spec_rounds", 0ULL),
-        .ar_steps = stats->value("ar_steps", 0ULL),
-        .decode_mode = stats->value("decode_mode", ""),
-        .fallback_reason = stats->value("fallback_reason", ""),
-    };
+    out.request_stats = stats->get<RequestStats>();
   }
   return out;
 }
@@ -1321,6 +1316,7 @@ StatsReport UdsSidecarBackend::stats() const {
       has_u64_field("kv_l1_recalled_pages_total") ||
       has_u64_field("kv_evicted_pages_total") ||
       has_u64_field("kvmem_offloaded_bytes") ||
+      has_u64_field("kvmem_written_bytes_total") ||
       has_u64_field("kvmem_recalled_pages_total") ||
       has_u64_field("kvmem_session_restores_total");
   st.kv_active_pages = read_u64_field(res, "kv_active_pages");
@@ -1329,6 +1325,7 @@ StatsReport UdsSidecarBackend::stats() const {
       read_u64_field(res, "kv_l1_recalled_pages_total");
   st.kv_evicted_pages_total = read_u64_field(res, "kv_evicted_pages_total");
   st.kvmem_offloaded_bytes = read_u64_field(res, "kvmem_offloaded_bytes");
+  st.kvmem_written_bytes_total = read_u64_field(res, "kvmem_written_bytes_total");
   st.kvmem_recalled_pages_total =
       read_u64_field(res, "kvmem_recalled_pages_total");
   st.kvmem_session_restores_total =

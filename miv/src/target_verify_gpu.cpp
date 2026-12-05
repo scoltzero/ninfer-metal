@@ -34,7 +34,8 @@ std::uint64_t target_gpu_verify_workspace_bytes(U32 vocabulary,SamplingContract 
     return (max_coupled_rows - 1ULL) * 4ULL + max_coupled_rows * 4ULL + 16ULL +
            max_coupled_rows * 8ULL +
            2ULL * max_coupled_rows * kMaxGpuTopK * 4ULL +
-           max_coupled_rows * 64ULL * 16ULL;
+           max_coupled_rows * 64ULL * 16ULL +
+           2ULL * max_coupled_rows * 32ULL * 64ULL * 4ULL;
   }
   (void)sampling_contract_name(contract);
   const U64 blocks = (U64(vocabulary) + chunk - 1) / chunk;
@@ -61,29 +62,66 @@ public:
       const U64 row_bytes = mul(U64(vocab), 2ULL);
       max_coupled_width = std::min<U32>(
           max_coupled_rows, U32(logits.size() / row_bytes));
+      const bool fast_64tg_topk = std::filesystem::is_regular_file(
+          libraries / "omlx_m5_dflash_forward.metallib");
       allocate("parts", U64(max_coupled_width) * 64ULL * 16ULL);
+      if (fast_64tg_topk) {
+        allocate("partial_ids", U64(max_coupled_width) * 32ULL * 64ULL * 4ULL);
+        allocate("partial_scores",
+                 U64(max_coupled_width) * 32ULL * 64ULL * 4ULL);
+      }
       allocate("sampled", U64(max_coupled_width) * 8ULL);
       allocate("compact_ids", U64(max_coupled_width) * kMaxGpuTopK * 4ULL);
       allocate("compact_scores", U64(max_coupled_width) * kMaxGpuTopK * 4ULL);
       allocate("proposal_tokens", U64(max_coupled_width - 1U) * 4ULL);
       allocate("licensed", U64(max_coupled_width) * 4ULL);
       allocate("meta", 16ULL);
+      sampled_buf = const_cast<MetalBuffer *>(get("sampled").buffer);
+      compact_ids_buf = get("compact_ids").buffer;
+      compact_scores_buf = get("compact_scores").buffer;
+      proposal_tokens_buf =
+          const_cast<MetalBuffer *>(get("proposal_tokens").buffer);
+      licensed_buf = get("licensed").buffer;
+      meta_buf = get("meta").buffer;
       const Ref logits_ref{&logits,0,logits.size()};
       for(U32 w=1;w<=max_coupled_width;++w) {
         auto &cp=coupled_profiles[w-1];
-        Encoder e(context,libraries,w,"target.verify.position-coupled-v2.mcw"+std::to_string(max_coupled_width)+".ls"+std::to_string(logits.size())+".w"+std::to_string(w));
+        Encoder e(context,libraries,w,
+                  std::string(fast_64tg_topk
+                                  ? "target.verify.position-coupled-v3.mcw"
+                                  : "target.verify.position-coupled-v2.mcw") +
+                      std::to_string(max_coupled_width) + ".ls" +
+                      std::to_string(logits.size()) + ".w" + std::to_string(w));
         const std::vector<std::byte> init_opts(U64(w)*sizeof(PositionSamplingRow));
         const auto geom=words({vocab,w,w,0});
         e.begin_stage("sample_logits");
-        auto &s1=e.emit("position_sampling","omlx_m5_position_sample_logits_stage1",
-          {.width=64U*256U,.height=w},{.width=256U},{logits_ref,get("parts")});
-        cp.options_offset=e.dynamic(s1,2,init_opts);
-        e.constant(s1,3,geom);
-        auto &s2=e.emit("position_sampling","omlx_m5_position_sample_logits_stage2",
-          {.width=256U,.height=w},{.width=256U},
-          {logits_ref,get("parts"),get("sampled"),get("compact_ids"),get("compact_scores")});
-        (void)e.dynamic(s2,5,init_opts);
-        e.constant(s2,6,geom);
+        if (fast_64tg_topk) {
+          auto &s1 = e.emit(
+              "dflash_forward", "omlx_m5_coupled_verify_stage1",
+              {.width = 64U * 256U, .height = w}, {.width = 256U},
+              {logits_ref, get("parts"), get("partial_ids"),
+               get("partial_scores")});
+          cp.options_offset = e.dynamic(s1, 4, init_opts);
+          e.constant(s1, 5, geom);
+          auto &s2 = e.emit(
+              "dflash_forward", "omlx_m5_coupled_verify_stage2",
+              {.width = 256U, .height = w}, {.width = 256U},
+              {logits_ref, get("parts"), get("partial_ids"),
+               get("partial_scores"), get("sampled"), get("compact_ids"),
+               get("compact_scores")});
+          (void)e.dynamic(s2, 7, init_opts);
+          e.constant(s2, 8, geom);
+        } else {
+          auto &s1=e.emit("position_sampling","omlx_m5_position_sample_logits_stage1",
+            {.width=64U*256U,.height=w},{.width=256U},{logits_ref,get("parts")});
+          cp.options_offset=e.dynamic(s1,2,init_opts);
+          e.constant(s1,3,geom);
+          auto &s2=e.emit("position_sampling","omlx_m5_position_sample_logits_stage2",
+            {.width=256U,.height=w},{.width=256U},
+            {logits_ref,get("parts"),get("sampled"),get("compact_ids"),get("compact_scores")});
+          (void)e.dynamic(s2,5,init_opts);
+          e.constant(s2,6,geom);
+        }
         e.begin_stage("verify_equality");
         auto &eq=e.emit("position_sampling","omlx_m5_position_verify_equality",
           {.width=1U},{.width=32U},
@@ -174,14 +212,14 @@ public:
 
   U64 resolve_coupled_compact_rows(std::span<const PositionSamplingRow> rows) {
     const U32 count=U32(rows.size());
-    auto raw=get("sampled").buffer->read(0,U64(count)*8);
+    auto raw=sampled_buf->view(0,U64(count)*8);
     U64 read_bytes=raw.size();
     for(U32 i=0;i<count;++i) {
       std::array<U32,2> m{};
       std::memcpy(m.data(),raw.data()+U64(i)*8,8);
       if(m[1]&2U)throw std::runtime_error("nonfinite coupled target logits");
       if(m[1]&4U) {
-        auto rb=logits.read(U64(i)*vocab*2ULL,U64(vocab)*2ULL);
+        auto rb=logits.view(U64(i)*vocab*2ULL,U64(vocab)*2ULL);
         read_bytes+=rb.size();
         std::vector<U32> all_ids(vocab);std::iota(all_ids.begin(),all_ids.end(),0U);
         std::vector<float> all_scores(vocab);
@@ -191,15 +229,14 @@ public:
         }
         const U32 tok=position_sample_candidates(all_ids,all_scores,rows[i]);
         const std::array<U32,2> resolved{tok,0U};
-        const_cast<MetalBuffer *>(get("sampled").buffer)
-            ->write(std::as_bytes(std::span(resolved)),U64(i)*8);
+        sampled_buf->write(std::as_bytes(std::span(resolved)),U64(i)*8);
       } else if(m[1]&1U) {
         const U32 exported=m[1]>>8U;
         const U32 eff_k=rows[i].top_k==0U?std::min<U32>(vocab,kMaxGpuTopK)
                                          :std::min<U32>(rows[i].top_k,std::min<U32>(vocab,kMaxGpuTopK));
         const U32 k=exported?std::min<U32>(exported,kMaxGpuTopK):eff_k;
-        auto ib=get("compact_ids").buffer->read(U64(i)*kMaxGpuTopK*4,U64(k)*4);
-        auto sb=get("compact_scores").buffer->read(U64(i)*kMaxGpuTopK*4,U64(k)*4);
+        auto ib=compact_ids_buf->view(U64(i)*kMaxGpuTopK*4,U64(k)*4);
+        auto sb=compact_scores_buf->view(U64(i)*kMaxGpuTopK*4,U64(k)*4);
         std::vector<U32> cids(k);
         std::vector<float> cscores(k);
         std::memcpy(cids.data(),ib.data(),ib.size());
@@ -209,8 +246,7 @@ public:
         const U32 tok=position_sample_candidates(cids,cscores,sub_row);
         read_bytes+=ib.size()+sb.size();
         const std::array<U32,2> resolved{tok,0U};
-        const_cast<MetalBuffer *>(get("sampled").buffer)
-            ->write(std::as_bytes(std::span(resolved)),U64(i)*8);
+        sampled_buf->write(std::as_bytes(std::span(resolved)),U64(i)*8);
       }
     }
     return read_bytes;
@@ -235,7 +271,7 @@ public:
     TargetGpuVerifyDecision result;
     result.submission=std::move(initial_sub);
     auto read_meta=[&]{
-      auto raw=get("meta").buffer->read(0,16);
+      auto raw=meta_buf->view(0,16);
       result.host_read_bytes+=16;
       std::array<U32,4> m{};
       std::memcpy(m.data(),raw.data(),16);
@@ -254,7 +290,7 @@ public:
     }
     if(!meta[0]||meta[0]>width||meta[1]>proposal_count||meta[3])
       throw std::runtime_error("position verification metadata invalid");
-    auto licensed=get("licensed").buffer->read(0,U64(meta[0])*4);
+    auto licensed=licensed_buf->view(0,U64(meta[0])*4);
     result.host_read_bytes+=licensed.size();
     result.verification.licensed_outputs.resize(meta[0]);
     std::memcpy(result.verification.licensed_outputs.data(),licensed.data(),licensed.size());
@@ -275,6 +311,12 @@ public:
   U32 max_coupled_width = max_coupled_rows;
   std::vector<std::unique_ptr<MetalBuffer>> buffers;
   std::map<std::string, Ref> refs;
+  MetalBuffer *sampled_buf = nullptr;
+  const MetalBuffer *compact_ids_buf = nullptr;
+  const MetalBuffer *compact_scores_buf = nullptr;
+  MetalBuffer *proposal_tokens_buf = nullptr;
+  const MetalBuffer *licensed_buf = nullptr;
+  const MetalBuffer *meta_buf = nullptr;
   Profile profile;
   std::array<CoupledProfile, max_coupled_rows> coupled_profiles{};
   Profile equality_only_profile;
@@ -309,7 +351,6 @@ TargetGpuVerifier::enqueue_select(std::span<const SelectorStep> proposals,
   if (width > p.max_coupled_width || absolute_position > UINT64_MAX - width)
     throw std::invalid_argument("position verify width/position overflow");
   TargetGpuPendingSelect out;
-  out.rows.resize(width);
   out.width = width;
   out.proposal_count = U32(proposals.size());
   out.use_icb = use_icb;
@@ -325,11 +366,13 @@ TargetGpuVerifier::enqueue_select(std::span<const SelectorStep> proposals,
       throw std::invalid_argument("position proposal token invalid");
     tokens[r] = U32(proposals[r].token);
   }
-  const_cast<MetalBuffer *>(p.get("proposal_tokens").buffer)
-      ->write(std::as_bytes(std::span(tokens).first(p.max_coupled_width - 1U)));
+  if (!proposals.empty()) {
+    p.proposal_tokens_buf->write(
+        std::as_bytes(std::span(tokens).first(proposals.size())));
+  }
   auto &cp = p.coupled_profiles[width - 1];
   std::memcpy(cp.profile.parameter_data.data() + cp.options_offset,
-              out.rows.data(), std::span(out.rows).size_bytes());
+              out.rows.data(), U64(width) * sizeof(PositionSamplingRow));
   cp.profile.parameters.write("step", cp.profile.parameter_data);
   out.pending = p.context.replay_icb_async(*cp.profile.icb);
   out.async_icb = true;
@@ -343,9 +386,9 @@ TargetGpuVerifier::finish_select(TargetGpuPendingSelect &&pending) {
   }
   auto &p = *impl_;
   auto sub = p.context.wait_submission(std::move(pending.pending));
-  return p.finish_coupled_submission(pending.rows, pending.width,
-                                     pending.proposal_count, pending.use_icb,
-                                     std::move(sub));
+  return p.finish_coupled_submission(
+      std::span<const PositionSamplingRow>(pending.rows).first(pending.width),
+      pending.width, pending.proposal_count, pending.use_icb, std::move(sub));
 }
 
 TargetGpuPreparedSelect
@@ -365,7 +408,6 @@ TargetGpuVerifier::prepare_select(std::span<const SelectorStep> proposals,
     if (width > p.max_coupled_width || absolute_position > UINT64_MAX - width)
       throw std::invalid_argument("position verify width/position overflow");
     prep.coupled = true;
-    prep.rows.resize(width);
     std::array<U32, max_coupled_rows - 1U> tokens{};
     const SamplingCouplingKey ckey =
         make_target_coupling_key(sampling, p.contract);
@@ -379,11 +421,13 @@ TargetGpuVerifier::prepare_select(std::span<const SelectorStep> proposals,
         throw std::invalid_argument("position proposal token invalid");
       tokens[r] = U32(proposals[r].token);
     }
-    const_cast<MetalBuffer *>(p.get("proposal_tokens").buffer)
-        ->write(std::as_bytes(std::span(tokens).first(p.max_coupled_width - 1U)));
+    if (!proposals.empty()) {
+      p.proposal_tokens_buf->write(
+          std::as_bytes(std::span(tokens).first(proposals.size())));
+    }
     auto &cp = p.coupled_profiles[width - 1];
     std::memcpy(cp.profile.parameter_data.data() + cp.options_offset,
-                prep.rows.data(), std::span(prep.rows).size_bytes());
+                prep.rows.data(), U64(width) * sizeof(PositionSamplingRow));
     cp.profile.parameters.write("step", cp.profile.parameter_data);
     prep.icb = (use_icb && cp.profile.icb) ? &(*cp.profile.icb) : nullptr;
     return prep;
@@ -482,8 +526,9 @@ TargetGpuVerifier::finish_prepared_select(TargetGpuPreparedSelect &&prep,
                                  .parameters = &cp.profile.parameters}};
       sub = p.context.execute_batch(calls);
     }
-    return p.finish_coupled_submission(prep.rows, width, prep.proposal_count,
-                                       prep.use_icb, std::move(sub));
+    return p.finish_coupled_submission(
+        std::span<const PositionSamplingRow>(prep.rows).first(width), width,
+        prep.proposal_count, prep.use_icb, std::move(sub));
   }
   TargetGpuVerifyDecision result;
   if (already_executed) {

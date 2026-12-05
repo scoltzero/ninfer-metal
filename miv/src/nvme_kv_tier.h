@@ -120,6 +120,8 @@ struct NvmeKvTierStats {
   std::uint64_t active_page_blocks = 0;
   std::uint64_t active_sessions = 0;
   std::uint64_t total_bytes_written = 0;
+  std::uint64_t page_bytes_written = 0;
+  std::uint64_t session_bytes_written = 0;
   std::uint64_t total_bytes_read = 0;
   std::uint64_t lru_evictions = 0;
   std::uint64_t crc_errors = 0;

@@ -383,6 +383,13 @@ public:
       refs.emplace(item.name, Ref{buffer.get(), 0, item.bytes});
       buffers.push_back(std::move(buffer));
     }
+    tokens_buf = const_cast<MetalBuffer *>(get("tokens").buffer);
+    sel_fallback_buf = get("selector_fallback").buffer;
+    sel_tokens_buf = get("selector_tokens").buffer;
+    sel_ids_buf = get("selector_ids").buffer;
+    sel_scores_buf = get("selector_scores").buffer;
+    sel_probs_buf = get("selector_probabilities").buffer;
+    sel_proj_buf = get("selector_projected").buffer;
     const_cast<MetalBuffer *>(get("zero").buffer)
         ->write(std::vector<std::byte>(256));
     cached_slots.resize(std::min(max_context, cfg.sliding_window));
@@ -1613,6 +1620,13 @@ public:
             31ULL) /
                32ULL,
            4);
+    pb_tokens_buf = const_cast<MetalBuffer *>(pb_get("pb_tokens").buffer);
+    pb_sel_fallback_buf = pb_get("pb_selector_fallback").buffer;
+    pb_sel_tokens_buf = pb_get("pb_selector_tokens").buffer;
+    pb_sel_ids_buf = pb_get("pb_selector_ids").buffer;
+    pb_sel_scores_buf = pb_get("pb_selector_scores").buffer;
+    pb_sel_probs_buf = pb_get("pb_selector_probabilities").buffer;
+    pb_sel_proj_buf = pb_get("pb_selector_projected").buffer;
     pb_max_b = alloc_b;
   }
 
@@ -2252,9 +2266,23 @@ public:
   U64 keyed_sampling_offset = 0;
   std::vector<std::unique_ptr<MetalBuffer>> buffers;
   std::map<std::string, Ref> refs;
+  MetalBuffer *tokens_buf = nullptr;
+  const MetalBuffer *sel_fallback_buf = nullptr;
+  const MetalBuffer *sel_tokens_buf = nullptr;
+  const MetalBuffer *sel_ids_buf = nullptr;
+  const MetalBuffer *sel_scores_buf = nullptr;
+  const MetalBuffer *sel_probs_buf = nullptr;
+  const MetalBuffer *sel_proj_buf = nullptr;
   U32 pb_max_b = 0;
   std::vector<std::unique_ptr<MetalBuffer>> pb_buffers;
   std::map<std::string, Ref> pb_refs;
+  MetalBuffer *pb_tokens_buf = nullptr;
+  const MetalBuffer *pb_sel_fallback_buf = nullptr;
+  const MetalBuffer *pb_sel_tokens_buf = nullptr;
+  const MetalBuffer *pb_sel_ids_buf = nullptr;
+  const MetalBuffer *pb_sel_scores_buf = nullptr;
+  const MetalBuffer *pb_sel_probs_buf = nullptr;
+  const MetalBuffer *pb_sel_proj_buf = nullptr;
   std::deque<PackedDraftProfile> packed_cache_;
   std::vector<float> selector, predecessor, successor;
   Profile profile, cpu_profile;
@@ -2269,7 +2297,30 @@ public:
   };
   std::vector<CachedContextSlot> cached_slots;
   U32 frontier = 0;
+  U32 cached_begin = 0;
+  bool context_projection_pending = false;
   U32 rope_base = 0;
+
+  U32 first_context_row(U32 position) const noexcept {
+    return position >= config.sliding_window
+               ? position - config.sliding_window + 1U
+               : 0U;
+  }
+
+  void record_projection(U32 begin, U32 end) noexcept {
+    if (frontier <= cached_begin || begin > frontier || begin < cached_begin)
+      cached_begin = begin;
+    const auto capacity = static_cast<U32>(cached_slots.size());
+    if (end > capacity)
+      cached_begin = std::max(cached_begin, end - capacity);
+    frontier = end;
+    context_projection_pending = false;
+  }
+
+  void invalidate_projection(U32 at = 0U) noexcept {
+    cached_begin = frontier = at;
+    context_projection_pending = false;
+  }
   static constexpr U32 kLocalRopeReanchorHorizon = 32768U;
 
   void ensure_local_rope_anchor(U32 context_tokens, U32 first) noexcept {
@@ -2278,7 +2329,7 @@ public:
     if (context_tokens <= native_cap) {
       if (rope_base != 0U) {
         rope_base = 0U;
-        frontier = first;
+        invalidate_projection(first);
         std::ranges::fill(cached_slots, CachedContextSlot{});
       }
       return;
@@ -2295,7 +2346,7 @@ public:
           (ring_cap > 0U) ? ((first / ring_cap) * ring_cap) : first;
       if (new_base != rope_base) {
         rope_base = new_base;
-        frontier = first;
+        invalidate_projection(first);
         std::ranges::fill(cached_slots, CachedContextSlot{});
       }
     }
@@ -2354,7 +2405,7 @@ void DFlashForward::set_target_feature_ring(U32 ring_rows) {
   }
   if (p.feature_ring_rows != ring_rows) {
     p.feature_ring_rows = ring_rows;
-    p.frontier = 0;
+    p.invalidate_projection();
     p.rope_base = 0;
     p.cached_epoch = 0;
     std::ranges::fill(p.cached_slots, Impl::CachedContextSlot{});
@@ -2404,10 +2455,12 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
       temperature < 0)
     throw std::invalid_argument("DFlash proposal request invalid");
 
+  if (p.context_projection_pending)
+    p.invalidate_projection();
   const bool use_epoch_fast_path = (p.target_epoch != 0 && !inspect_tensors);
   if (use_epoch_fast_path) {
     if (p.cached_epoch != 0 && p.cached_epoch != p.target_epoch) {
-      p.frontier = 0;
+      p.invalidate_projection();
     }
     p.cached_epoch = p.target_epoch;
   }
@@ -2429,10 +2482,10 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
   prep.cpu_selector = cpu_selector;
   prep.tokens_only = tokens_only;
   auto &result = prep.partial;
-  const U32 first = context_tokens >= c.sliding_window
-                        ? context_tokens - c.sliding_window + 1
-                        : 0;
+  const U32 first = p.first_context_row(context_tokens);
   p.ensure_local_rope_anchor(context_tokens, first);
+  if (p.cached_begin > first)
+    p.invalidate_projection(first);
   const U32 local_ctx = context_tokens - p.rope_base;
   const U64 row_bytes = p.feature_row_bytes;
   const U32 cache_cap = U32(p.cached_slots.size());
@@ -2487,21 +2540,21 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
         remaining - count <= max_fused_cap) {
       // Natural leftover <= 8 will be fused below.
     }
+    p.context_projection_pending = true;
     auto [submission, capacity] =
         p.update_context(count, begin, begin - p.rope_base, use_icb);
     result.submission.timing.gpu_ms += submission.timing.gpu_ms;
     result.submission.dispatch_count += submission.dispatch_count;
     result.context_rows_launched += capacity;
     record_crc_range(begin, count);
+    p.record_projection(begin, begin + count);
     begin += count;
-    p.frontier = begin;
   }
 
   std::array<U32, 8> tokens;
   tokens.fill(c.mask_token_id);
   tokens[0] = anchor;
-  const_cast<MetalBuffer *>(p.get("tokens").buffer)
-      ->write(std::as_bytes(std::span(tokens)));
+  p.tokens_buf->write(std::as_bytes(std::span(tokens)));
 
   SelectorParams selector_params{
       .vocab = c.vocabulary_size,
@@ -2555,8 +2608,9 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
       std::memcpy(fprof.parameter_data.data() + fprof.sampling_offset,
                   &selector_params, sizeof(selector_params));
       if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
-        const SelectorPositionKey key =
+        SelectorPositionKey key =
             make_selector_position_key(prep.sampling, U64(context_tokens) + 1ULL);
+        key.pad = (tokens_only && !inspect_tensors) ? 1U : 0U;
         std::memcpy(fprof.parameter_data.data() + fp.keyed_sampling_offset,
                     &key, sizeof(key));
       }
@@ -2564,7 +2618,8 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
     fprof.parameters.write("step", fprof.parameter_data);
     record_crc_range(begin, rem);
     result.context_rows_launched += fp.context_capacity;
-    p.frontier = context_tokens;
+    prep.context_projection_begin = begin;
+    p.context_projection_pending = true;
     result.short_matrix_calls = fprof.short_matrix_calls;
     result.short_lane_calls = fprof.short_lane_calls;
     prep.execution_profile = &fprof;
@@ -2585,8 +2640,9 @@ DFlashPreparedProposal DFlashForward::prepare_propose(
                 &selector_params, sizeof(selector_params));
   if (!cpu_selector &&
       p.sampling_contract == SamplingContract::PositionCoupledV1) {
-    const SelectorPositionKey key =
+    SelectorPositionKey key =
         make_selector_position_key(prep.sampling, U64(context_tokens) + 1ULL);
+    key.pad = (tokens_only && !inspect_tensors) ? 1U : 0U;
     std::memcpy(profile.parameter_data.data() + p.keyed_sampling_offset, &key,
                 sizeof(key));
   }
@@ -2634,6 +2690,8 @@ DFlash2DraftResult DFlashForward::finish_propose(
                                .parameters = &exec_profile.parameters}};
     proposal = p.context.execute_batch(calls);
   }
+  if (p.context_projection_pending)
+    p.record_projection(prep.context_projection_begin, context_tokens);
   result.submission.timing.gpu_ms += proposal.timing.gpu_ms;
   result.submission.dispatch_count += proposal.dispatch_count;
   if (inspect_tensors || cpu_selector) {
@@ -2676,23 +2734,23 @@ DFlash2DraftResult DFlashForward::finish_propose(
         U64(context_tokens) +
             U64(p.sampling_contract == SamplingContract::PositionCoupledV1));
   } else {
-    const auto read = [&](std::string_view name, U64 offset, U64 bytes) {
+    const auto view_buf = [&](const MetalBuffer *buf, U64 offset, U64 bytes) {
       result.host_read_bytes += bytes;
-      return p.get(std::string(name)).buffer->read(offset, bytes);
+      return buf->view(offset, bytes);
     };
     U32 needs_fallback = 0;
-    const auto flag = read("selector_fallback", 0, 4);
+    const auto flag = view_buf(p.sel_fallback_buf, 0, 4);
     std::memcpy(&needs_fallback, flag.data(), 4);
     if (needs_fallback) {
       result.compact_cpu_fallback = true;
       result.host_read_bytes += p.ensure_cpu_selector();
-      const auto ids = read("selector_ids", U64(c.selector_top_k) * 4,
-                            U64(draft_tokens) * c.selector_top_k * 4);
-      const auto scores = read("selector_scores", U64(c.selector_top_k) * 4,
-                               U64(draft_tokens) * c.selector_top_k * 4);
+      const auto ids = view_buf(p.sel_ids_buf, U64(c.selector_top_k) * 4,
+                                U64(draft_tokens) * c.selector_top_k * 4);
+      const auto scores = view_buf(p.sel_scores_buf, U64(c.selector_top_k) * 4,
+                                   U64(draft_tokens) * c.selector_top_k * 4);
       const auto projected =
-          read("selector_projected", U64(c.selector_rank) * 4,
-               U64(draft_tokens) * c.selector_rank * 4);
+          view_buf(p.sel_proj_buf, U64(c.selector_rank) * 4,
+                   U64(draft_tokens) * c.selector_rank * 4);
       for (U32 t = 0; t < draft_tokens; ++t) {
         CandidateRow row;
         row.token_ids.resize(c.selector_top_k);
@@ -2715,7 +2773,7 @@ DFlash2DraftResult DFlashForward::finish_propose(
           U64(context_tokens) +
               U64(p.sampling_contract == SamplingContract::PositionCoupledV1));
     } else if (tokens_only) {
-      const auto tokens = read("selector_tokens", 4, U64(draft_tokens) * 4);
+      const auto tokens = view_buf(p.sel_tokens_buf, 4, U64(draft_tokens) * 4);
       result.selection.tokens.reserve(draft_tokens);
       result.selection.steps.reserve(draft_tokens);
       for (U32 t = 0; t < draft_tokens; ++t) {
@@ -2729,12 +2787,12 @@ DFlash2DraftResult DFlashForward::finish_propose(
       }
       result.gpu_selector = true;
     } else {
-      const auto ids = read("selector_ids", U64(c.selector_top_k) * 4,
-                            U64(draft_tokens) * c.selector_top_k * 4);
-      const auto tokens = read("selector_tokens", 4, U64(draft_tokens) * 4);
+      const auto ids = view_buf(p.sel_ids_buf, U64(c.selector_top_k) * 4,
+                                U64(draft_tokens) * c.selector_top_k * 4);
+      const auto tokens = view_buf(p.sel_tokens_buf, 4, U64(draft_tokens) * 4);
       const auto probabilities =
-          read("selector_probabilities", U64(c.selector_top_k) * 4,
-               U64(draft_tokens) * c.selector_top_k * 4);
+          view_buf(p.sel_probs_buf, U64(c.selector_top_k) * 4,
+                   U64(draft_tokens) * c.selector_top_k * 4);
       result.selection.tokens.reserve(draft_tokens);
       result.selection.steps.reserve(draft_tokens);
       for (U32 t = 0; t < draft_tokens; ++t) {
@@ -2832,10 +2890,12 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
     widths[b] = sl.draft_tokens + 1U;
     positions[b] = sl.context_tokens;
 
+    if (sp.context_projection_pending)
+      sp.invalidate_projection();
     const bool use_epoch_fast_path = (sp.target_epoch != 0);
     if (use_epoch_fast_path) {
       if (sp.cached_epoch != 0 && sp.cached_epoch != sp.target_epoch) {
-        sp.frontier = 0;
+        sp.invalidate_projection();
       }
       sp.cached_epoch = sp.target_epoch;
     }
@@ -2843,10 +2903,10 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
       throw std::invalid_argument("DFlash context rewound without reset");
 
     auto &res = batch_out.slot_results[b];
-    const U32 first = sl.context_tokens >= c.sliding_window
-                          ? sl.context_tokens - c.sliding_window + 1
-                          : 0;
+    const U32 first = sp.first_context_row(sl.context_tokens);
     sp.ensure_local_rope_anchor(sl.context_tokens, first);
+    if (sp.cached_begin > first)
+      sp.invalidate_projection(first);
     positions[b] = sl.context_tokens - sp.rope_base;
     const U64 row_bytes = sp.feature_row_bytes;
     const U32 cache_cap = U32(sp.cached_slots.size());
@@ -2891,14 +2951,15 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
     while (begin < sl.context_tokens && sl.context_tokens - begin > 8U) {
       const U32 remaining = sl.context_tokens - begin;
       const U32 count = std::min({1024U, remaining, c.sliding_window});
+      sp.context_projection_pending = true;
       auto [submission, capacity] =
           sp.update_context(count, begin, begin - sp.rope_base, use_icb);
       res.submission.timing.gpu_ms += submission.timing.gpu_ms;
       res.submission.dispatch_count += submission.dispatch_count;
       res.context_rows_launched += capacity;
       record_crc(begin, count);
+      sp.record_projection(begin, begin + count);
       begin += count;
-      sp.frontier = begin;
     }
 
     begins[b] = begin;
@@ -2913,12 +2974,13 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
   auto &prof = entry.profile;
 
   // Stage [8*B] tokens (anchor + mask tokens per slot).
-  std::vector<U32> packed_tokens(total_rows, c.mask_token_id);
+  std::array<U32, 64> packed_tokens;
+  packed_tokens.fill(c.mask_token_id);
   for (U32 b = 0; b < B; ++b) {
     packed_tokens[8U * b] = slices[b].anchor;
   }
-  const_cast<MetalBuffer *>(p.pb_get("pb_tokens").buffer)
-      ->write(std::as_bytes(std::span(packed_tokens)));
+  p.pb_tokens_buf->write(
+      std::as_bytes(std::span(packed_tokens).first(total_rows)));
 
   // Patch Stage A (packed context projection) dynamic parameters.
   if (skey.has_ctx) {
@@ -3032,8 +3094,8 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
           U32((U64(c.vocabulary_size) + selector_chunk - 1) / selector_chunk);
       const U32 groups = U32((U64(c.vocabulary_size) + selector_chunk * 32 - 1) /
                              (selector_chunk * 32));
-      std::vector<SelectorParams> sp_arr(B);
-      std::vector<SelectorPositionKey> keys_arr(B);
+      std::array<SelectorParams, 8> sp_arr{};
+      std::array<SelectorPositionKey, 8> keys_arr{};
       for (U32 b = 0; b < B; ++b) {
         const auto &sl = slices[b];
         SamplingCouplingKey sl_key = sl.sampling;
@@ -3058,14 +3120,15 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
         sp_arr[b] = sp_b;
         keys_arr[b] =
             make_selector_position_key(sl_key, U64(sl.context_tokens) + 1ULL);
+        keys_arr[b].pad = sl.tokens_only ? 1U : 0U;
       }
       for (U64 off : entry.selector_params_offsets) {
         std::memcpy(prof.parameter_data.data() + off, sp_arr.data(),
-                    std::span(sp_arr).size_bytes());
+                    U64(B) * sizeof(SelectorParams));
       }
       if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
         std::memcpy(prof.parameter_data.data() + entry.selector_keys_offset,
-                    keys_arr.data(), std::span(keys_arr).size_bytes());
+                    keys_arr.data(), U64(B) * sizeof(SelectorPositionKey));
       }
     }
   }
@@ -3090,7 +3153,7 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
         }
       }
       batch_out.slot_results[b].context_rows_launched += rems[b];
-      sp.frontier = slices[b].context_tokens;
+      sp.context_projection_pending = true;
     }
   }
 
@@ -3105,6 +3168,11 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
     batch_out.submission = p.context.execute_batch(calls);
   }
 
+  for (U32 b = 0; b < B; ++b) {
+    if (rems[b] > 0U)
+      slices[b].slot_draft->impl_->record_projection(begins[b],
+                                                    slices[b].context_tokens);
+  }
   const double gpu_share = batch_out.submission.timing.gpu_ms / double(B);
   const double wall_share = batch_out.submission.timing.wall_ms / double(B);
   const U64 disp_share =
@@ -3159,13 +3227,11 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
               U64(p.sampling_contract == SamplingContract::PositionCoupledV1));
     }
   } else {
-    const auto fb_raw =
-        p.pb_get("pb_selector_fallback").buffer->read(0, U64(B) * 4U);
-    const auto tok_raw =
-        p.pb_get("pb_selector_tokens").buffer->read(0, U64(total_rows) * 4U);
-    std::vector<U32> fallbacks(B, 0U);
+    const auto fb_raw = p.pb_sel_fallback_buf->view(0, U64(B) * 4U);
+    const auto tok_raw = p.pb_sel_tokens_buf->view(0, U64(total_rows) * 4U);
+    std::array<U32, 8> fallbacks{};
     std::memcpy(fallbacks.data(), fb_raw.data(), fb_raw.size());
-    std::vector<U32> all_tokens(total_rows, 0U);
+    std::array<U32, 64> all_tokens{};
     std::memcpy(all_tokens.data(), tok_raw.data(), tok_raw.size());
 
     bool need_probs = false;
@@ -3175,13 +3241,12 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
         break;
       }
     }
-    std::vector<std::byte> all_ids_raw, all_probs_raw;
+    std::span<const std::byte> all_ids_raw, all_probs_raw;
     if (need_probs) {
-      all_ids_raw = p.pb_get("pb_selector_ids")
-                        .buffer->read(0, U64(total_rows) * c.selector_top_k * 4);
+      all_ids_raw =
+          p.pb_sel_ids_buf->view(0, U64(total_rows) * c.selector_top_k * 4);
       all_probs_raw =
-          p.pb_get("pb_selector_probabilities")
-              .buffer->read(0, U64(total_rows) * c.selector_top_k * 4);
+          p.pb_sel_probs_buf->view(0, U64(total_rows) * c.selector_top_k * 4);
     }
 
     for (U32 b = 0; b < B; ++b) {
@@ -3192,18 +3257,15 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
         res.compact_cpu_fallback = true;
         res.host_read_bytes += p.ensure_cpu_selector();
         const U64 row_start = U64(8U * b + 1U);
-        const auto ids = p.pb_get("pb_selector_ids")
-                             .buffer->read(row_start * c.selector_top_k * 4,
-                                           U64(sl.draft_tokens) *
-                                               c.selector_top_k * 4);
-        const auto scores =
-            p.pb_get("pb_selector_scores")
-                .buffer->read(row_start * c.selector_top_k * 4,
-                              U64(sl.draft_tokens) * c.selector_top_k * 4);
-        const auto projected =
-            p.pb_get("pb_selector_projected")
-                .buffer->read(row_start * c.selector_rank * 4,
-                              U64(sl.draft_tokens) * c.selector_rank * 4);
+        const auto ids = p.pb_sel_ids_buf->view(
+            row_start * c.selector_top_k * 4,
+            U64(sl.draft_tokens) * c.selector_top_k * 4);
+        const auto scores = p.pb_sel_scores_buf->view(
+            row_start * c.selector_top_k * 4,
+            U64(sl.draft_tokens) * c.selector_top_k * 4);
+        const auto projected = p.pb_sel_proj_buf->view(
+            row_start * c.selector_rank * 4,
+            U64(sl.draft_tokens) * c.selector_rank * 4);
         res.host_read_bytes += ids.size() + scores.size() + projected.size();
         for (U32 t = 0; t < sl.draft_tokens; ++t) {
           CandidateRow row;
@@ -3286,18 +3348,23 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
   }
   return batch_out;
 }
-void DFlashForward::retain_frontier(U32 frontier_rows, U64 epoch) noexcept {
+bool DFlashForward::try_retain_frontier(U32 common_end, U32 next_context,
+                                       U64 restored_epoch) noexcept {
   auto &p = *impl_;
-  if (frontier_rows < p.rope_base ||
-      (p.rope_base != 0U && frontier_rows <= p.config.max_position_embeddings)) {
-    p.rope_base = 0U;
-    p.frontier = 0U;
-    std::ranges::fill(p.cached_slots, Impl::CachedContextSlot{});
-  } else {
-    p.frontier = frontier_rows;
+  const U32 first = p.first_context_row(next_context);
+  if (p.context_projection_pending || first < p.cached_begin ||
+      common_end <= first || common_end > p.frontier ||
+      common_end > next_context || next_context > p.max_context) {
+    return false;
   }
-  p.target_epoch = epoch;
-  p.cached_epoch = epoch;
+  const U32 base = p.rope_base;
+  p.ensure_local_rope_anchor(next_context, first);
+  if (p.rope_base != base)
+    return false;
+  p.frontier = common_end;
+  p.target_epoch = restored_epoch;
+  p.cached_epoch = restored_epoch;
+  return true;
 }
 void DFlashForward::align_after_target_kv_update(U32 logical_rope_tokens,
                                                  U64 feature_epoch) noexcept {
@@ -3311,7 +3378,7 @@ void DFlashForward::align_after_target_kv_update(U32 logical_rope_tokens,
   if (logical_rope_tokens < p.frontier ||
       (feature_epoch != 0ULL && p.cached_epoch != 0ULL &&
        p.cached_epoch != feature_epoch)) {
-    p.frontier = 0U;
+    p.invalidate_projection();
     p.rope_base = 0U;
     p.cached_epoch = feature_epoch;
     p.target_epoch = feature_epoch;
@@ -3321,12 +3388,14 @@ void DFlashForward::align_after_target_kv_update(U32 logical_rope_tokens,
   p.target_epoch = feature_epoch;
 }
 void DFlashForward::reset() {
-  impl_->frontier = 0;
+  impl_->invalidate_projection();
   impl_->rope_base = 0;
   impl_->cached_epoch = 0;
   std::ranges::fill(impl_->cached_slots, Impl::CachedContextSlot{});
 }
-U32 DFlashForward::cached_context() const { return impl_->frontier; }
+U32 DFlashForward::cached_context() const {
+  return impl_->context_projection_pending ? 0U : impl_->frontier;
+}
 U32 DFlashForward::rope_anchor_base() const noexcept {
   return impl_->rope_base;
 }

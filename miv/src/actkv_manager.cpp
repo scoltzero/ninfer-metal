@@ -617,15 +617,6 @@ bool ActKvLiteManager::remove_cold_page_by_slot(U64 nvme_slot_id) {
   return true;
 }
 
-void ActKvLiteManager::prune_cold_pages_from(U32 min_original_rope_pos) {
-  std::erase_if(cold_pages_, [&](const ColdKvPageSummary &s) {
-    return s.original_rope_pos >= min_original_rope_pos;
-  });
-  std::erase_if(cached_full_page_summaries_, [&](const ColdKvPageSummary &s) {
-    return s.original_rope_pos >= min_original_rope_pos;
-  });
-}
-
 void ActKvLiteManager::clear_cold_pages() { cold_pages_.clear(); }
 
 void ActKvLiteManager::cache_full_page_summary(
@@ -681,13 +672,9 @@ const ColdKvPageSummary *ActKvLiteManager::find_cached_full_page_summary(
 void ActKvLiteManager::restore_evicted_summaries(
     std::span<const ColdKvPageSummary> summaries) {
   cold_pages_.clear();
+  cached_full_page_summaries_.clear();
   for (const auto &s : summaries) {
-    if (s.token_count >= page_tokens_) {
-      cache_full_page_summary(s);
-    }
-    if (s.has_backing()) {
-      register_cold_page(s);
-    }
+    register_cold_page(s);
   }
 }
 

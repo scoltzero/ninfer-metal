@@ -1,12 +1,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -151,8 +153,8 @@ void check_mive4_mive5_and_mivk_vf1(const std::filesystem::path &root,
   // - MIVE-4: non-verify packed AR batch with speculative=true writes back
   //   pre-final_norm trunk hidden rows to secondary sp.hidden[0] and to
   //   primary hidden[0] when primary is placed at r_off > 0.
-  // - MIVE-5: secondary delegated prefill (>16 tokens) and secondary-only
-  //   packed batch invalidate primary has_last_logits.
+  // - MIVE-5: delegated prefill targets the secondary head buffer; a
+  //   secondary-only packed batch uses and invalidates primary logits.
   {
     const GpuSamplingOptions samp{
         .temperature = 0.0F,
@@ -193,19 +195,13 @@ void check_mive4_mive5_and_mivk_vf1(const std::filesystem::path &root,
     require(slot0.read_last_logits_bf16() == solo0.read_last_logits_bf16(),
             "MIVE-5 initial slot0 logits mismatch");
 
-    // Secondary >16-token delegated prefill overwrites primary logits[0].
+    // Delegated prefill shares trunk workspace and writes the secondary head.
     static_cast<void>(slot1.run(p1, samp));
     static_cast<void>(solo1.run(p1, samp));
     require(slot1.read_last_logits_bf16() == solo1.read_last_logits_bf16(),
             "MIVE-5 secondary delegated prefill logits mismatch");
-    bool stale_primary_rejected = false;
-    try {
-      static_cast<void>(slot0.read_last_logits_bf16());
-    } catch (const std::logic_error &) {
-      stale_primary_rejected = true;
-    }
-    require(stale_primary_rejected,
-            "MIVE-5 primary read_last_logits_bf16 returned secondary logits");
+    require(slot0.read_last_logits_bf16() == solo0.read_last_logits_bf16(),
+            "MIVE-5 delegated secondary prefill changed the primary logits");
 
     // MIVE-4 normal order {slot0, slot1}:
     const std::array<std::uint32_t, 1> d0{5}, d1{9};
@@ -254,6 +250,42 @@ void check_mive4_mive5_and_mivk_vf1(const std::filesystem::path &root,
     }
     require(stale_after_packed_rejected,
             "MIVE-5 primary read_last_logits_bf16 not invalidated after secondary-only packed batch");
+
+    // The packed prefill head emits one row per slice even for unequal widths.
+    // Force full-vocabulary host resolution and compare with those actual rows.
+    auto unlimited = samp;
+    unlimited.temperature = 1.0F;
+    unlimited.top_k = 0;
+    unlimited.top_p = 0.999999F;
+    const auto tail0 = tokens(2, 17);
+    const auto tail1 = tokens(3, 93);
+    std::vector<std::uint32_t> ids(config.vocab_size);
+    std::iota(ids.begin(), ids.end(), 0U);
+    const std::size_t logit_bytes = ids.size() * sizeof(std::uint16_t);
+    for (std::uint64_t seed = 1; seed <= 4; ++seed) {
+      unlimited.seed = seed;
+      const std::array<PackedSlotSlice, 2> slices{{
+          {&slot0, 0U, tail0, unlimited, false},
+          {&slot1, 1U, tail1, unlimited, false},
+      }};
+      const auto out = slot0.run_packed_batch_and_sample(slices, true);
+      require(out.compact_fallback_rows == 2 &&
+                  out.sampling_host_read_bytes == 16 + 2 * logit_bytes,
+              "packed prefill did not exercise full-vocabulary sampling");
+      for (std::size_t b = 0; b < slices.size(); ++b) {
+        const auto raw = slot0.packed_logits_buffer().read(b * logit_bytes, logit_bytes);
+        std::vector<float> scores(ids.size());
+        for (std::size_t i = 0; i < scores.size(); ++i) {
+          std::uint16_t bits;
+          std::memcpy(&bits, raw.data() + i * sizeof(bits), sizeof(bits));
+          scores[i] = std::bit_cast<float>(std::uint32_t(bits) << 16U);
+        }
+        const auto row = make_position_sampling_row(
+            make_target_coupling_key(unlimited), slices[b].slot_program->position());
+        require(out.slot_results[b].token == position_sample_candidates(ids, scores, row),
+                "packed prefill full-vocabulary fallback sampled the wrong logits row");
+      }
+    }
   }
 }
 

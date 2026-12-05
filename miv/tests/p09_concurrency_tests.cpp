@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -598,13 +599,146 @@ void check_fake() {
           "P09 FIFO ready rotation failed");
   engine->shutdown();
 }
+void check_warm_admission(const std::filesystem::path &fixtures,
+                          const std::filesystem::path &libraries) {
+  auto o = options(fixtures, libraries, 4);
+  o.path_overrides["batch_mode"] = "on";
+  o.path_overrides["prefix_cache_bytes"] = "67108864";
+  const auto run = [&](bool waiting) {
+    detail::NativeBackend backend(o);
+    backend.bind_owner(std::this_thread::get_id());
+    std::array<std::vector<std::int32_t>, 2> tokens;
+    std::array<std::unique_ptr<detail::BackendTask>, 2> tasks;
+    std::array<detail::BackendTask *, 2> active{};
+    for (std::size_t i = 0; i < tasks.size(); ++i) {
+      auto req = request(101 + int(i), 96, 3);
+      req.checkpoint_targets.push_back({32U, PrefixCheckpointKind::SessionAnchor});
+      tasks[i] = backend.start(
+          std::move(req), std::make_shared<std::atomic<bool>>(false),
+          [&, i](std::vector<std::int32_t> part) {
+            tokens[i].insert(tokens[i].end(), part.begin(), part.end());
+          });
+      active[i] = tasks[i].get();
+    }
+    const auto first = backend.advance_batch(active, [waiting] { return waiting; });
+    require(!first[0] && !first[1], "warm admission completed an unfinished prefill");
+    const auto progress = [&](std::size_t i) {
+      return tasks[i]->request_stats()->prefill_computed_tokens;
+    };
+    require(progress(0) > 0 && (progress(1) == 0) == waiting,
+            "warm admission failed to yield between prefill chunks");
+
+    for (int step = 0; step < 16; ++step) {
+      bool done = true;
+      for (auto &task : tasks) {
+        if (!task)
+          continue;
+        done = false;
+        if (const auto result = task->advance()) {
+          require(result->kind == EventKind::finished,
+                  "warm admission failed to resume prefill");
+          task.reset();
+        }
+      }
+      if (done)
+        return tokens;
+    }
+    throw std::runtime_error("warm admission starved a prefill");
+  };
+  const auto baseline = run(false);
+  require(run(true) == baseline, "warm admission changed fixture output");
+}
+
+void check_warm_batch_anchor(const std::filesystem::path &fixtures,
+                             const std::filesystem::path &libraries,
+                             const std::filesystem::path &draft_fixture) {
+  auto o = options(fixtures, libraries, 2);
+  o.path_overrides["batch_mode"] = "on";
+  o.path_overrides["prefix_cache_bytes"] = "67108864";
+  o.prefix_cache_nvme_spill = false;
+  o.prefix_cache_persist_on_shutdown = false;
+  o.draft_dir = (draft_fixture / "source").string();
+  o.path_overrides["draft_artifact"] = (draft_fixture / "model.omlxm5").string();
+  o.path_overrides["dflash2_metallib"] =
+      (libraries / "omlx_m5_dflash2_program.metallib").string();
+  o.speculative = {.backend = SpeculativeBackend::dflash2, .draft_tokens = 7};
+  const auto run = [&](bool early_publish) {
+    require(::setenv("OMLX_M5_EXPERIMENT_PUBLISH_WARM_ANCHOR",
+                     early_publish ? "1" : "0", 1) == 0,
+            "warm batch anchor could not set the experiment");
+    detail::NativeBackend backend(o);
+    backend.bind_owner(std::this_thread::get_id());
+    std::array<std::vector<std::int32_t>, 2> tokens;
+    const auto start = [&](SubmitRequest req, std::size_t lane) {
+      return backend.start(std::move(req), std::make_shared<std::atomic<bool>>(false),
+                           [&, lane](std::vector<std::int32_t> part) {
+        tokens[lane].insert(tokens[lane].end(), part.begin(), part.end());
+      });
+    };
+    const auto finish = [](detail::BackendTask &task) {
+      for (int step = 0; step < 32; ++step)
+        if (auto result = task.advance()) {
+          require(result->kind == EventKind::finished, "warm batch anchor request failed");
+          return;
+        }
+      throw std::runtime_error("warm batch anchor request did not finish");
+    };
+    auto req = request(131, 64, 1);
+    req.checkpoint_targets.push_back({64U, PrefixCheckpointKind::SessionAnchor});
+    auto prime = start(req, 1);
+    finish(*prime);
+    prime.reset();
+    tokens[1].clear();
+
+    auto peer = start(request(132, 16, 17), 0);
+    for (int step = 0; step < 8 && tokens[0].empty(); ++step)
+      require(!peer->advance(), "warm batch anchor peer stopped before the mixed batch");
+    require(tokens[0].size() == 1, "warm batch anchor peer did not reach verification");
+
+    req.max_new_tokens = 9;
+    req.prompt_tokens.push_back(73);
+    req.prompt_tokens.push_back(74);
+    req.checkpoint_targets.clear();
+    auto prefill = start(req, 1);
+    std::array<detail::BackendTask *, 2> active{peer.get(), prefill.get()};
+    StatsReport before;
+    backend.populate_stats(before);
+    const auto out = backend.advance_batch(active);
+    StatsReport after;
+    backend.populate_stats(after);
+    const auto stats = prefill->request_stats();
+    require(after.batch_submissions == before.batch_submissions + 1 &&
+                !out[0] && !out[1] && stats && stats->prefix_restored_tokens >= 63 &&
+                stats->prefill_computed_tokens == req.prompt_tokens.size() -
+                                                    stats->prefix_restored_tokens,
+            "warm batch anchor did not finish the restored tail in the mixed batch");
+    require(tokens[1].size() == (early_publish ? 1U : 0U),
+            "warm batch anchor was published on the wrong scheduler step");
+    finish(*peer);
+    finish(*prefill);
+    return tokens;
+  };
+  const auto baseline = run(false);
+  require(run(true) == baseline, "warm batch anchor changed generated tokens");
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
     if (argc != 4 && argc != 5)
       throw std::invalid_argument(
-          "concurrency_tests QWEN_FIXTURES LIBRARIES DFLASH_FIXTURE [--p10]");
+          "concurrency_tests QWEN_FIXTURES LIBRARIES DFLASH_FIXTURE "
+          "[--p10|--warm-admission|--warm-batch-anchor]");
     if (argc == 5) {
+      if (std::string_view(argv[4]) == "--warm-admission") {
+        check_warm_admission(argv[1], argv[2]);
+        std::cout << "Warm admission yielded and preserved exact fixture tokens\n";
+        return 0;
+      }
+      if (std::string_view(argv[4]) == "--warm-batch-anchor") {
+        check_warm_batch_anchor(argv[1], argv[2], argv[3]);
+        std::cout << "Mixed-batch warm anchor published early with exact fixture tokens\n";
+        return 0;
+      }
       if (std::string_view(argv[4]) != "--p10")
         throw std::invalid_argument("unknown concurrency test mode");
       for (int b = 2; b <= 8; ++b) {

@@ -39,6 +39,7 @@
 #include <nlohmann/json.hpp>
 
 #include "omlx_m5/engine.h"
+#include "omlx_m5/request_stats_json.h"
 
 #ifndef NINFER_METAL_DISPLAY_VERSION
 #define NINFER_METAL_DISPLAY_VERSION "miv-v0.02"
@@ -343,14 +344,7 @@ Json event_json(const omlx::m5::TokenEvent &event) {
       {"error", event.error},
   };
   if (event.request_stats) {
-    const auto &stats = *event.request_stats;
-    result["request_stats"] = {
-        {"prefix_restored_tokens", stats.prefix_restored_tokens},
-        {"spec_rounds", stats.spec_rounds},
-        {"ar_steps", stats.ar_steps},
-        {"decode_mode", stats.decode_mode},
-        {"fallback_reason", stats.fallback_reason},
-    };
+    result["request_stats"] = *event.request_stats;
   }
   return result;
 }
@@ -1029,6 +1023,7 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"kv_l1_recalled_pages_total", value.kv_l1_recalled_pages_total},
       {"kv_evicted_pages_total", value.kv_evicted_pages_total},
       {"kvmem_offloaded_bytes", value.kvmem_offloaded_bytes},
+      {"kvmem_written_bytes_total", value.kvmem_written_bytes_total},
       {"kvmem_recalled_pages_total", value.kvmem_recalled_pages_total},
       {"kvmem_session_restores_total", value.kvmem_session_restores_total},
       {"rope_scaling_mode", value.rope_scaling_mode},

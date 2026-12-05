@@ -428,7 +428,7 @@ def run_session(
             assert schema_by_key["sampling_contract"]["default"] == "position_coupled_v1"
             described = json.loads(subprocess.check_output([str(daemon), "--describe"], text=True))
             assert hello["load_defaults"] == described["load_defaults"]
-            assert hello["speculative_limits"] == described["speculative_limits"] == {"mtp": 4, "dflash2": 7}
+            assert hello["speculative_limits"] == described["speculative_limits"] == {"mtp": 5, "dflash2": 7}
             assert schema_by_key["lora_mode"]["type"] == "enum"
             assert schema_by_key["lora_mode"]["options"] == ["merge", "bypass"]
             assert schema_by_key["lora_mode"]["default"] == "merge"
@@ -477,6 +477,10 @@ def run_session(
                 request_stats = terminal["request_stats"]
                 assert request_stats["decode_mode"] in {"ar", "mixed", "mtp", "dflash2"}
                 assert request_stats["prefix_restored_tokens"] == 0
+                assert request_stats["slot_id"] >= 0
+                assert request_stats["prefill_computed_tokens"] > 0
+                assert (request_stats["packed_verify_rounds"] + request_stats["grouped_verify_rounds"]
+                        <= request_stats["spec_rounds"])
                 if stats["speculative_backend"] == "dflash2":
                     assert request_stats["spec_rounds"] > 0
             if check_request_controls:

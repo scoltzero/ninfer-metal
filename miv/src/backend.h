@@ -75,7 +75,8 @@ public:
   virtual void release_waiting_prefix_lease(std::uint64_t /*entry_id*/) noexcept {}
   [[nodiscard]] virtual bool batch_enabled() const { return false; }
   [[nodiscard]] virtual std::vector<std::optional<ExecutionResult>>
-  advance_batch(std::span<BackendTask *const> tasks) {
+  advance_batch(std::span<BackendTask *const> tasks,
+                const std::function<bool()> & /*warm_admission_pending*/ = {}) {
     std::vector<std::optional<ExecutionResult>> results;
     results.reserve(tasks.size());
     for (auto *task : tasks) results.push_back(task->advance());

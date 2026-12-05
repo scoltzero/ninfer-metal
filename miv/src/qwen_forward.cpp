@@ -24,9 +24,12 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <limits>
 #include <map>
@@ -937,6 +940,12 @@ public:
             affine4_kv || flash_nax_prefill_) {
           attention_positions = allocate("attention_positions");
         }
+        affine4_nax_eligible_ =
+            affine4_kv && (attention_positions.buffer != nullptr) &&
+            affine4_kv_runtime_eligible(context, libraries,
+                                        U32(c.num_attention_heads),
+                                        U32(c.num_key_value_heads),
+                                        U32(c.head_dim));
         if (!allocation_names.insert("kv_page_table").second)
           throw std::logic_error("duplicate Qwen KV page table");
       }
@@ -6248,6 +6257,16 @@ public:
               table_ref, params, tok_word_attn, pos_word_attn, kv_pos_patches,
               decoupled);
         }
+        const U32 slot_eff_kv_cap =
+            state_owner ? state_owner->effective_kv_capacity_tokens()
+                        : effective_kv_capacity_tokens();
+        const U32 eff_split_env =
+            (context_envelope > 0U) ? context_envelope : slot_eff_kv_cap;
+        const bool can_affine4_tail_split =
+            !compiling_verify_ && !split && !pos_placeholder.has_value() &&
+            dynamic_tokens && c.head_dim == 256 && split_attention_enabled &&
+            split_max.buffer != nullptr && split_sum.buffer != nullptr &&
+            split_output.buffer != nullptr;
         if (!compiling_verify_ && !split && !pos_placeholder.has_value() &&
             dynamic_tokens && eff_attn_route != ChunkAttentionRoute::ExactNax &&
             sage2_enabled_ && sage2_kv_ws_.buffer != nullptr &&
@@ -6270,14 +6289,26 @@ public:
             e.profile.used_minference = true;
             e.profile.minf_context_envelope = context_envelope;
           }
+        } else if (can_affine4_tail_split && t > 8U &&
+                   t < kFlashNaxPrefillMinTokens &&
+                   affine4_short_tail_split_tokens(
+                       t, U32(c.num_attention_heads),
+                       U32(c.num_key_value_heads), eff_split_env,
+                       split_max.bytes, split_sum.bytes,
+                       split_output.bytes) > 0U) {
+          emit_paged_attention_affine4_g128(
+              e, c, t, /*split=*/true, eff_split_env, slot_max_context,
+              slot_pool.physical_pages(), q_ref, gate_ref, state_block.state0,
+              state_block.state1, mix_ref, table_ref, kv_pos_ref, split_max,
+              split_sum, split_output, std::move(params), tok_word_attn,
+              pos_word_attn, kv_pos_patches, affine4_q_prepacked, decoupled);
         } else if (!compiling_verify_ && !split &&
                    (!exact_attention || c.hidden_size >= 1024) &&
                    !pos_placeholder.has_value() && dynamic_tokens &&
                    flash_nax_prefill_ && t >= kFlashNaxPrefillMinTokens &&
                    c.head_dim == 256) {
           const bool short_tail_split =
-              split_attention_enabled && split_max.buffer != nullptr &&
-              split_sum.buffer != nullptr && split_output.buffer != nullptr &&
+              can_affine4_tail_split &&
               gqa_flash_prefill_tail_needs_split_kv(
                   t, U32(c.num_attention_heads), U32(c.num_key_value_heads),
                   context_envelope, silicon_tuning.gpu_cores) &&
@@ -12993,6 +13024,14 @@ public:
             pt[i] = Ref{&tb, 0, tb.size()};
           }
           const auto &s0_blk = skey.slots[0]->blocks[layer_index];
+          if (skey.verify && e.profile.attention_kernel.empty() &&
+              detail::forward::env_flag_enabled("OMLX_M5_TRACE_REQUESTS")) {
+            std::fprintf(stderr,
+                         "miv packed_verify_split slots=%zu rows=%u full_env=%u "
+                         "split_tokens=%u splits=%u\n",
+                         B, total_m, skey.affine4_split_env,
+                         batched_affine4_split.split_tokens, batched_affine4_split.splits);
+          }
           emit_batched_attention_affine4_g128(
               e, c, U32(B), total_m, max_w, all_w_eq_1,
               use_batched_affine4_flash, batched_affine4_split,
@@ -14413,14 +14452,52 @@ public:
                              .executed_layers = U32(blocks.size()),
                              .short_matrix_calls = profile.short_matrix_calls,
                              .short_lane_calls = profile.short_lane_calls};
-    if (use_icb && profile.icb) {
-      result.submission = context.replay_icb(*profile.icb);
-    } else {
+    static const bool trace_delegated_prefill = [] {
+      const char *value = std::getenv("OMLX_M5_TRACE_DELEGATED_PREFILL");
+      return value != nullptr && std::string_view(value) == "1";
+    }();
+    using Clock = std::chrono::steady_clock;
+    const auto submission_start =
+        trace_delegated_prefill ? Clock::now() : Clock::time_point{};
+    const bool replay = use_icb && profile.icb.has_value();
+    if (trace_delegated_prefill) {
+      std::fprintf(stderr,
+                   "miv delegated_prefill submit owner=%llu logical=%u active=%u "
+                   "count=%u capacity=%u envelope=%u plan=%s icb=%d attention=%s splits=%u\n",
+                   static_cast<unsigned long long>(sp.owner_id), start_pos,
+                   active_start_pos, count, profile.capacity,
+                   profile.context_envelope, profile.plan.key().c_str(), int(replay),
+                   profile.attention_kernel.c_str(), profile.split_count);
+    }
+    const auto submit = [&] {
+      if (replay)
+        return context.replay_icb(*profile.icb);
       const std::array invocation = {
           MetalCommandInvocation{.plan = &profile.plan,
                                  .bindings = profile.bindings,
                                  .parameters = &profile.parameters}};
-      result.submission = context.execute_batch(invocation);
+      return context.execute_batch(invocation);
+    };
+    try {
+      result.submission = submit();
+    } catch (const std::exception &error) {
+      if (trace_delegated_prefill) {
+        std::fprintf(stderr, "miv delegated_prefill failed owner=%llu logical=%u "
+                             "count=%u wall_ms=%.3f error=%s\n",
+                     static_cast<unsigned long long>(sp.owner_id), start_pos,
+                     count, std::chrono::duration<double, std::milli>(
+                                Clock::now() - submission_start).count(),
+                     error.what());
+      }
+      throw;
+    }
+    if (trace_delegated_prefill) {
+      std::fprintf(stderr, "miv delegated_prefill complete owner=%llu logical=%u "
+                           "count=%u wall_ms=%.3f gpu_ms=%.3f\n",
+                   static_cast<unsigned long long>(sp.owner_id), start_pos,
+                   count, std::chrono::duration<double, std::milli>(
+                              Clock::now() - submission_start).count(),
+                   result.submission.timing.gpu_ms);
     }
     if (!trunk_only) {
       const auto token = sampled.buffer->read(
@@ -14780,7 +14857,6 @@ public:
           packed_samp_meta.buffer->read(0, U64(slices.size()) * 8U);
       out.sampling_host_read_bytes = meta_bytes.size();
       if (sampling_contract == SamplingContract::PositionCoupledV1) {
-        U32 row_cursor = 0U;
         for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
           const auto &sp = *slices[b_idx].slot_program->impl_;
           const U32 w_b = U32(slices[b_idx].tokens.size());
@@ -14789,12 +14865,13 @@ public:
           std::memcpy(&flag, meta_bytes.data() + b_idx * 8U + 4U, 4);
           U64 extra_rb = 0U;
           const U64 vec_off = U64(b_idx) * U64(kMaxGpuTopK) * 4ULL;
-          const U64 logits_off = mul(U64(row_cursor + w_b - 1U), mul(v, 2U));
-          Ref row_logits_ref{};
-          if (logits.buffer && logits_off + mul(v, 2U) <= logits.bytes) {
-            row_logits_ref = Ref{logits.buffer, logits.offset + logits_off,
-                                 mul(v, 2U)};
-          }
+          // Packed prefill gathers each slice's final hidden row before the
+          // head, so both the GPU sampler and host fallback index by slice.
+          const Ref row_logits_ref = row_slice_ref(logits, U32(b_idx), 1U, v);
+          if ((flag & 4U) && detail::forward::env_flag_enabled("OMLX_M5_TRACE_REQUESTS"))
+            std::fprintf(stderr, "miv packed_prefill_full_vocab slot=%u width=%u "
+                                 "pos=%u logits_row=%zu\n",
+                         slices[b_idx].slot_index, w_b, sp.next_position + w_b, b_idx);
           tok = resolve_position_sampled_token(
               tok, flag, slices[b_idx].sampling, sp.next_position + w_b,
               packed_samp_ids.buffer, vec_off, packed_samp_scores.buffer,
@@ -14802,7 +14879,6 @@ public:
           out.sampling_host_read_bytes += extra_rb;
           sampled_tokens[b_idx] = tok;
           sampled_read_bytes[b_idx] = 8U + extra_rb;
-          row_cursor += w_b;
         }
       } else {
         for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
@@ -15005,6 +15081,30 @@ public:
     if (config.is_qwen4_exp) {
       return config.indexer_budget > 0 && count >= 16U &&
              end_pos <= U32(config.indexer_budget);
+    }
+    if (count > 8U && count < kFlashNaxPrefillMinTokens) {
+      if (!affine4_nax_eligible_ || !split_attention_enabled ||
+          config.head_dim != 256 || split_max.buffer == nullptr ||
+          split_sum.buffer == nullptr || split_output.buffer == nullptr) {
+        return false;
+      }
+      const U32 env = select_long_ctx_envelope(end_pos);
+      const U32 cap = select_forward_bucket_capacity(count, max_context);
+      if (cap >= kFlashNaxPrefillMinTokens) {
+        return flash_nax_prefill_ && end_pos >= 4096U &&
+               gqa_flash_prefill_tail_needs_split_kv(
+                   cap, U32(config.num_attention_heads),
+                   U32(config.num_key_value_heads), env,
+                   silicon_tuning.gpu_cores) &&
+               affine4_short_tail_split_tokens(
+                   cap, U32(config.num_attention_heads),
+                   U32(config.num_key_value_heads), env, split_max.bytes,
+                   split_sum.bytes, split_output.bytes) > 0U;
+      }
+      return affine4_short_tail_split_tokens(
+                 cap, U32(config.num_attention_heads),
+                 U32(config.num_key_value_heads), env, split_max.bytes,
+                 split_sum.bytes, split_output.bytes) > 0U;
     }
     if (count < kFlashNaxPrefillMinTokens) {
       return false;
@@ -17491,19 +17591,24 @@ public:
         context, libraries, U32(c.num_attention_heads),
         U32(c.num_key_value_heads), U32(c.head_dim));
     if (affine4_nax_ok) {
+      const U32 eff_env =
+          (context_envelope > 0U) ? context_envelope
+                                  : effective_kv_capacity_tokens();
       const bool short_tail_split =
-          split_attention_enabled && split_max.buffer != nullptr &&
-          split_sum.buffer != nullptr && split_output.buffer != nullptr &&
-          gqa_flash_prefill_tail_needs_split_kv(
-              m_rows, U32(c.num_attention_heads), U32(c.num_key_value_heads),
-              context_envelope, silicon_tuning.gpu_cores) &&
+          c.head_dim == 256 && split_attention_enabled &&
+          split_max.buffer != nullptr && split_sum.buffer != nullptr &&
+          split_output.buffer != nullptr &&
+          (m_rows < kFlashNaxPrefillMinTokens ||
+           gqa_flash_prefill_tail_needs_split_kv(
+               m_rows, U32(c.num_attention_heads), U32(c.num_key_value_heads),
+               eff_env, silicon_tuning.gpu_cores)) &&
           affine4_short_tail_split_tokens(
               m_rows, U32(c.num_attention_heads), U32(c.num_key_value_heads),
-              context_envelope, split_max.bytes, split_sum.bytes,
+              eff_env, split_max.bytes, split_sum.bytes,
               split_output.bytes) > 0U;
       if (short_tail_split) {
         emit_paged_attention_affine4_g128(
-            e, c, m_rows, /*split=*/true, context_envelope, max_context,
+            e, c, m_rows, /*split=*/true, eff_env, max_context,
             page_pool->physical_pages(), query, gate_ref, block.state0,
             block.state1, mixer, table_ref, attn_pos_ref, split_max, split_sum,
             split_output, std::move(params), std::nullopt, std::nullopt);
@@ -17515,7 +17620,7 @@ public:
             table_ref, attn_pos_ref, std::move(params));
       } else {
         emit_paged_attention_affine4_g128(
-            e, c, m_rows, /*split=*/false, context_envelope, max_context,
+            e, c, m_rows, /*split=*/false, eff_env, max_context,
             page_pool->physical_pages(), query, gate_ref, block.state0,
             block.state1, mixer, table_ref, attn_pos_ref, split_max, split_sum,
             split_output, std::move(params), std::nullopt, std::nullopt);
@@ -20070,8 +20175,6 @@ public:
   Ref index_qk, index_query, index_scores, index_selected, index_taps;
   std::vector<Block> blocks;
   std::unique_ptr<KvPagePool> page_pool;
-  mutable std::map<U64, std::vector<U32>> lease_pages_;
-  mutable std::map<U64, std::vector<KvParkedPage>> lease_parked_;
   std::vector<Profile> profiles, batch_profiles, verify_parity_t1_profiles;
   std::vector<Profile> split_profiles, split_verify_profiles,
       split_verify_parity_t1_profiles, split_batch_profiles;
@@ -20089,6 +20192,7 @@ public:
       omlx::m5::AttentionNumericPolicy::Legacy;
   bool strict_two_pass_attn_ = false;
   bool flash_nax_prefill_ = false;
+  bool affine4_nax_eligible_ = false;
   Ref attention_positions;
   Ref active_kv_positions;
   static constexpr U32 kKvTailObsWindow = 32U;
@@ -20317,7 +20421,8 @@ public:
     }
 
     void recycle(std::shared_ptr<MetalBuffer> slab) noexcept {
-      if (!slab)
+      // A cold mirror may still read the immutable checkpoint.
+      if (!slab || slab.use_count() != 1)
         return;
       std::scoped_lock lock(mutex);
       if (free_slabs.size() >= max_pooled_slabs) {
@@ -21483,6 +21588,19 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
                                .bindings = profile.bindings,
                                .parameters = &profile.parameters}};
     sub = p.context.execute_batch(invocation);
+  }
+  static const bool trace_short_prefill =
+      detail::forward::env_flag_enabled("OMLX_M5_TRACE_DELEGATED_PREFILL");
+  if (trace_short_prefill &&
+      (sub.timing.wall_ms >= 250.0 ||
+       (count < kFlashNaxPrefillMinTokens && active_start_pos >= 4096U))) {
+    std::fprintf(stderr, "miv local_prefill complete owner=%llu logical=%u active=%u "
+                         "count=%u capacity=%u envelope=%u wall_ms=%.3f gpu_ms=%.3f "
+                         "attention=%s splits=%u\n",
+                 static_cast<unsigned long long>(p.owner_id), start_pos,
+                 active_start_pos, count, profile.capacity, profile.context_envelope,
+                 sub.timing.wall_ms, sub.timing.gpu_ms,
+                 profile.attention_kernel.c_str(), profile.split_count);
   }
   if (page_pool)
     page_pool->commit(count);
@@ -22680,10 +22798,8 @@ QwenContinuation QwenForward::checkpoint() const {
     const U64 bytes = U64(rows) * p.feature_layers.size() * p.h * 2;
     snapshot.feature_history = p.feature_history.buffer->read(0, bytes);
   }
-  if (p.page_pool) {
+  if (p.page_pool)
     snapshot.kv_lease = p.page_pool->retain_prefix();
-    p.lease_pages_[snapshot.kv_lease] = p.page_pool->mapped_slots();
-  }
   snapshot.payload_digest = continuation_payload_digest(snapshot);
   return snapshot;
 }
@@ -22778,10 +22894,11 @@ void QwenForward::restore_shared(const QwenContinuation &snapshot,
   try {
     p.drain_and_invalidate_async_steps();
     if (p.page_pool) {
-      const auto lease_it = src.lease_pages_.find(snapshot.kv_lease);
-      if (lease_it == src.lease_pages_.end())
+      const auto lease_pages = src.page_pool
+          ? src.page_pool->prefix_lease_pages(snapshot.kv_lease) : std::nullopt;
+      if (!lease_pages)
         throw std::invalid_argument("Qwen source KV lease no longer active");
-      const auto &src_pages = lease_it->second;
+      const auto src_pages = *lease_pages;
       const U32 num_pages = (snapshot.position + 63U) / 64U;
       if (src_pages.size() != num_pages)
         throw std::invalid_argument("Qwen source KV lease page count mismatch");
@@ -22866,8 +22983,6 @@ QwenForward::export_shared_prefix(bool include_recurrent) const {
   if (impl_->page_pool) {
     st.kv_pages = impl_->page_pool->mapped_slots();
     impl_->page_pool->release_prefix(ckpt.kv_lease);
-    impl_->lease_pages_.erase(ckpt.kv_lease);
-    impl_->lease_parked_.erase(ckpt.kv_lease);
   }
   if (include_recurrent) {
     st.recurrent = std::move(ckpt.recurrent);
@@ -22916,8 +23031,6 @@ void QwenForward::release(QwenContinuation &snapshot) {
     if (!impl_->page_pool)
       throw std::logic_error("Qwen continuation belongs to a different owner");
     impl_->page_pool->release_prefix(snapshot.kv_lease);
-    impl_->lease_pages_.erase(snapshot.kv_lease);
-    impl_->lease_parked_.erase(snapshot.kv_lease);
     snapshot.kv_lease = 0;
   }
   snapshot.owner_id = 0;
@@ -23069,9 +23182,64 @@ void execute_uma_slab_copy(const ImplType &p, const UmaSlabLayout &layout,
   }
 
   if (!invocations.empty()) {
-    static_cast<void>(p.context.execute_batch(invocations));
+    const auto timing = p.context.execute_batch(invocations).timing;
+    static const bool trace =
+        detail::forward::env_flag_enabled("OMLX_M5_TRACE_REQUESTS");
+    if (trace && timing.wall_ms >= 150.0) {
+      std::fprintf(stderr, "miv uma_slab_copy owner=%llu position=%u direction=%s "
+                           "wall_ms=%.3f gpu_ms=%.3f\n",
+                   static_cast<unsigned long long>(p.owner_id), position,
+                   pack_to_slab ? "capture" : "restore", timing.wall_ms,
+                   timing.gpu_ms);
+    }
   }
 }
+
+class UmaCheckpointPhaseTrace {
+public:
+  UmaCheckpointPhaseTrace(U64 owner, U32 position, U64 bytes) noexcept
+      : owner_(owner), bytes_(bytes), position_(position) {
+    static const bool enabled =
+        detail::forward::env_flag_enabled("OMLX_M5_TRACE_REQUESTS");
+    if (enabled) {
+      wall_ = Clock::now();
+      cpu_ = cpu_ms();
+    }
+  }
+
+  void finish(const char *phase) noexcept {
+    if (wall_ == Clock::time_point{})
+      return;
+    const auto now = Clock::now();
+    const double cpu = cpu_ms();
+    const double elapsed_cpu = cpu_ >= 0.0 && cpu >= 0.0 ? cpu - cpu_ : -1.0;
+    const double elapsed_wall =
+        std::chrono::duration<double, std::milli>(now - wall_).count();
+    if (elapsed_cpu >= 5.0 || elapsed_wall >= 150.0) {
+      std::fprintf(stderr, "miv uma_phase owner=%llu position=%u bytes=%llu "
+                           "phase=%s cpu_ms=%.3f wall_ms=%.3f\n",
+                   static_cast<unsigned long long>(owner_), position_,
+                   static_cast<unsigned long long>(bytes_), phase,
+                   elapsed_cpu, elapsed_wall);
+    }
+    wall_ = now;
+    cpu_ = cpu;
+  }
+
+private:
+  using Clock = std::chrono::steady_clock;
+  static double cpu_ms() noexcept {
+    timespec t{};
+    return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0
+               ? static_cast<double>(t.tv_sec) * 1000.0 +
+                     static_cast<double>(t.tv_nsec) / 1000000.0
+               : -1.0;
+  }
+  U64 owner_, bytes_;
+  U32 position_;
+  Clock::time_point wall_{};
+  double cpu_ = -1.0;
+};
 
 } // namespace
 
@@ -23082,16 +23250,21 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
     throw std::logic_error("Qwen checkpoint requires committed prefill");
   const auto layout = compute_uma_slab_layout(p, p.next_position);
   auto pool = p.uma_pool_shared();
+  UmaCheckpointPhaseTrace trace(p.owner_id, p.next_position,
+                                layout.total_slab_bytes);
 
   QwenUmaContinuation snapshot;
   snapshot.execution_identity = p.execution_identity;
   snapshot.owner_id = p.owner_id;
+  snapshot.source_feature_epoch = p.feature_epoch_;
   snapshot.position = p.next_position;
   snapshot.active_kv_tokens = p.current_active_kv_tokens();
+  snapshot.dense_history = !p.page_pool || p.page_pool->dense_history();
   snapshot.recurrent_bytes = layout.recurrent_bytes;
   snapshot.feature_bytes = layout.feature_bytes;
   snapshot.slab_bytes = layout.total_slab_bytes;
   snapshot.accounted_bytes = non_kv_checkpoint_bytes();
+  trace.finish("checkpoint_metadata");
 
   if (layout.total_slab_bytes > 0ULL) {
     // Align variable-size UMA slabs (DFlash2 feature_history or Qwen4 QSA
@@ -23104,6 +23277,7 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
             : (p.h >= 1024U ? (16ULL << 20) : (64ULL << 10));
     snapshot.uma_slab =
         pool->acquire(p.context, layout.total_slab_bytes, slab_quantum);
+    trace.finish("checkpoint_slab_acquire");
     try {
       execute_uma_slab_copy(p, layout, *snapshot.uma_slab, true,
                             snapshot.position);
@@ -23111,10 +23285,12 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
       pool->recycle(std::move(snapshot.uma_slab));
       throw;
     }
+    trace.finish("checkpoint_slab_copy");
   }
   try {
     if (p.page_pool) {
       snapshot.kv_lease = p.page_pool->retain_prefix();
+      trace.finish("retain_kv_lease");
       snapshot.kv_pages = p.page_pool->mapped_slots();
       const auto metas = p.page_pool->active_page_meta();
       snapshot.kv_page_rope_positions.reserve(metas.size());
@@ -23123,8 +23299,7 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
       }
       const auto parked = p.page_pool->parked_page_entries();
       snapshot.kv_l1_parked_pages.assign(parked.begin(), parked.end());
-      p.lease_pages_[snapshot.kv_lease] = snapshot.kv_pages;
-      p.lease_parked_[snapshot.kv_lease] = snapshot.kv_l1_parked_pages;
+      trace.finish("copy_archive_page_metadata");
     }
     const U64 epoch = pool->next_epoch.fetch_add(1ULL, std::memory_order_relaxed);
     snapshot.uma_epoch_id = epoch ? epoch : 1ULL;
@@ -23135,12 +23310,11 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
         p.page_pool->release_prefix(snapshot.kv_lease);
       } catch (...) {
       }
-      p.lease_pages_.erase(snapshot.kv_lease);
-      p.lease_parked_.erase(snapshot.kv_lease);
     }
     pool->recycle(std::move(snapshot.uma_slab));
     throw;
   }
+  trace.finish("checkpoint_kv_lease");
   return snapshot;
 }
 
@@ -23170,7 +23344,7 @@ void QwenForward::restore_uma(const QwenUmaContinuation &snapshot,
     p.drain_and_invalidate_async_steps();
     if (p.page_pool) {
       p.page_pool->restore_prefix(snapshot.kv_lease);
-      if (mark_pinned) {
+      if (mark_pinned && p.page_pool->dense_history()) {
         p.page_pool->pin_prefix_pages(p.page_pool->active_pages());
       }
     }
@@ -23232,10 +23406,11 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
   try {
     p.drain_and_invalidate_async_steps();
     if (p.page_pool) {
-      const auto lease_it = src.lease_pages_.find(snapshot.kv_lease);
-      if (lease_it == src.lease_pages_.end())
+      const auto lease_pages = src.page_pool
+          ? src.page_pool->prefix_lease_pages(snapshot.kv_lease) : std::nullopt;
+      if (!lease_pages)
         throw std::invalid_argument("Qwen source KV lease no longer active");
-      const auto &src_pages = lease_it->second;
+      const auto src_pages = *lease_pages;
       const U32 active_tok =
           snapshot.active_kv_tokens ? snapshot.active_kv_tokens
                                     : snapshot.position;
@@ -23247,7 +23422,8 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
           p.page_pool->shared_allocator() == src.page_pool->shared_allocator()) {
         p.page_pool->install_shared_prefix(
             active_tok, src_pages, snapshot.position, mark_pinned,
-            snapshot.kv_page_rope_positions, snapshot.kv_l1_parked_pages);
+            snapshot.kv_page_rope_positions, snapshot.kv_l1_parked_pages,
+            snapshot.dense_history);
       } else {
         p.page_pool->reset();
         static_cast<void>(p.page_pool->begin_append(active_tok));
@@ -23287,10 +23463,11 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
         }
 
         if (mark_pinned || !snapshot.kv_page_rope_positions.empty() ||
-            active_tok != snapshot.position || !dst_parked.empty()) {
+            active_tok != snapshot.position || !dst_parked.empty() ||
+            !snapshot.dense_history) {
           p.page_pool->install_shared_prefix(
               active_tok, dst_pages, snapshot.position, mark_pinned,
-              snapshot.kv_page_rope_positions, dst_parked);
+              snapshot.kv_page_rope_positions, dst_parked, snapshot.dense_history);
           for (U32 s : alloc_parked_slots) {
             p.page_pool->release_page(s);
           }
@@ -23379,23 +23556,26 @@ void QwenForward::release_uma(QwenUmaContinuation &snapshot) {
   if (snapshot.owner_id != p.owner_id)
     throw std::invalid_argument(
         "Qwen UMA continuation belongs to another owner");
+  UmaCheckpointPhaseTrace trace(p.owner_id, snapshot.position,
+                                snapshot.slab_bytes);
   if (snapshot.kv_lease) {
     if (!p.page_pool)
       throw std::logic_error(
           "Qwen UMA continuation belongs to a different owner");
     p.page_pool->release_prefix(snapshot.kv_lease);
-    p.lease_pages_.erase(snapshot.kv_lease);
-    p.lease_parked_.erase(snapshot.kv_lease);
+    trace.finish("retire_kv_page_refs");
     snapshot.kv_lease = 0;
   }
   if (snapshot.uma_epoch_id) {
     p.uma_live_epochs_.erase(snapshot.uma_epoch_id);
     snapshot.uma_epoch_id = 0;
   }
+  trace.finish("retire_kv_lease");
   if (snapshot.uma_slab) {
     p.uma_pool_shared()->recycle(std::move(snapshot.uma_slab));
     snapshot.uma_slab.reset();
   }
+  trace.finish("retire_slab_recycle");
   snapshot.kv_pages.clear();
   snapshot.kv_page_rope_positions.clear();
   snapshot.kv_l1_parked_pages.clear();
@@ -23407,6 +23587,7 @@ void QwenForward::release_uma(QwenUmaContinuation &snapshot) {
   snapshot.feature_bytes = 0;
   snapshot.slab_bytes = 0;
   snapshot.accounted_bytes = 0;
+  trace.finish("retire_metadata");
 }
 
 void QwenForward::trim_uma_checkpoint_pool(
@@ -23438,7 +23619,7 @@ QwenForward::shrink_kv_pool_when_idle(std::uint32_t standby_pages) {
     return freed_bytes;
   if (p.next_position != 0U || p.pending_verify != 0U ||
       p.ar_in_flight_count_ != 0U || p.prefill_in_flight_count_ != 0U ||
-      !p.lease_pages_.empty() || !p.lease_parked_.empty()) {
+      p.page_pool->has_prefix_leases()) {
     return freed_bytes;
   }
   if (p.page_pool->free_pages() != p.page_pool->physical_pages()) {
@@ -23451,8 +23632,8 @@ QwenForward::shrink_kv_pool_when_idle(std::uint32_t standby_pages) {
         continue;
       if (sec->next_position != 0U || sec->pending_verify != 0U ||
           sec->ar_in_flight_count_ != 0U ||
-          sec->prefill_in_flight_count_ != 0U || !sec->lease_pages_.empty() ||
-          !sec->lease_parked_.empty()) {
+          sec->prefill_in_flight_count_ != 0U ||
+          (sec->page_pool && sec->page_pool->has_prefix_leases())) {
         return freed_bytes;
       }
     }
@@ -25541,7 +25722,7 @@ void QwenForward::restore_from_cold_session_blobs(
     U32 logical_position, U32 active_kv_tokens, U32 kv_page_count,
     U64 kv_page_bytes_in, std::span<const std::byte> kv_pages_blob,
     std::span<const std::byte> uma_slab_blob,
-    std::span<const U32> kv_page_rope_positions) {
+    std::span<const U32> kv_page_rope_positions, bool dense_history) {
   auto &p = *impl_;
   p.ensure_kv_awake();
   p.require_no_async_in_flight("restore_from_cold_session_blobs");
@@ -25609,7 +25790,7 @@ void QwenForward::restore_from_cold_session_blobs(
       }
       p.page_pool->install_shared_prefix(active_kv_tokens, alloc_slots,
                                          logical_position, false,
-                                         kv_page_rope_positions);
+                                         kv_page_rope_positions, {}, dense_history);
       // install_shared_prefix added its own reference to each slot; release our
       // temporary allocation ref so refcount equals 1.
       for (U32 s : alloc_slots) {

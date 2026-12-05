@@ -132,6 +132,8 @@ public:
   [[nodiscard]] std::uint32_t active_pages() const noexcept;
   [[nodiscard]] std::uint32_t capacity_tokens() const noexcept;
   [[nodiscard]] bool has_evicted_history() const noexcept;
+  // Provenance retained by an in-memory lease, even after all pages are recalled.
+  [[nodiscard]] bool dense_history() const noexcept;
   [[nodiscard]] std::uint32_t logical_pages() const;
   [[nodiscard]] std::uint32_t logical_max_pages() const noexcept;
   [[nodiscard]] std::uint32_t physical_pages() const;
@@ -177,6 +179,12 @@ public:
       std::uint32_t protect_sink_pages = 0,
       std::uint32_t protect_reserve_tokens = 0);
 
+  struct Residency {
+    std::uint32_t active_pages = 0;
+    std::uint32_t parked_pages = 0;
+  };
+  // Committed counts can be sampled without accessing the owner-only page map.
+  [[nodiscard]] Residency residency() const noexcept;
   [[nodiscard]] std::uint32_t l1_parked_pages() const noexcept;
   [[nodiscard]] std::span<const KvParkedPage>
   parked_page_entries() const noexcept;
@@ -230,12 +238,21 @@ public:
   [[nodiscard]] std::uint32_t flush_dirty_summaries(bool full_pages_only = true);
 
   [[nodiscard]] std::uint64_t retain_prefix();
+  // Owner-only view. Valid until this lease is released or the pool is destroyed.
+  [[nodiscard]] std::optional<std::span<const std::uint32_t>>
+  prefix_lease_pages(std::uint64_t lease) const noexcept;
+  [[nodiscard]] bool has_prefix_leases() const noexcept;
+  [[nodiscard]] std::size_t prefix_lease_count() const noexcept;
+  [[nodiscard]] std::size_t spare_prefix_lease_count() const noexcept;
+  // Owner-only, before serving requests. Returns reserved vector bytes.
+  std::size_t prime_prefix_lease_storage(std::size_t max_nodes = 48U);
   void restore_prefix(std::uint64_t lease);
   void release_prefix(std::uint64_t lease);
 
   // Direct physical-page COW reference counting for cross-slot SharedPrefixCache.
   void retain_page(std::uint32_t physical_slot);
-  void release_page(std::uint32_t physical_slot);
+  // Returns true only when this release made the physical page reusable.
+  bool release_page(std::uint32_t physical_slot);
   [[nodiscard]] std::uint32_t ref_count(std::uint32_t physical_slot) const;
   [[nodiscard]] std::optional<KvPageCopy>
   cow_page_if_shared(std::uint32_t logical_page);
@@ -245,7 +262,8 @@ public:
       std::optional<std::uint32_t> logical_rope_tokens = std::nullopt,
       bool mark_pinned = false,
       std::span<const std::uint32_t> page_rope_positions = {},
-      std::span<const KvParkedPage> l1_parked_pages = {});
+      std::span<const KvParkedPage> l1_parked_pages = {},
+      bool dense_history = true);
 
 private:
   class Impl;

@@ -177,6 +177,12 @@ void UmaMemoryArbiter::release_transient_pinned(std::uint64_t bytes) noexcept {
 }
 
 UmaMemorySnapshot UmaMemoryArbiter::snapshot() const noexcept {
+  return snapshot_with_transient(
+      transient_pinned_bytes_.load(std::memory_order_acquire));
+}
+
+UmaMemorySnapshot UmaMemoryArbiter::snapshot_with_transient(
+    std::uint64_t transient) const noexcept {
   std::vector<std::shared_ptr<const ClientEntry>> local_clients;
   {
     std::scoped_lock lock(mu_);
@@ -186,8 +192,7 @@ UmaMemorySnapshot UmaMemoryArbiter::snapshot() const noexcept {
     }
   }
 
-  std::uint64_t pinned =
-      transient_pinned_bytes_.load(std::memory_order_acquire);
+  std::uint64_t pinned = transient;
   std::uint64_t warm = 0ULL;
   for (const auto &c : local_clients) {
     if (c->callbacks.pinned_bytes) {
@@ -347,13 +352,21 @@ UmaMemoryArbiter::reserve_pinned(std::uint64_t bytes,
     }
   }
 
-  if (snap.pinned_bytes > snap.effective_budget_bytes ||
-      bytes > snap.effective_budget_bytes - snap.pinned_bytes) {
-    return PinnedReservation{};
+  // Reclaim callbacks have completed. Only the reservation CAS must be
+  // serialized against other grants and releases.
+  auto transient = transient_pinned_bytes_.load(std::memory_order_acquire);
+  for (;;) {
+    snap = snapshot_with_transient(transient);
+    if (snap.pinned_bytes > snap.effective_budget_bytes ||
+        bytes > snap.effective_budget_bytes - snap.pinned_bytes) {
+      return PinnedReservation{};
+    }
+    if (transient_pinned_bytes_.compare_exchange_weak(
+            transient, transient + bytes, std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+      return PinnedReservation(this, bytes, true);
+    }
   }
-
-  transient_pinned_bytes_.fetch_add(bytes, std::memory_order_acq_rel);
-  return PinnedReservation(this, bytes, true);
 }
 
 std::uint64_t

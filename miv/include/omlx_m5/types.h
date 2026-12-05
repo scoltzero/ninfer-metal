@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -473,6 +475,31 @@ struct SubmitRequest {
   std::optional<PromptLookupMode> prompt_lookup;
 };
 
+struct DraftPositionStats {
+  // A rejected proposal ends the licensed chain. Later positions still count
+  // toward offered width, but are not individual rejection observations.
+  std::array<std::uint64_t, kMaxDFlash2DraftTokens> offered{};
+  std::array<std::uint64_t, kMaxDFlash2DraftTokens> reached{};
+  std::array<std::uint64_t, kMaxDFlash2DraftTokens> accepted{};
+  std::uint64_t excluded_rounds = 0;
+
+  void observe(std::size_t proposals, std::size_t accepted_prefix,
+               bool used_correction, bool eligible) noexcept {
+    if (proposals == 0)
+      return;
+    if (!eligible || proposals > offered.size() || accepted_prefix > proposals ||
+        (accepted_prefix < proposals) != used_correction) {
+      ++excluded_rounds;
+      return;
+    }
+    for (std::size_t j = 0; j < proposals; ++j) {
+      ++offered[j];
+      reached[j] += j <= accepted_prefix;
+      accepted[j] += j < accepted_prefix;
+    }
+  }
+};
+
 struct RequestStats {
   std::uint64_t prefix_restored_tokens = 0;
   std::uint64_t spec_rounds = 0;
@@ -484,6 +511,25 @@ struct RequestStats {
       PrefixCheckpointKind::SessionAnchor;
   std::int32_t slot_id = -1;
   double prefill_tps = 0.0;
+  std::uint64_t prefill_computed_tokens = 0;
+  std::uint64_t draft_proposed = 0;
+  std::uint64_t draft_accepted = 0;
+  std::uint64_t draft_committed = 0;
+  std::uint32_t draft_first_projected = 0;
+  std::uint32_t draft_first_reused = 0;
+  std::uint32_t max_verify_rows = 0;
+  std::uint64_t packed_verify_rounds = 0;
+  std::uint64_t grouped_verify_rounds = 0;
+  std::uint64_t async_commits = 0;
+  double speculative_wall_ms = 0.0;
+  double draft_wall_ms = 0.0;
+  double verify_wall_ms = 0.0;
+  double selector_wall_ms = 0.0;
+  double replay_wall_ms = 0.0;
+  DraftPositionStats draft_positions;
+  DraftPositionStats first_draft_positions;
+  DraftPositionStats thinking_draft_positions;
+  double prefix_payload_cpu_ms = 0.0;
 };
 
 struct TokenEvent {
@@ -646,6 +692,7 @@ struct StatsReport {
   std::uint64_t kv_active_pages = 0;
   std::uint64_t kv_evicted_pages_total = 0;
   std::uint64_t kvmem_offloaded_bytes = 0;
+  std::uint64_t kvmem_written_bytes_total = 0;
   std::uint64_t kvmem_recalled_pages_total = 0;
   std::uint64_t kvmem_session_restores_total = 0;
 
@@ -766,6 +813,11 @@ inline void append_kv_accel_execution_identity_fields(
                              std::to_string(options.actkv_sink_pages));
     execution_fields.emplace("actkv_adaptive_budget",
                              options.actkv_adaptive_budget ? "1" : "0");
+    execution_fields.emplace("actkv_lrfu_decay",
+                             std::to_string(std::bit_cast<std::uint32_t>(
+                                 options.actkv_lrfu_decay)));
+    execution_fields.emplace("kvmem_recall_top_pages",
+                             std::to_string(options.kvmem_recall_top_pages));
   }
 }
 

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -862,6 +863,7 @@ void test_stage2_l1_uma_parked_and_uma_memory_arbiter(const MetalContext &ctx) {
                                                       /*reserve_tokens=*/128U);
   expect(demoted.evicted_page_count == 4U, "L1 demote evicted 4 pages");
   expect(pool.l1_parked_pages() == 4U, "4 pages parked in L1");
+  expect(!pool.dense_history(), "demotion invalidates dense history");
   expect(pool.free_pages() == free_before,
          "L0->L1 demotion retains physical refs (0 free_pages change)");
   expect(pool.ref_count(slot_p2) == 1U && pool.ref_count(slot_p4) == 1U &&
@@ -930,11 +932,73 @@ void test_stage2_l1_uma_parked_and_uma_memory_arbiter(const MetalContext &ctx) {
   expect(mgr.transition_l1_to_l2(coldest[0].meta.original_rope_pos, mock_l2),
          "transition_l1_to_l2 updated backing handle cleanly");
   for (const auto &c : coldest) {
-    pool.release_page(c.physical_slot);
+    expect(!pool.release_page(c.physical_slot),
+           "a cold page with a retained prefix lease is not free yet");
   }
+  const auto residency = pool.residency();
+  expect(residency.active_pages == 8U && residency.parked_pages == 1U,
+         "committed L0/L1 counts follow promote and detach");
   pool.release_prefix(lease);
   expect(pool.free_pages() == free_before + 2U,
          "releasing 2 L1->L2 pages + lease freed exactly 2 physical slots");
+
+  ColdKvPageSummary replacement;
+  replacement.original_rope_pos = 256U;
+  replacement.token_count = 64U;
+  replacement.is_l1_parked = true;
+  replacement.l1_physical_slot = slot_p4;
+  mgr.restore_evicted_summaries(std::span(&replacement, 1));
+  const auto *restored =
+      mgr.find_cached_full_page_summary(256U, RopeScalingMode::off, 1.0);
+  expect(restored != nullptr && restored->subband_minmax_f16.empty(),
+         "snapshot restore must not inherit a prior history's page summary");
+
+  KvPagePool proof(ctx, 512, 64, 8, KvStorageFormat::Affine4Group128);
+  const auto primed_bytes = proof.prime_prefix_lease_storage();
+  expect(primed_bytes > 0U && !proof.has_prefix_leases() &&
+             proof.free_pages() == proof.physical_pages(),
+         "priming metadata must not retain any physical pages");
+  expect(proof.prime_prefix_lease_storage() == primed_bytes,
+         "repeated priming must preserve the metadata capacity bound");
+  append_tokens(proof, 192U);
+  const auto dense_lease = proof.retain_prefix();
+  const std::array<std::uint32_t, 2> keep{0U, 2U};
+  expect(proof.demote_active_pages_to_l1(keep).evicted_page_count == 1U,
+         "one middle page has been demoted");
+  const std::array<std::uint32_t, 1> recall{64U};
+  expect(proof.promote_l1_pages_to_l0(recall, 0U) == 1U &&
+             proof.active_kv_tokens() == proof.logical_rope_tokens() &&
+             !proof.dense_history(),
+         "recall does not restore the dense provenance of a history");
+  proof.restore_prefix(dense_lease);
+  expect(proof.dense_history(), "restoring a dense lease restores its proof");
+  proof.release_prefix(dense_lease);
+  expect(!proof.has_prefix_leases() && !proof.prefix_lease_pages(dense_lease),
+         "retired lease storage owns no live page view");
+  expect(proof.demote_active_pages_to_l1(keep).evicted_page_count == 1U,
+         "reused lease test parks the middle page");
+  const auto parked_slot = proof.parked_page_entries().front().physical_slot;
+  const auto parked_refs = proof.ref_count(parked_slot);
+  const auto recycled_lease = proof.retain_prefix();
+  const auto recycled_pages = proof.prefix_lease_pages(recycled_lease);
+  expect(recycled_lease != dense_lease &&
+             proof.has_prefix_leases() && recycled_pages &&
+             recycled_pages->size() == proof.active_pages() &&
+             proof.ref_count(parked_slot) == parked_refs + 1U,
+         "recycled storage receives a new ID and owns only the new references");
+  bool stale_id_rejected = false;
+  try {
+    proof.restore_prefix(dense_lease);
+  } catch (const std::out_of_range &) {
+    stale_id_rejected = true;
+  }
+  expect(stale_id_rejected, "retired lease ID remains invalid after node reuse");
+  proof.restore_prefix(recycled_lease);
+  expect(!proof.dense_history() && proof.l1_parked_pages() == 1U,
+         "reused storage restores only the new snapshot metadata");
+  proof.release_prefix(recycled_lease);
+  expect(proof.ref_count(parked_slot) == parked_refs,
+         "releasing a recycled lease drops its physical reference exactly once");
 
   // 2) UmaMemoryArbiter 3-ledger accounting, async 85%->75% high-watermark
   //    drain, and cross-model reserve_pinned reclamation.
@@ -997,10 +1061,67 @@ void test_stage2_l1_uma_parked_and_uma_memory_arbiter(const MetalContext &ctx) {
   arbiter.unregister_client(cid_b);
 }
 
+void test_concurrent_residency_snapshot(const MetalContext &ctx) {
+  KvPagePool pool(ctx, 512, 64, 8, KvStorageFormat::Affine4Group128);
+  append_tokens(pool, 192U);
+  const std::array<std::uint32_t, 2> keep{0U, 2U};
+  const std::array<std::uint32_t, 1> recall{64U};
+  std::barrier<> start(2);
+  std::atomic<bool> consistent{true};
+  std::jthread observer([&](std::stop_token stop) {
+    start.arrive_and_wait();
+    while (!stop.stop_requested()) {
+      const auto snapshot = pool.residency();
+      if (snapshot.active_pages + snapshot.parked_pages != 3U)
+        consistent.store(false, std::memory_order_relaxed);
+    }
+  });
+  start.arrive_and_wait();
+  for (unsigned i = 0; i < 100U; ++i) {
+    expect(pool.demote_active_pages_to_l1(keep).evicted_page_count == 1U,
+           "transition to parked residency");
+    expect(pool.promote_l1_pages_to_l0(recall, 0U) == 1U,
+           "transition to active residency");
+  }
+  observer.request_stop();
+  observer.join();
+  expect(consistent.load(), "concurrent reader observed a torn tier transition");
+}
+
+void test_concurrent_pinned_reservations() {
+  constexpr std::uint64_t kMiB = 1ULL << 20;
+  UmaMemoryArbiter arbiter(100ULL * kMiB);
+  std::barrier<> both_reading(2);
+  std::atomic<unsigned> reads{0};
+  const auto client = arbiter.register_client(
+      "fixture", UmaMemoryClientCallbacks{
+                     .pinned_bytes = [&] {
+                       if (reads.fetch_add(1) < 2U)
+                         both_reading.arrive_and_wait();
+                       return 40ULL * kMiB;
+                     },
+                     .warm_bytes = {},
+                     .reclaim_warm_bytes = {}});
+  std::array<UmaMemoryArbiter::PinnedReservation, 2> reservations;
+  std::jthread first([&] { reservations[0] = arbiter.reserve_pinned(40ULL * kMiB); });
+  std::jthread second([&] { reservations[1] = arbiter.reserve_pinned(40ULL * kMiB); });
+  first.join();
+  second.join();
+  expect(bool(reservations[0]) != bool(reservations[1]),
+         "concurrent reservations cannot spend the same headroom");
+  expect(arbiter.snapshot().pinned_bytes == 80ULL * kMiB,
+         "only the granted reservation is accounted");
+  for (auto &reservation : reservations)
+    reservation.release();
+  arbiter.unregister_client(client);
+  expect(arbiter.snapshot().pinned_bytes == 0, "reservation and client fully released");
+}
+
 } // namespace
 
 int main() {
   try {
+    test_concurrent_pinned_reservations();
     auto ctx = MetalContext::create();
     test_decoupled_compaction_and_tail_invariance(ctx, KvStorageFormat::BFloat16);
     test_decoupled_compaction_and_tail_invariance(
@@ -1011,6 +1132,7 @@ int main() {
     test_streaming_lrfu_no_seniority_wall(ctx);
     test_quest_perdim_sparse_head_multi_needle_recall(ctx);
     test_stage2_l1_uma_parked_and_uma_memory_arbiter(ctx);
+    test_concurrent_residency_snapshot(ctx);
     std::cout << "test_kv_page_pool_actkv passed\n";
     return 0;
   } catch (const std::exception &ex) {

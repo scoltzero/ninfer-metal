@@ -189,6 +189,7 @@ public:
   }
 
   [[nodiscard]] std::size_t max_penalty_tokens() const { return window_; }
+  [[nodiscard]] bool in_thinking() const noexcept { return thinking_open_; }
 
   // Returns true if this request may require penalty adjustment, grammar
   // bitmask intervention, or a forced thinking close within the next

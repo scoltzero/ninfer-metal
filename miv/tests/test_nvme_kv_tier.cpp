@@ -101,6 +101,16 @@ void test_page_block_roundtrip_and_crc() {
       handles.push_back(f.get());
       expect(handles.back().valid(), "async write handle valid");
     }
+    NvmePreframedPageBuffer framed(6000U);
+    std::copy(p0.begin(), p0.end(), framed.payload_data());
+    expect(tier.write_preframed_page_block_async(std::move(framed),
+                                                NvmeKvTier::crc32(p0)).get().valid(),
+           "preframed page write handle valid");
+    const auto writes = tier.stats();
+    expect(writes.page_bytes_written == (kAsyncCount + 2ULL) * 8192ULL &&
+               writes.session_bytes_written == 0ULL &&
+               writes.total_bytes_written == writes.page_bytes_written,
+           "page writes count the successful aligned records only");
     std::vector<std::vector<std::byte>> outputs(kAsyncCount,
                                                 std::vector<std::byte>(6000U));
     std::vector<std::future<bool>> r_futs;
@@ -169,6 +179,12 @@ void test_session_checkpoint_roundtrip_and_crc() {
     expect(tier.write_session_async(kSessKey, ckpt).get(),
            "async session write ok");
     expect(tier.has_session(kSessKey), "session indexed");
+    const auto writes = tier.stats();
+    expect(writes.page_bytes_written == 0ULL &&
+               writes.session_bytes_written == writes.session_used_bytes &&
+               writes.total_bytes_written == writes.session_bytes_written &&
+               writes.session_bytes_written > 0ULL,
+           "session write bytes are attributed to the session archive");
 
     const auto restored = tier.read_session_async(kSessKey).get();
     expect(restored.has_value(), "async session read ok");

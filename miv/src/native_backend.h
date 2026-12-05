@@ -31,7 +31,8 @@ public:
   void release_waiting_prefix_lease(std::uint64_t entry_id) noexcept override;
   [[nodiscard]] bool batch_enabled() const override;
   [[nodiscard]] std::vector<std::optional<ExecutionResult>>
-  advance_batch(std::span<BackendTask *const>) override;
+  advance_batch(std::span<BackendTask *const>,
+                const std::function<bool()> &warm_admission_pending = {}) override;
   void populate_stats(StatsReport &stats) const override;
   [[nodiscard]] std::uint64_t resident_memory_bytes() const override;
   [[nodiscard]] TrimCacheReport

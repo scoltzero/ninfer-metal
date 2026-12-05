@@ -158,7 +158,6 @@ public:
                            NvmePageHandle handle);
   bool remove_cold_page(std::uint32_t original_rope_pos);
   bool remove_cold_page_by_slot(std::uint64_t nvme_slot_id);
-  void prune_cold_pages_from(std::uint32_t min_original_rope_pos);
   void clear_cold_pages();
 
   // Persistent full-64-token page summary cache across L0 <-> L1 transitions so

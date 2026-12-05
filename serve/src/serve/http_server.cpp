@@ -37,6 +37,7 @@ extern char **environ;
 #include <cmath>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <exception>
@@ -209,6 +210,17 @@ struct SamplingResolution {
 };
 
 std::uint64_t generate_nonzero_sampling_seed() noexcept {
+  // Isolated A/B replay of the auto-seed execution path.
+  static const std::uint64_t replay_seed = []() noexcept {
+    const char *value = std::getenv("OMLX_M5_TRACE_AUTO_SEED");
+    if (!value || *value < '1' || *value > '9')
+      return 0ULL;
+    char *end = nullptr;
+    const auto parsed = std::strtoull(value, &end, 10);
+    return *end == '\0' ? parsed : 0ULL;
+  }();
+  if (replay_seed != 0ULL)
+    return replay_seed;
   static const std::uint64_t kProcessSalt = []() noexcept {
     std::random_device rd;
     const std::uint64_t hi = static_cast<std::uint64_t>(rd());
@@ -894,10 +906,8 @@ std::string extract_cleaned_system_message_text(const OrderedJson &msg) {
           blk.at("text").is_string() &&
           (!blk.contains("type") || blk.value("type", "") == "text")) {
         const auto &btext = blk.at("text").get_ref<const std::string &>();
-        if (is_billing_header_system_block(btext)) {
-          continue;
-        }
-        const std::string piece = strip_client_budget_markers(btext);
+        const std::string piece =
+            strip_client_budget_markers(strip_leading_billing_header_line(btext));
         if (!piece.empty()) {
           if (!acc.empty()) {
             acc += "\n";
@@ -1164,10 +1174,8 @@ AnthropicConvertedMessages convert_anthropic_messages_to_openai(
         if (blk.value("type", "") == "text" && blk.contains("text") &&
             blk.at("text").is_string()) {
           const auto &raw_text = blk.at("text").get_ref<const std::string &>();
-          if (is_billing_header_system_block(raw_text)) {
-            continue;
-          }
-          const std::string cleaned = strip_client_budget_markers(raw_text);
+          const std::string cleaned = strip_client_budget_markers(
+              strip_leading_billing_header_line(raw_text));
           if (!cleaned.empty()) {
             if (!sys_text.empty()) sys_text += "\n";
             sys_text += cleaned;
@@ -1217,7 +1225,7 @@ AnthropicConvertedMessages convert_anthropic_messages_to_openai(
     std::string text_acc;
     std::string thinking_acc;
     OrderedJson tool_calls = OrderedJson::array();
-    OrderedJson tool_results = OrderedJson::array();
+    OrderedJson tool_result_turns = OrderedJson::array();
     for (const auto &blk : *content_it) {
       if (!blk.is_object()) continue;
       if (has_cache_control_marker(blk)) {
@@ -1244,6 +1252,10 @@ AnthropicConvertedMessages convert_anthropic_messages_to_openai(
             {"function", OrderedJson{{"name", name}, {"arguments", args}}},
         });
       } else if (type == "tool_result") {
+        if (!text_acc.empty()) {
+          tool_result_turns.push_back(
+              OrderedJson{{"role", role}, {"content", std::exchange(text_acc, {})}});
+        }
         std::string result_text;
         if (blk.contains("content")) {
           const auto &rc = blk.at("content");
@@ -1266,7 +1278,7 @@ AnthropicConvertedMessages convert_anthropic_messages_to_openai(
         if (is_error && !result_text.starts_with("[tool_error]")) {
           result_text = "[tool_error] " + result_text;
         }
-        tool_results.push_back(OrderedJson{
+        tool_result_turns.push_back(OrderedJson{
             {"role", "tool"},
             {"tool_call_id", blk.value("tool_use_id", "")},
             {"content", result_text},
@@ -1279,8 +1291,8 @@ AnthropicConvertedMessages convert_anthropic_messages_to_openai(
                 "' is not supported by text-only MIV runtime");
       }
     }
-    if (!tool_results.empty()) {
-      for (auto &tr : tool_results) {
+    if (!tool_result_turns.empty()) {
+      for (auto &tr : tool_result_turns) {
         out.push_back(std::move(tr));
       }
       if (!text_acc.empty()) {
@@ -2647,6 +2659,7 @@ struct ServeHttpServer::Impl {
       model["kv_l1_recalled_pages_total"] = stats.kv_l1_recalled_pages_total;
       model["kv_evicted_pages_total"] = stats.kv_evicted_pages_total;
       model["kvmem_offloaded_bytes"] = stats.kvmem_offloaded_bytes;
+      model["kvmem_written_bytes_total"] = stats.kvmem_written_bytes_total;
       model["kvmem_recalled_pages_total"] = stats.kvmem_recalled_pages_total;
       model["kvmem_session_restores_total"] =
           stats.kvmem_session_restores_total;
@@ -2939,6 +2952,7 @@ struct ServeHttpServer::Impl {
     std::optional<RequestStats> final_stats;
     std::string error_msg;
     bool saw_first_token = false;
+    std::chrono::steady_clock::time_point started_tp{};
     std::chrono::steady_clock::time_point first_token_tp{};
   };
 
@@ -2971,6 +2985,7 @@ struct ServeHttpServer::Impl {
         continue;
       }
       if (ev.kind == EventKind::started) {
+        result.started_tp = std::chrono::steady_clock::now();
         if (ev.request_stats.has_value()) {
           result.started_stats = std::move(ev.request_stats);
         }
@@ -4225,6 +4240,8 @@ struct ServeHttpServer::Impl {
           snap.engine_stats.kv_evicted_pages_total;
       agg.engine_stats.kvmem_offloaded_bytes +=
           snap.engine_stats.kvmem_offloaded_bytes;
+      agg.engine_stats.kvmem_written_bytes_total +=
+          snap.engine_stats.kvmem_written_bytes_total;
       agg.engine_stats.kvmem_recalled_pages_total +=
           snap.engine_stats.kvmem_recalled_pages_total;
       agg.engine_stats.kvmem_session_restores_total +=
@@ -4421,6 +4438,10 @@ struct ServeHttpServer::Impl {
         << "# TYPE ninfer_metal_kvmem_offloaded_bytes gauge\n"
         << "ninfer_metal_kvmem_offloaded_bytes "
         << agg.engine_stats.kvmem_offloaded_bytes << "\n"
+        << "# HELP ninfer_metal_kvmem_written_bytes_total Bytes written by KV page and session archives.\n"
+        << "# TYPE ninfer_metal_kvmem_written_bytes_total counter\n"
+        << "ninfer_metal_kvmem_written_bytes_total "
+        << agg.engine_stats.kvmem_written_bytes_total << "\n"
         << "# HELP ninfer_metal_kvmem_recalled_pages_total Total cold KV pages recalled from NVMe into UMA.\n"
         << "# TYPE ninfer_metal_kvmem_recalled_pages_total counter\n"
         << "ninfer_metal_kvmem_recalled_pages_total "
@@ -4792,6 +4813,8 @@ struct ServeHttpServer::Impl {
     host_->touch_model_activity(target->id);
     const bool caller_explicit_thinking = has_explicit_thinking_config(body);
     const bool caller_explicit_max_tokens = has_explicit_max_tokens_config(body);
+    const bool omitted_temp_candidate = is_omitted_thinking_temperature_candidate(
+        body, target->generation_defaults, target->chat_template.get());
     apply_generation_defaults(body, target->generation_defaults,
                               target->chat_template.get());
     if (!body.contains("messages") || !body.at("messages").is_array() ||
@@ -5029,6 +5052,9 @@ struct ServeHttpServer::Impl {
           body, normalized_msgs, tools, *target, chat_thinking_caps,
           effective_effort, synthesized_budget, max_new_tokens,
           max_tok_res.clamped, sampling.explicit_seed, prompt_plan);
+      apply_default_thinking_temperature_if_active(
+          sampling, omitted_temp_candidate, intent,
+          prompt_plan.prompt_opens_think, thinking_budget);
 
       parser_opts.enable_thinking_split = true;
       parser_opts.initial_in_thinking = prompt_plan.prompt_opens_think;
@@ -5947,6 +5973,7 @@ struct ServeHttpServer::Impl {
     bool stream = false;
     bool caller_explicit_thinking = false;
     bool caller_explicit_max_tokens = false;
+    bool omitted_temp_candidate = false;
     bool tools_enabled = true;
     bool tools_pinned = false;
     StructuredOutputRequest so_req;
@@ -5969,6 +5996,8 @@ struct ServeHttpServer::Impl {
     AnthropicPreparedPlan out;
     out.caller_explicit_thinking = has_explicit_thinking_config(body);
     out.caller_explicit_max_tokens = has_explicit_max_tokens_config(body);
+    out.omitted_temp_candidate = is_omitted_thinking_temperature_candidate(
+        body, target.generation_defaults, target.chat_template.get());
     apply_generation_defaults(body, target.generation_defaults,
                               target.chat_template.get());
     out.stream = parse_stream_flag(body);
@@ -6094,6 +6123,12 @@ struct ServeHttpServer::Impl {
 
   void handle_anthropic_messages(const httplib::Request &req,
                                  httplib::Response &res) {
+    static const bool trace_requests = [] {
+      const char *value = std::getenv("OMLX_M5_TRACE_REQUESTS");
+      return value != nullptr && std::string_view(value) == "1";
+    }();
+    using Clock = std::chrono::steady_clock;
+    const auto request_begin = trace_requests ? Clock::now() : Clock::time_point{};
     OrderedJson body;
     try {
       body = OrderedJson::parse(req.body);
@@ -6186,6 +6221,9 @@ struct ServeHttpServer::Impl {
           prepared.thinking_caps, prepared.effective_effort,
           prepared.synthesized_budget, max_new_tokens, max_tok_res.clamped,
           sampling.explicit_seed, prompt_plan);
+      apply_default_thinking_temperature_if_active(
+          sampling, prepared.omitted_temp_candidate, intent,
+          prompt_plan.prompt_opens_think, thinking_budget);
 
       bool eager_tool = true;
       if (body.contains("eager_input_streaming") &&
@@ -6255,6 +6293,13 @@ struct ServeHttpServer::Impl {
       return;
     }
 
+    const auto submit_begin = trace_requests ? Clock::now() : Clock::time_point{};
+    const auto stream_role = submit_req.stream_role;
+    const char *seed_kind = sampling.explicit_seed ? "explicit"
+                          : sampling.auto_generated_seed ? "auto" : "none";
+    const float effective_temperature = sampling.temperature;
+    const auto sample_top_k = sampling.top_k;
+    const float sample_top_p = sampling.top_p;
     std::shared_ptr<RequestStream> req_stream;
     try {
       req_stream = std::make_shared<RequestStream>(
@@ -6272,6 +6317,7 @@ struct ServeHttpServer::Impl {
       return;
     }
 
+    const auto engine_id = req_stream->request_id();
     if (!stream) {
       OutputParser parser(std::move(parser_opts));
       std::string reasoning_acc;
@@ -6295,6 +6341,30 @@ struct ServeHttpServer::Impl {
             return delta.stopped_by_string;
           });
 
+      if (trace_requests) {
+        const auto &stats = run.final_stats ? run.final_stats : run.started_stats;
+        const auto delta_ms = [](const auto begin, const auto end) {
+          return begin == Clock::time_point{} || end == Clock::time_point{}
+                     ? 0.0 : std::chrono::duration<double, std::milli>(end - begin).count();
+        };
+        std::fprintf(stderr, "miv request_non_stream message=%s engine=%llu "
+                             "role=%u slot=%d prompt=%zu restored=%llu output=%zu "
+                             "prefill_tokens=%llu prefill_tps=%.2f max_m=%u "
+                             "prep_ms=%.3f start_ms=%.3f first_engine_ms=%.3f "
+                             "total_ms=%.3f failed=%d disconnected=%d\n",
+                     message_id.c_str(), static_cast<unsigned long long>(engine_id),
+                     static_cast<unsigned>(stream_role), stats ? stats->slot_id : -1,
+                     prompt_token_count, static_cast<unsigned long long>(
+                         stats ? stats->prefix_restored_tokens : 0),
+                     completion_tokens, static_cast<unsigned long long>(
+                         stats ? stats->prefill_computed_tokens : 0),
+                     stats ? stats->prefill_tps : 0.0, stats ? stats->max_verify_rows : 0U,
+                     delta_ms(request_begin, submit_begin), delta_ms(submit_begin, run.started_tp),
+                     delta_ms(request_begin, run.first_token_tp),
+                     delta_ms(request_begin, Clock::now()),
+                     int(run.status == NonStreamRunStatus::Failed),
+                     int(run.status == NonStreamRunStatus::Disconnected));
+      }
       if (run.status == NonStreamRunStatus::Disconnected) {
         return;
       }
@@ -6383,7 +6453,9 @@ struct ServeHttpServer::Impl {
         [this, tokenizer = std::move(tokenizer),
          parser_opts = std::move(parser_opts),
          prompt_plan = std::move(prompt_plan), message_id, model_name,
-         prompt_token_count, best_effort_json,
+         prompt_token_count, best_effort_json, engine_id, stream_role,
+         seed_kind, effective_temperature, sample_top_k, sample_top_p,
+         request_begin, submit_begin,
          keepalive_mode = config.sse_keepalive_mode](
             httplib::DataSink &sink, StreamGuardContext &guard) mutable {
           OutputParser parser(parser_opts);
@@ -6402,6 +6474,14 @@ struct ServeHttpServer::Impl {
           std::string reasoning_acc;
           std::string content_acc;
           std::vector<ParsedToolCall> tool_calls_acc;
+          Clock::time_point started_at{}, first_engine_token{}, first_content{},
+              second_content{}, last_content{};
+          double longest_content_gap_ms = 0.0;
+          const auto delta_ms = [](auto begin, auto end) {
+            return begin == Clock::time_point{} || end == Clock::time_point{}
+                       ? -1.0
+                       : std::chrono::duration<double, std::milli>(end - begin).count();
+          };
 
           auto ensure_message_start = [&]() -> bool {
             if (message_start_sent) return true;
@@ -6461,6 +6541,20 @@ struct ServeHttpServer::Impl {
           };
 
           auto emit_delta = [&](const OutputDelta &delta) -> bool {
+            if (trace_requests &&
+                (!delta.reasoning.empty() || !delta.content.empty() ||
+                 std::ranges::any_of(delta.tool_arg_deltas, [](const auto &part) {
+                   return !part.partial_json.empty();
+                 }))) {
+              const auto now = Clock::now();
+              if (first_content == Clock::time_point{})
+                first_content = now;
+              else if (second_content == Clock::time_point{})
+                second_content = now;
+              longest_content_gap_ms =
+                  std::max(longest_content_gap_ms, delta_ms(last_content, now));
+              last_content = now;
+            }
             if (!delta.reasoning.empty()) {
               reasoning_acc.append(delta.reasoning);
               if (!ensure_block("thinking")) return false;
@@ -6579,6 +6673,8 @@ struct ServeHttpServer::Impl {
             }
             last_emit = std::chrono::steady_clock::now();
             if (ev.kind == EventKind::started) {
+              if (trace_requests)
+                started_at = Clock::now();
               if (ev.request_stats.has_value()) {
                 started_stats = std::move(ev.request_stats);
               }
@@ -6589,6 +6685,9 @@ struct ServeHttpServer::Impl {
               continue;
             }
             if (ev.kind == EventKind::tokens) {
+              if (trace_requests && first_engine_token == Clock::time_point{} &&
+                  !ev.tokens.empty())
+                first_engine_token = Clock::now();
               if (parser.stopped_by_string()) {
                 continue;
               }
@@ -6685,6 +6784,89 @@ struct ServeHttpServer::Impl {
                 (void)send_anthropic_sse(sink, "message_stop",
                                          {{"type", "message_stop"}});
               }
+            }
+          }
+          if (trace_requests) {
+            const auto &stats = final_stats ? final_stats : started_stats;
+            std::fprintf(stderr,
+                         "miv request message=%s engine=%llu role=%u slot=%d "
+                         "prompt=%zu restored=%llu output=%zu spec_rounds=%llu "
+                         "ar_steps=%llu decode_mode=%s fallback=%s cache_kind=%u "
+                         "prefill_tokens=%llu prefill_tps=%.2f "
+                         "proposed=%llu accepted=%llu committed=%llu "
+                         "first_projected=%u first_reused=%u max_m=%u async_commits=%llu "
+                         "seed_kind=%s temperature=%.6g top_k=%d top_p=%.6g "
+                         "packed_verify=%llu grouped_verify=%llu "
+                         "round_wall_ms=%.3f draft_ms=%.3f verify_ms=%.3f "
+                         "select_ms=%.3f commit_submit_ms=%.3f prep_ms=%.3f start_ms=%.3f "
+                         "first_engine_ms=%.3f first_content_ms=%.3f "
+                         "first_gap_ms=%.3f max_content_gap_ms=%.3f tail_ms=%.3f "
+                         "total_ms=%.3f prefix_payload_cpu_ms=%.3f failed=%d disconnected=%d\n",
+                         message_id.c_str(), static_cast<unsigned long long>(engine_id),
+                         static_cast<unsigned>(stream_role), stats ? stats->slot_id : -1,
+                         prompt_token_count,
+                         static_cast<unsigned long long>(
+                             stats ? stats->prefix_restored_tokens : 0),
+                         completion_tokens,
+                         static_cast<unsigned long long>(stats ? stats->spec_rounds : 0),
+                         static_cast<unsigned long long>(stats ? stats->ar_steps : 0),
+                         (stats && !stats->decode_mode.empty())
+                             ? stats->decode_mode.c_str()
+                             : "ar",
+                         (stats && !stats->fallback_reason.empty())
+                             ? stats->fallback_reason.c_str()
+                             : "none",
+                         static_cast<unsigned>(stats
+                                                   ? stats->matched_checkpoint_kind
+                                                   : omlx::m5::PrefixCheckpointKind::PostDecode),
+                         static_cast<unsigned long long>(
+                             stats ? stats->prefill_computed_tokens : 0),
+                         stats ? stats->prefill_tps : 0.0,
+                         static_cast<unsigned long long>(stats ? stats->draft_proposed : 0),
+                         static_cast<unsigned long long>(stats ? stats->draft_accepted : 0),
+                         static_cast<unsigned long long>(stats ? stats->draft_committed : 0),
+                         stats ? stats->draft_first_projected : 0,
+                         stats ? stats->draft_first_reused : 0,
+                         stats ? stats->max_verify_rows : 0,
+                         static_cast<unsigned long long>(stats ? stats->async_commits : 0),
+                         seed_kind, effective_temperature, sample_top_k, sample_top_p,
+                         static_cast<unsigned long long>(stats ? stats->packed_verify_rounds : 0),
+                         static_cast<unsigned long long>(stats ? stats->grouped_verify_rounds : 0),
+                         stats ? stats->speculative_wall_ms : 0.0,
+                         stats ? stats->draft_wall_ms : 0.0,
+                         stats ? stats->verify_wall_ms : 0.0,
+                         stats ? stats->selector_wall_ms : 0.0,
+                         stats ? stats->replay_wall_ms : 0.0,
+                         delta_ms(request_begin, submit_begin),
+                         delta_ms(submit_begin, started_at),
+                         delta_ms(request_begin, first_engine_token),
+                         delta_ms(request_begin, first_content),
+                         delta_ms(first_content, second_content), longest_content_gap_ms,
+                         delta_ms(last_content, Clock::now()),
+                         delta_ms(request_begin, Clock::now()),
+                         stats ? stats->prefix_payload_cpu_ms : 0.0, int(failed),
+                         int(guard.client_disconnected));
+            if (stats && stats->draft_proposed != 0) {
+              const auto csv = [](const auto &counts) {
+                std::string out;
+                for (const auto value : counts) {
+                  if (!out.empty())
+                    out += ',';
+                  out += std::to_string(value);
+                }
+                return out;
+              };
+              const auto emit = [&](const char *scope, const DraftPositionStats &p) {
+                std::fprintf(stderr,
+                             "miv draft_positions message=%s scope=%s "
+                             "offered=%s reached=%s accepted=%s excluded=%llu\n",
+                             message_id.c_str(), scope, csv(p.offered).c_str(),
+                             csv(p.reached).c_str(), csv(p.accepted).c_str(),
+                             static_cast<unsigned long long>(p.excluded_rounds));
+              };
+              emit("all", stats->draft_positions);
+              emit("first", stats->first_draft_positions);
+              emit("thinking_at_start", stats->thinking_draft_positions);
             }
           }
         });

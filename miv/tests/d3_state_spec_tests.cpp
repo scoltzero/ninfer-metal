@@ -23,6 +23,7 @@
 #include "omlx_m5/dflash2.h"
 #include "omlx_m5/quantization.h"
 #include "omlx_m5/state.h"
+#include "omlx_m5/types.h"
 
 namespace {
 
@@ -30,6 +31,23 @@ void expect(bool condition, const std::string &message) {
   if (!condition) {
     throw std::runtime_error(message);
   }
+}
+
+void test_dflash_position_stats() {
+  omlx::m5::DraftPositionStats stats;
+  stats.observe(5, 2, true, true);
+  stats.observe(3, 3, false, true);
+  stats.observe(5, 0, true, true);
+  stats.observe(5, 2, true, false);
+  stats.observe(4, 1, false, true);
+  stats.observe(0, 0, false, true);
+  expect(stats.offered == decltype(stats.offered){3, 3, 3, 2, 2, 0, 0},
+         "DFlash2 position stats preserve configured proposal width");
+  expect(stats.reached == decltype(stats.reached){3, 2, 2, 0, 0, 0, 0},
+         "DFlash2 rejection censors later positions");
+  expect(stats.accepted == decltype(stats.accepted){2, 2, 1, 0, 0, 0, 0} &&
+             stats.excluded_rounds == 2,
+         "DFlash2 excludes forced, clipped, or inconsistent observations");
 }
 
 bool bitwise_equal(const std::vector<float> &left,
@@ -1120,6 +1138,7 @@ void test_p5a_gdn_verify_t8_mega() {
 
 int main() {
   try {
+    test_dflash_position_stats();
     test_replay_closed_loop();
     test_round_transaction();
     test_dynamic_convolution_and_context();

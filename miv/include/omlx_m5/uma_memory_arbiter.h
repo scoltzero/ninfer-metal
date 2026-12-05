@@ -151,6 +151,8 @@ private:
     UmaMemoryClientCallbacks callbacks;
   };
 
+  [[nodiscard]] UmaMemorySnapshot
+  snapshot_with_transient(std::uint64_t transient) const noexcept;
   void release_transient_pinned(std::uint64_t bytes) noexcept;
   void drain_worker_loop();
 

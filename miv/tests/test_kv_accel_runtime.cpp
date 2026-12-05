@@ -1,4 +1,5 @@
 #include "actkv_manager.h"
+#include "native_request_controls.h"
 #include "nvme_kv_tier.h"
 #include "omlx_m5/artifact.h"
 #include "omlx_m5/dflash2.h"
@@ -62,6 +63,53 @@ using U64 = std::uint64_t;
 void require(bool cond, std::string_view msg) {
   if (!cond) {
     throw std::runtime_error("KV-ACCEL-RUNTIME FAIL: " + std::string(msg));
+  }
+}
+
+void test_thinking_budget_frontier() {
+  for (int budget : {0, 1, 7, 8}) {
+    SubmitRequest request{};
+    request.thinking_budget = ThinkingBudget{
+        .budget = budget,
+        .start_in_thinking = true,
+        .start_token_ids = {3, 4},
+        .end_token_ids = {5, 6},
+        .force_token_ids = {7, 8, 9},
+    };
+    detail::RequestControlState control(request, 64);
+    const auto free_tokens = std::max(0, budget - 1);
+    for (int consumed = 0; consumed <= free_tokens; ++consumed) {
+      auto trial = control;
+      for (std::size_t lookahead = 1; lookahead <= 8; ++lookahead) {
+        require(control.needs_intervention_within(lookahead) ==
+                    (lookahead > std::size_t(free_tokens - consumed)),
+                "thinking boundary must trigger on the first forced token");
+      }
+      for (int i = consumed; i < free_tokens; ++i)
+        trial.accept(10);
+      for (std::uint32_t forced : {7, 8, 9}) {
+        require(trial.forced_token() == forced,
+                "thinking close must emit the exact multi-token correction");
+        trial.accept(11);
+        require(trial.forced_token() == forced,
+                "a rejected proposal may not consume a forced token");
+        trial.accept(static_cast<std::int32_t>(forced));
+      }
+      require(!trial.forced_token(),
+              "completed forced marker must leave thinking");
+      require(control.forced_token().has_value() == (consumed == free_tokens),
+              "speculative trial must not mutate the committed thinking state");
+      if (consumed < free_tokens)
+        control.accept(10);
+    }
+    control.accept(7);
+    control.accept(8);
+    control.accept(9);
+    control.accept(3);
+    require(!control.forced_token(), "an incomplete open marker must not reopen thinking");
+    control.accept(4);
+    require(control.needs_intervention_within(std::size_t(free_tokens + 1)),
+            "split open marker must restore the thinking budget on the next token");
   }
 }
 
@@ -834,6 +882,36 @@ void test_off_mode_zero_regression_and_adapter_binding(
     require_bit_identical(hd0.logits, hd1.logits,
                           "hybrid decode off 0-ULP (" + std::string(kv_dtype) +
                               ")");
+
+    if (kv_dtype == "affine4_g128") {
+      QwenForward secondary(ctx, hybrid.weights, hybrid.catalog, hybrid.config,
+                            kMaxCtx, metallibs, {}, false, true, false,
+                            std::nullopt, false, false, std::nullopt,
+                            LinearNumericPolicy::Legacy,
+                            SamplingContract::LegacyRejectionV1,
+                            AttentionNumericPolicy::Legacy, false, kv_dtype,
+                            &off_hyb, false, 0, nullptr, nullptr, explicit_off);
+      const auto boundary = secondary.memory_plan().workspace_rows;
+      const auto input = make_tokens(boundary + 1U, 49U, 128U);
+      const auto donor_position = off_hyb.position();
+      for (U32 count : {boundary, boundary + 1U}) {
+        base_hyb.reset();
+        secondary.reset();
+        const auto chunk = std::span(input).first(count);
+        (void)base_hyb.run_trunk(prompt);
+        (void)secondary.run_trunk(prompt);
+        const auto work = secondary.run_trunk(chunk);
+        (void)base_hyb.run_trunk(chunk);
+        require(work.tokens == count && secondary.position() == prompt.size() + count &&
+                    off_hyb.position() == donor_position,
+                "secondary prefill must advance its own state across the workspace boundary");
+        const auto ref = base_hyb.run(step1, greedy, /*inspect_tensors=*/true);
+        const auto got = secondary.run(step1, greedy, /*inspect_tensors=*/true);
+        require(cosine_similarity_f32(ref.logits, got.logits) > 0.999 &&
+                    ref.token == got.token,
+                "secondary prefill at workspace rows and workspace rows + 1 must preserve decode");
+      }
+    }
   }
 
   // Execution identity: `off` must NOT change canonical digest; active modes must isolate.
@@ -1196,11 +1274,24 @@ void test_speculative_isolation_dflash2_and_mtp(
   require(df_after.selection.tokens == df_before.selection.tokens,
           "DFlash2 proposals must remain deterministic after main-model KV eviction");
 
+  const U64 restored_epoch = target.feature_epoch() + 1ULL;
+  require(!dflash.try_retain_frontier(249U, 250U, restored_epoch),
+          "a rewind requiring overwritten left-window rows must rebuild");
+  require(dflash.try_retain_frontier(250U, 256U, restored_epoch),
+          "a proven prefix inside the resident ring should be reusable");
+  const auto df_retained = dflash.propose(
+      full_prompt.back(), 256U, 4U,
+      SamplingCouplingKey{.seed = 123U, .temperature = 0.0F});
+  require(df_retained.context_rows_projected == 6U &&
+              df_retained.context_rows_reused > 0U &&
+              df_retained.selection.tokens == df_before.selection.tokens,
+          "LCP rewind reprojects only the delta, with identical draft tokens");
+
   // Epoch change (e.g. cold session restore) MUST reset DFlash2 cleanly.
   dflash.align_after_target_kv_update(target.logical_rope_tokens(),
-                                      target.feature_epoch() + 1ULL);
+                                      restored_epoch + 1ULL);
   require(dflash.cached_context() == 0U &&
-              dflash.target_feature_epoch() == target.feature_epoch() + 1ULL,
+              dflash.target_feature_epoch() == restored_epoch + 1ULL,
           "DFlash2 must reset cleanly on feature_epoch change");
 
   // MTP checkpoint binary serialization / restore roundtrip + corruption guard!
@@ -1399,6 +1490,113 @@ void test_p2_kvmem_session_cold_offload_and_crc_degradation(
   cache.clear_all(program_at);
   cache.detach_nvme_tier();
   nvme.shutdown();
+
+  detail::SharedPrefixCache<std::string> resident(32ULL << 20);
+  fwd.reset();
+  for (U32 off = 0U; off < 128U; off += 64U) {
+    (void)fwd.run(std::span<const U32>(session_a).subspan(off, 64U), greedy);
+  }
+  (void)resident.insert_checkpoint(0U, fwd.execution_identity(), session_a,
+                                  "greedy", 0U, true, true, program_at);
+  const auto first_non_kv_bytes = resident.cached_non_kv_bytes();
+  const auto [pinned_before, warm_before] = resident.split_pinned_and_warm_bytes();
+  require(pinned_before > 0 && pinned_before == resident.cached_bytes() &&
+              warm_before == 0,
+          "pinned-only residency accounting mismatch");
+  (void)fwd.run(probe_tok, greedy);
+  auto extended = session_a;
+  extended.push_back(probe_tok.front());
+  (void)resident.insert_checkpoint(0U, fwd.execution_identity(), extended,
+                                  "greedy", 0U, false, false, program_at);
+  const auto [pinned_bytes, warm_bytes] = resident.split_pinned_and_warm_bytes();
+  require(pinned_bytes == pinned_before && warm_bytes > 0 &&
+              pinned_bytes + warm_bytes == resident.cached_bytes(),
+          "warm checkpoint changed pinned accounting for shared pages");
+  (void)resident.insert_checkpoint(0U, fwd.execution_identity(), extended,
+                                  "greedy", 0U, true, true, program_at);
+  const auto [pinned_upgraded, warm_upgraded] =
+      resident.split_pinned_and_warm_bytes();
+  require(resident.pinned_count() == 2 && warm_upgraded == 0 &&
+              pinned_upgraded == resident.cached_bytes() &&
+              pinned_upgraded > pinned_before,
+          "pinned replacement reused stale residency accounting");
+  const auto upgraded_match =
+      resident.find_best(fwd.execution_identity(), extended,
+                         SamplingContract::LegacyRejectionV1);
+  require(upgraded_match && upgraded_match->exact_prompt &&
+              upgraded_match->matched_tokens == extended.size(),
+          "checkpoint replacement preserved the token sequence after reusing storage");
+  resident.clear_all(program_at);
+  const auto [pinned_after, warm_after] = resident.split_pinned_and_warm_bytes();
+  require(pinned_after == 0 && warm_after == 0,
+          "empty cache retained pinned or warm byte accounting");
+
+  detail::SharedPrefixCache<std::string> tight(pinned_upgraded + 4096U);
+  fwd.reset();
+  for (U32 off = 0U; off < 128U; off += 64U) {
+    (void)fwd.run(std::span<const U32>(session_a).subspan(off, 64U), greedy);
+  }
+  (void)tight.insert_checkpoint(0U, fwd.execution_identity(), session_a,
+                                "greedy", 0U, true, true, program_at);
+  (void)fwd.run(probe_tok, greedy);
+  (void)tight.insert_checkpoint(0U, fwd.execution_identity(), extended,
+                                "greedy", 0U, true, true, program_at);
+  const auto [pinned_after_demotion, warm_after_demotion] =
+      tight.split_pinned_and_warm_bytes();
+  require(tight.pinned_count() == 1 && tight.cached_bytes() == pinned_upgraded &&
+              warm_after_demotion == first_non_kv_bytes &&
+              pinned_after_demotion == pinned_upgraded - first_non_kv_bytes,
+          "demotion must keep pages shared with the protected entry pinned");
+  tight.clear_all(program_at);
+
+  auto shared_tokens =
+      std::make_shared<const std::vector<std::uint32_t>>(extended);
+  const std::weak_ptr<const std::vector<std::uint32_t>> token_lifetime =
+      shared_tokens;
+  (void)resident.insert_checkpoint(
+      0U, fwd.execution_identity(), *shared_tokens, "greedy", 0U,
+      true, false, program_at, nullptr, 0, std::nullopt,
+      PrefixCheckpointKind::SessionAnchor, 0, {}, nullptr, shared_tokens);
+  shared_tokens.reset();
+  require(!token_lifetime.expired(), "live checkpoint must own shared tokens");
+  const auto shared_match =
+      resident.find_best(fwd.execution_identity(), extended,
+                         SamplingContract::LegacyRejectionV1);
+  require(shared_match && shared_match->exact_prompt &&
+              shared_match->matched_tokens == extended.size(),
+          "checkpoint must match the immutable sequence after request retirement");
+  resident.clear_all(program_at);
+  require(token_lifetime.expired(), "cache clear must release shared tokens");
+
+  nvme_cfg.disk_path = (tmp_root / "nvme_online_mirror").string();
+  nvme_cfg.persist_on_shutdown = true;
+  NvmeKvTier mirror_tier(nvme_cfg);
+  detail::SharedPrefixCache<std::string> mirror(32ULL << 20);
+  mirror.attach_nvme_tier(&mirror_tier);
+  fwd.reset();
+  for (U32 off = 0U; off < 128U; off += 64U) {
+    (void)fwd.run(std::span<const U32>(session_a).subspan(off, 64U), greedy);
+  }
+  auto mirror_tokens = std::make_shared<const std::vector<std::uint32_t>>(extended);
+  (void)mirror.insert_checkpoint(
+      0U, fwd.execution_identity(),
+      std::span<const U32>(*mirror_tokens).first(session_a.size()), "greedy", 0U,
+      true, true, program_at, nullptr, 0, std::nullopt,
+      PrefixCheckpointKind::SharedPinned, 0, {}, nullptr, mirror_tokens);
+  mirror_tokens.reset();
+  mirror.flush_cold_writes();
+  const auto mirror_hit = mirror.find_best_cold(
+      fwd.execution_identity(), session_a, SamplingContract::LegacyRejectionV1);
+  require(mirror_hit && mirror_hit->exact_prompt,
+          "online mirror must index only the checkpoint's token prefix");
+  fwd.reset();
+  const auto mirror_restore =
+      mirror.restore_cold_into_slot(mirror_hit->session_key, 0U, program_at, false);
+  require(mirror_restore.restored && mirror_restore.tokens == session_a,
+          "online mirror must restore the shared prefix after request retirement");
+  mirror.clear_all(program_at);
+  mirror.detach_nvme_tier();
+  mirror_tier.shutdown();
 }
 
 // ============================================================================
@@ -2852,6 +3050,8 @@ void test_stage2_uma_arbiter_pressure_l1_to_l2_and_head_dim64_gpu_summaries(
     const StatsReport st1 = eng->stats();
     require(st1.kvmem_offloaded_bytes > 0U,
             "tight UmaMemoryArbiter (>85% high-watermark) failed to offload L1 pages to L2 NVMe");
+    require(st1.kvmem_written_bytes_total >= st1.kvmem_offloaded_bytes,
+            "L2 offload must advance the successful NVMe write counter");
 
     std::vector<std::int32_t> prompt_t2 = prompt_t1;
     prompt_t2.insert(prompt_t2.end(), out_t1.begin(), out_t1.end());
@@ -2882,6 +3082,93 @@ void test_stage2_uma_arbiter_pressure_l1_to_l2_and_head_dim64_gpu_summaries(
     sibling_pin.release();
     eng->shutdown();
   }
+
+  // 3) ActKV-Lite + prefix_cache_nvme_spill boundary & 4-slot constrained pool:
+  //    must write 0 B of L1 KV page blocks (`kvmem_offloaded_bytes == 0`) while
+  //    delivering 4/4 concurrent pinned-prefix requests across 2 waves without
+  //    `KV physical page pool exhausted`.
+  {
+    constexpr U32 kMaxCtx = 1024U;
+    auto hybrid = build_hybrid_gdn_full_attn_model(
+        ctx, tmp_root / "actkv_lite_concur_4slot", kMaxCtx, false);
+
+    LoadOptions opts;
+    opts.model_dir = hybrid.dir.string();
+    opts.max_context = kMaxCtx;
+    opts.max_concurrency = 4;
+    opts.kv_dtype = "affine4_g128";
+    opts.sampling_contract = kDefaultServingSamplingContract;
+    opts.path_overrides["prefix_cache_bytes"] = std::to_string(4ULL << 20);
+    opts.path_overrides["rolling_prefix_cache"] = "on";
+    opts.path_overrides["shared_kv_pool_tokens"] = "1024";
+    opts.prefix_cache_nvme_spill = true;
+    opts.kv_accel_mode = KvAccelMode::actkv_lite;
+    opts.actkv_budget_tokens = 192U;
+    opts.actkv_reserve_tokens = 64U;
+    opts.actkv_sink_pages = 1U;
+    opts.actkv_adaptive_budget = false;
+    opts.kvmem_disk_gb = 0.05;
+    opts.kvmem_disk_path = (tmp_root / "actkv_lite_spill_only").string();
+    opts.path_overrides["artifact"] = hybrid.artifact_path.string();
+    opts.path_overrides["kernel_directory"] = metallibs.string();
+
+    auto eng = Engine::create(opts);
+    for (U32 wave = 0U; wave < 2U; ++wave) {
+      using namespace std::chrono_literals;
+      std::array<U64, 4> ids{};
+      std::array<std::vector<std::int32_t>, 4> outs;
+      std::array<bool, 4> finished{{false, false, false, false}};
+      for (U32 lane = 0U; lane < 4U; ++lane) {
+        const auto raw = make_tokens(512U, 31U + wave * 17U + lane * 7U, 128U);
+        SubmitRequest req;
+        req.prompt_tokens.assign(raw.begin(), raw.end());
+        req.max_new_tokens = 6;
+        req.sampling.temperature = 0.0F;
+        req.sampling.top_k = 1;
+        req.sampling.top_p = 1.0F;
+        req.pin_prefix = true;
+        req.checkpoint_targets.push_back(PrefixCheckpointTarget{
+            .token_offset = 448U,
+            .kind = PrefixCheckpointKind::SharedPinned,
+            .pin = true,
+        });
+        ids[lane] = eng->submit(std::move(req));
+      }
+      U32 done_cnt = 0U;
+      const auto deadline = std::chrono::steady_clock::now() + 30s;
+      while (done_cnt < 4U && std::chrono::steady_clock::now() < deadline) {
+        for (const auto &ev : eng->poll_events(50ms)) {
+          for (U32 lane = 0U; lane < 4U; ++lane) {
+            if (ev.request_id != ids[lane] || finished[lane])
+              continue;
+            if (ev.kind == EventKind::failed || ev.kind == EventKind::aborted) {
+              throw std::runtime_error(
+                  "4-slot constrained ActKV-Lite wave=" + std::to_string(wave) +
+                  " lane=" + std::to_string(lane) + " failed: " + ev.error);
+            }
+            if (!ev.tokens.empty()) {
+              outs[lane].insert(outs[lane].end(), ev.tokens.begin(),
+                                ev.tokens.end());
+            }
+            if (ev.kind == EventKind::finished) {
+              finished[lane] = true;
+              ++done_cnt;
+            }
+          }
+        }
+      }
+      require(done_cnt == 4U,
+              "4-slot constrained ActKV-Lite wave timed out");
+      for (U32 lane = 0U; lane < 4U; ++lane) {
+        require(outs[lane].size() == 6U,
+                "4-slot constrained ActKV-Lite output token count mismatch");
+      }
+    }
+    const StatsReport st = eng->stats();
+    require(st.kvmem_offloaded_bytes == 0U,
+            "actkv_lite must never write L1 KV page blocks to NVMe");
+    eng->shutdown();
+  }
 }
 
 } // namespace
@@ -2899,6 +3186,7 @@ int main(int argc, char **argv) {
     std::filesystem::create_directories(tmp_guard.path);
 
     MetalContext ctx = MetalContext::create();
+    test_thinking_budget_frontier();
     test_off_mode_zero_regression_and_adapter_binding(ctx, metallibs,
                                                       tmp_guard.path);
     test_p1_actkv_lite_hybrid_and_pure_full_attn_gpu(ctx, metallibs,

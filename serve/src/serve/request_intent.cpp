@@ -1,6 +1,7 @@
 #include "serve/request_intent.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace omlx::m5::serve {
 namespace {
@@ -250,6 +251,57 @@ void apply_generation_defaults_ordered(OrderedJson &body,
       }
     }
   }
+}
+
+bool is_omitted_thinking_temperature_candidate(
+    const OrderedJson &raw_body, const nlohmann::json &generation_defaults,
+    const ChatTemplate *chat_template) noexcept {
+  if (!raw_body.is_object()) {
+    return false;
+  }
+  if (const auto it = raw_body.find("temperature");
+      it != raw_body.end() && !it->is_null()) {
+    return false;
+  }
+  if (generation_defaults.is_object()) {
+    if (const auto it = generation_defaults.find("temperature");
+        it != generation_defaults.end() && !it->is_null()) {
+      return false;
+    }
+  }
+  if (chat_template == nullptr) {
+    return false;
+  }
+  const auto &model_defaults =
+      chat_template->metadata().generation_sampling_defaults;
+  if (!model_defaults.is_object()) {
+    return false;
+  }
+  const auto temp_it = model_defaults.find("temperature");
+  if (temp_it == model_defaults.end() || !temp_it->is_number()) {
+    return false;
+  }
+  const double model_temp = temp_it->get<double>();
+  return std::isfinite(model_temp) && model_temp >= (1.0 - 1e-6);
+}
+
+void apply_default_thinking_temperature_if_active(
+    SamplingSpec &sampling, bool omitted_temp_candidate,
+    const RequestIntentProfile &intent, bool prompt_opens_think,
+    const std::optional<ThinkingBudget> &thinking_budget) noexcept {
+  if (!omitted_temp_candidate || intent.suppress_thinking) {
+    return;
+  }
+  if (thinking_budget.has_value() && thinking_budget->budget <= 0) {
+    return;
+  }
+  const bool thinking_active =
+      prompt_opens_think ||
+      (thinking_budget.has_value() && thinking_budget->budget > 0);
+  if (!thinking_active) {
+    return;
+  }
+  sampling.temperature = kDefaultThinkingTemperature;
 }
 
 ThinkingCapabilities

@@ -1480,6 +1480,9 @@ Json test_end_to_end_engine_parity(const std::filesystem::path &qwen_fixtures,
         require(terminal->kind == EventKind::finished && reported_stats &&
                     request_stats.prefix_restored_tokens >= expected_prefix &&
                     request_stats.spec_rounds > 0U &&
+                    request_stats.draft_proposed > 0U &&
+                    request_stats.draft_committed > 0U &&
+                    request_stats.max_verify_rows >= 2U &&
                     request_stats.fallback_reason.empty(),
                 "Cross-slot warm request did not stay on MTP: packed=" +
                     std::to_string(packed) + " trim=" + std::to_string(trim_active_entries) +

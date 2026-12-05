@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -23,7 +24,7 @@ struct TargetGpuVerifyDecision {
 };
 
 struct TargetGpuPendingSelect {
-  std::vector<PositionSamplingRow> rows;
+  std::array<PositionSamplingRow, kMaxVerifyRows> rows{};
   std::uint32_t width = 0;
   std::uint32_t proposal_count = 0;
   bool use_icb = true;
@@ -33,7 +34,7 @@ struct TargetGpuPendingSelect {
 };
 
 struct TargetGpuPreparedSelect {
-  std::vector<PositionSamplingRow> rows;
+  std::array<PositionSamplingRow, kMaxVerifyRows> rows{};
   std::vector<SelectorStep> legacy_proposals;
   GpuSamplingOptions legacy_sampling{};
   std::uint64_t absolute_position = 0;

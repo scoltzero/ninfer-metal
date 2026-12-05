@@ -15,6 +15,7 @@ struct DFlashPreparedProposal {
   const void *execution_profile = nullptr;
   std::uint32_t anchor = 0;
   std::uint32_t context_tokens = 0;
+  std::uint32_t context_projection_begin = 0;
   std::uint32_t draft_tokens = 0;
   std::uint32_t width = 0;
   SamplingCouplingKey sampling;
@@ -77,8 +78,9 @@ public:
   [[nodiscard]] std::uint64_t target_feature_epoch() const noexcept;
   void set_target_feature_ring(std::uint32_t ring_rows);
   [[nodiscard]] std::uint32_t target_feature_ring() const noexcept;
-  void retain_frontier(std::uint32_t frontier_rows,
-                       std::uint64_t epoch) noexcept;
+  [[nodiscard]] bool try_retain_frontier(std::uint32_t common_end,
+                                        std::uint32_t next_context,
+                                        std::uint64_t restored_epoch) noexcept;
   // Synchronizes DFlash2 after target KV compaction / NVMe recall while
   // strictly isolating DFlash2's sliding_window ring buffer from main-model
   // KV eviction (resets only if feature_epoch changed or logical position

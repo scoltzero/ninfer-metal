@@ -3,11 +3,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <functional>
 #include <future>
@@ -37,6 +41,237 @@ namespace omlx::m5::detail {
 
 namespace prefix_detail {
 
+inline bool prefix_trace_enabled() noexcept {
+  static const bool enabled = [] {
+    const char *value = std::getenv("OMLX_M5_TRACE_REQUESTS");
+    return value != nullptr && std::string_view(value) == "1";
+  }();
+  return enabled;
+}
+
+inline bool prefix_lease_trace_enabled() noexcept {
+  static const bool enabled = [] {
+    const char *value = std::getenv("OMLX_M5_TRACE_PREFIX_LEASE_LIFETIME");
+    return value && std::string_view(value) == "1";
+  }();
+  return enabled;
+}
+
+// Opt-in timings include every metadata acquisition, including short lookup
+// and pressure paths that do not take the payload gate.
+class PrefixMetadataMutex {
+public:
+  void lock() {
+    if (!prefix_trace_enabled()) {
+      mutex_.lock();
+      return;
+    }
+    const auto start = Clock::now();
+    mutex_.lock();
+    acquired_ = Clock::now();
+    max_wait_ms_ = std::max(max_wait_ms_, elapsed_ms(start, acquired_));
+  }
+
+  void unlock() {
+    if (!prefix_trace_enabled()) {
+      mutex_.unlock();
+      return;
+    }
+    const double hold_ms = elapsed_ms(acquired_, Clock::now());
+    ++acquisitions_;
+    max_hold_ms_ = std::max(max_hold_ms_, hold_ms);
+    mutex_.unlock();
+    if (hold_ms >= 2.0)
+      std::fprintf(stderr, "miv prefix_metadata_slow hold_ms=%.3f\n", hold_ms);
+  }
+
+  void report_before_teardown() {
+    if (!prefix_trace_enabled())
+      return;
+    std::scoped_lock lock(mutex_);
+    std::fprintf(stderr, "miv prefix_metadata_summary locks=%llu "
+                         "max_wait_ms=%.3f max_hold_ms=%.3f\n",
+                 static_cast<unsigned long long>(acquisitions_),
+                 max_wait_ms_, max_hold_ms_);
+  }
+
+private:
+  using Clock = std::chrono::steady_clock;
+  static double elapsed_ms(Clock::time_point start, Clock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - start).count();
+  }
+
+  std::mutex mutex_;
+  Clock::time_point acquired_{};
+  std::uint64_t acquisitions_ = 0;
+  double max_wait_ms_ = 0.0, max_hold_ms_ = 0.0;
+};
+
+// Only the engine owner may temporarily release metadata while operating on a
+// payload. The second gate excludes UMA eviction of its entries and leases.
+class PayloadLock {
+public:
+  PayloadLock(std::mutex &payload, PrefixMetadataMutex &metadata,
+              const char *operation, std::size_t slot,
+              double *request_payload_cpu_ms = nullptr)
+      : operation_(operation), slot_(slot), payload_(payload),
+        metadata_(metadata, std::defer_lock),
+        request_payload_cpu_ms_(request_payload_cpu_ms) {
+    lock_metadata();
+  }
+
+  ~PayloadLock() { unlock_metadata(); }
+
+  void mark_metadata_stage(const char *stage) noexcept {
+    if (acquired_ == Clock::time_point{} || stage_count_ == stages_.size())
+      return;
+    const auto now = Clock::now();
+    stages_[stage_count_++] = {stage, elapsed_ms(stage_start_, now)};
+    stage_start_ = now;
+  }
+
+  class Unlocked {
+  public:
+    Unlocked(PayloadLock *owner, const char *stage, std::uint64_t bytes = 0)
+        : owner_(owner), stage_(stage), bytes_(bytes) {
+      if (!owner_)
+        return;
+      owner_->unlock_metadata();
+      if (owner_->acquired_ != Clock::time_point{}) {
+        start_ = Clock::now();
+        cpu_start_ms_ = cpu_ms();
+        phase_start_ = start_;
+        phase_cpu_start_ms_ = cpu_start_ms_;
+      }
+    }
+    ~Unlocked() {
+      if (!owner_)
+        return;
+      if (start_ != Clock::time_point{}) {
+        const double cpu_end_ms = cpu_ms();
+        const double cpu_elapsed_ms =
+            cpu_start_ms_ >= 0 && cpu_end_ms >= 0 ? cpu_end_ms - cpu_start_ms_
+                                                   : -1.0;
+        if (cpu_elapsed_ms >= 0.0 && owner_->request_payload_cpu_ms_)
+          *owner_->request_payload_cpu_ms_ += cpu_elapsed_ms;
+        const double wall_ms =
+            std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
+        std::fprintf(stderr, "miv prefix_payload operation=%s stage=%s slot=%zu "
+                             "bytes=%llu cpu_ms=%.3f wall_ms=%.3f\n",
+                     owner_->operation_, stage_, owner_->slot_,
+                     static_cast<unsigned long long>(bytes_), cpu_elapsed_ms,
+                     wall_ms);
+        if (cpu_elapsed_ms >= 15.0) {
+          for (std::size_t i = 0; i < phase_count_; ++i) {
+            const auto &phase = phases_[i];
+            std::fprintf(stderr, "miv prefix_payload_phase operation=%s slot=%zu "
+                                 "phase=%s cpu_ms=%.3f wall_ms=%.3f\n",
+                         owner_->operation_, owner_->slot_, phase.name,
+                         phase.cpu_ms, phase.wall_ms);
+          }
+        }
+      }
+      owner_->lock_metadata();
+    }
+    Unlocked(const Unlocked &) = delete;
+    Unlocked &operator=(const Unlocked &) = delete;
+    void set_bytes(std::uint64_t bytes) { bytes_ = bytes; }
+    void finish_phase(const char *name) noexcept {
+      if (start_ == Clock::time_point{} || phase_count_ == phases_.size())
+        return;
+      const auto now = Clock::now();
+      const double cpu = cpu_ms();
+      phases_[phase_count_++] = {
+          name,
+          cpu >= 0.0 && phase_cpu_start_ms_ >= 0.0
+              ? cpu - phase_cpu_start_ms_
+              : -1.0,
+          std::chrono::duration<double, std::milli>(now - phase_start_).count(),
+      };
+      phase_start_ = now;
+      phase_cpu_start_ms_ = cpu;
+    }
+
+  private:
+    using Clock = std::chrono::steady_clock;
+    static double cpu_ms() {
+      timespec value{};
+      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) != 0)
+        return -1.0;
+      return static_cast<double>(value.tv_sec) * 1e3 +
+             static_cast<double>(value.tv_nsec) * 1e-6;
+    }
+
+    PayloadLock *owner_;
+    const char *stage_;
+    std::uint64_t bytes_;
+    Clock::time_point start_{};
+    double cpu_start_ms_ = -1.0;
+    struct Phase {
+      const char *name = nullptr;
+      double cpu_ms = 0.0;
+      double wall_ms = 0.0;
+    };
+    std::array<Phase, 3> phases_{};
+    std::size_t phase_count_ = 0;
+    Clock::time_point phase_start_{};
+    double phase_cpu_start_ms_ = -1.0;
+  };
+
+private:
+  using Clock = std::chrono::steady_clock;
+
+  static double elapsed_ms(Clock::time_point begin, Clock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - begin).count();
+  }
+
+  void lock_metadata() {
+    const bool trace = prefix_trace_enabled();
+    wait_start_ = trace ? Clock::now() : Clock::time_point{};
+    metadata_.lock();
+    acquired_ = trace ? Clock::now() : Clock::time_point{};
+    stage_start_ = acquired_;
+    stage_count_ = 0;
+  }
+
+  void unlock_metadata() {
+    const auto end = acquired_ == Clock::time_point{} ? acquired_ : Clock::now();
+    metadata_.unlock();
+    if (acquired_ == Clock::time_point{})
+      return;
+    const double held = elapsed_ms(acquired_, end);
+    std::fprintf(stderr, "miv prefix_mutex operation=%s slot=%zu wait_ms=%.3f "
+                         "hold_ms=%.3f\n",
+                 operation_, slot_, elapsed_ms(wait_start_, acquired_), held);
+    if (held >= 2.0) {
+      for (std::size_t i = 0; i < stage_count_; ++i) {
+        std::fprintf(stderr, "miv prefix_metadata_stage operation=%s slot=%zu "
+                             "stage=%s wall_ms=%.3f\n",
+                     operation_, slot_, stages_[i].name, stages_[i].wall_ms);
+      }
+      if (stage_count_ > 0U) {
+        std::fprintf(stderr, "miv prefix_metadata_stage operation=%s slot=%zu "
+                             "stage=after_last_marker wall_ms=%.3f\n",
+                     operation_, slot_, elapsed_ms(stage_start_, end));
+      }
+    }
+  }
+
+  const char *operation_;
+  std::size_t slot_;
+  std::unique_lock<std::mutex> payload_;
+  std::unique_lock<PrefixMetadataMutex> metadata_;
+  double *request_payload_cpu_ms_;
+  Clock::time_point wait_start_{}, acquired_{};
+  struct StageTime {
+    const char *name;
+    double wall_ms;
+  };
+  std::array<StageTime, 6> stages_{};
+  Clock::time_point stage_start_{};
+  std::size_t stage_count_ = 0;
+};
+
 [[nodiscard]] inline std::uint64_t
 fnv1a_tokens(std::span<const std::uint32_t> tokens,
              std::uint64_t seed = 14695981039346656037ULL) noexcept {
@@ -62,6 +297,14 @@ compute_page_hashes(std::span<const std::uint32_t> tokens,
     hashes.push_back(running);
   }
   return hashes;
+}
+
+[[nodiscard]] inline std::uint64_t
+finish_prompt_hash(std::span<const std::uint32_t> tokens,
+                   std::span<const std::uint64_t> page_hashes) noexcept {
+  if (page_hashes.empty())
+    return fnv1a_tokens(tokens);
+  return fnv1a_tokens(tokens.subspan(page_hashes.size() * 64U), page_hashes.back());
 }
 
 [[nodiscard]] inline std::size_t
@@ -187,6 +430,13 @@ public:
     std::uint64_t id = 0;
     std::string identity;
     std::vector<std::uint32_t> tokens;
+    std::shared_ptr<const std::vector<std::uint32_t>> token_owner;
+    std::size_t shared_token_count = 0;
+    [[nodiscard]] std::span<const std::uint32_t> token_span() const noexcept {
+      return token_owner
+                 ? std::span<const std::uint32_t>(*token_owner).first(shared_token_count)
+                 : std::span<const std::uint32_t>(tokens);
+    }
     std::vector<std::uint64_t> page_hashes;
     std::uint64_t prompt_hash = 0;
     std::size_t source_slot = 0;
@@ -225,6 +475,13 @@ public:
     std::uint64_t session_key = 0;
     std::string identity;
     std::vector<std::uint32_t> tokens;
+    std::shared_ptr<const std::vector<std::uint32_t>> token_owner;
+    std::size_t shared_token_count = 0;
+    [[nodiscard]] std::span<const std::uint32_t> token_span() const noexcept {
+      return token_owner
+                 ? std::span<const std::uint32_t>(*token_owner).first(shared_token_count)
+                 : std::span<const std::uint32_t>(tokens);
+    }
     std::vector<std::uint64_t> page_hashes;
     std::uint64_t prompt_hash = 0;
     SamplingKeyType sampled_key{};
@@ -526,7 +783,7 @@ public:
     const std::size_t min_pages = anchor_tok / 64U;
     for (const auto &e : entries_) {
       if (!e.pinned || e.identity != execution_identity ||
-          e.tokens.size() < anchor_tok || e.tokens.size() > prompt.size()) {
+          e.token_span().size() < anchor_tok || e.token_span().size() > prompt.size()) {
         continue;
       }
       if (e.page_hashes.size() >= min_pages &&
@@ -536,13 +793,14 @@ public:
                       page_hashes.begin())) {
         continue;
       }
-      if (std::equal(e.tokens.begin(), e.tokens.end(), prompt.begin())) {
+      if (std::ranges::equal(e.token_span(), prompt.first(e.token_span().size()))) {
         return true;
       }
     }
     for (const auto &c : cold_sessions_) {
+      const auto tokens = c.token_span();
       if (!c.pinned || !cold_identity_matches(c, execution_identity) ||
-          c.tokens.size() < anchor_tok || c.tokens.size() > prompt.size()) {
+          tokens.size() < anchor_tok || tokens.size() > prompt.size()) {
         continue;
       }
       if (c.page_hashes.size() >= min_pages &&
@@ -552,7 +810,7 @@ public:
                       page_hashes.begin())) {
         continue;
       }
-      if (std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin())) {
+      if (std::equal(tokens.begin(), tokens.end(), prompt.begin())) {
         return true;
       }
     }
@@ -730,7 +988,7 @@ public:
         }
         const std::size_t i = idx_it->second;
         const auto &e = entries_[i];
-        const std::size_t len = e.tokens.size();
+        const std::size_t len = e.token_span().size();
         if (len > prompt.size() || e.identity != execution_identity)
           continue;
         if (len == prompt.size() && !e.has_anchor_logits)
@@ -746,7 +1004,7 @@ public:
             (prefer_mtp && has_mtp) ? best_mtp_len : best_any_len;
         if (cur_best_idx != entries_.size() && len < cur_best_len)
           continue;
-        if (!std::equal(e.tokens.begin(), e.tokens.end(), prompt.begin()))
+        if (!std::ranges::equal(e.token_span(), prompt.first(len)))
           continue;
         if (best_any_idx == entries_.size() || len > best_any_len ||
             (len == best_any_len &&
@@ -841,7 +1099,8 @@ public:
         }
         const std::size_t i = idx_it->second;
         const auto &c = cold_sessions_[i];
-        const std::size_t len = c.tokens.size();
+        const auto tokens = c.token_span();
+        const std::size_t len = tokens.size();
         if (len > prompt.size() || !cold_identity_matches(c, execution_identity)) {
           continue;
         }
@@ -851,7 +1110,7 @@ public:
         if (!prefill_checkpoint_compatible(len, prompt.size(), contract)) {
           continue;
         }
-        if (!is_cold_write_in_flight(c.session_key) &&
+        if (is_cold_write_in_flight(c.session_key) ||
             !nvme_tier_->has_session(c.session_key, c.rope_scaling_mode,
                                      c.rope_yarn_factor)) {
           continue;
@@ -866,7 +1125,7 @@ public:
         if (cur_best_idx != cold_sessions_.size() && len < cur_best_len) {
           continue;
         }
-        if (!std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin())) {
+        if (!std::equal(tokens.begin(), tokens.end(), prompt.begin())) {
           continue;
         }
         if (best_any_idx == cold_sessions_.size() || len > best_any_len ||
@@ -918,19 +1177,18 @@ public:
                                     prompt_page_hashes, contract, prefer_mtp);
   }
 
-  // Single-pass pre-match helper used at submit/start time so prompt_u32 and
-  // page_hashes are computed ONCE and moved straight into NativeTask.
+  [[nodiscard]] static PreMatchedPrefix
+  prepare_match(std::span<const std::int32_t> prompt_i32) {
+    PreMatchedPrefix out;
+    out.prompt_u32.assign(prompt_i32.begin(), prompt_i32.end());
+    out.page_hashes = prefix_detail::compute_page_hashes(out.prompt_u32);
+    return out;
+  }
+
   [[nodiscard]] PreMatchedPrefix
-  pre_match(std::string_view execution_identity,
-            std::span<const std::int32_t> prompt_i32,
+  pre_match(std::string_view execution_identity, PreMatchedPrefix out,
             SamplingContract contract, bool prefer_mtp = false,
             bool include_cold = true, bool take_waiting_lease = false) {
-    PreMatchedPrefix out;
-    out.prompt_u32.resize(prompt_i32.size());
-    for (std::size_t i = 0; i < prompt_i32.size(); ++i) {
-      out.prompt_u32[i] = static_cast<std::uint32_t>(prompt_i32[i]);
-    }
-    out.page_hashes = prefix_detail::compute_page_hashes(out.prompt_u32);
     out.hot_match = find_best_prehashed(execution_identity, out.prompt_u32,
                                         out.page_hashes, contract, prefer_mtp);
     if (include_cold && nvme_tier_active()) {
@@ -950,7 +1208,7 @@ public:
 
   // Drains any completed background cold archives back on the engine owner
   // thread, releasing their held QwenUmaContinuation / MtpPrefixCheckpoint leases.
-  void drain_completed_archives() noexcept {
+  void drain_completed_archives(prefix_detail::PayloadLock *cache_lock = nullptr) noexcept {
     std::vector<CompletedArchive> done;
     {
       std::scoped_lock lock(archive_mutex_);
@@ -959,7 +1217,10 @@ public:
       }
       done.swap(completed_archives_);
     }
-    for (auto &item : done) {
+    prefix_detail::PayloadLock::Unlocked unlocked(cache_lock, "archive_release");
+    // Destroy the archive payloads before Unlocked reacquires metadata.
+    auto released = std::move(done);
+    for (auto &item : released) {
       if (item.src_prog != nullptr) {
         if (!item.mirror_retained_kv_pages.empty()) {
           if (auto *pool = item.src_prog->kv_page_pool(); pool != nullptr) {
@@ -1007,8 +1268,9 @@ public:
   ColdRestoreResult restore_cold_into_slot(std::uint64_t session_key,
                                            std::size_t dst_slot,
                                            SlotProgramFn &&program_at,
-                                           bool promote_pinned_to_uma = true) {
-    drain_completed_archives();
+                                           bool promote_pinned_to_uma = true,
+                                           prefix_detail::PayloadLock *cache_lock = nullptr) {
+    drain_completed_archives(cache_lock);
     ColdRestoreResult out{};
     if (!nvme_tier_active()) {
       return out;
@@ -1042,8 +1304,11 @@ public:
 
     const auto expected_rope_mode = meta_ref.rope_scaling_mode;
     const double expected_yarn_factor = meta_ref.rope_yarn_factor;
-    auto data_opt = nvme_tier_->read_session(session_key, expected_rope_mode,
-                                             expected_yarn_factor);
+    auto data_opt = [&] {
+      prefix_detail::PayloadLock::Unlocked unlocked(cache_lock, "cold_read");
+      return nvme_tier_->read_session(session_key, expected_rope_mode,
+                                     expected_yarn_factor);
+    }();
     if (!data_opt.has_value()) {
       erase_cold_session_at(cold_idx);
       return out;
@@ -1056,7 +1321,7 @@ public:
          data.execution_identity == it.compat_identity) ||
         (!nvme_compat_identity_.empty() &&
          data.execution_identity == nvme_compat_identity_);
-    if (!id_ok || data.prompt_tokens != it.tokens ||
+    if (!id_ok || !std::ranges::equal(data.prompt_tokens, it.token_span()) ||
         data.rope_scaling_mode != it.rope_scaling_mode ||
         std::abs(data.rope_yarn_factor - it.rope_yarn_factor) > 1e-6) {
       erase_cold_session_at(cold_idx);
@@ -1082,10 +1347,14 @@ public:
           data.logical_rope_tokens ? data.logical_rope_tokens : data.position;
       const std::uint32_t active_tok =
           data.active_kv_tokens ? data.active_kv_tokens : logical_pos;
+      prefix_detail::PayloadLock::Unlocked unlocked(
+          cache_lock, "cold_restore", data.gdn_uma_slab_span().size_bytes());
       dst_prog.restore_from_cold_session_blobs(
           logical_pos, active_tok, data.kv_page_count, data.kv_page_bytes,
           data.kv_pages_span(), data.gdn_uma_slab_span(),
-          data.kv_page_rope_positions);
+          data.kv_page_rope_positions,
+          dense_archive_history(data.user_metadata).value_or(
+              !dst_prog.kv_accel_resolution().p1_actkv_enabled));
     } catch (...) {
       return out;
     }
@@ -1095,7 +1364,7 @@ public:
     ++cold_session_restores_total_;
     ++hit_telemetry_.nvme_cold_hits;
     out.restored = true;
-    out.tokens = entry_mut.tokens;
+    out.tokens = std::move(data.prompt_tokens);
     out.last_logits = std::move(data.anchor_logits);
     out.sampled_key = entry_mut.sampled_key;
     out.sampled_token = data.sampled_token;
@@ -1105,7 +1374,11 @@ public:
     out.mtp_serialized = std::move(data.mtp_kv_blob);
     out.session_id_hash = entry_mut.session_id_hash;
     out.kind = entry_mut.kind;
-    out.pinned = entry_mut.pinned;
+    const auto *restored_pool = dst_prog.kv_page_pool();
+    out.pinned = entry_mut.pinned &&
+                 (!restored_pool || restored_pool->dense_history());
+    if (!out.pinned && out.kind == PrefixCheckpointKind::SharedPinned)
+      out.kind = PrefixCheckpointKind::SessionAnchor;
 
     // Warm promotion for SharedPinned cold hits (e.g. System + Tools restored
     // after server restart) so subsequent turns & parallel subagents hit UMA.
@@ -1123,7 +1396,7 @@ public:
             dst_slot, promo_identity, out.tokens, promo_skey, promo_tok,
             /*include_anchor_logits=*/false, /*pin_entry=*/true, program_at,
             &promoted, /*supersede_entry_id=*/0ULL, /*mtp=*/std::nullopt,
-            promo_kind, promo_sid));
+            promo_kind, promo_sid, {}, cache_lock));
         if (promoted && last_inserted_id_ != 0ULL) {
           out.promoted_entry_id = last_inserted_id_;
           ++hit_telemetry_.nvme_cold_promotions;
@@ -1142,6 +1415,8 @@ public:
               pe.accounted_bytes += logits_bytes;
               pe.continuation.accounted_bytes = pe.accounted_bytes;
               total_non_kv_bytes_ += logits_bytes;
+              if (pe.pinned)
+                total_pinned_bytes_ += logits_bytes;
             }
           }
         }
@@ -1160,7 +1435,7 @@ public:
     }
     auto &existing = entries_[*idx_opt];
     if (existing.mtp.has_value() ||
-        std::size_t(mtp.tokens) + 1U != existing.tokens.size() ||
+        std::size_t(mtp.tokens) + 1U != existing.token_span().size() ||
         mtp.kv_allocator_id() == nullptr) {
       return false;
     }
@@ -1179,23 +1454,31 @@ public:
     existing.accounted_bytes += mtp_non_kv + mtp_kv_bytes;
     existing.continuation.accounted_bytes = existing.accounted_bytes;
     total_non_kv_bytes_ += mtp_non_kv;
+    if (existing.pinned)
+      total_pinned_bytes_ += mtp_non_kv;
     retain_page_accounting(existing.mtp->kv_allocator_id(),
-                           existing.mtp->kv_pages, existing.mtp->kv_page_bytes);
+                           existing.mtp->kv_pages, existing.mtp->kv_page_bytes,
+                           existing.pinned);
     return true;
   }
 
   void record_miss(std::span<const std::uint32_t> prompt) {
-    if (budget_bytes_ == 0 || prompt.empty())
-      return;
-    const std::uint64_t h = prefix_detail::fnv1a_tokens(prompt);
-    observe_mattson_stack(h);
-    observe_wakman_ghost_miss(h);
+    if (!prompt.empty())
+      record_miss(prefix_detail::fnv1a_tokens(prompt));
+  }
+
+  void record_miss(std::uint64_t prompt_hash) {
+    if (budget_bytes_ != 0) {
+      observe_mattson_stack(prompt_hash);
+      observe_wakman_ghost_miss(prompt_hash);
+    }
   }
 
   template <class SlotProgramFn>
   Entry &restore_into_slot(std::size_t entry_index, std::size_t dst_slot,
-                           SlotProgramFn &&program_at, bool &out_cross_slot) {
-    drain_completed_archives();
+                           SlotProgramFn &&program_at, bool &out_cross_slot,
+                           prefix_detail::PayloadLock *cache_lock = nullptr) {
+    drain_completed_archives(cache_lock);
     auto &entry = entries_.at(entry_index);
     ++entry.frequency;
     entry.last_access_tick = ++clock_tick_;
@@ -1229,12 +1512,17 @@ public:
         }
       }
     }
-    if (dst_slot == entry.source_slot) {
-      dst_prog.restore_uma(entry.continuation, mark_pinned);
-      out_cross_slot = false;
-    } else {
-      dst_prog.restore_shared_uma(entry.continuation, &src_prog, mark_pinned);
-      out_cross_slot = true;
+    {
+      prefix_detail::PayloadLock::Unlocked unlocked(
+          cache_lock, dst_slot == entry.source_slot ? "hot_restore" : "cross_restore",
+          entry.continuation.slab_bytes);
+      if (dst_slot == entry.source_slot) {
+        dst_prog.restore_uma(entry.continuation, mark_pinned);
+        out_cross_slot = false;
+      } else {
+        dst_prog.restore_shared_uma(entry.continuation, &src_prog, mark_pinned);
+        out_cross_slot = true;
+      }
     }
     return entry;
   }
@@ -1246,8 +1534,8 @@ public:
     const std::uint64_t ph = prefix_detail::fnv1a_tokens(prompt);
     for (auto &e : entries_) {
       if (e.has_anchor_logits && e.prompt_hash == ph &&
-          e.tokens.size() == prompt.size() && e.identity == execution_identity &&
-          std::equal(e.tokens.begin(), e.tokens.end(), prompt.begin())) {
+          e.token_span().size() == prompt.size() && e.identity == execution_identity &&
+          std::ranges::equal(e.token_span(), prompt)) {
         e.sampled_key = skey;
         e.sampled_token = sampled_token;
       }
@@ -1264,13 +1552,21 @@ public:
       std::optional<MtpPrefixCheckpoint> mtp = std::nullopt,
       PrefixCheckpointKind kind = PrefixCheckpointKind::SessionAnchor,
       std::uint64_t session_id_hash = 0,
-      std::span<const ColdKvPageSummary> evicted_summaries = {}) {
-    drain_completed_archives();
+      std::span<const ColdKvPageSummary> evicted_summaries = {},
+      prefix_detail::PayloadLock *cache_lock = nullptr,
+      std::shared_ptr<const std::vector<std::uint32_t>> token_owner = {}) {
+    drain_completed_archives(cache_lock);
     last_inserted_id_ = 0;
     if (out_inserted)
       *out_inserted = false;
     if ((!budget_bytes_ && !nvme_tier_active()) || tokens.empty())
       return 0;
+    // Only retain near-full immutable prompts, and charge the full backing
+    // capacity to each checkpoint so the budget remains conservative.
+    if (token_owner &&
+        (tokens.data() != token_owner->data() || tokens.size() > token_owner->size() ||
+         tokens.size() < token_owner->capacity() - token_owner->capacity() / 4U))
+      token_owner.reset();
     if (mtp && (std::size_t(mtp->tokens) + 1U != tokens.size() ||
                 mtp->kv_allocator_id() == nullptr)) {
       throw std::invalid_argument("MTP checkpoint does not match target prefix");
@@ -1283,23 +1579,53 @@ public:
     }
 
     QwenForward &prog = program_at(source_slot);
+    const auto *pool = prog.kv_page_pool();
+    if (pin_entry && pool && !pool->dense_history()) {
+      pin_entry = false;
+      kind = PrefixCheckpointKind::SessionAnchor;
+    }
+    const auto post_decode_reserve =
+        !token_owner && kind == PrefixCheckpointKind::PostDecode &&
+                tokens.size() >= 32U * 1024U &&
+                tokens.size() <= kMaxSpareCheckpointTokens
+            ? kMaxSpareCheckpointTokens : 0U;
     const std::uint64_t logits_bytes =
         include_anchor_logits ? std::uint64_t(prog.vocabulary_size()) * 2ULL
                               : 0ULL;
     const auto mtp_non_kv = mtp ? mtp->non_kv_bytes() : 0ULL;
     const auto mtp_kv_bytes =
         mtp ? std::uint64_t(mtp->kv_pages.size()) * mtp->kv_page_bytes : 0ULL;
+    std::uint64_t summary_bytes = 0, payload_bytes = 0, ph = 0;
+    std::vector<std::uint32_t> current_slots;
+    std::vector<std::uint64_t> page_hashes;
+    {
+      prefix_detail::PayloadLock::Unlocked unlocked(cache_lock, "checkpoint_prepare");
+      if (!pin_entry) {
+        for (const auto &summary : evicted_summaries) {
+          if (summary.has_backing() && summary.original_rope_pos < tokens.size()) {
+            summary_bytes += sizeof(summary) +
+                summary.subband_minmax_f16.size() * sizeof(std::uint16_t) +
+                summary.perdim_scales.size() * sizeof(float) +
+                summary.perdim_kmin_i8.size() + summary.perdim_kmax_i8.size();
+          }
+        }
+      }
+      payload_bytes = prog.non_kv_checkpoint_bytes();
+      if (pool)
+        current_slots = collect_pool_kv_pages(*pool);
+      page_hashes = prefix_detail::compute_page_hashes(tokens);
+      ph = prefix_detail::finish_prompt_hash(tokens, page_hashes);
+    }
     const std::uint64_t non_kv_req =
-        prog.non_kv_checkpoint_bytes() +
-        std::uint64_t(tokens.size()) * sizeof(std::uint32_t) + logits_bytes +
+        payload_bytes + summary_bytes +
+        std::uint64_t(token_owner ? token_owner->capacity()
+                                 : std::max(tokens.size(), post_decode_reserve)) *
+            sizeof(std::uint32_t) + logits_bytes +
         execution_identity.size() + sizeof(Entry) + mtp_non_kv;
     const std::uint64_t kv_page_bytes_all = prog.kv_page_all_layers_bytes();
-    const auto *pool = prog.kv_page_pool();
     const void *alloc_id =
         pool ? static_cast<const void *>(pool->shared_allocator().get())
              : nullptr;
-    const std::vector<std::uint32_t> current_slots =
-        pool ? collect_pool_kv_pages(*pool) : std::vector<std::uint32_t>{};
     const std::uint64_t full_entry_bytes =
         non_kv_req + std::uint64_t(current_slots.size()) * kv_page_bytes_all +
         mtp_kv_bytes;
@@ -1310,14 +1636,13 @@ public:
         Entry direct_cold;
         direct_cold.id = ++next_id_;
         direct_cold.identity = std::string(execution_identity);
-        direct_cold.tokens.assign(tokens.begin(), tokens.end());
-        direct_cold.page_hashes = prefix_detail::compute_page_hashes(tokens);
-        direct_cold.prompt_hash = prefix_detail::fnv1a_tokens(tokens);
+        direct_cold.page_hashes = std::move(page_hashes);
+        direct_cold.prompt_hash = ph;
         direct_cold.source_slot = source_slot;
-        direct_cold.continuation = prog.checkpoint_uma();
+        capture_checkpoint(direct_cold, prog, tokens, {}, include_anchor_logits,
+                           cache_lock, token_owner);
         direct_cold.mtp = std::move(mtp);
         if (include_anchor_logits) {
-          direct_cold.last_logits = prog.read_last_logits_bf16();
           direct_cold.sampled_key = skey;
           direct_cold.sampled_token = sampled_token;
           direct_cold.has_anchor_logits = true;
@@ -1345,15 +1670,21 @@ public:
       return 0;
     }
 
-    const std::uint64_t ph = prefix_detail::fnv1a_tokens(tokens);
     // Replace or upgrade existing identical checkpoint without budget eviction.
     for (std::size_t i = entries_.size(); i-- > 0;) {
       if (entries_[i].prompt_hash == ph &&
-          entries_[i].tokens.size() == tokens.size() &&
+          entries_[i].token_span().size() == tokens.size() &&
           entries_[i].identity == execution_identity &&
-          std::equal(entries_[i].tokens.begin(), entries_[i].tokens.end(),
-                     tokens.begin())) {
-        if (!include_anchor_logits && entries_[i].has_anchor_logits) {
+          std::ranges::equal(entries_[i].token_span(), tokens)) {
+        if (entries_[i].pinned && pool && !pool->dense_history()) {
+          entries_[i].last_access_tick = ++clock_tick_;
+          last_inserted_id_ = entries_[i].id;
+          if (out_inserted)
+            *out_inserted = true;
+          return 0;
+        }
+        if (!include_anchor_logits && entries_[i].has_anchor_logits &&
+            (!pin_entry || entries_[i].continuation.dense_history)) {
           auto &existing = entries_[i];
           if (mtp && !existing.mtp && cached_bytes() <= cap_bytes &&
               mtp_non_kv + marginal_kv_bytes(mtp->kv_allocator_id(),
@@ -1364,12 +1695,14 @@ public:
             existing.accounted_bytes += mtp_non_kv + mtp_kv_bytes;
             existing.continuation.accounted_bytes = existing.accounted_bytes;
             total_non_kv_bytes_ += mtp_non_kv;
+            if (existing.pinned)
+              total_pinned_bytes_ += mtp_non_kv;
             retain_page_accounting(existing.mtp->kv_allocator_id(),
                                    existing.mtp->kv_pages,
-                                   existing.mtp->kv_page_bytes);
+                                   existing.mtp->kv_page_bytes, existing.pinned);
           }
           if (pin_entry) {
-            existing.pinned = true;
+            set_entry_pinned(existing, true);
             existing.kind = PrefixCheckpointKind::SharedPinned;
           } else if (kind != PrefixCheckpointKind::SessionAnchor) {
             existing.kind = kind;
@@ -1390,7 +1723,8 @@ public:
               if ((ins.pinned ||
                    ins.kind == PrefixCheckpointKind::SharedPinned) &&
                   !already_in_cold_sessions(ins)) {
-                mirror_entry_to_nvme_async(ins, program_at(ins.source_slot));
+                mirror_entry_to_nvme_async(ins, program_at(ins.source_slot),
+                                           cache_lock);
               }
             }
           }
@@ -1401,7 +1735,8 @@ public:
         if (entries_[i].waiting_leases > 0U) {
           // Do not destroy an entry actively pinned by queued requests.
           auto &existing = entries_[i];
-          existing.pinned = existing.pinned || pin_entry;
+          set_entry_pinned(existing, existing.pinned ||
+                           (pin_entry && existing.continuation.dense_history));
           if (existing.pinned) {
             existing.kind = PrefixCheckpointKind::SharedPinned;
           }
@@ -1415,7 +1750,7 @@ public:
         if (pin_entry) {
           kind = PrefixCheckpointKind::SharedPinned;
         }
-        release_entry(i, program_at, false, false, true);
+        release_entry(i, program_at, false, false, true, false, cache_lock);
       }
     }
 
@@ -1429,9 +1764,10 @@ public:
         const auto &prev = entries_[*prev_idx];
         if (!prev.pinned && prev.waiting_leases == 0U &&
             prev.identity == execution_identity &&
-            prev.tokens.size() < tokens.size() &&
-            std::equal(prev.tokens.begin(), prev.tokens.end(), tokens.begin())) {
-          release_entry(*prev_idx, program_at, false, false, true);
+            prev.token_span().size() < tokens.size() &&
+            std::ranges::equal(prev.token_span(),
+                               tokens.first(prev.token_span().size()))) {
+          release_entry(*prev_idx, program_at, false, false, true, false, cache_lock);
         }
       }
     } else if (session_id_hash != 0ULL && !pin_entry) {
@@ -1441,7 +1777,7 @@ public:
       // - PreGenHistory: max 2/session (turn_{t-1} + turn_t).
       // - SessionAnchor: max 2/session.
       enforce_per_session_tier_cap(session_id_hash, execution_identity, kind,
-                                   tokens, program_at);
+                                   tokens, page_hashes, program_at, cache_lock);
     }
 
     std::uint64_t evicted = 0;
@@ -1454,7 +1790,7 @@ public:
             : max_unpinned_entries_;
     if (!pin_entry && eff_unpinned_cap > 0U) {
       while (unpinned_count() >= eff_unpinned_cap) {
-        if (!evict_best_victim(program_at, false))
+        if (!evict_best_victim(program_at, false, false, true, cache_lock))
           break;
         ++evicted;
       }
@@ -1470,55 +1806,42 @@ public:
 
     const std::uint32_t free_p = pool ? pool->free_pages() : 0U;
     const std::uint32_t phys_p = pool ? pool->physical_pages() : 0U;
-    const std::uint64_t initial_marginal = marginal_required();
+    std::uint64_t required_bytes = marginal_required();
     const std::uint64_t eff_budget = std::max<std::uint64_t>(
         pin_entry ? cap_bytes : effective_budget_bytes(free_p, phys_p),
-        std::min<std::uint64_t>(cap_bytes, initial_marginal));
-
-    while (!entries_.empty()) {
-      const std::uint64_t req = marginal_required();
-      if (cached_bytes() <= eff_budget && req <= eff_budget - cached_bytes()) {
-        break;
+        std::min(cap_bytes, required_bytes));
+    const auto fits_budget = [&](std::uint64_t budget) {
+      const std::uint64_t used = cached_bytes();
+      return used <= budget && required_bytes <= budget - used;
+    };
+    for (const std::uint64_t budget : {eff_budget, cap_bytes}) {
+      while (!entries_.empty() && !fits_budget(budget)) {
+        if (!evict_best_victim(program_at, false, false, true, cache_lock))
+          break;
+        ++evicted;
+        required_bytes = marginal_required();
       }
-      if (!evict_best_victim(program_at, false))
-        break;
-      ++evicted;
     }
-    while (!entries_.empty()) {
-      const std::uint64_t req = marginal_required();
-      if (cached_bytes() <= cap_bytes && req <= cap_bytes - cached_bytes()) {
-        break;
-      }
-      if (!evict_best_victim(program_at, false))
-        break;
-      ++evicted;
-    }
-    if (cached_bytes() > cap_bytes ||
-        marginal_required() > cap_bytes - cached_bytes()) {
+    if (!fits_budget(cap_bytes)) {
       return evicted;
     }
+    if (cache_lock)
+      cache_lock->mark_metadata_stage("checkpoint_budget");
 
     Entry entry;
     entry.id = ++next_id_;
     entry.identity = std::string(execution_identity);
-    entry.tokens.assign(tokens.begin(), tokens.end());
-    entry.page_hashes = prefix_detail::compute_page_hashes(tokens);
+    entry.page_hashes = std::move(page_hashes);
     entry.prompt_hash = ph;
     entry.source_slot = source_slot;
-    entry.continuation = prog.checkpoint_uma();
-    if (!pin_entry && !evicted_summaries.empty()) {
-      entry.continuation.kv_evicted_summaries.reserve(
-          evicted_summaries.size());
-      for (const auto &s : evicted_summaries) {
-        if (s.has_backing() && s.original_rope_pos < tokens.size()) {
-          entry.continuation.kv_evicted_summaries.push_back(s);
-        }
-      }
-    }
+    const auto summaries = pin_entry ? std::span<const ColdKvPageSummary>{}
+                                     : evicted_summaries;
+    capture_checkpoint(entry, prog, tokens, summaries,
+                       include_anchor_logits, cache_lock, token_owner,
+                       post_decode_reserve);
     entry.continuation.accounted_bytes = full_entry_bytes;
     entry.mtp = std::move(mtp);
     if (include_anchor_logits) {
-      entry.last_logits = prog.read_last_logits_bf16();
       entry.sampled_key = skey;
       entry.sampled_token = sampled_token;
       entry.has_anchor_logits = true;
@@ -1539,15 +1862,35 @@ public:
     entry.kind = kind;
     entry.waiting_leases = 0U;
 
+    const auto published_id = entry.id;
+    const auto published_lease = entry.continuation.kv_lease;
+    const bool trace_lease =
+        pool && published_lease && prefix_detail::prefix_lease_trace_enabled();
+    std::size_t hot_leases = 0, pinned_leases = 0;
+    if (trace_lease) {
+      for (const auto &e : entries_) {
+        if (e.source_slot == source_slot && e.continuation.kv_lease) {
+          ++hot_leases;
+          pinned_leases += e.pinned;
+        }
+      }
+    }
+    const auto live_leases = trace_lease ? pool->prefix_lease_count() : 0U;
+    const auto spare_leases = trace_lease ? pool->spare_prefix_lease_count() : 0U;
+
     total_non_kv_bytes_ += entry.non_kv_bytes;
-    const auto cont_kv_pages =
-        collect_continuation_kv_pages(entry.continuation);
-    retain_page_accounting(entry.kv_allocator_id, cont_kv_pages,
-                           entry.kv_page_bytes_all_layers);
+    if (entry.pinned)
+      total_pinned_bytes_ += entry.non_kv_bytes;
+    visit_continuation_kv_pages(entry.continuation, [&](auto pages) {
+      retain_page_accounting(entry.kv_allocator_id, pages,
+                             entry.kv_page_bytes_all_layers, entry.pinned);
+    });
     if (entry.mtp) {
       retain_page_accounting(entry.mtp->kv_allocator_id(), entry.mtp->kv_pages,
-                             entry.mtp->kv_page_bytes);
+                             entry.mtp->kv_page_bytes, entry.pinned);
     }
+    if (cache_lock)
+      cache_lock->mark_metadata_stage("account_checkpoint");
 
     observe_mattson_stack(ph);
     last_inserted_id_ = entry.id;
@@ -1555,9 +1898,13 @@ public:
     entry_index_by_id_[entry.id] = new_idx;
     radix_insert_hot(entry.id, entry.page_hashes);
     entries_.push_back(std::move(entry));
+    if (cache_lock)
+      cache_lock->mark_metadata_stage("publish_checkpoint");
 
     if (pin_entry) {
       enforce_pinned_budget_cap(last_inserted_id_);
+      if (cache_lock)
+        cache_lock->mark_metadata_stage("enforce_pinned_cap");
     }
     if (online_mirror_shared_pinned_ && nvme_tier_active() &&
         nvme_tier_->persists_on_shutdown()) {
@@ -1566,12 +1913,24 @@ public:
         const auto &ins = entries_[*idx];
         if ((ins.pinned || ins.kind == PrefixCheckpointKind::SharedPinned) &&
             !already_in_cold_sessions(ins)) {
-          mirror_entry_to_nvme_async(ins, prog);
+          mirror_entry_to_nvme_async(ins, prog, cache_lock);
+          if (cache_lock)
+            cache_lock->mark_metadata_stage("stage_online_mirror");
         }
       }
     }
     if (out_inserted)
       *out_inserted = true;
+    if (trace_lease) {
+      prefix_detail::PayloadLock::Unlocked unlocked(cache_lock, "lease_trace");
+      std::fprintf(stderr, "miv prefix_lease_publish slot=%zu entry=%llu lease=%llu "
+                           "kind=%u pinned=%d position=%zu live=%zu spare=%zu "
+                           "prior_hot=%zu prior_pinned=%zu\n",
+                   source_slot, static_cast<unsigned long long>(published_id),
+                   static_cast<unsigned long long>(published_lease),
+                   static_cast<unsigned>(kind), int(pin_entry), tokens.size(),
+                   live_leases, spare_leases, hot_leases, pinned_leases);
+    }
     return evicted;
   }
 
@@ -1800,17 +2159,14 @@ public:
     return {evicted, freed_bytes};
   }
 
-  [[nodiscard]] static std::vector<std::uint32_t>
-  collect_continuation_kv_pages(const QwenUmaContinuation &c) {
-    std::vector<std::uint32_t> pages;
-    pages.reserve(c.kv_pages.size() + c.kv_l1_parked_pages.size());
-    pages.insert(pages.end(), c.kv_pages.begin(), c.kv_pages.end());
+  template <class Visit>
+  static void visit_continuation_kv_pages(const QwenUmaContinuation &c,
+                                          Visit &&visit) {
+    visit(std::span<const std::uint32_t>(c.kv_pages));
     for (const auto &p : c.kv_l1_parked_pages) {
-      if (p.physical_slot != KvPagePool::unmapped) {
-        pages.push_back(p.physical_slot);
-      }
+      if (p.physical_slot != KvPagePool::unmapped)
+        visit(std::span<const std::uint32_t>(&p.physical_slot, 1U));
     }
-    return pages;
   }
 
   [[nodiscard]] static std::vector<std::uint32_t>
@@ -1829,9 +2185,10 @@ public:
   // Silently enqueues a background NVMe persistence copy of a hot UMA entry
   // (`SharedPinned` or `PostDecode`) when `nvme_tier_->persists_on_shutdown()`
   // is active, keeping `entry` 100% resident and hot in UMA.
-  void mirror_entry_to_nvme_async(const Entry &entry, QwenForward &src_prog) {
+  void mirror_entry_to_nvme_async(const Entry &entry, QwenForward &src_prog,
+                                  prefix_detail::PayloadLock *cache_lock) {
     if (!nvme_tier_active() || !nvme_tier_->persists_on_shutdown() ||
-        entry.tokens.empty() || entry.continuation.position == 0U) {
+        entry.token_span().empty() || entry.continuation.position == 0U) {
       return;
     }
 
@@ -1839,7 +2196,7 @@ public:
                                     ? entry.identity
                                     : nvme_compat_identity_;
     const std::uint64_t session_key =
-        NvmeKvTier::compute_content_session_key(nvme_id, entry.tokens);
+        NvmeKvTier::compute_content_session_key(nvme_id, entry.token_span());
     if (is_cold_write_in_flight(session_key) || already_in_cold_sessions(entry)) {
       return;
     }
@@ -1849,9 +2206,9 @@ public:
       const bool same_entry =
           (c.session_key == session_key) ||
           (c.prompt_hash == entry.prompt_hash &&
-           c.tokens.size() == entry.tokens.size() &&
+           c.token_span().size() == entry.token_span().size() &&
            cold_identity_matches(c, entry.identity) &&
-           std::equal(c.tokens.begin(), c.tokens.end(), entry.tokens.begin()));
+           std::ranges::equal(c.token_span(), entry.token_span()));
       if (!same_entry) {
         continue;
       }
@@ -1876,128 +2233,116 @@ public:
       erase_cold_session_at(i);
     }
 
-    std::vector<std::uint32_t> retained_kv;
-    if (auto *pool = src_prog.kv_page_pool(); pool != nullptr) {
-      retained_kv.reserve(entry.continuation.kv_pages.size());
-      try {
-        for (std::uint32_t phys : entry.continuation.kv_pages) {
-          pool->retain_page(phys);
-          retained_kv.push_back(phys);
+    ColdSessionEntry meta;
+    ArchiveJob job;
+    {
+      // The payload gate keeps the hot checkpoint alive while readers can
+      // continue using the metadata indexes.
+      prefix_detail::PayloadLock::Unlocked unlocked(cache_lock, "mirror_prepare");
+      std::vector<std::byte> mtp_blob;
+      std::uint32_t mtp_tokens = 0;
+      std::uint32_t mtp_kv_page_count = 0;
+      std::uint64_t mtp_kv_page_bytes = 0;
+      if (entry.mtp && serialize_mtp_fn_) {
+        try {
+          mtp_blob = serialize_mtp_fn_(*entry.mtp);
+          mtp_tokens = entry.mtp->tokens;
+          mtp_kv_page_count = static_cast<std::uint32_t>(entry.mtp->kv_pages.size());
+          mtp_kv_page_bytes = entry.mtp->kv_page_bytes;
+        } catch (...) {
+          mtp_blob.clear();
         }
-      } catch (...) {
-        for (std::uint32_t phys : retained_kv) {
-          try {
-            pool->release_page(phys);
-          } catch (...) {
-          }
-        }
-        return;
       }
-    }
+      unlocked.finish_phase("mirror_mtp");
 
-    std::shared_ptr<void> slab_owner;
-    std::byte *slab_ptr = nullptr;
-    const std::size_t slab_bytes =
-        (entry.continuation.uma_slab && entry.continuation.slab_bytes > 0ULL)
-            ? static_cast<std::size_t>(entry.continuation.slab_bytes)
-            : 0U;
-    if (slab_bytes > 0U) {
-      try {
-        auto [own, ptr] = NvmeKvTier::allocate_uninitialized_buffer(slab_bytes);
-        src_prog.copy_uma_slab_into(entry.continuation, ptr, slab_bytes);
-        slab_owner = std::move(own);
-        slab_ptr = ptr;
-      } catch (...) {
-        if (auto *pool = src_prog.kv_page_pool(); pool != nullptr) {
+      meta.session_key = session_key;
+      meta.identity = entry.identity;
+      meta.compat_identity = nvme_id;
+      meta.token_owner = entry.token_owner ? entry.token_owner
+          : std::make_shared<const std::vector<std::uint32_t>>(entry.tokens);
+      meta.shared_token_count = entry.token_span().size();
+      meta.page_hashes = entry.page_hashes;
+      meta.prompt_hash = entry.prompt_hash;
+      meta.sampled_key = entry.sampled_key;
+      meta.sampled_token = entry.sampled_token;
+      meta.has_anchor_logits = entry.has_anchor_logits;
+      meta.has_mtp = !mtp_blob.empty();
+      meta.rope_scaling_mode = entry.rope_scaling_mode;
+      meta.rope_yarn_factor = entry.rope_yarn_factor;
+      meta.session_id_hash = entry.session_id_hash;
+      meta.kind = entry.kind;
+      meta.pinned = entry.pinned;
+
+      Entry mirror_copy;
+      mirror_copy.id = entry.id;
+      mirror_copy.identity = entry.identity;
+      mirror_copy.token_owner = meta.token_owner;
+      mirror_copy.shared_token_count = meta.shared_token_count;
+      mirror_copy.page_hashes = entry.page_hashes;
+      mirror_copy.prompt_hash = entry.prompt_hash;
+      mirror_copy.source_slot = entry.source_slot;
+      mirror_copy.continuation.position = entry.continuation.position;
+      mirror_copy.continuation.active_kv_tokens =
+          entry.continuation.active_kv_tokens;
+      mirror_copy.continuation.dense_history = entry.continuation.dense_history;
+      mirror_copy.continuation.uma_slab = entry.continuation.uma_slab;
+      mirror_copy.continuation.slab_bytes = entry.continuation.slab_bytes;
+      mirror_copy.continuation.kv_pages = entry.continuation.kv_pages;
+      mirror_copy.continuation.kv_page_rope_positions =
+          entry.continuation.kv_page_rope_positions;
+      mirror_copy.last_logits = entry.last_logits;
+      mirror_copy.sampled_key = entry.sampled_key;
+      mirror_copy.sampled_token = entry.sampled_token;
+      mirror_copy.has_anchor_logits = entry.has_anchor_logits;
+      mirror_copy.pinned = entry.pinned;
+      mirror_copy.kv_page_bytes_all_layers = entry.kv_page_bytes_all_layers;
+      mirror_copy.rope_scaling_mode = entry.rope_scaling_mode;
+      mirror_copy.rope_yarn_factor = entry.rope_yarn_factor;
+      mirror_copy.session_id_hash = entry.session_id_hash;
+      mirror_copy.kind = entry.kind;
+
+      auto user_metadata = serialize_archive_metadata(mirror_copy);
+      job = ArchiveJob{
+          .entry = std::move(mirror_copy),
+          .src_prog = &src_prog,
+          .session_key = session_key,
+          .nvme_identity = nvme_id,
+          .user_metadata = std::move(user_metadata),
+          .pre_serialized_mtp_blob = std::move(mtp_blob),
+          .pre_serialized_mtp_tokens = mtp_tokens,
+          .pre_serialized_mtp_kv_page_count = mtp_kv_page_count,
+          .pre_serialized_mtp_kv_page_bytes = mtp_kv_page_bytes,
+      };
+      unlocked.finish_phase("mirror_metadata");
+
+      std::vector<std::uint32_t> retained_kv;
+      if (auto *pool = src_prog.kv_page_pool(); pool != nullptr) {
+        retained_kv.reserve(entry.continuation.kv_pages.size());
+        try {
+          for (std::uint32_t phys : entry.continuation.kv_pages) {
+            pool->retain_page(phys);
+            retained_kv.push_back(phys);
+          }
+        } catch (...) {
           for (std::uint32_t phys : retained_kv) {
             try {
               pool->release_page(phys);
             } catch (...) {
             }
           }
+          return;
         }
-        return;
       }
+
+      job.mirror_retained_kv_pages = std::move(retained_kv);
+      unlocked.finish_phase("mirror_page_refs");
     }
 
-    std::vector<std::byte> mtp_blob;
-    std::uint32_t mtp_tokens = 0;
-    std::uint32_t mtp_kv_page_count = 0;
-    std::uint64_t mtp_kv_page_bytes = 0;
-    if (entry.mtp && serialize_mtp_fn_) {
-      try {
-        mtp_blob = serialize_mtp_fn_(*entry.mtp);
-        mtp_tokens = entry.mtp->tokens;
-        mtp_kv_page_count = static_cast<std::uint32_t>(entry.mtp->kv_pages.size());
-        mtp_kv_page_bytes = entry.mtp->kv_page_bytes;
-      } catch (...) {
-        mtp_blob.clear();
-      }
-    }
-
-    ColdSessionEntry meta;
-    meta.session_key = session_key;
-    meta.identity = entry.identity;
-    meta.compat_identity = nvme_id;
-    meta.tokens = entry.tokens;
-    meta.page_hashes = entry.page_hashes;
-    meta.prompt_hash = entry.prompt_hash;
-    meta.sampled_key = entry.sampled_key;
-    meta.sampled_token = entry.sampled_token;
-    meta.has_anchor_logits = entry.has_anchor_logits;
-    meta.has_mtp = !mtp_blob.empty();
     meta.last_access_tick = ++clock_tick_;
-    meta.rope_scaling_mode = entry.rope_scaling_mode;
-    meta.rope_yarn_factor = entry.rope_yarn_factor;
-    meta.session_id_hash = entry.session_id_hash;
-    meta.kind = entry.kind;
-    meta.pinned = entry.pinned;
-
     const std::size_t new_cold_idx = cold_sessions_.size();
     cold_index_by_key_[session_key] = new_cold_idx;
     radix_insert_cold(session_key, meta.page_hashes);
     cold_sessions_.push_back(std::move(meta));
-
-    Entry mirror_copy;
-    mirror_copy.id = entry.id;
-    mirror_copy.identity = entry.identity;
-    mirror_copy.tokens = entry.tokens;
-    mirror_copy.page_hashes = entry.page_hashes;
-    mirror_copy.prompt_hash = entry.prompt_hash;
-    mirror_copy.source_slot = entry.source_slot;
-    mirror_copy.continuation.position = entry.continuation.position;
-    mirror_copy.continuation.active_kv_tokens =
-        entry.continuation.active_kv_tokens;
-    mirror_copy.continuation.kv_pages = entry.continuation.kv_pages;
-    mirror_copy.continuation.kv_page_rope_positions =
-        entry.continuation.kv_page_rope_positions;
-    mirror_copy.last_logits = entry.last_logits;
-    mirror_copy.sampled_key = entry.sampled_key;
-    mirror_copy.sampled_token = entry.sampled_token;
-    mirror_copy.has_anchor_logits = entry.has_anchor_logits;
-    mirror_copy.pinned = entry.pinned;
-    mirror_copy.kv_page_bytes_all_layers = entry.kv_page_bytes_all_layers;
-    mirror_copy.rope_scaling_mode = entry.rope_scaling_mode;
-    mirror_copy.rope_yarn_factor = entry.rope_yarn_factor;
-    mirror_copy.session_id_hash = entry.session_id_hash;
-    mirror_copy.kind = entry.kind;
-
-    ArchiveJob job{
-        .entry = std::move(mirror_copy),
-        .src_prog = &src_prog,
-        .session_key = session_key,
-        .nvme_identity = nvme_id,
-        .user_metadata =
-            serialize_sampling_key(cold_sessions_[new_cold_idx].sampled_key),
-        .mirror_retained_kv_pages = std::move(retained_kv),
-        .pre_copied_slab_owner = std::move(slab_owner),
-        .pre_copied_slab_ptr = slab_ptr,
-        .pre_copied_slab_size = slab_bytes,
-        .pre_serialized_mtp_blob = std::move(mtp_blob),
-        .pre_serialized_mtp_tokens = mtp_tokens,
-        .pre_serialized_mtp_kv_page_count = mtp_kv_page_count,
-        .pre_serialized_mtp_kv_page_bytes = mtp_kv_page_bytes,
-    };
 
     ensure_archive_worker_started();
     {
@@ -2088,6 +2433,8 @@ public:
     cold_sessions_.clear();
     cold_index_by_key_.clear();
     entry_index_by_id_.clear();
+    std::vector<std::uint32_t>().swap(spare_checkpoint_tokens_);
+    std::vector<std::uint32_t>().swap(spare_post_decode_tokens_);
     radix_root_ = RadixNode{};
     retained_kv_pages_.clear();
     session_states_.clear();
@@ -2098,6 +2445,7 @@ public:
     global_recent_prompt_cursor_ = 0U;
     total_non_kv_bytes_ = 0;
     total_unique_kv_bytes_ = 0;
+    total_pinned_bytes_ = 0;
     if (count > 0) {
       try {
         program_at(0).trim_uma_checkpoint_pool(0);
@@ -2132,6 +2480,8 @@ public:
     cold_sessions_.clear();
     cold_index_by_key_.clear();
     entry_index_by_id_.clear();
+    std::vector<std::uint32_t>().swap(spare_checkpoint_tokens_);
+    std::vector<std::uint32_t>().swap(spare_post_decode_tokens_);
     radix_root_ = RadixNode{};
     retained_kv_pages_.clear();
     session_states_.clear();
@@ -2142,6 +2492,7 @@ public:
     global_recent_prompt_cursor_ = 0U;
     total_non_kv_bytes_ = 0;
     total_unique_kv_bytes_ = 0;
+    total_pinned_bytes_ = 0;
     if (count > 0) {
       try {
         program_at(0).trim_uma_checkpoint_pool(0);
@@ -2156,6 +2507,53 @@ public:
   }
 
 private:
+  void capture_checkpoint(Entry &entry, QwenForward &program,
+                          std::span<const std::uint32_t> tokens,
+                          std::span<const ColdKvPageSummary> summaries,
+                          bool include_anchor_logits,
+                          prefix_detail::PayloadLock *cache_lock,
+                          const std::shared_ptr<const std::vector<std::uint32_t>>
+                              &token_owner,
+                          std::size_t post_decode_reserve = 0U) {
+    auto &spare = post_decode_reserve ? spare_post_decode_tokens_
+                                     : spare_checkpoint_tokens_;
+    const bool reused = spare.capacity() >= std::max(tokens.size(), post_decode_reserve);
+    if (token_owner) {
+      entry.token_owner = token_owner;
+      entry.shared_token_count = tokens.size();
+    } else if (reused) {
+      entry.tokens.swap(spare);
+    }
+    prefix_detail::PayloadLock::Unlocked unlocked(cache_lock, "checkpoint");
+    if (!token_owner) {
+      if (post_decode_reserve && !reused)
+        entry.tokens.reserve(post_decode_reserve);
+      entry.tokens.assign(tokens.begin(), tokens.end());
+      unlocked.finish_phase(reused ? "copy_tokens_reused" : "copy_tokens_allocating");
+      if (post_decode_reserve && prefix_detail::prefix_lease_trace_enabled()) {
+        std::fprintf(stderr, "miv post_decode_token_buffer slot=%zu tokens=%zu "
+                             "capacity=%zu reused=%d\n",
+                     entry.source_slot, tokens.size(), entry.tokens.capacity(),
+                     int(reused));
+      }
+    }
+    entry.continuation = program.checkpoint_uma();
+    unlocked.finish_phase("capture_uma");
+    unlocked.set_bytes(entry.continuation.slab_bytes);
+    try {
+      if (include_anchor_logits)
+        entry.last_logits = program.read_last_logits_bf16();
+      for (const auto &summary : summaries) {
+        if (summary.has_backing() && summary.original_rope_pos < tokens.size())
+          entry.continuation.kv_evicted_summaries.push_back(summary);
+      }
+      unlocked.finish_phase("logits_and_summaries");
+    } catch (...) {
+      program.release_uma(entry.continuation);
+      throw;
+    }
+  }
+
   struct RadixNode {
     std::unordered_map<std::uint64_t, std::unique_ptr<RadixNode>> children;
     std::vector<std::uint64_t> hot_ids;
@@ -2174,9 +2572,6 @@ private:
     std::string nvme_identity;
     std::vector<std::byte> user_metadata;
     std::vector<std::uint32_t> mirror_retained_kv_pages;
-    std::shared_ptr<void> pre_copied_slab_owner;
-    const std::byte *pre_copied_slab_ptr = nullptr;
-    std::size_t pre_copied_slab_size = 0;
     std::vector<std::byte> pre_serialized_mtp_blob;
     std::uint32_t pre_serialized_mtp_tokens = 0;
     std::uint32_t pre_serialized_mtp_kv_page_count = 0;
@@ -2216,10 +2611,29 @@ private:
     }
   }
 
+  static constexpr std::size_t archive_sampling_key_bytes =
+      std::is_trivially_copyable_v<SamplingKeyType> ? sizeof(SamplingKeyType) : 0U;
+
+  [[nodiscard]] static std::vector<std::byte>
+  serialize_archive_metadata(const Entry &entry) {
+    auto bytes = serialize_sampling_key(entry.sampled_key);
+    bytes.push_back(entry.continuation.dense_history ? std::byte{1} : std::byte{0});
+    return bytes;
+  }
+
+  [[nodiscard]] static std::optional<bool>
+  dense_archive_history(std::span<const std::byte> bytes) noexcept {
+    if (bytes.size() != archive_sampling_key_bytes + 1U ||
+        std::to_integer<unsigned>(bytes.back()) > 1U)
+      return std::nullopt;
+    return bytes.back() == std::byte{1};
+  }
+
   static void deserialize_sampling_key(std::span<const std::byte> bytes,
                                        SamplingKeyType &out) noexcept {
     if constexpr (std::is_trivially_copyable_v<SamplingKeyType>) {
-      if (bytes.size() == sizeof(SamplingKeyType)) {
+      if (bytes.size() == sizeof(SamplingKeyType) ||
+          dense_archive_history(bytes).has_value()) {
         std::memcpy(&out, bytes.data(), sizeof(SamplingKeyType));
       }
     } else {
@@ -2347,11 +2761,11 @@ private:
   [[nodiscard]] bool already_in_cold_sessions(const Entry &e) const noexcept {
     for (const auto &c : cold_sessions_) {
       if (c.prompt_hash == e.prompt_hash &&
-          c.tokens.size() == e.tokens.size() &&
+          c.token_span().size() == e.token_span().size() &&
           c.rope_scaling_mode == e.rope_scaling_mode &&
           std::abs(c.rope_yarn_factor - e.rope_yarn_factor) <= 1e-6 &&
           cold_identity_matches(c, e.identity) &&
-          std::equal(c.tokens.begin(), c.tokens.end(), e.tokens.begin())) {
+          std::ranges::equal(c.token_span(), e.token_span())) {
         return true;
       }
     }
@@ -2368,7 +2782,7 @@ private:
       if (other.identity != e.identity) {
         continue;
       }
-      if (prefix_detail::is_strict_prefix(e.tokens, e.page_hashes, other.tokens,
+      if (prefix_detail::is_strict_prefix(e.token_span(), e.page_hashes, other.token_span(),
                                           other.page_hashes)) {
         return true;
       }
@@ -2403,41 +2817,38 @@ private:
     return has_strict_resident_child(idx);
   }
 
-  // Computes total resident bytes owned by pinned entries (for the 50% cap).
-  [[nodiscard]] std::uint64_t pinned_resident_bytes() const {
-    std::uint64_t non_kv = 0ULL;
-    std::map<std::pair<const void *, std::uint32_t>, std::uint64_t> pinned_pages;
-    for (const auto &e : entries_) {
-      if (!e.pinned) {
-        continue;
-      }
-      non_kv += e.non_kv_bytes;
-      if (e.kv_page_bytes_all_layers > 0ULL) {
-        for (auto phys : e.continuation.kv_pages) {
-          pinned_pages.emplace(std::pair{e.kv_allocator_id, phys},
-                               e.kv_page_bytes_all_layers);
-        }
-        for (const auto &p : e.continuation.kv_l1_parked_pages) {
-          if (p.physical_slot != KvPagePool::unmapped) {
-            pinned_pages.emplace(
-                std::pair{e.kv_allocator_id, p.physical_slot},
-                e.kv_page_bytes_all_layers);
-          }
-        }
-      }
-      if (e.mtp && e.mtp->kv_page_bytes > 0ULL) {
-        const void *alloc = e.mtp->kv_allocator_id();
-        for (auto phys : e.mtp->kv_pages) {
-          pinned_pages.emplace(std::pair{alloc, phys}, e.mtp->kv_page_bytes);
-        }
+  void set_entry_pinned(Entry &entry, bool pinned) noexcept {
+    if (entry.pinned == pinned)
+      return;
+    entry.pinned = pinned;
+    if (pinned)
+      total_pinned_bytes_ += entry.non_kv_bytes;
+    else
+      total_pinned_bytes_ -= entry.non_kv_bytes;
+    const auto update = [&](const void *allocator, std::uint32_t phys,
+                            std::uint64_t bytes) {
+      const auto it = retained_kv_pages_.find({allocator, phys});
+      if (it != retained_kv_pages_.end())
+        update_pinned_page(it->second, bytes, pinned);
+    };
+    if (entry.kv_page_bytes_all_layers) {
+      for (auto phys : entry.continuation.kv_pages)
+        update(entry.kv_allocator_id, phys, entry.kv_page_bytes_all_layers);
+      for (const auto &page : entry.continuation.kv_l1_parked_pages) {
+        if (page.physical_slot != KvPagePool::unmapped)
+          update(entry.kv_allocator_id, page.physical_slot,
+                 entry.kv_page_bytes_all_layers);
       }
     }
-    std::uint64_t kv = 0ULL;
-    for (const auto &[k, bytes] : pinned_pages) {
-      (void)k;
-      kv += bytes;
+    if (entry.mtp && entry.mtp->kv_page_bytes) {
+      const auto *allocator = entry.mtp->kv_allocator_id();
+      for (auto phys : entry.mtp->kv_pages)
+        update(allocator, phys, entry.mtp->kv_page_bytes);
     }
-    return non_kv + kv;
+  }
+
+  [[nodiscard]] std::uint64_t pinned_resident_bytes() const noexcept {
+    return total_pinned_bytes_;
   }
 
   // Tier 1 cap: keep SharedPinned resident bytes <= ceiling / 2 by
@@ -2464,7 +2875,7 @@ private:
       if (victim >= entries_.size()) {
         break;
       }
-      entries_[victim].pinned = false;
+      set_entry_pinned(entries_[victim], false);
       entries_[victim].kind = PrefixCheckpointKind::SessionAnchor;
       ++hit_telemetry_.pinned_demotions;
     }
@@ -2477,7 +2888,9 @@ private:
                                     std::string_view execution_identity,
                                     PrefixCheckpointKind kind,
                                     std::span<const std::uint32_t> new_tokens,
-                                    SlotProgramFn &&program_at) {
+                                    std::span<const std::uint64_t> new_pages,
+                                    SlotProgramFn &&program_at,
+                                    prefix_detail::PayloadLock *cache_lock) {
     std::size_t cap = 0U;
     switch (kind) {
     case PrefixCheckpointKind::PostDecode:
@@ -2492,7 +2905,6 @@ private:
     case PrefixCheckpointKind::SharedPinned:
       return;
     }
-    const auto new_pages = prefix_detail::compute_page_hashes(new_tokens);
     while (true) {
       std::size_t count = 0U;
       std::size_t oldest_idx = entries_.size();
@@ -2515,12 +2927,13 @@ private:
       // If the new entry extends the evicted older frontier of the same session,
       // skip NVMe spill and recycle its UMA slab immediately.
       const bool extended_by_new = prefix_detail::is_strict_prefix(
-          entries_[oldest_idx].tokens, entries_[oldest_idx].page_hashes,
+          entries_[oldest_idx].token_span(), entries_[oldest_idx].page_hashes,
           new_tokens, new_pages);
       const bool allow_spill =
           !extended_by_new && !has_strict_resident_child(oldest_idx);
       release_entry(oldest_idx, program_at, false, allow_spill,
-                    /*sync_release=*/!allow_spill);
+                    /*sync_release=*/!allow_spill,
+                    /*force_skip_ancestor_check=*/false, cache_lock);
     }
   }
 
@@ -2572,7 +2985,7 @@ private:
     if (e.kv_page_bytes_all_layers > 0ULL) {
       for (auto phys : e.continuation.kv_pages) {
         const auto it = retained_kv_pages_.find({e.kv_allocator_id, phys});
-        if (it != retained_kv_pages_.end() && it->second == 1U) {
+        if (it != retained_kv_pages_.end() && it->second.total == 1U) {
           unique_kv += e.kv_page_bytes_all_layers;
         }
       }
@@ -2582,7 +2995,7 @@ private:
         }
         const auto it =
             retained_kv_pages_.find({e.kv_allocator_id, p.physical_slot});
-        if (it != retained_kv_pages_.end() && it->second == 1U) {
+        if (it != retained_kv_pages_.end() && it->second.total == 1U) {
           unique_kv += e.kv_page_bytes_all_layers;
         }
       }
@@ -2591,7 +3004,7 @@ private:
       const void *mtp_alloc = e.mtp->kv_allocator_id();
       for (auto phys : e.mtp->kv_pages) {
         const auto it = retained_kv_pages_.find({mtp_alloc, phys});
-        if (it != retained_kv_pages_.end() && it->second == 1U) {
+        if (it != retained_kv_pages_.end() && it->second.total == 1U) {
           unique_kv += e.mtp->kv_page_bytes;
         }
       }
@@ -2759,25 +3172,47 @@ private:
     return bytes;
   }
 
+  struct RetainedPage {
+    std::uint32_t total = 0;
+    std::uint32_t pinned = 0;
+  };
+
+  void update_pinned_page(RetainedPage &page, std::uint64_t bytes,
+                          bool pin) noexcept {
+    if (pin) {
+      if (page.pinned++ == 0U)
+        total_pinned_bytes_ += bytes;
+    } else if (--page.pinned == 0U) {
+      total_pinned_bytes_ -= bytes;
+    }
+  }
+
   void retain_page_accounting(const void *allocator,
                               std::span<const std::uint32_t> pages,
-                              std::uint64_t page_bytes) {
+                              std::uint64_t page_bytes, bool pinned) {
     if (page_bytes == 0ULL)
       return;
     for (auto phys : pages) {
-      if (retained_kv_pages_[{allocator, phys}]++ == 0U)
+      auto &page = retained_kv_pages_[{allocator, phys}];
+      if (page.total++ == 0U)
         total_unique_kv_bytes_ += page_bytes;
+      if (pinned)
+        update_pinned_page(page, page_bytes, true);
     }
   }
 
   void release_page_accounting(const void *allocator,
                                std::span<const std::uint32_t> pages,
-                               std::uint64_t page_bytes) {
+                               std::uint64_t page_bytes, bool pinned) {
     if (page_bytes == 0ULL)
       return;
     for (auto phys : pages) {
       const auto it = retained_kv_pages_.find({allocator, phys});
-      if (it != retained_kv_pages_.end() && --it->second == 0U) {
+      if (it == retained_kv_pages_.end())
+        continue;
+      if (pinned)
+        update_pinned_page(it->second, page_bytes, false);
+      if (--it->second.total == 0U) {
         retained_kv_pages_.erase(it);
         total_unique_kv_bytes_ -= std::min(total_unique_kv_bytes_, page_bytes);
       }
@@ -2850,7 +3285,8 @@ private:
         data.has_anchor_logits = job.entry.has_anchor_logits;
         data.rope_scaling_mode = job.entry.rope_scaling_mode;
         data.rope_yarn_factor = job.entry.rope_yarn_factor;
-        data.prompt_tokens = job.entry.tokens;
+        const auto tokens = job.entry.token_span();
+        data.prompt_tokens.assign(tokens.begin(), tokens.end());
         data.kv_page_rope_positions =
             job.entry.continuation.kv_page_rope_positions;
 
@@ -2867,22 +3303,12 @@ private:
           data.kv_pages_ptr = kv_ptr;
           data.kv_pages_size = kv_bytes;
         }
-        if (job.pre_copied_slab_ptr != nullptr &&
-            job.pre_copied_slab_size > 0U) {
-          backing->slab_owner = std::move(job.pre_copied_slab_owner);
-          data.gdn_uma_slab_ptr = job.pre_copied_slab_ptr;
-          data.gdn_uma_slab_size = job.pre_copied_slab_size;
-        } else if (job.entry.continuation.uma_slab &&
-                   job.entry.continuation.slab_bytes > 0ULL) {
-          const std::size_t slab_bytes =
-              static_cast<std::size_t>(job.entry.continuation.slab_bytes);
-          auto [slab_own, slab_ptr] =
-              NvmeKvTier::allocate_uninitialized_buffer(slab_bytes);
-          job.src_prog->copy_uma_slab_into(job.entry.continuation, slab_ptr,
-                                           slab_bytes);
-          backing->slab_owner = std::move(slab_own);
-          data.gdn_uma_slab_ptr = slab_ptr;
-          data.gdn_uma_slab_size = slab_bytes;
+        if (const auto &slab = job.entry.continuation.uma_slab;
+            slab && job.entry.continuation.slab_bytes > 0ULL) {
+          const auto bytes = slab->view(0, job.entry.continuation.slab_bytes);
+          backing->slab_owner = slab;
+          data.gdn_uma_slab_ptr = bytes.data();
+          data.gdn_uma_slab_size = bytes.size();
         }
         data.backing_owner = std::move(backing);
 
@@ -2927,6 +3353,8 @@ private:
       }
 
       execute_archive_job(job);
+      if (job.entry.continuation.owner_id == 0ULL)
+        job.entry.continuation.uma_slab.reset(); // an online mirror owns no lease
 
       {
         std::scoped_lock lock(archive_mutex_);
@@ -2952,7 +3380,7 @@ private:
   void archive_entry_to_nvme_async(Entry entry, QwenForward &src_prog,
                                    bool force_skip_ancestor_check,
                                    bool sync_release) {
-    if (!nvme_tier_active() || entry.tokens.empty() ||
+    if (!nvme_tier_active() || entry.token_span().empty() ||
         entry.continuation.position == 0U) {
       src_prog.release_uma(entry.continuation);
       return;
@@ -2963,8 +3391,8 @@ private:
     if (!force_skip_ancestor_check && !entry.pinned) {
       for (const auto &other : entries_) {
         if (other.identity == entry.identity &&
-            prefix_detail::is_strict_prefix(entry.tokens, entry.page_hashes,
-                                            other.tokens, other.page_hashes)) {
+            prefix_detail::is_strict_prefix(entry.token_span(), entry.page_hashes,
+                                            other.token_span(), other.page_hashes)) {
           src_prog.release_uma(entry.continuation);
           return;
         }
@@ -2975,7 +3403,7 @@ private:
                                     ? entry.identity
                                     : nvme_compat_identity_;
     const std::uint64_t session_key =
-        NvmeKvTier::compute_content_session_key(nvme_id, entry.tokens);
+        NvmeKvTier::compute_content_session_key(nvme_id, entry.token_span());
 
     // Deduplicate any older cold archive for the exact same (identity, tokens)
     // or content session_key.
@@ -2984,9 +3412,9 @@ private:
       const bool same_entry =
           (c.session_key == session_key) ||
           (c.prompt_hash == entry.prompt_hash &&
-           c.tokens.size() == entry.tokens.size() &&
+           c.token_span().size() == entry.token_span().size() &&
            cold_identity_matches(c, entry.identity) &&
-           std::equal(c.tokens.begin(), c.tokens.end(), entry.tokens.begin()));
+           std::ranges::equal(c.token_span(), entry.token_span()));
       if (!same_entry) {
         continue;
       }
@@ -3015,7 +3443,7 @@ private:
     meta.session_key = session_key;
     meta.identity = entry.identity;
     meta.compat_identity = nvme_id;
-    meta.tokens = entry.tokens;
+    meta.tokens.assign(entry.token_span().begin(), entry.token_span().end());
     meta.page_hashes = entry.page_hashes;
     meta.prompt_hash = entry.prompt_hash;
     meta.sampled_key = entry.sampled_key;
@@ -3034,12 +3462,13 @@ private:
     radix_insert_cold(session_key, meta.page_hashes);
     cold_sessions_.push_back(std::move(meta));
 
+    auto user_metadata = serialize_archive_metadata(entry);
     ArchiveJob job{
         .entry = std::move(entry),
         .src_prog = &src_prog,
         .session_key = session_key,
         .nvme_identity = nvme_id,
-        .user_metadata = serialize_sampling_key(cold_sessions_[new_cold_idx].sampled_key),
+        .user_metadata = std::move(user_metadata),
     };
 
     if (sync_release) {
@@ -3061,8 +3490,11 @@ private:
   void release_entry(std::size_t index, SlotProgramFn &&program_at,
                      bool update_aging, bool allow_nvme_archive = false,
                      bool sync_release = false,
-                     bool force_skip_ancestor_check = false) {
+                     bool force_skip_ancestor_check = false,
+                     prefix_detail::PayloadLock *cache_lock = nullptr) {
     Entry removed = std::move(entries_.at(index));
+    if (removed.pinned)
+      total_pinned_bytes_ -= removed.non_kv_bytes;
     if (update_aging) {
       clock_aging_ = std::max(clock_aging_, raw_gdsf_priority(removed));
     }
@@ -3077,14 +3509,14 @@ private:
       total_non_kv_bytes_ -= removed.non_kv_bytes;
     else
       total_non_kv_bytes_ = 0;
-    const auto removed_kv_pages =
-        collect_continuation_kv_pages(removed.continuation);
-    release_page_accounting(removed.kv_allocator_id, removed_kv_pages,
-                            removed.kv_page_bytes_all_layers);
+    visit_continuation_kv_pages(removed.continuation, [&](auto pages) {
+      release_page_accounting(removed.kv_allocator_id, pages,
+                              removed.kv_page_bytes_all_layers, removed.pinned);
+    });
     if (removed.mtp) {
       release_page_accounting(removed.mtp->kv_allocator_id(),
                               removed.mtp->kv_pages,
-                              removed.mtp->kv_page_bytes);
+                              removed.mtp->kv_page_bytes, removed.pinned);
     }
 
     QwenForward &src_prog = program_at(removed.source_slot);
@@ -3094,13 +3526,36 @@ private:
                                   force_skip_ancestor_check, sync_release);
       return;
     }
-    src_prog.release_uma(removed.continuation);
+    // The entry is already invisible to metadata readers. The payload gate
+    // still serializes releasing its pages and slab with restore and reclaim.
+    auto &spare = removed.kind == PrefixCheckpointKind::PostDecode &&
+                          removed.tokens.capacity() == kMaxSpareCheckpointTokens
+                      ? spare_post_decode_tokens_ : spare_checkpoint_tokens_;
+    if (removed.tokens.capacity() <= kMaxSpareCheckpointTokens &&
+        removed.tokens.capacity() > spare.capacity()) {
+      spare.swap(removed.tokens);
+      spare.clear();
+    }
+    prefix_detail::PayloadLock::Unlocked unlocked(
+        cache_lock, "checkpoint_retire", removed.continuation.slab_bytes);
+    {
+      auto retired = std::move(removed);
+      src_prog.release_uma(retired.continuation);
+      unlocked.finish_phase("release_continuation");
+      if (prefix_detail::prefix_lease_trace_enabled()) {
+        std::vector<std::uint32_t>().swap(retired.tokens);
+        retired.token_owner.reset();
+        unlocked.finish_phase("destroy_checkpoint_tokens");
+      }
+    }
+    unlocked.finish_phase("destroy_checkpoint_metadata");
   }
 
   template <class SlotProgramFn>
   bool evict_best_victim(SlotProgramFn &&program_at, bool allow_pinned,
                          bool sync_release = false,
-                         bool allow_nvme_archive = true) {
+                         bool allow_nvme_archive = true,
+                         prefix_detail::PayloadLock *cache_lock = nullptr) {
     bool is_ancestor = false;
     const std::size_t idx =
         select_victim_index(allow_pinned, std::nullopt, false, &is_ancestor);
@@ -3110,11 +3565,13 @@ private:
       ++hit_telemetry_.ancestor_evictions;
       // Pass 1: skip NVMe spill for obsolete superseded ancestors!
       release_entry(idx, program_at, false, /*allow_nvme_archive=*/false,
-                    /*sync_release=*/true);
+                    /*sync_release=*/true,
+                    /*force_skip_ancestor_check=*/false, cache_lock);
       return true;
     }
     record_wakman_eviction(idx);
-    release_entry(idx, program_at, true, allow_nvme_archive, sync_release);
+    release_entry(idx, program_at, true, allow_nvme_archive, sync_release,
+                  /*force_skip_ancestor_check=*/false, cache_lock);
     return true;
   }
 
@@ -3130,7 +3587,8 @@ private:
   double clock_aging_ = 0.0;
   std::uint64_t total_non_kv_bytes_ = 0;
   std::uint64_t total_unique_kv_bytes_ = 0;
-  std::map<std::pair<const void *, std::uint32_t>, std::uint32_t>
+  std::uint64_t total_pinned_bytes_ = 0;
+  std::map<std::pair<const void *, std::uint32_t>, RetainedPage>
       retained_kv_pages_;
   // WAKMan initial policy weights: balanced CostGDSF + LRU + LFU.
   std::array<double, 3> expert_weights_{0.35, 0.25, 0.40};
@@ -3141,6 +3599,11 @@ private:
   std::uint64_t mrc_total_lookups_ = 0;
 
   std::vector<Entry> entries_;
+  static constexpr std::size_t kMaxSpareCheckpointTokens = 128U * 1024U;
+  std::vector<std::uint32_t> spare_checkpoint_tokens_;
+  // The decode frontier grows across turns. Give it a stable capacity so its
+  // retired buffer fits its successor without reallocating on the owner thread.
+  std::vector<std::uint32_t> spare_post_decode_tokens_;
   std::unordered_map<std::uint64_t, std::size_t> entry_index_by_id_;
   RadixNode radix_root_;
   SessionStateTable session_states_;

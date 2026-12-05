@@ -67,6 +67,23 @@ void apply_generation_defaults_ordered(
     OrderedJson &body, const nlohmann::json &defaults,
     const ChatTemplate *chat_template = nullptr);
 
+inline constexpr float kDefaultThinkingTemperature = 0.6F;
+
+// Returns true before apply_generation_defaults_ordered() mutates `raw_body`
+// when the client omitted `temperature`, server `generation_defaults` did not
+// pin `temperature`, and the model's `generation_config.json` ships a default
+// `temperature >= 1.0` (e.g. Qwen3.8 `temperature: 1.0`).
+[[nodiscard]] bool is_omitted_thinking_temperature_candidate(
+    const OrderedJson &raw_body, const nlohmann::json &generation_defaults,
+    const ChatTemplate *chat_template) noexcept;
+
+// Applies `kDefaultThinkingTemperature` (`0.6`) post-render when the request is
+// an omitted-temperature candidate and thinking mode is active.
+void apply_default_thinking_temperature_if_active(
+    SamplingSpec &sampling, bool omitted_temp_candidate,
+    const RequestIntentProfile &intent, bool prompt_opens_think,
+    const std::optional<ThinkingBudget> &thinking_budget) noexcept;
+
 // Resolves full ThinkingCapabilities including tokenizer <think>/</think>
 // support and BudgetSynthesized fallback mode.
 [[nodiscard]] ThinkingCapabilities
