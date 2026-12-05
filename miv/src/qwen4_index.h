@@ -156,7 +156,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
           {index_query, pooled, index_scores, qsa_pages});
       e.dynamic(scores_nax, 4,
                 words({t, 0U, nh, d, ratio, topk, max_blocks_word,
-                       eff_page_tokens, 0U, 0U}),
+                       eff_page_tokens, (track_flag == 0U) ? 1U : 0U, 0U}),
                 tw, pw);
       e.profile.used_sage2 = true;
 

@@ -2357,7 +2357,7 @@ struct QsaPrefillOps<2u> {
 
   SAGE2_ALWAYS_INLINE
   static inline float exp_score(float diff) {
-    return fast::exp2(diff * sage2::kLog2e);
+    return precise::exp(diff);
   }
 };
 
@@ -2434,7 +2434,7 @@ struct QsaPrefillOps<0u> {
 
   SAGE2_ALWAYS_INLINE
   static inline float exp_score(float diff) {
-    return fast::exp2(diff * sage2::kLog2e);
+    return precise::exp(diff);
   }
 };
 
@@ -2804,8 +2804,9 @@ static inline void sparse_attention_prefill_nax_hd256_impl(
               ulong(head) * ulong(p.gate_head_stride);
           device const bfloat4 *g4 =
               reinterpret_cast<device const bfloat4 *>(g_row);
-          const float4 s0 = 1.0f / (1.0f + exp(-float4(g4[lane])));
-          const float4 s1 = 1.0f / (1.0f + exp(-float4(g4[32u + lane])));
+          const float4 s0 = 1.0f / (1.0f + precise::exp(-float4(g4[lane])));
+          const float4 s1 =
+              1.0f / (1.0f + precise::exp(-float4(g4[32u + lane])));
           out0 = bfloat4(float4(bfloat4(r0)) * float4(bfloat4(s0)));
           out1 = bfloat4(float4(bfloat4(r1)) * float4(bfloat4(s1)));
         } else {
@@ -2936,7 +2937,7 @@ kernel void qwen4_index_scores_nax(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  const float inv_sqrt_d = 1.0f / precise::sqrt(float(p.d));
+  const float sqrt_d = precise::sqrt(float(p.d));
   const bool row_aligned4 = ((max_blocks_clean & 3u) == 0u);
 
   SAGE2_UNROLL
@@ -2978,7 +2979,7 @@ kernel void qwen4_index_scores_nax(
             reinterpret_cast<const threadgroup float4 *>(tg_mem.u.s[3])[idx4];
         float4 res = (max(s0, float4(0.0f)) + max(s1, float4(0.0f))) +
                      (max(s2, float4(0.0f)) + max(s3, float4(0.0f)));
-        res *= inv_sqrt_d;
+        res = precise::divide(res, float4(sqrt_d));
         uint4 bits = as_type<uint4>(res);
         if (mask_evicted) {
           const uint ev_off = half_n * 32u + c4 * 4u;
