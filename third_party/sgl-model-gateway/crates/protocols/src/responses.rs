@@ -1651,6 +1651,15 @@ pub enum MessagePhase {
     FinalAnswer,
 }
 
+// Codex can replay reasoning with explicit null lists in place of omitted fields.
+fn null_as_empty_reasoning_parts<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
@@ -1670,11 +1679,12 @@ pub enum ResponseInputOutputItem {
     #[serde(rename = "reasoning")]
     #[non_exhaustive]
     Reasoning {
-        id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, deserialize_with = "null_as_empty_reasoning_parts")]
         summary: Vec<SummaryTextContent>,
+        #[serde(default, deserialize_with = "null_as_empty_reasoning_parts")]
         #[serde(skip_serializing_if = "Vec::is_empty")]
-        #[serde(default)]
         content: Vec<ResponseReasoningContent>,
         /// Encrypted reasoning payload for gpt-5 / o-series round-trip via
         /// `previous_response_id`. Opaque to SMG; preserved verbatim.
@@ -2190,7 +2200,7 @@ pub enum ResponseContentPart {
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseReasoningContent {
-    #[serde(rename = "reasoning_text")]
+    #[serde(rename = "reasoning_text", alias = "text")]
     ReasoningText { text: String },
 }
 
@@ -3905,7 +3915,7 @@ impl ResponseInputOutputItem {
         status: Option<String>,
     ) -> Self {
         Self::Reasoning {
-            id,
+            id: Some(id),
             summary,
             content,
             encrypted_content: None,
@@ -3924,7 +3934,7 @@ impl ResponseInputOutputItem {
         status: Option<String>,
     ) -> Self {
         Self::Reasoning {
-            id,
+            id: Some(id),
             summary,
             content,
             encrypted_content: Some(encrypted_content),
@@ -4037,6 +4047,41 @@ impl ResponseReasoningContent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_reasoning_replay_accepts_optional_id_and_nullable_parts() {
+        let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "input": [
+                {"type":"reasoning","summary":null,"content":null},
+                {"type":"reasoning","id":null,"content":[{"type":"text","text":"retained"}]},
+                {"type":"reasoning","id":"rs_original"}
+            ]
+        }))
+        .unwrap();
+        let body = serde_json::to_value(&request).unwrap();
+        let items = body["input"].as_array().unwrap();
+        assert!(items[0].get("id").is_none());
+        assert_eq!(items[0]["summary"], serde_json::json!([]));
+        assert!(items[1].get("id").is_none());
+        assert_eq!(
+            items[1]["content"][0],
+            serde_json::json!({"type":"reasoning_text","text":"retained"})
+        );
+        assert_eq!(items[2]["id"], "rs_original");
+
+        for item in [
+            serde_json::json!({"type":"reasoning","id":42}),
+            serde_json::json!({"type":"reasoning","content":[{"type":"unknown","text":"invalid"}]}),
+        ] {
+            assert!(
+                serde_json::from_value::<ResponsesRequest>(serde_json::json!({
+                    "model": "test", "input": [item]
+                }))
+                .is_err()
+            );
+        }
+    }
 
     /// Lock `as_str()` to the canonical serde tag for the unit variants
     /// — drift between the two would produce inconsistent wire labels

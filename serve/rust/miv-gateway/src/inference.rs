@@ -273,8 +273,25 @@ fn strip_media_for_smg(path: &str, smg_json: &mut Value) -> bool {
     {
         if let Some(Value::Array(items)) = smg_json.get_mut("input") {
             for it in items {
+                // Only messages carry media here. Reasoning has its own typed parts.
+                let is_message = match it.get("type").and_then(Value::as_str) {
+                    Some("message") => true,
+                    None => it.get("role").is_some(),
+                    _ => false,
+                };
+                if !is_message {
+                    continue;
+                }
                 if let Some(Value::Array(parts)) = it.get_mut("content") {
-                    sanitize_parts(parts, &mut mutated);
+                    for part in parts {
+                        if matches!(
+                            part.get("type").and_then(Value::as_str),
+                            Some("input_image" | "input_file" | "image_url" | "image" | "input_audio" | "video")
+                        ) {
+                            *part = json!({"type": "input_text", "text": ""});
+                            mutated = true;
+                        }
+                    }
                 }
             }
         }
@@ -1062,4 +1079,31 @@ pub async fn handle_delete_response(
         return json_status_response(StatusCode::OK, &json!({"id": id, "object": "response.deleted", "deleted": true}));
     }
     openai_error_response(StatusCode::NOT_FOUND, &format!("Response '{id}' not found"), "not_found_error", Some("response_not_found"), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smg::openai_protocol::responses::ResponsesRequest;
+
+    #[test]
+    fn responses_media_filter_preserves_codex_tool_turn() {
+        let mut body = json!({"model":"test","store":false,"stream":true,"input":[
+            {"type":"message","role":"user","content":[
+                {"type":"input_text","text":"Read marker"},
+                {"type":"input_image","image_url":"https://example.invalid/photo.png"}
+            ]},
+            {"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"Use a tool"}]},
+            {"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_1","output":"marker"}
+        ]});
+        let original = body.clone();
+        assert!(strip_media_for_smg(RESPONSES_PATH, &mut body));
+        assert_eq!(body["input"][0]["content"][1], json!({"type":"input_text","text":""}));
+        assert_eq!(body["input"][1], original["input"][1]);
+        assert_eq!(body["input"][2], original["input"][2]);
+        assert_eq!(body["input"][3], original["input"][3]);
+        assert!(!strip_media_for_smg(RESPONSES_PATH, &mut body));
+        assert!(serde_json::from_value::<ResponsesRequest>(body).is_ok());
+    }
 }
