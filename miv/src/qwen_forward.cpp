@@ -11004,7 +11004,10 @@ public:
     bool operator==(const PackedSlotPosPatch &) const = default;
   };
   struct PackedShapeKey {
+    // verify: any slice verifies (all rows reach lm_head). verify_mask marks
+    // the verifying slices; qwen4 may mix them with single-token AR slices.
     bool verify = false;
+    std::uint8_t verify_mask = 0;
     bool sample_in_icb = false;
     bool scatter_slot_logits = true;
     std::uint8_t slot_yarn_mask = 0;
@@ -11040,8 +11043,15 @@ public:
       total_m += w_b;
     }
 
+    const auto slot_verify = [&](std::size_t b_idx) {
+      return ((skey.verify_mask >> b_idx) & 1U) != 0U;
+    };
+    const bool mixed_verify_ar =
+        skey.verify && skey.verify_mask != std::uint8_t((1U << B) - 1U);
+
     Fnv1a64 sk_hash;
     sk_hash.u64(skey.verify ? 1ULL : 0ULL);
+    sk_hash.u64(skey.verify_mask);
     sk_hash.u64(skey.sample_in_icb ? 2ULL
                                    : (skey.scatter_slot_logits ? 1ULL : 0ULL));
     sk_hash.u64(skey.slot_yarn_mask);
@@ -11052,11 +11062,14 @@ public:
       sk_hash.u64(skey.widths[b_idx]);
     }
     const char *mode_tag =
-        skey.verify ? "qwen4.packed_verify."
-                    : (skey.sample_in_icb
-                           ? "qwen4.packed_ar_samp."
-                           : (skey.scatter_slot_logits ? "qwen4.packed_ar."
-                                                       : "qwen4.packed_ar_ns."));
+        mixed_verify_ar
+            ? "qwen4.packed_mixed."
+            : skey.verify
+                  ? "qwen4.packed_verify."
+                  : (skey.sample_in_icb
+                         ? "qwen4.packed_ar_samp."
+                         : (skey.scatter_slot_logits ? "qwen4.packed_ar."
+                                                     : "qwen4.packed_ar_ns."));
     Encoder e(context, libraries, total_m,
               std::string(mode_tag) + sk_hash.hex() + plan_key_suffix());
     e.profile.sampling_contract_id =
@@ -11790,32 +11803,60 @@ public:
         const Ref dt_bias = direct(b.get("gdn_dt_bias"), hv);
         const Ref gdn_norm = direct(b.get("gdn_norm"), vd);
 
+        // Per-slot GDN kernel choice: single-token AR slices use the fused T1
+        // kernel, verify slices the T2..8 mega kernel (which also records the
+        // per-position replay rows used by commit_prefix rollback). A mixed
+        // verify + AR batch stays concurrent when every slot has its kernel.
         bool emitted_concurrent_gdn = false;
-        if (!skey.verify && all_w_eq_1 && gdn_geom_128) {
+        if (gdn_geom_128) {
           const bool p4_avail =
               !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_T1_P4") &&
               has_optional_kernel(
                   "gdn_layer",
                   "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4_p4");
+          const bool mega_enabled =
+              !detail::forward::env_flag_enabled(
+                  "OMLX_M5_DISABLE_GDN_SPEC_FUSION") &&
+              !detail::forward::env_flag_enabled(
+                  "OMLX_M5_DISABLE_GDN_VERIFY_MEGA");
+          U32 t1_slices = (B >= 2U) ? 4U
+                                    : ((silicon_tuning.gpu_cores >= 64U) ? 8U
+                                                                         : 4U);
+          if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
+            const int sv = std::atoi(env_s);
+            if (sv == 1 || sv == 4 || sv == 8)
+              t1_slices = U32(sv);
+          }
+          U32 mega_slices = (B >= 2U) ? 4U
+                                      : ((silicon_tuning.gpu_cores >= 64U) ? 8U
+                                                                           : 4U);
+          if (const char *env_s = std::getenv("OMLX_M5_GDN_VERIFY_SLICES")) {
+            const int sv = std::atoi(env_s);
+            if (sv == 4 || sv == 8)
+              mega_slices = U32(sv);
+          }
+          const auto mega_name = [&](bool st_f16) {
+            std::string mega_fn = "omlx_m5_qwen4_gdn_verify_t8_";
+            mega_fn += (mega_slices == 8U) ? "s8_mega" : "s4_mega";
+            if (!sig_gate)
+              mega_fn += "_silu";
+            if (st_f16)
+              mega_fn += "_f16state";
+            return mega_fn;
+          };
           bool all_slots_ok = true;
-          for (std::size_t b_idx = 0; b_idx < B; ++b_idx) {
+          for (std::size_t b_idx = 0; b_idx < B && all_slots_ok; ++b_idx) {
             const Block &sb = skey.slots[b_idx]->blocks.at(b.layer_index);
+            const U32 w_b = skey.widths[b_idx];
             const bool st_f16 = (sb.state0.bytes == U64(gv) * U64(kd) * 2ULL);
-            if (!st_f16 && !p4_avail) {
-              all_slots_ok = false;
-              break;
-            }
+            all_slots_ok =
+                slot_verify(b_idx)
+                    ? (mega_enabled && w_b >= 1U && w_b <= 8U &&
+                       has_optional_kernel("gdn_layer", mega_name(st_f16)))
+                    : (w_b == 1U && (st_f16 || p4_avail));
           }
           if (all_slots_ok) {
-            U32 slices = (B >= 2U) ? 4U
-                                   : ((silicon_tuning.gpu_cores >= 64U) ? 8U
-                                                                        : 4U);
-            if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
-              const int sv = std::atoi(env_s);
-              if (sv == 1 || sv == 4 || sv == 8)
-                slices = U32(sv);
-            }
-            const U32 t1_threads = (slices == 1U) ? 512U : 128U;
+            const U32 t1_threads = (t1_slices == 1U) ? 512U : 128U;
             const auto gdn_t1_params =
                 words({kh, hv, kd, vd, conv, U32(config.linear_conv_kernel_dim),
                        1U, word(float(config.rms_norm_eps))});
@@ -11824,75 +11865,34 @@ public:
               sp.ensure_slot_gdn_mega_scratch();
               const Block &sb = sp.blocks.at(b.layer_index);
               const U32 r_off = row_offs[b_idx];
-              const bool st_f16 = (sb.state0.bytes == U64(gv) * U64(kd) * 2ULL);
-              std::string fused_fn =
-                  "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace";
-              if (!sig_gate)
-                fused_fn += "_silu";
-              fused_fn += (slices == 8U) ? "_s8"
-                                         : ((slices == 4U) ? "_s4" : "_s1");
-              fused_fn += st_f16 ? "_f16state" : "_p4";
-              auto &fused = e.emit(
-                  "gdn_layer", fused_fn,
-                  {.width = U64(slices) * U64(t1_threads), .height = hv},
-                  {.width = t1_threads},
-                  {row_slice_ref(qkv, r_off, 1U, conv), conv_w, sb.state1,
-                   row_slice_ref(a, r_off, 1U, hv),
-                   row_slice_ref(this->b, r_off, 1U, hv), a_log, dt_bias,
-                   sb.state0, row_slice_ref(z, r_off, 1U, gv), gdn_norm,
-                   row_slice_ref(mixer, r_off, 1U, gv),
-                   sp.gdn_t1_rec_scratch_buf_, sp.gdn_t1_done_buf_},
-                  (b_idx == 0U));
-              e.dynamic(fused, 13, gdn_t1_params);
-            }
-            e.profile.gdn_row_exact_eligible = true;
-            emitted_concurrent_gdn = true;
-          }
-        } else if (skey.verify && gdn_geom_128 && min_w >= 2U && max_w <= 8U &&
-                   !detail::forward::env_flag_enabled(
-                       "OMLX_M5_DISABLE_GDN_SPEC_FUSION") &&
-                   !detail::forward::env_flag_enabled(
-                       "OMLX_M5_DISABLE_GDN_VERIFY_MEGA")) {
-          U32 slices = (B >= 2U) ? 4U
-                                 : ((silicon_tuning.gpu_cores >= 64U) ? 8U
-                                                                      : 4U);
-          if (const char *env_s = std::getenv("OMLX_M5_GDN_VERIFY_SLICES")) {
-            const int sv = std::atoi(env_s);
-            if (sv == 4 || sv == 8)
-              slices = U32(sv);
-          }
-          bool all_mega_ok = true;
-          for (std::size_t b_idx = 0; b_idx < B; ++b_idx) {
-            const Block &sb = skey.slots[b_idx]->blocks.at(b.layer_index);
-            const bool st_f16 = (sb.state0.bytes == U64(gv) * U64(kd) * 2ULL);
-            std::string mega_fn = "omlx_m5_qwen4_gdn_verify_t8_";
-            mega_fn += (slices == 8U) ? "s8_mega" : "s4_mega";
-            if (!sig_gate)
-              mega_fn += "_silu";
-            if (st_f16)
-              mega_fn += "_f16state";
-            if (!has_optional_kernel("gdn_layer", mega_fn)) {
-              all_mega_ok = false;
-              break;
-            }
-          }
-          if (all_mega_ok) {
-            for (std::size_t b_idx = 0; b_idx < B; ++b_idx) {
-              Impl &sp = *skey.slots[b_idx];
-              sp.ensure_slot_gdn_mega_scratch();
-              const Block &sb = sp.blocks.at(b.layer_index);
-              const U32 r_off = row_offs[b_idx];
               const U32 w_b = skey.widths[b_idx];
               const bool st_f16 = (sb.state0.bytes == U64(gv) * U64(kd) * 2ULL);
-              std::string mega_fn = "omlx_m5_qwen4_gdn_verify_t8_";
-              mega_fn += (slices == 8U) ? "s8_mega" : "s4_mega";
-              if (!sig_gate)
-                mega_fn += "_silu";
-              if (st_f16)
-                mega_fn += "_f16state";
+              if (!slot_verify(b_idx)) {
+                std::string fused_fn =
+                    "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace";
+                if (!sig_gate)
+                  fused_fn += "_silu";
+                fused_fn += (t1_slices == 8U)
+                                ? "_s8"
+                                : ((t1_slices == 4U) ? "_s4" : "_s1");
+                fused_fn += st_f16 ? "_f16state" : "_p4";
+                auto &fused = e.emit(
+                    "gdn_layer", fused_fn,
+                    {.width = U64(t1_slices) * U64(t1_threads), .height = hv},
+                    {.width = t1_threads},
+                    {row_slice_ref(qkv, r_off, 1U, conv), conv_w, sb.state1,
+                     row_slice_ref(a, r_off, 1U, hv),
+                     row_slice_ref(this->b, r_off, 1U, hv), a_log, dt_bias,
+                     sb.state0, row_slice_ref(z, r_off, 1U, gv), gdn_norm,
+                     row_slice_ref(mixer, r_off, 1U, gv),
+                     sp.gdn_t1_rec_scratch_buf_, sp.gdn_t1_done_buf_},
+                    (b_idx == 0U));
+                e.dynamic(fused, 13, gdn_t1_params);
+                continue;
+              }
               auto &mega = e.emit(
-                  "gdn_layer", mega_fn,
-                  {.width = U64(slices) * 128ULL, .height = hv},
+                  "gdn_layer", mega_name(st_f16),
+                  {.width = U64(mega_slices) * 128ULL, .height = hv},
                   {.width = 128U},
                   {row_slice_ref(qkv, r_off, w_b, conv), conv_w, sb.state1,
                    row_slice_ref(a, r_off, w_b, hv),
@@ -11924,7 +11924,7 @@ public:
                 row_slice_ref(a, r_off, w_b, hv),
                 row_slice_ref(this->b, r_off, w_b, hv), sp.convolved,
                 sp.recurrent, row_slice_ref(mixer, r_off, w_b, gv), w_b,
-                skey.verify,
+                slot_verify(b_idx),
                 /*dynamic_tokens=*/false, /*allow_f16_out=*/false,
                 sp.max_context, std::nullopt, nullptr, false, false,
                 /*emit_gdn_out_linear=*/false);
@@ -11978,7 +11978,7 @@ public:
         const U32 r_off = row_offs[b_idx];
         const U32 w_b = skey.widths[b_idx];
         Ref src_feat = row_slice_ref(features, r_off, w_b, feat_w);
-        if (skey.verify) {
+        if (slot_verify(b_idx)) {
           if (sp.features.buffer && &sp != this) {
             auto &cp = e.emit("qwen_forward", "omlx_m5_forward_copy_rows",
                               {.width = U64(w_b) * feat_w}, {.width = 128},
@@ -12001,7 +12001,8 @@ public:
           const auto &sp = *skey.slots[b_idx];
           const U32 r_off = row_offs[b_idx];
           const U32 w_b = skey.widths[b_idx];
-          if (&sp == this && r_off != 0U && sp.features.buffer) {
+          if (slot_verify(b_idx) && &sp == this && r_off != 0U &&
+              sp.features.buffer) {
             const U64 need = mul(U64(w_b), mul(feat_w, 2U));
             if (!packed_verify_features.buffer ||
                 packed_verify_features.bytes < need) {
@@ -12205,6 +12206,14 @@ public:
           const auto &sp = *skey.slots[b_idx];
           const U32 r_off = row_offs[b_idx];
           const U32 w_b = skey.widths[b_idx];
+          if (!slot_verify(b_idx) && sp.last_logits.buffer) {
+            Ref src_last =
+                row_slice_ref(dst_all_logits, r_off + w_b - 1U, 1U, v);
+            auto &cp_last = e.emit("qwen_forward", "omlx_m5_forward_copy_rows",
+                                   {.width = v}, {.width = 256},
+                                   {src_last, sp.last_logits});
+            e.dynamic(cp_last, 2, words({1U, v, 0U}));
+          }
           if (dst_all_logits.buffer == sp.logits.buffer && r_off == 0U)
             continue;
           auto &sl = e.emit("qwen_forward", "omlx_m5_forward_slice_rows",
@@ -14556,12 +14565,20 @@ public:
     }
     require_no_async_in_flight("run_packed_batch");
     execution_started = true;
-    const bool verify = slices.front().verify;
-    if (sample_in_icb && verify) {
+    const bool any_verify = std::any_of(
+        slices.begin(), slices.end(),
+        [](const PackedSlotSlice &s) { return s.verify; });
+    const bool all_verify = std::all_of(
+        slices.begin(), slices.end(),
+        [](const PackedSlotSlice &s) { return s.verify; });
+    if (!config.is_qwen4_exp && any_verify != all_verify) {
+      throw std::invalid_argument("Qwen packed batch slice contract invalid");
+    }
+    if (sample_in_icb && any_verify) {
       throw std::invalid_argument(
           "Qwen run_packed_batch_and_sample does not support verify slices");
     }
-    PackedShapeKey shape_key{.verify = verify,
+    PackedShapeKey shape_key{.verify = any_verify,
                              .sample_in_icb = sample_in_icb,
                              .scatter_slot_logits =
                                  sample_in_icb ? false : scatter_slot_logits};
@@ -14596,12 +14613,12 @@ public:
       sp.require_no_async_in_flight("run_packed_batch");
       sp.execution_started = true;
       sp.state_dirty_ = true;
-      if (s.verify != verify || sp.pending_verify || s.tokens.empty() ||
+      if (sp.pending_verify || s.tokens.empty() ||
           (config.is_qwen4_exp && sp.qwen4_needs_cpu_ple_staging()) ||
-          (config.is_qwen4_exp && !verify && s.tokens.size() != 1U) ||
-          (verify && (!sp.speculative_enabled || s.tokens.size() > 8U)) ||
+          (config.is_qwen4_exp && !s.verify && s.tokens.size() != 1U) ||
+          (s.verify && (!sp.speculative_enabled || s.tokens.size() > 8U)) ||
           s.tokens.size() > sp.max_context - sp.next_position ||
-          !sp.valid_sampling_options(s.sampling, verify) ||
+          !sp.valid_sampling_options(s.sampling, s.verify) ||
           std::any_of(s.tokens.begin(), s.tokens.end(),
                       [&](U32 id) { return id >= sp.v; })) {
         throw std::invalid_argument("Qwen packed batch slice contract invalid");
@@ -14609,6 +14626,10 @@ public:
       if (sp.shared_contract_identity != shared_contract_identity) {
         throw std::invalid_argument(
             "Qwen packed batch slot differs in execution contract");
+      }
+      if (s.verify) {
+        shape_key.verify_mask = static_cast<std::uint8_t>(
+            shape_key.verify_mask | (1U << b_idx));
       }
       const U32 w_b = U32(s.tokens.size());
       total_m += w_b;
@@ -14655,7 +14676,7 @@ public:
       shape_key.qsa_context_env = std::max<U32>(512U, qsa_env);
     }
     const bool will_use_batched_affine4_flash =
-        all_affine4 && flash_nax_prefill_ && !verify && max_w_run >= 16U;
+        all_affine4 && flash_nax_prefill_ && !any_verify && max_w_run >= 16U;
     if (all_affine4 && !will_use_batched_affine4_flash) {
       U32 env = max_slot_ctx;
       for (U32 cand : {2048U, 4096U, 8192U, 16384U, 32768U, 65536U}) {
@@ -14830,9 +14851,9 @@ public:
       }
     }
     const bool use_packed_verify_logits =
-        verify && ((mul(total_m, mul(v, 2U)) > logits.bytes) ||
-                   (shape_key.scatter_slot_logits && primary_nonzero_offset));
-    if (!primary_in_slices && (!verify || !use_packed_verify_logits)) {
+        any_verify && ((mul(total_m, mul(v, 2U)) > logits.bytes) ||
+                       (shape_key.scatter_slot_logits && primary_nonzero_offset));
+    if (!primary_in_slices && (!any_verify || !use_packed_verify_logits)) {
       has_last_logits = false;
     }
 
@@ -14897,7 +14918,7 @@ public:
     for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
       auto &sp = *slices[b_idx].slot_program->impl_;
       const U32 w_b = U32(slices[b_idx].tokens.size());
-      if (verify) {
+      if (slices[b_idx].verify) {
         sp.pending_verify = w_b;
         sp.has_last_logits = false;
       } else {

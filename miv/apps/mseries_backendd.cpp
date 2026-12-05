@@ -979,6 +979,8 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"contended_prefill_chunks", value.contended_prefill_chunks},
       {"packed_batch_calls", value.packed_batch_calls},
       {"packed_batch_tokens", value.packed_batch_tokens},
+      {"packed_mixed_batch_calls", value.packed_mixed_batch_calls},
+      {"packed_mixed_batch_tokens", value.packed_mixed_batch_tokens},
       {"lora_adapter", value.lora_adapter},
       {"lora_mode", value.lora_mode},
       {"lora_buffer_bytes", value.lora_buffer_bytes},
