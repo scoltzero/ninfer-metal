@@ -198,6 +198,40 @@ ModelComponent classify_model_component(std::string_view name) {
   return ModelComponent::text;
 }
 
+bool resolve_auto_ple_residency(const AutoPleResidencyInputs &in) noexcept {
+  if (in.ple_table_bytes == 0ULL) {
+    return false;
+  }
+  if (in.peer_model_count > 0U) {
+    return false;
+  }
+  if (in.max_concurrency > 2U || in.max_context > 262144U) {
+    return false;
+  }
+  constexpr std::uint64_t kMinResidentUmaBudgetBytes = 180ULL << 30;
+  constexpr std::uint64_t kMinResidentPhysRamBytes = 180ULL << 30;
+  if (in.physical_memory_bytes < kMinResidentPhysRamBytes) {
+    return false;
+  }
+  if (in.available_uma_budget_bytes > 0ULL) {
+    if (in.base_model_and_runtime_bytes > in.available_uma_budget_bytes ||
+        in.ple_table_bytes >
+            in.available_uma_budget_bytes - in.base_model_and_runtime_bytes) {
+      return false;
+    }
+    if (in.available_uma_budget_bytes < kMinResidentUmaBudgetBytes) {
+      return false;
+    }
+    const auto safe_hwm = static_cast<std::uint64_t>(
+        static_cast<double>(in.available_uma_budget_bytes) * 0.85);
+    if (in.base_model_and_runtime_bytes > safe_hwm ||
+        in.ple_table_bytes > safe_hwm - in.base_model_and_runtime_bytes) {
+      return false;
+    }
+  }
+  return true;
+}
+
 ModelMaterializationPlan
 plan_model_materialization(const ArtifactModel &artifact,
                            const MetalContext &context,
@@ -224,27 +258,36 @@ plan_model_materialization(const ArtifactModel &artifact,
         std::size_t size = sizeof(physical);
         ::sysctlbyname("hw.memsize", &physical, &size, nullptr, 0);
       }
-      select_ple = physical >= (160ULL << 30);
-      if (select_ple && options.memory_budget_bytes > 0) {
-        std::uint64_t base_bytes = 0;
-        std::uint64_t ple_bytes = 0;
-        for (const auto &object : artifact.objects()) {
-          const auto comp = classify_model_component(object.name);
-          if (comp == ModelComponent::ple_ngram) {
-            for (const auto &plane : object.planes)
-              ple_bytes += align_up(
-                  plane.bytes, std::max(options.plane_alignment, plane.alignment),
-                  "ple plane");
-          } else if (component_selected(selected, comp)) {
-            for (const auto &plane : object.planes)
-              base_bytes += align_up(
-                  plane.bytes, std::max(options.plane_alignment, plane.alignment),
-                  "weight plane");
-          }
+      std::uint64_t base_bytes = 0;
+      std::uint64_t ple_bytes = 0;
+      for (const auto &object : artifact.objects()) {
+        const auto comp = classify_model_component(object.name);
+        if (comp == ModelComponent::ple_ngram) {
+          for (const auto &plane : object.planes)
+            ple_bytes += align_up(
+                plane.bytes, std::max(options.plane_alignment, plane.alignment),
+                "ple plane");
+        } else if (component_selected(selected, comp)) {
+          for (const auto &plane : object.planes)
+            base_bytes += align_up(
+                plane.bytes, std::max(options.plane_alignment, plane.alignment),
+                "weight plane");
         }
-        if (ple_bytes > 0 && base_bytes + ple_bytes > options.memory_budget_bytes)
-          select_ple = false;
       }
+      const std::uint64_t base_and_runtime =
+          (options.runtime_overhead_bytes <=
+           std::numeric_limits<std::uint64_t>::max() - base_bytes)
+              ? (base_bytes + options.runtime_overhead_bytes)
+              : std::numeric_limits<std::uint64_t>::max();
+      select_ple = resolve_auto_ple_residency({
+          .physical_memory_bytes = physical,
+          .available_uma_budget_bytes = options.memory_budget_bytes,
+          .base_model_and_runtime_bytes = base_and_runtime,
+          .ple_table_bytes = ple_bytes,
+          .max_concurrency = options.max_concurrency,
+          .max_context = options.max_context,
+          .peer_model_count = options.peer_model_count,
+      });
     }
     selected[static_cast<size_t>(ModelComponent::ple_ngram)] = select_ple;
   }

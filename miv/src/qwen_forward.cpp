@@ -10003,6 +10003,7 @@ public:
                               ? 'a'
                               : (block.type == LayerType::mla_attention ? 'm'
                                                                         : 'g'));
+      wsig.u64(block.ple ? (block.ple_resident ? 2ULL : 1ULL) : 0ULL);
       for (const auto &[role, w] : block.operands) {
         wsig.str(role);
         wsig.weight(w);
@@ -11094,6 +11095,9 @@ public:
     sk_hash.u64(skey.slot_yarn_mask);
     sk_hash.u64(skey.slot_kv_accel_mask);
     sk_hash.u64(skey.qsa_context_env);
+    sk_hash.u64(skey.affine4_split_env);
+    sk_hash.u64(skey.bf16_split_env);
+    sk_hash.u64(qwen4_needs_cpu_ple_staging() ? 1ULL : 0ULL);
     for (std::size_t b_idx = 0; b_idx < B; ++b_idx) {
       sk_hash.u64(skey.slots[b_idx]->owner_id);
       sk_hash.u64(skey.widths[b_idx]);
@@ -14593,10 +14597,6 @@ public:
       return shared_primary_->impl_->run_packed_batch_impl(
           slices, use_icb, sample_in_icb, scatter_slot_logits);
     }
-    if (config.is_qwen4_exp && qwen4_needs_cpu_ple_staging()) {
-      throw std::invalid_argument(
-          "Qwen packed batch requires resident PLE for qwen4_exp");
-    }
     if (slices.empty() || slices.size() > 8U) {
       throw std::invalid_argument("Qwen packed batch requires 1..8 slot slices");
     }
@@ -14651,7 +14651,6 @@ public:
       sp.execution_started = true;
       sp.state_dirty_ = true;
       if (sp.pending_verify || s.tokens.empty() ||
-          (config.is_qwen4_exp && sp.qwen4_needs_cpu_ple_staging()) ||
           (config.is_qwen4_exp && !s.verify &&
            ((any_verify && s.tokens.size() != 1U) ||
             s.tokens.size() > sp.workspace_rows_)) ||
@@ -14741,6 +14740,8 @@ public:
 
     auto &entry = acquire_packed_profile(shape_key);
     auto &prof = entry.profile;
+
+    stage_ple_packed(slices);
 
     // Stage packed token_ids into primary workspace.
     std::fill_n(token_staging.begin(), prof.capacity, 0U);
@@ -20435,8 +20436,20 @@ public:
     static constexpr std::size_t kDefaultMaxPooledSlabs = 16U;
     std::mutex mutex;
     std::vector<std::shared_ptr<MetalBuffer>> free_slabs;
+    std::shared_ptr<std::atomic<U64>> total_slab_bytes =
+        std::make_shared<std::atomic<U64>>(0ULL);
+    std::atomic<U64> free_slab_bytes{0ULL};
     std::atomic<U64> next_epoch{1ULL};
     std::size_t max_pooled_slabs = kDefaultMaxPooledSlabs;
+
+    void recompute_free_bytes_locked() noexcept {
+      U64 sum = 0ULL;
+      for (const auto &s : free_slabs) {
+        if (s)
+          sum += s->size();
+      }
+      free_slab_bytes.store(sum, std::memory_order_relaxed);
+    }
 
     std::shared_ptr<MetalBuffer> acquire(const MetalContext &ctx,
                                          U64 min_bytes,
@@ -20461,6 +20474,7 @@ public:
         if (best_idx < free_slabs.size()) {
           auto slab = std::move(free_slabs[best_idx]);
           free_slabs.erase(free_slabs.begin() + std::ptrdiff_t(best_idx));
+          recompute_free_bytes_locked();
           return slab;
         }
         // Orphan-free resize: pop and destroy one undersized slab before
@@ -20474,10 +20488,19 @@ public:
               });
           evict_undersized = std::move(*smallest);
           free_slabs.erase(smallest);
+          recompute_free_bytes_locked();
         }
       }
       evict_undersized.reset();
-      return std::make_shared<MetalBuffer>(ctx.make_buffer(aligned_bytes));
+      auto raw_buf = std::make_unique<MetalBuffer>(ctx.make_buffer(aligned_bytes));
+      const U64 actual_sz = raw_buf->size();
+      auto counter = total_slab_bytes;
+      counter->fetch_add(actual_sz, std::memory_order_relaxed);
+      return std::shared_ptr<MetalBuffer>(
+          raw_buf.release(), [counter, actual_sz](MetalBuffer *ptr) noexcept {
+            counter->fetch_sub(actual_sz, std::memory_order_relaxed);
+            delete ptr;
+          });
     }
 
     void recycle(std::shared_ptr<MetalBuffer> slab) noexcept {
@@ -20494,16 +20517,25 @@ public:
         if (smallest != free_slabs.end() && *smallest &&
             (*smallest)->size() < slab->size()) {
           *smallest = std::move(slab);
+          recompute_free_bytes_locked();
         }
         return;
       }
       free_slabs.push_back(std::move(slab));
+      recompute_free_bytes_locked();
     }
 
     void trim(std::size_t keep_max = 0U) noexcept {
-      std::scoped_lock lock(mutex);
-      while (free_slabs.size() > keep_max)
-        free_slabs.pop_back();
+      std::vector<std::shared_ptr<MetalBuffer>> dropped;
+      {
+        std::scoped_lock lock(mutex);
+        while (free_slabs.size() > keep_max) {
+          dropped.push_back(std::move(free_slabs.back()));
+          free_slabs.pop_back();
+        }
+        recompute_free_bytes_locked();
+      }
+      dropped.clear();
     }
 
     U64 trim_free_list() noexcept {
@@ -20511,12 +20543,14 @@ public:
       {
         std::scoped_lock lock(mutex);
         dropped.swap(free_slabs);
+        free_slab_bytes.store(0ULL, std::memory_order_relaxed);
       }
       U64 freed = 0ULL;
       for (const auto &s : dropped) {
         if (s)
           freed += s->size();
       }
+      dropped.clear();
       return freed;
     }
   };
@@ -21965,13 +21999,11 @@ QwenForwardResult QwenForward::verify(std::span<const U32> tokens,
 }
 
 bool QwenForward::can_enqueue_verify(std::size_t count) const noexcept {
-  if (impl_->qwen4_needs_cpu_ple_staging())
-    return false;
   const_cast<Impl *>(impl_.get())->ensure_kv_awake();
   const auto &p = *impl_;
   if (!p.speculative_enabled || p.pending_verify != 0U ||
       p.ar_in_flight_count_ != 0U || p.prefill_in_flight_count_ != 0U ||
-      count == 0U || count > 32U) {
+      p.qwen4_needs_cpu_ple_staging() || count == 0U || count > 32U) {
     return false;
   }
   if (p.shared_primary_ != nullptr && count > p.workspace_rows_) {
@@ -22022,6 +22054,7 @@ QwenForward::enqueue_verify(std::span<const U32> tokens,
   auto &profile = *found;
 
   p.last_trace_tokens = 0U;
+  p.stage_ple(tokens, p.next_position);
   std::fill_n(p.token_staging.begin(), profile.capacity, 0U);
   std::copy(tokens.begin(), tokens.end(), p.token_staging.begin());
   const_cast<MetalBuffer *>(p.token_ids.buffer)
@@ -23663,6 +23696,44 @@ void QwenForward::trim_uma_checkpoint_pool(
   } else {
     pool->trim(max_pooled_slabs);
   }
+}
+
+std::uint64_t QwenForward::uma_checkpoint_pool_total_bytes() const noexcept {
+  const auto *pool = impl_->uma_ckpt_pool_.get();
+  if (!pool && impl_->shared_primary_ && impl_->shared_primary_->impl_) {
+    pool = impl_->shared_primary_->impl_->uma_ckpt_pool_.get();
+  }
+  return (pool && pool->total_slab_bytes)
+             ? pool->total_slab_bytes->load(std::memory_order_relaxed)
+             : 0ULL;
+}
+
+std::uint64_t QwenForward::uma_checkpoint_pool_free_bytes() const noexcept {
+  const auto *pool = impl_->uma_ckpt_pool_.get();
+  if (!pool && impl_->shared_primary_ && impl_->shared_primary_->impl_) {
+    pool = impl_->shared_primary_->impl_->uma_ckpt_pool_.get();
+  }
+  return pool ? pool->free_slab_bytes.load(std::memory_order_relaxed) : 0ULL;
+}
+
+std::uint64_t QwenForward::current_kv_arena_bytes() const noexcept {
+  const auto &p = *impl_;
+  if (p.shared_primary_ != nullptr) {
+    return 0ULL;
+  }
+  if (!p.page_pool) {
+    return 0ULL;
+  }
+  U64 sum = 0ULL;
+  for (const auto &b : p.blocks) {
+    if (!p.block_uses_kv_page_pool(b))
+      continue;
+    if (b.state0.buffer)
+      sum += b.state0.buffer->size();
+    if (b.type == LayerType::full_attention && b.state1.buffer)
+      sum += b.state1.buffer->size();
+  }
+  return sum;
 }
 
 std::uint64_t

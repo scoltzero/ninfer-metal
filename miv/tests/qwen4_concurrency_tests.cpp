@@ -260,24 +260,13 @@ void test_delegated_prefill_and_packed_batch_gate(
          .sampling = samp,
          .verify = false},
     }};
-    if (std::string_view(ple_mode) == "mmap") {
-      bool caught_mmap = false;
-      try {
-        (void)primary.run_packed_batch(ar_slices, true, true);
-      } catch (const std::invalid_argument &) {
-        caught_mmap = true;
-      }
-      require(caught_mmap,
-              "mmap PLE run_packed_batch on qwen4_exp must throw "
-              "std::invalid_argument");
-    } else {
-      const auto ar_res = primary.run_packed_batch_and_sample(ar_slices, true);
-      require(ar_res.slot_results.size() == 2U &&
-                  ar_res.sampling_host_read_bytes == 16U,
-              "resident PLE B=2 run_packed_batch_and_sample failed");
-      primary.reset();
-      secondary.reset();
-    }
+    const auto ar_res = primary.run_packed_batch_and_sample(ar_slices, true);
+    require(ar_res.slot_results.size() == 2U &&
+                ar_res.sampling_host_read_bytes == 16U,
+            std::string(ple_mode) +
+                " PLE B=2 run_packed_batch_and_sample failed");
+    primary.reset();
+    secondary.reset();
   }
 
   // 2. Delegated prefill on secondary slot (> 16 tokens, across run_trunk +
@@ -493,15 +482,10 @@ void test_engine_concurrency_matrix(const std::filesystem::path &fixture_dir,
   }
 
   const auto final_stats = conc->stats();
-  if (ple_mode == "mmap") {
-    require(final_stats.packed_batch_calls == 0U,
-            "mmap qwen4_exp must not execute packed_batch_calls");
-  } else {
-    require(final_stats.packed_batch_calls > 0U,
-            "resident qwen4_exp Engine must execute packed_batch_calls > 0 "
-            "(mtp=" +
-                std::to_string(use_mtp) + ")");
-  }
+  require(final_stats.packed_batch_calls > 0U,
+          ple_mode +
+              " qwen4_exp Engine must execute packed_batch_calls > 0 (mtp=" +
+              std::to_string(use_mtp) + ")");
   if (use_mtp) {
     require(final_stats.spec_rounds > 0U,
             "expected MTP spec_rounds > 0 on concurrent qwen4_exp");

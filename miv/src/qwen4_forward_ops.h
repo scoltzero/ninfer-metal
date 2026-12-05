@@ -37,6 +37,57 @@ void stage_ple(std::span<const U32> tokens, U32 position,
       ->write(std::as_bytes(tokens), U64(position) * 4);
 }
 
+void stage_ple_packed(std::span<const PackedSlotSlice> slices) {
+  if (slices.empty() || std::ranges::none_of(blocks, [](const Block &b) {
+        return b.ple && !b.ple_resident;
+      }))
+    return;
+  const U32 context = U32(config.ngram_size - 1);
+  const U32 eos_id = U32(config.eos_token_id);
+  std::vector<std::vector<U32>> priors(slices.size(),
+                                       std::vector<U32>(context, eos_id));
+  U64 total_tokens = 0;
+  for (std::size_t s = 0; s < slices.size(); ++s) {
+    Impl &sp = *slices[s].slot_program->impl_;
+    if (!sp.ple_tokens.buffer)
+      return;
+    const U32 pos = sp.next_position;
+    const U32 n = std::min(pos, context);
+    if (n) {
+      auto bytes = sp.ple_tokens.buffer->view(U64(pos - n) * 4, U64(n) * 4);
+      std::memcpy(priors[s].data() + context - n, bytes.data(), bytes.size());
+      auto eos = std::find(priors[s].rbegin(), priors[s].rend(), eos_id);
+      if (eos != priors[s].rend())
+        std::fill(priors[s].begin(), eos.base(), eos_id);
+    }
+    total_tokens += slices[s].tokens.size();
+  }
+  for (const auto &block : blocks) {
+    if (!block.ple || block.ple_resident)
+      continue;
+    const U64 heads = U64(config.ple_embed_dim / block.ple->width);
+    std::vector<U64> all_rows;
+    all_rows.reserve(total_tokens * heads);
+    for (std::size_t s = 0; s < slices.size(); ++s) {
+      auto history = priors[s];
+      auto slot_rows = block.ple->indices(slices[s].tokens, history);
+      all_rows.insert(all_rows.end(), slot_rows.begin(), slot_rows.end());
+    }
+    auto packed = block.ple->read_rows(all_rows);
+    const_cast<MetalBuffer *>(block.codes.buffer)
+        ->write(std::as_bytes(std::span(packed.codes)));
+    const_cast<MetalBuffer *>(block.scales.buffer)
+        ->write(std::as_bytes(std::span(packed.scales)));
+    const_cast<MetalBuffer *>(block.biases.buffer)
+        ->write(std::as_bytes(std::span(packed.biases)));
+  }
+  for (std::size_t s = 0; s < slices.size(); ++s) {
+    Impl &sp = *slices[s].slot_program->impl_;
+    const_cast<MetalBuffer *>(sp.ple_tokens.buffer)
+        ->write(std::as_bytes(slices[s].tokens), U64(sp.next_position) * 4);
+  }
+}
+
 struct PleShardDescGpu {
   U64 first_row = 0;
   U64 end_row = 0;
@@ -933,70 +984,78 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
                                  bool all_w_eq_1, Ref packed_input_tokens,
                                  bool &ple_tokens_committed,
                                  PosPatchFn &&on_pos_patch) {
-  if (!b.ple_resident) {
-    throw std::invalid_argument(
-        "Qwen4 packed PLE layer requires resident PLE shards");
-  }
   const std::size_t B = slots.size();
   const U32 streams = U32(config.hc_count), w = h * streams;
   const U32 ple_k = U32(config.ple_embed_dim);
+  const auto &table = *b.ple;
+  const U32 heads = ple_k / table.width;
 
-  // 1. Commit packed input tokens into each slot's private ple_tokens history.
-  if (!ple_tokens_committed) {
+  if (b.ple_resident) {
+    // 1. Commit packed input tokens into each slot's private ple_tokens history.
+    if (!ple_tokens_committed) {
+      for (std::size_t s = 0; s < B; ++s) {
+        Impl &sp = *slots[s];
+        const U32 w_s = widths[s];
+        const U32 r_off = row_offs[s];
+        const U32 pos_ph = 0xFF000000U | U32(s);
+        Ref slot_toks = row_slice_ref(packed_input_tokens, r_off, w_s, 1U, 4U);
+        auto &copy = e.emit(
+            "qwen_forward", "qwen4_commit_tokens", {.width = w_s}, {.width = 64},
+            {slot_toks, sp.ple_tokens},
+            s > 0U ? std::optional<bool>{false} : std::nullopt);
+        const U64 off_ct = e.dynamic(copy, 2, words({w_s, pos_ph}));
+        on_pos_patch(U32(s), off_ct, 1U);
+      }
+      ple_tokens_committed = true;
+    }
+
+    // 2. B concurrent resident hash lookups writing disjoint slices of ple_embed.
+    const auto &batches = get_ple_resident_batches(b);
+    const U32 groups_per_head = (table.width + 31u) / 32u;
+    const Ref mul_ref = plane(b.get("layer_multipliers"), "data");
+    const Ref off_ref = plane(b.get("ngram_heads_offsets"), "data");
+    const Ref sz_ref = plane(b.get("ngram_heads_vocab_sizes"), "data");
+    bool first_lookup = true;
     for (std::size_t s = 0; s < B; ++s) {
-      Impl &sp = *slots[s];
+      const Impl &sp = *slots[s];
       const U32 w_s = widths[s];
       const U32 r_off = row_offs[s];
       const U32 pos_ph = 0xFF000000U | U32(s);
-      Ref slot_toks = row_slice_ref(packed_input_tokens, r_off, w_s, 1U, 4U);
-      auto &copy = e.emit(
-          "qwen_forward", "qwen4_commit_tokens", {.width = w_s}, {.width = 64},
-          {slot_toks, sp.ple_tokens},
-          s > 0U ? std::optional<bool>{false} : std::nullopt);
-      const U64 off_ct = e.dynamic(copy, 2, words({w_s, pos_ph}));
-      on_pos_patch(U32(s), off_ct, 1U);
+      Ref slot_ple_embed = row_slice_ref(ple_embed, r_off, w_s, ple_k);
+      for (const auto &batch : batches) {
+        auto &d = e.emit(
+            "qwen_forward", "qwen4_ple_hash_lookup_resident",
+            {.width = 32, .height = U64(w_s) * heads * groups_per_head},
+            {.width = 32},
+            {sp.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, slot_ple_embed,
+             batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
+             batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
+             batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
+             batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
+             batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]},
+            first_lookup);
+        first_lookup = false;
+        const U64 off_lk = e.dynamic(
+            d, 26,
+            words({w_s, pos_ph, U32(config.ngram_size),
+                   U32(config.heads_per_ngram), U32(config.eos_token_id), heads,
+                   table.width, table.bits, batch.num_shards, groups_per_head,
+                   U32(batch.first_row), U32(batch.first_row >> 32),
+                   U32(batch.end_row), U32(batch.end_row >> 32),
+                   word(table.weight_scale), 0u}));
+        on_pos_patch(U32(s), off_lk, 1U);
+      }
     }
-    ple_tokens_committed = true;
-  }
-
-  // 2. B concurrent resident hash lookups writing disjoint slices of ple_embed.
-  const auto &table = *b.ple;
-  const U32 heads = ple_k / table.width;
-  const auto &batches = get_ple_resident_batches(b);
-  const U32 groups_per_head = (table.width + 31u) / 32u;
-  const Ref mul_ref = plane(b.get("layer_multipliers"), "data");
-  const Ref off_ref = plane(b.get("ngram_heads_offsets"), "data");
-  const Ref sz_ref = plane(b.get("ngram_heads_vocab_sizes"), "data");
-  bool first_lookup = true;
-  for (std::size_t s = 0; s < B; ++s) {
-    const Impl &sp = *slots[s];
-    const U32 w_s = widths[s];
-    const U32 r_off = row_offs[s];
-    const U32 pos_ph = 0xFF000000U | U32(s);
-    Ref slot_ple_embed = row_slice_ref(ple_embed, r_off, w_s, ple_k);
-    for (const auto &batch : batches) {
-      auto &d = e.emit(
-          "qwen_forward", "qwen4_ple_hash_lookup_resident",
-          {.width = 32, .height = U64(w_s) * heads * groups_per_head},
-          {.width = 32},
-          {sp.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, slot_ple_embed,
-           batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
-           batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
-           batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
-           batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
-           batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]},
-          first_lookup);
-      first_lookup = false;
-      const U64 off_lk = e.dynamic(
-          d, 26,
-          words({w_s, pos_ph, U32(config.ngram_size),
-                 U32(config.heads_per_ngram), U32(config.eos_token_id), heads,
-                 table.width, table.bits, batch.num_shards, groups_per_head,
-                 U32(batch.first_row), U32(batch.first_row >> 32),
-                 U32(batch.end_row), U32(batch.end_row >> 32),
-                 word(table.weight_scale), 0u}));
-      on_pos_patch(U32(s), off_lk, 1U);
-    }
+  } else {
+    // 1-2. Staged mmap PLE: stage_ple_packed() already gathered per-slot N-gram
+    // rows into contiguous b.codes/b.scales/b.biases and committed sp.ple_tokens.
+    const U64 end = U64(total_m) * heads;
+    auto &d = e.emit("qwen_forward", "qwen4_ple_lookup",
+                     {.width = U64(total_m) * ple_k}, {.width = 128},
+                     {b.indices, b.codes, b.scales, b.biases, ple_embed}, true);
+    e.dynamic(d, 5,
+              words({total_m, heads, table.width, table.bits, 0u, 0u, U32(end),
+                     U32(end >> 32), word(table.weight_scale), 1u}));
   }
 
   // 3. Shared 1x kp + vp NAX GEMMs across all total_m rows.
