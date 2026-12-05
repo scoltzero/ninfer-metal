@@ -647,6 +647,8 @@ struct StatsReport {
   std::uint64_t contended_prefill_chunks = 0;
   std::uint64_t packed_batch_calls = 0;
   std::uint64_t packed_batch_tokens = 0;
+  std::uint64_t packed_mixed_batch_calls = 0;
+  std::uint64_t packed_mixed_batch_tokens = 0;
   std::string lora_adapter;
   std::string lora_mode;
   std::uint64_t lora_buffer_bytes = 0;

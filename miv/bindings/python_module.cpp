@@ -286,6 +286,10 @@ NB_MODULE(omlx_m5_native, module) {
               &StatsReport::contended_prefill_chunks)
       .def_ro("packed_batch_calls", &StatsReport::packed_batch_calls)
       .def_ro("packed_batch_tokens", &StatsReport::packed_batch_tokens)
+      .def_ro("packed_mixed_batch_calls",
+              &StatsReport::packed_mixed_batch_calls)
+      .def_ro("packed_mixed_batch_tokens",
+              &StatsReport::packed_mixed_batch_tokens)
       .def_ro("prefill_linear_mode", &StatsReport::prefill_linear_mode)
       .def_ro("prefill_linear_mode_effective",
               &StatsReport::prefill_linear_mode_effective)

@@ -3908,7 +3908,7 @@ public:
     session_execution_identity_ =
         owner_.session_execution_identity_for(session_rope_scaling_);
     program().configure_rope_scaling(session_rope_scaling_);
-    if (mtp()) {
+    if (mtp() && !is_structured_classifier()) {
       mtp()->configure_rope_scaling(session_rope_scaling_);
     }
     if (owner_.kv_accel_resolution.p1_actkv_enabled &&
@@ -4160,7 +4160,7 @@ public:
       if (pending_draft_common_end_ == 0U)
         draft()->reset();
     }
-    if (mtp()) {
+    if (mtp() && !is_structured_classifier()) {
       if (auto *mc = mtp_controller())
         mc->on_new_request(std::uint32_t(prompt_.size()), sampling_.temperature);
       bool reused_mtp_kv = restored_mtp_prefix;
@@ -4237,7 +4237,7 @@ public:
         }
       }
       program().reset();
-      if (mtp()) {
+      if (mtp() && !is_structured_classifier()) {
         const bool keep_mtp =
             owner_.mtp_shared_kv_pages == 0U &&
             !unwinding && !hard_aborted &&
@@ -10569,22 +10569,26 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
     }
     const auto batch_round_begin = RoundCostRecorder::Clock::now();
     try {
-      const bool all_single_token = std::all_of(
-          pending.begin(), pending.end(), [](const PendingItem &item) {
-            return item.task->pending_input_.size() == 1U;
-          });
       const bool any_verify_parity = std::any_of(
           pending.begin(), pending.end(), [](const PendingItem &item) {
             return item.task->use_verify_parity_t1();
           });
+      const bool qwen4_slices_eligible =
+          total_batch_tokens <= 24U &&
+          std::all_of(pending.begin(), pending.end(),
+                      [](const PendingItem &item) {
+                        const auto n = item.task->pending_input_.size();
+                        return item.task->pending_verify_ ? (n >= 1U && n <= 8U)
+                                                          : (n == 1U);
+                      });
       const bool use_packed_batch =
           !any_verify_parity && owner.slot_batch_enabled &&
-          (!owner.config.is_qwen4_exp ||
-           (!qwen4_packed_batch_disabled() &&
-            !owner.qwen4_needs_cpu_ple_staging() &&
-            (all_verify || all_single_token))) &&
           pending.size() >= 2 && !owner.shared_head &&
-          (all_verify || none_verify);
+          (owner.config.is_qwen4_exp
+               ? (!qwen4_packed_batch_disabled() &&
+                  !owner.qwen4_needs_cpu_ple_staging() &&
+                  qwen4_slices_eligible)
+               : (all_verify || none_verify));
       MetalSubmission forward;
       MetalSubmission projection;
       bool fused_sampled = false;
@@ -10655,10 +10659,22 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         }
         for (std::size_t p_i = 0; p_i < pending.size(); ++p_i)
           pending[p_i].packed_result = std::move(packed_out.slot_results[p_i]);
+        const bool is_mixed_packed =
+            (!all_verify && !none_verify) ||
+            std::adjacent_find(
+                pending.begin(), pending.end(),
+                [](const PendingItem &a, const PendingItem &b) {
+                  return a.task->pending_input_.size() !=
+                         b.task->pending_input_.size();
+                }) != pending.end();
         {
           std::scoped_lock lock(stats_mutex_);
           ++backend_stats_.packed_batch_calls;
           backend_stats_.packed_batch_tokens += total_batch_tokens;
+          if (is_mixed_packed) {
+            ++backend_stats_.packed_mixed_batch_calls;
+            backend_stats_.packed_mixed_batch_tokens += total_batch_tokens;
+          }
         }
       } else {
         std::vector<MetalCommandInvocation> calls;
@@ -11282,6 +11298,8 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
   stats.contended_prefill_chunks = backend_stats_.contended_prefill_chunks;
   stats.packed_batch_calls = backend_stats_.packed_batch_calls;
   stats.packed_batch_tokens = backend_stats_.packed_batch_tokens;
+  stats.packed_mixed_batch_calls = backend_stats_.packed_mixed_batch_calls;
+  stats.packed_mixed_batch_tokens = backend_stats_.packed_mixed_batch_tokens;
   stats.lora_adapter = backend_stats_.lora_adapter;
   stats.lora_mode = backend_stats_.lora_mode;
   stats.lora_buffer_bytes = backend_stats_.lora_buffer_bytes;
