@@ -6149,7 +6149,7 @@ public:
           emit_paged_flash_prefill_sage2(
               e, c, t, s2_env, /*is_affine4=*/qsa_planar_affine,
               /*sparse_minference=*/false, q_ref, gate_ref, state_block.state0,
-              state_block.state1, mix_ref, table_ref, kv_pos_ref, params,
+              state_block.state1, mix_ref, qsa_table_ref, kv_pos_ref, params,
               sage2_kv_ws_, sage2_kv_ws_layout_, std::nullopt, std::nullopt,
               /*use_active_kv_pos=*/false);
           e.profile.used_sage2 = true;
@@ -6161,14 +6161,14 @@ public:
           if (qsa_planar_affine && c.head_dim == 256) {
             emit_paged_flash_prefill_affine4_g128(
                 e, c, t, q_ref, gate_ref, state_block.state0,
-                state_block.state1, mix_ref, table_ref, kv_pos_ref,
+                state_block.state1, mix_ref, qsa_table_ref, kv_pos_ref,
                 std::move(params), decoupled);
             return;
           }
           if (!qsa_affine) {
             emit_paged_flash_prefill_nax(
                 e, c, t, q_ref, gate_ref, state_block.state0,
-                state_block.state1, mix_ref, table_ref, kv_pos_ref,
+                state_block.state1, mix_ref, qsa_table_ref, kv_pos_ref,
                 std::move(params), decoupled);
             return;
           }

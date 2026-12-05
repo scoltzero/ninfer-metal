@@ -41,7 +41,8 @@ inline float qsa_input(device const bfloat *src, ulong base, uint d,
 }
 
 inline float qwen4_inv_freq(float theta, uint j, uint half_dim) {
-  return 1.0f / pow(theta, float(j) / float(half_dim));
+  return precise::divide(
+      1.0f, precise::pow(theta, precise::divide(float(j), float(half_dim))));
 }
 
 __attribute__((always_inline)) inline bool qwen4_yarn_sincos(
@@ -66,8 +67,8 @@ __attribute__((always_inline)) inline bool qwen4_yarn_sincos(
     }
   }
   const float angle = float(pos) * qwen4_inv_freq(theta, j, rot_dim / 2u);
-  cs = cos(angle);
-  sn = sin(angle);
+  cs = precise::cos(angle);
+  sn = precise::sin(angle);
   return false;
 }
 
@@ -860,19 +861,27 @@ inline void qsa_page_ptrs_hd256(device const uchar *cache, uint phys, uint kvh,
 }
 
 template <uint KV_MODE>
-inline void qsa_load_vec_hd256(device const uchar *codes_base,
-                               device const QfAffine4VecMeta *meta_base,
-                               uint within, uint page_tokens, uint kvh, uint kh,
-                               uint lane, thread half4 &out0,
-                               thread half4 &out1) {
-  if (KV_MODE == 0u) {
-    device const bfloat *bf_page =
-        reinterpret_cast<device const bfloat *>(codes_base);
-    device const bfloat4 *v4 = reinterpret_cast<device const bfloat4 *>(
-        bf_page + (ulong(within) * kh + kvh) * 256ul);
-    out0 = half4(float4(v4[lane]));
-    out1 = half4(float4(v4[32u + lane]));
-  } else {
+struct QsaVecOps {
+  using QVec4 = half4;
+  using KVVec4 = half4;
+
+  __attribute__((always_inline)) static inline void load_q(
+      device const bfloat4 *q4, uint lane, float scale, thread half4 &q0,
+      thread half4 &q1) {
+    q0 = half4(float4(q4[lane]) * scale);
+    q1 = half4(float4(q4[32u + lane]) * scale);
+  }
+
+  __attribute__((always_inline)) static inline void zero_q(thread half4 &q0,
+                                                           thread half4 &q1) {
+    q0 = half4(0.0h);
+    q1 = half4(0.0h);
+  }
+
+  __attribute__((always_inline)) static inline void load_kv(
+      device const uchar *codes_base, device const QfAffine4VecMeta *meta_base,
+      uint within, uint page_tokens, uint /*kvh*/, uint /*kh*/, uint lane,
+      thread half4 &out0, thread half4 &out1) {
     const QfAffine4VecMeta m = meta_base[within];
     const ushort pk0 = reinterpret_cast<device const ushort *>(
         codes_base + ulong(within) * 64ul)[lane];
@@ -886,6 +895,55 @@ inline void qsa_load_vec_hd256(device const uchar *codes_base,
     out0 = fma(half4(u0), half4(m.scale[0]), half4(m.zero[0]));
     out1 = fma(half4(u1), half4(m.scale[1]), half4(m.zero[1]));
   }
+
+  __attribute__((always_inline)) static inline float dot_qk(
+      half4 q0, half4 q1, half4 k0, half4 k1, float /*scale*/) {
+    const half4 dp = fma(q0, k0, q1 * k1);
+    const float2 dp01 = float2(dp.xy) + float2(dp.zw);
+    return simd_sum(dp01.x + dp01.y);
+  }
+};
+
+template <>
+struct QsaVecOps<0u> {
+  using QVec4 = bfloat4;
+  using KVVec4 = bfloat4;
+
+  __attribute__((always_inline)) static inline void load_q(
+      device const bfloat4 *q4, uint lane, float /*scale*/, thread bfloat4 &q0,
+      thread bfloat4 &q1) {
+    q0 = q4[lane];
+    q1 = q4[32u + lane];
+  }
+
+  __attribute__((always_inline)) static inline void zero_q(thread bfloat4 &q0,
+                                                           thread bfloat4 &q1) {
+    q0 = bfloat4(bfloat(0.0f));
+    q1 = bfloat4(bfloat(0.0f));
+  }
+
+  __attribute__((always_inline)) static inline void load_kv(
+      device const uchar *codes_base,
+      device const QfAffine4VecMeta * /*meta_base*/, uint within,
+      uint /*page_tokens*/, uint kvh, uint kh, uint lane, thread bfloat4 &out0,
+      thread bfloat4 &out1) {
+    device const bfloat *bf_page =
+        reinterpret_cast<device const bfloat *>(codes_base);
+    device const bfloat4 *v4 = reinterpret_cast<device const bfloat4 *>(
+        bf_page + (ulong(within) * kh + kvh) * 256ul);
+    out0 = v4[lane];
+    out1 = v4[32u + lane];
+  }
+
+  __attribute__((always_inline)) static inline float dot_qk(
+      bfloat4 q0, bfloat4 q1, bfloat4 k0, bfloat4 k1, float scale) {
+    const float4 dp = fma(float4(q0), float4(k0), float4(q1) * float4(k1));
+    return simd_sum((dp.x + dp.y) + (dp.z + dp.w)) * scale;
+  }
+};
+
+__attribute__((always_inline)) inline half4 qsa_pack_partial_half4(float4 v) {
+  return half4(clamp(v, float4(-65504.0f), float4(65504.0f)));
 }
 
 template <uint KV_MODE, bool SPLIT_MODE>
@@ -896,6 +954,10 @@ inline void qsa_attention_hd256_core(
     device const uint *pages, device const uint *selected,
     constant QfPagedAttentionParams &p, constant QsaSplitParams &qsa, uint lane,
     uint sg, uint3 g) {
+  using VecOps = QsaVecOps<KV_MODE>;
+  using QVec4 = typename VecOps::QVec4;
+  using KVVec4 = typename VecOps::KVVec4;
+
   const uint gqa = p.query_heads / p.key_value_heads;
   const uint tgs_per_kv = (gqa + 11u) / 12u;
   const uint tgs_per_tok = p.key_value_heads * tgs_per_kv;
@@ -940,11 +1002,10 @@ inline void qsa_attention_hd256_core(
   }
 
   constexpr float kInvSqrt256 = 0.0625f;
-  constexpr float kLog2E = 1.4426950408889634f;
 
-  // Keep Q pre-scaled by 1/sqrt(256) in half4 for 2x-rate FP16 dot-product FMA
-  // (10-bit mantissa > BF16's 7-bit, half the VGPRs of float4, zero inner cvt).
-  half4 qh0[3], qh1[3];
+  // BF16 (`KV_MODE == 0`) keeps unrounded `bfloat4` Q + exact FP32 dot product;
+  // Affine4 (`KV_MODE != 0`) keeps pre-scaled `half4` Q for 2x-rate FP16 FMA.
+  QVec4 qh0[3], qh1[3];
   float4 acc0[3], acc1[3];
   float hi[3], den[3];
   for (uint h = 0u; h < 3u; ++h) {
@@ -952,11 +1013,9 @@ inline void qsa_attention_hd256_core(
       device const bfloat *q_row = q + ulong(t) * p.query_token_stride +
                                    ulong(head0 + h) * p.query_head_stride;
       device const bfloat4 *q4 = reinterpret_cast<device const bfloat4 *>(q_row);
-      qh0[h] = half4(float4(q4[lane]) * kInvSqrt256);
-      qh1[h] = half4(float4(q4[32u + lane]) * kInvSqrt256);
+      VecOps::load_q(q4, lane, kInvSqrt256, qh0[h], qh1[h]);
     } else {
-      qh0[h] = half4(0.0h);
-      qh1[h] = half4(0.0h);
+      VecOps::zero_q(qh0[h], qh1[h]);
     }
     acc0[h] = float4(0.0f);
     acc1[h] = float4(0.0f);
@@ -985,14 +1044,12 @@ inline void qsa_attention_hd256_core(
       float sc[3][4];
       #pragma clang loop unroll(full)
       for (uint k = 0u; k < 4u; ++k) {
-        half4 k0, k1;
-        qsa_load_vec_hd256<KV_MODE>(k_codes, k_meta, within0 + k, p.page_tokens,
-                                    kvh, p.key_value_heads, lane, k0, k1);
+        KVVec4 k0, k1;
+        VecOps::load_kv(k_codes, k_meta, within0 + k, p.page_tokens, kvh,
+                        p.key_value_heads, lane, k0, k1);
         #pragma clang loop unroll(full)
         for (uint h = 0u; h < 3u; ++h) {
-          const half4 dp = fma(qh0[h], k0, qh1[h] * k1);
-          const float2 dp01 = float2(dp.xy) + float2(dp.zw);
-          sc[h][k] = simd_sum(dp01.x + dp01.y);
+          sc[h][k] = VecOps::dot_qk(qh0[h], qh1[h], k0, k1, kInvSqrt256);
         }
       }
 
@@ -1002,12 +1059,11 @@ inline void qsa_attention_hd256_core(
         const float bmax =
             max(max(sc[h][0], sc[h][1]), max(sc[h][2], sc[h][3]));
         const float m = max(hi[h], bmax);
-        const float a =
-            (hi[h] == -INFINITY) ? 0.0f : fast::exp2((hi[h] - m) * kLog2E);
-        const float w0 = fast::exp2((sc[h][0] - m) * kLog2E);
-        const float w1 = fast::exp2((sc[h][1] - m) * kLog2E);
-        const float w2 = fast::exp2((sc[h][2] - m) * kLog2E);
-        const float w3 = fast::exp2((sc[h][3] - m) * kLog2E);
+        const float a = (hi[h] == -INFINITY) ? 0.0f : exp(hi[h] - m);
+        const float w0 = exp(sc[h][0] - m);
+        const float w1 = exp(sc[h][1] - m);
+        const float w2 = exp(sc[h][2] - m);
+        const float w3 = exp(sc[h][3] - m);
         den[h] = fma(den[h], a, (w0 + w1) + (w2 + w3));
         hi[h] = m;
         acc0[h] *= a;
@@ -1025,11 +1081,11 @@ inline void qsa_attention_hd256_core(
 
       #pragma clang loop unroll(full)
       for (uint k = 0u; k < 4u; ++k) {
-        half4 v0_h, v1_h;
-        qsa_load_vec_hd256<KV_MODE>(v_codes, v_meta, within0 + k, p.page_tokens,
-                                    kvh, p.key_value_heads, lane, v0_h, v1_h);
-        const float4 v0 = float4(v0_h);
-        const float4 v1 = float4(v1_h);
+        KVVec4 v0_raw, v1_raw;
+        VecOps::load_kv(v_codes, v_meta, within0 + k, p.page_tokens, kvh,
+                        p.key_value_heads, lane, v0_raw, v1_raw);
+        const float4 v0 = float4(v0_raw);
+        const float4 v1 = float4(v1_raw);
         #pragma clang loop unroll(full)
         for (uint h = 0u; h < 3u; ++h) {
           acc0[h] = fma(float4(w[h][k]), v0, acc0[h]);
@@ -1054,20 +1110,18 @@ inline void qsa_attention_hd256_core(
                                      p.page_tokens, k_codes, k_meta);
         qsa_page_ptrs_hd256<KV_MODE>(vc, phys, kvh, p.key_value_heads,
                                      p.page_tokens, v_codes, v_meta);
-        half4 k0, k1, v0, v1;
-        qsa_load_vec_hd256<KV_MODE>(k_codes, k_meta, within, p.page_tokens, kvh,
-                                    p.key_value_heads, lane, k0, k1);
-        qsa_load_vec_hd256<KV_MODE>(v_codes, v_meta, within, p.page_tokens, kvh,
-                                    p.key_value_heads, lane, v0, v1);
+        KVVec4 k0, k1, v0, v1;
+        VecOps::load_kv(k_codes, k_meta, within, p.page_tokens, kvh,
+                        p.key_value_heads, lane, k0, k1);
+        VecOps::load_kv(v_codes, v_meta, within, p.page_tokens, kvh,
+                        p.key_value_heads, lane, v0, v1);
         #pragma clang loop unroll(full)
         for (uint h = 0u; h < 3u; ++h) {
-          const half4 dp = fma(qh0[h], k0, qh1[h] * k1);
-          const float2 dp01 = float2(dp.xy) + float2(dp.zw);
-          const float score = simd_sum(dp01.x + dp01.y);
+          const float score =
+              VecOps::dot_qk(qh0[h], qh1[h], k0, k1, kInvSqrt256);
           const float m = max(hi[h], score);
-          const float a =
-              (hi[h] == -INFINITY) ? 0.0f : fast::exp2((hi[h] - m) * kLog2E);
-          const float b = fast::exp2((score - m) * kLog2E);
+          const float a = (hi[h] == -INFINITY) ? 0.0f : exp(hi[h] - m);
+          const float b = exp(score - m);
           den[h] = fma(den[h], a, b);
           hi[h] = m;
           acc0[h] = fma(float4(b), float4(v0), acc0[h] * a);
@@ -1092,20 +1146,18 @@ inline void qsa_attention_hd256_core(
                                    p.page_tokens, k_codes, k_meta);
       qsa_page_ptrs_hd256<KV_MODE>(vc, phys, kvh, p.key_value_heads,
                                    p.page_tokens, v_codes, v_meta);
-      half4 k0, k1, v0, v1;
-      qsa_load_vec_hd256<KV_MODE>(k_codes, k_meta, within, p.page_tokens, kvh,
-                                  p.key_value_heads, lane, k0, k1);
-      qsa_load_vec_hd256<KV_MODE>(v_codes, v_meta, within, p.page_tokens, kvh,
-                                  p.key_value_heads, lane, v0, v1);
+      KVVec4 k0, k1, v0, v1;
+      VecOps::load_kv(k_codes, k_meta, within, p.page_tokens, kvh,
+                      p.key_value_heads, lane, k0, k1);
+      VecOps::load_kv(v_codes, v_meta, within, p.page_tokens, kvh,
+                      p.key_value_heads, lane, v0, v1);
       #pragma clang loop unroll(full)
       for (uint h = 0u; h < 3u; ++h) {
-        const half4 dp = fma(qh0[h], k0, qh1[h] * k1);
-        const float2 dp01 = float2(dp.xy) + float2(dp.zw);
-        const float score = simd_sum(dp01.x + dp01.y);
+        const float score =
+            VecOps::dot_qk(qh0[h], qh1[h], k0, k1, kInvSqrt256);
         const float m = max(hi[h], score);
-        const float a =
-            (hi[h] == -INFINITY) ? 0.0f : fast::exp2((hi[h] - m) * kLog2E);
-        const float b = fast::exp2((score - m) * kLog2E);
+        const float a = (hi[h] == -INFINITY) ? 0.0f : exp(hi[h] - m);
+        const float b = exp(score - m);
         den[h] = fma(den[h], a, b);
         hi[h] = m;
         acc0[h] = fma(float4(b), float4(v0), acc0[h] * a);
@@ -1126,8 +1178,8 @@ inline void qsa_attention_hd256_core(
       const float inv_den = (den[h] > 0.0f) ? (1.0f / den[h]) : 0.0f;
       device half4 *po4 =
           reinterpret_cast<device half4 *>(partial_output + rec * 256ul);
-      po4[lane] = half4(acc0[h] * inv_den);
-      po4[32u + lane] = half4(acc1[h] * inv_den);
+      po4[lane] = qsa_pack_partial_half4(acc0[h] * inv_den);
+      po4[32u + lane] = qsa_pack_partial_half4(acc1[h] * inv_den);
     }
   } else {
     for (uint h = 0u; h < active_h; ++h) {
@@ -4233,6 +4285,10 @@ inline void qsa_t1_single_pass_hd256_core(
     constant QsaSplitParams &qsa, threadgroup float *sg_m,
     threadgroup float *sg_l, threadgroup float *tg_o, uint tid, uint lane,
     uint sg, uint3 g) {
+  using VecOps = QsaVecOps<KV_MODE>;
+  using QVec4 = typename VecOps::QVec4;
+  using KVVec4 = typename VecOps::KVVec4;
+
   const uint logical_head = g.y;
   const uint t = logical_head / p.query_heads;
   if (t >= p.tokens)
@@ -4254,13 +4310,12 @@ inline void qsa_t1_single_pass_hd256_core(
     return;
 
   constexpr float kInvSqrt256 = 0.0625f;
-  constexpr float kLog2E = 1.4426950408889634f;
 
   device const bfloat *q_row = q + ulong(t) * p.query_token_stride +
                                ulong(head) * p.query_head_stride;
   device const bfloat4 *q4 = reinterpret_cast<device const bfloat4 *>(q_row);
-  const half4 qh0 = half4(float4(q4[lane]) * kInvSqrt256);
-  const half4 qh1 = half4(float4(q4[32u + lane]) * kInvSqrt256);
+  QVec4 qh0, qh1;
+  VecOps::load_q(q4, lane, kInvSqrt256, qh0, qh1);
 
   float4 acc0(0.0f), acc1(0.0f);
   float hi = -INFINITY;
@@ -4288,23 +4343,19 @@ inline void qsa_t1_single_pass_hd256_core(
         float sc[4];
         #pragma clang loop unroll(full)
         for (uint k = 0u; k < 4u; ++k) {
-          half4 k0, k1;
-          qsa_load_vec_hd256<KV_MODE>(k_codes, k_meta, within0 + k,
-                                      p.page_tokens, kvh, p.key_value_heads,
-                                      lane, k0, k1);
-          const half4 dp = fma(qh0, k0, qh1 * k1);
-          const float2 dp01 = float2(dp.xy) + float2(dp.zw);
-          sc[k] = simd_sum(dp01.x + dp01.y);
+          KVVec4 k0, k1;
+          VecOps::load_kv(k_codes, k_meta, within0 + k, p.page_tokens, kvh,
+                          p.key_value_heads, lane, k0, k1);
+          sc[k] = VecOps::dot_qk(qh0, qh1, k0, k1, kInvSqrt256);
         }
 
         const float bmax = max(max(sc[0], sc[1]), max(sc[2], sc[3]));
         const float m = max(hi, bmax);
-        const float a =
-            (hi == -INFINITY) ? 0.0f : fast::exp2((hi - m) * kLog2E);
-        const float w0 = fast::exp2((sc[0] - m) * kLog2E);
-        const float w1 = fast::exp2((sc[1] - m) * kLog2E);
-        const float w2 = fast::exp2((sc[2] - m) * kLog2E);
-        const float w3 = fast::exp2((sc[3] - m) * kLog2E);
+        const float a = (hi == -INFINITY) ? 0.0f : exp(hi - m);
+        const float w0 = exp(sc[0] - m);
+        const float w1 = exp(sc[1] - m);
+        const float w2 = exp(sc[2] - m);
+        const float w3 = exp(sc[3] - m);
         den = fma(den, a, (w0 + w1) + (w2 + w3));
         hi = m;
         acc0 *= a;
@@ -4317,12 +4368,11 @@ inline void qsa_t1_single_pass_hd256_core(
         const float ws[4] = {w0, w1, w2, w3};
         #pragma clang loop unroll(full)
         for (uint k = 0u; k < 4u; ++k) {
-          half4 v0_h, v1_h;
-          qsa_load_vec_hd256<KV_MODE>(v_codes, v_meta, within0 + k,
-                                      p.page_tokens, kvh, p.key_value_heads,
-                                      lane, v0_h, v1_h);
-          acc0 = fma(float4(ws[k]), float4(v0_h), acc0);
-          acc1 = fma(float4(ws[k]), float4(v1_h), acc1);
+          KVVec4 v0_raw, v1_raw;
+          VecOps::load_kv(v_codes, v_meta, within0 + k, p.page_tokens, kvh,
+                          p.key_value_heads, lane, v0_raw, v1_raw);
+          acc0 = fma(float4(ws[k]), float4(v0_raw), acc0);
+          acc1 = fma(float4(ws[k]), float4(v1_raw), acc1);
         }
       }
     } else {
@@ -4342,18 +4392,15 @@ inline void qsa_t1_single_pass_hd256_core(
                                        p.page_tokens, k_codes, k_meta);
           qsa_page_ptrs_hd256<KV_MODE>(vc, phys, kvh, p.key_value_heads,
                                        p.page_tokens, v_codes, v_meta);
-          half4 k0, k1, v0, v1;
-          qsa_load_vec_hd256<KV_MODE>(k_codes, k_meta, within, p.page_tokens,
-                                      kvh, p.key_value_heads, lane, k0, k1);
-          qsa_load_vec_hd256<KV_MODE>(v_codes, v_meta, within, p.page_tokens,
-                                      kvh, p.key_value_heads, lane, v0, v1);
-          const half4 dp = fma(qh0, k0, qh1 * k1);
-          const float2 dp01 = float2(dp.xy) + float2(dp.zw);
-          const float score = simd_sum(dp01.x + dp01.y);
+          KVVec4 k0, k1, v0, v1;
+          VecOps::load_kv(k_codes, k_meta, within, p.page_tokens, kvh,
+                          p.key_value_heads, lane, k0, k1);
+          VecOps::load_kv(v_codes, v_meta, within, p.page_tokens, kvh,
+                          p.key_value_heads, lane, v0, v1);
+          const float score = VecOps::dot_qk(qh0, qh1, k0, k1, kInvSqrt256);
           const float m = max(hi, score);
-          const float a =
-              (hi == -INFINITY) ? 0.0f : fast::exp2((hi - m) * kLog2E);
-          const float b = fast::exp2((score - m) * kLog2E);
+          const float a = (hi == -INFINITY) ? 0.0f : exp(hi - m);
+          const float b = exp(score - m);
           den = fma(den, a, b);
           hi = m;
           acc0 = fma(float4(b), float4(v0), acc0 * a);
@@ -4378,18 +4425,15 @@ inline void qsa_t1_single_pass_hd256_core(
                                    p.page_tokens, k_codes, k_meta);
       qsa_page_ptrs_hd256<KV_MODE>(vc, phys, kvh, p.key_value_heads,
                                    p.page_tokens, v_codes, v_meta);
-      half4 k0, k1, v0, v1;
-      qsa_load_vec_hd256<KV_MODE>(k_codes, k_meta, within, p.page_tokens, kvh,
-                                  p.key_value_heads, lane, k0, k1);
-      qsa_load_vec_hd256<KV_MODE>(v_codes, v_meta, within, p.page_tokens, kvh,
-                                  p.key_value_heads, lane, v0, v1);
-      const half4 dp = fma(qh0, k0, qh1 * k1);
-      const float2 dp01 = float2(dp.xy) + float2(dp.zw);
-      const float score = simd_sum(dp01.x + dp01.y);
+      KVVec4 k0, k1, v0, v1;
+      VecOps::load_kv(k_codes, k_meta, within, p.page_tokens, kvh,
+                      p.key_value_heads, lane, k0, k1);
+      VecOps::load_kv(v_codes, v_meta, within, p.page_tokens, kvh,
+                      p.key_value_heads, lane, v0, v1);
+      const float score = VecOps::dot_qk(qh0, qh1, k0, k1, kInvSqrt256);
       const float m = max(hi, score);
-      const float a =
-          (hi == -INFINITY) ? 0.0f : fast::exp2((hi - m) * kLog2E);
-      const float b = fast::exp2((score - m) * kLog2E);
+      const float a = (hi == -INFINITY) ? 0.0f : exp(hi - m);
+      const float b = exp(score - m);
       den = fma(den, a, b);
       hi = m;
       acc0 = fma(float4(b), float4(v0), acc0 * a);
@@ -4450,9 +4494,7 @@ inline void qsa_t1_single_pass_hd256_core(
   float global_l = 0.0f;
   for (uint s = 0u; s < active_sgs; ++s) {
     const float ms = sg_m[s];
-    const float w =
-        (ms > -INFINITY) ? (sg_l[s] * fast::exp2((ms - global_m) * kLog2E))
-                         : 0.0f;
+    const float w = (ms > -INFINITY) ? (sg_l[s] * exp(ms - global_m)) : 0.0f;
     ws[s] = w;
     global_l += w;
   }
@@ -4547,6 +4589,10 @@ inline void qsa_attention_split_fused_hd256_core(
     device const uint *pages, device const uint *selected,
     constant QfPagedAttentionParams &p, constant QsaSplitParams &qsa,
     uint lane, uint3 g) {
+  using VecOps = QsaVecOps<KV_MODE>;
+  using QVec4 = typename VecOps::QVec4;
+  using KVVec4 = typename VecOps::KVVec4;
+
   const uint gqa = p.query_heads / p.key_value_heads;
   const uint tgs_per_kv = (gqa + 2u) / 3u;
   const uint tgs_per_tok = p.key_value_heads * tgs_per_kv;
@@ -4581,9 +4627,8 @@ inline void qsa_attention_split_fused_hd256_core(
   const bool do_tail = (split == 0u) && (tail > 0u);
 
   constexpr float kInvSqrt256 = 0.0625f;
-  constexpr float kLog2E = 1.4426950408889634f;
 
-  half4 qh0[3], qh1[3];
+  QVec4 qh0[3], qh1[3];
   float4 acc0[3], acc1[3];
   float hi[3], den[3];
   for (uint h = 0u; h < 3u; ++h) {
@@ -4591,11 +4636,9 @@ inline void qsa_attention_split_fused_hd256_core(
       device const bfloat *q_row = q + ulong(t) * p.query_token_stride +
                                    ulong(head0 + h) * p.query_head_stride;
       device const bfloat4 *q4 = reinterpret_cast<device const bfloat4 *>(q_row);
-      qh0[h] = half4(float4(q4[lane]) * kInvSqrt256);
-      qh1[h] = half4(float4(q4[32u + lane]) * kInvSqrt256);
+      VecOps::load_q(q4, lane, kInvSqrt256, qh0[h], qh1[h]);
     } else {
-      qh0[h] = half4(0.0h);
-      qh1[h] = half4(0.0h);
+      VecOps::zero_q(qh0[h], qh1[h]);
     }
     acc0[h] = float4(0.0f);
     acc1[h] = float4(0.0f);
@@ -4624,14 +4667,12 @@ inline void qsa_attention_split_fused_hd256_core(
       float sc[3][4];
       #pragma clang loop unroll(full)
       for (uint k = 0u; k < 4u; ++k) {
-        half4 k0, k1;
-        qsa_load_vec_hd256<KV_MODE>(k_codes, k_meta, within0 + k, p.page_tokens,
-                                    kvh, p.key_value_heads, lane, k0, k1);
+        KVVec4 k0, k1;
+        VecOps::load_kv(k_codes, k_meta, within0 + k, p.page_tokens, kvh,
+                        p.key_value_heads, lane, k0, k1);
         #pragma clang loop unroll(full)
         for (uint h = 0u; h < 3u; ++h) {
-          const half4 dp = fma(qh0[h], k0, qh1[h] * k1);
-          const float2 dp01 = float2(dp.xy) + float2(dp.zw);
-          sc[h][k] = simd_sum(dp01.x + dp01.y);
+          sc[h][k] = VecOps::dot_qk(qh0[h], qh1[h], k0, k1, kInvSqrt256);
         }
       }
 
@@ -4641,12 +4682,11 @@ inline void qsa_attention_split_fused_hd256_core(
         const float bmax =
             max(max(sc[h][0], sc[h][1]), max(sc[h][2], sc[h][3]));
         const float m = max(hi[h], bmax);
-        const float a =
-            (hi[h] == -INFINITY) ? 0.0f : fast::exp2((hi[h] - m) * kLog2E);
-        const float w0 = fast::exp2((sc[h][0] - m) * kLog2E);
-        const float w1 = fast::exp2((sc[h][1] - m) * kLog2E);
-        const float w2 = fast::exp2((sc[h][2] - m) * kLog2E);
-        const float w3 = fast::exp2((sc[h][3] - m) * kLog2E);
+        const float a = (hi[h] == -INFINITY) ? 0.0f : exp(hi[h] - m);
+        const float w0 = exp(sc[h][0] - m);
+        const float w1 = exp(sc[h][1] - m);
+        const float w2 = exp(sc[h][2] - m);
+        const float w3 = exp(sc[h][3] - m);
         den[h] = fma(den[h], a, (w0 + w1) + (w2 + w3));
         hi[h] = m;
         acc0[h] *= a;
@@ -4663,11 +4703,11 @@ inline void qsa_attention_split_fused_hd256_core(
                                    p.page_tokens, v_codes, v_meta);
       #pragma clang loop unroll(full)
       for (uint k = 0u; k < 4u; ++k) {
-        half4 v0_h, v1_h;
-        qsa_load_vec_hd256<KV_MODE>(v_codes, v_meta, within0 + k, p.page_tokens,
-                                    kvh, p.key_value_heads, lane, v0_h, v1_h);
-        const float4 v0 = float4(v0_h);
-        const float4 v1 = float4(v1_h);
+        KVVec4 v0_raw, v1_raw;
+        VecOps::load_kv(v_codes, v_meta, within0 + k, p.page_tokens, kvh,
+                        p.key_value_heads, lane, v0_raw, v1_raw);
+        const float4 v0 = float4(v0_raw);
+        const float4 v1 = float4(v1_raw);
         #pragma clang loop unroll(full)
         for (uint h = 0u; h < 3u; ++h) {
           acc0[h] = fma(float4(w[h][k]), v0, acc0[h]);
@@ -4692,20 +4732,18 @@ inline void qsa_attention_split_fused_hd256_core(
                                      p.page_tokens, k_codes, k_meta);
         qsa_page_ptrs_hd256<KV_MODE>(vc, phys, kvh, p.key_value_heads,
                                      p.page_tokens, v_codes, v_meta);
-        half4 k0, k1, v0, v1;
-        qsa_load_vec_hd256<KV_MODE>(k_codes, k_meta, within, p.page_tokens, kvh,
-                                    p.key_value_heads, lane, k0, k1);
-        qsa_load_vec_hd256<KV_MODE>(v_codes, v_meta, within, p.page_tokens, kvh,
-                                    p.key_value_heads, lane, v0, v1);
+        KVVec4 k0, k1, v0, v1;
+        VecOps::load_kv(k_codes, k_meta, within, p.page_tokens, kvh,
+                        p.key_value_heads, lane, k0, k1);
+        VecOps::load_kv(v_codes, v_meta, within, p.page_tokens, kvh,
+                        p.key_value_heads, lane, v0, v1);
         #pragma clang loop unroll(full)
         for (uint h = 0u; h < 3u; ++h) {
-          const half4 dp = fma(qh0[h], k0, qh1[h] * k1);
-          const float2 dp01 = float2(dp.xy) + float2(dp.zw);
-          const float score = simd_sum(dp01.x + dp01.y);
+          const float score =
+              VecOps::dot_qk(qh0[h], qh1[h], k0, k1, kInvSqrt256);
           const float m = max(hi[h], score);
-          const float a =
-              (hi[h] == -INFINITY) ? 0.0f : fast::exp2((hi[h] - m) * kLog2E);
-          const float b = fast::exp2((score - m) * kLog2E);
+          const float a = (hi[h] == -INFINITY) ? 0.0f : exp(hi[h] - m);
+          const float b = exp(score - m);
           den[h] = fma(den[h], a, b);
           hi[h] = m;
           acc0[h] = fma(float4(b), float4(v0), acc0[h] * a);
@@ -4730,20 +4768,18 @@ inline void qsa_attention_split_fused_hd256_core(
                                    p.page_tokens, k_codes, k_meta);
       qsa_page_ptrs_hd256<KV_MODE>(vc, phys, kvh, p.key_value_heads,
                                    p.page_tokens, v_codes, v_meta);
-      half4 k0, k1, v0, v1;
-      qsa_load_vec_hd256<KV_MODE>(k_codes, k_meta, within, p.page_tokens, kvh,
-                                  p.key_value_heads, lane, k0, k1);
-      qsa_load_vec_hd256<KV_MODE>(v_codes, v_meta, within, p.page_tokens, kvh,
-                                  p.key_value_heads, lane, v0, v1);
+      KVVec4 k0, k1, v0, v1;
+      VecOps::load_kv(k_codes, k_meta, within, p.page_tokens, kvh,
+                      p.key_value_heads, lane, k0, k1);
+      VecOps::load_kv(v_codes, v_meta, within, p.page_tokens, kvh,
+                      p.key_value_heads, lane, v0, v1);
       #pragma clang loop unroll(full)
       for (uint h = 0u; h < 3u; ++h) {
-        const half4 dp = fma(qh0[h], k0, qh1[h] * k1);
-        const float2 dp01 = float2(dp.xy) + float2(dp.zw);
-        const float score = simd_sum(dp01.x + dp01.y);
+        const float score =
+            VecOps::dot_qk(qh0[h], qh1[h], k0, k1, kInvSqrt256);
         const float m = max(hi[h], score);
-        const float a =
-            (hi[h] == -INFINITY) ? 0.0f : fast::exp2((hi[h] - m) * kLog2E);
-        const float b = fast::exp2((score - m) * kLog2E);
+        const float a = (hi[h] == -INFINITY) ? 0.0f : exp(hi[h] - m);
+        const float b = exp(score - m);
         den[h] = fma(den[h], a, b);
         hi[h] = m;
         acc0[h] = fma(float4(b), float4(v0), acc0[h] * a);
@@ -4793,8 +4829,8 @@ inline void qsa_attention_split_fused_hd256_core(
                             memory_order_relaxed);
     }
     const float inv_den = (den[h] > 0.0f) ? (1.0f / den[h]) : 0.0f;
-    const half4 o0 = half4(acc0[h] * inv_den);
-    const half4 o1 = half4(acc1[h] * inv_den);
+    const half4 o0 = qsa_pack_partial_half4(acc0[h] * inv_den);
+    const half4 o1 = qsa_pack_partial_half4(acc1[h] * inv_den);
     device atomic_uint *po = partial_out_u32 + rec * 128ul;
     atomic_store_explicit(&po[0u + lane], as_type<uint>(o0.xy),
                           memory_order_relaxed);
@@ -4851,10 +4887,8 @@ inline void qsa_attention_split_fused_hd256_core(
           &partial_sum_u32[base_rec + 32u + lane], memory_order_relaxed));
     }
     const float global_m = simd_max(max(m0, m1));
-    const float w0 =
-        (m0 > -INFINITY) ? (l0 * fast::exp2((m0 - global_m) * kLog2E)) : 0.0f;
-    const float w1 =
-        (m1 > -INFINITY) ? (l1 * fast::exp2((m1 - global_m) * kLog2E)) : 0.0f;
+    const float w0 = (m0 > -INFINITY) ? (l0 * exp(m0 - global_m)) : 0.0f;
+    const float w1 = (m1 > -INFINITY) ? (l1 * exp(m1 - global_m)) : 0.0f;
     const float global_l = simd_sum(w0 + w1);
     const float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
     const float nw0 = w0 * inv_l;
@@ -5268,7 +5302,6 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_hd256_core(
   const uint tile_end = ((split + 1u) * total_tiles) / active_splits;
 
   constexpr float kInvSqrt256 = 0.0625f;
-  constexpr float kLog2E = 1.4426950408889634f;
 
   // Initialize metadata & stage scaled Q [16, 256] into tg.buf.kv once.
   tg.diag[tid >> 6u][tid & 63u] = 0.0f;
@@ -5576,8 +5609,8 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_hd256_core(
                                                            r_in_8 * 256u);
           device half4 *po4 =
               reinterpret_cast<device half4 *>(partial_out_h + rec * 256ul);
-          po4[lane] = half4(o_src4[lane] * inv_den);
-          po4[32u + lane] = half4(o_src4[32u + lane] * inv_den);
+          po4[lane] = qsa_pack_partial_half4(o_src4[lane] * inv_den);
+          po4[32u + lane] = qsa_pack_partial_half4(o_src4[32u + lane] * inv_den);
         }
       }
     }
@@ -5673,8 +5706,8 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_hd256_core(
         threadgroup const float4 *o_src4 =
             reinterpret_cast<threadgroup const float4 *>(tg.buf.out8 +
                                                          r_in_8 * 256u);
-        const half4 h0 = half4(o_src4[lane] * inv_den);
-        const half4 h1 = half4(o_src4[32u + lane] * inv_den);
+        const half4 h0 = qsa_pack_partial_half4(o_src4[lane] * inv_den);
+        const half4 h1 = qsa_pack_partial_half4(o_src4[32u + lane] * inv_den);
         device atomic_uint *po = partial_out_u32 + rec * 128ul;
         atomic_store_explicit(&po[0u + lane], as_type<uint>(h0.xy),
                               memory_order_relaxed);
@@ -5732,10 +5765,8 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_hd256_core(
           &partial_sum_u32[base_rec + 32u + lane], memory_order_relaxed));
     }
     const float global_m = simd_max(max(m0, m1));
-    const float w0 =
-        (m0 > -INFINITY) ? (l0 * fast::exp2((m0 - global_m) * kLog2E)) : 0.0f;
-    const float w1 =
-        (m1 > -INFINITY) ? (l1 * fast::exp2((m1 - global_m) * kLog2E)) : 0.0f;
+    const float w0 = (m0 > -INFINITY) ? (l0 * exp(m0 - global_m)) : 0.0f;
+    const float w1 = (m1 > -INFINITY) ? (l1 * exp(m1 - global_m)) : 0.0f;
     const float global_l = simd_sum(w0 + w1);
     const float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
     const float nw0 = w0 * inv_l;

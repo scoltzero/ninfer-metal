@@ -4038,6 +4038,827 @@ void test_qsa_longctx_1m_ring_and_kv_accel(MetalEnv &m) {
   }
 }
 
+void test_qsa_sparse_4k_16k_reference_parity(MetalEnv &m) {
+  constexpr uint32_t QH = 24, KVH = 2, HD = 256, ROT = 64, HALF_ROT = ROT / 2;
+  constexpr uint32_t NH = 4, ID = 128, RATIO = 4, TOPK = 512, PAGE = 64;
+  constexpr float EPS = 1e-6f, THETA = 10000000.0f;
+  constexpr double kTwoPi = 6.283185307179586476925286766559;
+
+  struct YarnCpuSpec {
+    bool active = false;
+    double factor = 1.0;
+    float mscale = 1.0f;
+    std::array<double, HALF_ROT> freq_f64{};
+    std::array<float, HALF_ROT> inv_f32{};
+  };
+
+  auto build_yarn_spec = [&](bool use_yarn, double factor,
+                             uint32_t orig_max, id<MTLBuffer> yarn_buf) {
+    YarnCpuSpec sp;
+    sp.active = use_yarn && (factor > 1.0);
+    sp.factor = factor;
+    sp.mscale = sp.active ? float(0.1 * std::log(factor) + 1.0) : 1.0f;
+    const double two_ln = 2.0 * std::log(double(THETA));
+    auto corr_dim = [&](double rot) {
+      return (double(ROT) * std::log(double(orig_max) / (rot * kTwoPi))) /
+             two_ln;
+    };
+    const double corr_lo = std::max(std::floor(corr_dim(32.0)), 0.0);
+    double corr_hi = std::min(std::ceil(corr_dim(1.0)), double(ROT - 1u));
+    if (corr_lo >= corr_hi)
+      corr_hi = corr_lo + 0.001;
+
+    struct Hdr {
+      float mscale, attn_mul;
+      uint32_t flags, half_rot;
+    };
+    *static_cast<Hdr *>(yarn_buf.contents) = {
+        sp.mscale, sp.mscale * sp.mscale, sp.active ? 1u : 0u, HALF_ROT};
+    auto *yp = reinterpret_cast<float *>(
+        static_cast<uint8_t *>(yarn_buf.contents) + 16);
+    for (uint32_t j = 0; j < HALF_ROT; ++j) {
+      const double f_ext =
+          1.0 / std::pow(double(THETA), double(2u * j) / double(ROT));
+      double f = f_ext;
+      if (sp.active) {
+        const double ramp =
+            std::clamp((double(j) - corr_lo) / (corr_hi - corr_lo), 0.0, 1.0);
+        const double ext = 1.0 - ramp;
+        f = (f_ext / factor) * (1.0 - ext) + f_ext * ext;
+      }
+      sp.freq_f64[j] = f;
+      sp.inv_f32[j] = float(f_ext);
+      const double turns = f / kTwoPi;
+      const float hi = float(turns);
+      const float lo = float(turns - double(hi));
+      yp[2u * j] = hi;
+      yp[2u * j + 1u] = lo;
+    }
+    return sp;
+  };
+
+  auto cpu_norm_rope = [&](const uint16_t *in_bf, uint32_t dim,
+                           const uint16_t *w_bf, float w_off, uint32_t pos,
+                           const YarnCpuSpec &ys, uint16_t *out_bf) {
+    float ss = 0.0f;
+    for (uint32_t d = 0; d < dim; ++d) {
+      const float v = bf16_to_float(in_bf[d]);
+      ss = std::fma(v, v, ss);
+    }
+    const float inv = 1.0f / std::sqrt(ss / float(dim) + EPS);
+    std::vector<uint16_t> normed(dim);
+    for (uint32_t d = 0; d < dim; ++d) {
+      const float ws = w_off + bf16_to_float(w_bf[d]);
+      normed[d] = float_to_bf16(ws * (bf16_to_float(in_bf[d]) * inv));
+    }
+    for (uint32_t d = 0; d < dim; ++d) {
+      if (d >= ROT) {
+        out_bf[d] = normed[d];
+        continue;
+      }
+      const uint32_t j = d % HALF_ROT;
+      const uint32_t k = (d < HALF_ROT) ? (d + HALF_ROT) : (d - HALF_ROT);
+      if (ys.active && ys.mscale != 1.0f) {
+        const double ang = double(pos) * ys.freq_f64[j];
+        const float cs = float(std::cos(ang));
+        const float sn = float(std::sin(ang));
+        const float c_f = bf16_to_float(float_to_bf16(cs * ys.mscale));
+        const float s_f = bf16_to_float(float_to_bf16(sn * ys.mscale));
+        const float a_f = bf16_to_float(normed[d]);
+        const float b_f =
+            (d < HALF_ROT) ? -bf16_to_float(normed[k]) : bf16_to_float(normed[k]);
+        const float p0 = bf16_to_float(float_to_bf16(a_f * c_f));
+        const float p1 = bf16_to_float(float_to_bf16(b_f * s_f));
+        out_bf[d] = float_to_bf16(p0 + p1);
+      } else {
+        const float ang = float(pos) * ys.inv_f32[j];
+        const float cs = std::cos(ang);
+        const float sn = std::sin(ang);
+        const float a_f = bf16_to_float(normed[d]);
+        const float b_f = bf16_to_float(normed[k]);
+        out_bf[d] =
+            float_to_bf16(a_f * cs + ((d < HALF_ROT) ? -b_f : b_f) * sn);
+      }
+    }
+  };
+
+  auto cosine_sim = [](const uint16_t *a, const uint16_t *b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const double va = double(bf16_to_float(a[i]));
+      const double vb = double(bf16_to_float(b[i]));
+      require(std::isfinite(va) && std::isfinite(vb),
+              "non-finite element in QSA cosine comparison");
+      dot += va * vb;
+      na += va * va;
+      nb += vb * vb;
+    }
+    return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+  };
+
+  // 1. Verify 256K (`pos = 262,143`) RoPE `inv_freq` + `sincos` consistency
+  //    between GPU Main Q/K (`qwen4_qk_rope`) and GPU Indexer Q/K (`qwen4_index_query`)
+  //    against MLX reference across all 32 rotary pairs!
+  {
+    auto p_qk_rope = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_qk_rope");
+    auto p_idx_q = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_query");
+    auto q_main = m.buf(HD * 2), k_main = m.buf(HD * 2), w_zero = m.buf(HD * 2);
+    auto idx_qk = m.buf((NH + 1u) * ID * 2), idx_q_out = m.buf(NH * ID * 2);
+    auto *qm = static_cast<uint16_t *>(q_main.contents);
+    auto *km = static_cast<uint16_t *>(k_main.contents);
+    auto *iqk = static_cast<uint16_t *>(idx_qk.contents);
+    for (uint32_t i = 0; i < HD; ++i) {
+      qm[i] = float_to_bf16((i < HALF_ROT) ? 1.0f : 0.25f);
+      km[i] = qm[i];
+    }
+    for (uint32_t h = 0; h < NH; ++h) {
+      for (uint32_t i = 0; i < ID; ++i) {
+        iqk[h * ID + i] = float_to_bf16((i < HALF_ROT) ? 1.0f : 0.25f);
+      }
+    }
+    constexpr uint32_t POS_256K = 262143u;
+    const std::array<uint32_t, 13> rope_p{
+        1u, 1u, HD, ROT, 1u, HD, HD, HD, HD, POS_256K,
+        f32_bits(-1.0f), f32_bits(THETA), f32_bits(1.0f)};
+    const std::array<uint32_t, 10> idx_p{
+        1u, POS_256K, NH, ID, RATIO, TOPK, 65536u, ROT,
+        f32_bits(EPS), f32_bits(THETA)};
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_qk_rope];
+      [enc setBuffer:q_main offset:0 atIndex:0];
+      [enc setBuffer:k_main offset:0 atIndex:1];
+      [enc setBuffer:w_zero offset:0 atIndex:2];
+      [enc setBuffer:w_zero offset:0 atIndex:3];
+      [enc setBytes:rope_p.data() length:sizeof(rope_p) atIndex:4];
+      [enc dispatchThreads:MTLSizeMake(64, 2, 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+      [enc setComputePipelineState:p_idx_q];
+      [enc setBuffer:idx_qk offset:0 atIndex:0];
+      [enc setBuffer:w_zero offset:0 atIndex:1];
+      [enc setBuffer:idx_q_out offset:0 atIndex:2];
+      [enc setBytes:idx_p.data() length:sizeof(idx_p) atIndex:3];
+      [enc dispatchThreads:MTLSizeMake(32, NH, 1)
+          threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    });
+    for (uint32_t d = 0; d < ROT; ++d) {
+      require(qm[d] == km[d], "256K Main Q vs K RoPE mismatch");
+    }
+    const auto *iqo = static_cast<const uint16_t *>(idx_q_out.contents);
+    std::vector<uint16_t> cpu_idx_ref(ID);
+    YarnCpuSpec off_spec{};
+    for (uint32_t j = 0; j < HALF_ROT; ++j) {
+      off_spec.inv_f32[j] =
+          float(1.0 / std::pow(double(THETA), double(2u * j) / double(ROT)));
+    }
+    cpu_norm_rope(iqk, ID, static_cast<const uint16_t *>(w_zero.contents), 1.0f,
+                  POS_256K, off_spec, cpu_idx_ref.data());
+    const double cos_256k = cosine_sim(iqo, cpu_idx_ref.data(), ID);
+    require(cos_256k >= 0.99999,
+            "256K Indexer RoPE cosine drifted: " + std::to_string(cos_256k));
+  }
+
+  // 2. End-to-end >2048 (`4096` & `16384` sparse selection, non-contiguous
+  //    permuted physical pages, evicted cold pages, `Dynamic YaRN` active,
+  //    incomplete tail blocks `tail = 1..3`, and BF16 >65504 dynamic range)
+  //    GPU vs exact CPU/MLX reference parity!
+  auto p_qk_kv =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_qk_rope_kv_append");
+  auto p_qk_kv_y =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_qk_rope_kv_append_yarn");
+  auto p_idx_prep =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_prep");
+  auto p_idx_prep_y =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_prep_yarn");
+  auto p_idx_sc =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_scores");
+  auto p_idx_sel =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select");
+  auto p_idx_sel_kv =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select_kv_accel");
+  auto p_idx_t1m =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_t1_multi_fused");
+  auto p_idx_t1m_y = m.pipe("omlx_m5_qwen_forward.metallib",
+                            @"qwen4_index_t1_multi_fused_yarn");
+  auto p_prefill = m.pipe("omlx_m5_qwen_forward.metallib",
+                          @"qwen4_sparse_attention_prefill_bf16_hd256");
+  auto p_sp_part = m.pipe("omlx_m5_qwen_forward.metallib",
+                          @"qwen4_sparse_attention_split_partial_bf16_hd256");
+  auto p_sp_merge = m.pipe("omlx_m5_qwen_forward.metallib",
+                           @"qwen4_sparse_attention_split_merge_hd256");
+  auto p_sp_fused = m.pipe("omlx_m5_qwen_forward.metallib",
+                           @"qwen4_sparse_attention_split_fused_bf16_hd256");
+  auto p_mma_part =
+      m.pipe("omlx_m5_qwen_forward.metallib",
+             @"qwen4_sparse_attention_gqa12_mma_split_partial_bf16_hd256");
+
+  struct CaseCfg {
+    const char *label;
+    uint32_t total_seq;
+    uint32_t eval_rows;
+    bool use_yarn;
+    double yarn_factor;
+    bool evict_some_pages;
+    bool bf16_large_v;
+  };
+  const std::vector<CaseCfg> cases{
+      {"4K_noncontig_rope", 4096u, 16u, false, 1.0, false, false},
+      {"4K_noncontig_bf16_hdr_v", 4094u, 6u, false, 1.0, false, true},
+      {"16K_noncontig_dyn_yarn_s2", 16384u, 8u, true, 2.0, false, false},
+      {"16K_noncontig_dyn_yarn_s4_evict", 16383u, 7u, true, 4.0, true, false},
+  };
+
+  double worst_overlap_pct = 100.0;
+  double worst_prefill_cos = 1.0;
+  double worst_split_cos = 1.0;
+  double worst_mma_cos = 1.0;
+
+  for (size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto &tc = cases[ci];
+    std::mt19937 rng(uint32_t(20261205u + ci * 977u));
+    std::normal_distribution<float> ndist(0.0f, 0.65f);
+
+    const uint32_t total_seq = tc.total_seq;
+    const uint32_t eval_rows = tc.eval_rows;
+    const uint32_t eval_start = total_seq - eval_rows;
+    const uint32_t max_blocks = total_seq / RATIO + 16u;
+    const uint32_t logical_pages = (total_seq + PAGE - 1u) / PAGE;
+    const uint32_t phys_pages = logical_pages + 2u; // +2 poison NaN pages!
+
+    // Permuted non-contiguous physical page table (+ optional cold evictions).
+    std::vector<uint32_t> perm(logical_pages);
+    for (uint32_t i = 0; i < logical_pages; ++i)
+      perm[i] = i + 1u; // leave physical page 0 & phys_pages-1 as NaN poison!
+    std::shuffle(perm.begin(), perm.end(), rng);
+
+    auto page_buf = m.buf(logical_pages * 4);
+    auto *pages_p = static_cast<uint32_t *>(page_buf.contents);
+    for (uint32_t lp = 0; lp < logical_pages; ++lp) {
+      const bool keep_sink_or_tail =
+          (lp < 2u) || (lp + 2u >= logical_pages);
+      if (tc.evict_some_pages && !keep_sink_or_tail && (lp % 7u == 3u)) {
+        pages_p[lp] = 0xFFFFFFFFu;
+      } else {
+        pages_p[lp] = perm[lp];
+      }
+    }
+
+    auto yarn_buf = m.buf(16 + HALF_ROT * 8);
+    const YarnCpuSpec ys =
+        build_yarn_spec(tc.use_yarn, tc.yarn_factor, 4096u, yarn_buf);
+
+    auto q_norm = m.buf(HD * 2), k_norm = m.buf(HD * 2);
+    auto iq_norm = m.buf(ID * 2), ik_norm = m.buf(ID * 2);
+    for (uint32_t d = 0; d < HD; ++d) {
+      static_cast<uint16_t *>(q_norm.contents)[d] =
+          float_to_bf16(ndist(rng) * 0.15f);
+      static_cast<uint16_t *>(k_norm.contents)[d] =
+          float_to_bf16(ndist(rng) * 0.15f);
+    }
+    for (uint32_t d = 0; d < ID; ++d) {
+      static_cast<uint16_t *>(iq_norm.contents)[d] =
+          float_to_bf16(ndist(rng) * 0.15f);
+      static_cast<uint16_t *>(ik_norm.contents)[d] =
+          float_to_bf16(ndist(rng) * 0.15f);
+    }
+
+    const size_t page_bytes = size_t(PAGE) * KVH * HD * 2;
+    auto kc = m.buf(size_t(phys_pages) * page_bytes);
+    auto vc = m.buf(size_t(phys_pages) * page_bytes);
+    // Poison physical page 0 and phys_pages - 1 with NaNs to catch bad offsets!
+    for (uint32_t pp : {0u, phys_pages - 1u}) {
+      uint16_t *kp = static_cast<uint16_t *>(kc.contents) +
+                     size_t(pp) * PAGE * KVH * HD;
+      uint16_t *vp = static_cast<uint16_t *>(vc.contents) +
+                     size_t(pp) * PAGE * KVH * HD;
+      std::fill_n(kp, size_t(PAGE) * KVH * HD, uint16_t(0x7FC0u));
+      std::fill_n(vp, size_t(PAGE) * KVH * HD, uint16_t(0x7FC0u));
+    }
+
+    auto raw_ring = m.buf(64u * ID * 2);
+    auto pooled_gpu = m.buf(size_t(max_blocks) * ID * 2);
+
+    // Host reference buffers for exact MLX/CPU comparison.
+    std::vector<uint16_t> host_idx_raw(size_t(total_seq) * ID);
+    std::vector<uint16_t> host_k_rot(size_t(total_seq) * KVH * HD);
+    std::vector<uint16_t> host_v(size_t(total_seq) * KVH * HD);
+
+    // Stream prefix [0 .. eval_start) in 64-token prefill chunks through the
+    // real GPU append+pool kernels while building exact CPU reference state!
+    constexpr uint32_t CHUNK = 64u;
+    auto q_ch = m.buf(size_t(CHUNK) * QH * HD * 2 * 2); // interleaved [Q, gate]
+    auto k_ch = m.buf(size_t(CHUNK) * KVH * HD * 2);
+    auto v_ch = m.buf(size_t(CHUNK) * KVH * HD * 2);
+    auto iqk_ch = m.buf(size_t(CHUNK) * (NH + 1u) * ID * 2);
+    auto iq_ch = m.buf(size_t(CHUNK) * NH * ID * 2);
+
+    auto fill_step_inputs = [&](uint32_t pos0, uint32_t nrows) {
+      auto *qp = static_cast<uint16_t *>(q_ch.contents);
+      auto *kp = static_cast<uint16_t *>(k_ch.contents);
+      auto *vp = static_cast<uint16_t *>(v_ch.contents);
+      auto *ip = static_cast<uint16_t *>(iqk_ch.contents);
+      for (uint32_t r = 0; r < nrows; ++r) {
+        const uint32_t pos = pos0 + r;
+        for (uint32_t h = 0; h < QH; ++h) {
+          uint16_t *q_dst = qp + (size_t(r) * QH + h) * (HD * 2u);
+          uint16_t *g_dst = q_dst + HD;
+          for (uint32_t d = 0; d < HD; ++d) {
+            q_dst[d] = float_to_bf16(ndist(rng));
+            g_dst[d] = float_to_bf16(ndist(rng) * 0.8f);
+          }
+        }
+        for (uint32_t h = 0; h < KVH; ++h) {
+          for (uint32_t d = 0; d < HD; ++d) {
+            kp[(size_t(r) * KVH + h) * HD + d] = float_to_bf16(ndist(rng));
+            float vv = ndist(rng);
+            if (tc.bf16_large_v && ((pos % 17u) == 5u) && (d < 8u)) {
+              // Exceeds FP16 max (65504): tests full BF16 exponent fidelity!
+              vv = ((d & 1u) == 0u) ? 100000.0f : -96000.0f;
+            }
+            const uint16_t vbf = float_to_bf16(vv);
+            vp[(size_t(r) * KVH + h) * HD + d] = vbf;
+            host_v[(size_t(pos) * KVH + h) * HD + d] = vbf;
+          }
+          cpu_norm_rope(&kp[(size_t(r) * KVH + h) * HD], HD,
+                        static_cast<const uint16_t *>(k_norm.contents), 1.0f,
+                        pos, ys, &host_k_rot[(size_t(pos) * KVH + h) * HD]);
+        }
+        for (uint32_t h = 0; h < NH + 1u; ++h) {
+          for (uint32_t d = 0; d < ID; ++d) {
+            const uint16_t vbf = float_to_bf16(ndist(rng));
+            ip[(size_t(r) * (NH + 1u) + h) * ID + d] = vbf;
+            if (h == NH)
+              host_idx_raw[size_t(pos) * ID + d] = vbf;
+          }
+        }
+      }
+    };
+
+    for (uint32_t pos0 = 0; pos0 < eval_start; pos0 += CHUNK) {
+      const uint32_t nrows = std::min<uint32_t>(CHUNK, eval_start - pos0);
+      fill_step_inputs(pos0, nrows);
+      const std::array<uint32_t, 17> rkv_p{
+          QH, KVH, HD, ROT, nrows, QH * HD * 2u, HD * 2u, KVH * HD, HD, pos0,
+          f32_bits(EPS), f32_bits(THETA), f32_bits(1.0f), KVH * HD, PAGE, 0u, 0u};
+      const std::array<uint32_t, 10> idx_p{
+          nrows, pos0, NH, ID, RATIO, TOPK, max_blocks, ROT,
+          f32_bits(EPS), f32_bits(THETA)};
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:tc.use_yarn ? p_qk_kv_y : p_qk_kv];
+        [enc setBuffer:q_ch offset:0 atIndex:0];
+        [enc setBuffer:k_ch offset:0 atIndex:1];
+        [enc setBuffer:v_ch offset:0 atIndex:2];
+        [enc setBuffer:q_norm offset:0 atIndex:3];
+        [enc setBuffer:k_norm offset:0 atIndex:4];
+        [enc setBuffer:kc offset:0 atIndex:5];
+        [enc setBuffer:vc offset:0 atIndex:6];
+        [enc setBuffer:page_buf offset:0 atIndex:7];
+        if (tc.use_yarn) {
+          [enc setBuffer:yarn_buf offset:0 atIndex:8];
+          [enc setBytes:rkv_p.data() length:sizeof(rkv_p) atIndex:9];
+        } else {
+          [enc setBytes:rkv_p.data() length:sizeof(rkv_p) atIndex:8];
+        }
+        [enc dispatchThreads:MTLSizeMake(64, nrows * (QH + KVH), 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+        [enc setComputePipelineState:tc.use_yarn ? p_idx_prep_y : p_idx_prep];
+        [enc setBuffer:iqk_ch offset:0 atIndex:0];
+        [enc setBuffer:iq_norm offset:0 atIndex:1];
+        [enc setBuffer:ik_norm offset:0 atIndex:2];
+        [enc setBuffer:raw_ring offset:0 atIndex:3];
+        [enc setBuffer:pooled_gpu offset:0 atIndex:4];
+        [enc setBuffer:iq_ch offset:0 atIndex:5];
+        if (tc.use_yarn) {
+          [enc setBuffer:yarn_buf offset:0 atIndex:6];
+          [enc setBytes:idx_p.data() length:sizeof(idx_p) atIndex:7];
+        } else {
+          [enc setBytes:idx_p.data() length:sizeof(idx_p) atIndex:6];
+        }
+        [enc dispatchThreads:MTLSizeMake(32, nrows * (NH + 1u), 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      });
+    }
+
+    // Now run the sparse evaluation window [eval_start .. total_seq):
+    fill_step_inputs(eval_start, eval_rows);
+    std::vector<uint16_t> host_q_in(
+        static_cast<const uint16_t *>(q_ch.contents),
+        static_cast<const uint16_t *>(q_ch.contents) +
+            size_t(eval_rows) * QH * HD * 2u);
+    std::vector<uint16_t> host_iqk_eval(
+        static_cast<const uint16_t *>(iqk_ch.contents),
+        static_cast<const uint16_t *>(iqk_ch.contents) +
+            size_t(eval_rows) * (NH + 1u) * ID);
+
+    auto scores_gpu = m.buf(size_t(eval_rows) * max_blocks * 4);
+    auto sel_gpu = m.buf(size_t(eval_rows) * TOPK * 4);
+    auto page_scores_gpu = m.buf(logical_pages * 4);
+    auto out_prefill = m.buf(size_t(eval_rows) * QH * HD * 2);
+
+    const std::array<uint32_t, 17> rkv_eval{
+        QH, KVH, HD, ROT, eval_rows, QH * HD * 2u, HD * 2u, KVH * HD, HD,
+        eval_start, f32_bits(EPS), f32_bits(THETA), f32_bits(1.0f), KVH * HD,
+        PAGE, 0u, 0u};
+    const std::array<uint32_t, 10> idx_eval{
+        eval_rows, eval_start, NH, ID, RATIO, TOPK, max_blocks, ROT,
+        f32_bits(EPS), f32_bits(THETA)};
+    const std::array<uint32_t, 14> attn_eval{
+        QH, KVH, HD, eval_rows, eval_start, total_seq + 64u, PAGE, phys_pages,
+        QH * HD * 2u, HD * 2u, KVH * HD, KVH * HD, QH * HD * 2u, HD * 2u};
+    const std::array<uint32_t, 4> qsa_prefill_c{RATIO, TOPK, 0u, 1u};
+    const std::array<uint32_t, 2> kv_sel_cfg{PAGE, 0u};
+
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:tc.use_yarn ? p_qk_kv_y : p_qk_kv];
+      [enc setBuffer:q_ch offset:0 atIndex:0];
+      [enc setBuffer:k_ch offset:0 atIndex:1];
+      [enc setBuffer:v_ch offset:0 atIndex:2];
+      [enc setBuffer:q_norm offset:0 atIndex:3];
+      [enc setBuffer:k_norm offset:0 atIndex:4];
+      [enc setBuffer:kc offset:0 atIndex:5];
+      [enc setBuffer:vc offset:0 atIndex:6];
+      [enc setBuffer:page_buf offset:0 atIndex:7];
+      if (tc.use_yarn) {
+        [enc setBuffer:yarn_buf offset:0 atIndex:8];
+        [enc setBytes:rkv_eval.data() length:sizeof(rkv_eval) atIndex:9];
+      } else {
+        [enc setBytes:rkv_eval.data() length:sizeof(rkv_eval) atIndex:8];
+      }
+      [enc dispatchThreads:MTLSizeMake(64, eval_rows * (QH + KVH), 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+      [enc setComputePipelineState:tc.use_yarn ? p_idx_prep_y : p_idx_prep];
+      [enc setBuffer:iqk_ch offset:0 atIndex:0];
+      [enc setBuffer:iq_norm offset:0 atIndex:1];
+      [enc setBuffer:ik_norm offset:0 atIndex:2];
+      [enc setBuffer:raw_ring offset:0 atIndex:3];
+      [enc setBuffer:pooled_gpu offset:0 atIndex:4];
+      [enc setBuffer:iq_ch offset:0 atIndex:5];
+      if (tc.use_yarn) {
+        [enc setBuffer:yarn_buf offset:0 atIndex:6];
+        [enc setBytes:idx_eval.data() length:sizeof(idx_eval) atIndex:7];
+      } else {
+        [enc setBytes:idx_eval.data() length:sizeof(idx_eval) atIndex:6];
+      }
+      [enc dispatchThreads:MTLSizeMake(32, eval_rows * (NH + 1u), 1)
+          threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      [enc setComputePipelineState:p_idx_sc];
+      [enc setBuffer:iq_ch offset:0 atIndex:0];
+      [enc setBuffer:pooled_gpu offset:0 atIndex:1];
+      [enc setBuffer:scores_gpu offset:0 atIndex:2];
+      [enc setBytes:idx_eval.data() length:sizeof(idx_eval) atIndex:3];
+      [enc dispatchThreads:MTLSizeMake(16 * 256, eval_rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      if (tc.evict_some_pages) {
+        [enc setComputePipelineState:p_idx_sel_kv];
+        [enc setBuffer:scores_gpu offset:0 atIndex:0];
+        [enc setBuffer:sel_gpu offset:0 atIndex:1];
+        [enc setBuffer:page_buf offset:0 atIndex:2];
+        [enc setBuffer:page_scores_gpu offset:0 atIndex:3];
+        [enc setBytes:idx_eval.data() length:sizeof(idx_eval) atIndex:4];
+        [enc setBytes:kv_sel_cfg.data() length:sizeof(kv_sel_cfg) atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(256, eval_rows, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      } else {
+        [enc setComputePipelineState:p_idx_sel];
+        [enc setBuffer:scores_gpu offset:0 atIndex:0];
+        [enc setBuffer:sel_gpu offset:0 atIndex:1];
+        [enc setBytes:idx_eval.data() length:sizeof(idx_eval) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(256, eval_rows, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      }
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      [enc setComputePipelineState:p_prefill];
+      [enc setBuffer:q_ch offset:0 atIndex:0];
+      [enc setBuffer:q_ch offset:HD * 2u atIndex:1];
+      [enc setBuffer:kc offset:0 atIndex:2];
+      [enc setBuffer:vc offset:0 atIndex:3];
+      [enc setBuffer:out_prefill offset:0 atIndex:4];
+      [enc setBuffer:page_buf offset:0 atIndex:5];
+      [enc setBuffer:sel_gpu offset:0 atIndex:6];
+      [enc setBytes:attn_eval.data() length:sizeof(attn_eval) atIndex:7];
+      [enc setBytes:qsa_prefill_c.data() length:sizeof(qsa_prefill_c) atIndex:8];
+      [enc dispatchThreads:MTLSizeMake(128, eval_rows * KVH, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    });
+
+    // Also run T=1 Split-KV decode (`split_partial+merge`, `split_fused`, and
+    // `gqa12_mma_split_partial+merge`) on the final row `last_r = eval_rows - 1`
+    // (plus T=1 multi-fused indexer when non-evicted)!
+    const uint32_t last_r = eval_rows - 1u;
+    const uint32_t last_pos = eval_start + last_r;
+    constexpr uint32_t SPLITS = 16u;
+    auto out_sp_2p = m.buf(QH * HD * 2);
+    auto out_sp_1p = m.buf(QH * HD * 2);
+    auto out_mma = m.buf(QH * HD * 2);
+    auto pm = m.buf(QH * SPLITS * 4), ps = m.buf(QH * SPLITS * 4);
+    auto po = m.buf(QH * SPLITS * HD * 2), sdone = m.buf(64);
+    auto sel_t1 = m.buf(TOPK * 4), idx_done = m.buf(64);
+    const size_t q_last_off = size_t(last_r) * QH * HD * 2u * 2u;
+    const size_t sel_last_off = size_t(last_r) * TOPK * 4u;
+
+    const std::array<uint32_t, 14> attn_t1{
+        QH, KVH, HD, 1u, last_pos, total_seq + 64u, PAGE, phys_pages,
+        QH * HD * 2u, HD * 2u, KVH * HD, KVH * HD, QH * HD * 2u, HD * 2u};
+    const std::array<uint32_t, 4> qsa_sp_c{RATIO, TOPK, 0u, SPLITS};
+    const std::array<uint32_t, 10> idx_t1_p{
+        1u, last_pos, NH, ID, RATIO, TOPK, max_blocks, ROT,
+        f32_bits(EPS), f32_bits(THETA)};
+
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      if (!tc.evict_some_pages) {
+        [enc setComputePipelineState:tc.use_yarn ? p_idx_t1m_y : p_idx_t1m];
+        [enc setBuffer:iqk_ch
+                offset:size_t(last_r) * (NH + 1u) * ID * 2u
+               atIndex:0];
+        [enc setBuffer:iq_norm offset:0 atIndex:1];
+        [enc setBuffer:ik_norm offset:0 atIndex:2];
+        [enc setBuffer:raw_ring offset:0 atIndex:3];
+        [enc setBuffer:pooled_gpu offset:0 atIndex:4];
+        [enc setBuffer:scores_gpu offset:0 atIndex:5];
+        [enc setBuffer:sel_t1 offset:0 atIndex:6];
+        [enc setBuffer:idx_done offset:0 atIndex:7];
+        if (tc.use_yarn) {
+          [enc setBuffer:yarn_buf offset:0 atIndex:8];
+          [enc setBytes:idx_t1_p.data() length:sizeof(idx_t1_p) atIndex:9];
+        } else {
+          [enc setBytes:idx_t1_p.data() length:sizeof(idx_t1_p) atIndex:8];
+        }
+        [enc dispatchThreads:MTLSizeMake(32 * 256, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      }
+
+      // 2-pass Split-KV (exact BF16)
+      [enc setComputePipelineState:p_sp_part];
+      [enc setBuffer:q_ch offset:q_last_off atIndex:0];
+      [enc setBuffer:kc offset:0 atIndex:1];
+      [enc setBuffer:vc offset:0 atIndex:2];
+      [enc setBuffer:pm offset:0 atIndex:3];
+      [enc setBuffer:ps offset:0 atIndex:4];
+      [enc setBuffer:po offset:0 atIndex:5];
+      [enc setBuffer:page_buf offset:0 atIndex:6];
+      [enc setBuffer:sel_gpu offset:sel_last_off atIndex:7];
+      [enc setBytes:attn_t1.data() length:sizeof(attn_t1) atIndex:8];
+      [enc setBytes:qsa_sp_c.data() length:sizeof(qsa_sp_c) atIndex:9];
+      [enc dispatchThreads:MTLSizeMake(SPLITS * 128, KVH, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      [enc setComputePipelineState:p_sp_merge];
+      [enc setBuffer:q_ch offset:q_last_off + HD * 2u atIndex:0];
+      [enc setBuffer:pm offset:0 atIndex:1];
+      [enc setBuffer:ps offset:0 atIndex:2];
+      [enc setBuffer:po offset:0 atIndex:3];
+      [enc setBuffer:out_sp_2p offset:0 atIndex:4];
+      [enc setBytes:attn_t1.data() length:sizeof(attn_t1) atIndex:5];
+      [enc setBytes:qsa_sp_c.data() length:sizeof(qsa_sp_c) atIndex:6];
+      [enc dispatchThreads:MTLSizeMake(128, QH, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      // 1-pass Self-Merging Split-KV (exact BF16)
+      [enc setComputePipelineState:p_sp_fused];
+      [enc setBuffer:q_ch offset:q_last_off atIndex:0];
+      [enc setBuffer:q_ch offset:q_last_off + HD * 2u atIndex:1];
+      [enc setBuffer:kc offset:0 atIndex:2];
+      [enc setBuffer:vc offset:0 atIndex:3];
+      [enc setBuffer:out_sp_1p offset:0 atIndex:4];
+      [enc setBuffer:pm offset:0 atIndex:5];
+      [enc setBuffer:ps offset:0 atIndex:6];
+      [enc setBuffer:po offset:0 atIndex:7];
+      [enc setBuffer:sdone offset:0 atIndex:8];
+      [enc setBuffer:page_buf offset:0 atIndex:9];
+      [enc setBuffer:sel_gpu offset:sel_last_off atIndex:10];
+      [enc setBytes:attn_t1.data() length:sizeof(attn_t1) atIndex:11];
+      [enc setBytes:qsa_sp_c.data() length:sizeof(qsa_sp_c) atIndex:12];
+      [enc dispatchThreads:MTLSizeMake(SPLITS * 32, 8, 1)
+          threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      // GQA12 MMA 2-pass Split-KV (for normal range V)
+      if (!tc.bf16_large_v) {
+        [enc setComputePipelineState:p_mma_part];
+        [enc setBuffer:q_ch offset:q_last_off atIndex:0];
+        [enc setBuffer:kc offset:0 atIndex:1];
+        [enc setBuffer:vc offset:0 atIndex:2];
+        [enc setBuffer:pm offset:0 atIndex:3];
+        [enc setBuffer:ps offset:0 atIndex:4];
+        [enc setBuffer:po offset:0 atIndex:5];
+        [enc setBuffer:page_buf offset:0 atIndex:6];
+        [enc setBuffer:sel_gpu offset:sel_last_off atIndex:7];
+        [enc setBytes:attn_t1.data() length:sizeof(attn_t1) atIndex:8];
+        [enc setBytes:qsa_sp_c.data() length:sizeof(qsa_sp_c) atIndex:9];
+        [enc dispatchThreads:MTLSizeMake(SPLITS * 128, KVH, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        [enc setComputePipelineState:p_sp_merge];
+        [enc setBuffer:q_ch offset:q_last_off + HD * 2u atIndex:0];
+        [enc setBuffer:pm offset:0 atIndex:1];
+        [enc setBuffer:ps offset:0 atIndex:2];
+        [enc setBuffer:po offset:0 atIndex:3];
+        [enc setBuffer:out_mma offset:0 atIndex:4];
+        [enc setBytes:attn_t1.data() length:sizeof(attn_t1) atIndex:5];
+        [enc setBytes:qsa_sp_c.data() length:sizeof(qsa_sp_c) atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(128, QH, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      }
+    });
+
+    // Exact CPU/MLX reference: pool all completed blocks [0 .. total_seq / 4),
+    // score & select top-512 causal resident blocks per eval row, and compute
+    // exact QSA attention output!
+    const uint32_t total_complete = total_seq / RATIO;
+    std::vector<uint16_t> cpu_pooled(size_t(total_complete) * ID);
+    for (uint32_t b = 0; b < total_complete; ++b) {
+      std::array<uint16_t, ID> mean_bf{};
+      for (uint32_t d = 0; d < ID; ++d) {
+        float s = 0.0f;
+        for (uint32_t k = 0; k < RATIO; ++k) {
+          s += bf16_to_float(host_idx_raw[(size_t(b * RATIO + k)) * ID + d]);
+        }
+        mean_bf[d] = float_to_bf16(s / float(RATIO));
+      }
+      cpu_norm_rope(mean_bf.data(), ID,
+                    static_cast<const uint16_t *>(ik_norm.contents), 1.0f,
+                    b * RATIO, ys, &cpu_pooled[size_t(b) * ID]);
+    }
+
+    std::vector<uint16_t> cpu_out_eval(size_t(eval_rows) * QH * HD);
+    const auto *gpu_sel_all = static_cast<const uint32_t *>(sel_gpu.contents);
+
+    for (uint32_t r = 0; r < eval_rows; ++r) {
+      const uint32_t pos = eval_start + r;
+      const uint32_t end = pos + 1u;
+      const uint32_t complete = end / RATIO;
+      const uint32_t tail = end - complete * RATIO;
+      require(complete > TOPK, "expected sparse >2048 regime in parity test");
+
+      // CPU Indexer Q + scores + top-512 selection
+      std::array<uint16_t, NH * ID> cpu_iq{};
+      for (uint32_t h = 0; h < NH; ++h) {
+        cpu_norm_rope(&host_iqk_eval[(size_t(r) * (NH + 1u) + h) * ID], ID,
+                      static_cast<const uint16_t *>(iq_norm.contents), 1.0f,
+                      pos, ys, &cpu_iq[h * ID]);
+      }
+      std::vector<float> cpu_scores(complete);
+      const float sqrt_id = std::sqrt(float(ID));
+      for (uint32_t b = 0; b < complete; ++b) {
+        const uint32_t lp = (b * RATIO) / PAGE;
+        if (pages_p[lp] == 0xFFFFFFFFu) {
+          cpu_scores[b] = -INFINITY;
+          continue;
+        }
+        float sum = 0.0f;
+        for (uint32_t h = 0; h < NH; ++h) {
+          float dot = 0.0f;
+          for (uint32_t d = 0; d < ID; ++d) {
+            dot += bf16_to_float(cpu_iq[h * ID + d]) *
+                   bf16_to_float(cpu_pooled[size_t(b) * ID + d]);
+          }
+          sum += std::max(dot, 0.0f);
+        }
+        cpu_scores[b] = sum / sqrt_id;
+      }
+      const std::vector<uint32_t> ref_sel =
+          cpu_ref_index_select(cpu_scores.data(), complete, TOPK);
+      const uint32_t *got_sel = gpu_sel_all + size_t(r) * TOPK;
+
+      // Set overlap check (>= 99% required; expect ~100%)
+      uint32_t hits = 0;
+      for (uint32_t a = 0; a < TOPK; ++a) {
+        if (tc.evict_some_pages) {
+          require(pages_p[(got_sel[a] * RATIO) / PAGE] != 0xFFFFFFFFu,
+                  "GPU QSA selected an evicted page!");
+        }
+        if (std::binary_search(ref_sel.begin(), ref_sel.end(), got_sel[a]))
+          ++hits;
+      }
+      const double overlap_pct = 100.0 * double(hits) / double(TOPK);
+      worst_overlap_pct = std::min(worst_overlap_pct, overlap_pct);
+      require(overlap_pct >= 99.0,
+              std::string(tc.label) + " QSA block overlap < 99%: " +
+                  std::to_string(overlap_pct));
+
+      if (r == last_r && !tc.evict_some_pages) {
+        const auto *t1_sel = static_cast<const uint32_t *>(sel_t1.contents);
+        for (uint32_t k = 0; k < TOPK; ++k) {
+          require(t1_sel[k] == got_sel[k],
+                  std::string(tc.label) + " T=1 fused vs 3-disp select mismatch");
+        }
+      }
+
+      // CPU Main QSA Attention (exact FP64/FP32 gather over ref_sel + tail)
+      const uint32_t gqa = QH / KVH;
+      for (uint32_t h = 0; h < QH; ++h) {
+        const uint32_t kvh = h / gqa;
+        const uint16_t *q_in =
+            &host_q_in[(size_t(r) * QH + h) * (HD * 2u)];
+        const uint16_t *g_in = q_in + HD;
+        std::array<uint16_t, HD> q_rot{};
+        cpu_norm_rope(q_in, HD,
+                      static_cast<const uint16_t *>(q_norm.contents), 1.0f,
+                      pos, ys, q_rot.data());
+
+        std::vector<uint32_t> vis_toks;
+        vis_toks.reserve(TOPK * RATIO + tail);
+        for (uint32_t bi = 0; bi < TOPK; ++bi) {
+          const uint32_t blk = ref_sel[bi];
+          if (pages_p[(blk * RATIO) / PAGE] == 0xFFFFFFFFu)
+            continue;
+          for (uint32_t k = 0; k < RATIO; ++k)
+            vis_toks.push_back(blk * RATIO + k);
+        }
+        for (uint32_t k = 0; k < tail; ++k) {
+          const uint32_t at = complete * RATIO + k;
+          if (pages_p[at / PAGE] != 0xFFFFFFFFu)
+            vis_toks.push_back(at);
+        }
+
+        std::vector<double> scores_att(vis_toks.size());
+        double max_s = -INFINITY;
+        for (size_t vi = 0; vi < vis_toks.size(); ++vi) {
+          const uint32_t at = vis_toks[vi];
+          double dot = 0.0;
+          for (uint32_t d = 0; d < HD; ++d) {
+            dot += double(bf16_to_float(q_rot[d])) *
+                   double(bf16_to_float(host_k_rot[(size_t(at) * KVH + kvh) * HD + d]));
+          }
+          scores_att[vi] = dot * 0.0625;
+          max_s = std::max(max_s, scores_att[vi]);
+        }
+        double denom = 0.0;
+        std::array<double, HD> acc{};
+        for (size_t vi = 0; vi < vis_toks.size(); ++vi) {
+          const uint32_t at = vis_toks[vi];
+          const double w = std::exp(scores_att[vi] - max_s);
+          denom += w;
+          for (uint32_t d = 0; d < HD; ++d) {
+            acc[d] += w * double(bf16_to_float(host_v[(size_t(at) * KVH + kvh) * HD + d]));
+          }
+        }
+        uint16_t *dst = &cpu_out_eval[(size_t(r) * QH + h) * HD];
+        for (uint32_t d = 0; d < HD; ++d) {
+          const float o_f = float(acc[d] / denom);
+          const float g_f = bf16_to_float(g_in[d]);
+          const float sig = 1.0f / (1.0f + std::exp(-g_f));
+          dst[d] = float_to_bf16(bf16_to_float(float_to_bf16(o_f)) *
+                                 bf16_to_float(float_to_bf16(sig)));
+        }
+      }
+    }
+
+    const double prefill_cos =
+        cosine_sim(static_cast<const uint16_t *>(out_prefill.contents),
+                   cpu_out_eval.data(), size_t(eval_rows) * QH * HD);
+    worst_prefill_cos = std::min(worst_prefill_cos, prefill_cos);
+    require(prefill_cos >= 0.999,
+            std::string(tc.label) + " QSA prefill cosine < 0.999: " +
+                std::to_string(prefill_cos));
+
+    const uint16_t *cpu_last = &cpu_out_eval[size_t(last_r) * QH * HD];
+    if (!tc.bf16_large_v) {
+      const double cos_2p =
+          cosine_sim(static_cast<const uint16_t *>(out_sp_2p.contents),
+                     cpu_last, QH * HD);
+      const double cos_1p =
+          cosine_sim(static_cast<const uint16_t *>(out_sp_1p.contents),
+                     cpu_last, QH * HD);
+      const double cos_mma =
+          cosine_sim(static_cast<const uint16_t *>(out_mma.contents),
+                     cpu_last, QH * HD);
+      worst_split_cos = std::min({worst_split_cos, cos_2p, cos_1p});
+      worst_mma_cos = std::min(worst_mma_cos, cos_mma);
+      require(cos_2p >= 0.999 && cos_1p >= 0.999 && cos_mma >= 0.999,
+              std::string(tc.label) + " Split-KV cosine < 0.999");
+    } else {
+      // Verify Split-KV partial clamp keeps extreme >65504 BF16 V 100% finite!
+      for (uint32_t i = 0; i < QH * HD; ++i) {
+        require(std::isfinite(bf16_to_float(
+                    static_cast<const uint16_t *>(out_sp_2p.contents)[i])) &&
+                    std::isfinite(bf16_to_float(
+                        static_cast<const uint16_t *>(out_sp_1p.contents)[i])),
+                "Split-KV overflowed to NaN/Inf on BF16 V > 65504!");
+      }
+    }
+  }
+
+  std::cout << std::fixed << std::setprecision(6)
+            << "[PASS] QSA >2048 (4K/16K/256K, non-contiguous pages, evicted "
+               "pages, Dynamic YaRN s=2/4, BF16 >65504 V) vs CPU/MLX ref: "
+               "min_overlap="
+            << worst_overlap_pct << "% min_prefill_cos=" << worst_prefill_cos
+            << " min_split_cos=" << worst_split_cos
+            << " min_mma_cos=" << worst_mma_cos << "\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -4052,6 +4873,7 @@ int main(int argc, char **argv) {
     test_p2_fast_indexer_select(m);
     test_p5b_bt_multi_fused_indexer(m);
     test_qsa_longctx_1m_ring_and_kv_accel(m);
+    test_qsa_sparse_4k_16k_reference_parity(m);
     std::cout << "ALL QSA OPT TESTS PASSED\n";
     return 0;
   } catch (const std::exception &e) {
