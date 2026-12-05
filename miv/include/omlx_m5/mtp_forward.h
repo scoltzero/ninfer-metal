@@ -348,6 +348,8 @@ public:
   [[nodiscard]] std::uint32_t kv_physical_pool_pages() const noexcept;
   [[nodiscard]] std::uint32_t kv_logical_max_pages() const noexcept;
   [[nodiscard]] bool is_kv_pool_decoupled() const noexcept;
+  [[nodiscard]] std::uint64_t current_kv_arena_bytes() const noexcept;
+  [[nodiscard]] std::uint64_t kv_allocated_bytes() const noexcept;
   [[nodiscard]] std::string_view prefix() const noexcept;
   [[nodiscard]] bool is_moe_layer() const noexcept;
   [[nodiscard]] const MtpNormOffsets &norm_offsets() const noexcept;

@@ -81,7 +81,8 @@ public:
   // coordination and idle cache trimming if needed.
   std::shared_ptr<ModelInstance>
   load_model(const ModelServeConfig &model_cfg,
-             const ProviderRegistry &registry);
+             const ProviderRegistry &registry,
+             std::size_t planned_model_count = 1);
 
   // Registers a pre-built ModelInstance (used by single-model compatibility
   // wrappers and tests) and wires contention coordination onto its router.

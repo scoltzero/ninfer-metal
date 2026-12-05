@@ -24,16 +24,34 @@ enum class ModelComponent {
 [[nodiscard]] std::string_view to_string(ModelComponent component);
 [[nodiscard]] ModelComponent classify_model_component(std::string_view name);
 
+struct AutoPleResidencyInputs {
+  std::uint64_t physical_memory_bytes = 0;
+  std::uint64_t available_uma_budget_bytes = 0;
+  std::uint64_t base_model_and_runtime_bytes = 0;
+  std::uint64_t ple_table_bytes = 0;
+  std::uint32_t max_concurrency = 0;
+  std::uint32_t max_context = 0;
+  std::size_t peer_model_count = 0;
+};
+
+// Resolves ple_residency="auto": prefers resident Engram on >=180 GiB UMA hosts
+// (e.g. 256 GiB M5 Ultra ~207 GiB UMA budget) within the safe B<=2, <=256K
+// single-model envelope, falling back smoothly to 2-slot packed mmap otherwise.
+[[nodiscard]] bool
+resolve_auto_ple_residency(const AutoPleResidencyInputs &inputs) noexcept;
+
 struct MaterializationOptions {
   std::vector<ModelComponent> components{ModelComponent::text};
   std::uint64_t max_segment_bytes = 0;
   std::uint64_t plane_alignment = 256;
   bool require_verified_payload = true;
-  // Applies only when text is selected. auto uses SSD below 160 GiB of physical
-  // RAM or when resident weights exceed memory_budget_bytes.
   std::string ple_residency = "auto";
   std::uint64_t memory_budget_bytes = 0;
   std::uint64_t physical_memory_override_bytes = 0;
+  std::uint64_t runtime_overhead_bytes = 0;
+  std::uint32_t max_concurrency = 0;
+  std::uint32_t max_context = 0;
+  std::size_t peer_model_count = 0;
 };
 
 struct WeightArenaSegmentPlan {

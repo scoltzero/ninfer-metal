@@ -322,7 +322,8 @@ int main(int argc, char **argv) {
             host->resolve_effective_prefix_cache_gb(effective_mcfg,
                                                     model_configs);
       }
-      auto inst = host->load_model(effective_mcfg, registry);
+      auto inst = host->load_model(effective_mcfg, registry,
+                                   model_configs.size());
       std::cerr << "[ninfer-metal-serve] Ready: '" << inst->id
                 << "' (provider=" << inst->provider_id
                 << ", mode=" << inst->backend_mode

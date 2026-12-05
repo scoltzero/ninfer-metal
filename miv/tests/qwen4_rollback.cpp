@@ -1,6 +1,7 @@
 #include "omlx_m5/engine.h"
 #include "omlx_m5/mtp_forward.h"
 #include "omlx_m5/qwen_forward.h"
+#include "omlx_m5/uma_memory_arbiter.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -897,6 +898,369 @@ void exercise_qwen4_engine_b1_and_disable_packed_fallback(
     engine->shutdown();
   }
 }
+
+void exercise_wsc_mmap_packed_ple_and_uma_ledger(
+    const std::filesystem::path &dir, const char *libs) {
+  using namespace std::chrono_literals;
+
+  // 1. 2-slot mmap stage_ple_packed cross-slot N-gram isolation & byte-exact
+  //    BF16 parity vs independent per-slot stage_ple AND resident GPU lookup.
+  {
+    auto ctx = MetalContext::create();
+    auto artifact = ArtifactModel::open(dir / "model.miv", true);
+    auto cfg = load_qwen_model_config(dir / "source/config.json");
+    reconcile_qwen_config_with_artifact(cfg, artifact);
+    const std::uint32_t max_ctx = 256U;
+    auto catalog = build_qwen_layer_catalog(artifact, cfg, max_ctx);
+
+    auto mmap_plan = plan_model_materialization(
+        artifact, ctx,
+        {.components = {ModelComponent::text}, .ple_residency = "mmap"});
+    auto res_plan = plan_model_materialization(
+        artifact, ctx,
+        {.components = {ModelComponent::text}, .ple_residency = "resident"});
+    auto mmap_weights = materialize_model(artifact, std::move(mmap_plan), ctx);
+    auto res_weights = materialize_model(artifact, std::move(res_plan), ctx);
+
+    const GpuSamplingOptions greedy{
+        .temperature = 0.0F,
+        .top_k = 1U,
+        .top_p = 1.0F,
+        .seed = 77ULL,
+        .contract = SamplingContract::PositionCoupledV1};
+
+    QwenPrefillOptions pf_opts{};
+    std::array<std::unique_ptr<QwenForward>, 2> packed_mmap;
+    std::array<std::unique_ptr<QwenForward>, 2> serial_mmap;
+    std::array<std::unique_ptr<QwenForward>, 2> serial_res;
+    for (std::size_t s = 0; s < 2U; ++s) {
+      packed_mmap[s] = std::make_unique<QwenForward>(
+          ctx, mmap_weights, catalog, cfg, max_ctx, libs,
+          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
+          false, "bf16", s == 0U ? nullptr : packed_mmap[0].get(), false,
+          s == 0U ? 16U : 0U, nullptr, nullptr, pf_opts);
+      serial_mmap[s] = std::make_unique<QwenForward>(
+          ctx, mmap_weights, catalog, cfg, max_ctx, libs,
+          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
+          false, "bf16", nullptr, false, 0U, nullptr, nullptr, pf_opts);
+      serial_res[s] = std::make_unique<QwenForward>(
+          ctx, res_weights, catalog, cfg, max_ctx, libs,
+          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
+          false, "bf16", nullptr, false, 0U, nullptr, nullptr, pf_opts);
+    }
+
+    const std::uint32_t vocab_u32 = static_cast<std::uint32_t>(cfg.vocab_size);
+    const std::uint32_t eos_tok =
+        (cfg.eos_token_id >= 0 && std::uint32_t(cfg.eos_token_id) < vocab_u32)
+            ? std::uint32_t(cfg.eos_token_id)
+            : 2U;
+
+    // Distinct lengths & boundary histories: Slot 0 ends on a regular token
+    // while Slot 1 contains an interior EOS boundary; then swap so Slot 0 ends
+    // directly on `eos_tok` while Slot 1 starts on a non-EOS token (any cross-
+    // slot N-gram bleed from Slot 0 tail into Slot 1 head changes 2/3-gram IDs).
+    const std::array<std::uint32_t, 5> hist0{{7U, 13U, 19U, 23U, eos_tok}};
+    const std::array<std::uint32_t, 7> hist1{
+        {5U, 11U, eos_tok, 29U, 31U, 37U, 41U}};
+    for (auto *p : {packed_mmap[0].get(), serial_mmap[0].get(), serial_res[0].get()})
+      (void)p->run(hist0, greedy, false, true);
+    for (auto *p : {packed_mmap[1].get(), serial_mmap[1].get(), serial_res[1].get()})
+      (void)p->run(hist1, greedy, false, true);
+
+    // (a) [1, 1] mmap packed decode vs serial mmap & serial resident:
+    const std::array<std::uint32_t, 1> d0{{17U}};
+    const std::array<std::uint32_t, 1> d1{{21U}};
+    const std::array<PackedSlotSlice, 2> ar_slices{{
+        {.slot_program = packed_mmap[0].get(),
+         .slot_index = 0U,
+         .tokens = d0,
+         .sampling = greedy,
+         .verify = false},
+        {.slot_program = packed_mmap[1].get(),
+         .slot_index = 1U,
+         .tokens = d1,
+         .sampling = greedy,
+         .verify = false},
+    }};
+    const auto pb_ar = packed_mmap[0]->run_packed_batch(ar_slices, true, true);
+    require(pb_ar.slot_results.size() == 2U,
+            "mmap stage_ple_packed must return 2 slot results");
+    (void)serial_mmap[0]->run(d0, greedy, false, true);
+    (void)serial_mmap[1]->run(d1, greedy, false, true);
+    (void)serial_res[0]->run(d0, greedy, false, true);
+    (void)serial_res[1]->run(d1, greedy, false, true);
+
+    for (std::size_t s = 0; s < 2U; ++s) {
+      const auto got_pb = packed_mmap[s]->read_last_logits_bf16();
+      const auto exp_mm = serial_mmap[s]->read_last_logits_bf16();
+      const auto exp_rs = serial_res[s]->read_last_logits_bf16();
+      require(!got_pb.empty() && got_pb == exp_mm && got_pb == exp_rs,
+              "2-slot mmap stage_ple_packed BF16 logits diverged from serial");
+    }
+
+    // (b) [4, 3] mmap packed verify + partial commit_prefix + follow-up [1, 1]:
+    const std::array<std::uint32_t, 4> v0{{9U, eos_tok, 14U, 27U}};
+    const std::array<std::uint32_t, 3> v1{{15U, 22U, 33U}};
+    const std::array<PackedSlotSlice, 2> v_slices{{
+        {.slot_program = packed_mmap[0].get(),
+         .slot_index = 0U,
+         .tokens = v0,
+         .sampling = greedy,
+         .verify = true},
+        {.slot_program = packed_mmap[1].get(),
+         .slot_index = 1U,
+         .tokens = v1,
+         .sampling = greedy,
+         .verify = true},
+    }};
+    const auto pb_v = packed_mmap[0]->run_packed_batch(v_slices, true, false);
+    require(pb_v.slot_results.size() == 2U,
+            "mmap packed verify must return 2 slot results across total_m=7");
+    (void)serial_mmap[0]->verify(v0, greedy, true);
+    (void)serial_mmap[1]->verify(v1, greedy, true);
+
+    const std::uint64_t row_bytes = std::uint64_t(vocab_u32) * 2ULL;
+    const auto pb_v0_bytes =
+        packed_mmap[0]->packed_logits_buffer().read(0ULL, 4ULL * row_bytes);
+    const auto pb_v1_bytes = packed_mmap[0]->packed_logits_buffer().read(
+        4ULL * row_bytes, 3ULL * row_bytes);
+    const auto sr_v0_bytes =
+        serial_mmap[0]->verification_logits_buffer().read(0ULL, 4ULL * row_bytes);
+    const auto sr_v1_bytes =
+        serial_mmap[1]->verification_logits_buffer().read(0ULL, 3ULL * row_bytes);
+    require(pb_v0_bytes == sr_v0_bytes && pb_v1_bytes == sr_v1_bytes,
+            "2-slot mmap packed verify [4, 3] BF16 logits diverged from serial");
+
+    // Commit partial prefix across both slots and verify post-rollback state.
+    (void)packed_mmap[0]->commit_prefix(2U);
+    (void)packed_mmap[1]->commit_prefix(1U);
+    (void)serial_mmap[0]->commit_prefix(2U);
+    (void)serial_mmap[1]->commit_prefix(1U);
+    require(!serial_mmap[0]->can_enqueue_verify(3U),
+            "mmap PLE must keep async single-slot enqueue_verify disabled");
+
+    // Follow-up [1, 1] decode after partial speculative rollback:
+    const std::array<std::uint32_t, 1> f0{{30U}};
+    const std::array<std::uint32_t, 1> f1{{35U}};
+    const std::array<PackedSlotSlice, 2> f_slices{{
+        {.slot_program = packed_mmap[0].get(),
+         .slot_index = 0U,
+         .tokens = f0,
+         .sampling = greedy,
+         .verify = false},
+        {.slot_program = packed_mmap[1].get(),
+         .slot_index = 1U,
+         .tokens = f1,
+         .sampling = greedy,
+         .verify = false},
+    }};
+    (void)packed_mmap[0]->run_packed_batch(f_slices, true, true);
+    (void)serial_mmap[0]->run(f0, greedy, false, true);
+    (void)serial_mmap[1]->run(f1, greedy, false, true);
+    require(packed_mmap[0]->read_last_logits_bf16() ==
+                    serial_mmap[0]->read_last_logits_bf16() &&
+                packed_mmap[1]->read_last_logits_bf16() ==
+                    serial_mmap[1]->read_last_logits_bf16(),
+            "mmap post-rollback packed decode BF16 logits diverged from serial");
+  }
+
+  // 2. 256 GiB M5 Ultra auto residency policy (resolve_auto_ple_residency & Engine).
+  {
+    constexpr std::uint64_t kGiB = 1ULL << 30;
+    constexpr std::uint64_t kRealPleBytes = 32000153600ULL; // ~29.80 GiB
+    const AutoPleResidencyInputs m5_ultra_b2_256k{
+        .physical_memory_bytes = 256ULL * kGiB,
+        .available_uma_budget_bytes = 207ULL * kGiB,
+        .base_model_and_runtime_bytes = 88ULL * kGiB,
+        .ple_table_bytes = kRealPleBytes,
+        .max_concurrency = 2U,
+        .max_context = 262144U,
+        .peer_model_count = 0U,
+    };
+    require(resolve_auto_ple_residency(m5_ultra_b2_256k),
+            "256 GiB M5 Ultra B=2 256K single-model must select resident PLE");
+
+    auto tight_uma = m5_ultra_b2_256k;
+    tight_uma.available_uma_budget_bytes = 160ULL * kGiB;
+    require(!resolve_auto_ple_residency(tight_uma),
+            "UMA budget < 180 GiB must fall back to mmap PLE");
+
+    auto high_conc = m5_ultra_b2_256k;
+    high_conc.max_concurrency = 4U;
+    require(!resolve_auto_ple_residency(high_conc),
+            "max_concurrency > 2 must fall back to mmap PLE");
+
+    auto ultra_ctx = m5_ultra_b2_256k;
+    ultra_ctx.max_context = 524288U;
+    require(!resolve_auto_ple_residency(ultra_ctx),
+            "max_context > 262144 must fall back to mmap PLE");
+
+    auto multi_model = m5_ultra_b2_256k;
+    multi_model.peer_model_count = 1U;
+    require(!resolve_auto_ple_residency(multi_model),
+            "multi-model coexistence must fall back to mmap PLE");
+
+    auto over_hwm = m5_ultra_b2_256k;
+    over_hwm.base_model_and_runtime_bytes = 150ULL * kGiB;
+    require(!resolve_auto_ple_residency(over_hwm),
+            "exceeding 85% UMA high-watermark must fall back to mmap PLE");
+  }
+
+  // 3. Engine auto residency, UmaMemoryArbiter ledger, & SharedPinned watermark yield.
+  {
+    constexpr std::uint64_t kGiB = 1ULL << 30;
+    auto make_eng_opts = [&](const std::string &residency, std::int32_t conc) {
+      LoadOptions opts;
+      opts.model_dir = (dir / "source").string();
+      opts.max_concurrency = conc;
+      opts.max_context = 1024U;
+      opts.ple_residency = residency;
+      opts.sampling_contract = "position_coupled_v1";
+      opts.spec_search = "off";
+      opts.speculative.backend = SpeculativeBackend::none;
+      opts.path_overrides["artifact"] = (dir / "model.miv").string();
+      opts.path_overrides["kernel_directory"] = libs;
+      return opts;
+    };
+
+    auto opts_auto_res = make_eng_opts("auto", 2);
+    opts_auto_res.path_overrides["physical_memory_override_bytes"] =
+        std::to_string(256ULL * kGiB);
+    auto eng_auto_res = Engine::create(opts_auto_res);
+    require(eng_auto_res->stats().ple_residency_effective == "resident",
+            "Engine auto residency with 256 GiB override & B=2 must resolve resident");
+    eng_auto_res->shutdown();
+
+    auto opts_auto_mm = make_eng_opts("auto", 2);
+    opts_auto_mm.memory_budget_bytes = 160ULL * kGiB;
+    opts_auto_mm.path_overrides["physical_memory_override_bytes"] =
+        std::to_string(256ULL * kGiB);
+    auto eng_auto_mm = Engine::create(opts_auto_mm);
+    require(eng_auto_mm->stats().ple_residency_effective == "mmap",
+            "Engine auto residency with 160 GiB UMA budget must fall back to mmap");
+    eng_auto_mm->shutdown();
+
+    auto opts_auto_peer = make_eng_opts("auto", 2);
+    opts_auto_peer.path_overrides["physical_memory_override_bytes"] =
+        std::to_string(256ULL * kGiB);
+    opts_auto_peer.path_overrides["peer_model_count"] = "1";
+    auto eng_auto_peer = Engine::create(opts_auto_peer);
+    require(eng_auto_peer->stats().ple_residency_effective == "mmap",
+            "Engine auto residency with peer_model_count=1 must fall back to mmap");
+    eng_auto_peer->shutdown();
+
+    auto arb_res = std::make_shared<UmaMemoryArbiter>(512ULL << 20, 0.85, 0.75);
+    auto opts_res_led = make_eng_opts("resident", 2);
+    opts_res_led.uma_arbiter = arb_res;
+    auto eng_res = Engine::create(opts_res_led);
+    const std::uint64_t res_mem = eng_res->resident_memory_bytes();
+    const std::uint64_t res_pin = arb_res->snapshot().pinned_bytes;
+    eng_res->shutdown();
+
+    auto arb_mm = std::make_shared<UmaMemoryArbiter>(512ULL << 20, 0.85, 0.75);
+    auto opts_mm_led = make_eng_opts("mmap", 2);
+    opts_mm_led.uma_arbiter = arb_mm;
+    auto eng_mm = Engine::create(opts_mm_led);
+    const std::uint64_t mm_mem = eng_mm->resident_memory_bytes();
+    const std::uint64_t mm_pin = arb_mm->snapshot().pinned_bytes;
+    require(res_mem > mm_mem && res_pin > mm_pin,
+            "UmaMemoryArbiter pinned_bytes & resident_memory_bytes must include resident PLE");
+    eng_mm->shutdown();
+
+    // SharedPinned prefix admission yield under UmaMemoryArbiter ceiling (B=2, kv_accel=off):
+    auto arb_yield = std::make_shared<UmaMemoryArbiter>(512ULL << 20, 0.85, 0.75);
+    auto opts_yield = make_eng_opts("mmap", 2);
+    opts_yield.uma_arbiter = arb_yield;
+    opts_yield.prefix_cache_nvme_spill = false;
+    opts_yield.prefix_cache_persist_on_shutdown = false;
+    opts_yield.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
+    opts_yield.path_overrides["pin_prefix_min_tokens"] = "64";
+    auto eng_yield = Engine::create(opts_yield);
+
+    auto run_sync = [&](std::vector<SubmitRequest> reqs) {
+      std::map<std::uint64_t, std::size_t> ids;
+      for (std::size_t i = 0; i < reqs.size(); ++i) {
+        ids[eng_yield->submit(std::move(reqs[i]))] = i;
+      }
+      std::size_t done = 0U;
+      const auto deadline = std::chrono::steady_clock::now() + 15s;
+      while (done < ids.size() && std::chrono::steady_clock::now() < deadline) {
+        for (const auto &ev : eng_yield->poll_events(20ms)) {
+          if (ev.kind == EventKind::failed || ev.kind == EventKind::aborted) {
+            throw std::runtime_error("eng_yield request failed: " + ev.error);
+          }
+          if (ev.kind == EventKind::finished) {
+            ++done;
+          }
+        }
+      }
+      require(done == ids.size(), "eng_yield request timed out");
+    };
+
+    // Seed a SharedPinned prefix (allocates a 16 MiB UmaCheckpointPool slab + KV pages).
+    SubmitRequest seed_pin;
+    seed_pin.prompt_tokens.resize(192U);
+    for (std::size_t i = 0; i < 192U; ++i) {
+      seed_pin.prompt_tokens[i] = static_cast<std::int32_t>((i * 7U + 5U) % 48U + 8U);
+    }
+    seed_pin.max_new_tokens = 2;
+    seed_pin.pin_prefix = true;
+    seed_pin.sampling.temperature = 0.0F;
+    seed_pin.sampling.top_k = 1;
+    seed_pin.sampling.top_p = 1.0F;
+    run_sync({seed_pin});
+
+    const auto st_seeded = eng_yield->stats();
+    require(st_seeded.prefix_pinned_entries >= 1ULL,
+            "expected SharedPinned prefix entry to be seeded");
+    const auto snap_seeded = arb_yield->snapshot();
+    const std::uint64_t used_seeded =
+        snap_seeded.pinned_bytes + snap_seeded.warm_reclaimable_bytes;
+    require(snap_seeded.effective_budget_bytes > used_seeded + 1024ULL,
+            "expected headroom in 512 MiB test arbiter after seeding");
+
+    // Reserve sibling pinned UMA so remaining budget is just 1 KiB — forcing
+    // the next B=2 disjoint prefill wave to breach effective_budget_bytes unless
+    // the unleased SharedPinned entry yields its KV pages + 16 MiB checkpoint slab!
+    const std::uint64_t tight_pin_bytes =
+        snap_seeded.effective_budget_bytes - used_seeded - 1024ULL;
+    auto sibling_res = arb_yield->reserve_pinned(tight_pin_bytes);
+    require(bool(sibling_res), "expected tight sibling reservation to succeed");
+
+    std::vector<SubmitRequest> wave_b2(2);
+    for (std::size_t s = 0; s < 2U; ++s) {
+      wave_b2[s].prompt_tokens.resize(192U);
+      for (std::size_t i = 0; i < 192U; ++i) {
+        wave_b2[s].prompt_tokens[i] =
+            static_cast<std::int32_t>((i * 11U + s * 19U + 3U) % 48U + 8U);
+      }
+      wave_b2[s].max_new_tokens = 4;
+      wave_b2[s].sampling.temperature = 0.0F;
+      wave_b2[s].sampling.top_k = 1;
+      wave_b2[s].sampling.top_p = 1.0F;
+      wave_b2[s].sampling.auto_generated_seed = true;
+    }
+    run_sync(std::move(wave_b2));
+
+    const auto st_after = eng_yield->stats();
+    require(st_after.prefix_evictions >= 1ULL &&
+                st_after.prefix_pinned_entries == 0ULL,
+            "unleased SharedPinned prefix must yield at UMA admission watermark");
+    require(st_after.packed_batch_calls > 0ULL,
+            "B=2 mmap wave must execute 2-slot packed batch");
+    require(st_after.kvmem_written_bytes_total == 0ULL,
+            "kv_accel=off SharedPinned yield must write 0 bytes to NVMe");
+
+    sibling_res.release();
+    eng_yield->shutdown();
+  }
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -932,6 +1296,7 @@ int main(int argc, char **argv) {
     exercise_qwen4_kvmem_actkv_engine(argv[1], argv[2]);
     exercise_qwen4_packed_mtp(argv[1], argv[2]);
     exercise_qwen4_engine_b1_and_disable_packed_fallback(argv[1], argv[2]);
+    exercise_wsc_mmap_packed_ple_and_uma_ledger(argv[1], argv[2]);
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

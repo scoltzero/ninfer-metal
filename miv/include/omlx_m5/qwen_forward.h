@@ -651,6 +651,9 @@ public:
   void release(QwenContinuation &);
   void release_uma(QwenUmaContinuation &);
   void trim_uma_checkpoint_pool(std::size_t max_pooled_slabs = 0) noexcept;
+  [[nodiscard]] std::uint64_t uma_checkpoint_pool_total_bytes() const noexcept;
+  [[nodiscard]] std::uint64_t uma_checkpoint_pool_free_bytes() const noexcept;
+  [[nodiscard]] std::uint64_t current_kv_arena_bytes() const noexcept;
   std::uint64_t shrink_kv_pool_when_idle(std::uint32_t standby_pages = 64);
   void expand_kv_pool_on_wake();
   [[nodiscard]] bool is_kv_hibernated() const noexcept;

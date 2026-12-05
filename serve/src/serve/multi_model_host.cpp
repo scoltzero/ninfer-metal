@@ -1,6 +1,8 @@
 #include "serve/multi_model_host.h"
 
+#include "omlx_m5/artifact.h"
 #include "omlx_m5/engine.h"
+#include "omlx_m5/materialization.h"
 #include "serve/serve_backend.h"
 #include "serve/uds_sidecar_backend.h"
 
@@ -249,6 +251,46 @@ std::uint32_t contended_prefill_chunk_cap(const ModelScaleProfile &profile) noex
   return 512U;
 }
 
+std::pair<std::uint64_t, std::uint64_t> inspect_artifact_ple_split(
+    const std::filesystem::path &model_dir,
+    const std::string &explicit_artifact = {}) noexcept {
+  std::filesystem::path cand;
+  std::error_code ec;
+  if (!explicit_artifact.empty() &&
+      std::filesystem::is_regular_file(explicit_artifact, ec)) {
+    cand = explicit_artifact;
+  } else {
+    for (const char *name : {"model.miv", "model.omlxm5"}) {
+      const auto p = model_dir / name;
+      if (std::filesystem::is_regular_file(p, ec)) {
+        cand = p;
+        break;
+      }
+    }
+  }
+  if (cand.empty()) {
+    return {0ULL, 0ULL};
+  }
+  try {
+    const auto artifact = omlx::m5::ArtifactModel::open(cand, false);
+    std::uint64_t base_bytes = 0ULL;
+    std::uint64_t ple_bytes = 0ULL;
+    for (const auto &obj : artifact.objects()) {
+      const auto comp = omlx::m5::classify_model_component(obj.name);
+      for (const auto &pl : obj.planes) {
+        if (comp == omlx::m5::ModelComponent::ple_ngram) {
+          ple_bytes += pl.bytes;
+        } else {
+          base_bytes += pl.bytes;
+        }
+      }
+    }
+    return {base_bytes, ple_bytes};
+  } catch (...) {
+    return {0ULL, 0ULL};
+  }
+}
+
 } // namespace
 
 MultiModelHost::MultiModelHost(std::uint64_t total_memory_budget_bytes)
@@ -440,7 +482,8 @@ MultiModelHost::compute_model_load_budget(const ModelServeConfig &model_cfg) {
 
 std::shared_ptr<ModelInstance>
 MultiModelHost::load_model(const ModelServeConfig &model_cfg,
-                           const ProviderRegistry &registry) {
+                           const ProviderRegistry &registry,
+                           std::size_t planned_model_count) {
   const std::filesystem::path model_dir(expand_user_path(model_cfg.model_dir));
   if (model_dir.empty() || !std::filesystem::is_directory(model_dir)) {
     throw std::runtime_error("model directory does not exist: " +
@@ -453,8 +496,38 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
   }
 
   const ProviderResolution resolution = resolve_provider(model_cfg, registry);
-  const std::uint64_t initial_est_bytes = estimate_model_artifact_bytes(
+  const std::uint64_t raw_est_bytes = estimate_model_artifact_bytes(
       model_dir, resolution.resolved_artifact_path);
+  const auto [base_art_bytes, ple_art_bytes] = inspect_artifact_ple_split(
+      model_dir, resolution.resolved_artifact_path);
+  const std::size_t loaded_peers = model_count();
+  const std::size_t total_peers =
+      std::max<std::size_t>(loaded_peers,
+                            planned_model_count > 1U ? (planned_model_count - 1U)
+                                                     : 0U);
+  const std::uint64_t pre_budget_bytes = compute_model_load_budget(model_cfg);
+  std::string resolved_ple_residency = model_cfg.ple_residency;
+  if (resolved_ple_residency == "auto" && ple_art_bytes > 0ULL) {
+    const bool keep_resident = omlx::m5::resolve_auto_ple_residency({
+        .physical_memory_bytes = detect_physical_memory_bytes(),
+        .available_uma_budget_bytes = pre_budget_bytes,
+        .base_model_and_runtime_bytes = base_art_bytes,
+        .ple_table_bytes = ple_art_bytes,
+        .max_concurrency = static_cast<std::uint32_t>(
+            std::max<std::int32_t>(1, model_cfg.max_concurrency)),
+        .max_context = static_cast<std::uint32_t>(
+            std::max<std::int32_t>(1, model_cfg.max_context)),
+        .peer_model_count = total_peers,
+    });
+    if (!keep_resident) {
+      resolved_ple_residency = "mmap";
+    }
+  }
+  const std::uint64_t initial_est_bytes =
+      (resolved_ple_residency == "mmap" && base_art_bytes > 0ULL &&
+       ple_art_bytes > 0ULL)
+          ? base_art_bytes
+          : raw_est_bytes;
 
   ModelTransitionState initial_state{
       .id = model_id,
@@ -486,6 +559,7 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
         model_dir, *tokenizer, expand_user_path(model_cfg.chat_template)));
 
     LoadOptions load_options = to_load_options(model_cfg);
+    load_options.ple_residency = resolved_ple_residency;
     if (!resolution.resolved_artifact_path.empty() &&
         !load_options.path_overrides.contains("artifact")) {
       load_options.path_overrides["artifact"] =

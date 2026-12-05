@@ -80,6 +80,7 @@ SubmitRequest make_request(std::uint32_t seed, std::size_t length,
   r.sampling.top_k = 1;
   r.sampling.top_p = 1.0F;
   r.sampling.seed = seed;
+  r.sampling.auto_generated_seed = true;
   return r;
 }
 
@@ -199,24 +200,13 @@ void test_delegated_prefill_and_packed_batch_gate(
          .sampling = samp,
          .verify = false},
     }};
-    if (std::string_view(ple_mode) == "mmap") {
-      bool caught_mmap = false;
-      try {
-        (void)primary.run_packed_batch(ar_slices, true, true);
-      } catch (const std::invalid_argument &) {
-        caught_mmap = true;
-      }
-      require(caught_mmap,
-              "mmap PLE run_packed_batch on qwen4_exp must throw "
-              "std::invalid_argument");
-    } else {
-      const auto ar_res = primary.run_packed_batch_and_sample(ar_slices, true);
-      require(ar_res.slot_results.size() == 2U &&
-                  ar_res.sampling_host_read_bytes == 16U,
-              "resident PLE B=2 run_packed_batch_and_sample failed");
-      primary.reset();
-      secondary.reset();
-    }
+    const auto ar_res = primary.run_packed_batch_and_sample(ar_slices, true);
+    require(ar_res.slot_results.size() == 2U &&
+                ar_res.sampling_host_read_bytes == 16U,
+            std::string(ple_mode) +
+                " PLE B=2 run_packed_batch_and_sample failed");
+    primary.reset();
+    secondary.reset();
   }
 
   // 2. Delegated prefill on secondary slot (> 16 tokens, across run_trunk +
@@ -432,15 +422,10 @@ void test_engine_concurrency_matrix(const std::filesystem::path &fixture_dir,
   }
 
   const auto final_stats = conc->stats();
-  if (ple_mode == "mmap") {
-    require(final_stats.packed_batch_calls == 0U,
-            "mmap qwen4_exp must not execute packed_batch_calls");
-  } else {
-    require(final_stats.packed_batch_calls > 0U,
-            "resident qwen4_exp Engine must execute packed_batch_calls > 0 "
-            "(mtp=" +
-                std::to_string(use_mtp) + ")");
-  }
+  require(final_stats.packed_batch_calls > 0U,
+          ple_mode +
+              " qwen4_exp Engine must execute packed_batch_calls > 0 (mtp=" +
+              std::to_string(use_mtp) + ")");
   if (use_mtp) {
     require(final_stats.spec_rounds > 0U,
             "expected MTP spec_rounds > 0 on concurrent qwen4_exp");
@@ -464,14 +449,19 @@ void test_miv_default_toml_b4_512_affine4_and_controls(
       make_request(305U, 100U, 5),
   };
   // Request 1 (secondary slot): stochastic top-k/top-p sampling.
-  reqs[1].sampling = {.temperature = 0.7F, .top_p = 0.9F, .top_k = 16, .seed = 777};
+  reqs[1].sampling = {.temperature = 0.7F,
+                      .top_p = 0.9F,
+                      .top_k = 16,
+                      .seed = 777,
+                      .auto_generated_seed = true};
   // Request 2 (secondary slot): repetition penalty (uses controlled_sampler on
   // secondary slot's last_logits_row after delegated prefill).
   reqs[2].sampling = {.temperature = 0.0F,
                       .top_p = 1.0F,
                       .top_k = 1,
                       .seed = 888,
-                      .repetition_penalty = 1.15F};
+                      .repetition_penalty = 1.15F,
+                      .auto_generated_seed = true};
 
   auto serial_opts = make_options(fixture_dir, libraries, 1, /*use_mtp=*/true,
                                   "resident", 64ULL << 20, "affine4_g128",
@@ -1392,12 +1382,12 @@ void test_qwen4_packed_batch_ar_verify_and_mixed_yarn(
     const auto sc1_o = oracle_s2->configure_rope_scaling_for_sequence(512U);
     const auto sc1_s = secondary->configure_rope_scaling_for_sequence(512U);
     (void)oracle_ctrl_s1->configure_rope_scaling_for_sequence(128U);
-    require(!sc0_o.active && !sc0_p.active &&
+    require(!sc0_o.scaling_applied && !sc0_p.scaling_applied &&
                 std::abs(sc0_p.effective_factor - 1.0) < 1e-6,
-            "expected slot 0 dynamic YaRN s=1.0 inactive");
-    require(sc1_o.active && sc1_s.active &&
+            "expected slot 0 dynamic YaRN s=1.0 unscaled");
+    require(sc1_o.scaling_applied && sc1_s.scaling_applied &&
                 std::abs(sc1_s.effective_factor - 2.0) < 1e-6,
-            "expected slot 1 dynamic YaRN s=2.0 active");
+            "expected slot 1 dynamic YaRN s=2.0 scaled");
 
     const auto p0 = make_token_seq(121U, 32U, vocab);
     const auto p1 = make_token_seq(122U, 40U, vocab);

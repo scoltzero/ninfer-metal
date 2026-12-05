@@ -6325,6 +6325,42 @@ bool MtpForward::is_kv_pool_decoupled() const noexcept {
   return impl_->mtp_kv_pool && impl_->mtp_kv_pool->is_physical_decoupled();
 }
 
+std::uint64_t MtpForward::current_kv_arena_bytes() const noexcept {
+  const auto &p = *impl_;
+  if (p.shared_kv) {
+    return p.shared_kv->key.size() + p.shared_kv->value.size();
+  }
+  const auto k_it = p.refs.find("mtp_cache_key");
+  const auto v_it = p.refs.find("mtp_cache_value");
+  const U64 kb =
+      (k_it != p.refs.end() && k_it->second.buffer) ? k_it->second.buffer->size()
+                                                    : 0ULL;
+  const U64 vb =
+      (v_it != p.refs.end() && v_it->second.buffer) ? v_it->second.buffer->size()
+                                                    : 0ULL;
+  return kb + vb;
+}
+
+std::uint64_t MtpForward::kv_allocated_bytes() const noexcept {
+  const auto &p = *impl_;
+  if (p.shared_kv && p.shared_kv->allocator) {
+    const U32 phys = p.shared_kv->allocator->physical_pages();
+    const U32 free_p = p.shared_kv->allocator->free_pages();
+    const U64 used = (phys > free_p) ? U64(phys - free_p) : 0ULL;
+    return used * 2ULL * p.shared_kv->one_page_bytes;
+  }
+  if (!p.mtp_kv_pool) {
+    return 0ULL;
+  }
+  const U32 phys = p.mtp_kv_pool->physical_pages();
+  const U32 free_p = p.mtp_kv_pool->free_pages();
+  const U64 used = (phys > free_p) ? U64(phys - free_p) : 0ULL;
+  const U64 one_b =
+      kv_page_bytes(p.kv_format, 64U, U32(p.config.num_key_value_heads),
+                    U32(p.config.head_dim));
+  return used * 2ULL * one_b;
+}
+
 std::string_view MtpForward::prefix() const noexcept {
   return impl_->mtp_prefix;
 }
