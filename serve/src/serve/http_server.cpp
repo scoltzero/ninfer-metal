@@ -3014,6 +3014,9 @@ struct ServeHttpServer::Impl {
           result.status = NonStreamRunStatus::Failed;
           result.error_msg =
               ev.error.empty() ? "engine generation failed" : ev.error;
+        } else if (ev.kind == EventKind::aborted && !soft_stopped) {
+          res.status = 499;
+          result.status = NonStreamRunStatus::Disconnected;
         }
         break;
       }
@@ -3491,7 +3494,10 @@ struct ServeHttpServer::Impl {
         "Access-Control-Allow-Headers",
         "Authorization, Content-Type, Content-Encoding, x-api-key, "
         "anthropic-version, anthropic-beta, anthropic-session-id, "
-        "X-Session-Id, X-MIV-Admin-Token");
+        "x-claude-code-session-id, session_id, X-Session-Id, "
+        "conversation_id, X-Conversation-Id, x-codex-turn-metadata, "
+        "x-codex-parent-thread-id, x-openai-subagent, x-codex-guardian, "
+        "X-MIV-Admin-Token");
   }
 
   static bool constant_time_equals(std::string_view a,
@@ -5489,6 +5495,10 @@ struct ServeHttpServer::Impl {
               }
               if (ev.kind == EventKind::finished) {
                 guard.mark_graceful_stop();
+              } else if (ev.kind == EventKind::aborted &&
+                         !parser.stopped_by_string()) {
+                guard.mark_graceful_stop();
+                backend_finish_reason = "aborted";
               } else if (ev.kind == EventKind::failed) {
                 failed = true;
                 error_msg = ev.error.empty() ? "engine generation failed"
@@ -5501,7 +5511,8 @@ struct ServeHttpServer::Impl {
           if (!guard.client_disconnected && failed) {
             (void)send_sse_json(
                 sink, make_openai_error_json(error_msg, "server_error"));
-          } else if (!guard.client_disconnected) {
+          } else if (!guard.client_disconnected &&
+                     backend_finish_reason != "aborted") {
             auto tail = parser.finish();
             if (!tail.empty()) {
               (void)emit_delta(tail);
@@ -5926,6 +5937,10 @@ struct ServeHttpServer::Impl {
               }
               if (ev.kind == EventKind::finished) {
                 guard.mark_graceful_stop();
+              } else if (ev.kind == EventKind::aborted &&
+                         !parser.stopped_by_string()) {
+                guard.mark_graceful_stop();
+                backend_finish_reason = "aborted";
               } else if (ev.kind == EventKind::failed) {
                 failed = true;
                 error_msg = ev.error.empty() ? "engine generation failed"
@@ -5938,7 +5953,8 @@ struct ServeHttpServer::Impl {
           if (!guard.client_disconnected && failed) {
             (void)send_sse_json(
                 sink, make_openai_error_json(error_msg, "server_error"));
-          } else if (!guard.client_disconnected) {
+          } else if (!guard.client_disconnected &&
+                     backend_finish_reason != "aborted") {
             auto tail = parser.finish();
             (void)emit_text(tail.content);
             const std::string finish_reason = resolve_finish_reason(
@@ -6752,6 +6768,10 @@ struct ServeHttpServer::Impl {
               }
               if (ev.kind == EventKind::finished) {
                 guard.mark_graceful_stop();
+              } else if (ev.kind == EventKind::aborted &&
+                         !parser.stopped_by_string()) {
+                guard.mark_graceful_stop();
+                backend_finish_reason = "aborted";
               } else if (ev.kind == EventKind::failed) {
                 failed = true;
                 error_msg = ev.error.empty() ? "engine generation failed"
@@ -6761,7 +6781,8 @@ struct ServeHttpServer::Impl {
             }
           }
 
-          if (!guard.client_disconnected) {
+          if (!guard.client_disconnected &&
+              backend_finish_reason != "aborted") {
             if (failed) {
               (void)send_anthropic_sse(
                   sink, "error",

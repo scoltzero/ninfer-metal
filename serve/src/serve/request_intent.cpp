@@ -721,9 +721,17 @@ ClientSessionIdentity resolve_client_session_identity(
     return out;
   }
 
-  if (const std::string anth_sid = lookup("anthropic-session-id");
-      !anth_sid.empty()) {
+  std::string anth_sid = lookup("anthropic-session-id");
+  if (anth_sid.empty()) {
+    anth_sid = lookup("x-claude-code-session-id");
+  }
+  if (!anth_sid.empty()) {
     out.explicit_session_id = anth_sid;
+    if (intent_kind == RequestIntentKind::MainInteractive &&
+        first_non_system_msg_fp != 0ULL) {
+      out.explicit_thread_id =
+          "anth:" + anth_sid + ":" + std::to_string(first_non_system_msg_fp);
+    }
     return out;
   }
 
@@ -737,8 +745,12 @@ ClientSessionIdentity resolve_client_session_identity(
         if (intent_kind != RequestIntentKind::MainInteractive) {
           out.explicit_session_id = uid;
         } else {
-          out.explicit_session_id =
+          const std::string scoped =
               uid + ":" + std::to_string(first_non_system_msg_fp);
+          out.explicit_session_id = scoped;
+          if (first_non_system_msg_fp != 0ULL) {
+            out.explicit_thread_id = "uid:" + scoped;
+          }
         }
         return out;
       }
