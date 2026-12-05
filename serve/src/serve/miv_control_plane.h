@@ -1,0 +1,244 @@
+#pragma once
+
+#include "serve/config.h"
+#include "serve/multi_model_host.h"
+#include "serve/prompt_prep_cache.h"
+#include "serve/provider_registry.h"
+#include "serve/request_intent.h"
+
+#include <nlohmann/json.hpp>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <sys/types.h>
+#include <utility>
+#include <vector>
+
+namespace omlx::m5::serve {
+
+struct MivHttpHeader {
+  std::string name;
+  std::string value;
+};
+
+struct MivControlRequest {
+  std::string method;
+  std::string path;
+  std::string query;
+  std::vector<MivHttpHeader> headers;
+  std::string body;
+  std::string remote_addr;
+
+  [[nodiscard]] std::string header_value(std::string_view key) const;
+  [[nodiscard]] std::optional<std::string> query_param(std::string_view key) const;
+};
+
+struct MivControlResponse {
+  int status = 200;
+  std::string content_type = "application/json; charset=utf-8";
+  std::string body;
+  std::vector<MivHttpHeader> headers;
+};
+
+struct MivAuthDecision {
+  bool allowed = true;
+  int status = 200;
+  std::string content_type;
+  std::string body;
+};
+
+struct MivDashboardAsset {
+  bool found = false;
+  const char *data = nullptr;
+  std::size_t size = 0;
+  const char *content_type = "";
+  bool is_dashboard_index = false;
+  const char *csp_header = nullptr;
+};
+
+struct MivAuxUpstreamInfo {
+  bool available = false;
+  std::string base_url;
+  std::string host;
+  int port = 0;
+  std::string token;
+  std::uint64_t max_audio_upload_mb = 100;
+  std::uint32_t embedding_batch_size = 32;
+  bool mcp_expose_tools = false;
+  bool markitdown_enabled = false;
+  bool markitdown_expose_model = false;
+};
+
+struct MivResolvedModel {
+  std::shared_ptr<ModelInstance> model;
+  RequestPriority priority = RequestPriority::Normal;
+  int error_status = 0;
+  std::string error_type;
+  std::string error_code;
+  std::string error_message;
+};
+
+class MivControlPlane final {
+public:
+  MivControlPlane(ServeConfig config, std::shared_ptr<MultiModelHost> host,
+                  ProviderRegistry registry = {},
+                  PromptPreparationCache *prompt_prep_cache = nullptr);
+  ~MivControlPlane();
+
+  MivControlPlane(const MivControlPlane &) = delete;
+  MivControlPlane &operator=(const MivControlPlane &) = delete;
+
+  void stop_managed_aux() const noexcept;
+
+  void set_bound_port(int port) noexcept {
+    bound_port_.store(port, std::memory_order_release);
+  }
+  [[nodiscard]] int bound_port() const noexcept {
+    return bound_port_.load(std::memory_order_acquire);
+  }
+
+  void set_responses_store_count(std::uint64_t count) noexcept {
+    responses_store_records_.store(count, std::memory_order_relaxed);
+  }
+
+  void record_client_disconnect(std::string_view route, bool is_stream,
+                                std::string_view phase = "disconnect") noexcept;
+
+  void log_http_access(std::string_view path, int status) const noexcept;
+
+  [[nodiscard]] const ServeConfig &config() const noexcept { return config_; }
+  [[nodiscard]] const std::string &primary_model_id() const noexcept {
+    return primary_model_id_;
+  }
+  [[nodiscard]] const std::vector<std::string> &resolved_aliases() const noexcept {
+    return resolved_aliases_;
+  }
+
+  // Checks MIV authentication & access policy:
+  // - Public routes (OPTIONS, /, /miv/*, /health, /metrics) -> allowed
+  // - Admin routes (/v1/models/load, /v1/models/unload, /v1/config/toml,
+  //   /v1/config/validate-toml) -> constant-time X-MIV-Admin-Token (when
+  //   MIV_ADMIN_TOKEN is set) else MIV_ACCESS_FILE / config.api_key
+  // - Internal routes (/internal/*) -> constant-time X-MIV-Aux-Token (when
+  //   configured) or admin auth
+  // - API routes (/v1/*, /messages*, /responses*) -> MIV_ACCESS_FILE hot-read
+  //   or static config.api_key (Bearer / x-api-key)
+  [[nodiscard]] MivAuthDecision check_auth(
+      std::string_view method, std::string_view raw_path,
+      const HeaderValueLookupFn &get_header,
+      std::string_view remote_addr = {}) const;
+
+  // Handles MIV control-plane routes in a transport-agnostic manner.
+  // Returns std::nullopt when `(method, path)` is not a control-plane route.
+  [[nodiscard]] std::optional<MivControlResponse>
+  handle_route(const MivControlRequest &req);
+
+  // Static embedded dashboard asset lookup (/, /miv/index.html,
+  // /miv/dashboard.css, /miv/dashboard.js, /miv/logo.svg).
+  [[nodiscard]] static MivDashboardAsset
+  get_dashboard_asset(std::string_view raw_path) noexcept;
+
+  // Queries (and optionally spawns on demand via MIV_AUX_PYTHON/MIV_AUX_SCRIPT)
+  // the auxiliary Python service upstream URL and X-MIV-Aux-Token.
+  [[nodiscard]] MivAuxUpstreamInfo
+  get_aux_upstream(bool spawn_on_demand = true) const;
+
+  // Merges cached OpenAI-format MCP tools in memory with zero RPC overhead.
+  void merge_cached_mcp_tools_openai(OrderedJson &tools) const;
+  [[nodiscard]] std::string
+  get_merged_mcp_tools_json(std::string_view existing_tools_json) const;
+
+  // Resolves a requested model ID / alias / fast_model / fallback policy /
+  // Anthropic claude-* alias to a loaded ModelInstance and QoS priority.
+  [[nodiscard]] MivResolvedModel resolve_target_model(
+      std::string_view requested_model, std::string_view request_path = {},
+      const HeaderValueLookupFn &get_header = {}) const;
+
+  [[nodiscard]] RequestPriority classify_request_priority(
+      const ModelInstance &target, std::string_view requested_model = {},
+      const HeaderValueLookupFn &get_header = {}) const;
+
+  [[nodiscard]] nlohmann::json build_model_object(const ModelInstance &m) const;
+
+  [[nodiscard]] static bool
+  constant_time_equals(std::string_view a, std::string_view b) noexcept;
+
+private:
+  struct AuxRuntimeSnapshot;
+  struct FallbackPolicyData {
+    bool enabled = false;
+    std::string preferred;
+    std::string fast_model;
+  };
+
+  [[nodiscard]] std::shared_ptr<const AuxRuntimeSnapshot>
+  get_aux_snapshot() const;
+  [[nodiscard]] bool aux_enabled() const;
+  [[nodiscard]] std::shared_ptr<const AuxRuntimeSnapshot>
+  ensure_aux_started_on_demand() const;
+
+  [[nodiscard]] MivAuthDecision authorize_admin(
+      const HeaderValueLookupFn &get_header) const;
+  [[nodiscard]] MivAuthDecision authorize_internal(
+      const HeaderValueLookupFn &get_header) const;
+  [[nodiscard]] MivAuthDecision authorize_user(
+      std::string_view method, std::string_view path,
+      const HeaderValueLookupFn &get_header, bool allow_inference_bypass,
+      std::string_view remote_addr = {}) const;
+
+  [[nodiscard]] FallbackPolicyData read_fallback_policy() const;
+  [[nodiscard]] std::string
+  effective_fast_model_id(const FallbackPolicyData &policy) const;
+  [[nodiscard]] std::shared_ptr<ModelInstance>
+  fallback_model(const FallbackPolicyData &policy) const;
+
+  [[nodiscard]] MivControlResponse handle_health() const;
+  [[nodiscard]] MivControlResponse handle_metrics() const;
+  [[nodiscard]] MivControlResponse handle_list_models() const;
+  [[nodiscard]] MivControlResponse
+  handle_get_model(std::string_view requested_id) const;
+  [[nodiscard]] MivControlResponse handle_server_info() const;
+  [[nodiscard]] MivControlResponse
+  handle_load_model(const MivControlRequest &req) const;
+  [[nodiscard]] MivControlResponse
+  handle_unload_model(const MivControlRequest &req) const;
+  [[nodiscard]] MivControlResponse
+  handle_cache_clear(const MivControlRequest &req);
+  [[nodiscard]] MivControlResponse
+  handle_get_config_toml(const MivControlRequest &req) const;
+  [[nodiscard]] MivControlResponse
+  handle_validate_config_toml(const MivControlRequest &req) const;
+  [[nodiscard]] MivControlResponse
+  handle_integrations_snippet(const MivControlRequest &req) const;
+  [[nodiscard]] MivControlResponse
+  handle_internal_aux_register(const MivControlRequest &req);
+  [[nodiscard]] MivControlResponse
+  handle_internal_mcp_reload(const MivControlRequest &req);
+
+  ServeConfig config_;
+  std::shared_ptr<MultiModelHost> host_;
+  ProviderRegistry registry_;
+  PromptPreparationCache *prompt_prep_cache_ = nullptr;
+  std::string admin_token_;
+  std::string primary_model_id_;
+  std::int64_t created_ts_ = 0;
+  std::atomic<int> bound_port_{-1};
+  std::atomic<std::uint64_t> client_disconnects_stream_{0};
+  std::atomic<std::uint64_t> client_disconnects_non_stream_{0};
+  std::atomic<std::uint64_t> responses_store_records_{0};
+  std::vector<std::string> resolved_aliases_;
+
+  mutable std::shared_mutex aux_mutex_;
+  mutable std::shared_ptr<const AuxRuntimeSnapshot> aux_snapshot_;
+  mutable std::mutex aux_launch_mutex_;
+  mutable pid_t managed_aux_pid_ = -1;
+};
+
+} // namespace omlx::m5::serve
