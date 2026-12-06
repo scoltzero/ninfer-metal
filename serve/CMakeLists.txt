@@ -56,47 +56,94 @@ file(READ "${_miv_web_dir}/dashboard.js" MIV_WEB_JS)
 file(READ "${_miv_logo}" MIV_WEB_LOGO)
 configure_file("${_miv_web_dir}/assets.h.in" generated/miv_dashboard.h @ONLY)
 
-find_package(ZLIB REQUIRED)
-find_path(
-  ZSTD_INCLUDE_DIR
-  NAMES zstd.h
-  HINTS /opt/homebrew/opt/zstd/include /usr/local/opt/zstd/include)
-find_library(
-  ZSTD_STATIC_LIB
-  NAMES libzstd.a
-  HINTS /opt/homebrew/opt/zstd/lib /usr/local/opt/zstd/lib)
-if(NOT ZSTD_STATIC_LIB)
-  find_library(
-    ZSTD_STATIC_LIB
-    NAMES zstd
-    HINTS /opt/homebrew/opt/zstd/lib /usr/local/opt/zstd/lib)
+find_program(
+  CARGO_EXECUTABLE
+  NAMES cargo
+  HINTS "$ENV{HOME}/.cargo/bin"
+  REQUIRED)
+
+set(_miv_gateway_manifest "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/Cargo.toml")
+set(MIV_GATEWAY_CARGO_TARGET_DIR
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/target"
+    CACHE PATH "Cargo target directory for miv-gateway")
+set(_miv_gateway_lib "${MIV_GATEWAY_CARGO_TARGET_DIR}/release/libmiv_gateway.a")
+
+set(_miv_cargo_extra_args "")
+if(NOT EXISTS "$ENV{HOME}/.cargo/config.toml" AND NOT EXISTS "$ENV{HOME}/.cargo/config")
+  file(GLOB _miv_rsproxy_cache "$ENV{HOME}/.cargo/registry/index/rsproxy.cn-*")
+  if(_miv_rsproxy_cache)
+    list(APPEND _miv_cargo_extra_args
+      --config "source.crates-io.replace-with=\"rsproxy-sparse\""
+      --config "source.rsproxy-sparse.registry=\"sparse+https://rsproxy.cn/index/\"")
+  endif()
 endif()
+
+file(GLOB_RECURSE _miv_gateway_rust_sources CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/src/*.rs"
+  "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/include/*.h"
+  "${CMAKE_SOURCE_DIR}/third_party/sgl-model-gateway/model_gateway/src/*.rs"
+  "${CMAKE_SOURCE_DIR}/third_party/sgl-model-gateway/crates/*.rs")
+
+add_custom_command(
+  OUTPUT "${_miv_gateway_lib}"
+  COMMAND ${CMAKE_COMMAND} -E env CARGO_HTTP_MULTIPLEXING=false
+    "${CARGO_EXECUTABLE}" build --release
+    --manifest-path "${_miv_gateway_manifest}"
+    --target-dir "${MIV_GATEWAY_CARGO_TARGET_DIR}"
+    ${_miv_cargo_extra_args}
+  DEPENDS
+    "${_miv_gateway_manifest}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/Cargo.lock"
+    "${CMAKE_SOURCE_DIR}/third_party/sgl-model-gateway/Cargo.toml"
+    ${_miv_gateway_rust_sources}
+  COMMENT "Building Rust miv-gateway static library (libmiv_gateway.a)"
+  VERBATIM
+  USES_TERMINAL)
+
+add_custom_target(
+  omlx_m5_miv_gateway_cargo
+  DEPENDS "${_miv_gateway_lib}")
+
+add_library(omlx_m5_miv_gateway STATIC IMPORTED GLOBAL)
+set_target_properties(
+  omlx_m5_miv_gateway
+  PROPERTIES
+  IMPORTED_LOCATION "${_miv_gateway_lib}")
+add_dependencies(omlx_m5_miv_gateway omlx_m5_miv_gateway_cargo)
+target_link_libraries(
+  omlx_m5_miv_gateway
+  INTERFACE
+  "-framework Security"
+  "-framework SystemConfiguration"
+  "-framework CoreFoundation"
+  iconv)
 
 add_library(
   omlx_m5_serve_lib
   STATIC
+  src/serve/c_bridge.cpp
   src/serve/chat_template.cpp
   src/serve/config.cpp
   src/serve/engine_router.cpp
   src/serve/http_server.cpp
   src/serve/jinja.cpp
+  src/serve/miv_control_plane.cpp
   src/serve/multi_model_host.cpp
-  src/serve/openai_responses.cpp
-  src/serve/output_parser.cpp
   src/serve/prompt_prep_cache.cpp
   src/serve/provider_registry.cpp
   src/serve/request_intent.cpp
-  src/serve/responses_store.cpp
   src/serve/tokenizer.cpp
   src/serve/uds_sidecar_backend.cpp
   src/serve/unicode.cpp)
+add_dependencies(omlx_m5_serve_lib omlx_m5_miv_gateway_cargo)
 target_compile_features(omlx_m5_serve_lib PUBLIC cxx_std_20)
 target_include_directories(
   omlx_m5_serve_lib
   PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE
-  ${CMAKE_CURRENT_BINARY_DIR}/generated)
+  ${CMAKE_CURRENT_BINARY_DIR}/generated
+  ${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/include)
 target_include_directories(
   omlx_m5_serve_lib
   SYSTEM PUBLIC
@@ -111,11 +158,6 @@ target_compile_definitions(
   NINFER_METAL_CODENAME="${NINFER_METAL_CODENAME}"
   NINFER_METAL_SEMVER="${NINFER_METAL_SEMVER}"
   NINFER_METAL_CORE_ABI=${NINFER_METAL_CORE_ABI}
-  CPPHTTPLIB_ZLIB_SUPPORT
-  CPPHTTPLIB_RECV_BUFSIZ=131072UL
-  CPPHTTPLIB_SEND_BUFSIZ=65536UL
-  CPPHTTPLIB_COMPRESSION_BUFSIZ=65536UL
-  CPPHTTPLIB_LISTEN_BACKLOG=512
   PRIVATE
   OMLX_M5_DEFAULT_METALLIB_DIR="${OMLX_M5_METAL_OUTPUT_DIR}")
 target_compile_options(
@@ -129,27 +171,10 @@ target_link_libraries(
   omlx_m5_serve_lib
   PUBLIC
   omlx_m5_core_runtime
-  ZLIB::ZLIB
+  omlx_m5_miv_gateway
   PRIVATE
   omlx_m5_jinja
   omlx_m5_utf8proc)
-if(ZSTD_INCLUDE_DIR AND ZSTD_STATIC_LIB)
-  target_include_directories(
-    omlx_m5_serve_lib
-    SYSTEM PUBLIC
-    ${ZSTD_INCLUDE_DIR})
-  target_compile_definitions(
-    omlx_m5_serve_lib
-    PUBLIC
-    CPPHTTPLIB_ZSTD_SUPPORT)
-  target_link_libraries(
-    omlx_m5_serve_lib
-    PUBLIC
-    ${ZSTD_STATIC_LIB})
-  message(STATUS "[omlx_m5_serve] HTTP Zstd compression enabled (${ZSTD_STATIC_LIB})")
-else()
-  message(STATUS "[omlx_m5_serve] libzstd not found; building with HTTP Gzip compression only")
-endif()
 
 add_executable(
   ninfer-metal-serve
@@ -196,6 +221,10 @@ target_compile_options(
 add_executable(
   omlx_m5_serve_e2e
   tests/serve_e2e_tests.cpp)
+target_compile_definitions(
+  omlx_m5_serve_e2e
+  PRIVATE
+  CPPHTTPLIB_TCP_NODELAY=true)
 target_include_directories(
   omlx_m5_serve_e2e
   SYSTEM PRIVATE

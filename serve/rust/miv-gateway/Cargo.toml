@@ -1,0 +1,35 @@
+[package]
+name = "miv-gateway"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "In-process sgl-model-gateway (smg) HTTP front end bridged to the MIV C++ engine via c_bridge.h"
+
+[lib]
+name = "miv_gateway"
+crate-type = ["staticlib"]
+
+# Standalone crate: not part of the vendored smg workspace.
+[workspace]
+
+[dependencies]
+smg = { path = "../../../third_party/sgl-model-gateway/model_gateway" }
+anyhow = "1"
+axum = "0.8.9"
+base64 = "0.23"
+bytes = "1.12"
+futures-util = "0.3"
+http = "1.4"
+hyper = { version = "1.13", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "server-graceful", "service"] }
+reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1.52", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio-stream = "0.1"
+tonic = { version = "0.14", features = ["transport"] }
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+codegen-units = 16

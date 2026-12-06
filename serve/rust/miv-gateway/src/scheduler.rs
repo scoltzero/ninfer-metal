@@ -1,0 +1,1353 @@
+//! In-process `SglangScheduler` gRPC service (over `tokio::io::duplex`, no TCP)
+//! that hands smg's tokenized requests to the MIV C++ engine through
+//! `c_bridge.h`, plus the smg data-plane bootstrap and dynamic model sync.
+
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex as StdMutex, Weak,
+    },
+};
+
+use futures_util::{stream, Stream, StreamExt as _};
+use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use smg::{
+    app_context::AppContext,
+    config::{HealthCheckConfig, RouterConfig},
+    llm_tokenizer::TokenizerRegistry,
+    middleware::AuthConfig,
+    openai_protocol::model_card::ModelCard,
+    openai_protocol::worker::HealthCheckConfig as WorkerHealthConfig,
+    routers::{
+        factory::router_ids,
+        gateway::Gateway,
+        grpc::{BackendClient, GrpcClient},
+        RouterFactory,
+    },
+    server::{build_app, AppState},
+    smg_grpc_client::{
+        common_proto as common,
+        sglang_proto::{
+            self as pb, generate_response::Response as GenResp,
+            sampling_params::Constraint,
+            sglang_scheduler_server::{SglangScheduler, SglangSchedulerServer},
+        },
+        SglangSchedulerClient,
+    },
+    worker::{BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker},
+};
+use tokio::{sync::mpsc, task::JoinHandle};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{transport::Endpoint, Request, Response, Status};
+
+use crate::{
+    ffi::{
+        LoadedModelMetadata, MivGrammarCallbacks, MivTokenSubmitParams, OwnedStreamEvent,
+        PreparedSubmit, StreamHandle, StructuredError, MIV_EVENT_ABORTED, MIV_EVENT_FAILED,
+        MIV_EVENT_FINISHED, MIV_EVENT_STARTED, MIV_EVENT_TOKENS,
+    },
+    grammar::LlgConstraint,
+    inference::{
+        ctx_from_metadata, ChatParams, CtxInjector, ReqCtx, COMPLETIONS_PATH, MESSAGES_PATH,
+        RESPONSES_PATH,
+    },
+    server::GatewayAppState,
+    tokenizer::{utf8_incomplete_suffix_len, BridgeTokenizer},
+};
+
+#[path = "output_decorator.rs"]
+mod output_decorator;
+use output_decorator::{MivQwen3ReasoningParser, MivQwenToolParser};
+
+type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+/// JSON Schema requested by the raw body (used where smg does not emit a
+/// constraint itself, e.g. Anthropic `output_config.format`).
+pub fn request_json_schema(path: &str, json: &Value) -> Option<String> {
+    let fmt = if path.starts_with(MESSAGES_PATH) {
+        json.pointer("/output_config/format")?
+    } else if path.starts_with(RESPONSES_PATH) {
+        json.pointer("/text/format")?
+    } else {
+        json.get("response_format")?
+    };
+    match fmt.get("type")?.as_str()? {
+        "json_object" => Some(r#"{"type":"object"}"#.to_string()),
+        "json_schema" => {
+            let schema = fmt.get("schema").or_else(|| fmt.pointer("/json_schema/schema"))?;
+            schema.is_object().then(|| schema.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn has_key(json: &Value, keys: &[&str]) -> bool {
+    keys.iter().any(|k| json.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+fn status_from(err: &StructuredError) -> Status {
+    match err.http_status {
+        429 | 503 | 529 => Status::resource_exhausted(err.message.clone()),
+        400..=499 => Status::invalid_argument(err.message.clone()),
+        _ => Status::internal(err.message.clone()),
+    }
+}
+
+fn constraint_is_empty(c: &Constraint) -> bool {
+    match c {
+        Constraint::JsonSchema(s) | Constraint::Regex(s) | Constraint::StructuralTag(s) => {
+            s.trim().is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Returns how many trailing token IDs (0..=3) in `ids` form an incomplete
+/// UTF-8 multi-byte codepoint suffix and should be held until the next token
+/// (or EOS) completes the character.
+fn trailing_incomplete_utf8_tokens(
+    tokenizer: &BridgeTokenizer,
+    skip_special_tokens: bool,
+    ids: &[u32],
+) -> usize {
+    if ids.is_empty() {
+        return 0;
+    }
+    let mut raw = Vec::new();
+    let mut byte_ends = Vec::with_capacity(ids.len());
+    for &id in ids {
+        raw.extend_from_slice(tokenizer.visible_piece_bytes(id, skip_special_tokens));
+        byte_ends.push(raw.len());
+    }
+    let inc = utf8_incomplete_suffix_len(&raw);
+    if inc == 0 {
+        return 0;
+    }
+    let valid_end = raw.len() - inc;
+    let first_incomplete_idx = byte_ends
+        .iter()
+        .position(|&end| end > valid_end)
+        .unwrap_or(ids.len());
+    let hold = ids.len() - first_incomplete_idx;
+    // Never hold back more than 3 trailing tokens (a 4-byte UTF-8 sequence has at most 3 prefix bytes).
+    if hold <= 3 {
+        hold
+    } else {
+        0
+    }
+}
+
+pub struct MivScheduler {
+    model_id: String,
+    state: Weak<GatewayAppState>,
+    tokenizer: Arc<BridgeTokenizer>,
+    early_aborts: Arc<StdMutex<HashSet<String>>>,
+}
+
+impl MivScheduler {
+    fn record_headers(ctx: Option<&ReqCtx>, p: &PreparedSubmit) {
+        let Some(ctx) = ctx else { return };
+        if p.session_id_hash != 0 && !p.session_id.is_empty() {
+            if let Ok(mut ps) = ctx.prepared_session.lock() {
+                *ps = Some((p.session_id.clone(), p.session_id_hash));
+            }
+        }
+        let Ok(mut h) = ctx.resp_headers.lock() else { return };
+        if p.clamped_max_tokens >= 0 {
+            h.push(("x-miv-clamped-max-tokens", p.clamped_max_tokens.to_string()));
+        }
+        if p.clamped_top_k >= 0 {
+            h.push(("x-miv-clamped-top-k", p.clamped_top_k.to_string()));
+        }
+        if p.media_stripped_count > 0 {
+            h.push(("x-miv-media-stripped", p.media_stripped_count.to_string()));
+        }
+    }
+
+    fn submit_tokens(
+        model_id: &str,
+        state: &GatewayAppState,
+        req: &pb::GenerateRequest,
+        sp: &pb::SamplingParams,
+        ctx: Option<&ReqCtx>,
+        has_constraint: bool,
+        best_effort_json: bool,
+        grammar: Option<&MivGrammarCallbacks>,
+    ) -> Result<(PreparedSubmit, StreamHandle), StructuredError> {
+        let empty = Value::Null;
+        let json = ctx.map_or(&empty, |c| &c.json);
+        let path = ctx.map_or(COMPLETIONS_PATH, |c| c.path.as_str());
+        let prompt: Vec<i32> = if let Some(ids) = ctx.and_then(|c| c.prompt_token_ids.as_ref()) {
+            ids.clone()
+        } else {
+            req.tokenized
+                .as_ref()
+                .map(|t| t.input_ids.iter().map(|&x| x as i32).collect())
+                .unwrap_or_default()
+        };
+        let stop_flat: Vec<i32> = sp.stop_token_ids.iter().map(|&x| x as i32).collect();
+        let stop_offsets: Vec<usize> = (0..=stop_flat.len()).collect();
+        let headers = ctx.map(|c| crate::ffi::HeaderPairs::from_http(&c.headers));
+        let body = ctx.map(|c| &c.body[..]).unwrap_or(&[]);
+        let explicit_top_k = has_key(json, &["top_k"]);
+        let seed = json.get("seed").and_then(Value::as_i64);
+        let params = MivTokenSubmitParams {
+            model_id: model_id.as_ptr().cast(),
+            model_id_len: model_id.len(),
+            request_path: path.as_ptr().cast(),
+            request_path_len: path.len(),
+            prompt_tokens: prompt.as_ptr(),
+            prompt_tokens_len: prompt.len(),
+            max_new_tokens: sp.max_new_tokens.map_or(0, |n| i32::try_from(n).unwrap_or(i32::MAX)),
+            default_max_tokens: if path == COMPLETIONS_PATH { 256 } else { 0 },
+            caller_explicit_max_tokens: has_key(json, &["max_tokens", "max_completion_tokens", "max_output_tokens"]),
+            temperature_omitted: !has_key(json, &["temperature"]),
+            temperature: sp.temperature,
+            top_p: sp.top_p,
+            min_p: sp.min_p,
+            top_k: if explicit_top_k { sp.top_k } else { -1 },
+            caller_explicit_top_k: explicit_top_k,
+            seed: seed.unwrap_or(0) as u64,
+            explicit_seed: seed.is_some(),
+            repetition_penalty: sp.repetition_penalty,
+            presence_penalty: sp.presence_penalty,
+            frequency_penalty: sp.frequency_penalty,
+            repetition_context_size: 0,
+            stop_tokens_flat: stop_flat.as_ptr(),
+            stop_seq_offsets: stop_offsets.as_ptr(),
+            stop_seqs_count: stop_flat.len(),
+            prompt_lookup_mode: -1,
+            caller_explicit_thinking: false,
+            suppress_thinking: false,
+            explicit_thinking_budget: -1,
+            reasoning_effort: std::ptr::null(),
+            reasoning_effort_len: 0,
+            has_tools_or_structured: has_constraint
+                || best_effort_json
+                || json.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty()),
+            best_effort_json,
+            stream: req.stream,
+            checkpoints: std::ptr::null(),
+            checkpoints_len: 0,
+            auto_infer_checkpoints: true,
+            pin_prefix: false,
+            tools_pinned: false,
+            system_pinned: false,
+            explicit_session_id: std::ptr::null(),
+            explicit_session_id_len: 0,
+            explicit_session_id_hash: 0,
+            explicit_supersede_key: std::ptr::null(),
+            explicit_supersede_key_len: 0,
+            headers: headers.as_ref().map_or(std::ptr::null(), |h| h.as_ptr()),
+            headers_count: headers.as_ref().map_or(0, |h| h.len()),
+            raw_body_json: body.as_ptr().cast(),
+            raw_body_json_len: body.len(),
+        };
+        state.bridge.submit_tokens(&params, grammar)
+    }
+
+    fn execute_submit(
+        sched_model: &str,
+        state: &GatewayAppState,
+        chat: Option<&ChatParams>,
+        req: &pb::GenerateRequest,
+        sp: &pb::SamplingParams,
+        ctx: Option<&ReqCtx>,
+        has_constraint: bool,
+        best_effort_json: bool,
+        grammar: Option<&MivGrammarCallbacks>,
+    ) -> Result<(PreparedSubmit, StreamHandle, Vec<u32>), StructuredError> {
+        let has_chat = chat.is_some();
+        let res = match chat {
+            Some(p) => p.with_c(|c| state.bridge.submit_chat(c, grammar)),
+            None => Self::submit_tokens(
+                sched_model,
+                state,
+                req,
+                sp,
+                ctx,
+                has_constraint,
+                best_effort_json,
+                grammar,
+            ),
+        };
+        res.map(|(prep, h)| {
+            let prefix_ids: Vec<u32> = if has_chat && prep.prompt_opens_think != req.require_reasoning {
+                let tag = if prep.prompt_opens_think { "<think>" } else { "</think>" };
+                state
+                    .bridge
+                    .encode_text(sched_model, tag, false)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|t| u32::try_from(t).ok())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (prep, h, prefix_ids)
+        })
+    }
+}
+
+struct StreamState {
+    rx: mpsc::UnboundedReceiver<OwnedStreamEvent>,
+    /// Keeps the engine stream alive; dropping the last reference cancels it.
+    _handle: Arc<StreamHandle>,
+    active: Weak<GatewayAppState>,
+    tokenizer: Arc<BridgeTokenizer>,
+    skip_special_tokens: bool,
+    req_ctx: Option<Arc<ReqCtx>>,
+    request_id: String,
+    streaming: bool,
+    prompt_tokens: u32,
+    completion: u32,
+    cached: u32,
+    prefix_ids: Vec<u32>,
+    utf8_hold_ids: Vec<u32>,
+    pending_complete: Option<pb::GenerateComplete>,
+    output: Vec<u32>,
+    l3_model_id: String,
+    l3_prompt_tokens: Vec<i32>,
+    l3_pregen_offset: u32,
+    l3_emitted_tokens: Vec<i32>,
+    done: bool,
+}
+
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        if let Some(st) = self.active.upgrade() {
+            if let Ok(mut m) = st.active_streams.lock() {
+                m.remove(&self.request_id);
+            }
+        }
+    }
+}
+
+fn finish_reason(kind: u8, reason: &str) -> &'static str {
+    if kind == MIV_EVENT_ABORTED || reason.contains("abort") {
+        "abort"
+    } else if reason == "length" || reason == "max_tokens" {
+        "length"
+    } else {
+        "stop"
+    }
+}
+
+fn response_stream(s: StreamState) -> BoxStream<pb::GenerateResponse> {
+    Box::pin(stream::unfold(s, |mut s| async move {
+        loop {
+            if s.done {
+                return None;
+            }
+            if let Some(complete) = s.pending_complete.take() {
+                s.done = true;
+                let rid = s.request_id.clone();
+                return Some((
+                    Ok(pb::GenerateResponse {
+                        request_id: rid,
+                        response: Some(GenResp::Complete(complete)),
+                    }),
+                    s,
+                ));
+            }
+            let Some(ev) = s.rx.recv().await else {
+                s.done = true;
+                if let Some(c) = &s.req_ctx {
+                    c.aborted.store(true, Ordering::Release);
+                }
+                return Some((Err(Status::aborted("engine stream closed")), s));
+            };
+            if let Some(stats) = ev.stats {
+                s.cached = u32::try_from(stats.prefix_restored_tokens).unwrap_or(u32::MAX);
+            }
+            match ev.kind {
+                MIV_EVENT_STARTED => continue,
+                MIV_EVENT_TOKENS => {
+                    if s.l3_pregen_offset > 0 && !ev.tokens.is_empty() {
+                        s.l3_emitted_tokens.extend_from_slice(&ev.tokens);
+                    }
+                    let incoming: Vec<u32> = ev.tokens.iter().filter_map(|&t| u32::try_from(t).ok()).collect();
+                    if incoming.is_empty() {
+                        continue;
+                    }
+                    let mut ids = Vec::with_capacity(
+                        s.prefix_ids.len() + s.utf8_hold_ids.len() + incoming.len(),
+                    );
+                    if !s.prefix_ids.is_empty() {
+                        ids.append(&mut s.prefix_ids);
+                    }
+                    if !s.utf8_hold_ids.is_empty() {
+                        ids.append(&mut s.utf8_hold_ids);
+                    }
+                    ids.extend_from_slice(&incoming);
+
+                    if !s.streaming {
+                        s.completion += ids.len() as u32;
+                        s.output.extend_from_slice(&ids);
+                        continue;
+                    }
+
+                    let hold = trailing_incomplete_utf8_tokens(
+                        &s.tokenizer,
+                        s.skip_special_tokens,
+                        &ids,
+                    );
+                    if hold > 0 {
+                        let emit_len = ids.len() - hold;
+                        s.utf8_hold_ids.extend_from_slice(&ids[emit_len..]);
+                        ids.truncate(emit_len);
+                    }
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    s.completion += ids.len() as u32;
+                    let chunk = pb::GenerateStreamChunk {
+                        token_ids: ids,
+                        prompt_tokens: s.prompt_tokens,
+                        completion_tokens: s.completion,
+                        cached_tokens: s.cached,
+                        ..Default::default()
+                    };
+                    let rid = s.request_id.clone();
+                    return Some((
+                        Ok(pb::GenerateResponse {
+                            request_id: rid,
+                            response: Some(GenResp::Chunk(chunk)),
+                        }),
+                        s,
+                    ));
+                }
+                MIV_EVENT_FINISHED | MIV_EVENT_ABORTED => {
+                    if ev.kind == MIV_EVENT_ABORTED {
+                        if let Some(c) = &s.req_ctx {
+                            c.aborted.store(true, Ordering::Release);
+                        }
+                    } else if s.l3_pregen_offset > 0 && !s.l3_emitted_tokens.is_empty() {
+                        if let Some(c) = &s.req_ctx {
+                            if let Ok(mut g) = c.l3_turn.lock() {
+                                *g = Some(crate::inference::L3TurnCapture {
+                                    model_id: std::mem::take(&mut s.l3_model_id),
+                                    prompt_tokens: std::mem::take(&mut s.l3_prompt_tokens),
+                                    pregen_checkpoint_offset: s.l3_pregen_offset,
+                                    emitted_tokens: std::mem::take(&mut s.l3_emitted_tokens),
+                                });
+                            }
+                        }
+                    }
+                    let mut tail = Vec::new();
+                    if !s.prefix_ids.is_empty() {
+                        tail.append(&mut s.prefix_ids);
+                    }
+                    if !s.utf8_hold_ids.is_empty() {
+                        tail.append(&mut s.utf8_hold_ids);
+                    }
+                    if !s.streaming {
+                        if !tail.is_empty() {
+                            s.completion += tail.len() as u32;
+                            s.output.extend_from_slice(&tail);
+                        }
+                        s.done = true;
+                        let complete = pb::GenerateComplete {
+                            output_ids: std::mem::take(&mut s.output),
+                            finish_reason: finish_reason(ev.kind, &ev.finish_reason).to_string(),
+                            prompt_tokens: s.prompt_tokens,
+                            completion_tokens: s.completion,
+                            cached_tokens: s.cached,
+                            ..Default::default()
+                        };
+                        let rid = s.request_id.clone();
+                        return Some((
+                            Ok(pb::GenerateResponse {
+                                request_id: rid,
+                                response: Some(GenResp::Complete(complete)),
+                            }),
+                            s,
+                        ));
+                    }
+
+                    if !tail.is_empty() {
+                        s.completion += tail.len() as u32;
+                        let complete = pb::GenerateComplete {
+                            output_ids: Vec::new(),
+                            finish_reason: finish_reason(ev.kind, &ev.finish_reason).to_string(),
+                            prompt_tokens: s.prompt_tokens,
+                            completion_tokens: s.completion,
+                            cached_tokens: s.cached,
+                            ..Default::default()
+                        };
+                        s.pending_complete = Some(complete);
+                        let chunk = pb::GenerateStreamChunk {
+                            token_ids: tail,
+                            prompt_tokens: s.prompt_tokens,
+                            completion_tokens: s.completion,
+                            cached_tokens: s.cached,
+                            ..Default::default()
+                        };
+                        let rid = s.request_id.clone();
+                        return Some((
+                            Ok(pb::GenerateResponse {
+                                request_id: rid,
+                                response: Some(GenResp::Chunk(chunk)),
+                            }),
+                            s,
+                        ));
+                    }
+
+                    s.done = true;
+                    let complete = pb::GenerateComplete {
+                        output_ids: std::mem::take(&mut s.output),
+                        finish_reason: finish_reason(ev.kind, &ev.finish_reason).to_string(),
+                        prompt_tokens: s.prompt_tokens,
+                        completion_tokens: s.completion,
+                        cached_tokens: s.cached,
+                        ..Default::default()
+                    };
+                    let rid = s.request_id.clone();
+                    return Some((
+                        Ok(pb::GenerateResponse {
+                            request_id: rid,
+                            response: Some(GenResp::Complete(complete)),
+                        }),
+                        s,
+                    ));
+                }
+                MIV_EVENT_FAILED => {
+                    s.done = true;
+                    let msg = if ev.error.is_empty() {
+                        "engine generation failed".to_string()
+                    } else {
+                        ev.error
+                    };
+                    if let Some(c) = &s.req_ctx {
+                        if let Ok(mut g) = c.stream_error.lock() {
+                            *g = Some(msg.clone());
+                        }
+                    }
+                    return Some((Err(Status::internal(msg)), s));
+                }
+                _ => continue,
+            }
+        }
+    }))
+}
+
+#[tonic::async_trait]
+impl SglangScheduler for MivScheduler {
+    type GenerateStream = BoxStream<pb::GenerateResponse>;
+    type GetTokenizerStream = BoxStream<common::GetTokenizerChunk>;
+    type SubscribeKvEventsStream = BoxStream<common::KvEventBatch>;
+
+    async fn generate(&self, request: Request<pb::GenerateRequest>) -> Result<Response<Self::GenerateStream>, Status> {
+        let state = self.state.upgrade().ok_or_else(|| Status::unavailable("gateway stopped"))?;
+        let ctx = ctx_from_metadata(request.metadata());
+        let req = request.into_inner();
+        let sp = req.sampling_params.clone().unwrap_or_default();
+        let constraint = sp
+            .constraint
+            .clone()
+            .filter(|c| !constraint_is_empty(c))
+            .or_else(|| {
+                ctx.as_ref()
+                    .and_then(|c| request_json_schema(&c.path, &c.json))
+                    .map(Constraint::JsonSchema)
+            });
+
+        let schema_hint = match &constraint {
+            Some(Constraint::JsonSchema(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let mut best_effort_json = false;
+        let think_init = Arc::new(AtomicU8::new(0));
+        let grammar = match &constraint {
+            None => None,
+            Some(c) => {
+                let st = state.clone();
+                let model = self.model_id.clone();
+                let c = c.clone();
+                let ti = think_init.clone();
+                let built = tokio::task::spawn_blocking(move || {
+                    let env = st.grammar.get_or_build(&st.bridge, &model)?;
+                    LlgConstraint::compile(env, &c, ti)
+                })
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+                match built {
+                    Ok(g) => Some(g.into_callbacks()),
+                    Err(msg) => {
+                        let reject_policy =
+                            state.bridge.server_config().strict_json_schema_policy == "reject";
+                        if !reject_policy {
+                            best_effort_json = true;
+                            if let Some(c) = &ctx {
+                                if let Ok(mut h) = c.resp_headers.lock() {
+                                    h.push((
+                                        "x-miv-structured-output-mode",
+                                        "best_effort_unconstrained".to_string(),
+                                    ));
+                                }
+                            }
+                            None
+                        } else {
+                            if let Some(c) = &ctx {
+                                if let Ok(mut e) = c.error.lock() {
+                                    *e = Some(StructuredError {
+                                        http_status: 400,
+                                        error_type: "invalid_request_error".into(),
+                                        error_code: "invalid_response_format".into(),
+                                        error_param: "response_format".into(),
+                                        message: msg.clone(),
+                                        retry_after_1s: false,
+                                    });
+                                }
+                            }
+                            return Err(Status::invalid_argument(msg));
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut chat = ctx.as_ref().and_then(|c| {
+            ChatParams::from_request(
+                &c.path,
+                &c.headers,
+                &c.body,
+                &c.json,
+                constraint.is_some(),
+                c.resolved_messages_json.as_deref(),
+            )
+        });
+        if let Some(p) = &mut chat {
+            p.best_effort_json = best_effort_json;
+            p.schema_hint = schema_hint;
+        }
+        let has_constraint = constraint.is_some() && !best_effort_json;
+        let skip_special_tokens = sp.skip_special_tokens;
+
+        // Streaming path: return `ReceiverStream` immediately without blocking on
+        // `submit_chat` / `submit_tokens` so SMG flushes HTTP 200 SSE headers and
+        // keepalives can fire throughout long 100K+ prefills!
+        if req.stream {
+            let (out_tx, out_rx) = mpsc::channel::<Result<pb::GenerateResponse, Status>>(64);
+            let sched_model = self.model_id.clone();
+            let tokenizer = self.tokenizer.clone();
+            let early_aborts = self.early_aborts.clone();
+            tokio::spawn(async move {
+                let st_submit = state.clone();
+                let ctx_submit = ctx.clone();
+                let req_submit = req.clone();
+                let sp_submit = sp.clone();
+                let submitted = tokio::task::spawn_blocking(move || {
+                    MivScheduler::execute_submit(
+                        &sched_model,
+                        &st_submit,
+                        chat.as_ref(),
+                        &req_submit,
+                        &sp_submit,
+                        ctx_submit.as_deref(),
+                        has_constraint,
+                        best_effort_json,
+                        grammar.as_ref(),
+                    )
+                })
+                .await;
+
+                let (prepared, handle, prefix_ids) = match submitted {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(err)) => {
+                        let status = status_from(&err);
+                        if let Some(c) = &ctx {
+                            if let Ok(mut g) = c.stream_error.lock() {
+                                if g.is_none() {
+                                    *g = Some(err.message.clone());
+                                }
+                            }
+                            if let Ok(mut e) = c.error.lock() {
+                                *e = Some(err);
+                            }
+                        }
+                        let _ = out_tx.send(Err(status)).await;
+                        return;
+                    }
+                    Err(join_err) => {
+                        let msg = join_err.to_string();
+                        if let Some(c) = &ctx {
+                            if let Ok(mut g) = c.stream_error.lock() {
+                                if g.is_none() {
+                                    *g = Some(msg.clone());
+                                }
+                            }
+                        }
+                        let _ = out_tx.send(Err(Status::internal(msg))).await;
+                        return;
+                    }
+                };
+
+                think_init.store(
+                    if prepared.prompt_opens_think { 1 } else { 2 },
+                    Ordering::Release,
+                );
+                MivScheduler::record_headers(ctx.as_deref(), &prepared);
+
+                let handle = Arc::new(handle);
+                if let Some(c) = &ctx {
+                    if let Ok(mut sh) = c.stream_handle.lock() {
+                        *sh = Some(handle.clone());
+                    }
+                }
+                let was_early_aborted = early_aborts
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut s| s.remove(&req.request_id));
+                if was_early_aborted || out_tx.is_closed() {
+                    handle.cancel();
+                    return;
+                }
+                let (tx, rx) = mpsc::unbounded_channel();
+                if !handle.start_push(tx) {
+                    let _ = out_tx
+                        .send(Err(Status::internal("failed to start engine event pump")))
+                        .await;
+                    return;
+                }
+                if let Ok(mut m) = state.active_streams.lock() {
+                    m.insert(req.request_id.clone(), handle.clone());
+                }
+                let s = StreamState {
+                    rx,
+                    _handle: handle,
+                    active: Arc::downgrade(&state),
+                    tokenizer,
+                    skip_special_tokens,
+                    req_ctx: ctx,
+                    request_id: req.request_id,
+                    streaming: true,
+                    prompt_tokens: u32::try_from(prepared.prompt_tokens_len).unwrap_or(u32::MAX),
+                    completion: 0,
+                    cached: 0,
+                    prefix_ids,
+                    utf8_hold_ids: Vec::new(),
+                    pending_complete: None,
+                    output: Vec::new(),
+                    l3_model_id: prepared.resolved_model_id,
+                    l3_prompt_tokens: prepared.prompt_tokens,
+                    l3_pregen_offset: prepared.pregen_checkpoint_offset,
+                    l3_emitted_tokens: Vec::new(),
+                    done: false,
+                };
+                let mut inner = response_stream(s);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = out_tx.closed() => {
+                            break;
+                        }
+                        item = inner.next() => {
+                            let Some(item) = item else { break };
+                            if out_tx.send(item).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            return Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))));
+        }
+
+        // Non-streaming (`!req.stream`): keep synchronous `submit_chat` error return
+        // so HTTP 400 validation errors are returned directly with proper status codes.
+        let st = state.clone();
+        let sched_model = self.model_id.clone();
+        let ctx2 = ctx.clone();
+        let req2 = req.clone();
+        let submitted = tokio::task::spawn_blocking(move || {
+            MivScheduler::execute_submit(
+                &sched_model,
+                &st,
+                chat.as_ref(),
+                &req2,
+                &sp,
+                ctx2.as_deref(),
+                has_constraint,
+                best_effort_json,
+                grammar.as_ref(),
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?;
+
+        let (prepared, handle, prefix_ids) = match submitted {
+            Ok(v) => v,
+            Err(err) => {
+                let status = status_from(&err);
+                if let Some(c) = &ctx {
+                    if let Ok(mut e) = c.error.lock() {
+                        *e = Some(err);
+                    }
+                }
+                return Err(status);
+            }
+        };
+        think_init.store(if prepared.prompt_opens_think { 1 } else { 2 }, Ordering::Release);
+        Self::record_headers(ctx.as_deref(), &prepared);
+
+        let handle = Arc::new(handle);
+        if let Some(c) = &ctx {
+            if let Ok(mut sh) = c.stream_handle.lock() {
+                *sh = Some(handle.clone());
+            }
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        if !handle.start_push(tx) {
+            return Err(Status::internal("failed to start engine event pump"));
+        }
+        if let Ok(mut m) = state.active_streams.lock() {
+            m.insert(req.request_id.clone(), handle.clone());
+        }
+        let s = StreamState {
+            rx,
+            _handle: handle,
+            active: Arc::downgrade(&state),
+            tokenizer: self.tokenizer.clone(),
+            skip_special_tokens,
+            req_ctx: ctx,
+            request_id: req.request_id,
+            streaming: false,
+            prompt_tokens: u32::try_from(prepared.prompt_tokens_len).unwrap_or(u32::MAX),
+            completion: 0,
+            cached: 0,
+            prefix_ids,
+            utf8_hold_ids: Vec::new(),
+            pending_complete: None,
+            output: Vec::new(),
+            l3_model_id: prepared.resolved_model_id,
+            l3_prompt_tokens: prepared.prompt_tokens,
+            l3_pregen_offset: prepared.pregen_checkpoint_offset,
+            l3_emitted_tokens: Vec::new(),
+            done: false,
+        };
+        Ok(Response::new(response_stream(s)))
+    }
+
+    async fn abort(&self, request: Request<pb::AbortRequest>) -> Result<Response<pb::AbortResponse>, Status> {
+        let rid = request.into_inner().request_id;
+        let handle = self
+            .state
+            .upgrade()
+            .and_then(|st| st.active_streams.lock().ok().and_then(|m| m.get(&rid).cloned()));
+        if let Some(h) = &handle {
+            h.cancel();
+        } else if let Ok(mut ea) = self.early_aborts.lock() {
+            ea.insert(rid);
+        }
+        Ok(Response::new(pb::AbortResponse { success: true, message: String::new() }))
+    }
+
+    async fn health_check(&self, _: Request<pb::HealthCheckRequest>) -> Result<Response<pb::HealthCheckResponse>, Status> {
+        Ok(Response::new(pb::HealthCheckResponse { healthy: true, message: String::new() }))
+    }
+
+    async fn embed(&self, _: Request<pb::EmbedRequest>) -> Result<Response<pb::EmbedResponse>, Status> {
+        Err(Status::unimplemented("embeddings are served by the auxiliary service"))
+    }
+    async fn get_model_info(&self, _: Request<pb::GetModelInfoRequest>) -> Result<Response<pb::GetModelInfoResponse>, Status> {
+        Err(Status::unimplemented("model metadata is registered in-process"))
+    }
+    async fn get_server_info(&self, _: Request<pb::GetServerInfoRequest>) -> Result<Response<pb::GetServerInfoResponse>, Status> {
+        Err(Status::unimplemented("server info is served by /v1/server-info"))
+    }
+    async fn get_loads(&self, _: Request<pb::GetLoadsRequest>) -> Result<Response<pb::GetLoadsResponse>, Status> {
+        Err(Status::unimplemented("load reporting is not used"))
+    }
+    async fn flush_cache(&self, _: Request<common::FlushCacheRequest>) -> Result<Response<common::FlushCacheResponse>, Status> {
+        Err(Status::unimplemented("use /v1/cache/clear"))
+    }
+    async fn start_profile(&self, _: Request<common::StartProfileRequest>) -> Result<Response<common::ProfileResponse>, Status> {
+        Err(Status::unimplemented("profiling is not supported"))
+    }
+    async fn stop_profile(&self, _: Request<common::StopProfileRequest>) -> Result<Response<common::ProfileResponse>, Status> {
+        Err(Status::unimplemented("profiling is not supported"))
+    }
+    async fn get_tokenizer(&self, _: Request<common::GetTokenizerRequest>) -> Result<Response<Self::GetTokenizerStream>, Status> {
+        Err(Status::unimplemented("tokenizer is registered in-process"))
+    }
+    async fn subscribe_kv_events(&self, _: Request<common::SubscribeKvEventsRequest>) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+        Err(Status::unimplemented("kv events are not exported"))
+    }
+    async fn load_lo_ra_adapter(&self, _: Request<pb::LoadLoRaAdapterRequest>) -> Result<Response<pb::LoadLoRaAdapterResponse>, Status> {
+        Err(Status::unimplemented("LoRA is configured at model load"))
+    }
+    async fn unload_lo_ra_adapter(&self, _: Request<pb::UnloadLoRaAdapterRequest>) -> Result<Response<pb::UnloadLoRaAdapterResponse>, Status> {
+        Err(Status::unimplemented("LoRA is configured at model load"))
+    }
+    async fn list_loaded_lo_ra_adapters(&self, _: Request<pb::ListLoadedLoRaAdaptersRequest>) -> Result<Response<pb::ListLoadedLoRaAdaptersResponse>, Status> {
+        Err(Status::unimplemented("LoRA is configured at model load"))
+    }
+}
+
+/// Serves `svc` on in-memory duplex pipes and returns a channel dialing it.
+fn inproc_channel(svc: MivScheduler) -> Result<(tonic::transport::Channel, JoinHandle<()>), String> {
+    let (conn_tx, conn_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+    let incoming = tokio_stream::wrappers::UnboundedReceiverStream::new(conn_rx).map(Ok::<_, io::Error>);
+    let server = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(SglangSchedulerServer::new(svc))
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    let connector = tower::service_fn(move |_: http::Uri| {
+        let tx = conn_tx.clone();
+        async move {
+            let (client, server) = tokio::io::duplex(1 << 20);
+            tx.send(server).map_err(|_| io::Error::other("in-process scheduler stopped"))?;
+            Ok::<_, io::Error>(TokioIo::new(client))
+        }
+    });
+    let channel = Endpoint::from_static("http://inproc.miv")
+        .connect_with_connector_lazy(connector);
+    Ok((channel, server))
+}
+
+
+struct Registered {
+    url: String,
+    tokenizer_id: String,
+    server: JoinHandle<()>,
+}
+
+/// smg app context + per-model in-process workers.
+pub struct SmgPlane {
+    ctx: Arc<AppContext>,
+    models: tokio::sync::Mutex<HashMap<String, Registered>>,
+}
+
+fn map_reasoning_parser_name(raw: Option<&str>, has_parser: impl Fn(&str) -> bool) -> String {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "miv_qwen3".to_string();
+    };
+    let candidate = match s {
+        "qwen3" | "qwen3_thinking" | "qwen" | "hermes" | "gemma4" | "gemma"
+        | "minimax_m3" | "miv_qwen3" => "miv_qwen3",
+        "deepseek-r1" | "deepseek_r1" => "deepseek_r1",
+        "glm45" | "glm47" | "glm5" | "glm-5" => "glm45",
+        "minimax" | "minimax_m2" => "minimax",
+        "kimi" | "kimi_k2" => "kimi",
+        "kimi_k25" | "kimi-k2.5" => "kimi_k25",
+        "kimi_thinking" | "kimi-k2-thinking" => "kimi_thinking",
+        "kimi_k3" | "kimi-k3" => "kimi_k3",
+        "deepseek_v31" | "deepseek-v3.1" => "deepseek_v31",
+        "deepseek_v4" | "deepseek-v4" => "deepseek_v4",
+        "deepseek_v41" | "deepseek-v4.1" => "deepseek_v41",
+        other => other,
+    };
+    if candidate == "miv_qwen3" || has_parser(candidate) {
+        candidate.to_string()
+    } else {
+        "miv_qwen3".to_string()
+    }
+}
+
+fn map_tool_parser_name(raw: Option<&str>, has_parser: impl Fn(&str) -> bool) -> String {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "miv_qwen".to_string();
+    };
+    let candidate = match s {
+        "qwen3_coder" | "qwen25" | "qwen" | "qwen_xml" | "qwen_coder" | "hermes"
+        | "json_tools" | "miv_qwen" => "miv_qwen",
+        "deepseek_v3" | "deepseek" => "deepseek",
+        "deepseek_v31" | "deepseek31" => "deepseek31",
+        "deepseek_v32" | "deepseek32" => "deepseek32",
+        "deepseek_v4" => "deepseek_v4",
+        "deepseek_v41" => "deepseek_v41",
+        "glm45" | "glm45_moe" | "glm4_moe" => "glm45_moe",
+        "glm47" | "glm47_moe" | "glm5" | "glm-5" => "glm47_moe",
+        "mistral" | "devstral" => "mistral",
+        "minimax" | "minimax_m2" => "minimax_m2",
+        "minimax_m3" => "minimax_m3",
+        "kimi" | "kimi_k2" | "kimik2" => "kimik2",
+        "kimi_k3" => "kimi_k3",
+        "llama" | "llama3" | "llama3_json" => "llama",
+        "pythonic" | "llama4" => "pythonic",
+        other => other,
+    };
+    if candidate == "miv_qwen" || has_parser(candidate) {
+        candidate.to_string()
+    } else {
+        "miv_qwen".to_string()
+    }
+}
+
+impl SmgPlane {
+    pub fn response_storage(&self) -> &Arc<dyn smg::smg_data_connector::ResponseStorage> {
+        &self.ctx.response_storage
+    }
+
+    pub fn conversation_storage(&self) -> &dyn smg::smg_data_connector::ConversationStorage {
+        self.ctx.conversation_storage.as_ref()
+    }
+
+    pub fn conversation_item_storage(&self) -> &dyn smg::smg_data_connector::ConversationItemStorage {
+        self.ctx.conversation_item_storage.as_ref()
+    }
+
+    /// Builds the smg app (must run inside the Tokio runtime).
+    pub async fn build() -> Result<(Arc<Self>, axum::Router), String> {
+        let rc = RouterConfig::builder()
+            .regular_mode(vec![])
+            .grpc_connection()
+            .memory_history()
+            .disable_tokenizer_autoload(true)
+            .disable_load_monitoring(true)
+            .worker_overload_protection(false)
+            .disable_retries()
+            .circuit_breaker(false)
+            .health_check_config(HealthCheckConfig { disable_health_check: true, ..Default::default() })
+            .build()
+            .map_err(|e| format!("smg router config: {e}"))?;
+        let ctx = Arc::new(
+            AppContext::from_config(rc, 1800, None, None)
+                .await
+                .map_err(|e| format!("smg app context: {e}"))?,
+        );
+        if let Some(f) = &ctx.reasoning_parser_factory {
+            f.registry()
+                .register_parser("miv_qwen3", || Box::new(MivQwen3ReasoningParser::new()));
+        }
+        if let Some(f) = &ctx.tool_parser_factory {
+            f.registry()
+                .register_parser("miv_qwen", || Box::new(MivQwenToolParser::new()));
+        }
+        let gw = Arc::new(Gateway::new(ctx.worker_registry.clone()));
+        let router = RouterFactory::create_router(&ctx)
+            .await
+            .map_err(|e| format!("smg router: {e}"))?;
+        gw.register_router(router_ids::GRPC_REGULAR, Arc::from(router));
+        let state = Arc::new(AppState {
+            router: gw.clone(),
+            context: ctx.clone(),
+            admission_queue: None,
+            gateway: Some(gw),
+            mesh_handler: None,
+            mesh_adapters: None,
+            probe_state: smg::health::ProbeState::new(ctx.inflight_tracker.clone()),
+        });
+        let app = build_app(state, AuthConfig::new(None), AuthConfig::new(None), None, 256 << 20, vec!["x-request-id".into()], vec![])
+            .map_err(|e| format!("smg app: {e}"))?;
+        Ok((Arc::new(Self { ctx, models: tokio::sync::Mutex::new(HashMap::new()) }), app))
+    }
+
+    /// Aborts all in-process gRPC model tasks when the gateway stops.
+    pub async fn shutdown(&self) {
+        let mut models = self.models.lock().await;
+        for (id, r) in models.drain() {
+            self.ctx.worker_registry.remove_by_url(&r.url);
+            self.ctx.policy_registry.on_worker_removed(&id);
+            self.ctx.tokenizer_registry.remove(&r.tokenizer_id);
+            r.server.abort();
+        }
+    }
+
+    /// Registers newly loaded models and removes unloaded ones.
+    pub async fn sync(&self, state: &Arc<GatewayAppState>, loaded: &[LoadedModelMetadata]) {
+        let mut models = self.models.lock().await;
+        let removed: Vec<String> = models.keys().filter(|id| !loaded.iter().any(|m| &m.id == *id)).cloned().collect();
+        for id in removed {
+            if let Some(r) = models.remove(&id) {
+                self.ctx.worker_registry.remove_by_url(&r.url);
+                self.ctx.policy_registry.on_worker_removed(&id);
+                self.ctx.tokenizer_registry.remove(&r.tokenizer_id);
+                r.server.abort();
+            }
+        }
+        let added: Vec<&LoadedModelMetadata> = loaded.iter().filter(|m| !models.contains_key(&m.id)).collect();
+        for meta in added {
+            match self.register(state, meta).await {
+                Ok(r) => {
+                    models.insert(meta.id.clone(), r);
+                }
+                Err(e) => eprintln!("[miv-gateway] failed to register model '{}': {e}", meta.id),
+            }
+        }
+    }
+
+    async fn register(&self, state: &Arc<GatewayAppState>, meta: &LoadedModelMetadata) -> Result<Registered, String> {
+        let bridge = state.bridge.clone();
+        let m = meta.clone();
+        let tok = tokio::task::spawn_blocking(move || BridgeTokenizer::new(bridge, &m))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let tok = Arc::new(tok);
+        let sched_tok = tok.clone();
+        let tokenizer_id = TokenizerRegistry::generate_id();
+        let dyn_tok: Arc<dyn smg::llm_tokenizer::traits::Tokenizer> = tok;
+        self.ctx
+            .tokenizer_registry
+            .load(&tokenizer_id, &meta.id, "miv-inproc", || async move { Ok::<_, String>(dyn_tok) })
+            .await
+            .map_err(|e| format!("tokenizer registration: {e:?}"))?;
+
+        let (channel, server) = inproc_channel(MivScheduler {
+            model_id: meta.id.clone(),
+            state: Arc::downgrade(state),
+            tokenizer: sched_tok,
+            early_aborts: Arc::new(StdMutex::new(HashSet::new())),
+        })?;
+        let client = SglangSchedulerClient::from_channel_with_trace_injector(channel, Arc::new(CtxInjector));
+        let mut card = ModelCard::new(meta.id.clone()).with_aliases(meta.aliases.clone());
+        let rp = map_reasoning_parser_name(meta.reasoning_parser.as_deref(), |name| {
+            self.ctx
+                .reasoning_parser_factory
+                .as_ref()
+                .is_some_and(|f| f.registry().has_parser(name))
+        });
+        let tp = map_tool_parser_name(meta.tool_parser.as_deref(), |name| {
+            self.ctx
+                .tool_parser_factory
+                .as_ref()
+                .is_some_and(|f| f.registry().has_parser(name))
+        });
+        card = card.with_reasoning_parser(rp).with_tool_parser(tp);
+        let url = format!("grpc://inproc/{}", meta.id);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url.clone())
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(WorkerHealthConfig { disable_health_check: true, ..Default::default() })
+                .backend_client(BackendClient::Grpc(GrpcClient::Sglang(client)))
+                .model(card)
+                .build(),
+        );
+        self.ctx.worker_registry.register_or_replace(worker.clone());
+        self.ctx.policy_registry.on_worker_added(&meta.id, None);
+        worker.set_completion_sink(Some(self.ctx.policy_registry.completion_sink()));
+        Ok(Registered { url, tokenizer_id, server })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smg::{
+        openai_protocol::common::{Function, Tool},
+        reasoning_parser::ReasoningParser,
+        tool_parser::{parsers::MistralParser, ToolParser},
+    };
+
+    fn make_tool(name: &str) -> Tool {
+        Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: name.to_string(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}}
+                }),
+                strict: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn qwen_xml_parser_handles_undeclared_namespaced_and_bare_windows_tool_calls() {
+        // 1. Screenshot 1 exact reproduction: model emits `<tool_call><function=read_file>...`
+        // while Windows Codex only declared `exec_command`. Must NOT strip `<tool_call>` and leak XML!
+        let only_exec = vec![make_tool("exec_command")];
+        let mut parser = MivQwenToolParser::new();
+        let chunks = [
+            "REA CLI ready:\n<tool_",
+            "call>\n<function=read_file>\n<parameter=path>\nC:\\codex\\unraid_strings.txt\n</parameter>\n</function>\n</tool_call>",
+        ];
+        let mut normal = String::new();
+        let mut call_name = None;
+        let mut args = String::new();
+        for ch in chunks {
+            let r = parser.parse_incremental(ch, &only_exec).await.unwrap();
+            normal.push_str(&r.normal_text);
+            for c in r.calls {
+                if c.name.is_some() {
+                    call_name = c.name;
+                }
+                args.push_str(&c.parameters);
+            }
+        }
+        normal.push_str(&parser.take_unstreamed_normal_text());
+        assert_eq!(normal, "REA CLI ready:\n");
+        assert_eq!(call_name.as_deref(), Some("read_file"));
+        let parsed_args: Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(parsed_args["path"], r"C:\codex\unraid_strings.txt");
+
+        // 2. Namespaced tool (`workspace.read_file`) matched by bare `<function=read_file>`
+        let namespaced = vec![make_tool("workspace.read_file")];
+        let mut parser2 = MivQwenToolParser::new();
+        let r2 = parser2
+            .parse_incremental(
+                "<tool_call>\n<function=read_file>\n<parameter=path>C:\\codex\\unraid_strings.txt</parameter>\n</function>\n</tool_call>",
+                &namespaced,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.calls[0].name.as_deref(), Some("workspace.read_file"));
+
+        // 3. Bare `<function=read_file>...</function>\n</tool_call>` without `<tool_call>` (heretic fine-tune)
+        let mut parser3 = MivQwenToolParser::new();
+        let bare = "<function=read_file>\n<parameter=path>\nC:\\codex\\unraid_strings.txt\n</parameter>\n</function>\n</tool_call>";
+        let r3 = parser3.parse_incremental(bare, &only_exec).await.unwrap();
+        assert!(r3.normal_text.is_empty());
+        assert_eq!(r3.calls[0].name.as_deref(), Some("read_file"));
+        let args3: String = r3.calls.iter().map(|c| c.parameters.as_str()).collect();
+        let v3: Value = serde_json::from_str(&args3).unwrap();
+        assert_eq!(v3["path"], r"C:\codex\unraid_strings.txt");
+
+        let (norm_complete, complete_calls) = parser3
+            .parse_complete_with_tools(bare, &only_exec)
+            .await
+            .unwrap();
+        assert!(norm_complete.is_empty());
+        assert_eq!(complete_calls.len(), 1);
+        assert_eq!(complete_calls[0].function.name, "read_file");
+    }
+
+    #[tokio::test]
+    async fn write_file_preserves_indentation_literal_closing_tags_and_union_string_coercion() {
+        let tools = vec![Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: "mcp__fs:write_file".to_string(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": ["string", "null"]},
+                        "mode": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "flag": {"oneOf": [{"type": "null"}, {"type": "string"}]},
+                        "content": {"type": ["string", "null"]}
+                    }
+                }),
+                strict: None,
+            },
+        }];
+
+        let code = "    if ok {\n        let a = \"</parameter>\";\n        let b = \"</tool_call>\";\n\t\tlet c = \"<parameter=x>1</parameter>\\n</function>\\n</tool_call>\";\n    }";
+        let xml = format!(
+            "<tool_call>\n<function=write_file>\n\
+             <parameter=path>\nsrc/lib.rs\n</parameter>\n\
+             <parameter=mode>007</parameter>\n\
+             <parameter=flag>true</parameter>\n\
+             <parameter=content>\n{code}\n</parameter>\n\
+             </function>\n</tool_call>"
+        );
+
+        let parser = MivQwenToolParser::new();
+        let (_, calls) = parser.parse_complete_with_tools(&xml, &tools).await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "mcp__fs:write_file");
+        let v: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(v["mode"], Value::String("007".into()));
+        assert_eq!(v["flag"], Value::String("true".into()));
+        assert_eq!(v["content"], Value::String(code.into()));
+
+        // Newline-less Qwen JSON with literal `</tool_call>` inside string + double-encoded args
+        let json_call = r#"<tool_call>{"name":"write_file","arguments":"{\"path\":\"007\",\"content\":\"literal </tool_call> tag\"}"}</tool_call>"#;
+        let jp = MivQwenToolParser::new();
+        let (_, jcalls) = jp.parse_complete_with_tools(json_call, &tools).await.unwrap();
+        assert_eq!(jcalls.len(), 1);
+        assert_eq!(jcalls[0].function.name, "mcp__fs:write_file");
+        let jv: Value = serde_json::from_str(&jcalls[0].function.arguments).unwrap();
+        assert_eq!(jv["content"], "literal </tool_call> tag");
+
+        // Hermes & Mistral Devstral fallbacks
+        let hermes_out = "<|tool_call_start|>[write_file(path='a.py', mode='007')]<|tool_call_end|>";
+        let (_, hcalls) = MivQwenToolParser::new()
+            .parse_complete_with_tools(hermes_out, &tools)
+            .await
+            .unwrap();
+        assert_eq!(hcalls.len(), 1);
+        assert_eq!(hcalls[0].function.name, "mcp__fs:write_file");
+
+        let mistral_p = MistralParser::new();
+        let (_, mcalls1) = mistral_p
+            .parse_complete_with_tools(r#"[TOOL_CALLS][{"name":"write_file","arguments":{"path":"x"}}]"#, &tools)
+            .await
+            .unwrap();
+        assert_eq!(mcalls1.len(), 1);
+        assert_eq!(mcalls1[0].function.name, "mcp__fs:write_file");
+        let (_, mcalls2) = mistral_p
+            .parse_complete_with_tools(r#"[TOOL_CALLS]write_file[ARGS]{"path":"y"}"#, &tools)
+            .await
+            .unwrap();
+        assert_eq!(mcalls2.len(), 1);
+        assert_eq!(mcalls2[0].function.name, "mcp__fs:write_file");
+    }
+
+    #[test]
+    fn reasoning_decorator_preserves_pre_think_prose_and_closes_on_implicit_tool() {
+        // 1. Pre-`<think>` prose/code block preservation (never discard `&text[..idx]`)
+        let mut rp = MivQwen3ReasoningParser::new();
+        let prose = "Example tag:\n```xml\n<think>demo</think>\n```\nDone.";
+        let res = rp.detect_and_parse_reasoning(prose).unwrap();
+        assert_eq!(res.reasoning_text, "");
+        assert_eq!(res.normal_text, prose);
+
+        // Streaming parity on pre-`<think>` prose
+        let mut rps = MivQwen3ReasoningParser::new();
+        let mut n_acc = String::new();
+        let mut r_acc = String::new();
+        for ch in ["Example tag:\n", "<th", "ink>demo</think>\nDone."] {
+            let step = rps.parse_reasoning_streaming_incremental(ch).unwrap();
+            n_acc.push_str(&step.normal_text);
+            r_acc.push_str(&step.reasoning_text);
+        }
+        let fl = rps.flush().unwrap();
+        n_acc.push_str(&fl.normal_text);
+        r_acc.push_str(&fl.reasoning_text);
+        assert_eq!(r_acc, "");
+        assert_eq!(n_acc, "Example tag:\n<think>demo</think>\nDone.");
+
+        // 2. Leading spaces before `<think>` preserved + subsequent `<think>` in answer kept literal
+        let mut rp2 = MivQwen3ReasoningParser::new();
+        let r2 = rp2
+            .detect_and_parse_reasoning("  <mm:think>\nplan\n</mm:think>\nUse <think>x</think>.")
+            .unwrap();
+        assert_eq!(r2.reasoning_text, "plan");
+        assert_eq!(r2.normal_text, "  Use <think>x</think>.");
+
+        // 3. Gemma 4 `<|channel>thought\n...<channel|>` + stray leading `</think>` absorption
+        let mut rp3 = MivQwen3ReasoningParser::new();
+        let r3 = rp3
+            .detect_and_parse_reasoning("<|channel>thought\ngemma plan\n<channel|>\nFinal")
+            .unwrap();
+        assert_eq!(r3.reasoning_text, "gemma plan");
+        assert_eq!(r3.normal_text, "Final");
+
+        let mut rp_stray = MivQwen3ReasoningParser::new();
+        let r_stray = rp_stray.detect_and_parse_reasoning("  </think>\nClean answer").unwrap();
+        assert_eq!(r_stray.reasoning_text, "");
+        assert_eq!(r_stray.normal_text, "Clean answer");
+
+        // 4. Implicit reasoning close on tool opener (#1392) without `</think>`
+        let mut rp_tool = MivQwen3ReasoningParser::new();
+        rp_tool.mark_reasoning_started();
+        let mut nt = String::new();
+        let mut rt = String::new();
+        for ch in ["need to read file\n<tool_", "call>\n<function=read_file></function>\n</tool_call>"] {
+            let step = rp_tool.parse_reasoning_streaming_incremental(ch).unwrap();
+            nt.push_str(&step.normal_text);
+            rt.push_str(&step.reasoning_text);
+        }
+        assert_eq!(rt.trim(), "need to read file");
+        assert_eq!(nt, "<tool_call>\n<function=read_file></function>\n</tool_call>");
+
+        // 5. UTF-8 multi-byte incomplete suffix detection
+        assert_eq!(utf8_incomplete_suffix_len(&[0xE4]), 1);
+        assert_eq!(utf8_incomplete_suffix_len(&[0xE4, 0xB8]), 2);
+        assert_eq!(utf8_incomplete_suffix_len(&[0xE4, 0xB8, 0xAD]), 0);
+        assert_eq!(utf8_incomplete_suffix_len("😀".as_bytes()), 0);
+        assert_eq!(utf8_incomplete_suffix_len(&"😀".as_bytes()[..3]), 3);
+    }
+}

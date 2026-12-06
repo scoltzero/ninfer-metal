@@ -42,12 +42,24 @@ struct ThinkingCapabilities {
 
 struct ChatTemplateMetadata {
   std::string source_name;
+  std::string template_source;
+  std::string config_model_type;
   std::string bos_token;
   std::string eos_token;
   std::vector<std::int32_t> eos_token_ids;
   std::int32_t max_position_embeddings = 0;
   ThinkingCapabilities thinking;
   nlohmann::json generation_sampling_defaults = nlohmann::json::object();
+  bool openai_content = false;
+  bool structured_content_only = false;
+  bool think_in_prefill = false;
+  bool uses_qwen_xml_tools = false;
+  bool supports_tools = false;
+  bool uses_native_reasoning_content = false;
+  bool has_vision_config = false;
+  std::string thinking_key_name;
+  std::vector<std::string> native_reasoning_effort_values;
+  std::vector<std::string> native_reasoning_effort_off_values;
 };
 
 struct ChatRenderResult {
@@ -79,6 +91,14 @@ public:
 
   [[nodiscard]] const ChatTemplateMetadata &metadata() const noexcept {
     return metadata_;
+  }
+
+  [[nodiscard]] bool supports_tools() const noexcept {
+    return metadata_.supports_tools;
+  }
+
+  [[nodiscard]] const std::string &source() const noexcept {
+    return metadata_.template_source;
   }
 
   static std::string default_chatml_template();

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build the native dashboard and its matching relocatable Metal server.
 set -euo pipefail
+export PATH="$HOME/.cargo/bin:$PATH"
 
 project=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$project/.." && pwd)
@@ -50,6 +51,10 @@ for notice in "$repo"/miv/third_party/*/{LICENSE*,NOTICE}; do
     [[ -f "$notice" ]] || continue
     component=$(basename "$(dirname "$notice")")
     cp "$notice" "$licenses/${component}-$(basename "$notice")"
+done
+for notice in "$repo"/third_party/sgl-model-gateway/{LICENSE*,NOTICE,UPSTREAM_REVISION.md}; do
+    [[ -f "$notice" ]] || continue
+    cp "$notice" "$licenses/sgl-model-gateway-$(basename "$notice")"
 done
 
 logo="$repo/docs/assets/logo.png"

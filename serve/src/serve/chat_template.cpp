@@ -169,6 +169,88 @@ OrderedJson to_ordered_json(const Json &input) {
   return nullptr;
 }
 
+void normalize_single_message_ordered_impl(
+    OrderedJson &norm, const ChatTemplateMetadata &metadata) {
+  if (!norm.contains("content") || norm["content"].is_null()) {
+    norm["content"] = metadata.structured_content_only ? OrderedJson::array()
+                                                       : OrderedJson("");
+  } else if (metadata.structured_content_only && norm["content"].is_string()) {
+    norm["content"] = OrderedJson::array(
+        {{{"type", "text"}, {"text", norm["content"]}}});
+  } else if (!metadata.openai_content && norm["content"].is_array()) {
+    bool all_text = true;
+    std::string joined;
+    for (const auto &el : norm["content"]) {
+      if (el.is_string()) {
+        const auto &s = el.get_ref<const std::string &>();
+        if (!joined.empty() && !s.empty()) {
+          joined.push_back('\n');
+        }
+        joined.append(s);
+      } else if (el.is_object() &&
+                 (!el.contains("type") ||
+                  (el["type"].is_string() &&
+                   el["type"].get_ref<const std::string &>() == "text")) &&
+                 el.contains("text") && el["text"].is_string()) {
+        const auto &s = el["text"].get_ref<const std::string &>();
+        if (!joined.empty() && !s.empty()) {
+          joined.push_back('\n');
+        }
+        joined.append(s);
+      } else {
+        all_text = false;
+        break;
+      }
+    }
+    if (all_text) {
+      norm["content"] = std::move(joined);
+    }
+  }
+  // OpenAI API passes tool_calls[].function.arguments as a JSON-encoded
+  // string, while HuggingFace/Qwen Jinja templates iterate `arguments|items`.
+  if (norm.contains("tool_calls") && norm["tool_calls"].is_array()) {
+    for (auto &tc : norm["tool_calls"]) {
+      if (!tc.is_object()) {
+        continue;
+      }
+      if (tc.contains("function") && tc["function"].is_object()) {
+        auto &fn = tc["function"];
+        if (fn.contains("arguments") && fn["arguments"].is_string()) {
+          const std::string raw = fn["arguments"].get<std::string>();
+          if (!raw.empty()) {
+            try {
+              auto parsed = OrderedJson::parse(raw);
+              if (parsed.is_object()) {
+                fn["arguments"] = std::move(parsed);
+              }
+            } catch (...) {
+              // Leave as string if not valid JSON object.
+            }
+          } else {
+            fn["arguments"] = OrderedJson::object();
+          }
+        }
+      }
+    }
+  }
+}
+
+OrderedJson normalize_messages_for_template_ordered_impl(
+    const OrderedJson &messages, const ChatTemplateMetadata &metadata) {
+  if (!messages.is_array()) {
+    throw std::invalid_argument("messages must be a JSON array");
+  }
+  OrderedJson out = OrderedJson::array();
+  for (const auto &msg : messages) {
+    if (!msg.is_object()) {
+      throw std::invalid_argument("each message must be a JSON object");
+    }
+    OrderedJson norm = msg;
+    normalize_single_message_ordered_impl(norm, metadata);
+    out.push_back(std::move(norm));
+  }
+  return out;
+}
 std::string normalize_legacy_preserve_thinking(std::string source) {
   if (source.find("preserve_thinking") != std::string::npos ||
       source.find("last_query_index") == std::string::npos) {
@@ -181,14 +263,75 @@ std::string normalize_legacy_preserve_thinking(std::string source) {
       "(preserve_thinking or loop.index0 > ns.last_query_index)");
 }
 
-bool prompt_ends_with_open_think(std::string_view prompt) noexcept {
+bool prompt_ends_with_open_think(std::string_view prompt,
+                                 bool continuation = false) noexcept {
   // Trim trailing horizontal/vertical newlines after checking the tag.
   std::string_view trimmed = prompt;
   while (!trimmed.empty() &&
          (trimmed.back() == '\n' || trimmed.back() == '\r')) {
     trimmed.remove_suffix(1);
   }
-  return trimmed.ends_with("<think>");
+  if (trimmed.ends_with("<think>")) {
+    return true;
+  }
+  if (continuation) {
+    const std::size_t last_asst = trimmed.rfind("<|im_start|>assistant");
+    const std::string_view scope =
+        last_asst == std::string_view::npos ? trimmed
+                                            : trimmed.substr(last_asst);
+    const std::size_t open_pos = scope.rfind("<think>");
+    if (open_pos != std::string_view::npos) {
+      const std::size_t close_pos = scope.rfind("</think>");
+      return close_pos == std::string_view::npos || close_pos < open_pos;
+    }
+  }
+  return false;
+}
+
+void strip_trailing_turn_close_for_continuation(
+    std::string &text, std::vector<ByteSpan> &literal_spans,
+    std::string_view eos_token) {
+  std::size_t end_no_nl = text.size();
+  while (end_no_nl > 0U &&
+         (text[end_no_nl - 1U] == '\n' || text[end_no_nl - 1U] == '\r')) {
+    --end_no_nl;
+  }
+  if (end_no_nl == 0U) {
+    return;
+  }
+  auto try_strip = [&](std::string_view suffix) -> bool {
+    if (suffix.empty() || end_no_nl < suffix.size()) {
+      return false;
+    }
+    const std::size_t start = end_no_nl - suffix.size();
+    if (std::string_view(text).substr(start, suffix.size()) != suffix) {
+      return false;
+    }
+    if (overlaps(literal_spans, start, end_no_nl)) {
+      return false;
+    }
+    text.resize(start);
+    while (!literal_spans.empty() && literal_spans.back().begin >= start) {
+      literal_spans.pop_back();
+    }
+    if (!literal_spans.empty() && literal_spans.back().end > start) {
+      literal_spans.back().end = start;
+    }
+    return true;
+  };
+  if (try_strip("<|im_end|>")) {
+    return;
+  }
+  if (!eos_token.empty() && try_strip(eos_token)) {
+    return;
+  }
+  for (const std::string_view cand :
+       {"<|eot_id|>", "<end_of_turn>", "<|end|>", "<｜end▁of▁sentence｜>",
+        "<|return|>", "</s>", "<|endoftext|>"}) {
+    if (try_strip(cand)) {
+      return;
+    }
+  }
 }
 
 std::string to_lower_trimmed_ascii(std::string_view sv) {
@@ -291,77 +434,97 @@ parse_reasoning_effort_capabilities(const std::string &source) {
   return caps;
 }
 
-ThinkingCapabilities detect_thinking_capabilities(
-    const JinjaTemplate &compiled, const ChatTemplateMetadata &metadata,
-    ReasoningEffortCapabilities effort_caps, bool mentions_enable_thinking,
-    bool mentions_think_tags, bool supports_thinking_budget) {
-  ThinkingCapabilities caps;
-  caps.supports_thinking_budget = supports_thinking_budget;
-  caps.reasoning_effort = std::move(effort_caps);
+void detect_template_capabilities(ChatTemplateMetadata &metadata,
+                                  const ChatTemplate &chat_template,
+                                  const std::string &source) {
+  metadata.template_source = source;
+  auto &caps = metadata.thinking;
+  caps.reasoning_effort = parse_reasoning_effort_capabilities(source);
+  caps.supported = false;
+  caps.default_enabled = false;
+  metadata.uses_qwen_xml_tools = source.find("<function=") != std::string::npos;
+  metadata.uses_native_reasoning_content =
+      source.find("reasoning_content") != std::string::npos;
+  static const std::regex kToolRoleRe(
+      R"((?:role\s*(?:==|!=|in)\s*[^\n%]*['"]tool['"]|['"]tool['"]\s*==\s*[A-Za-z0-9_.]+role))");
+  metadata.supports_tools =
+      source.find("tool_calls") != std::string::npos ||
+      source.find("tool_responses") != std::string::npos ||
+      std::regex_search(source, kToolRoleRe);
 
-  struct ProbeResult {
-    bool ok = false;
-    bool opens_think = false;
-    std::string text;
-  };
-  auto run_probe = [&](std::optional<bool> enable_thinking_opt) -> ProbeResult {
-    ProbeResult res;
+  const auto probe = [&](const OrderedJson &content,
+                         const OrderedJson &kwargs = OrderedJson::object())
+      -> std::optional<ChatRenderResult> {
     try {
-      OrderedJson context = OrderedJson::object();
-      context["messages"] = OrderedJson::array(
-          {OrderedJson({{"role", "user"}, {"content", "hi"}})});
-      context["add_generation_prompt"] = true;
-      context["preserve_thinking"] = true;
-      context["clear_thinking"] = false;
-      if (!metadata.bos_token.empty()) {
-        context["bos_token"] = metadata.bos_token;
-      }
-      if (!metadata.eos_token.empty()) {
-        context["eos_token"] = metadata.eos_token;
-      }
-      if (enable_thinking_opt.has_value()) {
-        context["enable_thinking"] = *enable_thinking_opt;
-      }
-      const std::vector<std::string> control_vars{"bos_token", "eos_token"};
-      TemplateRenderOptions opts;
-      opts.control_variables = control_vars;
-      TemplateOutput rendered = compiled.render(context, opts);
-      res.ok = true;
-      res.opens_think = prompt_ends_with_open_think(rendered.text);
-      res.text = std::move(rendered.text);
+      return chat_template.render_ordered(
+          OrderedJson::array({{{"role", "user"}, {"content", content}}}),
+          {}, kwargs, true);
     } catch (...) {
-      res.ok = false;
+      return std::nullopt;
     }
-    return res;
   };
+  // Exercise the actual renderer so macro/namespace aliases work too. A raw
+  // list repr also contains the marker, but would print the unused field.
+  constexpr auto marker = "miv_template_content_probe";
+  constexpr auto unused = "miv_template_unused_field";
+  metadata.openai_content = true;
+  metadata.structured_content_only = false;
+  const auto structured = probe(OrderedJson::array(
+      {{{"type", "text"}, {"text", marker}, {unused, true}}}));
+  const auto plain = probe(marker);
+  metadata.openai_content = structured &&
+      structured->prompt_text.find(marker) != std::string::npos &&
+      structured->prompt_text.find(unused) == std::string::npos;
+  metadata.structured_content_only = metadata.openai_content &&
+      (!plain || plain->prompt_text.find(marker) == std::string::npos);
 
-  const ProbeResult default_probe = run_probe(std::nullopt);
-  if (default_probe.ok && default_probe.opens_think) {
-    caps.supported = true;
-    caps.default_enabled = true;
-  } else {
-    const ProbeResult enabled_probe = run_probe(true);
-    if (enabled_probe.ok && enabled_probe.opens_think) {
+  static const std::regex kEnableThinking(R"(\benable_thinking\b)");
+  static const std::regex kThinking(R"(\bthinking\b)");
+  static const std::regex kThinkingMode(R"(\bthinking_mode\b)");
+  auto &key = metadata.thinking_key_name;
+  key.clear();
+  OrderedJson enabled = true;
+  OrderedJson disabled = false;
+  if (std::regex_search(source, kEnableThinking)) {
+    key = "enable_thinking";
+  } else if (std::regex_search(source, kThinkingMode)) {
+    key = "thinking_mode";
+    enabled = "enabled";
+    disabled = "disabled";
+  } else if (std::regex_search(source, kThinking)) {
+    key = "thinking";
+  }
+  auto &on = metadata.native_reasoning_effort_values;
+  auto &off = metadata.native_reasoning_effort_off_values;
+  on.clear();
+  off.clear();
+  for (const auto &level : caps.reasoning_effort.levels) {
+    auto &values = level == "none" || level == "off" || level == "no_think" ||
+                           level == "disabled" ? off : on;
+    values.push_back(level);
+  }
+  if (key.empty() && !on.empty()) {
+    key = "reasoning_effort";
+    enabled = on.front();
+    disabled = off.empty() ? OrderedJson("none") : OrderedJson(off.front());
+  }
+
+  const auto default_probe = probe("hi");
+  metadata.think_in_prefill = default_probe && default_probe->prompt_opens_think;
+  caps.default_enabled = metadata.think_in_prefill;
+  caps.supported = caps.default_enabled || caps.reasoning_effort.supported;
+  if (!caps.default_enabled && !key.empty()) {
+    const auto enabled_probe = probe("hi", {{key, enabled}});
+    if (!default_probe || !enabled_probe || enabled_probe->prompt_opens_think ||
+        enabled_probe->prompt_text != default_probe->prompt_text) {
       caps.supported = true;
-      caps.default_enabled = false;
-    } else if (!default_probe.ok || !enabled_probe.ok) {
-      caps.supported = mentions_enable_thinking || mentions_think_tags ||
-                       caps.reasoning_effort.supported;
-      caps.default_enabled = false;
-    } else if (mentions_enable_thinking) {
-      if (enabled_probe.text != default_probe.text) {
-        caps.supported = true;
-        caps.default_enabled = false;
-      } else {
-        const ProbeResult disabled_probe = run_probe(false);
-        if (disabled_probe.ok && disabled_probe.text != default_probe.text) {
-          caps.supported = true;
-          caps.default_enabled = true;
-        }
-      }
-    } else if (caps.reasoning_effort.supported) {
+    } else if (const auto disabled_probe = probe("hi", {{key, disabled}});
+               disabled_probe && disabled_probe->prompt_text != default_probe->prompt_text) {
       caps.supported = true;
+      caps.default_enabled = true;
     }
+  } else if (!default_probe && source.find("<think>") != std::string::npos) {
+    caps.supported = true;
   }
   if (caps.reasoning_effort.supported) {
     caps.mode = ThinkingControlMode::TemplateNative;
@@ -373,86 +536,19 @@ ThinkingCapabilities detect_thinking_capabilities(
   } else {
     caps.mode = ThinkingControlMode::None;
   }
-  return caps;
 }
 
 } // namespace
 
 void normalize_single_message_ordered(OrderedJson &norm) {
-  if (!norm.contains("content") || norm["content"].is_null()) {
-    norm["content"] = "";
-  } else if (norm["content"].is_array()) {
-    bool all_text = true;
-    std::string joined;
-    for (const auto &el : norm["content"]) {
-      if (el.is_string()) {
-        const auto &s = el.get_ref<const std::string &>();
-        if (!joined.empty() && !s.empty()) {
-          joined.push_back('\n');
-        }
-        joined.append(s);
-      } else if (el.is_object() &&
-                 (!el.contains("type") ||
-                  (el["type"].is_string() &&
-                   el["type"].get_ref<const std::string &>() == "text")) &&
-                 el.contains("text") && el["text"].is_string()) {
-        const auto &s = el["text"].get_ref<const std::string &>();
-        if (!joined.empty() && !s.empty()) {
-          joined.push_back('\n');
-        }
-        joined.append(s);
-      } else {
-        all_text = false;
-        break;
-      }
-    }
-    if (all_text) {
-      norm["content"] = std::move(joined);
-    }
-  }
-  // OpenAI API passes tool_calls[].function.arguments as a JSON-encoded
-  // string, while HuggingFace/Qwen Jinja templates iterate `arguments|items`.
-  if (norm.contains("tool_calls") && norm["tool_calls"].is_array()) {
-    for (auto &tc : norm["tool_calls"]) {
-      if (!tc.is_object()) {
-        continue;
-      }
-      if (tc.contains("function") && tc["function"].is_object()) {
-        auto &fn = tc["function"];
-        if (fn.contains("arguments") && fn["arguments"].is_string()) {
-          const std::string raw = fn["arguments"].get<std::string>();
-          if (!raw.empty()) {
-            try {
-              auto parsed = OrderedJson::parse(raw);
-              if (parsed.is_object()) {
-                fn["arguments"] = std::move(parsed);
-              }
-            } catch (...) {
-              // Leave as string if not valid JSON object.
-            }
-          } else {
-            fn["arguments"] = OrderedJson::object();
-          }
-        }
-      }
-    }
-  }
+  static const ChatTemplateMetadata kDefaultMetadata{};
+  normalize_single_message_ordered_impl(norm, kDefaultMetadata);
 }
 
 OrderedJson normalize_messages_for_template_ordered(const OrderedJson &messages) {
-  if (!messages.is_array()) {
-    throw std::invalid_argument("messages must be a JSON array");
-  }
-  OrderedJson out = OrderedJson::array();
-  for (const auto &msg : messages) {
-    if (!msg.is_object()) {
-      throw std::invalid_argument("each message must be a JSON object");
-    }
-    OrderedJson norm = msg;
-    normalize_single_message_ordered(norm);
-    out.push_back(std::move(norm));
-  }
-  return out;
+  static const ChatTemplateMetadata kDefaultMetadata{};
+  return normalize_messages_for_template_ordered_impl(messages,
+                                                      kDefaultMetadata);
 }
 
 std::string ChatTemplate::default_chatml_template() {
@@ -475,22 +571,11 @@ ChatTemplate ChatTemplate::from_source(std::string source,
   if (metadata.source_name.empty()) {
     metadata.source_name = source_name;
   }
-  const bool prev_budget = metadata.thinking.supports_thinking_budget;
-  ReasoningEffortCapabilities effort_caps =
-      parse_reasoning_effort_capabilities(source);
-  const bool mentions_enable_thinking =
-      source.find("enable_thinking") != std::string::npos;
-  const bool mentions_think_tags =
-      source.find("<think>") != std::string::npos ||
-      source.find("</think>") != std::string::npos;
-
   source = normalize_legacy_preserve_thinking(std::move(source));
-  auto compiled =
-      std::make_shared<JinjaTemplate>(std::move(source), std::move(source_name));
-  metadata.thinking = detect_thinking_capabilities(
-      *compiled, metadata, std::move(effort_caps), mentions_enable_thinking,
-      mentions_think_tags, prev_budget);
-  return ChatTemplate(std::move(compiled), std::move(metadata));
+  auto compiled = std::make_shared<JinjaTemplate>(source, std::move(source_name));
+  ChatTemplate result(std::move(compiled), std::move(metadata));
+  detect_template_capabilities(result.metadata_, result, source);
+  return result;
 }
 
 ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
@@ -520,6 +605,15 @@ ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
   }
 
   if (config_json.has_value()) {
+    if (config_json->contains("model_type") &&
+        config_json->at("model_type").is_string()) {
+      metadata.config_model_type =
+          config_json->at("model_type").get<std::string>();
+    }
+    if (config_json->contains("vision_config") &&
+        config_json->at("vision_config").is_object()) {
+      metadata.has_vision_config = true;
+    }
     if (config_json->contains("eos_token_id")) {
       extract_eos_ids_from_value(config_json->at("eos_token_id"),
                                  metadata.eos_token_ids, tokenizer);
@@ -532,6 +626,10 @@ ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
     if (config_json->contains("text_config") &&
         config_json->at("text_config").is_object()) {
       const auto &tc = config_json->at("text_config");
+      if (metadata.config_model_type.empty() && tc.contains("model_type") &&
+          tc.at("model_type").is_string()) {
+        metadata.config_model_type = tc.at("model_type").get<std::string>();
+      }
       if (tc.contains("eos_token_id")) {
         extract_eos_ids_from_value(tc.at("eos_token_id"),
                                    metadata.eos_token_ids, tokenizer);
@@ -653,8 +751,24 @@ ChatTemplate::render_ordered(const OrderedJson &messages,
                              const OrderedJson &extra_kwargs,
                              bool add_generation_prompt) const {
   OrderedJson context = OrderedJson::object();
-  context["messages"] = normalize_messages_for_template_ordered(messages);
-  context["add_generation_prompt"] = add_generation_prompt;
+  context["messages"] =
+      normalize_messages_for_template_ordered_impl(messages, metadata_);
+  bool requested_continue_final = false;
+  if (extra_kwargs.is_object()) {
+    if (const auto cf_it = extra_kwargs.find("continue_final_message");
+        cf_it != extra_kwargs.end() && cf_it->is_boolean() &&
+        cf_it->get<bool>()) {
+      requested_continue_final = true;
+    }
+  }
+  const auto &norm_msgs = context["messages"];
+  const bool active_continue_final =
+      requested_continue_final && norm_msgs.is_array() && !norm_msgs.empty() &&
+      norm_msgs.back().is_object() &&
+      norm_msgs.back().value("role", "") == "assistant";
+  const bool effective_add_gen_prompt =
+      active_continue_final ? false : add_generation_prompt;
+  context["add_generation_prompt"] = effective_add_gen_prompt;
   context["preserve_thinking"] = true;
   context["clear_thinking"] = false;
   if (!metadata_.bos_token.empty()) {
@@ -668,11 +782,15 @@ ChatTemplate::render_ordered(const OrderedJson &messages,
   }
   if (extra_kwargs.is_object()) {
     for (const auto &item : extra_kwargs.items()) {
-      if (item.key() == "messages" || item.key() == "add_generation_prompt") {
+      if (item.key() == "messages" || item.key() == "add_generation_prompt" ||
+          item.key() == "continue_final_message") {
         continue;
       }
       context[item.key()] = item.value();
     }
+  }
+  if (active_continue_final) {
+    context["continue_final_message"] = true;
   }
 
   const std::vector<std::string> control_vars{"bos_token", "eos_token"};
@@ -680,8 +798,13 @@ ChatTemplate::render_ordered(const OrderedJson &messages,
   opts.control_variables = control_vars;
 
   TemplateOutput rendered = compiled_->render(context, opts);
+  if (active_continue_final) {
+    strip_trailing_turn_close_for_continuation(
+        rendered.text, rendered.literal_spans, metadata_.eos_token);
+  }
   ChatRenderResult result;
-  result.prompt_opens_think = prompt_ends_with_open_think(rendered.text);
+  result.prompt_opens_think =
+      prompt_ends_with_open_think(rendered.text, active_continue_final);
   result.prompt_text = std::move(rendered.text);
   result.literal_spans = std::move(rendered.literal_spans);
   return result;

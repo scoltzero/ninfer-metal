@@ -1,0 +1,5532 @@
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
+
+use async_trait::async_trait;
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use memchr::memmem;
+use openai_protocol::{
+    chat::ChatCompletionRequest,
+    common::{GenerationRequest, InputIds, StringOrArray},
+    completion::CompletionRequest,
+    generate::GenerateRequest,
+    messages::{CountMessageTokensRequest, CreateMessageRequest},
+    rerank::RerankRequest,
+    responses::ResponsesRequest,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{
+    json,
+    value::{to_raw_value, RawValue},
+    Value,
+};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tracing::{debug, error, warn};
+
+use super::request_body::RawBody;
+use crate::{
+    config::types::RetryConfig,
+    middleware::TenantRequestMeta,
+    observability::{
+        events::{self, Event},
+        metrics::{bool_to_static_str, metrics_labels, Metrics},
+        otel_trace::inject_trace_context_http,
+    },
+    policies::{CacheNamespace, PolicyRegistry, WorkerLeg},
+    routers::{
+        common::{
+            attach_sized_body, header_utils,
+            kv_transfer::{
+                carries_moriio_peer_markers, connector_mode_for_worker, is_moriio_worker,
+                mooncake_decode_params, mooncake_prefill_params, moriio_decode_params,
+                moriio_dp_mismatch_error, moriio_endpoint, moriio_prefill_params,
+                moriio_side_channel_error, moriio_write_target_error, validate_moriio_handoff,
+                KvConnectorMode, MoriIoEndpoint, MoriIoTransfer, DATA_PARALLEL_RANK_HEADER,
+                NIXL_PREFILL_KV_PARAMS,
+            },
+            overload,
+            placement::{self, PairFailure, PlacementFailure, PlacementInputs},
+            request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
+            retry::{is_retryable_response, RetryExecutor},
+            serialize_json_sized,
+            sse::{SseEncoder, SSE_CHANNEL_BUFFER},
+            trim_serialization_slack,
+        },
+        error,
+        grpc::utils::{error_type_from_status, route_to_endpoint},
+        http::router::send_with_stale_conn_retry,
+        prefill_queue_full, prefill_queue_timeout, RouterTrait, PD_PREFILL_QUEUE_FULL,
+        PD_PREFILL_QUEUE_TIMEOUT,
+    },
+    worker::{
+        acquire_prefill, PdPairIndex, PdWire, PrefillAcquireError, PrefillAdmission,
+        PrefillAdmissionRejection, PrefillLoadGuard, PrefillSelectionContext, RoutingPool,
+        RuntimeType, Worker, WorkerLoadGuard, WorkerRegistry, UNKNOWN_MODEL_ID,
+    },
+};
+
+/// Why PD pair selection produced nothing.
+///
+/// Split so the overload shed keeps its own error code, message and counter
+/// instead of being reworded as a circuit-breaker failure by
+/// [`PDRouter::handle_server_selection_error`].
+type PdPair = (Arc<dyn Worker>, Arc<dyn Worker>);
+
+/// The load one admitted PD request holds. The Prefill guard is released
+/// when the Prefill phase ends; the Decode guard rides on the response body.
+struct PdLoadGuards {
+    prefill: PrefillLoadGuard,
+    decode: WorkerLoadGuard,
+}
+
+#[derive(Debug)]
+enum PdSelectionFailure {
+    /// Every worker on one leg is vetoed: a ready-made, already-counted 503.
+    Shed(Response),
+    /// The pre-existing string: no workers configured, all unhealthy or
+    /// circuit-broken, or the policy declined.
+    Unavailable(String),
+    /// Both legs are up, but no prefill shares a KV transfer protocol with
+    /// any decode (#2483).
+    Incompatible(String),
+    /// The Prefill admission queue had no room for the request.
+    QueueFull,
+    /// The request waited out its Prefill admission timeout.
+    QueueTimeout,
+}
+
+impl From<PrefillAcquireError<Box<PairFailure>>> for PdSelectionFailure {
+    fn from(error: PrefillAcquireError<Box<PairFailure>>) -> Self {
+        match error {
+            PrefillAcquireError::Candidate(failure) => PDRouter::pair_failure(*failure),
+            PrefillAcquireError::Rejected(PrefillAdmissionRejection::QueueFull) => Self::QueueFull,
+            PrefillAcquireError::Rejected(PrefillAdmissionRejection::QueueTimeout) => {
+                Self::QueueTimeout
+            }
+            PrefillAcquireError::Rejected(PrefillAdmissionRejection::Unavailable) => {
+                Self::Unavailable("No available prefill and decode worker pair".to_string())
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PDRouter {
+    pub worker_registry: Arc<WorkerRegistry>,
+    pub policy_registry: Arc<PolicyRegistry>,
+    pub retry_config: RetryConfig,
+    pub api_key: Option<String>,
+    prefill_admission: Option<Arc<PrefillAdmission>>,
+    /// Round-robin over the data-parallel ranks of MoRI-IO pairs.
+    moriio_dp_turn: AtomicUsize,
+}
+
+/// Who records the prefill leg's outcome for an attempt: the attempt, from
+/// the response status, or the drain task once the prefill body is known
+/// (the early-commit path, where the response is the decode's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefillOutcome {
+    FromStatus,
+    Drained,
+}
+
+#[derive(Clone)]
+struct PDRequestContext<'a> {
+    route: &'static str,
+    batch_size: Option<usize>,
+    is_stream: bool,
+    return_logprob: bool,
+    model_id: &'a str,
+    headers: Option<HeaderMap>,
+}
+
+/// The bootstrap rendezvous an SGLang prefill worker hands out for one
+/// request, as the raw JSON values both legs carry.
+struct BootstrapFields {
+    host: Box<RawValue>,
+    port: Box<RawValue>,
+    room: Box<RawValue>,
+}
+
+impl PDRouter {
+    async fn proxy_to_first_prefill_worker(
+        &self,
+        endpoint: &str,
+        headers: Option<Vec<(String, String)>>,
+    ) -> Response {
+        // Plain HTTP GET to the selected worker: only healthy HTTP-transport
+        // prefill workers are eligible (same rule as the PD legs).
+        let first_worker = self
+            .worker_registry
+            .get_routing_pool(UNKNOWN_MODEL_ID, RoutingPool::HttpPrefill)
+            .iter()
+            .find(|w| w.is_healthy())
+            .cloned();
+
+        if let Some(worker) = first_worker {
+            Self::proxy_to_worker(&worker, endpoint, headers).await
+        } else {
+            error::service_unavailable("no_prefill_servers", "No prefill servers available")
+        }
+    }
+
+    async fn proxy_to_worker(
+        worker: &Arc<dyn Worker>,
+        endpoint: &str,
+        headers: Option<Vec<(String, String)>>,
+    ) -> Response {
+        let url = format!("{}/{endpoint}", worker.url());
+        let mut request_builder = worker.http_client().get(&url);
+
+        if let Some(headers) = headers {
+            for (name, value) in headers {
+                request_builder = request_builder.header(name, value);
+            }
+        }
+
+        match send_with_stale_conn_retry(request_builder).await {
+            Ok(res) if res.status().is_success() => {
+                let response_headers = header_utils::preserve_response_headers(res.headers());
+
+                match res.bytes().await {
+                    Ok(body) => {
+                        let mut response = Response::new(Body::from(body));
+                        *response.status_mut() = StatusCode::OK;
+                        *response.headers_mut() = response_headers;
+                        response
+                    }
+                    Err(e) => {
+                        error!("Failed to read response body: {}", e);
+                        error::internal_error(
+                            "read_response_body_failed",
+                            format!("Failed to read response body: {e}"),
+                        )
+                    }
+                }
+            }
+            Ok(res) => {
+                let status = StatusCode::from_u16(res.status().as_u16())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                // Use the status code to determine which error function to use
+                match status {
+                    StatusCode::BAD_REQUEST => error::bad_request(
+                        "server_bad_request",
+                        format!("Server returned status: {}", res.status()),
+                    ),
+                    StatusCode::NOT_FOUND => error::not_found(
+                        "server_not_found",
+                        format!("Server returned status: {}", res.status()),
+                    ),
+                    StatusCode::INTERNAL_SERVER_ERROR => error::internal_error(
+                        "server_internal_error",
+                        format!("Server returned status: {}", res.status()),
+                    ),
+                    StatusCode::SERVICE_UNAVAILABLE => error::service_unavailable(
+                        "server_unavailable",
+                        format!("Server returned status: {}", res.status()),
+                    ),
+                    StatusCode::BAD_GATEWAY => error::bad_gateway(
+                        "server_bad_gateway",
+                        format!("Server returned status: {}", res.status()),
+                    ),
+                    _ => error::internal_error(
+                        "server_error",
+                        format!("Server returned status: {}", res.status()),
+                    ),
+                }
+            }
+            Err(e) => {
+                error!("Failed to proxy request server: {}", e);
+                error::internal_error(
+                    "proxy_request_failed",
+                    format!("Failed to proxy request: {e}"),
+                )
+            }
+        }
+    }
+
+    #[expect(
+        clippy::unused_async,
+        reason = "async for API consistency with other router constructors"
+    )]
+    pub async fn new(ctx: &Arc<crate::app_context::AppContext>) -> Result<Self, String> {
+        Ok(PDRouter {
+            worker_registry: Arc::clone(&ctx.worker_registry),
+            policy_registry: Arc::clone(&ctx.policy_registry),
+            retry_config: ctx.router_config.effective_retry_config(),
+            api_key: ctx.router_config.api_key.clone(),
+            prefill_admission: ctx.prefill_admission.clone(),
+            moriio_dp_turn: AtomicUsize::new(0),
+        })
+    }
+
+    /// A Prefill admission rejection is this process's own backpressure;
+    /// retrying it would only queue the request behind the same limit again.
+    fn should_retry_pd_response(response: &Response) -> bool {
+        is_retryable_response(response)
+            && !matches!(
+                error::extract_error_code_from_response(response),
+                PD_PREFILL_QUEUE_FULL | PD_PREFILL_QUEUE_TIMEOUT
+            )
+    }
+
+    fn handle_server_selection_error(failure: PdSelectionFailure) -> Response {
+        match failure {
+            // Already a decision-logged 503 with the overload error code and
+            // counter; re-describing it as a circuit-breaker/health failure is
+            // exactly the misdiagnosis this path used to hand operators.
+            PdSelectionFailure::Shed(shed) => shed,
+            PdSelectionFailure::Incompatible(error) => {
+                error!("Failed to select PD pair error={}", error);
+                error::service_unavailable("no_compatible_pd_pair", error)
+            }
+            PdSelectionFailure::QueueFull => prefill_queue_full(),
+            PdSelectionFailure::QueueTimeout => prefill_queue_timeout(),
+            PdSelectionFailure::Unavailable(error) => {
+                error!("Failed to select PD pair error={}", error);
+                // Same code the regular HTTP router and the gRPC routers use
+                // for a leg that is merely down, so a client can key its
+                // retry on one code whatever the transport; the message
+                // still names the leg.
+                error::service_unavailable(
+                    "no_available_workers",
+                    format!("No available servers: {error}"),
+                )
+            }
+        }
+    }
+
+    fn handle_serialization_error(error: impl std::fmt::Display) -> Response {
+        error!("Failed to serialize request error={}", error);
+        error::internal_error("serialization_failed", "Failed to serialize request")
+    }
+
+    fn get_generate_batch_size(req: &GenerateRequest) -> Option<usize> {
+        // GenerateRequest doesn't support batch via arrays, only via input_ids
+        if let Some(InputIds::Batch(batches)) = &req.input_ids {
+            if !batches.is_empty() {
+                return Some(batches.len());
+            }
+        }
+        None
+    }
+
+    fn get_chat_batch_size(req: &ChatCompletionRequest) -> Option<usize> {
+        if let Some(n) = req.n {
+            if n > 1 {
+                return Some(n as usize);
+            }
+        }
+        None
+    }
+
+    fn get_completion_batch_size(req: &CompletionRequest) -> Option<usize> {
+        if let StringOrArray::Array(arr) = &req.prompt {
+            if !arr.is_empty() {
+                return Some(arr.len());
+            }
+        }
+        None
+    }
+
+    // Static key strings to avoid per-request allocations
+    const BOOTSTRAP_HOST_KEY: &'static str = "bootstrap_host";
+    const BOOTSTRAP_PORT_KEY: &'static str = "bootstrap_port";
+    const BOOTSTRAP_ROOM_KEY: &'static str = "bootstrap_room";
+
+    /// The bootstrap rendezvous for one request, generated once so both legs
+    /// carry the same rooms: one value per prompt for a batch, scalars
+    /// otherwise.
+    fn bootstrap_fields(
+        prefill_worker: &dyn Worker,
+        batch_size: Option<usize>,
+    ) -> serde_json::Result<BootstrapFields> {
+        let host = prefill_worker.bootstrap_host();
+        let port = prefill_worker.bootstrap_port();
+        match batch_size {
+            Some(n) => {
+                let rooms: Vec<u64> = (0..n)
+                    .map(|_| super::pd_types::generate_room_id())
+                    .collect();
+                Ok(BootstrapFields {
+                    host: to_raw_value(&vec![host; n])?,
+                    port: to_raw_value(&vec![port; n])?,
+                    room: to_raw_value(&rooms)?,
+                })
+            }
+            None => Ok(BootstrapFields {
+                host: to_raw_value(host)?,
+                port: to_raw_value(&port)?,
+                room: to_raw_value(&super::pd_types::generate_room_id())?,
+            }),
+        }
+    }
+
+    fn inject_bootstrap(body: &mut RawBody<'_>, fields: BootstrapFields) {
+        body.insert(Self::BOOTSTRAP_HOST_KEY, fields.host);
+        body.insert(Self::BOOTSTRAP_PORT_KEY, fields.port);
+        body.insert(Self::BOOTSTRAP_ROOM_KEY, fields.room);
+    }
+
+    fn inject_dp_rank(
+        body: &mut RawBody<'_>,
+        rank: isize,
+        rank_key: &str,
+    ) -> serde_json::Result<()> {
+        body.insert(rank_key, to_raw_value(&rank)?);
+        Ok(())
+    }
+
+    /// The `kv_transfer_params` a prefill response carries, if any. A
+    /// missing field and `null` both mean the engine returned nothing to
+    /// relay. The slice is forwarded as the engine wrote it, so the rest of
+    /// the response is never materialized.
+    fn harvest_kv_transfer_params(prefill_bytes: &[u8]) -> Option<Box<RawValue>> {
+        #[derive(Deserialize)]
+        struct Handoff<'a> {
+            #[serde(borrow)]
+            kv_transfer_params: Option<&'a RawValue>,
+        }
+        serde_json::from_slice::<Handoff>(prefill_bytes)
+            .ok()?
+            .kv_transfer_params
+            .filter(|params| params.get() != "null")
+            .map(ToOwned::to_owned)
+    }
+
+    async fn execute_dual_dispatch<T: Serialize>(
+        &self,
+        headers: Option<&HeaderMap>,
+        original_request: T,
+        routing: RoutingDerivatives,
+        mut context: PDRequestContext<'_>,
+    ) -> Response {
+        let start_time = Instant::now();
+
+        let route = context.route;
+        // Resolve once, here, so every registry, policy and metrics lookup
+        // below is keyed by the canonical model ID. Only `get_by_model`
+        // understands aliases; retry configs, hash rings and policies do not.
+        let canonical_model = self.worker_registry.resolve_model_alias(context.model_id);
+        let model = canonical_model.as_deref().unwrap_or(context.model_id);
+        context.model_id = model;
+        let endpoint = route_to_endpoint(route);
+
+        // Record request start (Layer 2)
+        Metrics::record_router_request(
+            metrics_labels::ROUTER_HTTP,
+            metrics_labels::BACKEND_PD,
+            metrics_labels::CONNECTION_HTTP,
+            model,
+            endpoint,
+            bool_to_static_str(context.is_stream),
+        );
+
+        // Use per-model retry config if set by a worker, otherwise fall back to router default.
+        let per_model_retry_config = self.worker_registry.get_retry_config(model);
+        let retry_config = per_model_retry_config
+            .as_ref()
+            .unwrap_or(&self.retry_config);
+
+        // The lease owns the parsed request and its routing derivatives for
+        // the dispatch phase; its release point encodes the retry policy.
+        let lease = RequestLease::new(
+            original_request,
+            routing,
+            ReleasePoint::from_retry_config(retry_config),
+        );
+
+        let response = if lease.release_point() == ReleasePoint::AfterDispatch {
+            // Retries disabled: one dispatch; the lease frees the parsed
+            // request as soon as its serialized legs exist.
+            let res = self
+                .execute_dual_dispatch_attempt(0, headers, &lease, context)
+                .await;
+            // Mirror the retry executor's exhaustion accounting for a
+            // retryable response that gets no retry.
+            if Self::should_retry_pd_response(&res) {
+                Metrics::record_worker_retries_exhausted(metrics_labels::WORKER_PREFILL, endpoint);
+                Metrics::record_worker_retries_exhausted(metrics_labels::WORKER_DECODE, endpoint);
+            }
+            res
+        } else {
+            // The lease keeps the request alive for replay until the retry
+            // window closes (first non-retryable response).
+            let lease = &lease;
+            RetryExecutor::execute_response_with_retry(
+                retry_config,
+                {
+                    move |attempt: u32| {
+                        let context = context.clone();
+                        async move {
+                            self.execute_dual_dispatch_attempt(attempt, headers, lease, context)
+                                .await
+                        }
+                    }
+                },
+                |res, _attempt| Self::should_retry_pd_response(res),
+                |delay, attempt| {
+                    // Layer 3 worker metrics (PD mode uses both prefill and decode workers)
+                    Metrics::record_worker_retry(metrics_labels::WORKER_PREFILL, endpoint);
+                    Metrics::record_worker_retry(metrics_labels::WORKER_DECODE, endpoint);
+                    Metrics::record_worker_retry_backoff(attempt, delay);
+                },
+                || {
+                    Metrics::record_worker_retries_exhausted(
+                        metrics_labels::WORKER_PREFILL,
+                        endpoint,
+                    );
+                    Metrics::record_worker_retries_exhausted(
+                        metrics_labels::WORKER_DECODE,
+                        endpoint,
+                    );
+                },
+            )
+            .await
+        };
+
+        // Record Layer 2 metrics
+        let duration = start_time.elapsed();
+        if response.status().is_success() {
+            Metrics::record_router_duration(
+                metrics_labels::ROUTER_HTTP,
+                metrics_labels::BACKEND_PD,
+                metrics_labels::CONNECTION_HTTP,
+                model,
+                endpoint,
+                duration,
+            );
+        } else if !is_retryable_response(&response) {
+            Metrics::record_router_error(
+                metrics_labels::ROUTER_HTTP,
+                metrics_labels::BACKEND_PD,
+                metrics_labels::CONNECTION_HTTP,
+                model,
+                endpoint,
+                error_type_from_status(response.status()),
+            );
+        }
+
+        response
+    }
+
+    /// One PD dispatch attempt: select the pair, lease-serialize the
+    /// per-leg bodies, dispatch, and record per-attempt worker outcomes.
+    async fn execute_dual_dispatch_attempt<T: Serialize>(
+        &self,
+        attempt: u32,
+        headers: Option<&HeaderMap>,
+        lease: &RequestLease<T>,
+        context: PDRequestContext<'_>,
+    ) -> Response {
+        // Admission may queue the request, so the selection inputs are copied
+        // out of the lease's synchronous view first.
+        let (text, tokens, rid_key, cache_namespace) = lease.with_view(|view| {
+            (
+                view.text.map(str::to_string),
+                view.tokens.map(Vec::from),
+                view.rid_key.map(str::to_string),
+                view.cache_namespace,
+            )
+        });
+        let sticky_key = self.policy_registry.sticky_key(headers, rid_key.as_deref());
+        let selected = self
+            .select_pd_pair_with_admission(
+                context.model_id,
+                PlacementInputs {
+                    text: text.as_deref(),
+                    tokens: tokens.as_deref(),
+                    headers: context.headers.as_ref(),
+                    rid_key: rid_key.as_deref(),
+                    cache_namespace,
+                    candidate_filter: None,
+                },
+                sticky_key,
+            )
+            .await;
+        let ((prefill, decode), guards) = match selected {
+            Ok(admitted) => admitted,
+            Err(e) => {
+                return Self::handle_server_selection_error(*e);
+            }
+        };
+
+        debug!(
+            "PD retry attempt {} using prefill={} decode={}",
+            attempt,
+            prefill.url(),
+            decode.url()
+        );
+
+        // Dispatch-time re-check of both legs, the same one the regular HTTP
+        // and gRPC paths take just before their load guards.
+        let shedding = self.worker_registry.overload_shed_enabled();
+        if let Some(shed) =
+            overload::shed_if_worker_overloaded(prefill.as_ref(), context.model_id, shedding)
+                .or_else(|| {
+                    overload::shed_if_worker_overloaded(decode.as_ref(), context.model_id, shedding)
+                })
+        {
+            return shed;
+        }
+
+        let raw_body_len = header_utils::content_length(headers);
+
+        // A MoRI-IO decode engine never recomputes the prompt, so a MoRI-IO
+        // decode leg alone takes the checked MoRI-IO path, whatever the prefill.
+        if prefill.metadata().spec.runtime_type == RuntimeType::Vllm
+            || is_moriio_worker(decode.as_ref())
+        {
+            // vLLM PD has no bootstrap rendezvous: the prefill leg carries
+            // connector params and the decode leg the KV handoff, which only
+            // a MoRI-IO WRITE pair can mint up front (concurrent dispatch).
+            let mode = if is_moriio_worker(decode.as_ref()) {
+                KvConnectorMode::MoriIo
+            } else {
+                connector_mode_for_worker(prefill.as_ref())
+            };
+            let moriio_endpoints = match mode {
+                KvConnectorMode::MoriIo => {
+                    match Self::moriio_pair(prefill.as_ref(), decode.as_ref()) {
+                        Ok(endpoints) => Some(endpoints),
+                        Err(response) => return *response,
+                    }
+                }
+                _ => None,
+            };
+            let moriio_decode = moriio_endpoints.as_ref().map(|(_, decode)| decode);
+            let dp_rank = moriio_decode.and_then(|decode| self.moriio_dp_rank(decode));
+            // In WRITE mode the decode engine needs nothing from the prefill
+            // response, so a decode worker can opt into sending both legs at
+            // once.
+            let concurrent_write = moriio_decode.is_some_and(|decode| {
+                decode.transfer == MoriIoTransfer::Write && decode.concurrent_write
+            });
+            let transfer_id = match &mode {
+                KvConnectorMode::Mooncake {
+                    engine_id: Some(_), ..
+                } => Some(format!("xfer-{}", uuid::Uuid::now_v7())),
+                // vLLM's MoRIIOConstants.TRANSFER_PREFIX, so the id reads the
+                // same in gateway and engine logs.
+                KvConnectorMode::MoriIo => Some(format!("tx-{}", uuid::Uuid::now_v7().simple())),
+                _ => None,
+            };
+            let legs =
+                lease.serialize_legs_with(|view| -> Result<(Vec<u8>, Vec<u8>), Box<Response>> {
+                    let serialization_error =
+                        |e: serde_json::Error| Box::new(Self::handle_serialization_error(e));
+                    let bytes = serialize_json_sized(view.request, raw_body_len)
+                        .map_err(serialization_error)?;
+                    let mut body = RawBody::parse(&bytes).map_err(serialization_error)?;
+                    body.set_model(to_raw_value(context.model_id).map_err(serialization_error)?);
+
+                    // The KV handoff is single-consumer: with n>1 each fan-out
+                    // child on decode would pull, and the first completion
+                    // frees the prefill blocks under its siblings.
+                    let relay = Self::sampling_n(&body) <= 1;
+                    if mode == KvConnectorMode::MoriIo {
+                        if let Some(refusal) = Self::moriio_refusal(&context, headers, &body) {
+                            return Err(refusal);
+                        }
+                    }
+                    let mut prefill_body = body.clone();
+                    Self::sanitize_prefill_for_kv_handoff(&mut prefill_body, context.route)
+                        .map_err(serialization_error)?;
+                    if mode == KvConnectorMode::MoriIo {
+                        // The connector hands KV over only when the prefill
+                        // stops at its one-token cap. That token is discarded,
+                        // so an EOS or stop match must not end the leg first.
+                        prefill_body.insert(
+                            "ignore_eos",
+                            to_raw_value(&true).map_err(serialization_error)?,
+                        );
+                        prefill_body.remove("stop");
+                        prefill_body.remove("stop_token_ids");
+                    }
+                    if relay {
+                        let params = match (&mode, &transfer_id, moriio_decode) {
+                            (KvConnectorMode::Nixl, _, _) => {
+                                RawValue::from_string(NIXL_PREFILL_KV_PARAMS.to_owned()).ok()
+                            }
+                            (KvConnectorMode::Mooncake { .. }, Some(id), _) => {
+                                RawValue::from_string(mooncake_prefill_params(id)).ok()
+                            }
+                            (KvConnectorMode::MoriIo, Some(id), Some(decode)) => {
+                                RawValue::from_string(moriio_prefill_params(id, decode, dp_rank))
+                                    .ok()
+                            }
+                            _ => None,
+                        };
+                        if let Some(params) = params {
+                            prefill_body.insert("kv_transfer_params", params);
+                        }
+                    }
+                    if let (true, Some(id), Some((prefill_endpoint, _))) =
+                        (concurrent_write, &transfer_id, &moriio_endpoints)
+                    {
+                        body.insert(
+                            "kv_transfer_params",
+                            RawValue::from_string(moriio_decode_params(
+                                id,
+                                prefill_endpoint,
+                                dp_rank,
+                            ))
+                            .map_err(serialization_error)?,
+                        );
+                    }
+
+                    let prefill_bytes = prefill_body
+                        .to_bytes(raw_body_len)
+                        .map_err(serialization_error)?;
+                    // The decode leg is the request as serialized unless the
+                    // model id changed.
+                    let decode_bytes = if body.mutated() {
+                        body.to_bytes(raw_body_len).map_err(serialization_error)?
+                    } else {
+                        bytes
+                    };
+                    Ok((prefill_bytes, decode_bytes))
+                });
+            let (prefill_body, decode_body) = match legs {
+                Ok(pair) => pair,
+                Err(response) => return *response,
+            };
+            if let (Some(endpoint), Some(id)) = (moriio_decode, &transfer_id) {
+                debug!(
+                    "vLLM PD (MoRI-IO {:?}, {} legs): transfer_id={id} prefill={} decode={} \
+                     dp_rank={dp_rank:?}",
+                    endpoint.transfer,
+                    if concurrent_write {
+                        "concurrent"
+                    } else {
+                        "sequential"
+                    },
+                    prefill.url(),
+                    decode.url()
+                );
+            }
+            lease.release_dispatch();
+
+            if let (true, Some((prefill_endpoint, _))) = (concurrent_write, &moriio_endpoints) {
+                return self
+                    .execute_moriio_concurrent_write(
+                        headers,
+                        (prefill_body, decode_body),
+                        transfer_id,
+                        dp_rank,
+                        prefill_endpoint,
+                        context,
+                        Arc::clone(&prefill),
+                        Arc::clone(&decode),
+                        guards,
+                    )
+                    .await;
+            }
+
+            // Outcome accounting happens per-leg inside the sequential path:
+            // a prefill-only failure must not feed the decode worker's
+            // circuit breaker (the decode leg was never contacted).
+            return self
+                .execute_sequential_dispatch_internal(
+                    headers,
+                    (prefill_body, decode_body),
+                    mode,
+                    transfer_id,
+                    dp_rank,
+                    context,
+                    Arc::clone(&prefill),
+                    Arc::clone(&decode),
+                    guards,
+                )
+                .await;
+        }
+
+        let legs = lease.serialize_legs_with(|view| -> Result<(Vec<u8>, Vec<u8>), Box<Response>> {
+            let serialization_error =
+                |e: serde_json::Error| Box::new(Self::handle_serialization_error(e));
+            let bytes =
+                serialize_json_sized(view.request, raw_body_len).map_err(serialization_error)?;
+            // Only a non-object body fails to parse, the shape the bootstrap
+            // injection has always refused.
+            let mut body = RawBody::parse(&bytes).map_err(|e| {
+                Metrics::record_pd_bootstrap_failure();
+                serialization_error(e)
+            })?;
+            // The prefill and decode workers only know the canonical name, so
+            // forward that, not the alias the client sent.
+            body.set_model(to_raw_value(context.model_id).map_err(serialization_error)?);
+            let bootstrap = Self::bootstrap_fields(prefill.as_ref(), context.batch_size)
+                .map_err(serialization_error)?;
+            Self::inject_bootstrap(&mut body, bootstrap);
+
+            let mut prefill_body = body.clone();
+            let mut decode_body = body;
+
+            let mut prefill_rank = prefill.dp_rank().map(|rank| rank as isize);
+            let mut decode_rank = decode.dp_rank().map(|rank| rank as isize);
+
+            let dp_rank_policy_opt = self.policy_registry.get_dp_rank_policy();
+            if let Some(dp_rank_policy) = dp_rank_policy_opt.as_ref() {
+                let estimated_cost: isize = match (view.tokens, view.text) {
+                    (Some(tokens), _) => (tokens.len() as isize).max(1),
+                    (None, Some(text)) => {
+                        // Calculate token count using a simple heuristic
+                        // In a real implementation, we would use the tokenizer
+                        // For now, use a simple words-to-tokens ratio
+                        let word_count = text.split_whitespace().count();
+                        // Assume average 1.3 tokens per word
+                        let token_count = (word_count as f64 * 1.3).ceil() as isize;
+                        token_count.max(1)
+                    }
+                    (None, None) => 1, // Use at least 1 to avoid no-op
+                };
+                let policy_prefill_rank =
+                    dp_rank_policy.select_dp_rank(prefill.as_ref(), estimated_cost);
+                let policy_decode_rank =
+                    dp_rank_policy.select_dp_rank(decode.as_ref(), estimated_cost);
+                if let Some(rank) = policy_prefill_rank {
+                    prefill_rank = Some(rank);
+                }
+                if let Some(rank) = policy_decode_rank {
+                    decode_rank = Some(rank);
+                }
+            }
+
+            if let Some(p_rank) = prefill_rank {
+                Self::inject_dp_rank(&mut prefill_body, p_rank, "routed_dp_rank")
+                    .map_err(serialization_error)?;
+                Self::inject_dp_rank(&mut decode_body, p_rank, "disagg_prefill_dp_rank")
+                    .map_err(serialization_error)?;
+            }
+            if let Some(d_rank) = decode_rank {
+                Self::inject_dp_rank(&mut decode_body, d_rank, "routed_dp_rank")
+                    .map_err(serialization_error)?;
+            }
+            if prefill_rank.is_some() || decode_rank.is_some() {
+                debug!(
+                    "PD selected DP ranks prefill={:?} decode={:?}",
+                    prefill_rank, decode_rank
+                );
+            }
+
+            Ok((
+                prefill_body
+                    .to_bytes(raw_body_len)
+                    .map_err(serialization_error)?,
+                decode_body
+                    .to_bytes(raw_body_len)
+                    .map_err(serialization_error)?,
+            ))
+        });
+        let (prefill_body, decode_body) = match legs {
+            Ok(pair) => pair,
+            Err(response) => return *response,
+        };
+        // The serialized legs are all dispatch needs; the lease frees the
+        // parsed request and its routing derivatives now when retries are
+        // disabled.
+        lease.release_dispatch();
+
+        let mut prefill_outcome = PrefillOutcome::FromStatus;
+        let response = self
+            .execute_dual_dispatch_internal(
+                headers,
+                (prefill_body, decode_body),
+                context,
+                Arc::clone(&prefill),
+                Arc::clone(&decode),
+                guards,
+                &mut prefill_outcome,
+            )
+            .await;
+        Self::record_attempt_outcomes(
+            prefill.as_ref(),
+            decode.as_ref(),
+            response.status(),
+            prefill_outcome,
+        );
+        response
+    }
+
+    /// Record an attempt's outcome on both legs. On the early-commit path the
+    /// drain records the prefill's once its body is known: the attempt's
+    /// status is the decode's there, and recording it on the prefill would
+    /// reset the failures the drain counts.
+    fn record_attempt_outcomes(
+        prefill: &dyn Worker,
+        decode: &dyn Worker,
+        status: StatusCode,
+        prefill_outcome: PrefillOutcome,
+    ) {
+        let attempt_records_prefill = prefill_outcome == PrefillOutcome::FromStatus;
+        if attempt_records_prefill {
+            prefill.record_outcome(status.as_u16());
+        }
+        decode.record_outcome(status.as_u16());
+
+        // Record worker errors for server errors (5xx)
+        if status.is_server_error() {
+            let error_type = error_type_from_status(status);
+            if attempt_records_prefill {
+                Metrics::record_worker_error(
+                    metrics_labels::WORKER_PREFILL,
+                    metrics_labels::CONNECTION_HTTP,
+                    error_type,
+                );
+            }
+            Metrics::record_worker_error(
+                metrics_labels::WORKER_DECODE,
+                metrics_labels::CONNECTION_HTTP,
+                error_type,
+            );
+        }
+    }
+
+    async fn handle_decode_error_response(
+        &self,
+        res: reqwest::Response,
+        context: &PDRequestContext<'_>,
+        decode: Arc<dyn Worker>,
+        decode_guard: WorkerLoadGuard,
+    ) -> Response {
+        let status = res.status();
+
+        if context.is_stream {
+            // Handle streaming error response
+            let response_headers = header_utils::preserve_response_headers(res.headers());
+            let error_payload = match res.bytes().await {
+                Ok(error_body) => {
+                    if let Ok(error_json) = serde_json::from_slice::<Value>(&error_body) {
+                        json!({ "message": error_json, "status": status.as_u16() })
+                    } else {
+                        json!({ "message": String::from_utf8_lossy(&error_body).to_string(), "status": status.as_u16() })
+                    }
+                }
+                Err(e) => {
+                    json!({ "message": format!("Decode server error: {}", e), "status": status.as_u16() })
+                }
+            };
+
+            let sse_data = format!(
+                "data: {}\n\n",
+                serde_json::to_string(&json!({ "error": error_payload })).unwrap_or_default()
+            );
+            let error_stream = tokio_stream::once(Ok(Bytes::from(sse_data)));
+
+            let decode_url = decode.url().to_string();
+            self.create_streaming_response(
+                error_stream,
+                status,
+                None,
+                context.return_logprob,
+                Some(decode_url),
+                Some(response_headers),
+                decode_guard,
+            )
+        } else {
+            // Handle non-streaming error response
+            match res.bytes().await {
+                Ok(error_body) => {
+                    // Try to parse error message from body, fallback to status-based error
+                    let error_message = if let Ok(error_json) =
+                        serde_json::from_slice::<Value>(&error_body)
+                    {
+                        if let Some(msg) = error_json
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(|m| m.as_str())
+                        {
+                            msg.to_string()
+                        } else if let Some(msg) = error_json.get("message").and_then(|m| m.as_str())
+                        {
+                            msg.to_string()
+                        } else {
+                            String::from_utf8_lossy(&error_body).to_string()
+                        }
+                    } else {
+                        String::from_utf8_lossy(&error_body).to_string()
+                    };
+
+                    let status_code = StatusCode::from_u16(status.as_u16())
+                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                    match status_code {
+                        StatusCode::BAD_REQUEST => {
+                            error::bad_request("decode_bad_request", error_message)
+                        }
+                        StatusCode::NOT_FOUND => {
+                            error::not_found("decode_not_found", error_message)
+                        }
+                        StatusCode::INTERNAL_SERVER_ERROR => {
+                            error::internal_error("decode_internal_error", error_message)
+                        }
+                        StatusCode::SERVICE_UNAVAILABLE => {
+                            error::service_unavailable("decode_unavailable", error_message)
+                        }
+                        StatusCode::BAD_GATEWAY => {
+                            error::bad_gateway("decode_bad_gateway", error_message)
+                        }
+                        _ => error::internal_error("decode_error", error_message),
+                    }
+                }
+                Err(e) => {
+                    let error_message = format!("Decode server error: {e}");
+                    let status_code = StatusCode::from_u16(status.as_u16())
+                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                    match status_code {
+                        StatusCode::BAD_REQUEST => {
+                            error::bad_request("decode_read_failed", error_message)
+                        }
+                        StatusCode::NOT_FOUND => {
+                            error::not_found("decode_read_failed", error_message)
+                        }
+                        StatusCode::INTERNAL_SERVER_ERROR => {
+                            error::internal_error("decode_read_failed", error_message)
+                        }
+                        StatusCode::SERVICE_UNAVAILABLE => {
+                            error::service_unavailable("decode_read_failed", error_message)
+                        }
+                        StatusCode::BAD_GATEWAY => {
+                            error::bad_gateway("decode_read_failed", error_message)
+                        }
+                        _ => error::internal_error("decode_read_failed", error_message),
+                    }
+                }
+            }
+        }
+    }
+
+    // Internal method that performs the actual dual dispatch (without retry logic)
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one attempt carries both legs, their guards and who records the prefill"
+    )]
+    async fn execute_dual_dispatch_internal(
+        &self,
+        headers: Option<&HeaderMap>,
+        leg_bodies: (Bytes, Bytes),
+        context: PDRequestContext<'_>,
+        prefill: Arc<dyn Worker>,
+        decode: Arc<dyn Worker>,
+        guards: PdLoadGuards,
+        prefill_outcome: &mut PrefillOutcome,
+    ) -> Response {
+        let (prefill_body, decode_body) = leg_bodies;
+        let PdLoadGuards {
+            prefill: prefill_guard,
+            decode: decode_guard,
+        } = guards;
+
+        let mut headers_with_trace = headers.cloned().unwrap_or_default();
+        inject_trace_context_http(&mut headers_with_trace);
+        let headers = Some(&headers_with_trace);
+
+        // Build both requests
+        let prefill_request = self.build_post_with_headers(
+            prefill.as_ref(),
+            context.route,
+            prefill_body,
+            headers,
+            false,
+        );
+        let decode_request = self.build_post_with_headers(
+            decode.as_ref(),
+            context.route,
+            decode_body,
+            headers,
+            false,
+        );
+
+        // Send both requests concurrently and wait for both
+        // Note: Using borrowed references avoids heap allocation
+        events::RequestPDSentEvent {
+            prefill_url: prefill.url(),
+            decode_url: decode.url(),
+        }
+        .emit();
+
+        // Send both requests concurrently. Use try_join so that if either side
+        // hits a transport error, the other is cancelled immediately — otherwise
+        // the surviving request hangs waiting for a PD bootstrap that will never
+        // come (see #831).
+        // Drain Prefill and release its slot inside its own future. A
+        // non-streaming Decode may not send its head until generation ends.
+        enum DispatchError {
+            Transport(reqwest::Error),
+            Prefill(Response),
+            Decode(reqwest::Response),
+        }
+        enum PrefillResult {
+            Buffered(Option<Bytes>),
+            Draining(tokio_util::task::AbortOnDropHandle<()>),
+        }
+        let runtime = prefill.metadata().spec.runtime_type.as_str();
+        let dispatch_start = Instant::now();
+        let prefill_fut = async {
+            let resp = send_with_stale_conn_retry(prefill_request)
+                .await
+                .map_err(DispatchError::Transport)?;
+            if context.is_stream && !context.return_logprob && resp.status().is_success() {
+                let prefill = Arc::clone(&prefill);
+                let model_id = context.model_id.to_string();
+                // The drain owns both the permit and the outcome. It may finish
+                // before Decode sends headers; neither waits for the other.
+                *prefill_outcome = PrefillOutcome::Drained;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "drains a prefill body concurrently with Decode; aborted before client commitment and detached after it"
+                )]
+                let drain = tokio::spawn(async move {
+                    let _prefill_guard = prefill_guard;
+                    let mut chunks = resp.bytes_stream();
+                    let mut drained = StatusCode::OK;
+                    while let Some(chunk) = chunks.next().await {
+                        if let Err(e) = chunk {
+                            warn!("Error consuming prefill response: {e}");
+                            drained = StatusCode::BAD_GATEWAY;
+                            break;
+                        }
+                    }
+                    prefill.record_outcome(drained.as_u16());
+                    if drained.is_server_error() {
+                        Metrics::record_worker_error(
+                            metrics_labels::WORKER_PREFILL,
+                            metrics_labels::CONNECTION_HTTP,
+                            error_type_from_status(drained),
+                        );
+                    }
+                    Metrics::record_pd_prefill_duration(
+                        metrics_labels::BACKEND_PD,
+                        &model_id,
+                        runtime,
+                        dispatch_start.elapsed(),
+                    );
+                });
+                // A Decode error or cancellation before both heads arrive
+                // cancels the drain too, releasing its admission permit.
+                return Ok(PrefillResult::Draining(
+                    tokio_util::task::AbortOnDropHandle::new(drain),
+                ));
+            }
+            let result = self
+                .process_prefill_response(resp, prefill.url(), context.return_logprob)
+                .await;
+            drop(prefill_guard);
+            let (_, body) = result.map_err(DispatchError::Prefill)?;
+            Metrics::record_pd_prefill_duration(
+                metrics_labels::BACKEND_PD,
+                context.model_id,
+                runtime,
+                dispatch_start.elapsed(),
+            );
+            Ok(PrefillResult::Buffered(body))
+        };
+        let decode_fut = async {
+            let resp = send_with_stale_conn_retry(decode_request)
+                .await
+                .map_err(DispatchError::Transport)?;
+            if !resp.status().is_success() {
+                return Err(DispatchError::Decode(resp));
+            }
+            Ok((dispatch_start.elapsed(), resp))
+        };
+        let pd_result = tokio::try_join!(prefill_fut, decode_fut);
+
+        events::RequestReceivedEvent {}.emit();
+
+        let (prefill_body, (decode_head_elapsed, decode_response)) = match pd_result {
+            Ok(pair) => pair,
+            Err(DispatchError::Transport(e)) => {
+                error!("PD request transport error, both sides aborted: {e}");
+                // Don't record_outcome here — the caller (execute_dual_dispatch)
+                // records outcomes from the response status after we return.
+                return error::bad_gateway(
+                    "PD disaggregation request failed",
+                    format!("Transport error: {e}"),
+                );
+            }
+            Err(DispatchError::Prefill(response)) => return response,
+            Err(DispatchError::Decode(response)) => {
+                error!(
+                    "Decode server returned error status decode_url={} status={}",
+                    decode.url(),
+                    response.status()
+                );
+                return self
+                    .handle_decode_error_response(response, &context, decode, decode_guard)
+                    .await;
+            }
+        };
+
+        // Process decode response
+        let status = StatusCode::from_u16(decode_response.status().as_u16())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        debug!("Decode response status: {}", status);
+
+        // Honest PD TTFT: dispatch to the decode response head — the first
+        // user-visible decode output, since the gateway forwards the decode body
+        // unbuffered. Complements the decode-only `smg_router_ttft_seconds`,
+        // which PD never narrows to a single leg.
+        Metrics::record_pd_ttft(
+            metrics_labels::BACKEND_PD,
+            context.model_id,
+            runtime,
+            decode_head_elapsed,
+        );
+
+        let prefill_body = match prefill_body {
+            PrefillResult::Buffered(body) => body,
+            PrefillResult::Draining(drain) => {
+                // Both response heads succeeded. Keep draining after a client
+                // disconnect, preserving the upstream KV-transfer behavior.
+                drop(drain.detach());
+                None
+            }
+        };
+        self.forward_decode_body(
+            decode_response,
+            status,
+            &context,
+            decode,
+            decode_guard,
+            prefill_body,
+        )
+        .await
+    }
+
+    /// The request's fan-out factor, read from the serialized body.
+    fn sampling_n(body: &RawBody<'_>) -> u64 {
+        body.get("n")
+            .and_then(|n| serde_json::from_str::<u64>(n.get()).ok())
+            .unwrap_or(1)
+    }
+
+    /// Sanitize the prefill leg for a KV handoff: the prefill engine computes
+    /// KV for the prompt and must produce (at most) one token, unstreamed.
+    /// The output-cap key is per-endpoint.
+    fn sanitize_prefill_for_kv_handoff(
+        body: &mut RawBody<'_>,
+        route: &str,
+    ) -> serde_json::Result<()> {
+        let one = || to_raw_value(&1);
+        body.insert("stream", to_raw_value(&false)?);
+        // stream_options without stream=true is rejected by strict engines.
+        body.remove("stream_options");
+        if body.contains("n") {
+            body.insert("n", one()?);
+        }
+        // A min_tokens floor would force decode-phase work onto the prefill leg.
+        body.remove("min_tokens");
+        match route {
+            // The engine rejects requests carrying both cap spellings, so
+            // overwrite the one the client used.
+            "/v1/chat/completions" if body.contains("max_completion_tokens") => {
+                body.insert("max_completion_tokens", one()?);
+                body.remove("max_tokens");
+            }
+            "/v1/responses" => body.insert("max_output_tokens", one()?),
+            _ => body.insert("max_tokens", one()?),
+        }
+        Ok(())
+    }
+
+    /// MoRI-IO pair preconditions, checked before either leg is contacted:
+    /// both workers are MoRIIOConnector workers in one transfer mode, and a
+    /// WRITE producer can reach the decode side channel it is told to push to
+    /// (and, under concurrent dispatch, the decode engine the prefill's).
+    /// Returns the (prefill, decode) endpoints the legs are tagged with.
+    fn moriio_pair(
+        prefill: &dyn Worker,
+        decode: &dyn Worker,
+    ) -> Result<(MoriIoEndpoint, MoriIoEndpoint), Box<Response>> {
+        let misconfigured = |reason: String| {
+            Metrics::record_pd_kv_transfer_failure();
+            warn!("vLLM PD (MoRI-IO) over HTTP: {reason}");
+            Box::new(error::service_unavailable(
+                "moriio_pair_misconfigured",
+                "the selected prefill/decode pair is not configured for MoRI-IO",
+            ))
+        };
+        let prefill_endpoint = moriio_endpoint(prefill).map_err(misconfigured)?;
+        let decode_endpoint = moriio_endpoint(decode).map_err(misconfigured)?;
+        if prefill_endpoint.transfer != decode_endpoint.transfer {
+            return Err(misconfigured(format!(
+                "prefill {} runs {:?} but decode {} runs {:?}",
+                prefill.url(),
+                prefill_endpoint.transfer,
+                decode.url(),
+                decode_endpoint.transfer
+            )));
+        }
+        if decode_endpoint.transfer == MoriIoTransfer::Write {
+            if let Some(reason) = moriio_write_target_error(&prefill_endpoint, &decode_endpoint) {
+                return Err(misconfigured(reason));
+            }
+        }
+        if let Some(reason) = moriio_dp_mismatch_error(&prefill_endpoint, &decode_endpoint) {
+            return Err(misconfigured(reason));
+        }
+        Ok((prefill_endpoint, decode_endpoint))
+    }
+
+    /// The data-parallel rank both legs of the next request on a MoRI-IO
+    /// pair go to, if its engines run more than one.
+    fn moriio_dp_rank(&self, decode: &MoriIoEndpoint) -> Option<usize> {
+        (decode.dp_size > 1)
+            .then(|| self.moriio_dp_turn.fetch_add(1, Ordering::Relaxed) % decode.dp_size)
+    }
+
+    /// Requests one MoRI-IO handoff cannot serve, refused before either leg
+    /// is contacted.
+    fn moriio_refusal(
+        context: &PDRequestContext<'_>,
+        headers: Option<&HeaderMap>,
+        body: &RawBody<'_>,
+    ) -> Option<Box<Response>> {
+        if !matches!(context.route, "/v1/chat/completions" | "/v1/completions") {
+            return Some(Box::new(error::not_implemented(
+                "moriio_route_unsupported",
+                format!(
+                    "MoRI-IO PD serves /v1/chat/completions and /v1/completions, not {}",
+                    context.route
+                ),
+            )));
+        }
+        // Every n>1 child or batched prompt would claim the one prefill's KV,
+        // and beam search builds sampling params without the handoff.
+        let is_true = |key: &str| {
+            body.get(key)
+                .is_some_and(|v| serde_json::from_str::<bool>(v.get()).unwrap_or(false))
+        };
+        let embeds_batch = body
+            .get("prompt_embeds")
+            .and_then(|v| serde_json::from_str::<Vec<serde::de::IgnoredAny>>(v.get()).ok())
+            .is_some_and(|embeds| embeds.len() > 1);
+        if Self::sampling_n(body) > 1
+            || context.batch_size.is_some_and(|n| n > 1)
+            || embeds_batch
+            || is_true("use_beam_search")
+        {
+            return Some(Box::new(error::bad_request(
+                "moriio_fanout_unsupported",
+                "n>1, batched prompts and beam search cannot share one MoRI-IO KV handoff",
+            )));
+        }
+        // The connector prefers peer addresses parsed from the request id,
+        // which vLLM takes from X-Request-Id or else the body's request_id.
+        let header_ids = headers.into_iter().flat_map(|h| {
+            h.get_all("x-request-id")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+        });
+        let body_id = body
+            .get("request_id")
+            .and_then(|v| serde_json::from_str::<String>(v.get()).ok());
+        if header_ids
+            .chain(body_id.as_deref())
+            .any(carries_moriio_peer_markers)
+        {
+            return Some(Box::new(error::bad_request(
+                "moriio_request_id_reserved",
+                "a request id must not contain MoRI-IO peer-address markers",
+            )));
+        }
+        None
+    }
+
+    /// vLLM PD over HTTP: send the tagged prefill leg, wait for it, harvest
+    /// (or synthesize) the KV handoff params, then dispatch the decode leg
+    /// carrying them. Mirrors the gRPC pipeline's `execute_sequential_pd`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors execute_dual_dispatch_internal's dispatch surface"
+    )]
+    async fn execute_sequential_dispatch_internal(
+        &self,
+        headers: Option<&HeaderMap>,
+        leg_bodies: (Bytes, Bytes),
+        mode: KvConnectorMode,
+        transfer_id: Option<String>,
+        dp_rank: Option<usize>,
+        context: PDRequestContext<'_>,
+        prefill: Arc<dyn Worker>,
+        decode: Arc<dyn Worker>,
+        guards: PdLoadGuards,
+    ) -> Response {
+        let (prefill_body, decode_body) = leg_bodies;
+        let PdLoadGuards {
+            prefill: prefill_guard,
+            decode: decode_guard,
+        } = guards;
+
+        let mut headers_with_trace = headers.cloned().unwrap_or_default();
+        inject_trace_context_http(&mut headers_with_trace);
+        let headers = Some(&headers_with_trace);
+        let runtime = prefill.metadata().spec.runtime_type.as_str();
+
+        let decode_leg = match RawBody::parse(&decode_body) {
+            Ok(body) => body,
+            Err(e) => return Self::handle_serialization_error(e),
+        };
+        // The KV handoff is single-consumer, so an n>1 fan-out cannot use it —
+        // and without the handoff a prefill leg is pure wasted GPU work plus
+        // serial latency. Skip prefill entirely and let decode own the prompt.
+        let relay = Self::sampling_n(&decode_leg) <= 1;
+        Metrics::record_pd_kv_connector_mode(mode.metrics_label());
+
+        let dispatch_start = Instant::now();
+        let harvested = if relay {
+            events::RequestPDSentEvent {
+                prefill_url: prefill.url(),
+                decode_url: decode.url(),
+            }
+            .emit();
+
+            let prefill_request = Self::pin_dp_rank(
+                self.build_post_with_headers(
+                    prefill.as_ref(),
+                    context.route,
+                    prefill_body,
+                    headers,
+                    false,
+                ),
+                dp_rank,
+            );
+            let prefill_response = match send_with_stale_conn_retry(prefill_request).await {
+                Ok(response) => response,
+                Err(e) => {
+                    error!("PD prefill transport error: {e}");
+                    Self::record_sequential_leg(
+                        prefill.as_ref(),
+                        metrics_labels::WORKER_PREFILL,
+                        StatusCode::BAD_GATEWAY,
+                    );
+                    return error::bad_gateway(
+                        "prefill_request_failed",
+                        format!("Prefill transport error: {e}"),
+                    );
+                }
+            };
+            let prefill_status = StatusCode::from_u16(prefill_response.status().as_u16())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            if !prefill_status.is_success() {
+                error!(
+                    "Prefill server returned error status prefill_url={} status={}",
+                    prefill.url(),
+                    prefill_status
+                );
+                Self::record_sequential_leg(
+                    prefill.as_ref(),
+                    metrics_labels::WORKER_PREFILL,
+                    prefill_status,
+                );
+                return Self::prefill_error_response(prefill_status, prefill_response).await;
+            }
+            let prefill_bytes = match prefill_response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    error!("Failed to read prefill response: {e}");
+                    Self::record_sequential_leg(
+                        prefill.as_ref(),
+                        metrics_labels::WORKER_PREFILL,
+                        StatusCode::BAD_GATEWAY,
+                    );
+                    return error::bad_gateway(
+                        "prefill_read_failed",
+                        format!("Failed to read prefill response: {e}"),
+                    );
+                }
+            };
+            Self::record_sequential_leg(
+                prefill.as_ref(),
+                metrics_labels::WORKER_PREFILL,
+                prefill_status,
+            );
+            Metrics::record_pd_prefill_duration(
+                metrics_labels::BACKEND_PD,
+                context.model_id,
+                runtime,
+                dispatch_start.elapsed(),
+            );
+
+            // Harvest the handoff params the prefill engine returned (NIXL and
+            // opportunistic passthrough; Mooncake returns nothing and is minted).
+            Self::harvest_kv_transfer_params(&prefill_bytes)
+        } else {
+            debug!(
+                "vLLM PD over HTTP: n>1 fan-out cannot consume a KV handoff; \
+                 dispatching to decode only"
+            );
+            None
+        };
+        drop(prefill_guard);
+        if mode == KvConnectorMode::MoriIo {
+            let checked = match (&harvested, transfer_id.as_deref()) {
+                (Some(handoff), Some(id)) => validate_moriio_handoff(handoff, id, dp_rank),
+                _ => Err("prefill returned no kv_transfer_params".to_string()),
+            };
+            if let Err(reason) = checked {
+                Metrics::record_pd_kv_transfer_failure();
+                error!(
+                    "vLLM PD (MoRI-IO) over HTTP: {reason}; not dispatching a decode leg \
+                     that would run without its KV"
+                );
+                return error::bad_gateway(
+                    "moriio_handoff_invalid",
+                    "MoRI-IO prefill returned no usable KV handoff",
+                );
+            }
+        }
+        let decode_params = match (&mode, harvested) {
+            // Modern Mooncake: synthesized params under the minted transfer_id
+            (
+                KvConnectorMode::Mooncake {
+                    host,
+                    port,
+                    engine_id: Some(engine_id),
+                },
+                _,
+            ) if relay && transfer_id.is_some() => {
+                let id = transfer_id.as_deref().unwrap_or_default();
+                RawValue::from_string(mooncake_decode_params(id, engine_id, host, *port)).ok()
+            }
+            (KvConnectorMode::Mooncake { .. }, _) => {
+                // Legacy typed host/port injection is a sidecar-proto shape
+                // with no HTTP equivalent; decode recomputes the prompt.
+                warn!(
+                    "vLLM PD over HTTP: Mooncake without a discovered kv_engine_id \
+                     cannot be minted for; decode recomputes the prompt locally"
+                );
+                None
+            }
+            (
+                KvConnectorMode::Nixl | KvConnectorMode::MoriIo | KvConnectorMode::Passthrough,
+                Some(params),
+            ) if relay => Some(params),
+            (KvConnectorMode::Nixl, None) if relay => {
+                Metrics::record_pd_kv_transfer_failure();
+                warn!(
+                    "vLLM PD (NIXL) over HTTP: prefill returned no kv_transfer_params; \
+                     decode recomputes the prompt locally"
+                );
+                None
+            }
+            _ => None,
+        };
+        // The decode leg goes out as serialized unless the handoff params are
+        // added; then the leg's own length bounds the reserialization and the
+        // slack covers the injected kv_transfer_params.
+        let decode_body = match decode_params {
+            Some(params) => {
+                let mut decode_leg = decode_leg;
+                decode_leg.insert("kv_transfer_params", params);
+                match decode_leg.to_bytes(Some(decode_body.len())) {
+                    Ok(body) => Bytes::from(body),
+                    Err(e) => return Self::handle_serialization_error(e),
+                }
+            }
+            None => decode_body,
+        };
+
+        let decode_request = Self::pin_dp_rank(
+            self.build_post_with_headers(
+                decode.as_ref(),
+                context.route,
+                decode_body,
+                headers,
+                false,
+            ),
+            dp_rank,
+        );
+        let decode_response = match send_with_stale_conn_retry(decode_request).await {
+            Ok(response) => response,
+            Err(e) => {
+                error!("PD decode transport error: {e}");
+                Self::record_sequential_leg(
+                    decode.as_ref(),
+                    metrics_labels::WORKER_DECODE,
+                    StatusCode::BAD_GATEWAY,
+                );
+                return error::bad_gateway(
+                    "decode_request_failed",
+                    format!("Decode transport error: {e}"),
+                );
+            }
+        };
+
+        events::RequestReceivedEvent {}.emit();
+
+        let status = StatusCode::from_u16(decode_response.status().as_u16())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        Self::record_sequential_leg(decode.as_ref(), metrics_labels::WORKER_DECODE, status);
+        if !status.is_success() {
+            error!(
+                "Decode server returned error status decode_url={} status={}",
+                decode.url(),
+                status
+            );
+            return self
+                .handle_decode_error_response(decode_response, &context, decode, decode_guard)
+                .await;
+        }
+
+        // Honest sequential TTFT: prefill dispatch to the decode response
+        // head — the prefill wait is part of what the client experiences.
+        Metrics::record_pd_ttft(
+            metrics_labels::BACKEND_PD,
+            context.model_id,
+            runtime,
+            dispatch_start.elapsed(),
+        );
+
+        self.forward_decode_body(
+            decode_response,
+            status,
+            &context,
+            decode,
+            decode_guard,
+            None,
+        )
+        .await
+    }
+
+    /// vLLM MoRI-IO WRITE over HTTP: send both legs at once, so the decode
+    /// engine allocates its blocks while the prefill engine computes and pushes
+    /// the KV layer by layer. The first leg to fail, by transport error or
+    /// error status, ends the request, and dropping the other one makes its
+    /// engine abort it. The decode response is forwarded only after the prefill
+    /// has returned a valid handoff naming the side channel the decode leg was
+    /// sent to notify, since otherwise that decode would wait for a push that
+    /// never comes.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors execute_sequential_dispatch_internal"
+    )]
+    async fn execute_moriio_concurrent_write(
+        &self,
+        headers: Option<&HeaderMap>,
+        leg_bodies: (Bytes, Bytes),
+        transfer_id: Option<String>,
+        dp_rank: Option<usize>,
+        prefill_endpoint: &MoriIoEndpoint,
+        context: PDRequestContext<'_>,
+        prefill: Arc<dyn Worker>,
+        decode: Arc<dyn Worker>,
+        guards: PdLoadGuards,
+    ) -> Response {
+        let (prefill_body, decode_body) = leg_bodies;
+        let PdLoadGuards {
+            prefill: prefill_guard,
+            decode: decode_guard,
+        } = guards;
+        let mut headers_with_trace = headers.cloned().unwrap_or_default();
+        inject_trace_context_http(&mut headers_with_trace);
+        let headers = Some(&headers_with_trace);
+        let runtime = prefill.metadata().spec.runtime_type.as_str();
+        Metrics::record_pd_kv_connector_mode(KvConnectorMode::MoriIo.metrics_label());
+        events::RequestPDSentEvent {
+            prefill_url: prefill.url(),
+            decode_url: decode.url(),
+        }
+        .emit();
+
+        let dispatch_start = Instant::now();
+        let prefill_request = Self::pin_dp_rank(
+            self.build_post_with_headers(
+                prefill.as_ref(),
+                context.route,
+                prefill_body,
+                headers,
+                false,
+            ),
+            dp_rank,
+        );
+        let decode_request = Self::pin_dp_rank(
+            self.build_post_with_headers(
+                decode.as_ref(),
+                context.route,
+                decode_body,
+                headers,
+                false,
+            ),
+            dp_rank,
+        );
+        let prefill_leg = async {
+            let response = match send_with_stale_conn_retry(prefill_request).await {
+                Ok(response) => response,
+                Err(e) => {
+                    error!("PD prefill transport error: {e}");
+                    Self::record_sequential_leg(
+                        prefill.as_ref(),
+                        metrics_labels::WORKER_PREFILL,
+                        StatusCode::BAD_GATEWAY,
+                    );
+                    return Err(error::bad_gateway(
+                        "prefill_request_failed",
+                        format!("Prefill transport error: {e}"),
+                    ));
+                }
+            };
+            let status = StatusCode::from_u16(response.status().as_u16())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            if !status.is_success() {
+                error!(
+                    "Prefill server returned error status prefill_url={} status={}",
+                    prefill.url(),
+                    status
+                );
+                Self::record_sequential_leg(
+                    prefill.as_ref(),
+                    metrics_labels::WORKER_PREFILL,
+                    status,
+                );
+                return Err(Self::prefill_error_response(status, response).await);
+            }
+            match response.bytes().await {
+                Ok(bytes) => {
+                    Self::record_sequential_leg(
+                        prefill.as_ref(),
+                        metrics_labels::WORKER_PREFILL,
+                        status,
+                    );
+                    Ok(bytes)
+                }
+                Err(e) => {
+                    error!("Failed to read prefill response: {e}");
+                    Self::record_sequential_leg(
+                        prefill.as_ref(),
+                        metrics_labels::WORKER_PREFILL,
+                        StatusCode::BAD_GATEWAY,
+                    );
+                    Err(error::bad_gateway(
+                        "prefill_read_failed",
+                        format!("Failed to read prefill response: {e}"),
+                    ))
+                }
+            }
+        };
+        let decode_leg = send_with_stale_conn_retry(decode_request);
+        tokio::pin!(decode_leg);
+
+        let mut decode_head = None;
+        // Leaving this block drops the prefill leg, unless it has finished.
+        let first = {
+            tokio::pin!(prefill_leg);
+            loop {
+                tokio::select! {
+                    outcome = &mut prefill_leg => break Ok(outcome),
+                    sent = &mut decode_leg, if decode_head.is_none() => match sent {
+                        Ok(response) if response.status().is_success() => {
+                            decode_head = Some(response);
+                        }
+                        Ok(response) => break Err(response),
+                        Err(e) => {
+                            error!("PD decode transport error: {e}");
+                            Self::record_sequential_leg(
+                                decode.as_ref(),
+                                metrics_labels::WORKER_DECODE,
+                                StatusCode::BAD_GATEWAY,
+                            );
+                            return error::bad_gateway(
+                                "decode_request_failed",
+                                format!("Decode transport error: {e}"),
+                            );
+                        }
+                    },
+                }
+            }
+        };
+
+        let decode_response = match first {
+            // A decode engine that refused the request takes no push.
+            Err(refused) => refused,
+            Ok(prefill_outcome) => {
+                let prefill_bytes = match prefill_outcome {
+                    Ok(bytes) => bytes,
+                    Err(response) => return response,
+                };
+                drop(prefill_guard);
+                Metrics::record_pd_prefill_duration(
+                    metrics_labels::BACKEND_PD,
+                    context.model_id,
+                    runtime,
+                    dispatch_start.elapsed(),
+                );
+                let checked = match (
+                    Self::harvest_kv_transfer_params(&prefill_bytes),
+                    transfer_id.as_deref(),
+                ) {
+                    (Some(handoff), Some(id)) => validate_moriio_handoff(&handoff, id, dp_rank)
+                        .and_then(|()| {
+                            moriio_side_channel_error(&handoff, prefill_endpoint)
+                                .map_or(Ok(()), Err)
+                        }),
+                    _ => Err("prefill returned no kv_transfer_params".to_string()),
+                };
+                if let Err(reason) = checked {
+                    Metrics::record_pd_kv_transfer_failure();
+                    error!(
+                        "vLLM PD (MoRI-IO) over HTTP: {reason}; aborting the decode leg, \
+                         which would wait for a push that never comes"
+                    );
+                    return error::bad_gateway(
+                        "moriio_handoff_invalid",
+                        "MoRI-IO prefill returned no usable KV handoff",
+                    );
+                }
+                match decode_head {
+                    Some(response) => response,
+                    None => match decode_leg.await {
+                        Ok(response) => response,
+                        Err(e) => {
+                            error!("PD decode transport error: {e}");
+                            Self::record_sequential_leg(
+                                decode.as_ref(),
+                                metrics_labels::WORKER_DECODE,
+                                StatusCode::BAD_GATEWAY,
+                            );
+                            return error::bad_gateway(
+                                "decode_request_failed",
+                                format!("Decode transport error: {e}"),
+                            );
+                        }
+                    },
+                }
+            }
+        };
+        events::RequestReceivedEvent {}.emit();
+        let status = StatusCode::from_u16(decode_response.status().as_u16())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        Self::record_sequential_leg(decode.as_ref(), metrics_labels::WORKER_DECODE, status);
+        if !status.is_success() {
+            error!(
+                "Decode server returned error status decode_url={} status={}",
+                decode.url(),
+                status
+            );
+            return self
+                .handle_decode_error_response(decode_response, &context, decode, decode_guard)
+                .await;
+        }
+        Metrics::record_pd_ttft(
+            metrics_labels::BACKEND_PD,
+            context.model_id,
+            runtime,
+            dispatch_start.elapsed(),
+        );
+        self.forward_decode_body(
+            decode_response,
+            status,
+            &context,
+            decode,
+            decode_guard,
+            None,
+        )
+        .await
+    }
+
+    /// Map a failed prefill response to a client-facing error. The exact
+    /// upstream status is preserved (not classified into a fixed set) so
+    /// retryability and capacity-pushback handling see what the worker sent.
+    async fn prefill_error_response(status: StatusCode, response: reqwest::Response) -> Response {
+        let message = match response.bytes().await {
+            Ok(body) => {
+                if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                    json.get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .or_else(|| json.get("message").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .unwrap_or_else(|| String::from_utf8_lossy(&body).to_string())
+                } else {
+                    String::from_utf8_lossy(&body).to_string()
+                }
+            }
+            Err(e) => format!("Prefill server error: {e}"),
+        };
+        error::create_error(status, "prefill_upstream_error", message)
+    }
+
+    /// Per-leg outcome accounting for the sequential path: a leg that was
+    /// never contacted must not feed the other worker's circuit breaker.
+    fn record_sequential_leg(worker: &dyn Worker, role: &'static str, status: StatusCode) {
+        worker.record_outcome(status.as_u16());
+        if status.is_server_error() {
+            Metrics::record_worker_error(
+                role,
+                metrics_labels::CONNECTION_HTTP,
+                error_type_from_status(status),
+            );
+        }
+    }
+
+    /// Forward a successful decode response to the client, streaming or not,
+    /// merging prefill logprobs when requested. Shared by the parallel and
+    /// sequential PD dispatch paths.
+    async fn forward_decode_body(
+        &self,
+        decode_response: reqwest::Response,
+        status: StatusCode,
+        context: &PDRequestContext<'_>,
+        decode: Arc<dyn Worker>,
+        decode_guard: WorkerLoadGuard,
+        prefill_body: Option<Bytes>,
+    ) -> Response {
+        if context.is_stream {
+            // Streaming response
+            let prefill_logprobs = if context.return_logprob {
+                prefill_body
+                    .as_ref()
+                    .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+                    .and_then(|json| json.pointer("/meta_info/input_token_logprobs").cloned())
+            } else {
+                None
+            };
+
+            let mut response_headers =
+                header_utils::preserve_response_headers(decode_response.headers());
+            header_utils::insert_routed_worker_id(&mut response_headers, decode.url());
+
+            self.create_streaming_response(
+                decode_response.bytes_stream(),
+                status,
+                prefill_logprobs,
+                context.return_logprob,
+                None,
+                Some(response_headers),
+                decode_guard,
+            )
+        } else {
+            // Non-streaming response
+            let mut response = if context.return_logprob {
+                self.process_non_streaming_response(
+                    decode_response,
+                    status,
+                    context.return_logprob,
+                    prefill_body,
+                )
+                .await
+            } else {
+                // Direct passthrough when no logprobs needed
+                let response_headers =
+                    header_utils::preserve_response_headers(decode_response.headers());
+
+                match decode_response.bytes().await {
+                    Ok(decode_body) => {
+                        let mut response = Response::new(Body::from(decode_body));
+                        *response.status_mut() = status;
+                        *response.headers_mut() = response_headers;
+                        response
+                    }
+                    Err(e) => {
+                        error!("Failed to read decode response: {}", e);
+                        error::internal_error("read_response_failed", "Failed to read response")
+                    }
+                }
+            };
+
+            // The decode worker is the one that produced the body the client
+            // sees, on both the merged-logprob and passthrough paths.
+            header_utils::insert_routed_worker_id(response.headers_mut(), decode.url());
+            response
+        }
+    }
+
+    fn policies_need_request_text(&self) -> bool {
+        let prefill_policy = self.policy_registry.get_prefill_policy();
+        let decode_policy = self.policy_registry.get_decode_policy();
+        prefill_policy.needs_request_text() || decode_policy.needs_request_text()
+    }
+
+    /// Select a PD pair and take its load. With Prefill admission enabled
+    /// the selection runs at the head of the admission queue.
+    async fn select_pd_pair_with_admission(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        sticky_key: Option<&str>,
+    ) -> Result<(PdPair, PdLoadGuards), Box<PdSelectionFailure>> {
+        let ((prefill, decode), prefill_guard) = acquire_prefill(
+            self.prefill_admission.as_deref(),
+            sticky_key,
+            |(prefill, _): &PdPair| prefill,
+            |capacity| self.select_pd_pair(model_id, inputs, capacity),
+        )
+        .await
+        .map_err(|error| Box::new(PdSelectionFailure::from(error)))?;
+        let guards = PdLoadGuards {
+            prefill: prefill_guard,
+            decode: WorkerLoadGuard::with_key(Arc::clone(&decode), sticky_key),
+        };
+        Ok(((prefill, decode), guards))
+    }
+
+    fn select_pd_pair(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    ) -> Result<PdPair, Box<PairFailure>> {
+        debug!("Selecting PD pair: model_id={:?}", model_id);
+
+        // Shared HTTP-transport projections: this router proxies plain HTTP
+        // to the selected worker's URL, so a gRPC or ZMQ worker must never
+        // be selectable. Both legs derive from ONE snapshot's pair index:
+        // separate lookups could straddle a concurrent membership change and
+        // pair workers that never coexisted.
+        let is_unknown_model = model_id == UNKNOWN_MODEL_ID;
+        let mode = self.policy_registry.pd_pairing_mode();
+        let by_model = self
+            .worker_registry
+            .model_routing_snapshot(model_id)
+            .map(|snapshot| snapshot.pd_pairs(PdWire::Http, mode));
+        let pairs = match by_model {
+            // A named model routes within its own entry. The wildcard's
+            // literal "unknown" entry wins while it can pair at all; when it
+            // cannot (a leg empty, or no compatible pair) both legs widen
+            // together to the global snapshot, a superset of the entry. This
+            // widening is all-or-nothing per index, unlike the old per-leg
+            // widening, so the two legs always come from one snapshot.
+            Some(index) if !is_unknown_model || index.can_pair() => index,
+            _ if is_unknown_model => self
+                .worker_registry
+                .get_routing_snapshot(UNKNOWN_MODEL_ID)
+                .pd_pairs(PdWire::Http, mode),
+            _ => Arc::new(PdPairIndex::empty()),
+        };
+
+        let pair = placement::select_pair(
+            &self.worker_registry,
+            &self.policy_registry,
+            model_id,
+            &pairs,
+            None,
+            false,
+            prefill_capacity,
+            inputs,
+        )?;
+
+        Ok((pair.prefill, pair.decode))
+    }
+
+    /// Map a leg's placement verdict to this router's selection failure,
+    /// keeping the operator-facing messages the legs always produced.
+    fn pair_failure(failure: PairFailure) -> PdSelectionFailure {
+        let leg = match failure.leg {
+            WorkerLeg::Prefill => "prefill",
+            WorkerLeg::Decode => "decode",
+            WorkerLeg::Single => "worker",
+        };
+        match failure.verdict {
+            PlacementFailure::AllOverloaded(shed) => PdSelectionFailure::Shed(shed),
+            PlacementFailure::NoCandidates => PdSelectionFailure::Unavailable(format!(
+                "No {leg} workers available. Please check if {leg} servers are configured and healthy."
+            )),
+            PlacementFailure::Unavailable => PdSelectionFailure::Unavailable(format!(
+                "No available {leg} workers (all circuits open or unhealthy)"
+            )),
+            PlacementFailure::PolicyDeclined(policy) => PdSelectionFailure::Unavailable(
+                format!("Policy {policy} failed to select a {leg} worker"),
+            ),
+            // Admission turns this verdict into a wait before it gets here.
+            PlacementFailure::PrefillAtCapacity => PdSelectionFailure::Unavailable(format!(
+                "No {leg} workers below their Prefill admission limit"
+            )),
+            PlacementFailure::NoCompatiblePair {
+                prefill,
+                decode,
+                mismatches,
+            } => PdSelectionFailure::Incompatible(format!(
+                "No prefill/decode pair shares a KV transfer protocol (mismatch on \
+                 {mismatches:?}; prefill: {prefill:?}, decode: {decode:?})"
+            )),
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::unused_self,
+        reason = "method on PDRouter for consistent API; may use self in future"
+    )]
+    fn create_streaming_response(
+        &self,
+        stream: impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+        status: StatusCode,
+        prefill_logprobs: Option<Value>,
+        return_logprob: bool,
+        decode_url: Option<String>,
+        headers: Option<HeaderMap>,
+        decode_guard: WorkerLoadGuard,
+    ) -> Response {
+        use crate::worker::AttachedBody;
+
+        let (tx, rx) = mpsc::channel(SSE_CHANNEL_BUFFER);
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fire-and-forget stream relay; gateway shutdown need not wait for decode stream forwarding"
+        )]
+        tokio::spawn(async move {
+            futures_util::pin_mut!(stream);
+            // Reusable SSE encoder for the logprob-merge re-encode path.
+            let mut encoder = SseEncoder::new();
+            // Whether the next chunk begins at an SSE line boundary (i.e. the
+            // previous chunk ended with an EOL); used to anchor the [DONE]
+            // sentinel detection when the match sits at the start of a chunk.
+            let mut at_line_start = true;
+            while let Some(chunk_result) = stream.next().await {
+                match chunk_result {
+                    Ok(chunk) => {
+                        let is_done = Self::chunk_contains_done_event(&chunk, at_line_start);
+                        if let Some(&last) = chunk.last() {
+                            at_line_start = last == b'\n' || last == b'\r';
+                        }
+
+                        let result = if return_logprob && prefill_logprobs.is_some() {
+                            Self::merge_streaming_logprobs(
+                                prefill_logprobs.as_ref(),
+                                &chunk,
+                                &mut encoder,
+                            )
+                            .unwrap_or(chunk)
+                        } else {
+                            chunk
+                        };
+
+                        if tx.send(Ok(result)).await.is_err() {
+                            break;
+                        }
+
+                        if is_done {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(ref url) = decode_url {
+                            error!("Stream error from decode server {}: {}", url, e);
+                        }
+                        let _ = tx.send(Err(format!("Stream error: {e}"))).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stream = ReceiverStream::new(rx);
+        let body = Body::from_stream(stream);
+
+        let mut response = Response::new(body);
+        *response.status_mut() = status;
+
+        let mut response_headers = headers.unwrap_or_default();
+        response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        *response.headers_mut() = response_headers;
+
+        AttachedBody::wrap_response(response, decode_guard)
+    }
+
+    /// Build a non-streaming PD response with `Content-Type: application/json`.
+    ///
+    /// Axum's `(StatusCode, Bytes).into_response()` defaults to
+    /// `application/octet-stream`, which breaks OpenAI-style JSON clients.
+    fn non_stream_pd_json_response(status: StatusCode, body: Bytes) -> Response {
+        let mut response = Response::new(Body::from(body));
+        *response.status_mut() = status;
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        response
+    }
+
+    // Helper to process non-streaming decode response with logprob merging
+    async fn process_non_streaming_response(
+        &self,
+        res: reqwest::Response,
+        status: StatusCode,
+        return_logprob: bool,
+        prefill_body: Option<Bytes>,
+    ) -> Response {
+        let response = res.bytes().await;
+        let decode_body = match response {
+            Ok(decode_body) => decode_body,
+            Err(e) => {
+                error!("Failed to read decode response: {}", e);
+                return error::internal_error("read_response_failed", "Failed to read response");
+            }
+        };
+
+        if !return_logprob {
+            return Self::non_stream_pd_json_response(status, decode_body);
+        }
+
+        let Some(prefill_body) = prefill_body else {
+            return Self::non_stream_pd_json_response(status, decode_body);
+        };
+
+        // Merge logprobs from prefill and decode
+        let (Ok(prefill_json), Ok(mut decode_json)) = (
+            serde_json::from_slice::<Value>(&prefill_body),
+            serde_json::from_slice::<Value>(&decode_body),
+        ) else {
+            warn!("Failed to parse responses for logprob merging");
+            return Self::non_stream_pd_json_response(status, decode_body);
+        };
+
+        Self::merge_logprobs_in_json(&prefill_json, &mut decode_json);
+
+        // Return merged response; the two leg bodies together bound the
+        // merge, and the trim drops whatever the prefill leg didn't add.
+        match serialize_json_sized(&decode_json, Some(decode_body.len() + prefill_body.len())) {
+            Ok(mut body) => {
+                trim_serialization_slack(&mut body);
+                Self::non_stream_pd_json_response(status, Bytes::from(body))
+            }
+            Err(e) => {
+                error!("Failed to serialize merged response: {}", e);
+                Self::non_stream_pd_json_response(status, decode_body)
+            }
+        }
+    }
+
+    // Helper to process prefill response and extract body if needed for logprobs
+    async fn process_prefill_response(
+        &self,
+        prefill_response: reqwest::Response,
+        prefill_url: &str,
+        return_logprob: bool,
+    ) -> Result<(StatusCode, Option<Bytes>), Response> {
+        let prefill_status = StatusCode::from_u16(prefill_response.status().as_u16())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Check if prefill succeeded
+        if !prefill_status.is_success() {
+            // Get error body from prefill
+            let error_msg = prefill_response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown prefill error".to_string());
+
+            error!(
+                "Prefill server returned error status prefill_url={} status={} body={}",
+                prefill_url, prefill_status, error_msg
+            );
+
+            // Map prefill_status to appropriate error function
+            let error_response = match prefill_status {
+                StatusCode::BAD_REQUEST => error::bad_request(
+                    "prefill_bad_request",
+                    format!("Prefill server error ({prefill_status}): {error_msg}"),
+                ),
+                StatusCode::NOT_FOUND => error::not_found(
+                    "prefill_not_found",
+                    format!("Prefill server error ({prefill_status}): {error_msg}"),
+                ),
+                StatusCode::INTERNAL_SERVER_ERROR => error::internal_error(
+                    "prefill_internal_error",
+                    format!("Prefill server error ({prefill_status}): {error_msg}"),
+                ),
+                StatusCode::SERVICE_UNAVAILABLE => error::service_unavailable(
+                    "prefill_unavailable",
+                    format!("Prefill server error ({prefill_status}): {error_msg}"),
+                ),
+                StatusCode::BAD_GATEWAY => error::bad_gateway(
+                    "prefill_bad_gateway",
+                    format!("Prefill server error ({prefill_status}): {error_msg}"),
+                ),
+                _ => error::internal_error(
+                    "prefill_error",
+                    format!("Prefill server error ({prefill_status}): {error_msg}"),
+                ),
+            };
+            return Err(error_response);
+        }
+
+        // Read prefill body if needed for logprob merging
+        let prefill_body = if return_logprob {
+            match prefill_response.bytes().await {
+                Ok(body) => Some(body),
+                Err(e) => {
+                    warn!("Failed to read prefill response body for logprobs: {}", e);
+                    None
+                }
+            }
+        } else {
+            // For non-logprob requests, just consume the response without storing
+            debug!("Consuming prefill response body (non-logprob request)");
+            match prefill_response.bytes().await {
+                Ok(_) => debug!("Prefill response consumed successfully"),
+                Err(e) => warn!("Error consuming prefill response: {}", e),
+            }
+            None
+        };
+
+        Ok((prefill_status, prefill_body))
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "method on PDRouter for consistent API; may use self.api_key in future"
+    )]
+    fn build_post_with_headers(
+        &self,
+        worker: &dyn Worker,
+        route: &'static str,
+        body: Bytes,
+        headers: Option<&HeaderMap>,
+        connection_close: bool,
+    ) -> reqwest::RequestBuilder {
+        let endpoint_url = worker.endpoint_url(route);
+        let mut request = attach_sized_body(
+            worker
+                .http_client()
+                .post(endpoint_url)
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            body,
+        );
+        if connection_close {
+            request = request.header("Connection", "close");
+        }
+        if let Some(headers) = headers {
+            for (name, value) in headers {
+                if header_utils::should_forward_request_header(name.as_str()) {
+                    if let Ok(val) = value.to_str() {
+                        request = request.header(name, val);
+                    }
+                }
+            }
+        }
+        request
+    }
+
+    /// Route a MoRI-IO leg to the data-parallel rank both legs are pinned to.
+    fn pin_dp_rank(
+        request: reqwest::RequestBuilder,
+        dp_rank: Option<usize>,
+    ) -> reqwest::RequestBuilder {
+        match dp_rank {
+            Some(rank) => request.header(DATA_PARALLEL_RANK_HEADER, rank.to_string()),
+            None => request,
+        }
+    }
+
+    // Helper to merge logprobs from prefill and decode responses
+    // Optimized to avoid double cloning by taking ownership of decode array
+    fn merge_logprobs_in_json(prefill_json: &Value, decode_json: &mut Value) -> bool {
+        if let (Some(prefill_meta), Some(decode_meta)) = (
+            prefill_json.get("meta_info"),
+            decode_json.get_mut("meta_info"),
+        ) {
+            if let (Some(prefill_logprobs), Some(decode_logprobs)) = (
+                prefill_meta.get("input_token_logprobs"),
+                decode_meta.get_mut("input_token_logprobs"),
+            ) {
+                if let Some(prefill_arr) = prefill_logprobs.as_array() {
+                    // Take ownership of decode array to avoid cloning it
+                    let decode_arr = std::mem::take(decode_logprobs);
+                    if let Value::Array(decode_vec) = decode_arr {
+                        // Pre-allocate merged array with exact capacity
+                        let mut merged = Vec::with_capacity(prefill_arr.len() + decode_vec.len());
+                        merged.extend(prefill_arr.iter().cloned());
+                        merged.extend(decode_vec);
+                        decode_meta["input_token_logprobs"] = Value::Array(merged);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Line-anchored detection of the SSE `data: [DONE]` terminal event in a
+    /// raw upstream chunk: a match must start at a line boundary and be
+    /// immediately followed by a complete empty-line event delimiter within
+    /// the same chunk. Payload text that merely contains those bytes never
+    /// qualifies — real EOL bytes cannot occur inside a `data:` payload
+    /// (JSON escapes them). Requiring the full delimiter also rejects
+    /// multi-line events like `data: [DONE]\ndata: x\n\n`, whose joined data
+    /// is not exactly `[DONE]`.
+    ///
+    /// `at_line_start` says whether `chunk` begins at a line boundary. A
+    /// sentinel or delimiter split across chunks is never treated as
+    /// terminal — every byte is still forwarded and the relay then ends via
+    /// upstream EOF, so deferring is always safe while a false positive
+    /// kills a live stream.
+    fn chunk_contains_done_event(chunk: &[u8], at_line_start: bool) -> bool {
+        const DONE_EVENT: &[u8] = b"data: [DONE]";
+        // Length of the EOL sequence at `bytes[pos..]`: 2 for \r\n, 1 for a
+        // bare \r or \n, 0 if none.
+        fn eol_len_at(bytes: &[u8], pos: usize) -> usize {
+            match bytes.get(pos) {
+                Some(b'\r') => 1 + usize::from(bytes.get(pos + 1) == Some(&b'\n')),
+                Some(b'\n') => 1,
+                _ => 0,
+            }
+        }
+        let mut from = 0;
+        while let Some(pos) = memmem::find(&chunk[from..], DONE_EVENT) {
+            let start = from + pos;
+            let anchored = match start.checked_sub(1) {
+                None => at_line_start,
+                Some(prev) => chunk[prev] == b'\n' || chunk[prev] == b'\r',
+            };
+            if anchored {
+                let line_end = start + DONE_EVENT.len();
+                let eol1 = eol_len_at(chunk, line_end);
+                if eol1 > 0 && eol_len_at(chunk, line_end + eol1) > 0 {
+                    return true;
+                }
+            }
+            from = start + 1;
+        }
+        false
+    }
+
+    // Simple helper to merge logprobs in streaming responses
+    // Optimized to reduce allocations in the merge path
+    fn merge_streaming_logprobs(
+        prefill_logprobs: Option<&Value>,
+        decode_chunk: &[u8],
+        encoder: &mut SseEncoder,
+    ) -> Result<Bytes, ()> {
+        // Skip non-data chunks
+        let chunk_str = std::str::from_utf8(decode_chunk).map_err(|_| ())?;
+        if !chunk_str.starts_with("data: ") {
+            return Err(());
+        }
+
+        // Parse JSON from chunk. The `[DONE]` sentinel must be matched
+        // exactly, not by substring: payloads that merely contain that text
+        // still need their logprobs merged.
+        let json_str = chunk_str.trim_start_matches("data: ").trim();
+        if json_str == "[DONE]" {
+            return Err(());
+        }
+        let mut decode_json: Value = serde_json::from_str(json_str).map_err(|_| ())?;
+
+        // Merge prefill logprobs if available
+        if let Some(p_logprobs) = prefill_logprobs {
+            if let Some(meta) = decode_json.get_mut("meta_info") {
+                if let Some(d_logprobs) = meta.get_mut("input_token_logprobs") {
+                    if let Some(p_arr) = p_logprobs.as_array() {
+                        // Take ownership of decode array to avoid cloning it
+                        let decode_arr = std::mem::take(d_logprobs);
+                        if let Value::Array(d_vec) = decode_arr {
+                            // Pre-allocate merged array with exact capacity
+                            let mut merged = Vec::with_capacity(p_arr.len() + d_vec.len());
+                            merged.extend(p_arr.iter().cloned());
+                            merged.extend(d_vec);
+                            *d_logprobs = Value::Array(merged);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Re-serialize via the shared encoder (reuses its buffer across chunks).
+        encoder.encode_data(&decode_json).map_err(|_| ())
+    }
+}
+
+#[async_trait]
+impl RouterTrait for PDRouter {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    async fn health_generate(&self, _req: Request<Body>) -> Response {
+        // Note: This endpoint actually causes the model to generate tokens, so we only test one pair
+
+        // Select a random worker pair using the policy
+        let (prefill, decode) =
+            match self.select_pd_pair(UNKNOWN_MODEL_ID, PlacementInputs::default(), None) {
+                Ok(pair) => pair,
+                // A deep probe that generates gets the same answer routing does:
+                // an all-vetoed fleet fails the probe, exactly as an all-circuit-
+                // broken one already did.
+                Err(failure) => match Self::pair_failure(*failure) {
+                    PdSelectionFailure::Shed(shed) => return shed,
+                    PdSelectionFailure::Incompatible(e) => {
+                        return error::service_unavailable("no_compatible_pd_pair", e);
+                    }
+                    PdSelectionFailure::Unavailable(e) => {
+                        return error::service_unavailable(
+                            "no_healthy_worker_pair",
+                            format!("No healthy worker pair available: {e}"),
+                        );
+                    }
+                    // The probe does not go through admission.
+                    rejection @ (PdSelectionFailure::QueueFull
+                    | PdSelectionFailure::QueueTimeout) => {
+                        return Self::handle_server_selection_error(rejection);
+                    }
+                },
+            };
+
+        let prefill_url = format!("{}/health_generate", prefill.url());
+        let (prefill_result, decode_result) = tokio::join!(
+            prefill.http_client().get(&prefill_url).send(),
+            decode
+                .http_client()
+                .get(format!("{}/health_generate", decode.url()))
+                .send()
+        );
+
+        // Check results
+        let mut errors = Vec::new();
+
+        match prefill_result {
+            Ok(res) if res.status().is_success() => {
+                debug!(
+                    "Health generate passed for prefill server: {}",
+                    prefill.url()
+                );
+            }
+            Ok(res) => {
+                errors.push(format!(
+                    "Prefill {} returned status {}",
+                    prefill.url(),
+                    res.status()
+                ));
+            }
+            Err(e) => {
+                errors.push(format!("Prefill {} error: {}", prefill.url(), e));
+            }
+        }
+
+        match decode_result {
+            Ok(res) if res.status().is_success() => {
+                debug!("Health generate passed for decode server: {}", decode.url());
+            }
+            Ok(res) => {
+                errors.push(format!(
+                    "Decode {} returned status {}",
+                    decode.url(),
+                    res.status()
+                ));
+            }
+            Err(e) => {
+                errors.push(format!("Decode {} error: {}", decode.url(), e));
+            }
+        }
+
+        if errors.is_empty() {
+            (
+                StatusCode::OK,
+                format!(
+                    "Health generate passed on selected pair: prefill={}, decode={}",
+                    prefill.url(),
+                    decode.url()
+                ),
+            )
+                .into_response()
+        } else {
+            error::service_unavailable(
+                "health_generate_failed",
+                format!("Health generate failed: {errors:?}"),
+            )
+        }
+    }
+
+    async fn get_server_info(&self, _req: Request<Body>) -> Response {
+        self.proxy_to_first_prefill_worker("get_server_info", None)
+            .await
+    }
+
+    async fn get_model_info(&self, req: Request<Body>) -> Response {
+        // Extract headers first to avoid Send issues
+        let headers = header_utils::copy_request_headers(&req);
+
+        // Proxy to first prefill worker
+        self.proxy_to_first_prefill_worker("get_model_info", Some(headers))
+            .await
+    }
+
+    async fn route_generate(
+        &self,
+        headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        body: GenerateRequest,
+        model_id: &str,
+    ) -> Response {
+        let is_stream = body.stream;
+        let return_logprob = body.return_logprob.unwrap_or(false);
+
+        let (request_text, routing_tokens) = if self.policies_need_request_text() {
+            match body.routing_tokens() {
+                Some(ids) => (None, Some(ids.iter().map(|&id| id as u32).collect())),
+                None => (body.text.as_deref().map(|s| s.to_string()), None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let batch_size = Self::get_generate_batch_size(&body);
+
+        let routing = RoutingDerivatives {
+            tokens: routing_tokens,
+            text: request_text,
+            rid_key: self
+                .policy_registry
+                .derive_rid_key(body.rid())
+                .map(str::to_string),
+            cache_namespace: CacheNamespace::derive(&body.cache_partition()),
+        };
+        let context = PDRequestContext {
+            route: "/generate",
+            batch_size,
+            is_stream,
+            return_logprob,
+            model_id,
+            headers: headers.cloned(),
+        };
+
+        self.execute_dual_dispatch(headers, body, routing, context)
+            .await
+    }
+
+    async fn route_chat(
+        &self,
+        headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        body: ChatCompletionRequest,
+        model_id: &str,
+    ) -> Response {
+        let is_stream = body.stream;
+        let return_logprob = body.logprobs;
+
+        let request_text = if self.policies_need_request_text() {
+            Some(body.extract_text_for_routing())
+        } else {
+            None
+        };
+
+        // Calculate batch size
+        let batch_size = Self::get_chat_batch_size(&body);
+
+        let routing = RoutingDerivatives {
+            tokens: None,
+            text: request_text,
+            rid_key: self
+                .policy_registry
+                .derive_rid_key(body.rid())
+                .map(str::to_string),
+            cache_namespace: CacheNamespace::derive(&body.cache_partition()),
+        };
+        let context = PDRequestContext {
+            route: "/v1/chat/completions",
+            batch_size,
+            is_stream,
+            return_logprob,
+            model_id,
+            headers: headers.cloned(),
+        };
+
+        self.execute_dual_dispatch(headers, body, routing, context)
+            .await
+    }
+
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        body: CreateMessageRequest,
+        model_id: &str,
+    ) -> Response {
+        let is_stream = body.stream.unwrap_or(false);
+
+        let request_text = if self.policies_need_request_text() {
+            Some(body.extract_text_for_routing())
+        } else {
+            None
+        };
+
+        let routing = RoutingDerivatives {
+            tokens: None,
+            text: request_text,
+            rid_key: self
+                .policy_registry
+                .derive_rid_key(body.rid())
+                .map(str::to_string),
+            cache_namespace: CacheNamespace::derive(&body.cache_partition()),
+        };
+        let context = PDRequestContext {
+            route: "/v1/messages",
+            batch_size: None,
+            is_stream,
+            return_logprob: false,
+            model_id,
+            headers: headers.cloned(),
+        };
+
+        self.execute_dual_dispatch(headers, body, routing, context)
+            .await
+    }
+
+    async fn route_messages_count_tokens(
+        &self,
+        headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        mut body: CountMessageTokensRequest,
+        model_id: &str,
+    ) -> Response {
+        // Counting generates nothing, so it takes one prefill worker (which
+        // holds the tokenizer and prompt template) and no KV handoff.
+        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        let model_id = canonical_model.as_deref().unwrap_or(model_id);
+        let request_text = self
+            .policies_need_request_text()
+            .then(|| body.extract_text_for_routing());
+        let Some(worker) = placement::select_single(
+            &self.worker_registry,
+            &self.policy_registry,
+            model_id,
+            RoutingPool::HttpPrefill,
+            None,
+            PlacementInputs {
+                text: request_text.as_deref(),
+                tokens: None,
+                headers,
+                rid_key: None,
+                cache_namespace: None,
+                candidate_filter: None,
+            },
+        ) else {
+            return error::service_unavailable(
+                "no_prefill_servers",
+                "No available prefill servers to count tokens",
+            );
+        };
+
+        if let Some(canonical_model) = canonical_model.as_deref() {
+            canonical_model.clone_into(&mut body.model);
+        }
+        let body = match serialize_json_sized(&body, None) {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(e) => return Self::handle_serialization_error(e),
+        };
+        if let Some(response) = overload::shed_if_worker_overloaded(
+            worker.as_ref(),
+            model_id,
+            self.worker_registry.overload_shed_enabled(),
+        ) {
+            return response;
+        }
+        let _load_guard = WorkerLoadGuard::with_key(
+            worker.clone(),
+            self.policy_registry.sticky_header_key(headers),
+        );
+        let request = header_utils::apply_forwarded_request_headers(
+            attach_sized_body(
+                worker
+                    .http_client()
+                    .post(worker.endpoint_url("/v1/messages/count_tokens"))
+                    .header(CONTENT_TYPE, "application/json"),
+                body,
+            ),
+            headers,
+            worker.api_key(),
+        );
+        let res = match send_with_stale_conn_retry(request).await {
+            Ok(res) => res,
+            Err(e) => {
+                worker.record_outcome(StatusCode::BAD_GATEWAY.as_u16());
+                return error::bad_gateway(
+                    "prefill_count_tokens_failed",
+                    format!("Prefill server error: {e}"),
+                );
+            }
+        };
+        let status = StatusCode::from_u16(res.status().as_u16())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut response_headers = header_utils::preserve_response_headers(res.headers());
+        header_utils::insert_routed_worker_id(&mut response_headers, worker.url());
+        match res.bytes().await {
+            Ok(bytes) => {
+                worker.record_outcome(status.as_u16());
+                let mut response = Response::new(Body::from(bytes));
+                *response.status_mut() = status;
+                *response.headers_mut() = response_headers;
+                response
+            }
+            Err(e) => {
+                worker.record_outcome(StatusCode::BAD_GATEWAY.as_u16());
+                error::bad_gateway(
+                    "prefill_count_tokens_failed",
+                    format!("Failed to read prefill response: {e}"),
+                )
+            }
+        }
+    }
+
+    async fn route_responses(
+        &self,
+        headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        body: ResponsesRequest,
+        model_id: &str,
+    ) -> Response {
+        let is_stream = body.stream.unwrap_or(false);
+
+        let request_text = if self.policies_need_request_text() {
+            Some(body.extract_text_for_routing())
+        } else {
+            None
+        };
+
+        let routing = RoutingDerivatives {
+            tokens: None,
+            text: request_text,
+            rid_key: self
+                .policy_registry
+                .derive_rid_key(body.rid())
+                .map(str::to_string),
+            cache_namespace: CacheNamespace::derive(&body.cache_partition()),
+        };
+        let context = PDRequestContext {
+            route: "/v1/responses",
+            batch_size: None,
+            is_stream,
+            return_logprob: false,
+            model_id,
+            headers: headers.cloned(),
+        };
+
+        self.execute_dual_dispatch(headers, body, routing, context)
+            .await
+    }
+
+    async fn route_completion(
+        &self,
+        headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        body: CompletionRequest,
+        model_id: &str,
+    ) -> Response {
+        let is_stream = body.stream;
+        let return_logprob = body.logprobs.is_some();
+
+        let request_text = if self.policies_need_request_text() {
+            match &body.prompt {
+                StringOrArray::String(s) => Some(s.clone()),
+                StringOrArray::Array(v) => v.first().map(|s| s.to_string()),
+            }
+        } else {
+            None
+        };
+
+        // Calculate batch size
+        let batch_size = Self::get_completion_batch_size(&body);
+
+        let routing = RoutingDerivatives {
+            tokens: None,
+            text: request_text,
+            rid_key: self
+                .policy_registry
+                .derive_rid_key(body.rid())
+                .map(str::to_string),
+            cache_namespace: CacheNamespace::derive(&body.cache_partition()),
+        };
+        let context = PDRequestContext {
+            route: "/v1/completions",
+            batch_size,
+            is_stream,
+            return_logprob,
+            model_id,
+            headers: headers.cloned(),
+        };
+
+        self.execute_dual_dispatch(headers, body, routing, context)
+            .await
+    }
+
+    async fn route_rerank(
+        &self,
+        headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        body: RerankRequest,
+        model_id: &str,
+    ) -> Response {
+        // Extract text for cache-aware routing
+        let req_text = if self.policies_need_request_text() {
+            Some(body.query.clone())
+        } else {
+            None
+        };
+
+        let routing = RoutingDerivatives {
+            tokens: None,
+            text: req_text,
+            rid_key: self
+                .policy_registry
+                .derive_rid_key(body.rid())
+                .map(str::to_string),
+            cache_namespace: CacheNamespace::derive(&body.cache_partition()),
+        };
+        let context = PDRequestContext {
+            route: "/v1/rerank",
+            batch_size: None,
+            is_stream: false,
+            return_logprob: false,
+            model_id,
+            headers: headers.cloned(),
+        };
+
+        self.execute_dual_dispatch(headers, body, routing, context)
+            .await
+    }
+
+    fn router_type(&self) -> &'static str {
+        "pd"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openai_protocol::model_card::ModelCard;
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::{
+        config::{types::PdPairingMode, PolicyConfig},
+        tenant::TenantKey,
+        worker::{BasicWorkerBuilder, WorkerType},
+    };
+
+    /// Ceiling on a real HTTP round trip in these tests: a guard against a
+    /// hang, not a budget, since a loaded machine can take seconds.
+    const ROUND_TRIP_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn create_test_pd_router() -> PDRouter {
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+
+        PDRouter {
+            worker_registry,
+            policy_registry,
+            retry_config: RetryConfig::default(),
+            api_key: Some("test_api_key".to_string()),
+            prefill_admission: None,
+            moriio_dp_turn: AtomicUsize::new(0),
+        }
+    }
+
+    fn create_test_worker(url: String, worker_type: WorkerType, healthy: bool) -> Box<dyn Worker> {
+        let worker = BasicWorkerBuilder::new(url)
+            .worker_type(worker_type)
+            .build();
+        let status = if healthy {
+            openai_protocol::worker::WorkerStatus::Ready
+        } else {
+            openai_protocol::worker::WorkerStatus::NotReady
+        };
+        worker.set_status(status);
+        Box::new(worker)
+    }
+
+    #[test]
+    fn engine_specific_stream_options_survive_bootstrap_injection() {
+        use openai_protocol::{
+            chat::{ChatCompletionRequest, ChatMessage, MessageContent},
+            common::StreamOptions,
+        };
+
+        // An engine-specific streaming option the gateway knows nothing about.
+        // It must reach the backend untouched; dropping it silently disables the
+        // feature the client asked for.
+        let mut extra = serde_json::Map::new();
+        extra.insert("step_usage_chunks".to_string(), json!("all"));
+
+        let request = ChatCompletionRequest {
+            model: "test-model".to_string(),
+            messages: vec![ChatMessage::User {
+                ext: Default::default(),
+                content: MessageContent::Text("hello".to_string()),
+                name: None,
+            }],
+            stream: true,
+            stream_options: Some(StreamOptions {
+                include_usage: Some(true),
+                continuous_usage_stats: Some(true),
+                other: extra,
+                ..StreamOptions::default()
+            }),
+            ..Default::default()
+        };
+
+        let prefill = BasicWorkerBuilder::new("http://prefill:30000".to_string())
+            .worker_type(WorkerType::Prefill)
+            .bootstrap_port(Some(8998))
+            .build();
+
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let mut leg = RawBody::parse(&bytes).unwrap();
+        let fields = PDRouter::bootstrap_fields(&prefill, None).unwrap();
+        PDRouter::inject_bootstrap(&mut leg, fields);
+        let body: Value = serde_json::from_slice(&leg.to_bytes(None).unwrap()).unwrap();
+
+        assert_eq!(body["stream_options"]["step_usage_chunks"], json!("all"));
+        assert_eq!(body["stream_options"]["include_usage"], json!(true));
+        assert_eq!(
+            body["stream_options"]["continuous_usage_stats"],
+            json!(true)
+        );
+        assert_eq!(body["bootstrap_port"], json!(8998));
+    }
+
+    #[test]
+    fn test_done_event_detection() {
+        // Production-incident payload: a delta whose arguments contained the
+        // literal sentinel text; the old substring scan treated it as
+        // terminal and silently killed the stream.
+        let incident: &[u8] = b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"// data: [DONE]\"}}]}}]}\n\n";
+        // (chunk, chunk begins at a line boundary, expected, case)
+        let cases: &[(&[u8], bool, bool, &str)] = &[
+            (b"data: [DONE]\n\n", true, true, "standalone sentinel"),
+            (
+                b"data: {\"x\":1}\n\ndata: [DONE]\n\n",
+                true,
+                true,
+                "sentinel after a data event",
+            ),
+            (b"data: [DONE]\r\n\r\n", true, true, "CRLF endings"),
+            (
+                b"\ndata: [DONE]\n\n",
+                false,
+                true,
+                "line boundary inside the chunk",
+            ),
+            (incident, true, false, "sentinel text inside a JSON payload"),
+            (
+                b"data: [DONE]{\"x\":1}\n\n",
+                true,
+                false,
+                "line continues with payload",
+            ),
+            (b"data: [DONE]\n\n", false, false, "chunk starts mid-line"),
+            (
+                b"data: [DONE]",
+                true,
+                false,
+                "possibly a split payload line: defer",
+            ),
+            (
+                b"data: [DONE]\n",
+                true,
+                false,
+                "event delimiter incomplete: defer",
+            ),
+            (
+                b"data: [DONE]\ndata: x\n\n",
+                true,
+                false,
+                "one event, joined data is not [DONE]",
+            ),
+        ];
+        for (chunk, at_line_start, expected, case) in cases {
+            assert_eq!(
+                PDRouter::chunk_contains_done_event(chunk, *at_line_start),
+                *expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_merge_streaming_logprobs_sentinel_exact_match() {
+        let mut encoder = SseEncoder::new();
+        // The exact sentinel is skipped (caller forwards it verbatim)
+        assert!(
+            PDRouter::merge_streaming_logprobs(None, b"data: [DONE]\n\n", &mut encoder).is_err()
+        );
+        // A payload containing "[DONE]" as text is still processed
+        assert!(PDRouter::merge_streaming_logprobs(
+            None,
+            b"data: {\"text\":\"[DONE]\",\"meta_info\":{}}\n\n",
+            &mut encoder
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_build_post_uses_dp_base_url_for_logical_worker() {
+        let router = create_test_pd_router();
+        let worker = BasicWorkerBuilder::new("http://127.0.0.1:30000")
+            .worker_type(WorkerType::Decode)
+            .dp_config(2, 4)
+            .build();
+
+        let request = router
+            .build_post_with_headers(
+                &worker,
+                "/generate",
+                Bytes::from(r#"{"text":"hello"}"#),
+                None,
+                false,
+            )
+            .build()
+            .expect("request should build");
+
+        assert_eq!(worker.url(), "http://127.0.0.1:30000@2");
+        assert_eq!(
+            worker.endpoint_url("/generate"),
+            "http://127.0.0.1:30000/generate"
+        );
+        assert_eq!(request.url().as_str(), "http://127.0.0.1:30000/generate");
+    }
+
+    #[tokio::test]
+    async fn test_select_healthy_prefill_worker() {
+        let router = create_test_pd_router();
+
+        let healthy_worker =
+            create_test_worker("http://healthy".to_string(), WorkerType::Prefill, true);
+        let unhealthy_worker =
+            create_test_worker("http://unhealthy".to_string(), WorkerType::Prefill, false);
+        let decode_worker =
+            create_test_worker("http://decode".to_string(), WorkerType::Decode, true);
+
+        router
+            .worker_registry
+            .register_or_replace(Arc::from(unhealthy_worker));
+        router
+            .worker_registry
+            .register_or_replace(Arc::from(healthy_worker));
+        router
+            .worker_registry
+            .register_or_replace(Arc::from(decode_worker));
+
+        let result = router.select_pd_pair(UNKNOWN_MODEL_ID, PlacementInputs::default(), None);
+
+        assert!(result.is_ok());
+        let (prefill, _decode) = result.unwrap();
+
+        assert_eq!(prefill.url(), "http://healthy");
+        assert!(prefill.is_healthy());
+    }
+
+    #[tokio::test]
+    async fn test_select_pd_pair_accepts_model_alias() {
+        let router = create_test_pd_router();
+        for (url, worker_type) in [
+            ("http://prefill", WorkerType::Prefill),
+            ("http://decode", WorkerType::Decode),
+        ] {
+            let worker = BasicWorkerBuilder::new(url)
+                .worker_type(worker_type)
+                .model(ModelCard::new("GLM-5.2").with_alias("GLM-5.2-Coding"))
+                .build();
+            worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            router.worker_registry.register(Arc::new(worker)).unwrap();
+        }
+
+        let (prefill, decode) = router
+            .select_pd_pair("GLM-5.2-Coding", PlacementInputs::default(), None)
+            .expect("alias should select a PD pair");
+        assert_eq!(prefill.url(), "http://prefill");
+        assert_eq!(decode.url(), "http://decode");
+
+        assert!(router
+            .select_pd_pair("GLM-5.2-Unknown", PlacementInputs::default(), None)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_empty_worker_lists() {
+        let router = create_test_pd_router();
+
+        let result = router.select_pd_pair(UNKNOWN_MODEL_ID, PlacementInputs::default(), None);
+
+        assert!(result.is_err());
+        // No workers at all is the pre-existing unavailable string, not a shed:
+        // an empty pool has nothing to be overloaded.
+        match PDRouter::pair_failure(*result.unwrap_err()) {
+            PdSelectionFailure::Unavailable(error) => {
+                assert!(error.contains("No prefill workers available"));
+            }
+            PdSelectionFailure::Shed(_) => panic!("an empty fleet is not an overload shed"),
+            PdSelectionFailure::Incompatible(_) => {
+                panic!("an empty fleet has no pairing to be incompatible about")
+            }
+            PdSelectionFailure::QueueFull | PdSelectionFailure::QueueTimeout => {
+                panic!("selection without admission cannot be queued")
+            }
+        }
+    }
+
+    /// Loopback stub answering `{}` on any path, recording each request's
+    /// path and JSON body.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    async fn spawn_recording_stub(
+        reply: &'static str,
+    ) -> (String, Arc<std::sync::Mutex<Vec<(String, Value)>>>) {
+        let seen: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(axum::routing::any(move |req: Request| {
+            let log = Arc::clone(&log);
+            async move {
+                let path = req.uri().path().to_string();
+                let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                log.lock().unwrap().push((path, json));
+                ([(CONTENT_TYPE, "application/json")], reply)
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn messages_and_responses_dispatch_to_their_worker_routes() {
+        let (prefill_url, prefill_seen) = spawn_recording_stub("{}").await;
+        let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+
+        let router = create_test_pd_router();
+        router
+            .worker_registry
+            .register_or_replace(Arc::from(create_test_worker(
+                prefill_url,
+                WorkerType::Prefill,
+                true,
+            )));
+        router
+            .worker_registry
+            .register_or_replace(Arc::from(create_test_worker(
+                decode_url,
+                WorkerType::Decode,
+                true,
+            )));
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let messages: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "m",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .expect("valid messages request");
+        let response = router
+            .route_messages(None, &tenant, messages, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let responses: ResponsesRequest = serde_json::from_value(json!({
+            "model": "m",
+            "input": "hi",
+        }))
+        .expect("valid responses request");
+        let response = router
+            .route_responses(None, &tenant, responses, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Both legs of each dispatch hit the endpoint's exact worker route
+        // with bootstrap fields injected into the forwarded JSON.
+        for seen in [&prefill_seen, &decode_seen] {
+            let seen = seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let paths: Vec<&str> = seen.iter().map(|(path, _)| path.as_str()).collect();
+            assert_eq!(paths, ["/v1/messages", "/v1/responses"]);
+            for (path, body) in seen.iter() {
+                for key in ["bootstrap_host", "bootstrap_port", "bootstrap_room"] {
+                    assert!(
+                        body.get(key).is_some(),
+                        "{path} leg body is missing injected {key}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn both_legs_forward_client_numbers_exactly() {
+        let (prefill_url, prefill_seen) = spawn_recording_stub("{}").await;
+        let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+
+        let router = create_test_pd_router();
+        for (url, worker_type) in [
+            (prefill_url, WorkerType::Prefill),
+            (decode_url, WorkerType::Decode),
+        ] {
+            router
+                .worker_registry
+                .register_or_replace(Arc::from(create_test_worker(url, worker_type, true)));
+        }
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let chat: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.7,
+            "top_p": 0.95,
+        }))
+        .expect("valid chat request");
+        let response = router
+            .route_chat(None, &tenant, chat, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // The typed request stores these as f32; 0.95f32 widened to f64 is
+        // 0.949999988079071, which is not the number the client sent.
+        for seen in [&prefill_seen, &decode_seen] {
+            let seen = seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (_, body) = &seen[0];
+            assert_eq!(body["temperature"], json!(0.7));
+            assert_eq!(body["top_p"], json!(0.95));
+            assert!(body.get("bootstrap_room").is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_count_tokens_tracks_load_auth_and_body_failure() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        for (client_auth, truncated) in [(None, false), (Some("Bearer client-key"), true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("http://{}", listener.local_addr().unwrap()))
+                    .worker_type(WorkerType::Prefill)
+                    .api_key("worker-key".to_string())
+                    .circuit_breaker_config(crate::worker::CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        ..Default::default()
+                    })
+                    .build(),
+            );
+            worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            let router = create_test_pd_router();
+            router.worker_registry.register_or_replace(worker.clone());
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            let body = serde_json::from_value(json!({"model": "m", "messages": []})).unwrap();
+            let mut headers = HeaderMap::new();
+            if let Some(auth) = client_auth {
+                headers.insert("authorization", HeaderValue::from_static(auth));
+            }
+            let server = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut request_headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    assert!(!line.is_empty());
+                    request_headers.push_str(&line);
+                }
+                let length: usize = request_headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                socket.read_exact(&mut vec![0; length]).await.unwrap();
+                assert_eq!(worker.load(), 1);
+                let auth = client_auth.unwrap_or("Bearer worker-key");
+                assert!(request_headers.contains(&format!("authorization: {auth}\r\n")));
+                let length = if truncated { 100 } else { 2 };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{{}}"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            };
+            let (response, ()) = tokio::time::timeout(ROUND_TRIP_GUARD, async {
+                tokio::join!(
+                    router.route_messages_count_tokens(
+                        Some(&headers),
+                        &tenant,
+                        body,
+                        UNKNOWN_MODEL_ID
+                    ),
+                    server,
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                response.status(),
+                if truncated {
+                    StatusCode::BAD_GATEWAY
+                } else {
+                    StatusCode::OK
+                }
+            );
+            assert_eq!(worker.load(), 0);
+            assert_eq!(worker.circuit_breaker_can_execute(), !truncated);
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_count_tokens_uses_one_prefill_worker_and_no_bootstrap() {
+        let (prefill_url, prefill_seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
+        let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+
+        let router = create_test_pd_router();
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let body = || -> CountMessageTokensRequest {
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "context_management": {"edits": []},
+                "mcp_servers": [{"type": "url", "name": "tools", "url": "https://example.com"}],
+            }))
+            .expect("valid count_tokens request")
+        };
+
+        // No prefill worker: nothing to count on.
+        let response = router
+            .route_messages_count_tokens(None, &tenant, body(), UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        for (url, worker_type) in [
+            (prefill_url, WorkerType::Prefill),
+            (decode_url, WorkerType::Decode),
+        ] {
+            router
+                .worker_registry
+                .register_or_replace(Arc::from(create_test_worker(url, worker_type, true)));
+        }
+        let response = router
+            .route_messages_count_tokens(None, &tenant, body(), UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        assert_eq!(&bytes[..], br#"{"input_tokens":42}"#);
+
+        let prefill_seen = prefill_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(prefill_seen.len(), 1);
+        let (path, forwarded) = &prefill_seen[0];
+        assert_eq!(path, "/v1/messages/count_tokens");
+        let original = serde_json::to_value(body()).unwrap();
+        for field in ["context_management", "mcp_servers"] {
+            assert_eq!(forwarded[field], original[field]);
+            assert!(!forwarded[field].is_null());
+        }
+        assert!(forwarded.get("bootstrap_room").is_none());
+        assert!(decode_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
+    }
+
+    /// Serves `app` on an ephemeral loopback port.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    async fn spawn_stub(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn register_pd_pair(router: &PDRouter, prefill_url: String, decode_url: String) {
+        for (url, worker_type) in [
+            (prefill_url, WorkerType::Prefill),
+            (decode_url, WorkerType::Decode),
+        ] {
+            router
+                .worker_registry
+                .register_or_replace(Arc::from(create_test_worker(url, worker_type, true)));
+        }
+    }
+
+    fn streaming_chat() -> ChatCompletionRequest {
+        serde_json::from_value(json!({
+            "model": "m",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .expect("valid chat request")
+    }
+
+    const DECODE_SSE: &str = "data: {\"choices\":[]}\n\ndata: [DONE]\n\n";
+
+    /// Reports on drop whether the prefill SSE body was read to its end. A
+    /// body dropped early means the gateway closed the prefill connection.
+    struct PrefillBodyProbe {
+        completed: bool,
+        report: Option<oneshot::Sender<bool>>,
+    }
+
+    impl PrefillBodyProbe {
+        fn mark_completed(&mut self) {
+            self.completed = true;
+        }
+    }
+
+    impl Drop for PrefillBodyProbe {
+        fn drop(&mut self) {
+            if let Some(report) = self.report.take() {
+                let _ = report.send(self.completed);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_commits_on_decode_head_and_drains_prefill_body() {
+        check_prefill_drain(false).await;
+        check_prefill_drain(true).await;
+    }
+
+    /// On the early-commit path the drain owns the prefill outcome: the
+    /// attempt's status (the decode's 2xx) must not reset the failures the
+    /// drain records, or a prefill whose body keeps failing never trips a
+    /// breaker with a threshold above one.
+    #[test]
+    fn a_drained_prefill_outcome_is_not_overwritten_by_the_attempt_status() {
+        let breaker = crate::worker::CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..Default::default()
+        };
+        let worker = |name: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(format!("http://{name}:8000"))
+                    .worker_type(worker_type)
+                    .circuit_breaker_config(breaker.clone())
+                    .build(),
+            )
+        };
+        let decode = worker("decode", WorkerType::Decode);
+        for (outcome, trips) in [
+            (PrefillOutcome::Drained, true),
+            (PrefillOutcome::FromStatus, false),
+        ] {
+            let prefill = worker("prefill", WorkerType::Prefill);
+            for _ in 0..2 {
+                // What the drain records when the prefill body fails.
+                prefill.record_outcome(StatusCode::BAD_GATEWAY.as_u16());
+                PDRouter::record_attempt_outcomes(
+                    prefill.as_ref(),
+                    decode.as_ref(),
+                    StatusCode::OK,
+                    outcome,
+                );
+            }
+            assert_eq!(!prefill.circuit_breaker_can_execute(), trips, "{outcome:?}");
+        }
+        assert!(decode.circuit_breaker_can_execute());
+    }
+
+    /// Streaming /v1/messages takes the same early commit as chat: the client
+    /// stream starts on the decode head while the prefill body is still open.
+    #[tokio::test]
+    async fn stream_messages_commits_on_the_decode_head() {
+        let guard = std::time::Duration::from_secs(60);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let prefill_release = Arc::clone(&release);
+        let prefill = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move || {
+                let release = Arc::clone(&prefill_release);
+                async move {
+                    let body = futures_util::stream::unfold(
+                        (0u8, release),
+                        move |(step, release)| async move {
+                            match step {
+                                0 => Some((
+                                    Ok::<_, std::io::Error>(Bytes::from_static(b": keepalive\n\n")),
+                                    (1, release),
+                                )),
+                                1 => {
+                                    release.notified().await;
+                                    Some((Ok(Bytes::from_static(b"data: {}\n\n")), (2, release)))
+                                }
+                                _ => None,
+                            }
+                        },
+                    );
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(body),
+                    )
+                }
+            }),
+        );
+        let decode = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(|| async { ([(CONTENT_TYPE, "text/event-stream")], DECODE_SSE) }),
+        );
+        let router = create_test_pd_router();
+        let prefill: Arc<dyn Worker> = Arc::from(create_test_worker(
+            spawn_stub(prefill).await,
+            WorkerType::Prefill,
+            true,
+        ));
+        let decode: Arc<dyn Worker> = Arc::from(create_test_worker(
+            spawn_stub(decode).await,
+            WorkerType::Decode,
+            true,
+        ));
+        router.worker_registry.register_or_replace(prefill.clone());
+        router.worker_registry.register_or_replace(decode.clone());
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let request: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "m",
+            "max_tokens": 16,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .expect("valid messages request");
+
+        let response = tokio::time::timeout(
+            guard,
+            router.route_messages(None, &tenant, request, UNKNOWN_MODEL_ID),
+        )
+        .await
+        .expect("the client stream must not wait for the prefill body");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = tokio::time::timeout(
+            guard,
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("decode stream must complete while prefill is still open")
+        .expect("response body");
+        assert_eq!(&body[..], DECODE_SSE.as_bytes());
+        assert_eq!(
+            prefill.load(),
+            1,
+            "the prefill guard is held until its body drains"
+        );
+        release.notify_one();
+        tokio::time::timeout(guard, async {
+            while prefill.load() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prefill load must be released after draining");
+        assert!(prefill.circuit_breaker_can_execute());
+    }
+
+    async fn check_prefill_drain(fail_body: bool) {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (report_tx, report_rx) = oneshot::channel();
+        let report_tx = Arc::new(std::sync::Mutex::new(Some(report_tx)));
+        let prefill_release = Arc::clone(&release);
+        // Prefill answers 200 at once but holds its body open until released,
+        // like an engine that streams only once prefill and KV transfer end.
+        let prefill = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let release = Arc::clone(&prefill_release);
+                let probe = PrefillBodyProbe {
+                    completed: false,
+                    report: report_tx.lock().unwrap().take(),
+                };
+                async move {
+                    let body = futures_util::stream::unfold(
+                        (0u8, probe, release),
+                        move |(step, mut probe, release)| async move {
+                            match step {
+                                0 => Some((
+                                    Ok::<_, std::io::Error>(Bytes::from_static(b": keepalive\n\n")),
+                                    (1, probe, release),
+                                )),
+                                1 => {
+                                    release.notified().await;
+                                    if fail_body {
+                                        return Some((
+                                            Err(std::io::Error::other("prefill body failed")),
+                                            (2, probe, release),
+                                        ));
+                                    }
+                                    Some((
+                                        Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+                                        (2, probe, release),
+                                    ))
+                                }
+                                _ => {
+                                    probe.mark_completed();
+                                    None
+                                }
+                            }
+                        },
+                    );
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(body),
+                    )
+                }
+            }),
+        );
+        let decode = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async { ([(CONTENT_TYPE, "text/event-stream")], DECODE_SSE) }),
+        );
+        let router = create_test_pd_router();
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(spawn_stub(prefill).await)
+                .worker_type(WorkerType::Prefill)
+                .circuit_breaker_config(crate::worker::CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        prefill.set_status(openai_protocol::worker::WorkerStatus::Ready);
+        let decode: Arc<dyn Worker> = Arc::from(create_test_worker(
+            spawn_stub(decode).await,
+            WorkerType::Decode,
+            true,
+        ));
+        router.worker_registry.register_or_replace(prefill.clone());
+        router.worker_registry.register_or_replace(decode.clone());
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let response = tokio::time::timeout(
+            ROUND_TRIP_GUARD,
+            router.route_chat(None, &tenant, streaming_chat(), UNKNOWN_MODEL_ID),
+        )
+        .await
+        .expect("the client stream must not wait for the prefill body");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = tokio::time::timeout(
+            ROUND_TRIP_GUARD,
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("decode stream must complete while prefill is still open")
+        .expect("response body");
+        assert_eq!(&body[..], DECODE_SSE.as_bytes());
+        assert_eq!(prefill.load(), 1);
+        assert_eq!(decode.load(), 0);
+
+        release.notify_one();
+        let completed = tokio::time::timeout(ROUND_TRIP_GUARD, report_rx)
+            .await
+            .expect("prefill body must be released")
+            .expect("probe report");
+        assert_eq!(completed, !fail_body);
+        tokio::time::timeout(ROUND_TRIP_GUARD, async {
+            while prefill.load() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prefill load must be released after draining");
+        assert_eq!(prefill.circuit_breaker_can_execute(), !fail_body);
+    }
+
+    #[tokio::test]
+    async fn stream_prefill_error_head_is_not_committed() {
+        let prefill = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                (StatusCode::SERVICE_UNAVAILABLE, r#"{"error":"busy"}"#)
+            }),
+        );
+        let decode = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async { ([(CONTENT_TYPE, "text/event-stream")], DECODE_SSE) }),
+        );
+        let mut router = create_test_pd_router();
+        router.retry_config.max_retries = 1;
+        register_pd_pair(&router, spawn_stub(prefill).await, spawn_stub(decode).await);
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let response = router
+            .route_chat(None, &tenant, streaming_chat(), UNKNOWN_MODEL_ID)
+            .await;
+
+        // A prefill 5xx stays a status the retry layer and the client can act
+        // on, not a 200 carrying an in-band stream error.
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_dispatches_sequentially_with_nixl_relay() {
+        let (prefill_url, prefill_seen) = spawn_recording_stub(
+            r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#,
+        )
+        .await;
+        let (decode_url, decode_seen) =
+            spawn_recording_stub(r#"{"object":"chat.completion"}"#).await;
+
+        let router = create_test_pd_router();
+        let prefill = BasicWorkerBuilder::new(prefill_url)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector("NixlConnector")
+            .build();
+        prefill.set_status(openai_protocol::worker::WorkerStatus::Ready);
+        let decode = BasicWorkerBuilder::new(decode_url)
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .build();
+        decode.set_status(openai_protocol::worker::WorkerStatus::Ready);
+        router
+            .worker_registry
+            .register_or_replace(Arc::new(prefill));
+        router.worker_registry.register_or_replace(Arc::new(decode));
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let chat: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "max_tokens": 50,
+            "top_p": 0.95,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .expect("valid chat request");
+        let response = router
+            .route_chat(None, &tenant, chat, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Prefill leg: sanitized to a one-token unstreamed probe, tagged with
+        // the NIXL handoff params.
+        let prefill_seen = prefill_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(prefill_seen.len(), 1, "exactly one prefill request");
+        let (path, body) = &prefill_seen[0];
+        assert_eq!(path, "/v1/chat/completions");
+        assert_eq!(body.get("max_tokens"), Some(&Value::from(1)));
+        assert_eq!(body.get("top_p"), Some(&json!(0.95)));
+        assert_eq!(body.get("stream"), Some(&Value::Bool(false)));
+        assert_eq!(body.get("stream_options"), None);
+        assert_eq!(
+            body.pointer("/kv_transfer_params/do_remote_decode"),
+            Some(&Value::Bool(true))
+        );
+
+        // Decode leg: original sampling, carrying the params the prefill
+        // engine returned — proof the legs ran sequentially.
+        let decode_seen = decode_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(decode_seen.len(), 1, "exactly one decode request");
+        let (path, body) = &decode_seen[0];
+        assert_eq!(path, "/v1/chat/completions");
+        assert_eq!(body.get("max_tokens"), Some(&Value::from(50)));
+        assert_eq!(body.get("top_p"), Some(&json!(0.95)));
+        assert_eq!(
+            body.pointer("/kv_transfer_params/remote_engine_id"),
+            Some(&Value::from("eng0"))
+        );
+        assert_eq!(body.get("bootstrap_room"), None, "no bootstrap on vLLM PD");
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_fanout_skips_the_prefill_leg() {
+        let (prefill_url, prefill_seen) = spawn_recording_stub("{}").await;
+        let (decode_url, decode_seen) =
+            spawn_recording_stub(r#"{"object":"chat.completion"}"#).await;
+
+        let router = create_test_pd_router();
+        let prefill = BasicWorkerBuilder::new(prefill_url)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector("NixlConnector")
+            .build();
+        prefill.set_status(openai_protocol::worker::WorkerStatus::Ready);
+        let decode = BasicWorkerBuilder::new(decode_url)
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .build();
+        decode.set_status(openai_protocol::worker::WorkerStatus::Ready);
+        router
+            .worker_registry
+            .register_or_replace(Arc::new(prefill));
+        router.worker_registry.register_or_replace(Arc::new(decode));
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let chat: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "n": 2,
+            "max_tokens": 50,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .expect("valid chat request");
+        let response = router
+            .route_chat(None, &tenant, chat, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // The single-consumer KV handoff cannot serve an n>1 fan-out, so the
+        // prefill leg is skipped entirely rather than burned for nothing.
+        let prefill_seen = prefill_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(prefill_seen.is_empty(), "prefill leg must not be contacted");
+
+        let decode_seen = decode_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(decode_seen.len(), 1, "exactly one decode request");
+        let (_, body) = &decode_seen[0];
+        assert_eq!(body.get("n"), Some(&Value::from(2)));
+        assert_eq!(body.get("kv_transfer_params"), None);
+    }
+
+    type Seen = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+    /// What the MoRI-IO producer stub answers a prefill leg with.
+    #[derive(Debug, Clone, Copy)]
+    enum StubHandoff {
+        /// The handoff a vLLM 0.30 producer returns, under the minted id.
+        Minted,
+        /// The same handoff under another request's transfer id.
+        Foreign,
+        /// No kv_transfer_params at all.
+        Missing,
+        /// The minted handoff, naming a notify port the prefill is not labeled with.
+        OtherNotifyPort,
+        /// The minted handoff with its block ids as a string.
+        MalformedBlockIds,
+        /// The minted handoff naming another address of the prefill engine
+        /// than its label, with the labeled ports.
+        OtherHost,
+    }
+
+    fn stub_handoff(transfer_id: &Value) -> Value {
+        json!({
+            "do_remote_prefill": true, "do_remote_decode": false,
+            "remote_block_ids": [[7, 8]], "remote_engine_id": "10.0.0.1:6301",
+            "remote_host": "10.0.0.1", "remote_handshake_port": "6301",
+            "remote_notify_port": "61005", "tp_size": 2,
+            "transfer_id": transfer_id,
+        })
+    }
+
+    /// A MoRI-IO producer stub that records each request it answers.
+    async fn spawn_moriio_prefill_stub(handoff: StubHandoff) -> (String, Seen) {
+        let seen: Seen = Arc::default();
+        let log = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(axum::routing::any(move |req: Request| {
+            let log = Arc::clone(&log);
+            async move {
+                let path = req.uri().path().to_string();
+                let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let minted = body
+                    .pointer("/kv_transfer_params/transfer_id")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let reply = match handoff {
+                    StubHandoff::Minted => json!({"kv_transfer_params": stub_handoff(&minted)}),
+                    StubHandoff::Foreign => {
+                        json!({"kv_transfer_params": stub_handoff(&json!("tx-foreign"))})
+                    }
+                    StubHandoff::Missing => json!({}),
+                    StubHandoff::OtherNotifyPort => {
+                        let mut params = stub_handoff(&minted);
+                        params["remote_notify_port"] = json!("61006");
+                        json!({"kv_transfer_params": params})
+                    }
+                    StubHandoff::MalformedBlockIds => {
+                        let mut params = stub_handoff(&minted);
+                        params["remote_block_ids"] = json!("7,8");
+                        json!({"kv_transfer_params": params})
+                    }
+                    StubHandoff::OtherHost => {
+                        let mut params = stub_handoff(&minted);
+                        params["remote_host"] = json!("10.9.9.9");
+                        params["remote_engine_id"] = json!("10.9.9.9:6301");
+                        json!({"kv_transfer_params": params})
+                    }
+                };
+                log.lock().unwrap().push((path, body));
+                axum::Json(reply)
+            }
+        }));
+        (spawn_stub(app).await, seen)
+    }
+
+    /// Register a MoRI-IO pair; a `None` prefill mode registers a prefill
+    /// worker without any KV connector.
+    fn register_moriio_pair(
+        router: &PDRouter,
+        prefill: (String, Option<&str>),
+        decode: (String, &str),
+    ) {
+        register_moriio_pair_with(router, prefill, decode, &[]);
+    }
+
+    const CONCURRENT_WRITE: (&str, &str) = ("moriio_write_dispatch", "concurrent");
+
+    /// As [`register_moriio_pair`], with extra labels on the decode worker.
+    fn register_moriio_pair_with(
+        router: &PDRouter,
+        (prefill_url, prefill_mode): (String, Option<&str>),
+        (decode_url, decode_mode): (String, &str),
+        decode_labels: &[(&str, &str)],
+    ) {
+        let mut prefill = BasicWorkerBuilder::new(prefill_url)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Vllm);
+        if let Some(mode) = prefill_mode {
+            prefill = prefill
+                .kv_connector("MoRIIOConnector")
+                .label("moriio_mode", mode)
+                .label("moriio_host", "10.0.0.1");
+        }
+        let mut decode = BasicWorkerBuilder::new(decode_url)
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector("MoRIIOConnector")
+            .label("moriio_mode", decode_mode)
+            .label("moriio_host", "10.0.0.2")
+            .label("moriio_notify_port", "62005")
+            .label("tp_size", "4");
+        for (key, value) in decode_labels {
+            decode = decode.label(*key, *value);
+        }
+        for worker in [prefill.build(), decode.build()] {
+            worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            router.worker_registry.register_or_replace(Arc::new(worker));
+        }
+    }
+
+    /// Send a minimal request for `route`, with `extra` merged over its
+    /// fields, carrying `kv_transfer_params` of the client's own.
+    async fn moriio_call(
+        router: &PDRouter,
+        route: &str,
+        headers: Option<&HeaderMap>,
+        extra: &Value,
+    ) -> Response {
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let mut body = json!({
+            "model": "m",
+            "max_tokens": 50,
+            "kv_transfer_params": {"remote_host": "client-chosen"},
+        });
+        let fields = body.as_object_mut().unwrap();
+        match route {
+            "/v1/chat/completions" => {
+                fields.insert(
+                    "messages".into(),
+                    json!([{"role": "user", "content": "hi"}]),
+                );
+            }
+            "/v1/completions" => {
+                fields.insert("prompt".into(), json!("hi"));
+            }
+            _ => {
+                fields.clear();
+                fields.insert("text".into(), json!("hi"));
+            }
+        }
+        fields.extend(extra.as_object().cloned().unwrap_or_default());
+        match route {
+            "/v1/chat/completions" => {
+                let request = serde_json::from_value(body).expect("valid chat request");
+                router
+                    .route_chat(headers, &tenant, request, UNKNOWN_MODEL_ID)
+                    .await
+            }
+            "/v1/completions" => {
+                let request = serde_json::from_value(body).expect("valid completion request");
+                router
+                    .route_completion(headers, &tenant, request, UNKNOWN_MODEL_ID)
+                    .await
+            }
+            _ => {
+                let request = serde_json::from_value(body).expect("valid generate request");
+                router
+                    .route_generate(headers, &tenant, request, UNKNOWN_MODEL_ID)
+                    .await
+            }
+        }
+    }
+
+    fn error_code(response: &Response) -> Option<&str> {
+        response
+            .headers()
+            .get(error::HEADER_X_SMG_ERROR_CODE)
+            .and_then(|v| v.to_str().ok())
+    }
+
+    fn taken(seen: &Seen) -> Vec<(String, Value)> {
+        std::mem::take(
+            &mut *seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_tags_prefill_and_relays_the_validated_handoff() {
+        let sequential = [("moriio_write_dispatch", "sequential")];
+        for (mode, decode_labels, route) in [
+            ("read", &[][..], "/v1/chat/completions"),
+            ("read", &[CONCURRENT_WRITE][..], "/v1/chat/completions"),
+            ("write", &[][..], "/v1/chat/completions"),
+            ("write", &sequential[..], "/v1/chat/completions"),
+            ("write", &[CONCURRENT_WRITE][..], "/v1/chat/completions"),
+            ("read", &[][..], "/v1/completions"),
+            ("write", &[][..], "/v1/completions"),
+            ("write", &[CONCURRENT_WRITE][..], "/v1/completions"),
+        ] {
+            let (prefill_url, prefill_seen) = spawn_moriio_prefill_stub(StubHandoff::Minted).await;
+            let (decode_url, decode_seen) = spawn_recording_stub(r#"{"choices":[]}"#).await;
+            let router = create_test_pd_router();
+            register_moriio_pair_with(
+                &router,
+                (prefill_url, Some(mode)),
+                (decode_url, mode),
+                decode_labels,
+            );
+            let case = format!("{mode} {decode_labels:?} {route}");
+
+            let stops = json!({"stop": ["\n"], "stop_token_ids": [7]});
+            let response = moriio_call(&router, route, None, &stops).await;
+            assert_eq!(response.status(), StatusCode::OK, "{case}");
+
+            let prefill = taken(&prefill_seen);
+            assert_eq!(prefill.len(), 1, "{case}: one prefill request");
+            assert_eq!(prefill[0].0, route);
+            let params = prefill[0].1.get("kv_transfer_params").unwrap();
+            let transfer_id = params.get("transfer_id").and_then(Value::as_str).unwrap();
+            assert!(transfer_id.starts_with("tx-"), "{case}: {transfer_id}");
+            let mut expected = json!({
+                "do_remote_decode": true, "do_remote_prefill": false,
+                "remote_engine_id": null, "remote_block_ids": null,
+                "transfer_id": transfer_id, "remote_dp_size": 1, "remote_tp_size": 4,
+            });
+            if mode == "write" {
+                // The producer pushes before the decode leg exists, so it is
+                // told where; the client's own remote_host never reaches it.
+                expected["remote_host"] = json!("10.0.0.2");
+                expected["remote_handshake_port"] = json!(6301);
+                expected["remote_notify_port"] = json!(62005);
+            }
+            assert_eq!(params, &expected, "{case}");
+            assert_eq!(prefill[0].1.get("max_tokens"), Some(&Value::from(1)));
+            // The prefill must stop at its cap to return a handoff.
+            assert_eq!(prefill[0].1.get("ignore_eos"), Some(&json!(true)));
+            assert_eq!(prefill[0].1.get("stop"), None);
+            assert_eq!(prefill[0].1.get("stop_token_ids"), None);
+
+            let decode = taken(&decode_seen);
+            assert_eq!(decode.len(), 1, "{case}: one decode request");
+            assert_eq!(decode[0].0, route);
+            // READ ignores the dispatch label: its decode engine pulls what the
+            // prefill reports.
+            let concurrent = mode == "write" && decode_labels.contains(&CONCURRENT_WRITE);
+            let expected_decode = if concurrent {
+                // Minted up front: the decode leg goes out with the prefill.
+                json!({
+                    "do_remote_decode": false, "do_remote_prefill": true,
+                    "remote_engine_id": null, "remote_block_ids": null,
+                    "transfer_id": transfer_id, "remote_dp_size": 1,
+                    "remote_host": "10.0.0.1", "remote_handshake_port": 6301,
+                    "remote_notify_port": 61005,
+                })
+            } else {
+                // Relayed verbatim, so `tp_size` stays the prefill's own TP.
+                stub_handoff(&json!(transfer_id))
+            };
+            assert_eq!(
+                decode[0].1.get("kv_transfer_params"),
+                Some(&expected_decode),
+                "{case}"
+            );
+            assert_eq!(decode[0].1.get("max_tokens"), Some(&Value::from(50)));
+            assert_eq!(decode[0].1.get("stop"), stops.get("stop"));
+            assert_eq!(
+                decode[0].1.get("stop_token_ids"),
+                stops.get("stop_token_ids")
+            );
+            assert_eq!(decode[0].1.get("ignore_eos"), None);
+        }
+    }
+
+    /// The data-parallel rank header and the body of each request a stub got.
+    type RankSeen = Arc<std::sync::Mutex<Vec<(Option<String>, Value)>>>;
+
+    fn rank_header(req: &Request) -> Option<String> {
+        req.headers()
+            .get(DATA_PARALLEL_RANK_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    /// A MoRI-IO producer stub with four data-parallel ranks. Like a vLLM 0.30
+    /// producer, its handoff names the rank the request ran on: the routed
+    /// one, or `answer_rank` when set.
+    async fn spawn_moriio_dp_prefill_stub(answer_rank: Option<u64>) -> (String, RankSeen) {
+        let seen: RankSeen = Arc::default();
+        let log = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(axum::routing::any(move |req: Request| {
+            let log = Arc::clone(&log);
+            async move {
+                let rank = rank_header(&req);
+                let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let mut handoff = stub_handoff(
+                    body.pointer("/kv_transfer_params/transfer_id")
+                        .unwrap_or(&Value::Null),
+                );
+                let ran_on = answer_rank
+                    .or_else(|| rank.as_deref().and_then(|r| r.parse().ok()))
+                    .unwrap_or(0);
+                handoff["remote_dp_rank"] = json!(ran_on);
+                handoff["remote_dp_rank_override"] = json!(true);
+                handoff["remote_dp_size"] = json!(4);
+                log.lock().unwrap().push((rank, body));
+                axum::Json(json!({"kv_transfer_params": handoff}))
+            }
+        }));
+        (spawn_stub(app).await, seen)
+    }
+
+    async fn spawn_moriio_dp_decode_stub() -> (String, RankSeen) {
+        let seen: RankSeen = Arc::default();
+        let log = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(axum::routing::any(move |req: Request| {
+            let log = Arc::clone(&log);
+            async move {
+                let rank = rank_header(&req);
+                let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                log.lock().unwrap().push((rank, body));
+                ([(CONTENT_TYPE, "application/json")], r#"{"choices":[]}"#)
+            }
+        }));
+        (spawn_stub(app).await, seen)
+    }
+
+    /// Register a MoRI-IO pair whose engines run the given numbers of
+    /// data-parallel ranks, with extra labels on the decode worker.
+    fn register_moriio_dp_pair(
+        router: &PDRouter,
+        (prefill_url, prefill_dp): (String, &str),
+        (decode_url, decode_dp): (String, &str),
+        mode: &str,
+        decode_labels: &[(&str, &str)],
+    ) {
+        let prefill = BasicWorkerBuilder::new(prefill_url)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector("MoRIIOConnector")
+            .label("moriio_mode", mode)
+            .label("moriio_host", "10.0.0.1")
+            .label("dp_size", prefill_dp);
+        let mut decode = BasicWorkerBuilder::new(decode_url)
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector("MoRIIOConnector")
+            .label("moriio_mode", mode)
+            .label("moriio_host", "10.0.0.2")
+            .label("dp_size", decode_dp);
+        for (key, value) in decode_labels {
+            decode = decode.label(*key, *value);
+        }
+        for worker in [prefill.build(), decode.build()] {
+            worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            router.worker_registry.register_or_replace(Arc::new(worker));
+        }
+    }
+
+    fn taken_ranked(seen: &RankSeen) -> Vec<(Option<String>, Value)> {
+        std::mem::take(
+            &mut *seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_pins_both_legs_to_one_dp_rank() {
+        for (mode, decode_labels) in [
+            ("read", &[][..]),
+            ("write", &[][..]),
+            ("write", &[CONCURRENT_WRITE][..]),
+        ] {
+            let (prefill_url, prefill_seen) = spawn_moriio_dp_prefill_stub(None).await;
+            let (decode_url, decode_seen) = spawn_moriio_dp_decode_stub().await;
+            let router = create_test_pd_router();
+            register_moriio_dp_pair(
+                &router,
+                (prefill_url, "4"),
+                (decode_url, "4"),
+                mode,
+                decode_labels,
+            );
+            let case = format!("{mode} {decode_labels:?}");
+            for _ in 0..4 {
+                let response = moriio_call(&router, "/v1/completions", None, &json!({})).await;
+                assert_eq!(response.status(), StatusCode::OK, "{case}");
+            }
+
+            let decode = taken_ranked(&decode_seen);
+            let mut ranks = Vec::new();
+            for (prefill_rank, prefill_body) in taken_ranked(&prefill_seen) {
+                let params = prefill_body.get("kv_transfer_params").unwrap();
+                let rank: u64 = prefill_rank.as_deref().unwrap().parse().unwrap();
+                assert_eq!(params["remote_dp_size"], 4, "{case}");
+                assert_eq!(params["remote_dp_rank"], rank, "{case}");
+                let transfer_id = &params["transfer_id"];
+                let (decode_rank, decode_body) = decode
+                    .iter()
+                    .find(|(_, body)| &body["kv_transfer_params"]["transfer_id"] == transfer_id)
+                    .unwrap();
+                assert_eq!(decode_rank, &prefill_rank, "{case}: one rank for both legs");
+                let decode_params = &decode_body["kv_transfer_params"];
+                assert_eq!(decode_params["remote_dp_rank"], rank, "{case}");
+                if decode_labels.contains(&CONCURRENT_WRITE) {
+                    assert_eq!(decode_params["remote_dp_size"], 4, "{case}");
+                    assert_eq!(decode_params.get("remote_dp_rank_override"), None);
+                } else {
+                    // Relayed verbatim from the producer.
+                    assert_eq!(decode_params["remote_dp_rank_override"], true, "{case}");
+                }
+                ranks.push(rank);
+            }
+            ranks.sort_unstable();
+            assert_eq!(ranks, [0, 1, 2, 3], "{case}: every rank in turn");
+        }
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_refuses_a_pair_with_different_dp_sizes() {
+        for (prefill_dp, decode_dp) in [("4", "1"), ("1", "4"), ("2", "4")] {
+            let (prefill_url, prefill_seen) = spawn_moriio_dp_prefill_stub(None).await;
+            let (decode_url, decode_seen) = spawn_moriio_dp_decode_stub().await;
+            let router = create_test_pd_router();
+            register_moriio_dp_pair(
+                &router,
+                (prefill_url, prefill_dp),
+                (decode_url, decode_dp),
+                "write",
+                &[],
+            );
+            let response = moriio_call(&router, "/v1/completions", None, &json!({})).await;
+            let case = format!("prefill dp {prefill_dp}, decode dp {decode_dp}");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            assert_eq!(error_code(&response), Some("moriio_pair_misconfigured"));
+            assert!(taken_ranked(&prefill_seen).is_empty(), "{case}");
+            assert!(taken_ranked(&decode_seen).is_empty(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_fails_a_handoff_from_another_dp_rank() {
+        for decode_labels in [&[][..], &[CONCURRENT_WRITE][..]] {
+            // The producer reports rank 0 whatever rank the request went to.
+            // A retry would go to the next rank, so allow only one attempt.
+            let (prefill_url, prefill_seen) = spawn_moriio_dp_prefill_stub(Some(0)).await;
+            let (decode_url, decode_seen) = spawn_moriio_dp_decode_stub().await;
+            let router = single_attempt_router();
+            register_moriio_dp_pair(
+                &router,
+                (prefill_url, "4"),
+                (decode_url, "4"),
+                "write",
+                decode_labels,
+            );
+            let pinned_to_0 = moriio_call(&router, "/v1/completions", None, &json!({})).await;
+            assert_eq!(pinned_to_0.status(), StatusCode::OK, "{decode_labels:?}");
+            let pinned_to_1 = moriio_call(&router, "/v1/completions", None, &json!({})).await;
+            assert_eq!(
+                pinned_to_1.status(),
+                StatusCode::BAD_GATEWAY,
+                "{decode_labels:?}"
+            );
+            assert_eq!(error_code(&pinned_to_1), Some("moriio_handoff_invalid"));
+            assert_eq!(taken_ranked(&prefill_seen).len(), 2);
+            // A sequential decode leg is never sent; a concurrent one went out
+            // with the prefill, and its answer is dropped.
+            let decode_legs = if decode_labels.is_empty() { 1 } else { 2 };
+            assert_eq!(taken_ranked(&decode_seen).len(), decode_legs);
+        }
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_takes_a_handoff_host_other_than_the_label() {
+        for decode_labels in [&[][..], &[CONCURRENT_WRITE][..]] {
+            let (prefill_url, _) = spawn_moriio_prefill_stub(StubHandoff::OtherHost).await;
+            let (decode_url, decode_seen) = spawn_recording_stub(r#"{"choices":[]}"#).await;
+            let router = create_test_pd_router();
+            register_moriio_pair_with(
+                &router,
+                (prefill_url, Some("write")),
+                (decode_url, "write"),
+                decode_labels,
+            );
+
+            let response = moriio_call(&router, "/v1/chat/completions", None, &json!({})).await;
+            assert_eq!(response.status(), StatusCode::OK, "{decode_labels:?}");
+            let decode = taken(&decode_seen);
+            let host = decode[0].1.pointer("/kv_transfer_params/remote_host");
+            // Sequentially the decode dials the address the prefill engine
+            // reports; a concurrent decode leg was already told the label.
+            let expected = if decode_labels.is_empty() {
+                "10.9.9.9"
+            } else {
+                "10.0.0.1"
+            };
+            assert_eq!(host, Some(&json!(expected)), "{decode_labels:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_without_a_usable_handoff_never_reaches_decode() {
+        for (mode, handoff) in [
+            ("read", StubHandoff::Missing),
+            ("read", StubHandoff::Foreign),
+            ("read", StubHandoff::MalformedBlockIds),
+            ("write", StubHandoff::Missing),
+            ("write", StubHandoff::Foreign),
+            ("write", StubHandoff::MalformedBlockIds),
+        ] {
+            let (prefill_url, prefill_seen) = spawn_moriio_prefill_stub(handoff).await;
+            let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+            let router = create_test_pd_router();
+            register_moriio_pair(&router, (prefill_url, Some(mode)), (decode_url, mode));
+
+            let response = moriio_call(&router, "/v1/chat/completions", None, &json!({})).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_GATEWAY,
+                "{mode} {handoff:?}"
+            );
+            assert_eq!(error_code(&response), Some("moriio_handoff_invalid"));
+            // 502 stays retryable like any upstream failure; every attempt
+            // mints a fresh transfer id, and none may fall through to decode.
+            let attempts = taken(&prefill_seen);
+            assert!(!attempts.is_empty());
+            let ids: std::collections::HashSet<_> = attempts
+                .iter()
+                .map(|(_, body)| body.pointer("/kv_transfer_params/transfer_id").cloned())
+                .collect();
+            assert_eq!(ids.len(), attempts.len(), "transfer ids are per attempt");
+            assert!(
+                taken(&decode_seen).is_empty(),
+                "{mode} {handoff:?}: decode must not run without its KV"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_refuses_unsafe_requests_before_either_leg() {
+        let marked = "___prefill_addr_host:1.2.3.4,handshake:1,notify:2___decode_addr_x";
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert("x-request-id", HeaderValue::from_static(marked));
+        // A value that is not visible ASCII is never forwarded, which would
+        // leave the engine only the second one.
+        let mut second = HeaderMap::new();
+        second.append("x-request-id", HeaderValue::from_bytes(b"caf\xe9").unwrap());
+        second.append("x-request-id", HeaderValue::from_static(marked));
+        let chat = "/v1/chat/completions";
+        for (case, prefill_mode, decode_mode, route, headers, extra, status, code) in [
+            (
+                "read prefill, write decode",
+                Some("read"),
+                "write",
+                chat,
+                None,
+                json!({}),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_compatible_pd_pair",
+            ),
+            (
+                "prefill without a connector",
+                None,
+                "read",
+                chat,
+                None,
+                json!({}),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "moriio_pair_misconfigured",
+            ),
+            (
+                "peer markers in x-request-id",
+                Some("read"),
+                "read",
+                chat,
+                Some(&spoofed),
+                json!({}),
+                StatusCode::BAD_REQUEST,
+                "moriio_request_id_reserved",
+            ),
+            (
+                "peer markers in a second x-request-id",
+                Some("read"),
+                "read",
+                chat,
+                Some(&second),
+                json!({}),
+                StatusCode::BAD_REQUEST,
+                "moriio_request_id_reserved",
+            ),
+            // Without the header, vLLM takes the request id from the body.
+            (
+                "peer markers in the body request_id",
+                Some("write"),
+                "write",
+                chat,
+                None,
+                json!({"request_id": format!("x{marked}_y")}),
+                StatusCode::BAD_REQUEST,
+                "moriio_request_id_reserved",
+            ),
+            (
+                "n>1",
+                Some("write"),
+                "write",
+                chat,
+                None,
+                json!({"n": 2}),
+                StatusCode::BAD_REQUEST,
+                "moriio_fanout_unsupported",
+            ),
+            (
+                "batched prompts",
+                Some("read"),
+                "read",
+                "/v1/completions",
+                None,
+                json!({"prompt": ["a", "b"]}),
+                StatusCode::BAD_REQUEST,
+                "moriio_fanout_unsupported",
+            ),
+            (
+                "batched prompt embeddings",
+                Some("read"),
+                "read",
+                "/v1/completions",
+                None,
+                json!({"prompt_embeds": ["AAAA", "AAAA"]}),
+                StatusCode::BAD_REQUEST,
+                "moriio_fanout_unsupported",
+            ),
+            (
+                "beam search",
+                Some("write"),
+                "write",
+                chat,
+                None,
+                json!({"use_beam_search": true}),
+                StatusCode::BAD_REQUEST,
+                "moriio_fanout_unsupported",
+            ),
+            (
+                "route without a verified handoff",
+                Some("read"),
+                "read",
+                "/generate",
+                None,
+                json!({}),
+                StatusCode::NOT_IMPLEMENTED,
+                "moriio_route_unsupported",
+            ),
+        ] {
+            let (prefill_url, prefill_seen) = spawn_moriio_prefill_stub(StubHandoff::Minted).await;
+            let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+            let router = create_test_pd_router();
+            register_moriio_pair(
+                &router,
+                (prefill_url, prefill_mode),
+                (decode_url, decode_mode),
+            );
+
+            let response = moriio_call(&router, route, headers, &extra).await;
+            assert_eq!(response.status(), status, "{case}");
+            assert_eq!(error_code(&response), Some(code), "{case}");
+            assert!(taken(&prefill_seen).is_empty(), "{case}");
+            assert!(taken(&decode_seen).is_empty(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_decode_behind_a_non_vllm_prefill_is_refused() {
+        // Pairing off lets an SGLang prefill reach a MoRI-IO decode; without
+        // the decode-side check this would take the bootstrap path.
+        let (prefill_url, prefill_seen) = spawn_moriio_prefill_stub(StubHandoff::Minted).await;
+        let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+        let router = PDRouter {
+            policy_registry: Arc::new(
+                PolicyRegistry::new(PolicyConfig::RoundRobin)
+                    .with_pd_pairing_mode(PdPairingMode::Off),
+            ),
+            ..create_test_pd_router()
+        };
+        let prefill = BasicWorkerBuilder::new(prefill_url)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Sglang)
+            .build();
+        let decode = BasicWorkerBuilder::new(decode_url)
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector("MoRIIOConnector")
+            .label("moriio_mode", "read")
+            .build();
+        for worker in [prefill, decode] {
+            worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            router.worker_registry.register_or_replace(Arc::new(worker));
+        }
+
+        let response = moriio_call(&router, "/v1/chat/completions", None, &json!({})).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error_code(&response), Some("moriio_pair_misconfigured"));
+        assert!(taken(&prefill_seen).is_empty());
+        assert!(taken(&decode_seen).is_empty());
+    }
+
+    #[test]
+    fn moriio_pair_needs_one_mode_and_a_write_target_the_prefill_reaches() {
+        let worker = |url: &str, worker_type, mode: &str| {
+            BasicWorkerBuilder::new(url)
+                .worker_type(worker_type)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector("MoRIIOConnector")
+                .label("moriio_mode", mode)
+                .build()
+        };
+        let refusal = |result: Result<(MoriIoEndpoint, MoriIoEndpoint), Box<Response>>| {
+            result
+                .err()
+                .map(|response| error_code(&response).map(str::to_string))
+        };
+        let prefill = worker("http://10.0.0.1:8100", WorkerType::Prefill, "write");
+        let decode = worker("http://10.0.0.2:8200", WorkerType::Decode, "write");
+        assert!(PDRouter::moriio_pair(&prefill, &decode).is_ok());
+        let misconfigured = Some(Some("moriio_pair_misconfigured".to_string()));
+        // With pairing off, this check alone keeps READ and WRITE apart.
+        let read_prefill = worker("http://10.0.0.1:8100", WorkerType::Prefill, "read");
+        assert_eq!(
+            refusal(PDRouter::moriio_pair(&read_prefill, &decode)),
+            misconfigured
+        );
+        // A decode registered by loopback URL is not where a remote producer
+        // can push.
+        let loopback = worker("http://127.0.0.1:8200", WorkerType::Decode, "write");
+        assert_eq!(
+            refusal(PDRouter::moriio_pair(&prefill, &loopback)),
+            misconfigured
+        );
+        // A concurrent decode leg is sent to the prefill as named here, which
+        // a loopback prefill URL does not.
+        let concurrent = |dispatch: &str| {
+            BasicWorkerBuilder::new("http://10.0.0.2:8200")
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector("MoRIIOConnector")
+                .label("moriio_mode", "write")
+                .label("moriio_write_dispatch", dispatch)
+                .build()
+        };
+        let loopback = worker("http://127.0.0.1:8100", WorkerType::Prefill, "write");
+        assert!(PDRouter::moriio_pair(&loopback, &decode).is_ok());
+        assert_eq!(
+            refusal(PDRouter::moriio_pair(&loopback, &concurrent("concurrent"))),
+            misconfigured
+        );
+        assert!(PDRouter::moriio_pair(&prefill, &concurrent("concurrent")).is_ok());
+        assert_eq!(
+            refusal(PDRouter::moriio_pair(&prefill, &concurrent("eager"))),
+            misconfigured
+        );
+    }
+
+    type Arrivals = Arc<std::sync::Mutex<Vec<Value>>>;
+
+    /// A stub that records each request body, then answers `reply` with
+    /// `status` after `delay`.
+    async fn spawn_delayed_stub(
+        status: StatusCode,
+        reply: Value,
+        delay: std::time::Duration,
+    ) -> (String, Arrivals) {
+        let seen: Arrivals = Arc::default();
+        let log = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(axum::routing::any(move |req: Request| {
+            let (log, reply) = (Arc::clone(&log), reply.clone());
+            async move {
+                let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                log.lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&bytes).unwrap_or(Value::Null));
+                tokio::time::sleep(delay).await;
+                (status, axum::Json(reply))
+            }
+        }));
+        (spawn_stub(app).await, seen)
+    }
+
+    fn single_attempt_router() -> PDRouter {
+        PDRouter {
+            retry_config: RetryConfig {
+                max_retries: 1,
+                ..Default::default()
+            },
+            ..create_test_pd_router()
+        }
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_write_sends_both_legs_at_once() {
+        let prefill_answered: Arc<std::sync::Mutex<Option<Instant>>> = Arc::default();
+        let answered = Arc::clone(&prefill_answered);
+        let prefill_app = axum::Router::new().fallback(axum::routing::any(move |req: Request| {
+            let answered = Arc::clone(&answered);
+            async move {
+                let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                *answered.lock().unwrap() = Some(Instant::now());
+                let minted = body
+                    .pointer("/kv_transfer_params/transfer_id")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                axum::Json(json!({"kv_transfer_params": stub_handoff(&minted)}))
+            }
+        }));
+        let decode_arrived: Arc<std::sync::Mutex<Option<Instant>>> = Arc::default();
+        let arrived = Arc::clone(&decode_arrived);
+        let decode_app = axum::Router::new().fallback(axum::routing::any(move || {
+            let arrived = Arc::clone(&arrived);
+            async move {
+                *arrived.lock().unwrap() = Some(Instant::now());
+                axum::Json(json!({"choices": []}))
+            }
+        }));
+        let router = create_test_pd_router();
+        register_moriio_pair_with(
+            &router,
+            (spawn_stub(prefill_app).await, Some("write")),
+            (spawn_stub(decode_app).await, "write"),
+            &[CONCURRENT_WRITE],
+        );
+
+        let response = moriio_call(&router, "/v1/chat/completions", None, &json!({})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let arrived = decode_arrived.lock().unwrap().expect("decode contacted");
+        let answered = prefill_answered.lock().unwrap().expect("prefill answered");
+        assert!(
+            arrived < answered,
+            "the decode leg must not wait for the prefill"
+        );
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_write_fails_fast_without_a_pushing_prefill() {
+        // A decode that waits for KV: it must be abandoned, not awaited.
+        let waiting = std::time::Duration::from_secs(30);
+        for (case, status, reply, expected, code) in [
+            (
+                "prefill error",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": {"message": "boom"}}),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "prefill_upstream_error",
+            ),
+            (
+                "no handoff",
+                StatusCode::OK,
+                json!({}),
+                StatusCode::BAD_GATEWAY,
+                "moriio_handoff_invalid",
+            ),
+        ] {
+            // Answer after the decode leg has surely arrived.
+            let (prefill_url, _) =
+                spawn_delayed_stub(status, reply, std::time::Duration::from_millis(100)).await;
+            let (decode_url, decode_seen) =
+                spawn_delayed_stub(StatusCode::OK, json!({"choices": []}), waiting).await;
+            let router = single_attempt_router();
+            register_moriio_pair_with(
+                &router,
+                (prefill_url, Some("write")),
+                (decode_url, "write"),
+                &[CONCURRENT_WRITE],
+            );
+
+            let started = Instant::now();
+            let response = moriio_call(&router, "/v1/chat/completions", None, &json!({})).await;
+            assert!(started.elapsed() < waiting, "{case}: waited for the decode");
+            assert_eq!(response.status(), expected, "{case}");
+            assert_eq!(error_code(&response), Some(code), "{case}");
+            assert!(
+                !decode_seen.lock().unwrap().is_empty(),
+                "{case}: the decode leg goes out with the prefill"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_write_fails_fast_when_the_decode_is_unreachable() {
+        let computing = std::time::Duration::from_secs(30);
+        let (prefill_url, _) = spawn_delayed_stub(StatusCode::OK, json!({}), computing).await;
+        let decode_url = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let router = single_attempt_router();
+        register_moriio_pair_with(
+            &router,
+            (prefill_url, Some("write")),
+            (decode_url, "write"),
+            &[CONCURRENT_WRITE],
+        );
+
+        let started = Instant::now();
+        let response = moriio_call(&router, "/v1/chat/completions", None, &json!({})).await;
+        assert!(started.elapsed() < computing, "waited for the prefill");
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(error_code(&response), Some("decode_request_failed"));
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_write_fails_fast_when_the_decode_refuses() {
+        let computing = std::time::Duration::from_secs(30);
+        let (prefill_url, prefill_seen) =
+            spawn_delayed_stub(StatusCode::OK, json!({}), computing).await;
+        // Refuse once the prefill request has surely arrived.
+        let (decode_url, decode_seen) = spawn_delayed_stub(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "busy"}),
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        let router = single_attempt_router();
+        register_moriio_pair_with(
+            &router,
+            (prefill_url, Some("write")),
+            (decode_url, "write"),
+            &[CONCURRENT_WRITE],
+        );
+
+        let started = Instant::now();
+        let response = moriio_call(&router, "/v1/chat/completions", None, &json!({})).await;
+        assert!(started.elapsed() < computing, "waited for the prefill");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!prefill_seen.lock().unwrap().is_empty());
+        assert!(!decode_seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_moriio_write_holds_an_early_decode_answer_until_the_handoff_checks_out() {
+        for handoff in [StubHandoff::Missing, StubHandoff::OtherNotifyPort] {
+            let (prefill_url, _) = spawn_moriio_prefill_stub(handoff).await;
+            let (decode_url, decode_seen) =
+                spawn_recording_stub(r#"{"choices":[{"text":"early"}]}"#).await;
+            let router = single_attempt_router();
+            register_moriio_pair_with(
+                &router,
+                (prefill_url, Some("write")),
+                (decode_url, "write"),
+                &[CONCURRENT_WRITE],
+            );
+
+            let response = moriio_call(&router, "/v1/chat/completions", None, &json!({})).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{handoff:?}");
+            assert_eq!(error_code(&response), Some("moriio_handoff_invalid"));
+            assert_eq!(taken(&decode_seen).len(), 1, "{handoff:?}: decode leg sent");
+        }
+    }
+
+    /// The prefill sanitizer as it edits a `Value`: the wire contract the
+    /// raw editor reproduces byte for byte.
+    fn sanitize_prefill_value(json: &mut Value, route: &str) {
+        let Some(obj) = json.as_object_mut() else {
+            return;
+        };
+        obj.insert("stream".to_string(), Value::Bool(false));
+        obj.remove("stream_options");
+        if obj.contains_key("n") {
+            obj.insert("n".to_string(), Value::from(1));
+        }
+        obj.remove("min_tokens");
+        match route {
+            "/v1/chat/completions" if obj.contains_key("max_completion_tokens") => {
+                obj.insert("max_completion_tokens".to_string(), Value::from(1));
+                obj.remove("max_tokens");
+            }
+            "/v1/responses" => {
+                obj.insert("max_output_tokens".to_string(), Value::from(1));
+            }
+            _ => {
+                obj.insert("max_tokens".to_string(), Value::from(1));
+            }
+        }
+    }
+
+    /// Sanitize `body` for `route` through the raw editor, check the bytes
+    /// against the `Value` oracle, and return the result parsed.
+    fn sanitized_prefill(body: Value, route: &str) -> Value {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let mut raw = RawBody::parse(&bytes).unwrap();
+        PDRouter::sanitize_prefill_for_kv_handoff(&mut raw, route).unwrap();
+        let raw_bytes = raw.to_bytes(Some(bytes.len())).unwrap();
+
+        let mut oracle = body;
+        sanitize_prefill_value(&mut oracle, route);
+        assert_eq!(raw_bytes, serde_json::to_vec(&oracle).unwrap(), "{route}");
+        serde_json::from_slice(&raw_bytes).unwrap()
+    }
+
+    #[test]
+    fn prefill_sanitization_is_route_aware() {
+        let chat = sanitized_prefill(
+            json!({"max_completion_tokens": 99, "max_tokens": 88, "n": 3,
+                "stream": true, "stream_options": {"include_usage": true}, "min_tokens": 5}),
+            "/v1/chat/completions",
+        );
+        assert_eq!(chat.get("max_completion_tokens"), Some(&Value::from(1)));
+        assert_eq!(chat.get("max_tokens"), None, "both caps would be rejected");
+        assert_eq!(chat.get("n"), Some(&Value::from(1)));
+        assert_eq!(chat.get("stream"), Some(&Value::Bool(false)));
+        assert_eq!(chat.get("stream_options"), None);
+        assert_eq!(chat.get("min_tokens"), None);
+
+        // Without the long cap spelling a chat leg is capped like a completion.
+        let chat = sanitized_prefill(
+            json!({"messages": [], "max_tokens": 88, "stream": false}),
+            "/v1/chat/completions",
+        );
+        assert_eq!(chat.get("max_tokens"), Some(&Value::from(1)));
+
+        let responses = sanitized_prefill(
+            json!({"max_output_tokens": 99, "stream": true}),
+            "/v1/responses",
+        );
+        assert_eq!(responses.get("max_output_tokens"), Some(&Value::from(1)));
+
+        let completion = sanitized_prefill(json!({"prompt": "hi"}), "/v1/completions");
+        assert_eq!(completion.get("max_tokens"), Some(&Value::from(1)));
+    }
+
+    #[test]
+    fn bootstrap_and_rank_edits_match_the_value_pipeline_bytes() {
+        let prefill =
+            create_test_worker("http://prefill:8000".to_string(), WorkerType::Prefill, true);
+        for batch_size in [None, Some(3)] {
+            let fields = PDRouter::bootstrap_fields(prefill.as_ref(), batch_size).unwrap();
+            let as_value = |raw: &RawValue| serde_json::from_str::<Value>(raw.get()).unwrap();
+            let (host, port, room) = (
+                as_value(&fields.host),
+                as_value(&fields.port),
+                as_value(&fields.room),
+            );
+            match batch_size {
+                Some(n) => {
+                    assert_eq!(host.as_array().unwrap().len(), n);
+                    assert_eq!(port.as_array().unwrap().len(), n);
+                    assert_eq!(room.as_array().unwrap().len(), n);
+                }
+                None => assert!(room.is_u64()),
+            }
+
+            let request = json!({
+                "model": "alias",
+                "input_ids": [[1, 2], [3, 4], [5, 6]],
+                "stream": false
+            });
+            let bytes = serde_json::to_vec(&request).unwrap();
+            let mut body = RawBody::parse(&bytes).unwrap();
+            body.set_model(to_raw_value("canonical").unwrap());
+            PDRouter::inject_bootstrap(&mut body, fields);
+            let mut prefill_leg = body.clone();
+            let mut decode_leg = body;
+            PDRouter::inject_dp_rank(&mut prefill_leg, 2, "routed_dp_rank").unwrap();
+            PDRouter::inject_dp_rank(&mut decode_leg, 2, "disagg_prefill_dp_rank").unwrap();
+            PDRouter::inject_dp_rank(&mut decode_leg, 5, "routed_dp_rank").unwrap();
+
+            // The same edits on a Value, the pipeline these bytes replace.
+            let mut oracle = request;
+            super::super::set_request_model(&mut oracle, "canonical");
+            let obj = oracle.as_object_mut().unwrap();
+            obj.insert("bootstrap_host".to_string(), host);
+            obj.insert("bootstrap_port".to_string(), port);
+            obj.insert("bootstrap_room".to_string(), room);
+            let mut oracle_prefill = oracle.clone();
+            let mut oracle_decode = oracle;
+            oracle_prefill
+                .as_object_mut()
+                .unwrap()
+                .insert("routed_dp_rank".to_string(), Value::from(2));
+            let decode_obj = oracle_decode.as_object_mut().unwrap();
+            decode_obj.insert("disagg_prefill_dp_rank".to_string(), Value::from(2));
+            decode_obj.insert("routed_dp_rank".to_string(), Value::from(5));
+
+            assert_eq!(
+                prefill_leg.to_bytes(Some(bytes.len())).unwrap(),
+                serde_json::to_vec(&oracle_prefill).unwrap()
+            );
+            assert_eq!(
+                decode_leg.to_bytes(Some(bytes.len())).unwrap(),
+                serde_json::to_vec(&oracle_decode).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn harvested_kv_transfer_params_are_the_prefill_response_slice() {
+        let harvested = |body: &str| {
+            PDRouter::harvest_kv_transfer_params(body.as_bytes())
+                .map(|params| params.get().to_owned())
+        };
+        assert_eq!(
+            harvested(
+                r#"{"id":"x","kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#
+            )
+            .as_deref(),
+            Some(r#"{"remote_engine_id":"eng0","remote_block_ids":[1,2]}"#)
+        );
+        assert_eq!(harvested(r#"{"kv_transfer_params":null}"#), None);
+        assert_eq!(harvested(r#"{"id":"x"}"#), None);
+        assert_eq!(harvested("[1,2]"), None);
+        assert_eq!(harvested("not json"), None);
+    }
+
+    #[tokio::test]
+    async fn messages_and_responses_endpoints_dispatch_through_pd() {
+        let router = create_test_pd_router();
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let messages: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "m",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .expect("valid messages request");
+        let response = router
+            .route_messages(None, &tenant, messages, UNKNOWN_MODEL_ID)
+            .await;
+        // The endpoint reaches PD selection (and fails on the empty fleet)
+        // instead of falling through to the trait's 501 default.
+        assert_ne!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let responses: ResponsesRequest = serde_json::from_value(json!({
+            "model": "m",
+            "input": "hi",
+        }))
+        .expect("valid responses request");
+        let response = router
+            .route_responses(None, &tenant, responses, UNKNOWN_MODEL_ID)
+            .await;
+        assert_ne!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn test_worker_load_metrics() {
+        let prefill_worker: Arc<dyn Worker> = Arc::from(create_test_worker(
+            "http://prefill".to_string(),
+            WorkerType::Prefill,
+            true,
+        ));
+        let decode_worker: Arc<dyn Worker> = Arc::from(create_test_worker(
+            "http://decode".to_string(),
+            WorkerType::Decode,
+            true,
+        ));
+
+        let _prefill_guard = WorkerLoadGuard::new(prefill_worker.clone(), None);
+        let _decode_guard = WorkerLoadGuard::new(decode_worker.clone(), None);
+
+        assert_eq!(prefill_worker.load(), 1);
+        assert_eq!(decode_worker.load(), 1);
+
+        drop(_prefill_guard);
+        drop(_decode_guard);
+
+        assert_eq!(prefill_worker.load(), 0);
+        assert_eq!(decode_worker.load(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_streaming_decode_error_emits_valid_json_sse() {
+        let router = create_test_pd_router();
+
+        let _prefill: Arc<dyn Worker> = Arc::from(create_test_worker(
+            "http://prefill".to_string(),
+            WorkerType::Prefill,
+            true,
+        ));
+        let decode: Arc<dyn Worker> = Arc::from(create_test_worker(
+            "http://decode".to_string(),
+            WorkerType::Decode,
+            true,
+        ));
+
+        let upstream = http::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(r#"{"error":"boom \"quoted\""}"#)
+            .unwrap();
+        let decode_response = reqwest::Response::from(upstream);
+
+        let context = PDRequestContext {
+            route: "/v1/chat/completions",
+            batch_size: None,
+            is_stream: true,
+            return_logprob: false,
+            model_id: UNKNOWN_MODEL_ID,
+            headers: None,
+        };
+
+        let decode_guard = WorkerLoadGuard::new(decode.clone(), None);
+
+        let response = router
+            .handle_decode_error_response(decode_response, &context, decode, decode_guard)
+            .await;
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let frame = std::str::from_utf8(&body).unwrap();
+
+        let payload = frame
+            .strip_prefix("data: ")
+            .expect("SSE frame must start with `data: `")
+            .trim_end();
+        let parsed: Value =
+            serde_json::from_str(payload).expect("bytes after `data: ` must be valid JSON");
+        assert!(
+            parsed.get("error").is_some(),
+            "parsed SSE payload must contain an `error` field: {parsed}"
+        );
+    }
+
+    /// PD twin of the regular router's release test: with retries disabled
+    /// the lease must free the parsed request once the serialized legs
+    /// exist, before either upstream leg answers. The decode stub refuses to
+    /// respond until the probe's only remaining holder is the test itself.
+    #[tokio::test]
+    async fn pd_disabled_retries_release_parsed_request_before_upstream_responds() {
+        use std::sync::atomic::Ordering;
+
+        use crate::routers::common::request_lease::test_probe::{
+            spawn_immediate_stub, spawn_release_gated_stub, DropProbeRequest,
+        };
+
+        let probe = Arc::new(());
+        let prefill_url = spawn_immediate_stub().await;
+        let (decode_url, released) = spawn_release_gated_stub(Arc::downgrade(&probe)).await;
+
+        let router = create_test_pd_router();
+        let router = PDRouter {
+            retry_config: RetryConfig {
+                max_retries: 1,
+                ..Default::default()
+            },
+            ..router
+        };
+        router
+            .worker_registry
+            .register_or_replace(Arc::from(create_test_worker(
+                prefill_url,
+                WorkerType::Prefill,
+                true,
+            )));
+        router
+            .worker_registry
+            .register_or_replace(Arc::from(create_test_worker(
+                decode_url,
+                WorkerType::Decode,
+                true,
+            )));
+
+        let context = PDRequestContext {
+            route: "/generate",
+            batch_size: None,
+            is_stream: false,
+            return_logprob: false,
+            model_id: UNKNOWN_MODEL_ID,
+            headers: None,
+        };
+        let request = DropProbeRequest {
+            text: "hello".to_string(),
+            _probe: Arc::clone(&probe),
+        };
+
+        let response = router
+            .execute_dual_dispatch(None, request, RoutingDerivatives::default(), context)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the parsed request must be freed before the decode leg answers"
+        );
+    }
+
+    fn admission_test_router(prefill_url: String, decode_url: String) -> PDRouter {
+        let router = PDRouter {
+            prefill_admission: Some(Arc::new(PrefillAdmission::new(
+                1,
+                1,
+                std::time::Duration::from_secs(3),
+            ))),
+            ..create_test_pd_router()
+        };
+        for (url, role) in [
+            (prefill_url, WorkerType::Prefill),
+            (decode_url, WorkerType::Decode),
+        ] {
+            router
+                .worker_registry
+                .register_or_replace(Arc::from(create_test_worker(url, role, true)));
+        }
+        router
+    }
+
+    #[tokio::test]
+    async fn pd_prefill_release_admits_next_request_before_decode_head() {
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        use crate::routers::common::request_lease::test_probe::spawn_release_gated_stub;
+
+        for is_stream in [false, true] {
+            for return_logprob in [false, true] {
+                let prefill_probe = Arc::new(());
+                let prefill_hold = Arc::clone(&prefill_probe);
+                let decode_probe = Arc::new(());
+                let decode_hold = Arc::clone(&decode_probe);
+                let (prefill_url, prefill_released) =
+                    spawn_release_gated_stub(Arc::downgrade(&prefill_probe)).await;
+                let (decode_url, decode_released) =
+                    spawn_release_gated_stub(Arc::downgrade(&decode_probe)).await;
+                let router = admission_test_router(prefill_url, decode_url);
+                let ((prefill, decode), guards) = router
+                    .select_pd_pair_with_admission(
+                        UNKNOWN_MODEL_ID,
+                        PlacementInputs::default(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let context = PDRequestContext {
+                    route: "/generate",
+                    batch_size: None,
+                    is_stream,
+                    return_logprob,
+                    model_id: UNKNOWN_MODEL_ID,
+                    headers: None,
+                };
+                let mut outcome = PrefillOutcome::FromStatus;
+                let dispatch = router.execute_dual_dispatch_internal(
+                    None,
+                    (Bytes::from_static(b"{}"), Bytes::from_static(b"{}")),
+                    context,
+                    Arc::clone(&prefill),
+                    Arc::clone(&decode),
+                    guards,
+                    &mut outcome,
+                );
+                tokio::pin!(dispatch);
+
+                let next = router.select_pd_pair_with_admission(
+                    UNKNOWN_MODEL_ID,
+                    PlacementInputs::default(),
+                    None,
+                );
+                tokio::pin!(next);
+                tokio::select! {
+                    biased;
+                    _ = &mut dispatch => panic!("Decode must remain blocked"),
+                    _ = &mut next => panic!("Prefill must remain occupied until it responds"),
+                    () = tokio::task::yield_now() => {}
+                }
+                assert_eq!(
+                    router.prefill_admission.as_ref().unwrap().queued_requests(),
+                    1
+                );
+                assert_eq!(prefill.load(), 1);
+                assert_eq!(decode.load(), 1);
+                assert!(!prefill_released.load(Ordering::SeqCst));
+
+                drop(prefill_hold);
+                let (_, next_guards) = tokio::select! {
+                    _ = &mut dispatch => panic!("Decode must remain blocked"),
+                    result = tokio::time::timeout(Duration::from_secs(2), &mut next) => {
+                        result.expect("completed Prefill must admit the queued request").unwrap()
+                    }
+                };
+                assert!(prefill_released.load(Ordering::SeqCst));
+                assert!(!decode_released.load(Ordering::SeqCst));
+                assert_eq!(decode.load(), 2);
+                drop(next_guards);
+                assert_eq!(prefill.load(), 0);
+                assert_eq!(decode.load(), 1);
+
+                drop(decode_hold);
+                let response = tokio::time::timeout(Duration::from_secs(2), dispatch)
+                    .await
+                    .expect("released Decode must finish");
+                assert_eq!(response.status(), StatusCode::OK);
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert_eq!(prefill.load(), 0);
+                assert_eq!(decode.load(), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pd_prefill_release_preserves_response_and_logprobs() {
+        for is_stream in [false, true] {
+            for return_logprob in [false, true] {
+                let (prefill_url, _) = spawn_recording_stub(
+                    r#"{"meta_info":{"input_token_logprobs":[[-0.1,1,"p"]]}}"#,
+                )
+                .await;
+                let (decode_url, _) = spawn_recording_stub(if is_stream {
+                    "data: {\"text\":\"answer\",\"meta_info\":{\"input_token_logprobs\":[[-0.2,2,\"d\"]]}}\n\n"
+                } else {
+                    r#"{"text":"answer","meta_info":{"input_token_logprobs":[[-0.2,2,"d"]]}}"#
+                })
+                .await;
+                let router = admission_test_router(prefill_url, decode_url);
+                let ((prefill, decode), guards) = router
+                    .select_pd_pair_with_admission(
+                        UNKNOWN_MODEL_ID,
+                        PlacementInputs::default(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let mut outcome = PrefillOutcome::FromStatus;
+                let response = router
+                    .execute_dual_dispatch_internal(
+                        None,
+                        (Bytes::from_static(b"{}"), Bytes::from_static(b"{}")),
+                        PDRequestContext {
+                            route: "/generate",
+                            batch_size: None,
+                            is_stream,
+                            return_logprob,
+                            model_id: UNKNOWN_MODEL_ID,
+                            headers: None,
+                        },
+                        prefill,
+                        decode,
+                        guards,
+                        &mut outcome,
+                    )
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body = std::str::from_utf8(&body).unwrap();
+                let value: Value = serde_json::from_str(if is_stream {
+                    body.strip_prefix("data: ").unwrap().trim()
+                } else {
+                    body
+                })
+                .unwrap();
+                assert_eq!(value["text"], "answer");
+                assert_eq!(
+                    value["meta_info"]["input_token_logprobs"],
+                    if return_logprob {
+                        json!([[-0.1, 1, "p"], [-0.2, 2, "d"]])
+                    } else {
+                        json!([[-0.2, 2, "d"]])
+                    }
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pd_prefill_release_on_error_or_cancellation() {
+        use std::time::Duration;
+
+        use crate::routers::common::request_lease::test_probe::{
+            spawn_immediate_stub, spawn_release_gated_stub,
+        };
+
+        // Each leg can fail while the other is still waiting for its head.
+        // A missing route exercises HTTP errors; a dropped listener exercises
+        // transport errors. Cancellation drops two pending legs.
+        for failed_prefill in [false, true] {
+            for failure in ["http", "transport", "cancel"] {
+                let probe = Arc::new(());
+                let hold = Arc::clone(&probe);
+                let (blocked_url, _) = spawn_release_gated_stub(Arc::downgrade(&probe)).await;
+                let failed_url = match failure {
+                    "http" => format!("{}/missing", spawn_immediate_stub().await),
+                    "transport" => {
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        format!("http://{}", listener.local_addr().unwrap())
+                    }
+                    _ => spawn_release_gated_stub(Arc::downgrade(&probe)).await.0,
+                };
+                let (prefill_url, decode_url) = if failed_prefill {
+                    (failed_url, blocked_url)
+                } else {
+                    (blocked_url, failed_url)
+                };
+                let router = admission_test_router(prefill_url, decode_url);
+                let ((prefill, decode), guards) = router
+                    .select_pd_pair_with_admission(
+                        UNKNOWN_MODEL_ID,
+                        PlacementInputs::default(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let context = PDRequestContext {
+                    route: "/generate",
+                    batch_size: None,
+                    is_stream: false,
+                    return_logprob: false,
+                    model_id: UNKNOWN_MODEL_ID,
+                    headers: None,
+                };
+                {
+                    let mut outcome = PrefillOutcome::FromStatus;
+                    let dispatch = router.execute_dual_dispatch_internal(
+                        None,
+                        (Bytes::from_static(b"{}"), Bytes::from_static(b"{}")),
+                        context,
+                        Arc::clone(&prefill),
+                        Arc::clone(&decode),
+                        guards,
+                        &mut outcome,
+                    );
+                    tokio::pin!(dispatch);
+                    if failure == "cancel" {
+                        tokio::select! {
+                            biased;
+                            _ = &mut dispatch => panic!("both legs must remain blocked"),
+                            () = tokio::task::yield_now() => {}
+                        }
+                        assert_eq!(prefill.load(), 1);
+                        assert_eq!(decode.load(), 1);
+                    } else {
+                        let response = tokio::time::timeout(Duration::from_secs(2), dispatch)
+                            .await
+                            .expect("a failed leg must cancel the pending leg");
+                        assert_eq!(
+                            response.status(),
+                            if failure == "http" {
+                                StatusCode::NOT_FOUND
+                            } else {
+                                StatusCode::BAD_GATEWAY
+                            }
+                        );
+                    }
+                }
+                assert_eq!(prefill.load(), 0);
+                assert_eq!(decode.load(), 0);
+                drop(hold);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_streaming_load_tracking() {
+        use futures_util::StreamExt;
+        use tokio::time::{sleep, Duration};
+
+        let router = create_test_pd_router();
+
+        let prefill_worker =
+            create_test_worker("http://prefill".to_string(), WorkerType::Prefill, true);
+        let decode_worker =
+            create_test_worker("http://decode".to_string(), WorkerType::Decode, true);
+
+        router
+            .worker_registry
+            .register_or_replace(Arc::from(prefill_worker));
+        router
+            .worker_registry
+            .register_or_replace(Arc::from(decode_worker));
+
+        let prefill_workers = router.worker_registry.get_prefill_workers();
+        let decode_workers = router.worker_registry.get_decode_workers();
+
+        let prefill_ref = prefill_workers[0].clone();
+        let decode_ref = decode_workers[0].clone();
+
+        assert_eq!(prefill_ref.load(), 0);
+        assert_eq!(decode_ref.load(), 0);
+
+        let (tx, rx) = mpsc::channel(SSE_CHANNEL_BUFFER);
+        let stream = ReceiverStream::new(rx);
+
+        {
+            let prefill_guard = PrefillLoadGuard::Unbounded {
+                _guard: WorkerLoadGuard::new(prefill_ref.clone(), None),
+            };
+            let decode_guard = WorkerLoadGuard::new(decode_ref.clone(), None);
+
+            assert_eq!(prefill_ref.load(), 1);
+            assert_eq!(decode_ref.load(), 1);
+
+            let response = router.create_streaming_response(
+                stream.map(Ok),
+                StatusCode::OK,
+                None,
+                false,
+                None,
+                None,
+                decode_guard,
+            );
+
+            // The Prefill guard is independent of the response body.
+            drop(prefill_guard);
+            assert_eq!(prefill_ref.load(), 0);
+            assert_eq!(decode_ref.load(), 1);
+
+            tx.send(Bytes::from("test data")).await.unwrap();
+
+            sleep(Duration::from_millis(10)).await;
+
+            // Decode load is held while the response body exists.
+            assert_eq!(prefill_ref.load(), 0);
+            assert_eq!(decode_ref.load(), 1);
+
+            drop(tx);
+
+            // Response (and its body with guards) dropped here
+            drop(response);
+        }
+
+        // Guards dropped when response dropped
+        assert_eq!(prefill_ref.load(), 0);
+        assert_eq!(decode_ref.load(), 0);
+    }
+}

@@ -218,7 +218,7 @@ struct ServeConfig {
   UnsupportedMediaPolicy unsupported_media_policy =
       UnsupportedMediaPolicy::StripHistorical;
   StrictJsonSchemaPolicy strict_json_schema_policy =
-      StrictJsonSchemaPolicy::Reject;
+      StrictJsonSchemaPolicy::BestEffort;
   std::string fast_model;
   bool prefix_cache_gb_explicit = false;
 

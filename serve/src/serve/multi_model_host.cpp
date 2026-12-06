@@ -31,6 +31,34 @@ std::int64_t steady_now_ms() noexcept {
       .count();
 }
 
+constexpr char ascii_lower_ch(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool ascii_iequals_sv(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (ascii_lower_ch(a[i]) != ascii_lower_ch(b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string_view trim_ascii_sv(std::string_view sv) noexcept {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                         sv.front() == '\r' || sv.front() == '\n')) {
+    sv.remove_prefix(1U);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                         sv.back() == '\r' || sv.back() == '\n')) {
+    sv.remove_suffix(1U);
+  }
+  return sv;
+}
+
 std::uint64_t estimate_model_artifact_bytes(
     const std::filesystem::path &model_dir,
     const std::string &explicit_artifact = {}) noexcept {
@@ -491,8 +519,11 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
   }
 
   const std::string model_id = resolve_model_id(model_cfg);
-  if (find_model(model_id) != nullptr) {
-    throw std::invalid_argument("duplicate model id: " + model_id);
+  {
+    std::lock_guard lock(models_mutex_);
+    if (models_by_id_.contains(model_id)) {
+      throw std::invalid_argument("duplicate model id: " + model_id);
+    }
   }
 
   const ProviderResolution resolution = resolve_provider(model_cfg, registry);
@@ -790,12 +821,40 @@ MultiModelHost::add_model(ModelInstance instance) {
 
 std::shared_ptr<ModelInstance>
 MultiModelHost::find_model(std::string_view model_id) const {
-  std::lock_guard lock(models_mutex_);
-  const auto it = models_by_id_.find(std::string(model_id));
-  if (it == models_by_id_.end()) {
+  const std::string_view trimmed = trim_ascii_sv(model_id);
+  if (trimmed.empty()) {
     return nullptr;
   }
-  return it->second;
+  std::lock_guard lock(models_mutex_);
+  auto lookup_locked =
+      [&](std::string_view key) -> std::shared_ptr<ModelInstance> {
+    if (const auto it = models_by_id_.find(std::string(key));
+        it != models_by_id_.end()) {
+      return it->second;
+    }
+    for (const auto &m : model_order_) {
+      if (m == nullptr) {
+        continue;
+      }
+      if (ascii_iequals_sv(m->id, key) ||
+          (!m->api_alias.empty() && ascii_iequals_sv(m->api_alias, key))) {
+        return m;
+      }
+    }
+    return nullptr;
+  };
+
+  if (auto found = lookup_locked(trimmed); found != nullptr) {
+    return found;
+  }
+  if (const std::size_t slash = trimmed.find('/');
+      slash != std::string_view::npos && slash + 1U < trimmed.size()) {
+    const std::string_view stripped = trim_ascii_sv(trimmed.substr(slash + 1U));
+    if (!stripped.empty()) {
+      return lookup_locked(stripped);
+    }
+  }
+  return nullptr;
 }
 
 std::vector<std::shared_ptr<ModelInstance>> MultiModelHost::models() const {

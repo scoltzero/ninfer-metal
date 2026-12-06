@@ -212,7 +212,7 @@ int main(int argc, char **argv) {
         };
         nlohmann::json capabilities_obj = {
             {"tool_call", true},
-            {"structured_output", false},
+            {"structured_output", true},
             {"json_object_best_effort", true},
             {"stateful_responses", true},
             {"prompt_caching", true},
