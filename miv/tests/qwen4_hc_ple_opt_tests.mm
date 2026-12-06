@@ -2340,6 +2340,48 @@ void test_hc_mivfp4_all_t512_t80_bt(MetalTest &m) {
                                   inj_init_t1.contents, size_t(HC) * 2) == 0,
                       "qwen4_hc_all_mivfp4_t512 clobbered ping-pong inject");
             }
+            if (dm == 3 && um == 3) {
+              // Verify specialized qwen4_hc_all_mivfp4_fwht_t512 supports BOTH
+              // nax_v2 (im=1, 0x7A) AND rowsplit (im=0, 0x78) block_inject_weight
+              // with strict 0-ULP bit-exact parity against qwen4_hc_all_mivfp4_t512.
+              auto dst_fw = m.buffer(size_t(K) * 2);
+              auto act_fw = m.buffer(size_t(R) * 2);
+              auto inj_fw = m.buffer(size_t(HC) * 2 * 2);
+              auto mix_fw = m.buffer(size_t(H) * 2);
+              std::memcpy(static_cast<uint16_t *>(inj_fw.contents) + in_off,
+                          inj_init_t1.contents, size_t(HC) * 2);
+              HcAllParamsCpu ap_fw = ap;
+              ap_fw.sync_slot = (slot + 64u) & (kSyncSlots - 1u);
+              m.dispatch(p_miv_fwht_t512,
+                         @[
+                           hc_init_t1, delta_t1, nw, dst_fw, dw_b, ds_b, db_b,
+                           im ? iw_nax : iw_rs, im ? isb_nax : is_rs,
+                           im ? isb_nax : ib_rs, uw_b, us_b, ub_b, act_fw,
+                           inj_fw, mix_fw, sync_buf
+                         ],
+                         &ap_fw, sizeof(ap_fw), MTLSizeMake(32, num_tgs * 16, 1),
+                         MTLSizeMake(32, 16, 1));
+              if (deferred)
+                require(std::memcmp(hc_dst_b.contents, dst_fw.contents,
+                                    size_t(K) * 2) == 0,
+                        "qwen4_hc_all_mivfp4_fwht_t512 hc_dst != mixed");
+              require(std::memcmp(act_b.contents, act_fw.contents,
+                                  size_t(R) * 2) == 0 &&
+                          std::memcmp(mix_b.contents, mix_fw.contents,
+                                      size_t(H) * 2) == 0,
+                      "qwen4_hc_all_mivfp4_fwht_t512 act/mix != mixed (0-ULP) "
+                      "im=" +
+                          std::to_string(im));
+              if (inject)
+                require(std::memcmp(static_cast<const uint16_t *>(inj_b.contents) +
+                                        out_off,
+                                    static_cast<const uint16_t *>(inj_fw.contents) +
+                                        out_off,
+                                    size_t(HC) * 2) == 0,
+                        "qwen4_hc_all_mivfp4_fwht_t512 inject != mixed (0-ULP) "
+                        "im=" +
+                            std::to_string(im));
+            }
             ++t512_combos;
           }
         }
@@ -3049,14 +3091,14 @@ void test_hc_p4b_split_hiocc_and_p5c_bt_t512(MetalTest &m) {
               p_t320_icb.maxTotalThreadsPerThreadgroup >= 128,
           "qwen4_hc_up_mix_mivfp4_t320 maxThreads < 128");
   if (!shader_val) {
-    require(p_bt_fwht_icb.staticThreadgroupMemoryLength <= 8192,
-            "qwen4_hc_all_mivfp4_fwht_bt_t512 SRAM > 8192B: " +
+    require(p_bt_fwht_icb.staticThreadgroupMemoryLength <= 10240,
+            "qwen4_hc_all_mivfp4_fwht_bt_t512 SRAM > 10240B: " +
                 std::to_string(p_bt_fwht_icb.staticThreadgroupMemoryLength));
-    require(p_bt_mix_icb.staticThreadgroupMemoryLength <= 8192,
-            "qwen4_hc_all_mivfp4_bt_t512 SRAM > 8192B: " +
+    require(p_bt_mix_icb.staticThreadgroupMemoryLength <= 10240,
+            "qwen4_hc_all_mivfp4_bt_t512 SRAM > 10240B: " +
                 std::to_string(p_bt_mix_icb.staticThreadgroupMemoryLength));
-    require(p_bt_q8_icb.staticThreadgroupMemoryLength <= 7168,
-            "qwen4_hc_all_q8_bt_t512 SRAM > 7168B: " +
+    require(p_bt_q8_icb.staticThreadgroupMemoryLength <= 9216,
+            "qwen4_hc_all_q8_bt_t512 SRAM > 9216B: " +
                 std::to_string(p_bt_q8_icb.staticThreadgroupMemoryLength));
     require(p_t160_icb.staticThreadgroupMemoryLength <= 1280,
             "qwen4_hc_norm_down_inject_mivfp4_t160 SRAM > 1280B: " +
@@ -3247,7 +3289,8 @@ void test_hc_p4b_split_hiocc_and_p5c_bt_t512(MetalTest &m) {
                          const uint16_t *inj_in, uint32_t deferred,
                          uint32_t inject, const std::vector<float> &w_down,
                          bool down_fwht, const std::vector<float> &w_inj,
-                         const std::vector<float> &w_up, bool up_fwht)
+                         const std::vector<float> &w_up, bool up_fwht,
+                         const uint16_t *normed_override = nullptr)
       -> CpuRefOut {
     CpuRefOut res;
     res.hc_dst.resize(size_t(T) * K);
@@ -3281,7 +3324,8 @@ void test_hc_p4b_split_hiocc_and_p5c_bt_t512(MetalTest &m) {
           const float wv_f = bf16_to_float(nw_p[size_t(s) * H + col]);
           const uint16_t y_bf = float_to_bf16((1.0f + wv_f) * (mv_f * inv));
           res.normed[idx] = y_bf;
-          y_f[idx] = bf16_to_float(y_bf);
+          y_f[idx] =
+              bf16_to_float(normed_override ? normed_override[idx] : y_bf);
         }
       }
     }
@@ -3419,8 +3463,9 @@ void test_hc_p4b_split_hiocc_and_p5c_bt_t512(MetalTest &m) {
   // 1. Exhaustive T == 1 split_hiocc (t160 + t320) accuracy across 8 mixed
   //    Q8/MIVFP4+FWHT64 modes x deferred={0,1} x inject={0,1}, plus strict
   //    0-ULP Q8 nax_v2 == rowsplit parity!
-  const std::array<std::tuple<int, int, int>, 8> modes = {{
-      {3, 1, 3}, // Primary P3: MIVFP4+FWHT64 down & up, Q8-nax inject
+  const std::array<std::tuple<int, int, int>, 9> modes = {{
+      {3, 1, 3}, // Primary P3: MIVFP4+FWHT64 down & up, Q8-nax inject (0x7A)
+      {3, 0, 3}, // Real MIVFP4e-P3: MIVFP4+FWHT64 down & up, Q8-rs inject (0x78)
       {2, 1, 2}, // MIVFP4 no-FWHT down & up
       {3, 0, 1}, // MIVFP4+FWHT64 down + Q8-rs inject + Q8-nax up
       {1, 1, 3}, // Q8-nax down + Q8-nax inject + MIVFP4+FWHT64 up
@@ -3527,13 +3572,13 @@ void test_hc_p4b_split_hiocc_and_p5c_bt_t512(MetalTest &m) {
     }
   }
 
-  // 2. Exhaustive 1-dispatch bt_t512 accuracy across rows = {1, 2, 3, 4, 5},
+  // 2. Exhaustive 1-dispatch bt_t512 accuracy across rows = {1..8},
   //    deferred = {0, 1}, inject = {0, 1}, num_tgs = {1, max_safe_tgs}, and
-  //    ALL 8 mixed Q8/MIVFP4+FWHT64 modes (testing mivfp4_fwht_bt_t512,
-  //    mivfp4_bt_t512, and q8_bt_t512!).
+  //    ALL 9 mixed Q8/MIVFP4+FWHT64 modes (testing mivfp4_fwht_bt_t512 for BOTH
+  //    nax_v2 [0x7A] and rowsplit [0x78] inject, mivfp4_bt_t512, and q8_bt_t512!).
   uint16_t max_bt5_act = 0, max_bt5_inj = 0, max_bt5_mix = 0;
   uint32_t bt5_cases = 0;
-  for (uint32_t T : {1u, 2u, 3u, 4u, 5u, 6u}) {
+  for (uint32_t T : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
     auto hc_init = m.buffer(size_t(T) * K * 2);
     auto delta = m.buffer(size_t(T) * H * 2);
     auto inj_init = m.buffer(size_t(T) * HC * 2);
@@ -3545,20 +3590,14 @@ void test_hc_p4b_split_hiocc_and_p5c_bt_t512(MetalTest &m) {
       for (uint32_t inject : {0u, 1u}) {
         const uint32_t in_off = T * HC, out_off = 0u;
         std::vector<uint16_t> q8_nax_act, q8_nax_inj, q8_nax_mix, q8_nax_dst;
+        std::vector<uint16_t> fwht_nax_act, fwht_nax_inj, fwht_nax_mix,
+            fwht_nax_dst;
 
         for (size_t mi = 0; mi < modes.size(); ++mi) {
           const auto [dm, im, um] = modes[mi];
           auto [dw_b, ds_b, db_b, df] = down_bufs(dm);
           auto [uw_b, us_b, ub_b, uf, u_stride] = up_bufs(um);
           const uint32_t flags = df | (im ? 2u : 0u) | uf;
-
-          const CpuRefOut ref = run_cpu_ref(
-              T, static_cast<const uint16_t *>(hc_init.contents),
-              static_cast<const uint16_t *>(delta.contents),
-              static_cast<const uint16_t *>(nw.contents),
-              static_cast<const uint16_t *>(inj_init.contents), deferred,
-              inject, (dm <= 1) ? dw_q8_f : dw_miv_f, (dm == 3), iw_q8_f,
-              (um <= 1) ? uw_q8_f : uw_miv_f, (um == 3));
 
           const uint32_t num_tgs =
               ((T + mi + deferred) % 3u == 0u) ? 1u : max_safe_tgs;
@@ -3594,20 +3633,34 @@ void test_hc_p4b_split_hiocc_and_p5c_bt_t512(MetalTest &m) {
             require(sync_u32[use_slot * kSyncSlotWords + 1u] ==
                         gen_before + (num_tgs > 1u ? 2u : 0u),
                     "bt_t512 gen counter mismatch");
-            return std::tuple{dst_b, act_b, inj_b, mix_b};
+            return std::tuple{dst_b, nm_b, act_b, inj_b, mix_b};
           };
 
           const bool is_pure_q8 = (dm <= 1 && um <= 1);
-          const bool is_pure_fwht = (flags == kFullMivFlags);
+          const bool is_pure_fwht =
+              ((flags & (8u | 16u | 32u | 64u)) == (8u | 16u | 32u | 64u));
           id<MTLComputePipelineState> main_pso =
               is_pure_fwht ? p_bt_fwht : (is_pure_q8 ? p_bt_q8 : p_bt_mix);
-          auto [dst_b, act_b, inj_b, mix_b] = run_one(main_pso, slot);
+          auto [dst_b, nm_b, act_b, inj_b, mix_b] = run_one(main_pso, slot);
+
+          const CpuRefOut ref = run_cpu_ref(
+              T, static_cast<const uint16_t *>(hc_init.contents),
+              static_cast<const uint16_t *>(delta.contents),
+              static_cast<const uint16_t *>(nw.contents),
+              static_cast<const uint16_t *>(inj_init.contents), deferred,
+              inject, (dm <= 1) ? dw_q8_f : dw_miv_f, (dm == 3), iw_q8_f,
+              (um <= 1) ? uw_q8_f : uw_miv_f, (um == 3),
+              static_cast<const uint16_t *>(nm_b.contents));
 
           if (deferred) {
             require(std::memcmp(ref.hc_dst.data(), dst_b.contents,
                                 size_t(T) * K * 2) == 0,
                     "bt_t512 hc_dst diverged at T=" + std::to_string(T));
           }
+          require(max_ulp_vec(ref.normed.data(),
+                              static_cast<const uint16_t *>(nm_b.contents),
+                              size_t(T) * K) <= 1,
+                  "bt_t512 hc_normed ULP > 1 at T=" + std::to_string(T));
           check_act_mix(ref, static_cast<const uint16_t *>(act_b.contents),
                         static_cast<const uint16_t *>(mix_b.contents), T,
                         "bt_t512 T=" + std::to_string(T) + " flags=" +
@@ -3628,8 +3681,11 @@ void test_hc_p4b_split_hiocc_and_p5c_bt_t512(MetalTest &m) {
 
           // Cross-check exact 0-ULP parity between specialized and mixed kernels!
           if (is_pure_fwht || flags == 7u) {
-            auto [dst_m, act_m, inj_m, mix_m] =
+            auto [dst_m, nm_m, act_m, inj_m, mix_m] =
                 run_one(p_bt_mix, (slot + 64u) & (kSyncSlots - 1u));
+            require(std::memcmp(nm_b.contents, nm_m.contents,
+                                size_t(T) * K * 2) == 0,
+                    "bt_t512 specialized vs mixed hc_normed mismatch");
             if (deferred) {
               require(std::memcmp(dst_b.contents, dst_m.contents,
                                   size_t(T) * K * 2) == 0,
@@ -3648,6 +3704,36 @@ void test_hc_p4b_split_hiocc_and_p5c_bt_t512(MetalTest &m) {
                                   size_t(T) * HC * 2) == 0,
                       "bt_t512 specialized vs mixed inject must be 0-ULP");
             }
+          }
+
+          // Cross-check strict 0-ULP MIVFP4+FWHT nax_v2 (0x7A) == rowsplit (0x78)
+          // inject on qwen4_hc_all_mivfp4_fwht_bt_t512!
+          if (flags == kFullMivFlags) {
+            const auto *dp = static_cast<const uint16_t *>(dst_b.contents);
+            const auto *ap = static_cast<const uint16_t *>(act_b.contents);
+            const auto *ip =
+                static_cast<const uint16_t *>(inj_b.contents) + out_off;
+            const auto *mp = static_cast<const uint16_t *>(mix_b.contents);
+            fwht_nax_dst.assign(dp, dp + size_t(T) * K);
+            fwht_nax_act.assign(ap, ap + size_t(T) * R);
+            fwht_nax_inj.assign(ip, ip + size_t(T) * HC);
+            fwht_nax_mix.assign(mp, mp + size_t(T) * H);
+          } else if (flags == (kFullMivFlags & ~2u)) {
+            const auto *dp = static_cast<const uint16_t *>(dst_b.contents);
+            const auto *ap = static_cast<const uint16_t *>(act_b.contents);
+            const auto *ip =
+                static_cast<const uint16_t *>(inj_b.contents) + out_off;
+            const auto *mp = static_cast<const uint16_t *>(mix_b.contents);
+            if (deferred)
+              require(std::equal(fwht_nax_dst.begin(), fwht_nax_dst.end(), dp),
+                      "mivfp4_fwht_bt_t512 hc_dst nax_v2 != rowsplit inject");
+            require(std::equal(fwht_nax_act.begin(), fwht_nax_act.end(), ap),
+                    "mivfp4_fwht_bt_t512 act nax_v2 != rowsplit inject (0-ULP)");
+            if (inject)
+              require(std::equal(fwht_nax_inj.begin(), fwht_nax_inj.end(), ip),
+                      "mivfp4_fwht_bt_t512 inject nax_v2 != rowsplit (0-ULP)");
+            require(std::equal(fwht_nax_mix.begin(), fwht_nax_mix.end(), mp),
+                    "mivfp4_fwht_bt_t512 mixed nax_v2 != rowsplit inject (0-ULP)");
           }
 
           // Cross-check strict 0-ULP Q8 nax_v2 (flags=7) == rowsplit (flags=0)!
@@ -4016,7 +4102,7 @@ void test_hc_p4b_split_hiocc_and_p5c_bt_t512(MetalTest &m) {
 
   // Direct 2-call chained parity (call 0 inject -> call 1 deferred hc_dst):
   // proves <= 1 BF16 ULP on hc_dst & mix before 96-step recurrent accumulation!
-  for (const uint32_t T_ch : {4u, 6u}) {
+  for (const uint32_t T_ch : {4u, 6u, 7u, 8u}) {
     const auto [u0, m2_bt, h2_bt] = run_icb_chain(T_ch, 2u, 1u, 4, false);
     const auto [u1, m2_3d, h2_3d] = run_icb_chain(T_ch, 2u, 1u, 5, false);
     const auto [u2, q2_bt, qh2_bt] = run_icb_chain(T_ch, 2u, 1u, 6, false);
@@ -4050,28 +4136,29 @@ void test_hc_p4b_split_hiocc_and_p5c_bt_t512(MetalTest &m) {
             "T=" + std::to_string(T_ch) +
                 " 2-call chained q8_bt_t512 vs t80+up_bt diverged");
   }
-  {
-    const auto [t6_miv_bt_ms, t6_miv_bt_mix, t6_miv_bt_hc] =
-        run_icb_chain(6u, kCalls, 20u, 4, false);
-    const auto [t6_miv_3d_ms, t6_miv_3d_mix, t6_miv_3d_hc] =
-        run_icb_chain(6u, kCalls, 1u, 5, false);
-    (void)t6_miv_bt_ms;
-    (void)t6_miv_3d_ms;
-    float max_mabs6 = 0.0f, max_hrel6 = 0.0f;
-    for (size_t i = 0; i < t6_miv_bt_mix.size(); ++i)
-      max_mabs6 = std::max(max_mabs6, std::fabs(bf16_to_float(t6_miv_bt_mix[i]) -
-                                                bf16_to_float(t6_miv_3d_mix[i])));
-    for (size_t i = 0; i < t6_miv_bt_hc.size(); ++i) {
-      const float fa = bf16_to_float(t6_miv_bt_hc[i]);
-      const float fb = bf16_to_float(t6_miv_3d_hc[i]);
+  for (const uint32_t T_icb : {6u, 8u}) {
+    const auto [t_miv_bt_ms, t_miv_bt_mix, t_miv_bt_hc] =
+        run_icb_chain(T_icb, kCalls, 20u, 4, false);
+    const auto [t_miv_3d_ms, t_miv_3d_mix, t_miv_3d_hc] =
+        run_icb_chain(T_icb, kCalls, 1u, 5, false);
+    (void)t_miv_bt_ms;
+    (void)t_miv_3d_ms;
+    float max_mabs = 0.0f, max_hrel = 0.0f;
+    for (size_t i = 0; i < t_miv_bt_mix.size(); ++i)
+      max_mabs = std::max(max_mabs, std::fabs(bf16_to_float(t_miv_bt_mix[i]) -
+                                              bf16_to_float(t_miv_3d_mix[i])));
+    for (size_t i = 0; i < t_miv_bt_hc.size(); ++i) {
+      const float fa = bf16_to_float(t_miv_bt_hc[i]);
+      const float fb = bf16_to_float(t_miv_3d_hc[i]);
       const float denom = std::max({std::fabs(fa), std::fabs(fb), 1.0f});
-      max_hrel6 = std::max(max_hrel6, std::fabs(fa - fb) / denom);
+      max_hrel = std::max(max_hrel, std::fabs(fa - fb) / denom);
     }
-    require(max_mabs6 <= 0.02f && max_hrel6 <= 0.03f,
-            "T=6 97-call ICB mivfp4_fwht_bt_t512 vs nf+dn_bt+up_bt diverged: "
-            "mix_abs=" +
-                std::to_string(max_mabs6) +
-                " hc_rel=" + std::to_string(max_hrel6));
+    require(max_mabs <= 0.02f && max_hrel <= 0.03f,
+            "T=" + std::to_string(T_icb) +
+                " 97-call ICB mivfp4_fwht_bt_t512 vs nf+dn_bt+up_bt diverged: "
+                "mix_abs=" +
+                std::to_string(max_mabs) +
+                " hc_rel=" + std::to_string(max_hrel));
   }
 
   // T=1: fused_t512 vs split_hiocc (MIVFP4+FWHT64 & Q8)
@@ -4151,7 +4238,7 @@ void test_hc_p4b_split_hiocc_and_p5c_bt_t512(MetalTest &m) {
             << "B; t320 SRAM=" << p_t320_icb.staticThreadgroupMemoryLength
             << "B; split_hiocc T=1 maxULP[act=" << max_hi_act
             << ",inj=" << max_hi_inj << ",mix=" << max_hi_mix << "]; "
-            << bt5_cases << " bt_t512 T=1..5 cases maxULP[act=" << max_bt5_act
+            << bt5_cases << " bt_t512 T=1..8 cases maxULP[act=" << max_bt5_act
             << ",inj=" << max_bt5_inj << ",mix=" << max_bt5_mix
             << "]; 97x ICB x100 0-deadlock! "
             << "T=1 97x: miv[fused_t512=" << t1_miv_fused_ms

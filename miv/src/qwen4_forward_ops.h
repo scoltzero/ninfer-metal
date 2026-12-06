@@ -1,5 +1,73 @@
 // QwenForward::Impl methods. The shared layer scheduler owns projection,
 // attention, recurrent and MoE execution for every Qwen architecture.
+// Geometry-agnostic across Qwen4-35B-A3B (h=2048, f=512, shared_f=512,
+// hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA) and
+// Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320,
+// 512x10 MoE, 36L GDN + 12L QSA): uses ple.width/ple.bits directly.
+void stage_ple_block_rows(const Block &block,
+                          std::span<const U64> rows) const {
+  if (rows.empty())
+    return;
+  const auto &ple = *block.ple;
+  // Issue sorted/coalesced MADV_WILLNEED (mmap) or F_RDADVISE (pread) up front
+  // so NVMe/UBC queues all random N-gram pages asynchronously in parallel.
+  if (rows.size() >= 16U) {
+    ple.advise_rows(rows);
+  }
+  const std::size_t code_bytes = std::size_t(ple.width) * ple.bits / 8U;
+  const std::size_t sb_bytes = std::size_t(ple.width / 32U) * 2U;
+  auto *codes_buf = const_cast<MetalBuffer *>(block.codes.buffer);
+  auto *scales_buf = const_cast<MetalBuffer *>(block.scales.buffer);
+  auto *biases_buf = const_cast<MetalBuffer *>(block.biases.buffer);
+#if defined(__APPLE__)
+  // Parallelize chunked page-faults / pread() when staging >= 24 N-gram rows
+  // (e.g., Verify T=2..8 -> 32..128 rows, or prefill) to hide SSD random read
+  // latency across GCD workers while writing disjoint slices (0-bit exact).
+  if (rows.size() >= 24U) {
+    constexpr std::size_t kMinChunkRows = 16U;
+    constexpr std::size_t kMaxWorkers = 8U;
+    const std::size_t workers = std::min<std::size_t>(
+        kMaxWorkers, (rows.size() + kMinChunkRows - 1U) / kMinChunkRows);
+    const std::size_t chunk_rows = (rows.size() + workers - 1U) / workers;
+    std::vector<std::exception_ptr> errors(workers);
+    std::exception_ptr *errors_ptr = errors.data();
+    const PleNgramTable *ple_ptr = &ple;
+    dispatch_apply(workers,
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                   ^(std::size_t w) {
+                     const std::size_t begin = w * chunk_rows;
+                     if (begin >= rows.size())
+                       return;
+                     const std::size_t count =
+                         std::min(chunk_rows, rows.size() - begin);
+                     try {
+                       auto packed =
+                           ple_ptr->read_rows(rows.subspan(begin, count));
+                       codes_buf->write(std::as_bytes(std::span(packed.codes)),
+                                        U64(begin) * code_bytes);
+                       scales_buf->write(
+                           std::as_bytes(std::span(packed.scales)),
+                           U64(begin) * sb_bytes);
+                       biases_buf->write(
+                           std::as_bytes(std::span(packed.biases)),
+                           U64(begin) * sb_bytes);
+                     } catch (...) {
+                       errors_ptr[w] = std::current_exception();
+                     }
+                   });
+    for (const auto &err : errors) {
+      if (err)
+        std::rethrow_exception(err);
+    }
+    return;
+  }
+#endif
+  auto packed = ple.read_rows(rows);
+  codes_buf->write(std::as_bytes(std::span(packed.codes)));
+  scales_buf->write(std::as_bytes(std::span(packed.scales)));
+  biases_buf->write(std::as_bytes(std::span(packed.biases)));
+}
+
 void stage_ple(std::span<const U32> tokens, U32 position,
                Impl *state_owner = nullptr) {
   Impl &so = state_owner ? *state_owner : *this;
@@ -23,15 +91,7 @@ void stage_ple(std::span<const U32> tokens, U32 position,
       continue;
     auto history = prior;
     auto rows = block.ple->indices(tokens, history);
-    {
-      auto packed = block.ple->read_rows(rows);
-      const_cast<MetalBuffer *>(block.codes.buffer)
-          ->write(std::as_bytes(std::span(packed.codes)));
-      const_cast<MetalBuffer *>(block.scales.buffer)
-          ->write(std::as_bytes(std::span(packed.scales)));
-      const_cast<MetalBuffer *>(block.biases.buffer)
-          ->write(std::as_bytes(std::span(packed.biases)));
-    }
+    stage_ple_block_rows(block, rows);
   }
   const_cast<MetalBuffer *>(so.ple_tokens.buffer)
       ->write(std::as_bytes(tokens), U64(position) * 4);
@@ -73,13 +133,7 @@ void stage_ple_packed(std::span<const PackedSlotSlice> slices) {
       auto slot_rows = block.ple->indices(slices[s].tokens, history);
       all_rows.insert(all_rows.end(), slot_rows.begin(), slot_rows.end());
     }
-    auto packed = block.ple->read_rows(all_rows);
-    const_cast<MetalBuffer *>(block.codes.buffer)
-        ->write(std::as_bytes(std::span(packed.codes)));
-    const_cast<MetalBuffer *>(block.scales.buffer)
-        ->write(std::as_bytes(std::span(packed.scales)));
-    const_cast<MetalBuffer *>(block.biases.buffer)
-        ->write(std::as_bytes(std::span(packed.biases)));
+    stage_ple_block_rows(block, all_rows);
   }
   for (std::size_t s = 0; s < slices.size(); ++s) {
     Impl &sp = *slices[s].slot_program->impl_;
@@ -545,9 +599,20 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
           tok_w0);
       return;
     }
+    // Dual-model HC gating contract (keep aligned during Qwen4-35B-A3B merges):
+    // - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4,
+    //   hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA): hits fused_hc above
+    //   (streams==4, h==2560, rank==320). In MIVFP4e-P3 all 96 HC layers have
+    //   MIVFP4+FWHT64 down/up with 4-row oq_rowsplit_k128_v1 block_inject_weight
+    //   (q8_eligible == true, is_hc_nax_v2 == false), so pure_miv_fwht accepts
+    //   any q8_eligible(*injection) and bt_t512 covers T=2..8 (B=2 MTP verify
+    //   4+3 / 4+4) in 1 dispatch instead of 3x96 = 288 dispatches.
+    // - Qwen4-35B-A3B (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256,
+    //   256x8 MoE, 30L GDN + 10L QSA): excluded from this h==2560/rank==320
+    //   block by fused_hc (uses its own h=2048/rank=256 path on main).
     const bool pure_miv_fwht =
         down_mivfp4 && up_mivfp4 && down.has_fwht64() && up_w.has_fwht64() &&
-        (!injection || is_hc_nax_v2(*injection));
+        (!injection || q8_eligible(*injection));
     // T == 1: 1-dispatch coherent mega-kernel (default fused_t512).
     const U32 all_tgs =
         (t == 1u && (!deferred || hc_src.buffer != hc_dst.buffer))
@@ -582,11 +647,12 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
         *inj_slot = next_inj;
       return;
     }
-    // Pulled-forward P5c (T = 2..6): 1-dispatch weight-reusing bt_t512
-    // eliminates 194 dispatches & 194 UltraFusion barriers on verify_t4..t6 while
-    // loading down_w, inject_w, nw, and up_w ONCE across all rows in 1..6.
+    // Pulled-forward P5c (T = 2..8): 1-dispatch weight-reusing bt_t512
+    // eliminates 194 dispatches & 194 UltraFusion barriers on verify_t4..t8
+    // (including B=2 MTP verify 4+3 / 4+4) while loading down_w, inject_w, nw,
+    // and up_w ONCE across all rows in 1..8.
     const U32 all_bt_tgs =
-        (t >= 2u && t <= 6u && (!deferred || hc_src.buffer != hc_dst.buffer) &&
+        (t >= 2u && t <= 8u && (!deferred || hc_src.buffer != hc_dst.buffer) &&
          hc_all_bt_enabled())
             ? hc_all_select_grid_tgs(silicon_tuning.gpu_cores)
             : 0u;

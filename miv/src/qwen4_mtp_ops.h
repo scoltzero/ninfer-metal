@@ -529,9 +529,17 @@ void q4_hc_read_with(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
           words({rows, U32(inject), U32(mtp_hc_eff_k(up_w)), flags}), tw);
       return;
     }
+    // Dual-model MTP HC gating contract (keep aligned on Qwen4-35B-A3B merges):
+    // - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4,
+    //   hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA): enters here via
+    //   mtp_hc_site_fused_eligible (streams==4, h==2560, rank==320); accepts
+    //   oq_rowsplit_k128_v1 injection under pure_miv_fwht and covers rows=2..8
+    //   (B=2 MTP verify/fold) in 1-dispatch bt_t512 (SRAM <= 10,240 B).
+    // - Qwen4-35B-A3B (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256,
+    //   256x8 MoE, 30L GDN + 10L QSA): guarded off by h==2560 && rank==320.
     const bool pure_miv_fwht =
         down_mivfp4 && up_mivfp4 && down.has_fwht64() && up_w.has_fwht64() &&
-        (!injection || mtp_hc_is_nax_v2(*injection));
+        (!injection || mtp_hc_weight_eligible(*injection));
     // T == 1 && !dynamic (MTP draft): 1-dispatch coherent mega-kernel.
     const U32 all_tgs =
         (rows == 1u && !dynamic) ? mtp_hc_all_select_grid_tgs(gpu_cores) : 0u;
@@ -566,10 +574,10 @@ void q4_hc_read_with(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
         mtp_hc_inj_slot_ = next_inj;
       return;
     }
-    // Pulled-forward P5c (MTP fold c in 2..6): 1-dispatch weight-reusing
+    // Pulled-forward P5c (MTP fold c in 2..8): 1-dispatch weight-reusing
     // bt_t512 eliminates 3..6 dispatches & barriers per MTP fold step!
     const U32 all_bt_tgs =
-        (rows >= 2u && rows <= 6u && mtp_hc_all_bt_enabled())
+        (rows >= 2u && rows <= 8u && mtp_hc_all_bt_enabled())
             ? mtp_hc_all_select_grid_tgs(gpu_cores)
             : 0u;
     if (all_bt_tgs > 0u && (any_mivfp4 ? mtp_hc_all_mivfp4_bt_t512_eligible()
@@ -604,7 +612,7 @@ void q4_hc_read_with(Encoder &e, const std::string &pre, U32 rows, bool dynamic,
       return;
     }
     const bool use_chunked_bt =
-        (any_mivfp4 || rows > 6u) && rows >= 2u && mtp_hc_down_mivfp4_bt_eligible();
+        (any_mivfp4 || rows > 8u) && rows >= 2u && mtp_hc_down_mivfp4_bt_eligible();
     if (use_chunked_bt) {
       const bool down_fwht = down.has_fwht64();
       const Ref hc_fwht = down_fwht ? resolve_fwht_buf() : hb.hc_norm;
