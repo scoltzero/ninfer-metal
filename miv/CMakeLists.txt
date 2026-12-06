@@ -468,7 +468,14 @@ function(omlx_m5_compile_metallib target source output_name deployment_target)
       ${include_args}
       -c "${source}"
       -o "${air_file}"
-    DEPENDS "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fp4_codec.h" ${ARG_EXTRA_DEPENDS}
+    DEPENDS "${source}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common_math.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fp4_codec.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwht64.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gdn_candidate_io.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernels/position_sampling_shared.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h"
+            ${ARG_EXTRA_DEPENDS}
     COMMENT "Compiling ${source_name}.metal"
     VERBATIM)
 
