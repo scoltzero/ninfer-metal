@@ -13,8 +13,8 @@
 namespace omlx::m5::detail::forward {
 
 inline constexpr U32 kGdnChunkNaxSize = 64U;
-inline constexpr U32 kGdnChunkNaxCtrlStrideBytes = 17152U;
-inline constexpr U32 kGdnChunkNaxCtrlStrideFloats = 4288U;
+inline constexpr U32 kGdnChunkNaxCtrlStrideBytes = 33536U;
+inline constexpr U32 kGdnChunkNaxCtrlStrideFloats = 8384U;
 inline constexpr U32 kGdnChunkNaxDefaultMinTokens = 64U;
 
 // Opt-in IEEE FP16 (`half`) GDN recurrent state storage (`OMLX_M5_GDN_STATE_DTYPE=fp16`).

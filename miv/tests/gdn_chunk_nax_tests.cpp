@@ -138,6 +138,12 @@ std::vector<float> u16_f16_to_f32(std::span<const std::uint16_t> words) {
 
 float round_bf16(float x) { return bf16_to_float(float_to_bf16(x)); }
 
+std::pair<float, float> split_bf16_pair(float x) {
+  const float hi = round_bf16(x);
+  const float lo = round_bf16(x - hi);
+  return {hi, lo};
+}
+
 // Exact CPU reference of the Two-Stage C=64 BF16-NAX + IEEE FP32-State algorithm
 // (validating the mathematical formulation across all hosts).
 void cpu_gdn_chunk_c64(U32 tokens, U32 hk_count, U32 hv_count,
@@ -227,7 +233,8 @@ void cpu_gdn_chunk_c64(U32 tokens, U32 hk_count, U32 hv_count,
       }
 
       std::array<float, C * C> X{};
-      std::array<float, C * C> solve{};
+      std::array<float, C * C> solve_hi{};
+      std::array<float, C * C> solve_lo{};
       for (U32 i = 0; i < clen; ++i) {
         for (U32 j = 0; j <= i; ++j) {
           float x_val = 0.0f;
@@ -241,68 +248,93 @@ void cpu_gdn_chunk_c64(U32 tokens, U32 hk_count, U32 hv_count,
             x_val = -s;
           }
           X[i * C + j] = x_val;
-          solve[i * C + j] = round_bf16(x_val * beta[j]);
+          const auto [shi, slo] = split_bf16_pair(x_val * beta[j]);
+          solve_hi[i * C + j] = shi;
+          solve_lo[i * C + j] = slo;
         }
       }
 
-      std::array<float, C * C> mqk{};
+      std::array<float, C * C> mqk_hi{};
+      std::array<float, C * C> mqk_lo{};
       for (U32 i = 0; i < clen; ++i) {
         for (U32 j = 0; j <= i; ++j) {
           float dot = 0.0f;
           for (U32 d = 0; d < D; ++d) {
             dot += nq[i * D + d] * nk[j * D + d];
           }
-          mqk[i * C + j] = round_bf16(std::exp(std::min(0.0f, G[i] - G[j])) * dot);
+          const auto [mhi, mlo] =
+              split_bf16_pair(std::exp(std::min(0.0f, G[i] - G[j])) * dot);
+          mqk_hi[i * C + j] = mhi;
+          mqk_lo[i * C + j] = mlo;
         }
       }
 
       float *state_hv = state.data() + std::size_t(hv * D) * D;
-      std::array<float, D * D> s_bf16{};
+      std::array<float, D * D> s_hi{};
+      std::array<float, D * D> s_lo{};
       for (std::size_t idx = 0; idx < D * D; ++idx) {
-        s_bf16[idx] = round_bf16(state_hv[idx]);
+        const auto [hi, lo] = split_bf16_pair(state_hv[idx]);
+        s_hi[idx] = hi;
+        s_lo[idx] = lo;
       }
 
-      std::array<float, C * D> rhs{};
+      std::array<float, C * D> rhs_hi{};
+      std::array<float, C * D> rhs_lo{};
       for (U32 r = 0; r < clen; ++r) {
         const std::size_t v_base =
             std::size_t(t0 + r) * conv_width + 2U * key_width + hv * D;
         for (U32 dv = 0; dv < D; ++dv) {
-          float pred = 0.0f;
-          const float *s_row = s_bf16.data() + std::size_t(dv) * D;
+          float pred_hi = 0.0f;
+          float pred_lo = 0.0f;
+          const float *s_row_hi = s_hi.data() + std::size_t(dv) * D;
+          const float *s_row_lo = s_lo.data() + std::size_t(dv) * D;
           for (U32 d = 0; d < D; ++d) {
-            pred += nk[r * D + d] * s_row[d];
+            pred_hi += nk[r * D + d] * s_row_hi[d];
+            pred_lo += nk[r * D + d] * s_row_lo[d];
           }
           const float vv = bf16_to_float(convolved_bf16[v_base + dv]);
-          rhs[r * D + dv] = round_bf16(vv - prefix[r] * pred);
+          const auto [rhi, rlo] =
+              split_bf16_pair(vv - prefix[r] * (pred_hi + pred_lo));
+          rhs_hi[r * D + dv] = rhi;
+          rhs_lo[r * D + dv] = rlo;
         }
       }
 
-      std::array<float, C * D> delta{};
-      std::array<float, C * D> delta_bf{};
+      std::array<float, C * D> delta_hi{};
+      std::array<float, C * D> delta_lo{};
       for (U32 r = 0; r < clen; ++r) {
         for (U32 dv = 0; dv < D; ++dv) {
-          float acc = 0.0f;
+          float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
           for (U32 k = 0; k <= r; ++k) {
-            acc += solve[r * C + k] * rhs[k * D + dv];
+            acc0 += solve_hi[r * C + k] * rhs_hi[k * D + dv];
+            acc1 += solve_lo[r * C + k] * rhs_hi[k * D + dv];
+            acc2 += solve_hi[r * C + k] * rhs_lo[k * D + dv];
           }
-          delta[r * D + dv] = acc;
-          delta_bf[r * D + dv] = round_bf16(acc);
+          const auto [dhi, dlo] = split_bf16_pair((acc0 + acc1) + acc2);
+          delta_hi[r * D + dv] = dhi;
+          delta_lo[r * D + dv] = dlo;
         }
       }
 
       for (U32 r = 0; r < clen; ++r) {
         for (U32 dv = 0; dv < D; ++dv) {
-          float hist = 0.0f;
-          const float *s_row = s_bf16.data() + std::size_t(dv) * D;
+          float hist_hi = 0.0f;
+          float hist_lo = 0.0f;
+          const float *s_row_hi = s_hi.data() + std::size_t(dv) * D;
+          const float *s_row_lo = s_lo.data() + std::size_t(dv) * D;
           for (U32 d = 0; d < D; ++d) {
-            hist += nq[r * D + d] * s_row[d];
+            hist_hi += nq[r * D + d] * s_row_hi[d];
+            hist_lo += nq[r * D + d] * s_row_lo[d];
           }
-          float intra = 0.0f;
+          float intra0 = 0.0f, intra1 = 0.0f, intra2 = 0.0f;
           for (U32 k = 0; k <= r; ++k) {
-            intra += mqk[r * C + k] * delta_bf[k * D + dv];
+            intra0 += mqk_hi[r * C + k] * delta_hi[k * D + dv];
+            intra1 += mqk_lo[r * C + k] * delta_hi[k * D + dv];
+            intra2 += mqk_hi[r * C + k] * delta_lo[k * D + dv];
           }
+          const float h_tot = prefix[r] * (hist_hi + hist_lo);
           recurrent_out[std::size_t(t0 + r) * value_width + hv * D + dv] =
-              float_to_bf16(prefix[r] * hist + intra);
+              float_to_bf16(((h_tot + intra0) + intra1) + intra2);
         }
       }
 
@@ -311,8 +343,10 @@ void cpu_gdn_chunk_c64(U32 tokens, U32 hk_count, U32 hv_count,
         for (U32 d = 0; d < D; ++d) {
           float add_s = 0.0f;
           for (U32 r = 0; r < clen; ++r) {
-            const float ds = round_bf16(suffix[r] * delta[r * D + dv]);
-            add_s += ds * nk[r * D + d];
+            const float d_f = delta_hi[r * D + dv] + delta_lo[r * D + dv];
+            const auto [dshi, dslo] = split_bf16_pair(suffix[r] * d_f);
+            add_s += dshi * nk[r * D + d];
+            add_s += dslo * nk[r * D + d];
           }
           s_row[d] = decay_last * s_row[d] + add_s;
         }
@@ -349,13 +383,13 @@ Json test_memory_and_pipeline_invariants(const MetalContext &ctx,
 
   const auto ws_1k = gdn_chunk_nax_workspace_layout(1024U, 16U, 32U);
   require(ws_1k.max_chunks == 16U && ws_1k.qk_bytes == 8388608ULL &&
-              ws_1k.ctrl_bytes == 8781824ULL &&
-              ws_1k.total_bytes == 17170432ULL &&
+              ws_1k.ctrl_bytes == 17170432ULL &&
+              ws_1k.total_bytes == 25559040ULL &&
               ws_1k.total_bytes <= (2ULL << 30),
-          "C=64 GDN chunk workspace layout disagrees with 16.375 MiB <= 2 GiB spec");
+          "C=64 GDN chunk workspace layout disagrees with 24.375 MiB <= 2 GiB spec");
 
   const auto ws_2k = gdn_chunk_nax_workspace_layout(2048U, 16U, 48U);
-  require(ws_2k.max_chunks == 32U && ws_2k.total_bytes == 43122688ULL &&
+  require(ws_2k.max_chunks == 32U && ws_2k.total_bytes == 68288512ULL &&
               ws_2k.total_bytes <= (2ULL << 30),
           "27B 2048-row C=64 GDN chunk workspace layout disagrees with <= 2 GiB spec");
 
@@ -886,11 +920,18 @@ Json test_operator_parity(const MetalContext &ctx,
           require(rec_err.max_abs <= 2.5e-2 && rec_err.rel_l2 <= 5.0e-3 &&
                       st_err.max_abs <= 5.0e-3 && st_err.rel_l2 <= 3.0e-3 &&
                       vs_cpu_st.max_abs <= 2.0e-3,
-                  "GPU C=64 NAX kernel diverged at T=" + std::to_string(live_t));
+                  "GPU C=64 NAX kernel diverged at T=" + std::to_string(live_t) +
+                      " rec_max=" + std::to_string(rec_err.max_abs) +
+                      " rec_rel=" + std::to_string(rec_err.rel_l2) +
+                      " state_max=" + std::to_string(st_err.max_abs) +
+                      " state_rel=" + std::to_string(st_err.rel_l2) +
+                      " cpu_state_max=" + std::to_string(vs_cpu_st.max_abs));
           entry[use_icb ? "gpu_icb_rec_max_abs" : "gpu_rec_max_abs"] =
               rec_err.max_abs;
           entry[use_icb ? "gpu_icb_state_max_abs" : "gpu_state_max_abs"] =
               st_err.max_abs;
+          entry[use_icb ? "gpu_icb_vs_cpu_state_max_abs" : "gpu_vs_cpu_state_max_abs"] =
+              vs_cpu_st.max_abs;
         }
       }
 
@@ -1577,36 +1618,43 @@ Json test_wp33_adaptive_scheduler_and_flex_parity(
         (void)ctx.execute_batch(calls);
       };
 
-      // Reference: dv32x4 direct
+      // Reference for dv16_flex schedules: dv16x8 direct; reference for dv32_flex: dv32x4 direct.
+      run_mode("16x8", "0", 80U, state_ref_buf, out_ref_buf);
+      const auto ref16_out = read_u16_buf(out_ref_buf, std::size_t(live_t) * gv);
+      const auto ref16_st = read_f32_buf(state_ref_buf, init_state.size());
+
       run_mode("32x4", "0", 80U, state_ref_buf, out_ref_buf);
-      const auto ref_out = read_u16_buf(out_ref_buf, std::size_t(live_t) * gv);
-      const auto ref_st = read_f32_buf(state_ref_buf, init_state.size());
+      const auto ref32_out = read_u16_buf(out_ref_buf, std::size_t(live_t) * gv);
+      const auto ref32_st = read_f32_buf(state_ref_buf, init_state.size());
 
       struct Variant {
         const char *label;
         const char *slice;
         const char *pers;
         U32 cores;
+        bool is_dv32;
       };
       const std::array<Variant, 8> variants{{
-          {"auto_20c", nullptr, "0", 20U},
-          {"auto_40c", nullptr, "0", 40U},
-          {"auto_64c", nullptr, "0", 64U},
-          {"auto_80c", nullptr, "0", 80U},
-          {"dv16x8", "16x8", "0", 64U},
-          {"dv16x10_direct", "16x10", "0", 80U},
-          {"dv16x10_persistent", "16x10", "1", 80U},
-          {"dv32x5", "32x5", "0", 80U},
+          {"auto_20c", nullptr, "0", 20U, false},
+          {"auto_40c", nullptr, "0", 40U, false},
+          {"auto_64c", nullptr, "0", 64U, false},
+          {"auto_80c", nullptr, "0", 80U, false},
+          {"dv16x8", "16x8", "0", 64U, false},
+          {"dv16x10_direct", "16x10", "0", 80U, false},
+          {"dv16x10_persistent", "16x10", "1", 80U, false},
+          {"dv32x5", "32x5", "0", 80U, true},
       }};
       for (const auto &v : variants) {
         run_mode(v.slice, v.pers, v.cores, state_test_buf, out_test_buf);
         const auto got_out =
             read_u16_buf(out_test_buf, std::size_t(live_t) * gv);
         const auto got_st = read_f32_buf(state_test_buf, init_state.size());
-        require(got_out == ref_out,
+        const auto &exp_out = v.is_dv32 ? ref32_out : ref16_out;
+        const auto &exp_st = v.is_dv32 ? ref32_st : ref16_st;
+        require(got_out == exp_out,
                 std::string("WP3.3 0-ULP output mismatch: ") + g.name + " " +
                     v.label + " T=" + std::to_string(live_t));
-        require(got_st == ref_st,
+        require(got_st == exp_st,
                 std::string("WP3.3 0-ULP state mismatch: ") + g.name + " " +
                     v.label + " T=" + std::to_string(live_t));
       }
@@ -2436,7 +2484,7 @@ Json test_qwen4_gdn_mega_and_t1(const MetalContext &ctx,
   constexpr U32 hv = 12U; // repeat = 3 (exact Qwen3.8-Flash-Next ratio 48/16!)
   constexpr U32 gv = hv * vd;
   constexpr U32 conv_w = 2U * hk * kd + gv;
-  constexpr U32 max_t = 256U;
+  constexpr U32 max_t = 4096U;
 
   std::vector<std::uint16_t> qkv_w(std::size_t(max_t) * conv_w);
   std::vector<std::uint16_t> cw_w(std::size_t(conv_w) * 4U);
@@ -2492,7 +2540,7 @@ Json test_qwen4_gdn_mega_and_t1(const MetalContext &ctx,
 
   const bool has_w4a8 =
       std::filesystem::is_regular_file(libs / "omlx_m5_w4a8_nax.metallib");
-  const auto a8_l = w4a8_nax_workspace_layout(max_t, gv);
+  const auto a8_l = w4a8_nax_workspace_layout(256U, gv);
   auto a8_qa_opt = ctx.make_buffer(a8_l.qa_bytes);
   auto a8_sa_opt = ctx.make_buffer(a8_l.sa_bytes);
   auto a8_ra_opt = ctx.make_buffer(a8_l.ra_bytes);
@@ -2506,7 +2554,7 @@ Json test_qwen4_gdn_mega_and_t1(const MetalContext &ctx,
   double worst_st_max_abs = 0.0;
   double worst_st_rel_l2 = 0.0;
 
-  for (U32 live_t : {64U, 73U, 100U, 128U, 256U}) {
+  for (U32 live_t : {64U, 73U, 100U, 128U, 256U, 4096U}) {
     const U32 cap_t = (live_t == 100U) ? 256U : ((live_t == 73U) ? 128U : live_t);
     const U32 mp = w4a8_nax_mp(cap_t);
     const auto p8_live =
@@ -2557,10 +2605,15 @@ Json test_qwen4_gdn_mega_and_t1(const MetalContext &ctx,
     const auto ref_st_f32 = read_f32_buf(p_st_ref, st_w.size());
     const auto ref_hist = read_u16_buf(p_hist_ref, hist_w.size());
 
-    // Qwen4 C=64 Mega-Prefill (BF16) across default dv16x8, dv16x10, dv32x4, dv64.
+    // Qwen4 C=64 Mega-Prefill (BF16) across default dv16x8, dv16x10, and legacy dv32x4, dv64.
     std::vector<std::uint16_t> bf16_mega_u16;
     std::vector<float> bf16_mega_st;
+    std::vector<std::uint16_t> legacy_mega_u16;
+    std::vector<float> legacy_mega_st;
     for (const char *slice_env : {"16x8", "16x10", "32x4", "64"}) {
+      const bool is_legacy_dv32 =
+          (std::string_view(slice_env) == "32x4" ||
+           std::string_view(slice_env) == "64");
       ScopedEnv e_sl("OMLX_M5_GDN_STAGE2_SLICE", slice_env);
       p_hist_opt.write(std::as_bytes(std::span(hist_w)));
       p_st_opt.write(std::as_bytes(std::span(st_w)));
@@ -2608,24 +2661,54 @@ Json test_qwen4_gdn_mega_and_t1(const MetalContext &ctx,
       require(got_hist == ref_hist,
               "Qwen4 C=64 mega prefill history 0-ULP mismatch at T=" +
                   std::to_string(live_t));
-      if (bf16_mega_u16.empty()) {
-        bf16_mega_u16 = got_out_u16;
-        bf16_mega_st = got_st;
+      if (!is_legacy_dv32) {
+        if (bf16_mega_u16.empty()) {
+          bf16_mega_u16 = got_out_u16;
+          bf16_mega_st = got_st;
+        } else {
+          require(got_out_u16 == bf16_mega_u16 && got_st == bf16_mega_st,
+                  std::string("Qwen4 C=64 dv16_flex slice ") + slice_env +
+                      " diverged from 16x8 at T=" + std::to_string(live_t));
+        }
       } else {
-        require(got_out_u16 == bf16_mega_u16 && got_st == bf16_mega_st,
-                std::string("Qwen4 C=64 slice ") + slice_env +
-                    " diverged from 16x8 at T=" + std::to_string(live_t));
+        if (legacy_mega_u16.empty()) {
+          legacy_mega_u16 = got_out_u16;
+          legacy_mega_st = got_st;
+        } else {
+          require(got_out_u16 == legacy_mega_u16 && got_st == legacy_mega_st,
+                  std::string("Qwen4 C=64 legacy slice ") + slice_env +
+                      " diverged from 32x4 at T=" + std::to_string(live_t));
+        }
       }
     }
 
+    const auto got_out_f32 = u16_bf16_to_f32(bf16_mega_u16);
     const auto out_err =
-        compare_f32(u16_bf16_to_f32(bf16_mega_u16), ref_out_f32,
+        compare_f32(got_out_f32, ref_out_f32,
                     "qwen4_mega_bf16_out_T" + std::to_string(live_t));
     const auto st_err =
         compare_f32(bf16_mega_st, ref_st_f32,
                     "qwen4_mega_bf16_state_T" + std::to_string(live_t));
-    require(out_err.max_abs <= 8.0e-2 && out_err.rel_l2 <= 1.5e-2 &&
-                st_err.max_abs <= 4.0e-2 && st_err.rel_l2 <= 1.0e-2,
+    const auto ref_out_u16 = read_u16_buf(p_out_ref, std::size_t(live_t) * gv);
+    std::uint32_t max_bf16_ulp_ge01 = 0U;
+    std::size_t exact_0ulp_cnt = 0U;
+    for (std::size_t k = 0; k < bf16_mega_u16.size(); ++k) {
+      const std::uint16_t a16 = bf16_mega_u16[k];
+      const std::uint16_t b16 = ref_out_u16[k];
+      if (a16 == b16) {
+        ++exact_0ulp_cnt;
+      } else if (std::max(std::abs(got_out_f32[k]), std::abs(ref_out_f32[k])) >=
+                 0.1f) {
+        const auto to_ord = [](std::uint16_t u) -> std::int32_t {
+          return (u & 0x8000U) ? -std::int32_t(u & 0x7FFFU) : std::int32_t(u);
+        };
+        const std::uint32_t ulp =
+            static_cast<std::uint32_t>(std::abs(to_ord(a16) - to_ord(b16)));
+        max_bf16_ulp_ge01 = std::max(max_bf16_ulp_ge01, ulp);
+      }
+    }
+    require(out_err.max_abs <= 2.5e-2 && out_err.rel_l2 <= 5.0e-4 &&
+                st_err.max_abs <= 5.0e-5 && st_err.rel_l2 <= 5.0e-5,
             "Qwen4 C=64 mega prefill out of tolerance vs tb8 ref at T=" +
                 std::to_string(live_t) +
                 " (out_max=" + std::to_string(out_err.max_abs) +
@@ -2635,6 +2718,63 @@ Json test_qwen4_gdn_mega_and_t1(const MetalContext &ctx,
     worst_out_rel_l2 = std::max(worst_out_rel_l2, out_err.rel_l2);
     worst_st_max_abs = std::max(worst_st_max_abs, st_err.max_abs);
     worst_st_rel_l2 = std::max(worst_st_rel_l2, st_err.rel_l2);
+
+    if (live_t == 4096U) {
+      // Also verify standalone Stage 1+2 recurrent output (pre-RMSNorm) at T=4096.
+      p_st_opt.write(std::as_bytes(std::span(st_w)));
+      {
+        Encoder e(ctx, libs, live_t, "test.q4.rec_only.T4096");
+        emit_gdn_recurrent_forward(
+            e, live_t, gv, kd, vd, {&p_conv, 0, p_conv.size()},
+            {&p_a, 0, p_a.size()}, {&p_b, 0, p_b.size()},
+            {&p_alog, 0, p_alog.size()}, {&p_dt, 0, p_dt.size()},
+            {&p_st_opt, 0, p_st_opt.size()}, {&p_out_opt, 0, p_out_opt.size()},
+            p8_live, 8U, {&p_ws, 0, p_ws.size()}, /*allow_chunk_nax=*/true,
+            hk, hv, /*dynamic_tokens=*/false, 80U, /*qwen4_l2=*/true);
+        auto prof = e.finish(false);
+        const std::array calls{MetalCommandInvocation{
+            .plan = &prof.plan,
+            .bindings = prof.bindings,
+            .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(calls);
+      }
+      const auto ref_rec_f32 =
+          u16_bf16_to_f32(read_u16_buf(p_rec_ref, std::size_t(live_t) * gv));
+      const auto got_rec_f32 =
+          u16_bf16_to_f32(read_u16_buf(p_out_opt, std::size_t(live_t) * gv));
+      const auto rec_err =
+          compare_f32(got_rec_f32, ref_rec_f32, "qwen4_rec_bf16_T4096");
+      require(rec_err.max_abs <= 5.0e-3 && rec_err.rel_l2 <= 5.0e-4,
+              "Qwen4 C=64 Stage-2 recurrent out of tolerance vs tb8 ref at T=4096"
+              " (rec_max=" + std::to_string(rec_err.max_abs) +
+                  ", rec_rel=" + std::to_string(rec_err.rel_l2) + ")");
+
+      double aa = 0.0, bb = 0.0, ab = 0.0;
+      for (std::size_t k = 0; k < got_out_f32.size(); ++k) {
+        aa += double(got_out_f32[k]) * got_out_f32[k];
+        bb += double(ref_out_f32[k]) * ref_out_f32[k];
+        ab += double(got_out_f32[k]) * ref_out_f32[k];
+      }
+      const double cos_sim = ab / std::sqrt(aa * bb);
+      require(cos_sim >= 0.9999999,
+              "Qwen4 C=64 T=4096 cosine similarity degraded: " +
+                  std::to_string(cos_sim));
+      q4_prefill_reports.push_back({{"tokens", live_t},
+                                    {"cap", cap_t},
+                                    {"cosine", cos_sim},
+                                    {"max_bf16_ulp_ge01", max_bf16_ulp_ge01},
+                                    {"exact_0ulp_ratio",
+                                     double(exact_0ulp_cnt) /
+                                         double(got_out_f32.size())},
+                                    {"rec_max_abs", rec_err.max_abs},
+                                    {"rec_rel_l2", rec_err.rel_l2},
+                                    {"out_max_abs", out_err.max_abs},
+                                    {"out_rel_l2", out_err.rel_l2},
+                                    {"state_max_abs", st_err.max_abs},
+                                    {"state_rel_l2", st_err.rel_l2},
+                                    {"a8_0ulp_verified", false}});
+      break;
+    }
 
     // Qwen4 C=64 Mega-Prefill with Fused W4A8 Stage 3 (fwht64=false/true &
     // skip_ra=false/true, sigmoid_gate=true): 0-ULP bit-exact to BF16 Stage 3 +

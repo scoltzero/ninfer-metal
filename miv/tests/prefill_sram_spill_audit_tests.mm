@@ -433,7 +433,7 @@ bool run_smoke_dispatches(id<MTLDevice> dev,
     constexpr std::uint32_t kD = 128U;
     constexpr std::uint32_t kConvW = 2U * kHk * kD + kHv * kD;
     constexpr std::size_t kQkBytes = std::size_t(kHk) * 2ULL * 64ULL * kD * 2ULL;
-    constexpr std::size_t kCtrlBytes = std::size_t(kHv) * 17152ULL;
+    constexpr std::size_t kCtrlBytes = std::size_t(kHv) * 33536ULL;
 
     id<MTLBuffer> conv_buf = make_zero_buf(std::size_t(kTokens) * kConvW * 2ULL);
     id<MTLBuffer> a_buf = make_zero_buf(std::size_t(kTokens) * kHv * 2ULL);
@@ -514,7 +514,7 @@ bool run_smoke_dispatches(id<MTLDevice> dev,
       constexpr std::uint32_t kHv = 1U;
       constexpr std::uint32_t kD = 128U;
       id<MTLBuffer> qk_ws = make_zero_buf(2ULL * 64ULL * kD * 2ULL);
-      id<MTLBuffer> ctrl_ws = make_zero_buf(17152ULL);
+      id<MTLBuffer> ctrl_ws = make_zero_buf(33536ULL);
       id<MTLBuffer> m_out = make_zero_buf(std::size_t(kD) * kD * 2ULL);
       GdnExtractParamsHost ep{kHk, kHv, kD, kD, 64U, 0U, 0U, 0U};
       id<MTLCommandBuffer> cb = [queue commandBuffer];

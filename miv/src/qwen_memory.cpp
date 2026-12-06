@@ -345,7 +345,7 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
                  2ULL * 64ULL * 128ULL * 2ULL);
     const U64 ctrl_bytes =
         multiply(multiply(max_chunks, positive(c.linear_num_value_heads)),
-                 17152ULL);
+                 33536ULL);
     append("qwen.workspace.gdn_chunk", add(qk_bytes, ctrl_bytes));
   }
   if (enable_w4a8_workspace) {
