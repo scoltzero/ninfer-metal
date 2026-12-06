@@ -9,34 +9,139 @@ use crate::{
     types::{StreamingParseResult, ToolCallItem},
 };
 
-/// `param_name -> declared JSON-schema type` for the named function (empty if the
-/// function or its `properties` are absent). Lets XML-style parsers coerce by the
-/// declared type instead of guessing from text (e.g. keep a numeric-looking
-/// `string` as a string). Only scalar `type` is read; unions/nullable schemas
-/// have no single type, so they fall back to the caller's inference.
-/// Resolve a raw model-emitted function name against declared tools:
-/// 1. Exact match (`read_file` == `read_file` or `workspace.read_file` == `workspace.read_file`)
-/// 2. Strip default `"functions."` namespace prefix (`functions.read_file` -> `read_file`)
-/// 3. Unique namespace suffix match (`read_file` -> `workspace.read_file`)
-pub fn resolve_declared_tool_name(tools: &[Tool], raw_name: &str) -> Option<String> {
-    if tools.iter().any(|t| t.function.name == raw_name) {
-        return Some(raw_name.to_string());
+/// Strip at most one leading `\r?\n` and at most one trailing `\r?\n` around an
+/// XML parameter value while preserving all horizontal spaces and tabs.
+pub fn strip_single_edge_newlines(mut s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("\r\n") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix('\n') {
+        s = rest;
     }
-    if let Some(stripped) = raw_name.strip_prefix("functions.") {
-        if tools.iter().any(|t| t.function.name == stripped) {
-            return Some(stripped.to_string());
+    if let Some(rest) = s.strip_suffix("\r\n") {
+        s = rest;
+    } else if let Some(rest) = s.strip_suffix('\n') {
+        s = rest;
+    }
+    s
+}
+
+fn split_tool_namespace(name: &str) -> Option<(&str, &str)> {
+    let mut best: Option<(usize, usize)> = None;
+    for sep in ["__", ":", "."] {
+        if let Some(pos) = name.rfind(sep) {
+            let end = pos + sep.len();
+            if end < name.len() && (pos > 0 || sep == ":") {
+                if best.is_none_or(|(_, best_end)| end > best_end) {
+                    best = Some((pos, end));
+                }
+            }
         }
     }
-    if !raw_name.contains('.') {
-        let mut suffix_matches: Vec<&str> = tools
-            .iter()
-            .filter_map(|t| {
-                let (_, bare) = t.function.name.rsplit_once('.')?;
-                (bare == raw_name).then_some(t.function.name.as_str())
-            })
-            .collect();
-        if suffix_matches.len() == 1 {
-            return suffix_matches.pop().map(str::to_string);
+    best.map(|(start, end)| (&name[..start], &name[end..]))
+}
+
+fn resolve_tool_name_iter<'a>(
+    mut names: impl FnMut() -> Box<dyn Iterator<Item = &'a str> + 'a>,
+    raw_name: &str,
+) -> Option<String> {
+    if names().any(|n| n == raw_name) {
+        return Some(raw_name.to_string());
+    }
+    for pfx in ["functions.", "functions__", "functions:"] {
+        if let Some(stripped) = raw_name.strip_prefix(pfx) {
+            if names().any(|n| n == stripped) {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    // Cross-delimiter namespace match (e.g. `ns.fn` <-> `ns__fn` <-> `ns:fn`) or strip prefix to bare.
+    if let Some((ns, bare)) = split_tool_namespace(raw_name) {
+        for sep in ["__", ".", ":"] {
+            let candidate = format!("{ns}{sep}{bare}");
+            if names().any(|n| n == candidate) {
+                return Some(candidate);
+            }
+        }
+        if names().any(|n| n == bare) {
+            return Some(bare.to_string());
+        }
+    }
+    let bare_query = split_tool_namespace(raw_name).map_or(raw_name, |(_, b)| b);
+    let mut suffix_matches: Vec<&str> = names()
+        .filter(|n| split_tool_namespace(n).is_some_and(|(_, bare)| bare == bare_query))
+        .collect();
+    suffix_matches.dedup();
+    if suffix_matches.len() == 1 {
+        return suffix_matches.pop().map(str::to_string);
+    }
+    None
+}
+
+/// Resolve a raw model-emitted function name against declared tools:
+/// 1. Exact match (`read_file` == `read_file` or `workspace.read_file` == `workspace.read_file`)
+/// 2. Strip default `"functions."` / `"functions__"` / `"functions:"` prefix
+/// 3. Cross-delimiter namespace translation (`ns.fn` <-> `ns__fn` <-> `ns:fn`)
+/// 4. Unique namespace suffix match across `.`, `__`, and `:` (`read_file` -> `workspace.read_file`, `ns__read_file`, `mcp:read_file`)
+pub fn resolve_declared_tool_name(tools: &[Tool], raw_name: &str) -> Option<String> {
+    resolve_tool_name_iter(
+        || Box::new(tools.iter().map(|t| t.function.name.as_str())),
+        raw_name,
+    )
+}
+
+pub fn resolve_declared_tool_name_from_indices(
+    tool_indices: &HashMap<String, usize>,
+    raw_name: &str,
+) -> Option<String> {
+    resolve_tool_name_iter(|| Box::new(tool_indices.keys().map(String::as_str)), raw_name)
+}
+
+fn extract_schema_scalar_type(schema: &Value) -> Option<String> {
+    if let Some(ty) = schema.get("type") {
+        match ty {
+            Value::String(s) if s != "null" => return Some(s.clone()),
+            Value::Array(arr) => {
+                let mut non_null: Vec<&str> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|&s| s != "null")
+                    .collect();
+                non_null.dedup();
+                if non_null.len() == 1 {
+                    return Some(non_null[0].to_string());
+                }
+                if non_null.contains(&"string") {
+                    return Some("string".to_string());
+                }
+                if let Some(&first) = non_null.first() {
+                    return Some(first.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    for kw in ["anyOf", "oneOf"] {
+        if let Some(branches) = schema.get(kw).and_then(Value::as_array) {
+            let mut non_null_types: Vec<String> = Vec::new();
+            for b in branches {
+                if b.get("type").and_then(Value::as_str) == Some("null") {
+                    continue;
+                }
+                if let Some(t) = extract_schema_scalar_type(b) {
+                    if !non_null_types.contains(&t) {
+                        non_null_types.push(t);
+                    }
+                }
+            }
+            if non_null_types.len() == 1 {
+                return non_null_types.into_iter().next();
+            }
+            if non_null_types.iter().any(|t| t == "string") {
+                return Some("string".to_string());
+            }
+            if let Some(first) = non_null_types.into_iter().next() {
+                return Some(first);
+            }
         }
     }
     None
@@ -56,8 +161,8 @@ pub fn param_types_for_function(tools: &[Tool], func_name: &str) -> HashMap<Stri
         .and_then(Value::as_object)
     {
         for (key, schema) in props {
-            if let Some(ty) = schema.get("type").and_then(Value::as_str) {
-                types.insert(key.clone(), ty.to_string());
+            if let Some(ty) = extract_schema_scalar_type(schema) {
+                types.insert(key.clone(), ty);
             }
         }
     }
@@ -249,13 +354,34 @@ pub fn is_complete_json(input: &str) -> bool {
     IgnoredAny::deserialize(&mut de).is_ok() && de.end().is_ok()
 }
 
+/// Unwrap double-encoded JSON string `arguments` if it parses as a JSON object.
+pub fn unwrap_json_object_arguments(val: &Value) -> Value {
+    if let Value::String(s) = val {
+        if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(s) {
+            return parsed;
+        }
+    }
+    val.clone()
+}
+
 /// If the object has "parameters" but not "arguments", copy parameters to arguments.
+/// Also unwraps double-encoded JSON string `arguments` when it represents a JSON object.
 pub fn normalize_arguments_field(mut obj: Value) -> Value {
     if obj.get("arguments").is_none() {
         if let Some(params) = obj.get("parameters").cloned() {
             if let Value::Object(ref mut map) = obj {
                 map.insert("arguments".to_string(), params);
             }
+        }
+    }
+    if let Some(unwrapped) = obj
+        .get("arguments")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_object)
+    {
+        if let Value::Object(ref mut map) = obj {
+            map.insert("arguments".to_string(), unwrapped);
         }
     }
     obj
@@ -294,6 +420,33 @@ pub(crate) fn handle_json_tool_streaming(
     current_tool_name_sent: &mut bool,
     streamed_args_for_tool: &mut Vec<String>,
     prev_tool_call_arr: &mut Vec<Value>,
+) -> ParserResult<StreamingParseResult> {
+    handle_json_tool_streaming_with_options(
+        current_text,
+        start_idx,
+        partial_json,
+        tool_indices,
+        buffer,
+        current_tool_id,
+        current_tool_name_sent,
+        streamed_args_for_tool,
+        prev_tool_call_arr,
+        false,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn handle_json_tool_streaming_with_options(
+    current_text: &str,
+    start_idx: usize,
+    partial_json: &mut crate::partial_json::PartialJson,
+    tool_indices: &HashMap<String, usize>,
+    buffer: &mut String,
+    current_tool_id: &mut i32,
+    current_tool_name_sent: &mut bool,
+    streamed_args_for_tool: &mut Vec<String>,
+    prev_tool_call_arr: &mut Vec<Value>,
+    allow_undeclared_complete: bool,
 ) -> ParserResult<StreamingParseResult> {
     // Text this call has bailed out of tool parsing (see the loop below).
     let mut normal_text = String::new();
@@ -346,18 +499,40 @@ pub(crate) fn handle_json_tool_streaming(
         };
         let is_complete = is_complete_json(&json_str[..safe_end_idx]);
 
-        // Normalize all tool call fields first (handles tool_name -> name, parameters -> arguments)
-        // This must happen before validation since different LLMs use different field names
-        let current_tool_call = normalize_tool_call_fields(obj);
+        // Normalize all tool call fields first (handles tool_name -> name, parameters -> arguments,
+        // and double-encoded JSON object strings).
+        let mut current_tool_call = normalize_tool_call_fields(obj);
+        let raw_name_opt = current_tool_call
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let resolved_name = raw_name_opt
+            .as_deref()
+            .and_then(|n| resolve_declared_tool_name_from_indices(tool_indices, n));
+        if let Some(ref canonical) = resolved_name {
+            if let Value::Object(ref mut map) = current_tool_call {
+                map.insert("name".to_string(), Value::String(canonical.clone()));
+            }
+        }
 
-        // A value that can never become a declared tool call is content: a
-        // complete value with no `name`, or a `name` (complete by construction,
-        // since partial strings are disallowed until the name is sent) that is
-        // not among the declared tools. Dropping it here is what left streams
-        // with neither content nor tool-call deltas, while the non-streaming
-        // path returned the same text as content.
-        let consumed = match current_tool_call.get("name").and_then(|v| v.as_str()) {
-            Some(name) if !tool_indices.contains_key(name) => {
+        let consumed = match (raw_name_opt.as_deref(), resolved_name.as_deref()) {
+            (Some(name), None) => {
+                if allow_undeclared_complete && !name.trim().is_empty() {
+                    if !is_complete {
+                        // Framed envelope (`<tool_call>{...}`): hold until JSON completes.
+                        if cursor > start_idx {
+                            *buffer = current_text[cursor..].to_string();
+                        }
+                        return Ok(StreamingParseResult {
+                            normal_text,
+                            calls: vec![],
+                        });
+                    }
+                    if cursor > start_idx {
+                        *buffer = current_text[cursor..].to_string();
+                    }
+                    break (current_tool_call, end_idx, is_complete);
+                }
                 tracing::debug!(
                     "Undeclared tool name '{}' - emitting buffered text as content",
                     name
@@ -374,7 +549,7 @@ pub(crate) fn handle_json_tool_streaming(
                     current_text.len()
                 }
             }
-            None if is_complete => cursor + safe_end_idx,
+            (None, _) if is_complete => cursor + safe_end_idx,
             _ => {
                 // A declared tool call: hand it to the streaming cases below,
                 // leaving the buffer holding everything from this value on.
@@ -391,13 +566,6 @@ pub(crate) fn handle_json_tool_streaming(
         normal_text.push_str(&current_text[emit_from..consumed]);
         cursor = consumed;
 
-        // Keep parsing only if another *bare* JSON value follows. Anything
-        // else - prose, or a marker-framed call such as qwen's
-        // `</tool_call><tool_call>{..}` - stays buffered: a later chunk lets
-        // the parser re-run its own marker detection over it, but if this was
-        // the final chunk the end-of-stream flush surfaces it as content
-        // instead. Marker-aware re-entry belongs in the parsers, which own
-        // their start markers; see `take_unstreamed_normal_text`.
         let tail = &current_text[cursor..];
         let value_start = tail
             .char_indices()
@@ -410,7 +578,6 @@ pub(crate) fn handle_json_tool_streaming(
                 calls: vec![],
             });
         }
-        // Separators between adjacent values belong to the emitted text.
         normal_text.push_str(&tail[..value_start]);
         cursor += value_start;
     };
@@ -423,7 +590,9 @@ pub(crate) fn handle_json_tool_streaming(
     // Case 1: Handle tool name streaming
     if !*current_tool_name_sent {
         if let Some(function_name) = current_tool_call.get("name").and_then(|v| v.as_str()) {
-            if tool_indices.contains_key(function_name) {
+            let can_emit = tool_indices.contains_key(function_name)
+                || (allow_undeclared_complete && is_complete && !function_name.trim().is_empty());
+            if can_emit {
                 // Initialize if first tool
                 if *current_tool_id == -1 {
                     *current_tool_id = 0;
@@ -802,5 +971,26 @@ mod tests {
         // unknown type / value that fails to parse -> None (caller infers)
         assert_eq!(coerce_by_schema_type("4", None), None);
         assert_eq!(coerce_by_schema_type("abc", Some("integer")), None);
+    }
+
+    #[test]
+    fn test_resolve_declared_tool_name_multi_delimiter_and_colon_suffix() {
+        let mut indices = HashMap::new();
+        indices.insert("mcp__fs:write_file".to_string(), 0);
+        indices.insert(":read_file".to_string(), 1);
+        indices.insert("workspace__list_dir".to_string(), 2);
+
+        assert_eq!(
+            resolve_declared_tool_name_from_indices(&indices, "write_file").as_deref(),
+            Some("mcp__fs:write_file")
+        );
+        assert_eq!(
+            resolve_declared_tool_name_from_indices(&indices, "read_file").as_deref(),
+            Some(":read_file")
+        );
+        assert_eq!(
+            resolve_declared_tool_name_from_indices(&indices, "workspace.list_dir").as_deref(),
+            Some("workspace__list_dir")
+        );
     }
 }

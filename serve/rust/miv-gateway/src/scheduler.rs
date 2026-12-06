@@ -3,12 +3,12 @@
 //! `c_bridge.h`, plus the smg data-plane bootstrap and dynamic model sync.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     pin::Pin,
     sync::{
         atomic::{AtomicU8, Ordering},
-        Arc, Weak,
+        Arc, Mutex as StdMutex, Weak,
     },
 };
 
@@ -20,14 +20,12 @@ use smg::{
     config::{HealthCheckConfig, RouterConfig},
     llm_tokenizer::TokenizerRegistry,
     middleware::AuthConfig,
-    openai_protocol::{
-        common::Tool, model_card::ModelCard, worker::HealthCheckConfig as WorkerHealthConfig,
-    },
-    reasoning_parser::{ParseError, ParserResult as ReasonResult, ReasoningParser},
+    openai_protocol::model_card::ModelCard,
+    openai_protocol::worker::HealthCheckConfig as WorkerHealthConfig,
     routers::{
+        factory::router_ids,
         gateway::Gateway,
         grpc::{BackendClient, GrpcClient},
-        factory::router_ids,
         RouterFactory,
     },
     server::{build_app, AppState},
@@ -40,28 +38,30 @@ use smg::{
         },
         SglangSchedulerClient,
     },
-    tool_parser::{
-        errors::ParserResult,
-        parsers::QwenXmlParser,
-        types::ToolCallItem,
-        QwenParser, StreamingParseResult, ToolCall, ToolParser,
-    },
     worker::{BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Endpoint, Request, Response, Status};
 
 use crate::{
     ffi::{
-        LoadedModelMetadata, MivTokenSubmitParams, OwnedStreamEvent, PreparedSubmit, StreamHandle,
-        StructuredError, MIV_EVENT_ABORTED, MIV_EVENT_FAILED, MIV_EVENT_FINISHED, MIV_EVENT_STARTED,
-        MIV_EVENT_TOKENS,
+        LoadedModelMetadata, MivGrammarCallbacks, MivTokenSubmitParams, OwnedStreamEvent,
+        PreparedSubmit, StreamHandle, StructuredError, MIV_EVENT_ABORTED, MIV_EVENT_FAILED,
+        MIV_EVENT_FINISHED, MIV_EVENT_STARTED, MIV_EVENT_TOKENS,
     },
     grammar::LlgConstraint,
-    inference::{ctx_from_metadata, ChatParams, CtxInjector, ReqCtx, COMPLETIONS_PATH, MESSAGES_PATH, RESPONSES_PATH},
+    inference::{
+        ctx_from_metadata, ChatParams, CtxInjector, ReqCtx, COMPLETIONS_PATH, MESSAGES_PATH,
+        RESPONSES_PATH,
+    },
     server::GatewayAppState,
-    tokenizer::BridgeTokenizer,
+    tokenizer::{utf8_incomplete_suffix_len, BridgeTokenizer},
 };
+
+#[path = "output_decorator.rs"]
+mod output_decorator;
+use output_decorator::{MivQwen3ReasoningParser, MivQwenToolParser};
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
@@ -97,9 +97,55 @@ fn status_from(err: &StructuredError) -> Status {
     }
 }
 
+fn constraint_is_empty(c: &Constraint) -> bool {
+    match c {
+        Constraint::JsonSchema(s) | Constraint::Regex(s) | Constraint::StructuralTag(s) => {
+            s.trim().is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Returns how many trailing token IDs (0..=3) in `ids` form an incomplete
+/// UTF-8 multi-byte codepoint suffix and should be held until the next token
+/// (or EOS) completes the character.
+fn trailing_incomplete_utf8_tokens(
+    tokenizer: &BridgeTokenizer,
+    skip_special_tokens: bool,
+    ids: &[u32],
+) -> usize {
+    if ids.is_empty() {
+        return 0;
+    }
+    let mut raw = Vec::new();
+    let mut byte_ends = Vec::with_capacity(ids.len());
+    for &id in ids {
+        raw.extend_from_slice(tokenizer.visible_piece_bytes(id, skip_special_tokens));
+        byte_ends.push(raw.len());
+    }
+    let inc = utf8_incomplete_suffix_len(&raw);
+    if inc == 0 {
+        return 0;
+    }
+    let valid_end = raw.len() - inc;
+    let first_incomplete_idx = byte_ends
+        .iter()
+        .position(|&end| end > valid_end)
+        .unwrap_or(ids.len());
+    let hold = ids.len() - first_incomplete_idx;
+    // Never hold back more than 3 trailing tokens (a 4-byte UTF-8 sequence has at most 3 prefix bytes).
+    if hold <= 3 {
+        hold
+    } else {
+        0
+    }
+}
+
 pub struct MivScheduler {
     model_id: String,
     state: Weak<GatewayAppState>,
+    tokenizer: Arc<BridgeTokenizer>,
+    early_aborts: Arc<StdMutex<HashSet<String>>>,
 }
 
 impl MivScheduler {
@@ -123,14 +169,14 @@ impl MivScheduler {
     }
 
     fn submit_tokens(
-        &self,
+        model_id: &str,
         state: &GatewayAppState,
         req: &pb::GenerateRequest,
         sp: &pb::SamplingParams,
         ctx: Option<&ReqCtx>,
         has_constraint: bool,
         best_effort_json: bool,
-        grammar: Option<&crate::ffi::MivGrammarCallbacks>,
+        grammar: Option<&MivGrammarCallbacks>,
     ) -> Result<(PreparedSubmit, StreamHandle), StructuredError> {
         let empty = Value::Null;
         let json = ctx.map_or(&empty, |c| &c.json);
@@ -150,8 +196,8 @@ impl MivScheduler {
         let explicit_top_k = has_key(json, &["top_k"]);
         let seed = json.get("seed").and_then(Value::as_i64);
         let params = MivTokenSubmitParams {
-            model_id: self.model_id.as_ptr().cast(),
-            model_id_len: self.model_id.len(),
+            model_id: model_id.as_ptr().cast(),
+            model_id_len: model_id.len(),
             request_path: path.as_ptr().cast(),
             request_path_len: path.len(),
             prompt_tokens: prompt.as_ptr(),
@@ -203,6 +249,48 @@ impl MivScheduler {
         };
         state.bridge.submit_tokens(&params, grammar)
     }
+
+    fn execute_submit(
+        sched_model: &str,
+        state: &GatewayAppState,
+        chat: Option<&ChatParams>,
+        req: &pb::GenerateRequest,
+        sp: &pb::SamplingParams,
+        ctx: Option<&ReqCtx>,
+        has_constraint: bool,
+        best_effort_json: bool,
+        grammar: Option<&MivGrammarCallbacks>,
+    ) -> Result<(PreparedSubmit, StreamHandle, Vec<u32>), StructuredError> {
+        let has_chat = chat.is_some();
+        let res = match chat {
+            Some(p) => p.with_c(|c| state.bridge.submit_chat(c, grammar)),
+            None => Self::submit_tokens(
+                sched_model,
+                state,
+                req,
+                sp,
+                ctx,
+                has_constraint,
+                best_effort_json,
+                grammar,
+            ),
+        };
+        res.map(|(prep, h)| {
+            let prefix_ids: Vec<u32> = if has_chat && prep.prompt_opens_think != req.require_reasoning {
+                let tag = if prep.prompt_opens_think { "<think>" } else { "</think>" };
+                state
+                    .bridge
+                    .encode_text(sched_model, tag, false)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|t| u32::try_from(t).ok())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (prep, h, prefix_ids)
+        })
+    }
 }
 
 struct StreamState {
@@ -210,6 +298,8 @@ struct StreamState {
     /// Keeps the engine stream alive; dropping the last reference cancels it.
     _handle: Arc<StreamHandle>,
     active: Weak<GatewayAppState>,
+    tokenizer: Arc<BridgeTokenizer>,
+    skip_special_tokens: bool,
     req_ctx: Option<Arc<ReqCtx>>,
     request_id: String,
     streaming: bool,
@@ -217,6 +307,8 @@ struct StreamState {
     completion: u32,
     cached: u32,
     prefix_ids: Vec<u32>,
+    utf8_hold_ids: Vec<u32>,
+    pending_complete: Option<pb::GenerateComplete>,
     output: Vec<u32>,
     done: bool,
 }
@@ -247,6 +339,17 @@ fn response_stream(s: StreamState) -> BoxStream<pb::GenerateResponse> {
             if s.done {
                 return None;
             }
+            if let Some(complete) = s.pending_complete.take() {
+                s.done = true;
+                let rid = s.request_id.clone();
+                return Some((
+                    Ok(pb::GenerateResponse {
+                        request_id: rid,
+                        response: Some(GenResp::Complete(complete)),
+                    }),
+                    s,
+                ));
+            }
             let Some(ev) = s.rx.recv().await else {
                 s.done = true;
                 if let Some(c) = &s.req_ctx {
@@ -260,20 +363,41 @@ fn response_stream(s: StreamState) -> BoxStream<pb::GenerateResponse> {
             match ev.kind {
                 MIV_EVENT_STARTED => continue,
                 MIV_EVENT_TOKENS => {
-                    let mut ids: Vec<u32> = ev.tokens.iter().filter_map(|&t| u32::try_from(t).ok()).collect();
+                    let incoming: Vec<u32> = ev.tokens.iter().filter_map(|&t| u32::try_from(t).ok()).collect();
+                    if incoming.is_empty() {
+                        continue;
+                    }
+                    let mut ids = Vec::with_capacity(
+                        s.prefix_ids.len() + s.utf8_hold_ids.len() + incoming.len(),
+                    );
+                    if !s.prefix_ids.is_empty() {
+                        ids.append(&mut s.prefix_ids);
+                    }
+                    if !s.utf8_hold_ids.is_empty() {
+                        ids.append(&mut s.utf8_hold_ids);
+                    }
+                    ids.extend_from_slice(&incoming);
+
+                    if !s.streaming {
+                        s.completion += ids.len() as u32;
+                        s.output.extend_from_slice(&ids);
+                        continue;
+                    }
+
+                    let hold = trailing_incomplete_utf8_tokens(
+                        &s.tokenizer,
+                        s.skip_special_tokens,
+                        &ids,
+                    );
+                    if hold > 0 {
+                        let emit_len = ids.len() - hold;
+                        s.utf8_hold_ids.extend_from_slice(&ids[emit_len..]);
+                        ids.truncate(emit_len);
+                    }
                     if ids.is_empty() {
                         continue;
                     }
                     s.completion += ids.len() as u32;
-                    if !s.prefix_ids.is_empty() {
-                        let mut combined = std::mem::take(&mut s.prefix_ids);
-                        combined.extend_from_slice(&ids);
-                        ids = combined;
-                    }
-                    if !s.streaming {
-                        s.output.extend_from_slice(&ids);
-                        continue;
-                    }
                     let chunk = pb::GenerateStreamChunk {
                         token_ids: ids,
                         prompt_tokens: s.prompt_tokens,
@@ -282,15 +406,80 @@ fn response_stream(s: StreamState) -> BoxStream<pb::GenerateResponse> {
                         ..Default::default()
                     };
                     let rid = s.request_id.clone();
-                    return Some((Ok(pb::GenerateResponse { request_id: rid, response: Some(GenResp::Chunk(chunk)) }), s));
+                    return Some((
+                        Ok(pb::GenerateResponse {
+                            request_id: rid,
+                            response: Some(GenResp::Chunk(chunk)),
+                        }),
+                        s,
+                    ));
                 }
                 MIV_EVENT_FINISHED | MIV_EVENT_ABORTED => {
-                    s.done = true;
                     if ev.kind == MIV_EVENT_ABORTED {
                         if let Some(c) = &s.req_ctx {
                             c.aborted.store(true, Ordering::Release);
                         }
                     }
+                    let mut tail = Vec::new();
+                    if !s.prefix_ids.is_empty() {
+                        tail.append(&mut s.prefix_ids);
+                    }
+                    if !s.utf8_hold_ids.is_empty() {
+                        tail.append(&mut s.utf8_hold_ids);
+                    }
+                    if !s.streaming {
+                        if !tail.is_empty() {
+                            s.completion += tail.len() as u32;
+                            s.output.extend_from_slice(&tail);
+                        }
+                        s.done = true;
+                        let complete = pb::GenerateComplete {
+                            output_ids: std::mem::take(&mut s.output),
+                            finish_reason: finish_reason(ev.kind, &ev.finish_reason).to_string(),
+                            prompt_tokens: s.prompt_tokens,
+                            completion_tokens: s.completion,
+                            cached_tokens: s.cached,
+                            ..Default::default()
+                        };
+                        let rid = s.request_id.clone();
+                        return Some((
+                            Ok(pb::GenerateResponse {
+                                request_id: rid,
+                                response: Some(GenResp::Complete(complete)),
+                            }),
+                            s,
+                        ));
+                    }
+
+                    if !tail.is_empty() {
+                        s.completion += tail.len() as u32;
+                        let complete = pb::GenerateComplete {
+                            output_ids: Vec::new(),
+                            finish_reason: finish_reason(ev.kind, &ev.finish_reason).to_string(),
+                            prompt_tokens: s.prompt_tokens,
+                            completion_tokens: s.completion,
+                            cached_tokens: s.cached,
+                            ..Default::default()
+                        };
+                        s.pending_complete = Some(complete);
+                        let chunk = pb::GenerateStreamChunk {
+                            token_ids: tail,
+                            prompt_tokens: s.prompt_tokens,
+                            completion_tokens: s.completion,
+                            cached_tokens: s.cached,
+                            ..Default::default()
+                        };
+                        let rid = s.request_id.clone();
+                        return Some((
+                            Ok(pb::GenerateResponse {
+                                request_id: rid,
+                                response: Some(GenResp::Chunk(chunk)),
+                            }),
+                            s,
+                        ));
+                    }
+
+                    s.done = true;
                     let complete = pb::GenerateComplete {
                         output_ids: std::mem::take(&mut s.output),
                         finish_reason: finish_reason(ev.kind, &ev.finish_reason).to_string(),
@@ -300,11 +489,21 @@ fn response_stream(s: StreamState) -> BoxStream<pb::GenerateResponse> {
                         ..Default::default()
                     };
                     let rid = s.request_id.clone();
-                    return Some((Ok(pb::GenerateResponse { request_id: rid, response: Some(GenResp::Complete(complete)) }), s));
+                    return Some((
+                        Ok(pb::GenerateResponse {
+                            request_id: rid,
+                            response: Some(GenResp::Complete(complete)),
+                        }),
+                        s,
+                    ));
                 }
                 MIV_EVENT_FAILED => {
                     s.done = true;
-                    let msg = if ev.error.is_empty() { "engine generation failed".to_string() } else { ev.error };
+                    let msg = if ev.error.is_empty() {
+                        "engine generation failed".to_string()
+                    } else {
+                        ev.error
+                    };
                     if let Some(c) = &s.req_ctx {
                         if let Ok(mut g) = c.stream_error.lock() {
                             *g = Some(msg.clone());
@@ -329,11 +528,15 @@ impl SglangScheduler for MivScheduler {
         let ctx = ctx_from_metadata(request.metadata());
         let req = request.into_inner();
         let sp = req.sampling_params.clone().unwrap_or_default();
-        let constraint = sp.constraint.clone().or_else(|| {
-            ctx.as_ref()
-                .and_then(|c| request_json_schema(&c.path, &c.json))
-                .map(Constraint::JsonSchema)
-        });
+        let constraint = sp
+            .constraint
+            .clone()
+            .filter(|c| !constraint_is_empty(c))
+            .or_else(|| {
+                ctx.as_ref()
+                    .and_then(|c| request_json_schema(&c.path, &c.json))
+                    .map(Constraint::JsonSchema)
+            });
 
         let schema_hint = match &constraint {
             Some(Constraint::JsonSchema(s)) => Some(s.clone()),
@@ -404,32 +607,153 @@ impl SglangScheduler for MivScheduler {
             p.best_effort_json = best_effort_json;
             p.schema_hint = schema_hint;
         }
+        let has_constraint = constraint.is_some() && !best_effort_json;
+        let skip_special_tokens = sp.skip_special_tokens;
+
+        // Streaming path: return `ReceiverStream` immediately without blocking on
+        // `submit_chat` / `submit_tokens` so SMG flushes HTTP 200 SSE headers and
+        // keepalives can fire throughout long 100K+ prefills!
+        if req.stream {
+            let (out_tx, out_rx) = mpsc::channel::<Result<pb::GenerateResponse, Status>>(64);
+            let sched_model = self.model_id.clone();
+            let tokenizer = self.tokenizer.clone();
+            let early_aborts = self.early_aborts.clone();
+            tokio::spawn(async move {
+                let st_submit = state.clone();
+                let ctx_submit = ctx.clone();
+                let req_submit = req.clone();
+                let sp_submit = sp.clone();
+                let submitted = tokio::task::spawn_blocking(move || {
+                    MivScheduler::execute_submit(
+                        &sched_model,
+                        &st_submit,
+                        chat.as_ref(),
+                        &req_submit,
+                        &sp_submit,
+                        ctx_submit.as_deref(),
+                        has_constraint,
+                        best_effort_json,
+                        grammar.as_ref(),
+                    )
+                })
+                .await;
+
+                let (prepared, handle, prefix_ids) = match submitted {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(err)) => {
+                        let status = status_from(&err);
+                        if let Some(c) = &ctx {
+                            if let Ok(mut g) = c.stream_error.lock() {
+                                if g.is_none() {
+                                    *g = Some(err.message.clone());
+                                }
+                            }
+                            if let Ok(mut e) = c.error.lock() {
+                                *e = Some(err);
+                            }
+                        }
+                        let _ = out_tx.send(Err(status)).await;
+                        return;
+                    }
+                    Err(join_err) => {
+                        let msg = join_err.to_string();
+                        if let Some(c) = &ctx {
+                            if let Ok(mut g) = c.stream_error.lock() {
+                                if g.is_none() {
+                                    *g = Some(msg.clone());
+                                }
+                            }
+                        }
+                        let _ = out_tx.send(Err(Status::internal(msg))).await;
+                        return;
+                    }
+                };
+
+                think_init.store(
+                    if prepared.prompt_opens_think { 1 } else { 2 },
+                    Ordering::Release,
+                );
+                MivScheduler::record_headers(ctx.as_deref(), &prepared);
+
+                let handle = Arc::new(handle);
+                if let Some(c) = &ctx {
+                    if let Ok(mut sh) = c.stream_handle.lock() {
+                        *sh = Some(handle.clone());
+                    }
+                }
+                let was_early_aborted = early_aborts
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut s| s.remove(&req.request_id));
+                if was_early_aborted || out_tx.is_closed() {
+                    handle.cancel();
+                    return;
+                }
+                let (tx, rx) = mpsc::unbounded_channel();
+                if !handle.start_push(tx) {
+                    let _ = out_tx
+                        .send(Err(Status::internal("failed to start engine event pump")))
+                        .await;
+                    return;
+                }
+                if let Ok(mut m) = state.active_streams.lock() {
+                    m.insert(req.request_id.clone(), handle.clone());
+                }
+                let s = StreamState {
+                    rx,
+                    _handle: handle,
+                    active: Arc::downgrade(&state),
+                    tokenizer,
+                    skip_special_tokens,
+                    req_ctx: ctx,
+                    request_id: req.request_id,
+                    streaming: true,
+                    prompt_tokens: u32::try_from(prepared.prompt_tokens_len).unwrap_or(u32::MAX),
+                    completion: 0,
+                    cached: 0,
+                    prefix_ids,
+                    utf8_hold_ids: Vec::new(),
+                    pending_complete: None,
+                    output: Vec::new(),
+                    done: false,
+                };
+                let mut inner = response_stream(s);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = out_tx.closed() => {
+                            break;
+                        }
+                        item = inner.next() => {
+                            let Some(item) = item else { break };
+                            if out_tx.send(item).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            return Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))));
+        }
+
+        // Non-streaming (`!req.stream`): keep synchronous `submit_chat` error return
+        // so HTTP 400 validation errors are returned directly with proper status codes.
         let st = state.clone();
         let sched_model = self.model_id.clone();
         let ctx2 = ctx.clone();
         let req2 = req.clone();
-        let has_constraint = constraint.is_some() && !best_effort_json;
-        let has_chat = chat.is_some();
         let submitted = tokio::task::spawn_blocking(move || {
-            let me = MivScheduler { model_id: sched_model.clone(), state: Arc::downgrade(&st) };
-            let res = match &chat {
-                Some(p) => p.with_c(|c| st.bridge.submit_chat(c, grammar.as_ref())),
-                None => me.submit_tokens(&st, &req2, &sp, ctx2.as_deref(), has_constraint, best_effort_json, grammar.as_ref()),
-            };
-            res.map(|(prep, h)| {
-                let prefix_ids: Vec<u32> = if has_chat && prep.prompt_opens_think != req2.require_reasoning {
-                    let tag = if prep.prompt_opens_think { "<think>" } else { "</think>" };
-                    st.bridge
-                        .encode_text(&sched_model, tag, false)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|t| u32::try_from(t).ok())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                (prep, h, prefix_ids)
-            })
+            MivScheduler::execute_submit(
+                &sched_model,
+                &st,
+                chat.as_ref(),
+                &req2,
+                &sp,
+                ctx2.as_deref(),
+                has_constraint,
+                best_effort_json,
+                grammar.as_ref(),
+            )
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
@@ -466,13 +790,17 @@ impl SglangScheduler for MivScheduler {
             rx,
             _handle: handle,
             active: Arc::downgrade(&state),
+            tokenizer: self.tokenizer.clone(),
+            skip_special_tokens,
             req_ctx: ctx,
             request_id: req.request_id,
-            streaming: req.stream,
+            streaming: false,
             prompt_tokens: u32::try_from(prepared.prompt_tokens_len).unwrap_or(u32::MAX),
             completion: 0,
             cached: 0,
             prefix_ids,
+            utf8_hold_ids: Vec::new(),
+            pending_complete: None,
             output: Vec::new(),
             done: false,
         };
@@ -487,8 +815,10 @@ impl SglangScheduler for MivScheduler {
             .and_then(|st| st.active_streams.lock().ok().and_then(|m| m.get(&rid).cloned()));
         if let Some(h) = &handle {
             h.cancel();
+        } else if let Ok(mut ea) = self.early_aborts.lock() {
+            ea.insert(rid);
         }
-        Ok(Response::new(pb::AbortResponse { success: handle.is_some(), message: String::new() }))
+        Ok(Response::new(pb::AbortResponse { success: true, message: String::new() }))
     }
 
     async fn health_check(&self, _: Request<pb::HealthCheckRequest>) -> Result<Response<pb::HealthCheckResponse>, Status> {
@@ -569,329 +899,59 @@ pub struct SmgPlane {
     models: tokio::sync::Mutex<HashMap<String, Registered>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum QwenToolDialect {
-    Undecided,
-    Xml,
-    Json,
-}
-
-/// Dual Qwen tool-call parser supporting both Qwen3-Coder/Qwen3.8 XML
-/// (`<tool_call>\n<function=...>`) and Qwen2.5/Qwen3 JSON
-/// (`<tool_call>\n{"name": ...}`).
-struct MivQwenToolParser {
-    xml: QwenXmlParser,
-    json: QwenParser,
-    dialect: QwenToolDialect,
-    pending: String,
-}
-
-impl MivQwenToolParser {
-    fn new() -> Self {
-        Self {
-            xml: QwenXmlParser::new(),
-            json: QwenParser::new(),
-            dialect: QwenToolDialect::Undecided,
-            pending: String::new(),
-        }
-    }
-
-    fn trailing_marker_prefix_len(s: &str) -> usize {
-        let mut best = 0;
-        for marker in ["<tool_call>", "<function="] {
-            let max_k = (marker.len() - 1).min(s.len());
-            for k in (1..=max_k).rev() {
-                if s.is_char_boundary(s.len() - k) && s[s.len() - k..] == marker[..k] {
-                    best = best.max(k);
-                    break;
-                }
-            }
-        }
-        best
+fn map_reasoning_parser_name(raw: Option<&str>, has_parser: impl Fn(&str) -> bool) -> String {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "miv_qwen3".to_string();
+    };
+    let candidate = match s {
+        "qwen3" | "qwen3_thinking" | "qwen" | "hermes" | "gemma4" | "gemma"
+        | "minimax_m3" | "miv_qwen3" => "miv_qwen3",
+        "deepseek-r1" | "deepseek_r1" => "deepseek_r1",
+        "glm45" | "glm47" | "glm5" | "glm-5" => "glm45",
+        "minimax" | "minimax_m2" => "minimax",
+        "kimi" | "kimi_k2" => "kimi",
+        "kimi_k25" | "kimi-k2.5" => "kimi_k25",
+        "kimi_thinking" | "kimi-k2-thinking" => "kimi_thinking",
+        "kimi_k3" | "kimi-k3" => "kimi_k3",
+        "deepseek_v31" | "deepseek-v3.1" => "deepseek_v31",
+        "deepseek_v4" | "deepseek-v4" => "deepseek_v4",
+        "deepseek_v41" | "deepseek-v4.1" => "deepseek_v41",
+        other => other,
+    };
+    if candidate == "miv_qwen3" || has_parser(candidate) {
+        candidate.to_string()
+    } else {
+        "miv_qwen3".to_string()
     }
 }
 
-#[tonic::async_trait]
-impl ToolParser for MivQwenToolParser {
-    async fn parse_complete(&self, output: &str) -> ParserResult<(String, Vec<ToolCall>)> {
-        if output.contains("<function=") {
-            self.xml.parse_complete(output).await
-        } else {
-            self.json.parse_complete(output).await
-        }
-    }
-
-    async fn parse_complete_with_tools(
-        &self,
-        output: &str,
-        tools: &[Tool],
-    ) -> ParserResult<(String, Vec<ToolCall>)> {
-        if output.contains("<function=") {
-            self.xml.parse_complete_with_tools(output, tools).await
-        } else {
-            self.json.parse_complete_with_tools(output, tools).await
-        }
-    }
-
-    async fn parse_incremental(
-        &mut self,
-        chunk: &str,
-        tools: &[Tool],
-    ) -> ParserResult<StreamingParseResult> {
-        match self.dialect {
-            QwenToolDialect::Xml => return self.xml.parse_incremental(chunk, tools).await,
-            QwenToolDialect::Json => return self.json.parse_incremental(chunk, tools).await,
-            QwenToolDialect::Undecided => {}
-        }
-        self.pending.push_str(chunk);
-        let tc_pos = self.pending.find("<tool_call>");
-        let fn_pos = self.pending.find("<function=");
-        if let Some(pos) = tc_pos.filter(|&p| fn_pos.is_none_or(|fp| p <= fp)) {
-            let after = self.pending[pos + "<tool_call>".len()..].trim_start();
-            if after.is_empty() {
-                let normal = self.pending[..pos].to_string();
-                self.pending.drain(..pos);
-                return Ok(StreamingParseResult { normal_text: normal, calls: vec![] });
-            }
-            self.dialect = if after.starts_with('<') {
-                QwenToolDialect::Xml
-            } else {
-                QwenToolDialect::Json
-            };
-            let buf = std::mem::take(&mut self.pending);
-            return match self.dialect {
-                QwenToolDialect::Xml => self.xml.parse_incremental(&buf, tools).await,
-                QwenToolDialect::Json => self.json.parse_incremental(&buf, tools).await,
-                QwenToolDialect::Undecided => unreachable!(),
-            };
-        }
-        if let Some(pos) = fn_pos {
-            let after = &self.pending[pos + "<function=".len()..];
-            if let Some(gt) = after.find('>') {
-                let raw_name = after[..gt].trim();
-                let valid_ident = !raw_name.is_empty()
-                    && raw_name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
-                if valid_ident {
-                    let prefix_normal = self.pending[..pos].to_string();
-                    let rest = self.pending[pos..].to_string();
-                    self.pending.clear();
-                    self.dialect = QwenToolDialect::Xml;
-                    let synthesized = format!("<tool_call>{rest}");
-                    let mut res = self.xml.parse_incremental(&synthesized, tools).await?;
-                    if !prefix_normal.is_empty() {
-                        res.normal_text = format!("{prefix_normal}{}", res.normal_text);
-                    }
-                    return Ok(res);
-                }
-            } else if after.len() < 128 && !after.contains('\n') {
-                let normal = self.pending[..pos].to_string();
-                self.pending.drain(..pos);
-                return Ok(StreamingParseResult { normal_text: normal, calls: vec![] });
-            }
-        }
-        let hold = Self::trailing_marker_prefix_len(&self.pending);
-        let emit_len = self.pending.len() - hold;
-        let normal = self.pending[..emit_len].to_string();
-        self.pending.drain(..emit_len);
-        Ok(StreamingParseResult { normal_text: normal, calls: vec![] })
-    }
-
-    fn has_tool_markers(&self, text: &str) -> bool {
-        self.xml.has_tool_markers(text) || self.json.has_tool_markers(text)
-    }
-
-    fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
-        match self.dialect {
-            QwenToolDialect::Xml => self.xml.get_unstreamed_tool_args(),
-            QwenToolDialect::Json => self.json.get_unstreamed_tool_args(),
-            QwenToolDialect::Undecided => None,
-        }
-    }
-
-    fn take_unstreamed_normal_text(&mut self) -> String {
-        let mut out = std::mem::take(&mut self.pending);
-        match self.dialect {
-            QwenToolDialect::Xml => out.push_str(&self.xml.take_unstreamed_normal_text()),
-            QwenToolDialect::Json => out.push_str(&self.json.take_unstreamed_normal_text()),
-            QwenToolDialect::Undecided => {}
-        }
-        out
-    }
-
-    fn reset(&mut self) {
-        self.xml.reset();
-        self.json.reset();
-        self.dialect = QwenToolDialect::Undecided;
-        self.pending.clear();
-    }
-}
-
-/// Streaming-safe Qwen3/Qwen3.8 `<think>...</think>` parser that holds back
-/// split tag prefixes (`<th`+`ink>`, `</thi`+`nk>`) across chunk boundaries and
-/// trims separator newlines around `<think>` and `</think>`.
-struct MivQwen3ReasoningParser {
-    in_reasoning: bool,
-    stripped_start: bool,
-    closed_reasoning: bool,
-    trim_reasoning_lead: bool,
-    trim_normal_lead: bool,
-    buf: String,
-}
-
-impl MivQwen3ReasoningParser {
-    const START: &'static str = "<think>";
-    const END: &'static str = "</think>";
-
-    fn new() -> Self {
-        Self {
-            in_reasoning: false,
-            stripped_start: false,
-            closed_reasoning: false,
-            trim_reasoning_lead: true,
-            trim_normal_lead: false,
-            buf: String::new(),
-        }
-    }
-
-    fn trailing_prefix_len(s: &str, marker: &str) -> usize {
-        let max_k = (marker.len() - 1).min(s.len());
-        for k in (1..=max_k).rev() {
-            if s.is_char_boundary(s.len() - k) && s[s.len() - k..] == marker[..k] {
-                return k;
-            }
-        }
-        0
-    }
-}
-
-impl ReasoningParser for MivQwen3ReasoningParser {
-    fn detect_and_parse_reasoning(&mut self, text: &str) -> Result<ReasonResult, ParseError> {
-        let in_r = self.in_reasoning || text.contains(Self::START);
-        if !in_r {
-            return Ok(ReasonResult::normal(text.to_string()));
-        }
-        let body = if let Some(idx) = text.find(Self::START) {
-            &text[idx + Self::START.len()..]
-        } else {
-            text
-        };
-        let Some(end_idx) = body.find(Self::END) else {
-            let r = body.trim_matches(['\r', '\n']).to_string();
-            return Ok(ReasonResult::reasoning(r));
-        };
-        let reasoning = body[..end_idx].trim_matches(['\r', '\n']).to_string();
-        let normal = body[end_idx + Self::END.len()..]
-            .trim_start_matches(['\r', '\n'])
-            .to_string();
-        Ok(ReasonResult::new(normal, reasoning))
-    }
-
-    fn parse_reasoning_streaming_incremental(&mut self, text: &str) -> Result<ReasonResult, ParseError> {
-        self.buf.push_str(text);
-        let mut reasoning_out = String::new();
-        let mut normal_out = String::new();
-
-        if !self.in_reasoning && !self.closed_reasoning && !self.stripped_start {
-            if let Some(idx) = self.buf.find(Self::START) {
-                if idx > 0 {
-                    normal_out.push_str(&self.buf[..idx]);
-                }
-                self.buf.drain(..idx + Self::START.len());
-                self.in_reasoning = true;
-                self.stripped_start = true;
-                self.trim_reasoning_lead = true;
-            } else {
-                let hold = Self::trailing_prefix_len(&self.buf, Self::START);
-                let emit = self.buf.len() - hold;
-                normal_out.push_str(&self.buf[..emit]);
-                self.buf.drain(..emit);
-                return Ok(ReasonResult::new(normal_out, reasoning_out));
-            }
-        }
-
-        if self.in_reasoning {
-            if self.trim_reasoning_lead {
-                let trimmed = self.buf.trim_start_matches(['\r', '\n']).len();
-                let drop_n = self.buf.len() - trimmed;
-                if drop_n > 0 {
-                    self.buf.drain(..drop_n);
-                }
-                if !self.buf.is_empty() {
-                    self.trim_reasoning_lead = false;
-                }
-            }
-            if let Some(end_idx) = self.buf.find(Self::END) {
-                let r_piece = self.buf[..end_idx].trim_end_matches(['\r', '\n']);
-                reasoning_out.push_str(r_piece);
-                self.buf.drain(..end_idx + Self::END.len());
-                self.in_reasoning = false;
-                self.closed_reasoning = true;
-                self.trim_normal_lead = true;
-            } else {
-                let hold = Self::trailing_prefix_len(&self.buf, Self::END);
-                let emit = self.buf.len() - hold;
-                reasoning_out.push_str(&self.buf[..emit]);
-                self.buf.drain(..emit);
-                return Ok(ReasonResult::new(normal_out, reasoning_out));
-            }
-        }
-
-        if !self.in_reasoning {
-            if self.trim_normal_lead {
-                let trimmed = self.buf.trim_start_matches(['\r', '\n']).len();
-                let drop_n = self.buf.len() - trimmed;
-                if drop_n > 0 {
-                    self.buf.drain(..drop_n);
-                }
-                if !self.buf.is_empty() {
-                    self.trim_normal_lead = false;
-                }
-            }
-            if !self.buf.is_empty() {
-                normal_out.push_str(&self.buf);
-                self.buf.clear();
-            }
-        }
-
-        Ok(ReasonResult::new(normal_out, reasoning_out))
-    }
-
-    fn flush(&mut self) -> Result<ReasonResult, ParseError> {
-        let rest = std::mem::take(&mut self.buf);
-        if self.in_reasoning {
-            Ok(ReasonResult::reasoning(rest.trim_end_matches(['\r', '\n']).to_string()))
-        } else {
-            let s = if self.trim_normal_lead {
-                rest.trim_start_matches(['\r', '\n']).to_string()
-            } else {
-                rest
-            };
-            Ok(ReasonResult::normal(s))
-        }
-    }
-
-    fn reset(&mut self) {
-        *self = Self::new();
-    }
-
-    fn model_type(&self) -> &str {
-        "miv_qwen3"
-    }
-
-    fn is_in_reasoning(&self) -> bool {
-        self.in_reasoning
-    }
-
-    fn mark_reasoning_started(&mut self) {
-        self.in_reasoning = true;
-        self.stripped_start = true;
-        self.trim_reasoning_lead = true;
-    }
-
-    fn mark_think_start_stripped(&mut self) {
-        self.stripped_start = true;
+fn map_tool_parser_name(raw: Option<&str>, has_parser: impl Fn(&str) -> bool) -> String {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "miv_qwen".to_string();
+    };
+    let candidate = match s {
+        "qwen3_coder" | "qwen25" | "qwen" | "qwen_xml" | "qwen_coder" | "hermes"
+        | "json_tools" | "miv_qwen" => "miv_qwen",
+        "deepseek_v3" | "deepseek" => "deepseek",
+        "deepseek_v31" | "deepseek31" => "deepseek31",
+        "deepseek_v32" | "deepseek32" => "deepseek32",
+        "deepseek_v4" => "deepseek_v4",
+        "deepseek_v41" => "deepseek_v41",
+        "glm45" | "glm45_moe" | "glm4_moe" => "glm45_moe",
+        "glm47" | "glm47_moe" | "glm5" | "glm-5" => "glm47_moe",
+        "mistral" | "devstral" => "mistral",
+        "minimax" | "minimax_m2" => "minimax_m2",
+        "minimax_m3" => "minimax_m3",
+        "kimi" | "kimi_k2" | "kimik2" => "kimik2",
+        "kimi_k3" => "kimi_k3",
+        "llama" | "llama3" | "llama3_json" => "llama",
+        "pythonic" | "llama4" => "pythonic",
+        other => other,
+    };
+    if candidate == "miv_qwen" || has_parser(candidate) {
+        candidate.to_string()
+    } else {
+        "miv_qwen".to_string()
     }
 }
 
@@ -995,29 +1055,37 @@ impl SmgPlane {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
+        let tok = Arc::new(tok);
+        let sched_tok = tok.clone();
         let tokenizer_id = TokenizerRegistry::generate_id();
-        let tok: Arc<dyn smg::llm_tokenizer::traits::Tokenizer> = Arc::new(tok);
+        let dyn_tok: Arc<dyn smg::llm_tokenizer::traits::Tokenizer> = tok;
         self.ctx
             .tokenizer_registry
-            .load(&tokenizer_id, &meta.id, "miv-inproc", || async move { Ok::<_, String>(tok) })
+            .load(&tokenizer_id, &meta.id, "miv-inproc", || async move { Ok::<_, String>(dyn_tok) })
             .await
             .map_err(|e| format!("tokenizer registration: {e:?}"))?;
 
-        let (channel, server) = inproc_channel(MivScheduler { model_id: meta.id.clone(), state: Arc::downgrade(state) })?;
+        let (channel, server) = inproc_channel(MivScheduler {
+            model_id: meta.id.clone(),
+            state: Arc::downgrade(state),
+            tokenizer: sched_tok,
+            early_aborts: Arc::new(StdMutex::new(HashSet::new())),
+        })?;
         let client = SglangSchedulerClient::from_channel_with_trace_injector(channel, Arc::new(CtxInjector));
         let mut card = ModelCard::new(meta.id.clone()).with_aliases(meta.aliases.clone());
-        let rp = match meta.reasoning_parser.as_deref().filter(|s| !s.is_empty()) {
-            None | Some("qwen3" | "qwen3_thinking") => "miv_qwen3",
-            Some(other) => other,
-        };
-        card = card.with_reasoning_parser(rp);
-        if let Some(tp) = meta.tool_parser.as_deref().filter(|s| !s.is_empty()) {
-            let mapped = match tp {
-                "qwen3_coder" | "qwen25" | "qwen" | "qwen_xml" | "qwen_coder" => "miv_qwen",
-                other => other,
-            };
-            card = card.with_tool_parser(mapped);
-        }
+        let rp = map_reasoning_parser_name(meta.reasoning_parser.as_deref(), |name| {
+            self.ctx
+                .reasoning_parser_factory
+                .as_ref()
+                .is_some_and(|f| f.registry().has_parser(name))
+        });
+        let tp = map_tool_parser_name(meta.tool_parser.as_deref(), |name| {
+            self.ctx
+                .tool_parser_factory
+                .as_ref()
+                .is_some_and(|f| f.registry().has_parser(name))
+        });
+        card = card.with_reasoning_parser(rp).with_tool_parser(tp);
         let url = format!("grpc://inproc/{}", meta.id);
         let worker: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new(url.clone())
@@ -1038,7 +1106,11 @@ impl SmgPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smg::openai_protocol::common::Function;
+    use smg::{
+        openai_protocol::common::{Function, Tool},
+        reasoning_parser::ReasoningParser,
+        tool_parser::{parsers::MistralParser, ToolParser},
+    };
 
     fn make_tool(name: &str) -> Tool {
         Tool {
@@ -1113,5 +1185,143 @@ mod tests {
         assert!(norm_complete.is_empty());
         assert_eq!(complete_calls.len(), 1);
         assert_eq!(complete_calls[0].function.name, "read_file");
+    }
+
+    #[tokio::test]
+    async fn write_file_preserves_indentation_literal_closing_tags_and_union_string_coercion() {
+        let tools = vec![Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: "mcp__fs:write_file".to_string(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": ["string", "null"]},
+                        "mode": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "flag": {"oneOf": [{"type": "null"}, {"type": "string"}]},
+                        "content": {"type": ["string", "null"]}
+                    }
+                }),
+                strict: None,
+            },
+        }];
+
+        let code = "    if ok {\n        let a = \"</parameter>\";\n        let b = \"</tool_call>\";\n\t\tlet c = \"<parameter=x>1</parameter>\\n</function>\\n</tool_call>\";\n    }";
+        let xml = format!(
+            "<tool_call>\n<function=write_file>\n\
+             <parameter=path>\nsrc/lib.rs\n</parameter>\n\
+             <parameter=mode>007</parameter>\n\
+             <parameter=flag>true</parameter>\n\
+             <parameter=content>\n{code}\n</parameter>\n\
+             </function>\n</tool_call>"
+        );
+
+        let parser = MivQwenToolParser::new();
+        let (_, calls) = parser.parse_complete_with_tools(&xml, &tools).await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "mcp__fs:write_file");
+        let v: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(v["mode"], Value::String("007".into()));
+        assert_eq!(v["flag"], Value::String("true".into()));
+        assert_eq!(v["content"], Value::String(code.into()));
+
+        // Newline-less Qwen JSON with literal `</tool_call>` inside string + double-encoded args
+        let json_call = r#"<tool_call>{"name":"write_file","arguments":"{\"path\":\"007\",\"content\":\"literal </tool_call> tag\"}"}</tool_call>"#;
+        let jp = MivQwenToolParser::new();
+        let (_, jcalls) = jp.parse_complete_with_tools(json_call, &tools).await.unwrap();
+        assert_eq!(jcalls.len(), 1);
+        assert_eq!(jcalls[0].function.name, "mcp__fs:write_file");
+        let jv: Value = serde_json::from_str(&jcalls[0].function.arguments).unwrap();
+        assert_eq!(jv["content"], "literal </tool_call> tag");
+
+        // Hermes & Mistral Devstral fallbacks
+        let hermes_out = "<|tool_call_start|>[write_file(path='a.py', mode='007')]<|tool_call_end|>";
+        let (_, hcalls) = MivQwenToolParser::new()
+            .parse_complete_with_tools(hermes_out, &tools)
+            .await
+            .unwrap();
+        assert_eq!(hcalls.len(), 1);
+        assert_eq!(hcalls[0].function.name, "mcp__fs:write_file");
+
+        let mistral_p = MistralParser::new();
+        let (_, mcalls1) = mistral_p
+            .parse_complete_with_tools(r#"[TOOL_CALLS][{"name":"write_file","arguments":{"path":"x"}}]"#, &tools)
+            .await
+            .unwrap();
+        assert_eq!(mcalls1.len(), 1);
+        assert_eq!(mcalls1[0].function.name, "mcp__fs:write_file");
+        let (_, mcalls2) = mistral_p
+            .parse_complete_with_tools(r#"[TOOL_CALLS]write_file[ARGS]{"path":"y"}"#, &tools)
+            .await
+            .unwrap();
+        assert_eq!(mcalls2.len(), 1);
+        assert_eq!(mcalls2[0].function.name, "mcp__fs:write_file");
+    }
+
+    #[test]
+    fn reasoning_decorator_preserves_pre_think_prose_and_closes_on_implicit_tool() {
+        // 1. Pre-`<think>` prose/code block preservation (never discard `&text[..idx]`)
+        let mut rp = MivQwen3ReasoningParser::new();
+        let prose = "Example tag:\n```xml\n<think>demo</think>\n```\nDone.";
+        let res = rp.detect_and_parse_reasoning(prose).unwrap();
+        assert_eq!(res.reasoning_text, "");
+        assert_eq!(res.normal_text, prose);
+
+        // Streaming parity on pre-`<think>` prose
+        let mut rps = MivQwen3ReasoningParser::new();
+        let mut n_acc = String::new();
+        let mut r_acc = String::new();
+        for ch in ["Example tag:\n", "<th", "ink>demo</think>\nDone."] {
+            let step = rps.parse_reasoning_streaming_incremental(ch).unwrap();
+            n_acc.push_str(&step.normal_text);
+            r_acc.push_str(&step.reasoning_text);
+        }
+        let fl = rps.flush().unwrap();
+        n_acc.push_str(&fl.normal_text);
+        r_acc.push_str(&fl.reasoning_text);
+        assert_eq!(r_acc, "");
+        assert_eq!(n_acc, "Example tag:\n<think>demo</think>\nDone.");
+
+        // 2. Leading spaces before `<think>` preserved + subsequent `<think>` in answer kept literal
+        let mut rp2 = MivQwen3ReasoningParser::new();
+        let r2 = rp2
+            .detect_and_parse_reasoning("  <mm:think>\nplan\n</mm:think>\nUse <think>x</think>.")
+            .unwrap();
+        assert_eq!(r2.reasoning_text, "plan");
+        assert_eq!(r2.normal_text, "  Use <think>x</think>.");
+
+        // 3. Gemma 4 `<|channel>thought\n...<channel|>` + stray leading `</think>` absorption
+        let mut rp3 = MivQwen3ReasoningParser::new();
+        let r3 = rp3
+            .detect_and_parse_reasoning("<|channel>thought\ngemma plan\n<channel|>\nFinal")
+            .unwrap();
+        assert_eq!(r3.reasoning_text, "gemma plan");
+        assert_eq!(r3.normal_text, "Final");
+
+        let mut rp_stray = MivQwen3ReasoningParser::new();
+        let r_stray = rp_stray.detect_and_parse_reasoning("  </think>\nClean answer").unwrap();
+        assert_eq!(r_stray.reasoning_text, "");
+        assert_eq!(r_stray.normal_text, "Clean answer");
+
+        // 4. Implicit reasoning close on tool opener (#1392) without `</think>`
+        let mut rp_tool = MivQwen3ReasoningParser::new();
+        rp_tool.mark_reasoning_started();
+        let mut nt = String::new();
+        let mut rt = String::new();
+        for ch in ["need to read file\n<tool_", "call>\n<function=read_file></function>\n</tool_call>"] {
+            let step = rp_tool.parse_reasoning_streaming_incremental(ch).unwrap();
+            nt.push_str(&step.normal_text);
+            rt.push_str(&step.reasoning_text);
+        }
+        assert_eq!(rt.trim(), "need to read file");
+        assert_eq!(nt, "<tool_call>\n<function=read_file></function>\n</tool_call>");
+
+        // 5. UTF-8 multi-byte incomplete suffix detection
+        assert_eq!(utf8_incomplete_suffix_len(&[0xE4]), 1);
+        assert_eq!(utf8_incomplete_suffix_len(&[0xE4, 0xB8]), 2);
+        assert_eq!(utf8_incomplete_suffix_len(&[0xE4, 0xB8, 0xAD]), 0);
+        assert_eq!(utf8_incomplete_suffix_len("😀".as_bytes()), 0);
+        assert_eq!(utf8_incomplete_suffix_len(&"😀".as_bytes()[..3]), 3);
     }
 }

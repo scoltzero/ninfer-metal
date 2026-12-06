@@ -105,6 +105,7 @@ impl ResponseProcessor {
 
         // Step 1: Handle reasoning content parsing
         let mut reasoning_text: Option<String> = None;
+        let mut unclosed_miv_reasoning = false;
         let mut processed_text = final_text;
 
         if original_request.separate_reasoning && reasoning_parser_available {
@@ -123,6 +124,8 @@ impl ResponseProcessor {
 
                 match parser.detect_and_parse_reasoning(&processed_text) {
                     Ok(result) => {
+                        unclosed_miv_reasoning =
+                            parser.model_type() == "miv_qwen3" && parser.is_in_reasoning();
                         if !result.reasoning_text.is_empty() {
                             reasoning_text = Some(result.reasoning_text);
                         }
@@ -187,6 +190,18 @@ impl ResponseProcessor {
         } else {
             complete.finish_reason()
         };
+
+        // Recover unclosed `<think>` as visible content on clean EOS when no answer or tool call was emitted.
+        if unclosed_miv_reasoning
+            && finish_reason_str == "stop"
+            && !stopped
+            && processed_text.trim().is_empty()
+            && tool_calls.is_none()
+        {
+            if let Some(r) = reasoning_text.take() {
+                processed_text = r;
+            }
+        }
 
         // Parsed calls do not override an engine truncation or failure.
         let final_finish_reason_str = if tool_calls.is_some()
@@ -617,6 +632,7 @@ impl ResponseProcessor {
 
         // Step 1: Parse reasoning content
         let mut reasoning_text: Option<String> = None;
+        let mut unclosed_miv_reasoning = false;
         let mut processed_text = final_text;
 
         if reasoning_parser_available {
@@ -644,6 +660,8 @@ impl ResponseProcessor {
 
                 match parser.detect_and_parse_reasoning(&processed_text) {
                     Ok(result) => {
+                        unclosed_miv_reasoning =
+                            parser.model_type() == "miv_qwen3" && parser.is_in_reasoning();
                         if !result.reasoning_text.is_empty() {
                             reasoning_text = Some(result.reasoning_text);
                         }
@@ -697,6 +715,22 @@ impl ResponseProcessor {
             }
         }
 
+        let finish_reason_str = if stopped {
+            "stop"
+        } else {
+            complete.finish_reason()
+        };
+        if unclosed_miv_reasoning
+            && finish_reason_str == "stop"
+            && !stopped
+            && processed_text.trim().is_empty()
+            && tool_calls.is_none()
+        {
+            if let Some(r) = reasoning_text.take() {
+                processed_text = r;
+            }
+        }
+
         // Step 3: Build content blocks
         let mut content_blocks: Vec<messages::ContentBlock> = Vec::new();
 
@@ -704,7 +738,7 @@ impl ResponseProcessor {
         if let Some(thinking) = reasoning_text {
             content_blocks.push(messages::ContentBlock::Thinking {
                 thinking,
-                signature: String::new(),
+                signature: "miv-reasoning".to_string(),
             });
         }
 
@@ -745,11 +779,6 @@ impl ResponseProcessor {
         // A local stop-decoder match takes precedence over the engine's reason
         // (the backend has no stop-string detection over ZMQ), surfacing the
         // matched sequence for a StopSequence result.
-        let finish_reason_str = if stopped {
-            "stop"
-        } else {
-            complete.finish_reason()
-        };
         let stop_sequence = stop_decoder.matched_stop().map(String::from).or_else(|| {
             complete
                 .matched_stop_json()
@@ -775,8 +804,11 @@ impl ResponseProcessor {
         };
 
         // Step 5: Build usage
-        let usage =
-            messages_usage_from_counts(complete.prompt_tokens(), complete.completion_tokens());
+        let usage = messages_usage_from_counts(
+            complete.prompt_tokens(),
+            complete.completion_tokens(),
+            complete.cached_tokens(),
+        );
 
         // Step 6: Build Message
         Ok(Message {
@@ -965,12 +997,17 @@ fn normalize_assistant_content(text: String) -> Option<String> {
 /// Usage for a unary Messages response. Cache counters are integer zeros,
 /// never null: the Anthropic wire contract has always-present cache counters
 /// (0 when caching is unused) and clients do arithmetic on them.
-fn messages_usage_from_counts(input_tokens: u32, output_tokens: u32) -> messages::Usage {
+fn messages_usage_from_counts(
+    prompt_tokens: u32,
+    output_tokens: u32,
+    cached_tokens: u32,
+) -> messages::Usage {
+    let cache_read = cached_tokens.min(prompt_tokens);
     messages::Usage {
-        input_tokens,
+        input_tokens: prompt_tokens.saturating_sub(cache_read),
         output_tokens,
         cache_creation_input_tokens: Some(0),
-        cache_read_input_tokens: Some(0),
+        cache_read_input_tokens: Some(cache_read),
         cache_creation: None,
         server_tool_use: None,
         service_tier: None,
@@ -1001,11 +1038,15 @@ mod messages_usage_wire_tests {
     /// a serde attr silently skipped would still fail here).
     #[test]
     fn cache_counters_serialize_as_integer_zeros() {
-        let v = serde_json::to_value(messages_usage_from_counts(25, 150)).unwrap();
+        let v = serde_json::to_value(messages_usage_from_counts(25, 150, 0)).unwrap();
         assert_eq!(v["input_tokens"], 25);
         assert_eq!(v["output_tokens"], 150);
         assert_eq!(v["cache_creation_input_tokens"], 0);
         assert_eq!(v["cache_read_input_tokens"], 0);
+
+        let cached = serde_json::to_value(messages_usage_from_counts(25, 150, 10)).unwrap();
+        assert_eq!(cached["input_tokens"], 15);
+        assert_eq!(cached["cache_read_input_tokens"], 10);
     }
 }
 

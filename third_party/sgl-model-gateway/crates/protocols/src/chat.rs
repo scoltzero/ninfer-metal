@@ -658,8 +658,7 @@ fn validate_chat_cross_parameters(
         }
     }
 
-    // 8. Provider-profile contract rules, selected from the model id
-    ProviderProfile::for_model(&req.model).validate_chat(req)?;
+    // 8. Local MIV gateway bypasses cloud vendor profile locks (e.g. glm/kimi model IDs).
 
     Ok(())
 }

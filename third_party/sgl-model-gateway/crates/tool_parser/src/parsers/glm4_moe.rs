@@ -193,13 +193,18 @@ impl Glm4MoeParser {
     /// Parse a single tool call block
     fn parse_tool_call(&self, block: &str, tools: &[Tool]) -> ParserResult<Option<ToolCall>> {
         if let Some(captures) = self.func_detail_extractor.captures(block) {
-            // Get function name
-            let func_name = captures.get(1).map_or("", |m| m.as_str()).trim();
+            // Get function name (resolved against declared tools when namespaced)
+            let raw_name = captures.get(1).map_or("", |m| m.as_str()).trim();
+            if raw_name.is_empty() {
+                return Ok(None);
+            }
+            let func_name = helpers::resolve_declared_tool_name(tools, raw_name)
+                .unwrap_or_else(|| raw_name.to_string());
 
             // Get arguments text
             let args_text = captures.get(2).map_or("", |m| m.as_str());
 
-            let param_types = helpers::param_types_for_function(tools, func_name);
+            let param_types = helpers::param_types_for_function(tools, &func_name);
             let arguments = self.parse_arguments(args_text, &param_types);
 
             let arguments_str = serde_json::to_string(&arguments)
@@ -207,7 +212,7 @@ impl Glm4MoeParser {
 
             Ok(Some(ToolCall {
                 function: FunctionCall {
-                    name: func_name.to_string(),
+                    name: func_name,
                     arguments: arguments_str,
                 },
             }))

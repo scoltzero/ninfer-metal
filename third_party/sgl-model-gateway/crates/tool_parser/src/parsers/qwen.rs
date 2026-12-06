@@ -1,7 +1,6 @@
 use async_trait::async_trait;
 use openai_protocol::common::Tool;
-use regex::Regex;
-use serde_json::Value;
+use serde_json::{Deserializer, Value};
 
 use crate::{
     errors::{ParserError, ParserResult},
@@ -11,97 +10,118 @@ use crate::{
     types::{FunctionCall, StreamingParseResult, ToolCall},
 };
 
-/// Qwen format parser for tool calls
+/// Qwen JSON format parser for tool calls
 ///
-/// Handles the Qwen 2.5/3 specific format:
+/// Handles Qwen 2.5 / Qwen 3 JSON envelopes:
 /// `<tool_call>\n{"name": "func", "arguments": {...}}\n</tool_call>`
-///
-/// Features:
-/// - Tool Call Tags: `<tool_call>` and `</tool_call>` wrap each individual call
-/// - Each individual call is separated by `\n`
-/// - Function Call Object: JSON object with "name" and "arguments" fields
-///
-/// Reference: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct?chat_template=default
+/// as well as newline-less `<tool_call>{"name": "func", "arguments": {...}}</tool_call>`,
+/// double-encoded string `arguments`, and literal `</tool_call>` inside JSON strings.
 pub struct QwenParser {
-    /// Parser for handling incomplete JSON during streaming
     partial_json: PartialJson,
-
-    /// Regex for extracting tool calls in parse_complete
-    extractor: Regex,
-
-    /// Buffer for accumulating incomplete patterns across chunks
     buffer: String,
-
-    /// Stores complete tool call info (name and arguments) for each tool being parsed
     prev_tool_call_arr: Vec<Value>,
-
-    /// Index of currently streaming tool call (-1 means no active tool)
     current_tool_id: i32,
-
-    /// Flag for whether current tool's name has been sent to client
     current_tool_name_sent: bool,
-
-    /// Tracks raw JSON string content streamed to client for each tool's arguments
     streamed_args_for_tool: Vec<String>,
-
-    /// Buffer for normal text that might precede partial end tokens
-    normal_text_buffer: String,
-
-    /// Token configuration
-    /// Start/end tokens for each individual tool call (not the entire sequence)
-    individual_tool_start_token: &'static str,
-    individual_tool_end_token: &'static str,
-    tool_call_separator: &'static str,
+    in_envelope: bool,
 }
 
 impl QwenParser {
-    /// Create a new Qwen parser
-    #[expect(
-        clippy::expect_used,
-        reason = "regex pattern is a compile-time string literal"
-    )]
     pub fn new() -> Self {
-        // Use (?s) flag for DOTALL mode to handle newlines
-        let pattern = r"(?s)<tool_call>\n(.*?)\n</tool_call>";
-        let extractor = Regex::new(pattern).expect("Valid regex pattern");
-
         Self {
             partial_json: PartialJson::default(),
-            extractor,
             buffer: String::new(),
             prev_tool_call_arr: Vec::new(),
             current_tool_id: -1,
             current_tool_name_sent: false,
             streamed_args_for_tool: Vec::new(),
-            normal_text_buffer: String::new(),
-            individual_tool_start_token: "<tool_call>\n",
-            individual_tool_end_token: "\n</tool_call>",
-            tool_call_separator: "\n",
+            in_envelope: false,
         }
     }
 
-    /// Parse a single JSON object into a ToolCall
-    fn parse_single_object(obj: &Value) -> ParserResult<Option<ToolCall>> {
-        let name = obj.get("name").and_then(|v| v.as_str());
-
-        if let Some(name) = name {
-            // Get arguments - Qwen uses "arguments" key
-            let empty_obj = Value::Object(serde_json::Map::new());
-            let args = obj.get("arguments").unwrap_or(&empty_obj);
-
-            // Convert arguments to JSON string
-            let arguments = serde_json::to_string(args)
-                .map_err(|e| ParserError::ParsingFailed(e.to_string()))?;
-
-            Ok(Some(ToolCall {
-                function: FunctionCall {
-                    name: name.to_string(),
-                    arguments,
-                },
-            }))
-        } else {
-            Ok(None)
+    fn parse_single_object(obj: Value, declared_tools: &[Tool]) -> ParserResult<Option<ToolCall>> {
+        let norm = helpers::normalize_tool_call_fields(obj);
+        let Some(raw_name) = norm.get("name").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        if raw_name.trim().is_empty() {
+            return Ok(None);
         }
+        let name = helpers::resolve_declared_tool_name(declared_tools, raw_name)
+            .unwrap_or_else(|| raw_name.to_string());
+        let empty_obj = Value::Object(serde_json::Map::new());
+        let args = norm.get("arguments").unwrap_or(&empty_obj);
+        let unwrapped = helpers::unwrap_json_object_arguments(args);
+        let arguments = serde_json::to_string(&unwrapped)
+            .map_err(|e| ParserError::ParsingFailed(e.to_string()))?;
+
+        Ok(Some(ToolCall {
+            function: FunctionCall { name, arguments },
+        }))
+    }
+
+    fn parse_complete_inner(
+        &self,
+        text: &str,
+        declared_tools: &[Tool],
+    ) -> ParserResult<(String, Vec<ToolCall>)> {
+        const START_TAG: &str = "<tool_call>";
+        const END_TAG: &str = "</tool_call>";
+
+        if !self.has_tool_markers(text) {
+            return Ok((text.to_string(), vec![]));
+        }
+
+        let mut calls = Vec::new();
+        let mut first_pos: Option<usize> = None;
+        let mut cursor = 0;
+
+        while let Some(rel) = text[cursor..].find(START_TAG) {
+            let tag_pos = cursor + rel;
+            let after_start = tag_pos + START_TAG.len();
+            let ws_len = text[after_start..].len() - text[after_start..].trim_start().len();
+            let json_start = after_start + ws_len;
+            if json_start >= text.len() {
+                break;
+            }
+
+            let mut stream = Deserializer::from_str(&text[json_start..]).into_iter::<Value>();
+            if let Some(Ok(val)) = stream.next() {
+                let json_end = json_start + stream.byte_offset();
+                let after_json = &text[json_end..];
+                let end_ws = after_json.len() - after_json.trim_start().len();
+                let close_pos = json_end + end_ws;
+                let next_cursor = if text[close_pos..].starts_with(END_TAG) {
+                    close_pos + END_TAG.len()
+                } else {
+                    json_end
+                };
+
+                let items: Vec<Value> = match val {
+                    Value::Array(arr) => arr,
+                    obj @ Value::Object(_) => vec![obj],
+                    _ => vec![],
+                };
+                let mut matched_any = false;
+                for item in items {
+                    if let Ok(Some(tc)) = Self::parse_single_object(item, declared_tools) {
+                        matched_any = true;
+                        calls.push(tc);
+                    }
+                }
+                if matched_any && first_pos.is_none() {
+                    first_pos = Some(tag_pos);
+                }
+                cursor = next_cursor;
+            } else {
+                cursor = after_start;
+            }
+        }
+
+        let Some(idx) = first_pos else {
+            return Ok((text.to_string(), vec![]));
+        };
+        Ok((text[..idx].to_string(), calls))
     }
 }
 
@@ -114,43 +134,15 @@ impl Default for QwenParser {
 #[async_trait]
 impl ToolParser for QwenParser {
     async fn parse_complete(&self, text: &str) -> ParserResult<(String, Vec<ToolCall>)> {
-        // Check if text contains Qwen format
-        if !self.has_tool_markers(text) {
-            return Ok((text.to_string(), vec![]));
-        }
+        self.parse_complete_inner(text, &[])
+    }
 
-        // Find where the first tool call begins
-        // Safe: has_tool_markers() already confirmed the marker exists
-        let idx = text
-            .find("<tool_call>")
-            .ok_or_else(|| ParserError::ParsingFailed("tool_call marker not found".to_string()))?;
-        let normal_text = text[..idx].to_string();
-
-        // Extract tool calls
-        let mut tools = Vec::new();
-        for captures in self.extractor.captures_iter(text) {
-            if let Some(json_str) = captures.get(1) {
-                let parsed = serde_json::from_str::<Value>(json_str.as_str().trim())
-                    .map_err(|e| ParserError::ParsingFailed(e.to_string()))
-                    .and_then(|v| Self::parse_single_object(&v));
-
-                match parsed {
-                    Ok(Some(tool)) => tools.push(tool),
-                    Ok(None) => continue,
-                    Err(e) => {
-                        tracing::debug!("Failed to parse tool call: {:?}", e);
-                        continue;
-                    }
-                }
-            }
-        }
-
-        // If no tools were successfully parsed despite having markers, return entire text as fallback
-        if tools.is_empty() {
-            return Ok((text.to_string(), vec![]));
-        }
-
-        Ok((normal_text, tools))
+    async fn parse_complete_with_tools(
+        &self,
+        text: &str,
+        tools: &[Tool],
+    ) -> ParserResult<(String, Vec<ToolCall>)> {
+        self.parse_complete_inner(text, tools)
     }
 
     async fn parse_incremental(
@@ -158,89 +150,91 @@ impl ToolParser for QwenParser {
         chunk: &str,
         tools: &[Tool],
     ) -> ParserResult<StreamingParseResult> {
-        // Append new text to buffer
+        const START_TAG: &str = "<tool_call>";
+        const END_TAG: &str = "</tool_call>";
+
         self.buffer.push_str(chunk);
-        let current_text = &self.buffer.clone();
-
-        // Check if current_text has tool_call
-        let has_tool_start = self.has_tool_markers(current_text)
-            || (self.current_tool_id > 0 && current_text.starts_with(self.tool_call_separator));
-
-        if !has_tool_start {
-            // Only clear buffer if we're sure no tool call is starting
-            if helpers::ends_with_partial_token(&self.buffer, self.individual_tool_start_token)
-                .is_none()
-            {
-                let normal_text = self.buffer.clone();
-                self.buffer.clear();
-
-                return Ok(StreamingParseResult {
-                    normal_text,
-                    calls: vec![],
-                });
-            } else {
-                // Might be partial individual_tool_start_token, keep buffering
-                return Ok(StreamingParseResult::default());
-            }
-        }
-
-        // Build tool indices
         let tool_indices = helpers::get_tool_indices(tools);
+        let mut normal_text = String::new();
+        let mut calls = Vec::new();
 
-        // Determine start index for JSON parsing
-        let start_idx = if let Some(pos) = current_text.find(self.individual_tool_start_token) {
-            pos + self.individual_tool_start_token.len()
-        } else if self.current_tool_id > 0 && current_text.starts_with(self.tool_call_separator) {
-            self.tool_call_separator.len()
-        } else {
-            0
-        };
-
-        let mut result = helpers::handle_json_tool_streaming(
-            current_text,
-            start_idx,
-            &mut self.partial_json,
-            &tool_indices,
-            &mut self.buffer,
-            &mut self.current_tool_id,
-            &mut self.current_tool_name_sent,
-            &mut self.streamed_args_for_tool,
-            &mut self.prev_tool_call_arr,
-        )?;
-
-        // Qwen-specific: Handle partial end tokens in normal text
-        // After tool calls complete, normal text might contain partial "</tool_call>" tags
-        if !result.normal_text.is_empty() {
-            self.normal_text_buffer.push_str(&result.normal_text);
-
-            // Check if buffer contains complete end token (without leading newline)
-            let end_token_without_newline = &self.individual_tool_end_token[1..]; // "</tool_call>"
-            if self.normal_text_buffer.contains(end_token_without_newline) {
-                // Complete end token found - clean it and return
-                let cleaned_text = self
-                    .normal_text_buffer
-                    .replace(end_token_without_newline, "");
-                self.normal_text_buffer.clear();
-                result.normal_text = cleaned_text;
-            } else {
-                // Check if buffer might contain partial end token at the end
-                if let Some(partial_match_len) = helpers::ends_with_partial_token(
-                    &self.normal_text_buffer,
-                    end_token_without_newline,
-                ) {
-                    // Keep potential partial match in buffer, return the rest
-                    let split_point = self.normal_text_buffer.len() - partial_match_len;
-                    result.normal_text = self.normal_text_buffer[..split_point].to_string();
-                    self.normal_text_buffer = self.normal_text_buffer[split_point..].to_string();
-                } else {
-                    // No partial match, return all buffered text
-                    result.normal_text = self.normal_text_buffer.clone();
-                    self.normal_text_buffer.clear();
+        loop {
+            if !self.in_envelope {
+                // Absorb any residual whitespace + `</tool_call>` right after a completed JSON call.
+                if self.current_tool_id >= 0 {
+                    let trimmed_len = self.buffer.trim_start().len();
+                    let ws_len = self.buffer.len() - trimmed_len;
+                    let rem = &self.buffer[ws_len..];
+                    if rem.is_empty() {
+                        break;
+                    }
+                    if rem.starts_with(END_TAG) {
+                        self.buffer.drain(..ws_len + END_TAG.len());
+                        continue;
+                    }
+                    if END_TAG.starts_with(rem) {
+                        break;
+                    }
                 }
+
+                if let Some(pos) = self.buffer.find(START_TAG) {
+                    if pos > 0 && self.current_tool_id == -1 {
+                        normal_text.push_str(&self.buffer[..pos]);
+                    }
+                    self.buffer.drain(..pos + START_TAG.len());
+                    self.in_envelope = true;
+                    continue;
+                }
+
+                let hold = helpers::ends_with_partial_token(&self.buffer, START_TAG).unwrap_or(0);
+                let emit = self.buffer.len() - hold;
+                if emit > 0 {
+                    if self.current_tool_id == -1 {
+                        normal_text.push_str(&self.buffer[..emit]);
+                    }
+                    self.buffer.drain(..emit);
+                }
+                break;
             }
+
+            // Inside `<tool_call> ... </tool_call>`.
+            let ws_len = self.buffer.len() - self.buffer.trim_start().len();
+            if ws_len > 0 && !self.current_tool_name_sent {
+                self.buffer.drain(..ws_len);
+            }
+            if self.buffer.is_empty() {
+                break;
+            }
+
+            let prev_id = self.current_tool_id;
+            let current_text = self.buffer.clone();
+            let sub = helpers::handle_json_tool_streaming_with_options(
+                &current_text,
+                0,
+                &mut self.partial_json,
+                &tool_indices,
+                &mut self.buffer,
+                &mut self.current_tool_id,
+                &mut self.current_tool_name_sent,
+                &mut self.streamed_args_for_tool,
+                &mut self.prev_tool_call_arr,
+                true,
+            )?;
+
+            if !sub.normal_text.is_empty() && self.current_tool_id == -1 {
+                normal_text.push_str(&sub.normal_text);
+            }
+            calls.extend(sub.calls);
+
+            if self.current_tool_id > prev_id && prev_id >= -1 && !self.current_tool_name_sent {
+                // JSON object for this `<tool_call>` completed!
+                self.in_envelope = false;
+                continue;
+            }
+            break;
         }
 
-        Ok(result)
+        Ok(StreamingParseResult { normal_text, calls })
     }
 
     fn has_tool_markers(&self, text: &str) -> bool {
@@ -252,20 +246,11 @@ impl ToolParser for QwenParser {
     }
 
     fn take_unstreamed_normal_text(&mut self) -> String {
-        // `normal_text_buffer` may be holding back a suffix that looked like a
-        // partial "</tool_call>" tag; at end of stream it is real text when no
-        // tool call was ever announced, and marker debris otherwise.
-        let held = std::mem::take(&mut self.normal_text_buffer);
-        let tail = helpers::take_unstreamed_normal_text(&mut self.buffer, self.current_tool_id);
-        if self.current_tool_id == -1 {
-            held + &tail
-        } else {
-            String::new()
-        }
+        helpers::take_unstreamed_normal_text(&mut self.buffer, self.current_tool_id)
     }
 
     fn reset(&mut self) {
-        self.normal_text_buffer.clear();
+        self.in_envelope = false;
         helpers::reset_parser_state(
             &mut self.buffer,
             &mut self.prev_tool_call_arr,
