@@ -70,3 +70,5 @@ pub async fn handle_control(
     }
     reply_to_response(reply)
 }
+
+pub use handle_control as forward;

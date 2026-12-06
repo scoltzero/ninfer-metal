@@ -24,8 +24,8 @@ use tower::{ServiceBuilder, ServiceExt as _};
 
 use crate::{
     aux_proxy::{build_aux_http_client, handle_aux_audio_upload, handle_aux_passthrough},
-    control_routes::handle_control,
-    ffi::{Bridge, MivGatewayContext, StreamHandle},
+    control_routes::{self, handle_control},
+    ffi::{Bridge, LoadedModelMetadata, MivGatewayContext, StreamHandle},
     grammar::GrammarEnvCache,
     inference::{
         handle_cancel_response, handle_count_tokens, handle_delete_response, handle_get_response,
@@ -50,6 +50,8 @@ pub struct GatewayAppState {
     pub max_audio_upload_mb: u64,
     pub aux_client: reqwest::Client,
     pub grammar: GrammarEnvCache,
+    /// Cached loaded model metadata synced from C++ (`sync_models`).
+    pub loaded_models: Mutex<Vec<LoadedModelMetadata>>,
     /// smg request id -> live engine stream (for `Abort` RPCs and shutdown).
     pub active_streams: Mutex<HashMap<String, Arc<StreamHandle>>>,
     /// In-flight `/v1/responses` streams keyed by `resp_*` id.
@@ -60,6 +62,10 @@ pub struct GatewayAppState {
     pub deleted_responses: Mutex<HashSet<String>>,
     /// `resp_*` id -> `(session_id, session_id_hash)` for `previous_response_id` inheritance.
     pub response_sessions: Mutex<HashMap<String, (String, u64)>>,
+    /// `resp_*` id -> requested model alias for `GET /v1/responses/{id}` echo parity.
+    pub response_models: Mutex<HashMap<String, String>>,
+    /// Tracked count of persisted responses reported to C++ telemetry.
+    pub responses_store_count: AtomicU64,
     plane: OnceLock<Arc<SmgPlane>>,
     models_generation: AtomicU64,
     sync_lock: tokio::sync::Mutex<()>,
@@ -88,7 +94,39 @@ impl GatewayAppState {
         plane.sync(self, &loaded).await;
         let ids: Vec<String> = loaded.iter().map(|m| m.id.clone()).collect();
         self.grammar.retain(&ids);
+        if let Ok(mut g) = self.loaded_models.lock() {
+            *g = loaded;
+        }
         self.models_generation.store(generation, Ordering::Release);
+    }
+
+    pub fn model_has_reasoning_parser(&self, resolved_id: &str) -> bool {
+        self.loaded_models
+            .lock()
+            .ok()
+            .and_then(|models| {
+                models.iter().find(|m| m.id == resolved_id).map(|m| {
+                    m.reasoning_parser
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || m.think_in_prefill
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn primary_or_first_model_id(&self) -> Option<String> {
+        let cfg_primary = self.bridge.server_config().primary_model_id;
+        if !cfg_primary.is_empty() {
+            return Some(cfg_primary);
+        }
+        self.loaded_models.lock().ok().and_then(|models| {
+            models
+                .iter()
+                .find(|m| !m.model_type.eq_ignore_ascii_case("markitdown"))
+                .or_else(|| models.first())
+                .map(|m| m.id.clone())
+        })
     }
 
     fn cancel_all_streams(&self) {
@@ -134,11 +172,14 @@ impl MivGatewayServer {
             max_audio_upload_mb: cfg.max_audio_upload_mb,
             aux_client: build_aux_http_client(),
             grammar: GrammarEnvCache::default(),
+            loaded_models: Mutex::new(Vec::new()),
             active_streams: Mutex::new(HashMap::new()),
             active_responses: Mutex::new(HashMap::new()),
             cancelled_responses: Mutex::new(HashMap::new()),
             deleted_responses: Mutex::new(HashSet::new()),
             response_sessions: Mutex::new(HashMap::new()),
+            response_models: Mutex::new(HashMap::new()),
+            responses_store_count: AtomicU64::new(0),
             plane: OnceLock::new(),
             models_generation: AtomicU64::new(u64::MAX),
             sync_lock: tokio::sync::Mutex::new(()),
@@ -316,6 +357,7 @@ fn build_router(state: Arc<GatewayAppState>, smg_app: Router) -> Router {
         .route("/health", any(handle_control))
         .route("/metrics", any(handle_control))
         .route("/v1/models", any(handle_control))
+        .route("/v1/models/status", get(control_routes::forward))
         .route("/v1/models/{*id}", any(handle_control))
         .route("/v1/server-info", any(handle_control))
         .route("/v1/cache/clear", any(handle_control))
@@ -335,6 +377,8 @@ fn build_router(state: Arc<GatewayAppState>, smg_app: Router) -> Router {
         .route("/v1/audio/process", post(handle_aux_audio_upload))
         .route("/v1/audio/{*rest}", get(handle_aux_passthrough).post(handle_aux_passthrough))
         .route("/v1/embeddings", post(handle_aux_passthrough))
+        .route("/v1/rerank", post(handle_aux_passthrough))
+        .route("/rerank", post(handle_aux_passthrough))
         .route("/v1/web/{*rest}", get(handle_aux_passthrough).post(handle_aux_passthrough))
         .route("/v1/mcp/{*rest}", get(handle_aux_passthrough).post(handle_aux_passthrough))
         .with_state(state)

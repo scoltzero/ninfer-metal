@@ -34,10 +34,20 @@ const CORS_EXPOSE_HEADERS: &str = concat!(
     "X-MIV-Structured-Output-Mode, X-MIV-Slot-Id, X-MIV-Dashboard"
 );
 
-/// Maps legacy aliases (`/v1/v1/*`, `/messages*`, `/responses*`) onto canonical paths.
+/// Maps legacy aliases (`/v1/v1*`, `/messages*`, `/responses*`, `/tokenize`, `/detokenize`)
+/// onto canonical paths.
 pub fn rewrite_legacy_alias_path(path: &str) -> Option<String> {
+    if path == "/v1/v1" {
+        return Some("/v1".to_string());
+    }
     if let Some(rest) = path.strip_prefix("/v1/v1/") {
         return Some(format!("/v1/{rest}"));
+    }
+    if path == "/tokenize" {
+        return Some("/v1/tokenize".to_string());
+    }
+    if path == "/detokenize" {
+        return Some("/v1/detokenize".to_string());
     }
     for base in ["/messages", "/responses"] {
         if path == base || path.strip_prefix(base).is_some_and(|r| r.starts_with('/')) {
@@ -185,5 +195,36 @@ where
             state.bridge.log_http_access(&path, resp.status().as_u16());
             Ok(resp)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_legacy_paths_including_v1_v1_and_tokenize() {
+        assert_eq!(rewrite_legacy_alias_path("/v1/v1").as_deref(), Some("/v1"));
+        assert_eq!(
+            rewrite_legacy_alias_path("/v1/v1/models").as_deref(),
+            Some("/v1/models")
+        );
+        assert_eq!(
+            rewrite_legacy_alias_path("/tokenize").as_deref(),
+            Some("/v1/tokenize")
+        );
+        assert_eq!(
+            rewrite_legacy_alias_path("/detokenize").as_deref(),
+            Some("/v1/detokenize")
+        );
+        assert_eq!(
+            rewrite_legacy_alias_path("/messages").as_deref(),
+            Some("/v1/messages")
+        );
+        assert_eq!(
+            rewrite_legacy_alias_path("/responses/resp_1").as_deref(),
+            Some("/v1/responses/resp_1")
+        );
+        assert!(rewrite_legacy_alias_path("/v1/chat/completions").is_none());
     }
 }
