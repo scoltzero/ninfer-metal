@@ -17,8 +17,8 @@ use openai_protocol::{
         CustomToolCallOutputContent, CustomToolInputContentPart, IncludeField, IncompleteDetails,
         IncompleteReason, ResponseContentPart, ResponseInput, ResponseInputOutputItem,
         ResponseOutputItem, ResponseReasoningContent::ReasoningText, ResponseStatus,
-        ResponsesRequest, ResponsesResponse, ResponsesUsage, StringOrContentParts, TextConfig,
-        TextFormat,
+        ResponsesRequest, ResponsesResponse, ResponsesUsage, StringOrContentParts,
+        SummaryTextContent, TextConfig, TextFormat,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -110,12 +110,12 @@ pub(crate) fn responses_to_chat(req: &ResponsesRequest) -> Result<ChatCompletion
                         }
                     }
                     ResponseInputOutputItem::Reasoning {
+                        summary,
                         content,
                         encrypted_content,
                         ..
                     } => {
-                        // Prefer the plain text; a `store=false` client may hand
-                        // back only the opaque blob this gateway produced.
+                        // Prefer plain reasoning_text; fall back to summary_text, then encrypted_content.
                         let mut reasoning_text = content
                             .iter()
                             .map(|c| match c {
@@ -123,6 +123,15 @@ pub(crate) fn responses_to_chat(req: &ResponsesRequest) -> Result<ChatCompletion
                             })
                             .collect::<Vec<_>>()
                             .join("\n");
+                        if reasoning_text.is_empty() {
+                            reasoning_text = summary
+                                .iter()
+                                .map(|s| match s {
+                                    SummaryTextContent::SummaryText { text } => text.as_str(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                        }
                         if reasoning_text.is_empty() {
                             reasoning_text = encrypted_content
                                 .as_deref()

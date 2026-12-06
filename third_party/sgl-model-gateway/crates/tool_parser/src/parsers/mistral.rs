@@ -1,57 +1,41 @@
 use async_trait::async_trait;
 use openai_protocol::common::Tool;
-use serde_json::Value;
+use serde_json::{Deserializer, Value};
 
 use crate::{
     errors::{ParserError, ParserResult},
     parsers::helpers,
     partial_json::PartialJson,
     traits::ToolParser,
-    types::{FunctionCall, StreamingParseResult, ToolCall},
+    types::{FunctionCall, StreamingParseResult, ToolCall, ToolCallItem},
 };
 
-/// Mistral format parser for tool calls
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MistralStreamMode {
+    Outside,
+    AfterMarker,
+    JsonArray,
+    Devstral,
+}
+
+/// Mistral & Devstral format parser for tool calls
 ///
-/// Handles the Mistral-specific format:
-/// `[TOOL_CALLS] [{"name": "func", "arguments": {...}}, ...]`
-///
-/// Reference: https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3?chat_template=default
+/// Supports:
+/// - `[TOOL_CALLS] [{"name": "func", "arguments": {...}}, ...]`
+/// - Spaceless `[TOOL_CALLS][{"name": "func", "arguments": {...}}, ...]`
+/// - Devstral `[TOOL_CALLS]func_name[ARGS]{...}` (and optional `[CALL_ID]...`)
 pub struct MistralParser {
-    /// Parser for handling incomplete JSON during streaming
     partial_json: PartialJson,
-
-    /// Buffer for accumulating incomplete patterns across chunks
     buffer: String,
-
-    /// Stores complete tool call info (name and arguments) for each tool being parsed
     prev_tool_call_arr: Vec<Value>,
-
-    /// Index of currently streaming tool call (-1 means no active tool)
     current_tool_id: i32,
-
-    /// Flag for whether current tool's name has been sent to client
     current_tool_name_sent: bool,
-
-    /// Tracks raw JSON string content streamed to client for each tool's arguments
     streamed_args_for_tool: Vec<String>,
-
-    /// Token configuration
-    bot_token: &'static str,
-    eot_token: &'static str,
-    tool_call_separator: &'static str,
-
-    /// Track whether we've already stripped the closing ] bracket
-    array_closed: bool,
+    mode: MistralStreamMode,
+    devstral_fn_name: String,
 }
 
 impl MistralParser {
-    /// Build structural tag for Mistral tool call format.
-    ///
-    /// Mistral outputs tool calls as a JSON array after `[TOOL_CALLS]`:
-    /// `[TOOL_CALLS] [{"name":"func1", "arguments": {...}}, {"name":"func2", "arguments": {...}}]`
-    ///
-    /// Uses `triggered_tags` with a nested `tags_with_separator` to support
-    /// parallel tool calls (multiple objects separated by `, ` in one array).
     pub fn build_structural_tag(tools: &[Tool], at_least_one: bool) -> Value {
         let mut tags = Vec::new();
         for tool in tools {
@@ -88,7 +72,6 @@ impl MistralParser {
         })
     }
 
-    /// Create a new Mistral parser
     pub fn new() -> Self {
         Self {
             partial_json: PartialJson::default(),
@@ -97,109 +80,169 @@ impl MistralParser {
             current_tool_id: -1,
             current_tool_name_sent: false,
             streamed_args_for_tool: Vec::new(),
-            bot_token: "[TOOL_CALLS] [",
-            eot_token: "]",
-            tool_call_separator: ", ",
-            array_closed: false,
+            mode: MistralStreamMode::Outside,
+            devstral_fn_name: String::new(),
         }
     }
 
-    fn extract_json_array_with_pos(text: &str) -> Option<(usize, &str)> {
-        const BOT_TOKEN: &str = "[TOOL_CALLS] [";
-
-        // Find the start of the token
-        let start_idx = text.find(BOT_TOKEN)?;
-
-        // Start from the opening bracket after [TOOL_CALLS]
-        // The -1 is to include the opening bracket that's part of the token
-        let json_start = start_idx + BOT_TOKEN.len() - 1;
-
-        let mut bracket_count = 0;
+    fn extract_json_array(text: &str, array_start: usize) -> Option<(&str, usize)> {
+        let bytes = text.as_bytes();
+        if bytes.get(array_start).copied() != Some(b'[') {
+            return None;
+        }
+        let mut bracket_count = 0i32;
         let mut in_string = false;
         let mut escape_next = false;
-
-        let bytes = text.as_bytes();
-
-        for i in json_start..text.len() {
-            let char = bytes[i];
-
+        for (offset, &ch) in bytes[array_start..].iter().enumerate() {
             if escape_next {
                 escape_next = false;
                 continue;
             }
-
-            if char == b'\\' {
+            if ch == b'\\' && in_string {
                 escape_next = true;
                 continue;
             }
-
-            if char == b'"' && !escape_next {
+            if ch == b'"' {
                 in_string = !in_string;
                 continue;
             }
-
             if !in_string {
-                if char == b'[' {
+                if ch == b'[' {
                     bracket_count += 1;
-                } else if char == b']' {
+                } else if ch == b']' {
                     bracket_count -= 1;
                     if bracket_count == 0 {
-                        // Found the matching closing bracket
-                        return Some((start_idx, &text[json_start..=i]));
+                        let end = array_start + offset + 1;
+                        return Some((&text[array_start..end], end));
                     }
                 }
             }
         }
-
-        // Incomplete array (no matching closing bracket found)
         None
     }
 
-    /// Parse tool calls from a JSON array
-    fn parse_json_array(json_str: &str) -> ParserResult<Vec<ToolCall>> {
-        let value: Value = serde_json::from_str(json_str)
-            .map_err(|e| ParserError::ParsingFailed(e.to_string()))?;
-
-        let mut tools = Vec::new();
-
-        if let Value::Array(arr) = value {
-            for item in &arr {
-                if let Some(tool) = Self::parse_single_object(item)? {
-                    tools.push(tool);
-                }
-            }
-        } else {
-            // Single object case (shouldn't happen with Mistral format, but handle it)
-            if let Some(tool) = Self::parse_single_object(&value)? {
-                tools.push(tool);
-            }
-        }
-
-        Ok(tools)
+    fn clean_devstral_name(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        let without_call_id = trimmed
+            .split_once("[CALL_ID]")
+            .map_or(trimmed, |(name, _)| name.trim());
+        without_call_id
     }
 
-    /// Parse a single JSON object into a ToolCall
-    fn parse_single_object(obj: &Value) -> ParserResult<Option<ToolCall>> {
-        let name = obj.get("name").and_then(|v| v.as_str());
-
-        if let Some(name) = name {
-            // Get arguments - Mistral uses "arguments" key
-            let empty_obj = Value::Object(serde_json::Map::new());
-            let args = obj.get("arguments").unwrap_or(&empty_obj);
-
-            // Convert arguments to JSON string
-            let arguments = serde_json::to_string(args)
-                .map_err(|e| ParserError::ParsingFailed(e.to_string()))?;
-
-            Ok(Some(ToolCall {
-                function: FunctionCall {
-                    name: name.to_string(),
-                    arguments,
-                },
-            }))
-        } else {
-            Ok(None)
+    fn parse_single_object(obj: Value, declared_tools: &[Tool]) -> ParserResult<Option<ToolCall>> {
+        let norm = helpers::normalize_tool_call_fields(obj);
+        let Some(raw_name) = norm.get("name").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        if raw_name.trim().is_empty() {
+            return Ok(None);
         }
+        let name = helpers::resolve_declared_tool_name(declared_tools, raw_name)
+            .unwrap_or_else(|| raw_name.to_string());
+        let empty_obj = Value::Object(serde_json::Map::new());
+        let args = norm.get("arguments").unwrap_or(&empty_obj);
+        let unwrapped = helpers::unwrap_json_object_arguments(args);
+        let arguments = serde_json::to_string(&unwrapped)
+            .map_err(|e| ParserError::ParsingFailed(e.to_string()))?;
+
+        Ok(Some(ToolCall {
+            function: FunctionCall { name, arguments },
+        }))
+    }
+
+    fn parse_json_array(json_str: &str, declared_tools: &[Tool]) -> ParserResult<Vec<ToolCall>> {
+        let value: Value = serde_json::from_str(json_str)
+            .map_err(|e| ParserError::ParsingFailed(e.to_string()))?;
+        let mut out = Vec::new();
+        match value {
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(tc) = Self::parse_single_object(item, declared_tools)? {
+                        out.push(tc);
+                    }
+                }
+            }
+            obj @ Value::Object(_) => {
+                if let Some(tc) = Self::parse_single_object(obj, declared_tools)? {
+                    out.push(tc);
+                }
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    fn parse_complete_inner(
+        &self,
+        text: &str,
+        declared_tools: &[Tool],
+    ) -> ParserResult<(String, Vec<ToolCall>)> {
+        const MARKER: &str = "[TOOL_CALLS]";
+
+        let Some(first_idx) = text.find(MARKER) else {
+            return Ok((text.to_string(), vec![]));
+        };
+        let normal_text_before = text[..first_idx].to_string();
+        let mut tools_out = Vec::new();
+        let mut cursor = first_idx;
+
+        while cursor < text.len() {
+            let ws = text[cursor..].len() - text[cursor..].trim_start().len();
+            cursor += ws;
+            if cursor >= text.len() {
+                break;
+            }
+            if let Some(after_marker) = text[cursor..].strip_prefix(MARKER) {
+                cursor += MARKER.len() + (after_marker.len() - after_marker.trim_start().len());
+            } else if tools_out.is_empty() {
+                break;
+            }
+            if cursor >= text.len() {
+                break;
+            }
+
+            if text[cursor..].starts_with('[') && !text[cursor..].starts_with("[ARGS]") {
+                if let Some((arr_str, next_pos)) = Self::extract_json_array(text, cursor) {
+                    if let Ok(parsed) = Self::parse_json_array(arr_str, declared_tools) {
+                        tools_out.extend(parsed);
+                        cursor = next_pos;
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            // Devstral format: `func_name[ARGS]{...}`
+            if let Some(args_rel) = text[cursor..].find("[ARGS]") {
+                let raw_name = Self::clean_devstral_name(&text[cursor..cursor + args_rel]);
+                if !raw_name.is_empty() && !raw_name.contains('\n') {
+                    let after_args = cursor + args_rel + "[ARGS]".len();
+                    let json_ws = text[after_args..].len() - text[after_args..].trim_start().len();
+                    let json_start = after_args + json_ws;
+                    let mut stream =
+                        Deserializer::from_str(&text[json_start..]).into_iter::<Value>();
+                    if let Some(Ok(args_val)) = stream.next() {
+                        let json_end = json_start + stream.byte_offset();
+                        let unwrapped = helpers::unwrap_json_object_arguments(&args_val);
+                        let arguments = serde_json::to_string(&unwrapped)
+                            .map_err(|e| ParserError::ParsingFailed(e.to_string()))?;
+                        let name = helpers::resolve_declared_tool_name(declared_tools, raw_name)
+                            .unwrap_or_else(|| raw_name.to_string());
+                        tools_out.push(ToolCall {
+                            function: FunctionCall { name, arguments },
+                        });
+                        cursor = json_end;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+
+        if tools_out.is_empty() {
+            return Ok((text.to_string(), vec![]));
+        }
+        Ok((normal_text_before, tools_out))
     }
 }
 
@@ -212,32 +255,15 @@ impl Default for MistralParser {
 #[async_trait]
 impl ToolParser for MistralParser {
     async fn parse_complete(&self, text: &str) -> ParserResult<(String, Vec<ToolCall>)> {
-        // Check if text contains Mistral format
-        if !self.has_tool_markers(text) {
-            return Ok((text.to_string(), vec![]));
-        }
+        self.parse_complete_inner(text, &[])
+    }
 
-        // Extract JSON array from Mistral format with position
-        if let Some((start_idx, json_array)) = Self::extract_json_array_with_pos(text) {
-            // Extract normal text before BOT_TOKEN
-            let normal_text_before = if start_idx > 0 {
-                text[..start_idx].to_string()
-            } else {
-                String::new()
-            };
-
-            match Self::parse_json_array(json_array) {
-                Ok(tools) => Ok((normal_text_before, tools)),
-                Err(e) => {
-                    // If JSON parsing fails, return the original text as normal text
-                    tracing::debug!("Failed to parse tool call: {}", e);
-                    Ok((text.to_string(), vec![]))
-                }
-            }
-        } else {
-            // Markers present but no complete array found
-            Ok((text.to_string(), vec![]))
-        }
+    async fn parse_complete_with_tools(
+        &self,
+        text: &str,
+        tools: &[Tool],
+    ) -> ParserResult<(String, Vec<ToolCall>)> {
+        self.parse_complete_inner(text, tools)
     }
 
     async fn parse_incremental(
@@ -245,73 +271,178 @@ impl ToolParser for MistralParser {
         chunk: &str,
         tools: &[Tool],
     ) -> ParserResult<StreamingParseResult> {
-        // Append new text to buffer
+        const MARKER: &str = "[TOOL_CALLS]";
+
         self.buffer.push_str(chunk);
-        let current_text = &self.buffer.clone();
+        let tool_indices = helpers::get_tool_indices(tools);
+        let mut normal_text = String::new();
+        let mut calls = Vec::new();
 
-        // Check if current_text has tool_call
-        let has_tool_start = self.has_tool_markers(current_text)
-            || (self.current_tool_id > 0 && current_text.starts_with(self.tool_call_separator));
-
-        if !has_tool_start {
-            // Only clear buffer if we're sure no tool call is starting
-            if helpers::ends_with_partial_token(&self.buffer, self.bot_token).is_none() {
-                let mut normal_text = self.buffer.clone();
-                self.buffer.clear();
-
-                // Strip ] only once (the closing bracket of [TOOL_CALLS] array)
-                // current_tool_id > 0 means we've parsed at least one tool
-                if !self.array_closed
-                    && self.current_tool_id > 0
-                    && normal_text.starts_with(self.eot_token)
-                {
-                    // Safe: starts_with(self.eot_token) check guarantees strip_prefix succeeds
-                    if let Some(stripped) = normal_text.strip_prefix(self.eot_token) {
-                        normal_text = stripped.to_string();
+        loop {
+            match self.mode {
+                MistralStreamMode::Outside => {
+                    if let Some(pos) = self.buffer.find(MARKER) {
+                        if pos > 0 && self.current_tool_id == -1 {
+                            normal_text.push_str(&self.buffer[..pos]);
+                        }
+                        self.buffer.drain(..pos + MARKER.len());
+                        self.mode = MistralStreamMode::AfterMarker;
+                        continue;
                     }
-                    self.array_closed = true;
+                    // After a Devstral call, a second `func_name[ARGS]{...}` may follow directly.
+                    if self.current_tool_id > 0 && self.buffer.contains("[ARGS]") {
+                        self.mode = MistralStreamMode::Devstral;
+                        continue;
+                    }
+                    let hold = helpers::ends_with_partial_token(&self.buffer, MARKER).unwrap_or(0);
+                    let emit = self.buffer.len() - hold;
+                    if emit > 0 {
+                        if self.current_tool_id == -1 {
+                            normal_text.push_str(&self.buffer[..emit]);
+                        }
+                        self.buffer.drain(..emit);
+                    }
+                    break;
                 }
+                MistralStreamMode::AfterMarker => {
+                    let ws = self.buffer.len() - self.buffer.trim_start().len();
+                    if ws > 0 {
+                        self.buffer.drain(..ws);
+                    }
+                    if self.buffer.is_empty() {
+                        break;
+                    }
+                    if self.buffer.starts_with('[') && !self.buffer.starts_with("[ARGS]") {
+                        // Could be `[` of `[TOOL_CALLS][{...}]`, unless `[A` prefix of `[ARGS]` — `[TOOL_CALLS]` never precedes bare `[ARGS]` without a name.
+                        self.buffer.drain(..1);
+                        self.mode = MistralStreamMode::JsonArray;
+                        continue;
+                    }
+                    self.mode = MistralStreamMode::Devstral;
+                    continue;
+                }
+                MistralStreamMode::JsonArray => {
+                    if !self.current_tool_name_sent {
+                        let trimmed_start = self
+                            .buffer
+                            .trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+                        let drop_len = self.buffer.len() - trimmed_start.len();
+                        if drop_len > 0 {
+                            self.buffer.drain(..drop_len);
+                        }
+                        if self.buffer.is_empty() {
+                            break;
+                        }
+                        if self.buffer.starts_with(']') {
+                            self.buffer.drain(..1);
+                            self.mode = MistralStreamMode::Outside;
+                            continue;
+                        }
+                    }
 
-                return Ok(StreamingParseResult {
-                    normal_text,
-                    calls: vec![],
-                });
-            } else {
-                // Might be partial bot_token, keep buffering
-                return Ok(StreamingParseResult::default());
+                    let prev_id = self.current_tool_id;
+                    let current_text = self.buffer.clone();
+                    let sub = helpers::handle_json_tool_streaming_with_options(
+                        &current_text,
+                        0,
+                        &mut self.partial_json,
+                        &tool_indices,
+                        &mut self.buffer,
+                        &mut self.current_tool_id,
+                        &mut self.current_tool_name_sent,
+                        &mut self.streamed_args_for_tool,
+                        &mut self.prev_tool_call_arr,
+                        true,
+                    )?;
+                    calls.extend(sub.calls);
+                    if self.current_tool_id > prev_id && !self.current_tool_name_sent {
+                        continue;
+                    }
+                    break;
+                }
+                MistralStreamMode::Devstral => {
+                    if !self.current_tool_name_sent {
+                        let Some(args_pos) = self.buffer.find("[ARGS]") else {
+                            if self.buffer.len() > 256 || self.buffer.contains('\n') {
+                                self.mode = MistralStreamMode::Outside;
+                            }
+                            break;
+                        };
+                        let raw_name = Self::clean_devstral_name(&self.buffer[..args_pos]).to_string();
+                        self.buffer.drain(..args_pos + "[ARGS]".len());
+                        if raw_name.is_empty() {
+                            self.mode = MistralStreamMode::Outside;
+                            continue;
+                        }
+                        let name = helpers::resolve_declared_tool_name(tools, &raw_name)
+                            .unwrap_or(raw_name);
+                        if self.current_tool_id == -1 {
+                            self.current_tool_id = 0;
+                        }
+                        helpers::ensure_capacity(
+                            self.current_tool_id,
+                            &mut self.prev_tool_call_arr,
+                            &mut self.streamed_args_for_tool,
+                        );
+                        self.devstral_fn_name.clone_from(&name);
+                        self.current_tool_name_sent = true;
+                        calls.push(ToolCallItem {
+                            tool_index: self.current_tool_id as usize,
+                            name: Some(name),
+                            parameters: String::new(),
+                        });
+                    }
+
+                    let ws = self.buffer.len() - self.buffer.trim_start().len();
+                    if ws > 0 {
+                        self.buffer.drain(..ws);
+                    }
+                    if self.buffer.is_empty() {
+                        break;
+                    }
+
+                    let mut stream = Deserializer::from_str(&self.buffer).into_iter::<Value>();
+                    if let Some(Ok(args_val)) = stream.next() {
+                        let json_end = stream.byte_offset();
+                        let unwrapped = helpers::unwrap_json_object_arguments(&args_val);
+                        let args_str = serde_json::to_string(&unwrapped)
+                            .map_err(|e| ParserError::ParsingFailed(e.to_string()))?;
+                        let tool_id = self.current_tool_id as usize;
+                        helpers::ensure_capacity(
+                            self.current_tool_id,
+                            &mut self.prev_tool_call_arr,
+                            &mut self.streamed_args_for_tool,
+                        );
+                        self.prev_tool_call_arr[tool_id] = serde_json::json!({
+                            "name": self.devstral_fn_name,
+                            "arguments": unwrapped,
+                        });
+                        self.streamed_args_for_tool[tool_id].clone_from(&args_str);
+                        calls.push(ToolCallItem {
+                            tool_index: tool_id,
+                            name: None,
+                            parameters: args_str,
+                        });
+                        self.buffer.drain(..json_end);
+                        self.current_tool_name_sent = false;
+                        self.devstral_fn_name.clear();
+                        self.current_tool_id += 1;
+                        self.mode = MistralStreamMode::Outside;
+                        continue;
+                    }
+                    break;
+                }
             }
         }
 
-        // Build tool indices
-        let tool_indices = helpers::get_tool_indices(tools);
-
-        // Determine start index for JSON parsing
-        let start_idx = if let Some(pos) = current_text.find(self.bot_token) {
-            pos + self.bot_token.len()
-        } else if self.current_tool_id > 0 && current_text.starts_with(self.tool_call_separator) {
-            self.tool_call_separator.len()
-        } else {
-            0
-        };
-
-        helpers::handle_json_tool_streaming(
-            current_text,
-            start_idx,
-            &mut self.partial_json,
-            &tool_indices,
-            &mut self.buffer,
-            &mut self.current_tool_id,
-            &mut self.current_tool_name_sent,
-            &mut self.streamed_args_for_tool,
-            &mut self.prev_tool_call_arr,
-        )
+        Ok(StreamingParseResult { normal_text, calls })
     }
 
     fn has_tool_markers(&self, text: &str) -> bool {
         text.contains("[TOOL_CALLS]")
     }
 
-    fn get_unstreamed_tool_args(&self) -> Option<Vec<crate::types::ToolCallItem>> {
+    fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
         helpers::get_unstreamed_args(&self.prev_tool_call_arr, &self.streamed_args_for_tool)
     }
 
@@ -327,6 +458,7 @@ impl ToolParser for MistralParser {
             &mut self.current_tool_name_sent,
             &mut self.streamed_args_for_tool,
         );
-        self.array_closed = false;
+        self.mode = MistralStreamMode::Outside;
+        self.devstral_fn_name.clear();
     }
 }

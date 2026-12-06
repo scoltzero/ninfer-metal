@@ -46,6 +46,56 @@ fn static_efforts(values: &[String]) -> Result<&'static [&'static str]> {
     Ok(stored)
 }
 
+/// Returns the length (1..=3) of a trailing incomplete UTF-8 multi-byte sequence,
+/// or 0 when `bytes` ends on a complete codepoint (or invalid non-prefix byte).
+pub fn utf8_incomplete_suffix_len(mut bytes: &[u8]) -> usize {
+    while let Err(e) = std::str::from_utf8(bytes) {
+        match e.error_len() {
+            None => return bytes.len() - e.valid_up_to(),
+            Some(k) => bytes = &bytes[e.valid_up_to() + k..],
+        }
+    }
+    0
+}
+
+/// Structural reasoning & tool-call markers across all supported model families
+/// that must survive `skip_special_tokens = true` during decoding.
+pub fn is_preserved_protocol_token(s: &str) -> bool {
+    matches!(
+        s,
+        "<think>"
+            | "</think>"
+            | "<tool_call>"
+            | "</tool_call>"
+            | "<｜DSML｜"
+            | "<｜tool▁calls▁begin｜>"
+            | "<｜tool▁call▁begin｜>"
+            | "<｜tool▁calls▁end｜>"
+            | "<｜tool▁call▁end｜>"
+            | "<｜tool▁sep｜>"
+            | "[TOOL_CALLS]"
+            | "[ARGS]"
+            | "<|tool_call_start|>"
+            | "<|tool_call_end|>"
+            | "<|channel>"
+            | "<channel|>"
+            | "<|tool_call>"
+            | "<tool_call|>"
+            | "<mm:think>"
+            | "</mm:think>"
+            | "<think:opensource>"
+            | "</think:opensource>"
+            | "<|thought|>"
+            | "<|end_thought|>"
+            | "<|python_tag|>"
+            | "<|start|>"
+            | "<|channel|>"
+            | "<|message|>"
+            | "<|call|>"
+    ) || s.starts_with("<｜DSML｜")
+        || s.starts_with("</｜DSML｜")
+}
+
 pub struct BridgeTokenizer {
     bridge: Arc<Bridge>,
     model_id: String,
@@ -85,7 +135,7 @@ impl BridgeTokenizer {
             let mut is_special = t.special;
             if let Ok(s) = std::str::from_utf8(&bytes) {
                 by_text.entry(s.to_string()).or_insert(t.id);
-                if matches!(s, "<think>" | "</think>" | "<tool_call>" | "</tool_call>") {
+                if is_preserved_protocol_token(s) {
                     // Structural reasoning/tool markers must survive `skip_special_tokens = true`
                     // during incremental decoding even when `tokenizer.json` marks them special.
                     is_special = false;
@@ -136,6 +186,16 @@ impl BridgeTokenizer {
             effort_off: static_efforts(&meta.native_reasoning_effort_off_values)?,
         })
     }
+
+    /// Raw piece bytes for `id` when visible (empty for skipped special tokens or out-of-range IDs).
+    #[inline]
+    pub fn visible_piece_bytes(&self, id: TokenIdType, skip_special_tokens: bool) -> &[u8] {
+        let i = id as usize;
+        if skip_special_tokens && self.special.get(i).copied().unwrap_or(false) {
+            return &[];
+        }
+        self.pieces.get(i).map_or(&[], Vec::as_slice)
+    }
 }
 
 impl Encoder for BridgeTokenizer {
@@ -159,15 +219,41 @@ impl Decoder for BridgeTokenizer {
     fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String> {
         let mut out = Vec::new();
         for &id in token_ids {
-            let i = id as usize;
-            if skip_special_tokens && self.special.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            if let Some(p) = self.pieces.get(i) {
+            let p = self.visible_piece_bytes(id, skip_special_tokens);
+            if !p.is_empty() {
                 out.extend_from_slice(p);
             }
         }
         Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn decode_step(
+        &self,
+        token_id: TokenIdType,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip_special_tokens: bool,
+    ) -> Result<Option<String>> {
+        prefix.clear();
+        *prefix_index = 0;
+        if self.visible_piece_bytes(token_id, skip_special_tokens).is_empty() {
+            return Ok(None);
+        }
+        ids.push(token_id);
+        let mut raw = Vec::new();
+        for &id in ids.iter() {
+            raw.extend_from_slice(self.visible_piece_bytes(id, skip_special_tokens));
+        }
+        if utf8_incomplete_suffix_len(&raw) > 0 && ids.len() < 4 {
+            return Ok(None);
+        }
+        ids.clear();
+        if raw.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+        }
     }
 }
 

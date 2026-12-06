@@ -1868,10 +1868,20 @@ impl StreamingProcessor {
         index: &mut u32,
         open: [&mut bool; 3],
     ) -> Result<(), String> {
-        if open
-            .into_iter()
-            .fold(false, |any, open| std::mem::take(open) | any)
-        {
+        let [thinking_open, text_open, tool_open] = open;
+        let was_thinking = std::mem::take(thinking_open);
+        let was_text = std::mem::take(text_open);
+        let was_tool = std::mem::take(tool_open);
+        if was_thinking || was_text || was_tool {
+            if was_thinking {
+                let sig = MessageStreamEvent::ContentBlockDelta {
+                    index: *index,
+                    delta: ContentBlockDelta::SignatureDelta {
+                        signature: "miv-reasoning".to_string(),
+                    },
+                };
+                Self::send_messages_event(tx, buffer, &sig).await?;
+            }
             let stop = MessageStreamEvent::ContentBlockStop { index: *index };
             Self::send_messages_event(tx, buffer, &stop).await?;
             *index += 1;
@@ -2141,6 +2151,7 @@ impl StreamingProcessor {
         // Token tracking
         let mut completion_tokens = CompletionTokenTracker::new();
         let mut prompt_tokens: u32 = 0;
+        let mut cached_tokens: u32 = 0;
         // Authoritative usage only ever arrives via a `Complete` message; a
         // clean EOF without one leaves `prompt_tokens` at its 0 initializer,
         // which is indistinguishable from a genuinely empty prompt -- track
@@ -2286,6 +2297,7 @@ impl StreamingProcessor {
                     }
 
                     completion_tokens.record_chunk(&chunk);
+                    cached_tokens = cached_tokens.max(chunk.cached_tokens());
 
                     let (chunk_text, should_stop) =
                         Self::process_chunk_tokens(&mut stop_decoder, chunk.token_ids())?;
@@ -2318,6 +2330,7 @@ impl StreamingProcessor {
                     };
 
                     prompt_tokens = complete.prompt_tokens();
+                    cached_tokens = cached_tokens.max(complete.cached_tokens());
                     saw_complete = true;
                     completion_tokens.record_complete(&complete);
                     // A local stop-decoder match already pinned "stop"; don't let
@@ -2399,6 +2412,17 @@ impl StreamingProcessor {
 
             // Transition: reasoning ended, close thinking block
             if thinking_block_open && !in_reasoning && !normal_text.is_empty() {
+                Self::send_messages_event(
+                    tx,
+                    &mut sse_buffer,
+                    &MessageStreamEvent::ContentBlockDelta {
+                        index: current_block_index,
+                        delta: ContentBlockDelta::SignatureDelta {
+                            signature: "miv-reasoning".to_string(),
+                        },
+                    },
+                )
+                .await?;
                 Self::send_messages_event(
                     tx,
                     &mut sse_buffer,
@@ -2737,6 +2761,17 @@ impl StreamingProcessor {
             Self::send_messages_event(
                 tx,
                 &mut sse_buffer,
+                &MessageStreamEvent::ContentBlockDelta {
+                    index: current_block_index,
+                    delta: ContentBlockDelta::SignatureDelta {
+                        signature: "miv-reasoning".to_string(),
+                    },
+                },
+            )
+            .await?;
+            Self::send_messages_event(
+                tx,
+                &mut sse_buffer,
                 &MessageStreamEvent::ContentBlockStop {
                     index: current_block_index,
                 },
@@ -2798,6 +2833,7 @@ impl StreamingProcessor {
                 usage: Self::final_messages_delta_usage(
                     completion_tokens.total(),
                     saw_complete.then_some(prompt_tokens),
+                    cached_tokens,
                 ),
             },
         )
@@ -3543,12 +3579,20 @@ impl StreamingProcessor {
     fn final_messages_delta_usage(
         output_tokens: u32,
         authoritative_input: Option<u32>,
+        cached_tokens: u32,
     ) -> MessageDeltaUsage {
+        let (input_tokens, cache_read) = match authoritative_input {
+            Some(prompt) => {
+                let read = cached_tokens.min(prompt);
+                (Some(prompt.saturating_sub(read)), read)
+            }
+            None => (None, 0),
+        };
         MessageDeltaUsage {
             output_tokens,
-            input_tokens: authoritative_input,
+            input_tokens,
             cache_creation_input_tokens: Some(0),
-            cache_read_input_tokens: Some(0),
+            cache_read_input_tokens: Some(cache_read),
             server_tool_use: None,
         }
     }
@@ -3682,12 +3726,18 @@ mod tests {
         assert_eq!(start["cache_read_input_tokens"], 0);
 
         let delta =
-            serde_json::to_value(StreamingProcessor::final_messages_delta_usage(15, Some(25)))
+            serde_json::to_value(StreamingProcessor::final_messages_delta_usage(15, Some(25), 0))
                 .unwrap();
         assert_eq!(delta["output_tokens"], 15);
         assert_eq!(delta["input_tokens"], 25);
         assert_eq!(delta["cache_creation_input_tokens"], 0);
         assert_eq!(delta["cache_read_input_tokens"], 0);
+
+        let cached_delta =
+            serde_json::to_value(StreamingProcessor::final_messages_delta_usage(15, Some(25), 10))
+                .unwrap();
+        assert_eq!(cached_delta["input_tokens"], 15);
+        assert_eq!(cached_delta["cache_read_input_tokens"], 10);
     }
 
     /// A clean EOF without a `Complete` message has no authoritative prompt
@@ -3695,7 +3745,7 @@ mod tests {
     #[test]
     fn message_delta_input_tokens_null_without_authoritative_usage() {
         let delta =
-            serde_json::to_value(StreamingProcessor::final_messages_delta_usage(15, None)).unwrap();
+            serde_json::to_value(StreamingProcessor::final_messages_delta_usage(15, None, 0)).unwrap();
         assert!(delta["input_tokens"].is_null());
         assert_eq!(delta["cache_creation_input_tokens"], 0);
     }

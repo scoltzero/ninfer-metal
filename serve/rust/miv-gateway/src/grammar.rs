@@ -24,7 +24,14 @@ pub struct GrammarEnv {
     factory: ParserFactory,
     mask_words: usize,
     eos_ids: Vec<u32>,
-    think_end: Option<i32>,
+    think_starts: Vec<u32>,
+    think_ends: Vec<i32>,
+    ws_mask: Vec<u32>,
+    ws_tokens: Vec<bool>,
+}
+
+fn is_ascii_ws_only(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
 }
 
 impl GrammarEnv {
@@ -33,7 +40,8 @@ impl GrammarEnv {
             .export_model_vocab(model_id)
             .ok_or_else(|| format!("cannot export vocabulary for model '{model_id}'"))?;
         let mut words = vec![Vec::new(); vocab.vocab_size];
-        let mut think_end = None;
+        let mut think_starts = Vec::new();
+        let mut think_ends = Vec::new();
         let b64 = base64::engine::general_purpose::STANDARD;
         for t in vocab.tokens {
             let Ok(bytes) = b64.decode(t.bytes_b64.as_bytes()) else { continue };
@@ -41,8 +49,17 @@ impl GrammarEnv {
             if id >= words.len() {
                 words.resize(id + 1, Vec::new());
             }
-            if bytes == b"</think>" {
-                think_end = Some(t.id as i32);
+            if matches!(
+                bytes.as_slice(),
+                b"<think>" | b"<mm:think>" | b"<think:opensource>" | b"<|thought|>"
+            ) {
+                think_starts.push(t.id);
+            }
+            if matches!(
+                bytes.as_slice(),
+                b"</think>" | b"</mm:think>" | b"</think:opensource>" | b"<|end_thought|>" | b"<channel|>"
+            ) {
+                think_ends.push(t.id as i32);
             }
             words[id] = bytes;
         }
@@ -51,18 +68,45 @@ impl GrammarEnv {
             .iter()
             .filter_map(|&e| u32::try_from(e).ok())
             .collect();
-        let n = words.len() as u32;
+        let n_usize = words.len();
+        let mask_words = n_usize.div_ceil(32);
+        let mut ws_mask = vec![0u32; mask_words];
+        let mut ws_tokens = vec![false; n_usize];
+        for (i, w) in words.iter().enumerate() {
+            if is_ascii_ws_only(w) && !eos_ids.contains(&(i as u32)) {
+                ws_tokens[i] = true;
+                ws_mask[i >> 5] |= 1 << (i & 31);
+            }
+        }
+        let n = n_usize as u32;
         let primary_eos = eos_ids.first().copied().unwrap_or(n.saturating_sub(1));
         let factory = build_parser_factory_from_token_bytes(words, n, primary_eos)
             .map_err(|e| format!("llguidance init failed for '{model_id}': {e}"))?;
         Ok(Self {
             factory,
-            mask_words: (n as usize).div_ceil(32),
+            mask_words,
             eos_ids,
-            think_end,
+            think_starts,
+            think_ends,
+            ws_mask,
+            ws_tokens,
         })
     }
 
+    #[inline]
+    fn is_think_start(&self, tok: i32) -> bool {
+        u32::try_from(tok).is_ok_and(|t| self.think_starts.contains(&t))
+    }
+
+    #[inline]
+    fn is_think_end(&self, tok: i32) -> bool {
+        self.think_ends.contains(&tok)
+    }
+
+    #[inline]
+    fn is_ws_token(&self, tok: i32) -> bool {
+        usize::try_from(tok).is_ok_and(|i| self.ws_tokens.get(i).copied().unwrap_or(false))
+    }
 }
 
 /// Caches `GrammarEnv` per model id; cleared for unloaded models on sync.
@@ -90,10 +134,23 @@ impl GrammarEnvCache {
     }
 }
 
+const MAX_PRE_ROOT_WS_TOKENS: u8 = 16;
+
+#[derive(Clone, Copy)]
+struct Cursor {
+    in_thinking: bool,
+    seen_any_token: bool,
+    started_grammar: bool,
+    ws_count: u8,
+}
+
 struct State {
     matcher: Matcher,
     /// `None` until the engine reports whether the prepared prompt opens `<think>`.
     in_thinking: Option<bool>,
+    seen_any_token: bool,
+    started_grammar: bool,
+    ws_count: u8,
     terminated: bool,
 }
 
@@ -102,6 +159,7 @@ pub struct LlgConstraint {
     /// 0 = unknown, 1 = prompt opens `<think>`, 2 = it does not. Written by the
     /// scheduler right after submission (prompt is prepared inside C++).
     prompt_think: Arc<AtomicU8>,
+    allow_leading_ws: bool,
     state: Mutex<State>,
 }
 
@@ -114,12 +172,17 @@ impl LlgConstraint {
         if let Some(err) = matcher.get_error() {
             return Err(format!("invalid structured output constraint: {err}"));
         }
+        let allow_leading_ws = matches!(constraint, Constraint::JsonSchema(_));
         Ok(Self {
             env,
             prompt_think,
+            allow_leading_ws,
             state: Mutex::new(State {
                 matcher,
                 in_thinking: None,
+                seen_any_token: false,
+                started_grammar: false,
+                ws_count: 0,
                 terminated: false,
             }),
         })
@@ -149,6 +212,15 @@ impl LlgConstraint {
         st.in_thinking == Some(true)
     }
 
+    fn cursor(&self, st: &mut State) -> Cursor {
+        Cursor {
+            in_thinking: self.thinking(st),
+            seen_any_token: st.seen_any_token,
+            started_grammar: st.started_grammar,
+            ws_count: st.ws_count,
+        }
+    }
+
     fn is_eos(&self, tok: i32) -> bool {
         u32::try_from(tok).is_ok_and(|t| self.env.eos_ids.contains(&t))
     }
@@ -163,7 +235,7 @@ impl LlgConstraint {
 
     /// Writes the allowed-token mask for `m`'s current state. Returns false
     /// when the matcher is in an error state (row left unconstrained).
-    fn fill_row(&self, m: &mut Matcher, row: &mut [u32]) -> bool {
+    fn fill_row(&self, m: &mut Matcher, cur: Cursor, row: &mut [u32]) -> bool {
         if m.is_stopped() {
             row.fill(0);
             self.allow_eos(row);
@@ -176,6 +248,22 @@ impl LlgConstraint {
         let src = vob.as_slice();
         let n = src.len().min(row.len());
         row[..n].copy_from_slice(&src[..n]);
+        // Allow `<think>` at token 0 even when `prompt_opens_think == false`.
+        if !cur.seen_any_token {
+            for &ts in &self.env.think_starts {
+                if let Some(w) = row.get_mut((ts >> 5) as usize) {
+                    *w |= 1 << (ts & 31);
+                }
+            }
+        }
+        // Allow separator whitespace (`\n`, `\r`, spaces) between `</think>` (or BOF)
+        // and the root JSON `{`/`[` without advancing or failing `llguidance`.
+        if !cur.started_grammar && self.allow_leading_ws && cur.ws_count < MAX_PRE_ROOT_WS_TOKENS {
+            let wn = self.env.ws_mask.len().min(row.len());
+            for (dst, &wm) in row[..wn].iter_mut().zip(&self.env.ws_mask[..wn]) {
+                *dst |= wm;
+            }
+        }
         // llguidance only knows the primary EOS; mirror it to every model EOS id.
         if self.env.eos_ids.first().is_some_and(|&e| vob.is_allowed(e)) {
             self.allow_eos(row);
@@ -185,13 +273,29 @@ impl LlgConstraint {
 
     /// Advances thinking/matcher state by one token. Returns false when the
     /// token is rejected by the grammar (caller stops lookahead).
-    fn advance(&self, m: &mut Matcher, in_thinking: &mut bool, tok: i32) -> bool {
-        if *in_thinking {
-            if Some(tok) == self.env.think_end {
-                *in_thinking = false;
+    fn advance(&self, m: &mut Matcher, cur: &mut Cursor, tok: i32) -> bool {
+        if !cur.seen_any_token && !cur.in_thinking && self.env.is_think_start(tok) {
+            cur.seen_any_token = true;
+            cur.in_thinking = true;
+            return true;
+        }
+        cur.seen_any_token = true;
+        if cur.in_thinking {
+            if self.env.is_think_end(tok) {
+                cur.in_thinking = false;
+                cur.ws_count = 0;
             }
             return true;
         }
+        if !cur.started_grammar
+            && self.allow_leading_ws
+            && cur.ws_count < MAX_PRE_ROOT_WS_TOKENS
+            && self.env.is_ws_token(tok)
+        {
+            cur.ws_count += 1;
+            return true;
+        }
+        cur.started_grammar = true;
         u32::try_from(tok).is_ok_and(|t| !m.is_stopped() && m.consume_token(t).is_ok())
     }
 }
@@ -250,11 +354,11 @@ unsafe extern "C" fn cb_fill_lookahead_bitmasks(
     if st.terminated {
         return;
     }
-    let thinking = c.thinking(&mut st);
+    let mut cur = c.cursor(&mut st);
 
     let mut active = 0u32;
     if draft.is_empty() {
-        if !thinking && c.fill_row(&mut st.matcher, &mut out[..words]) {
+        if !cur.in_thinking && c.fill_row(&mut st.matcher, cur, &mut out[..words]) {
             active = 1;
         }
         unsafe { *out_active = active };
@@ -262,17 +366,16 @@ unsafe extern "C" fn cb_fill_lookahead_bitmasks(
     }
 
     let mut m = st.matcher.deep_clone();
-    let mut in_thinking = thinking;
     drop(st);
     for (i, row) in out.chunks_exact_mut(words).enumerate() {
-        if !in_thinking {
-            if !c.fill_row(&mut m, row) {
+        if !cur.in_thinking {
+            if !c.fill_row(&mut m, cur, row) {
                 break;
             }
             active |= 1 << i;
         }
         let Some(&tok) = draft.get(i) else { break };
-        if c.is_eos(tok) || !c.advance(&mut m, &mut in_thinking, tok) {
+        if c.is_eos(tok) || !c.advance(&mut m, &mut cur, tok) {
             break;
         }
     }
@@ -287,7 +390,7 @@ unsafe extern "C" fn cb_accept_committed(ctx: *mut c_void, toks: *const i32, len
     let toks = unsafe { std::slice::from_raw_parts(toks, len) };
     let Ok(mut guard) = c.state.lock() else { return };
     let st = &mut *guard;
-    let mut thinking = c.thinking(st);
+    let mut cur = c.cursor(st);
     for &tok in toks {
         if st.terminated {
             break;
@@ -298,11 +401,14 @@ unsafe extern "C" fn cb_accept_committed(ctx: *mut c_void, toks: *const i32, len
         }
         // A grammar-rejected committed token can only come from a forced token
         // (thinking-budget close); the matcher then stays in error and stops masking.
-        let _ = c.advance(&mut st.matcher, &mut thinking, tok);
+        let _ = c.advance(&mut st.matcher, &mut cur, tok);
     }
     if st.in_thinking.is_some() {
-        st.in_thinking = Some(thinking);
+        st.in_thinking = Some(cur.in_thinking);
     }
+    st.seen_any_token = cur.seen_any_token;
+    st.started_grammar = cur.started_grammar;
+    st.ws_count = cur.ws_count;
 }
 
 unsafe extern "C" fn cb_destroy(ctx: *mut c_void) {

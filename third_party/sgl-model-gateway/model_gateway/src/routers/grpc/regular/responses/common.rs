@@ -282,6 +282,35 @@ pub(super) async fn load_conversation_history(
             .await
         {
             Ok(chain) if !chain.responses.is_empty() => {
+                if modified_request.instructions.is_none() {
+                    modified_request.instructions = chain
+                        .responses
+                        .iter()
+                        .rev()
+                        .find_map(|stored| {
+                            stored
+                                .raw_response
+                                .get("instructions")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                }
+                if modified_request.tools.is_none() {
+                    modified_request.tools = chain.responses.iter().rev().find_map(|stored| {
+                        let arr = stored
+                            .raw_response
+                            .get("tools")
+                            .and_then(|v| v.as_array())
+                            .filter(|a| !a.is_empty())?;
+                        let tools: Vec<responses::ResponseTool> = arr
+                            .iter()
+                            .filter_map(|t| serde_json::from_value(t.clone()).ok())
+                            .collect();
+                        (!tools.is_empty()).then_some(tools)
+                    });
+                }
+
                 let mut items = Vec::new();
                 for stored in &chain.responses {
                     // Convert input items from stored input (which is now a JSON array)
