@@ -2378,12 +2378,15 @@ inline bool moe9_v3_t1_env_enabled() {
 
 // Dual-model Wave-80 T=1 decode occupancy gate for moe9_mivfp4_down_v2_r2_bt
 // (2 output rows / 64-thread TG = 2 SGs/TG, 2,728 B TG SRAM <= 16,384 B, 0 B spill):
-// - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA):
-//     launches 1,024 TGs x 2 SGs = 25.6 SGs/core on 80c (vs 512 TGs = 12.8 SGs/core in down_v2_r4).
-// - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA):
-//     launches 1,280 TGs x 2 SGs = 32.0 SGs/core on 80c (vs 640 TGs = 16.0 SGs/core in down_v2_r4).
-// Fallback switch: OMLX_M5_DISABLE_MOE9_DOWN_R2=1; force-on test override: OMLX_M5_ENABLE_MOE9_DOWN_R2=1.
+// - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA)
+// - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA)
+// Measured on M5 Ultra (80c Apple10 NAX): GPR-reduced down_v2_r4 (640 TGs x 2 SGs = 16 SGs/core,
+// 68 GPRs) beats down_v2_r2 (1,280 TGs) by -0.094 ms/tok (8.051 vs 8.145 ms/tok) because halving
+// rows/TG doubles 10-expert intermediate activation SRAM loads. Default off; opt-in via OMLX_M5_ENABLE_MOE9_DOWN_R2=1.
 inline bool moe9_down_r2_enabled(U32 rows, U32 h, U32 phys_cores) noexcept {
+  (void)rows;
+  (void)h;
+  (void)phys_cores;
   if (const char *dis = std::getenv("OMLX_M5_DISABLE_MOE9_DOWN_R2");
       dis != nullptr && std::string_view(dis) == "1") {
     return false;
@@ -2392,7 +2395,7 @@ inline bool moe9_down_r2_enabled(U32 rows, U32 h, U32 phys_cores) noexcept {
       en != nullptr && std::string_view(en) == "1") {
     return true;
   }
-  return rows == 1u && h <= 2560u && phys_cores >= 64u;
+  return false;
 }
 
 inline U32 moe9_fused_physical_gpu_cores() noexcept;

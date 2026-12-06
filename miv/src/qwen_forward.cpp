@@ -268,13 +268,16 @@ bool qmv_wide_r2_enabled(U32 gpu_cores) noexcept {
 }
 
 bool qmv_narrow_r1_enabled(U32 gpu_cores) noexcept {
+  (void)gpu_cores;
   if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_QMV_NARROW_R1")) {
     return false;
   }
   if (detail::forward::env_flag_enabled("OMLX_M5_ENABLE_QMV_NARROW_R1")) {
     return true;
   }
-  return gpu_cores >= 64U;
+  // Measured on M5 Ultra (80c): standalone narrow r2 beats r1 by -0.021 ms/tok
+  // (8.051 vs 8.072 ms/tok), while qmv_wide_r2 above wins -0.113 ms/tok.
+  return false;
 }
 
 } // namespace

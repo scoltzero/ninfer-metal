@@ -265,10 +265,11 @@ void check_qwen38_flash_next_dflash2_config() {
   // Verify exact incoai/Qwen3.8-Flash-Next-DFlash2 geometry where
   // num_attention_heads(32) * head_dim(128) = 4096 > hidden_size(2560),
   // intermediate_size=7680, vocab_size=248320, target_layer_ids=[5,15,25,35,45].
-  const auto tmp_cfg =
+  int stack_tag = 0;
+  const std::filesystem::path tmp_cfg =
       std::filesystem::temp_directory_path() /
       ("qwen38_flash_next_dflash2_cfg_" +
-       std::to_string(reinterpret_cast<std::uintptr_t>(&tmp_cfg)) + ".json");
+       std::to_string(reinterpret_cast<std::uintptr_t>(&stack_tag)) + ".json");
   {
     std::ofstream out(tmp_cfg);
     out << R"({
