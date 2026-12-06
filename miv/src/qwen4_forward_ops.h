@@ -1192,11 +1192,22 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
 
 Ref qsa_index_done_buf_{};
 
-void qsa_index_proj(Encoder &e, const Block &b, const Block &sb) {
+// Dual-model QSA indexer W4A8 prefill projection:
+// - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA)
+// - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA)
+// Reuses (a8_qa, a8_sa, a8_ra) already emitted by attn_hc_read's fused mix_a8_g64.
+void qsa_index_proj(Encoder &e, const Block &b, const Block &sb,
+                    bool use_w4a8 = false) {
   if (!sb.index_raw.buffer)
     return;
   const U32 nh = config.indexer_n_heads, d = config.indexer_head_dim;
-  linear(e, b.get("index_index_qk_proj"), norm, index_qk, (nh + 1) * d, h);
+  const U32 n = (nh + 1) * d;
+  const auto &w = b.get("index_index_qk_proj");
+  if (use_w4a8 && try_linear_w4a8_base(e, w, norm, index_qk, n, h)) {
+    emit_bypass_for_weight(e, w, norm, index_qk, n);
+    return;
+  }
+  linear(e, w, norm, index_qk, n, h);
 }
 
 void qsa_index_body(Encoder &e, const Block &b, const Block &sb,
@@ -1283,27 +1294,35 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
             &inj_slot, std::nullopt, Ref{}, attn_mix_a8);
     if (b.type == LayerType::full_attention) {
       e.mark_sublayer("linear_attn_qkv", U16(b.layer_index));
-      qsa_index_proj(e, b, sb);
+      qsa_index_proj(e, b, sb, q4_w4a8);
       attention(e, b, split, envelope, false, {}, nullptr, std::nullopt,
                 q4_w4a8, std::nullopt, q4_w4a4, {}, state_owner);
     } else
       gdn(e, b, verify, false, nullptr, std::nullopt, q4_w4a8, q4_w4a4,
           state_owner);
     e.begin_stage("layer." + std::to_string(b.layer_index) + ".mlp");
+    // Dual-model zero-requant MLP mix_a8 fusion:
+    // - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA)
+    // - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA)
+    // Emits (a8_qa, a8_sa, a8_ra) once inside mlp_hc_read; moe_router reads BF16 norm
+    // without touching cached_a8_quant, so routed W4A8 MoE + shared_expert reuse it with 0 re-quant.
     std::optional<bool> mlp_mix_a8 = std::nullopt;
-    if (q4_w4a8) {
+    if (q4_w4a8 && !block_mlp_w4a8_mixed_fwht(b)) {
       if (b.moe) {
         const auto &egw = b.get("moe_expert_gate");
+        const auto &euw = b.get("moe_expert_up");
+        const auto &edw = b.get("moe_expert_down");
+        const bool moe_ok =
+            moe_nax_ws.active &&
+            moe_w4a8_nax_runtime_eligible(context, libraries) &&
+            moe_nax_weight_eligible(egw, euw, edw, h, f);
         const bool sh_ok =
             shared_f_q4 > 0U && b.operands.contains("moe_shared_mlp_gate") &&
-            can_w4a8_weight(b.get("moe_shared_mlp_gate"), shared_f_q4, h) &&
-            b.get("moe_shared_mlp_gate").has_fwht64() == egw.has_fwht64();
-        if (!moe_override &&
-            (moe_w4a8_nax_runtime_eligible(context, libraries) || sh_ok)) {
-          mlp_mix_a8 = egw.has_fwht64();
+            can_w4a8_weight(b.get("moe_shared_mlp_gate"), shared_f_q4, h);
+        if (!moe_override && (moe_ok || sh_ok)) {
+          mlp_mix_a8 = block_mlp_w4a8_fwht64(b);
         }
-      } else if (!block_mlp_w4a8_mixed_fwht(b) &&
-                 can_w4a8_weight(b.get("mlp_gate"), dense_f, h)) {
+      } else if (can_w4a8_weight(b.get("mlp_gate"), dense_f, h)) {
         mlp_mix_a8 = b.get("mlp_gate").has_fwht64();
       }
     }

@@ -151,6 +151,7 @@ bool enforce_zero_spill(std::string_view lib_name, std::string_view fn_name) {
   }
   return fn_name.find("bm64") != std::string_view::npos ||
          fn_name.find("out64") != std::string_view::npos ||
+         fn_name.find("_down_v2_r2_") != std::string_view::npos ||
          fn_name.find("bucket_schedule") != std::string_view::npos ||
          fn_name.find("down_scatter") != std::string_view::npos ||
          fn_name.find("xsum") != std::string_view::npos ||
