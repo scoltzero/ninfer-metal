@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "omlx_m5/dflash_forward.h"
 #include "omlx_m5/engine.h"
 #include "omlx_m5/metal.h"
 #include "omlx_m5/mtp_forward.h"
@@ -2150,6 +2151,296 @@ void test_dual_inproc_engine_memory_budget(
   eng1->shutdown();
 }
 
+void test_qwen4_dflash2_hc_stream_mean_single_and_packed(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  auto ctx = MetalContext::create();
+  auto artifact = ArtifactModel::open(fixture_dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, artifact);
+  require(cfg.is_qwen4_exp && cfg.hc_count == 4,
+          "expected 4-stream HC qwen4_exp fixture");
+
+  constexpr std::uint32_t kMaxCtx = 256U;
+  auto catalog = build_qwen_layer_catalog(artifact, cfg, kMaxCtx);
+  auto plan =
+      plan_model_materialization(artifact, ctx, {.ple_residency = "resident"});
+  auto weights = materialize_model(artifact, std::move(plan), ctx);
+
+  const std::uint32_t l_last = std::uint32_t(cfg.num_hidden_layers - 1);
+  const std::array<std::uint32_t, 2> taps{0U, l_last};
+  const std::size_t feat_w = taps.size() * std::size_t(cfg.hidden_size);
+
+  // Two reference single-slot programs vs B=2 packed primary + secondary slots.
+  QwenForward ref0(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps, false,
+                   /*speculative=*/true, false, {}, false, false, {},
+                   LinearNumericPolicy::RowExactPortableV1,
+                   SamplingContract::PositionCoupledV1,
+                   AttentionNumericPolicy::RowExactV1,
+                   /*inspect_tensors_workspace=*/true);
+  QwenForward ref1(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps, false,
+                   /*speculative=*/true, false, {}, false, false, {},
+                   LinearNumericPolicy::RowExactPortableV1,
+                   SamplingContract::PositionCoupledV1,
+                   AttentionNumericPolicy::RowExactV1,
+                   /*inspect_tensors_workspace=*/true);
+  QwenForward p0(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps, false,
+                 /*speculative=*/true, false, {}, false, /*enable_batch=*/true,
+                 {}, LinearNumericPolicy::RowExactPortableV1,
+                 SamplingContract::PositionCoupledV1,
+                 AttentionNumericPolicy::RowExactV1, false, "bf16", nullptr,
+                 false, 16U);
+  QwenForward p1(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps, false,
+                 /*speculative=*/true, false, {}, false, /*enable_batch=*/true,
+                 {}, LinearNumericPolicy::RowExactPortableV1,
+                 SamplingContract::PositionCoupledV1,
+                 AttentionNumericPolicy::RowExactV1, false, "bf16", &p0, false,
+                 0U);
+
+  const GpuSamplingOptions greedy{
+      .temperature = 0.0F,
+      .top_k = 1,
+      .top_p = 1.0F,
+      .seed = 2026ULL,
+      .contract = SamplingContract::PositionCoupledV1,
+  };
+  const std::array<std::uint32_t, 4> pre0{3U, 11U, 19U, 27U};
+  const std::array<std::uint32_t, 3> pre1{5U, 13U, 23U};
+  const auto r_pre0 = ref0.run(pre0, greedy, /*inspect_tensors=*/true, true);
+  const auto r_pre1 = ref1.run(pre1, greedy, /*inspect_tensors=*/true, true);
+  static_cast<void>(p0.run(pre0, greedy));
+  static_cast<void>(p1.run(pre1, greedy));
+  require(r_pre0.layer_features.size() == pre0.size() * feat_w &&
+              r_pre1.layer_features.size() == pre1.size() * feat_w,
+          "Qwen4 DFlash2 prefill feature shape mismatch");
+
+  // Packed B=2 AR step: both slots must append exact 4-stream HC mean into feature_history.
+  const std::array<std::uint32_t, 1> ar0{31U};
+  const std::array<std::uint32_t, 1> ar1{41U};
+  static_cast<void>(ref0.run(ar0, greedy));
+  static_cast<void>(ref1.run(ar1, greedy));
+  const std::array<PackedSlotSlice, 2> ar_slices{{
+      {&p0, 0U, ar0, greedy, /*verify=*/false},
+      {&p1, 1U, ar1, greedy, /*verify=*/false},
+  }};
+  static_cast<void>(p0.run_packed_batch(ar_slices, true, false));
+
+  // Packed B=2 Verify step (widths 4 and 3) + partial commit (3 and 2):
+  // sp.features scatter -> commit_prefix -> sp.feature_history must match single-slot!
+  const std::array<std::uint32_t, 4> ver0{43U, 47U, 53U, 59U};
+  const std::array<std::uint32_t, 3> ver1{61U, 67U, 71U};
+  static_cast<void>(ref0.verify(ver0, greedy));
+  static_cast<void>(ref0.commit_prefix(3U));
+  static_cast<void>(ref1.verify(ver1, greedy));
+  static_cast<void>(ref1.commit_prefix(2U));
+
+  const std::array<PackedSlotSlice, 2> ver_slices{{
+      {&p0, 0U, ver0, greedy, /*verify=*/true},
+      {&p1, 1U, ver1, greedy, /*verify=*/true},
+  }};
+  static_cast<void>(p0.run_packed_batch(ver_slices, true, false));
+  static_cast<void>(p0.commit_prefix(3U));
+  static_cast<void>(p1.commit_prefix(2U));
+
+  const std::size_t bytes0 = std::size_t(ref0.position()) * feat_w * 2U;
+  const std::size_t bytes1 = std::size_t(ref1.position()) * feat_w * 2U;
+  const auto h_ref0 = ref0.feature_history().read(0, bytes0);
+  const auto h_got0 = p0.feature_history().read(0, bytes0);
+  const auto h_ref1 = ref1.feature_history().read(0, bytes1);
+  const auto h_got1 = p1.feature_history().read(0, bytes1);
+  require(h_ref0 == h_got0,
+          "Qwen4 packed slot 0 DFlash2 feature_history diverged from single-slot");
+  require(h_ref1 == h_got1,
+          "Qwen4 packed slot 1 DFlash2 feature_history diverged from single-slot");
+
+  // Verify the last committed token's tap for `l_last` equals the 0-ULP 4-stream mean
+  // of `trunk_hidden_buffer()` (`hc_hidden` [1, 4, H]).
+  const std::array<std::uint32_t, 1> probe_tok{73U};
+  const auto probe_res =
+      ref0.run(probe_tok, greedy, /*inspect_tensors=*/true, true);
+  const auto hc_raw =
+      ref0.trunk_hidden_buffer().read(0, std::size_t(4 * cfg.hidden_size * 2));
+  const auto *hc_u16 = reinterpret_cast<const std::uint16_t *>(hc_raw.data());
+  auto bf16_f32 = [](std::uint16_t u) {
+    const std::uint32_t bits = std::uint32_t(u) << 16U;
+    float f = 0.0F;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  };
+  auto f32_bf16 = [](float f) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFU + ((u >> 16U) & 1U);
+    return static_cast<std::uint16_t>(u >> 16U);
+  };
+  const std::size_t h = std::size_t(cfg.hidden_size);
+  for (std::size_t c = 0; c < h; ++c) {
+    const float s0 = bf16_f32(hc_u16[c]);
+    const float s1 = bf16_f32(hc_u16[h + c]);
+    const float s2 = bf16_f32(hc_u16[2 * h + c]);
+    const float s3 = bf16_f32(hc_u16[3 * h + c]);
+    const float exp_f = bf16_f32(f32_bf16((((s0 + s1) + s2) + s3) * 0.25F));
+    const float got_f = probe_res.layer_features.at(h + c);
+    require(got_f == exp_f,
+            "Qwen4 final-layer tap did not equal 0-ULP 4-stream HC mean");
+  }
+
+  // End-to-end Engine / NativeBackend check on Qwen4 (`model.miv` has embedded MTP)
+  // with `SpeculativeBackend::dflash2` (`fixture_dir / "dflash2"`):
+  //   1) Embedded MTP weights are NOT materialized (verify via plan & stats);
+  //   2) B=1 and B=2 DFlash2 + TargetGpuVerifier produce exact greedy token parity!
+  const auto dflash_dir = fixture_dir / "dflash2";
+  if (std::filesystem::is_directory(dflash_dir)) {
+    const auto plan_text_only = plan_model_materialization(
+        artifact, ctx,
+        {.components = {ModelComponent::text}, .ple_residency = "resident"});
+    const auto plan_with_mtp = plan_model_materialization(
+        artifact, ctx,
+        {.components = {ModelComponent::text, ModelComponent::mtp},
+         .ple_residency = "resident"});
+    require(plan_with_mtp.upload_bytes > plan_text_only.upload_bytes,
+            "expected fixture model.miv to embed ModelComponent::mtp");
+
+    SubmitRequest rq0 = make_request(881U, 32U, 16);
+    rq0.prompt_lookup = PromptLookupMode::Off;
+    SubmitRequest rq1 = make_request(882U, 28U, 16);
+    rq1.prompt_lookup = PromptLookupMode::Off;
+
+    auto base_opts =
+        make_options(fixture_dir, libraries, 1, /*use_mtp=*/false, "resident");
+    auto base_eng = Engine::create(base_opts);
+    const auto b_id0 = base_eng->submit(rq0);
+    const auto b_tok0 = collect(*base_eng, {b_id0}).at(b_id0).tokens;
+    const auto b_id1 = base_eng->submit(rq1);
+    const auto b_tok1 = collect(*base_eng, {b_id1}).at(b_id1).tokens;
+    base_eng->shutdown();
+
+    for (const int conc : {1, 2}) {
+      auto df_opts = make_options(fixture_dir, libraries, conc,
+                                  /*use_mtp=*/false, "resident");
+      df_opts.speculative.backend = SpeculativeBackend::dflash2;
+      df_opts.speculative.draft_tokens = 4;
+      df_opts.draft_dir = dflash_dir.string();
+      auto df_eng = Engine::create(df_opts);
+      const auto id0 = df_eng->submit(rq0);
+      const auto id1 = df_eng->submit(rq1);
+      const auto res = collect(*df_eng, {id0, id1});
+      require(res.at(id0).terminal == EventKind::finished &&
+                  res.at(id1).terminal == EventKind::finished,
+              "Qwen4+DFlash2 generation failed");
+      require(res.at(id0).tokens == b_tok0 && res.at(id1).tokens == b_tok1,
+              "Qwen4+DFlash2 tokens diverged from greedy oracle at B=" +
+                  std::to_string(conc));
+      const auto st = df_eng->stats();
+      require(st.speculative_backend == "dflash2" && st.spec_rounds > 0U &&
+                  st.spec_proposal_tokens > 0U &&
+                  st.spec_target_verify_calls > 0U,
+              "Qwen4+DFlash2 telemetry did not record active DFlash2 rounds");
+      df_eng->shutdown();
+    }
+  }
+
+  // Exact `Qwen3.8-Flash-Next-DFlash2` geometry (`h=2560, inter=7680,
+  // q_heads=32, kv_heads=8, head_dim=128 -> q_width=4096 > h,
+  // target_layer_ids=[5,15,25,35,45] -> feature_dim=12800, conv_group=16,
+  // selector_rank=256, sliding_window=2048`) GPU execution check.
+  const auto dflash_2560_dir = fixture_dir / "dflash2_2560";
+  if (std::filesystem::is_directory(dflash_2560_dir)) {
+    auto df_art = ArtifactModel::open(dflash_2560_dir / "model.miv", true);
+    auto df_cfg = load_dflash2_model_config(dflash_2560_dir / "config.json");
+    require(df_cfg.hidden_size == 2560U && df_cfg.intermediate_size == 7680U &&
+                df_cfg.query_heads == 32U && df_cfg.key_value_heads == 8U &&
+                df_cfg.head_dim == 128U &&
+                df_cfg.target_layer_ids.size() == 5U &&
+                df_cfg.sliding_window == 2048U,
+            "unexpected dflash2_2560 config geometry");
+    static_cast<void>(validate_dflash2_artifact(df_art, df_cfg, false));
+    auto df_w = materialize_model(
+        df_art,
+        plan_model_materialization(
+            df_art, ctx, {.components = {ModelComponent::speculative}}),
+        ctx);
+
+    const std::uint64_t v2560 = df_cfg.vocabulary_size;
+    const std::uint64_t h2560 = df_cfg.hidden_size;
+    const std::uint64_t eh_bytes = v2560 * h2560 * 2ULL;
+    auto emb_buf = ctx.make_buffer(eh_bytes);
+    std::vector<std::uint16_t> eh_init(v2560 * h2560);
+    for (std::size_t i = 0; i < eh_init.size(); ++i) {
+      const float val =
+          0.02F * std::sin(float((i * 131U + 17U) % 1024U) * 0.01F);
+      eh_init[i] = f32_bf16(val);
+    }
+    emb_buf.write(std::as_bytes(std::span<const std::uint16_t>(eh_init)));
+    MaterializedWeightView emb_view{
+        .object_id = 900001U,
+        .component = ModelComponent::text,
+        .name = "model.language_model.embed_tokens.weight",
+        .format = "direct_bf16_v1",
+        .layout = "row_major",
+        .parent_shape = {v2560, h2560},
+        .padded_k = h2560,
+        .row_start = 0,
+        .row_count = v2560,
+        .in_features = h2560,
+        .planes = {MaterializedPlaneView{
+            .kind = "data",
+            .buffer = &emb_buf,
+            .segment_index = 0,
+            .offset = 0,
+            .bytes = eh_bytes,
+            .row_stride = h2560 * 2ULL,
+        }},
+    };
+    MaterializedWeightView head_view = emb_view;
+    head_view.object_id = 900002U;
+    head_view.name = "lm_head.weight";
+
+    constexpr std::uint32_t kCtx2560 = 128U;
+    const std::uint64_t feat_bytes =
+        std::uint64_t(kCtx2560) * 5ULL * h2560 * 2ULL;
+    auto feat_buf = ctx.make_buffer(feat_bytes);
+    std::vector<std::uint16_t> feat_init(std::size_t(feat_bytes / 2ULL));
+    for (std::size_t i = 0; i < feat_init.size(); ++i) {
+      feat_init[i] = f32_bf16(0.03F * std::cos(float(i % 509U) * 0.02F));
+    }
+    feat_buf.write(std::as_bytes(std::span<const std::uint16_t>(feat_init)));
+
+    DFlashForward df2560(ctx, df_w, df_cfg, kCtx2560, emb_view, head_view,
+                         feat_buf, libraries, false,
+                         LinearNumericPolicy::RowExactPortableV1,
+                         SamplingContract::PositionCoupledV1);
+    const SamplingCouplingKey skey{
+        .seed = 42ULL,
+        .purpose = target_sampling_purpose,
+        .temperature = 0.0F,
+        .contract = SamplingContract::PositionCoupledV1,
+    };
+    for (const std::uint32_t ctok : {1U, 33U}) {
+      df2560.reset();
+      const auto r_dir = df2560.propose(7U, ctok, 7U, skey, /*use_icb=*/false,
+                                        /*inspect_tensors=*/true);
+      df2560.reset();
+      const auto r_icb = df2560.propose(7U, ctok, 7U, skey, /*use_icb=*/true,
+                                        /*inspect_tensors=*/true);
+      require(r_dir.gpu_selector && r_icb.gpu_selector,
+              "Qwen3.8-Flash-Next-DFlash2 2560 GPU selector inactive");
+      require(r_dir.selection.tokens.size() == 7U &&
+                  r_dir.selection.tokens == r_icb.selection.tokens &&
+                  r_dir.hidden == r_icb.hidden && r_dir.logits == r_icb.logits,
+              "Qwen3.8-Flash-Next-DFlash2 2560 direct vs ICB mismatch");
+      for (const float x : r_dir.hidden) {
+        require(std::isfinite(x),
+                "non-finite hidden in Qwen3.8-Flash-Next-DFlash2 2560 forward");
+      }
+      for (const float x : r_dir.logits) {
+        require(std::isfinite(x),
+                "non-finite logits in Qwen3.8-Flash-Next-DFlash2 2560 forward");
+      }
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2158,6 +2449,7 @@ int main(int argc, char **argv) {
     const std::filesystem::path fixture_dir(argv[1]);
     const std::filesystem::path libraries(argv[2]);
 
+    test_qwen4_dflash2_hc_stream_mean_single_and_packed(fixture_dir, libraries);
     test_delegated_prefill_and_packed_batch_gate(fixture_dir, libraries,
                                                  "resident");
     test_delegated_prefill_and_packed_batch_gate(fixture_dir, libraries,

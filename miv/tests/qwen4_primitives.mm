@@ -922,6 +922,46 @@ void test_moe11_and_moe9_top10(MetalTest &m, const char *qwen, const char *moe) 
             "bucket_512_bm64 512x10 lost routed token-expert assignments");
   }
 }
+
+void test_capture_hc_stream_mean(MetalTest &m, const char *qwen) {
+  auto p = m.pipeline(qwen, @"qwen4_capture_hc_stream_mean");
+  require(p.staticThreadgroupMemoryLength == 0,
+          "qwen4_capture_hc_stream_mean must use 0 B static TG SRAM");
+  // Test both Qwen4-35B-A3B (h=2048) and Qwen3.8-Flash-Next (h=2560, 5 taps = 12800).
+  for (uint32_t h : {2048u, 2560u}) {
+    constexpr uint32_t T = 4u, STREAMS = 4u, TAPS = 5u;
+    auto hc_buf = m.buffer(size_t(T) * STREAMS * h * 2);
+    auto feat_buf = m.buffer(size_t(T) * TAPS * h * 2);
+    auto *hc = static_cast<uint16_t *>(hc_buf.contents);
+    for (size_t i = 0; i < size_t(T) * STREAMS * h; ++i) {
+      hc[i] = float_to_bf16(float(int((i * 19 + 7) % 61) - 30) * 0.0625f);
+    }
+    for (uint32_t tap = 0; tap < TAPS; ++tap) {
+      for (size_t i = 0; i < size_t(T) * STREAMS * h; ++i) {
+        hc[i] = float_to_bf16(
+            float(int((i * 19 + tap * 13 + 7) % 61) - 30) * 0.0625f);
+      }
+      m.dispatch(p, @[ hc_buf, feat_buf ],
+                 std::array<uint32_t, 5>{T, h, STREAMS, TAPS, tap},
+                 MTLSizeMake(size_t(T) * h, 1, 1), MTLSizeMake(128, 1, 1));
+      const auto *feat = static_cast<const uint16_t *>(feat_buf.contents);
+      for (uint32_t r = 0; r < T; ++r) {
+        for (uint32_t c = 0; c < h; ++c) {
+          const size_t base = (size_t(r) * STREAMS) * h + c;
+          const float s0 = bf16_to_float(hc[base]);
+          const float s1 = bf16_to_float(hc[base + h]);
+          const float s2 = bf16_to_float(hc[base + 2 * h]);
+          const float s3 = bf16_to_float(hc[base + 3 * h]);
+          const uint16_t expected =
+              float_to_bf16((((s0 + s1) + s2) + s3) * 0.25f);
+          const uint16_t got = feat[(size_t(r) * TAPS + tap) * h + c];
+          require(got == expected,
+                  "qwen4_capture_hc_stream_mean 0-ULP 4-stream mean mismatch");
+        }
+      }
+    }
+  }
+}
 } // namespace
 int main(int argc, char **argv) {
   @autoreleasepool {
@@ -935,6 +975,7 @@ int main(int argc, char **argv) {
       test_hc_fused_q8(metal, argv[1]);
       test_qsa_rope_and_yarn(metal, argv[1]);
       test_moe11_and_moe9_top10(metal, argv[1], argv[2]);
+      test_capture_hc_stream_mean(metal, argv[1]);
     } catch (const std::exception &e) {
       std::cerr << e.what() << '\n';
       return 1;

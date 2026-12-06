@@ -341,3 +341,96 @@ def test_dflash2_8_layer_inspection_and_q8_packing(tmp_path: Path) -> None:
     assert rep["formats"]["oq_affine_q8_g64_bf16_v1"] == 1 + 8 * 7
     _, man = ma.read_artifact(out_art, verify_payload=True)
     assert len(man["objects"]) == rep["object_count"]
+
+
+def test_dflash2_qwen4_target_model_dir_awq_only_basis(tmp_path: Path) -> None:
+    """Verify `--target-model-dir` with Qwen3.8-Flash-Next style AWQ-only rotation basis & wide Q > H."""
+    h = 128
+    ckpt, _ = _make_dflash2_checkpoint(tmp_path / "df_qwen4", num_layers=2, h=h, inter=256)
+    # Widen Q heads so num_attention_heads * head_dim (16 * 16 = 256) > hidden_size (128),
+    # matching Qwen3.8-Flash-Next-DFlash2 (32 * 128 = 4096 > 2560).
+    cfg = json.loads((ckpt / "config.json").read_text())
+    cfg["num_attention_heads"] = 8
+    cfg["num_key_value_heads"] = 2
+    cfg["head_dim"] = 32  # 8 * 32 = 256 > h=128
+    cfg["num_target_layers"] = 48
+    cfg["dflash_config"]["target_layer_ids"] = [5, 15, 45]
+    (ckpt / "config.json").write_text(json.dumps(cfg, indent=2))
+    # Regenerate safetensors with q_proj [256, 128], o_proj [128, 256], q/k_norm [32], k/v_proj [64, 128].
+    rng = np.random.default_rng(99)
+    st_entries: dict[str, tuple[str, list[int], bytes]] = {}
+    with open(ckpt / "model.safetensors", "rb") as fh:
+        hdr_len = int.from_bytes(fh.read(8), "little")
+        hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+        body = fh.read()
+    for name, meta in hdr.items():
+        if name == "__metadata__":
+            continue
+        o0, o1 = meta["data_offsets"]
+        st_entries[name] = (meta["dtype"], list(meta["shape"]), body[o0:o1])
+    for l_i in range(2):
+        pfx = f"layers.{l_i}.self_attn."
+        for k_sub, shp in (
+            ("q_proj.weight", [256, h]),
+            ("k_proj.weight", [64, h]),
+            ("v_proj.weight", [64, h]),
+            ("o_proj.weight", [h, 256]),
+            ("q_norm.weight", [32]),
+            ("k_norm.weight", [32]),
+        ):
+            arr = rng.normal(0.0, 0.05, size=shp).astype(np.float32)
+            u16 = (arr.view(np.uint32) >> 16).astype(np.uint16)
+            st_entries[pfx + k_sub] = ("BF16", shp, u16.tobytes())
+    _write_safetensors(ckpt / "model.safetensors", st_entries)
+
+    tgt_dir = tmp_path / "Qwen3.8-Flash-Next-MIVFP4e-P3"
+    tgt_dir.mkdir(parents=True)
+    (tgt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_exp",
+                "text_config": {
+                    "hidden_size": h,
+                    "vocab_size": cfg["vocab_size"],
+                    "num_hidden_layers": 48,
+                    "hc_count": 4,
+                },
+            }
+        )
+    )
+    # AWQ-only miv_rotation_basis.safetensors (NO spinquant.r1!)
+    _write_safetensors(
+        tgt_dir / "miv_rotation_basis.safetensors",
+        {"awq.layer.0.moe_shared_mlp_down": ("F32", [64], np.ones(64, dtype="<f4").tobytes())},
+    )
+
+    insp = ma.inspect_source_checkpoint(ckpt, target_model_dir=tgt_dir)
+    assert insp["eligible"] is True
+    assert insp["graph_gate"]["target_compatible"] is True
+
+    tgt_cfg, r1_opt = ma.resolve_dflash2_target_model(tgt_dir)
+    assert tgt_cfg is not None
+    assert r1_opt is None
+
+    for dq in ("q8", "mivfp4"):
+        out_dir = tmp_path / f"df_out_{dq}"
+        src = ma.SafeTensorSource(ckpt, None)
+        try:
+            rep = ma.write_dflash2_artifact(
+                src,
+                out_dir,
+                "incoai/Qwen3.8-Flash-Next-DFlash2",
+                dflash2_quant=dq,
+                r1_f32=r1_opt,
+                target_config=tgt_cfg,
+                nax_pretile=True,
+                jobs=2,
+            )
+        finally:
+            src.close()
+        assert rep["spinquant_r1_applied"] is False
+        assert (out_dir / "model.miv").is_file()
+        assert (out_dir / "config.json").is_file()
+        assert (out_dir / "model_pack.json").is_file()
+        summary, _ = ma.read_artifact(out_dir, verify_payload=True)
+        assert summary["payload_verified"] is True

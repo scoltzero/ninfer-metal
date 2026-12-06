@@ -311,6 +311,113 @@ def test_metal_gauss_preserves_full_artifact(tmp_path, monkeypatch):
     assert report["metal_gaussian_fit"]["reference_fallbacks"] == 0
 
 
+def _write_dflash2_companion(
+    out_dir: Path,
+    *,
+    num_layers: int,
+    h: int,
+    inter: int,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    target_layer_ids: list[int],
+    num_target_layers: int,
+    vocab: int,
+    selector_rank: int,
+    sliding_window: int,
+    target_model_dir: Path | None = None,
+) -> None:
+    rng = np.random.default_rng(20261206 + h)
+    src = out_dir.parent / (out_dir.name + "_src")
+    src.mkdir(parents=True, exist_ok=True)
+    q = q_heads * head_dim
+    kv = kv_heads * head_dim
+    conv_group = 16
+    cfg = {
+        "architectures": ["DFlash2DraftModel"],
+        "model_type": "qwen3",
+        "is_causal": False,
+        "dtype": "bfloat16",
+        "hidden_size": h,
+        "intermediate_size": inter,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": q_heads,
+        "num_key_value_heads": kv_heads,
+        "head_dim": head_dim,
+        "vocab_size": vocab,
+        "max_position_embeddings": 262144,
+        "sliding_window": sliding_window,
+        "rms_norm_eps": 1e-6,
+        "layer_types": ["sliding_attention"] * num_layers,
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+        "dflash_config": {
+            "block_size": 8,
+            "conv_group_size": conv_group,
+            "conv_kernel_size": 2,
+            "mask_token_id": vocab - 1,
+            "selector_rank": selector_rank,
+            "selector_top_k": 16,
+            "target_layer_ids": target_layer_ids,
+        },
+        "num_target_layers": num_target_layers,
+    }
+    weights: dict[str, tuple[str, list[int], bytes]] = {}
+
+    def _w(name: str, shape: list[int], ones: bool = False) -> None:
+        arr = (
+            rng.uniform(0.9, 1.1, size=shape).astype(np.float32)
+            if ones
+            else rng.normal(0.0, 0.04, size=shape).astype(np.float32)
+        )
+        weights[name] = ("BF16", shape, ma._float32_to_bf16_u16(arr).tobytes())
+
+    _w("fc.weight", [h, len(target_layer_ids) * h])
+    _w("hidden_norm.weight", [h], ones=True)
+    _w("norm.weight", [h], ones=True)
+    _w("candidate_selector.hidden_projection.weight", [selector_rank, h])
+    _w("candidate_selector.predecessor_codebook", [vocab, selector_rank])
+    _w("candidate_selector.successor_codebook", [vocab, selector_rank])
+    for li in range(num_layers):
+        p = f"layers.{li}."
+        _w(p + "input_layernorm.weight", [h], ones=True)
+        _w(p + "post_attention_layernorm.weight", [h], ones=True)
+        _w(p + "self_attn.q_proj.weight", [q, h])
+        _w(p + "self_attn.k_proj.weight", [kv, h])
+        _w(p + "self_attn.v_proj.weight", [kv, h])
+        _w(p + "self_attn.q_norm.weight", [head_dim], ones=True)
+        _w(p + "self_attn.k_norm.weight", [head_dim], ones=True)
+        _w(p + "self_attn.o_proj.weight", [h, q])
+        _w(p + "mlp.gate_proj.weight", [inter, h])
+        _w(p + "mlp.up_proj.weight", [inter, h])
+        _w(p + "mlp.down_proj.weight", [h, inter])
+        _w(p + "attention_conv.base_kernel", [2, 2, h])
+        _w(p + "attention_conv.kernel_projection.weight", [4 * h // conv_group, h])
+        _w(p + "mlp_conv.base_kernel", [2, 2, h])
+        _w(p + "mlp_conv.kernel_projection.weight", [4 * h // conv_group, h])
+
+    _write_ckpt(src, cfg, weights)
+    (src / "REVISION").write_text("qwen4-dflash2-fixture\n", encoding="utf-8")
+    tgt_cfg, r1_opt = (
+        ma.resolve_dflash2_target_model(target_model_dir)
+        if target_model_dir is not None
+        else (None, None)
+    )
+    st_src = ma.SafeTensorSource(src, None)
+    try:
+        ma.write_dflash2_artifact(
+            st_src,
+            out_dir,
+            "incoai/Qwen3.8-Flash-Next-DFlash2",
+            dflash2_quant="q8",
+            r1_f32=r1_opt,
+            target_config=tgt_cfg,
+            nax_pretile=True,
+            jobs=2,
+        )
+    finally:
+        st_src.close()
+
+
 if __name__ == "__main__":
     dest = Path(sys.argv[1])
     source = fixture(dest / "source")
@@ -323,4 +430,39 @@ if __name__ == "__main__":
         jobs=1,
         fwht64=False,
         nax_pretile=False,
+    )
+    # 1) Companion DFlash2 Q8 pack aligned with `dest / "source"` (`h=128, vocab=128`)
+    #    for NativeBackend B=1/B=2 DFlash2 + embedded-MTP-skip end-to-end testing.
+    _write_dflash2_companion(
+        dest / "dflash2",
+        num_layers=1,
+        h=128,
+        inter=256,
+        q_heads=4,
+        kv_heads=1,
+        head_dim=64,
+        target_layer_ids=[0, 1],
+        num_target_layers=2,
+        vocab=128,
+        selector_rank=32,
+        sliding_window=256,
+        target_model_dir=dest / "source",
+    )
+    # 2) Exact `Qwen3.8-Flash-Next-DFlash2` geometry (`h=2560, inter=7680,
+    #    q_heads=32, kv_heads=8, head_dim=128 -> q_width=4096 > h,
+    #    target_layer_ids=[5,15,25,35,45] -> feature_dim=12800, conv_group=16,
+    #    selector_rank=256, sliding_window=2048`) in Q8 pre-tiled `pi64_quartet_v2`.
+    _write_dflash2_companion(
+        dest / "dflash2_2560",
+        num_layers=1,
+        h=2560,
+        inter=7680,
+        q_heads=32,
+        kv_heads=8,
+        head_dim=128,
+        target_layer_ids=[5, 15, 25, 35, 45],
+        num_target_layers=48,
+        vocab=256,
+        selector_rank=256,
+        sliding_window=2048,
     )

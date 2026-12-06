@@ -1333,16 +1333,30 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
     mlp(e, b, b.layer_index, false, {}, nullptr, std::nullopt, false, q4_w4a8,
         verify, q4_w4a4);
     pending = true;
+    // DFlash2 was trained on completed 0-based Qwen4 layer outputs averaged
+    // across all hyper-connection streams:
+    //   hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)
+    // Commit pending MLP residual into `hc_hidden` [T, streams, H] before
+    // capturing the 4-stream FP32->BF16 mean (eliminates 5 redundant final_hc
+    // mixes per step and matches DFlash2's exact training distribution).
+    // Dual-model Qwen4 geometry coverage:
+    // - Qwen4-35B-A3B:      h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA
+    // - Qwen3.8-Flash-Next: h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA (taps [5,15,25,35,45] -> 12800)
     for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
       if (feature_layers[tap] != b.layer_index)
         continue;
-      hc_read(e, final_norm, final_hc_down, final_hc_up, nullptr, pending,
-              q4_w4a8, &hc_in_up, &inj_slot);
-      pending = false;
-      auto &cap =
-          e.emit("qwen_forward", "omlx_m5_forward_capture",
-                 {.width = U64(t) * h}, {.width = 128}, {norm, features});
-      e.dynamic(cap, 2, words({t, h, U32(feature_layers.size()), tap}), 0);
+      if (pending) {
+        hc_write(e, hc_in_up, inj_slot);
+        hc_in_up = false;
+        inj_slot = 0u;
+        pending = false;
+      }
+      const Ref hc_tap_src = hc_in_up ? hc_up : hc_hidden;
+      auto &cap = e.emit("qwen_forward", "qwen4_capture_hc_stream_mean",
+                         {.width = U64(t) * h}, {.width = 128},
+                         {hc_tap_src, features});
+      e.dynamic(cap, 2,
+                words({t, h, streams, U32(feature_layers.size()), tap}), 0);
     }
   }
   if (trunk_only || skip_final_hc) {

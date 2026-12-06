@@ -2079,6 +2079,7 @@ def rotate_companion_dflash2_checkpoint(
     source_repo: str = "local/dflash2-r1",
     rotate_embed_tokens: bool = False,
     dflash2_quant: str = "bf16",
+    target_config: dict[str, Any] | None = None,
     nax_pretile: bool = True,
     jobs: int | None = None,
     resource_profile: str = "auto",
@@ -2108,6 +2109,7 @@ def rotate_companion_dflash2_checkpoint(
             source_repo,
             dflash2_quant=dflash2_quant,
             r1_f32=r1_f32,
+            target_config=target_config,
             rotate_embed_tokens=rotate_embed_tokens,
             nax_pretile=nax_pretile,
             jobs=jobs,
@@ -2117,22 +2119,12 @@ def rotate_companion_dflash2_checkpoint(
         )
         if emit_model_dir or art_out.name == "model.miv":
             out_dir = art_out.parent
-            (out_dir / "config.json").write_text(
-                json.dumps(src.config, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
-            (out_dir / "REVISION").write_text(src.revision + "\n", encoding="utf-8")
-            pack_meta = {
-                "schema": "ninfer-metal-model-pack-v1",
-                "provider_id": "io.ninfer.metal",
-                "engine_id": "m5rt",
-                "artifact": "model.miv",
-                "quant_format": f"dflash2_{dflash2_quant}",
-                "dflash2_quant": dflash2_quant,
-                "spinquant_r1_applied": r1_f32 is not None,
-                "effective_bpw": round(float(rep.get("effective_bpw", 16.0)), 2),
-            }
-            (out_dir / "model_pack.json").write_text(
-                json.dumps(pack_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            ma._write_dflash2_model_dir_sidecars(
+                src,
+                out_dir,
+                dflash2_quant=dflash2_quant,
+                r1_applied=(r1_f32 is not None),
+                effective_bpw=float(rep.get("effective_bpw", 16.0)),
             )
         rep = dict(rep)
         rep["output_path"] = str(out_target)
@@ -2846,6 +2838,7 @@ def quantize_to_mivfp4(
     dflash2_rotate_embed: bool = False,
     dflash2_quant: str = "bf16",
     rotation_basis: Path | str | None = None,
+    target_model_dir: Path | str | None = None,
     fwht64: bool | None = None,
     fwht64_o_proj: bool = True,
     fwht64_gdn_out: bool = False,
@@ -2900,7 +2893,7 @@ def quantize_to_mivfp4(
 
     cls = classify_mivfp4_source(src_dir)
     if cls.kind == "dflash2":
-        r1_f32 = ma.load_r1_from_rotation_basis(rotation_basis) if rotation_basis is not None else None
+        target_cfg, r1_f32 = ma.resolve_dflash2_target_model(target_model_dir, rotation_basis)
         return rotate_companion_dflash2_checkpoint(
             src_dir,
             out_target,
@@ -2908,6 +2901,7 @@ def quantize_to_mivfp4(
             source_repo=source_repo,
             rotate_embed_tokens=dflash2_rotate_embed,
             dflash2_quant=dflash2_quant,
+            target_config=target_cfg,
             nax_pretile=nax_pretile,
             jobs=jobs,
             resource_profile=resource_profile,
@@ -5473,6 +5467,14 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help="optional SpinQuant miv_rotation_basis.safetensors (or target model dir) for standalone DFlash2 conversion",
     )
     p.add_argument(
+        "--target-model-dir",
+        "--target-model",
+        dest="target_model_dir",
+        type=Path,
+        default=None,
+        help="optional target model directory for standalone DFlash2 compatibility validation and automatic SpinQuant R_1 basis resolution",
+    )
+    p.add_argument(
         "--fwht64",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -5588,6 +5590,7 @@ def main() -> None:
         dflash2_rotate_embed=bool(args.dflash2_rotate_embed),
         dflash2_quant=str(args.dflash2_quant),
         rotation_basis=args.rotation_basis,
+        target_model_dir=args.target_model_dir,
         fwht64=args.fwht64,
         fwht64_o_proj=bool(args.fwht64_o_proj),
         fwht64_gdn_out=bool(args.fwht64_gdn_out),

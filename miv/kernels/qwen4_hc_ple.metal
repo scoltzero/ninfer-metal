@@ -136,6 +136,51 @@ kernel void qwen4_inject_out(device const bfloat *src,
                   float(bfloat(g * float(branch[t * p.h + i % p.h]))));
 }
 
+// DFlash2 auxiliary feature capture for completed 0-based Qwen4 hyper-connection
+// layers (`hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)`):
+// averages `hc_hidden` [tokens, streams, hidden] over `streams` in FP32 and
+// writes into `features` [tokens, taps, hidden] slice `tap` (0 B SRAM, 0 B spill).
+// Dual-model Qwen4 HC geometry coverage:
+// - Qwen4-35B-A3B:      h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA -> [T, 4, 2048] -> [T, 2048]
+// - Qwen3.8-Flash-Next: h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA -> [T, 4, 2560] -> [T, 2560] (5 taps = 12800)
+struct HcCaptureMeanParams {
+  uint tokens;
+  uint hidden;
+  uint streams;
+  uint taps;
+  uint tap;
+};
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_capture_hc_stream_mean(
+    device const bfloat *hc_hidden [[buffer(0)]],
+    device bfloat *features [[buffer(1)]],
+    constant HcCaptureMeanParams &p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+  const ulong total = ulong(p.tokens) * p.hidden;
+  if (ulong(i) >= total || p.streams == 0u)
+    return;
+  const uint row = i / p.hidden;
+  const uint col = i % p.hidden;
+  const ulong base = ulong(row) * p.streams * p.hidden + col;
+  float mean = 0.0f;
+  if (p.streams == 4u) {
+#pragma clang fp contract(off)
+    const float s0 = float(hc_hidden[base]);
+    const float s1 = float(hc_hidden[base + ulong(p.hidden)]);
+    const float s2 = float(hc_hidden[base + 2ul * ulong(p.hidden)]);
+    const float s3 = float(hc_hidden[base + 3ul * ulong(p.hidden)]);
+    mean = (((s0 + s1) + s2) + s3) * 0.25f;
+  } else {
+    float sum = 0.0f;
+    for (uint s = 0u; s < p.streams; ++s) {
+      sum += float(hc_hidden[base + ulong(s) * p.hidden]);
+    }
+    mean = sum / float(p.streams);
+  }
+  features[(ulong(row) * p.taps + p.tap) * p.hidden + col] = bfloat(mean);
+}
+
 struct PleLookupParams {
   uint rows, heads, width, bits;
   ulong begin, end;

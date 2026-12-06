@@ -12104,17 +12104,26 @@ public:
           /*input_is_a4=*/false);
       pending = true;
 
+      // Completed 0-based layer 4-stream HC mean capture for DFlash2 across
+      // packed batch rows (`hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)`).
+      // Dual-model Qwen4 geometry coverage:
+      // - Qwen4-35B-A3B:      h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA
+      // - Qwen3.8-Flash-Next: h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA (taps [5,15,25,35,45] -> 12800)
       for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
         if (feature_layers[tap] != b.layer_index)
           continue;
-        hc_read(e, final_norm, final_hc_down, final_hc_up, nullptr, pending,
-                /*use_w4a8=*/false, &hc_in_up, &inj_slot, total_m);
-        pending = false;
-        auto &cap = e.emit("qwen_forward", "omlx_m5_forward_capture",
+        if (pending) {
+          hc_write(e, hc_in_up, inj_slot, total_m);
+          hc_in_up = false;
+          inj_slot = 0u;
+          pending = false;
+        }
+        const Ref hc_tap_src = hc_in_up ? hc_up : hc_hidden;
+        auto &cap = e.emit("qwen_forward", "qwen4_capture_hc_stream_mean",
                            {.width = U64(total_m) * h}, {.width = 128},
-                           {norm, features});
+                           {hc_tap_src, features});
         e.dynamic(cap, 2,
-                  words({total_m, h, U32(feature_layers.size()), tap}));
+                  words({total_m, h, streams, U32(feature_layers.size()), tap}));
       }
     }
 
