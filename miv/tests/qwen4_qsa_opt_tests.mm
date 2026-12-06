@@ -3584,6 +3584,8 @@ void test_qsa_longctx_1m_ring_and_kv_accel(MetalEnv &m) {
                               @"qwen4_index_bt_multi_fused_kv_accel_yarn");
   auto p_prep_kv = m.pipe_icb("omlx_m5_qwen_forward.metallib",
                               @"qwen4_index_prep_kv_accel");
+  auto p_sc_kv = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                            @"qwen4_index_scores_kv_accel");
   auto p_ss_kv = m.pipe_icb("omlx_m5_qwen_forward.metallib",
                             @"qwen4_index_scores_select_kv_accel");
   auto p_sel_kv = m.pipe_icb("omlx_m5_qwen_forward.metallib",
@@ -3619,6 +3621,7 @@ void test_qsa_longctx_1m_ring_and_kv_accel(MetalEnv &m) {
   check_kv_pso("qwen4_index_bt_multi_fused_kv_accel", p_bt_kv, 256u);
   check_kv_pso("qwen4_index_bt_multi_fused_kv_accel_yarn", p_bt_kv_y, 256u);
   check_kv_pso("qwen4_index_prep_kv_accel", p_prep_kv, 32u);
+  check_kv_pso("qwen4_index_scores_kv_accel", p_sc_kv, 256u);
   check_kv_pso("qwen4_index_scores_select_kv_accel", p_ss_kv, 256u);
   check_kv_pso("qwen4_index_select_kv_accel", p_sel_kv, 256u);
 
@@ -3871,6 +3874,58 @@ void test_qsa_longctx_1m_ring_and_kv_accel(MetalEnv &m) {
     require(std::memcmp(ps_nax.contents, expected_page_max.data(),
                         ACTIVE_LP * 4) == 0,
             "qwen4_index_select_kv_accel page_scores != 16-block max");
+
+    // Verify sequential 3-dispatch `prep_kv_accel -> scores_kv_accel -> select_kv_accel`
+    // (cross-Die race-free production path without done_buf):
+    auto raw_seq_kv = m.buf(size_t(RAW_RING) * D * 2);
+    auto pool_seq_kv = m.buf(size_t(MAX_B) * D * 2);
+    std::memcpy(raw_seq_kv.contents, raw_kv.contents, raw_seq_kv.length);
+    std::memcpy(pool_seq_kv.contents, pool_kv.contents, pool_seq_kv.length);
+    auto q_seq_kv = m.buf(NH * D * 2);
+    auto sc_seq_kv = m.buf(size_t(MAX_B) * 4);
+    auto sel_seq_kv = m.buf(TOPK * 4);
+    auto ps_seq_kv = m.buf(MAX_LP * 4);
+    std::memset(ps_seq_kv.contents, 0, ps_seq_kv.length);
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_prep_kv];
+      [enc setBuffer:qk offset:0 atIndex:0];
+      [enc setBuffer:q_nw offset:0 atIndex:1];
+      [enc setBuffer:k_nw offset:0 atIndex:2];
+      [enc setBuffer:raw_seq_kv offset:0 atIndex:3];
+      [enc setBuffer:pool_seq_kv offset:0 atIndex:4];
+      [enc setBuffer:q_seq_kv offset:0 atIndex:5];
+      [enc setBuffer:pages_buf offset:0 atIndex:6];
+      [enc setBytes:ip1.data() length:sizeof(ip1) atIndex:7];
+      [enc setBytes:kv_cfg.data() length:sizeof(kv_cfg) atIndex:8];
+      [enc dispatchThreads:MTLSizeMake(32, NH + 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      [enc setComputePipelineState:p_sc_kv];
+      [enc setBuffer:q_seq_kv offset:0 atIndex:0];
+      [enc setBuffer:pool_seq_kv offset:0 atIndex:1];
+      [enc setBuffer:sc_seq_kv offset:0 atIndex:2];
+      [enc setBytes:ip1.data() length:sizeof(ip1) atIndex:3];
+      [enc setBytes:kv_cfg.data() length:sizeof(kv_cfg) atIndex:4];
+      [enc dispatchThreads:MTLSizeMake(32 * 256, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      [enc setComputePipelineState:p_sel_kv];
+      [enc setBuffer:sc_seq_kv offset:0 atIndex:0];
+      [enc setBuffer:sel_seq_kv offset:0 atIndex:1];
+      [enc setBuffer:pages_buf offset:0 atIndex:2];
+      [enc setBuffer:ps_seq_kv offset:0 atIndex:3];
+      [enc setBytes:ip1.data() length:sizeof(ip1) atIndex:4];
+      [enc setBytes:kv_cfg.data() length:sizeof(kv_cfg) atIndex:5];
+      [enc dispatchThreads:MTLSizeMake(256, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+    require(std::memcmp(sel_seq_kv.contents, expected_sel.data(), TOPK * 4) == 0,
+            "3-dispatch qwen4_index_scores_kv_accel+select selected != masked CPU ref");
+    require(std::memcmp(ps_seq_kv.contents, expected_page_max.data(),
+                        ACTIVE_LP * 4) == 0,
+            "3-dispatch qwen4_index_scores_kv_accel page_scores != 16-block max");
 
     // Verify T=4 `qwen4_index_bt_multi_fused_kv_accel` never selects evicted pages!
     constexpr uint32_t START_BT = CNT * RATIO - 4u;
@@ -4243,9 +4298,11 @@ void test_qsa_sparse_4k_16k_reference_parity(MetalEnv &m) {
   auto p_prefill = m.pipe("omlx_m5_qwen_forward.metallib",
                           @"qwen4_sparse_attention_prefill_bf16_hd256");
   auto p_sp_part = m.pipe("omlx_m5_qwen_forward.metallib",
-                          @"qwen4_sparse_attention_split_partial_bf16_hd256");
+                          @"qwen4_sparse_attention_split_partial_bf16_f32_hd256");
   auto p_sp_merge = m.pipe("omlx_m5_qwen_forward.metallib",
-                           @"qwen4_sparse_attention_split_merge_hd256");
+                           @"qwen4_sparse_attention_split_merge_f32_hd256");
+  auto p_sp_merge_half = m.pipe("omlx_m5_qwen_forward.metallib",
+                                @"qwen4_sparse_attention_split_merge_hd256");
   auto p_sp_fused = m.pipe("omlx_m5_qwen_forward.metallib",
                            @"qwen4_sparse_attention_split_fused_bf16_hd256");
   auto p_mma_part =
@@ -4559,6 +4616,7 @@ void test_qsa_sparse_4k_16k_reference_parity(MetalEnv &m) {
     auto out_mma = m.buf(QH * HD * 2);
     auto pm = m.buf(QH * SPLITS * 4), ps = m.buf(QH * SPLITS * 4);
     auto po = m.buf(QH * SPLITS * HD * 2), sdone = m.buf(64);
+    auto po_f32 = m.buf(QH * SPLITS * HD * 4);
     auto sel_t1 = m.buf(TOPK * 4), idx_done = m.buf(64);
     const size_t q_last_off = size_t(last_r) * QH * HD * 2u * 2u;
     const size_t sel_last_off = size_t(last_r) * TOPK * 4u;
@@ -4602,7 +4660,7 @@ void test_qsa_sparse_4k_16k_reference_parity(MetalEnv &m) {
       [enc setBuffer:vc offset:0 atIndex:2];
       [enc setBuffer:pm offset:0 atIndex:3];
       [enc setBuffer:ps offset:0 atIndex:4];
-      [enc setBuffer:po offset:0 atIndex:5];
+      [enc setBuffer:po_f32 offset:0 atIndex:5];
       [enc setBuffer:page_buf offset:0 atIndex:6];
       [enc setBuffer:sel_gpu offset:sel_last_off atIndex:7];
       [enc setBytes:attn_t1.data() length:sizeof(attn_t1) atIndex:8];
@@ -4615,7 +4673,7 @@ void test_qsa_sparse_4k_16k_reference_parity(MetalEnv &m) {
       [enc setBuffer:q_ch offset:q_last_off + HD * 2u atIndex:0];
       [enc setBuffer:pm offset:0 atIndex:1];
       [enc setBuffer:ps offset:0 atIndex:2];
-      [enc setBuffer:po offset:0 atIndex:3];
+      [enc setBuffer:po_f32 offset:0 atIndex:3];
       [enc setBuffer:out_sp_2p offset:0 atIndex:4];
       [enc setBytes:attn_t1.data() length:sizeof(attn_t1) atIndex:5];
       [enc setBytes:qsa_sp_c.data() length:sizeof(qsa_sp_c) atIndex:6];
@@ -4659,7 +4717,7 @@ void test_qsa_sparse_4k_16k_reference_parity(MetalEnv &m) {
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        [enc setComputePipelineState:p_sp_merge];
+        [enc setComputePipelineState:p_sp_merge_half];
         [enc setBuffer:q_ch offset:q_last_off + HD * 2u atIndex:0];
         [enc setBuffer:pm offset:0 atIndex:1];
         [enc setBuffer:ps offset:0 atIndex:2];
@@ -4839,6 +4897,9 @@ void test_qsa_sparse_4k_16k_reference_parity(MetalEnv &m) {
       require(cos_2p >= 0.999 && cos_1p >= 0.999 && cos_mma >= 0.999,
               std::string(tc.label) + " Split-KV cosine < 0.999");
     } else {
+      require(cosine_sim(static_cast<const uint16_t *>(out_sp_2p.contents),
+                         cpu_last, QH * HD) >= 0.999,
+              "FP32 Split-KV must preserve the HDR BF16 values, not just stay finite");
       // Verify Split-KV partial clamp keeps extreme >65504 BF16 V 100% finite!
       for (uint32_t i = 0; i < QH * HD; ++i) {
         require(std::isfinite(bf16_to_float(

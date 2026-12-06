@@ -262,11 +262,15 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
              sv == "ON";
     }();
     const bool bf16_two_pass =
-        exact_attention && !affine4_kv && strict_two_pass_attn;
+        !c.is_qwen4_exp && exact_attention && !affine4_kv &&
+        strict_two_pass_attn;
     const U64 raw_splits = (effective_kv_tokens + 511ULL) / 512ULL;
-    const U64 max_splits =
+    U64 max_splits =
         (!affine4_kv && !bf16_two_pass) ? std::min<U64>(256ULL, raw_splits)
                                         : raw_splits;
+    if (c.is_qwen4_exp && !affine4_kv && effective_kv_tokens > 4ULL) {
+      max_splits = std::max<U64>(max_splits, 8ULL);
+    }
     const U64 split_rows = speculative ? 32ULL : 8ULL;
     const U64 records =
         multiply(multiply(split_rows, positive(c.num_attention_heads)),

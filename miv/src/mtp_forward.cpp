@@ -1323,8 +1323,11 @@ QwenForwardMemoryPlan plan_mtp_forward_memory(const QwenModelConfig &c,
     const U32 kvh_u = U32(c.num_key_value_heads);
     const U32 hd_u = U32(c.head_dim);
     const U32 aff4_splits = (eff_kv_tokens + 511U) / 512U;
-    const U32 bf16_splits =
+    U32 bf16_splits =
         exact_attention_split_count(eff_kv_tokens, eff_kv_tokens, 32U);
+    if (c.is_qwen4_exp && !affine4_kv && eff_kv_tokens > 4U) {
+      bf16_splits = std::max<U32>(bf16_splits, 8U);
+    }
     const U32 max_splits = std::max(aff4_splits, bf16_splits);
     const U64 split_meta_bytes =
         mul(mul(mul(kMaxMtpSplitRows, qh_u), max_splits), 4U);
@@ -3307,24 +3310,13 @@ public:
         emit_linear(e, q4_weights.at("index_qk_proj"), get("norm"),
                     idx_qk_ref, (nh + 1) * d, h, fixed);
       }
-      Ref idx_done{};
-      if (nh == 4U && d == 128U && sp.mtp_idx_done_buf_.buffer != nullptr &&
-          std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") == nullptr) {
-        if (rows == 1U && !dynamic_rows) {
-          idx_done = sp.mtp_idx_done_buf_;
-        } else if (rows >= 2U && rows <= 8U &&
-                   sp.mtp_idx_done_buf_.bytes >= U64(rows) * 128ULL &&
-                   !qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
-          idx_done = sp.mtp_idx_done_buf_;
-        }
-      }
       patches.index_offset = emit_qwen4_index(
           e, config, sp.max_context, rows, idx_qk_ref, sp.get("idx_raw"),
           sp.get("idx_pool"), direct(q4_weights.at("q_layernorm"), d),
           direct(q4_weights.at("k_layernorm"), d), sp.get("idx_q"),
           sp.get("idx_scores"), sp.get("idx_sel"),
           dynamic_rows ? std::optional<U32>{0} : std::nullopt, std::nullopt,
-          sp.rope_yarn_enabled ? sp.rope_yarn_table_ref : Ref{}, idx_done,
+          sp.rope_yarn_enabled ? sp.rope_yarn_table_ref : Ref{}, Ref{},
           q4_logical_table ? table_ref : Ref{});
       if (!fuse_q4_qk_kv) {
         if (q4_planar_affine) {
@@ -4811,7 +4803,6 @@ public:
 
     const U32 rotary_dim = resolve_model_rotary_dim(config);
     const U32 d = U32(config.indexer_head_dim);
-    const U32 nh = U32(config.indexer_n_heads);
     const U32 ratio = U32(config.indexer_compress_ratio);
     const U32 topk = U32(config.indexer_budget / config.indexer_compress_ratio);
 
@@ -4938,28 +4929,17 @@ public:
     }
 
     // Wave A.2: Concurrent per-slot QSA Indexer (slot-owned 64-tok idx_raw ring,
-    // idx_pool, idx_q/scores/sel, and mtp_idx_done_buf_ -> 0 cross-slot hazards).
+    // idx_pool, idx_q/scores/sel -> 0 cross-slot hazards).
     for (U32 b = 0U; b < B; ++b) {
       e.clear_dynamic_parameter_cache();
       const auto &sp = *skey.slots[b];
       const auto &m = metas[b];
-      Ref idx_done{};
-      if (nh == 4U && d == 128U && sp.mtp_idx_done_buf_.buffer != nullptr &&
-          std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") == nullptr) {
-        if (rows == 1U) {
-          idx_done = sp.mtp_idx_done_buf_;
-        } else if (rows >= 2U && rows <= 8U &&
-                   sp.mtp_idx_done_buf_.bytes >= U64(rows) * 128ULL &&
-                   !qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
-          idx_done = sp.mtp_idx_done_buf_;
-        }
-      }
       out_patches[b].index_offset = emit_qwen4_index(
           e, config, sp.max_context, rows, slot_idx_qks[b], sp.get("idx_raw"),
           sp.get("idx_pool"), direct(q4_weights.at("q_layernorm"), d),
           direct(q4_weights.at("k_layernorm"), d), sp.get("idx_q"),
           sp.get("idx_scores"), sp.get("idx_sel"), std::nullopt, std::nullopt,
-          m.use_yarn ? sp.rope_yarn_table_ref : Ref{}, idx_done,
+          m.use_yarn ? sp.rope_yarn_table_ref : Ref{}, Ref{},
           m.q4_logical_table ? m.table_ref : Ref{});
     }
 
@@ -5003,6 +4983,12 @@ public:
 
     // Wave B: Concurrent per-slot QSA Sparse Attention (1 barrier before b == 0;
     // 0 inter-slot barriers across b = 0..B-1 via slot-owned split_* & split_done).
+    struct PendingMtpMerge {
+      U32 b = 0U;
+      U32 kv_mode = 0U;
+      U32 splits = 0U;
+    };
+    std::vector<PendingMtpMerge> pending_merges;
     for (U32 b = 0U; b < B; ++b) {
       e.clear_dynamic_parameter_cache();
       const auto &sp = *skey.slots[b];
@@ -5019,9 +5005,9 @@ public:
         const bool disable_gqa12_mma =
             qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA");
         const U32 mma_base_tgs = rows * kvh * tgs_per_kv;
-        if (!disable_gqa12_mma && rows == 1U && gqa >= 6U && gqa <= 12U &&
-            ratio == 4U && mma_base_tgs <= 128U && has_mtp_split &&
-            sp.mtp_split_done_buf_.buffer != nullptr &&
+        if (m.q4_kv_mode != 0U && !disable_gqa12_mma && rows == 1U &&
+            gqa >= 6U && gqa <= 12U && ratio == 4U && mma_base_tgs <= 128U &&
+            has_mtp_split && sp.mtp_split_done_buf_.buffer != nullptr &&
             sp.mtp_split_done_buf_.bytes >= U64(mma_base_tgs) * 4ULL) {
           const U64 meta_unit = U64(rows) * U64(qh) * 4ULL;
           const U64 out_unit = U64(rows) * U64(qh) * 256ULL * 2ULL;
@@ -5065,7 +5051,7 @@ public:
         const U32 fused_tgs_per_kv = (gqa + 2U) / 3U;
         const U32 fused_base_tgs = rows * kvh * fused_tgs_per_kv;
         U32 fused_splits = 0U;
-        if (rows <= 8U && has_mtp_split &&
+        if (m.q4_kv_mode != 0U && rows <= 8U && has_mtp_split &&
             sp.mtp_split_done_buf_.buffer != nullptr &&
             sp.mtp_split_done_buf_.bytes >= U64(fused_base_tgs) * 4ULL &&
             fused_base_tgs <= 128U) {
@@ -5107,8 +5093,51 @@ public:
           continue;
         }
         const U32 tgs_per_tok = kvh * tgs_per_kv;
+        const U64 base_tgs = U64(rows) * U64(tgs_per_tok);
         const U32 num_sg = std::min<U32>(4U, (std::min<U32>(12U, gqa) + 2U) / 3U);
         const U32 tg_threads = std::max<U32>(1U, num_sg) * 32U;
+        U32 qsa_splits = 1U;
+        if (rows <= 8U && base_tgs < 64ULL && has_mtp_split) {
+          const U64 meta_unit = U64(rows) * U64(qh) * 4ULL;
+          const U64 out_unit =
+              U64(rows) * U64(qh) * 256ULL * (m.q4_kv_mode == 0U ? 4ULL : 2ULL);
+          const U64 max_meta =
+              std::min(sp.get("mtp_split_max").bytes,
+                       sp.get("mtp_split_sum").bytes) /
+              meta_unit;
+          const U64 max_out = sp.get("mtp_split_out").bytes / out_unit;
+          const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
+          const U32 total_target_tgs = std::max<U32>(64U, gpu_cores);
+          const U32 slot_target_tgs =
+              std::max<U32>(16U, total_target_tgs / std::max<U32>(1U, B));
+          const U32 target_splits =
+              U32((U64(slot_target_tgs) + base_tgs - 1ULL) / base_tgs);
+          qsa_splits =
+              std::min({target_splits, max_fit, std::max<U32>(1U, topk)});
+        }
+        if (qsa_splits >= 2U) {
+          const char *partial_fn =
+              (m.q4_kv_mode == 2U)
+                  ? "qwen4_sparse_attention_split_partial_affine4_planar_hd256"
+                  : (m.q4_kv_mode == 1U)
+                        ? "qwen4_sparse_attention_split_partial_affine4_legacy_hd256"
+                        : "qwen4_sparse_attention_split_partial_bf16_f32_hd256";
+          auto &partial = e.emit(
+              "qwen_forward", partial_fn,
+              {.width = U64(qsa_splits) * U64(tg_threads), .height = base_tgs},
+              {.width = tg_threads},
+              {slot_qs[b], sp.get("mtp_cache_key"), sp.get("mtp_cache_value"),
+               sp.get("mtp_split_max"), sp.get("mtp_split_sum"),
+               sp.get("mtp_split_out"), m.table_ref, sp.get("idx_sel")},
+              (b == 0U));
+          mtp_push_unique(out_patches[b].attn_param_offsets,
+                          e.dynamic(partial, 8, m.attn_params));
+          e.constant(partial, 9,
+                     words({ratio, topk, m.q4_kv_mode, qsa_splits}));
+          pending_merges.push_back(
+              PendingMtpMerge{b, m.q4_kv_mode, qsa_splits});
+          continue;
+        }
         const char *prefill_fn =
             (m.q4_kv_mode == 2U)
                 ? "qwen4_sparse_attention_prefill_affine4_planar_hd256"
@@ -5117,7 +5146,7 @@ public:
                       : "qwen4_sparse_attention_prefill_bf16_hd256";
         auto &att = e.emit(
             "qwen_forward", prefill_fn,
-            {.width = tg_threads, .height = U64(rows) * U64(tgs_per_tok)},
+            {.width = tg_threads, .height = base_tgs},
             {.width = tg_threads},
             {slot_qs[b], gate_ref, sp.get("mtp_cache_key"),
              sp.get("mtp_cache_value"), slot_mixers[b], m.table_ref,
@@ -5145,6 +5174,26 @@ public:
       mtp_push_unique(out_patches[b].attn_param_offsets,
                       e.dynamic(att, 7, m.attn_params));
       e.constant(att, 8, words({ratio, topk, m.q4_kv_mode, 0U}));
+    }
+    const U32 qh = U32(config.num_attention_heads);
+    for (std::size_t m_idx = 0; m_idx < pending_merges.size(); ++m_idx) {
+      e.clear_dynamic_parameter_cache();
+      const auto &pm = pending_merges[m_idx];
+      const auto &sp = *skey.slots[pm.b];
+      const auto &m = metas[pm.b];
+      const Ref gate_ref = sub(slot_qs[pm.b], U64(config.head_dim) * 2U);
+      const char *merge_fn =
+          (pm.kv_mode == 0U) ? "qwen4_sparse_attention_split_merge_f32_hd256"
+                             : "qwen4_sparse_attention_split_merge_hd256";
+      auto &merge = e.emit(
+          "qwen_forward", merge_fn,
+          {.width = 128U, .height = U64(rows) * U64(qh)}, {.width = 128U},
+          {gate_ref, sp.get("mtp_split_max"), sp.get("mtp_split_sum"),
+           sp.get("mtp_split_out"), slot_mixers[pm.b]},
+          (m_idx == 0U));
+      mtp_push_unique(out_patches[pm.b].attn_param_offsets,
+                      e.dynamic(merge, 5, m.attn_params));
+      e.constant(merge, 6, words({ratio, topk, pm.kv_mode, pm.splits}));
     }
     return out_patches;
   }

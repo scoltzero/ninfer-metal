@@ -7167,17 +7167,6 @@ public:
     if (!sb.index_raw.buffer)
       return;
     const U32 t = e.profile.capacity, d = config.indexer_head_dim;
-    Ref idx_done{};
-    if (config.indexer_n_heads == 4 && d == 128 &&
-        std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") == nullptr) {
-      if (t == 1U) {
-        idx_done = ensure_slot_qsa_index_done_buf();
-      } else if (t >= 2U && t <= 8U &&
-                 !detail::forward::env_flag_enabled(
-                     "OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
-        idx_done = ensure_slot_qsa_index_bt_done_buf();
-      }
-    }
     const bool use_logical_qsa_pages =
         config.is_qwen4_exp && kv_accel_decoupled_ && so.page_pool != nullptr &&
         so.page_pool->has_logical_table();
@@ -7197,7 +7186,7 @@ public:
                      direct(b.get("index_k_layernorm"), d), index_query,
                      index_scores, index_selected, 0, 1,
                      rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{},
-                     idx_done, qsa_pages_ref, page_scores_ref, 64U,
+                     Ref{}, qsa_pages_ref, page_scores_ref, 64U,
                      use_route_b_nax);
   }
 
@@ -11462,18 +11451,6 @@ public:
                 ((skey.slot_kv_accel_mask >> b_idx) & 1U) != 0U &&
                 sp.page_pool != nullptr && sp.page_pool->has_logical_table();
 
-            Ref idx_done{};
-            if (idx_nh == 4U && idx_d == 128U &&
-                std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") == nullptr) {
-              if (w_b == 1U) {
-                idx_done = sp.ensure_slot_qsa_index_done_buf();
-              } else if (w_b >= 2U && w_b <= 8U &&
-                         !detail::forward::env_flag_enabled(
-                             "OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
-                idx_done = sp.ensure_slot_qsa_index_bt_done_buf();
-              }
-            }
-
             e.profile.context_envelope =
                 (skey.qsa_context_env > 0U)
                     ? std::min(skey.qsa_context_env, sp.max_context)
@@ -11484,7 +11461,7 @@ public:
                 row_slice_ref(index_qk, r_off, w_b, idx_qk_cols), sb.index_raw,
                 sb.index_pooled, idx_qn, idx_kn, sp.index_query,
                 sp.index_scores, sp.index_selected, std::nullopt, std::nullopt,
-                slot_use_yarn ? sp.rope_yarn_table_ref_ : Ref{}, idx_done,
+                slot_use_yarn ? sp.rope_yarn_table_ref_ : Ref{}, Ref{},
                 use_logical_qsa_pages ? qsa_setups[b_idx].qsa_table_ref : Ref{},
                 use_logical_qsa_pages ? sp.kv_page_scores_ : Ref{}, 64U, false);
             push_pos_patch(U32(b_idx), idx_off, 1U,
@@ -11573,9 +11550,9 @@ public:
             }
 
             const U32 mma_base_tgs = w_b * kvh * tgs_per_kv;
-            if (!disable_gqa12_mma && gqa12_tok_ok && gqa >= 6U && gqa <= 12U &&
-                ratio == 4U && mma_base_tgs <= 128U &&
-                sp.split_max.buffer != nullptr &&
+            if (kv_mode != 0U && !disable_gqa12_mma && gqa12_tok_ok &&
+                gqa >= 6U && gqa <= 12U && ratio == 4U &&
+                mma_base_tgs <= 128U && sp.split_max.buffer != nullptr &&
                 sp.split_sum.buffer != nullptr &&
                 sp.split_output.buffer != nullptr) {
               const U64 meta_unit = U64(w_b) * U64(qh) * 4ULL;
@@ -11656,7 +11633,8 @@ public:
 
             const U32 fused_tgs_per_kv = (gqa + 2U) / 3U;
             const U32 fused_base_tgs = w_b * kvh * fused_tgs_per_kv;
-            if (fused_base_tgs <= 128U && sp.split_max.buffer != nullptr &&
+            if (kv_mode != 0U && fused_base_tgs <= 128U &&
+                sp.split_max.buffer != nullptr &&
                 sp.split_sum.buffer != nullptr &&
                 sp.split_output.buffer != nullptr) {
               const Ref sdone = sp.ensure_slot_qsa_split_done_buf();
@@ -11715,6 +11693,62 @@ public:
             const U32 num_sg =
                 std::min<U32>(4U, (std::min<U32>(12U, gqa) + 2U) / 3U);
             const U32 tg_threads = std::max<U32>(1U, num_sg) * 32U;
+            const U64 base_tgs = U64(w_b) * U64(kvh * tgs_per_kv);
+            U32 qsa_splits = 1U;
+            if (base_tgs < 64ULL && sp.split_max.buffer != nullptr &&
+                sp.split_sum.buffer != nullptr &&
+                sp.split_output.buffer != nullptr) {
+              const U64 meta_unit = U64(w_b) * U64(qh) * 4ULL;
+              const U64 out_unit =
+                  U64(w_b) * U64(qh) * 256ULL * (kv_mode == 0U ? 4ULL : 2ULL);
+              const U64 max_meta =
+                  std::min(sp.split_max.bytes, sp.split_sum.bytes) / meta_unit;
+              const U64 max_out = sp.split_output.bytes / out_unit;
+              const U32 max_fit =
+                  U32(std::min<U64>({max_meta, max_out, 64ULL}));
+              const U32 total_target_tgs =
+                  std::max<U32>(64U, silicon_tuning.gpu_cores);
+              const U32 slot_target_tgs = std::max<U32>(
+                  16U, total_target_tgs / std::max<U32>(1U, U32(B)));
+              const U32 target_splits =
+                  U32((U64(slot_target_tgs) + base_tgs - 1ULL) / base_tgs);
+              const U32 max_ctx_blocks =
+                  (slot_env > 0U)
+                      ? std::min<U32>(topk,
+                                      std::max<U32>(1U, slot_env / ratio))
+                      : topk;
+              qsa_splits = std::min(
+                  {target_splits, max_fit, std::max<U32>(1U, max_ctx_blocks)});
+            }
+            if (qsa_splits >= 2U) {
+              const char *partial_fn =
+                  (kv_mode == 2U)
+                      ? "qwen4_sparse_attention_split_partial_affine4_planar_hd256"
+                      : (kv_mode == 1U)
+                            ? "qwen4_sparse_attention_split_partial_affine4_legacy_hd256"
+                            : "qwen4_sparse_attention_split_partial_bf16_f32_hd256";
+              auto &partial = e.emit(
+                  "qwen_forward", partial_fn,
+                  {.width = U64(qsa_splits) * U64(tg_threads),
+                   .height = base_tgs},
+                  {.width = tg_threads},
+                  {su.q_s, sb.state0, sb.state1, sp.split_max, sp.split_sum,
+                   sp.split_output, su.qsa_table_ref, sel_ref},
+                  first_wave_b1);
+              first_wave_b1 = false;
+              const U64 off_p = e.dynamic(partial, 8, su.attn_params);
+              e.constant(partial, 9, words({ratio, topk, kv_mode, qsa_splits}));
+              push_pos_patch(U32(b_idx), off_p, 4U, su.qsa_pos_kind);
+              pending_merges.push_back(
+                  PendingMerge{U32(b_idx), w_b, kv_mode, qsa_splits});
+              e.profile.attention_kernel = partial_fn;
+              e.profile.attention_merge_kernel =
+                  (kv_mode == 0U)
+                      ? "qwen4_sparse_attention_split_merge_f32_hd256"
+                      : "qwen4_sparse_attention_split_merge_hd256";
+              continue;
+            }
+
             const char *prefill_fn =
                 (kv_mode == 2U)
                     ? "qwen4_sparse_attention_prefill_affine4_planar_hd256"
@@ -11723,8 +11757,7 @@ public:
                           : "qwen4_sparse_attention_prefill_bf16_hd256";
             auto &att = e.emit(
                 "qwen_forward", prefill_fn,
-                {.width = tg_threads,
-                 .height = U64(w_b) * U64(kvh * tgs_per_kv)},
+                {.width = tg_threads, .height = base_tgs},
                 {.width = tg_threads},
                 {su.q_s, su.gate_s, sb.state0, sb.state1, su.mix_s,
                  su.qsa_table_ref, sel_ref},
@@ -11740,8 +11773,12 @@ public:
             const auto &pm = pending_merges[m_idx];
             const Impl &sp = *skey.slots[pm.b_idx];
             const auto &su = qsa_setups[pm.b_idx];
+            const char *merge_fn =
+                (pm.kv_mode == 0U)
+                    ? "qwen4_sparse_attention_split_merge_f32_hd256"
+                    : "qwen4_sparse_attention_split_merge_hd256";
             auto &merge = e.emit(
-                "qwen_forward", "qwen4_sparse_attention_split_merge_hd256",
+                "qwen_forward", merge_fn,
                 {.width = 128U, .height = U64(pm.w_b) * U64(qh)},
                 {.width = 128U},
                 {su.gate_s, sp.split_max, sp.split_sum, sp.split_output,
