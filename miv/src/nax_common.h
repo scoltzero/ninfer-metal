@@ -152,7 +152,7 @@ inline U32 nax_wide_prefill_min_tokens() {
       return v;
     }
   }
-  return 64u;
+  return 65u;
 }
 
 inline NaxWidePrefillTile

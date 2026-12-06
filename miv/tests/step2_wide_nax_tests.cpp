@@ -513,35 +513,35 @@ Json test_tile_selector() {
     ScopedEnv clear_min("OMLX_M5_WIDE_PREFILL_MIN_T", nullptr);
     ScopedEnv clear_tile("OMLX_M5_WIDE_PREFILL_TILE", nullptr);
     ScopedEnv clear_rf("OMLX_M5_NAX_MAX_RF", nullptr);
-    for (U32 m : {1u, 2u, 4u, 8u, 16u, 32u, 63u}) {
+    for (U32 m : {1u, 2u, 4u, 8u, 16u, 32u, 63u, 64u}) {
       require(nax_select_wide_prefill_tile(4096u, m, std::nullopt, 64u) ==
                   NaxWidePrefillTile::none,
-              "M < 64 entered wide prefill tile");
+              "M <= 64 entered wide prefill tile");
     }
-    require(nax_select_wide_prefill_tile(4096u, 128u, std::optional<U32>(32u),
+    require(nax_select_wide_prefill_tile(4096u, 128u, std::optional<U32>(64u),
                                          64u) == NaxWidePrefillTile::none,
-            "small explicit_t (< 64) entered wide prefill tile");
+            "small explicit_t (< 65) entered wide prefill tile");
     require(nax_select_wide_prefill_tile(4096u, 128u, std::optional<U32>(128u),
                                          64u) == NaxWidePrefillTile::bm32_bn32,
-            "wide explicit_t (>= 64) did not enter wide prefill tile");
-    require(nax_select_wide_prefill_tile(4096u, 64u, std::nullopt, 64u) ==
+            "wide explicit_t (>= 65) did not enter wide prefill tile");
+    require(nax_select_wide_prefill_tile(4096u, 65u, std::nullopt, 64u) ==
                 NaxWidePrefillTile::bm32_bn32,
-            "N=4096 M=64 did not select BM=32x32 wave-tail anti-stall tile");
+            "N=4096 M=65 did not select BM=32x32 wave-tail anti-stall tile");
     require(nax_select_wide_prefill_tile(17408u, 128u, std::nullopt, 64u) ==
                 NaxWidePrefillTile::bm64_bn64,
             "N=17408 M=128 (544 TGs >= 4*64) did not select BM=64x64");
     require(nax_select_wide_prefill_tile(5120u, 128u, std::nullopt, 64u) ==
                 NaxWidePrefillTile::bm32_bn32,
             "N=5120 M=128 (160 TGs < 4*64) did not select BM=32x32");
-    require(nax_select_wide_prefill_tile(1024u, 64u, std::nullopt, 64u) ==
+    require(nax_select_wide_prefill_tile(1024u, 65u, std::nullopt, 64u) ==
                 NaxWidePrefillTile::bm32_bn32,
-            "N=1024 M=64 did not select BM=32x32 occupancy fallback");
+            "N=1024 M=65 did not select BM=32x32 occupancy fallback");
     require(nax_select_wide_prefill_tile(1024u, 256u, std::nullopt, 64u) ==
                 NaxWidePrefillTile::bm64_bn64,
             "N=1024 M=256 did not promote to BM=64x64");
-    require(nax_select_wide_prefill_tile(64u, 64u, std::nullopt, 64u) ==
+    require(nax_select_wide_prefill_tile(64u, 65u, std::nullopt, 64u) ==
                 NaxWidePrefillTile::none,
-            "N=64 M=64 did not preserve Split-K saturation");
+            "N=64 M=65 did not preserve Split-K saturation");
     require(nax_select_wide_prefill_tile(64u, 512u, std::nullopt, 64u) ==
                 NaxWidePrefillTile::bm32_bn32,
             "N=64 M=512 (35B-A3B gdn_a+b) did not select BM=32x32");
@@ -1341,7 +1341,7 @@ Json test_live_gpu_accuracy_and_parity(const MetalContext &ctx,
     require(tw_del != nullptr, "delegated test weight missing");
 
     for (const auto &[cap_m, m_rows] :
-         std::array<std::pair<U32, U32>, 2>{{{64u, 54u}, {128u, 73u}}}) {
+         std::array<std::pair<U32, U32>, 2>{{{80u, 54u}, {128u, 73u}}}) {
       Encoder e_solo(ctx, libs, cap_m,
                      "step2.del.solo." + std::to_string(m_rows));
       e_solo.begin_stage("lin");
@@ -1377,12 +1377,12 @@ Json test_live_gpu_accuracy_and_parity(const MetalContext &ctx,
       const bool has_sk1 =
           affine_nax_group(e_pack, *tw_del, m_rows, 2u).find(".sk1.") !=
           std::string::npos;
-      if (m_rows < 64u) {
+      if (m_rows < 65u) {
         require(!has_sk1,
-                "non-delegated small explicit_t (< 64) unexpectedly selected wide SK=1");
+                "non-delegated small explicit_t (< 65) unexpectedly selected wide SK=1");
       } else {
         require(has_sk1,
-                "non-delegated wide explicit_t (>= 64) did not select wide SK=1");
+                "non-delegated wide explicit_t (>= 65) did not select wide SK=1");
       }
       checks += 2;
     }

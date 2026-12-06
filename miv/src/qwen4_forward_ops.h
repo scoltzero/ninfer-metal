@@ -482,7 +482,8 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
   const bool up_mivfp4 = is_hc_mivfp4_v2(up_w);
   const bool any_mivfp4 = down_mivfp4 || up_mivfp4;
   const bool fused_hc =
-      t <= 24 && streams == 4 && h == 2560 && rank == 320 &&
+      (t <= 24 || (t <= 64 && !use_w4a8 && !any_mivfp4)) &&
+      streams == 4 && h == 2560 && rank == 320 &&
       (!any_mivfp4 || hc_mivfp4_fused_enabled()) && down_up_eligible(down) &&
       down_up_eligible(up_w) && down.in_features == w &&
       down.row_count == rank && eff_k(down) == w && up_w.in_features == rank &&
