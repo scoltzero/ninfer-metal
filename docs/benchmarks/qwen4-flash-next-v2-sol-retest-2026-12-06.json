@@ -1,0 +1,774 @@
+{
+  "candidate_commit": "43f146b8",
+  "remote_evidence_dir": "/Volumes/p44pro/qwen4-v2-sol-retest.ubI8fk",
+  "binary_source_sha256": [
+    "f916d9f081bd9b7ab35b1601cf5cf985d875fb43ed1364753a180cc471b03a0f  /Volumes/p44pro/qwen4-v2-verify/s4-ablation/build/serve/omlx_m5_prefill_matrix_bench",
+    "79156358108ea52f0dd6634d4d360e4c0dc83a919857dec611ce8470ceceb0db  /Volumes/p44pro/qwen4-v2-verify/s4-ablation/build/serve/ninfer-metal-serve",
+    "8c450d65ee453083bb50e31bb0d45acfaca5f71199f34b0058331372b7e0364a  /Volumes/p44pro/qwen4-v2-verify/s4-ablation/build/miv/metallib/omlx_m5_qwen_forward.metallib",
+    "865695b145ccc33b7092a085929a66ff1f70130ae0e95752cd1a2f1079def0a9  /Volumes/p44pro/qwen4-v2-verify/s4-ablation/build/miv/metallib/omlx_m5_gdn_chunk_nax.metallib"
+  ],
+  "corrected_combined_summary": {
+    "paired_128_http": [
+      {
+        "case": "solo_main",
+        "tokens": [
+          128
+        ],
+        "wall_s": 0.7696,
+        "wall_tok_s": 166.32,
+        "classifier_mtp_packs": 0,
+        "spec": {
+          "spec_rounds": 34,
+          "spec_proposed": 148,
+          "spec_accepted": 93,
+          "accept_rate": 0.6284,
+          "mean_k": 4.35
+        }
+      },
+      {
+        "case": "solo_classifier",
+        "tokens": [
+          128
+        ],
+        "wall_s": 1.3116,
+        "wall_tok_s": 97.59,
+        "classifier_mtp_packs": 0,
+        "spec": {
+          "spec_rounds": 2,
+          "spec_proposed": 30,
+          "spec_accepted": 7,
+          "accept_rate": 0.2333,
+          "mean_k": 15.0
+        }
+      },
+      {
+        "case": "mixed_1",
+        "tokens": [
+          128,
+          128
+        ],
+        "wall_s": 1.9673,
+        "wall_tok_s": 130.12,
+        "classifier_mtp_packs": 36,
+        "spec": {
+          "spec_rounds": 37,
+          "spec_proposed": 159,
+          "spec_accepted": 93,
+          "accept_rate": 0.5849,
+          "mean_k": 4.3
+        }
+      },
+      {
+        "case": "mixed_2",
+        "tokens": [
+          128,
+          128
+        ],
+        "wall_s": 1.9938,
+        "wall_tok_s": 128.4,
+        "classifier_mtp_packs": 54,
+        "spec": {
+          "spec_rounds": 57,
+          "spec_proposed": 169,
+          "spec_accepted": 74,
+          "accept_rate": 0.4379,
+          "mean_k": 2.96
+        }
+      },
+      {
+        "case": "mixed_3",
+        "tokens": [
+          128,
+          128
+        ],
+        "wall_s": 1.7821,
+        "wall_tok_s": 143.65,
+        "classifier_mtp_packs": 56,
+        "spec": {
+          "spec_rounds": 56,
+          "spec_proposed": 122,
+          "spec_accepted": 71,
+          "accept_rate": 0.582,
+          "mean_k": 2.18
+        }
+      }
+    ],
+    "warm_ttft_32k": {
+      "cold_prompt_tokens": 32571,
+      "cold_ttft_ms": 7497.69,
+      "warm_prompt_tokens": 32580,
+      "warm_cached_tokens": 32554,
+      "warm_ttft_ms": 104.44,
+      "warm_reply": "849201"
+    },
+    "passkey": {
+      "128k": {
+        "exact_recall": "3/3",
+        "passed": true,
+        "cold_ttft_ms": 29432.54,
+        "warm_ttft_ms": [
+          135.15,
+          134.68
+        ],
+        "trials": [
+          {
+            "hop": 1,
+            "prompt_tokens": 130898,
+            "cached_tokens": 0,
+            "ttft_ms": 29432.54,
+            "expected": "849201",
+            "reply": "849201",
+            "exact_match": true
+          },
+          {
+            "hop": 2,
+            "prompt_tokens": 130898,
+            "cached_tokens": 130859,
+            "ttft_ms": 135.15,
+            "expected": "537914",
+            "reply": "537914",
+            "exact_match": true
+          },
+          {
+            "hop": 3,
+            "prompt_tokens": 130898,
+            "cached_tokens": 130859,
+            "ttft_ms": 134.68,
+            "expected": "206483",
+            "reply": "206483",
+            "exact_match": true
+          }
+        ]
+      },
+      "256k": {
+        "exact_recall": "3/3",
+        "passed": true,
+        "cold_ttft_ms": 60779.99,
+        "warm_ttft_ms": [
+          166.92,
+          165.01
+        ],
+        "trials": [
+          {
+            "hop": 1,
+            "prompt_tokens": 261952,
+            "cached_tokens": 0,
+            "ttft_ms": 60779.99,
+            "expected": "849201",
+            "reply": "849201",
+            "exact_match": true
+          },
+          {
+            "hop": 2,
+            "prompt_tokens": 261952,
+            "cached_tokens": 261913,
+            "ttft_ms": 166.92,
+            "expected": "537914",
+            "reply": "537914",
+            "exact_match": true
+          },
+          {
+            "hop": 3,
+            "prompt_tokens": 261952,
+            "cached_tokens": 261913,
+            "ttft_ms": 165.01,
+            "expected": "206483",
+            "reply": "206483",
+            "exact_match": true
+          }
+        ]
+      }
+    },
+    "kvmem_checkpoints": {
+      "before_32k": {
+        "resident_memory_bytes": 135370696132,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 1024
+      },
+      "after_sizing_32k": {
+        "resident_memory_bytes": 135370696132,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 1024
+      },
+      "after_cold_32k": {
+        "resident_memory_bytes": 136108893636,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 1024
+      },
+      "after_32k": {
+        "resident_memory_bytes": 136410883524,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 33578
+      },
+      "after_128k": {
+        "resident_memory_bytes": 138373817796,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 295296
+      },
+      "after_256k": {
+        "resident_memory_bytes": 141242721732,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 819122
+      }
+    },
+    "mem_boot": {
+      "resident_memory_bytes": 134078390612,
+      "ple_residency_effective": "resident",
+      "ple_resident_bytes": 32000153600,
+      "kvmem_written_bytes_total": 0,
+      "kvmem_offloaded_bytes": 0,
+      "kv_evicted_pages_total": 0,
+      "prefix_restored_tokens_total": 0
+    },
+    "paired_128_median_wall_s": 1.9673,
+    "memory_safety": {
+      "boot": {
+        "resident_memory_bytes": 134078390612,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 0
+      },
+      "end": {
+        "resident_memory_bytes": 141242721732,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 819122
+      },
+      "peak_resident_memory_bytes": 141242721732,
+      "vm_delta": {
+        "pageouts": 0,
+        "swapouts": 0,
+        "pageins": 88753,
+        "swapins": 0,
+        "pages_compressed": 0
+      },
+      "online_zero_kvmem_write_pass": true
+    },
+    "cleaned_exit_persistence_archives": [
+      {
+        "path": "164768c53c281f31/manifest.v2.bin",
+        "bytes": 2496813
+      },
+      {
+        "path": "164768c53c281f31/psess_02fa62b488f50439.kvsc",
+        "bytes": 120913920
+      },
+      {
+        "path": "164768c53c281f31/psess_06babbaf45adbd46.kvsc",
+        "bytes": 436416512
+      },
+      {
+        "path": "164768c53c281f31/psess_2ac0b7f2ea70579e.kvsc",
+        "bytes": 1402392576
+      },
+      {
+        "path": "164768c53c281f31/psess_3b4ea0ab6dd0fd9d.kvsc",
+        "bytes": 437018624
+      },
+      {
+        "path": "164768c53c281f31/psess_5052a8ffe4c2d20c.kvsc",
+        "bytes": 120913920
+      },
+      {
+        "path": "164768c53c281f31/psess_70e77a1df3c9c6af.kvsc",
+        "bytes": 120913920
+      },
+      {
+        "path": "164768c53c281f31/psess_7314fb9b3508e3df.kvsc",
+        "bytes": 1401774080
+      },
+      {
+        "path": "164768c53c281f31/psess_8a2c004372f3b180.kvsc",
+        "bytes": 119050240
+      },
+      {
+        "path": "164768c53c281f31/psess_954f8ae9886a9383.kvsc",
+        "bytes": 120913920
+      },
+      {
+        "path": "164768c53c281f31/psess_a0c431a509a77be6.kvsc",
+        "bytes": 436432896
+      },
+      {
+        "path": "164768c53c281f31/psess_b88ca701688b1cdf.kvsc",
+        "bytes": 120913920
+      },
+      {
+        "path": "164768c53c281f31/psess_d4b7562d6c086464.kvsc",
+        "bytes": 1402392576
+      },
+      {
+        "path": "164768c53c281f31/psess_e4652b81b137b7ca.kvsc",
+        "bytes": 1402392576
+      }
+    ]
+  },
+  "clean_long_summary": {
+    "paired_128_http": [],
+    "warm_ttft_32k": {
+      "cold_prompt_tokens": 32571,
+      "cold_ttft_ms": 8356.74,
+      "warm_prompt_tokens": 32580,
+      "warm_cached_tokens": 32554,
+      "warm_ttft_ms": 102.35,
+      "warm_reply": "849201"
+    },
+    "passkey": {
+      "128k": {
+        "exact_recall": "3/3",
+        "passed": true,
+        "cold_ttft_ms": 30684.13,
+        "warm_ttft_ms": [
+          190.65,
+          414.97
+        ],
+        "trials": [
+          {
+            "hop": 1,
+            "prompt_tokens": 130898,
+            "cached_tokens": 0,
+            "ttft_ms": 30684.13,
+            "expected": "849201",
+            "reply": "849201",
+            "exact_match": true
+          },
+          {
+            "hop": 2,
+            "prompt_tokens": 130898,
+            "cached_tokens": 130859,
+            "ttft_ms": 190.65,
+            "expected": "537914",
+            "reply": "537914",
+            "exact_match": true
+          },
+          {
+            "hop": 3,
+            "prompt_tokens": 130898,
+            "cached_tokens": 130859,
+            "ttft_ms": 414.97,
+            "expected": "206483",
+            "reply": "206483",
+            "exact_match": true
+          }
+        ]
+      },
+      "256k": {
+        "exact_recall": "3/3",
+        "passed": true,
+        "cold_ttft_ms": 66080.24,
+        "warm_ttft_ms": [
+          167.3,
+          164.5
+        ],
+        "trials": [
+          {
+            "hop": 1,
+            "prompt_tokens": 261952,
+            "cached_tokens": 0,
+            "ttft_ms": 66080.24,
+            "expected": "849201",
+            "reply": "849201",
+            "exact_match": true
+          },
+          {
+            "hop": 2,
+            "prompt_tokens": 261952,
+            "cached_tokens": 261913,
+            "ttft_ms": 167.3,
+            "expected": "537914",
+            "reply": "537914",
+            "exact_match": true
+          },
+          {
+            "hop": 3,
+            "prompt_tokens": 261952,
+            "cached_tokens": 261913,
+            "ttft_ms": 164.5,
+            "expected": "206483",
+            "reply": "206483",
+            "exact_match": true
+          }
+        ]
+      }
+    },
+    "kvmem_checkpoints": {
+      "before_32k": {
+        "resident_memory_bytes": 134078390612,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 0
+      },
+      "after_sizing_32k": {
+        "resident_memory_bytes": 134078390612,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 0
+      },
+      "after_cold_32k": {
+        "resident_memory_bytes": 134816588116,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 0
+      },
+      "after_32k": {
+        "resident_memory_bytes": 135118578004,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 32554
+      },
+      "after_128k": {
+        "resident_memory_bytes": 137081512276,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 294272
+      },
+      "after_256k": {
+        "resident_memory_bytes": 139950416212,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 818098
+      }
+    },
+    "mem_boot": {
+      "resident_memory_bytes": 134078390612,
+      "ple_residency_effective": "resident",
+      "ple_resident_bytes": 32000153600,
+      "kvmem_written_bytes_total": 0,
+      "kvmem_offloaded_bytes": 0,
+      "kv_evicted_pages_total": 0,
+      "prefix_restored_tokens_total": 0
+    },
+    "memory_safety": {
+      "boot": {
+        "resident_memory_bytes": 134078390612,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 0
+      },
+      "end": {
+        "resident_memory_bytes": 139950416212,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 818098
+      },
+      "peak_resident_memory_bytes": 139950416212,
+      "vm_delta": {
+        "pageouts": 6,
+        "swapouts": 0,
+        "pageins": 44141,
+        "swapins": 0,
+        "pages_compressed": 0
+      },
+      "online_zero_kvmem_write_pass": true
+    },
+    "cleaned_exit_persistence_archives": [
+      {
+        "path": "164768c53c281f31/manifest.v2.bin",
+        "bytes": 2486347
+      },
+      {
+        "path": "164768c53c281f31/psess_06babbaf45adbd46.kvsc",
+        "bytes": 436416512
+      },
+      {
+        "path": "164768c53c281f31/psess_2ac0b7f2ea70579e.kvsc",
+        "bytes": 1402392576
+      },
+      {
+        "path": "164768c53c281f31/psess_3b4ea0ab6dd0fd9d.kvsc",
+        "bytes": 437018624
+      },
+      {
+        "path": "164768c53c281f31/psess_7314fb9b3508e3df.kvsc",
+        "bytes": 1401774080
+      },
+      {
+        "path": "164768c53c281f31/psess_a0c431a509a77be6.kvsc",
+        "bytes": 436432896
+      },
+      {
+        "path": "164768c53c281f31/psess_d4b7562d6c086464.kvsc",
+        "bytes": 1402392576
+      },
+      {
+        "path": "164768c53c281f31/psess_e4652b81b137b7ca.kvsc",
+        "bytes": 1402392576
+      }
+    ]
+  },
+  "thinking_only_probe": {
+    "paired_128_http": [
+      {
+        "case": "solo_main",
+        "tokens": [
+          66
+        ],
+        "wall_s": 0.3963,
+        "wall_tok_s": 166.55,
+        "classifier_mtp_packs": 0,
+        "spec": {
+          "spec_rounds": 16,
+          "spec_proposed": 102,
+          "spec_accepted": 50,
+          "accept_rate": 0.4902,
+          "mean_k": 6.38
+        }
+      },
+      {
+        "case": "solo_classifier",
+        "tokens": [
+          128
+        ],
+        "wall_s": 1.363,
+        "wall_tok_s": 93.91,
+        "classifier_mtp_packs": 0,
+        "spec": {
+          "spec_rounds": 4,
+          "spec_proposed": 51,
+          "spec_accepted": 4,
+          "accept_rate": 0.0784,
+          "mean_k": 12.75
+        }
+      },
+      {
+        "case": "mixed_1",
+        "tokens": [
+          66,
+          128
+        ],
+        "wall_s": 1.5119,
+        "wall_tok_s": 128.31,
+        "classifier_mtp_packs": 15,
+        "spec": {
+          "spec_rounds": 17,
+          "spec_proposed": 89,
+          "spec_accepted": 56,
+          "accept_rate": 0.6292,
+          "mean_k": 5.24
+        }
+      },
+      {
+        "case": "mixed_2",
+        "tokens": [
+          93,
+          128
+        ],
+        "wall_s": 1.5451,
+        "wall_tok_s": 143.03,
+        "classifier_mtp_packs": 22,
+        "spec": {
+          "spec_rounds": 24,
+          "spec_proposed": 117,
+          "spec_accepted": 74,
+          "accept_rate": 0.6325,
+          "mean_k": 4.88
+        }
+      },
+      {
+        "case": "mixed_3",
+        "tokens": [
+          93,
+          128
+        ],
+        "wall_s": 1.5439,
+        "wall_tok_s": 143.14,
+        "classifier_mtp_packs": 22,
+        "spec": {
+          "spec_rounds": 24,
+          "spec_proposed": 117,
+          "spec_accepted": 74,
+          "accept_rate": 0.6325,
+          "mean_k": 4.88
+        }
+      }
+    ],
+    "warm_ttft_32k": {
+      "cold_prompt_tokens": 32571,
+      "cold_ttft_ms": 7448.85,
+      "warm_prompt_tokens": 32580,
+      "warm_cached_tokens": 32554,
+      "warm_ttft_ms": 102.68,
+      "warm_reply": "849201"
+    },
+    "passkey": {},
+    "kvmem_checkpoints": {
+      "after_pair_warmup": {
+        "resident_memory_bytes": 134430722924,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 0
+      },
+      "after_pair_serial": {
+        "resident_memory_bytes": 134548174780,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 284
+      },
+      "before_32k": {
+        "resident_memory_bytes": 134665764948,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 120287232,
+        "kvmem_offloaded_bytes": 120287232,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 1136
+      },
+      "after_sizing_32k": {
+        "resident_memory_bytes": 134665764948,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 120287232,
+        "kvmem_offloaded_bytes": 120287232,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 1136
+      },
+      "after_cold_32k": {
+        "resident_memory_bytes": 135286521940,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 120287232,
+        "kvmem_offloaded_bytes": 120287232,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 1136
+      },
+      "after_32k": {
+        "resident_memory_bytes": 135588511828,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 120287232,
+        "kvmem_offloaded_bytes": 120287232,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 33690
+      }
+    },
+    "mem_boot": {
+      "resident_memory_bytes": 134078390612,
+      "ple_residency_effective": "resident",
+      "ple_resident_bytes": 32000153600,
+      "kvmem_written_bytes_total": 0,
+      "kvmem_offloaded_bytes": 0,
+      "kv_evicted_pages_total": 0,
+      "prefix_restored_tokens_total": 0
+    },
+    "paired_128_median_wall_s": 1.5439,
+    "memory_safety": {
+      "boot": {
+        "resident_memory_bytes": 134078390612,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 0,
+        "kvmem_offloaded_bytes": 0,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 0
+      },
+      "end": {
+        "resident_memory_bytes": 135588511828,
+        "ple_residency_effective": "resident",
+        "ple_resident_bytes": 32000153600,
+        "kvmem_written_bytes_total": 120287232,
+        "kvmem_offloaded_bytes": 120287232,
+        "kv_evicted_pages_total": 0,
+        "prefix_restored_tokens_total": 33690
+      },
+      "peak_resident_memory_bytes": 135588511828,
+      "vm_delta": {
+        "pageouts": 0,
+        "swapouts": 0,
+        "pageins": 392,
+        "swapins": 0,
+        "pages_compressed": 0
+      },
+      "online_zero_kvmem_write_pass": false
+    },
+    "cleaned_exit_persistence_archives": [
+      {
+        "path": "164768c53c281f31/manifest.v2.bin",
+        "bytes": 395882
+      },
+      {
+        "path": "164768c53c281f31/psess_06babbaf45adbd46.kvsc",
+        "bytes": 436416512
+      },
+      {
+        "path": "164768c53c281f31/psess_3b4ea0ab6dd0fd9d.kvsc",
+        "bytes": 437018624
+      },
+      {
+        "path": "164768c53c281f31/psess_8a2c004372f3b180.kvsc",
+        "bytes": 119050240
+      },
+      {
+        "path": "164768c53c281f31/psess_a0c431a509a77be6.kvsc",
+        "bytes": 436432896
+      },
+      {
+        "path": "164768c53c281f31/psess_ad8039304cd5adc2.kvsc",
+        "bytes": 120307712
+      },
+      {
+        "path": "164768c53c281f31/psess_f7ff9259fff4ae84.kvsc",
+        "bytes": 120287232
+      }
+    ]
+  }
+}
