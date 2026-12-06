@@ -295,6 +295,15 @@ extern "C" {
         path_len: usize,
         status: i32,
     );
+    fn miv_bridge_record_client_disconnect(
+        ctx: *mut MivGatewayContext,
+        route: *const c_char,
+        route_len: usize,
+        is_stream: bool,
+        phase: *const c_char,
+        phase_len: usize,
+    );
+    fn miv_bridge_set_responses_store_count(ctx: *mut MivGatewayContext, count: u64);
 
     fn miv_bridge_check_auth(
         ctx: *const MivGatewayContext,
@@ -342,6 +351,10 @@ extern "C" {
         out_json: *mut *mut c_char,
         out_len: *mut usize,
     ) -> i32;
+    fn miv_bridge_is_anthropic_web_search_request(
+        raw_body_json: *const c_char,
+        raw_body_json_len: usize,
+    ) -> bool;
 
     fn miv_bridge_resolve_model(
         ctx: *const MivGatewayContext,
@@ -416,6 +429,22 @@ extern "C" {
         out_prepared: *mut MivPreparedSubmitOut,
         out_stream: *mut *mut MivStreamHandle,
         out_error: *mut MivStructuredErrorOut,
+    ) -> i32;
+    fn miv_bridge_record_assistant_turn(
+        ctx: *mut MivGatewayContext,
+        model_id: *const c_char,
+        model_id_len: usize,
+        prompt_tokens: *const i32,
+        prompt_tokens_len: usize,
+        pregen_checkpoint_offset: u32,
+        emitted_tokens: *const i32,
+        emitted_tokens_len: usize,
+        reasoning_text: *const c_char,
+        reasoning_text_len: usize,
+        content_text: *const c_char,
+        content_text_len: usize,
+        tool_calls_json: *const c_char,
+        tool_calls_json_len: usize,
     ) -> i32;
 
     fn miv_stream_start_push(
@@ -532,14 +561,31 @@ pub struct ServerConfigView {
     #[serde(default)]
     pub cors: bool,
     #[serde(default)]
+    pub sse_keepalive_mode: String,
+    #[serde(default)]
     pub max_audio_upload_mb: u64,
     #[serde(default)]
     pub strict_json_schema_policy: String,
+    #[serde(default)]
+    pub primary_model_id: String,
+}
+
+impl ServerConfigView {
+    pub fn effective_keepalive_mode(&self) -> &str {
+        let m = self.sse_keepalive_mode.trim();
+        if m.is_empty() {
+            "chunk"
+        } else {
+            m
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct LoadedModelMetadata {
     pub id: String,
+    #[serde(default)]
+    pub model_type: String,
     #[serde(default)]
     pub aliases: Vec<String>,
     #[serde(default)]
@@ -594,6 +640,10 @@ pub struct StructuredError {
 
 pub struct PreparedSubmit {
     pub prompt_tokens_len: usize,
+    #[allow(dead_code)]
+    pub prompt_tokens: Vec<i32>,
+    #[allow(dead_code)]
+    pub pregen_checkpoint_offset: u32,
     pub clamped_max_tokens: i32,
     pub clamped_top_k: i32,
     pub media_stripped_count: u32,
@@ -643,6 +693,64 @@ impl Bridge {
                 i32::from(status),
             )
         }
+    }
+
+    pub fn record_client_disconnect(&self, route: &str, is_stream: bool, phase: &str) {
+        unsafe {
+            miv_bridge_record_client_disconnect(
+                self.ctx,
+                route.as_ptr() as *const c_char,
+                route.len(),
+                is_stream,
+                phase.as_ptr() as *const c_char,
+                phase.len(),
+            )
+        }
+    }
+
+    pub fn set_responses_store_count(&self, count: u64) {
+        unsafe { miv_bridge_set_responses_store_count(self.ctx, count) }
+    }
+
+    pub fn is_anthropic_web_search_request(&self, raw_body_json: &[u8]) -> bool {
+        unsafe {
+            miv_bridge_is_anthropic_web_search_request(
+                raw_body_json.as_ptr() as *const c_char,
+                raw_body_json.len(),
+            )
+        }
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn record_assistant_turn(
+        &self,
+        model_id: &str,
+        prompt_tokens: &[i32],
+        pregen_checkpoint_offset: u32,
+        emitted_tokens: &[i32],
+        reasoning_text: &str,
+        content_text: &str,
+        tool_calls_json: &str,
+    ) -> bool {
+        let rc = unsafe {
+            miv_bridge_record_assistant_turn(
+                self.ctx,
+                model_id.as_ptr() as *const c_char,
+                model_id.len(),
+                prompt_tokens.as_ptr(),
+                prompt_tokens.len(),
+                pregen_checkpoint_offset,
+                emitted_tokens.as_ptr(),
+                emitted_tokens.len(),
+                reasoning_text.as_ptr() as *const c_char,
+                reasoning_text.len(),
+                content_text.as_ptr() as *const c_char,
+                content_text.len(),
+                tool_calls_json.as_ptr() as *const c_char,
+                tool_calls_json.len(),
+            )
+        };
+        rc == MIV_BRIDGE_OK
     }
 
     /// Returns `None` when allowed, or the denial reply.
@@ -998,9 +1106,26 @@ unsafe fn finish_submit(
     mut err: MivStructuredErrorOut,
 ) -> Result<(PreparedSubmit, Option<StreamHandle>), StructuredError> {
     let result = if rc == MIV_BRIDGE_OK {
+        let prompt_tokens = if prepared.prompt_tokens.is_null() || prepared.prompt_tokens_len == 0 {
+            Vec::new()
+        } else {
+            unsafe { slice::from_raw_parts(prepared.prompt_tokens, prepared.prompt_tokens_len) }
+                .to_vec()
+        };
+        let pregen_checkpoint_offset =
+            if prepared.checkpoints.is_null() || prepared.checkpoints_len == 0 {
+                0
+            } else {
+                unsafe { slice::from_raw_parts(prepared.checkpoints, prepared.checkpoints_len) }
+                    .iter()
+                    .find(|c| c.kind == 2)
+                    .map_or(0, |c| c.token_offset)
+            };
         Ok((
             PreparedSubmit {
                 prompt_tokens_len: prepared.prompt_tokens_len,
+                prompt_tokens,
+                pregen_checkpoint_offset,
                 clamped_max_tokens: prepared.clamped_max_tokens,
                 clamped_top_k: prepared.clamped_top_k,
                 media_stripped_count: prepared.media_stripped_count,

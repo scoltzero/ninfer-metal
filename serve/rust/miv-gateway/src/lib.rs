@@ -8,6 +8,7 @@ mod error_json;
 mod ffi;
 mod grammar;
 mod inference;
+mod keepalive;
 mod middleware;
 mod scheduler;
 mod server;
