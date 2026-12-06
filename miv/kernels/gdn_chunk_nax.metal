@@ -71,17 +71,31 @@ constant constexpr uint kValSgDim = 16u;
 
 constant constexpr uint kDvSlice16 = 16u;
 constant constexpr uint kDvSlice32 = 32u;
-constant constexpr uint kRhsPad = 72u;   // 64 + 8 for dv16 Apple9 fallback
 constant constexpr uint kRhsPad32 = 64u; // exact 4.0 KiB per [32x64] tile in dv32 Apple9 fallback
 
 constant constexpr ulong kQkPairBfloats =
     2ul * ulong(kChunkSize) * ulong(kKeyDim);
 
-constant constexpr ulong kCtrlStrideBytes = 17152ul;
+constant constexpr ulong kCtrlStrideBytes = 33536ul;
+constant constexpr ulong kCtrlResidualByteOff = 17152ul;
+constant constexpr ulong kCtrlResidualElements = kCtrlResidualByteOff / 2ul;
 constant constexpr ulong kCtrlMqkByteOff = 8192ul;
 constant constexpr ulong kCtrlPrefByteOff = 16384ul;
 constant constexpr ulong kCtrlSuffByteOff = 16640ul;
 constant constexpr ulong kCtrlMetaByteOff = 16896ul;
+
+GDN_NAX_ALWAYS_INLINE
+inline void gdn_store_ctrl(device bfloat *a, ulong i, float v) {
+  const bfloat hi = bfloat(v);
+  a[i] = hi;
+  a[i + kCtrlResidualElements] = bfloat(v - float(hi));
+}
+
+GDN_NAX_ALWAYS_INLINE
+inline void gdn_split_bf16(float v, thread bfloat &hi, thread bfloat &lo) {
+  hi = bfloat(v);
+  lo = bfloat(v - float(hi));
+}
 
 struct GdnPrepareTgStorage {
   bfloat buf[kChunkSize * kKeyDim]; // 16,384 B (16.00 KiB)
@@ -821,7 +835,6 @@ inline void gdn_chunk_prepare_c64_impl(
             for (uint h = 0u; h < 2u; ++h) {                                   \
               const uint row = r_sg_base + fm + h * 8u;                        \
               const float g_row = (row < clen) ? tg_G[row] : 0.0f;             \
-              bfloat4 out4;                                                    \
               for (uint j = 0u; j < 4u; ++j) {                                 \
                 const uint col = (COL_BASE) + fn + j;                          \
                 float m_val = 0.0f;                                            \
@@ -829,10 +842,8 @@ inline void gdn_chunk_prepare_c64_impl(
                   m_val = exp(min(0.0f, g_row - tg_G[col])) *                  \
                           (VEC)[h * 4u + j];                                   \
                 }                                                              \
-                out4[j] = bfloat(m_val);                                       \
+                gdn_store_ctrl(ctrl_mqk, row * kChunkSize + col, m_val);       \
               }                                                                \
-              *reinterpret_cast<device bfloat4 *>(                             \
-                  ctrl_mqk + row * kChunkSize + (COL_BASE) + fn) = out4;       \
             }                                                                  \
           } while (false)
         PREP_WRITE_MQK_TILE(0u, qkt0);
@@ -853,7 +864,7 @@ inline void gdn_chunk_prepare_c64_impl(
               m_val = exp(min(0.0f, tg_G[row] - tg_G[col])) * dp;
             }
             if (lane == 0u) {
-              ctrl_mqk[row * kChunkSize + col] = bfloat(m_val);
+              gdn_store_ctrl(ctrl_mqk, row * kChunkSize + col, m_val);
             }
           }
         }
@@ -981,8 +992,8 @@ inline void gdn_chunk_prepare_c64_impl(
         simdgroup_barrier(mem_flags::mem_threadgroup);
         tg_slot0[row * kHalfChunk + lane] = x_val;
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        ctrl_solve[row * kChunkSize + lane] = bfloat(x_val * beta_col);
-        ctrl_solve[row * kChunkSize + (kHalfChunk + lane)] = bfloat(0.0f);
+        gdn_store_ctrl(ctrl_solve, row * kChunkSize + lane, x_val * beta_col);
+        gdn_store_ctrl(ctrl_solve, row * kChunkSize + (kHalfChunk + lane), 0.0f);
       }
     } else if (sg == 1u) {
       if (clen > kHalfChunk) {
@@ -1006,14 +1017,16 @@ inline void gdn_chunk_prepare_c64_impl(
           simdgroup_barrier(mem_flags::mem_threadgroup);
           tg_slot1[row * kHalfChunk + lane] = x_val;
           simdgroup_barrier(mem_flags::mem_threadgroup);
-          ctrl_solve[(kHalfChunk + row) * kChunkSize + (kHalfChunk + lane)] =
-              bfloat(x_val * beta_col);
+          gdn_store_ctrl(ctrl_solve,
+                         (kHalfChunk + row) * kChunkSize + (kHalfChunk + lane),
+                         x_val * beta_col);
         }
       } else {
         for (uint row = 0u; row < kHalfChunk; ++row) {
-          ctrl_solve[(kHalfChunk + row) * kChunkSize + lane] = bfloat(0.0f);
-          ctrl_solve[(kHalfChunk + row) * kChunkSize + (kHalfChunk + lane)] =
-              bfloat(0.0f);
+          gdn_store_ctrl(ctrl_solve, (kHalfChunk + row) * kChunkSize + lane, 0.0f);
+          gdn_store_ctrl(ctrl_solve,
+                         (kHalfChunk + row) * kChunkSize + (kHalfChunk + lane),
+                         0.0f);
         }
       }
     }
@@ -1078,7 +1091,7 @@ inline void gdn_chunk_prepare_c64_impl(
         const float s_val = (kHalfChunk + row < clen)
                                 ? (-tg_slot0[row * kHalfChunk + lane] * beta_col)
                                 : 0.0f;
-        ctrl_solve[(kHalfChunk + row) * kChunkSize + lane] = bfloat(s_val);
+        gdn_store_ctrl(ctrl_solve, (kHalfChunk + row) * kChunkSize + lane, s_val);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1604,9 +1617,11 @@ inline void gdn_chunk_recurrence_dv16_task_apple9(
   const uint out_tg_col_base = hv * kValDim + dv0;
   const uint v_tg_col_base = 2u * key_width + out_tg_col_base;
   threadgroup bfloat *tg_bf16 = tg_mem.bf16;
-  threadgroup bfloat *tg_rhsT = tg_bf16;
-  threadgroup bfloat *tg_V = tg_bf16 + 2304u;
-  threadgroup bfloat *tg_deltaT = tg_bf16 + 1152u;
+  threadgroup bfloat *tg_rhs_hi = tg_bf16;
+  threadgroup bfloat *tg_rhs_lo = tg_bf16 + 256u;
+  threadgroup bfloat *tg_delta_hi = tg_bf16 + 512u;
+  threadgroup bfloat *tg_delta_lo = tg_bf16 + 768u;
+  threadgroup bfloat *tg_V = tg_bf16 + 4096u;
 
   for (uint c = 0u; c * kChunkSize < params.tokens; ++c) {
     const uint t0 = c * kChunkSize;
@@ -1636,48 +1651,78 @@ inline void gdn_chunk_recurrence_dv16_task_apple9(
 
     for (uint dv_l = sg; dv_l < dv_valid; dv_l += 4u) {
       device StateT *s_row = state + ulong(out_tg_col_base + dv_l) * kKeyDim;
+      const uint sg_off = sg * kChunkSize;
       for (uint r = 0u; r < clen; ++r) {
-        float acc = 0.0f;
+        float acc_hi = 0.0f;
+        float acc_lo = 0.0f;
         for (uint k = lane; k < kKeyDim; k += 32u) {
-          acc = fma(float(ws_nk[r * kKeyDim + k]),
-                    float(bfloat(gdn_nax_load_state1(s_row + k))), acc);
+          const float nk_v = float(ws_nk[r * kKeyDim + k]);
+          const float s_f = gdn_nax_load_state1(s_row + k);
+          const bfloat s_hi = bfloat(s_f);
+          acc_hi = fma(nk_v, float(s_hi), acc_hi);
+          if constexpr (sizeof(StateT) == 4u) {
+            acc_lo = fma(nk_v, float(bfloat(s_f - float(s_hi))), acc_lo);
+          }
         }
-        const float pred = simd_sum(acc);
+        const float pred = simd_sum(acc_hi) + simd_sum(acc_lo);
         if (lane == 0u) {
           const float v_val =
               FuseConv
                   ? float(tg_V[r * 16u + dv_l])
                   : float(qkv_or_conv[ulong(t0 + r) * ulong(params.conv_width) +
                                       ulong(v_tg_col_base + dv_l)]);
-          tg_rhsT[dv_l * kRhsPad + r] = bfloat(fma(-ctrl_pref[r], pred, v_val));
+          bfloat r_hi, r_lo;
+          gdn_split_bf16(fma(-ctrl_pref[r], pred, v_val), r_hi, r_lo);
+          tg_rhs_hi[sg_off + r] = r_hi;
+          tg_rhs_lo[sg_off + r] = r_lo;
         }
       }
       simdgroup_barrier(mem_flags::mem_threadgroup);
       for (uint r = 0u; r < clen; ++r) {
-        float acc = 0.0f;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
         for (uint j = lane; j <= r; j += 32u) {
-          acc = fma(float(ctrl_solve[r * kChunkSize + j]),
-                    float(tg_rhsT[dv_l * kRhsPad + j]), acc);
+          const ulong c_idx = ulong(r) * kChunkSize + j;
+          const float a_hi = float(ctrl_solve[c_idx]);
+          const float a_lo = float(ctrl_solve[kCtrlResidualElements + c_idx]);
+          const float b_hi = float(tg_rhs_hi[sg_off + j]);
+          const float b_lo = float(tg_rhs_lo[sg_off + j]);
+          acc0 = fma(a_hi, b_hi, acc0);
+          acc1 = fma(a_lo, b_hi, acc1);
+          acc2 = fma(a_hi, b_lo, acc2);
         }
-        const float d = simd_sum(acc);
+        const float d = (simd_sum(acc0) + simd_sum(acc1)) + simd_sum(acc2);
         if (lane == 0u) {
-          tg_deltaT[dv_l * kRhsPad + r] = bfloat(d);
+          bfloat d_hi, d_lo;
+          gdn_split_bf16(d, d_hi, d_lo);
+          tg_delta_hi[sg_off + r] = d_hi;
+          tg_delta_lo[sg_off + r] = d_lo;
         }
       }
       simdgroup_barrier(mem_flags::mem_threadgroup);
       for (uint r = 0u; r < clen; ++r) {
-        float acc_h = 0.0f;
+        float acc_h_hi = 0.0f, acc_h_lo = 0.0f;
         for (uint k = lane; k < kKeyDim; k += 32u) {
-          acc_h = fma(float(ws_nq[r * kKeyDim + k]),
-                      float(bfloat(gdn_nax_load_state1(s_row + k))), acc_h);
+          const float nq_v = float(ws_nq[r * kKeyDim + k]);
+          const float s_f = gdn_nax_load_state1(s_row + k);
+          const bfloat s_hi = bfloat(s_f);
+          acc_h_hi = fma(nq_v, float(s_hi), acc_h_hi);
+          if constexpr (sizeof(StateT) == 4u) {
+            acc_h_lo = fma(nq_v, float(bfloat(s_f - float(s_hi))), acc_h_lo);
+          }
         }
-        float h_val = simd_sum(acc_h) * ctrl_pref[r];
-        float acc_m = 0.0f;
+        float h_val = (simd_sum(acc_h_hi) + simd_sum(acc_h_lo)) * ctrl_pref[r];
+        float acc_m0 = 0.0f, acc_m1 = 0.0f, acc_m2 = 0.0f;
         for (uint j = lane; j <= r; j += 32u) {
-          acc_m = fma(float(ctrl_mqk[r * kChunkSize + j]),
-                      float(tg_deltaT[dv_l * kRhsPad + j]), acc_m);
+          const ulong c_idx = ulong(r) * kChunkSize + j;
+          const float m_hi = float(ctrl_mqk[c_idx]);
+          const float m_lo = float(ctrl_mqk[kCtrlResidualElements + c_idx]);
+          const float d_hi = float(tg_delta_hi[sg_off + j]);
+          const float d_lo = float(tg_delta_lo[sg_off + j]);
+          acc_m0 = fma(m_hi, d_hi, acc_m0);
+          acc_m1 = fma(m_lo, d_hi, acc_m1);
+          acc_m2 = fma(m_hi, d_lo, acc_m2);
         }
-        h_val += simd_sum(acc_m);
+        h_val = ((h_val + simd_sum(acc_m0)) + simd_sum(acc_m1)) + simd_sum(acc_m2);
         if (lane == 0u) {
           out_bf16[ulong(t0 + r) * ulong(value_width) + ulong(out_tg_col_base + dv_l)] =
               bfloat(h_val);
@@ -1686,8 +1731,13 @@ inline void gdn_chunk_recurrence_dv16_task_apple9(
       for (uint k = lane; k < kKeyDim; k += 32u) {
         float val = gdn_nax_load_state1(s_row + k) * decay_last;
         for (uint r = 0u; r < clen; ++r) {
-          val = fma(float(bfloat(ctrl_suff[r] * float(tg_deltaT[dv_l * kRhsPad + r]))),
-                    float(ws_nk[r * kKeyDim + k]), val);
+          const float d_f =
+              float(tg_delta_hi[sg_off + r]) + float(tg_delta_lo[sg_off + r]);
+          bfloat ds_hi, ds_lo;
+          gdn_split_bf16(ctrl_suff[r] * d_f, ds_hi, ds_lo);
+          const float nk_v = float(ws_nk[r * kKeyDim + k]);
+          val = fma(float(ds_hi), nk_v, val);
+          val = fma(float(ds_lo), nk_v, val);
         }
         gdn_nax_store_state1(s_row + k, val);
       }
@@ -1760,7 +1810,7 @@ inline void gdn_chunk_recurrence_dv16_task(
     const uint l_v_col = 2u * params.key_heads * kKeyDim + out_tg_col_base;
     const uint t0 = c * kChunkSize;
     const uint clen = min(kChunkSize, params.tokens - t0);
-    const bool has_hi = (clen > kHalfChunk);
+    const uint n_rblks = (clen + 15u) >> 4u;
 
     device const bfloat *ws_nk =
         qk_ws + (ulong(c) * ulong(params.key_heads) + ulong(l_hk)) * kQkPairBfloats;
@@ -1769,9 +1819,7 @@ inline void gdn_chunk_recurrence_dv16_task(
     device const float *ctrl_pref =
         reinterpret_cast<device const float *>(ctrl_raw + kCtrlPrefByteOff);
 
-    // Stage V into bytes [8192..10239] (disjoint from tg_red [0..8191]!) BEFORE
-    // Step 1a — NO barrier needed here because the barrier after nk rh=0 MMAs
-    // synchronizes tg_V before sg 0,1 read it (-1 barrier/chunk!).
+    // Stage V into Slot 4 [8192..10239].
     threadgroup bfloat *tg_V = tg_bf16 + 4096u;
     if constexpr (FuseConv) {
       gdn_stage_conv_silu_v_slice_fast<kDvSlice16, RoundConv>(
@@ -1780,54 +1828,61 @@ inline void gdn_chunk_recurrence_dv16_task(
       simdgroup_barrier(mem_flags::mem_none);
     }
 
-    // Step 1: Convert register-resident S0/S1 -> BF16 ONCE per chunk, keep peak
-    // live regs <= 5-TG/core threshold (400 TGs on 80c -> ZERO cliff on 27B Hv=48!).
-    // tg_rhs [64, 16] is ROW-MAJOR and overwrites tg_V [64, 16] IN PLACE per SG
-    // (2 coalesced bfloat4 stores, ZERO rhs_bf register vector, ZERO transpose!).
+    // Step 1: rhs = V - pref * (nk @ (S_hi + S_lo)) -> tg_rhs_hi [8192..10239] (Slot 4)
+    // and tg_rhs_lo [6144..8191] (Slot 3), using Slots 0..1 [0..4095] for reduction!
+    // ZERO register vectors carried across the rb loop!
     {
-      vec<bfloat, 8> sb0, sb1;
-      #pragma clang loop unroll(full)
-      for (ushort e = 0u; e < 8u; ++e) {
-        sb0[e] = bfloat(S0[e]);
-        sb1[e] = bfloat(S1[e]);
-      }
-
+      threadgroup float *my_f32 = tg_f32 + sg * 256u;
+      threadgroup bfloat *tg_rhs_lo = tg_bf16 + 3072u; // Slot 3 [6144..8191]
       #pragma clang loop unroll(disable)
-      for (uint rh = 0u; rh < (has_hi ? 2u : 1u); ++rh) {
-        const uint r_off = rh * 32u;
-        threadgroup float *my_f32 = tg_f32 + sg * 512u;
-        #pragma clang loop unroll(full)
-        for (uint rm = 0u; rm < 2u; ++rm) {
-          if (rm > 0u) {
-            simdgroup_barrier(mem_flags::mem_none);
-          }
-          vec<float, 8> part(0.0f);
+      for (uint rb = 0u; rb < n_rblks; ++rb) {
+        const uint r_base = rb * 16u;
+        vec<float, 8> part(0.0f);
+        {
           const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
-              ws_nk + (r_off + rm * 16u) * kKeyDim + sg * 32u + 0u, kKeyDim, fm, fn);
+              ws_nk + r_base * kKeyDim + sg * 32u + 0u, kKeyDim, fm, fn);
           const vec<bfloat, 8> a1 = gdn_load_frag_dev_bf16(
-              ws_nk + (r_off + rm * 16u) * kKeyDim + sg * 32u + 16u, kKeyDim, fm, fn);
-          nax_mma_16x16x32<bfloat, true>(part, a0, a1, sb0, sb1);
-          #pragma clang loop unroll(full)
-          for (uint h = 0u; h < 2u; ++h) {
-            *reinterpret_cast<threadgroup float4 *>(
-                my_f32 + (rm * 16u + fm + h * 8u) * 16u + fn) =
-                float4(part[h * 4u + 0u], part[h * 4u + 1u],
-                       part[h * 4u + 2u], part[h * 4u + 3u]);
+              ws_nk + r_base * kKeyDim + sg * 32u + 16u, kKeyDim, fm, fn);
+          {
+            vec<bfloat, 8> sb0, sb1;
+            #pragma clang loop unroll(full)
+            for (ushort e = 0u; e < 8u; ++e) {
+              sb0[e] = bfloat(S0[e]);
+              sb1[e] = bfloat(S1[e]);
+            }
+            nax_mma_16x16x32<bfloat, true>(part, a0, a1, sb0, sb1);
+          }
+          if constexpr (sizeof(StateT) == 4u) {
+            simdgroup_barrier(mem_flags::mem_none);
+            vec<bfloat, 8> sb0, sb1;
+            #pragma clang loop unroll(full)
+            for (ushort e = 0u; e < 8u; ++e) {
+              sb0[e] = bfloat(S0[e] - float(bfloat(S0[e])));
+              sb1[e] = bfloat(S1[e] - float(bfloat(S1[e])));
+            }
+            nax_mma_16x16x32<bfloat, true>(part, a0, a1, sb0, sb1);
           }
         }
+        #pragma clang loop unroll(full)
+        for (uint h = 0u; h < 2u; ++h) {
+          *reinterpret_cast<threadgroup float4 *>(
+              my_f32 + (fm + h * 8u) * 16u + fn) =
+              float4(part[h * 4u + 0u], part[h * 4u + 1u],
+                     part[h * 4u + 2u], part[h * 4u + 3u]);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if ((sg >> 1u) == rh) {
-          const uint sub_m = (sg & 1u) * 16u;
+        if (sg == rb) {
           #pragma clang loop unroll(disable)
           for (uint h = 0u; h < 2u; ++h) {
-            const uint r = sg * 16u + fm + h * 8u;
-            bfloat4 out_r = bfloat4(bfloat(0.0f));
+            const uint r = r_base + fm + h * 8u;
+            bfloat4 out_hi = bfloat4(bfloat(0.0f));
+            bfloat4 out_lo = bfloat4(bfloat(0.0f));
             if (r < clen) {
-              const uint idx_flat = (sub_m + fm + h * 8u) * 16u + fn;
+              const uint idx_flat = (fm + h * 8u) * 16u + fn;
               const float4 s0 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + idx_flat);
-              const float4 s1 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + 512u + idx_flat);
-              const float4 s2 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + 1024u + idx_flat);
-              const float4 s3 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + 1536u + idx_flat);
+              const float4 s1 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + 256u + idx_flat);
+              const float4 s2 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + 512u + idx_flat);
+              const float4 s3 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + 768u + idx_flat);
               const float4 tot = (((s0 + s1) + s2) + s3);
               const float pref = ctrl_pref[r];
               bfloat4 v4 = bfloat4(bfloat(0.0f));
@@ -1848,63 +1903,207 @@ inline void gdn_chunk_recurrence_dv16_task(
               }
               #pragma clang loop unroll(full)
               for (uint j = 0u; j < 4u; ++j) {
-                out_r[j] = (fn + j < l_dv_valid)
-                               ? bfloat(fma(-pref, tot[j], float(v4[j])))
-                               : bfloat(0.0f);
+                if (fn + j < l_dv_valid) {
+                  bfloat hi, lo;
+                  gdn_split_bf16(fma(-pref, tot[j], float(v4[j])), hi, lo);
+                  out_hi[j] = hi;
+                  out_lo[j] = lo;
+                }
               }
             }
-            // Overwrite tg_V [8192..10239] IN PLACE as row-major tg_rhs [64, 16]!
-            *reinterpret_cast<threadgroup bfloat4 *>(tg_V + r * 16u + fn) = out_r;
+            *reinterpret_cast<threadgroup bfloat4 *>(tg_V + r * 16u + fn) = out_hi;
+            *reinterpret_cast<threadgroup bfloat4 *>(tg_rhs_lo + r * 16u + fn) = out_lo;
           }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
-
-      // Zero rows [32..63] of tg_rhs when !has_hi (clen <= 32) so Step 2 reads 0.
-      if (!has_hi && sg >= 2u) {
-        *reinterpret_cast<threadgroup bfloat4 *>(tg_V + (sg * 16u + fm) * 16u + fn) =
-            bfloat4(bfloat(0.0f));
-        *reinterpret_cast<threadgroup bfloat4 *>(tg_V + (sg * 16u + fm + 8u) * 16u + fn) =
-            bfloat4(bfloat(0.0f));
+      if (n_rblks < 4u) {
+        if (sg >= n_rblks) {
+          *reinterpret_cast<threadgroup bfloat4 *>(tg_V + (sg * 16u + fm) * 16u + fn) =
+              bfloat4(bfloat(0.0f));
+          *reinterpret_cast<threadgroup bfloat4 *>(tg_V + (sg * 16u + fm + 8u) * 16u + fn) =
+              bfloat4(bfloat(0.0f));
+          *reinterpret_cast<threadgroup bfloat4 *>(tg_rhs_lo + (sg * 16u + fm) * 16u + fn) =
+              bfloat4(bfloat(0.0f));
+          *reinterpret_cast<threadgroup bfloat4 *>(tg_rhs_lo + (sg * 16u + fm + 8u) * 16u + fn) =
+              bfloat4(bfloat(0.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
       }
+    }
 
-      vec<float, 8> H_sg(0.0f);
-      device const bfloat *ws_nq = ws_nk + ulong(kChunkSize) * ulong(kKeyDim);
-      #pragma clang loop unroll(disable)
-      for (uint rh = 0u; rh < (has_hi ? 2u : 1u); ++rh) {
-        const uint r_off = rh * 32u;
-        threadgroup float *my_f32 = tg_f32 + sg * 512u;
-        #pragma clang loop unroll(full)
-        for (uint rm = 0u; rm < 2u; ++rm) {
-          if (rm > 0u) {
+    // Step 2: delta = ctrl_solve @ rhs (BEFORE nq @ S_old, freeing Slots 0..2 [0..6143]!)
+    // Writes tg_delta_hi into Slot 3 [6144..8191] and tg_delta_lo into Slot 4 [8192..10239]!
+    {
+      const threadgroup bfloat *tg_rhs_hi = tg_bf16 + 4096u; // Slot 4
+      const threadgroup bfloat *tg_rhs_lo = tg_bf16 + 3072u; // Slot 3
+      device const bfloat *ctrl_solve =
+          reinterpret_cast<device const bfloat *>(ctrl_raw);
+      vec<float, 8> D_sg(0.0f);
+      if (sg * 16u < clen) {
+        {
+          const bool has_k1 = (sg >= 1u) && (16u < clen);
+          {
+            const vec<bfloat, 8> b0 = gdn_load_frag_tg_bf16<16u>(tg_rhs_hi + 0u * 16u, fm, fn);
+            const vec<bfloat, 8> b1 =
+                has_k1 ? gdn_load_frag_tg_bf16<16u>(tg_rhs_hi + 16u * 16u, fm, fn)
+                       : vec<bfloat, 8>(bfloat(0.0f));
+            {
+              const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+                  ctrl_solve + (sg * 16u) * kChunkSize + 0u, kChunkSize, fm, fn);
+              const vec<bfloat, 8> a1 =
+                  has_k1 ? gdn_load_frag_dev_bf16(
+                               ctrl_solve + (sg * 16u) * kChunkSize + 16u, kChunkSize, fm, fn)
+                         : vec<bfloat, 8>(bfloat(0.0f));
+              nax_mma_16x16x32<bfloat, false>(D_sg, a0, a1, b0, b1);
+            }
+            {
+              simdgroup_barrier(mem_flags::mem_none);
+              const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+                  ctrl_solve + kCtrlResidualElements + (sg * 16u) * kChunkSize + 0u, kChunkSize, fm, fn);
+              const vec<bfloat, 8> a1 =
+                  has_k1 ? gdn_load_frag_dev_bf16(
+                               ctrl_solve + kCtrlResidualElements + (sg * 16u) * kChunkSize + 16u, kChunkSize, fm, fn)
+                         : vec<bfloat, 8>(bfloat(0.0f));
+              nax_mma_16x16x32<bfloat, false>(D_sg, a0, a1, b0, b1);
+            }
+          }
+          {
             simdgroup_barrier(mem_flags::mem_none);
-          }
-          vec<float, 8> part(0.0f);
-          const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
-              ws_nq + (r_off + rm * 16u) * kKeyDim + sg * 32u + 0u, kKeyDim, fm, fn);
-          const vec<bfloat, 8> a1 = gdn_load_frag_dev_bf16(
-              ws_nq + (r_off + rm * 16u) * kKeyDim + sg * 32u + 16u, kKeyDim, fm, fn);
-          nax_mma_16x16x32<bfloat, true>(part, a0, a1, sb0, sb1);
-          #pragma clang loop unroll(full)
-          for (uint h = 0u; h < 2u; ++h) {
-            *reinterpret_cast<threadgroup float4 *>(
-                my_f32 + (rm * 16u + fm + h * 8u) * 16u + fn) =
-                float4(part[h * 4u + 0u], part[h * 4u + 1u],
-                       part[h * 4u + 2u], part[h * 4u + 3u]);
+            const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+                ctrl_solve + (sg * 16u) * kChunkSize + 0u, kChunkSize, fm, fn);
+            const vec<bfloat, 8> a1 =
+                has_k1 ? gdn_load_frag_dev_bf16(
+                             ctrl_solve + (sg * 16u) * kChunkSize + 16u, kChunkSize, fm, fn)
+                       : vec<bfloat, 8>(bfloat(0.0f));
+            const vec<bfloat, 8> b0 = gdn_load_frag_tg_bf16<16u>(tg_rhs_lo + 0u * 16u, fm, fn);
+            const vec<bfloat, 8> b1 =
+                has_k1 ? gdn_load_frag_tg_bf16<16u>(tg_rhs_lo + 16u * 16u, fm, fn)
+                       : vec<bfloat, 8>(bfloat(0.0f));
+            nax_mma_16x16x32<bfloat, false>(D_sg, a0, a1, b0, b1);
           }
         }
+        if (sg >= 2u && 32u < clen) {
+          simdgroup_barrier(mem_flags::mem_none);
+          const bool has_k1 = (sg >= 3u) && (48u < clen);
+          {
+            const vec<bfloat, 8> b0 = gdn_load_frag_tg_bf16<16u>(tg_rhs_hi + 32u * 16u, fm, fn);
+            const vec<bfloat, 8> b1 =
+                has_k1 ? gdn_load_frag_tg_bf16<16u>(tg_rhs_hi + 48u * 16u, fm, fn)
+                       : vec<bfloat, 8>(bfloat(0.0f));
+            {
+              const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+                  ctrl_solve + (sg * 16u) * kChunkSize + 32u, kChunkSize, fm, fn);
+              const vec<bfloat, 8> a1 =
+                  has_k1 ? gdn_load_frag_dev_bf16(
+                               ctrl_solve + (sg * 16u) * kChunkSize + 48u, kChunkSize, fm, fn)
+                         : vec<bfloat, 8>(bfloat(0.0f));
+              nax_mma_16x16x32<bfloat, false>(D_sg, a0, a1, b0, b1);
+            }
+            {
+              simdgroup_barrier(mem_flags::mem_none);
+              const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+                  ctrl_solve + kCtrlResidualElements + (sg * 16u) * kChunkSize + 32u, kChunkSize, fm, fn);
+              const vec<bfloat, 8> a1 =
+                  has_k1 ? gdn_load_frag_dev_bf16(
+                               ctrl_solve + kCtrlResidualElements + (sg * 16u) * kChunkSize + 48u, kChunkSize, fm, fn)
+                         : vec<bfloat, 8>(bfloat(0.0f));
+              nax_mma_16x16x32<bfloat, false>(D_sg, a0, a1, b0, b1);
+            }
+          }
+          {
+            simdgroup_barrier(mem_flags::mem_none);
+            const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+                ctrl_solve + (sg * 16u) * kChunkSize + 32u, kChunkSize, fm, fn);
+            const vec<bfloat, 8> a1 =
+                has_k1 ? gdn_load_frag_dev_bf16(
+                             ctrl_solve + (sg * 16u) * kChunkSize + 48u, kChunkSize, fm, fn)
+                       : vec<bfloat, 8>(bfloat(0.0f));
+            const vec<bfloat, 8> b0 = gdn_load_frag_tg_bf16<16u>(tg_rhs_lo + 32u * 16u, fm, fn);
+            const vec<bfloat, 8> b1 =
+                has_k1 ? gdn_load_frag_tg_bf16<16u>(tg_rhs_lo + 48u * 16u, fm, fn)
+                       : vec<bfloat, 8>(bfloat(0.0f));
+            nax_mma_16x16x32<bfloat, false>(D_sg, a0, a1, b0, b1);
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      threadgroup bfloat *tg_delta_hi = tg_bf16 + 3072u; // Slot 3 [6144..8191]
+      threadgroup bfloat *tg_delta_lo = tg_bf16 + 4096u; // Slot 4 [8192..10239]
+      #pragma clang loop unroll(disable)
+      for (uint h = 0u; h < 2u; ++h) {
+        const uint r = sg * 16u + fm + h * 8u;
+        bfloat4 d_hi = bfloat4(bfloat(0.0f));
+        bfloat4 d_lo = bfloat4(bfloat(0.0f));
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+          const uint e = h * 4u + j;
+          if (r < clen && (fn + j) < l_dv_valid) {
+            bfloat hi, lo;
+            gdn_split_bf16(D_sg[e], hi, lo);
+            d_hi[j] = hi;
+            d_lo[j] = lo;
+          }
+        }
+        *reinterpret_cast<threadgroup bfloat4 *>(tg_delta_hi + r * 16u + fn) = d_hi;
+        *reinterpret_cast<threadgroup bfloat4 *>(tg_delta_lo + r * 16u + fn) = d_lo;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 3: Compute H_sg = pref * (nq @ (S_hi + S_lo)) via Slots 0..1 [0..4095],
+    // then immediately accumulate mqk @ delta (Slots 3..4) -> out_bf16!
+    {
+      device const bfloat *ws_nq = ws_nk + ulong(kChunkSize) * ulong(kKeyDim);
+      threadgroup float *my_f32 = tg_f32 + sg * 256u;
+      vec<float, 8> H_sg(0.0f);
+      #pragma clang loop unroll(disable)
+      for (uint rb = 0u; rb < n_rblks; ++rb) {
+        const uint r_base = rb * 16u;
+        vec<float, 8> part(0.0f);
+        {
+          const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+              ws_nq + r_base * kKeyDim + sg * 32u + 0u, kKeyDim, fm, fn);
+          const vec<bfloat, 8> a1 = gdn_load_frag_dev_bf16(
+              ws_nq + r_base * kKeyDim + sg * 32u + 16u, kKeyDim, fm, fn);
+          {
+            vec<bfloat, 8> sb0, sb1;
+            #pragma clang loop unroll(full)
+            for (ushort e = 0u; e < 8u; ++e) {
+              sb0[e] = bfloat(S0[e]);
+              sb1[e] = bfloat(S1[e]);
+            }
+            nax_mma_16x16x32<bfloat, true>(part, a0, a1, sb0, sb1);
+          }
+          if constexpr (sizeof(StateT) == 4u) {
+            simdgroup_barrier(mem_flags::mem_none);
+            vec<bfloat, 8> sb0, sb1;
+            #pragma clang loop unroll(full)
+            for (ushort e = 0u; e < 8u; ++e) {
+              sb0[e] = bfloat(S0[e] - float(bfloat(S0[e])));
+              sb1[e] = bfloat(S1[e] - float(bfloat(S1[e])));
+            }
+            nax_mma_16x16x32<bfloat, true>(part, a0, a1, sb0, sb1);
+          }
+        }
+        #pragma clang loop unroll(full)
+        for (uint h = 0u; h < 2u; ++h) {
+          *reinterpret_cast<threadgroup float4 *>(
+              my_f32 + (fm + h * 8u) * 16u + fn) =
+              float4(part[h * 4u + 0u], part[h * 4u + 1u],
+                     part[h * 4u + 2u], part[h * 4u + 3u]);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if ((sg >> 1u) == rh) {
-          const uint sub_m = (sg & 1u) * 16u;
+        if (sg == rb) {
           #pragma clang loop unroll(disable)
           for (uint h = 0u; h < 2u; ++h) {
-            const uint r = sg * 16u + fm + h * 8u;
+            const uint r = r_base + fm + h * 8u;
             const float pref = (r < clen) ? ctrl_pref[r] : 0.0f;
-            const uint idx_flat = (sub_m + fm + h * 8u) * 16u + fn;
+            const uint idx_flat = (fm + h * 8u) * 16u + fn;
             const float4 s0 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + idx_flat);
-            const float4 s1 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + 512u + idx_flat);
-            const float4 s2 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + 1024u + idx_flat);
-            const float4 s3 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + 1536u + idx_flat);
+            const float4 s1 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + 256u + idx_flat);
+            const float4 s2 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + 512u + idx_flat);
+            const float4 s3 = *reinterpret_cast<const threadgroup float4 *>(tg_f32 + 768u + idx_flat);
             const float4 tot = (((s0 + s1) + s2) + s3) * pref;
             #pragma clang loop unroll(full)
             for (uint j = 0u; j < 4u; ++j) {
@@ -1914,167 +2113,179 @@ inline void gdn_chunk_recurrence_dv16_task(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
-      // Stash H_sg into bytes [4096..8191] (disjoint from tg_delta [0..2047],
-      // tg_deltaSuffT [2048..4095], and tg_rhs [8192..10239]!) so H_sg is 0 GPRs
-      // across Step 2 AND Step 2 needs ZERO pre-write barrier (-1 barrier/chunk!).
-      threadgroup float4 *tg_H = reinterpret_cast<threadgroup float4 *>(tg_f32 + 1024u);
-      tg_H[tid * 2u + 0u] = float4(H_sg[0], H_sg[1], H_sg[2], H_sg[3]);
-      tg_H[tid * 2u + 1u] = float4(H_sg[4], H_sg[5], H_sg[6], H_sg[7]);
-    }
 
-    // Step 2: Row-major tg_rhs [64, 16] at [8192..10239] via TransposeB=false MMA!
-    // Writes row-major tg_delta [64, 16] (2 bfloat4 stores!) + tg_deltaSuffT [16, 64] -> 1 barrier!
-    {
-      threadgroup bfloat *tg_rhs = tg_bf16 + 4096u;        // bytes [8192 .. 10239], row-major [64, 16]
-      threadgroup bfloat *tg_delta = tg_bf16;              // bytes [0 .. 2047],    row-major [64, 16]
-      threadgroup bfloat *tg_deltaSuffT = tg_bf16 + 1024u; // bytes [2048 .. 4095], swiz [16, 64]
-      device const bfloat *ctrl_solve =
-          reinterpret_cast<device const bfloat *>(ctrl_raw);
-      device const float *ctrl_suff =
-          reinterpret_cast<device const float *>(ctrl_raw + kCtrlSuffByteOff);
-      vec<float, 8> D_sg(0.0f);
       if (sg * 16u < clen) {
+        device const bfloat *ctrl_mqk =
+            reinterpret_cast<device const bfloat *>(ctrl_raw + kCtrlMqkByteOff);
+        const threadgroup bfloat *tg_delta_hi = tg_bf16 + 3072u;
+        const threadgroup bfloat *tg_delta_lo = tg_bf16 + 4096u;
         {
-          const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
-              ctrl_solve + (sg * 16u) * kChunkSize + 0u, kChunkSize, fm, fn);
-          const vec<bfloat, 8> b0 =
-              gdn_load_frag_tg_bf16<16u>(tg_rhs + 0u * 16u, fm, fn);
           const bool has_k1 = (sg >= 1u) && (16u < clen);
-          const vec<bfloat, 8> a1 =
-              has_k1 ? gdn_load_frag_dev_bf16(
-                           ctrl_solve + (sg * 16u) * kChunkSize + 16u,
-                           kChunkSize, fm, fn)
-                     : vec<bfloat, 8>(bfloat(0.0f));
-          const vec<bfloat, 8> b1 =
-              has_k1 ? gdn_load_frag_tg_bf16<16u>(tg_rhs + 16u * 16u, fm, fn)
-                     : vec<bfloat, 8>(bfloat(0.0f));
-          nax_mma_16x16x32<bfloat, false>(D_sg, a0, a1, b0, b1);
+          {
+            const vec<bfloat, 8> b0 = gdn_load_frag_tg_bf16<16u>(tg_delta_hi + 0u * 16u, fm, fn);
+            const vec<bfloat, 8> b1 =
+                has_k1 ? gdn_load_frag_tg_bf16<16u>(tg_delta_hi + 16u * 16u, fm, fn)
+                       : vec<bfloat, 8>(bfloat(0.0f));
+            {
+              const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+                  ctrl_mqk + (sg * 16u) * kChunkSize + 0u, kChunkSize, fm, fn);
+              const vec<bfloat, 8> a1 =
+                  has_k1 ? gdn_load_frag_dev_bf16(
+                               ctrl_mqk + (sg * 16u) * kChunkSize + 16u, kChunkSize, fm, fn)
+                         : vec<bfloat, 8>(bfloat(0.0f));
+              nax_mma_16x16x32<bfloat, false>(H_sg, a0, a1, b0, b1);
+            }
+            {
+              simdgroup_barrier(mem_flags::mem_none);
+              const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+                  ctrl_mqk + kCtrlResidualElements + (sg * 16u) * kChunkSize + 0u, kChunkSize, fm, fn);
+              const vec<bfloat, 8> a1 =
+                  has_k1 ? gdn_load_frag_dev_bf16(
+                               ctrl_mqk + kCtrlResidualElements + (sg * 16u) * kChunkSize + 16u, kChunkSize, fm, fn)
+                         : vec<bfloat, 8>(bfloat(0.0f));
+              nax_mma_16x16x32<bfloat, false>(H_sg, a0, a1, b0, b1);
+            }
+          }
+          {
+            simdgroup_barrier(mem_flags::mem_none);
+            const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+                ctrl_mqk + (sg * 16u) * kChunkSize + 0u, kChunkSize, fm, fn);
+            const vec<bfloat, 8> a1 =
+                has_k1 ? gdn_load_frag_dev_bf16(
+                             ctrl_mqk + (sg * 16u) * kChunkSize + 16u, kChunkSize, fm, fn)
+                       : vec<bfloat, 8>(bfloat(0.0f));
+            const vec<bfloat, 8> b0 = gdn_load_frag_tg_bf16<16u>(tg_delta_lo + 0u * 16u, fm, fn);
+            const vec<bfloat, 8> b1 =
+                has_k1 ? gdn_load_frag_tg_bf16<16u>(tg_delta_lo + 16u * 16u, fm, fn)
+                       : vec<bfloat, 8>(bfloat(0.0f));
+            nax_mma_16x16x32<bfloat, false>(H_sg, a0, a1, b0, b1);
+          }
         }
         if (sg >= 2u && 32u < clen) {
           simdgroup_barrier(mem_flags::mem_none);
-          const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
-              ctrl_solve + (sg * 16u) * kChunkSize + 32u, kChunkSize, fm, fn);
-          const vec<bfloat, 8> b0 =
-              gdn_load_frag_tg_bf16<16u>(tg_rhs + 32u * 16u, fm, fn);
           const bool has_k1 = (sg >= 3u) && (48u < clen);
-          const vec<bfloat, 8> a1 =
-              has_k1 ? gdn_load_frag_dev_bf16(
-                           ctrl_solve + (sg * 16u) * kChunkSize + 48u,
-                           kChunkSize, fm, fn)
-                     : vec<bfloat, 8>(bfloat(0.0f));
-          const vec<bfloat, 8> b1 =
-              has_k1 ? gdn_load_frag_tg_bf16<16u>(tg_rhs + 48u * 16u, fm, fn)
-                     : vec<bfloat, 8>(bfloat(0.0f));
-          nax_mma_16x16x32<bfloat, false>(D_sg, a0, a1, b0, b1);
+          {
+            const vec<bfloat, 8> b0 = gdn_load_frag_tg_bf16<16u>(tg_delta_hi + 32u * 16u, fm, fn);
+            const vec<bfloat, 8> b1 =
+                has_k1 ? gdn_load_frag_tg_bf16<16u>(tg_delta_hi + 48u * 16u, fm, fn)
+                       : vec<bfloat, 8>(bfloat(0.0f));
+            {
+              const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+                  ctrl_mqk + (sg * 16u) * kChunkSize + 32u, kChunkSize, fm, fn);
+              const vec<bfloat, 8> a1 =
+                  has_k1 ? gdn_load_frag_dev_bf16(
+                               ctrl_mqk + (sg * 16u) * kChunkSize + 48u, kChunkSize, fm, fn)
+                         : vec<bfloat, 8>(bfloat(0.0f));
+              nax_mma_16x16x32<bfloat, false>(H_sg, a0, a1, b0, b1);
+            }
+            {
+              simdgroup_barrier(mem_flags::mem_none);
+              const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+                  ctrl_mqk + kCtrlResidualElements + (sg * 16u) * kChunkSize + 32u, kChunkSize, fm, fn);
+              const vec<bfloat, 8> a1 =
+                  has_k1 ? gdn_load_frag_dev_bf16(
+                               ctrl_mqk + kCtrlResidualElements + (sg * 16u) * kChunkSize + 48u, kChunkSize, fm, fn)
+                         : vec<bfloat, 8>(bfloat(0.0f));
+              nax_mma_16x16x32<bfloat, false>(H_sg, a0, a1, b0, b1);
+            }
+          }
+          {
+            simdgroup_barrier(mem_flags::mem_none);
+            const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
+                ctrl_mqk + (sg * 16u) * kChunkSize + 32u, kChunkSize, fm, fn);
+            const vec<bfloat, 8> a1 =
+                has_k1 ? gdn_load_frag_dev_bf16(
+                             ctrl_mqk + (sg * 16u) * kChunkSize + 48u, kChunkSize, fm, fn)
+                       : vec<bfloat, 8>(bfloat(0.0f));
+            const vec<bfloat, 8> b0 = gdn_load_frag_tg_bf16<16u>(tg_delta_lo + 32u * 16u, fm, fn);
+            const vec<bfloat, 8> b1 =
+                has_k1 ? gdn_load_frag_tg_bf16<16u>(tg_delta_lo + 48u * 16u, fm, fn)
+                       : vec<bfloat, 8>(bfloat(0.0f));
+            nax_mma_16x16x32<bfloat, false>(H_sg, a0, a1, b0, b1);
+          }
         }
-      }
-      #pragma clang loop unroll(disable)
-      for (uint h = 0u; h < 2u; ++h) {
-        const uint r = sg * 16u + fm + h * 8u;
-        const float suff = (r < clen) ? ctrl_suff[r] : 0.0f;
-        bfloat4 d_row = bfloat4(bfloat(0.0f));
+
+        const uint value_width = params.value_heads * kValDim;
         #pragma clang loop unroll(full)
-        for (uint j = 0u; j < 4u; ++j) {
-          const uint e = h * 4u + j;
-          const uint dv_l = fn + j;
-          const bool active = (r < clen) && (dv_l < l_dv_valid);
-          d_row[j] = active ? bfloat(D_sg[e]) : bfloat(0.0f);
-          tg_deltaSuffT[gdn_swiz64_idx(dv_l, r)] =
-              active ? bfloat(suff * D_sg[e]) : bfloat(0.0f);
-        }
-        *reinterpret_cast<threadgroup bfloat4 *>(tg_delta + r * 16u + fn) = d_row;
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Step 3: Reload H_sg from tg_H [4096..8191], accumulate mqk @ tg_delta (row-major) -> out_bf16!
-    if (sg * 16u < clen) {
-      const threadgroup float4 *tg_H =
-          reinterpret_cast<const threadgroup float4 *>(tg_f32 + 1024u);
-      const float4 h0 = tg_H[tid * 2u + 0u];
-      const float4 h1 = tg_H[tid * 2u + 1u];
-      vec<float, 8> H_sg(h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w);
-      device const bfloat *ctrl_mqk =
-          reinterpret_cast<device const bfloat *>(ctrl_raw + kCtrlMqkByteOff);
-      threadgroup bfloat *tg_delta = tg_bf16;
-      {
-        const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
-            ctrl_mqk + (sg * 16u) * kChunkSize + 0u, kChunkSize, fm, fn);
-        const vec<bfloat, 8> b0 =
-            gdn_load_frag_tg_bf16<16u>(tg_delta + 0u * 16u, fm, fn);
-        const bool has_k1 = (sg >= 1u) && (16u < clen);
-        const vec<bfloat, 8> a1 =
-            has_k1 ? gdn_load_frag_dev_bf16(
-                         ctrl_mqk + (sg * 16u) * kChunkSize + 16u,
-                         kChunkSize, fm, fn)
-                   : vec<bfloat, 8>(bfloat(0.0f));
-        const vec<bfloat, 8> b1 =
-            has_k1 ? gdn_load_frag_tg_bf16<16u>(tg_delta + 16u * 16u, fm, fn)
-                   : vec<bfloat, 8>(bfloat(0.0f));
-        nax_mma_16x16x32<bfloat, false>(H_sg, a0, a1, b0, b1);
-      }
-      if (sg >= 2u && 32u < clen) {
-        simdgroup_barrier(mem_flags::mem_none);
-        const vec<bfloat, 8> a0 = gdn_load_frag_dev_bf16(
-            ctrl_mqk + (sg * 16u) * kChunkSize + 32u, kChunkSize, fm, fn);
-        const vec<bfloat, 8> b0 =
-            gdn_load_frag_tg_bf16<16u>(tg_delta + 32u * 16u, fm, fn);
-        const bool has_k1 = (sg >= 3u) && (48u < clen);
-        const vec<bfloat, 8> a1 =
-            has_k1 ? gdn_load_frag_dev_bf16(
-                         ctrl_mqk + (sg * 16u) * kChunkSize + 48u,
-                         kChunkSize, fm, fn)
-                   : vec<bfloat, 8>(bfloat(0.0f));
-        const vec<bfloat, 8> b1 =
-            has_k1 ? gdn_load_frag_tg_bf16<16u>(tg_delta + 48u * 16u, fm, fn)
-                   : vec<bfloat, 8>(bfloat(0.0f));
-        nax_mma_16x16x32<bfloat, false>(H_sg, a0, a1, b0, b1);
-      }
-
-      const uint value_width = params.value_heads * kValDim;
-      #pragma clang loop unroll(full)
-      for (uint h = 0u; h < 2u; ++h) {
-        const uint r = sg * 16u + fm + h * 8u;
-        if (r < clen) {
-          if (l_fast16) {
-            *reinterpret_cast<device bfloat4 *>(
-                out_bf16 + ulong(t0 + r) * ulong(value_width) +
-                ulong(out_tg_col_base + fn)) = bfloat4(
-                bfloat(H_sg[h * 4u + 0u]), bfloat(H_sg[h * 4u + 1u]),
-                bfloat(H_sg[h * 4u + 2u]), bfloat(H_sg[h * 4u + 3u]));
-          } else {
-            device bfloat *dst =
-                out_bf16 + ulong(t0 + r) * ulong(value_width) +
-                ulong(out_tg_col_base);
-            #pragma clang loop unroll(full)
-            for (uint j = 0u; j < 4u; ++j) {
-              if (fn + j < l_dv_valid) {
-                dst[fn + j] = bfloat(H_sg[h * 4u + j]);
+        for (uint h = 0u; h < 2u; ++h) {
+          const uint r = sg * 16u + fm + h * 8u;
+          if (r < clen) {
+            if (l_fast16) {
+              *reinterpret_cast<device bfloat4 *>(
+                  out_bf16 + ulong(t0 + r) * ulong(value_width) +
+                  ulong(out_tg_col_base + fn)) = bfloat4(
+                  bfloat(H_sg[h * 4u + 0u]), bfloat(H_sg[h * 4u + 1u]),
+                  bfloat(H_sg[h * 4u + 2u]), bfloat(H_sg[h * 4u + 3u]));
+            } else {
+              device bfloat *dst =
+                  out_bf16 + ulong(t0 + r) * ulong(value_width) +
+                  ulong(out_tg_col_base);
+              #pragma clang loop unroll(full)
+              for (uint j = 0u; j < 4u; ++j) {
+                if (fn + j < l_dv_valid) {
+                  dst[fn + j] = bfloat(H_sg[h * 4u + j]);
+                }
               }
             }
           }
         }
       }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Step 4: Register-resident S = decay_last * S + tg_deltaSuffT @ ws_nk DIRECT
-    // via nax_mma_16x32x16_nn (compact non-unrolled loop preserves 5 TGs/core = 400 TGs!).
-    const float decay_last =
-        reinterpret_cast<device const float *>(ctrl_raw + kCtrlMetaByteOff)[0];
-    S0 *= decay_last;
-    S1 *= decay_last;
+    // Step 4: Stage swizzled tg_deltaSuffT_{hi,lo} into Slots 0..1 [0..4095],
+    // then update S = decay_last * S + (tg_deltaSuffT_hi + tg_deltaSuffT_lo) @ ws_nk!
     {
-      threadgroup bfloat *tg_deltaSuffT = tg_bf16 + 1024u; // bytes [2048 .. 4095]
-      const uint n_rblks = (clen + 15u) >> 4u;
+      const threadgroup bfloat *tg_delta_hi = tg_bf16 + 3072u;
+      const threadgroup bfloat *tg_delta_lo = tg_bf16 + 4096u;
+      threadgroup bfloat *tg_deltaSuffT_hi = tg_bf16;         // Slot 0 [0..2047]
+      threadgroup bfloat *tg_deltaSuffT_lo = tg_bf16 + 1024u; // Slot 1 [2048..4095]
+      device const float *ctrl_suff =
+          reinterpret_cast<device const float *>(ctrl_raw + kCtrlSuffByteOff);
+      #pragma clang loop unroll(disable)
+      for (uint h = 0u; h < 2u; ++h) {
+        const uint r = sg * 16u + fm + h * 8u;
+        const float suff = (r < clen) ? ctrl_suff[r] : 0.0f;
+        const bfloat4 d_hi =
+            *reinterpret_cast<const threadgroup bfloat4 *>(tg_delta_hi + r * 16u + fn);
+        const bfloat4 d_lo =
+            *reinterpret_cast<const threadgroup bfloat4 *>(tg_delta_lo + r * 16u + fn);
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+          const uint dv_l = fn + j;
+          bfloat ds_hi = bfloat(0.0f);
+          bfloat ds_lo = bfloat(0.0f);
+          if (r < clen && dv_l < l_dv_valid) {
+            gdn_split_bf16(suff * (float(d_hi[j]) + float(d_lo[j])), ds_hi, ds_lo);
+          }
+          const uint idx = gdn_swiz64_idx(dv_l, r);
+          tg_deltaSuffT_hi[idx] = ds_hi;
+          tg_deltaSuffT_lo[idx] = ds_lo;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const float decay_last =
+          reinterpret_cast<device const float *>(ctrl_raw + kCtrlMetaByteOff)[0];
+      S0 *= decay_last;
+      S1 *= decay_last;
       for (uint rb = 0u; rb < n_rblks; ++rb) {
         const uint r_base = rb * 16u;
-        const vec<bfloat, 8> a_ds =
-            gdn_load_frag_tg_swiz64(tg_deltaSuffT, 0u, r_base, fm, fn);
         const vec<bfloat, 8> b_nk0 = gdn_load_frag_dev_bf16(
             ws_nk + r_base * kKeyDim + sg * 32u + 0u, kKeyDim, fm, fn);
         const vec<bfloat, 8> b_nk1 = gdn_load_frag_dev_bf16(
             ws_nk + r_base * kKeyDim + sg * 32u + 16u, kKeyDim, fm, fn);
-        nax_mma_16x32x16_nn<bfloat>(S0, S1, a_ds, b_nk0, b_nk1);
+        {
+          const vec<bfloat, 8> a_ds =
+              gdn_load_frag_tg_swiz64(tg_deltaSuffT_hi, 0u, r_base, fm, fn);
+          nax_mma_16x32x16_nn<bfloat>(S0, S1, a_ds, b_nk0, b_nk1);
+        }
+        {
+          simdgroup_barrier(mem_flags::mem_none);
+          const vec<bfloat, 8> a_ds =
+              gdn_load_frag_tg_swiz64(tg_deltaSuffT_lo, 0u, r_base, fm, fn);
+          nax_mma_16x32x16_nn<bfloat>(S0, S1, a_ds, b_nk0, b_nk1);
+        }
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
