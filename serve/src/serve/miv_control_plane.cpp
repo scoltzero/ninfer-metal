@@ -1681,7 +1681,8 @@ nlohmann::json MivControlPlane::build_model_object(const ModelInstance &m) const
   return result;
 }
 
-MivControlResponse MivControlPlane::handle_list_models() const {
+MivControlResponse
+MivControlPlane::handle_list_models(const MivControlRequest &req) const {
   Json data = Json::array();
   std::unordered_set<std::string> existing_ids;
   const auto all_models = host_->models();
@@ -1709,34 +1710,64 @@ MivControlResponse MivControlPlane::handle_list_models() const {
   }
 
   if (!all_models.empty()) {
-    struct ClaudeSlot {
-      const char *id;
-      const char *tier;
-      const char *display_name;
-    };
-    static constexpr std::array<ClaudeSlot, 3> kClaudeSlots = {{
-        {"claude-opus", "opus", "Claude Opus (MIV)"},
-        {"claude-sonnet", "sonnet", "Claude Sonnet (MIV)"},
-        {"claude-haiku", "haiku", "Claude Haiku (MIV)"},
-    }};
     const auto policy = read_fallback_policy();
-    for (const auto &slot : kClaudeSlots) {
-      if (existing_ids.contains(slot.id)) {
-        continue;
+    bool include_claude_tiers =
+        !policy.opus_model.empty() || !policy.sonnet_model.empty() ||
+        !policy.haiku_model.empty();
+    if (!include_claude_tiers) {
+      if (const char *env_flag = std::getenv("MIV_CLAUDE_DESKTOP_MODELS");
+          env_flag != nullptr &&
+          (std::string_view(env_flag) == "1" ||
+           ascii_iequals(env_flag, "true"))) {
+        include_claude_tiers = true;
       }
-      const auto resolved = resolve_model_candidate(slot.id, policy);
-      if (resolved == nullptr) {
-        continue;
+    }
+    if (!include_claude_tiers) {
+      for (const auto &[hk, hv] : req.headers) {
+        if (ascii_iequals(hk, "anthropic-version") ||
+            ascii_iequals(hk, "anthropic-beta")) {
+          include_claude_tiers = true;
+          break;
+        }
+        if (ascii_iequals(hk, "user-agent")) {
+          const std::string lower_ua = to_lower_ascii(hv);
+          if (lower_ua.find("claude") != std::string::npos ||
+              lower_ua.find("anthropic") != std::string::npos) {
+            include_claude_tiers = true;
+            break;
+          }
+        }
       }
-      Json tier_obj = build_model_object(*resolved);
-      tier_obj["id"] = slot.id;
-      tier_obj["alias_of"] = resolved->id;
-      tier_obj["display_name"] = slot.display_name;
-      tier_obj["created_at"] = "2026-01-01T00:00:00Z";
-      tier_obj["anthropic_family_tier"] = slot.tier;
-      tier_obj["is_family_default"] = true;
-      existing_ids.insert(slot.id);
-      data.push_back(std::move(tier_obj));
+    }
+    if (include_claude_tiers) {
+      struct ClaudeSlot {
+        const char *id;
+        const char *tier;
+        const char *display_name;
+      };
+      static constexpr std::array<ClaudeSlot, 3> kClaudeSlots = {{
+          {"claude-opus", "opus", "Claude Opus (MIV)"},
+          {"claude-sonnet", "sonnet", "Claude Sonnet (MIV)"},
+          {"claude-haiku", "haiku", "Claude Haiku (MIV)"},
+      }};
+      for (const auto &slot : kClaudeSlots) {
+        if (existing_ids.contains(slot.id)) {
+          continue;
+        }
+        const auto resolved = resolve_model_candidate(slot.id, policy);
+        if (resolved == nullptr) {
+          continue;
+        }
+        Json tier_obj = build_model_object(*resolved);
+        tier_obj["id"] = slot.id;
+        tier_obj["alias_of"] = resolved->id;
+        tier_obj["display_name"] = slot.display_name;
+        tier_obj["created_at"] = "2026-01-01T00:00:00Z";
+        tier_obj["anthropic_family_tier"] = slot.tier;
+        tier_obj["is_family_default"] = true;
+        existing_ids.insert(slot.id);
+        data.push_back(std::move(tier_obj));
+      }
     }
   }
 
@@ -1834,15 +1865,20 @@ MivControlPlane::handle_get_model(std::string_view requested_id) const {
     }
   }
 
-  const auto resolved = resolve_target_model(trimmed, "/v1/models");
-  if (resolved.model != nullptr) {
+  const auto policy = read_fallback_policy();
+  auto resolved_model = resolve_model_candidate(trimmed, policy);
+  if (resolved_model == nullptr && slot_check != trimmed &&
+      !slot_check.empty()) {
+    resolved_model = resolve_model_candidate(slot_check, policy);
+  }
+  if (resolved_model != nullptr) {
     if (!direct_physical_or_alias) {
       const std::string lower_slot = to_lower_ascii(slot_check);
       if (lower_slot == "claude-opus" || lower_slot == "claude-sonnet" ||
           lower_slot == "claude-haiku") {
-        Json tier_obj = build_model_object(*resolved.model);
+        Json tier_obj = build_model_object(*resolved_model);
         tier_obj["id"] = lower_slot;
-        tier_obj["alias_of"] = resolved.model->id;
+        tier_obj["alias_of"] = resolved_model->id;
         tier_obj["display_name"] = lower_slot == "claude-opus"
                                        ? "Claude Opus (MIV)"
                                        : (lower_slot == "claude-sonnet"
@@ -1854,7 +1890,7 @@ MivControlPlane::handle_get_model(std::string_view requested_id) const {
         return make_json_response(200, std::move(tier_obj));
       }
     }
-    return make_json_response(200, build_model_object(*resolved.model));
+    return make_json_response(200, build_model_object(*resolved_model));
   }
   return make_openai_error_response(404, "Model '" + decoded + "' not found",
                                     "invalid_request_error", "model_not_found");
@@ -3139,7 +3175,7 @@ MivControlPlane::handle_route(const MivControlRequest &req) {
       return maybe_strip_head(handle_metrics());
     }
     if (path == "/v1/models" || path == "/v1/v1/models") {
-      return maybe_strip_head(handle_list_models());
+      return maybe_strip_head(handle_list_models(req));
     }
     if (path == "/v1/models/status" || path == "/v1/v1/models/status") {
       return maybe_strip_head(handle_models_status());

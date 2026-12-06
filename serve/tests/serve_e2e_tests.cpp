@@ -8953,7 +8953,7 @@ void test_codex_claude_high_compat_e2e() {
             "omitted max_output_tokens on 64K model must resolve to 32768, got " +
                 std::to_string(recs.back().max_new_tokens));
       const std::string decoded_prompt =
-          assets.tokenizer->decode(recs.back().prompt_tokens, false);
+          assets.tokenizer->decode(recs.back().prompt_tokens);
       check(decoded_prompt.find("WINDOWS_SHELL_SYSTEM_RULE_MARKER") !=
                 std::string::npos,
             "/v1/responses instructions must be rendered into model prompt: " +
@@ -9056,6 +9056,187 @@ void test_codex_claude_high_compat_e2e() {
             "unsupported regex lookahead schema must degrade gracefully to "
             "best_effort_unconstrained: " +
                 (rf ? std::to_string(rf->status) + " " + rf->body : "null"));
+    }
+
+    // 4) 9-Harness Discovery (/v1/models/status, Claude 3p tiers vs Copilot clean list)
+    //    & <provider>/<model> prefix routing with echoed model preservation.
+    {
+      auto r_st = client.Get("/v1/models/status");
+      check(r_st && r_st->status == 200,
+            "GET /v1/models/status must return 200");
+      const auto st_json = Json::parse(r_st->body);
+      check(st_json.at("models").size() == 1U &&
+                st_json.at("models")[0].value("id", "") == "qwen-compat-e2e" &&
+                st_json.at("models")[0].value("model_type", "") == "llm",
+            "/v1/models/status metadata mismatch: " + r_st->body);
+
+      auto r_plain = client.Get("/v1/models");
+      check(r_plain && r_plain->status == 200 &&
+                Json::parse(r_plain->body).at("data").size() == 1U &&
+                Json::parse(r_plain->body).at("data")[0].value("model_type", "") ==
+                    "llm",
+            "plain GET /v1/models must expose model_type=llm without synthetic "
+            "claude-* pollution: " +
+                (r_plain ? r_plain->body : "null"));
+
+      httplib::Headers anth_hdrs = {{"anthropic-version", "2023-06-01"}};
+      auto r_cd = client.Get("/v1/models", anth_hdrs);
+      check(r_cd && r_cd->status == 200 &&
+                Json::parse(r_cd->body).at("data").size() == 4U,
+            "Anthropic GET /v1/models must include claude-opus/sonnet/haiku: " +
+                (r_cd ? r_cd->body : "null"));
+
+      Json chat_prefixed = {
+          {"model", "miv/Qwen-Compat-E2E"},
+          {"max_tokens", 8},
+          {"stop", Json::array({"", "STOP_NOW"})},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "run tool"}},
+               {{"role", "assistant"},
+                {"content", nullptr},
+                {"tool_calls",
+                 Json::array({{{"id", "call_dict_1"},
+                               {"type", "function"},
+                               {"function",
+                                {{"name", "exec_command"},
+                                 {"arguments", {{"cmd", "ls"}}}}}}})}},
+               {{"role", "tool"},
+                {"tool_call_id", "call_dict_1"},
+                {"content", nullptr}},
+               {{"role", "user"}, {"content", "summarize"}},
+           })},
+      };
+      auto r_cp = client.Post("/v1/chat/completions", chat_prefixed.dump(),
+                              "application/json");
+      check(r_cp && r_cp->status == 200 &&
+                Json::parse(r_cp->body).value("model", "") ==
+                    "miv/Qwen-Compat-E2E",
+            "<provider>/<model> case-insensitive routing + dict arguments + "
+            "echoed model failed: " +
+                (r_cp ? std::to_string(r_cp->status) + " " + r_cp->body
+                      : "null"));
+    }
+
+    // 5) previous_response_id Turn 2+ inherits Turn 1 instructions & tools.
+    {
+      Json turn1 = {
+          {"model", "qwen-compat-e2e"},
+          {"instructions", "INHERITED_CODEX_INSTRUCTIONS_99"},
+          {"tools",
+           Json::array({{{"type", "function"},
+                         {"name", "apply_patch_custom"},
+                         {"parameters", {{"type", "object"}}}}})},
+          {"input", "first turn"},
+          {"max_output_tokens", 8},
+          {"store", true},
+      };
+      auto r1 = client.Post("/v1/responses", turn1.dump(), "application/json");
+      check(r1 && r1->status == 200, "turn1 /v1/responses failed");
+      const std::string prev_id = Json::parse(r1->body).at("id").get<std::string>();
+
+      Json turn2 = {
+          {"model", "qwen-compat-e2e"},
+          {"previous_response_id", prev_id},
+          {"input", "second turn omitting instructions and tools"},
+          {"max_output_tokens", 8},
+          {"store", true},
+      };
+      auto r2 = client.Post("/v1/responses", turn2.dump(), "application/json");
+      check(r2 && r2->status == 200,
+            "turn2 /v1/responses with previous_response_id failed: " +
+                (r2 ? std::to_string(r2->status) + " " + r2->body : "null"));
+      const auto r2_json = Json::parse(r2->body);
+      const std::string decoded_t2 =
+          assets.tokenizer->decode(backend->recorded().back().prompt_tokens);
+      check(decoded_t2.find("INHERITED_CODEX_INSTRUCTIONS_99") !=
+                    std::string::npos &&
+                r2_json.dump().find("apply_patch_custom") !=
+                    std::string::npos,
+            "turn2 previous_response_id must inherit Turn 1 instructions & "
+            "tools, got prompt: " +
+                decoded_t2 + " body: " + r2->body);
+    }
+
+    // 6) Anthropic /v1/messages lenient thinking (missing budget_tokens),
+    //    server-side tool stripping, echoed tier alias & Anthropic 400 envelope.
+    {
+      Json msg_req = {
+          {"model", "claude-sonnet-4-6"},
+          {"max_tokens", nullptr},
+          {"thinking", {{"type", "enabled"}}},
+          {"tools",
+           Json::array({{{"type", "computer_20250124"}, {"name", "computer"}}})},
+          {"messages", {{{"role", "user"}, {"content", "hello claude"}}}},
+      };
+      auto rm =
+          client.Post("/v1/messages", msg_req.dump(), "application/json");
+      check(rm && rm->status == 200 &&
+                Json::parse(rm->body).value("model", "") == "claude-sonnet-4-6",
+            "/v1/messages lenient thinking + server tool strip failed: " +
+                (rm ? std::to_string(rm->status) + " " + rm->body : "null"));
+      const std::string decoded_msg =
+          assets.tokenizer->decode(backend->recorded().back().prompt_tokens);
+      check(decoded_msg.find("computer") == std::string::npos,
+            "server-side tool without input_schema must not leak into prompt");
+
+      auto rm_err = client.Post(
+          "/v1/messages",
+          Json{{"model", "claude-sonnet-4-6"}, {"messages", Json::array()}}
+              .dump(),
+          "application/json");
+      check(rm_err && rm_err->status >= 400 &&
+                Json::parse(rm_err->body).value("type", "") == "error",
+            "/v1/messages validation error must return Anthropic error "
+            "envelope: " +
+                (rm_err ? rm_err->body : "null"));
+    }
+
+    // 7) OpenClaw / pi-ai SSE stream consistency (single chunk id + echoed prefix model).
+    {
+      std::string sse_buf;
+      httplib::Request sreq;
+      sreq.method = "POST";
+      sreq.path = "/v1/chat/completions";
+      sreq.set_header("Content-Type", "application/json");
+      sreq.body = Json{
+          {"model", "omlx/qwen-compat-e2e"},
+          {"stream", true},
+          {"max_tokens", 6},
+          {"messages", {{{"role", "user"}, {"content", "ping openclaw"}}}},
+      }
+                      .dump();
+      sreq.content_receiver = [&](const char *data, std::size_t len,
+                                  std::uint64_t, std::uint64_t) {
+        sse_buf.append(data, len);
+        return true;
+      };
+      httplib::Response sres;
+      httplib::Error serr = httplib::Error::Success;
+      check(client.send(sreq, sres, serr) && sres.status == 200,
+            "OpenClaw streaming /v1/chat/completions failed");
+      std::string seen_id;
+      int chunk_count = 0;
+      std::istringstream iss(sse_buf);
+      std::string line;
+      while (std::getline(iss, line)) {
+        if (!line.starts_with("data: ")) continue;
+        const std::string payload = line.substr(6);
+        if (payload == "[DONE]" || payload == "[DONE]\r") continue;
+        const auto cj = Json::parse(payload);
+        if (cj.value("object", "") == "chat.completion.chunk") {
+          ++chunk_count;
+          const std::string cid = cj.value("id", "");
+          check(!cid.empty(), "SSE chunk id must be non-empty");
+          if (seen_id.empty()) seen_id = cid;
+          check(cid == seen_id,
+                "all SSE chunks (including keepalive) must share one id: " +
+                    cid + " vs " + seen_id);
+          check(cj.value("model", "") == "omlx/qwen-compat-e2e",
+                "SSE chunk must echo requested model: " + cj.dump());
+        }
+      }
+      check(chunk_count >= 2, "expected multiple SSE chunks on OpenClaw stream");
     }
   } catch (...) {
     cleanup();

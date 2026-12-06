@@ -115,6 +115,38 @@ impl GatewayAppState {
             .unwrap_or(false)
     }
 
+    /// Returns true when `requested` is a recognized alias, case-variant, Claude
+    /// tier slot, or `<provider>/<model>` prefix of `resolved_id` (echo `requested`),
+    /// vs an unknown missing model redirected by `model_fallback_file` (echo `resolved_id`).
+    pub fn is_echoable_alias(&self, requested: &str, resolved_id: &str) -> bool {
+        if requested.is_empty() || requested == resolved_id {
+            return false;
+        }
+        let check_stem = |s: &str| -> bool {
+            let lower = s.to_ascii_lowercase();
+            if s.eq_ignore_ascii_case(resolved_id)
+                || lower.starts_with("claude-")
+                || matches!(lower.as_str(), "opus" | "sonnet" | "haiku" | "default")
+            {
+                return true;
+            }
+            self.loaded_models
+                .lock()
+                .ok()
+                .and_then(|models| {
+                    models
+                        .iter()
+                        .find(|m| m.id == resolved_id)
+                        .map(|m| m.aliases.iter().any(|a| a.eq_ignore_ascii_case(s)))
+                })
+                .unwrap_or(false)
+        };
+        check_stem(requested)
+            || requested
+                .split_once('/')
+                .is_some_and(|(_, tail)| !tail.is_empty() && check_stem(tail))
+    }
+
     pub fn primary_or_first_model_id(&self) -> Option<String> {
         let cfg_primary = self.bridge.server_config().primary_model_id;
         if !cfg_primary.is_empty() {

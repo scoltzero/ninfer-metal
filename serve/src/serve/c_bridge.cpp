@@ -1283,7 +1283,15 @@ OrderedJson repair_messages_for_template(
     }
   }
 
-  auto merge_consecutive_roles = [&]() {
+  const bool strict_alternating_template = [&]() {
+    if (chat_template == nullptr) return false;
+    std::string lower_src = chat_template->source();
+    for (char &ch : lower_src) ch = ascii_lower_ch(ch);
+    return lower_src.find("alternate") != std::string::npos ||
+           lower_src.find("u/a/u/a") != std::string::npos;
+  }();
+
+  auto merge_consecutive_roles = [&](bool merge_users) {
     if (msgs.size() < 2U) return;
     const std::size_t n = msgs.size();
     auto flags = make_marked_vec(n);
@@ -1296,7 +1304,8 @@ OrderedJson repair_messages_for_template(
         const std::string prev_role = merged.back().value("role", "");
         const std::string curr_role = curr.value("role", "");
         if (prev_role == curr_role &&
-            (curr_role == "user" || curr_role == "assistant")) {
+            (curr_role == "assistant" ||
+             (merge_users && curr_role == "user"))) {
           auto &prev = merged.back();
           prev["content"] = merge_message_contents(
               prev.contains("content") ? prev.at("content") : OrderedJson(""),
@@ -1338,7 +1347,7 @@ OrderedJson repair_messages_for_template(
     apply_marked_vec(next_flags);
   };
 
-  merge_consecutive_roles();
+  merge_consecutive_roles(strict_alternating_template);
 
   // Sort contiguous role:"tool" messages to match preceding assistant.tool_calls ID order.
   {
@@ -1465,7 +1474,7 @@ OrderedJson repair_messages_for_template(
       }
     }
     if (downgraded) {
-      merge_consecutive_roles();
+      merge_consecutive_roles(strict_alternating_template);
     }
   }
 

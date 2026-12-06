@@ -186,6 +186,7 @@ pub(crate) struct MivQwen3ReasoningParser {
     in_reasoning: bool,
     stripped_start: bool,
     closed_reasoning: bool,
+    emitted_reasoning: bool,
     seen_non_ws_normal: bool,
     trim_reasoning_lead: bool,
     trim_normal_lead: bool,
@@ -198,6 +199,7 @@ impl MivQwen3ReasoningParser {
             in_reasoning: false,
             stripped_start: false,
             closed_reasoning: false,
+            emitted_reasoning: false,
             seen_non_ws_normal: false,
             trim_reasoning_lead: true,
             trim_normal_lead: false,
@@ -241,6 +243,18 @@ impl MivQwen3ReasoningParser {
 
 impl ReasoningParser for MivQwen3ReasoningParser {
     fn detect_and_parse_reasoning(&mut self, text: &str) -> Result<ReasonResult, ParseError> {
+        let mut text = text;
+        if self.in_reasoning {
+            // Absorb an empty prefill/reconciliation close tag (e.g. `</think>` injected
+            // when `prompt_opens_think == false` while `require_reasoning == true`) without
+            // locking out a subsequent model-emitted `<think>...</think>` block.
+            let trimmed_lead = text.trim_start_matches([' ', '\t', '\r', '\n']);
+            if let Some((0, close_tag)) = find_earliest_tag(trimmed_lead, THINK_CLOSE_TAGS) {
+                text = trimmed_lead[close_tag.len()..].trim_start_matches(['\r', '\n']);
+                self.in_reasoning = false;
+                self.stripped_start = false;
+            }
+        }
         if text.is_empty() {
             return Ok(ReasonResult::normal(String::new()));
         }
@@ -258,21 +272,19 @@ impl ReasoningParser for MivQwen3ReasoningParser {
             if self.closed_reasoning || self.seen_non_ws_normal {
                 return Ok(ReasonResult::normal(text.to_string()));
             }
-            let open_hit = find_earliest_tag(text, THINK_OPEN_TAGS);
-            let close_hit = find_earliest_tag(text, THINK_CLOSE_TAGS);
-
             // Absorb a stray leading `</think>` before any non-whitespace content.
-            if let Some((cpos, ctag)) = close_hit {
-                if open_hit.is_none_or(|(opos, _)| cpos < opos) && text[..cpos].trim().is_empty() {
-                    self.closed_reasoning = true;
-                    let after = text[cpos + ctag.len()..].trim_start_matches(['\r', '\n']);
-                    if !after.trim().is_empty() {
-                        self.seen_non_ws_normal = true;
+            if let Some((cpos, ctag)) = find_earliest_tag(text, THINK_CLOSE_TAGS) {
+                let open_first = find_earliest_tag(text, THINK_OPEN_TAGS);
+                if open_first.is_none_or(|(opos, _)| cpos < opos) && text[..cpos].trim().is_empty() {
+                    text = text[cpos + ctag.len()..].trim_start_matches(['\r', '\n']);
+                    if text.is_empty() {
+                        self.closed_reasoning = true;
+                        return Ok(ReasonResult::normal(String::new()));
                     }
-                    return Ok(ReasonResult::normal(after.to_string()));
                 }
             }
 
+            let open_hit = find_earliest_tag(text, THINK_OPEN_TAGS);
             let Some((idx, open_tag)) = open_hit else {
                 if !text.trim().is_empty() {
                     self.seen_non_ws_normal = true;
@@ -336,102 +348,125 @@ impl ReasoningParser for MivQwen3ReasoningParser {
         let mut reasoning_out = String::new();
         let mut normal_out = String::new();
 
-        if !self.in_reasoning && !self.closed_reasoning && !self.seen_non_ws_normal && !self.stripped_start {
-            let open_hit = find_earliest_tag(&self.buf, THINK_OPEN_TAGS);
-            let close_hit = find_earliest_tag(&self.buf, THINK_CLOSE_TAGS);
+        for _ in 0..2 {
+            if !self.in_reasoning && !self.closed_reasoning && !self.seen_non_ws_normal && !self.stripped_start {
+                let open_hit = find_earliest_tag(&self.buf, THINK_OPEN_TAGS);
+                let close_hit = find_earliest_tag(&self.buf, THINK_CLOSE_TAGS);
 
-            if let Some((cpos, ctag)) = close_hit.filter(|&(cp, _)| open_hit.is_none_or(|(op, _)| cp < op)) {
-                if self.buf[..cpos].trim().is_empty() {
-                    // Stray leading `</think>` before any content: absorb cleanly.
-                    self.buf.drain(..cpos + ctag.len());
-                    self.closed_reasoning = true;
-                    self.trim_normal_lead = true;
-                } else {
-                    // Non-whitespace prose preceded `</think>` without `<think>`: lock out tags.
-                    self.seen_non_ws_normal = true;
-                }
-            } else if let Some((idx, open_tag)) = open_hit {
-                let before = &self.buf[..idx];
-                if !before.trim().is_empty() {
-                    // Non-whitespace normal text preceded `<think>`: treat `<think>` as literal prose/code!
-                    self.seen_non_ws_normal = true;
-                } else {
-                    let clean_before = before.trim_matches(['\r', '\n']);
-                    if !clean_before.is_empty() {
-                        normal_out.push_str(clean_before);
-                    }
-                    self.buf.drain(..idx + open_tag.len());
-                    self.in_reasoning = true;
-                    self.stripped_start = true;
-                    self.trim_reasoning_lead = true;
-                }
-            } else {
-                let hold = trailing_any_prefix_len(&self.buf, Self::all_open_and_close_markers());
-                let emit = self.buf.len() - hold;
-                if emit > 0 {
-                    let piece = &self.buf[..emit];
-                    if !piece.trim().is_empty() {
+                if let Some((cpos, ctag)) = close_hit.filter(|&(cp, _)| open_hit.is_none_or(|(op, _)| cp < op)) {
+                    if self.buf[..cpos].trim().is_empty() {
+                        // Stray leading `</think>` before any content: absorb without locking out `<think>`.
+                        self.buf.drain(..cpos + ctag.len());
+                        self.trim_normal_lead = true;
+                        continue;
+                    } else {
+                        // Non-whitespace prose preceded `</think>` without `<think>`: lock out tags.
                         self.seen_non_ws_normal = true;
                     }
-                    normal_out.push_str(piece);
-                    self.buf.drain(..emit);
-                }
-                return Ok(ReasonResult::new(normal_out, reasoning_out));
-            }
-        }
-
-        if self.in_reasoning {
-            // If prompt prefilled `<think>` (`stripped_start == true`) and model echoed an open tag at byte 0, strip it.
-            if self.trim_reasoning_lead {
-                if let Some((0, open_tag)) = find_earliest_tag(&self.buf, THINK_OPEN_TAGS) {
-                    self.buf.drain(..open_tag.len());
-                } else if THINK_OPEN_TAGS.iter().any(|t| t.starts_with(&self.buf) && !self.buf.is_empty()) {
+                } else if let Some((idx, open_tag)) = open_hit {
+                    let before = &self.buf[..idx];
+                    if !before.trim().is_empty() {
+                        // Non-whitespace normal text preceded `<think>`: treat `<think>` as literal prose/code!
+                        self.seen_non_ws_normal = true;
+                    } else {
+                        let clean_before = before.trim_matches(['\r', '\n']);
+                        if !clean_before.is_empty() {
+                            normal_out.push_str(clean_before);
+                        }
+                        self.buf.drain(..idx + open_tag.len());
+                        self.in_reasoning = true;
+                        self.stripped_start = true;
+                        self.trim_reasoning_lead = true;
+                    }
+                } else {
+                    let hold = trailing_any_prefix_len(&self.buf, Self::all_open_and_close_markers());
+                    let emit = self.buf.len() - hold;
+                    if emit > 0 {
+                        let piece = &self.buf[..emit];
+                        if !piece.trim().is_empty() {
+                            self.seen_non_ws_normal = true;
+                        }
+                        normal_out.push_str(piece);
+                        self.buf.drain(..emit);
+                    }
                     return Ok(ReasonResult::new(normal_out, reasoning_out));
                 }
-                let trimmed = self.buf.trim_start_matches(['\r', '\n']).len();
-                let drop_n = self.buf.len() - trimmed;
-                if drop_n > 0 {
-                    self.buf.drain(..drop_n);
-                }
-                if !self.buf.is_empty() {
-                    self.trim_reasoning_lead = false;
-                }
             }
 
-            let close_hit = find_earliest_tag(&self.buf, THINK_CLOSE_TAGS);
-            let tool_match = find_implicit_tool_opener(&self.buf, false);
-
-            let implicit_pos = match tool_match {
-                ImplicitToolMatch::Found(tp) if close_hit.is_none_or(|(cp, _)| tp < cp) => Some(tp),
-                _ => None,
-            };
-
-            if let Some(tpos) = implicit_pos {
-                let r_piece = self.buf[..tpos].trim_end_matches(['\r', '\n']);
-                reasoning_out.push_str(r_piece);
-                self.buf.drain(..tpos);
-                self.in_reasoning = false;
-                self.closed_reasoning = true;
-                self.trim_normal_lead = false;
-            } else if let Some((end_idx, close_tag)) = close_hit {
-                let r_piece = self.buf[..end_idx].trim_end_matches(['\r', '\n']);
-                reasoning_out.push_str(r_piece);
-                self.buf.drain(..end_idx + close_tag.len());
-                self.in_reasoning = false;
-                self.closed_reasoning = true;
-                self.trim_normal_lead = true;
-            } else {
-                let tail_hold = trailing_any_prefix_len(&self.buf, Self::all_close_and_tool_markers());
-                let mut emit = self.buf.len() - tail_hold;
-                if let ImplicitToolMatch::HoldFrom(hpos) = tool_match {
-                    emit = emit.min(hpos);
+            if self.in_reasoning {
+                // If prompt prefilled `<think>` and model echoed an open tag at byte 0, strip it.
+                if self.trim_reasoning_lead {
+                    if let Some((0, open_tag)) = find_earliest_tag(&self.buf, THINK_OPEN_TAGS) {
+                        self.buf.drain(..open_tag.len());
+                    } else if THINK_OPEN_TAGS.iter().any(|t| t.starts_with(&self.buf) && !self.buf.is_empty()) {
+                        return Ok(ReasonResult::new(normal_out, reasoning_out));
+                    }
+                    let trimmed = self.buf.trim_start_matches(['\r', '\n']).len();
+                    let drop_n = self.buf.len() - trimmed;
+                    if drop_n > 0 {
+                        self.buf.drain(..drop_n);
+                    }
+                    if !self.buf.is_empty()
+                        && find_earliest_tag(&self.buf, THINK_CLOSE_TAGS).is_none_or(|(cp, _)| cp > 0)
+                        && !THINK_CLOSE_TAGS.iter().any(|t| t.starts_with(&self.buf))
+                    {
+                        self.trim_reasoning_lead = false;
+                    }
                 }
-                if emit > 0 {
-                    reasoning_out.push_str(&self.buf[..emit]);
-                    self.buf.drain(..emit);
+
+                let close_hit = find_earliest_tag(&self.buf, THINK_CLOSE_TAGS);
+                let tool_match = find_implicit_tool_opener(&self.buf, false);
+
+                let implicit_pos = match tool_match {
+                    ImplicitToolMatch::Found(tp) if close_hit.is_none_or(|(cp, _)| tp < cp) => Some(tp),
+                    _ => None,
+                };
+
+                if let Some(tpos) = implicit_pos {
+                    let r_piece = self.buf[..tpos].trim_end_matches(['\r', '\n']);
+                    if !r_piece.is_empty() {
+                        self.emitted_reasoning = true;
+                        reasoning_out.push_str(r_piece);
+                    }
+                    self.buf.drain(..tpos);
+                    self.in_reasoning = false;
+                    self.closed_reasoning = true;
+                    self.trim_normal_lead = false;
+                    break;
+                } else if let Some((end_idx, close_tag)) = close_hit {
+                    let r_piece = self.buf[..end_idx].trim_end_matches(['\r', '\n']);
+                    let was_empty = !self.emitted_reasoning && r_piece.trim().is_empty();
+                    if !r_piece.is_empty() {
+                        self.emitted_reasoning = true;
+                        reasoning_out.push_str(r_piece);
+                    }
+                    self.buf.drain(..end_idx + close_tag.len());
+                    self.in_reasoning = false;
+                    self.trim_normal_lead = true;
+                    if was_empty {
+                        // Synthetic/empty prefill close (`</think>`): allow a real `<think>` right after!
+                        self.stripped_start = false;
+                        continue;
+                    }
+                    self.closed_reasoning = true;
+                    break;
+                } else {
+                    let tail_hold = trailing_any_prefix_len(&self.buf, Self::all_close_and_tool_markers());
+                    let mut emit = self.buf.len() - tail_hold;
+                    if let ImplicitToolMatch::HoldFrom(hpos) = tool_match {
+                        emit = emit.min(hpos);
+                    }
+                    if emit > 0 {
+                        if !self.buf[..emit].trim().is_empty() {
+                            self.emitted_reasoning = true;
+                        }
+                        reasoning_out.push_str(&self.buf[..emit]);
+                        self.buf.drain(..emit);
+                    }
+                    return Ok(ReasonResult::new(normal_out, reasoning_out));
                 }
-                return Ok(ReasonResult::new(normal_out, reasoning_out));
             }
+            break;
         }
 
         if !self.in_reasoning {

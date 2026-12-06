@@ -207,7 +207,8 @@ private:
 
   [[nodiscard]] MivControlResponse handle_health() const;
   [[nodiscard]] MivControlResponse handle_metrics() const;
-  [[nodiscard]] MivControlResponse handle_list_models() const;
+  [[nodiscard]] MivControlResponse
+  handle_list_models(const MivControlRequest &req) const;
   [[nodiscard]] MivControlResponse handle_models_status() const;
   [[nodiscard]] MivControlResponse
   handle_get_model(std::string_view requested_id) const;

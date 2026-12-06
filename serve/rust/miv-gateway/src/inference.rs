@@ -1014,13 +1014,11 @@ pub async fn inference_ctx_layer(
         let requested = obj.get("model").and_then(Value::as_str).unwrap_or("").to_string();
         match state.bridge.resolve_model(&requested, &path, &parts.headers) {
             Ok(id) => {
-                display_model = if requested.is_empty() {
-                    id.clone()
-                } else {
-                    requested.clone()
-                };
-                if !requested.is_empty() && id != requested {
+                if state.is_echoable_alias(&requested, &id) {
+                    display_model = requested.clone();
                     echo_model = Some(requested);
+                } else {
+                    display_model = id.clone();
                 }
                 if id != obj.get("model").and_then(Value::as_str).unwrap_or("") {
                     obj.insert("model".into(), Value::String(id.clone()));
