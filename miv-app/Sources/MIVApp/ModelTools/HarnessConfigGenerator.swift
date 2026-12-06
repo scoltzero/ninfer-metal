@@ -28,6 +28,21 @@ struct HarnessConfigFileArtifact: Equatable, Identifiable, Sendable {
     let displayPath: String
     let content: String
     let isSecret: Bool
+    let validationError: String?
+
+    init(
+        targetURL: URL,
+        displayPath: String,
+        content: String,
+        isSecret: Bool,
+        validationError: String? = nil
+    ) {
+        self.targetURL = targetURL
+        self.displayPath = displayPath
+        self.content = content
+        self.isSecret = isSecret
+        self.validationError = validationError
+    }
 }
 
 struct HarnessGeneratedBundle: Equatable, Sendable {
@@ -45,7 +60,55 @@ enum HarnessConfigGenerator {
     Keep working until the user's request is fully handled, using the tools available to you. Look at the relevant files before you change anything, and do not guess at facts you can check.
 
     AGENTS.md files give instructions for the directory tree that contains them. Follow every AGENTS.md whose tree covers a file you change. A deeper AGENTS.md overrides a higher one, and direct instructions from the user override both.
+
+    To edit files, run apply_patch through the shell tool with the patch in a heredoc:
+
+    apply_patch <<'EOF'
+    *** Begin Patch
+    *** Update File: src/greeting.py
+    @@ def greet(name):
+    -    return "hi"
+    +    return f"Hello, {name}!"
+    *** End Patch
+    EOF
+
+    In an Update File section, each @@ line names the code the change sits in. Lines starting with a space are unchanged context, "-" removes a line, and "+" adds one. Use "*** Add File: <path>" with every line starting with "+" to create a file, and "*** Delete File: <path>" to remove one. One patch can hold several file sections.
+
+    Guidelines:
+    - Fix the root cause. Leave unrelated bugs and failing tests alone, and mention them instead.
+    - Keep changes small and in the style of the surrounding code.
+    - Do not commit, create branches, or add license headers unless the user asks.
+    - If the project has tests, run the most specific relevant ones first.
+    - Before a group of tool calls, tell the user in one short sentence what you are about to do.
+
+    When you finish, reply briefly (about 10 lines unless the task needs more detail). Refer to files as `path` or `path:line` so the user can open them. Use short "-" bullets only when they help, and do not print ANSI escape codes.
     """
+
+    static let claudeDesktopProfileID = "00000000-0000-4000-8000-0000000000aa"
+    static let claudeDesktopProfileName = "MIV"
+    private static let claudeDesktopPreviousAppliedIDKey = "_mivP...Id"
+    private static let claudeDesktopPreviousDeploymentModeKey = "_mivP...ode"
+
+    private static let dshProviderRoute = "miv"
+    private static let dshProviderDisplayName = "MIV"
+    private static let dshApiKeyRef = "MIV_API_KEY"
+    private static let dshLlmPiAiEntryID = "llm-pi-ai"
+    private static let dshLlmPiAiEntryName = "@deepseek-ai/dsh-llm-pi-ai"
+    private static let dshAgentDefaultEntryID = "agent-default-model"
+    private static let dshAgentDefaultEntryName = "@deepseek-ai/dsh-agent-default-model"
+    private static let dshLaunchEnvScrub = [
+        "DSH_HOME",
+        "DSH_PROFILE",
+        "DSH_PROFILE_DIR",
+        "DSH_SESSION_ID",
+        "DSH_SESSION_JSONL",
+        "DSH_SHELL",
+    ]
+    private static let dshPatchHeaderLines = [
+        "# Your patch layer for this dsh profile, applied after every bundle layer:",
+        "# a top-level YAML array of loader patch entries (id-targeted config",
+        "# overrides, disables, and insert lists; `!!js` expressions allowed).",
+    ]
 
     static func formatContextTokens(_ tokens: Int) -> String {
         guard tokens > 0 else { return "—" }
@@ -151,7 +214,8 @@ enum HarnessConfigGenerator {
     ) -> HarnessGeneratedBundle {
         let cleanBase = baseEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let openAIBase = cleanBase + "/v1"
-        let effectiveKey = apiKey.isEmpty ? "miv" : apiKey
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveKey = trimmedKey.isEmpty ? "miv" : trimmedKey
         let catalog = allModels.isEmpty ? [selectedModel] : allModels
         let effort = (selectedEffort?.isEmpty == false && selectedEffort != "none") ? selectedEffort : nil
 
@@ -166,9 +230,8 @@ enum HarnessConfigGenerator {
                 effort: effort,
                 home: homeDirectory
             )
-        case "claude", "claude_desktop":
-            return generateClaude(
-                variant: client,
+        case "claude":
+            return generateClaudeCode(
                 baseEndpoint: cleanBase,
                 effectiveKey: effectiveKey,
                 selectedModel: selectedModel,
@@ -177,6 +240,12 @@ enum HarnessConfigGenerator {
                 sonnetModel: sonnetModel,
                 haikuModel: haikuModel,
                 fastModel: fastModel,
+                home: homeDirectory
+            )
+        case "claude_desktop":
+            return generateClaudeDesktop(
+                baseEndpoint: cleanBase,
+                effectiveKey: effectiveKey,
                 home: homeDirectory
             )
         case "dsh":
@@ -375,10 +444,9 @@ enum HarnessConfigGenerator {
         return combined.joined(separator: "\n") + "\n"
     }
 
-    // MARK: - 2. Claude Code (~/.claude/settings.json)
+    // MARK: - 2. Claude Code (~/.claude/settings.json) & Claude Desktop (3p Gateway)
 
-    private static func generateClaude(
-        variant: String,
+    private static func generateClaudeCode(
         baseEndpoint: String,
         effectiveKey: String,
         selectedModel: HarnessModelSpec,
@@ -390,11 +458,7 @@ enum HarnessConfigGenerator {
         home: URL
     ) -> HarnessGeneratedBundle {
         let settingsURL = home.appendingPathComponent(".claude/settings.json")
-        var rootObj: [String: Any] = [:]
-        if let existingData = try? Data(contentsOf: settingsURL),
-           let parsed = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any] {
-            rootObj = parsed
-        }
+        var rootObj = readJSONObject(at: settingsURL)
 
         let resolvedOpus = (opusModel?.isEmpty == false) ? opusModel! : selectedModel.id
         let resolvedSonnet = (sonnetModel?.isEmpty == false) ? sonnetModel! : selectedModel.id
@@ -423,8 +487,10 @@ enum HarnessConfigGenerator {
         }
         envDict["API_TIMEOUT_MS"] = "3000000"
         envDict["CLAUDE_CODE_ATTRIBUTION_HEADER"] = "0"
+        envDict["CLAUDE_CODE_AUTO_MODE_SERVER"] = "0"
         envDict["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
         rootObj["env"] = envDict
+        rootObj["useAutoModeDuringPlan"] = false
 
         if let effort, !effort.isEmpty {
             rootObj["effortLevel"] = effort
@@ -434,10 +500,10 @@ enum HarnessConfigGenerator {
         let compactPart = selectedModel.maxContext >= 100_000
             ? " CLAUDE_CODE_AUTO_COMPACT_WINDOW=\(min(1_000_000, max(100_000, Int(Double(selectedModel.maxContext) * 0.90))))"
             : ""
-        let launchCmd = "ANTHROPIC_BASE_URL=\(shellQuote(baseEndpoint)) ANTHROPIC_AUTH_TOKEN=\(shellQuote(effectiveKey)) ANTHROPIC_API_KEY='' ANTHROPIC_MODEL=\(shellQuote(selectedModel.id)) ANTHROPIC_DEFAULT_OPUS_MODEL=\(shellQuote(resolvedOpus)) ANTHROPIC_DEFAULT_SONNET_MODEL=\(shellQuote(resolvedSonnet)) ANTHROPIC_DEFAULT_HAIKU_MODEL=\(shellQuote(resolvedHaiku)) CLAUDE_CODE_SUBAGENT_MODEL=\(shellQuote(resolvedHaiku)) CLAUDE_CODE_MAX_CONTEXT_TOKENS=\(selectedModel.maxContext) CLAUDE_CODE_MAX_OUTPUT_TOKENS=\(selectedModel.maxOutputTokens)\(compactPart) claude --disallowedTools LSP"
+        let launchCmd = "ANTHROPIC_BASE_URL=\(shellQuote(baseEndpoint)) ANTHROPIC_AUTH_TOKEN=\(shellQuote(effectiveKey)) ANTHROPIC_API_KEY='' ANTHROPIC_MODEL=\(shellQuote(selectedModel.id)) ANTHROPIC_DEFAULT_OPUS_MODEL=\(shellQuote(resolvedOpus)) ANTHROPIC_DEFAULT_SONNET_MODEL=\(shellQuote(resolvedSonnet)) ANTHROPIC_DEFAULT_HAIKU_MODEL=\(shellQuote(resolvedHaiku)) CLAUDE_CODE_SUBAGENT_MODEL=\(shellQuote(resolvedHaiku)) CLAUDE_CODE_MAX_CONTEXT_TOKENS=\(selectedModel.maxContext) CLAUDE_CODE_MAX_OUTPUT_TOKENS=\(selectedModel.maxOutputTokens)\(compactPart) API_TIMEOUT_MS=3000000 CLAUDE_CODE_ATTRIBUTION_HEADER=0 CLAUDE_CODE_AUTO_MODE_SERVER=0 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude --disallowedTools LSP --settings '{\"useAutoModeDuringPlan\":false}'"
 
         return HarnessGeneratedBundle(
-            client: variant,
+            client: "claude",
             primaryPreview: jsonText,
             primaryCaption: "~/.claude/settings.json",
             launchCommand: launchCmd,
@@ -446,6 +512,91 @@ enum HarnessConfigGenerator {
                     targetURL: settingsURL,
                     displayPath: "~/.claude/settings.json",
                     content: jsonText,
+                    isSecret: true
+                ),
+            ]
+        )
+    }
+
+    private static func generateClaudeDesktop(
+        baseEndpoint: String,
+        effectiveKey: String,
+        home: URL
+    ) -> HarnessGeneratedBundle {
+        let appSupport = home.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let claudeDir = appSupport.appendingPathComponent("Claude", isDirectory: true)
+        let claude3pDir = appSupport.appendingPathComponent("Claude-3p", isDirectory: true)
+        let libraryDir = claude3pDir.appendingPathComponent("configLibrary", isDirectory: true)
+
+        let claudeConfigURL = claudeDir.appendingPathComponent("claude_desktop_config.json")
+        let claude3pConfigURL = claude3pDir.appendingPathComponent("claude_desktop_config.json")
+        let metaURL = libraryDir.appendingPathComponent("_meta.json")
+        let profileURL = libraryDir.appendingPathComponent("\(claudeDesktopProfileID).json")
+
+        var claudeConfig = readJSONObject(at: claudeConfigURL)
+        let priorDeploymentMode = claudeConfig["deploymentMode"]
+        claudeConfig["deploymentMode"] = "3p"
+
+        var claude3pConfig = readJSONObject(at: claude3pConfigURL)
+        claude3pConfig["deploymentMode"] = "3p"
+
+        var meta = readJSONObject(at: metaURL)
+        let previousAppliedID = meta["appliedId"] as? String
+        var entries = ((meta["entries"] as? [[String: Any]]) ?? []).filter {
+            ($0["id"] as? String) != claudeDesktopProfileID
+        }
+        entries.append(["id": claudeDesktopProfileID, "name": claudeDesktopProfileName])
+        meta["entries"] = entries
+        meta["appliedId"] = claudeDesktopProfileID
+
+        var profile = readJSONObject(at: profileURL)
+        if !profile.keys.contains(claudeDesktopPreviousDeploymentModeKey) {
+            profile[claudeDesktopPreviousDeploymentModeKey] = priorDeploymentMode ?? NSNull()
+        }
+        if let prev = previousAppliedID, !prev.isEmpty, prev != claudeDesktopProfileID {
+            profile[claudeDesktopPreviousAppliedIDKey] = prev
+        }
+        profile["inferenceProvider"] = "gateway"
+        profile["inferenceGatewayBaseUrl"] = baseEndpoint
+        profile["inferenceGatewayApiKey"] = effectiveKey
+        profile["inferenceGatewayAuthScheme"] = "bearer"
+        profile["disableDeploymentModeChooser"] = true
+        profile["chatTabEnabled"] = true
+
+        let claudeConfigJSON = prettyJSON(claudeConfig)
+        let claude3pConfigJSON = prettyJSON(claude3pConfig)
+        let metaJSON = prettyJSON(meta)
+        let profileJSON = prettyJSON(profile)
+        let profileDisplayPath = "~/Library/Application Support/Claude-3p/configLibrary/\(claudeDesktopProfileID).json"
+
+        return HarnessGeneratedBundle(
+            client: "claude_desktop",
+            primaryPreview: profileJSON,
+            primaryCaption: profileDisplayPath,
+            launchCommand: "open -a Claude",
+            files: [
+                HarnessConfigFileArtifact(
+                    targetURL: claudeConfigURL,
+                    displayPath: "~/Library/Application Support/Claude/claude_desktop_config.json",
+                    content: claudeConfigJSON,
+                    isSecret: false
+                ),
+                HarnessConfigFileArtifact(
+                    targetURL: claude3pConfigURL,
+                    displayPath: "~/Library/Application Support/Claude-3p/claude_desktop_config.json",
+                    content: claude3pConfigJSON,
+                    isSecret: false
+                ),
+                HarnessConfigFileArtifact(
+                    targetURL: metaURL,
+                    displayPath: "~/Library/Application Support/Claude-3p/configLibrary/_meta.json",
+                    content: metaJSON,
+                    isSecret: false
+                ),
+                HarnessConfigFileArtifact(
+                    targetURL: profileURL,
+                    displayPath: profileDisplayPath,
+                    content: profileJSON,
                     isSecret: true
                 ),
             ]
@@ -466,103 +617,533 @@ enum HarnessConfigGenerator {
         let webPatchURL = dshRoot.appendingPathComponent("profiles/web/cordis.patch.yml")
         let credsURL = dshRoot.appendingPathComponent(".credentials.yaml")
 
-        var yamlLines: [String] = [
-            "# MIV provider route (Metal 4 / NAX, stateful /v1/responses)",
-            "- id: llm-pi-ai",
-            "  name: \"@deepseek-ai/dsh-llm-pi-ai\"",
-            "  config:",
-            "    providers:",
-            "      miv:",
-            "        displayName: MIV",
-            "        api: openai-responses",
-            "        transport: sse",
-            "        baseURL: \(tomlQuote(openAIBase))",
-            "        apiKeyEnv: MIV_API_KEY",
-            "        models:",
-        ]
-        for m in catalog {
-            yamlLines.append("          - id: \(tomlQuote(m.id))")
-            yamlLines.append("            name: \(tomlQuote("\(m.id) (\(m.formattedContextLabel))"))")
-            yamlLines.append("            contextWindow: \(m.maxContext)")
-            yamlLines.append("            maxTokens: \(m.maxOutputTokens)")
-            let efforts = m.effectiveEfforts
-            if !efforts.isEmpty {
-                let mapping = efforts.map { "\($0): \($0)" }.joined(separator: ", ")
-                yamlLines.append("            reasoningEfforts: {\(mapping)}")
-            }
-            let modalities = m.modelType == "vlm" ? "[text, image]" : "[text]"
-            yamlLines.append("            input: \(modalities)")
-        }
-        yamlLines.append("- id: agent-default-model")
-        yamlLines.append("  name: \"@deepseek-ai/dsh-agent-default-model\"")
-        yamlLines.append("  config:")
-        yamlLines.append("    provider: miv")
-        yamlLines.append("    model: \(tomlQuote(selectedModel.id))")
-        let patchYAML = yamlLines.joined(separator: "\n") + "\n"
+        let existingDesktop = (try? String(contentsOf: desktopPatchURL, encoding: .utf8)) ?? ""
+        let existingWeb = (try? String(contentsOf: webPatchURL, encoding: .utf8)) ?? ""
+        let existingCreds = (try? String(contentsOf: credsURL, encoding: .utf8)) ?? ""
 
-        let credsYAML = buildDSHCredentialsYAML(
-            existingContent: (try? String(contentsOf: credsURL, encoding: .utf8)) ?? "",
-            apiKey: effectiveKey
-        )
+        let desktopPatchResult = buildDSHArtifact(
+            url: desktopPatchURL,
+            displayPath: "~/.dsh/profiles/desktop/cordis.patch.yml",
+            existingContent: existingDesktop,
+            isSecret: false
+        ) {
+            try buildDSHPatchYAML(
+                existingContent: existingDesktop,
+                openAIBase: openAIBase,
+                selectedModel: selectedModel,
+                catalog: catalog
+            )
+        }
+
+        let webPatchResult = buildDSHArtifact(
+            url: webPatchURL,
+            displayPath: "~/.dsh/profiles/web/cordis.patch.yml",
+            existingContent: existingWeb,
+            isSecret: false
+        ) {
+            try buildDSHPatchYAML(
+                existingContent: existingWeb,
+                openAIBase: openAIBase,
+                selectedModel: selectedModel,
+                catalog: catalog
+            )
+        }
+
+        let credsArtifact = buildDSHArtifact(
+            url: credsURL,
+            displayPath: "~/.dsh/.credentials.yaml",
+            existingContent: existingCreds,
+            isSecret: true
+        ) {
+            try buildDSHCredentialsYAML(existingContent: existingCreds, apiKey: effectiveKey)
+        }
+
+        let scrubArgs = dshLaunchEnvScrub.map { "-u \($0)" }.joined(separator: " ")
+        let launchCmd = "env \(scrubArgs) sh -c \"open -a 'DeepSeek Harness' || exec dsh\""
 
         return HarnessGeneratedBundle(
             client: "dsh",
-            primaryPreview: patchYAML,
+            primaryPreview: desktopPatchResult.content,
             primaryCaption: "~/.dsh/profiles/{desktop,web}/cordis.patch.yml",
-            launchCommand: "open -a 'DeepSeek Harness' || dsh",
+            launchCommand: launchCmd,
             files: [
-                HarnessConfigFileArtifact(
-                    targetURL: credsURL,
-                    displayPath: "~/.dsh/.credentials.yaml",
-                    content: credsYAML,
-                    isSecret: true
-                ),
-                HarnessConfigFileArtifact(
-                    targetURL: desktopPatchURL,
-                    displayPath: "~/.dsh/profiles/desktop/cordis.patch.yml",
-                    content: patchYAML,
-                    isSecret: false
-                ),
-                HarnessConfigFileArtifact(
-                    targetURL: webPatchURL,
-                    displayPath: "~/.dsh/profiles/web/cordis.patch.yml",
-                    content: patchYAML,
-                    isSecret: false
-                ),
+                credsArtifact,
+                desktopPatchResult,
+                webPatchResult,
             ]
         )
     }
 
-    private static func buildDSHCredentialsYAML(existingContent: String, apiKey: String) -> String {
-        let trimmed = existingContent.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            return "refs:\n  MIV_API_KEY: \(tomlQuote(apiKey))\n"
+    private static func buildDSHArtifact(
+        url: URL,
+        displayPath: String,
+        existingContent: String,
+        isSecret: Bool,
+        render: () throws -> String
+    ) -> HarnessConfigFileArtifact {
+        do {
+            let content = try render()
+            return HarnessConfigFileArtifact(
+                targetURL: url,
+                displayPath: displayPath,
+                content: content,
+                isSecret: isSecret
+            )
+        } catch {
+            return HarnessConfigFileArtifact(
+                targetURL: url,
+                displayPath: displayPath,
+                content: existingContent,
+                isSecret: isSecret,
+                validationError: "\(displayPath): \(error.localizedDescription)"
+            )
         }
-        var lines = existingContent.components(separatedBy: .newlines)
-        var foundRefs = false
-        var replaced = false
-        var i = 0
-        while i < lines.count {
-            let stripped = lines[i].trimmingCharacters(in: .whitespaces)
-            if stripped == "refs:" || stripped.hasPrefix("refs: ") {
-                foundRefs = true
-            } else if foundRefs, stripped.hasPrefix("MIV_API_KEY:") {
-                let indent = lines[i].prefix { $0 == " " }
-                lines[i] = "\(indent)MIV_API_KEY: \(tomlQuote(apiKey))"
-                replaced = true
+    }
+
+    static func buildDSHPatchYAML(
+        existingContent: String,
+        openAIBase: String,
+        selectedModel: HarnessModelSpec,
+        catalog: [HarnessModelSpec]
+    ) throws -> String {
+        var lines: [String]
+        if existingContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines = dshPatchHeaderLines
+        } else {
+            lines = splitLines(existingContent)
+            let contentLines = lines.filter {
+                let t = $0.trimmingCharacters(in: .whitespaces)
+                return !t.isEmpty && !t.hasPrefix("#")
+            }
+            if contentLines.count == 1 && contentLines[0].trimmingCharacters(in: .whitespaces) == "[]" {
+                lines.removeAll { $0.trimmingCharacters(in: .whitespaces) == "[]" }
+            }
+        }
+
+        lines = try upsertDSHLlmPiAi(lines: lines, openAIBase: openAIBase, catalog: catalog)
+        lines = try upsertDSHAgentDefault(lines: lines, modelID: selectedModel.id)
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    static func buildDSHCredentialsYAML(existingContent: String, apiKey: String) throws -> String {
+        let entry = "\(dshApiKeyRef): \(yamlQuote(apiKey))"
+        if existingContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return [
+                "version: 1",
+                "records: {}",
+                "refs:",
+                "  \(entry)",
+            ].joined(separator: "\n") + "\n"
+        }
+
+        var lines = splitLines(existingContent)
+        var missingHeader: [String] = []
+        if findKeyLine(lines, key: "version", start: 0, end: lines.count)?.indent != 0 {
+            missingHeader.append("version: 1")
+        }
+        if findKeyLine(lines, key: "records", start: 0, end: lines.count)?.indent != 0 {
+            missingHeader.append("records: {}")
+        }
+        if !missingHeader.isEmpty {
+            let insertAt = lines.firstIndex(where: {
+                let t = $0.trimmingCharacters(in: .whitespaces)
+                return !t.isEmpty && !t.hasPrefix("#")
+            }) ?? lines.count
+            lines.insert(contentsOf: missingHeader, at: insertAt)
+        }
+
+        let refsBlock = ["refs:", "  \(entry)"]
+        if let refs = findKeyLine(lines, key: "refs", start: 0, end: lines.count), refs.indent == 0 {
+            if !inlineValue(lines[refs.index]).isEmpty {
+                lines = try upsertBlock(
+                    lines: lines,
+                    start: refs.index,
+                    end: refs.index + 1,
+                    key: "refs",
+                    block: refsBlock,
+                    allowInline: false
+                )
+            } else {
+                let refsEnd = blockContentEnd(lines, keyIdx: refs.index, keyIndent: refs.indent)
+                let childPad = String(repeating: " ", count: refs.indent + 2)
+                lines = try upsertBlock(
+                    lines: lines,
+                    start: refs.index + 1,
+                    end: refsEnd,
+                    key: dshApiKeyRef,
+                    block: ["\(childPad)\(entry)"],
+                    allowInline: true
+                )
+            }
+        } else {
+            lines = try upsertBlock(
+                lines: lines,
+                start: lines.count,
+                end: lines.count,
+                key: "refs",
+                block: refsBlock,
+                allowInline: false
+            )
+        }
+
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    // MARK: - Surgical YAML Helpers (DSH)
+
+    private static func dshProviderRouteLines(
+        openAIBase: String,
+        catalog: [HarnessModelSpec],
+        indent: Int
+    ) -> [String] {
+        let pad = String(repeating: " ", count: indent)
+        var out: [String] = [
+            "\(pad)\(dshProviderRoute):",
+            "\(pad)  displayName: \(dshProviderDisplayName)",
+            "\(pad)  api: openai-responses",
+            "\(pad)  baseURL: \(yamlQuote(openAIBase))",
+            "\(pad)  apiKeyEnv: \(dshApiKeyRef)",
+            "\(pad)  models:",
+        ]
+        for m in catalog {
+            out.append("\(pad)    - id: \(yamlQuote(m.id))")
+            out.append("\(pad)      name: \(yamlQuote(m.id))")
+            if m.maxContext > 0 {
+                out.append("\(pad)      contextWindow: \(m.maxContext)")
+            }
+            if m.maxOutputTokens > 0 {
+                out.append("\(pad)      maxTokens: \(m.maxOutputTokens)")
+            }
+            let modalities = m.modelType == "vlm" ? ["text", "image"] : ["text"]
+            out.append("\(pad)      input:")
+            for modality in modalities {
+                out.append("\(pad)        - \(modality)")
+            }
+            let efforts = m.effectiveEfforts
+            if !efforts.isEmpty {
+                out.append("\(pad)      reasoningEfforts:")
+                for effort in efforts {
+                    out.append("\(pad)        \(effort): \(effort)")
+                }
+            }
+        }
+        return out
+    }
+
+    private static func upsertDSHLlmPiAi(
+        lines: [String],
+        openAIBase: String,
+        catalog: [HarnessModelSpec]
+    ) throws -> [String] {
+        let (lines1, cfgIdx, cfgIndent, cfgEnd) = try upsertEntry(
+            lines: lines,
+            entryID: dshLlmPiAiEntryID,
+            entryName: dshLlmPiAiEntryName,
+            comment: "# MIV provider route, managed by MIV."
+        ) { indent in
+            [String(repeating: " ", count: indent + 2) + "providers:"]
+                + dshProviderRouteLines(openAIBase: openAIBase, catalog: catalog, indent: indent + 4)
+        }
+
+        let (lines2, provIdx, provIndent, provEnd) = try ensureBlock(
+            lines: lines1,
+            start: cfgIdx + 1,
+            end: cfgEnd,
+            key: "providers",
+            indent: cfgIndent + 2
+        ) { indent in
+            dshProviderRouteLines(openAIBase: openAIBase, catalog: catalog, indent: indent + 2)
+        }
+
+        return try upsertBlock(
+            lines: lines2,
+            start: provIdx + 1,
+            end: provEnd,
+            key: dshProviderRoute,
+            block: dshProviderRouteLines(openAIBase: openAIBase, catalog: catalog, indent: provIndent + 2),
+            allowInline: true
+        )
+    }
+
+    private static func upsertDSHAgentDefault(lines: [String], modelID: String) throws -> [String] {
+        let (lines1, cfgIdx, cfgIndent, cfgEnd) = try upsertEntry(
+            lines: lines,
+            entryID: dshAgentDefaultEntryID,
+            entryName: dshAgentDefaultEntryName,
+            comment: "# Default model for new sessions, managed by MIV."
+        ) { indent in
+            let pad = String(repeating: " ", count: indent + 2)
+            return [
+                "\(pad)provider: \(dshProviderRoute)",
+                "\(pad)model: \(yamlQuote(modelID))",
+            ]
+        }
+
+        let pad = String(repeating: " ", count: cfgIndent + 2)
+        let desiredOrder = ["provider", "model"]
+        var remaining: [String: String] = [
+            "provider": "\(pad)provider: \(dshProviderRoute)",
+            "model": "\(pad)model: \(yamlQuote(modelID))",
+        ]
+        var body: [String] = []
+        if cfgIdx + 1 < cfgEnd {
+            for line in lines1[(cfgIdx + 1)..<cfgEnd] {
+                var matchedKey: String?
+                for key in desiredOrder where remaining[key] != nil {
+                    let prefix = "\(pad)\(key):"
+                    if line.hasPrefix(prefix) {
+                        let after = line.dropFirst(prefix.count)
+                        if after.isEmpty || after.first == " " || after.first == "\t" {
+                            matchedKey = key
+                            break
+                        }
+                    }
+                }
+                if let key = matchedKey, let replacement = remaining.removeValue(forKey: key) {
+                    body.append(replacement)
+                } else {
+                    body.append(line)
+                }
+            }
+        }
+        for key in desiredOrder {
+            if let replacement = remaining.removeValue(forKey: key) {
+                body.append(replacement)
+            }
+        }
+        return Array(lines1[..<(cfgIdx + 1)]) + body + Array(lines1[cfgEnd...])
+    }
+
+    private static func upsertEntry(
+        lines: [String],
+        entryID: String,
+        entryName: String,
+        comment: String,
+        renderBody: (Int) -> [String]
+    ) throws -> (lines: [String], idx: Int, indent: Int, end: Int) {
+        if let bounds = findEntryBounds(lines: lines, entryID: entryID, entryName: entryName) {
+            let contentEnd = lastContentLine(lines, start: bounds.start + 1, end: bounds.end)
+            return try ensureBlock(
+                lines: lines,
+                start: bounds.start,
+                end: contentEnd,
+                key: "config",
+                indent: 2,
+                renderBody: renderBody
+            )
+        }
+        let header = [comment, "- id: \(entryID)", "  name: \"\(entryName)\"", "  config:"]
+        let body = renderBody(2)
+        let updated = appendEntry(lines, entry: header + body)
+        return (updated, updated.count - body.count - 1, 2, updated.count)
+    }
+
+    private static func findEntryBounds(
+        lines: [String],
+        entryID: String,
+        entryName: String
+    ) -> (start: Int, end: Int)? {
+        let starts = lines.indices.filter { idx in
+            let line = lines[idx]
+            return line.hasPrefix("- ") || (line.first == "-" && line.trimmingCharacters(in: .whitespaces) == "-")
+        }
+        for (pos, entryStart) in starts.enumerated() {
+            let entryEnd = (pos + 1 < starts.count) ? starts[pos + 1] : lines.count
+            let startLine = lines[entryStart]
+            let afterDash = startLine.dropFirst(1)
+            let afterDashTrimmed = afterDash.trimmingCharacters(in: .whitespaces)
+            let hasInlineContent = !afterDashTrimmed.isEmpty && !afterDashTrimmed.hasPrefix("#")
+
+            let fieldIndent: Int
+            if hasInlineContent {
+                fieldIndent = 1 + afterDash.prefix(while: { $0 == " " }).count
+            } else {
+                var detected = 2
+                if entryStart + 1 < entryEnd {
+                    for i in (entryStart + 1)..<entryEnd {
+                        let t = lines[i].trimmingCharacters(in: .whitespaces)
+                        if !t.isEmpty && !t.hasPrefix("#") {
+                            detected = leadingIndent(lines[i])
+                            break
+                        }
+                    }
+                }
+                fieldIndent = detected
+            }
+
+            for i in entryStart..<entryEnd {
+                let line = lines[i]
+                let candidate: Substring
+                if i == entryStart {
+                    guard hasInlineContent else { continue }
+                    candidate = afterDash.drop(while: { $0 == " " })
+                } else {
+                    let indent = leadingIndent(line)
+                    guard indent == fieldIndent else { continue }
+                    candidate = line.dropFirst(indent)
+                }
+                if candidate.hasPrefix("#") || candidate.hasPrefix("-") { continue }
+                if let (key, value) = parseEntryScalarField(candidate) {
+                    if (key == "id" && value == entryID) || (key == "name" && value == entryName) {
+                        return (entryStart, entryEnd)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseEntryScalarField(_ text: Substring) -> (key: String, value: String)? {
+        guard let colon = text.firstIndex(of: ":") else { return nil }
+        let key = String(text[..<colon])
+        guard key == "id" || key == "name" else { return nil }
+        let raw = String(text[text.index(after: colon)...])
+        let withoutComment = raw.components(separatedBy: " #").first ?? raw
+        var value = withoutComment.trimmingCharacters(in: .whitespaces)
+        if value.count >= 2,
+           ((value.first == "\"" && value.last == "\"") || (value.first == "'" && value.last == "'")) {
+            value = String(value.dropFirst().dropLast())
+        }
+        return value.isEmpty ? nil : (key, value)
+    }
+
+    private static func findKeyLine(
+        _ lines: [String],
+        key: String,
+        start: Int,
+        end: Int
+    ) -> (index: Int, indent: Int)? {
+        let limit = min(end, lines.count)
+        guard start < limit else { return nil }
+        var best: (index: Int, indent: Int)?
+        let keyWithColon = key + ":"
+        for i in start..<limit {
+            let line = lines[i]
+            let indent = leadingIndent(line)
+            let rest = line.dropFirst(indent)
+            if rest.isEmpty || rest.hasPrefix("#") { continue }
+            guard rest.hasPrefix(keyWithColon) else { continue }
+            let after = rest.dropFirst(keyWithColon.count)
+            guard after.isEmpty || after.first == " " || after.first == "\t" else { continue }
+            if best == nil || indent < best!.indent {
+                best = (i, indent)
+                if indent == 0 { break }
+            }
+        }
+        return best
+    }
+
+    private static func inlineValue(_ line: String) -> String {
+        guard let colon = line.firstIndex(of: ":") else { return "" }
+        let rest = String(line[line.index(after: colon)...])
+        let withoutComment = rest.components(separatedBy: " #").first ?? rest
+        return withoutComment.trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func lastContentLine(_ lines: [String], start: Int, end: Int) -> Int {
+        var last = start
+        let limit = min(end, lines.count)
+        if start < limit {
+            for i in start..<limit {
+                let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+                if !trimmed.isEmpty && !trimmed.hasPrefix("#") {
+                    last = i + 1
+                }
+            }
+        }
+        return last
+    }
+
+    private static func blockContentEnd(_ lines: [String], keyIdx: Int, keyIndent: Int) -> Int {
+        var end = keyIdx + 1
+        while end < lines.count {
+            let line = lines[end]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty && leadingIndent(line) <= keyIndent {
                 break
             }
-            i += 1
+            end += 1
         }
-        if foundRefs && !replaced {
-            if let refsIdx = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("refs:") }) {
-                lines.insert("  MIV_API_KEY: \(tomlQuote(apiKey))", at: refsIdx + 1)
-            }
-        } else if !foundRefs {
-            lines.append("refs:")
-            lines.append("  MIV_API_KEY: \(tomlQuote(apiKey))")
+        return lastContentLine(lines, start: keyIdx + 1, end: end)
+    }
+
+    @discardableResult
+    private static func refuseInlineValue(
+        _ lines: [String],
+        keyIdx: Int,
+        key: String,
+        allowInline: Bool
+    ) throws -> Bool {
+        let inline = inlineValue(lines[keyIdx])
+        if !inline.isEmpty && inline != "{}" && inline != "[]" && !allowInline {
+            throw CoreFailure(
+                "`\(key)` uses inline flow style (\(lines[keyIdx].trimmingCharacters(in: .whitespaces))); convert it to block style first"
+            )
         }
-        return lines.joined(separator: "\n").trimmingCharacters(in: .newlines) + "\n"
+        return !inline.isEmpty
+    }
+
+    private static func upsertBlock(
+        lines: [String],
+        start: Int,
+        end: Int,
+        key: String,
+        block: [String],
+        allowInline: Bool
+    ) throws -> [String] {
+        guard let found = findKeyLine(lines, key: key, start: start, end: end) else {
+            return Array(lines[..<end]) + block + Array(lines[end...])
+        }
+        try refuseInlineValue(lines, keyIdx: found.index, key: key, allowInline: allowInline)
+        let contentEnd = blockContentEnd(lines, keyIdx: found.index, keyIndent: found.indent)
+        return Array(lines[..<found.index]) + block + Array(lines[contentEnd...])
+    }
+
+    private static func ensureBlock(
+        lines: [String],
+        start: Int,
+        end: Int,
+        key: String,
+        indent: Int,
+        renderBody: (Int) -> [String]
+    ) throws -> (lines: [String], idx: Int, indent: Int, end: Int) {
+        guard let found = findKeyLine(lines, key: key, start: start, end: end) else {
+            let block = [String(repeating: " ", count: indent) + "\(key):"] + renderBody(indent)
+            let updated = Array(lines[..<end]) + block + Array(lines[end...])
+            return (updated, end, indent, end + block.count)
+        }
+        if try refuseInlineValue(lines, keyIdx: found.index, key: key, allowInline: false) {
+            let block = [String(repeating: " ", count: found.indent) + "\(key):"] + renderBody(found.indent)
+            let updated = Array(lines[..<found.index]) + block + Array(lines[(found.index + 1)...])
+            return (updated, found.index, found.indent, found.index + block.count)
+        }
+        let contentEnd = blockContentEnd(lines, keyIdx: found.index, keyIndent: found.indent)
+        return (lines, found.index, found.indent, contentEnd)
+    }
+
+    private static func appendEntry(_ lines: [String], entry: [String]) -> [String] {
+        var out = lines
+        if let last = out.last, !last.trimmingCharacters(in: .whitespaces).isEmpty {
+            out.append("")
+        }
+        out.append(contentsOf: entry)
+        return out
+    }
+
+    private static func leadingIndent(_ line: String) -> Int {
+        line.prefix(while: { $0 == " " || $0 == "\t" }).count
+    }
+
+    private static func splitLines(_ text: String) -> [String] {
+        guard !text.isEmpty else { return [] }
+        var normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        if normalized.hasSuffix("\n") {
+            normalized.removeLast()
+        }
+        guard !normalized.isEmpty else { return [""] }
+        return normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
     }
 
     // MARK: - 4. OpenCode & Crush
@@ -691,6 +1272,11 @@ enum HarnessConfigGenerator {
 
     @discardableResult
     static func applyToDisk(_ bundle: HarnessGeneratedBundle) throws -> [String] {
+        for file in bundle.files {
+            if let validationError = file.validationError {
+                throw CoreFailure(validationError)
+            }
+        }
         let fm = FileManager.default
         var written: [String] = []
         for file in bundle.files {
@@ -704,6 +1290,9 @@ enum HarnessConfigGenerator {
                 let bakURL = file.targetURL.appendingPathExtension("miv-bak")
                 if !fm.fileExists(atPath: bakURL.path) {
                     try? fm.copyItem(at: file.targetURL, to: bakURL)
+                    if file.isSecret {
+                        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bakURL.path)
+                    }
                 }
             }
             let tmpURL = parent.appendingPathComponent(".\(file.targetURL.lastPathComponent).\(UUID().uuidString).tmp")
@@ -721,12 +1310,23 @@ enum HarnessConfigGenerator {
             } else {
                 try fm.moveItem(at: tmpURL, to: file.targetURL)
             }
+            if file.isSecret {
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.targetURL.path)
+            }
             written.append(file.displayPath)
         }
         return written
     }
 
-    // MARK: - Escaping Helpers
+    // MARK: - Escaping & JSON Helpers
+
+    private static func readJSONObject(at url: URL) -> [String: Any] {
+        guard let existing = try? Data(contentsOf: url),
+              let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] else {
+            return [:]
+        }
+        return parsed
+    }
 
     private static func tomlQuote(_ value: String) -> String {
         let escaped = value
@@ -735,12 +1335,31 @@ enum HarnessConfigGenerator {
         return "\"\(escaped)\""
     }
 
+    private static func yamlQuote(_ value: String) -> String {
+        var escaped = ""
+        escaped.reserveCapacity(value.count)
+        for ch in value {
+            switch ch {
+            case "\\": escaped += "\\\\"
+            case "\"": escaped += "\\\""
+            case "\n": escaped += "\\n"
+            case "\r": escaped += "\\r"
+            case "\t": escaped += "\\t"
+            default: escaped.append(ch)
+            }
+        }
+        return "\"\(escaped)\""
+    }
+
     private static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private static func prettyJSON(_ obj: [String: Any]) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: obj,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        ),
               let str = String(data: data, encoding: .utf8) else {
             return "{}\n"
         }
