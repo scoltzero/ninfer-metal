@@ -511,6 +511,9 @@ RequestIntentProfile classify_request_intent_prerender(
     std::string_view extra_instructions) {
   RequestIntentProfile profile;
   if (caller_explicit_thinking) {
+    if (best_effort_json) {
+      profile.synthesized_thinking_budget = -2;
+    }
     return profile;
   }
 
@@ -590,6 +593,22 @@ void finalize_request_intent_postrender(
     bool caller_explicit_max_tokens, bool prompt_opens_think,
     std::int32_t max_new_tokens, bool clamped, bool explicit_seed,
     std::optional<std::int32_t> existing_budget) noexcept {
+  if (intent.synthesized_thinking_budget.has_value() &&
+      *intent.synthesized_thinking_budget == -2) {
+    intent.synthesized_thinking_budget.reset();
+    if (!intent.suppress_thinking) {
+      std::int32_t struct_cap =
+          max_new_tokens > 256
+              ? std::max<std::int32_t>(
+                    256, std::min<std::int32_t>(max_new_tokens / 2, 4096))
+              : std::max<std::int32_t>(0, max_new_tokens / 2);
+      if (existing_budget.has_value() && *existing_budget >= 0) {
+        struct_cap = std::min(*existing_budget, struct_cap);
+      }
+      intent.synthesized_thinking_budget = struct_cap;
+    }
+    return;
+  }
   if (intent.kind == RequestIntentKind::StructuredClassifier ||
       caller_explicit_thinking || !prompt_opens_think) {
     return;

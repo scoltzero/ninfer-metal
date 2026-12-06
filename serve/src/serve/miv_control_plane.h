@@ -176,6 +176,9 @@ private:
     bool enabled = false;
     std::string preferred;
     std::string fast_model;
+    std::string opus_model;
+    std::string sonnet_model;
+    std::string haiku_model;
   };
 
   [[nodiscard]] std::shared_ptr<const AuxRuntimeSnapshot>
@@ -197,11 +200,15 @@ private:
   [[nodiscard]] std::string
   effective_fast_model_id(const FallbackPolicyData &policy) const;
   [[nodiscard]] std::shared_ptr<ModelInstance>
+  resolve_model_candidate(std::string_view candidate,
+                          const FallbackPolicyData &policy) const;
+  [[nodiscard]] std::shared_ptr<ModelInstance>
   fallback_model(const FallbackPolicyData &policy) const;
 
   [[nodiscard]] MivControlResponse handle_health() const;
   [[nodiscard]] MivControlResponse handle_metrics() const;
   [[nodiscard]] MivControlResponse handle_list_models() const;
+  [[nodiscard]] MivControlResponse handle_models_status() const;
   [[nodiscard]] MivControlResponse
   handle_get_model(std::string_view requested_id) const;
   [[nodiscard]] MivControlResponse handle_server_info() const;

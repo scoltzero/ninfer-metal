@@ -1181,9 +1181,15 @@ MivAuthDecision MivControlPlane::authorize_user(
       if (mode == "localhost_open" && is_localhost_remote(remote_addr)) {
         return MivAuthDecision{.allowed = true};
       }
+      const bool is_inference_get =
+          (ascii_iequals(method, "GET") || ascii_iequals(method, "HEAD")) &&
+          (path == "/v1/models" || path.starts_with("/v1/models/") ||
+           path == "/v1/v1/models" || path.starts_with("/v1/v1/models/") ||
+           path == "/v1/responses" || path.starts_with("/v1/responses/") ||
+           path == "/v1/v1/responses" || path.starts_with("/v1/v1/responses/") ||
+           path == "/responses" || path.starts_with("/responses/"));
       if (allow_inference_bypass && mode == "inference" &&
-          (ascii_iequals(method, "POST") || path == "/v1/models" ||
-           path == "/v1/v1/models")) {
+          (ascii_iequals(method, "POST") || is_inference_get)) {
         return MivAuthDecision{.allowed = true};
       }
       if (mode != "required" && mode != "inherit" && mode != "inference" &&
@@ -1346,6 +1352,17 @@ MivControlPlane::read_fallback_policy() const {
              fm2 != policy.end() && fm2->is_string()) {
     out.fast_model = fm2->get<std::string>();
   }
+  auto read_opt_str = [&](const char *k1, const char *k2, std::string &dst) {
+    if (const auto it = policy.find(k1); it != policy.end() && it->is_string()) {
+      dst = it->get<std::string>();
+    } else if (const auto it2 = policy.find(k2);
+               it2 != policy.end() && it2->is_string()) {
+      dst = it2->get<std::string>();
+    }
+  };
+  read_opt_str("opusModel", "opus_model", out.opus_model);
+  read_opt_str("sonnetModel", "sonnet_model", out.sonnet_model);
+  read_opt_str("haikuModel", "haiku_model", out.haiku_model);
   return out;
 }
 
@@ -1399,9 +1416,107 @@ RequestPriority MivControlPlane::classify_request_priority(
   return RequestPriority::Normal;
 }
 
+std::shared_ptr<ModelInstance> MivControlPlane::resolve_model_candidate(
+    std::string_view candidate, const FallbackPolicyData &policy) const {
+  const std::string_view trimmed = trim_ascii_sv(candidate);
+  if (trimmed.empty()) {
+    return nullptr;
+  }
+  const auto all = host_->models();
+  // (a) Exact match on id or api_alias
+  for (const auto &m : all) {
+    if (m == nullptr) continue;
+    if (m->id == trimmed ||
+        (!m->api_alias.empty() && m->api_alias == trimmed)) {
+      return m;
+    }
+  }
+  // (b) Case-insensitive match on id or api_alias
+  for (const auto &m : all) {
+    if (m == nullptr) continue;
+    if (ascii_iequals(m->id, trimmed) ||
+        (!m->api_alias.empty() && ascii_iequals(m->api_alias, trimmed))) {
+      return m;
+    }
+  }
+  // (c) Independent fast-model & Claude tier resolution across ALL endpoints
+  const std::string lower = trim_and_lower_ascii(trimmed);
+  auto lookup_exact_or_ci =
+      [&](std::string_view target_id) -> std::shared_ptr<ModelInstance> {
+    if (target_id.empty()) return nullptr;
+    for (const auto &m : all) {
+      if (m != nullptr &&
+          (m->id == target_id ||
+           (!m->api_alias.empty() && m->api_alias == target_id))) {
+        return m;
+      }
+    }
+    for (const auto &m : all) {
+      if (m != nullptr &&
+          (ascii_iequals(m->id, target_id) ||
+           (!m->api_alias.empty() && ascii_iequals(m->api_alias, target_id)))) {
+        return m;
+      }
+    }
+    return nullptr;
+  };
+
+  const bool is_haiku_tier =
+      lower == "haiku" || lower.starts_with("claude-haiku");
+  const bool is_opus_tier = lower == "opus" || lower.starts_with("claude-opus");
+  const bool is_sonnet_tier =
+      lower == "sonnet" || lower.starts_with("claude-sonnet");
+  const bool is_claude_tier =
+      is_opus_tier || is_sonnet_tier || is_haiku_tier ||
+      lower.starts_with("claude-");
+
+  if (is_fast_model_alias(lower)) {
+    if (is_haiku_tier && !policy.haiku_model.empty()) {
+      if (const auto hm = lookup_exact_or_ci(policy.haiku_model);
+          is_model_available(hm)) {
+        return hm;
+      }
+    }
+    const std::string fast_id = effective_fast_model_id(policy);
+    if (!fast_id.empty()) {
+      if (const auto fm = lookup_exact_or_ci(fast_id); is_model_available(fm)) {
+        return fm;
+      }
+    }
+  }
+
+  if (is_claude_tier) {
+    if (is_opus_tier && !policy.opus_model.empty()) {
+      if (const auto om = lookup_exact_or_ci(policy.opus_model);
+          is_model_available(om)) {
+        return om;
+      }
+    }
+    if (is_sonnet_tier && !policy.sonnet_model.empty()) {
+      if (const auto sm = lookup_exact_or_ci(policy.sonnet_model);
+          is_model_available(sm)) {
+        return sm;
+      }
+    }
+    if (!policy.preferred.empty()) {
+      if (const auto pref = lookup_exact_or_ci(policy.preferred);
+          is_model_available(pref)) {
+        return pref;
+      }
+    }
+    for (const auto &m : all) {
+      if (is_model_available(m)) {
+        return m;
+      }
+    }
+  }
+  return nullptr;
+}
+
 MivResolvedModel MivControlPlane::resolve_target_model(
     std::string_view requested_model, std::string_view request_path,
     const HeaderValueLookupFn &get_header) const {
+  (void)request_path;
   const std::string_view requested = trim_ascii_sv(requested_model);
   if (requested.empty()) {
     const auto all = host_->models();
@@ -1421,22 +1536,25 @@ MivResolvedModel MivControlPlane::resolve_target_model(
     };
   }
 
-  if (auto found = host_->find_model(requested); found != nullptr) {
+  const auto policy = read_fallback_policy();
+  if (auto found = resolve_model_candidate(requested, policy); found != nullptr) {
     return MivResolvedModel{
-        .model = std::move(found),
+        .model = found,
         .priority = classify_request_priority(*found, requested, get_header),
     };
   }
 
-  const auto policy = read_fallback_policy();
-  if (is_fast_model_alias(requested)) {
-    const std::string fast_id = effective_fast_model_id(policy);
-    if (!fast_id.empty()) {
-      const auto fast_inst = host_->find_model(fast_id);
-      if (is_model_available(fast_inst)) {
+  // (d) <provider>/<model> prefix stripping: strip first segment and retry (a)-(c)
+  if (const std::size_t slash = requested.find('/');
+      slash != std::string_view::npos && slash + 1U < requested.size()) {
+    const std::string_view stripped =
+        trim_ascii_sv(requested.substr(slash + 1U));
+    if (!stripped.empty()) {
+      if (auto found = resolve_model_candidate(stripped, policy);
+          found != nullptr) {
         return MivResolvedModel{
-            .model = fast_inst,
-            .priority = RequestPriority::Interactive,
+            .model = found,
+            .priority = classify_request_priority(*found, stripped, get_header),
         };
       }
     }
@@ -1447,31 +1565,6 @@ MivResolvedModel MivControlPlane::resolve_target_model(
         .model = fallback,
         .priority = classify_request_priority(*fallback, requested, get_header),
     };
-  }
-
-  if (request_path.find("/messages") != std::string_view::npos) {
-    const std::string lower_req = trim_and_lower_ascii(requested);
-    if (lower_req.starts_with("claude-") || lower_req == "sonnet" ||
-        lower_req == "opus" || lower_req == "haiku") {
-      if (!policy.preferred.empty()) {
-        if (const auto pref = host_->find_model(policy.preferred);
-            is_model_available(pref)) {
-          return MivResolvedModel{
-              .model = pref,
-              .priority =
-                  classify_request_priority(*pref, requested, get_header),
-          };
-        }
-      }
-      for (const auto &m : host_->models()) {
-        if (is_model_available(m)) {
-          return MivResolvedModel{
-              .model = m,
-              .priority = classify_request_priority(*m, requested, get_header),
-          };
-        }
-      }
-    }
   }
 
   return MivResolvedModel{
@@ -1539,7 +1632,21 @@ nlohmann::json MivControlPlane::build_model_object(const ModelInstance &m) const
   result["lora_buffer_bytes"] = lora_buffer_bytes;
   result["lora_adapted_layers"] = lora_adapted_layers;
   const ThinkingCapabilities thinking_caps = resolve_thinking_capabilities(m);
+  const std::string lower_provider = to_lower_ascii(m.provider_id);
+  const bool is_vlm =
+      (m.generation_defaults.is_object() &&
+       m.generation_defaults.value("model_type", "") == "vlm") ||
+      (m.backend_mode == "sidecar" &&
+       (lower_provider.find("vlm") != std::string::npos ||
+        lower_provider.find("vision") != std::string::npos));
+  result["model_type"] = is_vlm ? "vlm" : "llm";
+  result["modalities"] = {
+      {"input", is_vlm ? Json::array({"text", "image"}) : Json::array({"text"})},
+      {"output", Json::array({"text"})},
+  };
   result["reasoning_efforts"] = thinking_caps.reasoning_effort.levels;
+  result["reasoning_levels"] = thinking_caps.reasoning_effort.levels;
+  result["enable_thinking"] = thinking_caps.supported;
   result["supported_endpoints"] = Json::array({
       "/v1/responses",
       "/v1/messages",
@@ -1576,17 +1683,63 @@ nlohmann::json MivControlPlane::build_model_object(const ModelInstance &m) const
 
 MivControlResponse MivControlPlane::handle_list_models() const {
   Json data = Json::array();
-  for (const auto &m : host_->models()) {
+  std::unordered_set<std::string> existing_ids;
+  const auto all_models = host_->models();
+  for (const auto &m : all_models) {
+    if (m == nullptr) continue;
     Json obj = build_model_object(*m);
+    existing_ids.insert(m->id);
     data.push_back(obj);
     if (!m->api_alias.empty() && m->api_alias != m->id) {
       Json alias_obj = obj;
       alias_obj["id"] = m->api_alias;
       alias_obj["alias_of"] = m->id;
+      existing_ids.insert(m->api_alias);
       data.push_back(std::move(alias_obj));
     }
   }
+
   const auto snap = get_aux_snapshot();
+  if (snap && snap->cached_virtual_models.is_array()) {
+    for (const auto &vm : snap->cached_virtual_models) {
+      if (vm.is_object() && vm.contains("id") && vm.at("id").is_string()) {
+        existing_ids.insert(vm.at("id").get<std::string>());
+      }
+    }
+  }
+
+  if (!all_models.empty()) {
+    struct ClaudeSlot {
+      const char *id;
+      const char *tier;
+      const char *display_name;
+    };
+    static constexpr std::array<ClaudeSlot, 3> kClaudeSlots = {{
+        {"claude-opus", "opus", "Claude Opus (MIV)"},
+        {"claude-sonnet", "sonnet", "Claude Sonnet (MIV)"},
+        {"claude-haiku", "haiku", "Claude Haiku (MIV)"},
+    }};
+    const auto policy = read_fallback_policy();
+    for (const auto &slot : kClaudeSlots) {
+      if (existing_ids.contains(slot.id)) {
+        continue;
+      }
+      const auto resolved = resolve_model_candidate(slot.id, policy);
+      if (resolved == nullptr) {
+        continue;
+      }
+      Json tier_obj = build_model_object(*resolved);
+      tier_obj["id"] = slot.id;
+      tier_obj["alias_of"] = resolved->id;
+      tier_obj["display_name"] = slot.display_name;
+      tier_obj["created_at"] = "2026-01-01T00:00:00Z";
+      tier_obj["anthropic_family_tier"] = slot.tier;
+      tier_obj["is_family_default"] = true;
+      existing_ids.insert(slot.id);
+      data.push_back(std::move(tier_obj));
+    }
+  }
+
   if (snap && snap->cached_virtual_models.is_array()) {
     for (const auto &vm : snap->cached_virtual_models) {
       data.push_back(vm);
@@ -1595,19 +1748,113 @@ MivControlResponse MivControlPlane::handle_list_models() const {
   return make_json_response(200, {{"object", "list"}, {"data", std::move(data)}});
 }
 
-MivControlResponse
-MivControlPlane::handle_get_model(std::string_view requested_id) const {
-  const std::string decoded = url_decode_component(requested_id, false);
-  if (const auto found = host_->find_model(decoded); found != nullptr) {
-    return make_json_response(200, build_model_object(*found));
+MivControlResponse MivControlPlane::handle_models_status() const {
+  Json models = Json::array();
+  const bool pinned_default = (config_.idle_timeout_seconds == 0);
+  for (const auto &m : host_->models()) {
+    if (m == nullptr) continue;
+    const Json obj = build_model_object(*m);
+    models.push_back(Json{
+        {"id", m->id},
+        {"loaded", true},
+        {"pinned", pinned_default},
+        {"model_type", obj.at("model_type")},
+        {"max_context_window", obj.at("max_context")},
+        {"max_tokens", obj.at("max_tokens")},
+        {"reasoning_levels", obj.at("reasoning_levels")},
+        {"enable_thinking", obj.at("enable_thinking")},
+        {"model_alias",
+         m->api_alias.empty() ? Json(nullptr) : Json(m->api_alias)},
+    });
   }
   const auto snap = get_aux_snapshot();
   if (snap && snap->cached_virtual_models.is_array()) {
     for (const auto &vm : snap->cached_virtual_models) {
-      if (vm.is_object() && vm.value("id", "") == decoded) {
-        return make_json_response(200, vm);
+      if (!vm.is_object()) continue;
+      const std::string vid = vm.value("id", "");
+      if (vid.empty()) continue;
+      const std::string vtype =
+          vm.value("model_type", vid == "markitdown" ? "markitdown" : "aux");
+      models.push_back(Json{
+          {"id", vid},
+          {"loaded", true},
+          {"pinned", false},
+          {"model_type", vtype},
+          {"max_context_window", nullptr},
+          {"max_tokens", nullptr},
+          {"reasoning_levels", Json::array()},
+          {"enable_thinking", false},
+          {"model_alias", nullptr},
+      });
+    }
+  }
+  return make_json_response(200, {{"models", std::move(models)}});
+}
+
+MivControlResponse
+MivControlPlane::handle_get_model(std::string_view requested_id) const {
+  const std::string decoded = url_decode_component(requested_id, false);
+  const std::string_view trimmed = trim_ascii_sv(decoded);
+
+  const auto snap = get_aux_snapshot();
+  auto find_virtual = [&](std::string_view key) -> std::optional<Json> {
+    if (!snap || !snap->cached_virtual_models.is_array()) {
+      return std::nullopt;
+    }
+    for (const auto &vm : snap->cached_virtual_models) {
+      if (vm.is_object() && ascii_iequals(vm.value("id", ""), key)) {
+        return vm;
       }
     }
+    return std::nullopt;
+  };
+  if (const auto vm = find_virtual(trimmed); vm.has_value()) {
+    return make_json_response(200, *vm);
+  }
+
+  // Check if a physical or custom-aliased model matches directly before Claude tier synthesis.
+  bool direct_physical_or_alias = false;
+  for (const auto &m : host_->models()) {
+    if (m != nullptr &&
+        (ascii_iequals(m->id, trimmed) ||
+         (!m->api_alias.empty() && ascii_iequals(m->api_alias, trimmed)))) {
+      direct_physical_or_alias = true;
+      break;
+    }
+  }
+
+  std::string_view slot_check = trimmed;
+  if (!direct_physical_or_alias) {
+    if (const std::size_t slash = slot_check.find('/');
+        slash != std::string_view::npos && slash + 1U < slot_check.size()) {
+      slot_check = trim_ascii_sv(slot_check.substr(slash + 1U));
+      if (const auto vm = find_virtual(slot_check); vm.has_value()) {
+        return make_json_response(200, *vm);
+      }
+    }
+  }
+
+  const auto resolved = resolve_target_model(trimmed, "/v1/models");
+  if (resolved.model != nullptr) {
+    if (!direct_physical_or_alias) {
+      const std::string lower_slot = to_lower_ascii(slot_check);
+      if (lower_slot == "claude-opus" || lower_slot == "claude-sonnet" ||
+          lower_slot == "claude-haiku") {
+        Json tier_obj = build_model_object(*resolved.model);
+        tier_obj["id"] = lower_slot;
+        tier_obj["alias_of"] = resolved.model->id;
+        tier_obj["display_name"] = lower_slot == "claude-opus"
+                                       ? "Claude Opus (MIV)"
+                                       : (lower_slot == "claude-sonnet"
+                                              ? "Claude Sonnet (MIV)"
+                                              : "Claude Haiku (MIV)");
+        tier_obj["created_at"] = "2026-01-01T00:00:00Z";
+        tier_obj["anthropic_family_tier"] = lower_slot.substr(7U);
+        tier_obj["is_family_default"] = true;
+        return make_json_response(200, std::move(tier_obj));
+      }
+    }
+    return make_json_response(200, build_model_object(*resolved.model));
   }
   return make_openai_error_response(404, "Model '" + decoded + "' not found",
                                     "invalid_request_error", "model_not_found");
@@ -2086,6 +2333,13 @@ MivControlResponse MivControlPlane::handle_internal_aux_register(
     if (!next->cached_virtual_models.is_array()) {
       next->cached_virtual_models = Json::array();
     }
+    for (auto &vm : next->cached_virtual_models) {
+      if (vm.is_object() && vm.value("id", "") == "markitdown" &&
+          (!vm.contains("model_type") || !vm.at("model_type").is_string() ||
+           vm.at("model_type").get<std::string>().empty())) {
+        vm["model_type"] = "markitdown";
+      }
+    }
   } else {
     next->cached_virtual_models = Json::array();
     if (next->markitdown_enabled && next->markitdown_expose_model) {
@@ -2094,6 +2348,7 @@ MivControlResponse MivControlPlane::handle_internal_aux_register(
           {"object", "model"},
           {"created", created_ts_},
           {"owned_by", "miv-aux"},
+          {"model_type", "markitdown"},
       });
     }
   }
@@ -2885,6 +3140,9 @@ MivControlPlane::handle_route(const MivControlRequest &req) {
     }
     if (path == "/v1/models" || path == "/v1/v1/models") {
       return maybe_strip_head(handle_list_models());
+    }
+    if (path == "/v1/models/status" || path == "/v1/v1/models/status") {
+      return maybe_strip_head(handle_models_status());
     }
     if (path == "/v1/server-info") {
       return maybe_strip_head(handle_server_info());

@@ -22,6 +22,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -32,6 +33,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -866,6 +868,126 @@ bool system_message_has_volatile_noise(const OrderedJson &msg) {
   return it->is_array();
 }
 
+std::string_view trim_ws_sv(std::string_view sv) noexcept {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                         sv.front() == '\r' || sv.front() == '\n')) {
+    sv.remove_prefix(1U);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                         sv.back() == '\r' || sv.back() == '\n')) {
+    sv.remove_suffix(1U);
+  }
+  return sv;
+}
+
+std::string_view ltrim_ws_sv(std::string_view sv) noexcept {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                         sv.front() == '\r' || sv.front() == '\n')) {
+    sv.remove_prefix(1U);
+  }
+  return sv;
+}
+
+bool message_has_nonempty_content(const OrderedJson &msg) {
+  if (!msg.is_object() || !msg.contains("content") ||
+      msg.at("content").is_null()) {
+    return false;
+  }
+  const auto &c = msg.at("content");
+  if (c.is_string()) {
+    return !c.get_ref<const std::string &>().empty();
+  }
+  if (c.is_array()) {
+    for (const auto &part : c) {
+      if (part.is_string() && !part.get_ref<const std::string &>().empty()) {
+        return true;
+      }
+      if (part.is_object()) {
+        const std::string ptype = part.value("type", "text");
+        if (ptype != "text") {
+          return true;
+        }
+        if (part.contains("text") && part.at("text").is_string() &&
+            !part.at("text").get_ref<const std::string &>().empty()) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+bool message_has_nonempty_tool_calls(const OrderedJson &msg) noexcept {
+  return msg.is_object() && msg.contains("tool_calls") &&
+         msg.at("tool_calls").is_array() && !msg.at("tool_calls").empty();
+}
+
+OrderedJson merge_message_contents(const OrderedJson &a, const OrderedJson &b) {
+  const bool a_null = a.is_null() || (a.is_string() && a.get_ref<const std::string &>().empty());
+  const bool b_null = b.is_null() || (b.is_string() && b.get_ref<const std::string &>().empty());
+  if (a_null && b_null) {
+    return a.is_array() || b.is_array() ? OrderedJson::array() : OrderedJson("");
+  }
+  if (a_null) {
+    return b;
+  }
+  if (b_null) {
+    return a;
+  }
+  if (a.is_string() && b.is_string()) {
+    return OrderedJson(a.get<std::string>() + "\n\n" + b.get<std::string>());
+  }
+  auto to_parts = [](const OrderedJson &v) -> OrderedJson {
+    if (v.is_array()) {
+      return v;
+    }
+    OrderedJson arr = OrderedJson::array();
+    if (v.is_string() && !v.get_ref<const std::string &>().empty()) {
+      arr.push_back(OrderedJson{{"type", "text"}, {"text", v}});
+    } else if (!v.is_null()) {
+      arr.push_back(OrderedJson{{"type", "text"}, {"text", v.dump()}});
+    }
+    return arr;
+  };
+  OrderedJson merged = to_parts(a);
+  for (auto &el : to_parts(b)) {
+    merged.push_back(std::move(el));
+  }
+  return merged;
+}
+
+std::string flatten_message_content_to_text(const OrderedJson &msg) {
+  if (!msg.is_object() || !msg.contains("content") ||
+      msg.at("content").is_null()) {
+    return {};
+  }
+  const auto &c = msg.at("content");
+  if (c.is_string()) {
+    return c.get<std::string>();
+  }
+  if (c.is_array()) {
+    std::string acc;
+    for (const auto &part : c) {
+      if (part.is_string()) {
+        if (!acc.empty() && !part.get_ref<const std::string &>().empty()) {
+          acc.push_back('\n');
+        }
+        acc.append(part.get_ref<const std::string &>());
+      } else if (part.is_object() && part.contains("text") &&
+                 part.at("text").is_string()) {
+        const auto &t = part.at("text").get_ref<const std::string &>();
+        if (!acc.empty() && !t.empty()) {
+          acc.push_back('\n');
+        }
+        acc.append(t);
+      }
+    }
+    return acc;
+  }
+  return c.dump();
+}
+
 OrderedJson normalize_system_messages_for_template(
     const OrderedJson &messages,
     std::vector<std::size_t> *cache_control_indices = nullptr) {
@@ -897,12 +1019,51 @@ OrderedJson normalize_system_messages_for_template(
     }
   }
 
+  auto next_non_system_is_tool = [&](std::size_t from_idx) noexcept -> bool {
+    for (std::size_t k = from_idx + 1U; k < messages.size(); ++k) {
+      const auto &m = messages[k];
+      if (!m.is_object() || !m.contains("role") || !m.at("role").is_string()) {
+        return false;
+      }
+      const std::string &r = m.at("role").get_ref<const std::string &>();
+      if (r == "system" || r == "developer") {
+        continue;
+      }
+      return r == "tool";
+    }
+    return false;
+  };
+
   std::string leading_system;
   bool has_leading_system = false;
   bool leading_system_marked = false;
   bool seen_non_system = false;
   OrderedJson tail = OrderedJson::array();
   std::vector<std::size_t> tail_marked;
+  std::vector<std::string> deferred_reminders;
+  bool deferred_marked = false;
+
+  auto flush_deferred_reminders = [&]() {
+    if (deferred_reminders.empty()) {
+      return;
+    }
+    std::string joined;
+    for (const auto &rem : deferred_reminders) {
+      if (!joined.empty()) {
+        joined += "\n\n";
+      }
+      joined += rem;
+    }
+    deferred_reminders.clear();
+    if (deferred_marked) {
+      tail_marked.push_back(tail.size());
+      deferred_marked = false;
+    }
+    tail.push_back(OrderedJson{
+        {"role", "user"},
+        {"content", std::move(joined)},
+    });
+  };
 
   for (std::size_t i = 0; i < messages.size(); ++i) {
     const auto &msg = messages[i];
@@ -922,16 +1083,27 @@ OrderedJson normalize_system_messages_for_template(
             has_leading_system = true;
           }
         } else if (keep) {
-          if (is_marked) {
-            tail_marked.push_back(tail.size());
+          std::string wrapped =
+              "<system-reminder>\n" + text + "\n</system-reminder>";
+          // Never insert a user reminder between assistant(tool_calls) and its
+          // contiguous role:"tool" responses.
+          if (next_non_system_is_tool(i)) {
+            deferred_reminders.push_back(std::move(wrapped));
+            deferred_marked = deferred_marked || is_marked;
+          } else {
+            flush_deferred_reminders();
+            if (is_marked) {
+              tail_marked.push_back(tail.size());
+            }
+            tail.push_back(OrderedJson{
+                {"role", "user"},
+                {"content", std::move(wrapped)},
+            });
           }
-          tail.push_back(OrderedJson{
-              {"role", "user"},
-              {"content",
-               "<system-reminder>\n" + text + "\n</system-reminder>"},
-          });
         } else if (is_marked) {
-          if (!tail.empty()) {
+          if (!deferred_reminders.empty()) {
+            deferred_marked = true;
+          } else if (!tail.empty()) {
             tail_marked.push_back(tail.size() - 1U);
           } else {
             leading_system_marked = true;
@@ -939,6 +1111,11 @@ OrderedJson normalize_system_messages_for_template(
         }
         continue;
       }
+      if (role != "tool") {
+        flush_deferred_reminders();
+      }
+    } else {
+      flush_deferred_reminders();
     }
     seen_non_system = true;
     if (is_marked) {
@@ -946,6 +1123,7 @@ OrderedJson normalize_system_messages_for_template(
     }
     tail.push_back(msg);
   }
+  flush_deferred_reminders();
 
   OrderedJson out = OrderedJson::array();
   std::vector<std::size_t> remapped;
@@ -970,6 +1148,332 @@ OrderedJson normalize_system_messages_for_template(
     *cache_control_indices = std::move(remapped);
   }
   return out;
+}
+
+OrderedJson repair_messages_for_template(
+    const OrderedJson &raw_messages, const ChatTemplate *chat_template,
+    bool request_continue_final, bool is_anthropic,
+    bool *out_continue_final = nullptr,
+    std::vector<std::size_t> *cache_control_indices = nullptr) {
+  if (out_continue_final != nullptr) {
+    *out_continue_final = false;
+  }
+  if (!raw_messages.is_array()) {
+    return raw_messages;
+  }
+
+  OrderedJson msgs = raw_messages;
+  bool has_partial_final = false;
+  if (!msgs.empty() && msgs.back().is_object() &&
+      msgs.back().value("role", "") == "assistant" &&
+      msgs.back().contains("partial") &&
+      msgs.back().at("partial").is_boolean() &&
+      msgs.back().at("partial").get<bool>()) {
+    has_partial_final = true;
+  }
+  for (auto &m : msgs) {
+    if (m.is_object()) {
+      m.erase("partial");
+    }
+  }
+
+  msgs = normalize_system_messages_for_template(msgs, cache_control_indices);
+
+  bool continue_final = request_continue_final || has_partial_final;
+  if (!continue_final && is_anthropic && !msgs.empty() &&
+      msgs.back().is_object() &&
+      msgs.back().value("role", "") == "assistant" &&
+      !message_has_nonempty_tool_calls(msgs.back()) &&
+      message_has_nonempty_content(msgs.back())) {
+    continue_final = true;
+  }
+
+  // Deduplicate identical leading <think>...</think> inside content when
+  // reasoning_content already holds the same reasoning text.
+  const bool native_rc =
+      (chat_template == nullptr) ||
+      chat_template->metadata().uses_native_reasoning_content;
+  for (auto &m : msgs) {
+    if (!m.is_object() || m.value("role", "") != "assistant") {
+      continue;
+    }
+    if (!m.contains("reasoning_content") ||
+        !m.at("reasoning_content").is_string()) {
+      continue;
+    }
+    const std::string &rc =
+        m.at("reasoning_content").get_ref<const std::string &>();
+    if (rc.empty() || !m.contains("content") || !m.at("content").is_string()) {
+      continue;
+    }
+    const std::string &content_str =
+        m.at("content").get_ref<const std::string &>();
+    const std::string_view ltrimmed = ltrim_ws_sv(content_str);
+    if (!ltrimmed.starts_with("<think>")) {
+      continue;
+    }
+    const std::size_t close_pos = ltrimmed.find("</think>", 7U);
+    if (close_pos == std::string_view::npos) {
+      continue;
+    }
+    const std::string_view inner = ltrimmed.substr(7U, close_pos - 7U);
+    if (trim_ws_sv(inner) == trim_ws_sv(rc)) {
+      if (native_rc) {
+        std::string_view after = ltrimmed.substr(close_pos + 8U);
+        while (!after.empty() &&
+               (after.front() == '\r' || after.front() == '\n')) {
+          after.remove_prefix(1U);
+        }
+        m["content"] = std::string(after);
+      } else {
+        m.erase("reasoning_content");
+      }
+    }
+  }
+
+  auto make_marked_vec = [&](std::size_t n) {
+    std::vector<bool> flags(n, false);
+    if (cache_control_indices != nullptr) {
+      for (const std::size_t idx : *cache_control_indices) {
+        if (idx < n) flags[idx] = true;
+      }
+    }
+    return flags;
+  };
+
+  auto apply_marked_vec = [&](const std::vector<bool> &flags) {
+    if (cache_control_indices == nullptr) return;
+    cache_control_indices->clear();
+    for (std::size_t i = 0; i < flags.size(); ++i) {
+      if (flags[i]) cache_control_indices->push_back(i);
+    }
+  };
+
+  // Drop void assistant turns (except trailing assistant when continue_final is active).
+  {
+    const std::size_t n = msgs.size();
+    auto flags = make_marked_vec(n);
+    OrderedJson filtered = OrderedJson::array();
+    std::vector<bool> next_flags;
+    next_flags.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto &m = msgs[i];
+      const bool is_last = (i + 1U == n);
+      const bool is_void_assistant =
+          m.is_object() && m.value("role", "") == "assistant" &&
+          !(continue_final && is_last) && !message_has_nonempty_content(m) &&
+          !message_has_nonempty_tool_calls(m) &&
+          !(m.contains("tool_responses") && m.at("tool_responses").is_array() &&
+            !m.at("tool_responses").empty()) &&
+          !(m.contains("reasoning_content") &&
+            m.at("reasoning_content").is_string() &&
+            !m.at("reasoning_content").get_ref<const std::string &>().empty());
+      if (is_void_assistant) {
+        if (flags[i] && !next_flags.empty()) {
+          next_flags.back() = true;
+        }
+        continue;
+      }
+      filtered.push_back(m);
+      next_flags.push_back(flags[i]);
+    }
+    if (!filtered.empty() || msgs.empty()) {
+      msgs = std::move(filtered);
+      apply_marked_vec(next_flags);
+    }
+  }
+
+  auto merge_consecutive_roles = [&]() {
+    if (msgs.size() < 2U) return;
+    const std::size_t n = msgs.size();
+    auto flags = make_marked_vec(n);
+    OrderedJson merged = OrderedJson::array();
+    std::vector<bool> next_flags;
+    next_flags.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      auto &curr = msgs[i];
+      if (!merged.empty() && merged.back().is_object() && curr.is_object()) {
+        const std::string prev_role = merged.back().value("role", "");
+        const std::string curr_role = curr.value("role", "");
+        if (prev_role == curr_role &&
+            (curr_role == "user" || curr_role == "assistant")) {
+          auto &prev = merged.back();
+          prev["content"] = merge_message_contents(
+              prev.contains("content") ? prev.at("content") : OrderedJson(""),
+              curr.contains("content") ? curr.at("content") : OrderedJson(""));
+          if (curr_role == "assistant") {
+            const std::string prev_rc =
+                (prev.contains("reasoning_content") &&
+                 prev.at("reasoning_content").is_string())
+                    ? prev.at("reasoning_content").get<std::string>()
+                    : std::string{};
+            const std::string curr_rc =
+                (curr.contains("reasoning_content") &&
+                 curr.at("reasoning_content").is_string())
+                    ? curr.at("reasoning_content").get<std::string>()
+                    : std::string{};
+            if (!prev_rc.empty() && !curr_rc.empty()) {
+              prev["reasoning_content"] = prev_rc + "\n\n" + curr_rc;
+            } else if (!curr_rc.empty()) {
+              prev["reasoning_content"] = curr_rc;
+            }
+            if (message_has_nonempty_tool_calls(curr)) {
+              if (!message_has_nonempty_tool_calls(prev)) {
+                prev["tool_calls"] = curr.at("tool_calls");
+              } else {
+                for (const auto &tc : curr.at("tool_calls")) {
+                  prev["tool_calls"].push_back(tc);
+                }
+              }
+            }
+          }
+          next_flags.back() = next_flags.back() || flags[i];
+          continue;
+        }
+      }
+      merged.push_back(std::move(curr));
+      next_flags.push_back(flags[i]);
+    }
+    msgs = std::move(merged);
+    apply_marked_vec(next_flags);
+  };
+
+  merge_consecutive_roles();
+
+  // Sort contiguous role:"tool" messages to match preceding assistant.tool_calls ID order.
+  {
+    const std::size_t n = msgs.size();
+    auto flags = make_marked_vec(n);
+    std::unordered_map<std::string, std::size_t> call_order;
+    std::size_t i = 0;
+    bool reordered = false;
+    while (i < n) {
+      const auto &m = msgs[i];
+      const std::string role = m.is_object() ? m.value("role", "") : "";
+      if (role == "assistant") {
+        call_order.clear();
+        if (message_has_nonempty_tool_calls(m)) {
+          const auto &tcs = m.at("tool_calls");
+          for (std::size_t k = 0; k < tcs.size(); ++k) {
+            if (tcs[k].is_object()) {
+              const std::string tid = tcs[k].value("id", "");
+              if (!tid.empty() && !call_order.contains(tid)) {
+                call_order.emplace(tid, k);
+              }
+            }
+          }
+        }
+        ++i;
+        continue;
+      }
+      if (role == "tool") {
+        const std::size_t run_beg = i;
+        while (i < n && msgs[i].is_object() &&
+               msgs[i].value("role", "") == "tool") {
+          ++i;
+        }
+        const std::size_t run_len = i - run_beg;
+        if (run_len > 1U && !call_order.empty()) {
+          std::vector<std::size_t> perm(run_len);
+          for (std::size_t k = 0; k < run_len; ++k) perm[k] = k;
+          auto rank_of = [&](std::size_t rel) -> std::size_t {
+            const std::string tid =
+                msgs[run_beg + rel].value("tool_call_id", "");
+            const auto it = call_order.find(tid);
+            return it != call_order.end()
+                       ? it->second
+                       : std::numeric_limits<std::size_t>::max();
+          };
+          std::stable_sort(perm.begin(), perm.end(),
+                           [&](std::size_t a, std::size_t b) {
+                             return rank_of(a) < rank_of(b);
+                           });
+          bool changed = false;
+          for (std::size_t k = 0; k < run_len; ++k) {
+            if (perm[k] != k) {
+              changed = true;
+              break;
+            }
+          }
+          if (changed) {
+            reordered = true;
+            std::vector<OrderedJson> tmp_msgs;
+            std::vector<bool> tmp_flags;
+            tmp_msgs.reserve(run_len);
+            tmp_flags.reserve(run_len);
+            for (const std::size_t rel : perm) {
+              tmp_msgs.push_back(msgs[run_beg + rel]);
+              tmp_flags.push_back(flags[run_beg + rel]);
+            }
+            for (std::size_t k = 0; k < run_len; ++k) {
+              msgs[run_beg + k] = std::move(tmp_msgs[k]);
+              flags[run_beg + k] = tmp_flags[k];
+            }
+          }
+        }
+        continue;
+      }
+      call_order.clear();
+      ++i;
+    }
+    if (reordered) {
+      apply_marked_vec(flags);
+    }
+  }
+
+  // If the chat template lacks native tool support, downgrade assistant.tool_calls
+  // and role:"tool" messages into text and merge adjacent user turns.
+  if (chat_template != nullptr && !chat_template->supports_tools()) {
+    bool downgraded = false;
+    for (auto &m : msgs) {
+      if (!m.is_object()) continue;
+      const std::string role = m.value("role", "");
+      if (role == "assistant" && message_has_nonempty_tool_calls(m)) {
+        std::string calls_text;
+        for (const auto &tc : m.at("tool_calls")) {
+          if (!tc.is_object()) continue;
+          std::string name = "unknown";
+          std::string args = "{}";
+          if (tc.contains("function") && tc.at("function").is_object()) {
+            const auto &fn = tc.at("function");
+            name = fn.value("name", "unknown");
+            if (fn.contains("arguments")) {
+              args = fn.at("arguments").is_string()
+                         ? fn.at("arguments").get<std::string>()
+                         : fn.at("arguments").dump();
+            }
+          } else {
+            name = tc.value("name", "unknown");
+          }
+          if (!calls_text.empty()) calls_text.push_back('\n');
+          calls_text += "[Calling tool: " + name + "(" + args + ")]";
+        }
+        if (!calls_text.empty()) {
+          const std::string existing = flatten_message_content_to_text(m);
+          m["content"] =
+              existing.empty() ? calls_text : (existing + "\n" + calls_text);
+        }
+        m.erase("tool_calls");
+        downgraded = true;
+      } else if (role == "tool") {
+        const std::string tool_text = flatten_message_content_to_text(m);
+        m = OrderedJson{
+            {"role", "user"},
+            {"content", "[Tool Result]: " + tool_text},
+        };
+        downgraded = true;
+      }
+    }
+    if (downgraded) {
+      merge_consecutive_roles();
+    }
+  }
+
+  if (out_continue_final != nullptr && continue_final && !msgs.empty() &&
+      msgs.back().is_object() && msgs.back().value("role", "") == "assistant") {
+    *out_continue_final = true;
+  }
+  return msgs;
 }
 
 bool has_cache_control_marker(const OrderedJson &obj) noexcept {
@@ -1151,21 +1655,40 @@ OrderedJson convert_anthropic_tools_to_openai(
   }
   OrderedJson out = OrderedJson::array();
   for (const auto &t : body.at("tools")) {
-    if (!t.is_object() || !t.contains("name") || !t.at("name").is_string()) {
+    if (!t.is_object()) {
       continue;
     }
-    if (has_cache_control_marker(t)) {
-      tools_pinned = true;
+    const std::string ttype =
+        (t.contains("type") && t.at("type").is_string())
+            ? t.at("type").get<std::string>()
+            : std::string{};
+    const bool has_input_schema =
+        t.contains("input_schema") && t.at("input_schema").is_object();
+    if (!has_input_schema &&
+        (ttype.starts_with("web_search_") || ttype.starts_with("computer_") ||
+         ttype.starts_with("code_execution_") || ttype.starts_with("bash_") ||
+         ttype.starts_with("text_editor_") || ttype == "mcp_toolset")) {
+      continue;
+    }
+    if (!t.contains("name") || !t.at("name").is_string()) {
+      continue;
     }
     const std::string name = t.at("name").get<std::string>();
     if (!forced_tool_name.empty() && name != forced_tool_name) {
       continue;
     }
+    if (forced_tool_name.empty() && t.contains("defer_loading") &&
+        t.at("defer_loading").is_boolean() && t.at("defer_loading").get<bool>()) {
+      continue;
+    }
+    if (has_cache_control_marker(t)) {
+      tools_pinned = true;
+    }
     OrderedJson fn = OrderedJson{{"name", name}};
     if (t.contains("description") && t.at("description").is_string()) {
       fn["description"] = t.at("description");
     }
-    if (t.contains("input_schema") && t.at("input_schema").is_object()) {
+    if (has_input_schema) {
       fn["parameters"] = t.at("input_schema");
     } else {
       fn["parameters"] = OrderedJson{{"type", "object"},
@@ -1175,6 +1698,67 @@ OrderedJson convert_anthropic_tools_to_openai(
         OrderedJson{{"type", "function"}, {"function", std::move(fn)}});
   }
   return out.empty() ? OrderedJson() : out;
+}
+
+std::vector<std::vector<std::int32_t>>
+parse_stop_token_seqs(const OrderedJson &body, const Tokenizer &tokenizer) {
+  std::vector<std::vector<std::int32_t>> seqs;
+  if (!body.is_object()) {
+    return seqs;
+  }
+  std::vector<std::string> stop_strings;
+  auto collect_stop_field = [&](const char *key) {
+    const auto it = body.find(key);
+    if (it == body.end() || it->is_null()) {
+      return;
+    }
+    if (it->is_string()) {
+      const auto &s = it->get_ref<const std::string &>();
+      if (!s.empty()) {
+        stop_strings.push_back(s);
+      }
+    } else if (it->is_array()) {
+      for (const auto &item : *it) {
+        if (item.is_string()) {
+          const auto &s = item.get_ref<const std::string &>();
+          if (!s.empty()) {
+            stop_strings.push_back(s);
+          }
+        }
+      }
+    }
+  };
+  collect_stop_field("stop");
+  collect_stop_field("stop_sequences");
+
+  EncodeOptions enc_opts;
+  enc_opts.parse_added_tokens = true;
+  for (const auto &s : stop_strings) {
+    const auto ids = tokenizer.encode(s, enc_opts);
+    if (ids.empty()) {
+      continue;
+    }
+    std::vector<std::int32_t> seq(ids.begin(), ids.end());
+    if (std::find(seqs.begin(), seqs.end(), seq) == seqs.end()) {
+      seqs.push_back(std::move(seq));
+    }
+  }
+  if (const auto tid_it = body.find("stop_token_ids");
+      tid_it != body.end() && tid_it->is_array()) {
+    for (const auto &item : *tid_it) {
+      if (item.is_number_integer()) {
+        const auto v = item.get<std::int64_t>();
+        if (v >= 0 && v <= std::numeric_limits<std::int32_t>::max() &&
+            tokenizer.is_valid_token(static_cast<int>(v))) {
+          std::vector<std::int32_t> seq{static_cast<std::int32_t>(v)};
+          if (std::find(seqs.begin(), seqs.end(), seq) == seqs.end()) {
+            seqs.push_back(std::move(seq));
+          }
+        }
+      }
+    }
+  }
+  return seqs;
 }
 
 std::uint64_t compute_first_non_system_msg_fp(const OrderedJson &msgs) noexcept {
@@ -1512,6 +2096,7 @@ struct PreparedChatInternal {
   SamplingSpec sampling;
   std::optional<PromptLookupMode> prompt_lookup;
   std::optional<ThinkingBudget> thinking_budget;
+  std::vector<std::vector<std::int32_t>> stop_token_seqs;
   std::int32_t max_new_tokens = 1;
   std::int32_t clamped_max_tokens = -1;
   std::int32_t clamped_top_k = -1;
@@ -1577,8 +2162,19 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
       (body.contains("thinking_budget") &&
        !body.at("thinking_budget").is_null()) ||
       (body.contains("thinking") && body.at("thinking").is_object() &&
-       body.at("thinking").contains("budget_tokens") &&
-       !body.at("thinking").at("budget_tokens").is_null());
+       ((body.at("thinking").contains("budget_tokens") &&
+         !body.at("thinking").at("budget_tokens").is_null()) ||
+        (body.at("thinking").contains("max_tokens") &&
+         !body.at("thinking").at("max_tokens").is_null()))) ||
+      (body.contains("reasoning") && body.at("reasoning").is_object() &&
+       ((body.at("reasoning").contains("budget_tokens") &&
+         !body.at("reasoning").at("budget_tokens").is_null()) ||
+        (body.at("reasoning").contains("max_tokens") &&
+         !body.at("reasoning").at("max_tokens").is_null()))) ||
+      (body.contains("chat_template_kwargs") &&
+       body.at("chat_template_kwargs").is_object() &&
+       body.at("chat_template_kwargs").contains("thinking_budget") &&
+       !body.at("chat_template_kwargs").at("thinking_budget").is_null());
   const bool omitted_temp_candidate = is_omitted_thinking_temperature_candidate(
       body, target->generation_defaults, target->chat_template.get());
 
@@ -1597,6 +2193,23 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
     out.clamped_top_k = *samp_res.clamped_top_k;
   }
   out.prompt_lookup = parse_optional_prompt_lookup(body);
+  out.stop_token_seqs = parse_stop_token_seqs(body, *target->tokenizer);
+
+  OrderedJson extra_kwargs = OrderedJson::object();
+  const std::string_view explicit_kwargs_sv =
+      sv_from_c(params.template_kwargs_json, params.template_kwargs_json_len);
+  if (!explicit_kwargs_sv.empty()) {
+    auto parsed_kw = OrderedJson::parse(explicit_kwargs_sv);
+    if (parsed_kw.is_object()) {
+      extra_kwargs = std::move(parsed_kw);
+    }
+  } else if (body.contains("chat_template_kwargs") &&
+             !body.at("chat_template_kwargs").is_null()) {
+    if (!body.at("chat_template_kwargs").is_object()) {
+      throw std::invalid_argument("chat_template_kwargs must be an object");
+    }
+    extra_kwargs = body.at("chat_template_kwargs");
+  }
 
   OrderedJson normalized_msgs = OrderedJson::array();
   std::vector<std::size_t> cache_indices;
@@ -1636,8 +2249,6 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
       }
       normalized_msgs = std::move(with_inst);
     }
-    normalized_msgs =
-        normalize_system_messages_for_template(normalized_msgs, &cache_indices);
   } else if (params.is_anthropic) {
     if (body.contains("messages")) {
       out.media_stripped_count = sanitize_messages_for_text_only_model(
@@ -1656,8 +2267,32 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
     }
     out.media_stripped_count = sanitize_messages_for_text_only_model(
         body.at("messages"), ctx.config.unsupported_media_policy);
-    normalized_msgs =
-        normalize_system_messages_for_template(body.at("messages"));
+    normalized_msgs = body.at("messages");
+  }
+
+  const bool is_anthropic_req =
+      params.is_anthropic ||
+      (req_path.find("/messages") != std::string_view::npos);
+  const bool req_continue_final =
+      (body.contains("continue_final_message") &&
+       body.at("continue_final_message").is_boolean() &&
+       body.at("continue_final_message").get<bool>()) ||
+      (extra_kwargs.contains("continue_final_message") &&
+       extra_kwargs.at("continue_final_message").is_boolean() &&
+       extra_kwargs.at("continue_final_message").get<bool>());
+  bool effective_continue_final = false;
+  normalized_msgs = repair_messages_for_template(
+      normalized_msgs, target->chat_template.get(), req_continue_final,
+      is_anthropic_req, &effective_continue_final, &cache_indices);
+  if (normalized_msgs.empty()) {
+    throw BridgeHttpError(400, "invalid_request_error", "missing_messages",
+                          "messages",
+                          "messages must be a non-empty JSON array");
+  }
+  if (effective_continue_final) {
+    extra_kwargs["continue_final_message"] = true;
+  } else {
+    extra_kwargs.erase("continue_final_message");
   }
 
   const std::string_view schema_hint_sv =
@@ -1735,21 +2370,10 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
     ctx.control_plane.merge_cached_mcp_tools_openai(tools);
   }
 
-  OrderedJson extra_kwargs = OrderedJson::object();
-  const std::string_view explicit_kwargs_sv =
-      sv_from_c(params.template_kwargs_json, params.template_kwargs_json_len);
-  if (!explicit_kwargs_sv.empty()) {
-    auto parsed_kw = OrderedJson::parse(explicit_kwargs_sv);
-    if (parsed_kw.is_object()) {
-      extra_kwargs = std::move(parsed_kw);
-    }
-  } else if (body.contains("chat_template_kwargs") &&
-             !body.at("chat_template_kwargs").is_null()) {
-    if (!body.at("chat_template_kwargs").is_object()) {
-      throw std::invalid_argument("chat_template_kwargs must be an object");
-    }
-    extra_kwargs = body.at("chat_template_kwargs");
-  }
+  const bool caller_had_explicit_budget =
+      caller_had_thinking_budget ||
+      (extra_kwargs.contains("thinking_budget") &&
+       !extra_kwargs.at("thinking_budget").is_null());
 
   if (body.contains("thinking") && !body.at("thinking").is_null()) {
     if (!body.at("thinking").is_object()) {
@@ -1808,7 +2432,7 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
       extra_kwargs.at("enable_thinking").is_boolean() &&
       !extra_kwargs.at("enable_thinking").get<bool>()) {
     extra_kwargs.erase("reasoning_effort");
-    if (!caller_had_thinking_budget) {
+    if (!caller_had_explicit_budget) {
       body.erase("thinking_budget");
     }
   }
@@ -1820,7 +2444,7 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
   if (extra_kwargs.contains("enable_thinking") &&
       extra_kwargs.at("enable_thinking").is_boolean() &&
       !extra_kwargs.at("enable_thinking").get<bool>() &&
-      !caller_had_thinking_budget) {
+      !caller_had_explicit_budget) {
     body.erase("thinking_budget");
   }
   if (!tools_enabled) {
@@ -1898,10 +2522,24 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
         body, *target->tokenizer, *out.prompt_plan.prompt_tokens,
         synthesized_budget);
   }
+  const bool thinking_explicitly_disabled =
+      (extra_kwargs.contains("enable_thinking") &&
+       extra_kwargs.at("enable_thinking").is_boolean() &&
+       !extra_kwargs.at("enable_thinking").get<bool>()) ||
+      effective_effort == "none" || effective_effort == "off";
   const std::optional<std::int32_t> existing_budget =
       out.thinking_budget.has_value()
           ? std::optional<std::int32_t>(out.thinking_budget->budget)
           : std::nullopt;
+  if (caller_had_explicit_budget || thinking_explicitly_disabled) {
+    out.intent.synthesized_thinking_budget.reset();
+  } else if (structured_or_best_effort && !out.intent.suppress_thinking &&
+             (out.prompt_plan.prompt_opens_think ||
+              out.thinking_budget.has_value() || thinking_caps.supported)) {
+    out.intent.synthesized_thinking_budget = -2;
+  } else {
+    out.intent.synthesized_thinking_budget.reset();
+  }
   finalize_request_intent_postrender(
       out.intent, caller_explicit_thinking, caller_explicit_max_tokens,
       out.prompt_plan.prompt_opens_think, out.max_new_tokens,
@@ -1915,15 +2553,16 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
             target->id, tools, normalized_msgs, aux_sid.explicit_session_id,
             out.prompt_plan.system_tools_sig_hash,
             RequestIntentKind::BoundedAuxiliary);
-    if (out.intent.synthesized_thinking_budget.has_value()) {
-      if (out.thinking_budget.has_value()) {
-        out.thinking_budget->budget = *out.intent.synthesized_thinking_budget;
-      } else if (target->tokenizer->lookup_token_id("<think>").has_value() &&
-                 target->tokenizer->lookup_token_id("</think>").has_value()) {
-        out.thinking_budget = build_thinking_budget(
-            *out.intent.synthesized_thinking_budget, *target->tokenizer,
-            *out.prompt_plan.prompt_tokens);
-      }
+  }
+  if (out.intent.synthesized_thinking_budget.has_value() &&
+      *out.intent.synthesized_thinking_budget >= 0) {
+    if (out.thinking_budget.has_value()) {
+      out.thinking_budget->budget = *out.intent.synthesized_thinking_budget;
+    } else if (target->tokenizer->lookup_token_id("<think>").has_value() &&
+               target->tokenizer->lookup_token_id("</think>").has_value()) {
+      out.thinking_budget = build_thinking_budget(
+          *out.intent.synthesized_thinking_budget, *target->tokenizer,
+          *out.prompt_plan.prompt_tokens);
     }
   } else if (max_tok_res.clamped && out.prompt_plan.prompt_opens_think &&
              out.thinking_budget.has_value()) {
@@ -2399,6 +3038,138 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
       const ThinkingCapabilities caps = resolve_model_thinking_capabilities(
           m->chat_template.get(), m->tokenizer.get());
 
+      std::string config_model_type = meta.config_model_type;
+      if (config_model_type.empty() && !model_dir.empty()) {
+        std::error_code ec;
+        const auto cfg_path = model_dir / "config.json";
+        if (std::filesystem::is_regular_file(cfg_path, ec)) {
+          std::ifstream cfg_in(cfg_path);
+          if (cfg_in) {
+            const Json cfg_json = Json::parse(cfg_in, nullptr, false);
+            if (cfg_json.is_object()) {
+              if (cfg_json.contains("model_type") &&
+                  cfg_json.at("model_type").is_string()) {
+                config_model_type =
+                    cfg_json.at("model_type").get<std::string>();
+              } else if (cfg_json.contains("text_config") &&
+                         cfg_json.at("text_config").is_object() &&
+                         cfg_json.at("text_config").contains("model_type") &&
+                         cfg_json.at("text_config").at("model_type").is_string()) {
+                config_model_type = cfg_json.at("text_config")
+                                        .at("model_type")
+                                        .get<std::string>();
+              }
+            }
+          }
+        }
+      }
+
+      std::string mt = trim_and_lower_ascii(config_model_type);
+      for (char &ch : mt) {
+        if (ch == '-') {
+          ch = '_';
+        }
+      }
+      const std::string &tmpl = meta.template_source;
+
+      std::string tool_parser;
+      if (mt.starts_with("deepseek_v41")) {
+        tool_parser = "deepseek_v41";
+      } else if (tmpl.find("｜DSML｜") != std::string::npos ||
+                 tmpl.find("|DSML|") != std::string::npos) {
+        tool_parser = mt.starts_with("deepseek_v4") ? "deepseek_v4"
+                                                    : "deepseek_v32";
+      } else if (tmpl.find("｜tool▁calls▁begin｜") != std::string::npos ||
+                 tmpl.find("<｜tool▁call▁begin｜>") != std::string::npos ||
+                 mt.starts_with("deepseek")) {
+        tool_parser = "deepseek_v3";
+      } else if (tmpl.find("<arg_key>") != std::string::npos ||
+                 mt.starts_with("glm4") || mt.starts_with("glm_4") ||
+                 mt.starts_with("glm5") || mt.starts_with("glm_5")) {
+        tool_parser = (mt.find("45") != std::string::npos ||
+                       mt.find("4_5") != std::string::npos)
+                          ? "glm45_moe"
+                          : "glm47_moe";
+      } else if (tmpl.find("[TOOL_CALLS]") != std::string::npos ||
+                 mt.starts_with("mistral") || mt.starts_with("devstral") ||
+                 mt.starts_with("mixtral") || mt.starts_with("pixtral")) {
+        tool_parser = "mistral";
+      } else if (mt.starts_with("minimax_m3") ||
+                 tmpl.find("]~b]") != std::string::npos) {
+        tool_parser = "minimax_m3";
+      } else if (tmpl.find("<invoke name=") != std::string::npos ||
+                 tmpl.find("minimax:tool_call") != std::string::npos ||
+                 mt.starts_with("minimax")) {
+        tool_parser = "minimax_m2";
+      } else if (mt.starts_with("kimi_k3")) {
+        tool_parser = "kimi_k3";
+      } else if (tmpl.find("<|tool_calls_section_begin|>") !=
+                     std::string::npos ||
+                 mt.starts_with("kimi") || mt == "k2_horizon") {
+        tool_parser = "kimik2";
+      } else if (tmpl.find("<|tool_call>call:") != std::string::npos ||
+                 tmpl.find("<|tool_call>") != std::string::npos ||
+                 mt.starts_with("gemma4")) {
+        tool_parser = "gemma4";
+      } else if (mt.starts_with("gpt_oss") ||
+                 (tmpl.find("<|channel|>") != std::string::npos &&
+                  tmpl.find("<|start|>") != std::string::npos)) {
+        tool_parser = "harmony";
+      } else if (tmpl.find("<|tool_call_start|>") != std::string::npos) {
+        tool_parser = "hermes";
+      } else if (tmpl.find("<|python_tag|>") != std::string::npos) {
+        tool_parser = (tmpl.find("[func_name") != std::string::npos ||
+                       mt.find("pythonic") != std::string::npos ||
+                       mt.starts_with("llama4"))
+                          ? "pythonic"
+                          : "llama";
+      } else if (mt.starts_with("llama") &&
+                 tmpl.find("<function=") == std::string::npos &&
+                 tmpl.find("<tool_call>") == std::string::npos) {
+        tool_parser = mt.starts_with("llama4") ? "pythonic" : "llama";
+      } else {
+        tool_parser = meta.uses_qwen_xml_tools ? "qwen3_coder" : "qwen25";
+      }
+
+      Json reasoning_parser = nullptr;
+      if (mt.starts_with("deepseek_v41")) {
+        reasoning_parser = "deepseek_v41";
+      } else if (mt.starts_with("deepseek_v4")) {
+        reasoning_parser = "deepseek_v4";
+      } else if (mt.starts_with("deepseek_r1")) {
+        reasoning_parser = "deepseek_r1";
+      } else if (mt.starts_with("kimi_k3")) {
+        reasoning_parser = "kimi_k3";
+      } else if (tmpl.find("◁think▷") != std::string::npos) {
+        reasoning_parser = "kimi";
+      } else if (tmpl.find("<|START_THINKING|>") != std::string::npos) {
+        reasoning_parser = "cohere_cmd";
+      } else if (tmpl.find("<|content_thinking|>") != std::string::npos ||
+                 mt.starts_with("inkling")) {
+        reasoning_parser = "inkling";
+      } else if (mt.starts_with("hy_v4")) {
+        reasoning_parser = "hy_v4";
+      } else if ((mt.starts_with("glm4") || mt.starts_with("glm_4") ||
+                  mt.starts_with("glm5") || mt.starts_with("glm_5")) &&
+                 (caps.supported || caps.supports_thinking_budget)) {
+        reasoning_parser = "glm45";
+      } else if (mt.starts_with("gpt_oss") ||
+                 (tmpl.find("<|channel|>") != std::string::npos &&
+                  tmpl.find("<|start|>") != std::string::npos)) {
+        reasoning_parser = "harmony";
+      } else if (mt.starts_with("minimax") &&
+                 tmpl.find("<mm:think>") == std::string::npos &&
+                 (caps.supported || caps.supports_thinking_budget ||
+                  tmpl.find("<think>") != std::string::npos)) {
+        reasoning_parser = "minimax";
+      } else if (caps.supported || caps.supports_thinking_budget ||
+                 tmpl.find("<think>") != std::string::npos ||
+                 tmpl.find("<mm:think>") != std::string::npos ||
+                 tmpl.find("<think:opensource>") != std::string::npos ||
+                 tmpl.find("<|channel>thought") != std::string::npos) {
+        reasoning_parser = "qwen3";
+      }
+
       Json aliases = Json::array();
       if (!m->api_alias.empty() && m->api_alias != m->id) {
         aliases.push_back(m->api_alias);
@@ -2408,6 +3179,7 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
           {"id", m->id},
           {"alias", m->api_alias},
           {"aliases", std::move(aliases)},
+          {"model_type", config_model_type},
           {"model_dir", model_dir.string()},
           {"tokenizer_path", tokenizer_path},
           {"chat_template_source", meta.source_name},
@@ -2435,10 +3207,8 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
           {"thinking_effort_budgets", m->thinking_effort_budgets},
           {"thinking", model_obj.at("capabilities").at("thinking")},
           {"reasoning_efforts", caps.reasoning_effort.levels},
-          {"reasoning_parser",
-           (caps.supported || caps.supports_thinking_budget) ? Json("qwen3")
-                                                             : Json(nullptr)},
-          {"tool_parser", meta.uses_qwen_xml_tools ? "qwen3_coder" : "qwen25"},
+          {"reasoning_parser", std::move(reasoning_parser)},
+          {"tool_parser", std::move(tool_parser)},
           {"capabilities", model_obj.at("capabilities")},
       };
       arr.push_back(std::move(entry));
@@ -2504,7 +3274,9 @@ int32_t miv_bridge_render_chat_template(
     return MIV_BRIDGE_ERR_INVALID_ARG;
   }
   try {
-    const auto model = ctx->host->find_model(sv_from_c(model_id, model_id_len));
+    const auto resolved = ctx->control_plane.resolve_target_model(
+        sv_from_c(model_id, model_id_len));
+    const auto &model = resolved.model;
     if (model == nullptr || model->chat_template == nullptr) {
       populate_structured_error(out_error, 400, "invalid_request_error",
                                 "chat_template_unavailable", "model",
@@ -2520,6 +3292,22 @@ int32_t miv_bridge_render_chat_template(
                                       : OrderedJson::parse(kwargs_text);
     if (!messages.is_array() || !tools.is_array() || !kwargs.is_object()) {
       throw std::invalid_argument("chat template expects messages/tools arrays and a kwargs object");
+    }
+    const bool req_continue_final =
+        (kwargs.contains("continue_final_message") &&
+         kwargs.at("continue_final_message").is_boolean() &&
+         kwargs.at("continue_final_message").get<bool>()) ||
+        (!add_generation_prompt && !messages.empty() &&
+         messages.back().is_object() &&
+         messages.back().value("role", "") == "assistant");
+    bool effective_continue_final = false;
+    const OrderedJson repaired_messages = repair_messages_for_template(
+        messages, model->chat_template.get(), req_continue_final,
+        /*is_anthropic=*/false, &effective_continue_final, nullptr);
+    if (effective_continue_final) {
+      kwargs["continue_final_message"] = true;
+    } else {
+      kwargs.erase("continue_final_message");
     }
     // SMG performs a render before invoking the C++ scheduler. Apply the
     // same protocol-to-template effort mapping as the actual prompt path.
@@ -2537,8 +3325,8 @@ int32_t miv_bridge_render_chat_template(
     // The model snapshot keeps its immutable compiled program alive across
     // unload; llama-jinja creates a separate execution context for each render.
     const auto rendered = model->chat_template->render_ordered(
-        normalize_system_messages_for_template(messages), tools, kwargs,
-        add_generation_prompt);
+        repaired_messages, tools, kwargs,
+        !effective_continue_final && add_generation_prompt);
     *out_prompt = alloc_c_string(rendered.prompt_text, out_len);
     return MIV_BRIDGE_OK;
   } catch (const std::exception &err) {
@@ -2731,6 +3519,7 @@ int32_t miv_bridge_submit_chat(MivGatewayContext *ctx,
     submit_req.checkpoint_targets = prep.prompt_plan.checkpoint_targets;
     submit_req.grammar_constraint = std::move(grammar_holder);
     submit_req.prompt_lookup = prep.prompt_lookup;
+    submit_req.stop_token_seqs = std::move(prep.stop_token_seqs);
 
     RequestStream req_stream = [&]() {
       try {
@@ -2952,9 +3741,11 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
     }
 
     // RequestIntent + ThinkingBudget synthesis.
+    const bool has_structured_constraint =
+        (grammar_holder != nullptr) || params->best_effort_json;
     RequestIntentProfile intent;
     if (!params->caller_explicit_thinking &&
-        (params->suppress_thinking || params->best_effort_json)) {
+        (params->suppress_thinking || has_structured_constraint)) {
       intent.kind = RequestIntentKind::StructuredClassifier;
       intent.suppress_thinking = true;
     }
@@ -2987,12 +3778,17 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
         thinking_budget.has_value()
             ? std::optional<std::int32_t>(thinking_budget->budget)
             : std::nullopt;
+    if (!intent.suppress_thinking && !params->suppress_thinking &&
+        has_structured_constraint && params->explicit_thinking_budget < 0 &&
+        (prompt_opens_think || thinking_budget.has_value())) {
+      intent.synthesized_thinking_budget = -2;
+    }
     finalize_request_intent_postrender(
         intent, params->caller_explicit_thinking,
         params->caller_explicit_max_tokens, prompt_opens_think, max_new_tokens,
         max_clamped, sampling.explicit_seed, existing_budget);
-    if (intent.kind == RequestIntentKind::BoundedAuxiliary &&
-        intent.synthesized_thinking_budget.has_value()) {
+    if (intent.synthesized_thinking_budget.has_value() &&
+        *intent.synthesized_thinking_budget >= 0) {
       if (thinking_budget.has_value()) {
         thinking_budget->budget = *intent.synthesized_thinking_budget;
       } else if (target->tokenizer->lookup_token_id("<think>").has_value() &&
@@ -3091,6 +3887,9 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
               params->stop_tokens_flat + beg, params->stop_tokens_flat + end);
         }
       }
+    } else if (!raw_body.empty()) {
+      submit_req.stop_token_seqs =
+          parse_stop_token_seqs(raw_body, *target->tokenizer);
     }
 
     RequestStream req_stream = [&]() {
@@ -3172,7 +3971,7 @@ int32_t miv_bridge_record_assistant_turn(
   }
   try {
     const std::string_view mid = sv_from_c(model_id, model_id_len);
-    const auto target = ctx->host->find_model(mid);
+    const auto target = ctx->control_plane.resolve_target_model(mid).model;
     if (target == nullptr || target->tokenizer == nullptr) {
       return MIV_BRIDGE_ERR_INVALID_ARG;
     }
