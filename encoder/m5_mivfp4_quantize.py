@@ -177,6 +177,83 @@ def _resolve_hc_norm_tensor_name(
             return cand
     return None
 
+
+def _hc_module_prefix(name: str) -> str | None:
+    """Return the HC module prefix for a Qwen4 HC down/up matrix, else None.
+
+    Applies identically to both Qwen4 dual-model geometries:
+    - Qwen4-35B-A3B: h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256
+      (<2048, 256>), 256x8 MoE, 30L GDN + 10L QSA.
+    - Qwen3.8-Flash-Next: h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320
+      (<2560, 320>), 512x10 MoE, 36L GDN + 12L QSA.
+    """
+    base = name[: -len(".weight")] if name.endswith(".weight") else name
+    if "." not in base:
+        return None
+    if ma.infer_weight_use(base) not in _QWEN4_HC_TARGET_USES:
+        return None
+    return base.rsplit(".", 1)[0]
+
+
+def _validate_qwen4_hc_fast_kernel_contract(
+    object_records: list[dict[str, Any]],
+    *,
+    nax_pretile: bool,
+) -> None:
+    """Self-check Qwen4 HC manifest homogeneity against runtime fast-kernel gates.
+
+    Covers both Qwen4-35B-A3B (<2048, 256>, 256x8 MoE, 30L GDN + 10L QSA) and
+    Qwen3.8-Flash-Next (<2560, 320>, 512x10 MoE, 36L GDN + 12L QSA):
+    - Under hc_mivfp4_fwht64, every HC module prefix's (down, up) pair must share
+      identical (format, layout, input_transform): either both
+      (mivfp4_gauss_g64_s16_v1, mivfp4_nax_lane_g64_v2, fwht64) for runtime
+      pure_miv_fwht fast kernels, or both
+      (oq_affine_q8_g64_bf16_v1, oq_nax_lane_g64_v2, none) for runtime q8_t512
+      fast kernels (with rowsplit layouts when nax_pretile=False).
+    - Every qwen4_hc_inject matrix must remain oq_affine_q8_g64_bf16_v1 with
+      input_transform == "none".
+    """
+    exp_miv_layout = "mivfp4_nax_lane_g64_v2" if nax_pretile else "mivfp4_rowsplit_g64_v1"
+    exp_q8_layout = "oq_nax_lane_g64_v2" if nax_pretile else "oq_rowsplit_k128_v1"
+    allowed_miv = ("mivfp4_gauss_g64_s16_v1", exp_miv_layout, "fwht64")
+    allowed_q8 = ("oq_affine_q8_g64_bf16_v1", exp_q8_layout, "none")
+
+    hc_pairs: dict[str, dict[str, tuple[str, str, str, str]]] = {}
+    for rec in object_records:
+        name = str(rec.get("name", ""))
+        use = ma.infer_weight_use(name)
+        fmt = str(rec.get("format", ""))
+        layout = str(rec.get("layout", ""))
+        xform = str(rec.get("input_transform", "none"))
+        if use == "qwen4_hc_inject":
+            if fmt != "oq_affine_q8_g64_bf16_v1" or xform != "none":
+                raise ValueError(
+                    f"Qwen4 HC contract violation on {name}: expected "
+                    f"oq_affine_q8_g64_bf16_v1 + input_transform='none', "
+                    f"got format={fmt!r}, layout={layout!r}, input_transform={xform!r}"
+                )
+        elif use in _QWEN4_HC_TARGET_USES:
+            sig = (fmt, layout, xform)
+            if sig not in (allowed_miv, allowed_q8):
+                raise ValueError(
+                    f"Qwen4 HC contract violation on {name}: unexpected "
+                    f"(format, layout, input_transform)={sig!r}; expected "
+                    f"{allowed_miv!r} or {allowed_q8!r}"
+                )
+            hc_prefix = _hc_module_prefix(name)
+            if hc_prefix is not None:
+                hc_pairs.setdefault(hc_prefix, {})[use] = (name, fmt, layout, xform)
+
+    for hc_prefix, members in sorted(hc_pairs.items()):
+        if "qwen4_hc_down" in members and "qwen4_hc_up" in members:
+            dn = members["qwen4_hc_down"]
+            up = members["qwen4_hc_up"]
+            if dn[1:] != up[1:]:
+                raise ValueError(
+                    f"Qwen4 HC pair homogeneity violation under {hc_prefix}: "
+                    f"down={dn[0]} has {dn[1:]!r} while up={up[0]} has {up[1:]!r}"
+                )
+
 _TOKENIZER_SIDE_FILES = (
     "tokenizer.json",
     "tokenizer_config.json",
@@ -3619,6 +3696,17 @@ def _quantize_to_mivfp4_body(
                 route=tier,
             ):
                 q8_modules.add(mod)
+        # Couple forced-Q8 across same HC module prefix (down, up) so both
+        # Qwen4-35B-A3B (<2048, 256>) and Qwen3.8-Flash-Next (<2560, 320>)
+        # never plan mixed Q8/MIVFP4 HC pairs before Pass 2.
+        if hc_mivfp4_fwht64:
+            forced_hc_prefixes = {
+                p for m in q8_modules if (p := _hc_module_prefix(m)) is not None
+            }
+            if forced_hc_prefixes:
+                for mod in linear_specs:
+                    if _hc_module_prefix(mod) in forced_hc_prefixes:
+                        q8_modules.add(mod)
         if tier == "mivfp4e" and total_quant_weights > 0:
             for mod, spec in linear_specs.items():
                 use = ma.infer_weight_use(mod)
@@ -3991,6 +4079,218 @@ def _quantize_to_mivfp4_body(
                 return float(sse_a), float(sig_sq_a)
 
             with ma._hs.AdaptiveResourceGuard(host_plan) as guard:
+                def _compute_hc_effective_sqnr_db(
+                    name: str,
+                    use_lin: str,
+                    codes_u8: np.ndarray,
+                    ms_u32: np.ndarray,
+                    w_work: np.ndarray,
+                    raw_k: int,
+                    x_rot: np.ndarray | None,
+                ) -> float:
+                    recon_rot = ma.decode_mivfp4_arrays_f32(
+                        codes_u8, ms_u32, "gauss"
+                    )[:, :raw_k]
+                    w_rot_k = w_work[:, :raw_k]
+                    diff_rot = recon_rot - w_rot_k
+                    w_sqnr_db = _sqnr_db_from_sums(
+                        ma._f64_sq_sum(w_rot_k), ma._f64_sq_sum(diff_rot)
+                    )
+                    if x_rot is not None and x_rot.shape[0] > 0:
+                        x64 = x_rot[:, :raw_k].astype(np.float64)
+                        y_ref = x64 @ w_rot_k.astype(np.float64).T
+                        y_err = x64 @ diff_rot.astype(np.float64).T
+                        wt_sqnr_db = _sqnr_db_from_sums(
+                            float(np.sum(y_ref * y_ref)),
+                            float(np.sum(y_err * y_err)),
+                        )
+                    elif use_lin == "qwen4_hc_down":
+                        norm_t = _resolve_hc_norm_tensor_name(source, name)
+                        if (
+                            norm_t is not None
+                            and source.tensors[norm_t].dtype in ("BF16", "F16", "F32")
+                        ):
+                            gamma = ma._read_raw_float_or_fp8_f32(
+                                source, norm_t
+                            ).reshape(-1)
+                            if gamma.size == raw_k:
+                                g_eff = np.float32(1.0) + gamma
+                                h_pre = np.maximum(g_eff * g_eff, np.float32(1e-8))
+                                h_rot_diag = np.repeat(
+                                    np.mean(h_pre.reshape(-1, 64), axis=1), 64
+                                ).astype(np.float64)
+                                w64 = w_rot_k.astype(np.float64)
+                                d64 = diff_rot.astype(np.float64)
+                                wt_sqnr_db = _sqnr_db_from_sums(
+                                    float(np.sum((w64 * w64) * h_rot_diag[None, :])),
+                                    float(np.sum((d64 * d64) * h_rot_diag[None, :])),
+                                )
+                            else:
+                                wt_sqnr_db = w_sqnr_db
+                        else:
+                            wt_sqnr_db = w_sqnr_db
+                    else:
+                        wt_sqnr_db = w_sqnr_db
+                    return min(w_sqnr_db, wt_sqnr_db)
+
+                def _write_hc_q8_fallback_object(
+                    task: dict[str, Any],
+                    arr: np.ndarray,
+                    x_act: np.ndarray | None,
+                    use_lin: str,
+                    eff_sqnr_db: float,
+                    *,
+                    coupled_pair_of: str | None = None,
+                ) -> tuple[str, str, int, str, int, int, list[dict[str, Any]], str, float, float]:
+                    nonlocal spill_cursor
+                    oid = int(task["object_id"])
+                    name = str(task["name"])
+                    eff_shape = task["eff_shape"]
+                    raw_shape = arr.shape
+                    raw_rows = ma.product(raw_shape[:-1])
+                    raw_k = int(raw_shape[-1])
+                    fmt_id = "oq_affine_q8_g64_bf16_v1"
+                    base_q8 = "oq_rowsplit_k128_v1"
+                    target_layout, _ = ma._target_layout_for_object(
+                        name,
+                        fmt_id,
+                        base_q8,
+                        eff_shape,
+                        nax_pretile=nax_pretile,
+                        artifact_version=ma.VERSION_V2,
+                        is_embedding=False,
+                    )
+                    if target_layout == base_q8 and nax_pretile:
+                        target_layout = "oq_nax_lane_g64_v2"
+                    padded_k_fb = (
+                        ma.align_up(int(eff_shape[-1]), 64)
+                        if target_layout == "oq_nax_lane_g64_v2"
+                        else ma.align_up(int(eff_shape[-1]), 128)
+                    )
+                    input_transform = "none"
+                    q8_specs = ma._plan_plane_specs(
+                        fmt_id, target_layout, eff_shape, padded_k_fb
+                    )
+                    fb_entry: dict[str, Any] = {
+                        "name": name,
+                        "use": use_lin,
+                        "effective_sqnr_db": round(float(eff_sqnr_db), 3),
+                        "threshold_db": float(hc_snr_fallback_db),
+                    }
+                    if coupled_pair_of is not None:
+                        fb_entry["coupled_pair_of"] = str(coupled_pair_of)
+                    with emit_lock:
+                        spill_begin = ma.align_up(spill_cursor, ma.OBJECT_ALIGNMENT)
+                        p_cur = spill_begin
+                        q8_plane_layouts: list[tuple[str, int, int, int]] = []
+                        for p_k, p_b in q8_specs:
+                            p_cur = ma.align_up(p_cur, ma.PLANE_ALIGNMENT)
+                            q8_plane_layouts.append(
+                                (p_k, p_cur, p_b, ma.PLANE_ALIGNMENT)
+                            )
+                            p_cur += p_b
+                        q8_obj_bytes = p_cur - spill_begin
+                        spill_cursor = p_cur
+                        os.ftruncate(payload_fd, spill_cursor)
+                        fallback_src_offsets[oid] = spill_begin
+                        q8_modules.add(name)
+                        hc_snr_fallbacks.append(fb_entry)
+                    w_unrot = np.zeros((raw_rows, padded_k_fb), dtype=np.float32)
+                    w_unrot[:, :raw_k] = arr.reshape(raw_rows, raw_k)
+                    x_unrot: np.ndarray | None = None
+                    if x_act is not None and x_act.shape[0] > 0:
+                        x_unrot = np.zeros((x_act.shape[0], padded_k_fb), dtype=np.float32)
+                        kc_u = min(raw_k, x_act.shape[1])
+                        x_unrot[:, :kc_u] = x_act[:, :kc_u]
+                    writers = ma._ObjectStreamWriter(
+                        payload_fd,
+                        spill_begin,
+                        q8_obj_bytes,
+                        q8_plane_layouts,
+                        max_buffer_bytes=stream_buf_bytes,
+                    )
+                    sse_fb, sig_sq_fb = _quantize_and_write_affine_2d(
+                        writers,
+                        w_unrot,
+                        x_unrot,
+                        raw_arr_for_sig=arr,
+                        eff_rows=ma.product(eff_shape[:-1]),
+                        padded_k_aff=padded_k_fb,
+                        aff_bits=8,
+                        aff_layout=target_layout,
+                    )
+                    plane_records, obj_sha = writers.finish(name)
+                    return (
+                        fmt_id,
+                        target_layout,
+                        padded_k_fb,
+                        input_transform,
+                        spill_begin,
+                        q8_obj_bytes,
+                        plane_records,
+                        obj_sha,
+                        float(sse_fb),
+                        float(sig_sq_fb),
+                    )
+
+                def _record_emitted_object(
+                    task: dict[str, Any],
+                    *,
+                    fmt_id: str,
+                    target_layout: str,
+                    padded_k: int | None,
+                    input_transform: str,
+                    obj_begin: int,
+                    obj_bytes: int,
+                    plane_records: list[dict[str, Any]],
+                    obj_sha: str,
+                    sse_val: float,
+                    sig_sq_val: float,
+                ) -> None:
+                    nonlocal total_sse, total_sig_sq, fwht64_count
+                    oid = int(task["object_id"])
+                    name = str(task["name"])
+                    eff_shape = task["eff_shape"]
+                    rec: dict[str, Any] = {
+                        "id": oid,
+                        "name": name,
+                        "format": fmt_id,
+                        "layout": target_layout,
+                        "shape": list(eff_shape),
+                        "object_offset": obj_begin,
+                        "object_bytes": obj_bytes,
+                        "object_sha256": obj_sha,
+                        "planes": plane_records,
+                        "source_tensors": [
+                            source.tensors[n].name if n in source.tensors else n
+                            for n in src_tensors_map.get(name, [name])
+                        ],
+                    }
+                    if task.get("colocated_with") is not None:
+                        rec["colocated_with"] = str(task["colocated_with"])
+                    if padded_k is not None:
+                        rec["padded_k"] = padded_k
+                    if input_transform == "fwht64":
+                        rec["input_transform"] = "fwht64"
+                    with emit_lock:
+                        total_sse += sse_val
+                        total_sig_sq += sig_sq_val
+                        if input_transform == "fwht64":
+                            fwht64_count += 1
+                        records_by_id[oid] = rec
+                        if not fmt_id.startswith("direct_"):
+                            use_name = name[: -len(".weight")] if name.endswith(".weight") else name
+                            bindings_by_id[oid] = {
+                                "name": name,
+                                "object_id": oid,
+                                "format": fmt_id,
+                                "use": ma.infer_weight_use(use_name),
+                                "activation_policy": "A16Only",
+                                "leading_shape": list(eff_shape[:-2]),
+                                "out_features": int(eff_shape[-2]),
+                                "in_features": int(eff_shape[-1]),
+                            }
+
                 def _emit_task(
                     task: dict[str, Any],
                     arr: Any,
@@ -4278,127 +4578,31 @@ def _quantize_to_mivfp4_body(
                             )
                             hc_fell_back = False
                             if is_hc_mivfp4 and hc_snr_fallback_db > 0.0:
-                                recon_rot = ma.decode_mivfp4_arrays_f32(
-                                    codes_u8, ms_u32, "gauss"
-                                )[:, :raw_k]
-                                w_rot_k = w_work[:, :raw_k]
-                                diff_rot = recon_rot - w_rot_k
-                                w_sqnr_db = _sqnr_db_from_sums(
-                                    ma._f64_sq_sum(w_rot_k), ma._f64_sq_sum(diff_rot)
+                                eff_sqnr_db = _compute_hc_effective_sqnr_db(
+                                    name, use_lin, codes_u8, ms_u32, w_work, raw_k, x_rot
                                 )
-                                if x_rot is not None and x_rot.shape[0] > 0:
-                                    x64 = x_rot[:, :raw_k].astype(np.float64)
-                                    y_ref = x64 @ w_rot_k.astype(np.float64).T
-                                    y_err = x64 @ diff_rot.astype(np.float64).T
-                                    wt_sqnr_db = _sqnr_db_from_sums(
-                                        float(np.sum(y_ref * y_ref)),
-                                        float(np.sum(y_err * y_err)),
-                                    )
-                                elif use_lin == "qwen4_hc_down":
-                                    norm_t = _resolve_hc_norm_tensor_name(source, name)
-                                    if (
-                                        norm_t is not None
-                                        and source.tensors[norm_t].dtype in ("BF16", "F16", "F32")
-                                    ):
-                                        gamma = ma._read_raw_float_or_fp8_f32(
-                                            source, norm_t
-                                        ).reshape(-1)
-                                        if gamma.size == raw_k:
-                                            g_eff = np.float32(1.0) + gamma
-                                            h_pre = np.maximum(g_eff * g_eff, np.float32(1e-8))
-                                            h_rot_diag = np.repeat(
-                                                np.mean(h_pre.reshape(-1, 64), axis=1), 64
-                                            ).astype(np.float64)
-                                            w64 = w_rot_k.astype(np.float64)
-                                            d64 = diff_rot.astype(np.float64)
-                                            wt_sqnr_db = _sqnr_db_from_sums(
-                                                float(np.sum((w64 * w64) * h_rot_diag[None, :])),
-                                                float(np.sum((d64 * d64) * h_rot_diag[None, :])),
-                                            )
-                                        else:
-                                            wt_sqnr_db = w_sqnr_db
-                                    else:
-                                        wt_sqnr_db = w_sqnr_db
-                                else:
-                                    wt_sqnr_db = w_sqnr_db
-                                eff_sqnr_db = min(w_sqnr_db, wt_sqnr_db)
                                 if eff_sqnr_db < float(hc_snr_fallback_db):
                                     hc_fell_back = True
                                     del codes_u8, ms_u32
-                                    fmt_id = "oq_affine_q8_g64_bf16_v1"
-                                    base_q8 = "oq_rowsplit_k128_v1"
-                                    target_layout, _ = ma._target_layout_for_object(
-                                        name,
+                                    (
                                         fmt_id,
-                                        base_q8,
-                                        eff_shape,
-                                        nax_pretile=nax_pretile,
-                                        artifact_version=ma.VERSION_V2,
-                                        is_embedding=False,
-                                    )
-                                    if target_layout == base_q8 and nax_pretile:
-                                        target_layout = "oq_nax_lane_g64_v2"
-                                    padded_k = (
-                                        ma.align_up(int(eff_shape[-1]), 64)
-                                        if target_layout == "oq_nax_lane_g64_v2"
-                                        else ma.align_up(int(eff_shape[-1]), 128)
-                                    )
-                                    do_rot = False
-                                    input_transform = "none"
-                                    q8_specs = ma._plan_plane_specs(
-                                        fmt_id, target_layout, eff_shape, padded_k
-                                    )
-                                    with emit_lock:
-                                        spill_begin = ma.align_up(spill_cursor, ma.OBJECT_ALIGNMENT)
-                                        p_cur = spill_begin
-                                        q8_plane_layouts: list[tuple[str, int, int, int]] = []
-                                        for p_k, p_b in q8_specs:
-                                            p_cur = ma.align_up(p_cur, ma.PLANE_ALIGNMENT)
-                                            q8_plane_layouts.append(
-                                                (p_k, p_cur, p_b, ma.PLANE_ALIGNMENT)
-                                            )
-                                            p_cur += p_b
-                                        q8_obj_bytes = p_cur - spill_begin
-                                        spill_cursor = p_cur
-                                        os.ftruncate(payload_fd, spill_cursor)
-                                        fallback_src_offsets[oid] = spill_begin
-                                        q8_modules.add(name)
-                                        hc_snr_fallbacks.append(
-                                            {
-                                                "name": name,
-                                                "use": use_lin,
-                                                "effective_sqnr_db": round(eff_sqnr_db, 3),
-                                                "threshold_db": float(hc_snr_fallback_db),
-                                            }
-                                        )
-                                    obj_begin = spill_begin
-                                    obj_bytes = q8_obj_bytes
-                                    plane_layouts = q8_plane_layouts
-                                    w_unrot = np.zeros((raw_rows, padded_k), dtype=np.float32)
-                                    w_unrot[:, :raw_k] = arr.reshape(raw_rows, raw_k)
-                                    x_unrot: np.ndarray | None = None
-                                    if x_act is not None and x_act.shape[0] > 0:
-                                        x_unrot = np.zeros((x_act.shape[0], padded_k), dtype=np.float32)
-                                        kc_u = min(raw_k, x_act.shape[1])
-                                        x_unrot[:, :kc_u] = x_act[:, :kc_u]
-                                    writers = ma._ObjectStreamWriter(
-                                        payload_fd,
+                                        target_layout,
+                                        padded_k,
+                                        input_transform,
                                         obj_begin,
                                         obj_bytes,
-                                        plane_layouts,
-                                        max_buffer_bytes=stream_buf_bytes,
+                                        plane_records,
+                                        obj_sha,
+                                        sse,
+                                        sig_sq,
+                                    ) = _write_hc_q8_fallback_object(
+                                        task,
+                                        arr,
+                                        x_act,
+                                        use_lin,
+                                        eff_sqnr_db,
+                                        coupled_pair_of=None,
                                     )
-                                    sse, sig_sq = _quantize_and_write_affine_2d(
-                                        writers,
-                                        w_unrot,
-                                        x_unrot,
-                                        raw_arr_for_sig=arr,
-                                        eff_rows=ma.product(eff_shape[:-1]),
-                                        padded_k_aff=padded_k,
-                                        aff_bits=8,
-                                        aff_layout=target_layout,
-                                    )
-                                    plane_records, obj_sha = writers.finish(name)
 
                             if not hc_fell_back:
                                 if is_hc_mivfp4:
@@ -4432,49 +4636,202 @@ def _quantize_to_mivfp4_body(
                         sse_val = sse
                         sig_sq_val = sig_sq
 
-                    rec: dict[str, Any] = {
-                        "id": oid,
-                        "name": name,
-                        "format": fmt_id,
-                        "layout": target_layout,
-                        "shape": list(eff_shape),
-                        "object_offset": obj_begin,
-                        "object_bytes": obj_bytes,
-                        "object_sha256": obj_sha,
-                        "planes": plane_records,
-                        "source_tensors": [
-                            source.tensors[n].name if n in source.tensors else n
-                            for n in src_tensors_map.get(name, [name])
-                        ],
-                    }
-                    if task.get("colocated_with") is not None:
-                        rec["colocated_with"] = str(task["colocated_with"])
-                    if padded_k is not None:
-                        rec["padded_k"] = padded_k
-                    if input_transform == "fwht64":
-                        rec["input_transform"] = "fwht64"
-                    with emit_lock:
-                        total_sse += sse_val
-                        total_sig_sq += sig_sq_val
-                        if input_transform == "fwht64":
-                            fwht64_count += 1
-                        records_by_id[oid] = rec
-                        if not fmt_id.startswith("direct_"):
-                            use_name = name[: -len(".weight")] if name.endswith(".weight") else name
-                            bindings_by_id[oid] = {
-                                "name": name,
-                                "object_id": oid,
-                                "format": fmt_id,
-                                "use": ma.infer_weight_use(use_name),
-                                "activation_policy": "A16Only",
-                                "leading_shape": list(eff_shape[:-2]),
-                                "out_features": int(eff_shape[-2]),
-                                "in_features": int(eff_shape[-1]),
+                    _record_emitted_object(
+                        task,
+                        fmt_id=fmt_id,
+                        target_layout=target_layout,
+                        padded_k=padded_k,
+                        input_transform=input_transform,
+                        obj_begin=obj_begin,
+                        obj_bytes=obj_bytes,
+                        plane_records=plane_records,
+                        obj_sha=obj_sha,
+                        sse_val=sse_val,
+                        sig_sq_val=sig_sq_val,
+                    )
+
+                def _emit_hc_mivfp4_pair(
+                    pair_tasks: list[dict[str, Any]],
+                    pair_arrs: list[np.ndarray],
+                    *,
+                    in_guard_slot: bool = False,
+                ) -> None:
+                    """Coupled (down, up) Qwen4 HC pair quantization & fallback unit.
+
+                    Quantizes both matrices in memory first and evaluates effective
+                    SQNR before writing either to disk (zero races, zero wasted
+                    MIVFP4 rewrites). If either matrix falls below hc_snr_fallback_db,
+                    BOTH fall back together to oq_affine_q8_g64_bf16_v1 (none) so
+                    every HC module stays 100% homogeneous for runtime pure_miv_fwht
+                    and q8_t512 fast kernels across Qwen4-35B-A3B (<2048, 256>) and
+                    Qwen3.8-Flash-Next (<2560, 320>).
+                    """
+                    nonlocal done_linear, hc_quantized_mivfp4_count
+                    candidates: list[dict[str, Any]] = []
+                    for task, arr in zip(pair_tasks, pair_arrs):
+                        name = str(task["name"])
+                        with emit_lock:
+                            done_linear += 1
+                            if progress_cb is not None and (
+                                done_linear == 1 or done_linear == n_linear or done_linear % 2 == 0
+                            ):
+                                progress_cb(
+                                    "quantizing",
+                                    40.0 + 53.0 * done_linear / n_linear,
+                                    f"Quantizing {name} ({done_linear}/{n_linear})",
+                                    None,
+                                )
+                        raw_shape = arr.shape
+                        raw_rows = ma.product(raw_shape[:-1])
+                        raw_k = int(raw_shape[-1])
+                        padded_k_c = int(task["padded_k"])
+                        do_rot_c = bool(task["do_rot"])
+                        w_work = np.zeros((raw_rows, padded_k_c), dtype=np.float32)
+                        w_work[:, :raw_k] = arr.reshape(raw_rows, raw_k)
+                        x_act = _acts_for_module(name) if (closed_loop and arr.ndim == 2) else None
+                        x_rot: np.ndarray | None = None
+                        if x_act is not None and x_act.shape[0] > 0:
+                            x_rot = np.zeros((x_act.shape[0], padded_k_c), dtype=np.float32)
+                            kc = min(raw_k, x_act.shape[1])
+                            x_rot[:, :kc] = x_act[:, :kc]
+                            if do_rot_c:
+                                ma.fwht64_f32_inplace(x_rot)
+                        if do_rot_c:
+                            ma.fwht64_f32_inplace(w_work)
+                        if closed_loop and x_rot is not None and arr.ndim == 2:
+                            codes_u8, ms_u32, _, _ = gptq_mivfp4_quantize_2d(
+                                w_work, None, x_rot_f32=x_rot, codebook="gauss"
+                            )
+                            codes_u8, ms_u32, _, _ = macaq_simulated_a8_refine_2d(
+                                w_work, codes_u8, ms_u32, x_rot, codebook="gauss", passes=2
+                            )
+                            recon_f = ma.decode_mivfp4_arrays_f32(codes_u8, ms_u32, "gauss")
+                            sse = ma._f64_sq_sum(recon_f - w_work)
+                            sig_sq = ma._f64_sq_sum(arr)
+                        else:
+                            codes_u8, ms_u32, sse, sig_sq = quantize_plain_gauss(w_work)
+                        use_lin = ma.infer_weight_use(name)
+                        eff_sqnr_db: float | None = None
+                        if hc_snr_fallback_db > 0.0:
+                            eff_sqnr_db = _compute_hc_effective_sqnr_db(
+                                name, use_lin, codes_u8, ms_u32, w_work, raw_k, x_rot
+                            )
+                        candidates.append(
+                            {
+                                "task": task,
+                                "arr": arr,
+                                "x_act": x_act,
+                                "use_lin": use_lin,
+                                "codes_u8": codes_u8,
+                                "ms_u32": ms_u32,
+                                "sse": float(sse),
+                                "sig_sq": float(sig_sq),
+                                "eff_sqnr_db": eff_sqnr_db,
                             }
+                        )
+
+                    triggers = [
+                        c
+                        for c in candidates
+                        if c["eff_sqnr_db"] is not None
+                        and float(c["eff_sqnr_db"]) < float(hc_snr_fallback_db)
+                    ]
+                    if triggers:
+                        primary_trigger = str(
+                            min(triggers, key=lambda c: float(c["eff_sqnr_db"]))["task"]["name"]
+                        )
+                        for c in candidates:
+                            c["codes_u8"] = None
+                            c["ms_u32"] = None
+                            sqnr_v = float(c["eff_sqnr_db"])
+                            is_direct_trigger = sqnr_v < float(hc_snr_fallback_db)
+                            (
+                                fmt_id,
+                                target_layout,
+                                padded_k_fb,
+                                input_transform,
+                                obj_begin,
+                                obj_bytes,
+                                plane_records,
+                                obj_sha,
+                                sse_fb,
+                                sig_sq_fb,
+                            ) = _write_hc_q8_fallback_object(
+                                c["task"],
+                                c["arr"],
+                                c["x_act"],
+                                c["use_lin"],
+                                sqnr_v,
+                                coupled_pair_of=None if is_direct_trigger else primary_trigger,
+                            )
+                            _record_emitted_object(
+                                c["task"],
+                                fmt_id=fmt_id,
+                                target_layout=target_layout,
+                                padded_k=padded_k_fb,
+                                input_transform=input_transform,
+                                obj_begin=obj_begin,
+                                obj_bytes=obj_bytes,
+                                plane_records=plane_records,
+                                obj_sha=obj_sha,
+                                sse_val=sse_fb,
+                                sig_sq_val=sig_sq_fb,
+                            )
+                    else:
+                        for c in candidates:
+                            task = c["task"]
+                            name = str(task["name"])
+                            with emit_lock:
+                                hc_quantized_mivfp4_count += 1
+                            writers = ma._ObjectStreamWriter(
+                                payload_fd,
+                                int(task["object_begin"]),
+                                int(task["object_bytes"]),
+                                task["plane_layouts"],
+                                max_buffer_bytes=stream_buf_bytes,
+                            )
+                            for p_kind, arr_p in ma._pack_mivfp4_planes(
+                                c["codes_u8"],
+                                c["ms_u32"],
+                                task["eff_shape"],
+                                int(task["padded_k"]),
+                                str(task["target_layout"]),
+                            ):
+                                writers[p_kind].write(arr_p)
+                            plane_records, obj_sha = writers.finish(name)
+                            _record_emitted_object(
+                                task,
+                                fmt_id=str(task["format_id"]),
+                                target_layout=str(task["target_layout"]),
+                                padded_k=task["padded_k"],
+                                input_transform=str(task["input_transform"]),
+                                obj_begin=int(task["object_begin"]),
+                                obj_bytes=int(task["object_bytes"]),
+                                plane_records=plane_records,
+                                obj_sha=obj_sha,
+                                sse_val=float(c["sse"]),
+                                sig_sq_val=float(c["sig_sq"]),
+                            )
 
                 def _emit_guarded(task: dict[str, Any], arr: Any) -> None:
                     with guard.slot():
                         _emit_task(task, arr, in_guard_slot=True)
+
+                def _emit_hc_pair_guarded(
+                    pair_tasks: list[dict[str, Any]], pair_arrs: list[np.ndarray]
+                ) -> None:
+                    with guard.slot():
+                        _emit_hc_mivfp4_pair(pair_tasks, pair_arrs, in_guard_slot=True)
+
+                def _hc_pair_key_for_task(task: dict[str, Any]) -> str | None:
+                    if (
+                        not hc_mivfp4_fwht64
+                        or task["item_kind"] != "linear"
+                        or task["format_id"] != "mivfp4_gauss_g64_s16_v1"
+                        or len(task["eff_shape"]) != 2
+                    ):
+                        return None
+                    return _hc_module_prefix(str(task["name"]))
 
                 # Partition planned tasks into streaming execution groups
                 tasks_by_group: dict[str, list[dict[str, Any]]] = {}
@@ -4573,10 +4930,39 @@ def _quantize_to_mivfp4_body(
                                 layer_lin, layer_dir = _prepare_layer_tensors(l_idx, include_3d_experts=True)
                             if cur_pos >= 0:
                                 _top_up_prefetch(cur_pos)
-                            work_pairs: list[tuple[dict[str, Any], Any]] = []
+                            # Group same-prefix Qwen4 HC (down, up) MIVFP4 tasks into
+                            # single coupled work units (zero races, zero rewrite waste).
+                            hc_by_prefix: dict[str, list[dict[str, Any]]] = {}
+                            for task in g_tasks:
+                                hp = _hc_pair_key_for_task(task)
+                                if hp is not None:
+                                    hc_by_prefix.setdefault(hp, []).append(task)
+                            coupled_hc_ids = {
+                                int(t["object_id"])
+                                for grp in hc_by_prefix.values()
+                                if len(grp) >= 2
+                                for t in grp
+                            }
+                            emitted_hc_prefixes: set[str] = set()
+                            work_units: list[tuple[int, bool, Any, Any]] = []
                             for task in g_tasks:
                                 name = task["name"]
-                                if task["item_kind"] == "direct":
+                                if int(task["object_id"]) in coupled_hc_ids:
+                                    hp = _hc_pair_key_for_task(task)
+                                    assert hp is not None
+                                    if hp not in emitted_hc_prefixes:
+                                        emitted_hc_prefixes.add(hp)
+                                        grp = hc_by_prefix[hp]
+                                        grp_arrs = [layer_lin.pop(t["name"]) for t in grp]
+                                        work_units.append(
+                                            (
+                                                sum(int(t["object_bytes"]) for t in grp),
+                                                True,
+                                                grp,
+                                                grp_arrs,
+                                            )
+                                        )
+                                elif task["item_kind"] == "direct":
                                     if task["format_id"] == "direct_i64_v1":
                                         arr = _int64_metadata(source, name)
                                     elif direct_specs[name].get("unit_scale"):
@@ -4593,19 +4979,38 @@ def _quantize_to_mivfp4_body(
                                     _emit_guarded(task, None)
                                 elif task.get("colocated_up_name") is not None:
                                     up_name = str(task["colocated_up_name"])
-                                    work_pairs.append((task, (layer_lin.pop(name), layer_lin.pop(up_name))))
+                                    work_units.append(
+                                        (
+                                            int(task["object_bytes"]),
+                                            False,
+                                            task,
+                                            (layer_lin.pop(name), layer_lin.pop(up_name)),
+                                        )
+                                    )
                                 else:
-                                    work_pairs.append((task, layer_lin.pop(name)))
+                                    work_units.append(
+                                        (int(task["object_bytes"]), False, task, layer_lin.pop(name))
+                                    )
                             # Launch largest objects (3D MoE experts) first to saturate multi-slot Metal GPU
-                            work_pairs.sort(key=lambda pair: int(pair[0]["object_bytes"]), reverse=True)
-                            if layer_pool is not None and len(work_pairs) > 1:
-                                futs = [layer_pool.submit(_emit_guarded, t_i, a_i) for t_i, a_i in work_pairs]
+                            work_units.sort(key=lambda item: item[0], reverse=True)
+                            if layer_pool is not None and len(work_units) > 1:
+                                futs = [
+                                    layer_pool.submit(
+                                        _emit_hc_pair_guarded if is_hc_pair else _emit_guarded,
+                                        t_i,
+                                        a_i,
+                                    )
+                                    for _, is_hc_pair, t_i, a_i in work_units
+                                ]
                                 for f_i in futs:
                                     f_i.result()
                             else:
-                                for t_i, a_i in work_pairs:
-                                    _emit_guarded(t_i, a_i)
-                            del work_pairs, layer_lin, layer_dir
+                                for _, is_hc_pair, t_i, a_i in work_units:
+                                    if is_hc_pair:
+                                        _emit_hc_pair_guarded(t_i, a_i)
+                                    else:
+                                        _emit_guarded(t_i, a_i)
+                            del work_units, layer_lin, layer_dir
                             # Release completed layer activations immediately
                             lp = f"{prefix}layers.{l_idx}."
                             with act_map_lock:
@@ -4643,9 +5048,30 @@ def _quantize_to_mivfp4_body(
                             # target backbone boundary with 100% algebraic exactness for both
                             # k=0 (cond_mode=0/1) and k=1..3 (cond_mode=2 chaining).
 
+                            mtp_hc_by_prefix: dict[str, list[dict[str, Any]]] = {}
+                            for task in g_tasks:
+                                hp = _hc_pair_key_for_task(task)
+                                if hp is not None:
+                                    mtp_hc_by_prefix.setdefault(hp, []).append(task)
+                            mtp_coupled_hc_ids = {
+                                int(t["object_id"])
+                                for grp in mtp_hc_by_prefix.values()
+                                if len(grp) >= 2
+                                for t in grp
+                            }
+                            mtp_emitted_hc: set[str] = set()
                             for task in g_tasks:
                                 name = task["name"]
-                                if task["item_kind"] == "direct":
+                                if int(task["object_id"]) in mtp_coupled_hc_ids:
+                                    hp = _hc_pair_key_for_task(task)
+                                    assert hp is not None
+                                    if hp not in mtp_emitted_hc:
+                                        mtp_emitted_hc.add(hp)
+                                        grp = mtp_hc_by_prefix[hp]
+                                        grp_arrs = [mtp_lin.pop(t["name"]) for t in grp]
+                                        _emit_hc_pair_guarded(grp, grp_arrs)
+                                        del grp_arrs
+                                elif task["item_kind"] == "direct":
                                     arr = mtp_dir.pop(name)
                                     _emit_guarded(task, arr)
                                     del arr
@@ -4664,9 +5090,33 @@ def _quantize_to_mivfp4_body(
                             gc.collect()
 
                         else:
-                            # "global" (embed_tokens, lm_head, model.norm.weight, etc.) — one tensor at a time!
+                            # "global" (embed_tokens, lm_head, hyper_connection_mixer, model.norm.weight, etc.)
+                            # Couple final hyper_connection_mixer (down, up) as one pair while keeping
+                            # large global tensors (embed_tokens, lm_head) strictly one at a time.
+                            glob_hc_by_prefix: dict[str, list[dict[str, Any]]] = {}
+                            for task in g_tasks:
+                                hp = _hc_pair_key_for_task(task)
+                                if hp is not None:
+                                    glob_hc_by_prefix.setdefault(hp, []).append(task)
+                            glob_coupled_hc_ids = {
+                                int(t["object_id"])
+                                for grp in glob_hc_by_prefix.values()
+                                if len(grp) >= 2
+                                for t in grp
+                            }
+                            glob_emitted_hc: set[str] = set()
                             for task in g_tasks:
                                 name = task["name"]
+                                if int(task["object_id"]) in glob_coupled_hc_ids:
+                                    hp = _hc_pair_key_for_task(task)
+                                    assert hp is not None
+                                    if hp not in glob_emitted_hc:
+                                        glob_emitted_hc.add(hp)
+                                        grp = glob_hc_by_prefix[hp]
+                                        grp_arrs = [_load_linear_raw_f32(t["name"]) for t in grp]
+                                        _emit_hc_mivfp4_pair(grp, grp_arrs, in_guard_slot=False)
+                                        del grp_arrs
+                                    continue
                                 if task["item_kind"] == "direct":
                                     if r1_f32 is not None and name == (prefix + "norm.weight"):
                                         arr = np.full(h, unit_norm_stored, dtype=np.float32)
@@ -4701,6 +5151,10 @@ def _quantize_to_mivfp4_body(
 
             object_records = [records_by_id[i] for i in range(len(planned_tasks))]
             bindings = [bindings_by_id[i] for i in range(len(planned_tasks)) if i in bindings_by_id]
+            if hc_mivfp4_fwht64:
+                _validate_qwen4_hc_fast_kernel_contract(
+                    object_records, nax_pretile=nax_pretile
+                )
 
             object_src_offsets: dict[int, int] | None = None
             if fallback_src_offsets:

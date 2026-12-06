@@ -2385,8 +2385,12 @@ def test_p3_encoder_qwen4_default_single_pass_recipe_dry_run_snr_fallback_and_v1
                     out_v1 / "model.miv", man_v1, u_name, row, 0, pk
                 )
 
-    # 4) Per-matrix HC SNR fallback (< 18.0 dB) falls back cleanly to Q8 without breaking container
+    # 4) Coupled-pair HC SNR fallback (< 18.0 dB): when either down or up in an
+    #    HC module triggers fallback, BOTH (down, up) fall back together to Q8
+    #    (oq_nax_lane_g64_v2, input_transform="none") without breaking container
+    #    or leaving mixed half-Q8 / half-MIVFP4 pairs off the fast kernels.
     outlier_mod = "model.language_model.layers.1.mlp_hyper_connection.input_mix_weight_down"
+    outlier_pair = "model.language_model.layers.1.mlp_hyper_connection.input_mix_weight_up"
     bf16_outlier = _make_mini_qwen4_bf16_checkpoint(
         tmp_path / "bf16_qwen4_outlier",
         outlier_hc_tensor=outlier_mod + ".weight",
@@ -2403,31 +2407,105 @@ def test_p3_encoder_qwen4_default_single_pass_recipe_dry_run_snr_fallback_and_v1
     _, man_fb = m5_artifact.verify_artifact(out_fb / "model.miv", verify_payload=True)
     objs_fb = {o["name"]: o for o in man_fb["objects"]}
     bindings_fb = {b["name"]: b for b in man_fb["bindings"]}
-    assert [e["name"] for e in rep_fb["hc_snr_fallbacks"]] == [outlier_mod]
-    assert rep_fb["hc_snr_fallbacks"][0]["effective_sqnr_db"] < 18.0
-    assert objs_fb[outlier_mod]["format"] == "oq_affine_q8_g64_bf16_v1"
-    assert objs_fb[outlier_mod]["layout"] == "oq_nax_lane_g64_v2"
-    assert objs_fb[outlier_mod].get("input_transform", "none") == "none"
-    assert bindings_fb[outlier_mod]["format"] == "oq_affine_q8_g64_bf16_v1"
+    fb_by_name = {e["name"]: e for e in rep_fb["hc_snr_fallbacks"]}
+    assert sorted(fb_by_name) == sorted([outlier_mod, outlier_pair])
+    assert fb_by_name[outlier_mod]["effective_sqnr_db"] < 18.0
+    assert "coupled_pair_of" not in fb_by_name[outlier_mod]
+    assert fb_by_name[outlier_pair]["coupled_pair_of"] == outlier_mod
+    for mod_name in (outlier_mod, outlier_pair):
+        assert objs_fb[mod_name]["format"] == "oq_affine_q8_g64_bf16_v1"
+        assert objs_fb[mod_name]["layout"] == "oq_nax_lane_g64_v2"
+        assert objs_fb[mod_name].get("input_transform", "none") == "none"
+        assert bindings_fb[mod_name]["format"] == "oq_affine_q8_g64_bf16_v1"
+    # All other non-MTP HC pairs stay homogeneous MIVFP4+FWHT64; all injects stay Q8 none.
+    for o in man_fb["objects"]:
+        oname = o["name"]
+        ouse = m5_artifact.infer_weight_use(oname)
+        if ouse == "qwen4_hc_inject":
+            assert o["format"] == "oq_affine_q8_g64_bf16_v1"
+            assert o.get("input_transform", "none") == "none"
+        elif ouse in ("qwen4_hc_down", "qwen4_hc_up") and not m5_artifact._is_mtp_object_name(oname):
+            if oname in (outlier_mod, outlier_pair):
+                assert o["format"] == "oq_affine_q8_g64_bf16_v1"
+            else:
+                assert o["format"] == "mivfp4_gauss_g64_s16_v1"
+                assert o["layout"] == "mivfp4_nax_lane_g64_v2"
+                assert o.get("input_transform") == "fwht64"
     assert man_fb["format_features"]["colocated_moe_gate_up"] is True
     assert man_fb["format_features"]["qwen4_hc_quant"] == "mivfp4_fwht64"
-    # Verify decoded fallback row matches BF16 with Q8 fidelity (> 40 dB)
+    # Verify decoded fallback rows for BOTH down & coupled up match BF16 with Q8 fidelity (> 40 dB)
     bf16_src = m5_artifact.SafeTensorSource(bf16_outlier, None, windowed=True)
     try:
-        bf16_w = m5_artifact._read_raw_float_or_fp8_f32(bf16_src, outlier_mod + ".weight")
-        dec_row = np.asarray(
-            m5_artifact.decode_artifact_row(
-                out_fb / "model.miv", man_fb, outlier_mod, 0, 0, bf16_w.shape[1]
-            ),
-            dtype=np.float32,
-        )
-        fb_sqnr = 10.0 * np.log10(
-            float(np.sum(bf16_w[0] ** 2))
-            / max(float(np.sum((dec_row - bf16_w[0]) ** 2)), 1e-12)
-        )
-        assert fb_sqnr >= 40.0
+        for mod_name in (outlier_mod, outlier_pair):
+            bf16_w = m5_artifact._read_raw_float_or_fp8_f32(bf16_src, mod_name + ".weight")
+            dec_row = np.asarray(
+                m5_artifact.decode_artifact_row(
+                    out_fb / "model.miv", man_fb, mod_name, 0, 0, bf16_w.shape[1]
+                ),
+                dtype=np.float32,
+            )
+            fb_sqnr = 10.0 * np.log10(
+                float(np.sum(bf16_w[0] ** 2))
+                / max(float(np.sum((dec_row - bf16_w[0]) ** 2)), 1e-12)
+            )
+            assert fb_sqnr >= 40.0
     finally:
         bf16_src.close()
+
+    # Reverse direction: outlier on input_mix_weight_up couples input_mix_weight_down to Q8 as well
+    outlier_up = "model.language_model.hyper_connection_mixer.input_mix_weight_up"
+    outlier_dn = "model.language_model.hyper_connection_mixer.input_mix_weight_down"
+    bf16_outlier_up = _make_mini_qwen4_bf16_checkpoint(
+        tmp_path / "bf16_qwen4_outlier_up",
+        outlier_hc_tensor=outlier_up + ".weight",
+    )
+    out_fb_up = tmp_path / "out_p3_snr_fallback_up"
+    rep_fb_up = enc_mod.quantize_to_mivfp4(
+        bf16_outlier_up,
+        out_fb_up,
+        tier="mivfp4e",
+        closed_loop=False,
+        preserve_mtp=True,
+        jobs=2,
+    )
+    _, man_fb_up = m5_artifact.verify_artifact(out_fb_up / "model.miv", verify_payload=True)
+    objs_fb_up = {o["name"]: o for o in man_fb_up["objects"]}
+    fb_up_by_name = {e["name"]: e for e in rep_fb_up["hc_snr_fallbacks"]}
+    assert sorted(fb_up_by_name) == sorted([outlier_dn, outlier_up])
+    assert fb_up_by_name[outlier_up]["effective_sqnr_db"] < 18.0
+    assert "coupled_pair_of" not in fb_up_by_name[outlier_up]
+    assert fb_up_by_name[outlier_dn]["coupled_pair_of"] == outlier_up
+    for mod_name in (outlier_dn, outlier_up):
+        assert objs_fb_up[mod_name]["format"] == "oq_affine_q8_g64_bf16_v1"
+        assert objs_fb_up[mod_name]["layout"] == "oq_nax_lane_g64_v2"
+        assert objs_fb_up[mod_name].get("input_transform", "none") == "none"
+
+    # Contract self-check rejects heterogeneous (half-MIVFP4 / half-Q8) HC pairs & non-Q8 injects
+    mixed_recs = [
+        {
+            "name": outlier_mod,
+            "format": "mivfp4_gauss_g64_s16_v1",
+            "layout": "mivfp4_nax_lane_g64_v2",
+            "input_transform": "fwht64",
+        },
+        {
+            "name": outlier_pair,
+            "format": "oq_affine_q8_g64_bf16_v1",
+            "layout": "oq_nax_lane_g64_v2",
+        },
+    ]
+    with pytest.raises(ValueError, match="pair homogeneity violation"):
+        enc_mod._validate_qwen4_hc_fast_kernel_contract(mixed_recs, nax_pretile=True)
+    bad_inj_recs = [
+        {
+            "name": "model.language_model.layers.0.attn_hyper_connection.block_inject_weight",
+            "format": "mivfp4_gauss_g64_s16_v1",
+            "layout": "mivfp4_nax_lane_g64_v2",
+            "input_transform": "fwht64",
+        }
+    ]
+    with pytest.raises(ValueError, match="contract violation"):
+        enc_mod._validate_qwen4_hc_fast_kernel_contract(bad_inj_recs, nax_pretile=True)
 
     # 5) MIVFP4Manager estimate uses P3 auto defaults cleanly
     est_p3 = enc_mod.estimate_mivfp4_job(bf16_dir, tier="mivfp4e", preserve_mtp=True)
