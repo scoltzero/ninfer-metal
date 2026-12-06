@@ -332,6 +332,14 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
     return false;
   }
   const U32 max_tiles = moe_nax_max_tiles(t, top_k, num_experts);
+  // Dual-model W4A8 MoE workspace & Mode-B down_scatter coverage:
+  // - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA)
+  // - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA)
+  // MoeNaxWorkspace::allocate sizes max_rows = ((max_t * top_k + 7)/8 + num_experts) * 8 >= max_tiles * 8,
+  // guaranteeing 100% use_w4a8_down = true for colocated gate+up + fwht64 down_proj across t=1..max_t.
+  if (ws.max_rows < max_tiles * 8u) {
+    return false;
+  }
   const std::optional<U32> tok_w0 =
       explicit_t.has_value() ? std::optional<U32>{} : std::optional<U32>{0u};
   // Keep capacity <= 64 (up to B=8x8 verify/batch) on narrow BM=8 for 0-ULP parity.
@@ -788,6 +796,14 @@ inline bool emit_moe_w4a8_nax_ffn(
   }
 
   const U32 max_tiles = moe_nax_max_tiles(t, top_k, num_experts);
+  // Dual-model W4A8 MoE workspace & Mode-B down_scatter coverage:
+  // - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA)
+  // - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA)
+  // MoeNaxWorkspace::allocate sizes max_rows = ((max_t * top_k + 7)/8 + num_experts) * 8 >= max_tiles * 8,
+  // guaranteeing 100% use_w4a8_down = true for colocated gate+up + fwht64 down_proj across t=1..max_t.
+  if (ws.max_rows < max_tiles * 8u) {
+    return false;
+  }
   const std::optional<U32> tok_w0 =
       explicit_t.has_value() ? std::optional<U32>{} : std::optional<U32>{0u};
   const U32 max_wtiles = std::min<U32>(
@@ -1165,6 +1181,14 @@ inline bool emit_moe_w4a4_nax_ffn(
   }
 
   const U32 max_tiles = moe_nax_max_tiles(t, top_k, num_experts);
+  // Dual-model W4A8 MoE workspace & Mode-B down_scatter coverage:
+  // - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA)
+  // - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA)
+  // MoeNaxWorkspace::allocate sizes max_rows = ((max_t * top_k + 7)/8 + num_experts) * 8 >= max_tiles * 8,
+  // guaranteeing 100% use_w4a8_down = true for colocated gate+up + fwht64 down_proj across t=1..max_t.
+  if (ws.max_rows < max_tiles * 8u) {
+    return false;
+  }
   const std::optional<U32> tok_w0 =
       explicit_t.has_value() ? std::optional<U32>{} : std::optional<U32>{0u};
   const U32 max_wtiles = std::min<U32>(
@@ -2352,6 +2376,25 @@ inline bool moe9_v3_t1_env_enabled() {
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// Dual-model Wave-80 T=1 decode occupancy gate for moe9_mivfp4_down_v2_r2_bt
+// (2 output rows / 64-thread TG = 2 SGs/TG, 2,728 B TG SRAM <= 16,384 B, 0 B spill):
+// - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA):
+//     launches 1,024 TGs x 2 SGs = 25.6 SGs/core on 80c (vs 512 TGs = 12.8 SGs/core in down_v2_r4).
+// - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA):
+//     launches 1,280 TGs x 2 SGs = 32.0 SGs/core on 80c (vs 640 TGs = 16.0 SGs/core in down_v2_r4).
+// Fallback switch: OMLX_M5_DISABLE_MOE9_DOWN_R2=1; force-on test override: OMLX_M5_ENABLE_MOE9_DOWN_R2=1.
+inline bool moe9_down_r2_enabled(U32 rows, U32 h, U32 phys_cores) noexcept {
+  if (const char *dis = std::getenv("OMLX_M5_DISABLE_MOE9_DOWN_R2");
+      dis != nullptr && std::string_view(dis) == "1") {
+    return false;
+  }
+  if (const char *en = std::getenv("OMLX_M5_ENABLE_MOE9_DOWN_R2");
+      en != nullptr && std::string_view(en) == "1") {
+    return true;
+  }
+  return rows == 1u && h <= 2560u && phys_cores >= 64u;
+}
+
 inline U32 moe9_fused_physical_gpu_cores() noexcept;
 
 struct Moe9DedupReadyState {
@@ -2712,8 +2755,15 @@ inline bool emit_moe9_mivfp4_bt(
   // - rows == 1 on >= 64c: 160 TGs x 4 SGs = only 8 SGs/core; down_v2_r4
   //   (640 TGs x 2 SGs = 16 SGs/core) wins by -0.316 ms (8.157 / 8.030 ms).
   const U32 phys_cores = moe9_fused_physical_gpu_cores();
+  const bool use_down_r8 = []() {
+    const char *env = std::getenv("OMLX_M5_MOE9_DOWN_R8");
+    return env != nullptr && std::string_view(env) == "1";
+  }();
+  const bool use_down_r2 =
+      !use_down_r8 && moe9_down_r2_enabled(rows, h, phys_cores);
   const bool use_down_v3_bf16mid =
-      !use_swiglu_v3 && !use_dedup && moe9_v3_enabled() &&
+      !use_swiglu_v3 && !use_dedup && !use_down_r2 && !use_down_r8 &&
+      moe9_v3_enabled() &&
       (rows >= 2u || phys_cores < 64u || moe9_v3_t1_env_enabled()) &&
       (f % 64u) == 0u && is_moe_mivfp4_pretiled_layout(dw.layout) &&
       dn_smode != 0u && mid_buf.buffer != nullptr &&
@@ -2885,12 +2935,9 @@ inline bool emit_moe9_mivfp4_bt(
     return true;
   }
 
-  const bool use_down_r8 = []() {
-    const char *env = std::getenv("OMLX_M5_MOE9_DOWN_R8");
-    return env != nullptr && std::string_view(env) == "1";
-  }();
-  const U32 down_rows_tg = use_down_r8 ? 8u : 4u;
-  const char *down_r_tag = use_down_r8 ? "_down_v2_r8" : "_down_v2_r4";
+  const U32 down_rows_tg = use_down_r8 ? 8u : (use_down_r2 ? 2u : 4u);
+  const char *down_r_tag =
+      use_down_r8 ? "_down_v2_r8" : (use_down_r2 ? "_down_v2_r2" : "_down_v2_r4");
   if (fuse_add_sq) {
     const std::string dn_fn =
         "omlx_m5_moe9_" + moe_mivfp4_prefix(dw) + down_r_tag + "_add_sq_bt";

@@ -9368,6 +9368,37 @@ inline void moe9_mivfp4_swiglu_v2_bt_impl(
   }
 }
 
+__attribute__((always_inline)) inline void moe9_fwht64_sub4_linear_regs(
+    thread float4 &v0, thread float4 &v1, thread float4 &v2, thread float4 &v3,
+    uint lane) {
+  v0 = float4(v0.x + v0.y, v0.x - v0.y, v0.z + v0.w, v0.z - v0.w);
+  v0 = float4(v0.xy + v0.zw, v0.xy - v0.zw);
+  v1 = float4(v1.x + v1.y, v1.x - v1.y, v1.z + v1.w, v1.z - v1.w);
+  v1 = float4(v1.xy + v1.zw, v1.xy - v1.zw);
+  v2 = float4(v2.x + v2.y, v2.x - v2.y, v2.z + v2.w, v2.z - v2.w);
+  v2 = float4(v2.xy + v2.zw, v2.xy - v2.zw);
+  v3 = float4(v3.x + v3.y, v3.x - v3.y, v3.z + v3.w, v3.z - v3.w);
+  v3 = float4(v3.xy + v3.zw, v3.xy - v3.zw);
+  const float4 a0 = v0 + v1;
+  const float4 a1 = v0 - v1;
+  const float4 a2 = v2 + v3;
+  const float4 a3 = v2 - v3;
+  v0 = a0 + a2;
+  v1 = a1 + a3;
+  v2 = a0 - a2;
+  v3 = a1 - a3;
+  const float s1 = ((lane & 1u) == 0u) ? 1.0f : -1.0f;
+  const float s2 = ((lane & 2u) == 0u) ? 1.0f : -1.0f;
+  v0 = fma(s1, v0, simd_shuffle_xor(v0, ushort(1u)));
+  v1 = fma(s1, v1, simd_shuffle_xor(v1, ushort(1u)));
+  v2 = fma(s1, v2, simd_shuffle_xor(v2, ushort(1u)));
+  v3 = fma(s1, v3, simd_shuffle_xor(v3, ushort(1u)));
+  v0 = fma(s2, v0, simd_shuffle_xor(v0, ushort(2u))) * 0.125f;
+  v1 = fma(s2, v1, simd_shuffle_xor(v1, ushort(2u))) * 0.125f;
+  v2 = fma(s2, v2, simd_shuffle_xor(v2, ushort(2u))) * 0.125f;
+  v3 = fma(s2, v3, simd_shuffle_xor(v3, ushort(2u))) * 0.125f;
+}
+
 template <uint Codebook, bool PreTiled, uint ROWS_TG, bool ADD_SQ>
 inline void moe9_mivfp4_down_v2_bt_impl(
     device const bfloat *mid_in,
@@ -9391,7 +9422,11 @@ inline void moe9_mivfp4_down_v2_bt_impl(
     uint lane,
     uint sg,
     uint3 tg) {
-  static_assert(ROWS_TG == 4u || ROWS_TG == 8u, "ROWS_TG must be 4 or 8");
+  // ROWS_TG = 2 unlocks full Wave-80 T=1 decode occupancy across both Qwen4 models:
+  // - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE): 1,024 TGs x 2 SGs = 25.6 SGs/core
+  // - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE): 1,280 TGs x 2 SGs = 32.0 SGs/core
+  static_assert(ROWS_TG == 2u || ROWS_TG == 4u || ROWS_TG == 8u,
+                "ROWS_TG must be 2, 4, or 8");
   const uint b = tg.y;
   const uint row_base = tg.x * ROWS_TG;
   if (b >= p.rows || row_base >= p.h) {
@@ -9420,9 +9455,11 @@ inline void moe9_mivfp4_down_v2_bt_impl(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const float gate_logit = ((p.flags & 1u) != 0u)
-      ? float(bfloat(sg_gate_part[0] + sg_gate_part[1]))
-      : float(shared_gate_buf[b]);
+  if (tid == 0u) {
+    sg_gate_part[0] = ((p.flags & 1u) != 0u)
+        ? float(bfloat(sg_gate_part[0] + sg_gate_part[1]))
+        : float(shared_gate_buf[b]);
+  }
 
   const uint slots = p.top_k + 1u;
   const uint groups = p.f >> 6u;
@@ -9430,16 +9467,6 @@ inline void moe9_mivfp4_down_v2_bt_impl(
   const uint task_end = (total_tasks + 15u) & ~15u;
   const uint q_id = tid >> 2u; // 0..15 (16 quartets per TG)
   const uint k_l = tid & 3u;   // 0..3  (4 lanes per group)
-  const uint r_groups = p.routed_padded_k >> 6u;
-  const uint s_groups = p.shared_padded_k >> 6u;
-  const uint padded_h = (p.h + 15u) & ~15u;
-  const uint tiles_h = padded_h >> 4u;
-  const uint tile_n = row_base >> 4u;
-  const uint rn0 = row_base & 15u;
-  const bool routed_fwht = (p.flags & 4u) != 0u;
-  const bool shared_fwht = (p.flags & 8u) != 0u;
-  const bool any_fwht = routed_fwht || shared_fwht;
-  const bool uniform_fwht = (routed_fwht == shared_fwht);
 
   uint slot = q_id / groups;
   uint cur_g = q_id - slot * groups;
@@ -9453,6 +9480,8 @@ inline void moe9_mivfp4_down_v2_bt_impl(
     const bool work = is_shared || (is_routed && exp_id < p.num_experts && w_score != 0.0f);
     const bool use_pi64 = PreTiled ? (is_routed || p.shared_tiled != 0u)
                                    : (!is_routed && p.shared_tiled != 0u);
+    const bool routed_fwht = (p.flags & 4u) != 0u;
+    const bool shared_fwht = (p.flags & 8u) != 0u;
     const bool do_fwht = is_routed ? routed_fwht : shared_fwht;
 
     float4 x0 = float4(0.0f), x1 = float4(0.0f), x2 = float4(0.0f), x3 = float4(0.0f);
@@ -9472,50 +9501,36 @@ inline void moe9_mivfp4_down_v2_bt_impl(
       }
     }
 
-    if (any_fwht) {
+    if ((p.flags & 12u) != 0u) {
       if constexpr (PreTiled) {
         if (p.shared_tiled != 0u) {
-          if (uniform_fwht) {
+          if (do_fwht) {
             omlx_m5_fwht64_sub4_pi64_noscale(x0, x1, x2, x3, lane);
             x0 *= 0.125f; x1 *= 0.125f; x2 *= 0.125f; x3 *= 0.125f;
-          } else {
-            const float4 r0 = x0, r1 = x1, r2 = x2, r3 = x3;
-            omlx_m5_fwht64_sub4_pi64_noscale(x0, x1, x2, x3, lane);
-            x0 = do_fwht ? (x0 * 0.125f) : r0;
-            x1 = do_fwht ? (x1 * 0.125f) : r1;
-            x2 = do_fwht ? (x2 * 0.125f) : r2;
-            x3 = do_fwht ? (x3 * 0.125f) : r3;
           }
         } else {
-          // Rare mixed: PreTiled routed + untiled shared
-          float4 p0 = x0, p1 = x1, p2 = x2, p3 = x3;
-          omlx_m5_fwht64_sub4_pi64_noscale(p0, p1, p2, p3, lane);
-          float4 vl[4] = {x0, x1, x2, x3};
-          omlx_m5_fwht64_sub4_linear(vl, lane);
           if (do_fwht) {
-            x0 = use_pi64 ? (p0 * 0.125f) : vl[0];
-            x1 = use_pi64 ? (p1 * 0.125f) : vl[1];
-            x2 = use_pi64 ? (p2 * 0.125f) : vl[2];
-            x3 = use_pi64 ? (p3 * 0.125f) : vl[3];
+            if (use_pi64) {
+              omlx_m5_fwht64_sub4_pi64_noscale(x0, x1, x2, x3, lane);
+              x0 *= 0.125f; x1 *= 0.125f; x2 *= 0.125f; x3 *= 0.125f;
+            } else {
+              moe9_fwht64_sub4_linear_regs(x0, x1, x2, x3, lane);
+            }
           }
         }
       } else {
         if (p.shared_tiled == 0u) {
-          float4 vl[4] = {x0, x1, x2, x3};
-          omlx_m5_fwht64_sub4_linear(vl, lane);
           if (do_fwht) {
-            x0 = vl[0]; x1 = vl[1]; x2 = vl[2]; x3 = vl[3];
+            moe9_fwht64_sub4_linear_regs(x0, x1, x2, x3, lane);
           }
         } else {
-          float4 p0 = x0, p1 = x1, p2 = x2, p3 = x3;
-          omlx_m5_fwht64_sub4_pi64_noscale(p0, p1, p2, p3, lane);
-          float4 vl[4] = {x0, x1, x2, x3};
-          omlx_m5_fwht64_sub4_linear(vl, lane);
           if (do_fwht) {
-            x0 = use_pi64 ? (p0 * 0.125f) : vl[0];
-            x1 = use_pi64 ? (p1 * 0.125f) : vl[1];
-            x2 = use_pi64 ? (p2 * 0.125f) : vl[2];
-            x3 = use_pi64 ? (p3 * 0.125f) : vl[3];
+            if (use_pi64) {
+              omlx_m5_fwht64_sub4_pi64_noscale(x0, x1, x2, x3, lane);
+              x0 *= 0.125f; x1 *= 0.125f; x2 *= 0.125f; x3 *= 0.125f;
+            } else {
+              moe9_fwht64_sub4_linear_regs(x0, x1, x2, x3, lane);
+            }
           }
         }
       }
@@ -9526,25 +9541,41 @@ inline void moe9_mivfp4_down_v2_bt_impl(
     for (uint r = 0u; r < ROWS_TG; ++r) a[r] = 0.0f;
 
     if (work) {
+      const uint r_groups = p.routed_padded_k >> 6u;
+      const uint s_groups = p.shared_padded_k >> 6u;
+      const uint padded_h = (p.h + 15u) & ~15u;
+      const uint tiles_h = padded_h >> 4u;
+      const uint tile_n = row_base >> 4u;
+      const uint rn0 = row_base & 15u;
       if (is_routed) {
         if constexpr (PreTiled) {
           const ulong idx = (ulong(exp_id) * ulong(tiles_h) + ulong(tile_n)) * ulong(r_groups) + ulong(cur_g);
           const ulong ms_off = (ulong(exp_id) * ulong(r_groups) + ulong(cur_g)) * ulong(padded_h) + ulong(row_base);
           device const uchar *dc_t = routed_dc + idx * 512ul;
-          const uint4 ms0 = *reinterpret_cast<device const uint4 *>(routed_dms + ms_off);
-          #pragma clang loop unroll(full)
-          for (uint r = 0u; r < 4u; ++r) {
-            const uint ms = ms0[r];
-            a[r] = as_type<float>((ms & 0xFFFFu) << 16u) *
-                   moe9_mivfp4_dot16_f32_lut_pi64(dc_t + ulong(rn0 + r) * 32ul, k_l, ms, x0, x1, x2, x3, lut2);
-          }
-          if constexpr (ROWS_TG == 8u) {
-            const uint4 ms1 = *reinterpret_cast<device const uint4 *>(routed_dms + ms_off + 4ul);
+          if constexpr (ROWS_TG == 2u) {
+            const uint2 ms0 = *reinterpret_cast<device const uint2 *>(routed_dms + ms_off);
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 2u; ++r) {
+              const uint ms = ms0[r];
+              a[r] = as_type<float>((ms & 0xFFFFu) << 16u) *
+                     moe9_mivfp4_dot16_f32_lut_pi64(dc_t + ulong(rn0 + r) * 32ul, k_l, ms, x0, x1, x2, x3, lut2);
+            }
+          } else {
+            const uint4 ms0 = *reinterpret_cast<device const uint4 *>(routed_dms + ms_off);
             #pragma clang loop unroll(full)
             for (uint r = 0u; r < 4u; ++r) {
-              const uint ms = ms1[r];
-              a[4u + r] = as_type<float>((ms & 0xFFFFu) << 16u) *
-                          moe9_mivfp4_dot16_f32_lut_pi64(dc_t + ulong(rn0 + 4u + r) * 32ul, k_l, ms, x0, x1, x2, x3, lut2);
+              const uint ms = ms0[r];
+              a[r] = as_type<float>((ms & 0xFFFFu) << 16u) *
+                     moe9_mivfp4_dot16_f32_lut_pi64(dc_t + ulong(rn0 + r) * 32ul, k_l, ms, x0, x1, x2, x3, lut2);
+            }
+            if constexpr (ROWS_TG == 8u) {
+              const uint4 ms1 = *reinterpret_cast<device const uint4 *>(routed_dms + ms_off + 4ul);
+              #pragma clang loop unroll(full)
+              for (uint r = 0u; r < 4u; ++r) {
+                const uint ms = ms1[r];
+                a[4u + r] = as_type<float>((ms & 0xFFFFu) << 16u) *
+                            moe9_mivfp4_dot16_f32_lut_pi64(dc_t + ulong(rn0 + 4u + r) * 32ul, k_l, ms, x0, x1, x2, x3, lut2);
+              }
             }
           }
         } else {
@@ -9564,7 +9595,7 @@ inline void moe9_mivfp4_down_v2_bt_impl(
         const ulong idx = ulong(tile_n) * ulong(s_groups) + ulong(cur_g);
         const ulong sb_off = ulong(cur_g) * ulong(padded_h) + ulong(row_base);
         device const uchar *dc_t = shared_dc + idx * 1024ul;
-        #pragma clang loop unroll(disable)
+        #pragma clang loop unroll(full)
         for (uint r = 0u; r < ROWS_TG; ++r) {
           a[r] = moe9_q8_dot16_f32_pi64(dc_t + ulong(rn0 + r) * 64ul, k_l, shared_dms[sb_off + r], x0, x1, x2, x3, lsum16, 0.0f);
         }
@@ -9572,7 +9603,7 @@ inline void moe9_mivfp4_down_v2_bt_impl(
         const ulong idx = ulong(tile_n) * ulong(s_groups) + ulong(cur_g);
         const ulong ms_off = ulong(cur_g) * ulong(padded_h) + ulong(row_base);
         device const uchar *dc_t = shared_dc + idx * 512ul;
-        #pragma clang loop unroll(disable)
+        #pragma clang loop unroll(full)
         for (uint r = 0u; r < ROWS_TG; ++r) {
           const uint ms = shared_dms[ms_off + r];
           a[r] = as_type<float>((ms & 0xFFFFu) << 16u) *
@@ -9583,7 +9614,7 @@ inline void moe9_mivfp4_down_v2_bt_impl(
         const ulong idx = ulong(tile_n) * ulong(s_groups) + ulong(cur_g);
         const ulong ms_off = ulong(cur_g) * ulong(padded_h) + ulong(row_base);
         device const uchar *dc_t = shared_dc + idx * 512ul;
-        #pragma clang loop unroll(disable)
+        #pragma clang loop unroll(full)
         for (uint r = 0u; r < ROWS_TG; ++r) {
           const uint ms = shared_dms[ms_off + r];
           a[r] = as_type<float>((ms & 0xFFFFu) << 16u) *
@@ -9591,7 +9622,7 @@ inline void moe9_mivfp4_down_v2_bt_impl(
         }
       } else {
         const ulong s_stride = ulong(p.shared_padded_k >> 1u);
-        #pragma clang loop unroll(disable)
+        #pragma clang loop unroll(full)
         for (uint r = 0u; r < ROWS_TG; ++r) {
           const ulong sr = ulong(row_base + r);
           const uint ms = shared_dms[sr * s_groups + cur_g];
@@ -9656,6 +9687,7 @@ inline void moe9_mivfp4_down_v2_bt_impl(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  const float gate_logit = sg_gate_part[0];
   if constexpr (ADD_SQ) {
     if (sg == 0u) {
       float sq_lane = 0.0f;
@@ -9730,6 +9762,61 @@ inline void moe9_mivfp4_down_v2_bt_impl(
         norm, route_ids, routed_gc, routed_gms, routed_uc, routed_ums,          \
         shared_gc, shared_gms, shared_uc, shared_ums, mid_out, lut2, p,         \
         tid, lane, sg, tg);                                                     \
+  }                                                                             \
+  [[max_total_threads_per_threadgroup(64)]]                                     \
+  kernel void omlx_m5_moe9_##PREFIX##_down_v2_r2_bt(                            \
+      device const bfloat *mid_in [[buffer(0)]],                                \
+      device const uint *route_ids [[buffer(1)]],                               \
+      device const bfloat *route_scores [[buffer(2)]],                          \
+      device const bfloat *shared_gate_buf [[buffer(3)]],                       \
+      device const bfloat *norm_or_residual [[buffer(4)]],                      \
+      device const uchar *routed_dc [[buffer(5)]],                              \
+      device const uint *routed_dms [[buffer(6)]],                              \
+      device const uchar *shared_dc [[buffer(7)]],                              \
+      device const uint *shared_dms [[buffer(8)]],                              \
+      device bfloat *delta_out [[buffer(9)]],                                   \
+      constant Moe9GemmBtParams &p [[buffer(10)]],                              \
+      uint tid [[thread_index_in_threadgroup]],                                 \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup half2 lut2[256];                                                \
+    threadgroup float tg_part[16][25];                                          \
+    threadgroup uint tg_exp[12];                                                \
+    threadgroup float tg_score[12];                                             \
+    threadgroup float sg_gate_part[2];                                          \
+    moe9_mivfp4_down_v2_bt_impl<CB, PRETILED, 2u, false>(                       \
+        mid_in, route_ids, route_scores, shared_gate_buf, norm_or_residual,     \
+        routed_dc, routed_dms, shared_dc, shared_dms, delta_out, nullptr,       \
+        lut2, tg_part, tg_exp, tg_score, sg_gate_part, p, tid, lane, sg, tg);   \
+  }                                                                             \
+  [[max_total_threads_per_threadgroup(64)]]                                     \
+  kernel void omlx_m5_moe9_##PREFIX##_down_v2_r2_add_sq_bt(                     \
+      device const bfloat *mid_in [[buffer(0)]],                                \
+      device const uint *route_ids [[buffer(1)]],                               \
+      device const bfloat *route_scores [[buffer(2)]],                          \
+      device const bfloat *shared_gate_buf [[buffer(3)]],                       \
+      device const bfloat *norm_in [[buffer(4)]],                               \
+      device const uchar *routed_dc [[buffer(5)]],                              \
+      device const uint *routed_dms [[buffer(6)]],                              \
+      device const uchar *shared_dc [[buffer(7)]],                              \
+      device const uint *shared_dms [[buffer(8)]],                              \
+      device bfloat *hidden_inout [[buffer(9)]],                                \
+      device atomic_uint *rms_sq_buf [[buffer(10)]],                            \
+      constant Moe9GemmBtParams &p [[buffer(11)]],                              \
+      uint tid [[thread_index_in_threadgroup]],                                 \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup half2 lut2[256];                                                \
+    threadgroup float tg_part[16][25];                                          \
+    threadgroup uint tg_exp[12];                                                \
+    threadgroup float tg_score[12];                                             \
+    threadgroup float sg_gate_part[2];                                          \
+    moe9_mivfp4_down_v2_bt_impl<CB, PRETILED, 2u, true>(                        \
+        mid_in, route_ids, route_scores, shared_gate_buf, norm_in,              \
+        routed_dc, routed_dms, shared_dc, shared_dms, hidden_inout, rms_sq_buf, \
+        lut2, tg_part, tg_exp, tg_score, sg_gate_part, p, tid, lane, sg, tg);   \
   }                                                                             \
   [[max_total_threads_per_threadgroup(64)]]                                     \
   kernel void omlx_m5_moe9_##PREFIX##_down_v2_r4_bt(                            \

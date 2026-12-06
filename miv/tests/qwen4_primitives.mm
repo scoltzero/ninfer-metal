@@ -5,8 +5,10 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 using namespace omlx::m5;
@@ -400,6 +402,131 @@ void test_w4a8_moe_routed_rows(MetalTest &m, const char *w4a8_moe) {
                 "W4A8 MoE projection read the wrong token for top_k");
     }
   }
+
+  // Verify colocated Mode-B W4A8 swiglu_fwht64_a8 -> down_scatter_bm64_bn64_sk1
+  // with top_k=10, max_rows=9216 (Qwen3.8-Flash-Next 512x10 t=512 capacity).
+  {
+    constexpr uint32_t max_rows = 9216u;
+    auto coloc_codes = m.buffer(2 * f * h / 2);
+    auto coloc_ms = m.buffer(2 * f * (h / 64) * 4);
+    auto mid_qa = m.buffer(size_t(max_rows) * f);
+    auto mid_sa = m.buffer(size_t(max_rows) * (f / 64) * 4);
+    auto mid_ra = m.buffer(size_t(max_rows) * (f / 64) * 4);
+    auto d_codes = m.buffer(h * (f / 2));
+    auto d_ms = m.buffer(h * (f / 64) * 4);
+    auto r_scores = m.buffer(32 * 2);
+    auto exp_out = m.buffer(32 * h * 2);
+    std::memset(coloc_codes.contents, 0x22, coloc_codes.length);
+    std::fill_n(static_cast<uint32_t *>(coloc_ms.contents), coloc_ms.length / 4,
+                0x11110000u | float_to_bf16(1.f / h));
+    std::memset(d_codes.contents, 0x22, d_codes.length);
+    std::fill_n(static_cast<uint32_t *>(d_ms.contents), d_ms.length / 4,
+                0x11110000u | float_to_bf16(1.f / f));
+    std::fill_n(static_cast<uint16_t *>(r_scores.contents), 32,
+                float_to_bf16(1.f));
+    auto *ids = static_cast<uint32_t *>(assign.contents);
+    ids[0] = 8u;
+    ids[1] = 19u;
+    const uint32_t packed_mp = mp | (10u << 24u);
+    const uint32_t mid_reserved = max_rows | 0x40000000u; // fwht64 + is_mivfp4
+    auto p_up = m.pipeline(
+        w4a8_moe,
+        @"omlx_m5_moe_mivfp4_gauss_coloc_w4a8_nax_swiglu_bm64_out64_sk1_fwht64_a8");
+    auto p_dn = m.pipeline(
+        w4a8_moe, @"omlx_m5_moe_mivfp4_gauss_w4a8_nax_down_scatter_bm64_bn64_sk1");
+    m.dispatch(p_up,
+               @[
+                 qa, sa, assign, expert, valid, totals, coloc_codes, coloc_ms,
+                 coloc_codes, coloc_ms, mid_qa, mid_sa, mid_ra
+               ],
+               std::array<uint32_t, 6>{f, h, h, 1u, packed_mp, mid_reserved},
+               MTLSizeMake((f / 64) * 128, 1, 1), MTLSizeMake(128, 1, 1));
+    m.dispatch(p_dn,
+               @[
+                 mid_qa, mid_sa, expert, valid, assign, totals, r_scores,
+                 d_codes, d_ms, exp_out
+               ],
+               std::array<uint32_t, 6>{h, f, f, 1u, max_rows, 0u},
+               MTLSizeMake((h / 64) * 128, 1, 1), MTLSizeMake(128, 1, 1));
+    const auto *eo = static_cast<const uint16_t *>(exp_out.contents);
+    for (uint32_t col = 0; col < h; ++col) {
+      const float v0 = bf16_to_float(eo[8u * h + col]);
+      const float v1 = bf16_to_float(eo[19u * h + col]);
+      require(std::isfinite(v0) && std::isfinite(v1) &&
+                  std::abs(v0) > 1e-4f && std::abs(v1) > std::abs(v0),
+              "512x10 colocated Mode-B W4A8 down_scatter output invalid");
+    }
+  }
+
+  // Verify row_exact r1 & concat4_q8 0-ULP parity if row_exact.metallib is alongside w4a8_moe.
+  const auto row_exact_path =
+      std::filesystem::path(w4a8_moe).parent_path() / "omlx_m5_row_exact.metallib";
+  if (std::filesystem::is_regular_file(row_exact_path)) {
+    const std::string rx_s = row_exact_path.string();
+    const char *rx = rx_s.c_str();
+    constexpr uint32_t K = 256u, N0 = 128u, N1 = 64u, N2 = 64u, N3 = 80u;
+    auto x = m.buffer(K * 2);
+    for (uint32_t i = 0; i < K; ++i)
+      static_cast<uint16_t *>(x.contents)[i] =
+          float_to_bf16(std::sin(float(i) * 0.07f));
+    auto c = m.buffer(N0 * K);
+    auto h_dummy = m.buffer(16);
+    auto sb = m.buffer(N0 * (K / 64) * 4);
+    for (size_t i = 0; i < c.length; ++i)
+      static_cast<uint8_t *>(c.contents)[i] = uint8_t((i * 17u + 9u) & 0xFFu);
+    for (size_t i = 0; i < sb.length / 4; ++i)
+      static_cast<uint32_t *>(sb.contents)[i] =
+          (uint32_t(float_to_bf16(-0.125f)) << 16u) | float_to_bf16(0.015625f);
+    auto yr2 = m.buffer(N0 * 2), yr1 = m.buffer(N0 * 2);
+    const uint32_t kf_v2 = K | 0x40000000u;
+    m.dispatch(m.pipeline(rx, @"omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1"),
+               @[ x, c, h_dummy, sb, yr2 ],
+               std::array<uint32_t, 5>{N0, 1u, 0u, kf_v2, 8u},
+               MTLSizeMake((N0 / 4) * 64, 1, 1), MTLSizeMake(64, 1, 1));
+    m.dispatch(m.pipeline(rx, @"omlx_m5_pretiled_qmv_affine_q8_bn16_r1_t1"),
+               @[ x, c, h_dummy, sb, yr1 ],
+               std::array<uint32_t, 5>{N0, 1u, 0u, kf_v2, 8u},
+               MTLSizeMake((N0 / 2) * 64, 1, 1), MTLSizeMake(64, 1, 1));
+    require(std::memcmp(yr2.contents, yr1.contents, N0 * 2) == 0,
+            "q8_bn16_r1_t1 diverged from r2_t1");
+
+    const uint32_t kf_fw = kf_v2 | 0x80000000u;
+    auto miv_c = m.buffer(N0 * (K / 2));
+    for (size_t i = 0; i < miv_c.length; ++i)
+      static_cast<uint8_t *>(miv_c.contents)[i] = uint8_t((i * 23u + 3u) & 0xFFu);
+    m.dispatch(m.pipeline(rx, @"omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_fwht_t1"),
+               @[ x, miv_c, h_dummy, sb, yr2 ],
+               std::array<uint32_t, 5>{N0, 1u, 0u, kf_fw, 41u},
+               MTLSizeMake((N0 / 4) * 64, 1, 1), MTLSizeMake(64, 1, 1));
+    m.dispatch(m.pipeline(rx, @"omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r1_fwht_t1"),
+               @[ x, miv_c, h_dummy, sb, yr1 ],
+               std::array<uint32_t, 5>{N0, 1u, 0u, kf_fw, 41u},
+               MTLSizeMake((N0 / 2) * 64, 1, 1), MTLSizeMake(64, 1, 1));
+    require(std::memcmp(yr2.contents, yr1.contents, N0 * 2) == 0,
+            "mivfp4_gauss_bn16_r1_fwht_t1 diverged from r2_fwht_t1");
+
+    auto y0a = m.buffer(N0 * 2), y1a = m.buffer(N1 * 2),
+         y2a = m.buffer(N2 * 2), y3a = m.buffer(N3 * 2);
+    auto y0b = m.buffer(N0 * 2), y1b = m.buffer(N1 * 2),
+         y2b = m.buffer(N2 * 2), y3b = m.buffer(N3 * 2);
+    const uint32_t tgs =
+        (N0 + 7u) / 8u + (N1 + 7u) / 8u + (N2 + 7u) / 8u + (N3 + 7u) / 8u;
+    const uint32_t packed_q8 = 8u | (8u << 8u) | (8u << 16u) | (8u << 24u);
+    const std::array<uint32_t, 6> cp{N0, N1, N2, N3, kf_v2, packed_q8};
+    m.dispatch(m.pipeline(rx, @"omlx_m5_pretiled_qmv_affine_concat4_r4_t1"),
+               @[ x, c, h_dummy, sb, c, h_dummy, sb, c, h_dummy, sb, c,
+                  h_dummy, sb, y0a, y1a, y2a, y3a ],
+               cp, MTLSizeMake(tgs * 64, 1, 1), MTLSizeMake(64, 1, 1));
+    m.dispatch(m.pipeline(rx, @"omlx_m5_pretiled_qmv_affine_concat4_q8_r4_t1"),
+               @[ x, c, h_dummy, sb, c, h_dummy, sb, c, h_dummy, sb, c,
+                  h_dummy, sb, y0b, y1b, y2b, y3b ],
+               cp, MTLSizeMake(tgs * 64, 1, 1), MTLSizeMake(64, 1, 1));
+    require(std::memcmp(y0a.contents, y0b.contents, N0 * 2) == 0 &&
+                std::memcmp(y1a.contents, y1b.contents, N1 * 2) == 0 &&
+                std::memcmp(y2a.contents, y2b.contents, N2 * 2) == 0 &&
+                std::memcmp(y3a.contents, y3b.contents, N3 * 2) == 0,
+            "affine_concat4_q8_r4_t1 diverged from affine_concat4_r4_t1");
+  }
 }
 void test_qsa_rope_and_yarn(MetalTest &m, const char *qwen) {
   constexpr uint32_t D = 256, ROT = 64, POS = 4095;
@@ -683,6 +810,117 @@ void test_moe11_and_moe9_top10(MetalTest &m, const char *qwen, const char *moe) 
     require(static_cast<uint16_t *>(mout.contents)[c] ==
                 static_cast<uint16_t *>(mout.contents)[0],
             "moe9_mivfp4 top-10 channel uniformity broken");
+
+  // 3) Verify moe9_mivfp4_gauss_down_v2_r2_bt & _add_sq_bt 0-ULP parity vs r4
+  //    on both Qwen4-35B-A3B (h=2048, f=512, top_k=8, E=256) and
+  //    Qwen3.8-Flash-Next (h=2560, f=640, top_k=10, E=512, fwht64).
+  for (const auto &[dh, df, dk, de] :
+       std::array<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, 2>{
+           {{2048u, 512u, 8u, 256u}, {2560u, 640u, 10u, 512u}}}) {
+    constexpr uint32_t phys_exps = 3u;
+    auto d_mid = m.buffer((dk + 1) * df * 2);
+    auto d_ids = m.buffer(dk * 4);
+    auto d_scores = m.buffer(dk * 2);
+    auto d_sgate = m.buffer(2);
+    auto d_res = m.buffer(dh * 2);
+    auto d_dc = m.buffer(phys_exps * dh * (df / 2));
+    auto d_dms = m.buffer(phys_exps * dh * (df / 64) * 4);
+    auto d_sdc = m.buffer(dh * (df / 2));
+    auto d_sdms = m.buffer(dh * (df / 64) * 4);
+    auto out_r4 = m.buffer(dh * 2);
+    auto out_r2 = m.buffer(dh * 2);
+    auto h_r4 = m.buffer(dh * 2);
+    auto h_r2 = m.buffer(dh * 2);
+    auto sq_r4 = m.buffer(64);
+    auto sq_r2 = m.buffer(64);
+    for (uint32_t i = 0; i < (dk + 1) * df; ++i)
+      static_cast<uint16_t *>(d_mid.contents)[i] =
+          float_to_bf16(std::sin(float(i) * 0.031f) * 0.8f);
+    for (uint32_t i = 0; i < dk; ++i) {
+      static_cast<uint32_t *>(d_ids.contents)[i] = i % phys_exps;
+      static_cast<uint16_t *>(d_scores.contents)[i] =
+          float_to_bf16(0.05f + 0.01f * float(i));
+    }
+    *static_cast<uint16_t *>(d_sgate.contents) = float_to_bf16(-0.35f);
+    for (uint32_t i = 0; i < dh; ++i) {
+      const uint16_t v = float_to_bf16(std::cos(float(i) * 0.019f) * 0.5f);
+      static_cast<uint16_t *>(d_res.contents)[i] = v;
+      static_cast<uint16_t *>(h_r4.contents)[i] = v;
+      static_cast<uint16_t *>(h_r2.contents)[i] = v;
+    }
+    for (size_t i = 0; i < d_dc.length; ++i)
+      static_cast<uint8_t *>(d_dc.contents)[i] = uint8_t((i * 13u + 5u) & 0xFFu);
+    for (size_t i = 0; i < d_sdc.length; ++i)
+      static_cast<uint8_t *>(d_sdc.contents)[i] = uint8_t((i * 7u + 3u) & 0xFFu);
+    for (size_t i = 0; i < d_dms.length / 4; ++i)
+      static_cast<uint32_t *>(d_dms.contents)[i] =
+          ((uint32_t((i * 3u + 1u) & 0xFFFFu) | 0x1111u) << 16u) |
+          float_to_bf16(0.0125f * float((i % 5u) + 1u));
+    for (size_t i = 0; i < d_sdms.length / 4; ++i)
+      static_cast<uint32_t *>(d_sdms.contents)[i] =
+          ((uint32_t((i * 5u + 2u) & 0xFFFFu) | 0x2222u) << 16u) |
+          float_to_bf16(0.015625f * float((i % 4u) + 1u));
+
+    auto p_r4 = m.pipeline(moe, @"omlx_m5_moe9_mivfp4_gauss_down_v2_r4_bt");
+    auto p_r2 = m.pipeline(moe, @"omlx_m5_moe9_mivfp4_gauss_down_v2_r2_bt");
+    require(p_r2.staticThreadgroupMemoryLength <= 16384u,
+            "down_v2_r2_bt exceeded 16 KiB TG SRAM");
+    const uint32_t flags = 4u | 8u | 16u; // routed_fwht | shared_fwht | qwen4_round
+    const std::array<uint32_t, 9> dp{df, dh, df, df, 1u, de, dk, flags, 1u};
+    m.dispatch(p_r4,
+               @[ d_mid, d_ids, d_scores, d_sgate, d_res, d_dc, d_dms, d_sdc,
+                  d_sdms, out_r4 ],
+               dp, MTLSizeMake((dh / 4) * 64, 1, 1), MTLSizeMake(64, 1, 1));
+    m.dispatch(p_r2,
+               @[ d_mid, d_ids, d_scores, d_sgate, d_res, d_dc, d_dms, d_sdc,
+                  d_sdms, out_r2 ],
+               dp, MTLSizeMake((dh / 2) * 64, 1, 1), MTLSizeMake(64, 1, 1));
+    require(std::memcmp(out_r4.contents, out_r2.contents, dh * 2) == 0,
+            "moe9_mivfp4_gauss_down_v2_r2_bt diverged from r4_bt");
+
+    auto p_sq_r4 =
+        m.pipeline(moe, @"omlx_m5_moe9_mivfp4_gauss_down_v2_r4_add_sq_bt");
+    auto p_sq_r2 =
+        m.pipeline(moe, @"omlx_m5_moe9_mivfp4_gauss_down_v2_r2_add_sq_bt");
+    m.dispatch(p_sq_r4,
+               @[ d_mid, d_ids, d_scores, d_sgate, d_res, d_dc, d_dms, d_sdc,
+                  d_sdms, h_r4, sq_r4 ],
+               dp, MTLSizeMake((dh / 4) * 64, 1, 1), MTLSizeMake(64, 1, 1));
+    m.dispatch(p_sq_r2,
+               @[ d_mid, d_ids, d_scores, d_sgate, d_res, d_dc, d_dms, d_sdc,
+                  d_sdms, h_r2, sq_r2 ],
+               dp, MTLSizeMake((dh / 2) * 64, 1, 1), MTLSizeMake(64, 1, 1));
+    require(std::memcmp(h_r4.contents, h_r2.contents, dh * 2) == 0,
+            "moe9_mivfp4_gauss_down_v2_r2_add_sq_bt hidden diverged from r4");
+  }
+
+  // 4) Verify 512x10 bucket_512_bm64 + colocated W4A8 Mode-B swiglu_fwht64_a8
+  //    at T=512 (max_rows = 9216 >= max_tiles(512, 10, 512) * 8 = 9216).
+  {
+    constexpr uint32_t T = 512u, BK = 10u, BE = 512u, max_tiles = 1152u;
+    auto b_ids = m.buffer(T * BK * 4);
+    auto b_exp = m.buffer(max_tiles * 4);
+    auto b_val = m.buffer(max_tiles * 4);
+    auto b_asg = m.buffer(max_tiles * 8 * 4);
+    auto b_tot = m.buffer(16);
+    for (uint32_t t = 0; t < T; ++t)
+      for (uint32_t k = 0; k < BK; ++k)
+        static_cast<uint32_t *>(b_ids.contents)[t * BK + k] =
+            (t * 7u + k * 53u) & 511u;
+    m.dispatch(m.pipeline(moe, @"omlx_m5_moe_bucket_512_bm64"),
+               @[ b_ids, b_exp, b_val, b_asg, b_tot ],
+               std::array<uint32_t, 4>{T, BK, 2560u, max_tiles},
+               MTLSizeMake(256, 1, 1), MTLSizeMake(256, 1, 1));
+    const uint32_t tot8 = static_cast<uint32_t *>(b_tot.contents)[0];
+    const uint32_t totw = static_cast<uint32_t *>(b_tot.contents)[1];
+    require(tot8 > 0u && tot8 <= max_tiles && totw > 0u && totw <= max_tiles,
+            "bucket_512_bm64 512x10 tile count out of bounds");
+    uint32_t sum_valid = 0u;
+    for (uint32_t ti = 0; ti < totw; ++ti)
+      sum_valid += static_cast<uint32_t *>(b_val.contents)[ti];
+    require(sum_valid == T * BK,
+            "bucket_512_bm64 512x10 lost routed token-expert assignments");
+  }
 }
 } // namespace
 int main(int argc, char **argv) {

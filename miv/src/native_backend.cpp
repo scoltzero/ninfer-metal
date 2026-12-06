@@ -7040,7 +7040,11 @@ public:
       if (count > std::size_t(primary_ws_rows)) {
         count = std::size_t(primary_ws_rows);
       }
-      if (offset_ < matched_tokens_ + 1024U &&
+      // Guard first-1024-token 512-chunk split by prefix_cache.enabled() so
+      // uncached benchmarks / runs do not split >=2048 prompts into 512 chunks
+      // (applies identically to Qwen4-35B-A3B and Qwen3.8-Flash-Next).
+      if (owner_.prefix_cache.enabled() &&
+          offset_ < matched_tokens_ + 1024U &&
           prompt_.size() > matched_tokens_ &&
           prompt_.size() - matched_tokens_ >= 2048U && count > 512U) {
         count = 512U;
@@ -7256,7 +7260,8 @@ public:
           (owner_.gpu_arbiter == nullptr ||
            owner_.gpu_arbiter->registered_model_count() <= 1U);
       if (!is_last_chunk && !had_active_decodes && single_model_arb &&
-          offset_ >= matched_tokens_ + 1024U &&
+          (!owner_.prefix_cache.enabled() ||
+           offset_ >= matched_tokens_ + 1024U) &&
           owner_.active_occupied_count() == 1U && mtp_pipe_ok &&
           !need_sync_anchor && !streaming_blocks_pipeline &&
           program().can_pipeline_prefill(count)) {

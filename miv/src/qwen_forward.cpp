@@ -252,6 +252,31 @@ bool concat4_bn16_t128_enabled(U32 gpu_cores) noexcept {
   return gpu_cores < 64U;
 }
 
+// Dual-model Wave-80 T=1 QMV occupancy gates on >= 64-core Apple10:
+// - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA):
+//     o_proj / gdn_out (n=2048) move r4 (256 TGs) -> r2 (512 TGs); standalone k/v (n=512) move r2 (128 TGs) -> r1 (256 TGs).
+// - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA):
+//     o_proj / gdn_out (n=2560) move r4 (320 TGs) -> r2 (640 TGs); standalone k/v/idx (n=512..640) move r2 -> r1 (256..320 TGs).
+bool qmv_wide_r2_enabled(U32 gpu_cores) noexcept {
+  if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_QMV_WIDE_R2")) {
+    return false;
+  }
+  if (detail::forward::env_flag_enabled("OMLX_M5_ENABLE_QMV_WIDE_R2")) {
+    return true;
+  }
+  return gpu_cores >= 64U;
+}
+
+bool qmv_narrow_r1_enabled(U32 gpu_cores) noexcept {
+  if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_QMV_NARROW_R1")) {
+    return false;
+  }
+  if (detail::forward::env_flag_enabled("OMLX_M5_ENABLE_QMV_NARROW_R1")) {
+    return true;
+  }
+  return gpu_cores >= 64U;
+}
+
 } // namespace
 
 struct Q5High1Cache::Impl {
@@ -3275,15 +3300,17 @@ public:
       Ref mx_c{}, mx_s{};
       if (resolve_pretiled_mxfp4_t1(w, t, &mx_c, &mx_s) &&
           (!w.has_fwht64() || n < 65536U)) {
-        const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
+        const U32 r4_min_n =
+            qmv_wide_r2_enabled(silicon_tuning.gpu_cores) ? 4096U : 2048U;
+        const U32 rows_per_tg = (n >= r4_min_n) ? 8U : 4U;
         const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
         const bool fwht = w.has_fwht64();
         const char *fn =
-            fwht ? ((n >= 2048U) ? "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_fwht_t1"
-                                 : "omlx_m5_pretiled_qmv_mxfp4_bn16_r2_fwht_t1")
-                 : ((n >= 65536U)  ? "omlx_m5_pretiled_qmv_mxfp4_bn32_r4_t1"
-                    : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_t1"
-                                   : "omlx_m5_pretiled_qmv_mxfp4_bn16_r2_t1");
+            fwht ? ((n >= r4_min_n) ? "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_fwht_t1"
+                                    : "omlx_m5_pretiled_qmv_mxfp4_bn16_r2_fwht_t1")
+                 : ((n >= 65536U)    ? "omlx_m5_pretiled_qmv_mxfp4_bn32_r4_t1"
+                    : (n >= r4_min_n) ? "omlx_m5_pretiled_qmv_mxfp4_bn16_r4_t1"
+                                      : "omlx_m5_pretiled_qmv_mxfp4_bn16_r2_t1");
         auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U},
                          {.width = 64U}, {x, mx_c, mx_s, y});
         e.dynamic(d, 4,
@@ -3300,54 +3327,74 @@ public:
       if (resolve_pretiled_affine_t1(w, t, &aff_c, &aff_h, &aff_sb, &lane_v2)) {
         const U32 bits = affine_nax_bits(w.format);
         const bool fwht = w.has_fwht64();
-        const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
-        const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
+        const U32 r4_min_n =
+            qmv_wide_r2_enabled(silicon_tuning.gpu_cores) ? 4096U : 2048U;
+        const bool want_r1 =
+            (n <= 1024U && qmv_narrow_r1_enabled(silicon_tuning.gpu_cores));
+        U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
         const char *fn = "omlx_m5_pretiled_qmv_affine_t1";
         if (!fwht && bits == 4U) {
-          fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q4_bn32_r4_t1"
-               : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q4_bn16_r4_t1"
-                              : "omlx_m5_pretiled_qmv_affine_q4_bn16_r2_t1";
+          rows_per_tg = (n >= r4_min_n) ? 8U : (want_r1 ? 2U : 4U);
+          fn = (n >= 65536U)    ? "omlx_m5_pretiled_qmv_affine_q4_bn32_r4_t1"
+               : (n >= r4_min_n) ? "omlx_m5_pretiled_qmv_affine_q4_bn16_r4_t1"
+               : want_r1         ? "omlx_m5_pretiled_qmv_affine_q4_bn16_r1_t1"
+                                 : "omlx_m5_pretiled_qmv_affine_q4_bn16_r2_t1";
         } else if (!fwht && bits == 5U) {
-          fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q5_bn32_r4_t1"
-               : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q5_bn16_r4_t1"
-                              : "omlx_m5_pretiled_qmv_affine_q5_bn16_r2_t1";
+          rows_per_tg = (n >= r4_min_n) ? 8U : (want_r1 ? 2U : 4U);
+          fn = (n >= 65536U)    ? "omlx_m5_pretiled_qmv_affine_q5_bn32_r4_t1"
+               : (n >= r4_min_n) ? "omlx_m5_pretiled_qmv_affine_q5_bn16_r4_t1"
+               : want_r1         ? "omlx_m5_pretiled_qmv_affine_q5_bn16_r1_t1"
+                                 : "omlx_m5_pretiled_qmv_affine_q5_bn16_r2_t1";
         } else if (!fwht && bits == 6U) {
-          fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q6_bn32_r4_t1"
-               : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q6_bn16_r4_t1"
-                              : "omlx_m5_pretiled_qmv_affine_q6_bn16_r2_t1";
+          rows_per_tg = (n >= r4_min_n) ? 8U : (want_r1 ? 2U : 4U);
+          fn = (n >= 65536U)    ? "omlx_m5_pretiled_qmv_affine_q6_bn32_r4_t1"
+               : (n >= r4_min_n) ? "omlx_m5_pretiled_qmv_affine_q6_bn16_r4_t1"
+               : want_r1         ? "omlx_m5_pretiled_qmv_affine_q6_bn16_r1_t1"
+                                 : "omlx_m5_pretiled_qmv_affine_q6_bn16_r2_t1";
         } else if (bits == 8U) {
           if (fwht) {
             if (lane_v2 && n < 65536U &&
                 std::getenv("OMLX_M5_DISABLE_Q8_FWHT_SPEC") == nullptr) {
-              fn = (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_fwht_t1"
-                                : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_fwht_t1";
+              rows_per_tg = (n >= r4_min_n) ? 8U : (want_r1 ? 2U : 4U);
+              fn = (n >= r4_min_n) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_fwht_t1"
+                   : want_r1       ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r1_fwht_t1"
+                                   : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_fwht_t1";
             }
           } else {
-            fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q8_bn32_r4_t1"
-                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_t1"
-                                : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1";
+            rows_per_tg = (n >= r4_min_n) ? 8U : (want_r1 ? 2U : 4U);
+            fn = (n >= 65536U)    ? "omlx_m5_pretiled_qmv_affine_q8_bn32_r4_t1"
+                 : (n >= r4_min_n) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_t1"
+                 : want_r1         ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r1_t1"
+                                   : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1";
           }
         } else if (bits == 40U) {
+          rows_per_tg = (n >= r4_min_n) ? 8U : (want_r1 ? 2U : 4U);
           if (fwht) {
-            fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_fwht_t1"
-                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_fwht_t1"
-                                : "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_fwht_t1";
+            fn = (n >= 65536U)    ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_fwht_t1"
+                 : (n >= r4_min_n) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_fwht_t1"
+                 : want_r1         ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r1_fwht_t1"
+                                   : "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_fwht_t1";
           } else {
-            fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_t1"
-                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_t1"
-                                : "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_t1";
+            fn = (n >= 65536U)    ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_t1"
+                 : (n >= r4_min_n) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_t1"
+                 : want_r1         ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r1_t1"
+                                   : "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_t1";
           }
         } else if (bits == 41U) {
+          rows_per_tg = (n >= r4_min_n) ? 8U : (want_r1 ? 2U : 4U);
           if (fwht) {
-            fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r4_fwht_t1"
-                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_fwht_t1"
-                                : "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_fwht_t1";
+            fn = (n >= 65536U)    ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r4_fwht_t1"
+                 : (n >= r4_min_n) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_fwht_t1"
+                 : want_r1         ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r1_fwht_t1"
+                                   : "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_fwht_t1";
           } else {
-            fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r4_t1"
-                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_t1"
-                                : "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_t1";
+            fn = (n >= 65536U)    ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r4_t1"
+                 : (n >= r4_min_n) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_t1"
+                 : want_r1         ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r1_t1"
+                                   : "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_t1";
           }
         }
+        const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
         auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U},
                          {.width = 64U}, {x, aff_c, aff_h, aff_sb, y});
         e.dynamic(d, 5,
@@ -3496,6 +3543,7 @@ public:
                             std::optional<U32> explicit_t = {},
                             U32 row_offset = 0U, U32 out_stride = 0U,
                             U32 slice_n = 0U) {
+    flush_pending_qsa_idx_proj(&e);
     if (!w4a8_nax_enabled_ || is_overridden(w) || (k % 64U) != 0U ||
         a8_qa.buffer == nullptr) {
       return false;
@@ -6829,19 +6877,32 @@ public:
           resolve_pretiled_affine_t1(parts[1], 1U, &d1, &h1, &s1, &lv1) &&
           resolve_pretiled_affine_t1(parts[2], 1U, &d2, &h2, &s2, &lv2) &&
           resolve_pretiled_affine_t1(pending_idx->w, 1U, &d3, &h3, &s3, &lv3) &&
-          lv0 && lv1 && lv2 && lv3) {
+          lv0 == lv1 && lv1 == lv2 && lv2 == lv3) {
         const U32 b0 = affine_nax_bits(parts[0].format);
         const U32 b1 = affine_nax_bits(parts[1].format);
         const U32 b2 = affine_nax_bits(parts[2].format);
         const U32 b3 = affine_nax_bits(pending_idx->w.format);
         const U32 miv_cb = mivfp4_hybrid_codebook_4(b0, b1, b2, b3);
-        if (miv_cb != 0U) {
+        const bool all_affine_non_miv =
+            (b0 >= 3U && b0 <= 8U) && (b1 >= 3U && b1 <= 8U) &&
+            (b2 >= 3U && b2 <= 8U) && (b3 >= 3U && b3 <= 8U);
+        // Dual-model QKV + QSA index_qk_proj T=1 4-way fusion:
+        // - Qwen4-35B-A3B     (10L QSA, h=2048): fuses q+k+v+index_qk for both MIVFP4/hybrid and pure Q8/Q456
+        // - Qwen3.8-Flash-Next (12L QSA, h=2560, [12288, 512, 512, 640] all Q8 oq_nax_lane_g64_v2):
+        //     fuses all 4 into 1,744 TGs x 2 SGs = 43.6 SGs/core on 80c, saving 12 dispatches + 12 barriers/tok.
+        if ((miv_cb != 0U && lv0) || all_affine_non_miv) {
           const U32 packed_bits = b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
           const bool has_q8 =
               (b0 == 8U || b1 == 8U || b2 == 8U || b3 == 8U);
+          const bool all_q8 =
+              (b0 == 8U && b1 == 8U && b2 == 8U && b3 == 8U);
+          const bool all_q456 =
+              (b0 >= 4U && b0 <= 6U) && (b1 >= 4U && b1 <= 6U) &&
+              (b2 >= 4U && b2 <= 6U) && (b3 >= 4U && b3 <= 6U);
           const bool use_r4 = ((q_out + 2U * kv + pending_idx->n) >= 2048U);
           const char *t128_fn =
-              (use_r4 && concat4_bn16_t128_enabled(silicon_tuning.gpu_cores))
+              (miv_cb != 0U && use_r4 &&
+               concat4_bn16_t128_enabled(silicon_tuning.gpu_cores))
                   ? mivfp4_concat4_bn16_t128_fn(miv_cb, has_q8)
                   : nullptr;
           const bool use_t128 =
@@ -6851,12 +6912,20 @@ public:
           const U32 tgs = ((q_out + rptg - 1U) / rptg) +
                           2U * ((kv + rptg - 1U) / rptg) +
                           ((pending_idx->n + rptg - 1U) / rptg);
-          const char *fn = use_t128
-                               ? t128_fn
-                               : mivfp4_concat_t1_fn(miv_cb, /*is4=*/true,
-                                                     has_q8, use_r4,
-                                                     /*fwht=*/false,
-                                                     /*norm=*/false);
+          const char *fn =
+              use_t128
+                  ? t128_fn
+              : (miv_cb != 0U)
+                  ? mivfp4_concat_t1_fn(miv_cb, /*is4=*/true, has_q8, use_r4,
+                                        /*fwht=*/false, /*norm=*/false)
+              : all_q8
+                  ? (use_r4 ? "omlx_m5_pretiled_qmv_affine_concat4_q8_r4_t1"
+                            : "omlx_m5_pretiled_qmv_affine_concat4_q8_r2_t1")
+              : all_q456
+                  ? (use_r4 ? "omlx_m5_pretiled_qmv_affine_concat4_q456_r4_t1"
+                            : "omlx_m5_pretiled_qmv_affine_concat4_q456_r2_t1")
+                  : (use_r4 ? "omlx_m5_pretiled_qmv_affine_concat4_r4_t1"
+                            : "omlx_m5_pretiled_qmv_affine_concat4_r2_t1");
           auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * U64(tptg)},
                            {.width = tptg},
                            {norm, d0, h0, s0, d1, h1, s1, d2, h2, s2, d3, h3,
@@ -9862,6 +9931,11 @@ public:
       visit(blk.get("attention_q"), q_out);
       visit(blk.get("attention_k"), kv);
       visit(blk.get("attention_v"), kv);
+      if (config.is_qwen4_exp && index_qk.buffer != nullptr &&
+          blk.operands.contains("index_index_qk_proj")) {
+        visit(blk.get("index_index_qk_proj"),
+              U32(config.indexer_n_heads + 1) * U32(config.indexer_head_dim));
+      }
     } else if (blk.type == LayerType::mla_attention) {
       if (blk.operands.contains("mla_q_a")) {
         visit(blk.get("mla_q_a"), mla_q_lat);
@@ -10058,8 +10132,12 @@ public:
                         : "")
              : "") +
         (pretiled_qmv_t1_enabled()
-             ? ".ptqmv4"
-             : ".ptqmv0") +
+             ? std::string(".ptqmv4") +
+                   (qmv_wide_r2_enabled(silicon_tuning.gpu_cores) ? ".r2w1"
+                                                                  : "") +
+                   (qmv_narrow_r1_enabled(silicon_tuning.gpu_cores) ? ".r1n1"
+                                                                    : "")
+             : std::string(".ptqmv0")) +
         (moe_nax_ws.active
              ? ".mnax" + std::to_string(moe_nax_min_tokens()) + ".mw" +
                    std::to_string(
@@ -10069,6 +10147,9 @@ public:
                        moe_nax_bm64_min_tokens(silicon_tuning.gpu_cores)) +
                    (moe9_t1_enabled() ? ".m9t3" : ".m9t0") +
                    (moe9_bt_enabled() ? ".m9b1" : ".m9b0") +
+                   (moe9_down_r2_enabled(1U, h, moe9_fused_physical_gpu_cores())
+                        ? ".m9dr2"
+                        : "") +
                    (config.is_qwen4_exp
                         ? ".q4m9_" + std::to_string(q4_moe9_bt_max_rows())
                         : "") +

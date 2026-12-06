@@ -2139,7 +2139,8 @@ inline void pretiled_qmv_mivfp4_kl32_impl(
     device atomic_uint *rms_sq_buf = nullptr,
     uint sq_slot = 0u) {
   static_assert(BN == 16u || BN == 32u, "BN must be 16 or 32");
-  static_assert(ROWS_SG == 2u || ROWS_SG == 4u, "ROWS_SG must be 2 or 4");
+  static_assert(ROWS_SG == 1u || ROWS_SG == 2u || ROWS_SG == 4u,
+                "ROWS_SG must be 1, 2, or 4");
   const uint row_sg = (tg_local * 2u + sg) * ROWS_SG;
   if (row_sg >= n) {
     return;
@@ -2227,7 +2228,7 @@ inline void pretiled_qmv_mivfp4_kl32_impl(
           const float d = pretiled_mivfp4_dot16_bf4_f32_lut_v2(c_tile, rn0 + r, k_l, ms, b0, b1, b2, b3, lut2);
           acc[r] = fma(sc, d, acc[r]);
         }
-      } else {
+      } else if constexpr (ROWS_SG == 2u) {
         const uint2 sb2 = *reinterpret_cast<device const uint2 *>(sb_row);
 #pragma clang loop unroll(full)
         for (uint r = 0u; r < 2u; ++r) {
@@ -2236,6 +2237,11 @@ inline void pretiled_qmv_mivfp4_kl32_impl(
           const float d = pretiled_mivfp4_dot16_bf4_f32_lut_v2(c_tile, rn0 + r, k_l, ms, b0, b1, b2, b3, lut2);
           acc[r] = fma(sc, d, acc[r]);
         }
+      } else {
+        const uint ms = *sb_row;
+        const float sc = as_type<float>((ms & 0xFFFFu) << 16u);
+        const float d = pretiled_mivfp4_dot16_bf4_f32_lut_v2(c_tile, rn0, k_l, ms, b0, b1, b2, b3, lut2);
+        acc[0] = fma(sc, d, acc[0]);
       }
     }
     if (g_full < groups) {
@@ -2341,7 +2347,7 @@ inline void pretiled_qmv_mivfp4_kl32_impl(
           const float d = pretiled_mivfp4_dot8_h4_f32_lut_v2(c_tile, rn0 + r, k_l, ms, u_sh, h0, h1, lut2);
           acc[r] = fma(sc, d, acc[r]);
         }
-      } else {
+      } else if constexpr (ROWS_SG == 2u) {
         const uint2 sb2 = *reinterpret_cast<device const uint2 *>(sb_row);
 #pragma clang loop unroll(full)
         for (uint r = 0u; r < 2u; ++r) {
@@ -2350,6 +2356,11 @@ inline void pretiled_qmv_mivfp4_kl32_impl(
           const float d = pretiled_mivfp4_dot8_h4_f32_lut_v2(c_tile, rn0 + r, k_l, ms, u_sh, h0, h1, lut2);
           acc[r] = fma(sc, d, acc[r]);
         }
+      } else {
+        const uint ms = *sb_row;
+        const float sc = as_type<float>((ms & 0xFFFFu) << 16u);
+        const float d = pretiled_mivfp4_dot8_h4_f32_lut_v2(c_tile, rn0, k_l, ms, u_sh, h0, h1, lut2);
+        acc[0] = fma(sc, d, acc[0]);
       }
     }
     if (g_full < groups) {
@@ -2891,7 +2902,8 @@ inline void pretiled_qmv_affine_kl32_impl(
     uint sq_slot = 0u,
     threadgroup const half2 *miv_lut = nullptr) {
   static_assert(BN == 16u || BN == 32u, "BN must be 16 or 32");
-  static_assert(ROWS_SG == 2u || ROWS_SG == 4u, "ROWS_SG must be 2 or 4");
+  static_assert(ROWS_SG == 1u || ROWS_SG == 2u || ROWS_SG == 4u,
+                "ROWS_SG must be 1, 2, or 4");
   const uint row_sg = (tg_local * 2u + sg) * ROWS_SG;
   if (row_sg >= n) {
     return;
@@ -2955,7 +2967,7 @@ inline void pretiled_qmv_affine_kl32_impl(
             acc[r] = fma(sc, d, fma(bi, local_sum, acc[r]));
           }
         }
-      } else {
+      } else if constexpr (ROWS_SG == 2u) {
         const uint2 sb2 = *reinterpret_cast<device const uint2 *>(sb_row);
 #pragma clang loop unroll(full)
         for (uint r = 0u; r < 2u; ++r) {
@@ -2970,6 +2982,18 @@ inline void pretiled_qmv_affine_kl32_impl(
             const float bi = as_type<float>(sb_p & 0xFFFF0000u) - 1024.0f * sc;
             acc[r] = fma(sc, d, fma(bi, local_sum, acc[r]));
           }
+        }
+      } else {
+        const uint sb_p = *sb_row;
+        const float sc = as_type<float>((sb_p & 0xFFFFu) << 16u);
+        const float d = ((BITS == 40u || BITS == 41u) && miv_lut != nullptr)
+            ? pretiled_mivfp4_dot16_f32_lut(c_tile, rn0, k_l, sb_p, is_lane_v2, xf, miv_lut)
+            : pretiled_affine_dot16_f32<BITS>(c_tile, h_tile, rn0, k_l, xf, sb_p, is_lane_v2);
+        if constexpr (BITS == 40u || BITS == 41u) {
+          acc[0] = fma(sc, d, acc[0]);
+        } else {
+          const float bi = as_type<float>(sb_p & 0xFFFF0000u) - 1024.0f * sc;
+          acc[0] = fma(sc, d, fma(bi, local_sum, acc[0]));
         }
       }
     }
@@ -3331,15 +3355,19 @@ inline void pretiled_qmv_affine_kl32_dispatch(
 
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q4_bn16_r4_t1, 4u, 4u, 16u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q4_bn16_r2_t1, 2u, 4u, 16u)
+OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q4_bn16_r1_t1, 1u, 4u, 16u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q4_bn32_r4_t1, 4u, 4u, 32u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q5_bn16_r4_t1, 4u, 5u, 16u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q5_bn16_r2_t1, 2u, 5u, 16u)
+OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q5_bn16_r1_t1, 1u, 5u, 16u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q5_bn32_r4_t1, 4u, 5u, 32u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q6_bn16_r4_t1, 4u, 6u, 16u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q6_bn16_r2_t1, 2u, 6u, 16u)
+OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q6_bn16_r1_t1, 1u, 6u, 16u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q6_bn32_r4_t1, 4u, 6u, 32u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn16_r4_t1, 4u, 8u, 16u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1, 2u, 8u, 16u)
+OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn16_r1_t1, 1u, 8u, 16u)
 OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn32_r4_t1, 4u, 8u, 32u)
 
 #define OMLX_M5_DEF_AFFINE_FWHT_T1_SPEC(NAME, ROWS_SG, BITS, BN)                \
@@ -3361,6 +3389,7 @@ OMLX_M5_DEF_AFFINE_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn32_r4_t1, 4u, 8u, 32
 
 OMLX_M5_DEF_AFFINE_FWHT_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn16_r4_fwht_t1, 4u, 8u, 16u)
 OMLX_M5_DEF_AFFINE_FWHT_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn16_r2_fwht_t1, 2u, 8u, 16u)
+OMLX_M5_DEF_AFFINE_FWHT_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn16_r1_fwht_t1, 1u, 8u, 16u)
 
 #define OMLX_M5_DEF_MIVFP4_T1_SPEC(NAME, ROWS_SG, BITS, BN, FWHT_MODE)          \
   [[max_total_threads_per_threadgroup(64)]]                                     \
@@ -3383,15 +3412,19 @@ OMLX_M5_DEF_AFFINE_FWHT_T1_SPEC(omlx_m5_pretiled_qmv_affine_q8_bn16_r2_fwht_t1, 
 
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_t1, 4u, 40u, 16u, 0u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_t1, 2u, 40u, 16u, 0u)
+OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r1_t1, 1u, 40u, 16u, 0u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_fwht_t1, 4u, 40u, 16u, 1u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_fwht_t1, 2u, 40u, 16u, 1u)
+OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r1_fwht_t1, 1u, 40u, 16u, 1u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_t1, 4u, 40u, 32u, 0u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r2_t1, 2u, 40u, 32u, 0u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_fwht_t1, 4u, 40u, 32u, 1u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_t1, 4u, 41u, 16u, 0u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_t1, 2u, 41u, 16u, 0u)
+OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r1_t1, 1u, 41u, 16u, 0u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_fwht_t1, 4u, 41u, 16u, 1u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_fwht_t1, 2u, 41u, 16u, 1u)
+OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r1_fwht_t1, 1u, 41u, 16u, 1u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r4_t1, 4u, 41u, 32u, 0u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r2_t1, 2u, 41u, 32u, 0u)
 OMLX_M5_DEF_MIVFP4_T1_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r4_fwht_t1, 4u, 41u, 32u, 1u)
@@ -3849,10 +3882,30 @@ OMLX_M5_DEF_MIVFP4_CONCAT3_SPEC(omlx_m5_pretiled_qmv_mivfp4_gauss_concat3_hybrid
     DISPATCH_FN<ROWS_SG>(x, cs, hs, sbs, ys, ns, p.k, bs, tgl, sg, lane);       \
   }
 
+template <uint ROWS_SG>
+inline void pretiled_qmv_affine_kl32_bn16_q8_dispatch(
+    device const bfloat *x,
+    device const uchar *c,
+    device const uchar *h,
+    device const uint *sb,
+    device bfloat *y,
+    uint n,
+    uint k,
+    uint bits,
+    uint tg_l,
+    uint sg,
+    uint lane) {
+  (void)bits;
+  pretiled_qmv_affine_kl32_impl<ROWS_SG, 8u, 16u, false, false, false>(
+      x, c, h, sb, y, n, k, tg_l, sg, lane);
+}
+
 OMLX_M5_DEF_AFFINE_CONCAT4_SPEC(omlx_m5_pretiled_qmv_affine_concat4_r4_t1, 4u, pretiled_qmv_affine_kl32_bn16_dispatch)
 OMLX_M5_DEF_AFFINE_CONCAT4_SPEC(omlx_m5_pretiled_qmv_affine_concat4_r2_t1, 2u, pretiled_qmv_affine_kl32_bn16_dispatch)
 OMLX_M5_DEF_AFFINE_CONCAT4_SPEC(omlx_m5_pretiled_qmv_affine_concat4_q456_r4_t1, 4u, pretiled_qmv_affine_kl32_bn16_q456_dispatch)
 OMLX_M5_DEF_AFFINE_CONCAT4_SPEC(omlx_m5_pretiled_qmv_affine_concat4_q456_r2_t1, 2u, pretiled_qmv_affine_kl32_bn16_q456_dispatch)
+OMLX_M5_DEF_AFFINE_CONCAT4_SPEC(omlx_m5_pretiled_qmv_affine_concat4_q8_r4_t1, 4u, pretiled_qmv_affine_kl32_bn16_q8_dispatch)
+OMLX_M5_DEF_AFFINE_CONCAT4_SPEC(omlx_m5_pretiled_qmv_affine_concat4_q8_r2_t1, 2u, pretiled_qmv_affine_kl32_bn16_q8_dispatch)
 
 #define OMLX_M5_DEF_MIVFP4_CONCAT4_SPEC(NAME, ROWS_SG, BITS, FWHT_MODE, HYBRID_Q8) \
   [[max_total_threads_per_threadgroup(64)]]                                     \
@@ -5241,7 +5294,8 @@ inline void pretiled_qmv_mxfp4_kl32_m2_impl(
     device atomic_uint *rms_sq_buf = nullptr,
     uint sq_slot = 0u) {
   static_assert(BN == 16u || BN == 32u, "BN must be 16 or 32");
-  static_assert(ROWS_SG == 2u || ROWS_SG == 4u, "ROWS_SG must be 2 or 4");
+  static_assert(ROWS_SG == 1u || ROWS_SG == 2u || ROWS_SG == 4u,
+                "ROWS_SG must be 1, 2, or 4");
   const uint row_sg = (tg_local * 2u + sg) * ROWS_SG;
   if (row_sg >= n) {
     return;
@@ -5387,7 +5441,8 @@ inline void pretiled_qmv_mxfp4_swiglu_kl32_m2_impl(
     float inv_rms1 = 1.0f,
     float w_off = 0.0f) {
   static_assert(BN == 16u || BN == 32u, "BN must be 16 or 32");
-  static_assert(ROWS_SG == 2u || ROWS_SG == 4u, "ROWS_SG must be 2 or 4");
+  static_assert(ROWS_SG == 1u || ROWS_SG == 2u || ROWS_SG == 4u,
+                "ROWS_SG must be 1, 2, or 4");
   const uint row_sg = (tg_local * 2u + sg) * ROWS_SG;
   if (row_sg >= n) {
     return;
