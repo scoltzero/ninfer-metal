@@ -390,14 +390,16 @@ kernel void qwen4_index_scores(
     return;
   const uint num_sg = max(1u, tg_size.x >> 5u);
   const uint stride_b = tgs.x * num_sg;
-  const uint start_b = g.x * num_sg + sg;
-  if (start_b >= count)
+  if (g.x * num_sg >= count)
     return;
+  const uint start_b = g.x * num_sg + sg;
   const float div = precise::sqrt(float(p.d));
 
   const uint max_blocks_clean = p.max_blocks & 0x7FFFFFFFu;
 
   if (p.nh == 4u && p.d == 128u) {
+    if (start_b >= count)
+      return;
     device const bfloat *q_row = query + ulong(t) * 512ul;
     const float4 q0 =
         float4(reinterpret_cast<device const bfloat4 *>(q_row + 0u)[lane]);
