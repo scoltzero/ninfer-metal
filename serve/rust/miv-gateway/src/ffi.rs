@@ -533,6 +533,8 @@ pub struct ServerConfigView {
     pub cors: bool,
     #[serde(default)]
     pub max_audio_upload_mb: u64,
+    #[serde(default)]
+    pub strict_json_schema_policy: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

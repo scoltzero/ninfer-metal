@@ -50,6 +50,7 @@ pub struct QwenXmlParser {
     current_parameters: serde_json::Map<String, Value>,
 
     /// Precompiled regex patterns for XML format parsing
+    bare_extractor: Regex,
     xml_function_pattern: Regex,
     xml_param_pattern: Regex,
 }
@@ -107,6 +108,10 @@ impl QwenXmlParser {
         // Support XML format: <tool_call>\n<function=name>\n<parameter=key>value</parameter>\n</function>\n</tool_call>
         let pattern = r"(?s)<tool_call>\s*(.*?)\s*</tool_call>";
         let extractor = Regex::new(pattern).expect("Valid regex pattern");
+        let bare_extractor = Regex::new(
+            r"(?s)(<function=[A-Za-z0-9_.:-]+>\s*.*?</function>)\s*(?:</tool_call>)?",
+        )
+        .expect("Valid bare XML function pattern");
 
         // Precompile XML format regex patterns for performance
         let xml_function_pattern =
@@ -126,6 +131,7 @@ impl QwenXmlParser {
             in_tool_call: false,
             current_function_name: String::new(),
             current_parameters: serde_json::Map::new(),
+            bare_extractor,
             xml_function_pattern,
             xml_param_pattern,
         }
@@ -138,17 +144,19 @@ impl QwenXmlParser {
             .captures(content)
             .ok_or_else(|| ParserError::ParsingFailed("No function name found".to_string()))?;
 
-        let function_name = function_captures
+        let raw_name = function_captures
             .get(1)
             .ok_or_else(|| ParserError::ParsingFailed("Function name capture failed".to_string()))?
             .as_str()
             .trim()
             .to_string();
 
-        if function_name.is_empty() {
+        if raw_name.is_empty() {
             return Ok(None);
         }
 
+        let function_name =
+            helpers::resolve_declared_tool_name(tools, &raw_name).unwrap_or(raw_name);
         let param_types = helpers::param_types_for_function(tools, &function_name);
         let mut parameters = serde_json::Map::new();
 
@@ -269,29 +277,40 @@ impl QwenXmlParser {
             return Ok((text.to_string(), vec![]));
         }
 
-        // Find where the first tool call begins
-        // Safe: has_tool_markers() already confirmed the marker exists
-        let idx = text
-            .find(self.tool_call_start_token)
-            .ok_or_else(|| ParserError::ParsingFailed("tool call marker not found".to_string()))?;
-        let normal_text = text[..idx].to_string();
-
-        // Extract tool calls
         let mut parsed = Vec::new();
-        for captures in self.extractor.captures_iter(text) {
-            if let Some(content_str) = captures.get(1) {
-                let content = content_str.as_str().trim();
-
-                match self.parse_xml_format(content, tools) {
-                    Ok(Some(tool)) => parsed.push(tool),
-                    Ok(None) => continue,
-                    Err(e) => {
-                        tracing::warn!("Failed to parse XML tool call: {:?}", e);
-                        continue;
+        let normal_text = if let Some(idx) = text.find(self.tool_call_start_token) {
+            for captures in self.extractor.captures_iter(text) {
+                if let Some(content_str) = captures.get(1) {
+                    let content = content_str.as_str().trim();
+                    match self.parse_xml_format(content, tools) {
+                        Ok(Some(tool)) => parsed.push(tool),
+                        Ok(None) => continue,
+                        Err(e) => {
+                            tracing::warn!("Failed to parse XML tool call: {:?}", e);
+                            continue;
+                        }
                     }
                 }
             }
-        }
+            text[..idx].to_string()
+        } else if let Some(first_bare) = self.bare_extractor.find(text) {
+            for captures in self.bare_extractor.captures_iter(text) {
+                if let Some(content_str) = captures.get(1) {
+                    let content = content_str.as_str().trim();
+                    match self.parse_xml_format(content, tools) {
+                        Ok(Some(tool)) => parsed.push(tool),
+                        Ok(None) => continue,
+                        Err(e) => {
+                            tracing::warn!("Failed to parse bare XML tool call: {:?}", e);
+                            continue;
+                        }
+                    }
+                }
+            }
+            text[..first_bare.start()].to_string()
+        } else {
+            return Ok((text.to_string(), vec![]));
+        };
 
         // If no tools were successfully parsed despite having markers, return entire text
         if parsed.is_empty() {
@@ -340,9 +359,6 @@ impl ToolParser for QwenXmlParser {
         let mut normal_text = String::new();
         let mut calls: Vec<ToolCallItem> = vec![];
 
-        // Build tool indices for validation
-        let tool_indices = helpers::get_tool_indices(tools);
-
         loop {
             // If we're not in a tool call and don't see a start token, return normal text
             if !self.in_tool_call && !self.buffer.contains(self.tool_call_start_token) {
@@ -375,10 +391,16 @@ impl ToolParser for QwenXmlParser {
             if !self.current_tool_name_sent {
                 if let Some(captures) = self.xml_function_pattern.captures(&self.buffer) {
                     if let Some(name_match) = captures.get(1) {
-                        let function_name = name_match.as_str().trim().to_string();
+                        let raw_name = name_match.as_str().trim().to_string();
 
-                        // Validate function name
-                        if tool_indices.contains_key(&function_name) {
+                        // Resolve against declared tools (supporting `functions.` prefix and
+                        // unique namespace suffixes), while still emitting undeclared XML tool
+                        // calls as structured `ToolCallItem`s instead of leaking broken XML
+                        // without `<tool_call>` into user-visible prose.
+                        if !raw_name.is_empty() {
+                            let function_name =
+                                helpers::resolve_declared_tool_name(tools, &raw_name)
+                                    .unwrap_or(raw_name);
                             self.current_function_name.clone_from(&function_name);
                             self.current_tool_name_sent = true;
 
@@ -413,8 +435,6 @@ impl ToolParser for QwenXmlParser {
                                 self.buffer[captures.get(0).map_or(0, |m| m.end())..].to_string();
                             continue;
                         } else {
-                            // Invalid function name, reset state
-                            tracing::warn!("Invalid function name: {}", function_name);
                             self.reset_streaming_state();
                             normal_text.push_str(&self.buffer);
                             self.buffer.clear();
@@ -429,13 +449,28 @@ impl ToolParser for QwenXmlParser {
 
             // Parse parameters (only complete ones)
             if self.current_tool_name_sent {
-                let end_pos = self.buffer.find(self.tool_call_end_token);
-                let parameter_end = end_pos.unwrap_or(self.buffer.len());
+                let explicit_end = self.buffer.find(self.tool_call_end_token).map(|pos| {
+                    (pos, pos + self.tool_call_end_token.len())
+                });
+                let coalesced_end = explicit_end.is_none().then(|| {
+                    let fn_close = self.buffer.find("</function>")?;
+                    let close_end = fn_close + "</function>".len();
+                    let tail = self.buffer[close_end..].trim_start();
+                    if tail.starts_with("<tool_call>") {
+                        Some((close_end, close_end))
+                    } else if tail.starts_with("<function=") {
+                        Some((close_end, close_end))
+                    } else {
+                        None
+                    }
+                }).flatten();
+                let end_bounds = explicit_end.or(coalesced_end);
+                let parameter_end = end_bounds.map_or(self.buffer.len(), |(p, _)| p);
                 let param_calls = self.parse_and_stream_parameters(tools, parameter_end);
                 calls.extend(param_calls);
 
                 // Check if tool call is complete
-                if let Some(end_pos) = end_pos {
+                if let Some((_, consume_end)) = end_bounds {
                     // Parameter fragments leave the root open; braces in values are data.
                     let current_args =
                         &mut self.streamed_args_for_tool[self.current_tool_id as usize];
@@ -447,9 +482,15 @@ impl ToolParser for QwenXmlParser {
                     });
                     current_args.push_str(closing);
 
-                    // Complete the tool call
-                    self.buffer =
-                        self.buffer[end_pos + self.tool_call_end_token.len()..].to_string();
+                    // Complete the tool call; if a bare `<function=...>` followed immediately,
+                    // synthesize `<tool_call>` for the next loop iteration.
+                    let remainder = self.buffer[consume_end..].to_string();
+                    let trimmed_rem = remainder.trim_start();
+                    self.buffer = if trimmed_rem.starts_with("<function=") {
+                        format!("<tool_call>{trimmed_rem}")
+                    } else {
+                        remainder
+                    };
                     self.reset_streaming_state();
                     self.current_tool_id += 1;
                     continue;
@@ -467,6 +508,11 @@ impl ToolParser for QwenXmlParser {
 
     fn has_tool_markers(&self, text: &str) -> bool {
         text.contains(self.tool_call_start_token)
+            || (text.contains("<function=") && text.contains("</function>"))
+    }
+
+    fn take_unstreamed_normal_text(&mut self) -> String {
+        helpers::take_unstreamed_normal_text(&mut self.buffer, self.current_tool_id)
     }
 
     fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {

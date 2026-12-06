@@ -495,7 +495,6 @@ impl ResponseTool {
 /// [`CustomTool`] and [`FunctionTool`] so unrecognized namespace-level keys
 /// are rejected instead of silently swallowed.
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct NamespaceToolDef {
     /// Human-readable description surfaced to the model alongside the group.
     pub description: String,
@@ -530,7 +529,6 @@ pub enum NamespaceTool {
 
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct FunctionTool {
     /// Flatten to match Responses API tool JSON shape.
     #[serde(flatten)]
@@ -542,7 +540,6 @@ pub struct FunctionTool {
 /// Spec: `{ type: "file_search", vector_store_ids, filters?, max_num_results?, ranking_options? }`.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct FileSearchTool {
     /// Vector store IDs to search over.
     pub vector_store_ids: Vec<String>,
@@ -635,7 +632,6 @@ pub enum FileSearchRanker {
 /// `flatten`-style wire shape survives a round-trip.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct CustomTool {
     /// Stable identifier the model uses to address this tool in
     /// `custom_tool_call` items.
@@ -1086,7 +1082,6 @@ pub enum ApplyPatchCallOutputStatus {
 
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct McpTool {
     pub server_url: Option<String>,
     pub authorization: Option<String>,
@@ -1181,7 +1176,6 @@ pub enum McpConnectorId {
 
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, Default, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct WebSearchPreviewTool {
     pub search_context_size: Option<String>,
     pub user_location: Option<Value>,
@@ -1197,7 +1191,6 @@ pub struct WebSearchPreviewTool {
 /// allowlist), `return_token_budget`, and pins `search_context_size` to the spec-listed enum.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, Default, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct WebSearchTool {
     /// Whether the tool may fetch live external sources rather than cached results.
     pub external_web_access: Option<bool>,
@@ -1216,7 +1209,6 @@ pub struct WebSearchTool {
 /// Spec: `filters? { allowed_domains? }`.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, Default, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct WebSearchFilters {
     /// Optional list of domains to restrict search results to.
     pub allowed_domains: Option<Vec<String>>,
@@ -3358,23 +3350,21 @@ impl GenerationRequest for ResponsesRequest {
 /// [`ConversationRef::as_id`].
 pub fn validate_conversation_id(conv: &ConversationRef) -> Result<(), ValidationError> {
     let conv_id = conv.as_id();
-    if !conv_id.starts_with("conv_") {
+    if conv_id.is_empty() {
         let mut error = ValidationError::new("invalid_conversation_id");
-        error.message = Some(std::borrow::Cow::Owned(format!(
-            "Invalid 'conversation': '{conv_id}'. Expected an ID that begins with 'conv_'."
-        )));
+        error.message = Some("Invalid 'conversation': ID cannot be empty.".into());
         return Err(error);
     }
 
-    // Check if the conversation ID contains only valid characters
+    // Accept both standard `conv_*` IDs and proxy/client UUID or session IDs.
     let is_valid = conv_id
         .chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
 
     if !is_valid {
         let mut error = ValidationError::new("invalid_conversation_id");
         error.message = Some(std::borrow::Cow::Owned(format!(
-            "Invalid 'conversation': '{conv_id}'. Expected an ID that contains letters, numbers, underscores, or dashes, but this value contained additional characters."
+            "Invalid 'conversation': '{conv_id}'. Expected an ID containing only alphanumeric characters, '_', '-', '.', or ':'."
         )));
         return Err(error);
     }
@@ -3561,29 +3551,12 @@ fn validate_response_input(input: &ResponseInput) -> Result<(), ValidationError>
 /// Validates individual input items have valid content
 fn validate_input_item(item: &ResponseInputOutputItem) -> Result<(), ValidationError> {
     match item {
-        ResponseInputOutputItem::Message { content, .. } => {
-            if content.is_empty() {
-                let mut e = ValidationError::new("message_content_empty");
-                e.message = Some("Message content cannot be empty".into());
-                return Err(e);
-            }
-        }
-        ResponseInputOutputItem::SimpleInputMessage { content, .. } => match content {
-            StringOrContentParts::String(s) if s.is_empty() => {
-                let mut e = ValidationError::new("message_content_empty");
-                e.message = Some("Message content cannot be empty".into());
-                return Err(e);
-            }
-            StringOrContentParts::Array(parts) if parts.is_empty() => {
-                let mut e = ValidationError::new("message_content_empty");
-                e.message = Some("Message content parts cannot be empty".into());
-                return Err(e);
-            }
-            _ => {}
-        },
-        ResponseInputOutputItem::Reasoning { .. } => {
-            // Reasoning content can be empty - no validation needed
-        }
+        // Assistant turns with only tool calls or compacted empty messages, as well as
+        // custom tool executions producing 0 bytes of stdout, legitimately carry empty
+        // content/output on multi-turn replay.
+        ResponseInputOutputItem::Message { .. } => {}
+        ResponseInputOutputItem::SimpleInputMessage { .. } => {}
+        ResponseInputOutputItem::Reasoning { .. } => {}
         ResponseInputOutputItem::FunctionCallOutput { .. } => {}
         ResponseInputOutputItem::FunctionToolCall { .. } => {}
         ResponseInputOutputItem::McpApprovalRequest { .. } => {}
@@ -3592,24 +3565,8 @@ fn validate_input_item(item: &ResponseInputOutputItem) -> Result<(), ValidationE
         ResponseInputOutputItem::Compaction { .. } => {}
         ResponseInputOutputItem::ComputerCall { .. } => {}
         ResponseInputOutputItem::ComputerCallOutput { .. } => {}
-        // CustomToolCall is model-generated and echoed back on multi-turn
-        // replay; matches the FunctionToolCall arm above with no content
-        // validation so a parameterless custom tool with empty input can
-        // round-trip cleanly.
         ResponseInputOutputItem::CustomToolCall { .. } => {}
-        ResponseInputOutputItem::CustomToolCallOutput { output, .. } => match output {
-            CustomToolCallOutputContent::Text(s) if s.is_empty() => {
-                let mut e = ValidationError::new("custom_tool_call_output_empty");
-                e.message = Some("Custom tool call output cannot be empty".into());
-                return Err(e);
-            }
-            CustomToolCallOutputContent::Parts(parts) if parts.is_empty() => {
-                let mut e = ValidationError::new("custom_tool_call_output_empty");
-                e.message = Some("Custom tool call output parts cannot be empty".into());
-                return Err(e);
-            }
-            _ => {}
-        },
+        ResponseInputOutputItem::CustomToolCallOutput { .. } => {},
         // ShellCall is model-generated and echoed back on multi-turn replay;
         // mirrors FunctionToolCall above with no content validation so a
         // parameterless shell call can round-trip cleanly.

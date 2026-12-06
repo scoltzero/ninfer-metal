@@ -14,9 +14,39 @@ use crate::{
 /// declared type instead of guessing from text (e.g. keep a numeric-looking
 /// `string` as a string). Only scalar `type` is read; unions/nullable schemas
 /// have no single type, so they fall back to the caller's inference.
+/// Resolve a raw model-emitted function name against declared tools:
+/// 1. Exact match (`read_file` == `read_file` or `workspace.read_file` == `workspace.read_file`)
+/// 2. Strip default `"functions."` namespace prefix (`functions.read_file` -> `read_file`)
+/// 3. Unique namespace suffix match (`read_file` -> `workspace.read_file`)
+pub fn resolve_declared_tool_name(tools: &[Tool], raw_name: &str) -> Option<String> {
+    if tools.iter().any(|t| t.function.name == raw_name) {
+        return Some(raw_name.to_string());
+    }
+    if let Some(stripped) = raw_name.strip_prefix("functions.") {
+        if tools.iter().any(|t| t.function.name == stripped) {
+            return Some(stripped.to_string());
+        }
+    }
+    if !raw_name.contains('.') {
+        let mut suffix_matches: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| {
+                let (_, bare) = t.function.name.rsplit_once('.')?;
+                (bare == raw_name).then_some(t.function.name.as_str())
+            })
+            .collect();
+        if suffix_matches.len() == 1 {
+            return suffix_matches.pop().map(str::to_string);
+        }
+    }
+    None
+}
+
 pub fn param_types_for_function(tools: &[Tool], func_name: &str) -> HashMap<String, String> {
     let mut types = HashMap::new();
-    let Some(tool) = tools.iter().find(|t| t.function.name == func_name) else {
+    let canonical = resolve_declared_tool_name(tools, func_name);
+    let lookup_name = canonical.as_deref().unwrap_or(func_name);
+    let Some(tool) = tools.iter().find(|t| t.function.name == lookup_name) else {
         return types;
     };
     if let Some(props) = tool

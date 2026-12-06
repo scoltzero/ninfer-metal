@@ -422,6 +422,15 @@ parse_optional_prompt_lookup(const OrderedJson &body) {
   throw std::invalid_argument("prompt_lookup must be 'off', 'auto', or 'on'");
 }
 
+std::int32_t resolve_model_default_max_tokens(
+    const ModelInstance &target) noexcept {
+  if (target.max_output_tokens > 0) {
+    return std::min(target.max_output_tokens, target.max_context);
+  }
+  return std::min<std::int32_t>(
+      32768, std::max<std::int32_t>(1, target.max_context / 2));
+}
+
 struct MaxNewTokensResolution {
   std::int32_t max_new_tokens = 1;
   bool clamped = false;
@@ -1594,11 +1603,14 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
   bool system_pinned = params.system_pinned;
   bool tools_pinned = params.tools_pinned;
 
+  const std::string_view extra_inst_sv =
+      sv_from_c(params.extra_instructions, params.extra_instructions_len);
   const std::string_view explicit_msgs_sv =
       sv_from_c(params.messages_json, params.messages_json_len);
   if (!explicit_msgs_sv.empty()) {
     normalized_msgs = OrderedJson::parse(explicit_msgs_sv);
-    if (!normalized_msgs.is_array() || normalized_msgs.empty()) {
+    if (!normalized_msgs.is_array() ||
+        (normalized_msgs.empty() && is_ascii_whitespace_only(extra_inst_sv))) {
       throw BridgeHttpError(400, "invalid_request_error", "missing_messages",
                             "messages",
                             "messages must be a non-empty JSON array");
@@ -1611,6 +1623,18 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
       for (std::size_t i = 0; i < params.cache_control_msg_indices_len; ++i) {
         cache_indices.push_back(params.cache_control_msg_indices[i]);
       }
+    }
+    if (!is_ascii_whitespace_only(extra_inst_sv)) {
+      OrderedJson with_inst = OrderedJson::array();
+      with_inst.push_back(OrderedJson{{"role", "system"},
+                                      {"content", std::string(extra_inst_sv)}});
+      for (auto &m : normalized_msgs) {
+        with_inst.push_back(std::move(m));
+      }
+      for (std::size_t &idx : cache_indices) {
+        ++idx;
+      }
+      normalized_msgs = std::move(with_inst);
     }
     normalized_msgs =
         normalize_system_messages_for_template(normalized_msgs, &cache_indices);
@@ -1663,6 +1687,12 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
       } else if (tc_it->value("type", "") == "function" &&
                  tc_it->contains("name") && tc_it->at("name").is_string()) {
         forced_tool_name = tc_it->at("name").get<std::string>();
+      }
+      if (!forced_tool_name.empty()) {
+        const auto ns = tc_it->find("namespace");
+        if (ns != tc_it->end() && ns->is_string() && !ns->get_ref<const std::string &>().empty()) {
+          forced_tool_name = ns->get<std::string>() + "." + forced_tool_name;
+        }
       }
     }
   }
@@ -1802,11 +1832,11 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
   const bool tools_empty = !tools.is_array() || tools.empty();
   const bool structured_or_best_effort =
       params.has_structured_constraint || params.best_effort_json;
-  const std::string_view extra_inst_sv =
-      sv_from_c(params.extra_instructions, params.extra_instructions_len);
+  const std::string_view unmerged_extra_inst =
+      explicit_msgs_sv.empty() ? extra_inst_sv : std::string_view{};
   out.intent = classify_request_intent_prerender(
       caller_explicit_thinking, structured_or_best_effort, stream_flag,
-      tools_empty, normalized_msgs, extra_inst_sv);
+      tools_empty, normalized_msgs, unmerged_extra_inst);
   if (out.intent.suppress_thinking) {
     apply_intent_thinking_suppression(out.intent, thinking_caps, extra_kwargs);
     synthesized_budget.reset();
@@ -1849,7 +1879,7 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
   const std::int32_t fallback_max_tokens =
       params.default_max_tokens > 0
           ? params.default_max_tokens
-          : (params.is_anthropic ? 4096 : 2048);
+          : resolve_model_default_max_tokens(*target);
   const auto max_tok_res = resolve_max_new_tokens(
       body, out.prompt_plan.prompt_tokens->size(), target->max_context,
       fallback_max_tokens, ctx.config.clamp_max_tokens, params.is_anthropic);
@@ -2814,7 +2844,9 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
     const std::int32_t remaining =
         target->max_context - static_cast<std::int32_t>(prompt_span.size());
     const std::int32_t fallback_max =
-        params->default_max_tokens > 0 ? params->default_max_tokens : 2048;
+        params->default_max_tokens > 0
+            ? params->default_max_tokens
+            : resolve_model_default_max_tokens(*target);
     std::int32_t max_new_tokens =
         params->max_new_tokens > 0 ? params->max_new_tokens
                                    : std::min(fallback_max, remaining);

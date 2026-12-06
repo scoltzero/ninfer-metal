@@ -14,7 +14,7 @@ use std::{
 
 use axum::{
     body::{to_bytes, Body},
-    extract::{Path, Request, State},
+    extract::{FromRequest, Path, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::Next,
     response::Response,
@@ -22,10 +22,16 @@ use axum::{
 use bytes::Bytes;
 use futures_util::{stream, StreamExt as _};
 use serde_json::{json, Value};
-use smg::{smg_data_connector::ResponseId, smg_grpc_client::TraceInjector};
+use smg::{
+    openai_protocol::{messages::CreateMessageRequest, responses::ResponsesRequest, validated::ValidatedJson},
+    smg_data_connector::{ConversationId, ListParams, ResponseId, SortOrder},
+    smg_external_router::persistence_utils::item_to_json,
+    smg_grpc_client::TraceInjector,
+};
 use tonic::metadata::{MetadataMap, MetadataValue};
 
 use crate::{
+    compat::{self, qualified_name, responses_tools_to_openai},
     error_json::{anthropic_error_response, json_status_response, openai_error_response},
     ffi::{HeaderPairs, MivChatRequestParams, StreamHandle, StructuredError},
     server::GatewayAppState,
@@ -250,11 +256,9 @@ fn strip_media_for_smg(path: &str, smg_json: &mut Value) -> bool {
     let mut mutated = false;
     let sanitize_parts = |parts: &mut Vec<Value>, mutated: &mut bool| {
         for p in parts.iter_mut() {
-            let keep = matches!(
-                p.get("type").and_then(Value::as_str),
-                None | Some("text" | "input_text" | "output_text" | "thinking" | "redacted_thinking" | "tool_use" | "tool_result")
-            );
-            if !keep {
+            if matches!(p.get("type").and_then(Value::as_str),
+                Some("input_image" | "input_file" | "image_url" | "image" | "input_audio" | "audio_url" | "video" | "video_url" | "document")
+            ) {
                 *p = json!({"type": "text", "text": ""});
                 *mutated = true;
             }
@@ -524,6 +528,37 @@ pub fn miv_error_response(path: &str, err: &StructuredError) -> Response<Body> {
     resp
 }
 
+fn smg_request_body(path: &str, json: &Value) -> (Value, bool) {
+    let mut smg_json = json.clone();
+    let mut smg_changed = false;
+    if let Some(obj) = smg_json.as_object_mut() {
+        // smg validates top_k as -1 (unlimited) or >= 1; MIV also accepts top_k = 0.
+        if obj.get("top_k").and_then(Value::as_i64) == Some(0) {
+            obj.insert("top_k".into(), json!(-1));
+            smg_changed = true;
+        }
+        if path == MESSAGES_PATH && !obj.contains_key("max_tokens") {
+            obj.insert("max_tokens".into(), json!(32768));
+            smg_changed = true;
+        }
+        // Empty `{"thinking": {}}` has no `type` discriminator for smg's tagged enum;
+        // C++ still inspects the untouched `miv_body`.
+        if path == MESSAGES_PATH
+            && obj
+                .get("thinking")
+                .and_then(Value::as_object)
+                .is_some_and(|t| !t.contains_key("type"))
+        {
+            obj.remove("thinking");
+            smg_changed = true;
+        }
+    }
+    if smg_json.is_object() && strip_media_for_smg(path, &mut smg_json) {
+        smg_changed = true;
+    }
+    (smg_json, smg_changed)
+}
+
 /// Wraps the smg data plane: buffers inference bodies, injects MCP tools,
 /// scopes the per-request MIV context, and applies MIV headers / errors.
 pub async fn inference_ctx_layer(
@@ -568,50 +603,27 @@ pub async fn inference_ctx_layer(
     }
     let before = json.get("tools").map(|t| t.as_array().map_or(0, Vec::len));
     merge_mcp_tools(&state, &path, &mut json);
+    match compat::normalize(&path, &mut json) {
+        Ok(normalized) => changed |= normalized,
+        Err(err) => return miv_error_response(&path, &err),
+    }
     let miv_body = if changed || json.get("tools").map(|t| t.as_array().map_or(0, Vec::len)) != before {
         Bytes::from(serde_json::to_vec(&json).unwrap_or_else(|_| raw.to_vec()))
     } else {
         raw
     };
 
-    let mut smg_json = json.clone();
-    let mut smg_changed = false;
-    if let Some(obj) = smg_json.as_object_mut() {
-        // smg validates top_k as -1 (unlimited) or >= 1; MIV also accepts top_k = 0.
-        if obj.get("top_k").and_then(Value::as_i64) == Some(0) {
-            obj.insert("top_k".into(), json!(-1));
-            smg_changed = true;
-        }
-        if path == MESSAGES_PATH && !obj.contains_key("max_tokens") {
-            obj.insert("max_tokens".into(), json!(4096));
-            smg_changed = true;
-        }
-        // Empty `{"thinking": {}}` has no `type` discriminator for smg's tagged enum;
-        // C++ still inspects the untouched `miv_body`.
-        if path == MESSAGES_PATH
-            && obj
-                .get("thinking")
-                .and_then(Value::as_object)
-                .is_some_and(|t| !t.contains_key("type"))
-        {
-            obj.remove("thinking");
-            smg_changed = true;
-        }
-    }
-    let resolved_messages_json = if path == RESPONSES_PATH
-        && json
-            .get("previous_response_id")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    {
-        let prev_id = json.get("previous_response_id").and_then(Value::as_str).unwrap();
-        if let Some((sid, shash)) = state.response_sessions.lock().ok().and_then(|m| m.get(prev_id).cloned()) {
-            if let Ok(hv) = HeaderValue::from_str(&format!("{sid}|{shash}")) {
-                parts.headers.insert("x-miv-inherited-session", hv);
+    let (mut smg_json, mut smg_changed) = smg_request_body(&path, &json);
+    let resolved_messages_json = if path == RESPONSES_PATH {
+        if let Some(prev_id) = json.get("previous_response_id").and_then(Value::as_str) {
+            if let Some((sid, shash)) = state.response_sessions.lock().ok().and_then(|m| m.get(prev_id).cloned()) {
+                if let Ok(hv) = HeaderValue::from_str(&format!("{sid}|{shash}")) {
+                    parts.headers.insert("x-miv-inherited-session", hv);
+                }
             }
         }
-        match resolve_responses_chain_messages(&state, prev_id, json.get("input")).await {
-            Ok(msgs) => Some(msgs),
+        match resolve_responses_history(&state, &json).await {
+            Ok(history) => history,
             Err(err) => return miv_error_response(&path, &err),
         }
     } else {
@@ -629,9 +641,6 @@ pub async fn inference_ctx_layer(
     } else {
         None
     };
-    if smg_json.is_object() && strip_media_for_smg(&path, &mut smg_json) {
-        smg_changed = true;
-    }
     let smg_body = if smg_changed {
         Bytes::from(serde_json::to_vec(&smg_json).unwrap_or_else(|_| miv_body.to_vec()))
     } else {
@@ -726,6 +735,8 @@ pub struct ChatParams {
     pub instructions: Option<String>,
     pub headers: HeaderMap,
     pub has_constraint: bool,
+    pub best_effort_json: bool,
+    pub schema_hint: Option<String>,
 }
 
 impl ChatParams {
@@ -767,6 +778,8 @@ impl ChatParams {
             instructions,
             headers: headers.clone(),
             has_constraint,
+            best_effort_json: false,
+            schema_hint: None,
         })
     }
 
@@ -777,6 +790,7 @@ impl ChatParams {
         let (msgs, msgs_len) = s(&self.messages_json);
         let (tools, tools_len) = s(&self.tools_json);
         let (instr, instr_len) = s(&self.instructions);
+        let (hint, hint_len) = s(&self.schema_hint);
         let p = MivChatRequestParams {
             model_id: ptr::null(),
             model_id_len: 0,
@@ -801,11 +815,11 @@ impl ChatParams {
             is_anthropic: self.path == MESSAGES_PATH,
             // MCP tools were already merged into the body at the edge.
             merge_mcp_tools: false,
-            has_structured_constraint: self.has_constraint,
-            best_effort_json: false,
-            schema_hint: ptr::null(),
-            schema_hint_len: 0,
-            default_max_tokens: if self.path == MESSAGES_PATH { 4096 } else { 0 },
+            has_structured_constraint: self.has_constraint && !self.best_effort_json,
+            best_effort_json: self.best_effort_json,
+            schema_hint: hint,
+            schema_hint_len: hint_len,
+            default_max_tokens: 0,
             is_cancelled: None,
             cancel_ctx: ptr::null(),
         };
@@ -818,7 +832,11 @@ fn text_of_parts(content: &Value) -> Value {
         Value::Array(parts) => Value::String(
             parts
                 .iter()
-                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .filter_map(|p| {
+                    p.get("text")
+                        .or_else(|| p.get("refusal"))
+                        .and_then(Value::as_str)
+                })
                 .collect::<Vec<_>>()
                 .join(""),
         ),
@@ -826,7 +844,37 @@ fn text_of_parts(content: &Value) -> Value {
     }
 }
 
-/// Converts a Responses `input` (string or item list) into chat messages.
+fn decode_smg_reasoning_blob(blob: &str) -> Option<String> {
+    use base64::Engine as _;
+    let payload = blob.strip_prefix("smg-reasoning-v1.")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn extract_reasoning_item_text(it: &Value) -> Option<String> {
+    let mut text = it
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    if text.is_empty() {
+        text = it
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .and_then(decode_smg_reasoning_blob)
+            .unwrap_or_default();
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// Converts a Responses `input` (string or item list) into chat messages,
+/// merging consecutive assistant-side items (`reasoning`, `message`, `function_call`)
+/// into a single assistant turn so Jinja templates receive one coherent turn.
 pub fn responses_input_to_messages(input: &Value) -> Value {
     let Value::Array(items) = input else {
         return json!([{"role": "user", "content": input}]);
@@ -834,53 +882,89 @@ pub fn responses_input_to_messages(input: &Value) -> Value {
     let mut out: Vec<Value> = Vec::with_capacity(items.len());
     for it in items {
         match it.get("type").and_then(Value::as_str) {
-            Some("function_call") => {
+            Some("function_call" | "custom_tool_call") => {
+                let arguments = if it["type"] == "custom_tool_call" {
+                    json!({"input": it["input"]}).to_string()
+                } else {
+                    it["arguments"].as_str().unwrap_or("{}").to_string()
+                };
                 let call = json!({
-                    "id": it.get("call_id").cloned().unwrap_or(Value::Null),
+                    "id": it["call_id"],
                     "type": "function",
-                    "function": {"name": it.get("name"), "arguments": it.get("arguments")},
+                    "function": {"name": qualified_name(it), "arguments": arguments},
                 });
                 match out.last_mut() {
-                    Some(m) if m.get("role").and_then(Value::as_str) == Some("assistant")
-                        && m.get("tool_calls").is_some() =>
-                    {
-                        if let Some(Value::Array(tc)) = m.get_mut("tool_calls") {
-                            tc.push(call);
+                    Some(m) if m.get("role").and_then(Value::as_str) == Some("assistant") => {
+                        if m.get("tool_calls").is_none() {
+                            m["tool_calls"] = json!([]);
                         }
+                        m["tool_calls"].as_array_mut().unwrap().push(call);
                     }
-                    _ => out.push(json!({"role": "assistant", "content": Value::Null, "tool_calls": [call]})),
+                    _ => out.push(json!({
+                        "role": "assistant",
+                        "content": Value::Null,
+                        "tool_calls": [call],
+                    })),
+                }
+                if let Some(output) = it.get("output").filter(|v| !v.is_null()) {
+                    out.push(json!({
+                        "role": "tool",
+                        "tool_call_id": it["call_id"],
+                        "content": text_of_parts(output),
+                    }));
                 }
             }
-            Some("function_call_output") => out.push(json!({
+            Some("function_call_output" | "custom_tool_call_output") => out.push(json!({
                 "role": "tool",
                 "tool_call_id": it.get("call_id"),
                 "content": text_of_parts(it.get("output").unwrap_or(&Value::Null)),
             })),
-            Some("reasoning") => {}
+            Some("reasoning") => {
+                if let Some(r_text) = extract_reasoning_item_text(it) {
+                    match out.last_mut() {
+                        Some(m) if m.get("role").and_then(Value::as_str) == Some("assistant") => {
+                            match m.get_mut("reasoning_content") {
+                                Some(Value::String(existing)) if !existing.is_empty() => {
+                                    existing.push('\n');
+                                    existing.push_str(&r_text);
+                                }
+                                _ => {
+                                    m["reasoning_content"] = Value::String(r_text);
+                                }
+                            }
+                        }
+                        _ => out.push(json!({
+                            "role": "assistant",
+                            "content": Value::Null,
+                            "reasoning_content": r_text,
+                        })),
+                    }
+                }
+            }
             _ => {
                 if let Some(role) = it.get("role").and_then(Value::as_str) {
-                    out.push(json!({"role": role, "content": text_of_parts(it.get("content").unwrap_or(&Value::Null))}));
+                    let content = text_of_parts(it.get("content").unwrap_or(&Value::Null));
+                    if role == "assistant" {
+                        if let Some(m) = out.last_mut().filter(|m| {
+                            m.get("role").and_then(Value::as_str) == Some("assistant")
+                        }) {
+                            match (&m["content"], &content) {
+                                (Value::Null, _) => m["content"] = content,
+                                (Value::String(s), _) if s.is_empty() => m["content"] = content,
+                                (Value::String(a), Value::String(b)) if !b.is_empty() => {
+                                    m["content"] = Value::String(format!("{a}\n{b}"));
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+                    }
+                    out.push(json!({"role": role, "content": content}));
                 }
             }
         }
     }
     Value::Array(out)
-}
-
-fn responses_tools_to_openai(tools: &[Value]) -> Value {
-    Value::Array(
-        tools
-            .iter()
-            .filter(|t| t.get("type").and_then(Value::as_str) == Some("function"))
-            .map(|t| {
-                json!({"type": "function", "function": {
-                    "name": t.get("name"),
-                    "description": t.get("description"),
-                    "parameters": t.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object"})),
-                }})
-            })
-            .collect(),
-    )
 }
 
 async fn resolve_responses_chain_messages(
@@ -933,14 +1017,64 @@ async fn resolve_responses_chain_messages(
             }
         }
     }
-    if let Some(inp) = current_input {
-        match inp {
-            Value::Array(arr) => items.extend(arr.iter().cloned()),
-            Value::Null => {}
-            other => items.push(json!({"role": "user", "content": other})),
-        }
-    }
+    append_current_input(&mut items, current_input);
     Ok(responses_input_to_messages(&Value::Array(items)).to_string())
+}
+
+fn append_current_input(items: &mut Vec<Value>, input: Option<&Value>) {
+    match input {
+        Some(Value::Array(arr)) => items.extend(arr.iter().cloned()),
+        None | Some(Value::Null) => {}
+        Some(other) => items.push(json!({"role": "user", "content": other})),
+    }
+}
+
+async fn resolve_responses_history(state: &GatewayAppState, json: &Value) -> Result<Option<String>, StructuredError> {
+    let input = json.get("input");
+    let prev = json.get("previous_response_id").filter(|v| !v.is_null());
+    let conv = json.get("conversation").filter(|v| !v.is_null());
+    let error = |param: &str, code: &str, msg: &str, status: u16| StructuredError {
+        http_status: status,
+        error_type: if status < 500 { "invalid_request_error" } else { "server_error" }.into(),
+        error_code: code.into(), error_param: param.into(), message: msg.into(), retry_after_1s: false,
+    };
+    if prev.is_some() && conv.is_some() {
+        return Err(error("conversation", "mutually_exclusive_parameters", "Use either conversation or previous_response_id, not both", 400));
+    }
+    if let Some(prev) = prev.and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return resolve_responses_chain_messages(state, prev, input).await.map(Some);
+    }
+    let Some(id) = conv.and_then(|v| v.as_str().or_else(|| v.get("id").and_then(Value::as_str))) else {
+        return Ok(None);
+    };
+    let unavailable = || error("conversation", "conversation_history_unavailable", "Cannot read conversation history", 503);
+    let plane = state.plane().ok_or_else(unavailable)?;
+    let id = ConversationId::from(id);
+    if plane.conversation_storage().get_conversation(&id).await.map_err(|_| unavailable())?.is_none() {
+        return Err(error("conversation", "conversation_not_found", "Conversation not found", 404));
+    }
+    let storage = plane.conversation_item_storage();
+    let mut after = None;
+    let mut stored = Vec::new();
+    loop {
+        let batch = storage.list_items(&id, ListParams { limit: 100, order: SortOrder::Asc, after }).await.map_err(|_| unavailable())?;
+        let more = batch.len() == 100;
+        after = batch.last().map(|item| item.id.0.clone());
+        stored.extend(batch);
+        if !more { break; }
+    }
+    // The in-memory link index ties by ID at one-second resolution. Actual
+    // creation times retain the order of tool calls and results in a turn.
+    stored.sort_by_key(|item| item.created_at);
+    let mut items: Vec<Value> = stored.iter().map(|item| {
+        let mut wire = item_to_json(item);
+        if let Some(namespace) = item.content.get("namespace") {
+            wire["namespace"] = namespace.clone();
+        }
+        wire
+    }).collect();
+    append_current_input(&mut items, input);
+    Ok(Some(responses_input_to_messages(&Value::Array(items)).to_string()))
 }
 
 /// `POST /v1/messages/count_tokens` and `POST /v1/responses/input_tokens`:
@@ -958,36 +1092,43 @@ pub async fn handle_count_tokens(State(state): State<Arc<GatewayAppState>>, req:
             return miv_error_response(&path, &err);
         }
     }
-    let before = json.get("tools").map(|t| t.as_array().map_or(0, Vec::len));
-    merge_mcp_tools(&state, gen_path, &mut json);
-    let body = if json.get("tools").map(|t| t.as_array().map_or(0, Vec::len)) != before {
-        Bytes::from(serde_json::to_vec(&json).unwrap_or_default())
-    } else {
-        raw
-    };
-    let has_constraint = crate::scheduler::request_json_schema(gen_path, &json).is_some();
-    let params = if gen_path == RESPONSES_PATH
-        && json.get("previous_response_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
-    {
-        let prev_id = json.get("previous_response_id").and_then(Value::as_str).unwrap();
-        let msgs_json = match resolve_responses_chain_messages(&state, prev_id, json.get("input")).await {
-            Ok(m) => m,
+    let mut changed = false;
+    if let Some(obj) = json.as_object_mut() {
+        let requested = obj.get("model").and_then(Value::as_str).unwrap_or("");
+        match state.bridge.resolve_model(requested, gen_path, &parts.headers) {
+            Ok(id) if id != requested => { obj.insert("model".into(), Value::String(id)); changed = true; }
+            Ok(_) => {}
             Err(err) => return miv_error_response(&path, &err),
-        };
-        ChatParams {
-            path: RESPONSES_PATH,
-            body: body.clone(),
-            messages_json: Some(msgs_json),
-            tools_json: json.get("tools").and_then(Value::as_array).map(|t| responses_tools_to_openai(t).to_string()),
-            instructions: json.get("instructions").and_then(Value::as_str).map(str::to_string),
-            headers: parts.headers.clone(),
-            has_constraint,
         }
+    }
+    let before = json.get("tools").and_then(Value::as_array).map(Vec::len);
+    merge_mcp_tools(&state, gen_path, &mut json);
+    changed |= json.get("tools").and_then(Value::as_array).map(Vec::len) != before;
+    match compat::normalize(gen_path, &mut json) {
+        Ok(normalized) => changed |= normalized,
+        Err(err) => return miv_error_response(&path, &err),
+    }
+    let body = if changed { Bytes::from(json.to_string()) } else { raw };
+    let (smg_json, smg_changed) = smg_request_body(gen_path, &json);
+    let mut validation_request = Request::new(if smg_changed { Body::from(smg_json.to_string()) } else { Body::from(body.clone()) });
+    if let Some(content_type) = parts.headers.get(header::CONTENT_TYPE) {
+        validation_request.headers_mut().insert(header::CONTENT_TYPE, content_type.clone());
+    }
+    let validated = if gen_path == RESPONSES_PATH {
+        ValidatedJson::<ResponsesRequest>::from_request(validation_request, &()).await.map(|_| ())
     } else {
-        let Some(p) = ChatParams::from_request(gen_path, &parts.headers, &body, &json, has_constraint, None) else {
-            return openai_error_response(StatusCode::BAD_REQUEST, "input is required", "invalid_request_error", Some("missing_input"), Some("input"));
-        };
-        p
+        ValidatedJson::<CreateMessageRequest>::from_request(validation_request, &()).await.map(|_| ())
+    };
+    if let Err(response) = validated { return response; }
+    let history = if gen_path == RESPONSES_PATH {
+        match resolve_responses_history(&state, &json).await {
+            Ok(history) => history,
+            Err(err) => return miv_error_response(&path, &err),
+        }
+    } else { None };
+    let has_constraint = crate::scheduler::request_json_schema(gen_path, &json).is_some();
+    let Some(params) = ChatParams::from_request(gen_path, &parts.headers, &body, &json, has_constraint, history.as_deref()) else {
+        return openai_error_response(StatusCode::BAD_REQUEST, "input is required", "invalid_request_error", Some("missing_input"), Some("input"));
     };
     let st = state.clone();
     let res = tokio::task::spawn_blocking(move || params.with_c(|p| st.bridge.prepare_chat_only(p))).await;
@@ -1105,5 +1246,57 @@ mod tests {
         assert_eq!(body["input"][3], original["input"][3]);
         assert!(!strip_media_for_smg(RESPONSES_PATH, &mut body));
         assert!(serde_json::from_value::<ResponsesRequest>(body).is_ok());
+    }
+
+    #[test]
+    fn responses_input_merges_reasoning_message_and_tool_calls_and_accepts_extra_tool_fields() {
+        use base64::Engine as _;
+        use validator::Validate as _;
+
+        let blob = format!(
+            "smg-reasoning-v1.{}",
+            base64::engine::general_purpose::STANDARD.encode("encrypted step")
+        );
+        let input = json!([
+            {"type": "message", "role": "user", "content": "Inspect C:\\codex\\unraid_strings.txt"},
+            {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "Plan step 1"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking file:"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "read_file", "namespace": "workspace", "arguments": "{\"path\":\"C:\\\\codex\\\\unraid_strings.txt\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": ""},
+            {"type": "reasoning", "summary": [], "content": [], "encrypted_content": blob},
+            {"type": "message", "role": "assistant", "content": ""}
+        ]);
+        let msgs = responses_input_to_messages(&input);
+        let arr = msgs.as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[1]["role"], "assistant");
+        assert_eq!(arr[1]["reasoning_content"], "Plan step 1");
+        assert_eq!(arr[1]["content"], "Checking file:");
+        assert_eq!(arr[1]["tool_calls"][0]["function"]["name"], "workspace.read_file");
+        assert_eq!(arr[2]["role"], "tool");
+        assert_eq!(arr[3]["role"], "assistant");
+        assert_eq!(arr[3]["reasoning_content"], "encrypted step");
+
+        // Verify relaxed ResponsesRequest accepts extra tool fields (`defer_loading`),
+        // empty assistant/custom_tool_call_output items, and non-`conv_` conversation IDs.
+        let lenient_req = json!({
+            "model": "Qwen3.8-27B",
+            "conversation": "eb430b2c-1234-4567-89ab-cdef01234567",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "exec_command",
+                    "defer_loading": false,
+                    "cache_control": {"type": "ephemeral"},
+                    "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+                }
+            ],
+            "input": [
+                {"role": "assistant", "content": ""},
+                {"type": "custom_tool_call_output", "call_id": "c1", "output": ""}
+            ]
+        });
+        let parsed: ResponsesRequest = serde_json::from_value(lenient_req).expect("lenient deserialize");
+        assert!(parsed.validate().is_ok());
     }
 }

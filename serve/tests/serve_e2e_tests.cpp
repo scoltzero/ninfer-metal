@@ -7436,6 +7436,11 @@ void test_thinking_capabilities_and_reasoning_effort_e2e() {
 
 void test_responses_context_media_and_models_e2e() {
   auto assets = build_synthetic_assets();
+  // This fixture must render tool definitions, not just accept them.
+  assets.chat_template = std::make_shared<ChatTemplate>(ChatTemplate::from_source(
+      "{%- if tools is defined %}{%- for t in tools %}{{ t.function.name }}"
+      "{%- endfor %}{%- endif %}" + assets.template_source,
+      "responses_compat_fixture", assets.chat_template->metadata()));
   auto backend = std::make_shared<RecordingServeBackend>();
   auto router = std::make_shared<EngineRouter>(backend, assets.eos_ids);
 
@@ -7520,6 +7525,61 @@ void test_responses_context_media_and_models_e2e() {
       auto g_gone = client.Get("/v1/responses/" + id1);
       check(g_gone && g_gone->status == 404,
             "deleted response must return 404");
+    }
+
+    // Count and generation must see the same compatibility projection.
+    {
+      const auto post = [&](const char *path, const Json &body) {
+        auto r = client.Post(path, body.dump(), "application/json");
+        check(r && r->status == 200, std::string(path) + " failed: " +
+              (r ? std::to_string(r->status) + " " + r->body : "no response"));
+        return Json::parse(r->body);
+      };
+      const auto pred_count = [&](const Json &body) {
+        return post("/v1/responses/input_tokens", body).at("input_tokens").get<int>();
+      };
+      const auto actual_count = [&](const Json &body) {
+        return post("/v1/responses", body).at("usage").at("input_tokens").get<int>();
+      };
+      const Json base = {{"model", "qwen-protocol-e2e"}, {"input", "hi"},
+                         {"max_output_tokens", 2}, {"tools", Json::array()},
+                         {"tool_choice", "auto"}, {"store", false}};
+      const int baseline = pred_count(base);
+      check(baseline == actual_count(base), "auto with no tools must count and generate equally");
+      const Json fn = {{"type", "function"}, {"name", "echo"},
+                       {"parameters", {{"type", "object"}}}};
+      const Json namespaced = {{"type", "namespace"}, {"name", "qa"},
+                               {"description", "fixture"}, {"tools", Json::array({fn})}};
+      auto inline_tools = base;
+      inline_tools["input"] = Json::array({
+          {{"role", "user"}, {"content", "hi"}},
+          {{"type", "additional_tools"}, {"tools", Json::array({namespaced})}},
+      });
+      const int with_tool = pred_count(inline_tools);
+      check(with_tool > baseline && with_tool == actual_count(inline_tools),
+            "inline namespace tool schema must appear in both prompts");
+
+      auto bad = base;
+      bad["input"] = Json::array({{{"type", "unrecognized_gateway_fixture"}}});
+      for (const char *path : {"/v1/responses", "/v1/responses/input_tokens"}) {
+        const auto r = client.Post(path, bad.dump(), "application/json");
+        check(r && r->status == 400, "unknown Responses items must fail both routes");
+      }
+
+      const auto conversation = post("/v1/conversations", Json::object()).at("id");
+      auto first = base;
+      first["conversation"] = conversation;
+      first["input"] = "remember this history";
+      first["store"] = true;
+      const auto first_id = post("/v1/responses", first).at("id");
+      auto continuation = base;
+      continuation["conversation"] = {{"id", conversation}};
+      auto previous = base;
+      previous["previous_response_id"] = first_id;
+      const int stateful_count = pred_count(continuation);
+      check(stateful_count > baseline && stateful_count == actual_count(continuation) &&
+                stateful_count == actual_count(previous),
+            "conversation and previous_response_id must replay equivalent history");
     }
 
     // 3) Context clamping (X-MIV-Clamped-Max-Tokens) & context_length_exceeded
@@ -8839,6 +8899,171 @@ void test_subagent_turn_supersede_and_responses_cancel_e2e() {
   cleanup();
 }
 
+void test_codex_claude_high_compat_e2e() {
+  auto assets = build_synthetic_assets();
+  auto backend = std::make_shared<RecordingServeBackend>();
+  auto router = std::make_shared<EngineRouter>(backend, assets.eos_ids);
+
+  ServeConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.model_id = "qwen-compat-e2e";
+  config.max_concurrency = 4;
+  config.max_context = 65536;
+  check(config.strict_json_schema_policy == StrictJsonSchemaPolicy::BestEffort,
+        "default strict_json_schema_policy must be BestEffort");
+
+  ServeHttpServer server(config, router, assets.tokenizer, assets.chat_template);
+  const int port = server.bind();
+  check(port > 0, "compat E2E server bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) server_thread.join();
+    router->stop();
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // 1) Omitted max_output_tokens / max_tokens defaults to min(32768, max_context/2)
+    //    instead of silently truncating at 2048 or 4096, and `instructions` reaches the prompt.
+    {
+      Json resp_req = {
+          {"model", "qwen-compat-e2e"},
+          {"instructions", "WINDOWS_SHELL_SYSTEM_RULE_MARKER"},
+          {"input", "analyze binary"},
+          {"store", false},
+      };
+      auto cnt = client.Post("/v1/responses/input_tokens", resp_req.dump(),
+                             "application/json");
+      auto r = client.Post("/v1/responses", resp_req.dump(), "application/json");
+      check(cnt && cnt->status == 200 && r && r->status == 200,
+            "/v1/responses with instructions failed");
+      const int pred_toks = Json::parse(cnt->body).at("input_tokens").get<int>();
+      const int actual_toks =
+          Json::parse(r->body).at("usage").at("input_tokens").get<int>();
+      check(pred_toks == actual_toks,
+            "/v1/responses instructions token count mismatch");
+
+      const auto recs = backend->recorded();
+      check(!recs.empty(), "expected recorded submit for /v1/responses");
+      check(recs.back().max_new_tokens == 32768,
+            "omitted max_output_tokens on 64K model must resolve to 32768, got " +
+                std::to_string(recs.back().max_new_tokens));
+      const std::string decoded_prompt =
+          assets.tokenizer->decode(recs.back().prompt_tokens, false);
+      check(decoded_prompt.find("WINDOWS_SHELL_SYSTEM_RULE_MARKER") !=
+                std::string::npos,
+            "/v1/responses instructions must be rendered into model prompt: " +
+                decoded_prompt);
+
+      Json anth_req = {
+          {"model", "qwen-compat-e2e"},
+          {"messages", {{{"role", "user"}, {"content", "hello claude"}}}},
+      };
+      auto ra = client.Post("/v1/messages", anth_req.dump(), "application/json");
+      check(ra && ra->status == 200, "/v1/messages with omitted max_tokens failed");
+      check(backend->recorded().back().max_new_tokens == 32768,
+            "omitted max_tokens on /v1/messages must resolve to 32768");
+    }
+
+    // 2) Compaction / CC Switch proxy `tool_choice` without `tools`, extra tool fields,
+    //    empty assistant/tool content, and shell/patch/compaction history.
+    {
+      for (const Json &tc : std::vector<Json>{
+               "required",
+               Json{{"type", "auto"}},
+               Json{{"type", "any"}},
+               Json{{"type", "function"}, {"name", "exec_command"}},
+           }) {
+        Json compact_req = {
+            {"model", "qwen-compat-e2e"},
+            {"input", "compact conversation"},
+            {"tools", Json::array()},
+            {"tool_choice", tc},
+            {"max_output_tokens", 8},
+            {"store", false},
+        };
+        auto rc = client.Post("/v1/responses", compact_req.dump(),
+                              "application/json");
+        check(rc && rc->status == 200,
+              "tool_choice without tools must not 400 during compaction: " +
+                  (rc ? std::to_string(rc->status) + " " + rc->body : "null"));
+      }
+
+      Json rich_history = {
+          {"model", "qwen-compat-e2e"},
+          {"conversation", "non-conv-uuid-1234"},
+          {"store", false},
+          {"max_output_tokens", 8},
+          {"tools",
+           Json::array({{{"type", "function"},
+                         {"name", "exec_command"},
+                         {"defer_loading", false},
+                         {"parameters", {{"type", "object"}}}}})},
+          {"tool_choice", {{"type", "function"}, {"name", "stale_deleted_tool"}}},
+          {"input",
+           Json::array({
+               {{"type", "compaction"}, {"summary", "Prior analysis summary"}},
+               {{"role", "assistant"}, {"content", ""}},
+               {{"type", "shell_call"},
+                {"call_id", "sh_1"},
+                {"action", {{"commands", Json::array({"dir"})}}}},
+               {{"type", "shell_call_output"},
+                {"call_id", "sh_1"},
+                {"output",
+                 Json::array({{{"stdout", "ok"},
+                               {"stderr", ""},
+                               {"outcome", {{"type", "exit"}, {"exit_code", 0}}}}})}},
+               {{"type", "custom_tool_call_output"},
+                {"call_id", "cust_1"},
+                {"output", ""}},
+               {{"role", "user"}, {"content", "continue"}},
+           })},
+      };
+      // Remove `conversation` lookup 404 by testing validation via `/v1/responses` without store lookup.
+      rich_history.erase("conversation");
+      auto rr = client.Post("/v1/responses", rich_history.dump(), "application/json");
+      check(rr && rr->status == 200,
+            "Codex rich history + stale tool_choice + defer_loading must return 200: " +
+                (rr ? std::to_string(rr->status) + " " + rr->body : "null"));
+    }
+
+    // 3) Complex JSON Schema unsupported by llguidance falls back to best_effort_unconstrained.
+    {
+      Json fallback_so = {
+          {"model", "qwen-compat-e2e"},
+          {"max_tokens", 16},
+          {"messages", {{{"role", "user"}, {"content", "emit json"}}}},
+          {"response_format",
+           {{"type", "json_schema"},
+            {"json_schema",
+             {{"name", "lookahead_schema"},
+              {"strict", true},
+              {"schema",
+               {{"type", "object"},
+                {"properties",
+                 {{"code", {{"type", "string"}, {"pattern", "(?=foo)foo"}}}}},
+                {"required", Json::array({"code"})}}}}}}},
+      };
+      auto rf = client.Post("/v1/chat/completions", fallback_so.dump(),
+                            "application/json");
+      check(rf && rf->status == 200 &&
+                rf->get_header_value("X-MIV-Structured-Output-Mode") ==
+                    "best_effort_unconstrained",
+            "unsupported regex lookahead schema must degrade gracefully to "
+            "best_effort_unconstrained: " +
+                (rf ? std::to_string(rf->status) + " " + rf->body : "null"));
+    }
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -8917,6 +9142,11 @@ int main(int argc, char **argv) {
     test_mivr14_mivr15_mivr16_p2_fixes();
     std::cout << "[serve_e2e] PASS: MIVR-14/15/16 padding output tokens, "
                  "SSE Keep-Alive connection reuse & bare trailing <tool_call>\n";
+
+    test_codex_claude_high_compat_e2e();
+    std::cout << "[serve_e2e] PASS: Codex App & Claude Code high-compatibility "
+                 "(32768 default max_output_tokens, instructions injection, "
+                 "lenient tool_choice/history & best_effort JSON schema fallback)\n";
 
     const std::filesystem::path opt_mock_bin =
         (argc > 2 && std::string_view(argv[2]).size() > 0)

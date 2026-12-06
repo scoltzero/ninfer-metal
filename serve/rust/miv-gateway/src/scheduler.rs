@@ -129,6 +129,7 @@ impl MivScheduler {
         sp: &pb::SamplingParams,
         ctx: Option<&ReqCtx>,
         has_constraint: bool,
+        best_effort_json: bool,
         grammar: Option<&crate::ffi::MivGrammarCallbacks>,
     ) -> Result<(PreparedSubmit, StreamHandle), StructuredError> {
         let empty = Value::Null;
@@ -180,8 +181,9 @@ impl MivScheduler {
             reasoning_effort: std::ptr::null(),
             reasoning_effort_len: 0,
             has_tools_or_structured: has_constraint
+                || best_effort_json
                 || json.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty()),
-            best_effort_json: false,
+            best_effort_json,
             stream: req.stream,
             checkpoints: std::ptr::null(),
             checkpoints_len: 0,
@@ -333,6 +335,11 @@ impl SglangScheduler for MivScheduler {
                 .map(Constraint::JsonSchema)
         });
 
+        let schema_hint = match &constraint {
+            Some(Constraint::JsonSchema(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let mut best_effort_json = false;
         let think_init = Arc::new(AtomicU8::new(0));
         let grammar = match &constraint {
             None => None,
@@ -350,25 +357,40 @@ impl SglangScheduler for MivScheduler {
                 match built {
                     Ok(g) => Some(g.into_callbacks()),
                     Err(msg) => {
-                        if let Some(c) = &ctx {
-                            if let Ok(mut e) = c.error.lock() {
-                                *e = Some(StructuredError {
-                                    http_status: 400,
-                                    error_type: "invalid_request_error".into(),
-                                    error_code: "invalid_response_format".into(),
-                                    error_param: "response_format".into(),
-                                    message: msg.clone(),
-                                    retry_after_1s: false,
-                                });
+                        let reject_policy =
+                            state.bridge.server_config().strict_json_schema_policy == "reject";
+                        if !reject_policy {
+                            best_effort_json = true;
+                            if let Some(c) = &ctx {
+                                if let Ok(mut h) = c.resp_headers.lock() {
+                                    h.push((
+                                        "x-miv-structured-output-mode",
+                                        "best_effort_unconstrained".to_string(),
+                                    ));
+                                }
                             }
+                            None
+                        } else {
+                            if let Some(c) = &ctx {
+                                if let Ok(mut e) = c.error.lock() {
+                                    *e = Some(StructuredError {
+                                        http_status: 400,
+                                        error_type: "invalid_request_error".into(),
+                                        error_code: "invalid_response_format".into(),
+                                        error_param: "response_format".into(),
+                                        message: msg.clone(),
+                                        retry_after_1s: false,
+                                    });
+                                }
+                            }
+                            return Err(Status::invalid_argument(msg));
                         }
-                        return Err(Status::invalid_argument(msg));
                     }
                 }
             }
         };
 
-        let chat = ctx.as_ref().and_then(|c| {
+        let mut chat = ctx.as_ref().and_then(|c| {
             ChatParams::from_request(
                 &c.path,
                 &c.headers,
@@ -378,17 +400,21 @@ impl SglangScheduler for MivScheduler {
                 c.resolved_messages_json.as_deref(),
             )
         });
+        if let Some(p) = &mut chat {
+            p.best_effort_json = best_effort_json;
+            p.schema_hint = schema_hint;
+        }
         let st = state.clone();
         let sched_model = self.model_id.clone();
         let ctx2 = ctx.clone();
         let req2 = req.clone();
-        let has_constraint = constraint.is_some();
+        let has_constraint = constraint.is_some() && !best_effort_json;
         let has_chat = chat.is_some();
         let submitted = tokio::task::spawn_blocking(move || {
             let me = MivScheduler { model_id: sched_model.clone(), state: Arc::downgrade(&st) };
             let res = match &chat {
                 Some(p) => p.with_c(|c| st.bridge.submit_chat(c, grammar.as_ref())),
-                None => me.submit_tokens(&st, &req2, &sp, ctx2.as_deref(), has_constraint, grammar.as_ref()),
+                None => me.submit_tokens(&st, &req2, &sp, ctx2.as_deref(), has_constraint, best_effort_json, grammar.as_ref()),
             };
             res.map(|(prep, h)| {
                 let prefix_ids: Vec<u32> = if has_chat && prep.prompt_opens_think != req2.require_reasoning {
@@ -571,14 +597,17 @@ impl MivQwenToolParser {
     }
 
     fn trailing_marker_prefix_len(s: &str) -> usize {
-        const MARKER: &str = "<tool_call>";
-        let max_k = (MARKER.len() - 1).min(s.len());
-        for k in (1..=max_k).rev() {
-            if s.is_char_boundary(s.len() - k) && s[s.len() - k..] == MARKER[..k] {
-                return k;
+        let mut best = 0;
+        for marker in ["<tool_call>", "<function="] {
+            let max_k = (marker.len() - 1).min(s.len());
+            for k in (1..=max_k).rev() {
+                if s.is_char_boundary(s.len() - k) && s[s.len() - k..] == marker[..k] {
+                    best = best.max(k);
+                    break;
+                }
             }
         }
-        0
+        best
     }
 }
 
@@ -615,7 +644,9 @@ impl ToolParser for MivQwenToolParser {
             QwenToolDialect::Undecided => {}
         }
         self.pending.push_str(chunk);
-        if let Some(pos) = self.pending.find("<tool_call>") {
+        let tc_pos = self.pending.find("<tool_call>");
+        let fn_pos = self.pending.find("<function=");
+        if let Some(pos) = tc_pos.filter(|&p| fn_pos.is_none_or(|fp| p <= fp)) {
             let after = self.pending[pos + "<tool_call>".len()..].trim_start();
             if after.is_empty() {
                 let normal = self.pending[..pos].to_string();
@@ -633,6 +664,32 @@ impl ToolParser for MivQwenToolParser {
                 QwenToolDialect::Json => self.json.parse_incremental(&buf, tools).await,
                 QwenToolDialect::Undecided => unreachable!(),
             };
+        }
+        if let Some(pos) = fn_pos {
+            let after = &self.pending[pos + "<function=".len()..];
+            if let Some(gt) = after.find('>') {
+                let raw_name = after[..gt].trim();
+                let valid_ident = !raw_name.is_empty()
+                    && raw_name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
+                if valid_ident {
+                    let prefix_normal = self.pending[..pos].to_string();
+                    let rest = self.pending[pos..].to_string();
+                    self.pending.clear();
+                    self.dialect = QwenToolDialect::Xml;
+                    let synthesized = format!("<tool_call>{rest}");
+                    let mut res = self.xml.parse_incremental(&synthesized, tools).await?;
+                    if !prefix_normal.is_empty() {
+                        res.normal_text = format!("{prefix_normal}{}", res.normal_text);
+                    }
+                    return Ok(res);
+                }
+            } else if after.len() < 128 && !after.contains('\n') {
+                let normal = self.pending[..pos].to_string();
+                self.pending.drain(..pos);
+                return Ok(StreamingParseResult { normal_text: normal, calls: vec![] });
+            }
         }
         let hold = Self::trailing_marker_prefix_len(&self.pending);
         let emit_len = self.pending.len() - hold;
@@ -843,6 +900,14 @@ impl SmgPlane {
         &self.ctx.response_storage
     }
 
+    pub fn conversation_storage(&self) -> &dyn smg::smg_data_connector::ConversationStorage {
+        self.ctx.conversation_storage.as_ref()
+    }
+
+    pub fn conversation_item_storage(&self) -> &dyn smg::smg_data_connector::ConversationItemStorage {
+        self.ctx.conversation_item_storage.as_ref()
+    }
+
     /// Builds the smg app (must run inside the Tokio runtime).
     pub async fn build() -> Result<(Arc<Self>, axum::Router), String> {
         let rc = RouterConfig::builder()
@@ -967,5 +1032,86 @@ impl SmgPlane {
         self.ctx.policy_registry.on_worker_added(&meta.id, None);
         worker.set_completion_sink(Some(self.ctx.policy_registry.completion_sink()));
         Ok(Registered { url, tokenizer_id, server })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smg::openai_protocol::common::Function;
+
+    fn make_tool(name: &str) -> Tool {
+        Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: name.to_string(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}}
+                }),
+                strict: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn qwen_xml_parser_handles_undeclared_namespaced_and_bare_windows_tool_calls() {
+        // 1. Screenshot 1 exact reproduction: model emits `<tool_call><function=read_file>...`
+        // while Windows Codex only declared `exec_command`. Must NOT strip `<tool_call>` and leak XML!
+        let only_exec = vec![make_tool("exec_command")];
+        let mut parser = MivQwenToolParser::new();
+        let chunks = [
+            "REA CLI ready:\n<tool_",
+            "call>\n<function=read_file>\n<parameter=path>\nC:\\codex\\unraid_strings.txt\n</parameter>\n</function>\n</tool_call>",
+        ];
+        let mut normal = String::new();
+        let mut call_name = None;
+        let mut args = String::new();
+        for ch in chunks {
+            let r = parser.parse_incremental(ch, &only_exec).await.unwrap();
+            normal.push_str(&r.normal_text);
+            for c in r.calls {
+                if c.name.is_some() {
+                    call_name = c.name;
+                }
+                args.push_str(&c.parameters);
+            }
+        }
+        normal.push_str(&parser.take_unstreamed_normal_text());
+        assert_eq!(normal, "REA CLI ready:\n");
+        assert_eq!(call_name.as_deref(), Some("read_file"));
+        let parsed_args: Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(parsed_args["path"], r"C:\codex\unraid_strings.txt");
+
+        // 2. Namespaced tool (`workspace.read_file`) matched by bare `<function=read_file>`
+        let namespaced = vec![make_tool("workspace.read_file")];
+        let mut parser2 = MivQwenToolParser::new();
+        let r2 = parser2
+            .parse_incremental(
+                "<tool_call>\n<function=read_file>\n<parameter=path>C:\\codex\\unraid_strings.txt</parameter>\n</function>\n</tool_call>",
+                &namespaced,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.calls[0].name.as_deref(), Some("workspace.read_file"));
+
+        // 3. Bare `<function=read_file>...</function>\n</tool_call>` without `<tool_call>` (heretic fine-tune)
+        let mut parser3 = MivQwenToolParser::new();
+        let bare = "<function=read_file>\n<parameter=path>\nC:\\codex\\unraid_strings.txt\n</parameter>\n</function>\n</tool_call>";
+        let r3 = parser3.parse_incremental(bare, &only_exec).await.unwrap();
+        assert!(r3.normal_text.is_empty());
+        assert_eq!(r3.calls[0].name.as_deref(), Some("read_file"));
+        let args3: String = r3.calls.iter().map(|c| c.parameters.as_str()).collect();
+        let v3: Value = serde_json::from_str(&args3).unwrap();
+        assert_eq!(v3["path"], r"C:\codex\unraid_strings.txt");
+
+        let (norm_complete, complete_calls) = parser3
+            .parse_complete_with_tools(bare, &only_exec)
+            .await
+            .unwrap();
+        assert!(norm_complete.is_empty());
+        assert_eq!(complete_calls.len(), 1);
+        assert_eq!(complete_calls[0].function.name, "read_file");
     }
 }

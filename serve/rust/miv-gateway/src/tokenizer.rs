@@ -82,13 +82,18 @@ impl BridgeTokenizer {
                 pieces.resize(id + 1, Vec::new());
                 special.resize(id + 1, false);
             }
+            let mut is_special = t.special;
             if let Ok(s) = std::str::from_utf8(&bytes) {
                 by_text.entry(s.to_string()).or_insert(t.id);
-                if t.special {
+                if matches!(s, "<think>" | "</think>" | "<tool_call>" | "</tool_call>") {
+                    // Structural reasoning/tool markers must survive `skip_special_tokens = true`
+                    // during incremental decoding even when `tokenizer.json` marks them special.
+                    is_special = false;
+                } else if t.special {
                     additional.push(s.to_string());
                 }
             }
-            special[id] = t.special;
+            special[id] = is_special;
             pieces[id] = bytes;
         }
 
