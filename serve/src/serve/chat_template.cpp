@@ -264,14 +264,75 @@ std::string normalize_legacy_preserve_thinking(std::string source) {
       "(preserve_thinking or loop.index0 > ns.last_query_index)");
 }
 
-bool prompt_ends_with_open_think(std::string_view prompt) noexcept {
+bool prompt_ends_with_open_think(std::string_view prompt,
+                                 bool continuation = false) noexcept {
   // Trim trailing horizontal/vertical newlines after checking the tag.
   std::string_view trimmed = prompt;
   while (!trimmed.empty() &&
          (trimmed.back() == '\n' || trimmed.back() == '\r')) {
     trimmed.remove_suffix(1);
   }
-  return trimmed.ends_with("<think>");
+  if (trimmed.ends_with("<think>")) {
+    return true;
+  }
+  if (continuation) {
+    const std::size_t last_asst = trimmed.rfind("<|im_start|>assistant");
+    const std::string_view scope =
+        last_asst == std::string_view::npos ? trimmed
+                                            : trimmed.substr(last_asst);
+    const std::size_t open_pos = scope.rfind("<think>");
+    if (open_pos != std::string_view::npos) {
+      const std::size_t close_pos = scope.rfind("</think>");
+      return close_pos == std::string_view::npos || close_pos < open_pos;
+    }
+  }
+  return false;
+}
+
+void strip_trailing_turn_close_for_continuation(
+    std::string &text, std::vector<ByteSpan> &literal_spans,
+    std::string_view eos_token) {
+  std::size_t end_no_nl = text.size();
+  while (end_no_nl > 0U &&
+         (text[end_no_nl - 1U] == '\n' || text[end_no_nl - 1U] == '\r')) {
+    --end_no_nl;
+  }
+  if (end_no_nl == 0U) {
+    return;
+  }
+  auto try_strip = [&](std::string_view suffix) -> bool {
+    if (suffix.empty() || end_no_nl < suffix.size()) {
+      return false;
+    }
+    const std::size_t start = end_no_nl - suffix.size();
+    if (std::string_view(text).substr(start, suffix.size()) != suffix) {
+      return false;
+    }
+    if (overlaps(literal_spans, start, end_no_nl)) {
+      return false;
+    }
+    text.resize(start);
+    while (!literal_spans.empty() && literal_spans.back().begin >= start) {
+      literal_spans.pop_back();
+    }
+    if (!literal_spans.empty() && literal_spans.back().end > start) {
+      literal_spans.back().end = start;
+    }
+    return true;
+  };
+  if (try_strip("<|im_end|>")) {
+    return;
+  }
+  if (!eos_token.empty() && try_strip(eos_token)) {
+    return;
+  }
+  for (const std::string_view cand :
+       {"<|eot_id|>", "<end_of_turn>", "<|end|>", "<｜end▁of▁sentence｜>",
+        "<|return|>", "</s>", "<|endoftext|>"}) {
+    if (try_strip(cand)) {
+      return;
+    }
+  }
 }
 
 std::string to_lower_trimmed_ascii(std::string_view sv) {
@@ -377,11 +438,20 @@ parse_reasoning_effort_capabilities(const std::string &source) {
 void detect_template_capabilities(ChatTemplateMetadata &metadata,
                                   const ChatTemplate &chat_template,
                                   const std::string &source) {
+  metadata.template_source = source;
   auto &caps = metadata.thinking;
   caps.reasoning_effort = parse_reasoning_effort_capabilities(source);
   caps.supported = false;
   caps.default_enabled = false;
   metadata.uses_qwen_xml_tools = source.find("<function=") != std::string::npos;
+  metadata.uses_native_reasoning_content =
+      source.find("reasoning_content") != std::string::npos;
+  static const std::regex kToolRoleRe(
+      R"((?:role\s*(?:==|!=|in)\s*[^\n%]*['"]tool['"]|['"]tool['"]\s*==\s*[A-Za-z0-9_.]+role))");
+  metadata.supports_tools =
+      source.find("tool_calls") != std::string::npos ||
+      source.find("tool_responses") != std::string::npos ||
+      std::regex_search(source, kToolRoleRe);
 
   const auto probe = [&](const OrderedJson &content,
                          const OrderedJson &kwargs = OrderedJson::object())
@@ -525,6 +595,15 @@ ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
   }
 
   if (config_json.has_value()) {
+    if (config_json->contains("model_type") &&
+        config_json->at("model_type").is_string()) {
+      metadata.config_model_type =
+          config_json->at("model_type").get<std::string>();
+    }
+    if (config_json->contains("vision_config") &&
+        config_json->at("vision_config").is_object()) {
+      metadata.has_vision_config = true;
+    }
     if (config_json->contains("eos_token_id")) {
       extract_eos_ids_from_value(config_json->at("eos_token_id"),
                                  metadata.eos_token_ids, tokenizer);
@@ -537,6 +616,10 @@ ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
     if (config_json->contains("text_config") &&
         config_json->at("text_config").is_object()) {
       const auto &tc = config_json->at("text_config");
+      if (metadata.config_model_type.empty() && tc.contains("model_type") &&
+          tc.at("model_type").is_string()) {
+        metadata.config_model_type = tc.at("model_type").get<std::string>();
+      }
       if (tc.contains("eos_token_id")) {
         extract_eos_ids_from_value(tc.at("eos_token_id"),
                                    metadata.eos_token_ids, tokenizer);
@@ -659,7 +742,22 @@ ChatTemplate::render_ordered(const OrderedJson &messages,
                              bool add_generation_prompt) const {
   OrderedJson context = OrderedJson::object();
   context["messages"] = normalize_messages_for_template_ordered(messages, metadata_);
-  context["add_generation_prompt"] = add_generation_prompt;
+  bool requested_continue_final = false;
+  if (extra_kwargs.is_object()) {
+    if (const auto cf_it = extra_kwargs.find("continue_final_message");
+        cf_it != extra_kwargs.end() && cf_it->is_boolean() &&
+        cf_it->get<bool>()) {
+      requested_continue_final = true;
+    }
+  }
+  const auto &norm_msgs = context["messages"];
+  const bool active_continue_final =
+      requested_continue_final && norm_msgs.is_array() && !norm_msgs.empty() &&
+      norm_msgs.back().is_object() &&
+      norm_msgs.back().value("role", "") == "assistant";
+  const bool effective_add_gen_prompt =
+      active_continue_final ? false : add_generation_prompt;
+  context["add_generation_prompt"] = effective_add_gen_prompt;
   context["preserve_thinking"] = true;
   context["clear_thinking"] = false;
   if (!metadata_.bos_token.empty()) {
@@ -673,11 +771,15 @@ ChatTemplate::render_ordered(const OrderedJson &messages,
   }
   if (extra_kwargs.is_object()) {
     for (const auto &item : extra_kwargs.items()) {
-      if (item.key() == "messages" || item.key() == "add_generation_prompt") {
+      if (item.key() == "messages" || item.key() == "add_generation_prompt" ||
+          item.key() == "continue_final_message") {
         continue;
       }
       context[item.key()] = item.value();
     }
+  }
+  if (active_continue_final) {
+    context["continue_final_message"] = true;
   }
 
   const std::vector<std::string> control_vars{"bos_token", "eos_token"};
@@ -685,8 +787,13 @@ ChatTemplate::render_ordered(const OrderedJson &messages,
   opts.control_variables = control_vars;
 
   TemplateOutput rendered = compiled_->render(context, opts);
+  if (active_continue_final) {
+    strip_trailing_turn_close_for_continuation(
+        rendered.text, rendered.literal_spans, metadata_.eos_token);
+  }
   ChatRenderResult result;
-  result.prompt_opens_think = prompt_ends_with_open_think(rendered.text);
+  result.prompt_opens_think =
+      prompt_ends_with_open_think(rendered.text, active_continue_final);
   result.prompt_text = std::move(rendered.text);
   result.literal_spans = std::move(rendered.literal_spans);
   return result;
