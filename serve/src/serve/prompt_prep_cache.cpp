@@ -109,11 +109,112 @@ Hash128 hash_json_128(const OrderedJson &value) noexcept {
   return h.finish();
 }
 
-std::string hex16(std::uint64_t value) {
-  char buf[17];
-  std::snprintf(buf, sizeof(buf), "%016llx",
-                static_cast<unsigned long long>(value));
-  return std::string(buf, 16);
+std::string_view trim_ascii_ws(std::string_view sv) noexcept {
+  while (!sv.empty() &&
+         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' ||
+          sv.front() == '\n')) {
+    sv.remove_prefix(1U);
+  }
+  while (!sv.empty() &&
+         (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' ||
+          sv.back() == '\n')) {
+    sv.remove_suffix(1U);
+  }
+  return sv;
+}
+
+void feed_sorted_json(DualHasher &h, const nlohmann::json &value) noexcept {
+  if (value.is_null()) {
+    h.feed_u8(0x01);
+  } else if (value.is_boolean()) {
+    h.feed_u8(value.get<bool>() ? 0x02 : 0x03);
+  } else if (value.is_number_integer()) {
+    h.feed_u8(0x04);
+    h.feed_u64(static_cast<std::uint64_t>(value.get<std::int64_t>()));
+  } else if (value.is_number_unsigned()) {
+    h.feed_u8(0x05);
+    h.feed_u64(value.get<std::uint64_t>());
+  } else if (value.is_number_float()) {
+    h.feed_u8(0x06);
+    const double d = value.get<double>();
+    const double norm = (d == 0.0) ? 0.0 : d;
+    h.feed_u64(std::bit_cast<std::uint64_t>(norm));
+  } else if (value.is_string()) {
+    h.feed_u8(0x07);
+    h.feed_bytes(value.get_ref<const std::string &>());
+  } else if (value.is_array()) {
+    h.feed_u8(0x08);
+    h.feed_u64(static_cast<std::uint64_t>(value.size()));
+    for (const auto &elem : value) {
+      feed_sorted_json(h, elem);
+    }
+  } else if (value.is_object()) {
+    h.feed_u8(0x09);
+    h.feed_u64(static_cast<std::uint64_t>(value.size()));
+    for (const auto &item : value.items()) {
+      h.feed_bytes(item.key());
+      feed_sorted_json(h, item.value());
+    }
+  } else {
+    h.feed_u8(0x0a);
+    h.feed_bytes(value.dump());
+  }
+}
+
+nlohmann::json ordered_to_sorted_json(const OrderedJson &value) {
+  if (value.is_null()) {
+    return nullptr;
+  }
+  if (value.is_boolean()) {
+    return value.get<bool>();
+  }
+  if (value.is_number_unsigned()) {
+    return value.get<std::uint64_t>();
+  }
+  if (value.is_number_integer()) {
+    return value.get<std::int64_t>();
+  }
+  if (value.is_number_float()) {
+    return value.get<double>();
+  }
+  if (value.is_string()) {
+    return value.get<std::string>();
+  }
+  if (value.is_array()) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto &el : value) {
+      arr.push_back(ordered_to_sorted_json(el));
+    }
+    return arr;
+  }
+  if (value.is_object()) {
+    nlohmann::json obj = nlohmann::json::object();
+    for (const auto &item : value.items()) {
+      obj[item.key()] = ordered_to_sorted_json(item.value());
+    }
+    return obj;
+  }
+  return nullptr;
+}
+
+nlohmann::json canonicalize_tool_arguments(const OrderedJson &args) {
+  if (args.is_null()) {
+    return nlohmann::json::object();
+  }
+  if (args.is_string()) {
+    const std::string_view trimmed =
+        trim_ascii_ws(args.get_ref<const std::string &>());
+    if (trimmed.empty()) {
+      return nlohmann::json::object();
+    }
+    nlohmann::json parsed =
+        nlohmann::json::parse(trimmed.begin(), trimmed.end(), nullptr, false);
+    if (!parsed.is_discarded() && parsed.is_object()) {
+      return parsed;
+    }
+    return std::string(args.get_ref<const std::string &>());
+  }
+  return ordered_to_sorted_json(args);
 }
 
 std::string message_role(const OrderedJson &msg) {
@@ -125,6 +226,84 @@ std::string message_role(const OrderedJson &msg) {
     return {};
   }
   return it->get<std::string>();
+}
+
+Hash128 compute_canonical_l3_assistant_key(const OrderedJson &norm_msg,
+                                           std::string_view model_id) {
+  DualHasher h;
+  h.feed_bytes("l3_canon_v1");
+  h.feed_bytes(model_id);
+  h.feed_bytes(message_role(norm_msg));
+
+  if (!norm_msg.contains("content") || norm_msg.at("content").is_null()) {
+    h.feed_u8(0x07);
+    h.feed_bytes("");
+  } else if (norm_msg.at("content").is_string()) {
+    h.feed_u8(0x07);
+    h.feed_bytes(norm_msg.at("content").get_ref<const std::string &>());
+  } else {
+    h.feed_json(norm_msg.at("content"));
+  }
+
+  std::string_view reasoning_sv;
+  if (norm_msg.contains("reasoning_content") &&
+      norm_msg.at("reasoning_content").is_string()) {
+    reasoning_sv = trim_ascii_ws(
+        norm_msg.at("reasoning_content").get_ref<const std::string &>());
+  } else if (norm_msg.contains("reasoning") &&
+             norm_msg.at("reasoning").is_string()) {
+    reasoning_sv =
+        trim_ascii_ws(norm_msg.at("reasoning").get_ref<const std::string &>());
+  }
+  h.feed_bytes(reasoning_sv);
+
+  if (norm_msg.contains("tool_calls") && norm_msg.at("tool_calls").is_array()) {
+    const auto &tcs = norm_msg.at("tool_calls");
+    h.feed_u64(static_cast<std::uint64_t>(tcs.size()));
+    for (const auto &tc : tcs) {
+      if (!tc.is_object()) {
+        h.feed_u8(0x00);
+        continue;
+      }
+      h.feed_u8(0x01);
+      const std::string id =
+          (tc.contains("id") && tc.at("id").is_string())
+              ? tc.at("id").get<std::string>()
+              : std::string{};
+      std::string fn_name;
+      OrderedJson fn_args = OrderedJson::object();
+      if (tc.contains("function") && tc.at("function").is_object()) {
+        const auto &fn = tc.at("function");
+        if (fn.contains("name") && fn.at("name").is_string()) {
+          fn_name = fn.at("name").get<std::string>();
+        }
+        if (fn.contains("arguments")) {
+          fn_args = fn.at("arguments");
+        }
+      } else {
+        if (tc.contains("name") && tc.at("name").is_string()) {
+          fn_name = tc.at("name").get<std::string>();
+        }
+        if (tc.contains("arguments")) {
+          fn_args = tc.at("arguments");
+        }
+      }
+      h.feed_bytes(id);
+      h.feed_bytes(fn_name);
+      feed_sorted_json(h, canonicalize_tool_arguments(fn_args));
+    }
+  } else {
+    h.feed_u64(0U);
+  }
+
+  return h.finish();
+}
+
+std::string hex16(std::uint64_t value) {
+  char buf[17];
+  std::snprintf(buf, sizeof(buf), "%016llx",
+                static_cast<unsigned long long>(value));
+  return std::string(buf, 16);
 }
 
 void check_cancelled(const std::function<bool()> &is_cancelled) {
@@ -772,23 +951,42 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
       if (l3_capacity_ > 0U &&
           message_role(normalized_messages[matched_k]) == "assistant" &&
           matched_k + 1U < msg_count) {
+        OrderedJson norm_asst = normalized_messages[matched_k];
+        normalize_single_message_ordered(norm_asst);
+
         DualHasher scoped_ah;
         scoped_ah.feed_bytes("l3_model");
         scoped_ah.feed_bytes(model_id);
-        scoped_ah.feed_json(normalized_messages[matched_k]);
+        scoped_ah.feed_json(norm_asst);
         const Hash128 sh = scoped_ah.finish();
         const L1Key skey{.lo = sh.lo, .hi = sh.hi};
-        const Hash128 ah = hash_json_128(normalized_messages[matched_k]);
+        const Hash128 ah = hash_json_128(norm_asst);
         const L1Key akey{.lo = ah.lo, .hi = ah.hi};
+        const Hash128 ch_scoped =
+            compute_canonical_l3_assistant_key(norm_asst, model_id);
+        const L1Key ckey_scoped{.lo = ch_scoped.lo, .hi = ch_scoped.hi};
+        const Hash128 ch_unscoped =
+            compute_canonical_l3_assistant_key(norm_asst, {});
+        const L1Key ckey_unscoped{.lo = ch_unscoped.lo, .hi = ch_unscoped.hi};
+
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = l3_index_.find(skey);
-        if (it == l3_index_.end()) {
-          it = l3_index_.find(akey);
+        std::optional<std::list<L3Entry>::iterator> matched_l3;
+        if (const auto it = l3_index_.find(skey); it != l3_index_.end()) {
+          matched_l3 = it->second;
+        } else if (const auto it2 = l3_index_.find(akey);
+                   it2 != l3_index_.end()) {
+          matched_l3 = it2->second;
+        } else if (const auto cit = l3_canonical_index_.find(ckey_scoped);
+                   cit != l3_canonical_index_.end()) {
+          matched_l3 = cit->second;
+        } else if (const auto cit2 = l3_canonical_index_.find(ckey_unscoped);
+                   cit2 != l3_canonical_index_.end()) {
+          matched_l3 = cit2->second;
         }
-        if (it != l3_index_.end() &&
-            !it->second->record.exact_turn_tokens.empty()) {
-          l3_match = it->second->record;
-          l3_lru_.splice(l3_lru_.begin(), l3_lru_, it->second);
+        if (matched_l3.has_value() &&
+            !(*matched_l3)->record.exact_turn_tokens.empty()) {
+          l3_match = (*matched_l3)->record;
+          l3_lru_.splice(l3_lru_.begin(), l3_lru_, *matched_l3);
         }
       }
 
@@ -916,9 +1114,13 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
         plan.system_tools_sig_hash = system_tools_sig_hash;
         plan.session_id_hash = session_id_hash;
         plan.session_id = std::move(session_id);
+        const std::size_t combined_total = combined_tokens.size();
         plan.prompt_tokens = std::make_shared<const std::vector<std::int32_t>>(
             std::move(combined_tokens));
         plan.checkpoint_targets = std::move(checkpoints);
+        if (history_tok_end > 0U && history_tok_end < combined_total) {
+          plan.pregen_history_token_offset = history_tok_end;
+        }
         plan.prompt_opens_think = delta_res->prompt_opens_think;
 
         l2_hits_.fetch_add(1U, std::memory_order_relaxed);
@@ -1198,6 +1400,9 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
   plan.prompt_tokens = std::make_shared<const std::vector<std::int32_t>>(
       std::move(prompt_tokens));
   plan.checkpoint_targets = std::move(checkpoints);
+  if (history_tok_end > 0U && history_tok_end < total_tokens) {
+    plan.pregen_history_token_offset = history_tok_end;
+  }
   plan.prompt_opens_think = rendered.prompt_opens_think;
 
   store_l1_and_l2(plan, std::move(new_prefix));
@@ -1212,17 +1417,23 @@ void PromptPreparationCache::record_assistant_turn_tokens(
       !assistant_message.is_object()) {
     return;
   }
+  OrderedJson norm_msg = assistant_message;
+  normalize_single_message_ordered(norm_msg);
+
   Hash128 digest{};
   if (!model_id.empty()) {
     DualHasher h;
     h.feed_bytes("l3_model");
     h.feed_bytes(model_id);
-    h.feed_json(assistant_message);
+    h.feed_json(norm_msg);
     digest = h.finish();
   } else {
-    digest = hash_json_128(assistant_message);
+    digest = hash_json_128(norm_msg);
   }
   const L1Key key{.lo = digest.lo, .hi = digest.hi};
+  const Hash128 canon_digest =
+      compute_canonical_l3_assistant_key(norm_msg, model_id);
+  const L1Key canon_key{.lo = canon_digest.lo, .hi = canon_digest.hi};
   AssistantTurnTokenRecord rec{
       .assistant_msg_hash = digest.lo,
       .assistant_msg_hash_hi = digest.hi,
@@ -1231,16 +1442,29 @@ void PromptPreparationCache::record_assistant_turn_tokens(
 
   std::lock_guard<std::mutex> lock(mutex_);
   if (const auto it = l3_index_.find(key); it != l3_index_.end()) {
+    if (const auto cit = l3_canonical_index_.find(it->second->canonical_key);
+        cit != l3_canonical_index_.end() && cit->second == it->second) {
+      l3_canonical_index_.erase(cit);
+    }
+    it->second->canonical_key = canon_key;
     it->second->record = std::move(rec);
     l3_lru_.splice(l3_lru_.begin(), l3_lru_, it->second);
+    l3_canonical_index_[canon_key] = it->second;
     return;
   }
   while (l3_lru_.size() >= l3_capacity_) {
-    l3_index_.erase(l3_lru_.back().key);
+    const auto back_it = std::prev(l3_lru_.end());
+    l3_index_.erase(back_it->key);
+    if (const auto cit = l3_canonical_index_.find(back_it->canonical_key);
+        cit != l3_canonical_index_.end() && cit->second == back_it) {
+      l3_canonical_index_.erase(cit);
+    }
     l3_lru_.pop_back();
   }
-  l3_lru_.push_front(L3Entry{.key = key, .record = std::move(rec)});
+  l3_lru_.push_front(L3Entry{
+      .key = key, .canonical_key = canon_key, .record = std::move(rec)});
   l3_index_[key] = l3_lru_.begin();
+  l3_canonical_index_[canon_key] = l3_lru_.begin();
 }
 
 void PromptPreparationCache::clear() {
@@ -1250,6 +1474,7 @@ void PromptPreparationCache::clear() {
   l2_index_.clear();
   l2_lru_.clear();
   l3_index_.clear();
+  l3_canonical_index_.clear();
   l3_lru_.clear();
 }
 

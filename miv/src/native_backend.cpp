@@ -3765,9 +3765,11 @@ public:
   struct SlotMtpFrontierSnapshot {
     std::vector<std::uint32_t> tokens;
     std::vector<std::byte> pending_trunk;
+    std::vector<std::byte> serialized_prefix;
     void clear() noexcept {
       tokens.clear();
       pending_trunk.clear();
+      serialized_prefix.clear();
     }
   };
   std::vector<bool> occupied;
@@ -4315,32 +4317,66 @@ public:
       if (auto *mc = mtp_controller())
         mc->on_new_request(std::uint32_t(prompt_.size()), sampling_.temperature);
       bool reused_mtp_kv = restored_mtp_prefix;
-      if (owner_.mtp_shared_kv_pages == 0U && prefix_same_slot && offset_ > 0U &&
+      if (!reused_mtp_kv && owner_.mtp_shared_kv_pages == 0U && offset_ > 0U &&
           slot_ < owner_.slot_mtp_post_frontier.size()) {
-        auto try_restore_mtp =
-            [&](const NativeQwenState::SlotMtpFrontierSnapshot &snap) {
-              if (snap.tokens.size() == offset_ &&
-                  !snap.pending_trunk.empty() &&
-                  std::equal(snap.tokens.begin(), snap.tokens.end(),
-                             prompt_.begin())) {
-                try {
-                  mtp()->restore_frontier(std::uint32_t(offset_ - 1U),
-                                          snap.pending_trunk);
-                  return true;
-                } catch (...) {
-                  return false;
+        if (prefix_same_slot) {
+          auto try_restore_mtp =
+              [&](const NativeQwenState::SlotMtpFrontierSnapshot &snap) {
+                if (snap.tokens.size() == offset_ &&
+                    !snap.pending_trunk.empty() &&
+                    std::equal(snap.tokens.begin(), snap.tokens.end(),
+                               prompt_.begin())) {
+                  try {
+                    mtp()->restore_frontier(std::uint32_t(offset_ - 1U),
+                                            snap.pending_trunk);
+                    return true;
+                  } catch (...) {
+                    if (!snap.serialized_prefix.empty()) {
+                      try {
+                        return mtp()->restore_serialized_prefix(
+                            snap.serialized_prefix, std::uint32_t(offset_ - 1U));
+                      } catch (...) {
+                      }
+                    }
+                    return false;
+                  }
                 }
-              }
-              return false;
-            };
-        reused_mtp_kv =
-            try_restore_mtp(owner_.slot_mtp_post_frontier[slot_]) ||
-            try_restore_mtp(owner_.slot_mtp_think_frontier[slot_]);
-        if (reused_mtp_kv) {
-          if (owner_.slot_mtp_post_frontier[slot_].tokens.size() > offset_)
-            owner_.slot_mtp_post_frontier[slot_].clear();
-          if (owner_.slot_mtp_think_frontier[slot_].tokens.size() > offset_)
-            owner_.slot_mtp_think_frontier[slot_].clear();
+                return false;
+              };
+          reused_mtp_kv =
+              try_restore_mtp(owner_.slot_mtp_post_frontier[slot_]) ||
+              try_restore_mtp(owner_.slot_mtp_think_frontier[slot_]);
+          if (reused_mtp_kv) {
+            if (owner_.slot_mtp_post_frontier[slot_].tokens.size() > offset_)
+              owner_.slot_mtp_post_frontier[slot_].clear();
+            if (owner_.slot_mtp_think_frontier[slot_].tokens.size() > offset_)
+              owner_.slot_mtp_think_frontier[slot_].clear();
+          }
+        } else {
+          auto try_restore_cross_slot =
+              [&](const NativeQwenState::SlotMtpFrontierSnapshot &snap) {
+                if (snap.tokens.size() == offset_ &&
+                    !snap.serialized_prefix.empty() &&
+                    std::equal(snap.tokens.begin(), snap.tokens.end(),
+                               prompt_.begin())) {
+                  try {
+                    return mtp()->restore_serialized_prefix(
+                        snap.serialized_prefix, std::uint32_t(offset_ - 1U));
+                  } catch (...) {
+                    return false;
+                  }
+                }
+                return false;
+              };
+          for (std::size_t s = 0U;
+               s < owner_.slot_mtp_post_frontier.size() && !reused_mtp_kv;
+               ++s) {
+            if (s == slot_)
+              continue;
+            reused_mtp_kv =
+                try_restore_cross_slot(owner_.slot_mtp_post_frontier[s]) ||
+                try_restore_cross_slot(owner_.slot_mtp_think_frontier[s]);
+          }
         }
       }
       if (!reused_mtp_kv) {
@@ -5515,6 +5551,10 @@ public:
               owner_.slot_mtp_post_frontier[slot_].tokens = committed_tokens_;
               owner_.slot_mtp_post_frontier[slot_].pending_trunk =
                   std::move(snap);
+              if (owner_.slot_mtp_post_frontier.size() > 1U) {
+                owner_.slot_mtp_post_frontier[slot_].serialized_prefix =
+                    mtp()->serialize_live_prefix();
+              }
             }
           }
         }
@@ -6531,9 +6571,9 @@ public:
               return mtp()->propose(mtp_committed_tokens_, program().position(),
                                     pending_k_, sampling_, true, tokens_only);
             });
-      } else if (available > 1U &&
+      } else if (available >= 1U &&
                  (remaining > 1U ||
-                  (owner_.mtp_shared_kv_pages != 0U && owner_.rolling_prefix_cache))) {
+                  (owner_.rolling_prefix_cache && owner_.prefix_cache.enabled()))) {
         pending_proposal_.submission =
             pending_cost_->measure(RoundCostRecorder::draft, [&] {
               return mtp()->fold_committed_only(mtp_committed_tokens_, true);
@@ -7889,7 +7929,9 @@ private:
                        : 0U;
     const std::uint32_t max_pld_k =
         std::min({hw_cap_k, remaining - 1U, available - 1U});
-    if (max_pld_k == 0U) {
+    if (max_pld_k == 0U ||
+        (for_mtp && !mtp()->has_pending_trunk() &&
+         last_mtp_round_committed_.empty())) {
       return std::nullopt;
     }
 
@@ -8737,7 +8779,7 @@ private:
       MetalSubmission fold_sub{};
       const bool keep_rolling_mtp =
           owner_.rolling_prefix_cache && owner_.prefix_cache.enabled();
-      if ((remaining > 1U || keep_rolling_mtp) && available > 1U) {
+      if ((remaining > 1U || keep_rolling_mtp) && available >= 1U) {
         fold_sub = mtp()->fold_committed_only(mtp_committed_tokens_, true);
       }
       const std::array<std::uint32_t, 1> input{anchor_};
@@ -8746,7 +8788,7 @@ private:
                              use_verify_parity_t1());
       });
       apply_controlled_sample(step_);
-      if ((remaining > 1U || keep_rolling_mtp) && available > 1U) {
+      if ((remaining > 1U || keep_rolling_mtp) && available >= 1U) {
         last_mtp_round_committed_.assign(1U, anchor_);
       } else {
         last_mtp_round_committed_.clear();

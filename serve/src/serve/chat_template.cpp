@@ -169,83 +169,6 @@ OrderedJson to_ordered_json(const Json &input) {
   return nullptr;
 }
 
-void normalize_single_message_ordered(OrderedJson &norm) {
-  if (!norm.contains("content") || norm["content"].is_null()) {
-    norm["content"] = "";
-  } else if (norm["content"].is_array()) {
-    bool all_text = true;
-    std::string joined;
-    for (const auto &el : norm["content"]) {
-      if (el.is_string()) {
-        const auto &s = el.get_ref<const std::string &>();
-        if (!joined.empty() && !s.empty()) {
-          joined.push_back('\n');
-        }
-        joined.append(s);
-      } else if (el.is_object() &&
-                 (!el.contains("type") ||
-                  (el["type"].is_string() &&
-                   el["type"].get_ref<const std::string &>() == "text")) &&
-                 el.contains("text") && el["text"].is_string()) {
-        const auto &s = el["text"].get_ref<const std::string &>();
-        if (!joined.empty() && !s.empty()) {
-          joined.push_back('\n');
-        }
-        joined.append(s);
-      } else {
-        all_text = false;
-        break;
-      }
-    }
-    if (all_text) {
-      norm["content"] = std::move(joined);
-    }
-  }
-  // OpenAI API passes tool_calls[].function.arguments as a JSON-encoded
-  // string, while HuggingFace/Qwen Jinja templates iterate `arguments|items`.
-  if (norm.contains("tool_calls") && norm["tool_calls"].is_array()) {
-    for (auto &tc : norm["tool_calls"]) {
-      if (!tc.is_object()) {
-        continue;
-      }
-      if (tc.contains("function") && tc["function"].is_object()) {
-        auto &fn = tc["function"];
-        if (fn.contains("arguments") && fn["arguments"].is_string()) {
-          const std::string raw = fn["arguments"].get<std::string>();
-          if (!raw.empty()) {
-            try {
-              auto parsed = OrderedJson::parse(raw);
-              if (parsed.is_object()) {
-                fn["arguments"] = std::move(parsed);
-              }
-            } catch (...) {
-              // Leave as string if not valid JSON object.
-            }
-          } else {
-            fn["arguments"] = OrderedJson::object();
-          }
-        }
-      }
-    }
-  }
-}
-
-OrderedJson normalize_messages_for_template_ordered(const OrderedJson &messages) {
-  if (!messages.is_array()) {
-    throw std::invalid_argument("messages must be a JSON array");
-  }
-  OrderedJson out = OrderedJson::array();
-  for (const auto &msg : messages) {
-    if (!msg.is_object()) {
-      throw std::invalid_argument("each message must be a JSON object");
-    }
-    OrderedJson norm = msg;
-    normalize_single_message_ordered(norm);
-    out.push_back(std::move(norm));
-  }
-  return out;
-}
-
 std::string normalize_legacy_preserve_thinking(std::string source) {
   if (source.find("preserve_thinking") != std::string::npos ||
       source.find("last_query_index") == std::string::npos) {
@@ -454,6 +377,83 @@ ThinkingCapabilities detect_thinking_capabilities(
 }
 
 } // namespace
+
+void normalize_single_message_ordered(OrderedJson &norm) {
+  if (!norm.contains("content") || norm["content"].is_null()) {
+    norm["content"] = "";
+  } else if (norm["content"].is_array()) {
+    bool all_text = true;
+    std::string joined;
+    for (const auto &el : norm["content"]) {
+      if (el.is_string()) {
+        const auto &s = el.get_ref<const std::string &>();
+        if (!joined.empty() && !s.empty()) {
+          joined.push_back('\n');
+        }
+        joined.append(s);
+      } else if (el.is_object() &&
+                 (!el.contains("type") ||
+                  (el["type"].is_string() &&
+                   el["type"].get_ref<const std::string &>() == "text")) &&
+                 el.contains("text") && el["text"].is_string()) {
+        const auto &s = el["text"].get_ref<const std::string &>();
+        if (!joined.empty() && !s.empty()) {
+          joined.push_back('\n');
+        }
+        joined.append(s);
+      } else {
+        all_text = false;
+        break;
+      }
+    }
+    if (all_text) {
+      norm["content"] = std::move(joined);
+    }
+  }
+  // OpenAI API passes tool_calls[].function.arguments as a JSON-encoded
+  // string, while HuggingFace/Qwen Jinja templates iterate `arguments|items`.
+  if (norm.contains("tool_calls") && norm["tool_calls"].is_array()) {
+    for (auto &tc : norm["tool_calls"]) {
+      if (!tc.is_object()) {
+        continue;
+      }
+      if (tc.contains("function") && tc["function"].is_object()) {
+        auto &fn = tc["function"];
+        if (fn.contains("arguments") && fn["arguments"].is_string()) {
+          const std::string raw = fn["arguments"].get<std::string>();
+          if (!raw.empty()) {
+            try {
+              auto parsed = OrderedJson::parse(raw);
+              if (parsed.is_object()) {
+                fn["arguments"] = std::move(parsed);
+              }
+            } catch (...) {
+              // Leave as string if not valid JSON object.
+            }
+          } else {
+            fn["arguments"] = OrderedJson::object();
+          }
+        }
+      }
+    }
+  }
+}
+
+OrderedJson normalize_messages_for_template_ordered(const OrderedJson &messages) {
+  if (!messages.is_array()) {
+    throw std::invalid_argument("messages must be a JSON array");
+  }
+  OrderedJson out = OrderedJson::array();
+  for (const auto &msg : messages) {
+    if (!msg.is_object()) {
+      throw std::invalid_argument("each message must be a JSON object");
+    }
+    OrderedJson norm = msg;
+    normalize_single_message_ordered(norm);
+    out.push_back(std::move(norm));
+  }
+  return out;
+}
 
 std::string ChatTemplate::default_chatml_template() {
   return "{%- for message in messages -%}\n"

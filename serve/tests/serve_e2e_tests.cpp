@@ -8685,6 +8685,505 @@ void test_subagent_turn_supersede_and_responses_cancel_e2e() {
   cleanup();
 }
 
+void test_qwen4_multiturn_tool_l3_postdecode_splice_e2e() {
+  auto tokenizer = [&]() {
+    Json vocab = Json::object();
+    for (int b = 0; b < 256; ++b) {
+      vocab[byte_to_gpt2_utf8(b)] = b;
+    }
+    const std::string nl_tok = byte_to_gpt2_utf8('\n');
+    vocab[nl_tok + nl_tok] = 300;
+    auto mk_added = [](int id, const char *content, bool special) {
+      return Json{
+          {"id", id},
+          {"content", content},
+          {"single_word", false},
+          {"lstrip", false},
+          {"rstrip", false},
+          {"normalized", false},
+          {"special", special},
+      };
+    };
+    Json added = Json::array({
+        mk_added(290, "<|im_start|>", true),
+        mk_added(291, "<|im_end|>", true),
+        mk_added(292, "<think>", false),
+        mk_added(293, "</think>", false),
+        mk_added(294, "<tool_call>", false),
+        mk_added(295, "</tool_call>", false),
+        mk_added(296, "<tool_response>", false),
+        mk_added(297, "</tool_response>", false),
+    });
+    Json tok_json = {
+        {"version", "1.0"},
+        {"normalizer", {{"type", "NFC"}}},
+        {"pre_tokenizer",
+         {{"type", "Sequence"},
+          {"pretokenizers",
+           Json::array(
+               {{{"type", "Split"},
+                 {"pattern",
+                  {{"Regex",
+                    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)"}}},
+                 {"behavior", "Isolated"},
+                 {"invert", false}},
+                {{"type", "ByteLevel"},
+                 {"add_prefix_space", false},
+                 {"trim_offsets", true},
+                 {"use_regex", false}}})}}},
+        {"decoder", {{"type", "ByteLevel"}}},
+        {"post_processor", nullptr},
+        {"added_tokens", std::move(added)},
+        {"model",
+         {{"type", "BPE"},
+          {"dropout", nullptr},
+          {"unk_token", nullptr},
+          {"continuing_subword_prefix", ""},
+          {"end_of_word_suffix", ""},
+          {"byte_fallback", false},
+          {"ignore_merges", false},
+          {"vocab", std::move(vocab)},
+          {"merges", Json::array({nl_tok + " " + nl_tok})}}},
+    };
+    return std::make_shared<Tokenizer>(TokenizerResources{
+        .tokenizer_json = tok_json.dump(),
+        .tokenizer_config_json = "{}",
+    });
+  }();
+
+  // Mirrors Qwen3.8-Flash-Next / Qwen4 XML <tool_call> + <think> + <tool_response> template.
+  const std::string qwen4_xml_tmpl_src =
+      "{%- if tools %}"
+      "{{- '<|im_start|>system\\n# Tools\\n' + (tools | tojson) }}"
+      "{%- if messages[0].role == 'system' %}{{- '\\n\\n' + messages[0].content }}{%- endif %}"
+      "{{- '<|im_end|>\\n' }}"
+      "{%- elif messages[0].role == 'system' %}"
+      "{{- '<|im_start|>system\\n' + messages[0].content + '<|im_end|>\\n' }}"
+      "{%- endif %}"
+      "{%- for message in messages %}"
+      "{%- if message.role == 'user' %}"
+      "{{- '<|im_start|>user\\n' + message.content + '<|im_end|>\\n' }}"
+      "{%- elif message.role == 'assistant' %}"
+      "{%- set rc = (message.reasoning_content or '') | trim %}"
+      "{{- '<|im_start|>assistant\\n<think>\\n' + rc + '\\n</think>\\n\\n' + (message.content or '') }}"
+      "{%- if message.tool_calls %}"
+      "{%- for tc in message.tool_calls %}"
+      "{%- set fn = tc.function if tc.function is defined else tc %}"
+      "{{- '<tool_call>\\n<function=' + fn.name + '>\\n' }}"
+      "{%- if fn.arguments is mapping %}"
+      "{%- for k, v in fn.arguments | items %}"
+      "{{- '<parameter=' + k + '>\\n' + (v if v is string else (v | tojson)) + '\\n</parameter>\\n' }}"
+      "{%- endfor %}"
+      "{%- endif %}"
+      "{{- '</function>\\n</tool_call>' }}"
+      "{%- endfor %}"
+      "{%- endif %}"
+      "{{- '<|im_end|>\\n' }}"
+      "{%- elif message.role == 'tool' %}"
+      "{%- if loop.previtem and loop.previtem.role != 'tool' %}{{- '<|im_start|>user' }}{%- endif %}"
+      "{{- '\\n<tool_response>\\n' + message.content + '\\n</tool_response>' }}"
+      "{%- if loop.last or loop.nextitem.role != 'tool' %}{{- '<|im_end|>\\n' }}{%- endif %}"
+      "{%- endif %}"
+      "{%- endfor %}"
+      "{%- if add_generation_prompt %}"
+      "{{- '<|im_start|>assistant\\n<think>\\n' }}"
+      "{%- endif %}";
+
+  ChatTemplateMetadata meta;
+  meta.source_name = "qwen4_flash_next_xml_e2e";
+  meta.eos_token = "<|im_end|>";
+  meta.eos_token_ids = {291};
+  meta.max_position_embeddings = 8192;
+  auto chat_tmpl = std::make_shared<ChatTemplate>(
+      ChatTemplate::from_source(qwen4_xml_tmpl_src, meta.source_name, meta));
+
+  class ScriptedPostDecodeBackend final : public ServeBackend {
+  public:
+    explicit ScriptedPostDecodeBackend(std::shared_ptr<Tokenizer> tok)
+        : tok_(std::move(tok)) {}
+
+    void enqueue_reply(std::string_view raw_assistant_body) {
+      std::lock_guard lock(mu_);
+      const auto encoded = tok_->encode(raw_assistant_body);
+      std::vector<std::int32_t> ids(encoded.begin(), encoded.end());
+      scripted_replies_.push_back(std::move(ids));
+    }
+
+    std::uint64_t submit(SubmitRequest req) override {
+      std::lock_guard lock(mu_);
+      const std::uint64_t id = ++next_id_;
+      std::vector<std::int32_t> reply;
+      if (!scripted_replies_.empty()) {
+        reply = std::move(scripted_replies_.front());
+        scripted_replies_.pop_front();
+      }
+      // Simulate NativeTask::save_post_decode_prefix() committed_tokens_ = prompt + emitted (before <|im_end|>).
+      std::vector<std::int32_t> committed = req.prompt_tokens;
+      committed.insert(committed.end(), reply.begin(), reply.end());
+      last_prompt_tokens_ = req.prompt_tokens;
+      last_committed_tokens_ = std::move(committed);
+      // Append EOS <|im_end|> (291) so EngineRouter strips it via stop_token_seqs just like MIV runtime.
+      reply.push_back(291);
+      pending_.push_back({id, std::move(reply)});
+      cv_.notify_all();
+      return id;
+    }
+
+    bool cancel(std::uint64_t) override { return true; }
+
+    std::vector<TokenEvent>
+    poll_events(std::chrono::microseconds max_wait) override {
+      std::unique_lock lock(mu_);
+      cv_.wait_for(lock, max_wait,
+                   [&] { return stopped_ || !pending_.empty(); });
+      if (stopped_ || pending_.empty()) {
+        return {};
+      }
+      auto item = std::move(pending_.front());
+      pending_.pop_front();
+      return {
+          TokenEvent{.request_id = item.id,
+                     .tokens = std::move(item.tokens),
+                     .kind = EventKind::tokens},
+          TokenEvent{.request_id = item.id,
+                     .kind = EventKind::finished,
+                     .finish_reason = "stop"},
+      };
+    }
+
+    CapacityReport capacity() const override {
+      return CapacityReport{.max_concurrency = 2};
+    }
+    StatsReport stats() const override { return {}; }
+    TrimCacheReport trim_cache(std::uint64_t) override { return {}; }
+    void set_scheduler_hint(const SchedulerHint &) override {}
+    std::uint64_t resident_memory_bytes() const override { return 0; }
+    void shutdown() override {
+      std::lock_guard lock(mu_);
+      stopped_ = true;
+      cv_.notify_all();
+    }
+    std::string provider_id() const override { return "io.test.postdecode"; }
+    std::string backend_mode() const override { return "inproc"; }
+
+    std::vector<std::int32_t> last_prompt_tokens() const {
+      std::lock_guard lock(mu_);
+      return last_prompt_tokens_;
+    }
+    std::vector<std::int32_t> last_committed_tokens() const {
+      std::lock_guard lock(mu_);
+      return last_committed_tokens_;
+    }
+
+  private:
+    struct Item {
+      std::uint64_t id;
+      std::vector<std::int32_t> tokens;
+    };
+    std::shared_ptr<Tokenizer> tok_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::vector<std::int32_t>> scripted_replies_;
+    std::deque<Item> pending_;
+    std::uint64_t next_id_ = 0;
+    bool stopped_ = false;
+    std::vector<std::int32_t> last_prompt_tokens_;
+    std::vector<std::int32_t> last_committed_tokens_;
+  };
+
+  auto backend = std::make_shared<ScriptedPostDecodeBackend>(tokenizer);
+  auto host = std::make_shared<MultiModelHost>(8ULL << 30);
+  host->add_model(ModelInstance{
+      .id = "qwen3.8-flash-next",
+      .provider_id = "io.test.postdecode",
+      .backend_mode = "inproc",
+      .router =
+          std::make_shared<EngineRouter>(backend, std::vector<std::int32_t>{291}),
+      .tokenizer = tokenizer,
+      .chat_template = chat_tmpl,
+      .max_context = 8192,
+      .max_concurrency = 2,
+  });
+
+  ServeConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  ServeHttpServer server(cfg, host);
+  const int port = server.bind();
+  check(port > 0, "qwen4 postdecode e2e server bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) {
+      server_thread.join();
+    }
+    host->stop_all();
+  };
+
+  auto read_cache_metric = [&](httplib::Client &client,
+                               std::string_view level) -> std::uint64_t {
+    auto m = client.Get("/metrics");
+    check(m && m->status == 200, "/metrics failed in postdecode test");
+    const std::string needle =
+        "ninfer_metal_prompt_prep_cache_hits_total{level=\"" +
+        std::string(level) + "\"} ";
+    const std::size_t pos = m->body.find(needle);
+    check(pos != std::string::npos, "missing metric " + needle);
+    const std::size_t val_start = pos + needle.size();
+    const std::size_t val_end = m->body.find('\n', val_start);
+    return std::stoull(m->body.substr(val_start, val_end - val_start));
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    const Json anth_tools = Json::array({
+        {{"name", "Read"},
+         {"description", "Read file slice"},
+         {"input_schema",
+          {{"type", "object"},
+           {"properties",
+            {{"zebra_path", {{"type", "string"}}},
+             {"alpha_limit", {{"type", "integer"}}},
+             {"opts", {{"type", "object"}}}}}}}},
+        {{"name", "Edit"},
+         {"description", "Edit file"},
+         {"input_schema",
+          {{"type", "object"},
+           {"properties",
+            {{"z_file", {{"type", "string"}}},
+             {"a_patch", {{"type", "string"}}}}}}}},
+    });
+
+    // Turn 1 (/v1/messages, Claude Code style with cache_control on last block):
+    // Model emits <think> + XML <tool_call> with NON-alphabetical parameter order
+    // (zebra_path -> alpha_limit -> opts{z_nested, a_nested}).
+    backend->enqueue_reply(
+        "inspecting target file first\n</think>\n\n"
+        "<tool_call>\n<function=Read>\n"
+        "<parameter=zebra_path>\nsrc/serve/http_server.cpp\n</parameter>\n"
+        "<parameter=alpha_limit>\n80\n</parameter>\n"
+        "<parameter=opts>\n{\"z_nested\":true,\"a_nested\":1}\n</parameter>\n"
+        "</function>\n</tool_call>");
+
+    OrderedJson anth_msgs = OrderedJson::array();
+    anth_msgs.push_back(OrderedJson{
+        {"role", "user"},
+        {"content", OrderedJson::array({OrderedJson{
+                        {"type", "text"},
+                        {"text", "Inspect http_server.cpp and patch it."},
+                        {"cache_control", {{"type", "ephemeral"}}},
+                    }})},
+    });
+
+    OrderedJson req1 = OrderedJson{
+        {"model", "qwen3.8-flash-next"},
+        {"max_tokens", 512},
+        {"system", "You are Claude Code."},
+        {"tools", OrderedJson::parse(anth_tools.dump())},
+        {"messages", anth_msgs},
+    };
+    auto r1 = client.Post("/v1/messages", req1.dump(), "application/json");
+    check(r1 && r1->status == 200, "Turn 1 /v1/messages failed");
+    const Json resp1 = Json::parse(r1->body);
+    check(resp1.value("stop_reason", "") == "tool_use",
+          "Turn 1 expected stop_reason=tool_use");
+    const auto committed_turn1 = backend->last_committed_tokens();
+    check(!committed_turn1.empty(), "Turn 1 committed_tokens empty");
+    check(read_cache_metric(client, "l3_turn_splice") == 0U,
+          "Turn 1 must start with 0 l3_hits");
+
+    std::string tc1_id;
+    for (const auto &blk : resp1.at("content")) {
+      if (blk.value("type", "") == "tool_use") {
+        tc1_id = blk.value("id", "");
+      }
+    }
+    check(!tc1_id.empty(), "Turn 1 missing tool_use id");
+
+    // Turn 2 (/v1/messages): Client echoes assistant turn with REORDERED JSON keys
+    // in tool_use.input (alpha_limit -> opts{a_nested, z_nested} -> zebra_path)
+    // AND sends role:"user" mixing tool_result + <system-reminder> + cache_control!
+    backend->enqueue_reply(
+        "applying surgical edit now\n</think>\n\n"
+        "<tool_call>\n<function=Edit>\n"
+        "<parameter=z_file>\nsrc/serve/http_server.cpp\n</parameter>\n"
+        "<parameter=a_patch>\n+normalize_single_message_ordered\n</parameter>\n"
+        "</function>\n</tool_call>");
+
+    // Remove Turn 1 ephemeral marker and place new cache_control on Turn 2 tail (exact Claude Code behavior).
+    anth_msgs[0]["content"][0].erase("cache_control");
+    anth_msgs.push_back(OrderedJson{
+        {"role", "assistant"},
+        {"content",
+         OrderedJson::array({
+             OrderedJson{{"type", "thinking"},
+                         {"thinking", "inspecting target file first"},
+                         {"signature", "sig_1"}},
+             OrderedJson{
+                 {"type", "tool_use"},
+                 {"id", tc1_id},
+                 {"name", "Read"},
+                 {"input",
+                  OrderedJson{
+                      {"alpha_limit", 80},
+                      {"opts", OrderedJson{{"a_nested", 1}, {"z_nested", true}}},
+                      {"zebra_path", "src/serve/http_server.cpp"},
+                  }},
+             },
+         })},
+    });
+    anth_msgs.push_back(OrderedJson{
+        {"role", "user"},
+        {"content",
+         OrderedJson::array({
+             OrderedJson{{"type", "tool_result"},
+                         {"tool_use_id", tc1_id},
+                         {"content", "1889: OrderedJson assistant_msg = ..."}},
+             OrderedJson{
+                 {"type", "text"},
+                 {"text",
+                  "<system-reminder>\nRead succeeded cleanly.\n</system-reminder>"},
+                 {"cache_control", {{"type", "ephemeral"}}},
+             },
+         })},
+    });
+
+    OrderedJson req2 = req1;
+    req2["messages"] = anth_msgs;
+    auto r2 = client.Post("/v1/messages", req2.dump(), "application/json");
+    check(r2 && r2->status == 200, "Turn 2 /v1/messages failed");
+    check(read_cache_metric(client, "l2_delta") == 1U &&
+              read_cache_metric(client, "l3_turn_splice") == 1U,
+          "Turn 2 must hit both L2 prefix and L3 canonical assistant turn splice");
+
+    const auto prompt_turn2 = backend->last_prompt_tokens();
+    check(prompt_turn2.size() > committed_turn1.size(),
+          "Turn 2 prompt must extend Turn 1 committed_tokens");
+    check(std::equal(committed_turn1.begin(), committed_turn1.end(),
+                     prompt_turn2.begin()),
+          "Turn 2 prefix [0..P1+E1) must match Turn 1 PostDecode committed_tokens 100% bit-for-bit despite reordered tool_use.input keys and mixed <system-reminder>");
+    const auto committed_turn2 = backend->last_committed_tokens();
+
+    const Json resp2 = Json::parse(r2->body);
+    std::string tc2_id;
+    for (const auto &blk : resp2.at("content")) {
+      if (blk.value("type", "") == "tool_use") {
+        tc2_id = blk.value("id", "");
+      }
+    }
+    check(!tc2_id.empty(), "Turn 2 missing tool_use id");
+
+    // Turn 3 (/v1/messages): Consecutive follow-up keeping Turn 1's reordered input,
+    // reordering Turn 2's Edit input (a_patch before z_file), and mixing tool_result + <system-reminder>.
+    backend->enqueue_reply("all changes verified.</think>\n\nDone.");
+    anth_msgs.back()["content"].back().erase("cache_control");
+    anth_msgs.push_back(OrderedJson{
+        {"role", "assistant"},
+        {"content",
+         OrderedJson::array({
+             OrderedJson{{"type", "thinking"},
+                         {"thinking", "applying surgical edit now"},
+                         {"signature", "sig_2"}},
+             OrderedJson{
+                 {"type", "tool_use"},
+                 {"id", tc2_id},
+                 {"name", "Edit"},
+                 {"input",
+                  OrderedJson{
+                      {"a_patch", "+normalize_single_message_ordered"},
+                      {"z_file", "src/serve/http_server.cpp"},
+                  }},
+             },
+         })},
+    });
+    anth_msgs.push_back(OrderedJson{
+        {"role", "user"},
+        {"content",
+         OrderedJson::array({
+             OrderedJson{{"type", "tool_result"},
+                         {"tool_use_id", tc2_id},
+                         {"content", "Applied 1 edit"}},
+             OrderedJson{
+                 {"type", "text"},
+                 {"text",
+                  "<system-reminder>\nFile modified on disk.\n</system-reminder>"},
+                 {"cache_control", {{"type", "ephemeral"}}},
+             },
+         })},
+    });
+
+    OrderedJson req3 = req1;
+    req3["messages"] = anth_msgs;
+    auto r3 = client.Post("/v1/messages", req3.dump(), "application/json");
+    check(r3 && r3->status == 200, "Turn 3 /v1/messages failed");
+    check(read_cache_metric(client, "l2_delta") == 2U &&
+              read_cache_metric(client, "l3_turn_splice") == 2U,
+          "Turn 3 must increment l2_hits=2 and l3_hits=2");
+
+    const auto prompt_turn3 = backend->last_prompt_tokens();
+    check(prompt_turn3.size() > committed_turn2.size() &&
+              std::equal(committed_turn2.begin(), committed_turn2.end(),
+                         prompt_turn3.begin()),
+          "Turn 3 prefix [0..P2+E2) must match Turn 2 PostDecode committed_tokens 100% bit-for-bit");
+
+    // Also verify OpenAI /v1/chat/completions standard round-trip (content:null + string arguments).
+    backend->enqueue_reply(
+        "checking via openai chat\n</think>\n\n"
+        "<tool_call>\n<function=Read>\n"
+        "<parameter=zebra_path>\nREADME.md\n</parameter>\n"
+        "<parameter=alpha_limit>\n10\n</parameter>\n"
+        "</function>\n</tool_call>");
+    Json oai_tools = Json::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "Read"},
+           {"parameters", {{"type", "object"}}}}}},
+    });
+    Json oai_req1 = {
+        {"model", "qwen3.8-flash-next"},
+        {"tools", oai_tools},
+        {"messages",
+         Json::array({
+             {{"role", "system"}, {"content", "OpenAI agent."}},
+             {{"role", "user"}, {"content", "Read README.md"}},
+         })},
+    };
+    auto or1 = client.Post("/v1/chat/completions", oai_req1.dump(),
+                           "application/json");
+    check(or1 && or1->status == 200, "OpenAI Turn 1 failed");
+    const auto oai_committed1 = backend->last_committed_tokens();
+    const Json oai_resp1 = Json::parse(or1->body);
+    const Json echoed_asst = oai_resp1.at("choices").at(0).at("message");
+    check(echoed_asst.at("content").is_null(),
+          "OpenAI tool_calls response emits content:null");
+
+    backend->enqueue_reply("finished reading.</think>\n\nAll set.");
+    Json oai_req2 = oai_req1;
+    oai_req2["messages"].push_back(echoed_asst);
+    oai_req2["messages"].push_back({
+        {"role", "tool"},
+        {"tool_call_id", echoed_asst.at("tool_calls").at(0).at("id")},
+        {"content", "# Project README"},
+    });
+    auto or2 = client.Post("/v1/chat/completions", oai_req2.dump(),
+                           "application/json");
+    check(or2 && or2->status == 200, "OpenAI Turn 2 failed");
+    check(read_cache_metric(client, "l3_turn_splice") == 3U,
+          "OpenAI /v1/chat/completions echoed tool_calls turn must hit L3");
+    const auto oai_prompt2 = backend->last_prompt_tokens();
+    check(oai_prompt2.size() > oai_committed1.size() &&
+              std::equal(oai_committed1.begin(), oai_committed1.end(),
+                         oai_prompt2.begin()),
+          "OpenAI Turn 2 prefix must match Turn 1 committed_tokens 100% bit-for-bit");
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -8784,6 +9283,10 @@ int main(int argc, char **argv) {
     test_dynamic_model_lifecycle_and_health_transitions();
     std::cout << "[serve_e2e] PASS: Dynamic hot-unload/load endpoints, "
                  "X-MIV-Admin-Token enforcement & /health loading_models telemetry\n";
+
+    test_qwen4_multiturn_tool_l3_postdecode_splice_e2e();
+    std::cout << "[serve_e2e] PASS: Qwen4/Flash-Next multi-turn XML tool_call "
+                 "L3 canonical splice + <system-reminder> PostDecode 100% prefix parity\n";
 
     if (argc > 2 && std::string_view(argv[2]).size() > 0) {
       const std::filesystem::path mock_bin(argv[2]);

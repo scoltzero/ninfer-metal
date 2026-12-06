@@ -1856,9 +1856,14 @@ void maybe_record_l3_assistant_turn(
     return;
   }
   std::optional<std::size_t> pregen_offset;
-  for (const auto &ckpt : plan.checkpoint_targets) {
-    if (ckpt.kind == PrefixCheckpointKind::PreGenHistory) {
-      pregen_offset = ckpt.token_offset;
+  if (plan.pregen_history_token_offset > 0U &&
+      plan.pregen_history_token_offset < plan.prompt_tokens->size()) {
+    pregen_offset = plan.pregen_history_token_offset;
+  } else {
+    for (const auto &ckpt : plan.checkpoint_targets) {
+      if (ckpt.kind == PrefixCheckpointKind::PreGenHistory) {
+        pregen_offset = ckpt.token_offset;
+      }
     }
   }
   if (!pregen_offset.has_value() || *pregen_offset >= plan.prompt_tokens->size()) {

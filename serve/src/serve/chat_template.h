@@ -16,6 +16,10 @@ namespace omlx::m5::serve {
 
 using OrderedJson = nlohmann::ordered_json;
 
+void normalize_single_message_ordered(OrderedJson &norm);
+[[nodiscard]] OrderedJson
+normalize_messages_for_template_ordered(const OrderedJson &messages);
+
 enum class ThinkingControlMode : std::uint8_t {
   None = 0,
   TemplateNative = 1,
