@@ -1160,4 +1160,82 @@ final class ModelLibraryTests: XCTestCase {
             XCTAssertEqual(meta.hasEmbeddedMTP, item.expected, item.name)
         }
     }
+
+    func testQwen4MoeMivFP4eWeightFormatLabelAndMetadata() throws {
+        let baseTmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("miv-qwen4-moe-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: baseTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: baseTmp) }
+
+        // 1) Qwen4-35B-A3B-MIVFP4e with quantization.bits=4, group_size=64, mode="mivfp4e"
+        //    must display "MIVFP4e" (not "oQ4 (g64)"), even when directory name is neutral.
+        let vlmDir = baseTmp.appendingPathComponent("neutral-qwen4-artifact")
+        try FileManager.default.createDirectory(at: vlmDir, withIntermediateDirectories: true)
+        let vlmCfg: [String: Any] = [
+            "model_type": "qwen4_moe",
+            "vision_config": ["hidden_size": 1024],
+            "text_config": [
+                "model_type": "qwen4_moe_text",
+                "num_experts": 256,
+                "mtp_num_hidden_layers": 1,
+                "max_position_embeddings": 262_144
+            ],
+            "quantization": [
+                "bits": 4,
+                "group_size": 64,
+                "mode": "mivfp4e"
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: vlmCfg).write(to: vlmDir.appendingPathComponent("config.json"))
+        try Data("miv".utf8).write(to: vlmDir.appendingPathComponent("model.miv"))
+
+        let vlmMeta = CoreService.inspectModelDirectory(vlmDir, isInHFCache: false)
+        XCTAssertEqual(vlmMeta.weightFormat, "MIVFP4e")
+        XCTAssertTrue(vlmMeta.hasNativeMIV)
+        XCTAssertTrue(vlmMeta.hasEmbeddedMTP)
+        XCTAssertEqual(vlmMeta.modelType, "vlm")
+        XCTAssertEqual(vlmMeta.capability, .ready)
+
+        // 2) Standard MIVFP4 (non-e) mode displays "MIVFP4" and text-only qwen4_moe classifies as "llm".
+        let textOnlyDir = baseTmp.appendingPathComponent("neutral-qwen4-textonly")
+        try FileManager.default.createDirectory(at: textOnlyDir, withIntermediateDirectories: true)
+        let textCfg: [String: Any] = [
+            "model_type": "qwen4_moe",
+            "text_config": [
+                "model_type": "qwen4_moe_text",
+                "num_experts": 256,
+                "mtp_num_hidden_layers": 1
+            ],
+            "quantization": [
+                "bits": 4,
+                "group_size": 64,
+                "mode": "mivfp4"
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: textCfg).write(to: textOnlyDir.appendingPathComponent("config.json"))
+        try Data("miv".utf8).write(to: textOnlyDir.appendingPathComponent("model.miv"))
+
+        let textMeta = CoreService.inspectModelDirectory(textOnlyDir, isInHFCache: false)
+        XCTAssertEqual(textMeta.weightFormat, "MIVFP4")
+        XCTAssertEqual(textMeta.modelType, "llm")
+        XCTAssertTrue(textMeta.hasNativeMIV)
+        XCTAssertTrue(textMeta.hasEmbeddedMTP)
+
+        // 3) Affine quantization still renders "oQ4 (g64)".
+        let oqDir = baseTmp.appendingPathComponent("neutral-qwen4-oq4")
+        try FileManager.default.createDirectory(at: oqDir, withIntermediateDirectories: true)
+        let oqCfg: [String: Any] = [
+            "model_type": "qwen4_moe",
+            "quantization": [
+                "bits": 4,
+                "group_size": 64,
+                "mode": "affine"
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: oqCfg).write(to: oqDir.appendingPathComponent("config.json"))
+        try Data("miv".utf8).write(to: oqDir.appendingPathComponent("model.miv"))
+
+        let oqMeta = CoreService.inspectModelDirectory(oqDir, isInHFCache: false)
+        XCTAssertEqual(oqMeta.weightFormat, "oQ4 (g64)")
+    }
 }

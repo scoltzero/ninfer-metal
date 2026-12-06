@@ -560,10 +560,11 @@ pub(crate) fn chat_to_responses(
                 text: reasoning.clone(),
             }];
             let status = Some("completed".to_string());
-            let include_encrypted = original_req
-                .include
-                .as_deref()
-                .is_some_and(|f| f.contains(&IncludeField::ReasoningEncryptedContent));
+            let include_encrypted = original_req.store == Some(false)
+                || original_req
+                    .include
+                    .as_deref()
+                    .is_some_and(|f| f.contains(&IncludeField::ReasoningEncryptedContent));
             output.push(if include_encrypted {
                 ResponseOutputItem::new_reasoning_encrypted(
                     id,

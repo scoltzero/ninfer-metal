@@ -188,8 +188,11 @@ load_dflash2_model_config(const std::filesystem::path &path) {
   }
   Json value;
   input >> value;
+  // [MODEL:Qwen4-35B-A3B] SpecForge DFlash2DraftModel exports inherit Qwen3Config boolean is_causal=true
   if (value.at("architectures") != Json::array({"DFlash2DraftModel"}) ||
-      value.at("model_type") != "qwen3" || value.value("is_causal", true)) {
+      value.at("model_type") != "qwen3" ||
+      (value.contains("is_causal") && !value.at("is_causal").is_null() &&
+       !value.at("is_causal").is_boolean())) {
     throw std::invalid_argument("DFlash2 config architecture is unsupported");
   }
   const auto &extra = value.at("dflash_config");
@@ -215,6 +218,28 @@ load_dflash2_model_config(const std::filesystem::path &path) {
   };
   config.target_layer_ids =
       extra.at("target_layer_ids").get<std::vector<std::uint32_t>>();
+  std::string tap_mode_str;
+  if (extra.contains("feature_tap_mode") &&
+      extra.at("feature_tap_mode").is_string()) {
+    tap_mode_str = extra.at("feature_tap_mode").get<std::string>();
+  } else if (extra.contains("qwen4_tap_mode") &&
+             extra.at("qwen4_tap_mode").is_string()) {
+    tap_mode_str = extra.at("qwen4_tap_mode").get<std::string>();
+  }
+  if (!tap_mode_str.empty()) {
+    if (tap_mode_str == "hc_stream_mean" || tap_mode_str == "hc_mean" ||
+        tap_mode_str == "stream_mean") {
+      config.qwen4_tap_mode = Qwen4DFlash2TapMode::HcStreamMean;
+    } else if (tap_mode_str == "post_ple_l_plus_1" ||
+               tap_mode_str == "post_ple_attn_hc_read" ||
+               tap_mode_str == "attn_hc_read_l_plus_1" ||
+               tap_mode_str == "l_plus_1") {
+      config.qwen4_tap_mode = Qwen4DFlash2TapMode::PostPleAttnHcReadLPlus1;
+    } else if (tap_mode_str != "auto") {
+      throw std::invalid_argument("unsupported DFlash2 feature_tap_mode: " +
+                                  tap_mode_str);
+    }
+  }
   const auto layer_types =
       value.at("layer_types").get<std::vector<std::string>>();
   // Note: Qwen3 / Qwen3.8-Flash-Next-DFlash2 expands Q width above hidden_size

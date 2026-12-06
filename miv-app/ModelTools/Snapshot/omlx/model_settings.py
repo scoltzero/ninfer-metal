@@ -46,6 +46,8 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "deepseek_v41",
     "glm5_next",
     "qwen4_exp",
+    "qwen4",
+    "qwen4_moe",
     "inkling2_loop",
 )
 
@@ -330,7 +332,14 @@ def a8_prefill_on(settings: Any) -> bool:
     return bool(_setting(settings, "a8_prefill_enabled"))
 
 
-_A8_EXACT_MODEL_TYPES = ("qwen4_exp", "deepseek_v41", "minimax_m3", "minimax_m3_vl")
+_A8_EXACT_MODEL_TYPES = (
+    "qwen4_exp",
+    "qwen4",
+    "qwen4_moe",
+    "deepseek_v41",
+    "minimax_m3",
+    "minimax_m3_vl",
+)
 
 
 def oq_a8_model_supported(config_type: str | None) -> bool:

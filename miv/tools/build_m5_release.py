@@ -100,6 +100,10 @@ PROVIDER_SUPPORTED_TOPOLOGIES = [
 PROVIDER_SUPPORTED_MODEL_TYPES = [
     "qwen4_exp",
     "qwen4_exp_text",
+    "qwen4",
+    "qwen4_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
     "qwen3_5",
     "qwen3_5_moe",
     "qwen3_6",
@@ -449,15 +453,17 @@ def main() -> int:
     for sub in ("bin", "metallib", "python", "tools", "calibrations", "config", "scripts"):
         (stage_dir / sub).mkdir(parents=True, exist_ok=True)
 
-    # 1) Copy & audit Mach-O binaries (search serve/ and miv/ build output dirs)
+    # 1) Copy & audit Mach-O binaries (search serve/ before miv/ so fresh Rust-gateway binaries win)
     build_serve = args.build_dir.resolve() / "serve"
     binary_records: list[dict[str, Any]] = []
     for name in REQUIRED_BINARIES:
-        src = build_miv / name
-        if not src.is_file() and (build_serve / name).is_file():
-            src = build_serve / name
+        src = build_serve / name
+        if not src.is_file() and (build_miv / name).is_file():
+            src = build_miv / name
         if not src.is_file():
-            raise SystemExit(f"Missing required release binary: {src}")
+            raise SystemExit(
+                f"Missing required release binary {name} in {build_serve} or {build_miv}"
+            )
         dst = stage_dir / "bin" / name
         shutil.copy2(src, dst)
         dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)

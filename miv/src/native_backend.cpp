@@ -1172,13 +1172,17 @@ public:
       return e != nullptr && std::string_view(e) == "1";
     }();
     // Qwen4's 1-layer MTP draft head has zero GDN layers and a single 2-KV-head
-    // QSA layer (2 KiB/tok BF16 = 64 MiB at 32K, 512 MiB at 256K). Keeping
-    // <=256K MTP KV in BF16 when UMA budget is unconstrained or >=64 GiB
-    // preserves full draft-to-trunk acceptance in both standalone Engine and
-    // ninfer-metal-serve / MIV.app (which pass ~207 GiB default UMA budget on
-    // 256 GiB M5 Ultra) while trunk keeps 12-layer affine4_g128 compression.
+    // QSA layer (2 KiB/tok BF16 = 64 MiB at 32K, 540 MiB at 270K, 1 GiB at 512K).
+    // Keep MTP KV in lossless BF16 up to 512K when device UMA or memory budget
+    // is >= 64 GiB (and up to 272K unconditionally when budget is unconstrained)
+    // so 270K (270,336) preserves full draft-to-trunk acceptance.
+    // [MODEL:Qwen4-35B-A3B] Keep Qwen4 1-layer MTP QSA KV in BF16 up to 512K on >=64 GiB UMA (270K acceptance)
+    const bool has_64g_uma =
+        capabilities.recommended_working_set_bytes >= (64ULL << 30) ||
+        options.memory_budget_bytes >= (64ULL << 30);
+    const U32 mtp_bf16_max_context = has_64g_uma ? 524288U : 278528U;
     const KvStorageFormat mtp_kv_format =
-        (config.is_qwen4_exp && max_context <= 262144U &&
+        (config.is_qwen4_exp && max_context <= mtp_bf16_max_context &&
          (options.memory_budget_bytes == 0ULL ||
           options.memory_budget_bytes >= (64ULL << 30)) &&
          !force_mtp_aff4)
@@ -2284,6 +2288,8 @@ public:
         .rope_scaling_config = rope_scaling_config,
         .allow_decoupled_kv_pool = decoupled_kv_pool,
         .workspace_mode = workspace_mode,
+        .dflash2_qwen4_tap_mode =
+            static_cast<std::uint8_t>(draft_config.qwen4_tap_mode),
     };
     QwenPrefillOptions secondary_prefill_opts = primary_prefill_opts;
     secondary_prefill_opts.cache_blend = false;
@@ -2408,12 +2414,19 @@ public:
           std::uint32_t(config.vocab_size), libraries, sampling_contract);
     }
     if (mtp_enabled) {
+      const bool use_flash_next_mtp_model =
+          config.is_qwen4_exp && config.hidden_size > 2048;
+      const double mtp_marginal_ms =
+          use_flash_next_mtp_model
+              ? MtpDepthController::kDefaultMarginalMs
+              : MtpDepthController::default_marginal_ms_for_hidden(
+                    std::uint32_t(config.hidden_size));
       mtp_controllers.reserve(std::size_t(options.max_concurrency));
       for (int s_idx = 0; s_idx < options.max_concurrency; ++s_idx) {
         mtp_controllers.emplace_back(
             mtp_draft_tokens, mtp_depth_policy.fixed_depth,
-            MtpDepthController::kDefaultMarginalMs,
-            MtpDepthController::kDefaultExitMargin, config.is_qwen4_exp,
+            mtp_marginal_ms, MtpDepthController::kDefaultExitMargin,
+            use_flash_next_mtp_model,
             silicon_tuning.bandwidth_scale_vs_ultra);
       }
     }
@@ -2516,6 +2529,19 @@ public:
         {"draft_tokens", std::to_string(slot_dflash_draft_tokens)}};
     if (kv_format != KvStorageFormat::BFloat16) {
       execution_fields.emplace("kv_dtype", slot_kv_dtype);
+    }
+    const bool gdn_state_fp16 = [&]() noexcept {
+      if (config.linear_attention_layers() <= 0)
+        return false;
+      if (const char *env = std::getenv("OMLX_M5_GDN_STATE_DTYPE")) {
+        const std::string_view sv(env);
+        return sv == "fp16" || sv == "FP16" || sv == "f16" || sv == "F16" ||
+               sv == "half" || sv == "HALF";
+      }
+      return false;
+    }();
+    if (gdn_state_fp16) {
+      execution_fields.emplace("gdn_state_dtype", "fp16");
     }
     if (enable_flash_nax_prefill) {
       execution_fields.emplace("prefill_attn", "flash_nax_v1");
@@ -2692,6 +2718,9 @@ public:
         .full_attn_layers = std::uint32_t(config.full_attention_layers()),
         .num_experts = std::uint32_t(config.num_experts),
         .experts_per_token = std::uint32_t(config.num_experts_per_token),
+        // [MODEL:Qwen4-35B-A3B] Allow up to 64 packed verify tokens (B=8 or B=4 x K=7 DFlash2) on >=64-core Ultra.
+        .max_batch_verify_tokens =
+            (silicon_tuning.gpu_cores >= 64U) ? 64U : 48U,
         .gpu_cores = silicon_tuning.gpu_cores,
         .bandwidth_scale_vs_ultra = silicon_tuning.bandwidth_scale_vs_ultra,
         .is_qwen4_exp = config.is_qwen4_exp,
@@ -7080,6 +7109,11 @@ public:
       if (count > std::size_t(primary_ws_rows)) {
         count = std::size_t(primary_ws_rows);
       }
+      if (program().ane_offload_active() &&
+          program().ane_chunk_tokens() > 0U &&
+          count > std::size_t(program().ane_chunk_tokens())) {
+        count = std::size_t(program().ane_chunk_tokens());
+      }
       // Guard first-1024-token 512-chunk split by prefix_cache.enabled() so
       // uncached benchmarks / runs do not split >=2048 prompts into 512 chunks
       // (applies identically to Qwen4-35B-A3B and Qwen3.8-Flash-Next).
@@ -10894,8 +10928,12 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
           pending.begin(), pending.end(), [](const PendingItem &item) {
             return item.task->use_verify_parity_t1();
           });
+      // [MODEL:Qwen4-35B-A3B] Allow up to 64 packed verify tokens for H<=2048 (B=4 x K=7 = 32, B=8 <= 64);
+      // Flash-Next (H=2560, E=512) keeps 5fixes 24-token packed ceiling unchanged.
+      const std::uint32_t qwen4_packed_max_tokens =
+          (owner.config.hidden_size <= 2048) ? 64U : 24U;
       const bool qwen4_slices_eligible =
-          total_batch_tokens <= 24U &&
+          total_batch_tokens <= qwen4_packed_max_tokens &&
           std::all_of(pending.begin(), pending.end(),
                       [](const PendingItem &item) {
                         const auto n = item.task->pending_input_.size();

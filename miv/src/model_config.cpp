@@ -286,9 +286,12 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
     config.num_hidden_layers =
         required_positive_i32_fallback(text, root, "num_hidden_layers");
     config.hc_count = optional_i32_fallback(text, root, "hc_count", 1);
-    config.is_qwen4_exp = config.model_type == "qwen4_exp" ||
-                          config.text_model_type == "qwen4_exp_text" ||
-                          config.text_model_type == "qwen4_exp" ||
+    const auto is_qwen4_type = [](std::string_view mt) noexcept {
+      return mt == "qwen4_exp" || mt == "qwen4_exp_text" || mt == "qwen4" ||
+             mt == "qwen4_text" || mt == "qwen4_moe" || mt == "qwen4_moe_text";
+    };
+    config.is_qwen4_exp = is_qwen4_type(config.model_type) ||
+                          is_qwen4_type(config.text_model_type) ||
                           config.hc_count > 1;
     if (config.is_qwen4_exp) {
       const auto positive = [&](std::string_view key) {

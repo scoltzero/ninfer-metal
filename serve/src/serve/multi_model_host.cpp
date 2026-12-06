@@ -576,10 +576,22 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
   emit_load_progress_stderr(initial_state);
 
   try {
+    const auto resolve_tokenizer_file = [&](const char *filename) {
+      const auto primary = model_dir / filename;
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(primary, ec)) {
+        return primary;
+      }
+      const auto compat = model_dir / "tokenizer-compat" / filename;
+      if (std::filesystem::is_regular_file(compat, ec)) {
+        return compat;
+      }
+      return primary;
+    };
     const std::string tokenizer_json =
-        read_file_contents(model_dir / "tokenizer.json", true);
+        read_file_contents(resolve_tokenizer_file("tokenizer.json"), true);
     const std::string tokenizer_config_json =
-        read_file_contents(model_dir / "tokenizer_config.json", false);
+        read_file_contents(resolve_tokenizer_file("tokenizer_config.json"), false);
 
     auto tokenizer = std::make_shared<Tokenizer>(TokenizerResources{
         .tokenizer_json = tokenizer_json,

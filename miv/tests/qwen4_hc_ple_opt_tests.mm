@@ -4750,6 +4750,1143 @@ void test_ple_mmap_vs_pread(const std::filesystem::path &fixture_dir) {
             << " shards, 0-byte diff)\n";
 }
 
+void test_qwen4_35b_a3b_hc_h2048_r256_and_moe_oq_bt(MetalTest &m) {
+  constexpr uint32_t H = 2048, HC = 4, K = 8192, R = 256, GS = 64;
+  constexpr uint32_t UP_STRIDE_RS = 384;
+  constexpr float EPS = 1e-6f;
+  constexpr uint32_t kSyncSlots = 128u;
+  constexpr uint32_t kSyncSlotWords = 16u;
+
+  auto p_q8_t512 = m.pipeline(@"qwen4_hc_all_q8_t512_h2048_r256", true);
+  auto p_miv_t512 = m.pipeline(@"qwen4_hc_all_mivfp4_t512_h2048_r256", true);
+  auto p_miv_fwht_t512 =
+      m.pipeline(@"qwen4_hc_all_mivfp4_fwht_t512_h2048_r256", true);
+  auto p_q8_bt_t512 = m.pipeline(@"qwen4_hc_all_q8_bt_t512_h2048_r256", true);
+  auto p_miv_bt_t512 =
+      m.pipeline(@"qwen4_hc_all_mivfp4_bt_t512_h2048_r256", true);
+  auto p_miv_fwht_bt_t512 =
+      m.pipeline(@"qwen4_hc_all_mivfp4_fwht_bt_t512_h2048_r256", true);
+  auto p_t160 =
+      m.pipeline(@"qwen4_hc_norm_down_inject_mivfp4_t160_h2048_r256", true);
+  auto p_t320 = m.pipeline(@"qwen4_hc_up_mix_mivfp4_t320_h2048_r256", true);
+  auto p_nf = m.pipeline(@"qwen4_hc_write_norm_fwht_t_h2048_r256", true);
+  auto p_dn_bt = m.pipeline(@"qwen4_hc_down_inject_mivfp4_bt_h2048_r256", true);
+  auto p_up_bt = m.pipeline(@"qwen4_hc_up_mix_mivfp4_bt_h2048_r256", true);
+  auto p_inj_pf = m.pipeline(@"qwen4_hc_inject_prefill_q8_h2048_r256", true);
+
+  auto p_moe_sw_k8 = m.pipeline(@"qwen4_moe_oq_swiglu_bt_h2048_f512_k8", true);
+  auto p_moe_dn_k8 = m.pipeline(@"qwen4_moe_oq_down_bt_h2048_f512_k8", true);
+  auto p_moe_sw_k10 =
+      m.pipeline(@"qwen4_moe_oq_swiglu_bt_h2560_f640_k10", true);
+  auto p_moe_dn_k10 = m.pipeline(@"qwen4_moe_oq_down_bt_h2560_f640_k10", true);
+
+  const bool shader_val = std::getenv("MTL_SHADER_VALIDATION") != nullptr;
+  for (id<MTLComputePipelineState> pso :
+       {p_q8_t512, p_miv_t512, p_miv_fwht_t512, p_q8_bt_t512, p_miv_bt_t512,
+        p_miv_fwht_bt_t512, p_dn_bt}) {
+    require(pso.maxTotalThreadsPerThreadgroup >= 512,
+            "h2048_r256 t512 PSO maxThreads < 512");
+    if (!shader_val) {
+      require(pso.staticThreadgroupMemoryLength <= 8192,
+              "h2048_r256 t512 PSO SRAM > 8192 B: " +
+                  std::to_string(pso.staticThreadgroupMemoryLength));
+    }
+  }
+  if (!shader_val) {
+    for (id<MTLComputePipelineState> pso :
+         {p_t160, p_t320, p_nf, p_up_bt, p_inj_pf, p_moe_sw_k8, p_moe_dn_k8,
+          p_moe_sw_k10, p_moe_dn_k10}) {
+      require(pso.staticThreadgroupMemoryLength <= 16384,
+              "PSO SRAM > 16384 B: " +
+                  std::to_string(pso.staticThreadgroupMemoryLength));
+    }
+  }
+
+  struct AgxState {
+    bool ok = false;
+    uint32_t gpr = 0u;
+    uint32_t spill = 0u;
+  };
+  auto inspect_agx = [&](id<MTLComputePipelineState> pso) -> AgxState {
+    if (shader_val)
+      return {};
+    Class cls = object_getClass(pso);
+    while (cls != Nil) {
+      Ivar iv = class_getInstanceVariable(cls, "_impl");
+      if (iv != nullptr) {
+        const char *enc = ivar_getTypeEncoding(iv);
+        if (enc != nullptr && std::strstr(enc, "RuntimeState") != nullptr) {
+          const auto *base =
+              reinterpret_cast<const uint8_t *>((__bridge const void *)pso);
+          const auto *u32 =
+              reinterpret_cast<const uint32_t *>(base + ivar_getOffset(iv));
+          return {true, u32[42], u32[45]};
+        }
+        break;
+      }
+      cls = class_getSuperclass(cls);
+    }
+    return {};
+  };
+  const std::array<std::tuple<const char *, id<MTLComputePipelineState>,
+                              const char *, bool>,
+                   6>
+      mega_psos = {{
+          {"q8_t512", p_q8_t512, "qwen4_hc_all_q8_t512", true},
+          {"mivfp4_t512", p_miv_t512, "qwen4_hc_all_mivfp4_t512", false},
+          {"mivfp4_fwht_t512", p_miv_fwht_t512,
+           "qwen4_hc_all_mivfp4_fwht_t512", true},
+          {"q8_bt_t512", p_q8_bt_t512, "qwen4_hc_all_q8_bt_t512", false},
+          {"mivfp4_bt_t512", p_miv_bt_t512, "qwen4_hc_all_mivfp4_bt_t512",
+           false},
+          {"mivfp4_fwht_bt_t512", p_miv_fwht_bt_t512,
+           "qwen4_hc_all_mivfp4_fwht_bt_t512", false},
+      }};
+  std::string agx_stats_str;
+  for (const auto &[label, pso, ref_fn, cap62] : mega_psos) {
+    const AgxState st = inspect_agx(pso);
+    const AgxState st_ref =
+        inspect_agx(m.pipeline([NSString stringWithUTF8String:ref_fn], true));
+    if (!agx_stats_str.empty())
+      agx_stats_str += ", ";
+    agx_stats_str += std::string(label) + "[SRAM=" +
+                     std::to_string(shader_val ? 0u
+                                               : uint32_t(pso.staticThreadgroupMemoryLength)) +
+                     "B";
+    if (st.ok) {
+      const uint32_t reg_spill =
+          (st_ref.ok && st.spill >= st_ref.spill) ? (st.spill - st_ref.spill) : st.spill;
+      agx_stats_str += ",GPR=" + std::to_string(st.gpr) +
+                       ",spill=" + std::to_string(reg_spill) + "B";
+      if (st_ref.ok) {
+        require(st.spill <= st_ref.spill,
+                std::string(label) + "_h2048_r256 added spill vs h2560_r320: " +
+                    std::to_string(st.spill) + " > " +
+                    std::to_string(st_ref.spill));
+      }
+      if (cap62) {
+        require(st.gpr <= 62u, std::string(label) + "_h2048_r256 GPR > 62: " +
+                                   std::to_string(st.gpr));
+      }
+    }
+    agx_stats_str += "]";
+  }
+
+  auto gauss_unit = [](uint8_t nib) -> int {
+    static constexpr int kMag[8] = {0, 1, 3, 5, 7, 10, 13, 18};
+    const int mv = kMag[nib & 7u];
+    return (nib & 8u) ? -mv : mv;
+  };
+  auto pack_q8 = [&](uint32_t rows, uint32_t cols, uint32_t rs_stride,
+                     uint32_t seed) {
+    const uint32_t padded_n = (rows + 15u) & ~15u;
+    const uint32_t groups = cols / GS;
+    const uint32_t rs_groups = rs_stride / GS;
+    auto rs_w = m.buffer(size_t(rows) * rs_stride);
+    auto rs_s = m.buffer(size_t(rows) * rs_groups * 2);
+    auto rs_b = m.buffer(size_t(rows) * rs_groups * 2);
+    auto nax_w = m.buffer(size_t(padded_n) * cols);
+    auto nax_sb = m.buffer(size_t(padded_n) * groups * 4);
+    std::vector<float> dense(size_t(rows) * cols, 0.0f);
+    auto *rw = static_cast<uint8_t *>(rs_w.contents);
+    auto *rs = static_cast<uint16_t *>(rs_s.contents);
+    auto *rb = static_cast<uint16_t *>(rs_b.contents);
+    auto *nw_p = static_cast<uint8_t *>(nax_w.contents);
+    auto *nsb = static_cast<uint16_t *>(nax_sb.contents);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t g = 0; g < groups; ++g) {
+        const uint16_t sc_bf =
+            float_to_bf16(0.00025f * float(1 + ((r + g + seed) % 7)));
+        const float sc = bf16_to_float(sc_bf);
+        const uint16_t bi_bf = float_to_bf16(-128.0f * sc);
+        const float bi = bf16_to_float(bi_bf);
+        rs[size_t(r) * rs_groups + g] = sc_bf;
+        rb[size_t(r) * rs_groups + g] = bi_bf;
+        nsb[2 * (size_t(g) * padded_n + r) + 0] = sc_bf;
+        nsb[2 * (size_t(g) * padded_n + r) + 1] = bi_bf;
+        for (uint32_t c = 0; c < GS; ++c) {
+          const uint8_t code =
+              uint8_t((r * 17u + g * 11u + c * 5u + seed) & 255u);
+          rw[size_t(r) * rs_stride + g * GS + c] = code;
+          const uint32_t slot = ((c & 12u) << 2u) | ((c >> 2u) & 12u) | (c & 3u);
+          nw_p[((size_t(r >> 4u) * groups + g) * 1024u) + (r & 15u) * 64u +
+               slot] = code;
+          dense[size_t(r) * cols + g * GS + c] = sc * float(code) + bi;
+        }
+      }
+    }
+    return std::tuple{rs_w, rs_s, rs_b, nax_w, nax_sb, std::move(dense)};
+  };
+  auto pack_mivfp4 = [&](uint32_t rows, uint32_t cols, float base_sc,
+                         uint32_t seed) {
+    const uint32_t padded_n = (rows + 15u) & ~15u;
+    const uint32_t groups = cols / GS;
+    auto codes = m.buffer(size_t(padded_n) * (cols / 2u));
+    auto ms = m.buffer(size_t(padded_n) * groups * 4u);
+    std::vector<float> dense(size_t(rows) * cols, 0.0f);
+    auto *cp = static_cast<uint8_t *>(codes.contents);
+    auto *mp = static_cast<uint32_t *>(ms.contents);
+    for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t tile_n = r >> 4u;
+      const uint32_t rn = r & 15u;
+      for (uint32_t g = 0; g < groups; ++g) {
+        const uint16_t sc_bf =
+            float_to_bf16(base_sc * float(1 + ((r * 5u + g * 3u + seed) % 7)));
+        const uint32_t u0 = 1u + ((r + g + seed) % 7u);
+        const uint32_t u1 = 1u + ((r * 3u + g + seed) % 7u);
+        const uint32_t u2 = 1u + ((r + g * 5u + seed) % 7u);
+        const uint32_t u3 = 1u + ((r * 7u + g * 2u + seed) % 7u);
+        mp[size_t(g) * padded_n + r] = uint32_t(sc_bf) | (u0 << 16u) |
+                                       (u1 << 20u) | (u2 << 24u) | (u3 << 28u);
+        const float sc = bf16_to_float(sc_bf);
+        const uint32_t us[4] = {u0, u1, u2, u3};
+        uint8_t *row_tile =
+            cp + ((size_t(tile_n) * groups + g) * 512u) + size_t(rn) * 32u;
+        for (uint32_t s = 0; s < 4u; ++s) {
+          for (uint32_t q = 0; q < 4u; ++q) {
+            for (uint32_t b = 0; b < 2u; ++b) {
+              const uint32_t c0 = s * 16u + q * 4u + b * 2u;
+              const uint32_t c1 = c0 + 1u;
+              const uint8_t n0 =
+                  uint8_t((r * 13u + g * 7u + c0 * 5u + seed) & 15u);
+              const uint8_t n1 =
+                  uint8_t((r * 13u + g * 7u + c1 * 5u + seed) & 15u);
+              row_tile[q * 8u + s * 2u + b] = uint8_t(n0 | (n1 << 4u));
+              dense[size_t(r) * cols + g * GS + c0] =
+                  sc * float(gauss_unit(n0) * int(us[s]));
+              dense[size_t(r) * cols + g * GS + c1] =
+                  sc * float(gauss_unit(n1) * int(us[s]));
+            }
+          }
+        }
+      }
+    }
+    return std::tuple{codes, ms, std::move(dense)};
+  };
+  auto cpu_fwht64_bf16 = [](const std::vector<float> &src, uint32_t rows,
+                            uint32_t cols) {
+    std::vector<float> out = src;
+    for (uint32_t row = 0; row < rows; ++row) {
+      for (uint32_t base = 0; base < cols; base += 64u) {
+        float *p = out.data() + size_t(row) * cols + base;
+        for (uint32_t step = 1u; step < 64u; step <<= 1u) {
+          for (uint32_t i = 0; i < 64u; i += step * 2u) {
+            for (uint32_t j = 0; j < step; ++j) {
+              const float a = p[i + j];
+              const float b = p[i + j + step];
+              p[i + j] = a + b;
+              p[i + j + step] = a - b;
+            }
+          }
+        }
+        for (uint32_t i = 0; i < 64u; ++i)
+          p[i] = bf16_to_float(float_to_bf16(p[i] * 0.125f));
+      }
+    }
+    return out;
+  };
+
+  auto [dw_rs, ds_rs, db_rs, dw_nax, dsb_nax, dw_q8_f] =
+      pack_q8(R, K, K, 201u);
+  auto [iw_rs, is_rs, ib_rs, iw_nax, isb_nax, iw_q8_f] =
+      pack_q8(HC, K, K, 203u);
+  auto [uw_rs, us_rs, ub_rs, uw_nax, usb_nax, uw_q8_f] =
+      pack_q8(K, R, UP_STRIDE_RS, 207u);
+  auto [dw_miv, dms_miv, dw_miv_f] = pack_mivfp4(R, K, 0.0003f, 211u);
+  auto [uw_miv, ums_miv, uw_miv_f] = pack_mivfp4(K, R, 0.0008f, 223u);
+  auto nw = m.buffer(K * 2);
+  fill_bf16(nw, 0.05f, 227u);
+
+  auto down_bufs = [&](int dm) -> std::tuple<id<MTLBuffer>, id<MTLBuffer>,
+                                             id<MTLBuffer>, uint32_t> {
+    if (dm == 0)
+      return {dw_rs, ds_rs, db_rs, 0u};
+    if (dm == 1)
+      return {dw_nax, dsb_nax, dsb_nax, 1u};
+    if (dm == 2)
+      return {dw_miv, dms_miv, dms_miv, 8u};
+    return {dw_miv, dms_miv, dms_miv, 8u | 32u};
+  };
+  auto up_bufs = [&](int um) -> std::tuple<id<MTLBuffer>, id<MTLBuffer>,
+                                           id<MTLBuffer>, uint32_t, uint32_t> {
+    if (um == 0)
+      return {uw_rs, us_rs, ub_rs, 0u, UP_STRIDE_RS};
+    if (um == 1)
+      return {uw_nax, usb_nax, usb_nax, 4u, R};
+    if (um == 2)
+      return {uw_miv, ums_miv, ums_miv, 16u, R};
+    return {uw_miv, ums_miv, ums_miv, 16u | 64u, R};
+  };
+
+  const uint32_t phys_cores = probe_real_phys_gpu_cores();
+  const uint32_t max_safe_tgs = std::min<uint32_t>(phys_cores, 80u);
+  if (phys_cores >= 80u) {
+    require(max_safe_tgs == 80u, "expected num_tgs = 80 on >=80-core GPU");
+  }
+  auto sync_buf = m.buffer(size_t(kSyncSlots) * kSyncSlotWords * 4);
+  constexpr uint32_t kMivFlags = 2u | 8u | 16u | 32u | 64u;
+
+  struct CpuHcRef {
+    std::vector<uint16_t> hc_dst, act, inj, mixed;
+    std::vector<float> smax;
+  };
+  auto run_hc_cpu_mixed = [&](uint32_t T, const uint16_t *hc_src,
+                              const uint16_t *delta_p, const uint16_t *inj_in,
+                              uint32_t deferred, uint32_t inject,
+                              const std::vector<float> &w_dn, bool dn_fwht,
+                              const std::vector<float> &w_up, bool up_fwht) {
+    const auto *nw_p = static_cast<const uint16_t *>(nw.contents);
+    CpuHcRef out;
+    out.hc_dst.resize(size_t(T) * K);
+    out.act.resize(size_t(T) * R);
+    out.inj.resize(size_t(T) * HC);
+    out.mixed.resize(size_t(T) * H);
+    out.smax.resize(size_t(T) * H, 0.0f);
+    std::vector<float> y_f(size_t(T) * K, 0.0f);
+    for (uint32_t row = 0; row < T; ++row) {
+      for (uint32_t s = 0; s < HC; ++s) {
+        const float gate =
+            deferred ? bf16_to_float(inj_in[size_t(row) * HC + s]) : 0.0f;
+        double ss = 0.0;
+        for (uint32_t col = 0; col < H; ++col) {
+          const size_t idx = size_t(row) * K + size_t(s) * H + col;
+          uint16_t mv = hc_src[idx];
+          if (deferred) {
+            const float dv = bf16_to_float(delta_p[size_t(row) * H + col]);
+            mv = float_to_bf16(bf16_to_float(mv) +
+                               bf16_to_float(float_to_bf16(gate * dv)));
+          }
+          out.hc_dst[idx] = mv;
+          const float fv = bf16_to_float(mv);
+          ss += double(fv) * double(fv);
+        }
+        const float inv = 1.0f / std::sqrt(float(ss / double(H)) + EPS);
+        for (uint32_t col = 0; col < H; ++col) {
+          const size_t idx = size_t(row) * K + size_t(s) * H + col;
+          const uint16_t y_bf = float_to_bf16(
+              (1.0f + bf16_to_float(nw_p[size_t(s) * H + col])) *
+              (bf16_to_float(out.hc_dst[idx]) * inv));
+          y_f[idx] = bf16_to_float(y_bf);
+        }
+      }
+    }
+    const std::vector<float> y_dn = dn_fwht ? cpu_fwht64_bf16(y_f, T, K) : y_f;
+    std::vector<float> act_f(size_t(T) * R, 0.0f);
+    for (uint32_t row = 0; row < T; ++row) {
+      for (uint32_t r = 0; r < R; ++r) {
+        double acc = 0.0;
+        for (uint32_t k = 0; k < K; ++k)
+          acc += double(y_dn[size_t(row) * K + k]) *
+                 double(w_dn[size_t(r) * K + k]);
+        float v = bf16_to_float(float_to_bf16(float(acc)));
+        v = bf16_to_float(float_to_bf16(v * 0.25f));
+        out.act[size_t(row) * R + r] = float_to_bf16(v / (1.0f + std::exp(-v)));
+        act_f[size_t(row) * R + r] = bf16_to_float(out.act[size_t(row) * R + r]);
+      }
+      if (inject) {
+        for (uint32_t s = 0; s < HC; ++s) {
+          double acc = 0.0;
+          for (uint32_t k = 0; k < K; ++k)
+            acc += double(y_f[size_t(row) * K + k]) *
+                   double(iw_q8_f[size_t(s) * K + k]);
+          float v = bf16_to_float(float_to_bf16(float(acc)));
+          v = bf16_to_float(float_to_bf16(v * 0.25f));
+          const float sig =
+              bf16_to_float(float_to_bf16(1.0f / (1.0f + std::exp(-v))));
+          out.inj[size_t(row) * HC + s] = float_to_bf16(2.0f * sig);
+        }
+      }
+    }
+    const std::vector<float> act_up =
+        up_fwht ? cpu_fwht64_bf16(act_f, T, R) : act_f;
+    for (uint32_t row = 0; row < T; ++row) {
+      for (uint32_t col = 0; col < H; ++col) {
+        float mix_acc = 0.0f, smax = 0.0f;
+        for (uint32_t s = 0; s < HC; ++s) {
+          const uint32_t out_row = s * H + col;
+          double acc = 0.0;
+          for (uint32_t k = 0; k < R; ++k)
+            acc += double(act_up[size_t(row) * R + k]) *
+                   double(w_up[size_t(out_row) * R + k]);
+          const float u = bf16_to_float(float_to_bf16(float(acc)));
+          const float g_val =
+              bf16_to_float(float_to_bf16(1.0f / (1.0f + std::exp(-u))));
+          const float term =
+              bf16_to_float(float_to_bf16(g_val * y_f[size_t(row) * K + out_row]));
+          smax = std::max(smax, std::fabs(term));
+          mix_acc += term;
+        }
+        out.mixed[size_t(row) * H + col] = float_to_bf16(mix_acc * 0.25f);
+        out.smax[size_t(row) * H + col] = smax;
+      }
+    }
+    return out;
+  };
+
+  uint16_t max_h2048_act_ulp = 0, max_h2048_inj_ulp = 0, max_h2048_mix_ulp = 0;
+  float max_h2048_mix_abs = 0.0f;
+  auto check_hc_out = [&](const CpuHcRef &ref, uint32_t T, uint32_t deferred,
+                          uint32_t inject, id<MTLBuffer> dst_b,
+                          id<MTLBuffer> act_b, id<MTLBuffer> inj_b,
+                          uint32_t in_off, uint32_t out_off,
+                          id<MTLBuffer> inj_init, id<MTLBuffer> mix_b,
+                          const std::string &tag) {
+    if (deferred) {
+      require(std::memcmp(ref.hc_dst.data(), dst_b.contents,
+                          size_t(T) * K * 2) == 0,
+              tag + " hc_dst diverged");
+    }
+    const auto *ag = static_cast<const uint16_t *>(act_b.contents);
+    const auto *ig = static_cast<const uint16_t *>(inj_b.contents) + out_off;
+    const auto *mg = static_cast<const uint16_t *>(mix_b.contents);
+    for (size_t i = 0; i < size_t(T) * R; ++i) {
+      const uint16_t u = bf16_ulp_diff(ref.act[i], ag[i]);
+      max_h2048_act_ulp = std::max(max_h2048_act_ulp, u);
+      if (u > 2) {
+        const float rf = bf16_to_float(ref.act[i]);
+        const float gf = bf16_to_float(ag[i]);
+        require(std::fabs(rf - gf) <= 4e-3f,
+                tag + " act diverged at i=" + std::to_string(i) +
+                    " u=" + std::to_string(u) + " ref=" + std::to_string(rf) +
+                    " got=" + std::to_string(gf));
+      }
+    }
+    if (inject) {
+      for (size_t i = 0; i < size_t(T) * HC; ++i) {
+        const uint16_t iu = bf16_ulp_diff(ref.inj[i], ig[i]);
+        max_h2048_inj_ulp = std::max(max_h2048_inj_ulp, iu);
+        require(iu <= 1, tag + " inj ULP > 1");
+      }
+      require(std::memcmp(static_cast<const uint16_t *>(inj_b.contents) + in_off,
+                          inj_init.contents, size_t(T) * HC * 2) == 0,
+              tag + " clobbered ping-pong inject slot");
+    }
+    for (size_t i = 0; i < size_t(T) * H; ++i) {
+      const uint16_t u = bf16_ulp_diff(ref.mixed[i], mg[i]);
+      max_h2048_mix_ulp = std::max(max_h2048_mix_ulp, u);
+      if (u > 1) {
+        const float rf = bf16_to_float(ref.mixed[i]);
+        const float gf = bf16_to_float(mg[i]);
+        const float diff = std::fabs(rf - gf);
+        max_h2048_mix_abs = std::max(max_h2048_mix_abs, diff);
+        const float tol = std::max(ref.smax[i], 1e-4f) * (2.0f / 128.0f);
+        require(diff <= tol,
+                tag + " mix diverged at i=" + std::to_string(i) +
+                    " u=" + std::to_string(u) + " diff=" +
+                    std::to_string(diff) + " tol=" + std::to_string(tol) +
+                    " ref=" + std::to_string(rf) + " got=" +
+                    std::to_string(gf));
+      }
+    }
+  };
+
+  const std::array<std::tuple<int, int, int>, 8> modes = {{
+      {3, 1, 3}, // Primary P3: MIVFP4+FWHT64 down & up, Q8-nax inject
+      {2, 1, 2}, // MIVFP4 no-FWHT down & up
+      {3, 0, 1}, // MIVFP4+FWHT64 down + Q8-rs inject + Q8-nax up
+      {1, 1, 3}, // Q8-nax down + Q8-nax inject + MIVFP4+FWHT64 up (SQNR guard)
+      {0, 0, 3}, // Q8-rs down + Q8-rs inject + MIVFP4+FWHT64 up
+      {3, 1, 0}, // MIVFP4+FWHT64 down + Q8-nax inject + Q8-rs up
+      {1, 1, 1}, // Pure Q8 nax_v2 (flags=7)
+      {0, 0, 0}, // Pure Q8 rowsplit (flags=0)
+  }};
+
+  std::vector<uint32_t> tgs_list = {1u};
+  if (max_safe_tgs >= 7u && max_safe_tgs != 64u && max_safe_tgs != 80u)
+    tgs_list.push_back(7u);
+  if (max_safe_tgs > 64u)
+    tgs_list.push_back(64u);
+  if (max_safe_tgs > 1u)
+    tgs_list.push_back(max_safe_tgs); // 80 on M5 Ultra!
+
+  uint32_t slot_cursor = 0u;
+  const auto *sync_u32 = static_cast<const uint32_t *>(sync_buf.contents);
+
+  // 1a) Exhaustive T == 1 across num_tgs (incl. num_tgs = 80 on M5 Ultra!) x
+  //     deferred={0,1} x inject={0,1} x 8 mixed modes on q8_t512, mivfp4_t512,
+  //     and mivfp4_fwht_t512 (+ 0-ULP specialized==mixed & nax_v2==rowsplit)!
+  {
+    auto hc_in = m.buffer(size_t(K) * 2);
+    auto delta = m.buffer(size_t(H) * 2);
+    auto inj_in = m.buffer(size_t(HC) * 2);
+    fill_bf16(hc_in, 0.0625f, 231u);
+    fill_bf16(delta, 0.04f, 233u);
+    fill_bf16(inj_in, 0.1f, 239u);
+    const uint32_t in_off = HC, out_off = 0u;
+
+    for (uint32_t deferred : {0u, 1u}) {
+      for (uint32_t inject : {0u, 1u}) {
+        std::array<CpuHcRef, 8> refs;
+        for (size_t mi = 0; mi < modes.size(); ++mi) {
+          const auto [dm, im, um] = modes[mi];
+          (void)im;
+          refs[mi] = run_hc_cpu_mixed(
+              1u, static_cast<const uint16_t *>(hc_in.contents),
+              static_cast<const uint16_t *>(delta.contents),
+              static_cast<const uint16_t *>(inj_in.contents), deferred, inject,
+              (dm <= 1) ? dw_q8_f : dw_miv_f, (dm == 3),
+              (um <= 1) ? uw_q8_f : uw_miv_f, (um == 3));
+        }
+        for (uint32_t num_tgs : tgs_list) {
+          std::vector<uint16_t> q8_nax_act, q8_nax_inj, q8_nax_mix, q8_nax_dst;
+          for (size_t mi = 0; mi < modes.size(); ++mi) {
+            const auto [dm, im, um] = modes[mi];
+            auto [dw_b, ds_b, db_b, df] = down_bufs(dm);
+            auto [uw_b, us_b, ub_b, uf, u_stride] = up_bufs(um);
+            const uint32_t flags = df | (im ? 2u : 0u) | uf;
+
+            auto run_t1 = [&](id<MTLComputePipelineState> pso) {
+              const uint32_t sl = (slot_cursor++) & (kSyncSlots - 1u);
+              const uint32_t gen0 = sync_u32[sl * kSyncSlotWords + 1u];
+              auto dst_b = m.buffer(size_t(K) * 2);
+              auto act_b = m.buffer(size_t(R) * 2);
+              auto inj_b = m.buffer(size_t(HC) * 4);
+              auto mix_b = m.buffer(size_t(H) * 2);
+              std::memcpy(static_cast<uint16_t *>(inj_b.contents) + in_off,
+                          inj_in.contents, inj_in.length);
+              HcAllParamsCpu ap{1u,      inject, deferred, flags, u_stride,
+                                num_tgs, in_off, out_off,  EPS,   sl};
+              m.dispatch(pso,
+                         @[
+                           hc_in, delta, nw, dst_b, dw_b, ds_b, db_b,
+                           im ? iw_nax : iw_rs, im ? isb_nax : is_rs,
+                           im ? isb_nax : ib_rs, uw_b, us_b, ub_b, act_b, inj_b,
+                           mix_b, sync_buf
+                         ],
+                         &ap, sizeof(ap), MTLSizeMake(32, num_tgs * 16u, 1),
+                         MTLSizeMake(32, 16, 1));
+              require(sync_u32[sl * kSyncSlotWords + 0u] == 0u,
+                      "h2048_r256 t512 arrived != 0");
+              require(sync_u32[sl * kSyncSlotWords + 1u] ==
+                          gen0 + (num_tgs > 1u ? 1u : 0u),
+                      "h2048_r256 t512 gen mismatch");
+              return std::tuple{dst_b, act_b, inj_b, mix_b};
+            };
+
+            const bool is_pure_q8 = (dm <= 1 && um <= 1);
+            const bool is_pure_fwht = (flags == kMivFlags);
+            auto [dst_m, act_m, inj_m, mix_m] = run_t1(p_miv_t512);
+            check_hc_out(refs[mi], 1u, deferred, inject, dst_m, act_m, inj_m,
+                         in_off, out_off, inj_in, mix_m,
+                         "h2048_r256 mivfp4_t512 tgs=" +
+                             std::to_string(num_tgs));
+
+            if (is_pure_q8 || is_pure_fwht) {
+              auto [dst_s, act_s, inj_s, mix_s] =
+                  run_t1(is_pure_fwht ? p_miv_fwht_t512 : p_q8_t512);
+              if (deferred) {
+                require(std::memcmp(dst_m.contents, dst_s.contents,
+                                    size_t(K) * 2) == 0,
+                        "h2048_r256 t512 specialized != mixed hc_dst");
+              }
+              require(std::memcmp(act_m.contents, act_s.contents,
+                                  size_t(R) * 2) == 0 &&
+                          std::memcmp(mix_m.contents, mix_s.contents,
+                                      size_t(H) * 2) == 0,
+                      "h2048_r256 t512 specialized != mixed act/mix");
+              if (inject) {
+                require(std::memcmp(static_cast<const uint16_t *>(inj_m.contents) +
+                                        out_off,
+                                    static_cast<const uint16_t *>(inj_s.contents) +
+                                        out_off,
+                                    size_t(HC) * 2) == 0,
+                        "h2048_r256 t512 specialized != mixed inj");
+              }
+            }
+
+            if (flags == 7u) {
+              const auto *dp = static_cast<const uint16_t *>(dst_m.contents);
+              const auto *ap = static_cast<const uint16_t *>(act_m.contents);
+              const auto *ip =
+                  static_cast<const uint16_t *>(inj_m.contents) + out_off;
+              const auto *mp = static_cast<const uint16_t *>(mix_m.contents);
+              q8_nax_dst.assign(dp, dp + K);
+              q8_nax_act.assign(ap, ap + R);
+              q8_nax_inj.assign(ip, ip + HC);
+              q8_nax_mix.assign(mp, mp + H);
+            } else if (flags == 0u) {
+              const auto *dp = static_cast<const uint16_t *>(dst_m.contents);
+              const auto *ap = static_cast<const uint16_t *>(act_m.contents);
+              const auto *ip =
+                  static_cast<const uint16_t *>(inj_m.contents) + out_off;
+              const auto *mp = static_cast<const uint16_t *>(mix_m.contents);
+              if (deferred)
+                require(std::equal(q8_nax_dst.begin(), q8_nax_dst.end(), dp),
+                        "h2048_r256 t512 Q8 dst nax_v2 != rowsplit");
+              require(std::equal(q8_nax_act.begin(), q8_nax_act.end(), ap),
+                      "h2048_r256 t512 Q8 act nax_v2 != rowsplit");
+              if (inject)
+                require(std::equal(q8_nax_inj.begin(), q8_nax_inj.end(), ip),
+                        "h2048_r256 t512 Q8 inj nax_v2 != rowsplit");
+              require(std::equal(q8_nax_mix.begin(), q8_nax_mix.end(), mp),
+                      "h2048_r256 t512 Q8 mix nax_v2 != rowsplit");
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 1b) Exhaustive T == 1..6 (explicitly covering T = 2..5 at num_tgs = 80 on
+  //     M5 Ultra!) across all 3 bt_t512 modes (q8_bt_t512, mivfp4_bt_t512,
+  //     mivfp4_fwht_bt_t512) x deferred={0,1} x inject={0,1} x 8 mixed modes!
+  for (uint32_t T : {1u, 2u, 3u, 4u, 5u, 6u}) {
+    auto hc_in = m.buffer(size_t(T) * K * 2);
+    auto delta = m.buffer(size_t(T) * H * 2);
+    auto inj_in = m.buffer(size_t(T) * HC * 2);
+    fill_bf16(hc_in, 0.0625f, 251u + T);
+    fill_bf16(delta, 0.04f, 257u + T);
+    fill_bf16(inj_in, 0.1f, 263u + T);
+    const uint32_t in_off = T * HC, out_off = 0u;
+
+    for (uint32_t deferred : {0u, 1u}) {
+      for (uint32_t inject : {0u, 1u}) {
+        std::vector<uint16_t> q8_nax_act, q8_nax_inj, q8_nax_mix, q8_nax_dst;
+        for (size_t mi = 0; mi < modes.size(); ++mi) {
+          const auto [dm, im, um] = modes[mi];
+          auto [dw_b, ds_b, db_b, df] = down_bufs(dm);
+          auto [uw_b, us_b, ub_b, uf, u_stride] = up_bufs(um);
+          const uint32_t flags = df | (im ? 2u : 0u) | uf;
+
+          const CpuHcRef ref = run_hc_cpu_mixed(
+              T, static_cast<const uint16_t *>(hc_in.contents),
+              static_cast<const uint16_t *>(delta.contents),
+              static_cast<const uint16_t *>(inj_in.contents), deferred, inject,
+              (dm <= 1) ? dw_q8_f : dw_miv_f, (dm == 3),
+              (um <= 1) ? uw_q8_f : uw_miv_f, (um == 3));
+
+          auto run_bt = [&](id<MTLComputePipelineState> pso, uint32_t num_tgs) {
+            const uint32_t sl = (slot_cursor++) & (kSyncSlots - 1u);
+            const uint32_t gen0 = sync_u32[sl * kSyncSlotWords + 1u];
+            auto dst_b = m.buffer(size_t(T) * K * 2);
+            auto nm_b = m.buffer(size_t(T) * K * 2);
+            auto fw_b = m.buffer(size_t(T) * K * 2);
+            auto act_b = m.buffer(size_t(T) * R * 2);
+            auto inj_b = m.buffer(size_t(T) * HC * 4);
+            auto mix_b = m.buffer(size_t(T) * H * 2);
+            std::memcpy(static_cast<uint16_t *>(inj_b.contents) + in_off,
+                        inj_in.contents, inj_in.length);
+            HcAllParamsCpu ap{T,       inject, deferred, flags, u_stride,
+                              num_tgs, in_off, out_off,  EPS,   sl};
+            m.dispatch(pso,
+                       @[
+                         hc_in, delta, nw, dst_b, dw_b, ds_b, db_b,
+                         im ? iw_nax : iw_rs, im ? isb_nax : is_rs,
+                         im ? isb_nax : ib_rs, uw_b, us_b, ub_b, act_b, inj_b,
+                         mix_b, sync_buf, nm_b,
+                         ((flags & 32u) != 0u) ? fw_b : nm_b
+                       ],
+                       &ap, sizeof(ap), MTLSizeMake(32, num_tgs * 16u, 1),
+                       MTLSizeMake(32, 16, 1));
+            require(sync_u32[sl * kSyncSlotWords + 0u] == 0u,
+                    "h2048_r256 bt_t512 arrived != 0");
+            require(sync_u32[sl * kSyncSlotWords + 1u] ==
+                        gen0 + (num_tgs > 1u ? 2u : 0u),
+                    "h2048_r256 bt_t512 gen mismatch");
+            return std::tuple{dst_b, act_b, inj_b, mix_b};
+          };
+
+          const bool is_pure_q8 = (dm <= 1 && um <= 1);
+          const bool is_pure_fwht = (flags == kMivFlags);
+          id<MTLComputePipelineState> main_pso =
+              is_pure_fwht ? p_miv_fwht_bt_t512
+                           : (is_pure_q8 ? p_q8_bt_t512 : p_miv_bt_t512);
+
+          // Always test max_safe_tgs (80 on M5 Ultra!) across every T & mode!
+          auto [dst_b, act_b, inj_b, mix_b] = run_bt(main_pso, max_safe_tgs);
+          check_hc_out(ref, T, deferred, inject, dst_b, act_b, inj_b, in_off,
+                       out_off, inj_in, mix_b,
+                       "h2048_r256 bt_t512 T=" + std::to_string(T) +
+                           " tgs=" + std::to_string(max_safe_tgs));
+
+          // Also test 1-TG fallback & specialized==mixed 0-ULP parity!
+          if (is_pure_fwht || flags == 7u) {
+            auto [dst_m, act_m, inj_m, mix_m] =
+                run_bt(p_miv_bt_t512, max_safe_tgs);
+            if (deferred) {
+              require(std::memcmp(dst_b.contents, dst_m.contents,
+                                  size_t(T) * K * 2) == 0,
+                      "h2048_r256 bt_t512 specialized != mixed hc_dst");
+            }
+            require(std::memcmp(act_b.contents, act_m.contents,
+                                size_t(T) * R * 2) == 0 &&
+                        std::memcmp(mix_b.contents, mix_m.contents,
+                                    size_t(T) * H * 2) == 0,
+                    "h2048_r256 bt_t512 specialized != mixed act/mix");
+            if (inject) {
+              require(std::memcmp(static_cast<const uint16_t *>(inj_b.contents) +
+                                      out_off,
+                                  static_cast<const uint16_t *>(inj_m.contents) +
+                                      out_off,
+                                  size_t(T) * HC * 2) == 0,
+                      "h2048_r256 bt_t512 specialized != mixed inj");
+            }
+            if (max_safe_tgs > 1u && deferred == 1u && inject == 1u) {
+              auto [dst_1, act_1, inj_1, mix_1] = run_bt(main_pso, 1u);
+              require(std::memcmp(dst_b.contents, dst_1.contents,
+                                  size_t(T) * K * 2) == 0 &&
+                          std::memcmp(act_b.contents, act_1.contents,
+                                      size_t(T) * R * 2) == 0 &&
+                          std::memcmp(static_cast<const uint16_t *>(inj_b.contents) +
+                                          out_off,
+                                      static_cast<const uint16_t *>(inj_1.contents) +
+                                          out_off,
+                                      size_t(T) * HC * 2) == 0 &&
+                          std::memcmp(mix_b.contents, mix_1.contents,
+                                      size_t(T) * H * 2) == 0,
+                      "h2048_r256 bt_t512 max_safe_tgs != tgs=1 (must be 0-ULP)");
+            }
+          }
+
+          if (flags == 7u) {
+            const auto *dp = static_cast<const uint16_t *>(dst_b.contents);
+            const auto *ap = static_cast<const uint16_t *>(act_b.contents);
+            const auto *ip =
+                static_cast<const uint16_t *>(inj_b.contents) + out_off;
+            const auto *mp = static_cast<const uint16_t *>(mix_b.contents);
+            q8_nax_dst.assign(dp, dp + size_t(T) * K);
+            q8_nax_act.assign(ap, ap + size_t(T) * R);
+            q8_nax_inj.assign(ip, ip + size_t(T) * HC);
+            q8_nax_mix.assign(mp, mp + size_t(T) * H);
+          } else if (flags == 0u) {
+            const auto *dp = static_cast<const uint16_t *>(dst_b.contents);
+            const auto *ap = static_cast<const uint16_t *>(act_b.contents);
+            const auto *ip =
+                static_cast<const uint16_t *>(inj_b.contents) + out_off;
+            const auto *mp = static_cast<const uint16_t *>(mix_b.contents);
+            if (deferred)
+              require(std::equal(q8_nax_dst.begin(), q8_nax_dst.end(), dp),
+                      "h2048_r256 bt_t512 Q8 dst nax_v2 != rowsplit");
+            require(std::equal(q8_nax_act.begin(), q8_nax_act.end(), ap),
+                    "h2048_r256 bt_t512 Q8 act nax_v2 != rowsplit");
+            if (inject)
+              require(std::equal(q8_nax_inj.begin(), q8_nax_inj.end(), ip),
+                      "h2048_r256 bt_t512 Q8 inj nax_v2 != rowsplit");
+            require(std::equal(q8_nax_mix.begin(), q8_nax_mix.end(), mp),
+                    "h2048_r256 bt_t512 Q8 mix nax_v2 != rowsplit");
+          }
+        }
+      }
+    }
+  }
+
+  // 1c) 97-Call Single-ICB x 100 Replays Stress Test on <2048, 256> at
+  //     num_tgs = max_safe_tgs (80 on M5 Ultra!) across T=1 (q8_t512,
+  //     mivfp4_t512, mivfp4_fwht_t512) and T=4 (q8_bt_t512, mivfp4_bt_t512,
+  //     mivfp4_fwht_bt_t512), including worst-case shared sync_slot=0!
+  constexpr uint32_t kIcbCalls = 97u;
+  constexpr uint32_t kIcbReplays = 100u;
+  auto run_h2048_icb = [&](uint32_t T, id<MTLComputePipelineState> pso,
+                           bool is_bt, bool is_miv, bool shared_slot)
+      -> std::tuple<double, std::vector<uint16_t>, std::vector<uint16_t>> {
+    auto hc_init = m.buffer(size_t(T) * K * 2);
+    auto delta = m.buffer(size_t(T) * H * 2);
+    auto inj_init = m.buffer(size_t(T) * HC * 2);
+    fill_bf16(hc_init, 0.05f, 271u + T);
+    fill_bf16(delta, 0.03f, 277u + T);
+    fill_bf16(inj_init, 0.1f, 281u + T);
+
+    auto hc0 = m.buffer(size_t(T) * K * 2);
+    auto hc1 = m.buffer(size_t(T) * K * 2);
+    auto nm = m.buffer(size_t(T) * K * 2);
+    auto fw = m.buffer(size_t(T) * K * 2);
+    auto act = m.buffer(size_t(T) * R * 2);
+    auto inj = m.buffer(size_t(T) * HC * 4);
+    auto mix = m.buffer(size_t(T) * H * 2);
+    auto sync = m.buffer(size_t(kSyncSlots) * kSyncSlotWords * 4);
+    auto params = m.buffer(size_t(kIcbCalls) * 64u);
+
+    MTLIndirectCommandBufferDescriptor *desc =
+        [[MTLIndirectCommandBufferDescriptor alloc] init];
+    desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    desc.inheritPipelineState = NO;
+    desc.inheritBuffers = NO;
+    desc.maxKernelBufferBindCount = 20;
+    id<MTLIndirectCommandBuffer> icb = [m.device
+        newIndirectCommandBufferWithDescriptor:desc
+                               maxCommandCount:kIcbCalls
+                                       options:MTLResourceStorageModeShared];
+    require(icb != nil, "failed to create h2048_r256 97-call ICB");
+
+    bool src_is_up = false;
+    uint32_t cur_inj = 0u;
+    const uint32_t fl = is_miv ? kMivFlags : 7u;
+    for (uint32_t c = 0; c < kIcbCalls; ++c) {
+      const uint32_t deferred = (c > 0u) ? 1u : 0u;
+      const uint32_t inject = (c + 1u < kIcbCalls) ? 1u : 0u;
+      id<MTLBuffer> src_b = src_is_up ? hc1 : hc0;
+      id<MTLBuffer> dst_b = src_is_up ? hc0 : hc1;
+      const uint32_t next_inj = cur_inj ^ 1u;
+      const uint32_t in_off = cur_inj * T * HC;
+      const uint32_t out_off = next_inj * T * HC;
+      const size_t p_off = size_t(c) * 64u;
+      HcAllParamsCpu ap{T,
+                        inject,
+                        deferred,
+                        fl,
+                        R,
+                        max_safe_tgs,
+                        in_off,
+                        out_off,
+                        EPS,
+                        shared_slot ? 0u : c};
+      std::memcpy(static_cast<uint8_t *>(params.contents) + p_off, &ap,
+                  sizeof(ap));
+      id<MTLIndirectComputeCommand> cc = [icb indirectComputeCommandAtIndex:c];
+      [cc setComputePipelineState:pso];
+      [cc setKernelBuffer:src_b offset:0 atIndex:0];
+      [cc setKernelBuffer:delta offset:0 atIndex:1];
+      [cc setKernelBuffer:nw offset:0 atIndex:2];
+      [cc setKernelBuffer:dst_b offset:0 atIndex:3];
+      [cc setKernelBuffer:(is_miv ? dw_miv : dw_nax) offset:0 atIndex:4];
+      [cc setKernelBuffer:(is_miv ? dms_miv : dsb_nax) offset:0 atIndex:5];
+      [cc setKernelBuffer:(is_miv ? dms_miv : dsb_nax) offset:0 atIndex:6];
+      [cc setKernelBuffer:iw_nax offset:0 atIndex:7];
+      [cc setKernelBuffer:isb_nax offset:0 atIndex:8];
+      [cc setKernelBuffer:isb_nax offset:0 atIndex:9];
+      [cc setKernelBuffer:(is_miv ? uw_miv : uw_nax) offset:0 atIndex:10];
+      [cc setKernelBuffer:(is_miv ? ums_miv : usb_nax) offset:0 atIndex:11];
+      [cc setKernelBuffer:(is_miv ? ums_miv : usb_nax) offset:0 atIndex:12];
+      [cc setKernelBuffer:act offset:0 atIndex:13];
+      [cc setKernelBuffer:inj offset:0 atIndex:14];
+      [cc setKernelBuffer:mix offset:0 atIndex:15];
+      [cc setKernelBuffer:sync offset:0 atIndex:16];
+      if (is_bt) {
+        [cc setKernelBuffer:nm offset:0 atIndex:17];
+        [cc setKernelBuffer:(is_miv ? fw : nm) offset:0 atIndex:18];
+        [cc setKernelBuffer:params offset:p_off atIndex:19];
+      } else {
+        [cc setKernelBuffer:params offset:p_off atIndex:17];
+      }
+      if (c > 0u)
+        [cc setBarrier];
+      [cc concurrentDispatchThreads:MTLSizeMake(32, max_safe_tgs * 16u, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 16, 1)];
+      if (deferred)
+        src_is_up = !src_is_up;
+      if (inject)
+        cur_inj = next_inj;
+    }
+
+    NSArray<id<MTLBuffer>> *used = @[
+      hc0, hc1, delta, nw, dw_miv, dms_miv, dw_nax, dsb_nax, iw_nax, isb_nax,
+      uw_miv, ums_miv, uw_nax, usb_nax, act, inj, mix, sync, nm, fw, params
+    ];
+    auto exec_once = [&]() {
+      std::memcpy(hc0.contents, hc_init.contents, hc_init.length);
+      std::memset(hc1.contents, 0, hc1.length);
+      std::memset(inj.contents, 0, inj.length);
+      std::memcpy(inj.contents, inj_init.contents, inj_init.length);
+      auto cmd = [m.queue commandBuffer];
+      auto enc = [cmd computeCommandEncoderWithDispatchType:
+                          MTLDispatchTypeConcurrent];
+      for (id<MTLBuffer> b : used)
+        [enc useResource:b
+                   usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+      [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, kIcbCalls)];
+      [enc endEncoding];
+      [cmd commit];
+      [cmd waitUntilCompleted];
+      require(cmd.status == MTLCommandBufferStatusCompleted,
+              "h2048_r256 97x ICB execution failed");
+    };
+
+    for (uint32_t w = 0; w < 3u; ++w)
+      exec_once();
+    std::memset(sync.contents, 0, sync.length);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (uint32_t it = 0; it < kIcbReplays; ++it)
+      exec_once();
+    const double ms_per_icb =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0)
+            .count() /
+        double(kIcbReplays);
+
+    const auto *sp = static_cast<const uint32_t *>(sync.contents);
+    const uint32_t barriers_per_call = is_bt ? 2u : 1u;
+    if (max_safe_tgs > 1u) {
+      if (shared_slot) {
+        require(sp[0] == 0u &&
+                    sp[1] == kIcbCalls * kIcbReplays * barriers_per_call,
+                "h2048_r256 shared-slot sync_buf counter mismatch");
+      } else {
+        for (uint32_t c = 0; c < kIcbCalls; ++c) {
+          require(sp[c * kSyncSlotWords + 0u] == 0u &&
+                      sp[c * kSyncSlotWords + 1u] ==
+                          kIcbReplays * barriers_per_call,
+                  "h2048_r256 sync_buf slot counter mismatch");
+        }
+      }
+    }
+    id<MTLBuffer> final_hc = src_is_up ? hc1 : hc0;
+    const auto *hp = static_cast<const uint16_t *>(final_hc.contents);
+    const auto *mp = static_cast<const uint16_t *>(mix.contents);
+    return {ms_per_icb,
+            std::vector<uint16_t>(hp, hp + size_t(T) * K),
+            std::vector<uint16_t>(mp, mp + size_t(T) * H)};
+  };
+
+  auto [ms_t1_fwht, hc_t1_fwht, mx_t1_fwht] =
+      run_h2048_icb(1u, p_miv_fwht_t512, false, true, false);
+  auto [ms_t1_fwht_sh, hc_t1_fwht_sh, mx_t1_fwht_sh] =
+      run_h2048_icb(1u, p_miv_fwht_t512, false, true, true);
+  auto [ms_t1_mix, hc_t1_mix, mx_t1_mix] =
+      run_h2048_icb(1u, p_miv_t512, false, true, false);
+  auto [ms_t1_q8, hc_t1_q8, mx_t1_q8] =
+      run_h2048_icb(1u, p_q8_t512, false, false, false);
+  require(hc_t1_fwht == hc_t1_fwht_sh && mx_t1_fwht == mx_t1_fwht_sh,
+          "h2048_r256 T=1 97x ICB shared-slot diverged");
+  require(hc_t1_fwht == hc_t1_mix && mx_t1_fwht == mx_t1_mix,
+          "h2048_r256 T=1 97x ICB fwht vs mixed diverged");
+  (void)hc_t1_q8;
+  (void)mx_t1_q8;
+
+  auto [ms_bt_fwht, hc_bt_fwht, mx_bt_fwht] =
+      run_h2048_icb(4u, p_miv_fwht_bt_t512, true, true, false);
+  auto [ms_bt_fwht_sh, hc_bt_fwht_sh, mx_bt_fwht_sh] =
+      run_h2048_icb(4u, p_miv_fwht_bt_t512, true, true, true);
+  auto [ms_bt_mix, hc_bt_mix, mx_bt_mix] =
+      run_h2048_icb(4u, p_miv_bt_t512, true, true, false);
+  auto [ms_bt_q8, hc_bt_q8, mx_bt_q8] =
+      run_h2048_icb(4u, p_q8_bt_t512, true, false, false);
+  require(hc_bt_fwht == hc_bt_fwht_sh && mx_bt_fwht == mx_bt_fwht_sh,
+          "h2048_r256 T=4 97x ICB shared-slot diverged");
+  require(hc_bt_fwht == hc_bt_mix && mx_bt_fwht == mx_bt_mix,
+          "h2048_r256 T=4 97x ICB fwht vs mixed diverged");
+  (void)hc_bt_q8;
+  (void)mx_bt_q8;
+
+  // 2) Verify Qwen4-35B-A3B oQ4e MoE <Width=2048, F=512, TopK=8> across
+  //    T = 1, 4, 8 and rowsplit == nax_lane_v2 (strict 0-ULP) + CPU ref!
+  constexpr uint32_t F = 512u, TOPK = 8u;
+  auto pack_routed_q4g64 = [&](uint32_t experts, uint32_t rows, uint32_t cols,
+                               uint32_t seed) {
+    const uint32_t groups = cols / 64u;
+    auto c_buf = m.buffer(size_t(experts) * rows * (cols / 2u));
+    auto s_buf = m.buffer(size_t(experts) * rows * groups * 2u);
+    auto b_buf = m.buffer(size_t(experts) * rows * groups * 2u);
+    std::vector<float> dense(size_t(experts) * rows * cols, 0.0f);
+    auto *cp = static_cast<uint8_t *>(c_buf.contents);
+    auto *sp = static_cast<uint16_t *>(s_buf.contents);
+    auto *bp = static_cast<uint16_t *>(b_buf.contents);
+    for (size_t rr = 0; rr < size_t(experts) * rows; ++rr) {
+      for (uint32_t g = 0; g < groups; ++g) {
+        const uint16_t sc_bf =
+            float_to_bf16(0.002f * float(1 + ((rr + g + seed) % 7)));
+        const float sc = bf16_to_float(sc_bf);
+        const uint16_t bi_bf = float_to_bf16(-8.0f * sc);
+        const float bi = bf16_to_float(bi_bf);
+        sp[rr * groups + g] = sc_bf;
+        bp[rr * groups + g] = bi_bf;
+        for (uint32_t c = 0; c < 64u; c += 2u) {
+          const uint8_t n0 = uint8_t((rr * 13u + g * 7u + c * 3u + seed) & 15u);
+          const uint8_t n1 =
+              uint8_t((rr * 17u + g * 5u + (c + 1u) * 3u + seed) & 15u);
+          cp[rr * (cols / 2u) + g * 32u + (c / 2u)] = uint8_t(n0 | (n1 << 4u));
+          dense[rr * cols + g * 64u + c] = sc * float(n0) + bi;
+          dense[rr * cols + g * 64u + c + 1u] = sc * float(n1) + bi;
+        }
+      }
+    }
+    return std::tuple{c_buf, s_buf, b_buf, std::move(dense)};
+  };
+  auto pack_shared_q8g128 = [&](uint32_t rows, uint32_t cols, uint32_t seed) {
+    const uint32_t padded_n = (rows + 15u) & ~15u;
+    const uint32_t groups64 = cols / 64u;
+    const uint32_t groups128 = cols / 128u;
+    auto rs_w = m.buffer(size_t(rows) * cols);
+    auto rs_s = m.buffer(size_t(rows) * groups128 * 2u);
+    auto rs_b = m.buffer(size_t(rows) * groups128 * 2u);
+    auto nax_w = m.buffer(size_t(padded_n) * cols);
+    auto nax_sb = m.buffer(size_t(padded_n) * groups64 * 4u);
+    std::vector<float> dense(size_t(rows) * cols, 0.0f);
+    auto *rw = static_cast<uint8_t *>(rs_w.contents);
+    auto *rs = static_cast<uint16_t *>(rs_s.contents);
+    auto *rb = static_cast<uint16_t *>(rs_b.contents);
+    auto *nw_p = static_cast<uint8_t *>(nax_w.contents);
+    auto *nsb = static_cast<uint16_t *>(nax_sb.contents);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t g128 = 0; g128 < groups128; ++g128) {
+        const uint16_t sc_bf =
+            float_to_bf16(0.0003f * float(1 + ((r + g128 + seed) % 7)));
+        const float sc = bf16_to_float(sc_bf);
+        const uint16_t bi_bf = float_to_bf16(-128.0f * sc);
+        const float bi = bf16_to_float(bi_bf);
+        rs[size_t(r) * groups128 + g128] = sc_bf;
+        rb[size_t(r) * groups128 + g128] = bi_bf;
+        for (uint32_t sub = 0; sub < 2u; ++sub) {
+          const uint32_t g = g128 * 2u + sub;
+          nsb[2 * (size_t(g) * padded_n + r) + 0] = sc_bf;
+          nsb[2 * (size_t(g) * padded_n + r) + 1] = bi_bf;
+          for (uint32_t c = 0; c < 64u; ++c) {
+            const uint8_t code =
+                uint8_t((r * 19u + g * 11u + c * 7u + seed) & 255u);
+            rw[size_t(r) * cols + g * 64u + c] = code;
+            const uint32_t slot =
+                ((c & 12u) << 2u) | ((c >> 2u) & 12u) | (c & 3u);
+            nw_p[((size_t(r >> 4u) * groups64 + g) * 1024u) + (r & 15u) * 64u +
+                 slot] = code;
+            dense[size_t(r) * cols + g * 64u + c] = sc * float(code) + bi;
+          }
+        }
+      }
+    }
+    return std::tuple{rs_w, rs_s, rs_b, nax_w, nax_sb, std::move(dense)};
+  };
+
+  // Use E=16 distinct populated experts (ids in 0..15) so test runs fast in ~20 ms!
+  constexpr uint32_t TEST_E = 16u;
+  auto [gc, gs, gb, g_f] = pack_routed_q4g64(TEST_E, F, H, 11u);
+  auto [uc, us, ub, u_f] = pack_routed_q4g64(TEST_E, F, H, 13u);
+  auto [dc, ds, db, d_f] = pack_routed_q4g64(TEST_E, H, F, 17u);
+  auto [sgc_rs, sgs_rs, sgb_rs, sgc_nax, sgsb_nax, sg_f] =
+      pack_shared_q8g128(F, H, 19u);
+  auto [suc_rs, sus_rs, sub_rs, suc_nax, susb_nax, su_f] =
+      pack_shared_q8g128(F, H, 23u);
+  auto [sdc_rs, sds_rs, sdb_rs, sdc_nax, sdsb_nax, sd_f] =
+      pack_shared_q8g128(H, F, 29u);
+
+  for (uint32_t T : {1u, 4u, 8u}) {
+    auto x_b = m.buffer(size_t(T) * H * 2u);
+    auto ids_b = m.buffer(size_t(T) * TOPK * 4u);
+    auto scores_b = m.buffer(size_t(T) * TOPK * 2u);
+    auto sgate_b = m.buffer(size_t(T) * 2u);
+    fill_bf16(x_b, 0.0625f, 31u + T);
+    fill_bf16(sgate_b, 0.2f, 37u + T);
+    auto *id_p = static_cast<uint32_t *>(ids_b.contents);
+    auto *sc_p = static_cast<uint16_t *>(scores_b.contents);
+    for (uint32_t r = 0; r < T; ++r) {
+      for (uint32_t k = 0; k < TOPK; ++k) {
+        id_p[r * TOPK + k] = (r * 3u + k * 2u) % TEST_E;
+        sc_p[r * TOPK + k] = float_to_bf16(0.125f);
+      }
+    }
+
+    auto mid_rs = m.buffer(size_t(T) * TOPK * F * 2u);
+    auto sh_rs = m.buffer(size_t(T) * F * 2u);
+    auto out_rs = m.buffer(size_t(T) * H * 2u);
+    const std::array<uint32_t, 4> p_rs{T, 0u, 0u, 0u};
+    m.dispatch(p_moe_sw_k8,
+               @[
+                 x_b, ids_b, gc, gs, gb, uc, us, ub, sgc_rs, sgs_rs, sgb_rs,
+                 suc_rs, sus_rs, sub_rs, mid_rs, sh_rs
+               ],
+               p_rs.data(), sizeof(p_rs),
+               MTLSizeMake(64, (TOPK + 1u) * (F / 4u), T),
+               MTLSizeMake(64, 1, 1));
+    m.dispatch(p_moe_dn_k8,
+               @[
+                 mid_rs, sh_rs, ids_b, scores_b, sgate_b, dc, ds, db, sdc_rs,
+                 sds_rs, sdb_rs, out_rs
+               ],
+               p_rs.data(), sizeof(p_rs), MTLSizeMake(96, H / 8u, T),
+               MTLSizeMake(96, 1, 1));
+
+    auto mid_nax = m.buffer(size_t(T) * TOPK * F * 2u);
+    auto sh_nax = m.buffer(size_t(T) * F * 2u);
+    auto out_nax = m.buffer(size_t(T) * H * 2u);
+    const std::array<uint32_t, 4> p_nax{T, 4u | 8u, 0u, 0u};
+    m.dispatch(p_moe_sw_k8,
+               @[
+                 x_b, ids_b, gc, gs, gb, uc, us, ub, sgc_nax, sgsb_nax,
+                 sgsb_nax, suc_nax, susb_nax, susb_nax, mid_nax, sh_nax
+               ],
+               p_nax.data(), sizeof(p_nax),
+               MTLSizeMake(64, (TOPK + 1u) * (F / 4u), T),
+               MTLSizeMake(64, 1, 1));
+    m.dispatch(p_moe_dn_k8,
+               @[
+                 mid_nax, sh_nax, ids_b, scores_b, sgate_b, dc, ds, db, sdc_nax,
+                 sdsb_nax, sdsb_nax, out_nax
+               ],
+               p_nax.data(), sizeof(p_nax), MTLSizeMake(96, H / 8u, T),
+               MTLSizeMake(96, 1, 1));
+
+    // Strict 0-ULP parity: oq_nax_lane_g128_v2 == oq_rowsplit_k128_v1!
+    require(std::memcmp(sh_rs.contents, sh_nax.contents, sh_rs.length) == 0,
+            "qwen4_moe_oq_swiglu_bt_h2048_f512_k8 shared nax_v2 != rowsplit");
+    require(std::memcmp(out_rs.contents, out_nax.contents, out_rs.length) == 0,
+            "qwen4_moe_oq_down_bt_h2048_f512_k8 out nax_v2 != rowsplit");
+
+    // Verify against independent scalar CPU reference at T == 1!
+    if (T == 1u) {
+      const auto *xp = static_cast<const uint16_t *>(x_b.contents);
+      std::vector<float> mid_cpu(TOPK * F), sh_cpu(F);
+      for (uint32_t slot = 0; slot <= TOPK; ++slot) {
+        const uint32_t exp_id = (slot < TOPK) ? id_p[slot] : 0u;
+        for (uint32_t r = 0; r < F; ++r) {
+          double ag = 0.0, au = 0.0;
+          for (uint32_t c = 0; c < H; ++c) {
+            const double xv = double(bf16_to_float(xp[c]));
+            if (slot < TOPK) {
+              ag += xv * double(g_f[(size_t(exp_id) * F + r) * H + c]);
+              au += xv * double(u_f[(size_t(exp_id) * F + r) * H + c]);
+            } else {
+              ag += xv * double(sg_f[size_t(r) * H + c]);
+              au += xv * double(su_f[size_t(r) * H + c]);
+            }
+          }
+          const float gv = bf16_to_float(float_to_bf16(float(ag)));
+          const float uv = bf16_to_float(float_to_bf16(float(au)));
+          const float sw = bf16_to_float(
+              float_to_bf16(bf16_to_float(float_to_bf16(gv / (1.0f + std::exp(-gv)))) * uv));
+          if (slot < TOPK)
+            mid_cpu[slot * F + r] = sw;
+          else
+            sh_cpu[r] = sw;
+        }
+      }
+      const auto *out_gp = static_cast<const uint16_t *>(out_nax.contents);
+      const float g_sig = bf16_to_float(float_to_bf16(
+          1.0f / (1.0f + std::exp(-bf16_to_float(
+                             static_cast<const uint16_t *>(sgate_b.contents)[0])))));
+      for (uint32_t row = 0; row < H; ++row) {
+        float routed_sum = 0.0f;
+        for (uint32_t slot = 0; slot < TOPK; ++slot) {
+          const uint32_t exp_id = id_p[slot];
+          double acc = 0.0;
+          for (uint32_t c = 0; c < F; ++c)
+            acc += double(mid_cpu[slot * F + c]) *
+                   double(d_f[(size_t(exp_id) * H + row) * F + c]);
+          const float vr = bf16_to_float(float_to_bf16(float(acc)));
+          routed_sum += bf16_to_float(
+              float_to_bf16(vr * bf16_to_float(sc_p[slot])));
+        }
+        double sh_acc = 0.0;
+        for (uint32_t c = 0; c < F; ++c)
+          sh_acc += double(sh_cpu[c]) * double(sd_f[size_t(row) * F + c]);
+        const float sh_vr = bf16_to_float(float_to_bf16(float(sh_acc)));
+        const uint16_t ref_bf = float_to_bf16(
+            bf16_to_float(float_to_bf16(routed_sum)) +
+            bf16_to_float(float_to_bf16(g_sig * sh_vr)));
+        const uint16_t u = bf16_ulp_diff(ref_bf, out_gp[row]);
+        if (u > 2) {
+          const float diff =
+              std::fabs(bf16_to_float(ref_bf) - bf16_to_float(out_gp[row]));
+          require(diff <= 2e-3f,
+                  "qwen4_moe_oq_down_bt_h2048_f512_k8 CPU ref mismatch at row " +
+                      std::to_string(row));
+        }
+      }
+    }
+  }
+  std::cout << "[PASS] Qwen4-35B-A3B HC <2048,256> (max_safe_tgs="
+            << max_safe_tgs << ", T=1 & T=1..6 Q8+mixed+MIVFP4e+FWHT64"
+            << " maxULP[act=" << max_h2048_act_ulp
+            << ",inj=" << max_h2048_inj_ulp << ",mix=" << max_h2048_mix_ulp
+            << "] maxMixAbs=" << max_h2048_mix_abs << ", " << agx_stats_str
+            << "; 97x ICB x100 0-deadlock! T=1: miv_fwht="
+            << ms_t1_fwht << " ms [shared=" << ms_t1_fwht_sh
+            << " ms, mixed=" << ms_t1_mix << " ms], q8=" << ms_t1_q8
+            << " ms; T=4: miv_fwht_bt=" << ms_bt_fwht
+            << " ms [shared=" << ms_bt_fwht_sh << " ms, mixed=" << ms_bt_mix
+            << " ms], q8_bt=" << ms_bt_q8
+            << " ms) & oQ4e MoE <2048,512,Top8+1> (T=1,4,8 "
+               "nax_lane_v2==rowsplit 0-ULP)\n";
+}
+
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -4765,6 +5902,7 @@ int main(int argc, char **argv) {
       test_hc_up_mix_bt(metal);
       test_hc_mivfp4_all_t512_t80_bt(metal);
       test_hc_p4b_split_hiocc_and_p5c_bt_t512(metal);
+      test_qwen4_35b_a3b_hc_h2048_r256_and_moe_oq_bt(metal);
       test_widened_norms(metal);
       test_ple_single_dispatch_lookup(metal);
       test_ple_fused_post_proj(metal);

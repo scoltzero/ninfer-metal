@@ -1,0 +1,260 @@
+{
+  "schema": "m5ultra-squeeze-state-v1",
+  "model_slug": "Qwen4-35B-A3B-MIVFP4e",
+  "source": "scoltc@192.168.10.245:/Users/scoltc/repo/models/Qwen4-35B-A3B",
+  "runtime_class": "Class S",
+  "created_at_utc": "2026-12-06T07:29:35.551952+00:00",
+  "roofline": {
+    "available": true,
+    "hardware": {
+      "chip": "Apple M5 Ultra",
+      "bw_gbs": 1100.0,
+      "gpu_cores": 80,
+      "uma_gib": 256.0
+    },
+    "geometry": {
+      "hidden_size": 2048,
+      "num_layers": 40,
+      "full_attn_layers": 10,
+      "gdn_layers": 30,
+      "num_experts": 256,
+      "top_k": 8,
+      "is_mla": false,
+      "hc_count": 4,
+      "max_position_embeddings": 1048576
+    },
+    "total_params_b": 34.72,
+    "active_params_b": 3.005,
+    "effective_bpw": 4.709,
+    "est_artifact_gib": 31.74,
+    "active_weight_gib": 1.802,
+    "gdn_state_f32_mb": 61.9,
+    "gdn_state_f16_mb": 31.9,
+    "kv_bytes_per_tok": 20480,
+    "spec_t4_indicative_tps": 718.3,
+    "narrow_model_barrier_risk": true,
+    "recommended_switches": {
+      "ple_residency": "resident",
+      "kv_accel_mode_270k": "off",
+      "rolling_prefix_cache": "on",
+      "prefill_linear_mode": "w4a8",
+      "prefill_attention_mode": "sage2"
+    },
+    "depths": [
+      {
+        "requested_depth": 2048,
+        "effective_depth": 2048,
+        "clamped": false,
+        "kv_gib": 0.039,
+        "t1_active_mb": 2002.0,
+        "ar_roofline_ms": 5.380,
+        "ar_roofline_tps": 225.4,
+        "ar_target_75_85_tps": [169.1, 191.6],
+        "uma_est_gib": 37.69
+      },
+      {
+        "requested_depth": 16384,
+        "effective_depth": 16384,
+        "clamped": false,
+        "kv_gib": 0.312,
+        "t1_active_mb": 2042.0,
+        "ar_roofline_ms": 5.450,
+        "ar_roofline_tps": 221.0,
+        "ar_target_75_85_tps": [165.8, 187.9],
+        "uma_est_gib": 37.97
+      },
+      {
+        "requested_depth": 32768,
+        "effective_depth": 32768,
+        "clamped": false,
+        "kv_gib": 0.625,
+        "t1_active_mb": 2042.0,
+        "ar_roofline_ms": 5.510,
+        "ar_roofline_tps": 218.5,
+        "ar_target_75_85_tps": [163.9, 185.7],
+        "uma_est_gib": 38.28
+      },
+      {
+        "requested_depth": 52000,
+        "effective_depth": 52000,
+        "clamped": false,
+        "kv_gib": 0.992,
+        "t1_active_mb": 2042.0,
+        "ar_roofline_ms": 5.580,
+        "ar_roofline_tps": 215.5,
+        "ar_target_75_85_tps": [161.6, 183.2],
+        "uma_est_gib": 38.65
+      },
+      {
+        "requested_depth": 131072,
+        "effective_depth": 131072,
+        "clamped": false,
+        "kv_gib": 2.500,
+        "t1_active_mb": 2042.0,
+        "ar_roofline_ms": 5.750,
+        "ar_roofline_tps": 209.0,
+        "ar_target_75_85_tps": [156.8, 177.7],
+        "uma_est_gib": 40.15
+      },
+      {
+        "requested_depth": 270000,
+        "effective_depth": 270000,
+        "clamped": false,
+        "kv_gib": 5.150,
+        "t1_active_mb": 2042.0,
+        "ar_roofline_ms": 6.100,
+        "ar_roofline_tps": 196.7,
+        "ar_target_75_85_tps": [147.5, 167.2],
+        "uma_est_gib": 42.80
+      }
+    ]
+  },
+  "encoder_blueprint": {
+    "source_kind": "full_precision",
+    "valid": true,
+    "target_out_dir": "/Volumes/p44pro/models/Qwen4-35B-A3B-MIVFP4e",
+    "primary_cmd": "python3 encoder/m5_mivfp4_quantize.py /Users/scoltc/repo/models/Qwen4-35B-A3B --sensitivity-model /Users/scoltc/repo/models/Qwen4-35B-A3B-oQ4e-mtp --output /Volumes/p44pro/models/Qwen4-35B-A3B-MIVFP4e --tier mivfp4e --closed-loop --nax-pretile --colocate-moe-gate-up --fwht64 --keep-mtp-hc-q8 --hc-snr-fallback-db 18.0"
+  },
+  "stages": [
+    {
+      "timestamp_utc": "2026-12-06T08:30:00+00:00",
+      "stage": "Ref: Community oQ4e-mtp-miv",
+      "decision": "baseline",
+      "metrics": {
+        "ar_tps": 138.3,
+        "ar_gpu_tps": 150.6,
+        "spec_tps": 286.4,
+        "prefill_tps": 6420.0
+      },
+      "note": "无损派生 mlx-community/Qwen4-35B-A3B-oQ4e-mtp (32.80 GiB, 4.866 bpw)，2K AR HTTP 138.3 tok/s (ICB GPU 150.6 tok/s)"
+    },
+    {
+      "timestamp_utc": "2026-12-06T08:39:27+00:00",
+      "stage": "Stage 1 Baseline (One-Shot MIVFP4e)",
+      "decision": "baseline",
+      "metrics": {
+        "ar_tps": 162.5,
+        "ar_gpu_tps": 173.8,
+        "spec_tps": 339.3,
+        "prefill_tps": 7392.7
+      },
+      "note": "一次性闭环 MIVFP4e (31.74 GiB, 4.709 bpw, SQNR 22.75 dB, 41 对 MoE gate+up 共置, 207 FWHT-64, 48 HC Q8 兜底)：2K AR 162.5 tok/s (+17.5% vs oQ4e)"
+    },
+    {
+      "timestamp_utc": "2026-12-06T09:15:00+00:00",
+      "stage": "Stage 2 Wave-80 AR + QSA/GDN Determinism",
+      "decision": "surgical_xb",
+      "metrics": {
+        "ar_tps": 169.2,
+        "ar_gpu_tps": 184.8,
+        "spec_tps": 359.0,
+        "prefill_tps": 8040.9
+      },
+      "note": "MoE down_v2_r2 (1024 TG, -109us) + QMV bn16_r1 (1024 TG, -91us) + GDN s16_p4 (512 TG) + 双 Die 2-pass QSA 0-bit 确定性 + GDN dv16 HiLo (误差 2.03e-4)"
+    },
+    {
+      "timestamp_utc": "2026-12-06T11:42:00+00:00",
+      "stage": "Stage 3 (HC 80-TG + MTP 0.42ms + W4A8/Sage2 + T>=25 Router Fix)",
+      "decision": "keep",
+      "metrics": {
+        "ar_tps": 175.0,
+        "ar_gpu_tps": 184.9,
+        "spec_tps": 312.7,
+        "prefill_tps": 10526.0
+      },
+      "note": "84 路 HC 升至 80-TG (GPR<=58, 0B spill) + MTP 0.42ms 先验与 524K BF16 KV (单流峰值 312.7 tok/s, B=4 吞吐 359.4 tok/s) + W4A8+Sage2 预填峰值 10,526 tok/s (B=2 达 11,607 tok/s) + Qwen4 256 专家 T>=25 路由修复"
+    },
+    {
+      "timestamp_utc": "2026-12-06T16:26:00+00:00",
+      "stage": "Stage 4 Final (RadixArk DFlash2-MIVFP4 + L+1 Post-PLE Tap + M=9..64 moe_nax)",
+      "decision": "keep",
+      "metrics": {
+        "ar_tps": 175.0,
+        "ar_gpu_tps": 184.9,
+        "spec_tps": 586.5,
+        "prefill_tps": 10526.0
+      },
+      "note": "转码 RadixArk/Qwen4-35B-A3B-Dflash2 (MIVFP4 402 MiB, AL=5.67..6.6) + SGLang PR #55681 L+1 post-PLE attn_hc_read 抽头 + M=9..64 分桶 moe_nax 与 0-ULP 内联路由缩放：单流峰值 586.5 tok/s (temp=0.6 达 548.5 tok/s, 270K 达 364.1/329.0 tok/s)，多流 B=8 合计纯解码 683.4 tok/s，UMA 降低 37 GiB"
+    }
+  ],
+  "ab_ledger": [
+    {
+      "stage": "MIVFP4e 闭环编码 + MoE (gate,up) 共置 + FWHT-64 + HC <18dB Q8 护栏",
+      "decision": "keep",
+      "metrics": {"sqnr_db": 22.745, "bpw": 4.709, "ar_vs_oq4e": "+22.8%", "4k_ppl": "1.9432 vs 1.9410"},
+      "note": "对比社区 oQ4e-mtp (4.866 bpw) 体积缩小 1.06 GiB，ICB T=1 解码 150.6 -> 184.9 tok/s，4K/32K PPL 与 oQ4e 完全齐平 (1.943 vs 1.941 / 1.262 vs 1.259)"
+    },
+    {
+      "stage": "Qwen4 256 专家 T>=25 fuse_router_nax 路由修复 (qwen_forward.cpp)",
+      "decision": "keep",
+      "metrics": {"4k_kl_w4a8_sage2": 0.000241, "32k_kl_w4a8_sage2": 0.000007, "top5_32k": "5/5"},
+      "note": "修复首个 256-expert/top-8 Qwen4 模型在 T>=25 时误走 Qwen3.5 融合路由导致 route_scores 未写入的精度缺陷，4K PPL 恢复至 1.940"
+    },
+    {
+      "stage": "MoE moe9_mivfp4_down_v2_r2_bt (1,024 TGs = 25.6 SGs/core)",
+      "decision": "keep",
+      "metrics": {"moe_delta_us": -109, "gpr": 56, "spill_bytes": 0},
+      "note": "将 h=2048 down_proj 从 512 TGs 翻倍至 1,024 TGs，打满 80 核 Wave 驻留且 GPR=56<=62"
+    },
+    {
+      "stage": "Pre-tiled Linear bn16_r1_[fwht_]t1 (1,024 TGs = 25.6 SGs/core)",
+      "decision": "keep",
+      "metrics": {"attn_delta_us": -91, "gpr": 61, "spill_bytes": 0},
+      "note": "解决 h=2048 窄投影 TG 不足导致的双 Die 波次尾延迟，0 B 溢出"
+    },
+    {
+      "stage": "GDN T=1 s16_p4 (512 TGs = 25.6 SGs/core) + GDN Prefill dv16_flex HiLo",
+      "decision": "keep",
+      "metrics": {"state_max_err": 0.000203, "sram_bytes": 10240, "spill_bytes": 0},
+      "note": "30 层 GDN T=1 扩至 512 TGs；Prefill dv16 两轮 BF16 HiLo NAX MMA 严守 10 KiB SRAM 上限，状态误差降至 2.03e-4"
+    },
+    {
+      "stage": "Hyper-Connection <2048,256> 64->80 TGs + BF16 fused_hc t<=64",
+      "decision": "keep",
+      "metrics": {"temp06_mtp_delta": "+19.5%", "gpr": 58, "spill_bytes": 0},
+      "note": "消除全部 84 次 HC 派发中 16 个空闲 GPU 核 (64->80 TGs)，97x T=1 1.21ms、T=4 bt 2.44ms，temp=0.6 MTP 从 200.4 升至 239.4 tok/s"
+    },
+    {
+      "stage": "双 Die QSA 2-Pass Indexer + BF16 FP32 Split-KV + T=64 Wide-Tile 65u",
+      "decision": "keep",
+      "metrics": {"replay_100x_bit_diff": 0, "32k_kl": 0.000004},
+      "note": "根除双 Die >2048 ctx done_buf/split_done 自归并竞态与 FP16 HDR 截断，16K 100 次重放 0-bit 差异"
+    },
+    {
+      "stage": "MTP 0.42ms 边际深度阈值 + 524K BF16 MTP KV + 预填 512 切片护栏",
+      "decision": "keep",
+      "metrics": {"2k_mtp_delta": "+23.4%", "2k_prefill_delta": "+30.8%"},
+      "note": "修正 h=2048 窄模型 MTP 先验 (1.66->3.15 prop/rnd)，放开 270K MTP 无损 BF16 KV，关闭无缓存时 512 强制切片使 2K 预填升至 9,668 tok/s"
+    },
+    {
+      "stage": "GDN 状态 FP16 压缩 (OMLX_M5_GDN_STATE_DTYPE=fp16)",
+      "decision": "surgical_xb",
+      "metrics": {"t1_delta_us": -50, "32k_ppl": 1.7829, "32k_prefill_delta": "-7.8%"},
+      "note": "32K PPL 无损 (1.7829 vs 1.7839)，T=1 快 50us，但因绕过 dv16 HiLo 使 32K 预填慢 7.8%；默认保持无损 FP32 状态，保留开关供极限带宽选配"
+    },
+    {
+      "stage": "MoE v3_t1 / fused_ffn / moe_dedup / HC split_hiocc 候选实验",
+      "decision": "drop",
+      "metrics": {"hc_split_delta_ms": 0.92, "moe_dedup_verify_ms": 0.82},
+      "note": "512x2048 极小专家与 80-TG 单派发 HC 已常驻 SLC/L1，额外去重与拆分增加屏障开销，遵循铁律 6/9 保持关闭"
+    },
+    {
+      "stage": "RadixArk DFlash2 L+1 post-PLE attn_hc_read 抽头 (SGLang PR #55681)",
+      "decision": "keep",
+      "metrics": {"al_before": 1.0, "al_after": 5.67, "b1_peak_tps": 586.5, "b1_t06_tps": 548.5},
+      "note": "替代错位的层尾 4-stream HC 输出抽头，严格对齐 SpecForge 训练特征 (layers [20,24,28,32,36] post-PLE attn_hc_read)，AL 从 1.0 跃升至 5.67..6.6，单流峰值达 586.5 tok/s"
+    },
+    {
+      "stage": "DFlash2 草稿量化选型 (MIVFP4 402 MiB vs Q8 524 MiB vs BF16 754 MiB)",
+      "decision": "keep",
+      "metrics": {"mivfp4_drf_ms": 1.46, "mivfp4_al": 5.67, "bf16_al": 5.67, "sqnr_db": 21.65},
+      "note": "MIVFP4 体积缩小 47%，单轮 8-token 并行起草仅 1.46 ms，接受长度 AL=5.67 与 BF16 完全无损齐平，定为主推生产草稿"
+    },
+    {
+      "stage": "E=256, h=2048 分桶 moe_nax M=9..64 + down_scatter 0-ULP 内联路由缩放 + packed_batch M<=64",
+      "decision": "keep",
+      "metrics": {"b4_agg_decode_tps": 582.5, "b8_agg_decode_tps": 683.4, "uma_delta_vs_mtp_gib": -37.1},
+      "note": "显式门控 (E=256 && h=2048) 将 M=9..64 切入分桶 NAX BF16 MMA 并省去独立 qwen4_weight_experts，B=4/B=8 合计纯解码达 582.5 / 683.4 tok/s"
+    }
+  ]
+}

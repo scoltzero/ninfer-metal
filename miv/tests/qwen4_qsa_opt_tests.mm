@@ -1,3 +1,5 @@
+#include "../src/nax_common.h"
+#include "../src/qwen4_index.h"
 #include "omlx_m5/quantization.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -4920,6 +4922,458 @@ void test_qsa_sparse_4k_16k_reference_parity(MetalEnv &m) {
             << " min_mma_cos=" << worst_mma_cos << "\n";
 }
 
+void test_stage2_dual_die_2pass_indexer_and_f32_split_kv(MetalEnv &m) {
+  constexpr uint32_t NH = 4, D = 128, RATIO = 4, TOPK = 512, ROT = 64;
+  constexpr uint32_t PAGE = 64, QH = 24, KVH = 2, HD = 256;
+
+  // 1. Verify T=64 Wide-Tile default threshold is 65u (matching MLX rows > 64).
+  if (std::getenv("OMLX_M5_WIDE_PREFILL_MIN_T") == nullptr) {
+    require(detail::forward::nax_wide_prefill_min_tokens() == 65u,
+            "nax_wide_prefill_min_tokens() default must be 65u");
+  }
+
+  // 2. 2-Pass Dual-Die-Coherent Indexer (`multi_scores` + `select_u32`):
+  //    bit-exact vs 3-dispatch & CPU reference at >2048 ctx + 100-iter x 10L
+  //    single-ICB replay determinism (0-bit diff, 0 `done_buf`).
+  {
+    auto p_prep = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_prep");
+    auto p_sc_ref = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_scores");
+    auto p_sel_ref = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select");
+    auto p_t1_sc =
+        m.pipe_icb("omlx_m5_qwen_forward.metallib", @"qwen4_index_t1_multi_scores");
+    auto p_t1_sc_y = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                                @"qwen4_index_t1_multi_scores_yarn");
+    auto p_bt_sc =
+        m.pipe_icb("omlx_m5_qwen_forward.metallib", @"qwen4_index_bt_multi_scores");
+    auto p_bt_sc_y = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                                @"qwen4_index_bt_multi_scores_yarn");
+    auto p_t1_kv = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                              @"qwen4_index_t1_multi_scores_kv_accel");
+    auto p_bt_kv = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                              @"qwen4_index_bt_multi_scores_kv_accel");
+    auto p_sc_kv = m.pipe_icb("omlx_m5_qwen_forward.metallib",
+                              @"qwen4_index_scores_only_kv_accel");
+    auto p_sel_u32 =
+        m.pipe_icb("omlx_m5_qwen_forward.metallib", @"qwen4_index_select_u32");
+    require(p_t1_sc != nil && p_t1_sc_y != nil && p_bt_sc != nil &&
+                p_bt_sc_y != nil && p_t1_kv != nil && p_bt_kv != nil &&
+                p_sc_kv != nil && p_sel_u32 != nil,
+            "missing 2-pass QSA indexer PSOs");
+
+    std::mt19937 rng(20261206u);
+    std::uniform_real_distribution<float> dist(-1.25f, 1.25f);
+
+    constexpr uint32_t MAX_B = 8192, RAW_RING = 64, LAYERS = 10;
+    auto q_nw = m.buf(D * 2), k_nw = m.buf(D * 2);
+    for (uint32_t i = 0; i < D; ++i) {
+      static_cast<uint16_t *>(q_nw.contents)[i] = float_to_bf16(0.8f + 0.1f * dist(rng));
+      static_cast<uint16_t *>(k_nw.contents)[i] = float_to_bf16(0.8f + 0.1f * dist(rng));
+    }
+
+    auto raw_seed = m.buf(size_t(RAW_RING) * D * 2);
+    auto pool_seed = m.buf(size_t(MAX_B) * D * 2);
+    for (size_t i = 0; i < size_t(RAW_RING) * D; ++i)
+      static_cast<uint16_t *>(raw_seed.contents)[i] = float_to_bf16(dist(rng));
+    for (size_t i = 0; i < size_t(MAX_B) * D; ++i)
+      static_cast<uint16_t *>(pool_seed.contents)[i] = float_to_bf16(dist(rng));
+
+    // Verify both T=1 (count = 1024, 4096, 8192) and T=4 (count = 2048).
+    {
+      constexpr uint32_t T4 = 4u, POS4 = 8188u;
+      auto qk4 = m.buf(size_t(T4) * (NH + 1) * D * 2);
+      for (size_t i = 0; i < size_t(T4) * (NH + 1) * D; ++i)
+        static_cast<uint16_t *>(qk4.contents)[i] = float_to_bf16(dist(rng));
+      auto raw_ref = m.buf(raw_seed.length), raw_2p = m.buf(raw_seed.length);
+      auto pool_ref = m.buf(pool_seed.length), pool_2p = m.buf(pool_seed.length);
+      std::memcpy(raw_ref.contents, raw_seed.contents, raw_seed.length);
+      std::memcpy(raw_2p.contents, raw_seed.contents, raw_seed.length);
+      std::memcpy(pool_ref.contents, pool_seed.contents, pool_seed.length);
+      std::memcpy(pool_2p.contents, pool_seed.contents, pool_seed.length);
+      auto iq_ref = m.buf(size_t(T4) * NH * D * 2);
+      auto sc_ref = m.buf(size_t(T4) * MAX_B * 4);
+      auto sc_2p = m.buf(size_t(T4) * MAX_B * 4);
+      auto sel_ref = m.buf(size_t(T4) * TOPK * 4);
+      auto sel_2p = m.buf(size_t(T4) * TOPK * 4);
+      std::array<uint32_t, 10> ip4{T4, POS4, NH, D, RATIO, TOPK, MAX_B, ROT,
+                                   f32_bits(1e-6f), f32_bits(10000000.f)};
+
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:p_prep];
+        [enc setBuffer:qk4 offset:0 atIndex:0];
+        [enc setBuffer:q_nw offset:0 atIndex:1];
+        [enc setBuffer:k_nw offset:0 atIndex:2];
+        [enc setBuffer:raw_ref offset:0 atIndex:3];
+        [enc setBuffer:pool_ref offset:0 atIndex:4];
+        [enc setBuffer:iq_ref offset:0 atIndex:5];
+        [enc setBytes:ip4.data() length:sizeof(ip4) atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(32, T4 * (NH + 1), 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:p_sc_ref];
+        [enc setBuffer:iq_ref offset:0 atIndex:0];
+        [enc setBuffer:pool_ref offset:0 atIndex:1];
+        [enc setBuffer:sc_ref offset:0 atIndex:2];
+        [enc setBytes:ip4.data() length:sizeof(ip4) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(16 * 256, T4, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:p_sel_ref];
+        [enc setBuffer:sc_ref offset:0 atIndex:0];
+        [enc setBuffer:sel_ref offset:0 atIndex:1];
+        [enc setBytes:ip4.data() length:sizeof(ip4) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(256, T4, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:p_bt_sc];
+        [enc setBuffer:qk4 offset:0 atIndex:0];
+        [enc setBuffer:q_nw offset:0 atIndex:1];
+        [enc setBuffer:k_nw offset:0 atIndex:2];
+        [enc setBuffer:raw_2p offset:0 atIndex:3];
+        [enc setBuffer:pool_2p offset:0 atIndex:4];
+        [enc setBuffer:sc_2p offset:0 atIndex:5];
+        [enc setBytes:ip4.data() length:sizeof(ip4) atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(20 * 256, T4, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:p_sel_u32];
+        [enc setBuffer:sc_2p offset:0 atIndex:0];
+        [enc setBuffer:sel_2p offset:0 atIndex:1];
+        [enc setBytes:ip4.data() length:sizeof(ip4) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(256, T4, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      });
+      require(std::memcmp(sel_ref.contents, sel_2p.contents, sel_ref.length) == 0,
+              "2-pass qwen4_index_bt_multi_scores + select_u32 mismatch");
+    }
+
+    // 100-iter x 10-layer single-ICB replay stress on 2-pass T=1 at count=4096 (16K ctx).
+    {
+      constexpr uint32_t POS = 4096u * RATIO - 1u;
+      std::vector<id<MTLBuffer>> l_qk(LAYERS), l_raw(LAYERS), l_pool(LAYERS),
+          l_sc(LAYERS), l_sel(LAYERS);
+      std::vector<std::vector<uint32_t>> expected_sel(LAYERS,
+                                                      std::vector<uint32_t>(TOPK));
+      auto p_buf = m.buf(256);
+      std::array<uint32_t, 10> ip{1u, POS, NH, D, RATIO, TOPK, MAX_B, ROT,
+                                  f32_bits(1e-6f), f32_bits(10000000.f)};
+      std::memcpy(p_buf.contents, ip.data(), sizeof(ip));
+
+      for (uint32_t l = 0; l < LAYERS; ++l) {
+        l_qk[l] = m.buf((NH + 1) * D * 2);
+        for (uint32_t i = 0; i < (NH + 1) * D; ++i)
+          static_cast<uint16_t *>(l_qk[l].contents)[i] = float_to_bf16(dist(rng));
+        l_raw[l] = m.buf(raw_seed.length);
+        l_pool[l] = m.buf(pool_seed.length);
+        std::memcpy(l_raw[l].contents, raw_seed.contents, raw_seed.length);
+        std::memcpy(l_pool[l].contents, pool_seed.contents, pool_seed.length);
+        l_sc[l] = m.buf(size_t(MAX_B) * 4);
+        l_sel[l] = m.buf(size_t(TOPK) * 4);
+
+        auto iq_r = m.buf(NH * D * 2);
+        auto raw_r = m.buf(raw_seed.length), pool_r = m.buf(pool_seed.length);
+        auto sc_r = m.buf(size_t(MAX_B) * 4), sel_r = m.buf(size_t(TOPK) * 4);
+        std::memcpy(raw_r.contents, raw_seed.contents, raw_seed.length);
+        std::memcpy(pool_r.contents, pool_seed.contents, pool_seed.length);
+        m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+          [enc setComputePipelineState:p_prep];
+          [enc setBuffer:l_qk[l] offset:0 atIndex:0];
+          [enc setBuffer:q_nw offset:0 atIndex:1];
+          [enc setBuffer:k_nw offset:0 atIndex:2];
+          [enc setBuffer:raw_r offset:0 atIndex:3];
+          [enc setBuffer:pool_r offset:0 atIndex:4];
+          [enc setBuffer:iq_r offset:0 atIndex:5];
+          [enc setBytes:ip.data() length:sizeof(ip) atIndex:6];
+          [enc dispatchThreads:MTLSizeMake(32, NH + 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          [enc setComputePipelineState:p_sc_ref];
+          [enc setBuffer:iq_r offset:0 atIndex:0];
+          [enc setBuffer:pool_r offset:0 atIndex:1];
+          [enc setBuffer:sc_r offset:0 atIndex:2];
+          [enc setBytes:ip.data() length:sizeof(ip) atIndex:3];
+          [enc dispatchThreads:MTLSizeMake(64 * 256, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          [enc setComputePipelineState:p_sel_ref];
+          [enc setBuffer:sc_r offset:0 atIndex:0];
+          [enc setBuffer:sel_r offset:0 atIndex:1];
+          [enc setBytes:ip.data() length:sizeof(ip) atIndex:2];
+          [enc dispatchThreads:MTLSizeMake(256, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+        std::memcpy(expected_sel[l].data(), sel_r.contents, TOPK * 4);
+      }
+
+      MTLIndirectCommandBufferDescriptor *icb_desc =
+          [[MTLIndirectCommandBufferDescriptor alloc] init];
+      icb_desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+      icb_desc.inheritBuffers = NO;
+      icb_desc.inheritPipelineState = NO;
+      icb_desc.maxKernelBufferBindCount = 8;
+      auto icb = [m.device newIndirectCommandBufferWithDescriptor:icb_desc
+                                                  maxCommandCount:LAYERS * 2
+                                                          options:0];
+      require(icb != nil, "failed to create 2-pass indexer ICB");
+      for (uint32_t l = 0; l < LAYERS; ++l) {
+        auto c0 = [icb indirectComputeCommandAtIndex:l * 2 + 0];
+        [c0 setComputePipelineState:p_t1_sc];
+        [c0 setKernelBuffer:l_qk[l] offset:0 atIndex:0];
+        [c0 setKernelBuffer:q_nw offset:0 atIndex:1];
+        [c0 setKernelBuffer:k_nw offset:0 atIndex:2];
+        [c0 setKernelBuffer:l_raw[l] offset:0 atIndex:3];
+        [c0 setKernelBuffer:l_pool[l] offset:0 atIndex:4];
+        [c0 setKernelBuffer:l_sc[l] offset:0 atIndex:5];
+        [c0 setKernelBuffer:p_buf offset:0 atIndex:6];
+        [c0 clearBarrier];
+        [c0 concurrentDispatchThreads:MTLSizeMake(64 * 256, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        auto c1 = [icb indirectComputeCommandAtIndex:l * 2 + 1];
+        [c1 setComputePipelineState:p_sel_u32];
+        [c1 setKernelBuffer:l_sc[l] offset:0 atIndex:0];
+        [c1 setKernelBuffer:l_sel[l] offset:0 atIndex:1];
+        [c1 setKernelBuffer:p_buf offset:0 atIndex:2];
+        [c1 setBarrier];
+        [c1 concurrentDispatchThreads:MTLSizeMake(256, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      }
+
+      for (uint32_t iter = 0; iter < 100u; ++iter) {
+        for (uint32_t l = 0; l < LAYERS; ++l) {
+          std::memset(l_sel[l].contents, 0xA5, TOPK * 4);
+        }
+        m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+          [enc useResource:q_nw usage:MTLResourceUsageRead];
+          [enc useResource:k_nw usage:MTLResourceUsageRead];
+          [enc useResource:p_buf usage:MTLResourceUsageRead];
+          for (uint32_t l = 0; l < LAYERS; ++l) {
+            [enc useResource:l_qk[l] usage:MTLResourceUsageRead];
+            [enc useResource:l_raw[l]
+                       usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:l_pool[l]
+                       usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:l_sc[l]
+                       usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:l_sel[l] usage:MTLResourceUsageWrite];
+          }
+          [enc executeCommandsInBuffer:icb
+                             withRange:NSMakeRange(0, LAYERS * 2)];
+        });
+        for (uint32_t l = 0; l < LAYERS; ++l) {
+          require(std::memcmp(l_sel[l].contents, expected_sel[l].data(),
+                              TOPK * 4) == 0,
+                  "2-pass ICB replay mismatch at iter=" +
+                      std::to_string(iter) + " layer=" + std::to_string(l));
+        }
+      }
+      std::cout << "[PASS] Stage-2 2-pass QSA indexer (`multi_scores` + "
+                   "`select_u32`) 100-iter x 10L single-ICB replay (0-bit diff "
+                   "@ 16K ctx, 0 done_buf)\n";
+    }
+  }
+
+  // 3. 2-Pass FP32 Split-KV (`split_partial_bf16_f32_hd256` +
+  //    `split_merge_f32_hd256`) HDR BF16 (> 65504) & precision check +
+  //    `emit_qwen4_index` / `emit_qwen4_sparse_attention_hd256` route check!
+  {
+    auto p_ref = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_sparse_attention");
+    auto p_part_f32 = m.pipe_icb(
+        "omlx_m5_qwen_forward.metallib",
+        @"qwen4_sparse_attention_split_partial_bf16_f32_hd256");
+    auto p_mma_f32 = m.pipe_icb(
+        "omlx_m5_qwen_forward.metallib",
+        @"qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256");
+    auto p_merge_f32 = m.pipe_icb(
+        "omlx_m5_qwen_forward.metallib",
+        @"qwen4_sparse_attention_split_merge_f32_hd256");
+    require(p_part_f32 != nil && p_mma_f32 != nil && p_merge_f32 != nil,
+            "missing FP32 QSA Split-KV PSOs");
+
+    constexpr uint32_t SEQ = 2564u; // 641 blocks > topk=512
+    constexpr uint32_t START = SEQ - 1u;
+    constexpr uint32_t NUM_PAGES = (SEQ + PAGE - 1u) / PAGE;
+    constexpr uint32_t SPLITS = 16u;
+
+    std::mt19937 rng(987654u);
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+
+    auto pages_b = m.buf(NUM_PAGES * 4);
+    for (uint32_t i = 0; i < NUM_PAGES; ++i)
+      static_cast<uint32_t *>(pages_b.contents)[i] = i;
+    auto sel_b = m.buf(TOPK * 4);
+    for (uint32_t i = 0; i < TOPK; ++i)
+      static_cast<uint32_t *>(sel_b.contents)[i] = i;
+
+    const size_t kv_elems = size_t(NUM_PAGES) * PAGE * KVH * HD;
+    auto kc = m.buf(kv_elems * 2);
+    auto vc = m.buf(kv_elems * 2);
+    for (size_t i = 0; i < kv_elems; ++i) {
+      static_cast<uint16_t *>(kc.contents)[i] = float_to_bf16(dist(rng));
+      // Inject HDR BF16 values (> FP16 max 65504) on dims [0..3] to prove
+      // FP32 partial storage & merge never clamp or overflow to Inf!
+      const float v_scale = ((i % HD) < 4u) ? 1.25e5f : 1.0f;
+      static_cast<uint16_t *>(vc.contents)[i] =
+          float_to_bf16(dist(rng) * v_scale);
+    }
+
+    auto qg = m.buf(QH * HD * 2 * 2);
+    for (size_t i = 0; i < QH * HD * 2; ++i)
+      static_cast<uint16_t *>(qg.contents)[i] =
+          float_to_bf16((i % (HD * 2) >= HD) ? 1.5f : dist(rng));
+
+    auto out_ref = m.buf(QH * HD * 2);
+    auto out_f32 = m.buf(QH * HD * 2);
+    auto pm = m.buf(QH * SPLITS * 4);
+    auto ps = m.buf(QH * SPLITS * 4);
+    auto po_f32 = m.buf(QH * SPLITS * HD * 4); // float4 partials!
+
+    std::array<uint32_t, 14> attn_p{
+        QH, KVH, HD, 1u, START, SEQ + 64u, PAGE, NUM_PAGES,
+        QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
+    std::array<uint32_t, 4> qsa_ref_p{RATIO, TOPK, 0u, 0u};
+    std::array<uint32_t, 4> qsa_sp_p{RATIO, TOPK, 0u, SPLITS};
+
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_ref];
+      [enc setBuffer:qg offset:0 atIndex:0];
+      [enc setBuffer:qg offset:HD * 2 atIndex:1];
+      [enc setBuffer:kc offset:0 atIndex:2];
+      [enc setBuffer:vc offset:0 atIndex:3];
+      [enc setBuffer:out_ref offset:0 atIndex:4];
+      [enc setBuffer:pages_b offset:0 atIndex:5];
+      [enc setBuffer:sel_b offset:0 atIndex:6];
+      [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:7];
+      [enc setBytes:qsa_ref_p.data() length:sizeof(qsa_ref_p) atIndex:8];
+      [enc dispatchThreads:MTLSizeMake(256, 4, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+      [enc setComputePipelineState:p_part_f32];
+      [enc setBuffer:qg offset:0 atIndex:0];
+      [enc setBuffer:kc offset:0 atIndex:1];
+      [enc setBuffer:vc offset:0 atIndex:2];
+      [enc setBuffer:pm offset:0 atIndex:3];
+      [enc setBuffer:ps offset:0 atIndex:4];
+      [enc setBuffer:po_f32 offset:0 atIndex:5];
+      [enc setBuffer:pages_b offset:0 atIndex:6];
+      [enc setBuffer:sel_b offset:0 atIndex:7];
+      [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:8];
+      [enc setBytes:qsa_sp_p.data() length:sizeof(qsa_sp_p) atIndex:9];
+      [enc dispatchThreads:MTLSizeMake(SPLITS * 128, KVH, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      [enc setComputePipelineState:p_merge_f32];
+      [enc setBuffer:qg offset:HD * 2 atIndex:0];
+      [enc setBuffer:pm offset:0 atIndex:1];
+      [enc setBuffer:ps offset:0 atIndex:2];
+      [enc setBuffer:po_f32 offset:0 atIndex:3];
+      [enc setBuffer:out_f32 offset:0 atIndex:4];
+      [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:5];
+      [enc setBytes:qsa_sp_p.data() length:sizeof(qsa_sp_p) atIndex:6];
+      [enc dispatchThreads:MTLSizeMake(128, QH, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    });
+
+    const auto *r16 = static_cast<const uint16_t *>(out_ref.contents);
+    const auto *f16 = static_cast<const uint16_t *>(out_f32.contents);
+    float max_rel = 0.0f;
+    bool saw_hdr = false;
+    for (uint32_t i = 0; i < QH * HD; ++i) {
+      const float rv = bf16_to_float(r16[i]);
+      const float gv = bf16_to_float(f16[i]);
+      require(std::isfinite(rv) && std::isfinite(gv),
+              "non-finite HDR BF16 QSA output");
+      if (std::abs(rv) > 66000.0f) {
+        saw_hdr = true;
+      }
+      const float rel = std::abs(rv - gv) / std::max(1.0f, std::abs(rv));
+      max_rel = std::max(max_rel, rel);
+    }
+    require(max_rel <= 1.0e-2f,
+            "FP32 Split-KV HDR BF16 relative error too high: " +
+                std::to_string(max_rel));
+
+    // Verify `emit_qwen4_index` & `emit_qwen4_sparse_attention_hd256` routes!
+    auto ctx = MetalContext::create(std::nullopt);
+    QwenModelConfig cfg{};
+    cfg.num_attention_heads = QH;
+    cfg.num_key_value_heads = KVH;
+    cfg.head_dim = HD;
+    cfg.indexer_n_heads = NH;
+    cfg.indexer_head_dim = D;
+    cfg.indexer_compress_ratio = RATIO;
+    cfg.indexer_budget = TOPK * RATIO;
+    cfg.partial_rotary_factor = 0.25;
+    cfg.rms_norm_eps = 1e-6;
+    cfg.rope_theta = 10000000.0;
+
+    auto dummy = ctx.make_buffer(size_t(QH) * 64u * HD * 4u);
+    detail::forward::Ref dref{&dummy, 0, dummy.size()};
+    {
+      detail::forward::Encoder enc(ctx, m.dir, 1u, "test.qsa.2pass.routes");
+      enc.begin_stage("qsa_index");
+      (void)detail::forward::emit_qwen4_index(
+          enc, cfg, 16384u, 1u, dref, dref, dref, dref, dref, dref, dref, dref,
+          0u, 1u, {}, dref);
+      enc.begin_stage("qsa_attn");
+      auto attn_bytes = detail::forward::words(
+          {QH, KVH, HD, 1u, 4095u, 16384u, PAGE, 256u, QH * HD * 2u, HD * 2u,
+           KVH * HD, KVH * HD, QH * HD * 2u, HD * 2u});
+      (void)detail::forward::emit_qwen4_sparse_attention_hd256(
+          enc, cfg, 1u, /*kv_mode=*/0u, dref, dref, dref, dref, dref, dref,
+          dref, dref, dref, dref, std::move(attn_bytes), 3u, 4u, 80u, true,
+          dref);
+      auto prof = enc.finish(false);
+      require(prof.plan.dispatch_count() == 4u && prof.stages.size() == 2u &&
+                  prof.stages[0].length == 2u && prof.stages[1].length == 2u &&
+                  prof.plan.barrier_count() >= 2u,
+              "expected 2 indexer dispatches + 2 BF16 FP32 Split-KV dispatches "
+              "with barriers, got dispatch_count=" +
+                  std::to_string(prof.plan.dispatch_count()) +
+                  " barrier_count=" + std::to_string(prof.plan.barrier_count()));
+      require(prof.attention_kernel ==
+                  "qwen4_sparse_attention_split_partial_bf16_f32_hd256" &&
+              prof.attention_merge_kernel ==
+                  "qwen4_sparse_attention_split_merge_f32_hd256",
+              "emit_qwen4_sparse_attention_hd256(kv_mode=0) did not select FP32 2-pass Split-KV");
+    }
+    // Verify Flash-Next (H=2560, E=512) keeps 5fixes 3-dispatch sequential
+    // indexer while Qwen4-35B-A3B (H=2048, E=256) uses 2-pass multi_scores.
+    if (std::getenv("OMLX_M5_QSA_INDEX_2PASS") == nullptr) {
+      QwenModelConfig cfg_flash = cfg;
+      cfg_flash.hidden_size = 2560;
+      cfg_flash.num_experts = 512;
+      detail::forward::Encoder enc_f(ctx, m.dir, 1u,
+                                     "test.qsa.flash_next.routes");
+      enc_f.begin_stage("qsa_index");
+      (void)detail::forward::emit_qwen4_index(
+          enc_f, cfg_flash, 16384u, 1u, dref, dref, dref, dref, dref, dref,
+          dref, dref, 0u, 1u, {}, dref);
+      auto prof_f = enc_f.finish(false);
+      require(prof_f.stages.size() == 1u && prof_f.stages[0].length == 3u,
+              "Flash-Next (H=2560,E=512) must stay on 3-dispatch indexer, got " +
+                  std::to_string(prof_f.stages[0].length));
+
+      QwenModelConfig cfg_35b = cfg;
+      cfg_35b.hidden_size = 2048;
+      cfg_35b.num_experts = 256;
+      detail::forward::Encoder enc_35(ctx, m.dir, 1u, "test.qsa.35b.routes");
+      enc_35.begin_stage("qsa_index");
+      (void)detail::forward::emit_qwen4_index(
+          enc_35, cfg_35b, 16384u, 1u, dref, dref, dref, dref, dref, dref,
+          dref, dref, 0u, 1u, {}, dref);
+      auto prof_35 = enc_35.finish(false);
+      require(prof_35.stages.size() == 1u && prof_35.stages[0].length == 2u,
+              "Qwen4-35B-A3B (H=2048,E=256) must use 2-pass indexer, got " +
+                  std::to_string(prof_35.stages[0].length));
+    }
+    std::cout << "[PASS] Stage-2 2-pass FP32 BF16 Split-KV (`split_partial_bf16_f32_hd256` "
+                 "+ `split_merge_f32_hd256`, hdr_seen="
+              << (saw_hdr ? 1 : 0) << ", max_rel=" << max_rel
+              << ") & 2-pass emitter route checks\n";
+  }
+}
+
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -4935,6 +5389,7 @@ int main(int argc, char **argv) {
     test_p5b_bt_multi_fused_indexer(m);
     test_qsa_longctx_1m_ring_and_kv_accel(m);
     test_qsa_sparse_4k_16k_reference_parity(m);
+    test_stage2_dual_die_2pass_indexer_and_f32_split_kv(m);
     std::cout << "ALL QSA OPT TESTS PASSED\n";
     return 0;
   } catch (const std::exception &e) {

@@ -23,11 +23,14 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <limits>
+#include <locale>
 #include <memory>
 #include <optional>
 #include <random>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2033,6 +2036,13 @@ MivRequestStatsOut convert_request_stats(const RequestStats &st) noexcept {
   };
 }
 
+struct SpecTelemetryCounters {
+  // Stored in integer microseconds for lock-free atomic accumulation.
+  std::atomic<std::uint64_t> spec_verify_us_total{0};
+  std::atomic<std::uint64_t> spec_draft_us_total{0};
+  std::atomic<std::uint64_t> spec_committed_tokens_total{0};
+};
+
 } // namespace
 
 struct MivGatewayContext {
@@ -2041,6 +2051,8 @@ struct MivGatewayContext {
   ProviderRegistry registry;
   PromptPreparationCache prompt_prep_cache;
   MivControlPlane control_plane;
+  std::shared_ptr<SpecTelemetryCounters> spec_counters =
+      std::make_shared<SpecTelemetryCounters>();
 
   MivGatewayContext(ServeConfig cfg, std::shared_ptr<MultiModelHost> h,
                     ProviderRegistry reg)
@@ -2055,15 +2067,51 @@ struct MivStreamHandle {
   EngineRouter *router = nullptr;
   std::uint64_t request_id = 0;
   RequestStream req_stream;
+  std::shared_ptr<SpecTelemetryCounters> spec_counters;
+  std::atomic<bool> spec_counters_recorded{false};
   std::atomic<bool> cancelled{false};
   std::atomic<bool> soft_stopped{false};
   std::atomic<bool> push_started{false};
   std::thread push_thread;
 
-  MivStreamHandle(std::shared_ptr<ModelInstance> mdl, RequestStream stream)
+  MivStreamHandle(std::shared_ptr<ModelInstance> mdl, RequestStream stream,
+                  std::shared_ptr<SpecTelemetryCounters> counters = {})
       : model(std::move(mdl)),
         router(model != nullptr ? model->router.get() : nullptr),
-        request_id(stream.request_id()), req_stream(std::move(stream)) {}
+        request_id(stream.request_id()), req_stream(std::move(stream)),
+        spec_counters(std::move(counters)) {}
+
+  void record_terminal_stats(const TokenEvent &ev) noexcept {
+    if (!ev.request_stats.has_value() || spec_counters == nullptr) {
+      return;
+    }
+    const bool is_terminal =
+        (ev.kind == EventKind::finished || ev.kind == EventKind::aborted ||
+         ev.kind == EventKind::failed);
+    if (!is_terminal) {
+      return;
+    }
+    if (spec_counters_recorded.exchange(true, std::memory_order_acq_rel)) {
+      return;
+    }
+    const auto &st = *ev.request_stats;
+    if (st.verify_wall_ms > 0.0 && std::isfinite(st.verify_wall_ms)) {
+      const auto us = static_cast<std::uint64_t>(
+          std::llround(st.verify_wall_ms * 1000.0));
+      spec_counters->spec_verify_us_total.fetch_add(us,
+                                                    std::memory_order_relaxed);
+    }
+    if (st.draft_wall_ms > 0.0 && std::isfinite(st.draft_wall_ms)) {
+      const auto us = static_cast<std::uint64_t>(
+          std::llround(st.draft_wall_ms * 1000.0));
+      spec_counters->spec_draft_us_total.fetch_add(us,
+                                                   std::memory_order_relaxed);
+    }
+    if (st.draft_committed > 0U) {
+      spec_counters->spec_committed_tokens_total.fetch_add(
+          st.draft_committed, std::memory_order_relaxed);
+    }
+  }
 
   ~MivStreamHandle() {
     if (push_thread.joinable()) {
@@ -2808,6 +2856,41 @@ int32_t miv_bridge_handle_control_route(
       return MIV_BRIDGE_OK;
     }
 
+    if (handled->status == 200 && req.path == "/metrics" &&
+        ctx->spec_counters != nullptr) {
+      const double verify_ms_total =
+          static_cast<double>(ctx->spec_counters->spec_verify_us_total.load(
+              std::memory_order_relaxed)) /
+          1000.0;
+      const double draft_ms_total =
+          static_cast<double>(ctx->spec_counters->spec_draft_us_total.load(
+              std::memory_order_relaxed)) /
+          1000.0;
+      const std::uint64_t committed_total =
+          ctx->spec_counters->spec_committed_tokens_total.load(
+              std::memory_order_relaxed);
+      std::ostringstream extra;
+      extra.imbue(std::locale::classic());
+      extra << std::fixed << std::setprecision(3)
+            << "# HELP ninfer_metal_spec_verify_ms_total Cumulative "
+               "speculative verify wall time in milliseconds.\n"
+            << "# TYPE ninfer_metal_spec_verify_ms_total counter\n"
+            << "ninfer_metal_spec_verify_ms_total " << verify_ms_total << "\n"
+            << "# HELP ninfer_metal_spec_draft_ms_total Cumulative speculative "
+               "draft wall time in milliseconds.\n"
+            << "# TYPE ninfer_metal_spec_draft_ms_total counter\n"
+            << "ninfer_metal_spec_draft_ms_total " << draft_ms_total << "\n"
+            << "# HELP ninfer_metal_spec_committed_tokens_total Speculative "
+               "committed tokens.\n"
+            << "# TYPE ninfer_metal_spec_committed_tokens_total counter\n"
+            << "ninfer_metal_spec_committed_tokens_total " << committed_total
+            << "\n";
+      if (!handled->body.empty() && handled->body.back() != '\n') {
+        handled->body.push_back('\n');
+      }
+      handled->body.append(extra.str());
+    }
+
     out_response->handled = true;
     out_response->status = handled->status;
     out_response->content_type =
@@ -3032,6 +3115,9 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
         const std::filesystem::path sn(m->chat_template->metadata().source_name);
         if (std::filesystem::is_regular_file(sn, ec)) {
           model_dir = sn.parent_path();
+          if (model_dir.filename() == "tokenizer-compat") {
+            model_dir = model_dir.parent_path();
+          }
         }
       }
       std::string tokenizer_path;
@@ -3040,6 +3126,12 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
         const auto tp = model_dir / "tokenizer.json";
         if (std::filesystem::is_regular_file(tp, ec)) {
           tokenizer_path = tp.string();
+        } else {
+          const auto compat_tp =
+              model_dir / "tokenizer-compat" / "tokenizer.json";
+          if (std::filesystem::is_regular_file(compat_tp, ec)) {
+            tokenizer_path = compat_tp.string();
+          }
         }
       }
 
@@ -3554,7 +3646,8 @@ int32_t miv_bridge_submit_chat(MivGatewayContext *ctx,
     if (out_prepared != nullptr) {
       fill_prepared_out_from_chat(prep, req_id, out_prepared);
     }
-    *out_stream = new MivStreamHandle(prep.model, std::move(req_stream));
+    *out_stream =
+        new MivStreamHandle(prep.model, std::move(req_stream), ctx->spec_counters);
     return MIV_BRIDGE_OK;
   } catch (const RequestCancelledException &) {
     return MIV_BRIDGE_ERR_CANCELLED;
@@ -3959,7 +4052,8 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
       }
     }
 
-    *out_stream = new MivStreamHandle(target, std::move(req_stream));
+    *out_stream =
+        new MivStreamHandle(target, std::move(req_stream), ctx->spec_counters);
     return MIV_BRIDGE_OK;
   } catch (const BridgeHttpError &err) {
     populate_structured_error(out_error, err.status, err.type, err.code,
@@ -4129,6 +4223,7 @@ int32_t miv_stream_next_event_ms(MivStreamHandle *stream, uint32_t timeout_ms,
       out_event->error = alloc_c_string(ev.error, &out_event->error_len);
     }
     if (ev.request_stats.has_value()) {
+      stream->record_terminal_stats(ev);
       out_event->has_stats = true;
       out_event->stats = convert_request_stats(*ev.request_stats);
     }
@@ -4212,6 +4307,7 @@ int32_t miv_stream_start_push(
         view.error = ev.error.data();
         view.error_len = ev.error.size();
         if (ev.request_stats.has_value()) {
+          stream->record_terminal_stats(ev);
           view.has_stats = true;
           view.stats = convert_request_stats(*ev.request_stats);
         }

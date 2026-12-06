@@ -52,6 +52,8 @@ LoadOptions make_options(
   o.prefill_linear_mode = linear_mode;
   o.speculative.backend =
       use_mtp ? SpeculativeBackend::mtp : SpeculativeBackend::none;
+  if (!use_mtp)
+    o.path_overrides["enable_mtp"] = "off";
   o.path_overrides["artifact"] = (fixture_dir / "model.miv").string();
   o.path_overrides["qwen_ar_metallib"] =
       (libraries / "omlx_m5_qwen_ar.metallib").string();
@@ -210,14 +212,15 @@ void test_delegated_prefill_and_packed_batch_gate(
       require(caught_over_slot,
               "secondary slice > 16 rows must throw std::invalid_argument");
 
-      const std::array<std::uint32_t, 16> s0_16{
-          1U, 2U, 3U, 4U, 5U, 6U, 8U, 9U, 1U, 2U, 3U, 4U, 5U, 6U, 8U, 9U};
+      std::vector<std::uint32_t> s0_56(56U);
+      for (std::size_t idx = 0; idx < s0_56.size(); ++idx)
+        s0_56[idx] = std::uint32_t(1U + (idx % 9U));
       const std::array<std::uint32_t, 9> s1_9{1U, 2U, 3U, 4U, 5U,
                                               6U, 8U, 9U, 1U};
       const std::array<PackedSlotSlice, 2> over_tot_slices{{
           {.slot_program = &primary,
            .slot_index = 0U,
-           .tokens = s0_16,
+           .tokens = s0_56,
            .sampling = samp,
            .verify = false},
           {.slot_program = &secondary,
@@ -233,7 +236,7 @@ void test_delegated_prefill_and_packed_batch_gate(
         caught_over_tot = true;
       }
       require(caught_over_tot,
-              "packed prefill total_m > 24 must throw std::out_of_range");
+              "packed prefill total_m > 64 must throw std::out_of_range");
       primary.reset();
       secondary.reset();
     }
@@ -1377,23 +1380,64 @@ void test_qwen4_packed_batch_ar_verify_and_mixed_yarn(
         (void)slots[s]->commit_prefix(2U);
       }
 
-      // Verify total_m = 25 > 24 rejects cleanly with std::out_of_range.
-      const auto v7 = make_token_seq(95U, 7U, vocab);
-      const auto v6 = make_token_seq(96U, 6U, vocab);
-      const std::array<PackedSlotSlice, 4> vf25{{
-          {slots[0], 0U, v7, greedy, true},
-          {slots[1], 1U, v6, greedy, true},
-          {slots[2], 2U, v6, greedy, true},
-          {slots[3], 3U, v6, greedy, true},
-      }};
-      bool caught_m25 = false;
-      try {
-        (void)primary->run_packed_batch(vf25, true, true);
-      } catch (const std::out_of_range &) {
-        caught_m25 = true;
+      // Verify B = 4, M = 32 ({8, 8, 8, 8} <= 64, matching DFlash2 K=7 verify)
+      // matches single-slot oracle verify + commits cleanly.
+      {
+        std::array<std::vector<std::uint32_t>, 4> vtoks32;
+        std::array<PackedSlotSlice, 4> vf32{};
+        for (std::size_t s = 0; s < 4; ++s) {
+          vtoks32[s] = make_token_seq(std::uint32_t(95U + s), 8U, vocab);
+          (void)oracles[s]->verify(vtoks32[s], greedy);
+          vf32[s] = PackedSlotSlice{.slot_program = slots[s],
+                                    .slot_index = std::uint32_t(s),
+                                    .tokens = vtoks32[s],
+                                    .sampling = greedy,
+                                    .verify = true};
+        }
+        (void)primary->run_packed_batch(vf32, true, true);
+        // At M = 32 > 24, packed batch transitions from FP32-LUT moe9_mivfp4_bt
+        // to BF16-unpacked moe_nax MMA while single-slot oracle (M=8) stays on
+        // moe9_mivfp4_bt, so BF16 vs FP32 dequant tolerance is 1e-2 (~5.7e-3).
+        for (std::size_t s = 0; s < 4; ++s) {
+          require(compute_rel_l2(slots[s]->read_logits(8U),
+                                 oracles[s]->read_logits(8U)) < 1e-2,
+                  "Verify M=32 logits rel_l2 >= 1e-2 on slot " +
+                      std::to_string(s));
+          require(compute_rel_l2(
+                      read_bf16_floats(slots[s]->trunk_hidden_buffer(),
+                                       8U * w_hc),
+                      read_bf16_floats(oracles[s]->trunk_hidden_buffer(),
+                                       8U * w_hc)) < 1e-2,
+                  "Verify M=32 4-stream hc_hidden rel_l2 >= 1e-2 on slot " +
+                      std::to_string(s));
+          (void)oracles[s]->commit_prefix(3U);
+          (void)slots[s]->commit_prefix(3U);
+        }
       }
-      require(caught_m25,
-              "qwen4_exp total_m=25 must throw std::out_of_range");
+
+      // Verify >8 slices (total_m = 72 > 64) rejects cleanly before mutating slots.
+      {
+        const auto v8 = make_token_seq(105U, 8U, vocab);
+        const std::array<PackedSlotSlice, 9> vf72{{
+            {slots[0], 0U, v8, greedy, true},
+            {slots[1], 1U, v8, greedy, true},
+            {slots[2], 2U, v8, greedy, true},
+            {slots[3], 3U, v8, greedy, true},
+            {slots[0], 0U, v8, greedy, true},
+            {slots[1], 1U, v8, greedy, true},
+            {slots[2], 2U, v8, greedy, true},
+            {slots[3], 3U, v8, greedy, true},
+            {slots[0], 0U, v8, greedy, true},
+        }};
+        bool caught_exceed = false;
+        try {
+          (void)primary->run_packed_batch(vf72, true, true);
+        } catch (const std::logic_error &) {
+          caught_exceed = true;
+        }
+        require(caught_exceed,
+                "qwen4_exp >8 slices (total_m=72 > 64) must throw");
+      }
 
       // Follow-up B = 4 Pure AR step after all verify/commit/abort rounds.
       std::array<std::array<std::uint32_t, 1>, 4> ar_in{};
@@ -2283,6 +2327,59 @@ void test_qwen4_dflash2_hc_stream_mean_single_and_packed(
     const float got_f = probe_res.layer_features.at(h + c);
     require(got_f == exp_f,
             "Qwen4 final-layer tap did not equal 0-ULP 4-stream HC mean");
+  }
+
+  // Verify explicit PostPleAttnHcReadLPlus1 (Qwen4-35B-A3B SpecForge route)
+  // single-slot == packed-batch feature_history parity as well!
+  {
+    QwenPrefillOptions tap_l1_opts{};
+    tap_l1_opts.dflash2_qwen4_tap_mode =
+        static_cast<std::uint8_t>(Qwen4DFlash2TapMode::PostPleAttnHcReadLPlus1);
+    auto make_l1_slot = [&](QwenForward *shared_primary) {
+      return QwenForward(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps,
+                         /*inspect_routes=*/false, /*speculative=*/true,
+                         /*m4_short_routes=*/false, std::nullopt, true,
+                         /*enable_batch=*/true, std::nullopt,
+                         LinearNumericPolicy::RowExactPortableV1,
+                         SamplingContract::PositionCoupledV1,
+                         AttentionNumericPolicy::RowExactV1, false, "bf16",
+                         shared_primary, false, 0U, nullptr, nullptr,
+                         tap_l1_opts);
+    };
+    auto r0 = make_l1_slot(nullptr);
+    auto r1 = make_l1_slot(nullptr);
+    auto q0 = make_l1_slot(nullptr);
+    auto q1 = make_l1_slot(&q0);
+    static_cast<void>(r0.run(pre0, greedy));
+    static_cast<void>(r1.run(pre1, greedy));
+    static_cast<void>(q0.run(pre0, greedy));
+    static_cast<void>(q1.run(pre1, greedy));
+    static_cast<void>(r0.run(ar0, greedy));
+    static_cast<void>(r1.run(ar1, greedy));
+    const std::array<PackedSlotSlice, 2> l1_ar{{
+        {&q0, 0U, ar0, greedy, /*verify=*/false},
+        {&q1, 1U, ar1, greedy, /*verify=*/false},
+    }};
+    static_cast<void>(q0.run_packed_batch(l1_ar, true, false));
+    static_cast<void>(r0.verify(ver0, greedy));
+    static_cast<void>(r0.commit_prefix(3U));
+    static_cast<void>(r1.verify(ver1, greedy));
+    static_cast<void>(r1.commit_prefix(2U));
+    const std::array<PackedSlotSlice, 2> l1_ver{{
+        {&q0, 0U, ver0, greedy, /*verify=*/true},
+        {&q1, 1U, ver1, greedy, /*verify=*/true},
+    }};
+    static_cast<void>(q0.run_packed_batch(l1_ver, true, false));
+    static_cast<void>(q0.commit_prefix(3U));
+    static_cast<void>(q1.commit_prefix(2U));
+    require(r0.feature_history().read(0, bytes0) ==
+                q0.feature_history().read(0, bytes0),
+            "Qwen4 L+1 post-PLE packed slot 0 DFlash2 feature_history diverged");
+    require(r1.feature_history().read(0, bytes1) ==
+                q1.feature_history().read(0, bytes1),
+            "Qwen4 L+1 post-PLE packed slot 1 DFlash2 feature_history diverged");
+    require(r0.feature_history().read(0, bytes0) != h_ref0,
+            "Qwen4 L+1 post-PLE tap unexpectedly identical to 4-stream HC mean");
   }
 
   // End-to-end Engine / NativeBackend check on Qwen4 (`model.miv` has embedded MTP)

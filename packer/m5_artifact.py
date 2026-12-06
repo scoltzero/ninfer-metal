@@ -491,6 +491,10 @@ KNOWN_MODEL_TYPE_HINTS = frozenset(
         "qwen3_6_moe_text",
         "qwen4_exp",
         "qwen4_exp_text",
+        "qwen4",
+        "qwen4_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
         "qwen3_8",
         "qwen3_8_text",
         "qwen3_8_moe",
@@ -2164,8 +2168,8 @@ def _is_qwen4_raw_config(config: dict[str, Any]) -> bool:
     hc = text_cfg.get("hc_count")
     hc_multi = isinstance(hc, int) and not isinstance(hc, bool) and hc > 1
     return (
-        config.get("model_type") in ("qwen4_exp", "qwen4_exp_text")
-        or text_cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text")
+        config.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text")
+        or text_cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text")
         or hc_multi
     )
 
@@ -4492,10 +4496,10 @@ def _evaluate_graph_capability_gate(
             base_gate["reason"] = "ok"
             return base_gate
         is_causal = raw_config.get("is_causal")
-        if not (isinstance(is_causal, bool) and is_causal is False):
+        if is_causal is not None and not isinstance(is_causal, bool):
             return _fail(
                 "dflash2_invalid_is_causal",
-                f"DFlash2 draft requires is_causal=False in config.json, got {is_causal!r}",
+                f"DFlash2 draft requires boolean or null is_causal in config.json, got {is_causal!r}",
             )
         df_cfg = raw_config.get("dflash_config")
         if not isinstance(df_cfg, dict):
@@ -4673,8 +4677,8 @@ def _evaluate_graph_capability_gate(
 
     # 3. Unknown layer_types / hidden_act / additive .bias
     is_qwen4 = (
-        root_mt in ("qwen4_exp", "qwen4_exp_text")
-        or text_mt == "qwen4_exp_text"
+        root_mt in ("qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text")
+        or text_mt in ("qwen4_exp_text", "qwen4_text", "qwen4_moe_text", "qwen4", "qwen4_moe")
         or _opt_int(text_cfg, "hc_count", default=1) > 1
     )
     if is_qwen4 and isinstance(raw_ltypes, list):
@@ -6418,8 +6422,10 @@ def _write_dflash2_model_dir_sidecars(
     effective_bpw: float,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    out_cfg = dict(source.config)
+    out_cfg["is_causal"] = False
     (out_dir / "config.json").write_text(
-        json.dumps(source.config, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        json.dumps(out_cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     (out_dir / "REVISION").write_text(source.revision + "\n", encoding="utf-8")
     src_readme = source.model_dir / "README.md"

@@ -760,12 +760,55 @@ void MtpDepthController::on_new_request(std::uint32_t context_tokens,
   if (fixed_depth_) {
     return;
   }
+  const bool temp_changed =
+      is_qwen4_exp_ &&
+      (std::abs(temperature - request_temperature_) > 1e-4F);
   request_temperature_ = temperature;
-  try {
-    reset();
-  } catch (...) {
+  const std::uint32_t prev_ctx = last_context_tokens_;
+  const std::uint32_t lo_ctx = std::min(context_tokens, prev_ctx);
+  const std::uint32_t hi_ctx = std::max(context_tokens, prev_ctx);
+  const bool context_shifted =
+      context_tokens > 0U && prev_ctx > 0U &&
+      ((hi_ctx - lo_ctx) >= 1024U || (hi_ctx >= 512U && hi_ctx >= lo_ctx * 2U));
+
+  p_.fill(is_qwen4_exp_
+              ? detail::qwen4_temperature_survival_prior(request_temperature_)
+              : 0.78);
+  cycles_ = 0;
+  exit_streak_ = 0;
+  streak_spec_ = 0;
+  if (context_tokens > 0U) {
+    last_context_tokens_ = context_tokens;
   }
-  last_context_tokens_ = context_tokens;
+
+  if (context_shifted || temp_changed) {
+    try {
+      for (std::uint32_t b = 0U; b < kMaxBatchSize; ++b) {
+        reset_batch_state(batch_[b], b + 1U, false);
+      }
+      reset_batch_state(het_batch_, 2U, true);
+    } catch (...) {
+    }
+    return;
+  }
+
+  auto refresh_state = [&](BatchTimingState &bs, std::uint32_t batch_size,
+                           bool heterogeneous) noexcept {
+    // Preserve calibrated bs.t[1..max_depth_] and completed warmup across
+    // same-regime requests; drop unverified K=0 baseline and probe timers so a
+    // shorter-context t[0] never falsely trips speculation_losing().
+    bs.t[0].reset();
+    bs.t_age[0] = 0.0;
+    bs.probe_left = 0;
+    bs.ms_probe = 0.0;
+    bs.ms_explore = 0.0;
+    bs.cur = !bs.warmup.empty() ? bs.warmup.front()
+                                : best_depth(bs, batch_size, heterogeneous);
+  };
+  for (std::uint32_t b = 0U; b < kMaxBatchSize; ++b) {
+    refresh_state(batch_[b], b + 1U, false);
+  }
+  refresh_state(het_batch_, 2U, true);
 }
 
 std::uint32_t
@@ -3014,7 +3057,28 @@ public:
       if (resolve_pretiled_affine_t1(w, 1U, &aff_c, &aff_h, &aff_sb, &lane_v2)) {
         const U32 bits = affine_nax_bits(w.format);
         const bool fwht = w.has_fwht64();
-        const U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
+        const bool q8_fwht_spec =
+            lane_v2 && n < 65536U &&
+            std::getenv("OMLX_M5_DISABLE_Q8_FWHT_SPEC") == nullptr;
+        const bool r1_fmt_ok =
+            (bits == 40U || bits == 41U || (bits == 8U && (!fwht || q8_fwht_spec)));
+        U32 r_sg = (n >= 2048U) ? 4U : 2U;
+        // [MODEL:Qwen4-35B-A3B] Use 1-row/SG bn16_r1 QMV on >=64-core Ultra for h<=2048 when n<=2048 to saturate 80 GPU cores
+        if (config.is_qwen4_exp && config.hidden_size <= 2048 &&
+            gpu_cores >= 64U && n <= 2048U && r1_fmt_ok &&
+            !qwen4_index_env_enabled("OMLX_M5_DISABLE_QMV_BN16_R1") &&
+            has_optional_kernel(
+                "row_exact", "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r1_t1")) {
+          r_sg = 1U;
+          if (const char *env_r = std::getenv("OMLX_M5_QMV_H2048_R")) {
+            const int rv = std::atoi(env_r);
+            if (rv == 1 || rv == 2 || rv == 4)
+              r_sg = U32(rv);
+          }
+        }
+        const U32 rows_per_tg =
+            (bits == 8U && fwht && !q8_fwht_spec) ? ((n >= 2048U) ? 8U : 4U)
+                                                  : (r_sg * 2U);
         const U32 tgs = (n + rows_per_tg - 1U) / rows_per_tg;
         const char *fn = "omlx_m5_pretiled_qmv_affine_t1";
         if (!fwht && bits == 4U) {
@@ -3031,35 +3095,40 @@ public:
                               : "omlx_m5_pretiled_qmv_affine_q6_bn16_r2_t1";
         } else if (bits == 8U) {
           if (fwht) {
-            if (lane_v2 && n < 65536U &&
-                std::getenv("OMLX_M5_DISABLE_Q8_FWHT_SPEC") == nullptr) {
-              fn = (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_fwht_t1"
-                                : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_fwht_t1";
+            if (q8_fwht_spec) {
+              fn = (r_sg == 4U)   ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_fwht_t1"
+                   : (r_sg == 2U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_fwht_t1"
+                                  : "omlx_m5_pretiled_qmv_affine_q8_bn16_r1_fwht_t1";
             }
           } else {
             fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_affine_q8_bn32_r4_t1"
-                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_t1"
-                                : "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1";
+                 : (r_sg == 4U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r4_t1"
+                 : (r_sg == 2U) ? "omlx_m5_pretiled_qmv_affine_q8_bn16_r2_t1"
+                                : "omlx_m5_pretiled_qmv_affine_q8_bn16_r1_t1";
           }
         } else if (bits == 40U) {
           if (fwht) {
             fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_fwht_t1"
-                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_fwht_t1"
-                                : "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_fwht_t1";
+                 : (r_sg == 4U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_fwht_t1"
+                 : (r_sg == 2U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_fwht_t1"
+                                : "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r1_fwht_t1";
           } else {
             fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn32_r4_t1"
-                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_t1"
-                                : "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_t1";
+                 : (r_sg == 4U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r4_t1"
+                 : (r_sg == 2U) ? "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r2_t1"
+                                : "omlx_m5_pretiled_qmv_mivfp4_e2m1_bn16_r1_t1";
           }
         } else if (bits == 41U) {
           if (fwht) {
             fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r4_fwht_t1"
-                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_fwht_t1"
-                                : "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_fwht_t1";
+                 : (r_sg == 4U) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_fwht_t1"
+                 : (r_sg == 2U) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_fwht_t1"
+                                : "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r1_fwht_t1";
           } else {
             fn = (n >= 65536U)  ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn32_r4_t1"
-                 : (n >= 2048U) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_t1"
-                                : "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_t1";
+                 : (r_sg == 4U) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_t1"
+                 : (r_sg == 2U) ? "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r2_t1"
+                                : "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r1_t1";
           }
         }
         auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U},
@@ -3706,6 +3775,50 @@ public:
         return;
       }
     }
+    if (config.is_qwen4_exp && rows >= 1U && rows <= 24U &&
+        !shared_expert_gate.planes.empty() &&
+        can_qwen4_moe_oq_bt(moe_gate, moe_up, moe_down, shared_gate_proj,
+                            shared_up_proj, shared_down_proj,
+                            mtp_affine_cache.get(), rows, h, f, shared_f, top,
+                            experts, get("product"), get("gate"),
+                            m9_max_rows)) {
+      bool fused_sgate = false;
+      if (!(moe_nax_ws.router_done.buffer != nullptr &&
+            emit_moe9_router_qwen4_fused_bt(
+                e, moe_router, &shared_expert_gate, mtp_affine_cache.get(),
+                get("norm"), get("zero"), get("router"), get("route_ids"),
+                get("route_scores"), get("shared_gate"), moe_nax_ws.router_done,
+                rows, h, experts, top, config.norm_topk_prob, 0U, m9_explicit_t,
+                &fused_sgate))) {
+        emit_linear(e, moe_router, get("norm"), get("router"), experts, h,
+                    explicit_t);
+        auto &rt = e.emit("qwen_forward", "qwen4_router",
+                          {.width = 32, .height = rows}, {.width = 32},
+                          {get("router"), get("route_ids"),
+                           get("route_scores")});
+        e.dynamic(rt, 3,
+                  words({rows, experts, top, U32(config.norm_topk_prob)}),
+                  tok_w0);
+      }
+      if (!fused_sgate) {
+        emit_linear(e, shared_expert_gate, get("norm"), get("shared_gate"), 1U,
+                    h, explicit_t);
+      }
+      Ref sw_in = get("norm");
+      if (moe_gate.has_fwht64()) {
+        detail::forward::emit_fwht64_bf16(e, get("norm"), fwht_scratch, h,
+                                          explicit_t);
+        sw_in = fwht_scratch;
+      }
+      if (emit_qwen4_moe_oq_bt(
+              e, moe_gate, moe_up, moe_down, shared_gate_proj, shared_up_proj,
+              shared_down_proj, mtp_affine_cache.get(), sw_in, get("route_ids"),
+              get("route_scores"), get("shared_gate"), get("product"),
+              get("gate"), get("delta"), rows, h, f, shared_f, top, experts,
+              m9_explicit_t, m9_max_rows)) {
+        return;
+      }
+    }
     emit_linear(e, moe_router, get("norm"), get("router"), experts, h,
                 explicit_t);
 
@@ -4284,10 +4397,25 @@ public:
     sig.u64(split_attn_ok ? 1ULL : 0ULL);
     sig.u64(mtp_hc_t1_mode() == MtpHcT1Mode::SplitHiOcc ? 1ULL : 0ULL);
     sig.u64(mtp_hc_all_bt_enabled() ? 1ULL : 0ULL);
+    sig.u64(mtp_hc_80tg_enabled() ? 1ULL : 0ULL);
     sig.u64(moe9_v3_enabled() ? 1ULL : 0ULL);
     sig.u64(moe9_swiglu_v3_enabled() ? 1ULL : 0ULL);
     sig.u64(mtp_concat4_bn16_t128_enabled(gpu_cores) ? 1ULL : 0ULL);
     std::string s4_flags;
+    if (!mtp_hc_80tg_enabled()) {
+      s4_flags += ".hc80off";
+    }
+    const bool is_q4_flash_key =
+        (config.hidden_size == 2560 && config.num_experts == 512);
+    if (!qwen4_index_env_bool("OMLX_M5_QSA_INDEX_2PASS", !is_q4_flash_key)) {
+      s4_flags += ".idx2p0";
+    }
+    if (qwen4_index_env_enabled("OMLX_M5_QSA_ALLOW_SELF_MERGE")) {
+      s4_flags += ".qsasm1";
+    }
+    if (qwen4_index_env_enabled("OMLX_M5_QSA_BF16_GQA12_MMA")) {
+      s4_flags += ".qsabfmma1";
+    }
     if (!affine_nax_concat4_bm8_enabled()) {
       s4_flags += ".naxc4b0";
     }
@@ -4311,6 +4439,14 @@ public:
     if (qwen4_index_env_enabled("OMLX_M5_DISABLE_GDN_VERIFY_MEGA")) {
       s4_flags += ".gdnvm0";
     }
+    if (moe9_down_r2_disabled())
+      s4_flags += ".m9dr20";
+    if (moe9_down_r2_forced())
+      s4_flags += ".m9dr21";
+    if (qwen4_index_env_enabled("OMLX_M5_DISABLE_QMV_BN16_R1"))
+      s4_flags += ".qmvr10";
+    if (const char *env_qr = std::getenv("OMLX_M5_QMV_H2048_R"))
+      s4_flags += ".qmvh2r" + std::string(env_qr);
     if (!s4_flags.empty()) {
       sig.str(s4_flags);
     }
@@ -4981,14 +5117,30 @@ public:
       }
     }
 
-    // Wave B: Concurrent per-slot QSA Sparse Attention (1 barrier before b == 0;
-    // 0 inter-slot barriers across b = 0..B-1 via slot-owned split_* & split_done).
+    // Wave B: Concurrent per-slot QSA Sparse Attention (2-pass Wave B1 + B2 by
+    // default on Qwen4-35B-A3B; Flash-Next keeps 5fixes self-merge for Affine4).
+    const bool is_q4_35b_waveb =
+        (config.hidden_size == 2048 && config.num_experts == 256);
+    const bool disable_gqa12_mma =
+        qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA");
+    const bool gqa12_use_2pass =
+        qwen4_index_env_bool("OMLX_M5_QSA_GQA12_2PASS", is_q4_35b_waveb);
+    const bool allow_self_merge =
+        is_q4_35b_waveb
+            ? qwen4_index_env_enabled("OMLX_M5_QSA_ALLOW_SELF_MERGE")
+            : true;
+    const bool bf16_allow_gqa12_mma =
+        qwen4_index_env_enabled("OMLX_M5_QSA_BF16_GQA12_MMA");
+    const bool gqa12_enable_bt =
+        qwen4_index_env_bool("OMLX_M5_QSA_GQA12_ENABLE_BT", gpu_cores >= 64U);
+
     struct PendingMtpMerge {
       U32 b = 0U;
       U32 kv_mode = 0U;
       U32 splits = 0U;
     };
     std::vector<PendingMtpMerge> pending_merges;
+    bool first_wave_b1 = true;
     for (U32 b = 0U; b < B; ++b) {
       e.clear_dynamic_parameter_cache();
       const auto &sp = *skey.slots[b];
@@ -5002,15 +5154,16 @@ public:
         const bool has_mtp_split = sp.refs.contains("mtp_split_max") &&
                                    sp.refs.contains("mtp_split_sum") &&
                                    sp.refs.contains("mtp_split_out");
-        const bool disable_gqa12_mma =
-            qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA");
+        const bool gqa12_tok_ok =
+            (rows == 1U) || (is_q4_35b_waveb && gqa12_enable_bt && rows <= 8U);
+        const bool gqa12_kv_ok = (m.q4_kv_mode != 0U) || bf16_allow_gqa12_mma;
         const U32 mma_base_tgs = rows * kvh * tgs_per_kv;
-        if (m.q4_kv_mode != 0U && !disable_gqa12_mma && rows == 1U &&
-            gqa >= 6U && gqa <= 12U && ratio == 4U && mma_base_tgs <= 128U &&
-            has_mtp_split && sp.mtp_split_done_buf_.buffer != nullptr &&
-            sp.mtp_split_done_buf_.bytes >= U64(mma_base_tgs) * 4ULL) {
+        if (!disable_gqa12_mma && gqa12_kv_ok && gqa12_tok_ok && gqa >= 6U &&
+            gqa <= 12U && ratio == 4U && mma_base_tgs <= 128U &&
+            has_mtp_split) {
+          const U64 mma_elem_bytes = (m.q4_kv_mode == 0U) ? 4ULL : 2ULL;
           const U64 meta_unit = U64(rows) * U64(qh) * 4ULL;
-          const U64 out_unit = U64(rows) * U64(qh) * 256ULL * 2ULL;
+          const U64 out_unit = U64(rows) * U64(qh) * 256ULL * mma_elem_bytes;
           const U64 max_meta =
               std::min(sp.get("mtp_split_max").bytes,
                        sp.get("mtp_split_sum").bytes) /
@@ -5024,7 +5177,33 @@ public:
               1U, (slot_target_tgs + mma_base_tgs - 1U) / mma_base_tgs);
           const U32 max_tiles = std::max<U32>(1U, (topk + 4U) / 4U);
           const U32 mma_splits = std::min({target_splits, max_fit, max_tiles});
-          if (mma_splits >= 1U) {
+          if (gqa12_use_2pass && mma_splits >= 2U) {
+            const char *partial_fn =
+                (m.q4_kv_mode == 2U)
+                    ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
+                    : (m.q4_kv_mode == 1U)
+                          ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
+                          : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256";
+            auto &partial = e.emit(
+                "qwen_forward", partial_fn,
+                {.width = U64(mma_splits) * 128U, .height = mma_base_tgs},
+                {.width = 128U},
+                {slot_qs[b], sp.get("mtp_cache_key"), sp.get("mtp_cache_value"),
+                 sp.get("mtp_split_max"), sp.get("mtp_split_sum"),
+                 sp.get("mtp_split_out"), m.table_ref, sp.get("idx_sel")},
+                first_wave_b1);
+            first_wave_b1 = false;
+            mtp_push_unique(out_patches[b].attn_param_offsets,
+                            e.dynamic(partial, 8, m.attn_params));
+            e.constant(partial, 9,
+                       words({ratio, topk, m.q4_kv_mode, mma_splits}));
+            pending_merges.push_back(
+                PendingMtpMerge{b, m.q4_kv_mode, mma_splits});
+            continue;
+          }
+          if (allow_self_merge && !gqa12_use_2pass && mma_splits >= 1U &&
+              sp.mtp_split_done_buf_.buffer != nullptr &&
+              sp.mtp_split_done_buf_.bytes >= U64(mma_base_tgs) * 4ULL) {
             const char *mma_fn =
                 (m.q4_kv_mode == 2U)
                     ? "qwen4_sparse_attention_gqa12_mma_split_fused_affine4_planar_hd256"
@@ -5040,7 +5219,8 @@ public:
                  sp.get("mtp_split_max"), sp.get("mtp_split_sum"),
                  sp.get("mtp_split_out"), sp.mtp_split_done_buf_, m.table_ref,
                  sp.get("idx_sel")},
-                (b == 0U));
+                first_wave_b1);
+            first_wave_b1 = false;
             mtp_push_unique(out_patches[b].attn_param_offsets,
                             e.dynamic(mma, 11, m.attn_params));
             e.constant(mma, 12,
@@ -5051,8 +5231,8 @@ public:
         const U32 fused_tgs_per_kv = (gqa + 2U) / 3U;
         const U32 fused_base_tgs = rows * kvh * fused_tgs_per_kv;
         U32 fused_splits = 0U;
-        if (m.q4_kv_mode != 0U && rows <= 8U && has_mtp_split &&
-            sp.mtp_split_done_buf_.buffer != nullptr &&
+        if (allow_self_merge && m.q4_kv_mode != 0U && rows <= 8U &&
+            has_mtp_split && sp.mtp_split_done_buf_.buffer != nullptr &&
             sp.mtp_split_done_buf_.bytes >= U64(fused_base_tgs) * 4ULL &&
             fused_base_tgs <= 128U) {
           const U64 meta_unit = U64(rows) * U64(qh) * 4ULL;
@@ -5085,7 +5265,8 @@ public:
                sp.get("mtp_split_max"), sp.get("mtp_split_sum"),
                sp.get("mtp_split_out"), sp.mtp_split_done_buf_, m.table_ref,
                sp.get("idx_sel")},
-              (b == 0U));
+              first_wave_b1);
+          first_wave_b1 = false;
           mtp_push_unique(out_patches[b].attn_param_offsets,
                           e.dynamic(fused, 11, m.attn_params));
           e.constant(fused, 12,
@@ -5129,7 +5310,8 @@ public:
               {slot_qs[b], sp.get("mtp_cache_key"), sp.get("mtp_cache_value"),
                sp.get("mtp_split_max"), sp.get("mtp_split_sum"),
                sp.get("mtp_split_out"), m.table_ref, sp.get("idx_sel")},
-              (b == 0U));
+              first_wave_b1);
+          first_wave_b1 = false;
           mtp_push_unique(out_patches[b].attn_param_offsets,
                           e.dynamic(partial, 8, m.attn_params));
           e.constant(partial, 9,
@@ -5151,7 +5333,8 @@ public:
             {slot_qs[b], gate_ref, sp.get("mtp_cache_key"),
              sp.get("mtp_cache_value"), slot_mixers[b], m.table_ref,
              sp.get("idx_sel")},
-            (b == 0U));
+            first_wave_b1);
+        first_wave_b1 = false;
         mtp_push_unique(out_patches[b].attn_param_offsets,
                         e.dynamic(att, 7, m.attn_params));
         e.constant(att, 8, words({ratio, topk, m.q4_kv_mode, 1U}));
@@ -5170,7 +5353,8 @@ public:
           {slot_qs[b], gate_ref, sp.get("mtp_cache_key"),
            sp.get("mtp_cache_value"), slot_mixers[b], m.table_ref,
            sp.get("idx_sel")},
-          (b == 0U));
+          first_wave_b1);
+      first_wave_b1 = false;
       mtp_push_unique(out_patches[b].attn_param_offsets,
                       e.dynamic(att, 7, m.attn_params));
       e.constant(att, 8, words({ratio, topk, m.q4_kv_mode, 0U}));

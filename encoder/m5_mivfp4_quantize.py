@@ -1239,6 +1239,8 @@ def _load_calibration_token_batches(
 ) -> np.ndarray:
     """Load real tokenized calibration sequences when tokenizer.json is available, else deterministic tokens."""
     tok_json = model_dir / "tokenizer.json"
+    if not tok_json.is_file():
+        tok_json = model_dir / "tokenizer-compat" / "tokenizer.json"
     repo_root = Path(__file__).resolve().parents[1]
     cal_candidates = [
         repo_root / "miv-app" / "ModelTools" / "Snapshot" / "omlx" / "oq_calibration_data.json",
@@ -1458,7 +1460,10 @@ def _read_any_module_f32(
 
 def _qwen4_source(source):
     cfg, _ = ma._normalize_model_config(source.config)
-    return cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text") or int(cfg.get("hc_count", 1)) > 1
+    return (
+        cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text")
+        or int(cfg.get("hc_count", 1)) > 1
+    )
 
 
 def _canonicalize_qwen4_source(source):
@@ -2209,8 +2214,8 @@ def estimate_mivfp4_job(
     cfg, hdr_tensors = ma._read_checkpoint_headers_fast(mdir)
     est_text_cfg, _ = ma._normalize_model_config(cfg)
     est_is_qwen4 = (
-        cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text")
-        or est_text_cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text")
+        cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text")
+        or est_text_cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text")
         or int(est_text_cfg.get("hc_count") or 1) > 1
     )
     hc_quant_mode = _resolve_quantize_qwen4_hc(
@@ -5399,8 +5404,11 @@ def _populate_miv_model_directory(
     (out_dir / "config.json").write_text(
         json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
+    compat_dir = src_dir / "tokenizer-compat"
     for fname in _TOKENIZER_SIDE_FILES:
         s_file = src_dir / fname
+        if not s_file.is_file() and compat_dir.is_dir():
+            s_file = compat_dir / fname
         if s_file.is_file():
             shutil.copy2(s_file, out_dir / fname)
     pack_meta = {

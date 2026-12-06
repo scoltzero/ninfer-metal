@@ -61,6 +61,7 @@ resolve_mtp_depth_policy(const LoadOptions &options, std::uint32_t hidden_size,
     raw = env;
   }
   bool explicit_k = false;
+  bool cli_k = false;
   std::uint32_t k = default_max;
   if (!raw.empty()) {
     std::uint32_t parsed = 0;
@@ -76,6 +77,7 @@ resolve_mtp_depth_policy(const LoadOptions &options, std::uint32_t hidden_size,
   } else if (options.speculative.backend == SpeculativeBackend::mtp &&
              options.speculative.draft_tokens > 0U) {
     k = std::min(options.speculative.draft_tokens, max_supported);
+    cli_k = true;
   }
 
   auto is_off_flag = [](std::string_view s) noexcept {
@@ -107,12 +109,13 @@ resolve_mtp_depth_policy(const LoadOptions &options, std::uint32_t hidden_size,
   const auto spec_mode = resolve_spec_search_mode(options);
   // Tiny unit-test fixtures (hidden_size < 512) stay deterministic unless
   // spec_search="on" is explicitly set. Real models (hidden_size >= 512) enable
-  // MtpDepthController by default even when DFlash2's spec_search is "off",
-  // locking fixed depth only when mtp_draft_tokens / OMLX_M5_MTP_DRAFT_TOKENS
-  // is explicitly overridden without spec_search="on".
+  // MtpDepthController by default, locking fixed depth when mtp_draft_tokens /
+  // OMLX_M5_MTP_DRAFT_TOKENS is explicitly set without spec_search="on", or
+  // when speculative.draft_tokens > 0 is paired with spec_search="off".
   const bool fixed =
       (hidden_size < 512U && spec_mode != SpecSearchMode::On) ||
-      (explicit_k && spec_mode != SpecSearchMode::On);
+      (explicit_k && spec_mode != SpecSearchMode::On) ||
+      (cli_k && spec_mode == SpecSearchMode::Off);
   return {.max_draft_tokens = k, .fixed_depth = fixed};
 }
 
@@ -399,12 +402,20 @@ public:
       : cfg_(cfg), slots_(std::max<std::size_t>(1, cfg.max_slots)) {
     const bool is_moe = cfg_.num_experts > 0 && cfg_.experts_per_token > 0;
     if (cfg_.is_qwen4_exp) {
-      // Priors calibrated to Qwen3.8-Flash-Next-MIVFP4e-P3 (180B-A6.04B,
-      // 512x10 MoE + 36L GDN + 12L QSA + 4-stream HC + 1L MTP) on M5 Ultra.
-      ema_ar_base_ms_ = kQwen4ArBaseMs;
-      ema_draft_base_ms_ = kQwen4DraftBaseMs;
-      ema_draft_tok_ms_ = kQwen4DraftTokMs;
-      ema_commit_ms_ = kQwen4CommitMs;
+      if (cfg_.hidden_size <= 2048U) {
+        // [MODEL:Qwen4-35B-A3B] Parallel BM=8 DFlash2 timing priors for h<=2048 (35B-A3B) on M5 Ultra.
+        ema_ar_base_ms_ = 5.85;
+        ema_draft_base_ms_ = 1.65;
+        ema_draft_tok_ms_ = 0.02;
+        ema_commit_ms_ = 0.20;
+      } else {
+        // Priors calibrated to Qwen3.8-Flash-Next-MIVFP4e-P3 (180B-A6.04B,
+        // 512x10 MoE + 36L GDN + 12L QSA + 4-stream HC + 1L MTP) on M5 Ultra.
+        ema_ar_base_ms_ = kQwen4ArBaseMs;
+        ema_draft_base_ms_ = kQwen4DraftBaseMs;
+        ema_draft_tok_ms_ = kQwen4DraftTokMs;
+        ema_commit_ms_ = kQwen4CommitMs;
+      }
     } else if (is_moe) {
       // Priors calibrated from M5 Ultra 35B-A3B + parallel block-diffusion DFlash2:
       // DFlash2 proposes all K<=7 tokens in ONE BM=8 NAX forward + ~0.03ms/tok selector.
@@ -438,7 +449,7 @@ public:
     const double bw_inv = 1.0 / bw_scale;
     ema_ar_base_ms_ *= bw_inv;
     ema_draft_base_ms_ *= bw_inv;
-    if (cfg_.is_qwen4_exp) {
+    if (cfg_.is_qwen4_exp && cfg_.hidden_size > 2048U) {
       ema_draft_tok_ms_ *= bw_inv;
     }
     kv_unit_base_ms_ = 0.085 * bw_inv;
@@ -459,8 +470,9 @@ public:
 
   void reset_slot(std::size_t slot_idx, float temperature = -1.0F) {
     if (slot_idx < slots_.size()) {
-      reset_slot_state(slots_[slot_idx],
-                       cfg_.is_qwen4_exp ? temperature : -1.0F);
+      reset_slot_state(
+          slots_[slot_idx],
+          (cfg_.is_qwen4_exp && cfg_.hidden_size > 2048U) ? temperature : -1.0F);
     }
   }
 
@@ -496,6 +508,14 @@ public:
     if (!is_moe)
       return nax_band_factor(total_m);
     if (cfg_.is_qwen4_exp) {
+      if (cfg_.hidden_size <= 2048U) {
+        // [MODEL:Qwen4-35B-A3B] Qwen4-35B-A3B (h<=2048, E=256) routed experts are ~22% of verify cost across M=2..64 (no M=8->9 cliff).
+        const double u_m = expected_unique_experts(
+            cfg_.num_experts, cfg_.experts_per_token, total_m,
+            kDefaultTokenCorrelation, active_slots);
+        const double expert_ratio = u_m / double(cfg_.experts_per_token);
+        return 0.78 * nax_band_factor(total_m) + 0.22 * expert_ratio;
+      }
       return qwen4_verify_cost_multiplier(total_m, active_slots,
                                           cfg_.num_experts,
                                           cfg_.experts_per_token);
@@ -520,9 +540,12 @@ public:
     if (queries.empty())
       return out;
 
-    // Seed temperature-routed survival priors on fresh is_qwen4_exp slots
-    // before any observed rounds arrive.
-    if (cfg_.is_qwen4_exp) {
+    const bool is_qwen4_flash = cfg_.is_qwen4_exp && cfg_.hidden_size > 2048U;
+    const bool is_qwen4_35b = cfg_.is_qwen4_exp && cfg_.hidden_size <= 2048U;
+
+    // Seed temperature-routed survival priors on fresh Flash-Next (h > 2048)
+    // slots before any observed rounds arrive.
+    if (is_qwen4_flash) {
       for (const auto &q : queries) {
         if (q.temperature >= 0.0F && q.slot < slots_.size()) {
           auto &st = slots_[q.slot];
@@ -547,12 +570,32 @@ public:
     const bool auto_dense_bounded =
         (cfg_.mode == SpecSearchMode::Auto && !is_moe &&
          queries.size() <= max_bounded_slots);
+    // [MODEL:Qwen4-35B-A3B] Keep parallel DFlash2 K up to B<=4 on M5 Ultra unless all active streams collapse below 35% pos-0 survival.
+    bool qwen4_all_adversarial = !queries.empty();
+    if (is_qwen4_35b) {
+      for (const auto &q : queries) {
+        if (q.slot >= slots_.size()) {
+          qwen4_all_adversarial = false;
+          break;
+        }
+        const auto &st = slots_[q.slot];
+        if (st.observed_rounds < cfg_.warmup_rounds || st.survival[0] >= 0.35) {
+          qwen4_all_adversarial = false;
+          break;
+        }
+      }
+    }
+    const bool auto_qwen4_ultra_bounded =
+        (cfg_.mode == SpecSearchMode::Auto && !small_fixture &&
+         is_qwen4_35b && cfg_.gpu_cores >= 64u &&
+         queries.size() <= 4U && !qwen4_all_adversarial);
     if (cfg_.mode == SpecSearchMode::Off ||
         (cfg_.mode == SpecSearchMode::Auto && small_fixture) ||
-        auto_dense_bounded) {
+        auto_dense_bounded || auto_qwen4_ultra_bounded) {
       const bool allow_concur_tile_trim =
           (cfg_.mode == SpecSearchMode::Auto && !small_fixture &&
-           auto_dense_bounded && queries.size() >= 2U);
+           (auto_dense_bounded || auto_qwen4_ultra_bounded) &&
+           queries.size() >= 2U);
       for (std::size_t i = 0; i < queries.size(); ++i) {
         const std::uint32_t limit =
             std::min<std::uint32_t>(queries[i].max_k, kMaxDepth);
@@ -574,6 +617,13 @@ public:
             }
           }
         }
+        if (auto_qwen4_ultra_bounded && chosen_k > 0U &&
+            queries[i].slot < slots_.size()) {
+          auto &st = slots_[queries[i].slot];
+          st.in_gated_backoff = false;
+          st.backoff_interval = 8;
+          st.backoff_remaining = 0;
+        }
         out[i].k = chosen_k;
       }
       return out;
@@ -585,6 +635,8 @@ public:
     // Exceptions: under 256x8 MoE concurrency (B >= 3) or Qwen4 512x10 MoE
     // concurrency (B >= 2), apply bandwidth-aware allocation immediately even
     // during warmup to avoid crossing BM8 / causing an expert-read storm.
+    // For Qwen4-35B-A3B (h<=2048) on M5 Ultra, allow bounded K<=3 warmup at
+    // B>=5 so DFlash2 measures real survival instead of cold-gating.
     bool any_warmup = false;
     for (const auto &q : queries) {
       if (q.max_k > 0 && q.slot < slots_.size() &&
@@ -593,14 +645,19 @@ public:
         break;
       }
     }
+    const bool q4_ultra_high_b_warmup =
+        (is_qwen4_35b && cfg_.gpu_cores >= 64u && B >= 5U);
     const bool skip_warmup_for_budget =
-        (is_moe && B >= 3U) || (cfg_.is_qwen4_exp && B >= 2U);
+        ((is_moe && B >= 3U) || (is_qwen4_flash && B >= 2U)) &&
+        !q4_ultra_high_b_warmup;
     if (cfg_.mode == SpecSearchMode::Auto && any_warmup &&
         !skip_warmup_for_budget) {
       std::uint32_t total_m = B;
+      const std::uint32_t warmup_k_cap =
+          q4_ultra_high_b_warmup ? 3u : std::uint32_t(kMaxDepth);
       for (std::size_t i = 0; i < queries.size(); ++i) {
         std::uint32_t warm_limit = queries[i].max_k;
-        if (cfg_.is_qwen4_exp && queries[i].temperature >= 0.0F) {
+        if (is_qwen4_flash && queries[i].temperature >= 0.0F) {
           const float temp = queries[i].temperature;
           if (temp <= 0.25F) {
             warm_limit = std::min(warm_limit, 4U);
@@ -615,7 +672,7 @@ public:
         const std::uint32_t cap =
             total_m < cfg_.max_batch_verify_tokens
                 ? std::min<std::uint32_t>(
-                      {warm_limit, std::uint32_t(kMaxDepth),
+                      {warm_limit, warmup_k_cap,
                        cfg_.max_batch_verify_tokens - total_m})
                 : 0u;
         out[i].k = cap;
@@ -729,10 +786,10 @@ public:
         current_goodput >= eff_plain_margin * r0 && total_m > B;
 
     const std::uint32_t probe_row_cap =
-        (cfg_.is_qwen4_exp && B == 2U)
+        (is_qwen4_flash && B == 2U)
             ? std::min(cfg_.max_batch_verify_tokens, kQwen4Bm8SweetSpotRows)
             : cfg_.max_batch_verify_tokens;
-    const std::uint32_t max_probe_k = (cfg_.is_qwen4_exp && B >= 2U) ? 2U : 3U;
+    const std::uint32_t max_probe_k = (is_qwen4_flash && B >= 2U) ? 2U : 3U;
 
     bool probe_scheduled = false;
     for (std::size_t i = 0; i < queries.size(); ++i) {
@@ -874,11 +931,14 @@ public:
 
     const std::uint32_t active_slots =
         std::max<std::uint32_t>(1U, std::uint32_t(queries.size()));
+    // [MODEL:Qwen4-35B-A3B] Packed [8*B, 2048] DFlash2 single-CB draft adds ~12% per extra slot on h<=2048.
+    const double draft_slot_slope =
+        (cfg_.is_qwen4_exp && cfg_.hidden_size <= 2048U) ? 0.12 : 0.35;
     const double draft_ms =
         active_drafts == 0
             ? 0.0
             : (ema_draft_base_ms_ + ema_draft_tok_ms_ * double(max_k)) *
-                  (1.0 + 0.35 * double(active_drafts - 1));
+                  (1.0 + draft_slot_slope * double(active_drafts - 1));
     const double verify_ms =
         ema_ar_base_ms_ * verify_cost_multiplier(total_m, active_slots) + kv_ms;
     const double commit_ms =

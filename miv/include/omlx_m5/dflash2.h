@@ -57,6 +57,12 @@ struct SelectorResult {
                                          std::uint64_t position,
                                          std::uint64_t purpose);
 
+enum class Qwen4DFlash2TapMode : std::uint8_t {
+  Auto = 0,
+  HcStreamMean = 1,
+  PostPleAttnHcReadLPlus1 = 2,
+};
+
 struct DFlash2ModelConfig {
   std::uint32_t hidden_size = 0;
   std::uint32_t intermediate_size = 0;
@@ -76,6 +82,7 @@ struct DFlash2ModelConfig {
   float epsilon = 0.0F;
   float rope_theta = 0.0F;
   std::vector<std::uint32_t> target_layer_ids;
+  Qwen4DFlash2TapMode qwen4_tap_mode = Qwen4DFlash2TapMode::Auto;
 };
 
 [[nodiscard]] DFlash2ModelConfig

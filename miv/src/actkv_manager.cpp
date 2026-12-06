@@ -370,11 +370,49 @@ void ActKvLiteManager::set_active_rope_scaling(RopeScalingMode mode,
   }
 }
 
+U32 ActKvLiteManager::extra_pinned_pages(const KvPagePool &pool) const noexcept {
+  if (pool.is_physical_decoupled()) {
+    return 0U;
+  }
+  const auto metas = pool.active_page_meta();
+  const U32 n_active = static_cast<U32>(metas.size());
+  if (n_active == 0U) {
+    return 0U;
+  }
+  const U32 pt = pool.page_tokens();
+  const U32 active_tok = pool.active_kv_tokens();
+  const U32 sink_end = std::min<U32>(config_.actkv_sink_pages, n_active);
+  const U32 first_reserve_page =
+      (reserve_tokens_ > 0U)
+          ? (((active_tok > reserve_tokens_) ? (active_tok - reserve_tokens_)
+                                             : 0U) /
+             pt)
+          : n_active;
+  const U32 non_tail_end =
+      ((active_tok % pt) != 0U && n_active > 0U)
+          ? std::min<U32>(first_reserve_page, n_active - 1U)
+          : std::min<U32>(first_reserve_page, n_active);
+  if (non_tail_end <= sink_end) {
+    return 0U;
+  }
+  U32 extra = 0U;
+  for (U32 i = sink_end; i < non_tail_end; ++i) {
+    if ((metas[i].flags & kv_page_flag::kSink) != 0U) {
+      continue;
+    }
+    if (metas[i].pinned ||
+        (metas[i].flags & kv_page_flag::kPinnedPrefix) != 0U) {
+      ++extra;
+    }
+  }
+  return extra;
+}
+
 U32 ActKvLiteManager::streaming_eviction_target_pages(
     const KvPagePool &pool, U32 next_chunk_tokens,
     U32 safety_margin_pages) const noexcept {
   const U32 active = pool.active_pages();
-  const U32 budget = effective_budget_pages();
+  const U32 budget = extra_pinned_pages(pool) + effective_budget_pages();
   const U32 chunk_pages = pages_for(next_chunk_tokens, pool.page_tokens());
   const U32 needed_free = chunk_pages + safety_margin_pages;
   const U32 cur_free = pool.free_pages();
@@ -448,7 +486,10 @@ ActKvLiteManager::plan_eviction(const KvPagePool &pool,
     }
   }
 
-  U32 eff_budget = effective_budget_pages(protected_count);
+  const U32 pinned_extra = extra_pinned_pages(pool);
+  const U32 unpinned_protected =
+      (protected_count > pinned_extra) ? (protected_count - pinned_extra) : 0U;
+  U32 eff_budget = pinned_extra + effective_budget_pages(unpinned_protected);
   if (target_max_active_pages > 0U) {
     eff_budget =
         std::max<U32>(protected_count, std::min<U32>(eff_budget, target_max_active_pages));

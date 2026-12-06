@@ -559,10 +559,10 @@ enum MIVContextExtensionPreset: String, CaseIterable, Identifiable {
                    defaultValue: "上下文 262,144 · 关闭 YaRN 与页级淘汰，保持 100% 原生无损精度。")
         case .dynamic512K:
             String(localized: "settings.miv.kv_accel.ctx_preset.dynamic_512k.sub",
-                   defaultValue: "上下文 524,288 · Dynamic YaRN（≤256K 自动 1.0x 无损）+ ActKV-Lite 16K 活跃预算。")
+                   defaultValue: "上下文 524,288 · Dynamic YaRN（≤256K 自动 1.0x 无损）+ ActKV-Lite UMA 自适应预算。")
         case .dynamic1MKvMem:
             String(localized: "settings.miv.kv_accel.ctx_preset.dynamic_1m_kvmem.sub",
-                   defaultValue: "上下文 1,048,576 · Dynamic YaRN 自动分档 + ActKV-Lite 16K 预算 + 32 GiB NVMe 冷归档。")
+                   defaultValue: "上下文 1,048,576 · Dynamic YaRN 自动分档 + ActKV-Lite UMA 自适应预算 + 32 GiB NVMe 冷归档。")
         }
     }
 
@@ -576,7 +576,7 @@ enum MIVContextExtensionPreset: String, CaseIterable, Identifiable {
             engine[MIVKVAccelMode.key] = MIVKVAccelMode.off.rawValue
         case .dynamic512K:
             engine[MIVKVAccelMode.key] = MIVKVAccelMode.actkvLite.rawValue
-            engine["actkv_budget_tokens"] = "16384"
+            engine["actkv_budget_tokens"] = "0"
             engine["actkv_reserve_tokens"] = "2048"
             engine["actkv_sink_pages"] = "2"
             engine["actkv_adaptive_budget"] = "true"
@@ -584,7 +584,7 @@ enum MIVContextExtensionPreset: String, CaseIterable, Identifiable {
         case .dynamic1MKvMem:
             engine[MIVKVAccelMode.key] = MIVKVAccelMode.kvmemActkv.rawValue
             engine["rolling_prefix_cache"] = "true"
-            engine["actkv_budget_tokens"] = "16384"
+            engine["actkv_budget_tokens"] = "0"
             engine["actkv_reserve_tokens"] = "2048"
             engine["actkv_sink_pages"] = "2"
             engine["actkv_adaptive_budget"] = "true"

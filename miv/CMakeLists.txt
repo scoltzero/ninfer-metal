@@ -593,6 +593,7 @@ omlx_m5_compile_metallib(
                 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h"
                 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_hc_ple.metal"
                 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_hc_projection.metal"
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_hc_projection_h2048.metal"
                 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_qsa.metal"
                 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_moe11.metal")
 

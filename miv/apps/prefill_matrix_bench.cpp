@@ -116,10 +116,22 @@ std::vector<float> read_float_binary(const std::filesystem::path &path) {
 }
 
 serve::Tokenizer load_model_tokenizer(const std::filesystem::path &model_dir) {
+  const auto resolve_file = [&](const char *filename) {
+    const auto primary = model_dir / filename;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(primary, ec)) {
+      return primary;
+    }
+    const auto compat = model_dir / "tokenizer-compat" / filename;
+    if (std::filesystem::is_regular_file(compat, ec)) {
+      return compat;
+    }
+    return primary;
+  };
   const std::string tok_json =
-      read_file_bytes(model_dir / "tokenizer.json", true);
+      read_file_bytes(resolve_file("tokenizer.json"), true);
   const std::string tok_cfg_json =
-      read_file_bytes(model_dir / "tokenizer_config.json", false);
+      read_file_bytes(resolve_file("tokenizer_config.json"), false);
   return serve::Tokenizer({
       .tokenizer_json = tok_json,
       .tokenizer_config_json = tok_cfg_json,

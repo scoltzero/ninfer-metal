@@ -910,10 +910,12 @@ impl ResponseStreamEventEmitter {
     }
 
     fn include_encrypted_reasoning(&self) -> bool {
-        self.original_request
-            .as_ref()
-            .and_then(|r| r.include.as_deref())
-            .is_some_and(|f| f.contains(&IncludeField::ReasoningEncryptedContent))
+        self.original_request.as_ref().is_some_and(|r| {
+            r.store == Some(false)
+                || r.include
+                    .as_deref()
+                    .is_some_and(|f| f.contains(&IncludeField::ReasoningEncryptedContent))
+        })
     }
 
     fn is_custom_tool(&self, name: &str) -> bool {

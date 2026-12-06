@@ -3164,6 +3164,24 @@ kernel void omlx_m5_gdn_chunk_recurrence_conv_dv16_flex_c64(
 }
 
 [[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_qwen4_gdn_chunk_recurrence_dv16_flex_c64(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *qk_ws [[buffer(1)]],
+    device const uchar *ctrl_ws [[buffer(2)]],
+    device float *state [[buffer(3)]],
+    device bfloat *recurrent [[buffer(4)]],
+    constant GdnChunkFlexParams &params [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup GdnDv16TgStorage tg_mem;
+  gdn_chunk_recurrence_dv16_flex_impl<false, false>(
+      convolved, nullptr, nullptr, qk_ws, ctrl_ws, state, recurrent, params,
+      tg_mem, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
 kernel void omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv16_flex_c64(
     device const bfloat *qkv [[buffer(0)]],
     device const bfloat *conv_weight [[buffer(1)]],

@@ -62,10 +62,18 @@ public:
   static constexpr double kSpikeRatio = 2.0;
   static constexpr double kSpikeDamp = 0.25;
   static constexpr double kDefaultMarginalMs = 0.95;
+  static constexpr double kDefaultLightMoeMarginalMs = 0.42;
   static constexpr double kHysteresis = 1.03;
   static constexpr double kDefaultExitMargin = 1.05;
   static constexpr std::uint32_t kExitStreak = 16;
   static constexpr std::uint32_t kExitConfirm = 16;
+
+  [[nodiscard]] static constexpr double
+  default_marginal_ms_for_hidden(std::uint32_t hidden_size) noexcept {
+    return (hidden_size > 0U && hidden_size <= 2048U)
+               ? kDefaultLightMoeMarginalMs
+               : kDefaultMarginalMs;
+  }
 
   explicit MtpDepthController(std::uint32_t max_depth = kDefaultMaxDepth,
                               bool fixed_depth = false,

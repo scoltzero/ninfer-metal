@@ -56,53 +56,59 @@ file(READ "${_miv_web_dir}/dashboard.js" MIV_WEB_JS)
 file(READ "${_miv_logo}" MIV_WEB_LOGO)
 configure_file("${_miv_web_dir}/assets.h.in" generated/miv_dashboard.h @ONLY)
 
-find_program(
-  CARGO_EXECUTABLE
-  NAMES cargo
-  HINTS "$ENV{HOME}/.cargo/bin"
-  REQUIRED)
-
 set(_miv_gateway_manifest "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/Cargo.toml")
 set(MIV_GATEWAY_CARGO_TARGET_DIR
     "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/target"
     CACHE PATH "Cargo target directory for miv-gateway")
 set(_miv_gateway_lib "${MIV_GATEWAY_CARGO_TARGET_DIR}/release/libmiv_gateway.a")
 
-set(_miv_cargo_extra_args "")
-if(NOT EXISTS "$ENV{HOME}/.cargo/config.toml" AND NOT EXISTS "$ENV{HOME}/.cargo/config")
-  file(GLOB _miv_rsproxy_cache "$ENV{HOME}/.cargo/registry/index/rsproxy.cn-*")
-  if(_miv_rsproxy_cache)
-    list(APPEND _miv_cargo_extra_args
-      --config "source.crates-io.replace-with=\"rsproxy-sparse\""
-      --config "source.rsproxy-sparse.registry=\"sparse+https://rsproxy.cn/index/\"")
+find_program(
+  CARGO_EXECUTABLE
+  NAMES cargo
+  HINTS "$ENV{HOME}/.cargo/bin")
+
+if(CARGO_EXECUTABLE)
+  set(_miv_cargo_extra_args "")
+  if(NOT EXISTS "$ENV{HOME}/.cargo/config.toml" AND NOT EXISTS "$ENV{HOME}/.cargo/config")
+    file(GLOB _miv_rsproxy_cache "$ENV{HOME}/.cargo/registry/index/rsproxy.cn-*")
+    if(_miv_rsproxy_cache)
+      list(APPEND _miv_cargo_extra_args
+        --config "source.crates-io.replace-with=\"rsproxy-sparse\""
+        --config "source.rsproxy-sparse.registry=\"sparse+https://rsproxy.cn/index/\"")
+    endif()
   endif()
+
+  file(GLOB_RECURSE _miv_gateway_rust_sources CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/src/*.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/include/*.h"
+    "${CMAKE_SOURCE_DIR}/third_party/sgl-model-gateway/model_gateway/src/*.rs"
+    "${CMAKE_SOURCE_DIR}/third_party/sgl-model-gateway/crates/*.rs")
+
+  add_custom_command(
+    OUTPUT "${_miv_gateway_lib}"
+    COMMAND ${CMAKE_COMMAND} -E env CARGO_HTTP_MULTIPLEXING=false
+      "${CARGO_EXECUTABLE}" build --release
+      --manifest-path "${_miv_gateway_manifest}"
+      --target-dir "${MIV_GATEWAY_CARGO_TARGET_DIR}"
+      ${_miv_cargo_extra_args}
+    DEPENDS
+      "${_miv_gateway_manifest}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/Cargo.lock"
+      "${CMAKE_SOURCE_DIR}/third_party/sgl-model-gateway/Cargo.toml"
+      ${_miv_gateway_rust_sources}
+    COMMENT "Building Rust miv-gateway static library (libmiv_gateway.a)"
+    VERBATIM
+    USES_TERMINAL)
+
+  add_custom_target(
+    omlx_m5_miv_gateway_cargo
+    DEPENDS "${_miv_gateway_lib}")
+elseif(EXISTS "${_miv_gateway_lib}")
+  message(STATUS "cargo not found; using prebuilt Rust miv-gateway static library: ${_miv_gateway_lib}")
+  add_custom_target(omlx_m5_miv_gateway_cargo)
+else()
+  message(FATAL_ERROR "cargo executable not found and prebuilt ${_miv_gateway_lib} is missing")
 endif()
-
-file(GLOB_RECURSE _miv_gateway_rust_sources CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/src/*.rs"
-  "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/include/*.h"
-  "${CMAKE_SOURCE_DIR}/third_party/sgl-model-gateway/model_gateway/src/*.rs"
-  "${CMAKE_SOURCE_DIR}/third_party/sgl-model-gateway/crates/*.rs")
-
-add_custom_command(
-  OUTPUT "${_miv_gateway_lib}"
-  COMMAND ${CMAKE_COMMAND} -E env CARGO_HTTP_MULTIPLEXING=false
-    "${CARGO_EXECUTABLE}" build --release
-    --manifest-path "${_miv_gateway_manifest}"
-    --target-dir "${MIV_GATEWAY_CARGO_TARGET_DIR}"
-    ${_miv_cargo_extra_args}
-  DEPENDS
-    "${_miv_gateway_manifest}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/Cargo.lock"
-    "${CMAKE_SOURCE_DIR}/third_party/sgl-model-gateway/Cargo.toml"
-    ${_miv_gateway_rust_sources}
-  COMMENT "Building Rust miv-gateway static library (libmiv_gateway.a)"
-  VERBATIM
-  USES_TERMINAL)
-
-add_custom_target(
-  omlx_m5_miv_gateway_cargo
-  DEPENDS "${_miv_gateway_lib}")
 
 add_library(omlx_m5_miv_gateway STATIC IMPORTED GLOBAL)
 set_target_properties(

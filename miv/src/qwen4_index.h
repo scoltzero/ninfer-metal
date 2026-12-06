@@ -52,6 +52,17 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
       !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_PREFILL_RTB") &&
       pw.has_value();
   const bool has_kv_accel = (qsa_pages.buffer != nullptr);
+  // [MODEL:Qwen4-35B-A3B] Use 2-pass multi_scores -> select_u32 by default for Qwen4-35B-A3B (H=2048, E=256);
+  // Flash-Next (H=2560, E=512) keeps 5fixes 3-dispatch sequential prep -> scores -> select unchanged.
+  const bool is_qwen4_flash_next =
+      (config.hidden_size == 2560 && config.num_experts == 512);
+  const bool index_use_2pass =
+      qwen4_index_env_bool("OMLX_M5_QSA_INDEX_2PASS", !is_qwen4_flash_next);
+  const bool disable_idx_fused =
+      (std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") != nullptr);
+  const bool disable_idx_bt_fused =
+      qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED") ||
+      disable_idx_fused;
 
   if (has_kv_accel) {
     const Ref page_scores_ref =
@@ -62,6 +73,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
         (env > 0U && env < max_context)
             ? std::max<U32>(1U, env / ratio)
             : max_blocks;
+    const U32 max_useful_tgs = std::max<U32>(1U, (active_blocks + 31U) / 32U);
 
     if (skip_select && track_flag == 0U) {
       if (yarn_table.buffer != nullptr) {
@@ -79,6 +91,69 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
     }
 
     (void)index_done;
+    if (index_use_2pass && !disable_idx_fused) {
+      if (t == 1U && nh == 4U && d == 128U) {
+        const U32 multi_tgs = std::clamp<U32>(max_useful_tgs, 16U, 64U);
+        const auto kv_cfg = words({eff_page_tokens, track_flag});
+        U64 off = 0ULL;
+        if (yarn_table.buffer != nullptr) {
+          auto &sc = e.emit(
+              "qwen_forward", "qwen4_index_t1_multi_scores_kv_accel_yarn",
+              {.width = U64(multi_tgs) * 256U, .height = 1}, {.width = 256},
+              {index_qk, q_norm, k_norm, raw, pooled, index_scores, qsa_pages,
+               page_scores_ref, yarn_table});
+          off = e.dynamic(sc, 9, params, tw, pw);
+          e.constant(sc, 10, kv_cfg);
+        } else {
+          auto &sc = e.emit(
+              "qwen_forward", "qwen4_index_t1_multi_scores_kv_accel",
+              {.width = U64(multi_tgs) * 256U, .height = 1}, {.width = 256},
+              {index_qk, q_norm, k_norm, raw, pooled, index_scores, qsa_pages,
+               page_scores_ref});
+          off = e.dynamic(sc, 8, params, tw, pw);
+          e.constant(sc, 9, kv_cfg);
+        }
+        if (!skip_select) {
+          auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
+                             {.width = 256U, .height = 1U}, {.width = 256U},
+                             {index_scores, index_selected});
+          return e.dynamic(sel, 2, params, tw, pw);
+        }
+        return off;
+      }
+
+      if (!disable_idx_bt_fused && t >= 2U && t <= 8U && nh == 4U && d == 128U) {
+        const U32 max_tgs_per_tok = (t <= 2U) ? 32U : ((t <= 4U) ? 20U : 12U);
+        const U32 multi_tgs =
+            std::clamp<U32>(max_useful_tgs, 1U, max_tgs_per_tok);
+        const auto kv_cfg = words({eff_page_tokens, track_flag});
+        U64 off = 0ULL;
+        if (yarn_table.buffer != nullptr) {
+          auto &sc = e.emit(
+              "qwen_forward", "qwen4_index_bt_multi_scores_kv_accel_yarn",
+              {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
+              {index_qk, q_norm, k_norm, raw, pooled, index_scores, qsa_pages,
+               page_scores_ref, yarn_table});
+          off = e.dynamic(sc, 9, params, tw, pw);
+          e.constant(sc, 10, kv_cfg);
+        } else {
+          auto &sc = e.emit(
+              "qwen_forward", "qwen4_index_bt_multi_scores_kv_accel",
+              {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
+              {index_qk, q_norm, k_norm, raw, pooled, index_scores, qsa_pages,
+               page_scores_ref});
+          off = e.dynamic(sc, 8, params, tw, pw);
+          e.constant(sc, 9, kv_cfg);
+        }
+        if (!skip_select) {
+          auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
+                             {.width = 256U, .height = t}, {.width = 256U},
+                             {index_scores, index_selected});
+          return e.dynamic(sel, 2, params, tw, pw);
+        }
+        return off;
+      }
+    }
     if (!skip_select && t >= 16U && nh == 4U && d == 128U && route_b_allowed) {
       if (yarn_table.buffer != nullptr) {
         auto &prep = e.emit(
@@ -115,6 +190,44 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
     }
 
     const U32 score_useful_tgs = std::max<U32>(1U, (active_blocks + 7U) / 8U);
+    if (index_use_2pass) {
+      const U32 kv_score_tgs =
+          (!skip_select && (t <= 8U))
+              ? std::clamp<U32>((t <= 1U) ? 64U : 16U, 1U,
+                                std::min<U32>(128U, score_useful_tgs))
+              : 1U;
+      const auto kv_cfg = words({eff_page_tokens, track_flag});
+      if (yarn_table.buffer != nullptr) {
+        auto &prep = e.emit(
+            "qwen_forward", "qwen4_index_prep_kv_accel_yarn",
+            {.width = 32, .height = U64(t) * (nh + 1U)}, {.width = 32},
+            {index_qk, q_norm, k_norm, raw, pooled, index_query, qsa_pages,
+             yarn_table});
+        e.dynamic(prep, 8, params, tw, pw);
+        e.constant(prep, 9, kv_cfg);
+      } else {
+        auto &prep = e.emit(
+            "qwen_forward", "qwen4_index_prep_kv_accel",
+            {.width = 32, .height = U64(t) * (nh + 1U)}, {.width = 32},
+            {index_qk, q_norm, k_norm, raw, pooled, index_query, qsa_pages});
+        e.dynamic(prep, 7, params, tw, pw);
+        e.constant(prep, 8, kv_cfg);
+      }
+      auto &sc = e.emit(
+          "qwen_forward", "qwen4_index_scores_only_kv_accel",
+          {.width = U64(kv_score_tgs) * 256U, .height = t}, {.width = 256},
+          {index_query, pooled, index_scores, qsa_pages, page_scores_ref});
+      const U64 off = e.dynamic(sc, 5, params, tw, pw);
+      e.constant(sc, 6, kv_cfg);
+      if (!skip_select) {
+        auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
+                           {.width = 256U, .height = t}, {.width = 256U},
+                           {index_scores, index_selected});
+        return e.dynamic(sel, 2, params, tw, pw);
+      }
+      return off;
+    }
+
     const U32 target_tgs_per_tok = (t <= 1U)    ? 64U
                                    : (t <= 4U)  ? 16U
                                    : (t <= 8U)  ? 16U
@@ -177,6 +290,52 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
       (env > 0U && env < max_context)
           ? std::max<U32>(1U, env / ratio)
           : max_blocks;
+  const U32 max_useful_tgs = std::max<U32>(1U, (active_blocks + 31U) / 32U);
+  if (index_use_2pass && !disable_idx_fused) {
+    if (t == 1U && nh == 4U && d == 128U) {
+      const U32 multi_tgs = std::clamp<U32>(max_useful_tgs, 16U, 64U);
+      if (yarn_table.buffer != nullptr) {
+        auto &sc = e.emit(
+            "qwen_forward", "qwen4_index_t1_multi_scores_yarn",
+            {.width = U64(multi_tgs) * 256U, .height = 1}, {.width = 256},
+            {index_qk, q_norm, k_norm, raw, pooled, index_scores, yarn_table});
+        e.dynamic(sc, 7, params, tw, pw);
+      } else {
+        auto &sc = e.emit(
+            "qwen_forward", "qwen4_index_t1_multi_scores",
+            {.width = U64(multi_tgs) * 256U, .height = 1}, {.width = 256},
+            {index_qk, q_norm, k_norm, raw, pooled, index_scores});
+        e.dynamic(sc, 6, params, tw, pw);
+      }
+      auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
+                         {.width = 256U, .height = 1U}, {.width = 256U},
+                         {index_scores, index_selected});
+      return e.dynamic(sel, 2, params, tw, pw);
+    }
+
+    if (!disable_idx_bt_fused && t >= 2U && t <= 8U && nh == 4U && d == 128U) {
+      const U32 max_tgs_per_tok = (t <= 2U) ? 32U : ((t <= 4U) ? 20U : 12U);
+      const U32 multi_tgs =
+          std::clamp<U32>(max_useful_tgs, 1U, max_tgs_per_tok);
+      if (yarn_table.buffer != nullptr) {
+        auto &sc = e.emit(
+            "qwen_forward", "qwen4_index_bt_multi_scores_yarn",
+            {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
+            {index_qk, q_norm, k_norm, raw, pooled, index_scores, yarn_table});
+        e.dynamic(sc, 7, params, tw, pw);
+      } else {
+        auto &sc = e.emit(
+            "qwen_forward", "qwen4_index_bt_multi_scores",
+            {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
+            {index_qk, q_norm, k_norm, raw, pooled, index_scores});
+        e.dynamic(sc, 6, params, tw, pw);
+      }
+      auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
+                         {.width = 256U, .height = t}, {.width = 256U},
+                         {index_scores, index_selected});
+      return e.dynamic(sel, 2, params, tw, pw);
+    }
+  }
   const U32 score_useful_tgs = std::max<U32>(1U, (active_blocks + 7U) / 8U);
   const U32 target_tgs_per_tok = (t <= 1U)    ? 64U
                                  : (t <= 4U)  ? 16U
@@ -267,6 +426,15 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
       qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA");
   const bool gqa12_use_2pass =
       qwen4_index_env_bool("OMLX_M5_QSA_GQA12_2PASS", true);
+  const bool is_qwen4_35b_att =
+      (c.hidden_size == 2048 && c.num_experts == 256);
+  const bool allow_self_merge =
+      is_qwen4_35b_att
+          ? qwen4_index_env_enabled("OMLX_M5_QSA_ALLOW_SELF_MERGE")
+          : true;
+  const bool bf16_allow_gqa12_mma =
+      qwen4_index_env_enabled("OMLX_M5_QSA_BF16_GQA12_MMA");
+  const bool gqa12_kv_eligible = (kv_mode != 0U) || bf16_allow_gqa12_mma;
   const bool gqa12_enable_bt =
       qwen4_index_env_bool("OMLX_M5_QSA_GQA12_ENABLE_BT", gpu_cores >= 64U);
   const bool gqa12_token_eligible =
@@ -307,13 +475,14 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
   //     - Self-merge (`OMLX_M5_QSA_GQA12_2PASS=0`): 1-pass
   //       `gqa12_mma_split_fused_*_hd256`.
   const U32 mma_base_tgs = t * kvh * tgs_per_kv;
-  if (kv_mode != 0U && !disable_gqa12_mma && allow_split &&
+  if (gqa12_kv_eligible && !disable_gqa12_mma && allow_split &&
       gqa12_token_eligible && gqa >= 6U && gqa <= 12U && ratio == 4U &&
       page_tokens >= 4U && (page_tokens & 3U) == 0U && mma_base_tgs <= 128U &&
       split_max.buffer != nullptr && split_sum.buffer != nullptr &&
       split_output.buffer != nullptr) {
+    const U64 mma_elem_bytes = (kv_mode == 0U) ? 4ULL : 2ULL;
     const U64 meta_unit = U64(t) * U64(qh) * 4ULL;
-    const U64 out_unit = U64(t) * U64(qh) * 256ULL * 2ULL; // half4 partials
+    const U64 out_unit = U64(t) * U64(qh) * 256ULL * mma_elem_bytes;
     const U64 max_meta =
         std::min(split_max.bytes, split_sum.bytes) / meta_unit;
     const U64 max_out = split_output.bytes / out_unit;
@@ -334,7 +503,10 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
               ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
               : (kv_mode == 1U)
                     ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
-                    : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_hd256";
+                    : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256";
+      const char *merge_fn =
+          (kv_mode == 0U) ? "qwen4_sparse_attention_split_merge_f32_hd256"
+                          : "qwen4_sparse_attention_split_merge_hd256";
       auto &partial = e.emit(
           "qwen_forward", partial_fn,
           {.width = U64(mma_splits) * 128U, .height = mma_base_tgs},
@@ -346,7 +518,7 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
       e.constant(partial, 9, words({ratio, topk, kv_mode, mma_splits}));
 
       auto &merge = e.emit(
-          "qwen_forward", "qwen4_sparse_attention_split_merge_hd256",
+          "qwen_forward", merge_fn,
           {.width = 128U, .height = U64(t) * U64(qh)}, {.width = 128U},
           {gate_ref, split_max, split_sum, split_output, mix_ref});
       param_offsets.push_back(
@@ -358,16 +530,16 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
       }
       e.profile.split_count = mma_splits;
       e.profile.split_workspace_bytes =
-          U64(t) * U64(qh) * U64(mma_splits) * (8ULL + 256ULL * 2ULL);
+          U64(t) * U64(qh) * U64(mma_splits) * (8ULL + 256ULL * mma_elem_bytes);
       e.profile.attention_kernel = partial_fn;
       e.profile.attention_grid = partial.grid;
-      e.profile.attention_merge_kernel =
-          "qwen4_sparse_attention_split_merge_hd256";
+      e.profile.attention_merge_kernel = merge_fn;
       e.profile.attention_merge_grid = merge.grid;
       return param_offsets;
     }
 
-    if (mma_splits >= 1U && split_done.buffer != nullptr &&
+    if (allow_self_merge && !gqa12_use_2pass && mma_splits >= 1U &&
+        split_done.buffer != nullptr &&
         split_done.bytes >= U64(mma_base_tgs) * 4ULL) {
       const char *mma_fn =
           (kv_mode == 2U)
@@ -408,7 +580,8 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
   //    dispatches & -12 UltraFusion ICB barriers across ALL context lengths!
   const U32 fused_tgs_per_kv = (gqa + 2U) / 3U;
   const U32 fused_base_tgs = t * kvh * fused_tgs_per_kv;
-  if (kv_mode != 0U && allow_split && split_done.buffer != nullptr &&
+  if (allow_self_merge && kv_mode != 0U && allow_split &&
+      split_done.buffer != nullptr &&
       split_done.bytes >= U64(fused_base_tgs) * 4ULL &&
       fused_base_tgs <= 128U && split_max.buffer != nullptr &&
       split_sum.buffer != nullptr && split_output.buffer != nullptr) {

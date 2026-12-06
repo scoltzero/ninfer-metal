@@ -585,6 +585,10 @@ public:
     return strict_budget_cap_;
   }
 
+  void set_dense_budget_pages(std::size_t pages) noexcept {
+    dense_budget_pages_ = pages;
+  }
+
   [[nodiscard]] std::uint64_t elastic_ceiling_bytes() const noexcept {
     if (budget_bytes_ == 0ULL || strict_budget_cap_ || !elastic_headroom_fn_) {
       return budget_bytes_;
@@ -991,6 +995,12 @@ public:
         const std::size_t len = e.token_span().size();
         if (len > prompt.size() || e.identity != execution_identity)
           continue;
+        if (entry_has_unrecoverable_kv_hole(e))
+          continue;
+        if (dense_budget_pages_ > 0U && !e.continuation.dense_history &&
+            ((std::size_t(e.continuation.position) + 63U) / 64U) <=
+                dense_budget_pages_)
+          continue;
         if (len == prompt.size() && !e.has_anchor_logits)
           continue;
         if (!prefill_checkpoint_compatible(len, prompt.size(), contract))
@@ -1347,14 +1357,21 @@ public:
           data.logical_rope_tokens ? data.logical_rope_tokens : data.position;
       const std::uint32_t active_tok =
           data.active_kv_tokens ? data.active_kv_tokens : logical_pos;
+      const bool resolved_dense =
+          dense_archive_history(data.user_metadata)
+              .value_or(!dst_prog.kv_accel_resolution().p1_actkv_enabled);
+      if ((!resolved_dense || active_tok < logical_pos) &&
+          (!dst_prog.kv_accel_resolution().p2_page_recall_enabled ||
+           (dense_budget_pages_ > 0U &&
+            ((std::size_t(logical_pos) + 63U) / 64U) <= dense_budget_pages_))) {
+        return out;
+      }
       prefix_detail::PayloadLock::Unlocked unlocked(
           cache_lock, "cold_restore", data.gdn_uma_slab_span().size_bytes());
       dst_prog.restore_from_cold_session_blobs(
           logical_pos, active_tok, data.kv_page_count, data.kv_page_bytes,
           data.kv_pages_span(), data.gdn_uma_slab_span(),
-          data.kv_page_rope_positions,
-          dense_archive_history(data.user_metadata).value_or(
-              !dst_prog.kv_accel_resolution().p1_actkv_enabled));
+          data.kv_page_rope_positions, resolved_dense);
     } catch (...) {
       return out;
     }
@@ -3616,6 +3633,42 @@ private:
   std::size_t global_recent_prompt_cursor_ = 0U;
   HitTelemetry hit_telemetry_{};
 
+  [[nodiscard]] bool entry_has_unrecoverable_kv_hole(
+      const Entry &e) const noexcept {
+    if (e.continuation.dense_history || e.continuation.position == 0U) {
+      return false;
+    }
+    const std::size_t expected_pages =
+        (std::size_t(e.continuation.position) + 63U) / 64U;
+    const std::size_t active_pages = e.continuation.kv_pages.size();
+    if (active_pages >= expected_pages) {
+      return false;
+    }
+    std::size_t backed_cold_pages = 0U;
+    for (const auto &s : e.continuation.kv_evicted_summaries) {
+      if (s.original_rope_pos >= e.continuation.position) {
+        continue;
+      }
+      if (s.is_l1_parked) {
+        const bool in_l1 = std::any_of(
+            e.continuation.kv_l1_parked_pages.begin(),
+            e.continuation.kv_l1_parked_pages.end(),
+            [&](const KvParkedPage &pk) {
+              return pk.meta.original_rope_pos == s.original_rope_pos &&
+                     pk.physical_slot != UINT32_MAX;
+            });
+        if (in_l1) {
+          ++backed_cold_pages;
+        }
+      } else if (s.nvme_handle.valid() && nvme_tier_active() &&
+                 nvme_tier_->is_page_handle_valid(s.nvme_handle)) {
+        ++backed_cold_pages;
+      }
+    }
+    return (active_pages + backed_cold_pages) < expected_pages;
+  }
+
+  std::size_t dense_budget_pages_ = 0;
   NvmeKvTier *nvme_tier_ = nullptr;
   SerializeMtpFn serialize_mtp_fn_{};
   std::string nvme_compat_identity_;

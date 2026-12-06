@@ -112,14 +112,35 @@ gdn_effective_gpu_cores(U32 detected_gpu_cores) noexcept {
 select_gdn_stage2_schedule(U32 value_heads, U32 gpu_cores = 80U,
                            U32 value_dim = 128U,
                            bool qwen4_round_conv = false,
-                           bool state_fp16 = false) noexcept {
+                           bool state_fp16 = false,
+                           bool qwen4_hilo = false) noexcept {
   const U32 cores = gdn_effective_gpu_cores(gpu_cores);
   GdnStage2Schedule sched{};
+
+  const char *disable_hilo_env =
+      std::getenv("OMLX_M5_DISABLE_GDN_QWEN4_HILO");
+  const bool disable_qwen4_hilo =
+      disable_hilo_env != nullptr && std::string_view(disable_hilo_env) == "1";
+  // [MODEL:Qwen4-35B-A3B] Gate dual-BF16 HiLo chunked GDN recurrence strictly on Qwen4 L2/round_conv flags
+  const bool use_qwen4_hilo =
+      (qwen4_round_conv || qwen4_hilo) && !state_fp16 && value_dim == 128U &&
+      value_heads > 0U && !disable_qwen4_hilo;
 
   bool forced = false;
   if (const char *env = std::getenv("OMLX_M5_GDN_STAGE2_SLICE")) {
     const std::string_view sv(env);
-    if (sv == "64") {
+    if (use_qwen4_hilo) {
+      if (sv == "16x10" || sv == "32x5") {
+        sched.use_dv16 = true;
+        sched.slices_per_head = 10U;
+        forced = true;
+      } else if (sv == "16" || sv == "16x8" || sv == "32" || sv == "32x4" ||
+                 sv == "64") {
+        sched.use_dv16 = true;
+        sched.slices_per_head = 8U;
+        forced = true;
+      }
+    } else if (sv == "64") {
       sched.kernel_conv =
           state_fp16
               ? (qwen4_round_conv
@@ -214,9 +235,11 @@ select_gdn_stage2_schedule(U32 value_heads, U32 gpu_cores = 80U,
             : (qwen4_round_conv
                    ? "omlx_m5_qwen4_gdn_chunk_recurrence_conv_dv32_flex_c64"
                    : "omlx_m5_gdn_chunk_recurrence_conv_dv32_flex_c64");
-    sched.kernel_noconv = sched.use_dv16
-                              ? "omlx_m5_gdn_chunk_recurrence_dv16_flex_c64"
-                              : "omlx_m5_gdn_chunk_recurrence_dv32_flex_c64";
+    sched.kernel_noconv =
+        sched.use_dv16
+            ? (use_qwen4_hilo ? "omlx_m5_qwen4_gdn_chunk_recurrence_dv16_flex_c64"
+                              : "omlx_m5_gdn_chunk_recurrence_dv16_flex_c64")
+            : "omlx_m5_gdn_chunk_recurrence_dv32_flex_c64";
   }
   sched.total_tasks = value_heads * sched.slices_per_head;
   sched.launch_tgs = sched.total_tasks;
@@ -687,7 +710,7 @@ inline void emit_gdn_recurrent_forward(
     e.dynamic(prep, 7, params, tok_word);
     const auto sched = select_gdn_stage2_schedule(
         value_heads, gpu_cores, value_dim, /*qwen4_round_conv=*/false,
-        use_f16_state);
+        use_f16_state, /*qwen4_hilo=*/qwen4_l2);
     if (sched.use_legacy_dv64) {
       auto &rec = e.emit(
           "gdn_chunk_nax", sched.kernel_noconv,

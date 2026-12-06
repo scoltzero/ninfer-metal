@@ -100,7 +100,15 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
         let retiredEngineKeys = ["artifact", "metallib_dir", "batch_mode", "sampling_contract"]
         let hasRetiredEngine = retiredEngineKeys.contains { engine[$0] != nil }
         let hasLegacyTemp = generation["temperature"] != nil
-        guard needsANE || needsSpec || hasRetiredEngine || hasLegacyTemp else { return self }
+        let hasLegacyPreset16KBudget =
+            engine["actkv_budget_tokens"] == "16384" &&
+            engine["actkv_reserve_tokens"] == "2048" &&
+            engine["actkv_sink_pages"] == "2" &&
+            engine["actkv_adaptive_budget"] == "true" &&
+            engine["actkv_lrfu_decay"] == "0.95" &&
+            engine[MIVRopeScalingMode.key] == MIVRopeScalingMode.dynamicYarn.rawValue &&
+            (engine["max_context"] == "524288" || engine["max_context"] == "1048576")
+        guard needsANE || needsSpec || hasRetiredEngine || hasLegacyTemp || hasLegacyPreset16KBudget else { return self }
         var model = self
         if needsANE {
             model.engine[MIVANEMode.key] = MIVANEMode.selection(in: engine)
@@ -108,6 +116,9 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
         }
         if needsSpec {
             model.engine.removeValue(forKey: MIVSpecBackend.key)
+        }
+        if hasLegacyPreset16KBudget {
+            model.engine["actkv_budget_tokens"] = "0"
         }
         for key in retiredEngineKeys {
             model.engine.removeValue(forKey: key)
@@ -748,14 +759,18 @@ extension CoreService {
                 groupSize = q["group_size"] as? Int ?? 0
                 let mode = (q["mode"] as? String ?? "").lowercased()
                 quantMethod = mode.isEmpty ? "affine" : mode
-                if mode.contains("mxfp4") { meta.weightFormat = "MXFP4" }
+                if mode.contains("mivfp4e") { meta.weightFormat = "MIVFP4e" }
+                else if mode.contains("mivfp4") { meta.weightFormat = "MIVFP4" }
+                else if mode.contains("mxfp4") { meta.weightFormat = "MXFP4" }
                 else if mode.contains("nvfp4") { meta.weightFormat = "NVFP4" }
                 else if bits > 0 { meta.weightFormat = groupSize > 0 ? "oQ\(bits) (g\(groupSize))" : "oQ\(bits)" }
             } else if let qc = cfg["quantization_config"] as? [String: Any] {
                 let qm = (qc["quant_method"] as? String ?? "").lowercased()
                 quantMethod = qm
                 groupSize = qc["group_size"] as? Int ?? 0
-                if qm.contains("fp8") { meta.weightFormat = "FP8" }
+                if qm.contains("mivfp4e") { meta.weightFormat = "MIVFP4e" }
+                else if qm.contains("mivfp4") { meta.weightFormat = "MIVFP4" }
+                else if qm.contains("fp8") { meta.weightFormat = "FP8" }
                 else if qm.contains("mxfp4") { meta.weightFormat = "MXFP4" }
                 else if qm.contains("nvfp4") { meta.weightFormat = "NVFP4" }
                 else if qm.contains("awq") { meta.weightFormat = "AWQ" }

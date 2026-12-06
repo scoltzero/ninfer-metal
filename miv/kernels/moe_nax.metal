@@ -23,7 +23,14 @@ struct MoeNaxGemmParams {
 };
 
 inline uint moe_source_token(uint assignment, constant MoeNaxGemmParams &p) {
-  return p.top_k == 8u ? assignment >> 3u : assignment / p.top_k;
+  const uint tk = p.top_k & 0xFFFFu;
+  return tk == 8u ? assignment >> 3u : assignment / tk;
+}
+
+// [MODEL:Qwen4-35B-A3B] Bit 31 of MoeNaxGemmParams::top_k selects Qwen4 0-ULP pre-score bfloat rounding.
+inline bfloat moe_nax_scale_down_elem(float val, float score, bool qwen4_round) {
+  const float ev = qwen4_round ? float(bfloat(val)) : val;
+  return bfloat(ev * score);
 }
 
 using MoeMxfp4ScaleTag =
@@ -768,6 +775,7 @@ inline void moe_mxfp4_nax_down_scatter_n16_sk2_impl(
         pd[i] += my_parts[((s - 1u) * kCap + i) * 32u + lane];
       }
     }
+    const bool qwen4_round = (p.top_k & 0x80000000u) != 0u;
     for (uint i = 0; i < elems; ++i) {
       if (pd.is_valid_element(i)) {
         const auto idx = pd.get_multidimensional_index(i);
@@ -776,7 +784,8 @@ inline void moe_mxfp4_nax_down_scatter_n16_sk2_impl(
         if (rm < valid_rows && col < p.n) {
           const uint assign = tile_assign[rb + rm];
           const float score = float(route_scores[assign]);
-          expert_output[ulong(assign) * p.n + col] = bfloat(pd[i] * score);
+          expert_output[ulong(assign) * p.n + col] =
+              moe_nax_scale_down_elem(pd[i], score, qwen4_round);
         }
       }
     }
@@ -1350,6 +1359,7 @@ inline void moe_mxfp4_nax_down_scatter_wide_sk1_impl(
       }
     }
     if (sg_active) {
+      const bool qwen4_round = (p.top_k & 0x80000000u) != 0u;
       #pragma clang loop unroll(full)
       for (uint mm = 0u; mm < kTM; ++mm) {
         if ((mm == 0u || !compact32) && (m_off + mm * 16u < valid_rows)) {
@@ -1363,7 +1373,8 @@ inline void moe_mxfp4_nax_down_scatter_wide_sk1_impl(
                 const uint assign = tile_assign[rb + rm];
                 const float score = float(route_scores[assign]);
                 const float val = (mm == 0u) ? ct_c0[i] : ct_c1[i];
-                expert_output[ulong(assign) * p.n + col] = bfloat(val * score);
+                expert_output[ulong(assign) * p.n + col] =
+                    moe_nax_scale_down_elem(val, score, qwen4_round);
               }
             }
           }
@@ -1428,6 +1439,7 @@ inline void moe_mxfp4_nax_down_scatter_wide_sk1_impl(
   }
 
   if (sg_active) {
+    const bool qwen4_round = (p.top_k & 0x80000000u) != 0u;
     #pragma clang loop unroll(full)
     for (uint mm = 0u; mm < kTM; ++mm) {
       if ((mm == 0u || !compact32) && (m_off + mm * 16u < valid_rows)) {
@@ -1443,10 +1455,10 @@ inline void moe_mxfp4_nax_down_scatter_wide_sk1_impl(
               if (col < p.n) {
                 const uint e = h * 4u;
                 const bfloat4 out_v = bfloat4(
-                    bfloat(D[mm][nn][e + 0u] * score),
-                    bfloat(D[mm][nn][e + 1u] * score),
-                    bfloat(D[mm][nn][e + 2u] * score),
-                    bfloat(D[mm][nn][e + 3u] * score));
+                    moe_nax_scale_down_elem(D[mm][nn][e + 0u], score, qwen4_round),
+                    moe_nax_scale_down_elem(D[mm][nn][e + 1u], score, qwen4_round),
+                    moe_nax_scale_down_elem(D[mm][nn][e + 2u], score, qwen4_round),
+                    moe_nax_scale_down_elem(D[mm][nn][e + 3u], score, qwen4_round));
                 *reinterpret_cast<device bfloat4 *>(
                     expert_output + ulong(assign) * p.n + col) = out_v;
               }
@@ -2488,6 +2500,7 @@ inline void moe_affine_nax_down_scatter_n16_sk2_impl(
         acc[i] += my_parts[((s - 1u) * kCap + i) * 32u + lane];
       }
     }
+    const bool qwen4_round = (p.top_k & 0x80000000u) != 0u;
     for (uint i = 0u; i < elems; ++i) {
       if (valid_elem[i] != 0u) {
         const uint col = n0 + uint(col_off[i]);
@@ -2495,7 +2508,8 @@ inline void moe_affine_nax_down_scatter_n16_sk2_impl(
         if (rm < valid_rows) {
           const uint assign = tile_assign[rb + rm];
           const float score = float(route_scores[assign]);
-          expert_output[ulong(assign) * p.n + col] = bfloat(acc[i] * score);
+          expert_output[ulong(assign) * p.n + col] =
+              moe_nax_scale_down_elem(acc[i], score, qwen4_round);
         }
       }
     }
@@ -3066,6 +3080,7 @@ inline void moe_affine_nax_down_scatter_wide_sk1_impl(
       }
     }
     if (sg_active) {
+      const bool qwen4_round = (p.top_k & 0x80000000u) != 0u;
       #pragma clang loop unroll(full)
       for (uint mm = 0u; mm < kTM; ++mm) {
         if ((mm == 0u || !compact32) && (m_off + mm * 16u < valid_rows)) {
@@ -3079,7 +3094,8 @@ inline void moe_affine_nax_down_scatter_wide_sk1_impl(
                 const uint assign = tile_assign[rb + rm];
                 const float score = float(route_scores[assign]);
                 const float val = (mm == 0u) ? ct_c0[i] : ct_c1[i];
-                expert_output[ulong(assign) * p.n + col] = bfloat(val * score);
+                expert_output[ulong(assign) * p.n + col] =
+                    moe_nax_scale_down_elem(val, score, qwen4_round);
               }
             }
           }
@@ -3143,6 +3159,7 @@ inline void moe_affine_nax_down_scatter_wide_sk1_impl(
   }
 
   if (sg_active) {
+    const bool qwen4_round = (p.top_k & 0x80000000u) != 0u;
     #pragma clang loop unroll(full)
     for (uint mm = 0u; mm < kTM; ++mm) {
       if ((mm == 0u || !compact32) && (m_off + mm * 16u < valid_rows)) {
@@ -3158,10 +3175,10 @@ inline void moe_affine_nax_down_scatter_wide_sk1_impl(
               if (col < p.n) {
                 const uint e = h * 4u;
                 const bfloat4 out_v = bfloat4(
-                    bfloat(D[mm][nn][e + 0u] * score),
-                    bfloat(D[mm][nn][e + 1u] * score),
-                    bfloat(D[mm][nn][e + 2u] * score),
-                    bfloat(D[mm][nn][e + 3u] * score));
+                    moe_nax_scale_down_elem(D[mm][nn][e + 0u], score, qwen4_round),
+                    moe_nax_scale_down_elem(D[mm][nn][e + 1u], score, qwen4_round),
+                    moe_nax_scale_down_elem(D[mm][nn][e + 2u], score, qwen4_round),
+                    moe_nax_scale_down_elem(D[mm][nn][e + 3u], score, qwen4_round));
                 *reinterpret_cast<device bfloat4 *>(
                     expert_output + ulong(assign) * p.n + col) = out_v;
               }
@@ -7452,6 +7469,7 @@ inline void moe_mivfp4_nax_down_scatter_n32_impl(
       }
     }
     if (sg == 0u) {
+      const bool qwen4_round = (p.top_k & 0x80000000u) != 0u;
       #pragma clang loop unroll(full)
       for (ushort i = 0u; i < 16u; ++i) {
         const auto ic = ct_c.get_multidimensional_index(i);
@@ -7460,7 +7478,8 @@ inline void moe_mivfp4_nax_down_scatter_n32_impl(
         if (rm < valid_rows && col < p.n) {
           const uint assign = tile_assign[rb + rm];
           const float score = float(route_scores[assign]);
-          expert_output[ulong(assign) * p.n + col] = bfloat(ct_c[i] * score);
+          expert_output[ulong(assign) * p.n + col] =
+              moe_nax_scale_down_elem(ct_c[i], score, qwen4_round);
         }
       }
     }
@@ -7546,12 +7565,17 @@ inline void moe_mivfp4_nax_down_scatter_n32_impl(
   }
 
   if (sg == 0u && fm < valid_rows) {
+    const bool qwen4_round = (p.top_k & 0x80000000u) != 0u;
     const uint assign = tile_assign[rb + fm];
     const float score = float(route_scores[assign]);
     const bool aligned_n = ((p.n & 3u) == 0u);
     const uint col0 = n0 + fn;
     if (col0 < p.n) {
-      const bfloat4 out0 = bfloat4(bfloat(D0[0] * score), bfloat(D0[1] * score), bfloat(D0[2] * score), bfloat(D0[3] * score));
+      const bfloat4 out0 = bfloat4(
+          moe_nax_scale_down_elem(D0[0], score, qwen4_round),
+          moe_nax_scale_down_elem(D0[1], score, qwen4_round),
+          moe_nax_scale_down_elem(D0[2], score, qwen4_round),
+          moe_nax_scale_down_elem(D0[3], score, qwen4_round));
       if (aligned_n && col0 + 4u <= p.n) {
         *reinterpret_cast<device bfloat4 *>(expert_output + ulong(assign) * p.n + col0) = out0;
       } else {
@@ -7562,7 +7586,11 @@ inline void moe_mivfp4_nax_down_scatter_n32_impl(
     }
     const uint col1 = n0 + 16u + fn;
     if (col1 < p.n) {
-      const bfloat4 out1 = bfloat4(bfloat(D1[0] * score), bfloat(D1[1] * score), bfloat(D1[2] * score), bfloat(D1[3] * score));
+      const bfloat4 out1 = bfloat4(
+          moe_nax_scale_down_elem(D1[0], score, qwen4_round),
+          moe_nax_scale_down_elem(D1[1], score, qwen4_round),
+          moe_nax_scale_down_elem(D1[2], score, qwen4_round),
+          moe_nax_scale_down_elem(D1[3], score, qwen4_round));
       if (aligned_n && col1 + 4u <= p.n) {
         *reinterpret_cast<device bfloat4 *>(expert_output + ulong(assign) * p.n + col1) = out1;
       } else {
@@ -7949,6 +7977,7 @@ inline void moe_mivfp4_nax_down_scatter_wide_sk1_impl(
       }
     }
     if (sg_active) {
+      const bool qwen4_round = (p.top_k & 0x80000000u) != 0u;
       #pragma clang loop unroll(full)
       for (uint mm = 0u; mm < kTM; ++mm) {
         if ((mm == 0u || !compact32) && (m_off + mm * 16u < valid_rows)) {
@@ -7962,7 +7991,8 @@ inline void moe_mivfp4_nax_down_scatter_wide_sk1_impl(
                 const uint assign = tile_assign[rb + rm];
                 const float score = float(route_scores[assign]);
                 const float val = (mm == 0u) ? ct_c0[i] : ct_c1[i];
-                expert_output[ulong(assign) * p.n + col] = bfloat(val * score);
+                expert_output[ulong(assign) * p.n + col] =
+                    moe_nax_scale_down_elem(val, score, qwen4_round);
               }
             }
           }
@@ -8052,6 +8082,7 @@ inline void moe_mivfp4_nax_down_scatter_wide_sk1_impl(
   }
 
   if (sg_active) {
+    const bool qwen4_round = (p.top_k & 0x80000000u) != 0u;
     const bool aligned_n = ((p.n & 3u) == 0u);
     #pragma clang loop unroll(full)
     for (uint mm = 0u; mm < kTM; ++mm) {
@@ -8068,10 +8099,10 @@ inline void moe_mivfp4_nax_down_scatter_wide_sk1_impl(
               if (col < p.n) {
                 const uint e = h * 4u;
                 const bfloat4 out_v = bfloat4(
-                    bfloat(D[mm][nn][e + 0u] * score),
-                    bfloat(D[mm][nn][e + 1u] * score),
-                    bfloat(D[mm][nn][e + 2u] * score),
-                    bfloat(D[mm][nn][e + 3u] * score));
+                    moe_nax_scale_down_elem(D[mm][nn][e + 0u], score, qwen4_round),
+                    moe_nax_scale_down_elem(D[mm][nn][e + 1u], score, qwen4_round),
+                    moe_nax_scale_down_elem(D[mm][nn][e + 2u], score, qwen4_round),
+                    moe_nax_scale_down_elem(D[mm][nn][e + 3u], score, qwen4_round));
                 if (aligned_n && col + 4u <= p.n) {
                   *reinterpret_cast<device bfloat4 *>(expert_output + ulong(assign) * p.n + col) = out_v;
                 } else {

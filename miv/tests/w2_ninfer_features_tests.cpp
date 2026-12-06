@@ -928,6 +928,71 @@ Json test_spec_controller_and_native_e2e(
             "Pro 20c B=3 Auto dense failed to exit auto_dense_bounded and gate 0%-acc streams");
   }
 
+  // Verify Qwen4-35B-A3B Ultra parallel DFlash2 priors and B=1/B=2/B=3 Auto policy.
+  {
+    detail::AdaptiveSpecController q4_ultra(detail::SpecControllerConfig{
+        .mode = detail::SpecSearchMode::Auto,
+        .max_draft_tokens = 7,
+        .max_slots = 4,
+        .hidden_size = 2048,
+        .num_layers = 40,
+        .full_attn_layers = 10,
+        .num_experts = 256,
+        .experts_per_token = 8,
+        .warmup_rounds = 2,
+        .gpu_cores = 80,
+        .is_qwen4_exp = true,
+        .qsa_kv_budget = 2048,
+    });
+    require(std::abs(q4_ultra.ema_ar_base_ms() - 5.85) < 1e-6 &&
+                std::abs(q4_ultra.ema_draft_base_ms() - 1.65) < 1e-6,
+            "Qwen4-35B-A3B DFlash2 priors mismatch");
+    for (U32 r = 0; r < 6; ++r) {
+      q4_ultra.observe_round(0, 7, 4, true, 1.8, 12.0, 0.2, 8);
+    }
+    const auto b1_ok = q4_ultra.select_single_depth({0, 7, 512});
+    require(b1_ok.k == 7 && !b1_ok.gated,
+            "Qwen4 Ultra B=1 healthy DFlash2 did not keep full K=7");
+    const std::array<detail::SpecSlotQuery, 2> q4_b2{{{0, 7, 512}, {1, 7, 512}}};
+    const auto b2_ok = q4_ultra.select_batch_depths(q4_b2);
+    require(b2_ok.size() == 2 && b2_ok[0].k == 7 && b2_ok[1].k == 7,
+            "Qwen4 Ultra B=2 healthy DFlash2 did not keep K=7");
+    const std::array<detail::SpecSlotQuery, 4> q4_b4{
+        {{0, 7, 512}, {1, 7, 512}, {2, 7, 512}, {3, 7, 512}}};
+    const auto b4_ok = q4_ultra.select_batch_depths(q4_b4);
+    require(b4_ok.size() == 4 &&
+                std::all_of(b4_ok.begin(), b4_ok.end(),
+                            [](const auto &d) { return d.k == 7 && !d.gated; }),
+            "Qwen4 Ultra B=4 healthy DFlash2 did not keep K=7");
+    for (U32 r = 0; r < 8; ++r) {
+      q4_ultra.observe_round(0, 7, 1, true, 2.5, 22.0, 0.2, 16);
+      q4_ultra.observe_round(1, 7, 1, true, 2.5, 22.0, 0.2, 16);
+    }
+    const std::array<detail::SpecSlotQuery, 2> q4_b2_long{
+        {{0, 7, 16384}, {1, 7, 16384}}};
+    const auto b2_trim = q4_ultra.select_batch_depths(q4_b2_long);
+    require(b2_trim.size() == 2 && b2_trim[0].k == 3 && b2_trim[1].k == 3,
+            "Qwen4 Ultra B=2 long-ctx low-survival did not trim K to 3");
+    q4_ultra.reset_slot(0);
+    q4_ultra.reset_slot(1);
+    q4_ultra.reset_slot(2);
+    for (U32 r = 0; r < 6; ++r) {
+      for (U32 s = 0; s < 3; ++s) {
+        q4_ultra.observe_round(s, 7, 0, true, 1.8, 12.0, 0.2, 8);
+      }
+    }
+    const auto b1_adv = q4_ultra.select_single_depth({0, 7, 512});
+    require(b1_adv.k == 0 && b1_adv.gated,
+            "Qwen4 Ultra B=1 adversarial 0%-acc stream failed to gate");
+    const std::array<detail::SpecSlotQuery, 3> q4_b3{
+        {{0, 7, 512}, {1, 7, 512}, {2, 7, 512}}};
+    const auto b3_adv = q4_ultra.select_batch_depths(q4_b3);
+    require(b3_adv.size() == 3 &&
+                std::all_of(b3_adv.begin(), b3_adv.end(),
+                            [](const auto &d) { return d.k == 0 && d.gated; }),
+            "Qwen4 Ultra B=3 adversarial 0%-acc streams failed to gate");
+  }
+
   // 2. NativeBackend end-to-end test:
   //    (a) affine4_g128 KV cache AR == DFlash2 exact token parity!
   //    (b) B=3 concurrent batch + cross-slot SharedPrefixCache (`prefix_shared_hits >= 1`, `packed_batch_calls >= 1`)!

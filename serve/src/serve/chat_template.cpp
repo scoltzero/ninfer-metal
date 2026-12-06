@@ -583,8 +583,17 @@ ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
                                 const std::string &override_template_path) {
   ChatTemplateMetadata metadata;
 
-  const auto tokenizer_config =
-      read_optional_json(model_dir / "tokenizer_config.json");
+  std::filesystem::path tokenizer_config_path =
+      model_dir / "tokenizer_config.json";
+  auto tokenizer_config = read_optional_json(tokenizer_config_path);
+  if (!tokenizer_config.has_value()) {
+    const auto compat_tok_cfg =
+        model_dir / "tokenizer-compat" / "tokenizer_config.json";
+    if (auto compat = read_optional_json(compat_tok_cfg); compat.has_value()) {
+      tokenizer_config = std::move(compat);
+      tokenizer_config_path = compat_tok_cfg;
+    }
+  }
   const auto config_json = read_optional_json(model_dir / "config.json");
   const auto generation_config =
       read_optional_json(model_dir / "generation_config.json");
@@ -700,8 +709,9 @@ ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
   // Chat template priority:
   // 1) --chat-template PATH
   // 2) model_dir/chat_template.jinja
-  // 3) tokenizer_config.json["chat_template"]
-  // 4) ChatML fallback
+  // 3) model_dir/tokenizer-compat/chat_template.jinja
+  // 4) tokenizer_config.json["chat_template"]
+  // 5) ChatML fallback
   std::string template_source;
   std::string source_name;
   if (!override_template_path.empty()) {
@@ -712,11 +722,17 @@ ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
              sibling.has_value() && !sibling->empty()) {
     template_source = std::move(*sibling);
     source_name = (model_dir / "chat_template.jinja").string();
+  } else if (auto compat_tpl = read_optional_file(
+                 model_dir / "tokenizer-compat" / "chat_template.jinja");
+             compat_tpl.has_value() && !compat_tpl->empty()) {
+    template_source = std::move(*compat_tpl);
+    source_name =
+        (model_dir / "tokenizer-compat" / "chat_template.jinja").string();
   } else if (tokenizer_config.has_value()) {
     if (auto embedded = extract_chat_template_string(*tokenizer_config);
         embedded.has_value()) {
       template_source = std::move(*embedded);
-      source_name = (model_dir / "tokenizer_config.json").string();
+      source_name = tokenizer_config_path.string();
     }
   }
 

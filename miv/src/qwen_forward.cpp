@@ -3330,10 +3330,31 @@ public:
       if (resolve_pretiled_affine_t1(w, t, &aff_c, &aff_h, &aff_sb, &lane_v2)) {
         const U32 bits = affine_nax_bits(w.format);
         const bool fwht = w.has_fwht64();
+        // [MODEL:Qwen4-35B-A3B] Use 1-row/SG bn16_r1 QMV for n<=2048 on >=64-core Ultra (h<=2048) to saturate 80 GPU cores;
+        // Flash-Next (h==2560) keeps 5fixes r4_min_n / n<=1024 want_r1 policy untouched.
+        const bool q4_35b_r1 =
+            config.is_qwen4_exp && config.hidden_size <= 2048 &&
+            silicon_tuning.gpu_cores >= 64U && n <= 2048U &&
+            !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_QMV_BN16_R1") &&
+            has_optional_kernel(
+                "row_exact", "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r1_t1");
+        U32 q4_35b_r = 1U;
+        if (q4_35b_r1) {
+          if (const char *env_r = std::getenv("OMLX_M5_QMV_H2048_R")) {
+            const int rv = std::atoi(env_r);
+            if (rv == 1 || rv == 2 || rv == 4)
+              q4_35b_r = U32(rv);
+          }
+        }
         const U32 r4_min_n =
-            qmv_wide_r2_enabled(silicon_tuning.gpu_cores) ? 4096U : 2048U;
+            (q4_35b_r1 && q4_35b_r == 4U)
+                ? 2048U
+                : (qmv_wide_r2_enabled(silicon_tuning.gpu_cores) ? 4096U
+                                                                 : 2048U);
         const bool want_r1 =
-            (n <= 1024U && qmv_narrow_r1_enabled(silicon_tuning.gpu_cores));
+            q4_35b_r1
+                ? (q4_35b_r == 1U)
+                : (n <= 1024U && qmv_narrow_r1_enabled(silicon_tuning.gpu_cores));
         U32 rows_per_tg = (n >= 2048U) ? 8U : 4U;
         const char *fn = "omlx_m5_pretiled_qmv_affine_t1";
         if (!fwht && bits == 4U) {
@@ -6204,7 +6225,7 @@ public:
               /*sparse_minference=*/false, q_ref, gate_ref, state_block.state0,
               state_block.state1, mix_ref, qsa_table_ref, kv_pos_ref, params,
               sage2_kv_ws_, sage2_kv_ws_layout_, std::nullopt, std::nullopt,
-              /*use_active_kv_pos=*/false);
+              /*forced_wm=*/0U, /*use_active_kv_pos=*/false);
           e.profile.used_sage2 = true;
           return;
         }
@@ -6336,7 +6357,7 @@ public:
               table_ref, kv_pos_ref, params, sage2_kv_ws_,
               sage2_kv_ws_layout_,
               use_minf ? std::optional<Ref>{minference_scratch} : std::nullopt,
-              std::nullopt, decoupled);
+              std::nullopt, /*forced_wm=*/0U, /*use_active_kv_pos=*/decoupled);
           e.profile.used_sage2 = true;
           if (use_minf) {
             e.profile.used_minference = true;
@@ -6463,7 +6484,7 @@ public:
           gate_ref, state_block.state0, state_block.state1, mix_ref, table_ref,
           kv_pos_ref, params, sage2_kv_ws_, sage2_kv_ws_layout_,
           use_minf ? std::optional<Ref>{minference_scratch} : std::nullopt,
-          std::nullopt, decoupled);
+          std::nullopt, /*forced_wm=*/0U, /*use_active_kv_pos=*/decoupled);
       e.profile.used_sage2 = true;
       if (use_minf) {
         e.profile.used_minference = true;
@@ -7483,13 +7504,25 @@ public:
           }
           return rec_scratch.bytes >= U64(gv) * 2ULL;
         };
-        U32 slices = (silicon_tuning.gpu_cores >= 64U) ? 8U : 4U;
+        U32 slices =
+            (silicon_tuning.gpu_cores >= 64U)
+                ? ((hv <= 32U && p4_or_f16 &&
+                    !detail::forward::env_flag_enabled(
+                        "OMLX_M5_DISABLE_GDN_T1_S16") &&
+                    has_optional_kernel(
+                        "gdn_layer",
+                        "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s16_p4"))
+                       ? 16U
+                       : 8U)
+                : 4U;
         if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
           const int v = std::atoi(env_s);
-          if (v == 1 || v == 4 || v == 8) {
+          if (v == 1 || v == 4 || v == 8 || (v == 16 && p4_or_f16)) {
             slices = U32(v);
           }
         }
+        if (slices == 16U && !rec_ok_for(16U))
+          slices = 8U;
         if (slices == 8U && !rec_ok_for(8U))
           slices = 4U;
         if (slices == 4U && !rec_ok_for(4U))
@@ -7501,7 +7534,10 @@ public:
             "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace";
         if (!sig_gate)
           fused_fn += "_silu";
-        fused_fn += (slices == 8U) ? "_s8" : ((slices == 4U) ? "_s4" : "_s1");
+        fused_fn += (slices == 16U) ? "_s16"
+                  : (slices == 8U)  ? "_s8"
+                  : (slices == 4U)  ? "_s4"
+                                    : "_s1";
         if (out_f16)
           fused_fn += "_f16";
         if (st_f16) {
@@ -8441,8 +8477,11 @@ public:
                          Ref fused_router_logits = {},
                          std::optional<U32> explicit_t = {},
                          bool verify = false, bool input_is_a8 = false,
-                         bool input_is_a4 = false) {
+                         bool input_is_a4 = false,
+                         bool *expert_output_weighted = nullptr) {
     wrote_expert_output = false;
+    if (expert_output_weighted != nullptr)
+      *expert_output_weighted = false;
     if (moe_override)
       return false;
     const U32 num_exp = U32(config.num_experts);
@@ -8459,6 +8498,9 @@ public:
     }
     const U32 t = explicit_t.value_or(e.profile.capacity);
     const U32 sel_t = nax_effective_select_t(e, explicit_t);
+    // [MODEL:Qwen4-35B-A3B] Never route Qwen4 E=256/K=8 into Qwen3.5/3.6 post-topK-norm fuse_router_nax
+    const Ref eff_fused_router_logits =
+        config.is_qwen4_exp ? Ref{} : fused_router_logits;
     if (input_is_a4 && !verify && !gw.has_fwht64() &&
         moe_w4a4_nax_runtime_eligible(context, libraries) &&
         ensure_a4_quant(e, norm, h, explicit_t) &&
@@ -8466,7 +8508,7 @@ public:
             e, moe_nax_ws, gw, uw, dw, w4a4_codes, w4a4_scales, w4a4_nax_mp(t),
             route_ids, config.is_qwen4_exp ? q4_unit_scores : route_scores,
             expert_output, reduced_out, t, h, f, top_k, num_exp, explicit_t,
-            fused_router_logits,
+            eff_fused_router_logits,
             /*emit_reduce=*/false, w4a4_down_proj_)) {
       wrote_expert_output = true;
       return true;
@@ -8478,7 +8520,7 @@ public:
             e, moe_nax_ws, gw, uw, dw, a8_qa, a8_sa, a8_ra, w4a8_nax_mp(t),
             route_ids, config.is_qwen4_exp ? q4_unit_scores : route_scores,
             expert_output, reduced_out, t, h, f, top_k, num_exp, explicit_t,
-            fused_router_logits,
+            eff_fused_router_logits,
             /*emit_reduce=*/false, w4a8_down_proj_)) {
       wrote_expert_output = true;
       return true;
@@ -8519,13 +8561,21 @@ public:
     };
     if (t >= eff_moe_min_t && moe_nax_weight_eligible(gw, uw, dw, h, f)) {
       const Ref eff_in = ensure_moe_in();
-      if (emit_moe_nax_ffn(e, moe_nax_ws, gw, uw, dw, eff_in, route_ids,
-                           config.is_qwen4_exp ? q4_unit_scores : route_scores,
-                           expert_output, reduced_out, t, h, f, top_k, num_exp,
-                           silicon_tuning.gpu_cores, explicit_t,
-                           fused_router_logits, /*emit_reduce=*/false,
-                           use_out64)) {
+      // [MODEL:Qwen4-35B-A3B] Inline Qwen4 0-ULP route_scores scaling inside moe_nax down_scatter for E=256, h=2048.
+      // Flash-Next (E=512, h=2560) keeps 5fixes q4_unit_scores + qwen4_weighted_shared_combine unchanged.
+      const bool inline_q4_scores =
+          config.is_qwen4_exp && num_exp == 256U && h == 2048U &&
+          (expert_output_weighted != nullptr);
+      if (emit_moe_nax_ffn(
+              e, moe_nax_ws, gw, uw, dw, eff_in, route_ids,
+              (config.is_qwen4_exp && !inline_q4_scores) ? q4_unit_scores
+                                                         : route_scores,
+              expert_output, reduced_out, t, h, f, top_k, num_exp,
+              silicon_tuning.gpu_cores, explicit_t, eff_fused_router_logits,
+              /*emit_reduce=*/false, use_out64, inline_q4_scores)) {
         wrote_expert_output = true;
+        if (inline_q4_scores)
+          *expert_output_weighted = true;
         return true;
       }
     }
@@ -9316,8 +9366,16 @@ public:
           std::strcmp(q4_moe11_env, "false") != 0 &&
           std::strcmp(q4_moe11_env, "off") != 0));
     if (config.is_qwen4_exp && !trace_routes && !moe_has_bypass &&
-        !moe_override && q4_moe11_enabled && qwen4_moe11(e, block))
-      return;
+        !moe_override && !input_is_a8 && !input_is_a4 && q4_moe11_enabled &&
+        (t == 1U ? allow_tdom_t1() : true)) {
+      if (io_sq_slot != nullptr && io_sq_slot->has_value()) {
+        normalize(e, block.get("post_attention_norm"), hidden, norm,
+                  explicit_t);
+        *io_sq_slot = std::nullopt;
+      }
+      if (qwen4_moe11(e, block, explicit_t))
+        return;
+    }
     const bool moe9_geom_ok =
         !use_deepseek_router && has_shared && has_sgate &&
         ((num_exp == 256U && top_k == 8U) ||
@@ -9510,7 +9568,13 @@ public:
       }
     }
 
-    const U32 q4_bt_max = q4_moe9_bt_max_rows();
+    // [MODEL:Qwen4-35B-A3B] Route E=256, h=2048 MoE to bucketed moe_nax for M>=9
+    // when not under RowExactPortableV1; Flash-Next (E=512, h=2560) stays on 24.
+    const U32 q4_bt_max =
+        (num_exp == 256U && h == 2048U &&
+         linear_policy != LinearNumericPolicy::RowExactPortableV1)
+            ? q4_moe9_bt_max_rows(num_exp, h)
+            : q4_moe9_bt_max_rows();
     const bool q4_moe9_bt_ok =
         config.is_qwen4_exp && !trace_routes && t >= 2U && t <= q4_bt_max;
     if (!moe_has_bypass && moe9_geom_ok && t >= 2U &&
@@ -9685,8 +9749,12 @@ public:
     }
     bool q4_nax_fused_sgate = false;
     bool q4_nax_fused_router = false;
+    // [MODEL:Qwen4-35B-A3B] Lift 1-dispatch fused Qwen4 router + shared_gate cap from 24 to 64 rows for E=256, h=2048.
+    const U32 q4_fused_router_max_t =
+        (num_exp == 256U && h == 2048U) ? 64U : 24U;
     if (config.is_qwen4_exp && !moe_has_bypass && !trace_routes &&
-        !moe_override && !input_is_a8 && !input_is_a4 && t >= 2U && t <= 24U &&
+        !moe_override && !input_is_a8 && !input_is_a4 && t >= 2U &&
+        t <= q4_fused_router_max_t &&
         moe_nax_ws.router_done.buffer != nullptr &&
         !is_overridden(block.get("moe_router")) &&
         (!has_sgate || !is_overridden(block.get("moe_shared_gate")))) {
@@ -9701,9 +9769,10 @@ public:
     if (!q4_nax_fused_router) {
       linear(e, block.get("moe_router"), norm, router, num_exp, h, explicit_t);
     }
-    const bool fuse_router_nax = !q4_nax_fused_router && !use_deepseek_router &&
-                                 !trace_routes && num_exp == 256U &&
-                                 top_k == 8U &&
+    // [MODEL:Qwen4-35B-A3B] Guard Qwen3.5/3.6 E=256/K=8 post-topK-norm fuse_router_nax with !config.is_qwen4_exp
+    const bool fuse_router_nax = !config.is_qwen4_exp && !q4_nax_fused_router &&
+                                 !use_deepseek_router && !trace_routes &&
+                                 num_exp == 256U && top_k == 8U &&
                                  can_moe_nax_for(block, t, explicit_t);
     if (use_deepseek_router) {
       const bool has_rbias = block.operands.contains("moe_router_bias");
@@ -9752,9 +9821,11 @@ public:
     }
     const Ref reduced_dst = has_sgate ? routed : delta;
     bool wrote_expert_output = false;
+    bool expert_output_weighted = false;
     if (!try_fused_moe_ffn(e, block, wrote_expert_output, reduced_dst,
                            fuse_router_nax ? router : Ref{}, explicit_t,
-                           verify, input_is_a8, input_is_a4)) {
+                           verify, input_is_a8, input_is_a4,
+                           &expert_output_weighted)) {
       const auto &gw = block.get("moe_expert_gate");
       const auto &uw = block.get("moe_expert_up");
       if (is_moe_mivfp4_colocated_pair(gw, uw)) {
@@ -9775,7 +9846,7 @@ public:
     const U64 q4_comb_w = ((h & 3U) == 0U) ? (U64(t) * (h >> 2U)) : (U64(t) * h);
     if (!has_shared) {
       if (wrote_expert_output) {
-        if (config.is_qwen4_exp) {
+        if (config.is_qwen4_exp && !expert_output_weighted) {
           auto &red = e.emit("qwen_forward", "qwen4_weighted_topk_reduce",
                              {.width = q4_comb_w}, {.width = 128},
                              {expert_output, route_scores, delta});
@@ -9871,7 +9942,7 @@ public:
                explicit_t);
       }
       if (wrote_expert_output) {
-        if (config.is_qwen4_exp) {
+        if (config.is_qwen4_exp && !expert_output_weighted) {
           auto &combine =
               e.emit("qwen_forward", "qwen4_weighted_shared_combine",
                      {.width = q4_comb_w}, {.width = 128},
@@ -9892,7 +9963,7 @@ public:
       }
     } else {
       if (wrote_expert_output) {
-        if (config.is_qwen4_exp) {
+        if (config.is_qwen4_exp && !expert_output_weighted) {
           auto &red = e.emit("qwen_forward", "qwen4_weighted_topk_reduce",
                              {.width = q4_comb_w}, {.width = 128},
                              {expert_output, route_scores, delta});
@@ -10154,7 +10225,16 @@ public:
                         ? ".m9dr2"
                         : "") +
                    (config.is_qwen4_exp
-                        ? ".q4m9_" + std::to_string(q4_moe9_bt_max_rows())
+                        ? ".q4m9_" +
+                              std::to_string(
+                                  (config.num_experts == 256 &&
+                                   config.hidden_size == 2048 &&
+                                   linear_policy !=
+                                       LinearNumericPolicy::RowExactPortableV1)
+                                      ? q4_moe9_bt_max_rows(
+                                            U32(config.num_experts),
+                                            U32(config.hidden_size))
+                                      : q4_moe9_bt_max_rows())
                         : "") +
                    (std::getenv("OMLX_M5_MOE_NAX_MIN_T") ? ".mne1" : "")
              : "") +
@@ -10248,6 +10328,30 @@ public:
     if (!hc_all_bt_enabled()) {
       key += ".hcbt0";
     }
+    if (!hc_80tg_enabled()) {
+      key += ".hc80off";
+    }
+    const bool is_q4_flash_key =
+        (config.hidden_size == 2560 && config.num_experts == 512);
+    if (!detail::forward::qwen4_index_env_bool("OMLX_M5_QSA_INDEX_2PASS",
+                                               !is_q4_flash_key)) {
+      key += ".idx2p0";
+    }
+    if (detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_QSA_ALLOW_SELF_MERGE")) {
+      key += ".qsasm1";
+    }
+    if (detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_QSA_BF16_GQA12_MMA")) {
+      key += ".qsabfmma1";
+    }
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_QWEN4_HILO")) {
+      key += ".gdnhilo0";
+    }
+    if (!feature_layers.empty() && config.is_qwen4_exp &&
+        dflash2_use_post_ple_l1_tap()) {
+      key += ".dftapL1";
+    }
     if (!moe9_v3_enabled()) {
       key += ".m9v30";
     } else if (moe9_swiglu_v3_enabled()) {
@@ -10280,6 +10384,16 @@ public:
     if (detail::forward::env_flag_enabled("OMLX_M5_ENABLE_MOE9_V3_T1")) {
       key += ".m9v3t1";
     }
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_T1_S16"))
+      key += ".gdns16off";
+    if (detail::forward::moe9_down_r2_disabled())
+      key += ".m9dr20";
+    if (detail::forward::moe9_down_r2_forced())
+      key += ".m9dr21";
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_QMV_BN16_R1"))
+      key += ".qmvr10";
+    if (const char *env_qr = std::getenv("OMLX_M5_QMV_H2048_R"))
+      key += ".qmvh2r" + std::string(env_qr);
     return key;
   }
 
@@ -11262,6 +11376,18 @@ public:
               b.get("attn_input_mix_weight_up"),
               &b.get("attn_block_inject_weight"), pending, /*use_w4a8=*/false,
               &hc_in_up, &inj_slot, total_m);
+      // [MODEL:Qwen4-35B-A3B] Non-intrusive post-PLE attn_hc_read feature tap at layer_id = target + 1 (SGLang PR #55681).
+      if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
+        for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
+          if (feature_layers[tap] + 1U != b.layer_index)
+            continue;
+          auto &cap = e.emit("qwen_forward", "omlx_m5_forward_capture",
+                             {.width = U64(total_m) * h}, {.width = 128},
+                             {norm, features});
+          e.dynamic(cap, 2,
+                    words({total_m, h, U32(feature_layers.size()), tap}));
+        }
+      }
 
       if (b.type == LayerType::full_attention) {
         e.mark_sublayer("linear_attn_qkv", U16(b.layer_index));
@@ -11582,6 +11708,16 @@ public:
           const bool gqa12_use_2pass =
               detail::forward::qwen4_index_env_bool("OMLX_M5_QSA_GQA12_2PASS",
                                                     true);
+          const bool is_q4_35b_packed_qsa =
+              (config.hidden_size == 2048 && config.num_experts == 256);
+          const bool allow_self_merge =
+              is_q4_35b_packed_qsa
+                  ? detail::forward::qwen4_index_env_enabled(
+                        "OMLX_M5_QSA_ALLOW_SELF_MERGE")
+                  : true;
+          const bool bf16_allow_gqa12_mma =
+              detail::forward::qwen4_index_env_enabled(
+                  "OMLX_M5_QSA_BF16_GQA12_MMA");
           const bool gqa12_enable_bt =
               detail::forward::qwen4_index_env_bool(
                   "OMLX_M5_QSA_GQA12_ENABLE_BT",
@@ -11609,6 +11745,7 @@ public:
                     ? std::min(skey.qsa_context_env, sp.max_context)
                     : 0U;
             const bool gqa12_tok_ok = (w_b == 1U) || gqa12_enable_bt;
+            const bool gqa12_kv_ok = (kv_mode != 0U) || bf16_allow_gqa12_mma;
 
             if (!disable_gqa12_mma && w_b == 1U && slot_env > 0U &&
                 slot_env <= 512U) {
@@ -11634,13 +11771,15 @@ public:
             }
 
             const U32 mma_base_tgs = w_b * kvh * tgs_per_kv;
-            if (kv_mode != 0U && !disable_gqa12_mma && gqa12_tok_ok &&
+            if (gqa12_kv_ok && !disable_gqa12_mma && gqa12_tok_ok &&
                 gqa >= 6U && gqa <= 12U && ratio == 4U &&
                 mma_base_tgs <= 128U && sp.split_max.buffer != nullptr &&
                 sp.split_sum.buffer != nullptr &&
                 sp.split_output.buffer != nullptr) {
+              const U64 mma_elem_bytes = (kv_mode == 0U) ? 4ULL : 2ULL;
               const U64 meta_unit = U64(w_b) * U64(qh) * 4ULL;
-              const U64 out_unit = U64(w_b) * U64(qh) * 256ULL * 2ULL;
+              const U64 out_unit =
+                  U64(w_b) * U64(qh) * 256ULL * mma_elem_bytes;
               const U64 max_meta =
                   std::min(sp.split_max.bytes, sp.split_sum.bytes) / meta_unit;
               const U64 max_out = sp.split_output.bytes / out_unit;
@@ -11668,7 +11807,7 @@ public:
                         ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
                         : (kv_mode == 1U)
                               ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
-                              : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_hd256";
+                              : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256";
                 auto &partial = e.emit(
                     "qwen_forward", partial_fn,
                     {.width = U64(mma_splits) * 128U, .height = mma_base_tgs},
@@ -11685,39 +11824,44 @@ public:
                     PendingMerge{U32(b_idx), w_b, kv_mode, mma_splits});
                 e.profile.attention_kernel = partial_fn;
                 e.profile.attention_merge_kernel =
-                    "qwen4_sparse_attention_split_merge_hd256";
+                    (kv_mode == 0U)
+                        ? "qwen4_sparse_attention_split_merge_f32_hd256"
+                        : "qwen4_sparse_attention_split_merge_hd256";
                 continue;
               }
 
-              const Ref sdone = sp.ensure_slot_qsa_split_done_buf();
-              if (mma_splits >= 1U &&
-                  sdone.bytes >= U64(mma_base_tgs) * 4ULL) {
-                const char *mma_fn =
-                    (kv_mode == 2U)
-                        ? "qwen4_sparse_attention_gqa12_mma_split_fused_affine4_planar_hd256"
-                        : (kv_mode == 1U)
-                              ? "qwen4_sparse_attention_gqa12_mma_split_fused_affine4_legacy_hd256"
-                              : "qwen4_sparse_attention_gqa12_mma_split_fused_bf16_hd256";
-                auto &mma = e.emit(
-                    "qwen_forward", mma_fn,
-                    {.width = U64(mma_splits) * 128U, .height = mma_base_tgs},
-                    {.width = 128U},
-                    {su.q_s, su.gate_s, sb.state0, sb.state1, su.mix_s,
-                     sp.split_max, sp.split_sum, sp.split_output, sdone,
-                     su.qsa_table_ref, sel_ref},
-                    first_wave_b1);
-                first_wave_b1 = false;
-                const U64 off_m = e.dynamic(mma, 11, su.attn_params);
-                e.constant(mma, 12, words({ratio, topk, kv_mode, mma_splits}));
-                push_pos_patch(U32(b_idx), off_m, 4U, su.qsa_pos_kind);
-                e.profile.attention_kernel = mma_fn;
-                continue;
+              if (allow_self_merge && !gqa12_use_2pass) {
+                const Ref sdone = sp.ensure_slot_qsa_split_done_buf();
+                if (mma_splits >= 1U &&
+                    sdone.bytes >= U64(mma_base_tgs) * 4ULL) {
+                  const char *mma_fn =
+                      (kv_mode == 2U)
+                          ? "qwen4_sparse_attention_gqa12_mma_split_fused_affine4_planar_hd256"
+                          : (kv_mode == 1U)
+                                ? "qwen4_sparse_attention_gqa12_mma_split_fused_affine4_legacy_hd256"
+                                : "qwen4_sparse_attention_gqa12_mma_split_fused_bf16_hd256";
+                  auto &mma = e.emit(
+                      "qwen_forward", mma_fn,
+                      {.width = U64(mma_splits) * 128U, .height = mma_base_tgs},
+                      {.width = 128U},
+                      {su.q_s, su.gate_s, sb.state0, sb.state1, su.mix_s,
+                       sp.split_max, sp.split_sum, sp.split_output, sdone,
+                       su.qsa_table_ref, sel_ref},
+                      first_wave_b1);
+                  first_wave_b1 = false;
+                  const U64 off_m = e.dynamic(mma, 11, su.attn_params);
+                  e.constant(mma, 12,
+                             words({ratio, topk, kv_mode, mma_splits}));
+                  push_pos_patch(U32(b_idx), off_m, 4U, su.qsa_pos_kind);
+                  e.profile.attention_kernel = mma_fn;
+                  continue;
+                }
               }
             }
 
             const U32 fused_tgs_per_kv = (gqa + 2U) / 3U;
             const U32 fused_base_tgs = w_b * kvh * fused_tgs_per_kv;
-            if (kv_mode != 0U && fused_base_tgs <= 128U &&
+            if (allow_self_merge && kv_mode != 0U && fused_base_tgs <= 128U &&
                 sp.split_max.buffer != nullptr &&
                 sp.split_sum.buffer != nullptr &&
                 sp.split_output.buffer != nullptr) {
@@ -12108,25 +12252,24 @@ public:
       pending = true;
 
       // Completed 0-based layer 4-stream HC mean capture for DFlash2 across
-      // packed batch rows (`hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)`).
-      // Dual-model Qwen4 geometry coverage:
-      // - Qwen4-35B-A3B:      h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA
-      // - Qwen3.8-Flash-Next: h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA (taps [5,15,25,35,45] -> 12800)
-      for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
-        if (feature_layers[tap] != b.layer_index)
-          continue;
-        if (pending) {
-          hc_write(e, hc_in_up, inj_slot, total_m);
-          hc_in_up = false;
-          inj_slot = 0u;
-          pending = false;
+      // packed batch rows (Flash-Next / incoai route: `hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)`).
+      if (!feature_layers.empty() && !dflash2_use_post_ple_l1_tap()) {
+        for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
+          if (feature_layers[tap] != b.layer_index)
+            continue;
+          if (pending) {
+            hc_write(e, hc_in_up, inj_slot, total_m);
+            hc_in_up = false;
+            inj_slot = 0u;
+            pending = false;
+          }
+          const Ref hc_tap_src = hc_in_up ? hc_up : hc_hidden;
+          auto &cap = e.emit("qwen_forward", "qwen4_capture_hc_stream_mean",
+                             {.width = U64(total_m) * h}, {.width = 128},
+                             {hc_tap_src, features});
+          e.dynamic(cap, 2,
+                    words({total_m, h, streams, U32(feature_layers.size()), tap}));
         }
-        const Ref hc_tap_src = hc_in_up ? hc_up : hc_hidden;
-        auto &cap = e.emit("qwen_forward", "qwen4_capture_hc_stream_mean",
-                           {.width = U64(total_m) * h}, {.width = 128},
-                           {hc_tap_src, features});
-        e.dynamic(cap, 2,
-                  words({total_m, h, streams, U32(feature_layers.size()), tap}));
       }
     }
 
@@ -12134,6 +12277,18 @@ public:
     e.begin_stage("head");
     hc_read(e, final_norm, final_hc_down, final_hc_up, nullptr, pending,
             /*use_w4a8=*/false, &hc_in_up, &inj_slot, total_m);
+    // [MODEL:Qwen4-35B-A3B] Tail feature tap when target_layer_id + 1 == num_layers.
+    if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
+      for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
+        if (feature_layers[tap] + 1U != U32(blocks.size()))
+          continue;
+        auto &cap = e.emit("qwen_forward", "omlx_m5_forward_capture",
+                           {.width = U64(total_m) * h}, {.width = 128},
+                           {norm, features});
+        e.dynamic(cap, 2,
+                  words({total_m, h, U32(feature_layers.size()), tap}));
+      }
+    }
     if (hc_in_up) {
       auto &cp = e.emit("qwen_forward", "qwen4_copy_bf16",
                         {.width = U64(total_m) * w_hc}, {.width = 128},
@@ -14826,8 +14981,9 @@ public:
       shape_key.slots.push_back(&sp);
       shape_key.widths.push_back(w_b);
     }
+    // [MODEL:Qwen4-35B-A3B] Support up to M<=64 rows in Qwen4 packed batch for B=4..8 speculative verify.
     if (total_m == 0U || total_m > workspace_rows_ ||
-        (config.is_qwen4_exp && total_m > 24U)) {
+        (config.is_qwen4_exp && total_m > 64U)) {
       throw std::out_of_range("Qwen packed batch total tokens exceed workspace");
     }
     if (config.is_qwen4_exp) {
@@ -15992,20 +16148,28 @@ public:
     const bool has_sgate =
         config.has_shared_expert_gate && block.operands.contains("moe_shared_gate");
     linear(e, block.get("moe_router"), norm, router, num_exp, h);
+    // [MODEL:Qwen4-35B-A3B] Guard prefill fuse_router_nax with !config.is_qwen4_exp to preserve pre-topK softmax
     const bool fuse_router_nax =
-        (num_exp == 256U && top_k == 8U &&
+        (!config.is_qwen4_exp && num_exp == 256U && top_k == 8U &&
          can_moe_nax_for(block, chunk_t, std::nullopt));
     if (!fuse_router_nax) {
-      auto &route = e.emit("qwen_forward", "omlx_m5_forward_router_topk_logits",
-                           {.width = 32, .height = chunk_t}, {.width = 32},
-                           {router, route_ids, route_scores});
-      e.dynamic(route, 3, words({chunk_t, num_exp, top_k, 1U}), 0);
+      auto &route =
+          e.emit("qwen_forward",
+                 config.is_qwen4_exp ? "qwen4_router"
+                                     : "omlx_m5_forward_router_topk_logits",
+                 {.width = 32, .height = chunk_t}, {.width = 32},
+                 {router, route_ids, route_scores});
+      e.dynamic(route, 3,
+                words({chunk_t, num_exp, top_k, U32(config.norm_topk_prob)}),
+                0);
     }
     const Ref reduced_dst = has_sgate ? routed : delta;
     bool wrote_expert_output = false;
+    bool expert_output_weighted = false;
     if (!try_fused_moe_ffn(e, block, wrote_expert_output, reduced_dst,
                            fuse_router_nax ? router : Ref{}, std::nullopt,
-                           /*verify=*/false, use_w4a8, use_w4a4)) {
+                           /*verify=*/false, use_w4a8, use_w4a4,
+                           &expert_output_weighted)) {
       const auto &gw = block.get("moe_expert_gate");
       const auto &uw = block.get("moe_expert_up");
       if (is_moe_mivfp4_colocated_pair(gw, uw)) {
@@ -16022,6 +16186,13 @@ public:
       expert_linear(e, block.get("moe_expert_down"), product, expert_output, h,
                     f, true);
       wrote_expert_output = true;
+    }
+    // [MODEL:Qwen4-35B-A3B] Skip separate qwen4_weight_experts when moe_nax down_scatter already scaled expert_output.
+    if (config.is_qwen4_exp && wrote_expert_output && !expert_output_weighted) {
+      auto &scale = e.emit("qwen_forward", "qwen4_weight_experts",
+                           {.width = U64(chunk_t) * top_k * h}, {.width = 128},
+                           {expert_output, route_scores});
+      e.dynamic(scale, 2, words({chunk_t, top_k, h, 0}), 0);
     }
     if (has_sgate) {
       linear(e, block.get("moe_shared_gate"), norm, shared_gate, 1, h);

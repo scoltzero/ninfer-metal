@@ -1,0 +1,106 @@
+{
+  "sanity_t39": {
+    "prompt_tokens": 35,
+    "generated_tokens": [
+      18,
+      24,
+      16,
+      248046,
+      198,
+      248044
+    ],
+    "generated_text": "391<|im_end|>\n<|endoftext|>"
+  },
+  "ppl_4k": {
+    "oq4e_bf16": {
+      "ppl": 1.941,
+      "nll": 0.66322,
+      "eval_tokens": 0,
+      "tok_per_s": 1033.7,
+      "argmax": 14486,
+      "kl_ref_to_cand": null,
+      "cosine_similarity": null,
+      "top1_match": null,
+      "top5_overlap": null
+    },
+    "mivfp4e_bf16_vs_oq4e": {
+      "ppl": 1.9432,
+      "nll": 0.66434,
+      "eval_tokens": 0,
+      "tok_per_s": 1045.6,
+      "argmax": 14486,
+      "kl_ref_to_cand": 0.003146,
+      "cosine_similarity": 0.987378,
+      "top1_match": true,
+      "top5_overlap": 4
+    },
+    "mivfp4e_w4a8_exact_vs_bf16": {
+      "ppl": 1.9427,
+      "nll": 0.66408,
+      "eval_tokens": 0,
+      "tok_per_s": 1064.5,
+      "argmax": 14486,
+      "kl_ref_to_cand": 0.000138,
+      "cosine_similarity": 0.993509,
+      "top1_match": true,
+      "top5_overlap": 4
+    },
+    "mivfp4e_w4a8_sage2_vs_bf16": {
+      "ppl": 1.9396,
+      "nll": 0.66249,
+      "eval_tokens": 0,
+      "tok_per_s": 1073.1,
+      "argmax": 14486,
+      "kl_ref_to_cand": 0.000241,
+      "cosine_similarity": 0.99365,
+      "top1_match": true,
+      "top5_overlap": 4
+    }
+  },
+  "ppl_32k": {
+    "oq4e_w4a8_exact": {
+      "ppl": 1.2589,
+      "nll": 0.23025,
+      "eval_tokens": 0,
+      "tok_per_s": 1036.5,
+      "argmax": 15,
+      "kl_ref_to_cand": null,
+      "cosine_similarity": null,
+      "top1_match": null,
+      "top5_overlap": null
+    },
+    "mivfp4e_bf16_vs_oq4e": {
+      "ppl": 1.2623,
+      "nll": 0.2329,
+      "eval_tokens": 0,
+      "tok_per_s": 1077.4,
+      "argmax": 15,
+      "kl_ref_to_cand": 8e-06,
+      "cosine_similarity": 0.992671,
+      "top1_match": true,
+      "top5_overlap": 5
+    },
+    "mivfp4e_w4a8_exact_vs_bf16": {
+      "ppl": 1.2623,
+      "nll": 0.23295,
+      "eval_tokens": 0,
+      "tok_per_s": 1060.3,
+      "argmax": 15,
+      "kl_ref_to_cand": 3e-06,
+      "cosine_similarity": 0.992918,
+      "top1_match": true,
+      "top5_overlap": 5
+    },
+    "mivfp4e_w4a8_sage2_vs_bf16": {
+      "ppl": 1.2619,
+      "nll": 0.2326,
+      "eval_tokens": 0,
+      "tok_per_s": 1071.6,
+      "argmax": 15,
+      "kl_ref_to_cand": 7e-06,
+      "cosine_similarity": 0.991717,
+      "top1_match": true,
+      "top5_overlap": 5
+    }
+  }
+}

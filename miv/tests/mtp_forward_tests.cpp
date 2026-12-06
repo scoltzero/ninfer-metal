@@ -945,8 +945,9 @@ Json test_depth_controller() {
           "adaptive5 failed to settle at d=4..5 under high survival, got " +
               std::to_string(settled_d));
 
-  // Cross-request determinism: on_new_request() must deterministically reset
-  // controller trajectory so repeated requests (--repeat 2) pick identical depths.
+  // Cross-request calibration retention: on_new_request() resets acceptance state
+  // while preserving calibrated batch_[] step timings across same-regime requests
+  // (no warmup re-probe), whereas reset() restores cold warmup deterministically.
   {
     MtpDepthController req_det(5U, false);
     auto run_traj = [&](U32 ctx_toks) {
@@ -961,9 +962,20 @@ Json test_depth_controller() {
       return seq;
     };
     const auto traj0 = run_traj(89U);
+    require(traj0.size() == 24U && traj0[0] == 3U && traj0[1] == 4U &&
+                traj0[2] == 5U,
+            "cold request did not execute 3,4,5 warmup");
     const auto traj1 = run_traj(89U);
-    require(traj0 == traj1,
-            "on_new_request failed cross-request depth trajectory determinism");
+    require(!req_det.is_probing() && traj1[0] >= 4U,
+            "on_new_request unexpectedly wiped batch_[] calibration and re-ran warmup");
+    const auto traj2 = run_traj(89U);
+    require(traj1 == traj2,
+            "on_new_request failed warm cross-request depth trajectory determinism");
+    req_det.reset();
+    require(req_det.is_probing() && req_det.select_depth(5U) == 3U,
+            "reset() failed to restore cold warmup state");
+    require(run_traj(89U) == traj0,
+            "reset() failed to reproduce cold depth trajectory");
   }
 
   // Adaptive controller (max_depth=4): warmup sweeps 3, 4 with zero wasted K=0/1/2 steps on
@@ -1033,6 +1045,17 @@ Json test_depth_controller() {
     const auto pol7_p5e = detail::resolve_mtp_depth_policy(sidecar_opts, 5120U);
     require(pol7_p5e.max_draft_tokens == 5U && !pol7_p5e.fixed_depth,
             "P5e default policy draft_tokens=7 failed to clamp to 5");
+    sidecar_opts.spec_search = "off";
+    sidecar_opts.speculative.draft_tokens = 4U;
+    const auto pol4_off = detail::resolve_mtp_depth_policy(sidecar_opts, 5120U);
+    require(pol4_off.max_draft_tokens == 4U && pol4_off.fixed_depth,
+            "spec_search=off + draft_tokens=4 failed to lock fixed_depth=true");
+    sidecar_opts.speculative.draft_tokens = 0U;
+    const auto pol0_off = detail::resolve_mtp_depth_policy(sidecar_opts, 5120U);
+    require(!pol0_off.fixed_depth,
+            "spec_search=off + draft_tokens=0 unexpectedly locked fixed_depth=true");
+    sidecar_opts.spec_search = "auto";
+    sidecar_opts.speculative.draft_tokens = 7U;
     sidecar_opts.path_overrides["mtp_draft_tokens"] = "5";
     const auto pol5_exp = detail::resolve_mtp_depth_policy(sidecar_opts, 5120U);
     require(pol5_exp.max_draft_tokens == 5U && pol5_exp.fixed_depth,

@@ -101,6 +101,9 @@ struct QwenPrefillOptions {
   // workspaces from logical max_context pages (512K/1M small-UMA streaming).
   bool allow_decoupled_kv_pool = false;
   PrefillWorkspaceMode workspace_mode = PrefillWorkspaceMode::Performance;
+  // Qwen4 DFlash2 feature tap mode: 0=Auto (H=2048,E=256 -> L+1 post-PLE attn_hc_read;
+  // Flash-Next H=2560,E=512 -> 4-stream HC mean), 1=HcStreamMean, 2=PostPleAttnHcReadLPlus1.
+  std::uint8_t dflash2_qwen4_tap_mode = 0;
 };
 
 struct QwenPrefillTelemetry {

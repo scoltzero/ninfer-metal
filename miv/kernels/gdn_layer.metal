@@ -3511,6 +3511,8 @@ inline void gdn_t1_conv_recurrent_norm_gate_inplace_impl(
     uint lane,
     uint sg,
     uint3 tg_position) {
+  static_assert(Slices == 1u || Slices == 4u || Slices == 8u || Slices == 16u,
+                "Slices must be 1, 4, 8, or 16");
   constexpr uint kNumSg = (Slices == 1u) ? 16u : 4u;
   constexpr uint kRowsPerTg = 128u / Slices;
   constexpr uint kRowsPerSg = kRowsPerTg / kNumSg;
@@ -4086,6 +4088,8 @@ inline void gdn_t1_conv_recurrent_norm_gate_inplace_p4_impl(
     uint lane,
     uint sg,
     uint3 tg_position) {
+  static_assert(Slices == 1u || Slices == 4u || Slices == 8u || Slices == 16u,
+                "Slices must be 1, 4, 8, or 16");
   constexpr uint kNumSg = (Slices == 1u) ? 16u : 4u;
   constexpr uint kRowsPerTg = 128u / Slices;
   constexpr uint kRowsPerSg = kRowsPerTg / kNumSg;
@@ -4311,7 +4315,8 @@ inline void gdn_t1_conv_recurrent_norm_gate_inplace_p4_impl(
   //   sg 2: Level-2 128 B-padded Q/K-head fan-in & in-place history shift
   //   sg 3 (or sg 3..9 for S=1): F16 pad-row zeroing when OutF16
   if (sg == 0u) {
-    constexpr uint kSliceShift = (Slices == 4u) ? 5u : 4u;
+    constexpr uint kSliceShift =
+        (Slices == 4u) ? 5u : ((Slices == 8u) ? 4u : 3u);
     constexpr uint kSliceMask = kRowsPerTg - 1u;
     const ulong head_slice0 = ulong(value_head) * ulong(Slices);
     auto load_rec = [&](uint feature) -> float {
@@ -4495,6 +4500,10 @@ DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8_p4, true, 8u, 128,
     16, 1, float)
+// [MODEL:Qwen4-35B-A3B] s16_p4 (16 state slices x 32 heads = 512 TGs) saturates 80-core M5 Ultra on T=1 GDN
+DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s16_p4, true, 16u,
+    128, 8, 1, float)
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s1_p4, false, 1u,
     512, 128, 128, float)
@@ -4504,6 +4513,9 @@ DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s8_p4, false, 8u,
     128, 16, 1, float)
+DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s16_p4, false,
+    16u, 128, 8, 1, float)
 
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s1_f16_p4, true, 1u,
@@ -4515,6 +4527,9 @@ DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8_f16_p4, true, 8u,
     128, 16, 1, float)
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s16_f16_p4, true, 16u,
+    128, 8, 1, float)
+DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s1_f16_p4, false,
     1u, 512, 128, 128, float)
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
@@ -4523,6 +4538,9 @@ DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s8_f16_p4, false,
     8u, 128, 16, 1, float)
+DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s16_f16_p4,
+    false, 16u, 128, 8, 1, float)
 
 // P4a-2 IEEE FP16 State (half4 storage + FP32 register accumulation):
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
@@ -4535,6 +4553,9 @@ DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8_f16state, true, 8u,
     128, 16, 1, half)
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s16_f16state, true,
+    16u, 128, 8, 1, half)
+DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s1_f16state,
     false, 1u, 512, 128, 128, half)
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
@@ -4543,6 +4564,9 @@ DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s8_f16state,
     false, 8u, 128, 16, 1, half)
+DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s16_f16state,
+    false, 16u, 128, 8, 1, half)
 
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s1_f16_f16state, true,
@@ -4554,6 +4578,9 @@ DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s8_f16_f16state, true,
     8u, 128, 16, 1, half)
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s16_f16_f16state,
+    true, 16u, 128, 8, 1, half)
+DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s1_f16_f16state,
     false, 1u, 512, 128, 128, half)
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
@@ -4562,6 +4589,9 @@ DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
 DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
     omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s8_f16_f16state,
     false, 8u, 128, 16, 1, half)
+DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
+    omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_silu_s16_f16_f16state,
+    false, 16u, 128, 8, 1, half)
 
 #undef DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16
 #undef DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16

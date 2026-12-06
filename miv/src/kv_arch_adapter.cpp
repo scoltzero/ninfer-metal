@@ -60,26 +60,25 @@ U32 compute_auto_budget_tokens(U32 max_context, U32 page_tokens,
   const U32 min_budget = std::max<U32>(pt * 8U, 4096U);
   U32 target = 0U;
   if (max_context == 0U) {
-    target = is_hybrid ? 16384U : 8192U;
+    target = is_hybrid ? 65536U : 32768U;
   } else if (max_context <= 8192U) {
     target = max_context;
-  } else {
-    // Default auto budget keeps active attention scan bounded while preserving
-    // substantial context (hybrid models have fewer full-attn layers, so they
-    // comfortably afford a slightly larger active window).
-    const U32 cap = is_hybrid ? 32768U : 16384U;
-    target = std::min<U32>(max_context, std::max<U32>(min_budget, std::min<U32>(max_context / 2U, cap)));
-  }
-
-  if (memory_budget_bytes > 0ULL && page_bytes_all_layers > 0ULL) {
-    // Reserve at most 25% of user memory budget for active KV pages.
+  } else if (memory_budget_bytes > 0ULL && page_bytes_all_layers > 0ULL) {
+    // Scale auto budget with real UMA working-set capacity (up to 25% of
+    // recommended working set for active KV pages). On large-UMA hosts (e.g.,
+    // 256 GB M5 Ultra), hybrid GDN+Attention models avoid evicting Full-Attn KV
+    // against full-history GDN recurrent state whenever UMA comfortably fits it.
     const U64 kv_budget_bytes = memory_budget_bytes / 4ULL;
     const U64 max_pages = kv_budget_bytes / page_bytes_all_layers;
-    if (max_pages > 0ULL) {
-      const U64 max_tok =
-          std::min<U64>(max_pages * U64(pt), U64(std::numeric_limits<U32>::max()));
-      target = std::min<U32>(target, std::max<U32>(pt * 4U, U32(max_tok)));
-    }
+    const U64 max_tok =
+        std::min<U64>(max_pages * U64(pt), U64(std::numeric_limits<U32>::max()));
+    const U32 arch_cap = is_hybrid ? max_context : std::min<U32>(max_context, 262144U);
+    target = std::min<U32>(
+        arch_cap, std::max<U32>(pt * 4U, static_cast<U32>(max_tok)));
+  } else {
+    const U32 cap = is_hybrid ? 65536U : 32768U;
+    target = std::min<U32>(
+        max_context, std::max<U32>(min_budget, std::min<U32>(max_context / 2U, cap)));
   }
 
   target = round_down_page(target, pt);

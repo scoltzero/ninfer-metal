@@ -62,10 +62,18 @@ inspect_model_metadata_lightweight(const omlx::m5::serve::ModelServeConfig &m) {
   }
   const std::filesystem::path model_dir(m.model_dir);
   try {
-    if (const auto tok_json = read_optional_text_file(model_dir / "tokenizer.json");
-        tok_json.has_value() && !tok_json->empty()) {
-      const auto tok_cfg =
+    auto tok_json = read_optional_text_file(model_dir / "tokenizer.json");
+    if (!tok_json.has_value() || tok_json->empty()) {
+      tok_json = read_optional_text_file(model_dir / "tokenizer-compat" /
+                                         "tokenizer.json");
+    }
+    if (tok_json.has_value() && !tok_json->empty()) {
+      auto tok_cfg =
           read_optional_text_file(model_dir / "tokenizer_config.json");
+      if (!tok_cfg.has_value() || tok_cfg->empty()) {
+        tok_cfg = read_optional_text_file(model_dir / "tokenizer-compat" /
+                                          "tokenizer_config.json");
+      }
       omlx::m5::serve::TokenizerResources res;
       res.tokenizer_json = *tok_json;
       if (tok_cfg.has_value()) {

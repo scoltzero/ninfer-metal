@@ -326,11 +326,14 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
                              std::optional<U32> explicit_t = {},
                              Ref router_logits = {},
                              bool emit_reduce = true,
-                             bool use_out64_swiglu = false) {
+                             bool use_out64_swiglu = false,
+                             bool qwen4_round = false) {
   if (!ws.active || t > ws.max_t || t < moe_nax_min_tokens() ||
       !moe_nax_weight_eligible(gw, uw, dw, h, f)) {
     return false;
   }
+  // [MODEL:Qwen4-35B-A3B] Pack bit 31 in down_scatter top_k word for 0-ULP pre-score bfloat rounding.
+  const U32 down_top_k_word = top_k | (qwen4_round ? 0x80000000u : 0u);
   const U32 max_tiles = moe_nax_max_tiles(t, top_k, num_experts);
   // Dual-model W4A8 MoE workspace & Mode-B down_scatter coverage:
   // - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA)
@@ -443,7 +446,8 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
            ws.total_tiles, route_scores, moe_mivfp4_codes_plane(dw),
            moe_mivfp4_ms_plane(dw), expert_output});
       e.dynamic(dn_nax, 9,
-                words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
+                words({h, f, U32(dw.padded_k), gemm_max_tiles_word,
+                       down_top_k_word}));
       e.record_weight(dw, h, f, "moe_nax_m5_v1", dn_tag, {}, "legacy_route_v1",
                       {}, false, explicit_t);
     } else {
@@ -481,7 +485,8 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
           {ws.mid_f16, ws.tile_expert, ws.tile_valid_rows, ws.tile_assign,
            ws.total_tiles, route_scores, moe_mivfp4_codes_plane(dw),
            moe_mivfp4_ms_plane(dw), expert_output});
-      e.dynamic(dn_nax, 9, words({h, f, U32(dw.padded_k), max_tiles, top_k}));
+      e.dynamic(dn_nax, 9,
+                words({h, f, U32(dw.padded_k), max_tiles, down_top_k_word}));
       e.record_weight(dw, h, f, "moe_nax_m5_v1", "moe_mivfp4_nax_down_v1", {},
                       "legacy_route_v1", {}, false, explicit_t);
     }
@@ -531,7 +536,8 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
            ws.total_tiles, route_scores, plane(dw, "data"), plane(dw, "scale"),
            expert_output});
       e.dynamic(dn_nax, 9,
-                words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
+                words({h, f, U32(dw.padded_k), gemm_max_tiles_word,
+                       down_top_k_word}));
       e.record_weight(dw, h, f, "moe_nax_m5_v1", dn_tag, {}, "legacy_route_v1",
                       {}, false, explicit_t);
     } else {
@@ -582,7 +588,8 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
           {ws.mid_f16, ws.tile_expert, ws.tile_valid_rows, ws.tile_assign,
            ws.total_tiles, route_scores, plane(dw, "data"), plane(dw, "scale"),
            expert_output});
-      e.dynamic(dn_nax, 9, words({h, f, U32(dw.padded_k), max_tiles, top_k}));
+      e.dynamic(dn_nax, 9,
+                words({h, f, U32(dw.padded_k), max_tiles, down_top_k_word}));
       e.record_weight(dw, h, f, "moe_nax_m5_v1", "moe_nax_down_v1", {},
                       "legacy_route_v1", {}, false, explicit_t);
     }
@@ -662,7 +669,8 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
              ws.total_tiles, route_scores, code_plane(dw, db),
              plane(dw, "scale"), plane(dw, "bias"), expert_output});
         e.dynamic(dn_nax, 10,
-                  words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
+                  words({h, f, U32(dw.padded_k), gemm_max_tiles_word,
+                         down_top_k_word}));
       } else {
         auto &dn_nax = e.emit(
             "moe_nax", dn_fn, make_wide_grid(dn_x_tiles), {.width = 128u},
@@ -671,7 +679,8 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
              high_plane(dw, db), plane(dw, "scale"), plane(dw, "bias"),
              expert_output});
         e.dynamic(dn_nax, 11,
-                  words({h, f, U32(dw.padded_k), gemm_max_tiles_word, top_k}));
+                  words({h, f, U32(dw.padded_k), gemm_max_tiles_word,
+                         down_top_k_word}));
       }
       e.record_weight(dw, h, f, "moe_nax_m5_v1", dn_tag, {}, "legacy_route_v1",
                       {}, false, explicit_t);
@@ -744,7 +753,8 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
             {ws.mid_f16, ws.mid_xsum, ws.tile_expert, ws.tile_valid_rows,
              ws.tile_assign, ws.total_tiles, route_scores, code_plane(dw, db),
              plane(dw, "scale"), plane(dw, "bias"), expert_output});
-        e.dynamic(dn_nax, 11, words({h, f, U32(dw.padded_k), max_tiles, top_k}));
+        e.dynamic(dn_nax, 11,
+                  words({h, f, U32(dw.padded_k), max_tiles, down_top_k_word}));
       } else {
         auto &dn_nax = e.emit(
             "moe_nax", dn_fn,
@@ -754,7 +764,8 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
              ws.tile_assign, ws.total_tiles, route_scores, code_plane(dw, db),
              high_plane(dw, db), plane(dw, "scale"), plane(dw, "bias"),
              expert_output});
-        e.dynamic(dn_nax, 12, words({h, f, U32(dw.padded_k), max_tiles, top_k}));
+        e.dynamic(dn_nax, 12,
+                  words({h, f, U32(dw.padded_k), max_tiles, down_top_k_word}));
       }
       e.record_weight(dw, h, f, "moe_nax_m5_v1", "moe_affine_nax_down_v1", {},
                       "legacy_route_v1", {}, false, explicit_t);
@@ -2254,15 +2265,14 @@ inline bool moe9_resolve_shared_mivfp4_or_q8(
   return false;
 }
 
-inline U32 q4_moe9_bt_max_rows() noexcept {
+// [MODEL:Qwen4-35B-A3B] Keep E=256, h=2048 on moe9_mivfp4_bt for M<=8 and switch M=9..64 to bucketed moe_nax.
+inline U32 q4_moe9_bt_max_rows(U32 num_experts = 512u, U32 h = 2560u) noexcept {
   if (const char *env = std::getenv("OMLX_M5_Q4_MOE9_BT_MAX_T");
       env != nullptr && *env != '\0') {
     const unsigned long v = std::strtoul(env, nullptr, 10);
-    return static_cast<U32>(std::clamp<unsigned long>(v, 8UL, 24UL));
+    return static_cast<U32>(std::clamp<unsigned long>(v, 1UL, 64UL));
   }
-  // Keep Qwen4 packed verify/fold M=1..24 on 3-dispatch moe9_mivfp4_bt
-  // (avoids 7-dispatch sparse BM=8 moe_nax fallback at M=17..24 for E=512).
-  return 24u;
+  return (num_experts == 256u && h == 2048u) ? 8u : 24u;
 }
 
 inline bool can_moe9_mivfp4(
@@ -2274,7 +2284,7 @@ inline bool can_moe9_mivfp4(
     U32 t, U32 h, U32 f, U32 shared_f, U32 top_k = 8u, U32 num_experts = 256u,
     Ref fallback_mid = {}, U32 max_allowed_rows = 0u) {
   const U32 max_rows =
-      max_allowed_rows > 0u ? max_allowed_rows : q4_moe9_bt_max_rows();
+      max_allowed_rows > 0u ? max_allowed_rows : q4_moe9_bt_max_rows(num_experts, h);
   if (!moe9_t1_enabled() || (t >= 2u && !moe9_bt_enabled()) ||
       t < 1u || t > max_rows || top_k == 0u || top_k > 11u ||
       num_experts == 0u || num_experts > 512u || shared_f != f ||
@@ -2324,7 +2334,8 @@ inline bool can_moe9_mivfp4(
 inline bool can_moe9_router_qwen4_fused_bt(
     const MaterializedWeightView &router_w, const AffineNaxCache *affine_cache,
     U32 rows, U32 h, U32 num_experts, U32 top_k, U32 moe_slot = 0u) {
-  const U32 max_rows = (moe_slot == 0u) ? 24u : 8u;
+  // [MODEL:Qwen4-35B-A3B] Lift slot-0 fused Qwen4 router + shared_gate cap to 64 rows (done_buf[0..63] = 256 B < dedup_arrived at 256 B).
+  const U32 max_rows = (moe_slot == 0u) ? 64u : 8u;
   if (!moe9_t1_enabled() || (rows >= 2u && !moe9_bt_enabled()) || rows < 1u ||
       rows > max_rows || num_experts == 0u || num_experts > 512u ||
       (num_experts % 2u) != 0u || top_k == 0u || top_k > 16u ||
@@ -2378,27 +2389,47 @@ inline bool moe9_v3_t1_env_enabled() {
 
 // Dual-model Wave-80 T=1 decode occupancy gate for moe9_mivfp4_down_v2_r2_bt
 // (2 output rows / 64-thread TG = 2 SGs/TG, 2,728 B TG SRAM <= 16,384 B, 0 B spill):
-// - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA)
-// - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA)
-// Measured on M5 Ultra (80c Apple10 NAX): GPR-reduced down_v2_r4 (640 TGs x 2 SGs = 16 SGs/core,
-// 68 GPRs) beats down_v2_r2 (1,280 TGs) by -0.094 ms/tok (8.051 vs 8.145 ms/tok) because halving
-// rows/TG doubles 10-expert intermediate activation SRAM loads. Default off; opt-in via OMLX_M5_ENABLE_MOE9_DOWN_R2=1.
-inline bool moe9_down_r2_enabled(U32 rows, U32 h, U32 phys_cores) noexcept {
-  (void)rows;
-  (void)h;
-  (void)phys_cores;
-  if (const char *dis = std::getenv("OMLX_M5_DISABLE_MOE9_DOWN_R2");
-      dis != nullptr && std::string_view(dis) == "1") {
+// - Qwen3.8-Flash-Next (h=2560, 512x10 MoE): GPR-reduced down_v2_r4 (640 TGs x 2 SGs)
+//   beats down_v2_r2 by -0.094 ms/tok on 80c M5 Ultra -> default OFF for h > 2048.
+// - [MODEL:Qwen4-35B-A3B] (h=2048, 256x8 MoE): down_v2_r2 launches 1,024 TGs x 2 SGs
+//   (25.6 SGs/core on 80c Ultra) -> default ON for rows == 1 && h <= 2048 on >=64c.
+inline bool moe9_down_r2_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MOE9_DOWN_R2");
+  return env != nullptr &&
+         (std::string_view(env) == "1" || std::string_view(env) == "true" ||
+          std::string_view(env) == "TRUE" || std::string_view(env) == "on" ||
+          std::string_view(env) == "ON");
+}
+
+inline bool moe9_down_r2_forced() noexcept {
+  const char *env = std::getenv("OMLX_M5_ENABLE_MOE9_DOWN_R2");
+  return env != nullptr &&
+         (std::string_view(env) == "1" || std::string_view(env) == "true" ||
+          std::string_view(env) == "TRUE" || std::string_view(env) == "on" ||
+          std::string_view(env) == "ON");
+}
+
+inline bool moe9_down_r2_enabled(U32 rows, U32 h, U32 eff_cores) noexcept {
+  if (moe9_down_r2_disabled()) {
     return false;
   }
-  if (const char *en = std::getenv("OMLX_M5_ENABLE_MOE9_DOWN_R2");
-      en != nullptr && std::string_view(en) == "1") {
-    return true;
+  if (moe9_down_r2_forced()) {
+    return rows == 1u;
   }
-  return false;
+  return rows == 1u && h <= 2048u && eff_cores >= 64u;
 }
 
 inline U32 moe9_fused_physical_gpu_cores() noexcept;
+
+inline U32 moe9_effective_gpu_cores() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_GPU_CORES"); env && *env) {
+    const auto parsed = std::strtoul(env, nullptr, 10);
+    if (parsed > 0 && parsed <= 512) {
+      return static_cast<U32>(parsed);
+    }
+  }
+  return moe9_fused_physical_gpu_cores();
+}
 
 struct Moe9DedupReadyState {
   const Encoder *encoder = nullptr;
@@ -2452,8 +2483,8 @@ inline bool emit_moe9_build_dedup_table_bt(
 }
 
 // Emits 1-dispatch fused Qwen4 router + softmax/bf16/top-k + concurrent shared_gate
-// for B=1..8 (static or dynamic rows). Self-resets done_buf[moe_slot*8 + b] to 0
-// and, for rows in 2..8 when moe_tg_done_buf >= 4 KiB, builds ws.dedup_table at
+// for rows=1..64 at moe_slot=0 (rows=1..8 for moe_slot>0). Self-resets done_buf[moe_slot*8 + b]
+// to 0 and, for rows in 2..8 when moe_tg_done_buf >= 4 KiB, builds ws.dedup_table at
 // offset 512 B in its epilogue with 0 extra dispatches / 0 extra barriers.
 inline bool emit_moe9_router_qwen4_fused_bt(
     Encoder &e, const MaterializedWeightView &router_w,
@@ -2756,14 +2787,21 @@ inline bool emit_moe9_mivfp4_bt(
   // Stage-3b M5 Ultra (80c) empirical occupancy crossover (#155):
   // - rows >= 2: down_v3_bn16_bf16mid saturates >= 32 SGs/core (-0.351 ms).
   // - rows == 1 on >= 64c: 160 TGs x 4 SGs = only 8 SGs/core; down_v2_r4
-  //   (640 TGs x 2 SGs = 16 SGs/core) wins by -0.316 ms (8.157 / 8.030 ms).
+  //   (640 TGs x 2 SGs = 16 SGs/core at h=2560) wins by -0.316 ms, while at
+  //   h <= 2048 down_v2_r2 launches 1,024 TGs x 2 SGs = 25.6 SGs/core on 80c!
   const U32 phys_cores = moe9_fused_physical_gpu_cores();
+  const U32 eff_cores = moe9_effective_gpu_cores();
   const bool use_down_r8 = []() {
     const char *env = std::getenv("OMLX_M5_MOE9_DOWN_R8");
     return env != nullptr && std::string_view(env) == "1";
   }();
+  // [MODEL:Qwen4-35B-A3B] Launch 1,024 TGs x 2 SGs (down_v2_r2) for T=1 MoE down_proj when h<=2048 on >=64c Ultra;
+  // Flash-Next (h=2560) stays on GPR-reduced down_v2_r4 unless OMLX_M5_ENABLE_MOE9_DOWN_R2=1.
   const bool use_down_r2 =
-      !use_down_r8 && moe9_down_r2_enabled(rows, h, phys_cores);
+      !use_swiglu_v3 && !use_dedup && !use_down_r8 &&
+      !moe9_v3_t1_env_enabled() &&
+      is_moe_mivfp4_pretiled_layout(dw.layout) && dn_smode != 0u &&
+      moe9_down_r2_enabled(rows, h, eff_cores);
   const bool use_down_v3_bf16mid =
       !use_swiglu_v3 && !use_dedup && !use_down_r2 && !use_down_r8 &&
       moe9_v3_enabled() &&
@@ -2940,7 +2978,8 @@ inline bool emit_moe9_mivfp4_bt(
 
   const U32 down_rows_tg = use_down_r8 ? 8u : (use_down_r2 ? 2u : 4u);
   const char *down_r_tag =
-      use_down_r8 ? "_down_v2_r8" : (use_down_r2 ? "_down_v2_r2" : "_down_v2_r4");
+      use_down_r8 ? "_down_v2_r8"
+                  : (use_down_r2 ? "_down_v2_r2" : "_down_v2_r4");
   if (fuse_add_sq) {
     const std::string dn_fn =
         "omlx_m5_moe9_" + moe_mivfp4_prefix(dw) + down_r_tag + "_add_sq_bt";
@@ -3397,6 +3436,174 @@ inline bool emit_moe9_mivfp4_fused_ffn_bt(
 
   const char *rtag =
       fuse_add_sq ? "moe9_mivfp4_ffn_fused_add_sq_bt_v2" : "moe9_mivfp4_ffn_fused_bt_v2";
+  e.record_weight(gw, f, h, "moe9_bt_v1", rtag, {}, "legacy_route_v1", {},
+                  false, explicit_t);
+  e.record_weight(uw, f, h, "moe9_bt_v1", rtag, {}, "legacy_route_v1", {},
+                  false, explicit_t);
+  e.record_weight(dw, h, f, "moe9_bt_v1", rtag, {}, "legacy_route_v1", {},
+                  false, explicit_t);
+  e.record_weight(shared_gw, f, h, "moe9_bt_v1", rtag, {}, "legacy_route_v1",
+                  {}, false, explicit_t);
+  e.record_weight(shared_uw, f, h, "moe9_bt_v1", rtag, {}, "legacy_route_v1",
+                  {}, false, explicit_t);
+  e.record_weight(shared_dw, h, f, "moe9_bt_v1", rtag, {}, "legacy_route_v1",
+                  {}, false, explicit_t);
+  return true;
+}
+
+inline const char *qwen4_moe_oq_bt_suffix(U32 h, U32 f, U32 shared_f,
+                                          U32 top_k,
+                                          U32 num_experts) noexcept {
+  if (h == 2560u && f == 640u && shared_f == 640u && top_k == 10u &&
+      num_experts == 512u) {
+    return "_h2560_f640_k10";
+  }
+  if (h == 2048u && f == 512u && shared_f == 512u && top_k == 8u &&
+      num_experts == 256u) {
+    return "_h2048_f512_k8";
+  }
+  return nullptr;
+}
+
+inline bool resolve_qwen4_moe_oq_shared_q8(
+    const MaterializedWeightView &w, const AffineNaxCache *affine_cache, U32 n,
+    U32 k, Ref *out_c, Ref *out_s, Ref *out_b, bool *out_nax_v2) {
+  if ((w.format != "oq_affine_q8_g128_bf16_v1" &&
+       w.format != "oq_affine_q8_g64_bf16_v1") ||
+      w.parent_shape != std::vector<U64>{n, k}) {
+    return false;
+  }
+  if (is_oq_nax_lane_v2_layout(w.layout)) {
+    if (out_c) *out_c = plane(w, "nax_codes");
+    if (out_s) *out_s = plane(w, "nax_sb");
+    if (out_b) *out_b = plane(w, "nax_sb");
+    if (out_nax_v2) *out_nax_v2 = true;
+    return true;
+  }
+  if (w.layout == "oq_rowsplit_k128_v1" && w.padded_k == k) {
+    if (out_c) *out_c = plane(w, "code");
+    if (out_s) *out_s = plane(w, "scale");
+    if (out_b) *out_b = plane(w, "bias");
+    if (out_nax_v2) *out_nax_v2 = false;
+    return true;
+  }
+  if (affine_cache != nullptr) {
+    if (const auto *tw = affine_cache->find(w.object_id);
+        tw != nullptr && tw->bits == 8u && tw->bn == 16u && tw->n == n &&
+        tw->k == k) {
+      if (out_c) *out_c = tw->codes;
+      if (out_s) *out_s = tw->sb;
+      if (out_b) *out_b = tw->sb;
+      if (out_nax_v2) *out_nax_v2 = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool can_qwen4_moe_oq_bt(
+    const MaterializedWeightView &gw, const MaterializedWeightView &uw,
+    const MaterializedWeightView &dw, const MaterializedWeightView &shared_gw,
+    const MaterializedWeightView &shared_uw,
+    const MaterializedWeightView &shared_dw, const AffineNaxCache *affine_cache,
+    U32 rows, U32 h, U32 f, U32 shared_f, U32 top_k, U32 num_experts,
+    Ref mid_buf, Ref shared_mid_buf, U32 max_allowed_rows = 0u) {
+  const U32 max_rows =
+      max_allowed_rows > 0u ? max_allowed_rows : q4_moe9_bt_max_rows(num_experts, h);
+  if (!moe9_t1_enabled() || (rows >= 2u && !moe9_bt_enabled()) || rows < 1u ||
+      rows > max_rows ||
+      qwen4_moe_oq_bt_suffix(h, f, shared_f, top_k, num_experts) == nullptr ||
+      !mid_buf.buffer ||
+      mid_buf.bytes < U64(rows) * U64(top_k) * U64(f) * 2ULL ||
+      !shared_mid_buf.buffer ||
+      shared_mid_buf.bytes < U64(rows) * U64(f) * 2ULL) {
+    return false;
+  }
+  const auto matches_routed = [](const MaterializedWeightView &v,
+                                 const std::vector<U64> &shape) {
+    return v.format == "oq_affine_q4_g64_bf16_v1" && v.parent_shape == shape &&
+           v.padded_k == shape.back() &&
+           v.layout == "oq_expert_rowsplit_k128_v1";
+  };
+  if (!matches_routed(gw, {num_experts, f, h}) ||
+      !matches_routed(uw, {num_experts, f, h}) ||
+      !matches_routed(dw, {num_experts, h, f}) ||
+      shared_gw.format != shared_uw.format ||
+      gw.has_fwht64() != uw.has_fwht64() ||
+      gw.has_fwht64() != shared_gw.has_fwht64() ||
+      gw.has_fwht64() != shared_uw.has_fwht64()) {
+    return false;
+  }
+  bool g_nax = false, u_nax = false, d_nax = false;
+  if (!resolve_qwen4_moe_oq_shared_q8(shared_gw, affine_cache, f, h, nullptr,
+                                      nullptr, nullptr, &g_nax) ||
+      !resolve_qwen4_moe_oq_shared_q8(shared_uw, affine_cache, f, h, nullptr,
+                                      nullptr, nullptr, &u_nax) ||
+      !resolve_qwen4_moe_oq_shared_q8(shared_dw, affine_cache, h, f, nullptr,
+                                      nullptr, nullptr, &d_nax)) {
+    return false;
+  }
+  return g_nax == u_nax;
+}
+
+inline bool emit_qwen4_moe_oq_bt(
+    Encoder &e, const MaterializedWeightView &gw,
+    const MaterializedWeightView &uw, const MaterializedWeightView &dw,
+    const MaterializedWeightView &shared_gw,
+    const MaterializedWeightView &shared_uw,
+    const MaterializedWeightView &shared_dw, const AffineNaxCache *affine_cache,
+    Ref swiglu_in, Ref route_ids, Ref route_scores, Ref shared_gate_logit,
+    Ref mid_buf, Ref shared_mid_buf, Ref delta_out, U32 rows, U32 h, U32 f,
+    U32 shared_f, U32 top_k, U32 num_experts,
+    std::optional<U32> explicit_t = {}, U32 max_allowed_rows = 0u) {
+  if (!can_qwen4_moe_oq_bt(gw, uw, dw, shared_gw, shared_uw, shared_dw,
+                           affine_cache, rows, h, f, shared_f, top_k,
+                           num_experts, mid_buf, shared_mid_buf,
+                           max_allowed_rows)) {
+    return false;
+  }
+  const char *sfx = qwen4_moe_oq_bt_suffix(h, f, shared_f, top_k, num_experts);
+  Ref sgc{}, sgs{}, sgb{}, suc{}, sus{}, sub{}, sdc{}, sds{}, sdb{};
+  bool up_nax_v2 = false, u_nax_v2 = false, dn_nax_v2 = false;
+  (void)resolve_qwen4_moe_oq_shared_q8(shared_gw, affine_cache, f, h, &sgc,
+                                       &sgs, &sgb, &up_nax_v2);
+  (void)resolve_qwen4_moe_oq_shared_q8(shared_uw, affine_cache, f, h, &suc,
+                                       &sus, &sub, &u_nax_v2);
+  (void)resolve_qwen4_moe_oq_shared_q8(shared_dw, affine_cache, h, f, &sdc,
+                                       &sds, &sdb, &dn_nax_v2);
+  const U32 flags =
+      (shared_gw.format == "oq_affine_q8_g64_bf16_v1" ? 1u : 0u) |
+      (shared_dw.format == "oq_affine_q8_g64_bf16_v1" ? 2u : 0u) |
+      (up_nax_v2 ? 4u : 0u) | (dn_nax_v2 ? 8u : 0u);
+  const std::optional<U32> tok_w0 =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>{0u};
+
+  auto &sw = e.emit(
+      "qwen_forward", std::string("qwen4_moe_oq_swiglu_bt") + sfx,
+      {.width = 64u, .height = U64(top_k + 1u) * (f / 4u), .depth = rows},
+      {.width = 64u},
+      {swiglu_in, route_ids, plane(gw, "base_code"), plane(gw, "scale"),
+       plane(gw, "bias"), plane(uw, "base_code"), plane(uw, "scale"),
+       plane(uw, "bias"), sgc, sgs, sgb, suc, sus, sub, mid_buf,
+       shared_mid_buf});
+  e.dynamic(sw, 16, words({rows, flags, 0u, 0u}), tok_w0);
+
+  if (dw.has_fwht64()) {
+    emit_fwht64_bf16(e, mid_buf, mid_buf, f, explicit_t, top_k);
+  }
+  if (shared_dw.has_fwht64()) {
+    emit_fwht64_bf16(e, shared_mid_buf, shared_mid_buf, f, explicit_t, 1u);
+  }
+
+  auto &dn = e.emit(
+      "qwen_forward", std::string("qwen4_moe_oq_down_bt") + sfx,
+      {.width = 96u, .height = h / 8u, .depth = rows}, {.width = 96u},
+      {mid_buf, shared_mid_buf, route_ids, route_scores, shared_gate_logit,
+       plane(dw, "base_code"), plane(dw, "scale"), plane(dw, "bias"), sdc, sds,
+       sdb, delta_out});
+  e.dynamic(dn, 12, words({rows, flags, 0u, 0u}), tok_w0);
+
+  const char *rtag = "qwen4_moe_oq_bt_v2";
   e.record_weight(gw, f, h, "moe9_bt_v1", rtag, {}, "legacy_route_v1", {},
                   false, explicit_t);
   e.record_weight(uw, f, h, "moe9_bt_v1", rtag, {}, "legacy_route_v1", {},

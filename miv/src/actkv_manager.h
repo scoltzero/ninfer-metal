@@ -103,6 +103,12 @@ public:
   [[nodiscard]] std::uint32_t
   effective_budget_pages(std::uint32_t protected_floor_pages = 0) const noexcept;
 
+  // Counts active pages protected strictly due to SharedPinned prefix flags
+  // (excluding Sink and Reserve R tail pages) so shared System+Tools prefixes
+  // do not starve conversation middle-context budget or L1/L2 recall headroom.
+  [[nodiscard]] std::uint32_t
+  extra_pinned_pages(const KvPagePool &pool) const noexcept;
+
   // Action-Oriented LRFU scoring over active logical pages. Updates page_meta
   // inside `pool` so compaction and recall keep scores strictly synchronized.
   void observe_page_scores(std::span<const float> page_recovery_scores,
