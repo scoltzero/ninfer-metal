@@ -69,11 +69,7 @@ void parse_spec_backend_setting(std::string_view value,
     backend = SpeculativeBackend::mtp;
     return;
   }
-  if (value == "dflash") {
-    backend = SpeculativeBackend::dflash;
-    return;
-  }
-  if (value == "dflash2") {
+  if (value == "dflash" || value == "dflash2") {
     backend = SpeculativeBackend::dflash2;
     return;
   }

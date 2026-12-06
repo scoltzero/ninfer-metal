@@ -6341,17 +6341,29 @@ def absorb_r1_into_dflash2_fc(fc_weight_f32: np.ndarray, r1_f32: np.ndarray) -> 
     return np.ascontiguousarray(fc_rot, dtype=np.float32)
 
 
-def load_r1_from_rotation_basis(path: Path | str) -> np.ndarray:
-    """Load `spinquant.r1` (F32 [H, H]) from `miv_rotation_basis.safetensors` or a target model dir."""
+def load_r1_from_rotation_basis(
+    path: Path | str, *, allow_missing: bool = False
+) -> np.ndarray | None:
+    """Load `spinquant.r1` (F32 [H, H]) from `miv_rotation_basis.safetensors` or a target model dir.
+
+    When `path` is a target model directory whose `miv_rotation_basis.safetensors` only contains
+    AWQ channel scales (e.g. `Qwen3.8-Flash-Next-MIVFP4e-P3` with 4-stream HC where SpinQuant R_1
+    is absent), or when `allow_missing=True`, returns `None` cleanly instead of raising.
+    """
     p = Path(path).expanduser().resolve()
-    if p.is_dir():
+    from_dir = p.is_dir()
+    if from_dir:
         p = p / "miv_rotation_basis.safetensors"
     if not p.is_file():
+        if allow_missing:
+            return None
         raise FileNotFoundError(f"Rotation basis file not found: {p}")
     with p.open("rb") as fh:
         hdr_len = struct.unpack("<Q", _read_exact(fh, 8, "safetensors header len"))[0]
         hdr = json.loads(_read_exact(fh, hdr_len, "safetensors header").decode("utf-8"))
         if "spinquant.r1" not in hdr:
+            if allow_missing or from_dir:
+                return None
             raise ValueError(f"Rotation basis '{p}' does not contain 'spinquant.r1'")
         meta = hdr["spinquant.r1"]
         dtype = str(meta.get("dtype", ""))
@@ -6372,6 +6384,62 @@ def load_r1_from_rotation_basis(path: Path | str) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
+def resolve_dflash2_target_model(
+    target_model_dir: Path | str | None = None,
+    rotation_basis: Path | str | None = None,
+) -> tuple[dict[str, Any] | None, np.ndarray | None]:
+    """Resolve `(target_config, r1_f32)` from `--target-model-dir` and/or `--rotation-basis`."""
+    tgt_cfg: dict[str, Any] | None = None
+    tgt_path: Path | None = None
+    if target_model_dir is not None:
+        tgt_path = Path(target_model_dir).expanduser().resolve()
+        tgt_cfg_file = tgt_path / "config.json"
+        if not tgt_cfg_file.is_file():
+            raise FileNotFoundError(f"missing target config.json in {target_model_dir}")
+        tgt_cfg = json.loads(tgt_cfg_file.read_bytes())
+    if rotation_basis is not None:
+        rb_path = Path(rotation_basis).expanduser().resolve()
+        if tgt_cfg is None and rb_path.is_dir() and (rb_path / "config.json").is_file():
+            tgt_cfg = json.loads((rb_path / "config.json").read_bytes())
+        r1_f32 = load_r1_from_rotation_basis(rb_path)
+    elif tgt_path is not None:
+        r1_f32 = load_r1_from_rotation_basis(tgt_path, allow_missing=True)
+    else:
+        r1_f32 = None
+    return tgt_cfg, r1_f32
+
+
+def _write_dflash2_model_dir_sidecars(
+    source: SafeTensorSource,
+    out_dir: Path,
+    *,
+    dflash2_quant: str,
+    r1_applied: bool,
+    effective_bpw: float,
+) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "config.json").write_text(
+        json.dumps(source.config, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    (out_dir / "REVISION").write_text(source.revision + "\n", encoding="utf-8")
+    src_readme = source.model_dir / "README.md"
+    if src_readme.is_file() and src_readme.resolve() != (out_dir / "README.md").resolve():
+        (out_dir / "README.md").write_bytes(src_readme.read_bytes())
+    pack_meta = {
+        "schema": "ninfer-metal-model-pack-v1",
+        "provider_id": "io.ninfer.metal",
+        "engine_id": "m5rt",
+        "artifact": "model.miv",
+        "quant_format": f"dflash2_{dflash2_quant}",
+        "dflash2_quant": dflash2_quant,
+        "spinquant_r1_applied": bool(r1_applied),
+        "effective_bpw": round(float(effective_bpw), 2),
+    }
+    (out_dir / "model_pack.json").write_text(
+        json.dumps(pack_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
 def write_dflash2_artifact(
     source: SafeTensorSource,
     output_path: Path,
@@ -6379,6 +6447,7 @@ def write_dflash2_artifact(
     *,
     dflash2_quant: str = "bf16",
     r1_f32: np.ndarray | None = None,
+    target_config: dict[str, Any] | None = None,
     rotate_embed_tokens: bool = False,
     nax_pretile: bool = True,
     artifact_version: int = DEFAULT_ARTIFACT_VERSION,
@@ -6407,8 +6476,12 @@ def write_dflash2_artifact(
     if not _is_dflash2_config(source.config):
         raise ValueError("write_dflash2_artifact requires a DFlash2DraftModel checkpoint")
 
+    out_target = Path(output_path).expanduser().resolve()
+    emit_model_dir = out_target.suffix.lower() not in (".miv", ".omlxm5")
+    output_path = (out_target / "model.miv") if emit_model_dir else out_target
+
     if dflash2_quant == "bf16" and r1_f32 is None:
-        return write_artifact(
+        rep = write_artifact(
             source,
             output_path,
             source_repo,
@@ -6420,9 +6493,21 @@ def write_dflash2_artifact(
             fwht64=False,
             jobs=jobs,
             legacy_magic=legacy_magic,
+            target_config=target_config,
             resource_profile=resource_profile,
             memory_budget_gib=memory_budget_gib,
         )
+        if emit_model_dir:
+            _write_dflash2_model_dir_sidecars(
+                source,
+                out_target,
+                dflash2_quant="bf16",
+                r1_applied=False,
+                effective_bpw=16.0,
+            )
+            rep = dict(rep)
+            rep["output_path"] = str(out_target)
+        return rep
 
     t0 = time.monotonic()
     eff_version = VERSION_V2 if dflash2_quant in ("q8", "mivfp4") else artifact_version
@@ -6430,6 +6515,7 @@ def write_dflash2_artifact(
         source.config,
         source.tensors,
         model_dir=source.model_dir,
+        target_config=target_config,
         nax_pretile=nax_pretile,
         artifact_version=eff_version,
         require_complete_model=_has_full_model_arch_config(source.config),
@@ -6894,6 +6980,15 @@ def write_dflash2_artifact(
             "hardware_profile": host_plan.to_dict(),
             "resource_telemetry": resource_telemetry,
         }
+        if emit_model_dir:
+            _write_dflash2_model_dir_sidecars(
+                source,
+                out_target,
+                dflash2_quant=dflash2_quant,
+                r1_applied=(r1_arr is not None),
+                effective_bpw=eff_bpw,
+            )
+            report["output_path"] = str(out_target)
         if write_report:
             _write_conversion_report(output_path, report)
         if progress_cb is not None:
@@ -7733,6 +7828,7 @@ def write_artifact(
     cancel_check: Any | None = None,
     dflash2_quant: str = "bf16",
     r1_f32: np.ndarray | None = None,
+    target_config: dict[str, Any] | None = None,
     strip_non_text: bool = False,
     resource_profile: str = "auto",
     memory_budget_gib: float | None = None,
@@ -7741,13 +7837,18 @@ def write_artifact(
         raise ValueError(
             f"Unsupported dflash2_quant {dflash2_quant!r}; expected one of {_DFLASH2_QUANT_CHOICES}"
         )
-    if _is_dflash2_config(source.config) and (dflash2_quant != "bf16" or r1_f32 is not None):
+    out_p = Path(output_path).expanduser().resolve()
+    is_df_dir = out_p.suffix.lower() not in (".miv", ".omlxm5")
+    if _is_dflash2_config(source.config) and (
+        dflash2_quant != "bf16" or r1_f32 is not None or is_df_dir
+    ):
         return write_dflash2_artifact(
             source,
             output_path,
             source_repo,
             dflash2_quant=dflash2_quant,
             r1_f32=r1_f32,
+            target_config=target_config,
             nax_pretile=nax_pretile,
             artifact_version=VERSION_V2 if dflash2_quant != "bf16" else artifact_version,
             jobs=jobs,
@@ -7764,6 +7865,7 @@ def write_artifact(
         source.config,
         source.tensors,
         model_dir=source.model_dir,
+        target_config=target_config,
         nax_pretile=nax_pretile,
         artifact_version=artifact_version,
         require_complete_model=_has_full_model_arch_config(source.config),
@@ -8461,7 +8563,12 @@ def _validate_object_contract(
 
 
 def read_artifact(path: Path, verify_payload: bool = False) -> tuple[dict, dict]:
-    path = path.resolve()
+    path = Path(path).expanduser().resolve()
+    if path.is_dir():
+        if (path / "model.miv").is_file():
+            path = path / "model.miv"
+        elif (path / "model.omlxm5").is_file():
+            path = path / "model.omlxm5"
     with path.open("rb") as handle:
         header = _read_exact(handle, HEADER_BYTES, "artifact header")
         (
@@ -11029,7 +11136,8 @@ def command_convert(args: argparse.Namespace) -> None:
             return
         dflash2_quant = str(getattr(args, "dflash2_quant", "bf16") or "bf16")
         rot_basis_arg = getattr(args, "rotation_basis", None)
-        r1_f32 = load_r1_from_rotation_basis(rot_basis_arg) if rot_basis_arg is not None else None
+        target_model_dir = getattr(args, "target_model_dir", None)
+        target_cfg, r1_f32 = resolve_dflash2_target_model(target_model_dir, rot_basis_arg)
         report = write_artifact(
             source,
             args.output,
@@ -11045,6 +11153,7 @@ def command_convert(args: argparse.Namespace) -> None:
             legacy_magic=bool(getattr(args, "legacy_magic", False)),
             dflash2_quant=dflash2_quant,
             r1_f32=r1_f32,
+            target_config=target_cfg,
             strip_non_text=strip_non_text,
             resource_profile=res_prof,
             memory_budget_gib=mem_budget,
@@ -12621,6 +12730,7 @@ def command_quantize_mivfp4(args: argparse.Namespace) -> None:
         dflash2_rotate_embed=bool(args.dflash2_rotate_embed),
         dflash2_quant=str(getattr(args, "dflash2_quant", "bf16") or "bf16"),
         rotation_basis=getattr(args, "rotation_basis", None),
+        target_model_dir=getattr(args, "target_model_dir", None),
         fwht64=args.fwht64,
         fwht64_o_proj=bool(args.fwht64_o_proj),
         fwht64_gdn_out=bool(args.fwht64_gdn_out),
@@ -12689,6 +12799,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="optional SpinQuant miv_rotation_basis.safetensors (or target model dir) to offline-absorb blkdiag(R_1) into dflash2.fc",
+    )
+    convert.add_argument(
+        "--target-model-dir",
+        "--target-model",
+        dest="target_model_dir",
+        type=Path,
+        default=None,
+        help="optional target model directory for DFlash2 compatibility validation and automatic SpinQuant R_1 basis resolution",
     )
     convert.add_argument(
         "--strip-non-text",
@@ -12790,6 +12908,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="optional SpinQuant miv_rotation_basis.safetensors (or target model dir) for standalone DFlash2 conversion",
+    )
+    quant_mivfp4.add_argument(
+        "--target-model-dir",
+        "--target-model",
+        dest="target_model_dir",
+        type=Path,
+        default=None,
+        help="optional target model directory for standalone DFlash2 compatibility validation and automatic SpinQuant R_1 basis resolution",
     )
     quant_mivfp4.add_argument(
         "--nax-pretile",
@@ -12922,6 +13048,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inspect_source.add_argument(
         "--target-model",
+        "--target-model-dir",
+        dest="target_model",
         type=Path,
         default=None,
         help="optional target model directory for DFlash2 draft compatibility validation",

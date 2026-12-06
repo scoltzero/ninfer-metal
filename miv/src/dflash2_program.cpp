@@ -217,6 +217,10 @@ load_dflash2_model_config(const std::filesystem::path &path) {
       extra.at("target_layer_ids").get<std::vector<std::uint32_t>>();
   const auto layer_types =
       value.at("layer_types").get<std::vector<std::string>>();
+  // Note: Qwen3 / Qwen3.8-Flash-Next-DFlash2 expands Q width above hidden_size
+  // (`num_attention_heads=32 * head_dim=128 = 4096 > hidden_size=2560`), while
+  // Qwen3.8-27B-DFlash2 contracts (`24 * 128 = 3072 < 5120`) and Qwen4-35B-A3B
+  // (`h=2048`) may likewise decouple `query_heads * head_dim` from `hidden_size`.
   if (config.layer_count == 0 || config.layer_count > 8 ||
       layer_types.size() != config.layer_count ||
       !std::ranges::all_of(
@@ -225,8 +229,7 @@ load_dflash2_model_config(const std::filesystem::path &path) {
       config.conv_kernel_size != 2 ||
       config.hidden_size % config.conv_group_size ||
       config.query_heads % config.key_value_heads ||
-      std::uint64_t(config.query_heads) * config.head_dim >
-          config.hidden_size ||
+      config.head_dim > 256 || (config.head_dim % 2) != 0 ||
       config.mask_token_id >= config.vocabulary_size ||
       config.selector_top_k > config.vocabulary_size ||
       config.target_layer_ids.empty() || !(config.epsilon > 0.0F) ||

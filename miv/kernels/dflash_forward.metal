@@ -102,15 +102,14 @@ kernel void omlx_m5_draft_rmsnorm(
   device const bfloat *x_row = input + row_base;
   device bfloat *o_row = output + row_base;
 
-  if (p.hidden == 5120u) {
+  // Register-cached bfloat4 fast paths for DFlash2 companion hidden dimensions:
+  // - Qwen3.8-27B:        h=5120 (5 bfloat4/thread)
+  // - Qwen3.8-Flash-Next: h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA (2.5 bfloat4/thread)
+  // - Qwen4-35B-A3B:      h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA (2 bfloat4/thread)
+  if (p.hidden == 5120u || p.hidden == 2560u || p.hidden == 2048u) {
     device const bfloat4 *xv = reinterpret_cast<device const bfloat4 *>(x_row);
     device const bfloat4 *wv = reinterpret_cast<device const bfloat4 *>(weight);
     device bfloat4 *ov = reinterpret_cast<device bfloat4 *>(o_row);
-    const bfloat4 rx0 = xv[tid + 0u * kThreads];
-    const bfloat4 rx1 = xv[tid + 1u * kThreads];
-    const bfloat4 rx2 = xv[tid + 2u * kThreads];
-    const bfloat4 rx3 = xv[tid + 3u * kThreads];
-    const bfloat4 rx4 = xv[tid + 4u * kThreads];
     float square_sum = 0.0f;
     const auto acc_sq = [&](bfloat4 x4) {
       const float4 xf = float4(x4);
@@ -119,11 +118,22 @@ kernel void omlx_m5_draft_rmsnorm(
       square_sum = fma(xf.z, xf.z, square_sum);
       square_sum = fma(xf.w, xf.w, square_sum);
     };
+    const bfloat4 rx0 = xv[tid + 0u * kThreads];
+    const bfloat4 rx1 = xv[tid + 1u * kThreads];
     acc_sq(rx0);
     acc_sq(rx1);
-    acc_sq(rx2);
-    acc_sq(rx3);
-    acc_sq(rx4);
+    bfloat4 rx2 = bfloat4(0.0bf), rx3 = bfloat4(0.0bf), rx4 = bfloat4(0.0bf);
+    if (p.hidden == 5120u) {
+      rx2 = xv[tid + 2u * kThreads];
+      rx3 = xv[tid + 3u * kThreads];
+      rx4 = xv[tid + 4u * kThreads];
+      acc_sq(rx2);
+      acc_sq(rx3);
+      acc_sq(rx4);
+    } else if (p.hidden == 2560u && tid < 128u) {
+      rx2 = xv[tid + 2u * kThreads];
+      acc_sq(rx2);
+    }
     square_sum = simd_sum(square_sum);
     if (lane == 0u)
       simd_sums[sg] = square_sum;
@@ -131,18 +141,27 @@ kernel void omlx_m5_draft_rmsnorm(
     const float total =
         (((simd_sums[0] + simd_sums[1]) + (simd_sums[2] + simd_sums[3])) +
          ((simd_sums[4] + simd_sums[5]) + (simd_sums[6] + simd_sums[7])));
-    const float inv = rsqrt(total * (1.0f / 5120.0f) + p.epsilon);
+    const float inv_n =
+        (p.hidden == 5120u)
+            ? (1.0f / 5120.0f)
+            : ((p.hidden == 2560u) ? (1.0f / 2560.0f) : (1.0f / 2048.0f));
+    const float inv = rsqrt(total * inv_n + p.epsilon);
     const float4 off4 = float4(p.weight_offset);
     ov[tid + 0u * kThreads] =
         bfloat4(float4(rx0) * inv * (float4(wv[tid + 0u * kThreads]) + off4));
     ov[tid + 1u * kThreads] =
         bfloat4(float4(rx1) * inv * (float4(wv[tid + 1u * kThreads]) + off4));
-    ov[tid + 2u * kThreads] =
-        bfloat4(float4(rx2) * inv * (float4(wv[tid + 2u * kThreads]) + off4));
-    ov[tid + 3u * kThreads] =
-        bfloat4(float4(rx3) * inv * (float4(wv[tid + 3u * kThreads]) + off4));
-    ov[tid + 4u * kThreads] =
-        bfloat4(float4(rx4) * inv * (float4(wv[tid + 4u * kThreads]) + off4));
+    if (p.hidden == 5120u) {
+      ov[tid + 2u * kThreads] =
+          bfloat4(float4(rx2) * inv * (float4(wv[tid + 2u * kThreads]) + off4));
+      ov[tid + 3u * kThreads] =
+          bfloat4(float4(rx3) * inv * (float4(wv[tid + 3u * kThreads]) + off4));
+      ov[tid + 4u * kThreads] =
+          bfloat4(float4(rx4) * inv * (float4(wv[tid + 4u * kThreads]) + off4));
+    } else if (p.hidden == 2560u && tid < 128u) {
+      ov[tid + 2u * kThreads] =
+          bfloat4(float4(rx2) * inv * (float4(wv[tid + 2u * kThreads]) + off4));
+    }
     return;
   }
 
@@ -221,18 +240,23 @@ kernel void omlx_m5_draft_conv_add_rmsnorm(
   threadgroup float simd_sums[8];
   const ulong row_base = ulong(t) * p.hidden;
 
-  if (p.hidden == 5120u && p.group_size == 16u) {
-    constexpr uint kGroups = 320u;
+  // Register-cached bfloat4 fast paths for group_size == 16 across:
+  // - Qwen3.8-27B:        h=5120 (kGroups=320)
+  // - Qwen3.8-Flash-Next: h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA (kGroups=160)
+  // - Qwen4-35B-A3B:      h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA (kGroups=128)
+  if ((p.hidden == 5120u || p.hidden == 2560u || p.hidden == 2048u) &&
+      p.group_size == 16u) {
+    const uint kGroups = p.hidden >> 4u;
     device const bfloat4 *pv_cur =
         reinterpret_cast<device const bfloat4 *>(projected + row_base);
     device const bfloat4 *pv_prev =
         t > 0u ? reinterpret_cast<device const bfloat4 *>(
-                     projected + row_base - 5120ul)
+                     projected + row_base - ulong(p.hidden))
                : nullptr;
     device const bfloat4 *b0v =
-        reinterpret_cast<device const bfloat4 *>(base + 2ul * 5120ul);
+        reinterpret_cast<device const bfloat4 *>(base + 2ul * ulong(p.hidden));
     device const bfloat4 *b1v =
-        reinterpret_cast<device const bfloat4 *>(base + 3ul * 5120ul);
+        reinterpret_cast<device const bfloat4 *>(base + 3ul * ulong(p.hidden));
     device bfloat4 *hv =
         reinterpret_cast<device bfloat4 *>(hidden_inout + row_base);
     device const bfloat4 *wv =
@@ -249,15 +273,22 @@ kernel void omlx_m5_draft_conv_add_rmsnorm(
     const bfloat4 rs1 = draft_conv_add_norm_step(
         tid + 1u * kThreads, t, dyn_base0, dyn_base1, dynamic, b0v, b1v,
         pv_cur, pv_prev, hv, square_sum);
-    const bfloat4 rs2 = draft_conv_add_norm_step(
-        tid + 2u * kThreads, t, dyn_base0, dyn_base1, dynamic, b0v, b1v,
-        pv_cur, pv_prev, hv, square_sum);
-    const bfloat4 rs3 = draft_conv_add_norm_step(
-        tid + 3u * kThreads, t, dyn_base0, dyn_base1, dynamic, b0v, b1v,
-        pv_cur, pv_prev, hv, square_sum);
-    const bfloat4 rs4 = draft_conv_add_norm_step(
-        tid + 4u * kThreads, t, dyn_base0, dyn_base1, dynamic, b0v, b1v,
-        pv_cur, pv_prev, hv, square_sum);
+    bfloat4 rs2 = bfloat4(0.0bf), rs3 = bfloat4(0.0bf), rs4 = bfloat4(0.0bf);
+    if (p.hidden == 5120u) {
+      rs2 = draft_conv_add_norm_step(tid + 2u * kThreads, t, dyn_base0,
+                                     dyn_base1, dynamic, b0v, b1v, pv_cur,
+                                     pv_prev, hv, square_sum);
+      rs3 = draft_conv_add_norm_step(tid + 3u * kThreads, t, dyn_base0,
+                                     dyn_base1, dynamic, b0v, b1v, pv_cur,
+                                     pv_prev, hv, square_sum);
+      rs4 = draft_conv_add_norm_step(tid + 4u * kThreads, t, dyn_base0,
+                                     dyn_base1, dynamic, b0v, b1v, pv_cur,
+                                     pv_prev, hv, square_sum);
+    } else if (p.hidden == 2560u && tid < 128u) {
+      rs2 = draft_conv_add_norm_step(tid + 2u * kThreads, t, dyn_base0,
+                                     dyn_base1, dynamic, b0v, b1v, pv_cur,
+                                     pv_prev, hv, square_sum);
+    }
     square_sum = simd_sum(square_sum);
     if (lane == 0u)
       simd_sums[sg] = square_sum;
@@ -265,17 +296,26 @@ kernel void omlx_m5_draft_conv_add_rmsnorm(
     const float total =
         (((simd_sums[0] + simd_sums[1]) + (simd_sums[2] + simd_sums[3])) +
          ((simd_sums[4] + simd_sums[5]) + (simd_sums[6] + simd_sums[7])));
-    const float inv = rsqrt(total * (1.0f / 5120.0f) + p.epsilon);
+    const float inv_n =
+        (p.hidden == 5120u)
+            ? (1.0f / 5120.0f)
+            : ((p.hidden == 2560u) ? (1.0f / 2560.0f) : (1.0f / 2048.0f));
+    const float inv = rsqrt(total * inv_n + p.epsilon);
     ov[tid + 0u * kThreads] =
         bfloat4(float4(rs0) * inv * float4(wv[tid + 0u * kThreads]));
     ov[tid + 1u * kThreads] =
         bfloat4(float4(rs1) * inv * float4(wv[tid + 1u * kThreads]));
-    ov[tid + 2u * kThreads] =
-        bfloat4(float4(rs2) * inv * float4(wv[tid + 2u * kThreads]));
-    ov[tid + 3u * kThreads] =
-        bfloat4(float4(rs3) * inv * float4(wv[tid + 3u * kThreads]));
-    ov[tid + 4u * kThreads] =
-        bfloat4(float4(rs4) * inv * float4(wv[tid + 4u * kThreads]));
+    if (p.hidden == 5120u) {
+      ov[tid + 2u * kThreads] =
+          bfloat4(float4(rs2) * inv * float4(wv[tid + 2u * kThreads]));
+      ov[tid + 3u * kThreads] =
+          bfloat4(float4(rs3) * inv * float4(wv[tid + 3u * kThreads]));
+      ov[tid + 4u * kThreads] =
+          bfloat4(float4(rs4) * inv * float4(wv[tid + 4u * kThreads]));
+    } else if (p.hidden == 2560u && tid < 128u) {
+      ov[tid + 2u * kThreads] =
+          bfloat4(float4(rs2) * inv * float4(wv[tid + 2u * kThreads]));
+    }
     return;
   }
 
@@ -2270,18 +2310,21 @@ kernel void omlx_m5_draft_conv_add_rmsnorm_batched(
   threadgroup float simd_sums[8];
   const ulong row_base = ulong(row) * p.hidden;
 
-  if (p.hidden == 5120u && p.group_size == 16u) {
-    constexpr uint kGroups = 320u;
+  // Batched register-cached bfloat4 fast paths across Qwen3.8-27B (h=5120),
+  // Qwen3.8-Flash-Next (h=2560), and Qwen4-35B-A3B (h=2048).
+  if ((p.hidden == 5120u || p.hidden == 2560u || p.hidden == 2048u) &&
+      p.group_size == 16u) {
+    const uint kGroups = p.hidden >> 4u;
     device const bfloat4 *pv_cur =
         reinterpret_cast<device const bfloat4 *>(projected + row_base);
     device const bfloat4 *pv_prev =
         local_t > 0u ? reinterpret_cast<device const bfloat4 *>(
-                           projected + row_base - 5120ul)
+                           projected + row_base - ulong(p.hidden))
                      : nullptr;
     device const bfloat4 *b0v =
-        reinterpret_cast<device const bfloat4 *>(base + 2ul * 5120ul);
+        reinterpret_cast<device const bfloat4 *>(base + 2ul * ulong(p.hidden));
     device const bfloat4 *b1v =
-        reinterpret_cast<device const bfloat4 *>(base + 3ul * 5120ul);
+        reinterpret_cast<device const bfloat4 *>(base + 3ul * ulong(p.hidden));
     device bfloat4 *hv =
         reinterpret_cast<device bfloat4 *>(hidden_inout + row_base);
     device const bfloat4 *wv =
@@ -2298,15 +2341,22 @@ kernel void omlx_m5_draft_conv_add_rmsnorm_batched(
     const bfloat4 rs1 = draft_conv_add_norm_step(
         tid + 1u * kThreads, local_t, dyn_base0, dyn_base1, dynamic, b0v, b1v,
         pv_cur, pv_prev, hv, square_sum);
-    const bfloat4 rs2 = draft_conv_add_norm_step(
-        tid + 2u * kThreads, local_t, dyn_base0, dyn_base1, dynamic, b0v, b1v,
-        pv_cur, pv_prev, hv, square_sum);
-    const bfloat4 rs3 = draft_conv_add_norm_step(
-        tid + 3u * kThreads, local_t, dyn_base0, dyn_base1, dynamic, b0v, b1v,
-        pv_cur, pv_prev, hv, square_sum);
-    const bfloat4 rs4 = draft_conv_add_norm_step(
-        tid + 4u * kThreads, local_t, dyn_base0, dyn_base1, dynamic, b0v, b1v,
-        pv_cur, pv_prev, hv, square_sum);
+    bfloat4 rs2 = bfloat4(0.0bf), rs3 = bfloat4(0.0bf), rs4 = bfloat4(0.0bf);
+    if (p.hidden == 5120u) {
+      rs2 = draft_conv_add_norm_step(tid + 2u * kThreads, local_t, dyn_base0,
+                                     dyn_base1, dynamic, b0v, b1v, pv_cur,
+                                     pv_prev, hv, square_sum);
+      rs3 = draft_conv_add_norm_step(tid + 3u * kThreads, local_t, dyn_base0,
+                                     dyn_base1, dynamic, b0v, b1v, pv_cur,
+                                     pv_prev, hv, square_sum);
+      rs4 = draft_conv_add_norm_step(tid + 4u * kThreads, local_t, dyn_base0,
+                                     dyn_base1, dynamic, b0v, b1v, pv_cur,
+                                     pv_prev, hv, square_sum);
+    } else if (p.hidden == 2560u && tid < 128u) {
+      rs2 = draft_conv_add_norm_step(tid + 2u * kThreads, local_t, dyn_base0,
+                                     dyn_base1, dynamic, b0v, b1v, pv_cur,
+                                     pv_prev, hv, square_sum);
+    }
     square_sum = simd_sum(square_sum);
     if (lane == 0u)
       simd_sums[sg] = square_sum;
@@ -2314,17 +2364,26 @@ kernel void omlx_m5_draft_conv_add_rmsnorm_batched(
     const float total =
         (((simd_sums[0] + simd_sums[1]) + (simd_sums[2] + simd_sums[3])) +
          ((simd_sums[4] + simd_sums[5]) + (simd_sums[6] + simd_sums[7])));
-    const float inv = rsqrt(total * (1.0f / 5120.0f) + p.epsilon);
+    const float inv_n =
+        (p.hidden == 5120u)
+            ? (1.0f / 5120.0f)
+            : ((p.hidden == 2560u) ? (1.0f / 2560.0f) : (1.0f / 2048.0f));
+    const float inv = rsqrt(total * inv_n + p.epsilon);
     ov[tid + 0u * kThreads] =
         bfloat4(float4(rs0) * inv * float4(wv[tid + 0u * kThreads]));
     ov[tid + 1u * kThreads] =
         bfloat4(float4(rs1) * inv * float4(wv[tid + 1u * kThreads]));
-    ov[tid + 2u * kThreads] =
-        bfloat4(float4(rs2) * inv * float4(wv[tid + 2u * kThreads]));
-    ov[tid + 3u * kThreads] =
-        bfloat4(float4(rs3) * inv * float4(wv[tid + 3u * kThreads]));
-    ov[tid + 4u * kThreads] =
-        bfloat4(float4(rs4) * inv * float4(wv[tid + 4u * kThreads]));
+    if (p.hidden == 5120u) {
+      ov[tid + 2u * kThreads] =
+          bfloat4(float4(rs2) * inv * float4(wv[tid + 2u * kThreads]));
+      ov[tid + 3u * kThreads] =
+          bfloat4(float4(rs3) * inv * float4(wv[tid + 3u * kThreads]));
+      ov[tid + 4u * kThreads] =
+          bfloat4(float4(rs4) * inv * float4(wv[tid + 4u * kThreads]));
+    } else if (p.hidden == 2560u && tid < 128u) {
+      ov[tid + 2u * kThreads] =
+          bfloat4(float4(rs2) * inv * float4(wv[tid + 2u * kThreads]));
+    }
     return;
   }
 

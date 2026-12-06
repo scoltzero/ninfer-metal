@@ -326,7 +326,12 @@ QwenForwardMemoryPlan plan_dflash_forward_memory(const DFlash2ModelConfig &c,
   add("selector_tokens", 8, 1, 4);
   add("selector_probabilities", 8, c.selector_top_k, 4);
   add("selector_fallback", 1, 1, 4);
-  add("sums", 8, (std::max({h, q, U64(c.intermediate_size)}) + 31) / 32, 4);
+  add("sums", 8,
+      (std::max({h, q, U64(c.intermediate_size),
+                 h * U64(c.target_layer_ids.size())}) +
+       31) /
+          32,
+      4);
   add("zero", 1, 256, 1);
   return plan;
 }
@@ -555,6 +560,34 @@ public:
             context.make_private_buffer(fwht_bytes));
         fwht_rot_scratch = Ref{fwht_buf.get(), 0, fwht_bytes};
         buffers.push_back(std::move(fwht_buf));
+      }
+    }
+    {
+      // Non-pretiled affine fallback in `encode_context_body` (`capacity` up to
+      // `min(max_context, 1024)` over `feature_width = taps * h`, e.g. 12800 on
+      // Qwen3.8-Flash-Next or 10240 on Qwen4-35B-A3B) needs >8 rows of group sums.
+      auto needs_legacy_sums = [&](const MaterializedWeightView &wv) {
+        return wv.format.starts_with("oq_affine_") &&
+               !is_oq_nax_pretiled_layout(wv.layout) &&
+               !(affine_nax_draft_active() &&
+                 affine_nax_draft_cache->find(wv.object_id) != nullptr);
+      };
+      bool any_ctx_sums = needs_legacy_sums(weight("fc.weight"));
+      for (U32 layer = 0; layer < config.layer_count && !any_ctx_sums; ++layer) {
+        const auto p = "layers." + std::to_string(layer) + ".";
+        any_ctx_sums = needs_legacy_sums(weight(p + "self_attn.k_proj.weight")) ||
+                       needs_legacy_sums(weight(p + "self_attn.v_proj.weight"));
+      }
+      if (any_ctx_sums) {
+        const U64 ctx_rows = std::min<U64>(max_context, 1024ULL);
+        const U64 max_ctx_k =
+            std::max<U64>(h, U64(h) * U64(config.target_layer_ids.size()));
+        const U64 cs_bytes =
+            mul(ctx_rows, mul((max_ctx_k + 31ULL) / 32ULL, 4ULL));
+        auto cs_buf = std::make_unique<MetalBuffer>(
+            context.make_private_buffer(cs_bytes));
+        ctx_sums = Ref{cs_buf.get(), 0, cs_bytes};
+        buffers.push_back(std::move(cs_buf));
       }
     }
     const auto install_icb = [&](Profile &installed) {
@@ -1069,8 +1102,9 @@ public:
           gather, 2, words({capacity, feature_width, 0, feature_ring_rows}), 0,
           2);
     }
-    linear(e, "fc.weight", get("context_input"), get("context_raw"), h,
-           feature_width);
+    const Ref eff_ctx_sums = ctx_sums.buffer ? ctx_sums : get("sums");
+    linear_with_sums(e, "fc.weight", get("context_input"), get("context_raw"),
+                     h, feature_width, eff_ctx_sums);
     norm(e, "hidden_norm.weight", get("context_raw"), get("context_norm"));
     const U32 ctx_buf_rows = std::min(max_context, 1024U);
     const U64 ctx_kv_slice_bytes = mul(mul(ctx_buf_rows, kv), 2ULL);
@@ -1119,10 +1153,12 @@ public:
                          word(config.rope_theta), 0}),
                   0, 3);
       } else {
-        linear(e, prefix + "self_attn.k_proj.weight", get("context_norm"),
-               ctx_k_fallback, kv, h);
-        linear(e, prefix + "self_attn.v_proj.weight", get("context_norm"),
-               ctx_v_fallback, kv, h);
+        linear_with_sums(e, prefix + "self_attn.k_proj.weight",
+                         get("context_norm"), ctx_k_fallback, kv, h,
+                         eff_ctx_sums);
+        linear_with_sums(e, prefix + "self_attn.v_proj.weight",
+                         get("context_norm"), ctx_v_fallback, kv, h,
+                         eff_ctx_sums);
         rope(e, ctx_k_fallback, prefix + "self_attn.k_norm.weight",
              config.key_value_heads);
         auto &append = e.emit("dflash_forward", "omlx_m5_draft_cache_append",
@@ -2368,6 +2404,7 @@ public:
   std::shared_ptr<AffineNaxCache> affine_nax_draft_cache;
   Ref affine_nax_xs;
   Ref fwht_rot_scratch;
+  Ref ctx_sums;
   std::shared_ptr<DFlashSpinQuantR1Cache> spinquant_r1_cache;
 };
 std::atomic<U64> DFlashForward::Impl::next_owner_id_{1ULL};

@@ -342,7 +342,7 @@ int main(int argc, char **argv) {
     load.max_concurrency=o.max_concurrency;
     load.lora_adapter = o.lora_adapter;
     load.lora_mode = o.lora_mode;
-    if(o.spec_backend=="dflash2") {
+    if(o.spec_backend=="dflash2" || o.spec_backend=="dflash") {
       load.draft_dir=o.draft_config.parent_path().string();
       load.speculative={.backend=SpeculativeBackend::dflash2,.draft_tokens=std::uint32_t(o.draft_tokens)};
     }

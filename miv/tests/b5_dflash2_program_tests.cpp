@@ -261,6 +261,63 @@ void check_fixture(const std::filesystem::path &artifact_path,
   }
 }
 
+void check_qwen38_flash_next_dflash2_config() {
+  // Verify exact incoai/Qwen3.8-Flash-Next-DFlash2 geometry where
+  // num_attention_heads(32) * head_dim(128) = 4096 > hidden_size(2560),
+  // intermediate_size=7680, vocab_size=248320, target_layer_ids=[5,15,25,35,45].
+  const auto tmp_cfg =
+      std::filesystem::temp_directory_path() /
+      ("qwen38_flash_next_dflash2_cfg_" +
+       std::to_string(reinterpret_cast<std::uintptr_t>(&tmp_cfg)) + ".json");
+  {
+    std::ofstream out(tmp_cfg);
+    out << R"({
+      "architectures": ["DFlash2DraftModel"],
+      "dflash_config": {
+        "block_size": 8,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "mask_token_id": 248077,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+        "target_layer_ids": [5, 15, 25, 35, 45]
+      },
+      "head_dim": 128,
+      "hidden_size": 2560,
+      "intermediate_size": 7680,
+      "is_causal": false,
+      "layer_types": [
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention"
+      ],
+      "max_position_embeddings": 262144,
+      "model_type": "qwen3",
+      "num_attention_heads": 32,
+      "num_hidden_layers": 5,
+      "num_key_value_heads": 8,
+      "num_target_layers": 48,
+      "rms_norm_eps": 1e-06,
+      "rope_parameters": {"rope_theta": 10000, "rope_type": "default"},
+      "sliding_window": 2048,
+      "vocab_size": 248320
+    })";
+  }
+  const auto cfg = omlx::m5::load_dflash2_model_config(tmp_cfg);
+  std::filesystem::remove(tmp_cfg);
+  expect(cfg.hidden_size == 2560U && cfg.intermediate_size == 7680U &&
+             cfg.query_heads == 32U && cfg.key_value_heads == 8U &&
+             cfg.head_dim == 128U && cfg.vocabulary_size == 248320U &&
+             cfg.sliding_window == 2048U && cfg.block_size == 8U &&
+             cfg.conv_group_size == 16U && cfg.selector_rank == 256U &&
+             cfg.selector_top_k == 16U && cfg.mask_token_id == 248077U &&
+             cfg.target_layer_ids ==
+                 std::vector<std::uint32_t>{5U, 15U, 25U, 35U, 45U},
+         "Qwen3.8-Flash-Next-DFlash2 config parsing mismatch");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -272,6 +329,7 @@ int main(int argc, char **argv) {
     }
     check_fixture(argv[1], argv[2], argv[3]);
     check_real_companion(argv[4], argv[5]);
+    check_qwen38_flash_next_dflash2_config();
     std::cout << "B5 true DFlash2 Program tests passed\n";
     return 0;
   } catch (const std::exception &error) {
