@@ -33,6 +33,7 @@ struct PreparedPromptPlan {
   std::string session_id;              // Explicit or derived session affinity ID
   std::shared_ptr<const std::vector<std::int32_t>> prompt_tokens;
   std::vector<PrefixCheckpointTarget> checkpoint_targets; // Strictly ascending & deduplicated
+  std::size_t pregen_history_token_offset = 0; // Exact pre-generation history boundary (survives SharedPinned merge)
   bool prompt_opens_think = false;
 };
 
@@ -157,6 +158,7 @@ private:
 
   struct L3Entry {
     L1Key key;
+    L1Key canonical_key;
     AssistantTurnTokenRecord record;
   };
 
@@ -175,6 +177,8 @@ private:
 
   std::list<L3Entry> l3_lru_;
   std::unordered_map<L1Key, std::list<L3Entry>::iterator, L1KeyHash> l3_index_;
+  std::unordered_map<L1Key, std::list<L3Entry>::iterator, L1KeyHash>
+      l3_canonical_index_;
 
   std::atomic<std::uint64_t> l1_hits_{0};
   std::atomic<std::uint64_t> l2_hits_{0};
