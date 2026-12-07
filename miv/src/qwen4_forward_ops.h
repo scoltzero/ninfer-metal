@@ -707,8 +707,9 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       return;
     }
     // Pulled-forward P5c: 1-dispatch weight-reusing bt_t512.
-    // Flash-Next (H=2560, R=320) supports MAX_ROWS=8; isolated H=2048, R=256 supports MAX_ROWS=6.
-    const U32 all_bt_max_rows = (h == 2048U && rank == 256U) ? 6u : 8u;
+    // [MODEL:Qwen4-35B-A3B] Lift H=2048, R=256 bt_t512 cap from 6 to 8 rows so DFlash2 K=7 verify (M=8) stays on 1-dispatch bt_t512 (-162 dispatches/verify).
+    const U32 all_bt_max_rows =
+        (h == 2048U && rank == 256U) ? (config.is_qwen4_exp ? 8u : 6u) : 8u;
     const U32 all_bt_tgs =
         (t >= 2u && t <= all_bt_max_rows &&
          (!deferred || hc_src.buffer != hc_dst.buffer) &&
@@ -841,7 +842,54 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       use_w4a8 && !(fused_hc && !any_mivfp4) && (h % 64U) == 0U &&
       !has_bypass_lora(down) && can_w4a8_weight(down, rank, w) &&
       a8_sa.buffer != nullptr && a8_ra.buffer != nullptr;
-  if (fuse_gn_a8) {
+  // [MODEL:Qwen4-35B-A3B] Fuse prefill [write_]group_norm_a8_g64 + 4-row Q8 hc_inject in 1 register-resident pass (-10 GiB DRAM/4K tok, -80 dispatches/chunk).
+  const bool fuse_gn_inj_a8_h2048 =
+      config.is_qwen4_exp && fuse_gn_a8 && h == 2048U && rank == 256U &&
+      streams == 4U &&
+      !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_HC_GN_INJ_FUSE") &&
+      has_optional_kernel(
+          "qwen_forward",
+          deferred ? "qwen4_hc_write_group_norm_inject_a8_g64_h2048_r256"
+                   : "qwen4_hc_group_norm_inject_a8_g64_h2048_r256") &&
+      (!injection ||
+       (!has_bypass_lora(*injection) && q8_eligible(*injection) &&
+        injection->in_features == w && injection->row_count == streams &&
+        eff_k(*injection) == w));
+  bool inj_already_computed = false;
+  if (fuse_gn_inj_a8_h2048) {
+    const auto &inj_v = injection ? *injection : down;
+    const U32 mp = detail::forward::w4a8_nax_mp(t);
+    const U32 gn_flags =
+        (down.has_fwht64() ? 1u : 0u) |
+        ((injection && is_hc_nax_v2(*injection)) ? 2u : 0u) |
+        (injection ? 4u : 0u);
+    if (deferred) {
+      auto &gn = e.emit(
+          "qwen_forward",
+          "qwen4_hc_write_group_norm_inject_a8_g64_h2048_r256",
+          {.width = 32, .height = 16, .depth = mp},
+          {.width = 32, .height = 16},
+          {hc_in_ref, delta, hc_inject, direct(nw, w), hc_code(inj_v),
+           hc_scale(inj_v), hc_bias(inj_v), hc_normed, a8_qa, a8_sa, a8_ra});
+      e.dynamic(gn, 11,
+                words({t, mp, word(float(config.rms_norm_eps)), gn_flags}),
+                tok_w0);
+    } else {
+      auto &gn = e.emit(
+          "qwen_forward",
+          "qwen4_hc_group_norm_inject_a8_g64_h2048_r256",
+          {.width = 32, .height = 16, .depth = mp},
+          {.width = 32, .height = 16},
+          {hc_in_ref, hc_inject.buffer ? hc_inject : zero, direct(nw, w),
+           hc_code(inj_v), hc_scale(inj_v), hc_bias(inj_v), hc_normed, a8_qa,
+           a8_sa, a8_ra});
+      e.dynamic(gn, 10,
+                words({t, mp, word(float(config.rms_norm_eps)), gn_flags}),
+                tok_w0);
+    }
+    e.set_a8_quant(make_a8_key(e, hc_normed, w, explicit_t, down.has_fwht64()));
+    inj_already_computed = (injection != nullptr);
+  } else if (fuse_gn_a8) {
     detail::forward::emit_qwen4_group_norm_a8_g64(
         e, deferred, hc_in_ref, delta, hc_inject, direct(nw, w), hc_normed,
         a8_qa, a8_sa, a8_ra, h, streams, float(config.rms_norm_eps),
@@ -903,7 +951,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       linear(e, down, hc_normed, hc_down, rank, w, explicit_t);
     }
   }
-  if (injection) {
+  if (injection && !inj_already_computed) {
     if (use_w4a8 && !has_bypass_lora(*injection) &&
         down.has_fwht64() == injection->has_fwht64() &&
         try_linear_w4a8_base(e, *injection, hc_normed, hc_inject, streams, w,

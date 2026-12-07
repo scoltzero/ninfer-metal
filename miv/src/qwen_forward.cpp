@@ -1301,7 +1301,10 @@ public:
          a8_qa.buffer != nullptr &&
          w4a8_nax_runtime_eligible(context, libraries));
     w4a8_min_tokens_ = w4a8_nax_min_tokens();
-    w4a8_down_proj_ = w4a8_down_proj_enabled();
+    // [MODEL:Qwen4-35B-A3B] Enable W4A8 MoE/MLP down_proj by default on Qwen4-35B-A3B (validated 4K/32K PPL lossless); Flash-Next and 27B keep default OFF.
+    const bool q4_35b_w4a8_down_default =
+        config.is_qwen4_exp && h == 2048U && config.num_experts == 256;
+    w4a8_down_proj_ = w4a8_down_proj_enabled(q4_35b_w4a8_down_default);
 
     if (mxfp4_nax_runtime_eligible(context, libraries) &&
         (linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
@@ -10275,6 +10278,11 @@ public:
       key += ".plm1.w4m" + std::to_string(w4a8_min_tokens_);
       if (w4a8_down_proj_) {
         key += ".w4dp1";
+      }
+      // [MODEL:Qwen4-35B-A3B] Reflect HC group_norm+inject A8 fusion disable flag in execution identity.
+      if (config.is_qwen4_exp && h == 2048U && config.num_experts == 256 &&
+          detail::forward::env_flag_enabled("OMLX_M5_DISABLE_HC_GN_INJ_FUSE")) {
+        key += ".hcgni0";
       }
     }
     if (w4a4_nax_enabled_) {

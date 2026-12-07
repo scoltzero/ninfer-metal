@@ -30,12 +30,19 @@ inline constexpr U32 kW4A8DefaultMinTokens = 48U;
   return kW4A8DefaultMinTokens;
 }
 
-[[nodiscard]] inline bool w4a8_down_proj_enabled() noexcept {
-  if (const char *env = std::getenv("OMLX_M5_W4A8_DOWN_PROJ");
-      env != nullptr && std::string_view(env) == "1") {
-    return true;
+// [MODEL:Qwen4-35B-A3B] Support model-gated default_on while honoring explicit OMLX_M5_W4A8_DOWN_PROJ=0|1 overrides.
+[[nodiscard]] inline bool w4a8_down_proj_enabled(bool default_on = false) noexcept {
+  if (const char *env = std::getenv("OMLX_M5_W4A8_DOWN_PROJ")) {
+    const std::string_view sv(env);
+    if (sv == "0" || sv == "false" || sv == "FALSE" || sv == "off" ||
+        sv == "OFF") {
+      return false;
+    }
+    if (sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON") {
+      return true;
+    }
   }
-  return false;
+  return default_on;
 }
 
 // Opt-in Apple10 native `int8_t x int4b_format` q4 channel (paired with q5/q6/q8 i8xi8 dual-channel).
