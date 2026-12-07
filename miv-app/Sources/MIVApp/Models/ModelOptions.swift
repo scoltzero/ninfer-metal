@@ -923,6 +923,390 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
     }
 }
 
+/// Explicit model family table for per-model static presets (zero dynamic context arithmetic).
+enum MIVPresetModelFamily: String, CaseIterable, Equatable, Sendable {
+    case qwen4_35b_a3b
+    case qwen38_flash_next
+    case qwen38_27b
+    case generic
+
+    static func detect(modelID: String, directory: String = "") -> Self {
+        let dirBase = URL(fileURLWithPath: directory).lastPathComponent
+        let probe = (modelID + " " + dirBase).lowercased()
+        if probe.contains("qwen4-35b") || probe.contains("qwen4_35b") {
+            return .qwen4_35b_a3b
+        }
+        if probe.contains("flash-next") || probe.contains("flash_next") {
+            return .qwen38_flash_next
+        }
+        if probe.contains("qwen3.8-27b") || probe.contains("qwen3_8-27b") || probe.contains("qwen3.8_27b") {
+            return .qwen38_27b
+        }
+        return .generic
+    }
+}
+
+/// Static, explicit built-in preset descriptor scoped to a `MIVPresetModelFamily`.
+struct MIVBuiltInPreset: Identifiable, Equatable, Sendable {
+    let id: String
+    let chipTitle: String
+    let subtitle: String
+    let staticEngine: [String: String]
+    let clearsConcurrency: Bool
+
+    init(id: String,
+         chipTitle: String,
+         subtitle: String,
+         staticEngine: [String: String],
+         clearsConcurrency: Bool = false) {
+        self.id = id
+        self.chipTitle = chipTitle
+        self.subtitle = subtitle
+        self.staticEngine = staticEngine
+        self.clearsConcurrency = clearsConcurrency
+    }
+
+    func apply(to engine: inout [String: String],
+               inherited: [String: String] = [:],
+               preferredDraftDir: String? = nil) {
+        clearPresetTransientKVRopeKeys(in: &engine)
+        if clearsConcurrency {
+            engine.removeValue(forKey: "max_concurrency")
+        }
+        let targetSpec = staticEngine[MIVSpecBackend.key]
+        if targetSpec != MIVSpecBackend.dflash2.rawValue {
+            engine.removeValue(forKey: "draft_dir")
+            engine.removeValue(forKey: "draft_artifact")
+        }
+        if targetSpec != MIVSpecBackend.mtp.rawValue {
+            engine.removeValue(forKey: "mtp_artifact")
+        }
+        if targetSpec == MIVSpecBackend.none.rawValue {
+            engine.removeValue(forKey: "draft_tokens")
+        }
+        for (k, v) in staticEngine {
+            engine[k] = v
+        }
+        if targetSpec == MIVSpecBackend.dflash2.rawValue {
+            let hasDraftDir = !(engine["draft_dir"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                || !(inherited["draft_dir"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let hasDraftArtifact = !(engine["draft_artifact"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                || !(inherited["draft_artifact"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if !hasDraftDir && !hasDraftArtifact, let preferredDraftDir, !preferredDraftDir.isEmpty {
+                engine["draft_dir"] = preferredDraftDir
+            }
+        }
+    }
+
+    func previewEngine(preferredDraftDir: String? = nil) -> [String: String] {
+        var eng: [String: String] = [:]
+        apply(to: &eng, inherited: [:], preferredDraftDir: preferredDraftDir)
+        return eng
+    }
+
+    static func presets(for family: MIVPresetModelFamily,
+                        preferredDraftDir: String? = nil,
+                        hasEmbeddedMTP: Bool = false) -> [MIVBuiltInPreset] {
+        let baseFullSpeedPrefill: [String: String] = [
+            "prefill_linear_mode": "w4a8",
+            "prefill_attention_mode": "sage2",
+            "prefill_sparse_minference": "true",
+            MIVANEMode.key: MIVANEMode.off.rawValue
+        ]
+        func merged(_ dicts: [String: String]...) -> [String: String] {
+            var out: [String: String] = [:]
+            for d in dicts {
+                for (k, v) in d { out[k] = v }
+            }
+            return out
+        }
+
+        switch family {
+        case .qwen4_35b_a3b:
+            let common1M: [String: String] = [
+                "max_context": "1048576",
+                "kv_dtype": "affine4_g128",
+                MIVRopeScalingMode.key: MIVRopeScalingMode.off.rawValue,
+                "rope_yarn_factor": "0",
+                "ple_residency": "auto"
+            ]
+            return [
+                MIVBuiltInPreset(
+                    id: "qwen4_35b_dflash2_1m",
+                    chipTitle: "全速 DFlash2 (原生 1M)",
+                    subtitle: "原生 1M 上下文 · DFlash2 (D=7) · Affine4 KV · GPU 全速预填。提示：单槽 1M KV 仅约 5.5 GiB；多模型同驻可在「MIV 核心」将 Engram 切为 SSD 按需读取。",
+                    staticEngine: merged(common1M, baseFullSpeedPrefill, [
+                        MIVKVAccelMode.key: MIVKVAccelMode.off.rawValue,
+                        MIVSpecBackend.key: MIVSpecBackend.dflash2.rawValue,
+                        "draft_tokens": "7"
+                    ])
+                ),
+                MIVBuiltInPreset(
+                    id: "qwen4_35b_mtp_1m",
+                    chipTitle: "全速 MTP (原生 1M)",
+                    subtitle: "原生 1M 上下文 · 内置 MTP 自适应深度（免外部草稿模型）· Affine4 KV · GPU 全速预填。",
+                    staticEngine: merged(common1M, baseFullSpeedPrefill, [
+                        MIVKVAccelMode.key: MIVKVAccelMode.off.rawValue,
+                        MIVSpecBackend.key: MIVSpecBackend.mtp.rawValue,
+                        "draft_tokens": "0"
+                    ])
+                ),
+                MIVBuiltInPreset(
+                    id: "qwen4_35b_dflash2_1m_kvmem",
+                    chipTitle: "全速 DFlash2 + KVMem (原生 1M)",
+                    subtitle: "原生 1M · DFlash2 (D=7) + KVMem 32 GiB NVMe 会话冷归档（默认不开 ActKV，保持 100% 原生 QSA 精度）。提示：≤96 GiB 小内存机器可在「KV 加速」手动切换为 KVMem + ActKV-Lite。",
+                    staticEngine: merged(common1M, baseFullSpeedPrefill, [
+                        MIVKVAccelMode.key: MIVKVAccelMode.kvmem.rawValue,
+                        "rolling_prefix_cache": "true",
+                        "kvmem_disk_gb": "32",
+                        MIVSpecBackend.key: MIVSpecBackend.dflash2.rawValue,
+                        "draft_tokens": "7"
+                    ])
+                )
+            ]
+
+        case .qwen38_flash_next:
+            let common256K: [String: String] = [
+                "max_context": "262144",
+                "kv_dtype": "affine4_g128",
+                MIVKVAccelMode.key: MIVKVAccelMode.off.rawValue,
+                MIVRopeScalingMode.key: MIVRopeScalingMode.off.rawValue,
+                "rope_yarn_factor": "0",
+                "ple_residency": "auto"
+            ]
+            return [
+                MIVBuiltInPreset(
+                    id: "flash_next_dflash2_256k",
+                    chipTitle: "全速 DFlash2 (256K)",
+                    subtitle: "原生 256K · DFlash2 (D=7) · GPU 全速预填。提示：权重约 109 GiB，≤128 GiB 或多模型同驻建议将 Engram 设为 SSD 按需读取。",
+                    staticEngine: merged(common256K, baseFullSpeedPrefill, [
+                        MIVSpecBackend.key: MIVSpecBackend.dflash2.rawValue,
+                        "draft_tokens": "7"
+                    ]),
+                    clearsConcurrency: true
+                ),
+                MIVBuiltInPreset(
+                    id: "flash_next_mtp_256k",
+                    chipTitle: "全速 MTP (256K)",
+                    subtitle: "原生 256K · 内置 MTP 自适应深度 · GPU 全速预填。",
+                    staticEngine: merged(common256K, baseFullSpeedPrefill, [
+                        MIVSpecBackend.key: MIVSpecBackend.mtp.rawValue,
+                        "draft_tokens": "0"
+                    ]),
+                    clearsConcurrency: true
+                ),
+                MIVBuiltInPreset(
+                    id: "flash_next_dflash2_1m_kvmem",
+                    chipTitle: "1M 扩展 DFlash2 + KVMem",
+                    subtitle: "Dynamic YaRN 自动分档扩至 1M（≤256K 1x / ≤512K 2x / ≤1M 4x）· 并发收敛为 2 防顶满 UMA · DFlash2 + KVMem 32 GiB 冷归档。提示：内存吃紧可手动改为 KVMem + ActKV-Lite 并将 Engram 设为 SSD。",
+                    staticEngine: merged(baseFullSpeedPrefill, [
+                        "max_context": "1048576",
+                        "max_concurrency": "2",
+                        "kv_dtype": "affine4_g128",
+                        MIVRopeScalingMode.key: MIVRopeScalingMode.dynamicYarn.rawValue,
+                        "rope_yarn_factor": "0",
+                        MIVKVAccelMode.key: MIVKVAccelMode.kvmem.rawValue,
+                        "rolling_prefix_cache": "true",
+                        "kvmem_disk_gb": "32",
+                        "ple_residency": "auto",
+                        MIVSpecBackend.key: MIVSpecBackend.dflash2.rawValue,
+                        "draft_tokens": "7"
+                    ])
+                )
+            ]
+
+        case .qwen38_27b, .generic:
+            let hasCompanionDraft = !(preferredDraftDir?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let longSpec: [String: String]
+            if hasCompanionDraft || !hasEmbeddedMTP {
+                longSpec = [
+                    MIVSpecBackend.key: MIVSpecBackend.dflash2.rawValue,
+                    "draft_tokens": "7"
+                ]
+            } else {
+                longSpec = [
+                    MIVSpecBackend.key: MIVSpecBackend.mtp.rawValue,
+                    "draft_tokens": "0"
+                ]
+            }
+            let prefix = family == .qwen38_27b ? "qwen38_27b" : "generic"
+            let longTitle = (longSpec[MIVSpecBackend.key] == MIVSpecBackend.mtp.rawValue)
+                ? "1M 扩展 MTP + KVMem"
+                : "1M 扩展 DFlash2 + KVMem"
+            return [
+                MIVBuiltInPreset(
+                    id: "\(prefix)_dflash2_256k",
+                    chipTitle: "全速 DFlash2 (256K)",
+                    subtitle: "原生 256K · DFlash2 (D=7) · Affine4 KV · GPU 全速预填。",
+                    staticEngine: merged(baseFullSpeedPrefill, [
+                        "max_context": "262144",
+                        "kv_dtype": "affine4_g128",
+                        MIVKVAccelMode.key: MIVKVAccelMode.off.rawValue,
+                        MIVRopeScalingMode.key: MIVRopeScalingMode.off.rawValue,
+                        "rope_yarn_factor": "0",
+                        MIVSpecBackend.key: MIVSpecBackend.dflash2.rawValue,
+                        "draft_tokens": "7"
+                    ])
+                ),
+                MIVBuiltInPreset(
+                    id: "\(prefix)_mtp_256k",
+                    chipTitle: "全速 MTP (256K)",
+                    subtitle: "原生 256K · 内置 MTP 自适应深度 · Affine4 KV · GPU 全速预填。",
+                    staticEngine: merged(baseFullSpeedPrefill, [
+                        "max_context": "262144",
+                        "kv_dtype": "affine4_g128",
+                        MIVKVAccelMode.key: MIVKVAccelMode.off.rawValue,
+                        MIVRopeScalingMode.key: MIVRopeScalingMode.off.rawValue,
+                        "rope_yarn_factor": "0",
+                        MIVSpecBackend.key: MIVSpecBackend.mtp.rawValue,
+                        "draft_tokens": "0"
+                    ])
+                ),
+                MIVBuiltInPreset(
+                    id: "\(prefix)_1m_kvmem",
+                    chipTitle: longTitle,
+                    subtitle: "Dynamic YaRN 自动分档扩至 1M + KVMem 32 GiB NVMe 冷归档（默认不开 ActKV）。提示：小内存机器或需降低超长稠密上下文解码带宽时，可在「KV 加速」手动切换为 KVMem + ActKV-Lite。",
+                    staticEngine: merged(baseFullSpeedPrefill, longSpec, [
+                        "max_context": "1048576",
+                        "kv_dtype": "affine4_g128",
+                        MIVRopeScalingMode.key: MIVRopeScalingMode.dynamicYarn.rawValue,
+                        "rope_yarn_factor": "0",
+                        MIVKVAccelMode.key: MIVKVAccelMode.kvmem.rawValue,
+                        "rolling_prefix_cache": "true",
+                        "kvmem_disk_gb": "32"
+                    ])
+                ),
+                MIVBuiltInPreset(
+                    id: "\(prefix)_strict_bf16",
+                    chipTitle: "严格原生无损 (BF16)",
+                    subtitle: "BF16 KV + BF16 精确预填，关闭投机、YaRN、KV 加速与稀疏，用于精度基线对拍。",
+                    staticEngine: [
+                        "max_context": "262144",
+                        MIVSpecBackend.key: MIVSpecBackend.none.rawValue,
+                        "kv_dtype": "bf16",
+                        MIVKVAccelMode.key: MIVKVAccelMode.off.rawValue,
+                        MIVRopeScalingMode.key: MIVRopeScalingMode.off.rawValue,
+                        "rope_yarn_factor": "0",
+                        "prefill_linear_mode": "bf16",
+                        "prefill_attention_mode": "exact_nax",
+                        "prefill_sparse_minference": "false",
+                        MIVANEMode.key: MIVANEMode.off.rawValue
+                    ]
+                )
+            ]
+        }
+    }
+
+    static func lookup(id: String,
+                       family: MIVPresetModelFamily,
+                       preferredDraftDir: String? = nil,
+                       hasEmbeddedMTP: Bool = false) -> MIVBuiltInPreset? {
+        let current = presets(for: family, preferredDraftDir: preferredDraftDir, hasEmbeddedMTP: hasEmbeddedMTP)
+        if let hit = current.first(where: { $0.id == id }) {
+            return hit
+        }
+        for other in MIVPresetModelFamily.allCases where other != family {
+            if let hit = presets(for: other, preferredDraftDir: preferredDraftDir, hasEmbeddedMTP: hasEmbeddedMTP)
+                .first(where: { $0.id == id }) {
+                return hit
+            }
+        }
+        return nil
+    }
+}
+
+/// Static per-model context quick buttons shown in the KV & Prefill Acceleration subpage.
+struct MIVModelContextQuickOption: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let maxContext: Int
+    let ropeMode: MIVRopeScalingMode
+    let kvMode: MIVKVAccelMode
+
+    func apply(to engine: inout [String: String]) {
+        clearPresetTransientKVRopeKeys(in: &engine)
+        engine["max_context"] = String(maxContext)
+        engine[MIVRopeScalingMode.key] = ropeMode.rawValue
+        engine["rope_yarn_factor"] = "0"
+        engine[MIVKVAccelMode.key] = kvMode.rawValue
+        if kvMode == .kvmem {
+            engine["rolling_prefix_cache"] = "true"
+            engine["kvmem_disk_gb"] = "32"
+        }
+    }
+
+    static func options(for family: MIVPresetModelFamily) -> [MIVModelContextQuickOption] {
+        switch family {
+        case .qwen4_35b_a3b:
+            return [
+                MIVModelContextQuickOption(
+                    id: "q4_35b_native_1m",
+                    title: "原生 1M 无损",
+                    subtitle: "上下文 1,048,576 · 关闭 YaRN 与 KV 加速，保持 100% 原生无损精度。",
+                    maxContext: 1_048_576,
+                    ropeMode: .off,
+                    kvMode: .off
+                ),
+                MIVModelContextQuickOption(
+                    id: "q4_35b_native_1m_kvmem",
+                    title: "原生 1M + KVMem",
+                    subtitle: "上下文 1,048,576 · 关闭 YaRN · 开启 KVMem 32 GiB NVMe 会话冷归档（小内存可手动改为 KVMem + ActKV-Lite）。",
+                    maxContext: 1_048_576,
+                    ropeMode: .off,
+                    kvMode: .kvmem
+                )
+            ]
+        case .qwen38_flash_next:
+            return [
+                MIVModelContextQuickOption(
+                    id: "fn_native_256k",
+                    title: "256K 原生无损",
+                    subtitle: "上下文 262,144 · 关闭 YaRN 与 KV 加速，保持 100% 原生无损精度。",
+                    maxContext: 262_144,
+                    ropeMode: .off,
+                    kvMode: .off
+                ),
+                MIVModelContextQuickOption(
+                    id: "fn_yarn_1m_kvmem",
+                    title: "1M 动态扩展 + KVMem",
+                    subtitle: "上下文 1,048,576 · Dynamic YaRN 自动分档 + KVMem 32 GiB NVMe 冷归档（小内存可手动改为 KVMem + ActKV-Lite）。",
+                    maxContext: 1_048_576,
+                    ropeMode: .dynamicYarn,
+                    kvMode: .kvmem
+                )
+            ]
+        case .qwen38_27b, .generic:
+            return [
+                MIVModelContextQuickOption(
+                    id: "gen_native_256k",
+                    title: "256K 原生无损",
+                    subtitle: "上下文 262,144 · 关闭 YaRN 与 KV 加速，保持 100% 原生无损精度。",
+                    maxContext: 262_144,
+                    ropeMode: .off,
+                    kvMode: .off
+                ),
+                MIVModelContextQuickOption(
+                    id: "gen_yarn_512k",
+                    title: "512K 动态扩展",
+                    subtitle: "上下文 524,288 · Dynamic YaRN（≤256K 自动 1.0x 无损）。",
+                    maxContext: 524_288,
+                    ropeMode: .dynamicYarn,
+                    kvMode: .off
+                ),
+                MIVModelContextQuickOption(
+                    id: "gen_yarn_1m_kvmem",
+                    title: "1M 动态扩展 + KVMem",
+                    subtitle: "上下文 1,048,576 · Dynamic YaRN 自动分档 + KVMem 32 GiB NVMe 冷归档（小内存可手动改为 KVMem + ActKV-Lite）。",
+                    maxContext: 1_048_576,
+                    ropeMode: .dynamicYarn,
+                    kvMode: .kvmem
+                )
+            ]
+        }
+    }
+}
+
 enum MIVProfileScope: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
     case preset
     case model

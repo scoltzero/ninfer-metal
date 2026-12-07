@@ -739,8 +739,20 @@ struct MIVProfilesSubpage: View {
     @State private var saveAsName = ""
     @State private var showingRefreshNotImpl = false
 
+    private var modelFamily: MIVPresetModelFamily {
+        MIVPresetModelFamily.detect(modelID: draft.apiID, directory: draft.directory)
+    }
+
+    private var builtInPresets: [MIVBuiltInPreset] {
+        MIVBuiltInPreset.presets(
+            for: modelFamily,
+            preferredDraftDir: preferredCompanionDraftDir,
+            hasEmbeddedMTP: hasEmbeddedMTP
+        )
+    }
+
     private var presetItems: [MIVProfileChipItem] {
-        MIVModelPreset.allCases.map { MIVProfileChipItem(id: $0.rawValue, title: $0.chipTitle) }
+        builtInPresets.map { MIVProfileChipItem(id: $0.id, title: $0.chipTitle) }
     }
 
     private var modelItems: [MIVProfileChipItem] {
@@ -784,8 +796,13 @@ struct MIVProfilesSubpage: View {
                 previewID: preview?.scope == .preset ? preview?.id : nil,
                 canSaveCurrent: false,
                 onSelect: { id in
-                    if let p = MIVModelPreset(rawValue: id) {
+                    if let p = MIVBuiltInPreset.lookup(id: id,
+                                                       family: modelFamily,
+                                                       preferredDraftDir: preferredCompanionDraftDir,
+                                                       hasEmbeddedMTP: hasEmbeddedMTP) {
                         togglePreview(MIVActiveProfileRef(scope: .preset, id: id, name: p.chipTitle))
+                    } else if let legacy = MIVModelPreset(rawValue: id) {
+                        togglePreview(MIVActiveProfileRef(scope: .preset, id: id, name: legacy.chipTitle))
                     }
                 },
                 onSaveCurrent: {},
@@ -961,17 +978,32 @@ struct MIVProfilesSubpage: View {
     private func applyRef(_ ref: MIVActiveProfileRef) {
         switch ref.scope {
         case .preset:
-            guard let preset = MIVModelPreset(rawValue: ref.id) else { return }
-            preset.apply(to: &draft.engine,
-                         inherited: inheritedEngine,
-                         preferredDraftDir: preferredCompanionDraftDir,
-                         nativeContextTokens: nativeContextTokens,
-                         hasEmbeddedMTP: hasEmbeddedMTP)
-            draft.activeProfile = MIVActiveProfileRef(scope: .preset, id: preset.rawValue, name: preset.chipTitle)
-            onPersistModel()
-            onMessage(String(format: String(localized: "settings.miv.kv_accel.preset.applied_msg",
-                                            defaultValue: "已填入「%@」预设，保存并重新加载模型后生效。"),
-                             preset.chipTitle))
+            if let preset = MIVBuiltInPreset.lookup(id: ref.id,
+                                                    family: modelFamily,
+                                                    preferredDraftDir: preferredCompanionDraftDir,
+                                                    hasEmbeddedMTP: hasEmbeddedMTP) {
+                preset.apply(to: &draft.engine,
+                             inherited: inheritedEngine,
+                             preferredDraftDir: preferredCompanionDraftDir)
+                draft.activeProfile = MIVActiveProfileRef(scope: .preset, id: preset.id, name: preset.chipTitle)
+                onPersistModel()
+                onMessage(String(format: String(localized: "settings.miv.kv_accel.preset.applied_msg",
+                                                defaultValue: "已填入「%@」预设，保存并重新加载模型后生效。"),
+                                 preset.chipTitle))
+            } else if let legacy = MIVModelPreset(rawValue: ref.id) {
+                legacy.apply(to: &draft.engine,
+                             inherited: inheritedEngine,
+                             preferredDraftDir: preferredCompanionDraftDir,
+                             nativeContextTokens: nativeContextTokens,
+                             hasEmbeddedMTP: hasEmbeddedMTP)
+                draft.activeProfile = MIVActiveProfileRef(scope: .preset, id: legacy.rawValue, name: legacy.chipTitle)
+                onPersistModel()
+                onMessage(String(format: String(localized: "settings.miv.kv_accel.preset.applied_msg",
+                                                defaultValue: "已填入「%@」预设，保存并重新加载模型后生效。"),
+                                 legacy.chipTitle))
+            } else {
+                return
+            }
         case .model:
             guard let profile = draft.modelProfiles.first(where: { $0.id == ref.id }) else { return }
             profile.apply(to: &draft)
@@ -1081,13 +1113,22 @@ struct MIVProfilesSubpage: View {
     private func lookup(_ ref: MIVActiveProfileRef) -> (name: String, engine: [String: String], generation: [String: String], subtitle: String?) {
         switch ref.scope {
         case .preset:
-            if let preset = MIVModelPreset(rawValue: ref.id) {
+            if let preset = MIVBuiltInPreset.lookup(id: ref.id,
+                                                    family: modelFamily,
+                                                    preferredDraftDir: preferredCompanionDraftDir,
+                                                    hasEmbeddedMTP: hasEmbeddedMTP) {
                 return (preset.chipTitle,
-                        preset.previewEngine(preferredDraftDir: preferredCompanionDraftDir,
+                        preset.previewEngine(preferredDraftDir: preferredCompanionDraftDir),
+                        [:],
+                        preset.subtitle)
+            }
+            if let legacy = MIVModelPreset(rawValue: ref.id) {
+                return (legacy.chipTitle,
+                        legacy.previewEngine(preferredDraftDir: preferredCompanionDraftDir,
                                              nativeContextTokens: nativeContextTokens,
                                              hasEmbeddedMTP: hasEmbeddedMTP),
                         [:],
-                        preset.subtitle)
+                        legacy.subtitle)
             }
             return (ref.name, [:], [:], nil)
         case .model:

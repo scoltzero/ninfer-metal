@@ -1172,15 +1172,19 @@ public:
       return e != nullptr && std::string_view(e) == "1";
     }();
     // Qwen4's 1-layer MTP draft head has zero GDN layers and a single 2-KV-head
-    // QSA layer (2 KiB/tok BF16 = 64 MiB at 32K, 540 MiB at 270K, 1 GiB at 512K).
-    // Keep MTP KV in lossless BF16 up to 512K when device UMA or memory budget
-    // is >= 64 GiB (and up to 272K unconditionally when budget is unconstrained)
-    // so 270K (270,336) preserves full draft-to-trunk acceptance.
-    // [MODEL:Qwen4-35B-A3B] Keep Qwen4 1-layer MTP QSA KV in BF16 up to 512K on >=64 GiB UMA (270K acceptance)
+    // QSA layer (2 KiB/tok BF16 = 64 MiB at 32K, 540 MiB at 270K, 1 GiB at 512K,
+    // 2 GiB total / 1 GiB per plane at 1M). Keep MTP KV in lossless BF16 up to
+    // native 1M on >= 128 GiB UMA (512K on >= 64 GiB, 272K unconditionally).
+    // [MODEL:Qwen4-35B-A3B] Keep Qwen4 1-layer MTP QSA KV in BF16 up to native 1M on >=128 GiB UMA (512K on >=64 GiB)
+    const bool has_128g_uma =
+        capabilities.recommended_working_set_bytes >= (128ULL << 30) ||
+        options.memory_budget_bytes >= (128ULL << 30);
     const bool has_64g_uma =
+        has_128g_uma ||
         capabilities.recommended_working_set_bytes >= (64ULL << 30) ||
         options.memory_budget_bytes >= (64ULL << 30);
-    const U32 mtp_bf16_max_context = has_64g_uma ? 524288U : 278528U;
+    const U32 mtp_bf16_max_context =
+        has_128g_uma ? 1048576U : (has_64g_uma ? 524288U : 278528U);
     const KvStorageFormat mtp_kv_format =
         (config.is_qwen4_exp && max_context <= mtp_bf16_max_context &&
          (options.memory_budget_bytes == 0ULL ||

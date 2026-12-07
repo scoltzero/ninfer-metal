@@ -1238,4 +1238,101 @@ final class ModelLibraryTests: XCTestCase {
         let oqMeta = CoreService.inspectModelDirectory(oqDir, isInHFCache: false)
         XCTAssertEqual(oqMeta.weightFormat, "oQ4 (g64)")
     }
+
+    func testPerModelStaticBuiltInPresetsAndContextQuickOptions() throws {
+        // 1) Explicit model-family detection.
+        XCTAssertEqual(
+            MIVPresetModelFamily.detect(modelID: "Qwen4-35B-A3B-MIVFP4e", directory: "/models/Qwen4-35B-A3B-MIVFP4e"),
+            .qwen4_35b_a3b
+        )
+        XCTAssertEqual(
+            MIVPresetModelFamily.detect(modelID: "Qwen3.8-Flash-Next-MIVFP4e-P3", directory: "/models/Qwen3.8-Flash-Next-MIVFP4e-P3"),
+            .qwen38_flash_next
+        )
+        XCTAssertEqual(
+            MIVPresetModelFamily.detect(modelID: "Qwen3.8-27B-MIVFP4e", directory: "/models/Qwen3.8-27B-MIVFP4e"),
+            .qwen38_27b
+        )
+        XCTAssertEqual(
+            MIVPresetModelFamily.detect(modelID: "Other-Model", directory: "/models/Other-Model"),
+            .generic
+        )
+
+        // 2) Qwen4-35B-A3B: static 3 presets, all native 1M (rope=off), KVMem preset keeps ActKV OFF.
+        let q4Presets = MIVBuiltInPreset.presets(
+            for: .qwen4_35b_a3b,
+            preferredDraftDir: "/models/Qwen4-35B-A3B-Dflash2-MIVFP4",
+            hasEmbeddedMTP: true
+        )
+        XCTAssertEqual(q4Presets.map(\.id), [
+            "qwen4_35b_dflash2_1m",
+            "qwen4_35b_mtp_1m",
+            "qwen4_35b_dflash2_1m_kvmem"
+        ])
+        for preset in q4Presets {
+            var eng: [String: String] = ["actkv_budget_tokens": "32768"]
+            preset.apply(to: &eng, preferredDraftDir: "/models/Qwen4-35B-A3B-Dflash2-MIVFP4")
+            XCTAssertEqual(eng["max_context"], "1048576", preset.id)
+            XCTAssertEqual(eng["rope_scaling_mode"], "off", preset.id)
+            XCTAssertNil(eng["actkv_budget_tokens"], preset.id)
+            XCTAssertNil(MIVKVAccelValidation.detailedWarning(engine: eng), preset.id)
+            _ = try ModelField.typed(eng, fields: ModelField.engine)
+        }
+        var q4KvMem: [String: String] = [:]
+        q4Presets[2].apply(to: &q4KvMem, preferredDraftDir: "/models/Qwen4-35B-A3B-Dflash2-MIVFP4")
+        XCTAssertEqual(q4KvMem["kv_accel_mode"], "kvmem")
+        XCTAssertEqual(q4KvMem["rolling_prefix_cache"], "true")
+        XCTAssertEqual(q4KvMem["kvmem_disk_gb"], "32")
+        XCTAssertEqual(q4KvMem["spec_backend"], "dflash2")
+        XCTAssertEqual(q4KvMem["draft_dir"], "/models/Qwen4-35B-A3B-Dflash2-MIVFP4")
+        XCTAssertEqual(MIVModelContextQuickOption.options(for: .qwen4_35b_a3b).map(\.id), ["q4_35b_native_1m", "q4_35b_native_1m_kvmem"])
+
+        // 3) Qwen3.8-Flash-Next: static 3 presets (256K DFlash2, 256K MTP, 1M Dynamic YaRN + KVMem + concurrency=2).
+        let fnPresets = MIVBuiltInPreset.presets(
+            for: .qwen38_flash_next,
+            preferredDraftDir: "/models/Qwen3.8-Flash-Next-DFlash2-MIVFP4",
+            hasEmbeddedMTP: true
+        )
+        XCTAssertEqual(fnPresets.map(\.id), [
+            "flash_next_dflash2_256k",
+            "flash_next_mtp_256k",
+            "flash_next_dflash2_1m_kvmem"
+        ])
+        var fnEng: [String: String] = [:]
+        fnPresets[2].apply(to: &fnEng, preferredDraftDir: "/models/Qwen3.8-Flash-Next-DFlash2-MIVFP4")
+        XCTAssertEqual(fnEng["max_context"], "1048576")
+        XCTAssertEqual(fnEng["max_concurrency"], "2")
+        XCTAssertEqual(fnEng["rope_scaling_mode"], "dynamic_yarn")
+        XCTAssertEqual(fnEng["kv_accel_mode"], "kvmem")
+        XCTAssertNil(fnEng["actkv_budget_tokens"])
+        XCTAssertNil(MIVKVAccelValidation.detailedWarning(engine: fnEng))
+        _ = try ModelField.typed(fnEng, fields: ModelField.engine)
+        // Switching back to 256K clears max_concurrency="2" cleanly.
+        fnPresets[0].apply(to: &fnEng, preferredDraftDir: "/models/Qwen3.8-Flash-Next-DFlash2-MIVFP4")
+        XCTAssertEqual(fnEng["max_context"], "262144")
+        XCTAssertEqual(fnEng["rope_scaling_mode"], "off")
+        XCTAssertEqual(fnEng["kv_accel_mode"], "off")
+        XCTAssertNil(fnEng["max_concurrency"])
+
+        // 4) Qwen3.8-27B: static 4 presets, 1M uses KVMem + Dynamic YaRN + DFlash2 when draft exists.
+        let q27Presets = MIVBuiltInPreset.presets(
+            for: .qwen38_27b,
+            preferredDraftDir: "/models/Qwen3.8-27B-DFlash2-MIVFP4",
+            hasEmbeddedMTP: true
+        )
+        XCTAssertEqual(q27Presets.map(\.id), [
+            "qwen38_27b_dflash2_256k",
+            "qwen38_27b_mtp_256k",
+            "qwen38_27b_1m_kvmem",
+            "qwen38_27b_strict_bf16"
+        ])
+        var q27Long: [String: String] = [:]
+        q27Presets[2].apply(to: &q27Long, preferredDraftDir: "/models/Qwen3.8-27B-DFlash2-MIVFP4")
+        XCTAssertEqual(q27Long["max_context"], "1048576")
+        XCTAssertEqual(q27Long["rope_scaling_mode"], "dynamic_yarn")
+        XCTAssertEqual(q27Long["kv_accel_mode"], "kvmem")
+        XCTAssertEqual(q27Long["spec_backend"], "dflash2")
+        XCTAssertNil(MIVKVAccelValidation.detailedWarning(engine: q27Long))
+        _ = try ModelField.typed(q27Long, fields: ModelField.engine)
+    }
 }

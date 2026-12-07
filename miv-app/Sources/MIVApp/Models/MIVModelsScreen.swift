@@ -1573,24 +1573,24 @@ private struct MIVModelSettings: View {
         ListGroup {
             Row(label: String(localized: "settings.miv.kv_accel.ctx_presets.title", defaultValue: "上下文扩展"),
                 sublabel: String(localized: "settings.miv.kv_accel.ctx_presets.short_sub",
-                                 defaultValue: "联动设置上下文长度、Dynamic YaRN 与 KV 加速策略。"),
+                                 defaultValue: "联动设置上下文长度、YaRN 与 KVMem 冷归档（小内存机器可手动将 KV 加速改为 KVMem + ActKV-Lite）。"),
                 isLast: true) {
                 HStack(spacing: 6) {
-                    let nativeCtx = service.metadata(for: draft).nativeContextLength
-                    ForEach(MIVContextExtensionPreset.allCases) { preset in
-                        let isCurrent = effectiveMaxContext == preset.resolvedMaxContextTokens(nativeContextTokens: nativeCtx)
-                            && (effectiveRopeMode ?? MIVRopeScalingMode.off.rawValue) == preset.ropeMode.rawValue
-                            && (effectiveKvMode ?? MIVKVAccelMode.off.rawValue) == preset.kvMode.rawValue
-                        Button(preset.title) {
-                            preset.apply(to: &draft.engine, nativeContextTokens: nativeCtx)
+                    let family = MIVPresetModelFamily.detect(modelID: draft.apiID, directory: draft.directory)
+                    ForEach(MIVModelContextQuickOption.options(for: family)) { opt in
+                        let isCurrent = effectiveMaxContext == opt.maxContext
+                            && (effectiveRopeMode ?? MIVRopeScalingMode.off.rawValue) == opt.ropeMode.rawValue
+                            && (effectiveKvMode ?? MIVKVAccelMode.off.rawValue) == opt.kvMode.rawValue
+                        Button(opt.title) {
+                            opt.apply(to: &draft.engine)
                             message = String(
                                 format: String(localized: "settings.miv.kv_accel.preset.applied_msg",
                                                defaultValue: "已填入「%@」预设，保存并重新加载模型后生效。"),
-                                preset.title
+                                opt.title
                             )
                         }
                         .buttonStyle(.omlx(isCurrent ? .primary : .normal, size: .small))
-                        .help(preset.subtitle)
+                        .help(opt.subtitle)
                     }
                 }
             }
