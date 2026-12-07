@@ -15,6 +15,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -319,6 +320,18 @@ std::pair<std::uint64_t, std::uint64_t> inspect_artifact_ple_split(
   }
 }
 
+double default_auto_prefix_cache_gb(
+    std::uint64_t physical_memory_bytes = detect_physical_memory_bytes()) noexcept {
+  constexpr std::uint64_t kGiB = 1ULL << 30;
+  if (physical_memory_bytes >= 128ULL * kGiB) {
+    return 16.0;
+  }
+  if (physical_memory_bytes >= 64ULL * kGiB) {
+    return 8.0;
+  }
+  return 4.0;
+}
+
 } // namespace
 
 MultiModelHost::MultiModelHost(std::uint64_t total_memory_budget_bytes)
@@ -346,10 +359,18 @@ double MultiModelHost::resolve_effective_prefix_cache_gb(
       model_cfg.prefix_cache_gb.has_value()) {
     return *model_cfg.prefix_cache_gb;
   }
+  if (model_cfg.prefix_cache_gb.has_value() &&
+      *model_cfg.prefix_cache_gb <= 0.0) {
+    return 0.0;
+  }
   double global_gb =
       shared_prefix_cache_budget_gb_.load(std::memory_order_relaxed);
   if (global_gb <= 0.0 && model_cfg.prefix_cache_gb.has_value()) {
     global_gb = *model_cfg.prefix_cache_gb;
+  }
+  if (global_gb <= 0.0 && !model_cfg.prefix_cache_gb.has_value() &&
+      model_cfg.rolling_prefix_cache.value_or(false)) {
+    global_gb = default_auto_prefix_cache_gb();
   }
   if (!std::isfinite(global_gb) || global_gb <= 0.0) {
     return 0.0;
@@ -616,11 +637,42 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
         initial_est_bytes);
     const double effective_prefix_cache_gb =
         resolve_effective_prefix_cache_gb(model_cfg);
+    const bool auto_prefix_budget =
+        !model_cfg.prefix_cache_gb_explicit &&
+        !model_cfg.prefix_cache_gb.has_value() &&
+        shared_prefix_cache_budget_gb_.load(std::memory_order_relaxed) <= 0.0 &&
+        model_cfg.rolling_prefix_cache.value_or(false) &&
+        effective_prefix_cache_gb > 0.0;
     if (!model_cfg.prefix_cache_gb_explicit &&
         effective_prefix_cache_gb > 0.0) {
       const auto bytes = static_cast<std::uint64_t>(
           effective_prefix_cache_gb * static_cast<double>(1ULL << 30));
       load_options.path_overrides["prefix_cache_bytes"] = std::to_string(bytes);
+    }
+    {
+      const bool effective_rolling =
+          model_cfg.rolling_prefix_cache.value_or(effective_prefix_cache_gb > 0.0);
+      std::ostringstream pfx_log;
+      pfx_log << std::fixed << std::setprecision(2);
+      if (model_cfg.rolling_prefix_cache.value_or(false) &&
+          effective_prefix_cache_gb <= 0.0) {
+        pfx_log << "[ninfer-metal-serve] [WARN] Model '" << model_id
+                << "' has rolling_prefix_cache=on with explicit "
+                   "prefix_cache_gb=0.00 GiB; prefix cache disabled\n";
+      } else {
+        const char *budget_src =
+            effective_prefix_cache_gb <= 0.0
+                ? "disabled"
+                : (auto_prefix_budget
+                       ? "auto"
+                       : (model_cfg.prefix_cache_gb_explicit ? "explicit"
+                                                             : "configured"));
+        pfx_log << "[ninfer-metal-serve] Prefix cache for '" << model_id
+                << "': rolling=" << (effective_rolling ? "on" : "off")
+                << ", prefix_cache_gb=" << effective_prefix_cache_gb << " GiB ("
+                << budget_src << ")\n";
+      }
+      std::cerr << pfx_log.str();
     }
     load_options.prefix_cache_nvme_spill = model_cfg.prefix_cache_nvme_spill;
     load_options.prefix_cache_persist_on_shutdown =
@@ -696,7 +748,12 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
       sidecar_opts.binary_path = resolution.sidecar_provider->binary_path;
       sidecar_opts.load_options = load_options;
       sidecar_opts.rolling_prefix_cache = model_cfg.rolling_prefix_cache;
-      sidecar_opts.prefix_cache_gb = model_cfg.prefix_cache_gb;
+      sidecar_opts.prefix_cache_gb =
+          model_cfg.prefix_cache_gb.has_value()
+              ? model_cfg.prefix_cache_gb
+              : (effective_prefix_cache_gb > 0.0
+                     ? std::optional<double>(effective_prefix_cache_gb)
+                     : std::nullopt);
       backend = std::make_shared<UdsSidecarBackend>(std::move(sidecar_opts));
     } else {
       const std::uint64_t before_fp = current_process_phys_footprint_bytes();

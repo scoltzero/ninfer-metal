@@ -9041,6 +9041,13 @@ void test_qwen4_multiturn_tool_l3_postdecode_splice_e2e() {
       committed.insert(committed.end(), reply.begin(), reply.end());
       last_prompt_tokens_ = req.prompt_tokens;
       last_committed_tokens_ = std::move(committed);
+      last_pregen_offset_ = 0;
+      for (const auto &ckpt : req.checkpoint_targets) {
+        if (ckpt.token_offset > last_pregen_offset_ &&
+            ckpt.token_offset < req.prompt_tokens.size()) {
+          last_pregen_offset_ = ckpt.token_offset;
+        }
+      }
       // Append EOS <|im_end|> (291) so EngineRouter strips it via stop_token_seqs just like MIV runtime.
       reply.push_back(291);
       pending_.push_back({id, std::move(reply)});
@@ -9093,6 +9100,10 @@ void test_qwen4_multiturn_tool_l3_postdecode_splice_e2e() {
       std::lock_guard lock(mu_);
       return last_committed_tokens_;
     }
+    std::size_t last_pregen_offset() const {
+      std::lock_guard lock(mu_);
+      return last_pregen_offset_;
+    }
 
   private:
     struct Item {
@@ -9108,6 +9119,7 @@ void test_qwen4_multiturn_tool_l3_postdecode_splice_e2e() {
     bool stopped_ = false;
     std::vector<std::int32_t> last_prompt_tokens_;
     std::vector<std::int32_t> last_committed_tokens_;
+    std::size_t last_pregen_offset_ = 0;
   };
 
   auto backend = std::make_shared<ScriptedPostDecodeBackend>(tokenizer);
@@ -9399,6 +9411,155 @@ void test_qwen4_multiturn_tool_l3_postdecode_splice_e2e() {
               std::equal(oai_committed1.begin(), oai_committed1.end(),
                          oai_prompt2.begin()),
           "OpenAI Turn 2 prefix must match Turn 1 committed_tokens 100% bit-for-bit");
+
+    // Verify W3-style /v1/messages multi-turn where client omits thinking blocks
+    // from assistant history, permutes tool_use.input keys, and keeps ephemeral
+    // cache_control + <system-reminder> on each user turn: L2 must still hit
+    // and match the prior turn's PreGenHistory checkpoint 100% bit-for-bit.
+    const auto l2_before_w3 = read_cache_metric(client, "l2_delta");
+    backend->enqueue_reply(
+        "checking w3 turn 1\n</think>\n\n"
+        "<tool_call>\n<function=Read>\n"
+        "<parameter=zebra_path>\nserve/src/serve/config.cpp\n</parameter>\n"
+        "<parameter=alpha_limit>\n40\n</parameter>\n"
+        "</function>\n</tool_call>");
+    OrderedJson w3_msgs = OrderedJson::array();
+    w3_msgs.push_back(OrderedJson{
+        {"role", "user"},
+        {"content",
+         OrderedJson::array({OrderedJson{
+             {"type", "text"},
+             {"text", "<system-reminder>Workspace clean; turn 1/12.</system-reminder>\nInspect config.cpp."},
+             {"cache_control", {{"type", "ephemeral"}}},
+         }})},
+    });
+    OrderedJson w3_req = OrderedJson{
+        {"model", "qwen3.8-flash-next"},
+        {"max_tokens", 512},
+        {"thinking", OrderedJson{{"type", "enabled"}, {"budget_tokens", 256}}},
+        {"system",
+         OrderedJson::array({OrderedJson{
+             {"type", "text"},
+             {"text", "You are Claude Code running inside an engineering repository."},
+             {"cache_control", {{"type", "ephemeral"}}},
+         }})},
+        {"tools", OrderedJson::parse(anth_tools.dump())},
+        {"messages", w3_msgs},
+    };
+    auto wr1 = client.Post("/v1/messages", w3_req.dump(), "application/json");
+    check(wr1 && wr1->status == 200, "W3 Turn 1 /v1/messages failed");
+    const auto w3_p1 = backend->last_prompt_tokens();
+    const std::size_t w3_pregen1 = backend->last_pregen_offset();
+    check(w3_pregen1 > 0U && w3_pregen1 < w3_p1.size(),
+          "W3 Turn 1 missing PreGenHistory/SharedPinned checkpoint");
+    const Json w3_resp1 = Json::parse(wr1->body);
+    std::string w3_tc1_id;
+    for (const auto &blk : w3_resp1.at("content")) {
+      if (blk.value("type", "") == "tool_use") {
+        w3_tc1_id = blk.value("id", "");
+      }
+    }
+    check(!w3_tc1_id.empty(), "W3 Turn 1 missing tool_use id");
+
+    // Turn 2: omit thinking block, permute keys, append tool_result + <system-reminder>.
+    backend->enqueue_reply(
+        "checking w3 turn 2\n</think>\n\n"
+        "<tool_call>\n<function=Edit>\n"
+        "<parameter=z_file>\nserve/src/serve/config.cpp\n</parameter>\n"
+        "<parameter=a_patch>\n+auto_gb\n</parameter>\n"
+        "</function>\n</tool_call>");
+    w3_msgs.push_back(OrderedJson{
+        {"role", "assistant"},
+        {"content",
+         OrderedJson::array({OrderedJson{
+             {"type", "tool_use"},
+             {"id", w3_tc1_id},
+             {"name", "Read"},
+             {"input",
+              OrderedJson{
+                  {"alpha_limit", 40},
+                  {"zebra_path", "serve/src/serve/config.cpp"},
+              }},
+         }})},
+    });
+    w3_msgs.push_back(OrderedJson{
+        {"role", "user"},
+        {"content",
+         OrderedJson::array({
+             OrderedJson{{"type", "tool_result"},
+                         {"tool_use_id", w3_tc1_id},
+                         {"content", "Tool `Read` output (turn 1): ok"}},
+             OrderedJson{
+                 {"type", "text"},
+                 {"text", "<system-reminder>Workspace clean; turn 2/12.</system-reminder>\nPatch config.cpp."},
+                 {"cache_control", {{"type", "ephemeral"}}},
+             },
+         })},
+    });
+    w3_req["messages"] = w3_msgs;
+    auto wr2 = client.Post("/v1/messages", w3_req.dump(), "application/json");
+    check(wr2 && wr2->status == 200, "W3 Turn 2 /v1/messages failed");
+    check(read_cache_metric(client, "l2_delta") == l2_before_w3 + 1U,
+          "W3 Turn 2 without thinking block must still hit L2 prefix cache");
+    const auto w3_p2 = backend->last_prompt_tokens();
+    const std::size_t w3_pregen2 = backend->last_pregen_offset();
+    check(w3_p2.size() > w3_pregen1 &&
+              std::equal(w3_p1.begin(),
+                         w3_p1.begin() + static_cast<std::ptrdiff_t>(w3_pregen1),
+                         w3_p2.begin()),
+          "W3 Turn 2 prefix must match Turn 1 PreGenHistory 100% bit-for-bit");
+    check(w3_pregen2 > w3_pregen1 && w3_pregen2 < w3_p2.size(),
+          "W3 Turn 2 missing advancing PreGenHistory checkpoint");
+    const Json w3_resp2 = Json::parse(wr2->body);
+    std::string w3_tc2_id;
+    for (const auto &blk : w3_resp2.at("content")) {
+      if (blk.value("type", "") == "tool_use") {
+        w3_tc2_id = blk.value("id", "");
+      }
+    }
+    check(!w3_tc2_id.empty(), "W3 Turn 2 missing tool_use id");
+
+    // Turn 3: verify rolling PreGenHistory advances cleanly across subsequent turns.
+    backend->enqueue_reply("done w3 turn 3\n</think>\n\nSummary complete.");
+    w3_msgs.push_back(OrderedJson{
+        {"role", "assistant"},
+        {"content",
+         OrderedJson::array({OrderedJson{
+             {"type", "tool_use"},
+             {"id", w3_tc2_id},
+             {"name", "Edit"},
+             {"input",
+              OrderedJson{
+                  {"a_patch", "+auto_gb"},
+                  {"z_file", "serve/src/serve/config.cpp"},
+              }},
+         }})},
+    });
+    w3_msgs.push_back(OrderedJson{
+        {"role", "user"},
+        {"content",
+         OrderedJson::array({
+             OrderedJson{{"type", "tool_result"},
+                         {"tool_use_id", w3_tc2_id},
+                         {"content", "Tool `Edit` output (turn 2): applied"}},
+             OrderedJson{
+                 {"type", "text"},
+                 {"text", "<system-reminder>Workspace clean; turn 3/12.</system-reminder>\nSummarize."},
+                 {"cache_control", {{"type", "ephemeral"}}},
+             },
+         })},
+    });
+    w3_req["messages"] = w3_msgs;
+    auto wr3 = client.Post("/v1/messages", w3_req.dump(), "application/json");
+    check(wr3 && wr3->status == 200, "W3 Turn 3 /v1/messages failed");
+    check(read_cache_metric(client, "l2_delta") == l2_before_w3 + 2U,
+          "W3 Turn 3 must hit L2 prefix cache");
+    const auto w3_p3 = backend->last_prompt_tokens();
+    check(w3_p3.size() > w3_pregen2 &&
+              std::equal(w3_p2.begin(),
+                         w3_p2.begin() + static_cast<std::ptrdiff_t>(w3_pregen2),
+                         w3_p3.begin()),
+          "W3 Turn 3 prefix must match Turn 2 PreGenHistory 100% bit-for-bit");
   } catch (...) {
     cleanup();
     throw;
@@ -9752,6 +9913,180 @@ void test_codex_claude_high_compat_e2e() {
   cleanup();
 }
 
+void test_rolling_prefix_cache_default_budget_resolution() {
+  auto parse_args = [](std::vector<std::string> args) {
+    std::vector<char *> argv;
+    argv.reserve(args.size());
+    for (auto &a : args) {
+      argv.push_back(a.data());
+    }
+    return parse_serve_config(static_cast<int>(argv.size()), argv.data());
+  };
+
+  constexpr std::uint64_t kGiB = 1ULL << 30;
+  const std::uint64_t phys_bytes = detect_physical_memory_bytes();
+  const double expected_auto_gb =
+      (phys_bytes >= 128ULL * kGiB)
+          ? 16.0
+          : ((phys_bytes >= 64ULL * kGiB) ? 8.0 : 4.0);
+  const std::string expected_auto_bytes_str = std::to_string(
+      static_cast<std::uint64_t>(expected_auto_gb * static_cast<double>(kGiB)));
+
+  MultiModelHost host(8ULL << 30);
+
+  // 1) --no-default-config --rolling-prefix-cache on (omits --prefix-cache-gb)
+  //    MUST auto-size a non-zero UMA-adaptive budget instead of silently 0.
+  {
+    const auto cfg = parse_args({
+        "ninfer-metal-serve",
+        "--no-default-config",
+        "--model-dir",
+        "/tmp/qwen4-test",
+        "--rolling-prefix-cache",
+        "on",
+    });
+    check(cfg.rolling_prefix_cache.has_value() && *cfg.rolling_prefix_cache,
+          "rolling_prefix_cache=on not parsed");
+    check(!cfg.prefix_cache_gb.has_value(),
+          "omitted --prefix-cache-gb must remain nullopt in ServeConfig");
+    const auto lo = to_load_options(cfg);
+    check(lo.path_overrides.at("rolling_prefix_cache") == "on",
+          "to_load_options rolling_prefix_cache should be on");
+    check(lo.path_overrides.contains("prefix_cache_bytes") &&
+              lo.path_overrides.at("prefix_cache_bytes") ==
+                  expected_auto_bytes_str,
+          "to_load_options must auto-size prefix_cache_bytes when "
+          "--rolling-prefix-cache on omits --prefix-cache-gb");
+    ModelServeConfig m = resolve_model_configs(cfg).front();
+    const double eff_gb = host.resolve_effective_prefix_cache_gb(m);
+    check(std::abs(eff_gb - expected_auto_gb) < 1e-6,
+          "resolve_effective_prefix_cache_gb mismatch for rolling=on: got " +
+              std::to_string(eff_gb));
+  }
+
+  // 2) --no-default-config --rolling-prefix-cache auto (omits --prefix-cache-gb)
+  //    resolves to enabled + UMA-adaptive default budget.
+  {
+    const auto cfg = parse_args({
+        "ninfer-metal-serve",
+        "--no-default-config",
+        "--model-dir",
+        "/tmp/qwen4-test",
+        "--rolling-prefix-cache",
+        "auto",
+    });
+    check(cfg.rolling_prefix_cache.has_value() && *cfg.rolling_prefix_cache,
+          "rolling_prefix_cache=auto must resolve to true");
+    const auto lo = to_load_options(cfg);
+    check(lo.path_overrides.at("rolling_prefix_cache") == "on" &&
+              lo.path_overrides.at("prefix_cache_bytes") ==
+                  expected_auto_bytes_str,
+          "rolling_prefix_cache=auto must auto-size prefix_cache_bytes");
+  }
+
+  // 3) Explicit --prefix-cache-gb 0 with --rolling-prefix-cache on MUST stay 0.
+  {
+    const auto cfg = parse_args({
+        "ninfer-metal-serve",
+        "--no-default-config",
+        "--model-dir",
+        "/tmp/qwen4-test",
+        "--rolling-prefix-cache",
+        "on",
+        "--prefix-cache-gb",
+        "0",
+    });
+    check(cfg.prefix_cache_gb.has_value() && *cfg.prefix_cache_gb == 0.0,
+          "explicit --prefix-cache-gb 0 must be preserved");
+    const auto lo = to_load_options(cfg);
+    check(lo.path_overrides.at("rolling_prefix_cache") == "on" &&
+              lo.path_overrides.at("prefix_cache_bytes") == "0",
+          "explicit --prefix-cache-gb 0 must emit prefix_cache_bytes=0");
+    ModelServeConfig m = resolve_model_configs(cfg).front();
+    check(host.resolve_effective_prefix_cache_gb(m) == 0.0,
+          "resolve_effective_prefix_cache_gb must respect explicit 0.0");
+  }
+
+  // 4) --no-default-config --rolling-prefix-cache off (omits --prefix-cache-gb)
+  //    keeps prefix cache disabled (no prefix_cache_bytes, 0.0 effective).
+  {
+    const auto cfg = parse_args({
+        "ninfer-metal-serve",
+        "--no-default-config",
+        "--model-dir",
+        "/tmp/qwen4-test",
+        "--rolling-prefix-cache",
+        "off",
+    });
+    const auto lo = to_load_options(cfg);
+    check(lo.path_overrides.at("rolling_prefix_cache") == "off" &&
+              !lo.path_overrides.contains("prefix_cache_bytes"),
+          "rolling_prefix_cache=off without budget must not set "
+          "prefix_cache_bytes");
+    ModelServeConfig m = resolve_model_configs(cfg).front();
+    check(host.resolve_effective_prefix_cache_gb(m) == 0.0,
+          "rolling_prefix_cache=off must resolve to 0.0 GiB");
+  }
+
+  // 5) Bare --no-default-config (neither flag) keeps compiled defaults (0.0).
+  {
+    const auto cfg = parse_args({
+        "ninfer-metal-serve",
+        "--no-default-config",
+        "--model-dir",
+        "/tmp/qwen4-test",
+    });
+    const auto lo = to_load_options(cfg);
+    check(!lo.path_overrides.contains("rolling_prefix_cache") &&
+              !lo.path_overrides.contains("prefix_cache_bytes"),
+          "bare --no-default-config must not inject prefix cache overrides");
+    ModelServeConfig m = resolve_model_configs(cfg).front();
+    check(host.resolve_effective_prefix_cache_gb(m) == 0.0,
+          "bare --no-default-config must resolve to 0.0 GiB");
+  }
+
+  // 6) Explicit non-zero --prefix-cache-gb overrides the adaptive default.
+  {
+    const auto cfg = parse_args({
+        "ninfer-metal-serve",
+        "--no-default-config",
+        "--model-dir",
+        "/tmp/qwen4-test",
+        "--rolling-prefix-cache",
+        "on",
+        "--prefix-cache-gb",
+        "12",
+    });
+    const auto lo = to_load_options(cfg);
+    check(lo.path_overrides.at("prefix_cache_bytes") ==
+              std::to_string(12ULL * kGiB),
+          "explicit --prefix-cache-gb 12 must not be overwritten");
+    ModelServeConfig m = resolve_model_configs(cfg).front();
+    check(std::abs(host.resolve_effective_prefix_cache_gb(m) - 12.0) < 1e-6,
+          "explicit --prefix-cache-gb 12 mismatch in resolve_effective");
+  }
+
+  // 7) Multi-model auto-default budget splits proportionally across planned models.
+  {
+    ModelServeConfig m1;
+    m1.id = "m1";
+    m1.model_dir = "/tmp/nonexistent-m1";
+    m1.rolling_prefix_cache = true;
+    m1.max_concurrency = 2;
+    ModelServeConfig m2;
+    m2.id = "m2";
+    m2.model_dir = "/tmp/nonexistent-m2";
+    m2.rolling_prefix_cache = true;
+    m2.max_concurrency = 2;
+    const std::vector<ModelServeConfig> planned{m1, m2};
+    const double g1 = host.resolve_effective_prefix_cache_gb(m1, planned);
+    const double g2 = host.resolve_effective_prefix_cache_gb(m2, planned);
+    check(g1 > 0.0 && g2 > 0.0 &&
+              std::abs((g1 + g2) - expected_auto_gb) < 1e-6,
+          "multi-model auto prefix cache budget must sum to adaptive default");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -9760,7 +10095,9 @@ int main(int argc, char **argv) {
     test_sidecar_request_stats();
     test_default_thinking_temperature();
     test_shared_provider_contract();
-    std::cout << "[serve_e2e] PASS: TOML config & CLI overrides\n";
+    test_rolling_prefix_cache_default_budget_resolution();
+    std::cout << "[serve_e2e] PASS: TOML config, CLI overrides & rolling "
+                 "prefix cache adaptive default budget resolution\n";
 
     test_m5_uma_budget_tiers_and_prefill_workspace_mode();
     std::cout << "[serve_e2e] PASS: M5 tiered UMA default budgets & "

@@ -2,6 +2,7 @@
 
 #include "omlx_m5/artifact.h"
 #include "omlx_m5/mtp_forward.h"
+#include "omlx_m5/uma_memory_arbiter.h"
 
 #include <nlohmann/json.hpp>
 #include <tomlplusplus/toml.hpp>
@@ -204,6 +205,41 @@ void read_toml_bool_or_on_off(const toml::table &tbl, std::string_view key,
     } else {
       throw std::invalid_argument("TOML key '" + std::string(key) +
                                   "' must be boolean or on/off string");
+    }
+  }
+}
+
+bool parse_rolling_prefix_cache_toggle(std::string_view value,
+                                       std::string_view flag_name) {
+  if (value == "auto" || value == "AUTO") {
+    return true;
+  }
+  return parse_on_off(value, flag_name);
+}
+
+double default_auto_prefix_cache_gb(
+    std::uint64_t physical_memory_bytes = detect_physical_memory_bytes()) noexcept {
+  constexpr std::uint64_t kGiB = 1ULL << 30;
+  if (physical_memory_bytes >= 128ULL * kGiB) {
+    return 16.0;
+  }
+  if (physical_memory_bytes >= 64ULL * kGiB) {
+    return 8.0;
+  }
+  return 4.0;
+}
+
+void read_toml_optional_rolling_prefix_cache(const toml::table &tbl,
+                                             std::string_view key,
+                                             std::optional<bool> &target) {
+  if (const auto *node = tbl.get(key)) {
+    if (const auto val = node->value<bool>()) {
+      target = *val;
+    } else if (const auto str = node->value<std::string>()) {
+      target = parse_rolling_prefix_cache_toggle(*str, key);
+    } else {
+      throw std::invalid_argument("TOML key '" + std::string(key) +
+                                  "' must be boolean or on/off/auto string");
     }
   }
 }
@@ -1244,8 +1280,8 @@ SidecarModelOverride parse_sidecar_model_override(const toml::table &entry,
   if (const auto v = read_toml_optional_string(entry, "sampling_contract")) {
     ov.sampling_contract = *v;
   }
-  read_toml_optional_bool_or_on_off(entry, "rolling_prefix_cache",
-                                    ov.rolling_prefix_cache);
+  read_toml_optional_rolling_prefix_cache(entry, "rolling_prefix_cache",
+                                          ov.rolling_prefix_cache);
   read_toml_optional_double(entry, "prefix_cache_gb", ov.prefix_cache_gb);
   if (const auto v = read_toml_optional_string(entry, "batch_mode")) {
     ov.batch_mode = *v;
@@ -2065,8 +2101,8 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     if (const auto v = (*engine)["sampling_contract"].value<std::string>()) {
       config.sampling_contract = *v;
     }
-    read_toml_optional_bool_or_on_off(*engine, "rolling_prefix_cache",
-                                      config.rolling_prefix_cache);
+    read_toml_optional_rolling_prefix_cache(*engine, "rolling_prefix_cache",
+                                            config.rolling_prefix_cache);
     if (engine->get("prefix_cache_gb") != nullptr) {
       read_toml_optional_double(*engine, "prefix_cache_gb",
                                 config.prefix_cache_gb);
@@ -2285,8 +2321,8 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     if (const auto v = (*sidecar)["sampling_contract"].value<std::string>()) {
       config.sampling_contract = *v;
     }
-    read_toml_optional_bool_or_on_off(*sidecar, "rolling_prefix_cache",
-                                      config.rolling_prefix_cache);
+    read_toml_optional_rolling_prefix_cache(*sidecar, "rolling_prefix_cache",
+                                            config.rolling_prefix_cache);
     if (sidecar->get("prefix_cache_gb") != nullptr) {
       read_toml_optional_double(*sidecar, "prefix_cache_gb",
                                 config.prefix_cache_gb);
@@ -2485,8 +2521,8 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
       }
       m.draft_tokens = static_cast<std::uint32_t>(*v);
     }
-    read_toml_optional_bool_or_on_off(entry, "rolling_prefix_cache",
-                                      m.rolling_prefix_cache);
+    read_toml_optional_rolling_prefix_cache(entry, "rolling_prefix_cache",
+                                            m.rolling_prefix_cache);
     if (entry.get("prefix_cache_gb") != nullptr) {
       read_toml_optional_double(entry, "prefix_cache_gb", m.prefix_cache_gb);
       m.prefix_cache_gb_explicit = m.prefix_cache_gb.has_value();
@@ -3306,7 +3342,8 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       cli_overrides.draft_tokens = true;
       config.cli_draft_tokens_override = true;
     } else if (flag == "--rolling-prefix-cache") {
-      config.rolling_prefix_cache = parse_on_off(next_val(), flag);
+      config.rolling_prefix_cache =
+          parse_rolling_prefix_cache_toggle(next_val(), flag);
       cli_overrides.rolling_prefix_cache = true;
       config.cli_rolling_prefix_cache_override = true;
     } else if (flag == "--prefix-cache-gb") {
@@ -4017,6 +4054,10 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
     const auto bytes = static_cast<std::uint64_t>(
         *resolved.prefix_cache_gb * static_cast<double>(1ULL << 30));
     opts.path_overrides["prefix_cache_bytes"] = std::to_string(bytes);
+  } else if (resolved.rolling_prefix_cache.value_or(false)) {
+    const auto bytes = static_cast<std::uint64_t>(
+        default_auto_prefix_cache_gb() * static_cast<double>(1ULL << 30));
+    opts.path_overrides["prefix_cache_bytes"] = std::to_string(bytes);
   }
   if (resolved.batch_mode.has_value() && !resolved.batch_mode->empty()) {
     opts.path_overrides["batch_mode"] = *resolved.batch_mode;
@@ -4169,8 +4210,9 @@ std::string format_help_string() {
          "(auto detects dflash2/ -> mtp -> none)\n"
       << "  --draft-tokens N                 Speculative draft token depth "
          "(default: 0 = auto)\n"
-      << "  --rolling-prefix-cache on|off    Enable/disable rolling UMA prefix "
-         "cache\n"
+      << "  --rolling-prefix-cache on|off|auto\n"
+         "                                   Enable/disable rolling UMA prefix "
+         "cache (auto-sizes budget if --prefix-cache-gb omitted)\n"
       << "  --prefix-cache-gb FLOAT          Prefix cache memory budget in GiB "
          "(0..128)\n"
       << "  --sampling-contract NAME         Sampling contract "
