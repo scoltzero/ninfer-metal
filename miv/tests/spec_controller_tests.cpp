@@ -1,13 +1,17 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "omlx_m5/mtp_forward.h"
+#include "omlx_m5/quantization.h"
+#include "omlx_m5/target_verify_gpu.h"
 #include "spec_controller.h"
 
 namespace {
@@ -445,16 +449,16 @@ void test_qwen4_35b_dflash2_backoff_and_phase_reset() {
                 std::to_string(dec.k));
   }
 
-  // 2. Sustained 0-accept collapse (6 rounds -> survival[0] ~0.219 < 0.23) gates
-  //    to K=0, probes after 4 rounds at full BM=8 K=7, caps backoff <= 16 rounds
-  //    (never 128), and recovers in 1 round when a probe accepts >= 2 proposals.
+  // 2. Sustained 0-accept collapse (10 rounds -> survival[0] ~0.099 < 0.14) gates
+  //    to K=0, probes after 2 rounds at full BM=8 K=7, caps backoff <= 8 rounds
+  //    (never 128), and recovers in 1 round when a probe accepts >= 1 proposal.
   {
     AdaptiveSpecController ctrl(cfg35);
-    for (std::uint32_t r = 0U; r < 6U; ++r) {
+    for (std::uint32_t r = 0U; r < 10U; ++r) {
       ctrl.observe_round(0U, 7U, 0U, true, 1.5, 7.2, 0.2, 8U);
     }
-    // Initial gated backoff interval on Qwen4-35B-A3B is 4 K=0 rounds.
-    for (std::uint32_t step = 0U; step < 4U; ++step) {
+    // Initial gated backoff interval on Qwen4-35B-A3B is 2 K=0 rounds.
+    for (std::uint32_t step = 0U; step < 2U; ++step) {
       const auto d = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
       require(d.k == 0U && d.gated && !d.probe,
               "Qwen4-35B-A3B initial backoff round " + std::to_string(step) +
@@ -462,44 +466,44 @@ void test_qwen4_35b_dflash2_backoff_and_phase_reset() {
     }
     const auto probe1 = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
     require(probe1.probe && probe1.k == 7U,
-            "Qwen4-35B-A3B B=1 probe after 4 rounds must use full BM=8 K=7");
+            "Qwen4-35B-A3B B=1 probe after 2 rounds must use full BM=8 K=7");
 
-    // Failed probes double interval 4 -> 8 -> 16 -> capped at 16 (never 32..128).
+    // Failed probes double interval 2 -> 4 -> 8 -> capped at 8 (never 16..128).
     ctrl.observe_round(0U, 7U, 0U, true, 1.5, 7.2, 0.2, 8U);
-    for (std::uint32_t step = 0U; step < 8U; ++step) {
+    for (std::uint32_t step = 0U; step < 4U; ++step) {
       const auto d = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
-      require(d.k == 0U && d.gated, "expected 8-round second backoff");
+      require(d.k == 0U && d.gated, "expected 4-round second backoff");
     }
     const auto probe2 = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
-    require(probe2.probe && probe2.k == 7U, "expected second probe at round 8");
+    require(probe2.probe && probe2.k == 7U, "expected second probe at round 4");
     ctrl.observe_round(0U, 7U, 0U, true, 1.5, 7.2, 0.2, 8U);
 
     for (std::uint32_t cycle = 0U; cycle < 2U; ++cycle) {
-      for (std::uint32_t step = 0U; step < 16U; ++step) {
+      for (std::uint32_t step = 0U; step < 8U; ++step) {
         const auto d = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
         require(d.k == 0U && d.gated,
-                "Qwen4-35B-A3B backoff exceeded 16-round cap");
+                "Qwen4-35B-A3B backoff exceeded 8-round cap");
       }
       const auto pr = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
       require(pr.probe && pr.k == 7U,
-              "Qwen4-35B-A3B backoff must cap at 16 rounds (no 32/64/128 lockout)");
+              "Qwen4-35B-A3B backoff must cap at 8 rounds (no 32/64/128 lockout)");
       if (cycle == 0U) {
         ctrl.observe_round(0U, 7U, 0U, true, 1.5, 7.2, 0.2, 8U);
       } else {
-        // Probe accepts 2 proposals -> immediate 1-round recovery to K=7!
-        ctrl.observe_round(0U, 7U, 2U, true, 1.5, 7.2, 0.2, 8U);
+        // Probe accepts >=1 proposal -> immediate 1-round recovery to K=7!
+        ctrl.observe_round(0U, 7U, 1U, true, 1.5, 7.2, 0.2, 8U);
       }
     }
     const auto recovered = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
     require(!recovered.gated && !recovered.probe && recovered.k == 7U,
-            "Qwen4-35B-A3B probe accepting >=2 proposals must recover to K=7 immediately");
+            "Qwen4-35B-A3B probe accepting >=1 proposal must recover to K=7 immediately");
   }
 
   // 3. Explicit </think> phase transition reset immediately unlocks gated K=0
   //    slots back to full K=7 on the very next decode round.
   {
     AdaptiveSpecController ctrl(cfg35);
-    for (std::uint32_t r = 0U; r < 8U; ++r) {
+    for (std::uint32_t r = 0U; r < 10U; ++r) {
       ctrl.observe_round(0U, 7U, 0U, true, 1.5, 7.2, 0.2, 8U);
     }
     const auto locked = ctrl.select_single_depth({0U, 7U, 12000U, 0.6F});
@@ -556,9 +560,165 @@ void test_qwen4_35b_dflash2_backoff_and_phase_reset() {
   }
 }
 
+void test_option_a_gpu_lossless_rejection_verifier(const char *argv0) {
+  if (argv0 == nullptr) {
+    return;
+  }
+  const auto exe_dir = std::filesystem::path(argv0).parent_path();
+  const auto lib_dir = exe_dir / "metallib";
+  if (!std::filesystem::is_regular_file(
+          lib_dir / "omlx_m5_dflash_forward.metallib") ||
+      !std::filesystem::is_regular_file(
+          lib_dir / "omlx_m5_position_sampling.metallib")) {
+    return;
+  }
+
+  constexpr std::uint32_t kVocab = 257U;
+  auto ctx = MetalContext::create();
+  auto logits_buf = ctx.make_buffer(8ULL * kVocab * 2ULL);
+  TargetGpuVerifier verifier(ctx, logits_buf, kVocab, lib_dir,
+                             SamplingContract::PositionCoupledV1);
+
+  // Construct BF16 target logits across 8 rows where top_k=48 (>32, exercising
+  // kFast64TgMaxTopK=64) + top_p=0.95 retains exactly 4 tokens {10, 20, 30, 40}
+  // while draft q_draft proposes over {10, 20, 99} (token 99 is outside Target's
+  // top_p support, and tokens 30 & 40 have q_draft == 0!).
+  std::vector<std::uint16_t> raw_logits(8ULL * kVocab, float_to_bf16(-24.0F));
+  const std::array<std::uint32_t, 5> top_ids{10U, 20U, 30U, 40U, 50U};
+  const std::array<float, 5> top_raw_scores{3.2F, 2.5F, 2.1F, 1.8F, 0.4F};
+  for (std::uint32_t r = 0U; r < 8U; ++r) {
+    for (std::size_t i = 0U; i < top_ids.size(); ++i) {
+      raw_logits[std::uint64_t(r) * kVocab + top_ids[i]] =
+          float_to_bf16(top_raw_scores[i]);
+    }
+  }
+  logits_buf.write(std::as_bytes(std::span(raw_logits)));
+
+  const float temp = 0.7F;
+  const float top_p = 0.95F;
+  // Exact BF16-quantized Target distribution after top_k=48 + top_p=0.95.
+  std::array<double, 5> w{};
+  const float s0 = bf16_to_float(float_to_bf16(top_raw_scores[0]));
+  double z0 = 0.0;
+  for (std::size_t i = 0U; i < 5U; ++i) {
+    const float si = bf16_to_float(float_to_bf16(top_raw_scores[i]));
+    w[i] = std::exp((double(si) - double(s0)) / double(temp));
+    z0 += w[i];
+  }
+  std::size_t retained = 5U;
+  double cum = 0.0;
+  for (std::size_t i = 0U; i < 5U; ++i) {
+    cum += w[i] / z0;
+    if (cum >= double(top_p)) {
+      retained = i + 1U;
+      break;
+    }
+  }
+  require(retained == 4U, "expected 4-token top_p=0.95 Target nucleus");
+  double kept_z = 0.0;
+  for (std::size_t i = 0U; i < retained; ++i) {
+    kept_z += w[i];
+  }
+  std::vector<double> p_exact(kVocab, 0.0);
+  for (std::size_t i = 0U; i < retained; ++i) {
+    p_exact[top_ids[i]] = w[i] / kept_z;
+  }
+
+  // Draft distribution q_draft over {10, 20, 99} (deliberately mismatched +
+  // missing 30, 40 and including out-of-nucleus 99 to stress both acceptance
+  // and (p_target - q_draft)_+ residual resampling).
+  const std::vector<std::int32_t> q_ids{10, 20, 99};
+  const std::vector<float> q_probs{0.35F, 0.45F, 0.20F};
+  const double expected_accept_rate =
+      std::min(p_exact[10], 0.35) + std::min(p_exact[20], 0.45) +
+      std::min(p_exact[99], 0.20);
+
+  constexpr std::uint32_t kTrials = 4000U;
+  std::vector<std::uint32_t> pos0_counts(kVocab, 0U);
+  std::uint32_t pos0_accepted = 0U;
+
+  GpuSamplingOptions sampling{
+      .temperature = temp,
+      .top_k = 48U, // > 32: exercises kFast64TgMaxTopK=64 stage1/stage2!
+      .top_p = top_p,
+      .seed = 424242ULL,
+      .contract = SamplingContract::PositionCoupledV1,
+  };
+
+  for (std::uint32_t t = 0U; t < kTrials; ++t) {
+    const float u_d = position_sampling_uniform(
+        sampling.seed, 1000ULL + t * 8ULL, 1U, 0x4446325f44524654ULL);
+    std::int32_t chosen_tok = q_ids.back();
+    if (u_d < q_probs[0]) {
+      chosen_tok = q_ids[0];
+    } else if (u_d < q_probs[0] + q_probs[1]) {
+      chosen_tok = q_ids[1];
+    }
+    const std::array<SelectorStep, 1> props{{SelectorStep{
+        .token = chosen_tok,
+        .candidate_ids = q_ids,
+        .probabilities = q_probs,
+    }}};
+
+    auto pend = verifier.enqueue_select(props, sampling, 1000ULL + t * 8ULL, true);
+    const auto icb_res = verifier.finish_select(std::move(pend));
+    if (t < 64U) {
+      const auto dir_res =
+          verifier.select(props, sampling, 1000ULL + t * 8ULL, false);
+      require(icb_res.verification.licensed_outputs ==
+                      dir_res.verification.licensed_outputs &&
+                  icb_res.verification.accepted_proposals ==
+                      dir_res.verification.accepted_proposals,
+              "Option A async ICB vs direct GPU rejection verify mismatch");
+      auto prep = verifier.prepare_select(props, sampling, 1000ULL + t * 8ULL, true);
+      require(prep.icb != nullptr, "Option A prepare_select must bind ICB");
+      const auto sub = ctx.replay_icb_batch(std::span(&prep.icb, 1U));
+      const auto prep_res =
+          verifier.finish_prepared_select(std::move(prep), true, sub);
+      require(icb_res.verification.licensed_outputs ==
+                      prep_res.verification.licensed_outputs &&
+                  icb_res.verification.accepted_proposals ==
+                      prep_res.verification.accepted_proposals,
+              "Option A batched prepare_select vs async ICB verify mismatch");
+    }
+    require(!icb_res.verification.licensed_outputs.empty(),
+            "Option A verifier returned empty licensed_outputs");
+    const std::int32_t out0 = icb_res.verification.licensed_outputs[0];
+    require(out0 >= 0 && std::uint32_t(out0) < kVocab, "invalid output token");
+    ++pos0_counts[std::uint32_t(out0)];
+    if (icb_res.verification.accepted_proposals >= 1U) {
+      ++pos0_accepted;
+      require(icb_res.verification.licensed_outputs.size() == 2U,
+              "accepted K=1 round must emit accepted + bonus token");
+      const std::int32_t bonus = icb_res.verification.licensed_outputs[1];
+      require(p_exact[std::uint32_t(bonus)] > 0.0,
+              "bonus token leaked outside Target top_k/top_p support");
+    }
+  }
+
+  for (std::uint32_t v = 0U; v < kVocab; ++v) {
+    const double emp = double(pos0_counts[v]) / double(kTrials);
+    if (p_exact[v] == 0.0) {
+      require(pos0_counts[v] == 0U,
+              "Option A leaked non-zero probability onto truncated token " +
+                  std::to_string(v));
+    } else {
+      require(std::abs(emp - p_exact[v]) < 0.025,
+              "Option A marginal distribution drifted from p_target on token " +
+                  std::to_string(v) + ": emp=" + std::to_string(emp) +
+                  " exact=" + std::to_string(p_exact[v]));
+    }
+  }
+  const double emp_acc = double(pos0_accepted) / double(kTrials);
+  require(std::abs(emp_acc - expected_accept_rate) < 0.025,
+          "Option A acceptance rate drifted from sum min(p,q): emp=" +
+              std::to_string(emp_acc) +
+              " expected=" + std::to_string(expected_accept_rate));
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
   try {
     test_qwen4_unique_experts_and_cost_cliffs();
     test_qwen4_b1_temperature_routing_and_ema();
@@ -566,6 +726,7 @@ int main() {
     test_qwen4_mtp_depth_controller_and_batch_allocator();
     test_legacy_non_qwen4_invariants();
     test_qwen4_35b_dflash2_backoff_and_phase_reset();
+    test_option_a_gpu_lossless_rejection_verifier(argc > 0 ? argv[0] : nullptr);
     std::cout << "{\"passed\":true,\"suite\":\"qwen4_spec_controller\"}\n";
     return 0;
   } catch (const std::exception &ex) {

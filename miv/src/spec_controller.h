@@ -398,19 +398,21 @@ public:
   static constexpr double kDefaultTokenCorrelation = 0.727;
   static constexpr double kQwen4TokenCorrelationParam = kQwen4TokenCorrelation;
   // [MODEL:Qwen4-35B-A3B] Parallel BM=8 DFlash2 drafts 7 tokens in ~1.46 ms on
-  // M5 Ultra, so pos-0 survival down to ~0.23 still yields >1.6-2.2 tok/round
-  // and beats K=0 verify(M=1). Cap gated backoff to [4, 16] rounds (never 128).
-  static constexpr double kQwen4_35bAdversarialPos0Floor = 0.23;
-  static constexpr std::uint32_t kQwen4_35bInitBackoffRounds = 4U;
-  static constexpr std::uint32_t kQwen4_35bMaxBackoffRounds = 16U;
+  // M5 Ultra (sharing the same BM=8 NAX matrix tile as K=0 verify(M=1)), so
+  // pos-0 survival down to ~0.14 still beats K=0 verify(M=1). Cap gated backoff
+  // to [2, 8] rounds (never 128) and recover on the first >=1-accept probe.
+  static constexpr double kQwen4_35bAdversarialPos0Floor = 0.14;
+  static constexpr std::uint32_t kQwen4_35bInitBackoffRounds = 2U;
+  static constexpr std::uint32_t kQwen4_35bMaxBackoffRounds = 8U;
 
   explicit AdaptiveSpecController(const SpecControllerConfig &cfg = {})
       : cfg_(cfg), slots_(std::max<std::size_t>(1, cfg.max_slots)) {
     const bool is_moe = cfg_.num_experts > 0 && cfg_.experts_per_token > 0;
     if (cfg_.is_qwen4_exp) {
       if (cfg_.hidden_size <= 2048U) {
-        // [MODEL:Qwen4-35B-A3B] Parallel BM=8 DFlash2 timing priors for h<=2048 (35B-A3B) on M5 Ultra.
-        ema_ar_base_ms_ = 5.85;
+        // [MODEL:Qwen4-35B-A3B] Parallel BM=8 DFlash2 timing priors for h=2048,
+        // E=256 (35B-A3B) on M5 Ultra; ar_base_ms reflects K=0 verify(M=1)+commit.
+        ema_ar_base_ms_ = is_qwen4_35b_a3b() ? 7.60 : 5.85;
         ema_draft_base_ms_ = 1.65;
         ema_draft_tok_ms_ = 0.02;
         ema_commit_ms_ = 0.20;
@@ -593,7 +595,7 @@ public:
         (cfg_.mode == SpecSearchMode::Auto && !is_moe &&
          queries.size() <= max_bounded_slots);
     // [MODEL:Qwen4-35B-A3B] Keep parallel DFlash2 K active up to B<=8 on M5 Ultra
-    // unless all active streams collapse below 23% pos-0 survival.
+    // unless all active streams collapse below 14% pos-0 survival.
     bool qwen4_all_adversarial = !queries.empty();
     if (qwen4_35b_a3b) {
       for (const auto &q : queries) {
@@ -842,7 +844,7 @@ public:
         (is_qwen4_flash && B == 2U)
             ? std::min(cfg_.max_batch_verify_tokens, kQwen4Bm8SweetSpotRows)
             : cfg_.max_batch_verify_tokens;
-    // [MODEL:Qwen4-35B-A3B] Cap gated backoff to [4, 16] rounds (never 128) and
+    // [MODEL:Qwen4-35B-A3B] Cap gated backoff to [2, 8] rounds (never 128) and
     // probe at full BM=8 K<=7 on B=1 (same ~1.46 ms parallel draft cost).
     const std::uint32_t init_backoff =
         qwen4_35b_a3b ? kQwen4_35bInitBackoffRounds : 8U;
@@ -946,15 +948,13 @@ public:
         ema_draft_base_ms_ = 0.80 * ema_draft_base_ms_ + 0.20 * est_base;
       }
       // [MODEL:Qwen4-35B-A3B] Fast 1-round probe recovery out of gated K=0
-      // backoff: once a probe accepts >= 2 proposals (or >= 1 proposal with
-      // pos-0 survival >= 0.23), exit gated backoff immediately instead of
-      // re-locking for another backoff interval.
+      // backoff: any K=7 probe accepting >= 1 proposal already emits >= 2
+      // tokens in one BM=8 round (beating K=0 verify(M=1)), so exit gated
+      // backoff immediately instead of re-locking for another interval.
       if (is_qwen4_35b_a3b() && st.in_gated_backoff &&
-          accepted_proposals > 0U &&
-          (accepted_proposals >= 2U ||
-           st.survival[0] >= kQwen4_35bAdversarialPos0Floor)) {
+          accepted_proposals >= 1U) {
         st.survival[0] =
-            std::max(st.survival[0], kQwen4_35bAdversarialPos0Floor);
+            std::max(st.survival[0], kQwen4_35bAdversarialPos0Floor + 0.02);
         if (accepted_proposals >= 2U) {
           st.survival[1] = std::max(st.survival[1], 0.18);
         }

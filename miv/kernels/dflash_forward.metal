@@ -1657,9 +1657,11 @@ inline uint selector_choose_position_coupled(
     constant SelectorPositionKey &key, uint row, float maximum,
     thread uint &out_fallback) {
   (void)row_unary;
-  const bool tokens_only_mode = (key.pad != 0u);
+  const bool rejection_draft_mode = (key.sample_top_k & 0x80000000u) != 0u;
+  const uint sample_top_k = key.sample_top_k & 0x7fffffffu;
+  const bool tokens_only_mode = (key.pad != 0u) && !rejection_draft_mode;
   uint chosen = 0u;
-  if (p.temperature <= 0.0f || key.sample_top_k == 1u || p.top_k <= 1u) {
+  if (p.temperature <= 0.0f || sample_top_k == 1u || p.top_k <= 1u) {
     for (uint i = 1u; i < p.top_k; ++i) {
       const uint id_i = row_ids[i];
       const uint id_b = row_ids[chosen];
@@ -1676,11 +1678,15 @@ inline uint selector_choose_position_coupled(
   }
 
   const bool has_filter =
-      (key.sample_top_k > 0u && key.sample_top_k < p.top_k) ||
+      (sample_top_k > 0u && sample_top_k < p.top_k) ||
       (key.top_p < 1.0f) || (key.min_p > 0.0f);
 
-  if (tokens_only_mode) {
+  if (tokens_only_mode || rejection_draft_mode) {
     if (!isfinite(maximum)) {
+      if (!tokens_only_mode) {
+        for (uint i = 0u; i < p.top_k; ++i)
+          row_probs[i] = 0.0f;
+      }
       out_fallback = 1u;
       return 0u;
     }
@@ -1689,7 +1695,7 @@ inline uint selector_choose_position_coupled(
     const float temp_scale =
         (row <= 1u) ? 1.0f : ((row <= 3u) ? 0.90f : 0.94f);
     const float inv_eff_temp = 1.0f / (p.temperature * temp_scale);
-    if (!has_filter) {
+    if (tokens_only_mode && !has_filter) {
       float best = -INFINITY;
       bool has_valid = false;
       for (uint i = 0u; i < p.top_k; ++i) {
@@ -1715,8 +1721,7 @@ inline uint selector_choose_position_coupled(
 
     // Rank candidates directly by conditional energy (unary + predecessor
     // interaction) so top_k / top_p / min_p truncation aligns with the Target
-    // conditional distribution along the drafted prefix rather than blending
-    // back unconditioned unary scores.
+    // conditional distribution along the drafted prefix.
     uint order[32];
     uint valid_n = 0u;
     const uint cap = min(p.top_k, 32u);
@@ -1739,15 +1744,24 @@ inline uint selector_choose_position_coupled(
       order[pos] = i;
     }
     if (valid_n == 0u) {
+      if (!tokens_only_mode) {
+        for (uint i = 0u; i < p.top_k; ++i)
+          row_probs[i] = 0.0f;
+      }
       out_fallback = 1u;
       return 0u;
     }
     const uint top_cond_idx = order[0];
     const float max_e = tg_energies[top_cond_idx];
     const uint eff_k =
-        (key.sample_top_k == 0u) ? valid_n : min(key.sample_top_k, valid_n);
-    if (eff_k <= 1u)
+        (sample_top_k == 0u) ? valid_n : min(sample_top_k, valid_n);
+    if (eff_k <= 1u) {
+      if (!tokens_only_mode) {
+        for (uint i = 0u; i < p.top_k; ++i)
+          row_probs[i] = (i == top_cond_idx) ? 1.0f : 0.0f;
+      }
       return top_cond_idx;
+    }
 
     float sub_prob[32];
     float sub_total = 0.0f;
@@ -1756,14 +1770,18 @@ inline uint selector_choose_position_coupled(
       sub_total += sub_prob[j];
     }
     if (!(sub_total > 0.0f) || !isfinite(sub_total)) {
+      if (!tokens_only_mode) {
+        for (uint i = 0u; i < p.top_k; ++i)
+          row_probs[i] = (i == top_cond_idx) ? 1.0f : 0.0f;
+      }
       out_fallback = 1u;
       return top_cond_idx;
     }
     uint retained = eff_k;
     if (key.top_p < 1.0f) {
       const uint target_k =
-          (key.sample_top_k == 0u) ? min(p.vocab, valid_n + 16u)
-                                   : min(key.sample_top_k, p.vocab);
+          (sample_top_k == 0u) ? min(p.vocab, valid_n + 16u)
+                               : min(sample_top_k, p.vocab);
       float denom = sub_total;
       if (target_k > eff_k) {
         // Bounded Zipfian tail mass beyond selector_top_k (e.g. default
@@ -1791,6 +1809,41 @@ inline uint selector_choose_position_coupled(
       }
       retained = min(retained, min_p_keep);
     }
+
+    if (rejection_draft_mode) {
+      // Option A: export exact top_k/top_p/min_p-truncated and normalized
+      // q_draft(x) in row_probs and draw x ~ q_draft via inverse-CDF using an
+      // independent purpose key (zero CPU tie fallback).
+      for (uint i = 0u; i < p.top_k; ++i)
+        row_probs[i] = 0.0f;
+      float kept_total = 0.0f;
+      for (uint j = 0u; j < retained; ++j)
+        kept_total += sub_prob[j];
+      if (!(kept_total > 0.0f) || !isfinite(kept_total)) {
+        row_probs[top_cond_idx] = 1.0f;
+        out_fallback = 1u;
+        return top_cond_idx;
+      }
+      const float inv_kept = 1.0f / kept_total;
+      for (uint j = 0u; j < retained; ++j)
+        row_probs[order[j]] = sub_prob[j] * inv_kept;
+      if (retained <= 1u)
+        return top_cond_idx;
+      const float u_draft = position_uniform(
+          key.seed, key.position + row - 1u, row, 0x4446325f44524654ul);
+      float cdf = 0.0f;
+      chosen = order[retained - 1u];
+      for (uint j = 0u; j < retained; ++j) {
+        const uint idx = order[j];
+        cdf += row_probs[idx];
+        if (u_draft < cdf) {
+          chosen = idx;
+          break;
+        }
+      }
+      return chosen;
+    }
+
     if (retained <= 1u)
       return top_cond_idx;
 
@@ -1879,7 +1932,7 @@ inline uint selector_choose_position_coupled(
     return 0u;
   }
   const uint eff_k =
-      (key.sample_top_k == 0u) ? valid_n : min(key.sample_top_k, valid_n);
+      (sample_top_k == 0u) ? valid_n : min(sample_top_k, valid_n);
   const float max_e = tg_energies[order[0]];
   float sub_prob[32];
   float sub_total = 0.0f;
@@ -3415,6 +3468,27 @@ inline void coupled_verify_finalize_sample(
     }
     retained = min(retained, min_p_keep);
   }
+  if ((p.reserved & 1u) != 0u) {
+    const bool closed_in_256 =
+        !unlimited_k || exhausted_finite || vocab <= 256u ||
+        (p.top_p < 1.0f && top_p_closed) || min_p_closed;
+    if (!closed_in_256) {
+      result[row] = uint2(0u, 4u);
+      return;
+    }
+    float kept_z = 0.0f;
+    for (uint i = 0u; i < retained; ++i)
+      kept_z += prob[i];
+    if (!(kept_z > 0.0f) || !isfinite(kept_z)) {
+      result[row] = uint2(0u, 2u);
+      return;
+    }
+    const float inv_kept_z = 1.0f / kept_z;
+    for (uint i = 0u; i < retained; ++i)
+      compact_scores[ulong(row) * 256ul + i] = prob[i] * inv_kept_z;
+    result[row] = uint2(retained, 0u);
+    return;
+  }
   if (unlimited_k && extracted_k == 256u && vocab > 256u &&
       !exhausted_finite && !top_p_closed && !min_p_closed) {
     flag |= 4u;
@@ -3519,11 +3593,13 @@ kernel void omlx_m5_coupled_verify_stage2(
       const uint win_bad = sg_bad[0] | sg_bad[1];
       const bool bad =
           (win_bad != 0u) || (win_i >= g.vocab) || !isfinite(win_v);
-      if (!bad && p.temperature > 0.0f) {
+      const bool rej_mode = (p.reserved & 1u) != 0u;
+      if (!bad && (p.temperature > 0.0f || rej_mode)) {
         compact_ids[ulong(row) * 256ul] = win_i;
-        compact_scores[ulong(row) * 256ul] = win_v;
+        compact_scores[ulong(row) * 256ul] = rej_mode ? 1.0f : win_v;
       }
-      result[row] = bad ? uint2(0u, 2u) : uint2(win_i, 0u);
+      result[row] =
+          bad ? uint2(0u, 2u) : uint2(rej_mode ? 1u : win_i, 0u);
     }
     return;
   }
@@ -3775,4 +3851,176 @@ kernel void omlx_m5_coupled_verify_stage2(
   coupled_verify_finalize_sample(row, extracted_k, exhausted_finite,
                                  unlimited_k, full_vocab_z, values, ids, p,
                                  g.vocab, result, compact_ids, compact_scores);
+}
+
+struct CoupledVerifySelectParams {
+  uint width;
+  uint vocab;
+  uint proposal_k;
+  uint pad;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_coupled_verify_select(
+    device const uint2 *sampled [[buffer(0)]],
+    device const uint *proposed [[buffer(1)]],
+    device const uint *compact_ids [[buffer(2)]],
+    device const float *compact_scores [[buffer(3)]],
+    device const uint *proposal_ids [[buffer(4)]],
+    device const float *proposal_q [[buffer(5)]],
+    device uint *licensed [[buffer(6)]],
+    device uint4 *meta [[buffer(7)]],
+    constant CoupledVerifyRow *options [[buffer(8)]],
+    constant CoupledVerifySelectParams &sp [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float res_buf[256];
+
+  if (sp.width == 0u) {
+    if (lane == 0u)
+      meta[0] = uint4(0u, 0u, 0u, 0u);
+    return;
+  }
+  uint flags = 0u;
+  for (uint r = 0u; r < sp.width; ++r)
+    flags |= sampled[r].y;
+  if (flags != 0u) {
+    if (lane == 0u)
+      meta[0] = uint4(0u, 0u, 0u, flags);
+    return;
+  }
+
+  if ((options[0].reserved & 1u) == 0u) {
+    if (lane != 0u)
+      return;
+    uint accepted = 0u;
+    for (uint r = 0u; r + 1u < sp.width; ++r) {
+      licensed[r] = sampled[r].x;
+      if (proposed[r] != sampled[r].x) {
+        meta[0] = uint4(r + 1u, accepted, 1u, 0u);
+        return;
+      }
+      ++accepted;
+    }
+    licensed[sp.width - 1u] = sampled[sp.width - 1u].x;
+    meta[0] = uint4(sp.width, accepted, 0u, 0u);
+    return;
+  }
+
+  // Option A: Provably distribution-lossless stochastic rejection sampling:
+  // accept x ~ q_draft with probability min(1, p_target(x) / q_draft(x)),
+  // otherwise sample correction token from normalized (p_target - q_draft)_+.
+  constexpr ulong kRejectPurpose = 0x52454a31554e4946ul; // "REJ1UNIF"
+  const uint q_cap = min(sp.proposal_k, 32u);
+  uint accepted = 0u;
+
+  for (uint r = 0u; r + 1u < sp.width; ++r) {
+    const uint x = proposed[r];
+    const uint retained = min(sampled[r].x, 256u);
+    if (retained == 0u) {
+      if (lane == 0u)
+        meta[0] = uint4(0u, 0u, 0u, 2u);
+      return;
+    }
+    device const uint *p_ids = compact_ids + ulong(r) * 256ul;
+    device const float *p_probs = compact_scores + ulong(r) * 256ul;
+    device const uint *q_ids = proposal_ids + ulong(r) * 32ul;
+    device const float *q_probs = proposal_q + ulong(r) * 32ul;
+
+    const uint lane_qid = (lane < q_cap) ? q_ids[lane] : 0xffffffffu;
+    const float lane_qp = (lane < q_cap) ? q_probs[lane] : 0.0f;
+
+    const float q_x = simd_sum((lane_qid == x) ? lane_qp : 0.0f);
+    float my_px = 0.0f;
+    for (uint i = lane; i < retained; i += 32u) {
+      if (p_ids[i] == x)
+        my_px += p_probs[i];
+    }
+    const float p_x = simd_sum(my_px);
+
+    const CoupledVerifyRow row_opt = options[r];
+    const float u_acc = position_uniform(
+        row_opt.seed, row_opt.position, 0xACCE9701u, kRejectPurpose);
+    const bool accept =
+        (q_x > 0.0f) ? (p_x >= q_x || (u_acc * q_x < p_x)) : (p_x >= 1.0f);
+    if (accept) {
+      if (lane == 0u)
+        licensed[r] = x;
+      ++accepted;
+      continue;
+    }
+
+    float local_res_sum = 0.0f;
+    for (uint base = 0u; base < retained; base += 32u) {
+      const uint idx = base + lane;
+      const uint vid = (idx < retained) ? p_ids[idx] : 0xffffffffu;
+      const float p_i = (idx < retained) ? p_probs[idx] : 0.0f;
+      float q_i = 0.0f;
+      for (uint c = 0u; c < q_cap; ++c) {
+        const uint cid = simd_broadcast(lane_qid, ushort(c));
+        const float cp = simd_broadcast(lane_qp, ushort(c));
+        if (vid == cid)
+          q_i += cp;
+      }
+      const float res_i = (idx < retained) ? max(0.0f, p_i - q_i) : 0.0f;
+      if (idx < retained)
+        res_buf[idx] = res_i;
+      local_res_sum += res_i;
+    }
+    const float res_total = simd_sum(local_res_sum);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lane == 0u) {
+      uint corr_tok = p_ids[0];
+      if (res_total > 1e-12f && isfinite(res_total)) {
+        const float u_res = position_uniform(
+            row_opt.seed, row_opt.position, 0xC022EC71u, kRejectPurpose);
+        const float thresh = u_res * res_total;
+        float cum = 0.0f;
+        uint last_pos = 0u;
+        bool picked = false;
+        for (uint i = 0u; i < retained; ++i) {
+          const float w = res_buf[i];
+          if (w > 0.0f) {
+            last_pos = i;
+            cum += w;
+            if (thresh < cum) {
+              corr_tok = p_ids[i];
+              picked = true;
+              break;
+            }
+          }
+        }
+        if (!picked)
+          corr_tok = p_ids[last_pos];
+      }
+      licensed[r] = corr_tok;
+      meta[0] = uint4(r + 1u, accepted, 1u, 0u);
+    }
+    return;
+  }
+
+  if (lane == 0u) {
+    const uint brow = sp.width - 1u;
+    const uint retained = min(sampled[brow].x, 256u);
+    if (retained == 0u) {
+      meta[0] = uint4(0u, 0u, 0u, 2u);
+      return;
+    }
+    device const uint *p_ids = compact_ids + ulong(brow) * 256ul;
+    device const float *p_probs = compact_scores + ulong(brow) * 256ul;
+    const CoupledVerifyRow bopt = options[brow];
+    const float u_bon = position_uniform(
+        bopt.seed, bopt.position, 0xB0A05EEDu, kRejectPurpose);
+    float cum = 0.0f;
+    uint bonus_tok = p_ids[retained - 1u];
+    for (uint i = 0u; i < retained; ++i) {
+      cum += p_probs[i];
+      if (u_bon < cum) {
+        bonus_tok = p_ids[i];
+        break;
+      }
+    }
+    licensed[brow] = bonus_tok;
+    meta[0] = uint4(sp.width, accepted, 0u, 0u);
+  }
 }

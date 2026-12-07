@@ -73,6 +73,37 @@ bool trace_native_requests() noexcept {
   return enabled;
 }
 
+enum class DFlashVerifyMode : std::uint8_t {
+  Auto = 0,
+  Rejection = 1,
+  Coupled = 2,
+};
+
+[[nodiscard]] DFlashVerifyMode parse_dflash_verify_mode(std::string_view raw) {
+  if (raw.empty() || raw == "auto" || raw == "AUTO")
+    return DFlashVerifyMode::Auto;
+  if (raw == "rejection" || raw == "REJECTION" || raw == "option_a" ||
+      raw == "stochastic")
+    return DFlashVerifyMode::Rejection;
+  if (raw == "coupled" || raw == "COUPLED" || raw == "option_b")
+    return DFlashVerifyMode::Coupled;
+  throw std::invalid_argument(
+      "dflash_verify_mode must be auto, rejection, or coupled");
+}
+
+[[nodiscard]] DFlashVerifyMode
+resolve_dflash_verify_mode(const LoadOptions &options) {
+  if (const auto it = options.path_overrides.find("dflash_verify_mode");
+      it != options.path_overrides.end()) {
+    return parse_dflash_verify_mode(it->second);
+  }
+  if (const char *env = std::getenv("OMLX_M5_DFLASH_VERIFY_MODE");
+      env != nullptr && *env != '\0') {
+    return parse_dflash_verify_mode(env);
+  }
+  return DFlashVerifyMode::Auto;
+}
+
 class LoadProgressTracker final {
 public:
   explicit LoadProgressTracker(LoadProgressCallback cb) : cb_(std::move(cb)) {}
@@ -917,6 +948,7 @@ public:
         resolve_rolling_prefix_cache(options, cache_budget_bytes);
     prefix_cache_persist_on_shutdown = options.prefix_cache_persist_on_shutdown;
     prompt_lookup_mode = options.speculative.prompt_lookup;
+    dflash_verify_mode = resolve_dflash_verify_mode(options);
     gpu_arbiter = options.gpu_arbiter;
     uma_arbiter =
         options.uma_arbiter != nullptr
@@ -2895,6 +2927,10 @@ public:
     return index ? extra_slots.at(index - 1).verifier.get()
                  : gpu_verifier.get();
   }
+  const TargetGpuVerifier *verifier_at(std::size_t index) const {
+    return index ? extra_slots.at(index - 1).verifier.get()
+                 : gpu_verifier.get();
+  }
   RequestGpuSampler &request_sampler_at(std::size_t index, bool need_penalties) {
     auto &entry = slot_request_samplers.at(index);
     const auto vocabulary = std::uint32_t(config.vocab_size);
@@ -3713,6 +3749,7 @@ public:
   bool rolling_prefix_cache = false;
   bool prefix_cache_persist_on_shutdown = true;
   PromptLookupMode prompt_lookup_mode = PromptLookupMode::Auto;
+  DFlashVerifyMode dflash_verify_mode = DFlashVerifyMode::Auto;
   bool chunked_prefill_enabled = true;
   bool publish_warm_anchor = true;
   bool yield_for_warm_admission = true;
@@ -4809,9 +4846,38 @@ public:
         position, valid);
   }
 
+  // [MODEL:Qwen4-35B-A3B] Selects Option A (provably distribution-lossless
+  // stochastic rejection sampling: min(1, p_target(x)/q_draft(x)) + normalized
+  // residual (p_target - q_draft)_+ with aligned top_k/top_p/min_p target &
+  // draft distributions) vs Option B (PositionCoupledV1 Gumbel coupling) for
+  // DFlash2 temp > 0 verification. Toggle via OMLX_M5_DFLASH_VERIFY_MODE.
+  [[nodiscard]] bool use_dflash_rejection_verify() const noexcept {
+    if (owner_.sampling_contract != SamplingContract::PositionCoupledV1 ||
+        draft() == nullptr || verifier() == nullptr ||
+        sampling_.temperature <= 0.0F || use_verify_parity_t1()) {
+      return false;
+    }
+    if (owner_.dflash_verify_mode == DFlashVerifyMode::Coupled) {
+      return false;
+    }
+    if (owner_.dflash_verify_mode == DFlashVerifyMode::Rejection) {
+      return true;
+    }
+    return is_qwen4_35b_a3b();
+  }
+
+  [[nodiscard]] bool dflash_tokens_only() const noexcept {
+    return owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
+           verifier() != nullptr && !use_dflash_rejection_verify();
+  }
+
   [[nodiscard]] SamplingCouplingKey draft_coupling_key() const noexcept {
-    return make_target_coupling_key(sampling_, owner_.sampling_contract,
-                                    /*legacy_draft=*/true);
+    auto key = make_target_coupling_key(sampling_, owner_.sampling_contract,
+                                        /*legacy_draft=*/true);
+    if (use_dflash_rejection_verify()) {
+      key.top_k |= 0x80000000U;
+    }
+    return key;
   }
 
   [[nodiscard]] VerificationResult verify_cpu_fallback(
@@ -6689,9 +6755,7 @@ public:
         }
         const bool cpu_sel =
             owner_.context.capabilities().profile.probe.apple_gpu_family < 9;
-        const bool tokens_only =
-            owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
-            verifier() != nullptr;
+        const bool tokens_only = dflash_tokens_only();
         pending_proposal_ =
             pending_cost_->measure(RoundCostRecorder::draft, [&] {
               return invoke_draft_propose(
@@ -7719,6 +7783,7 @@ private:
     return mtp() != nullptr && mtp_primed_ && !mtp_exited_;
   }
   TargetGpuVerifier *verifier() { return owner_.verifier_at(slot_); }
+  const TargetGpuVerifier *verifier() const { return owner_.verifier_at(slot_); }
 
   void flush_in_flight_prefill(bool had_active_decodes,
                                bool account_wall = true) {
@@ -8525,9 +8590,7 @@ private:
     if (k) {
       const bool cpu_sel =
           owner_.context.capabilities().profile.probe.apple_gpu_family < 9;
-      const bool tokens_only =
-          owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
-          verifier() != nullptr;
+      const bool tokens_only = dflash_tokens_only();
       prepare_draft_target();
       proposal = cost.measure(RoundCostRecorder::draft, [&] {
         return invoke_draft_propose(
@@ -10704,9 +10767,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         df_slices.reserve(df_idxs.size());
         for (std::size_t s : df_idxs) {
           auto *task = staged[s].task;
-          const bool tokens_only =
-              owner.sampling_contract == SamplingContract::PositionCoupledV1 &&
-              task->verifier() != nullptr;
+          const bool tokens_only = task->dflash_tokens_only();
           df_slices.push_back(DFlashPackedSlotSlice{
               .slot_draft = task->draft(),
               .anchor = task->anchor_,
@@ -10743,9 +10804,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       std::vector<std::size_t> draft_icb_pos;
       for (std::size_t k = 0; k < df_idxs.size(); ++k) {
         auto *task = staged[df_idxs[k]].task;
-        const bool tokens_only =
-            owner.sampling_contract == SamplingContract::PositionCoupledV1 &&
-            task->verifier() != nullptr;
+        const bool tokens_only = task->dflash_tokens_only();
         try {
           preps[k] = task->pending_cost_->measure(RoundCostRecorder::draft, [&] {
             return invoke_draft_prepare_propose(
@@ -10799,9 +10858,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       }
     } else if (df_idxs.size() == 1U) {
       auto *task = staged[df_idxs[0]].task;
-      const bool tokens_only =
-          owner.sampling_contract == SamplingContract::PositionCoupledV1 &&
-          task->verifier() != nullptr;
+      const bool tokens_only = task->dflash_tokens_only();
       try {
         auto res = task->pending_cost_->measure(RoundCostRecorder::draft, [&] {
           return invoke_draft_propose(
