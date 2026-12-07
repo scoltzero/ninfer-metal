@@ -2476,6 +2476,12 @@ public:
                                  std::min(131072U, max_active_env),
                                  std::min(262144U, max_active_env),
                                  max_active_env};
+      // [MODEL:Qwen4-35B-A3B] Add 512 (enables 0-scratch t1_single_pass_hd256 under speculative_enabled)
+      // and 16384 (tightens 8K..16K QSA 2-pass indexer TGs on W2/W3/W4) split envelopes.
+      if (config.is_qwen4_exp && h == 2048U && config.num_experts == 256) {
+        envelopes.push_back(std::min(512U, max_active_env));
+        envelopes.push_back(std::min(16384U, max_active_env));
+      }
       std::ranges::sort(envelopes);
       envelopes.erase(std::unique(envelopes.begin(), envelopes.end()),
                       envelopes.end());

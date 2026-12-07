@@ -16,6 +16,12 @@ __attribute__((always_inline)) inline uint qsa_score_radix_key(uint u) {
              : (u | 0x80000000u);
 }
 
+// [MODEL:Qwen4-35B-A3B] Canonicalize IEEE-754 -0.0f (0x80000000u) to +0.0f (0u)
+// before unsigned uint32 atomic radix selection and page-score max tracking.
+__attribute__((always_inline)) inline uint qsa_nonneg_score_bits(float s) {
+  return as_type<uint>(s) & 0x7FFFFFFFu;
+}
+
 kernel void qwen4_index_append(device const bfloat *qk, device bfloat *raw,
                                constant QsaParams &p,
                                uint i [[thread_position_in_grid]]) {
@@ -2045,7 +2051,7 @@ inline void qwen4_index_t1_fused_impl(
     sum += max(simd_sum((d2.x + d2.y) + (d2.z + d2.w)), 0.0f);
     sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
     if (lane == 0u) {
-      const uint key = as_type<uint>(precise::divide(sum, div));
+      const uint key = qsa_nonneg_score_bits(precise::divide(sum, div));
       if (use_tg_scores) {
         tg_scores[b] = key;
       } else {
@@ -3197,7 +3203,7 @@ inline void qwen4_index_t1_multi_fused_impl(
     sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
     if (lane == 0u) {
       atomic_store_explicit(&scores_u32[last_blk],
-                            as_type<uint>(precise::divide(sum, div)),
+                            qsa_nonneg_score_bits(precise::divide(sum, div)),
                             memory_order_relaxed);
     }
   }
@@ -3216,7 +3222,7 @@ inline void qwen4_index_t1_multi_fused_impl(
     sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
     if (lane == 0u) {
       atomic_store_explicit(&scores_u32[b],
-                            as_type<uint>(precise::divide(sum, div)),
+                            qsa_nonneg_score_bits(precise::divide(sum, div)),
                             memory_order_relaxed);
     }
   }
@@ -3424,7 +3430,7 @@ inline void qwen4_index_bt_multi_fused_impl(
       sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
       if (lane == 0u) {
         atomic_store_explicit(&row_u32[b],
-                              as_type<uint>(precise::divide(sum, div)),
+                              qsa_nonneg_score_bits(precise::divide(sum, div)),
                               memory_order_relaxed);
       }
       simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -3445,7 +3451,7 @@ inline void qwen4_index_bt_multi_fused_impl(
     sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
     if (lane == 0u) {
       atomic_store_explicit(&row_u32[b],
-                            as_type<uint>(precise::divide(sum, div)),
+                            qsa_nonneg_score_bits(precise::divide(sum, div)),
                             memory_order_relaxed);
     }
   }
@@ -3679,7 +3685,7 @@ kernel void qwen4_index_scores_select(
       sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
       if (lane == 0u) {
         atomic_store_explicit(&row_u32[b],
-                              as_type<uint>(precise::divide(sum, div)),
+                              qsa_nonneg_score_bits(precise::divide(sum, div)),
                               memory_order_relaxed);
       }
     }
@@ -3695,7 +3701,7 @@ kernel void qwen4_index_scores_select(
       }
       if (lane == 0u) {
         atomic_store_explicit(&row_u32[b],
-                              as_type<uint>(precise::divide(sum, div)),
+                              qsa_nonneg_score_bits(precise::divide(sum, div)),
                               memory_order_relaxed);
       }
     }
@@ -3813,7 +3819,7 @@ inline void qwen4_index_t1_multi_fused_kv_accel_impl(
     sum += max(simd_sum((d2.x + d2.y) + (d2.z + d2.w)), 0.0f);
     sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
     if (lane == 0u) {
-      const uint raw_u = as_type<uint>(precise::divide(sum, div));
+      const uint raw_u = qsa_nonneg_score_bits(precise::divide(sum, div));
       const uint lp = qsa_kv_accel_lpage(last_blk, p.ratio, page_tokens);
       if (track_page_scores) {
         atomic_fetch_max_explicit(&page_scores_u32[lp], raw_u,
@@ -3841,7 +3847,7 @@ inline void qwen4_index_t1_multi_fused_kv_accel_impl(
     sum += max(simd_sum((d2.x + d2.y) + (d2.z + d2.w)), 0.0f);
     sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
     if (lane == 0u) {
-      const uint raw_u = as_type<uint>(precise::divide(sum, div));
+      const uint raw_u = qsa_nonneg_score_bits(precise::divide(sum, div));
       const uint lp = qsa_kv_accel_lpage(b, p.ratio, page_tokens);
       if (track_page_scores) {
         atomic_fetch_max_explicit(&page_scores_u32[lp], raw_u,
@@ -4059,7 +4065,7 @@ inline void qwen4_index_bt_multi_fused_kv_accel_impl(
       sum += max(simd_sum((d2.x + d2.y) + (d2.z + d2.w)), 0.0f);
       sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
       if (lane == 0u) {
-        const uint raw_u = as_type<uint>(precise::divide(sum, div));
+        const uint raw_u = qsa_nonneg_score_bits(precise::divide(sum, div));
         const uint lp = qsa_kv_accel_lpage(b, p.ratio, page_tokens);
         if (track_page_scores) {
           atomic_fetch_max_explicit(&page_scores_u32[lp], raw_u,
@@ -4088,7 +4094,7 @@ inline void qwen4_index_bt_multi_fused_kv_accel_impl(
     sum += max(simd_sum((d2.x + d2.y) + (d2.z + d2.w)), 0.0f);
     sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
     if (lane == 0u) {
-      const uint raw_u = as_type<uint>(precise::divide(sum, div));
+      const uint raw_u = qsa_nonneg_score_bits(precise::divide(sum, div));
       const uint lp = qsa_kv_accel_lpage(b, p.ratio, page_tokens);
       if (track_page_scores) {
         atomic_fetch_max_explicit(&page_scores_u32[lp], raw_u,
@@ -4343,7 +4349,7 @@ kernel void qwen4_index_scores_select_kv_accel(
       sum += max(simd_sum((d2.x + d2.y) + (d2.z + d2.w)), 0.0f);
       sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
       if (lane == 0u) {
-        const uint raw_u = as_type<uint>(precise::divide(sum, div));
+        const uint raw_u = qsa_nonneg_score_bits(precise::divide(sum, div));
         const uint lp = qsa_kv_accel_lpage(b, p.ratio, page_tokens);
         if (track_page_scores) {
           atomic_fetch_max_explicit(&page_scores_u32[lp], raw_u,
@@ -4367,7 +4373,7 @@ kernel void qwen4_index_scores_select_kv_accel(
         sum += max(simd_sum(dot), 0.0f);
       }
       if (lane == 0u) {
-        const uint raw_u = as_type<uint>(precise::divide(sum, div));
+        const uint raw_u = qsa_nonneg_score_bits(precise::divide(sum, div));
         const uint lp = qsa_kv_accel_lpage(b, p.ratio, page_tokens);
         if (track_page_scores) {
           atomic_fetch_max_explicit(&page_scores_u32[lp], raw_u,
@@ -4499,7 +4505,7 @@ kernel void qwen4_index_scores_only_kv_accel(
       sum += max(simd_sum((d2.x + d2.y) + (d2.z + d2.w)), 0.0f);
       sum += max(simd_sum((d3.x + d3.y) + (d3.z + d3.w)), 0.0f);
       if (lane == 0u) {
-        const uint raw_u = as_type<uint>(precise::divide(sum, div));
+        const uint raw_u = qsa_nonneg_score_bits(precise::divide(sum, div));
         const uint lp = qsa_kv_accel_lpage(b, p.ratio, page_tokens);
         if (track_page_scores) {
           atomic_fetch_max_explicit(&page_scores_u32[lp], raw_u,
@@ -4523,7 +4529,7 @@ kernel void qwen4_index_scores_only_kv_accel(
         sum += max(simd_sum(dot), 0.0f);
       }
       if (lane == 0u) {
-        const uint raw_u = as_type<uint>(precise::divide(sum, div));
+        const uint raw_u = qsa_nonneg_score_bits(precise::divide(sum, div));
         const uint lp = qsa_kv_accel_lpage(b, p.ratio, page_tokens);
         if (track_page_scores) {
           atomic_fetch_max_explicit(&page_scores_u32[lp], raw_u,

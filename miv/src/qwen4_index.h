@@ -403,7 +403,7 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
     std::vector<std::byte> params, std::optional<U32> tok_word,
     std::optional<U32> pos_word, U32 gpu_cores = 80U,
     bool allow_split = true, Ref split_done = {},
-    bool use_nax_prefill = false) {
+    bool use_nax_prefill = false, bool allow_dynamic_gqa12_bt = false) {
   const U32 qh = U32(c.num_attention_heads);
   const U32 kvh = U32(c.num_key_value_heads);
   const U32 gqa = qh / kvh;
@@ -426,8 +426,11 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
       qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA");
   const bool gqa12_use_2pass =
       qwen4_index_env_bool("OMLX_M5_QSA_GQA12_2PASS", true);
+  // [MODEL:Qwen4-35B-A3B] Default Qwen4-35B-A3B (is_qwen4_exp, H=2048, E=256) to race-free 2-pass
+  // Split-KV and enable dynamic-token T<=8 single-stream verify on GQA-12 MMA matching T=1 MMA.
   const bool is_qwen4_35b_att =
-      (c.hidden_size == 2048 && c.num_experts == 256);
+      (c.is_qwen4_exp || c.indexer_budget > 0) && c.hidden_size == 2048 &&
+      c.num_experts == 256;
   const bool allow_self_merge =
       is_qwen4_35b_att
           ? qwen4_index_env_enabled("OMLX_M5_QSA_ALLOW_SELF_MERGE")
@@ -438,7 +441,11 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
   const bool gqa12_enable_bt =
       qwen4_index_env_bool("OMLX_M5_QSA_GQA12_ENABLE_BT", gpu_cores >= 64U);
   const bool gqa12_token_eligible =
-      (t == 1U) || (gqa12_enable_bt && !tok_word.has_value() && t <= 8U);
+      (t == 1U) ||
+      (gqa12_enable_bt &&
+       (!tok_word.has_value() || is_qwen4_35b_att ||
+        allow_dynamic_gqa12_bt) &&
+       t <= 8U);
 
   // 0a. Short-Context T=1 Fast Path (`0 < env <= 512`, i.e. pos <= 511):
   //     Route directly to 0-atomic, 0-scratch `t1_single_pass_*_hd256`
