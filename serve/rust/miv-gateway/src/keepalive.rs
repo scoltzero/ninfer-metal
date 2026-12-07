@@ -243,7 +243,7 @@ fn try_fast_rewrite_openai_data_line(
         }
     }
 
-    if !is_openai_chunk {
+    if !is_openai_chunk || (echo_model_json.is_some() && model_span.is_none()) {
         return false;
     }
 
@@ -1531,6 +1531,34 @@ data: {"type":"response.completed","sequence_number":3,"response":{"id":"resp_1"
             .unwrap();
         let vs: Value = serde_json::from_str(sline).unwrap();
         assert_eq!(vs["message"]["model"], "claude-sonnet-4-6");
+
+        // Non-standard key order where `"model"` appears AFTER `"choices"` must fall back
+        // to the Value path so `echo_model` rewrite is never silently skipped.
+        let model_after_choices = br#"data: {"id":"chatcmpl-smg","object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}],"model":"Qwen4-35B-A3B"}
+
+"#;
+        let rwm = rewrite_sse_chunk(
+            model_after_choices,
+            Some("chatcmpl-miv-99"),
+            true,
+            Some("omlx/qwen"),
+            0,
+        )
+        .unwrap();
+        let vm: Value = serde_json::from_str(
+            std::str::from_utf8(&rwm)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("data: ")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(vm["id"], "chatcmpl-miv-99");
+        assert_eq!(vm["model"], "omlx/qwen");
+        assert!(vm["choices"][0]["delta"].get("role").is_none());
+        assert_eq!(vm["choices"][0]["delta"]["content"], "ok");
     }
 
     #[test]

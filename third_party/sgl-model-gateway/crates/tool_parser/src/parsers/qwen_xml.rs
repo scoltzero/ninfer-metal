@@ -552,8 +552,9 @@ fn scan_function_body<'a>(body: &'a str, is_eof: bool) -> (Vec<(&'a str, &'a str
             break;
         }
         // Skip unexpected text outside parameter tags up to next `<`.
-        if let Some(next_lt) = rem[1..].find('<') {
-            cursor += 1 + next_lt;
+        let skip = rem.chars().next().map_or(0, char::len_utf8);
+        if let Some(next_lt) = rem[skip..].find('<') {
+            cursor += skip + next_lt;
         } else {
             break;
         }
@@ -973,10 +974,12 @@ impl ToolParser for QwenXmlParser {
                     break;
                 }
                 // Skip stray non-tag text inside `<tool_call>` up to next `<`.
-                if let Some(next_lt) = self.buffer[1..].find('<') {
-                    self.buffer.drain(..1 + next_lt);
+                let skip = self.buffer.chars().next().map_or(0, char::len_utf8);
+                if let Some(next_lt) = self.buffer[skip..].find('<') {
+                    self.buffer.drain(..skip + next_lt);
                     continue;
                 }
+                self.buffer.clear();
                 break;
             }
 
@@ -1155,8 +1158,9 @@ impl ToolParser for QwenXmlParser {
                     break;
                 }
                 // Skip unexpected text outside parameter tags up to next `<`.
-                if let Some(next_lt) = self.buffer[1..].find('<') {
-                    self.buffer.drain(..1 + next_lt);
+                let skip = self.buffer.chars().next().map_or(0, char::len_utf8);
+                if let Some(next_lt) = self.buffer[skip..].find('<') {
+                    self.buffer.drain(..skip + next_lt);
                     continue;
                 }
                 self.buffer.clear();
@@ -1854,5 +1858,31 @@ mod tests {
             acc4.push_str(&c.parameters);
         }
         assert_eq!(acc4, "{}");
+
+        // 4. Stray multi-byte UTF-8 text inside `<tool_call>` and before `<parameter=...>`
+        // must never panic on char boundaries in either streaming or complete mode.
+        let stray_in_fn = "<tool_call>\n<function=f>中文🚀<parameter=path>ok.rs</parameter>\n<parameter=offset>7</parameter>\n</function>\n</tool_call>";
+        let (_, complete_calls) = QwenXmlParser::new()
+            .parse_complete_with_tools(stray_in_fn, &tools)
+            .await
+            .unwrap();
+        assert_eq!(complete_calls.len(), 1);
+        let vc: Value = serde_json::from_str(&complete_calls[0].function.arguments).unwrap();
+        assert_eq!(vc["path"], "ok.rs");
+        assert_eq!(vc["offset"], 7);
+
+        let stray_in_env_and_fn = "<tool_call>中文🚀<function=f>中文🚀<parameter=path>ok.rs</parameter>\n<parameter=offset>7</parameter>\n</function></tool_call>";
+        let mut p5 = QwenXmlParser::new();
+        let mut acc5 = String::new();
+        for ch in stray_in_env_and_fn.chars().collect::<Vec<_>>().chunks(3) {
+            let s: String = ch.iter().collect();
+            let r5 = p5.parse_incremental(&s, &tools).await.unwrap();
+            for c in r5.calls {
+                acc5.push_str(&c.parameters);
+            }
+        }
+        let v5: Value = serde_json::from_str(&acc5).unwrap();
+        assert_eq!(v5["path"], "ok.rs");
+        assert_eq!(v5["offset"], 7);
     }
 }
