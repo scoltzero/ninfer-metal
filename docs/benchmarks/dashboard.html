@@ -247,10 +247,11 @@
     // 3-way run (null renders as clean Pending/TBD slots; any populated numbers
     // immediately render grouped bars, SVG prefill curves, and speedup badges).
     // =========================================================================
-    const PREFILL_POINTS = ['≤512', '4K', '16K', '32K', '64K', '70K', '128K', '256K'];
+    const PREFILL_POINTS_256K = ['≤512', '4K', '16K', '32K', '64K', '70K', '128K', '256K'];
+    const PREFILL_POINTS_1M = ['≤512', '4K', '16K', '32K', '64K', '70K', '128K', '256K', '512K', '1M'];
 
-    function emptyPrefillSeries() {
-      return PREFILL_POINTS.map(len => ({ len, ttft_ms: null, prefill_tps: null, peak_uma_gib: null }));
+    function emptyPrefillSeries(points = PREFILL_POINTS_256K) {
+      return points.map(len => ({ len, ttft_ms: null, prefill_tps: null, peak_uma_gib: null }));
     }
 
     const BENCHMARK_DATA = {
@@ -259,44 +260,45 @@
       hardware: 'Apple M5 Ultra (80-GPU Apple10 NAX · 1,100 GB/s UMA · 256 GiB)',
       engines: [
         { key: 'miv', color: '--pine', en: 'ninfer-metal (miv) · MIVFP4e', zh: 'ninfer-metal (miv) · MIVFP4e' },
-        { key: 'fastest_alt', color: '--slate', en: 'splash / mlx / GGUF (Fastest)', zh: 'splash / mlx / GGUF（三者最快）' },
+        { key: 'splash', color: '--slate', en: 'Splash · MLX (GGUF Prefill +8% est.)', zh: 'Splash · MLX（冷预填附 GGUF +8% 估算）' },
         { key: 'omlx', color: '--taupe', en: 'oMLX · oQ4e', zh: 'oMLX · oQ4e' },
       ],
       models: {
         'qwen38-27b': {
           name: 'Qwen3.8-27B',
-          arch_en: 'Arch-2 · 3:1 GDN + GQA Dense (27B)',
-          arch_zh: 'Arch-2 · 3:1 GDN + GQA 稠密 (27B)',
+          arch_en: 'Arch-2 · 3:1 GDN + GQA Dense (27B · 1M Config)',
+          arch_zh: 'Arch-2 · 3:1 GDN + GQA 稠密 (27B · 1M 基础配置)',
           rec_conc: 'B = 1–4',
           miv_spec: 'MIVFP4e + DFlash2-MIVFP4',
-          fastest_alt_label: 'TBD (splash / mlx / GGUF)',
-          prefill: { miv: emptyPrefillSeries(), fastest_alt: emptyPrefillSeries(), omlx: emptyPrefillSeries() },
+          splash_format_label: 'TBD (Splash MLX / GGUF)',
+          prefill_points: PREFILL_POINTS_1M,
+          prefill: { miv: emptyPrefillSeries(PREFILL_POINTS_1M), splash: emptyPrefillSeries(PREFILL_POINTS_1M), omlx: emptyPrefillSeries(PREFILL_POINTS_1M) },
           workloads: {
             w1_coding_math: {
               miv: { decode_tps: null, al: null, ttft_ms: null },
-              fastest_alt: { decode_tps: null, al: null, ttft_ms: null, engine_tag: null },
+              splash: { decode_tps: null, al: null, ttft_ms: null, format_tag: null },
               omlx: { decode_tps: null, al: null, ttft_ms: null },
             },
             w2_thinking: {
               miv: { think_tps: null, answer_tps: null, al: null, max_gap_ms: null },
-              fastest_alt: { think_tps: null, answer_tps: null, al: null, max_gap_ms: null, engine_tag: null },
+              splash: { think_tps: null, answer_tps: null, al: null, max_gap_ms: null, format_tag: null },
               omlx: { think_tps: null, answer_tps: null, al: null, max_gap_ms: null },
             },
             w3_claudecode: {
               miv: { followup_ttft_p50_ms: null, followup_ttft_p95_ms: null, l3_hit_pct: null, recomputed_tok_turn: null, max_gap_ms: null, tpot_p95_ms: null, wall_time_s: null },
-              fastest_alt: { followup_ttft_p50_ms: null, followup_ttft_p95_ms: null, l3_hit_pct: null, recomputed_tok_turn: null, max_gap_ms: null, tpot_p95_ms: null, wall_time_s: null, engine_tag: null },
+              splash: { followup_ttft_p50_ms: null, followup_ttft_p95_ms: null, l3_hit_pct: null, recomputed_tok_turn: null, max_gap_ms: null, tpot_p95_ms: null, wall_time_s: null, format_tag: null },
               omlx: { followup_ttft_p50_ms: null, followup_ttft_p95_ms: null, l3_hit_pct: null, recomputed_tok_turn: null, max_gap_ms: null, tpot_p95_ms: null, wall_time_s: null },
             },
             w4_temp0_nothink: {
               miv: { ar_tps: null, spec_tps: null },
-              fastest_alt: { ar_tps: null, spec_tps: null, engine_tag: null },
+              splash: { ar_tps: null, spec_tps: null, format_tag: null },
               omlx: { ar_tps: null, spec_tps: null },
             },
           },
           concurrency_uma: {
             rec_b: 4,
             miv: { peak_uma_gib: null, b1_decode_tps: null, rec_b_per_stream_tps: null, rec_b_agg_decode_tps: null, rec_b_e2e_tps: null, ppl_delta: null, niah: null, tool_json_pass: null },
-            fastest_alt: { peak_uma_gib: null, b1_decode_tps: null, rec_b_per_stream_tps: null, rec_b_agg_decode_tps: null, rec_b_e2e_tps: null, ppl_delta: null, niah: null, tool_json_pass: null },
+            splash: { peak_uma_gib: null, b1_decode_tps: null, rec_b_per_stream_tps: null, rec_b_agg_decode_tps: null, rec_b_e2e_tps: null, ppl_delta: null, niah: null, tool_json_pass: null },
             omlx: { peak_uma_gib: null, b1_decode_tps: null, rec_b_per_stream_tps: null, rec_b_agg_decode_tps: null, rec_b_e2e_tps: null, ppl_delta: null, niah: null, tool_json_pass: null },
           },
         },
@@ -306,34 +308,35 @@
           arch_zh: 'Arch-3a · GDN + QSA + 4-Stream HC + PLE (180B-A6B, 512×10, H=2560)',
           rec_conc: 'B = 1–2',
           miv_spec: 'MIVFP4e + DFlash2-Q8 / MTP',
-          fastest_alt_label: 'TBD (splash / mlx / GGUF)',
-          prefill: { miv: emptyPrefillSeries(), fastest_alt: emptyPrefillSeries(), omlx: emptyPrefillSeries() },
+          splash_format_label: 'TBD (Splash MLX / GGUF)',
+          prefill_points: PREFILL_POINTS_256K,
+          prefill: { miv: emptyPrefillSeries(), splash: emptyPrefillSeries(), omlx: emptyPrefillSeries() },
           workloads: {
             w1_coding_math: {
               miv: { decode_tps: null, al: null, ttft_ms: null },
-              fastest_alt: { decode_tps: null, al: null, ttft_ms: null, engine_tag: null },
+              splash: { decode_tps: null, al: null, ttft_ms: null, format_tag: null },
               omlx: { decode_tps: null, al: null, ttft_ms: null },
             },
             w2_thinking: {
               miv: { think_tps: null, answer_tps: null, al: null, max_gap_ms: null },
-              fastest_alt: { think_tps: null, answer_tps: null, al: null, max_gap_ms: null, engine_tag: null },
+              splash: { think_tps: null, answer_tps: null, al: null, max_gap_ms: null, format_tag: null },
               omlx: { think_tps: null, answer_tps: null, al: null, max_gap_ms: null },
             },
             w3_claudecode: {
               miv: { followup_ttft_p50_ms: null, followup_ttft_p95_ms: null, l3_hit_pct: null, recomputed_tok_turn: null, max_gap_ms: null, tpot_p95_ms: null, wall_time_s: null },
-              fastest_alt: { followup_ttft_p50_ms: null, followup_ttft_p95_ms: null, l3_hit_pct: null, recomputed_tok_turn: null, max_gap_ms: null, tpot_p95_ms: null, wall_time_s: null, engine_tag: null },
+              splash: { followup_ttft_p50_ms: null, followup_ttft_p95_ms: null, l3_hit_pct: null, recomputed_tok_turn: null, max_gap_ms: null, tpot_p95_ms: null, wall_time_s: null, format_tag: null },
               omlx: { followup_ttft_p50_ms: null, followup_ttft_p95_ms: null, l3_hit_pct: null, recomputed_tok_turn: null, max_gap_ms: null, tpot_p95_ms: null, wall_time_s: null },
             },
             w4_temp0_nothink: {
               miv: { ar_tps: null, spec_tps: null },
-              fastest_alt: { ar_tps: null, spec_tps: null, engine_tag: null },
+              splash: { ar_tps: null, spec_tps: null, format_tag: null },
               omlx: { ar_tps: null, spec_tps: null },
             },
           },
           concurrency_uma: {
             rec_b: 2,
             miv: { peak_uma_gib: null, b1_decode_tps: null, rec_b_per_stream_tps: null, rec_b_agg_decode_tps: null, rec_b_e2e_tps: null, ppl_delta: null, niah: null, tool_json_pass: null },
-            fastest_alt: { peak_uma_gib: null, b1_decode_tps: null, rec_b_per_stream_tps: null, rec_b_agg_decode_tps: null, rec_b_e2e_tps: null, ppl_delta: null, niah: null, tool_json_pass: null },
+            splash: { peak_uma_gib: null, b1_decode_tps: null, rec_b_per_stream_tps: null, rec_b_agg_decode_tps: null, rec_b_e2e_tps: null, ppl_delta: null, niah: null, tool_json_pass: null },
             omlx: { peak_uma_gib: null, b1_decode_tps: null, rec_b_per_stream_tps: null, rec_b_agg_decode_tps: null, rec_b_e2e_tps: null, ppl_delta: null, niah: null, tool_json_pass: null },
           },
         },
@@ -343,34 +346,35 @@
           arch_zh: 'Arch-3b · GDN + QSA + 4-Stream HC + PLE (35B-A3B, 256×8, H=2048)',
           rec_conc: 'B = 1–4 (Batch 8)',
           miv_spec: 'MIVFP4e + RadixArk DFlash2-MIVFP4',
-          fastest_alt_label: 'TBD (splash / mlx / GGUF)',
-          prefill: { miv: emptyPrefillSeries(), fastest_alt: emptyPrefillSeries(), omlx: emptyPrefillSeries() },
+          splash_format_label: 'TBD (Splash MLX / GGUF)',
+          prefill_points: PREFILL_POINTS_256K,
+          prefill: { miv: emptyPrefillSeries(), splash: emptyPrefillSeries(), omlx: emptyPrefillSeries() },
           workloads: {
             w1_coding_math: {
               miv: { decode_tps: null, al: null, ttft_ms: null },
-              fastest_alt: { decode_tps: null, al: null, ttft_ms: null, engine_tag: null },
+              splash: { decode_tps: null, al: null, ttft_ms: null, format_tag: null },
               omlx: { decode_tps: null, al: null, ttft_ms: null },
             },
             w2_thinking: {
               miv: { think_tps: null, answer_tps: null, al: null, max_gap_ms: null },
-              fastest_alt: { think_tps: null, answer_tps: null, al: null, max_gap_ms: null, engine_tag: null },
+              splash: { think_tps: null, answer_tps: null, al: null, max_gap_ms: null, format_tag: null },
               omlx: { think_tps: null, answer_tps: null, al: null, max_gap_ms: null },
             },
             w3_claudecode: {
               miv: { followup_ttft_p50_ms: null, followup_ttft_p95_ms: null, l3_hit_pct: null, recomputed_tok_turn: null, max_gap_ms: null, tpot_p95_ms: null, wall_time_s: null },
-              fastest_alt: { followup_ttft_p50_ms: null, followup_ttft_p95_ms: null, l3_hit_pct: null, recomputed_tok_turn: null, max_gap_ms: null, tpot_p95_ms: null, wall_time_s: null, engine_tag: null },
+              splash: { followup_ttft_p50_ms: null, followup_ttft_p95_ms: null, l3_hit_pct: null, recomputed_tok_turn: null, max_gap_ms: null, tpot_p95_ms: null, wall_time_s: null, format_tag: null },
               omlx: { followup_ttft_p50_ms: null, followup_ttft_p95_ms: null, l3_hit_pct: null, recomputed_tok_turn: null, max_gap_ms: null, tpot_p95_ms: null, wall_time_s: null },
             },
             w4_temp0_nothink: {
               miv: { ar_tps: null, spec_tps: null },
-              fastest_alt: { ar_tps: null, spec_tps: null, engine_tag: null },
+              splash: { ar_tps: null, spec_tps: null, format_tag: null },
               omlx: { ar_tps: null, spec_tps: null },
             },
           },
           concurrency_uma: {
             rec_b: 4,
             miv: { peak_uma_gib: null, b1_decode_tps: null, rec_b_per_stream_tps: null, rec_b_agg_decode_tps: null, rec_b_e2e_tps: null, ppl_delta: null, niah: null, tool_json_pass: null },
-            fastest_alt: { peak_uma_gib: null, b1_decode_tps: null, rec_b_per_stream_tps: null, rec_b_agg_decode_tps: null, rec_b_e2e_tps: null, ppl_delta: null, niah: null, tool_json_pass: null },
+            splash: { peak_uma_gib: null, b1_decode_tps: null, rec_b_per_stream_tps: null, rec_b_agg_decode_tps: null, rec_b_e2e_tps: null, ppl_delta: null, niah: null, tool_json_pass: null },
             omlx: { peak_uma_gib: null, b1_decode_tps: null, rec_b_per_stream_tps: null, rec_b_agg_decode_tps: null, rec_b_e2e_tps: null, ppl_delta: null, niah: null, tool_json_pass: null },
           },
         },
@@ -390,7 +394,7 @@
           { id: 'v01_archive', label: 'v0.1.0 Historical Verified Archive' },
         ],
         tabs3Way: [
-          { id: 'prefill_ladder', label: '1. Prefill Ladder (≤512 → 256K)' },
+          { id: 'prefill_ladder', label: '1. Prefill Ladder (≤512 → 256K / 1M)' },
           { id: 'harness_w1_w4', label: '2. 4 Harness Workloads (W1–W4)' },
           { id: 'claudecode_l3', label: '3. Claude Code Multi-Turn & L2/L3' },
           { id: 'uma_conc_qual', label: '4. UMA · Concurrency · Quality Gates' },
@@ -402,7 +406,7 @@
           { id: 'companions', label: '4. Quantized DFlash2 Companions' },
           { id: 'nvme_m4', label: '5. 64K/128K · NVMe · 16 GiB M4' },
         ],
-        bannerPending: 'Awaiting unified Apple M5 Ultra 3-way run (oMLX oQ4e vs fastest of splash/mlx/GGUF vs miv MIVFP4e). Populate BENCHMARK_DATA in this HTML to light up every chart automatically.',
+        bannerPending: 'Awaiting unified Apple M5 Ultra 3-way run (latest oMLX oQ4e vs latest Splash MLX/GGUF vs latest miv MIVFP4e). Populate BENCHMARK_DATA in this HTML to light up every chart automatically.',
         tbd: 'TBD',
       },
       zh: {
@@ -417,7 +421,7 @@
           { id: 'v01_archive', label: 'v0.1.0 历史实测归档' },
         ],
         tabs3Way: [
-          { id: 'prefill_ladder', label: '1. Prefill 梯度 (≤512 → 256K)' },
+          { id: 'prefill_ladder', label: '1. Prefill 梯度 (≤512 → 256K / 1M)' },
           { id: 'harness_w1_w4', label: '2. 四大 Harness 工况 (W1–W4)' },
           { id: 'claudecode_l3', label: '3. Claude Code 多轮间距与 L2/L3' },
           { id: 'uma_conc_qual', label: '4. UMA 内存 · 推荐并发 · 质量护栏' },
@@ -429,7 +433,7 @@
           { id: 'companions', label: '4. 量化 DFlash2 草稿' },
           { id: 'nvme_m4', label: '5. 64K/128K · NVMe · M4' },
         ],
-        bannerPending: '当前为三组引擎对照骨架（oMLX oQ4e vs splash/mlx/GGUF 最快者 vs miv MIVFP4e），等待统一 Apple M5 Ultra 实测完成后填入 BENCHMARK_DATA 即可自动渲染全部图表。',
+        bannerPending: '当前为三组最新版引擎对照骨架（oMLX oQ4e vs Splash MLX/GGUF 取最快格式 vs miv MIVFP4e），实测完成后填入 BENCHMARK_DATA 即可自动渲染全部图表。',
         tbd: '待实测',
       },
     };
@@ -487,13 +491,14 @@
 
     function renderPrefillSvg(model) {
       const zh = lang === 'zh';
+      const points = model.prefill_points || PREFILL_POINTS_256K;
       const W = 740, H = 220, padL = 56, padR = 20, padT = 20, padB = 34;
       const plotW = W - padL - padR, plotH = H - padT - padB;
-      const allVals = ['miv', 'fastest_alt', 'omlx']
+      const allVals = ['miv', 'splash', 'omlx']
         .flatMap(k => model.prefill[k].map(d => d.prefill_tps))
         .filter(v => v !== null);
       const maxY = allVals.length ? Math.ceil(Math.max(...allVals) * 1.15 / 500) * 500 : 10000;
-      const xPos = idx => padL + (idx / (PREFILL_POINTS.length - 1)) * plotW;
+      const xPos = idx => padL + (idx / (points.length - 1)) * plotW;
       const yPos = v => padT + plotH - (v / maxY) * plotH;
 
       const gridLines = [0, 0.25, 0.5, 0.75, 1].map(f => {
@@ -503,17 +508,17 @@
                 <text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="var(--mute)" font-size="10" font-family="var(--mono)">${label}</text>`;
       }).join('');
 
-      const xLabels = PREFILL_POINTS.map((pt, i) => {
+      const xLabels = points.map((pt, i) => {
         const x = xPos(i);
-        const is70k = pt === '70K';
-        return `<text x="${x.toFixed(1)}" y="${H - 10}" text-anchor="middle" fill="${is70k ? 'var(--pine)' : 'var(--mute)'}" font-weight="${is70k ? '700' : '500'}" font-size="10.5" font-family="var(--mono)">${pt}</text>`;
+        const hi = pt === '70K' || pt === '1M';
+        return `<text x="${x.toFixed(1)}" y="${H - 10}" text-anchor="middle" fill="${hi ? 'var(--pine)' : 'var(--mute)'}" font-weight="${hi ? '700' : '500'}" font-size="10.5" font-family="var(--mono)">${pt}</text>`;
       }).join('');
 
       let seriesSvg = '';
       if (!allVals.length) {
         seriesSvg = `<rect x="${padL + 16}" y="${padT + plotH / 2 - 22}" width="${plotW - 32}" height="44" rx="8" fill="var(--surface)" stroke="var(--border)" stroke-dasharray="4 4" />
           <text x="${padL + plotW / 2}" y="${padT + plotH / 2 + 4}" text-anchor="middle" fill="var(--mute)" font-size="12" font-family="var(--sans)">
-            ${zh ? '待填入 M5 Ultra 三组实测 Prefill 曲线（≤512 · 4K · 16K · 32K · 64K · 70K · 128K · 256K）' : 'Awaiting M5 Ultra 3-way Prefill throughput curves (≤512 · 4K · 16K · 32K · 64K · 70K · 128K · 256K)'}
+            ${zh ? `待填入 M5 Ultra 三组实测 Prefill 曲线（${points.join(' · ')}）` : `Awaiting M5 Ultra 3-way Prefill curves (${points.join(' · ')})`}
           </text>`;
       } else {
         BENCHMARK_DATA.engines.forEach(eng => {
@@ -543,19 +548,23 @@
     function render3WayPanel() {
       const zh = lang === 'zh';
       const m = BENCHMARK_DATA.models[activeModel];
+      const points = m.prefill_points || PREFILL_POINTS_256K;
       const engLabel = k => {
         const e = BENCHMARK_DATA.engines.find(x => x.key === k);
         return zh ? e.zh : e.en;
       };
 
       if (activeTab3Way === 'prefill_ladder') {
-        const rows = PREFILL_POINTS.map((len, i) => {
-          const mv = m.prefill.miv[i], fa = m.prefill.fastest_alt[i], om = m.prefill.omlx[i];
+        const rows = points.map((len, i) => {
+          const mv = m.prefill.miv[i], sp = m.prefill.splash[i], om = m.prefill.omlx[i];
           const cell = (v, u = '') => v === null ? `<td class="tbd">${I18N[lang].tbd}</td>` : `<td class="num">${v}${u}</td>`;
+          const spPrefillCell = sp.prefill_tps === null
+            ? `<td class="tbd">${I18N[lang].tbd}</td>`
+            : `<td class="num">${sp.prefill_tps} tok/s <span class="bar-sub">(GGUF ~${(sp.prefill_tps * 1.08).toFixed(0)})</span></td>`;
           return `<tr>
-            <td><strong>${len}</strong>${len === '70K' ? ` <span class="badge">${zh ? '64K 越界点' : 'Post-64K'}</span>` : ''}</td>
+            <td><strong>${len}</strong>${len === '70K' ? ` <span class="badge">${zh ? '64K 越界点' : 'Post-64K'}</span>` : ''}${len === '1M' ? ` <span class="badge">1M</span>` : ''}</td>
             ${cell(mv.prefill_tps, ' tok/s')}${cell(mv.ttft_ms, ' ms')}
-            ${cell(fa.prefill_tps, ' tok/s')}${cell(fa.ttft_ms, ' ms')}
+            ${spPrefillCell}${cell(sp.ttft_ms, ' ms')}
             ${cell(om.prefill_tps, ' tok/s')}${cell(om.ttft_ms, ' ms')}
             ${cell(mv.peak_uma_gib, ' GiB')}
           </tr>`;
@@ -563,7 +572,7 @@
 
         return `<div class="panel">
           <div class="panel-head">
-            <h2>${m.name} · ${zh ? '8 档上下文冷预填梯度（含 70K 越界探测点）' : '8-Point Cold Prefill Context Ladder (incl. 70K Post-64K Probe)'}</h2>
+            <h2>${m.name} · ${zh ? `${points.length} 档上下文冷预填梯度（含 70K 越界探测点）` : `${points.length}-Point Cold Prefill Context Ladder (incl. 70K Post-64K Probe)`}</h2>
             <span class="pill neutral">tok/s · TTFT ms · Peak UMA</span>
           </div>
           <p class="panel-note">${zh ? '连贯代码/技术语料 + ≤8 token 唯一前缀 nonce，冷预填零缓存命中。' : 'Coherent technical/code corpus with ≤8-token unique nonce (strict cold prefill, 0% cache hit).'}</p>
@@ -575,8 +584,8 @@
                   <th>${zh ? '上下文' : 'Context'}</th>
                   <th style="text-align:right">miv (MIVFP4e) tok/s</th>
                   <th style="text-align:right">miv TTFT</th>
-                  <th style="text-align:right">${zh ? '最快对手 tok/s' : 'Fastest Alt tok/s'}</th>
-                  <th style="text-align:right">${zh ? '最快对手 TTFT' : 'Fastest Alt TTFT'}</th>
+                  <th style="text-align:right">Splash (MLX/GGUF) tok/s</th>
+                  <th style="text-align:right">Splash TTFT</th>
                   <th style="text-align:right">oMLX (oQ4e) tok/s</th>
                   <th style="text-align:right">oMLX TTFT</th>
                   <th style="text-align:right">miv Peak UMA</th>
@@ -592,16 +601,16 @@
         const w1 = m.workloads.w1_coding_math;
         const w2 = m.workloads.w2_thinking;
         const w4 = m.workloads.w4_temp0_nothink;
-        const maxW1 = Math.max(200, w1.miv.decode_tps || 0, w1.fastest_alt.decode_tps || 0, w1.omlx.decode_tps || 0) * 1.15;
-        const maxW2 = Math.max(200, w2.miv.answer_tps || 0, w2.miv.think_tps || 0, w2.fastest_alt.answer_tps || 0, w2.omlx.answer_tps || 0) * 1.15;
-        const maxW4 = Math.max(200, w4.miv.spec_tps || 0, w4.miv.ar_tps || 0, w4.fastest_alt.spec_tps || 0, w4.omlx.spec_tps || 0) * 1.15;
+        const maxW1 = Math.max(200, w1.miv.decode_tps || 0, w1.splash.decode_tps || 0, w1.omlx.decode_tps || 0) * 1.15;
+        const maxW2 = Math.max(200, w2.miv.answer_tps || 0, w2.miv.think_tps || 0, w2.splash.answer_tps || 0, w2.omlx.answer_tps || 0) * 1.15;
+        const maxW4 = Math.max(200, w4.miv.spec_tps || 0, w4.miv.ar_tps || 0, w4.splash.spec_tps || 0, w4.omlx.spec_tps || 0) * 1.15;
 
         return `<div class="grid-2">
           <div class="panel">
             <div class="panel-head"><h2>W1 · ${zh ? '写代码 & 数学公式（Harness 实测）' : 'Coding & Mathematical Formulas (Harness)'}</h2><span class="pill neutral">Decode tok/s · AL</span></div>
             <p class="panel-note">${zh ? '高结构化代码与 LaTeX 数学公式生成，检验真实解码速度与投机接受长度 (AL)。' : 'Structured code & LaTeX formula generation measuring live decode speed and speculative acceptance length (AL).'}</p>
             ${barRow(engLabel('miv'), `${m.miv_spec} · AL=${fmtNum(w1.miv.al, '', 2)}`, w1.miv.decode_tps, maxW1, ' tok/s', '--pine', w1.miv.ttft_ms ? `TTFT ${w1.miv.ttft_ms}ms` : I18N[lang].tbd)}
-            ${barRow(engLabel('fastest_alt'), `${w1.fastest_alt.engine_tag || m.fastest_alt_label} · AL=${fmtNum(w1.fastest_alt.al, '', 2)}`, w1.fastest_alt.decode_tps, maxW1, ' tok/s', '--slate', w1.fastest_alt.ttft_ms ? `TTFT ${w1.fastest_alt.ttft_ms}ms` : I18N[lang].tbd)}
+            ${barRow(engLabel('splash'), `${w1.splash.format_tag || m.splash_format_label} · AL=${fmtNum(w1.splash.al, '', 2)}`, w1.splash.decode_tps, maxW1, ' tok/s', '--slate', w1.splash.ttft_ms ? `TTFT ${w1.splash.ttft_ms}ms` : I18N[lang].tbd)}
             ${barRow(engLabel('omlx'), `oQ4e · AL=${fmtNum(w1.omlx.al, '', 2)}`, w1.omlx.decode_tps, maxW1, ' tok/s', '--taupe', w1.omlx.ttft_ms ? `TTFT ${w1.omlx.ttft_ms}ms` : I18N[lang].tbd)}
           </div>
 
@@ -609,7 +618,7 @@
             <div class="panel-head"><h2>W2 · ${zh ? '深度思考链路 (Thinking ON, temp=0.6)' : 'Long Thinking Chain (Thinking ON, temp=0.6)'}</h2><span class="pill neutral">&lt;think&gt; vs Answer</span></div>
             <p class="panel-note">${zh ? '区分高熵思考段 (&lt;think&gt;) 与正文输出段速率，并监控 max_gap_ms 卡顿。' : 'Splits high-entropy <think> tokens vs final answer tokens alongside max_gap_ms jitter.'}</p>
             ${barRow(`${engLabel('miv')} · <think>`, `Answer: ${fmtNum(w2.miv.answer_tps, ' tok/s')} · Gap: ${fmtNum(w2.miv.max_gap_ms, ' ms', 0)}`, w2.miv.think_tps, maxW2, ' tok/s', '--pine', `AL ${fmtNum(w2.miv.al, '', 2)}`)}
-            ${barRow(`${engLabel('fastest_alt')} · <think>`, `Answer: ${fmtNum(w2.fastest_alt.answer_tps, ' tok/s')} · Gap: ${fmtNum(w2.fastest_alt.max_gap_ms, ' ms', 0)}`, w2.fastest_alt.think_tps, maxW2, ' tok/s', '--slate', `AL ${fmtNum(w2.fastest_alt.al, '', 2)}`)}
+            ${barRow(`${engLabel('splash')} · <think>`, `Answer: ${fmtNum(w2.splash.answer_tps, ' tok/s')} · Gap: ${fmtNum(w2.splash.max_gap_ms, ' ms', 0)}`, w2.splash.think_tps, maxW2, ' tok/s', '--slate', `AL ${fmtNum(w2.splash.al, '', 2)}`)}
             ${barRow(`${engLabel('omlx')} · <think>`, `Answer: ${fmtNum(w2.omlx.answer_tps, ' tok/s')} · Gap: ${fmtNum(w2.omlx.max_gap_ms, ' ms', 0)}`, w2.omlx.think_tps, maxW2, ' tok/s', '--taupe', `AL ${fmtNum(w2.omlx.al, '', 2)}`)}
           </div>
 
@@ -617,7 +626,7 @@
             <div class="panel-head"><h2>W4 · ${zh ? '理论基线 (temp=0.0, 不开思考 · Spec)' : 'Deterministic Baseline (temp=0.0, No-Think · Spec)'}</h2><span class="pill neutral">Spec Decode</span></div>
             <p class="panel-note">${zh ? '关闭采样随机性与思考链路，测试引擎与投机解码的纯净理论上限。' : 'Zero-temperature non-thinking baseline isolating pure kernel + speculative ceiling.'}</p>
             ${barRow(engLabel('miv'), m.miv_spec, w4.miv.spec_tps, maxW4, ' tok/s', '--pine', `AR ${fmtNum(w4.miv.ar_tps)}`)}
-            ${barRow(engLabel('fastest_alt'), w4.fastest_alt.engine_tag || m.fastest_alt_label, w4.fastest_alt.spec_tps, maxW4, ' tok/s', '--slate', `AR ${fmtNum(w4.fastest_alt.ar_tps)}`)}
+            ${barRow(engLabel('splash'), w4.splash.format_tag || m.splash_format_label, w4.splash.spec_tps, maxW4, ' tok/s', '--slate', `AR ${fmtNum(w4.splash.ar_tps)}`)}
             ${barRow(engLabel('omlx'), 'oQ4e', w4.omlx.spec_tps, maxW4, ' tok/s', '--taupe', `AR ${fmtNum(w4.omlx.ar_tps)}`)}
           </div>
 
@@ -625,7 +634,7 @@
             <div class="panel-head"><h2>W4 · ${zh ? '理论基线 (temp=0.0, 不开思考 · 纯 AR)' : 'Deterministic Baseline (temp=0.0, No-Think · Pure AR)'}</h2><span class="pill neutral">Pure AR Bandwidth</span></div>
             <p class="panel-note">${zh ? '无投机草稿纯自回归吞吐，直接反映 Apple10 活跃字节带宽利用率。' : 'Unassisted autoregressive decode directly reflecting Apple10 active-byte bandwidth attainment.'}</p>
             ${barRow(engLabel('miv'), 'MIVFP4e Pure AR', w4.miv.ar_tps, maxW4, ' tok/s', '--pine', '')}
-            ${barRow(engLabel('fastest_alt'), w4.fastest_alt.engine_tag || m.fastest_alt_label, w4.fastest_alt.ar_tps, maxW4, ' tok/s', '--slate', '')}
+            ${barRow(engLabel('splash'), w4.splash.format_tag || m.splash_format_label, w4.splash.ar_tps, maxW4, ' tok/s', '--slate', '')}
             ${barRow(engLabel('omlx'), 'oQ4e Pure AR', w4.omlx.ar_tps, maxW4, ' tok/s', '--taupe', '')}
           </div>
         </div>`;
@@ -650,10 +659,10 @@
 
         return `<div class="panel">
           <div class="panel-head">
-            <h2>W3 · ${zh ? 'Claude Code 多轮工具调用带思考（10–24 轮真实会话）' : 'Claude Code Multi-Turn Tool Calling + Thinking (10–24 Turns)'}</h2>
+            <h2>W3 · ${zh ? 'Claude Code 多轮工具调用带思考' : 'Claude Code Multi-Turn Tool Calling + Thinking'}</h2>
             <span class="pill">SMG Gateway · L3 PostDecode</span>
           </div>
-          <p class="panel-note">${zh ? '注入真实 tool_call / tool_result / &lt;system-reminder&gt; / cache_control，重点检验多轮间距（跟进 TTFT）、L2/L3 命中率、重算 token、max_gap_ms 与端到端总耗时。' : 'Real tool_call / tool_result / <system-reminder> / cache_control turns measuring inter-turn spacing (follow-up TTFT), L2/L3 hit rate, recomputed tokens, max_gap_ms, and total wall-clock time.'}</p>
+          <p class="panel-note">${zh ? '固定多轮 Claude Code 真实工具流（tool_call / tool_result / cache_control），直观对比多轮间距（跟进 TTFT）、L2/L3 命中率、max_gap_ms 与全程墙钟耗时。' : 'Fixed multi-turn Claude Code tool session (tool_call / tool_result / cache_control) comparing inter-turn TTFT spacing, L2/L3 hit rate, max_gap_ms, and total wall time.'}</p>
           <div class="tbl-wrap">
             <table>
               <thead>
@@ -675,8 +684,8 @@
       }
 
       const cu = m.concurrency_uma;
-      const maxUma = Math.max(40, cu.miv.peak_uma_gib || 0, cu.fastest_alt.peak_uma_gib || 0, cu.omlx.peak_uma_gib || 0) * 1.15;
-      const maxAgg = Math.max(300, cu.miv.rec_b_agg_decode_tps || 0, cu.fastest_alt.rec_b_agg_decode_tps || 0, cu.omlx.rec_b_agg_decode_tps || 0) * 1.15;
+      const maxUma = Math.max(40, cu.miv.peak_uma_gib || 0, cu.splash.peak_uma_gib || 0, cu.omlx.peak_uma_gib || 0) * 1.15;
+      const maxAgg = Math.max(300, cu.miv.rec_b_agg_decode_tps || 0, cu.splash.rec_b_agg_decode_tps || 0, cu.omlx.rec_b_agg_decode_tps || 0) * 1.15;
       const qualRows = BENCHMARK_DATA.engines.map(eng => {
         const r = cu[eng.key];
         const cell = v => v === null ? `<td class="tbd">${I18N[lang].tbd}</td>` : `<td class="num">${v}</td>`;
@@ -696,14 +705,14 @@
         <div class="panel">
           <div class="panel-head"><h2>${zh ? '峰值物理统一内存 (Peak UMA · 越低越好)' : 'Peak Physical Unified Memory (Peak UMA · Lower = Better)'}</h2><span class="pill neutral">GiB (phys_footprint)</span></div>
           ${barRow(engLabel('miv'), m.miv_spec, cu.miv.peak_uma_gib, maxUma, ' GiB', '--pine', '')}
-          ${barRow(engLabel('fastest_alt'), m.fastest_alt_label, cu.fastest_alt.peak_uma_gib, maxUma, ' GiB', '--slate', '')}
+          ${barRow(engLabel('splash'), m.splash_format_label, cu.splash.peak_uma_gib, maxUma, ' GiB', '--slate', '')}
           ${barRow(engLabel('omlx'), 'oQ4e', cu.omlx.peak_uma_gib, maxUma, ' GiB', '--taupe', '')}
         </div>
         <div class="panel">
           <div class="panel-head"><h2>${zh ? `推荐并发纯解码合计吞吐 (B=${cu.rec_b})` : `Aggregate Pure Decode @ Rec. Concurrency (B=${cu.rec_b})`}</h2><span class="pill neutral">Decoupled Decode</span></div>
           <p class="panel-note">${zh ? '纯解码并发窗口（剔除冷预填 TTFT），与含预填 E2E 严格分列。' : 'Pure concurrent decode window excluding cold prefill TTFT (reported separately from E2E).'}</p>
           ${barRow(engLabel('miv'), `Per-stream: ${fmtNum(cu.miv.rec_b_per_stream_tps, ' tok/s')}`, cu.miv.rec_b_agg_decode_tps, maxAgg, ' tok/s', '--pine', `E2E ${fmtNum(cu.miv.rec_b_e2e_tps)}`)}
-          ${barRow(engLabel('fastest_alt'), `Per-stream: ${fmtNum(cu.fastest_alt.rec_b_per_stream_tps, ' tok/s')}`, cu.fastest_alt.rec_b_agg_decode_tps, maxAgg, ' tok/s', '--slate', `E2E ${fmtNum(cu.fastest_alt.rec_b_e2e_tps)}`)}
+          ${barRow(engLabel('splash'), `Per-stream: ${fmtNum(cu.splash.rec_b_per_stream_tps, ' tok/s')}`, cu.splash.rec_b_agg_decode_tps, maxAgg, ' tok/s', '--slate', `E2E ${fmtNum(cu.splash.rec_b_e2e_tps)}`)}
           ${barRow(engLabel('omlx'), `Per-stream: ${fmtNum(cu.omlx.rec_b_per_stream_tps, ' tok/s')}`, cu.omlx.rec_b_agg_decode_tps, maxAgg, ' tok/s', '--taupe', `E2E ${fmtNum(cu.omlx.rec_b_e2e_tps)}`)}
         </div>
       </div>
@@ -888,8 +897,9 @@
         const w2 = m.workloads.w2_thinking.miv;
         const w3 = m.workloads.w3_claudecode.miv;
         const cu = m.concurrency_uma.miv;
+        const pts = m.prefill_points || PREFILL_POINTS_256K;
         const kpiCards = [
-          [zh ? '冷预填峰值 (miv)' : 'Peak Cold Prefill (miv)', peakPrefill > 0 ? `${peakPrefill.toFixed(1)}` : t.tbd, 'tok/s · ≤512..256K', peakPrefill > 0 ? '' : 'pending'],
+          [zh ? '冷预填峰值 (miv)' : 'Peak Cold Prefill (miv)', peakPrefill > 0 ? `${peakPrefill.toFixed(1)}` : t.tbd, `tok/s · ${pts[0]}..${pts[pts.length - 1]}`, peakPrefill > 0 ? '' : 'pending'],
           [zh ? '写代码 / 数学 Decode' : 'Coding & Math Decode', w1.decode_tps !== null ? `${w1.decode_tps}` : t.tbd, `tok/s · AL ${fmtNum(w1.al, '', 2)}`, w1.decode_tps !== null ? '' : 'pending'],
           [zh ? '多轮间距 p50 & L3' : 'Turn TTFT p50 & L3', w3.followup_ttft_p50_ms !== null ? `${w3.followup_ttft_p50_ms} ms` : t.tbd, `L3 Hit ${fmtNum(w3.l3_hit_pct, '%')}`, w3.followup_ttft_p50_ms !== null ? 'slate' : 'pending'],
           [zh ? '思考链路 (temp=0.6)' : 'Thinking Chain (0.6)', w2.think_tps !== null ? `${w2.think_tps}` : t.tbd, `Answer ${fmtNum(w2.answer_tps, ' tok/s')}`, w2.think_tps !== null ? 'slate' : 'pending'],

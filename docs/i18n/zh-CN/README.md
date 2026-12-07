@@ -41,8 +41,6 @@
 | [`packer/`](../../../packer/) | **打包器与兼容检测器** | `< 5 ms` 双层兼容检测器（`inspect-source`）与单副本 `.miv` v2/v2.1 NAX 预重排器（`m5_artifact.py`） |
 | [`miv-app/`](../../../miv-app/) | **MIV 桌面应用** | 独立原生 SwiftUI macOS 应用 **`MIV.app`** |
 
-*（历史 `oMLX-extend` 共存层已归档于 `archive/omlx-extend-final`，历史图解见 [`omlx-extend-guide.md`](omlx-extend-guide.md)。）*
-
 ---
 
 ## 快速开始（Quick Start）
@@ -114,30 +112,30 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 
 ### 1. 三组严格对照口径
 
-针对每个主力模型，在同一台物理 **Apple M5 Ultra（80 核 GPU / 256 GiB）** 上仅对比 **3 组引擎**：
-1. **`oMLX` (`oQ4e`)** — 主流 MLX 生态代表基线。
-2. **`splash` / `mlx` / `llama.cpp (GGUF)`（三者取最快）** — 每个模型与工况选取三者实测最快的引擎作为最强外部参照，并在表格中显式标注胜出引擎及量化格式。
-3. **`ninfer-metal (miv)` (`MIVFP4e`)** — 本项目自研 `MIVFP4e` + 专属微内核 + 内嵌 SMG 网关（附对应默认投机后端 `DFlash2` / `MTP`）。
+针对每个主力模型，在同一台物理 **Apple M5 Ultra（80 核 GPU / 256 GiB）** 上均采用最新版内核对比 **3 组引擎**：
+1. **`oMLX` (`oQ4e`)** — 最新版 [`jundot/omlx`](https://github.com/jundot/omlx) 跑 `oQ4e`。
+2. **`Splash` (`MLX` · 冷预填附 `GGUF +8%` 参考估算)** — 最新版 [`incoai/splash`](https://github.com/incoai/splash) 实测 MLX 权重（`27B`/`35B-A3B` 用 `MXFP4`，`Flash-Next` 用 `oQ4e`），并在冷预填维度按 GGUF 通常较 MLX 快 `5–7%` 的保守上界透明附注 `+8%` 参考值。
+3. **`ninfer-metal (miv)` (`MIVFP4e`)** — 最新本地 `main` 主线 + 内嵌 SMG 网关与各模型默认投机后端（`DFlash2` / `MTP`）。
 
 ### 2. 三组核心对比总表 *（待实测填入）*
 
 | 模型 | 引擎与格式 | Prefill `4K / 32K / 70K / 256K` (tok/s) | 写代码 / 数学公式 (tok/s) | 思考链路 `temp=0.6`（`<think>` / 正文 tok/s） | Claude Code 工具调用带思考（多轮间距 TTFT · L2/L3 命中 · 总耗时） | `temp=0` 不开思考基线（AR / Spec tok/s） | 峰值 UMA 与推荐并发纯解码 |
 |---|---|---|---|---|---|---|---|
-| **Qwen3.8-27B** | `oMLX (oQ4e)` | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
-| | `splash / mlx / GGUF (最快者)` | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
+| **Qwen3.8-27B** *（1M 基础配置）* | `oMLX (oQ4e)` | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
+| | `Splash (MLX / GGUF)` | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
 | | **`miv (MIVFP4e + DF2)`** | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
 | **Qwen3.8-Flash-Next** | `oMLX (oQ4e)` | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
-| | `splash / mlx / GGUF (最快者)` | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
+| | `Splash (MLX / GGUF)` | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
 | | **`miv (MIVFP4e + DF2/MTP)`** | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
 | **Qwen4-35B-A3B** | `oMLX (oQ4e)` | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
-| | `splash / mlx / GGUF (最快者)` | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
+| | `Splash (MLX / GGUF)` | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
 | | **`miv (MIVFP4e + DF2)`** | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
 
-### 3. 标准化测试矩阵与全维指标
+### 3. 标准化测试维度
 
-- **Prefill 上下文梯度（8 档）**：`极短 (≤512)`、`4K`、`16K`、`32K`、`64K`、**`70K`** *（专门探测越过 64K 页表/QSA 索引器边界是否出现断崖）*、`128K`、`256K`，统一采集 `TTFT (ms)`、`Prefill (tok/s)` 与 `Peak UMA (GiB)`。
-- **4 类真实工况（基于 Claude Code 等 Agent Harness）**：(W1) 写代码与数学公式、(W2) 深度思考链路（`Thinking ON, temp=0.6`）、(W3) 多轮工具调用带思考（含 `tool_call`/`tool_result`/`<system-reminder>`/`cache_control`）、(W4) 理论无思考基线（`Thinking OFF, temp=0.0`，分列纯 AR 与 Spec）。
-- **核心与增补指标全覆盖**：首轮与跟进轮 **TTFT（多轮间距 median / p95）**、**L2/L3 `PostDecode` 前缀命中率与每轮重算 token 数**、流式最大卡顿 **`max_gap_ms` 与 `TPOT p95`**、分段 **`<think>` vs 正文/工具段 `tok/s` 与平均接受长度 `AL`**、**峰值 UMA（`GiB`）**、**端到端多轮会话墙钟总耗时**、**推荐并发下的合计纯解码吞吐**（与含预填 E2E 严格分列），以及 **质量护栏**（PPL 差值、深层 NIAH/Passkey 召回率、工具调用 JSON/XML 一次通过率）。
+- **Prefill 上下文梯度**：`≤512`、`4K`、`16K`、`32K`、`64K`、**`70K`** *（64K 越界探测点）*、`128K`、`256K` *（`Qwen3.8-27B` 基础配置已统一为 1M，附带 `512K / 1M` 点位）*，统一对比 `TTFT (ms)`、`Prefill (tok/s)` 与 `Peak UMA (GiB)`。
+- **4 类直观工况（Claude Code Harness）**：(W1) 写代码与数学公式、(W2) 深度思考链路（`Thinking ON, temp=0.6`）、(W3) Claude Code 多轮工具调用带思考（`tool_call`/`tool_result`/`cache_control`）、(W4) 理论无思考基线（`Thinking OFF, temp=0.0`，纯 AR 与 Spec）。
+- **核心一眼对比指标**：冷/热跟进 **TTFT（多轮间距）**、**L2/L3 前缀命中率**、**`<think>` 与正文分段 `tok/s`**、流式卡顿 **`max_gap_ms`**、**峰值 UMA（`GiB`）**、**多轮墙钟总耗时**、**推荐并发纯解码合计吞吐**（剔除预填）及 **质量护栏**（Passkey / Tool-JSON）。
 - **历史 `v0.1.0` 完整实测归档**：[`dashboard.html`](../../benchmarks/dashboard.html) · [`kv_accel_512k_1m_benchmarks.md`](../../benchmarks/kv_accel_512k_1m_benchmarks.md) · [`m5ultra_phase3_1_256k_acceptance.md`](../../benchmarks/m5ultra_phase3_1_256k_acceptance.md)。
 
 ---
@@ -164,8 +162,8 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 
 | 版本 | 架构演进要点 |
 |---|---|
-| **`v0.0.1`** | 初代纯 Metal 4 / NAX 裸金属核心，面向 **Arch-2（3:1 GDN + GQA 稠密与 256×8 MoE）**，奠定 `MXFP4`/`oQ` QMV、`0-ULP` `W4A16` Verify、`< 2 GiB` Compute ICB、`affine4_g128` Split-KV、`MTP`/`DFlash2` 及初代 `oMLX-extend` SPI v2 共存。 |
-| **`v0.1.0`** | 完成彻底独立解耦（独立 `MIV.app` 与 `ninfer-metal-serve`，归档 `oMLX-extend`）；泛化 **Arch-1（通用纯 GQA Dense/MoE）** 与 **Arch-4（MLA 底座）**；落地自研 **`MIVFP4/MIVFP4e`** 5 阶段编码器、`174.9 TF` `W4A8` + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0；上线 `512K/1M` `ActKV-Lite + KVMem + Dynamic YaRN` 及全库四层 `<= 16 KiB` SRAM / `0 B` 溢出 CI 审计。 |
+| **`v0.0.1`** | 初代纯 Metal 4 / NAX 裸金属核心，面向 **Arch-2（3:1 GDN + GQA 稠密与 256×8 MoE）**，奠定 `MXFP4`/`oQ` QMV、`0-ULP` `W4A16` Verify、`< 2 GiB` Compute ICB、`affine4_g128` Split-KV、`MTP`/`DFlash2` 及 Provider SPI v2 守护进程能力。 |
+| **`v0.1.0`** | 完整独立交付产品线（独立 `MIV.app` 与 `ninfer-metal-serve`）；泛化 **Arch-1（通用纯 GQA Dense/MoE）** 与 **Arch-4（MLA 底座）**；落地自研 **`MIVFP4/MIVFP4e`** 5 阶段编码器、`174.9 TF` `W4A8` + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0；上线 `512K/1M` `ActKV-Lite + KVMem + Dynamic YaRN` 及全库四层 `<= 16 KiB` SRAM / `0 B` 溢出 CI 审计。 |
 | **`v0.2.0`** *（当前主线）* | 全面支持 **Arch-3（GDN + QSA + 4-Stream HC + N-gram PLE）** 并确立**按几何物理隔离**规范（**`Arch-3a` `Qwen3.8-Flash-Next`** 与 **`Arch-3b` `Qwen4-35B-A3B`** 零回归并存）；双路线 `DFlash2` 抽头；并行 `mmap` PLE 预取；内嵌 Rust **Shepherd Model Gateway (`smg`)**，补齐 9-Harness 协议兼容与 L3 工具流 `PostDecode` 零重算缓存。 |
 
 ### 3. 双通道微内核更新、编写规范与跨 Agent 通用压榨 Skill
@@ -188,11 +186,11 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 ### 网关、服务端与模型生态
 - **[Shepherd Model Gateway (`smg-project/smg`)](https://github.com/smg-project/smg)** *（原 SGLang Model Gateway）* — 驱动 `serve/` 内嵌高性能 Rust 模型网关，提供 OpenAI/Anthropic 协议、9-Harness 兼容与流式观测能力。
 - **[Qwen 团队（`Qwen3.5 / 3.6 / 3.8 / Qwen4`）](https://github.com/QwenLM/Qwen3)** — 开源前沿混合线性/稀疏架构（`GDN`、`QSA`、`4-Stream Hyper-Connections`、`N-gram PLE`）与基础模型权重。
-- **[`jundot/omlx`](https://github.com/jundot/omlx)** — Apple Silicon 推理服务生态、`oQ` 量化基准与历史 `oMLX-extend` 共存启发。
+- **[`jundot/omlx`](https://github.com/jundot/omlx)** — Apple Silicon 推理服务生态与 `oQ` 量化基准。
 - **[`Neroued/ninfer`](https://github.com/Neroued/ninfer)** — 原生推理引擎参考，启发了显式内存所有权、确定性调度与 C++ 文本工具设计。
 - **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — 上游 `common/jinja`（`llama-jinja`）支撑 `serve/` 零 Python C++ 聊天模板渲染。
 - **[`p-e-w/heretic`](https://github.com/p-e-w/heretic)** 与 **[`scoltzero/heretic-mlx`](https://github.com/scoltzero/heretic-mlx)** — 免训练模型修改框架与 Apple Silicon MLX 生态。
-- **Splash** — Apple Silicon 本地推理社区实践启发（含多轮工具流回复末尾状态缓存与 Hyper-Connection 融合核对标交流）。
+- **[`incoai/splash`](https://github.com/incoai/splash)** — Apple Silicon 本地推理社区实践启发（含多轮工具流回复末尾状态缓存与 Hyper-Connection 融合核对标交流）。
 
 ### 投机解码与草稿生态
 - **[`z-lab/dflash`](https://github.com/z-lab/dflash)** 与 **[`bstnxbt/dflash-mlx`](https://github.com/bstnxbt/dflash-mlx)** — DFlash / DFlash2 块扩散投机解码架构与 Apple Silicon 草稿生态。

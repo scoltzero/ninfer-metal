@@ -2,7 +2,7 @@
 
 # Architecture, Microkernel Map & Version Evolution
 
-`ninfer-metal` is organized into **five active standalone deliverables** — **`miv/`**, **`serve/`**, **`packer/`**, **`encoder/`**, and **`miv-app/`** (legacy `omlx-extend/` archived in `archive/omlx-extend-final`) — converging onto a single-copy `.miv` v2/v2.1 weight format and a pure C++20 / Objective-C++ / Metal 4 NAX & Dual-ANE runtime (`libomlx_m5_core_runtime.a`) tailored to each model architecture and geometry.
+`ninfer-metal` is organized into **five active standalone deliverables** — **`miv/`**, **`serve/`**, **`packer/`**, **`encoder/`**, and **`miv-app/`** — converging onto a single-copy `.miv` v2/v2.1 weight format and a pure C++20 / Objective-C++ / Metal 4 NAX & Dual-ANE runtime (`libomlx_m5_core_runtime.a`) tailored to each model architecture and geometry.
 
 ---
 
@@ -50,8 +50,8 @@ flowchart LR
 
 | Release | Architectural Milestone | Added Microkernels & System Capabilities |
 |---|---|---|
-| **`v0.0.1`**<br>*(2026-11)* | Bare-metal Metal 4 NAX substrate + **Arch-2 (3:1 GDN + GQA)** | Zero-Python/zero-MLX C++20 runtime; `MXFP4` / `oQ` coalesced `SIMD QMV`; `W4A16` `0-ULP` speculative verify; `< 2 GiB` Compute ICB; `affine4_g128` 2-SG Split-KV; Native `MTP` & `DFlash2`; initial `oMLX-extend` Provider SPI v2 coexistence |
-| **`v0.1.0`**<br>*(2026-11)* | Standalone decoupling + **Arch-1 (Universal Pure-GQA Dense/MoE)** + **1M 2-Tier Memory** | Custom **`MIVFP4` / `MIVFP4e`** 5-stage offline encoder; `INT8×INT8` `W4A8` (`174.9 TF`) + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0; `ActKV-Lite + KVMem + Dynamic YaRN` 512K/1M decoupled pool; `Arch-4` MLA adapter substrate; standalone `MIV.app` & `ninfer-metal-serve` (`oMLX-extend` archived); repo-wide 4-layer `<= 16 KiB` SRAM / `0 B` AGX spill CI audit |
+| **`v0.0.1`**<br>*(2026-11)* | Bare-metal Metal 4 NAX substrate + **Arch-2 (3:1 GDN + GQA)** | Zero-Python/zero-MLX C++20 runtime; `MXFP4` / `oQ` coalesced `SIMD QMV`; `W4A16` `0-ULP` speculative verify; `< 2 GiB` Compute ICB; `affine4_g128` 2-SG Split-KV; Native `MTP` & `DFlash2`; Provider SPI v2 daemon support |
+| **`v0.1.0`**<br>*(2026-11)* | Standalone product line + **Arch-1 (Universal Pure-GQA Dense/MoE)** + **1M 2-Tier Memory** | Custom **`MIVFP4` / `MIVFP4e`** 5-stage offline encoder; `INT8×INT8` `W4A8` (`174.9 TF`) + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0; `ActKV-Lite + KVMem + Dynamic YaRN` 512K/1M decoupled pool; `Arch-4` MLA adapter substrate; standalone `MIV.app` & `ninfer-metal-serve`; repo-wide 4-layer `<= 16 KiB` SRAM / `0 B` AGX spill CI audit |
 | **`v0.2.0`**<br>*(Current Mainline)* | **Arch-3 (GDN + QSA + 4-Stream HC + N-gram PLE)** + **Geometry Isolation** + **SMG Rust Gateway** | Physical geometry isolation for **`Arch-3a` (`Qwen3.8-Flash-Next`, `H=2560, R=320, 512×10`)** and **`Arch-3b` (`Qwen4-35B-A3B`, `H=2048, R=256, 256×8`)** (`qwen4_hc_projection.metal` vs `qwen4_hc_projection_h2048.metal`, `M<=8` vs `M=9..64` bucketed `moe_nax`, dual-route `DFlash2` taps, `mmap` parallel PLE staging); embedded Rust **Shepherd Model Gateway (`smg`)** with 9-harness compatibility & L3 canonical tool-turn `PostDecode` caching (legacy `cpp-httplib` preserved unlinked under `serve/legacy/`) |
 
 ---

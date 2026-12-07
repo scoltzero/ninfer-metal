@@ -2,7 +2,7 @@
 
 # Getting Started & Configuration
 
-This guide covers building the zero-MLX `miv/` core and standalone `serve/` server, inspecting and packing weights with `packer/`, encoding `mivfp4`/`mivfp4e` checkpoints with `encoder/`, building the standalone macOS `MIV.app` (`miv-app/`), integrating **`miv Core Backend`** with `oMLX-extend`, customizing `serve/config/ninfer-metal.toml`, and calling the low-level CLI and daemon binaries. If you use the `oMLX` macOS app, see the **[`oMLX-extend` Visual Guide](omlx-extend-guide.md)** for a 5-step screenshot walkthrough.
+This guide covers building the zero-MLX `miv/` core and standalone `serve/` server, inspecting and packing weights with `packer/`, encoding `mivfp4`/`mivfp4e` checkpoints with `encoder/`, building the standalone macOS `MIV.app` (`miv-app/`), customizing `serve/config/ninfer-metal.toml`, and calling the low-level CLI and daemon binaries.
 
 ---
 
@@ -238,26 +238,9 @@ open dist/MIV.app
 
 ---
 
-## 6. Run Alongside `oMLX-extend` (`omlx-extend/` + `omlx/`)
+## 6. Shared Configuration (`serve/config/ninfer-metal.toml`)
 
-```bash
-# Verify Provider SPI v2 patch cleanly against pinned upstream jundot/omlx v0.8.4
-./omlx-extend/scripts/apply_spi_patch.sh --omlx-dir ./omlx --check-only
-
-# Sync vendored ./omlx with upstream releases via 3-way merge
-./omlx-extend/scripts/sync_omlx.sh
-
-# Build drag-to-install oMLX-extend macOS DMG
-./omlx-extend/scripts/build_omlx_extend_dmg.sh
-```
-
-Once `io.ninfer.metal/current/` is installed, `oMLX-extend` auto-discovers **`miv Core Backend`** (`mseries_backendd`), routes adapted `.miv` models automatically in O(1), leaves unadapted models on Stock MLX untouched, and exposes the 4-tier `prefill_ane_mode`, `W4A8`/`Sage2`/`MInference`/`CacheBlend`, `MIVFP4` quantizer tab, and one-click **Full Speed (GPU + ANE)** preset.
-
----
-
-## 7. Shared Configuration (`serve/config/ninfer-metal.toml`)
-
-Both standalone `ninfer-metal-serve` and `oMLX-extend` share [`serve/config/ninfer-metal.toml`](../serve/config/ninfer-metal.toml) (symlinked from `omlx-extend/config/ninfer-metal.toml` for zero duplication). Auto-discovery precedence:
+`ninfer-metal-serve` and `MIV.app` share [`serve/config/ninfer-metal.toml`](../serve/config/ninfer-metal.toml). Auto-discovery precedence:
 
 1. `$NINFER_METAL_CONFIG`
 2. `./ninfer-metal.toml`
@@ -311,7 +294,7 @@ Full commented reference: [`serve/config/ninfer-metal.toml.example`](../serve/co
 
 ---
 
-## 8. Low-Level CLI, Daemon & C++ Library (`miv/`)
+## 7. Low-Level CLI, Daemon & C++ Library (`miv/`)
 
 1. **`m5rt_runner`** — Direct token-ID CLI runner (single-stream, `B=1..8` batch, `DFlash2`/`MTP`, NDJSON output):
    ```bash

@@ -2,7 +2,7 @@
 
 # 快速入门与配置
 
-本文说明如何编译零 MLX 的 `miv/` 核心与独立 `serve/` 服务、使用 `packer/` 检测与打包 `.miv` 权重、使用 `encoder/` 量化 `mivfp4`/`mivfp4e` 权重、构建独立 macOS 桌面应用 `MIV.app`（`miv-app/`）、接入 `oMLX-extend`、配置 `serve/config/ninfer-metal.toml`，以及调用底层 CLI 和守护进程。如果使用 `oMLX` macOS 应用，亦可先看 **[`oMLX-extend` 可视化上手指南](omlx-extend-guide.md)**。
+本文说明如何编译零 MLX 的 `miv/` 核心与独立 `serve/` 服务、使用 `packer/` 检测与打包 `.miv` 权重、使用 `encoder/` 量化 `mivfp4`/`mivfp4e` 权重、构建独立 macOS 桌面应用 `MIV.app`（`miv-app/`）、配置 `serve/config/ninfer-metal.toml`，以及调用底层 CLI 和守护进程。
 
 ---
 
@@ -222,26 +222,9 @@ open dist/MIV.app
 
 ---
 
-## 6. 配合 `oMLX-extend` 共存运行（`omlx-extend/` + `omlx/`）
+## 6. 共享配置（`serve/config/ninfer-metal.toml`）
 
-```bash
-# 校验 Provider SPI v2 补丁与上游 jundot/omlx v0.8.4 对齐
-./omlx-extend/scripts/apply_spi_patch.sh --omlx-dir ./omlx --check-only
-
-# 三方合并同步上游 oMLX 版本
-./omlx-extend/scripts/sync_omlx.sh
-
-# 构建可拖拽安装的 oMLX-extend DMG
-./omlx-extend/scripts/build_omlx_extend_dmg.sh
-```
-
-安装 `io.ninfer.metal/current/` 后，`oMLX-extend` 自动发现 **`miv 核心后端`**（`mseries_backendd`），已适配 `.miv` 模型按 O(1) 自动路由，未适配模型原样留在 Stock MLX，界面直接提供 4 档 `prefill_ane_mode`、`W4A8`/`Sage2`/`MInference`/`CacheBlend` 开关、`MIVFP4` 量化面板与一键 **「全速预填（GPU + ANE）」** 预设。
-
----
-
-## 7. 共享配置（`serve/config/ninfer-metal.toml`）
-
-独立 `ninfer-metal-serve` 与 `oMLX-extend` 共用 [`serve/config/ninfer-metal.toml`](../../../serve/config/ninfer-metal.toml)（`omlx-extend/config/` 通过相对软链复用，零重复维护）。自动查找优先级：
+`ninfer-metal-serve` 与 `MIV.app` 共用 [`serve/config/ninfer-metal.toml`](../../../serve/config/ninfer-metal.toml)。自动查找优先级：
 
 1. `$NINFER_METAL_CONFIG`
 2. `./ninfer-metal.toml`
@@ -295,7 +278,7 @@ open dist/MIV.app
 
 ---
 
-## 8. 底层 CLI、守护进程与 C++ 静态库（`miv/`）
+## 7. 底层 CLI、守护进程与 C++ 静态库（`miv/`）
 
 1. **`m5rt_runner`** — 直接输入 Token ID 的命令行运行器（单流、`B=1..8` 批处理、`DFlash2`/`MTP`，输出 NDJSON）：
    ```bash

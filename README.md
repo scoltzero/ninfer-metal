@@ -40,8 +40,6 @@
 | [`packer/`](packer/) | **Artifact Packer & Detector** | `< 5 ms` two-layer compatibility detector (`inspect-source`) & single-copy `.miv` v2/v2.1 NAX pre-tiler (`m5_artifact.py`) |
 | [`miv-app/`](miv-app/) | **MIV Desktop App** | Standalone SwiftUI **`MIV.app`** for macOS |
 
-*(Legacy `oMLX-extend` coexistence layer is archived in `archive/omlx-extend-final`; historical guide at [`docs/omlx-extend-guide.md`](docs/omlx-extend-guide.md).)*
-
 ---
 
 ## Quick Start
@@ -113,30 +111,30 @@ Any model passing `python3 packer/m5_artifact.py inspect-source --source <dir> -
 
 ### 1. Three-Engine Comparison Protocol
 
-Every flagship model is benchmarked cleanly on the same physical **Apple M5 Ultra (80-GPU / 256 GiB)** across **three groups only**:
-1. **`oMLX` (`oQ4e`)** — Mainstream MLX-based Apple Silicon server baseline.
-2. **`splash` / `mlx` / `llama.cpp (GGUF)` (Fastest of Three)** — For each model and workload, we plot the fastest of the three external engines and explicitly label the winning engine & format.
-3. **`ninfer-metal (miv)` (`MIVFP4e`)** — Native Metal 4 / NAX + embedded SMG gateway with each model's default speculative backend (`DFlash2` / `MTP`).
+Every flagship model is benchmarked cleanly on the same physical **Apple M5 Ultra (80-GPU / 256 GiB)** across **three latest-version engines**:
+1. **`oMLX` (`oQ4e`)** — Latest [`jundot/omlx`](https://github.com/jundot/omlx) running `oQ4e`.
+2. **`Splash` (`MLX` · `GGUF` Prefill `+8%` est.)** — Latest [`incoai/splash`](https://github.com/incoai/splash) measured on MLX weights (`MXFP4` for `27B`/`35B-A3B`, `oQ4e` for `Flash-Next`), with a transparent `+8%` cold-prefill reference note reflecting Splash's typical `5–7%` GGUF prefill uplift.
+3. **`ninfer-metal (miv)` (`MIVFP4e`)** — Latest `main` with embedded SMG Rust gateway and each model's default speculative backend (`DFlash2` / `MTP`).
 
 ### 2. Headline Comparison Matrix *(Pending Unified M5 Ultra Run)*
 
-| Model | Engine & Format | Prefill `4K / 32K / 70K / 256K` (tok/s) | Coding & Math (tok/s) | Thinking Chain `temp=0.6` (`<think>` / Answer tok/s) | Claude Code Tool-Call + Thinking (Follow-up TTFT · L2/L3 Hit · Wall Time) | `temp=0` No-Think Baseline (AR / Spec tok/s) | Peak UMA & Rec. Concurrency Decode |
+| Model | Engine & Format | Prefill `4K / 32K / 70K / 256K` (tok/s) | Coding & Math (tok/s) | Thinking Chain `temp=0.6` (`<think>` / Answer tok/s) | Claude Code Tool-Call + Thinking (Turn TTFT · L2/L3 Hit · Wall Time) | `temp=0` No-Think Baseline (AR / Spec tok/s) | Peak UMA & Rec. Concurrency Decode |
 |---|---|---|---|---|---|---|---|
-| **Qwen3.8-27B** | `oMLX (oQ4e)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| | `splash / mlx / GGUF (fastest)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| **Qwen3.8-27B** *(1M config)* | `oMLX (oQ4e)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| | `Splash (MLX / GGUF)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
 | | **`miv (MIVFP4e + DF2)`** | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
 | **Qwen3.8-Flash-Next** | `oMLX (oQ4e)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| | `splash / mlx / GGUF (fastest)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| | `Splash (MLX / GGUF)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
 | | **`miv (MIVFP4e + DF2/MTP)`** | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
 | **Qwen4-35B-A3B** | `oMLX (oQ4e)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| | `splash / mlx / GGUF (fastest)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| | `Splash (MLX / GGUF)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
 | | **`miv (MIVFP4e + DF2)`** | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
 
 ### 3. Standardized Measurement Dimensions
 
-- **Prefill Context Ladder (8 points)**: `Ultra-short (≤512)`, `4K`, `16K`, `32K`, `64K`, **`70K`** *(probes post-64K page/QSA boundary cliffs)*, `128K`, `256K` — measuring `TTFT (ms)`, `Prefill (tok/s)`, and `Peak UMA (GiB)`.
-- **4 Real-World Workloads (Claude Code / Agentic Harness)**: (W1) Coding & Math formulas, (W2) Long Thinking Chain (`Thinking ON, temp=0.6`), (W3) Multi-Turn Tool Calling + Thinking (`tool_call`/`tool_result`/`<system-reminder>`/`cache_control`), and (W4) Deterministic Baseline (`Thinking OFF, temp=0.0`, AR & Spec).
-- **Full Metric Coverage**: Cold/Follow-up **TTFT** (turn spacing median/p95), **L2/L3 `PostDecode` prefix hit rate & recomputed tokens/turn**, streaming **`max_gap_ms` & `TPOT p95`**, split **`<think>` vs Answer/Tool `tok/s` & acceptance length (`AL`)**, **Peak UMA (`GiB`)**, **E2E session wall-clock time**, **recommended-concurrency aggregate pure decode** (decoupled from cold prefill E2E), and **quality gates** (PPL delta, deep NIAH/Passkey recall, tool-JSON pass rate).
+- **Prefill Context Ladder**: `≤512`, `4K`, `16K`, `32K`, `64K`, **`70K`** *(post-64K boundary probe)*, `128K`, `256K` *(plus `512K / 1M` for `Qwen3.8-27B`, whose base config is 1M)* — measuring `TTFT (ms)`, `Prefill (tok/s)`, and `Peak UMA (GiB)`.
+- **4 Direct Workloads (Claude Code Harness)**: (W1) Coding & Math formulas, (W2) Long Thinking Chain (`Thinking ON, temp=0.6`), (W3) Claude Code Multi-Turn Tool Calling + Thinking (`tool_call`/`tool_result`/`cache_control`), and (W4) Deterministic Baseline (`Thinking OFF, temp=0.0`, AR & Spec).
+- **At-a-Glance Metrics**: Cold & multi-turn **TTFT** (turn spacing), **L2/L3 prefix hit rate**, **`<think>` vs Answer `tok/s`**, **`max_gap_ms`**, **Peak UMA (`GiB`)**, **session wall-clock time**, **recommended-concurrency pure decode** (decoupled from prefill), and **quality gates** (Passkey / Tool-JSON).
 - **Historical `v0.1.0` & Deep Reports**: [`docs/benchmarks/dashboard.html`](docs/benchmarks/dashboard.html) · [`kv_accel_512k_1m_benchmarks.md`](docs/benchmarks/kv_accel_512k_1m_benchmarks.md) · [`m5ultra_phase3_1_256k_acceptance.md`](docs/benchmarks/m5ultra_phase3_1_256k_acceptance.md).
 
 ---
@@ -163,8 +161,8 @@ Every flagship model is benchmarked cleanly on the same physical **Apple M5 Ultr
 
 | Version | Architectural Evolution |
 |---|---|
-| **`v0.0.1`** | Initial bare-metal Metal 4 / NAX core supporting **Arch-2 (3:1 GDN + GQA Dense & 256×8 MoE)** with `MXFP4`/`oQ` QMV, `0-ULP` `W4A16` Verify, `< 2 GiB` Compute ICB, `affine4_g128` Split-KV, `MTP`/`DFlash2`, and `oMLX-extend` SPI v2 coexistence. |
-| **`v0.1.0`** | Full standalone decoupling (`MIV.app` + `ninfer-metal-serve`, `oMLX-extend` archived); generalized **Arch-1 (Pure GQA Dense/MoE)** & **Arch-4 (MLA substrate)**; custom **`MIVFP4/MIVFP4e`** 5-stage encoder; `174.9 TF` `W4A8` + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0; `512K/1M` `ActKV-Lite + KVMem + Dynamic YaRN`; 4-layer `<= 16 KiB` SRAM / `0 B` spill CI audit. |
+| **`v0.0.1`** | Initial bare-metal Metal 4 / NAX core supporting **Arch-2 (3:1 GDN + GQA Dense & 256×8 MoE)** with `MXFP4`/`oQ` QMV, `0-ULP` `W4A16` Verify, `< 2 GiB` Compute ICB, `affine4_g128` Split-KV, `MTP`/`DFlash2`, and Provider SPI v2 daemon support. |
+| **`v0.1.0`** | Full standalone product line (`MIV.app` + `ninfer-metal-serve`); generalized **Arch-1 (Pure GQA Dense/MoE)** & **Arch-4 (MLA substrate)**; custom **`MIVFP4/MIVFP4e`** 5-stage encoder; `174.9 TF` `W4A8` + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0; `512K/1M` `ActKV-Lite + KVMem + Dynamic YaRN`; 4-layer `<= 16 KiB` SRAM / `0 B` spill CI audit. |
 | **`v0.2.0`** *(mainline)* | Added **Arch-3 (GDN + QSA + 4-Stream HC + N-gram PLE)** with **strict physical geometry isolation** between **`Arch-3a` (`Qwen3.8-Flash-Next`)** and **`Arch-3b` (`Qwen4-35B-A3B`)**; dual upstream-aligned `DFlash2` taps; parallel `mmap` PLE staging; embedded Rust **Shepherd Model Gateway (`smg`)** with 9-harness compatibility & L3 canonical tool-turn `PostDecode` caching. |
 
 ### 3. Two Microkernel Extension Paths, Authoring Rules & Cross-Agent Skill
@@ -187,11 +185,11 @@ All kernel authoring standards, Apple10 silicon rules, and the end-to-end model 
 ### Serving, Gateway & Model Ecosystem
 - **[Shepherd Model Gateway (`smg-project/smg`)](https://github.com/smg-project/smg)** *(formerly SGLang Model Gateway)* — High-performance Rust model-routing gateway embedded into `serve/` for OpenAI/Anthropic APIs, multi-harness compatibility, and streaming observability.
 - **[Qwen Team (`Qwen3.5 / 3.6 / 3.8 / Qwen4`)](https://github.com/QwenLM/Qwen3)** — Open hybrid linear/sparse model architectures (`GDN`, `QSA`, `4-Stream Hyper-Connections`, `N-gram PLE`) and base weights driving our flagship M5 kernels.
-- **[`jundot/omlx`](https://github.com/jundot/omlx)** — Apple Silicon inference ecosystem, `oQ` quantization baselines, and historical `oMLX-extend` coexistence inspiration.
+- **[`jundot/omlx`](https://github.com/jundot/omlx)** — Apple Silicon inference ecosystem and `oQ` quantization baselines.
 - **[`Neroued/ninfer`](https://github.com/Neroued/ninfer)** — Reference native inference engine inspiring explicit memory ownership, deterministic scheduling, and C++ text utilities.
 - **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — Upstream `common/jinja` (`llama-jinja`) powering zero-Python C++ chat template rendering in `serve/`.
 - **[`p-e-w/heretic`](https://github.com/p-e-w/heretic)** & **[`scoltzero/heretic-mlx`](https://github.com/scoltzero/heretic-mlx)** — Training-free model modification framework and Apple Silicon MLX ecosystem.
-- **Splash** — Apple Silicon local inference community inspiration (including end-of-reply L3 caching and Hyper-Connection kernel benchmarking).
+- **[`incoai/splash`](https://github.com/incoai/splash)** — Apple Silicon local inference community inspiration (including end-of-reply L3 caching and Hyper-Connection kernel benchmarking).
 
 ### Speculative Decoding & Draft Ecosystem
 - **[`z-lab/dflash`](https://github.com/z-lab/dflash)** & **[`bstnxbt/dflash-mlx`](https://github.com/bstnxbt/dflash-mlx)** — DFlash / DFlash2 block-diffusion speculative decoding architecture and Apple Silicon draft ecosystem.

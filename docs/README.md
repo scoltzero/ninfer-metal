@@ -27,7 +27,6 @@ Primary user-facing guides ship in **8 languages** (English canonical paths + `d
 | **[Getting Started & Configuration](getting-started.md)** | Prerequisites, zero-MLX CMake build, `packer/` & `encoder/` usage, **SpinQuant $R_1$ DFlash2 pairing rules**, SMG `serve/` & `MIV.app` setup, complete 15-key `kv_accel_*` / `rope_scaling_*` TOML/CLI/Env table, and low-level CLI/daemon usage |
 | **[Architecture, Microkernel Map & Evolution](architecture.md)** | Full `miv/src/` & 57 `miv/kernels/*.metal` mapping by compute architecture (`Arch-1`–`Arch-4`, `Arch-S`), `v0.0.1 → v0.1.0 → v0.2.0` evolution, UMA 2-tier `ActKV-Lite` + `KVMem` + `Dynamic YaRN`, and SMG server topology |
 | **[`ninfer-metal.toml`](../serve/config/ninfer-metal.toml)** & **[`.example`](../serve/config/ninfer-metal.toml.example)** | Ready-to-run defaults and full commented reference |
-| **[Legacy `oMLX-extend` Visual Guide](omlx-extend-guide.md)** | Historical walkthrough of the archived `oMLX-extend` host layer |
 
 ---
 

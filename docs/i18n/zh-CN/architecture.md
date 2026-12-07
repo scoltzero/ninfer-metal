@@ -2,7 +2,7 @@
 
 # 系统架构、微内核文件映射与版本演进
 
-`ninfer-metal` 在仓库根目录拆分为 **5 个现役独立交付产物**——**`miv/`**、**`serve/`**、**`packer/`**、**`encoder/`** 与 **`miv-app/`**（历史 `omlx-extend/` 已归档于 `archive/omlx-extend-final`），统一收敛到单副本 `.miv` v2/v2.1 权重容器与面向 Apple M5 系列、**因模型架构与几何形态制宜**的纯 C++20 / Objective-C++ / Metal 4 NAX & Dual-ANE 核心运行时（`libomlx_m5_core_runtime.a`）。
+`ninfer-metal` 在仓库根目录拆分为 **5 个现役独立交付产物**——**`miv/`**、**`serve/`**、**`packer/`**、**`encoder/`** 与 **`miv-app/`**，统一收敛到单副本 `.miv` v2/v2.1 权重容器与面向 Apple M5 系列、**因模型架构与几何形态制宜**的纯 C++20 / Objective-C++ / Metal 4 NAX & Dual-ANE 核心运行时（`libomlx_m5_core_runtime.a`）。
 
 ---
 
@@ -50,8 +50,8 @@ flowchart LR
 
 | 版本 | 架构里程碑 | 新增微内核与系统能力 |
 |---|---|---|
-| **`v0.0.1`**<br>*(2026-11)* | 初代 Metal 4 NAX 裸金属底座 + **Arch-2（3:1 GDN + GQA）** | 零 Python/零 MLX C++20 运行时；`MXFP4` / `oQ` 合并 `SIMD QMV`；`W4A16` `0-ULP` 投机 Verify；`< 2 GiB` Compute ICB；`affine4_g128` 2-SG Split-KV；原生 `MTP` 与 `DFlash2`；初代 `oMLX-extend` Provider SPI v2 共存 |
-| **`v0.1.0`**<br>*(2026-11)* | 全面解耦独立 + **Arch-1（通用纯 GQA Dense/MoE）** + **1M 两级内存** | 自研 **`MIVFP4` / `MIVFP4e`** 5 阶段离线编码器；`INT8×INT8` `W4A8`（`174.9 TF`）+ `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0；`ActKV-Lite + KVMem + Dynamic YaRN` 512K/1M 解耦页池；`Arch-4` MLA 适配底座；独立 `MIV.app` 与 `ninfer-metal-serve`（归档 `oMLX-extend`）；全库 4 层 `<= 16 KiB` SRAM / `0 B` AGX 溢出 CI 审计 |
+| **`v0.0.1`**<br>*(2026-11)* | 初代 Metal 4 NAX 裸金属底座 + **Arch-2（3:1 GDN + GQA）** | 零 Python/零 MLX C++20 运行时；`MXFP4` / `oQ` 合并 `SIMD QMV`；`W4A16` `0-ULP` 投机 Verify；`< 2 GiB` Compute ICB；`affine4_g128` 2-SG Split-KV；原生 `MTP` 与 `DFlash2`；Provider SPI v2 守护进程能力 |
+| **`v0.1.0`**<br>*(2026-11)* | 完整独立交付产品线 + **Arch-1（通用纯 GQA Dense/MoE）** + **1M 两级内存** | 自研 **`MIVFP4` / `MIVFP4e`** 5 阶段离线编码器；`INT8×INT8` `W4A8`（`174.9 TF`）+ `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0；`ActKV-Lite + KVMem + Dynamic YaRN` 512K/1M 解耦页池；`Arch-4` MLA 适配底座；独立 `MIV.app` 与 `ninfer-metal-serve`；全库 4 层 `<= 16 KiB` SRAM / `0 B` AGX 溢出 CI 审计 |
 | **`v0.2.0`**<br>*(当前主线)* | **Arch-3（GDN + QSA + 4-Stream HC + N-gram PLE）** + **几何物理隔离** + **SMG Rust 网关** | **`Arch-3a`（`Qwen3.8-Flash-Next`, `H=2560, R=320, 512×10`）** 与 **`Arch-3b`（`Qwen4-35B-A3B`, `H=2048, R=256, 256×8`）** 物理隔离并存（`qwen4_hc_projection.metal` vs `qwen4_hc_projection_h2048.metal`、`M<=8` vs `M=9..64` 分桶 `moe_nax`、双路线 `DFlash2` 抽头、`mmap` 并行 PLE 预取）；内嵌 Rust **Shepherd Model Gateway (`smg`)** 覆盖 9-Harness 协议兼容与 L3 工具流 `PostDecode` 零重算（原版 C++ `cpp-httplib` 网关完整留存于 `serve/legacy/`，不接入编译运行） |
 
 ---
