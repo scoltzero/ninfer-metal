@@ -9,7 +9,7 @@ use std::{
 };
 
 use axum::response::Response;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use futures::future::try_join_all;
 use llm_tokenizer::{
     stop::{SequenceDecoderOutput, StopSequenceDecoder},
@@ -390,7 +390,6 @@ impl StreamingProcessor {
 
         // Phase 1: Initialize state tracking (per-index for n>1 support)
         let mut is_firsts: HashMap<u32, bool> = HashMap::new();
-        let mut stream_buffers: HashMap<u32, String> = HashMap::new();
         let mut finish_reasons: HashMap<u32, String> = HashMap::new();
         let mut matched_stops: HashMap<u32, Option<Value>> = HashMap::new();
         // Indices whose local stop decoder fired: their finish reason is pinned
@@ -403,19 +402,17 @@ impl StreamingProcessor {
         let mut spec_accepted: HashMap<u32, u32> = HashMap::new();
         let mut spec_drafted: HashMap<u32, u32> = HashMap::new();
 
-        // Parser state (lazy initialization per index)
-        type PooledReasoningParser = Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>;
-        let mut reasoning_parsers: HashMap<u32, PooledReasoningParser> = HashMap::new();
-
-        type PooledToolParser = Arc<tokio::sync::Mutex<Box<dyn ToolParser>>>;
-        let mut tool_parsers: HashMap<u32, PooledToolParser> = HashMap::new();
+        // Parser state (lazy initialization per index; task-local, no mutex needed)
+        let mut reasoning_parsers: HashMap<u32, Box<dyn ReasoningParser>> = HashMap::new();
+        let mut tool_parsers: HashMap<u32, Box<dyn ToolParser>> = HashMap::new();
         let mut has_tool_calls: HashMap<u32, bool> = HashMap::new();
 
         // Per-index stop decoders (each index needs its own state for n>1 support)
         let mut stop_decoders: HashMap<u32, StopSequenceDecoder> = HashMap::new();
 
-        // Reusable SSE formatting buffer to avoid allocations per chunk
-        let mut sse_buffer = Vec::with_capacity(512);
+        // Slab-backed SSE formatting buffer: `split().freeze()` yields owned `Bytes`
+        // without allocating a new `Vec<u8>` on every token chunk.
+        let mut sse_buffer = BytesMut::with_capacity(4096);
         // Reusable SSE encoder for the post-loop flush / tool / finish / usage
         // chunks, which previously each did `to_string` + `format!`.
         let mut sse_encoder = SseEncoder::new();
@@ -641,9 +638,6 @@ impl StreamingProcessor {
                 continue;
             };
 
-            // Initialize stream buffer if first time
-            let stream_buffer = stream_buffers.entry(index).or_default();
-
             // Send first chunk with role
             if is_firsts.get(&index).copied().unwrap_or(true) {
                 let first_chunk = ChatCompletionStreamResponse::builder(request_id, model)
@@ -652,8 +646,8 @@ impl StreamingProcessor {
                     .maybe_system_fingerprint(system_fingerprint)
                     .maybe_usage(usage.clone())
                     .build();
-                Self::format_sse_chunk_into(&mut sse_buffer, &first_chunk, emit_usage_null);
-                tx.send(Ok(Bytes::from(sse_buffer.clone())))
+                let frame = Self::format_sse_chunk_into(&mut sse_buffer, &first_chunk, emit_usage_null);
+                tx.send(Ok(frame))
                     .await
                     .map_err(|_| "Failed to send first chunk".to_string())?;
                 is_firsts.insert(index, false);
@@ -661,28 +655,25 @@ impl StreamingProcessor {
 
             // Calculate delta
             let mut delta = text;
-            stream_buffer.push_str(&delta);
 
             // Reasoning content handling
             let in_reasoning = if separate_reasoning && reasoning_parser_available {
-                let (normal_text, reasoning_chunk, in_reasoning) = self
-                    .process_reasoning_stream(
-                        (!final_chunk).then_some(delta.as_str()),
-                        index,
-                        &mut reasoning_parsers,
-                        thinking_override,
-                        think_in_prefill,
-                        reasoning_parser_name.as_deref(),
-                        request_id,
-                        model,
-                        created,
-                        system_fingerprint,
-                    )
-                    .await;
+                let (normal_text, reasoning_chunk, in_reasoning) = self.process_reasoning_stream(
+                    (!final_chunk).then_some(delta.as_str()),
+                    index,
+                    &mut reasoning_parsers,
+                    thinking_override,
+                    think_in_prefill,
+                    reasoning_parser_name.as_deref(),
+                    request_id,
+                    model,
+                    created,
+                    system_fingerprint,
+                );
                 if let Some(mut chunk) = reasoning_chunk {
                     chunk.usage = usage.clone();
-                    Self::format_sse_chunk_into(&mut sse_buffer, &chunk, emit_usage_null);
-                    tx.send(Ok(Bytes::from(sse_buffer.clone())))
+                    let frame = Self::format_sse_chunk_into(&mut sse_buffer, &chunk, emit_usage_null);
+                    tx.send(Ok(frame))
                         .await
                         .map_err(|_| "Failed to send reasoning chunk".to_string())?;
                 }
@@ -739,8 +730,8 @@ impl StreamingProcessor {
 
                     for mut chunk in tool_chunks {
                         chunk.usage = usage.clone();
-                        Self::format_sse_chunk_into(&mut sse_buffer, &chunk, emit_usage_null);
-                        tx.send(Ok(Bytes::from(sse_buffer.clone())))
+                        let frame = Self::format_sse_chunk_into(&mut sse_buffer, &chunk, emit_usage_null);
+                        tx.send(Ok(frame))
                             .await
                             .map_err(|_| "Failed to send tool call chunk".to_string())?;
                     }
@@ -759,8 +750,9 @@ impl StreamingProcessor {
                     .maybe_system_fingerprint(system_fingerprint)
                     .maybe_usage(usage.clone())
                     .build();
-                Self::format_sse_chunk_into(&mut sse_buffer, &content_chunk, emit_usage_null);
-                tx.send(Ok(Bytes::from(sse_buffer.clone())))
+                let frame =
+                    Self::format_sse_chunk_into(&mut sse_buffer, &content_chunk, emit_usage_null);
+                tx.send(Ok(frame))
                     .await
                     .map_err(|_| "Failed to send content chunk".to_string())?;
             }
@@ -776,9 +768,7 @@ impl StreamingProcessor {
         // as a prospective tool call that never materialized (dropping it
         // produced fully-empty streams), then any parsed-but-unstreamed tool
         // arguments.
-        for (index, parser) in &tool_parsers {
-            let mut parser_guard = parser.lock().await;
-
+        for (index, parser_guard) in &mut tool_parsers {
             let leftover_text = parser_guard.take_unstreamed_normal_text();
             if !leftover_text.is_empty() {
                 let content_chunk = ChatCompletionStreamResponse::builder(request_id, model)
@@ -1536,10 +1526,18 @@ impl StreamingProcessor {
                 .map_err(|e| format!("Stop decoder failed to process token {token_id}: {e}"))?
             {
                 SequenceDecoderOutput::Text(text) => {
-                    chunk_text.push_str(&text);
+                    if chunk_text.is_empty() {
+                        chunk_text = text;
+                    } else {
+                        chunk_text.push_str(&text);
+                    }
                 }
                 SequenceDecoderOutput::StoppedWithText(text) => {
-                    chunk_text.push_str(&text);
+                    if chunk_text.is_empty() {
+                        chunk_text = text;
+                    } else {
+                        chunk_text.push_str(&text);
+                    }
                     return Ok((chunk_text, true));
                 }
                 SequenceDecoderOutput::Stopped => {
@@ -1554,11 +1552,11 @@ impl StreamingProcessor {
     /// Helper: Process reasoning content in streaming mode
     /// `None` marks EOF and releases the parser's held text.
     #[expect(clippy::too_many_arguments)]
-    async fn process_reasoning_stream(
+    fn process_reasoning_stream(
         &self,
         delta: Option<&str>,
         index: u32,
-        reasoning_parsers: &mut HashMap<u32, Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>>,
+        reasoning_parsers: &mut HashMap<u32, Box<dyn ReasoningParser>>,
         thinking_override: bool,
         think_in_prefill: bool,
         // Resolved once per request by the caller: re-resolving here could
@@ -1575,7 +1573,7 @@ impl StreamingProcessor {
             clippy::expect_used,
             reason = "parser availability is checked upfront before streaming begins"
         )]
-        reasoning_parsers.entry(index).or_insert_with(|| {
+        let parser = reasoning_parsers.entry(index).or_insert_with(|| {
             let mut parser = utils::create_reasoning_parser(
                 &self.reasoning_parser_factory,
                 reasoning_parser_name,
@@ -1588,41 +1586,35 @@ impl StreamingProcessor {
                     parser.mark_think_start_stripped();
                 }
             }
-            Arc::new(tokio::sync::Mutex::new(parser))
+            parser
         });
 
-        if let Some(pooled_parser) = reasoning_parsers.get(&index) {
-            let (parse_result, in_reasoning) = {
-                let mut parser = pooled_parser.lock().await;
-                let result = match delta {
-                    Some(text) => parser.parse_reasoning_streaming_incremental(text),
-                    None => parser.flush(),
-                };
-                let in_reasoning = parser.is_in_reasoning();
-                (result, in_reasoning)
-            };
+        let parse_result = match delta {
+            Some(text) => parser.parse_reasoning_streaming_incremental(text),
+            None => parser.flush(),
+        };
+        let in_reasoning = parser.is_in_reasoning();
 
-            match parse_result {
-                Ok(ParserResult {
-                    reasoning_text,
-                    normal_text,
-                }) => {
-                    let chunk = if reasoning_text.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            ChatCompletionStreamResponse::builder(request_id, model)
-                                .created(created)
-                                .add_choice_reasoning(index, reasoning_text)
-                                .maybe_system_fingerprint(system_fingerprint)
-                                .build(),
-                        )
-                    };
-                    return (normal_text, chunk, in_reasoning);
-                }
-                Err(e) => {
-                    warn!("Reasoning parsing error: {}", e);
-                }
+        match parse_result {
+            Ok(ParserResult {
+                reasoning_text,
+                normal_text,
+            }) => {
+                let chunk = if reasoning_text.is_empty() {
+                    None
+                } else {
+                    Some(
+                        ChatCompletionStreamResponse::builder(request_id, model)
+                            .created(created)
+                            .add_choice_reasoning(index, reasoning_text)
+                            .maybe_system_fingerprint(system_fingerprint)
+                            .build(),
+                    )
+                };
+                return (normal_text, chunk, in_reasoning);
+            }
+            Err(e) => {
+                warn!("Reasoning parsing error: {}", e);
             }
         }
 
@@ -1688,7 +1680,7 @@ impl StreamingProcessor {
         &self,
         delta: &str,
         index: u32,
-        tool_parsers: &mut HashMap<u32, Arc<tokio::sync::Mutex<Box<dyn ToolParser>>>>,
+        tool_parsers: &mut HashMap<u32, Box<dyn ToolParser>>,
         has_tool_calls: &mut HashMap<u32, bool>,
         tools: &[Tool],
         // Resolved once per request by the caller (see process_reasoning_stream).
@@ -1707,98 +1699,94 @@ impl StreamingProcessor {
             clippy::expect_used,
             reason = "parser availability is checked upfront before streaming begins"
         )]
-        tool_parsers.entry(index).or_insert_with(|| {
-            let parser = if use_json_parser {
+        let parser = tool_parsers.entry(index).or_insert_with(|| {
+            if use_json_parser {
                 utils::create_tool_parser(&self.tool_parser_factory, Some("json"), model)
                     .expect("JSON parser should be available")
             } else {
                 utils::create_tool_parser(&self.tool_parser_factory, tool_parser_name, model)
                     .expect("Parser should be available - checked upfront")
-            };
-            Arc::new(tokio::sync::Mutex::new(parser))
+            }
         });
 
-        if let Some(pooled_parser) = tool_parsers.get(&index) {
-            let mut parser = pooled_parser.lock().await;
+        match parser.parse_incremental(delta, tools).await {
+            Ok(StreamingParseResult { normal_text, calls }) => {
+                // Emit normal text if present
+                if !normal_text.is_empty() {
+                    chunks.push(
+                        ChatCompletionStreamResponse::builder(request_id, model)
+                            .created(created)
+                            .add_choice_content(index, "assistant", normal_text)
+                            .maybe_system_fingerprint(system_fingerprint)
+                            .build(),
+                    );
+                }
 
-            match parser.parse_incremental(delta, tools).await {
-                Ok(StreamingParseResult { normal_text, calls }) => {
-                    // Emit normal text if present
-                    if !normal_text.is_empty() {
-                        chunks.push(
-                            ChatCompletionStreamResponse::builder(request_id, model)
-                                .created(created)
-                                .add_choice_content(index, "assistant", normal_text)
-                                .maybe_system_fingerprint(system_fingerprint)
-                                .build(),
-                        );
-                    }
+                // Emit tool call chunks
+                for tool_call_item in calls {
+                    has_tool_calls.insert(index, true);
 
-                    // Emit tool call chunks
-                    for tool_call_item in calls {
-                        has_tool_calls.insert(index, true);
+                    let tool_call_id = if let Some(ref name) = tool_call_item.name {
+                        Some(utils::generate_tool_call_id(
+                            model,
+                            name,
+                            tool_call_item.tool_index,
+                            history_tool_calls_count,
+                        ))
+                    } else {
+                        None
+                    };
 
-                        let tool_call_id = if let Some(ref name) = tool_call_item.name {
-                            Some(utils::generate_tool_call_id(
-                                model,
-                                name,
-                                tool_call_item.tool_index,
-                                history_tool_calls_count,
-                            ))
+                    let tool_call_delta = ToolCallDelta {
+                        index: tool_call_item.tool_index as u32,
+                        id: tool_call_id,
+                        tool_type: if tool_call_item.name.is_some() {
+                            Some("function".to_string())
                         } else {
                             None
-                        };
-
-                        let tool_call_delta = ToolCallDelta {
-                            index: tool_call_item.tool_index as u32,
-                            id: tool_call_id,
-                            tool_type: if tool_call_item.name.is_some() {
-                                Some("function".to_string())
-                            } else {
+                        },
+                        function: Some(FunctionCallDelta {
+                            name: tool_call_item.name,
+                            arguments: if tool_call_item.parameters.is_empty() {
                                 None
+                            } else {
+                                Some(tool_call_item.parameters)
                             },
-                            function: Some(FunctionCallDelta {
-                                name: tool_call_item.name,
-                                arguments: if tool_call_item.parameters.is_empty() {
-                                    None
-                                } else {
-                                    Some(tool_call_item.parameters)
-                                },
-                            }),
-                        };
+                        }),
+                    };
 
-                        chunks.push(
-                            ChatCompletionStreamResponse::builder(request_id, model)
-                                .created(created)
-                                .add_choice_tool_call_delta(index, tool_call_delta)
-                                .maybe_system_fingerprint(system_fingerprint)
-                                .build(),
-                        );
-                    }
+                    chunks.push(
+                        ChatCompletionStreamResponse::builder(request_id, model)
+                            .created(created)
+                            .add_choice_tool_call_delta(index, tool_call_delta)
+                            .maybe_system_fingerprint(system_fingerprint)
+                            .build(),
+                    );
+                }
 
-                    return chunks;
-                }
-                Err(e) => {
-                    error!("Tool call parsing error: {}", e);
-                }
+                return chunks;
+            }
+            Err(e) => {
+                error!("Tool call parsing error: {}", e);
             }
         }
 
         chunks
     }
 
-    /// Format a response as SSE chunk into a reusable buffer
-    /// This avoids allocations by reusing the same buffer across multiple chunks
+    /// Format a response as SSE chunk into a slab-backed `BytesMut`, returning
+    /// an owned `Bytes` slice without allocating per chunk.
     #[inline]
     fn format_sse_chunk_into(
-        buffer: &mut Vec<u8>,
+        buffer: &mut BytesMut,
         chunk: &ChatCompletionStreamResponse,
         emit_usage_null: bool,
-    ) {
+    ) -> Bytes {
         buffer.clear();
+        buffer.reserve(256);
         buffer.extend_from_slice(b"data: ");
         if let Err(e) = serde_json::to_writer(
-            &mut *buffer,
+            buffer.writer(),
             &ChatChunkWithUsage::new(chunk, emit_usage_null),
         ) {
             error!("Failed to serialize SSE chunk: {}", e);
@@ -1808,6 +1796,7 @@ impl StreamingProcessor {
             buffer.extend_from_slice(error_msg.as_bytes());
         }
         buffer.extend_from_slice(b"\n\n");
+        buffer.split().freeze()
     }
 
     // =========================================================================
@@ -1828,34 +1817,32 @@ impl StreamingProcessor {
         }
     }
 
-    /// Format a `MessageStreamEvent` as Anthropic SSE into a reusable buffer.
-    ///
-    /// Writes `event: {type}\ndata: {json}\n\n` into `buffer`, avoiding per-event
-    /// allocations by reusing the same buffer across multiple events.
+    /// Format a `MessageStreamEvent` as Anthropic SSE into a slab-backed `BytesMut`.
     #[inline]
     fn format_messages_sse_into(
-        buffer: &mut Vec<u8>,
+        buffer: &mut BytesMut,
         event: &MessageStreamEvent,
-    ) -> Result<(), String> {
+    ) -> Result<Bytes, String> {
         buffer.clear();
+        buffer.reserve(256);
         let event_type = Self::message_event_type_name(event);
         buffer.extend_from_slice(b"event: ");
         buffer.extend_from_slice(event_type.as_bytes());
         buffer.extend_from_slice(b"\ndata: ");
-        serde_json::to_writer(&mut *buffer, event)
+        serde_json::to_writer(buffer.writer(), event)
             .map_err(|e| format!("Failed to serialize messages event: {e}"))?;
         buffer.extend_from_slice(b"\n\n");
-        Ok(())
+        Ok(buffer.split().freeze())
     }
 
-    /// Send a `MessageStreamEvent` through the SSE channel using a reusable buffer.
+    /// Send a `MessageStreamEvent` through the SSE channel using a slab-backed buffer.
     async fn send_messages_event(
         tx: &SseSender,
-        buffer: &mut Vec<u8>,
+        buffer: &mut BytesMut,
         event: &MessageStreamEvent,
     ) -> Result<(), String> {
-        Self::format_messages_sse_into(buffer, event)?;
-        tx.send(Ok(Bytes::from(buffer.clone())))
+        let frame = Self::format_messages_sse_into(buffer, event)?;
+        tx.send(Ok(frame))
             .await
             .map_err(|_| "Client disconnected".to_string())
     }
@@ -1864,7 +1851,7 @@ impl StreamingProcessor {
     /// index: reasoning, text and tool calls can alternate.
     async fn stop_open_block(
         tx: &SseSender,
-        buffer: &mut Vec<u8>,
+        buffer: &mut BytesMut,
         index: &mut u32,
         open: [&mut bool; 3],
     ) -> Result<(), String> {
@@ -1894,7 +1881,7 @@ impl StreamingProcessor {
     /// have no block to go to, so they are dropped.
     async fn send_tool_arguments(
         tx: &SseSender,
-        buffer: &mut Vec<u8>,
+        buffer: &mut BytesMut,
         index: u32,
         tool_block_open: bool,
         partial_json: String,
@@ -1918,10 +1905,10 @@ impl StreamingProcessor {
     /// Returns `(normal_text, reasoning_text, in_reasoning)`.
     /// `None` marks EOF and releases the parser's held text.
     /// Caller handles SSE event emission.
-    async fn process_messages_reasoning(
+    fn process_messages_reasoning(
         &self,
         delta: Option<&str>,
-        reasoning_parser: &mut Option<Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>>,
+        reasoning_parser: &mut Option<Box<dyn ReasoningParser>>,
         thinking_override: bool,
         think_in_prefill: bool,
         // Resolved once per request by the caller (see process_reasoning_stream).
@@ -1941,20 +1928,16 @@ impl StreamingProcessor {
                         parser.mark_think_start_stripped();
                     }
                 }
-                *reasoning_parser = Some(Arc::new(tokio::sync::Mutex::new(parser)));
+                *reasoning_parser = Some(parser);
             }
         }
 
-        if let Some(ref parser_arc) = reasoning_parser {
-            let (parse_result, in_reasoning) = {
-                let mut parser = parser_arc.lock().await;
-                let result = match delta {
-                    Some(text) => parser.parse_reasoning_streaming_incremental(text),
-                    None => parser.flush(),
-                };
-                let in_reasoning = parser.is_in_reasoning();
-                (result, in_reasoning)
+        if let Some(ref mut parser) = reasoning_parser {
+            let parse_result = match delta {
+                Some(text) => parser.parse_reasoning_streaming_incremental(text),
+                None => parser.flush(),
             };
+            let in_reasoning = parser.is_in_reasoning();
             match parse_result {
                 Ok(ParserResult {
                     reasoning_text,
@@ -2026,7 +2009,7 @@ impl StreamingProcessor {
                                 message: e,
                             },
                         };
-                        let mut buf = Vec::with_capacity(256);
+                        let mut buf = BytesMut::with_capacity(256);
                         let _ = Self::send_messages_event(&tx, &mut buf, &error_event).await;
                     }
                     // No data: [DONE] — Anthropic uses message_stop instead
@@ -2067,7 +2050,7 @@ impl StreamingProcessor {
                                 message: e,
                             },
                         };
-                        let mut buf = Vec::with_capacity(256);
+                        let mut buf = BytesMut::with_capacity(256);
                         let _ = Self::send_messages_event(&tx, &mut buf, &error_event).await;
                     }
                 });
@@ -2079,7 +2062,7 @@ impl StreamingProcessor {
                         message: "Embeddings not supported for Messages API".to_string(),
                     },
                 };
-                let mut buf = Vec::with_capacity(256);
+                let mut buf = BytesMut::with_capacity(256);
                 let _ = Self::send_messages_event(&tx, &mut buf, &error_event).await;
             }
             // Batch results exist only on the completions pipeline.
@@ -2090,7 +2073,7 @@ impl StreamingProcessor {
                         message: "Batched results not supported for Messages API".to_string(),
                     },
                 };
-                let mut buf = Vec::with_capacity(256);
+                let mut buf = BytesMut::with_capacity(256);
                 let _ = Self::send_messages_event(&tx, &mut buf, &error_event).await;
             }
         }
@@ -2116,8 +2099,8 @@ impl StreamingProcessor {
         let start_time = Instant::now();
         let mut first_token_time: Option<Instant> = None;
 
-        // Reusable SSE formatting buffer to avoid allocations per event
-        let mut sse_buffer = Vec::with_capacity(512);
+        // Slab-backed SSE formatting buffer to avoid allocations per event
+        let mut sse_buffer = BytesMut::with_capacity(4096);
 
         let request_id = &dispatch.request_id;
         let model = &dispatch.model;
@@ -2131,8 +2114,8 @@ impl StreamingProcessor {
         let mut tool_block_open = false;
         let mut has_tool_calls = false;
 
-        // Parser state (simple variables — Messages is always n=1)
-        let mut reasoning_parser: Option<Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>> = None;
+        // Parser state (simple task-local variable — Messages is always n=1)
+        let mut reasoning_parser: Option<Box<dyn ReasoningParser>> = None;
 
         // Stop decoder
         let mut stop_decoder = {
@@ -2360,7 +2343,6 @@ impl StreamingProcessor {
                     reasoning_parser_name.as_deref(),
                     model,
                 )
-                .await
             } else {
                 (chunk_text, String::new(), false)
             };

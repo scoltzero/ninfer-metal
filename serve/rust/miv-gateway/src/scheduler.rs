@@ -7,7 +7,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex as StdMutex, Weak,
     },
 };
@@ -41,7 +41,6 @@ use smg::{
     worker::{BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Endpoint, Request, Response, Status};
 
 use crate::{
@@ -117,7 +116,24 @@ fn trailing_incomplete_utf8_tokens(
     if ids.is_empty() {
         return 0;
     }
-    let mut raw = Vec::new();
+    // Zero-allocation O(1) fast path: find the last non-empty piece.
+    // An ASCII trailing byte (< 0x80) always terminates a complete UTF-8 codepoint.
+    let Some(last_idx) = ids
+        .iter()
+        .rposition(|&id| !tokenizer.visible_piece_bytes(id, skip_special_tokens).is_empty())
+    else {
+        return 0;
+    };
+    let last_piece = tokenizer.visible_piece_bytes(ids[last_idx], skip_special_tokens);
+    if last_piece[last_piece.len() - 1] < 0x80 {
+        return 0;
+    }
+    // Single-token non-ASCII fast path: inspect slice directly with zero allocations.
+    if ids.len() == 1 {
+        return usize::from(utf8_incomplete_suffix_len(last_piece) > 0);
+    }
+
+    let mut raw = Vec::with_capacity(ids.len() * 8);
     let mut byte_ends = Vec::with_capacity(ids.len());
     for &id in ids {
         raw.extend_from_slice(tokenizer.visible_piece_bytes(id, skip_special_tokens));
@@ -151,6 +167,9 @@ pub struct MivScheduler {
 impl MivScheduler {
     fn record_headers(ctx: Option<&ReqCtx>, p: &PreparedSubmit) {
         let Some(ctx) = ctx else { return };
+        if p.pregen_checkpoint_offset > 0 {
+            ctx.l3_capture_enabled.store(true, Ordering::Release);
+        }
         if p.session_id_hash != 0 && !p.session_id.is_empty() {
             if let Ok(mut ps) = ctx.prepared_session.lock() {
                 *ps = Some((p.session_id.clone(), p.session_id_hash));
@@ -337,166 +356,130 @@ fn finish_reason(kind: u8, reason: &str) -> &'static str {
     }
 }
 
-fn response_stream(s: StreamState) -> BoxStream<pb::GenerateResponse> {
-    Box::pin(stream::unfold(s, |mut s| async move {
-        loop {
-            if s.done {
-                return None;
+async fn next_stream_response(s: &mut StreamState) -> Option<Result<pb::GenerateResponse, Status>> {
+    loop {
+        if s.done {
+            return None;
+        }
+        if let Some(complete) = s.pending_complete.take() {
+            s.done = true;
+            return Some(Ok(pb::GenerateResponse {
+                request_id: s.request_id.clone(),
+                response: Some(GenResp::Complete(complete)),
+            }));
+        }
+        let Some(ev) = s.rx.recv().await else {
+            s.done = true;
+            if let Some(c) = &s.req_ctx {
+                c.aborted.store(true, Ordering::Release);
             }
-            if let Some(complete) = s.pending_complete.take() {
-                s.done = true;
-                let rid = s.request_id.clone();
-                return Some((
-                    Ok(pb::GenerateResponse {
-                        request_id: rid,
-                        response: Some(GenResp::Complete(complete)),
-                    }),
-                    s,
-                ));
-            }
-            let Some(ev) = s.rx.recv().await else {
-                s.done = true;
-                if let Some(c) = &s.req_ctx {
-                    c.aborted.store(true, Ordering::Release);
+            return Some(Err(Status::aborted("engine stream closed")));
+        };
+        if let Some(stats) = ev.stats {
+            s.cached = u32::try_from(stats.prefix_restored_tokens).unwrap_or(u32::MAX);
+        }
+        match ev.kind {
+            MIV_EVENT_STARTED => continue,
+            MIV_EVENT_TOKENS => {
+                if ev.tokens.is_empty() {
+                    continue;
                 }
-                return Some((Err(Status::aborted("engine stream closed")), s));
-            };
-            if let Some(stats) = ev.stats {
-                s.cached = u32::try_from(stats.prefix_restored_tokens).unwrap_or(u32::MAX);
-            }
-            match ev.kind {
-                MIV_EVENT_STARTED => continue,
-                MIV_EVENT_TOKENS => {
-                    if s.l3_pregen_offset > 0 && !ev.tokens.is_empty() {
-                        s.l3_emitted_tokens.extend_from_slice(&ev.tokens);
+                if s.l3_pregen_offset > 0 {
+                    s.l3_emitted_tokens.extend_from_slice(&ev.tokens);
+                }
+                // Single-allocation token Vec on the hot path (no intermediate `incoming` Vec).
+                let mut ids = Vec::with_capacity(
+                    s.prefix_ids.len() + s.utf8_hold_ids.len() + ev.tokens.len(),
+                );
+                let mut had_incoming = false;
+                if s.prefix_ids.is_empty() && s.utf8_hold_ids.is_empty() {
+                    for &t in &ev.tokens {
+                        if let Ok(id) = u32::try_from(t) {
+                            ids.push(id);
+                            had_incoming = true;
+                        }
                     }
-                    let incoming: Vec<u32> = ev.tokens.iter().filter_map(|&t| u32::try_from(t).ok()).collect();
-                    if incoming.is_empty() {
+                    if !had_incoming {
                         continue;
                     }
-                    let mut ids = Vec::with_capacity(
-                        s.prefix_ids.len() + s.utf8_hold_ids.len() + incoming.len(),
-                    );
+                } else {
+                    if !ev.tokens.iter().any(|&t| t >= 0) {
+                        continue;
+                    }
                     if !s.prefix_ids.is_empty() {
                         ids.append(&mut s.prefix_ids);
                     }
                     if !s.utf8_hold_ids.is_empty() {
                         ids.append(&mut s.utf8_hold_ids);
                     }
-                    ids.extend_from_slice(&incoming);
-
-                    if !s.streaming {
-                        s.completion += ids.len() as u32;
-                        s.output.extend_from_slice(&ids);
-                        continue;
+                    for &t in &ev.tokens {
+                        if let Ok(id) = u32::try_from(t) {
+                            ids.push(id);
+                        }
                     }
-
-                    let hold = trailing_incomplete_utf8_tokens(
-                        &s.tokenizer,
-                        s.skip_special_tokens,
-                        &ids,
-                    );
-                    if hold > 0 {
-                        let emit_len = ids.len() - hold;
-                        s.utf8_hold_ids.extend_from_slice(&ids[emit_len..]);
-                        ids.truncate(emit_len);
-                    }
-                    if ids.is_empty() {
-                        continue;
-                    }
-                    s.completion += ids.len() as u32;
-                    let chunk = pb::GenerateStreamChunk {
-                        token_ids: ids,
-                        prompt_tokens: s.prompt_tokens,
-                        completion_tokens: s.completion,
-                        cached_tokens: s.cached,
-                        ..Default::default()
-                    };
-                    let rid = s.request_id.clone();
-                    return Some((
-                        Ok(pb::GenerateResponse {
-                            request_id: rid,
-                            response: Some(GenResp::Chunk(chunk)),
-                        }),
-                        s,
-                    ));
                 }
-                MIV_EVENT_FINISHED | MIV_EVENT_ABORTED => {
-                    if ev.kind == MIV_EVENT_ABORTED {
-                        if let Some(c) = &s.req_ctx {
-                            c.aborted.store(true, Ordering::Release);
-                        }
-                    } else if s.l3_pregen_offset > 0 && !s.l3_emitted_tokens.is_empty() {
-                        if let Some(c) = &s.req_ctx {
-                            if let Ok(mut g) = c.l3_turn.lock() {
-                                *g = Some(crate::inference::L3TurnCapture {
-                                    model_id: std::mem::take(&mut s.l3_model_id),
-                                    prompt_tokens: std::mem::take(&mut s.l3_prompt_tokens),
-                                    pregen_checkpoint_offset: s.l3_pregen_offset,
-                                    emitted_tokens: std::mem::take(&mut s.l3_emitted_tokens),
-                                });
-                            }
-                        }
-                    }
-                    let mut tail = Vec::new();
-                    if !s.prefix_ids.is_empty() {
-                        tail.append(&mut s.prefix_ids);
-                    }
-                    if !s.utf8_hold_ids.is_empty() {
-                        tail.append(&mut s.utf8_hold_ids);
-                    }
-                    if !s.streaming {
-                        if !tail.is_empty() {
-                            s.completion += tail.len() as u32;
-                            s.output.extend_from_slice(&tail);
-                        }
-                        s.done = true;
-                        let complete = pb::GenerateComplete {
-                            output_ids: std::mem::take(&mut s.output),
-                            finish_reason: finish_reason(ev.kind, &ev.finish_reason).to_string(),
-                            prompt_tokens: s.prompt_tokens,
-                            completion_tokens: s.completion,
-                            cached_tokens: s.cached,
-                            ..Default::default()
-                        };
-                        let rid = s.request_id.clone();
-                        return Some((
-                            Ok(pb::GenerateResponse {
-                                request_id: rid,
-                                response: Some(GenResp::Complete(complete)),
-                            }),
-                            s,
-                        ));
-                    }
 
+                if !s.streaming {
+                    s.completion += ids.len() as u32;
+                    s.output.extend_from_slice(&ids);
+                    continue;
+                }
+
+                let hold = trailing_incomplete_utf8_tokens(
+                    &s.tokenizer,
+                    s.skip_special_tokens,
+                    &ids,
+                );
+                if hold > 0 {
+                    let emit_len = ids.len() - hold;
+                    s.utf8_hold_ids.extend_from_slice(&ids[emit_len..]);
+                    ids.truncate(emit_len);
+                }
+                if ids.is_empty() {
+                    continue;
+                }
+                s.completion += ids.len() as u32;
+                let chunk = pb::GenerateStreamChunk {
+                    token_ids: ids,
+                    prompt_tokens: s.prompt_tokens,
+                    completion_tokens: s.completion,
+                    cached_tokens: s.cached,
+                    ..Default::default()
+                };
+                return Some(Ok(pb::GenerateResponse {
+                    request_id: s.request_id.clone(),
+                    response: Some(GenResp::Chunk(chunk)),
+                }));
+            }
+            MIV_EVENT_FINISHED | MIV_EVENT_ABORTED => {
+                if ev.kind == MIV_EVENT_ABORTED {
+                    if let Some(c) = &s.req_ctx {
+                        c.aborted.store(true, Ordering::Release);
+                    }
+                } else if s.l3_pregen_offset > 0 && !s.l3_emitted_tokens.is_empty() {
+                    if let Some(c) = &s.req_ctx {
+                        if let Ok(mut g) = c.l3_turn.lock() {
+                            *g = Some(crate::inference::L3TurnCapture {
+                                model_id: std::mem::take(&mut s.l3_model_id),
+                                prompt_tokens: std::mem::take(&mut s.l3_prompt_tokens),
+                                pregen_checkpoint_offset: s.l3_pregen_offset,
+                                emitted_tokens: std::mem::take(&mut s.l3_emitted_tokens),
+                            });
+                        }
+                    }
+                }
+                let mut tail = Vec::new();
+                if !s.prefix_ids.is_empty() {
+                    tail.append(&mut s.prefix_ids);
+                }
+                if !s.utf8_hold_ids.is_empty() {
+                    tail.append(&mut s.utf8_hold_ids);
+                }
+                if !s.streaming {
                     if !tail.is_empty() {
                         s.completion += tail.len() as u32;
-                        let complete = pb::GenerateComplete {
-                            output_ids: Vec::new(),
-                            finish_reason: finish_reason(ev.kind, &ev.finish_reason).to_string(),
-                            prompt_tokens: s.prompt_tokens,
-                            completion_tokens: s.completion,
-                            cached_tokens: s.cached,
-                            ..Default::default()
-                        };
-                        s.pending_complete = Some(complete);
-                        let chunk = pb::GenerateStreamChunk {
-                            token_ids: tail,
-                            prompt_tokens: s.prompt_tokens,
-                            completion_tokens: s.completion,
-                            cached_tokens: s.cached,
-                            ..Default::default()
-                        };
-                        let rid = s.request_id.clone();
-                        return Some((
-                            Ok(pb::GenerateResponse {
-                                request_id: rid,
-                                response: Some(GenResp::Chunk(chunk)),
-                            }),
-                            s,
-                        ));
+                        s.output.extend_from_slice(&tail);
                     }
-
                     s.done = true;
                     let complete = pb::GenerateComplete {
                         output_ids: std::mem::take(&mut s.output),
@@ -506,33 +489,204 @@ fn response_stream(s: StreamState) -> BoxStream<pb::GenerateResponse> {
                         cached_tokens: s.cached,
                         ..Default::default()
                     };
-                    let rid = s.request_id.clone();
-                    return Some((
-                        Ok(pb::GenerateResponse {
-                            request_id: rid,
-                            response: Some(GenResp::Complete(complete)),
-                        }),
-                        s,
-                    ));
+                    return Some(Ok(pb::GenerateResponse {
+                        request_id: s.request_id.clone(),
+                        response: Some(GenResp::Complete(complete)),
+                    }));
                 }
-                MIV_EVENT_FAILED => {
-                    s.done = true;
-                    let msg = if ev.error.is_empty() {
-                        "engine generation failed".to_string()
-                    } else {
-                        ev.error
+
+                if !tail.is_empty() {
+                    s.completion += tail.len() as u32;
+                    let complete = pb::GenerateComplete {
+                        output_ids: Vec::new(),
+                        finish_reason: finish_reason(ev.kind, &ev.finish_reason).to_string(),
+                        prompt_tokens: s.prompt_tokens,
+                        completion_tokens: s.completion,
+                        cached_tokens: s.cached,
+                        ..Default::default()
                     };
-                    if let Some(c) = &s.req_ctx {
-                        if let Ok(mut g) = c.stream_error.lock() {
-                            *g = Some(msg.clone());
-                        }
-                    }
-                    return Some((Err(Status::internal(msg)), s));
+                    s.pending_complete = Some(complete);
+                    let chunk = pb::GenerateStreamChunk {
+                        token_ids: tail,
+                        prompt_tokens: s.prompt_tokens,
+                        completion_tokens: s.completion,
+                        cached_tokens: s.cached,
+                        ..Default::default()
+                    };
+                    return Some(Ok(pb::GenerateResponse {
+                        request_id: s.request_id.clone(),
+                        response: Some(GenResp::Chunk(chunk)),
+                    }));
                 }
-                _ => continue,
+
+                s.done = true;
+                let complete = pb::GenerateComplete {
+                    output_ids: std::mem::take(&mut s.output),
+                    finish_reason: finish_reason(ev.kind, &ev.finish_reason).to_string(),
+                    prompt_tokens: s.prompt_tokens,
+                    completion_tokens: s.completion,
+                    cached_tokens: s.cached,
+                    ..Default::default()
+                };
+                return Some(Ok(pb::GenerateResponse {
+                    request_id: s.request_id.clone(),
+                    response: Some(GenResp::Complete(complete)),
+                }));
             }
+            MIV_EVENT_FAILED => {
+                s.done = true;
+                let msg = if ev.error.is_empty() {
+                    "engine generation failed".to_string()
+                } else {
+                    ev.error
+                };
+                if let Some(c) = &s.req_ctx {
+                    c.set_stream_error(msg.clone(), false);
+                }
+                return Some(Err(Status::internal(msg)));
+            }
+            _ => continue,
         }
+    }
+}
+
+fn response_stream(s: StreamState) -> BoxStream<pb::GenerateResponse> {
+    Box::pin(stream::unfold(s, |mut s| async move {
+        let item = next_stream_response(&mut s).await?;
+        Some((item, s))
     }))
+}
+
+struct SubmitCancelGuard {
+    cancelled: Arc<AtomicBool>,
+    disarmed: bool,
+}
+
+impl Drop for SubmitCancelGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
+type SubmitOutcome = Result<Option<(PreparedSubmit, StreamHandle, Vec<u32>)>, StructuredError>;
+
+struct PendingStreamSubmit {
+    submit_handle: JoinHandle<SubmitOutcome>,
+    cancel_guard: SubmitCancelGuard,
+    state: Arc<GatewayAppState>,
+    tokenizer: Arc<BridgeTokenizer>,
+    early_aborts: Arc<StdMutex<HashSet<String>>>,
+    think_init: Arc<AtomicU8>,
+    ctx: Option<Arc<ReqCtx>>,
+    request_id: String,
+    skip_special_tokens: bool,
+}
+
+enum StreamingDriver {
+    Submitting(Box<PendingStreamSubmit>),
+    Running(StreamState),
+    Done,
+}
+
+/// Direct streaming driver: returns immediately before `spawn_blocking(execute_submit)`
+/// finishes (so HTTP 200 SSE headers & keepalives flush immediately on long prefills),
+/// then transitions in-place to polling `StreamState::rx` with zero relay task or
+/// extra `mpsc::channel` hop per token.
+fn direct_streaming_response(pending: PendingStreamSubmit) -> BoxStream<pb::GenerateResponse> {
+    Box::pin(stream::unfold(
+        StreamingDriver::Submitting(Box::new(pending)),
+        |mut driver| async move {
+            loop {
+                match driver {
+                    StreamingDriver::Done => return None,
+                    StreamingDriver::Running(mut s) => {
+                        let item = next_stream_response(&mut s).await?;
+                        return Some((item, StreamingDriver::Running(s)));
+                    }
+                    StreamingDriver::Submitting(mut p) => {
+                        let submitted = (&mut p.submit_handle).await;
+                        p.cancel_guard.disarmed = true;
+                        let (prepared, handle, prefix_ids) = match submitted {
+                            Ok(Ok(Some(v))) => v,
+                            Ok(Ok(None)) => return None,
+                            Ok(Err(err)) => {
+                                let status = status_from(&err);
+                                if let Some(c) = &p.ctx {
+                                    c.set_stream_error(err.message.clone(), true);
+                                    c.set_error(err);
+                                }
+                                return Some((Err(status), StreamingDriver::Done));
+                            }
+                            Err(join_err) => {
+                                let msg = join_err.to_string();
+                                if let Some(c) = &p.ctx {
+                                    c.set_stream_error(msg.clone(), true);
+                                }
+                                return Some((Err(Status::internal(msg)), StreamingDriver::Done));
+                            }
+                        };
+
+                        p.think_init.store(
+                            if prepared.prompt_opens_think { 1 } else { 2 },
+                            Ordering::Release,
+                        );
+                        MivScheduler::record_headers(p.ctx.as_deref(), &prepared);
+
+                        let handle = Arc::new(handle);
+                        if let Some(c) = &p.ctx {
+                            if let Ok(mut sh) = c.stream_handle.lock() {
+                                *sh = Some(handle.clone());
+                            }
+                        }
+                        let was_early_aborted = p
+                            .early_aborts
+                            .lock()
+                            .ok()
+                            .is_some_and(|mut s| s.remove(&p.request_id));
+                        if was_early_aborted {
+                            handle.cancel();
+                            return None;
+                        }
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        if !handle.start_push(tx) {
+                            return Some((
+                                Err(Status::internal("failed to start engine event pump")),
+                                StreamingDriver::Done,
+                            ));
+                        }
+                        if let Ok(mut m) = p.state.active_streams.lock() {
+                            m.insert(p.request_id.clone(), handle.clone());
+                        }
+                        driver = StreamingDriver::Running(StreamState {
+                            rx,
+                            _handle: handle,
+                            active: Arc::downgrade(&p.state),
+                            tokenizer: p.tokenizer,
+                            skip_special_tokens: p.skip_special_tokens,
+                            req_ctx: p.ctx,
+                            request_id: p.request_id,
+                            streaming: true,
+                            prompt_tokens: u32::try_from(prepared.prompt_tokens_len)
+                                .unwrap_or(u32::MAX),
+                            completion: 0,
+                            cached: 0,
+                            prefix_ids,
+                            utf8_hold_ids: Vec::new(),
+                            pending_complete: None,
+                            output: Vec::new(),
+                            l3_model_id: prepared.resolved_model_id,
+                            l3_prompt_tokens: prepared.prompt_tokens,
+                            l3_pregen_offset: prepared.pregen_checkpoint_offset,
+                            l3_emitted_tokens: Vec::new(),
+                            done: false,
+                        });
+                    }
+                }
+            }
+        },
+    ))
 }
 
 #[tonic::async_trait]
@@ -593,16 +747,14 @@ impl SglangScheduler for MivScheduler {
                             None
                         } else {
                             if let Some(c) = &ctx {
-                                if let Ok(mut e) = c.error.lock() {
-                                    *e = Some(StructuredError {
-                                        http_status: 400,
-                                        error_type: "invalid_request_error".into(),
-                                        error_code: "invalid_response_format".into(),
-                                        error_param: "response_format".into(),
-                                        message: msg.clone(),
-                                        retry_after_1s: false,
-                                    });
-                                }
+                                c.set_error(StructuredError {
+                                    http_status: 400,
+                                    error_type: "invalid_request_error".into(),
+                                    error_code: "invalid_response_format".into(),
+                                    error_param: "response_format".into(),
+                                    message: msg.clone(),
+                                    retry_after_1s: false,
+                                });
                             }
                             return Err(Status::invalid_argument(msg));
                         }
@@ -628,134 +780,55 @@ impl SglangScheduler for MivScheduler {
         let has_constraint = constraint.is_some() && !best_effort_json;
         let skip_special_tokens = sp.skip_special_tokens;
 
-        // Streaming path: return `ReceiverStream` immediately without blocking on
-        // `submit_chat` / `submit_tokens` so SMG flushes HTTP 200 SSE headers and
-        // keepalives can fire throughout long 100K+ prefills!
+        // Streaming path: start `execute_submit` on the blocking pool and return the
+        // response stream immediately so SMG flushes HTTP 200 SSE headers and keepalives
+        // can fire throughout long 100K+ prefills, without any relay task/channel hop.
         if req.stream {
-            let (out_tx, out_rx) = mpsc::channel::<Result<pb::GenerateResponse, Status>>(64);
             let sched_model = self.model_id.clone();
-            let tokenizer = self.tokenizer.clone();
-            let early_aborts = self.early_aborts.clone();
-            tokio::spawn(async move {
-                let st_submit = state.clone();
-                let ctx_submit = ctx.clone();
-                let req_submit = req.clone();
-                let sp_submit = sp.clone();
-                let submitted = tokio::task::spawn_blocking(move || {
-                    MivScheduler::execute_submit(
-                        &sched_model,
-                        &st_submit,
-                        chat.as_ref(),
-                        &req_submit,
-                        &sp_submit,
-                        ctx_submit.as_deref(),
-                        has_constraint,
-                        best_effort_json,
-                        grammar.as_ref(),
-                    )
-                })
-                .await;
-
-                let (prepared, handle, prefix_ids) = match submitted {
-                    Ok(Ok(v)) => v,
-                    Ok(Err(err)) => {
-                        let status = status_from(&err);
-                        if let Some(c) = &ctx {
-                            if let Ok(mut g) = c.stream_error.lock() {
-                                if g.is_none() {
-                                    *g = Some(err.message.clone());
-                                }
-                            }
-                            if let Ok(mut e) = c.error.lock() {
-                                *e = Some(err);
-                            }
-                        }
-                        let _ = out_tx.send(Err(status)).await;
-                        return;
-                    }
-                    Err(join_err) => {
-                        let msg = join_err.to_string();
-                        if let Some(c) = &ctx {
-                            if let Ok(mut g) = c.stream_error.lock() {
-                                if g.is_none() {
-                                    *g = Some(msg.clone());
-                                }
-                            }
-                        }
-                        let _ = out_tx.send(Err(Status::internal(msg))).await;
-                        return;
-                    }
-                };
-
-                think_init.store(
-                    if prepared.prompt_opens_think { 1 } else { 2 },
-                    Ordering::Release,
+            let st_submit = state.clone();
+            let ctx_submit = ctx.clone();
+            let request_id = req.request_id.clone();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancelled_bg = cancelled.clone();
+            let submit_handle = tokio::task::spawn_blocking(move || {
+                let res = MivScheduler::execute_submit(
+                    &sched_model,
+                    &st_submit,
+                    chat.as_ref(),
+                    &req,
+                    &sp,
+                    ctx_submit.as_deref(),
+                    has_constraint,
+                    best_effort_json,
+                    grammar.as_ref(),
                 );
-                MivScheduler::record_headers(ctx.as_deref(), &prepared);
-
-                let handle = Arc::new(handle);
-                if let Some(c) = &ctx {
-                    if let Ok(mut sh) = c.stream_handle.lock() {
-                        *sh = Some(handle.clone());
-                    }
-                }
-                let was_early_aborted = early_aborts
-                    .lock()
-                    .ok()
-                    .is_some_and(|mut s| s.remove(&req.request_id));
-                if was_early_aborted || out_tx.is_closed() {
-                    handle.cancel();
-                    return;
-                }
-                let (tx, rx) = mpsc::unbounded_channel();
-                if !handle.start_push(tx) {
-                    let _ = out_tx
-                        .send(Err(Status::internal("failed to start engine event pump")))
-                        .await;
-                    return;
-                }
-                if let Ok(mut m) = state.active_streams.lock() {
-                    m.insert(req.request_id.clone(), handle.clone());
-                }
-                let s = StreamState {
-                    rx,
-                    _handle: handle,
-                    active: Arc::downgrade(&state),
-                    tokenizer,
-                    skip_special_tokens,
-                    req_ctx: ctx,
-                    request_id: req.request_id,
-                    streaming: true,
-                    prompt_tokens: u32::try_from(prepared.prompt_tokens_len).unwrap_or(u32::MAX),
-                    completion: 0,
-                    cached: 0,
-                    prefix_ids,
-                    utf8_hold_ids: Vec::new(),
-                    pending_complete: None,
-                    output: Vec::new(),
-                    l3_model_id: prepared.resolved_model_id,
-                    l3_prompt_tokens: prepared.prompt_tokens,
-                    l3_pregen_offset: prepared.pregen_checkpoint_offset,
-                    l3_emitted_tokens: Vec::new(),
-                    done: false,
-                };
-                let mut inner = response_stream(s);
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = out_tx.closed() => {
-                            break;
-                        }
-                        item = inner.next() => {
-                            let Some(item) = item else { break };
-                            if out_tx.send(item).await.is_err() {
-                                break;
-                            }
+                match res {
+                    Ok((prepared, handle, prefix_ids)) => {
+                        if cancelled_bg.load(Ordering::Acquire) {
+                            handle.cancel();
+                            drop(handle);
+                            Ok(None)
+                        } else {
+                            Ok(Some((prepared, handle, prefix_ids)))
                         }
                     }
+                    Err(err) => Err(err),
                 }
             });
-            return Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))));
+            return Ok(Response::new(direct_streaming_response(PendingStreamSubmit {
+                submit_handle,
+                cancel_guard: SubmitCancelGuard {
+                    cancelled,
+                    disarmed: false,
+                },
+                state,
+                tokenizer: self.tokenizer.clone(),
+                early_aborts: self.early_aborts.clone(),
+                think_init,
+                ctx,
+                request_id,
+                skip_special_tokens,
+            })));
         }
 
         // Non-streaming (`!req.stream`): keep synchronous `submit_chat` error return
@@ -785,9 +858,7 @@ impl SglangScheduler for MivScheduler {
             Err(err) => {
                 let status = status_from(&err);
                 if let Some(c) = &ctx {
-                    if let Ok(mut e) = c.error.lock() {
-                        *e = Some(err);
-                    }
+                    c.set_error(err);
                 }
                 return Err(status);
             }
@@ -1349,5 +1420,54 @@ mod tests {
         assert_eq!(utf8_incomplete_suffix_len(&[0xE4, 0xB8, 0xAD]), 0);
         assert_eq!(utf8_incomplete_suffix_len("😀".as_bytes()), 0);
         assert_eq!(utf8_incomplete_suffix_len(&"😀".as_bytes()[..3]), 3);
+    }
+
+    #[tokio::test]
+    async fn miv_qwen_tool_parser_streams_write_file_string_params_incrementally() {
+        let tools = vec![Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: "write_file".to_string(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    }
+                }),
+                strict: None,
+            },
+        }];
+
+        let mut parser = MivQwenToolParser::new();
+        let payload = concat!(
+            "<tool_call>\n<function=write_file>\n",
+            "<parameter=path>\nsrc/main.rs\n</parameter>\n",
+            "<parameter=content>\nfn main() {\n    println!(\"hi\");\n}\n</parameter>\n",
+            "</function>\n</tool_call>"
+        );
+        let mut streamed_args = String::new();
+        let mut delta_chunks_before_close = 0usize;
+        let close_offset = payload.rfind("</parameter>").unwrap();
+        let mut fed = 0usize;
+        for ch in payload.as_bytes().chunks(5) {
+            let s = std::str::from_utf8(ch).unwrap();
+            fed += ch.len();
+            let r = parser.parse_incremental(s, &tools).await.unwrap();
+            for item in r.calls {
+                if item.name.is_none() && !item.parameters.is_empty() && fed < close_offset {
+                    delta_chunks_before_close += 1;
+                }
+                streamed_args.push_str(&item.parameters);
+            }
+        }
+        assert!(
+            delta_chunks_before_close >= 8,
+            "MivQwenToolParser must stream XML string params incrementally, got {delta_chunks_before_close}"
+        );
+        let parsed: Value = serde_json::from_str(&streamed_args).unwrap();
+        assert_eq!(parsed["path"], "src/main.rs");
+        assert_eq!(parsed["content"], "fn main() {\n    println!(\"hi\");\n}");
     }
 }

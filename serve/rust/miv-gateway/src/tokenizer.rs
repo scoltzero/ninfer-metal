@@ -235,13 +235,23 @@ impl Decoder for BridgeTokenizer {
         prefix_index: &mut usize,
         skip_special_tokens: bool,
     ) -> Result<Option<String>> {
-        prefix.clear();
+        if !prefix.is_empty() {
+            prefix.clear();
+        }
         *prefix_index = 0;
-        if self.visible_piece_bytes(token_id, skip_special_tokens).is_empty() {
+        let piece = self.visible_piece_bytes(token_id, skip_special_tokens);
+        if piece.is_empty() {
             return Ok(None);
         }
+        // Fast path (99.9% of T=1 decode steps): single complete valid UTF-8 token
+        // avoids allocating an intermediate `Vec<u8>` and validating UTF-8 twice.
+        if ids.is_empty() {
+            if let Ok(s) = std::str::from_utf8(piece) {
+                return Ok(Some(s.to_owned()));
+            }
+        }
         ids.push(token_id);
-        let mut raw = Vec::new();
+        let mut raw = Vec::with_capacity(ids.len() * 8);
         for &id in ids.iter() {
             raw.extend_from_slice(self.visible_piece_bytes(id, skip_special_tokens));
         }
@@ -252,7 +262,11 @@ impl Decoder for BridgeTokenizer {
         if raw.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+            let text = match String::from_utf8(raw) {
+                Ok(s) => s,
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            };
+            Ok(Some(text))
         }
     }
 }

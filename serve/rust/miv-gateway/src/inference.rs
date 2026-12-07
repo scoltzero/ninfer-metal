@@ -79,6 +79,32 @@ pub struct ReqCtx {
     pub stream_handle: Mutex<Option<Arc<StreamHandle>>>,
     /// Set when the engine stream terminated via `MIV_EVENT_ABORTED`.
     pub aborted: AtomicBool,
+    /// Set when `prepared.pregen_checkpoint_offset > 0` so `keepalive.rs` only
+    /// parses SSE frames for L3 turn capture when an L3 checkpoint is active.
+    pub l3_capture_enabled: AtomicBool,
+    /// Fast-path flag set whenever `error` or `stream_error` is populated so
+    /// per-token SSE streaming avoids locking both mutexes on healthy frames.
+    pub has_error: AtomicBool,
+}
+
+impl ReqCtx {
+    #[inline]
+    pub fn set_error(&self, err: StructuredError) {
+        if let Ok(mut g) = self.error.lock() {
+            *g = Some(err);
+        }
+        self.has_error.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_stream_error(&self, msg: String, only_if_empty: bool) {
+        if let Ok(mut g) = self.stream_error.lock() {
+            if !only_if_empty || g.is_none() {
+                *g = Some(msg);
+            }
+        }
+        self.has_error.store(true, Ordering::Release);
+    }
 }
 
 pub fn record_l3_turn_from_parsed(
@@ -1242,6 +1268,8 @@ pub async fn inference_ctx_layer(
         stream_error: Mutex::new(None),
         stream_handle: Mutex::new(None),
         aborted: AtomicBool::new(false),
+        l3_capture_enabled: AtomicBool::new(false),
+        has_error: AtomicBool::new(false),
     });
     let req = Request::from_parts(parts, Body::from(smg_body));
 

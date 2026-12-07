@@ -344,12 +344,44 @@ impl ReasoningParser for MivQwen3ReasoningParser {
     }
 
     fn parse_reasoning_streaming_incremental(&mut self, text: &str) -> Result<ReasonResult, ParseError> {
+        // Fast path: once reasoning is closed (or non-ws normal prose locked out tags)
+        // and no leading newline trim or buffered tail remains, pass chunks straight through.
+        if !self.in_reasoning
+            && (self.closed_reasoning || self.seen_non_ws_normal)
+            && !self.trim_normal_lead
+            && self.buf.is_empty()
+        {
+            return Ok(ReasonResult::normal(text.to_string()));
+        }
+
+        // Fast path inside active reasoning: every close tag and implicit tool opener
+        // begins with `<` or `[`, so plain tokens without either byte bypass all 13
+        // substring searches and trailing-prefix comparisons.
+        if self.in_reasoning
+            && !self.trim_reasoning_lead
+            && self.buf.is_empty()
+            && !text.as_bytes().iter().any(|&b| b == b'<' || b == b'[')
+        {
+            if !text.trim().is_empty() {
+                self.emitted_reasoning = true;
+            }
+            return Ok(ReasonResult::reasoning(text.to_string()));
+        }
+
         self.buf.push_str(text);
         let mut reasoning_out = String::new();
         let mut normal_out = String::new();
 
         for _ in 0..2 {
             if !self.in_reasoning && !self.closed_reasoning && !self.seen_non_ws_normal && !self.stripped_start {
+                if !self.buf.as_bytes().contains(&b'<') {
+                    let piece = std::mem::take(&mut self.buf);
+                    if !piece.trim().is_empty() {
+                        self.seen_non_ws_normal = true;
+                    }
+                    normal_out.push_str(&piece);
+                    return Ok(ReasonResult::new(normal_out, reasoning_out));
+                }
                 let open_hit = find_earliest_tag(&self.buf, THINK_OPEN_TAGS);
                 let close_hit = find_earliest_tag(&self.buf, THINK_CLOSE_TAGS);
 
@@ -412,6 +444,17 @@ impl ReasoningParser for MivQwen3ReasoningParser {
                     {
                         self.trim_reasoning_lead = false;
                     }
+                }
+
+                if !self.buf.as_bytes().iter().any(|&b| b == b'<' || b == b'[') {
+                    let piece = std::mem::take(&mut self.buf);
+                    if !piece.is_empty() {
+                        if !piece.trim().is_empty() {
+                            self.emitted_reasoning = true;
+                        }
+                        reasoning_out.push_str(&piece);
+                    }
+                    return Ok(ReasonResult::new(normal_out, reasoning_out));
                 }
 
                 let close_hit = find_earliest_tag(&self.buf, THINK_CLOSE_TAGS);
@@ -812,7 +855,20 @@ impl ToolParser for MivQwenToolParser {
             QwenToolDialect::Undecided => {}
         }
 
+        // Fast path: all Qwen/Hermes tool markers start with `<`, so chunks
+        // without `<` pass directly as normal text with zero marker scans.
+        if self.pending.is_empty() && !chunk.as_bytes().contains(&b'<') {
+            return Ok(StreamingParseResult {
+                normal_text: chunk.to_string(),
+                calls: vec![],
+            });
+        }
+
         self.pending.push_str(chunk);
+        if !self.pending.as_bytes().contains(&b'<') {
+            let normal = std::mem::take(&mut self.pending);
+            return Ok(StreamingParseResult { normal_text: normal, calls: vec![] });
+        }
         let hermes_pos = self.pending.find(HERMES_START);
         let tc_pos = self.pending.find("<tool_call>");
         let (fn_confirmed, fn_hold) = Self::find_first_naked_function(&self.pending);
