@@ -17,6 +17,7 @@ namespace {
 using namespace detail::forward;
 constexpr U32 max_topk = kMaxLegacyVerifyTopK, max_proposal_k = 32,
               max_legacy_width = 8, max_coupled_rows = kMaxVerifyRows;
+constexpr U64 kFast64TgMaxTopK = 64ULL;
 constexpr U32 chunk = 256;
 struct VerifyParams {
   U32 vocab, topk, blocks, groups, width, proposal_k, position;
@@ -35,7 +36,7 @@ std::uint64_t target_gpu_verify_workspace_bytes(U32 vocabulary,SamplingContract 
            max_coupled_rows * 8ULL +
            2ULL * max_coupled_rows * kMaxGpuTopK * 4ULL +
            max_coupled_rows * 64ULL * 16ULL +
-           2ULL * max_coupled_rows * 32ULL * 64ULL * 4ULL;
+           2ULL * max_coupled_rows * kFast64TgMaxTopK * 64ULL * 4ULL;
   }
   (void)sampling_contract_name(contract);
   const U64 blocks = (U64(vocabulary) + chunk - 1) / chunk;
@@ -66,9 +67,10 @@ public:
           libraries / "omlx_m5_dflash_forward.metallib");
       allocate("parts", U64(max_coupled_width) * 64ULL * 16ULL);
       if (fast_64tg_topk) {
-        allocate("partial_ids", U64(max_coupled_width) * 32ULL * 64ULL * 4ULL);
+        allocate("partial_ids",
+                 U64(max_coupled_width) * kFast64TgMaxTopK * 64ULL * 4ULL);
         allocate("partial_scores",
-                 U64(max_coupled_width) * 32ULL * 64ULL * 4ULL);
+                 U64(max_coupled_width) * kFast64TgMaxTopK * 64ULL * 4ULL);
       }
       allocate("sampled", U64(max_coupled_width) * 8ULL);
       allocate("compact_ids", U64(max_coupled_width) * kMaxGpuTopK * 4ULL);
@@ -88,7 +90,7 @@ public:
         auto &cp=coupled_profiles[w-1];
         Encoder e(context,libraries,w,
                   std::string(fast_64tg_topk
-                                  ? "target.verify.position-coupled-v3.mcw"
+                                  ? "target.verify.position-coupled-v4.mcw"
                                   : "target.verify.position-coupled-v2.mcw") +
                       std::to_string(max_coupled_width) + ".ls" +
                       std::to_string(logits.size()) + ".w" + std::to_string(w));

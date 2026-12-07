@@ -4529,18 +4529,48 @@ public:
     return request_.prompt_lookup.value_or(owner_.prompt_lookup_mode);
   }
 
+  [[nodiscard]] bool is_qwen4_35b_a3b() const noexcept {
+    return owner_.config.is_qwen4_exp && owner_.config.hidden_size == 2048 &&
+           owner_.config.num_experts == 256;
+  }
+
   [[nodiscard]] bool dflash_auto_pld_allowed() const noexcept {
-    return sampling_.temperature <= 0.0F ||
-           (owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
-            sampling_.temperature <= 0.8F);
+    if (sampling_.temperature > 0.0F) {
+      return false;
+    }
+    // [MODEL:Qwen4-35B-A3B] Parallel BM=8 DFlash2 drafts 7 tokens in ~1.46 ms;
+    // never preempt DFlash2 in Auto PLD mode (avoids M=24 20.3 ms verify cliff and cold draft KV projections).
+    if (is_qwen4_35b_a3b()) {
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool auto_pld_allowed() const noexcept {
+    if (draft() != nullptr) {
+      return dflash_auto_pld_allowed();
+    }
+    if (mtp_active()) {
+      // [MODEL:Qwen4-35B-A3B] Gate Auto PLD alongside MTP on Qwen4-35B-A3B to strict greedy (temp <= 0) only.
+      if (is_qwen4_35b_a3b() && sampling_.temperature > 0.0F) {
+        return false;
+      }
+      return !owner_.config.is_qwen4_exp || sampling_.temperature <= 0.0F;
+    }
+    // Pure AR (--spec-backend none or exited MTP): do not hijack AR or disable solo_async in Auto mode.
+    return false;
   }
 
   [[nodiscard]] bool should_index_prompt_lookup() const noexcept {
     const auto mode = effective_prompt_lookup_mode();
-    return slot_ < owner_.slot_pld_drafters.size() &&
-           mode != PromptLookupMode::Off &&
-           !(mode == PromptLookupMode::Auto && draft() &&
-             !dflash_auto_pld_allowed());
+    if (slot_ >= owner_.slot_pld_drafters.size() ||
+        mode == PromptLookupMode::Off) {
+      return false;
+    }
+    if (mode == PromptLookupMode::Auto && !auto_pld_allowed()) {
+      return false;
+    }
+    return true;
   }
 
   [[nodiscard]] RopeScalingMode effective_session_kv_rope_mode() const noexcept {
@@ -4915,9 +4945,22 @@ public:
                    slot_, prompt_.size(), std::size_t(produced_),
                    std::chrono::duration<double, std::milli>(now).count());
     }
+    const bool was_in_thinking = controls_ && controls_->in_thinking();
     const bool continued = publisher_.push(token);
     if (controls_ && continued)
       controls_->accept(token);
+    if (continued) {
+      const bool exited_controls_thinking =
+          was_in_thinking && !controls_->in_thinking();
+      const bool emitted_think_close_token =
+          owner_.think_token_ids.has_value() && token >= 0 &&
+          std::uint32_t(token) == owner_.think_token_ids->second;
+      if (exited_controls_thinking || emitted_think_close_token) {
+        // [MODEL:Qwen4-35B-A3B] Immediately reset SpecController slot backoff to full K=max_k on </think> phase exit.
+        owner_.spec_controller.on_thinking_phase_exit(slot_,
+                                                      sampling_.temperature);
+      }
+    }
     return continued;
   }
 
@@ -7944,12 +7987,19 @@ private:
       return std::nullopt;
     }
     const bool has_neural_companion = for_mtp || (draft() != nullptr);
-    const bool auto_companion_gate =
-        has_neural_companion &&
+    const bool is_auto_mode =
         effective_prompt_lookup_mode() == PromptLookupMode::Auto;
-    if (auto_companion_gate && !for_mtp && draft() != nullptr &&
-        !dflash_auto_pld_allowed()) {
-      return std::nullopt;
+    const bool auto_companion_gate = has_neural_companion && is_auto_mode;
+    if (is_auto_mode) {
+      if (!has_neural_companion) {
+        return std::nullopt;
+      }
+      if (!for_mtp && draft() != nullptr && !dflash_auto_pld_allowed()) {
+        return std::nullopt;
+      }
+      if (for_mtp && !auto_pld_allowed()) {
+        return std::nullopt;
+      }
     }
     if (auto_companion_gate && pld_cooldown_remaining_ > 0U) {
       --pld_cooldown_remaining_;
@@ -7962,8 +8012,12 @@ private:
          request_.grammar_constraint == nullptr &&
          !controls_->needs_intervention_within(PromptLookupDrafter::kMaxDraft +
                                                1U));
+    // [MODEL:Qwen4-35B-A3B] Cap Auto PLD alongside Qwen4 neural companions to BM=8 (k<=7) so it never crosses the M=24 verify cliff.
+    const bool qwen4_auto_bm8_cap =
+        auto_companion_gate && owner_.config.is_qwen4_exp;
     const std::uint32_t verify_cap_k =
-        (owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
+        (!qwen4_auto_bm8_cap &&
+         owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
          pld_controls_clean)
             ? PromptLookupDrafter::kMaxDraft
             : 7U;
@@ -7986,12 +8040,16 @@ private:
     }
     if (auto_companion_gate) {
       const bool strong_proposal =
-          (!for_mtp && draft() != nullptr)
-              ? (proposal.count >= 8U && proposal.matched_order >= 6U &&
-                 proposal.raw_count >= 12U)
-              : (proposal.count >= 4U &&
-                 (proposal.matched_order >= 5U || proposal.from_generated ||
-                  proposal.raw_count >= 8U));
+          qwen4_auto_bm8_cap
+              ? (proposal.count >= std::min<std::uint32_t>(6U, max_pld_k) &&
+                 proposal.matched_order >= PromptLookupDrafter::kLongN &&
+                 (proposal.from_generated || proposal.raw_count >= 16U))
+              : ((!for_mtp && draft() != nullptr)
+                     ? (proposal.count >= 8U && proposal.matched_order >= 6U &&
+                        proposal.raw_count >= 12U)
+                     : (proposal.count >= 4U &&
+                        (proposal.matched_order >= 5U ||
+                         proposal.from_generated || proposal.raw_count >= 8U)));
       if (!strong_proposal) {
         return std::nullopt;
       }
@@ -8319,7 +8377,7 @@ private:
       return ExecutionResult{};
     }
     const bool pld_active =
-        effective_prompt_lookup_mode() != PromptLookupMode::Off &&
+        effective_prompt_lookup_mode() == PromptLookupMode::On &&
         verifier() != nullptr;
     if (!in_flight_ar_.has_value() && pld_active &&
         (!controls_ || (!controls_->forced_token().has_value() &&
@@ -9339,9 +9397,13 @@ ExecutionResult NativeBackend::execute(std::uint64_t /*request_id*/,
     const auto contract = parse_sampling_contract(options_.sampling_contract);
     const auto eff_pld =
         request.prompt_lookup.value_or(ar_program_->prompt_lookup_mode);
+    const bool pld_may_verify =
+        (eff_pld == PromptLookupMode::On) ||
+        (eff_pld == PromptLookupMode::Auto &&
+         (ar_program_->slot_speculative || ar_program_->slot_mtp_enabled));
     const bool spec_verify =
         ar_program_->slot_speculative || ar_program_->slot_mtp_enabled ||
-        (eff_pld != PromptLookupMode::Off);
+        pld_may_verify;
     sampling = sampling_options(request.sampling, contract, spec_verify);
     sampling.contract = contract;
   } catch (...) {
@@ -9416,9 +9478,12 @@ NativeBackend::start(SubmitRequest request,
     const auto contract = parse_sampling_contract(options_.sampling_contract);
     const auto eff_pld =
         request.prompt_lookup.value_or(owner.prompt_lookup_mode);
+    const bool pld_may_verify =
+        (eff_pld == PromptLookupMode::On) ||
+        (eff_pld == PromptLookupMode::Auto &&
+         (owner.slot_speculative || owner.slot_mtp_enabled));
     const bool spec_verify =
-        owner.slot_speculative || owner.slot_mtp_enabled ||
-        (eff_pld != PromptLookupMode::Off);
+        owner.slot_speculative || owner.slot_mtp_enabled || pld_may_verify;
     sampling = sampling_options(request.sampling, contract, spec_verify);
     sampling.contract = contract;
   } catch (...) {

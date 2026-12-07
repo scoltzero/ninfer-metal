@@ -414,6 +414,148 @@ void test_legacy_non_qwen4_invariants() {
   }
 }
 
+void test_qwen4_35b_dflash2_backoff_and_phase_reset() {
+  SpecControllerConfig cfg35;
+  cfg35.mode = SpecSearchMode::Auto;
+  cfg35.max_draft_tokens = 7U;
+  cfg35.max_slots = 8U;
+  cfg35.hidden_size = 2048U;
+  cfg35.num_layers = 40U;
+  cfg35.full_attn_layers = 10U;
+  cfg35.num_experts = 256U;
+  cfg35.experts_per_token = 8U;
+  cfg35.warmup_rounds = 2U;
+  cfg35.max_batch_verify_tokens = 64U;
+  cfg35.gpu_cores = 80U;
+  cfg35.bandwidth_scale_vs_ultra = 1.0;
+  cfg35.is_qwen4_exp = true;
+  cfg35.qsa_kv_budget = 2048U;
+
+  // 1. Moderate T=0.6 <think> turbulence (pos-0 survival ~0.27, below old 0.35
+  //    cliff but above 0.23 floor) must stay at full BM=8 K=7 instead of gating.
+  {
+    AdaptiveSpecController ctrl(cfg35);
+    const std::array<std::uint32_t, 5> think_pat{0U, 0U, 1U, 0U, 0U};
+    for (const std::uint32_t acc : think_pat) {
+      ctrl.observe_round(0U, 7U, acc, true, 1.5, 7.2, 0.2, 8U);
+    }
+    const auto dec = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
+    require(!dec.gated && dec.k == 7U,
+            "Qwen4-35B-A3B moderate <think> survival (~0.27) must stay at K=7, got k=" +
+                std::to_string(dec.k));
+  }
+
+  // 2. Sustained 0-accept collapse (6 rounds -> survival[0] ~0.219 < 0.23) gates
+  //    to K=0, probes after 4 rounds at full BM=8 K=7, caps backoff <= 16 rounds
+  //    (never 128), and recovers in 1 round when a probe accepts >= 2 proposals.
+  {
+    AdaptiveSpecController ctrl(cfg35);
+    for (std::uint32_t r = 0U; r < 6U; ++r) {
+      ctrl.observe_round(0U, 7U, 0U, true, 1.5, 7.2, 0.2, 8U);
+    }
+    // Initial gated backoff interval on Qwen4-35B-A3B is 4 K=0 rounds.
+    for (std::uint32_t step = 0U; step < 4U; ++step) {
+      const auto d = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
+      require(d.k == 0U && d.gated && !d.probe,
+              "Qwen4-35B-A3B initial backoff round " + std::to_string(step) +
+                  " must gate to K=0");
+    }
+    const auto probe1 = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
+    require(probe1.probe && probe1.k == 7U,
+            "Qwen4-35B-A3B B=1 probe after 4 rounds must use full BM=8 K=7");
+
+    // Failed probes double interval 4 -> 8 -> 16 -> capped at 16 (never 32..128).
+    ctrl.observe_round(0U, 7U, 0U, true, 1.5, 7.2, 0.2, 8U);
+    for (std::uint32_t step = 0U; step < 8U; ++step) {
+      const auto d = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
+      require(d.k == 0U && d.gated, "expected 8-round second backoff");
+    }
+    const auto probe2 = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
+    require(probe2.probe && probe2.k == 7U, "expected second probe at round 8");
+    ctrl.observe_round(0U, 7U, 0U, true, 1.5, 7.2, 0.2, 8U);
+
+    for (std::uint32_t cycle = 0U; cycle < 2U; ++cycle) {
+      for (std::uint32_t step = 0U; step < 16U; ++step) {
+        const auto d = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
+        require(d.k == 0U && d.gated,
+                "Qwen4-35B-A3B backoff exceeded 16-round cap");
+      }
+      const auto pr = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
+      require(pr.probe && pr.k == 7U,
+              "Qwen4-35B-A3B backoff must cap at 16 rounds (no 32/64/128 lockout)");
+      if (cycle == 0U) {
+        ctrl.observe_round(0U, 7U, 0U, true, 1.5, 7.2, 0.2, 8U);
+      } else {
+        // Probe accepts 2 proposals -> immediate 1-round recovery to K=7!
+        ctrl.observe_round(0U, 7U, 2U, true, 1.5, 7.2, 0.2, 8U);
+      }
+    }
+    const auto recovered = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
+    require(!recovered.gated && !recovered.probe && recovered.k == 7U,
+            "Qwen4-35B-A3B probe accepting >=2 proposals must recover to K=7 immediately");
+  }
+
+  // 3. Explicit </think> phase transition reset immediately unlocks gated K=0
+  //    slots back to full K=7 on the very next decode round.
+  {
+    AdaptiveSpecController ctrl(cfg35);
+    for (std::uint32_t r = 0U; r < 8U; ++r) {
+      ctrl.observe_round(0U, 7U, 0U, true, 1.5, 7.2, 0.2, 8U);
+    }
+    const auto locked = ctrl.select_single_depth({0U, 7U, 12000U, 0.6F});
+    require(locked.k == 0U && locked.gated, "expected gated state before </think>");
+    ctrl.on_thinking_phase_exit(0U, 0.6F);
+    const auto rebound = ctrl.select_single_depth({0U, 7U, 12001U, 0.6F});
+    require(!rebound.gated && rebound.k == 7U,
+            "on_thinking_phase_exit must immediately restore full K=7");
+  }
+
+  // 4. B=8 concurrent DFlash2 on M5 Ultra stays active (K=4 initial / K=3 trimmed
+  //    under moderate T=0.6 survival) instead of gating all 8 slots to K=0.
+  {
+    AdaptiveSpecController ctrl(cfg35);
+    std::array<SpecSlotQuery, 8> q_b8{};
+    for (std::size_t s = 0U; s < 8U; ++s) {
+      q_b8[s] = SpecSlotQuery{s, 7U, 8040U, 0.6F};
+    }
+    const auto d_warm = ctrl.select_batch_depths(q_b8);
+    for (const auto &d : d_warm) {
+      require(!d.gated && d.k == 4U,
+              "Qwen4-35B-A3B B=8 Auto must start at K=4 (M=40), got k=" +
+                  std::to_string(d.k));
+    }
+    for (std::uint32_t r = 0U; r < 6U; ++r) {
+      for (std::size_t s = 0U; s < 8U; ++s) {
+        ctrl.observe_round(s, 4U, 1U, true, 2.8, 22.0, 0.3, 40U, false, 8U);
+      }
+    }
+    const auto d_trim = ctrl.select_batch_depths(q_b8);
+    for (const auto &d : d_trim) {
+      require(!d.gated && d.k == 3U,
+              "Qwen4-35B-A3B B=8 moderate T=0.6 survival must trim to K=3 (M=32), got k=" +
+                  std::to_string(d.k));
+    }
+  }
+
+  // 5. Isolation: Qwen3.8-Flash-Next (h=2560, E=512) retains 8-round initial backoff.
+  {
+    AdaptiveSpecController flash_ctrl(make_qwen4_cfg(SpecSearchMode::On, 2U));
+    flash_ctrl.reset_slot(0U, 0.7F);
+    const std::array<std::uint32_t, 5> zero_pat{0U, 0U, 0U, 0U, 0U};
+    feed_acceptance_profile(flash_ctrl, 0U, 4U, zero_pat, 4U);
+    for (std::uint32_t step = 0U; step < 8U; ++step) {
+      const auto d = flash_ctrl.select_single_depth({0U, 5U, 8192U, 0.7F});
+      require(d.k == 0U && d.gated && !d.probe,
+              "Flash-Next 8-round initial backoff altered at step " +
+                  std::to_string(step));
+    }
+    const auto flash_probe =
+        flash_ctrl.select_single_depth({0U, 5U, 8192U, 0.7F});
+    require(flash_probe.probe && flash_probe.k == 3U,
+            "Flash-Next B=1 probe after 8 rounds must remain K=3");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -423,6 +565,7 @@ int main() {
     test_qwen4_b2_homogeneous_vs_heterogeneous();
     test_qwen4_mtp_depth_controller_and_batch_allocator();
     test_legacy_non_qwen4_invariants();
+    test_qwen4_35b_dflash2_backoff_and_phase_reset();
     std::cout << "{\"passed\":true,\"suite\":\"qwen4_spec_controller\"}\n";
     return 0;
   } catch (const std::exception &ex) {

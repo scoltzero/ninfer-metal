@@ -1656,6 +1656,7 @@ inline uint selector_choose_position_coupled(
     device float *row_probs, constant SelectorParams &p,
     constant SelectorPositionKey &key, uint row, float maximum,
     thread uint &out_fallback) {
+  (void)row_unary;
   const bool tokens_only_mode = (key.pad != 0u);
   uint chosen = 0u;
   if (p.temperature <= 0.0f || key.sample_top_k == 1u || p.top_k <= 1u) {
@@ -1686,7 +1687,7 @@ inline uint selector_choose_position_coupled(
     // Compensate MASK-marginalization logit shrinkage on rows >= 2 while
     // keeping concrete-anchor row 1 at exact Target temperature scale.
     const float temp_scale =
-        (row <= 1u) ? 1.0f : ((row <= 3u) ? 0.80f : 0.88f);
+        (row <= 1u) ? 1.0f : ((row <= 3u) ? 0.90f : 0.94f);
     const float inv_eff_temp = 1.0f / (p.temperature * temp_scale);
     if (!has_filter) {
       float best = -INFINITY;
@@ -1712,14 +1713,17 @@ inline uint selector_choose_position_coupled(
       return chosen;
     }
 
+    // Rank candidates directly by conditional energy (unary + predecessor
+    // interaction) so top_k / top_p / min_p truncation aligns with the Target
+    // conditional distribution along the drafted prefix rather than blending
+    // back unconditioned unary scores.
     uint order[32];
     uint valid_n = 0u;
     const uint cap = min(p.top_k, 32u);
     for (uint i = 0u; i < cap; ++i) {
       const uint id_i = row_ids[i];
       const float e_i = tg_energies[i];
-      const float u_i = row_unary[i];
-      if (id_i >= p.vocab || !isfinite(e_i) || !isfinite(u_i))
+      if (id_i >= p.vocab || !isfinite(e_i))
         continue;
       uint pos = valid_n++;
       while (pos > 0u) {
@@ -1745,36 +1749,10 @@ inline uint selector_choose_position_coupled(
     if (eff_k <= 1u)
       return top_cond_idx;
 
-    // Calibrated nucleus logits: blend shared-lm_head unary and conditional
-    // energy (u + 0.5*interaction) to avoid double-counted variance collapse
-    // on moderate-entropy steps while keeping peaked nuclei at retained == 1.
-    for (uint j = 0u; j < eff_k; ++j) {
-      const uint idx = order[j];
-      tg_values[idx] = 0.5f * (row_unary[idx] + tg_energies[idx]);
-    }
-    for (uint j = 1u; j < eff_k; ++j) {
-      const uint cur = order[j];
-      const float cur_v = tg_values[cur];
-      const uint cur_id = row_ids[cur];
-      uint pos = j;
-      while (pos > 0u) {
-        const uint prev = order[pos - 1u];
-        const float prev_v = tg_values[prev];
-        if (cur_v > prev_v || (cur_v == prev_v && cur_id < row_ids[prev])) {
-          order[pos] = prev;
-          --pos;
-        } else {
-          break;
-        }
-      }
-      order[pos] = cur;
-    }
-
-    const float max_nuc = tg_values[order[0]];
     float sub_prob[32];
     float sub_total = 0.0f;
     for (uint j = 0u; j < eff_k; ++j) {
-      sub_prob[j] = exp((tg_values[order[j]] - max_nuc) / p.temperature);
+      sub_prob[j] = exp((tg_energies[order[j]] - max_e) * inv_eff_temp);
       sub_total += sub_prob[j];
     }
     if (!(sub_total > 0.0f) || !isfinite(sub_total)) {
@@ -1788,11 +1766,11 @@ inline uint selector_choose_position_coupled(
                                    : min(key.sample_top_k, p.vocab);
       float denom = sub_total;
       if (target_k > eff_k) {
-        const float tail_w =
-            (eff_k >= 2u)
-                ? (0.5f * (sub_prob[eff_k - 2u] + sub_prob[eff_k - 1u]))
-                : sub_prob[eff_k - 1u];
-        denom += float(target_k - eff_k) * 0.8f * tail_w;
+        // Bounded Zipfian tail mass beyond selector_top_k (e.g. default
+        // sample_top_k=64 or top_k=20 vs selector_top_k=16) so denom does not
+        // over-inflate and force top_p=0.95 to retain noisy tail candidates.
+        const float tail_slots = min(4.0f, float(target_k - eff_k) * 0.25f);
+        denom += tail_slots * sub_prob[eff_k - 1u];
       }
       float cum = 0.0f;
       for (uint j = 0u; j < eff_k; ++j) {
@@ -1813,16 +1791,13 @@ inline uint selector_choose_position_coupled(
       }
       retained = min(retained, min_p_keep);
     }
-    if (retained <= 1u && order[0] == top_cond_idx)
+    if (retained <= 1u)
       return top_cond_idx;
 
-    chosen = order[0];
+    chosen = top_cond_idx;
     float best = -INFINITY;
-    bool seen_top_cond = false;
     for (uint j = 0u; j < retained; ++j) {
       const uint idx = order[j];
-      if (idx == top_cond_idx)
-        seen_top_cond = true;
       const uint id_j = row_ids[idx];
       const float score =
           (tg_energies[idx] - max_e) * inv_eff_temp +
@@ -1831,14 +1806,6 @@ inline uint selector_choose_position_coupled(
           (score == best && id_j < row_ids[chosen])) {
         best = score;
         chosen = idx;
-      }
-    }
-    if (!seen_top_cond) {
-      const uint id_tc = row_ids[top_cond_idx];
-      const float score_tc =
-          position_gumbel(key.seed, key.position + row - 1u, id_tc, key.purpose);
-      if (score_tc > best || (score_tc == best && id_tc < row_ids[chosen])) {
-        chosen = top_cond_idx;
       }
     }
     return chosen;
@@ -3167,7 +3134,7 @@ kernel void omlx_m5_coupled_verify_stage1(
   const bool unlimited_k = (p.top_k == 0u);
   const uint eff_k = unlimited_k ? g.vocab : min(p.top_k, g.vocab);
   const bool greedy = (p.temperature <= 0.0f || eff_k <= 1u);
-  if (!greedy && (unlimited_k || eff_k > 32u))
+  if (!greedy && (unlimited_k || eff_k > 64u))
     return;
 
   threadgroup float sg_v[2][8];
@@ -3270,7 +3237,7 @@ kernel void omlx_m5_coupled_verify_stage1(
   uint invalid = 0u;
   coupled_verify_scan_thread(row_logits, g.vocab, chunk, tid, false, 0.0f, 0u,
                              invalid, v0, i0, v1, i1, v2, i2, v3, i3);
-  const ulong row_base = ulong(row) * 32ul;
+  const ulong row_base = ulong(row) * 64ul;
   uint popped = 0u;
   uint unused_inv = 0u;
 
@@ -3561,7 +3528,7 @@ kernel void omlx_m5_coupled_verify_stage2(
     return;
   }
 
-  if (!unlimited_k && eff_k <= 32u) {
+  if (!unlimited_k && eff_k <= 64u) {
     uint my_bad = (tid < 64u) ? parts[ulong(row) * 64ul + tid].invalid : 0u;
     if (sg_id < 2u) {
       for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
@@ -3579,7 +3546,7 @@ kernel void omlx_m5_coupled_verify_stage2(
 
     threadgroup float sg_v2[2][2];
     threadgroup uint sg_i2[2][2];
-    const ulong row_base = ulong(row) * 32ul;
+    const ulong row_base = ulong(row) * 64ul;
     uint cursor = 0u;
     uint cur_i =
         (tid < 64u) ? partial_ids[row_base * 64ul + tid] : 0xffffffffu;
@@ -3657,7 +3624,7 @@ kernel void omlx_m5_coupled_verify_stage2(
     return;
   }
 
-  // Fallback for unlimited_k (top_k == 0) or top_k > 32: exact 256-thread scan.
+  // Fallback for unlimited_k (top_k == 0) or top_k > 64: exact 256-thread scan.
   device const bfloat *row_logits = logits + ulong(row) * g.vocab;
   threadgroup uint shared_bad[1];
   float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY, v3 = -INFINITY;

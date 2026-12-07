@@ -397,6 +397,12 @@ public:
   // M=1 -> U(1)=8.00, M=8 -> U(8)=45.00, M=32 -> U(32)=134.8.
   static constexpr double kDefaultTokenCorrelation = 0.727;
   static constexpr double kQwen4TokenCorrelationParam = kQwen4TokenCorrelation;
+  // [MODEL:Qwen4-35B-A3B] Parallel BM=8 DFlash2 drafts 7 tokens in ~1.46 ms on
+  // M5 Ultra, so pos-0 survival down to ~0.23 still yields >1.6-2.2 tok/round
+  // and beats K=0 verify(M=1). Cap gated backoff to [4, 16] rounds (never 128).
+  static constexpr double kQwen4_35bAdversarialPos0Floor = 0.23;
+  static constexpr std::uint32_t kQwen4_35bInitBackoffRounds = 4U;
+  static constexpr std::uint32_t kQwen4_35bMaxBackoffRounds = 16U;
 
   explicit AdaptiveSpecController(const SpecControllerConfig &cfg = {})
       : cfg_(cfg), slots_(std::max<std::size_t>(1, cfg.max_slots)) {
@@ -453,8 +459,12 @@ public:
       ema_draft_tok_ms_ *= bw_inv;
     }
     kv_unit_base_ms_ = 0.085 * bw_inv;
-    for (auto &slot : slots_)
+    for (auto &slot : slots_) {
       reset_slot_state(slot, -1.0F);
+      if (is_qwen4_35b_a3b()) {
+        slot.backoff_interval = kQwen4_35bInitBackoffRounds;
+      }
+    }
   }
 
   [[nodiscard]] SpecSearchMode mode() const noexcept { return cfg_.mode; }
@@ -473,7 +483,18 @@ public:
       reset_slot_state(
           slots_[slot_idx],
           (cfg_.is_qwen4_exp && cfg_.hidden_size > 2048U) ? temperature : -1.0F);
+      if (is_qwen4_35b_a3b()) {
+        slots_[slot_idx].backoff_interval = kQwen4_35bInitBackoffRounds;
+      }
     }
+  }
+
+  // [MODEL:Qwen4-35B-A3B] Immediately exit gated K=0 backoff and reset degraded
+  // <think>-phase survival EMA when </think> transitions into answer generation
+  // so the answer phase rebounds to full K=max_k on the very next round.
+  void on_thinking_phase_exit(std::size_t slot_idx,
+                              float temperature = -1.0F) noexcept {
+    reset_slot(slot_idx, temperature);
   }
 
   [[nodiscard]] static double
@@ -542,6 +563,7 @@ public:
 
     const bool is_qwen4_flash = cfg_.is_qwen4_exp && cfg_.hidden_size > 2048U;
     const bool is_qwen4_35b = cfg_.is_qwen4_exp && cfg_.hidden_size <= 2048U;
+    const bool qwen4_35b_a3b = is_qwen4_35b_a3b();
 
     // Seed temperature-routed survival priors on fresh Flash-Next (h > 2048)
     // slots before any observed rounds arrive.
@@ -570,9 +592,23 @@ public:
     const bool auto_dense_bounded =
         (cfg_.mode == SpecSearchMode::Auto && !is_moe &&
          queries.size() <= max_bounded_slots);
-    // [MODEL:Qwen4-35B-A3B] Keep parallel DFlash2 K up to B<=4 on M5 Ultra unless all active streams collapse below 35% pos-0 survival.
+    // [MODEL:Qwen4-35B-A3B] Keep parallel DFlash2 K active up to B<=8 on M5 Ultra
+    // unless all active streams collapse below 23% pos-0 survival.
     bool qwen4_all_adversarial = !queries.empty();
-    if (is_qwen4_35b) {
+    if (qwen4_35b_a3b) {
+      for (const auto &q : queries) {
+        if (q.slot >= slots_.size()) {
+          qwen4_all_adversarial = false;
+          break;
+        }
+        const auto &st = slots_[q.slot];
+        if (st.observed_rounds < cfg_.warmup_rounds ||
+            st.survival[0] >= kQwen4_35bAdversarialPos0Floor) {
+          qwen4_all_adversarial = false;
+          break;
+        }
+      }
+    } else if (is_qwen4_35b) {
       for (const auto &q : queries) {
         if (q.slot >= slots_.size()) {
           qwen4_all_adversarial = false;
@@ -585,10 +621,13 @@ public:
         }
       }
     }
+    const std::size_t qwen4_ultra_max_bounded_slots =
+        qwen4_35b_a3b ? 8U : 4U;
     const bool auto_qwen4_ultra_bounded =
         (cfg_.mode == SpecSearchMode::Auto && !small_fixture &&
          is_qwen4_35b && cfg_.gpu_cores >= 64u &&
-         queries.size() <= 4U && !qwen4_all_adversarial);
+         queries.size() <= qwen4_ultra_max_bounded_slots &&
+         !qwen4_all_adversarial);
     if (cfg_.mode == SpecSearchMode::Off ||
         (cfg_.mode == SpecSearchMode::Auto && small_fixture) ||
         auto_dense_bounded || auto_qwen4_ultra_bounded) {
@@ -597,11 +636,24 @@ public:
            (auto_dense_bounded || auto_qwen4_ultra_bounded) &&
            queries.size() >= 2U);
       for (std::size_t i = 0; i < queries.size(); ++i) {
-        const std::uint32_t limit =
+        std::uint32_t limit =
             std::min<std::uint32_t>(queries[i].max_k, kMaxDepth);
+        if (auto_qwen4_ultra_bounded && qwen4_35b_a3b &&
+            queries.size() >= 5U) {
+          // [MODEL:Qwen4-35B-A3B] At B=5..8 on M5 Ultra, cap per-slot verify K<=4
+          // (M<=40..48 Skinny NAX RF<=6) within max_batch_verify_tokens share.
+          const std::uint32_t share_cap =
+              (cfg_.max_batch_verify_tokens > queries.size())
+                  ? std::uint32_t(
+                        (cfg_.max_batch_verify_tokens / queries.size()) - 1U)
+                  : 0U;
+          limit = std::min<std::uint32_t>({limit, share_cap, 4U});
+        }
         std::uint32_t chosen_k = limit;
         if (allow_concur_tile_trim && limit > 3U &&
-            queries[i].context_tokens >= 8192U &&
+            (queries[i].context_tokens >= 8192U ||
+             (auto_qwen4_ultra_bounded && qwen4_35b_a3b &&
+              queries.size() >= 5U)) &&
             queries[i].slot < slots_.size()) {
           auto &st = slots_[queries[i].slot];
           if (st.observed_rounds >= cfg_.warmup_rounds) {
@@ -621,7 +673,8 @@ public:
             queries[i].slot < slots_.size()) {
           auto &st = slots_[queries[i].slot];
           st.in_gated_backoff = false;
-          st.backoff_interval = 8;
+          st.backoff_interval =
+              qwen4_35b_a3b ? kQwen4_35bInitBackoffRounds : 8U;
           st.backoff_remaining = 0;
         }
         out[i].k = chosen_k;
@@ -789,7 +842,16 @@ public:
         (is_qwen4_flash && B == 2U)
             ? std::min(cfg_.max_batch_verify_tokens, kQwen4Bm8SweetSpotRows)
             : cfg_.max_batch_verify_tokens;
-    const std::uint32_t max_probe_k = (is_qwen4_flash && B >= 2U) ? 2U : 3U;
+    // [MODEL:Qwen4-35B-A3B] Cap gated backoff to [4, 16] rounds (never 128) and
+    // probe at full BM=8 K<=7 on B=1 (same ~1.46 ms parallel draft cost).
+    const std::uint32_t init_backoff =
+        qwen4_35b_a3b ? kQwen4_35bInitBackoffRounds : 8U;
+    const std::uint32_t max_backoff =
+        qwen4_35b_a3b ? kQwen4_35bMaxBackoffRounds : 128U;
+    const std::uint32_t max_probe_k =
+        (is_qwen4_flash && B >= 2U)
+            ? 2U
+            : ((qwen4_35b_a3b && B == 1U) ? std::uint32_t(kMaxDepth) : 3U);
 
     bool probe_scheduled = false;
     for (std::size_t i = 0; i < queries.size(); ++i) {
@@ -803,20 +865,20 @@ public:
       if (wins_over_plain && k_alloc[i] > 0) {
         out[i].k = k_alloc[i];
         st.in_gated_backoff = false;
-        st.backoff_interval = 8;
+        st.backoff_interval = init_backoff;
         st.backoff_remaining = 0;
       } else {
         // Plain guard triggered for this slot (negative/marginal speculation).
         if (!st.in_gated_backoff) {
           st.in_gated_backoff = true;
-          st.backoff_interval = 8;
+          st.backoff_interval = init_backoff;
           st.backoff_remaining = st.backoff_interval;
         }
         if (st.backoff_remaining > 0) {
           --st.backoff_remaining;
           out[i].k = 0;
           out[i].gated = true;
-        } else if (!probe_scheduled &&
+        } else if ((!probe_scheduled || qwen4_35b_a3b) &&
                    total_m + std::min<std::uint32_t>(max_probe_k, limit) <=
                        probe_row_cap) {
           // Periodic lightweight probe to detect reasoning -> code transition.
@@ -826,7 +888,8 @@ public:
           out[i].probe = true;
           total_m += probe_k;
           probe_scheduled = true;
-          st.backoff_interval = std::min<std::uint32_t>(128u, st.backoff_interval * 2u);
+          st.backoff_interval =
+              std::min<std::uint32_t>(max_backoff, st.backoff_interval * 2u);
           st.backoff_remaining = st.backoff_interval;
         } else {
           out[i].k = 0;
@@ -881,6 +944,23 @@ public:
           std::isfinite(draft_ms)) {
         const double est_base = std::max(0.05, draft_ms - ema_draft_tok_ms_ * double(depth_k));
         ema_draft_base_ms_ = 0.80 * ema_draft_base_ms_ + 0.20 * est_base;
+      }
+      // [MODEL:Qwen4-35B-A3B] Fast 1-round probe recovery out of gated K=0
+      // backoff: once a probe accepts >= 2 proposals (or >= 1 proposal with
+      // pos-0 survival >= 0.23), exit gated backoff immediately instead of
+      // re-locking for another backoff interval.
+      if (is_qwen4_35b_a3b() && st.in_gated_backoff &&
+          accepted_proposals > 0U &&
+          (accepted_proposals >= 2U ||
+           st.survival[0] >= kQwen4_35bAdversarialPos0Floor)) {
+        st.survival[0] =
+            std::max(st.survival[0], kQwen4_35bAdversarialPos0Floor);
+        if (accepted_proposals >= 2U) {
+          st.survival[1] = std::max(st.survival[1], 0.18);
+        }
+        st.in_gated_backoff = false;
+        st.backoff_interval = kQwen4_35bInitBackoffRounds;
+        st.backoff_remaining = 0U;
       }
     }
     const std::uint32_t eff_m =
@@ -949,6 +1029,14 @@ public:
   }
 
 private:
+  // [MODEL:Qwen4-35B-A3B] Explicit geometry gate (h=2048, E=256) isolating
+  // 35B-A3B parallel BM=8 DFlash2 tuning from Qwen3.8-Flash-Next (h=2560, E=512)
+  // and Qwen3.8-27B dense (h=5120).
+  [[nodiscard]] bool is_qwen4_35b_a3b() const noexcept {
+    return cfg_.is_qwen4_exp && cfg_.hidden_size == 2048U &&
+           cfg_.num_experts == 256U;
+  }
+
   struct SlotState {
     std::array<double, kMaxDepth> survival{};
     std::uint32_t observed_rounds = 0;
