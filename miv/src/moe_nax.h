@@ -2694,6 +2694,78 @@ inline std::string moe_mivfp4_dedup_down_fn(const MaterializedWeightView &dw,
          (fuse_add_sq ? "_add_sq_bt" : "_bt");
 }
 
+// [MODEL:Qwen4-35B-A3B] Pre-launch shared-expert SwiGLU concurrently alongside
+// router+sgate (barrier_override = false, co-reading norm and writing mid_buf
+// slot top_k) so routed-only SwiGLU runs <= 56 GPR over rows * top_k TGs.
+inline bool emit_moe9_mivfp4_shared_only_bt(
+    Encoder &e, const MoeNaxWorkspace &ws, const MaterializedWeightView &gw,
+    const MaterializedWeightView &uw, const MaterializedWeightView &dw,
+    const MaterializedWeightView &shared_gw,
+    const MaterializedWeightView &shared_uw,
+    const MaterializedWeightView &shared_dw, const AffineNaxCache *affine_cache,
+    Ref norm, Ref route_ids, Ref route_scores, Ref shared_gate_logit,
+    Ref delta_out, U32 rows, U32 h, U32 f, std::optional<U32> explicit_t = {},
+    Ref rms_sq_buf = {}, U32 sq_slot = 0u, bool fuse_add_sq = false,
+    U32 top_k = 8u, U32 num_experts = 256u, Ref fallback_mid = {},
+    U32 max_allowed_rows = 0u) {
+  if (rows != 1u || moe9_swiglu_v3_enabled() || moe9_dedup_enabled() ||
+      !is_moe_mivfp4_colocated_pair(gw, uw)) {
+    return false;
+  }
+  if (!can_moe9_mivfp4(ws, gw, uw, dw, shared_gw, shared_uw, shared_dw,
+                       affine_cache, rows, h, f, f, top_k, num_experts,
+                       fallback_mid, max_allowed_rows)) {
+    return false;
+  }
+  const Ref mid_buf = ws.active ? ws.mid_f16 : fallback_mid;
+  if (!norm.buffer || norm.bytes < U64(rows) * U64(h) * 2ULL ||
+      !route_ids.buffer || route_ids.bytes < U64(rows) * U64(top_k) * 4ULL ||
+      !route_scores.buffer ||
+      route_scores.bytes < U64(rows) * U64(top_k) * 2ULL ||
+      !shared_gate_logit.buffer ||
+      shared_gate_logit.bytes < U64(rows) * 2ULL || !delta_out.buffer ||
+      delta_out.bytes < U64(rows) * U64(h) * 2ULL) {
+    return false;
+  }
+  if (fuse_add_sq &&
+      (!rms_sq_buf.buffer ||
+       rms_sq_buf.bytes < U64(sq_slot * 8u + rows) * 8ULL)) {
+    return false;
+  }
+  const U32 up_cb = (gw.format == "mivfp4_gauss_g64_s16_v1") ? 1u : 0u;
+  Ref sgc{}, sgs{}, suc{}, sus{};
+  U32 up_smode = 0u, u_smode = 0u;
+  U32 up_spad = h, u_spad = h;
+  (void)moe9_resolve_shared_mivfp4_or_q8(shared_gw, up_cb, affine_cache, f, h,
+                                         &sgc, &sgs, &up_smode, &up_spad);
+  (void)moe9_resolve_shared_mivfp4_or_q8(shared_uw, up_cb, affine_cache, f, h,
+                                         &suc, &sus, &u_smode, &u_spad);
+  if (up_smode != 1u || u_smode != 1u || up_spad != u_spad) {
+    return false;
+  }
+  const std::optional<U32> tok_w8 =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>{8u};
+  const std::string sh_fn =
+      "omlx_m5_moe9_" + moe_mivfp4_prefix(gw) + "_shared_swiglu_v2_bt";
+  auto &sh_d = e.emit(
+      "moe_nax", sh_fn,
+      {.width = U64((f + 7u) / 8u) * 64u, .height = U64(rows)},
+      {.width = 64u},
+      {norm, sgc, sgs, suc, sus, mid_buf},
+      std::optional<bool>{false});
+  e.dynamic(sh_d, 6,
+            words({f, h, U32(gw.padded_k), up_spad, up_smode, num_experts,
+                   top_k, 0u, rows}),
+            tok_w8);
+  e.record_weight(shared_gw, f, h, "moe9_bt_v1",
+                  "moe9_mivfp4_shared_swiglu_bt_v1", {}, "legacy_route_v1", {},
+                  false, explicit_t);
+  e.record_weight(shared_uw, f, h, "moe9_bt_v1",
+                  "moe9_mivfp4_shared_swiglu_bt_v1", {}, "legacy_route_v1", {},
+                  false, explicit_t);
+  return true;
+}
+
 inline bool emit_moe9_mivfp4_bt(
     Encoder &e, const MoeNaxWorkspace &ws, const MaterializedWeightView &gw,
     const MaterializedWeightView &uw, const MaterializedWeightView &dw,
@@ -2704,7 +2776,8 @@ inline bool emit_moe9_mivfp4_bt(
     Ref delta_out, U32 rows, U32 h, U32 f, std::optional<U32> explicit_t = {},
     Ref residual_add_in = {}, Ref rms_sq_buf = {}, U32 sq_slot = 0u,
     bool fuse_add_sq = false, U32 top_k = 8u, U32 num_experts = 256u,
-    bool qwen4_round = false, Ref fallback_mid = {}, U32 max_allowed_rows = 0u) {
+    bool qwen4_round = false, Ref fallback_mid = {}, U32 max_allowed_rows = 0u,
+    bool shared_prelaunched = false) {
   bool dedup_table_ready = false;
   {
     auto &st = moe9_tl_dedup_ready();
@@ -2904,9 +2977,33 @@ inline bool emit_moe9_mivfp4_bt(
     e.record_weight(shared_uw, f, h, "moe9_bt_v1",
                     "moe9_mivfp4_swiglu_fwht_v3_bt", {}, "legacy_route_v1", {},
                     false, explicit_t);
-  } else {
+  } else if (shared_prelaunched) {
+    // [MODEL:Qwen4-35B-A3B] Shared SwiGLU was already co-dispatched alongside
+    // router+sgate; launch <=56 GPR routed-only SwiGLU over rows * top_k TGs.
+    const char *routed_sfx =
+        (rows == 1u) ? "_routed_swiglu_v2_t1" : "_routed_swiglu_v2_bt";
     const std::string up_fn =
-        "omlx_m5_moe9_" + moe_mivfp4_prefix(gw) + "_swiglu_v2_bt";
+        "omlx_m5_moe9_" + moe_mivfp4_prefix(gw) + routed_sfx;
+    auto &up_d = e.emit(
+        "moe_nax", up_fn,
+        {.width = U64((f + 7u) / 8u) * 64u,
+         .height = U64(rows) * U64(top_k)},
+        {.width = 64u},
+        {norm, route_ids, gw_c, gw_ms, mid_buf});
+    e.dynamic(up_d, 5,
+              words({f, h, U32(gw.padded_k), up_spad, up_smode, num_experts,
+                     top_k, 0u, rows}),
+              tok_w8);
+    e.record_weight(gw, f, h, "moe9_bt_v1", "moe9_mivfp4_routed_swiglu_bt_v1",
+                    {}, "legacy_route_v1", {}, false, explicit_t);
+    e.record_weight(uw, f, h, "moe9_bt_v1", "moe9_mivfp4_routed_swiglu_bt_v1",
+                    {}, "legacy_route_v1", {}, false, explicit_t);
+  } else {
+    const bool coloc_miv1 =
+        coloc && up_smode == 1u && u_smode == 1u && up_spad == u_spad;
+    const std::string up_fn =
+        "omlx_m5_moe9_" + moe_mivfp4_prefix(gw) +
+        (coloc_miv1 ? "_miv1_swiglu_v2_bt" : "_swiglu_v2_bt");
     auto &up_d = e.emit(
         "moe_nax", up_fn,
         {.width = U64((f + 7u) / 8u) * 64u,

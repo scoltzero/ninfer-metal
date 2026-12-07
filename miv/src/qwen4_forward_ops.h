@@ -547,7 +547,13 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
              bool use_w4a8 = false, bool *hc_in_up = nullptr,
              U32 *inj_slot = nullptr, std::optional<U32> explicit_t = {},
              Ref custom_hc_in = {},
-             std::optional<bool> mix_a8_fwht = std::nullopt) {
+             std::optional<bool> mix_a8_fwht = std::nullopt,
+             Ref tap_features = {}, U32 tap_count = 0u,
+             std::optional<U32> tap_index = std::nullopt,
+             bool *tap_fused_out = nullptr) {
+  if (tap_fused_out != nullptr) {
+    *tap_fused_out = false;
+  }
   const U32 t = explicit_t.value_or(e.profile.capacity),
             streams = config.hc_count, w = h * streams,
             rank = config.hc_lowrank;
@@ -670,6 +676,25 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
     const bool pure_miv_fwht =
         down_mivfp4 && up_mivfp4 && down.has_fwht64() && up_w.has_fwht64() &&
         (!injection || q8_eligible(*injection));
+    // [MODEL:Qwen4-35B-A3B] Route 48/81 mixed (MIVFP4+FWHT64 down, Q8 oq_nax_lane_g64_v2 no-FWHT up)
+    // HC modules to dedicated <=62-GPR branch-free t512 / bt_t512 kernels and fuse post-PLE DFlash2 taps.
+    const bool is_qwen4_35b_a3b =
+        config.is_qwen4_exp && h == 2048U && config.num_experts == 256U;
+    const bool mixed_miv_fwht_down_q8_nax_up =
+        is_qwen4_35b_a3b && rank == 256U && down_mivfp4 && down.has_fwht64() &&
+        !up_mivfp4 && !up_w.has_fwht64() && is_hc_nax_v2(up_w) &&
+        (!injection || q8_eligible(*injection));
+    const bool can_fuse_tap_base =
+        is_qwen4_35b_a3b && rank == 256U &&
+        (pure_miv_fwht || mixed_miv_fwht_down_q8_nax_up) &&
+        tap_index.has_value() && tap_count > 0u && tap_count <= 255u &&
+        *tap_index < tap_count && tap_features.buffer != nullptr &&
+        tap_features.bytes >= mul(U64(t) * U64(tap_count) * U64(h), 2ULL);
+    const U32 tap_flags =
+        can_fuse_tap_base
+            ? (0x8000u | ((tap_count & 0xFFu) << 16u) |
+               ((*tap_index & 0xFFu) << 24u))
+            : 0u;
     // T == 1: 1-dispatch coherent mega-kernel (default fused_t512).
     const bool use_t512 =
         (t == 1u) ? (any_mivfp4 || hc_all_t512_eligible()) : false;
@@ -680,26 +705,54 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
             : 0u;
     if (all_tgs > 0u && (!any_mivfp4 || hc_all_mivfp4_t512_eligible())) {
       const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
-      const std::string all_fn = hc_fn(
-          pure_miv_fwht
-              ? "qwen4_hc_all_mivfp4_fwht_t512"
-              : (any_mivfp4 ? "qwen4_hc_all_mivfp4_t512"
-                            : (use_t512 ? "qwen4_hc_all_q8_t512"
-                                        : "qwen4_hc_all_q8")));
+      const std::string tap_t512_fn = hc_fn(
+          pure_miv_fwht ? "qwen4_hc_all_mivfp4_fwht_tap_t512"
+                        : "qwen4_hc_all_mivfp4_down_q8_up_tap_t512");
+      const bool fuse_t512_tap =
+          can_fuse_tap_base && has_optional_kernel("qwen_forward", tap_t512_fn);
+      const std::string mixed_t512_fn =
+          hc_fn("qwen4_hc_all_mivfp4_down_q8_up_t512");
+      const std::string all_fn =
+          fuse_t512_tap
+              ? tap_t512_fn
+              : (pure_miv_fwht
+                     ? hc_fn("qwen4_hc_all_mivfp4_fwht_t512")
+                     : ((mixed_miv_fwht_down_q8_nax_up &&
+                         has_optional_kernel("qwen_forward", mixed_t512_fn))
+                            ? mixed_t512_fn
+                            : hc_fn(any_mivfp4
+                                        ? "qwen4_hc_all_mivfp4_t512"
+                                        : (use_t512 ? "qwen4_hc_all_q8_t512"
+                                                    : "qwen4_hc_all_q8"))));
       const U64 tg_sgs = use_t512 ? 16ULL : 8ULL;
-      auto &all = e.emit(
-          "qwen_forward", all_fn,
-          {.width = 32, .height = U64(all_tgs) * tg_sgs, .depth = 1},
-          {.width = 32, .height = tg_sgs},
-          {hc_src, delta, direct(nw, w), hc_dst, hc_code(down), hc_scale(down),
-           hc_bias(down), hc_code(inj), hc_scale(inj), hc_bias(inj),
-           hc_code(up_w), hc_scale(up_w), hc_bias(up_w), hc_down, hc_inject,
-           norm, ensure_hc_sync_buf()});
-      e.dynamic(all, 17,
-                words({t, U32(injection != nullptr), U32(deferred), flags,
-                       U32(eff_k(up_w)), all_tgs, inj_in_off, inj_out_off,
-                       word(float(config.rms_norm_eps)), sync_slot}),
-                tok_w0);
+      const auto params_words = words(
+          {t, U32(injection != nullptr), U32(deferred),
+           flags | (fuse_t512_tap ? tap_flags : 0u), U32(eff_k(up_w)), all_tgs,
+           inj_in_off, inj_out_off, word(float(config.rms_norm_eps)),
+           sync_slot});
+      if (fuse_t512_tap) {
+        auto &all = e.emit(
+            "qwen_forward", all_fn,
+            {.width = 32, .height = U64(all_tgs) * tg_sgs, .depth = 1},
+            {.width = 32, .height = tg_sgs},
+            {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+             hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+             hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+             hc_down, hc_inject, norm, ensure_hc_sync_buf(), tap_features});
+        e.dynamic(all, 18, params_words, tok_w0);
+        if (tap_fused_out != nullptr)
+          *tap_fused_out = true;
+      } else {
+        auto &all = e.emit(
+            "qwen_forward", all_fn,
+            {.width = 32, .height = U64(all_tgs) * tg_sgs, .depth = 1},
+            {.width = 32, .height = tg_sgs},
+            {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+             hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+             hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+             hc_down, hc_inject, norm, ensure_hc_sync_buf()});
+        e.dynamic(all, 17, params_words, tok_w0);
+      }
       if (deferred && hc_in_up != nullptr)
         *hc_in_up = !src_is_up;
       if (injection != nullptr && inj_slot != nullptr)
@@ -712,33 +765,62 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
         (h == 2048U && rank == 256U) ? (config.is_qwen4_exp ? 8u : 6u) : 8u;
     const U32 all_bt_tgs =
         (t >= 2u && t <= all_bt_max_rows &&
-         (!deferred || hc_src.buffer != hc_dst.buffer) &&
-         hc_all_bt_enabled())
+          (!deferred || hc_src.buffer != hc_dst.buffer) &&
+          hc_all_bt_enabled())
             ? hc_all_select_grid_tgs(silicon_tuning.gpu_cores, max_blks_t512)
             : 0u;
     if (all_bt_tgs > 0u && (any_mivfp4 ? hc_all_mivfp4_bt_t512_eligible()
                                        : hc_all_q8_bt_t512_eligible())) {
       const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
-      const std::string bt_fn = hc_fn(
-          pure_miv_fwht
-              ? "qwen4_hc_all_mivfp4_fwht_bt_t512"
-              : (any_mivfp4 ? "qwen4_hc_all_mivfp4_bt_t512"
-                            : "qwen4_hc_all_q8_bt_t512"));
+      const std::string tap_bt_fn = hc_fn(
+          pure_miv_fwht ? "qwen4_hc_all_mivfp4_fwht_tap_bt_t512"
+                        : "qwen4_hc_all_mivfp4_down_q8_up_tap_bt_t512");
+      const bool fuse_bt_tap =
+          can_fuse_tap_base && has_optional_kernel("qwen_forward", tap_bt_fn);
+      const std::string mixed_bt_fn =
+          hc_fn("qwen4_hc_all_mivfp4_down_q8_up_bt_t512");
+      const std::string bt_fn =
+          fuse_bt_tap
+              ? tap_bt_fn
+              : (pure_miv_fwht
+                     ? hc_fn("qwen4_hc_all_mivfp4_fwht_bt_t512")
+                     : ((mixed_miv_fwht_down_q8_nax_up &&
+                         has_optional_kernel("qwen_forward", mixed_bt_fn))
+                            ? mixed_bt_fn
+                            : hc_fn(any_mivfp4 ? "qwen4_hc_all_mivfp4_bt_t512"
+                                               : "qwen4_hc_all_q8_bt_t512")));
       const Ref hc_fwht =
           down.has_fwht64() ? ensure_hc_normed_fwht_buf(w) : hc_normed;
-      auto &all = e.emit(
-          "qwen_forward", bt_fn,
-          {.width = 32, .height = U64(all_bt_tgs) * 16ULL, .depth = 1},
-          {.width = 32, .height = 16},
-          {hc_src, delta, direct(nw, w), hc_dst, hc_code(down), hc_scale(down),
-           hc_bias(down), hc_code(inj), hc_scale(inj), hc_bias(inj),
-           hc_code(up_w), hc_scale(up_w), hc_bias(up_w), hc_down, hc_inject,
-           norm, ensure_hc_sync_buf(), hc_normed, hc_fwht});
-      e.dynamic(all, 19,
-                words({t, U32(injection != nullptr), U32(deferred), flags,
-                       U32(eff_k(up_w)), all_bt_tgs, inj_in_off, inj_out_off,
-                       word(float(config.rms_norm_eps)), sync_slot}),
-                tok_w0);
+      const auto bt_words = words(
+          {t, U32(injection != nullptr), U32(deferred),
+           flags | (fuse_bt_tap ? tap_flags : 0u), U32(eff_k(up_w)), all_bt_tgs,
+           inj_in_off, inj_out_off, word(float(config.rms_norm_eps)),
+           sync_slot});
+      if (fuse_bt_tap) {
+        auto &all = e.emit(
+            "qwen_forward", bt_fn,
+            {.width = 32, .height = U64(all_bt_tgs) * 16ULL, .depth = 1},
+            {.width = 32, .height = 16},
+            {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+             hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+             hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+             hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed, hc_fwht,
+             tap_features});
+        e.dynamic(all, 20, bt_words, tok_w0);
+        if (tap_fused_out != nullptr)
+          *tap_fused_out = true;
+      } else {
+        auto &all = e.emit(
+            "qwen_forward", bt_fn,
+            {.width = 32, .height = U64(all_bt_tgs) * 16ULL, .depth = 1},
+            {.width = 32, .height = 16},
+            {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+             hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+             hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+             hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+             hc_fwht});
+        e.dynamic(all, 19, bt_words, tok_w0);
+      }
       if (deferred && hc_in_up != nullptr)
         *hc_in_up = !src_is_up;
       if (injection != nullptr && inj_slot != nullptr)
@@ -1112,6 +1194,17 @@ void ple_layer(Encoder &e, const Block &b, const Block &sb, const Impl &so,
       fused_proj = true;
     }
   }
+  // [MODEL:Qwen4-35B-A3B] Fuse layers.1.ple ple_key_proj + ple_value_proj into 1 0-ULP BM=8 NAX concat2 dispatch at M=2..24 (-1 dispatch, -1 barrier).
+  if (!fused_proj && !use_w4a8 && config.is_qwen4_exp && h == 2048U &&
+      config.num_experts == 256U && t >= 2U && t <= 24U &&
+      !has_bypass_lora(kp) && !has_bypass_lora(vp)) {
+    const std::array<MaterializedWeightView, 2> ple_parts{kp, vp};
+    const std::array<U32, 2> ple_ns{w, h};
+    const std::array<Ref, 2> ple_outs{ple_key, ple_value};
+    fused_proj = try_hybrid_concat4_bm8_nax(
+        e, ple_parts, ple_ns, ple_k, /*input_is_f16=*/false, ple_embed,
+        ple_outs);
+  }
   if (!fused_proj) {
     if (!(use_w4a8 &&
           try_linear_w4a8_base(e, kp, ple_embed, ple_key, w, ple_k)))
@@ -1236,8 +1329,57 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
   // 3. Shared 1x kp + vp NAX GEMMs across all total_m rows.
   const auto &kp = b.get("ple_key_proj");
   const auto &vp = b.get("ple_value_proj");
-  linear(e, kp, ple_embed, ple_key, w, ple_k, total_m);
-  linear(e, vp, ple_embed, ple_value, h, ple_k, total_m);
+  bool packed_ple_fused = false;
+  // [MODEL:Qwen4-35B-A3B] Fuse packed layers.1.ple ple_key_proj + ple_value_proj at T=1 and M=2..24 (-1 dispatch, -1 barrier).
+  if (config.is_qwen4_exp && h == 2048U && config.num_experts == 256U &&
+      !has_bypass_lora(kp) && !has_bypass_lora(vp)) {
+    if (total_m == 1U && w < 65536U && h < 65536U && kp.row_count == w &&
+        vp.row_count == h && kp.in_features == ple_k &&
+        vp.in_features == ple_k && kp.has_fwht64() == vp.has_fwht64()) {
+      Ref c0{}, h0{}, s0{}, c1{}, h1{}, s1{};
+      bool lv0 = false, lv1 = false;
+      if (resolve_pretiled_affine_t1(kp, 1U, &c0, &h0, &s0, &lv0) &&
+          resolve_pretiled_affine_t1(vp, 1U, &c1, &h1, &s1, &lv1) &&
+          lv0 == lv1) {
+        const U32 b0 = affine_nax_bits(kp.format);
+        const U32 b1 = affine_nax_bits(vp.format);
+        const U32 packed_bits = b0 | (b1 << 8U);
+        const U32 rows_per_tg = ((w + h) >= 2048U) ? 8U : 4U;
+        const U32 tgs = ((w + rows_per_tg - 1U) / rows_per_tg) +
+                        ((h + rows_per_tg - 1U) / rows_per_tg);
+        const char *fn = (!kp.has_fwht64() && (w + h) >= 2048U && b0 == 8U &&
+                          b1 == 8U)
+                             ? "omlx_m5_pretiled_qmv_affine_concat2_q8_r4_t1"
+                             : "omlx_m5_pretiled_qmv_affine_concat2_t1";
+        auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * 64U},
+                         {.width = 64U},
+                         {ple_embed, c0, h0, s0, c1, h1, s1, ple_key,
+                          ple_value});
+        e.dynamic(
+            d, 9,
+            words({w, h, 0U, pretiled_k_flags(ple_k, lv0, kp.has_fwht64()),
+                   packed_bits}));
+        e.record_weight(kp, w, ple_k, "pretiled_qmv_t1",
+                        "pretiled_affine_qmv_concat2_t1_v3", {},
+                        "legacy_route_v1", {}, false, total_m);
+        e.record_weight(vp, h, ple_k, "pretiled_qmv_t1",
+                        "pretiled_affine_qmv_concat2_t1_v3", {},
+                        "legacy_route_v1", {}, false, total_m);
+        packed_ple_fused = true;
+      }
+    } else if (total_m >= 2U && total_m <= 24U) {
+      const std::array<MaterializedWeightView, 2> ple_parts{kp, vp};
+      const std::array<U32, 2> ple_ns{w, h};
+      const std::array<Ref, 2> ple_outs{ple_key, ple_value};
+      packed_ple_fused = try_hybrid_concat4_bm8_nax(
+          e, ple_parts, ple_ns, ple_k, /*input_is_f16=*/false, ple_embed,
+          ple_outs, total_m);
+    }
+  }
+  if (!packed_ple_fused) {
+    linear(e, kp, ple_embed, ple_key, w, ple_k, total_m);
+    linear(e, vp, ple_embed, ple_value, h, ple_k, total_m);
+  }
 
   // 4. Post-projection norm/gate + per-slot causal conv updating sb.conv_state.
   const U32 taps = U32(config.ple_conv_kernel_size),
@@ -1396,14 +1538,29 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
         attn_mix_a8 = b.get("gdn_qkv").has_fwht64();
       }
     }
+    // [MODEL:Qwen4-35B-A3B] Fuse post-PLE attn_hc_read feature tap at layer_id = target + 1 directly into hc_read epilogue (-5 dispatches, -5 barriers).
+    std::optional<U32> fused_attn_tap = std::nullopt;
+    if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
+      for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
+        if (feature_layers[tap] + 1U == b.layer_index) {
+          fused_attn_tap = tap;
+          break;
+        }
+      }
+    }
+    bool attn_tap_fused = false;
     hc_read(e, b.get("attn_hc_norm"), b.get("attn_input_mix_weight_down"),
             b.get("attn_input_mix_weight_up"),
             &b.get("attn_block_inject_weight"), pending, q4_w4a8, &hc_in_up,
-            &inj_slot, std::nullopt, Ref{}, attn_mix_a8);
+            &inj_slot, std::nullopt, Ref{}, attn_mix_a8, features,
+            U32(feature_layers.size()), fused_attn_tap, &attn_tap_fused);
     if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
       // [MODEL:Qwen4-35B-A3B] Non-intrusive post-PLE attn_hc_read feature tap at layer_id = target + 1 (SGLang PR #55681).
       for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
         if (feature_layers[tap] + 1U != b.layer_index)
+          continue;
+        if (attn_tap_fused && fused_attn_tap.has_value() &&
+            tap == *fused_attn_tap)
           continue;
         auto &cap =
             e.emit("qwen_forward", "omlx_m5_forward_capture",
@@ -1484,12 +1641,26 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
     }
     return;
   }
+  std::optional<U32> fused_tail_tap = std::nullopt;
+  if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
+    for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
+      if (feature_layers[tap] + 1U == U32(blocks.size())) {
+        fused_tail_tap = tap;
+        break;
+      }
+    }
+  }
+  bool tail_tap_fused = false;
   hc_read(e, final_norm, final_hc_down, final_hc_up, nullptr, pending, q4_w4a8,
-          &hc_in_up, &inj_slot);
+          &hc_in_up, &inj_slot, std::nullopt, Ref{}, std::nullopt, features,
+          U32(feature_layers.size()), fused_tail_tap, &tail_tap_fused);
   if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
     // [MODEL:Qwen4-35B-A3B] Tail feature tap when target_layer_id + 1 == num_layers.
     for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
       if (feature_layers[tap] + 1U != U32(blocks.size()))
+        continue;
+      if (tail_tap_fused && fused_tail_tap.has_value() &&
+          tap == *fused_tail_tap)
         continue;
       auto &cap =
           e.emit("qwen_forward", "omlx_m5_forward_capture",

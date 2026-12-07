@@ -9461,6 +9461,7 @@ public:
             *io_sq_slot = std::nullopt;
           return;
         }
+        bool q4_shared_prelaunched = false;
         if (config.is_qwen4_exp) {
           if (!emit_moe9_router_qwen4_fused_bt(
                   e, rw, &sgate_w,
@@ -9476,6 +9477,19 @@ public:
             e.dynamic(route, 3,
                       words({1U, num_exp, top_k, U32(config.norm_topk_prob)}),
                       tok_w0);
+          } else if (h == 2048U && num_exp == 256U && is_m9_miv &&
+                     !trace_routes && fused_sgate && !gw.has_fwht64() &&
+                     !moe9_fused_enabled()) {
+            // [MODEL:Qwen4-35B-A3B] Co-dispatch shared_expert SwiGLU alongside
+            // router+sgate (0 barrier) so <=56 GPR routed-only SwiGLU runs cleanly.
+            q4_shared_prelaunched = emit_moe9_mivfp4_shared_only_bt(
+                e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
+                affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
+                route_ids, route_scores, shared_gate,
+                fuse_sq_t1 ? hidden : delta, 1U, h, f, explicit_t,
+                fuse_sq_t1 ? rms_sq_buf : Ref{},
+                fuse_sq_t1 ? *out_sq_slot : 0u, fuse_sq_t1, top_k, num_exp,
+                expert_output);
           }
         } else if (!router_done &&
                    !emit_moe9_router_top8_t1(
@@ -9523,24 +9537,26 @@ public:
           }
           const bool fuse_sq = fuse_sq_t1;
           if (fuse_sq &&
-              (emit_moe9_mivfp4_fused_ffn_bt(
-                   e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
-                   affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
-                   route_ids, route_scores, shared_gate, hidden,
-                   moe_nax_ws.fused_sync, 1U, h, f, layer_index,
-                   silicon_tuning.gpu_cores, explicit_t, Ref{}, rms_sq_buf,
-                   *out_sq_slot, /*fuse_add_sq=*/true, top_k, num_exp,
-                   config.is_qwen4_exp, expert_output) ||
+              ((!q4_shared_prelaunched &&
+                emit_moe9_mivfp4_fused_ffn_bt(
+                    e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
+                    affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
+                    route_ids, route_scores, shared_gate, hidden,
+                    moe_nax_ws.fused_sync, 1U, h, f, layer_index,
+                    silicon_tuning.gpu_cores, explicit_t, Ref{}, rms_sq_buf,
+                    *out_sq_slot, /*fuse_add_sq=*/true, top_k, num_exp,
+                    config.is_qwen4_exp, expert_output)) ||
                emit_moe9_mivfp4_bt(
                    e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
                    affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
                    route_ids, route_scores, shared_gate, hidden, 1U, h, f,
                    explicit_t, Ref{}, rms_sq_buf, *out_sq_slot,
                    /*fuse_add_sq=*/true, top_k, num_exp, config.is_qwen4_exp,
-                   expert_output))) {
+                   expert_output, 0u, q4_shared_prelaunched))) {
             *io_sq_slot = out_sq_slot;
           } else {
-            if (!emit_moe9_mivfp4_fused_ffn_bt(
+            if (q4_shared_prelaunched ||
+                !emit_moe9_mivfp4_fused_ffn_bt(
                     e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
                     affine_nax_active() ? affine_nax_cache.get() : nullptr,
                     m9_in, route_ids, route_scores, shared_gate, delta,
@@ -9553,7 +9569,8 @@ public:
                   affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
                   route_ids, route_scores, shared_gate, delta, 1U, h, f,
                   explicit_t, Ref{}, Ref{}, 0u, false, top_k, num_exp,
-                  config.is_qwen4_exp, expert_output);
+                  config.is_qwen4_exp, expert_output, 0u,
+                  q4_shared_prelaunched);
             }
             if (io_sq_slot != nullptr)
               *io_sq_slot = std::nullopt;
@@ -11386,14 +11403,29 @@ public:
             });
       }
 
+      // [MODEL:Qwen4-35B-A3B] Fuse post-PLE attn_hc_read feature tap at layer_id = target + 1 directly into hc_read epilogue (-5 dispatches, -5 barriers).
+      std::optional<U32> fused_attn_tap = std::nullopt;
+      if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
+        for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
+          if (feature_layers[tap] + 1U == b.layer_index) {
+            fused_attn_tap = tap;
+            break;
+          }
+        }
+      }
+      bool attn_tap_fused = false;
       hc_read(e, b.get("attn_hc_norm"), b.get("attn_input_mix_weight_down"),
               b.get("attn_input_mix_weight_up"),
               &b.get("attn_block_inject_weight"), pending, /*use_w4a8=*/false,
-              &hc_in_up, &inj_slot, total_m);
+              &hc_in_up, &inj_slot, total_m, Ref{}, std::nullopt, features,
+              U32(feature_layers.size()), fused_attn_tap, &attn_tap_fused);
       // [MODEL:Qwen4-35B-A3B] Non-intrusive post-PLE attn_hc_read feature tap at layer_id = target + 1 (SGLang PR #55681).
       if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
         for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
           if (feature_layers[tap] + 1U != b.layer_index)
+            continue;
+          if (attn_tap_fused && fused_attn_tap.has_value() &&
+              tap == *fused_attn_tap)
             continue;
           auto &cap = e.emit("qwen_forward", "omlx_m5_forward_capture",
                              {.width = U64(total_m) * h}, {.width = 128},
@@ -12289,12 +12321,27 @@ public:
 
     // 3. Final HC mix -> scatter 4-stream hc_hidden [w_b, 4*H] -> lm_head + sample/logits.
     e.begin_stage("head");
+    std::optional<U32> fused_tail_tap = std::nullopt;
+    if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
+      for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
+        if (feature_layers[tap] + 1U == U32(blocks.size())) {
+          fused_tail_tap = tap;
+          break;
+        }
+      }
+    }
+    bool tail_tap_fused = false;
     hc_read(e, final_norm, final_hc_down, final_hc_up, nullptr, pending,
-            /*use_w4a8=*/false, &hc_in_up, &inj_slot, total_m);
+            /*use_w4a8=*/false, &hc_in_up, &inj_slot, total_m, Ref{},
+            std::nullopt, features, U32(feature_layers.size()), fused_tail_tap,
+            &tail_tap_fused);
     // [MODEL:Qwen4-35B-A3B] Tail feature tap when target_layer_id + 1 == num_layers.
     if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
       for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
         if (feature_layers[tap] + 1U != U32(blocks.size()))
+          continue;
+        if (tail_tap_fused && fused_tail_tap.has_value() &&
+            tap == *fused_tail_tap)
           continue;
         auto &cap = e.emit("qwen_forward", "omlx_m5_forward_capture",
                            {.width = U64(total_m) * h}, {.width = 128},
