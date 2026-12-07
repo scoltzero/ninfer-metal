@@ -1,8 +1,8 @@
-# `ninfer-metal` 核认证与准入标准（Core Certification Standard v2.0）
+# `ninfer-metal` 核认证与准入标准（Core Certification Standard v3.0）
 
-> **版本基线**：`v2.0`（同步 `miv-v0.05` · Phase 1–3.1 全栈预填加速、Decode/Verify `<= 16 KiB` SRAM 封顶、`mivfp4`/`mivfp4e`、Dual-ANE 2.0 与 6 产物根目录架构）  
-> **适用对象**：`ninfer-metal`（`miv/` 核心、`serve/` 独立服务、`miv-app/` 原生桌面端、以及 `oMLX-extend` Provider SPI v2 `miv` 后端与第三方并行 Sidecar）  
-> **配套文档**：Core-Authoring Skill [`qwen-mxfp4-oq4e-silicon-squeeze-skill.md`](../dim-guides/qwen-mxfp4-oq4e-silicon-squeeze-skill.md) · 硅片优化手册 [`m5-series-optimization-playbook.md`](../silicon-guides/m5-series-optimization-playbook.md) · 四层审计脚本 [`scripts/verify_apple10_sram_spills.py`](../../scripts/verify_apple10_sram_spills.py) · 基准套件 [`miv/tools/bench_omlx_vs_m5rt.py`](../../miv/tools/bench_omlx_vs_m5rt.py) · Phase 3.1 实测验收 [`m5ultra_phase3_1_256k_acceptance.md`](../benchmarks/m5ultra_phase3_1_256k_acceptance.md)
+> **版本基线**：`v3.0`（同步 `v0.2.0` 主线 · 涵盖 `Arch-1/2/3/4/S` 按架构与几何隔离体系、Qwen4 QSA/HC/PLE、`MIVFP4e`、内嵌 SMG Rust 网关与 Apple10 四层零溢出硬门禁）  
+> **适用对象**：`ninfer-metal`（`miv/` 核心、`serve/` 独立服务、`miv-app/` 原生桌面端与第三方 Path B 并行 Sidecar）  
+> **配套文档**：跨 Agent 通用压榨 Skill [`skills/m5-silicon-squeeze/SKILL.md`](../../skills/m5-silicon-squeeze/SKILL.md) · 硅片优化手册 v3.0 [`m5-series-optimization-playbook.md`](../silicon-guides/m5-series-optimization-playbook.md) · 微内核工厂 [`microkernel-foundry.md`](../microkernel-foundry.md) · 四层审计脚本 [`scripts/verify_apple10_sram_spills.py`](../../scripts/verify_apple10_sram_spills.py) · 基准套件 [`miv/tools/bench_omlx_vs_m5rt.py`](../../miv/tools/bench_omlx_vs_m5rt.py)
 
 ---
 
@@ -123,6 +123,7 @@
 | **G2.5** | **单份预重排内存上限** | `.miv v2/v2.1` 加载后空闲权重物理驻留满足 $M_{\text{resident,weights}} \le \mathbf{1.05\times} M_{\text{artifact}}$（消除在线重排 `~1.92×` 影子膨胀） | `post_load_phys_footprint_gb` vs 制品字节数 |
 | **G2.6** | **`24 MHz` 子层剖析与 0 回退** | 支持 `HwCounterCollector` 与 `--profile-sublayers`，`< 10 s` 输出各子层 GPU ms 占比、`Eff. TF / P_NAX`、`GB/s / B_DRAM` 与快速路径覆盖率（主力投影 `0` BF16 意外回退） | `hw_counter_probe --mode model` / `--profile-sublayers` |
 | **G2.7** | **多 SKU 校准隔离与 ANE 缓存键卫生** | 校准表严格绑定单一 `profile_id`（禁跨 SKU 借标）；GPU 预填核提速时**强制递增 `ane_cal_v*` 校准命名空间**并通过 Layer-0 Canary（`<= 0.96`）守门防负优化 | `calibrations/<profile_id>.json`、`ane_dual_offload.mm` 键审计 |
+| **G2.8** | **架构/几何物理隔离、`RowExact` 策略与参照系对齐** | 所有模型专属优化必须具备**显式架构族 + 精确几何双门控**（禁 `<= 256` 宽泛形状门控）、独立文件/后缀几何隔离（如 `qwen4_hc_projection.metal` vs `_h2048.metal`）、`// [MODEL:<ModelName>]` 源码注释、`plan_key_suffix()` ICB 键隔离、`LinearNumericPolicy::RowExactPortableV1` 安全回退，以及基于目标制品真实 manifest 与 BF16 语义/`0-bit` SHA-256 确定性的参照系校准（禁以社区 `oQ4e`/MLX 舍入细节倒逼 `MIVFP4e`） | `rg "\[MODEL:"` 审计 + `m5_ctl.py --audit-diff` + `RowExact` 并发单测 + Stage 1 `T=1 vs T=64` 对拍 |
 
 ---
 

@@ -87,6 +87,36 @@ python3 packer/m5_artifact.py convert \
 
 > 旧路径 `miv/tools/m5_artifact.py` 与 `miv/tools/m5_mivfp4_quantize.py` 均保留薄兼容转发垫片。
 
+### 2.4 DFlash2 伴生草稿量化与 SpinQuant $R_1$ 配对铁律
+
+> [!IMPORTANT]
+> **DFlash2 草稿配对铁律（SpinQuant $R_1$）**
+>
+> 开启 **SpinQuant**（`--closed-loop`，`MIVFP4e` / `MIVFP4` 默认启用）时，伴生 DFlash2 草稿**必须**使用量化该特定目标模型时生成的同一份旋转矩阵 $R_1$ 进行转换。目标模型与草稿可以分步构建，只要先产出目标模型的 $R_1$ 再转换草稿即可；该规则同等适用于 **BF16**、**Q8** 与 **MIVFP4** 草稿：
+>
+> 1. **主模型与草稿一并量化**：在 `MIV.app` 的 **Companion DFlash2 Draft** 选中对应原始草稿，或在 CLI 中传入 `--dflash2-dir`：
+>    ```bash
+>    python3 encoder/m5_mivfp4_quantize.py \
+>      --source /path/to/bf16-or-fp8 \
+>      --output-dir /path/to/out-mivfp4e \
+>      --tier mivfp4e \
+>      --dflash2-dir /path/to/raw-dflash2 \
+>      --dflash2-quant mivfp4   # bf16 | q8 | mivfp4
+>    ```
+>    编码器会自动把刚计算出的 $R_1$ 同步吸收进草稿，无需人工配对。
+> 2. **主模型已量化完毕，后续补配草稿**：保留目标模型目录中的 `miv_rotation_basis.safetensors`，对**原始未旋转的 DFlash2 权重**执行 `--rotation-basis <target-model-dir>`（仅转换草稿即可）：
+>    ```bash
+>    python3 encoder/m5_mivfp4_quantize.py \
+>      --source /path/to/raw-dflash2 \
+>      --output-dir /path/to/out-dflash2-q8 \
+>      --dflash2-quant q8 \
+>      --rotation-basis /path/to/out-mivfp4e
+>    ```
+> 3. **已在 `MIV.app` 中单独打包过草稿**：独立打包 DFlash2 默认跳过 $R_1$（适配未旋转的 `oQ4e` / `MXFP4`）。之后量化 SpinQuant 主模型不会自动回改旧草稿，请按第 2 步从**原始草稿权重**重新绑定 $R_1$。
+> 4. **校验第三方预量化配对包**：仅同名同档位且能加载并不足以证明 $R_1$ 一致，请核对草稿 `model.miv` 的 SHA-256（`shasum -a 256 model.miv`）是否与主模型 `model.miv.conversion.json` 中的 `companion_dflash2.artifact_sha256` 完全一致。
+> 5. **Heretic 用户注意**：就地修改已有 `MIVFP4e` 包会保留原 $R_1$，原配草稿可直接复用；若在 BF16 权重上跑完 Heretic 后重新量化新的 `MIVFP4e`，请使用**新目标目录**的 `miv_rotation_basis.safetensors` 重新转换草稿。
+> 6. **Qwen4 `Flash-Next` 与 `Qwen4-35B-A3B` 草稿说明**：启用 `--spec-backend dflash2` 时运行时自动跳过加载内嵌 `ModelComponent::mtp` 与共享 MTP KV（`Flash-Next` 立省 `15.7 GiB`，`Qwen4-35B-A3B` 省 `37–49.6 GiB` UMA），并自动按上游训练定义分流特征抽头（`incoai` 4-stream HC 均值 vs `RadixArk`/SpecForge `L_i+1` post-PLE `norm`）。
+
 ---
 
 ## 3. 净室 Mac 发布包
@@ -105,7 +135,7 @@ python3 miv/tools/build_m5_release.py \
 
 ## 4. 使用 `serve/` 独立运行（`ninfer-metal-serve`）
 
-`ninfer-metal-serve` 直接链接 `libomlx_m5_core_runtime.a`，在同一端口提供 OpenAI HTTP/SSE 接口与根路径 `/` 离线网页控制台，并支持并行托管进程内 `miv` 与外部路径 B SPI v2 微内核。
+`ninfer-metal-serve` 直接链接 `libomlx_m5_core_runtime.a` 并内嵌 Rust **Shepherd Model Gateway（`smg`，原 SGLang Model Gateway）**，在同一端口提供 OpenAI 与 Anthropic 兼容 HTTP/SSE 接口、9 大 Agent Harness 协议适配（Claude Code、Codex 等）、统一 L3 工具流 `PostDecode` 规范化缓存、根路径 `/` 离线网页控制台，并支持并行托管进程内 `miv` 与外部路径 B SPI v2 微内核。*（原自写纯 C++ `cpp-httplib` 网关完整留存于 `serve/legacy/` 目录，不接入编译与运行。）*
 
 ### 一键启动
 

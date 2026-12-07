@@ -7,6 +7,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -74,7 +75,7 @@ def check_idle_local(prod_port: int, temp_port: int, max_cpu: float) -> dict[str
 
 
 def cmd_check_m5u_idle(args: argparse.Namespace) -> int:
-    if args.local:
+    if args.local or not args.ssh_host:
         res = check_idle_local(args.prod_port, args.temp_port, args.max_cpu)
     else:
         snippet = (
@@ -311,7 +312,7 @@ def main() -> int:
     mode.add_argument("--save-wip", action="store_true", help="Export worktree WIP diff to <out-dir>/<worker>-wip.patch before kill")
     mode.add_argument("--update-state", action="store_true", help="Atomically append a stage or A/B ledger entry to perf_state.json")
 
-    ap.add_argument("--ssh-host", default="scoltc@192.168.10.245")
+    ap.add_argument("--ssh-host", default=os.environ.get("M5_TARGET_HOST", ""), help="Optional SSH host (default: $M5_TARGET_HOST; empty runs locally)")
     ap.add_argument("--remote-python", default="/usr/bin/python3")
     ap.add_argument("--local", action="store_true", help="Run idle check on local host instead of SSH")
     ap.add_argument("--prod-port", type=int, default=8080)

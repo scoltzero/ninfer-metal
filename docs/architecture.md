@@ -1,12 +1,12 @@
 **English** | [简体中文](i18n/zh-CN/architecture.md) | [繁體中文](i18n/zh-TW/architecture.md) | [日本語](i18n/ja/architecture.md) | [한국어](i18n/ko/architecture.md) | [Español](i18n/es/architecture.md) | [Français](i18n/fr/architecture.md) | [Deutsch](i18n/de/architecture.md)
 
-# Architecture & Multi-Model Coexistence
+# Architecture, Microkernel Map & Version Evolution
 
-`ninfer-metal` separates its repository into **six independent top-level products** — **`packer/`**, **`encoder/`**, **`miv/`**, **`serve/`**, **`miv-app/`**, and **`omlx-extend/`** (alongside upstream-synced `omlx/`) — all converging onto one single-copy `.miv` v2/v2.1 weight format and one pure C++20 / Objective-C++ / Metal 4 NAX & Dual-ANE runtime (`miv/`, `libomlx_m5_core_runtime.a`).
+`ninfer-metal` is organized into **five active standalone deliverables** — **`miv/`**, **`serve/`**, **`packer/`**, **`encoder/`**, and **`miv-app/`** (legacy `omlx-extend/` archived in `archive/omlx-extend-final`) — converging onto a single-copy `.miv` v2/v2.1 weight format and a pure C++20 / Objective-C++ / Metal 4 NAX & Dual-ANE runtime (`libomlx_m5_core_runtime.a`) tailored to each model architecture and geometry.
 
 ---
 
-## System Topology (6 Products & Dual-Mode Hosting)
+## 1. System Topology (`miv/` + SMG `serve/` + `miv-app/` + SPI v2)
 
 ```mermaid
 flowchart LR
@@ -16,25 +16,19 @@ flowchart LR
     end
 
     subgraph Desktop["Standalone Desktop (miv-app/)"]
-        MivApp["MIV.app (SwiftUI macOS)<br/>Bundled Core · KV Accel UI<br/>Quant Studio · Evals"]
+        MivApp["MIV.app (SwiftUI macOS)<br/>Bundled Core · KV Accel UI<br/>Quant Studio · Harness Profiles"]
     end
 
     subgraph ServeHost["Standalone Server (serve/)"]
-        Serve["ninfer-metal-serve (C++20)<br/>HTTP/SSE · Web UI (/) · BPE · Jinja<br/>&lt;think&gt; &amp; &lt;tool_call&gt; parser"]
+        Serve["ninfer-metal-serve<br/>Embedded Rust SMG Gateway<br/>OpenAI + Anthropic · 9-Harness<br/>L3 Canonical Tool-Turn Cache"]
         MultiHost["MultiModelHost + ProviderRegistry<br/>O(1) routing · UMA cap · gpu_contended"]
         InProc["LocalEngineBackend (inproc)"]
         UdsClient["UdsSidecarBackend (SPI v2)"]
     end
 
-    subgraph Host["oMLX-extend (Legacy Archived Host)"]
-        Router["O(1) Auto Router<br/>detect_adapted()"]
-        Stock["Stock oMLX MLX<br/>(Unadapted models untouched)"]
-        Enforcer["ProcessMemoryEnforcer<br/>&amp; EnginePool"]
-    end
-
     subgraph Core["MIV Core (miv/ · Zero MLX · Zero Python)"]
         Daemon["mseries_backendd<br/>AF_UNIX NDJSON RPC v2"]
-        Runtime["libomlx_m5_core_runtime.a<br/>Tri-State NAX/QMV · Dual-ANE 2.0<br/>ActKV-Lite · KVMem NVMe · YaRN 1M"]
+        Runtime["libomlx_m5_core_runtime.a<br/>Architecture & Geometry-Isolated Metal 4 NAX<br/>Dual-ANE 2.0 · ActKV-Lite · KVMem · YaRN 1M"]
     end
 
     subgraph PathB["Path B Microkernels (Providers/*/current/provider.json)"]
@@ -42,103 +36,78 @@ flowchart LR
     end
 
     Packer -- ".miv v2/v2.1" --> Runtime
-    Encoder -- "mivfp4 / mivfp4e" --> Packer
+    Encoder -- "MIVFP4 / MIVFP4e" --> Packer
     MivApp -- "HTTP/SSE + Local Tools" --> Serve
     Serve --> MultiHost
     MultiHost --> InProc --> Runtime
     MultiHost --> UdsClient -- "AF_UNIX SPI v2" --> SidecarB
-    Router -- "No .miv" --> Stock
-    Router -- ".miv / auto-repack" --> Daemon --> Runtime
-    Router -- "Path B manifest" --> SidecarB
-    Enforcer -- "memory_budget / trim_cache / hints" --> Daemon
-    Enforcer --> SidecarB
+    Daemon --> Runtime
 ```
 
 ---
 
-## 1. Offline Weight Pipeline (`packer/` + `encoder/`)
+## 2. Architecture Evolution (`v0.0.1` → `v0.1.0` → `v0.2.0`)
 
-- **`packer/m5_artifact.py`** implements a `< 5 ms` header-only **Two-Layer Compatibility Detector** (`inspect-source`), VLM non-text tensor stripping, single-copy NAX lane/tile packing (`oq_nax_lane_g64_v2`, `mx_nax_tiled_bk128_v1`, `mivfp4_nax_lane_g64_v2`, `direct_bf16_v1` / `direct_f16_v1`), `DFlash2` / `MTP` bundling, and fast lossless `MXFP4` / `NVFP4` → `mivfp4_e2m1` transcoding.
-- **`encoder/m5_mivfp4_quantize.py`** implements hardware-co-designed offline quantization for `BF16` / `FP16` / `FP8` checkpoints into `mivfp4` (`4.50 bpw`, `MIV_GAUSS_I8`) or `mivfp4e` (`~4.7 bpw`, sensitive layers retained in `oq_affine_q8_g64_bf16_v1`): SpinQuant $R_1/R_2$ (with synchronous orthogonal absorption into `DFlash2.fc` / `MTP.fc`) → AWQ/DuQuant smoothing → Canonical Pad-on-Pack (`K % 64 == 0`) + `FWHT-64` → rotated-domain GPTQ/LDLQ → Simulated-A8 `MACaQ`. Existing `oQ` checkpoints are explicitly protected by `[oq_requant_forbidden]` so they repack losslessly through `packer/` onto native `oq_nax_lane_g64_v2`.
-
----
-
-## 2. Tri-State Metal 4 NAX & Dual-ANE 2.0 Core (`miv/`)
-
-One `mmap`-resident `.miv` weight file feeds all three Apple M5 Ultra hardware regimes with **zero runtime re-tiling (`1.0×` footprint)** and **`0 B` register spills** (`<= 10 KiB` TG SRAM on W4A8 kernels for 3 TGs/core):
-
-1. **Pure Decode (`M = 1..2`, bandwidth-bound `992 GB/s`)**: Coalesced `uint4` `SIMD QMV` (`pretiled_qmv_*_t1/m2`) reading `pi64` / lane-v2 planes directly with fused RMSNorm and two-stage GPU Argmax.
-2. **Speculative Verify & Small Batch (`M = 4..16`)**: `BM=8` `W4A16` NAX (`SK=8`) feeding `Native MTP` and `DFlash2` (with 8-SIMDgroup draft attention and `retain_frontier` ring KV reuse) under strict **`0-ULP` parity** with `T=1` decode.
-3. **Prefill & Large Batch (`M >= 32`, compute-bound)**:
-   - **Zero-LUT / Zero-DRAM `INT8×INT8` `W4A8` NAX** (`150–167 TF` live sublayers on M5 Ultra, `0 B` spills): Zero-mean `mivfp4` eliminates activation sum `ra` buffers completely (`8.50 KiB` SRAM); `128t BM=64 SWI8` Mode B fuses Gate+Up+SwiGLU+FWHT-64+A8 without writing intermediate activations to DRAM.
-   - **Attention & Context Stack**: `2-SG NAX Split-KV` (`0-ULP` `affine4_g128`, `0.5625 B/val`), `Sage2` (`INT8` QK + `FP16` PV), `MInference` dynamic block sparsity (`3.26×` 256K speedup, `100%` NIAH), `CacheBlend` selective RAG recomputation, and `gdn_chunk_nax` WY-form linear attention.
-   - **Dual-ANE 2.0 Co-Execution (`ane_dual_offload.mm`)**: Zero-reconversion extraction (including `0-ULP` direct symmetric `G=64 INT8` from non-FWHT `mivfp4`), `skip_ra` zero-mean unpack, 80-core wave-snapped splitting (`17,408 -> 15,360 GPU + 2,048 Dual-ANE`), cross-stage async `gdn_z` overlap on Dense, fused `MoeSharedExpertFfn` offload on MoE, and self-calibrating canary bypass (`ane_cal_v3_p31`) so ANE never regresses GPU-only throughput.
-   - **Memory, Prefix Reuse & LoRA**: `< 2 GiB` safe Compute ICB with double-buffered `ar_pipe_[2]`, `QwenUmaContinuation` single-CB GDN state snapshots (`0.22–1.62 ms`), `<think>`-aware pre-decode rolling UMA anchors (`+0.02 MB` over 10 turns), dual-mode PEFT/`mlx-lm` LoRA (`merge` + `bypass` hot-swap), and strict per-SKU calibration profiles (`64-GPU` / `80-GPU`).
-
-### 2.1 UMA 2-Tier KV Acceleration (`ActKV-Lite` + `KVMem`) & Decoupled Streaming Pool
-
-On Apple Silicon unified memory, `miv/` implements a **strictly 2-tier KV hierarchy (`Tier 1: MTLStorageModeShared UMA Budget B + Reserve R <-> Tier 2: NVMe SSD`)** with **zero redundant VRAM <-> HostRAM copy tier** (scoped to `miv/` core, `serve/`, and `miv-app/`):
-
-- **Model-Architecture Adapters (`miv/include/omlx_m5/kv_accel.h`)**: Instantiated automatically from `config.json` (`layer_types`, `is_mla`) with zero hardcoded model-name branches:
-  | Adapter (`kv_arch_adapter`) | Eviction / Page Recall Scope | Recurrent / Special State Handling | Supported KV Formats |
-  |---|---|---|---|
-  | **`PureFullAttentionAdapter`** (`full_attention`) | All layers participate in P1 eviction & P2 page recall | Standard `SharedPrefixCache` (+ optional MTP) | `bf16`, `affine4_g128` |
-  | **`HybridGdnFullAttnAdapter`** (`hybrid_gdn_full_attn`) | `full_attention` layers only | `linear_attention` (GDN) layers are `exempt_from_eviction`, never backtracked on recall, and archived/restored atomically as `uma_slab` checkpoints in P2 session offload | `bf16`, `affine4_g128` |
-  | **`MlaLatentAdapter`** (`mla_latent`) | 64-token paged `c_kv + k_pe` latent pages | Unsupported subpaths fail safely to `off` with explicit canonical `kv_accel_inactive_reason` | `bf16` |
-- **Logical vs. Active Token Decoupling**: Separates monotonic `logical_rope_tokens` (used for RoPE positions and sequence accounting) from resident `active_kv_tokens` (used for physical KV page table compaction), strictly preserving the **Post-RoPE key storage invariant** across eviction, compaction, and NVMe recall.
-- **P1 `ActKV-Lite` (In-UMA Dynamic Page Eviction)**:
-  - **GPU Observation-Window Page Scoring (`omlx_m5_attention_page_score.metallib`)**: Captures a per-layer 40-row tail query ring and scores every resident KV page via 2-pass `simdgroup_half8x8` LSE kernels (`max_sram = 4,480 B`, `0 B` spill) plus GPU summary refresh.
-  - **Decaying-Peak Action-Oriented LRFU & Adaptive Budget**: Combines decaying-peak LRFU (`actkv_lrfu_decay`, default `0.95`), decode-confidence adaptive budgeting (`actkv_adaptive_budget`), protected attention sink pages (`actkv_sink_pages`, default `2` = `128` tokens + Token-0 split), and a protected recent tail window (`actkv_reserve_tokens`, default `2,048`).
-  - **Strict Speculative Boundary Guard**: Eviction and cold recall execute only at safe boundaries (`PrefillChunk`, `PrefillEnd`, `VerifyCommit`, `TurnBoundary`) and are strictly forbidden during `DraftVerifyInProgress`.
-- **P2 `KVMem` (NVMe 2-Tier Archive & Semantic Recall)**:
-  - **Session-Level Archive (`SharedPrefixCache <-> NvmeKvTier`)**: When multi-session traffic exceeds `prefix_cache_gb`, cold sessions (Full-Attn KV + GDN `uma_slab` + MTP checkpoint) offload to NVMe with CRC32 integrity verification, atomic temp-file writes, and LRU quota eviction (`kvmem_disk_gb`).
-  - **Page-Level Semantic Recall (`kvmem_actkv`)**: Retains compact UMA-resident outward-rounded per-dimension `int8` key bounding boxes (`ColdKvPageSummary`) for every archived cold page and runs multi-threaded ARM **NEON SDOT Quest** screening to recall up to `kvmem_recall_top_pages` (default `16`) cold pages from NVMe back into UMA at safe boundaries.
-- **Physical/Logical `KvPagePool` Decoupling & Chunked Prefill Streaming Eviction**: Physical UMA pool allocation (`kv_physical_pool_pages`) is decoupled from logical context capacity (`kv_logical_max_pages`, e.g. `13.4×` decoupled on M5 Ultra at `1M` and `78.8×` on 16 GiB M4 at `524K`). During long prefills, `PrefillChunk` streaming eviction keeps peak UMA strictly `O(1)` bounded while sustaining flat linear `O(N)` prefill throughput (`2,019–2,260 tok/s` from `512K` to `1M` on M5 Ultra).
-
-### 2.2 512K / 1M Ultra-Long Context (`Dynamic YaRN`, 48-Bit `2π` RoPE & Speculative Safety)
-
-- **Tiered `Dynamic YaRN` (`rope_scaling_mode = "dynamic_yarn"`)**: Automatically selects discrete scaling tiers from sequence length $L$ relative to `original_max_position_embeddings` ($L_0$, e.g., `262,144` on Qwen3.8):
-  - $L \le L_0$: forced to **`1.0×` native lossless** (`rope_yarn_active = false`, `0-ULP` token-for-token parity with `rope_scaling_mode = "off"`).
-  - $L_0 < L \le 2 L_0$: **`2.0×`** (`512K` tier).
-  - $2 L_0 < L \le 4 L_0$: **`4.0×`** (`1M` tier; `ceil(L / L_0)` beyond).
-- **Partial-RoPE & 48-Bit `2π` Angle Reduction (`miv/kernels/rope_yarn_common.h`)**:
-  - Computes NTK-by-parts frequency ramps strictly over `rotary_dim` (`rotary_dim = 64` on Qwen3.8 where `head_dim = 256, partial_rotary_factor = 0.25`; `qk_rope_head_dim` on MLA) and folds YaRN attention temperature uniformly into query/softmax scale (`attn_scale_multiplier = mscale^2`, $m = 0.1 \ln(\text{factor}) + 1.0$) while keeping `cos`/`sin` unit-norm.
-  - Splits `inv_freq / (2π)` into a ~48-bit float-float pair (`freq_over_2pi_hi` + `freq_over_2pi_lo`) and splits `uint32` position into 10+11+11-bit chunks so every product is bit-exact in FP32 even under Metal 4.0 `-ffast-math`, preventing high-frequency phase drift past `1,048,576` tokens.
-- **Cross-Tier Cache Isolation**: A deterministic 64-bit `rope_scaling_tier_hash(mode, effective_factor)` isolates `SharedPrefixCache`, `NvmeKvTier`, and `ColdKvPageSummary` entries so Post-RoPE KV from `1.0×`, `2.0×`, and `4.0×` tiers never collide.
-- **512K / 1M Speculative Decoding (`Native MTP` & `DFlash2`)**:
-  - **`Native MTP`** inherits the active YaRN frequency table (`omlx_m5_mtp_qk_norm_rope_yarn`) with decoupled checkpoint restoration and `< 2 GiB` Compute ICB safety (`138.3 tok/s`, `91.1%` acceptance on 1M Turn 2).
-  - **`DFlash2`** keeps its `2,048`-token `sliding_window` ring buffer isolated from target page eviction and applies **`> 256K` local position re-anchoring** (`omlx_m5_draft_cache_reanchor_rope`) so draft attention always evaluates native short-range RoPE positions (`160.6–171.3 tok/s` at 1M Turn 2, `36/36` NIAH PASS).
+| Release | Architectural Milestone | Added Microkernels & System Capabilities |
+|---|---|---|
+| **`v0.0.1`**<br>*(2026-11)* | Bare-metal Metal 4 NAX substrate + **Arch-2 (3:1 GDN + GQA)** | Zero-Python/zero-MLX C++20 runtime; `MXFP4` / `oQ` coalesced `SIMD QMV`; `W4A16` `0-ULP` speculative verify; `< 2 GiB` Compute ICB; `affine4_g128` 2-SG Split-KV; Native `MTP` & `DFlash2`; initial `oMLX-extend` Provider SPI v2 coexistence |
+| **`v0.1.0`**<br>*(2026-11)* | Standalone decoupling + **Arch-1 (Universal Pure-GQA Dense/MoE)** + **1M 2-Tier Memory** | Custom **`MIVFP4` / `MIVFP4e`** 5-stage offline encoder; `INT8×INT8` `W4A8` (`174.9 TF`) + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0; `ActKV-Lite + KVMem + Dynamic YaRN` 512K/1M decoupled pool; `Arch-4` MLA adapter substrate; standalone `MIV.app` & `ninfer-metal-serve` (`oMLX-extend` archived); repo-wide 4-layer `<= 16 KiB` SRAM / `0 B` AGX spill CI audit |
+| **`v0.2.0`**<br>*(Current Mainline)* | **Arch-3 (GDN + QSA + 4-Stream HC + N-gram PLE)** + **Geometry Isolation** + **SMG Rust Gateway** | Physical geometry isolation for **`Arch-3a` (`Qwen3.8-Flash-Next`, `H=2560, R=320, 512×10`)** and **`Arch-3b` (`Qwen4-35B-A3B`, `H=2048, R=256, 256×8`)** (`qwen4_hc_projection.metal` vs `qwen4_hc_projection_h2048.metal`, `M<=8` vs `M=9..64` bucketed `moe_nax`, dual-route `DFlash2` taps, `mmap` parallel PLE staging); embedded Rust **Shepherd Model Gateway (`smg`)** with 9-harness compatibility & L3 canonical tool-turn `PostDecode` caching (legacy `cpp-httplib` preserved unlinked under `serve/legacy/`) |
 
 ---
 
-## 3. Standalone Server (`serve/`) & Desktop App (`miv-app/`)
+## 3. Complete Architecture-to-File & Microkernel Catalog
 
-- **`serve/ninfer-metal-serve`**: Single C++20 Mach-O binary (`cpp-httplib`, `tomlplusplus`, `utf8proc` BPE tokenizer, `llama-jinja` templates, streaming `<think>` & Qwen XML/JSON `<tool_call>` parser, embedded web console at `/`). `ProviderRegistry` + `MultiModelHost` run in-process `miv` alongside external Path B SPI v2 daemons on one HTTP port (`8080` default) under a unified UMA cap and `gpu_contended` scheduling, exposing full KV acceleration and Dynamic YaRN telemetry via `/v1/models`, `/health`, and Prometheus `/metrics`.
-- **`miv-app/` (`MIV.app`)**: Standalone SwiftUI macOS app packaging `ninfer-metal-serve`, compiled `.metallib` shaders, relocatable Python model tools (HF/ModelScope downloads, oQ + `MIVFP4`/`MIVFP4e` quantization studio, 16-suite sandboxed benchmarks), per-model **"KV 加速" (`KV Acceleration`)** configuration with `256K / 512K / 1M` quick presets, and live `KvAccelRuntimeSection` telemetry in one self-contained `.app` bundle.
+Rather than grouping by marketing model names, `miv/` organizes C++ dispatchers (`miv/src/`) and all **57 Metal shaders (`miv/kernels/`)** by **compute architecture and hardware geometry**:
+
+### 3.1 Shared Metal 4 NAX, Memory & Runtime Substrate (All Architectures)
+
+| Role | `miv/src/` Host Files | `miv/kernels/` Shaders & Headers |
+|---|---|---|
+| **Metal 4 Runtime, ICB & Telemetry** | `metal.mm`, `engine.cpp`, `native_backend.cpp`, `qwen_forward.cpp`, `qwen_program.cpp`, `qwen_memory.cpp`, `program.cpp`, `layer_schedule.cpp`, `dispatch.cpp`, `bounded_batch.cpp`, `execution_contract.cpp`, `capability.cpp`, `hw_counters.mm`, `gpu_arbiter.cpp`, `uma_memory_arbiter.cpp`, `memory_plan.cpp`, `topology_profile.cpp`, `model_config.cpp`, `artifact.cpp`, `safetensors.cpp`, `materialization.cpp`, `p11_tensor_view.cpp`, `state.cpp`, `round_cost.h`, `silicon_tuning.h` | `common_math.h`, `fp4_codec.h`, `fwht64.h`, `rope_yarn_common.h`, `icb_canary.metal`, `smoke.metal`, `bounded_batch.metal`, `qwen_ar.metal`, `qwen_forward.metal` |
+| **Tri-State Linear Primitives (`T=1` QMV / `T=2..16` W4A16 / `T>=32` W4A8)** | `qmv.cpp`, `qmm_small_t.cpp`, `qmm_broad.cpp`, `projection.cpp`, `affine_lane.cpp`, `mxfp4_small_t.cpp`, `quantization.cpp`, `normalization.cpp`, `activation.cpp`, `vocab.cpp`, `position_sampling.cpp`, `w4a8_nax.h`, `w4a4_nax.h`, `affine_nax_cache.h`, `mxfp4_nax_cache.h`, `bf16_nax.h`, `nax_common.h`, `spinquant_r1_cache.h`, `reference.cpp` | `row_exact.metal`, `qmv_t1.metal`, `qmm_small_t.metal`, `qmm_broad.metal`, `quantized_matrix.metal`, `affine_lane.metal`, `affine_nax.metal`, `mxfp4_small_t.metal`, `mxfp4_nax.metal`, `mxfp4_tensorops.metal`, `bf16_nax.metal`, `w4a8_nax.metal`, `w4a4_nax.metal`, `p11_fp4_native.metal`, `rmsnorm_projection.metal`, `vocab.metal`, `position_sampling.metal`, `position_sampling_shared.h`, `reference_qmm.metal`, `nax_qmm_smoke.metal` |
+| **Paged KV, Prefix Cache, `ActKV-Lite` / `KVMem`, `CacheBlend`, `LoRA` & Dual-ANE 2.0** | `kv_page_pool.cpp`, `kv_arch_adapter.cpp`, `shared_prefix_cache.h`, `actkv_manager.cpp`, `nvme_kv_tier.cpp`, `chunk_blend_cache.cpp`, `lora.cpp`, `ane/` (`ane_dual_offload.mm`) | `attention_page_score.metal`, `cache_blend.metal`, `lora.metal`, `ane_pack_unpack.metal` |
+
+### 3.2 Architecture-Specific & Geometry-Isolated Microkernels
+
+| Architecture | Representative Models | `miv/src/` Dispatchers | `miv/kernels/` Shaders | Specialization & Isolation Notes |
+|---|---|---|---|---|
+| **Arch-1: Pure-Attention GQA + SwiGLU** *(Dense & MoE)* | Qwen2.5 / Qwen3, Llama 3.x, Mistral / Mixtral | `attention.cpp`, `attention_nax.h`, `attention_sage2.h`, `mlp.cpp`, `moe.cpp`, `moe_nax.h` | `attention_nax_prefill.metal`, `attention_sage2.metal`, `attention_minference.metal`, `attention_affine4.metal`, `attention_split_kv.metal`, `attention_exact.metal`, `attention_contiguous_control.metal`, `attention_postprocess.metal`, `mlp.metal`, `moe.metal`, `moe_nax.metal`, `w4a8_moe_nax.metal`, `w4a4_moe_nax.metal` | Generalized `head_dim` 64/128/256, optional QK-norm & output gate, `2..256` experts; `PureFullAttentionAdapter` |
+| **Arch-2: 3:1 GDN + GQA Hybrid** *(Dense & `256×8` MoE)* | **Qwen3.8-27B**, Qwen3.6 (27B / 35B-A3B), Qwen3.5 | `gdn.cpp`, `gdn_prefill.h`, `kv_arch_adapter.cpp` (`HybridGdnFullAttnAdapter`) + Arch-1 stack | `gdn_layer.metal`, `gdn_chunk_nax.metal`, `gdn_replay.metal`, `gdn_candidate_io.metal`, `gdn_candidate_io.h`, `gdn_prefill_candidates.metal` | WY-form `dv16_flex_c64` (`9.0 KiB`, zero tail-waves across all M5 SKUs); FP32/FP16 GDN state (BF16 forbidden); GDN layers exempt from KV eviction and archived via `uma_slab` |
+| **Arch-3a: GDN + QSA + 4-Stream HC + PLE (`H=2560, R=320, 512×10`)** | **Qwen3.8-Flash-Next** (`180B-A6.04B`) | `qwen4_forward_ops.h`, `qwen4_mtp_ops.h`, `qwen4_index.h`, `qwen4_ple.cpp`, `moe_nax.h` | **`qwen4_hc_projection.metal`** *(dedicated `<2560, 320>`)*, `qwen4_hc_ple.metal`, `qwen4_qsa.metal`, `qwen4_moe11.metal`, `moe_nax.metal` (`down_v2_r4` 640-TG), `gdn_chunk_nax.metal` | Dedicated zero-regression `<2560, 320>` HC kernels (`MAX_ROWS=8` Verify, `(p.flags & 2u)` `inj_nax_v2`), 2-pass QSA indexer + `a8` reuse, `down_v2_r4` (640-TG, 68 GPR), 2-slot parallel `mmap` PLE staging, 4-stream HC mean DFlash2 capture |
+| **Arch-3b: GDN + QSA + 4-Stream HC + PLE (`H=2048, R=256, 256×8`)** | **Qwen4-35B-A3B** (`35B-A3B`) | `qwen4_forward_ops.h`, `qwen4_mtp_ops.h`, `qwen4_index.h`, `qwen4_ple.cpp`, `moe_nax.h` | **`qwen4_hc_projection_h2048.metal`** *(physically isolated `<2048, 256>` 80-TG)*, `qwen4_hc_ple.metal`, `qwen4_qsa.metal` (BF16 1L MTP `dot_qk`), `moe_nax.metal` (`down_v2_r2_bt`, `M=9..64` bucketed + `0-ULP` inline route scale) | Physically isolated `_h2048` 80-TG HC kernels (`t <= 64` 8-row `bt`), exact `(num_experts == 256 && h == 2048)` gating for `M<=8` vs `M=9..64` MoE split + `RowExactPortableV1` fallback, SpecForge `L_i+1` post-PLE DFlash2 tap |
+| **Arch-4: MLA Latent Attention** | DeepSeek V3 / R1 / V3.2 *(open for full PR)* | `kv_arch_adapter.cpp` (`MlaLatentAdapter`) | `mla_attention.metal` | 64-token paged `c_kv + k_pe` latent KV adapter & attention shader substrate |
+| **Arch-S: Speculative Draft (`MTP` & `DFlash2`)** | Embedded `MTP`; `z-lab`, `RadixArk` & `incoai` `DFlash2` | `mtp_forward.cpp`, `dflash2.cpp`, `dflash2_program.cpp`, `dflash_forward.cpp`, `target_verify_gpu.cpp`, `spec_controller.h` | `mtp_forward.metal`, `dflash2_program.metal`, `dflash_forward.metal`, `target_verify_gpu.metal` | Zero-readback `position_coupled_v1` verify, 8-SG `DFlash2` draft attention (`BF16` draft KV, auto-skips embedded MTP to save UMA), upstream-aligned Qwen4 taps, `> 256K` YaRN local re-anchoring |
 
 ---
 
-## 4. `oMLX-extend` Provider SPI v2 & UMA Coexistence (`omlx-extend/` + `omlx/`)
+## 4. Offline Weight Pipeline (`packer/` + `encoder/`)
 
-- **O(1) Auto-Routing**: `detect_adapted(model_dir)` checks `.miv` / `.omlxm5` artifacts (or auto-repackable checkpoints) in `< 1 ms` without spawning subprocesses. Unadapted models stay 100% on Stock MLX; adapted models can opt back to Stock MLX anytime via `external_engine: "stock"`.
-- **UMA Coordination (Protocol v2)**: `ProcessMemoryEnforcer` enforces hard `memory_budget_bytes` caps (including resident `lora_buffer_bytes`), triggers `<= 100 ms` `trim_cache` eviction of unpinned prefix slabs before model eviction, and sends `set_scheduler_hint(gpu_contended=true/false)` to bound prefill chunks when MLX and sidecar models run simultaneously. Each sidecar runs in an isolated process group over an instance-private `AF_UNIX` socket.
-- **Atomic Hot-Update**: Releases unpack side-by-side under `~/Library/Application Support/oMLX/Providers/io.ninfer.metal/versions/<tag>/` and activate via POSIX atomic rename of the `current` symlink without touching oMLX's Python environment.
+- **`packer/m5_artifact.py`**: `< 5 ms` header-only two-layer compatibility detector (`inspect-source`), VLM vision/audio tower separation (`ModelComponent::vision` at `0 B` text-mode UMA overhead), single-copy NAX lane/tile packing (`.miv` v2/v2.1), and lossless `MXFP4` / `NVFP4` → `mivfp4_e2m1` transcoding.
+- **`encoder/m5_mivfp4_quantize.py`**: 5-stage hardware-co-designed offline quantizer (`BF16 / FP16 / FP8` → **`MIVFP4e`** / `MIVFP4`): SpinQuant $R_1/R_2$ (absorbed synchronously into `DFlash2.fc` / `MTP.fc`) → AWQ/DuQuant smoothing → Canonical Pad-on-Pack (`K % 64 == 0`) + `FWHT-64` → GPTQ/LDLQ → Simulated-A8 `MACaQ`, with coupled Qwen4 HC `(down, up)` Q8 fallback and `[oq_requant_forbidden]` protection.
 
 ---
 
-## 5. Monorepo Release Tracks
+## 5. UMA 2-Tier KV Acceleration (`ActKV-Lite` + `KVMem`) & `512K / 1M` Dynamic YaRN
 
-| Track | Directories | Tag Pattern | Workflow |
-|---|---|---|---|
-| **Core + Server + Tooling** | `miv/`, `serve/`, `packer/`, `encoder/` | `miv-v0.05` (`<codename>-vX.YZ`) | [`.github/workflows/release-ninfer-metal.yml`](../.github/workflows/release-ninfer-metal.yml) |
-| **oMLX-extend Host** | `omlx-extend/` + `omlx/` | `omlx-extend-vX.Y.Z` / `-mixN` | [`.github/workflows/sync-omlx-extend.yml`](../.github/workflows/sync-omlx-extend.yml) |
-| **Standalone Desktop App** | `miv-app/` | `./miv-app/build-app.sh` | Standalone macOS `.app` bundle |
+On Apple Silicon unified memory, `miv/` implements a **strictly 2-tier KV hierarchy (`Tier 1: MTLStorageModeShared UMA Budget B + Reserve R <-> Tier 2: NVMe SSD`)** with zero redundant VRAM ↔ HostRAM copy tier:
+
+- **Architecture Adapters (`miv/include/omlx_m5/kv_accel.h`)**: `PureFullAttentionAdapter` (`full_attention`), `HybridGdnFullAttnAdapter` (`hybrid_gdn_full_attn` — GDN layers exempt from eviction and archived atomically as `uma_slab` checkpoints), and `MlaLatentAdapter` (`mla_latent`).
+- **Decoupled Logical vs Physical Pool**: Separates monotonic `logical_rope_tokens` from resident `active_kv_tokens` and `kv_physical_pool_pages` from `kv_logical_max_pages`, preserving the Post-RoPE key storage invariant across eviction, compaction, and NVMe recall.
+- **`ActKV-Lite` + `KVMem`**: GPU 40-row observation-window page scoring (`attention_page_score.metal`, `0 B` spill), decaying-peak LRFU, protected sink/tail pages, CRC32-verified NVMe session offload, and multi-threaded ARM NEON SDOT Quest cold-page recall at safe boundaries (forbidden during `DraftVerifyInProgress`).
+- **Tiered `Dynamic YaRN` (`miv/kernels/rope_yarn_common.h`)**: `<= orig_max` forced `1.0×` lossless (`0-ULP` parity with `off`), `2.0×` at `512K`, `4.0×` at `1M`; 48-bit float-float `inv_freq / (2π)` reduction immune to `-ffast-math` past 1M tokens; 64-bit `rope_scaling_tier_hash` cache isolation; YaRN inheritance on `MTP` and `> 256K` local sliding-window re-anchoring on `DFlash2`.
+
+---
+
+## 6. Standalone Server (`serve/`) & Desktop App (`miv-app/`)
+
+- **`serve/ninfer-metal-serve`**: Links `libomlx_m5_core_runtime.a` directly with embedded Rust **Shepherd Model Gateway (`smg`)**, OpenAI Chat/Completions + Anthropic Messages APIs, 9-harness agent compatibility (Claude Code, Codex, etc.), `llama-jinja` templates, `<think>` & `<tool_call>` streaming decorators, unified L3 canonical tool-turn `PostDecode` caching, `/v1/models`·`/health`·`/metrics` observability, and simultaneous Path B SPI v2 sidecar hosting. The original pure C++ `cpp-httplib` server is preserved unlinked under `serve/legacy/`.
+- **`miv-app/` (`MIV.app`)**: Native SwiftUI macOS desktop app bundling `ninfer-metal-serve`, precompiled `.metallib` shaders, relocatable Python model tools, `MIVFP4e` quantization studio, per-model KV Acceleration (`256K/512K/1M`) presets, and one-click client harness config generators.
 
 ---
 
 ## Deep-Dive References
 
-- [KV Acceleration (`ActKV-Lite` / `KVMem`) & 512K / 1M Benchmarks](benchmarks/kv_accel_512k_1m_benchmarks.md) · [`v0.02+` KVMem-UMA & ActKV Engineering Spec](roadmap/v0.02-kvmem-actkv-plan.md)
-- [`v0.05` `mivfp4` / `mivfp4e` & Dual-ANE 2.0 Specification](roadmap/v0.05-mivfp4-native-plan.md)
-- [Porting Architecture v2](backend/ninfer-m5-porting-architecture-v2.md) · [`.miv` Artifact Format v1](backend/artifact-format-v1.md) · [Dispatch Contract v1](backend/dispatch-contract-v1.md)
-- [Hardware & Software Boundaries v1](foundations/hardware-software-boundaries-v1.md) · [Core Certification Standard](standards/core-certification-standard.md)
+- **[Apple M5 Series Optimization Playbook (v3.0)](silicon-guides/m5-series-optimization-playbook.md)** · **[Cross-Agent Squeezing Skill (`skills/m5-silicon-squeeze`)](../skills/m5-silicon-squeeze/SKILL.md)**
+- **[Microkernel Foundry & Authoring Guidelines](microkernel-foundry.md)** · **[Core Certification Standard (v3.0)](standards/core-certification-standard.md)**
+- **[Getting Started & Configuration](getting-started.md)** · **[Interactive Benchmark Dashboard](benchmarks/dashboard.html)**

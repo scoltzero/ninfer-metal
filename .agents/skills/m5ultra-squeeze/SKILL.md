@@ -11,7 +11,9 @@ description: >-
   squeeze, package, or benchmark on M5 Ultra.
 ---
 
-# M5 Ultra One-Shot Squeeze (`m5ultra-squeeze`)
+# M5 Ultra One-Shot Squeeze (`m5ultra-squeeze` · Antigravity Swarm Adapter)
+
+> **跨 Agent 通用主源说明**：通用无平台绑定的标准 Skill 位于 [`skills/m5-silicon-squeeze/SKILL.md`](../../../skills/m5-silicon-squeeze/SKILL.md)（已通过相对符号链接平行挂载至 `.agents/skills/m5-silicon-squeeze`、`.claude/skills/m5-silicon-squeeze` 与 `.codex/skills/m5-silicon-squeeze`，适用于 Antigravity / Claude Code / Codex 及其他 Agent）。本目录为 Antigravity 原生 `swarm` 协作模式增强适配层。
 
 > **原生 Swarm 自动解锁指令（强制首步执行）**：
 > 当本 Skill 被激活时，主控 Agent **无需等待用户手动输入 `/swarm`，必须立即调用原生 `swarm` 工具**：
@@ -24,18 +26,18 @@ description: >-
 
 ---
 
-## 一、默认硬件环境与安全红线（支持调用参数覆盖）
+## 一、默认硬件环境与安全红线（经环境变量或调用参数配置）
 
-| 参数 | 默认值 | 备注 |
+| 参数 | 默认值 / 环境变量 | 备注 |
 |---|---|---|
-| 本地开发仓库 | `/Users/luochuhan/repo/omlx-backend-m5ultra-ninfer` | 本机仅做源码编辑与轻量同步（及远端缺 `cargo` 时的 `miv-gateway` 静态库构建）；核心代码尊重当前工作分支不强切覆盖；**未经用户明确要求严禁 `git push`** |
-| 远端 M5 Ultra | `scoltc@192.168.10.245`（SSH 免密，**强制加 `-o ServerAliveInterval=10 -o ServerAliveCountMax=3`**，长脚本走 `scp` + `nohup` 落盘；Python 优先 `omlx/.venv/bin/python3` 或 `/usr/bin/python3`） | 36 核 CPU + 80 核 Apple10 NAX + `1,100 GB/s` 带宽 + Dual-ANE + 256 GiB UMA；**重度 C++/Metal 编译、全量 `ctest` 与打包默认卸载至远端执行（与跑分窗口严格串行）** |
-| 远端隔离工作目录 | `/Users/scoltc/repo/omlx-m5-qwen4-vlm`（或按模型名隔离 `/Users/scoltc/repo/omlx-m5-<slug>`） | 独立编译与实测，与线上生产仓库物理隔离；跑测试/基准强制加 `HOME=/tmp/m5u_clean_home` 隔离宿主机缓存与全局 `ninfer-metal.toml` |
-| 新转码模型落盘 | `/Volumes/p44pro/models/<Model>-MIVFP4e*` | 严禁写入或覆盖官方原始权重目录 |
-| 临时实测端口 | `127.0.0.1:18080`（默认，可覆盖） | 测完立即 `SIGTERM -> SIGKILL` 清理退出 |
+| 本地开发仓库 | `<repo_root>`（当前工作区） | 本机仅做源码编辑与轻量同步（及远端缺 `cargo` 时的 `miv-gateway` 静态库构建）；核心代码尊重当前工作分支不强切覆盖；**未经用户明确要求严禁 `git push`** |
+| 远端 M5 Ultra | `${M5_TARGET_HOST}`（可选；为空时默认本机执行；SSH 需免密并**强制加 `-o ServerAliveInterval=10 -o ServerAliveCountMax=3`**，长脚本走 `scp` + `nohup` 落盘） | 36 核 CPU + 80 核 Apple10 NAX + `1,100 GB/s` 带宽 + Dual-ANE + 256 GiB UMA；**重度 C++/Metal 编译、全量 `ctest` 与打包默认卸载至目标机执行（与跑分窗口严格串行）** |
+| 远端隔离工作目录 | `${M5_REMOTE_WORKTREE}`（如 `~/repo/omlx-m5-<slug>`） | 独立编译与实测，与线上生产仓库物理隔离；跑测试/基准强制加 `HOME=/tmp/m5u_clean_home` 隔离宿主机缓存与全局 `ninfer-metal.toml` |
+| 新转码模型落盘 | `${M5_MODELS_DIR:-./models}/<Model>-MIVFP4e*` | 严禁写入或覆盖官方原始权重目录 |
+| 临时实测端口 | `127.0.0.1:${M5_TEMP_PORT:-18080}` | 测完立即 `SIGTERM -> SIGKILL` 清理退出 |
 
 **不可逾越的安全红线**：
-1. **严禁**停止、覆盖、重启或改动线上运行的 `/Applications/MIV.app`（`:8080`）、`/Users/scoltc/repo/omlx-backend-m5ultra-ninfer` 及原始官方权重目录。
+1. **严禁**停止、覆盖、重启或改动线上运行的 `/Applications/MIV.app`（`:8080`）、生产仓库目录及原始官方权重目录。
 2. 每次在 M5 Ultra 跑分前，强制运行 `./scripts/m5u_ctl.py --check-m5u-idle` 校验 `:8080`（CPU `< 5%`、`active_requests == 0`）、整机 GPU 无后台抢占（如本地 Worker）、且临时端口空闲。
 3. 严禁修改、跳过或伪造任何精度/校验门禁。
 
@@ -125,7 +127,7 @@ python3 .agents/skills/m5ultra-squeeze/scripts/inspect_and_plan.py \
 
 ### Stage 1：架构打通 + Encoder/Packer 预检升级 + 唯一 1 次最优转码 + 语义对拍与初始基线
 - 若 Phase 0 检出未对齐张量名或 `Class M/N` 缺口，先修通 `packer/m5_artifact.py`、`encoder/m5_mivfp4_quantize.py` 与 `miv/src/model_config.cpp`（确保 `<50 ms --dry-run` 零报错、零 `unclassified_tensors`；**严禁仅凭 `E=256, K=8` 等数值形状进老架构分支，必须同时校验架构族标志**）。
-- 在 M5 Ultra 上执行**唯一 1 次**硬件加速转码（或存量 `.miv`/FP8/MXFP4 单次流式重排）至 `/Volumes/p44pro/models/<Model>-MIVFP4e*`，过 `omlx_m5_inspect_artifact --verify-payload` 与 SQNR 门禁；需要派生对比档位时共享校准统计量一次写出。
+- 在 M5 Ultra 上执行**唯一 1 次**硬件加速转码（或存量 `.miv`/FP8/MXFP4 单次流式重排）至 `${M5_MODELS_DIR:-./models}/<Model>-MIVFP4e*`，过 `omlx_m5_inspect_artifact --verify-payload` 与 SQNR 门禁；需要派生对比档位时共享校准统计量一次写出。
 - **强制首步语义与单/批对拍门禁（5 秒必跑）**：在测吞吐前，先用 `>= 32` token 真实问答在 M5 Ultra（`HOME=/tmp/m5u_clean_home --prefill-linear-mode w4a8 --prompt-lookup off`）对比 `chunk_size=1`（`T=1` 路径）与 `chunk_size=64`（批量 Prefill 路径）的首 token logits 与生成文本，确认语义通顺且单/批路径无分叉后，再在 `:18080` 测出 `T=1` AR、MTP/DFlash2、Prefill 与长上下文初始基线记入 `perf_state.json`。
 
 ### Stage 2：`T=1` 带宽与状态极限压榨 + `2K..270K` 长上下文/ActKV 断崖消除

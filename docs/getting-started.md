@@ -87,6 +87,37 @@ python3 packer/m5_artifact.py convert \
 
 > Thin compatibility forwarding shims remain at `miv/tools/m5_artifact.py` and `miv/tools/m5_mivfp4_quantize.py`.
 
+### 2.4 DFlash2 Companion Quantization & SpinQuant $R_1$ Pairing Rule
+
+> [!IMPORTANT]
+> **DFlash2 Draft Pairing Rule (SpinQuant $R_1$)**
+>
+> When **SpinQuant** is enabled (`--closed-loop` on, the default for `MIVFP4e` / `MIVFP4`), the DFlash2 draft **must** be converted with the exact rotation matrix $R_1$ generated when that specific target model was quantized. Target and draft can be built separately, as long as the target model's $R_1$ is created first and then used to convert the draft. This rule applies equally to **BF16**, **Q8**, and **MIVFP4** drafts:
+>
+> 1. **Quantizing target and draft together**: In `MIV.app`, pick the matching raw draft under **Companion DFlash2 Draft** (or pass `--dflash2-dir` on the CLI):
+>    ```bash
+>    python3 encoder/m5_mivfp4_quantize.py \
+>      --source /path/to/bf16-or-fp8 \
+>      --output-dir /path/to/out-mivfp4e \
+>      --tier mivfp4e \
+>      --dflash2-dir /path/to/raw-dflash2 \
+>      --dflash2-quant mivfp4   # bf16 | q8 | mivfp4
+>    ```
+>    The encoder directly applies the same $R_1$ just computed for the target model — no manual pairing needed.
+> 2. **Target already quantized, adding a draft later**: Keep `miv_rotation_basis.safetensors` inside the target model directory, then convert the **original raw DFlash2 weights** with `--rotation-basis <target-model-dir>` (only the draft needs to be converted):
+>    ```bash
+>    python3 encoder/m5_mivfp4_quantize.py \
+>      --source /path/to/raw-dflash2 \
+>      --output-dir /path/to/out-dflash2-q8 \
+>      --dflash2-quant q8 \
+>      --rotation-basis /path/to/out-mivfp4e
+>    ```
+>    *(Set `--dflash2-quant` to `bf16`, `q8`, or `mivfp4`; `--rotation-basis` accepts either the target model directory or the `miv_rotation_basis.safetensors` file path directly.)*
+> 3. **Draft packaged standalone in `MIV.app` first**: Standalone DFlash2 packing in the App skips $R_1$ by default (it targets unrotated `oQ4e` / `MXFP4` models). Quantizing a SpinQuant target model later will **not** automatically update that already-packaged draft — to pair it with your SpinQuant target, re-convert from the **original raw draft weights** using that target's $R_1$ as shown in step 2.
+> 4. **Verifying prebuilt third-party pairs**: Matching base model name and tier is **not** enough to prove $R_1$ matches. Verify that the draft `model.miv`'s SHA-256 (`shasum -a 256 model.miv`) matches `companion_dflash2.artifact_sha256` inside the target's `model.miv.conversion.json`.
+> 5. **Note for Heretic users**: Modifying an existing `MIVFP4e` package in place preserves its original $R_1$, so the originally paired draft can still be reused. If you run Heretic on BF16 weights and re-quantize a fresh `MIVFP4e` package, always re-convert your draft using the **new** target directory's `miv_rotation_basis.safetensors`.
+> 6. **Qwen4 `Flash-Next` vs `Qwen4-35B-A3B` DFlash2 note**: Enabling `--spec-backend dflash2` automatically skips loading the embedded `ModelComponent::mtp` and shared MTP KV pool (saving `15.7 GiB` UMA on `Qwen3.8-Flash-Next` and `37–49.6 GiB` on `Qwen4-35B-A3B`), and automatically routes feature taps to each draft's upstream training contract (`incoai` 4-stream HC mean vs `RadixArk`/SpecForge `L_i+1` post-PLE norm).
+
 ---
 
 ## 3. Clean-Mac Release Bundle
@@ -120,7 +151,7 @@ Produces `dist/ninfer-metal-miv-v0.05-macos27-arm64.tar.gz` (plus `.sha256`, `pr
 
 ## 4. Run Standalone with `serve/` (`ninfer-metal-serve`)
 
-`ninfer-metal-serve` links `libomlx_m5_core_runtime.a` directly, serves OpenAI HTTP/SSE endpoints alongside an embedded offline web console at `/`, and hosts both in-process `miv` models and external Path B SPI v2 microkernels on one port.
+`ninfer-metal-serve` links `libomlx_m5_core_runtime.a` directly and embeds the Rust **Shepherd Model Gateway (`smg`, formerly SGLang Model Gateway)** for production HTTP/SSE serving, OpenAI & Anthropic protocol translation, 9-harness agent compatibility (Claude Code, Codex, OpenCode, etc.), unified L3 canonical tool-turn `PostDecode` caching, an embedded offline web console at `/`, and simultaneous hosting of in-process `miv` and external Path B SPI v2 microkernels on one port. *(The legacy pure C++ `cpp-httplib` server is archived unlinked under `serve/legacy/` for reference.)*
 
 ### 1-Click Launch
 

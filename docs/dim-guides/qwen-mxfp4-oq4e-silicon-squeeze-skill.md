@@ -11,7 +11,10 @@ description: >-
   4 层 0 B AGX 寄存器溢出 CI 审计体系。当编写、调优、重构或审计 Apple10+ Metal 4 微内核时启用本技能。
 ---
 
-# Apple M5+（`MTLGPUFamilyApple10+`）微内核编写与硅片极限压榨 Skill（v2.0）
+# Apple M5+（`MTLGPUFamilyApple10+`）微内核编写与硅片极限压榨 Skill（v2.0 · 历史细分参考）
+
+> [!IMPORTANT]
+> **已升级至跨 Agent 统一版本**：最新 `v3.0` 通用跨 Agent 压榨 Skill（融合 `Qwen4` QSA/HC/PLE、`MIVFP4e`、几何物理隔离、18 条 Apple10 物理铁律，且支持 **Antigravity、Claude Code、Codex 及任意 Agent** 自动发现）已迁移至 **[`skills/m5-silicon-squeeze/SKILL.md`](../../skills/m5-silicon-squeeze/SKILL.md)**（并平行挂载于 `.agents/skills/`、`.claude/skills/`、`.codex/skills/`）；统一硬件法则总纲见 **[`docs/silicon-guides/m5-series-optimization-playbook.md`](../silicon-guides/m5-series-optimization-playbook.md)**。本文保留 Phase 1–3.1 的细分微内核调优示例作历史参考。
 
 本技能严格面向搭载**硬件 NAX 矩阵张量单元**（与可选 **Dual-ANE**）的 **Apple M5 系列及后续世代 Apple Silicon（`M5 / M5 Pro / M5 Max / M5 Ultra`，`MTLGPUFamilyApple10+`）**，适用于 `ninfer-metal`（`miv/` 主线 + `packer/` + `encoder/` + `serve/` + `miv-app/` + `omlx-extend/`）的 Path A 主线微内核与 Path B 独立 Sidecar 开发。
 
