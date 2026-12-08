@@ -51,8 +51,213 @@
 #include "omlx_m5/qwen_forward.h"
 #include "omlx_m5/target_verify_gpu.h"
 #include "native_request_controls.h"
+#include "omlx_m5/request_stats_json.h"
 #include "omlx_m5/topology_profile.h"
 #include "omlx_m5/uma_memory_arbiter.h"
+
+#include <atomic>
+#include <iomanip>
+#include <mach/mach_time.h>
+#include <sstream>
+
+namespace omlx::m5::phase_timing {
+
+// Decode-thread phases (AR step / DFlash2 round) followed by serve push-thread
+// phases. Names are exported verbatim as the Prometheus `phase` label.
+enum Phase : std::size_t {
+  ar_interval,     // advance() entry -> next advance() entry (AR decode)
+  ar_sched_gap,    // advance() exit -> next advance() entry (engine loop)
+  ar_pre,          // advance() entry -> advance_ar() entry
+  ar_publish,      // publish_token (stop check + emit/push_event)
+  ar_encode,       // enqueue_ar_step host (param patch + ICB commit)
+  ar_finish_wait,  // finish_ar_step call -> host wake
+  ar_readback,     // host wake -> finish_ar_step return (token readback)
+  ar_sync_run,     // non-pipelined program().run (whole call)
+  ar_post,         // record_ar_step/on_decode_settled/controller/stats
+  ar_post_outer,   // advance_ar() return -> advance() exit
+  ar_gpu,          // GPUStart -> GPUEnd
+  ar_queue,        // commit -> GPUStart
+  ar_wake,         // GPUEnd -> host wake
+  ar_gpu_idle,     // previous step GPUEnd -> this step GPUStart
+  sp_interval,     // advance() entry -> next advance() entry (DFlash2 round)
+  sp_sched_gap,    // advance() exit -> next advance() entry
+  sp_pre,          // advance() entry -> advance_dflash() entry
+  sp_controller,   // spec query + controller K selection
+  sp_prepare_draft,  // draft frontier/epoch sync
+  sp_draft_host,   // draft propose host wall
+  sp_draft_gpu,
+  sp_draft_queue,
+  sp_draft_wake,
+  sp_flush_commit,   // wait for previous round's async commit
+  sp_verify_host,    // verify (+ pipelined select enqueue) host wall
+  sp_verify_gpu,
+  sp_verify_queue,
+  sp_verify_wake,
+  sp_select,         // acceptance / selector host wall
+  sp_select_gpu,
+  sp_commit,         // KV/GDN commit_prefix (sync or async enqueue)
+  sp_commit_gpu,
+  sp_bookkeep,       // commit end -> publish start
+  sp_publish,
+  sp_post_outer,     // advance_dflash() return -> advance() exit
+  sp_verify_to_draft,  // verify end (round N) -> draft begin (round N+1)
+  br_wait,           // push thread blocked in next_event_for
+  br_handoff,        // decode-thread emit -> push thread wake
+  br_detok,          // token bytes decode
+  br_callback,       // gateway on_event callback
+  kCount
+};
+
+constexpr std::array<const char *, kCount> kNames{
+    "ar_interval", "ar_sched_gap", "ar_pre", "ar_publish", "ar_encode",
+    "ar_finish_wait", "ar_readback", "ar_sync_run", "ar_post",
+    "ar_post_outer", "ar_gpu", "ar_queue", "ar_wake", "ar_gpu_idle",
+    "sp_interval", "sp_sched_gap", "sp_pre", "sp_controller",
+    "sp_prepare_draft", "sp_draft_host", "sp_draft_gpu", "sp_draft_queue",
+    "sp_draft_wake", "sp_flush_commit", "sp_verify_host", "sp_verify_gpu",
+    "sp_verify_queue", "sp_verify_wake", "sp_select", "sp_select_gpu",
+    "sp_commit", "sp_commit_gpu", "sp_bookkeep", "sp_publish",
+    "sp_post_outer", "sp_verify_to_draft", "br_wait", "br_handoff",
+    "br_detok", "br_callback"};
+
+constexpr std::array<double, 13> kBucketsUs{5,    10,   20,   50,    100,
+                                            200,  500,  1000, 2000,  5000,
+                                            10000, 20000, 50000};
+
+struct Histogram {
+  std::atomic<std::uint64_t> count{0};
+  std::atomic<std::uint64_t> sum_ns{0};
+  std::array<std::atomic<std::uint64_t>, kBucketsUs.size()> buckets{};
+};
+
+std::array<Histogram, kCount> &histograms() {
+  static std::array<Histogram, kCount> h;
+  return h;
+}
+
+std::atomic<double> g_last_emit_us{0.0};
+
+bool enabled() noexcept {
+  static const bool on = [] {
+    const char *v = std::getenv("OMLX_M5_PHASE_TIMING");
+    return v != nullptr && std::string_view(v) == "1";
+  }();
+  return on;
+}
+
+double now_us() noexcept {
+  static const double scale = [] {
+    mach_timebase_info_data_t tb{};
+    mach_timebase_info(&tb);
+    return double(tb.numer) / double(tb.denom) * 1e-3;
+  }();
+  return double(mach_absolute_time()) * scale;
+}
+
+void record(Phase phase, double us) noexcept {
+  if (!(us >= 0.0) || !std::isfinite(us))
+    return;
+  auto &h = histograms()[phase];
+  h.count.fetch_add(1, std::memory_order_relaxed);
+  h.sum_ns.fetch_add(std::uint64_t(us * 1000.0), std::memory_order_relaxed);
+  for (std::size_t i = 0; i < kBucketsUs.size(); ++i) {
+    if (us <= kBucketsUs[i]) {
+      h.buckets[i].fetch_add(1, std::memory_order_relaxed);
+      break;
+    }
+  }
+}
+
+void record_bridge(BridgePhase phase, double us) noexcept {
+  if (!enabled())
+    return;
+  record(Phase(std::size_t(br_wait) + std::size_t(phase)), us);
+}
+
+double last_emit_us() noexcept {
+  return g_last_emit_us.load(std::memory_order_relaxed);
+}
+
+void note_emit() noexcept {
+  g_last_emit_us.store(now_us(), std::memory_order_relaxed);
+}
+
+std::string prometheus_text() {
+  if (!enabled())
+    return {};
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << "# HELP ninfer_metal_phase_us Decode phase timing in microseconds "
+         "(OMLX_M5_PHASE_TIMING=1).\n"
+      << "# TYPE ninfer_metal_phase_us histogram\n";
+  for (std::size_t p = 0; p < kCount; ++p) {
+    const auto &h = histograms()[p];
+    const auto n = h.count.load(std::memory_order_relaxed);
+    if (n == 0)
+      continue;
+    std::uint64_t cumulative = 0;
+    for (std::size_t i = 0; i < kBucketsUs.size(); ++i) {
+      cumulative += h.buckets[i].load(std::memory_order_relaxed);
+      out << "ninfer_metal_phase_us_bucket{phase=\"" << kNames[p] << "\",le=\""
+          << kBucketsUs[i] << "\"} " << cumulative << "\n";
+    }
+    out << "ninfer_metal_phase_us_bucket{phase=\"" << kNames[p]
+        << "\",le=\"+Inf\"} " << n << "\n"
+        << "ninfer_metal_phase_us_sum{phase=\"" << kNames[p] << "\"} "
+        << std::fixed << std::setprecision(3)
+        << double(h.sum_ns.load(std::memory_order_relaxed)) / 1000.0
+        << std::defaultfloat << "\n"
+        << "ninfer_metal_phase_us_count{phase=\"" << kNames[p] << "\"} " << n
+        << "\n";
+  }
+  return out.str();
+}
+
+// Per-request accumulation owned by one NativeTask (decode thread only).
+struct RequestLedger {
+  std::array<std::uint64_t, kCount> n{};
+  std::array<double, kCount> sum_us{};
+  std::array<std::uint64_t, 8> k_hist{};
+  std::array<std::uint64_t, 8> accept_hist{};
+  std::uint64_t gated = 0, probe = 0, ar_async_steps = 0, ar_sync_steps = 0;
+  std::uint64_t published = 0;
+  // AR async-pipeline eligibility sampled at the first AR step (bitmask):
+  // 1 single occupied slot, 2 no PLD, 4 no seeded parity path, 8 no control
+  // intervention, 16 QwenForward::can_pipeline_ar, 32 sampled.
+  std::uint32_t solo_async_flags = 0;
+  double first_publish_us = 0.0, last_publish_us = 0.0;
+  double last_adv_exit_us = 0.0, last_adv_entry_us = 0.0;
+  double prev_gpu_end_s = 0.0, last_verify_end_us = 0.0;
+  bool last_was_ar = false, last_was_spec = false;
+
+  void add(Phase phase, double us) noexcept {
+    if (!(us >= 0.0) || !std::isfinite(us))
+      return;
+    ++n[phase];
+    sum_us[phase] += us;
+    record(phase, us);
+  }
+  // Splits a submission into commit->GPUStart, GPUStart->GPUEnd, GPUEnd->wake.
+  void add_gpu(Phase queue, Phase gpu, Phase wake, const GpuTiming &t) noexcept {
+    if (t.gpu_start_s > 0.0 && t.gpu_end_s >= t.gpu_start_s) {
+      if (t.host_commit_s > 0.0)
+        add(queue, (t.gpu_start_s - t.host_commit_s) * 1e6);
+      add(gpu, (t.gpu_end_s - t.gpu_start_s) * 1e6);
+      if (t.host_wake_s > 0.0)
+        add(wake, (t.host_wake_s - t.gpu_end_s) * 1e6);
+    } else if (t.gpu_ms > 0.0) {
+      add(gpu, t.gpu_ms * 1000.0);
+    }
+  }
+  void note_publish(double t_us) noexcept {
+    if (published == 0)
+      first_publish_us = t_us;
+    last_publish_us = t_us;
+    ++published;
+  }
+};
+
+} // namespace omlx::m5::phase_timing
 
 namespace omlx::m5::detail {
 using U32 = std::uint32_t;
@@ -4464,6 +4669,12 @@ public:
   }
 
   ~NativeTask() override {
+    if (phase_timing::enabled() && pt_.published > 0) {
+      try {
+        emit_phase_receipt();
+      } catch (...) {
+      }
+    }
     const bool unwinding = std::uncaught_exceptions() > 0;
     const bool hard_aborted = is_hard_aborted();
     try {
@@ -5012,7 +5223,11 @@ public:
                    std::chrono::duration<double, std::milli>(now).count());
     }
     const bool was_in_thinking = controls_ && controls_->in_thinking();
+    if (phase_timing::enabled())
+      phase_timing::note_emit();
     const bool continued = publisher_.push(token);
+    if (phase_timing::enabled())
+      pt_.note_publish(phase_timing::now_us());
     if (controls_ && continued)
       controls_->accept(token);
     if (continued) {
@@ -7669,8 +7884,14 @@ public:
       }
     }
     const auto dec_begin = RoundCostRecorder::Clock::now();
+    if (phase_timing::enabled()) {
+      pt_dec_begin_us_ = phase_timing::now_us();
+      pt_step_kind_ = draft() ? 2U : (mtp_active() ? 0U : 1U);
+    }
     auto out = draft() ? advance_dflash()
                        : (mtp_active() ? advance_mtp() : advance_ar());
+    if (phase_timing::enabled())
+      pt_dec_end_us_ = phase_timing::now_us();
     const double dec_wall = RoundCostRecorder::milliseconds(dec_begin);
     dec_lease.record_gpu_ms(dec_wall);
     if (out.has_value() && out->kind == EventKind::finished) {
@@ -7684,6 +7905,8 @@ public:
   }
 
   std::optional<ExecutionResult> advance() override {
+    const double pt_entry_us =
+        phase_timing::enabled() ? phase_timing::now_us() : 0.0;
     const auto hint = owner_.snapshot_scheduler_hint();
     const bool ext_contended =
         owner_.external_gpu_contended.load(std::memory_order_acquire) ||
@@ -7694,7 +7917,80 @@ public:
         ext_contended ? owner_.scheduler.calibrated_contended_budget(
                             request_.priority, rem, hint)
                       : 0U;
-    return advance_contended(cap, ext_contended);
+    if (!phase_timing::enabled())
+      return advance_contended(cap, ext_contended);
+    pt_step_kind_ = 0U;
+    auto out = advance_contended(cap, ext_contended);
+    pt_end_advance(pt_entry_us);
+    return out;
+  }
+
+  // [Stage2A] Closes one advance() call in the phase ledger: per-token/round
+  // interval, engine-loop gap and the pre/post wrappers around the decode body.
+  void pt_end_advance(double entry_us) noexcept {
+    using namespace phase_timing;
+    const double exit_us = now_us();
+    if (pt_step_kind_ == 1U || pt_step_kind_ == 2U) {
+      const bool ar = pt_step_kind_ == 1U;
+      if (ar ? pt_.last_was_ar : pt_.last_was_spec) {
+        pt_.add(ar ? ar_interval : sp_interval, entry_us - pt_.last_adv_entry_us);
+        pt_.add(ar ? ar_sched_gap : sp_sched_gap,
+                entry_us - pt_.last_adv_exit_us);
+      }
+      pt_.add(ar ? ar_pre : sp_pre, pt_dec_begin_us_ - entry_us);
+      pt_.add(ar ? ar_post_outer : sp_post_outer, exit_us - pt_dec_end_us_);
+    }
+    pt_.last_was_ar = pt_step_kind_ == 1U;
+    pt_.last_was_spec = pt_step_kind_ == 2U;
+    pt_.last_adv_entry_us = entry_us;
+    pt_.last_adv_exit_us = exit_us;
+  }
+
+  void emit_phase_receipt() const {
+    using namespace phase_timing;
+    nlohmann::json phases = nlohmann::json::object();
+    for (std::size_t p = 0; p < kCount; ++p) {
+      if (pt_.n[p] == 0)
+        continue;
+      phases[kNames[p]] = {{"n", pt_.n[p]},
+                           {"sum_us", pt_.sum_us[p]},
+                           {"mean_us", pt_.sum_us[p] / double(pt_.n[p])}};
+    }
+    const double span_us = pt_.last_publish_us - pt_.first_publish_us;
+    nlohmann::json receipt = {
+        {"slot", slot_},
+        {"mode", draft() ? "dflash2" : (mtp() ? "mtp" : "ar")},
+        {"prompt_tokens", prompt_.size()},
+        {"produced", produced_},
+        {"max_new_tokens", request_.max_new_tokens},
+        {"temperature", sampling_.temperature},
+        {"top_k", sampling_.top_k},
+        {"top_p", sampling_.top_p},
+        {"rejection_verify", use_dflash_rejection_verify()},
+        {"published", pt_.published},
+        {"first_publish_us", pt_.first_publish_us},
+        {"last_publish_us", pt_.last_publish_us},
+        {"publish_interval_us",
+         pt_.published > 1 ? span_us / double(pt_.published - 1) : 0.0},
+        {"ar_async_steps", pt_.ar_async_steps},
+        {"ar_sync_steps", pt_.ar_sync_steps},
+        {"solo_async_flags", pt_.solo_async_flags},
+        {"k_hist", pt_.k_hist},
+        {"gated", pt_.gated},
+        {"probe", pt_.probe},
+        {"accept_hist", pt_.accept_hist},
+        {"spec_rounds", request_stats_.spec_rounds},
+        {"ar_steps", request_stats_.ar_steps},
+        {"draft_proposed", request_stats_.draft_proposed},
+        {"draft_accepted", request_stats_.draft_accepted},
+        {"draft_committed", request_stats_.draft_committed},
+        {"draft_positions", request_stats_.draft_positions},
+        {"first_draft_positions", request_stats_.first_draft_positions},
+        {"thinking_draft_positions", request_stats_.thinking_draft_positions},
+        {"fallback_reason", request_stats_.fallback_reason},
+        {"phases", std::move(phases)},
+    };
+    std::fprintf(stderr, "miv phase_receipt %s\n", receipt.dump().c_str());
   }
 
   std::optional<RequestStats> request_stats() const override {
@@ -7862,6 +8158,8 @@ private:
     auto ic = std::move(*in_flight_commit_);
     in_flight_commit_.reset();
     auto done = owner_.context.wait_submission(std::move(ic.pending));
+    if (phase_timing::enabled())
+      pt_.add(phase_timing::sp_commit_gpu, done.timing.gpu_ms * 1000.0);
     if (done.timing.gpu_ms > 0.0) {
       last_commit_gpu_ms_ = done.timing.gpu_ms;
     }
@@ -8431,10 +8729,14 @@ private:
 
   std::optional<ExecutionResult> advance_ar() {
     const auto token = std::int32_t(step_.token);
+    const bool pt_on = phase_timing::enabled();
+    const double pt_pub0 = pt_on ? phase_timing::now_us() : 0.0;
     if (!publish_token(token)) {
       drain_in_flight_ar();
       return ExecutionResult{.finish_reason = "stop"};
     }
+    if (pt_on)
+      pt_.add(phase_timing::ar_publish, phase_timing::now_us() - pt_pub0);
     ++produced_;
     if (produced_ == std::uint32_t(request_.max_new_tokens)) {
       drain_in_flight_ar();
@@ -8464,8 +8766,27 @@ private:
         !use_verify_parity_t1() &&
         (!controls_ || !controls_->needs_intervention_within(2U)) &&
         program().can_pipeline_ar(sampling_);
+    if (pt_on && pt_.solo_async_flags == 0U) {
+      pt_.solo_async_flags =
+          32U | (owner_.active_occupied_count() == 1U ? 1U : 0U) |
+          (!pld_active ? 2U : 0U) | (!use_verify_parity_t1() ? 4U : 0U) |
+          ((!controls_ || !controls_->needs_intervention_within(2U)) ? 8U
+                                                                     : 0U) |
+          (program().can_pipeline_ar(sampling_) ? 16U : 0U);
+    }
     const auto max_ctx = std::uint32_t(backend_.options_.max_context);
     std::uint32_t settled_tok = std::uint32_t(token);
+    // [Stage2A] phase timing: host encode, blocked wait, readback, sync run.
+    const auto pt_enqueue = [&](bool seed_first, std::uint32_t first_token) {
+      const double t0 = pt_on ? phase_timing::now_us() : 0.0;
+      auto step = with_page_pressure([&] {
+        return program().enqueue_ar_step(sampling_, seed_first, first_token);
+      });
+      if (pt_on)
+        pt_.add(phase_timing::ar_encode, phase_timing::now_us() - t0);
+      return step;
+    };
+    double pt_fin0 = 0.0;
     if (in_flight_ar_.has_value()) {
       settled_tok = in_flight_ar_token_;
       const bool kv_eviction_due = kv_accel_eviction_due();
@@ -8473,9 +8794,9 @@ private:
       if (solo_async && !kv_eviction_due &&
           produced_ + 1U < std::uint32_t(request_.max_new_tokens) &&
           program().ar_virtual_position() < max_ctx) {
-        next_ar = with_page_pressure(
-            [&] { return program().enqueue_ar_step(sampling_, false, 0U); });
+        next_ar = pt_enqueue(false, 0U);
       }
+      pt_fin0 = pt_on ? phase_timing::now_us() : 0.0;
       step_ = program().finish_ar_step(std::move(*in_flight_ar_));
       in_flight_ar_ = std::move(next_ar);
       in_flight_ar_token_ = in_flight_ar_.has_value() ? step_.token : 0U;
@@ -8483,26 +8804,50 @@ private:
       if (kv_accel_eviction_due()) {
         maybe_run_kv_accel_boundary(KvEvictionBoundary::VerifyCommit);
       }
-      auto first_ar = with_page_pressure([&] {
-        return program().enqueue_ar_step(sampling_, true, std::uint32_t(token));
-      });
+      auto first_ar = pt_enqueue(true, std::uint32_t(token));
       std::optional<QwenAsyncArStep> second_ar;
       if (!kv_accel_eviction_due() &&
           produced_ + 1U < std::uint32_t(request_.max_new_tokens) &&
           program().ar_virtual_position() < max_ctx) {
-        second_ar = with_page_pressure(
-            [&] { return program().enqueue_ar_step(sampling_, false, 0U); });
+        second_ar = pt_enqueue(false, 0U);
       }
+      pt_fin0 = pt_on ? phase_timing::now_us() : 0.0;
       step_ = program().finish_ar_step(std::move(first_ar));
       in_flight_ar_ = std::move(second_ar);
       in_flight_ar_token_ = in_flight_ar_.has_value() ? step_.token : 0U;
     } else {
       const std::array<std::uint32_t, 1> input{std::uint32_t(token)};
+      const double t0 = pt_on ? phase_timing::now_us() : 0.0;
       step_ = with_page_pressure([&] {
         return program().run(input, sampling_, false, true, false,
                              use_verify_parity_t1());
       });
+      if (pt_on) {
+        pt_.add(phase_timing::ar_sync_run, phase_timing::now_us() - t0);
+        ++pt_.ar_sync_steps;
+      }
       apply_controlled_sample(step_);
+    }
+    const double pt_post0 = pt_on ? phase_timing::now_us() : 0.0;
+    if (pt_on) {
+      const auto &t = step_.submission.timing;
+      if (pt_fin0 > 0.0) {
+        ++pt_.ar_async_steps;
+        const double wake_us = t.host_wake_s * 1e6;
+        if (t.host_wake_s > 0.0 && wake_us >= pt_fin0) {
+          pt_.add(phase_timing::ar_finish_wait, wake_us - pt_fin0);
+          pt_.add(phase_timing::ar_readback, pt_post0 - wake_us);
+        } else {
+          pt_.add(phase_timing::ar_finish_wait, pt_post0 - pt_fin0);
+        }
+      }
+      pt_.add_gpu(phase_timing::ar_queue, phase_timing::ar_gpu,
+                  phase_timing::ar_wake, t);
+      if (pt_.prev_gpu_end_s > 0.0 && t.gpu_start_s >= pt_.prev_gpu_end_s)
+        pt_.add(phase_timing::ar_gpu_idle,
+                (t.gpu_start_s - pt_.prev_gpu_end_s) * 1e6);
+      if (t.gpu_end_s > 0.0)
+        pt_.prev_gpu_end_s = t.gpu_end_s;
     }
     record_ar_step();
     const std::array<std::uint32_t, 1> settled_arr{settled_tok};
@@ -8525,6 +8870,8 @@ private:
       ++stats.ar_gpu_timed_steps;
       stats.ar_decode_gpu_ms += step_.submission.timing.gpu_ms;
     }
+    if (pt_on)
+      pt_.add(phase_timing::ar_post, phase_timing::now_us() - pt_post0);
     return std::nullopt;
   }
 
@@ -8548,6 +8895,7 @@ private:
 
   std::optional<ExecutionResult> advance_dflash() {
     if (produced_ == 0) {
+      pt_step_kind_ = 0U;
       anchor_ = step_.token;
       if (!publish_token(std::int32_t(anchor_)))
         return ExecutionResult{.finish_reason = "stop"};
@@ -8569,12 +8917,20 @@ private:
         return pld_out;
       }
     }
+    const bool pt_on = phase_timing::enabled();
+    const double pt_ctl0 = pt_on ? phase_timing::now_us() : 0.0;
     const auto spec_query = make_spec_query();
     const auto decision =
         use_verify_parity_t1()
             ? SpecSlotDecision{.k = spec_query.max_k}
             : owner_.spec_controller.select_single_depth(spec_query);
     const auto k = decision.k;
+    if (pt_on) {
+      pt_.add(phase_timing::sp_controller, phase_timing::now_us() - pt_ctl0);
+      ++pt_.k_hist[std::min<std::uint32_t>(k, 7U)];
+      pt_.gated += decision.gated;
+      pt_.probe += decision.probe;
+    }
     if (decision.gated && k == 0)
       note_fallback("adaptive_gate");
     if (decision.gated || decision.probe) {
@@ -8591,18 +8947,36 @@ private:
       const bool cpu_sel =
           owner_.context.capabilities().profile.probe.apple_gpu_family < 9;
       const bool tokens_only = dflash_tokens_only();
+      const double pt_prep0 = pt_on ? phase_timing::now_us() : 0.0;
       prepare_draft_target();
+      const double pt_draft0 = pt_on ? phase_timing::now_us() : 0.0;
+      if (pt_on) {
+        pt_.add(phase_timing::sp_prepare_draft, pt_draft0 - pt_prep0);
+        if (pt_.last_verify_end_us > 0.0)
+          pt_.add(phase_timing::sp_verify_to_draft,
+                  pt_draft0 - pt_.last_verify_end_us);
+      }
       proposal = cost.measure(RoundCostRecorder::draft, [&] {
         return invoke_draft_propose(
             *draft(), anchor_, program().position(), k,
             draft_coupling_key(), true, false, cpu_sel, tokens_only);
       });
+      const double pt_flush0 = pt_on ? phase_timing::now_us() : 0.0;
       flush_in_flight_commit();
+      if (pt_on) {
+        pt_.add(phase_timing::sp_draft_host, pt_flush0 - pt_draft0);
+        pt_.add_gpu(phase_timing::sp_draft_queue, phase_timing::sp_draft_gpu,
+                    phase_timing::sp_draft_wake, proposal.submission.timing);
+        pt_.add(phase_timing::sp_flush_commit,
+                phase_timing::now_us() - pt_flush0);
+      }
     }
     std::vector<std::uint32_t> input{anchor_};
     input.insert(input.end(), proposal.selection.tokens.begin(),
                  proposal.selection.tokens.end());
     TargetGpuVerifyDecision preselected{};
+    const double pt_ver0 = pt_on ? phase_timing::now_us() : 0.0;
+    const double pt_sel_ms0 = cost.phase_ms(RoundCostRecorder::sampling);
     const bool pipelined_vs = try_pipelined_verify_and_select(
         program(), input, proposal.selection.steps, cost, preselected);
     record_spec_step(k, spec_query.max_k);
@@ -8612,7 +8986,19 @@ private:
             [&] { return program().verify(input, sampling_); });
       });
     }
+    const double pt_ver1 = pt_on ? phase_timing::now_us() : 0.0;
     flush_in_flight_commit();
+    if (pt_on) {
+      const double sel_in_verify_us =
+          (cost.phase_ms(RoundCostRecorder::sampling) - pt_sel_ms0) * 1000.0;
+      pt_.add(phase_timing::sp_verify_host,
+              pt_ver1 - pt_ver0 - sel_in_verify_us);
+      if (sel_in_verify_us > 0.0)
+        pt_.add(phase_timing::sp_select, sel_in_verify_us);
+      pt_.add_gpu(phase_timing::sp_verify_queue, phase_timing::sp_verify_gpu,
+                  phase_timing::sp_verify_wake, step_.submission.timing);
+      pt_.add(phase_timing::sp_flush_commit, phase_timing::now_us() - pt_ver1);
+    }
     {
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
@@ -8647,6 +9033,9 @@ private:
     if (pipelined_vs) {
       verified = std::move(preselected.verification);
       selector_timed = preselected.submission.timing.gpu_ms > 0;
+      if (pt_on)
+        pt_.add(phase_timing::sp_select_gpu,
+                preselected.submission.timing.gpu_ms * 1000.0);
       std::scoped_lock lock(backend_.stats_mutex_);
       backend_.backend_stats_.spec_host_read_bytes +=
           preselected.host_read_bytes;
@@ -8659,6 +9048,9 @@ private:
           auto selected = verifier()->select(proposal.selection.steps, sampling_,
                                              program().position());
           verified = std::move(selected.verification);
+          if (pt_on)
+            pt_.add(phase_timing::sp_select_gpu,
+                    selected.submission.timing.gpu_ms * 1000.0);
           std::scoped_lock lock(backend_.stats_mutex_);
           backend_.backend_stats_.spec_host_read_bytes +=
               selected.host_read_bytes;
@@ -8673,7 +9065,13 @@ private:
         throw;
       }
       cost.add_select(RoundCostRecorder::milliseconds(sample_begin));
+      if (pt_on)
+        pt_.add(phase_timing::sp_select,
+                RoundCostRecorder::milliseconds(sample_begin) * 1000.0);
     }
+    if (pt_on)
+      pt_.last_verify_end_us = phase_timing::now_us();
+    const double pt_commit_ms0 = cost.phase_ms(RoundCostRecorder::replay);
     const auto count = publisher_.preview_count(verified.licensed_outputs);
     if (is_hard_aborted()) {
       program().abort_verify();
@@ -8740,7 +9138,17 @@ private:
       stats.spec_accepted_tokens += acc_n;
       ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
       stats.spec_commit_gpu_ms += commit.timing.gpu_ms;
+      if (pt_on)
+        pt_.add(phase_timing::sp_commit_gpu, commit.timing.gpu_ms * 1000.0);
     }
+    if (pt_on) {
+      ++pt_.accept_hist[std::min<std::size_t>(
+          std::min(count, std::size_t(verified.accepted_proposals)), 7U)];
+      pt_.add(phase_timing::sp_commit,
+              (cost.phase_ms(RoundCostRecorder::replay) - pt_commit_ms0) *
+                  1000.0);
+    }
+    const double pt_book0 = pt_on ? phase_timing::now_us() : 0.0;
     record_dflash_commit(proposal, verified, count, std::uint32_t(input.size()),
                          async_commit_icb != nullptr, cost);
     on_decode_settled(std::span<const std::uint32_t>(input).first(count),
@@ -8764,6 +9172,9 @@ private:
     if (is_soft_stopped()) {
       return handle_soft_stop();
     }
+    const double pt_pub0 = pt_on ? phase_timing::now_us() : 0.0;
+    if (pt_on)
+      pt_.add(phase_timing::sp_bookkeep, pt_pub0 - pt_book0);
     const bool stopped = cost.measure(RoundCostRecorder::publish, [&] {
       for (std::size_t i = 0; i < count; ++i)
         if (!publish_token(verified.licensed_outputs[i]))
@@ -8772,6 +9183,8 @@ private:
         publisher_.finish();
       return false;
     });
+    if (pt_on)
+      pt_.add(phase_timing::sp_publish, phase_timing::now_us() - pt_pub0);
     cost.finish(std::uint32_t(count));
     if (stopped) {
       flush_in_flight_commit();
@@ -9278,6 +9691,10 @@ private:
   DFlash2DraftResult pending_proposal_;
   std::unique_ptr<RoundCostRecorder> pending_cost_;
   RequestStats request_stats_;
+  // [Stage2A] OMLX_M5_PHASE_TIMING=1 ledger (untouched when disabled).
+  phase_timing::RequestLedger pt_;
+  double pt_dec_begin_us_ = 0.0, pt_dec_end_us_ = 0.0;
+  std::uint32_t pt_step_kind_ = 0U; // 0 other, 1 AR decode, 2 DFlash2 round
   std::size_t offset_ = 0, matched_tokens_ = 0, prefix_created_tokens_ = 0,
               pinned_zone_tokens_ = 0;
   std::uint64_t prefill_tokens_computed_ = 0;

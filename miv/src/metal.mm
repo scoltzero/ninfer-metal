@@ -13,6 +13,7 @@
 #include <cstring>
 #include <dispatch/dispatch.h>
 #include <exception>
+#include <mach/mach_time.h>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -1711,6 +1712,16 @@ struct SubmittedWorkResult {
   std::uint64_t event_value = 0;
 };
 
+// Host clock in seconds on the GPUStartTime/GPUEndTime base.
+double host_clock_s() noexcept {
+  static const double scale = [] {
+    mach_timebase_info_data_t tb{};
+    mach_timebase_info(&tb);
+    return double(tb.numer) / double(tb.denom) * 1e-9;
+  }();
+  return double(mach_absolute_time()) * scale;
+}
+
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
 struct Metal4AsyncFeedbackState {
   dispatch_semaphore_t completed = dispatch_semaphore_create(0);
@@ -1805,6 +1816,7 @@ SubmittedWorkResult submit_metal4_work(
   const std::uint64_t event_value =
       signal_shared_event ? (state.next_event_value.fetch_add(1) + 1) : 0;
   const auto start = std::chrono::steady_clock::now();
+  const double commit_s = host_clock_s();
   const id<MTL4CommandBuffer> command_buffers[] = {command_buffer};
   [state.metal4_queue commit:command_buffers count:1 options:commit_options];
   alloc_guard.active = false;
@@ -1821,6 +1833,7 @@ SubmittedWorkResult submit_metal4_work(
     }
     throw std::runtime_error(std::string(timeout_error_msg));
   }
+  const double wake_s = host_clock_s();
   const auto wall_ms = std::chrono::duration<double, std::milli>(
                            std::chrono::steady_clock::now() - start)
                            .count();
@@ -1836,7 +1849,12 @@ SubmittedWorkResult submit_metal4_work(
   const double gpu_ms = fb_state->gpu_end > fb_state->gpu_start
                             ? (fb_state->gpu_end - fb_state->gpu_start) * 1000.0
                             : 0.0;
-  return {.timing = {.wall_ms = wall_ms, .gpu_ms = gpu_ms},
+  return {.timing = {.wall_ms = wall_ms,
+                     .gpu_ms = gpu_ms,
+                     .host_commit_s = commit_s,
+                     .gpu_start_s = fb_state->gpu_start,
+                     .gpu_end_s = fb_state->gpu_end,
+                     .host_wake_s = wake_s},
           .event_value = event_value};
 }
 #endif
@@ -1861,14 +1879,17 @@ SubmittedWorkResult submit_classic_work(
 
   std::uint64_t event_value = 0;
   std::chrono::steady_clock::time_point start;
+  double commit_s = 0.0;
   {
     std::scoped_lock submission_lock(state.submission_mutex);
     event_value = state.next_event_value.fetch_add(1) + 1;
     [command_buffer encodeSignalEvent:state.shared_event value:event_value];
     start = std::chrono::steady_clock::now();
+    commit_s = host_clock_s();
     [command_buffer commit];
   }
   [command_buffer waitUntilCompleted];
+  const double wake_s = host_clock_s();
   const auto wall_ms = std::chrono::duration<double, std::milli>(
                            std::chrono::steady_clock::now() - start)
                            .count();
@@ -1884,7 +1905,12 @@ SubmittedWorkResult submit_classic_work(
       command_buffer.GPUEndTime > command_buffer.GPUStartTime
           ? (command_buffer.GPUEndTime - command_buffer.GPUStartTime) * 1000.0
           : 0.0;
-  return {.timing = {.wall_ms = wall_ms, .gpu_ms = gpu_ms},
+  return {.timing = {.wall_ms = wall_ms,
+                     .gpu_ms = gpu_ms,
+                     .host_commit_s = commit_s,
+                     .gpu_start_s = command_buffer.GPUStartTime,
+                     .gpu_end_s = command_buffer.GPUEndTime,
+                     .host_wake_s = wake_s},
           .event_value = event_value};
 }
 
@@ -2507,6 +2533,7 @@ struct MetalPendingSubmission::Impl {
   std::uint64_t event_value = 0;
   std::uint64_t dispatch_count = 0;
   std::chrono::steady_clock::time_point start{};
+  double commit_s = 0.0;
   id<MTLCommandBuffer> classic_cb = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
   std::shared_ptr<Metal4AsyncFeedbackState> metal4_fb;
@@ -2634,6 +2661,7 @@ MetalContext::replay_icb_async(MetalIcbProfile &profile,
         pending->metal4_allocator = allocator;
         pending->metal4_fb = fb_state;
         pending->start = std::chrono::steady_clock::now();
+        pending->commit_s = host_clock_s();
         const id<MTL4CommandBuffer> command_buffers[] = {command_buffer};
         [state.metal4_queue commit:command_buffers
                              count:1
@@ -2670,6 +2698,7 @@ MetalContext::replay_icb_async(MetalIcbProfile &profile,
       [command_buffer encodeSignalEvent:state.shared_event
                                   value:pending->event_value];
       pending->start = std::chrono::steady_clock::now();
+      pending->commit_s = host_clock_s();
       [command_buffer commit];
     }
     pending->classic_cb = command_buffer;
@@ -2697,6 +2726,7 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
               dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0) {
         throw std::runtime_error("Metal 4 async ICB profile replay timed out");
       }
+      const double wake_s = host_clock_s();
       const auto wall_ms = std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - p->start)
                                .count();
@@ -2710,7 +2740,12 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
           p->metal4_fb->gpu_end > p->metal4_fb->gpu_start
               ? (p->metal4_fb->gpu_end - p->metal4_fb->gpu_start) * 1000.0
               : 0.0;
-      timing = {.wall_ms = wall_ms, .gpu_ms = gpu_ms};
+      timing = {.wall_ms = wall_ms,
+                .gpu_ms = gpu_ms,
+                .host_commit_s = p->commit_s,
+                .gpu_start_s = p->metal4_fb->gpu_start,
+                .gpu_end_s = p->metal4_fb->gpu_end,
+                .host_wake_s = wake_s};
     } else {
       throw std::runtime_error("Metal 4 ICB profile requires macOS 26+");
     }
@@ -2718,6 +2753,7 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
 #endif
   {
     [p->classic_cb waitUntilCompleted];
+    const double wake_s = host_clock_s();
     const auto wall_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - p->start)
                              .count();
@@ -2730,7 +2766,12 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
         p->classic_cb.GPUEndTime > p->classic_cb.GPUStartTime
             ? (p->classic_cb.GPUEndTime - p->classic_cb.GPUStartTime) * 1000.0
             : 0.0;
-    timing = {.wall_ms = wall_ms, .gpu_ms = gpu_ms};
+    timing = {.wall_ms = wall_ms,
+              .gpu_ms = gpu_ms,
+              .host_commit_s = p->commit_s,
+              .gpu_start_s = p->classic_cb.GPUStartTime,
+              .gpu_end_s = p->classic_cb.GPUEndTime,
+              .host_wake_s = wake_s};
   }
 
   if (p->profile != nullptr) {

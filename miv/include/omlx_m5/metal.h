@@ -28,6 +28,13 @@ struct MetalCapabilities {
 struct GpuTiming {
   double wall_ms = 0.0;
   double gpu_ms = 0.0;
+  // Absolute host-clock seconds (mach_absolute_time base, same base as
+  // MTLCommandBuffer GPUStartTime/GPUEndTime): commit, GPU start/end, and the
+  // host wake after completion. 0 when unavailable.
+  double host_commit_s = 0.0;
+  double gpu_start_s = 0.0;
+  double gpu_end_s = 0.0;
+  double host_wake_s = 0.0;
 };
 
 struct MetalContextOptions {

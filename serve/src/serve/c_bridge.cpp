@@ -1,5 +1,6 @@
 #include "serve/c_bridge.h"
 
+#include "omlx_m5/request_stats_json.h"
 #include "omlx_m5/types.h"
 #include "omlx_m5/vocab.h"
 #include "serve/chat_template.h"
@@ -2885,6 +2886,7 @@ int32_t miv_bridge_handle_control_route(
             << "# TYPE ninfer_metal_spec_committed_tokens_total counter\n"
             << "ninfer_metal_spec_committed_tokens_total " << committed_total
             << "\n";
+      extra << omlx::m5::phase_timing::prometheus_text();
       if (!handled->body.empty() && handled->body.back() != '\n') {
         handled->body.push_back('\n');
       }
@@ -4271,6 +4273,8 @@ int32_t miv_stream_start_push(
           }
         }
         TokenEvent ev;
+        const bool pt_on = omlx::m5::phase_timing::enabled();
+        const double pt_wait0 = pt_on ? omlx::m5::phase_timing::now_us() : 0.0;
         const auto st = stream->req_stream.next_event_for(
             std::chrono::milliseconds(is_cancelled ? 5 : 25), ev);
         if (st == RequestStream::PollStatus::Timeout) {
@@ -4278,6 +4282,17 @@ int32_t miv_stream_start_push(
         }
         if (st == RequestStream::PollStatus::Closed) {
           break;
+        }
+        double pt_t = 0.0;
+        if (pt_on) {
+          using omlx::m5::phase_timing::BridgePhase;
+          pt_t = omlx::m5::phase_timing::now_us();
+          omlx::m5::phase_timing::record_bridge(BridgePhase::wait,
+                                                pt_t - pt_wait0);
+          const double emit_us = omlx::m5::phase_timing::last_emit_us();
+          if (!ev.tokens.empty() && emit_us > 0.0 && emit_us <= pt_t)
+            omlx::m5::phase_timing::record_bridge(BridgePhase::handoff,
+                                                  pt_t - emit_us);
         }
         if (ev.kind == EventKind::aborted &&
             stream->soft_stopped.load(std::memory_order_acquire)) {
@@ -4294,6 +4309,12 @@ int32_t miv_stream_start_push(
             decoded_buf.append(
                 safe_decode_token_bytes(*stream->model->tokenizer, tok));
           }
+        }
+        if (pt_on) {
+          const double now = omlx::m5::phase_timing::now_us();
+          omlx::m5::phase_timing::record_bridge(
+              omlx::m5::phase_timing::BridgePhase::detok, now - pt_t);
+          pt_t = now;
         }
         MivStreamEventView view{};
         view.request_id = ev.request_id;
@@ -4312,6 +4333,10 @@ int32_t miv_stream_start_push(
           view.stats = convert_request_stats(*ev.request_stats);
         }
         const bool keep_going = on_event(user_ctx, &view);
+        if (pt_on)
+          omlx::m5::phase_timing::record_bridge(
+              omlx::m5::phase_timing::BridgePhase::callback,
+              omlx::m5::phase_timing::now_us() - pt_t);
         const bool is_terminal =
             (ev.kind == EventKind::finished || ev.kind == EventKind::aborted ||
              ev.kind == EventKind::failed);
