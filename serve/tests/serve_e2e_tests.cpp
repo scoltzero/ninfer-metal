@@ -9926,9 +9926,7 @@ void test_rolling_prefix_cache_default_budget_resolution() {
   constexpr std::uint64_t kGiB = 1ULL << 30;
   const std::uint64_t phys_bytes = detect_physical_memory_bytes();
   const double expected_auto_gb =
-      (phys_bytes >= 128ULL * kGiB)
-          ? 16.0
-          : ((phys_bytes >= 64ULL * kGiB) ? 8.0 : 4.0);
+      (phys_bytes >= 128ULL * kGiB) ? 8.0 : 4.0;
   const std::string expected_auto_bytes_str = std::to_string(
       static_cast<std::uint64_t>(expected_auto_gb * static_cast<double>(kGiB)));
 

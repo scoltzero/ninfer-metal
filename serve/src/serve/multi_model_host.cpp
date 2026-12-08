@@ -324,9 +324,6 @@ double default_auto_prefix_cache_gb(
     std::uint64_t physical_memory_bytes = detect_physical_memory_bytes()) noexcept {
   constexpr std::uint64_t kGiB = 1ULL << 30;
   if (physical_memory_bytes >= 128ULL * kGiB) {
-    return 16.0;
-  }
-  if (physical_memory_bytes >= 64ULL * kGiB) {
     return 8.0;
   }
   return 4.0;

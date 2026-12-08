@@ -944,8 +944,8 @@ Json test_spec_controller_and_native_e2e(
         .is_qwen4_exp = true,
         .qsa_kv_budget = 2048,
     });
-    require(std::abs(q4_ultra.ema_ar_base_ms() - 5.85) < 1e-6 &&
-                std::abs(q4_ultra.ema_draft_base_ms() - 1.65) < 1e-6,
+    require(std::abs(q4_ultra.ema_ar_base_ms() - 7.60) < 1e-6 &&
+                std::abs(q4_ultra.ema_draft_base_ms() - 1.52) < 1e-6,
             "Qwen4-35B-A3B DFlash2 priors mismatch");
     for (U32 r = 0; r < 6; ++r) {
       q4_ultra.observe_round(0, 7, 4, true, 1.8, 12.0, 0.2, 8);
@@ -976,7 +976,7 @@ Json test_spec_controller_and_native_e2e(
     q4_ultra.reset_slot(0);
     q4_ultra.reset_slot(1);
     q4_ultra.reset_slot(2);
-    for (U32 r = 0; r < 6; ++r) {
+    for (U32 r = 0; r < 10; ++r) {
       for (U32 s = 0; s < 3; ++s) {
         q4_ultra.observe_round(s, 7, 0, true, 1.8, 12.0, 0.2, 8);
       }

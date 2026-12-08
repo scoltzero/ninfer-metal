@@ -3266,6 +3266,16 @@ if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_qwen_forward_resources
   endif()
   add_test(NAME omlx_m5_qwen4_prefill_opt COMMAND omlx_m5_qwen4_prefill_opt_tests "${_qwen4_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}")
   set_tests_properties(omlx_m5_qwen4_prefill_opt PROPERTIES FIXTURES_REQUIRED qwen4_fixture)
+  add_executable(omlx_m5_decode_feedback_tests tests/decode_feedback_tests.cpp)
+  target_include_directories(omlx_m5_decode_feedback_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+  target_compile_options(omlx_m5_decode_feedback_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_link_libraries(omlx_m5_decode_feedback_tests PRIVATE omlx_m5_runtime)
+  add_dependencies(omlx_m5_decode_feedback_tests omlx_m5_qwen_forward_resources
+    omlx_m5_mivfp4_encoder omlx_m5_qwen_execution_fixture)
+  add_test(NAME omlx_m5_decode_feedback COMMAND $<TARGET_FILE:omlx_m5_decode_feedback_tests>
+    "${_qwen4_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution")
+  set_tests_properties(omlx_m5_decode_feedback PROPERTIES FIXTURES_REQUIRED qwen4_fixture)
 endif()
 
 if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_inspect_materialization)

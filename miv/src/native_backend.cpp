@@ -1165,11 +1165,18 @@ public:
     uma_gauges = std::make_shared<UmaAtomicGauges>();
     uma_callback_gate = std::make_shared<UmaCallbackGate>();
     uma_callback_gate->self = this;
+    const auto strict_cap_it =
+        options.path_overrides.find("prefix_cache_strict_cap");
+    const bool explicit_elastic_opt_in =
+        strict_cap_it != options.path_overrides.end() &&
+        strict_cap_it->second == "0";
+    const bool explicit_strict_cap =
+        strict_cap_it != options.path_overrides.end() &&
+        strict_cap_it->second == "1";
     strict_prefix_cap =
-        (options.uma_arbiter == nullptr &&
-         options.path_overrides.contains("prefix_cache_bytes")) ||
-        (options.path_overrides.contains("prefix_cache_strict_cap") &&
-         options.path_overrides.at("prefix_cache_strict_cap") == "1");
+        explicit_strict_cap ||
+        (!explicit_elastic_opt_in && cache_budget_bytes > 0ULL &&
+         options.path_overrides.contains("prefix_cache_bytes"));
     prefix_cache.set_elastic_headroom_provider(
         [this]() noexcept -> std::uint64_t {
           if (uma_arbiter == nullptr || uma_gauges == nullptr) {
@@ -1321,7 +1328,12 @@ public:
                   default_mtp_draft_tokens)
             : MtpDepthPolicy{.max_draft_tokens = 0U, .fixed_depth = true};
     const std::uint32_t mtp_draft_tokens = mtp_depth_policy.max_draft_tokens;
-    const bool pld_needs_verifier = enable_gpu_verify;
+    // Only enable verify profiles & TargetGpuVerifier for pure-AR Prompt Lookup
+    // when explicit `--prompt-lookup on` is configured; keep `any_speculative`
+    // false under `--spec-backend none` (default `auto` / `off`) so 2-slot
+    // async GPU token-feedback (`ar_pipe_[0..1]`) stays unlocked.
+    const bool pld_needs_verifier =
+        enable_gpu_verify && (prompt_lookup_mode == PromptLookupMode::On);
     bool any_speculative = speculative || mtp_enabled || pld_needs_verifier;
 
     std::optional<ArtifactModel> ext_mtp_artifact;
@@ -2874,11 +2886,14 @@ public:
             return mtp->serialize_prefix_checkpoint(ckpt);
           },
           nvme_compat_identity,
-          // Low-concurrency resident Qwen4 keeps pinned checkpoints in UMA. Keep the tier for
+          // Resident Qwen4 keeps pinned checkpoints in UMA. Keep the tier for
           // actual eviction and orderly shutdown, not a duplicate on every pin.
           /*online_mirror_shared_pinned=*/!kv_accel_uses_actkv(kv_accel_config.mode) &&
-              !(config.is_qwen4_exp && options.max_concurrency <= 2 &&
-                effective_ple_residency == "resident" && kv_accel_config.mode == KvAccelMode::off));
+              !(config.is_qwen4_exp &&
+                (options.max_concurrency <= 2 ||
+                 (config.hidden_size == 2048 && config.num_experts == 256)) &&
+                effective_ple_residency == "resident" &&
+                kv_accel_config.mode == KvAccelMode::off));
       const auto nvme_idx_t0 = std::chrono::steady_clock::now();
       const std::size_t loaded_entries = prefix_cache.import_persisted_cold_index(
           nvme_compat_identity, execution_identity);
@@ -3468,6 +3483,9 @@ public:
   }
 
   void refresh_prefix_uma_accounting_locked() noexcept {
+    if (strict_prefix_cap && program != nullptr) {
+      program->trim_uma_checkpoint_pool(2U);
+    }
     if (!uma_gauges) {
       return;
     }
@@ -4149,6 +4167,7 @@ public:
     for (const auto &stop : stop_sequences_) {
       if (stop.size() <= pending_.size() &&
           std::equal(stop.rbegin(), stop.rend(), pending_.rbegin())) {
+        matched_stop_len_ = stop.size();
         pending_.resize(pending_.size() - stop.size());
         flush_all();
         stopped_ = true;
@@ -4179,6 +4198,12 @@ public:
   }
   void finish() { flush_all(); }
   [[nodiscard]] bool stopped() const { return stopped_; }
+  [[nodiscard]] std::size_t matched_stop_length() const noexcept {
+    return matched_stop_len_;
+  }
+  [[nodiscard]] std::size_t pending_count() const noexcept {
+    return pending_.size();
+  }
 
 private:
   void flush_all() {
@@ -4192,6 +4217,7 @@ private:
   const EmitTokens &emit_;
   std::vector<std::int32_t> pending_;
   std::size_t maximum_stop_ = 0;
+  std::size_t matched_stop_len_ = 0;
   bool stopped_ = false;
 };
 
@@ -4784,7 +4810,7 @@ public:
 
   ExecutionResult handle_soft_stop() {
     drain_in_flight_prefill();
-    drain_in_flight_ar();
+    rollback_in_flight_ar(0U);
     drain_in_flight_commit();
     if (pending_verify_) {
       try {
@@ -4793,6 +4819,7 @@ public:
       }
       pending_verify_ = false;
     }
+    flush_pending_post_ttft_prefix_save();
     publisher_.finish();
     return finish_task(ExecutionResult{.kind = EventKind::finished,
                                        .finish_reason = "stop"});
@@ -4808,15 +4835,10 @@ public:
   }
 
   [[nodiscard]] bool dflash_auto_pld_allowed() const noexcept {
-    if (sampling_.temperature > 0.0F) {
-      return false;
-    }
-    // [MODEL:Qwen4-35B-A3B] Parallel BM=8 DFlash2 drafts 7 tokens in ~1.46 ms;
-    // never preempt DFlash2 in Auto PLD mode (avoids M=24 20.3 ms verify cliff and cold draft KV projections).
-    if (is_qwen4_35b_a3b()) {
-      return false;
-    }
-    return true;
+    // [MODEL:Qwen4-35B-A3B] Allow Auto PLD strictly at greedy (temperature <= 0.0F),
+    // where exact n-gram speculation is 0-bit identical to greedy target and delivers
+    // M=24 streaks without stochastic 0-accept hijacks (temperature > 0.0F stays off).
+    return sampling_.temperature <= 0.0F;
   }
 
   [[nodiscard]] bool auto_pld_allowed() const noexcept {
@@ -5385,9 +5407,16 @@ public:
         (program().kv_page_pool() != nullptr &&
          program().kv_page_pool()->is_physical_decoupled());
     const bool classifier = is_structured_classifier();
+    const std::size_t think_anchor =
+        classifier ? 0U : open_thinking_anchor_offset();
+    const bool rolling_unpinned_multi_tok =
+        !classifier && owner_.rolling_prefix_cache && !request_.pin_prefix &&
+        request_.max_new_tokens > 1;
     bool has_explicit_pre_gen = false;
+    bool has_near_think_anchor = false;
     std::size_t history_len = prompt_.size();
-    for (const auto &t : request_.checkpoint_targets) {
+    for (const auto &raw_t : request_.checkpoint_targets) {
+      PrefixCheckpointTarget t = raw_t;
       const bool target_pinned =
           t.pin || t.kind == PrefixCheckpointKind::SharedPinned;
       if (classifier && !target_pinned) {
@@ -5396,6 +5425,16 @@ public:
       if (!t.pin && t.token_offset < prompt_.size() && prompt_.size() < 64U) {
         continue;
       }
+      if (!target_pinned && t.kind == PrefixCheckpointKind::PreGenHistory &&
+          rolling_unpinned_multi_tok && think_anchor == 0U &&
+          t.token_offset < prompt_.size() &&
+          std::size_t(t.token_offset) + 16U >= prompt_.size()) {
+        // Non-open-think turn (e.g. thinking=disabled): coalesce trailing
+        // unpinned PreGenHistory (typically prompt_.size() - 3..7) to
+        // prompt_.size() so prefill never splits for a tiny tail pass and the
+        // checkpoint save defers cleanly until immediately after TTFT token #1.
+        t.token_offset = static_cast<std::uint32_t>(prompt_.size());
+      }
       if (t.token_offset > matched_tokens_ &&
           t.token_offset <= prompt_.size()) {
         planned_checkpoint_targets_.push_back(t);
@@ -5403,12 +5442,18 @@ public:
           has_explicit_pre_gen = true;
           history_len = std::min<std::size_t>(history_len, t.token_offset);
         }
+        if (think_anchor > 0U &&
+            std::size_t(t.token_offset) <= think_anchor + 16U &&
+            think_anchor <= std::size_t(t.token_offset) + 32U) {
+          has_near_think_anchor = true;
+          history_len = std::min<std::size_t>(history_len, t.token_offset);
+        }
       }
     }
     if (!classifier) {
-      const std::size_t think_anchor = open_thinking_anchor_offset();
       if (prompt_.size() >= 64U && think_anchor > matched_tokens_ &&
-          think_anchor < prompt_.size() && !has_explicit_pre_gen) {
+          think_anchor < prompt_.size() && !has_explicit_pre_gen &&
+          !has_near_think_anchor) {
         planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
             .token_offset = static_cast<std::uint32_t>(think_anchor),
             .kind = PrefixCheckpointKind::PreGenHistory,
@@ -5435,14 +5480,31 @@ public:
       }
       if (!decoupled && owner_.rolling_prefix_cache && !request_.pin_prefix &&
           prompt_.size() > matched_tokens_ + 8192U) {
-        for (std::size_t off = ((matched_tokens_ / 8192U) + 1U) * 8192U;
-             off + 512U < prompt_.size(); off += 8192U) {
-          if (off > matched_tokens_) {
-            planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
-                .token_offset = static_cast<std::uint32_t>(off),
-                .kind = PrefixCheckpointKind::SessionAnchor,
-                .pin = false,
-            });
+        const std::size_t first_off =
+            ((matched_tokens_ / 8192U) + 1U) * 8192U;
+        if (first_off + 512U < prompt_.size()) {
+          const std::size_t last_off =
+              ((prompt_.size() - 513U) / 8192U) * 8192U;
+          const std::size_t start_off =
+              (last_off > first_off + 8192U) ? (last_off - 8192U) : first_off;
+          for (std::size_t off = start_off;
+               off + 512U < prompt_.size(); off += 8192U) {
+            if (off > matched_tokens_) {
+              const bool near_existing = std::any_of(
+                  planned_checkpoint_targets_.begin(),
+                  planned_checkpoint_targets_.end(),
+                  [off](const PrefixCheckpointTarget &et) {
+                    const std::size_t eoff = std::size_t(et.token_offset);
+                    return (eoff > off ? (eoff - off) : (off - eoff)) < 512U;
+                  });
+              if (!near_existing) {
+                planned_checkpoint_targets_.push_back(PrefixCheckpointTarget{
+                    .token_offset = static_cast<std::uint32_t>(off),
+                    .kind = PrefixCheckpointKind::SessionAnchor,
+                    .pin = false,
+                });
+              }
+            }
           }
         }
       }
@@ -5632,6 +5694,11 @@ public:
     if (pin_entry && inserted && offset_ == pre_tail_anchor_offset()) {
       pre_tail_pinned_ = true;
     }
+    if (inserted &&
+        (effective_kind == PrefixCheckpointKind::PreGenHistory ||
+         offset_ + 32U >= prompt_.size())) {
+      saved_pre_gen_checkpoint_ = true;
+    }
     if (inserted && effective_kind == PrefixCheckpointKind::PreGenHistory) {
       saved_think_anchor_id_ = inserted_id;
       if (slot_ < owner_.slot_rolling_think_anchor_ids.size()) {
@@ -5790,6 +5857,17 @@ public:
     owner_.slot_rolling_post_ids[slot_] = 0ULL;
   }
 
+  void flush_pending_post_ttft_prefix_save() {
+    if (!pending_post_ttft_prefix_save_) {
+      return;
+    }
+    pending_post_ttft_prefix_save_ = false;
+    if (!is_hard_aborted() && offset_ == prompt_.size() &&
+        std::size_t(program().position()) == prompt_.size()) {
+      save_prefix();
+    }
+  }
+
   void save_prefix() {
     if (offset_ != prompt_.size())
       return;
@@ -5800,9 +5878,9 @@ public:
         return;
       }
       if (!is_structured_classifier() && saved_think_anchor_id_ == 0ULL &&
-          owner_.rolling_prefix_cache && owner_.prefix_cache.enabled() &&
-          !is_hard_aborted() && !request_.pin_prefix &&
-          request_.max_new_tokens > 1) {
+          !saved_pre_gen_checkpoint_ && owner_.rolling_prefix_cache &&
+          owner_.prefix_cache.enabled() && !is_hard_aborted() &&
+          !request_.pin_prefix && request_.max_new_tokens > 1) {
         save_rolling_thinking_anchor(prompt_.size());
       }
       return;
@@ -6158,7 +6236,11 @@ public:
         owner_.refresh_slot_kv_uma_accounting();
       }
       if (save_final_prefix) {
-        save_prefix();
+        if (!should_save_prefix() && request_.max_new_tokens >= 1) {
+          pending_post_ttft_prefix_save_ = true;
+        } else {
+          save_prefix();
+        }
       }
       return;
     }
@@ -6888,12 +6970,22 @@ public:
                             prompt_.end());
     } else if (!pending_verify_) {
       const auto token = std::int32_t(step_.token);
-      if (!publish_token(token))
+      if (!publish_token(token)) {
+        if (produced_ == 0U) {
+          flush_pending_post_ttft_prefix_save();
+        }
         return finish_task(ExecutionResult{.finish_reason = "stop"});
+      }
       ++produced_;
       if (produced_ == std::uint32_t(request_.max_new_tokens)) {
+        if (produced_ == 1U) {
+          flush_pending_post_ttft_prefix_save();
+        }
         publisher_.finish();
         return finish_task(ExecutionResult{});
+      }
+      if (produced_ == 1U) {
+        flush_pending_post_ttft_prefix_save();
       }
       pending_input_.push_back(std::uint32_t(token));
     }
@@ -7465,18 +7557,41 @@ public:
           count > std::size_t(program().ane_chunk_tokens())) {
         count = std::size_t(program().ane_chunk_tokens());
       }
+      const bool single_model_arb =
+          (owner_.gpu_arbiter == nullptr ||
+           owner_.gpu_arbiter->registered_model_count() <= 1U);
+      // [MODEL:Qwen4-35B-A3B] Preserve full 2048/4096 async pipelined prefill on
+      // uncontended solo requests (~185 ms per 2048 tok on 80-core Apple10); only
+      // split the first 1024 tokens into 512-token sync chunks under contention.
+      const bool skip_initial_512_split =
+          is_qwen4_35b_a3b() && !had_active_decodes && !use_contended &&
+          single_model_arb && owner_.active_occupied_count() == 1U;
       // Guard first-1024-token 512-chunk split by prefix_cache.enabled() so
       // uncached benchmarks / runs do not split >=2048 prompts into 512 chunks
       // (applies identically to Qwen4-35B-A3B and Qwen3.8-Flash-Next).
-      if (owner_.prefix_cache.enabled() &&
+      if (owner_.prefix_cache.enabled() && !skip_initial_512_split &&
           offset_ < matched_tokens_ + 1024U &&
           prompt_.size() > matched_tokens_ &&
           prompt_.size() - matched_tokens_ >= 2048U && count > 512U) {
         count = 512U;
       }
-      if (const auto mid_target = next_mid_checkpoint_target(offset_);
-          mid_target.has_value() &&
-          offset_ + count > std::size_t(mid_target->token_offset)) {
+      const auto mid_target = next_mid_checkpoint_target(offset_);
+      const std::size_t target_end =
+          mid_target.has_value()
+              ? std::min<std::size_t>(prompt_.size(),
+                                      std::size_t(mid_target->token_offset))
+              : prompt_.size();
+      const std::size_t max_direct_chunk =
+          std::min<std::size_t>(std::size_t(primary_ws_rows),
+                                std::size_t(uncontended_cap));
+      // [MODEL:Qwen4-35B-A3B] Coalesce uncontended <=4096-token spans (e.g. 4K cold
+      // prefill and W3 ~970-token followup deltas straddling a 1024 boundary) into a
+      // single 40-layer forward pass instead of splitting into 2-3 sub-chunks.
+      if (skip_initial_512_split && !program().ane_offload_active() &&
+          target_end > offset_ && (target_end - offset_) <= max_direct_chunk) {
+        count = target_end - offset_;
+      } else if (mid_target.has_value() &&
+                 offset_ + count > std::size_t(mid_target->token_offset)) {
         count = std::size_t(mid_target->token_offset) - offset_;
       }
       const auto chunk_span = std::span(prompt_).subspan(offset_, count);
@@ -7681,11 +7796,8 @@ public:
       const bool mtp_pipe_ok =
           !mtp_active() ||
           mtp()->can_pipeline_mtp_prime(count, was_first_chunk, slot_ != 0U);
-      const bool single_model_arb =
-          (owner_.gpu_arbiter == nullptr ||
-           owner_.gpu_arbiter->registered_model_count() <= 1U);
       if (!is_last_chunk && !had_active_decodes && single_model_arb &&
-          (!owner_.prefix_cache.enabled() ||
+          (!owner_.prefix_cache.enabled() || skip_initial_512_split ||
            offset_ >= matched_tokens_ + 1024U) &&
           owner_.active_occupied_count() == 1U && mtp_pipe_ok &&
           !need_sync_anchor && !streaming_blocks_pipeline &&
@@ -8343,16 +8455,28 @@ private:
 
   void drain_in_flight_ar() noexcept {
     if (in_flight_ar_.has_value()) {
-      const bool was_valid = in_flight_ar_->valid();
       try {
         program().drain_ar_step(std::move(*in_flight_ar_));
-        if (was_valid) {
-          committed_tokens_.push_back(in_flight_ar_token_);
-        }
       } catch (...) {
       }
       in_flight_ar_.reset();
       in_flight_ar_token_ = 0;
+    }
+  }
+
+  void rollback_in_flight_ar(std::uint32_t extra_committed_steps = 0U) {
+    const std::uint32_t pos_before = program().position();
+    std::optional<QwenAsyncArStep> inflight = std::move(in_flight_ar_);
+    in_flight_ar_.reset();
+    in_flight_ar_token_ = 0U;
+    if (!inflight.has_value() && extra_committed_steps == 0U) {
+      return;
+    }
+    program().rollback_ar_overshoot(std::move(inflight), extra_committed_steps);
+    const std::uint32_t pos_after = program().position();
+    if (pos_after < pos_before &&
+        committed_tokens_.size() == std::size_t(pos_before)) {
+      committed_tokens_.resize(std::size_t(pos_after));
     }
   }
 
@@ -8400,9 +8524,11 @@ private:
          request_.grammar_constraint == nullptr &&
          !controls_->needs_intervention_within(PromptLookupDrafter::kMaxDraft +
                                                1U));
-    // [MODEL:Qwen4-35B-A3B] Cap Auto PLD alongside Qwen4 neural companions to BM=8 (k<=7) so it never crosses the M=24 verify cliff.
+    // [MODEL:Qwen4-35B-A3B] Allow full greedy PromptLookupDrafter::kMaxDraft (M=24)
+    // when temperature <= 0.0F; only cap Auto PLD to BM=8 (k<=7) when temperature > 0.0F.
     const bool qwen4_auto_bm8_cap =
-        auto_companion_gate && owner_.config.is_qwen4_exp;
+        auto_companion_gate && owner_.config.is_qwen4_exp &&
+        sampling_.temperature > 0.0F;
     const std::uint32_t verify_cap_k =
         (!qwen4_auto_bm8_cap &&
          owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
@@ -8757,16 +8883,31 @@ private:
     const bool pt_on = phase_timing::enabled();
     const double pt_pub0 = pt_on ? phase_timing::now_us() : 0.0;
     if (!publish_token(token)) {
-      drain_in_flight_ar();
+      if (produced_ == 0U) {
+        flush_pending_post_ttft_prefix_save();
+      }
+      const std::size_t stop_len = publisher_.matched_stop_length();
+      const std::uint32_t extra_rollback =
+          (stop_len > 1U && produced_ > 0U)
+              ? static_cast<std::uint32_t>(
+                    std::min<std::size_t>(stop_len - 1U, produced_))
+              : 0U;
+      rollback_in_flight_ar(extra_rollback);
       return ExecutionResult{.finish_reason = "stop"};
     }
     if (pt_on)
       pt_.add(phase_timing::ar_publish, phase_timing::now_us() - pt_pub0);
     ++produced_;
     if (produced_ == std::uint32_t(request_.max_new_tokens)) {
-      drain_in_flight_ar();
+      if (produced_ == 1U) {
+        flush_pending_post_ttft_prefix_save();
+      }
+      rollback_in_flight_ar(0U);
       publisher_.finish();
       return ExecutionResult{};
+    }
+    if (produced_ == 1U) {
+      flush_pending_post_ttft_prefix_save();
     }
     const bool pld_active =
         effective_prompt_lookup_mode() == PromptLookupMode::On &&
@@ -8815,14 +8956,21 @@ private:
     if (in_flight_ar_.has_value()) {
       settled_tok = in_flight_ar_token_;
       const bool kv_eviction_due = kv_accel_eviction_due();
+      const bool rollback_refresh_due =
+          publisher_.pending_count() == 0U &&
+          program().ar_rollback_distance() >= 128U;
       std::optional<QwenAsyncArStep> next_ar;
-      if (solo_async && !kv_eviction_due &&
+      if (solo_async && !kv_eviction_due && !rollback_refresh_due &&
           produced_ + 1U < std::uint32_t(request_.max_new_tokens) &&
           program().ar_virtual_position() < max_ctx) {
         next_ar = pt_enqueue(false, 0U);
       }
       pt_fin0 = pt_on ? phase_timing::now_us() : 0.0;
       step_ = program().finish_ar_step(std::move(*in_flight_ar_));
+      if (step_.ar_feed_diverged && next_ar.has_value()) {
+        program().rollback_ar_step(std::move(*next_ar));
+        next_ar.reset();
+      }
       in_flight_ar_ = std::move(next_ar);
       in_flight_ar_token_ = in_flight_ar_.has_value() ? step_.token : 0U;
     } else if (solo_async && program().ar_virtual_position() < max_ctx) {
@@ -8838,6 +8986,10 @@ private:
       }
       pt_fin0 = pt_on ? phase_timing::now_us() : 0.0;
       step_ = program().finish_ar_step(std::move(first_ar));
+      if (step_.ar_feed_diverged && second_ar.has_value()) {
+        program().rollback_ar_step(std::move(*second_ar));
+        second_ar.reset();
+      }
       in_flight_ar_ = std::move(second_ar);
       in_flight_ar_token_ = in_flight_ar_.has_value() ? step_.token : 0U;
     } else {
@@ -8922,15 +9074,19 @@ private:
     if (produced_ == 0) {
       pt_step_kind_ = 0U;
       anchor_ = step_.token;
-      if (!publish_token(std::int32_t(anchor_)))
+      if (!publish_token(std::int32_t(anchor_))) {
+        flush_pending_post_ttft_prefix_save();
         return ExecutionResult{.finish_reason = "stop"};
+      }
       produced_ = 1;
       if (produced_ == std::uint32_t(request_.max_new_tokens)) {
+        flush_pending_post_ttft_prefix_save();
         publisher_.finish();
         return ExecutionResult{};
       }
       return std::nullopt;
     }
+    flush_pending_post_ttft_prefix_save();
     if (!use_verify_parity_t1() &&
         effective_prompt_lookup_mode() != PromptLookupMode::Off &&
         verifier() != nullptr &&
@@ -9228,16 +9384,20 @@ private:
   std::optional<ExecutionResult> advance_mtp() {
     if (produced_ == 0) {
       anchor_ = step_.token;
-      if (!publish_token(std::int32_t(anchor_)))
+      if (!publish_token(std::int32_t(anchor_))) {
+        flush_pending_post_ttft_prefix_save();
         return ExecutionResult{.finish_reason = "stop"};
+      }
       produced_ = 1;
       mtp_committed_tokens_.assign(1U, anchor_);
       if (produced_ == std::uint32_t(request_.max_new_tokens)) {
+        flush_pending_post_ttft_prefix_save();
         publisher_.finish();
         return ExecutionResult{};
       }
       return std::nullopt;
     }
+    flush_pending_post_ttft_prefix_save();
 
     const auto remaining = std::uint32_t(request_.max_new_tokens) - produced_;
     const auto available =
@@ -9708,6 +9868,8 @@ private:
        mtp_primed_ = false, mtp_exited_ = false, matched_pinned_prefix_ = false,
        restored_pinned_prefix_ = false,
        pre_tail_pinned_ = false, post_decode_saved_ = false,
+       saved_pre_gen_checkpoint_ = false,
+       pending_post_ttft_prefix_save_ = false,
        blend_attempted_ = false, prefill_kv_boundary_done_ = false,
        started_event_consumed_ = false;
   std::uint64_t restored_hot_entry_id_ = 0;
@@ -9903,9 +10065,10 @@ ExecutionResult NativeBackend::execute(std::uint64_t /*request_id*/,
     const auto eff_pld =
         request.prompt_lookup.value_or(ar_program_->prompt_lookup_mode);
     const bool pld_may_verify =
-        (eff_pld == PromptLookupMode::On) ||
-        (eff_pld == PromptLookupMode::Auto &&
-         (ar_program_->slot_speculative || ar_program_->slot_mtp_enabled));
+        (ar_program_->gpu_verifier != nullptr) &&
+        ((eff_pld == PromptLookupMode::On) ||
+         (eff_pld == PromptLookupMode::Auto &&
+          (ar_program_->slot_speculative || ar_program_->slot_mtp_enabled)));
     const bool spec_verify =
         ar_program_->slot_speculative || ar_program_->slot_mtp_enabled ||
         pld_may_verify;
@@ -9984,9 +10147,10 @@ NativeBackend::start(SubmitRequest request,
     const auto eff_pld =
         request.prompt_lookup.value_or(owner.prompt_lookup_mode);
     const bool pld_may_verify =
-        (eff_pld == PromptLookupMode::On) ||
-        (eff_pld == PromptLookupMode::Auto &&
-         (owner.slot_speculative || owner.slot_mtp_enabled));
+        (owner.gpu_verifier != nullptr) &&
+        ((eff_pld == PromptLookupMode::On) ||
+         (eff_pld == PromptLookupMode::Auto &&
+          (owner.slot_speculative || owner.slot_mtp_enabled)));
     const bool spec_verify =
         owner.slot_speculative || owner.slot_mtp_enabled || pld_may_verify;
     sampling = sampling_options(request.sampling, contract, spec_verify);
@@ -10087,10 +10251,19 @@ NativeBackend::start(SubmitRequest request,
          slot_role_at(*preferred_slot) == SessionStreamRole::MainInteractive)) {
       slot = *preferred_slot;
     }
+    // [MODEL:Qwen4-35B-A3B] Keep uncontended solo MainInteractive requests (stateless or
+    // auto-derived session IDs) on primary slot 0 so 4K..256K prefill uses slot 0's 4096-row
+    // workspace directly and greedy Auto PLD gets full M=24 (k=23) verify scratch.
+    const bool qwen4_35b_solo_primary =
+        owner.config.is_qwen4_exp && owner.config.hidden_size == 2048 &&
+        owner.config.num_experts == 256 &&
+        owner.active_occupied_count() == 0U &&
+        (request.session_id.empty() ||
+         std::string_view(request.session_id).starts_with("auto_"));
     if (slot >= num_slots && num_slots > 0U && !owner.occupied[0U] &&
         (slot_hash_at(0U) == 0ULL ||
          slot_role_at(0U) != SessionStreamRole::MainInteractive ||
-         slot_cold_frontier(0U))) {
+         slot_cold_frontier(0U) || qwen4_35b_solo_primary)) {
       slot = 0U;
     }
     if (slot >= num_slots) {

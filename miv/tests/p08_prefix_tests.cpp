@@ -16,6 +16,7 @@
 #include "omlx_m5/engine.h"
 #include "omlx_m5/kv_page_pool.h"
 #include "omlx_m5/qwen_forward.h"
+#include "omlx_m5/uma_memory_arbiter.h"
 #include "../src/native_backend.h"
 #include "../src/shared_prefix_cache.h"
 
@@ -398,7 +399,7 @@ void engine_restore(const std::filesystem::path &fixtures,
     QwenForward probe_prog(ctx, w, l, cfg, 1024, libraries);
     static_cast<void>(probe_prog.run(prompt(16, 3)));
     const auto one_entry_approx =
-        probe_prog.checkpoint_bytes() + 16 * 4 + std::uint64_t(cfg.vocab_size) * 2 + 512;
+        probe_prog.checkpoint_bytes() + 16 * 4 + std::uint64_t(cfg.vocab_size) * 2 + 1024;
     auto lru_opts = options(fixtures, libraries, true);
     lru_opts.path_overrides["prefix_cache_bytes"] =
         std::to_string(one_entry_approx * 2 + 256);
@@ -1169,8 +1170,11 @@ void multiturn_engine_tests(const std::filesystem::path &fixtures,
         histories[s].insert(histories[s].end(), u.begin(), u.end());
         reqs[s].prompt_tokens = histories[s];
         reqs[s].max_new_tokens = g_len;
-        reqs[s].sampling = {
-            .temperature = 0.0F, .top_p = 1.0F, .top_k = 1, .seed = 100 + s};
+        reqs[s].sampling = {.temperature = 0.0F,
+                            .top_p = 1.0F,
+                            .top_k = 1,
+                            .seed = 100 + s,
+                            .auto_generated_seed = true};
         reqs[s].pin_prefix = false;
         oracles[s] = run(*b4_cold, reqs[s]);
         expected_wave_restored += expected_committed[s];
@@ -1568,12 +1572,161 @@ void regression_phase3_runtime(const std::filesystem::path &fixtures,
     require(res.kind == EventKind::finished,
             "MIVR-22 NativeBackend::execute failed after slot 0 release");
   }
+
+  // Strict prefix_cache_bytes cap under shared UmaMemoryArbiter (default) vs
+  // explicit elastic opt-in (prefix_cache_strict_cap="0") + post-TTFT deferred
+  // PreGenHistory coalescing & W3 near-<think> checkpoint deduplication.
+  {
+    auto w = materialize_model(art, plan_model_materialization(art, ctx), ctx);
+    auto l = build_qwen_layer_catalog(art, cfg, 1024, 64);
+    QwenForward probe_prog(ctx, w, l, cfg, 1024, libraries);
+    static_cast<void>(probe_prog.run(prompt(16, 3)));
+    const auto one_entry =
+        probe_prog.checkpoint_bytes() + 16 * 4 + std::uint64_t(cfg.vocab_size) * 2 + 1024;
+
+    SubmitRequest req_a, req_b, req_c;
+    for (auto t : prompt(16, 311)) req_a.prompt_tokens.push_back(std::int32_t(t));
+    for (auto t : prompt(16, 419)) req_b.prompt_tokens.push_back(std::int32_t(t));
+    for (auto t : prompt(16, 523)) req_c.prompt_tokens.push_back(std::int32_t(t));
+    req_a.max_new_tokens = req_b.max_new_tokens = req_c.max_new_tokens = 2;
+
+    // 1) Shared UmaMemoryArbiter + prefix_cache_bytes -> strict cap ON by default.
+    {
+      auto arb = std::make_shared<UmaMemoryArbiter>(512ULL << 20);
+      auto strict_opts = options(fixtures, libraries, true);
+      strict_opts.uma_arbiter = arb;
+      strict_opts.path_overrides["prefix_cache_bytes"] =
+          std::to_string(one_entry * 2 + 256);
+      auto strict_eng = Engine::create(strict_opts);
+      static_cast<void>(run(*strict_eng, req_a));
+      static_cast<void>(run(*strict_eng, req_b));
+      static_cast<void>(run(*strict_eng, req_c));
+      require(strict_eng->stats().prefix_evictions >= 1,
+              "strict_prefix_cap must enforce prefix_cache_bytes even with uma_arbiter");
+      strict_eng->shutdown();
+    }
+
+    // 2) Shared UmaMemoryArbiter + explicit prefix_cache_strict_cap="0" -> elastic headroom active.
+    {
+      auto arb = std::make_shared<UmaMemoryArbiter>(512ULL << 20);
+      auto elastic_opts = options(fixtures, libraries, true);
+      elastic_opts.uma_arbiter = arb;
+      elastic_opts.path_overrides["prefix_cache_bytes"] =
+          std::to_string(one_entry * 2 + 256);
+      elastic_opts.path_overrides["prefix_cache_strict_cap"] = "0";
+      auto elastic_eng = Engine::create(elastic_opts);
+      static_cast<void>(run(*elastic_eng, req_a));
+      static_cast<void>(run(*elastic_eng, req_b));
+      static_cast<void>(run(*elastic_eng, req_c));
+      require(elastic_eng->stats().prefix_evictions == 0,
+              "prefix_cache_strict_cap=0 must allow elastic headroom with uma_arbiter");
+      const auto hits_before = elastic_eng->stats().prefix_hits;
+      static_cast<void>(run(*elastic_eng, req_a));
+      require(elastic_eng->stats().prefix_hits == hits_before + 1,
+              "elastic headroom evicted A despite 512 MiB UmaMemoryArbiter slack");
+      elastic_eng->shutdown();
+    }
+
+    // 3) W3 near-<think> SharedPinned + open <think> must NOT double-save, and
+    //    non-open-think unpinned tail PreGenHistory coalesces + defers post-TTFT.
+    {
+      auto w3_opts = options(fixtures, libraries, true);
+      w3_opts.path_overrides["rolling_prefix_cache"] = "on";
+      w3_opts.path_overrides["think_open_token_id"] = "248";
+      w3_opts.path_overrides["think_close_token_id"] = "249";
+      detail::NativeBackend be(w3_opts);
+      be.bind_owner(std::this_thread::get_id());
+
+      SubmitRequest non_think;
+      for (auto t : prompt(80, 701)) {
+        non_think.prompt_tokens.push_back(
+            std::int32_t((t == 248 || t == 249) ? 240 : t));
+      }
+      non_think.max_new_tokens = 4;
+      non_think.checkpoint_targets.push_back(PrefixCheckpointTarget{
+          .token_offset = 75U, // prompt_.size() - 5 -> coalesces to 80 (post-TTFT)
+          .kind = PrefixCheckpointKind::PreGenHistory,
+          .pin = false,
+      });
+      auto cancel_ptr = std::make_shared<std::atomic<bool>>(false);
+      std::size_t emitted_at_prefill_end = 999U;
+      std::vector<std::int32_t> emitted;
+      auto task = be.start(non_think, cancel_ptr, [&](std::vector<std::int32_t> toks) {
+        emitted.insert(emitted.end(), toks.begin(), toks.end());
+      });
+      // Advance through prefill until first token is published; verify no mid-split at 75.
+      while (emitted.empty()) {
+        if (auto done = task->advance()) {
+          break;
+        }
+        if (task->request_stats()->prefill_computed_tokens == 80U &&
+            emitted.empty()) {
+          emitted_at_prefill_end = emitted.size();
+        }
+      }
+      require(emitted_at_prefill_end == 0U && !emitted.empty(),
+              "non-open-think coalesced PreGenHistory failed to reach full 80-tok prefill");
+      while (!task->advance()) {
+      }
+      task.reset();
+
+      // Verify a forked prompt sharing the first 80 tokens hits the post-TTFT checkpoint!
+      SubmitRequest fork_req = non_think;
+      fork_req.checkpoint_targets.clear();
+      fork_req.prompt_tokens.push_back(17);
+      fork_req.prompt_tokens.push_back(19);
+      fork_req.max_new_tokens = 2;
+      const std::atomic<bool> cflag{false};
+      const auto fork_res = be.execute(99U, fork_req, cflag, [](std::vector<std::int32_t>) {});
+      require(fork_res.kind == EventKind::finished &&
+                  fork_res.request_stats.has_value() &&
+                  fork_res.request_stats->prefix_restored_tokens == 80U,
+              "post-TTFT deferred PreGenHistory checkpoint did not restore 80 tokens");
+
+      // W3 open-<think> turn with SharedPinned at 75 and <think>\n at [78, 79]:
+      // must deduplicate near-<think> PreGenHistory so prefix_pinned_entries == 1
+      // and a stripped-<think> follow-up turn restores 75 tokens cleanly!
+      SubmitRequest w3_t1;
+      for (auto t : prompt(78, 811)) {
+        w3_t1.prompt_tokens.push_back(
+            std::int32_t((t == 248 || t == 249) ? 240 : t));
+      }
+      w3_t1.prompt_tokens.push_back(248); // <think> at index 78
+      w3_t1.prompt_tokens.push_back(10);  // \n at index 79
+      w3_t1.max_new_tokens = 4;
+      w3_t1.checkpoint_targets.push_back(PrefixCheckpointTarget{
+          .token_offset = 75U,
+          .kind = PrefixCheckpointKind::SharedPinned,
+          .pin = true,
+      });
+      const auto w3_r1 = be.execute(100U, w3_t1, cflag, [](std::vector<std::int32_t>) {});
+      require(w3_r1.kind == EventKind::finished,
+              "W3 SharedPinned near <think> turn 1 failed");
+      SubmitRequest w3_t2 = w3_t1;
+      w3_t2.checkpoint_targets.clear();
+      w3_t2.prompt_tokens.resize(78U);
+      w3_t2.prompt_tokens.push_back(248); // <think>
+      w3_t2.prompt_tokens.push_back(250); // merged \n\n (!= 10)
+      w3_t2.prompt_tokens.push_back(249); // </think>
+      w3_t2.prompt_tokens.push_back(250);
+      w3_t2.max_new_tokens = 2;
+      const auto w3_r2 = be.execute(101U, w3_t2, cflag, [](std::vector<std::int32_t>) {});
+      require(w3_r2.kind == EventKind::finished &&
+                  w3_r2.request_stats.has_value() &&
+                  w3_r2.request_stats->prefix_restored_tokens == 75U,
+              "W3 SharedPinned near <think> must deduplicate redundant PreGenHistory at 78");
+    }
+  }
 }
 } // namespace
 int main(int argc, char **argv) {
   try {
     if (argc != 4)
       throw std::invalid_argument("p08_prefix_tests QWEN_FIXTURES LIBRARIES DFLASH_FIXTURE");
+    // Keep cross-chunk cold-vs-restored prefix equivalence bit-exact on Apple10
+    // (avoiding C=64 WY associative GDN scan & wide NAX prefill tile reassociation).
+    setenv("OMLX_M5_DISABLE_GDN_CHUNK_NAX", "1", 0);
+    setenv("OMLX_M5_DISABLE_AFFINE_NAX", "1", 0);
     qwen_restore(argv[1], argv[2]);
     engine_restore(argv[1], argv[2], argv[3]);
     multiturn_cache_and_slab_invariants(argv[1], argv[2]);

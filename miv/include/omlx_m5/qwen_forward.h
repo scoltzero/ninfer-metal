@@ -250,6 +250,7 @@ struct QwenForwardResult {
   std::uint64_t host_read_bytes = 0;
   std::uint32_t short_matrix_calls = 0;
   std::uint32_t short_lane_calls = 0;
+  bool ar_feed_diverged = false;
   MetalSubmission submission;
   // Diagnostic ICB range replay adds a commit per stage. These timings are not
   // interchangeable with the normal one-commit production profile.
@@ -454,11 +455,16 @@ public:
   [[nodiscard]] bool
   can_pipeline_ar(const GpuSamplingOptions &sampling) const noexcept;
   [[nodiscard]] std::uint32_t ar_virtual_position() const noexcept;
+  [[nodiscard]] std::uint32_t ar_rollback_distance() const noexcept;
   [[nodiscard]] QwenAsyncArStep
   enqueue_ar_step(const GpuSamplingOptions &sampling, bool seed_first = false,
                   std::uint32_t first_token = 0);
   [[nodiscard]] QwenForwardResult finish_ar_step(QwenAsyncArStep &&step);
   void drain_ar_step(QwenAsyncArStep &&step);
+  void rollback_ar_step(QwenAsyncArStep &&step,
+                        std::uint32_t extra_committed_steps = 0);
+  void rollback_ar_overshoot(std::optional<QwenAsyncArStep> &&in_flight,
+                             std::uint32_t extra_committed_steps = 0);
   // Cross-slot packed shared-weight execution (M = sum(tokens.size())).
   // Reads all shared model weights once while updating each slice's slot state.
   // When scatter_slot_logits == false, callers can read contiguous packed

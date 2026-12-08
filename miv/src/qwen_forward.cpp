@@ -2228,6 +2228,21 @@ public:
                                 *akv_buf);
           buffers.push_back(std::move(akv_buf));
         }
+        if (sampling_contract == SamplingContract::PositionCoupledV1) {
+          const U64 cand_bytes = U64(kMaxGpuTopK) * 4ULL;
+          auto pid_buf =
+              std::make_unique<MetalBuffer>(context.make_buffer(cand_bytes));
+          auto psc_buf =
+              std::make_unique<MetalBuffer>(context.make_buffer(cand_bytes));
+          ap.position_ids = Ref{pid_buf.get(), 0, cand_bytes};
+          ap.position_scores = Ref{psc_buf.get(), 0, cand_bytes};
+          track_extra_workspace("ar_pipe_pos_ids_" + std::to_string(slot_i),
+                                *pid_buf);
+          track_extra_workspace("ar_pipe_pos_scores_" + std::to_string(slot_i),
+                                *psc_buf);
+          buffers.push_back(std::move(pid_buf));
+          buffers.push_back(std::move(psc_buf));
+        }
       }
     }
     if (!qwen4_needs_cpu_ple_staging() && !shared_primary_ &&
@@ -2579,16 +2594,17 @@ public:
               continue;
             const bool use_split =
                 (env >= split_min_ctx && env > 512U) || affine4_split_at_512;
-            ap.profiles.push_back(compile(1U, false, use_split, env, false,
-                                          ap.sampled, ap.attn_pos, feed_tok,
-                                          tag, false, {}, std::nullopt,
-                                          ap.active_kv_pos));
+            ap.profiles.push_back(compile(
+                1U, false, use_split, env, false, ap.sampled, ap.attn_pos,
+                feed_tok, tag, false, {}, std::nullopt, ap.active_kv_pos,
+                nullptr, false, ap.position_ids, ap.position_scores));
             ensure_profile_icb(context, ap.profiles.back());
           }
         } else {
-          ap.profiles.push_back(compile(1U, false, false, 0U, false, ap.sampled,
-                                        ap.attn_pos, feed_tok, tag, false, {},
-                                        std::nullopt, ap.active_kv_pos));
+          ap.profiles.push_back(compile(
+              1U, false, false, 0U, false, ap.sampled, ap.attn_pos, feed_tok,
+              tag, false, {}, std::nullopt, ap.active_kv_pos, nullptr, false,
+              ap.position_ids, ap.position_scores));
           ensure_profile_icb(context, ap.profiles.back());
         }
       }
@@ -10457,7 +10473,9 @@ public:
                       std::nullopt,
                   Ref custom_active_kv_pos = {},
                   const Impl *state_owner = nullptr,
-                  bool verify_exact_t1 = false) {
+                  bool verify_exact_t1 = false,
+                  Ref custom_position_ids = {},
+                  Ref custom_position_scores = {}) {
     struct ScopedFlag {
       bool &slot;
       bool prev;
@@ -10934,6 +10952,11 @@ public:
     }
     e.begin_stage("sample");
     const Ref out_sampled = custom_sampled.buffer ? custom_sampled : sampled;
+    const Ref out_pos_ids =
+        custom_position_ids.buffer ? custom_position_ids : position_ids;
+    const Ref out_pos_scores = custom_position_scores.buffer
+                                   ? custom_position_scores
+                                   : position_scores;
     const bool use_64tg_argmax =
         (v >= 256U) && (argmax_scratch.buffer != nullptr) &&
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_64TG_ARGMAX");
@@ -10947,20 +10970,20 @@ public:
         if (feed_next_token.buffer) {
           auto &sample =
               e.emit("position_sampling",
-                     "omlx_m5_position_sample_logits_feed_stage2",
+                     "omlx_m5_position_sample_logits_feed_full_stage2",
                      {.width = 256U}, {.width = 256U},
-                     {argmax_scratch, out_sampled, position_ids,
-                      position_scores, feed_next_token});
+                     {sample_logits, argmax_scratch, out_sampled, out_pos_ids,
+                      out_pos_scores, feed_next_token});
           e.profile.sampling_offset = e.dynamic(
-              sample, 5, std::vector<std::byte>(sizeof(PositionSamplingRow)));
-          e.constant(sample, 6, words({v, 1, 1, 0}));
+              sample, 6, std::vector<std::byte>(sizeof(PositionSamplingRow)));
+          e.constant(sample, 7, words({v, 1, 1, 0}));
           return e.finish();
         }
         auto &sample =
             e.emit("position_sampling", "omlx_m5_position_sample_logits_stage2",
                    {.width = 256U}, {.width = 256U},
-                   {sample_logits, argmax_scratch, out_sampled, position_ids,
-                    position_scores});
+                   {sample_logits, argmax_scratch, out_sampled, out_pos_ids,
+                    out_pos_scores});
         e.profile.sampling_offset = e.dynamic(
             sample, 5, std::vector<std::byte>(sizeof(PositionSamplingRow)));
         e.constant(sample, 6, words({v, 1, 1, 0}));
@@ -10968,9 +10991,9 @@ public:
       }
       if (feed_next_token.buffer) {
         auto &sample = e.emit(
-            "position_sampling", "omlx_m5_position_sample_logits_feed",
+            "position_sampling", "omlx_m5_position_sample_logits_feed_full",
             {.width = 256}, {.width = 256},
-            {sample_logits, out_sampled, position_ids, position_scores,
+            {sample_logits, out_sampled, out_pos_ids, out_pos_scores,
              feed_next_token});
         e.profile.sampling_offset = e.dynamic(
             sample, 5, std::vector<std::byte>(sizeof(PositionSamplingRow)));
@@ -10979,7 +11002,7 @@ public:
       }
       auto &sample = e.emit("position_sampling", "omlx_m5_position_sample_logits",
                             {.width = 256}, {.width = 256},
-                            {sample_logits, out_sampled, position_ids, position_scores});
+                            {sample_logits, out_sampled, out_pos_ids, out_pos_scores});
       e.profile.sampling_offset = e.dynamic(
           sample, 4, std::vector<std::byte>(sizeof(PositionSamplingRow)));
       e.constant(sample, 5, words({v, 1, 1, 0}));
@@ -15344,10 +15367,12 @@ public:
       prefill_pipe_cursor_ = 0U;
       ++async_generation_;
     }
+    clear_ar_rollback_snapshot(false);
   }
 
   void reset() {
     drain_and_invalidate_async_steps();
+    clear_ar_rollback_snapshot(true);
     if (page_pool)
       page_pool->reset();
     if (state_dirty_) {
@@ -20709,12 +20734,56 @@ public:
     Ref sampled;
     Ref attn_pos;
     Ref active_kv_pos;
+    Ref position_ids;
+    Ref position_scores;
     std::vector<Profile> profiles;
   };
   std::array<ArPipeSlot, 2> ar_pipe_{};
   U32 ar_in_flight_count_ = 0U;
   U32 ar_pipe_cursor_ = 0U;
   U64 async_generation_ = 0U;
+
+  // Zero-steady-state-overhead 1-step overshoot rollback state for ar_pipe_:
+  std::shared_ptr<MetalBuffer> ar_rollback_slab_;
+  std::vector<Ref> ar_rollback_refs_;
+  std::vector<U64> ar_rollback_offsets_;
+  U64 ar_rollback_slab_bytes_ = 0ULL;
+  U32 ar_rollback_base_pos_ = 0U;
+  U32 ar_rollback_tail_q_valid_ = 0U;
+  U32 ar_rollback_pipe_cursor_ = 0U;
+  GpuSamplingOptions ar_rollback_sampling_{};
+  std::vector<U32> ar_rollback_tokens_;
+  bool ar_rollback_valid_ = false;
+  bool ar_replaying_ = false;
+
+  bool has_kv_tail_q_ring() const noexcept {
+    for (const auto &b : blocks) {
+      if (b.kv_tail_q_ring.buffer != nullptr)
+        return true;
+    }
+    return false;
+  }
+
+  void clear_ar_rollback_snapshot(bool recycle_slab = false) noexcept {
+    ar_rollback_valid_ = false;
+    ar_rollback_tokens_.clear();
+    ar_rollback_refs_.clear();
+    ar_rollback_offsets_.clear();
+    ar_rollback_slab_bytes_ = 0ULL;
+    if (recycle_slab && ar_rollback_slab_) {
+      if (uma_ckpt_pool_) {
+        try {
+          uma_ckpt_pool_->recycle(std::move(ar_rollback_slab_));
+        } catch (...) {
+          ar_rollback_slab_.reset();
+        }
+      } else {
+        ar_rollback_slab_.reset();
+      }
+    }
+  }
+
+  void capture_ar_rollback_snapshot(const GpuSamplingOptions &sampling);
 
   struct PrefillPipeSlot {
     Ref token_ids;
@@ -21478,6 +21547,12 @@ U32 QwenForward::position() const { return impl_->next_position; }
 U32 QwenForward::ar_virtual_position() const noexcept {
   return impl_->next_position + impl_->ar_in_flight_count_;
 }
+U32 QwenForward::ar_rollback_distance() const noexcept {
+  const auto &p = *impl_;
+  if (!p.ar_rollback_valid_ || p.next_position < p.ar_rollback_base_pos_)
+    return 0U;
+  return (p.next_position - p.ar_rollback_base_pos_) + p.ar_in_flight_count_;
+}
 bool QwenForward::can_pipeline_ar(
     const GpuSamplingOptions &sampling) const noexcept {
   if (impl_->qwen4_needs_cpu_ple_staging())
@@ -21496,11 +21571,14 @@ bool QwenForward::can_pipeline_ar(
     return false;
   if (!p.valid_sampling_options(sampling, /*is_verify=*/false))
     return false;
-  // Require GPU-authoritative sampling so device-fed token_ids[0] is 0-ULP exact:
+  // Require GPU-authoritative sampling:
   // LegacyRejectionV1 is 100% GPU-authoritative at all temperatures;
-  // PositionCoupledV1 is 100% GPU-authoritative when greedy (temp <= 0 or top_k == 1).
+  // PositionCoupledV1 is GPU-authoritative when greedy (temp <= 0 or top_k == 1)
+  // and for bounded top_k (1 <= top_k <= kMaxGpuTopK) using per-pipe-slot
+  // compact_ids/compact_scores (with automatic 1-step rollback on rare FP64 ties).
   if (sampling.contract == SamplingContract::PositionCoupledV1 &&
-      sampling.temperature > 0.0F && sampling.top_k != 1U)
+      sampling.temperature > 0.0F &&
+      (sampling.top_k == 0U || sampling.top_k > kMaxGpuTopK))
     return false;
   return true;
 }
@@ -21523,6 +21601,14 @@ QwenAsyncArStep QwenForward::enqueue_ar_step(const GpuSamplingOptions &sampling,
   const U32 vpos = p.next_position + p.ar_in_flight_count_;
   if (vpos >= p.max_context)
     throw std::out_of_range("Qwen async AR context exhausted");
+  if (!p.ar_replaying_) {
+    if (seed_first) {
+      p.capture_ar_rollback_snapshot(sampling);
+      p.ar_rollback_tokens_.push_back(first_token);
+    } else if (p.ar_rollback_valid_) {
+      p.ar_rollback_tokens_.push_back(0U);
+    }
+  }
   const U32 v_active_pos = p.page_pool ? p.page_pool->active_kv_tokens() : vpos;
 
   const U32 slot_i = p.ar_pipe_cursor_ & 1U;
@@ -21635,13 +21721,31 @@ QwenForwardResult QwenForward::finish_ar_step(QwenAsyncArStep &&step) {
       .submission = std::move(sub),
   };
   std::memcpy(&result.token, tok_bytes.data(), 4);
+  const U32 gpu_tok = result.token;
   if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
     U32 flag = 0;
     std::memcpy(&flag, tok_bytes.data() + 4, 4);
     if (flag & 2U)
       throw std::runtime_error("nonfinite position target logits");
+    if ((flag & (1U | 4U)) != 0U && ap.position_ids.buffer != nullptr &&
+        ap.position_scores.buffer != nullptr) {
+      result.token = p.resolve_position_sampled_token(
+          gpu_tok, flag, st.sampling, U64(st.step_position) + 1ULL,
+          ap.position_ids.buffer, ap.position_ids.offset,
+          ap.position_scores.buffer, ap.position_scores.offset, Ref{},
+          result.host_read_bytes);
+      result.ar_feed_diverged = (result.token != gpu_tok);
+    }
   } else if (result.token >= p.v) {
     throw std::runtime_error("nonfinite or invalid legacy sampled token");
+  }
+  if (!p.ar_replaying_ && p.ar_rollback_valid_ &&
+      st.step_position >= p.ar_rollback_base_pos_) {
+    const std::size_t next_idx =
+        std::size_t((st.step_position + 1U) - p.ar_rollback_base_pos_);
+    if (next_idx < p.ar_rollback_tokens_.size()) {
+      p.ar_rollback_tokens_[next_idx] = result.token;
+    }
   }
   return result;
 }
@@ -22500,6 +22604,7 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
   auto &p = *impl_;
   p.ensure_kv_awake();
   p.require_no_async_in_flight("execute");
+  p.clear_ar_rollback_snapshot(false);
   p.execution_started = true;
   p.state_dirty_ = true;
   if (p.pending_verify)
@@ -23697,6 +23802,137 @@ private:
 };
 
 } // namespace
+
+void QwenForward::Impl::capture_ar_rollback_snapshot(
+    const GpuSamplingOptions &sampling) {
+  const auto layout = compute_uma_slab_layout(*this, next_position);
+  ar_rollback_refs_ = layout.gdn_refs;
+  ar_rollback_offsets_ = layout.gdn_slab_offsets;
+  ar_rollback_slab_bytes_ = layout.total_slab_bytes;
+  if (layout.total_slab_bytes > 0ULL) {
+    const U64 slab_quantum =
+        (layout.feature_bytes == 0ULL && !config.is_qwen4_exp)
+            ? 4096ULL
+            : (h >= 1024U ? (16ULL << 20) : (64ULL << 10));
+    if (!ar_rollback_slab_ ||
+        ar_rollback_slab_->size() < layout.total_slab_bytes) {
+      auto pool = uma_pool_shared();
+      if (ar_rollback_slab_) {
+        pool->recycle(std::move(ar_rollback_slab_));
+      }
+      ar_rollback_slab_ =
+          pool->acquire(context, layout.total_slab_bytes, slab_quantum);
+    }
+    execute_uma_slab_copy(*this, layout, *ar_rollback_slab_,
+                          /*pack_to_slab=*/true, next_position);
+  }
+  ar_rollback_base_pos_ = next_position;
+  ar_rollback_tail_q_valid_ = kv_tail_q_valid_rows_;
+  ar_rollback_pipe_cursor_ = ar_pipe_cursor_ & 1U;
+  ar_rollback_sampling_ = sampling;
+  ar_rollback_tokens_.clear();
+  ar_rollback_valid_ = true;
+}
+
+void QwenForward::rollback_ar_step(QwenAsyncArStep &&step,
+                                   U32 extra_committed_steps) {
+  std::optional<QwenAsyncArStep> opt_step(std::move(step));
+  rollback_ar_overshoot(std::move(opt_step), extra_committed_steps);
+}
+
+void QwenForward::rollback_ar_overshoot(
+    std::optional<QwenAsyncArStep> &&in_flight, U32 extra_committed_steps) {
+  auto &p = *impl_;
+  bool had_in_flight = false;
+  if (in_flight.has_value() && in_flight->impl_ && in_flight->impl_->active &&
+      in_flight->impl_->owner == this) {
+    auto &st = *in_flight->impl_;
+    st.active = false;
+    (void)p.context.wait_submission(std::move(st.pending));
+    if (st.generation != p.async_generation_) {
+      return;
+    }
+    if (p.ar_in_flight_count_ > 0U) {
+      --p.ar_in_flight_count_;
+    }
+    had_in_flight = true;
+  }
+  if (p.ar_in_flight_count_ != 0U) {
+    throw std::logic_error(
+        "Qwen AR overshoot rollback requires zero remaining in-flight steps");
+  }
+  const U32 avail =
+      (p.ar_rollback_valid_ && p.next_position >= p.ar_rollback_base_pos_)
+          ? (p.next_position - p.ar_rollback_base_pos_)
+          : 0U;
+  const U32 extra = std::min(extra_committed_steps, avail);
+  if (!had_in_flight && extra == 0U) {
+    return;
+  }
+  const U32 target_pos = p.next_position - extra;
+  p.has_last_logits = false;
+  p.last_trace_tokens = 0U;
+
+  // Fast 0-dispatch path for pure paged-KV models with zero recurrent/ring state.
+  if (p.page_pool != nullptr && p.ar_rollback_slab_bytes_ == 0ULL &&
+      !p.has_kv_tail_q_ring()) {
+    if (p.page_pool->tokens() > target_pos) {
+      p.page_pool->truncate(target_pos);
+    }
+    p.next_position = target_pos;
+    if (p.ar_rollback_valid_ && target_pos >= p.ar_rollback_base_pos_) {
+      const std::size_t keep = std::size_t(target_pos - p.ar_rollback_base_pos_);
+      if (p.ar_rollback_tokens_.size() > keep) {
+        p.ar_rollback_tokens_.resize(keep);
+      }
+      p.ar_pipe_cursor_ = (p.ar_rollback_pipe_cursor_ + U32(keep)) & 1U;
+    }
+    return;
+  }
+
+  if (!p.ar_rollback_valid_ || target_pos < p.ar_rollback_base_pos_) {
+    if (p.page_pool != nullptr && p.page_pool->tokens() > target_pos) {
+      p.page_pool->truncate(target_pos);
+    }
+    p.next_position = target_pos;
+    return;
+  }
+
+  const U32 base_pos = p.ar_rollback_base_pos_;
+  const U32 replay_count = target_pos - base_pos;
+  if (p.ar_rollback_tokens_.size() < replay_count) {
+    throw std::logic_error(
+        "Qwen AR overshoot rollback missing committed replay token history");
+  }
+  if (p.page_pool != nullptr && p.page_pool->tokens() > base_pos) {
+    p.page_pool->truncate(base_pos);
+  }
+  if (p.ar_rollback_slab_bytes_ > 0ULL && p.ar_rollback_slab_ != nullptr) {
+    UmaSlabLayout layout;
+    layout.gdn_refs = p.ar_rollback_refs_;
+    layout.gdn_slab_offsets = p.ar_rollback_offsets_;
+    layout.total_slab_bytes = p.ar_rollback_slab_bytes_;
+    execute_uma_slab_copy(p, layout, *p.ar_rollback_slab_,
+                          /*pack_to_slab=*/false, base_pos);
+  }
+  p.next_position = base_pos;
+  p.kv_tail_q_valid_rows_ = p.ar_rollback_tail_q_valid_;
+  p.ar_pipe_cursor_ = p.ar_rollback_pipe_cursor_;
+
+  struct ReplayGuard {
+    bool &flag;
+    explicit ReplayGuard(bool &f) noexcept : flag(f) { flag = true; }
+    ~ReplayGuard() { flag = false; }
+  } replay_guard{p.ar_replaying_};
+
+  for (U32 i = 0U; i < replay_count; ++i) {
+    auto rep_step = enqueue_ar_step(p.ar_rollback_sampling_,
+                                    /*seed_first=*/true,
+                                    p.ar_rollback_tokens_[i]);
+    (void)finish_ar_step(std::move(rep_step));
+  }
+  p.ar_rollback_tokens_.resize(replay_count);
+}
 
 QwenUmaContinuation QwenForward::checkpoint_uma() const {
   const auto &p = *impl_;
