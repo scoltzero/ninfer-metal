@@ -29,7 +29,8 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                             Ref yarn_table = {}, Ref index_done = {},
                             Ref qsa_pages = {}, Ref kv_page_scores = {},
                             U32 page_tokens = 64U,
-                            bool use_route_b_nax = false) {
+                            bool use_route_b_nax = false,
+                            bool allow_q4_35b_shared_bt8 = false) {
   const U32 nh = config.indexer_n_heads, d = config.indexer_head_dim,
             ratio = config.indexer_compress_ratio;
   const U32 budget = U32(config.indexer_budget);
@@ -123,27 +124,57 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
       }
 
       if (!disable_idx_bt_fused && t >= 2U && t <= 8U && nh == 4U && d == 128U) {
-        const U32 max_tgs_per_tok = (t <= 2U) ? 32U : ((t <= 4U) ? 20U : 12U);
-        const U32 multi_tgs =
-            std::clamp<U32>(max_useful_tgs, 1U, max_tgs_per_tok);
+        // [MODEL:Qwen4-35B-A3B] Stage 5 1A: 8-query shared pooled-key QSA indexer
+        // reads pooled[] once across t=2..8 (-70% @ 16K) with 0-ULP score parity.
+        const bool use_shared_bt8 =
+            allow_q4_35b_shared_bt8 && config.is_qwen4_exp &&
+            config.hidden_size == 2048 && config.num_experts == 256 &&
+            !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_BT8_SHARED");
         const auto kv_cfg = words({eff_page_tokens, track_flag});
         U64 off = 0ULL;
-        if (yarn_table.buffer != nullptr) {
-          auto &sc = e.emit(
-              "qwen_forward", "qwen4_index_bt_multi_scores_kv_accel_yarn",
-              {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
-              {index_qk, q_norm, k_norm, raw, pooled, index_scores, qsa_pages,
-               page_scores_ref, yarn_table});
-          off = e.dynamic(sc, 9, params, tw, pw);
-          e.constant(sc, 10, kv_cfg);
+        if (use_shared_bt8) {
+          const U32 shared_tgs =
+              (active_blocks <= 2048U)
+                  ? std::clamp<U32>(1U + (active_blocks + 7U) / 8U, 16U, 80U)
+                  : 160U;
+          if (yarn_table.buffer != nullptr) {
+            auto &sc = e.emit(
+                "qwen_forward", "qwen4_index_bt8_shared_scores_kv_accel_yarn",
+                {.width = U64(shared_tgs) * 256U, .height = 1U}, {.width = 256},
+                {index_qk, q_norm, k_norm, raw, pooled, index_scores, qsa_pages,
+                 page_scores_ref, yarn_table});
+            off = e.dynamic(sc, 9, params, tw, pw);
+            e.constant(sc, 10, kv_cfg);
+          } else {
+            auto &sc = e.emit(
+                "qwen_forward", "qwen4_index_bt8_shared_scores_kv_accel",
+                {.width = U64(shared_tgs) * 256U, .height = 1U}, {.width = 256},
+                {index_qk, q_norm, k_norm, raw, pooled, index_scores, qsa_pages,
+                 page_scores_ref});
+            off = e.dynamic(sc, 8, params, tw, pw);
+            e.constant(sc, 9, kv_cfg);
+          }
         } else {
-          auto &sc = e.emit(
-              "qwen_forward", "qwen4_index_bt_multi_scores_kv_accel",
-              {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
-              {index_qk, q_norm, k_norm, raw, pooled, index_scores, qsa_pages,
-               page_scores_ref});
-          off = e.dynamic(sc, 8, params, tw, pw);
-          e.constant(sc, 9, kv_cfg);
+          const U32 max_tgs_per_tok = (t <= 2U) ? 32U : ((t <= 4U) ? 20U : 12U);
+          const U32 multi_tgs =
+              std::clamp<U32>(max_useful_tgs, 1U, max_tgs_per_tok);
+          if (yarn_table.buffer != nullptr) {
+            auto &sc = e.emit(
+                "qwen_forward", "qwen4_index_bt_multi_scores_kv_accel_yarn",
+                {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
+                {index_qk, q_norm, k_norm, raw, pooled, index_scores, qsa_pages,
+                 page_scores_ref, yarn_table});
+            off = e.dynamic(sc, 9, params, tw, pw);
+            e.constant(sc, 10, kv_cfg);
+          } else {
+            auto &sc = e.emit(
+                "qwen_forward", "qwen4_index_bt_multi_scores_kv_accel",
+                {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
+                {index_qk, q_norm, k_norm, raw, pooled, index_scores, qsa_pages,
+                 page_scores_ref});
+            off = e.dynamic(sc, 8, params, tw, pw);
+            e.constant(sc, 9, kv_cfg);
+          }
         }
         if (!skip_select) {
           auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
@@ -314,21 +345,47 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
     }
 
     if (!disable_idx_bt_fused && t >= 2U && t <= 8U && nh == 4U && d == 128U) {
-      const U32 max_tgs_per_tok = (t <= 2U) ? 32U : ((t <= 4U) ? 20U : 12U);
-      const U32 multi_tgs =
-          std::clamp<U32>(max_useful_tgs, 1U, max_tgs_per_tok);
-      if (yarn_table.buffer != nullptr) {
-        auto &sc = e.emit(
-            "qwen_forward", "qwen4_index_bt_multi_scores_yarn",
-            {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
-            {index_qk, q_norm, k_norm, raw, pooled, index_scores, yarn_table});
-        e.dynamic(sc, 7, params, tw, pw);
+      // [MODEL:Qwen4-35B-A3B] Stage 5 1A: 8-query shared pooled-key QSA indexer
+      // (non-kv_accel path) reads pooled[] once across t=2..8 with 0-ULP parity.
+      const bool use_shared_bt8 =
+          allow_q4_35b_shared_bt8 && config.is_qwen4_exp &&
+          config.hidden_size == 2048 && config.num_experts == 256 &&
+          !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_BT8_SHARED");
+      if (use_shared_bt8) {
+        const U32 shared_tgs =
+            (active_blocks <= 2048U)
+                ? std::clamp<U32>(1U + (active_blocks + 7U) / 8U, 16U, 80U)
+                : 160U;
+        if (yarn_table.buffer != nullptr) {
+          auto &sc = e.emit(
+              "qwen_forward", "qwen4_index_bt8_shared_scores_yarn",
+              {.width = U64(shared_tgs) * 256U, .height = 1U}, {.width = 256},
+              {index_qk, q_norm, k_norm, raw, pooled, index_scores, yarn_table});
+          e.dynamic(sc, 7, params, tw, pw);
+        } else {
+          auto &sc = e.emit(
+              "qwen_forward", "qwen4_index_bt8_shared_scores",
+              {.width = U64(shared_tgs) * 256U, .height = 1U}, {.width = 256},
+              {index_qk, q_norm, k_norm, raw, pooled, index_scores});
+          e.dynamic(sc, 6, params, tw, pw);
+        }
       } else {
-        auto &sc = e.emit(
-            "qwen_forward", "qwen4_index_bt_multi_scores",
-            {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
-            {index_qk, q_norm, k_norm, raw, pooled, index_scores});
-        e.dynamic(sc, 6, params, tw, pw);
+        const U32 max_tgs_per_tok = (t <= 2U) ? 32U : ((t <= 4U) ? 20U : 12U);
+        const U32 multi_tgs =
+            std::clamp<U32>(max_useful_tgs, 1U, max_tgs_per_tok);
+        if (yarn_table.buffer != nullptr) {
+          auto &sc = e.emit(
+              "qwen_forward", "qwen4_index_bt_multi_scores_yarn",
+              {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
+              {index_qk, q_norm, k_norm, raw, pooled, index_scores, yarn_table});
+          e.dynamic(sc, 7, params, tw, pw);
+        } else {
+          auto &sc = e.emit(
+              "qwen_forward", "qwen4_index_bt_multi_scores",
+              {.width = U64(multi_tgs) * 256U, .height = t}, {.width = 256},
+              {index_qk, q_norm, k_norm, raw, pooled, index_scores});
+          e.dynamic(sc, 6, params, tw, pw);
+        }
       }
       auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
                          {.width = 256U, .height = t}, {.width = 256U},
@@ -403,7 +460,8 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
     std::vector<std::byte> params, std::optional<U32> tok_word,
     std::optional<U32> pos_word, U32 gpu_cores = 80U,
     bool allow_split = true, Ref split_done = {},
-    bool use_nax_prefill = false, bool allow_dynamic_gqa12_bt = false) {
+    bool use_nax_prefill = false, bool allow_dynamic_gqa12_bt = false,
+    bool allow_q4_35b_gqa8_mma = false) {
   const U32 qh = U32(c.num_attention_heads);
   const U32 kvh = U32(c.num_key_value_heads);
   const U32 gqa = qh / kvh;
@@ -482,11 +540,19 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
   //     - Self-merge (`OMLX_M5_QSA_GQA12_2PASS=0`): 1-pass
   //       `gqa12_mma_split_fused_*_hd256`.
   const U32 mma_base_tgs = t * kvh * tgs_per_kv;
-  if (gqa12_kv_eligible && !disable_gqa12_mma && allow_split &&
-      gqa12_token_eligible && gqa >= 6U && gqa <= 12U && ratio == 4U &&
-      page_tokens >= 4U && (page_tokens & 3U) == 0U && mma_base_tgs <= 128U &&
-      split_max.buffer != nullptr && split_sum.buffer != nullptr &&
-      split_output.buffer != nullptr) {
+  // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1B: 256-thr (8-SG, <=54 GPR, 0 B spill)
+  // exact [8, 256] GQA-8 MMA Split-KV eliminating gqa12_mma's 50% dead rows & 108-GPR
+  // cliff (Affine4 planar) and SIMT 32x redundant KV reads (BF16 FP32 HDR-safe).
+  const bool use_q4_35b_gqa8_mma =
+      allow_q4_35b_gqa8_mma && c.is_qwen4_exp && c.hidden_size == 2048 &&
+      c.num_experts == 256 && gqa == 8U && c.head_dim == 256 &&
+      (kv_mode == 2U || kv_mode == 0U) && t >= 2U && t <= 8U &&
+      gqa12_use_2pass && !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA8_MMA");
+  if ((gqa12_kv_eligible || use_q4_35b_gqa8_mma) && !disable_gqa12_mma &&
+      allow_split && gqa12_token_eligible && gqa >= 6U && gqa <= 12U &&
+      ratio == 4U && page_tokens >= 4U && (page_tokens & 3U) == 0U &&
+      mma_base_tgs <= 128U && split_max.buffer != nullptr &&
+      split_sum.buffer != nullptr && split_output.buffer != nullptr) {
     const U64 mma_elem_bytes = (kv_mode == 0U) ? 4ULL : 2ULL;
     const U64 meta_unit = U64(t) * U64(qh) * 4ULL;
     const U64 out_unit = U64(t) * U64(qh) * 256ULL * mma_elem_bytes;
@@ -494,7 +560,10 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
         std::min(split_max.bytes, split_sum.bytes) / meta_unit;
     const U64 max_out = split_output.bytes / out_unit;
     const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
-    const U32 target_tgs = (gpu_cores >= 64U) ? 80U : 32U;
+    const U32 target_tgs =
+        use_q4_35b_gqa8_mma
+            ? ((gpu_cores >= 64U) ? ((t <= 4U) ? 240U : 320U) : 128U)
+            : ((gpu_cores >= 64U) ? 80U : 32U);
     const U32 target_splits = std::max<U32>(
         1U, (target_tgs + mma_base_tgs - 1U) / mma_base_tgs);
     const U32 max_ctx_blocks =
@@ -506,18 +575,23 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
 
     if (gqa12_use_2pass && mma_splits >= 2U) {
       const char *partial_fn =
-          (kv_mode == 2U)
-              ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
-              : (kv_mode == 1U)
-                    ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
-                    : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256";
+          use_q4_35b_gqa8_mma
+              ? ((kv_mode == 0U)
+                     ? "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256"
+                     : "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256")
+              : (kv_mode == 2U)
+                    ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
+                    : (kv_mode == 1U)
+                          ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
+                          : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256";
+      const U32 partial_thr = use_q4_35b_gqa8_mma ? 256U : 128U;
       const char *merge_fn =
           (kv_mode == 0U) ? "qwen4_sparse_attention_split_merge_f32_hd256"
                           : "qwen4_sparse_attention_split_merge_hd256";
       auto &partial = e.emit(
           "qwen_forward", partial_fn,
-          {.width = U64(mma_splits) * 128U, .height = mma_base_tgs},
-          {.width = 128U},
+          {.width = U64(mma_splits) * U64(partial_thr), .height = mma_base_tgs},
+          {.width = partial_thr},
           {q_ref, state_k, state_v, split_max, split_sum, split_output,
            table_ref, selected_ref});
       param_offsets.push_back(

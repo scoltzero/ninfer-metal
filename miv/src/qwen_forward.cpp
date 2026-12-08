@@ -6321,6 +6321,12 @@ public:
             (sage2_enabled_ ||
              prefill_options_.attention_mode == PrefillAttentionMode::Sage2) &&
             has_optional_kernel("attention_sage2", want_nax_prefill_fn);
+        // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1B: 256-thr (8-SG, <=54 GPR)
+        // exact [8, 256] GQA-8 MMA Split-KV for affine4_planar (kv_mode == 2)
+        // and HDR-safe BF16 FP32 (kv_mode == 0), M=2..8; matches reference
+        // within <0.5 BF16 ULP and runs under PositionCoupledV1 just like gqa12_mma.
+        const bool allow_q4_35b_gqa8_mma =
+            c.is_qwen4_exp && h == 2048U && c.num_experts == 256;
         const auto offs = emit_qwen4_sparse_attention_hd256(
             e, c, t, qsa_kv_mode, q_ref, gate_ref, state_block.state0,
             state_block.state1, mix_ref, qsa_table_ref,
@@ -6330,7 +6336,8 @@ public:
             /*allow_split=*/use_qsa_nax_prefill
                 ? false
                 : (split || compiling_verify_ || t <= 16U),
-            qsa_split_done_buf_, use_qsa_nax_prefill);
+            qsa_split_done_buf_, use_qsa_nax_prefill,
+            /*allow_dynamic_gqa12_bt=*/false, allow_q4_35b_gqa8_mma);
         if (qsa_pos_patches) {
           for (const U64 off : offs)
             qsa_pos_patches->emplace_back(off, 4U);
@@ -7348,13 +7355,18 @@ public:
         (sage2_enabled_ ||
          prefill_options_.attention_mode == PrefillAttentionMode::Sage2) &&
         has_optional_kernel("attention_sage2", "qwen4_index_scores_nax");
+    // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1A: 0-ULP bit-exact 8-query shared
+    // pooled-key QSA indexer for M=2..8 (identical FP accumulation order to T=1
+    // & bt_multi_scores -> PositionCoupledV1 / RowExactPortableV1 safe!).
+    const bool allow_q4_35b_shared_bt8 =
+        config.is_qwen4_exp && h == 2048U && config.num_experts == 256;
     emit_qwen4_index(e, config, so.max_context, t, index_qk, sb.index_raw,
                      sb.index_pooled, direct(b.get("index_q_layernorm"), d),
                      direct(b.get("index_k_layernorm"), d), index_query,
                      index_scores, index_selected, 0, 1,
                      rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{},
                      Ref{}, qsa_pages_ref, page_scores_ref, 64U,
-                     use_route_b_nax);
+                     use_route_b_nax, allow_q4_35b_shared_bt8);
   }
 
   bool has_optional_kernel(const std::string &lib, const std::string &fn) {
@@ -11844,6 +11856,11 @@ public:
                     ? std::min(skey.qsa_context_env, sp.max_context)
                     : 0U;
             e.clear_dynamic_parameter_cache();
+            // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1A: 0-ULP bit-exact 8-query shared
+            // pooled-key QSA indexer for M=2..8 on packed_batch slots.
+            const bool allow_q4_35b_shared_bt8 =
+                config.is_qwen4_exp && h == 2048U &&
+                config.num_experts == 256;
             const U64 idx_off = detail::forward::emit_qwen4_index(
                 e, config, sp.max_context, w_b,
                 row_slice_ref(index_qk, r_off, w_b, idx_qk_cols), sb.index_raw,
@@ -11851,7 +11868,8 @@ public:
                 sp.index_scores, sp.index_selected, std::nullopt, std::nullopt,
                 slot_use_yarn ? sp.rope_yarn_table_ref_ : Ref{}, Ref{},
                 use_logical_qsa_pages ? qsa_setups[b_idx].qsa_table_ref : Ref{},
-                use_logical_qsa_pages ? sp.kv_page_scores_ : Ref{}, 64U, false);
+                use_logical_qsa_pages ? sp.kv_page_scores_ : Ref{}, 64U, false,
+                allow_q4_35b_shared_bt8);
             push_pos_patch(U32(b_idx), idx_off, 1U,
                            qsa_setups[b_idx].qsa_pos_kind);
 
@@ -11949,8 +11967,18 @@ public:
             }
 
             const U32 mma_base_tgs = w_b * kvh * tgs_per_kv;
-            if (gqa12_kv_ok && !disable_gqa12_mma && gqa12_tok_ok &&
-                gqa >= 6U && gqa <= 12U && ratio == 4U &&
+            // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1B: 256-thr (8-SG, <=54 GPR)
+            // exact [8, 256] GQA-8 MMA Split-KV for packed_batch Wave B (M=2..8,
+            // both Affine4 planar and HDR-safe BF16 FP32).
+            const bool use_q4_35b_gqa8_mma =
+                config.is_qwen4_exp && config.hidden_size == 2048 &&
+                config.num_experts == 256 && gqa == 8U &&
+                config.head_dim == 256 && (kv_mode == 2U || kv_mode == 0U) &&
+                w_b >= 2U && w_b <= 8U && gqa12_use_2pass &&
+                !detail::forward::qwen4_index_env_enabled(
+                    "OMLX_M5_DISABLE_QSA_GQA8_MMA");
+            if ((gqa12_kv_ok || use_q4_35b_gqa8_mma) && !disable_gqa12_mma &&
+                gqa12_tok_ok && gqa >= 6U && gqa <= 12U && ratio == 4U &&
                 mma_base_tgs <= 128U && sp.split_max.buffer != nullptr &&
                 sp.split_sum.buffer != nullptr &&
                 sp.split_output.buffer != nullptr) {
@@ -11963,7 +11991,11 @@ public:
               const U64 max_out = sp.split_output.bytes / out_unit;
               const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
               const U32 total_target_tgs =
-                  (silicon_tuning.gpu_cores >= 64U) ? 80U : 32U;
+                  use_q4_35b_gqa8_mma
+                      ? ((silicon_tuning.gpu_cores >= 64U)
+                             ? ((w_b <= 4U) ? 240U : 320U)
+                             : 128U)
+                      : ((silicon_tuning.gpu_cores >= 64U) ? 80U : 32U);
               const U32 slot_target_tgs = std::max<U32>(
                   16U, total_target_tgs / std::max<U32>(1U, U32(B)));
               const U32 target_splits = std::max<U32>(
@@ -11981,15 +12013,21 @@ public:
 
               if (gqa12_use_2pass && mma_splits >= 2U) {
                 const char *partial_fn =
-                    (kv_mode == 2U)
-                        ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
-                        : (kv_mode == 1U)
-                              ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
-                              : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256";
+                    use_q4_35b_gqa8_mma
+                        ? ((kv_mode == 0U)
+                               ? "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256"
+                               : "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256")
+                        : (kv_mode == 2U)
+                              ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
+                              : (kv_mode == 1U)
+                                    ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
+                                    : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256";
+                const U32 partial_thr = use_q4_35b_gqa8_mma ? 256U : 128U;
                 auto &partial = e.emit(
                     "qwen_forward", partial_fn,
-                    {.width = U64(mma_splits) * 128U, .height = mma_base_tgs},
-                    {.width = 128U},
+                    {.width = U64(mma_splits) * U64(partial_thr),
+                     .height = mma_base_tgs},
+                    {.width = partial_thr},
                     {su.q_s, sb.state0, sb.state1, sp.split_max, sp.split_sum,
                      sp.split_output, su.qsa_table_ref, sel_ref},
                     first_wave_b1);

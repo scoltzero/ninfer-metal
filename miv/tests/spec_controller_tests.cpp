@@ -435,21 +435,22 @@ void test_qwen4_35b_dflash2_backoff_and_phase_reset() {
   cfg35.is_qwen4_exp = true;
   cfg35.qsa_kv_budget = 2048U;
 
-  // 1. Moderate T=0.6 <think> turbulence (pos-0 survival ~0.27, below old 0.35
-  //    cliff but above 0.23 floor) must stay at full BM=8 K=7 instead of gating.
-  {
-    AdaptiveSpecController ctrl(cfg35);
-    require(std::abs(ctrl.ema_draft_base_ms() - 1.52) < 1e-9,
-            "Qwen4-35B-A3B BF16 DFlash2 draft_base_ms prior must be 1.52 ms");
-    const std::array<std::uint32_t, 5> think_pat{0U, 0U, 1U, 0U, 0U};
-    for (const std::uint32_t acc : think_pat) {
-      ctrl.observe_round(0U, 7U, acc, true, 1.5, 7.2, 0.2, 8U);
+    // 1. Moderate T=0.6 <think> turbulence (pos-0 survival ~0.27, above 0.14
+    //    adversarial floor) trims to exact bucket K=3..4 instead of gating to K=0.
+    {
+      AdaptiveSpecController ctrl(cfg35);
+      require(std::abs(ctrl.ema_draft_base_ms() - 1.74) < 1e-9,
+              "Qwen4-35B-A3B BF16 DFlash2 draft_base_ms prior must be 1.74 ms");
+      ctrl.reset_slot(0U, 0.6F);
+      const std::array<std::uint32_t, 5> think_pat{0U, 0U, 1U, 0U, 0U};
+      for (const std::uint32_t acc : think_pat) {
+        ctrl.observe_round(0U, 7U, acc, true, 1.95, 10.36, 0.08, 8U);
+      }
+      const auto dec = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
+      require(!dec.gated && (dec.k == 3U || dec.k == 4U),
+              "Qwen4-35B-A3B moderate <think> survival (~0.27) must trim to K=3..4 without gating, got k=" +
+                  std::to_string(dec.k));
     }
-    const auto dec = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
-    require(!dec.gated && dec.k == 7U,
-            "Qwen4-35B-A3B moderate <think> survival (~0.27) must stay at K=7, got k=" +
-                std::to_string(dec.k));
-  }
 
   // 2. Sustained 0-accept collapse (10 rounds -> survival[0] ~0.099 < 0.14) gates
   //    to K=0, probes after 2 rounds at full BM=8 K=7, caps backoff <= 8 rounds
@@ -497,8 +498,10 @@ void test_qwen4_35b_dflash2_backoff_and_phase_reset() {
       }
     }
     const auto recovered = ctrl.select_single_depth({0U, 7U, 8192U, 0.6F});
-    require(!recovered.gated && !recovered.probe && recovered.k == 7U,
-            "Qwen4-35B-A3B probe accepting >=1 proposal must recover to K=7 immediately");
+    require(!recovered.gated && !recovered.probe && recovered.k >= 3U &&
+                recovered.k <= 7U && recovered.k != 6U,
+            "Qwen4-35B-A3B probe accepting >=1 proposal must exit backoff immediately to active bucket {3,4,5,7}, got k=" +
+                std::to_string(recovered.k));
   }
 
   // 3. Explicit </think> phase transition reset immediately unlocks gated K=0
@@ -559,6 +562,160 @@ void test_qwen4_35b_dflash2_backoff_and_phase_reset() {
         flash_ctrl.select_single_depth({0U, 5U, 8192U, 0.7F});
     require(flash_probe.probe && flash_probe.k == 3U,
             "Flash-Next B=1 probe after 8 rounds must remain K=3");
+  }
+}
+
+void test_qwen4_35b_stage5_b1_dynamic_k() {
+  SpecControllerConfig cfg35;
+  cfg35.mode = SpecSearchMode::Auto;
+  cfg35.max_draft_tokens = 7U;
+  cfg35.max_slots = 4U;
+  cfg35.hidden_size = 2048U;
+  cfg35.num_layers = 40U;
+  cfg35.full_attn_layers = 10U;
+  cfg35.num_experts = 256U;
+  cfg35.experts_per_token = 8U;
+  cfg35.warmup_rounds = 4U;
+  cfg35.max_batch_verify_tokens = 64U;
+  cfg35.gpu_cores = 80U;
+  cfg35.bandwidth_scale_vs_ultra = 1.0;
+  cfg35.is_qwen4_exp = true;
+  cfg35.qsa_kv_budget = 2048U;
+
+  // 1. Post-Plan-1 16K B=1 verify cost curve calibration (< 1.5% vs M5 Ultra)
+  //    and B>=2 curve isolation.
+  {
+    AdaptiveSpecController ctrl(cfg35);
+    const std::array<std::pair<std::uint32_t, double>, 7> measured{{
+        {1U, 1.000},
+        {2U, 1.288},
+        {3U, 1.400},
+        {4U, 1.526},
+        {5U, 1.642},
+        {6U, 1.776},
+        {8U, 1.990},
+    }};
+    for (const auto &[m, ref] : measured) {
+      const double pred = ctrl.verify_cost_multiplier(m, 1U);
+      const double rel = std::abs(pred - ref) / ref;
+      require(rel < 0.015,
+              "Qwen4-35B-A3B B=1 verify_cost_multiplier drift at M=" +
+                  std::to_string(m) + ": pred=" + std::to_string(pred) +
+                  " ref=" + std::to_string(ref));
+    }
+    // B=2 uses multi-slot formula (0.78*1.07 + 0.22*U(8)/8 != B=1 formula).
+    require(ctrl.verify_cost_multiplier(8U, 2U) >
+                ctrl.verify_cost_multiplier(8U, 1U) + 0.05,
+            "Qwen4-35B-A3B B>=2 cost multiplier must stay isolated from B=1");
+  }
+
+  // 2. Low-T (T=0.2 W1 / T=0.0 W4): warms up at K=7 and holds K=7 under
+  //    realistic heavy-tail W1 acceptance (AL~4.8 with 7-accept code sweeps).
+  {
+    AdaptiveSpecController ctrl(cfg35);
+    ctrl.reset_slot(0U, 0.2F);
+    const std::array<std::uint32_t, 4> w1_warm{3U, 7U, 5U, 7U};
+    for (std::uint32_t r = 0U; r < 4U; ++r) {
+      const auto d = ctrl.select_single_depth({0U, 7U, 8192U, 0.2F});
+      require(!d.gated && d.k == 7U,
+              "W1 T=0.2 warmup must stay at K=7, got k=" + std::to_string(d.k));
+      ctrl.observe_round(0U, 7U, w1_warm[r], true, 1.95, 10.20, 0.08, 8U);
+    }
+    const std::array<std::uint32_t, 6> w1_steady{2U, 7U, 5U, 7U, 4U, 7U};
+    for (std::uint32_t r = 0U; r < 12U; ++r) {
+      const auto d = ctrl.select_single_depth({0U, 7U, 8192U, 0.2F});
+      require(!d.gated && d.k == 7U,
+              "W1 T=0.2 high-AL steady state must hold K=7, got k=" +
+                  std::to_string(d.k));
+      ctrl.observe_round(0U, d.k, w1_steady[r % w1_steady.size()], true, 1.95,
+                         10.20, 0.08, d.k + 1U);
+    }
+    // Genuinely low-AL T=0.2 regime shift (AL~1.5) still exceeds the 8%
+    // downsize hysteresis once smooth EMA converges and cleanly trims to K=3.
+    for (std::uint32_t r = 0U; r < 48U; ++r) {
+      ctrl.observe_round(0U, 7U, (r % 2U == 0U) ? 1U : 0U, true, 1.95, 10.20,
+                         0.08, 8U);
+    }
+    const auto d_low = ctrl.select_single_depth({0U, 7U, 8192U, 0.2F});
+    require(!d_low.gated && d_low.k == 3U,
+            "genuinely low-AL T=0.2 stream must still trim to K=3, got k=" +
+                std::to_string(d_low.k));
+  }
+
+  // 3. High-T (T=0.6 W2 <think>): warms up at K=4, trims to K=3..4 under
+  //    AL~2.0..2.3, NEVER picks K=6 (even at limit=6), triggers periodic K=7
+  //    anti-lock probe every 20 rounds, and immediately rebounds to K=7 on
+  //    </think> phase exit (even at T=0.6).
+  {
+    AdaptiveSpecController ctrl(cfg35);
+    ctrl.reset_slot(0U, 0.6F);
+    for (std::uint32_t r = 0U; r < 4U; ++r) {
+      const auto d = ctrl.select_single_depth({0U, 7U, 15600U, 0.6F});
+      require(!d.gated && d.k == 4U,
+              "W2 T=0.6 initial warmup must use K=4, got k=" +
+                  std::to_string(d.k));
+      ctrl.observe_round(0U, 4U, (r % 2U == 0U) ? 1U : 2U, true, 1.87, 8.56,
+                         0.08, 5U);
+    }
+    // Check limit=6 never emits K=6 (M=7 pads to M=8).
+    {
+      const auto d6 = ctrl.select_single_depth({0U, 6U, 15600U, 0.6F});
+      require(d6.k != 6U && (d6.k == 3U || d6.k == 4U || d6.k == 5U),
+              "Qwen4-35B-A3B B=1 must never emit K=6, got k=" +
+                  std::to_string(d6.k));
+    }
+    // Steady-state <think> (AL ~ 2.1): picks K=3 and fires anti-lock K=7 probe
+    // on the 24th round below K=7.
+    ctrl.reset_slot(0U, 0.6F);
+    for (std::uint32_t r = 0U; r < 4U; ++r) {
+      (void)ctrl.select_single_depth({0U, 7U, 15600U, 0.6F});
+      ctrl.observe_round(0U, 4U, (r % 2U == 0U) ? 1U : 0U, true, 1.87, 8.56,
+                         0.08, 5U);
+    }
+    bool saw_anti_lock_probe = false;
+    std::uint32_t low_k_count = 0U;
+    for (std::uint32_t r = 0U; r < 28U; ++r) {
+      const auto d = ctrl.select_single_depth({0U, 7U, 15600U, 0.6F});
+      require(!d.gated && d.k != 6U,
+              "W2 <think> must stay active and never pick K=6");
+      if (d.probe) {
+        require(d.k == 7U, "anti-lock probe must use K=7");
+        saw_anti_lock_probe = true;
+      } else {
+        require(d.k == 3U || d.k == 4U,
+                "W2 <think> AL~2.1 must choose K=3..4, got k=" +
+                    std::to_string(d.k));
+        ++low_k_count;
+      }
+      ctrl.observe_round(0U, d.k, (r % 3U == 0U) ? 2U : 1U, true, 1.84, 7.97,
+                         0.08, d.k + 1U);
+    }
+    require(saw_anti_lock_probe && low_k_count >= 20U,
+            "W2 <think> must run K=3..4 with periodic K=7 anti-lock probe");
+
+    // </think> phase exit at T=0.6 -> immediate rebound to K=7 (bypassing K=4
+    // high-T warmup) and stays K=7 when answer phase has high acceptance!
+    ctrl.on_thinking_phase_exit(0U, 0.6F);
+    const std::array<std::uint32_t, 4> ans_pat{3U, 7U, 5U, 7U};
+    for (std::uint32_t r = 0U; r < 8U; ++r) {
+      const auto d = ctrl.select_single_depth({0U, 7U, 16000U, 0.6F});
+      require(!d.gated && d.k == 7U,
+              "W2 answer phase after </think> must hold K=7, got k=" +
+                  std::to_string(d.k));
+      ctrl.observe_round(0U, 7U, ans_pat[r % ans_pat.size()], true, 1.95, 10.36,
+                         0.08, 8U);
+    }
+  }
+
+  // 4. B=2 concurrency on Qwen4-35B-A3B remains on auto_qwen4_ultra_bounded
+  //    (zero regression for B>=2).
+  {
+    AdaptiveSpecController ctrl(cfg35);
+    const std::array<SpecSlotQuery, 2> q_b2{{{0U, 7U, 15600U, 0.6F},
+                                             {1U, 7U, 15600U, 0.6F}}};
+    const auto d_b2 = ctrl.select_batch_depths(q_b2);
+    require(d_b2[0].k == 7U && d_b2[1].k == 7U,
+            "Qwen4-35B-A3B B=2 warmup must remain untouched at K=7");
   }
 }
 
@@ -728,6 +885,7 @@ int main(int argc, char **argv) {
     test_qwen4_mtp_depth_controller_and_batch_allocator();
     test_legacy_non_qwen4_invariants();
     test_qwen4_35b_dflash2_backoff_and_phase_reset();
+    test_qwen4_35b_stage5_b1_dynamic_k();
     test_option_a_gpu_lossless_rejection_verifier(argc > 0 ? argv[0] : nullptr);
     std::cout << "{\"passed\":true,\"suite\":\"qwen4_spec_controller\"}\n";
     return 0;
