@@ -3486,8 +3486,13 @@ public:
             ? U32(config.indexer_n_heads + 1) * U32(config.indexer_head_dim)
             : 0U;
     const bool defer_idx_t1 = (e.profile.capacity == 1U);
+    // [MODEL:Qwen4-35B-A3B] Defer QSA index_qk_proj up to M<=24 so packed/verify QKV+index_qk stays 4-in-1 fused.
+    const U32 defer_idx_bm8_cap =
+        (config.is_qwen4_exp && h == 2048U && config.num_experts == 256)
+            ? 24U
+            : 8U;
     const bool defer_idx_bm8 =
-        (e.profile.capacity >= 2U && e.profile.capacity <= 8U &&
+        (e.profile.capacity >= 2U && e.profile.capacity <= defer_idx_bm8_cap &&
          affine_nax_active() && affine_nax_concat4_bm8_enabled());
     if (config.is_qwen4_exp && (defer_idx_t1 || defer_idx_bm8) &&
         !explicit_t.has_value() && !skip_fwht64 && idx_out > 0U &&
@@ -4419,9 +4424,22 @@ public:
     if (t < 2u || t > 24u || sel_t > 24u) {
       return false;
     }
+    const bool fwht = parts[0].has_fwht64();
+    // [MODEL:Qwen4-35B-A3B] Support homogeneous FWHT-64 groups in BM=8 hybrid concat4
+    // via single shared emit_fwht64_bf16 + 60-GPR hybrid_concat4_bm8 (gated off RowExactPortableV1).
+    const bool allow_fwht_concat4 =
+        fwht && config.is_qwen4_exp && h == 2048U &&
+        config.num_experts == 256 &&
+        linear_policy != LinearNumericPolicy::RowExactPortableV1 &&
+        fwht_scratch.buffer != nullptr &&
+        fwht_scratch.bytes >= U64(t) * U64(k) * 2ULL;
+    if (fwht && !allow_fwht_concat4) {
+      return false;
+    }
     std::array<const TiledAffineWeight *, 4> tws{};
     for (std::size_t i = 0; i < parts.size(); ++i) {
-      if (parts[i].has_fwht64() || !use_affine_nax_for_weight(parts[i], sel_t)) {
+      if (parts[i].has_fwht64() != fwht ||
+          !use_affine_nax_for_weight(parts[i], sel_t)) {
         return false;
       }
       const auto *tw = affine_nax_cache->find(parts[i].object_id);
@@ -4436,9 +4454,15 @@ public:
                                                 silicon_tuning.gpu_cores)) {
       return false;
     }
-    linear_affine_nax_hybrid_concat4_bm8(e, tw_span, x_bf16, outs, explicit_t,
+    Ref eff_x = x_bf16;
+    if (fwht) {
+      detail::forward::emit_fwht64_bf16(e, x_bf16, fwht_scratch, k, explicit_t);
+      eff_x = fwht_scratch;
+    }
+    linear_affine_nax_hybrid_concat4_bm8(e, tw_span, eff_x, outs, explicit_t,
                                          silicon_tuning.gpu_cores);
-    const std::string grp = affine_nax_hybrid_concat4_bm8_group(tw_span, k);
+    const std::string grp = affine_nax_hybrid_concat4_bm8_group(tw_span, k) +
+                            (fwht ? ".fwht64" : "");
     for (std::size_t i = 0; i < parts.size(); ++i) {
       e.record_weight(parts[i], part_ns[i], k, "affine_nax_m5_v1",
                       "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1",
@@ -7223,8 +7247,33 @@ public:
 
   Ref gdn_t1_done_buf_{};
   Ref gdn_t1_rec_scratch_buf_{};
+  Ref gdn_t8_nonverify_qkv_{};
+  Ref gdn_t8_nonverify_keys_{};
+  Ref gdn_t8_nonverify_decays_{};
+  Ref gdn_t8_nonverify_deltas_{};
   Ref qsa_index_bt_done_buf_{};
   std::unordered_map<std::string, bool> optional_kernel_cache_{};
+
+  void ensure_slot_gdn_nonverify_t8_scratch() {
+    if (gdn_t8_nonverify_qkv_.buffer) {
+      return;
+    }
+    const U32 kh = U32(config.linear_num_key_heads);
+    const U32 hv = U32(config.linear_num_value_heads);
+    const U32 kd = U32(config.linear_key_head_dim);
+    auto align256 = [](U64 v) -> U64 { return (v + 255ULL) & ~255ULL; };
+    const U64 qkv_b = align256(8ULL * U64(conv) * 2ULL);
+    const U64 keys_b = align256(8ULL * U64(kh) * U64(kd) * 4ULL);
+    const U64 dec_b = align256(8ULL * U64(hv) * 4ULL);
+    const U64 del_b = align256(8ULL * U64(gv) * 4ULL);
+    const U64 total_b = qkv_b + keys_b + dec_b + del_b;
+    auto buf = std::make_unique<MetalBuffer>(context.make_private_buffer(total_b));
+    gdn_t8_nonverify_qkv_ = Ref{buf.get(), 0ULL, qkv_b};
+    gdn_t8_nonverify_keys_ = Ref{buf.get(), qkv_b, keys_b};
+    gdn_t8_nonverify_decays_ = Ref{buf.get(), qkv_b + keys_b, dec_b};
+    gdn_t8_nonverify_deltas_ = Ref{buf.get(), qkv_b + keys_b + dec_b, del_b};
+    buffers.push_back(std::move(buf));
+  }
 
   void ensure_slot_gdn_mega_scratch() {
     const U32 hv = U32(config.linear_num_value_heads);
@@ -7646,7 +7695,17 @@ public:
 
     // Stage-4 P5a: 1-Dispatch T=2..8 GDN Verify Mega-Kernel (auto-activates
     // once gdn_layer.metal exposes omlx_m5_qwen4_gdn_verify_t8_{s4|s8}_mega*).
-    if (verify && fused_verify_conv && !inspect_tensors_workspace && q4 &&
+    // [MODEL:Qwen4-35B-A3B] Also allow 2-dispatch mega + replay_prefix_commit_history
+    // for non-verify T=2..8 (cutting 4->2 dispatches/layer across 30 GDN layers, 0-ULP).
+    const bool q4_nonverify_t8_mega =
+        !verify && q4 && h == 2048U && config.num_experts == 256 &&
+        !compiling_verify_exact_t1_ && !inspect_tensors_workspace &&
+        !eff_out_w4a4 && !eff_out_w4a8 && !out_f16 && t >= 2U && t <= 8U &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_SPEC_FUSION") &&
+        !detail::forward::env_flag_enabled(
+            "OMLX_M5_DISABLE_Q4_GDN_T8_NONVERIFY_MEGA");
+    if (((verify && fused_verify_conv) || q4_nonverify_t8_mega) &&
+        !inspect_tensors_workspace && q4 &&
         t >= 2U && t <= 8U && kd == 128U && vd == 128U &&
         c.linear_conv_kernel_dim == 4U && c.linear_num_key_heads > 0 &&
         c.linear_num_value_heads >= c.linear_num_key_heads &&
@@ -7671,6 +7730,17 @@ public:
         mega_fn += "_f16state";
       if (has_optional_kernel("gdn_layer", mega_fn)) {
         ensure_gdn_mega_scratch();
+        if (q4_nonverify_t8_mega) {
+          ensure_slot_gdn_nonverify_t8_scratch();
+        }
+        const Ref rqkv =
+            q4_nonverify_t8_mega ? gdn_t8_nonverify_qkv_ : state_block.replay_qkv;
+        const Ref rkeys =
+            q4_nonverify_t8_mega ? gdn_t8_nonverify_keys_ : state_block.replay_keys;
+        const Ref rdec =
+            q4_nonverify_t8_mega ? gdn_t8_nonverify_decays_ : state_block.replay_decays;
+        const Ref rdel =
+            q4_nonverify_t8_mega ? gdn_t8_nonverify_deltas_ : state_block.replay_deltas;
         auto &mega = e.emit(
             "gdn_layer", mega_fn,
             {.width = U64(slices) * 128ULL,
@@ -7678,11 +7748,20 @@ public:
             {.width = 128U},
             {qkv_ref, conv_w, state_block.state1, a_ref, b_ref, a_log, dt_bias,
              state_block.state0, z_ref, gdn_norm,
-             out_f16 ? f16_scratch : mix_ref, state_block.replay_qkv,
-             state_block.replay_keys, state_block.replay_decays,
-             state_block.replay_deltas, gdn_t1_rec_scratch_buf_,
-             gdn_t1_done_buf_});
+             out_f16 ? f16_scratch : mix_ref, rqkv, rkeys, rdec, rdel,
+             gdn_t1_rec_scratch_buf_, gdn_t1_done_buf_});
         e.dynamic(mega, 17, params, tok_w6);
+        if (q4_nonverify_t8_mega) {
+          const U64 state_tgs = (U64(gv) * (kd >> 2U) + 127ULL) >> 7ULL;
+          const U64 hist_tgs = (U64(conv >> 2U) + 127ULL) >> 7ULL;
+          auto &commit_d = e.emit(
+              "gdn_layer",
+              st_f16 ? "omlx_m5_gdn_replay_prefix_commit_history_f16state"
+                     : "omlx_m5_gdn_replay_prefix_commit_history",
+              {.width = (state_tgs + hist_tgs) * 128ULL}, {.width = 128U},
+              {state_block.state0, rkeys, rdec, rdel, state_block.state1, rqkv});
+          e.dynamic(commit_d, 6, params, tok_w6);
+        }
         if (out_f16) {
           e.mark_sublayer("linear_gdn_out", U16(block.layer_index));
           linear_from_f16(e, out_w, f16_scratch, f16_ones_scale, delta, h, gv);
@@ -9477,6 +9556,21 @@ public:
             *io_sq_slot = std::nullopt;
           return;
         }
+        // [MODEL:Qwen4-35B-A3B] Lock-free router_gemv + pre-FWHT64 SwiGLU + <=48-GPR down_v4
+        // (0-ULP row-exact across T=1..8 via identical SIMD binary-tree reduction).
+        if (config.is_qwen4_exp && h == 2048U && num_exp == 256U && f == 512U &&
+            top_k == 8U && is_m9_miv && !trace_routes && !gw.has_fwht64() &&
+            !fuse_sq_t1 && !moe9_fused_enabled() &&
+            emit_moe9_q4_v4_bt(
+                e, moe_nax_ws, rw, sgate_w, gw, uw, dw, sgw, suw, sdw,
+                affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
+                router, route_ids, route_scores, shared_gate, delta, 1U, h, f,
+                top_k, num_exp, config.norm_topk_prob, explicit_t,
+                expert_output)) {
+          if (io_sq_slot != nullptr)
+            *io_sq_slot = std::nullopt;
+          return;
+        }
         bool q4_shared_prelaunched = false;
         if (config.is_qwen4_exp) {
           if (!emit_moe9_router_qwen4_fused_bt(
@@ -9691,6 +9785,21 @@ public:
                 moe_nax_ws.fused_sync, t, h, f, top_k, num_exp,
                 config.norm_topk_prob, /*qwen4_round=*/true, layer_index,
                 silicon_tuning.gpu_cores, explicit_t, expert_output)) {
+          if (io_sq_slot != nullptr)
+            *io_sq_slot = std::nullopt;
+          return;
+        }
+        // [MODEL:Qwen4-35B-A3B] Lock-free BM<=8 router_gemv + pre-FWHT64 SwiGLU + <=48-GPR down_v4
+        // (0-ULP row-exact across T=1..8 via identical SIMD binary-tree reduction).
+        if (config.is_qwen4_exp && h == 2048U && num_exp == 256U && f == 512U &&
+            top_k == 8U && t >= 2U && t <= 8U && is_m9_miv_bt && !trace_routes &&
+            !gw.has_fwht64() && !fuse_sq_bt && !moe9_fused_enabled() &&
+            emit_moe9_q4_v4_bt(
+                e, moe_nax_ws, rw, sgate_w, gw, uw, dw, sgw, suw, sdw,
+                affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
+                router, route_ids, route_scores, shared_gate, delta, t, h, f,
+                top_k, num_exp, config.norm_topk_prob, explicit_t,
+                expert_output)) {
           if (io_sq_slot != nullptr)
             *io_sq_slot = std::nullopt;
           return;
