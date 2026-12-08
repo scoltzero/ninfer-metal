@@ -627,6 +627,53 @@ int main(int argc, char **argv) {
             "WP-3: M5 Pro 20-GPU draft diverged from baseline");
       report["m5_pro_20gpu_checked"] = true;
     }
+    // Causal intra-block attention contract (`is_causal = true`):
+    // Prefix slots 0..2 (`draft_tokens = 2`) must be identical to slots 0..2 of
+    // `draft_tokens = 7`, and packed batching must reject mismatched `is_causal`.
+    {
+      auto causal_cfg = draft_config;
+      causal_cfg.is_causal = true;
+      DFlashForward causal_draft(
+          context, draft_weights, causal_cfg, 256, target.embedding_weight(),
+          target.head_weight(), test_features, argv[3], false,
+          row_exact ? LinearNumericPolicy::RowExactPortableV1
+                    : LinearNumericPolicy::Legacy,
+          position ? SamplingContract::PositionCoupledV1
+                   : SamplingContract::LegacyRejectionV1);
+      const auto ck2 =
+          causal_draft.propose(7, 33, 2, skey(0.0F, 123), true, true);
+      const auto ck7 =
+          causal_draft.propose(7, 33, 7, skey(0.0F, 123), true, true);
+      const std::size_t pref_h = 3ULL * causal_cfg.hidden_size;
+      const std::size_t pref_v = 3ULL * causal_cfg.vocabulary_size;
+      if (!std::equal(ck2.hidden.begin(), ck2.hidden.begin() + pref_h,
+                      ck7.hidden.begin()) ||
+          !std::equal(ck2.logits.begin(), ck2.logits.begin() + pref_v,
+                      ck7.logits.begin())) {
+        throw std::runtime_error(
+            "DFlashForward is_causal=true leaked future block tokens into prefix");
+      }
+      bool rejected_causal_mismatch = false;
+      try {
+        const std::array<DFlashPackedSlotSlice, 2> mixed_slices{
+            DFlashPackedSlotSlice{.slot_draft = &draft,
+                                  .anchor = 7,
+                                  .context_tokens = 8,
+                                  .draft_tokens = 3},
+            DFlashPackedSlotSlice{.slot_draft = &causal_draft,
+                                  .anchor = 7,
+                                  .context_tokens = 8,
+                                  .draft_tokens = 3}};
+        static_cast<void>(draft.propose_packed_batch(mixed_slices));
+      } catch (const std::invalid_argument &) {
+        rejected_causal_mismatch = true;
+      }
+      if (!rejected_causal_mismatch) {
+        throw std::runtime_error(
+            "DFlashForward packed batch accepted mismatched is_causal slots");
+      }
+      report["is_causal_checked"] = true;
+    }
     std::ofstream(std::filesystem::path(argv[2]) / "native-traces.json")
         << traces.dump();
     report["passed"] = passed;

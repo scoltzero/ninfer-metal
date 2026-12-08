@@ -1,6 +1,7 @@
 #include "serve/config.h"
 
 #include "omlx_m5/artifact.h"
+#include "omlx_m5/model_config.h"
 #include "omlx_m5/mtp_forward.h"
 #include "omlx_m5/uma_memory_arbiter.h"
 
@@ -1155,6 +1156,57 @@ resolve_draft_config_dir(const std::filesystem::path &base_dir) {
   return base_dir;
 }
 
+// [MODEL:Qwen4-35B-A3B] Lock native BF16 companion draft (`Qwen4-35B-A3B-MIVFP4e-DFlash2`, 754 MiB)
+// as the default companion draft for Qwen4-35B-A3B when `--draft-dir` is not explicitly set.
+std::optional<std::filesystem::path>
+find_default_qwen4_35b_a3b_bf16_dflash2_dir(
+    const std::filesystem::path &raw_model_dir) {
+  if (raw_model_dir.empty()) {
+    return std::nullopt;
+  }
+  std::error_code ec;
+  std::filesystem::path norm_dir = raw_model_dir.lexically_normal();
+  if (norm_dir.filename().empty() && norm_dir.has_parent_path()) {
+    norm_dir = norm_dir.parent_path();
+  }
+  const auto cfg_path = norm_dir / "config.json";
+  if (!std::filesystem::is_regular_file(cfg_path, ec)) {
+    return std::nullopt;
+  }
+  try {
+    const auto config = load_qwen_model_config(cfg_path);
+    const auto h = config.hidden_size;
+    if (!(config.is_qwen4_exp && h == 2048 && config.num_experts == 256)) {
+      return std::nullopt;
+    }
+  } catch (...) {
+    return std::nullopt;
+  }
+  const auto parent = norm_dir.parent_path();
+  if (parent.empty()) {
+    return std::nullopt;
+  }
+  const std::string base_name = norm_dir.filename().string();
+  const std::array<std::filesystem::path, 3> candidates = {
+      parent / (base_name + "-DFlash2"),
+      parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2",
+      parent / "Qwen4-35B-A3B-DFlash2",
+  };
+  for (const auto &cand : candidates) {
+    if (!std::filesystem::is_directory(cand, ec)) {
+      continue;
+    }
+    if (!find_omlxm5_in_dir(cand).has_value()) {
+      continue;
+    }
+    const auto cfg_dir = resolve_draft_config_dir(cand);
+    if (std::filesystem::is_regular_file(cfg_dir / "config.json", ec)) {
+      return cand;
+    }
+  }
+  return std::nullopt;
+}
+
 bool config_json_has_mtp(const std::filesystem::path &config_path) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(config_path, ec)) {
@@ -1643,6 +1695,18 @@ void resolve_auto_speculative(ModelServeConfig &model_cfg) {
         if (model_cfg.draft_dir.empty()) {
           model_cfg.draft_dir = resolve_draft_config_dir(dflash_dir).string();
         }
+        model_cfg.spec_backend_auto = false;
+        return;
+      }
+    }
+    // [MODEL:Qwen4-35B-A3B] Default auto-speculative discovery to sibling native BF16 DFlash2 companion.
+    if (const auto bf16_dir =
+            find_default_qwen4_35b_a3b_bf16_dflash2_dir(model_dir);
+        bf16_dir.has_value()) {
+      if (const auto art = find_omlxm5_in_dir(*bf16_dir); art.has_value()) {
+        model_cfg.spec_backend = SpeculativeBackend::dflash2;
+        model_cfg.draft_artifact = art->string();
+        model_cfg.draft_dir = resolve_draft_config_dir(*bf16_dir).string();
         model_cfg.spec_backend_auto = false;
         return;
       }
@@ -3945,6 +4009,23 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   ModelServeConfig resolved = model_cfg;
   expand_model_paths(resolved);
   resolve_auto_speculative(resolved);
+  // [MODEL:Qwen4-35B-A3B] Also resolve sibling native BF16 DFlash2 companion when
+  // `--spec-backend dflash2` is explicitly selected without `--draft-dir`.
+  if (resolved.spec_backend == SpeculativeBackend::dflash2 &&
+      resolved.draft_dir.empty() && resolved.draft_artifact.empty() &&
+      !resolved.model_dir.empty()) {
+    std::error_code ec;
+    const std::filesystem::path mdir(resolved.model_dir);
+    const auto in_tree_df = mdir / "dflash2";
+    if (std::filesystem::is_directory(in_tree_df, ec) &&
+        find_omlxm5_in_dir(in_tree_df).has_value()) {
+      resolved.draft_dir = resolve_draft_config_dir(in_tree_df).string();
+    } else if (const auto bf16_dir =
+                   find_default_qwen4_35b_a3b_bf16_dflash2_dir(mdir);
+               bf16_dir.has_value()) {
+      resolved.draft_dir = resolve_draft_config_dir(*bf16_dir).string();
+    }
+  }
 
   LoadOptions opts;
   opts.model_dir = resolved.model_dir;

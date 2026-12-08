@@ -259,6 +259,65 @@ void check_fixture(const std::filesystem::path &artifact_path,
                maximum_error(r64_a.logits, r64_a2.logits) == 0.0F,
            "DFlash2 context_tokens=64 leaked stale workspace state");
   }
+
+  // Causal vs bidirectional intra-block attention contract:
+  // When `is_causal == true`, rows 0..2 (`width = 3`) must be bit-identical
+  // between `draft_tokens = 2` and `draft_tokens = 7` (future `[MASK]` slots
+  // 3..7 are strictly masked out), whereas `is_causal == false` attends to all
+  // block tokens and diverges.
+  {
+    int causal_tag = 0;
+    const std::filesystem::path causal_cfg_path =
+        std::filesystem::temp_directory_path() /
+        ("b5_dflash2_causal_cfg_" +
+         std::to_string(reinterpret_cast<std::uintptr_t>(&causal_tag)) +
+         ".json");
+    Json raw_cfg;
+    {
+      std::ifstream cfg_in(config_path);
+      cfg_in >> raw_cfg;
+    }
+    raw_cfg["is_causal"] = true;
+    {
+      std::ofstream cfg_out(causal_cfg_path);
+      cfg_out << raw_cfg.dump(2);
+    }
+    const auto parsed_causal =
+        omlx::m5::load_dflash2_model_config(causal_cfg_path);
+    expect(parsed_causal.is_causal,
+           "DFlash2 failed to parse is_causal=true");
+
+    auto causal_prog = omlx::m5::DFlash2DraftProgram::create(
+        artifact_path, causal_cfg_path, OMLX_M5_DFLASH2_PROGRAM_METALLIB_PATH,
+        {.max_context = 16, .max_draft_tokens = 7});
+    std::filesystem::remove(causal_cfg_path);
+
+    const auto &ccfg = causal_prog.config();
+    const std::size_t twidth = ccfg.target_layer_ids.size() * ccfg.hidden_size;
+    std::vector<float> ctx_feat(4U * twidth, 0.0F);
+    for (std::size_t i = 0; i < ctx_feat.size(); ++i) {
+      ctx_feat[i] = float(int(i % 11U) - 5) * 0.07F;
+    }
+    const auto c_k2 =
+        causal_prog.propose(anchor, ctx_feat, 4U, 2U, 0.0F, 17U, 4U);
+    const auto c_k7 =
+        causal_prog.propose(anchor, ctx_feat, 4U, 7U, 0.0F, 17U, 4U);
+    const std::size_t prefix_h = 3U * ccfg.hidden_size;
+    const std::size_t prefix_v = 3U * ccfg.vocabulary_size;
+    expect(maximum_error(std::span(c_k2.hidden).first(prefix_h),
+                         std::span(c_k7.hidden).first(prefix_h)) == 0.0F &&
+               maximum_error(std::span(c_k2.logits).first(prefix_v),
+                             std::span(c_k7.logits).first(prefix_v)) == 0.0F,
+           "DFlash2 is_causal=true leaked future block tokens into prefix");
+
+    const auto b_k2 =
+        program.propose(anchor, ctx_feat, 4U, 2U, 0.0F, 17U, 4U);
+    const auto b_k7 =
+        program.propose(anchor, ctx_feat, 4U, 7U, 0.0F, 17U, 4U);
+    expect(maximum_error(std::span(b_k2.hidden).first(prefix_h),
+                         std::span(b_k7.hidden).first(prefix_h)) > 1.0e-6F,
+           "DFlash2 is_causal=false unexpectedly ignored future block tokens");
+  }
 }
 
 void check_qwen38_flash_next_dflash2_config() {

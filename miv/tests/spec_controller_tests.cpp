@@ -439,6 +439,8 @@ void test_qwen4_35b_dflash2_backoff_and_phase_reset() {
   //    cliff but above 0.23 floor) must stay at full BM=8 K=7 instead of gating.
   {
     AdaptiveSpecController ctrl(cfg35);
+    require(std::abs(ctrl.ema_draft_base_ms() - 1.52) < 1e-9,
+            "Qwen4-35B-A3B BF16 DFlash2 draft_base_ms prior must be 1.52 ms");
     const std::array<std::uint32_t, 5> think_pat{0U, 0U, 1U, 0U, 0U};
     for (const std::uint32_t acc : think_pat) {
       ctrl.observe_round(0U, 7U, acc, true, 1.5, 7.2, 0.2, 8U);

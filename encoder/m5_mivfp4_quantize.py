@@ -300,13 +300,31 @@ def classify_mivfp4_headers(
         if ple_only_affine:
             tensors = backbone
     if ma._is_dflash2_config(cfg):
+        raw_ic = cfg.get("is_causal")
+        if raw_ic is not None and not isinstance(raw_ic, bool):
+            return SourceClassification(
+                kind="unsupported",
+                recommended_tier="blocked",
+                allow_mivfp4=False,
+                allow_transcode=False,
+                allow_as_sensitivity=False,
+                reason=f"DFlash2 config.json has non-boolean is_causal={raw_ic!r}.",
+            )
+        # [MODEL:Qwen4-35B-A3B] Lock native BF16 as recommended companion draft tier for Qwen4-35B-A3B DFlash2.
+        df_sub = cfg.get("dflash_config") if isinstance(cfg.get("dflash_config"), dict) else {}
+        is_qwen4_35b_a3b_df = (
+            int(cfg.get("hidden_size") or 0) == 2048
+            and int(cfg.get("intermediate_size") or 0) == 6144
+            and int(cfg.get("num_hidden_layers") or 0) == 5
+            and len(df_sub.get("target_layer_ids") or ()) == 5
+        )
         return SourceClassification(
             kind="dflash2",
-            recommended_tier="q8",
+            recommended_tier="bf16" if is_qwen4_35b_a3b_df else "q8",
             allow_mivfp4=True,
             allow_transcode=False,
             allow_as_sensitivity=False,
-            reason="DFlash2 speculative draft checkpoint -> eligible for Q8 / BF16 native .miv packing.",
+            reason="DFlash2 speculative draft checkpoint -> eligible for BF16 / Q8 native .miv packing.",
         )
     qspec = ma.quant_spec(cfg, "")
     qmode = str(qspec.get("mode") or qspec.get("quant_method") or "").lower()
@@ -2108,6 +2126,11 @@ def rotate_companion_dflash2_checkpoint(
         memory_budget_gib=memory_budget_gib,
     )
     try:
+        raw_ic = src.config.get("is_causal")
+        if raw_ic is not None and not isinstance(raw_ic, bool):
+            raise ValueError(
+                f"DFlash2 draft requires boolean or null is_causal in config.json, got {raw_ic!r}"
+            )
         rep = ma.write_dflash2_artifact(
             src,
             art_out,

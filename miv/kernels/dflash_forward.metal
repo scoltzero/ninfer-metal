@@ -561,9 +561,107 @@ kernel void omlx_m5_draft_context_rope_cache_append(
   }
 }
 
+// Fused 5-layer context K RMSNorm + RoPE + KV ring-cache append from a single
+// [tokens, 5 * 2 * kv] all-layer KV projection output (eliminates 8 barriers +
+// 8 micro-dispatches per incremental context update).
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_draft_context_rope_cache_append_5layer(
+    device const bfloat *context_kv [[buffer(0)]],
+    device const bfloat *k_weight0 [[buffer(1)]],
+    device const bfloat *k_weight1 [[buffer(2)]],
+    device const bfloat *k_weight2 [[buffer(3)]],
+    device const bfloat *k_weight3 [[buffer(4)]],
+    device const bfloat *k_weight4 [[buffer(5)]],
+    device bfloat *ck0 [[buffer(6)]],
+    device bfloat *cv0 [[buffer(7)]],
+    device bfloat *ck1 [[buffer(8)]],
+    device bfloat *cv1 [[buffer(9)]],
+    device bfloat *ck2 [[buffer(10)]],
+    device bfloat *cv2 [[buffer(11)]],
+    device bfloat *ck3 [[buffer(12)]],
+    device bfloat *cv3 [[buffer(13)]],
+    device bfloat *ck4 [[buffer(14)]],
+    device bfloat *cv4 [[buffer(15)]],
+    constant ContextRopeAppendParams &p [[buffer(16)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 group [[threadgroup_position_in_grid]]) {
+  if (p.capacity == 0u || p.kv_heads == 0u)
+    return;
+  const uint heads5 = 5u * p.kv_heads;
+  const uint t = group.y / heads5;
+  if (t >= p.tokens)
+    return;
+  const uint lh = group.y % heads5;
+  const uint layer = lh / p.kv_heads;
+  const uint head = lh % p.kv_heads;
+
+  device const bfloat *k_weight = k_weight0;
+  device bfloat *cache_keys = ck0;
+  device bfloat *cache_values = cv0;
+  if (layer == 1u) {
+    k_weight = k_weight1;
+    cache_keys = ck1;
+    cache_values = cv1;
+  } else if (layer == 2u) {
+    k_weight = k_weight2;
+    cache_keys = ck2;
+    cache_values = cv2;
+  } else if (layer == 3u) {
+    k_weight = k_weight3;
+    cache_keys = ck3;
+    cache_values = cv3;
+  } else if (layer == 4u) {
+    k_weight = k_weight4;
+    cache_keys = ck4;
+    cache_values = cv4;
+  }
+
+  const ulong kv_width = ulong(p.kv_heads) * p.dim;
+  const ulong src_k = ulong(t) * (10ul * kv_width) +
+                      ulong(layer) * (2ul * kv_width) + ulong(head) * p.dim;
+  const ulong src_v = src_k + kv_width;
+  const uint global_pos = p.position + t;
+  const uint dst_row = global_pos % p.capacity;
+  const ulong dst_off = ulong(dst_row) * kv_width + ulong(head) * p.dim;
+  const uint half_dim = p.dim >> 1u;
+
+  float square = 0.0f;
+  for (uint f = lane; f < p.dim; f += 32u) {
+    const float kv_f = float(context_kv[src_k + f]);
+    square = fma(kv_f, kv_f, square);
+  }
+  const float inverse = rsqrt(simd_sum(square) / float(p.dim) + p.epsilon);
+  const uint rope_pos =
+      (global_pos >= p.rope_anchor) ? (global_pos - p.rope_anchor) : 0u;
+  for (uint pair = lane; pair < half_dim; pair += 32u) {
+    const float left = float(bfloat(float(context_kv[src_k + pair]) * inverse *
+                                    float(k_weight[pair])));
+    const float right =
+        float(bfloat(float(context_kv[src_k + half_dim + pair]) * inverse *
+                     float(k_weight[half_dim + pair])));
+    float c = 1.0f;
+    float s = 0.0f;
+    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    cache_keys[dst_off + pair] = bfloat(left * c - right * s);
+    cache_keys[dst_off + half_dim + pair] = bfloat(left * s + right * c);
+  }
+  for (uint f = lane; f < p.dim; f += 32u) {
+    cache_values[dst_off + f] = context_kv[src_v + f];
+  }
+}
+
 struct Attention {
   uint tokens, context, query_heads, kv_heads, dim, window, capacity;
-  uint q_stride, nk_stride;
+  uint q_stride, nk_stride, is_causal;
+};
+
+struct DraftAttentionSplitParams {
+  uint tokens, context, query_heads, kv_heads, dim, window, capacity;
+  uint q_stride, nk_stride, is_causal, num_splits, g_tiles;
+};
+
+struct DraftAttentionMergeParams {
+  uint tokens, query_heads, num_splits, pad;
 };
 
 inline void draft_online_softmax_weights(float score, thread float &maximum,
@@ -610,9 +708,13 @@ kernel void omlx_m5_draft_attention(device const bfloat *q [[buffer(0)]],
   const ulong q_row_stride = p.q_stride ? ulong(p.q_stride) : qw;
   const ulong nk_row_stride = p.nk_stride ? ulong(p.nk_stride) : kw;
   const float scale = rsqrt(float(p.dim));
-  const uint first = min(
-      p.context, p.context + t >= p.window ? p.context + t - p.window + 1 : 0);
-  const uint end_idx = p.context + p.tokens;
+  const uint raw_first =
+      (p.context + t >= p.window) ? (p.context + t - p.window + 1u) : 0u;
+  const uint first =
+      (p.is_causal != 0u) ? raw_first : min(p.context, raw_first);
+  const uint end_idx =
+      (p.is_causal != 0u) ? min(p.context + p.tokens, p.context + t + 1u)
+                          : (p.context + p.tokens);
   const uint total_keys = (end_idx > first) ? (end_idx - first) : 0u;
   const uint active_sgs =
       (num_sgs > 1u && total_keys > 64u && (p.dim == 128u || p.dim == 256u))
@@ -808,7 +910,7 @@ kernel void omlx_m5_draft_attention(device const bfloat *q [[buffer(0)]],
   float4 ac0 = float4(0.0f);
   float4 ac1 = float4(0.0f);
   float maximum = -INFINITY, denominator = 0.0f;
-  for (uint index = first; index < p.context + p.tokens; ++index) {
+  for (uint index = first; index < end_idx; ++index) {
     bool noise = index >= p.context;
     uint row =
         noise ? index - p.context : (p.capacity ? index % p.capacity : 0u);
@@ -853,6 +955,254 @@ kernel void omlx_m5_draft_attention(device const bfloat *q [[buffer(0)]],
   store_o(5u, ac1.y);
   store_o(6u, ac1.z);
   store_o(7u, ac1.w);
+}
+
+// GQA-grouped split-KV causal/bidirectional draft attention for head_dim == 128.
+// Shares each KV head's 2048-token K/V slice across up to 8 GQA query heads x 2
+// block tokens (16 queries per TG, 4 KiB TG SRAM, <= 56 GPR, 0 B spill), cutting
+// redundant KV reads by up to 16x while enabling 2-TG/core residency across
+// exact 80-core waves on M5 Ultra.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_draft_attention_gqa_split(
+    device const bfloat *q [[buffer(0)]],
+    device const bfloat *nk [[buffer(1)]],
+    device const bfloat *nv [[buffer(2)]],
+    device const bfloat *ck [[buffer(3)]],
+    device const bfloat *cv [[buffer(4)]],
+    device float4 *partial_out [[buffer(5)]],
+    device float2 *partial_lse [[buffer(6)]],
+    constant DraftAttentionSplitParams &p [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 group [[threadgroup_position_in_grid]]) {
+  threadgroup bfloat4 tg_k[8][32];
+  threadgroup bfloat4 tg_v[8][32];
+
+  const uint split_id = group.x;
+  const uint t_pair = group.y & 3u;
+  const uint t_base = t_pair * 2u;
+  const uint qg = group.y >> 2u;
+  const uint kv = qg / p.g_tiles;
+  const uint g_tile = qg % p.g_tiles;
+  const uint gqa = p.query_heads / p.kv_heads;
+  const uint g_idx = g_tile * 8u + sg_id;
+  const bool head_active = (kv < p.kv_heads) && (g_idx < gqa);
+  const uint head = kv * gqa + g_idx;
+
+  if (split_id >= p.num_splits || t_base >= p.tokens || kv >= p.kv_heads) {
+    return;
+  }
+
+  const bool has_t1 = (t_base + 1u < p.tokens);
+  const uint rf0 =
+      (p.context + t_base >= p.window) ? (p.context + t_base - p.window + 1u) : 0u;
+  const uint first0 = (p.is_causal != 0u) ? rf0 : min(p.context, rf0);
+  const uint end0 = (p.is_causal != 0u)
+                        ? min(p.context + p.tokens, p.context + t_base + 1u)
+                        : (p.context + p.tokens);
+
+  uint first1 = 0xffffffffu;
+  uint end1 = 0u;
+  if (has_t1) {
+    const uint rf1 = (p.context + t_base + 1u >= p.window)
+                         ? (p.context + t_base + 1u - p.window + 1u)
+                         : 0u;
+    first1 = (p.is_causal != 0u) ? rf1 : min(p.context, rf1);
+    end1 = (p.is_causal != 0u)
+               ? min(p.context + p.tokens, p.context + t_base + 2u)
+               : (p.context + p.tokens);
+  }
+
+  uint u_first = (end0 > first0) ? first0 : 0xffffffffu;
+  uint u_end = (end0 > first0) ? end0 : 0u;
+  if (has_t1 && end1 > first1) {
+    u_first = min(u_first, first1);
+    u_end = max(u_end, end1);
+  }
+  const uint max_first = has_t1 ? max(first0, first1) : first0;
+  const uint min_end = has_t1 ? min(end0, end1) : end0;
+
+  const uint u_total = (u_end > u_first) ? (u_end - u_first) : 0u;
+  const uint chunk = (u_total + p.num_splits - 1u) / p.num_splits;
+  const uint s_beg =
+      (u_total > 0u) ? min(u_end, u_first + split_id * chunk) : 0u;
+  const uint s_end = (u_total > 0u) ? min(u_end, s_beg + chunk) : 0u;
+
+  if (s_beg >= s_end) {
+    if (head_active && lane == 0u) {
+      const ulong l0 =
+          (ulong(t_base) * p.query_heads + ulong(head)) * p.num_splits +
+          split_id;
+      partial_lse[l0] = float2(-INFINITY, 0.0f);
+      if (has_t1) {
+        partial_lse[l0 + ulong(p.query_heads) * p.num_splits] =
+            float2(-INFINITY, 0.0f);
+      }
+    }
+    return;
+  }
+
+  const ulong qw = ulong(p.query_heads) * 128ul;
+  const ulong kw = ulong(p.kv_heads) * 128ul;
+  const ulong q_row_stride = p.q_stride ? ulong(p.q_stride) : qw;
+  const ulong nk_row_stride = p.nk_stride ? ulong(p.nk_stride) : kw;
+  const float scale = rsqrt(128.0f);
+
+  float4 q0 = float4(0.0f);
+  float4 q1 = float4(0.0f);
+  if (head_active) {
+    const ulong q_col = ulong(head) * 128ul + ulong(lane) * 4ul;
+    q0 = float4(*reinterpret_cast<device const bfloat4 *>(
+        q + ulong(t_base) * q_row_stride + q_col));
+    if (has_t1) {
+      q1 = float4(*reinterpret_cast<device const bfloat4 *>(
+          q + ulong(t_base + 1u) * q_row_stride + q_col));
+    }
+  }
+
+  float4 acc0 = float4(0.0f);
+  float4 acc1 = float4(0.0f);
+  float m0 = -INFINITY, m1 = -INFINITY;
+  float d0 = 0.0f, d1 = 0.0f;
+
+  const bool full_two = has_t1 && (min_end > max_first);
+  const ulong kv_col = ulong(kv) * 128ul + ulong(lane) * 4ul;
+
+  for (uint batch = s_beg; batch < s_end; batch += 8u) {
+    const uint cnt = min(8u, s_end - batch);
+    if (sg_id < cnt) {
+      const uint index = batch + sg_id;
+      const bool noise = index >= p.context;
+      const uint row =
+          noise ? (index - p.context) : (p.capacity ? (index % p.capacity) : 0u);
+      const ulong k_stride = noise ? nk_row_stride : kw;
+      const ulong off = ulong(row) * k_stride + kv_col;
+      tg_k[sg_id][lane] =
+          *reinterpret_cast<device const bfloat4 *>((noise ? nk : ck) + off);
+      tg_v[sg_id][lane] =
+          *reinterpret_cast<device const bfloat4 *>((noise ? nv : cv) + off);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (head_active) {
+      const bool both_valid =
+          full_two && (batch >= max_first) && (batch + cnt <= min_end);
+      if (both_valid) {
+        for (uint w = 0u; w < cnt; ++w) {
+          const float4 fk = float4(tg_k[w][lane]);
+          const float4 fv = float4(tg_v[w][lane]);
+          float2 s = simd_sum(float2(dot(q0, fk), dot(q1, fk))) * scale;
+          if (!isnan(s.x)) {
+            float os = 0.0f, wt = 0.0f;
+            draft_online_softmax_weights(s.x, m0, os, wt);
+            d0 = fma(d0, os, wt);
+            acc0 = fma(float4(wt), fv, acc0 * os);
+          }
+          if (!isnan(s.y)) {
+            float os = 0.0f, wt = 0.0f;
+            draft_online_softmax_weights(s.y, m1, os, wt);
+            d1 = fma(d1, os, wt);
+            acc1 = fma(float4(wt), fv, acc1 * os);
+          }
+        }
+      } else {
+        for (uint w = 0u; w < cnt; ++w) {
+          const uint index = batch + w;
+          const float4 fk = float4(tg_k[w][lane]);
+          const float4 fv = float4(tg_v[w][lane]);
+          float2 s = simd_sum(float2(dot(q0, fk), dot(q1, fk))) * scale;
+          if (index >= first0 && index < end0 && !isnan(s.x)) {
+            float os = 0.0f, wt = 0.0f;
+            draft_online_softmax_weights(s.x, m0, os, wt);
+            d0 = fma(d0, os, wt);
+            acc0 = fma(float4(wt), fv, acc0 * os);
+          }
+          if (has_t1 && index >= first1 && index < end1 && !isnan(s.y)) {
+            float os = 0.0f, wt = 0.0f;
+            draft_online_softmax_weights(s.y, m1, os, wt);
+            d1 = fma(d1, os, wt);
+            acc1 = fma(float4(wt), fv, acc1 * os);
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (head_active) {
+    const ulong s0 =
+        (ulong(t_base) * p.query_heads + ulong(head)) * p.num_splits + split_id;
+    partial_out[s0 * 32ul + lane] = acc0;
+    if (lane == 0u) {
+      partial_lse[s0] = float2(m0, d0);
+    }
+    if (has_t1) {
+      const ulong s1 = s0 + ulong(p.query_heads) * p.num_splits;
+      partial_out[s1 * 32ul + lane] = acc1;
+      if (lane == 0u) {
+        partial_lse[s1] = float2(m1, d1);
+      }
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void omlx_m5_draft_attention_gqa_merge(
+    device const float4 *partial_out [[buffer(0)]],
+    device const float2 *partial_lse [[buffer(1)]],
+    device bfloat *output [[buffer(2)]],
+    constant DraftAttentionMergeParams &p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 group [[threadgroup_position_in_grid]]) {
+  const uint qh_idx = group.y * 2u + sg_id;
+  const uint t = qh_idx / p.query_heads;
+  const uint head = qh_idx % p.query_heads;
+  if (t >= p.tokens) {
+    return;
+  }
+  const ulong base_split =
+      (ulong(t) * p.query_heads + ulong(head)) * p.num_splits;
+  const float2 lse0 = (lane < p.num_splits) ? partial_lse[base_split + lane]
+                                            : float2(-INFINITY, 0.0f);
+  const float2 lse1 = (lane + 32u < p.num_splits)
+                          ? partial_lse[base_split + lane + 32u]
+                          : float2(-INFINITY, 0.0f);
+  const float m0 = (lse0.y > 0.0f) ? lse0.x : -INFINITY;
+  const float m1 = (lse1.y > 0.0f) ? lse1.x : -INFINITY;
+  const float m_all = simd_max(max(m0, m1));
+  const ulong out_offset = (ulong(t) * p.query_heads + ulong(head)) * 128ul;
+  device bfloat4 *ov =
+      reinterpret_cast<device bfloat4 *>(output + out_offset + lane * 4u);
+  if (!isfinite(m_all)) {
+    ov[0] = bfloat4(bfloat(0.0f));
+    return;
+  }
+  const float a0 = (lse0.y > 0.0f) ? exp(lse0.x - m_all) : 0.0f;
+  const float a1 = (lse1.y > 0.0f) ? exp(lse1.x - m_all) : 0.0f;
+  const float d_all = simd_sum(fma(lse0.y, a0, lse1.y * a1));
+  if (!(d_all > 0.0f)) {
+    ov[0] = bfloat4(bfloat(0.0f));
+    return;
+  }
+  const float inv_d = 1.0f / d_all;
+  const float sc0 = a0 * inv_d;
+  const float sc1 = a1 * inv_d;
+  float4 acc = float4(0.0f);
+  const uint n0 = min(p.num_splits, 32u);
+  for (uint s = 0u; s < n0; ++s) {
+    const float ws = simd_broadcast(sc0, ushort(s));
+    if (ws > 0.0f) {
+      acc = fma(float4(ws), partial_out[(base_split + s) * 32ul + lane], acc);
+    }
+  }
+  for (uint s = 32u; s < p.num_splits; ++s) {
+    const float ws = simd_broadcast(sc1, ushort(s - 32u));
+    if (ws > 0.0f) {
+      acc = fma(float4(ws), partial_out[(base_split + s) * 32ul + lane], acc);
+    }
+  }
+  ov[0] = bfloat4(acc);
 }
 
 // Target layer features remain on the GPU. Only newly committed rows are
@@ -1443,8 +1793,8 @@ __attribute__((always_inline)) inline void selector_compute_candidate_energies(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (threads_in_tg >= 1024u) {
-    // 32 SIMDgroups: SIMDgroup `sg` owns candidate `sg` with coalesced loads.
+  if (threads_in_tg >= p.top_k * 32u) {
+    // 1 SIMDgroup per candidate: SIMDgroup `sg` owns candidate `sg` with coalesced loads.
     if (sg < p.top_k) {
       const uint token = ids[ulong(row) * p.top_k + sg];
       if (!valid_prev || token >= p.vocab) {

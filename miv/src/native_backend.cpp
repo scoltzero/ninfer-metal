@@ -1344,9 +1344,36 @@ public:
     std::optional<ModelMaterializationPlan> draft_materialization;
     std::uint32_t effective_dflash_draft_tokens =
         options.speculative.draft_tokens;
+    std::filesystem::path effective_draft_dir(options.draft_dir);
     if (speculative) {
-      draft_config = load_dflash2_model_config(
-          std::filesystem::path(options.draft_dir) / "config.json");
+      // [MODEL:Qwen4-35B-A3B] Lock sibling native BF16 DFlash2 companion (`...-DFlash2`)
+      // as default draft directory when `options.draft_dir` is omitted.
+      const auto h = config.hidden_size;
+      if (effective_draft_dir.empty() && config.is_qwen4_exp && h == 2048 &&
+          config.num_experts == 256) {
+        std::error_code df_ec;
+        std::filesystem::path norm_dir = model_dir.lexically_normal();
+        if (norm_dir.filename().empty() && norm_dir.has_parent_path()) {
+          norm_dir = norm_dir.parent_path();
+        }
+        const auto parent = norm_dir.parent_path();
+        const std::array<std::filesystem::path, 4> cands = {
+            norm_dir / "dflash2",
+            parent / (norm_dir.filename().string() + "-DFlash2"),
+            parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2",
+            parent / "Qwen4-35B-A3B-DFlash2",
+        };
+        for (const auto &cand : cands) {
+          if (std::filesystem::is_regular_file(cand / "config.json", df_ec) &&
+              (std::filesystem::is_regular_file(cand / "model.miv", df_ec) ||
+               std::filesystem::is_regular_file(cand / "model.omlxm5", df_ec))) {
+            effective_draft_dir = cand;
+            break;
+          }
+        }
+      }
+      draft_config =
+          load_dflash2_model_config(effective_draft_dir / "config.json");
       if (effective_dflash_draft_tokens == 0u) {
         const std::uint32_t block_cap =
             draft_config.block_size > 1u ? (draft_config.block_size - 1u) : 1u;
@@ -1366,7 +1393,7 @@ public:
       if (found != options.path_overrides.end()) {
         draft_path = std::filesystem::path(found->second);
       } else {
-        const std::filesystem::path draft_base(options.draft_dir);
+        const std::filesystem::path &draft_base = effective_draft_dir;
         std::error_code draft_ec;
         draft_path =
             std::filesystem::is_regular_file(draft_base / "model.miv", draft_ec) ||
@@ -2745,10 +2772,8 @@ public:
         {"model_config", execution_file_digest(model_dir / "config.json")},
         {"draft", draft_digest},
         {"draft_config",
-         speculative
-             ? execution_file_digest(std::filesystem::path(options.draft_dir) /
-                                     "config.json")
-             : "none"},
+         speculative ? execution_file_digest(effective_draft_dir / "config.json")
+                     : "none"},
         {"numeric",
          coupled ? "linear_row_exact_portable_v1+attention.row_exact.v1+gdn."
                    "sequential.simd32.f32_state.conv_bf16.v1"

@@ -434,3 +434,76 @@ def test_dflash2_qwen4_target_model_dir_awq_only_basis(tmp_path: Path) -> None:
         assert (out_dir / "model_pack.json").is_file()
         summary, _ = ma.read_artifact(out_dir, verify_payload=True)
         assert summary["payload_verified"] is True
+
+
+def test_dflash2_preserves_is_causal_and_recommends_bf16_for_qwen4_35b_a3b(tmp_path: Path) -> None:
+    ckpt, _ = _make_dflash2_checkpoint(tmp_path / "df_causal", num_layers=2, h=128, inter=256)
+    cfg = json.loads((ckpt / "config.json").read_text(encoding="utf-8"))
+    cfg["is_causal"] = True
+    (ckpt / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    out_dir = tmp_path / "df_causal_bf16_out"
+    src = ma.SafeTensorSource(ckpt, None)
+    try:
+        ma.write_dflash2_artifact(
+            src,
+            out_dir,
+            "Qwen/Qwen4-35B-A3B-DFlash2",
+            dflash2_quant="bf16",
+            nax_pretile=True,
+            jobs=2,
+        )
+    finally:
+        src.close()
+    saved_cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert saved_cfg["is_causal"] is True
+
+    # Legacy checkpoints with is_causal=False must also preserve False (no regression).
+    legacy_ckpt, _ = _make_dflash2_checkpoint(tmp_path / "df_noncausal", num_layers=2, h=128, inter=256)
+    lcfg = json.loads((legacy_ckpt / "config.json").read_text(encoding="utf-8"))
+    lcfg["is_causal"] = False
+    (legacy_ckpt / "config.json").write_text(json.dumps(lcfg, indent=2), encoding="utf-8")
+    lout = tmp_path / "df_noncausal_out"
+    lsrc = ma.SafeTensorSource(legacy_ckpt, None)
+    try:
+        ma.write_dflash2_artifact(
+            lsrc,
+            lout,
+            "Qwen/Qwen3.8-27B-DFlash2",
+            dflash2_quant="bf16",
+            nax_pretile=True,
+            jobs=2,
+        )
+    finally:
+        lsrc.close()
+    assert json.loads((lout / "config.json").read_text(encoding="utf-8"))["is_causal"] is False
+
+    # Invalid non-boolean is_causal must fail fast in both classifier and packer.
+    bad_ckpt, _ = _make_dflash2_checkpoint(tmp_path / "df_bad_causal", num_layers=2, h=128, inter=256)
+    bad_cfg = json.loads((bad_ckpt / "config.json").read_text(encoding="utf-8"))
+    bad_cfg["is_causal"] = "true"
+    (bad_ckpt / "config.json").write_text(json.dumps(bad_cfg, indent=2), encoding="utf-8")
+    bad_cls = mq.classify_mivfp4_source(bad_ckpt)
+    assert bad_cls.kind == "unsupported"
+    bad_src = ma.SafeTensorSource(bad_ckpt, None)
+    try:
+        with pytest.raises(ValueError):
+            ma.write_dflash2_artifact(
+                bad_src,
+                tmp_path / "df_bad_out",
+                "bad/dflash2",
+                dflash2_quant="bf16",
+                jobs=2,
+            )
+    finally:
+        bad_src.close()
+
+    # Qwen4-35B-A3B DFlash2 geometry (h=2048, inter=6144, L=5, 5 taps) recommends native BF16.
+    q4_cfg = dict(cfg)
+    q4_cfg.update({"hidden_size": 2048, "intermediate_size": 6144, "num_hidden_layers": 5})
+    q4_cfg["dflash_config"] = dict(cfg["dflash_config"], target_layer_ids=[19, 23, 27, 31, 35])
+    q4_cls = mq.classify_mivfp4_headers(q4_cfg, {})
+    assert q4_cls.kind == "dflash2"
+    assert q4_cls.recommended_tier == "bf16"
+
+

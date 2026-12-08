@@ -109,6 +109,8 @@ public:
                : nullptr;
   }
 
+  [[nodiscard]] Ref all_kv() const noexcept { return all_kv_data_; }
+
   static std::shared_ptr<DFlashBf16QkvCache>
   acquire(const void *owner_key, const MetalContext &ctx,
           const std::filesystem::path &libs, const MaterializedModel &weights,
@@ -149,8 +151,18 @@ private:
     for (U32 l = 0; l < cfg.layer_count; ++l) {
       placements.push_back(arena.plan_alloc(layer_bytes, "DFlash2 BF16 QKV"));
     }
+    const U64 kv2_rows = 2ULL * U64(kv);
+    const U64 kv2_bytes = mul(kv2_rows, mul(U64(h), 2ULL));
+    std::optional<NaxSegmentArena::Placement> all_kv_placement;
+    if (cfg.layer_count == 5u) {
+      all_kv_placement =
+          arena.plan_alloc(mul(5ULL, kv2_bytes), "DFlash2 BF16 All-Layer KV");
+    }
     arena.materialize(ctx, segments_);
     layers_.resize(cfg.layer_count);
+    if (all_kv_placement.has_value()) {
+      all_kv_data_ = NaxSegmentArena::resolve(segments_, *all_kv_placement);
+    }
 
     static std::atomic<U64> pack_id{0};
     Encoder enc(ctx, libs, 1,
@@ -161,20 +173,33 @@ private:
     const U32 tg_y = std::max<U32>(1u, std::min<U32>(4u, U32(total_rows)));
     const U32 grid_x = ((vec_cols + tg_x - 1u) / tg_x) * tg_x;
     const U32 grid_y = ((U32(total_rows) + tg_y - 1u) / tg_y) * tg_y;
+    const U32 kv_grid_y = ((U32(kv2_rows) + tg_y - 1u) / tg_y) * tg_y;
     const U64 q_bytes = mul(U64(q), mul(U64(h), 2ULL));
-    const U64 kv2_bytes = mul(2ULL * U64(kv), mul(U64(h), 2ULL));
 
     for (U32 l = 0; l < cfg.layer_count; ++l) {
       const Ref qkv_ref = NaxSegmentArena::resolve(segments_, placements[l]);
       const auto p = "dflash2.layers." + std::to_string(l) + ".";
+      const Ref wk_ref =
+          plane(weights.parent_view(p + "self_attn.k_proj.weight"), "data");
+      const Ref wv_ref =
+          plane(weights.parent_view(p + "self_attn.v_proj.weight"), "data");
       auto &d = enc.emit(
           "dflash_forward", "omlx_m5_draft_pack_qkv_bf16",
           {.width = grid_x, .height = grid_y}, {.width = tg_x, .height = tg_y},
           {plane(weights.parent_view(p + "self_attn.q_proj.weight"), "data"),
-           plane(weights.parent_view(p + "self_attn.k_proj.weight"), "data"),
-           plane(weights.parent_view(p + "self_attn.v_proj.weight"), "data"),
-           qkv_ref});
+           wk_ref, wv_ref, qkv_ref});
       enc.dynamic(d, 4, words({q, kv, h}));
+      if (all_kv_data_.buffer != nullptr) {
+        const Ref dst_kv_slice{all_kv_data_.buffer,
+                               all_kv_data_.offset + U64(l) * kv2_bytes,
+                               kv2_bytes};
+        auto &dkv = enc.emit(
+            "dflash_forward", "omlx_m5_draft_pack_qkv_bf16",
+            {.width = grid_x, .height = kv_grid_y},
+            {.width = tg_x, .height = tg_y},
+            {wk_ref, wk_ref, wv_ref, dst_kv_slice});
+        enc.dynamic(dkv, 4, words({0u, kv, h}));
+      }
       layers_[l] = LayerEntry{
           .qkv_data = qkv_ref,
           .kv_data = Ref{qkv_ref.buffer, qkv_ref.offset + q_bytes, kv2_bytes},
@@ -193,6 +218,7 @@ private:
 
   std::vector<std::unique_ptr<MetalBuffer>> segments_;
   std::vector<LayerEntry> layers_;
+  Ref all_kv_data_;
 };
 
 void fnv1a_bytes(U64 &hash, const void *data, std::size_t length) {
@@ -590,6 +616,40 @@ public:
         buffers.push_back(std::move(cs_buf));
       }
     }
+    if (config.head_dim == 128U && config.sliding_window > 64U &&
+        config.key_value_heads > 0U &&
+        (config.query_heads % config.key_value_heads) == 0U &&
+        (config.query_heads / config.key_value_heads) >= 2U) {
+      const U32 gqa = config.query_heads / config.key_value_heads;
+      const U32 g_tiles = (gqa + 7U) / 8U;
+      const U32 q_groups = config.key_value_heads * g_tiles * 4U;
+      // Target 3 waves on 80-core M5 Ultra (8 * 30 = 240 TGs across 80 cores)
+      // and 2 waves on smaller GPUs.
+      const U32 target_waves = (gpu_cores >= 80U) ? 3U : 2U;
+      U32 splits = std::clamp<U32>(
+          (gpu_cores * target_waves + q_groups - 1U) / q_groups, 4U, 64U);
+      if (const char *env_sp = std::getenv("OMLX_M5_DRAFT_ATTN_SPLITS")) {
+        const unsigned long parsed = std::strtoul(env_sp, nullptr, 10);
+        if (parsed <= 64UL) {
+          splits = U32(parsed);
+        }
+      }
+      if (splits > 0U) {
+        draft_attn_splits = splits;
+        const U64 total_split_rows =
+            mul(8ULL, mul(U64(config.query_heads), U64(draft_attn_splits)));
+        const U64 pout_bytes = mul(total_split_rows, 128ULL * 4ULL);
+        const U64 plse_bytes = mul(total_split_rows, 8ULL);
+        auto pout_buf =
+            std::make_unique<MetalBuffer>(context.make_private_buffer(pout_bytes));
+        auto plse_buf =
+            std::make_unique<MetalBuffer>(context.make_private_buffer(plse_bytes));
+        draft_attn_partial_out = Ref{pout_buf.get(), 0, pout_bytes};
+        draft_attn_partial_lse = Ref{plse_buf.get(), 0, plse_bytes};
+        buffers.push_back(std::move(pout_buf));
+        buffers.push_back(std::move(plse_buf));
+      }
+    }
     const auto install_icb = [&](Profile &installed) {
       if (context.capabilities().profile.compute_icb_eligible)
         installed.icb.emplace(context.prepare_icb_profile(
@@ -734,8 +794,99 @@ public:
            std::to_string(max_context) + ".gc" + std::to_string(gpu_cores) +
            ".lsk" + std::to_string(linear_split_k_target_slices) + ".m4sr" +
            (m4_short_routes ? "1" : "0") + ".bf16nax" +
-           (bf16_nax_enabled ? "1" : "0") + ".tl-" + taps + ".ws" +
-           hex64(wsig) + ".v2";
+           (bf16_nax_enabled ? "1" : "0") + ".ic" +
+           (config.is_causal ? "1" : "0") + ".gas" +
+           std::to_string(draft_attn_splits) + ".tl-" + taps + ".ws" +
+           hex64(wsig) + ".v4";
+  }
+  U32 dflash_bf16_nax_split_k(U32 n, U32 k, U32 bk, U32 bn, U32 bm,
+                              const char *env_override = "OMLX_M5_BF16_NAX_SK") const {
+    U32 sk = bf16_nax_split_k(n, k, bk, bn, gpu_cores);
+    if (gpu_cores >= 80u && bm == 8u && bn == 16u && bk == 128u &&
+        n < 65536u && (k / bk) >= 8u && std::getenv(env_override) == nullptr &&
+        std::getenv("OMLX_M5_BF16_NAX_SK") == nullptr) {
+      sk = 8u;
+    }
+    return sk;
+  }
+  void emit_dflash_bf16_nax(Encoder &e, const MaterializedWeightView &w, Ref x,
+                            Ref y, U32 n, U32 k,
+                            std::optional<U32> explicit_t = {}) {
+    const U32 sel_t = nax_effective_select_t(e, explicit_t);
+    const U32 bk = bf16_nax_bk(k);
+    const U32 bn = bf16_nax_bn(n, bk);
+    if (!(gpu_cores >= 80u && sel_t <= 8u && bn == 16u && bk == 128u &&
+          n < 65536u && (k / bk) >= 8u &&
+          std::getenv("OMLX_M5_BF16_NAX_BN") == nullptr &&
+          std::getenv("OMLX_M5_BF16_NAX_SK") == nullptr)) {
+      linear_bf16_nax(e, w, x, y, n, k, explicit_t, gpu_cores);
+      return;
+    }
+    const U32 t = explicit_t.value_or(e.profile.capacity);
+    const U32 mp = bf16_nax_mp(t);
+    const std::optional<U32> tokens_patch =
+        explicit_t.has_value() ? std::nullopt : std::optional<U32>(3u);
+    const U32 sk = 8u;
+    const U32 padded_n = ((n + bn - 1u) / bn) * bn;
+    const U32 rf = nax_select_row_factor(sel_t);
+    const U32 sel_y_tiles = nax_y_tiles(bf16_nax_mp(sel_t), rf);
+    const U32 y_tiles = nax_y_tiles(mp, rf);
+    const U32 nsg =
+        nax_select_nsg_bn16(padded_n, sel_y_tiles, sk, gpu_cores, true);
+    std::string fn = "omlx_m5_bf16_nax_bk128_n16_sk8";
+    if (rf > 1u || nsg > 1u) {
+      fn += "_rf" + std::to_string(rf) + "_nsg" + std::to_string(nsg);
+    }
+    const U32 x_tiles = (padded_n / bn + nsg - 1u) / nsg;
+    const MetalDispatchSize grid{.width = U64(x_tiles) * 32u * sk * nsg,
+                                 .height = y_tiles};
+    const MetalDispatchSize threads{.width = 32u * sk * nsg};
+    e.profile.numeric_contract_id = "linear_row_exact_portable_v1";
+    auto &d = e.emit("bf16_nax", fn, grid, threads, {x, plane(w, "data"), y});
+    e.dynamic(d, 3, words({n, k, mp, t}), tokens_patch);
+    e.record_weight(w, n, k, "bf16_nax_m5_v1", "bf16_nax_m5_v1", {},
+                    "linear_row_exact_portable_v1", "bf16.nax.bk128.n16.sk8.v1",
+                    true, explicit_t);
+  }
+  void emit_dflash_bf16_nax_swiglu(Encoder &e,
+                                   const MaterializedWeightView &gw,
+                                   const MaterializedWeightView &uw, Ref x,
+                                   Ref y, U32 n, U32 k,
+                                   std::optional<U32> explicit_t = {}) {
+    const U32 sel_t = nax_effective_select_t(e, explicit_t);
+    const U32 bk = bf16_nax_bk(k);
+    if (!(gpu_cores >= 80u && sel_t <= 8u && bk == 128u && n < 65536u &&
+          (k / bk) >= 8u &&
+          std::getenv("OMLX_M5_BF16_NAX_SWIGLU_BN") == nullptr &&
+          std::getenv("OMLX_M5_BF16_NAX_SWIGLU_SK") == nullptr &&
+          std::getenv("OMLX_M5_BF16_NAX_SK") == nullptr)) {
+      linear_bf16_nax_swiglu(e, gw, uw, x, y, n, k, gpu_cores, explicit_t);
+      return;
+    }
+    const U32 t = explicit_t.value_or(e.profile.capacity);
+    const U32 mp = bf16_nax_mp(t);
+    const std::optional<U32> tokens_patch =
+        explicit_t.has_value() ? std::nullopt : std::optional<U32>(3u);
+    const U32 rf = nax_select_row_factor(sel_t);
+    const U32 y_tiles = nax_y_tiles(mp, rf);
+    const U32 padded_n = ((n + 15u) / 16u) * 16u;
+    std::string fn = "omlx_m5_bf16_nax_swiglu_bk128_n16_sk8";
+    if (rf > 1u) {
+      fn += "_rf" + std::to_string(rf);
+    }
+    const MetalDispatchSize grid{.width = U64(padded_n / 16u) * 256u,
+                                 .height = y_tiles};
+    const MetalDispatchSize threads{.width = 256u};
+    e.profile.numeric_contract_id = "linear_row_exact_portable_v1";
+    auto &d = e.emit("bf16_nax", fn, grid, threads,
+                     {x, plane(gw, "data"), plane(uw, "data"), y});
+    e.dynamic(d, 4, words({n, k, mp, t}), tokens_patch);
+    e.record_weight(gw, n, k, "bf16_nax_m5_v1", "bf16_nax_m5_v1", {},
+                    "linear_row_exact_portable_v1", "bf16.nax.bk128.n16.sk8.v1",
+                    true, explicit_t);
+    e.record_weight(uw, n, k, "bf16_nax_m5_v1", "bf16_nax_m5_v1", {},
+                    "linear_row_exact_portable_v1", "bf16.nax.bk128.n16.sk8.v1",
+                    true, explicit_t);
   }
   void emit_bf16_nax_fused(
       Encoder &e, Ref w_data,
@@ -773,15 +924,16 @@ public:
       grp = "bf16.nax.bk" + std::to_string(bk) + "." + tag + ".sk1.v1";
     } else {
       const U32 bn = bf16_nax_bn(n, bk);
-      const U32 sk = bf16_nax_split_k(n, k, bk, bn, gpu_cores);
+      const U32 base_sk = bf16_nax_split_k(n, k, bk, bn, gpu_cores);
       const U32 padded_n = ((n + bn - 1u) / bn) * bn;
       const U32 rf = nax_select_row_factor(sel_t);
       const U32 bm =
           (rf == 1u && sel_t >= 9u &&
-           ((bn == 16u && (sk == 2u || sk == 4u || sk == 8u)) ||
-            (bn == 32u && sk == 2u)))
+           ((bn == 16u && (base_sk == 2u || base_sk == 4u || base_sk == 8u)) ||
+            (bn == 32u && base_sk == 2u)))
               ? ((sel_t >= 17u) ? 32u : 16u)
               : 8u;
+      const U32 sk = dflash_bf16_nax_split_k(n, k, bk, bn, bm);
       const U32 sel_y_tiles =
           (bm > 8u) ? ((sel_t + bm - 1u) / bm)
                     : nax_y_tiles(bf16_nax_mp(sel_t), rf);
@@ -817,7 +969,7 @@ public:
   void linear_weight_with_sums(Encoder &e, const MaterializedWeightView &w,
                                Ref x, Ref y, U32 n, U32 k, Ref sums_ref) {
     if (bf16_nax_enabled && bf16_nax_weight_eligible(w, n, k)) {
-      linear_bf16_nax(e, w, x, y, n, k, std::nullopt, gpu_cores);
+      emit_dflash_bf16_nax(e, w, x, y, n, k);
       return;
     }
     const auto decision = resolve_linear_route(
@@ -895,7 +1047,7 @@ public:
       }
     }
     if (bf16_nax_enabled && bf16_nax_weight_eligible(w, n, k)) {
-      linear_bf16_nax(e, w, x, y, n, k, std::nullopt, gpu_cores);
+      emit_dflash_bf16_nax(e, w, x, y, n, k);
       return;
     }
     const auto decision = resolve_linear_route(
@@ -1077,6 +1229,53 @@ public:
                      word(config.epsilon), word(config.rope_theta)}),
               0, 3);
   }
+  void emit_draft_backbone_attention(Encoder &e, U32 layer, Ref q_ref,
+                                     Ref nk_ref, Ref nv_ref, U32 q_stride_arg,
+                                     U32 nk_stride_arg) {
+    const Ref ck_ref = get("cache_key." + std::to_string(layer));
+    const Ref cv_ref = get("cache_value." + std::to_string(layer));
+    const U32 ring_cap = std::min(max_context, config.sliding_window);
+    if (draft_attn_splits > 0U && draft_attn_partial_out.buffer != nullptr &&
+        draft_attn_partial_lse.buffer != nullptr) {
+      const U32 gqa = config.query_heads / config.key_value_heads;
+      const U32 g_tiles = (gqa + 7U) / 8U;
+      const U64 q_groups = U64(config.key_value_heads) * U64(g_tiles) * 4ULL;
+      auto &sp = e.emit(
+          "dflash_forward", "omlx_m5_draft_attention_gqa_split",
+          {.width = U64(draft_attn_splits) * 256ULL, .height = q_groups},
+          {.width = 256},
+          {q_ref, nk_ref, nv_ref, ck_ref, cv_ref, draft_attn_partial_out,
+           draft_attn_partial_lse});
+      e.dynamic(sp, 7,
+                words({8, 0, config.query_heads, config.key_value_heads,
+                       config.head_dim, config.sliding_window, ring_cap,
+                       q_stride_arg, nk_stride_arg, config.is_causal ? 1U : 0U,
+                       draft_attn_splits, g_tiles}),
+                0, 1);
+      const U64 merge_tgs = (U64(8) * U64(config.query_heads) + 1ULL) / 2ULL;
+      auto &mg = e.emit(
+          "dflash_forward", "omlx_m5_draft_attention_gqa_merge",
+          {.width = 64, .height = merge_tgs}, {.width = 64},
+          {draft_attn_partial_out, draft_attn_partial_lse, get("attention")});
+      e.dynamic(mg, 3, words({8, config.query_heads, draft_attn_splits, 0}), 0);
+      return;
+    }
+    const U64 attn_tg_w =
+        (config.sliding_window > 64U &&
+         (config.head_dim == 128U || config.head_dim == 256U))
+            ? 256ULL
+            : 32ULL;
+    auto &a = e.emit(
+        "dflash_forward", "omlx_m5_draft_attention",
+        {.width = attn_tg_w, .height = U64(8) * config.query_heads},
+        {.width = attn_tg_w},
+        {q_ref, nk_ref, nv_ref, ck_ref, cv_ref, get("attention")});
+    e.dynamic(a, 6,
+              words({8, 0, config.query_heads, config.key_value_heads,
+                     config.head_dim, config.sliding_window, ring_cap,
+                     q_stride_arg, nk_stride_arg, config.is_causal ? 1U : 0U}),
+              0, 1);
+  }
   U64 encode_context_body(Encoder &e, U32 capacity) {
     e.begin_stage("draft_context_projection");
     const U32 feature_width = h * U32(config.target_layer_ids.size());
@@ -1113,6 +1312,68 @@ public:
     const Ref ctx_v_fallback{ctx_kv.buffer, ctx_kv.offset + ctx_kv_slice_bytes,
                              ctx_kv_slice_bytes};
     const U32 ring_cap = std::min(max_context, config.sliding_window);
+    bool can_fuse_5layer_kv =
+        config.layer_count == 5u &&
+        U64(capacity) * 5ULL <= U64(ctx_buf_rows) && dflash_qkv_cache &&
+        dflash_qkv_cache->all_kv().buffer != nullptr;
+    if (can_fuse_5layer_kv) {
+      for (U32 layer = 0; layer < 5u; ++layer) {
+        const auto prefix = "layers." + std::to_string(layer) + ".";
+        const auto kw = weight(prefix + "self_attn.k_proj.weight");
+        const auto vw = weight(prefix + "self_attn.v_proj.weight");
+        if ((mxfp4_nax_active() && (mxfp4_nax_cache->find(kw.object_id) ||
+                                    mxfp4_nax_cache->find(vw.object_id))) ||
+            (affine_nax_draft_active() &&
+             (affine_nax_draft_cache->find(kw.object_id) ||
+              affine_nax_draft_cache->find(vw.object_id)))) {
+          can_fuse_5layer_kv = false;
+          break;
+        }
+      }
+    }
+    if (can_fuse_5layer_kv) {
+      const auto kw0 = weight("layers.0.self_attn.k_proj.weight");
+      const auto vw0 = weight("layers.0.self_attn.v_proj.weight");
+      const auto kw1 = weight("layers.1.self_attn.k_proj.weight");
+      const auto vw1 = weight("layers.1.self_attn.v_proj.weight");
+      const auto kw2 = weight("layers.2.self_attn.k_proj.weight");
+      const auto vw2 = weight("layers.2.self_attn.v_proj.weight");
+      const auto kw3 = weight("layers.3.self_attn.k_proj.weight");
+      const auto vw3 = weight("layers.3.self_attn.v_proj.weight");
+      const auto kw4 = weight("layers.4.self_attn.k_proj.weight");
+      const auto vw4 = weight("layers.4.self_attn.v_proj.weight");
+      emit_bf16_nax_fused(
+          e, dflash_qkv_cache->all_kv(),
+          {{kw0, kv}, {vw0, kv}, {kw1, kv}, {vw1, kv}, {kw2, kv},
+           {vw2, kv}, {kw3, kv}, {vw3, kv}, {kw4, kv}, {vw4, kv}},
+          get("context_norm"), ctx_kv, 10u * kv, h);
+      auto &rope_append5 = e.emit(
+          "dflash_forward", "omlx_m5_draft_context_rope_cache_append_5layer",
+          {.width = 32, .height = U64(capacity) * 5ULL * config.key_value_heads},
+          {.width = 32},
+          {ctx_kv,
+           data("layers.0.self_attn.k_norm.weight"),
+           data("layers.1.self_attn.k_norm.weight"),
+           data("layers.2.self_attn.k_norm.weight"),
+           data("layers.3.self_attn.k_norm.weight"),
+           data("layers.4.self_attn.k_norm.weight"),
+           get("cache_key.0"),
+           get("cache_value.0"),
+           get("cache_key.1"),
+           get("cache_value.1"),
+           get("cache_key.2"),
+           get("cache_value.2"),
+           get("cache_key.3"),
+           get("cache_value.3"),
+           get("cache_key.4"),
+           get("cache_value.4")});
+      e.dynamic(rope_append5, 16,
+                words({capacity, config.key_value_heads, config.head_dim, 0,
+                       ring_cap, word(config.epsilon), word(config.rope_theta),
+                       0}),
+                0, 3);
+      return gather_offset + 12ULL;
+    }
     for (U32 layer = 0; layer < config.layer_count; ++layer) {
       const auto prefix = "layers." + std::to_string(layer) + ".";
       const auto kw = weight(prefix + "self_attn.k_proj.weight");
@@ -1242,32 +1503,11 @@ public:
                          config.head_dim, qkv_stride, 0, word(config.epsilon),
                          word(config.rope_theta)}),
                   0, 5);
-        const U64 attn_tg_w =
-            (config.sliding_window > 64U &&
-             (config.head_dim == 128U || config.head_dim == 256U))
-                ? 256ULL
-                : 32ULL;
         const Ref nk_strided = sub(qkv_buf, mul(q, 2ULL));
         const Ref nv_strided = sub(qkv_buf, mul(q + kv, 2ULL));
-        auto &a = e.emit(
-            "dflash_forward", "omlx_m5_draft_attention",
-            {.width = attn_tg_w, .height = U64(8) * config.query_heads},
-            {.width = attn_tg_w},
-            {qkv_buf, nk_strided, nv_strided,
-             get("cache_key." + std::to_string(layer)),
-             get("cache_value." + std::to_string(layer)), get("attention")});
-        e.dynamic(a, 6,
-                  words({8, 0, config.query_heads, config.key_value_heads,
-                         config.head_dim, config.sliding_window,
-                         std::min(max_context, config.sliding_window),
-                         qkv_stride, qkv_stride}),
-                  0, 1);
+        emit_draft_backbone_attention(e, layer, qkv_buf, nk_strided, nv_strided,
+                                      qkv_stride, qkv_stride);
       } else {
-        const U64 attn_tg_w =
-            (config.sliding_window > 64U &&
-             (config.head_dim == 128U || config.head_dim == 256U))
-                ? 256ULL
-                : 32ULL;
         linear(e, p + "self_attn.q_proj.weight", get("prepared"), q_fallback, q,
                h);
         linear(e, p + "self_attn.k_proj.weight", get("prepared"), nk_fallback,
@@ -1277,18 +1517,8 @@ public:
         rope(e, q_fallback, p + "self_attn.q_norm.weight", config.query_heads);
         rope(e, nk_fallback, p + "self_attn.k_norm.weight",
              config.key_value_heads);
-        auto &a = e.emit(
-            "dflash_forward", "omlx_m5_draft_attention",
-            {.width = attn_tg_w, .height = U64(8) * config.query_heads},
-            {.width = attn_tg_w},
-            {q_fallback, nk_fallback, nv_fallback,
-             get("cache_key." + std::to_string(layer)),
-             get("cache_value." + std::to_string(layer)), get("attention")});
-        e.dynamic(a, 6,
-                  words({8, 0, config.query_heads, config.key_value_heads,
-                         config.head_dim, config.sliding_window,
-                         std::min(max_context, config.sliding_window), q, kv}),
-                  0, 1);
+        emit_draft_backbone_attention(e, layer, q_fallback, nk_fallback,
+                                      nv_fallback, q, kv);
       }
       linear(e, p + "self_attn.o_proj.weight", get("attention"),
              get("projected"), h, q);
@@ -1341,8 +1571,9 @@ public:
       if (!did_fused_mlp && bf16_nax_enabled &&
           bf16_nax_weight_eligible(gw_v, config.intermediate_size, h) &&
           bf16_nax_weight_eligible(uw_v, config.intermediate_size, h)) {
-        linear_bf16_nax_swiglu(e, gw_v, uw_v, get("prepared"), get("product"),
-                               config.intermediate_size, h, gpu_cores);
+        emit_dflash_bf16_nax_swiglu(e, gw_v, uw_v, get("prepared"),
+                                    get("product"), config.intermediate_size,
+                                    h);
         linear(e, p + "mlp.down_proj.weight", get("product"), get("projected"),
                h, config.intermediate_size);
         did_fused_mlp = true;
@@ -1401,7 +1632,8 @@ public:
         affine_nax_head_cache && affine_nax_head_cache->active()) {
       if (const auto *tw = affine_nax_head_cache->find(head.object_id);
           tw && tw->n == config.vocabulary_size && tw->k == h) {
-        linear_affine_nax(e, *tw, head_in, affine_nax_xs, get("logits"));
+        linear_affine_nax(e, *tw, head_in, affine_nax_xs, get("logits"),
+                          std::nullopt, gpu_cores);
         e.record_weight(
             head, config.vocabulary_size, h, "affine_nax_m5_v1",
             "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1",
@@ -1485,12 +1717,15 @@ public:
          get("selector_ids"), get("selector_scores")});
     e.dynamic(stage2, 4, params);
     e.begin_stage("selector_finish");
+    const U64 sel_finish_tptg =
+        std::clamp<U64>(U64((config.selector_top_k + 3u) & ~3u) * 32ULL, 256ULL,
+                        1024ULL);
     auto &select = e.emit(
         "dflash_forward",
         sampling_contract == SamplingContract::PositionCoupledV1
             ? "omlx_m5_selector_finish_position"
             : "omlx_m5_selector_finish",
-        {.width = 1024}, {.width = 1024},
+        {.width = sel_finish_tptg}, {.width = sel_finish_tptg},
         {get("selector_ids"), get("selector_scores"), get("selector_projected"),
          data("candidate_selector.predecessor_codebook"),
          data("candidate_selector.successor_codebook"), get("selector_tokens"),
@@ -1963,7 +2198,7 @@ public:
                      config.key_value_heads, config.head_dim,
                      config.sliding_window,
                      std::min(max_context, config.sliding_window), qkv_stride,
-                     qkv_stride}));
+                     qkv_stride, sp.config.is_causal ? 1U : 0U}));
         }
       } else {
         linear_with_sums(e, p + "self_attn.q_proj.weight",
@@ -2017,7 +2252,8 @@ public:
               words({8U, 0xFF000000U | (layer << 8U) | b, config.query_heads,
                      config.key_value_heads, config.head_dim,
                      config.sliding_window,
-                     std::min(max_context, config.sliding_window), q, kv}));
+                     std::min(max_context, config.sliding_window), q, kv,
+                     sp.config.is_causal ? 1U : 0U}));
         }
       }
       linear_with_sums(e, p + "self_attn.o_proj.weight", pb_get("pb_attention"),
@@ -2405,6 +2641,9 @@ public:
   Ref affine_nax_xs;
   Ref fwht_rot_scratch;
   Ref ctx_sums;
+  U32 draft_attn_splits = 0u;
+  Ref draft_attn_partial_out;
+  Ref draft_attn_partial_lse;
   std::shared_ptr<DFlashSpinQuantR1Cache> spinquant_r1_cache;
 };
 std::atomic<U64> DFlashForward::Impl::next_owner_id_{1ULL};
@@ -2908,6 +3147,7 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
     if (sp.h != p.h || sp.q != p.q || sp.kv != p.kv ||
         sp.max_context != p.max_context ||
         sp.config.sliding_window != c.sliding_window ||
+        sp.config.is_causal != c.is_causal ||
         sp.config.vocabulary_size != c.vocabulary_size ||
         sp.config.layer_count != c.layer_count ||
         sp.sampling_contract != p.sampling_contract ||

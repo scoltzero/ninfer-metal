@@ -21,6 +21,7 @@ struct DFlash2MetalConfig {
   uint mask_token_id;
   float epsilon;
   float rope_theta;
+  uint is_causal;
 };
 
 constant uint kGlobalOffsetCount = 8;
@@ -307,10 +308,12 @@ kernel void omlx_m5_dflash2_program(
       for (uint q_head = 0; q_head < config.query_heads; ++q_head) {
         const uint kv_head =
             q_head * config.key_value_heads / config.query_heads;
+        const uint key_limit =
+            (config.is_causal != 0u) ? (context + token + 1u) : (context + width);
         float maximum = -INFINITY;
-        for (uint key_index = 0; key_index < context + width; ++key_index) {
+        for (uint key_index = 0; key_index < key_limit; ++key_index) {
           bool allowed = true;
-          if (key_index < context) {
+          if (config.is_causal != 0u || key_index < context) {
             allowed = query_position - key_index < config.sliding_window;
           }
           if (!allowed) {
@@ -331,9 +334,9 @@ kernel void omlx_m5_dflash2_program(
           maximum = max(maximum, score * scale);
         }
         float denominator = 0.0f;
-        for (uint key_index = 0; key_index < context + width; ++key_index) {
+        for (uint key_index = 0; key_index < key_limit; ++key_index) {
           bool allowed = true;
-          if (key_index < context) {
+          if (config.is_causal != 0u || key_index < context) {
             allowed = query_position - key_index < config.sliding_window;
           }
           if (!allowed) {
@@ -355,9 +358,9 @@ kernel void omlx_m5_dflash2_program(
         }
         for (uint feature = 0; feature < config.head_dim; ++feature) {
           float output = 0.0f;
-          for (uint key_index = 0; key_index < context + width; ++key_index) {
+          for (uint key_index = 0; key_index < key_limit; ++key_index) {
             bool allowed = true;
-            if (key_index < context) {
+            if (config.is_causal != 0u || key_index < context) {
               allowed = query_position - key_index < config.sliding_window;
             }
             if (!allowed) {

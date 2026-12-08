@@ -6423,7 +6423,11 @@ def _write_dflash2_model_dir_sidecars(
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_cfg = dict(source.config)
-    out_cfg["is_causal"] = False
+    raw_is_causal = out_cfg.get("is_causal")
+    if raw_is_causal is not None and not isinstance(raw_is_causal, bool):
+        raise ValueError(
+            f"DFlash2 draft requires boolean or null is_causal in config.json, got {raw_is_causal!r}"
+        )
     (out_dir / "config.json").write_text(
         json.dumps(out_cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

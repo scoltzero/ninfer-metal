@@ -410,12 +410,13 @@ public:
     const bool is_moe = cfg_.num_experts > 0 && cfg_.experts_per_token > 0;
     if (cfg_.is_qwen4_exp) {
       if (cfg_.hidden_size <= 2048U) {
-        // [MODEL:Qwen4-35B-A3B] Parallel BM=8 DFlash2 timing priors for h=2048,
-        // E=256 (35B-A3B) on M5 Ultra; ar_base_ms reflects K=0 verify(M=1)+commit.
+        // [MODEL:Qwen4-35B-A3B] Parallel BM=8 BF16 DFlash2 timing priors for
+        // h=2048, E=256 (35B-A3B) on 80-core M5 Ultra (~1.52 ms full-2048-window
+        // block proposal with 0.00 ms per-token slope across K=1..7).
         ema_ar_base_ms_ = is_qwen4_35b_a3b() ? 7.60 : 5.85;
-        ema_draft_base_ms_ = 1.65;
-        ema_draft_tok_ms_ = 0.02;
-        ema_commit_ms_ = 0.20;
+        ema_draft_base_ms_ = is_qwen4_35b_a3b() ? 1.52 : 1.65;
+        ema_draft_tok_ms_ = is_qwen4_35b_a3b() ? 0.00 : 0.02;
+        ema_commit_ms_ = is_qwen4_35b_a3b() ? 0.16 : 0.20;
       } else {
         // Priors calibrated to Qwen3.8-Flash-Next-MIVFP4e-P3 (180B-A6.04B,
         // 512x10 MoE + 36L GDN + 12L QSA + 4-stream HC + 1L MTP) on M5 Ultra.

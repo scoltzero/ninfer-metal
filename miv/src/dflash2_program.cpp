@@ -36,9 +36,10 @@ struct DFlash2MetalConfig {
   std::uint32_t mask_token_id = 0;
   float epsilon = 0.0F;
   float rope_theta = 0.0F;
+  std::uint32_t is_causal = 0;
 };
 
-static_assert(sizeof(DFlash2MetalConfig) == 72);
+static_assert(sizeof(DFlash2MetalConfig) == 76);
 
 std::uint64_t checked_add(std::uint64_t left, std::uint64_t right,
                           const char *label) {
@@ -215,6 +216,10 @@ load_dflash2_model_config(const std::filesystem::path &path) {
       .mask_token_id = extra.at("mask_token_id").get<std::uint32_t>(),
       .epsilon = value.at("rms_norm_eps").get<float>(),
       .rope_theta = value.at("rope_parameters").at("rope_theta").get<float>(),
+      .is_causal = value.contains("is_causal") &&
+                           value.at("is_causal").is_boolean()
+                       ? value.at("is_causal").get<bool>()
+                       : false,
   };
   config.target_layer_ids =
       extra.at("target_layer_ids").get<std::vector<std::uint32_t>>();
@@ -574,6 +579,7 @@ DFlash2DraftResult DFlash2DraftProgram::propose(
       .mask_token_id = config.mask_token_id,
       .epsilon = config.epsilon,
       .rope_theta = config.rope_theta,
+      .is_causal = config.is_causal ? 1U : 0U,
   };
   impl_->config_buffer.write(bytes_of(metal));
   const std::array bindings = {
