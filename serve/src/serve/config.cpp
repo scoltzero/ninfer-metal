@@ -1465,15 +1465,23 @@ nlohmann::json generation_defaults(const nlohmann::json &object, const std::stri
       "repetition_penalty", "presence_penalty", "frequency_penalty",
       "repetition_context_size", "enable_thinking", "thinking_budget",
       "reasoning_effort", "chat_template_kwargs", "stop",
+      "temp_phase_thinking", "temp_phase_answer", "temp_phase_tool_call",
       "temp_route_thinking_tools", "temp_route_thinking_chat",
       "temp_route_direct_tools", "temp_route_direct_chat"};
   for (const auto &[name, value] : values.items()) {
     if (!supported.contains(name))
       throw std::invalid_argument("Unsupported generation default: " + name);
-    if (name.starts_with("temp_route_") && !value.is_null()) {
+    if ((name.starts_with("temp_phase_") || name.starts_with("temp_route_")) &&
+        !value.is_null()) {
       if (!value.is_number() || !std::isfinite(value.get<double>()) ||
           value.get<double>() < 0.0) {
         throw std::invalid_argument(name + " must be a finite number >= 0");
+      }
+    }
+    if (name == "min_p" && !value.is_null()) {
+      if (!value.is_number() || !std::isfinite(value.get<double>()) ||
+          value.get<double>() < 0.0 || value.get<double>() > 1.0) {
+        throw std::invalid_argument("min_p must be a finite number in [0, 1]");
       }
     }
   }

@@ -257,12 +257,30 @@ void apply_generation_defaults_ordered(OrderedJson &body,
 }
 
 bool is_temperature_route_key(std::string_view key) noexcept {
-  return key == kTempRouteThinkingToolsKey ||
+  return key == kTempPhaseThinkingKey || key == kTempPhaseAnswerKey ||
+         key == kTempPhaseToolCallKey || key == kTempRouteThinkingToolsKey ||
          key == kTempRouteThinkingChatKey ||
          key == kTempRouteDirectToolsKey || key == kTempRouteDirectChatKey;
 }
 
 namespace {
+
+[[nodiscard]] std::optional<float>
+try_read_route_temperature_value(const nlohmann::json &generation_defaults,
+                                 std::string_view key) noexcept {
+  if (!generation_defaults.is_object()) {
+    return std::nullopt;
+  }
+  const auto it = generation_defaults.find(std::string(key));
+  if (it == generation_defaults.end() || !it->is_number()) {
+    return std::nullopt;
+  }
+  const double v = it->get<double>();
+  if (!std::isfinite(v) || v < 0.0) {
+    return std::nullopt;
+  }
+  return static_cast<float>(v);
+}
 
 [[nodiscard]] bool has_any_temperature_route_override(
     const nlohmann::json &generation_defaults) noexcept {
@@ -270,34 +288,15 @@ namespace {
     return false;
   }
   for (const std::string_view key :
-       {kTempRouteThinkingToolsKey, kTempRouteThinkingChatKey,
+       {kTempPhaseThinkingKey, kTempPhaseAnswerKey, kTempPhaseToolCallKey,
+        kTempRouteThinkingToolsKey, kTempRouteThinkingChatKey,
         kTempRouteDirectToolsKey, kTempRouteDirectChatKey}) {
-    const auto it = generation_defaults.find(std::string(key));
-    if (it != generation_defaults.end() && it->is_number()) {
-      const double v = it->get<double>();
-      if (std::isfinite(v) && v >= 0.0) {
-        return true;
-      }
+    if (try_read_route_temperature_value(generation_defaults, key)
+            .has_value()) {
+      return true;
     }
   }
   return false;
-}
-
-[[nodiscard]] float resolve_route_temperature_value(
-    const nlohmann::json &generation_defaults, std::string_view key,
-    float fallback) noexcept {
-  if (!generation_defaults.is_object()) {
-    return fallback;
-  }
-  const auto it = generation_defaults.find(std::string(key));
-  if (it == generation_defaults.end() || !it->is_number()) {
-    return fallback;
-  }
-  const double v = it->get<double>();
-  if (!std::isfinite(v) || v < 0.0) {
-    return fallback;
-  }
-  return static_cast<float>(v);
 }
 
 } // namespace
@@ -344,6 +343,7 @@ void apply_routed_temperature_if_omitted(
     bool prompt_opens_think,
     const std::optional<ThinkingBudget> &thinking_budget,
     bool caller_explicit_top_k) noexcept {
+  (void)has_tools_or_structured;
   if (!omitted_temp_candidate) {
     return;
   }
@@ -352,32 +352,53 @@ void apply_routed_temperature_if_omitted(
       !(thinking_budget.has_value() && thinking_budget->budget <= 0) &&
       (prompt_opens_think ||
        (thinking_budget.has_value() && thinking_budget->budget > 0));
-  const bool tools_or_structured =
-      has_tools_or_structured ||
-      intent.kind == RequestIntentKind::StructuredClassifier ||
-      intent.kind == RequestIntentKind::BoundedAuxiliary;
 
-  float target_temp = kDefaultTempDirectChat;
-  if (thinking_active) {
-    target_temp = tools_or_structured
-                      ? resolve_route_temperature_value(
-                            generation_defaults, kTempRouteThinkingToolsKey,
-                            kDefaultTempThinkingTools)
-                      : resolve_route_temperature_value(
-                            generation_defaults, kTempRouteThinkingChatKey,
-                            kDefaultTempThinkingChat);
+  const float t_think =
+      try_read_route_temperature_value(generation_defaults,
+                                       kTempPhaseThinkingKey)
+          .value_or(
+              try_read_route_temperature_value(generation_defaults,
+                                               kTempRouteThinkingChatKey)
+                  .value_or(try_read_route_temperature_value(
+                                generation_defaults, kTempRouteThinkingToolsKey)
+                                .value_or(kDefaultTempPhaseThinking)));
+  const float t_answer =
+      try_read_route_temperature_value(generation_defaults, kTempPhaseAnswerKey)
+          .value_or(
+              try_read_route_temperature_value(generation_defaults,
+                                               kTempRouteDirectChatKey)
+                  .value_or(try_read_route_temperature_value(
+                                generation_defaults, kTempRouteThinkingToolsKey)
+                                .value_or(kDefaultTempPhaseAnswer)));
+  const float t_tool =
+      try_read_route_temperature_value(generation_defaults,
+                                       kTempPhaseToolCallKey)
+          .value_or(try_read_route_temperature_value(generation_defaults,
+                                                     kTempRouteDirectToolsKey)
+                        .value_or(kDefaultTempPhaseToolCall));
+
+  sampling.phase_temp_enabled = true;
+  sampling.temp_phase_thinking = t_think;
+  sampling.temp_phase_answer = t_answer;
+  sampling.temp_phase_tool_call = t_tool;
+  sampling.start_in_thinking = thinking_active;
+
+  if (!thinking_active &&
+      (intent.suppress_thinking ||
+       intent.kind == RequestIntentKind::StructuredClassifier ||
+       intent.kind == RequestIntentKind::BoundedAuxiliary)) {
+    sampling.temperature = t_tool;
+  } else if (thinking_active) {
+    sampling.temperature = t_think;
   } else {
-    target_temp = tools_or_structured
-                      ? resolve_route_temperature_value(
-                            generation_defaults, kTempRouteDirectToolsKey,
-                            kDefaultTempDirectTools)
-                      : resolve_route_temperature_value(
-                            generation_defaults, kTempRouteDirectChatKey,
-                            kDefaultTempDirectChat);
+    sampling.temperature = t_answer;
   }
 
-  sampling.temperature = target_temp;
-  if (target_temp <= 0.0F) {
+  const bool any_positive_temp =
+      sampling.temperature > 0.0F ||
+      (sampling.phase_temp_enabled &&
+       (t_think > 0.0F || t_answer > 0.0F || t_tool > 0.0F));
+  if (!any_positive_temp) {
     if (!sampling.explicit_seed) {
       sampling.seed = 0ULL;
       sampling.auto_generated_seed = false;

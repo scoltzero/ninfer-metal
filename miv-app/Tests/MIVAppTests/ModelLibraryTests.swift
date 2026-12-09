@@ -60,8 +60,13 @@ final class ModelLibraryTests: XCTestCase {
     }
 
     func testModelOptionsRejectInvalidNumbersAndPreserveInheritedFields() throws {
-        XCTAssertThrowsError(try ModelField.typed(["temp_route_thinking_tools":"nan"], fields: ModelField.generationAll))
-        XCTAssertThrowsError(try ModelField.typed(["temp_route_direct_chat":"2.5"], fields: ModelField.generationAll))
+        XCTAssertThrowsError(try ModelField.typed(["temp_phase_thinking":"nan"], fields: ModelField.generationAll))
+        XCTAssertThrowsError(try ModelField.typed(["temp_phase_answer":"2.5"], fields: ModelField.generationAll))
+        XCTAssertThrowsError(try ModelField.typed(["temp_phase_tool_call":"-0.1"], fields: ModelField.generationAll))
+        XCTAssertThrowsError(try ModelField.typed(["min_p":"-0.01"], fields: ModelField.generation))
+        XCTAssertThrowsError(try ModelField.typed(["min_p":"1.01"], fields: ModelField.generation))
+        XCTAssertEqual(try ModelField.typed(["min_p":"0"], fields: ModelField.generation)["min_p"] as? Double, 0.0)
+        XCTAssertEqual(try ModelField.typed(["min_p":"0.05"], fields: ModelField.generation)["min_p"] as? Double, 0.05)
         XCTAssertThrowsError(try ModelField.typed(["top_p":"0"], fields: ModelField.generation))
         XCTAssertThrowsError(try ModelField.typed(["repetition_context_size":"4097"], fields: ModelField.generation))
         XCTAssertEqual(try ModelField.typed(["spec_backend":"mtp","draft_tokens":"5"], fields: ModelField.engine)["draft_tokens"] as? Int, 5)
@@ -135,12 +140,17 @@ final class ModelLibraryTests: XCTestCase {
                            "Field \(retiredKey) must not appear in ModelField.miv")
         }
         XCTAssertFalse(ModelField.generation.contains { $0.id == "temperature" },
-                       "Scalar temperature must be removed from generation defaults in favor of Model Temperature Routing")
-        XCTAssertEqual(MIVTemperatureRoute.allCases.map(\.rawValue),
-                       ["temp_route_thinking_tools", "temp_route_thinking_chat",
-                        "temp_route_direct_tools", "temp_route_direct_chat"])
-        XCTAssertEqual(MIVTemperatureRoute.allCases.map(\.recommendedValue),
-                       ["0.4", "0.6", "0.2", "0.7"])
+                       "Scalar temperature must be removed from generation defaults in favor of Dynamic Temperature Routing")
+        XCTAssertEqual(Array(ModelField.generation.prefix(3).map(\.id)),
+                       ["top_p", "min_p", "top_k"])
+        XCTAssertEqual(Array(ModelField.generation.prefix(3).map(\.label)),
+                       ["Top P", "Min P", "Top K"])
+        XCTAssertEqual(MIVPhaseTemperature.allCases.map(\.rawValue),
+                       ["temp_phase_thinking", "temp_phase_answer", "temp_phase_tool_call"])
+        XCTAssertEqual(MIVPhaseTemperature.allCases.map(\.recommendedValue),
+                       ["0.65", "0.4", "0.2"])
+        XCTAssertEqual(MIVPhaseTemperature.allCases.map(\.label),
+                       ["Thinking Temperature", "Answer Temperature", "Tool Call Temperature"])
 
         if case .directory = ModelField.kvMemAdvanced.first(where: { $0.id == "kvmem_disk_path" })?.kind {
             // Expected directory picker control.
@@ -568,7 +578,8 @@ final class ModelLibraryTests: XCTestCase {
         loaded[0].apply(to: &target)
         XCTAssertEqual(target.engine["max_context"], "262144")
         XCTAssertEqual(target.engine["spec_backend"], "dflash2")
-        XCTAssertEqual(target.generation["temp_route_direct_tools"], "0.2")
+        XCTAssertEqual(target.generation["temp_phase_tool_call"], "0.2")
+        XCTAssertNil(target.generation["temp_route_direct_tools"])
 
         // Overwrite by same name keeps single entry.
         let updated = try MIVModelPresetStore.save(
@@ -787,7 +798,8 @@ final class ModelLibraryTests: XCTestCase {
             in: &model.modelProfiles
         )
         XCTAssertEqual(updated.engine["max_context"], "524288")
-        XCTAssertEqual(updated.generation["temp_route_direct_chat"], "0.85")
+        XCTAssertEqual(updated.generation["temp_phase_answer"], "0.85")
+        XCTAssertNil(updated.generation["temp_route_direct_chat"])
 
         model.activeProfile = MIVActiveProfileRef(scope: .model, id: p1.id, name: renamed.name)
 
@@ -1334,5 +1346,104 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(q27Long["spec_backend"], "dflash2")
         XCTAssertNil(MIVKVAccelValidation.detailedWarning(engine: q27Long))
         _ = try ModelField.typed(q27Long, fields: ModelField.engine)
+    }
+
+    @MainActor func testDynamicPhaseTemperatureEnglishSamplingAndLegacy4To3Migration() throws {
+        // 1) English sampling top ordering & recommendations
+        let topThree = Array(ModelField.generation.prefix(3))
+        XCTAssertEqual(topThree.map(\.id), ["top_p", "min_p", "top_k"])
+        XCTAssertEqual(topThree.map(\.label), ["Top P", "Min P", "Top K"])
+        XCTAssertTrue(topThree[0].detail.contains("0.95"))
+        XCTAssertTrue(topThree[1].detail.contains("0.05"))
+        XCTAssertTrue(topThree[2].detail.contains("20"))
+
+        // 2) MIVPhaseTemperature defaults, summary, and typed validation
+        var gen: [String: String] = [:]
+        XCTAssertEqual(MIVPhaseTemperature.summary(in: gen), "0.65 / 0.4 / 0.2")
+        MIVPhaseTemperature.populateMissingDefaults(in: &gen)
+        XCTAssertEqual(gen["temp_phase_thinking"], "0.65")
+        XCTAssertEqual(gen["temp_phase_answer"], "0.4")
+        XCTAssertEqual(gen["temp_phase_tool_call"], "0.2")
+        let typed = try ModelField.typed(
+            ["temp_phase_thinking": "0.65", "temp_phase_answer": "0.4", "temp_phase_tool_call": "0.2",
+             "top_p": "0.95", "min_p": "0.05", "top_k": "20"],
+            fields: ModelField.generationAll
+        )
+        XCTAssertEqual(typed["temp_phase_thinking"] as? Double ?? -1, 0.65, accuracy: 1e-6)
+        XCTAssertEqual(typed["temp_phase_answer"] as? Double ?? -1, 0.4, accuracy: 1e-6)
+        XCTAssertEqual(typed["temp_phase_tool_call"] as? Double ?? -1, 0.2, accuracy: 1e-6)
+        XCTAssertEqual(typed["min_p"] as? Double ?? -1, 0.05, accuracy: 1e-6)
+        XCTAssertEqual(typed["top_k"] as? Int, 20)
+
+        // 3) 4->3 legacy fallback migration rules:
+        //    thinking <- thinking_chat ?? thinking_tools
+        //    answer   <- direct_chat   ?? thinking_tools
+        //    toolCall <- direct_tools
+        var legacyAll: [String: String] = [
+            "temp_route_thinking_tools": "0.35",
+            "temp_route_thinking_chat": "0.55",
+            "temp_route_direct_tools": "0.15",
+            "temp_route_direct_chat": "0.75"
+        ]
+        XCTAssertTrue(MIVPhaseTemperature.migrateLegacyRoutes(in: &legacyAll))
+        XCTAssertEqual(legacyAll["temp_phase_thinking"], "0.55")
+        XCTAssertEqual(legacyAll["temp_phase_answer"], "0.75")
+        XCTAssertEqual(legacyAll["temp_phase_tool_call"], "0.15")
+        for key in MIVPhaseTemperature.legacyRouteKeys {
+            XCTAssertNil(legacyAll[key])
+        }
+
+        var legacyToolsFallback: [String: String] = [
+            "temp_route_thinking_tools": "0.42"
+        ]
+        XCTAssertTrue(MIVPhaseTemperature.migrateLegacyRoutes(in: &legacyToolsFallback))
+        XCTAssertEqual(legacyToolsFallback["temp_phase_thinking"], "0.42")
+        XCTAssertEqual(legacyToolsFallback["temp_phase_answer"], "0.42")
+        XCTAssertNil(legacyToolsFallback["temp_phase_tool_call"])
+        XCTAssertNil(legacyToolsFallback["temp_route_thinking_tools"])
+
+        // Explicit new phase keys win over legacy route keys when both exist.
+        var mixed: [String: String] = [
+            "temp_phase_thinking": "0.68",
+            "temp_route_thinking_chat": "0.50",
+            "temp_route_direct_tools": "0.18"
+        ]
+        XCTAssertTrue(MIVPhaseTemperature.migrateLegacyRoutes(in: &mixed))
+        XCTAssertEqual(mixed["temp_phase_thinking"], "0.68")
+        XCTAssertEqual(mixed["temp_phase_tool_call"], "0.18")
+        XCTAssertNil(mixed["temp_route_thinking_chat"])
+        XCTAssertNil(mixed["temp_route_direct_tools"])
+
+        // 4) MIVLibraryModel.migratingLegacyANE & CoreService overlay round-trip
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = CoreService(defaults: defaults)
+        try service.setGlobalGeneration(["temp_route_thinking_chat": "0.62", "min_p": "0.05"])
+        XCTAssertEqual(service.globalGeneration["temp_phase_thinking"], "0.62")
+        XCTAssertNil(service.globalGeneration["temp_route_thinking_chat"])
+
+        var legacyModel = MIVLibraryModel(directory: "/models/legacy-phase")
+        legacyModel.generation = [
+            "temp_route_thinking_chat": "0.60",
+            "temp_route_direct_chat": "0.45",
+            "temp_route_direct_tools": "0.22",
+            "min_p": "0.05"
+        ]
+        let migratedModel = legacyModel.migratingLegacyANE
+        XCTAssertEqual(migratedModel.generation["temp_phase_thinking"], "0.60")
+        XCTAssertEqual(migratedModel.generation["temp_phase_answer"], "0.45")
+        XCTAssertEqual(migratedModel.generation["temp_phase_tool_call"], "0.22")
+        let overlayGen = try XCTUnwrap(try legacyModel.overlay()["generation"] as? [String: Any])
+        XCTAssertEqual(overlayGen["temp_phase_thinking"] as? Double ?? -1, 0.60, accuracy: 1e-6)
+        XCTAssertEqual(overlayGen["temp_phase_answer"] as? Double ?? -1, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(overlayGen["temp_phase_tool_call"] as? Double ?? -1, 0.22, accuracy: 1e-6)
+        XCTAssertEqual(overlayGen["min_p"] as? Double ?? -1, 0.05, accuracy: 1e-6)
+
+        // 5) SettingsSearch finds new English phase temperature & sampling terms
+        for query in ["Dynamic Temperature Routing", "Thinking Temperature", "Answer Temperature",
+                      "Tool Call Temperature", "temp_phase_thinking", "min_p", "Min P", "Top P", "Top K"] {
+            XCTAssertFalse(SettingsSearch.results(for: query).isEmpty, "SettingsSearch missed \(query)")
+        }
     }
 }

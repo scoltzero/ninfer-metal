@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "omlx_m5/kv_accel.h"
@@ -437,10 +438,94 @@ struct SamplingSpec {
   std::int32_t repetition_context_size = 20;
   bool explicit_seed = false;
   bool auto_generated_seed = false;
+  bool phase_temp_enabled = false;
+  float temp_phase_thinking = 0.65F;
+  float temp_phase_answer = 0.4F;
+  float temp_phase_tool_call = 0.2F;
+  bool start_in_thinking = false;
 
   [[nodiscard]] bool has_penalties() const noexcept {
     return repetition_penalty != 1.0F || presence_penalty != 0.0F ||
            frequency_penalty != 0.0F;
+  }
+
+  [[nodiscard]] constexpr bool has_any_positive_temperature() const noexcept {
+    return temperature > 0.0F ||
+           (phase_temp_enabled &&
+            (temp_phase_thinking > 0.0F || temp_phase_answer > 0.0F ||
+             temp_phase_tool_call > 0.0F));
+  }
+};
+
+struct PhaseTemperatureState {
+  bool in_thinking = false;
+  bool in_tool_call = false;
+  bool active = false;
+
+  constexpr void init(const SamplingSpec &spec, bool verify_parity_t1,
+                      bool controls_in_thinking = false) noexcept {
+    active = spec.phase_temp_enabled && !verify_parity_t1;
+    in_thinking = spec.start_in_thinking || controls_in_thinking;
+    in_tool_call = false;
+  }
+
+  bool on_token(
+      std::int32_t token,
+      const std::optional<std::pair<std::uint32_t, std::uint32_t>> &think_ids,
+      const std::optional<std::pair<std::uint32_t, std::uint32_t>>
+          &tool_call_ids,
+      bool exited_controls_thinking, const SamplingSpec &spec,
+      float &temperature) noexcept {
+    if (!active) {
+      return false;
+    }
+    const float prev = temperature;
+    const bool is_think_open =
+        think_ids.has_value() && token >= 0 &&
+        static_cast<std::uint32_t>(token) == think_ids->first;
+    const bool is_think_close =
+        think_ids.has_value() && token >= 0 &&
+        static_cast<std::uint32_t>(token) == think_ids->second;
+    if (is_think_open) {
+      in_thinking = true;
+      in_tool_call = false;
+      temperature = spec.temp_phase_thinking;
+    } else if (is_think_close || exited_controls_thinking) {
+      in_thinking = false;
+      temperature =
+          in_tool_call ? spec.temp_phase_tool_call : spec.temp_phase_answer;
+    } else if (!in_thinking && tool_call_ids.has_value() && token >= 0) {
+      const auto tok = static_cast<std::uint32_t>(token);
+      if (tok == tool_call_ids->first) {
+        in_tool_call = true;
+        temperature = spec.temp_phase_tool_call;
+      } else if (tok == tool_call_ids->second) {
+        in_tool_call = false;
+        temperature = spec.temp_phase_answer;
+      }
+    }
+    return temperature != prev;
+  }
+
+  bool on_token(
+      std::int32_t token,
+      const std::optional<std::pair<std::uint32_t, std::uint32_t>> &think_ids,
+      const std::optional<std::pair<std::uint32_t, std::uint32_t>>
+          &tool_call_ids,
+      bool exited_controls_thinking, SamplingSpec &spec) noexcept {
+    return on_token(token, think_ids, tool_call_ids, exited_controls_thinking,
+                    spec, spec.temperature);
+  }
+
+  [[nodiscard]] constexpr bool
+  tool_call_auto_pld_allowed(float temp) const noexcept {
+    return temp <= 0.0F || (in_tool_call && temp <= 0.25F);
+  }
+
+  [[nodiscard]] constexpr bool
+  should_preindex_auto_pld(bool has_companion,
+                           float temp_phase_tool_call) const noexcept {
+    return has_companion && active && temp_phase_tool_call <= 0.25F;
   }
 };
 

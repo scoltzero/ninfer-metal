@@ -1,53 +1,52 @@
 import Foundation
 
-enum MIVTemperatureRoute: String, CaseIterable, Identifiable {
-    case thinkingTools = "temp_route_thinking_tools"
-    case thinkingChat = "temp_route_thinking_chat"
-    case directTools = "temp_route_direct_tools"
-    case directChat = "temp_route_direct_chat"
+enum MIVPhaseTemperature: String, CaseIterable, Identifiable {
+    case thinking = "temp_phase_thinking"
+    case answer = "temp_phase_answer"
+    case toolCall = "temp_phase_tool_call"
+
+    static let legacyRouteKeys = [
+        "temp_route_thinking_tools",
+        "temp_route_thinking_chat",
+        "temp_route_direct_tools",
+        "temp_route_direct_chat"
+    ]
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .thinkingTools:
-            String(localized: "settings.miv.temp_route.thinking_tools.label",
-                   defaultValue: "思考 + 工具 / 代码")
-        case .thinkingChat:
-            String(localized: "settings.miv.temp_route.thinking_chat.label",
-                   defaultValue: "纯思考推理（无工具）")
-        case .directTools:
-            String(localized: "settings.miv.temp_route.direct_tools.label",
-                   defaultValue: "直出代码 / 工具（关思考）")
-        case .directChat:
-            String(localized: "settings.miv.temp_route.direct_chat.label",
-                   defaultValue: "日常对话（关思考、无工具）")
+        case .thinking:
+            String(localized: "settings.miv.phase_temp.thinking.label",
+                   defaultValue: "Thinking Temperature")
+        case .answer:
+            String(localized: "settings.miv.phase_temp.answer.label",
+                   defaultValue: "Answer Temperature")
+        case .toolCall:
+            String(localized: "settings.miv.phase_temp.tool_call.label",
+                   defaultValue: "Tool Call Temperature")
         }
     }
 
     var detail: String {
         switch self {
-        case .thinkingTools:
-            String(localized: "settings.miv.temp_route.thinking_tools.detail",
-                   defaultValue: "开启思考且携带工具或结构化输出（如 Claude Code 主/子代理）时的采样温度；推荐 0.4。")
-        case .thinkingChat:
-            String(localized: "settings.miv.temp_route.thinking_chat.detail",
-                   defaultValue: "开启思考且无工具调用时的开放推理采样温度；推荐 0.6。")
-        case .directTools:
-            String(localized: "settings.miv.temp_route.direct_tools.detail",
-                   defaultValue: "关闭思考进行代码编写、工具调用或结构化分类时的温度；推荐 0.2。")
-        case .directChat:
-            String(localized: "settings.miv.temp_route.direct_chat.detail",
-                   defaultValue: "关闭思考进行普通问答与日常对话时的采样温度；推荐 0.7。")
+        case .thinking:
+            String(localized: "settings.miv.phase_temp.thinking.detail",
+                   defaultValue: "Sampling temperature inside <think>...</think> reasoning blocks (default 0.65).")
+        case .answer:
+            String(localized: "settings.miv.phase_temp.answer.detail",
+                   defaultValue: "Sampling temperature for responses outside <think> and <tool_call> (default 0.4).")
+        case .toolCall:
+            String(localized: "settings.miv.phase_temp.tool_call.detail",
+                   defaultValue: "Sampling temperature inside <tool_call>...</tool_call> blocks; also enables lossless Auto PLD when <= 0.25 (default 0.2).")
         }
     }
 
     var recommendedValue: String {
         switch self {
-        case .thinkingTools: "0.4"
-        case .thinkingChat: "0.6"
-        case .directTools: "0.2"
-        case .directChat: "0.7"
+        case .thinking: "0.65"
+        case .answer: "0.4"
+        case .toolCall: "0.2"
         }
     }
 
@@ -55,24 +54,57 @@ enum MIVTemperatureRoute: String, CaseIterable, Identifiable {
         ModelField(rawValue, label, detail, .number)
     }
 
+    @discardableResult
+    static func migrateLegacyRoutes(in generation: inout [String: String]) -> Bool {
+        guard legacyRouteKeys.contains(where: { generation[$0] != nil }) else {
+            return false
+        }
+        func nonEmpty(_ key: String) -> String? {
+            let trimmed = generation[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+        if nonEmpty(Self.thinking.rawValue) == nil,
+           let migrated = nonEmpty("temp_route_thinking_chat") ?? nonEmpty("temp_route_thinking_tools") {
+            generation[Self.thinking.rawValue] = migrated
+        }
+        if nonEmpty(Self.answer.rawValue) == nil,
+           let migrated = nonEmpty("temp_route_direct_chat") ?? nonEmpty("temp_route_thinking_tools") {
+            generation[Self.answer.rawValue] = migrated
+        }
+        if nonEmpty(Self.toolCall.rawValue) == nil,
+           let migrated = nonEmpty("temp_route_direct_tools") {
+            generation[Self.toolCall.rawValue] = migrated
+        }
+        for key in legacyRouteKeys {
+            generation.removeValue(forKey: key)
+        }
+        return true
+    }
+
     static func populateMissingDefaults(in generation: inout [String: String]) {
-        for route in allCases {
-            if generation[route.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
-                generation[route.rawValue] = route.recommendedValue
+        _ = migrateLegacyRoutes(in: &generation)
+        for phase in allCases {
+            if generation[phase.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                generation[phase.rawValue] = phase.recommendedValue
             }
         }
     }
 
     static func applyRecommendedDefaults(to generation: inout [String: String]) {
-        for route in allCases {
-            generation[route.rawValue] = route.recommendedValue
+        for key in legacyRouteKeys {
+            generation.removeValue(forKey: key)
+        }
+        for phase in allCases {
+            generation[phase.rawValue] = phase.recommendedValue
         }
     }
 
     static func summary(in generation: [String: String]) -> String {
-        allCases.map { route in
-            let raw = generation[route.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (raw?.isEmpty == false) ? raw! : route.recommendedValue
+        var resolved = generation
+        _ = migrateLegacyRoutes(in: &resolved)
+        return allCases.map { phase in
+            let raw = resolved[phase.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (raw?.isEmpty == false) ? raw! : phase.recommendedValue
         }.joined(separator: " / ")
     }
 }
@@ -1359,7 +1391,8 @@ enum MIVModelPresetStore {
         if cleanedEngine[MIVSpecBackend.key] == "auto" {
             cleanedEngine.removeValue(forKey: MIVSpecBackend.key)
         }
-        let cleanedGeneration = generation.filter { !$0.value.isEmpty && $0.key != "temperature" }
+        var cleanedGeneration = generation.filter { !$0.value.isEmpty && $0.key != "temperature" }
+        _ = MIVPhaseTemperature.migrateLegacyRoutes(in: &cleanedGeneration)
         for legacyKey in ["artifact", "metallib_dir", "batch_mode", "sampling_contract"] {
             cleanedEngine.removeValue(forKey: legacyKey)
         }
@@ -1375,8 +1408,11 @@ enum MIVModelPresetStore {
 
     static func load(from defaults: UserDefaults) -> [MIVCustomConfigPreset] {
         guard let data = defaults.data(forKey: defaultsKey),
-              let decoded = try? JSONDecoder().decode([MIVCustomConfigPreset].self, from: data) else {
+              var decoded = try? JSONDecoder().decode([MIVCustomConfigPreset].self, from: data) else {
             return []
+        }
+        for idx in decoded.indices {
+            _ = MIVPhaseTemperature.migrateLegacyRoutes(in: &decoded[idx].generation)
         }
         return decoded.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
@@ -1624,9 +1660,10 @@ struct ModelField: Identifiable {
     static let overviewLoading = [concurrency, memoryBudget]
 
     static let generation = [
+        ModelField("top_p", "Top P", "Nucleus sampling probability cutoff in (0, 1] (recommended 0.95).", .number),
+        ModelField("min_p", "Min P", "Minimum probability ratio relative to the top token in [0, 1] (recommended 0.05; 0 = off).", .number),
+        ModelField("top_k", "Top K", "Keep only the top K candidate tokens; 0 uses core default (recommended 20).", .integer(0...64)),
         ModelField("max_tokens","最大输出","客户端未指定上限时，本次最多生成多少个 token。",.integer(1...Int(Int32.max))),
-        ModelField("top_p","Top P","保留累计概率达到阈值的候选；范围 (0, 1]。",.number),
-        ModelField("top_k","Top K","保留的高概率候选数，0 使用核心默认。",.integer(0...64)),
         ModelField("seed","随机种子","固定采样的随机数种子。",.integer(Int.min...Int.max)),
         ModelField("repetition_penalty","重复惩罚","大于 0；1 表示不调整重复 token 的分数。",.number),
         ModelField("presence_penalty","出现惩罚","按 token 是否已经出现调整分数。",.number),
@@ -1639,7 +1676,7 @@ struct ModelField: Identifiable {
         ModelField("chat_template_kwargs","自定义模板参数","填入 JSON 对象。请求传入的同名模板参数优先。",.text)
     ]
 
-    static let temperatureRouting: [ModelField] = MIVTemperatureRoute.allCases.map(\.field)
+    static let temperatureRouting: [ModelField] = MIVPhaseTemperature.allCases.map(\.field)
     static let generationAll: [ModelField] = generation + temperatureRouting
 
     static let specBackendField = ModelField(
@@ -1849,9 +1886,10 @@ struct ModelField: Identifiable {
                 switch field.id {
                 case "memory_budget_gb", "kvmem_disk_gb", "rope_yarn_factor", "rope_yarn_mscale":
                     guard n >= 0 else { throw invalid }
-                case "temp_route_thinking_tools", "temp_route_thinking_chat",
-                     "temp_route_direct_tools", "temp_route_direct_chat":
+                case "temp_phase_thinking", "temp_phase_answer", "temp_phase_tool_call":
                     guard n >= 0, n <= 2 else { throw invalid }
+                case "min_p":
+                    guard n >= 0, n <= 1 else { throw invalid }
                 case "top_p", "actkv_lrfu_decay": guard n > 0, n <= 1 else { throw invalid }
                 case "prefix_cache_gb": guard (0...128).contains(n) else { throw invalid }
                 case "repetition_penalty", "rope_yarn_beta_fast", "rope_yarn_beta_slow":

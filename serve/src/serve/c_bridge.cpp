@@ -2643,8 +2643,8 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
       out.sampling, omitted_temp_candidate, target->generation_defaults,
       out.intent, has_tools_or_structured, out.prompt_plan.prompt_opens_think,
       out.thinking_budget, caller_explicit_top_k);
-  if (out.sampling.temperature > 0.0F && !out.sampling.explicit_seed &&
-      out.sampling.seed == 0ULL) {
+  if (out.sampling.has_any_positive_temperature() &&
+      !out.sampling.explicit_seed && out.sampling.seed == 0ULL) {
     out.sampling.seed = generate_nonzero_sampling_seed();
     out.sampling.auto_generated_seed = true;
   }
@@ -3911,7 +3911,7 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
       thinking_budget->budget = std::min(thinking_budget->budget, cap);
     }
 
-    // 4-way MIV Temperature Routing.
+    // 3-state Dynamic Phase Temperature Routing.
     const bool has_tools_or_structured =
         params->has_tools_or_structured || params->best_effort_json ||
         grammar_holder != nullptr;
@@ -3919,7 +3919,7 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
         sampling, omitted_temp_candidate, target->generation_defaults, intent,
         has_tools_or_structured, prompt_opens_think, thinking_budget,
         params->caller_explicit_top_k);
-    if (sampling.temperature > 0.0F && !sampling.explicit_seed &&
+    if (sampling.has_any_positive_temperature() && !sampling.explicit_seed &&
         sampling.seed == 0ULL) {
       sampling.seed = generate_nonzero_sampling_seed();
       sampling.auto_generated_seed = true;

@@ -1132,6 +1132,98 @@ resolve_think_token_ids(const std::filesystem::path &model_dir,
   return std::nullopt;
 }
 
+std::optional<std::pair<std::uint32_t, std::uint32_t>>
+resolve_tool_call_token_ids(const std::filesystem::path &model_dir,
+                            const QwenModelConfig &config,
+                            const LoadOptions &options) {
+  auto parse_u32 = [](std::string_view sv) -> std::optional<std::uint32_t> {
+    std::uint32_t val = 0;
+    const auto *beg = sv.data();
+    const auto *end = beg + sv.size();
+    const auto [ptr, ec] = std::from_chars(beg, end, val);
+    if (ec == std::errc{} && ptr == end)
+      return val;
+    return std::nullopt;
+  };
+  const auto it_open = options.path_overrides.find("tool_call_open_token_id");
+  const auto it_close = options.path_overrides.find("tool_call_close_token_id");
+  if (it_open != options.path_overrides.end() &&
+      it_close != options.path_overrides.end()) {
+    const auto o = parse_u32(it_open->second);
+    const auto c = parse_u32(it_close->second);
+    if (o.has_value() && c.has_value() && *o != *c)
+      return std::make_pair(*o, *c);
+  }
+  const auto tok_cfg_path = model_dir / "tokenizer_config.json";
+  if (std::filesystem::is_regular_file(tok_cfg_path)) {
+    try {
+      std::ifstream in(tok_cfg_path);
+      if (in.good()) {
+        const auto j = nlohmann::json::parse(in, nullptr, false);
+        if (j.is_object() && j.contains("added_tokens_decoder") &&
+            j["added_tokens_decoder"].is_object()) {
+          std::optional<std::uint32_t> open_id, close_id;
+          for (const auto &[k, v] : j["added_tokens_decoder"].items()) {
+            if (!v.is_object() || !v.contains("content") ||
+                !v["content"].is_string())
+              continue;
+            const auto &content = v["content"].get_ref<const std::string &>();
+            if (content == "<tool_call>")
+              open_id = parse_u32(k);
+            else if (content == "</tool_call>")
+              close_id = parse_u32(k);
+          }
+          if (open_id.has_value() && close_id.has_value() &&
+              *open_id != *close_id &&
+              *open_id < std::uint32_t(config.vocab_size) &&
+              *close_id < std::uint32_t(config.vocab_size)) {
+            return std::make_pair(*open_id, *close_id);
+          }
+        }
+      }
+    } catch (...) {
+    }
+  }
+  const auto tok_path = model_dir / "tokenizer.json";
+  if (std::filesystem::is_regular_file(tok_path)) {
+    try {
+      std::ifstream in(tok_path);
+      if (in.good()) {
+        const auto j = nlohmann::json::parse(in, nullptr, false);
+        if (j.is_object() && j.contains("added_tokens") &&
+            j["added_tokens"].is_array()) {
+          std::optional<std::uint32_t> open_id, close_id;
+          for (const auto &el : j["added_tokens"]) {
+            if (!el.is_object() || !el.contains("id") ||
+                !(el["id"].is_number_integer() ||
+                  el["id"].is_number_unsigned()) ||
+                !el.contains("content") || !el["content"].is_string())
+              continue;
+            const auto id_val = el["id"].get<std::int64_t>();
+            if (id_val < 0)
+              continue;
+            const auto &content = el["content"].get_ref<const std::string &>();
+            if (content == "<tool_call>")
+              open_id = static_cast<std::uint32_t>(id_val);
+            else if (content == "</tool_call>")
+              close_id = static_cast<std::uint32_t>(id_val);
+          }
+          if (open_id.has_value() && close_id.has_value() &&
+              *open_id != *close_id &&
+              *open_id < std::uint32_t(config.vocab_size) &&
+              *close_id < std::uint32_t(config.vocab_size)) {
+            return std::make_pair(*open_id, *close_id);
+          }
+        }
+      }
+    } catch (...) {
+    }
+  }
+  if (config.vocab_size >= 248070)
+    return std::make_pair(248058U, 248059U);
+  return std::nullopt;
+}
+
 class NativeQwenState {
 public:
   NativeQwenState(const std::filesystem::path &model_dir,
@@ -1203,6 +1295,8 @@ public:
         },
         strict_prefix_cap);
     think_token_ids = resolve_think_token_ids(model_dir, config, options);
+    tool_call_token_ids =
+        resolve_tool_call_token_ids(model_dir, config, options);
     if (options.max_concurrency < 1 || options.max_concurrency > 8)
       throw std::invalid_argument("max_concurrency must be in [1, 8]");
     occupied.assign(std::size_t(options.max_concurrency), false);
@@ -4245,6 +4339,7 @@ public:
   std::vector<SlotMtpFrontierSnapshot> slot_mtp_think_frontier;
   std::vector<SlotMtpFrontierSnapshot> slot_mtp_post_frontier;
   std::optional<std::pair<std::uint32_t, std::uint32_t>> think_token_ids;
+  std::optional<std::pair<std::uint32_t, std::uint32_t>> tool_call_token_ids;
   std::vector<std::uint64_t> slot_rolling_think_anchor_ids;
   std::vector<std::uint64_t> slot_rolling_post_ids;
   std::unique_ptr<NativeBatchSampler> batch_sampler;
@@ -4484,6 +4579,8 @@ public:
         request_.grammar_constraint != nullptr) {
       controls_.emplace(request_, std::uint32_t(owner_.config.vocab_size));
     }
+    phase_temp_.init(request_.sampling, use_verify_parity_t1(),
+                     controls_ && controls_->in_thinking());
     effective_session_id_hash_ = compute_request_session_hash(request_);
     if (slot_ < owner_.slot_last_session_hash.size()) {
       owner_.slot_last_session_hash[slot_] = effective_session_id_hash_;
@@ -4967,10 +5064,9 @@ public:
   }
 
   [[nodiscard]] bool dflash_auto_pld_allowed() const noexcept {
-    // [MODEL:Qwen4-35B-A3B] Allow Auto PLD strictly at greedy (temperature <= 0.0F),
-    // where exact n-gram speculation is 0-bit identical to greedy target and delivers
-    // M=24 streaks without stochastic 0-accept hijacks (temperature > 0.0F stays off).
-    return sampling_.temperature <= 0.0F;
+    // [MODEL:Qwen4-35B-A3B] Allow Auto PLD strictly at greedy (temperature <= 0.0F)
+    // or lossless low-temp <tool_call> phase (in_tool_call && temperature <= 0.25F).
+    return phase_temp_.tool_call_auto_pld_allowed(sampling_.temperature);
   }
 
   [[nodiscard]] bool auto_pld_allowed() const noexcept {
@@ -4978,11 +5074,13 @@ public:
       return dflash_auto_pld_allowed();
     }
     if (mtp_active()) {
-      // [MODEL:Qwen4-35B-A3B] Gate Auto PLD alongside MTP on Qwen4-35B-A3B to strict greedy (temp <= 0) only.
-      if (is_qwen4_35b_a3b() && sampling_.temperature > 0.0F) {
+      const bool low_temp_ok =
+          phase_temp_.tool_call_auto_pld_allowed(sampling_.temperature);
+      // [MODEL:Qwen4-35B-A3B] Gate Auto PLD alongside MTP on Qwen4-35B-A3B to greedy (temp <= 0) or low-temp <tool_call> (<= 0.25).
+      if (is_qwen4_35b_a3b() && !low_temp_ok) {
         return false;
       }
-      return !owner_.config.is_qwen4_exp || sampling_.temperature <= 0.0F;
+      return !owner_.config.is_qwen4_exp || low_temp_ok;
     }
     // Pure AR (--spec-backend none or exited MTP): do not hijack AR or disable solo_async in Auto mode.
     return false;
@@ -4994,8 +5092,11 @@ public:
         mode == PromptLookupMode::Off) {
       return false;
     }
-    if (mode == PromptLookupMode::Auto && !auto_pld_allowed()) {
-      return false;
+    if (mode == PromptLookupMode::Auto) {
+      const bool has_companion = (draft() != nullptr) || mtp_active();
+      return auto_pld_allowed() ||
+             phase_temp_.should_preindex_auto_pld(
+                 has_companion, request_.sampling.temp_phase_tool_call);
     }
     return true;
   }
@@ -5415,10 +5516,16 @@ public:
       const bool emitted_think_close_token =
           owner_.think_token_ids.has_value() && token >= 0 &&
           std::uint32_t(token) == owner_.think_token_ids->second;
+      const bool temp_changed = phase_temp_.on_token(
+          token, owner_.think_token_ids, owner_.tool_call_token_ids,
+          exited_controls_thinking, request_.sampling, sampling_.temperature);
       if (exited_controls_thinking || emitted_think_close_token) {
         // [MODEL:Qwen4-35B-A3B] Immediately reset SpecController slot backoff to full K=max_k on </think> phase exit.
         owner_.spec_controller.on_thinking_phase_exit(slot_,
                                                       sampling_.temperature);
+      }
+      if (temp_changed && in_flight_ar_.has_value()) {
+        rollback_in_flight_ar(0U);
       }
     }
     return continued;
@@ -10175,6 +10282,7 @@ private:
   TokenPublisher publisher_;
   GpuSamplingOptions sampling_;
   std::optional<RequestControlState> controls_;
+  PhaseTemperatureState phase_temp_{};
   QwenForwardResult step_;
   std::shared_ptr<const std::vector<std::uint32_t>> prompt_owner_;
   std::span<const std::uint32_t> prompt_;

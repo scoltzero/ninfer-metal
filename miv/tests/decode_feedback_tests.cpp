@@ -2,15 +2,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -19,8 +22,16 @@
 #include "omlx_m5/engine.h"
 #include "omlx_m5/kv_page_pool.h"
 #include "omlx_m5/metal.h"
+#include "omlx_m5/model_config.h"
 #include "omlx_m5/qwen_forward.h"
 #include "../src/native_backend.h"
+
+namespace omlx::m5::detail {
+std::optional<std::pair<std::uint32_t, std::uint32_t>>
+resolve_tool_call_token_ids(const std::filesystem::path &model_dir,
+                            const QwenModelConfig &config,
+                            const LoadOptions &options);
+} // namespace omlx::m5::detail
 
 using namespace omlx::m5;
 using namespace std::chrono_literals;
@@ -680,6 +691,242 @@ void test_overshoot_rollback_kv_gdn_and_l3_prefix(
   }
 }
 
+void test_phase_temperature_state_and_ar_rollback(
+    const std::filesystem::path &qwen4_fixture,
+    const std::filesystem::path &libraries) {
+  // 1. resolve_tool_call_token_ids: path_overrides, tokenizer_config.json, tokenizer.json, vocab fallback.
+  {
+    const auto tmp_dir =
+        std::filesystem::temp_directory_path() /
+        ("omlx_m5_tool_call_ids_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    struct DirCleanup {
+      std::filesystem::path p;
+      ~DirCleanup() {
+        std::error_code ec;
+        std::filesystem::remove_all(p, ec);
+      }
+    } cleanup{tmp_dir};
+
+    QwenModelConfig cfg{};
+    cfg.vocab_size = 248320;
+    LoadOptions opts{};
+    // (a) Vocab >= 248070 fallback -> {248058, 248059}
+    const auto fb = detail::resolve_tool_call_token_ids(tmp_dir, cfg, opts);
+    require(fb.has_value() && fb->first == 248058U && fb->second == 248059U,
+            "vocab >= 248070 tool_call fallback mismatch");
+
+    QwenModelConfig small_cfg{};
+    small_cfg.vocab_size = 151936;
+    require(!detail::resolve_tool_call_token_ids(tmp_dir, small_cfg, opts)
+                 .has_value(),
+            "vocab < 248070 without tokenizer json should return nullopt");
+
+    // (b) tokenizer.json added_tokens fallback
+    {
+      std::ofstream out(tmp_dir / "tokenizer.json");
+      out << Json{{"added_tokens",
+                   Json::array({{{"id", 151657}, {"content", "<tool_call>"}},
+                                {{"id", 151658}, {"content", "</tool_call>"}}})}}
+                 .dump();
+    }
+    const auto from_tok_json =
+        detail::resolve_tool_call_token_ids(tmp_dir, small_cfg, opts);
+    require(from_tok_json.has_value() && from_tok_json->first == 151657U &&
+                from_tok_json->second == 151658U,
+            "tokenizer.json added_tokens tool_call resolution failed");
+
+    // (c) tokenizer_config.json added_tokens_decoder takes precedence over tokenizer.json
+    {
+      std::ofstream out(tmp_dir / "tokenizer_config.json");
+      out << Json{{"added_tokens_decoder",
+                   {{"151601", {{"content", "<tool_call>"}}},
+                    {"151602", {{"content", "</tool_call>"}}}}}}
+                 .dump();
+    }
+    const auto from_tok_cfg =
+        detail::resolve_tool_call_token_ids(tmp_dir, small_cfg, opts);
+    require(from_tok_cfg.has_value() && from_tok_cfg->first == 151601U &&
+                from_tok_cfg->second == 151602U,
+            "tokenizer_config.json added_tokens_decoder resolution failed");
+
+    // (d) path_overrides takes highest precedence
+    opts.path_overrides["tool_call_open_token_id"] = "41";
+    opts.path_overrides["tool_call_close_token_id"] = "42";
+    const auto from_ov =
+        detail::resolve_tool_call_token_ids(tmp_dir, small_cfg, opts);
+    require(from_ov.has_value() && from_ov->first == 41U &&
+                from_ov->second == 42U,
+            "path_overrides tool_call_open/close_token_id resolution failed");
+  }
+
+  // 2. PhaseTemperatureState 3-state transitions + Auto PLD gating + pre-index gating.
+  {
+    const std::optional<std::pair<std::uint32_t, std::uint32_t>> think_ids =
+        std::make_pair(100U, 101U);
+    const std::optional<std::pair<std::uint32_t, std::uint32_t>> tool_ids =
+        std::make_pair(200U, 201U);
+
+    SamplingSpec spec{};
+    spec.phase_temp_enabled = true;
+    spec.temp_phase_thinking = 0.65F;
+    spec.temp_phase_answer = 0.4F;
+    spec.temp_phase_tool_call = 0.2F;
+    spec.start_in_thinking = true;
+    spec.temperature = 0.65F;
+
+    PhaseTemperatureState st{};
+    st.init(spec, /*verify_parity_t1=*/false, /*controls_in_thinking=*/false);
+    require(st.active && st.in_thinking && !st.in_tool_call,
+            "PhaseTemperatureState initial thinking state invalid");
+    require(st.should_preindex_auto_pld(/*has_companion=*/true,
+                                        spec.temp_phase_tool_call),
+            "should_preindex_auto_pld must be true during prefill/<think> when phase-temp active");
+    require(!st.should_preindex_auto_pld(/*has_companion=*/false,
+                                         spec.temp_phase_tool_call),
+            "should_preindex_auto_pld must be false for pure AR without companion");
+    require(!st.tool_call_auto_pld_allowed(spec.temperature),
+            "Auto PLD must stay off during <think> at T=0.65");
+
+    // <tool_call> inside <think> MUST be ignored!
+    require(!st.on_token(200, think_ids, tool_ids, false, spec),
+            "<tool_call> inside <think> must not change temperature");
+    require(st.in_thinking && !st.in_tool_call &&
+                std::abs(spec.temperature - 0.65F) < 1e-6F,
+            "<tool_call> inside <think> must be ignored");
+
+    // </think> -> 0.4 (Answer), Auto PLD still false
+    require(st.on_token(101, think_ids, tool_ids, false, spec),
+            "</think> must transition temperature 0.65 -> 0.4");
+    require(!st.in_thinking && !st.in_tool_call &&
+                std::abs(spec.temperature - 0.4F) < 1e-6F &&
+                !st.tool_call_auto_pld_allowed(spec.temperature),
+            "Answer phase must run at 0.4 with Auto PLD off");
+
+    // <tool_call> -> 0.2 (Tool Call), Auto PLD flips false -> true WITHOUT forcing temperature to 0!
+    require(st.on_token(200, think_ids, tool_ids, false, spec),
+            "<tool_call> must transition temperature 0.4 -> 0.2");
+    require(!st.in_thinking && st.in_tool_call &&
+                std::abs(spec.temperature - 0.2F) < 1e-6F &&
+                st.tool_call_auto_pld_allowed(spec.temperature),
+            "<tool_call> phase must enable lossless Auto PLD at T=0.2 without altering temperature to 0");
+
+    // </tool_call> -> 0.4 (Answer), Auto PLD flips true -> false
+    require(st.on_token(201, think_ids, tool_ids, false, spec),
+            "</tool_call> must transition temperature 0.2 -> 0.4");
+    require(!st.in_thinking && !st.in_tool_call &&
+                std::abs(spec.temperature - 0.4F) < 1e-6F &&
+                !st.tool_call_auto_pld_allowed(spec.temperature),
+            "</tool_call> must restore Answer temperature 0.4 and disable Auto PLD");
+
+    // Explicit caller T=0.2 (phase_temp_enabled == false): zero pre-indexing & zero Auto PLD!
+    SamplingSpec explicit_t02{};
+    explicit_t02.phase_temp_enabled = false;
+    explicit_t02.temperature = 0.2F;
+    PhaseTemperatureState st_explicit{};
+    st_explicit.init(explicit_t02, /*verify_parity_t1=*/false);
+    require(!st_explicit.active &&
+                !st_explicit.should_preindex_auto_pld(true, 0.2F) &&
+                !st_explicit.on_token(200, think_ids, tool_ids, false,
+                                      explicit_t02) &&
+                !st_explicit.tool_call_auto_pld_allowed(explicit_t02.temperature),
+            "explicit T=0.2 must keep phase switching, pre-indexing, and Auto PLD disabled");
+
+    // use_verify_parity_t1() disables phase switching even when phase_temp_enabled == true!
+    PhaseTemperatureState st_parity{};
+    st_parity.init(spec, /*verify_parity_t1=*/true);
+    spec.temperature = 0.65F;
+    require(!st_parity.active &&
+                !st_parity.on_token(101, think_ids, tool_ids, false, spec) &&
+                std::abs(spec.temperature - 0.65F) < 1e-6F,
+            "use_verify_parity_t1() must disable phase switching");
+  }
+
+  // 3. Real NativeBackend execution:
+  //    (a) use_verify_parity_t1() seeded PositionCoupledV1 parity when phase_temp_enabled=true;
+  //    (b) live async AR overshoot rollback when phase temperature jumps mid-stream on auto_generated_seed!
+  {
+    auto run_vec = [](Engine &eng, const SubmitRequest &req) {
+      std::vector<std::int32_t> out;
+      const auto id = eng.submit(req);
+      for (;;) {
+        for (const auto &ev : eng.poll_events(100ms)) {
+          if (ev.request_id != id)
+            continue;
+          if (ev.kind == EventKind::tokens) {
+            out.insert(out.end(), ev.tokens.begin(), ev.tokens.end());
+          } else if (ev.kind == EventKind::finished) {
+            return out;
+          } else if (ev.kind == EventKind::failed ||
+                     ev.kind == EventKind::aborted) {
+            throw std::runtime_error("phase temp engine failed: " + ev.error);
+          }
+        }
+      }
+    };
+
+    auto baseline_opts =
+        make_qwen4_opts(qwen4_fixture, libraries, "position_coupled_v1");
+    auto baseline_eng = Engine::create(baseline_opts);
+    SubmitRequest ref_req;
+    ref_req.prompt_tokens = make_prompt_i32(24, 19, 120);
+    ref_req.max_new_tokens = 12;
+    ref_req.sampling.temperature = 0.65F;
+    ref_req.sampling.top_k = 16;
+    ref_req.sampling.top_p = 0.95F;
+    ref_req.sampling.seed = 424242ULL;
+    ref_req.sampling.explicit_seed = true;
+    const auto ref_toks = run_vec(*baseline_eng, ref_req);
+    baseline_eng->shutdown();
+    require(ref_toks.size() == 12U, "baseline seeded generation size mismatch");
+
+    // Pick actual emitted tokens from ref_toks as </think> and <tool_call> triggers!
+    std::uint32_t tok_think_close = std::uint32_t(ref_toks[1]);
+    std::uint32_t tok_think_open = (tok_think_close + 1U) % 120U;
+    std::uint32_t tok_tool_open = std::uint32_t(ref_toks[4]);
+    if (tok_tool_open == tok_think_close || tok_tool_open == tok_think_open) {
+      tok_tool_open = (tok_think_close + 2U) % 120U;
+    }
+    std::uint32_t tok_tool_close = (tok_tool_open + 3U) % 120U;
+    if (tok_tool_close == tok_tool_open) {
+      tok_tool_close = (tok_tool_open + 1U) % 120U;
+    }
+
+    auto phase_opts =
+        make_qwen4_opts(qwen4_fixture, libraries, "position_coupled_v1");
+    phase_opts.path_overrides["think_open_token_id"] =
+        std::to_string(tok_think_open);
+    phase_opts.path_overrides["think_close_token_id"] =
+        std::to_string(tok_think_close);
+    phase_opts.path_overrides["tool_call_open_token_id"] =
+        std::to_string(tok_tool_open);
+    phase_opts.path_overrides["tool_call_close_token_id"] =
+        std::to_string(tok_tool_close);
+    auto phase_eng = Engine::create(phase_opts);
+
+    // (a) Explicit seed triggers use_verify_parity_t1() -> phase switching disabled -> 100% bit parity!
+    SubmitRequest parity_req = ref_req;
+    parity_req.sampling.phase_temp_enabled = true;
+    parity_req.sampling.start_in_thinking = true;
+    parity_req.sampling.temp_phase_thinking = 0.65F;
+    parity_req.sampling.temp_phase_answer = 0.4F;
+    parity_req.sampling.temp_phase_tool_call = 0.2F;
+    const auto parity_toks = run_vec(*phase_eng, parity_req);
+    require(parity_toks == ref_toks,
+            "use_verify_parity_t1() failed to disable phase temperature switching under explicit seed");
+
+    // (b) Auto-generated seed enables live phase switching + async AR rollback_in_flight_ar(0U)!
+    SubmitRequest live_req = parity_req;
+    live_req.sampling.explicit_seed = false;
+    live_req.sampling.auto_generated_seed = true;
+    const auto live_toks = run_vec(*phase_eng, live_req);
+    require(live_toks.size() == 12U,
+            "live phase temperature async AR generation failed to complete 12 tokens");
+    phase_eng->shutdown();
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -697,11 +944,13 @@ int main(int argc, char **argv) {
     test_seeded_stochastic_feedback_parity(qwen4_fixture, libraries,
                                            exec_fixture);
     test_overshoot_rollback_kv_gdn_and_l3_prefix(qwen4_fixture, libraries);
+    test_phase_temperature_state_and_ar_rollback(qwen4_fixture, libraries);
 
     std::cout << Json({{"schema", "omlx-m5-decode-feedback-tests-v1"},
                        {"greedy_feedback_parity", true},
                        {"seeded_stochastic_feedback_parity", true},
                        {"overshoot_rollback_kv_gdn_l3", true},
+                       {"phase_temperature_and_ar_rollback", true},
                        {"passed", true}})
                      .dump(2)
               << '\n';

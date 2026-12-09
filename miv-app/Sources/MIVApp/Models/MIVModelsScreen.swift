@@ -965,7 +965,7 @@ private struct MIVModelSettings: View {
     init(service: CoreService, initial: MIVLibraryModel, initialPage: ModelPage = .overview, back: @escaping () -> Void) {
         self.service = service
         var migrated = initial.migratingLegacyANE
-        MIVTemperatureRoute.populateMissingDefaults(in: &migrated.generation)
+        MIVPhaseTemperature.populateMissingDefaults(in: &migrated.generation)
         _draft = State(initialValue: migrated)
         _page = State(initialValue: initialPage)
         _globalProfiles = State(initialValue: MIVModelPresetStore.load(from: service.defaults))
@@ -1228,7 +1228,7 @@ private struct MIVModelSettings: View {
                         pageRow(.acceleration, symbol: "bolt.fill", gradient: SquircleGradient.performance, value: specSummary)
                         pageRow(.kvAccel, symbol: "cylinder.split.1x2.fill", gradient: SquircleGradient.throughputBench, value: kvAccelSummary)
                         pageRow(.advanced, symbol: "gearshape.fill", gradient: SquircleGradient.server)
-                        pageRow(.miv, symbol: "cpu.fill", gradient: SquircleGradient.quantization, value: MIVTemperatureRoute.summary(in: draft.generation), last: true)
+                        pageRow(.miv, symbol: "cpu.fill", gradient: SquircleGradient.quantization, value: MIVPhaseTemperature.summary(in: draft.generation), last: true)
                     }
                     .padding(.top, 8)
 
@@ -1261,30 +1261,30 @@ private struct MIVModelSettings: View {
                 case .miv:
                     HStack(alignment: .firstTextBaseline) {
                         SectionHeader(
-                            String(localized: "settings.miv.temp_route.section.title", defaultValue: "模型温度路由"),
-                            subtitle: String(localized: "settings.miv.temp_route.section.sub",
-                                             defaultValue: "当客户端请求未显式指定 temperature 时，按「思考状态 × 工具调用」自动选择温度。")
+                            String(localized: "settings.miv.phase_temp.section.title", defaultValue: "Dynamic Temperature Routing"),
+                            subtitle: String(localized: "settings.miv.phase_temp.section.sub",
+                                             defaultValue: "Automatically switches temperature across <think>, Answer, and <tool_call> phases within a single generation whenever the client omits explicit temperature.")
                         )
                         Spacer()
-                        Button(String(localized: "settings.miv.temp_route.restore_defaults", defaultValue: "恢复推荐值")) {
-                            MIVTemperatureRoute.applyRecommendedDefaults(to: &draft.generation)
-                            message = String(localized: "settings.miv.temp_route.restored_msg",
-                                             defaultValue: "已恢复推荐温度路由（0.4 / 0.6 / 0.2 / 0.7），保存后生效。")
+                        Button(String(localized: "settings.miv.phase_temp.restore_defaults", defaultValue: "Restore Defaults")) {
+                            MIVPhaseTemperature.applyRecommendedDefaults(to: &draft.generation)
+                            message = String(localized: "settings.miv.phase_temp.restored_msg",
+                                             defaultValue: "Restored default phase temperatures (0.65 / 0.4 / 0.2). Save to apply.")
                         }
                         .buttonStyle(.omlx(.normal, size: .small))
                         .padding(.trailing, 14)
                     }
                     ListGroup {
-                        ForEach(MIVTemperatureRoute.allCases) { route in
+                        ForEach(MIVPhaseTemperature.allCases) { phase in
                             let binding = Binding<String>(
-                                get: { draft.generation[route.rawValue] ?? "" },
-                                set: { draft.generation[route.rawValue] = $0 }
+                                get: { draft.generation[phase.rawValue] ?? "" },
+                                set: { draft.generation[phase.rawValue] = $0 }
                             )
-                            Row(label: route.label,
-                                sublabel: route.detail,
+                            Row(label: phase.label,
+                                sublabel: phase.detail,
                                 mivSetting: true,
-                                isLast: route == MIVTemperatureRoute.allCases.last) {
-                                TextInput(text: binding, placeholder: route.recommendedValue, mono: true, width: .controlCompact)
+                                isLast: phase == MIVPhaseTemperature.allCases.last) {
+                                TextInput(text: binding, placeholder: phase.recommendedValue, mono: true, width: .controlCompact)
                             }
                         }
                     }
@@ -1902,7 +1902,17 @@ private struct MIVModelSettings: View {
     }
 
     private func inherited(_ field: ModelField, generation: Bool) -> String {
-        if generation { return service.globalGeneration[field.id].map { "继承 · " + $0 } ?? "继承" }
+        if generation {
+            if let global = service.globalGeneration[field.id], !global.isEmpty {
+                return "继承 · " + global
+            }
+            switch field.id {
+            case "top_p": return "0.95"
+            case "min_p": return "0.05"
+            case "top_k": return "20"
+            default: return "继承"
+            }
+        }
         guard let configured else { return "继承" }
         let inherited = configured.engine ?? [:]
         let setting = field.id == MIVANEMode.key ? MIVANEMode.selection(in: inherited) : inherited[field.id]
@@ -1976,7 +1986,7 @@ private struct MIVModelSettings: View {
             draft.generation.removeValue(forKey: "reasoning_effort")
             keys = ModelField.advanced
         case .miv:
-            MIVTemperatureRoute.applyRecommendedDefaults(to: &draft.generation)
+            MIVPhaseTemperature.applyRecommendedDefaults(to: &draft.generation)
             keys = ModelField.miv
         case .profiles:
             draft.activeProfile = nil

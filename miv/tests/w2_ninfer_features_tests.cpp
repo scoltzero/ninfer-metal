@@ -944,11 +944,11 @@ Json test_spec_controller_and_native_e2e(
         .is_qwen4_exp = true,
         .qsa_kv_budget = 2048,
     });
-    require(std::abs(q4_ultra.ema_ar_base_ms() - 7.60) < 1e-6 &&
-                std::abs(q4_ultra.ema_draft_base_ms() - 1.52) < 1e-6,
+    require(std::abs(q4_ultra.ema_ar_base_ms() - 5.15) < 1e-6 &&
+                std::abs(q4_ultra.ema_draft_base_ms() - 1.74) < 1e-6,
             "Qwen4-35B-A3B DFlash2 priors mismatch");
     for (U32 r = 0; r < 6; ++r) {
-      q4_ultra.observe_round(0, 7, 4, true, 1.8, 12.0, 0.2, 8);
+      q4_ultra.observe_round(0, 7, 6, true, 1.95, 10.20, 0.08, 8);
     }
     const auto b1_ok = q4_ultra.select_single_depth({0, 7, 512});
     require(b1_ok.k == 7 && !b1_ok.gated,
@@ -1146,6 +1146,168 @@ Json test_spec_controller_and_native_e2e(
           "cross-slot SharedPrefixCache did not record prefix_shared_hits");
   require(st.packed_batch_calls >= 1,
           "NativeBackend did not execute packed_batch_calls on B=3");
+
+  // 4. Stage 7 PhaseTemperatureState + SpecController::on_thinking_phase_exit(updated_temp)
+  //    + DFlash2 companion pre-indexed Auto PLD during <think>(0.65) -> Answer(0.4) -> <tool_call>(0.2)!
+  {
+    detail::AdaptiveSpecController q4_phase_ctrl(detail::SpecControllerConfig{
+        .mode = detail::SpecSearchMode::Auto,
+        .max_draft_tokens = 7,
+        .max_slots = 1,
+        .hidden_size = 2048,
+        .num_layers = 40,
+        .full_attn_layers = 10,
+        .num_experts = 256,
+        .experts_per_token = 8,
+        .warmup_rounds = 2,
+        .gpu_cores = 80,
+        .is_qwen4_exp = true,
+        .qsa_kv_budget = 2048,
+    });
+    SamplingSpec p_spec{};
+    p_spec.phase_temp_enabled = true;
+    p_spec.start_in_thinking = true;
+    p_spec.temperature = 0.65F;
+    p_spec.temp_phase_thinking = 0.65F;
+    p_spec.temp_phase_answer = 0.4F;
+    p_spec.temp_phase_tool_call = 0.2F;
+
+    PhaseTemperatureState p_state{};
+    p_state.init(p_spec, /*verify_parity_t1=*/false);
+    q4_phase_ctrl.reset_slot(0, p_spec.temperature);
+    for (U32 r = 0; r < 10; ++r) {
+      q4_phase_ctrl.observe_round(0, 7, 0, true, 1.8, 12.0, 0.2, 8);
+    }
+    require(q4_phase_ctrl.select_single_depth({0, 7, 512}).gated,
+            "Qwen4 SpecController should gate after 10 zero-accept rounds in <think>");
+
+    const std::optional<std::pair<U32, U32>> th_ids = std::make_pair(10U, 11U);
+    const std::optional<std::pair<U32, U32>> tc_ids = std::make_pair(12U, 13U);
+    const bool changed = p_state.on_token(11, th_ids, tc_ids, false, p_spec);
+    require(changed && std::abs(p_spec.temperature - 0.4F) < 1e-6F,
+            "</think> must update temperature to 0.4 before on_thinking_phase_exit");
+    q4_phase_ctrl.on_thinking_phase_exit(0, p_spec.temperature);
+    const auto post_exit_dec = q4_phase_ctrl.select_single_depth({0, 7, 512});
+    require(!post_exit_dec.gated && post_exit_dec.k == 7,
+            "on_thinking_phase_exit(0.4) failed to immediately restore full K=7");
+
+    // End-to-end DFlash2 + PromptLookupMode::Auto with phase_temp_enabled=true:
+    // First discover the deterministic sequence at auto_generated_seed=true so we can map
+    // emitted token[0] -> </think> and emitted token[1] -> <tool_call> and place a repeated
+    // long n-gram span in the prompt matching token[1..]!
+    LoadOptions probe_opts;
+    probe_opts.model_dir = model_dir.string();
+    probe_opts.draft_dir = draft_dir.string();
+    probe_opts.max_context = 1024;
+    probe_opts.max_concurrency = 1;
+    probe_opts.kv_dtype = "bf16";
+    probe_opts.sampling_contract = "position_coupled_v1";
+    probe_opts.speculative.backend = SpeculativeBackend::dflash2;
+    probe_opts.speculative.draft_tokens = 5;
+    probe_opts.speculative.prompt_lookup = PromptLookupMode::Auto;
+    probe_opts.path_overrides["artifact"] = model_art.string();
+    probe_opts.path_overrides["draft_artifact"] = draft_art.string();
+    probe_opts.path_overrides["kernel_directory"] = libs.string();
+
+    // Build a prompt with a repeated 24-token block so pre-indexed PLD has strong n-grams available.
+    std::vector<std::int32_t> pld_prompt = prompt70;
+    for (int rep = 0; rep < 2; ++rep) {
+      for (std::size_t i = 0; i < 24; ++i) {
+        pld_prompt.push_back(std::int32_t((i * 5 + 3) % cfg.vocab_size));
+      }
+    }
+
+    // Probe first 2 tokens at T=0.65 so we map real emitted tokens to </think> and <tool_call>!
+    std::vector<std::int32_t> probe_out;
+    {
+      auto probe_eng = Engine::create(probe_opts);
+      SubmitRequest preq;
+      preq.prompt_tokens = pld_prompt;
+      preq.max_new_tokens = 4;
+      preq.sampling.temperature = 0.65F;
+      preq.sampling.top_k = 16;
+      preq.sampling.top_p = 0.95F;
+      preq.sampling.seed = 9091ULL;
+      preq.sampling.auto_generated_seed = true;
+      const auto id = probe_eng->submit(preq);
+      bool done_p = false;
+      while (!done_p) {
+        for (const auto &ev :
+             probe_eng->poll_events(std::chrono::milliseconds(500))) {
+          if (ev.request_id != id)
+            continue;
+          if (ev.kind == EventKind::tokens) {
+            probe_out.insert(probe_out.end(), ev.tokens.begin(),
+                             ev.tokens.end());
+          } else if (ev.kind == EventKind::finished) {
+            done_p = true;
+            break;
+          } else if (ev.kind == EventKind::failed) {
+            throw std::runtime_error("probe failed: " + ev.error);
+          }
+        }
+      }
+      probe_eng->shutdown();
+    }
+    require(probe_out.size() == 4U, "probe output size mismatch");
+    const U32 th_close_tok = U32(probe_out[0]);
+    const U32 th_open_tok = (th_close_tok + 1U) % U32(cfg.vocab_size);
+    U32 tc_open_tok = U32(probe_out[1]);
+    if (tc_open_tok == th_close_tok || tc_open_tok == th_open_tok) {
+      tc_open_tok = (th_close_tok + 2U) % U32(cfg.vocab_size);
+    }
+    U32 tc_close_tok = (tc_open_tok + 1U) % U32(cfg.vocab_size);
+    if (tc_close_tok == th_close_tok || tc_close_tok == th_open_tok) {
+      tc_close_tok = (tc_open_tok + 3U) % U32(cfg.vocab_size);
+    }
+
+    probe_opts.path_overrides["think_open_token_id"] =
+        std::to_string(th_open_tok);
+    probe_opts.path_overrides["think_close_token_id"] =
+        std::to_string(th_close_tok);
+    probe_opts.path_overrides["tool_call_open_token_id"] =
+        std::to_string(tc_open_tok);
+    probe_opts.path_overrides["tool_call_close_token_id"] =
+        std::to_string(tc_close_tok);
+
+    auto phase_df_eng = Engine::create(probe_opts);
+    SubmitRequest phase_req;
+    phase_req.prompt_tokens = pld_prompt;
+    phase_req.max_new_tokens = 20;
+    phase_req.sampling.temperature = 0.65F;
+    phase_req.sampling.top_k = 16;
+    phase_req.sampling.top_p = 0.95F;
+    phase_req.sampling.seed = 9091ULL;
+    phase_req.sampling.auto_generated_seed = true;
+    phase_req.sampling.phase_temp_enabled = true;
+    phase_req.sampling.start_in_thinking = true;
+    phase_req.sampling.temp_phase_thinking = 0.65F;
+    phase_req.sampling.temp_phase_answer = 0.4F;
+    phase_req.sampling.temp_phase_tool_call = 0.2F;
+
+    std::vector<std::int32_t> phase_out;
+    const auto pid = phase_df_eng->submit(phase_req);
+    bool pdone = false;
+    while (!pdone) {
+      for (const auto &ev :
+           phase_df_eng->poll_events(std::chrono::milliseconds(500))) {
+        if (ev.request_id != pid)
+          continue;
+        if (ev.kind == EventKind::tokens) {
+          phase_out.insert(phase_out.end(), ev.tokens.begin(), ev.tokens.end());
+        } else if (ev.kind == EventKind::finished) {
+          pdone = true;
+          break;
+        } else if (ev.kind == EventKind::failed) {
+          throw std::runtime_error("DFlash2 phase temp request failed: " +
+                                   ev.error);
+        }
+      }
+    }
+    phase_df_eng->shutdown();
+    require(phase_out.size() == 20U,
+            "DFlash2 + Auto PLD phase-temperature request did not finish 20 tokens");
+  }
 
   return {{"moe_u8", u8},
           {"moe_u32", u32},

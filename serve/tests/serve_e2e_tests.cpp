@@ -419,37 +419,57 @@ void test_default_thinking_temperature() {
   main_intent.kind = RequestIntentKind::MainInteractive;
   main_intent.suppress_thinking = false;
 
+  // Explicit caller temperature leaves phase_temp_enabled == false and temperature untouched.
+  SamplingSpec s_explicit{.temperature = 0.6F};
+  apply_routed_temperature_if_omitted(
+      s_explicit, false, empty_defaults, main_intent,
+      /*has_tools_or_structured=*/true, /*prompt_opens_think=*/true,
+      std::nullopt, /*caller_explicit_top_k=*/false);
+  check(!s_explicit.phase_temp_enabled &&
+            std::abs(s_explicit.temperature - 0.6F) < 1e-6F,
+        "explicit caller temperature must keep phase_temp_enabled=false");
+
+  // 3-phase defaults: 0.65 (thinking) / 0.4 (answer) / 0.2 (tool_call).
   SamplingSpec s_think_on{.temperature = 1.0F};
   apply_routed_temperature_if_omitted(
       s_think_on, true, empty_defaults, main_intent,
       /*has_tools_or_structured=*/false, /*prompt_opens_think=*/true,
       std::nullopt, /*caller_explicit_top_k=*/true);
-  check(std::abs(s_think_on.temperature - 0.6F) < 1e-6F,
-        "omitted temperature with active thinking (no tools) must resolve to 0.6");
+  check(s_think_on.phase_temp_enabled && s_think_on.start_in_thinking &&
+            std::abs(s_think_on.temperature - 0.65F) < 1e-6F &&
+            std::abs(s_think_on.temp_phase_thinking - 0.65F) < 1e-6F &&
+            std::abs(s_think_on.temp_phase_answer - 0.4F) < 1e-6F &&
+            std::abs(s_think_on.temp_phase_tool_call - 0.2F) < 1e-6F,
+        "omitted temperature with active thinking must start at 0.65 with 0.65/0.4/0.2 phases");
 
   SamplingSpec s_think_tools{.temperature = 1.0F};
   apply_routed_temperature_if_omitted(
       s_think_tools, true, empty_defaults, main_intent,
       /*has_tools_or_structured=*/true, /*prompt_opens_think=*/true,
-      std::nullopt, /*caller_explicit_top_k=*/true);
-  check(std::abs(s_think_tools.temperature - 0.4F) < 1e-6F,
-        "omitted temperature with active thinking + tools must resolve to 0.4");
+      std::nullopt, /*caller_explicit_top_k=*/false);
+  check(s_think_tools.phase_temp_enabled && s_think_tools.start_in_thinking &&
+            std::abs(s_think_tools.temperature - 0.65F) < 1e-6F &&
+            s_think_tools.top_k == 64,
+        "omitted temperature with active thinking + tools must start in thinking at 0.65 and default top_k=64");
 
   SamplingSpec s_direct_tools{.temperature = 1.0F};
   apply_routed_temperature_if_omitted(
       s_direct_tools, true, empty_defaults, main_intent,
       /*has_tools_or_structured=*/true, /*prompt_opens_think=*/false,
       std::nullopt, /*caller_explicit_top_k=*/true);
-  check(std::abs(s_direct_tools.temperature - 0.2F) < 1e-6F,
-        "omitted temperature with disabled thinking + tools must resolve to 0.2");
+  check(s_direct_tools.phase_temp_enabled && !s_direct_tools.start_in_thinking &&
+            std::abs(s_direct_tools.temperature - 0.4F) < 1e-6F &&
+            std::abs(s_direct_tools.temp_phase_tool_call - 0.2F) < 1e-6F,
+        "omitted temperature with disabled thinking + tools starts in answer phase 0.4 and switches to 0.2 on <tool_call>");
 
   SamplingSpec s_think_off{.temperature = 1.0F};
   apply_routed_temperature_if_omitted(
       s_think_off, true, empty_defaults, main_intent,
       /*has_tools_or_structured=*/false, /*prompt_opens_think=*/false,
       std::nullopt, /*caller_explicit_top_k=*/true);
-  check(std::abs(s_think_off.temperature - 0.7F) < 1e-6F,
-        "omitted temperature with disabled thinking (chat) must resolve to 0.7");
+  check(s_think_off.phase_temp_enabled && !s_think_off.start_in_thinking &&
+            std::abs(s_think_off.temperature - 0.4F) < 1e-6F,
+        "omitted temperature with disabled thinking (chat) must start at answer phase 0.4");
 
   RequestIntentProfile cls_intent;
   cls_intent.kind = RequestIntentKind::StructuredClassifier;
@@ -459,9 +479,32 @@ void test_default_thinking_temperature() {
       s_cls, true, empty_defaults, cls_intent,
       /*has_tools_or_structured=*/false, /*prompt_opens_think=*/true,
       std::nullopt, /*caller_explicit_top_k=*/true);
-  check(std::abs(s_cls.temperature - 0.2F) < 1e-6F,
-        "suppressed classifier intent must route to direct_tools 0.2");
+  check(s_cls.phase_temp_enabled && !s_cls.start_in_thinking &&
+            std::abs(s_cls.temperature - 0.2F) < 1e-6F,
+        "suppressed classifier intent must start directly at temp_phase_tool_call 0.2");
 
+  // Custom 3-phase overrides + any_positive_temp pitfall when initial phase temp is 0.0!
+  const Json custom_phases = Json{
+      {"temp_phase_thinking", 0.0},
+      {"temp_phase_answer", 0.45},
+      {"temp_phase_tool_call", 0.15},
+  };
+  check(is_omitted_thinking_temperature_candidate(raw_omitted, custom_phases, nullptr),
+        "temp_phase_* override without chat_template must qualify as omitted candidate");
+  SamplingSpec s_zero_init{.temperature = 0.0F, .seed = 42ULL, .auto_generated_seed = true};
+  apply_routed_temperature_if_omitted(
+      s_zero_init, true, custom_phases, main_intent,
+      /*has_tools_or_structured=*/false, /*prompt_opens_think=*/true,
+      std::nullopt, /*caller_explicit_top_k=*/false);
+  check(s_zero_init.phase_temp_enabled &&
+            std::abs(s_zero_init.temperature - 0.0F) < 1e-6F &&
+            std::abs(s_zero_init.temp_phase_answer - 0.45F) < 1e-6F &&
+            std::abs(s_zero_init.temp_phase_tool_call - 0.15F) < 1e-6F &&
+            s_zero_init.has_any_positive_temperature() &&
+            s_zero_init.seed == 42ULL && s_zero_init.top_k == 64,
+        "zero initial thinking temp with positive answer/tool phase must preserve auto seed and set top_k=64");
+
+  // Legacy 4-way temp_route_* fallback -> 3-phase mapping.
   const Json custom_routes = Json{
       {"temp_route_thinking_tools", 0.35},
       {"temp_route_thinking_chat", 0.55},
@@ -473,8 +516,95 @@ void test_default_thinking_temperature() {
       s_custom, true, custom_routes, main_intent,
       /*has_tools_or_structured=*/true, /*prompt_opens_think=*/true,
       std::nullopt, /*caller_explicit_top_k=*/true);
-  check(std::abs(s_custom.temperature - 0.35F) < 1e-6F,
-        "custom temp_route_thinking_tools override must take effect");
+  check(std::abs(s_custom.temp_phase_thinking - 0.55F) < 1e-6F &&
+            std::abs(s_custom.temp_phase_answer - 0.75F) < 1e-6F &&
+            std::abs(s_custom.temp_phase_tool_call - 0.15F) < 1e-6F &&
+            std::abs(s_custom.temperature - 0.55F) < 1e-6F,
+        "legacy 4-way temp_route_* must map thinking_chat->thinking, direct_chat->answer, direct_tools->tool_call");
+
+  const Json legacy_tools_only = Json{{"temp_route_thinking_tools", 0.38}};
+  SamplingSpec s_tools_fallback{.temperature = 1.0F};
+  apply_routed_temperature_if_omitted(
+      s_tools_fallback, true, legacy_tools_only, main_intent,
+      /*has_tools_or_structured=*/true, /*prompt_opens_think=*/false,
+      std::nullopt, /*caller_explicit_top_k=*/true);
+  check(std::abs(s_tools_fallback.temp_phase_thinking - 0.38F) < 1e-6F &&
+            std::abs(s_tools_fallback.temp_phase_answer - 0.38F) < 1e-6F &&
+            std::abs(s_tools_fallback.temp_phase_tool_call - 0.2F) < 1e-6F &&
+            std::abs(s_tools_fallback.temperature - 0.38F) < 1e-6F,
+        "legacy temp_route_thinking_tools must fallback for both thinking and answer when chat keys absent");
+
+  // Config parsing validation: temp_phase_*, legacy temp_route_*, and min_p in [0, 1].
+  const auto tmp_base = std::filesystem::temp_directory_path() /
+                        ("ninfer_phase_temp_cfg_" +
+                         std::to_string(static_cast<std::uint64_t>(::getpid())));
+  const auto toml_path = tmp_base.string() + ".toml";
+  const auto json_path = tmp_base.string() + ".json";
+  struct TmpCleanup {
+    std::string a, b;
+    ~TmpCleanup() {
+      std::error_code ec;
+      std::filesystem::remove(a, ec);
+      std::filesystem::remove(b, ec);
+    }
+  } tmp_cleanup{toml_path, json_path};
+  {
+    std::ofstream out(toml_path);
+    out << "[[models]]\nid = \"m1\"\nmodel_dir = \"/tmp/m1\"\n";
+  }
+  auto parse_with_overlay = [&](const Json &overlay_json) {
+    {
+      std::ofstream out(json_path);
+      out << overlay_json.dump();
+    }
+    std::vector<std::string> a = {"ninfer-metal-serve", "--config", toml_path,
+                                  "--model-overrides", json_path};
+    std::vector<char *> av;
+    for (auto &s : a) av.push_back(s.data());
+    return resolve_model_configs(
+        parse_serve_config(static_cast<int>(av.size()), av.data()));
+  };
+  const auto valid_models = parse_with_overlay(Json{
+      {"defaults",
+       {{"temp_phase_thinking", 0.65},
+        {"temp_phase_answer", 0.4},
+        {"temp_phase_tool_call", 0.2},
+        {"temp_route_direct_tools", 0.2},
+        {"min_p", 0.05},
+        {"top_p", 0.95},
+        {"top_k", 20}}},
+      {"models", Json::array()}});
+  check(valid_models.size() == 1 &&
+            std::abs(valid_models[0].generation_defaults.at("min_p").get<double>() - 0.05) < 1e-9 &&
+            std::abs(valid_models[0].generation_defaults.at("temp_phase_thinking").get<double>() - 0.65) < 1e-9,
+        "valid temp_phase_*, legacy temp_route_*, and min_p=0.05 must parse cleanly");
+
+  bool rejected_neg_phase = false;
+  try {
+    (void)parse_with_overlay(Json{
+        {"defaults", {{"temp_phase_thinking", -0.1}}}, {"models", Json::array()}});
+  } catch (const std::invalid_argument &) {
+    rejected_neg_phase = true;
+  }
+  check(rejected_neg_phase, "negative temp_phase_thinking must throw invalid_argument");
+
+  bool rejected_high_min_p = false;
+  try {
+    (void)parse_with_overlay(
+        Json{{"defaults", {{"min_p", 1.01}}}, {"models", Json::array()}});
+  } catch (const std::invalid_argument &) {
+    rejected_high_min_p = true;
+  }
+  check(rejected_high_min_p, "min_p > 1.0 must throw invalid_argument");
+
+  bool rejected_neg_min_p = false;
+  try {
+    (void)parse_with_overlay(
+        Json{{"defaults", {{"min_p", -0.01}}}, {"models", Json::array()}});
+  } catch (const std::invalid_argument &) {
+    rejected_neg_min_p = true;
+  }
+  check(rejected_neg_min_p, "min_p < 0.0 must throw invalid_argument");
 }
 
 void test_shared_provider_contract() {

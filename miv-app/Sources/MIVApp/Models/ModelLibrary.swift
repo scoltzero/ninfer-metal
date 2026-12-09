@@ -100,6 +100,10 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
         let retiredEngineKeys = ["artifact", "metallib_dir", "batch_mode", "sampling_contract"]
         let hasRetiredEngine = retiredEngineKeys.contains { engine[$0] != nil }
         let hasLegacyTemp = generation["temperature"] != nil
+        let hasLegacyRoutes =
+            MIVPhaseTemperature.legacyRouteKeys.contains { generation[$0] != nil } ||
+            modelProfiles.contains { preset in MIVPhaseTemperature.legacyRouteKeys.contains { preset.generation[$0] != nil } } ||
+            profiles.values.contains { dict in MIVPhaseTemperature.legacyRouteKeys.contains { dict[$0] != nil } }
         let hasLegacyPreset16KBudget =
             engine["actkv_budget_tokens"] == "16384" &&
             engine["actkv_reserve_tokens"] == "2048" &&
@@ -108,7 +112,7 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
             engine["actkv_lrfu_decay"] == "0.95" &&
             engine[MIVRopeScalingMode.key] == MIVRopeScalingMode.dynamicYarn.rawValue &&
             (engine["max_context"] == "524288" || engine["max_context"] == "1048576")
-        guard needsANE || needsSpec || hasRetiredEngine || hasLegacyTemp || hasLegacyPreset16KBudget else { return self }
+        guard needsANE || needsSpec || hasRetiredEngine || hasLegacyTemp || hasLegacyRoutes || hasLegacyPreset16KBudget else { return self }
         var model = self
         if needsANE {
             model.engine[MIVANEMode.key] = MIVANEMode.selection(in: engine)
@@ -124,6 +128,17 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
             model.engine.removeValue(forKey: key)
         }
         model.generation.removeValue(forKey: "temperature")
+        if hasLegacyRoutes {
+            MIVPhaseTemperature.migrateLegacyRoutes(in: &model.generation)
+            for idx in model.modelProfiles.indices {
+                MIVPhaseTemperature.migrateLegacyRoutes(in: &model.modelProfiles[idx].generation)
+            }
+            for key in Array(model.profiles.keys) {
+                if var dict = model.profiles[key], MIVPhaseTemperature.migrateLegacyRoutes(in: &dict) {
+                    model.profiles[key] = dict
+                }
+            }
+        }
         return model
     }
 
@@ -253,6 +268,7 @@ extension CoreService {
     func setGlobalGeneration(_ values: [String: String]) throws {
         var sanitized = values
         sanitized.removeValue(forKey: "temperature")
+        MIVPhaseTemperature.migrateLegacyRoutes(in: &sanitized)
         _ = try ModelField.typed(sanitized, fields: ModelField.generationAll)
         let cleaned = sanitized.filter { !$0.value.isEmpty }
         defaults.set(cleaned, forKey: "globalGeneration")
@@ -518,6 +534,7 @@ extension CoreService {
                     let overlay = try next.overlay()
                     var sanitizedDefaults = globalGeneration
                     sanitizedDefaults.removeValue(forKey: "temperature")
+                    MIVPhaseTemperature.migrateLegacyRoutes(in: &sanitizedDefaults)
                     let typedDefaults = try ModelField.typed(sanitizedDefaults, fields: ModelField.generationAll)
                     serverTransition = try await conn.loadModel(
                         modelOverlay: overlay,
@@ -840,6 +857,7 @@ extension CoreService {
         guard !modelLibrary.isEmpty || !globalGeneration.isEmpty else { return nil }
         var sanitizedDefaults = globalGeneration
         sanitizedDefaults.removeValue(forKey: "temperature")
+        MIVPhaseTemperature.migrateLegacyRoutes(in: &sanitizedDefaults)
         let contents: [String: Any] = ["models": try modelLibrary.map { try $0.overlay() },
             "defaults": try ModelField.typed(sanitizedDefaults, fields: ModelField.generationAll)]
         let data = try JSONSerialization.data(withJSONObject: contents, options: [.sortedKeys])

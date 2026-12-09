@@ -553,6 +553,9 @@ struct MIVProfileDetailCard: View {
         if let v = generation["top_p"].flatMap(Double.init) {
             list.append((String(localized: "profile.detail.sampling.top_p", defaultValue: "TOP P"), v, 0, 1, "%.2f"))
         }
+        if let v = generation["min_p"].flatMap(Double.init) {
+            list.append((String(localized: "profile.detail.sampling.min_p", defaultValue: "MIN P"), v, 0, 1, "%.2f"))
+        }
         if let v = generation["top_k"].flatMap(Double.init) {
             list.append((String(localized: "profile.detail.sampling.top_k", defaultValue: "TOP K"), v, 0, 64, "%.0f"))
         }
