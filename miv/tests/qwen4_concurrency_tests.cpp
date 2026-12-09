@@ -2664,6 +2664,178 @@ void test_stage8_wi1_cold_fair_prefill_queue(
   run_cold_b4(/*disable_sym=*/true, legacy_iters);
 }
 
+void test_stage8_wi1_staggered_cold_coalesce_lockstep(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  // Single-chunk cold burst (512 tok <= 1024 workspace_rows) across 4 slots
+  // where slot 0 finishes prefill slightly before slots 1..3 arrive.
+  constexpr std::size_t kPromptLen = 512U;
+  std::vector<SubmitRequest> reqs = {
+      make_request(811U, kPromptLen, 6),
+      make_request(812U, kPromptLen, 6),
+      make_request(813U, kPromptLen, 6),
+      make_request(814U, kPromptLen, 6),
+  };
+
+  auto serial_opts =
+      make_options(fixture_dir, libraries, 1, /*use_mtp=*/false, "resident");
+  auto serial = Engine::create(serial_opts);
+  std::vector<std::vector<std::int32_t>> oracle;
+  for (const auto &r : reqs) {
+    const auto id = serial->submit(r);
+    const auto res = collect(*serial, {id}).at(id);
+    require(res.terminal == EventKind::finished,
+            "staggered cold lockstep serial oracle failed: " + res.error);
+    oracle.push_back(res.tokens);
+  }
+  serial->shutdown();
+
+  // Part A: Staggered cold burst lockstep (`produced_ == 0` hold while siblings
+  // finish coalesced prefill).
+  {
+    auto batch_opts =
+        make_options(fixture_dir, libraries, 4, /*use_mtp=*/false, "resident",
+                     /*prefix_cache_bytes=*/64ULL * 1024ULL * 1024ULL);
+    detail::NativeBackend backend(batch_opts);
+    backend.bind_owner(std::this_thread::get_id());
+
+    std::vector<std::vector<std::int32_t>> outputs(reqs.size());
+    std::vector<int> first_tok_iter(reqs.size(), -1);
+    std::vector<std::unique_ptr<detail::BackendTask>> tasks(reqs.size());
+    int cur_iter = -1;
+    auto start_slot = [&](std::size_t i) {
+      auto cancel = std::make_shared<std::atomic<bool>>(false);
+      tasks[i] = backend.start(
+          reqs[i], cancel, [&, i](std::vector<std::int32_t> toks) {
+            if (!toks.empty() && first_tok_iter[i] < 0) {
+              first_tok_iter[i] = cur_iter;
+            }
+            outputs[i].insert(outputs[i].end(), toks.begin(), toks.end());
+          });
+    };
+
+    // Advance only slot 0 once so it completes single-chunk cold prefill with
+    // produced_ == 0 before siblings arrive.
+    start_slot(0U);
+    const auto pre_out = tasks[0U]->advance();
+    require(!pre_out.has_value(),
+            "slot 0 finished unexpectedly after single prefill advance");
+    require(first_tok_iter[0U] < 0,
+            "slot 0 emitted first token before decode phase");
+
+    for (std::size_t i = 1U; i < reqs.size(); ++i) {
+      start_slot(i);
+    }
+
+    std::vector<bool> done(reqs.size(), false);
+    for (cur_iter = 0; cur_iter < 256; ++cur_iter) {
+      std::vector<detail::BackendTask *> active;
+      std::vector<std::size_t> active_idx;
+      for (std::size_t i = 0; i < tasks.size(); ++i) {
+        if (!done[i]) {
+          active.push_back(tasks[i].get());
+          active_idx.push_back(i);
+        }
+      }
+      if (active.empty())
+        break;
+      auto outcomes = backend.advance_batch(active);
+      for (std::size_t k = 0; k < outcomes.size(); ++k) {
+        if (outcomes[k].has_value()) {
+          require(outcomes[k]->kind == EventKind::finished,
+                  "staggered cold lockstep task failed: " + outcomes[k]->error);
+          done[active_idx[k]] = true;
+          tasks[active_idx[k]].reset();
+        }
+      }
+    }
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+      require(done[i], "staggered cold lockstep task did not finish");
+      require(first_tok_iter[i] >= 0,
+              "staggered cold lockstep task never emitted first token");
+      require(outputs[i] == oracle[i],
+              "staggered cold lockstep diverged from oracle on slot " +
+                  std::to_string(i));
+    }
+    const auto [min_it, max_it] =
+        std::minmax_element(first_tok_iter.begin(), first_tok_iter.end());
+    require(*min_it == *max_it,
+            "staggered cold burst did not enter Decode in lockstep: min_iter=" +
+                std::to_string(*min_it) +
+                " max_iter=" + std::to_string(*max_it));
+    StatsReport st{};
+    backend.populate_stats(st);
+    require(st.packed_batch_calls > 0U,
+            "staggered cold lockstep must execute packed decode batches");
+  }
+
+  // Part B: Decode-Protect guard — once slot 0 has emitted Token 0 (produced_ >= 1),
+  // a late sibling must not hold slot 0 back.
+  {
+    auto batch_opts =
+        make_options(fixture_dir, libraries, 2, /*use_mtp=*/false, "resident",
+                     /*prefix_cache_bytes=*/64ULL * 1024ULL * 1024ULL);
+    detail::NativeBackend backend(batch_opts);
+    backend.bind_owner(std::this_thread::get_id());
+
+    std::vector<std::vector<std::int32_t>> outputs(2U);
+    std::vector<int> first_tok_iter(2U, -1);
+    std::vector<std::unique_ptr<detail::BackendTask>> tasks(2U);
+    int cur_iter = -2;
+    auto start_slot = [&](std::size_t i) {
+      auto cancel = std::make_shared<std::atomic<bool>>(false);
+      tasks[i] = backend.start(
+          reqs[i], cancel, [&, i](std::vector<std::int32_t> toks) {
+            if (!toks.empty() && first_tok_iter[i] < 0) {
+              first_tok_iter[i] = cur_iter;
+            }
+            outputs[i].insert(outputs[i].end(), toks.begin(), toks.end());
+          });
+    };
+
+    start_slot(0U);
+    require(!tasks[0U]->advance().has_value(),
+            "Decode-Protect guard step 0 ended prematurely");
+    cur_iter = -1;
+    require(!tasks[0U]->advance().has_value(),
+            "Decode-Protect guard step 1 ended prematurely");
+    require(first_tok_iter[0U] == -1,
+            "Decode-Protect guard slot 0 did not emit Token 0 before sibling arrived");
+
+    start_slot(1U);
+    std::vector<bool> done(2U, false);
+    for (cur_iter = 0; cur_iter < 256; ++cur_iter) {
+      std::vector<detail::BackendTask *> active;
+      std::vector<std::size_t> active_idx;
+      for (std::size_t i = 0; i < tasks.size(); ++i) {
+        if (!done[i]) {
+          active.push_back(tasks[i].get());
+          active_idx.push_back(i);
+        }
+      }
+      if (active.empty())
+        break;
+      auto outcomes = backend.advance_batch(active);
+      for (std::size_t k = 0; k < outcomes.size(); ++k) {
+        if (outcomes[k].has_value()) {
+          require(outcomes[k]->kind == EventKind::finished,
+                  "Decode-Protect guard task failed: " + outcomes[k]->error);
+          done[active_idx[k]] = true;
+          tasks[active_idx[k]].reset();
+        }
+      }
+    }
+    for (std::size_t i = 0; i < 2U; ++i) {
+      require(done[i], "Decode-Protect guard task did not finish");
+      require(outputs[i] == oracle[i],
+              "Decode-Protect guard diverged from oracle on slot " +
+                  std::to_string(i));
+    }
+    require(first_tok_iter[0U] < first_tok_iter[1U],
+            "Decode-Protect guard failed: active decode slot 0 delayed behind cold sibling");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2679,6 +2851,7 @@ int main(int argc, char **argv) {
                                                  "mmap");
     test_direct_advance_batch_safe(fixture_dir, libraries);
     test_stage8_wi1_cold_fair_prefill_queue(fixture_dir, libraries);
+    test_stage8_wi1_staggered_cold_coalesce_lockstep(fixture_dir, libraries);
     test_engine_concurrency_matrix(fixture_dir, libraries, /*use_mtp=*/false,
                                    "resident");
     test_engine_concurrency_matrix(fixture_dir, libraries, /*use_mtp=*/true,

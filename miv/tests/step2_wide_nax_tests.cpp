@@ -2642,7 +2642,7 @@ Json test_qwen4_moe_opt(const MetalContext &ctx,
       }
     }
 
-    // Verify emit_moe_w4a8_nax_ffn emits 3 dispatches cleanly on Qwen4 512x10 MIVFP4
+    // Verify emit_moe_w4a8_nax_ffn emits BM=16/32/64 routes cleanly on Qwen4 512x10 MIVFP4
     {
       constexpr U32 kT = 512u, kH = 2560u, kF = 640u;
       std::vector<std::unique_ptr<MetalBuffer>> ws_bufs;
@@ -2655,22 +2655,72 @@ Json test_qwen4_moe_opt(const MetalContext &ctx,
       auto dw_w = make_mivfp4_3d_weight(ctx, 9303u, 2u, kH, kF, true, true, true, 303u);
       auto dummy_b = ctx.make_buffer(4096ULL);
       Ref dummy_r{&dummy_b, 0, dummy_b.size()};
-      Encoder e(ctx, libs, kT, "q4.w4a8.plan");
-      e.begin_stage("moe_w4a8");
-      require(emit_moe_w4a8_nax_ffn(e, ws, gw_w.view, uw_w.view, dw_w.view,
-                                    dummy_r, dummy_r, Ref{}, kT, dummy_r,
-                                    dummy_r, dummy_r, dummy_r, kT, kH, kF,
-                                    kTopK, kE, std::nullopt, Ref{}, false,
-                                    false),
-              "emit_moe_w4a8_nax_ffn rejected Qwen4 512x10 MIVFP4");
-      require(e.profile.weight_routes.size() == 3u,
-              "emit_moe_w4a8_nax_ffn should record 3 weights (gate/up/down)");
-      require(e.profile.weight_routes[0].source ==
-                  "moe_mivfp4_w4a8_swiglu_bm64_out64_sk1_fwht64_a8_v2",
-              "expected w4a8 swiglu_fwht64_a8_v2 kernel route");
-      require(e.profile.weight_routes[2].source ==
-                  "moe_mivfp4_w4a8_down_bm64_bn64_sk1_v2",
-              "expected w4a8 down_v2 kernel route");
+      {
+        Encoder e(ctx, libs, kT, "q4.w4a8.plan.default");
+        e.begin_stage("moe_w4a8");
+        require(emit_moe_w4a8_nax_ffn(e, ws, gw_w.view, uw_w.view, dw_w.view,
+                                      dummy_r, dummy_r, Ref{}, kT, dummy_r,
+                                      dummy_r, dummy_r, dummy_r, kT, kH, kF,
+                                      kTopK, kE, std::nullopt, Ref{}, false,
+                                      false),
+                "emit_moe_w4a8_nax_ffn rejected Qwen4 512x10 MIVFP4 default");
+        require(e.profile.weight_routes.size() == 3u,
+                "emit_moe_w4a8_nax_ffn should record 3 weights (gate/up/down)");
+        require(e.profile.weight_routes[0].source ==
+                    "moe_mivfp4_w4a8_swiglu_bm64_out64_sk1_fwht64_a8_v2",
+                "expected default w4a8 swiglu_bm64_fwht64_a8_v2 kernel route");
+        require(e.profile.weight_routes[2].source ==
+                    "moe_mivfp4_w4a8_down_bm64_bn64_sk1_v2",
+                "expected default w4a8 down_bm64_bn64_v2 kernel route");
+      }
+      {
+        ScopedEnv force_bm16("OMLX_M5_W4A8_MOE_FORCE_BM", "16");
+        Encoder e(ctx, libs, kT, "q4.w4a8.plan.bm16");
+        e.begin_stage("moe_w4a8");
+        require(emit_moe_w4a8_nax_ffn(e, ws, gw_w.view, uw_w.view, dw_w.view,
+                                      dummy_r, dummy_r, Ref{}, kT, dummy_r,
+                                      dummy_r, dummy_r, dummy_r, kT, kH, kF,
+                                      kTopK, kE, std::nullopt, Ref{}, false,
+                                      false),
+                "emit_moe_w4a8_nax_ffn rejected Qwen4 512x10 MIVFP4 bm16");
+        require(e.profile.weight_routes[0].source ==
+                    "moe_mivfp4_w4a8_swiglu_bm16_out64_sk1_fwht64_a8_v2",
+                "expected w4a8 swiglu_bm16_fwht64_a8_v2 kernel route");
+        require(e.profile.weight_routes[2].source ==
+                    "moe_mivfp4_w4a8_down_bm16_bn128_sk1_v2",
+                "expected w4a8 down_bm16_bn128_v2 kernel route");
+      }
+      {
+        ScopedEnv force_bm32("OMLX_M5_W4A8_MOE_FORCE_BM", "32");
+        Encoder e(ctx, libs, kT, "q4.w4a8.plan.bm32");
+        e.begin_stage("moe_w4a8");
+        require(emit_moe_w4a8_nax_ffn(e, ws, gw_w.view, uw_w.view, dw_w.view,
+                                      dummy_r, dummy_r, Ref{}, kT, dummy_r,
+                                      dummy_r, dummy_r, dummy_r, kT, kH, kF,
+                                      kTopK, kE, std::nullopt, Ref{}, false,
+                                      false),
+                "emit_moe_w4a8_nax_ffn rejected Qwen4 512x10 MIVFP4 bm32");
+        require(e.profile.weight_routes[2].source ==
+                    "moe_mivfp4_w4a8_down_bm32_bn128_sk1_v2",
+                "expected w4a8 down_bm32_bn128_v2 kernel route");
+      }
+      {
+        ScopedEnv dis_small("OMLX_M5_DISABLE_W4A8_MOE_SMALL_BM", "1");
+        Encoder e(ctx, libs, kT, "q4.w4a8.plan.bm64");
+        e.begin_stage("moe_w4a8");
+        require(emit_moe_w4a8_nax_ffn(e, ws, gw_w.view, uw_w.view, dw_w.view,
+                                      dummy_r, dummy_r, Ref{}, kT, dummy_r,
+                                      dummy_r, dummy_r, dummy_r, kT, kH, kF,
+                                      kTopK, kE, std::nullopt, Ref{}, false,
+                                      false),
+                "emit_moe_w4a8_nax_ffn rejected Qwen4 512x10 MIVFP4 bm64");
+        require(e.profile.weight_routes[0].source ==
+                    "moe_mivfp4_w4a8_swiglu_bm64_out64_sk1_fwht64_a8_v2",
+                "expected w4a8 swiglu_fwht64_a8_v2 kernel route");
+        require(e.profile.weight_routes[2].source ==
+                    "moe_mivfp4_w4a8_down_bm64_bn64_sk1_v2",
+                "expected w4a8 down_v2 kernel route");
+      }
       ++checks;
     }
   }

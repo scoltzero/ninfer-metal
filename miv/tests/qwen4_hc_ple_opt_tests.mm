@@ -5887,6 +5887,1068 @@ void test_qwen4_35b_a3b_hc_h2048_r256_and_moe_oq_bt(MetalTest &m) {
 }
 
 
+// [MODEL:Qwen3.8-Flash-Next] Stage 1 WI1.3 verification:
+// - Apple10 GPR/spill/SRAM gates on qwen4_hc_all_mivfp4_fwht[_mean_tap][_bt]_t512
+// - 0-ULP bit-exact parity of fused 5-tap 4-stream hc_dst mean vs separate
+//   qwen4_capture_hc_stream_mean at T=1 and T={2,4,5,8} (deferred={0,1})
+// - 20-iter single-ICB chained replay stress (0 deadlocks, exact parity)
+void test_flash_next_hc_mean_tap_and_gpr(MetalTest &m) {
+  constexpr uint32_t H = 2560, HC = 4, K = 10240, R = 320, GS = 64;
+  constexpr float EPS = 1e-6f;
+  constexpr uint32_t kSyncSlots = 128u;
+  constexpr uint32_t kSyncSlotWords = 16u;
+  constexpr uint32_t kTaps = 5u;
+
+  struct HcCaptureMeanParamsCpu {
+    uint32_t tokens, hidden, streams, taps, tap;
+  };
+
+  auto p_t1 = m.pipeline(@"qwen4_hc_all_mivfp4_fwht_t512", false);
+  auto p_t1_icb = m.pipeline(@"qwen4_hc_all_mivfp4_fwht_t512", true);
+  auto p_t1_mt = m.pipeline(@"qwen4_hc_all_mivfp4_fwht_mean_tap_t512", false);
+  auto p_t1_mt_icb = m.pipeline(@"qwen4_hc_all_mivfp4_fwht_mean_tap_t512", true);
+  auto p_bt = m.pipeline(@"qwen4_hc_all_mivfp4_fwht_bt_t512", false);
+  auto p_bt_icb = m.pipeline(@"qwen4_hc_all_mivfp4_fwht_bt_t512", true);
+  auto p_bt_mt = m.pipeline(@"qwen4_hc_all_mivfp4_fwht_mean_tap_bt_t512", false);
+  auto p_bt_mt_icb =
+      m.pipeline(@"qwen4_hc_all_mivfp4_fwht_mean_tap_bt_t512", true);
+  auto p_cap_mean = m.pipeline(@"qwen4_capture_hc_stream_mean", false);
+
+  const bool shader_val = (std::getenv("MTL_SHADER_VALIDATION") != nullptr &&
+                           std::string(std::getenv("MTL_SHADER_VALIDATION")) !=
+                               "0");
+  const bool is_apple10 = [&]() {
+    if (@available(macOS 15.0, *)) {
+      if ([m.device supportsFamily:(MTLGPUFamily)1010])
+        return true;
+    }
+    const char *name = m.device.name ? m.device.name.UTF8String : "";
+    return std::strstr(name, "M5") != nullptr;
+  }();
+  auto inspect_agx = [&](id<MTLComputePipelineState> pso)
+      -> std::tuple<bool, uint32_t, uint32_t> {
+    if (!is_apple10)
+      return {false, 0u, 0u};
+    Class cls = object_getClass(pso);
+    while (cls != Nil) {
+      Ivar iv = class_getInstanceVariable(cls, "_impl");
+      if (iv != nullptr) {
+        const char *enc = ivar_getTypeEncoding(iv);
+        if (enc != nullptr && std::strstr(enc, "RuntimeState") != nullptr) {
+          const auto *base =
+              reinterpret_cast<const uint8_t *>((__bridge const void *)pso);
+          const auto *u32 =
+              reinterpret_cast<const uint32_t *>(base + ivar_getOffset(iv));
+          return {true, u32[42], u32[45]};
+        }
+        break;
+      }
+      cls = class_getSuperclass(cls);
+    }
+    return {false, 0u, 0u};
+  };
+
+  std::string agx_log;
+  if (!shader_val) {
+    require(p_t1_icb.staticThreadgroupMemoryLength <= 2560u &&
+                p_t1_mt_icb.staticThreadgroupMemoryLength <= 2560u,
+            "Flash-Next t512 TG SRAM > 2560 B");
+    require(p_bt_icb.staticThreadgroupMemoryLength <= 8192u &&
+                p_bt_mt_icb.staticThreadgroupMemoryLength <= 8192u,
+            "Flash-Next bt_t512 TG SRAM > 8192 B");
+    // bt_t512 launches 1 TG/core (80 TGs x 512 thr), so 66 GPR unrolled 8-row
+    // ILP/MLP beats serialized 64 GPR by -0.70 ms at M=8 with 0 B spill.
+    const std::array<std::tuple<const char *, id<MTLComputePipelineState>, uint32_t>, 4>
+        gates{{
+            {"fwht_t512", p_t1_icb, 60u},
+            {"fwht_mean_tap_t512", p_t1_mt_icb, 60u},
+            {"fwht_bt_t512", p_bt_icb, 68u},
+            {"fwht_mean_tap_bt_t512", p_bt_mt_icb, 68u},
+        }};
+    for (const auto &[kname, pso, max_gpr] : gates) {
+      const auto [avail, gpr, spill] = inspect_agx(pso);
+      if (avail) {
+        require(spill == 0u,
+                std::string(kname) + " has non-zero register spill: " +
+                    std::to_string(spill));
+        require(gpr <= max_gpr,
+                std::string(kname) + " GPR=" + std::to_string(gpr) + " > " +
+                    std::to_string(max_gpr));
+        if (!agx_log.empty())
+          agx_log += ", ";
+        agx_log += std::string(kname) + "=" + std::to_string(gpr) + "GPR";
+      }
+    }
+  }
+
+  auto make_miv = [&](uint32_t rows, uint32_t cols, uint32_t seed) {
+    const uint32_t groups = cols / GS;
+    const uint32_t padded_n = (rows + 15u) & ~15u;
+    auto cw = m.buffer(size_t(padded_n >> 4u) * groups * 512u);
+    auto ms = m.buffer(size_t(groups) * rows * 4u);
+    auto *cp = static_cast<uint8_t *>(cw.contents);
+    auto *mp = static_cast<uint32_t *>(ms.contents);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t g = 0; g < groups; ++g) {
+        const uint16_t sc = float_to_bf16(0.0005f * float(1 + ((r + g + seed) % 5)));
+        const uint32_t u0 = (r * 3u + g + seed) & 15u;
+        const uint32_t u1 = (r * 5u + g * 2u + seed) & 15u;
+        const uint32_t u2 = (r * 7u + g * 3u + seed) & 15u;
+        const uint32_t u3 = (r * 11u + g * 5u + seed) & 15u;
+        mp[size_t(g) * rows + r] =
+            uint32_t(sc) | (u0 << 16u) | (u1 << 20u) | (u2 << 24u) | (u3 << 28u);
+        for (uint32_t c = 0; c < GS; ++c) {
+          const uint8_t code = uint8_t(((r * 13u + g * 7u + c * 3u + seed) & 15u) |
+                                       (((r * 5u + g + c * 7u + seed) & 15u) << 4u));
+          const uint32_t slot = ((c & 12u) << 2u) | ((c >> 2u) & 12u) | (c & 3u);
+          cp[((size_t(r >> 4u) * groups + g) * 512u) + (r & 15u) * 32u + (slot >> 1u)] = code;
+        }
+      }
+    }
+    return std::pair{cw, ms};
+  };
+
+  auto [dw_miv, dms_miv] = make_miv(R, K, 11u);
+  auto [uw_miv, ums_miv] = make_miv(K, R, 29u);
+  auto iw_rs = m.buffer(size_t(HC) * K);
+  auto is_rs = m.buffer(size_t(HC) * (K / GS) * 2u);
+  auto ib_rs = m.buffer(size_t(HC) * (K / GS) * 2u);
+  {
+    auto *iw = static_cast<uint8_t *>(iw_rs.contents);
+    auto *is = static_cast<uint16_t *>(is_rs.contents);
+    auto *ib = static_cast<uint16_t *>(ib_rs.contents);
+    for (uint32_t r = 0; r < HC; ++r) {
+      for (uint32_t g = 0; g < K / GS; ++g) {
+        is[size_t(r) * (K / GS) + g] = float_to_bf16(0.002f * float(1 + ((r + g) % 5)));
+        ib[size_t(r) * (K / GS) + g] = float_to_bf16(-0.125f);
+        for (uint32_t c = 0; c < GS; ++c) {
+          iw[size_t(r) * K + g * GS + c] = uint8_t((r * 17u + g * 9u + c * 5u + 7u) & 255u);
+        }
+      }
+    }
+  }
+  auto nw = m.buffer(size_t(K) * 2u);
+  fill_bf16(nw, 0.05f, 37u);
+  auto sync_buf = m.buffer(size_t(kSyncSlots) * kSyncSlotWords * 4u);
+  const uint32_t phys_cores = probe_real_phys_gpu_cores();
+  const uint32_t num_tgs = std::min<uint32_t>(80u, std::max<uint32_t>(1u, phys_cores));
+  constexpr uint32_t kMeanBaseFlags = (1u << 3u) | (1u << 4u) | (1u << 5u) | (1u << 6u);
+
+  // 1. T == 1 exact 0-ULP parity (deferred={0,1} x inject={0,1} x tap={0,2,4})
+  for (uint32_t def_chk : {0u, 1u}) {
+    for (uint32_t inj_chk : {0u, 1u}) {
+      for (uint32_t tap_idx : {0u, 2u, 4u}) {
+        auto hc_init = m.buffer(size_t(K) * 2u);
+        auto delta = m.buffer(size_t(H) * 2u);
+        auto inj_init = m.buffer(size_t(HC) * 2u);
+        fill_bf16(hc_init, 0.0625f, 41u + def_chk * 3u + inj_chk);
+        fill_bf16(delta, 0.04f, 53u + def_chk * 5u + tap_idx);
+        fill_bf16(inj_init, 0.12f, 67u);
+
+        auto dst_ref = m.buffer(size_t(K) * 2u);
+        auto act_ref = m.buffer(size_t(R) * 2u);
+        auto inj_ref = m.buffer(size_t(HC) * 4u);
+        auto mix_ref = m.buffer(size_t(H) * 2u);
+        auto feat_ref = m.buffer(size_t(kTaps) * H * 2u);
+        std::memcpy(static_cast<uint16_t *>(inj_ref.contents) + HC, inj_init.contents,
+                    size_t(HC) * 2u);
+        HcAllParamsCpu ap_ref{1u, inj_chk, def_chk, kMeanBaseFlags, R, num_tgs,
+                              HC, 0u, EPS, 1u};
+        m.dispatch(p_t1,
+                   @[
+                     hc_init, delta, nw, dst_ref, dw_miv, dms_miv, dms_miv,
+                     iw_rs, is_rs, ib_rs, uw_miv, ums_miv, ums_miv, act_ref,
+                     inj_ref, mix_ref, sync_buf
+                   ],
+                   &ap_ref, sizeof(ap_ref), MTLSizeMake(32, num_tgs * 16u, 1),
+                   MTLSizeMake(32, 16u, 1));
+        HcCaptureMeanParamsCpu cm_p{1u, H, HC, kTaps, tap_idx};
+        m.dispatch(p_cap_mean, @[ def_chk ? dst_ref : hc_init, feat_ref ],
+                   &cm_p, sizeof(cm_p), MTLSizeMake(H, 1, 1),
+                   MTLSizeMake(128, 1, 1));
+
+        auto dst_mt = m.buffer(size_t(K) * 2u);
+        auto act_mt = m.buffer(size_t(R) * 2u);
+        auto inj_mt = m.buffer(size_t(HC) * 4u);
+        auto mix_mt = m.buffer(size_t(H) * 2u);
+        auto feat_mt = m.buffer(size_t(kTaps) * H * 2u);
+        std::memcpy(static_cast<uint16_t *>(inj_mt.contents) + HC, inj_init.contents,
+                    size_t(HC) * 2u);
+        const uint32_t tap_flags = 0x8000u | (kTaps << 16u) | (tap_idx << 24u);
+        HcAllParamsCpu ap_mt{1u, inj_chk, def_chk, kMeanBaseFlags | tap_flags,
+                             R, num_tgs, HC, 0u, EPS, 2u};
+        m.dispatch(p_t1_mt,
+                   @[
+                     hc_init, delta, nw, dst_mt, dw_miv, dms_miv, dms_miv,
+                     iw_rs, is_rs, ib_rs, uw_miv, ums_miv, ums_miv, act_mt,
+                     inj_mt, mix_mt, sync_buf, feat_mt
+                   ],
+                   &ap_mt, sizeof(ap_mt), MTLSizeMake(32, num_tgs * 16u, 1),
+                   MTLSizeMake(32, 16u, 1));
+
+        if (def_chk) {
+          require(std::memcmp(dst_ref.contents, dst_mt.contents, size_t(K) * 2u) == 0,
+                  "Flash-Next mean_tap_t512 hc_dst != ref");
+        }
+        require(std::memcmp(mix_ref.contents, mix_mt.contents, size_t(H) * 2u) == 0,
+                "Flash-Next mean_tap_t512 mixed != ref (0-ULP)");
+        require(std::memcmp(feat_ref.contents, feat_mt.contents,
+                            size_t(kTaps) * H * 2u) == 0,
+                "Flash-Next mean_tap_t512 tap_features != capture_hc_stream_mean (0-ULP)");
+      }
+    }
+  }
+
+  // 2. T == {2, 4, 5, 8} exact 0-ULP parity (deferred={0,1}, tap={1,4})
+  for (uint32_t T : {2u, 4u, 5u, 8u}) {
+    for (uint32_t def_chk : {0u, 1u}) {
+      for (uint32_t tap_idx : {1u, 4u}) {
+        auto hc_init = m.buffer(size_t(T) * K * 2u);
+        auto delta = m.buffer(size_t(T) * H * 2u);
+        auto inj_init = m.buffer(size_t(T) * HC * 2u);
+        fill_bf16(hc_init, 0.0625f, 101u + T + def_chk);
+        fill_bf16(delta, 0.04f, 113u + T + tap_idx);
+        fill_bf16(inj_init, 0.12f, 131u + T);
+
+        auto dst_ref = m.buffer(size_t(T) * K * 2u);
+        auto act_ref = m.buffer(size_t(T) * R * 2u);
+        auto inj_ref = m.buffer(size_t(T) * HC * 4u);
+        auto mix_ref = m.buffer(size_t(T) * H * 2u);
+        auto nm_ref = m.buffer(size_t(T) * K * 2u);
+        auto fw_ref = m.buffer(size_t(T) * K * 2u);
+        auto feat_ref = m.buffer(size_t(T) * kTaps * H * 2u);
+        std::memcpy(static_cast<uint16_t *>(inj_ref.contents) + T * HC,
+                    inj_init.contents, size_t(T) * HC * 2u);
+        HcAllParamsCpu ap_ref{T, 1u, def_chk, kMeanBaseFlags, R, num_tgs,
+                              T * HC, 0u, EPS, 10u + T};
+        m.dispatch(p_bt,
+                   @[
+                     hc_init, delta, nw, dst_ref, dw_miv, dms_miv, dms_miv,
+                     iw_rs, is_rs, ib_rs, uw_miv, ums_miv, ums_miv, act_ref,
+                     inj_ref, mix_ref, sync_buf, nm_ref, fw_ref
+                   ],
+                   &ap_ref, sizeof(ap_ref), MTLSizeMake(32, num_tgs * 16u, 1),
+                   MTLSizeMake(32, 16u, 1));
+        HcCaptureMeanParamsCpu cm_p{T, H, HC, kTaps, tap_idx};
+        m.dispatch(p_cap_mean, @[ def_chk ? dst_ref : hc_init, feat_ref ],
+                   &cm_p, sizeof(cm_p), MTLSizeMake(size_t(T) * H, 1, 1),
+                   MTLSizeMake(128, 1, 1));
+
+        auto dst_mt = m.buffer(size_t(T) * K * 2u);
+        auto act_mt = m.buffer(size_t(T) * R * 2u);
+        auto inj_mt = m.buffer(size_t(T) * HC * 4u);
+        auto mix_mt = m.buffer(size_t(T) * H * 2u);
+        auto nm_mt = m.buffer(size_t(T) * K * 2u);
+        auto fw_mt = m.buffer(size_t(T) * K * 2u);
+        auto feat_mt = m.buffer(size_t(T) * kTaps * H * 2u);
+        std::memcpy(static_cast<uint16_t *>(inj_mt.contents) + T * HC,
+                    inj_init.contents, size_t(T) * HC * 2u);
+        const uint32_t tap_flags = 0x8000u | (kTaps << 16u) | (tap_idx << 24u);
+        HcAllParamsCpu ap_mt{T, 1u, def_chk, kMeanBaseFlags | tap_flags, R,
+                             num_tgs, T * HC, 0u, EPS, 20u + T};
+        m.dispatch(p_bt_mt,
+                   @[
+                     hc_init, delta, nw, dst_mt, dw_miv, dms_miv, dms_miv,
+                     iw_rs, is_rs, ib_rs, uw_miv, ums_miv, ums_miv, act_mt,
+                     inj_mt, mix_mt, sync_buf, nm_mt, fw_mt, feat_mt
+                   ],
+                   &ap_mt, sizeof(ap_mt), MTLSizeMake(32, num_tgs * 16u, 1),
+                   MTLSizeMake(32, 16u, 1));
+
+        if (def_chk) {
+          require(std::memcmp(dst_ref.contents, dst_mt.contents,
+                              size_t(T) * K * 2u) == 0,
+                  "Flash-Next mean_tap_bt_t512 hc_dst != ref at T=" +
+                      std::to_string(T));
+        }
+        require(std::memcmp(mix_ref.contents, mix_mt.contents,
+                            size_t(T) * H * 2u) == 0,
+                "Flash-Next mean_tap_bt_t512 mixed != ref (0-ULP) at T=" +
+                    std::to_string(T));
+        require(std::memcmp(feat_ref.contents, feat_mt.contents,
+                            size_t(T) * kTaps * H * 2u) == 0,
+                "Flash-Next mean_tap_bt_t512 tap_features != capture_hc_stream_mean (0-ULP) at T=" +
+                    std::to_string(T));
+      }
+    }
+  }
+
+  // 3. 20-iter single-ICB chained stress replay (mean_tap_t512 + mean_tap_bt_t512)
+  for (uint32_t T : {1u, 8u}) {
+    auto hc_init = m.buffer(size_t(T) * K * 2u);
+    auto delta = m.buffer(size_t(T) * H * 2u);
+    auto inj_init = m.buffer(size_t(T) * HC * 2u);
+    fill_bf16(hc_init, 0.05f, 201u + T);
+    fill_bf16(delta, 0.03f, 211u + T);
+    fill_bf16(inj_init, 0.1f, 223u + T);
+    auto dst = m.buffer(size_t(T) * K * 2u);
+    auto act = m.buffer(size_t(T) * R * 2u);
+    auto inj = m.buffer(size_t(T) * HC * 4u);
+    auto mix = m.buffer(size_t(T) * H * 2u);
+    auto nm = m.buffer(size_t(T) * K * 2u);
+    auto fw = m.buffer(size_t(T) * K * 2u);
+    auto feat = m.buffer(size_t(T) * kTaps * H * 2u);
+    auto pbuf = m.buffer(sizeof(HcAllParamsCpu));
+    std::memcpy(static_cast<uint16_t *>(inj.contents) + T * HC, inj_init.contents,
+                size_t(T) * HC * 2u);
+    const uint32_t tap_flags = 0x8000u | (kTaps << 16u) | (3u << 24u);
+    HcAllParamsCpu ap{T, 1u, 1u, kMeanBaseFlags | tap_flags, R, num_tgs,
+                      T * HC, 0u, EPS, 50u + T};
+    std::memcpy(pbuf.contents, &ap, sizeof(ap));
+
+    MTLIndirectCommandBufferDescriptor *icb_desc =
+        [[MTLIndirectCommandBufferDescriptor alloc] init];
+    icb_desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    icb_desc.inheritBuffers = NO;
+    icb_desc.inheritPipelineState = NO;
+    icb_desc.maxKernelBufferBindCount = 24;
+    id<MTLIndirectCommandBuffer> icb =
+        [m.device newIndirectCommandBufferWithDescriptor:icb_desc
+                                         maxCommandCount:1
+                                                 options:MTLResourceStorageModeShared];
+    id<MTLIndirectComputeCommand> c = [icb indirectComputeCommandAtIndex:0];
+    [c setComputePipelineState:(T == 1u ? p_t1_mt_icb : p_bt_mt_icb)];
+    [c setKernelBuffer:hc_init offset:0 atIndex:0];
+    [c setKernelBuffer:delta offset:0 atIndex:1];
+    [c setKernelBuffer:nw offset:0 atIndex:2];
+    [c setKernelBuffer:dst offset:0 atIndex:3];
+    [c setKernelBuffer:dw_miv offset:0 atIndex:4];
+    [c setKernelBuffer:dms_miv offset:0 atIndex:5];
+    [c setKernelBuffer:dms_miv offset:0 atIndex:6];
+    [c setKernelBuffer:iw_rs offset:0 atIndex:7];
+    [c setKernelBuffer:is_rs offset:0 atIndex:8];
+    [c setKernelBuffer:ib_rs offset:0 atIndex:9];
+    [c setKernelBuffer:uw_miv offset:0 atIndex:10];
+    [c setKernelBuffer:ums_miv offset:0 atIndex:11];
+    [c setKernelBuffer:ums_miv offset:0 atIndex:12];
+    [c setKernelBuffer:act offset:0 atIndex:13];
+    [c setKernelBuffer:inj offset:0 atIndex:14];
+    [c setKernelBuffer:mix offset:0 atIndex:15];
+    [c setKernelBuffer:sync_buf offset:0 atIndex:16];
+    if (T == 1u) {
+      [c setKernelBuffer:feat offset:0 atIndex:17];
+      [c setKernelBuffer:pbuf offset:0 atIndex:18];
+    } else {
+      [c setKernelBuffer:nm offset:0 atIndex:17];
+      [c setKernelBuffer:fw offset:0 atIndex:18];
+      [c setKernelBuffer:feat offset:0 atIndex:19];
+      [c setKernelBuffer:pbuf offset:0 atIndex:20];
+    }
+    [c concurrentDispatchThreads:MTLSizeMake(32, num_tgs * 16u, 1)
+             threadsPerThreadgroup:MTLSizeMake(32, 16u, 1)];
+
+    for (int it = 0; it < 20; ++it) {
+      auto cb = [m.queue commandBuffer];
+      auto enc = [cb computeCommandEncoder];
+      for (id<MTLBuffer> b in @[
+             hc_init, delta, nw, dst, dw_miv, dms_miv, iw_rs, is_rs, ib_rs,
+             uw_miv, ums_miv, act, inj, mix, sync_buf, nm, fw, feat, pbuf
+           ]) {
+        [enc useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+      }
+      [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      require(cb.status == MTLCommandBufferStatusCompleted,
+              "Flash-Next mean_tap ICB replay failed at T=" + std::to_string(T));
+    }
+  }
+
+  std::cout << "[PASS] Stage-1 Qwen3.8-Flash-Next HC GPR compression & 0-ULP 5-tap mean fusion ("
+            << (agx_log.empty() ? "shader_val" : agx_log)
+            << "; T=1,2,4,5,8 0-ULP parity vs qwen4_capture_hc_stream_mean; 20x ICB 0-deadlock)\n";
+}
+
+// [MODEL:Qwen3.8-Flash-Next] Stage 3 WI3.3: 1-pass prefill [write+]group_norm
+// + 4-row Q8 hc_inject + GS64 INT8 A8 quant (`H=2560, HC=4, R=320, 512t, 320B`).
+void test_stage3_flash_next_hc_gn_inject_a8_h2560(MetalTest &m) {
+  constexpr uint32_t H = 2560u, HC = 4u, K = H * HC, GS = 64u,
+                     GROUPS = K / GS;
+  constexpr float EPS = 1e-6f;
+  const char *sv_env = std::getenv("MTL_SHADER_VALIDATION");
+  const bool sv = (sv_env != nullptr && sv_env[0] != '\0' &&
+                   std::strcmp(sv_env, "0") != 0);
+
+  auto p_gn = m.pipeline(@"qwen4_group_norm");
+  auto p_wgn = m.pipeline(@"qwen4_write_group_norm");
+  auto p_inj = m.pipeline(@"qwen4_hc_inject_prefill_q8");
+  auto p_fused =
+      m.pipeline(@"qwen4_hc_group_norm_inject_a8_g64_h2560_r320", true);
+  auto p_wfused =
+      m.pipeline(@"qwen4_hc_write_group_norm_inject_a8_g64_h2560_r320", true);
+
+  auto inspect_agx = [](id<MTLComputePipelineState> pso) -> std::tuple<bool, uint32_t, uint32_t> {
+    Class cls = object_getClass(pso);
+    while (cls != Nil) {
+      Ivar iv = class_getInstanceVariable(cls, "_impl");
+      if (iv != nullptr) {
+        const char *enc = ivar_getTypeEncoding(iv);
+        if (enc != nullptr && std::strstr(enc, "RuntimeState") != nullptr) {
+          const auto *base =
+              reinterpret_cast<const uint8_t *>((__bridge const void *)pso);
+          const auto *u32 =
+              reinterpret_cast<const uint32_t *>(base + ivar_getOffset(iv));
+          return {true, u32[42], u32[45]};
+        }
+        break;
+      }
+      cls = class_getSuperclass(cls);
+    }
+    return {false, 0u, 0u};
+  };
+  const std::string dev_name =
+      m.device.name ? std::string(m.device.name.UTF8String) : std::string();
+  const bool apple10 = dev_name.find("M5") != std::string::npos;
+
+  for (const auto &[label, pso] :
+       std::vector<std::pair<const char *, id<MTLComputePipelineState>>>{
+           {"qwen4_hc_group_norm_inject_a8_g64_h2560_r320", p_fused},
+           {"qwen4_hc_write_group_norm_inject_a8_g64_h2560_r320", p_wfused}}) {
+    const auto [avail, gpr, spill] = inspect_agx(pso);
+    std::cout << "  [PSO] " << label
+              << " SRAM=" << pso.staticThreadgroupMemoryLength << "B"
+              << " maxT=" << pso.maxTotalThreadsPerThreadgroup;
+    if (avail) {
+      std::cout << " gpr=" << gpr << " spill=" << spill << "B";
+    }
+    std::cout << "\n";
+    require(pso.maxTotalThreadsPerThreadgroup >= 512u,
+            std::string(label) + " maxTotalThreadsPerThreadgroup < 512");
+    require(pso.staticThreadgroupMemoryLength <= (sv ? 1024u : 512u),
+            std::string(label) + " SRAM exceeded cap: " +
+                std::to_string(pso.staticThreadgroupMemoryLength));
+    if (apple10 && !sv && avail) {
+      require(spill == 0u,
+              std::string(label) + " spill != 0: " + std::to_string(spill));
+      require(gpr <= 56u,
+              std::string(label) + " gpr > 56: " + std::to_string(gpr));
+    }
+  }
+
+  // Pack 4 x K Q8 injection matrix in both rowsplit and oq_nax_lane_g64_v2 layouts.
+  const uint32_t padded_n = (HC + 15u) & ~15u;
+  auto iw_rs = m.buffer(size_t(HC) * K);
+  auto is_rs = m.buffer(size_t(HC) * GROUPS * 2);
+  auto ib_rs = m.buffer(size_t(HC) * GROUPS * 2);
+  auto iw_nax = m.buffer(size_t(padded_n) * K);
+  auto isb_nax = m.buffer(size_t(padded_n) * GROUPS * 4);
+  {
+    auto *rw = static_cast<uint8_t *>(iw_rs.contents);
+    auto *rs = static_cast<uint16_t *>(is_rs.contents);
+    auto *rb = static_cast<uint16_t *>(ib_rs.contents);
+    auto *nw = static_cast<uint8_t *>(iw_nax.contents);
+    auto *nsb = static_cast<uint16_t *>(isb_nax.contents);
+    for (uint32_t r = 0; r < HC; ++r) {
+      for (uint32_t g = 0; g < GROUPS; ++g) {
+        const uint16_t sc =
+            float_to_bf16(0.0012f * float(1u + ((r * 3u + g) % 7u)));
+        const uint16_t bi =
+            float_to_bf16(-0.11f * float(1u + ((r + g * 5u) % 5u)));
+        rs[size_t(r) * GROUPS + g] = sc;
+        rb[size_t(r) * GROUPS + g] = bi;
+        nsb[2 * (size_t(g) * padded_n + r) + 0] = sc;
+        nsb[2 * (size_t(g) * padded_n + r) + 1] = bi;
+        for (uint32_t c = 0; c < GS; ++c) {
+          const uint8_t code = uint8_t((r * 17u + g * 11u + c * 5u + 7u) & 255u);
+          rw[size_t(r) * K + g * GS + c] = code;
+          const uint32_t slot =
+              ((c & 12u) << 2u) | ((c >> 2u) & 12u) | (c & 3u);
+          nw[((size_t(r >> 4u) * GROUPS + g) * 1024u) + (r & 15u) * 64u + slot] =
+              code;
+        }
+      }
+    }
+  }
+
+  auto nw = m.buffer(K * 2);
+  fill_bf16(nw, 0.05f, 41u);
+  uint32_t eps_u = 0;
+  std::memcpy(&eps_u, &EPS, 4);
+
+  auto cpu_fwht64 = [](std::array<float, 64> &a) {
+    for (uint32_t lane = 0; lane < 32u; ++lane) {
+      const float s0 = a[2u * lane] + a[2u * lane + 1u];
+      const float d0 = a[2u * lane] - a[2u * lane + 1u];
+      a[2u * lane] = s0;
+      a[2u * lane + 1u] = d0;
+    }
+    for (uint32_t d = 0u; d < 5u; ++d) {
+      const uint32_t mask = 1u << d;
+      std::array<float, 64> nxt{};
+      for (uint32_t lane = 0; lane < 32u; ++lane) {
+        const uint32_t p_lane = lane ^ mask;
+        const bool lo = ((lane & mask) == 0u);
+        const float v0 = a[2u * lane], v1 = a[2u * lane + 1u];
+        const float p0 = a[2u * p_lane], p1 = a[2u * p_lane + 1u];
+        nxt[2u * lane] = lo ? (v0 + p0) : (p0 - v0);
+        nxt[2u * lane + 1u] = lo ? (v1 + p1) : (p1 - v1);
+      }
+      a = nxt;
+    }
+    for (float &v : a) {
+      v *= 0.125f;
+    }
+  };
+
+  uint16_t max_y_ulp = 0u;
+  uint16_t max_inj_ulp = 0u;
+  for (uint32_t T : {1u, 5u, 16u}) {
+    const uint32_t mp = (T + 15u) & ~15u;
+    auto hc_init = m.buffer(size_t(T) * K * 2);
+    auto branch = m.buffer(size_t(T) * H * 2);
+    auto inj_init = m.buffer(size_t(T) * HC * 2);
+    fill_bf16(hc_init, 0.0625f, 101u + T);
+    fill_bf16(branch, 0.045f, 203u + T);
+    fill_bf16(inj_init, 0.12f, 307u + T);
+
+    for (bool deferred : {false, true}) {
+      for (uint32_t fwht : {0u, 1u}) {
+        for (uint32_t nax_v2 : {0u, 1u}) {
+          for (uint32_t do_inject : {0u, 1u}) {
+            auto hc_ref = m.buffer(size_t(T) * K * 2);
+            auto y_ref = m.buffer(size_t(T) * K * 2);
+            auto inj_ref = m.buffer(size_t(T) * HC * 2);
+            std::memcpy(hc_ref.contents, hc_init.contents, hc_init.length);
+            std::memcpy(inj_ref.contents, inj_init.contents, inj_init.length);
+
+            const std::array<uint32_t, 4> gn_p{T, H, HC, eps_u};
+            if (deferred) {
+              m.dispatch(p_wgn, @[ hc_ref, branch, inj_ref, nw, y_ref ],
+                         gn_p.data(), sizeof(gn_p),
+                         MTLSizeMake(256, size_t(T) * HC, 1),
+                         MTLSizeMake(256, 1, 1));
+            } else {
+              m.dispatch(p_gn, @[ hc_ref, nw, y_ref ], gn_p.data(), sizeof(gn_p),
+                         MTLSizeMake(256, size_t(T) * HC, 1),
+                         MTLSizeMake(256, 1, 1));
+            }
+            if (do_inject != 0u) {
+              const std::array<uint32_t, 2> ip{T, nax_v2 << 1u};
+              m.dispatch(p_inj,
+                         @[
+                           y_ref, nax_v2 ? iw_nax : iw_rs,
+                           nax_v2 ? isb_nax : is_rs, nax_v2 ? isb_nax : ib_rs,
+                           inj_ref
+                         ],
+                         ip.data(), sizeof(ip), MTLSizeMake(32, 4, T),
+                         MTLSizeMake(32, 4, 1));
+            }
+
+            auto hc_fused = m.buffer(size_t(T) * K * 2);
+            auto y_fused = m.buffer(size_t(T) * K * 2);
+            auto inj_fused = m.buffer(size_t(T) * HC * 2);
+            auto qa = m.buffer(size_t(mp) * K);
+            auto sa = m.buffer(size_t(GROUPS) * mp * 4);
+            auto ra = m.buffer(size_t(GROUPS) * mp * 4);
+            std::memcpy(hc_fused.contents, hc_init.contents, hc_init.length);
+            std::memcpy(inj_fused.contents, inj_init.contents, inj_init.length);
+            // Pre-fill padding area with sentinel to verify row >= T zeroing.
+            std::memset(qa.contents, 0x5A, qa.length);
+            std::memset(sa.contents, 0x5A, sa.length);
+            std::memset(ra.contents, 0x5A, ra.length);
+
+            const uint32_t flags = fwht | (nax_v2 << 1u) | (do_inject << 2u);
+            const std::array<uint32_t, 4> fp{T, mp, eps_u, flags};
+            id<MTLBuffer> iw_use = nax_v2 ? iw_nax : iw_rs;
+            id<MTLBuffer> is_use = nax_v2 ? isb_nax : is_rs;
+            id<MTLBuffer> ib_use = nax_v2 ? isb_nax : ib_rs;
+            if (deferred) {
+              m.dispatch(p_wfused,
+                         @[
+                           hc_fused, branch, inj_fused, nw, iw_use, is_use,
+                           ib_use, y_fused, qa, sa, ra
+                         ],
+                         fp.data(), sizeof(fp), MTLSizeMake(32, 16, mp),
+                         MTLSizeMake(32, 16, 1));
+            } else {
+              m.dispatch(p_fused,
+                         @[
+                           hc_fused, inj_fused, nw, iw_use, is_use, ib_use,
+                           y_fused, qa, sa, ra
+                         ],
+                         fp.data(), sizeof(fp), MTLSizeMake(32, 16, mp),
+                         MTLSizeMake(32, 16, 1));
+            }
+
+            // 1) 0-ULP on hc_hidden (deferred) and <=1-ULP on y (8-SG linear vs 4-SG tree ss).
+            const auto *hr = static_cast<const uint16_t *>(hc_ref.contents);
+            const auto *hf = static_cast<const uint16_t *>(hc_fused.contents);
+            const auto *yr = static_cast<const uint16_t *>(y_ref.contents);
+            const auto *yf = static_cast<const uint16_t *>(y_fused.contents);
+            for (size_t i = 0; i < size_t(T) * K; ++i) {
+              require(hr[i] == hf[i],
+                      "hc_hidden mismatch vs qwen4_write_group_norm");
+              const uint16_t y_ulp = bf16_ulp_diff(yr[i], yf[i]);
+              max_y_ulp = std::max(max_y_ulp, y_ulp);
+              require(y_ulp <= 1u,
+                      "hc_normed >1-ULP vs reference: ulp=" +
+                          std::to_string(y_ulp));
+            }
+
+            // 2) Check hc_inject (<= 1 ULP when enabled; untouched when disabled).
+            const auto *ir = static_cast<const uint16_t *>(inj_ref.contents);
+            const auto *ig = static_cast<const uint16_t *>(inj_fused.contents);
+            for (size_t i = 0; i < size_t(T) * HC; ++i) {
+              if (do_inject != 0u) {
+                const uint16_t iu = bf16_ulp_diff(ir[i], ig[i]);
+                max_inj_ulp = std::max(max_inj_ulp, iu);
+                require(iu <= 1u,
+                        "hc_inject ULP > 1 vs qwen4_hc_inject_prefill_q8");
+              } else {
+                require(ig[i] == static_cast<const uint16_t *>(
+                                     inj_init.contents)[i],
+                        "hc_inject modified when do_inject == 0");
+              }
+            }
+
+            // 3) Exact A8 INT8 qa/sa/ra check against y_fused + CPU FWHT64 & zero-pad.
+            const auto *qa_p = static_cast<const int8_t *>(qa.contents);
+            const auto *sa_p = static_cast<const float *>(sa.contents);
+            const auto *ra_p = static_cast<const float *>(ra.contents);
+            for (uint32_t row = 0; row < mp; ++row) {
+              for (uint32_t g = 0; g < GROUPS; ++g) {
+                const size_t sr_idx = size_t(g) * mp + row;
+                const size_t q_base = size_t(row) * K + size_t(g) * GS;
+                if (row >= T) {
+                  require(sa_p[sr_idx] == 0.0f && ra_p[sr_idx] == 0.0f,
+                          "padding row sa/ra not zeroed");
+                  for (uint32_t c = 0; c < GS; ++c) {
+                    require(qa_p[q_base + c] == 0,
+                            "padding row qa not zeroed");
+                  }
+                  continue;
+                }
+                std::array<float, 64> vec{};
+                for (uint32_t c = 0; c < GS; ++c) {
+                  vec[c] = bf16_to_float(yf[q_base + c]);
+                }
+                if (fwht != 0u) {
+                  cpu_fwht64(vec);
+                }
+                float amax = 0.0f;
+                for (float v : vec) {
+                  amax = std::max(amax, std::fabs(v));
+                }
+                const float exp_sa = amax * (1.0f / 127.0f);
+                const float inv_sa = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                require(std::fabs(sa_p[sr_idx] - exp_sa) <= 1e-6f * std::max(1.0f, exp_sa),
+                        "sa_out mismatch vs exact reference");
+                for (uint32_t c = 0; c < GS; ++c) {
+                  const int q = int(std::clamp(
+                      std::rint(vec[c] * inv_sa), -127.0f, 127.0f));
+                  // Allow +-1 LSB around exact ties-to-even near FMA boundaries.
+                  require(std::abs(int(qa_p[q_base + c]) - q) <= 1,
+                          "qa_out mismatch vs exact reference");
+                }
+                int32_t gpu_r = 0;
+                for (uint32_t c = 0; c < GS; ++c) {
+                  gpu_r += int32_t(qa_p[q_base + c]);
+                }
+                require(ra_p[sr_idx] == float(gpu_r),
+                        "ra_out mismatch vs row sum of qa_out");
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  std::cout << "[PASS] Stage-3 Flash-Next H=2560 R=320 1-Pass [Write+]GroupNorm+"
+               "Inject+A8 (0-ULP hc_hidden, max_y_ulp="
+            << max_y_ulp << ", max_inj_ulp=" << max_inj_ulp
+            << ", exact A8 + pad)\n";
+}
+
+// [MODEL:Qwen3.8-Flash-Next] Verify Apple10 NAX BM=8 1-dispatch HC mega-kernels
+// (omlx_m5_qwen4_hc_all_mivfp4_fwht[_mean_tap]_nax_bm8_t256) vs scalar
+// qwen4_hc_all_mivfp4_fwht[_mean_tap]_bt_t512 across T={2,4,5,8},
+// deferred={0,1}, inject={0,1}, inj_nax_v2={0,1} + 20x ICB replay + 0 B spill.
+void test_flash_next_hc_nax_bm8(MetalTest &m, const char *qwen_path) {
+  if (![m.device supportsFamily:(MTLGPUFamily)1010]) {
+    std::cout << "[SKIP] test_flash_next_hc_nax_bm8 (requires Apple10 NAX)\n";
+    return;
+  }
+  const std::filesystem::path nax_path =
+      std::filesystem::path(qwen_path).parent_path() /
+      "omlx_m5_affine_nax.metallib";
+  if (!std::filesystem::exists(nax_path)) {
+    std::cout << "[SKIP] test_flash_next_hc_nax_bm8 (missing "
+              << nax_path.string() << ")\n";
+    return;
+  }
+  NSError *error = nil;
+  id<MTLLibrary> nax_lib = [m.device
+      newLibraryWithURL:[NSURL fileURLWithPath:[NSString
+                                                   stringWithUTF8String:nax_path.c_str()]]
+                  error:&error];
+  require(nax_lib != nil, "failed to load omlx_m5_affine_nax.metallib");
+
+  auto nax_pipeline = [&](NSString *name, bool support_icb = false) {
+    id<MTLFunction> fn = [nax_lib newFunctionWithName:name];
+    require(fn != nil, std::string("missing NAX HC function: ") + [name UTF8String]);
+    if (support_icb) {
+      MTLComputePipelineDescriptor *desc =
+          [[MTLComputePipelineDescriptor alloc] init];
+      desc.computeFunction = fn;
+      desc.supportIndirectCommandBuffers = YES;
+      NSError *perr = nil;
+      auto p = [m.device newComputePipelineStateWithDescriptor:desc
+                                                       options:MTLPipelineOptionNone
+                                                    reflection:nil
+                                                         error:&perr];
+      require(p != nil, std::string("NAX ICB PSO failed: ") + [name UTF8String]);
+      return p;
+    }
+    NSError *perr = nil;
+    auto p = [m.device newComputePipelineStateWithFunction:fn error:&perr];
+    require(p != nil, std::string("NAX PSO failed: ") + [name UTF8String]);
+    return p;
+  };
+
+  auto p_ref = m.pipeline(@"qwen4_hc_all_mivfp4_fwht_bt_t512");
+  auto p_ref_mt = m.pipeline(@"qwen4_hc_all_mivfp4_fwht_mean_tap_bt_t512");
+  auto p_nax = nax_pipeline(@"omlx_m5_qwen4_hc_all_mivfp4_fwht_nax_bm8_t256", true);
+  auto p_nax_mt =
+      nax_pipeline(@"omlx_m5_qwen4_hc_all_mivfp4_fwht_mean_tap_nax_bm8_t256", true);
+
+  const bool shader_val =
+      (std::getenv("MTL_SHADER_VALIDATION") != nullptr &&
+       std::string(std::getenv("MTL_SHADER_VALIDATION")) != "0");
+  auto inspect_agx = [&](id<MTLComputePipelineState> pso)
+      -> std::tuple<bool, uint32_t, uint32_t> {
+    Class cls = object_getClass(pso);
+    while (cls != Nil) {
+      Ivar iv = class_getInstanceVariable(cls, "_impl");
+      if (iv != nullptr) {
+        const char *enc = ivar_getTypeEncoding(iv);
+        if (enc != nullptr && std::strstr(enc, "RuntimeState") != nullptr) {
+          const auto *base =
+              reinterpret_cast<const uint8_t *>((__bridge const void *)pso);
+          const auto *u32 =
+              reinterpret_cast<const uint32_t *>(base + ivar_getOffset(iv));
+          return {true, u32[42], u32[45]};
+        }
+        break;
+      }
+      cls = class_getSuperclass(cls);
+    }
+    return {false, 0u, 0u};
+  };
+  if (!shader_val) {
+    require(p_nax.staticThreadgroupMemoryLength <= 8192u &&
+                p_nax_mt.staticThreadgroupMemoryLength <= 8192u,
+            "Flash-Next NAX BM=8 HC TG SRAM > 8192 B");
+    for (const auto &[kname, pso] :
+         std::array<std::pair<const char *, id<MTLComputePipelineState>>, 2>{
+             {{"hc_nax_bm8_t256", p_nax}, {"hc_mean_tap_nax_bm8_t256", p_nax_mt}}}) {
+      const auto [avail, gpr, spill] = inspect_agx(pso);
+      if (avail) {
+        require(spill == 0u,
+                std::string(kname) + " has non-zero register spill: " +
+                    std::to_string(spill));
+        require(gpr <= 76u,
+                std::string(kname) + " GPR=" + std::to_string(gpr) + " > 76");
+      }
+    }
+  }
+
+  constexpr uint32_t H = 2560u, HC = 4u, K = 10240u, R = 320u, GS = 64u;
+  constexpr uint32_t kTaps = 5u, kSyncSlots = 64u, kSyncSlotWords = 16u;
+  constexpr float EPS = 1e-6f;
+  constexpr uint32_t kMeanBaseFlags = (1u << 3u) | (1u << 4u) | (1u << 5u) | (1u << 6u);
+
+  auto fill_bf16 = [&](id<MTLBuffer> b, float scale, uint32_t seed) {
+    auto *p = static_cast<uint16_t *>(b.contents);
+    for (size_t i = 0; i < b.length / 2u; ++i) {
+      const int32_t q = int32_t((i * 37u + seed * 13u) % 23u) - 11;
+      p[i] = float_to_bf16(scale * float(q));
+    }
+  };
+  auto make_miv = [&](uint32_t rows, uint32_t cols, uint32_t seed) {
+    const uint32_t groups = cols / GS;
+    const uint32_t padded_n = (rows + 15u) & ~15u;
+    auto cw = m.buffer(size_t(padded_n >> 4u) * groups * 512u);
+    auto ms = m.buffer(size_t(groups) * rows * 4u);
+    auto *cp = static_cast<uint8_t *>(cw.contents);
+    auto *mp = static_cast<uint32_t *>(ms.contents);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t g = 0; g < groups; ++g) {
+        const uint16_t sc = float_to_bf16(0.0005f * float(1 + ((r + g + seed) % 5)));
+        const uint32_t u0 = (r * 3u + g + seed) & 15u;
+        const uint32_t u1 = (r * 5u + g * 2u + seed) & 15u;
+        const uint32_t u2 = (r * 7u + g * 3u + seed) & 15u;
+        const uint32_t u3 = (r * 11u + g * 5u + seed) & 15u;
+        mp[size_t(g) * rows + r] =
+            uint32_t(sc) | (u0 << 16u) | (u1 << 20u) | (u2 << 24u) | (u3 << 28u);
+        for (uint32_t c = 0; c < GS; ++c) {
+          const uint8_t code = uint8_t(((r * 13u + g * 7u + c * 3u + seed) & 15u) |
+                                       (((r * 5u + g + c * 7u + seed) & 15u) << 4u));
+          const uint32_t slot = ((c & 12u) << 2u) | ((c >> 2u) & 12u) | (c & 3u);
+          cp[((size_t(r >> 4u) * groups + g) * 512u) + (r & 15u) * 32u + (slot >> 1u)] = code;
+        }
+      }
+    }
+    return std::pair{cw, ms};
+  };
+
+  auto [dw_miv, dms_miv] = make_miv(R, K, 11u);
+  auto [uw_miv, ums_miv] = make_miv(K, R, 29u);
+  const uint32_t groups_k = K / GS;
+  auto iw_rs = m.buffer(size_t(HC) * K);
+  auto is_rs = m.buffer(size_t(HC) * groups_k * 2u);
+  auto ib_rs = m.buffer(size_t(HC) * groups_k * 2u);
+  auto iw_v2 = m.buffer(size_t(groups_k) * 1024u);
+  auto isb_v2 = m.buffer(size_t(groups_k) * 16u * 4u);
+  {
+    auto *iw = static_cast<uint8_t *>(iw_rs.contents);
+    auto *is = static_cast<uint16_t *>(is_rs.contents);
+    auto *ib = static_cast<uint16_t *>(ib_rs.contents);
+    auto *iw2 = static_cast<uint8_t *>(iw_v2.contents);
+    auto *sb2 = static_cast<uint32_t *>(isb_v2.contents);
+    for (uint32_t r = 0; r < HC; ++r) {
+      for (uint32_t g = 0; g < groups_k; ++g) {
+        const uint16_t sc_bf = float_to_bf16(0.002f * float(1 + ((r + g) % 5)));
+        const uint16_t bi_bf = float_to_bf16(-0.125f);
+        is[size_t(r) * groups_k + g] = sc_bf;
+        ib[size_t(r) * groups_k + g] = bi_bf;
+        sb2[size_t(g) * 16u + r] = uint32_t(sc_bf) | (uint32_t(bi_bf) << 16u);
+        for (uint32_t dr = 0; dr < 4u; ++dr) {
+          for (uint32_t kl = 0; kl < 4u; ++kl) {
+            for (uint32_t q = 0; q < 4u; ++q) {
+              const uint32_t c = dr * 16u + kl * 4u + q;
+              const uint8_t v = uint8_t((r * 17u + g * 9u + c * 5u + 7u) & 255u);
+              iw[size_t(r) * K + g * GS + c] = v;
+              iw2[size_t(g) * 1024u + r * 64u + kl * 16u + dr * 4u + q] = v;
+            }
+          }
+        }
+      }
+    }
+  }
+  auto nw = m.buffer(size_t(K) * 2u);
+  fill_bf16(nw, 0.05f, 37u);
+  auto sync_buf = m.buffer(size_t(kSyncSlots) * kSyncSlotWords * 4u);
+  const uint32_t phys_cores = probe_real_phys_gpu_cores();
+  const uint32_t num_tgs = std::min<uint32_t>(80u, std::max<uint32_t>(1u, phys_cores));
+
+  auto cosine_bf16 = [](const uint16_t *a, const uint16_t *b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const double fa = bf16_to_float(a[i]);
+      const double fb = bf16_to_float(b[i]);
+      dot += fa * fb;
+      na += fa * fa;
+      nb += fb * fb;
+    }
+    return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+  };
+
+  struct HcParamsCpu {
+    uint32_t rows, inject, deferred, flags, up_stride, num_tgs, inj_in_off,
+        inj_out_off;
+    float eps;
+    uint32_t sync_slot;
+  };
+
+  // Check T={2,4,5,8}, deferred={0,1}, inject={0,1}, inj_v2={0,1}, mean_tap={0,1}
+  for (uint32_t T : {2u, 4u, 5u, 8u}) {
+    for (uint32_t def_chk : {0u, 1u}) {
+      for (uint32_t inj_chk : {0u, 1u}) {
+        const uint32_t v2_max = inj_chk ? 1u : 0u;
+        for (uint32_t v2_chk = 0u; v2_chk <= v2_max; ++v2_chk) {
+          const uint32_t mt_chk = (def_chk + inj_chk + T) & 1u;
+          const uint32_t tap_idx = (T + def_chk) % kTaps;
+          const uint32_t tap_flags =
+              mt_chk ? (0x8000u | (kTaps << 16u) | (tap_idx << 24u)) : 0u;
+          const uint32_t flags =
+              kMeanBaseFlags | (v2_chk ? 2u : 0u) | tap_flags;
+
+          auto hc_init = m.buffer(size_t(T) * K * 2u);
+          auto delta = m.buffer(size_t(T) * H * 2u);
+          auto inj_init = m.buffer(size_t(T) * HC * 2u);
+          fill_bf16(hc_init, 0.0625f, 101u + T * 7u + def_chk * 3u);
+          fill_bf16(delta, 0.04f, 113u + T * 5u + inj_chk * 11u);
+          fill_bf16(inj_init, 0.12f, 131u + T);
+
+          auto dst_ref = m.buffer(size_t(T) * K * 2u);
+          auto act_ref = m.buffer(size_t(T) * R * 2u);
+          auto inj_ref = m.buffer(size_t(T) * HC * 4u);
+          auto mix_ref = m.buffer(size_t(T) * H * 2u);
+          auto nm_ref = m.buffer(size_t(T) * K * 2u);
+          auto fw_ref = m.buffer(size_t(T) * K * 2u);
+          auto feat_ref = m.buffer(size_t(T) * kTaps * H * 2u);
+          std::memcpy(static_cast<uint16_t *>(inj_ref.contents) + T * HC,
+                      inj_init.contents, size_t(T) * HC * 2u);
+
+          id<MTLBuffer> iw_use = v2_chk ? iw_v2 : iw_rs;
+          id<MTLBuffer> is_use = v2_chk ? isb_v2 : is_rs;
+          id<MTLBuffer> ib_use = v2_chk ? isb_v2 : ib_rs;
+          HcParamsCpu ap{T, inj_chk, def_chk, flags, R, num_tgs, T * HC, 0u,
+                         EPS, 10u + T};
+          NSArray<id<MTLBuffer>> *ref_bufs = mt_chk
+              ? @[
+                  hc_init, delta, nw, dst_ref, dw_miv, dms_miv, dms_miv, iw_use,
+                  is_use, ib_use, uw_miv, ums_miv, ums_miv, act_ref, inj_ref,
+                  mix_ref, sync_buf, nm_ref, fw_ref, feat_ref
+                ]
+              : @[
+                  hc_init, delta, nw, dst_ref, dw_miv, dms_miv, dms_miv, iw_use,
+                  is_use, ib_use, uw_miv, ums_miv, ums_miv, act_ref, inj_ref,
+                  mix_ref, sync_buf, nm_ref, fw_ref
+                ];
+          m.dispatch(mt_chk ? p_ref_mt : p_ref, ref_bufs, &ap, sizeof(ap),
+                     MTLSizeMake(32, num_tgs * 16u, 1), MTLSizeMake(32, 16u, 1));
+
+          auto dst_nax = m.buffer(size_t(T) * K * 2u);
+          auto act_nax = m.buffer(size_t(T) * R * 2u);
+          auto inj_nax = m.buffer(size_t(T) * HC * 4u);
+          auto mix_nax = m.buffer(size_t(T) * H * 2u);
+          auto nm_nax = m.buffer(size_t(T) * K * 2u);
+          auto fw_nax = m.buffer(std::max<size_t>(size_t(T) * K * 2u, 208896u));
+          auto feat_nax = m.buffer(size_t(T) * kTaps * H * 2u);
+          std::memcpy(static_cast<uint16_t *>(inj_nax.contents) + T * HC,
+                      inj_init.contents, size_t(T) * HC * 2u);
+          ap.sync_slot = 25u + T;
+          NSArray<id<MTLBuffer>> *nax_bufs = mt_chk
+              ? @[
+                  hc_init, delta, nw, dst_nax, dw_miv, dms_miv, dms_miv, iw_use,
+                  is_use, ib_use, uw_miv, ums_miv, ums_miv, act_nax, inj_nax,
+                  mix_nax, sync_buf, nm_nax, fw_nax, feat_nax
+                ]
+              : @[
+                  hc_init, delta, nw, dst_nax, dw_miv, dms_miv, dms_miv, iw_use,
+                  is_use, ib_use, uw_miv, ums_miv, ums_miv, act_nax, inj_nax,
+                  mix_nax, sync_buf, nm_nax, fw_nax
+                ];
+          m.dispatch(mt_chk ? p_nax_mt : p_nax, nax_bufs, &ap, sizeof(ap),
+                     MTLSizeMake(32, num_tgs * 8u, 1), MTLSizeMake(32, 8u, 1));
+
+          if (def_chk) {
+            require(std::memcmp(dst_ref.contents, dst_nax.contents,
+                                size_t(T) * K * 2u) == 0,
+                    "Flash-Next NAX BM8 hc_dst != ref (0-ULP) at T=" +
+                        std::to_string(T));
+          }
+          if (mt_chk) {
+            require(std::memcmp(feat_ref.contents, feat_nax.contents,
+                                size_t(T) * kTaps * H * 2u) == 0,
+                    "Flash-Next NAX BM8 tap_features != ref (0-ULP) at T=" +
+                        std::to_string(T));
+          }
+          if (inj_chk) {
+            uint16_t inj_ulp = 0;
+            const auto *ir = static_cast<const uint16_t *>(inj_ref.contents);
+            const auto *in = static_cast<const uint16_t *>(inj_nax.contents);
+            for (size_t i = 0; i < size_t(T) * HC; ++i) {
+              inj_ulp = std::max(inj_ulp, bf16_ulp_diff(ir[i], in[i]));
+            }
+            require(inj_ulp <= 1u,
+                    "Flash-Next NAX BM8 inj ULP > 1 (" + std::to_string(inj_ulp) +
+                        ") at T=" + std::to_string(T) + " v2=" + std::to_string(v2_chk));
+          }
+          const double cos_act = cosine_bf16(
+              static_cast<const uint16_t *>(act_ref.contents),
+              static_cast<const uint16_t *>(act_nax.contents), size_t(T) * R);
+          const double cos_mix = cosine_bf16(
+              static_cast<const uint16_t *>(mix_ref.contents),
+              static_cast<const uint16_t *>(mix_nax.contents), size_t(T) * H);
+          require(cos_act >= 0.9999,
+                  "Flash-Next NAX BM8 act cosine=" + std::to_string(cos_act) +
+                      " < 0.9999 at T=" + std::to_string(T));
+          require(cos_mix >= 0.9999,
+                  "Flash-Next NAX BM8 mix cosine=" + std::to_string(cos_mix) +
+                      " < 0.9999 at T=" + std::to_string(T));
+        }
+      }
+    }
+  }
+
+  // 20x ICB replay check for both non-tap and mean-tap NAX BM=8 kernels at T=8.
+  for (uint32_t mt_chk : {0u, 1u}) {
+    constexpr uint32_t T = 8u;
+    auto hc_init = m.buffer(size_t(T) * K * 2u);
+    auto delta = m.buffer(size_t(T) * H * 2u);
+    auto inj_init = m.buffer(size_t(T) * HC * 2u);
+    fill_bf16(hc_init, 0.05f, 301u + mt_chk);
+    fill_bf16(delta, 0.03f, 311u + mt_chk);
+    fill_bf16(inj_init, 0.1f, 323u + mt_chk);
+    auto dst = m.buffer(size_t(T) * K * 2u);
+    auto act = m.buffer(size_t(T) * R * 2u);
+    auto inj = m.buffer(size_t(T) * HC * 4u);
+    auto mix = m.buffer(size_t(T) * H * 2u);
+    auto nm = m.buffer(size_t(T) * K * 2u);
+    auto fw = m.buffer(208896u);
+    auto feat = m.buffer(size_t(T) * kTaps * H * 2u);
+    auto pbuf = m.buffer(sizeof(HcParamsCpu));
+    std::memcpy(static_cast<uint16_t *>(inj.contents) + T * HC, inj_init.contents,
+                size_t(T) * HC * 2u);
+    const uint32_t tap_flags = mt_chk ? (0x8000u | (kTaps << 16u) | (3u << 24u)) : 0u;
+    HcParamsCpu ap{T, 1u, 1u, kMeanBaseFlags | tap_flags, R, num_tgs,
+                   T * HC, 0u, EPS, 55u + mt_chk};
+    std::memcpy(pbuf.contents, &ap, sizeof(ap));
+
+    MTLIndirectCommandBufferDescriptor *icb_desc =
+        [[MTLIndirectCommandBufferDescriptor alloc] init];
+    icb_desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    icb_desc.inheritBuffers = NO;
+    icb_desc.inheritPipelineState = NO;
+    icb_desc.maxKernelBufferBindCount = 24;
+    id<MTLIndirectCommandBuffer> icb =
+        [m.device newIndirectCommandBufferWithDescriptor:icb_desc
+                                         maxCommandCount:1
+                                                 options:MTLResourceStorageModeShared];
+    id<MTLIndirectComputeCommand> c = [icb indirectComputeCommandAtIndex:0];
+    [c setComputePipelineState:(mt_chk ? p_nax_mt : p_nax)];
+    [c setKernelBuffer:hc_init offset:0 atIndex:0];
+    [c setKernelBuffer:delta offset:0 atIndex:1];
+    [c setKernelBuffer:nw offset:0 atIndex:2];
+    [c setKernelBuffer:dst offset:0 atIndex:3];
+    [c setKernelBuffer:dw_miv offset:0 atIndex:4];
+    [c setKernelBuffer:dms_miv offset:0 atIndex:5];
+    [c setKernelBuffer:dms_miv offset:0 atIndex:6];
+    [c setKernelBuffer:iw_rs offset:0 atIndex:7];
+    [c setKernelBuffer:is_rs offset:0 atIndex:8];
+    [c setKernelBuffer:ib_rs offset:0 atIndex:9];
+    [c setKernelBuffer:uw_miv offset:0 atIndex:10];
+    [c setKernelBuffer:ums_miv offset:0 atIndex:11];
+    [c setKernelBuffer:ums_miv offset:0 atIndex:12];
+    [c setKernelBuffer:act offset:0 atIndex:13];
+    [c setKernelBuffer:inj offset:0 atIndex:14];
+    [c setKernelBuffer:mix offset:0 atIndex:15];
+    [c setKernelBuffer:sync_buf offset:0 atIndex:16];
+    [c setKernelBuffer:nm offset:0 atIndex:17];
+    [c setKernelBuffer:fw offset:0 atIndex:18];
+    if (mt_chk) {
+      [c setKernelBuffer:feat offset:0 atIndex:19];
+      [c setKernelBuffer:pbuf offset:0 atIndex:20];
+    } else {
+      [c setKernelBuffer:pbuf offset:0 atIndex:19];
+    }
+    [c concurrentDispatchThreads:MTLSizeMake(32, num_tgs * 8u, 1)
+             threadsPerThreadgroup:MTLSizeMake(32, 8u, 1)];
+
+    for (int it = 0; it < 20; ++it) {
+      auto cb = [m.queue commandBuffer];
+      auto enc = [cb computeCommandEncoder];
+      for (id<MTLBuffer> b in @[
+             hc_init, delta, nw, dst, dw_miv, dms_miv, iw_rs, is_rs, ib_rs,
+             uw_miv, ums_miv, act, inj, mix, sync_buf, nm, fw, feat, pbuf
+           ]) {
+        [enc useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+      }
+      [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      require(cb.status == MTLCommandBufferStatusCompleted,
+              "Flash-Next NAX BM8 ICB replay failed");
+    }
+  }
+  std::cout << "[PASS] Flash-Next Apple10 NAX BM=8 HC mega-kernel "
+               "(T=2,4,5,8 x def={0,1} x inj={0,1} x v2={0,1}; cosine>=0.9999; 20x ICB 0-deadlock)\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -5902,6 +6964,9 @@ int main(int argc, char **argv) {
       test_hc_up_mix_bt(metal);
       test_hc_mivfp4_all_t512_t80_bt(metal);
       test_hc_p4b_split_hiocc_and_p5c_bt_t512(metal);
+      test_flash_next_hc_mean_tap_and_gpr(metal);
+      test_stage3_flash_next_hc_gn_inject_a8_h2560(metal);
+      test_flash_next_hc_nax_bm8(metal, argv[1]);
       test_qwen4_35b_a3b_hc_h2048_r256_and_moe_oq_bt(metal);
       test_widened_norms(metal);
       test_ple_single_dispatch_lookup(metal);

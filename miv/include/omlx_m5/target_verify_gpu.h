@@ -94,7 +94,9 @@ public:
   [[nodiscard]] TargetGpuVerifyDecision
   finish_prepared_select(TargetGpuPreparedSelect &&prepared,
                          bool already_executed,
-                         MetalSubmission batched_submission = {});
+                         MetalSubmission batched_submission = {},
+                         std::span<const SelectorStep> fallback_proposals = {},
+                         const GpuSamplingOptions *fallback_sampling = nullptr);
 
   [[nodiscard]] TargetGpuVerifyDecision
   select(std::span<const SelectorStep> proposals,

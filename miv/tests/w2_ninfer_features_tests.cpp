@@ -183,6 +183,25 @@ Json test_silicon_tuning(const MetalContext &ctx,
                 resolve_qwen_primary_workspace_rows(8192U, true, false, PrefillWorkspaceMode::Memory) == 512U &&
                 resolve_qwen_primary_workspace_rows(256U, false, false, PrefillWorkspaceMode::Performance) == 256U,
             "resolve_qwen_primary_workspace_rows inspect/context clamp mismatch");
+    require(resolve_qwen_primary_workspace_rows(16384U, false, true, PrefillWorkspaceMode::Performance, true) == 8192U &&
+                resolve_qwen_primary_workspace_rows(16384U, false, true, PrefillWorkspaceMode::Balanced, true) == 2048U,
+            "resolve_qwen_primary_workspace_rows 8K Flash-Next mode mismatch");
+    {
+      ScopedEnv env_no_8k("OMLX_M5_DISABLE_PREFILL_CHUNK_8K", nullptr);
+      QwenModelConfig fn_cfg{};
+      fn_cfg.is_qwen4_exp = true;
+      fn_cfg.hidden_size = 2560;
+      fn_cfg.num_experts = 512;
+      require(qwen_allow_8k_prefill_workspace(fn_cfg, 256ULL << 30),
+              "qwen_allow_8k_prefill_workspace must be true for Flash-Next at 256 GiB");
+      require(!qwen_allow_8k_prefill_workspace(fn_cfg, 128ULL << 30),
+              "qwen_allow_8k_prefill_workspace must be false at 128 GiB");
+      QwenModelConfig q35b_cfg = fn_cfg;
+      q35b_cfg.hidden_size = 2048;
+      q35b_cfg.num_experts = 256;
+      require(!qwen_allow_8k_prefill_workspace(q35b_cfg, 256ULL << 30),
+              "qwen_allow_8k_prefill_workspace must exclude Qwen4-35B-A3B");
+    }
   }
 
   const auto custom_json = tmp_dir / "custom_dispatch_table.json";

@@ -613,7 +613,7 @@ void test_sidecar_daemon_describe_and_96_modes(const std::string &daemon_path) {
             schema.at("max_context").at("max").get<int>() >= 262144,
         "options_schema.max_context ceiling must be >= 262144");
   check(schema.contains("prefill_linear_mode") &&
-            schema.at("prefill_linear_mode").at("default") == "bf16" &&
+            schema.at("prefill_linear_mode").at("default") == "auto" &&
             schema.at("prefill_linear_mode").at("options") ==
                 Json::array({"auto", "bf16", "w4a8"}),
         "options_schema.prefill_linear_mode mismatch");

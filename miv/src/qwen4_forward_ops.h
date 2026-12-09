@@ -237,6 +237,12 @@ bool hc_geom_supported() const noexcept {
          ((h == 2560U && rank == 320U) || (h == 2048U && rank == 256U));
 }
 
+// [MODEL:Qwen3.8-Flash-Next] Disable toggle for fused 0-ULP 4-stream hc_dst mean tap.
+static bool hc_mean_tap_fuse_disabled() noexcept {
+  const char *v = std::getenv("OMLX_M5_DISABLE_HC_MEAN_TAP_FUSE");
+  return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 bool dflash2_use_post_ple_l1_tap() const noexcept {
   if (const char *env = std::getenv("OMLX_M5_QWEN4_DFLASH2_TAP_MODE");
       env != nullptr && *env != '\0') {
@@ -595,12 +601,13 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
   const bool down_mivfp4 = is_hc_mivfp4_v2(down);
   const bool up_mivfp4 = is_hc_mivfp4_v2(up_w);
   const bool any_mivfp4 = down_mivfp4 || up_mivfp4;
-  // [MODEL:Qwen4-35B-A3B] Keep M<=64 non-W4A8 MIVFP4 packed verify on 8-row chunked bt HC kernels;
-  // Flash-Next (H=2560, R=320) keeps 5fixes gating (`!any_mivfp4` for t>24).
+  // [MODEL:Qwen4-35B-A3B] Keep M<=64 non-W4A8 MIVFP4 packed verify on 8-row chunked bt HC kernels.
+  // [MODEL:Qwen3.8-Flash-Next] Also unlock M<=64 non-W4A8 MIVFP4 bt HC kernels for H=2560, R=320.
   const bool fused_hc =
       (t <= 24 ||
        (t <= 64 && !use_w4a8 &&
-        (!any_mivfp4 || (h == 2048U && rank == 256U)))) &&
+        (!any_mivfp4 || (h == 2048U && rank == 256U) ||
+         (h == 2560U && rank == 320U)))) &&
       hc_geom_supported() &&
       (!any_mivfp4 || hc_mivfp4_fused_enabled()) && down_up_eligible(down) &&
       down_up_eligible(up_w) && down.in_features == w &&
@@ -690,8 +697,19 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
         tap_index.has_value() && tap_count > 0u && tap_count <= 255u &&
         *tap_index < tap_count && tap_features.buffer != nullptr &&
         tap_features.bytes >= mul(U64(t) * U64(tap_count) * U64(h), 2ULL);
+    // [MODEL:Qwen3.8-Flash-Next] Fuse 0-ULP 4-stream hc_dst mean tap into layer L+1
+    // attn_hc_read (-10 dispatches, -10 barriers on T=1..8 decode/verify).
+    const bool is_qwen38_flash_next =
+        config.is_qwen4_exp && h == 2560U && config.num_experts == 512U;
+    const bool can_fuse_mean_tap_base =
+        is_qwen38_flash_next && rank == 320U && streams == 4U &&
+        !dflash2_use_post_ple_l1_tap() && !hc_mean_tap_fuse_disabled() &&
+        pure_miv_fwht && tap_index.has_value() && tap_count > 0u &&
+        tap_count <= 255u && *tap_index < tap_count &&
+        tap_features.buffer != nullptr &&
+        tap_features.bytes >= mul(U64(t) * U64(tap_count) * U64(h), 2ULL);
     const U32 tap_flags =
-        can_fuse_tap_base
+        (can_fuse_tap_base || can_fuse_mean_tap_base)
             ? (0x8000u | ((tap_count & 0xFFu) << 16u) |
                ((*tap_index & 0xFFu) << 24u))
             : 0u;
@@ -705,11 +723,14 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
             : 0u;
     if (all_tgs > 0u && (!any_mivfp4 || hc_all_mivfp4_t512_eligible())) {
       const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
-      const std::string tap_t512_fn = hc_fn(
-          pure_miv_fwht ? "qwen4_hc_all_mivfp4_fwht_tap_t512"
-                        : "qwen4_hc_all_mivfp4_down_q8_up_tap_t512");
+      const std::string tap_t512_fn =
+          can_fuse_mean_tap_base
+              ? hc_fn("qwen4_hc_all_mivfp4_fwht_mean_tap_t512")
+              : hc_fn(pure_miv_fwht ? "qwen4_hc_all_mivfp4_fwht_tap_t512"
+                                    : "qwen4_hc_all_mivfp4_down_q8_up_tap_t512");
       const bool fuse_t512_tap =
-          can_fuse_tap_base && has_optional_kernel("qwen_forward", tap_t512_fn);
+          (can_fuse_tap_base || can_fuse_mean_tap_base) &&
+          has_optional_kernel("qwen_forward", tap_t512_fn);
       const std::string mixed_t512_fn =
           hc_fn("qwen4_hc_all_mivfp4_down_q8_up_t512");
       const std::string all_fn =
@@ -772,18 +793,36 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
     if (all_bt_tgs > 0u && (any_mivfp4 ? hc_all_mivfp4_bt_t512_eligible()
                                        : hc_all_q8_bt_t512_eligible())) {
       const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
-      const std::string tap_bt_fn = hc_fn(
-          pure_miv_fwht ? "qwen4_hc_all_mivfp4_fwht_tap_bt_t512"
-                        : "qwen4_hc_all_mivfp4_down_q8_up_tap_bt_t512");
+      // [MODEL:Qwen3.8-Flash-Next] Prefer MaxRows=4 low-SRAM/low-GPR specialization for T==2..4.
+      const bool use_flash_hc_bt4 =
+          is_qwen38_flash_next && rank == 320U && pure_miv_fwht && t >= 2u &&
+          t <= 4u &&
+          !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FLASH_HC_BT4");
+      const std::string tap_bt4_fn =
+          "qwen4_hc_all_mivfp4_fwht_mean_tap_bt4_t512";
+      const std::string bt4_fn = "qwen4_hc_all_mivfp4_fwht_bt4_t512";
+      const std::string tap_bt_fn =
+          can_fuse_mean_tap_base
+              ? ((use_flash_hc_bt4 &&
+                  has_optional_kernel("qwen_forward", tap_bt4_fn))
+                     ? tap_bt4_fn
+                     : hc_fn("qwen4_hc_all_mivfp4_fwht_mean_tap_bt_t512"))
+              : hc_fn(pure_miv_fwht
+                          ? "qwen4_hc_all_mivfp4_fwht_tap_bt_t512"
+                          : "qwen4_hc_all_mivfp4_down_q8_up_tap_bt_t512");
       const bool fuse_bt_tap =
-          can_fuse_tap_base && has_optional_kernel("qwen_forward", tap_bt_fn);
+          (can_fuse_tap_base || can_fuse_mean_tap_base) &&
+          has_optional_kernel("qwen_forward", tap_bt_fn);
       const std::string mixed_bt_fn =
           hc_fn("qwen4_hc_all_mivfp4_down_q8_up_bt_t512");
       const std::string bt_fn =
           fuse_bt_tap
               ? tap_bt_fn
               : (pure_miv_fwht
-                     ? hc_fn("qwen4_hc_all_mivfp4_fwht_bt_t512")
+                     ? ((use_flash_hc_bt4 &&
+                         has_optional_kernel("qwen_forward", bt4_fn))
+                            ? bt4_fn
+                            : hc_fn("qwen4_hc_all_mivfp4_fwht_bt_t512"))
                      : ((mixed_miv_fwht_down_q8_nax_up &&
                          has_optional_kernel("qwen_forward", mixed_bt_fn))
                             ? mixed_bt_fn
@@ -796,7 +835,45 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
            flags | (fuse_bt_tap ? tap_flags : 0u), U32(eff_k(up_w)), all_bt_tgs,
            inj_in_off, inj_out_off, word(float(config.rms_norm_eps)),
            sync_slot});
-      if (fuse_bt_tap) {
+      // [MODEL:Qwen3.8-Flash-Next] Prefer Apple10 NAX BM=8 1-dispatch HC mega-kernel for T==2..8.
+      const bool use_flash_hc_nax_bm8 =
+          is_qwen38_flash_next && rank == 320U && pure_miv_fwht && t >= 2u &&
+          t <= 8u && hc_fwht.bytes >= 208896ULL &&
+          (!can_fuse_tap_base || can_fuse_mean_tap_base) &&
+          affine_nax_apple10_or_forced(e) &&
+          !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FLASH_HC_NAX_BM8");
+      const char *nax_hc_fn =
+          can_fuse_mean_tap_base
+              ? "omlx_m5_qwen4_hc_all_mivfp4_fwht_mean_tap_nax_bm8_t256"
+              : "omlx_m5_qwen4_hc_all_mivfp4_fwht_nax_bm8_t256";
+      if (use_flash_hc_nax_bm8 &&
+          has_optional_kernel("affine_nax", nax_hc_fn)) {
+        if (can_fuse_mean_tap_base) {
+          auto &all = e.emit(
+              "affine_nax", nax_hc_fn,
+              {.width = 32, .height = U64(all_bt_tgs) * 8ULL, .depth = 1},
+              {.width = 32, .height = 8},
+              {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+               hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+               hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+               hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+               hc_fwht, tap_features});
+          e.dynamic(all, 20, bt_words, tok_w0);
+          if (tap_fused_out != nullptr)
+            *tap_fused_out = true;
+        } else {
+          auto &all = e.emit(
+              "affine_nax", nax_hc_fn,
+              {.width = 32, .height = U64(all_bt_tgs) * 8ULL, .depth = 1},
+              {.width = 32, .height = 8},
+              {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+               hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+               hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+               hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+               hc_fwht});
+          e.dynamic(all, 19, bt_words, tok_w0);
+        }
+      } else if (fuse_bt_tap) {
         auto &all = e.emit(
             "qwen_forward", bt_fn,
             {.width = 32, .height = U64(all_bt_tgs) * 16ULL, .depth = 1},
@@ -925,20 +1002,30 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       !has_bypass_lora(down) && can_w4a8_weight(down, rank, w) &&
       a8_sa.buffer != nullptr && a8_ra.buffer != nullptr;
   // [MODEL:Qwen4-35B-A3B] Fuse prefill [write_]group_norm_a8_g64 + 4-row Q8 hc_inject in 1 register-resident pass (-10 GiB DRAM/4K tok, -80 dispatches/chunk).
-  const bool fuse_gn_inj_a8_h2048 =
-      config.is_qwen4_exp && fuse_gn_a8 && h == 2048U && rank == 256U &&
+  // [MODEL:Qwen3.8-Flash-Next] Extend 1-pass [write_]group_norm_inject_a8_g64 to H=2560, R=320, E=512 (-96 dispatches/chunk).
+  const char *gn_inj_sfx =
+      (h == 2048U && rank == 256U)
+          ? "_h2048_r256"
+          : ((h == 2560U && rank == 320U && config.num_experts == 512)
+                 ? "_h2560_r320"
+                 : nullptr);
+  const std::string gn_inj_fn =
+      (gn_inj_sfx != nullptr)
+          ? std::string(deferred ? "qwen4_hc_write_group_norm_inject_a8_g64"
+                                 : "qwen4_hc_group_norm_inject_a8_g64") +
+                gn_inj_sfx
+          : std::string();
+  const bool fuse_gn_inj_a8 =
+      config.is_qwen4_exp && fuse_gn_a8 && gn_inj_sfx != nullptr &&
       streams == 4U &&
       !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_HC_GN_INJ_FUSE") &&
-      has_optional_kernel(
-          "qwen_forward",
-          deferred ? "qwen4_hc_write_group_norm_inject_a8_g64_h2048_r256"
-                   : "qwen4_hc_group_norm_inject_a8_g64_h2048_r256") &&
+      has_optional_kernel("qwen_forward", gn_inj_fn) &&
       (!injection ||
        (!has_bypass_lora(*injection) && q8_eligible(*injection) &&
         injection->in_features == w && injection->row_count == streams &&
         eff_k(*injection) == w));
   bool inj_already_computed = false;
-  if (fuse_gn_inj_a8_h2048) {
+  if (fuse_gn_inj_a8) {
     const auto &inj_v = injection ? *injection : down;
     const U32 mp = detail::forward::w4a8_nax_mp(t);
     const U32 gn_flags =
@@ -947,8 +1034,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
         (injection ? 4u : 0u);
     if (deferred) {
       auto &gn = e.emit(
-          "qwen_forward",
-          "qwen4_hc_write_group_norm_inject_a8_g64_h2048_r256",
+          "qwen_forward", gn_inj_fn,
           {.width = 32, .height = 16, .depth = mp},
           {.width = 32, .height = 16},
           {hc_in_ref, delta, hc_inject, direct(nw, w), hc_code(inj_v),
@@ -958,8 +1044,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
                 tok_w0);
     } else {
       auto &gn = e.emit(
-          "qwen_forward",
-          "qwen4_hc_group_norm_inject_a8_g64_h2048_r256",
+          "qwen_forward", gn_inj_fn,
           {.width = 32, .height = 16, .depth = mp},
           {.width = 32, .height = 16},
           {hc_in_ref, hc_inject.buffer ? hc_inject : zero, direct(nw, w),
@@ -1195,9 +1280,11 @@ void ple_layer(Encoder &e, const Block &b, const Block &sb, const Impl &so,
     }
   }
   // [MODEL:Qwen4-35B-A3B] Fuse layers.1.ple ple_key_proj + ple_value_proj into 1 0-ULP BM=8 NAX concat2 dispatch at M=2..24 (-1 dispatch, -1 barrier).
-  if (!fused_proj && !use_w4a8 && config.is_qwen4_exp && h == 2048U &&
-      config.num_experts == 256U && t >= 2U && t <= 24U &&
-      !has_bypass_lora(kp) && !has_bypass_lora(vp)) {
+  // [MODEL:Qwen3.8-Flash-Next] Unlock PLE key+value BM=8 concat2 fusion at M=2..24.
+  if (!fused_proj && !use_w4a8 && config.is_qwen4_exp &&
+      ((h == 2048U && config.num_experts == 256U) ||
+       (h == 2560U && config.num_experts == 512U)) &&
+      t >= 2U && t <= 24U && !has_bypass_lora(kp) && !has_bypass_lora(vp)) {
     const std::array<MaterializedWeightView, 2> ple_parts{kp, vp};
     const std::array<U32, 2> ple_ns{w, h};
     const std::array<Ref, 2> ple_outs{ple_key, ple_value};
@@ -1331,7 +1418,10 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
   const auto &vp = b.get("ple_value_proj");
   bool packed_ple_fused = false;
   // [MODEL:Qwen4-35B-A3B] Fuse packed layers.1.ple ple_key_proj + ple_value_proj at T=1 and M=2..24 (-1 dispatch, -1 barrier).
-  if (config.is_qwen4_exp && h == 2048U && config.num_experts == 256U &&
+  // [MODEL:Qwen3.8-Flash-Next] Unlock packed PLE key+value concat2 fusion at T=1 and M=2..24.
+  if (config.is_qwen4_exp &&
+      ((h == 2048U && config.num_experts == 256U) ||
+       (h == 2560U && config.num_experts == 512U)) &&
       !has_bypass_lora(kp) && !has_bypass_lora(vp)) {
     if (total_m == 1U && w < 65536U && h < 65536U && kp.row_count == w &&
         vp.row_count == h && kp.in_features == ple_k &&
@@ -1482,6 +1572,93 @@ void qsa_index_taps(Encoder &e, const Block &b, const Block &sb,
   }
 }
 
+// [MODEL:Qwen3.8-Flash-Next] Check whether layer cur_bi end-of-layer 4-stream HC mean tap
+// can be safely deferred and fused 0-ULP into layer cur_bi+1 attn_hc_read.
+std::optional<U32> flash_next_deferrable_mean_tap(std::size_t cur_bi, U32 rows,
+                                                  bool use_w4a8,
+                                                  Ref features_ref) {
+  if (feature_layers.empty() || dflash2_use_post_ple_l1_tap() ||
+      hc_mean_tap_fuse_disabled()) {
+    return std::nullopt;
+  }
+  const U32 streams = config.hc_count;
+  const U32 rank = config.hc_lowrank;
+  if (!(config.is_qwen4_exp && h == 2560U && config.num_experts == 512 &&
+        streams == 4U && rank == 320U)) {
+    return std::nullopt;
+  }
+  if (use_w4a8 || rows == 0U || rows > 8U || features_ref.buffer == nullptr ||
+      feature_layers.size() > 255U || hc_hidden.buffer == hc_up.buffer) {
+    return std::nullopt;
+  }
+  if (hc_inject.bytes < mul(U64(rows) * streams * 2ULL, 2ULL) ||
+      features_ref.bytes < mul(U64(rows) * U64(feature_layers.size()) * U64(h), 2ULL)) {
+    return std::nullopt;
+  }
+  if (cur_bi + 1U >= blocks.size()) {
+    return std::nullopt;
+  }
+  const auto &cur_b = blocks[cur_bi];
+  const auto &next_b = blocks[cur_bi + 1U];
+  if (next_b.ple || next_b.layer_index != cur_b.layer_index + 1U) {
+    return std::nullopt;
+  }
+  std::optional<U32> matched_tap = std::nullopt;
+  for (U32 tap = 0U; tap < feature_layers.size(); ++tap) {
+    if (feature_layers[tap] == cur_b.layer_index) {
+      if (matched_tap.has_value()) {
+        return std::nullopt;
+      }
+      matched_tap = tap;
+    }
+  }
+  if (!matched_tap.has_value()) {
+    return std::nullopt;
+  }
+  if (rows == 1U) {
+    if (hc_t1_mode() == HcT1Mode::SplitHiOcc || !hc_all_mivfp4_t512_eligible() ||
+        !has_optional_kernel("qwen_forward",
+                             "qwen4_hc_all_mivfp4_fwht_mean_tap_t512")) {
+      return std::nullopt;
+    }
+  } else {
+    if (!hc_all_mivfp4_bt_t512_eligible() ||
+        !has_optional_kernel("qwen_forward",
+                             "qwen4_hc_all_mivfp4_fwht_mean_tap_bt_t512")) {
+      return std::nullopt;
+    }
+  }
+  if (!next_b.operands.contains("attn_input_mix_weight_down") ||
+      !next_b.operands.contains("attn_input_mix_weight_up") ||
+      !next_b.operands.contains("attn_block_inject_weight")) {
+    return std::nullopt;
+  }
+  const U32 w = h * streams;
+  const auto eff_k = [](const MaterializedWeightView &v) {
+    return v.padded_k ? v.padded_k : v.in_features;
+  };
+  const auto &dn = next_b.get("attn_input_mix_weight_down");
+  const auto &up = next_b.get("attn_input_mix_weight_up");
+  const auto &inj = next_b.get("attn_block_inject_weight");
+  const bool dn_ok = dn.format == "mivfp4_gauss_g64_s16_v1" &&
+                     dn.layout == "mivfp4_nax_lane_g64_v2" &&
+                     dn.has_fwht64() && dn.in_features == w &&
+                     dn.row_count == rank && eff_k(dn) == w;
+  const bool up_ok = up.format == "mivfp4_gauss_g64_s16_v1" &&
+                     up.layout == "mivfp4_nax_lane_g64_v2" &&
+                     up.has_fwht64() && up.in_features == rank &&
+                     up.row_count == w && eff_k(up) == rank;
+  const bool inj_ok = inj.format == "oq_affine_q8_g64_bf16_v1" &&
+                      (inj.layout == "oq_rowsplit_k128_v1" ||
+                       inj.layout == "oq_nax_lane_g64_v2") &&
+                      !inj.has_fwht64() && inj.in_features == w &&
+                      inj.row_count == streams && eff_k(inj) == w;
+  if (!dn_ok || !up_ok || !inj_ok) {
+    return std::nullopt;
+  }
+  return matched_tap;
+}
+
 void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
                   Ref input_tokens, const Impl *state_owner = nullptr,
                   bool trunk_only = false, bool skip_final_hc = false) {
@@ -1509,6 +1686,7 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
   const U32 shared_f_q4 = config.shared_expert_intermediate_size > 0
                               ? U32(config.shared_expert_intermediate_size)
                               : 0U;
+  std::optional<U32> deferred_mean_tap = std::nullopt;
   for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
     const auto &b = blocks[bi];
     const auto &sb = so.blocks.at(bi);
@@ -1539,6 +1717,7 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
       }
     }
     // [MODEL:Qwen4-35B-A3B] Fuse post-PLE attn_hc_read feature tap at layer_id = target + 1 directly into hc_read epilogue (-5 dispatches, -5 barriers).
+    // [MODEL:Qwen3.8-Flash-Next] Fuse layer L end-of-layer 4-stream HC mean tap into layer L+1 attn_hc_read (-10 dispatches, -10 barriers on T=1..8).
     std::optional<U32> fused_attn_tap = std::nullopt;
     if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
       for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
@@ -1547,6 +1726,8 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
           break;
         }
       }
+    } else if (deferred_mean_tap.has_value()) {
+      fused_attn_tap = deferred_mean_tap;
     }
     bool attn_tap_fused = false;
     hc_read(e, b.get("attn_hc_norm"), b.get("attn_input_mix_weight_down"),
@@ -1554,6 +1735,19 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
             &b.get("attn_block_inject_weight"), pending, q4_w4a8, &hc_in_up,
             &inj_slot, std::nullopt, Ref{}, attn_mix_a8, features,
             U32(feature_layers.size()), fused_attn_tap, &attn_tap_fused);
+    if (deferred_mean_tap.has_value()) {
+      if (!attn_tap_fused) {
+        const Ref hc_tap_src = hc_in_up ? hc_up : hc_hidden;
+        auto &cap = e.emit("qwen_forward", "qwen4_capture_hc_stream_mean",
+                           {.width = U64(t) * h}, {.width = 128},
+                           {hc_tap_src, features});
+        e.dynamic(cap, 2,
+                  words({t, h, streams, U32(feature_layers.size()),
+                         *deferred_mean_tap}),
+                  0);
+      }
+      deferred_mean_tap = std::nullopt;
+    }
     if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
       // [MODEL:Qwen4-35B-A3B] Non-intrusive post-PLE attn_hc_read feature tap at layer_id = target + 1 (SGLang PR #55681).
       for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
@@ -1612,21 +1806,27 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
     if (!feature_layers.empty() && !dflash2_use_post_ple_l1_tap()) {
       // Flash-Next (incoai) DFlash2: completed 0-based Qwen4 layer outputs
       // averaged across all 4 hyper-connection streams.
-      for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
-        if (feature_layers[tap] != b.layer_index)
-          continue;
-        if (pending) {
-          hc_write(e, hc_in_up, inj_slot);
-          hc_in_up = false;
-          inj_slot = 0u;
-          pending = false;
+      if (const auto deferred_tap =
+              flash_next_deferrable_mean_tap(bi, t, q4_w4a8, features);
+          deferred_tap.has_value()) {
+        deferred_mean_tap = deferred_tap;
+      } else {
+        for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
+          if (feature_layers[tap] != b.layer_index)
+            continue;
+          if (pending) {
+            hc_write(e, hc_in_up, inj_slot);
+            hc_in_up = false;
+            inj_slot = 0u;
+            pending = false;
+          }
+          const Ref hc_tap_src = hc_in_up ? hc_up : hc_hidden;
+          auto &cap = e.emit("qwen_forward", "qwen4_capture_hc_stream_mean",
+                             {.width = U64(t) * h}, {.width = 128},
+                             {hc_tap_src, features});
+          e.dynamic(cap, 2,
+                    words({t, h, streams, U32(feature_layers.size()), tap}), 0);
         }
-        const Ref hc_tap_src = hc_in_up ? hc_up : hc_hidden;
-        auto &cap = e.emit("qwen_forward", "qwen4_capture_hc_stream_mean",
-                           {.width = U64(t) * h}, {.width = 128},
-                           {hc_tap_src, features});
-        e.dynamic(cap, 2,
-                  words({t, h, streams, U32(feature_layers.size()), tap}), 0);
       }
     }
   }

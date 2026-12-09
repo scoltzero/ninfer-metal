@@ -104,6 +104,7 @@ struct QwenPrefillOptions {
   // Qwen4 DFlash2 feature tap mode: 0=Auto (H=2048,E=256 -> L+1 post-PLE attn_hc_read;
   // Flash-Next H=2560,E=512 -> 4-stream HC mean), 1=HcStreamMean, 2=PostPleAttnHcReadLPlus1.
   std::uint8_t dflash2_qwen4_tap_mode = 0;
+  std::uint64_t physical_memory_override_bytes = 0;
 };
 
 struct QwenPrefillTelemetry {
@@ -146,12 +147,18 @@ struct QwenForwardMemoryPlan {
   [[nodiscard]] std::uint64_t buffer_bytes() const;
 };
 
+// [MODEL:Qwen3.8-Flash-Next] Allow 8192-row primary prefill workspace on >=192 GiB UMA hosts.
+[[nodiscard]] bool qwen_allow_8k_prefill_workspace(
+    const QwenModelConfig &config,
+    std::uint64_t physical_memory_bytes = 0) noexcept;
+
 // The same allocation list is consumed by the executor and the preflight.
 [[nodiscard]] std::uint32_t resolve_qwen_primary_workspace_rows(
     std::uint32_t max_context, bool inspect_tensors = false,
     bool sparse_moe = false,
     PrefillWorkspaceMode workspace_mode =
-        PrefillWorkspaceMode::Performance) noexcept;
+        PrefillWorkspaceMode::Performance,
+    bool allow_8k_workspace = false) noexcept;
 
 [[nodiscard]] QwenForwardMemoryPlan
 plan_qwen_forward_memory(const QwenModelConfig &, std::uint32_t max_context,
@@ -641,6 +648,7 @@ public:
   [[nodiscard]] std::uint64_t kv_page_all_layers_bytes() const;
   [[nodiscard]] QwenContinuation checkpoint() const;
   [[nodiscard]] QwenUmaContinuation checkpoint_uma() const;
+  void drain_uma_checkpoint_sync() const;
   // Bind once at installation, before the first forward or checkpoint.
   void bind_execution_identity(std::string);
   [[nodiscard]] std::string_view execution_identity() const;

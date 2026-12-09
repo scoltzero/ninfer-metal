@@ -436,7 +436,7 @@ inline void emit_gdn_recurrent_verify(
 [[nodiscard]] inline U32 gdn_verify_mega_slices(U32 gpu_cores = 80U) noexcept {
   if (const char *env = std::getenv("OMLX_M5_GDN_VERIFY_SLICES")) {
     const int v = std::atoi(env);
-    if (v == 4 || v == 8) {
+    if (v == 4 || v == 8 || v == 16) {
       return U32(v);
     }
   }
@@ -521,7 +521,10 @@ gdn_verify_t8_mega_kernel_name(U32 slices, bool sigmoid_gate, bool out_f16,
       dst_out.bytes < min_dst_bytes) {
     return false;
   }
-  const U32 slices = gdn_verify_mega_slices(gpu_cores);
+  U32 slices = gdn_verify_mega_slices(gpu_cores);
+  if (slices == 16U) {
+    slices = 8U;
+  }
   const std::string fn = gdn_verify_t8_mega_kernel_name(
       slices, sigmoid_gate, out_f16, use_f16_state);
   const std::optional<U32> tok_word =

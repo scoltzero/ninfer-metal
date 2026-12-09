@@ -94,6 +94,9 @@ std::size_t prefill_next_uncontended_chunk(std::size_t position, std::size_t tot
   if (position % 1024U != 0U) {
     return std::min(rem, 1024U - (position % 1024U));
   }
+  if (max_chunk_tokens >= 8192 && rem >= 8192) {
+    return 8192;
+  }
   if (max_chunk_tokens >= 4096 && rem >= 4096) {
     return 4096;
   }

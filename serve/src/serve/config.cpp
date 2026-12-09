@@ -1153,7 +1153,8 @@ resolve_draft_config_dir(const std::filesystem::path &base_dir) {
   return base_dir;
 }
 
-bool draft_config_json_is_causal(const std::filesystem::path &config_path) {
+bool draft_config_json_has_is_causal(const std::filesystem::path &config_path,
+                                     bool expected) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(config_path, ec)) {
     return false;
@@ -1164,12 +1165,14 @@ bool draft_config_json_is_causal(const std::filesystem::path &config_path) {
   }
   const auto doc = nlohmann::json::parse(in, nullptr, false);
   return doc.is_object() && doc.contains("is_causal") &&
-         doc.at("is_causal").is_boolean() && doc.at("is_causal").get<bool>();
+         doc.at("is_causal").is_boolean() &&
+         doc.at("is_causal").get<bool>() == expected;
 }
 
-// [MODEL:Qwen4-35B-A3B] Prefer fused DFlash2-Q8 companion (`...-DFlash2-Q8`, 524 MiB)
-// when its `config.json` explicitly carries `"is_causal": true`, falling back smoothly
-// to native BF16 (`...-DFlash2`, 754 MiB) when `--draft-dir` is not explicitly set.
+// Prefer sibling fused DFlash2-Q8 companion (`...-DFlash2-Q8`) with smooth
+// fallback to native BF16 (`...-DFlash2`) when `--draft-dir` is not explicitly set:
+// - [MODEL:Qwen4-35B-A3B] (h==2048, E==256) requires `"is_causal": true`.
+// - [MODEL:Qwen3.8-Flash-Next] (h==2560, E==512, incoai upstream) requires `"is_causal": false`.
 std::optional<std::filesystem::path>
 find_default_qwen4_35b_a3b_dflash2_dir(
     const std::filesystem::path &raw_model_dir) {
@@ -1185,10 +1188,14 @@ find_default_qwen4_35b_a3b_dflash2_dir(
   if (!std::filesystem::is_regular_file(cfg_path, ec)) {
     return std::nullopt;
   }
+  bool is_35b = false;
+  bool is_flash_next = false;
   try {
     const auto config = load_qwen_model_config(cfg_path);
     const auto h = config.hidden_size;
-    if (!(config.is_qwen4_exp && h == 2048 && config.num_experts == 256)) {
+    is_35b = config.is_qwen4_exp && h == 2048 && config.num_experts == 256;
+    is_flash_next = config.is_qwen4_exp && h == 2560 && config.num_experts == 512;
+    if (!is_35b && !is_flash_next) {
       return std::nullopt;
     }
   } catch (...) {
@@ -1199,37 +1206,71 @@ find_default_qwen4_35b_a3b_dflash2_dir(
     return std::nullopt;
   }
   const std::string base_name = norm_dir.filename().string();
-  const std::array<std::filesystem::path, 3> q8_candidates = {
-      parent / (base_name + "-DFlash2-Q8"),
-      parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8",
-      parent / "Qwen4-35B-A3B-DFlash2-Q8",
-  };
-  for (const auto &cand : q8_candidates) {
-    if (!std::filesystem::is_directory(cand, ec)) {
-      continue;
+  if (is_35b) {
+    const std::array<std::filesystem::path, 3> q8_candidates = {
+        parent / (base_name + "-DFlash2-Q8"),
+        parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8",
+        parent / "Qwen4-35B-A3B-DFlash2-Q8",
+    };
+    for (const auto &cand : q8_candidates) {
+      if (!std::filesystem::is_directory(cand, ec) ||
+          !find_omlxm5_in_dir(cand).has_value()) {
+        continue;
+      }
+      const auto cfg_dir = resolve_draft_config_dir(cand);
+      if (draft_config_json_has_is_causal(cfg_dir / "config.json", true)) {
+        return cand;
+      }
     }
-    if (!find_omlxm5_in_dir(cand).has_value()) {
+    const std::array<std::filesystem::path, 3> bf16_candidates = {
+        parent / (base_name + "-DFlash2"),
+        parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2",
+        parent / "Qwen4-35B-A3B-DFlash2",
+    };
+    for (const auto &cand : bf16_candidates) {
+      if (!std::filesystem::is_directory(cand, ec) ||
+          !find_omlxm5_in_dir(cand).has_value()) {
+        continue;
+      }
+      const auto cfg_dir = resolve_draft_config_dir(cand);
+      if (std::filesystem::is_regular_file(cfg_dir / "config.json", ec)) {
+        return cand;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // [MODEL:Qwen3.8-Flash-Next] Upsteam incoai/Qwen3.8-Flash-Next-DFlash2 uses `"is_causal": false`.
+  const std::array<std::filesystem::path, 4> fn_q8_candidates = {
+      parent / (base_name + "-DFlash2-Q8"),
+      parent / "Qwen3.8-Flash-Next-MIVFP4e-P3-DFlash2-Q8",
+      parent / "Qwen3.8-Flash-Next-MIVFP4e-DFlash2-Q8",
+      parent / "Qwen3.8-Flash-Next-DFlash2-Q8",
+  };
+  for (const auto &cand : fn_q8_candidates) {
+    if (!std::filesystem::is_directory(cand, ec) ||
+        !find_omlxm5_in_dir(cand).has_value()) {
       continue;
     }
     const auto cfg_dir = resolve_draft_config_dir(cand);
-    if (draft_config_json_is_causal(cfg_dir / "config.json")) {
+    if (draft_config_json_has_is_causal(cfg_dir / "config.json", false)) {
       return cand;
     }
   }
-  const std::array<std::filesystem::path, 3> bf16_candidates = {
+  const std::array<std::filesystem::path, 4> fn_bf16_candidates = {
       parent / (base_name + "-DFlash2"),
-      parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2",
-      parent / "Qwen4-35B-A3B-DFlash2",
+      parent / "Qwen3.8-Flash-Next-MIVFP4e-P3-DFlash2",
+      parent / "Qwen3.8-Flash-Next-MIVFP4e-DFlash2",
+      parent / "Qwen3.8-Flash-Next-DFlash2",
   };
-  for (const auto &cand : bf16_candidates) {
-    if (!std::filesystem::is_directory(cand, ec)) {
-      continue;
-    }
-    if (!find_omlxm5_in_dir(cand).has_value()) {
+  for (const auto &cand : fn_bf16_candidates) {
+    if (!std::filesystem::is_directory(cand, ec) ||
+        !find_omlxm5_in_dir(cand).has_value()) {
       continue;
     }
     const auto cfg_dir = resolve_draft_config_dir(cand);
-    if (std::filesystem::is_regular_file(cfg_dir / "config.json", ec)) {
+    if (std::filesystem::is_regular_file(cfg_dir / "config.json", ec) &&
+        !draft_config_json_has_is_causal(cfg_dir / "config.json", true)) {
       return cand;
     }
   }

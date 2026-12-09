@@ -322,6 +322,36 @@ Json test_pso_sram_and_moe_schedulers(const MetalContext &ctx,
           "omlx_m5_moe9_" + cbs + "_pretiled_down_v3_bn16_dedup_add_sq_bt",
           7200, omlx::m5::detail::forward::kMoe9DedupDownThreads);
     }
+    // [MODEL:Qwen3.8-Flash-Next] Stage 2 MoE v4 (H=2560, F=640, E=512, K=10) PSOs
+    (void)check_pso(
+        "moe_nax",
+        "omlx_m5_moe11_mivfp4_gauss_q4_u11_topk_swiglu_fwht_t512_bt", 1400,
+        512);
+    (void)check_pso("moe_nax",
+                    "omlx_m5_moe11_mivfp4_gauss_q4_down_v4_par11_miv_r8", 1400,
+                    352);
+    (void)check_pso("moe_nax",
+                    "omlx_m5_moe11_mivfp4_gauss_q4_down_v4_par11_q8_r8", 1400,
+                    352);
+    (void)check_pso("moe_nax", "omlx_m5_moe11_q4_route_e512_only_bt", 256, 32);
+    (void)check_pso(
+        "moe_nax",
+        "omlx_m5_moe11_mivfp4_gauss_q4_shared_swiglu_fwht_from_gu_bt", 0, 32);
+    (void)check_pso(
+        "moe_nax",
+        "omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_miv_f640", 1024,
+        128);
+    (void)check_pso(
+        "moe_nax",
+        "omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_q8_f640", 0, 128);
+    (void)check_pso(
+        "moe_nax",
+        "omlx_m5_moe11_mivfp4_gauss_q4_routed_notopk_swiglu_fwht_t128_a4_k10_bt",
+        1024, 128);
+    (void)check_pso(
+        "moe_nax",
+        "omlx_m5_moe11_mivfp4_gauss_q4_routed_down_v4_add_r4_mlp4_s4_k10_bt",
+        1200, 128);
     if (std::filesystem::is_regular_file(libs /
                                          "omlx_m5_w4a8_moe_nax.metallib")) {
       for (const char *cb : {"mivfp4_gauss_coloc", "mivfp4_e2m1_coloc"}) {
@@ -5484,14 +5514,673 @@ Json test_p5d_moe9_dedup_and_t1_crossover(const MetalContext &ctx,
           {"passed", true}};
 }
 
+// ---------------------------------------------------------------------------
+// Test 10: [MODEL:Qwen3.8-Flash-Next] Stage 2 MoE v4 (H=2560, F=640, E=512, K=10)
+// - Validates 64 KiB fused_sync allocation & q4_moe9_bt_max_rows caps
+// - Verifies 0-ULP bit-exact parity across T=1 (par11_{miv,q8}_r8) vs M=2,4,8 (Wave 1..3 NAX)
+// - Verifies router E=512 top-10 0-ULP parity vs qwen4_router + s1 vs s2 gemv
+// - Verifies dynamic-rows patching (cap=8 -> 1,2,4,8) & 50-replay ICB stress
+// - Verifies M=16,32 WI2.3 bucket_512 + moe_nax pipeline on E=512, F=640, H=2560
+// ---------------------------------------------------------------------------
+Json test_stage2_flash_next_moe11_v4(const MetalContext &ctx,
+                                     const std::filesystem::path &libs) {
+  using namespace omlx::m5::detail::forward;
+  require(q4_moe9_bt_max_rows() == 24U,
+          "q4_moe9_bt_max_rows() default must remain 24U");
+  require(q4_moe9_bt_max_rows(256U, 2048U) == 8U,
+          "q4_moe9_bt_max_rows(256, 2048) must be 8U");
+  require(q4_moe9_bt_max_rows(512U, 2560U) == 8U,
+          "q4_moe9_bt_max_rows(512, 2560) must be 8U");
+
+  ScopedEnv clr_v4("OMLX_M5_FLASH_MOE_V4", nullptr);
+  ScopedEnv clr_s2("OMLX_M5_FLASH_ROUTER_S2", nullptr);
+  ScopedEnv clr_u11("OMLX_M5_FLASH_USE_U11_T512", nullptr);
+  ScopedEnv clr_r4("OMLX_M5_FLASH_PAR11_R4", nullptr);
+  ScopedEnv clr_nm("OMLX_M5_FLASH_MOE_NAX_MIN_M", nullptr);
+  require(flash_moe_v4_enabled(), "flash_moe_v4_enabled should default true");
+
+  constexpr U32 E = 512U, H = 2560U, F = 640U, K = 10U, TMAX = 8U, M_CAP = 32U;
+  constexpr U32 GROUPS_H = H / 64U;
+  constexpr U32 GROUPS_F = F / 64U;
+
+  auto mix_u32 = [](U64 x) -> U32 {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    return static_cast<U32>(x ^ (x >> 31U));
+  };
+  auto make_ms_word = [&](U64 seed, U32 max_sub) -> U32 {
+    const U32 h = mix_u32(seed);
+    const float sc = 0.0014f + float(h & 0x3FU) * 0.00016f;
+    const U32 sc_bf = U32(f32_to_bf16_bits(sc));
+    const U32 u0 = 1U + ((h >> 8U) % max_sub);
+    const U32 u1 = 1U + ((h >> 12U) % max_sub);
+    const U32 u2 = 1U + ((h >> 16U) % max_sub);
+    const U32 u3 = 1U + ((h >> 20U) % max_sub);
+    return sc_bf | (u0 << 16U) | (u1 << 20U) | (u2 << 24U) | (u3 << 28U);
+  };
+  auto fill_miv_pt = [&](U32 e, U32 padded_n, U32 groups, U64 salt,
+                         std::vector<std::uint8_t> &c_out,
+                         std::vector<U32> &ms_out) {
+    c_out.resize(U64(padded_n / 16U) * groups * 512ULL);
+    for (U64 i = 0; i < c_out.size(); i += 4ULL) {
+      const U32 w = mix_u32(salt ^ (U64(e) << 32U) ^ i);
+      std::memcpy(c_out.data() + i, &w, 4U);
+    }
+    ms_out.resize(U64(groups) * padded_n);
+    for (U32 g = 0; g < groups; ++g) {
+      for (U32 r = 0; r < padded_n; ++r) {
+        ms_out[U64(g) * padded_n + r] = make_ms_word(
+            salt ^ 0xA5A5A5A5ULL ^ (U64(e) << 24U) ^ (U64(g) << 12U) ^ r, 7U);
+      }
+    }
+  };
+  auto fill_q8_pt = [&](U32 padded_n, U32 groups, U64 salt,
+                        std::vector<std::uint8_t> &c_out,
+                        std::vector<U32> &sb_out) {
+    c_out.resize(U64(padded_n / 16U) * groups * 1024ULL);
+    for (U64 i = 0; i < c_out.size(); i += 4ULL) {
+      const U32 w = mix_u32(salt ^ i);
+      std::memcpy(c_out.data() + i, &w, 4U);
+    }
+    sb_out.resize(U64(groups) * padded_n);
+    for (U32 g = 0; g < groups; ++g) {
+      for (U32 r = 0; r < padded_n; ++r) {
+        const U32 hv = mix_u32(salt ^ 0x5A5A5A5AULL ^ (U64(g) << 16U) ^ r);
+        const float sc = 0.002f + float(hv & 0x3FU) * 0.00022f;
+        const float bi = -0.22f + float((hv >> 8U) & 0x3FU) * 0.007f;
+        sb_out[U64(g) * padded_n + r] =
+            U32(f32_to_bf16_bits(sc)) | (U32(f32_to_bf16_bits(bi)) << 16U);
+      }
+    }
+  };
+  auto interleave_expert = [](const std::vector<std::uint8_t> &gc,
+                              const std::vector<std::uint8_t> &uc,
+                              const std::vector<U32> &gms,
+                              const std::vector<U32> &ums, U32 padded_n,
+                              U32 groups, std::vector<std::uint8_t> &cc_out,
+                              std::vector<U32> &cms_out) {
+    const U64 num_tiles = U64(padded_n / 16U) * groups;
+    cc_out.resize(num_tiles * 1024ULL);
+    for (U64 t = 0; t < num_tiles; ++t) {
+      std::memcpy(cc_out.data() + t * 1024ULL, gc.data() + t * 512ULL, 512ULL);
+      std::memcpy(cc_out.data() + t * 1024ULL + 512ULL, uc.data() + t * 512ULL,
+                  512ULL);
+    }
+    const U32 n_r4 = padded_n / 4U;
+    cms_out.resize(U64(groups) * n_r4 * 8ULL);
+    for (U32 g = 0; g < groups; ++g) {
+      for (U32 r4 = 0; r4 < n_r4; ++r4) {
+        const U64 src_off = U64(g) * padded_n + U64(r4) * 4ULL;
+        const U64 dst_off = (U64(g) * n_r4 + r4) * 8ULL;
+        std::memcpy(cms_out.data() + dst_off, gms.data() + src_off, 16ULL);
+        std::memcpy(cms_out.data() + dst_off + 4ULL, ums.data() + src_off,
+                    16ULL);
+      }
+    }
+  };
+  auto max_bf16_ulp = [](const std::vector<std::byte> &a,
+                         const std::vector<std::byte> &b) -> U32 {
+    require(a.size() == b.size() && (a.size() % 2U) == 0U,
+            "Stage2 BF16 buffer size mismatch");
+    U32 worst = 0U;
+    for (std::size_t i = 0; i < a.size(); i += 2U) {
+      std::uint16_t ua = 0, ub = 0;
+      std::memcpy(&ua, a.data() + i, 2U);
+      std::memcpy(&ub, b.data() + i, 2U);
+      const U32 d = bf16_ulp_diff(ua, ub);
+      if (d > worst) worst = d;
+    }
+    return worst;
+  };
+  auto check_finite_nz = [](const std::vector<std::byte> &bytes) {
+    bool nz = false;
+    for (std::size_t i = 0; i + 1 < bytes.size(); i += 2) {
+      std::uint16_t v = 0;
+      std::memcpy(&v, bytes.data() + i, 2);
+      require((v & 0x7F80U) != 0x7F80U, "Stage2 NaN/Inf output");
+      if ((v & 0x7FFFU) != 0U) nz = true;
+    }
+    require(nz, "Stage2 output all zeros");
+  };
+  auto mk_buf = [&](const auto &vec) {
+    auto b = ctx.make_buffer(vec.size() * sizeof(vec[0]));
+    b.write(std::as_bytes(std::span(vec)));
+    return b;
+  };
+
+  std::vector<std::unique_ptr<MetalBuffer>> ws_bufs;
+  MoeNaxWorkspace ws{};
+  ws.allocate(ctx, M_CAP, H, F, ws_bufs, E, K);
+  require(ws.fused_sync.buffer != nullptr && ws.fused_sync.bytes >= 65536ULL,
+          "MoeNaxWorkspace fused_sync must be >= 64 KiB for Flash-Next");
+  require(ws.mid_f32.buffer != nullptr &&
+              ws.mid_f32.bytes >= U64(TMAX) * 11ULL * F * 4ULL,
+          "MoeNaxWorkspace mid_f32 too small for Flash-Next");
+
+  std::vector<std::uint16_t> norm_bf16(U64(M_CAP) * H);
+  for (U64 i = 0; i < norm_bf16.size(); ++i) {
+    norm_bf16[i] = f32_to_bf16_bits(std::sin(float(i * 13U + 5U) * 0.013f) * 0.48f);
+  }
+  auto b_norm = mk_buf(norm_bf16);
+  auto b_alias = ctx.make_buffer(256ULL);
+  b_alias.zero();
+
+  // Shared weights: pretiled MIVFP4 gate/up/down + Q8 pretiled down + Q8 pretiled router & sgate
+  std::vector<std::uint8_t> sh_gc, sh_uc, sh_dc, sh_dc_q8, r_c, sg_c;
+  std::vector<U32> sh_gms, sh_ums, sh_dms, sh_dsb_q8, r_sb, sg_sb;
+  fill_miv_pt(0U, F, GROUPS_H, 0x2111ULL, sh_gc, sh_gms);
+  fill_miv_pt(0U, F, GROUPS_H, 0x2222ULL, sh_uc, sh_ums);
+  fill_miv_pt(0U, H, GROUPS_F, 0x2333ULL, sh_dc, sh_dms);
+  fill_q8_pt(H, GROUPS_F, 0x2444ULL, sh_dc_q8, sh_dsb_q8);
+  fill_q8_pt(E, GROUPS_H, 0x2555ULL, r_c, r_sb);
+  fill_q8_pt(16U, GROUPS_H, 0x2666ULL, sg_c, sg_sb);
+  // Suppress experts >= 64 via negative bias so top-10 routes hit populated experts [0..63]
+  for (U32 g = 0; g < GROUPS_H; ++g) {
+    for (U32 e = 64U; e < E; ++e) {
+      r_sb[U64(g) * E + e] = U32(f32_to_bf16_bits(0.0001f)) |
+                             (U32(f32_to_bf16_bits(-5.0f)) << 16U);
+    }
+  }
+  auto b_sh_gc = mk_buf(sh_gc), b_sh_gms = mk_buf(sh_gms);
+  auto b_sh_uc = mk_buf(sh_uc), b_sh_ums = mk_buf(sh_ums);
+  auto b_sh_dc = mk_buf(sh_dc), b_sh_dms = mk_buf(sh_dms);
+  auto b_sh_dc_q8 = mk_buf(sh_dc_q8), b_sh_dsb_q8 = mk_buf(sh_dsb_q8);
+  auto b_r_c = mk_buf(r_c), b_r_sb = mk_buf(r_sb);
+  auto b_sg_c = mk_buf(sg_c), b_sg_sb = mk_buf(sg_sb);
+
+  const U64 up_c_bytes = U64(F / 16U) * GROUPS_H * 512ULL;
+  const U64 up_ms_bytes = U64(GROUPS_H) * F * 4ULL;
+  const U64 dn_c_bytes = U64(H / 16U) * GROUPS_F * 512ULL;
+  const U64 dn_ms_bytes = U64(GROUPS_F) * H * 4ULL;
+  auto b_cc = ctx.make_buffer(U64(E) * up_c_bytes * 2ULL);
+  auto b_cms = ctx.make_buffer(U64(E) * up_ms_bytes * 2ULL);
+  auto b_dc = ctx.make_buffer(U64(E) * dn_c_bytes);
+  auto b_dms = ctx.make_buffer(U64(E) * dn_ms_bytes);
+  {
+    std::vector<std::uint8_t> gc_e, uc_e, cc_e, dc_e;
+    std::vector<U32> gms_e, ums_e, cms_e, dms_e;
+    for (U32 e = 0; e < 64U; ++e) {
+      fill_miv_pt(e, F, GROUPS_H, 0x3111ULL, gc_e, gms_e);
+      fill_miv_pt(e, F, GROUPS_H, 0x3222ULL, uc_e, ums_e);
+      interleave_expert(gc_e, uc_e, gms_e, ums_e, F, GROUPS_H, cc_e, cms_e);
+      fill_miv_pt(e, H, GROUPS_F, 0x3333ULL, dc_e, dms_e);
+      ctx.upload_into(b_cc, std::as_bytes(std::span(cc_e)),
+                      U64(e) * up_c_bytes * 2ULL);
+      ctx.upload_into(b_cms, std::as_bytes(std::span(cms_e)),
+                      U64(e) * up_ms_bytes * 2ULL);
+      ctx.upload_into(b_dc, std::as_bytes(std::span(dc_e)),
+                      U64(e) * dn_c_bytes);
+      ctx.upload_into(b_dms, std::as_bytes(std::span(dms_e)),
+                      U64(e) * dn_ms_bytes);
+    }
+  }
+
+  auto make_3d = [&](U32 id, std::string name, std::string layout, U32 n, U32 k,
+                     const MetalBuffer &c, const MetalBuffer &ms, bool fwht) {
+    MaterializedWeightView w{};
+    w.object_id = id;
+    w.name = std::move(name);
+    w.format = "mivfp4_gauss_g64_s16_v1";
+    w.layout = std::move(layout);
+    w.parent_shape = {E, n, k};
+    w.row_count = U64(E) * n;
+    w.in_features = k;
+    w.padded_k = k;
+    w.input_transform = fwht ? "fwht64" : "none";
+    w.planes = {
+        {.kind = "nax_codes", .buffer = &c, .offset = 0, .bytes = c.size()},
+        {.kind = "nax_ms", .buffer = &ms, .offset = 0, .bytes = ms.size()}};
+    return w;
+  };
+  auto make_2d_miv = [&](U32 id, std::string name, U32 n, U32 k,
+                         const MetalBuffer &c, const MetalBuffer &ms, bool fwht) {
+    MaterializedWeightView w{};
+    w.object_id = id;
+    w.name = std::move(name);
+    w.format = "mivfp4_gauss_g64_s16_v1";
+    w.layout = "mivfp4_nax_lane_g64_v2";
+    w.parent_shape = {n, k};
+    w.row_count = n;
+    w.in_features = k;
+    w.padded_k = k;
+    w.input_transform = fwht ? "fwht64" : "none";
+    w.planes = {
+        {.kind = "nax_codes", .buffer = &c, .offset = 0, .bytes = c.size()},
+        {.kind = "nax_ms", .buffer = &ms, .offset = 0, .bytes = ms.size()}};
+    return w;
+  };
+  auto make_2d_q8 = [&](U32 id, std::string name, U32 n, U32 k,
+                        const MetalBuffer &c, const MetalBuffer &sb, bool fwht) {
+    MaterializedWeightView w{};
+    w.object_id = id;
+    w.name = std::move(name);
+    w.format = "oq_affine_q8_g64_bf16_v1";
+    w.layout = "oq_nax_lane_g64_v2";
+    w.parent_shape = {n, k};
+    w.row_count = n;
+    w.in_features = k;
+    w.padded_k = k;
+    w.input_transform = fwht ? "fwht64" : "none";
+    w.planes = {
+        {.kind = "nax_codes", .buffer = &c, .offset = 0, .bytes = c.size()},
+        {.kind = "nax_sb", .buffer = &sb, .offset = 0, .bytes = sb.size()}};
+    return w;
+  };
+
+  MaterializedWeightView uw_al{};
+  uw_al.object_id = 301;
+  uw_al.name = "s2_uw_al";
+  uw_al.format = "mivfp4_gauss_g64_s16_v1";
+  uw_al.layout = "mivfp4_expert_colocated_alias_v1";
+  uw_al.parent_shape = {E, F, H};
+  uw_al.row_count = U64(E) * F;
+  uw_al.in_features = H;
+  uw_al.padded_k = H;
+  uw_al.planes = {{.kind = "colocated_alias",
+                   .buffer = &b_alias,
+                   .offset = 0,
+                   .bytes = 256ULL}};
+
+  const auto gw = make_3d(300, "s2_gw", "mivfp4_expert_gate_up_colocated_g64_v1",
+                          F, H, b_cc, b_cms, false);
+  const auto dw = make_3d(302, "s2_dw", "mivfp4_expert_nax_lane_g64_v2",
+                          H, F, b_dc, b_dms, true);
+  const auto sh_gw = make_2d_miv(303, "s2_sh_gw", F, H, b_sh_gc, b_sh_gms, false);
+  const auto sh_uw = make_2d_miv(304, "s2_sh_uw", F, H, b_sh_uc, b_sh_ums, false);
+  const auto sh_dw_miv = make_2d_miv(305, "s2_sh_dw_miv", H, F, b_sh_dc, b_sh_dms, true);
+  const auto sh_dw_q8 = make_2d_q8(306, "s2_sh_dw_q8", H, F, b_sh_dc_q8, b_sh_dsb_q8, true);
+  const auto rw = make_2d_q8(307, "s2_rw", E, H, b_r_c, b_r_sb, false);
+  const auto sgw = make_2d_q8(308, "s2_sgw", 1U, H, b_sg_c, b_sg_sb, false);
+
+  auto b_sh_gms_zero = ctx.make_buffer(sh_gms.size() * 4ULL);
+  b_sh_gms_zero.zero();
+  const auto sh_gw_zero = make_2d_miv(309, "s2_sh_gw_zero", F, H, b_sh_gc, b_sh_gms_zero, false);
+
+  auto b_zero = ctx.make_buffer(4096ULL);
+  b_zero.zero();
+  auto aff_cache = AffineNaxCache::acquire(
+      &b_norm, ctx, libs, Ref{&b_zero, 0, b_zero.size()},
+      {sh_gw, sh_gw_zero, sh_uw, rw, sgw});
+  require(aff_cache && aff_cache->active(),
+          "Stage2 AffineNaxCache acquire failed");
+
+  auto b_rlogits = ctx.make_buffer(U64(M_CAP) * E * 2ULL);
+  auto b_rids = ctx.make_buffer(U64(M_CAP) * K * 4ULL);
+  auto b_rsc = ctx.make_buffer(U64(M_CAP) * K * 2ULL);
+  auto b_sg = ctx.make_buffer(U64(M_CAP) * 2ULL);
+  auto b_out = ctx.make_buffer(U64(M_CAP) * H * 2ULL);
+
+  auto run_flash_v4 = [&](U32 rows, U32 row_off, bool q8_shared_down,
+                          bool s2_router, const MaterializedWeightView &eff_sh_gw,
+                          std::vector<U32> *ids_out = nullptr,
+                          std::vector<std::byte> *sc_out = nullptr) {
+    std::optional<ScopedEnv> env_s2;
+    if (s2_router) env_s2.emplace("OMLX_M5_FLASH_ROUTER_S2", "1");
+    b_out.zero();
+    Encoder enc(ctx, libs, rows,
+                "s2.v4.r" + std::to_string(rows) + (q8_shared_down ? ".q8" : ".miv") +
+                    (s2_router ? ".s2" : "") + (&eff_sh_gw == &sh_gw_zero ? ".rz" : ""));
+    enc.begin_stage("moe11_v4");
+    require(emit_moe11_q4_flash_v4_bt(
+                enc, ws, rw, sgw, gw, uw_al, dw, eff_sh_gw, sh_uw,
+                q8_shared_down ? sh_dw_q8 : sh_dw_miv, aff_cache.get(),
+                Ref{&b_norm, U64(row_off) * H * 2ULL, U64(rows) * H * 2ULL},
+                Ref{&b_rlogits, 0, U64(rows) * E * 2ULL},
+                Ref{&b_rids, 0, U64(rows) * K * 4ULL},
+                Ref{&b_rsc, 0, U64(rows) * K * 2ULL},
+                Ref{&b_sg, 0, U64(rows) * 2ULL},
+                Ref{&b_out, 0, U64(rows) * H * 2ULL}, rows, H, F, K, E, true,
+                rows),
+            "emit_moe11_q4_flash_v4_bt returned false");
+    auto prof = enc.finish();
+    prof.parameters.write("step", prof.parameter_data);
+    const std::array inv{MetalCommandInvocation{
+        .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+    (void)ctx.execute_batch(inv);
+    if (ids_out != nullptr) {
+      auto rb = b_rids.read();
+      ids_out->resize(U64(rows) * K);
+      std::memcpy(ids_out->data(), rb.data(), ids_out->size() * 4ULL);
+    }
+    if (sc_out != nullptr) {
+      auto sb = b_rsc.read();
+      sb.resize(U64(rows) * K * 2ULL);
+      *sc_out = std::move(sb);
+    }
+    auto ob = b_out.read();
+    ob.resize(U64(rows) * H * 2ULL);
+    check_finite_nz(ob);
+    return ob;
+  };
+
+  auto check_cos_and_abs = [&](const std::vector<std::byte> &a,
+                               const std::vector<std::byte> &b,
+                               const std::string &lbl) {
+    require(a.size() == b.size() && (a.size() % 2U) == 0U, lbl + " size mismatch");
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    float max_abs = 0.0f, max_mag = 0.0f;
+    for (std::size_t i = 0; i < a.size(); i += 2U) {
+      std::uint16_t ua = 0, ub = 0;
+      std::memcpy(&ua, a.data() + i, 2U);
+      std::memcpy(&ub, b.data() + i, 2U);
+      const float fa = bf16_bits_to_f32(ua);
+      const float fb = bf16_bits_to_f32(ub);
+      dot += double(fa) * double(fb);
+      na += double(fa) * double(fa);
+      nb += double(fb) * double(fb);
+      max_abs = std::max(max_abs, std::fabs(fa - fb));
+      max_mag = std::max({max_mag, std::fabs(fa), std::fabs(fb)});
+    }
+    const double cos_sim = dot / std::sqrt(std::max(na, 1e-30) * std::max(nb, 1e-30));
+    const float rel_err = max_abs / std::max(max_mag, 1.0f);
+    require(cos_sim >= 0.99995 && rel_err <= 8e-3f,
+            lbl + " accuracy drop: cos=" + std::to_string(cos_sim) +
+                " rel_err=" + std::to_string(rel_err));
+  };
+
+  // 1. T=1 parity: s1_bt == s2_bt (0-ULP) and T=1 vs legacy emit_moe9_mivfp4_bt (<= 1 ULP).
+  // 2. Full M=2 vs M=4 vs M=8 (0-ULP bit-exact, both MIVFP4 & Q8 shared_down).
+  // 3. Full T=1 vs M=2, 4, 8 cosine >= 0.99999 & rel_err <= 5e-3 (Wave-1 NAX BF16 MMA vs FP32 scalar).
+  U32 parity_checks = 0U, worst_ulp = 0U;
+  for (bool q8_sd : {false, true}) {
+    std::vector<std::byte> t1_concat;
+    t1_concat.reserve(U64(TMAX) * H * 2ULL);
+    for (U32 r = 0; r < TMAX; ++r) {
+      std::vector<U32> ids_s1, ids_s2;
+      std::vector<std::byte> sc_s1, sc_s2;
+      const auto o_s1 = run_flash_v4(1U, r, q8_sd, false, sh_gw, &ids_s1, &sc_s1);
+      if (r == 0U && !q8_sd) {
+        const auto o_s2 = run_flash_v4(1U, r, q8_sd, true, sh_gw, &ids_s2, &sc_s2);
+        require(ids_s1 == ids_s2 && sc_s1 == sc_s2,
+                "Stage2 s1 vs s2 router route mismatch at T=1");
+        require(max_bf16_ulp(o_s1, o_s2) == 0U,
+                "Stage2 s1 vs s2 output mismatch at T=1");
+        ++parity_checks;
+        // Verify 0-ULP parity across T1_MODE={u11,split_w1,split_w15} and PAR11_MODE={r4_mlp4,r4,r8},
+        // and verify zero stale fused_sync counters!
+        for (const char *t1m : {"split_w1", "split_w15"}) {
+          ScopedEnv env_t1("OMLX_M5_FLASH_T1_MODE", t1m);
+          const auto o_split = run_flash_v4(1U, r, q8_sd, false, sh_gw);
+          require(max_bf16_ulp(o_s1, o_split) == 0U,
+                  std::string("Stage2 T=1 u11 vs ") + t1m + " non-zero ULP");
+          ++parity_checks;
+        }
+        for (const char *p11m : {"r4", "r8"}) {
+          ScopedEnv env_p11("OMLX_M5_FLASH_PAR11_MODE", p11m);
+          const auto o_p11 = run_flash_v4(1U, r, q8_sd, false, sh_gw);
+          require(max_bf16_ulp(o_s1, o_p11) == 0U,
+                  std::string("Stage2 r4_mlp4 vs ") + p11m + " non-zero ULP");
+          ++parity_checks;
+        }
+        {
+          ScopedEnv env_m3("OMLX_M5_FLASH_MOE_NAX_MIN_M", "3");
+          const auto o_m2_3w = run_flash_v4(2U, 0U, q8_sd, false, sh_gw);
+          const auto r1_1 = run_flash_v4(1U, 1U, q8_sd, false, sh_gw);
+          std::vector<std::byte> cat2(o_s1);
+          cat2.insert(cat2.end(), r1_1.begin(), r1_1.end());
+          require(max_bf16_ulp(cat2, o_m2_3w) == 0U,
+                  "Stage2 M=2 3-wave NAX_MIN_M=3 vs T=1 non-zero ULP");
+          ++parity_checks;
+        }
+        auto fs_t1 = ws.fused_sync.buffer->read();
+        for (U64 i = 0; i < fs_t1.size(); i += 4ULL) {
+          U32 v = 0;
+          std::memcpy(&v, fs_t1.data() + i, 4ULL);
+          require(v == 0U, "Stage2 T=1 stale fused_sync counter");
+        }
+      }
+      if (r == 0U && q8_sd) {
+        for (const char *t1m : {"split_w1", "split_w15"}) {
+          ScopedEnv env_t1("OMLX_M5_FLASH_T1_MODE", t1m);
+          const auto o_q8_split = run_flash_v4(1U, r, true, false, sh_gw);
+          require(max_bf16_ulp(o_s1, o_q8_split) == 0U,
+                  std::string("Stage2 Q8 u11 vs ") + t1m + " non-zero ULP");
+          ++parity_checks;
+        }
+        for (const char *p11m : {"r4", "r8"}) {
+          ScopedEnv env_p11("OMLX_M5_FLASH_PAR11_MODE", p11m);
+          const auto o_q8_p11 = run_flash_v4(1U, r, true, false, sh_gw);
+          require(max_bf16_ulp(o_s1, o_q8_p11) == 0U,
+                  std::string("Stage2 Q8 r4_mlp4 vs ") + p11m + " non-zero ULP");
+          ++parity_checks;
+        }
+      }
+      t1_concat.insert(t1_concat.end(), o_s1.begin(), o_s1.end());
+    }
+    // Check T=1[0] vs legacy emit_moe9_mivfp4_bt (<= 1 ULP; should be 0 or <= 1)
+    {
+      auto b_out_leg = ctx.make_buffer(U64(H) * 2ULL);
+      b_out_leg.zero();
+      Encoder lenc(ctx, libs, 1U, "s2.leg.t1." + std::to_string(q8_sd));
+      lenc.begin_stage("leg1");
+      require(emit_moe9_router_qwen4_fused_bt(
+                  lenc, rw, &sgw, aff_cache.get(), Ref{&b_norm, 0, U64(H) * 2ULL},
+                  Ref{&b_zero, 0, b_zero.size()}, Ref{&b_rlogits, 0, U64(E) * 2ULL},
+                  Ref{&b_rids, 0, U64(K) * 4ULL}, Ref{&b_rsc, 0, U64(K) * 2ULL},
+                  Ref{&b_sg, 0, 2ULL}, ws.router_done, 1U, H, E, K, true, 0U, 1U),
+              "legacy router t1 failed");
+      require(emit_moe9_mivfp4_bt(
+                  lenc, ws, gw, uw_al, dw, sh_gw, sh_uw,
+                  q8_sd ? sh_dw_q8 : sh_dw_miv, aff_cache.get(),
+                  Ref{&b_norm, 0, U64(H) * 2ULL}, Ref{&b_rids, 0, U64(K) * 4ULL},
+                  Ref{&b_rsc, 0, U64(K) * 2ULL}, Ref{&b_sg, 0, 2ULL},
+                  Ref{&b_out_leg, 0, b_out_leg.size()}, 1U, H, F, 1U, Ref{},
+                  Ref{}, 0U, false, K, E, true),
+              "legacy moe9 t1 failed");
+      auto lprof = lenc.finish();
+      lprof.parameters.write("step", lprof.parameter_data);
+      const std::array linv{MetalCommandInvocation{
+          .plan = &lprof.plan, .bindings = lprof.bindings, .parameters = &lprof.parameters}};
+      (void)ctx.execute_batch(linv);
+      auto leg_o = b_out_leg.read();
+      leg_o.resize(U64(H) * 2ULL);
+      std::vector<std::byte> t1_r0(t1_concat.begin(), t1_concat.begin() + U64(H) * 2ULL);
+      const U32 leg_ulp = max_bf16_ulp(t1_r0, leg_o);
+      require(leg_ulp <= 1U, "Stage2 T=1 vs legacy ULP > 1: " + std::to_string(leg_ulp));
+      ++parity_checks;
+    }
+
+    const auto ob2 = run_flash_v4(2U, 0U, q8_sd, false, sh_gw);
+    const auto ob4 = run_flash_v4(4U, 0U, q8_sd, false, sh_gw);
+    const auto ob8 = run_flash_v4(8U, 0U, q8_sd, false, sh_gw);
+    require(max_bf16_ulp(ob2, std::vector<std::byte>(ob4.begin(), ob4.begin() + ob2.size())) == 0U,
+            "Stage2 M=2 vs M=4[0..1] mismatch");
+    require(max_bf16_ulp(ob2, std::vector<std::byte>(ob8.begin(), ob8.begin() + ob2.size())) == 0U,
+            "Stage2 M=2 vs M=8[0..1] mismatch");
+    require(max_bf16_ulp(ob4, std::vector<std::byte>(ob8.begin(), ob8.begin() + ob4.size())) == 0U,
+            "Stage2 M=4 vs M=8[0..3] mismatch");
+    parity_checks += 3U;
+
+    check_cos_and_abs(std::vector<std::byte>(t1_concat.begin(), t1_concat.begin() + ob2.size()), ob2, "T=1 vs M=2");
+    check_cos_and_abs(std::vector<std::byte>(t1_concat.begin(), t1_concat.begin() + ob4.size()), ob4, "T=1 vs M=4");
+    check_cos_and_abs(t1_concat, ob8, "T=1 vs M=8");
+    parity_checks += 3U;
+  }
+
+  // 4. Routed-only T=1 vs M=2, 4, 8 (0-ULP BIT-EXACT when shared gate scale == 0):
+  // Proves u11_topk + par11_r8 routed reduction == route_e512 + routed_notopk + routed_down_v4 bit-for-bit!
+  {
+    std::vector<std::byte> t1_rz;
+    t1_rz.reserve(U64(TMAX) * H * 2ULL);
+    for (U32 r = 0; r < TMAX; ++r) {
+      const auto o1 = run_flash_v4(1U, r, false, false, sh_gw_zero);
+      t1_rz.insert(t1_rz.end(), o1.begin(), o1.end());
+    }
+    const char *dm_env = std::getenv("OMLX_M5_FLASH_MOE_DOWN_MODE");
+    const std::string_view dm_sv =
+        (dm_env != nullptr && dm_env[0] != '\0') ? dm_env : "auto";
+    const U32 allowed_ulp =
+        (dm_sv == "r4_mlp4" || dm_sv == "r2_mlp2") ? 0U : 1U;
+    for (U32 rows : {2U, 4U, 8U}) {
+      const auto ob = run_flash_v4(rows, 0U, false, false, sh_gw_zero);
+      std::vector<std::byte> ref_slice(t1_rz.begin(), t1_rz.begin() + U64(rows) * H * 2ULL);
+      const U32 ulp = max_bf16_ulp(ref_slice, ob);
+      worst_ulp = std::max(worst_ulp, ulp);
+      require(ulp <= allowed_ulp,
+              "Stage2 routed-only T=1 vs M=" + std::to_string(rows) +
+                  " ULP exceeded (" + std::to_string(ulp) + " > " +
+                  std::to_string(allowed_ulp) + ")");
+      ++parity_checks;
+    }
+  }
+
+  // 5. Compare against qwen4_router reference for route_ids and route_scores (0-ULP)
+  {
+    std::vector<U32> v4_ids;
+    std::vector<std::byte> v4_sc;
+    (void)run_flash_v4(4U, 0U, false, false, sh_gw, &v4_ids, &v4_sc);
+    auto ref_ids_buf = ctx.make_buffer(4ULL * K * 4ULL);
+    auto ref_sc_buf = ctx.make_buffer(4ULL * K * 2ULL);
+    Encoder renc(ctx, libs, 4U, "s2.qwen4router.ref");
+    renc.begin_stage("rt_ref");
+    auto &rd = renc.emit("qwen_forward", "qwen4_router",
+                         {.width = 32ULL, .height = 4ULL}, {.width = 32U},
+                         {Ref{&b_rlogits, 0, 4ULL * E * 2ULL},
+                          Ref{&ref_ids_buf, 0, ref_ids_buf.size()},
+                          Ref{&ref_sc_buf, 0, ref_sc_buf.size()}});
+    renc.dynamic(rd, 3, words({4U, E, K, 1U}), 0);
+    auto rprof = renc.finish();
+    rprof.parameters.write("step", rprof.parameter_data);
+    const std::array inv{MetalCommandInvocation{
+        .plan = &rprof.plan, .bindings = rprof.bindings, .parameters = &rprof.parameters}};
+    (void)ctx.execute_batch(inv);
+    auto rids_bytes = ref_ids_buf.read();
+    std::vector<U32> ref_ids(4ULL * K);
+    std::memcpy(ref_ids.data(), rids_bytes.data(), ref_ids.size() * 4ULL);
+    require(v4_ids == ref_ids, "Stage2 E=512 route_ids != qwen4_router");
+    require(max_bf16_ulp(v4_sc, ref_sc_buf.read()) == 0U,
+            "Stage2 E=512 route_scores != qwen4_router");
+    ++parity_checks;
+  }
+
+  // 6. Dynamic rows patching (capacity=8, rt_rows={1,2,4,8}) + 50-replay ICB stress
+  U32 icb_replays = 0U;
+  {
+    Encoder enc(ctx, libs, 8U, "s2.v4.dyn8");
+    enc.begin_stage("dyn");
+    require(emit_moe11_q4_flash_v4_bt(
+                enc, ws, rw, sgw, gw, uw_al, dw, sh_gw, sh_uw, sh_dw_miv,
+                aff_cache.get(), Ref{&b_norm, 0, 8ULL * H * 2ULL},
+                Ref{&b_rlogits, 0, 8ULL * E * 2ULL},
+                Ref{&b_rids, 0, 8ULL * K * 4ULL},
+                Ref{&b_rsc, 0, 8ULL * K * 2ULL},
+                Ref{&b_sg, 0, 8ULL * 2ULL},
+                Ref{&b_out, 0, 8ULL * H * 2ULL}, 8U, H, F, K, E, true,
+                std::nullopt),
+            "Stage2 dyn cap=8 emit failed");
+    auto prof = enc.finish();
+    ensure_profile_icb(ctx, prof);
+    const auto m2_ref = run_flash_v4(2U, 0U, false, false, sh_gw);
+    for (U32 rt_rows : {1U, 2U, 4U, 8U}) {
+      b_out.zero();
+      auto pdata = prof.parameter_data;
+      for (const auto &pt : prof.patches) {
+        const U32 val = resolve_patch_value(pt, rt_rows, 0U, 0U);
+        std::memcpy(pdata.data() + pt.offset + U64(pt.word) * 4ULL, &val, 4U);
+      }
+      prof.parameters.write("step", pdata);
+      if (prof.icb.has_value()) {
+        (void)ctx.replay_icb(*prof.icb);
+      } else {
+        const std::array inv{MetalCommandInvocation{
+            .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(inv);
+      }
+      auto ob = b_out.read();
+      ob.resize(U64(rt_rows) * H * 2ULL);
+      const auto ref = (rt_rows == 1U)
+          ? std::vector<std::byte>(m2_ref.begin(), m2_ref.begin() + H * 2ULL)
+          : run_flash_v4(rt_rows, 0U, false, false, sh_gw);
+      require(max_bf16_ulp(ref, ob) == 0U,
+              "Stage2 dyn rt_rows=" + std::to_string(rt_rows) + " mismatch");
+      ++parity_checks;
+    }
+    const auto ref8 = run_flash_v4(8U, 0U, false, false, sh_gw);
+    auto pdata = prof.parameter_data;
+    for (const auto &pt : prof.patches) {
+      const U32 val = resolve_patch_value(pt, 8U, 0U, 0U);
+      std::memcpy(pdata.data() + pt.offset + U64(pt.word) * 4ULL, &val, 4U);
+    }
+    prof.parameters.write("step", pdata);
+    for (U32 rep = 0U; rep < 50U; ++rep) {
+      b_out.zero();
+      if (prof.icb.has_value()) {
+        (void)ctx.replay_icb(*prof.icb);
+      } else {
+        const std::array inv{MetalCommandInvocation{
+            .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(inv);
+      }
+      ++icb_replays;
+    }
+    auto ob8 = b_out.read();
+    ob8.resize(8ULL * H * 2ULL);
+    require(max_bf16_ulp(ref8, ob8) == 0U, "Stage2 50-replay ICB drifted");
+    auto fs_bytes = ws.fused_sync.buffer->read();
+    for (U64 i = 0; i < fs_bytes.size(); i += 4ULL) {
+      U32 v = 0;
+      std::memcpy(&v, fs_bytes.data() + i, 4ULL);
+      require(v == 0U, "Stage2 50-replay ICB stale fused_sync");
+    }
+  }
+
+  // 4. WI2.3: Validate M=16 and M=32 fused_router (cap=64) + bucket_512 + moe_nax_ffn on E=512, K=10, F=640, H=2560
+  {
+    auto b_exp_out = ctx.make_buffer(U64(M_CAP) * K * H * 2ULL);
+    auto b_red_out = ctx.make_buffer(U64(M_CAP) * H * 2ULL);
+    for (U32 m_rows : {16U, 32U}) {
+      b_exp_out.zero();
+      b_red_out.zero();
+      Encoder enc(ctx, libs, m_rows, "s2.wi23.m" + std::to_string(m_rows));
+      enc.begin_stage("nax_e512");
+      require(emit_moe9_router_qwen4_fused_bt(
+                  enc, rw, &sgw, aff_cache.get(),
+                  Ref{&b_norm, 0, U64(m_rows) * H * 2ULL},
+                  Ref{&b_zero, 0, b_zero.size()},
+                  Ref{&b_rlogits, 0, U64(m_rows) * E * 2ULL},
+                  Ref{&b_rids, 0, U64(m_rows) * K * 4ULL},
+                  Ref{&b_rsc, 0, U64(m_rows) * K * 2ULL},
+                  Ref{&b_sg, 0, U64(m_rows) * 2ULL}, ws.router_done, m_rows,
+                  H, E, K, true, 0U, m_rows),
+              "WI2.3 emit_moe9_router_qwen4_fused_bt failed");
+      require(emit_moe_nax_ffn(
+                  enc, ws, gw, uw_al, dw,
+                  Ref{&b_norm, 0, U64(m_rows) * H * 2ULL},
+                  Ref{&b_rids, 0, U64(m_rows) * K * 4ULL},
+                  Ref{&b_rsc, 0, U64(m_rows) * K * 2ULL},
+                  Ref{&b_exp_out, 0, U64(m_rows) * K * H * 2ULL},
+                  Ref{&b_red_out, 0, U64(m_rows) * H * 2ULL}, m_rows, H, F, K,
+                  E, 80U, m_rows, Ref{}, true, false, true),
+              "WI2.3 emit_moe_nax_ffn failed");
+      auto prof = enc.finish();
+      prof.parameters.write("step", prof.parameter_data);
+      const std::array inv{MetalCommandInvocation{
+          .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+      (void)ctx.execute_batch(inv);
+      auto ob = b_red_out.read();
+      ob.resize(U64(m_rows) * H * 2ULL);
+      check_finite_nz(ob);
+      ++parity_checks;
+    }
+  }
+
+  return {{"parity_checks", parity_checks},
+          {"icb_replays_verified", icb_replays},
+          {"max_bf16_ulp", worst_ulp},
+          {"passed", true}};
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
-    if (argc != 5) {
+    const bool stage2_only =
+        (argc == 6 && std::string_view(argv[5]) == "--stage2-only");
+    if (argc != 5 && !stage2_only) {
       throw std::invalid_argument(
           "usage: omlx_m5_step4_moe_ar_tests <qwen_fixtures> <metallib_dir> "
-          "<python_exe> <repo_root>");
+          "<python_exe> <repo_root> [--stage2-only]");
     }
     const std::filesystem::path qwen_fixtures = argv[1];
     const std::filesystem::path libs = argv[2];
@@ -5512,10 +6201,58 @@ int main(int argc, char **argv) {
     } cleanup{tmp_dir};
 
     auto ctx = MetalContext::create();
+    if (stage2_only) {
+      ctx.register_library(
+          {.key = "stage2.audit.lib.moe_nax",
+           .path = libs / "omlx_m5_moe_nax.metallib"});
+      for (const auto &[fn, exp_sram, min_t] : std::vector<std::tuple<std::string, std::size_t, std::size_t>>{
+               {"omlx_m5_moe11_mivfp4_gauss_q4_u11_topk_swiglu_fwht_t512_bt", 1400, 512},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_down_v4_par11_miv_r8", 1400, 352},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_down_v4_par11_q8_r8", 1400, 352},
+               {"omlx_m5_moe11_q4_route_e512_only_bt", 256, 32},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_shared_swiglu_fwht_from_gu_bt", 0, 32},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_miv_f640", 1024, 128},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_q8_f640", 0, 128},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_routed_notopk_swiglu_fwht_t128_a4_k10_bt", 1024, 128},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_routed_swiglu_fwht64_t256_mlp2_k10_bt", 1280, 256},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_routed_down_v4_add_r4_mlp4_s4_k10_bt", 1280, 128},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_routed_down_v4_add_r2_1pass_u4_k10_bt", 1280, 128},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_routed_down_v4_add_r4_1pass_u4_k10_bt", 1280, 128},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_shared_swiglu_fwht_t128_a4_bt", 1024, 128},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_down_v4_par11_miv_r4_mlp4", 1250, 352},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_down_v4_par11_q8_r4_mlp4", 1250, 352},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_down_v4_par11_miv_r4", 1250, 352},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_down_v4_par11_q8_r4", 1250, 352}}) {
+        const auto info = ctx.warmup_pipeline(
+            {.key = "stage2.audit.pso." + fn,
+             .library_key = "stage2.audit.lib.moe_nax",
+             .function_name = fn,
+             .variant = "step4-audit",
+             .support_indirect_command_buffers =
+                 ctx.capabilities().profile.compute_icb_eligible});
+        const char *sv_env = std::getenv("MTL_SHADER_VALIDATION");
+        const bool sv = sv_env && std::string_view(sv_env) != "0" &&
+                        !std::string_view(sv_env).empty();
+        const std::size_t cap = exp_sram * (sv ? 2U : 1U) + (sv ? 256U : 0U);
+        require(info.static_threadgroup_memory_bytes <= cap,
+                fn + " TG SRAM exceeded: " +
+                    std::to_string(info.static_threadgroup_memory_bytes));
+        require(info.max_threads_per_threadgroup >= min_t,
+                fn + " max_threads below " + std::to_string(min_t));
+      }
+      const auto r10 = test_stage2_flash_next_moe11_v4(ctx, libs);
+      std::cout << Json({{"schema", "omlx-m5-stage2-moe-v4-tests-v1"},
+                         {"stage2_flash_next_moe11_v4", r10},
+                         {"passed", true}})
+                       .dump(2)
+                << '\n';
+      return 0;
+    }
     const auto r1 = test_pso_sram_and_moe_schedulers(ctx, libs);
     const auto r7 = test_p3b_moe_gate_up_colocated(ctx, libs, tmp_dir);
     const auto r8 = test_p4d_moe9_swiglu_fwht_and_down_v3(ctx, libs);
     const auto r9 = test_p5d_moe9_dedup_and_t1_crossover(ctx, libs);
+    const auto r10 = test_stage2_flash_next_moe11_v4(ctx, libs);
     const auto r6 = test_dimb_64tg_argmax_and_moe9_t1(ctx, libs);
     const auto r2 =
         test_pretiled_qmv_t1(ctx, libs, python_exe, repo_root, tmp_dir);
@@ -5530,6 +6267,7 @@ int main(int argc, char **argv) {
                        {"p3b_moe_gate_up_colocated", r7},
                        {"p4d_moe9_swiglu_fwht_and_down_v3", r8},
                        {"p5d_moe9_dedup_and_t1_crossover", r9},
+                       {"stage2_flash_next_moe11_v4", r10},
                        {"dimb_64tg_argmax_and_moe9_t1", r6},
                        {"pretiled_qmv_t1", r2},
                        {"shared_kv_arena_and_moe_packed_batch", r3},

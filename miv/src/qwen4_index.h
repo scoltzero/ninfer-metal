@@ -30,7 +30,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                             Ref qsa_pages = {}, Ref kv_page_scores = {},
                             U32 page_tokens = 64U,
                             bool use_route_b_nax = false,
-                            bool allow_q4_35b_shared_bt8 = false) {
+                            bool allow_q4_shared_bt8 = false) {
   const U32 nh = config.indexer_n_heads, d = config.indexer_head_dim,
             ratio = config.indexer_compress_ratio;
   const U32 budget = U32(config.indexer_budget);
@@ -53,12 +53,11 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
       !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_PREFILL_RTB") &&
       pw.has_value();
   const bool has_kv_accel = (qsa_pages.buffer != nullptr);
-  // [MODEL:Qwen4-35B-A3B] Use 2-pass multi_scores -> select_u32 by default for Qwen4-35B-A3B (H=2048, E=256);
-  // Flash-Next (H=2560, E=512) keeps 5fixes 3-dispatch sequential prep -> scores -> select unchanged.
-  const bool is_qwen4_flash_next =
-      (config.hidden_size == 2560 && config.num_experts == 512);
+  // [MODEL:Qwen4-35B-A3B] Use 2-pass multi_scores -> select_u32 by default for Qwen4-35B-A3B (H=2048, E=256).
+  // [MODEL:Qwen3.8-Flash-Next] Enable 2-pass multi_scores -> select_u32 by default for Flash-Next (H=2560, E=512),
+  // cutting 12L QSA indexer from 3 dispatches -> 2 dispatches (override via OMLX_M5_QSA_INDEX_2PASS=0).
   const bool index_use_2pass =
-      qwen4_index_env_bool("OMLX_M5_QSA_INDEX_2PASS", !is_qwen4_flash_next);
+      qwen4_index_env_bool("OMLX_M5_QSA_INDEX_2PASS", true);
   const bool disable_idx_fused =
       (std::getenv("OMLX_M5_DISABLE_Q4_INDEX_FUSED") != nullptr);
   const bool disable_idx_bt_fused =
@@ -126,9 +125,14 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
       if (!disable_idx_bt_fused && t >= 2U && t <= 8U && nh == 4U && d == 128U) {
         // [MODEL:Qwen4-35B-A3B] Stage 5 1A: 8-query shared pooled-key QSA indexer
         // reads pooled[] once across t=2..8 (-70% @ 16K) with 0-ULP score parity.
+        // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP 8-query shared pooled-key QSA indexer
+        // for M=2..8 alongside Qwen4-35B-A3B (identical nh=4, d=128, ratio=4, topk=512).
+        const bool is_shared_bt8_model =
+            config.is_qwen4_exp &&
+            ((config.hidden_size == 2048 && config.num_experts == 256) ||
+             (config.hidden_size == 2560 && config.num_experts == 512));
         const bool use_shared_bt8 =
-            allow_q4_35b_shared_bt8 && config.is_qwen4_exp &&
-            config.hidden_size == 2048 && config.num_experts == 256 &&
+            allow_q4_shared_bt8 && is_shared_bt8_model &&
             !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_BT8_SHARED");
         const auto kv_cfg = words({eff_page_tokens, track_flag});
         U64 off = 0ULL;
@@ -221,7 +225,13 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
     }
 
     const U32 score_useful_tgs = std::max<U32>(1U, (active_blocks + 7U) / 8U);
-    if (index_use_2pass) {
+    // [MODEL:Qwen3.8-Flash-Next] 2-pass only eliminates a dispatch for t<=8;
+    // keep t>8 exact_nax prefill (e.g. 16K 4096-tok chunks) on 3-buffer
+    // scores_kv_accel + select_kv_accel while preserving Qwen4-35B-A3B unchanged.
+    const bool is_qwen38_flash_next_idx =
+        config.is_qwen4_exp && config.hidden_size == 2560 &&
+        config.num_experts == 512;
+    if (index_use_2pass && (t <= 8U || !is_qwen38_flash_next_idx)) {
       const U32 kv_score_tgs =
           (!skip_select && (t <= 8U))
               ? std::clamp<U32>((t <= 1U) ? 64U : 16U, 1U,
@@ -347,9 +357,13 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
     if (!disable_idx_bt_fused && t >= 2U && t <= 8U && nh == 4U && d == 128U) {
       // [MODEL:Qwen4-35B-A3B] Stage 5 1A: 8-query shared pooled-key QSA indexer
       // (non-kv_accel path) reads pooled[] once across t=2..8 with 0-ULP parity.
+      // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP 8-query shared pooled-key QSA indexer (M=2..8).
+      const bool is_shared_bt8_model =
+          config.is_qwen4_exp &&
+          ((config.hidden_size == 2048 && config.num_experts == 256) ||
+           (config.hidden_size == 2560 && config.num_experts == 512));
       const bool use_shared_bt8 =
-          allow_q4_35b_shared_bt8 && config.is_qwen4_exp &&
-          config.hidden_size == 2048 && config.num_experts == 256 &&
+          allow_q4_shared_bt8 && is_shared_bt8_model &&
           !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_BT8_SHARED");
       if (use_shared_bt8) {
         const U32 shared_tgs =
@@ -463,7 +477,8 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
     bool use_nax_prefill = false, bool allow_dynamic_gqa12_bt = false,
     bool allow_q4_35b_gqa8_mma = false,
     bool allow_q4_35b_prefill_g4 = false, Ref qsa_union_packed = {},
-    Ref qsa_union_count = {}) {
+    Ref qsa_union_count = {}, bool allow_q4_flash_gqa12_mma16sg = false,
+    bool allow_q4_flash_prefill_g4 = false, bool mark_used_sage2 = true) {
   const U32 qh = U32(c.num_attention_heads);
   const U32 kvh = U32(c.num_key_value_heads);
   const U32 gqa = qh / kvh;
@@ -491,8 +506,26 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
   const bool is_qwen4_35b_att =
       (c.is_qwen4_exp || c.indexer_budget > 0) && c.hidden_size == 2048 &&
       c.num_experts == 256;
+  // [MODEL:Qwen3.8-Flash-Next] Stage 3 WI3.1 + Stage 5C WI5C.1: Exact Qwen3.8-Flash-Next predicate
+  // for 512-thr 16-SG GQA-12 MMA Split-KV (M=2..8 and T=1; Candidate B 4-SG high-TGs A/B toggle).
+  const bool allow_t1_mma16sg =
+      !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA16SG_T1");
+  const bool use_q4_flash_gqa12_mma16sg =
+      allow_q4_flash_gqa12_mma16sg && c.is_qwen4_exp &&
+      c.hidden_size == 2560 && c.num_experts == 512 && gqa == 12U &&
+      c.head_dim == 256 && (kv_mode == 2U || kv_mode == 0U) &&
+      ((t >= 2U && t <= 8U) || (t == 1U && allow_t1_mma16sg)) &&
+      gqa12_use_2pass &&
+      !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA16SG");
+  const bool use_q4_flash_gqa12_mma4sg_hi =
+      allow_q4_flash_gqa12_mma16sg && !use_q4_flash_gqa12_mma16sg &&
+      c.is_qwen4_exp && c.hidden_size == 2560 && c.num_experts == 512 &&
+      gqa == 12U && c.head_dim == 256 && (kv_mode == 2U || kv_mode == 0U) &&
+      t >= 2U && t <= 8U && gqa12_use_2pass &&
+      qwen4_index_env_enabled("OMLX_M5_QSA_GQA12_MMA4SG_HIGH_TGS");
   const bool allow_self_merge =
-      is_qwen4_35b_att
+      (is_qwen4_35b_att || use_q4_flash_gqa12_mma16sg ||
+       use_q4_flash_gqa12_mma4sg_hi)
           ? qwen4_index_env_enabled("OMLX_M5_QSA_ALLOW_SELF_MERGE")
           : true;
   const bool bf16_allow_gqa12_mma =
@@ -504,6 +537,7 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
       (t == 1U) ||
       (gqa12_enable_bt &&
        (!tok_word.has_value() || is_qwen4_35b_att ||
+        use_q4_flash_gqa12_mma16sg || use_q4_flash_gqa12_mma4sg_hi ||
         allow_dynamic_gqa12_bt) &&
        t <= 8U);
 
@@ -550,11 +584,13 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
       c.num_experts == 256 && gqa == 8U && c.head_dim == 256 &&
       (kv_mode == 2U || kv_mode == 0U) && t >= 2U && t <= 8U &&
       gqa12_use_2pass && !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA8_MMA");
-  if ((gqa12_kv_eligible || use_q4_35b_gqa8_mma) && !disable_gqa12_mma &&
-      allow_split && gqa12_token_eligible && gqa >= 6U && gqa <= 12U &&
-      ratio == 4U && page_tokens >= 4U && (page_tokens & 3U) == 0U &&
-      mma_base_tgs <= 128U && split_max.buffer != nullptr &&
-      split_sum.buffer != nullptr && split_output.buffer != nullptr) {
+  if ((gqa12_kv_eligible || use_q4_35b_gqa8_mma ||
+       use_q4_flash_gqa12_mma16sg || use_q4_flash_gqa12_mma4sg_hi) &&
+      !disable_gqa12_mma && allow_split && gqa12_token_eligible &&
+      gqa >= 6U && gqa <= 12U && ratio == 4U && page_tokens >= 4U &&
+      (page_tokens & 3U) == 0U && mma_base_tgs <= 128U &&
+      split_max.buffer != nullptr && split_sum.buffer != nullptr &&
+      split_output.buffer != nullptr) {
     const U64 mma_elem_bytes = (kv_mode == 0U) ? 4ULL : 2ULL;
     const U64 meta_unit = U64(t) * U64(qh) * 4ULL;
     const U64 out_unit = U64(t) * U64(qh) * 256ULL * mma_elem_bytes;
@@ -563,8 +599,11 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
     const U64 max_out = split_output.bytes / out_unit;
     const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
     const U32 target_tgs =
-        use_q4_35b_gqa8_mma
-            ? ((gpu_cores >= 64U) ? ((t <= 4U) ? 240U : 320U) : 128U)
+        (use_q4_35b_gqa8_mma || use_q4_flash_gqa12_mma16sg ||
+         use_q4_flash_gqa12_mma4sg_hi)
+            ? ((use_q4_flash_gqa12_mma16sg && t == 1U)
+                   ? ((gpu_cores >= 64U) ? 80U : 32U)
+                   : ((gpu_cores >= 64U) ? ((t <= 4U) ? 240U : 320U) : 128U))
             : ((gpu_cores >= 64U) ? 80U : 32U);
     const U32 target_splits = std::max<U32>(
         1U, (target_tgs + mma_base_tgs - 1U) / mma_base_tgs);
@@ -577,16 +616,21 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
 
     if (gqa12_use_2pass && mma_splits >= 2U) {
       const char *partial_fn =
-          use_q4_35b_gqa8_mma
+          use_q4_flash_gqa12_mma16sg
               ? ((kv_mode == 0U)
-                     ? "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256"
-                     : "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256")
-              : (kv_mode == 2U)
-                    ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
-                    : (kv_mode == 1U)
-                          ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
-                          : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256";
-      const U32 partial_thr = use_q4_35b_gqa8_mma ? 256U : 128U;
+                     ? "qwen4_sparse_attention_gqa12_mma16sg_split_partial_bf16_f32_hd256"
+                     : "qwen4_sparse_attention_gqa12_mma16sg_split_partial_affine4_planar_hd256")
+              : use_q4_35b_gqa8_mma
+                    ? ((kv_mode == 0U)
+                           ? "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256"
+                           : "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256")
+                    : (kv_mode == 2U)
+                          ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
+                          : (kv_mode == 1U)
+                                ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
+                                : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256";
+      const U32 partial_thr =
+          use_q4_flash_gqa12_mma16sg ? 512U : (use_q4_35b_gqa8_mma ? 256U : 128U);
       const char *merge_fn =
           (kv_mode == 0U) ? "qwen4_sparse_attention_split_merge_f32_hd256"
                           : "qwen4_sparse_attention_split_merge_hd256";
@@ -596,6 +640,7 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
           {.width = partial_thr},
           {q_ref, state_k, state_v, split_max, split_sum, split_output,
            table_ref, selected_ref});
+      const auto partial_grid = partial.grid;
       param_offsets.push_back(
           e.dynamic(partial, 8, params, tok_word, pos_word));
       e.constant(partial, 9, words({ratio, topk, kv_mode, mma_splits}));
@@ -604,6 +649,7 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
           "qwen_forward", merge_fn,
           {.width = 128U, .height = U64(t) * U64(qh)}, {.width = 128U},
           {gate_ref, split_max, split_sum, split_output, mix_ref});
+      const auto merge_grid = merge.grid;
       param_offsets.push_back(
           e.dynamic(merge, 5, std::move(params), tok_word, pos_word));
       e.constant(merge, 6, words({ratio, topk, kv_mode, mma_splits}));
@@ -615,9 +661,9 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
       e.profile.split_workspace_bytes =
           U64(t) * U64(qh) * U64(mma_splits) * (8ULL + 256ULL * mma_elem_bytes);
       e.profile.attention_kernel = partial_fn;
-      e.profile.attention_grid = partial.grid;
+      e.profile.attention_grid = partial_grid;
       e.profile.attention_merge_kernel = merge_fn;
-      e.profile.attention_merge_grid = merge.grid;
+      e.profile.attention_merge_grid = merge_grid;
       return param_offsets;
     }
 
@@ -820,11 +866,29 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
       qsa_union_count.bytes >= need_union_count_bytes &&
       !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_PREFILL_RTB") &&
       !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_PREFILL_G4");
-  if (use_q4_prefill_g4) {
+  // [MODEL:Qwen3.8-Flash-Next] Stage 3 WI3.2: 12L QSA Prefill G=4 Exact-Union
+  // 3-Tile [48, 256] GQA=12 NAX kernel (384 thr, 0 dead MMA rows, <= 10.8 KiB SRAM, 0 B spill).
+  const bool use_q4_flash_prefill_g4 =
+      use_nax_prefill && allow_q4_flash_prefill_g4 && c.is_qwen4_exp &&
+      c.hidden_size == 2560 && c.num_experts == 512 && gqa == 12U &&
+      c.head_dim == 256 && ratio == 4U && t >= 4U && topk > 0U &&
+      topk <= 512U && (kv_mode == 2U || kv_mode == 0U) &&
+      qsa_union_packed.buffer != nullptr &&
+      qsa_union_packed.bytes >= need_union_packed_bytes &&
+      qsa_union_count.buffer != nullptr &&
+      qsa_union_count.bytes >= need_union_count_bytes &&
+      !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_PREFILL_RTB") &&
+      !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_PREFILL_G4");
+  if (use_q4_prefill_g4 || use_q4_flash_prefill_g4) {
     const char *g4_fn =
-        (kv_mode == 2U)
-            ? "qwen4_sparse_attention_prefill_g4_nax_affine4_planar_hd256"
-            : "qwen4_sparse_attention_prefill_g4_nax_bf16_hd256";
+        use_q4_flash_prefill_g4
+            ? ((kv_mode == 2U)
+                   ? "qwen4_sparse_attention_prefill_g4_gqa12_nax_affine4_planar_hd256"
+                   : "qwen4_sparse_attention_prefill_g4_gqa12_nax_bf16_hd256")
+            : ((kv_mode == 2U)
+                   ? "qwen4_sparse_attention_prefill_g4_nax_affine4_planar_hd256"
+                   : "qwen4_sparse_attention_prefill_g4_nax_bf16_hd256");
+    const U32 g4_thr = use_q4_flash_prefill_g4 ? 384U : 256U;
     const Ref gate_safe = (gate_ref.buffer != nullptr) ? gate_ref : q_ref;
     const Ref sel_safe =
         (selected_ref.buffer != nullptr) ? selected_ref : table_ref;
@@ -837,14 +901,16 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
 
     auto &att = e.emit(
         "attention_sage2", g4_fn,
-        {.width = 256U, .height = U64(num_g4_groups) * U64(kvh)},
-        {.width = 256U},
+        {.width = g4_thr, .height = U64(num_g4_groups) * U64(kvh)},
+        {.width = g4_thr},
         {q_ref, gate_safe, state_k, state_v, mix_ref, table_ref,
          qsa_union_packed, qsa_union_count});
     param_offsets.push_back(
         e.dynamic(att, 8, std::move(params), tok_word, pos_word));
     e.constant(att, 9, words({ratio, topk, kv_mode, 0U}));
-    e.profile.used_sage2 = true;
+    if (mark_used_sage2) {
+      e.profile.used_sage2 = true;
+    }
     e.profile.attention_kernel = g4_fn;
     e.profile.attention_grid = att.grid;
     return param_offsets;
@@ -868,7 +934,9 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
     param_offsets.push_back(
         e.dynamic(att, 7, std::move(params), tok_word, pos_word));
     e.constant(att, 8, words({ratio, topk, kv_mode, 0U}));
-    e.profile.used_sage2 = true;
+    if (mark_used_sage2) {
+      e.profile.used_sage2 = true;
+    }
     e.profile.attention_kernel = nax_fn;
     e.profile.attention_grid = att.grid;
     return param_offsets;

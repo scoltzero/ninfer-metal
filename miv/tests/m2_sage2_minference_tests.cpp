@@ -233,6 +233,25 @@ Json test_hardware_probes_and_sram(const MetalContext &ctx,
     sram[fn] = pi.static_threadgroup_memory_bytes;
     max_tptg[fn] = pi.max_threads_per_threadgroup;
   }
+  const U64 qsa_g4_gqa12_sram_cap = sv_on ? 32768ULL : 10800ULL;
+  for (const char *fn : {
+           "qwen4_sparse_attention_prefill_g4_gqa12_nax_affine4_planar_hd256",
+           "qwen4_sparse_attention_prefill_g4_gqa12_nax_bf16_hd256",
+       }) {
+    const auto pi = ctx.warmup_pipeline(
+        {.key = std::string("m2.qsa.") + fn,
+         .library_key = "m2.sage2",
+         .function_name = fn,
+         .variant = "v1"});
+    require(pi.static_threadgroup_memory_bytes <= qsa_g4_gqa12_sram_cap,
+            std::string(fn) + " exceeded 10.8 KiB SRAM cap: " +
+                std::to_string(pi.static_threadgroup_memory_bytes));
+    require(pi.max_threads_per_threadgroup >= 384ULL,
+            std::string(fn) + " max_threads_per_threadgroup < 384: " +
+                std::to_string(pi.max_threads_per_threadgroup));
+    sram[fn] = pi.static_threadgroup_memory_bytes;
+    max_tptg[fn] = pi.max_threads_per_threadgroup;
+  }
   for (const U32 wm : {2u}) {
     const U64 need_tptg = U64(wm) * 128ULL;
     for (const bool is_aff4 : {true, false}) {
@@ -2398,6 +2417,244 @@ Json test_qwen4_sparse_attention_prefill_g4_nax_hd256(
   return out_json;
 }
 
+// [MODEL:Qwen3.8-Flash-Next] Stage 3 WI3.2: 3-Tile GQA=12 G=4 Exact-Union NAX
+// Prefill (`384t, 9,376 B SRAM`) Parity + Evicted + Gating Gate.
+Json test_qwen4_sparse_attention_prefill_g4_gqa12_nax_hd256(
+    const MetalContext &ctx, const std::filesystem::path &libs) {
+  constexpr U32 qh = 24u, kvh = 2u, hd = 256u, page_tokens = 64u;
+  constexpr U32 ratio = 4u, topk = 512u;
+  constexpr U32 total_kv = 4608u;
+  constexpr U32 page_count = (total_kv + page_tokens - 1u) / page_tokens;
+
+  auto cfg = make_cfg(qh, kvh, hd);
+  cfg.is_qwen4_exp = true;
+  cfg.hidden_size = 2560;
+  cfg.num_experts = 512;
+  cfg.indexer_n_heads = 4;
+  cfg.indexer_head_dim = 128;
+  cfg.indexer_compress_ratio = ratio;
+  cfg.indexer_budget = topk * ratio;
+
+  const auto ref_of = [](const MetalBuffer &b) { return Ref{&b, 0u, b.size()}; };
+
+  std::vector<std::uint16_t> k_in_u16(size_t(total_kv) * kvh * hd);
+  std::vector<std::uint16_t> v_in_u16(size_t(total_kv) * kvh * hd);
+  for (size_t i = 0; i < k_in_u16.size(); ++i) {
+    const float kv = 0.35f * std::sin(float((i % 97u) + 1u) * 0.13f);
+    const float vv = 0.35f * std::cos(float((i % 89u) + 1u) * 0.17f);
+    k_in_u16[i] = float_to_bf16(kv);
+    v_in_u16[i] = float_to_bf16(vv);
+  }
+  const auto k_in = ctx.upload(std::as_bytes(std::span(k_in_u16)));
+  const auto v_in = ctx.upload(std::as_bytes(std::span(v_in_u16)));
+
+  // Permuted physical page table plus an alternate copy with logical page 19 evicted.
+  std::vector<U32> phys_pages(page_count);
+  std::iota(phys_pages.begin(), phys_pages.end(), 0u);
+  for (U32 i = 0; i < page_count; ++i) {
+    const U32 j = (i * 29u + 7u) % page_count;
+    std::swap(phys_pages[i], phys_pages[j]);
+  }
+  const auto pt_full = ctx.upload(std::as_bytes(std::span(phys_pages)));
+  std::vector<U32> phys_evicted = phys_pages;
+  phys_evicted[19] = 0xFFFFFFFFu;
+  const auto pt_evicted = ctx.upload(std::as_bytes(std::span(phys_evicted)));
+
+  // Allocate & populate BF16 and Affine4-planar KV caches using pt_full.
+  const U64 bf16_pbytes = U64(page_tokens) * kvh * hd * 2ULL;
+  const U64 aff4_pbytes = affine4_page_bytes(page_tokens, kvh, hd);
+  auto kc_bf16 = ctx.make_buffer(U64(page_count) * bf16_pbytes);
+  auto vc_bf16 = ctx.make_buffer(U64(page_count) * bf16_pbytes);
+  auto kc_aff4 = ctx.make_buffer(U64(page_count) * aff4_pbytes);
+  auto vc_aff4 = ctx.make_buffer(U64(page_count) * aff4_pbytes);
+  {
+    const auto app_p = words(
+        {qh, kvh, hd, total_kv, 0u, total_kv, page_tokens, page_count,
+         qh * hd * 2u, hd * 2u, kvh * hd, kvh * hd, qh * hd * 2u, hd * 2u});
+    Encoder enc_app(ctx, libs, total_kv, "m2.qsa.g4_g12.append");
+    auto &d_bf = enc_app.emit(
+        "attention_postprocess", "omlx_m5_paged_kv_append",
+        {.width = U64(total_kv) * kvh * hd}, {.width = 128u},
+        {ref_of(k_in), ref_of(v_in), ref_of(kc_bf16), ref_of(vc_bf16),
+         ref_of(pt_full)});
+    enc_app.dynamic(d_bf, 5, app_p);
+    emit_paged_kv_append_affine4_g128(
+        enc_app, cfg, total_kv, ref_of(k_in), ref_of(v_in), ref_of(kc_aff4),
+        ref_of(vc_aff4), ref_of(pt_full), app_p, std::nullopt, std::nullopt);
+    auto prof_app = enc_app.finish();
+    exec_profile(ctx, prof_app);
+  }
+
+  struct G4Case {
+    const char *name;
+    U32 start;
+    U32 tokens;
+    bool evicted;
+  };
+  const std::vector<G4Case> cases{
+      {"dense_t20", 0u, 20u, false},
+      {"mixed_straddle_2048", 2038u, 20u, false},
+      {"sparse_t35_unsorted", 4096u, 35u, false},
+      {"sparse_t16_evicted", 4096u, 16u, true},
+  };
+
+  Json out_json = Json::object();
+  for (U32 kv_mode : {0u, 2u}) {
+    const bool is_aff4 = (kv_mode == 2u);
+    const std::string tag = is_aff4 ? "affine4_planar" : "bf16";
+    const MetalBuffer &kc = is_aff4 ? kc_aff4 : kc_bf16;
+    const MetalBuffer &vc = is_aff4 ? vc_aff4 : vc_bf16;
+
+    Json kv_report = Json::object();
+    for (const auto &cs : cases) {
+      std::vector<std::uint16_t> q_u16(size_t(cs.tokens) * qh * hd);
+      std::vector<std::uint16_t> g_u16(size_t(cs.tokens) * qh * hd);
+      for (size_t i = 0; i < q_u16.size(); ++i) {
+        q_u16[i] = float_to_bf16(0.45f * std::sin(float((i % 73u) + 3u) * 0.11f));
+        g_u16[i] = float_to_bf16(0.30f * std::cos(float((i % 61u) + 5u) * 0.09f));
+      }
+      const auto q_buf = ctx.upload(std::as_bytes(std::span(q_u16)));
+      const auto g_buf = ctx.upload(std::as_bytes(std::span(g_u16)));
+
+      std::vector<U32> sel_vec(size_t(cs.tokens) * topk, 0u);
+      for (U32 t = 0; t < cs.tokens; ++t) {
+        const U32 comp = (cs.start + t + 1u) / ratio;
+        if (comp > topk) {
+          std::vector<U32> blks(topk);
+          const U32 step = std::max<U32>(1u, comp / topk);
+          for (U32 j = 0; j < topk; ++j) {
+            U32 b = (j * step + (t * 7u)) % comp;
+            blks[j] = b;
+          }
+          // Plant blocks inside evicted page 19 (tokens 1216..1279 -> blocks 304..319).
+          if (cs.evicted) {
+            blks[0] = 304u;
+            blks[1] = 310u;
+          }
+          // Deduplicate cleanly then leave partially unsorted for mixed/unsorted check.
+          std::sort(blks.begin(), blks.end());
+          blks.erase(std::unique(blks.begin(), blks.end()), blks.end());
+          U32 cand = 0u;
+          while (blks.size() < topk && cand < comp) {
+            if (!std::binary_search(blks.begin(), blks.end(), cand)) {
+              blks.push_back(cand);
+              std::sort(blks.begin(), blks.end());
+            }
+            ++cand;
+          }
+          if (std::string_view(cs.name) == "sparse_t35_unsorted") {
+            std::reverse(blks.begin(), blks.begin() + 32);
+          }
+          std::memcpy(sel_vec.data() + size_t(t) * topk, blks.data(),
+                      topk * sizeof(U32));
+        }
+      }
+      const auto sel_buf = ctx.upload(std::as_bytes(std::span(sel_vec)));
+      const MetalBuffer &pt_buf = cs.evicted ? pt_evicted : pt_full;
+
+      auto out_ref = ctx.make_buffer(U64(cs.tokens) * qh * hd * 2ULL);
+      auto out_g4 = ctx.make_buffer(U64(cs.tokens) * qh * hd * 2ULL);
+      auto dummy = ctx.make_buffer(4096ULL);
+      const U32 num_groups = (cs.tokens + 3u) / 4u;
+      auto union_packed =
+          ctx.make_buffer(U64(num_groups) * 2052ULL * sizeof(U32));
+      auto union_count = ctx.make_buffer(U64(num_groups) * sizeof(U32));
+
+      auto attn_params_ref = words(
+          {qh, kvh, hd, cs.tokens, cs.start, total_kv, page_tokens, page_count,
+           qh * hd, hd, kvh * hd, kvh * hd, qh * hd, hd});
+      Encoder enc_ref(ctx, libs, cs.tokens, "m2.qsa.g4_g12.ref");
+      (void)emit_qwen4_sparse_attention_hd256(
+          enc_ref, cfg, cs.tokens, kv_mode, ref_of(q_buf), ref_of(g_buf),
+          ref_of(kc), ref_of(vc), ref_of(out_ref), ref_of(pt_buf),
+          ref_of(sel_buf), ref_of(dummy), ref_of(dummy), ref_of(dummy),
+          std::move(attn_params_ref), std::nullopt, std::nullopt, 80u, false,
+          ref_of(dummy), /*use_nax_prefill=*/true, false, false, false, {}, {},
+          false, /*allow_q4_flash_prefill_g4=*/false);
+      auto p_ref = enc_ref.finish();
+      exec_profile(ctx, p_ref);
+
+      auto attn_params_g4 = words(
+          {qh, kvh, hd, cs.tokens, cs.start, total_kv, page_tokens, page_count,
+           qh * hd, hd, kvh * hd, kvh * hd, qh * hd, hd});
+      Encoder enc_g4(ctx, libs, cs.tokens, "m2.qsa.g4_g12.test");
+      (void)emit_qwen4_sparse_attention_hd256(
+          enc_g4, cfg, cs.tokens, kv_mode, ref_of(q_buf), ref_of(g_buf),
+          ref_of(kc), ref_of(vc), ref_of(out_g4), ref_of(pt_buf),
+          ref_of(sel_buf), ref_of(dummy), ref_of(dummy), ref_of(dummy),
+          std::move(attn_params_g4), std::nullopt, std::nullopt, 80u, false,
+          ref_of(dummy), /*use_nax_prefill=*/true, false, false, false,
+          ref_of(union_packed), ref_of(union_count), false,
+          /*allow_q4_flash_prefill_g4=*/true);
+      auto p_g4 = enc_g4.finish();
+      const std::string want_fn =
+          is_aff4
+              ? "qwen4_sparse_attention_prefill_g4_gqa12_nax_affine4_planar_hd256"
+              : "qwen4_sparse_attention_prefill_g4_gqa12_nax_bf16_hd256";
+      require(p_g4.attention_kernel == want_fn,
+              "Expected " + want_fn + ", got " + p_g4.attention_kernel);
+      exec_profile(ctx, p_g4);
+
+      const auto r_u16 = read_u16(out_ref, U64(cs.tokens) * qh * hd);
+      const auto g_res = read_u16(out_g4, U64(cs.tokens) * qh * hd);
+      const auto ms = compare_bf16_vs_bf16(g_res, r_u16);
+      const double tol = is_aff4 ? 4.0e-3 : 2.5e-3;
+      require(ms.non_finite == 0 && ms.cos_sim >= 0.9999 && ms.max_abs < tol,
+              tag + " " + cs.name + " parity fail: cos=" +
+                  std::to_string(ms.cos_sim) + " max_abs=" +
+                  std::to_string(ms.max_abs) + " nf=" +
+                  std::to_string(ms.non_finite));
+      kv_report[cs.name] = {{"cos", ms.cos_sim}, {"max_abs", ms.max_abs}};
+    }
+    out_json[tag] = std::move(kv_report);
+  }
+
+  // Gating checks: disable env + allow=false + Qwen4-35B-A3B untouched.
+  {
+    auto dummy = ctx.make_buffer(U64(8) * 2052ULL * sizeof(U32));
+    {
+      ScopedEnv dis("OMLX_M5_DISABLE_Q4_PREFILL_G4", "1");
+      Encoder enc(ctx, libs, 20u, "m2.qsa.g4_g12.gate_off");
+      auto ap = words({qh, kvh, hd, 20u, 0u, total_kv, page_tokens, page_count,
+                       qh * hd, hd, kvh * hd, kvh * hd, qh * hd, hd});
+      (void)emit_qwen4_sparse_attention_hd256(
+          enc, cfg, 20u, 2u, ref_of(dummy), ref_of(dummy), ref_of(dummy),
+          ref_of(dummy), ref_of(dummy), ref_of(dummy), ref_of(dummy),
+          ref_of(dummy), ref_of(dummy), ref_of(dummy), std::move(ap),
+          std::nullopt, std::nullopt, 80u, false, ref_of(dummy), true, false,
+          false, false, ref_of(dummy), ref_of(dummy), false, true);
+      auto p = enc.finish(false);
+      require(p.attention_kernel ==
+                  "qwen4_sparse_attention_prefill_nax_affine4_planar_hd256",
+              "OMLX_M5_DISABLE_Q4_PREFILL_G4=1 did not bypass g4_gqa12: " +
+                  p.attention_kernel);
+    }
+    {
+      ScopedEnv clr("OMLX_M5_DISABLE_Q4_PREFILL_G4", nullptr);
+      auto cfg35b = cfg;
+      cfg35b.hidden_size = 2048;
+      cfg35b.num_experts = 256;
+      cfg35b.num_attention_heads = 16;
+      Encoder enc(ctx, libs, 20u, "m2.qsa.g4_35b.gate");
+      auto ap = words({16u, kvh, hd, 20u, 0u, total_kv, page_tokens,
+                       page_count, 16u * hd, hd, kvh * hd, kvh * hd, 16u * hd,
+                       hd});
+      (void)emit_qwen4_sparse_attention_hd256(
+          enc, cfg35b, 20u, 2u, ref_of(dummy), ref_of(dummy), ref_of(dummy),
+          ref_of(dummy), ref_of(dummy), ref_of(dummy), ref_of(dummy),
+          ref_of(dummy), ref_of(dummy), ref_of(dummy), std::move(ap),
+          std::nullopt, std::nullopt, 80u, false, ref_of(dummy), true, false,
+          false, /*allow_q4_35b_prefill_g4=*/true, ref_of(dummy),
+          ref_of(dummy), false, /*allow_q4_flash_prefill_g4=*/true);
+      auto p = enc.finish(false);
+      require(p.attention_kernel ==
+                  "qwen4_sparse_attention_prefill_g4_nax_affine4_planar_hd256",
+              "Qwen4-35B G4 regressed to: " + p.attention_kernel);
+    }
+  }
+  return out_json;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2442,6 +2699,8 @@ int main(int argc, char **argv) {
         test_qwen4_sparse_attention_prefill_nax_hd256(ctx, libs);
     report["qwen4_sparse_attention_prefill_g4_nax_hd256"] =
         test_qwen4_sparse_attention_prefill_g4_nax_hd256(ctx, libs);
+    report["qwen4_sparse_attention_prefill_g4_gqa12_nax_hd256"] =
+        test_qwen4_sparse_attention_prefill_g4_gqa12_nax_hd256(ctx, libs);
 
     report["passed"] = true;
     std::cout << report.dump(2) << '\n';

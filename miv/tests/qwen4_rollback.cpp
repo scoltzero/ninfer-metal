@@ -1086,15 +1086,21 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     require(resolve_auto_ple_residency(m5_ultra_b2_256k),
             "256 GiB M5 Ultra B=2 256K single-model must select resident PLE");
 
+    auto m5_ultra_b4_256k = m5_ultra_b2_256k;
+    m5_ultra_b4_256k.max_concurrency = 4U;
+    m5_ultra_b4_256k.base_model_and_runtime_bytes = 94ULL * kGiB;
+    require(resolve_auto_ple_residency(m5_ultra_b4_256k),
+            "256 GiB M5 Ultra B=4 256K single-model must select resident PLE");
+
     auto tight_uma = m5_ultra_b2_256k;
     tight_uma.available_uma_budget_bytes = 160ULL * kGiB;
     require(!resolve_auto_ple_residency(tight_uma),
             "UMA budget < 180 GiB must fall back to mmap PLE");
 
     auto high_conc = m5_ultra_b2_256k;
-    high_conc.max_concurrency = 4U;
+    high_conc.max_concurrency = 8U;
     require(!resolve_auto_ple_residency(high_conc),
-            "max_concurrency > 2 must fall back to mmap PLE");
+            "max_concurrency > 4 must fall back to mmap PLE");
 
     auto ultra_ctx = m5_ultra_b2_256k;
     ultra_ctx.max_context = 524288U;

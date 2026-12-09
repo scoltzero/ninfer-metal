@@ -600,6 +600,31 @@ public:
   MetalIcbProfileStats stats;
 };
 
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+struct Metal4AsyncFeedbackState {
+  dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+  NSError *error = nil;
+  CFTimeInterval gpu_start = 0.0;
+  CFTimeInterval gpu_end = 0.0;
+};
+
+struct Metal4PendingCommit {
+  id allocator = nil;
+  std::shared_ptr<Metal4AsyncFeedbackState> fb_state;
+  std::uint64_t event_value = 0;
+  std::chrono::steady_clock::time_point start{};
+  double commit_s = 0.0;
+};
+
+struct Metal4BatchCommit {
+  Metal4PendingCommit commit{};
+  id residency_set = nil;
+  std::uint64_t argument_tables_created = 0;
+  std::uint64_t argument_table_allocations = 0;
+  std::uint64_t argument_table_pool_hits = 0;
+};
+#endif
+
 class MetalContext::Impl {
 public:
   using ResourceBindingMap =
@@ -613,6 +638,17 @@ public:
       std::span<const MetalBufferBinding> bindings,
       const MetalBuffer *parameter_buffer, std::string_view context_prefix,
       bool check_parameter_alignment);
+
+  static std::uint64_t prepare_batch_invocations(
+      RegistryState &state, std::span<const MetalCommandInvocation> invocations,
+      std::vector<ResourceBindingMap> &invocation_resources,
+      std::vector<std::unique_lock<std::mutex>> &parameter_locks);
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+  static Metal4BatchCommit submit_metal4_batch_async_raw(
+      RegistryState &state, std::span<const MetalCommandInvocation> invocations,
+      const std::vector<ResourceBindingMap> &invocation_resources);
+#endif
 
   std::shared_ptr<RegistryState> state;
 };
@@ -1723,13 +1759,6 @@ double host_clock_s() noexcept {
 }
 
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-struct Metal4AsyncFeedbackState {
-  dispatch_semaphore_t completed = dispatch_semaphore_create(0);
-  NSError *error = nil;
-  CFTimeInterval gpu_start = 0.0;
-  CFTimeInterval gpu_end = 0.0;
-};
-
 API_AVAILABLE(macos(26.0))
 id<MTL4CommandAllocator> acquire_metal4_allocator(RegistryState &state) {
   id<MTL4CommandAllocator> allocator = nil;
@@ -1761,16 +1790,14 @@ void release_metal4_allocator(RegistryState &state,
 
 template <typename EncodeFn>
 API_AVAILABLE(macos(26.0))
-SubmittedWorkResult submit_metal4_work(
+Metal4PendingCommit submit_metal4_work_async_raw(
     RegistryState &state, NSString *label,
     std::span<const id<MTLResidencySet>> residency_sets,
-    bool signal_shared_event, bool record_failure_on_alloc_or_timeout,
-    bool record_failure_on_error, std::string_view alloc_error_msg,
-    std::string_view timeout_error_msg, std::string_view exec_error_prefix,
-    EncodeFn &&encode_fn) {
+    bool signal_shared_event, bool record_failure_on_alloc,
+    std::string_view alloc_error_msg, EncodeFn &&encode_fn) {
   id<MTL4CommandAllocator> allocator = acquire_metal4_allocator(state);
   if (allocator == nil) {
-    if (record_failure_on_alloc_or_timeout) {
+    if (record_failure_on_alloc) {
       std::scoped_lock lock(state.mutex);
       ++state.stats.submission_failures;
     }
@@ -1788,7 +1815,7 @@ SubmittedWorkResult submit_metal4_work(
 
   id<MTL4CommandBuffer> command_buffer = [state.device newCommandBuffer];
   if (command_buffer == nil) {
-    if (record_failure_on_alloc_or_timeout) {
+    if (record_failure_on_alloc) {
       std::scoped_lock lock(state.mutex);
       ++state.stats.submission_failures;
     }
@@ -1823,11 +1850,23 @@ SubmittedWorkResult submit_metal4_work(
   if (signal_shared_event) {
     [state.metal4_queue signalEvent:state.shared_event value:event_value];
   }
+  return {.allocator = allocator,
+          .fb_state = std::move(fb_state),
+          .event_value = event_value,
+          .start = start,
+          .commit_s = commit_s};
+}
+
+API_AVAILABLE(macos(26.0))
+SubmittedWorkResult wait_metal4_commit(
+    RegistryState &state, const Metal4PendingCommit &commit,
+    bool record_failure_on_timeout, bool record_failure_on_error,
+    std::string_view timeout_error_msg, std::string_view exec_error_prefix) {
   if (dispatch_semaphore_wait(
-          fb_state->completed,
+          commit.fb_state->completed,
           dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0) {
     // Do not reset/release an uncompleted GPU allocator on timeout!
-    if (record_failure_on_alloc_or_timeout) {
+    if (record_failure_on_timeout) {
       std::scoped_lock lock(state.mutex);
       ++state.stats.submission_failures;
     }
@@ -1835,28 +1874,49 @@ SubmittedWorkResult submit_metal4_work(
   }
   const double wake_s = host_clock_s();
   const auto wall_ms = std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - start)
+                           std::chrono::steady_clock::now() - commit.start)
                            .count();
-  release_metal4_allocator(state, allocator);
-  if (fb_state->error != nil) {
+  release_metal4_allocator(state, (id<MTL4CommandAllocator>)commit.allocator);
+  if (commit.fb_state->error != nil) {
     if (record_failure_on_error) {
       std::scoped_lock lock(state.mutex);
       ++state.stats.submission_failures;
     }
-    throw std::runtime_error(std::string(exec_error_prefix) +
-                             ns_string([fb_state->error localizedDescription]));
+    throw std::runtime_error(
+        std::string(exec_error_prefix) +
+        ns_string([commit.fb_state->error localizedDescription]));
   }
-  const double gpu_ms = fb_state->gpu_end > fb_state->gpu_start
-                            ? (fb_state->gpu_end - fb_state->gpu_start) * 1000.0
-                            : 0.0;
+  const double gpu_ms =
+      commit.fb_state->gpu_end > commit.fb_state->gpu_start
+          ? (commit.fb_state->gpu_end - commit.fb_state->gpu_start) * 1000.0
+          : 0.0;
   return {.timing = {.wall_ms = wall_ms,
                      .gpu_ms = gpu_ms,
-                     .host_commit_s = commit_s,
-                     .gpu_start_s = fb_state->gpu_start,
-                     .gpu_end_s = fb_state->gpu_end,
+                     .host_commit_s = commit.commit_s,
+                     .gpu_start_s = commit.fb_state->gpu_start,
+                     .gpu_end_s = commit.fb_state->gpu_end,
                      .host_wake_s = wake_s},
-          .event_value = event_value};
+          .event_value = commit.event_value};
 }
+
+template <typename EncodeFn>
+API_AVAILABLE(macos(26.0))
+SubmittedWorkResult submit_metal4_work(
+    RegistryState &state, NSString *label,
+    std::span<const id<MTLResidencySet>> residency_sets,
+    bool signal_shared_event, bool record_failure_on_alloc_or_timeout,
+    bool record_failure_on_error, std::string_view alloc_error_msg,
+    std::string_view timeout_error_msg, std::string_view exec_error_prefix,
+    EncodeFn &&encode_fn) {
+  const auto commit = submit_metal4_work_async_raw(
+      state, label, residency_sets, signal_shared_event,
+      record_failure_on_alloc_or_timeout, alloc_error_msg,
+      std::forward<EncodeFn>(encode_fn));
+  return wait_metal4_commit(state, commit, record_failure_on_alloc_or_timeout,
+                            record_failure_on_error, timeout_error_msg,
+                            exec_error_prefix);
+}
+
 #endif
 
 template <typename EncodeFn>
@@ -1916,6 +1976,273 @@ SubmittedWorkResult submit_classic_work(
 
 } // namespace
 
+std::uint64_t MetalContext::Impl::prepare_batch_invocations(
+    RegistryState &state, std::span<const MetalCommandInvocation> invocations,
+    std::vector<ResourceBindingMap> &invocation_resources,
+    std::vector<std::unique_lock<std::mutex>> &parameter_locks) {
+  if (invocations.empty()) {
+    throw std::invalid_argument("Metal command batch is empty");
+  }
+  invocation_resources.clear();
+  invocation_resources.reserve(invocations.size());
+  std::set<const MetalParameterTable::Impl *> locked_parameter_tables;
+  parameter_locks.clear();
+  parameter_locks.reserve(invocations.size());
+  std::uint64_t total_dispatches = 0;
+  for (const auto &invocation : invocations) {
+    if (invocation.plan == nullptr || invocation.plan->impl_ == nullptr ||
+        invocation.plan->impl_->owner.get() != &state) {
+      throw std::invalid_argument(
+          "Metal command batch plan belongs to another context");
+    }
+    const auto requires_parameters =
+        std::ranges::any_of(invocation.plan->impl_->descriptor.dispatches,
+                            [](const MetalDispatchDescriptor &dispatch) {
+                              return !dispatch.dynamic_arguments.empty();
+                            });
+    if (requires_parameters &&
+        (invocation.parameters == nullptr ||
+         invocation.parameters->impl_ == nullptr ||
+         invocation.parameters->impl_->owner.get() != &state)) {
+      throw std::invalid_argument(
+          "Metal command batch parameter table is missing or foreign");
+    }
+    if (requires_parameters &&
+        locked_parameter_tables.insert(invocation.parameters->impl_.get())
+            .second) {
+      parameter_locks.emplace_back(invocation.parameters->impl_->mutex);
+    }
+    auto resources = validate_dispatch_bindings(
+        *state.ledger, *invocation.plan->impl_, invocation.bindings,
+        requires_parameters ? &invocation.parameters->impl_->buffer : nullptr,
+        "Metal batch", true);
+    total_dispatches += invocation.plan->impl_->descriptor.dispatches.size();
+    invocation_resources.push_back(std::move(resources));
+  }
+  return total_dispatches;
+}
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+Metal4BatchCommit MetalContext::Impl::submit_metal4_batch_async_raw(
+    RegistryState &state, std::span<const MetalCommandInvocation> invocations,
+    const std::vector<ResourceBindingMap> &invocation_resources) {
+  if (@available(macOS 26.0, *)) {
+    std::unordered_set<const void *> seen_allocations;
+    std::vector<id<MTLAllocation>> unique_allocations;
+    seen_allocations.reserve(invocations.size() * 64 + 64);
+    unique_allocations.reserve(invocations.size() * 64 + 64);
+    const auto add_unique = [&](id<MTLAllocation> allocation) {
+      if (allocation != nil &&
+          seen_allocations.insert((__bridge const void *)allocation).second) {
+        unique_allocations.push_back(allocation);
+      }
+    };
+    add_unique(state.metal4_zero_binding);
+    for (std::size_t invocation_index = 0;
+         invocation_index < invocations.size(); ++invocation_index) {
+      const auto &invocation = invocations[invocation_index];
+      const auto &resources = invocation_resources[invocation_index];
+      for (std::size_t dispatch_index = 0;
+           dispatch_index <
+           invocation.plan->impl_->descriptor.dispatches.size();
+           ++dispatch_index) {
+        const auto &dispatch =
+            invocation.plan->impl_->descriptor.dispatches[dispatch_index];
+        const auto &pipeline =
+            invocation.plan->impl_->pipelines[dispatch_index];
+        if (pipeline->metal4_pipeline == nil ||
+            !pipeline->info.metal4_pipeline_enabled) {
+          throw std::runtime_error(
+              "Metal 4 batch references a non-Metal-4 pipeline");
+        }
+        add_unique(pipeline->metal4_pipeline);
+        for (const auto &resource : dispatch.resources) {
+          add_unique(resources.at(resource.resource_slot)->buffer->impl_->buffer);
+        }
+        if (dispatch.kind == MetalDispatchKind::threadgroups_indirect) {
+          add_unique(resources.at(dispatch.indirect_grid_resource_slot)
+                         ->buffer->impl_->buffer);
+        }
+        for (const auto &argument :
+             invocation.plan->impl_->stable_arguments[dispatch_index]) {
+          add_unique(argument.buffer.impl_->buffer);
+        }
+        if (!dispatch.dynamic_arguments.empty()) {
+          add_unique(invocation.parameters->impl_->buffer.impl_->buffer);
+        }
+      }
+    }
+    MTLResidencySetDescriptor *residency_descriptor =
+        [[MTLResidencySetDescriptor alloc] init];
+    residency_descriptor.label = @"omlx_m5.execute_batch.residency";
+    residency_descriptor.initialCapacity = unique_allocations.size();
+    NSError *residency_error = nil;
+    id<MTLResidencySet> residency_set =
+        [state.device newResidencySetWithDescriptor:residency_descriptor
+                                              error:&residency_error];
+    if (residency_set == nil) {
+      std::scoped_lock lock(state.mutex);
+      ++state.stats.submission_failures;
+      throw std::runtime_error(
+          "Metal 4 batch residency creation failed: " +
+          ns_string([residency_error localizedDescription]));
+    }
+    if (!unique_allocations.empty()) {
+      [residency_set addAllocations:unique_allocations.data()
+                              count:unique_allocations.size()];
+    }
+    [residency_set commit];
+
+    Metal4BatchCommit out{};
+    out.residency_set = residency_set;
+    NSString *cb_label = to_ns_string(
+        invocations.size() == 1
+            ? invocations.front().plan->impl_->descriptor.key + ".metal4"
+            : "omlx_m5.metal4.command_batch." +
+                  std::to_string(invocations.size()));
+    const id<MTLResidencySet> residency_arr[] = {residency_set};
+    out.commit = submit_metal4_work_async_raw(
+        state, cb_label, std::span(residency_arr, 1), true, true,
+        "Metal 4 batch command buffer allocation failed",
+        [&](id<MTL4CommandBuffer> command_buffer) {
+          id<MTL4ComputeCommandEncoder> encoder =
+              [command_buffer computeCommandEncoder];
+          if (encoder == nil) {
+            std::scoped_lock lock(state.mutex);
+            ++state.stats.submission_failures;
+            throw std::runtime_error(
+                "Metal 4 batch compute encoder allocation failed");
+          }
+          const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
+          [encoder barrierAfterQueueStages:queue_stages
+                              beforeStages:queue_stages
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+          bool first_dispatch = true;
+          for (std::size_t invocation_index = 0;
+               invocation_index < invocations.size(); ++invocation_index) {
+            const auto &invocation = invocations[invocation_index];
+            const auto &resources = invocation_resources[invocation_index];
+            for (std::size_t dispatch_index = 0;
+                 dispatch_index <
+                 invocation.plan->impl_->descriptor.dispatches.size();
+                 ++dispatch_index) {
+              const auto &dispatch =
+                  invocation.plan->impl_->descriptor.dispatches[dispatch_index];
+              const auto &pipeline =
+                  invocation.plan->impl_->pipelines[dispatch_index];
+              if (!first_dispatch &&
+                  (dispatch_index == 0 || dispatch.barrier_before)) {
+                [encoder barrierAfterEncoderStages:MTLStageDispatch
+                               beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+              }
+              first_dispatch = false;
+
+              const NSUInteger max_buffer_bind_count =
+                  pipeline->max_buffer_bind_count;
+              const NSUInteger pool_slot =
+                  std::max<NSUInteger>(1, max_buffer_bind_count);
+              if (pool_slot >= state.metal4_argument_table_pool.size()) {
+                throw std::invalid_argument(
+                    "Metal 4 argument table bind count exceeds hardware limit");
+              }
+              id<MTL4ArgumentTable> argument_table =
+                  (id<MTL4ArgumentTable>)
+                      state.metal4_argument_table_pool[pool_slot];
+              if (argument_table == nil) {
+                MTL4ArgumentTableDescriptor *argument_descriptor =
+                    [[MTL4ArgumentTableDescriptor alloc] init];
+                argument_descriptor.label =
+                    to_ns_string("omlx_m5.argument_table.pool.b" +
+                                 std::to_string(pool_slot));
+                argument_descriptor.maxBufferBindCount = pool_slot;
+                argument_descriptor.initializeBindings = YES;
+                NSError *argument_error = nil;
+                argument_table = [state.device
+                    newArgumentTableWithDescriptor:argument_descriptor
+                                             error:&argument_error];
+                if (argument_table == nil) {
+                  throw std::runtime_error(
+                      "Metal 4 argument table creation failed: " +
+                      ns_string([argument_error localizedDescription]));
+                }
+                state.metal4_argument_table_pool[pool_slot] = argument_table;
+                ++out.argument_table_allocations;
+              } else {
+                ++out.argument_table_pool_hits;
+              }
+              ++out.argument_tables_created;
+              for (NSUInteger argument_index = 0;
+                   argument_index < max_buffer_bind_count; ++argument_index) {
+                [argument_table setAddress:state.metal4_zero_binding.gpuAddress
+                                   atIndex:argument_index];
+              }
+              for (const auto &resource : dispatch.resources) {
+                const auto *selected = resources.at(resource.resource_slot);
+                const auto address = checked_add(
+                    selected->buffer->impl_->buffer.gpuAddress, selected->offset,
+                    "Metal 4 buffer GPU address");
+                [argument_table setAddress:address
+                                   atIndex:resource.argument_index];
+              }
+              for (const auto &argument :
+                   invocation.plan->impl_->stable_arguments[dispatch_index]) {
+                [argument_table
+                    setAddress:argument.buffer.impl_->buffer.gpuAddress
+                       atIndex:argument.argument_index];
+              }
+              for (const auto &argument : dispatch.dynamic_arguments) {
+                const auto address = checked_add(
+                    invocation.parameters->impl_->buffer.impl_->buffer
+                        .gpuAddress,
+                    argument.parameter_offset,
+                    "Metal 4 parameter GPU address");
+                [argument_table setAddress:address
+                                   atIndex:argument.argument_index];
+              }
+              [encoder setComputePipelineState:pipeline->metal4_pipeline];
+              [encoder setArgumentTable:argument_table];
+              if (dispatch.kind == MetalDispatchKind::threads) {
+                [encoder dispatchThreads:make_mtl_size(dispatch.grid,
+                                                       "dispatch grid")
+                    threadsPerThreadgroup:make_mtl_size(
+                                              dispatch.threads_per_threadgroup,
+                                              "threads per threadgroup")];
+              } else if (dispatch.kind ==
+                         MetalDispatchKind::threadgroups_indirect) {
+                const auto *ind =
+                    resources.at(dispatch.indirect_grid_resource_slot);
+                const auto ind_addr = checked_add(
+                    checked_add(ind->buffer->impl_->buffer.gpuAddress,
+                                ind->offset,
+                                "Metal 4 indirect buffer GPU address"),
+                    dispatch.indirect_grid_offset,
+                    "Metal 4 indirect grid offset");
+                [encoder dispatchThreadgroupsWithIndirectBuffer:ind_addr
+                    threadsPerThreadgroup:make_mtl_size(
+                                              dispatch.threads_per_threadgroup,
+                                              "threads per threadgroup")];
+              } else {
+                [encoder
+                     dispatchThreadgroups:make_mtl_size(dispatch.grid,
+                                                        "dispatch grid")
+                    threadsPerThreadgroup:make_mtl_size(
+                                              dispatch.threads_per_threadgroup,
+                                              "threads per threadgroup")];
+              }
+            }
+          }
+          [encoder barrierAfterStages:queue_stages
+                    beforeQueueStages:queue_stages
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+          [encoder endEncoding];
+        });
+    return out;
+  }
+  throw std::runtime_error("Metal 4 batch submission requires macOS 26+");
+}
+#endif
+
 MetalSubmission
 MetalContext::execute(const MetalCommandPlan &plan,
                       std::span<const MetalBufferBinding> bindings,
@@ -1930,282 +2257,33 @@ MetalContext::execute(const MetalCommandPlan &plan,
 
 MetalSubmission MetalContext::execute_batch(
     std::span<const MetalCommandInvocation> invocations) const {
-  if (invocations.empty()) {
-    throw std::invalid_argument("Metal command batch is empty");
-  }
-  std::vector<Impl::ResourceBindingMap> invocation_resources;
-  invocation_resources.reserve(invocations.size());
-  std::set<const MetalParameterTable::Impl *> locked_parameter_tables;
-  std::vector<std::unique_lock<std::mutex>> parameter_locks;
-  parameter_locks.reserve(invocations.size());
-  std::uint64_t total_dispatches = 0;
-  for (const auto &invocation : invocations) {
-    if (invocation.plan == nullptr || invocation.plan->impl_ == nullptr ||
-        invocation.plan->impl_->owner.get() != impl_->state.get()) {
-      throw std::invalid_argument(
-          "Metal command batch plan belongs to another context");
-    }
-    const auto requires_parameters =
-        std::ranges::any_of(invocation.plan->impl_->descriptor.dispatches,
-                            [](const MetalDispatchDescriptor &dispatch) {
-                              return !dispatch.dynamic_arguments.empty();
-                            });
-    if (requires_parameters &&
-        (invocation.parameters == nullptr ||
-         invocation.parameters->impl_ == nullptr ||
-         invocation.parameters->impl_->owner.get() != impl_->state.get())) {
-      throw std::invalid_argument(
-          "Metal command batch parameter table is missing or foreign");
-    }
-    if (requires_parameters &&
-        locked_parameter_tables.insert(invocation.parameters->impl_.get())
-            .second) {
-      parameter_locks.emplace_back(invocation.parameters->impl_->mutex);
-    }
-    auto resources = Impl::validate_dispatch_bindings(
-        *impl_->state->ledger, *invocation.plan->impl_, invocation.bindings,
-        requires_parameters ? &invocation.parameters->impl_->buffer : nullptr,
-        "Metal batch", true);
-    total_dispatches += invocation.plan->impl_->descriptor.dispatches.size();
-    invocation_resources.push_back(std::move(resources));
-  }
-
   auto &state = *impl_->state;
+  std::vector<Impl::ResourceBindingMap> invocation_resources;
+  std::vector<std::unique_lock<std::mutex>> parameter_locks;
+  const std::uint64_t total_dispatches = Impl::prepare_batch_invocations(
+      state, invocations, invocation_resources, parameter_locks);
+
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
   if (state.capabilities.profile.metal4_direct_eligible) {
     if (@available(macOS 26.0, *)) {
       std::scoped_lock submission_lock(state.submission_mutex);
       @autoreleasepool {
-        std::unordered_set<const void *> seen_allocations;
-        std::vector<id<MTLAllocation>> unique_allocations;
-        seen_allocations.reserve(invocations.size() * 64 + 64);
-        unique_allocations.reserve(invocations.size() * 64 + 64);
-        const auto add_unique = [&](id<MTLAllocation> allocation) {
-          if (allocation != nil &&
-              seen_allocations.insert((__bridge const void *)allocation)
-                  .second) {
-            unique_allocations.push_back(allocation);
-          }
-        };
-        add_unique(state.metal4_zero_binding);
-        for (std::size_t invocation_index = 0;
-             invocation_index < invocations.size(); ++invocation_index) {
-          const auto &invocation = invocations[invocation_index];
-          const auto &resources = invocation_resources[invocation_index];
-          for (std::size_t dispatch_index = 0;
-               dispatch_index <
-               invocation.plan->impl_->descriptor.dispatches.size();
-               ++dispatch_index) {
-            const auto &dispatch =
-                invocation.plan->impl_->descriptor.dispatches[dispatch_index];
-            const auto &pipeline =
-                invocation.plan->impl_->pipelines[dispatch_index];
-            if (pipeline->metal4_pipeline == nil ||
-                !pipeline->info.metal4_pipeline_enabled) {
-              throw std::runtime_error(
-                  "Metal 4 batch references a non-Metal-4 pipeline");
-            }
-            add_unique(pipeline->metal4_pipeline);
-            for (const auto &resource : dispatch.resources) {
-              add_unique(resources.at(resource.resource_slot)
-                             ->buffer->impl_->buffer);
-            }
-            if (dispatch.kind == MetalDispatchKind::threadgroups_indirect) {
-              add_unique(resources.at(dispatch.indirect_grid_resource_slot)
-                             ->buffer->impl_->buffer);
-            }
-            for (const auto &argument :
-                 invocation.plan->impl_->stable_arguments[dispatch_index]) {
-              add_unique(argument.buffer.impl_->buffer);
-            }
-            if (!dispatch.dynamic_arguments.empty()) {
-              add_unique(
-                  invocation.parameters->impl_->buffer.impl_->buffer);
-            }
-          }
-        }
-        MTLResidencySetDescriptor *residency_descriptor =
-            [[MTLResidencySetDescriptor alloc] init];
-        residency_descriptor.label = @"omlx_m5.execute_batch.residency";
-        residency_descriptor.initialCapacity = unique_allocations.size();
-        NSError *residency_error = nil;
-        id<MTLResidencySet> residency_set =
-            [state.device newResidencySetWithDescriptor:residency_descriptor
-                                                  error:&residency_error];
-        if (residency_set == nil) {
-          std::scoped_lock lock(state.mutex);
-          ++state.stats.submission_failures;
-          throw std::runtime_error(
-              "Metal 4 batch residency creation failed: " +
-              ns_string([residency_error localizedDescription]));
-        }
-        if (!unique_allocations.empty()) {
-          [residency_set addAllocations:unique_allocations.data()
-                                  count:unique_allocations.size()];
-        }
-        [residency_set commit];
-
-        std::uint64_t argument_tables_created = 0;
-        std::uint64_t argument_table_allocations = 0;
-        std::uint64_t argument_table_pool_hits = 0;
-        NSString *cb_label = to_ns_string(
-            invocations.size() == 1
-                ? invocations.front().plan->impl_->descriptor.key + ".metal4"
-                : "omlx_m5.metal4.command_batch." +
-                      std::to_string(invocations.size()));
-        const id<MTLResidencySet> residency_arr[] = {residency_set};
-        const auto submitted = submit_metal4_work(
-            state, cb_label, std::span(residency_arr, 1), true, true, true,
-            "Metal 4 batch command buffer allocation failed",
-            "Metal 4 command batch timed out", "Metal 4 command batch failed: ",
-            [&](id<MTL4CommandBuffer> command_buffer) {
-              id<MTL4ComputeCommandEncoder> encoder =
-                  [command_buffer computeCommandEncoder];
-              if (encoder == nil) {
-                std::scoped_lock lock(state.mutex);
-                ++state.stats.submission_failures;
-                throw std::runtime_error(
-                    "Metal 4 batch compute encoder allocation failed");
-              }
-              const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
-              [encoder barrierAfterQueueStages:queue_stages
-                                  beforeStages:queue_stages
-                             visibilityOptions:MTL4VisibilityOptionDevice];
-              bool first_dispatch = true;
-              for (std::size_t invocation_index = 0;
-                   invocation_index < invocations.size(); ++invocation_index) {
-                const auto &invocation = invocations[invocation_index];
-                const auto &resources = invocation_resources[invocation_index];
-                for (std::size_t dispatch_index = 0;
-                     dispatch_index <
-                     invocation.plan->impl_->descriptor.dispatches.size();
-                     ++dispatch_index) {
-                  const auto &dispatch =
-                      invocation.plan->impl_->descriptor
-                          .dispatches[dispatch_index];
-                  const auto &pipeline =
-                      invocation.plan->impl_->pipelines[dispatch_index];
-                  if (!first_dispatch &&
-                      (dispatch_index == 0 || dispatch.barrier_before)) {
-                    [encoder barrierAfterEncoderStages:MTLStageDispatch
-                                   beforeEncoderStages:MTLStageDispatch
-                                     visibilityOptions:
-                                         MTL4VisibilityOptionDevice];
-                  }
-                  first_dispatch = false;
-
-                  const NSUInteger max_buffer_bind_count =
-                      pipeline->max_buffer_bind_count;
-                  const NSUInteger pool_slot =
-                      std::max<NSUInteger>(1, max_buffer_bind_count);
-                  if (pool_slot >= state.metal4_argument_table_pool.size()) {
-                    throw std::invalid_argument(
-                        "Metal 4 argument table bind count exceeds hardware limit");
-                  }
-                  id<MTL4ArgumentTable> argument_table =
-                      (id<MTL4ArgumentTable>)
-                          state.metal4_argument_table_pool[pool_slot];
-                  if (argument_table == nil) {
-                    MTL4ArgumentTableDescriptor *argument_descriptor =
-                        [[MTL4ArgumentTableDescriptor alloc] init];
-                    argument_descriptor.label =
-                        to_ns_string("omlx_m5.argument_table.pool.b" +
-                                     std::to_string(pool_slot));
-                    argument_descriptor.maxBufferBindCount = pool_slot;
-                    argument_descriptor.initializeBindings = YES;
-                    NSError *argument_error = nil;
-                    argument_table = [state.device
-                        newArgumentTableWithDescriptor:argument_descriptor
-                                                 error:&argument_error];
-                    if (argument_table == nil) {
-                      throw std::runtime_error(
-                          "Metal 4 argument table creation failed: " +
-                          ns_string([argument_error localizedDescription]));
-                    }
-                    state.metal4_argument_table_pool[pool_slot] =
-                        argument_table;
-                    ++argument_table_allocations;
-                  } else {
-                    ++argument_table_pool_hits;
-                  }
-                  ++argument_tables_created;
-                  for (NSUInteger argument_index = 0;
-                       argument_index < max_buffer_bind_count;
-                       ++argument_index) {
-                    [argument_table
-                        setAddress:state.metal4_zero_binding.gpuAddress
-                           atIndex:argument_index];
-                  }
-                  for (const auto &resource : dispatch.resources) {
-                    const auto *selected = resources.at(resource.resource_slot);
-                    const auto address = checked_add(
-                        selected->buffer->impl_->buffer.gpuAddress,
-                        selected->offset, "Metal 4 buffer GPU address");
-                    [argument_table setAddress:address
-                                       atIndex:resource.argument_index];
-                  }
-                  for (const auto &argument :
-                       invocation.plan->impl_->stable_arguments[dispatch_index]) {
-                    [argument_table
-                        setAddress:argument.buffer.impl_->buffer.gpuAddress
-                           atIndex:argument.argument_index];
-                  }
-                  for (const auto &argument : dispatch.dynamic_arguments) {
-                    const auto address = checked_add(
-                        invocation.parameters->impl_->buffer.impl_->buffer
-                            .gpuAddress,
-                        argument.parameter_offset,
-                        "Metal 4 parameter GPU address");
-                    [argument_table setAddress:address
-                                       atIndex:argument.argument_index];
-                  }
-                  [encoder setComputePipelineState:pipeline->metal4_pipeline];
-                  [encoder setArgumentTable:argument_table];
-                  if (dispatch.kind == MetalDispatchKind::threads) {
-                    [encoder dispatchThreads:make_mtl_size(dispatch.grid,
-                                                           "dispatch grid")
-                        threadsPerThreadgroup:make_mtl_size(
-                                                  dispatch.threads_per_threadgroup,
-                                                  "threads per threadgroup")];
-                  } else if (dispatch.kind ==
-                             MetalDispatchKind::threadgroups_indirect) {
-                    const auto *ind =
-                        resources.at(dispatch.indirect_grid_resource_slot);
-                    const auto ind_addr = checked_add(
-                        checked_add(ind->buffer->impl_->buffer.gpuAddress,
-                                    ind->offset,
-                                    "Metal 4 indirect buffer GPU address"),
-                        dispatch.indirect_grid_offset,
-                        "Metal 4 indirect grid offset");
-                    [encoder dispatchThreadgroupsWithIndirectBuffer:ind_addr
-                        threadsPerThreadgroup:make_mtl_size(
-                                                  dispatch.threads_per_threadgroup,
-                                                  "threads per threadgroup")];
-                  } else {
-                    [encoder
-                         dispatchThreadgroups:make_mtl_size(dispatch.grid,
-                                                            "dispatch grid")
-                        threadsPerThreadgroup:make_mtl_size(
-                                                  dispatch.threads_per_threadgroup,
-                                                  "threads per threadgroup")];
-                  }
-                }
-              }
-              [encoder barrierAfterStages:queue_stages
-                        beforeQueueStages:queue_stages
-                        visibilityOptions:MTL4VisibilityOptionDevice];
-              [encoder endEncoding];
-            });
+        const auto batch = Impl::submit_metal4_batch_async_raw(
+            state, invocations, invocation_resources);
+        const auto submitted = wait_metal4_commit(
+            state, batch.commit, true, true, "Metal 4 command batch timed out",
+            "Metal 4 command batch failed: ");
         {
           std::scoped_lock lock(state.mutex);
           ++state.stats.command_buffers_submitted;
           ++state.stats.metal4_command_buffers_submitted;
           state.stats.dispatches_submitted += total_dispatches;
-          state.stats.metal4_argument_tables_created += argument_tables_created;
+          state.stats.metal4_argument_tables_created +=
+              batch.argument_tables_created;
           state.stats.metal4_argument_table_allocations +=
-              argument_table_allocations;
+              batch.argument_table_allocations;
           state.stats.metal4_argument_table_pool_hits +=
-              argument_table_pool_hits;
+              batch.argument_table_pool_hits;
           state.stats.last_shared_event_value =
               std::max(state.stats.last_shared_event_value,
                        submitted.event_value);
@@ -2538,6 +2616,11 @@ struct MetalPendingSubmission::Impl {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
   std::shared_ptr<Metal4AsyncFeedbackState> metal4_fb;
 #endif
+  id<MTLResidencySet> residency_set = nil;
+  bool record_failure_on_alloc_or_timeout = false;
+  bool record_failure_on_error = false;
+  bool completed_sync = false;
+  MetalSubmission sync_submission{};
   bool consumed = false;
 
   ~Impl() {
@@ -2551,6 +2634,7 @@ struct MetalPendingSubmission::Impl {
                 metal4_fb->completed,
                 dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) == 0) {
           release_metal4_allocator(*owner, metal4_allocator);
+          residency_set = nil;
         }
       }
       return;
@@ -2715,6 +2799,9 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
   }
   auto p = std::move(pending.impl_);
   p->consumed = true;
+  if (p->completed_sync) {
+    return p->sync_submission;
+  }
   auto &state = *impl_->state;
   GpuTiming timing;
 
@@ -2724,16 +2811,30 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
       if (dispatch_semaphore_wait(
               p->metal4_fb->completed,
               dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0) {
-        throw std::runtime_error("Metal 4 async ICB profile replay timed out");
+        if (p->record_failure_on_alloc_or_timeout) {
+          std::scoped_lock lock(state.mutex);
+          ++state.stats.submission_failures;
+        }
+        throw std::runtime_error(
+            p->profile != nullptr
+                ? "Metal 4 async ICB profile replay timed out"
+                : "Metal 4 async command batch timed out");
       }
       const double wake_s = host_clock_s();
       const auto wall_ms = std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - p->start)
                                .count();
       release_metal4_allocator(state, p->metal4_allocator);
+      p->residency_set = nil;
       if (p->metal4_fb->error != nil) {
+        if (p->record_failure_on_error) {
+          std::scoped_lock lock(state.mutex);
+          ++state.stats.submission_failures;
+        }
         throw std::runtime_error(
-            "Metal 4 async ICB profile replay failed: " +
+            std::string(p->profile != nullptr
+                            ? "Metal 4 async ICB profile replay failed: "
+                            : "Metal 4 async command batch failed: ") +
             ns_string([p->metal4_fb->error localizedDescription]));
       }
       const double gpu_ms =
@@ -2785,15 +2886,67 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
       ++state.stats.metal4_command_buffers_submitted;
     } else {
       ++state.stats.classic_command_buffers_submitted;
+    }
+    if (p->event_value != 0) {
       state.stats.last_shared_event_value =
           std::max(state.stats.last_shared_event_value, p->event_value);
     }
     state.stats.dispatches_submitted += p->dispatch_count;
-    ++state.stats.icb_profile_replays;
+    if (p->profile != nullptr) {
+      ++state.stats.icb_profile_replays;
+    }
   }
   return {.timing = timing,
           .shared_event_value = p->event_value,
           .dispatch_count = p->dispatch_count};
+}
+
+MetalPendingSubmission MetalContext::execute_batch_async(
+    std::span<const MetalCommandInvocation> invocations) const {
+  auto &state = *impl_->state;
+  std::vector<Impl::ResourceBindingMap> invocation_resources;
+  std::vector<std::unique_lock<std::mutex>> parameter_locks;
+  const std::uint64_t total_dispatches = Impl::prepare_batch_invocations(
+      state, invocations, invocation_resources, parameter_locks);
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+  if (state.capabilities.profile.metal4_direct_eligible) {
+    if (@available(macOS 26.0, *)) {
+      std::scoped_lock submission_lock(state.submission_mutex);
+      @autoreleasepool {
+        const auto batch = Impl::submit_metal4_batch_async_raw(
+            state, invocations, invocation_resources);
+        {
+          std::scoped_lock lock(state.mutex);
+          state.stats.metal4_argument_tables_created +=
+              batch.argument_tables_created;
+          state.stats.metal4_argument_table_allocations +=
+              batch.argument_table_allocations;
+          state.stats.metal4_argument_table_pool_hits +=
+              batch.argument_table_pool_hits;
+        }
+        auto pending = std::make_unique<MetalPendingSubmission::Impl>();
+        pending->owner = impl_->state;
+        pending->metal4_outer = true;
+        pending->metal4_allocator = batch.commit.allocator;
+        pending->metal4_fb = batch.commit.fb_state;
+        pending->residency_set = batch.residency_set;
+        pending->event_value = batch.commit.event_value;
+        pending->dispatch_count = total_dispatches;
+        pending->start = batch.commit.start;
+        pending->commit_s = batch.commit.commit_s;
+        pending->record_failure_on_alloc_or_timeout = true;
+        pending->record_failure_on_error = true;
+        return MetalPendingSubmission(std::move(pending));
+      }
+    }
+  }
+#endif
+  auto pending = std::make_unique<MetalPendingSubmission::Impl>();
+  pending->owner = impl_->state;
+  pending->completed_sync = true;
+  pending->sync_submission = execute_batch(invocations);
+  return MetalPendingSubmission(std::move(pending));
 }
 
 MetalSubmission MetalContext::replay_icb(MetalIcbProfile &profile,

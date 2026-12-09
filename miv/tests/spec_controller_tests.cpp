@@ -943,6 +943,140 @@ void test_option_a_gpu_lossless_rejection_verifier(const char *argv0) {
               " expected=" + std::to_string(expected_accept_rate));
 }
 
+void test_qwen38_flash_next_stage4_dflash2_controller() {
+  SpecControllerConfig cfg{
+      .mode = SpecSearchMode::Auto,
+      .max_draft_tokens = 7,
+      .max_slots = 4,
+      .hidden_size = 2560,
+      .num_layers = 48,
+      .full_attn_layers = 12,
+      .num_experts = 512,
+      .experts_per_token = 10,
+      .plain_margin = 1.05,
+      .warmup_rounds = 4,
+      .max_batch_verify_tokens = 64,
+      .gpu_cores = 80,
+      .bandwidth_scale_vs_ultra = 1.0,
+      .is_qwen4_exp = true,
+      .qsa_kv_budget = 2048,
+      .draft_is_q8 = true,
+      .draft_is_dflash2 = true,
+  };
+  AdaptiveSpecController ctrl(cfg);
+
+  // 1. Verify B=1 20K verify_cost_multiplier matches live Stage 5C post-NAX-HC measured M in {1,2,3,4,5,6,8} <= 1.0%
+  const std::array<std::pair<std::uint32_t, double>, 7> measured{{
+      {1U, 1.0000},
+      {2U, 1.3175},
+      {3U, 1.4303},
+      {4U, 1.5895},
+      {5U, 1.7401},
+      {6U, 1.8622},
+      {8U, 2.0988},
+  }};
+  for (const auto &[m, meas] : measured) {
+    const double pred = ctrl.verify_cost_multiplier(m, 1U);
+    require(std::abs(pred - meas) / meas <= 0.01,
+            "Flash-Next Stage 5C verify_cost_multiplier drift >1% at M=" +
+                std::to_string(m));
+  }
+  require(ctrl.verify_cost_multiplier(9U, 2U) >=
+              ctrl.verify_cost_multiplier(8U, 2U),
+          "Multi-slot verify_cost_multiplier must stay monotonic across M=8->9");
+
+  // 2. B=1 T=0.6: warmup at K=5 (M=6), strictly
+  //    K in {3,4,5,7} (never 6), K=5 36-round anti-lock probe, 1% upgrade
+  //    hysteresis out of K=3, and immediate </think> rebound to K=7.
+  ctrl.reset_slot(0U, 0.6F);
+  for (int r = 0; r < 4; ++r) {
+    const auto d = ctrl.select_single_depth(
+        {.slot = 0U, .max_k = 7U, .context_tokens = 16384U, .temperature = 0.6F});
+    require(d.k == 5U && !d.gated,
+            "Flash-Next Stage 5C T=0.6 must warm up at K=5 (M=6)");
+    ctrl.observe_round(0U, d.k, 1U, true, 1.80, 16.9, 0.175);
+  }
+  bool saw_probe = false;
+  for (int r = 0; r < 38; ++r) {
+    const auto d = ctrl.select_single_depth(
+        {.slot = 0U, .max_k = 7U, .context_tokens = 16384U, .temperature = 0.6F});
+    require(d.k == 3U || d.k == 4U || d.k == 5U || d.k == 7U,
+            "Flash-Next B=1 DFlash2 chose invalid bucket K=" +
+                std::to_string(d.k));
+    require(d.k != 6U, "Flash-Next B=1 DFlash2 must never choose K=6");
+    if (d.probe) {
+      require(d.k == 5U, "Flash-Next T>=0.50 anti-lock probe must use K=5");
+      saw_probe = true;
+    }
+    ctrl.observe_round(0U, d.k, 1U, true, 1.80, 16.0, 0.175);
+  }
+  require(saw_probe, "Expected 36-round K=5 anti-lock probe when K < 5");
+  for (int r = 0; r < 24; ++r) {
+    const auto d = ctrl.select_single_depth(
+        {.slot = 0U, .max_k = 7U, .context_tokens = 16384U, .temperature = 0.6F});
+    ctrl.observe_round(0U, d.k, d.k, true, 1.80, 16.0, 0.175);
+  }
+  const auto upgraded = ctrl.select_single_depth(
+      {.slot = 0U, .max_k = 7U, .context_tokens = 16384U, .temperature = 0.6F});
+  require(upgraded.k >= 4U,
+          "Rising acceptance T=0.6 stream must upgrade out of K=3");
+  ctrl.on_thinking_phase_exit(0U, 0.6F);
+  const auto rebound = ctrl.select_single_depth(
+      {.slot = 0U, .max_k = 7U, .context_tokens = 16500U, .temperature = 0.6F});
+  require(rebound.k == 7U && !rebound.gated,
+          "on_thinking_phase_exit() must rebound immediately to K=7");
+
+  // 3. B=1 T=0.2 holds K=7 on high acceptance, enters bounded [2, 8] backoff on
+  //    adversarial S[0] < 0.20, and recovers in 1 round on accepting probe.
+  ctrl.reset_slot(0U, 0.2F);
+  for (int r = 0; r < 8; ++r) {
+    const auto d = ctrl.select_single_depth(
+        {.slot = 0U, .max_k = 7U, .context_tokens = 8192U, .temperature = 0.2F});
+    require(d.k == 7U, "W1 T=0.2 high acceptance must hold K=7");
+    ctrl.observe_round(0U, d.k, 5U, true, 2.15, 20.73, 0.176);
+  }
+  for (int r = 0; r < 24; ++r) {
+    ctrl.observe_round(0U, 7U, 0U, true, 2.15, 20.73, 0.176);
+  }
+  const auto g1 = ctrl.select_single_depth(
+      {.slot = 0U, .max_k = 7U, .context_tokens = 8192U, .temperature = 0.2F});
+  const auto g2 = ctrl.select_single_depth(
+      {.slot = 0U, .max_k = 7U, .context_tokens = 8192U, .temperature = 0.2F});
+  const auto p_adv = ctrl.select_single_depth(
+      {.slot = 0U, .max_k = 7U, .context_tokens = 8192U, .temperature = 0.2F});
+  require(g1.gated && g1.k == 0U && g2.gated && g2.k == 0U &&
+              p_adv.probe && p_adv.k == 7U,
+          "Adversarial S[0]<0.20 must backoff 2 rounds then probe at K=7");
+  ctrl.observe_round(0U, 7U, 2U, true, 2.15, 20.73, 0.176);
+  const auto rec = ctrl.select_single_depth(
+      {.slot = 0U, .max_k = 7U, .context_tokens = 8192U, .temperature = 0.2F});
+  require(!rec.gated && rec.k >= 3U,
+          "Accepting probe must recover out of backoff in 1 round");
+
+  // 4. B=2..4 auto_qwen4_ultra_bounded empirical caps: B=2->3, B=3->4, B=4->3.
+  auto make_q = [](std::size_t n) {
+    std::vector<SpecSlotQuery> qs;
+    for (std::size_t i = 0; i < n; ++i) {
+      qs.push_back({.slot = i, .max_k = 7U, .context_tokens = 4096U, .temperature = 0.2F});
+    }
+    return qs;
+  };
+  for (std::size_t i = 0; i < 4; ++i) ctrl.reset_slot(i, 0.2F);
+  const auto d_b2 = ctrl.select_batch_depths(make_q(2U));
+  const auto d_b3 = ctrl.select_batch_depths(make_q(3U));
+  const auto d_b4 = ctrl.select_batch_depths(make_q(4U));
+  require(d_b2[0].k == 3U && d_b2[1].k == 3U, "B=2 must cap at K=3 (M=8 BM=8)");
+  require(d_b3[0].k == 4U && d_b3[2].k == 4U, "B=3 must cap at K=4 (M=15 BM=16)");
+  require(d_b4[0].k == 3U && d_b4[3].k == 3U, "B=4 must cap at K=3 (M=16 BM=16)");
+
+  // 5. Legacy draft_is_dflash2 == false remains unaffected.
+  SpecControllerConfig legacy_cfg = cfg;
+  legacy_cfg.draft_is_dflash2 = false;
+  AdaptiveSpecController legacy_ctrl(legacy_cfg);
+  require(std::abs(legacy_ctrl.ema_ar_base_ms() - kQwen4ArBaseMs) < 1e-6,
+          "Legacy Flash-Next MTP priors must stay unchanged when draft_is_dflash2=false");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -954,6 +1088,7 @@ int main(int argc, char **argv) {
     test_legacy_non_qwen4_invariants();
     test_qwen4_35b_dflash2_backoff_and_phase_reset();
     test_qwen4_35b_stage5_b1_dynamic_k();
+    test_qwen38_flash_next_stage4_dflash2_controller();
     test_option_a_gpu_lossless_rejection_verifier(argc > 0 ? argv[0] : nullptr);
     std::cout << "{\"passed\":true,\"suite\":\"qwen4_spec_controller\"}\n";
     return 0;

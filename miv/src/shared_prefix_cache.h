@@ -2361,6 +2361,7 @@ public:
     radix_insert_cold(session_key, meta.page_hashes);
     cold_sessions_.push_back(std::move(meta));
 
+    src_prog.drain_uma_checkpoint_sync();
     ensure_archive_worker_started();
     {
       std::scoped_lock lock(archive_mutex_);
@@ -3488,12 +3489,14 @@ private:
         .user_metadata = std::move(user_metadata),
     };
 
+    src_prog.drain_uma_checkpoint_sync();
     if (sync_release) {
       execute_archive_job(job);
       src_prog.release_uma(job.entry.continuation);
       return;
     }
 
+    src_prog.drain_uma_checkpoint_sync();
     ensure_archive_worker_started();
     {
       std::scoped_lock lock(archive_mutex_);

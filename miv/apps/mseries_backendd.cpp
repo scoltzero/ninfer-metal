@@ -1109,7 +1109,7 @@ Json provider_contract() {
         {"ple_residency", "auto"},
         {"sampling_contract", omlx::m5::kDefaultServingSamplingContract},
         {"draft_tokens", 0},
-        {"prefill_linear_mode", "bf16"},
+        {"prefill_linear_mode", "auto"},
         {"prefill_attention_mode", "exact_nax"},
         {"prefill_sparse_minference", false},
         {"prefill_cache_blend", false},
@@ -1177,7 +1177,7 @@ Json provider_contract() {
             {"description",
              "INT8 prefill linear matmul (auto enables W4A8 on MIVFP4/e; "
              "BF16 on oQ4e/MXFP4). Decode remains exact W4A16."},
-            {"default", "bf16"},
+            {"default", "auto"},
             {"reload_required", true}},
            {{"key", "prefill_attention_mode"},
             {"label", "Sage2 Attention"},

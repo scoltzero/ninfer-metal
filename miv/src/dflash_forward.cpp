@@ -682,9 +682,19 @@ public:
         (config.query_heads % config.key_value_heads) == 0U &&
         (config.query_heads / config.key_value_heads) >= 2U) {
       const U32 gqa = config.query_heads / config.key_value_heads;
-      const U32 g_tiles = (gqa + 7U) / 8U;
-      const U32 q_groups = config.key_value_heads * g_tiles * 4U;
-      // Target 3 waves on 80-core M5 Ultra (8 * 30 = 240 TGs across 80 cores)
+      // [MODEL:Qwen3.8-Flash-Next] Use GQA=4 4-token/TG split-KV when gqa == 4
+      // (q_groups = kv_heads * 2 = 16 -> splits=15 -> 240 TGs = exact 3.0x80c),
+      // halving draft KV bandwidth and engaging all 8 SGs 100%.
+      const bool disable_gqa4_t4 = []() noexcept {
+        const char *v = std::getenv("OMLX_M5_DISABLE_DRAFT_ATTN_GQA4_T4");
+        return v != nullptr && std::string_view(v) == "1";
+      }();
+      const bool use_gqa4_t4 = (gqa == 4U) && !disable_gqa4_t4;
+      const U32 g_tiles = use_gqa4_t4 ? 1U : ((gqa + 7U) / 8U);
+      const U32 q_groups =
+          use_gqa4_t4 ? (config.key_value_heads * 2U)
+                      : (config.key_value_heads * g_tiles * 4U);
+      // Target 3 waves on 80-core M5 Ultra (240 TGs across 80 cores)
       // and 2 waves on smaller GPUs.
       const U32 target_waves = (gpu_cores >= 80U) ? 3U : 2U;
       U32 splits = std::clamp<U32>(
@@ -697,6 +707,7 @@ public:
       }
       if (splits > 0U) {
         draft_attn_splits = splits;
+        draft_attn_gqa4_t4 = use_gqa4_t4;
         const U64 total_split_rows =
             mul(8ULL, mul(U64(config.query_heads), U64(draft_attn_splits)));
         const U64 pout_bytes = mul(total_split_rows, 128ULL * 4ULL);
@@ -857,7 +868,8 @@ public:
            (m4_short_routes ? "1" : "0") + ".bf16nax" +
            (bf16_nax_enabled ? "1" : "0") + ".ic" +
            (config.is_causal ? "1" : "0") + ".gas" +
-           std::to_string(draft_attn_splits) + ".tl-" + taps + ".ws" +
+           std::to_string(draft_attn_splits) +
+           (draft_attn_gqa4_t4 ? ".gqa4t4" : "") + ".tl-" + taps + ".ws" +
            hex64(wsig) + ".v4";
   }
   U32 dflash_bf16_nax_split_k(U32 n, U32 k, U32 bk, U32 bn, U32 bm,
@@ -1325,21 +1337,37 @@ public:
     const U32 ring_cap = std::min(max_context, config.sliding_window);
     if (draft_attn_splits > 0U && draft_attn_partial_out.buffer != nullptr &&
         draft_attn_partial_lse.buffer != nullptr) {
-      const U32 gqa = config.query_heads / config.key_value_heads;
-      const U32 g_tiles = (gqa + 7U) / 8U;
-      const U64 q_groups = U64(config.key_value_heads) * U64(g_tiles) * 4ULL;
-      auto &sp = e.emit(
-          "dflash_forward", "omlx_m5_draft_attention_gqa_split",
-          {.width = U64(draft_attn_splits) * 256ULL, .height = q_groups},
-          {.width = 256},
-          {q_ref, nk_ref, nv_ref, ck_ref, cv_ref, draft_attn_partial_out,
-           draft_attn_partial_lse});
-      e.dynamic(sp, 7,
-                words({8, 0, config.query_heads, config.key_value_heads,
-                       config.head_dim, config.sliding_window, ring_cap,
-                       q_stride_arg, nk_stride_arg, config.is_causal ? 1U : 0U,
-                       draft_attn_splits, g_tiles}),
-                0, 1);
+      if (draft_attn_gqa4_t4) {
+        const U64 q_groups = U64(config.key_value_heads) * 2ULL;
+        auto &sp = e.emit(
+            "dflash_forward", "omlx_m5_draft_attention_gqa4_t4_split",
+            {.width = U64(draft_attn_splits) * 256ULL, .height = q_groups},
+            {.width = 256},
+            {q_ref, nk_ref, nv_ref, ck_ref, cv_ref, draft_attn_partial_out,
+             draft_attn_partial_lse});
+        e.dynamic(sp, 7,
+                  words({8, 0, config.query_heads, config.key_value_heads,
+                         config.head_dim, config.sliding_window, ring_cap,
+                         q_stride_arg, nk_stride_arg, config.is_causal ? 1U : 0U,
+                         draft_attn_splits, 1U}),
+                  0, 1);
+      } else {
+        const U32 gqa = config.query_heads / config.key_value_heads;
+        const U32 g_tiles = (gqa + 7U) / 8U;
+        const U64 q_groups = U64(config.key_value_heads) * U64(g_tiles) * 4ULL;
+        auto &sp = e.emit(
+            "dflash_forward", "omlx_m5_draft_attention_gqa_split",
+            {.width = U64(draft_attn_splits) * 256ULL, .height = q_groups},
+            {.width = 256},
+            {q_ref, nk_ref, nv_ref, ck_ref, cv_ref, draft_attn_partial_out,
+             draft_attn_partial_lse});
+        e.dynamic(sp, 7,
+                  words({8, 0, config.query_heads, config.key_value_heads,
+                         config.head_dim, config.sliding_window, ring_cap,
+                         q_stride_arg, nk_stride_arg, config.is_causal ? 1U : 0U,
+                         draft_attn_splits, g_tiles}),
+                  0, 1);
+      }
       const U64 merge_tgs = (U64(8) * U64(config.query_heads) + 1ULL) / 2ULL;
       auto &mg = e.emit(
           "dflash_forward", "omlx_m5_draft_attention_gqa_merge",
@@ -1954,6 +1982,7 @@ public:
     std::vector<U64> rope_q_offsets;
     std::vector<U64> rope_k_offsets;
     std::vector<std::vector<U64>> attn_offsets;
+    std::vector<std::vector<U64>> attn_merge_offsets;
     std::vector<U64> selector_params_offsets;
     U64 selector_keys_offset = 0;
   };
@@ -2232,7 +2261,19 @@ public:
                          e.dynamic(d, 6, pod_bytes(conv_an_init)));
     };
 
+    bool use_pb_gqa4_t4 = draft_attn_gqa4_t4 && draft_attn_splits > 0U;
+    for (U32 b = 0; b < B && use_pb_gqa4_t4; ++b) {
+      const auto &sp = *skey.slots[b];
+      if (!sp.draft_attn_gqa4_t4 || sp.draft_attn_splits == 0U ||
+          sp.draft_attn_partial_out.buffer == nullptr ||
+          sp.draft_attn_partial_lse.buffer == nullptr) {
+        use_pb_gqa4_t4 = false;
+      }
+    }
     out.attn_offsets.assign(config.layer_count, std::vector<U64>(B, 0));
+    if (use_pb_gqa4_t4) {
+      out.attn_merge_offsets.assign(config.layer_count, std::vector<U64>(B, 0));
+    }
     for (U32 layer = 0; layer < config.layer_count; ++layer) {
       const auto p = "layers." + std::to_string(layer) + ".";
       linear_with_sums(e, p + "attention_conv.kernel_projection.weight",
@@ -2296,27 +2337,69 @@ public:
              (config.head_dim == 128U || config.head_dim == 256U))
                 ? 256ULL
                 : 32ULL;
-        for (U32 b = 0; b < B; ++b) {
-          const auto &sp = *skey.slots[b];
-          const Ref slot_q = df_row_slice_ref(qkv_buf, 8U * b, 8U, qkv_stride);
-          const Ref slot_nk = sub(slot_q, mul(q, 2ULL));
-          const Ref slot_nv = sub(slot_q, mul(q + kv, 2ULL));
-          const Ref slot_out =
-              df_row_slice_ref(pb_get("pb_attention"), 8U * b, 8U, q);
-          auto &a = e.emit(
-              "dflash_forward", "omlx_m5_draft_attention",
-              {.width = attn_tg_w, .height = U64(8U) * config.query_heads},
-              {.width = attn_tg_w},
-              {slot_q, slot_nk, slot_nv,
-               sp.get("cache_key." + std::to_string(layer)),
-               sp.get("cache_value." + std::to_string(layer)), slot_out});
-          out.attn_offsets[layer][b] = e.dynamic(
-              a, 6,
-              words({8U, 0xFF000000U | (layer << 8U) | b, config.query_heads,
-                     config.key_value_heads, config.head_dim,
-                     config.sliding_window,
-                     std::min(max_context, config.sliding_window), qkv_stride,
-                     qkv_stride, sp.config.is_causal ? 1U : 0U}));
+        if (use_pb_gqa4_t4) {
+          const U64 q_groups = U64(config.key_value_heads) * 2ULL;
+          const U64 merge_tgs = (U64(8) * U64(config.query_heads) + 1ULL) / 2ULL;
+          for (U32 b = 0; b < B; ++b) {
+            const auto &sp = *skey.slots[b];
+            const Ref slot_q = df_row_slice_ref(qkv_buf, 8U * b, 8U, qkv_stride);
+            const Ref slot_nk = sub(slot_q, mul(q, 2ULL));
+            const Ref slot_nv = sub(slot_q, mul(q + kv, 2ULL));
+            auto &sp_d = e.emit(
+                "dflash_forward", "omlx_m5_draft_attention_gqa4_t4_split",
+                {.width = U64(sp.draft_attn_splits) * 256ULL, .height = q_groups},
+                {.width = 256},
+                {slot_q, slot_nk, slot_nv,
+                 sp.get("cache_key." + std::to_string(layer)),
+                 sp.get("cache_value." + std::to_string(layer)),
+                 sp.draft_attn_partial_out, sp.draft_attn_partial_lse},
+                b == 0U);
+            out.attn_offsets[layer][b] = e.dynamic(
+                sp_d, 7,
+                words({8U, 0xFF000000U | (layer << 8U) | b, config.query_heads,
+                       config.key_value_heads, config.head_dim,
+                       config.sliding_window,
+                       std::min(max_context, config.sliding_window), qkv_stride,
+                       qkv_stride, sp.config.is_causal ? 1U : 0U,
+                       sp.draft_attn_splits, 1U}));
+          }
+          for (U32 b = 0; b < B; ++b) {
+            const auto &sp = *skey.slots[b];
+            const Ref slot_out =
+                df_row_slice_ref(pb_get("pb_attention"), 8U * b, 8U, q);
+            auto &mg_d = e.emit(
+                "dflash_forward", "omlx_m5_draft_attention_gqa_merge",
+                {.width = 64, .height = merge_tgs}, {.width = 64},
+                {sp.draft_attn_partial_out, sp.draft_attn_partial_lse, slot_out},
+                b == 0U);
+            out.attn_merge_offsets[layer][b] = e.dynamic(
+                mg_d, 3,
+                words({8U, config.query_heads, sp.draft_attn_splits,
+                       0xFE000000U | (layer << 8U) | b}));
+          }
+        } else {
+          for (U32 b = 0; b < B; ++b) {
+            const auto &sp = *skey.slots[b];
+            const Ref slot_q = df_row_slice_ref(qkv_buf, 8U * b, 8U, qkv_stride);
+            const Ref slot_nk = sub(slot_q, mul(q, 2ULL));
+            const Ref slot_nv = sub(slot_q, mul(q + kv, 2ULL));
+            const Ref slot_out =
+                df_row_slice_ref(pb_get("pb_attention"), 8U * b, 8U, q);
+            auto &a = e.emit(
+                "dflash_forward", "omlx_m5_draft_attention",
+                {.width = attn_tg_w, .height = U64(8U) * config.query_heads},
+                {.width = attn_tg_w},
+                {slot_q, slot_nk, slot_nv,
+                 sp.get("cache_key." + std::to_string(layer)),
+                 sp.get("cache_value." + std::to_string(layer)), slot_out});
+            out.attn_offsets[layer][b] = e.dynamic(
+                a, 6,
+                words({8U, 0xFF000000U | (layer << 8U) | b, config.query_heads,
+                       config.key_value_heads, config.head_dim,
+                       config.sliding_window,
+                       std::min(max_context, config.sliding_window), qkv_stride,
+                       qkv_stride, sp.config.is_causal ? 1U : 0U}));
+          }
         }
       } else {
         linear_with_sums(e, p + "self_attn.q_proj.weight",
@@ -2353,25 +2436,64 @@ public:
              (config.head_dim == 128U || config.head_dim == 256U))
                 ? 256ULL
                 : 32ULL;
-        for (U32 b = 0; b < B; ++b) {
-          const auto &sp = *skey.slots[b];
-          auto &a = e.emit(
-              "dflash_forward", "omlx_m5_draft_attention",
-              {.width = attn_tg_w, .height = U64(8U) * config.query_heads},
-              {.width = attn_tg_w},
-              {df_row_slice_ref(q_fallback, 8U * b, 8U, q),
-               df_row_slice_ref(nk_fallback, 8U * b, 8U, kv),
-               df_row_slice_ref(nv_fallback, 8U * b, 8U, kv),
-               sp.get("cache_key." + std::to_string(layer)),
-               sp.get("cache_value." + std::to_string(layer)),
-               df_row_slice_ref(pb_get("pb_attention"), 8U * b, 8U, q)});
-          out.attn_offsets[layer][b] = e.dynamic(
-              a, 6,
-              words({8U, 0xFF000000U | (layer << 8U) | b, config.query_heads,
-                     config.key_value_heads, config.head_dim,
-                     config.sliding_window,
-                     std::min(max_context, config.sliding_window), q, kv,
-                     sp.config.is_causal ? 1U : 0U}));
+        if (use_pb_gqa4_t4) {
+          const U64 q_groups = U64(config.key_value_heads) * 2ULL;
+          const U64 merge_tgs = (U64(8) * U64(config.query_heads) + 1ULL) / 2ULL;
+          for (U32 b = 0; b < B; ++b) {
+            const auto &sp = *skey.slots[b];
+            auto &sp_d = e.emit(
+                "dflash_forward", "omlx_m5_draft_attention_gqa4_t4_split",
+                {.width = U64(sp.draft_attn_splits) * 256ULL, .height = q_groups},
+                {.width = 256},
+                {df_row_slice_ref(q_fallback, 8U * b, 8U, q),
+                 df_row_slice_ref(nk_fallback, 8U * b, 8U, kv),
+                 df_row_slice_ref(nv_fallback, 8U * b, 8U, kv),
+                 sp.get("cache_key." + std::to_string(layer)),
+                 sp.get("cache_value." + std::to_string(layer)),
+                 sp.draft_attn_partial_out, sp.draft_attn_partial_lse},
+                b == 0U);
+            out.attn_offsets[layer][b] = e.dynamic(
+                sp_d, 7,
+                words({8U, 0xFF000000U | (layer << 8U) | b, config.query_heads,
+                       config.key_value_heads, config.head_dim,
+                       config.sliding_window,
+                       std::min(max_context, config.sliding_window), q, kv,
+                       sp.config.is_causal ? 1U : 0U, sp.draft_attn_splits, 1U}));
+          }
+          for (U32 b = 0; b < B; ++b) {
+            const auto &sp = *skey.slots[b];
+            auto &mg_d = e.emit(
+                "dflash_forward", "omlx_m5_draft_attention_gqa_merge",
+                {.width = 64, .height = merge_tgs}, {.width = 64},
+                {sp.draft_attn_partial_out, sp.draft_attn_partial_lse,
+                 df_row_slice_ref(pb_get("pb_attention"), 8U * b, 8U, q)},
+                b == 0U);
+            out.attn_merge_offsets[layer][b] = e.dynamic(
+                mg_d, 3,
+                words({8U, config.query_heads, sp.draft_attn_splits,
+                       0xFE000000U | (layer << 8U) | b}));
+          }
+        } else {
+          for (U32 b = 0; b < B; ++b) {
+            const auto &sp = *skey.slots[b];
+            auto &a = e.emit(
+                "dflash_forward", "omlx_m5_draft_attention",
+                {.width = attn_tg_w, .height = U64(8U) * config.query_heads},
+                {.width = attn_tg_w},
+                {df_row_slice_ref(q_fallback, 8U * b, 8U, q),
+                 df_row_slice_ref(nk_fallback, 8U * b, 8U, kv),
+                 df_row_slice_ref(nv_fallback, 8U * b, 8U, kv),
+                 sp.get("cache_key." + std::to_string(layer)),
+                 sp.get("cache_value." + std::to_string(layer)),
+                 df_row_slice_ref(pb_get("pb_attention"), 8U * b, 8U, q)});
+            out.attn_offsets[layer][b] = e.dynamic(
+                a, 6,
+                words({8U, 0xFF000000U | (layer << 8U) | b, config.query_heads,
+                       config.key_value_heads, config.head_dim,
+                       config.sliding_window,
+                       std::min(max_context, config.sliding_window), q, kv,
+                       sp.config.is_causal ? 1U : 0U}));
+          }
         }
       }
       linear_with_sums(e, p + "self_attn.o_proj.weight", pb_get("pb_attention"),
@@ -2760,6 +2882,7 @@ public:
   Ref fwht_rot_scratch;
   Ref ctx_sums;
   U32 draft_attn_splits = 0u;
+  bool draft_attn_gqa4_t4 = false;
   Ref draft_attn_partial_out;
   Ref draft_attn_partial_lse;
   std::shared_ptr<DFlashSpinQuantR1Cache> spinquant_r1_cache;
@@ -3482,6 +3605,10 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
         const U64 off = entry.attn_offsets[layer][b];
         std::memcpy(prof.parameter_data.data() + off + 0U, &widths[b], 4);
         std::memcpy(prof.parameter_data.data() + off + 4U, &positions[b], 4);
+        if (!entry.attn_merge_offsets.empty()) {
+          const U64 moff = entry.attn_merge_offsets[layer][b];
+          std::memcpy(prof.parameter_data.data() + moff + 0U, &widths[b], 4);
+        }
       }
     }
     if (!cpu_selector) {

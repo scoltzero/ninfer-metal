@@ -35,8 +35,8 @@ struct AutoPleResidencyInputs {
 };
 
 // Resolves ple_residency="auto": prefers resident Engram on >=180 GiB UMA hosts
-// (e.g. 256 GiB M5 Ultra ~207 GiB UMA budget) within the safe B<=2, <=256K
-// single-model envelope, falling back smoothly to 2-slot packed mmap otherwise.
+// (e.g. 256 GiB M5 Ultra ~207 GiB UMA budget) within the safe B<=4, <=256K
+// single-model envelope, falling back smoothly to packed mmap otherwise.
 [[nodiscard]] bool
 resolve_auto_ple_residency(const AutoPleResidencyInputs &inputs) noexcept;
 

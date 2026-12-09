@@ -470,6 +470,11 @@ public:
   // dependencies between adjacent plans are preserved by encoder order.
   [[nodiscard]] MetalSubmission
   execute_batch(std::span<const MetalCommandInvocation> invocations) const;
+  // Asynchronous variant of execute_batch on the same primary queue.
+  // Caller must synchronize via wait_submission() before reading outputs on CPU
+  // or mutating shared parameter tables.
+  [[nodiscard]] MetalPendingSubmission
+  execute_batch_async(std::span<const MetalCommandInvocation> invocations) const;
   // Records one ICB-qualified immutable command plan against stable resource
   // and parameter-buffer addresses. Replay changes buffer contents only; it
   // never rebuilds the command list or rebinds resources.

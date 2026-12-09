@@ -277,6 +277,13 @@ namespace {
   return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
 }
 
+// [MODEL:Qwen3.8-Flash-Next] Stage 5A WI5A.2 rollback toggle for
+// max_tokens=1 trailing PreGenHistory coalescing & post-TTFT prefix defer.
+[[nodiscard]] bool defer_max1_prefix_save_enabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_DEFER_MAX1_PREFIX_SAVE");
+  return !(env != nullptr && env[0] != '\0' && std::string_view(env) != "0");
+}
+
 bool trace_native_requests() noexcept {
   static const bool enabled = [] {
     const char *value = std::getenv("OMLX_M5_TRACE_REQUESTS");
@@ -1461,12 +1468,16 @@ public:
         options.speculative.draft_tokens;
     std::filesystem::path effective_draft_dir(options.draft_dir);
     if (speculative) {
-      // [MODEL:Qwen4-35B-A3B] Prefer sibling fused DFlash2-Q8 companion (`...-DFlash2-Q8`,
-      // requiring `"is_causal": true` in config.json) with smooth fallback to BF16 (`...-DFlash2`)
-      // when `options.draft_dir` is omitted.
+      // Prefer sibling fused DFlash2-Q8 companion (`...-DFlash2-Q8`) with smooth
+      // fallback to BF16 (`...-DFlash2`) when `options.draft_dir` is omitted:
+      // - [MODEL:Qwen4-35B-A3B] (`h == 2048, E == 256`) requires `"is_causal": true`.
+      // - [MODEL:Qwen3.8-Flash-Next] (`h == 2560, E == 512`) requires `"is_causal": false`.
       const auto h = config.hidden_size;
-      if (effective_draft_dir.empty() && config.is_qwen4_exp && h == 2048 &&
-          config.num_experts == 256) {
+      const bool auto_comp_35b =
+          config.is_qwen4_exp && h == 2048 && config.num_experts == 256;
+      const bool auto_comp_fn =
+          config.is_qwen4_exp && h == 2560 && config.num_experts == 512;
+      if (effective_draft_dir.empty() && (auto_comp_35b || auto_comp_fn)) {
         std::error_code df_ec;
         std::filesystem::path norm_dir = model_dir.lexically_normal();
         if (norm_dir.filename().empty() && norm_dir.has_parent_path()) {
@@ -1480,7 +1491,8 @@ public:
                   std::filesystem::is_regular_file(cand / "model.omlxm5",
                                                    df_ec));
         };
-        const auto is_causal_draft_cfg = [&](const std::filesystem::path &cfg) {
+        const auto has_expected_causal = [&](const std::filesystem::path &cfg,
+                                             bool expected) {
           std::ifstream in(cfg, std::ios::in | std::ios::binary);
           if (!in.is_open()) {
             return false;
@@ -1488,12 +1500,12 @@ public:
           const auto doc = nlohmann::json::parse(in, nullptr, false);
           return doc.is_object() && doc.contains("is_causal") &&
                  doc.at("is_causal").is_boolean() &&
-                 doc.at("is_causal").get<bool>();
+                 doc.at("is_causal").get<bool>() == expected;
         };
         const auto in_tree_df = norm_dir / "dflash2";
         if (has_draft_files(in_tree_df)) {
           effective_draft_dir = in_tree_df;
-        } else {
+        } else if (auto_comp_35b) {
           const std::array<std::filesystem::path, 3> q8_cands = {
               parent / (base_name + "-DFlash2-Q8"),
               parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8",
@@ -1501,7 +1513,7 @@ public:
           };
           for (const auto &cand : q8_cands) {
             if (has_draft_files(cand) &&
-                is_causal_draft_cfg(cand / "config.json")) {
+                has_expected_causal(cand / "config.json", true)) {
               effective_draft_dir = cand;
               break;
             }
@@ -1514,6 +1526,36 @@ public:
             };
             for (const auto &cand : bf16_cands) {
               if (has_draft_files(cand)) {
+                effective_draft_dir = cand;
+                break;
+              }
+            }
+          }
+        } else {
+          // [MODEL:Qwen3.8-Flash-Next]
+          const std::array<std::filesystem::path, 4> fn_q8_cands = {
+              parent / (base_name + "-DFlash2-Q8"),
+              parent / "Qwen3.8-Flash-Next-MIVFP4e-P3-DFlash2-Q8",
+              parent / "Qwen3.8-Flash-Next-MIVFP4e-DFlash2-Q8",
+              parent / "Qwen3.8-Flash-Next-DFlash2-Q8",
+          };
+          for (const auto &cand : fn_q8_cands) {
+            if (has_draft_files(cand) &&
+                has_expected_causal(cand / "config.json", false)) {
+              effective_draft_dir = cand;
+              break;
+            }
+          }
+          if (effective_draft_dir.empty()) {
+            const std::array<std::filesystem::path, 4> fn_bf16_cands = {
+                parent / (base_name + "-DFlash2"),
+                parent / "Qwen3.8-Flash-Next-MIVFP4e-P3-DFlash2",
+                parent / "Qwen3.8-Flash-Next-MIVFP4e-DFlash2",
+                parent / "Qwen3.8-Flash-Next-DFlash2",
+            };
+            for (const auto &cand : fn_bf16_cands) {
+              if (has_draft_files(cand) &&
+                  !has_expected_causal(cand / "config.json", true)) {
                 effective_draft_dir = cand;
                 break;
               }
@@ -1674,8 +1716,16 @@ public:
         workspace_mode = *parsed;
       }
     }
+    std::uint64_t phys_mem_override_bytes = 0ULL;
+    if (const auto pm_it =
+            options.path_overrides.find("physical_memory_override_bytes");
+        pm_it != options.path_overrides.end()) {
+      phys_mem_override_bytes =
+          std::strtoull(pm_it->second.c_str(), nullptr, 10);
+    }
     const auto primary_ws_rows = resolve_qwen_primary_workspace_rows(
-        max_context, false, config.num_experts > 1, workspace_mode);
+        max_context, false, config.num_experts > 1, workspace_mode,
+        qwen_allow_8k_prefill_workspace(config, phys_mem_override_bytes));
     this->primary_ws_rows = primary_ws_rows;
     layers = build_qwen_layer_catalog(*artifact, config, max_context, 64);
     {
@@ -2144,13 +2194,6 @@ public:
     }
     append_qwen4_hc_and_batch_workspaces(memory);
 
-    std::uint64_t phys_mem_override_bytes = 0ULL;
-    if (const auto pm_it =
-            options.path_overrides.find("physical_memory_override_bytes");
-        pm_it != options.path_overrides.end()) {
-      phys_mem_override_bytes =
-          std::strtoull(pm_it->second.c_str(), nullptr, 10);
-    }
     std::size_t peer_model_count = 0U;
     if (options.uma_arbiter != nullptr) {
       peer_model_count = std::max<std::size_t>(
@@ -2717,6 +2760,7 @@ public:
         .workspace_mode = workspace_mode,
         .dflash2_qwen4_tap_mode =
             static_cast<std::uint8_t>(draft_config.qwen4_tap_mode),
+        .physical_memory_override_bytes = phys_mem_override_bytes,
     };
     QwenPrefillOptions secondary_prefill_opts = primary_prefill_opts;
     secondary_prefill_opts.cache_blend = false;
@@ -3095,10 +3139,12 @@ public:
           nvme_compat_identity,
           // Resident Qwen4 keeps pinned checkpoints in UMA. Keep the tier for
           // actual eviction and orderly shutdown, not a duplicate on every pin.
+          // [MODEL:Qwen3.8-Flash-Next] Also skip redundant online mirror on resident H=2560, E=512.
           /*online_mirror_shared_pinned=*/!kv_accel_uses_actkv(kv_accel_config.mode) &&
               !(config.is_qwen4_exp &&
                 (options.max_concurrency <= 2 ||
-                 (config.hidden_size == 2048 && config.num_experts == 256)) &&
+                 (config.hidden_size == 2048 && config.num_experts == 256) ||
+                 (config.hidden_size == 2560 && config.num_experts == 512)) &&
                 effective_ple_residency == "resident" &&
                 kv_accel_config.mode == KvAccelMode::off));
       const auto nvme_idx_t0 = std::chrono::steady_clock::now();
@@ -3215,6 +3261,8 @@ public:
         .qsa_kv_budget =
             config.is_qwen4_exp ? std::uint32_t(config.indexer_budget) : 0U,
         .draft_is_q8 = draft_is_q8,
+        // [MODEL:Qwen3.8-Flash-Next] Distinguish DFlash2 vs legacy 1L MTP in SpecController.
+        .draft_is_dflash2 = speculative,
     });
     auto priority_mode = ContendedPrefillScheduler::PriorityMode::Balanced;
     if (const auto pit = options.path_overrides.find("concurrent_priority");
@@ -5071,6 +5119,12 @@ public:
            owner_.config.num_experts == 256;
   }
 
+  // [MODEL:Qwen3.8-Flash-Next] Exact architecture predicate (H=2560, E=512).
+  [[nodiscard]] bool is_qwen38_flash_next() const noexcept {
+    return owner_.config.is_qwen4_exp && owner_.config.hidden_size == 2560 &&
+           owner_.config.num_experts == 512;
+  }
+
   [[nodiscard]] bool dflash_auto_pld_allowed() const noexcept {
     // [MODEL:Qwen4-35B-A3B] Allow Auto PLD strictly at greedy (temperature <= 0.0F)
     // or lossless low-temp <tool_call> phase (in_tool_call && temperature <= 0.25F).
@@ -5362,7 +5416,9 @@ public:
     if (owner_.dflash_verify_mode == DFlashVerifyMode::Rejection) {
       return true;
     }
-    return is_qwen4_35b_a3b();
+    // [MODEL:Qwen3.8-Flash-Next] Stage 4 WI4.3 A/B: Option A beats Coupled by
+    // +2.7% on W1 (T=0.2) and +8.6% on W2 (T=0.6) unseeded; enable by default.
+    return is_qwen4_35b_a3b() || is_qwen38_flash_next();
   }
 
   [[nodiscard]] bool dflash_tokens_only() const noexcept {
@@ -5567,7 +5623,8 @@ public:
     // while explicit checkpoint_targets (SharedPinned/PreGenHistory/SessionAnchor)
     // are still saved along the prefill path.
     if (owner_.rolling_prefix_cache && !request_.pin_prefix &&
-        request_.max_new_tokens > 1)
+        (request_.max_new_tokens > 1 ||
+         (defer_max1_prefix_save_enabled() && request_.max_new_tokens == 1)))
       return false;
     return true;
   }
@@ -5585,7 +5642,8 @@ public:
     if (!request_.pin_prefix && matched_pinned_prefix_)
       return false;
     if (owner_.rolling_prefix_cache && !request_.pin_prefix &&
-        request_.max_new_tokens > 1)
+        (request_.max_new_tokens > 1 ||
+         (defer_max1_prefix_save_enabled() && request_.max_new_tokens == 1)))
       return false;
     if (owner_.prefix_cache.nvme_tier_active())
       return true;
@@ -5658,7 +5716,9 @@ public:
         classifier ? 0U : open_thinking_anchor_offset();
     const bool rolling_unpinned_multi_tok =
         !classifier && owner_.rolling_prefix_cache && !request_.pin_prefix &&
-        request_.max_new_tokens > 1;
+        (request_.max_new_tokens > 1 ||
+         (defer_max1_prefix_save_enabled() &&
+          request_.max_new_tokens == 1));
     bool has_explicit_pre_gen = false;
     bool has_near_think_anchor = false;
     std::size_t history_len = prompt_.size();
@@ -6483,7 +6543,12 @@ public:
         owner_.refresh_slot_kv_uma_accounting();
       }
       if (save_final_prefix) {
-        if (!should_save_prefix() && request_.max_new_tokens >= 1) {
+        const bool defer_prefix_save =
+            request_.max_new_tokens > 1 ||
+            (defer_max1_prefix_save_enabled() &&
+             request_.max_new_tokens == 1 && !is_structured_classifier() &&
+             !is_hard_aborted());
+        if (!should_save_prefix() && defer_prefix_save) {
           pending_post_ttft_prefix_save_ = true;
         } else {
           save_prefix();
@@ -7612,8 +7677,11 @@ public:
                       unclipped, batch_slots, pending_mtp_heterogeneous_);
       }
     } else {
+      // [MODEL:Qwen3.8-Flash-Next] Align packed DFlash2 draft slot slope (0.15) with SpecController.
+      const double draft_slope =
+          (is_qwen38_flash_next() && draft() != nullptr) ? 0.15 : 0.35;
       const double draft_scale =
-          slot_scale / (1.0 + 0.35 * (slot_scale - 1.0));
+          slot_scale / (1.0 + draft_slope * (slot_scale - 1.0));
       const double commit_scale =
           slot_scale / (1.0 + 0.15 * (slot_scale - 1.0));
       owner_.spec_controller.observe_round(
@@ -7807,15 +7875,19 @@ public:
       const bool single_model_arb =
           (owner_.gpu_arbiter == nullptr ||
            owner_.gpu_arbiter->registered_model_count() <= 1U);
+      // [MODEL:Qwen3.8-Flash-Next] Enable symmetric cold-start prefill coalescing
+      // and single-chunk <=4096 prefill alongside Qwen4-35B-A3B.
+      const bool is_q4_sym_cold_model =
+          is_qwen4_35b_a3b() || is_qwen38_flash_next();
       const bool sym_cold_prefill =
-          is_qwen4_35b_a3b() && !qwen4_symmetric_cold_prefill_disabled();
+          is_q4_sym_cold_model && !qwen4_symmetric_cold_prefill_disabled();
       // [MODEL:Qwen4-35B-A3B] Preserve full 2048/4096 prefill chunks
       // symmetrically across uncontended cold-start slots (~185 ms per 2048 tok
       // on 80-core Apple10) so sibling concurrent requests are not fragmented
       // into 512-token chunks while keeping Decode-Protect 512 active whenever
       // had_active_decodes or use_contended is true.
       const bool skip_initial_512_split =
-          is_qwen4_35b_a3b() && !had_active_decodes && !use_contended &&
+          is_q4_sym_cold_model && !had_active_decodes && !use_contended &&
           single_model_arb &&
           (sym_cold_prefill ? true : (owner_.active_occupied_count() == 1U));
       // Guard first-1024-token 512-chunk split by prefix_cache.enabled() so
@@ -9405,8 +9477,7 @@ private:
         !has_controls && !ple_staging_needed && verifier() != nullptr &&
         verifier()->can_enqueue_select(true) &&
         program().can_enqueue_verify(k + 1U) &&
-        (sampling_.temperature <= 0.0F ||
-         (eff_top_k > 0U && eff_top_k <= 64U)) &&
+        (sampling_.temperature <= 0.0F || eff_top_k <= 64U) &&
         !owner_.disable_spec_chain && bridge != nullptr &&
         bridge->profile.icb.has_value();
 
@@ -9530,7 +9601,8 @@ private:
           try {
             preselected = cost.measure(RoundCostRecorder::sampling, [&] {
               return verifier()->finish_prepared_select(
-                  std::move(select_prep), true, std::move(sel_sub));
+                  std::move(select_prep), true, std::move(sel_sub),
+                  proposal.selection.steps, &sampling_);
             });
           } catch (...) {
             program().abort_verify();
@@ -10347,6 +10419,7 @@ private:
   PrefixCheckpointKind matched_checkpoint_kind_ =
       PrefixCheckpointKind::SessionAnchor;
   std::uint32_t produced_ = 0, anchor_ = 0, in_flight_ar_token_ = 0;
+  bool cold_wave_held_ = false;
   double last_commit_gpu_ms_ = 0.25;
   std::optional<QwenAsyncPrefillStep> in_flight_prefill_;
   std::optional<MtpAsyncPrimeStep> in_flight_mtp_prime_;
@@ -10710,16 +10783,18 @@ NativeBackend::start(SubmitRequest request,
     // [MODEL:Qwen4-35B-A3B] Keep uncontended solo MainInteractive requests (stateless or
     // auto-derived session IDs) on primary slot 0 so 4K..256K prefill uses slot 0's 4096-row
     // workspace directly and greedy Auto PLD gets full M=24 (k=23) verify scratch.
-    const bool qwen4_35b_solo_primary =
-        owner.config.is_qwen4_exp && owner.config.hidden_size == 2048 &&
-        owner.config.num_experts == 256 &&
+    // [MODEL:Qwen3.8-Flash-Next] Apply identical solo primary slot-0 routing to H=2560, E=512.
+    const bool qwen4_solo_primary =
+        owner.config.is_qwen4_exp &&
+        ((owner.config.hidden_size == 2048 && owner.config.num_experts == 256) ||
+         (owner.config.hidden_size == 2560 && owner.config.num_experts == 512)) &&
         owner.active_occupied_count() == 0U &&
         (request.session_id.empty() ||
          std::string_view(request.session_id).starts_with("auto_"));
     if (slot >= num_slots && num_slots > 0U && !owner.occupied[0U] &&
         (slot_hash_at(0U) == 0ULL ||
          slot_role_at(0U) != SessionStreamRole::MainInteractive ||
-         slot_cold_frontier(0U) || qwen4_35b_solo_primary)) {
+         slot_cold_frontier(0U) || qwen4_solo_primary)) {
       slot = 0U;
     }
     if (slot >= num_slots) {
@@ -11008,6 +11083,88 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       eligible.push_back(i);
     } else {
       non_batchable.push_back(i);
+    }
+  }
+
+  // [MODEL:Qwen3.8-Flash-Next] Also covers Qwen4-35B-A3B under symmetric cold
+  // prefill: when >=1 coalesced cold slot finishes prefill (produced_ == 0)
+  // slightly ahead of comparable cold siblings (<= primary_ws_rows), hold
+  // first-token publication at-most-once so the cold burst finishes prefill
+  // before anyone enters Decode and avoids Decode-Protect fragmentation.
+  if (!qwen4_symmetric_cold_prefill_disabled() && owner.config.is_qwen4_exp &&
+      !decode_slots.empty() && tasks.size() >= 2U) {
+    const std::size_t primary_ws_rows =
+        owner.program_at(0).memory_plan().workspace_rows;
+    const std::size_t min_cold_prompt =
+        std::min<std::size_t>(512U, primary_ws_rows);
+    bool any_active_decode_produced = false;
+    bool all_done_are_cold_coalesced = true;
+    bool all_pending_comparable_cold = true;
+    std::size_t max_done_prompt = 0U;
+    std::size_t pending_cold_siblings = 0U;
+    for (std::size_t idx = 0; idx < tasks.size(); ++idx) {
+      if (outcomes[idx].has_value())
+        continue;
+      const auto *t = static_cast<const NativeTask *>(tasks[idx]);
+      if (t->is_hard_aborted() || t->is_soft_stopped())
+        continue;
+      if (t->produced_ > 0U || t->in_flight_ar_.has_value()) {
+        any_active_decode_produced = true;
+        break;
+      }
+      if (t->offset_ >= t->prompt_.size()) {
+        if (t->cold_wave_held_ || t->matched_tokens_ != 0U ||
+            t->prompt_.size() < min_cold_prompt ||
+            t->prompt_.size() > primary_ws_rows) {
+          all_done_are_cold_coalesced = false;
+          break;
+        }
+        max_done_prompt = std::max(max_done_prompt, t->prompt_.size());
+      } else {
+        if (t->matched_tokens_ != 0U ||
+            (t->prompt_.size() - t->offset_) > primary_ws_rows) {
+          all_pending_comparable_cold = false;
+          break;
+        }
+        ++pending_cold_siblings;
+      }
+    }
+    bool pending_sizes_bounded = false;
+    if (!any_active_decode_produced && all_done_are_cold_coalesced &&
+        all_pending_comparable_cold && pending_cold_siblings > 0U &&
+        max_done_prompt >= min_cold_prompt) {
+      pending_sizes_bounded = true;
+      for (std::size_t idx = 0; idx < tasks.size(); ++idx) {
+        if (outcomes[idx].has_value())
+          continue;
+        const auto *t = static_cast<const NativeTask *>(tasks[idx]);
+        if (t->is_hard_aborted() || t->is_soft_stopped() ||
+            t->offset_ >= t->prompt_.size()) {
+          continue;
+        }
+        if (t->prompt_.size() > max_done_prompt * 2U) {
+          pending_sizes_bounded = false;
+          break;
+        }
+      }
+    }
+    if (pending_sizes_bounded) {
+      for (std::size_t idx = 0; idx < tasks.size(); ++idx) {
+        if (outcomes[idx].has_value())
+          continue;
+        auto *t = static_cast<NativeTask *>(tasks[idx]);
+        if (!t->is_hard_aborted() && !t->is_soft_stopped() &&
+            t->offset_ >= t->prompt_.size()) {
+          t->cold_wave_held_ = true;
+        }
+      }
+      decode_slots.clear();
+      const auto is_done_prefill_idx = [&](std::size_t idx) {
+        const auto *t = static_cast<const NativeTask *>(tasks[idx]);
+        return t->offset_ >= t->prompt_.size();
+      };
+      std::erase_if(eligible, is_done_prefill_idx);
+      std::erase_if(non_batchable, is_done_prefill_idx);
     }
   }
 
@@ -12193,9 +12350,13 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
             return item.task->use_verify_parity_t1();
           });
       // [MODEL:Qwen4-35B-A3B] Allow up to 64 packed verify tokens for H<=2048 (B=4 x K=7 = 32, B=8 <= 64);
-      // Flash-Next (H=2560, E=512) keeps 5fixes 24-token packed ceiling unchanged.
+      // [MODEL:Qwen3.8-Flash-Next] Lift packed verify ceiling to 64 tokens for B=4 x K=7 = 32 / B=8 <= 64.
       const std::uint32_t qwen4_packed_max_tokens =
-          (owner.config.hidden_size <= 2048) ? 64U : 24U;
+          (owner.config.hidden_size <= 2048 ||
+           (owner.config.is_qwen4_exp && owner.config.hidden_size == 2560 &&
+            owner.config.num_experts == 512))
+              ? 64U
+              : 24U;
       const bool qwen4_slices_eligible =
           total_batch_tokens <= qwen4_packed_max_tokens &&
           std::all_of(pending.begin(), pending.end(),

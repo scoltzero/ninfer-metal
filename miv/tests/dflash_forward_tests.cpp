@@ -823,10 +823,15 @@ int main(int argc, char **argv) {
         }
       }
 
-      // 2) End-to-end 4-ICB single-CB chain vs unchained parity (greedy + Option A rejection).
+      // 2) End-to-end 4-ICB single-CB chain vs unchained parity (greedy + Option A bounded & unlimited top_k=0).
       const auto pol = row_exact ? LinearNumericPolicy::RowExactPortableV1
                                  : LinearNumericPolicy::Legacy;
-      for (const bool test_rej : {false, true}) {
+      for (int chain_mode = 0; chain_mode < 3; ++chain_mode) {
+        const bool test_rej = (chain_mode > 0);
+        const std::uint32_t test_top_k =
+            (chain_mode == 0) ? 1U : ((chain_mode == 1) ? 16U : 0U);
+        const char *mode_tag =
+            (chain_mode == 0) ? "gdy" : ((chain_mode == 1) ? "rej16" : "rej0");
         QwenForward ref_t(context, weights, layers, config, 256, argv[3], taps,
                           false, true, false, {}, false, false, {}, pol,
                           SamplingContract::PositionCoupledV1);
@@ -854,8 +859,7 @@ int main(int argc, char **argv) {
         const auto vf_hb = chn_v.handoff_buffers();
         const auto &q_toks = chn_t.token_ids_buffer();
         auto bridge_params = context.make_parameter_table({
-            .key = std::string("test.handoff.chain.params.") +
-                   (test_rej ? "rej" : "gdy"),
+            .key = std::string("test.handoff.chain.params.") + mode_tag,
             .byte_size = 256,
             .fields = {{.key = "step",
                         .offset = 0,
@@ -863,7 +867,7 @@ int main(int argc, char **argv) {
                         .alignment = 4}},
         });
         auto bridge_icb = context.prepare_icb_profile(
-            std::string("test.handoff.chain.icb.") + (test_rej ? "rej" : "gdy"),
+            std::string("test.handoff.chain.icb.") + mode_tag,
             {.plan = &handoff_plan,
              .bindings = {{0, df_hb.sel_tokens, 0},
                           {1, df_hb.sel_ids, 0},
@@ -878,7 +882,7 @@ int main(int argc, char **argv) {
         const std::array<std::uint32_t, 6> prompt{1U, 2U, 3U, 4U, 5U, 6U};
         GpuSamplingOptions samp{
             .temperature = test_rej ? 0.6F : 0.0F,
-            .top_k = test_rej ? 16U : 1U,
+            .top_k = test_top_k,
             .top_p = 0.95F,
             .seed = 20261209ULL,
             .contract = SamplingContract::PositionCoupledV1,
@@ -932,8 +936,8 @@ int main(int argc, char **argv) {
           const auto bsub = context.replay_icb_batch(batch);
           const auto chn_prop = chn_d.finish_propose(std::move(d_prep), true, {});
           static_cast<void>(chn_t.finish_prepared_verify(width, bsub));
-          const auto chn_sel =
-              chn_v.finish_prepared_select(std::move(s_prep), true, {});
+          const auto chn_sel = chn_v.finish_prepared_select(
+              std::move(s_prep), true, {}, chn_prop.selection.steps, &samp);
           static_cast<void>(chn_t.commit_prefix(
               std::uint32_t(chn_sel.verification.licensed_outputs.size())));
 
@@ -956,6 +960,233 @@ int main(int argc, char **argv) {
         }
       }
       report["single_cb_handoff_chain_checked"] = true;
+    }
+
+    // [MODEL:Qwen3.8-Flash-Next] WI4.1: Direct Metal kernel parity test for
+    // omlx_m5_draft_attention_gqa4_t4_split + merge vs omlx_m5_draft_attention
+    // across GQA=4 (32Q/8KV, hd=128, window=2048, splits=15 -> 240 TGs),
+    // is_causal in {false, true}, tokens in {1, 2, 3, 5, 8}, and ring-wrap
+    // contexts in {0, 17, 2048, 2500}.
+    {
+      const std::filesystem::path lib_dir(argv[3]);
+      context.register_library(
+          {.key = "test.gqa4t4.dflash_forward",
+           .path = lib_dir / "omlx_m5_dflash_forward.metallib"});
+      static_cast<void>(context.warmup_pipeline(
+          {.key = "test.gqa4t4.ref",
+           .library_key = "test.gqa4t4.dflash_forward",
+           .function_name = "omlx_m5_draft_attention",
+           .variant = "test",
+           .support_indirect_command_buffers = false}));
+      static_cast<void>(context.warmup_pipeline(
+          {.key = "test.gqa4t4.split",
+           .library_key = "test.gqa4t4.dflash_forward",
+           .function_name = "omlx_m5_draft_attention_gqa4_t4_split",
+           .variant = "test",
+           .support_indirect_command_buffers = false}));
+      static_cast<void>(context.warmup_pipeline(
+          {.key = "test.gqa4t4.merge",
+           .library_key = "test.gqa4t4.dflash_forward",
+           .function_name = "omlx_m5_draft_attention_gqa_merge",
+           .variant = "test",
+           .support_indirect_command_buffers = false}));
+
+      struct RefAttnParamsHost {
+        std::uint32_t tokens, context, query_heads, kv_heads, dim, window,
+            capacity, q_stride, nk_stride, is_causal;
+      };
+      struct SplitAttnParamsHost {
+        std::uint32_t tokens, context, query_heads, kv_heads, dim, window,
+            capacity, q_stride, nk_stride, is_causal, num_splits, g_tiles;
+      };
+      struct MergeAttnParamsHost {
+        std::uint32_t tokens, query_heads, num_splits, pad;
+      };
+
+      constexpr std::uint32_t kMaxTok = 8U;
+      constexpr std::uint32_t kQHeads = 32U;
+      constexpr std::uint32_t kKvHeads = 8U;
+      constexpr std::uint32_t kDim = 128U;
+      constexpr std::uint32_t kWin = 2048U;
+      constexpr std::uint32_t kCap = 2048U;
+      constexpr std::uint32_t kSplits = 15U; // 8 KV * 2 * 15 = 240 TGs (3.0x80c)
+      constexpr std::uint32_t kQStride = kQHeads * kDim;
+      constexpr std::uint32_t kKvStride = kKvHeads * kDim;
+
+      const auto float_to_bf16 = [](float v) -> std::uint16_t {
+        const float rounded = float(v);
+        std::uint32_t u = std::bit_cast<std::uint32_t>(rounded);
+        u += 0x7FFFU + ((u >> 16U) & 1U);
+        return std::uint16_t(u >> 16U);
+      };
+      const auto bf16_to_float = [](std::uint16_t b) -> float {
+        return std::bit_cast<float>(std::uint32_t(b) << 16U);
+      };
+      auto make_bf16_vec = [&](std::size_t n, std::uint32_t seed) {
+        std::vector<std::uint16_t> v(n);
+        std::uint32_t s = seed;
+        for (std::size_t i = 0; i < n; ++i) {
+          s = s * 1664525U + 1013904223U;
+          const float f =
+              (float(std::int32_t((s >> 8U) & 0xFFFFU) - 32768) / 32768.0F) *
+              0.75F;
+          v[i] = float_to_bf16(f);
+        }
+        return v;
+      };
+
+      auto q_host = make_bf16_vec(std::size_t(kMaxTok) * kQStride, 1337U);
+      auto nk_host = make_bf16_vec(std::size_t(kMaxTok) * kKvStride, 4242U);
+      auto nv_host = make_bf16_vec(std::size_t(kMaxTok) * kKvStride, 9001U);
+      auto ck_host = make_bf16_vec(std::size_t(kCap) * kKvStride, 7777U);
+      auto cv_host = make_bf16_vec(std::size_t(kCap) * kKvStride, 8888U);
+
+      auto b_q = context.make_buffer(q_host.size() * 2ULL);
+      auto b_nk = context.make_buffer(nk_host.size() * 2ULL);
+      auto b_nv = context.make_buffer(nv_host.size() * 2ULL);
+      auto b_ck = context.make_buffer(ck_host.size() * 2ULL);
+      auto b_cv = context.make_buffer(cv_host.size() * 2ULL);
+      auto b_out_ref = context.make_buffer(std::size_t(kMaxTok) * kQStride * 2ULL);
+      auto b_out_gqa4 = context.make_buffer(std::size_t(kMaxTok) * kQStride * 2ULL);
+      auto b_pout =
+          context.make_buffer(std::size_t(kMaxTok) * kQHeads * kSplits * 128ULL * 4ULL);
+      auto b_plse =
+          context.make_buffer(std::size_t(kMaxTok) * kQHeads * kSplits * 8ULL);
+
+      b_q.write(std::as_bytes(std::span(q_host)));
+      b_nk.write(std::as_bytes(std::span(nk_host)));
+      b_nv.write(std::as_bytes(std::span(nv_host)));
+      b_ck.write(std::as_bytes(std::span(ck_host)));
+      b_cv.write(std::as_bytes(std::span(cv_host)));
+
+      auto ref_plan = context.prepare_command_plan({
+          .key = "test.gqa4t4.ref.plan",
+          .icb_qualified = false,
+          .dispatches = {MetalDispatchDescriptor{
+              .pipeline_key = "test.gqa4t4.ref",
+              .kind = MetalDispatchKind::threadgroups,
+              .barrier_before = false,
+              .grid = {.width = 1U, .height = kMaxTok * kQHeads},
+              .threads_per_threadgroup = {.width = 256U},
+              .resources = {{0, 0, 8}, {1, 1, 8}, {2, 2, 8},
+                            {3, 3, 8}, {4, 4, 8}, {5, 5, 8}},
+              .dynamic_arguments = {{6, 0, sizeof(RefAttnParamsHost)}},
+          }},
+      });
+      auto gqa4_plan = context.prepare_command_plan({
+          .key = "test.gqa4t4.fast.plan",
+          .icb_qualified = false,
+          .dispatches = {
+              MetalDispatchDescriptor{
+                  .pipeline_key = "test.gqa4t4.split",
+                  .kind = MetalDispatchKind::threadgroups,
+                  .barrier_before = false,
+                  .grid = {.width = kSplits, .height = kKvHeads * 2U},
+                  .threads_per_threadgroup = {.width = 256U},
+                  .resources = {{0, 0, 8}, {1, 1, 8}, {2, 2, 8}, {3, 3, 8},
+                                {4, 4, 8}, {5, 5, 16}, {6, 6, 8}},
+                  .dynamic_arguments = {{7, 0, sizeof(SplitAttnParamsHost)}},
+              },
+              MetalDispatchDescriptor{
+                  .pipeline_key = "test.gqa4t4.merge",
+                  .kind = MetalDispatchKind::threadgroups,
+                  .barrier_before = true,
+                  .grid = {.width = 1U, .height = (kMaxTok * kQHeads + 1U) / 2U},
+                  .threads_per_threadgroup = {.width = 64U},
+                  .resources = {{0, 5, 16}, {1, 6, 8}, {2, 7, 8}},
+                  .dynamic_arguments = {{3, 256, sizeof(MergeAttnParamsHost)}},
+              },
+          },
+      });
+      auto p_ref_tab = context.make_parameter_table({
+          .key = "test.gqa4t4.ref.params",
+          .byte_size = 256,
+          .fields = {{.key = "step", .offset = 0, .size = sizeof(RefAttnParamsHost), .alignment = 4}},
+      });
+      auto p_gqa4_tab = context.make_parameter_table({
+          .key = "test.gqa4t4.fast.params",
+          .byte_size = 512,
+          .fields = {{.key = "step", .offset = 0, .size = 512, .alignment = 4}},
+      });
+
+      double min_cos = 1.0;
+      double worst_max_abs = 0.0;
+      for (const bool causal : {false, true}) {
+        for (const std::uint32_t tok : {1U, 2U, 3U, 5U, 8U}) {
+          for (const std::uint32_t ctx : {0U, 17U, 2048U, 2500U}) {
+            const RefAttnParamsHost rp{tok, ctx, kQHeads, kKvHeads, kDim, kWin,
+                                       kCap, kQStride, kKvStride,
+                                       causal ? 1U : 0U};
+            const SplitAttnParamsHost sp{tok, ctx, kQHeads, kKvHeads, kDim, kWin,
+                                         kCap, kQStride, kKvStride,
+                                         causal ? 1U : 0U, kSplits, 1U};
+            const MergeAttnParamsHost mp{tok, kQHeads, kSplits, 0U};
+            p_ref_tab.write("step", std::as_bytes(std::span(&rp, 1)));
+            std::vector<std::byte> gqa4_bytes(512, std::byte{0});
+            std::memcpy(gqa4_bytes.data() + 0U, &sp, sizeof(sp));
+            std::memcpy(gqa4_bytes.data() + 256U, &mp, sizeof(mp));
+            p_gqa4_tab.write("step", gqa4_bytes);
+
+            const std::vector<MetalBufferBinding> ref_bind{
+                MetalBufferBinding{0, &b_q, 0},
+                MetalBufferBinding{1, &b_nk, 0},
+                MetalBufferBinding{2, &b_nv, 0},
+                MetalBufferBinding{3, &b_ck, 0},
+                MetalBufferBinding{4, &b_cv, 0},
+                MetalBufferBinding{5, &b_out_ref, 0},
+            };
+            const std::vector<MetalBufferBinding> gqa4_bind{
+                MetalBufferBinding{0, &b_q, 0},
+                MetalBufferBinding{1, &b_nk, 0},
+                MetalBufferBinding{2, &b_nv, 0},
+                MetalBufferBinding{3, &b_ck, 0},
+                MetalBufferBinding{4, &b_cv, 0},
+                MetalBufferBinding{5, &b_pout, 0},
+                MetalBufferBinding{6, &b_plse, 0},
+                MetalBufferBinding{7, &b_out_gqa4, 0},
+            };
+            static_cast<void>(context.execute_batch(std::array{
+                MetalCommandInvocation{&ref_plan, ref_bind, &p_ref_tab},
+                MetalCommandInvocation{&gqa4_plan, gqa4_bind, &p_gqa4_tab},
+            }));
+
+            const std::size_t elems = std::size_t(tok) * kQStride;
+            const auto ref_b = b_out_ref.read(0, elems * 2ULL);
+            const auto got_b = b_out_gqa4.read(0, elems * 2ULL);
+            std::vector<std::uint16_t> ref_u16(elems), got_u16(elems);
+            std::memcpy(ref_u16.data(), ref_b.data(), elems * 2ULL);
+            std::memcpy(got_u16.data(), got_b.data(), elems * 2ULL);
+
+            double dot = 0.0, nr = 0.0, ng = 0.0, mabs = 0.0;
+            for (std::size_t i = 0; i < elems; ++i) {
+              const double a = bf16_to_float(ref_u16[i]);
+              const double g = bf16_to_float(got_u16[i]);
+              if (!std::isfinite(a) || !std::isfinite(g)) {
+                throw std::runtime_error("gqa4_t4 nonfinite output");
+              }
+              dot += a * g;
+              nr += a * a;
+              ng += g * g;
+              mabs = std::max(mabs, std::abs(a - g));
+            }
+            const double cos_sim =
+                (nr > 0.0 && ng > 0.0) ? (dot / std::sqrt(nr * ng)) : 1.0;
+            min_cos = std::min(min_cos, cos_sim);
+            worst_max_abs = std::max(worst_max_abs, mabs);
+            if (cos_sim < 0.99999 || mabs > 1.0e-2) {
+              throw std::runtime_error(
+                  "WI4.1 gqa4_t4 parity failed (causal=" +
+                  std::to_string(causal ? 1 : 0) + " tok=" + std::to_string(tok) +
+                  " ctx=" + std::to_string(ctx) +
+                  " cos=" + std::to_string(cos_sim) +
+                  " max_abs=" + std::to_string(mabs) + ")");
+            }
+          }
+        }
+      }
+      report["wi41_gqa4_t4_checked"] = true;
+      report["wi41_gqa4_t4_min_cos"] = min_cos;
+      report["wi41_gqa4_t4_worst_max_abs"] = worst_max_abs;
     }
     std::ofstream(std::filesystem::path(argv[2]) / "native-traces.json")
         << traces.dump();

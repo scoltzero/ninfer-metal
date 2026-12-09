@@ -70,7 +70,11 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
                          bool allow_decoupled_kv_pool) {
   const bool has_gdn = c.linear_attention_layers() > 0;
   const bool has_mla = c.mla_attention_layers() > 0;
-  const U32 max_ws_rows = c.num_experts > 1 ? 4096U : 2048U;
+  // [MODEL:Qwen3.8-Flash-Next] Allow 8192-row primary prefill workspace for E=512, H=2560.
+  const bool is_flash_next =
+      c.is_qwen4_exp && c.hidden_size == 2560 && c.num_experts == 512;
+  const U32 max_ws_rows =
+      is_flash_next ? 8192U : (c.num_experts > 1 ? 4096U : 2048U);
   if (max_context == 0 || workspace_rows == 0 || workspace_rows > max_ws_rows ||
       c.num_hidden_layers <= 0 ||
       c.layer_types.size() != std::size_t(c.num_hidden_layers) ||

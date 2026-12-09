@@ -2505,6 +2505,105 @@ void test_default_config_auto_discovery_tilde_and_auto_spec() {
     }
   }
 
+  // [MODEL:Qwen3.8-Flash-Next] Sibling DFlash2-Q8 (is_causal=false) auto-discovery,
+  // BF16 fallback on missing/causal/invalid Q8, MTP fallback when no DFlash2 exists,
+  // and explicit --draft-dir override.
+  {
+    const auto fn_root = spec_root / "flash-next-companion";
+    const auto fn_model = fn_root / "Qwen3.8-Flash-Next-MIVFP4e-P3";
+    const auto fn_q8 = fn_root / "Qwen3.8-Flash-Next-DFlash2-Q8";
+    const auto fn_bf16 = fn_root / "Qwen3.8-Flash-Next-DFlash2";
+    const auto fn_custom = fn_root / "custom-draft";
+    std::filesystem::create_directories(fn_model);
+    std::filesystem::create_directories(fn_custom);
+    std::ofstream(fn_model / "config.json") << R"({
+      "model_type": "qwen4_exp",
+      "hidden_size": 2560,
+      "num_hidden_layers": 48,
+      "hc_count": 4,
+      "hc_lowrank": 320,
+      "indexer_n_heads": 4,
+      "indexer_kv_heads": 1,
+      "indexer_head_dim": 128,
+      "indexer_budget": 2048,
+      "indexer_compress_ratio": 4,
+      "num_experts": 512,
+      "num_experts_per_tok": 10,
+      "moe_intermediate_size": 640,
+      "vocab_size": 248320,
+      "num_attention_heads": 24,
+      "num_key_value_heads": 2,
+      "head_dim": 256,
+      "mtp_num_hidden_layers": 1
+    })";
+    std::ofstream(fn_model / "model.miv") << "dummy";
+    std::ofstream(fn_custom / "config.json") << R"({"is_causal": false})";
+    std::ofstream(fn_custom / "model.miv") << "dummy";
+
+    // (a) No DFlash2 companion present -> falls back smoothly to embedded 1L MTP.
+    const auto r_mtp = resolve_for(fn_model);
+    check(r_mtp.spec_backend == SpeculativeBackend::mtp,
+          "Flash-Next without DFlash2 companion must fall back to embedded MTP");
+
+    // (b) Missing Q8 with BF16 present -> falls back to BF16 DFlash2.
+    std::filesystem::create_directories(fn_bf16);
+    std::ofstream(fn_bf16 / "config.json") << R"({"is_causal": false})";
+    std::ofstream(fn_bf16 / "model.miv") << "dummy";
+    const auto r_fn_bf16 = resolve_for(fn_model);
+    check(r_fn_bf16.spec_backend == SpeculativeBackend::dflash2 &&
+              r_fn_bf16.draft_dir == fn_bf16.string() &&
+              r_fn_bf16.draft_artifact == (fn_bf16 / "model.miv").string(),
+          "Flash-Next missing Q8 failed to fall back to BF16 DFlash2");
+
+    // (c) Q8 with is_causal=true, missing is_causal, or non-bool is_causal -> rejected -> BF16.
+    std::filesystem::create_directories(fn_q8);
+    std::ofstream(fn_q8 / "model.miv") << "dummy";
+    for (const char *bad_cfg :
+         {R"({"is_causal": true})", R"({"hidden_size": 2560})",
+          R"({"is_causal": "false"})"}) {
+      std::ofstream(fn_q8 / "config.json") << bad_cfg;
+      const auto r_bad = resolve_for(fn_model);
+      check(r_bad.spec_backend == SpeculativeBackend::dflash2 &&
+                r_bad.draft_dir == fn_bf16.string() &&
+                r_bad.draft_artifact == (fn_bf16 / "model.miv").string(),
+            std::string("Flash-Next invalid/causal Q8 should fall back to BF16: ") +
+                bad_cfg);
+    }
+
+    // (d) Q8 with is_causal=false -> auto-selected over BF16 (--spec-backend auto and dflash2).
+    std::ofstream(fn_q8 / "config.json") << R"({"is_causal": false})";
+    const auto r_fn_q8 = resolve_for(fn_model);
+    check(r_fn_q8.spec_backend == SpeculativeBackend::dflash2 &&
+              r_fn_q8.draft_dir == fn_q8.string() &&
+              r_fn_q8.draft_artifact == (fn_q8 / "model.miv").string(),
+          "Flash-Next non-causal Q8 companion was not auto-selected over BF16");
+    {
+      const auto explicit_df_cfg = parse_args(
+          {"ninfer-metal-serve", "--no-default-config", "--model-dir",
+           fn_model.string(), "--spec-backend", "dflash2"});
+      const auto explicit_df_models = resolve_model_configs(explicit_df_cfg);
+      check(explicit_df_models.size() == 1, "expected 1 Flash-Next dflash2 model");
+      const auto lo = to_load_options(explicit_df_models.front());
+      check(lo.draft_dir == fn_q8.string(),
+            "to_load_options(--spec-backend dflash2) failed to auto-select Flash-Next Q8");
+    }
+
+    // (e) Explicit --draft-dir overrides unconditionally.
+    {
+      const auto ov_cfg = parse_args(
+          {"ninfer-metal-serve", "--no-default-config", "--model-dir",
+           fn_model.string(), "--draft-dir", fn_custom.string(),
+           "--spec-backend", "auto"});
+      const auto ov_models = resolve_model_configs(ov_cfg);
+      check(ov_models.size() == 1 &&
+                ov_models.front().spec_backend == SpeculativeBackend::dflash2 &&
+                ov_models.front().draft_dir == fn_custom.string() &&
+                to_load_options(ov_models.front()).draft_dir ==
+                    fn_custom.string(),
+            "explicit --draft-dir failed to override Flash-Next Q8 companion");
+    }
+  }
+
   const auto help = format_help_string();
   check(help.find("--no-default-config") != std::string::npos &&
             help.find("auto|none|mtp|dflash2") != std::string::npos,

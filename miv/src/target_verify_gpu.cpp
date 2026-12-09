@@ -592,9 +592,6 @@ TargetGpuPreparedSelect TargetGpuVerifier::prepare_select_gpu_proposals(
   const bool use_rejection =
       rejection && p.fast_64tg_topk && sampling.temperature > 0.0F &&
       width > 1U;
-  if (use_rejection && sampling.top_k == 0U)
-    throw std::invalid_argument(
-        "GPU-proposal rejection select requires bounded top_k");
   TargetGpuPreparedSelect prep;
   prep.absolute_position = absolute_position;
   prep.width = width;
@@ -768,9 +765,11 @@ TargetGpuVerifier::prepare_select(std::span<const SelectorStep> proposals,
 }
 
 TargetGpuVerifyDecision
-TargetGpuVerifier::finish_prepared_select(TargetGpuPreparedSelect &&prep,
-                                          bool already_executed,
-                                          MetalSubmission batched_submission) {
+TargetGpuVerifier::finish_prepared_select(
+    TargetGpuPreparedSelect &&prep, bool already_executed,
+    MetalSubmission batched_submission,
+    std::span<const SelectorStep> fallback_proposals,
+    const GpuSamplingOptions *fallback_sampling) {
   auto &p = *impl_;
   const U32 width = prep.width;
   if (prep.coupled) {
@@ -787,11 +786,15 @@ TargetGpuVerifier::finish_prepared_select(TargetGpuPreparedSelect &&prep,
                                  .parameters = &cp.profile.parameters}};
       sub = p.context.execute_batch(calls);
     }
+    const auto fb_props =
+        prep.legacy_proposals.empty()
+            ? fallback_proposals
+            : std::span<const SelectorStep>(prep.legacy_proposals);
+    const auto *fb_samp =
+        prep.legacy_proposals.empty() ? fallback_sampling : &prep.legacy_sampling;
     return p.finish_coupled_submission(
         std::span<const PositionSamplingRow>(prep.rows).first(width), width,
-        prep.proposal_count, prep.use_icb, std::move(sub),
-        prep.legacy_proposals,
-        prep.legacy_proposals.empty() ? nullptr : &prep.legacy_sampling);
+        prep.proposal_count, prep.use_icb, std::move(sub), fb_props, fb_samp);
   }
   TargetGpuVerifyDecision result;
   if (already_executed) {

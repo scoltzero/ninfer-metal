@@ -12,6 +12,7 @@
 #include "mxfp4_nax_cache.h"
 #include "omlx_m5/execution_contract.h"
 #include "omlx_m5/kv_page_pool.h"
+#include "omlx_m5/uma_memory_arbiter.h"
 #include "qwen4_index.h"
 #include "silicon_tuning.h"
 #include "w4a4_nax.h"
@@ -582,13 +583,26 @@ resolve_pretiled_kl32_affine_planes(const MaterializedWeightView &w,
   return std::nullopt;
 }
 
+// [MODEL:Qwen3.8-Flash-Next] Allow 8192-row primary prefill workspace on >=192 GiB UMA hosts.
+bool qwen_allow_8k_prefill_workspace(
+    const QwenModelConfig &config,
+    std::uint64_t physical_memory_bytes) noexcept {
+  const std::uint64_t eff_phys =
+      physical_memory_bytes ? physical_memory_bytes
+                            : detect_physical_memory_bytes();
+  return config.is_qwen4_exp && config.hidden_size == 2560 &&
+         config.num_experts == 512 && eff_phys >= (192ULL << 30) &&
+         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_PREFILL_CHUNK_8K");
+}
+
 U32 resolve_qwen_primary_workspace_rows(
     U32 max_context, bool inspect_tensors, bool sparse_moe,
-    PrefillWorkspaceMode workspace_mode) noexcept {
-  U32 mode_cap = sparse_moe ? 4096U : 2048U;
+    PrefillWorkspaceMode workspace_mode, bool allow_8k_workspace) noexcept {
+  U32 mode_cap =
+      sparse_moe ? (allow_8k_workspace ? 8192U : 4096U) : 2048U;
   switch (workspace_mode) {
   case PrefillWorkspaceMode::Performance:
-    mode_cap = sparse_moe ? 4096U : 2048U;
+    mode_cap = sparse_moe ? (allow_8k_workspace ? 8192U : 4096U) : 2048U;
     break;
   case PrefillWorkspaceMode::Balanced:
     mode_cap = sparse_moe ? 2048U : 1024U;
@@ -600,7 +614,8 @@ U32 resolve_qwen_primary_workspace_rows(
   U32 cap = inspect_tensors ? std::min<U32>(1024U, mode_cap) : mode_cap;
   if (const char *env = std::getenv("OMLX_M5_PREFILL_CHUNK_SIZE")) {
     const unsigned long parsed = std::strtoul(env, nullptr, 10);
-    if (parsed >= 64UL && parsed <= 4096UL) {
+    const unsigned long max_env = allow_8k_workspace ? 8192UL : 4096UL;
+    if (parsed >= 64UL && parsed <= max_env) {
       cap = static_cast<U32>(parsed);
     }
   }
@@ -649,7 +664,11 @@ public:
                             : resolve_qwen_primary_workspace_rows(
                                   max_context, inspect_tensors_workspace,
                                   this->config.num_experts > 1,
-                                  prefill_options.workspace_mode)),
+                                  prefill_options.workspace_mode,
+                                  qwen_allow_8k_prefill_workspace(
+                                      this->config,
+                                      prefill_options
+                                          .physical_memory_override_bytes))),
         feature_layers(taps.begin(), taps.end()),
         inspect_routes_enabled(inspect_routes),
         inspect_tensors_workspace(inspect_tensors_workspace),
@@ -1027,6 +1046,8 @@ public:
       router_scores_trace = allocate("router_scores_trace");
     }
     token_staging.resize(workspace_rows_);
+    pos_staging.resize(workspace_rows_);
+    akv_pos_staging.resize(workspace_rows_);
 
     for (const auto &stage : layers.global_stages()) {
       if (stage.role == "embedding")
@@ -2360,6 +2381,10 @@ public:
   }
 
   ~Impl() {
+    try {
+      drain_pending_uma_copy();
+    } catch (...) {
+    }
     if (shared_primary_ != nullptr && shared_primary_->impl_) {
       std::scoped_lock lock(shared_primary_->impl_->shared_secondaries_mu_);
       auto &sec = shared_primary_->impl_->shared_secondaries_;
@@ -2424,7 +2449,7 @@ public:
       pp.profiles.clear();
 
     for (U32 capacity : {1U, 2U, 4U, 8U, 12U, 16U, 24U, 32U, 64U, 128U, 256U,
-                         512U, 1024U, 2048U, 4096U}) {
+                         512U, 576U, 768U, 1024U, 2048U, 4096U, 8192U}) {
       if (capacity > workspace_rows_ || capacity > max_context)
         break;
       profiles.push_back(compile(capacity, false));
@@ -2496,7 +2521,12 @@ public:
                                  max_active_env};
       // [MODEL:Qwen4-35B-A3B] Add 512 (enables 0-scratch t1_single_pass_hd256 under speculative_enabled)
       // and 16384 (tightens 8K..16K QSA 2-pass indexer TGs on W2/W3/W4) split envelopes.
-      if (config.is_qwen4_exp && h == 2048U && config.num_experts == 256) {
+      // [MODEL:Qwen3.8-Flash-Next] Unlock 512 & 16384 split envelopes (eliminates 8K->32K jump on Conc B=1/W1/W2/W3).
+      if (config.is_qwen4_exp &&
+          ((h == 2048U && config.num_experts == 256) ||
+           (h == 2560U && config.num_experts == 512 &&
+            !detail::forward::env_flag_enabled(
+                "OMLX_M5_DISABLE_FLASH_QSA_ENV_512_16K")))) {
         envelopes.push_back(std::min(512U, max_active_env));
         envelopes.push_back(std::min(16384U, max_active_env));
       }
@@ -2615,7 +2645,8 @@ public:
       for (U32 slot_i = 0; slot_i < 2U; ++slot_i) {
         auto &pp = prefill_pipe_[slot_i];
         const std::string tag = ".pf_pipe" + std::to_string(slot_i);
-        for (U32 capacity : {64U, 128U, 256U, 512U, 1024U, 2048U, 4096U}) {
+        for (U32 capacity : {64U, 128U, 256U, 512U, 576U, 768U, 1024U, 2048U,
+                             4096U, 8192U}) {
           if (capacity > workspace_rows_ || capacity > max_context)
             break;
           pp.profiles.push_back(compile(capacity, false, false, 0U, false, {},
@@ -3487,8 +3518,11 @@ public:
             : 0U;
     const bool defer_idx_t1 = (e.profile.capacity == 1U);
     // [MODEL:Qwen4-35B-A3B] Defer QSA index_qk_proj up to M<=24 so packed/verify QKV+index_qk stays 4-in-1 fused.
+    // [MODEL:Qwen3.8-Flash-Next] Defer QSA index_qk_proj up to M<=24 on B=2..4 verify.
     const U32 defer_idx_bm8_cap =
-        (config.is_qwen4_exp && h == 2048U && config.num_experts == 256)
+        (config.is_qwen4_exp &&
+         ((h == 2048U && config.num_experts == 256) ||
+          (h == 2560U && config.num_experts == 512)))
             ? 24U
             : 8U;
     const bool defer_idx_bm8 =
@@ -6336,11 +6370,17 @@ public:
                 : ((qsa_kv_mode == 0U)
                        ? "qwen4_sparse_attention_prefill_nax_bf16_hd256"
                        : nullptr);
+        // [MODEL:Qwen3.8-Flash-Next] Exact FP16/BF16 QSA NAX prefill (zero INT8 QK Sage2)
+        // runs out-of-the-box under default ExactNax when !compiling_verify_exact_t1_ && !strict_two_pass_attn_.
+        const bool allow_q4_flash_exact_qsa_nax =
+            c.is_qwen4_exp && h == 2560U && c.num_experts == 512 &&
+            !compiling_verify_exact_t1_ && !strict_two_pass_attn_;
         const bool use_qsa_nax_prefill =
             !compiling_verify_ && !q4_rtb_disabled && !split && (t >= 16U) &&
             (want_nax_prefill_fn != nullptr) &&
             (sage2_enabled_ ||
-             prefill_options_.attention_mode == PrefillAttentionMode::Sage2) &&
+             prefill_options_.attention_mode == PrefillAttentionMode::Sage2 ||
+             allow_q4_flash_exact_qsa_nax) &&
             has_optional_kernel("attention_sage2", want_nax_prefill_fn);
         // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1B: 256-thr (8-SG, <=54 GPR)
         // exact [8, 256] GQA-8 MMA Split-KV for affine4_planar (kv_mode == 2)
@@ -6348,6 +6388,9 @@ public:
         // within <0.5 BF16 ULP and runs under PositionCoupledV1 just like gqa12_mma.
         const bool allow_q4_35b_gqa8_mma =
             c.is_qwen4_exp && h == 2048U && c.num_experts == 256;
+        // [MODEL:Qwen3.8-Flash-Next] Stage 3 WI3.1: Gate 512-thr 16-SG GQA-12 MMA Split-KV
+        // alongside allow_q4_35b_gqa8_mma (!compiling_verify_exact_t1_ & !strict_two_pass_attn_).
+        const bool allow_q4_flash_gqa12_mma16sg = allow_q4_flash_exact_qsa_nax;
         // [MODEL:Qwen4-35B-A3B] Stage 8 WI2: Gate G=4 exact-union shared-KV
         // prefill NAX to Sage2 Route-B prefill (off ExactNax / strict_two_pass /
         // compiling_verify_exact_t1_) and exact Qwen4-35B-A3B geometry
@@ -6369,7 +6412,28 @@ public:
             has_optional_kernel("attention_sage2",
                                 "qwen4_qsa_prefill_union_g4") &&
             has_optional_kernel("attention_sage2", want_g4_prefill_fn);
-        if (allow_q4_35b_prefill_g4) {
+        // [MODEL:Qwen3.8-Flash-Next] Stage 3 WI3.2: Gate G=4 Exact-Union 3-Tile GQA=12 NAX
+        // on Sage2 Route-B prefill & Flash-Next geometry (h==2560 && E==512 && gqa==12).
+        const char *want_flash_g4_fn =
+            (qsa_kv_mode == 2U)
+                ? "qwen4_sparse_attention_prefill_g4_gqa12_nax_affine4_planar_hd256"
+                : ((qsa_kv_mode == 0U)
+                       ? "qwen4_sparse_attention_prefill_g4_gqa12_nax_bf16_hd256"
+                       : nullptr);
+        const bool allow_q4_flash_prefill_g4 =
+            use_qsa_nax_prefill && !compiling_verify_exact_t1_ &&
+            !strict_two_pass_attn_ && c.is_qwen4_exp && h == 2560U &&
+            c.num_experts == 512 && c.num_key_value_heads > 0 &&
+            (c.num_attention_heads / c.num_key_value_heads) == 12 &&
+            c.indexer_compress_ratio == 4 &&
+            (c.indexer_budget / c.indexer_compress_ratio) <= 512 &&
+            (want_flash_g4_fn != nullptr) &&
+            !detail::forward::qwen4_index_env_enabled(
+                "OMLX_M5_DISABLE_Q4_PREFILL_G4") &&
+            has_optional_kernel("attention_sage2",
+                                "qwen4_qsa_prefill_union_g4") &&
+            has_optional_kernel("attention_sage2", want_flash_g4_fn);
+        if (allow_q4_35b_prefill_g4 || allow_q4_flash_prefill_g4) {
           ensure_qsa_union_scratch((std::max<U32>(workspace_rows_, t) + 3U) /
                                    4U);
         }
@@ -6385,7 +6449,11 @@ public:
             qsa_split_done_buf_, use_qsa_nax_prefill,
             /*allow_dynamic_gqa12_bt=*/false, allow_q4_35b_gqa8_mma,
             allow_q4_35b_prefill_g4, qsa_union_packed_buf_,
-            qsa_union_count_buf_);
+            qsa_union_count_buf_, allow_q4_flash_gqa12_mma16sg,
+            allow_q4_flash_prefill_g4,
+            /*mark_used_sage2=*/
+            (sage2_enabled_ ||
+             prefill_options_.attention_mode == PrefillAttentionMode::Sage2));
         if (qsa_pos_patches) {
           for (const U64 off : offs)
             qsa_pos_patches->emplace_back(off, 4U);
@@ -7291,7 +7359,7 @@ public:
   U32 select_forward_bucket_capacity(U32 count, U32 slot_max_context) const {
     const U32 limit = std::min(slot_max_context, workspace_rows_);
     for (U32 cap : {1U, 2U, 4U, 8U, 12U, 16U, 24U, 32U, 64U, 128U, 256U, 512U,
-                    1024U, 2048U, 4096U}) {
+                    576U, 768U, 1024U, 2048U, 4096U, 8192U}) {
       if (cap > limit)
         break;
       if (count <= cap)
@@ -7398,23 +7466,33 @@ public:
                   so.page_pool->logical_table_buffer().size()}
             : Ref{};
     const Ref page_scores_ref = use_logical_qsa_pages ? kv_page_scores_ : Ref{};
+    // [MODEL:Qwen3.8-Flash-Next] Exact FP16/BF16 QSA indexer NAX works out-of-the-box under ExactNax.
+    const bool allow_q4_flash_exact_idx_nax =
+        config.is_qwen4_exp && h == 2560U && config.num_experts == 512 &&
+        !compiling_verify_exact_t1_ && !strict_two_pass_attn_ &&
+        !detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_DISABLE_Q4_PREFILL_RTB");
     const bool use_route_b_nax =
         !compiling_verify_ && (t >= 16U) &&
         (sage2_enabled_ ||
-         prefill_options_.attention_mode == PrefillAttentionMode::Sage2) &&
+         prefill_options_.attention_mode == PrefillAttentionMode::Sage2 ||
+         allow_q4_flash_exact_idx_nax) &&
         has_optional_kernel("attention_sage2", "qwen4_index_scores_nax");
     // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1A: 0-ULP bit-exact 8-query shared
     // pooled-key QSA indexer for M=2..8 (identical FP accumulation order to T=1
     // & bt_multi_scores -> PositionCoupledV1 / RowExactPortableV1 safe!).
-    const bool allow_q4_35b_shared_bt8 =
-        config.is_qwen4_exp && h == 2048U && config.num_experts == 256;
+    // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP 8-query shared pooled-key QSA indexer (M=2..8).
+    const bool allow_q4_shared_bt8 =
+        config.is_qwen4_exp &&
+        ((h == 2048U && config.num_experts == 256) ||
+         (h == 2560U && config.num_experts == 512));
     emit_qwen4_index(e, config, so.max_context, t, index_qk, sb.index_raw,
                      sb.index_pooled, direct(b.get("index_q_layernorm"), d),
                      direct(b.get("index_k_layernorm"), d), index_query,
                      index_scores, index_selected, 0, 1,
                      rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{},
                      Ref{}, qsa_pages_ref, page_scores_ref, 64U,
-                     use_route_b_nax, allow_q4_35b_shared_bt8);
+                     use_route_b_nax, allow_q4_shared_bt8);
   }
 
   bool has_optional_kernel(const std::string &lib, const std::string &fn) {
@@ -7757,8 +7835,12 @@ public:
     // once gdn_layer.metal exposes omlx_m5_qwen4_gdn_verify_t8_{s4|s8}_mega*).
     // [MODEL:Qwen4-35B-A3B] Also allow 2-dispatch mega + replay_prefix_commit_history
     // for non-verify T=2..8 (cutting 4->2 dispatches/layer across 30 GDN layers, 0-ULP).
+    // [MODEL:Qwen3.8-Flash-Next] Unlock non-verify T=2..8 1-dispatch GDN mega-kernel
+    // (scratch is parameterized by kh/hv/kd/conv/gv; Flash-Next hv=48, kd=128).
     const bool q4_nonverify_t8_mega =
-        !verify && q4 && h == 2048U && config.num_experts == 256 &&
+        !verify && q4 &&
+        ((h == 2048U && config.num_experts == 256) ||
+         (h == 2560U && config.num_experts == 512)) &&
         !compiling_verify_exact_t1_ && !inspect_tensors_workspace &&
         !eff_out_w4a4 && !eff_out_w4a8 && !out_f16 && t >= 2U && t <= 8U &&
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_SPEC_FUSION") &&
@@ -7780,14 +7862,8 @@ public:
           slices = U32(v);
         }
       }
-      std::string mega_fn = "omlx_m5_qwen4_gdn_verify_t8_";
-      mega_fn += (slices == 8U) ? "s8_mega" : "s4_mega";
-      if (!sig_gate)
-        mega_fn += "_silu";
-      if (out_f16)
-        mega_fn += "_f16";
-      if (st_f16)
-        mega_fn += "_f16state";
+      const std::string mega_fn = detail::forward::gdn_verify_t8_mega_kernel_name(
+          slices, sig_gate, out_f16, st_f16);
       if (has_optional_kernel("gdn_layer", mega_fn)) {
         ensure_gdn_mega_scratch();
         if (q4_nonverify_t8_mega) {
@@ -8679,15 +8755,26 @@ public:
     }
     if (input_is_a8 && !verify &&
         moe_w4a8_nax_runtime_eligible(context, libraries) &&
-        ensure_a8_quant(e, norm, h, explicit_t, gw.has_fwht64()) &&
-        emit_moe_w4a8_nax_ffn(
-            e, moe_nax_ws, gw, uw, dw, a8_qa, a8_sa, a8_ra, w4a8_nax_mp(t),
-            route_ids, config.is_qwen4_exp ? q4_unit_scores : route_scores,
-            expert_output, reduced_out, t, h, f, top_k, num_exp, explicit_t,
-            eff_fused_router_logits,
-            /*emit_reduce=*/false, w4a8_down_proj_)) {
-      wrote_expert_output = true;
-      return true;
+        ensure_a8_quant(e, norm, h, explicit_t, gw.has_fwht64())) {
+      // [MODEL:Qwen3.8-Flash-Next] Inline 0-ULP route_scores scaling in W4A8 down_scatter
+      // to eliminate route_scores reload + 48*T*10*2560 BF16 multiplies in shared_combine.
+      const bool w4a8_inline_q4_scores =
+          config.is_qwen4_exp && num_exp == 512U && h == 2560U &&
+          (expert_output_weighted != nullptr) &&
+          !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_W4A8_INLINE_Q4_SCORES");
+      if (emit_moe_w4a8_nax_ffn(
+              e, moe_nax_ws, gw, uw, dw, a8_qa, a8_sa, a8_ra, w4a8_nax_mp(t),
+              route_ids,
+              (config.is_qwen4_exp && !w4a8_inline_q4_scores) ? q4_unit_scores
+                                                              : route_scores,
+              expert_output, reduced_out, t, h, f, top_k, num_exp, explicit_t,
+              eff_fused_router_logits,
+              /*emit_reduce=*/false, w4a8_down_proj_, w4a8_inline_q4_scores)) {
+        wrote_expert_output = true;
+        if (w4a8_inline_q4_scores)
+          *expert_output_weighted = true;
+        return true;
+      }
     }
     const bool has_moe_min_env =
         (std::getenv("OMLX_M5_MOE_NAX_MIN_T") != nullptr);
@@ -9631,6 +9718,21 @@ public:
             *io_sq_slot = std::nullopt;
           return;
         }
+        // [MODEL:Qwen3.8-Flash-Next] Lock-free router_gemv + pre-FWHT64 SwiGLU + <=48-GPR par11 down_v4
+        // (0-ULP row-exact across T=1..8 for H=2560, F=640, E=512, top_k=10).
+        if (config.is_qwen4_exp && h == 2560U && num_exp == 512U && f == 640U &&
+            top_k == 10U && is_m9_miv && !trace_routes && !gw.has_fwht64() &&
+            !fuse_sq_t1 && !moe9_fused_enabled() &&
+            emit_moe11_q4_flash_v4_bt(
+                e, moe_nax_ws, rw, sgate_w, gw, uw, dw, sgw, suw, sdw,
+                affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
+                router, route_ids, route_scores, shared_gate, delta, 1U, h, f,
+                top_k, num_exp, config.norm_topk_prob, explicit_t,
+                expert_output)) {
+          if (io_sq_slot != nullptr)
+            *io_sq_slot = std::nullopt;
+          return;
+        }
         bool q4_shared_prelaunched = false;
         if (config.is_qwen4_exp) {
           if (!emit_moe9_router_qwen4_fused_bt(
@@ -9764,11 +9866,13 @@ public:
       }
     }
 
-    // [MODEL:Qwen4-35B-A3B] Route E=256, h=2048 MoE to bucketed moe_nax for M>=9
-    // when not under RowExactPortableV1; Flash-Next (E=512, h=2560) stays on 24.
+    // [MODEL:Qwen4-35B-A3B] Route E=256, h=2048 MoE to bucketed moe_nax for M>=9 when !RowExactPortableV1.
+    // [MODEL:Qwen3.8-Flash-Next] Route E=512, h=2560 MoE to bucketed moe_nax for M>=9 when !compiling_verify_exact_t1_
+    // (+4.2%..+15.0% on B=2..4 M=9..24 vs emit_moe9_mivfp4_bt; Stage 2 moe11_q4_flash_v4_bt covers M<=8).
     const U32 q4_bt_max =
-        (num_exp == 256U && h == 2048U &&
-         linear_policy != LinearNumericPolicy::RowExactPortableV1)
+        ((num_exp == 256U && h == 2048U &&
+          linear_policy != LinearNumericPolicy::RowExactPortableV1) ||
+         (num_exp == 512U && h == 2560U && !compiling_verify_exact_t1_))
             ? q4_moe9_bt_max_rows(num_exp, h)
             : q4_moe9_bt_max_rows();
     const bool q4_moe9_bt_ok =
@@ -9802,7 +9906,7 @@ public:
           can_moe9_mivfp4(
               moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
               affine_nax_active() ? affine_nax_cache.get() : nullptr, t, h, f,
-              shared_f_bt, top_k, num_exp, expert_output);
+              shared_f_bt, top_k, num_exp, expert_output, q4_bt_max);
       if (is_m9_mx_bt || is_m9_miv_bt) {
         bool fused_sgate = false;
         bool router_done = false;
@@ -9864,6 +9968,22 @@ public:
             *io_sq_slot = std::nullopt;
           return;
         }
+        // [MODEL:Qwen3.8-Flash-Next] Wave 1..3 BM<=8 NAX+L2-coalesced MoE v4
+        // (0-ULP row-exact across T=1..8 for H=2560, F=640, E=512, top_k=10).
+        if (config.is_qwen4_exp && h == 2560U && num_exp == 512U && f == 640U &&
+            top_k == 10U && t >= 2U && t <= 8U && is_m9_miv_bt &&
+            !trace_routes && !gw.has_fwht64() && !fuse_sq_bt &&
+            !moe9_fused_enabled() &&
+            emit_moe11_q4_flash_v4_bt(
+                e, moe_nax_ws, rw, sgate_w, gw, uw, dw, sgw, suw, sdw,
+                affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
+                router, route_ids, route_scores, shared_gate, delta, t, h, f,
+                top_k, num_exp, config.norm_topk_prob, explicit_t,
+                expert_output)) {
+          if (io_sq_slot != nullptr)
+            *io_sq_slot = std::nullopt;
+          return;
+        }
         if (config.is_qwen4_exp) {
           if (!emit_moe9_router_qwen4_fused_bt(
                   e, rw, &sgate_w,
@@ -9914,7 +10034,7 @@ public:
                    route_ids, route_scores, shared_gate, hidden, t, h, f,
                    explicit_t, Ref{}, rms_sq_buf, *out_sq_slot,
                    /*fuse_add_sq=*/true, top_k, num_exp, config.is_qwen4_exp,
-                   expert_output))) {
+                   expert_output, q4_bt_max))) {
             *io_sq_slot = out_sq_slot;
           } else {
             if (!emit_moe9_mivfp4_fused_ffn_bt(
@@ -9925,12 +10045,17 @@ public:
                     silicon_tuning.gpu_cores, explicit_t, Ref{}, Ref{}, 0u,
                     false, top_k, num_exp, config.is_qwen4_exp,
                     expert_output)) {
-              (void)emit_moe9_mivfp4_bt(
+              const bool emitted_bt = emit_moe9_mivfp4_bt(
                   e, moe_nax_ws, gw, uw, dw, sgw, suw, sdw,
                   affine_nax_active() ? affine_nax_cache.get() : nullptr, m9_in,
                   route_ids, route_scores, shared_gate, delta, t, h, f,
                   explicit_t, Ref{}, Ref{}, 0u, false, top_k, num_exp,
-                  config.is_qwen4_exp, expert_output);
+                  config.is_qwen4_exp, expert_output, q4_bt_max);
+              if (!emitted_bt) {
+                throw std::runtime_error(
+                    "emit_moe9_mivfp4_bt rejected rows already accepted by "
+                    "can_moe9_mivfp4");
+              }
             }
             if (io_sq_slot != nullptr)
               *io_sq_slot = std::nullopt;
@@ -9961,8 +10086,11 @@ public:
     bool q4_nax_fused_sgate = false;
     bool q4_nax_fused_router = false;
     // [MODEL:Qwen4-35B-A3B] Lift 1-dispatch fused Qwen4 router + shared_gate cap from 24 to 64 rows for E=256, h=2048.
+    // [MODEL:Qwen3.8-Flash-Next] Lift 1-dispatch fused Qwen4 router + shared_gate cap to 64 rows for E=512, h=2560.
     const U32 q4_fused_router_max_t =
-        (num_exp == 256U && h == 2048U) ? 64U : 24U;
+        ((num_exp == 256U && h == 2048U) || (num_exp == 512U && h == 2560U))
+            ? 64U
+            : 24U;
     if (config.is_qwen4_exp && !moe_has_bypass && !trace_routes &&
         !moe_override && !input_is_a8 && !input_is_a4 && t >= 2U &&
         t <= q4_fused_router_max_t &&
@@ -10062,6 +10190,11 @@ public:
                              {.width = q4_comb_w}, {.width = 128},
                              {expert_output, route_scores, delta});
           e.dynamic(red, 3, words({t, top_k, h, 0}), tok_w0);
+        } else if (config.is_qwen4_exp) {
+          auto &red = e.emit("qwen_forward", "qwen4_unweighted_topk_reduce",
+                             {.width = q4_comb_w}, {.width = 128},
+                             {expert_output, delta});
+          e.dynamic(red, 2, words({t, top_k, h, 0}), tok_w0);
         } else {
           auto &red = e.emit("mlp", "omlx_m5_moe_topk_reduce",
                              {.width = U64(t) * h}, {.width = 128},
@@ -10159,6 +10292,12 @@ public:
                      {.width = q4_comb_w}, {.width = 128},
                      {expert_output, route_scores, shared, shared_gate, delta});
           e.dynamic(combine, 5, words({t, top_k, h, 0}), tok_w0);
+        } else if (config.is_qwen4_exp) {
+          auto &combine =
+              e.emit("qwen_forward", "qwen4_unweighted_shared_combine",
+                     {.width = q4_comb_w}, {.width = 128},
+                     {expert_output, shared, shared_gate, delta});
+          e.dynamic(combine, 4, words({t, top_k, h, 0}), tok_w0);
         } else {
           auto &combine =
               e.emit("mlp", "omlx_m5_moe_topk_shared_combine",
@@ -10179,6 +10318,11 @@ public:
                              {.width = q4_comb_w}, {.width = 128},
                              {expert_output, route_scores, delta});
           e.dynamic(red, 3, words({t, top_k, h, 0}), tok_w0);
+        } else if (config.is_qwen4_exp) {
+          auto &red = e.emit("qwen_forward", "qwen4_unweighted_topk_reduce",
+                             {.width = q4_comb_w}, {.width = 128},
+                             {expert_output, delta});
+          e.dynamic(red, 2, words({t, top_k, h, 0}), tok_w0);
         } else {
           auto &red = e.emit("mlp", "omlx_m5_moe_topk_reduce",
                              {.width = U64(t) * h}, {.width = 128},
@@ -10402,6 +10546,21 @@ public:
         (flash_nax_prefill_ ? ".fnax1" : "") +
         (kv_accel_decoupled_ ? ".kva1" : "") +
         (config.is_qwen4_exp && sage2_enabled_ ? ".q4s2" : "") +
+        ((config.is_qwen4_exp && config.hidden_size == 2560 &&
+          config.num_experts == 512)
+             ? (std::string(detail::forward::qwen4_index_env_enabled(
+                                "OMLX_M5_DISABLE_Q4_PREFILL_RTB")
+                                ? ".q4fn_rtb0"
+                                : "") +
+                std::string(detail::forward::qwen4_index_env_enabled(
+                                "OMLX_M5_DISABLE_Q4_PREFILL_G4")
+                                ? ".q4fn_g4_0"
+                                : "") +
+                std::string(detail::forward::qwen4_index_env_enabled(
+                                "OMLX_M5_DISABLE_QSA_GQA12_MMA16SG")
+                                ? ".q4fn_mma0"
+                                : ""))
+             : std::string{}) +
         (detail::forward::qwen4_index_env_enabled(
              "OMLX_M5_DISABLE_Q4_PREFILL_RTB")
              ? ".q4rtb0"
@@ -10442,14 +10601,25 @@ public:
                    (config.is_qwen4_exp
                         ? ".q4m9_" +
                               std::to_string(
-                                  (config.num_experts == 256 &&
-                                   config.hidden_size == 2048 &&
-                                   linear_policy !=
-                                       LinearNumericPolicy::RowExactPortableV1)
+                                  ((config.num_experts == 256 &&
+                                    config.hidden_size == 2048 &&
+                                    linear_policy !=
+                                        LinearNumericPolicy::RowExactPortableV1) ||
+                                   (config.num_experts == 512 &&
+                                    config.hidden_size == 2560))
                                       ? q4_moe9_bt_max_rows(
                                             U32(config.num_experts),
                                             U32(config.hidden_size))
-                                      : q4_moe9_bt_max_rows())
+                                      : q4_moe9_bt_max_rows()) +
+                              (config.hidden_size == 2560 &&
+                                       config.num_experts == 512
+                                   ? ".fn_m9_8"
+                                   : "") +
+                              (config.hidden_size == 2560 &&
+                                       config.num_experts == 512 &&
+                                       !flash_moe_v4_enabled()
+                                   ? ".fmv4_0"
+                                   : "")
                         : "") +
                    (std::getenv("OMLX_M5_MOE_NAX_MIN_T") ? ".mne1" : "")
              : "") +
@@ -10489,6 +10659,15 @@ public:
       if (config.is_qwen4_exp && h == 2048U && config.num_experts == 256 &&
           detail::forward::env_flag_enabled("OMLX_M5_DISABLE_HC_GN_INJ_FUSE")) {
         key += ".hcgni0";
+      }
+      // [MODEL:Qwen3.8-Flash-Next] Reflect small-BM W4A8 MoE disable/override flags in execution identity.
+      if (config.is_qwen4_exp && h == 2560U && config.num_experts == 512) {
+        if (detail::forward::w4a8_moe_small_bm_disabled()) {
+          key += ".w4sbm0";
+        } else if (const U32 fbm = detail::forward::w4a8_moe_force_bm();
+                   fbm != 0U) {
+          key += ".w4fbm" + std::to_string(fbm);
+        }
       }
     }
     if (w4a4_nax_enabled_) {
@@ -10606,6 +10785,31 @@ public:
     }
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_T1_S16"))
       key += ".gdns16off";
+    // [MODEL:Qwen3.8-Flash-Next] Reflect Stage 5C A/B & rollback flags in ICB cache key.
+    if (is_q4_flash_key) {
+      if (detail::forward::env_flag_enabled(
+              "OMLX_M5_DISABLE_FLASH_QSA_ENV_512_16K")) {
+        key += ".fqenv0";
+      }
+      if (detail::forward::env_flag_enabled(
+              "OMLX_M5_DISABLE_QSA_GQA12_MMA16SG_T1")) {
+        key += ".q16t1_0";
+      }
+      if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FLASH_HC_NAX_BM8")) {
+        key += ".hcnax0";
+      }
+      if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FLASH_HC_BT4")) {
+        key += ".hcbt4_0";
+      }
+      if (const char *env_dm = std::getenv("OMLX_M5_FLASH_MOE_DOWN_MODE");
+          env_dm != nullptr && env_dm[0] != '\0') {
+        key += ".fmdm_" + std::string(env_dm);
+      }
+      if (const char *env_um = std::getenv("OMLX_M5_FLASH_MOE_UP_MODE");
+          env_um != nullptr && env_um[0] != '\0') {
+        key += ".fmum_" + std::string(env_um);
+      }
+    }
     if (detail::forward::moe9_down_r2_disabled())
       key += ".m9dr20";
     if (detail::forward::moe9_down_r2_forced())
@@ -11570,6 +11774,7 @@ public:
     bool hc_in_up = false;
     U32 inj_slot = 0u;
     bool ple_tokens_committed = false;
+    std::optional<U32> deferred_mean_tap = std::nullopt;
 
     // 2. Shared-weight 48-layer Qwen4 trunk with per-slot GDN & QSA isolation.
     for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
@@ -11600,6 +11805,7 @@ public:
       }
 
       // [MODEL:Qwen4-35B-A3B] Fuse post-PLE attn_hc_read feature tap at layer_id = target + 1 directly into hc_read epilogue (-5 dispatches, -5 barriers).
+      // [MODEL:Qwen3.8-Flash-Next] Fuse layer L end-of-layer 4-stream HC mean tap into layer L+1 attn_hc_read (-10 dispatches, -10 barriers on T=1..8).
       std::optional<U32> fused_attn_tap = std::nullopt;
       if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
         for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
@@ -11608,6 +11814,8 @@ public:
             break;
           }
         }
+      } else if (deferred_mean_tap.has_value()) {
+        fused_attn_tap = deferred_mean_tap;
       }
       bool attn_tap_fused = false;
       hc_read(e, b.get("attn_hc_norm"), b.get("attn_input_mix_weight_down"),
@@ -11615,6 +11823,18 @@ public:
               &b.get("attn_block_inject_weight"), pending, /*use_w4a8=*/false,
               &hc_in_up, &inj_slot, total_m, Ref{}, std::nullopt, features,
               U32(feature_layers.size()), fused_attn_tap, &attn_tap_fused);
+      if (deferred_mean_tap.has_value()) {
+        if (!attn_tap_fused) {
+          const Ref hc_tap_src = hc_in_up ? hc_up : hc_hidden;
+          auto &cap = e.emit("qwen_forward", "qwen4_capture_hc_stream_mean",
+                             {.width = U64(total_m) * h}, {.width = 128},
+                             {hc_tap_src, features});
+          e.dynamic(cap, 2,
+                    words({total_m, h, streams, U32(feature_layers.size()),
+                           *deferred_mean_tap}));
+        }
+        deferred_mean_tap = std::nullopt;
+      }
       // [MODEL:Qwen4-35B-A3B] Non-intrusive post-PLE attn_hc_read feature tap at layer_id = target + 1 (SGLang PR #55681).
       if (!feature_layers.empty() && dflash2_use_post_ple_l1_tap()) {
         for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
@@ -11910,9 +12130,11 @@ public:
             e.clear_dynamic_parameter_cache();
             // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1A: 0-ULP bit-exact 8-query shared
             // pooled-key QSA indexer for M=2..8 on packed_batch slots.
-            const bool allow_q4_35b_shared_bt8 =
-                config.is_qwen4_exp && h == 2048U &&
-                config.num_experts == 256;
+            // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP 8-query shared pooled-key QSA indexer (M=2..8).
+            const bool allow_q4_shared_bt8 =
+                config.is_qwen4_exp &&
+                ((h == 2048U && config.num_experts == 256) ||
+                 (h == 2560U && config.num_experts == 512));
             const U64 idx_off = detail::forward::emit_qwen4_index(
                 e, config, sp.max_context, w_b,
                 row_slice_ref(index_qk, r_off, w_b, idx_qk_cols), sb.index_raw,
@@ -11921,7 +12143,7 @@ public:
                 slot_use_yarn ? sp.rope_yarn_table_ref_ : Ref{}, Ref{},
                 use_logical_qsa_pages ? qsa_setups[b_idx].qsa_table_ref : Ref{},
                 use_logical_qsa_pages ? sp.kv_page_scores_ : Ref{}, 64U, false,
-                allow_q4_35b_shared_bt8);
+                allow_q4_shared_bt8);
             push_pos_patch(U32(b_idx), idx_off, 1U,
                            qsa_setups[b_idx].qsa_pos_kind);
 
@@ -12029,9 +12251,28 @@ public:
                 w_b >= 2U && w_b <= 8U && gqa12_use_2pass &&
                 !detail::forward::qwen4_index_env_enabled(
                     "OMLX_M5_DISABLE_QSA_GQA8_MMA");
-            if ((gqa12_kv_ok || use_q4_35b_gqa8_mma) && !disable_gqa12_mma &&
-                gqa12_tok_ok && gqa >= 6U && gqa <= 12U && ratio == 4U &&
-                mma_base_tgs <= 128U && sp.split_max.buffer != nullptr &&
+            // [MODEL:Qwen3.8-Flash-Next] Stage 3 WI3.1: 512-thr 16-SG GQA-12 MMA Split-KV
+            // for packed_batch Wave B (M=2..8, !strict_two_pass_attn_ & !compiling_verify_exact_t1_).
+            const bool allow_q4_flash_qsa_packed =
+                config.is_qwen4_exp && config.hidden_size == 2560 &&
+                config.num_experts == 512 && gqa == 12U &&
+                config.head_dim == 256 && (kv_mode == 2U || kv_mode == 0U) &&
+                w_b >= 2U && w_b <= 8U && gqa12_use_2pass &&
+                !strict_two_pass_attn_ && !compiling_verify_exact_t1_;
+            const bool use_q4_flash_gqa12_mma16sg =
+                allow_q4_flash_qsa_packed &&
+                !detail::forward::qwen4_index_env_enabled(
+                    "OMLX_M5_DISABLE_QSA_GQA12_MMA16SG");
+            const bool use_q4_flash_gqa12_mma4sg_hi =
+                allow_q4_flash_qsa_packed && !use_q4_flash_gqa12_mma16sg &&
+                detail::forward::qwen4_index_env_enabled(
+                    "OMLX_M5_QSA_GQA12_MMA4SG_HIGH_TGS");
+            if ((gqa12_kv_ok || use_q4_35b_gqa8_mma ||
+                 use_q4_flash_gqa12_mma16sg ||
+                 use_q4_flash_gqa12_mma4sg_hi) &&
+                !disable_gqa12_mma && gqa12_tok_ok && gqa >= 6U && gqa <= 12U &&
+                ratio == 4U && mma_base_tgs <= 128U &&
+                sp.split_max.buffer != nullptr &&
                 sp.split_sum.buffer != nullptr &&
                 sp.split_output.buffer != nullptr) {
               const U64 mma_elem_bytes = (kv_mode == 0U) ? 4ULL : 2ULL;
@@ -12043,7 +12284,8 @@ public:
               const U64 max_out = sp.split_output.bytes / out_unit;
               const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
               const U32 total_target_tgs =
-                  use_q4_35b_gqa8_mma
+                  (use_q4_35b_gqa8_mma || use_q4_flash_gqa12_mma16sg ||
+                   use_q4_flash_gqa12_mma4sg_hi)
                       ? ((silicon_tuning.gpu_cores >= 64U)
                              ? ((w_b <= 4U) ? 240U : 320U)
                              : 128U)
@@ -12065,16 +12307,22 @@ public:
 
               if (gqa12_use_2pass && mma_splits >= 2U) {
                 const char *partial_fn =
-                    use_q4_35b_gqa8_mma
+                    use_q4_flash_gqa12_mma16sg
                         ? ((kv_mode == 0U)
-                               ? "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256"
-                               : "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256")
-                        : (kv_mode == 2U)
-                              ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
-                              : (kv_mode == 1U)
-                                    ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
-                                    : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256";
-                const U32 partial_thr = use_q4_35b_gqa8_mma ? 256U : 128U;
+                               ? "qwen4_sparse_attention_gqa12_mma16sg_split_partial_bf16_f32_hd256"
+                               : "qwen4_sparse_attention_gqa12_mma16sg_split_partial_affine4_planar_hd256")
+                        : use_q4_35b_gqa8_mma
+                              ? ((kv_mode == 0U)
+                                     ? "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256"
+                                     : "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256")
+                              : (kv_mode == 2U)
+                                    ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
+                                    : (kv_mode == 1U)
+                                          ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
+                                          : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256";
+                const U32 partial_thr = use_q4_flash_gqa12_mma16sg
+                                            ? 512U
+                                            : (use_q4_35b_gqa8_mma ? 256U : 128U);
                 auto &partial = e.emit(
                     "qwen_forward", partial_fn,
                     {.width = U64(mma_splits) * U64(partial_thr),
@@ -12410,13 +12658,8 @@ public:
               mega_slices = U32(sv);
           }
           const auto mega_name = [&](bool st_f16) {
-            std::string mega_fn = "omlx_m5_qwen4_gdn_verify_t8_";
-            mega_fn += (mega_slices == 8U) ? "s8_mega" : "s4_mega";
-            if (!sig_gate)
-              mega_fn += "_silu";
-            if (st_f16)
-              mega_fn += "_f16state";
-            return mega_fn;
+            return detail::forward::gdn_verify_t8_mega_kernel_name(
+                mega_slices, sig_gate, false, st_f16);
           };
           bool all_slots_ok = true;
           for (std::size_t b_idx = 0; b_idx < B && all_slots_ok; ++b_idx) {
@@ -12522,21 +12765,27 @@ public:
       // Completed 0-based layer 4-stream HC mean capture for DFlash2 across
       // packed batch rows (Flash-Next / incoai route: `hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)`).
       if (!feature_layers.empty() && !dflash2_use_post_ple_l1_tap()) {
-        for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
-          if (feature_layers[tap] != b.layer_index)
-            continue;
-          if (pending) {
-            hc_write(e, hc_in_up, inj_slot, total_m);
-            hc_in_up = false;
-            inj_slot = 0u;
-            pending = false;
+        if (const auto deferred_tap = flash_next_deferrable_mean_tap(
+                bi, total_m, /*use_w4a8=*/false, features);
+            deferred_tap.has_value()) {
+          deferred_mean_tap = deferred_tap;
+        } else {
+          for (U32 tap = 0; tap < feature_layers.size(); ++tap) {
+            if (feature_layers[tap] != b.layer_index)
+              continue;
+            if (pending) {
+              hc_write(e, hc_in_up, inj_slot, total_m);
+              hc_in_up = false;
+              inj_slot = 0u;
+              pending = false;
+            }
+            const Ref hc_tap_src = hc_in_up ? hc_up : hc_hidden;
+            auto &cap = e.emit("qwen_forward", "qwen4_capture_hc_stream_mean",
+                               {.width = U64(total_m) * h}, {.width = 128},
+                               {hc_tap_src, features});
+            e.dynamic(cap, 2,
+                      words({total_m, h, streams, U32(feature_layers.size()), tap}));
           }
-          const Ref hc_tap_src = hc_in_up ? hc_up : hc_hidden;
-          auto &cap = e.emit("qwen_forward", "qwen4_capture_hc_stream_mean",
-                             {.width = U64(total_m) * h}, {.width = 128},
-                             {hc_tap_src, features});
-          e.dynamic(cap, 2,
-                    words({total_m, h, streams, U32(feature_layers.size()), tap}));
         }
       }
     }
@@ -12862,7 +13111,7 @@ public:
     }
     U32 cap_m = workspace_rows_;
     for (U32 cand : {1U, 2U, 4U, 8U, 12U, 16U, 24U, 32U, 64U, 128U, 256U, 512U,
-                     1024U, 2048U, 4096U}) {
+                     1024U, 2048U, 4096U, 8192U}) {
       if (cand >= total_m && cand <= workspace_rows_) {
         cap_m = cand;
         break;
@@ -15029,20 +15278,8 @@ public:
       std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                   &value, 4);
     }
-    if (attention_positions.buffer) {
-      std::array<U32, 4096> positions{};
-      for (U32 i = 0; i < count; ++i)
-        positions[i] = start_pos + i;
-      const_cast<MetalBuffer *>(attention_positions.buffer)
-          ->write(std::as_bytes(std::span(positions).first(count)));
-    }
-    if (active_kv_positions.buffer) {
-      std::array<U32, 4096> akv_positions{};
-      for (U32 i = 0; i < count; ++i)
-        akv_positions[i] = active_start_pos + i;
-      const_cast<MetalBuffer *>(active_kv_positions.buffer)
-          ->write(std::as_bytes(std::span(akv_positions).first(count)));
-    }
+    upload_position_ramps(attention_positions, active_kv_positions, count,
+                          start_pos, active_start_pos);
     if (!trunk_only) {
       if (sampling_contract == SamplingContract::PositionCoupledV1) {
         const PositionSamplingRow row = make_position_sampling_row(
@@ -15558,6 +15795,7 @@ public:
   }
 
   void drain_and_invalidate_async_steps() {
+    drain_pending_uma_copy();
     if (ar_in_flight_count_ != 0U || prefill_in_flight_count_ != 0U) {
       static_cast<void>(context.submit_barrier());
       ar_in_flight_count_ = 0U;
@@ -20828,6 +21066,27 @@ public:
   std::deque<CachedPackedProfile> packed_cache_;
   std::deque<CachedDelegatedPrefillProfile> qwen4_delegated_cache_;
   std::vector<U32> token_staging;
+  std::vector<U32> pos_staging;
+  std::vector<U32> akv_pos_staging;
+  void upload_position_ramps(Ref attn_buf, Ref akv_buf, U32 count, U32 start_pos,
+                             U32 active_start_pos) {
+    if (attn_buf.buffer) {
+      if (pos_staging.size() < count)
+        pos_staging.resize(count);
+      for (U32 i = 0; i < count; ++i)
+        pos_staging[i] = start_pos + i;
+      const_cast<MetalBuffer *>(attn_buf.buffer)
+          ->write(std::as_bytes(std::span(pos_staging).first(count)));
+    }
+    if (akv_buf.buffer) {
+      if (akv_pos_staging.size() < count)
+        akv_pos_staging.resize(count);
+      for (U32 i = 0; i < count; ++i)
+        akv_pos_staging[i] = active_start_pos + i;
+      const_cast<MetalBuffer *>(akv_buf.buffer)
+          ->write(std::as_bytes(std::span(akv_pos_staging).first(count)));
+    }
+  }
   std::vector<U32> feature_layers;
   bool inspect_routes_enabled = false;
   bool inspect_tensors_workspace = false;
@@ -21207,6 +21466,20 @@ public:
   mutable std::map<U64, MetalCommandPlan> uma_feat_copy_plans_;
   mutable std::optional<MetalParameterTable> uma_feat_copy_params_;
   mutable std::set<U64> uma_live_epochs_;
+  mutable std::optional<MetalPendingSubmission> pending_uma_copy_;
+  mutable std::shared_ptr<MetalBuffer> pending_uma_slab_keepalive_;
+
+  void drain_pending_uma_copy() const {
+    if (pending_uma_copy_.has_value()) {
+      auto pending = std::move(*pending_uma_copy_);
+      pending_uma_copy_.reset();
+      auto keepalive = std::move(pending_uma_slab_keepalive_);
+      pending_uma_slab_keepalive_.reset();
+      static_cast<void>(context.wait_submission(std::move(pending)));
+    } else {
+      pending_uma_slab_keepalive_.reset();
+    }
+  }
 
   void init_uma_checkpoint_copy_plans() {
     uma_gdn_copy_buckets_ = {};
@@ -22067,20 +22340,8 @@ QwenForward::enqueue_prefill_step(std::span<const U32> tokens) {
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &val, 4);
   }
-  if (pp.attn_pos.buffer) {
-    std::array<U32, 4096> positions{};
-    for (U32 i = 0; i < count; ++i)
-      positions[i] = start_pos + i;
-    const_cast<MetalBuffer *>(pp.attn_pos.buffer)
-        ->write(std::as_bytes(std::span(positions).first(count)));
-  }
-  if (pp.active_kv_pos.buffer) {
-    std::array<U32, 4096> akv_positions{};
-    for (U32 i = 0; i < count; ++i)
-      akv_positions[i] = active_start_pos + i;
-    const_cast<MetalBuffer *>(pp.active_kv_pos.buffer)
-        ->write(std::as_bytes(std::span(akv_positions).first(count)));
-  }
+  p.upload_position_ramps(pp.attn_pos, pp.active_kv_pos, count, start_pos,
+                          active_start_pos);
   profile.parameters.write("step", profile.parameter_data);
 
   auto *page_pool = p.page_pool.get();
@@ -22275,20 +22536,8 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &val, 4);
   }
-  if (pp.attn_pos.buffer) {
-    std::array<U32, 4096> positions{};
-    for (U32 i = 0; i < count; ++i)
-      positions[i] = start_pos + i;
-    const_cast<MetalBuffer *>(pp.attn_pos.buffer)
-        ->write(std::as_bytes(std::span(positions).first(count)));
-  }
-  if (pp.active_kv_pos.buffer) {
-    std::array<U32, 4096> akv_positions{};
-    for (U32 i = 0; i < count; ++i)
-      akv_positions[i] = active_start_pos + i;
-    const_cast<MetalBuffer *>(pp.active_kv_pos.buffer)
-        ->write(std::as_bytes(std::span(akv_positions).first(count)));
-  }
+  p.upload_position_ramps(pp.attn_pos, pp.active_kv_pos, count, start_pos,
+                          active_start_pos);
   profile.parameters.write("step", profile.parameter_data);
 
   auto *page_pool = p.page_pool.get();
@@ -22530,20 +22779,8 @@ QwenPreparedStep QwenForward::prepare_batch(std::span<const U32> tokens,
                                  : p.split_batch_profiles)
                        : (verify ? p.verify_profiles : p.batch_profiles);
   const U32 active_pos = p.current_active_kv_tokens();
-  if (p.attention_positions.buffer) {
-    std::array<U32, 4096> positions{};
-    for (U32 i = 0; i < tokens.size(); ++i)
-      positions[i] = p.next_position + i;
-    const_cast<MetalBuffer *>(p.attention_positions.buffer)
-        ->write(std::as_bytes(std::span(positions).first(tokens.size())));
-  }
-  if (p.active_kv_positions.buffer) {
-    std::array<U32, 4096> akv_positions{};
-    for (U32 i = 0; i < tokens.size(); ++i)
-      akv_positions[i] = active_pos + i;
-    const_cast<MetalBuffer *>(p.active_kv_positions.buffer)
-        ->write(std::as_bytes(std::span(akv_positions).first(tokens.size())));
-  }
+  p.upload_position_ramps(p.attention_positions, p.active_kv_positions,
+                          U32(tokens.size()), p.next_position, active_pos);
   const auto found = std::find_if(
       profiles.begin(), profiles.end(), [&](const Profile &profile) {
         return tokens.size() <= profile.capacity &&
@@ -22934,20 +23171,9 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
                       p.next_position + tokens.size() - 1,
                       sampling.min_p,
                       0U};
-  if (p.attention_positions.buffer) {
-    std::array<U32, 4096> positions{};
-    for (U32 i = 0; i < tokens.size(); ++i)
-      positions[i] = p.next_position + i;
-    const_cast<MetalBuffer *>(p.attention_positions.buffer)
-        ->write(std::as_bytes(std::span(positions).first(tokens.size())));
-  }
-  if (p.active_kv_positions.buffer) {
-    std::array<U32, 4096> akv_positions{};
-    for (U32 i = 0; i < tokens.size(); ++i)
-      akv_positions[i] = active_start_pos + i;
-    const_cast<MetalBuffer *>(p.active_kv_positions.buffer)
-        ->write(std::as_bytes(std::span(akv_positions).first(tokens.size())));
-  }
+  p.upload_position_ramps(p.attention_positions, p.active_kv_positions,
+                          U32(tokens.size()), p.next_position,
+                          active_start_pos);
   if (!verify) {
     if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
       const PositionSamplingRow row = make_position_sampling_row(
@@ -23306,6 +23532,7 @@ QwenForward::resolve_kl32_affine(const MaterializedWeightView &w) const {
 const MetalBuffer &QwenForward::feature_history() const {
   if (!impl_->feature_history.buffer)
     throw std::logic_error("Qwen features not installed");
+  impl_->drain_pending_uma_copy();
   return *impl_->feature_history.buffer;
 }
 U64 QwenForward::feature_epoch() const noexcept {
@@ -23391,6 +23618,7 @@ float QwenForward::normalization_weight_offset() const noexcept {
   return impl_->normalization_weight_offset;
 }
 std::vector<std::byte> QwenForward::inspect_recurrent_state() const {
+  impl_->drain_pending_uma_copy();
   std::vector<std::byte> result;
   for (const auto &block : impl_->blocks) {
     if (block.type == LayerType::full_attention)
@@ -23845,11 +24073,15 @@ UmaSlabLayout compute_uma_slab_layout(const ImplType &p, U32 position) {
 template <class ImplType>
 void execute_uma_slab_copy(const ImplType &p, const UmaSlabLayout &layout,
                            const MetalBuffer &slab, bool pack_to_slab,
-                           U32 position) {
+                           U32 position,
+                           std::shared_ptr<MetalBuffer> keepalive = nullptr,
+                           bool async_submit = false) {
   if (layout.gdn_refs.empty() && layout.feature_bytes == 0ULL)
     return;
   if (layout.total_slab_bytes > slab.size())
     throw std::out_of_range("Qwen UMA checkpoint slab too small");
+  // Drain any previous async UMA copy before mutating shared parameter tables.
+  p.drain_pending_uma_copy();
 
   std::vector<MetalCommandInvocation> invocations;
   invocations.reserve(2);
@@ -23941,6 +24173,14 @@ void execute_uma_slab_copy(const ImplType &p, const UmaSlabLayout &layout,
   }
 
   if (!invocations.empty()) {
+    const bool use_async =
+        async_submit &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_ASYNC_UMA_COPY");
+    if (use_async) {
+      p.pending_uma_copy_ = p.context.execute_batch_async(invocations);
+      p.pending_uma_slab_keepalive_ = std::move(keepalive);
+      return;
+    }
     const auto timing = p.context.execute_batch(invocations).timing;
     static const bool trace =
         detail::forward::env_flag_enabled("OMLX_M5_TRACE_REQUESTS");
@@ -24170,8 +24410,10 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
     trace.finish("checkpoint_slab_acquire");
     try {
       execute_uma_slab_copy(p, layout, *snapshot.uma_slab, true,
-                            snapshot.position);
+                            snapshot.position, snapshot.uma_slab,
+                            /*async_submit=*/true);
     } catch (...) {
+      p.drain_pending_uma_copy();
       pool->recycle(std::move(snapshot.uma_slab));
       throw;
     }
@@ -24201,11 +24443,16 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
       } catch (...) {
       }
     }
+    p.drain_pending_uma_copy();
     pool->recycle(std::move(snapshot.uma_slab));
     throw;
   }
   trace.finish("checkpoint_kv_lease");
   return snapshot;
+}
+
+void QwenForward::drain_uma_checkpoint_sync() const {
+  impl_->drain_pending_uma_copy();
 }
 
 void QwenForward::restore_uma(const QwenUmaContinuation &snapshot,
@@ -24240,7 +24487,8 @@ void QwenForward::restore_uma(const QwenUmaContinuation &snapshot,
     }
     if (layout.total_slab_bytes > 0ULL)
       execute_uma_slab_copy(p, layout, *snapshot.uma_slab, false,
-                            snapshot.position);
+                            snapshot.position, snapshot.uma_slab,
+                            /*async_submit=*/true);
     p.ar_in_flight_count_ = 0U;
     p.ar_pipe_cursor_ = 0U;
     p.prefill_in_flight_count_ = 0U;
@@ -24420,9 +24668,13 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
       }
     }
 
+    if (source_owner->impl_) {
+      source_owner->impl_->drain_pending_uma_copy();
+    }
     if (layout.total_slab_bytes > 0ULL)
       execute_uma_slab_copy(p, layout, *snapshot.uma_slab, false,
-                            snapshot.position);
+                            snapshot.position, snapshot.uma_slab,
+                            /*async_submit=*/true);
     p.ar_in_flight_count_ = 0U;
     p.ar_pipe_cursor_ = 0U;
     p.prefill_in_flight_count_ = 0U;
@@ -24462,6 +24714,9 @@ void QwenForward::release_uma(QwenUmaContinuation &snapshot) {
   }
   trace.finish("retire_kv_lease");
   if (snapshot.uma_slab) {
+    if (snapshot.uma_slab == p.pending_uma_slab_keepalive_) {
+      p.drain_pending_uma_copy();
+    }
     p.uma_pool_shared()->recycle(std::move(snapshot.uma_slab));
     snapshot.uma_slab.reset();
   }
@@ -26625,6 +26880,7 @@ void QwenForward::copy_uma_slab_into(const QwenUmaContinuation &snapshot,
   if (dst == nullptr) {
     throw std::invalid_argument("Qwen UMA slab destination is null");
   }
+  impl_->drain_pending_uma_copy();
   const auto span = snapshot.uma_slab->view(0, snapshot.slab_bytes);
   std::memcpy(dst, span.data(), snapshot.slab_bytes);
 }

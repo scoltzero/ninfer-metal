@@ -1105,3 +1105,64 @@ kernel void qwen4_weighted_topk_reduce(device const bfloat *experts,
   }
   out[i] = bfloat(sum);
 }
+
+// [MODEL:Qwen3.8-Flash-Next] Vectorized bfloat4 unweighted combine/reduce for 0-ULP
+// inline_q4_scores W4A8 down_scatter (skips route_scores reload & multiplies).
+kernel void qwen4_unweighted_shared_combine(device const bfloat *experts,
+                                            device const bfloat *shared_y,
+                                            device const bfloat *shared_gate,
+                                            device bfloat *out, constant uint4 &p,
+                                            uint i [[thread_position_in_grid]]) {
+  if ((p.z & 3u) == 0u) {
+    const uint h4 = p.z >> 2u;
+    if (i >= p.x * h4)
+      return;
+    const uint t = i / h4, j4 = i % h4;
+    float4 sum = float4(0.0f);
+    const device bfloat4 *exp4 = reinterpret_cast<const device bfloat4 *>(experts);
+    for (uint k = 0; k < p.y; ++k) {
+      sum += float4(exp4[(ulong(t) * p.y + k) * h4 + j4]);
+    }
+    const float g = float(bfloat(1.f / (1.f + exp(-float(shared_gate[t])))));
+    const bfloat4 sv = reinterpret_cast<const device bfloat4 *>(shared_y)[i];
+    reinterpret_cast<device bfloat4 *>(out)[i] =
+        bfloat4(float4(bfloat4(sum)) + float4(bfloat4(float4(sv) * g)));
+    return;
+  }
+  if (i >= p.x * p.z)
+    return;
+  uint t = i / p.z, j = i % p.z;
+  float sum = 0.0f;
+  for (uint k = 0; k < p.y; ++k) {
+    sum += float(experts[(ulong(t) * p.y + k) * p.z + j]);
+  }
+  bfloat g = bfloat(1.f / (1.f + exp(-float(shared_gate[t]))));
+  out[i] =
+      bfloat(float(bfloat(sum)) + float(bfloat(float(g) * float(shared_y[i]))));
+}
+
+kernel void qwen4_unweighted_topk_reduce(device const bfloat *experts,
+                                         device bfloat *out, constant uint4 &p,
+                                         uint i [[thread_position_in_grid]]) {
+  if ((p.z & 3u) == 0u) {
+    const uint h4 = p.z >> 2u;
+    if (i >= p.x * h4)
+      return;
+    const uint t = i / h4, j4 = i % h4;
+    float4 sum = float4(0.0f);
+    const device bfloat4 *exp4 = reinterpret_cast<const device bfloat4 *>(experts);
+    for (uint k = 0; k < p.y; ++k) {
+      sum += float4(exp4[(ulong(t) * p.y + k) * h4 + j4]);
+    }
+    reinterpret_cast<device bfloat4 *>(out)[i] = bfloat4(sum);
+    return;
+  }
+  if (i >= p.x * p.z)
+    return;
+  uint t = i / p.z, j = i % p.z;
+  float sum = 0.0f;
+  for (uint k = 0; k < p.y; ++k) {
+    sum += float(experts[(ulong(t) * p.y + k) * p.z + j]);
+  }
+  out[i] = bfloat(sum);
+}

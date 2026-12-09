@@ -1146,6 +1146,208 @@ kernel void omlx_m5_draft_attention_gqa_split(
   }
 }
 
+// [MODEL:Qwen3.8-Flash-Next] GQA=4 4-token/TG split-KV draft attention for
+// head_dim == 128 (32Q / 8KV): sg 0..3 compute {t0, t1} and sg 4..7 compute
+// {t2, t3} for the same KV head, eliminating the 50% inactive-SG waste of the
+// generic 8-SG GQA split kernel while halving 2048-window draft KV bandwidth
+// and hitting exact 240 TGs (3.0 x 80 cores @ splits=15, 4 KiB SRAM, <=56 GPR).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_draft_attention_gqa4_t4_split(
+    device const bfloat *q [[buffer(0)]],
+    device const bfloat *nk [[buffer(1)]],
+    device const bfloat *nv [[buffer(2)]],
+    device const bfloat *ck [[buffer(3)]],
+    device const bfloat *cv [[buffer(4)]],
+    device float4 *partial_out [[buffer(5)]],
+    device float2 *partial_lse [[buffer(6)]],
+    constant DraftAttentionSplitParams &p [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 group [[threadgroup_position_in_grid]]) {
+  threadgroup bfloat4 tg_k[8][32];
+  threadgroup bfloat4 tg_v[8][32];
+
+  const uint split_id = group.x;
+  const uint t_quad = group.y & 1u;
+  const uint kv = group.y >> 1u;
+  const uint quad_t0 = t_quad * 4u;
+
+  if (split_id >= p.num_splits || quad_t0 >= p.tokens || kv >= p.kv_heads) {
+    return;
+  }
+
+  uint u_first = 0xffffffffu;
+  uint u_end = 0u;
+  const uint quad_end = min(p.tokens, quad_t0 + 4u);
+  for (uint qt = quad_t0; qt < quad_end; ++qt) {
+    const uint rf_q =
+        (p.context + qt >= p.window) ? (p.context + qt - p.window + 1u) : 0u;
+    const uint fq = (p.is_causal != 0u) ? rf_q : min(p.context, rf_q);
+    const uint eq = (p.is_causal != 0u)
+                        ? min(p.context + p.tokens, p.context + qt + 1u)
+                        : (p.context + p.tokens);
+    if (eq > fq) {
+      u_first = min(u_first, fq);
+      u_end = max(u_end, eq);
+    }
+  }
+
+  const uint u_total = (u_end > u_first) ? (u_end - u_first) : 0u;
+  const uint chunk = (u_total + p.num_splits - 1u) / p.num_splits;
+  const uint s_beg =
+      (u_total > 0u) ? min(u_end, u_first + split_id * chunk) : 0u;
+  const uint s_end = (u_total > 0u) ? min(u_end, s_beg + chunk) : 0u;
+
+  const uint half_idx = sg_id >> 2u;
+  const uint g_idx = sg_id & 3u;
+  const uint head = kv * 4u + g_idx;
+  const uint t_base = quad_t0 + half_idx * 2u;
+  const bool has_t0 = (t_base < p.tokens);
+  const bool has_t1 = (t_base + 1u < p.tokens);
+
+  if (s_beg >= s_end) {
+    if (has_t0 && lane == 0u) {
+      const ulong l0 =
+          (ulong(t_base) * p.query_heads + ulong(head)) * p.num_splits +
+          split_id;
+      partial_lse[l0] = float2(-INFINITY, 0.0f);
+      if (has_t1) {
+        partial_lse[l0 + ulong(p.query_heads) * p.num_splits] =
+            float2(-INFINITY, 0.0f);
+      }
+    }
+    return;
+  }
+
+  uint first0 = 0xffffffffu;
+  uint end0 = 0u;
+  uint first1 = 0xffffffffu;
+  uint end1 = 0u;
+  if (has_t0) {
+    const uint rf0 = (p.context + t_base >= p.window)
+                         ? (p.context + t_base - p.window + 1u)
+                         : 0u;
+    first0 = (p.is_causal != 0u) ? rf0 : min(p.context, rf0);
+    end0 = (p.is_causal != 0u)
+               ? min(p.context + p.tokens, p.context + t_base + 1u)
+               : (p.context + p.tokens);
+  }
+  if (has_t1) {
+    const uint rf1 = (p.context + t_base + 1u >= p.window)
+                         ? (p.context + t_base + 1u - p.window + 1u)
+                         : 0u;
+    first1 = (p.is_causal != 0u) ? rf1 : min(p.context, rf1);
+    end1 = (p.is_causal != 0u)
+               ? min(p.context + p.tokens, p.context + t_base + 2u)
+               : (p.context + p.tokens);
+  }
+  const uint max_first = has_t1 ? max(first0, first1) : first0;
+  const uint min_end = has_t1 ? min(end0, end1) : end0;
+  const bool full_two = has_t1 && (min_end > max_first);
+
+  const ulong qw = ulong(p.query_heads) * 128ul;
+  const ulong kw = ulong(p.kv_heads) * 128ul;
+  const ulong q_row_stride = p.q_stride ? ulong(p.q_stride) : qw;
+  const ulong nk_row_stride = p.nk_stride ? ulong(p.nk_stride) : kw;
+  const float scale = rsqrt(128.0f);
+
+  float4 q0 = float4(0.0f);
+  float4 q1 = float4(0.0f);
+  if (has_t0) {
+    const ulong q_col = ulong(head) * 128ul + ulong(lane) * 4ul;
+    q0 = float4(*reinterpret_cast<device const bfloat4 *>(
+        q + ulong(t_base) * q_row_stride + q_col));
+    if (has_t1) {
+      q1 = float4(*reinterpret_cast<device const bfloat4 *>(
+          q + ulong(t_base + 1u) * q_row_stride + q_col));
+    }
+  }
+
+  float4 acc0 = float4(0.0f);
+  float4 acc1 = float4(0.0f);
+  float m0 = -INFINITY, m1 = -INFINITY;
+  float d0 = 0.0f, d1 = 0.0f;
+
+  const ulong kv_col = ulong(kv) * 128ul + ulong(lane) * 4ul;
+
+  for (uint batch = s_beg; batch < s_end; batch += 8u) {
+    const uint cnt = min(8u, s_end - batch);
+    if (sg_id < cnt) {
+      const uint index = batch + sg_id;
+      const bool noise = index >= p.context;
+      const uint row =
+          noise ? (index - p.context) : (p.capacity ? (index % p.capacity) : 0u);
+      const ulong k_stride = noise ? nk_row_stride : kw;
+      const ulong off = ulong(row) * k_stride + kv_col;
+      tg_k[sg_id][lane] =
+          *reinterpret_cast<device const bfloat4 *>((noise ? nk : ck) + off);
+      tg_v[sg_id][lane] =
+          *reinterpret_cast<device const bfloat4 *>((noise ? nv : cv) + off);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (has_t0) {
+      const bool both_valid =
+          full_two && (batch >= max_first) && (batch + cnt <= min_end);
+      if (both_valid) {
+        for (uint w = 0u; w < cnt; ++w) {
+          const float4 fk = float4(tg_k[w][lane]);
+          const float4 fv = float4(tg_v[w][lane]);
+          float2 s = simd_sum(float2(dot(q0, fk), dot(q1, fk))) * scale;
+          if (!isnan(s.x)) {
+            float os = 0.0f, wt = 0.0f;
+            draft_online_softmax_weights(s.x, m0, os, wt);
+            d0 = fma(d0, os, wt);
+            acc0 = fma(float4(wt), fv, acc0 * os);
+          }
+          if (!isnan(s.y)) {
+            float os = 0.0f, wt = 0.0f;
+            draft_online_softmax_weights(s.y, m1, os, wt);
+            d1 = fma(d1, os, wt);
+            acc1 = fma(float4(wt), fv, acc1 * os);
+          }
+        }
+      } else {
+        for (uint w = 0u; w < cnt; ++w) {
+          const uint index = batch + w;
+          const float4 fk = float4(tg_k[w][lane]);
+          const float4 fv = float4(tg_v[w][lane]);
+          float2 s = simd_sum(float2(dot(q0, fk), dot(q1, fk))) * scale;
+          if (index >= first0 && index < end0 && !isnan(s.x)) {
+            float os = 0.0f, wt = 0.0f;
+            draft_online_softmax_weights(s.x, m0, os, wt);
+            d0 = fma(d0, os, wt);
+            acc0 = fma(float4(wt), fv, acc0 * os);
+          }
+          if (has_t1 && index >= first1 && index < end1 && !isnan(s.y)) {
+            float os = 0.0f, wt = 0.0f;
+            draft_online_softmax_weights(s.y, m1, os, wt);
+            d1 = fma(d1, os, wt);
+            acc1 = fma(float4(wt), fv, acc1 * os);
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (has_t0) {
+    const ulong s0 =
+        (ulong(t_base) * p.query_heads + ulong(head)) * p.num_splits + split_id;
+    partial_out[s0 * 32ul + lane] = acc0;
+    if (lane == 0u) {
+      partial_lse[s0] = float2(m0, d0);
+    }
+    if (has_t1) {
+      const ulong s1 = s0 + ulong(p.query_heads) * p.num_splits;
+      partial_out[s1 * 32ul + lane] = acc1;
+      if (lane == 0u) {
+        partial_lse[s1] = float2(m1, d1);
+      }
+    }
+  }
+}
+
 [[max_total_threads_per_threadgroup(64)]]
 kernel void omlx_m5_draft_attention_gqa_merge(
     device const float4 *partial_out [[buffer(0)]],

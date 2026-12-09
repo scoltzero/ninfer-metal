@@ -205,7 +205,7 @@ bool resolve_auto_ple_residency(const AutoPleResidencyInputs &in) noexcept {
   if (in.peer_model_count > 0U) {
     return false;
   }
-  if (in.max_concurrency > 2U || in.max_context > 262144U) {
+  if (in.max_concurrency > 4U || in.max_context > 262144U) {
     return false;
   }
   constexpr std::uint64_t kMinResidentUmaBudgetBytes = 180ULL << 30;
