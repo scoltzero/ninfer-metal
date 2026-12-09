@@ -9,7 +9,7 @@
 import SwiftUI
 
 enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
-    case server, status, appearance, network, performance, logs
+    case server, status, usage, appearance, network, performance, logs
     case models, downloads, integrations, quantization
     case throughputBench, accuracyBench, contextBench
     case security, about
@@ -34,6 +34,10 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
             return String(localized: "sidebar.status",
                           defaultValue: "Status",
                           comment: "Sidebar row label / navigation title for the Status section")
+        case .usage:
+            return String(localized: "sidebar.usage",
+                          defaultValue: "用量统计",
+                          comment: "Sidebar row label / navigation title for the Usage section")
         case .appearance:
             return String(localized: "sidebar.appearance",
                           defaultValue: "Appearance",
@@ -87,6 +91,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
         case .network:         return "network"
         case .performance:     return "bolt.fill"
         case .status:          return "gauge.with.dots.needle.50percent"
+        case .usage:           return "chart.bar.xaxis"
         case .appearance:      return "paintbrush"
         case .logs:            return "scroll"
         case .models:          return "cube.transparent"

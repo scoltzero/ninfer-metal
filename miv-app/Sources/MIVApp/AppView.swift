@@ -188,6 +188,7 @@ struct AppView: View {
     @ViewBuilder private var page: some View {
         switch navigation.section {
         case .status: MIVStatusScreen(service: service)
+        case .usage: MIVUsageScreen()
         case .appearance: AppearanceScreen()
         case .about: MIVAboutScreen(service: service)
         case .logs: LogsScreen(service: service)
@@ -209,6 +210,7 @@ private struct SettingsSidebar: View {
         List(selection: $selection) {
             Section {
                 SidebarRow(section: .status)
+                SidebarRow(section: .usage)
                 SidebarRow(section: .server)
                 SidebarRow(section: .network)
                 SidebarRow(section: .performance)

@@ -36,6 +36,7 @@ private struct MIVMainWindowRoot: View {
     var body: some View {
         AppView(service: appDelegate.service, navigation: appDelegate.navigation)
             .environmentObject(appDelegate.activity)
+            .environmentObject(appDelegate.ledger)
             .frame(minWidth: 720, minHeight: 500)
             .onAppear {
                 appDelegate.openMainWindow = { openWindow(id: "main") }
@@ -60,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private(set) var statusItem: NSStatusItem?
     private var polling: Task<Void, Never>?
     let activity = DashboardActivity()
+    let ledger = UsageLedger()
     private let systemItems = SystemMenubarItemsController()
     private lazy var metricItems = MenubarMetricItemsController(store: activity.graph,
         openAppearanceSettings: { [weak self] in self?.navigate(.appearance) },
@@ -96,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 guard let self else { return }
                 await service.refresh()
                 activity.sample(service: service)
+                await ledger.poll(service: service)
                 metricItems.sync()
                 systemItems.apply(activity.system)
                 try? await Task.sleep(for: .seconds(MenubarMetricPrefs.refreshInterval))
@@ -195,6 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ledger.saveIfNeeded(force: true)
         polling?.cancel()
         NotificationCenter.default.removeObserver(self)
         activity.save()
@@ -219,7 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 main.isReleasedWhenClosed = false
                 main.collectionBehavior.insert(.fullScreenPrimary)
                 main.contentMinSize = .init(width: 720, height: 500)
-                let content = NSHostingView(rootView: AppView(service: service, navigation: navigation).environmentObject(activity))
+                let content = NSHostingView(rootView: AppView(service: service, navigation: navigation).environmentObject(activity).environmentObject(ledger))
                 content.sizingOptions = []
                 main.contentView = content
                 main.center()

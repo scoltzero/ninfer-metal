@@ -9,6 +9,8 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -100,21 +102,70 @@ private:
   std::map<std::pair<std::string, std::string>, int> counts_;
 };
 
-// RAII handle: counts one in-flight request until released or destroyed.
+// One completed (or cancelled) inference request, kept in a bounded ring
+// buffer and served by GET /v1/usage/requests for the app's usage ledger.
+struct MivUsageRecord {
+  std::uint64_t id = 0;
+  std::int64_t ts_ms = 0; // wall clock at submit
+  std::string model;
+  std::string client;  // API-key name (see MivActiveClientRegistry)
+  std::string harness; // client tool detected from request headers
+  std::string finish;  // finished | aborted | failed | cancelled
+  std::uint64_t prompt_tokens = 0;
+  std::uint64_t cached_tokens = 0;
+  std::uint64_t output_tokens = 0;
+  double ttft_ms = 0.0;
+  double decode_tps = 0.0;
+  double duration_ms = 0.0;
+};
+
+class MivUsageLog final {
+public:
+  MivUsageLog();
+  void push(MivUsageRecord record);
+  [[nodiscard]] nlohmann::json since(std::uint64_t after,
+                                     std::size_t limit) const;
+
+private:
+  static constexpr std::size_t kCapacity = 20000;
+  mutable std::mutex mu_;
+  std::deque<MivUsageRecord> records_;
+  std::uint64_t next_id_ = 1;
+  std::string epoch_;
+};
+
+// RAII handle for one in-flight request: counts it in the active-client
+// registry and, when finished (or destroyed), appends a MivUsageRecord.
 class MivClientLease final {
 public:
   MivClientLease(std::shared_ptr<MivActiveClientRegistry> registry,
-                 std::string model, std::string client);
-  ~MivClientLease() { release(); }
+                 std::shared_ptr<MivUsageLog> usage, std::string model,
+                 std::string client, std::string harness,
+                 std::uint64_t prompt_tokens);
+  ~MivClientLease() { finish("cancelled", false, 0); }
   MivClientLease(const MivClientLease &) = delete;
   MivClientLease &operator=(const MivClientLease &) = delete;
-  void release() noexcept;
+
+  void on_tokens(std::size_t count) noexcept;
+  void finish(std::string_view reason, bool has_cached,
+              std::uint64_t cached_tokens) noexcept;
 
 private:
   std::shared_ptr<MivActiveClientRegistry> registry_;
+  std::shared_ptr<MivUsageLog> usage_;
   std::string model_;
   std::string client_;
-  std::atomic<bool> released_{false};
+  std::string harness_;
+  std::uint64_t prompt_tokens_ = 0;
+  std::int64_t wall_ms_ = 0;
+  std::mutex mu_;
+  bool finished_ = false;
+  bool has_first_ = false;
+  std::uint64_t output_tokens_ = 0;
+  std::uint64_t first_event_tokens_ = 0;
+  std::chrono::steady_clock::time_point start_;
+  std::chrono::steady_clock::time_point first_;
+  std::chrono::steady_clock::time_point last_;
 };
 
 class MivControlPlane final {
@@ -207,9 +258,14 @@ public:
   [[nodiscard]] std::string
   identify_client(const HeaderValueLookupFn &get_header) const;
 
+  // Client tool ("Codex", "Claude Code", ...) inferred from request headers.
+  [[nodiscard]] static std::string
+  detect_harness(const HeaderValueLookupFn &get_header);
+
   [[nodiscard]] std::unique_ptr<MivClientLease>
   acquire_client_lease(std::string model_id,
-                       const HeaderValueLookupFn &get_header) const;
+                       const HeaderValueLookupFn &get_header,
+                       std::uint64_t prompt_tokens = 0) const;
 
 private:
   struct AuxRuntimeSnapshot;
@@ -249,6 +305,8 @@ private:
   [[nodiscard]] MivControlResponse handle_health() const;
   [[nodiscard]] MivControlResponse handle_metrics() const;
   [[nodiscard]] MivControlResponse
+  handle_usage_requests(const MivControlRequest &req) const;
+  [[nodiscard]] MivControlResponse
   handle_list_models(const MivControlRequest &req) const;
   [[nodiscard]] MivControlResponse handle_models_status() const;
   [[nodiscard]] MivControlResponse
@@ -285,6 +343,7 @@ private:
   std::vector<std::string> resolved_aliases_;
   std::shared_ptr<MivActiveClientRegistry> active_clients_ =
       std::make_shared<MivActiveClientRegistry>();
+  std::shared_ptr<MivUsageLog> usage_log_ = std::make_shared<MivUsageLog>();
 
   mutable std::shared_mutex aux_mutex_;
   mutable std::shared_ptr<const AuxRuntimeSnapshot> aux_snapshot_;

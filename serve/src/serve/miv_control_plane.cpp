@@ -26,6 +26,7 @@ extern char **environ;
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1248,23 +1249,198 @@ MivActiveClientRegistry::clients_for(std::string_view model) const {
   return out;
 }
 
+MivUsageLog::MivUsageLog() {
+  const auto now = std::chrono::system_clock::now().time_since_epoch();
+  epoch_ = std::to_string(
+      std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+void MivUsageLog::push(MivUsageRecord record) {
+  std::scoped_lock lock(mu_);
+  record.id = next_id_++;
+  records_.push_back(std::move(record));
+  while (records_.size() > kCapacity) {
+    records_.pop_front();
+  }
+}
+
+nlohmann::json MivUsageLog::since(std::uint64_t after,
+                                  std::size_t limit) const {
+  auto out = nlohmann::json::array();
+  std::uint64_t last_id = after;
+  {
+    std::scoped_lock lock(mu_);
+    for (const auto &r : records_) {
+      if (r.id <= after) {
+        continue;
+      }
+      if (out.size() >= limit) {
+        break;
+      }
+      out.push_back({{"id", r.id},
+                     {"ts_ms", r.ts_ms},
+                     {"model", r.model},
+                     {"client", r.client},
+                     {"harness", r.harness},
+                     {"finish", r.finish},
+                     {"prompt_tokens", r.prompt_tokens},
+                     {"cached_tokens", r.cached_tokens},
+                     {"output_tokens", r.output_tokens},
+                     {"ttft_ms", r.ttft_ms},
+                     {"decode_tps", r.decode_tps},
+                     {"duration_ms", r.duration_ms}});
+      last_id = r.id;
+    }
+  }
+  return {{"epoch", epoch_}, {"last_id", last_id}, {"records", std::move(out)}};
+}
+
 MivClientLease::MivClientLease(std::shared_ptr<MivActiveClientRegistry> registry,
-                               std::string model, std::string client)
-    : registry_(std::move(registry)), model_(std::move(model)),
-      client_(std::move(client)) {
+                               std::shared_ptr<MivUsageLog> usage,
+                               std::string model, std::string client,
+                               std::string harness, std::uint64_t prompt_tokens)
+    : registry_(std::move(registry)), usage_(std::move(usage)),
+      model_(std::move(model)), client_(std::move(client)),
+      harness_(std::move(harness)), prompt_tokens_(prompt_tokens),
+      wall_ms_(std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+                   .count()),
+      start_(std::chrono::steady_clock::now()) {
   if (registry_) {
     registry_->add(model_, client_, 1);
   }
 }
 
-void MivClientLease::release() noexcept {
-  if (released_.exchange(true, std::memory_order_acq_rel) || !registry_) {
+void MivClientLease::on_tokens(std::size_t count) noexcept {
+  if (count == 0U) {
     return;
   }
+  const auto now = std::chrono::steady_clock::now();
+  std::scoped_lock lock(mu_);
+  if (finished_) {
+    return;
+  }
+  if (!has_first_) {
+    has_first_ = true;
+    first_ = now;
+    first_event_tokens_ = count;
+  }
+  last_ = now;
+  output_tokens_ += count;
+}
+
+void MivClientLease::finish(std::string_view reason, bool has_cached,
+                            std::uint64_t cached_tokens) noexcept {
   try {
-    registry_->add(model_, client_, -1);
+    MivUsageRecord rec;
+    {
+      std::scoped_lock lock(mu_);
+      if (finished_) {
+        return;
+      }
+      finished_ = true;
+      using ms = std::chrono::duration<double, std::milli>;
+      const auto end = std::chrono::steady_clock::now();
+      rec.ts_ms = wall_ms_;
+      rec.model = model_;
+      rec.client = client_;
+      rec.harness = harness_;
+      rec.finish = std::string(reason);
+      rec.prompt_tokens = prompt_tokens_;
+      rec.cached_tokens = has_cached ? std::min(cached_tokens, prompt_tokens_) : 0;
+      rec.output_tokens = output_tokens_;
+      rec.duration_ms = ms(end - start_).count();
+      if (has_first_) {
+        rec.ttft_ms = ms(first_ - start_).count();
+        const double decode_s = std::chrono::duration<double>(last_ - first_).count();
+        const auto decoded = output_tokens_ - first_event_tokens_;
+        if (decoded > 0 && decode_s > 1e-4) {
+          rec.decode_tps = static_cast<double>(decoded) / decode_s;
+        }
+      }
+    }
+    if (registry_) {
+      registry_->add(model_, client_, -1);
+    }
+    if (usage_) {
+      usage_->push(std::move(rec));
+    }
   } catch (...) {
   }
+}
+
+std::string
+MivControlPlane::detect_harness(const HeaderValueLookupFn &get_header) {
+  if (!get_header) {
+    return "未知";
+  }
+  auto lower = [](std::string v) {
+    for (auto &c : v) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return v;
+  };
+  const std::string ua = lower(get_header("User-Agent"));
+  const std::string originator = lower(get_header("originator"));
+  auto has = [&](std::string_view needle) {
+    return ua.find(needle) != std::string::npos ||
+           originator.find(needle) != std::string::npos;
+  };
+  if (has("codex") || !get_header("x-codex-turn-metadata").empty()) {
+    return "Codex";
+  }
+  if (has("claude-cli") || has("claude-code") ||
+      !get_header("x-claude-code-session-id").empty()) {
+    return "Claude Code";
+  }
+  static const std::pair<std::string_view, std::string_view> kKnown[] = {
+      {"opencode", "OpenCode"},   {"kilo", "Kilo Code"},
+      {"roo", "Roo Code"},        {"cline", "Cline"},
+      {"cursor", "Cursor"},       {"continue", "Continue"},
+      {"zed", "Zed"},             {"aider", "Aider"},
+      {"open-webui", "Open WebUI"}, {"openwebui", "Open WebUI"},
+      {"lobe", "LobeChat"},       {"cherry", "Cherry Studio"},
+      {"chatbox", "Chatbox"},     {"librechat", "LibreChat"},
+      {"goose", "Goose"},         {"gemini-cli", "Gemini CLI"},
+      {"openclaw", "OpenClaw"},   {"hermes", "Hermes"},
+      {"miv-bench", "MIV Bench"}, {"miv", "MIV"},
+      {"langchain", "LangChain"}, {"llamaindex", "LlamaIndex"},
+      {"litellm", "LiteLLM"},     {"openai/python", "OpenAI SDK (Python)"},
+      {"openai/js", "OpenAI SDK (JS)"}, {"anthropic/python", "Anthropic SDK (Python)"},
+      {"anthropic/js", "Anthropic SDK (JS)"}, {"curl", "curl"},
+      {"python-httpx", "Python httpx"}, {"python-requests", "Python requests"},
+      {"aiohttp", "Python aiohttp"},
+  };
+  for (const auto &[needle, name] : kKnown) {
+    if (has(needle)) {
+      return std::string(name);
+    }
+  }
+  if (!get_header("anthropic-version").empty()) {
+    return "Anthropic API";
+  }
+  if (ua.empty()) {
+    return "未知";
+  }
+  const std::string raw = get_header("User-Agent");
+  const auto cut = raw.find_first_of(" /");
+  return raw.substr(0, std::min<std::size_t>(cut, 32U));
+}
+
+MivControlResponse
+MivControlPlane::handle_usage_requests(const MivControlRequest &req) const {
+  std::uint64_t after = 0;
+  std::size_t limit = 2000;
+  try {
+    if (const auto v = req.query_param("after"); v && !v->empty()) {
+      after = std::stoull(*v);
+    }
+    if (const auto v = req.query_param("limit"); v && !v->empty()) {
+      limit = std::clamp<std::size_t>(std::stoull(*v), 1U, 5000U);
+    }
+  } catch (...) {
+  }
+  return make_json_response(200, usage_log_->since(after, limit));
 }
 
 std::string
@@ -1304,9 +1480,11 @@ MivControlPlane::identify_client(const HeaderValueLookupFn &get_header) const {
 }
 
 std::unique_ptr<MivClientLease> MivControlPlane::acquire_client_lease(
-    std::string model_id, const HeaderValueLookupFn &get_header) const {
-  return std::make_unique<MivClientLease>(active_clients_, std::move(model_id),
-                                          identify_client(get_header));
+    std::string model_id, const HeaderValueLookupFn &get_header,
+    std::uint64_t prompt_tokens) const {
+  return std::make_unique<MivClientLease>(
+      active_clients_, usage_log_, std::move(model_id),
+      identify_client(get_header), detect_harness(get_header), prompt_tokens);
 }
 
 MivAuthDecision MivControlPlane::authorize_admin(
@@ -1353,6 +1531,7 @@ MivAuthDecision MivControlPlane::check_auth(
   }
   const auto [path, _] = split_path_and_query(raw_path);
   if (path == "/v1/models/load" || path == "/v1/models/unload" ||
+      path == "/v1/usage/requests" ||
       path == "/v1/config/toml" || path == "/v1/config/validate-toml") {
     return authorize_admin(get_header);
   }
@@ -3281,6 +3460,9 @@ MivControlPlane::handle_route(const MivControlRequest &req) {
     }
     if (path == "/v1/models/status" || path == "/v1/v1/models/status") {
       return maybe_strip_head(handle_models_status());
+    }
+    if (path == "/v1/usage/requests") {
+      return maybe_strip_head(handle_usage_requests(req));
     }
     if (path == "/v1/server-info") {
       return maybe_strip_head(handle_server_info());

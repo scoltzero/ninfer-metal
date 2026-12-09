@@ -392,6 +392,7 @@ fn build_router(state: Arc<GatewayAppState>, smg_app: Router) -> Router {
         .route("/v1/models/status", get(control_routes::forward))
         .route("/v1/models/{*id}", any(handle_control))
         .route("/v1/server-info", any(handle_control))
+        .route("/v1/usage/requests", get(control_routes::forward))
         .route("/v1/cache/clear", any(handle_control))
         .route("/v1/config/toml", any(handle_control))
         .route("/v1/config/validate-toml", any(handle_control))

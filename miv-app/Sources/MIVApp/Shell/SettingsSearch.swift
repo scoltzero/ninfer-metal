@@ -36,6 +36,7 @@ enum SettingsSearch {
 
     private static let fields: [SettingsSearchEntry] = [
         .init(section: .status, label: "服务统计与运行时缓存", aliases: "tokens requests activity usage cache 命中率 吞吐 活动模型 温度 thermal uptime"),
+        .init(section: .usage, label: "用量统计与请求明细", aliases: "usage tokens key harness 请求 明细 来源 首字 ttft 速度 用量"),
         .init(section: .status, label: "系统", aliases: "GPU CPU RAM 内存 占用 更新 updates"),
         .init(section: .server, label: "运行方式与监听地址", aliases: "本机托管 连接现有服务 managed external host port 端口 局域网 LAN 连接密钥"),
         .init(section: .server, label: "API 端点", aliases: "OpenAI Anthropic Claude Code health metrics endpoints"),

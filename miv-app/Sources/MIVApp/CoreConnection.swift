@@ -239,6 +239,21 @@ struct CoreConnection {
         try await decode(CoreHealth.self, from: request("health").0)
     }
 
+    /// Per-request usage records newer than `after` (admin route).
+    func usageRequests(after: UInt64, limit: Int = 2000) async throws -> CoreUsagePage {
+        var parts = URLComponents(url: base.appendingPathComponent("v1/usage/requests"), resolvingAgainstBaseURL: false)!
+        parts.queryItems = [URLQueryItem(name: "after", value: String(after)), URLQueryItem(name: "limit", value: String(limit))]
+        var request = URLRequest(url: parts.url!)
+        if !adminToken.isEmpty { request.setValue(adminToken, forHTTPHeaderField: "X-MIV-Admin-Token") }
+        if !key.isEmpty { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw CoreFailure(Self.extractErrorMessage(from: data) ?? "用量接口返回 HTTP \(code)。", statusCode: code)
+        }
+        return try decode(CoreUsagePage.self, from: data)
+    }
+
     func models() async throws -> [CoreModel] {
         struct ModelList: Decodable { let data: [CoreModel] }
         return try await decode(ModelList.self, from: request("v1/models").0).data

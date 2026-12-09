@@ -2078,10 +2078,19 @@ struct MivStreamHandle {
   std::unique_ptr<MivClientLease> client_lease;
 
   void note_event(const TokenEvent &ev) noexcept {
-    if (client_lease != nullptr &&
-        (ev.kind == EventKind::finished || ev.kind == EventKind::aborted ||
-         ev.kind == EventKind::failed)) {
-      client_lease->release();
+    if (client_lease == nullptr) {
+      return;
+    }
+    client_lease->on_tokens(ev.tokens.size());
+    if (ev.kind == EventKind::finished || ev.kind == EventKind::aborted ||
+        ev.kind == EventKind::failed) {
+      const char *reason = ev.kind == EventKind::finished  ? "finished"
+                           : ev.kind == EventKind::aborted ? "aborted"
+                                                           : "failed";
+      client_lease->finish(reason, ev.request_stats.has_value(),
+                           ev.request_stats.has_value()
+                               ? ev.request_stats->prefix_restored_tokens
+                               : 0U);
     }
   }
 
@@ -3663,7 +3672,10 @@ int32_t miv_bridge_submit_chat(MivGatewayContext *ctx,
     if (prep.model != nullptr) {
       handle->client_lease = ctx->control_plane.acquire_client_lease(
           prep.model->id,
-          make_header_lookup(params->headers, params->headers_count));
+          make_header_lookup(params->headers, params->headers_count),
+          prep.prompt_plan.prompt_tokens != nullptr
+              ? prep.prompt_plan.prompt_tokens->size()
+              : 0U);
     }
     *out_stream = handle;
     return MIV_BRIDGE_OK;
@@ -4073,7 +4085,8 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
     auto *handle =
         new MivStreamHandle(target, std::move(req_stream), ctx->spec_counters);
     handle->client_lease =
-        ctx->control_plane.acquire_client_lease(target->id, get_header);
+        ctx->control_plane.acquire_client_lease(target->id, get_header,
+                                                params->prompt_tokens_len);
     *out_stream = handle;
     return MIV_BRIDGE_OK;
   } catch (const BridgeHttpError &err) {
