@@ -10,6 +10,7 @@
 //      (<4096), CacheBlend non-contiguous positions, and output cos_sim >= 0.995.
 
 #include "attention_sage2.h"
+#include "qwen4_index.h"
 #include "omlx_m5/metal.h"
 #include "omlx_m5/model_config.h"
 #include "omlx_m5/quantization.h"
@@ -197,6 +198,7 @@ Json test_hardware_probes_and_sram(const MetalContext &ctx,
            "qwen4_index_scores_nax",
            "qwen4_sparse_attention_prefill_nax_affine4_planar_hd256",
            "qwen4_sparse_attention_prefill_nax_bf16_hd256",
+           "qwen4_qsa_prefill_union_g4",
        }) {
     const auto pi = ctx.warmup_pipeline(
         {.key = std::string("m2.qsa.") + fn,
@@ -208,6 +210,25 @@ Json test_hardware_probes_and_sram(const MetalContext &ctx,
                 std::to_string(pi.static_threadgroup_memory_bytes));
     require(pi.max_threads_per_threadgroup >= 128ULL,
             std::string(fn) + " max_threads_per_threadgroup < 128: " +
+                std::to_string(pi.max_threads_per_threadgroup));
+    sram[fn] = pi.static_threadgroup_memory_bytes;
+    max_tptg[fn] = pi.max_threads_per_threadgroup;
+  }
+  const U64 qsa_g4_sram_cap = sv_on ? 32768ULL : 14848ULL;
+  for (const char *fn : {
+           "qwen4_sparse_attention_prefill_g4_nax_affine4_planar_hd256",
+           "qwen4_sparse_attention_prefill_g4_nax_bf16_hd256",
+       }) {
+    const auto pi = ctx.warmup_pipeline(
+        {.key = std::string("m2.qsa.") + fn,
+         .library_key = "m2.sage2",
+         .function_name = fn,
+         .variant = "v1"});
+    require(pi.static_threadgroup_memory_bytes <= qsa_g4_sram_cap,
+            std::string(fn) + " exceeded 14.5 KiB SRAM cap: " +
+                std::to_string(pi.static_threadgroup_memory_bytes));
+    require(pi.max_threads_per_threadgroup >= 256ULL,
+            std::string(fn) + " max_threads_per_threadgroup < 256: " +
                 std::to_string(pi.max_threads_per_threadgroup));
     sram[fn] = pi.static_threadgroup_memory_bytes;
     max_tptg[fn] = pi.max_threads_per_threadgroup;
@@ -2072,6 +2093,311 @@ Json test_qwen4_sparse_attention_prefill_nax_hd256(
   return results;
 }
 
+// ============================================================================
+// Test 8: Stage 8 WI2 — Qwen4-35B-A3B 10L QSA Prefill G=4 Exact-Union Parity
+//   Covers dense branch (start=0), mixed dense+sparse boundary (start=2049),
+//   deep sparse with t % 4 != 0 (tokens=29, start=2101), unsorted selected[],
+//   both affine4_planar (kv_mode=2) & bf16 (kv_mode=0), exact 1-token parity,
+//   and gating (OMLX_M5_DISABLE_Q4_PREFILL_G4=1, Flash-Next h=2560 E=512, E=16).
+// ============================================================================
+Json test_qwen4_sparse_attention_prefill_g4_nax_hd256(
+    const MetalContext &ctx, const std::filesystem::path &libs) {
+  constexpr U32 qh = 16u;
+  constexpr U32 kvh = 2u;
+  constexpr U32 hd = 256u;
+  constexpr U32 ratio = 4u;
+  constexpr U32 topk = 512u;
+  constexpr U32 page_tokens = 64u;
+  constexpr U32 q_stride = qh * hd * 2u;
+  constexpr U32 kv_width = kvh * hd;
+  constexpr U64 kUnionStride = 2052ULL;
+
+  QwenModelConfig cfg = make_cfg(qh, kvh, hd);
+  cfg.is_qwen4_exp = true;
+  cfg.hidden_size = 2048;
+  cfg.num_experts = 256;
+  cfg.indexer_n_heads = 4;
+  cfg.indexer_head_dim = 128;
+  cfg.indexer_compress_ratio = int(ratio);
+  cfg.indexer_budget = int(topk * ratio);
+
+  struct CaseSpec {
+    const char *name;
+    U32 tokens;
+    U32 start_pos;
+    bool unsorted;
+  };
+  const std::array<CaseSpec, 4> cases = {{
+      {"dense_t19_s0", 19u, 0u, false},
+      {"mixed_boundary_t17_s2049", 17u, 2049u, false},
+      {"sparse_unsorted_t29_s2101", 29u, 2101u, true},
+      {"sparse_sorted_t21_s2205", 21u, 2205u, false},
+  }};
+
+  const auto ref_of = [](const MetalBuffer &b) {
+    return Ref{&b, 0u, b.size()};
+  };
+  Json out_json = Json::object();
+
+  for (const auto &cs : cases) {
+    const U32 tokens = cs.tokens;
+    const U32 start_pos = cs.start_pos;
+    const U32 total_kv = start_pos + tokens;
+    const U32 pages = (total_kv + page_tokens - 1u) / page_tokens;
+
+    std::vector<U32> page_table(pages);
+    std::iota(page_table.begin(), page_table.end(), 0u);
+    std::reverse(page_table.begin(), page_table.end());
+
+    std::vector<std::uint16_t> query(U64(tokens) * q_stride);
+    for (U32 t = 0; t < tokens; ++t) {
+      for (U32 h = 0; h < qh; ++h) {
+        const U64 base = U64(t) * q_stride + U64(h) * 2u * hd;
+        for (U32 d = 0; d < hd; ++d) {
+          const float qv =
+              float(int((t * 17u + h * 29u + d * 13u + 7u) % 251u) - 125) / 80.0f;
+          const float gv =
+              float(int((t * 11u + h * 19u + d * 5u + 3u) % 211u) - 105) / 100.0f;
+          query[base + d] = float_to_bf16(qv);
+          query[base + hd + d] = float_to_bf16(gv);
+        }
+      }
+    }
+
+    std::vector<std::uint16_t> raw_k(U64(total_kv) * kv_width);
+    std::vector<std::uint16_t> raw_v(U64(total_kv) * kv_width);
+    for (U32 pos = 0; pos < total_kv; ++pos) {
+      for (U32 h = 0; h < kvh; ++h) {
+        const U64 base = (U64(pos) * kvh + h) * hd;
+        for (U32 d = 0; d < hd; ++d) {
+          const float kv =
+              float(int((pos * 23u + h * 37u + d * 11u + 19u) % 251u) - 125) /
+              96.0f;
+          const float vv =
+              0.35f * std::sin(0.05f * float(d) + 0.2f * float(pos & 31u)) +
+              float(int((pos * 13u + h * 41u + d * 7u + 29u) % 251u) - 125) /
+                  140.0f;
+          raw_k[base + d] = float_to_bf16(kv);
+          raw_v[base + d] = float_to_bf16(vv);
+        }
+      }
+    }
+
+    std::vector<U32> selected(U64(tokens) * topk, 0xDEADBEEFu);
+    for (U32 t = 0; t < tokens; ++t) {
+      const U32 end = start_pos + t + 1u;
+      const U32 complete = end / ratio;
+      if (complete > topk) {
+        const U32 skip = complete - topk;
+        std::vector<U32> row_sel(topk);
+        for (U32 i = 0; i < topk; ++i) {
+          const U32 shift = (t + i) % (skip + 1u);
+          (void)shift;
+          // Distinct per-token subset with high overlap + varying boundary drops.
+          const U32 drop_pos = 4u + ((t * 3u) % (topk - 8u));
+          row_sel[i] = (i < drop_pos) ? i : (i + skip);
+        }
+        if (cs.unsorted) {
+          std::reverse(row_sel.begin(), row_sel.end());
+        }
+        std::copy(row_sel.begin(), row_sel.end(), selected.begin() + U64(t) * topk);
+      }
+    }
+
+    const auto qb = ctx.upload(std::as_bytes(std::span(query)));
+    const auto ptb = ctx.upload(std::as_bytes(std::span(page_table)));
+    const auto selb = ctx.upload(std::as_bytes(std::span(selected)));
+    const U32 num_groups = (tokens + 3u) / 4u;
+    auto union_packed_buf = ctx.make_buffer(U64(num_groups) * kUnionStride * 4ULL);
+    auto union_count_buf = ctx.make_buffer(U64(num_groups) * 4ULL);
+    const U64 out_elems = U64(tokens) * qh * hd;
+
+    Json case_json = Json::object();
+    for (const U32 kv_mode : {0u, 2u}) {
+      const bool is_aff4 = (kv_mode == 2u);
+      std::optional<MetalBuffer> kb_storage, vb_storage;
+      if (!is_aff4) {
+        std::vector<std::uint16_t> paged_k(U64(pages) * page_tokens * kv_width, 0u);
+        std::vector<std::uint16_t> paged_v(paged_k.size(), 0u);
+        for (U32 pos = 0; pos < total_kv; ++pos) {
+          const U64 phys = U64(page_table[pos / page_tokens]) * page_tokens +
+                           (pos % page_tokens);
+          std::copy_n(raw_k.begin() + U64(pos) * kv_width, kv_width,
+                      paged_k.begin() + phys * kv_width);
+          std::copy_n(raw_v.begin() + U64(pos) * kv_width, kv_width,
+                      paged_v.begin() + phys * kv_width);
+        }
+        kb_storage.emplace(ctx.upload(std::as_bytes(std::span(paged_k))));
+        vb_storage.emplace(ctx.upload(std::as_bytes(std::span(paged_v))));
+      } else {
+        const U64 pbytes = affine4_page_bytes(page_tokens, kvh, hd);
+        kb_storage.emplace(ctx.make_buffer(U64(pages) * pbytes));
+        vb_storage.emplace(ctx.make_buffer(U64(pages) * pbytes));
+        const auto k_in = ctx.upload(std::as_bytes(std::span(raw_k)));
+        const auto v_in = ctx.upload(std::as_bytes(std::span(raw_v)));
+        const auto app_params =
+            words({qh, kvh, hd, total_kv, 0u, pages * page_tokens, page_tokens,
+                   pages, q_stride, hd * 2u, kv_width, kv_width, q_stride,
+                   hd * 2u});
+        Encoder enc_app(ctx, libs, total_kv,
+                        std::string("m2.qsa.g4.app.") + cs.name);
+        emit_paged_kv_append_affine4_g128(enc_app, cfg, total_kv, ref_of(k_in),
+                                          ref_of(v_in), ref_of(*kb_storage),
+                                          ref_of(*vb_storage), ref_of(ptb),
+                                          app_params);
+        auto prof_app = enc_app.finish();
+        exec_profile(ctx, prof_app);
+      }
+
+      const auto params = words({qh, kvh, hd, tokens, start_pos,
+                                 pages * page_tokens, page_tokens, pages,
+                                 q_stride, hd * 2u, kv_width, kv_width, q_stride,
+                                 hd * 2u});
+      auto out_ref_buf = ctx.make_buffer(out_elems * 2ULL);
+      auto out_g4_buf = ctx.make_buffer(out_elems * 2ULL);
+
+      // 1. Reference 1-token/TG NAX kernel.
+      {
+        Encoder enc_ref(ctx, libs, tokens,
+                        std::string("m2.qsa.g4.ref.") + cs.name + "." +
+                            std::to_string(kv_mode));
+        emit_qwen4_sparse_attention_hd256(
+            enc_ref, cfg, tokens, kv_mode, ref_of(qb), sub(ref_of(qb), hd * 2u),
+            ref_of(*kb_storage), ref_of(*vb_storage), ref_of(out_ref_buf),
+            ref_of(ptb), ref_of(selb), Ref{}, Ref{}, Ref{}, params, std::nullopt,
+            std::nullopt, 80u, /*allow_split=*/false, Ref{},
+            /*use_nax_prefill=*/true, false, false,
+            /*allow_q4_35b_prefill_g4=*/false);
+        auto prof_ref = enc_ref.finish();
+        require(prof_ref.attention_kernel.find("_g4_nax_") == std::string::npos,
+                "1-token reference unexpectedly routed to G=4 kernel");
+        exec_profile(ctx, prof_ref);
+      }
+
+      // 2. Stage 8 WI2 G=4 exact-union NAX kernel.
+      {
+        ScopedEnv enable_g4("OMLX_M5_DISABLE_Q4_PREFILL_G4", nullptr);
+        Encoder enc_g4(ctx, libs, tokens,
+                       std::string("m2.qsa.g4.cand.") + cs.name + "." +
+                           std::to_string(kv_mode));
+        emit_qwen4_sparse_attention_hd256(
+            enc_g4, cfg, tokens, kv_mode, ref_of(qb), sub(ref_of(qb), hd * 2u),
+            ref_of(*kb_storage), ref_of(*vb_storage), ref_of(out_g4_buf),
+            ref_of(ptb), ref_of(selb), Ref{}, Ref{}, Ref{}, params, std::nullopt,
+            std::nullopt, 80u, /*allow_split=*/false, Ref{},
+            /*use_nax_prefill=*/true, false, false,
+            /*allow_q4_35b_prefill_g4=*/true, ref_of(union_packed_buf),
+            ref_of(union_count_buf));
+        auto prof_g4 = enc_g4.finish();
+        require(prof_g4.attention_kernel.find("_g4_nax_") != std::string::npos,
+                "G=4 exact-union failed to route to G=4 kernel: " +
+                    prof_g4.attention_kernel);
+        exec_profile(ctx, prof_g4);
+      }
+
+      const auto ref_bits = read_u16(out_ref_buf, out_elems);
+      const auto g4_bits = read_u16(out_g4_buf, out_elems);
+      std::vector<float> ref_f32(out_elems);
+      for (U64 i = 0; i < out_elems; ++i) {
+        ref_f32[i] = bf16_to_float(ref_bits[i]);
+      }
+      const auto m = compare_bf16_vs_f32(g4_bits, ref_f32);
+      const std::string tag = is_aff4 ? "affine4_planar" : "bf16";
+      case_json[tag] = {{"cos_sim", m.cos_sim},
+                        {"max_abs", m.max_abs},
+                        {"rel_l2", m.rel_l2},
+                        {"non_finite", m.non_finite}};
+      require(m.non_finite == 0u,
+              std::string(cs.name) + " " + tag + " produced non-finite values");
+      require(m.cos_sim >= 0.9995 && m.max_abs <= 1e-2,
+              std::string(cs.name) + " " + tag +
+                  " G=4 vs 1-token parity failed: cos_sim=" +
+                  std::to_string(m.cos_sim) +
+                  " max_abs=" + std::to_string(m.max_abs));
+    }
+    out_json[cs.name] = std::move(case_json);
+  }
+
+  // Verify gating: OMLX_M5_DISABLE_Q4_PREFILL_G4=1, Flash-Next (h=2560, E=512),
+  // and small fixture (h=128, E=16) must stay on 1-token / non-G4 path.
+  {
+    const U32 tokens = 16u;
+    const auto params = words({qh, kvh, hd, tokens, 2048u, 4096u, page_tokens,
+                               64u, q_stride, hd * 2u, kv_width, kv_width,
+                               q_stride, hd * 2u});
+    auto dummy = ctx.make_buffer(65536ULL);
+    auto up = ctx.make_buffer(4ULL * kUnionStride * 4ULL);
+    auto uc = ctx.make_buffer(256ULL);
+    {
+      ScopedEnv dis("OMLX_M5_DISABLE_Q4_PREFILL_G4", "1");
+      Encoder e(ctx, libs, tokens, "m2.qsa.g4.gate.env");
+      emit_qwen4_sparse_attention_hd256(
+          e, cfg, tokens, 2u, ref_of(dummy), ref_of(dummy), ref_of(dummy),
+          ref_of(dummy), ref_of(dummy), ref_of(dummy), ref_of(dummy), Ref{},
+          Ref{}, Ref{}, params, std::nullopt, std::nullopt, 80u, false, Ref{},
+          true, false, false, true, ref_of(up), ref_of(uc));
+      const auto p = e.finish();
+      require(p.attention_kernel ==
+                  "qwen4_sparse_attention_prefill_nax_affine4_planar_hd256",
+              "OMLX_M5_DISABLE_Q4_PREFILL_G4=1 did not fall back to 1-token: " +
+                  p.attention_kernel);
+    }
+    {
+      ScopedEnv en("OMLX_M5_DISABLE_Q4_PREFILL_G4", nullptr);
+      QwenModelConfig flash_next = cfg;
+      flash_next.hidden_size = 2560;
+      flash_next.num_experts = 512;
+      Encoder e(ctx, libs, tokens, "m2.qsa.g4.gate.flashnext");
+      emit_qwen4_sparse_attention_hd256(
+          e, flash_next, tokens, 2u, ref_of(dummy), ref_of(dummy),
+          ref_of(dummy), ref_of(dummy), ref_of(dummy), ref_of(dummy),
+          ref_of(dummy), Ref{}, Ref{}, Ref{}, params, std::nullopt,
+          std::nullopt, 80u, false, Ref{}, true, false, false, true, ref_of(up),
+          ref_of(uc));
+      const auto p = e.finish();
+      require(p.attention_kernel ==
+                  "qwen4_sparse_attention_prefill_nax_affine4_planar_hd256",
+              "Flash-Next (h=2560, E=512) unexpectedly routed to G=4: " +
+                  p.attention_kernel);
+    }
+    {
+      ScopedEnv en("OMLX_M5_DISABLE_Q4_PREFILL_G4", nullptr);
+      QwenModelConfig small_fix = cfg;
+      small_fix.hidden_size = 128;
+      small_fix.num_experts = 16;
+      Encoder e(ctx, libs, tokens, "m2.qsa.g4.gate.small");
+      emit_qwen4_sparse_attention_hd256(
+          e, small_fix, tokens, 2u, ref_of(dummy), ref_of(dummy),
+          ref_of(dummy), ref_of(dummy), ref_of(dummy), ref_of(dummy),
+          ref_of(dummy), Ref{}, Ref{}, Ref{}, params, std::nullopt,
+          std::nullopt, 80u, false, Ref{}, true, false, false, true, ref_of(up),
+          ref_of(uc));
+      const auto p = e.finish();
+      require(p.attention_kernel ==
+                  "qwen4_sparse_attention_prefill_nax_affine4_planar_hd256",
+              "Small fixture (h=128, E=16) unexpectedly routed to G=4: " +
+                  p.attention_kernel);
+    }
+    {
+      // ExactNax / RowExact strict fallback (use_nax_prefill=false / allow=false)
+      ScopedEnv en("OMLX_M5_DISABLE_Q4_PREFILL_G4", nullptr);
+      Encoder e(ctx, libs, tokens, "m2.qsa.g4.gate.row_exact");
+      emit_qwen4_sparse_attention_hd256(
+          e, cfg, tokens, 2u, ref_of(dummy), ref_of(dummy), ref_of(dummy),
+          ref_of(dummy), ref_of(dummy), ref_of(dummy), ref_of(dummy), Ref{},
+          Ref{}, Ref{}, params, std::nullopt, std::nullopt, 80u, false, Ref{},
+          /*use_nax_prefill=*/false, false, false, /*allow_g4=*/false,
+          ref_of(up), ref_of(uc));
+      const auto p = e.finish();
+      require(p.attention_kernel.find("_g4_nax_") == std::string::npos,
+              "RowExact/ExactNax unexpectedly routed to G=4: " +
+                  p.attention_kernel);
+    }
+  }
+
+  return out_json;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2114,6 +2440,8 @@ int main(int argc, char **argv) {
     report["qwen4_index_scores_nax"] = test_qwen4_index_scores_nax(ctx, libs);
     report["qwen4_sparse_attention_prefill_nax_hd256"] =
         test_qwen4_sparse_attention_prefill_nax_hd256(ctx, libs);
+    report["qwen4_sparse_attention_prefill_g4_nax_hd256"] =
+        test_qwen4_sparse_attention_prefill_g4_nax_hd256(ctx, libs);
 
     report["passed"] = true;
     std::cout << report.dump(2) << '\n';

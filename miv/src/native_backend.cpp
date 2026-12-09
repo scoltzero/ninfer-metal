@@ -270,6 +270,13 @@ namespace {
          (std::string_view(env) == "1" || std::string_view(env) == "true");
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 8 WI1 rollback toggle for symmetric cold-start
+// prefill chunking and min-progress fair rotation scheduling.
+[[nodiscard]] bool qwen4_symmetric_cold_prefill_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_SYMMETRIC_COLD_PREFILL");
+  return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
+}
+
 bool trace_native_requests() noexcept {
   static const bool enabled = [] {
     const char *value = std::getenv("OMLX_M5_TRACE_REQUESTS");
@@ -960,6 +967,7 @@ struct ContendedPrefillScheduler {
   double ema_decode_round_ms = 14.0;
   double ema_decode_tokens_per_step = 1.0;
   std::uint32_t decode_debt_rounds = 0;
+  std::uint64_t prefill_round_cursor = 0;
   std::vector<std::uint32_t> bypass_skips;
   std::optional<std::size_t> progress_owner_slot;
 
@@ -7799,12 +7807,17 @@ public:
       const bool single_model_arb =
           (owner_.gpu_arbiter == nullptr ||
            owner_.gpu_arbiter->registered_model_count() <= 1U);
-      // [MODEL:Qwen4-35B-A3B] Preserve full 2048/4096 async pipelined prefill on
-      // uncontended solo requests (~185 ms per 2048 tok on 80-core Apple10); only
-      // split the first 1024 tokens into 512-token sync chunks under contention.
+      const bool sym_cold_prefill =
+          is_qwen4_35b_a3b() && !qwen4_symmetric_cold_prefill_disabled();
+      // [MODEL:Qwen4-35B-A3B] Preserve full 2048/4096 prefill chunks
+      // symmetrically across uncontended cold-start slots (~185 ms per 2048 tok
+      // on 80-core Apple10) so sibling concurrent requests are not fragmented
+      // into 512-token chunks while keeping Decode-Protect 512 active whenever
+      // had_active_decodes or use_contended is true.
       const bool skip_initial_512_split =
           is_qwen4_35b_a3b() && !had_active_decodes && !use_contended &&
-          single_model_arb && owner_.active_occupied_count() == 1U;
+          single_model_arb &&
+          (sym_cold_prefill ? true : (owner_.active_occupied_count() == 1U));
       // Guard first-1024-token 512-chunk split by prefix_cache.enabled() so
       // uncached benchmarks / runs do not split >=2048 prompts into 512 chunks
       // (applies identically to Qwen4-35B-A3B and Qwen3.8-Flash-Next).
@@ -7823,9 +7836,10 @@ public:
       const std::size_t max_direct_chunk =
           std::min<std::size_t>(std::size_t(primary_ws_rows),
                                 std::size_t(uncontended_cap));
-      // [MODEL:Qwen4-35B-A3B] Coalesce uncontended <=4096-token spans (e.g. 4K cold
-      // prefill and W3 ~970-token followup deltas straddling a 1024 boundary) into a
-      // single 40-layer forward pass instead of splitting into 2-3 sub-chunks.
+      // [MODEL:Qwen4-35B-A3B] Coalesce uncontended <=4096-token spans (e.g.
+      // 4K cold prefill, W3 ~970-token followup deltas straddling a 1024
+      // boundary, and final <=4096 cold multi-slot waves) into a single
+      // 40-layer forward pass instead of splitting into 2-3 sub-chunks.
       if (skip_initial_512_split && !program().ane_offload_active() &&
           target_end > offset_ && (target_end - offset_) <= max_direct_chunk) {
         count = target_end - offset_;
@@ -8035,7 +8049,13 @@ public:
       const bool mtp_pipe_ok =
           !mtp_active() ||
           mtp()->can_pipeline_mtp_prime(count, was_first_chunk, slot_ != 0U);
+      // [MODEL:Qwen4-35B-A3B] On multi-slot servers, run chunk 0 synchronously
+      // so sibling concurrent requests finishing tokenization within a few ms
+      // are admitted before slot 0 pipelines chunk 1 into Decode phase.
+      const bool hold_first_chunk_for_conc =
+          sym_cold_prefill && was_first_chunk && owner_.occupied.size() > 1U;
       if (!is_last_chunk && !had_active_decodes && single_model_arb &&
+          !hold_first_chunk_for_conc &&
           (!owner_.prefix_cache.enabled() || skip_initial_512_split ||
            offset_ >= matched_tokens_ + 1024U) &&
           owner_.active_occupied_count() == 1U && mtp_pipe_ok &&
@@ -11419,6 +11439,38 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
   }
 
   const bool has_active_decodes = !decode_slots.empty();
+  const bool sym_cold_sched = !qwen4_symmetric_cold_prefill_disabled();
+  const std::size_t max_slots =
+      std::max<std::size_t>(1U, owner.occupied.size());
+  const auto order_non_batchable_fair = [&](std::vector<std::size_t> &indices) {
+    if (!sym_cold_sched || indices.size() < 2U)
+      return;
+    const std::size_t rot = static_cast<std::size_t>(
+        owner.scheduler.prefill_round_cursor % max_slots);
+    const auto is_active_prefill = [&](std::size_t idx) noexcept -> bool {
+      if (outcomes[idx].has_value())
+        return false;
+      const auto *t = static_cast<const NativeTask *>(tasks[idx]);
+      return !t->is_hard_aborted() && !t->is_soft_stopped() &&
+             t->offset_ < t->prompt_.size();
+    };
+    std::stable_sort(
+        indices.begin(), indices.end(), [&](std::size_t a, std::size_t b) {
+          const bool ap = is_active_prefill(a);
+          const bool bp = is_active_prefill(b);
+          if (ap != bp)
+            return !ap;
+          if (!ap)
+            return false;
+          const auto *ta = static_cast<const NativeTask *>(tasks[a]);
+          const auto *tb = static_cast<const NativeTask *>(tasks[b]);
+          if (ta->offset_ != tb->offset_)
+            return ta->offset_ < tb->offset_;
+          const std::size_t ra = (ta->slot_ + rot) % max_slots;
+          const std::size_t rb = (tb->slot_ + rot) % max_slots;
+          return ra < rb;
+        });
+  };
   const auto sched_hint = owner.snapshot_scheduler_hint();
   const auto defer_prefill = [&](const NativeTask &task) {
     return has_active_decodes && task.offset_ < task.prompt_.size() &&
@@ -11568,6 +11620,26 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         sched_hint.gpu_contended || sched_hint.active_models > 1U;
     const bool prefill_contended = has_active_decodes || ext_contended;
     for (bool decode_pass : {true, false}) {
+      bool cold_multi_prefill = false;
+      std::size_t min_prefill_offset = std::numeric_limits<std::size_t>::max();
+      if (!decode_pass && sym_cold_sched) {
+        order_non_batchable_fair(non_batchable);
+        if (!has_active_decodes) {
+          std::size_t active_pf_count = 0U;
+          for (std::size_t idx : non_batchable) {
+            if (outcomes[idx].has_value())
+              continue;
+            const auto *cand = static_cast<const NativeTask *>(tasks[idx]);
+            if (!cand->is_hard_aborted() && !cand->is_soft_stopped() &&
+                cand->offset_ < cand->prompt_.size()) {
+              ++active_pf_count;
+              if (cand->offset_ < min_prefill_offset)
+                min_prefill_offset = cand->offset_;
+            }
+          }
+          cold_multi_prefill = (active_pf_count >= 2U);
+        }
+      }
       for (std::size_t i : non_batchable) {
         if (outcomes[i].has_value())
           continue;
@@ -11579,6 +11651,10 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         if (was_decode != decode_pass)
           continue;
         if (stream_gate_pause_prefill && !was_decode && !cancelled) {
+          continue;
+        }
+        if (cold_multi_prefill && !cancelled && !was_decode &&
+            task->offset_ > min_prefill_offset) {
           continue;
         }
         if (!cancelled && !was_decode && should_yield_for_admission())
@@ -11608,6 +11684,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
           const auto t0 = RoundCostRecorder::Clock::now();
           prefill_step_done |= !was_decode && !cancelled;
           outcomes[i] = task->advance_contended(pf_cap, task_contended);
+          if (!was_decode && !cancelled) {
+            ++owner.scheduler.prefill_round_cursor;
+          }
           if (was_decode) {
             owner.scheduler.observe_decode_round(
                 1.0, RoundCostRecorder::milliseconds(t0));
@@ -11618,6 +11697,14 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
           outcomes[i] = ExecutionResult{.kind = EventKind::failed,
                                         .finish_reason = "error",
                                         .error = error.what()};
+        }
+        // Under cold multi-slot prefill, yield back to the admission loop
+        // after each non-final chunk so late-arriving siblings join promptly;
+        // on the final chunk wave (offset_ >= prompt_.size()), keep going so
+        // all aligned lanes finish prefill together and enter Decode in lockstep.
+        if (cold_multi_prefill && !cancelled && !was_decode &&
+            !outcomes[i].has_value() && task->offset_ < task->prompt_.size()) {
+          return outcomes;
         }
       }
     }
@@ -12674,6 +12761,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       owner.external_gpu_contended.load(std::memory_order_acquire) ||
       sched_hint.gpu_contended || sched_hint.active_models > 1U;
   const bool prefill_contended = has_active_decodes || ext_contended;
+  if (sym_cold_sched) {
+    order_non_batchable_fair(non_batchable);
+  }
   for (std::size_t i : non_batchable) {
     if (outcomes[i].has_value())
       continue;
@@ -12710,6 +12800,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       const auto t0 = RoundCostRecorder::Clock::now();
       prefill_step_done |= !was_decode && !cancelled;
       outcomes[i] = task->advance_contended(pf_cap, task_contended);
+      if (!was_decode && !cancelled) {
+        ++owner.scheduler.prefill_round_cursor;
+      }
       if (was_decode) {
         owner.scheduler.observe_decode_round(
             1.0, RoundCostRecorder::milliseconds(t0));

@@ -2538,6 +2538,132 @@ void test_qwen4_dflash2_hc_stream_mean_single_and_packed(
   }
 }
 
+void test_stage8_wi1_cold_fair_prefill_queue(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  struct ScopedEnvGuard {
+    std::string key;
+    std::string prev;
+    bool had_prev = false;
+    ScopedEnvGuard(const char *k, const char *v) : key(k) {
+      if (const char *old = std::getenv(k)) {
+        had_prev = true;
+        prev = old;
+      }
+      if (v) {
+        setenv(k, v, 1);
+      } else {
+        unsetenv(k);
+      }
+    }
+    ~ScopedEnvGuard() {
+      if (had_prev) {
+        setenv(key.c_str(), prev.c_str(), 1);
+      } else {
+        unsetenv(key.c_str());
+      }
+    }
+  };
+
+  // Multi-chunk cold prompts (384 tok > 256 chunk cap) across 4 equal slots.
+  std::vector<SubmitRequest> reqs = {
+      make_request(801U, 384U, 6),
+      make_request(802U, 384U, 6),
+      make_request(803U, 384U, 6),
+      make_request(804U, 384U, 6),
+  };
+
+  auto serial_opts =
+      make_options(fixture_dir, libraries, 1, /*use_mtp=*/false, "resident");
+  auto serial = Engine::create(serial_opts);
+  std::vector<std::vector<std::int32_t>> oracle;
+  for (const auto &r : reqs) {
+    const auto id = serial->submit(r);
+    const auto res = collect(*serial, {id}).at(id);
+    require(res.terminal == EventKind::finished,
+            "stage8 wi1 serial oracle failed: " + res.error);
+    oracle.push_back(res.tokens);
+  }
+  serial->shutdown();
+
+  const auto run_cold_b4 = [&](bool disable_sym,
+                               std::vector<int> &first_tok_iter) {
+    ScopedEnvGuard guard("OMLX_M5_DISABLE_SYMMETRIC_COLD_PREFILL",
+                         disable_sym ? "1" : nullptr);
+    auto batch_opts =
+        make_options(fixture_dir, libraries, 4, /*use_mtp=*/false, "resident",
+                     /*prefix_cache_bytes=*/64ULL * 1024ULL * 1024ULL);
+    detail::NativeBackend backend(batch_opts);
+    backend.bind_owner(std::this_thread::get_id());
+
+    std::vector<std::vector<std::int32_t>> outputs(reqs.size());
+    first_tok_iter.assign(reqs.size(), -1);
+    std::vector<std::unique_ptr<detail::BackendTask>> tasks;
+    int cur_iter = 0;
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+      auto cancel = std::make_shared<std::atomic<bool>>(false);
+      tasks.push_back(backend.start(
+          reqs[i], cancel, [&, i](std::vector<std::int32_t> toks) {
+            if (!toks.empty() && first_tok_iter[i] < 0) {
+              first_tok_iter[i] = cur_iter;
+            }
+            outputs[i].insert(outputs[i].end(), toks.begin(), toks.end());
+          }));
+    }
+    std::vector<bool> done(reqs.size(), false);
+    for (cur_iter = 0; cur_iter < 256; ++cur_iter) {
+      std::vector<detail::BackendTask *> active;
+      std::vector<std::size_t> active_idx;
+      for (std::size_t i = 0; i < tasks.size(); ++i) {
+        if (!done[i]) {
+          active.push_back(tasks[i].get());
+          active_idx.push_back(i);
+        }
+      }
+      if (active.empty())
+        break;
+      auto outcomes = backend.advance_batch(active);
+      for (std::size_t k = 0; k < outcomes.size(); ++k) {
+        if (outcomes[k].has_value()) {
+          require(outcomes[k]->kind == EventKind::finished,
+                  "stage8 wi1 B=4 task failed: " + outcomes[k]->error);
+          done[active_idx[k]] = true;
+          tasks[active_idx[k]].reset();
+        }
+      }
+    }
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+      require(done[i], "stage8 wi1 B=4 task did not finish");
+      require(first_tok_iter[i] >= 0,
+              "stage8 wi1 B=4 task never emitted first token");
+      require(outputs[i] == oracle[i],
+              "stage8 wi1 B=4 output diverged from serial oracle on slot " +
+                  std::to_string(i));
+    }
+    StatsReport st{};
+    backend.populate_stats(st);
+    require(st.packed_batch_calls > 0U,
+            "stage8 wi1 B=4 must execute packed decode batches");
+  };
+
+  // 1. Stage 8 WI1 enabled: all 4 equal-length slots advance min-progress
+  //    fairly and emit their first token on the exact same final wave!
+  std::vector<int> fair_iters;
+  run_cold_b4(/*disable_sym=*/false, fair_iters);
+  const auto [min_it, max_it] =
+      std::minmax_element(fair_iters.begin(), fair_iters.end());
+  require(*min_it == *max_it,
+          "stage8 wi1 fair cold prefill did not align all 4 slots into Decode "
+          "on the same wave: min_iter=" +
+              std::to_string(*min_it) +
+              " max_iter=" + std::to_string(*max_it));
+
+  // 2. Rollback toggle OMLX_M5_DISABLE_SYMMETRIC_COLD_PREFILL=1 works cleanly
+  //    with bit-exact parity.
+  std::vector<int> legacy_iters;
+  run_cold_b4(/*disable_sym=*/true, legacy_iters);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2552,6 +2678,7 @@ int main(int argc, char **argv) {
     test_delegated_prefill_and_packed_batch_gate(fixture_dir, libraries,
                                                  "mmap");
     test_direct_advance_batch_safe(fixture_dir, libraries);
+    test_stage8_wi1_cold_fair_prefill_queue(fixture_dir, libraries);
     test_engine_concurrency_matrix(fixture_dir, libraries, /*use_mtp=*/false,
                                    "resident");
     test_engine_concurrency_matrix(fixture_dir, libraries, /*use_mtp=*/true,

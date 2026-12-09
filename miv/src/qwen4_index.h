@@ -461,7 +461,9 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
     std::optional<U32> pos_word, U32 gpu_cores = 80U,
     bool allow_split = true, Ref split_done = {},
     bool use_nax_prefill = false, bool allow_dynamic_gqa12_bt = false,
-    bool allow_q4_35b_gqa8_mma = false) {
+    bool allow_q4_35b_gqa8_mma = false,
+    bool allow_q4_35b_prefill_g4 = false, Ref qsa_union_packed = {},
+    Ref qsa_union_count = {}) {
   const U32 qh = U32(c.num_attention_heads);
   const U32 kvh = U32(c.num_key_value_heads);
   const U32 gqa = qh / kvh;
@@ -796,6 +798,55 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
     e.profile.attention_grid = partial.grid;
     e.profile.attention_merge_kernel = merge_fn;
     e.profile.attention_merge_grid = merge.grid;
+    return param_offsets;
+  }
+
+  // [MODEL:Qwen4-35B-A3B] Stage 8 WI2: 10L QSA Prefill G=4 Exact-Union
+  // Shared-KV 8-SG Dual-Half [16, 256] NAX kernel (exact mask4 union across
+  // 4 consecutive queries, zero dead MMA rows, <= 14.5 KiB SRAM, 0 B spill).
+  constexpr U64 kQsaUnionG4Stride = 2052ULL;
+  const U32 num_g4_groups = (t + 3U) / 4U;
+  const U64 need_union_packed_bytes =
+      U64(num_g4_groups) * kQsaUnionG4Stride * 4ULL;
+  const U64 need_union_count_bytes = U64(num_g4_groups) * 4ULL;
+  const bool use_q4_prefill_g4 =
+      use_nax_prefill && allow_q4_35b_prefill_g4 && c.is_qwen4_exp &&
+      c.hidden_size == 2048 && c.num_experts == 256 && gqa == 8U &&
+      c.head_dim == 256 && ratio == 4U && t >= 4U && topk > 0U &&
+      topk <= 512U && (kv_mode == 2U || kv_mode == 0U) &&
+      qsa_union_packed.buffer != nullptr &&
+      qsa_union_packed.bytes >= need_union_packed_bytes &&
+      qsa_union_count.buffer != nullptr &&
+      qsa_union_count.bytes >= need_union_count_bytes &&
+      !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_PREFILL_RTB") &&
+      !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_PREFILL_G4");
+  if (use_q4_prefill_g4) {
+    const char *g4_fn =
+        (kv_mode == 2U)
+            ? "qwen4_sparse_attention_prefill_g4_nax_affine4_planar_hd256"
+            : "qwen4_sparse_attention_prefill_g4_nax_bf16_hd256";
+    const Ref gate_safe = (gate_ref.buffer != nullptr) ? gate_ref : q_ref;
+    const Ref sel_safe =
+        (selected_ref.buffer != nullptr) ? selected_ref : table_ref;
+    auto &un = e.emit(
+        "attention_sage2", "qwen4_qsa_prefill_union_g4",
+        {.width = 128U, .height = U64(num_g4_groups)}, {.width = 128U},
+        {sel_safe, qsa_union_packed, qsa_union_count});
+    param_offsets.push_back(e.dynamic(un, 3, params, tok_word, pos_word));
+    e.constant(un, 4, words({ratio, topk, kv_mode, 0U}));
+
+    auto &att = e.emit(
+        "attention_sage2", g4_fn,
+        {.width = 256U, .height = U64(num_g4_groups) * U64(kvh)},
+        {.width = 256U},
+        {q_ref, gate_safe, state_k, state_v, mix_ref, table_ref,
+         qsa_union_packed, qsa_union_count});
+    param_offsets.push_back(
+        e.dynamic(att, 8, std::move(params), tok_word, pos_word));
+    e.constant(att, 9, words({ratio, topk, kv_mode, 0U}));
+    e.profile.used_sage2 = true;
+    e.profile.attention_kernel = g4_fn;
+    e.profile.attention_grid = att.grid;
     return param_offsets;
   }
 

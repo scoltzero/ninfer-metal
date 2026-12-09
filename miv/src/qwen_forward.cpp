@@ -5803,6 +5803,27 @@ public:
   }
 
   Ref qsa_split_done_buf_{};
+  Ref qsa_union_packed_buf_{};
+  Ref qsa_union_count_buf_{};
+
+  void ensure_qsa_union_scratch(U32 num_groups) {
+    constexpr U64 kStrideU32 = 2052ULL; // 4 * 512 + 4 (16B aligned)
+    const U64 packed_bytes =
+        ((U64(num_groups) * kStrideU32 * 4ULL + 255ULL) / 256ULL) * 256ULL;
+    const U64 count_bytes =
+        ((U64(num_groups) * 4ULL + 255ULL) / 256ULL) * 256ULL;
+    if (qsa_union_packed_buf_.buffer != nullptr &&
+        qsa_union_packed_buf_.bytes >= packed_bytes &&
+        qsa_union_count_buf_.buffer != nullptr &&
+        qsa_union_count_buf_.bytes >= count_bytes) {
+      return;
+    }
+    auto ubuf = std::make_unique<MetalBuffer>(
+        context.make_buffer(packed_bytes + count_bytes));
+    qsa_union_packed_buf_ = Ref{ubuf.get(), 0ULL, packed_bytes};
+    qsa_union_count_buf_ = Ref{ubuf.get(), packed_bytes, count_bytes};
+    buffers.push_back(std::move(ubuf));
+  }
 
   void emit_attention_state_step(
       Encoder &e, const Block &block, const Block &state_block,
@@ -6327,6 +6348,31 @@ public:
         // within <0.5 BF16 ULP and runs under PositionCoupledV1 just like gqa12_mma.
         const bool allow_q4_35b_gqa8_mma =
             c.is_qwen4_exp && h == 2048U && c.num_experts == 256;
+        // [MODEL:Qwen4-35B-A3B] Stage 8 WI2: Gate G=4 exact-union shared-KV
+        // prefill NAX to Sage2 Route-B prefill (off ExactNax / strict_two_pass /
+        // compiling_verify_exact_t1_) and exact Qwen4-35B-A3B geometry
+        // (is_qwen4_exp && h==2048 && E==256).
+        const char *want_g4_prefill_fn =
+            (qsa_kv_mode == 2U)
+                ? "qwen4_sparse_attention_prefill_g4_nax_affine4_planar_hd256"
+                : ((qsa_kv_mode == 0U)
+                       ? "qwen4_sparse_attention_prefill_g4_nax_bf16_hd256"
+                       : nullptr);
+        const bool allow_q4_35b_prefill_g4 =
+            use_qsa_nax_prefill && !compiling_verify_exact_t1_ &&
+            !strict_two_pass_attn_ && c.is_qwen4_exp && h == 2048U &&
+            c.num_experts == 256 && c.indexer_compress_ratio == 4 &&
+            (c.indexer_budget / c.indexer_compress_ratio) <= 512 &&
+            (want_g4_prefill_fn != nullptr) &&
+            !detail::forward::qwen4_index_env_enabled(
+                "OMLX_M5_DISABLE_Q4_PREFILL_G4") &&
+            has_optional_kernel("attention_sage2",
+                                "qwen4_qsa_prefill_union_g4") &&
+            has_optional_kernel("attention_sage2", want_g4_prefill_fn);
+        if (allow_q4_35b_prefill_g4) {
+          ensure_qsa_union_scratch((std::max<U32>(workspace_rows_, t) + 3U) /
+                                   4U);
+        }
         const auto offs = emit_qwen4_sparse_attention_hd256(
             e, c, t, qsa_kv_mode, q_ref, gate_ref, state_block.state0,
             state_block.state1, mix_ref, qsa_table_ref,
@@ -6337,7 +6383,9 @@ public:
                 ? false
                 : (split || compiling_verify_ || t <= 16U),
             qsa_split_done_buf_, use_qsa_nax_prefill,
-            /*allow_dynamic_gqa12_bt=*/false, allow_q4_35b_gqa8_mma);
+            /*allow_dynamic_gqa12_bt=*/false, allow_q4_35b_gqa8_mma,
+            allow_q4_35b_prefill_g4, qsa_union_packed_buf_,
+            qsa_union_count_buf_);
         if (qsa_pos_patches) {
           for (const U64 off : offs)
             qsa_pos_patches->emplace_back(off, 4U);
@@ -10357,6 +10405,10 @@ public:
         (detail::forward::qwen4_index_env_enabled(
              "OMLX_M5_DISABLE_Q4_PREFILL_RTB")
              ? ".q4rtb0"
+             : "") +
+        (detail::forward::qwen4_index_env_enabled(
+             "OMLX_M5_DISABLE_Q4_PREFILL_G4")
+             ? ".q4g40"
              : "") +
         (mla_paged_active_ ? ".mlap1" : "") +
         (gdn_chunk_nax_enabled_
