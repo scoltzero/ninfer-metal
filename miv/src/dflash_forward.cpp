@@ -3794,4 +3794,14 @@ U32 DFlashForward::cached_context() const {
 U32 DFlashForward::rope_anchor_base() const noexcept {
   return impl_->rope_base;
 }
+DFlashHandoffBuffers DFlashForward::handoff_buffers() const noexcept {
+  const auto &p = *impl_;
+  return DFlashHandoffBuffers{
+      .sel_tokens = p.sel_tokens_buf,
+      .sel_ids = p.sel_ids_buf,
+      .sel_probs = p.sel_probs_buf,
+      .sel_fallback = p.sel_fallback_buf,
+      .selector_top_k = p.config.selector_top_k,
+  };
+}
 } // namespace omlx::m5

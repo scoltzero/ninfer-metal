@@ -1359,8 +1359,9 @@ public:
         options.speculative.draft_tokens;
     std::filesystem::path effective_draft_dir(options.draft_dir);
     if (speculative) {
-      // [MODEL:Qwen4-35B-A3B] Lock sibling native BF16 DFlash2 companion (`...-DFlash2`)
-      // as default draft directory when `options.draft_dir` is omitted.
+      // [MODEL:Qwen4-35B-A3B] Prefer sibling fused DFlash2-Q8 companion (`...-DFlash2-Q8`,
+      // requiring `"is_causal": true` in config.json) with smooth fallback to BF16 (`...-DFlash2`)
+      // when `options.draft_dir` is omitted.
       const auto h = config.hidden_size;
       if (effective_draft_dir.empty() && config.is_qwen4_exp && h == 2048 &&
           config.num_experts == 256) {
@@ -1370,18 +1371,51 @@ public:
           norm_dir = norm_dir.parent_path();
         }
         const auto parent = norm_dir.parent_path();
-        const std::array<std::filesystem::path, 4> cands = {
-            norm_dir / "dflash2",
-            parent / (norm_dir.filename().string() + "-DFlash2"),
-            parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2",
-            parent / "Qwen4-35B-A3B-DFlash2",
+        const std::string base_name = norm_dir.filename().string();
+        const auto has_draft_files = [&](const std::filesystem::path &cand) {
+          return std::filesystem::is_regular_file(cand / "config.json", df_ec) &&
+                 (std::filesystem::is_regular_file(cand / "model.miv", df_ec) ||
+                  std::filesystem::is_regular_file(cand / "model.omlxm5",
+                                                   df_ec));
         };
-        for (const auto &cand : cands) {
-          if (std::filesystem::is_regular_file(cand / "config.json", df_ec) &&
-              (std::filesystem::is_regular_file(cand / "model.miv", df_ec) ||
-               std::filesystem::is_regular_file(cand / "model.omlxm5", df_ec))) {
-            effective_draft_dir = cand;
-            break;
+        const auto is_causal_draft_cfg = [&](const std::filesystem::path &cfg) {
+          std::ifstream in(cfg, std::ios::in | std::ios::binary);
+          if (!in.is_open()) {
+            return false;
+          }
+          const auto doc = nlohmann::json::parse(in, nullptr, false);
+          return doc.is_object() && doc.contains("is_causal") &&
+                 doc.at("is_causal").is_boolean() &&
+                 doc.at("is_causal").get<bool>();
+        };
+        const auto in_tree_df = norm_dir / "dflash2";
+        if (has_draft_files(in_tree_df)) {
+          effective_draft_dir = in_tree_df;
+        } else {
+          const std::array<std::filesystem::path, 3> q8_cands = {
+              parent / (base_name + "-DFlash2-Q8"),
+              parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8",
+              parent / "Qwen4-35B-A3B-DFlash2-Q8",
+          };
+          for (const auto &cand : q8_cands) {
+            if (has_draft_files(cand) &&
+                is_causal_draft_cfg(cand / "config.json")) {
+              effective_draft_dir = cand;
+              break;
+            }
+          }
+          if (effective_draft_dir.empty()) {
+            const std::array<std::filesystem::path, 3> bf16_cands = {
+                parent / (base_name + "-DFlash2"),
+                parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2",
+                parent / "Qwen4-35B-A3B-DFlash2",
+            };
+            for (const auto &cand : bf16_cands) {
+              if (has_draft_files(cand)) {
+                effective_draft_dir = cand;
+                break;
+              }
+            }
           }
         }
       }
@@ -1428,6 +1462,10 @@ public:
           break;
         }
       }
+      std::clog << "[miv] DFlash2 companion draft: " << draft_path.string()
+                << " (is_causal="
+                << (draft_config.is_causal ? "true" : "false")
+                << ", q8=" << (draft_is_q8 ? "true" : "false") << ")\n";
     }
     slot_draft_config = draft_config;
     slot_short_routes = enable_m4_short_routes;
@@ -2775,6 +2813,66 @@ public:
       }
     }
 
+    disable_spec_chain = []() noexcept {
+      const char *v = std::getenv("OMLX_M5_DISABLE_SPEC_CHAIN");
+      return v != nullptr &&
+             (std::string_view(v) == "1" || std::string_view(v) == "true");
+    }();
+    if (speculative && context.capabilities().profile.compute_icb_eligible &&
+        std::filesystem::is_regular_file(
+            slot_draft_libraries / "omlx_m5_dflash_forward.metallib")) {
+      slot_spec_bridges.resize(std::size_t(options.max_concurrency));
+      for (std::size_t s = 0; s < slot_spec_bridges.size(); ++s) {
+        auto *df = draft_at(s);
+        auto *vf = verifier_at(s);
+        if (df == nullptr || vf == nullptr || !vf->can_enqueue_select(true))
+          continue;
+        const auto df_hb = df->handoff_buffers();
+        const auto vf_hb = vf->handoff_buffers();
+        const auto &q_toks = program_at(s).token_ids_buffer();
+        if (!df_hb.sel_tokens || !df_hb.sel_ids || !df_hb.sel_probs ||
+            !df_hb.sel_fallback || !vf_hb.proposal_tokens ||
+            !vf_hb.proposal_ids || !vf_hb.proposal_q)
+          continue;
+        SpecBridgeProfile sb;
+        sb.selector_top_k = df_hb.selector_top_k;
+        sb.max_proposal_k = vf_hb.max_proposal_k;
+        detail::forward::Encoder e(
+            context, slot_draft_libraries, 1U,
+            "dflash.to.verify.handoff.s" + std::to_string(s) + ".v" +
+                std::to_string(config.vocab_size));
+        e.begin_stage("draft_to_verify_handoff");
+        const DraftToVerifyHandoffParamsHost init_p{
+            .vocab = std::uint32_t(config.vocab_size),
+            .selector_top_k = sb.selector_top_k,
+            .max_proposal_k = sb.max_proposal_k};
+        const auto init_raw = std::as_bytes(std::span(&init_p, 1));
+        auto &d = e.emit(
+            "dflash_forward", "omlx_m5_draft_to_verify_handoff",
+            {.width = 32U}, {.width = 32U},
+            {detail::forward::Ref{df_hb.sel_tokens, 0ULL,
+                                  df_hb.sel_tokens->size()},
+             detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+             detail::forward::Ref{df_hb.sel_probs, 0ULL,
+                                  df_hb.sel_probs->size()},
+             detail::forward::Ref{df_hb.sel_fallback, 0ULL,
+                                  df_hb.sel_fallback->size()},
+             detail::forward::Ref{&q_toks, 0ULL, q_toks.size()},
+             detail::forward::Ref{vf_hb.proposal_tokens, 0ULL,
+                                  vf_hb.proposal_tokens->size()},
+             detail::forward::Ref{vf_hb.proposal_ids, 0ULL,
+                                  vf_hb.proposal_ids->size()},
+             detail::forward::Ref{vf_hb.proposal_q, 0ULL,
+                                  vf_hb.proposal_q->size()}});
+        sb.params_offset = e.dynamic(
+            d, 8U, std::vector<std::byte>(init_raw.begin(), init_raw.end()));
+        sb.profile = e.finish(true);
+        if (sb.profile.icb.has_value()) {
+          slot_spec_bridges[s] = std::move(sb);
+        }
+      }
+    }
+
     if (bypass_lora != nullptr) {
       std::uint64_t scratch_sum = program->lora_scratch_bytes();
       for (const auto &es : extra_slots) {
@@ -3183,6 +3281,30 @@ public:
   const TargetGpuVerifier *verifier_at(std::size_t index) const {
     return index ? extra_slots.at(index - 1).verifier.get()
                  : gpu_verifier.get();
+  }
+  struct DraftToVerifyHandoffParamsHost {
+    std::uint32_t anchor = 0;
+    std::uint32_t width = 0;
+    std::uint32_t qwen_capacity = 0;
+    std::uint32_t vocab = 0;
+    std::uint32_t selector_top_k = 0;
+    std::uint32_t max_proposal_k = 0;
+    std::uint32_t rejection = 0;
+    std::uint32_t pad = 0;
+  };
+  static_assert(sizeof(DraftToVerifyHandoffParamsHost) == 32);
+  struct SpecBridgeProfile {
+    detail::forward::Profile profile;
+    std::uint64_t params_offset = 0;
+    std::uint32_t selector_top_k = 0;
+    std::uint32_t max_proposal_k = 0;
+  };
+  SpecBridgeProfile *spec_bridge_at(std::size_t index) noexcept {
+    if (index >= slot_spec_bridges.size() ||
+        !slot_spec_bridges[index].has_value()) {
+      return nullptr;
+    }
+    return &(*slot_spec_bridges[index]);
   }
   RequestGpuSampler &request_sampler_at(std::size_t index, bool need_penalties) {
     auto &entry = slot_request_samplers.at(index);
@@ -4108,6 +4230,8 @@ public:
   std::optional<MetalBuffer> slot0_mtp_trunk_backup;
   std::optional<detail::forward::Profile> slot0_trunk_save_profile;
   std::optional<detail::forward::Profile> slot0_trunk_restore_profile;
+  std::vector<std::optional<SpecBridgeProfile>> slot_spec_bridges;
+  bool disable_spec_chain = false;
   std::shared_ptr<GpuExecutionArbiter> gpu_arbiter;
   std::uint32_t gpu_arbiter_client_id = 0;
   bool gpu_arbiter_active = false;
@@ -9132,10 +9256,198 @@ private:
 
     RoundCostRecorder cost(backend_.backend_stats_, backend_.stats_mutex_, k);
     DFlash2DraftResult proposal;
-    if (k) {
-      const bool cpu_sel =
-          owner_.context.capabilities().profile.probe.apple_gpu_family < 9;
-      const bool tokens_only = dflash_tokens_only();
+    TargetGpuVerifyDecision preselected{};
+    bool have_proposal = false;
+    bool chained_done = false;
+    bool pipelined_vs = false;
+    double chained_total_batch_ms = 0.0;
+
+    const bool cpu_sel =
+        owner_.context.capabilities().profile.probe.apple_gpu_family < 9;
+    const bool tokens_only = k ? dflash_tokens_only() : false;
+    const bool has_controls =
+        controls_ &&
+        (request_.sampling.has_penalties() ||
+         request_.grammar_constraint != nullptr ||
+         controls_->needs_intervention_within(k + 1U));
+    const bool ple_staging_needed = owner_.qwen4_needs_cpu_ple_staging();
+    const std::uint32_t eff_top_k = sampling_.top_k;
+    auto *bridge = owner_.spec_bridge_at(slot_);
+    const bool can_chain_spec =
+        owner_.active_occupied_count() == 1U && k > 0U && !cpu_sel &&
+        !has_controls && !ple_staging_needed && verifier() != nullptr &&
+        verifier()->can_enqueue_select(true) &&
+        program().can_enqueue_verify(k + 1U) &&
+        (sampling_.temperature <= 0.0F ||
+         (eff_top_k > 0U && eff_top_k <= 64U)) &&
+        !owner_.disable_spec_chain && bridge != nullptr &&
+        bridge->profile.icb.has_value();
+
+    if (can_chain_spec) {
+      const double pt_prep0 = pt_on ? phase_timing::now_us() : 0.0;
+      prepare_draft_target();
+      const double pt_draft0 = pt_on ? phase_timing::now_us() : 0.0;
+      if (pt_on) {
+        pt_.add(phase_timing::sp_prepare_draft, pt_draft0 - pt_prep0);
+        if (pt_.last_verify_end_us > 0.0)
+          pt_.add(phase_timing::sp_verify_to_draft,
+                  pt_draft0 - pt_.last_verify_end_us);
+      }
+      const auto chain_begin = RoundCostRecorder::Clock::now();
+      const auto verify_pos = program().position();
+      const std::uint32_t width = k + 1U;
+      const bool rejection = !tokens_only;
+      auto draft_prep = cost.measure(RoundCostRecorder::draft, [&] {
+        return draft()->prepare_propose(anchor_, verify_pos, k,
+                                        draft_coupling_key(), true, false,
+                                        false, tokens_only);
+      });
+      std::uint32_t qwen_cap = width;
+      MetalIcbProfile *verify_icb = cost.measure(RoundCostRecorder::verify, [&] {
+        return with_page_pressure([&] {
+          return program().prepare_verify_gpu_tokens(width, sampling_,
+                                                     &qwen_cap);
+        });
+      });
+      struct VerifyAbortGuard {
+        QwenForward &prog;
+        bool active = true;
+        ~VerifyAbortGuard() {
+          if (active)
+            prog.abort_verify();
+        }
+      } verify_guard{program(), true};
+
+      const NativeQwenState::DraftToVerifyHandoffParamsHost hp{
+          .anchor = anchor_,
+          .width = width,
+          .qwen_capacity = qwen_cap,
+          .vocab = std::uint32_t(owner_.config.vocab_size),
+          .selector_top_k = bridge->selector_top_k,
+          .max_proposal_k = bridge->max_proposal_k,
+          .rejection = rejection ? 1U : 0U,
+          .pad = 0U,
+      };
+      std::memcpy(bridge->profile.parameter_data.data() + bridge->params_offset,
+                  &hp, sizeof(hp));
+      bridge->profile.parameters.write("step", bridge->profile.parameter_data);
+
+      auto select_prep = cost.measure(RoundCostRecorder::sampling, [&] {
+        return verifier()->prepare_select_gpu_proposals(
+            width, sampling_, verify_pos, rejection, true);
+      });
+
+      const std::array<MetalIcbProfile *, 4> chain_icbs{
+          draft_prep.icb, &(*bridge->profile.icb), verify_icb, select_prep.icb};
+      const double pt_sub0 = pt_on ? phase_timing::now_us() : 0.0;
+      auto batch_sub = owner_.context.replay_icb_batch(chain_icbs);
+      const double pt_sub1 = pt_on ? phase_timing::now_us() : 0.0;
+      flush_in_flight_commit();
+      const double pt_flush1 = pt_on ? phase_timing::now_us() : 0.0;
+
+      const double est_draft_ms =
+          owner_.spec_controller.ema_draft_base_ms() + 0.030 * double(k);
+      const double est_draft_gpu_ms = std::max(0.10, est_draft_ms - 0.30);
+      const double total_gpu_ms = batch_sub.timing.gpu_ms;
+      const double batch_wall_ms =
+          pt_on ? ((pt_sub1 - pt_sub0) * 1e-3) : batch_sub.timing.wall_ms;
+      const double draft_gpu_share =
+          total_gpu_ms > 0.0 ? std::min(est_draft_gpu_ms, total_gpu_ms * 0.45)
+                             : 0.0;
+      const double select_gpu_share =
+          total_gpu_ms > 0.0
+              ? std::min(0.14, (total_gpu_ms - draft_gpu_share) * 0.05)
+              : 0.0;
+      const double verify_gpu_share =
+          std::max(0.0, total_gpu_ms - draft_gpu_share - select_gpu_share);
+
+      MetalSubmission draft_sub{};
+      draft_sub.timing.gpu_ms = draft_gpu_share;
+      draft_sub.dispatch_count = batch_sub.dispatch_count;
+      proposal = cost.measure(RoundCostRecorder::draft, [&] {
+        return draft()->finish_propose(std::move(draft_prep), true, draft_sub);
+      });
+      have_proposal = true;
+
+      const double chained_wall_ms =
+          RoundCostRecorder::milliseconds(chain_begin);
+      const double subtracted_non_verify_ms =
+          total_gpu_ms > 0.0 ? (draft_gpu_share + select_gpu_share)
+                             : std::min(est_draft_gpu_ms, chained_wall_ms * 0.45);
+      chained_total_batch_ms =
+          est_draft_ms + std::max(0.1, chained_wall_ms - subtracted_non_verify_ms);
+      const double split_draft_ms = std::min(
+          est_draft_ms, std::max(0.05, chained_wall_ms - 0.1));
+      const double cur_draft_ms = cost.phase_ms(RoundCostRecorder::draft);
+      const double added_draft_ms = std::max(0.0, split_draft_ms - cur_draft_ms);
+      if (added_draft_ms > 0.0) {
+        cost.add_draft(added_draft_ms);
+      }
+      cost.add_verify(std::max(0.0, batch_wall_ms - draft_gpu_share - select_gpu_share));
+
+      if (proposal.compact_cpu_fallback) {
+        verify_guard.active = false;
+        program().abort_verify();
+        if (pt_on) {
+          pt_.add(phase_timing::sp_flush_commit, pt_flush1 - pt_sub1);
+        }
+      } else {
+        MetalSubmission ver_sub = batch_sub;
+        ver_sub.timing.gpu_ms = verify_gpu_share;
+        step_ = program().finish_prepared_verify(width, std::move(ver_sub));
+        verify_guard.active = false;
+        const double pt_sel0 = pt_on ? phase_timing::now_us() : 0.0;
+        if (!is_hard_aborted() && !is_soft_stopped()) {
+          MetalSubmission sel_sub{};
+          sel_sub.timing.gpu_ms = select_gpu_share;
+          try {
+            preselected = cost.measure(RoundCostRecorder::sampling, [&] {
+              return verifier()->finish_prepared_select(
+                  std::move(select_prep), true, std::move(sel_sub));
+            });
+          } catch (...) {
+            program().abort_verify();
+            throw;
+          }
+        }
+        if (pt_on) {
+          const double pt_fin1 = phase_timing::now_us();
+          const double sel_host_us = pt_fin1 - pt_sel0;
+          const double net_host_us =
+              std::max(0.0, (pt_fin1 - pt_draft0) - (pt_flush1 - pt_sub1) -
+                                sel_host_us);
+          const double draft_host_us =
+              std::min(split_draft_ms * 1000.0, net_host_us);
+          pt_.add(phase_timing::sp_draft_host, draft_host_us);
+          pt_.add(phase_timing::sp_draft_gpu,
+                  proposal.submission.timing.gpu_ms * 1000.0);
+          pt_.add(phase_timing::sp_verify_host,
+                  std::max(0.0, net_host_us - draft_host_us));
+          pt_.add(phase_timing::sp_select, sel_host_us);
+          pt_.add(phase_timing::sp_verify_gpu, verify_gpu_share * 1000.0);
+          if (batch_sub.timing.host_commit_s > 0.0 &&
+              batch_sub.timing.gpu_start_s >= batch_sub.timing.host_commit_s) {
+            pt_.add(phase_timing::sp_verify_queue,
+                    (batch_sub.timing.gpu_start_s -
+                     batch_sub.timing.host_commit_s) *
+                        1e6);
+          }
+          if (batch_sub.timing.gpu_end_s > 0.0 &&
+              batch_sub.timing.host_wake_s >= batch_sub.timing.gpu_end_s) {
+            pt_.add(phase_timing::sp_verify_wake,
+                    (batch_sub.timing.host_wake_s -
+                     batch_sub.timing.gpu_end_s) *
+                        1e6);
+          }
+          pt_.add(phase_timing::sp_flush_commit, pt_flush1 - pt_sub1);
+        }
+        record_spec_step(k, spec_query.max_k);
+        pipelined_vs = true;
+        chained_done = true;
+      }
+    }
+
+    if (!chained_done && k && !have_proposal) {
       const double pt_prep0 = pt_on ? phase_timing::now_us() : 0.0;
       prepare_draft_target();
       const double pt_draft0 = pt_on ? phase_timing::now_us() : 0.0;
@@ -9163,30 +9475,31 @@ private:
     std::vector<std::uint32_t> input{anchor_};
     input.insert(input.end(), proposal.selection.tokens.begin(),
                  proposal.selection.tokens.end());
-    TargetGpuVerifyDecision preselected{};
-    const double pt_ver0 = pt_on ? phase_timing::now_us() : 0.0;
-    const double pt_sel_ms0 = cost.phase_ms(RoundCostRecorder::sampling);
-    const bool pipelined_vs = try_pipelined_verify_and_select(
-        program(), input, proposal.selection.steps, cost, preselected);
-    record_spec_step(k, spec_query.max_k);
-    if (!pipelined_vs) {
-      step_ = cost.measure(RoundCostRecorder::verify, [&] {
-        return with_page_pressure(
-            [&] { return program().verify(input, sampling_); });
-      });
-    }
-    const double pt_ver1 = pt_on ? phase_timing::now_us() : 0.0;
-    flush_in_flight_commit();
-    if (pt_on) {
-      const double sel_in_verify_us =
-          (cost.phase_ms(RoundCostRecorder::sampling) - pt_sel_ms0) * 1000.0;
-      pt_.add(phase_timing::sp_verify_host,
-              pt_ver1 - pt_ver0 - sel_in_verify_us);
-      if (sel_in_verify_us > 0.0)
-        pt_.add(phase_timing::sp_select, sel_in_verify_us);
-      pt_.add_gpu(phase_timing::sp_verify_queue, phase_timing::sp_verify_gpu,
-                  phase_timing::sp_verify_wake, step_.submission.timing);
-      pt_.add(phase_timing::sp_flush_commit, phase_timing::now_us() - pt_ver1);
+    if (!chained_done) {
+      const double pt_ver0 = pt_on ? phase_timing::now_us() : 0.0;
+      const double pt_sel_ms0 = cost.phase_ms(RoundCostRecorder::sampling);
+      pipelined_vs = try_pipelined_verify_and_select(
+          program(), input, proposal.selection.steps, cost, preselected);
+      record_spec_step(k, spec_query.max_k);
+      if (!pipelined_vs) {
+        step_ = cost.measure(RoundCostRecorder::verify, [&] {
+          return with_page_pressure(
+              [&] { return program().verify(input, sampling_); });
+        });
+      }
+      const double pt_ver1 = pt_on ? phase_timing::now_us() : 0.0;
+      flush_in_flight_commit();
+      if (pt_on) {
+        const double sel_in_verify_us =
+            (cost.phase_ms(RoundCostRecorder::sampling) - pt_sel_ms0) * 1000.0;
+        pt_.add(phase_timing::sp_verify_host,
+                pt_ver1 - pt_ver0 - sel_in_verify_us);
+        if (sel_in_verify_us > 0.0)
+          pt_.add(phase_timing::sp_select, sel_in_verify_us);
+        pt_.add_gpu(phase_timing::sp_verify_queue, phase_timing::sp_verify_gpu,
+                    phase_timing::sp_verify_wake, step_.submission.timing);
+        pt_.add(phase_timing::sp_flush_commit, phase_timing::now_us() - pt_ver1);
+      }
     }
     {
       std::scoped_lock lock(backend_.stats_mutex_);
@@ -9345,10 +9658,17 @@ private:
     const bool unclipped =
         (count == verified.licensed_outputs.size()) &&
         (produced_ + count < std::uint32_t(request_.max_new_tokens));
+    const double obs_draft_ms =
+        chained_done
+            ? (owner_.spec_controller.ema_draft_base_ms() + 0.030 * double(k))
+            : cost.phase_ms(RoundCostRecorder::draft);
+    const double obs_verify_ms =
+        chained_done
+            ? std::max(0.1, chained_total_batch_ms - obs_draft_ms)
+            : cost.phase_ms(RoundCostRecorder::verify);
     owner_.spec_controller.observe_round(
         slot_, k, std::uint32_t(verified.accepted_proposals), unclipped,
-        cost.phase_ms(RoundCostRecorder::draft),
-        cost.phase_ms(RoundCostRecorder::verify),
+        obs_draft_ms, obs_verify_ms,
         cost.phase_ms(RoundCostRecorder::sampling) +
             cost.phase_ms(RoundCostRecorder::replay),
         std::uint32_t(input.size()), proposal.context_rows_projected > 16U);

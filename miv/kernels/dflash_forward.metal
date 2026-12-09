@@ -4374,3 +4374,63 @@ kernel void omlx_m5_coupled_verify_select(
     meta[0] = uint4(sp.width, accepted, 0u, 0u);
   }
 }
+
+struct DraftToVerifyHandoffParams {
+  uint anchor;
+  uint width;
+  uint qwen_capacity;
+  uint vocab;
+  uint selector_top_k;
+  uint max_proposal_k;
+  uint rejection;
+  uint pad;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_draft_to_verify_handoff(
+    device const uint *sel_tokens [[buffer(0)]],
+    device const uint *sel_ids [[buffer(1)]],
+    device const float *sel_probs [[buffer(2)]],
+    device const uint *sel_fallback [[buffer(3)]],
+    device uint *qwen_tokens [[buffer(4)]],
+    device uint *proposal_tokens [[buffer(5)]],
+    device uint *proposal_ids [[buffer(6)]],
+    device float *proposal_q [[buffer(7)]],
+    constant DraftToVerifyHandoffParams &p [[buffer(8)]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint fb = sel_fallback[0];
+  const uint safe_anchor = (p.anchor < p.vocab) ? p.anchor : 0u;
+  for (uint r = lane; r < p.qwen_capacity; r += 32u) {
+    if (r == 0u) {
+      qwen_tokens[0] = safe_anchor;
+    } else if (r < p.width) {
+      const uint raw = sel_tokens[r];
+      const uint tok = (fb == 0u && raw < p.vocab) ? raw : safe_anchor;
+      qwen_tokens[r] = tok;
+      proposal_tokens[r - 1u] = tok;
+    } else {
+      qwen_tokens[r] = 0u;
+    }
+  }
+  if (p.rejection != 0u && p.width > 1u) {
+    const uint rows = p.width - 1u;
+    for (uint r = 0u; r < rows; ++r) {
+      const ulong src_base = ulong(r + 1u) * ulong(p.selector_top_k);
+      const ulong dst_base = ulong(r) * ulong(p.max_proposal_k);
+      for (uint j = lane; j < p.max_proposal_k; j += 32u) {
+        uint out_id = 0xffffffffu;
+        float out_prob = 0.0f;
+        if (fb == 0u && j < p.selector_top_k) {
+          const uint cid = sel_ids[src_base + j];
+          const float cp = sel_probs[src_base + j];
+          if (cid < p.vocab && isfinite(cp) && cp >= 0.0f) {
+            out_id = cid;
+            out_prob = cp;
+          }
+        }
+        proposal_ids[dst_base + j] = out_id;
+        proposal_q[dst_base + j] = out_prob;
+      }
+    }
+  }
+}

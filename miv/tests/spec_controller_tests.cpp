@@ -744,6 +744,47 @@ void test_qwen4_35b_stage5_b1_dynamic_k() {
     require(d_b2[0].k == 7U && d_b2[1].k == 7U,
             "Qwen4-35B-A3B B=2 warmup must remain untouched at K=7");
   }
+
+  // 5. [MODEL:Qwen4-35B-A3B] Stage 6C single-CB chained timing split safeguard:
+  //    splitting joint batch_ms as `draft_ms = ema_draft_base_ms + 0.030 * k`,
+  //    `verify_ms = max(0.1, total_batch_ms - draft_ms)` keeps `ema_draft_base_ms`
+  //    unpolluted (1.44 ms for Q8) and matches CHAIN=0 W2 dynamic K in {3,4,5,7}.
+  {
+    SpecControllerConfig cfg_q8 = cfg35;
+    cfg_q8.draft_is_q8 = true;
+    AdaptiveSpecController ctrl_unchained(cfg_q8);
+    AdaptiveSpecController ctrl_chained(cfg_q8);
+    ctrl_unchained.reset_slot(0U, 0.6F);
+    ctrl_chained.reset_slot(0U, 0.6F);
+
+    const std::array<std::uint32_t, 12> acc_trace{1U, 0U, 2U, 1U, 1U, 0U,
+                                                  2U, 3U, 1U, 1U, 0U, 2U};
+    for (std::size_t r = 0; r < acc_trace.size(); ++r) {
+      const auto du =
+          ctrl_unchained.select_single_depth({0U, 7U, 16000U, 0.6F});
+      const auto dc =
+          ctrl_chained.select_single_depth({0U, 7U, 16000U, 0.6F});
+      require(du.k == dc.k && du.gated == dc.gated && du.probe == dc.probe,
+              "Stage 6C chained EMA split diverged from unchained W2 K decision at round " +
+                  std::to_string(r) + ": chained=" + std::to_string(dc.k) +
+                  " vs unchained=" + std::to_string(du.k));
+      const double true_draft_ms = 1.44 + 0.030 * double(du.k);
+      const double true_verify_ms =
+          5.15 * ctrl_unchained.verify_cost_multiplier(du.k + 1U, 1U);
+      const double total_batch_ms = true_draft_ms + true_verify_ms;
+      ctrl_unchained.observe_round(0U, du.k, acc_trace[r], true, true_draft_ms,
+                                   true_verify_ms, 0.08, du.k + 1U);
+      const double split_draft_ms =
+          ctrl_chained.ema_draft_base_ms() + 0.030 * double(dc.k);
+      const double split_verify_ms =
+          std::max(0.1, total_batch_ms - split_draft_ms);
+      ctrl_chained.observe_round(0U, dc.k, acc_trace[r], true, split_draft_ms,
+                                 split_verify_ms, 0.08, dc.k + 1U);
+      require(std::abs(ctrl_chained.ema_draft_base_ms() - 1.44) < 1e-9,
+              "Stage 6C chained EMA split polluted ema_draft_base_ms: " +
+                  std::to_string(ctrl_chained.ema_draft_base_ms()));
+    }
+  }
 }
 
 void test_option_a_gpu_lossless_rejection_verifier(const char *argv0) {

@@ -40,6 +40,14 @@ struct DFlashPackedBatchResult {
   std::vector<DFlash2DraftResult> slot_results;
 };
 
+struct DFlashHandoffBuffers {
+  const MetalBuffer *sel_tokens = nullptr;
+  const MetalBuffer *sel_ids = nullptr;
+  const MetalBuffer *sel_probs = nullptr;
+  const MetalBuffer *sel_fallback = nullptr;
+  std::uint32_t selector_top_k = 0;
+};
+
 // Real companion execution. The target owns shared embedding/head and the
 // committed GPU feature history; all of those objects outlive this executor.
 class DFlashForward final {
@@ -57,6 +65,7 @@ public:
                 std::optional<std::filesystem::path> target_rotation_basis_path =
                     std::nullopt);
   ~DFlashForward();
+  [[nodiscard]] DFlashHandoffBuffers handoff_buffers() const noexcept;
   [[nodiscard]] DFlash2DraftResult
   propose(std::uint32_t anchor, std::uint32_t context_tokens,
           std::uint32_t draft_tokens, const SamplingCouplingKey &sampling,

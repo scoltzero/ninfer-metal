@@ -26711,4 +26711,107 @@ void QwenForward::restore_from_cold_session_blobs(
   }
 }
 
+const MetalBuffer &QwenForward::token_ids_buffer() const {
+  return *impl_->token_ids.buffer;
+}
+
+MetalIcbProfile *
+QwenForward::prepare_verify_gpu_tokens(U32 count,
+                                       const GpuSamplingOptions &sampling,
+                                       U32 *out_capacity) {
+  auto &p = *impl_;
+  p.execution_started = true;
+  p.state_dirty_ = true;
+  if (p.pending_verify)
+    throw std::logic_error("Qwen verification must commit or abort first");
+  if (!p.speculative_enabled || count == 0U || count > 32U ||
+      !can_enqueue_verify(count) ||
+      !p.valid_sampling_options(sampling, /*is_verify=*/true)) {
+    throw std::invalid_argument(
+        "Qwen GPU-token verify count/context/sampling invalid");
+  }
+  const U32 active_pos = p.current_active_kv_tokens();
+  auto &profiles =
+      p.split_attention_enabled ? p.split_verify_profiles : p.verify_profiles;
+  auto found = std::find_if(
+      profiles.begin(), profiles.end(), [&](const Profile &profile) {
+        return count <= profile.capacity &&
+               (!profile.split_attention ||
+                active_pos + count <= profile.context_envelope);
+      });
+  if (found == profiles.end() || !found->icb.has_value())
+    throw std::out_of_range("Qwen async verify ICB profile unavailable");
+  auto &profile = *found;
+
+  p.last_trace_tokens = 0U;
+  for (const auto &patch : profile.patches) {
+    const U32 value =
+        resolve_patch_value(patch, count, p.next_position, active_pos);
+    std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
+                &value, 4);
+  }
+  if (p.attention_positions.buffer) {
+    std::array<U32, 32> positions{};
+    for (U32 i = 0; i < count; ++i)
+      positions[i] = p.next_position + i;
+    const_cast<MetalBuffer *>(p.attention_positions.buffer)
+        ->write(std::as_bytes(std::span(positions).first(count)));
+  }
+  if (p.active_kv_positions.buffer) {
+    std::array<U32, 32> akv_positions{};
+    for (U32 i = 0; i < count; ++i)
+      akv_positions[i] = active_pos + i;
+    const_cast<MetalBuffer *>(p.active_kv_positions.buffer)
+        ->write(std::as_bytes(std::span(akv_positions).first(count)));
+  }
+  profile.parameters.write("step", profile.parameter_data);
+
+  auto *page_pool = p.page_pool.get();
+  if (page_pool && page_pool->tokens() != p.next_position)
+    throw std::logic_error("Qwen KV page frontier disagrees with model");
+  const auto page_copies = page_pool ? page_pool->begin_append(count)
+                                     : std::vector<KvPageCopy>{};
+  struct PageGuard {
+    KvPagePool *pool;
+    bool active;
+    ~PageGuard() {
+      if (active)
+        try {
+          pool->abort();
+        } catch (...) {
+        }
+    }
+  } page_guard{page_pool, page_pool != nullptr};
+  p.execute_cow_copies(page_copies);
+
+  p.pending_verify = count;
+  p.verify_async_profile_ = &profile;
+  p.has_last_logits = false;
+  page_guard.active = false;
+  if (out_capacity)
+    *out_capacity = profile.capacity;
+  return &(*profile.icb);
+}
+
+QwenForwardResult QwenForward::finish_prepared_verify(U32 count,
+                                                      MetalSubmission sub) {
+  auto &p = *impl_;
+  if (p.pending_verify == 0U) {
+    p.pending_verify = count;
+  } else if (count != 0U && p.pending_verify != count) {
+    throw std::invalid_argument("Qwen finish_prepared_verify width mismatch");
+  }
+  const Profile *prof = p.verify_async_profile_;
+  p.verify_async_profile_ = nullptr;
+  return QwenForwardResult{
+      .token = 0U,
+      .tokens = p.pending_verify,
+      .executed_layers = U32(p.blocks.size()),
+      .host_read_bytes = 0U,
+      .short_matrix_calls = prof ? prof->short_matrix_calls : 0U,
+      .short_lane_calls = prof ? prof->short_lane_calls : 0U,
+      .submission = std::move(sub),
+  };
+}
+
 } // namespace omlx::m5

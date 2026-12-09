@@ -46,6 +46,13 @@ struct TargetGpuPreparedSelect {
   MetalIcbProfile *icb = nullptr;
 };
 
+struct TargetGpuVerifyHandoffBuffers {
+  MetalBuffer *proposal_tokens = nullptr;
+  MetalBuffer *proposal_ids = nullptr;
+  MetalBuffer *proposal_q = nullptr;
+  std::uint32_t max_proposal_k = 0;
+};
+
 [[nodiscard]] std::uint64_t
 target_gpu_verify_workspace_bytes(std::uint32_t vocabulary,
                                   SamplingContract contract=SamplingContract::LegacyRejectionV1);
@@ -63,6 +70,7 @@ public:
   TargetGpuVerifier &operator=(const TargetGpuVerifier &) = delete;
 
   [[nodiscard]] bool can_enqueue_select(bool use_icb = true) const noexcept;
+  [[nodiscard]] TargetGpuVerifyHandoffBuffers handoff_buffers() const noexcept;
 
   [[nodiscard]] TargetGpuPendingSelect
   enqueue_select(std::span<const SelectorStep> proposals,
@@ -76,6 +84,12 @@ public:
   prepare_select(std::span<const SelectorStep> proposals,
                  const GpuSamplingOptions &sampling,
                  std::uint64_t absolute_position, bool use_icb = true);
+
+  [[nodiscard]] TargetGpuPreparedSelect
+  prepare_select_gpu_proposals(std::uint32_t width,
+                               const GpuSamplingOptions &sampling,
+                               std::uint64_t absolute_position,
+                               bool rejection, bool use_icb = true);
 
   [[nodiscard]] TargetGpuVerifyDecision
   finish_prepared_select(TargetGpuPreparedSelect &&prepared,

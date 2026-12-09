@@ -2289,6 +2289,92 @@ void test_default_config_auto_discovery_tilde_and_auto_spec() {
             !r_plain.spec_backend_auto,
         "auto spec should fall back to none for plain model");
 
+  // [MODEL:Qwen4-35B-A3B] Sibling DFlash2-Q8 (is_causal=true) auto-discovery,
+  // BF16 fallback on missing/non-causal Q8, and explicit --draft-dir override.
+  {
+    const auto q4_root = spec_root / "qwen4-35b-a3b-companion";
+    const auto q4_model = q4_root / "Qwen4-35B-A3B-MIVFP4e";
+    const auto q4_q8 = q4_root / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8";
+    const auto q4_bf16 = q4_root / "Qwen4-35B-A3B-MIVFP4e-DFlash2";
+    const auto q4_custom = q4_root / "custom-draft";
+    std::filesystem::create_directories(q4_model);
+    std::filesystem::create_directories(q4_bf16);
+    std::filesystem::create_directories(q4_custom);
+    std::ofstream(q4_model / "config.json") << R"({
+      "model_type": "qwen4_exp",
+      "hidden_size": 2048,
+      "num_hidden_layers": 4,
+      "hc_count": 4,
+      "hc_lowrank": 64,
+      "indexer_n_heads": 4,
+      "indexer_kv_heads": 1,
+      "indexer_head_dim": 64,
+      "indexer_budget": 2048,
+      "indexer_compress_ratio": 64,
+      "num_experts": 256,
+      "num_experts_per_tok": 8,
+      "moe_intermediate_size": 512,
+      "vocab_size": 248320,
+      "num_attention_heads": 16,
+      "num_key_value_heads": 2,
+      "head_dim": 256
+    })";
+    std::ofstream(q4_bf16 / "config.json") << R"({"is_causal": true})";
+    std::ofstream(q4_bf16 / "model.miv") << "dummy";
+    std::ofstream(q4_custom / "config.json") << R"({"is_causal": true})";
+    std::ofstream(q4_custom / "model.miv") << "dummy";
+
+    // (a) Missing Q8 falls back to sibling BF16.
+    const auto r_missing_q8 = resolve_for(q4_model);
+    check(r_missing_q8.spec_backend == SpeculativeBackend::dflash2 &&
+              r_missing_q8.draft_dir == q4_bf16.string() &&
+              r_missing_q8.draft_artifact == (q4_bf16 / "model.miv").string(),
+          "missing Q8 companion failed to fall back to BF16 DFlash2");
+
+    // (b) Q8 present with is_causal=false falls back to sibling BF16.
+    std::filesystem::create_directories(q4_q8);
+    std::ofstream(q4_q8 / "config.json") << R"({"is_causal": false})";
+    std::ofstream(q4_q8 / "model.miv") << "dummy";
+    const auto r_noncausal_q8 = resolve_for(q4_model);
+    check(r_noncausal_q8.spec_backend == SpeculativeBackend::dflash2 &&
+              r_noncausal_q8.draft_dir == q4_bf16.string() &&
+              r_noncausal_q8.draft_artifact == (q4_bf16 / "model.miv").string(),
+          "legacy is_causal=false Q8 companion failed to fall back to BF16");
+
+    // (c) Q8 present with is_causal=true is auto-selected (both --spec-backend auto and dflash2).
+    std::ofstream(q4_q8 / "config.json") << R"({"is_causal": true})";
+    const auto r_causal_q8 = resolve_for(q4_model);
+    check(r_causal_q8.spec_backend == SpeculativeBackend::dflash2 &&
+              r_causal_q8.draft_dir == q4_q8.string() &&
+              r_causal_q8.draft_artifact == (q4_q8 / "model.miv").string(),
+          "causal Q8 companion was not auto-selected over BF16");
+    {
+      const auto explicit_df_cfg = parse_args(
+          {"ninfer-metal-serve", "--no-default-config", "--model-dir",
+           q4_model.string(), "--spec-backend", "dflash2"});
+      const auto explicit_df_models = resolve_model_configs(explicit_df_cfg);
+      check(explicit_df_models.size() == 1, "expected 1 explicit dflash2 model");
+      const auto lo = to_load_options(explicit_df_models.front());
+      check(lo.draft_dir == q4_q8.string(),
+            "to_load_options(--spec-backend dflash2) failed to auto-select causal Q8");
+    }
+
+    // (d) Explicit --draft-dir overrides unconditionally.
+    {
+      const auto ov_cfg = parse_args(
+          {"ninfer-metal-serve", "--no-default-config", "--model-dir",
+           q4_model.string(), "--draft-dir", q4_custom.string(),
+           "--spec-backend", "auto"});
+      const auto ov_models = resolve_model_configs(ov_cfg);
+      check(ov_models.size() == 1 &&
+                ov_models.front().spec_backend == SpeculativeBackend::dflash2 &&
+                ov_models.front().draft_dir == q4_custom.string() &&
+                to_load_options(ov_models.front()).draft_dir ==
+                    q4_custom.string(),
+            "explicit --draft-dir failed to override default Q8 companion");
+    }
+  }
+
   const auto help = format_help_string();
   check(help.find("--no-default-config") != std::string::npos &&
             help.find("auto|none|mtp|dflash2") != std::string::npos,

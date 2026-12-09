@@ -568,6 +568,54 @@ bool TargetGpuVerifier::can_enqueue_select(bool use_icb) const noexcept {
          p.coupled_profiles[0].profile.icb.has_value();
 }
 
+TargetGpuVerifyHandoffBuffers
+TargetGpuVerifier::handoff_buffers() const noexcept {
+  const auto &p = *impl_;
+  return TargetGpuVerifyHandoffBuffers{
+      .proposal_tokens = p.proposal_tokens_buf,
+      .proposal_ids = p.proposal_ids_buf,
+      .proposal_q = p.proposal_q_buf,
+      .max_proposal_k = max_proposal_k,
+  };
+}
+
+TargetGpuPreparedSelect TargetGpuVerifier::prepare_select_gpu_proposals(
+    U32 width, const GpuSamplingOptions &sampling, U64 absolute_position,
+    bool rejection, bool use_icb) {
+  auto &p = *impl_;
+  if (p.contract != SamplingContract::PositionCoupledV1 ||
+      sampling.contract != p.contract)
+    throw std::invalid_argument("target verification contract mismatch");
+  if (width < 1U || width > p.max_coupled_width ||
+      absolute_position > UINT64_MAX - width)
+    throw std::invalid_argument("position verify width/position overflow");
+  const bool use_rejection =
+      rejection && p.fast_64tg_topk && sampling.temperature > 0.0F &&
+      width > 1U;
+  if (use_rejection && sampling.top_k == 0U)
+    throw std::invalid_argument(
+        "GPU-proposal rejection select requires bounded top_k");
+  TargetGpuPreparedSelect prep;
+  prep.absolute_position = absolute_position;
+  prep.width = width;
+  prep.proposal_count = width - 1U;
+  prep.use_icb = use_icb;
+  prep.coupled = true;
+  const SamplingCouplingKey ckey =
+      make_target_coupling_key(sampling, p.contract);
+  for (U32 r = 0; r < width; ++r) {
+    prep.rows[r] = make_position_sampling_row(ckey, absolute_position + r + 1);
+    p.validate_coupled_row(prep.rows[r]);
+    prep.rows[r].reserved = use_rejection ? 1U : 0U;
+  }
+  auto &cp = p.coupled_profiles[width - 1];
+  std::memcpy(cp.profile.parameter_data.data() + cp.options_offset,
+              prep.rows.data(), U64(width) * sizeof(PositionSamplingRow));
+  cp.profile.parameters.write("step", cp.profile.parameter_data);
+  prep.icb = (use_icb && cp.profile.icb) ? &(*cp.profile.icb) : nullptr;
+  return prep;
+}
+
 TargetGpuPendingSelect
 TargetGpuVerifier::enqueue_select(std::span<const SelectorStep> proposals,
                                   const GpuSamplingOptions &sampling,

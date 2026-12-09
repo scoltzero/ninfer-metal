@@ -671,6 +671,13 @@ public:
                     std::span<const std::uint32_t> upcoming) const;
   [[nodiscard]] std::uint32_t position() const;
   [[nodiscard]] const QwenForwardMemoryPlan &memory_plan() const;
+  [[nodiscard]] const MetalBuffer &token_ids_buffer() const;
+  [[nodiscard]] MetalIcbProfile *
+  prepare_verify_gpu_tokens(std::uint32_t count,
+                            const GpuSamplingOptions &sampling = {},
+                            std::uint32_t *out_capacity = nullptr);
+  [[nodiscard]] QwenForwardResult
+  finish_prepared_verify(std::uint32_t count, MetalSubmission submission);
 
 private:
   friend class QwenAsyncArStep;

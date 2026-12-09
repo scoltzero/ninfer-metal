@@ -1,5 +1,6 @@
 #include "omlx_m5/artifact.h"
 #include "omlx_m5/dflash_forward.h"
+#include "omlx_m5/target_verify_gpu.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -673,6 +674,288 @@ int main(int argc, char **argv) {
             "DFlashForward packed batch accepted mismatched is_causal slots");
       }
       report["is_causal_checked"] = true;
+    }
+    // Single-CB `Draft -> Bridge (omlx_m5_draft_to_verify_handoff) -> Verify -> Select`
+    // GPU handoff parity (greedy + Option A 16->32 strided rejection + fallback sanitization).
+    if (context.capabilities().profile.compute_icb_eligible) {
+      struct HandoffParamsHost {
+        std::uint32_t anchor;
+        std::uint32_t width;
+        std::uint32_t qwen_capacity;
+        std::uint32_t vocab;
+        std::uint32_t selector_top_k;
+        std::uint32_t max_proposal_k;
+        std::uint32_t rejection;
+        std::uint32_t pad;
+      };
+      static_assert(sizeof(HandoffParamsHost) == 32);
+
+      const std::filesystem::path lib_dir(argv[3]);
+      context.register_library(
+          {.key = "test.handoff.dflash_forward",
+           .path = lib_dir / "omlx_m5_dflash_forward.metallib"});
+      static_cast<void>(context.warmup_pipeline(
+          {.key = "test.handoff.pipe",
+           .library_key = "test.handoff.dflash_forward",
+           .function_name = "omlx_m5_draft_to_verify_handoff",
+           .variant = "test",
+           .support_indirect_command_buffers = true}));
+      const auto handoff_plan = context.prepare_command_plan({
+          .key = "test.handoff.plan",
+          .icb_qualified = true,
+          .dispatches = {MetalDispatchDescriptor{
+              .pipeline_key = "test.handoff.pipe",
+              .kind = MetalDispatchKind::threads,
+              .barrier_before = true,
+              .grid = {.width = 32U},
+              .threads_per_threadgroup = {.width = 32U},
+              .resources =
+                  {
+                      {0U, 0U, 4U},
+                      {1U, 1U, 4U},
+                      {2U, 2U, 4U},
+                      {3U, 3U, 4U},
+                      {4U, 4U, 4U},
+                      {5U, 5U, 4U},
+                      {6U, 6U, 4U},
+                      {7U, 7U, 4U},
+                  },
+              .dynamic_arguments = {{8U, 0U, sizeof(HandoffParamsHost)}},
+          }},
+      });
+
+      // 1) Direct kernel test: strided 16->32 copy, padding, and sel_fallback!=0 sanitization.
+      {
+        const std::uint32_t vocab_sz = draft_config.vocabulary_size;
+        auto b_tok = context.make_buffer(8 * 4);
+        auto b_ids = context.make_buffer(8 * 16 * 4);
+        auto b_prb = context.make_buffer(8 * 16 * 4);
+        auto b_fb = context.make_buffer(4);
+        auto b_qtok = context.make_buffer(8 * 4);
+        auto b_ptok = context.make_buffer(7 * 4);
+        auto b_pids = context.make_buffer(7 * 32 * 4);
+        auto b_pq = context.make_buffer(7 * 32 * 4);
+        auto ptab = context.make_parameter_table({
+            .key = "test.handoff.unit.params",
+            .byte_size = 256,
+            .fields = {{.key = "step",
+                        .offset = 0,
+                        .size = sizeof(HandoffParamsHost),
+                        .alignment = 4}},
+        });
+        auto u_icb = context.prepare_icb_profile(
+            "test.handoff.unit.icb",
+            {.plan = &handoff_plan,
+             .bindings = {{0, &b_tok, 0},
+                          {1, &b_ids, 0},
+                          {2, &b_prb, 0},
+                          {3, &b_fb, 0},
+                          {4, &b_qtok, 0},
+                          {5, &b_ptok, 0},
+                          {6, &b_pids, 0},
+                          {7, &b_pq, 0}},
+             .parameters = &ptab});
+
+        std::array<std::uint32_t, 8> in_tok{99, 11, 22, vocab_sz + 5U, 44, 0, 0, 0};
+        std::array<std::uint32_t, 128> in_ids{};
+        std::array<float, 128> in_prb{};
+        for (std::uint32_t r = 1; r <= 4; ++r) {
+          for (std::uint32_t j = 0; j < 16; ++j) {
+            in_ids[r * 16 + j] = (j == 15) ? (vocab_sz + 9U) : ((r * 3 + j) % vocab_sz);
+            in_prb[r * 16 + j] = (j == 14) ? -0.5F : (0.05F * float(j + 1));
+          }
+        }
+        b_tok.write(std::as_bytes(std::span(in_tok)));
+        b_ids.write(std::as_bytes(std::span(in_ids)));
+        b_prb.write(std::as_bytes(std::span(in_prb)));
+
+        std::uint32_t fb_val = 0U;
+        b_fb.write(std::as_bytes(std::span(&fb_val, 1)));
+        HandoffParamsHost hp{.anchor = 7U,
+                             .width = 5U,
+                             .qwen_capacity = 8U,
+                             .vocab = vocab_sz,
+                             .selector_top_k = 16U,
+                             .max_proposal_k = 32U,
+                             .rejection = 1U,
+                             .pad = 0U};
+        ptab.write("step", std::as_bytes(std::span(&hp, 1)));
+        static_cast<void>(context.replay_icb(u_icb));
+
+        std::array<std::uint32_t, 8> out_qtok{};
+        std::array<std::uint32_t, 4> out_ptok{};
+        std::array<std::uint32_t, 4 * 32> out_pids{};
+        std::array<float, 4 * 32> out_pq{};
+        std::memcpy(out_qtok.data(), b_qtok.read(0, 32).data(), 32);
+        std::memcpy(out_ptok.data(), b_ptok.read(0, 16).data(), 16);
+        std::memcpy(out_pids.data(), b_pids.read(0, 4 * 32 * 4).data(), 4 * 32 * 4);
+        std::memcpy(out_pq.data(), b_pq.read(0, 4 * 32 * 4).data(), 4 * 32 * 4);
+        const std::array<std::uint32_t, 8> exp_qtok{7U, 11U, 22U, 7U, 44U, 0U, 0U, 0U};
+        const std::array<std::uint32_t, 4> exp_ptok{11U, 22U, 7U, 44U};
+        if (out_qtok != exp_qtok || out_ptok != exp_ptok)
+          throw std::runtime_error("handoff token/padding sanitization mismatch");
+        for (std::uint32_t r = 0; r < 4; ++r) {
+          for (std::uint32_t j = 0; j < 32; ++j) {
+            const auto got_id = out_pids[r * 32 + j];
+            const auto got_p = out_pq[r * 32 + j];
+            if (j < 14U) {
+              if (got_id != in_ids[(r + 1) * 16 + j] ||
+                  got_p != in_prb[(r + 1) * 16 + j])
+                throw std::runtime_error("handoff 16->32 strided copy mismatch");
+            } else {
+              if (got_id != 0xffffffffU || got_p != 0.0F)
+                throw std::runtime_error("handoff 16->32 invalid/tail clear mismatch");
+            }
+          }
+        }
+
+        // Now set sel_fallback = 1 and verify full fallback sanitization.
+        fb_val = 1U;
+        b_fb.write(std::as_bytes(std::span(&fb_val, 1)));
+        static_cast<void>(context.replay_icb(u_icb));
+        std::memcpy(out_qtok.data(), b_qtok.read(0, 32).data(), 32);
+        std::memcpy(out_pids.data(), b_pids.read(0, 4 * 32 * 4).data(), 4 * 32 * 4);
+        const std::array<std::uint32_t, 8> exp_fb_qtok{7U, 7U, 7U, 7U, 7U, 0U, 0U, 0U};
+        if (out_qtok != exp_fb_qtok ||
+            std::any_of(out_pids.begin(), out_pids.end(),
+                        [](std::uint32_t id) { return id != 0xffffffffU; })) {
+          throw std::runtime_error("handoff sel_fallback=1 sanitization failed");
+        }
+      }
+
+      // 2) End-to-end 4-ICB single-CB chain vs unchained parity (greedy + Option A rejection).
+      const auto pol = row_exact ? LinearNumericPolicy::RowExactPortableV1
+                                 : LinearNumericPolicy::Legacy;
+      for (const bool test_rej : {false, true}) {
+        QwenForward ref_t(context, weights, layers, config, 256, argv[3], taps,
+                          false, true, false, {}, false, false, {}, pol,
+                          SamplingContract::PositionCoupledV1);
+        QwenForward chn_t(context, weights, layers, config, 256, argv[3], taps,
+                          false, true, false, {}, false, false, {}, pol,
+                          SamplingContract::PositionCoupledV1);
+        TargetGpuVerifier ref_v(context, ref_t.verification_logits_buffer(),
+                                draft_config.vocabulary_size, argv[3],
+                                SamplingContract::PositionCoupledV1);
+        TargetGpuVerifier chn_v(context, chn_t.verification_logits_buffer(),
+                                draft_config.vocabulary_size, argv[3],
+                                SamplingContract::PositionCoupledV1);
+        auto c_cfg = draft_config;
+        c_cfg.is_causal = true;
+        DFlashForward ref_d(context, draft_weights, c_cfg, 256,
+                            ref_t.embedding_weight(), ref_t.head_weight(),
+                            ref_t.feature_history(), argv[3], false, pol,
+                            SamplingContract::PositionCoupledV1);
+        DFlashForward chn_d(context, draft_weights, c_cfg, 256,
+                            chn_t.embedding_weight(), chn_t.head_weight(),
+                            chn_t.feature_history(), argv[3], false, pol,
+                            SamplingContract::PositionCoupledV1);
+
+        const auto df_hb = chn_d.handoff_buffers();
+        const auto vf_hb = chn_v.handoff_buffers();
+        const auto &q_toks = chn_t.token_ids_buffer();
+        auto bridge_params = context.make_parameter_table({
+            .key = std::string("test.handoff.chain.params.") +
+                   (test_rej ? "rej" : "gdy"),
+            .byte_size = 256,
+            .fields = {{.key = "step",
+                        .offset = 0,
+                        .size = sizeof(HandoffParamsHost),
+                        .alignment = 4}},
+        });
+        auto bridge_icb = context.prepare_icb_profile(
+            std::string("test.handoff.chain.icb.") + (test_rej ? "rej" : "gdy"),
+            {.plan = &handoff_plan,
+             .bindings = {{0, df_hb.sel_tokens, 0},
+                          {1, df_hb.sel_ids, 0},
+                          {2, df_hb.sel_probs, 0},
+                          {3, df_hb.sel_fallback, 0},
+                          {4, &q_toks, 0},
+                          {5, vf_hb.proposal_tokens, 0},
+                          {6, vf_hb.proposal_ids, 0},
+                          {7, vf_hb.proposal_q, 0}},
+             .parameters = &bridge_params});
+
+        const std::array<std::uint32_t, 6> prompt{1U, 2U, 3U, 4U, 5U, 6U};
+        GpuSamplingOptions samp{
+            .temperature = test_rej ? 0.6F : 0.0F,
+            .top_k = test_rej ? 16U : 1U,
+            .top_p = 0.95F,
+            .seed = 20261209ULL,
+            .contract = SamplingContract::PositionCoupledV1,
+        };
+        const auto p_ref = ref_t.run(prompt, samp);
+        const auto p_chn = chn_t.run(prompt, samp);
+        if (p_ref.token != p_chn.token)
+          throw std::runtime_error("chain parity prefill anchor mismatch");
+        std::uint32_t anchor = p_ref.token;
+        SamplingCouplingKey dkey =
+            make_target_coupling_key(samp, SamplingContract::PositionCoupledV1,
+                                     /*legacy_draft=*/true);
+        if (test_rej)
+          dkey.top_k |= 0x80000000U;
+
+        for (const std::uint32_t k : {4U, 7U, 3U}) {
+          const std::uint32_t pos = ref_t.position();
+          const std::uint32_t width = k + 1U;
+          const bool tok_only = !test_rej;
+
+          // Unchained reference round.
+          const auto ref_prop =
+              ref_d.propose(anchor, pos, k, dkey, true, false, false, tok_only);
+          std::vector<std::uint32_t> ref_in{anchor};
+          ref_in.insert(ref_in.end(), ref_prop.selection.tokens.begin(),
+                        ref_prop.selection.tokens.end());
+          static_cast<void>(ref_t.verify(ref_in, samp));
+          const auto ref_sel =
+              ref_v.select(ref_prop.selection.steps, samp, pos, true);
+          static_cast<void>(ref_t.commit_prefix(
+              std::uint32_t(ref_sel.verification.licensed_outputs.size())));
+
+          // Single-CB 4-ICB chained round.
+          auto d_prep = chn_d.prepare_propose(anchor, pos, k, dkey, true, false,
+                                              false, tok_only);
+          std::uint32_t q_cap = width;
+          auto *v_icb = chn_t.prepare_verify_gpu_tokens(width, samp, &q_cap);
+          const HandoffParamsHost hp{.anchor = anchor,
+                                     .width = width,
+                                     .qwen_capacity = q_cap,
+                                     .vocab = draft_config.vocabulary_size,
+                                     .selector_top_k = df_hb.selector_top_k,
+                                     .max_proposal_k = vf_hb.max_proposal_k,
+                                     .rejection = test_rej ? 1U : 0U,
+                                     .pad = 0U};
+          bridge_params.write("step", std::as_bytes(std::span(&hp, 1)));
+          auto s_prep =
+              chn_v.prepare_select_gpu_proposals(width, samp, pos, test_rej, true);
+          const std::array<MetalIcbProfile *, 4> batch{
+              d_prep.icb, &bridge_icb, v_icb, s_prep.icb};
+          const auto bsub = context.replay_icb_batch(batch);
+          const auto chn_prop = chn_d.finish_propose(std::move(d_prep), true, {});
+          static_cast<void>(chn_t.finish_prepared_verify(width, bsub));
+          const auto chn_sel =
+              chn_v.finish_prepared_select(std::move(s_prep), true, {});
+          static_cast<void>(chn_t.commit_prefix(
+              std::uint32_t(chn_sel.verification.licensed_outputs.size())));
+
+          if (chn_prop.selection.tokens != ref_prop.selection.tokens ||
+              chn_sel.verification.licensed_outputs !=
+                  ref_sel.verification.licensed_outputs ||
+              chn_sel.verification.accepted_proposals !=
+                  ref_sel.verification.accepted_proposals ||
+              chn_sel.verification.used_correction !=
+                  ref_sel.verification.used_correction) {
+            throw std::runtime_error(
+                std::string("Single-CB chain vs unchained mismatch (rej=") +
+                (test_rej ? "1" : "0") + ")");
+          }
+          anchor =
+              std::uint32_t(chn_sel.verification.licensed_outputs.back());
+        }
+        if (ref_t.inspect_state() != chn_t.inspect_state()) {
+          throw std::runtime_error("Single-CB chain post-commit state mismatch");
+        }
+      }
+      report["single_cb_handoff_chain_checked"] = true;
     }
     std::ofstream(std::filesystem::path(argv[2]) / "native-traces.json")
         << traces.dump();
