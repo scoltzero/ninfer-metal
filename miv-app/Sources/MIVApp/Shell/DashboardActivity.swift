@@ -89,7 +89,16 @@ import SwiftUI
     @Published private(set) var lifetime = Record()
     @Published private(set) var live: MetricRates?
     let graph = MenubarMetricsStore()
+    /// Live chart history (prefill/decode speed, GPU, temperature).
+    let history = LiveHistory()
+    @Published private(set) var temperature: Double?
+    /// Per-tick chart speeds: prefill uses the server's latest per-request
+    /// prefill speed on ticks where new prompt tokens were processed,
+    /// decode is the aggregate wall-clock generation throughput.
+    private(set) var tickPrefill: Double?
+    private(set) var tickDecode: Double?
     private let sampler = SystemStatsSampler()
+    private lazy var thermometer = TemperatureSensor()
     private let defaults: UserDefaults
     private var records: [String: Record]
     private var origin: String?
@@ -125,6 +134,9 @@ import SwiftUI
         observe(endpoint: service.browserURL?.absoluteString, running: service.health != nil, metrics: service.metrics,
                 modelCounters: service.modelUsageCounters, record: MIVManagement.settings.recordUsage,
                 now: ProcessInfo.processInfo.systemUptime)
+        temperature = thermometer.read()
+        history.append(LiveSample(t: Date(), prefill: tickPrefill, decode: tickDecode,
+                                  gpu: system.gpuUsage, temp: temperature))
     }
 
     func observe(endpoint next: String?, running: Bool, metrics: [String: Double], modelCounters: CoreConnection.UsageCounters,
@@ -146,6 +158,8 @@ import SwiftUI
             savedHours = next.flatMap { hourlyByOrigin[$0] } ?? [:]
             graph.resetHistory()
         }
+        tickPrefill = nil
+        tickDecode = nil
         guard let origin, running, metrics["ninfer_metal_prompt_tokens_total"] != nil else {
             live = nil
             previous = nil
@@ -222,6 +236,13 @@ import SwiftUI
 
             live = MetricRates(promptTps: delta.uncachedPrompt / wallSeconds,
                                generationTps: delta.output / wallSeconds)
+            tickDecode = delta.output / wallSeconds
+            if delta.uncachedPrompt > 0 {
+                tickPrefill = hasServerLastMetrics && serverLastPrompt > 0
+                    ? serverLastPrompt : delta.uncachedPrompt / wallSeconds
+            } else {
+                tickPrefill = 0
+            }
 
             if !hasServerLastMetrics {
                 if delta.uncachedPrompt > 0 || delta.output > 0 {
@@ -243,6 +264,8 @@ import SwiftUI
                 lastSave = now
             }
         } else if let (_, counts) = previous, sample.prompt < counts.prompt || sample.output < counts.output {
+            tickPrefill = 0
+            tickDecode = 0
             // Core restarted and monotonic counters reset.
             session = Record()
             sessionCleared = false

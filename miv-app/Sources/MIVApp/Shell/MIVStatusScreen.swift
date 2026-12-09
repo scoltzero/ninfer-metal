@@ -15,6 +15,7 @@ extension CoreService {
 
 struct MIVServerHero: View {
     @ObservedObject var service: CoreService
+    var showsDetails = false
     var onApplyAndRestart: (() async -> Void)? = nil
     @EnvironmentObject private var navigation: NavigationState
     @Environment(\.omlxTheme) private var theme
@@ -65,6 +66,19 @@ struct MIVServerHero: View {
         return service.browserURL?.absoluteString ?? "—"
     }
 
+    private var detailChips: [(String, String)] {
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"
+        var chips: [(String, String)] = [("核心版本", service.health?.version ?? appVersion)]
+        if let started = service.serverStartedAt, service.health != nil {
+            chips.append(("已运行", SystemStatsSampler.formatUptime(Date().timeIntervalSince(started))))
+        }
+        if let health = service.health {
+            chips.append(("并发", "\(health.activeRequests ?? 0) / \(health.maxConcurrency ?? 0)"))
+        }
+        chips.append(("时间", Date().formatted(date: .omitted, time: .shortened)))
+        return chips
+    }
+
     var body: some View {
         HStack(spacing: 16) {
             Image(nsImage: NSApp.applicationIconImage)
@@ -83,6 +97,21 @@ struct MIVServerHero: View {
                     .foregroundStyle(theme.textSecondary)
                     .lineLimit(2)
                     .textSelection(.enabled)
+                if showsDetails {
+                    HStack(spacing: 6) {
+                        ForEach(detailChips, id: \.0) { label, value in
+                            HStack(spacing: 4) {
+                                Text(label).foregroundStyle(theme.textTertiary)
+                                Text(value).foregroundStyle(theme.textSecondary).monospacedDigit()
+                            }
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(theme.controlBg, in: Capsule())
+                        }
+                    }
+                    .padding(.top, 3)
+                }
             }
             Spacer(minLength: 12)
             if service.settings.mode == .managed {
@@ -155,10 +184,12 @@ struct MIVStatusScreen: View {
     @EnvironmentObject private var activity: DashboardActivity
     @EnvironmentObject private var navigation: NavigationState
     @Environment(\.omlxTheme) private var theme
-    @AppStorage(NumberScale.storageKey) private var numberScale = NumberScale.compact.rawValue
 
     @ObservedObject private var updater = MIVUpdateController.shared
-    @State private var scope = "session"
+    @AppStorage(LiveWindow.storageKey) private var liveWindowRaw = LiveWindow.m10.rawValue
+    @AppStorage(UsageRange.storageKey) private var usageRangeRaw = UsageRange.d7.rawValue
+    @AppStorage(UsageChartStyle.storageKey) private var usageStyleRaw = UsageChartStyle.bar.rawValue
+    @State private var expandedMetric: LiveMetric?
     @State private var showingClearStatsConfirm = false
     @State private var showingClearHotConfirm = false
     @State private var cacheNotice: String?
@@ -169,76 +200,51 @@ struct MIVStatusScreen: View {
 
     private var activeModels: [CoreModel] { service.health?.models ?? [] }
 
-    private var serverUptimeText: String {
-        guard let started = service.serverStartedAt else { return "—" }
-        return SystemStatsSampler.formatUptime(Date().timeIntervalSince(started))
+    private var liveWindow: Binding<LiveWindow> {
+        Binding(get: { LiveWindow(rawValue: liveWindowRaw) ?? .m10 }, set: { liveWindowRaw = $0.rawValue })
     }
-
-    private var thermalState: ProcessInfo.ThermalState {
-        ProcessInfo.processInfo.thermalState
+    private var usageRange: Binding<UsageRange> {
+        Binding(get: { UsageRange(rawValue: usageRangeRaw) ?? .d7 }, set: { usageRangeRaw = $0.rawValue })
+    }
+    private var usageStyle: Binding<UsageChartStyle> {
+        Binding(get: { UsageChartStyle(rawValue: usageStyleRaw) ?? .bar }, set: { usageStyleRaw = $0.rawValue })
     }
 
     var body: some View {
-        let total = scope == "session" ? activity.served : activity.lifetime.usage
-        let rates: MetricRates? = {
-            if scope == "session" {
-                return activity.sessionLast ?? (service.health != nil ? MetricRates(promptTps: 0, generationTps: 0) : nil)
-            } else {
-                return activity.lifetime.rates ?? (service.health != nil ? MetricRates(promptTps: 0, generationTps: 0) : nil)
-            }
-        }()
-
+        let window = liveWindow.wrappedValue
         VStack(alignment: .leading, spacing: 0) {
-            MIVServerHero(service: service)
+            MIVServerHero(service: service, showsDetails: true)
 
-            SectionHeader(String(localized: "status.session_stats", defaultValue: "Serving Stats")) {
-                HStack(spacing: 10) {
-                    Segmented(selection: $scope, options: [
-                        ("session", String(localized: "status.scope.session", defaultValue: "Session")),
-                        ("alltime", String(localized: "status.scope.alltime", defaultValue: "All Time")),
-                    ])
+            SectionHeader("实时速度") {
+                Segmented(selection: liveWindow, options: LiveWindow.allCases.map { ($0, $0.label) })
+                    .frame(width: 330)
+            }
+            HStack(alignment: .top, spacing: 10) {
+                LiveChartCard(metric: .prefill, history: activity.history, window: window) { expandedMetric = $0 }
+                LiveChartCard(metric: .decode, history: activity.history, window: window) { expandedMetric = $0 }
+            }
+            .padding(.horizontal, 14)
+
+            SectionHeader("用量统计") {
+                HStack(spacing: 8) {
+                    Segmented(selection: usageRange, options: UsageRange.allCases.map { ($0, $0.label) })
+                        .frame(width: 280)
+                    Segmented(selection: usageStyle,
+                              options: UsageChartStyle.allCases.map { ($0, "") },
+                              icons: UsageChartStyle.allCases.map(\.icon))
+                        .frame(width: 104)
+                        .help("图表样式：柱状图 / 折线图 / 热力图")
                     Button {
                         showingClearStatsConfirm = true
                     } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 11, weight: .semibold))
+                        Image(systemName: "trash").font(.system(size: 11, weight: .semibold))
                     }
                     .buttonStyle(.omlx(.plain, size: .small))
-                    .help(scope == "alltime"
-                          ? String(localized: "status.clear.alltime.help", defaultValue: "Clear all-time stats")
-                          : String(localized: "status.clear.session.help", defaultValue: "Clear session stats"))
+                    .help("清除用量历史")
                 }
             }
-            HStack(alignment: .top, spacing: 10) {
-                StatTile(
-                    label: String(localized: "status.tile.total", defaultValue: "Total Prefill Tokens"),
-                    value: formatted(total.prompt)
-                )
-                StatTile(
-                    label: String(localized: "status.tile.cached", defaultValue: "Cached Tokens"),
-                    value: formatted(total.cached)
-                )
-                StatTile(
-                    label: String(localized: "status.tile.cache_efficiency", defaultValue: "Cache Efficiency"),
-                    value: formattedEfficiency(total)
-                )
-            }
-            .padding(.horizontal, 14)
-
-            SectionHeader(scope == "session"
-                ? String(localized: "status.speed.last.section_label", defaultValue: "最近输出速度")
-                : String(localized: "status.speed.cumulative.section_label", defaultValue: "累计速度"))
-            HStack(alignment: .top, spacing: 10) {
-                StatTile(
-                    label: String(localized: "status.speed.prompt_processing.tile", defaultValue: "提示词处理（不含缓存）"),
-                    value: rates?.promptTps.map(displayRate) ?? "—"
-                )
-                StatTile(
-                    label: String(localized: "status.speed.token_generation", defaultValue: "Token 生成"),
-                    value: rates?.generationTps.map(displayRate) ?? "—"
-                )
-            }
-            .padding(.horizontal, 14)
+            UsageStatsPanel(buckets: activity.savedHours, recording: activity.recording,
+                            range: usageRange.wrappedValue, style: usageStyle.wrappedValue)
 
             SectionHeader(String(localized: "status.section.active_now", defaultValue: "Active Now"))
             ListGroup {
@@ -261,18 +267,7 @@ struct MIVStatusScreen: View {
                         if let transition, transition.isActive {
                             statusTransitionRow(transition, isLast: isLast)
                         } else {
-                            Row(label: model.id,
-                                sublabel: [model.backend ?? model.backendMode, model.kvDtype, model.specBackend].compactMap { $0 }.joined(separator: " · "),
-                                isLast: isLast) {
-                                HStack(spacing: 8) {
-                                    Text("\(model.activeRequests ?? 0) / \(model.maxConcurrency ?? 0)")
-                                        .font(.omlxMono(DesignTokens.FontSize.callout))
-                                        .foregroundStyle(theme.textSecondary)
-                                    StatusPill(status: (model.activeRequests ?? 0) > 0
-                                        ? .custom(color: theme.greenDot, label: String(localized: "status.active_now.badge.generating", defaultValue: "Generating"), fillBg: true)
-                                        : .custom(color: theme.textTertiary, label: String(localized: "status.active_now.badge.loaded", defaultValue: "Loaded"), fillBg: true))
-                                }
-                            }
+                            activeModelRow(model, isLast: isLast)
                         }
                     }
                     ForEach(Array(extraTransitions.enumerated()), id: \.element.id) { idx, transition in
@@ -281,36 +276,16 @@ struct MIVStatusScreen: View {
                 }
             }
 
-            UsageHistory(buckets: activity.savedHours, recording: activity.recording)
-
-            SectionHeader(String(localized: "status.section.system", defaultValue: "System"))
-            ListGroup {
-                Row(label: String(localized: "status.row.gpu_memory", defaultValue: "GPU Wired Memory")) {
-                    Text(activity.system.gpuMemoryInUseBytes.map(SystemStatsSampler.formatBytes) ?? "—")
-                        .font(.omlxMono(DesignTokens.FontSize.callout))
-                }
-                Row(label: String(localized: "status.row.system_ram", defaultValue: "System RAM")) {
-                    Text(SystemStatsSampler.formatBytes(activity.system.memory.usedBytes) + " / " + SystemStatsSampler.formatBytes(activity.system.memory.totalBytes))
-                        .font(.omlxMono(DesignTokens.FontSize.callout))
-                }
-                Row(label: String(localized: "status.row.gpu_utilization", defaultValue: "GPU Utilization"),
-                    sublabel: String(localized: "status.row.gpu_utilization.sub", defaultValue: "Approximate · active request load")) {
-                    Text(percent(activity.system.gpuUsage))
-                        .font(.omlxMono(DesignTokens.FontSize.callout))
-                }
-                Row(label: String(localized: "status.row.thermal_state", defaultValue: "Thermal State")) {
-                    thermalPill
-                }
-                Row(label: String(localized: "status.row.server_uptime", defaultValue: "Server Uptime")) {
-                    Text(serverUptimeText)
-                        .font(.omlxMono(DesignTokens.FontSize.callout))
-                }
-                Row(label: String(localized: "status.row.version", defaultValue: "MIV Version"), isLast: true) {
-                    Text(service.health?.version ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"))
-                        .font(.omlxMono(DesignTokens.FontSize.callout))
-                        .foregroundStyle(.secondary)
-                }
+            SectionHeader(String(localized: "status.section.system", defaultValue: "System")) {
+                Segmented(selection: liveWindow, options: LiveWindow.allCases.map { ($0, $0.label) })
+                    .frame(width: 330)
             }
+            systemMemoryCard
+            HStack(alignment: .top, spacing: 10) {
+                LiveChartCard(metric: .gpu, history: activity.history, window: window) { expandedMetric = $0 }
+                LiveChartCard(metric: .temp, history: activity.history, window: window) { expandedMetric = $0 }
+            }
+            .padding(.horizontal, 14)
 
             SectionHeader(String(localized: "status.section.runtime_cache", defaultValue: "Runtime Cache"),
                           subtitle: MIVManagement.settings.prefixEnabled == false ? "已关闭" : "UMA 统一内存热缓存")
@@ -390,14 +365,12 @@ struct MIVStatusScreen: View {
             FooterBar(error: service.healthError)
         }
         .confirmationDialog(
-            scope == "alltime"
-                ? String(localized: "status.confirm.clear_alltime", defaultValue: "Clear all-time stats? This cannot be undone.")
-                : String(localized: "status.confirm.clear_session", defaultValue: "Clear session stats?"),
+            String(localized: "status.confirm.clear_alltime", defaultValue: "Clear all-time stats? This cannot be undone."),
             isPresented: $showingClearStatsConfirm,
             titleVisibility: .visible
         ) {
             Button(String(localized: "status.confirm.clear_button", defaultValue: "Clear"), role: .destructive) {
-                activity.clear(allTime: scope == "alltime")
+                activity.clear(allTime: true)
             }
             Button(String(localized: "common.cancel", defaultValue: "Cancel"), role: .cancel) {}
         }
@@ -418,6 +391,107 @@ struct MIVStatusScreen: View {
             }
             Button(String(localized: "common.cancel", defaultValue: "Cancel"), role: .cancel) {}
         }
+        .sheet(item: $expandedMetric) { metric in
+            LiveChartDetailSheet(metric: metric, activity: activity, window: window)
+                .environment(\.omlxTheme, theme)
+        }
+    }
+
+    // MARK: Active models
+
+    @ViewBuilder
+    private func activeModelRow(_ model: CoreModel, isLast: Bool) -> some View {
+        let active = model.activeRequests ?? 0
+        let clients = (model.clients ?? []).filter { ($0.activeRequests ?? 0) > 0 }
+            .sorted { ($0.activeRequests ?? 0) > ($1.activeRequests ?? 0) }
+        FreeRow(isLast: isLast, verticalPadding: 9) {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.id)
+                            .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                            .foregroundStyle(theme.text)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text([model.backend ?? model.backendMode, model.kvDtype, model.specBackend].compactMap { $0 }.joined(separator: " · "))
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    Text("\(active) / \(model.maxConcurrency ?? 0)")
+                        .font(.omlxMono(DesignTokens.FontSize.callout))
+                        .foregroundStyle(theme.textSecondary)
+                        .help("活跃请求 / 最大并发")
+                    StatusPill(status: active > 0
+                        ? .custom(color: theme.greenDot, label: String(localized: "status.active_now.badge.generating", defaultValue: "Generating"), fillBg: true)
+                        : .custom(color: theme.textTertiary, label: String(localized: "status.active_now.badge.loaded", defaultValue: "Loaded"), fillBg: true))
+                }
+                if !clients.isEmpty {
+                    FlowLayout(spacing: 6, lineSpacing: 6) {
+                        ForEach(clients, id: \.self) { client in
+                            HStack(spacing: 5) {
+                                Image(systemName: "key.fill")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(theme.accent)
+                                Text(client.displayName)
+                                    .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                                    .foregroundStyle(theme.text)
+                                Text("\(client.activeRequests ?? 0) 并发")
+                                    .font(.omlxMono(DesignTokens.FontSize.caption, weight: .semibold))
+                                    .foregroundStyle(theme.greenDot)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(theme.controlBg, in: Capsule())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: System memory
+
+    private var systemMemoryCard: some View {
+        let mem = activity.system.memory
+        var weights: UInt64 = 0
+        var runtime: UInt64 = 0
+        let library = activeModels.isEmpty ? [] : service.libraryRows
+        for model in activeModels {
+            let resident = UInt64(max(0, model.residentMemoryBytes ?? 0))
+            let disk = library.first(where: { $0.apiID == model.id })
+                .map { UInt64(max(0, service.metadata(for: $0).sizeBytes)) } ?? 0
+            let w = disk > 0 ? min(resident, disk) : resident
+            weights += w
+            runtime += resident - w
+        }
+        let miv = weights + runtime
+        let other = mem.usedBytes > miv ? mem.usedBytes - miv : 0
+        let free = mem.totalBytes > miv + other ? mem.totalBytes - miv - other : 0
+        let segments = [
+            MemorySegment(id: "weights", label: "模型权重", bytes: weights, color: theme.blueDot),
+            MemorySegment(id: "kv", label: "KV 缓存 / 运行时", bytes: runtime, color: Color.teal),
+            MemorySegment(id: "other", label: "系统与其他", bytes: other, color: theme.amberDot),
+            MemorySegment(id: "free", label: "空闲", bytes: free, color: theme.textTertiary.opacity(0.22)),
+        ]
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("统一内存")
+                    .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
+                    .foregroundStyle(theme.text)
+                Spacer()
+                Text("已用 \(SystemStatsSampler.formatBytes(mem.totalBytes - free)) / \(SystemStatsSampler.formatBytes(mem.totalBytes))")
+                    .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                    .foregroundStyle(theme.textSecondary)
+            }
+            MemoryBar(segments: segments, totalBytes: mem.totalBytes)
+        }
+        .padding(14)
+        .background(theme.groupBg)
+        .clipShape(RoundedRectangle(cornerRadius: theme.cornerRadius, style: .continuous))
+        .padding(.horizontal, 14)
+        .padding(.bottom, 10)
     }
 
     @ViewBuilder
@@ -543,83 +617,4 @@ struct MIVStatusScreen: View {
         }
     }
 
-    @ViewBuilder
-    private var thermalPill: some View {
-        switch thermalState {
-        case .nominal:
-            StatusPill(status: .custom(color: theme.greenDot, label: String(localized: "status.thermal.nominal", defaultValue: "Nominal"), fillBg: true))
-        case .fair:
-            StatusPill(status: .custom(color: theme.amberDot, label: String(localized: "status.thermal.fair", defaultValue: "Fair"), fillBg: true))
-        case .serious:
-            StatusPill(status: .custom(color: theme.amberDot, label: String(localized: "status.thermal.serious", defaultValue: "Serious"), fillBg: true))
-        case .critical:
-            StatusPill(status: .custom(color: theme.redDot, label: String(localized: "status.thermal.critical", defaultValue: "Critical"), fillBg: true))
-        @unknown default:
-            Text("—").font(.omlxMono(DesignTokens.FontSize.callout))
-        }
-    }
-
-    private func formattedEfficiency(_ usage: DashboardActivity.Usage) -> String {
-        if scope == "session", service.health == nil { return "—" }
-        let ratio = usage.prompt > 0 ? usage.cached / usage.prompt : 0
-        return ratio.formatted(.percent.precision(.fractionLength(1)))
-    }
-
-    private func percent(_ fraction: Double?) -> String {
-        fraction?.formatted(.percent.precision(.fractionLength(0))) ?? "—"
-    }
-
-    private func formatted(_ value: Double) -> String {
-        guard value.isFinite, let number = Int(exactly: value.rounded()) else { return "—" }
-        if scope == "session", service.health == nil { return "—" }
-        return numberScale == NumberScale.exact.rawValue ? number.formatted() : CountFormat.compact(number)
-    }
-}
-
-private struct StatTile: View {
-    enum AccentRole { case neutral, success, warning, danger }
-
-    let label: String
-    let value: String
-    var sub: String?
-    var accentRole: AccentRole = .neutral
-
-    @Environment(\.omlxTheme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label)
-                .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
-                .foregroundStyle(theme.textSecondary)
-                .textCase(.uppercase)
-                .kerning(0.6)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity)
-            Text(value)
-                .font(.omlxText(DesignTokens.FontSize.title1, weight: .semibold))
-                .kerning(-0.5)
-                .foregroundStyle(accentColor)
-                .frame(maxWidth: .infinity)
-            if let sub {
-                Text(sub)
-                    .font(.omlxText(DesignTokens.FontSize.subheadline))
-                    .foregroundStyle(theme.textTertiary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, minHeight: 96, alignment: .center)
-        .background(theme.groupBg)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    private var accentColor: Color {
-        switch accentRole {
-        case .neutral: return theme.text
-        case .success: return theme.greenDot
-        case .warning: return theme.amberDot
-        case .danger:  return theme.redDot
-        }
-    }
 }

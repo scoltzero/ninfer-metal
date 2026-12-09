@@ -137,6 +137,24 @@ struct CoreModel: Decodable, Identifiable {
     let kvPhysicalPoolPages, kvLogicalMaxPages: UInt64?
     let reasoningEfforts: [String]?
     let capabilities: CoreModelCapabilities?
+    /// In-flight requests per API key (from /health `models[].clients`).
+    let clients: [CoreModelClient]?
+}
+
+struct CoreModelClient: Decodable, Hashable {
+    let name: String
+    let activeRequests: Int?
+
+    /// Server reserves `$`-prefixed names for keys without a user label.
+    var displayName: String {
+        switch name {
+        case "$master": return "主密钥"
+        case "$anonymous": return "未认证"
+        case "$unknown": return "未知密钥"
+        case "$unnamed": return "未命名密钥"
+        default: return name
+        }
+    }
 }
 
 struct CoreFailure: LocalizedError {

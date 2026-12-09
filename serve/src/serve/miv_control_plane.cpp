@@ -1219,6 +1219,96 @@ MivAuthDecision MivControlPlane::authorize_user(
                           "authentication_error", "invalid_api_key");
 }
 
+void MivActiveClientRegistry::add(const std::string &model,
+                                  const std::string &client, int delta) {
+  std::scoped_lock lock(mu_);
+  auto key = std::make_pair(model, client);
+  auto it = counts_.find(key);
+  const int next = (it == counts_.end() ? 0 : it->second) + delta;
+  if (next <= 0) {
+    if (it != counts_.end()) {
+      counts_.erase(it);
+    }
+  } else if (it == counts_.end()) {
+    counts_.emplace(std::move(key), next);
+  } else {
+    it->second = next;
+  }
+}
+
+std::vector<std::pair<std::string, int>>
+MivActiveClientRegistry::clients_for(std::string_view model) const {
+  std::vector<std::pair<std::string, int>> out;
+  std::scoped_lock lock(mu_);
+  for (const auto &[key, count] : counts_) {
+    if (key.first == model && count > 0) {
+      out.emplace_back(key.second, count);
+    }
+  }
+  return out;
+}
+
+MivClientLease::MivClientLease(std::shared_ptr<MivActiveClientRegistry> registry,
+                               std::string model, std::string client)
+    : registry_(std::move(registry)), model_(std::move(model)),
+      client_(std::move(client)) {
+  if (registry_) {
+    registry_->add(model_, client_, 1);
+  }
+}
+
+void MivClientLease::release() noexcept {
+  if (released_.exchange(true, std::memory_order_acq_rel) || !registry_) {
+    return;
+  }
+  try {
+    registry_->add(model_, client_, -1);
+  } catch (...) {
+  }
+}
+
+std::string
+MivControlPlane::identify_client(const HeaderValueLookupFn &get_header) const {
+  const std::string auth = get_header ? get_header("Authorization") : std::string{};
+  std::string token = get_header ? get_header("x-api-key") : std::string{};
+  if (auth.size() > 7U && ascii_iequals(std::string_view(auth).substr(0, 7U), "Bearer ")) {
+    token = auth.substr(7U);
+  }
+  if (token.empty()) {
+    return "$anonymous";
+  }
+  std::string master = config_.api_key;
+  if (const char *file = std::getenv("MIV_ACCESS_FILE"); file && *file) {
+    try {
+      std::ifstream input(file);
+      const auto rules = Json::parse(input);
+      if (const auto m = rules.value("master", std::string{}); !m.empty()) {
+        master = m;
+      }
+      if (const auto it = rules.find("keys"); it != rules.end() && it->is_array()) {
+        for (const auto &item : *it) {
+          if (item.is_object() &&
+              constant_time_equals(token, item.value("key", std::string{}))) {
+            const auto name = item.value("name", std::string{});
+            return name.empty() ? std::string("$unnamed") : name;
+          }
+        }
+      }
+    } catch (...) {
+    }
+  }
+  if (!master.empty() && constant_time_equals(token, master)) {
+    return "$master";
+  }
+  return "$unknown";
+}
+
+std::unique_ptr<MivClientLease> MivControlPlane::acquire_client_lease(
+    std::string model_id, const HeaderValueLookupFn &get_header) const {
+  return std::make_unique<MivClientLease>(active_clients_, std::move(model_id),
+                                          identify_client(get_header));
+}
+
 MivAuthDecision MivControlPlane::authorize_admin(
     const HeaderValueLookupFn &get_header) const {
   if (!admin_token_.empty()) {
@@ -2583,6 +2673,11 @@ MivControlResponse MivControlPlane::handle_health() const {
     add_ane_request(models_json.back(), *m);
     add_kv_accel_request(models_json.back(), *m);
     add_rope_scaling_request(models_json.back(), *m);
+    auto clients_json = Json::array();
+    for (const auto &[name, active] : active_clients_->clients_for(m->id)) {
+      clients_json.push_back({{"name", name}, {"active_requests", active}});
+    }
+    models_json.back()["clients"] = std::move(clients_json);
   }
   const int http_status = unhealthy_count == 0 ? 200 : 503;
   const char *health_status =

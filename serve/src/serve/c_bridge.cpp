@@ -2074,6 +2074,16 @@ struct MivStreamHandle {
   std::atomic<bool> soft_stopped{false};
   std::atomic<bool> push_started{false};
   std::thread push_thread;
+  // Per-API-key in-flight accounting for /health `models[].clients`.
+  std::unique_ptr<MivClientLease> client_lease;
+
+  void note_event(const TokenEvent &ev) noexcept {
+    if (client_lease != nullptr &&
+        (ev.kind == EventKind::finished || ev.kind == EventKind::aborted ||
+         ev.kind == EventKind::failed)) {
+      client_lease->release();
+    }
+  }
 
   MivStreamHandle(std::shared_ptr<ModelInstance> mdl, RequestStream stream,
                   std::shared_ptr<SpecTelemetryCounters> counters = {})
@@ -3648,8 +3658,14 @@ int32_t miv_bridge_submit_chat(MivGatewayContext *ctx,
     if (out_prepared != nullptr) {
       fill_prepared_out_from_chat(prep, req_id, out_prepared);
     }
-    *out_stream =
+    auto *handle =
         new MivStreamHandle(prep.model, std::move(req_stream), ctx->spec_counters);
+    if (prep.model != nullptr) {
+      handle->client_lease = ctx->control_plane.acquire_client_lease(
+          prep.model->id,
+          make_header_lookup(params->headers, params->headers_count));
+    }
+    *out_stream = handle;
     return MIV_BRIDGE_OK;
   } catch (const RequestCancelledException &) {
     return MIV_BRIDGE_ERR_CANCELLED;
@@ -4054,8 +4070,11 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
       }
     }
 
-    *out_stream =
+    auto *handle =
         new MivStreamHandle(target, std::move(req_stream), ctx->spec_counters);
+    handle->client_lease =
+        ctx->control_plane.acquire_client_lease(target->id, get_header);
+    *out_stream = handle;
     return MIV_BRIDGE_OK;
   } catch (const BridgeHttpError &err) {
     populate_structured_error(out_error, err.status, err.type, err.code,
@@ -4224,6 +4243,7 @@ int32_t miv_stream_next_event_ms(MivStreamHandle *stream, uint32_t timeout_ms,
     if (!ev.error.empty()) {
       out_event->error = alloc_c_string(ev.error, &out_event->error_len);
     }
+    stream->note_event(ev);
     if (ev.request_stats.has_value()) {
       stream->record_terminal_stats(ev);
       out_event->has_stats = true;
@@ -4327,6 +4347,7 @@ int32_t miv_stream_start_push(
         view.finish_reason_len = ev.finish_reason.size();
         view.error = ev.error.data();
         view.error_len = ev.error.size();
+        stream->note_event(ev);
         if (ev.request_stats.has_value()) {
           stream->record_terminal_stats(ev);
           view.has_stats = true;

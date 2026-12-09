@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -83,6 +84,37 @@ struct MivResolvedModel {
   std::string error_type;
   std::string error_code;
   std::string error_message;
+};
+
+// In-flight request counts per (model id, API-key name). Reported by /health
+// as `models[].clients` so the app can show who is using which model.
+// Reserved client names: "$master", "$anonymous", "$unknown".
+class MivActiveClientRegistry final {
+public:
+  void add(const std::string &model, const std::string &client, int delta);
+  [[nodiscard]] std::vector<std::pair<std::string, int>>
+  clients_for(std::string_view model) const;
+
+private:
+  mutable std::mutex mu_;
+  std::map<std::pair<std::string, std::string>, int> counts_;
+};
+
+// RAII handle: counts one in-flight request until released or destroyed.
+class MivClientLease final {
+public:
+  MivClientLease(std::shared_ptr<MivActiveClientRegistry> registry,
+                 std::string model, std::string client);
+  ~MivClientLease() { release(); }
+  MivClientLease(const MivClientLease &) = delete;
+  MivClientLease &operator=(const MivClientLease &) = delete;
+  void release() noexcept;
+
+private:
+  std::shared_ptr<MivActiveClientRegistry> registry_;
+  std::string model_;
+  std::string client_;
+  std::atomic<bool> released_{false};
 };
 
 class MivControlPlane final {
@@ -170,6 +202,15 @@ public:
   [[nodiscard]] static bool
   constant_time_equals(std::string_view a, std::string_view b) noexcept;
 
+  // Name of the API key presented by the request (sub-key name from
+  // MIV_ACCESS_FILE, or one of the reserved "$..." names).
+  [[nodiscard]] std::string
+  identify_client(const HeaderValueLookupFn &get_header) const;
+
+  [[nodiscard]] std::unique_ptr<MivClientLease>
+  acquire_client_lease(std::string model_id,
+                       const HeaderValueLookupFn &get_header) const;
+
 private:
   struct AuxRuntimeSnapshot;
   struct FallbackPolicyData {
@@ -242,6 +283,8 @@ private:
   std::atomic<std::uint64_t> client_disconnects_non_stream_{0};
   std::atomic<std::uint64_t> responses_store_records_{0};
   std::vector<std::string> resolved_aliases_;
+  std::shared_ptr<MivActiveClientRegistry> active_clients_ =
+      std::make_shared<MivActiveClientRegistry>();
 
   mutable std::shared_mutex aux_mutex_;
   mutable std::shared_ptr<const AuxRuntimeSnapshot> aux_snapshot_;
