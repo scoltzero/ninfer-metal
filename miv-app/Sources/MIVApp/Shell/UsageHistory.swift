@@ -56,6 +56,13 @@ enum UsageChartStyle: String, CaseIterable, Identifiable {
         case .heat: return "square.grid.3x3.fill"
         }
     }
+    var shortLabel: String {
+        switch self {
+        case .bar: return "柱状"
+        case .line: return "折线"
+        case .heat: return "热力"
+        }
+    }
     var label: String {
         switch self {
         case .bar: return "柱状图"

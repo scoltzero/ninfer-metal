@@ -217,7 +217,7 @@ struct MIVStatusScreen: View {
 
             SectionHeader("实时速度") {
                 Segmented(selection: liveWindow, options: LiveWindow.allCases.map { ($0, $0.label) })
-                    .frame(width: 330)
+                    .fixedSize()
             }
             HStack(alignment: .top, spacing: 10) {
                 LiveChartCard(metric: .prefill, history: activity.history, window: window) { expandedMetric = $0 }
@@ -226,13 +226,12 @@ struct MIVStatusScreen: View {
             .padding(.horizontal, 14)
 
             SectionHeader("用量统计") {
-                HStack(spacing: 8) {
+                HStack(spacing: 14) {
                     Segmented(selection: usageRange, options: UsageRange.allCases.map { ($0, $0.label) })
-                        .frame(width: 280)
+                        .fixedSize()
                     Segmented(selection: usageStyle,
-                              options: UsageChartStyle.allCases.map { ($0, "") },
-                              icons: UsageChartStyle.allCases.map(\.icon))
-                        .frame(width: 104)
+                              options: UsageChartStyle.allCases.map { ($0, $0.shortLabel) })
+                        .fixedSize()
                         .help("图表样式：柱状图 / 折线图 / 热力图")
                     Button {
                         showingClearStatsConfirm = true
@@ -278,7 +277,7 @@ struct MIVStatusScreen: View {
 
             SectionHeader(String(localized: "status.section.system", defaultValue: "System")) {
                 Segmented(selection: liveWindow, options: LiveWindow.allCases.map { ($0, $0.label) })
-                    .frame(width: 330)
+                    .fixedSize()
             }
             systemMemoryCard
             HStack(alignment: .top, spacing: 10) {
