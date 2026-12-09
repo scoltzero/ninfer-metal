@@ -1175,6 +1175,21 @@ inline U32 affine_nax_q8_zram_bm8_sk(const TiledAffineWeight &tw) {
   return sk;
 }
 
+inline U32 affine_nax_q8_zram_swiglu_bm8_sk(const TiledAffineWeight &gw) {
+  const U32 groups = gw.k / 64u;
+  U32 sk = (gw.n >= 65536u) ? 4u : 8u;
+  if (const char *env = std::getenv("OMLX_M5_AFFINE_NAX_SK")) {
+    const U32 v = U32(std::strtoul(env, nullptr, 10));
+    if (v == 1u || v == 2u || v == 4u || v == 8u) {
+      sk = v;
+    }
+  }
+  while (sk > 1u && sk > groups) {
+    sk /= 2u;
+  }
+  return sk;
+}
+
 inline std::string affine_nax_group(const Encoder &e,
                                     const TiledAffineWeight &tw,
                                     std::optional<U32> explicit_t = {},
@@ -1224,11 +1239,17 @@ inline std::string affine_nax_group(const Encoder &e,
     return "oq.nax.q5_h1_g" + std::to_string(tw.group_size) + ".bm16_bns" +
            std::to_string(tw.bn) + ".sk" + std::to_string(sk) + ".v1";
   }
-  if (peer_group_size == 0u &&
-      affine_nax_q8_zram_bm8_eligible(e, tw, sel_t, t)) {
-    const U32 sk = affine_nax_q8_zram_bm8_sk(tw);
-    return "oq.nax.q8_g" + std::to_string(tw.group_size) + ".zram_bm8_bns" +
-           std::to_string(tw.bn) + ".sk" + std::to_string(sk) + ".v1";
+  if (affine_nax_q8_zram_bm8_eligible(e, tw, sel_t, t)) {
+    if (peer_group_size == 0u) {
+      const U32 sk = affine_nax_q8_zram_bm8_sk(tw);
+      return "oq.nax.q8_g" + std::to_string(tw.group_size) + ".zram_bm8_bns" +
+             std::to_string(tw.bn) + ".sk" + std::to_string(sk) + ".v1";
+    }
+    if (tw.bn == 16u) {
+      const U32 sk = affine_nax_q8_zram_swiglu_bm8_sk(tw);
+      return "oq.nax.q8_g" + std::to_string(tw.group_size) +
+             ".zram_swiglu_bm8_bns16.sk" + std::to_string(sk) + ".v1";
+    }
   }
   return "oq.nax.q" + std::to_string(tw.bits) + "_g" +
          std::to_string(tw.group_size) + ".n" + std::to_string(tw.bn) + ".sk" +
@@ -1661,6 +1682,28 @@ inline void linear_affine_nax_swiglu(Encoder &e, const TiledAffineWeight &gw,
                      {x, gw.codes, gw.high1, gw.sb_tiled, uw.codes, uw.high1,
                       uw.sb_tiled, y});
     e.dynamic(d, 8, words({gw.n, gw.k, mp, t, 0u, sk}), tokens_patch);
+    return;
+  }
+
+  if (!is_slice && !fused_fwht_out && gw.bits == 8u && uw.bits == 8u &&
+      gw.bn == 16u && uw.bn == 16u &&
+      affine_nax_q8_zram_bm8_eligible(e, gw, sel_t, t) &&
+      affine_nax_q8_zram_bm8_eligible(e, uw, sel_t, t)) {
+    const U32 sk = affine_nax_q8_zram_swiglu_bm8_sk(gw);
+    const std::string fn =
+        "omlx_m5_affine_nax_q8_zram_swiglu_bm8_bns16_sk" + std::to_string(sk);
+    const MetalDispatchSize grid{.width = U64(gw.padded_n / 16u) * 32u * sk,
+                                 .height = (t + 7u) / 8u};
+    const MetalDispatchSize threads{.width = 32u * sk};
+    const bool use_sb_tiled =
+        (gw.sb_tiled.buffer != nullptr && uw.sb_tiled.buffer != nullptr);
+    const Ref g_sb_ref = use_sb_tiled ? gw.sb_tiled : gw.sb;
+    const Ref u_sb_ref = use_sb_tiled ? uw.sb_tiled : uw.sb;
+    const U32 sb_stride_n = use_sb_tiled ? 0u : gw.padded_n;
+    e.profile.numeric_contract_id = "linear_row_exact_portable_v1";
+    auto &d = e.emit("affine_nax", fn, grid, threads,
+                     {x, gw.codes, g_sb_ref, uw.codes, u_sb_ref, y});
+    e.dynamic(d, 6, words({gw.n, gw.k, mp, t, sb_stride_n, sk}), tokens_patch);
     return;
   }
 

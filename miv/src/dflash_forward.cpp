@@ -85,6 +85,8 @@ void push_unique_offset(std::vector<U64> &dst, U64 off) {
 constexpr U32 selector_chunk = 256;
 constexpr U32 selector_stage1_chunks = 64;
 constexpr U32 selector_max_top_k = 32;
+constexpr U32 kDFlashConcat5LayerKvId = 0xF0000100u;
+constexpr U32 kDFlashConcatLayerQkvBaseId = 0xF0000200u;
 
 bool is_supported_dflash_linear_format(std::string_view fmt) noexcept {
   return fmt == "direct_bf16_v1" || fmt == "mxfp4_e2m1_g32_e8m0_v1" ||
@@ -529,10 +531,69 @@ public:
           consider_draft_nax(weight(p + suffix));
         }
       }
+      auto q8_concat_part_eligible = [&](const MaterializedWeightView &cand,
+                                         U32 expected_n) {
+        return affine_nax_bits(cand.format) == 8u && !cand.has_fwht64() &&
+               affine_nax_weight_eligible(cand) &&
+               U32(cand.row_count) == expected_n && (expected_n % 16u) == 0u &&
+               U32(cand.in_features) == h &&
+               (linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
+                is_oq_nax_pretiled_layout(cand.layout));
+      };
+      std::vector<MaterializedWeightView> q8_5layer_kv_parts;
+      if (config.layer_count == 5u && (kv % 16u) == 0u &&
+          U64(kv) * 10ULL < 65536ULL) {
+        bool all_kv_q8 = true;
+        q8_5layer_kv_parts.reserve(10u);
+        for (U32 layer = 0; layer < 5u; ++layer) {
+          const auto p = "layers." + std::to_string(layer) + ".";
+          const auto kw = weight(p + "self_attn.k_proj.weight");
+          const auto vw = weight(p + "self_attn.v_proj.weight");
+          if (!q8_concat_part_eligible(kw, kv) ||
+              !q8_concat_part_eligible(vw, kv)) {
+            all_kv_q8 = false;
+            break;
+          }
+          q8_5layer_kv_parts.push_back(kw);
+          q8_5layer_kv_parts.push_back(vw);
+        }
+        if (!all_kv_q8) {
+          q8_5layer_kv_parts.clear();
+        }
+      }
+      std::vector<std::pair<U32, std::array<MaterializedWeightView, 3>>>
+          q8_layer_qkv_parts;
+      if ((q % 16u) == 0u && (kv % 16u) == 0u &&
+          U64(q) + 2ULL * U64(kv) < 65536ULL) {
+        q8_layer_qkv_parts.reserve(config.layer_count);
+        for (U32 layer = 0; layer < config.layer_count; ++layer) {
+          const auto p = "layers." + std::to_string(layer) + ".";
+          const auto qw = weight(p + "self_attn.q_proj.weight");
+          const auto kw = weight(p + "self_attn.k_proj.weight");
+          const auto vw = weight(p + "self_attn.v_proj.weight");
+          if (q8_concat_part_eligible(qw, q) &&
+              q8_concat_part_eligible(kw, kv) &&
+              q8_concat_part_eligible(vw, kv)) {
+            q8_layer_qkv_parts.push_back(
+                {kDFlashConcatLayerQkvBaseId + layer, {qw, kw, vw}});
+          }
+        }
+      }
       if (!draft_candidates.empty()) {
-        affine_nax_draft_cache = AffineNaxCache::acquire(
-            &weights, context, directory, get("zero"), draft_candidates,
-            target_sk);
+        affine_nax_draft_cache = nax_acquire_owner_cache<AffineNaxCache>(
+            &weights, [&](AffineNaxCache &c) {
+              c.set_target_split_k(target_sk);
+              for (const auto &cand : draft_candidates) {
+                c.register_weight(cand, get("zero"));
+              }
+              if (q8_5layer_kv_parts.size() == 10u) {
+                c.register_concat(kDFlashConcat5LayerKvId, q8_5layer_kv_parts);
+              }
+              for (const auto &[cid, parts] : q8_layer_qkv_parts) {
+                c.register_concat(cid, parts);
+              }
+              c.build(context, directory, get("zero"));
+            });
       }
     }
     if ((affine_nax_head_cache && affine_nax_head_cache->active()) ||
@@ -1125,6 +1186,33 @@ public:
     }
     return true;
   }
+  bool try_q8_concat_qkv(Encoder &e, U32 layer,
+                         const MaterializedWeightView &qw_v,
+                         const MaterializedWeightView &kw_v,
+                         const MaterializedWeightView &vw_v, Ref x,
+                         Ref dst_qkv) {
+    if (!affine_nax_draft_active()) {
+      return false;
+    }
+    const auto *qkv_tw =
+        affine_nax_draft_cache->find(kDFlashConcatLayerQkvBaseId + layer);
+    const U32 qkv_n = q + 2u * kv;
+    if (qkv_tw == nullptr || qkv_tw->bits != 8u || qkv_tw->bn != 16u ||
+        qkv_tw->n != qkv_n || qkv_tw->k != h) {
+      return false;
+    }
+    linear_affine_nax(e, *qkv_tw, x, affine_nax_xs, dst_qkv, std::nullopt,
+                      gpu_cores);
+    const std::string grp =
+        affine_nax_group(e, *qkv_tw, std::nullopt, gpu_cores);
+    e.record_weight(qw_v, q, h, "affine_nax_m5_v1", "affine_nax_m5_v1", {},
+                    "linear_row_exact_portable_v1", grp, true);
+    e.record_weight(kw_v, kv, h, "affine_nax_m5_v1", "affine_nax_m5_v1", {},
+                    "linear_row_exact_portable_v1", grp, true);
+    e.record_weight(vw_v, kv, h, "affine_nax_m5_v1", "affine_nax_m5_v1", {},
+                    "linear_row_exact_portable_v1", grp, true);
+    return true;
+  }
   bool try_affine_nax_swiglu_mlp(Encoder &e, const std::string &p,
                                  Ref x_prepared, Ref y_product,
                                  Ref y_projected, Ref sums_ref) {
@@ -1331,7 +1419,18 @@ public:
         }
       }
     }
-    if (can_fuse_5layer_kv) {
+    const TiledAffineWeight *q8_all_kv_tw = nullptr;
+    if (config.layer_count == 5u &&
+        U64(capacity) * 5ULL <= U64(ctx_buf_rows) &&
+        affine_nax_draft_active()) {
+      if (const auto *tw =
+              affine_nax_draft_cache->find(kDFlashConcat5LayerKvId);
+          tw != nullptr && tw->bits == 8u && tw->bn == 16u &&
+          tw->n == 10u * kv && tw->k == h) {
+        q8_all_kv_tw = tw;
+      }
+    }
+    if (can_fuse_5layer_kv || q8_all_kv_tw != nullptr) {
       const auto kw0 = weight("layers.0.self_attn.k_proj.weight");
       const auto vw0 = weight("layers.0.self_attn.v_proj.weight");
       const auto kw1 = weight("layers.1.self_attn.k_proj.weight");
@@ -1342,11 +1441,24 @@ public:
       const auto vw3 = weight("layers.3.self_attn.v_proj.weight");
       const auto kw4 = weight("layers.4.self_attn.k_proj.weight");
       const auto vw4 = weight("layers.4.self_attn.v_proj.weight");
-      emit_bf16_nax_fused(
-          e, dflash_qkv_cache->all_kv(),
-          {{kw0, kv}, {vw0, kv}, {kw1, kv}, {vw1, kv}, {kw2, kv},
-           {vw2, kv}, {kw3, kv}, {vw3, kv}, {kw4, kv}, {vw4, kv}},
-          get("context_norm"), ctx_kv, 10u * kv, h);
+      if (can_fuse_5layer_kv) {
+        emit_bf16_nax_fused(
+            e, dflash_qkv_cache->all_kv(),
+            {{kw0, kv}, {vw0, kv}, {kw1, kv}, {vw1, kv}, {kw2, kv},
+             {vw2, kv}, {kw3, kv}, {vw3, kv}, {kw4, kv}, {vw4, kv}},
+            get("context_norm"), ctx_kv, 10u * kv, h);
+      } else {
+        linear_affine_nax(e, *q8_all_kv_tw, get("context_norm"), affine_nax_xs,
+                          ctx_kv, std::nullopt, gpu_cores);
+        const std::string grp =
+            affine_nax_group(e, *q8_all_kv_tw, std::nullopt, gpu_cores);
+        for (const auto &pw :
+             std::array<MaterializedWeightView, 10>{kw0, vw0, kw1, vw1, kw2,
+                                                    vw2, kw3, vw3, kw4, vw4}) {
+          e.record_weight(pw, kv, h, "affine_nax_m5_v1", "affine_nax_m5_v1", {},
+                          "linear_row_exact_portable_v1", grp, true);
+        }
+      }
       auto &rope_append5 = e.emit(
           "dflash_forward", "omlx_m5_draft_context_rope_cache_append_5layer",
           {.width = 32, .height = U64(capacity) * 5ULL * config.key_value_heads},
@@ -1487,6 +1599,9 @@ public:
         did_fused_qkv = true;
       } else if (try_mivfp4_zram_concat(e, qkv_parts, qkv_ns, get("prepared"),
                                         qkv_buf, h)) {
+        did_fused_qkv = true;
+      } else if (try_q8_concat_qkv(e, layer, qw_v, kw_v, vw_v, get("prepared"),
+                                   qkv_buf)) {
         did_fused_qkv = true;
       }
       if (did_fused_qkv) {
@@ -2149,6 +2264,9 @@ public:
         did_fused_qkv = true;
       } else if (try_mivfp4_zram_concat(e, qkv_parts, qkv_ns,
                                         pb_get("pb_prepared"), qkv_buf, h)) {
+        did_fused_qkv = true;
+      } else if (try_q8_concat_qkv(e, layer, qw_v, kw_v, vw_v,
+                                   pb_get("pb_prepared"), qkv_buf)) {
         did_fused_qkv = true;
       }
       if (did_fused_qkv) {

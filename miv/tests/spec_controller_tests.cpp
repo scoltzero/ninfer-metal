@@ -563,6 +563,33 @@ void test_qwen4_35b_dflash2_backoff_and_phase_reset() {
     require(flash_probe.probe && flash_probe.k == 3U,
             "Flash-Next B=1 probe after 8 rounds must remain K=3");
   }
+
+  // 6. [MODEL:Qwen4-35B-A3B] Stage 6B fused Q8 W8A16 draft prior (1.44 ms) &
+  //    exact-bucket {3,4,5,7} selection (never K=6), while BF16 stays 1.74 ms.
+  {
+    SpecControllerConfig cfg35_q8 = cfg35;
+    cfg35_q8.draft_is_q8 = true;
+    AdaptiveSpecController ctrl_q8(cfg35_q8);
+    require(std::abs(ctrl_q8.ema_draft_base_ms() - 1.44) < 1e-9,
+            "Qwen4-35B-A3B fused Q8 DFlash2 draft_base_ms prior must be 1.44 ms");
+    ctrl_q8.reset_slot(0U, 0.6F);
+    const auto warm_w2 = ctrl_q8.select_single_depth({0U, 7U, 16000U, 0.6F});
+    require(!warm_w2.gated && warm_w2.k == 4U,
+            "Qwen4-35B-A3B Q8 T=0.6 warmup must start at K=4");
+    const std::array<std::uint32_t, 5> mod_think{1U, 2U, 1U, 0U, 1U};
+    for (const std::uint32_t acc : mod_think) {
+      ctrl_q8.observe_round(0U, 4U, acc, true, 1.56, 8.20, 0.08, 5U);
+    }
+    const auto d_w2 = ctrl_q8.select_single_depth({0U, 7U, 16000U, 0.6F});
+    require(!d_w2.gated &&
+                (d_w2.k == 3U || d_w2.k == 4U || d_w2.k == 5U || d_w2.k == 7U),
+            "Qwen4-35B-A3B Q8 W2 must select exact bucket in {3,4,5,7}, got k=" +
+                std::to_string(d_w2.k));
+    ctrl_q8.on_thinking_phase_exit(0U, 0.6F);
+    const auto d_ans = ctrl_q8.select_single_depth({0U, 7U, 16001U, 0.6F});
+    require(!d_ans.gated && d_ans.k == 7U,
+            "Qwen4-35B-A3B Q8 </think> exit must immediately restore K=7");
+  }
 }
 
 void test_qwen4_35b_stage5_b1_dynamic_k() {

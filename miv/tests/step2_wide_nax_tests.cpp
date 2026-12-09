@@ -750,7 +750,11 @@ Json test_pso_and_tg_sram_budget(const MetalContext &ctx,
                          "omlx_m5_affine_nax_q5_h1_bm16_bns32_sk2",
                          "omlx_m5_affine_nax_q5_h1_bm16_bns32_sk4",
                          "omlx_m5_affine_nax_q5_h1_swiglu_bm16_sk2",
-                         "omlx_m5_affine_nax_q5_h1_swiglu_bm16_sk4"}) {
+                         "omlx_m5_affine_nax_q5_h1_swiglu_bm16_sk4",
+                         "omlx_m5_affine_nax_q8_zram_swiglu_bm8_bns16_sk1",
+                         "omlx_m5_affine_nax_q8_zram_swiglu_bm8_bns16_sk2",
+                         "omlx_m5_affine_nax_q8_zram_swiglu_bm8_bns16_sk4",
+                         "omlx_m5_affine_nax_q8_zram_swiglu_bm8_bns16_sk8"}) {
     const auto info = ctx.warmup_pipeline({.key = std::string("step2.pso.") + fn,
                                            .library_key = "step2.affine",
                                            .function_name = fn,
@@ -1272,6 +1276,49 @@ Json test_live_gpu_accuracy_and_parity(const MetalContext &ctx,
                   "Q5 h1 BM=16 SwiGLU M=1 vs M=8 0-ULP row-independence broken");
           checks += 4;
         }
+      }
+      if (bits == 8u && gs == 64u) {
+        ScopedEnv clear_tile("OMLX_M5_WIDE_PREFILL_TILE", nullptr);
+        Encoder es8(ctx, libs, 8u, "step2.aff.q8.zram.swi.m8");
+        es8.begin_stage("swi");
+        linear_affine_nax_swiglu(es8, *aff_cache.find(id_g),
+                                 *aff_cache.find(id_u), x_ref, xs_ref, y_ref);
+        auto ps8 = es8.finish();
+        require(ps8.plan.dispatch_count() == 1u &&
+                    affine_nax_group(es8, *aff_cache.find(id_g), std::nullopt,
+                                     64u, aff_cache.find(id_u)->group_size)
+                            .find("zram_swiglu_bm8_bns16") != std::string::npos,
+                "Q8 ZRAM SwiGLU BM=8 did not route to 1-dispatch q8_zram_swiglu_bm8_bns16");
+        patch_and_submit(ctx, ps8, 8u, y_buf, kMaxM, kN2, false);
+        const auto out_sw8 = read_u16(y_buf, 8ULL * kN2);
+        check_close(out_sw8, std::span(ref_swi).first(8ULL * kN2), 0.015, 0.08,
+                    "Q8 ZRAM SwiGLU BM=8 M=8 accuracy");
+
+        Encoder es1(ctx, libs, 1u, "step2.aff.q8.zram.swi.m1");
+        es1.begin_stage("swi");
+        linear_affine_nax_swiglu(es1, *aff_cache.find(id_g),
+                                 *aff_cache.find(id_u), x_ref, xs_ref, y_ref);
+        auto ps1 = es1.finish();
+        require(ps1.plan.dispatch_count() == 1u,
+                "Q8 ZRAM SwiGLU BM=8 M=1 unexpectedly emitted xsum dispatch");
+        patch_and_submit(ctx, ps1, 1u, y_buf, kMaxM, kN2, false);
+        const auto out_sw1 = read_u16(y_buf, kN2);
+        require(std::equal(out_sw1.begin(), out_sw1.end(), out_sw8.begin()),
+                "Q8 ZRAM SwiGLU BM=8 M=1 vs M=8 0-ULP row-independence broken");
+
+        ScopedEnv dis_zram("OMLX_M5_DISABLE_NAX_INLINE_FWHT_BM8", "1");
+        Encoder es8_fb(ctx, libs, 8u, "step2.aff.q8.zram.swi.m8.fb");
+        es8_fb.begin_stage("swi");
+        linear_affine_nax_swiglu(es8_fb, *aff_cache.find(id_g),
+                                 *aff_cache.find(id_u), x_ref, xs_ref, y_ref);
+        auto ps8_fb = es8_fb.finish();
+        require(ps8_fb.plan.dispatch_count() == 2u,
+                "Q8 SwiGLU fallback with OMLX_M5_DISABLE_NAX_INLINE_FWHT_BM8=1 did not emit xsum+swiglu");
+        patch_and_submit(ctx, ps8_fb, 8u, y_buf, kMaxM, kN2, false);
+        const auto out_sw8_fb = read_u16(y_buf, 8ULL * kN2);
+        check_close(out_sw8_fb, std::span(ref_swi).first(8ULL * kN2), 0.015, 0.08,
+                    "Q8 SwiGLU fallback M=8 accuracy");
+        checks += 4;
       }
     }
   }

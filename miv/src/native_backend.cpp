@@ -1354,6 +1354,7 @@ public:
     std::filesystem::path draft_path;
     std::optional<ArtifactModel> draft_artifact;
     std::optional<ModelMaterializationPlan> draft_materialization;
+    bool draft_is_q8 = false;
     std::uint32_t effective_dflash_draft_tokens =
         options.speculative.draft_tokens;
     std::filesystem::path effective_draft_dir(options.draft_dir);
@@ -1421,6 +1422,12 @@ public:
           *draft_artifact, context,
           {.components = {ModelComponent::speculative},
            .require_verified_payload = false}));
+      for (const auto &obj : draft_artifact->objects()) {
+        if (obj.name == "dflash2.fc.weight" || obj.name == "fc.weight") {
+          draft_is_q8 = obj.format.starts_with("oq_affine_q8_");
+          break;
+        }
+      }
     }
     slot_draft_config = draft_config;
     slot_short_routes = enable_m4_short_routes;
@@ -3007,6 +3014,7 @@ public:
         .is_qwen4_exp = config.is_qwen4_exp,
         .qsa_kv_budget =
             config.is_qwen4_exp ? std::uint32_t(config.indexer_budget) : 0U,
+        .draft_is_q8 = draft_is_q8,
     });
     auto priority_mode = ContendedPrefillScheduler::PriorityMode::Balanced;
     if (const auto pit = options.path_overrides.find("concurrent_priority");

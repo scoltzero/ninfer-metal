@@ -135,6 +135,7 @@ struct SpecControllerConfig {
   double bandwidth_scale_vs_ultra = 1.0;
   bool is_qwen4_exp = false;
   std::uint32_t qsa_kv_budget = 0;
+  bool draft_is_q8 = false;
 };
 
 struct SpecSlotQuery {
@@ -414,12 +415,14 @@ public:
     const bool is_moe = cfg_.num_experts > 0 && cfg_.experts_per_token > 0;
     if (cfg_.is_qwen4_exp) {
       if (cfg_.hidden_size <= 2048U) {
-        // [MODEL:Qwen4-35B-A3B] Post-Stage-5 calibrated M5 Ultra 16K priors for
+        // [MODEL:Qwen4-35B-A3B] Post-Stage-5/6B calibrated M5 Ultra 16K priors for
         // h=2048, E=256 (35B-A3B): Pure AR ~5.15 ms, BF16 DFlash2 host round
-        // d_host(K) = 1.74 + 0.030*K ms (1.76 ms @ K=1 .. 1.95 ms @ K=7),
-        // select+commit ~0.08 ms.
+        // d_host(K) = 1.74 + 0.030*K ms (1.77 ms @ K=1 .. 1.95 ms @ K=7),
+        // fused Q8 W8A16 DFlash2 host round d_host(K) = 1.44 + 0.030*K ms
+        // (1.47 ms @ K=1 .. 1.65 ms @ K=7), select+commit ~0.08 ms.
         ema_ar_base_ms_ = is_qwen4_35b_a3b() ? 5.15 : 5.85;
-        ema_draft_base_ms_ = is_qwen4_35b_a3b() ? 1.74 : 1.65;
+        ema_draft_base_ms_ =
+            is_qwen4_35b_a3b() ? (cfg_.draft_is_q8 ? 1.44 : 1.74) : 1.65;
         ema_draft_tok_ms_ = is_qwen4_35b_a3b() ? 0.030 : 0.02;
         ema_commit_ms_ = is_qwen4_35b_a3b() ? 0.08 : 0.20;
       } else {
