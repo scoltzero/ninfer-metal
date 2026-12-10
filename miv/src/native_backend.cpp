@@ -4907,6 +4907,7 @@ public:
       if ((controls_ && controls_->in_thinking()) ||
           request_.sampling.start_in_thinking) {
         in_thinking_phase_ = true;
+        saw_thinking_phase_ = true;
       } else if (!prompt_.empty()) {
         const auto [open_id, close_id] = *owner_.think_token_ids;
         const std::size_t tail = std::min<std::size_t>(8U, prompt_.size());
@@ -4919,6 +4920,9 @@ public:
           }
         }
         in_thinking_phase_ = saw_open;
+        if (saw_open) {
+          saw_thinking_phase_ = true;
+        }
       }
     }
     if (slot_ < owner_.slot_pld_drafters.size()) {
@@ -5863,6 +5867,7 @@ public:
       if (owner_.think_token_ids.has_value()) {
         if (emitted_think_open_token) {
           in_thinking_phase_ = true;
+          saw_thinking_phase_ = true;
         }
         if (exited_controls_thinking || emitted_think_close_token) {
           in_thinking_phase_ = false;
@@ -9884,10 +9889,19 @@ private:
       const std::uint32_t base_rope_pos = program().position();
       const std::uint32_t base_kv_pos = program().active_kv_tokens();
 
+      // [MODEL:Qwen3.8-27B] Stage 8B: Keep fast w=8 high-temp draft for both
+      // active <think> AND pure non-thinking high-temp requests (e.g. Conc B=1),
+      // switching to w=16 only after </think> closes in an actual thinking request.
+      const bool disable_nonthink_w8 = []() noexcept {
+        const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_NONTHINK_W8");
+        return v != nullptr && std::string_view(v) == "1";
+      }();
+      const bool use_high_temp_w8 =
+          in_thinking_phase_ || (!disable_nonthink_w8 && !saw_thinking_phase_);
       auto draft_prep = cost.measure(RoundCostRecorder::draft, [&] {
         return draft()->prepare_propose_tree_draft(anchor_, base_rope_pos,
                                                    draft_coupling_key(), true,
-                                                   in_thinking_phase_);
+                                                   use_high_temp_w8);
       });
       std::uint32_t qwen_cap = kTreeRows;
       MetalIcbProfile *verify_icb = cost.measure(RoundCostRecorder::verify, [&] {
@@ -9927,18 +9941,51 @@ private:
       bp.max_width = kTreeRows;
       bp.max_depth = std::min<std::uint32_t>(15U, remaining_new_tokens - 1U);
       bp.max_children = 4U;
+      const bool disable_sam_pld = []() noexcept {
+        const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_SAM_PLD");
+        return v != nullptr && std::string_view(v) == "1";
+      }();
       if (effective_prompt_lookup_mode() != PromptLookupMode::Off) {
         auto &pld = owner_.pld_drafter_at(slot_);
         const std::uint32_t max_pld_k =
             std::min<std::uint32_t>(15U, remaining_new_tokens - 1U);
-        const auto pld_prop = pld.propose_with_meta(
-            committed_tokens_, anchor_, max_pld_k, pld_draft_);
-        bp.pld_count = std::min<std::uint32_t>(pld_prop.count, 15U);
-        bp.pld_match_order = pld_prop.matched_order;
-        bp.pld_from_generated = pld_prop.from_generated ? 1U : 0U;
-        bp.pld_raw_count = pld_prop.raw_count;
-        for (std::uint32_t i = 0U; i < bp.pld_count; ++i) {
-          bp.pld_tokens[i] = pld_draft_[i];
+        // [MODEL:Qwen3.8-27B] Stage 8B (WI8B.2): Tree-aware Suffix Automaton PLD
+        // preserves 3..64-gram matches + secondary fork without 4-gram reject truncation.
+        const bool disable_tree_pld_fork = []() noexcept {
+          const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_TREE_PLD_FORK");
+          return v != nullptr && std::string_view(v) == "1";
+        }();
+        if (!disable_tree_pld_fork) {
+          const auto tree_prop = pld.propose_for_tree(
+              committed_tokens_, anchor_, max_pld_k, pld_draft_,
+              !disable_sam_pld);
+          bp.pld_count = std::min<std::uint32_t>(tree_prop.primary.count, 15U);
+          bp.pld_match_order = tree_prop.primary.matched_order;
+          bp.pld_from_generated = tree_prop.primary.from_generated ? 1U : 0U;
+          bp.pld_raw_count =
+              !disable_sam_pld
+                  ? pld.pack_tree_empirical_counts(bp.pld_match_order)
+                  : tree_prop.primary.raw_count;
+          for (std::uint32_t i = 0U; i < bp.pld_count; ++i) {
+            bp.pld_tokens[i] = pld_draft_[i];
+          }
+          bp.pld_alt_count = std::min<std::uint32_t>(tree_prop.alt.count, 15U);
+          bp.pld_alt_fork_depth = tree_prop.alt_fork_depth;
+          bp.pld_alt_match_order = tree_prop.alt.matched_order;
+          bp.pld_alt_from_generated = tree_prop.alt.from_generated ? 1U : 0U;
+          for (std::uint32_t i = 0U; i < bp.pld_alt_count; ++i) {
+            bp.pld_alt_tokens[i] = tree_prop.alt_tokens[i];
+          }
+        } else {
+          const auto pld_prop = pld.propose_with_meta(
+              committed_tokens_, anchor_, max_pld_k, pld_draft_);
+          bp.pld_count = std::min<std::uint32_t>(pld_prop.count, 15U);
+          bp.pld_match_order = pld_prop.matched_order;
+          bp.pld_from_generated = pld_prop.from_generated ? 1U : 0U;
+          bp.pld_raw_count = pld_prop.raw_count;
+          for (std::uint32_t i = 0U; i < bp.pld_count; ++i) {
+            bp.pld_tokens[i] = pld_draft_[i];
+          }
         }
       }
       bp.temperature = sampling_.temperature;
@@ -9977,11 +10024,16 @@ private:
         const char *off = std::getenv("OMLX_M5_DISABLE_Q27B_WI83_PLD");
         return off != nullptr && std::string_view(off) == "1";
       }();
+      const bool high_temp_pld_gate =
+          in_thinking_phase_ ||
+          (use_high_temp_w8 && sampling_.temperature >= 0.4F);
       bp.dflash_max_depth =
           std::clamp<std::uint32_t>(ep.width - 1U, 1U, 15U) |
           (disable_short_4gram ? 0x100U : 0U) |
           (!enable_stage8_scoring ? 0x200U : 0U) |
-          (disable_wi83_pld ? 0x400U : 0U);
+          (disable_wi83_pld ? 0x400U : 0U) |
+          (high_temp_pld_gate ? 0x800U : 0U) |
+          (disable_sam_pld ? 0x1000U : 0U);
       bp.seed = ckey.seed;
       bp.purpose = ckey.purpose;
       std::memcpy(tree_bridge->profile.parameter_data.data() +
@@ -10161,19 +10213,26 @@ private:
 
       const auto &verified = preselected.verification;
       if (bp.pld_count > 0U && !verified.licensed_outputs.empty() &&
-          std::uint32_t(verified.licensed_outputs[0]) != bp.pld_tokens[0] &&
           slot_ < owner_.slot_pld_drafters.size()) {
-        std::array<std::uint32_t, PromptLookupDrafter::kFallbackN> pld_ctx{};
-        const std::size_t take_n = std::min<std::size_t>(
-            committed_tokens_.size(), PromptLookupDrafter::kFallbackN - 1U);
-        const std::size_t tail_off = committed_tokens_.size() - take_n;
-        for (std::size_t i = 0U; i < take_n; ++i) {
-          pld_ctx[i] = committed_tokens_[tail_off + i];
+        if (!disable_sam_pld) {
+          owner_.pld_drafter_at(slot_).observe_tree_round(
+              bp.pld_match_order,
+              std::span<const std::uint32_t>(bp.pld_tokens, bp.pld_count),
+              verified.licensed_outputs);
+        } else if (std::uint32_t(verified.licensed_outputs[0]) !=
+                   bp.pld_tokens[0]) {
+          std::array<std::uint32_t, PromptLookupDrafter::kFallbackN> pld_ctx{};
+          const std::size_t take_n = std::min<std::size_t>(
+              committed_tokens_.size(), PromptLookupDrafter::kFallbackN - 1U);
+          const std::size_t tail_off = committed_tokens_.size() - take_n;
+          for (std::size_t i = 0U; i < take_n; ++i) {
+            pld_ctx[i] = committed_tokens_[tail_off + i];
+          }
+          pld_ctx[take_n] = anchor_;
+          owner_.pld_drafter_at(slot_).record_rejection(
+              std::span<const std::uint32_t>(pld_ctx).first(take_n + 1U),
+              bp.pld_tokens[0]);
         }
-        pld_ctx[take_n] = anchor_;
-        owner_.pld_drafter_at(slot_).record_rejection(
-            std::span<const std::uint32_t>(pld_ctx).first(take_n + 1U),
-            bp.pld_tokens[0]);
       }
       const double pt_commit_ms0 = cost.phase_ms(RoundCostRecorder::replay);
       auto count = publisher_.preview_count(verified.licensed_outputs);
@@ -11380,6 +11439,7 @@ private:
   // [MODEL:Qwen3.8-27B] Stage 8 (WI8.1): Unconditional <think>..</think> phase flag
   // (works even when controls_ is nullopt) for w=8 -> w=16 tree draft switching.
   bool in_thinking_phase_ = false;
+  bool saw_thinking_phase_ = false;
   QwenForwardResult step_;
   std::shared_ptr<const std::vector<std::uint32_t>> prompt_owner_;
   std::span<const std::uint32_t> prompt_;

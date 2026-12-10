@@ -1746,7 +1746,15 @@ inline void linear_affine_nax_swiglu(Encoder &e, const TiledAffineWeight &gw,
     const U32 sb_stride_n = use_sb_tiled ? 0u : gw.padded_n;
     if (fused_fwht_out && (gw.n % 64u) == 0u) {
       const U32 bm_fwht = (sel_t <= 8u) ? 8u : 16u;
-      const U32 sk = ((gw.k / 64u) >= 2u) ? 2u : 1u;
+      // [MODEL:Qwen3.8-27B] Stage 8B: Enable SK=1 only when t > 16 (Packed B>=2,
+      // >=2 M-tiles = 544 TGs -> Conc B=4 272+ agg), keeping SK=2 for B=1 DFlash2 (2.62 ms).
+      const bool use_sk1_packed =
+          (bm_fwht == 16u) && (t > 16u) && (gw.n >= 16384u) &&
+          (gpu_cores >= 64u) &&
+          !(std::getenv("OMLX_M5_DISABLE_Q27B_SWIGLU64_SK1_NORM") != nullptr &&
+            std::string_view(
+                std::getenv("OMLX_M5_DISABLE_Q27B_SWIGLU64_SK1_NORM")) == "1");
+      const U32 sk = use_sk1_packed ? 1u : (((gw.k / 64u) >= 2u) ? 2u : 1u);
       const U32 th = 4u * sk * 32u;
       const std::string fn = "omlx_m5_affine_nax_" + tag +
                              "_zram_swiglu64_bm" + std::to_string(bm_fwht) +
@@ -2237,6 +2245,14 @@ inline bool linear_affine_nax_swiglu64_fwht_norm_m16(
   return true;
 }
 
+// [MODEL:Qwen3.8-27B] Stage 8B (WI8B.3): SK=2 on 3-way Attn QKV+gate concat_norm
+// hides Q8 v_proj tail via 4x TG residency (-0.14 ms isolated / -0.12 ms mono in hw_counter_probe);
+// 4-way GDN qkvz_ab keeps SK=8 (fastest in hw_counter_probe).
+inline bool affine_nax_hybrid_concat3_attn_sk2_enabled() noexcept {
+  const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_ATTN_CONCAT3_SK2");
+  return !(v != nullptr && std::string_view(v) == "1");
+}
+
 inline bool linear_affine_nax_hybrid_concat4_norm_m16(
     Encoder &e, std::span<const TiledAffineWeight *const> parts, Ref hidden,
     Ref norm_w, Ref rms_sq_buf, std::span<const Ref> outs, U32 sq_slot_base,
@@ -2252,6 +2268,9 @@ inline bool linear_affine_nax_hybrid_concat4_norm_m16(
   if (affine_nax_hybrid_concat4_bm8_sk(k) != 8u) {
     return false;
   }
+  const bool use_sk2 =
+      (parts.size() == 3u) && affine_nax_hybrid_concat3_attn_sk2_enabled();
+  const U32 sk = use_sk2 ? 2u : 8u;
   U32 ns[4] = {0u, 0u, 0u, 0u};
   U32 x_tiles = 0u;
   U32 packed_bits = 0u;
@@ -2277,11 +2296,13 @@ inline bool linear_affine_nax_hybrid_concat4_norm_m16(
   auto pick_sb = [](const TiledAffineWeight &pw) -> Ref {
     return pw.sb_tiled.buffer != nullptr ? pw.sb_tiled : pw.sb;
   };
+  const char *fn =
+      use_sk2 ? "omlx_m5_affine_nax_hybrid_concat4_bm16_bns16_sk2_norm"
+              : "omlx_m5_affine_nax_hybrid_concat4_bm16_bns16_sk8_norm";
   e.profile.numeric_contract_id = "linear_row_exact_portable_v1";
-  auto &d = e.emit("affine_nax",
-                   "omlx_m5_affine_nax_hybrid_concat4_bm16_bns16_sk8_norm",
-                   {.width = U64(x_tiles) * 32u * 8u, .height = 1u},
-                   {.width = 32u * 8u},
+  auto &d = e.emit("affine_nax", fn,
+                   {.width = U64(x_tiles) * 32u * sk, .height = 1u},
+                   {.width = 32u * sk},
                    {hidden, norm_w, rms_sq_buf, p0.codes, pick_sb(p0),
                     p1.codes, pick_sb(p1), p2.codes, pick_sb(p2), p3.codes,
                     pick_sb(p3), o0, o1, o2, o3});

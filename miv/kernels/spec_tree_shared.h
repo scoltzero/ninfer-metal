@@ -44,18 +44,27 @@ struct HybridTreeBuildParams {
   OMLX_ST_U32 pld_count OMLX_ST_INIT(0U);
   OMLX_ST_U32 pld_match_order OMLX_ST_INIT(0U);
   OMLX_ST_U32 pld_from_generated OMLX_ST_INIT(0U);
+  // [MODEL:Qwen3.8-27B] Stage 8B: Packed empirical counts [s0_acc, s0_prop, cont_acc, cont_prop]
+  // when SAM PLD is active (legacy raw_count otherwise).
   OMLX_ST_U32 pld_raw_count OMLX_ST_INIT(0U);
   float temperature OMLX_ST_INIT(0.0F);
   float top_p OMLX_ST_INIT(1.0F);
   float min_p OMLX_ST_INIT(0.0F);
   float gumbel_sigma OMLX_ST_INIT(0.85F);
   OMLX_ST_U32 sample_top_k OMLX_ST_INIT(0U);
-  // [MODEL:Qwen3.8-27B] Stage 7/8: [0..7]=dflash_max_depth (0->max_depth),
-  // bit8=disable_short_4gram_pld, bit9=disable_stage8_scoring, bit10=disable_wi83_pld
+  // [MODEL:Qwen3.8-27B] Stage 7/8/8B: [0..7]=dflash_max_depth (0->max_depth),
+  // bit8=disable_short_4gram_pld, bit9=disable_stage8_scoring,
+  // bit10=disable_wi83_pld, bit11=in_thinking_phase, bit12=disable_sam_pld
   OMLX_ST_U32 dflash_max_depth OMLX_ST_INIT(0U);
   OMLX_ST_U64 seed OMLX_ST_INIT(0ULL);
   OMLX_ST_U64 purpose OMLX_ST_INIT(0ULL);
   OMLX_ST_U32 pld_tokens[16] OMLX_ST_INIT_ARR();
+  // [MODEL:Qwen3.8-27B] Stage 8B (WI8B.2): Secondary PLD fork chain for tree-mode branching.
+  OMLX_ST_U32 pld_alt_count OMLX_ST_INIT(0U);
+  OMLX_ST_U32 pld_alt_fork_depth OMLX_ST_INIT(0U);
+  OMLX_ST_U32 pld_alt_match_order OMLX_ST_INIT(0U);
+  OMLX_ST_U32 pld_alt_from_generated OMLX_ST_INIT(0U);
+  OMLX_ST_U32 pld_alt_tokens[16] OMLX_ST_INIT_ARR();
 };
 
 #undef OMLX_ST_U32
@@ -67,8 +76,8 @@ struct HybridTreeBuildParams {
 #ifndef __METAL_VERSION__
 
 static_assert(sizeof(SpecTreeRow) == 8, "SpecTreeRow must be 8 bytes");
-static_assert(sizeof(HybridTreeBuildParams) == 152,
-              "HybridTreeBuildParams must be 152 bytes");
+static_assert(sizeof(HybridTreeBuildParams) == 232,
+              "HybridTreeBuildParams must be 232 bytes");
 
 } // namespace omlx::m5
 

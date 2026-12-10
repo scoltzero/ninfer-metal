@@ -7700,6 +7700,8 @@ inline void gdn_verify_tree16_s8_fast_v2_impl(
         state + ulong(value_head * 128u + slice_row0 + sg_r) * 128ul;
     device const float *k_ptr = prep_k + ulong(sg_c) * 128ul;
     device const float *q_ptr = prep_q + ulong(sg_c) * 128ul;
+    // [MODEL:Qwen3.8-27B] Stage 8B (WI8B.4): Keep unroll(enable) for peak 8x8 MMA throughput
+    // (prof_wi7: 1.417 ms vs 1.482 ms unroll(disable), -0.163 ms vs v1 1.580 ms).
     #pragma clang loop unroll(enable)
     for (uint k = 0u; k < 128u; k += 8u) {
       simdgroup_float8x8 mS, mK, mQ;
@@ -7745,26 +7747,23 @@ inline void gdn_verify_tree16_s8_fast_v2_impl(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // 4-SG parallel tree recurrence: 4 SGs x 4 lanes = 16 columns concurrently.
-  {
-    float del[16];
-    if (lane < 4u) {
-      const uint c = sg * 4u + lane;
-      const ulong row_global =
-          ulong(value_head) * 128ul + ulong(slice_row0) + c;
-      for (uint u = 0u; u < T; ++u) {
-        float mem = tg_m0[c * 16u + u] * tg_decay_base[u];
-        uint mask = tg_anc[u] & ~(1u << u);
-        while (mask != 0u) {
-          const uint a_idx = ctz(mask);
-          mask &= (mask - 1u);
-          mem = fma(tg_wkk[a_idx * 16u + u], del[a_idx], mem);
-        }
-        const float d = (tg_v[u * 16u + c] - mem) * tg_beta[u];
-        del[u] = d;
-        tg_del[u * 16u + c] = d;
-        replay_deltas[ulong(u) * value_width + row_global] = d;
+  // [MODEL:Qwen3.8-27B] Stage 8B (WI8B.4): 4-SG parallel tree recurrence reading
+  // tg_del directly from TG-SRAM (eliminates float del[16] -> <=62 GPR, 2x occupancy).
+  if (lane < 4u) {
+    const uint c = sg * 4u + lane;
+    const ulong row_global =
+        ulong(value_head) * 128ul + ulong(slice_row0) + c;
+    for (uint u = 0u; u < T; ++u) {
+      float mem = tg_m0[c * 16u + u] * tg_decay_base[u];
+      uint mask = tg_anc[u] & ~(1u << u);
+      while (mask != 0u) {
+        const uint a_idx = ctz(mask);
+        mask &= (mask - 1u);
+        mem = fma(tg_wkk[a_idx * 16u + u], tg_del[a_idx * 16u + c], mem);
       }
+      const float d = (tg_v[u * 16u + c] - mem) * tg_beta[u];
+      tg_del[u * 16u + c] = d;
+      replay_deltas[ulong(u) * value_width + row_global] = d;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -7824,10 +7823,6 @@ inline void gdn_verify_tree16_s8_fast_v2_impl(
   constexpr uint kSliceMask = kRowsPerTg - 1u;
   const ulong head_slice0 = ulong(value_head) * ulong(kSlices);
   const uint norm_iters = OutF16 ? 16u : T;
-  const float nw0 = float(norm_weight[lane + 0u]);
-  const float nw1 = float(norm_weight[lane + 32u]);
-  const float nw2 = float(norm_weight[lane + 64u]);
-  const float nw3 = float(norm_weight[lane + 96u]);
 
   for (uint tok = sg; tok < norm_iters; tok += 4u) {
     const ulong tok_head_off =
@@ -7863,9 +7858,9 @@ inline void gdn_verify_tree16_s8_fast_v2_impl(
     const float inverse =
         rsqrt(simd_sum(square_sum) / 128.0f + params.epsilon);
     device const bfloat *gate = z + tok_head_off;
-    auto write_feat = [&](uint feature, float rv, float nw) {
+    auto write_feat = [&](uint feature, float rv) {
       const float gate_value = float(gate[feature]);
-      const float normalized = rv * inverse * nw;
+      const float normalized = rv * inverse * float(norm_weight[feature]);
       const float gated_val =
           normalized * gate_value / (1.0f + exp(-gate_value));
       if constexpr (OutF16) {
@@ -7876,10 +7871,10 @@ inline void gdn_verify_tree16_s8_fast_v2_impl(
         out_bf16[tok_head_off + feature] = bfloat(gated_val);
       }
     };
-    write_feat(lane + 0u, rv0, nw0);
-    write_feat(lane + 32u, rv1, nw1);
-    write_feat(lane + 64u, rv2, nw2);
-    write_feat(lane + 96u, rv3, nw3);
+    write_feat(lane + 0u, rv0);
+    write_feat(lane + 32u, rv1);
+    write_feat(lane + 64u, rv2);
+    write_feat(lane + 96u, rv3);
   }
 }
 

@@ -9601,34 +9601,39 @@ OMLX_M5_AFFINE_HYBRID_CONCAT4_BM(omlx_m5_affine_nax_hybrid_concat4_bm32_bns16_sk
 OMLX_M5_AFFINE_HYBRID_CONCAT4_BM(omlx_m5_affine_nax_hybrid_concat4_bm32_bns16_sk8, 32u, 8u, 1792u)
 #undef OMLX_M5_AFFINE_HYBRID_CONCAT4_BM
 
-[[max_total_threads_per_threadgroup(8u * 32u)]]
-kernel void omlx_m5_affine_nax_hybrid_concat4_bm16_bns16_sk8_norm(
-    device const bfloat *x [[buffer(0)]],
-    device const bfloat *norm_w [[buffer(1)]],
-    device const uint *rms_sq_buf [[buffer(2)]],
-    device const uchar *c0 [[buffer(3)]],
-    device const uint *sb0 [[buffer(4)]],
-    device const uchar *c1 [[buffer(5)]],
-    device const uint *sb1 [[buffer(6)]],
-    device const uchar *c2 [[buffer(7)]],
-    device const uint *sb2 [[buffer(8)]],
-    device const uchar *c3 [[buffer(9)]],
-    device const uint *sb3 [[buffer(10)]],
-    device bfloat *out0 [[buffer(11)]],
-    device bfloat *out1 [[buffer(12)]],
-    device bfloat *out2 [[buffer(13)]],
-    device bfloat *out3 [[buffer(14)]],
-    constant AffineNaxHybridConcat4NormParams &p [[buffer(15)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
-  threadgroup union { float parts[1792u]; half2 lut[256u]; } smem;
-  threadgroup float tg_inv_rms[16u];
-  affine_nax_hybrid_concat4_impl<16u, 8u, 1792u, true>(
-      x, c0, sb0, c1, sb1, c2, sb2, c3, sb3, out0, out1, out2, out3, p.base,
-      smem.parts, smem.lut, lane, sg, tg, norm_w, rms_sq_buf, tg_inv_rms,
-      p.sq_slot_base, p.eps, p.w_off);
-}
+#define OMLX_M5_AFFINE_HYBRID_CONCAT4_BM16_NORM(NAME, SK, BUF_FLOATS)           \
+  [[max_total_threads_per_threadgroup((SK) * 32u)]]                             \
+  kernel void NAME(                                                             \
+      device const bfloat *x [[buffer(0)]],                                     \
+      device const bfloat *norm_w [[buffer(1)]],                                \
+      device const uint *rms_sq_buf [[buffer(2)]],                              \
+      device const uchar *c0 [[buffer(3)]],                                     \
+      device const uint *sb0 [[buffer(4)]],                                     \
+      device const uchar *c1 [[buffer(5)]],                                     \
+      device const uint *sb1 [[buffer(6)]],                                     \
+      device const uchar *c2 [[buffer(7)]],                                     \
+      device const uint *sb2 [[buffer(8)]],                                     \
+      device const uchar *c3 [[buffer(9)]],                                     \
+      device const uint *sb3 [[buffer(10)]],                                    \
+      device bfloat *out0 [[buffer(11)]],                                       \
+      device bfloat *out1 [[buffer(12)]],                                       \
+      device bfloat *out2 [[buffer(13)]],                                       \
+      device bfloat *out3 [[buffer(14)]],                                       \
+      constant AffineNaxHybridConcat4NormParams &p [[buffer(15)]],              \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup union { float parts[BUF_FLOATS]; half2 lut[256u]; } smem;       \
+    threadgroup float tg_inv_rms[16u];                                          \
+    affine_nax_hybrid_concat4_impl<16u, SK, BUF_FLOATS, true>(                  \
+        x, c0, sb0, c1, sb1, c2, sb2, c3, sb3, out0, out1, out2, out3, p.base,  \
+        smem.parts, smem.lut, lane, sg, tg, norm_w, rms_sq_buf, tg_inv_rms,     \
+        p.sq_slot_base, p.eps, p.w_off);                                        \
+  }
+
+OMLX_M5_AFFINE_HYBRID_CONCAT4_BM16_NORM(omlx_m5_affine_nax_hybrid_concat4_bm16_bns16_sk2_norm, 2u, 256u)
+OMLX_M5_AFFINE_HYBRID_CONCAT4_BM16_NORM(omlx_m5_affine_nax_hybrid_concat4_bm16_bns16_sk8_norm, 8u, 1792u)
+#undef OMLX_M5_AFFINE_HYBRID_CONCAT4_BM16_NORM
 
 #define OMLX_M5_AFFINE_MIVFP4_ZRAM_BM8_FWHT(NAME, CB, BNS, SK, BUF_FLOATS)      \
   [[max_total_threads_per_threadgroup((SK) * 32u)]]                             \

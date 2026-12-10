@@ -934,7 +934,19 @@ inline U32 affine4_short_tail_split_tokens(
   if (t == 0u || qh == 0u || kvh == 0u || context_envelope == 0u) {
     return 0u;
   }
-  for (U32 split_tokens : {512u, 1024u, 2048u, 4096u, 8192u}) {
+  // [MODEL:Qwen3.8-27B] Stage 8B (WI8B.5): 80-split sweet spot on M=16 Affine4 attention
+  // (prof_sp_all: 8K sp=128 -0.246 ms, 16K sp=256 -0.190 ms; <=4K & >32K keep 512).
+  const bool enable_fine_split =
+      (t > 8u && qh == 24u && kvh == 4u &&
+       context_envelope >= 8192u && context_envelope <= 32768u &&
+       !env_flag_enabled("OMLX_M5_DISABLE_Q27B_ATTN_SPLIT256"));
+  const std::array<U32, 7> candidates =
+      (enable_fine_split && context_envelope <= 12288u)
+          ? std::array<U32, 7>{128u, 256u, 512u, 1024u, 2048u, 4096u, 8192u}
+          : (enable_fine_split
+                 ? std::array<U32, 7>{256u, 512u, 1024u, 2048u, 4096u, 8192u, 8192u}
+                 : std::array<U32, 7>{512u, 1024u, 2048u, 4096u, 8192u, 8192u, 8192u});
+  for (U32 split_tokens : candidates) {
     if (t <= 8u && split_tokens != 512u) {
       break;
     }

@@ -1,6 +1,8 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include "omlx_m5/prompt_lookup.h"
+
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -270,6 +272,98 @@ void test_real_dflash(const std::filesystem::path &fixtures,
   engine->shutdown();
 }
 
+void test_prompt_lookup_tree_fork() {
+  using omlx::m5::PromptLookupDrafter;
+  PromptLookupDrafter pld;
+  // Two repeated 6-gram contexts [10,11,12,13,14,15] with diverging continuations
+  // (branching_at_zero): [20,21,22,23] vs [30,31,32,33].
+  const std::vector<std::uint32_t> prompt_branch0{
+      1,  2,  3,  10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24,
+      50, 51, 52, 10, 11, 12, 13, 14, 15, 30, 31, 32, 33, 34,
+      90, 91, 92, 10, 11, 12, 13, 14};
+  pld.ingest_prompt(prompt_branch0);
+  std::vector<std::uint32_t> lin_draft;
+  const auto lin_prop = pld.propose_with_meta(prompt_branch0, 15U, 8U, lin_draft);
+  expect(lin_prop.count == 0U && lin_draft.empty(),
+         "linear PLD should still discard branching_at_zero");
+
+  std::vector<std::uint32_t> tree_draft;
+  const auto tree_prop = pld.propose_for_tree(prompt_branch0, 15U, 8U, tree_draft);
+  expect(tree_prop.primary.count >= 5U && tree_prop.primary.matched_order == 6U &&
+             tree_draft[0] == 30U && tree_draft[1] == 31U &&
+             tree_prop.alt.count >= 5U && tree_prop.alt_fork_depth == 0U &&
+             tree_prop.alt_tokens[0] == 20U && tree_prop.alt_tokens[1] == 21U,
+         "WI8B.2 propose_for_tree branching_at_zero mismatch");
+
+  // Downstream fork at depth 2: [100..105] -> [200,201,202,203] vs [200,201,302,303].
+  PromptLookupDrafter pld_ds;
+  const std::vector<std::uint32_t> prompt_ds{
+      100, 101, 102, 103, 104, 105, 200, 201, 202, 203, 204,
+      400, 401, 100, 101, 102, 103, 104, 105, 200, 201, 302, 303, 304,
+      500, 501, 100, 101, 102, 103, 104};
+  pld_ds.ingest_prompt(prompt_ds);
+  std::vector<std::uint32_t> ds_draft;
+  const auto ds_prop = pld_ds.propose_for_tree(prompt_ds, 105U, 8U, ds_draft);
+  expect(ds_prop.primary.count >= 5U && ds_draft[0] == 200U &&
+             ds_draft[1] == 201U && ds_draft[2] == 302U &&
+             ds_prop.alt.count >= 3U && ds_prop.alt_fork_depth == 2U &&
+             ds_prop.alt_tokens[0] == 202U && ds_prop.alt_tokens[1] == 203U,
+         "WI8B.2 propose_for_tree downstream fork mismatch");
+
+  // 3-gram & 24-gram Suffix Automaton + immunity to 4-gram reject_table poisoning.
+  PromptLookupDrafter pld_sam;
+  std::vector<std::uint32_t> long_seq{7, 8, 9, 77, 88, 99};
+  for (std::uint32_t i = 0U; i < 30U; ++i) {
+    long_seq.push_back(1000U + i);
+  }
+  long_seq.push_back(555U);
+  // Query 3-gram [7, 8] + anchor=9 -> [77, 88, 99, ...]
+  long_seq.push_back(7U);
+  long_seq.push_back(8U);
+  pld_sam.ingest_prompt(long_seq);
+  std::vector<std::uint32_t> sam3_draft;
+  const auto sam3 = pld_sam.propose_for_tree(long_seq, 9U, 8U, sam3_draft);
+  expect(sam3.primary.matched_order == 3U && sam3.primary.count >= 3U &&
+             sam3_draft[0] == 77U && sam3_draft[1] == 88U &&
+             sam3_draft[2] == 99U,
+         "SAM 3-gram lookup mismatch");
+
+  // Poison 4-gram [1005, 1006, 1007, 1008] -> 1009 in legacy reject_table,
+  // then verify 24-gram SAM match still returns full unbroken 15-token chain!
+  const std::array<std::uint32_t, 4> poison_ctx{1005U, 1006U, 1007U, 1008U};
+  pld_sam.record_rejection(poison_ctx, 1009U);
+  for (std::uint32_t i = 0U; i < 23U; ++i) {
+    long_seq.push_back(1000U + i);
+  }
+  std::vector<std::uint32_t> sam24_draft;
+  const auto sam24 =
+      pld_sam.propose_for_tree(long_seq, 1023U, 15U, sam24_draft);
+  expect(sam24.primary.matched_order == 24U && sam24.primary.count >= 7U &&
+             sam24_draft[0] == 1024U && sam24_draft[5] == 1029U &&
+             sam24_draft[6] == 555U,
+         "SAM 24-gram lookup mismatch");
+
+  // Also test full mid-chain immunity across poisoned 1009:
+  std::vector<std::uint32_t> seq_mid = long_seq;
+  seq_mid.resize(seq_mid.size() - 23U);
+  for (std::uint32_t i = 0U; i < 6U; ++i) {
+    seq_mid.push_back(1000U + i);
+  }
+  std::vector<std::uint32_t> sam7_draft;
+  const auto sam7 = pld_sam.propose_for_tree(seq_mid, 1006U, 15U, sam7_draft);
+  expect(sam7.primary.matched_order == 7U && sam7.primary.count == 15U &&
+             sam7_draft[2] == 1009U,
+         "SAM mid-chain should not be truncated by 4-gram reject_table");
+
+  const std::array<std::int32_t, 4> lic{1007, 1008, 1009, 9999};
+  pld_sam.observe_tree_round(
+      7U, std::span<const std::uint32_t>(sam7_draft.data(), 6U), lic);
+  const std::uint32_t packed = pld_sam.pack_tree_empirical_counts(7U);
+  expect((packed & 0xFFU) == 1U && ((packed >> 8U) & 0xFFU) == 1U &&
+             ((packed >> 16U) & 0xFFU) == 2U && ((packed >> 24U) & 0xFFU) == 3U,
+         "SAM empirical observation packing mismatch");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -279,6 +373,7 @@ int main(int argc, char **argv) {
           "usage: omlx_m5_b6_native_backend_tests TARGET_FIXTURES "
           "QWEN_METALLIB DRAFT_ARTIFACT DRAFT_CONFIG DFLASH_METALLIB");
     }
+    test_prompt_lookup_tree_fork();
     test_ar_native(argv[1], argv[2]);
     test_real_dflash(argv[1], argv[2]);
     test_dflash_native(argv[1], argv[2], argv[3], argv[4], argv[5]);

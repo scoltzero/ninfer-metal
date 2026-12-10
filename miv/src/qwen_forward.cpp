@@ -8252,10 +8252,11 @@ public:
           has_optional_kernel("gdn_layer",
                               "omlx_m5_gdn_tree16_prep_qk_gram") &&
           has_optional_kernel("gdn_layer", fast_tree_fn);
-      // [MODEL:Qwen3.8-27B] Stage 7 (WI7.3): Opt-in 80-core prep_v2 + 4-SG fast_v2 (v1 won 1.572 vs 1.610 ms in prof_wi7).
+      // [MODEL:Qwen3.8-27B] Stage 8B (WI8B.4): Default-ON 80-core prep_v2 + 4-SG fast_v2
+      // (del[16] removed -> 1.417 ms vs v1 1.580 ms in prof_wi7, -0.163 ms, FP32 exact).
       const bool use_tree_fast_v2 =
           use_tree_fast && !st_f16 && (c.linear_num_value_heads <= 48) &&
-          detail::forward::env_flag_enabled("OMLX_M5_ENABLE_Q27B_GDN_TREE_V2") &&
+          !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q27B_GDN_TREE_V2") &&
           has_optional_kernel("gdn_layer",
                               "omlx_m5_gdn_tree16_prep_qk_gram_v2") &&
           has_optional_kernel("gdn_layer", fast_tree_v2_fn);
@@ -11155,9 +11156,9 @@ public:
                                 ? ".gtf0"
                                 : ".gtf1") +
                 std::string(detail::forward::env_flag_enabled(
-                                "OMLX_M5_ENABLE_Q27B_GDN_TREE_V2")
-                                ? ".gtv2_1"
-                                : ".gtv2_0") +
+                                "OMLX_M5_DISABLE_Q27B_GDN_TREE_V2")
+                                ? ".gtv2_0"
+                                : ".gtv2_1") +
                 std::string(detail::forward::env_flag_enabled(
                                 "OMLX_M5_DISABLE_Q27B_TREE_COMMIT_OVERLAP")
                                 ? ".tco0"
@@ -11178,6 +11179,13 @@ public:
                                 "OMLX_M5_DISABLE_Q27B_SWIGLU64_SK1_NORM")
                                 ? ".swsk1_0"
                                 : ".swsk1_1") +
+                std::string(detail::forward::affine_nax_hybrid_concat3_attn_sk2_enabled()
+                                ? ".ac3sk2_1"
+                                : ".ac3sk2_0") +
+                std::string(detail::forward::env_flag_enabled(
+                                "OMLX_M5_DISABLE_Q27B_ATTN_SPLIT256")
+                                ? ".as256_0"
+                                : ".as256_1") +
                 std::string(detail::forward::env_flag_enabled(
                                 "OMLX_M5_DISABLE_Q27B_M16_LAYER_FUSE")
                                 ? ".mf16_0"
