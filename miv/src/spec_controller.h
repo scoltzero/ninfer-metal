@@ -398,6 +398,7 @@ compute_expected_unique_experts(std::uint32_t num_experts, std::uint32_t top_k,
 class AdaptiveSpecController final {
 public:
   static constexpr std::size_t kMaxDepth = 7;
+  static constexpr std::size_t kMaxExtendedDepth = 15;
   // Calibrated to M5 Ultra H1-M Qwen3.6-35B-A3B route trace:
   // M=1 -> U(1)=8.00, M=8 -> U(8)=45.00, M=32 -> U(32)=134.8.
   static constexpr double kDefaultTokenCorrelation = 0.727;
@@ -425,11 +426,15 @@ public:
   static constexpr std::uint32_t kFlashNextHighTempProbeInterval = 36U;
   static constexpr std::array<double, 9> kFlashNextDflashB1VerifyMult{
       1.0, 1.0, 1.318, 1.430, 1.590, 1.740, 1.862, 1.981, 2.099};
-  // [MODEL:Qwen3.8-27B] Stage 5.0 empirical B=1 verify curve (vs AR=16.318 ms)
-  // on M5 Ultra 80c (20.301 / 16.318 = 1.244 at M=8; linear M=2..8 slope +0.7%/tok).
-  static constexpr std::array<double, 9> kQwen38_27bB1VerifyMult{
-      1.0, 1.0, 1.202, 1.208, 1.213, 1.222, 1.225, 1.235, 1.244};
+  // [MODEL:Qwen3.8-27B] Stage 5/6 empirical B=1 verify curve (vs AR=16.318 ms)
+  // on M5 Ultra 80c (M=8: 1.244, M=12: 1.339, M=16: 1.392).
+  static constexpr std::array<double, 17> kQwen38_27bB1VerifyMult{
+      1.0,   1.0,   1.202, 1.208, 1.213, 1.222, 1.225, 1.235, 1.244,
+      1.298, 1.312, 1.326, 1.339, 1.353, 1.366, 1.379, 1.392};
   static constexpr double kQwen38_27bDflashSlotSlope = 0.38;
+  static constexpr double kQwen38_27bDynUpgradeHysteresis = 0.02;
+  static constexpr double kQwen38_27bDynDowngradeHysteresis = 0.04;
+  static constexpr std::uint32_t kQwen38_27bDynProbeInterval = 24U;
 
   explicit AdaptiveSpecController(const SpecControllerConfig &cfg = {})
       : cfg_(cfg), slots_(std::max<std::size_t>(1, cfg.max_slots)) {
@@ -530,8 +535,10 @@ public:
     if (slot_idx < slots_.size()) {
       const bool dflash_dyn =
           is_qwen4_35b_a3b() || is_qwen38_flash_next_dflash2();
+      const bool q27b_dyn = is_qwen38_27b_dense_dflash2_dyn();
       const bool seed_temp =
-          (cfg_.is_qwen4_exp && cfg_.hidden_size > 2048U) || dflash_dyn;
+          (cfg_.is_qwen4_exp && cfg_.hidden_size > 2048U) || dflash_dyn ||
+          q27b_dyn;
       reset_slot_state(slots_[slot_idx], seed_temp ? temperature : -1.0F);
       if (dflash_dyn) {
         auto &st = slots_[slot_idx];
@@ -548,6 +555,18 @@ public:
             seed_survival_prior(st, 0.82);
           }
           st.last_b1_k = std::uint32_t(kMaxDepth);
+        }
+      } else if (q27b_dyn) {
+        auto &st = slots_[slot_idx];
+        if (temperature >= 0.50F) {
+          seed_survival_prior(st, 0.66);
+          st.last_b1_k = 7U;
+        } else if (temperature >= 0.0F && temperature <= 0.25F) {
+          seed_survival_prior(st, 0.82);
+          st.last_b1_k = std::min<std::uint32_t>(cfg_.max_draft_tokens, 11U);
+        } else {
+          seed_survival_prior(st, 0.72);
+          st.last_b1_k = 7U;
         }
       }
     }
@@ -567,6 +586,13 @@ public:
       st.temp_seeded = true;
       st.post_think_rebound = true;
       st.last_b1_k = std::uint32_t(kMaxDepth);
+      st.rounds_below_max_k = 0U;
+    } else if (is_qwen38_27b_dense_dflash2_dyn() && slot_idx < slots_.size()) {
+      auto &st = slots_[slot_idx];
+      seed_survival_prior(st, 0.84);
+      st.temp_seeded = true;
+      st.post_think_rebound = true;
+      st.last_b1_k = std::min<std::uint32_t>(cfg_.max_draft_tokens, 15U);
       st.rounds_below_max_k = 0U;
     }
   }
@@ -601,9 +627,9 @@ public:
       return 1.0;
     const bool is_moe = cfg_.num_experts > 0U && cfg_.experts_per_token > 0U;
     if (!is_moe) {
-      // [MODEL:Qwen3.8-27B] Use Stage 5 calibrated B=1 verify curve (M=1..8).
+      // [MODEL:Qwen3.8-27B] Use Stage 5/6 calibrated B=1 verify curve (M=1..16).
       if (is_qwen38_27b_dense() && cfg_.draft_is_dflash2 &&
-          !q27b_spec_priors_disabled() && active_slots <= 1U && total_m <= 8U) {
+          !q27b_spec_priors_disabled() && active_slots <= 1U && total_m <= 16U) {
         return kQwen38_27bB1VerifyMult[total_m];
       }
       return nax_band_factor(total_m);
@@ -847,6 +873,111 @@ public:
       return out;
     }
 
+    // [MODEL:Qwen3.8-27B] Stage 6 WI6.1b-dyn: B=1 dynamic draft depth
+    // K in {7, 11, 15} (verify buckets M in {8, 12, 16}) when limit > 7.
+    if (cfg_.mode == SpecSearchMode::Auto && !small_fixture &&
+        is_qwen38_27b_dense_dflash2_dyn() && cfg_.gpu_cores >= 64U &&
+        queries.size() == 1U && queries[0].max_k > 7U) {
+      const auto &q = queries[0];
+      const std::uint32_t limit = std::min<std::uint32_t>(
+          q.max_k, std::uint32_t(kMaxExtendedDepth));
+      auto &st = slots_[std::min(q.slot, slots_.size() - 1U)];
+      if (st.observed_rounds == 0U && !st.temp_seeded && q.temperature >= 0.0F) {
+        if (st.post_think_rebound) {
+          seed_survival_prior(st, 0.84);
+          st.last_b1_k = std::min<std::uint32_t>(limit, 15U);
+        } else if (q.temperature <= 0.25F) {
+          seed_survival_prior(st, 0.82);
+          st.last_b1_k = std::min<std::uint32_t>(limit, 11U);
+        } else if (q.temperature >= 0.50F) {
+          seed_survival_prior(st, 0.66);
+          st.last_b1_k = 7U;
+        } else {
+          seed_survival_prior(st, 0.72);
+          st.last_b1_k = 7U;
+        }
+        st.temp_seeded = true;
+      }
+
+      if (st.observed_rounds < cfg_.warmup_rounds) {
+        const std::uint32_t warm_k =
+            st.post_think_rebound
+                ? std::min<std::uint32_t>(limit, 15U)
+                : ((q.temperature >= 0.0F && q.temperature <= 0.25F)
+                       ? std::min<std::uint32_t>(limit, 11U)
+                       : 7U);
+        st.in_gated_backoff = false;
+        st.backoff_remaining = 0U;
+        st.last_b1_k = warm_k;
+        st.rounds_below_max_k = 0U;
+        out[0].k = warm_k;
+        return out;
+      }
+      st.post_think_rebound = false;
+
+      static constexpr std::array<std::uint32_t, 3> kQ27bBuckets{7U, 11U, 15U};
+      std::array<std::uint32_t, 3> cands{};
+      std::size_t n_cands = 0U;
+      for (const std::uint32_t b : kQ27bBuckets) {
+        if (b <= limit) {
+          cands[n_cands++] = b;
+        }
+      }
+      if (n_cands == 0U) {
+        st.last_b1_k = limit;
+        st.rounds_below_max_k = 0U;
+        out[0].k = limit;
+        return out;
+      }
+
+      std::uint32_t best_k = cands[0];
+      double best_g = -1.0;
+      bool prev_valid = false;
+      double prev_g = -1.0;
+      for (std::size_t idx = 0U; idx < n_cands; ++idx) {
+        const std::uint32_t cand = cands[idx];
+        const std::array<std::uint32_t, 1> k_one{cand};
+        const double ms = predict_batch_ms(queries, k_one);
+        const double g = expected_tokens_smooth(q.slot, cand) / ms;
+        if (g >= best_g - 1e-12) {
+          best_g = g;
+          best_k = cand;
+        }
+        if (cand == st.last_b1_k) {
+          prev_valid = true;
+          prev_g = g;
+        }
+      }
+
+      std::uint32_t chosen_k = best_k;
+      if (prev_valid && best_k != st.last_b1_k) {
+        const double margin = (best_k > st.last_b1_k)
+                                  ? kQwen38_27bDynUpgradeHysteresis
+                                  : kQwen38_27bDynDowngradeHysteresis;
+        if (best_g <= prev_g * (1.0 + margin)) {
+          chosen_k = st.last_b1_k;
+        }
+      }
+
+      if (chosen_k < limit && st.survival[0] >= 0.76) {
+        ++st.rounds_below_max_k;
+        if (st.rounds_below_max_k >= kQwen38_27bDynProbeInterval) {
+          st.rounds_below_max_k = 0U;
+          const std::uint32_t next_tier =
+              (chosen_k < 11U) ? std::min<std::uint32_t>(limit, 11U) : limit;
+          out[0].k = next_tier;
+          out[0].probe = true;
+          return out;
+        }
+      } else {
+        st.rounds_below_max_k = 0U;
+      }
+
+      st.last_b1_k = chosen_k;
+      out[0].k = chosen_k;
+      return out;
+    }
+
     const std::size_t max_bounded_slots = (cfg_.gpu_cores <= 20u) ? 2U : 4U;
     const bool auto_dense_bounded =
         (cfg_.mode == SpecSearchMode::Auto && !is_moe &&
@@ -900,8 +1031,13 @@ public:
            (auto_dense_bounded || auto_qwen4_ultra_bounded) &&
            queries.size() >= 2U);
       for (std::size_t i = 0; i < queries.size(); ++i) {
+        const std::uint32_t dense_k_cap =
+            (!cfg_.is_qwen4_exp && !is_moe && queries.size() == 1U &&
+             cfg_.hidden_size == 5120U && cfg_.num_layers == 64U)
+                ? 15U
+                : std::uint32_t(kMaxDepth);
         std::uint32_t limit =
-            std::min<std::uint32_t>(queries[i].max_k, kMaxDepth);
+            std::min<std::uint32_t>(queries[i].max_k, dense_k_cap);
         if (auto_qwen4_ultra_bounded && qwen4_35b_a3b &&
             queries.size() >= 5U) {
           // [MODEL:Qwen4-35B-A3B] At B=5..8 on M5 Ultra, cap per-slot verify K<=4
@@ -1191,10 +1327,13 @@ public:
     auto &st = slots_[std::min(slot_idx, slots_.size() - 1)];
     if (depth_k > 0) {
       ++st.observed_rounds;
+      const bool q27b_dyn = is_qwen38_27b_dense_dflash2_dyn();
+      const std::size_t max_track =
+          q27b_dyn ? kMaxExtendedDepth : kMaxDepth;
       const std::size_t observed_positions =
           unclipped_by_budget
-              ? std::min<std::size_t>(depth_k, kMaxDepth)
-              : std::min<std::size_t>(accepted_proposals, kMaxDepth);
+              ? std::min<std::size_t>(depth_k, max_track)
+              : std::min<std::size_t>(accepted_proposals, max_track);
       for (std::size_t j = 0; j < observed_positions; ++j) {
         const double hit = (accepted_proposals >= j + 1) ? 1.0 : 0.0;
         st.survival[j] = 0.82 * st.survival[j] + 0.18 * hit;
@@ -1204,13 +1343,13 @@ public:
       // Propagate decay to unobserved deeper positions when early rejection occurs
       // so low-acceptance streams quickly pull down tail optimism.
       if (unclipped_by_budget && accepted_proposals < depth_k) {
-        for (std::size_t j = depth_k; j < kMaxDepth; ++j) {
+        for (std::size_t j = depth_k; j < max_track; ++j) {
           const double prev = st.survival[j - 1];
           st.survival[j] = std::min(st.survival[j], prev * 0.85);
         }
       } else if (unclipped_by_budget && accepted_proposals == depth_k &&
-                 depth_k < kMaxDepth) {
-        for (std::size_t j = depth_k; j < kMaxDepth; ++j) {
+                 depth_k < max_track) {
+        for (std::size_t j = depth_k; j < max_track; ++j) {
           const double prev = st.survival[j - 1];
           st.survival[j] =
               std::min(prev, 0.82 * st.survival[j] + 0.18 * (prev * 0.82));
@@ -1221,8 +1360,9 @@ public:
       // dynamic K selection so heavy-tail W1/answer sweeps never prematurely
       // drop off K=7 and censored K=3..4 rounds track true tail survival.
       // [MODEL:Qwen3.8-Flash-Next] Enabled for B=1 DFlash2 dynamic K as well.
+      // [MODEL:Qwen3.8-27B] Enabled up to kMaxExtendedDepth=15 for K in {7,11,15}.
       const bool dflash_dyn =
-          is_qwen4_35b_a3b() || is_qwen38_flash_next_dflash2();
+          is_qwen4_35b_a3b() || is_qwen38_flash_next_dflash2() || q27b_dyn;
       if (dflash_dyn) {
         for (std::size_t j = 0; j < observed_positions; ++j) {
           const double hit = (accepted_proposals >= j + 1U) ? 1.0 : 0.0;
@@ -1233,12 +1373,12 @@ public:
             st.smooth_survival[j] = st.smooth_survival[j - 1];
           }
         }
-        if (observed_positions >= 2U && observed_positions < kMaxDepth) {
+        if (observed_positions >= 2U && observed_positions < max_track) {
           const double prev1 = st.smooth_survival[observed_positions - 1U];
           const double prev2 = st.smooth_survival[observed_positions - 2U];
           const double r_tail =
               (prev2 > 1e-4) ? std::clamp(prev1 / prev2, 0.15, 0.90) : 0.40;
-          for (std::size_t j = observed_positions; j < kMaxDepth; ++j) {
+          for (std::size_t j = observed_positions; j < max_track; ++j) {
             const double proj = st.smooth_survival[j - 1U] * r_tail;
             st.smooth_survival[j] = std::min(
                 st.smooth_survival[j - 1U],
@@ -1285,7 +1425,7 @@ public:
                                        std::uint32_t k) const noexcept {
     const auto &st = slots_[std::min(slot_idx, slots_.size() - 1)];
     double total = 1.0;
-    const std::size_t limit = std::min<std::size_t>(k, kMaxDepth);
+    const std::size_t limit = std::min<std::size_t>(k, kMaxExtendedDepth);
     for (std::size_t j = 0; j < limit; ++j)
       total += st.survival[j];
     return total;
@@ -1369,9 +1509,19 @@ private:
     return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
   }
 
+  [[nodiscard]] static bool q27b_dyn_k_disabled() noexcept {
+    const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_DYN_K");
+    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
+  }
+
+  [[nodiscard]] bool is_qwen38_27b_dense_dflash2_dyn() const noexcept {
+    return is_qwen38_27b_dense() && cfg_.draft_is_dflash2 &&
+           !q27b_dyn_k_disabled();
+  }
+
   struct SlotState {
-    std::array<double, kMaxDepth> survival{};
-    std::array<double, kMaxDepth> smooth_survival{};
+    std::array<double, kMaxExtendedDepth> survival{};
+    std::array<double, kMaxExtendedDepth> smooth_survival{};
     std::uint32_t observed_rounds = 0;
     bool in_gated_backoff = false;
     bool concur_k_trimmed = false;
@@ -1385,7 +1535,7 @@ private:
 
   static void seed_survival_prior(SlotState &st, double step_prior) noexcept {
     double p = 1.0;
-    for (std::size_t j = 0; j < kMaxDepth; ++j) {
+    for (std::size_t j = 0; j < kMaxExtendedDepth; ++j) {
       p *= step_prior;
       st.survival[j] = p;
       st.smooth_survival[j] = p;
@@ -1396,7 +1546,7 @@ private:
                                               std::uint32_t k) const noexcept {
     const auto &st = slots_[std::min(slot_idx, slots_.size() - 1U)];
     double total = 1.0;
-    const std::size_t limit = std::min<std::size_t>(k, kMaxDepth);
+    const std::size_t limit = std::min<std::size_t>(k, kMaxExtendedDepth);
     for (std::size_t j = 0; j < limit; ++j) {
       total += st.smooth_survival[j];
     }

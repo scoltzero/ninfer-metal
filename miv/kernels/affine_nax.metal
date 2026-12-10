@@ -6876,9 +6876,8 @@ inline void affine_nax_mivfp4_zram_linear_core(
   const uint stored_tile_n = local_n0 / BN_STORED;
   const uint rn_base = local_n0 % BN_STORED;
   const ulong tbase = ulong(stored_tile_n) * ulong(groups);
-  const ulong g_code_u_stride = ulong(BN_STORED) * 8ul;
-  const ulong g_sb_stride =
-      (sb_stride_n != 0u) ? ulong(sb_stride_n) : ulong(BN_STORED);
+  constexpr uint kCodeUStride = BN_STORED * 8u;
+  const uint sb_step = (sb_stride_n != 0u) ? sb_stride_n : BN_STORED;
 
   const uint rn0 = rn_base + fm;
   const uint row0 = rb + fm;
@@ -6895,21 +6894,20 @@ inline void affine_nax_mivfp4_zram_linear_core(
   device const uint *wc0_u =
       reinterpret_cast<device const uint *>(
           codes + tbase * (ulong(BN_STORED) * 32ul) + ulong(rn0) * 32ul) +
-      ulong(q) * 2ul + ulong(g0) * g_code_u_stride;
+      ulong(q) * 2ul + ulong(g0) * ulong(kCodeUStride);
   device const uint *wsb0_p =
       ((sb_stride_n != 0u) ? (sb_tiled + local_n0 + fm)
                            : (sb_tiled + tbase * ulong(BN_STORED) + rn0)) +
-      ulong(g0) * g_sb_stride;
+      ulong(g0) * ulong(sb_step);
   device const bfloat *x_p = x + ulong(row0) * k + ulong(g0) * kBK + fn;
-  const ulong x_r8 = ulong(8u) * ulong(k);
+  const uint x_r8 = 8u * k;
 
   vec<float, 8> D0(0.0f), D1(0.0f);
 
-  // Split K-group into two sequential half-K scopes with derived pointers and
-  // direct affine_nax_mma_bm16_bf16 to pull BM=16 below 64 GPR and BM=32 <= 78 GPR.
+  // Split K-group into two sequential half-K scopes with compact uint strides.
   #pragma clang loop unroll(disable)
   for (uint rem = g1 - g0; rem > 0u;
-       --rem, x_p += kBK, wc0_u += g_code_u_stride, wsb0_p += g_sb_stride) {
+       --rem, x_p += kBK, wc0_u += kCodeUStride, wsb0_p += sb_step) {
     const uint ms0 = ((mask & 1u) != 0u) ? wsb0_p[0ul] : 0u;
     const uint ms1 = ((mask & 2u) != 0u) ? wsb0_p[8ul] : 0u;
     const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
@@ -7002,9 +7000,12 @@ inline void affine_nax_mivfp4_zram_linear_core(
   }
 
   if (sg == 0u) {
-    const uint local_col = local_n0 + fn;
-    const uint c_col = out_col_base + fn;
-    const uint r_lo = rb + fm;
+    const uint post_qid = lane >> 2u;
+    const uint post_fm = ((post_qid & 4u) | ((lane >> 1u) & 3u));
+    const uint post_fn = (((post_qid & 2u) | (lane & 1u)) * 4u);
+    const uint local_col = tile_n * 16u + post_fn;
+    const uint c_col = out_col_base + post_fn;
+    const uint r_lo = rb + post_fm;
     const bool aligned_stride = ((out_stride & 3u) == 0u) && ((out_col_base & 3u) == 0u);
     auto store4 = [&](uint row, float v0, float v1, float v2, float v3) {
       if (row >= rows) return;
@@ -7179,62 +7180,98 @@ inline void affine_nax_mivfp4_zram_swiglu_impl(
   };
 
   if constexpr (BM == 8u) {
+    device const uint *gc_p =
+        reinterpret_cast<device const uint *>(g_codes) + code_u2_off * 2ul;
+    device const uint *uc_p =
+        reinterpret_cast<device const uint *>(u_codes) + code_u2_off * 2ul;
+    device const uint *gs_p = g_sb_tiled + sb_off;
+    device const uint *us_p = u_sb_tiled + sb_off;
+    const uint swi_sb_step = uint(swi_sb_stride);
     float4 Dg(0.0f), Du(0.0f);
     #pragma clang loop unroll(disable)
     for (uint rem = g1 - g0; rem > 0u;
-         --rem, x_p += kBK, code_u2_off += 64ul, sb_off += swi_sb_stride) {
-      const bfloat4 a00 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 0u) : bfloat4(0.0bf);
-      const bfloat4 a01 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 16u) : bfloat4(0.0bf);
-      const bfloat4 a02 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 32u) : bfloat4(0.0bf);
-      const bfloat4 a03 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 48u) : bfloat4(0.0bf);
-      auto do_half_bm8 = [&](device const uchar *codes_base,
-                             device const uint *sb_base,
-                             thread float4 &D) {
-        device const uint2 *c0p = reinterpret_cast<device const uint2 *>(codes_base) + code_u2_off;
-        device const uint *s0p = sb_base + sb_off;
-        const uint2 u0 = has_w0 ? c0p[0ul] : uint2(0u);
-        const uint2 u1 = has_w1 ? c0p[32ul] : uint2(0u);
-        const uint ms0 = has_w0 ? s0p[0ul] : 0u;
-        const uint ms1 = has_w1 ? s0p[8ul] : 0u;
-        const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
-        const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
-        const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(u0.x, ss0 * float(half((ms0 >> 16u) & 0xFu)), miv_lut);
-        const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(u1.x, ss1 * float(half((ms1 >> 16u) & 0xFu)), miv_lut);
-        const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(u0.x >> 16u, ss0 * float(half((ms0 >> 20u) & 0xFu)), miv_lut);
-        const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(u1.x >> 16u, ss1 * float(half((ms1 >> 20u) & 0xFu)), miv_lut);
-        affine_nax_mma_bm8_bf16<true>(D, a00, a01, b0_lo, b0_hi, b1_lo, b1_hi);
-        const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(u0.y, ss0 * float(half((ms0 >> 24u) & 0xFu)), miv_lut);
-        const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(u1.y, ss1 * float(half((ms1 >> 24u) & 0xFu)), miv_lut);
-        const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(u0.y >> 16u, ss0 * float(half((ms0 >> 28u) & 0xFu)), miv_lut);
-        const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(u1.y >> 16u, ss1 * float(half((ms1 >> 28u) & 0xFu)), miv_lut);
-        affine_nax_mma_bm8_bf16<true>(D, a02, a03, b2_lo, b2_hi, b3_lo, b3_hi);
-      };
-      do_half_bm8(g_codes, g_sb_tiled, Dg);
-      do_half_bm8(u_codes, u_sb_tiled, Du);
+         --rem, x_p += kBK, gc_p += 128u, uc_p += 128u,
+         gs_p += swi_sb_step, us_p += swi_sb_step) {
+      {
+        const bfloat4 a00 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 0u) : bfloat4(0.0bf);
+        const bfloat4 a01 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 16u) : bfloat4(0.0bf);
+        {
+          const uint ms0 = has_w0 ? gs_p[0u] : 0u;
+          const uint ms1 = has_w1 ? gs_p[8u] : 0u;
+          const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+          const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+          const uint u0 = has_w0 ? gc_p[0u] : 0u;
+          const uint u1 = has_w1 ? gc_p[64u] : 0u;
+          const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(u0, ss0 * float(half((ms0 >> 16u) & 0xFu)), miv_lut);
+          const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(u1, ss1 * float(half((ms1 >> 16u) & 0xFu)), miv_lut);
+          const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(u0 >> 16u, ss0 * float(half((ms0 >> 20u) & 0xFu)), miv_lut);
+          const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(u1 >> 16u, ss1 * float(half((ms1 >> 20u) & 0xFu)), miv_lut);
+          affine_nax_mma_bm8_bf16<true>(Dg, a00, a01, b0_lo, b0_hi, b1_lo, b1_hi);
+        }
+        {
+          const uint ms0 = has_w0 ? us_p[0u] : 0u;
+          const uint ms1 = has_w1 ? us_p[8u] : 0u;
+          const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+          const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+          const uint u0 = has_w0 ? uc_p[0u] : 0u;
+          const uint u1 = has_w1 ? uc_p[64u] : 0u;
+          const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(u0, ss0 * float(half((ms0 >> 16u) & 0xFu)), miv_lut);
+          const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(u1, ss1 * float(half((ms1 >> 16u) & 0xFu)), miv_lut);
+          const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(u0 >> 16u, ss0 * float(half((ms0 >> 20u) & 0xFu)), miv_lut);
+          const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(u1 >> 16u, ss1 * float(half((ms1 >> 20u) & 0xFu)), miv_lut);
+          affine_nax_mma_bm8_bf16<true>(Du, a00, a01, b0_lo, b0_hi, b1_lo, b1_hi);
+        }
+      }
+      simdgroup_barrier(mem_flags::mem_none);
+      {
+        const bfloat4 a02 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 32u) : bfloat4(0.0bf);
+        const bfloat4 a03 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 48u) : bfloat4(0.0bf);
+        {
+          const uint ms0 = has_w0 ? gs_p[0u] : 0u;
+          const uint ms1 = has_w1 ? gs_p[8u] : 0u;
+          const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+          const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+          const uint u0 = has_w0 ? gc_p[1u] : 0u;
+          const uint u1 = has_w1 ? gc_p[65u] : 0u;
+          const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(u0, ss0 * float(half((ms0 >> 24u) & 0xFu)), miv_lut);
+          const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(u1, ss1 * float(half((ms1 >> 24u) & 0xFu)), miv_lut);
+          const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(u0 >> 16u, ss0 * float(half((ms0 >> 28u) & 0xFu)), miv_lut);
+          const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(u1 >> 16u, ss1 * float(half((ms1 >> 28u) & 0xFu)), miv_lut);
+          affine_nax_mma_bm8_bf16<true>(Dg, a02, a03, b2_lo, b2_hi, b3_lo, b3_hi);
+        }
+        {
+          const uint ms0 = has_w0 ? us_p[0u] : 0u;
+          const uint ms1 = has_w1 ? us_p[8u] : 0u;
+          const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+          const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+          const uint u0 = has_w0 ? uc_p[1u] : 0u;
+          const uint u1 = has_w1 ? uc_p[65u] : 0u;
+          const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(u0, ss0 * float(half((ms0 >> 24u) & 0xFu)), miv_lut);
+          const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(u1, ss1 * float(half((ms1 >> 24u) & 0xFu)), miv_lut);
+          const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(u0 >> 16u, ss0 * float(half((ms0 >> 28u) & 0xFu)), miv_lut);
+          const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(u1 >> 16u, ss1 * float(half((ms1 >> 28u) & 0xFu)), miv_lut);
+          affine_nax_mma_bm8_bf16<true>(Du, a02, a03, b2_lo, b2_hi, b3_lo, b3_hi);
+        }
+      }
     }
     if constexpr (SK > 1u) {
+      constexpr uint kDuBase = (SK - 1u) * 4u;
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (sg > 0u) {
         #pragma clang loop unroll(full)
-        for (uint i = 0u; i < 4u; ++i) parts[((sg - 1u) * 4u + i) * 32u + lane] = Dg[i];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sg == 0u) {
-        for (uint s = 1u; s < SK; ++s) {
-          #pragma clang loop unroll(full)
-          for (uint i = 0u; i < 4u; ++i) Dg[i] += parts[((s - 1u) * 4u + i) * 32u + lane];
+        for (uint i = 0u; i < 4u; ++i) {
+          parts[((sg - 1u) * 4u + i) * 32u + lane] = Dg[i];
+          parts[(kDuBase + (sg - 1u) * 4u + i) * 32u + lane] = Du[i];
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sg > 0u) {
-        #pragma clang loop unroll(full)
-        for (uint i = 0u; i < 4u; ++i) parts[((sg - 1u) * 4u + i) * 32u + lane] = Du[i];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
       if (sg == 0u) {
         for (uint s = 1u; s < SK; ++s) {
           #pragma clang loop unroll(full)
-          for (uint i = 0u; i < 4u; ++i) Du[i] += parts[((s - 1u) * 4u + i) * 32u + lane];
+          for (uint i = 0u; i < 4u; ++i) {
+            Dg[i] += parts[((s - 1u) * 4u + i) * 32u + lane];
+            Du[i] += parts[(kDuBase + (s - 1u) * 4u + i) * 32u + lane];
+          }
         }
       }
     }
@@ -7242,71 +7279,103 @@ inline void affine_nax_mivfp4_zram_swiglu_impl(
       store_swi4(row0, Dg, Du);
     }
   } else if constexpr (BM == 16u) {
-    const ulong x_r8 = ulong(8u) * ulong(p.k);
+    const uint x_r8 = 8u * p.k;
+    device const uint *gc_p =
+        reinterpret_cast<device const uint *>(g_codes) + code_u2_off * 2ul;
+    device const uint *uc_p =
+        reinterpret_cast<device const uint *>(u_codes) + code_u2_off * 2ul;
+    device const uint *gs_p = g_sb_tiled + sb_off;
+    device const uint *us_p = u_sb_tiled + sb_off;
+    const uint swi_sb_step = uint(swi_sb_stride);
     vec<float, 8> Dg(0.0f), Du(0.0f);
     #pragma clang loop unroll(disable)
     for (uint rem = g1 - g0; rem > 0u;
-         --rem, x_p += kBK, code_u2_off += 64ul, sb_off += swi_sb_stride) {
-      const bfloat4 a00 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 0u) : bfloat4(0.0bf);
-      const bfloat4 a01 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 16u) : bfloat4(0.0bf);
-      const bfloat4 a02 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 32u) : bfloat4(0.0bf);
-      const bfloat4 a03 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 48u) : bfloat4(0.0bf);
-      const bfloat4 a10 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 0u) : bfloat4(0.0bf);
-      const bfloat4 a11 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 16u) : bfloat4(0.0bf);
-      const bfloat4 a12 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 32u) : bfloat4(0.0bf);
-      const bfloat4 a13 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 48u) : bfloat4(0.0bf);
-      auto do_half_bm16 = [&](device const uchar *codes_base,
-                              device const uint *sb_base,
-                              thread vec<float, 8> &D) {
-        device const uint2 *c0p = reinterpret_cast<device const uint2 *>(codes_base) + code_u2_off;
-        device const uint *s0p = sb_base + sb_off;
-        const uint2 u0 = has_w0 ? c0p[0ul] : uint2(0u);
-        const uint2 u1 = has_w1 ? c0p[32ul] : uint2(0u);
-        const uint ms0 = has_w0 ? s0p[0ul] : 0u;
-        const uint ms1 = has_w1 ? s0p[8ul] : 0u;
-        const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
-        const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+         --rem, x_p += kBK, gc_p += 128u, uc_p += 128u,
+         gs_p += swi_sb_step, us_p += swi_sb_step) {
+      {
+        const bfloat4 a00 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 0u) : bfloat4(0.0bf);
+        const bfloat4 a01 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 16u) : bfloat4(0.0bf);
+        const bfloat4 a10 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 0u) : bfloat4(0.0bf);
+        const bfloat4 a11 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 16u) : bfloat4(0.0bf);
         {
-          const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(u0.x, ss0 * float(half((ms0 >> 16u) & 0xFu)), miv_lut);
-          const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(u1.x, ss1 * float(half((ms1 >> 16u) & 0xFu)), miv_lut);
-          const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(u0.x >> 16u, ss0 * float(half((ms0 >> 20u) & 0xFu)), miv_lut);
-          const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(u1.x >> 16u, ss1 * float(half((ms1 >> 20u) & 0xFu)), miv_lut);
-          affine_nax_mma_bm16_bf16<true>(D, a00, a10, a01, a11, b0_lo, b0_hi, b1_lo, b1_hi);
+          const uint ms0 = has_w0 ? gs_p[0u] : 0u;
+          const uint ms1 = has_w1 ? gs_p[8u] : 0u;
+          const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+          const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+          const uint u0 = has_w0 ? gc_p[0u] : 0u;
+          const uint u1 = has_w1 ? gc_p[64u] : 0u;
+          const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(u0, ss0 * float(half((ms0 >> 16u) & 0xFu)), miv_lut);
+          const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(u1, ss1 * float(half((ms1 >> 16u) & 0xFu)), miv_lut);
+          const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(u0 >> 16u, ss0 * float(half((ms0 >> 20u) & 0xFu)), miv_lut);
+          const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(u1 >> 16u, ss1 * float(half((ms1 >> 20u) & 0xFu)), miv_lut);
+          affine_nax_mma_bm16_bf16<true>(Dg, a00, a10, a01, a11, b0_lo, b0_hi, b1_lo, b1_hi);
         }
         {
-          const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(u0.y, ss0 * float(half((ms0 >> 24u) & 0xFu)), miv_lut);
-          const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(u1.y, ss1 * float(half((ms1 >> 24u) & 0xFu)), miv_lut);
-          const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(u0.y >> 16u, ss0 * float(half((ms0 >> 28u) & 0xFu)), miv_lut);
-          const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(u1.y >> 16u, ss1 * float(half((ms1 >> 28u) & 0xFu)), miv_lut);
-          affine_nax_mma_bm16_bf16<true>(D, a02, a12, a03, a13, b2_lo, b2_hi, b3_lo, b3_hi);
+          const uint ms0 = has_w0 ? us_p[0u] : 0u;
+          const uint ms1 = has_w1 ? us_p[8u] : 0u;
+          const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+          const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+          const uint u0 = has_w0 ? uc_p[0u] : 0u;
+          const uint u1 = has_w1 ? uc_p[64u] : 0u;
+          const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(u0, ss0 * float(half((ms0 >> 16u) & 0xFu)), miv_lut);
+          const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(u1, ss1 * float(half((ms1 >> 16u) & 0xFu)), miv_lut);
+          const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(u0 >> 16u, ss0 * float(half((ms0 >> 20u) & 0xFu)), miv_lut);
+          const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(u1 >> 16u, ss1 * float(half((ms1 >> 20u) & 0xFu)), miv_lut);
+          affine_nax_mma_bm16_bf16<true>(Du, a00, a10, a01, a11, b0_lo, b0_hi, b1_lo, b1_hi);
         }
-      };
-      do_half_bm16(g_codes, g_sb_tiled, Dg);
-      do_half_bm16(u_codes, u_sb_tiled, Du);
+      }
+      simdgroup_barrier(mem_flags::mem_none);
+      {
+        const bfloat4 a02 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 32u) : bfloat4(0.0bf);
+        const bfloat4 a03 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 48u) : bfloat4(0.0bf);
+        const bfloat4 a12 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 32u) : bfloat4(0.0bf);
+        const bfloat4 a13 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 48u) : bfloat4(0.0bf);
+        {
+          const uint ms0 = has_w0 ? gs_p[0u] : 0u;
+          const uint ms1 = has_w1 ? gs_p[8u] : 0u;
+          const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+          const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+          const uint u0 = has_w0 ? gc_p[1u] : 0u;
+          const uint u1 = has_w1 ? gc_p[65u] : 0u;
+          const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(u0, ss0 * float(half((ms0 >> 24u) & 0xFu)), miv_lut);
+          const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(u1, ss1 * float(half((ms1 >> 24u) & 0xFu)), miv_lut);
+          const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(u0 >> 16u, ss0 * float(half((ms0 >> 28u) & 0xFu)), miv_lut);
+          const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(u1 >> 16u, ss1 * float(half((ms1 >> 28u) & 0xFu)), miv_lut);
+          affine_nax_mma_bm16_bf16<true>(Dg, a02, a12, a03, a13, b2_lo, b2_hi, b3_lo, b3_hi);
+        }
+        {
+          const uint ms0 = has_w0 ? us_p[0u] : 0u;
+          const uint ms1 = has_w1 ? us_p[8u] : 0u;
+          const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+          const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+          const uint u0 = has_w0 ? uc_p[1u] : 0u;
+          const uint u1 = has_w1 ? uc_p[65u] : 0u;
+          const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(u0, ss0 * float(half((ms0 >> 24u) & 0xFu)), miv_lut);
+          const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(u1, ss1 * float(half((ms1 >> 24u) & 0xFu)), miv_lut);
+          const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(u0 >> 16u, ss0 * float(half((ms0 >> 28u) & 0xFu)), miv_lut);
+          const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(u1 >> 16u, ss1 * float(half((ms1 >> 28u) & 0xFu)), miv_lut);
+          affine_nax_mma_bm16_bf16<true>(Du, a02, a12, a03, a13, b2_lo, b2_hi, b3_lo, b3_hi);
+        }
+      }
     }
     if constexpr (SK > 1u) {
+      constexpr uint kDuBase = (SK - 1u) * 8u;
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (sg > 0u) {
         #pragma clang loop unroll(full)
-        for (uint i = 0u; i < 8u; ++i) parts[((sg - 1u) * 8u + i) * 32u + lane] = Dg[i];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sg == 0u) {
-        for (uint s = 1u; s < SK; ++s) {
-          #pragma clang loop unroll(full)
-          for (uint i = 0u; i < 8u; ++i) Dg[i] += parts[((s - 1u) * 8u + i) * 32u + lane];
+        for (uint i = 0u; i < 8u; ++i) {
+          parts[((sg - 1u) * 8u + i) * 32u + lane] = Dg[i];
+          parts[(kDuBase + (sg - 1u) * 8u + i) * 32u + lane] = Du[i];
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sg > 0u) {
-        #pragma clang loop unroll(full)
-        for (uint i = 0u; i < 8u; ++i) parts[((sg - 1u) * 8u + i) * 32u + lane] = Du[i];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
       if (sg == 0u) {
         for (uint s = 1u; s < SK; ++s) {
           #pragma clang loop unroll(full)
-          for (uint i = 0u; i < 8u; ++i) Du[i] += parts[((s - 1u) * 8u + i) * 32u + lane];
+          for (uint i = 0u; i < 8u; ++i) {
+            Dg[i] += parts[((s - 1u) * 8u + i) * 32u + lane];
+            Du[i] += parts[(kDuBase + (s - 1u) * 8u + i) * 32u + lane];
+          }
         }
       }
     }
@@ -7443,125 +7512,148 @@ inline void affine_nax_mivfp4_zram_swiglu64_fwht_impl(
   const ulong tbase = ulong(tile_n) * ulong(groups);
   const bool has_w0 = (n0 + fm < p.n);
   const bool has_w1 = (n0 + fm + 8u < p.n);
-  device const uint2 *gc0 =
-      reinterpret_cast<device const uint2 *>(g_codes + tbase * 512ul + ulong(fm) * 32ul) + q;
-  device const uint2 *gc1 =
-      reinterpret_cast<device const uint2 *>(g_codes + tbase * 512ul + ulong(fm + 8u) * 32ul) + q;
+  const ulong gc_base_u2 = tbase * 64ul + ulong(fm) * 4ul + ulong(q) + ulong(g0) * 64ul;
+  device const uint2 *gc = reinterpret_cast<device const uint2 *>(g_codes) + gc_base_u2;
+  device const uint2 *uc = reinterpret_cast<device const uint2 *>(u_codes) + gc_base_u2;
   const ulong swi_sb_stride = (p.padded_n != 0u) ? ulong(p.padded_n) : 16ul;
-  device const uint *gsb0 = (p.padded_n != 0u) ? (g_sb_tiled + n0 + fm)
-                                                  : (g_sb_tiled + tbase * 16ul + fm);
-  device const uint *gsb1 = (p.padded_n != 0u) ? (g_sb_tiled + n0 + fm + 8u)
-                                                  : (g_sb_tiled + tbase * 16ul + fm + 8u);
-  device const uint2 *uc0 =
-      reinterpret_cast<device const uint2 *>(u_codes + tbase * 512ul + ulong(fm) * 32ul) + q;
-  device const uint2 *uc1 =
-      reinterpret_cast<device const uint2 *>(u_codes + tbase * 512ul + ulong(fm + 8u) * 32ul) + q;
-  device const uint *usb0 = (p.padded_n != 0u) ? (u_sb_tiled + n0 + fm)
-                                                  : (u_sb_tiled + tbase * 16ul + fm);
-  device const uint *usb1 = (p.padded_n != 0u) ? (u_sb_tiled + n0 + fm + 8u)
-                                                  : (u_sb_tiled + tbase * 16ul + fm + 8u);
+  const ulong sb_init_off =
+      ((p.padded_n != 0u) ? ulong(n0 + fm) : (tbase * 16ul + ulong(fm))) +
+      ulong(g0) * swi_sb_stride;
+  device const uint *gsb = g_sb_tiled + sb_init_off;
+  device const uint *usb = u_sb_tiled + sb_init_off;
 
   const uint row0 = rb + fm;
   const bool has_r0 = (row0 < p.rows);
   const bool has_r1 = (BM >= 16u) && (row0 + 8u < p.rows);
-  device const bfloat *x_r0 = x + ulong(row0) * p.k + fn;
-  device const bfloat *x_r1 = x + ulong(row0 + 8u) * p.k + fn;
+  device const bfloat *x_p = x + ulong(row0) * p.k + ulong(g0) * kBK + fn;
 
-  vec<float, 8> Dg(0.0f), Du(0.0f);
-
-  for (uint g = g0; g < g1; ++g) {
-    const uint k0 = g * kBK;
-    const bfloat4 a00 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_r0 + k0 + 0u) : bfloat4(0.0bf);
-    const bfloat4 a01 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_r0 + k0 + 16u) : bfloat4(0.0bf);
-    const bfloat4 a02 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_r0 + k0 + 32u) : bfloat4(0.0bf);
-    const bfloat4 a03 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_r0 + k0 + 48u) : bfloat4(0.0bf);
-    bfloat4 a10(0.0bf), a11(0.0bf), a12(0.0bf), a13(0.0bf);
-    if constexpr (BM >= 16u) {
-      if (has_r1) {
-        a10 = *reinterpret_cast<device const bfloat4 *>(x_r1 + k0 + 0u);
-        a11 = *reinterpret_cast<device const bfloat4 *>(x_r1 + k0 + 16u);
-        a12 = *reinterpret_cast<device const bfloat4 *>(x_r1 + k0 + 32u);
-        a13 = *reinterpret_cast<device const bfloat4 *>(x_r1 + k0 + 48u);
-      }
+  if constexpr (BM == 8u) {
+    float4 Dg(0.0f), Du(0.0f);
+    #pragma clang loop unroll(disable)
+    for (uint rem = g1 - g0; rem > 0u;
+         --rem, x_p += kBK, gc += 64ul, uc += 64ul, gsb += swi_sb_stride, usb += swi_sb_stride) {
+      const bfloat4 a00 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 0u) : bfloat4(0.0bf);
+      const bfloat4 a01 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 16u) : bfloat4(0.0bf);
+      const bfloat4 a02 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 32u) : bfloat4(0.0bf);
+      const bfloat4 a03 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 48u) : bfloat4(0.0bf);
+      auto do_half_bm8 = [&](device const uint2 *c0p, device const uint *s0p,
+                             thread float4 &D) {
+        const uint2 u0 = has_w0 ? c0p[0ul] : uint2(0u);
+        const uint2 u1 = has_w1 ? c0p[32ul] : uint2(0u);
+        const uint ms0 = has_w0 ? s0p[0ul] : 0u;
+        const uint ms1 = has_w1 ? s0p[8ul] : 0u;
+        const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+        const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+        const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(u0.x, ss0 * float(half((ms0 >> 16u) & 0xFu)), miv_lut);
+        const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(u1.x, ss1 * float(half((ms1 >> 16u) & 0xFu)), miv_lut);
+        const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(u0.x >> 16u, ss0 * float(half((ms0 >> 20u) & 0xFu)), miv_lut);
+        const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(u1.x >> 16u, ss1 * float(half((ms1 >> 20u) & 0xFu)), miv_lut);
+        affine_nax_mma_bm8_bf16<true>(D, a00, a01, b0_lo, b0_hi, b1_lo, b1_hi);
+        const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(u0.y, ss0 * float(half((ms0 >> 24u) & 0xFu)), miv_lut);
+        const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(u1.y, ss1 * float(half((ms1 >> 24u) & 0xFu)), miv_lut);
+        const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(u0.y >> 16u, ss0 * float(half((ms0 >> 28u) & 0xFu)), miv_lut);
+        const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(u1.y >> 16u, ss1 * float(half((ms1 >> 28u) & 0xFu)), miv_lut);
+        affine_nax_mma_bm8_bf16<true>(D, a02, a03, b2_lo, b2_hi, b3_lo, b3_hi);
+      };
+      do_half_bm8(gc, gsb, Dg);
+      do_half_bm8(uc, usb, Du);
     }
-    vec<bfloat, 8> a0, a1, a2, a3;
-    #pragma clang loop unroll(full)
-    for (uint c = 0u; c < 4u; ++c) {
-      a0[c] = a00[c]; a0[4u + c] = a10[c];
-      a1[c] = a01[c]; a1[4u + c] = a11[c];
-      a2[c] = a02[c]; a2[4u + c] = a12[c];
-      a3[c] = a03[c]; a3[4u + c] = a13[c];
-    }
-    const uint2 gu0 = has_w0 ? gc0[ulong(g) * 64ul] : uint2(0u);
-    const uint2 gu1 = has_w1 ? gc1[ulong(g) * 64ul] : uint2(0u);
-    const uint2 uu0 = has_w0 ? uc0[ulong(g) * 64ul] : uint2(0u);
-    const uint2 uu1 = has_w1 ? uc1[ulong(g) * 64ul] : uint2(0u);
-    const uint gms0 = has_w0 ? gsb0[ulong(g) * swi_sb_stride] : 0u;
-    const uint gms1 = has_w1 ? gsb1[ulong(g) * swi_sb_stride] : 0u;
-    const uint ums0 = has_w0 ? usb0[ulong(g) * swi_sb_stride] : 0u;
-    const uint ums1 = has_w1 ? usb1[ulong(g) * swi_sb_stride] : 0u;
-    auto do_half = [&](uint2 u0, uint2 u1, uint ms0, uint ms1,
-                       thread vec<float, 8> &D) {
-      const float4 sc0 =
-          omlx_m5_mivfp4_super_scale_f32(ms0) * float4(affine_mivfp4_decode_u4_h4(ms0));
-      const float4 sc1 =
-          omlx_m5_mivfp4_super_scale_f32(ms1) * float4(affine_mivfp4_decode_u4_h4(ms1));
-      const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(u0.x, sc0.x, miv_lut);
-      const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(u1.x, sc1.x, miv_lut);
-      const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(u0.x >> 16u, sc0.y, miv_lut);
-      const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(u1.x >> 16u, sc1.y, miv_lut);
-      const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(u0.y, sc0.z, miv_lut);
-      const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(u1.y, sc1.z, miv_lut);
-      const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(u0.y >> 16u, sc0.w, miv_lut);
-      const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(u1.y >> 16u, sc1.w, miv_lut);
-      vec<bfloat, 8> b0, b1, b2, b3;
-      #pragma clang loop unroll(full)
-      for (uint c = 0u; c < 4u; ++c) {
-        b0[c] = b0_lo[c]; b0[4u + c] = b0_hi[c];
-        b1[c] = b1_lo[c]; b1[4u + c] = b1_hi[c];
-        b2[c] = b2_lo[c]; b2[4u + c] = b2_hi[c];
-        b3[c] = b3_lo[c]; b3[4u + c] = b3_hi[c];
-      }
-      nax_mma_16x16x32<bfloat, true>(D, a0, a1, b0, b1);
-      nax_mma_16x16x32<bfloat, true>(D, a2, a3, b2, b3);
-    };
-    do_half(gu0, gu1, gms0, gms1, Dg);
-    do_half(uu0, uu1, ums0, ums1, Du);
-  }
 
-  constexpr uint kRed = (BM == 8u) ? 4u : 8u;
-  if constexpr (SK > 1u) {
-    auto reduce_vec = [&](thread vec<float, 8> &V) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sg_k > 0u) {
-        #pragma clang loop unroll(full)
-        for (uint i = 0u; i < kRed; ++i)
-          smem_f[((sg_n * (SK - 1u) + (sg_k - 1u)) * kRed + i) * 32u + lane] = V[i];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sg_k == 0u) {
-        for (uint s = 1u; s < SK; ++s) {
+    if constexpr (SK > 1u) {
+      auto reduce_vec4 = [&](thread float4 &V) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_k > 0u) {
           #pragma clang loop unroll(full)
-          for (uint i = 0u; i < kRed; ++i)
-            V[i] += smem_f[((sg_n * (SK - 1u) + (s - 1u)) * kRed + i) * 32u + lane];
+          for (uint i = 0u; i < 4u; ++i)
+            smem_f[((sg_n * (SK - 1u) + (sg_k - 1u)) * 4u + i) * 32u + lane] = V[i];
         }
-      }
-    };
-    reduce_vec(Dg);
-    reduce_vec(Du);
-  }
-
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg_k == 0u) {
-    const uint c_local = sg_n * 16u + fn;
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 4u; ++i) {
-      smem_f[fm * 64u + c_local + i] =
-          float(bfloat(nax_silu_f32(float(bfloat(Dg[i]))) * float(bfloat(Du[i]))));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_k == 0u) {
+          for (uint s = 1u; s < SK; ++s) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i)
+              V[i] += smem_f[((sg_n * (SK - 1u) + (s - 1u)) * 4u + i) * 32u + lane];
+          }
+        }
+      };
+      reduce_vec4(Dg);
+      reduce_vec4(Du);
     }
-    if constexpr (BM >= 16u) {
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_k == 0u) {
+      const uint c_local = sg_n * 16u + fn;
       #pragma clang loop unroll(full)
       for (uint i = 0u; i < 4u; ++i) {
+        smem_f[fm * 64u + c_local + i] =
+            float(bfloat(nax_silu_f32(float(bfloat(Dg[i]))) * float(bfloat(Du[i]))));
+      }
+    }
+  } else {
+    const ulong x_r8 = ulong(8u) * ulong(p.k);
+    vec<float, 8> Dg(0.0f), Du(0.0f);
+    #pragma clang loop unroll(disable)
+    for (uint rem = g1 - g0; rem > 0u;
+         --rem, x_p += kBK, gc += 64ul, uc += 64ul, gsb += swi_sb_stride, usb += swi_sb_stride) {
+      const bfloat4 a00 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 0u) : bfloat4(0.0bf);
+      const bfloat4 a01 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 16u) : bfloat4(0.0bf);
+      const bfloat4 a02 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 32u) : bfloat4(0.0bf);
+      const bfloat4 a03 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 48u) : bfloat4(0.0bf);
+      const bfloat4 a10 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 0u) : bfloat4(0.0bf);
+      const bfloat4 a11 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 16u) : bfloat4(0.0bf);
+      const bfloat4 a12 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 32u) : bfloat4(0.0bf);
+      const bfloat4 a13 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 48u) : bfloat4(0.0bf);
+      auto do_half_bm16 = [&](device const uint2 *c0p, device const uint *s0p,
+                              thread vec<float, 8> &D) {
+        const uint2 u0 = has_w0 ? c0p[0ul] : uint2(0u);
+        const uint2 u1 = has_w1 ? c0p[32ul] : uint2(0u);
+        const uint ms0 = has_w0 ? s0p[0ul] : 0u;
+        const uint ms1 = has_w1 ? s0p[8ul] : 0u;
+        const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+        const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+        const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(u0.x, ss0 * float(half((ms0 >> 16u) & 0xFu)), miv_lut);
+        const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(u1.x, ss1 * float(half((ms1 >> 16u) & 0xFu)), miv_lut);
+        const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(u0.x >> 16u, ss0 * float(half((ms0 >> 20u) & 0xFu)), miv_lut);
+        const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(u1.x >> 16u, ss1 * float(half((ms1 >> 20u) & 0xFu)), miv_lut);
+        affine_nax_mma_bm16_bf16<true>(D, a00, a10, a01, a11, b0_lo, b0_hi, b1_lo, b1_hi);
+        const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(u0.y, ss0 * float(half((ms0 >> 24u) & 0xFu)), miv_lut);
+        const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(u1.y, ss1 * float(half((ms1 >> 24u) & 0xFu)), miv_lut);
+        const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(u0.y >> 16u, ss0 * float(half((ms0 >> 28u) & 0xFu)), miv_lut);
+        const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(u1.y >> 16u, ss1 * float(half((ms1 >> 28u) & 0xFu)), miv_lut);
+        affine_nax_mma_bm16_bf16<true>(D, a02, a12, a03, a13, b2_lo, b2_hi, b3_lo, b3_hi);
+      };
+      do_half_bm16(gc, gsb, Dg);
+      do_half_bm16(uc, usb, Du);
+    }
+
+    if constexpr (SK > 1u) {
+      auto reduce_vec8 = [&](thread vec<float, 8> &V) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_k > 0u) {
+          #pragma clang loop unroll(full)
+          for (uint i = 0u; i < 8u; ++i)
+            smem_f[((sg_n * (SK - 1u) + (sg_k - 1u)) * 8u + i) * 32u + lane] = V[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_k == 0u) {
+          for (uint s = 1u; s < SK; ++s) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; ++i)
+              V[i] += smem_f[((sg_n * (SK - 1u) + (s - 1u)) * 8u + i) * 32u + lane];
+          }
+        }
+      };
+      reduce_vec8(Dg);
+      reduce_vec8(Du);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_k == 0u) {
+      const uint c_local = sg_n * 16u + fn;
+      #pragma clang loop unroll(full)
+      for (uint i = 0u; i < 4u; ++i) {
+        smem_f[fm * 64u + c_local + i] =
+            float(bfloat(nax_silu_f32(float(bfloat(Dg[i]))) * float(bfloat(Du[i]))));
         smem_f[(fm + 8u) * 64u + c_local + i] =
             float(bfloat(nax_silu_f32(float(bfloat(Dg[4u + i]))) * float(bfloat(Du[4u + i]))));
       }
@@ -7667,12 +7759,12 @@ inline void affine_nax_mivfp4_zram_swiglu64_fwht_impl(
   OMLX_M5_AFFINE_MIVFP4_ZRAM_LINEAR(omlx_m5_affine_nax_##TAG##_zram_bm32_bns32_sk8, CB, 32u, 8u, 32u, 1792u) \
   OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm8_sk1, CB, 1u, 8u, 256u) \
   OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm8_sk2, CB, 2u, 8u, 256u) \
-  OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm8_sk4, CB, 4u, 8u, 384u) \
-  OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm8_sk8, CB, 8u, 8u, 896u) \
+  OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm8_sk4, CB, 4u, 8u, 768u) \
+  OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm8_sk8, CB, 8u, 8u, 1792u) \
   OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm16_sk1, CB, 1u, 16u, 256u) \
-  OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm16_sk2, CB, 2u, 16u, 256u) \
-  OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm16_sk4, CB, 4u, 16u, 768u) \
-  OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm16_sk8, CB, 8u, 16u, 1792u) \
+  OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm16_sk2, CB, 2u, 16u, 512u) \
+  OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm16_sk4, CB, 4u, 16u, 1536u) \
+  OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm16_sk8, CB, 8u, 16u, 3584u) \
   OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm32_sk1, CB, 1u, 32u, 256u) \
   OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm32_sk2, CB, 2u, 32u, 256u) \
   OMLX_M5_AFFINE_MIVFP4_ZRAM_SWIGLU(omlx_m5_affine_nax_##TAG##_zram_swiglu_bm32_sk4, CB, 4u, 32u, 768u) \
@@ -8222,8 +8314,8 @@ inline void affine_nax_q8_zram_bm8_core(
   }
 }
 
-// [MODEL:Qwen3.8-27B] BM=8/16/32 Q8 ZRAM linear core (Apple10 NAX + L1-hot single-P reuse for BM=32).
-template <uint BN_STORED, uint BM, uint SK>
+// [MODEL:Qwen3.8-27B] BM=8/16/32 Q8 ZRAM linear core (Apple10 NAX + L1-hot single-P reuse for BM=32 + optional inline FWHT-64 for BM=16).
+template <uint BN_STORED, uint BM, uint SK, bool InlineFwht = false>
 inline void affine_nax_q8_zram_linear_core(
     device const bfloat *x,
     device const uchar *codes,
@@ -8311,13 +8403,29 @@ inline void affine_nax_q8_zram_linear_core(
     {
       vec<float, 8> P(0.0f);
       float xsum0 = 0.0f, xsum1 = 0.0f;
+      bfloat4 fw00 = bfloat4(0.0bf), fw01 = bfloat4(0.0bf),
+              fw02 = bfloat4(0.0bf), fw03 = bfloat4(0.0bf);
+      bfloat4 fw10 = bfloat4(0.0bf), fw11 = bfloat4(0.0bf),
+              fw12 = bfloat4(0.0bf), fw13 = bfloat4(0.0bf);
+      if constexpr (InlineFwht) {
+        fw00 = ((mask & 4u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + 0u) : bfloat4(0.0bf);
+        fw01 = ((mask & 4u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + 16u) : bfloat4(0.0bf);
+        fw02 = ((mask & 4u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + 32u) : bfloat4(0.0bf);
+        fw03 = ((mask & 4u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + 48u) : bfloat4(0.0bf);
+        affine_nax_fwht64_bm8_inreg(fw00, fw01, fw02, fw03, lane);
+        fw10 = ((mask & 8u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 0u) : bfloat4(0.0bf);
+        fw11 = ((mask & 8u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 16u) : bfloat4(0.0bf);
+        fw12 = ((mask & 8u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 32u) : bfloat4(0.0bf);
+        fw13 = ((mask & 8u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 48u) : bfloat4(0.0bf);
+        affine_nax_fwht64_bm8_inreg(fw10, fw11, fw12, fw13, lane);
+      }
       {
         const uint2 u0_lo = ((mask & 1u) != 0u) ? wc0_u2[0ul] : uint2(0u);
         const uint2 u1_lo = ((mask & 2u) != 0u) ? wc0_u2[64ul] : uint2(0u);
-        const bfloat4 a00 = ((mask & 4u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + 0u) : bfloat4(0.0bf);
-        const bfloat4 a01 = ((mask & 4u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + 16u) : bfloat4(0.0bf);
-        const bfloat4 a10 = ((mask & 8u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 0u) : bfloat4(0.0bf);
-        const bfloat4 a11 = ((mask & 8u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 16u) : bfloat4(0.0bf);
+        const bfloat4 a00 = InlineFwht ? fw00 : (((mask & 4u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + 0u) : bfloat4(0.0bf));
+        const bfloat4 a01 = InlineFwht ? fw01 : (((mask & 4u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + 16u) : bfloat4(0.0bf));
+        const bfloat4 a10 = InlineFwht ? fw10 : (((mask & 8u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 0u) : bfloat4(0.0bf));
+        const bfloat4 a11 = InlineFwht ? fw11 : (((mask & 8u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 16u) : bfloat4(0.0bf));
         const float4 s0 = float4(a00) + float4(a01);
         const float4 s1 = float4(a10) + float4(a11);
         xsum0 = (s0.x + s0.y) + (s0.z + s0.w);
@@ -8333,10 +8441,10 @@ inline void affine_nax_q8_zram_linear_core(
       {
         const uint2 u0_hi = ((mask & 1u) != 0u) ? wc0_u2[1ul] : uint2(0u);
         const uint2 u1_hi = ((mask & 2u) != 0u) ? wc0_u2[65ul] : uint2(0u);
-        const bfloat4 a02 = ((mask & 4u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + 32u) : bfloat4(0.0bf);
-        const bfloat4 a03 = ((mask & 4u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + 48u) : bfloat4(0.0bf);
-        const bfloat4 a12 = ((mask & 8u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 32u) : bfloat4(0.0bf);
-        const bfloat4 a13 = ((mask & 8u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 48u) : bfloat4(0.0bf);
+        const bfloat4 a02 = InlineFwht ? fw02 : (((mask & 4u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + 32u) : bfloat4(0.0bf));
+        const bfloat4 a03 = InlineFwht ? fw03 : (((mask & 4u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + 48u) : bfloat4(0.0bf));
+        const bfloat4 a12 = InlineFwht ? fw12 : (((mask & 8u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 32u) : bfloat4(0.0bf));
+        const bfloat4 a13 = InlineFwht ? fw13 : (((mask & 8u) != 0u) ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 48u) : bfloat4(0.0bf));
         const float4 s0 = float4(a02) + float4(a03);
         const float4 s1 = float4(a12) + float4(a13);
         xsum0 += (s0.x + s0.y) + (s0.z + s0.w);
@@ -8941,6 +9049,399 @@ OMLX_M5_AFFINE_Q8_ZRAM_BM8(omlx_m5_affine_nax_q8_zram_bm8_bns32_sk1_fwht64, 32u,
 OMLX_M5_AFFINE_Q8_ZRAM_BM8(omlx_m5_affine_nax_q8_zram_bm8_bns32_sk2_fwht64, 32u, 2u, true, 128u)
 OMLX_M5_AFFINE_Q8_ZRAM_BM8(omlx_m5_affine_nax_q8_zram_bm8_bns32_sk4_fwht64, 32u, 4u, true, 384u)
 OMLX_M5_AFFINE_Q8_ZRAM_BM8(omlx_m5_affine_nax_q8_zram_bm8_bns32_sk8_fwht64, 32u, 8u, true, 896u)
+
+#define OMLX_M5_AFFINE_Q8_ZRAM_BM16(NAME, BNS, SK, FWHT, BUF_FLOATS)            \
+  [[max_total_threads_per_threadgroup((SK) * 32u)]]                             \
+  kernel void NAME(                                                             \
+      device const bfloat *x [[buffer(0)]],                                     \
+      device const uchar *codes [[buffer(1)]],                                  \
+      device const uint *sb_buf [[buffer(2)]],                                  \
+      device bfloat *y [[buffer(3)]],                                           \
+      constant AffineNaxParams &p [[buffer(4)]],                                \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup float parts[BUF_FLOATS];                                        \
+    affine_nax_q8_zram_linear_core<BNS, 16u, SK, FWHT>(                         \
+        x, codes, sb_buf, y, p.n, p.k, p.rows, tg.x, tg.x * 16u, p.n,           \
+        p.padded_n, parts, lane, sg, tg.y * 16u);                               \
+  }
+
+OMLX_M5_AFFINE_Q8_ZRAM_BM16(omlx_m5_affine_nax_q8_zram_bm16_bns16_sk2, 16u, 2u, false, 256u)
+OMLX_M5_AFFINE_Q8_ZRAM_BM16(omlx_m5_affine_nax_q8_zram_bm16_bns16_sk4, 16u, 4u, false, 768u)
+OMLX_M5_AFFINE_Q8_ZRAM_BM16(omlx_m5_affine_nax_q8_zram_bm16_bns16_sk8, 16u, 8u, false, 1792u)
+OMLX_M5_AFFINE_Q8_ZRAM_BM16(omlx_m5_affine_nax_q8_zram_bm16_bns32_sk2, 32u, 2u, false, 256u)
+OMLX_M5_AFFINE_Q8_ZRAM_BM16(omlx_m5_affine_nax_q8_zram_bm16_bns32_sk4, 32u, 4u, false, 768u)
+OMLX_M5_AFFINE_Q8_ZRAM_BM16(omlx_m5_affine_nax_q8_zram_bm16_bns32_sk8, 32u, 8u, false, 1792u)
+OMLX_M5_AFFINE_Q8_ZRAM_BM16(omlx_m5_affine_nax_q8_zram_bm16_bns16_sk2_fwht64, 16u, 2u, true, 256u)
+OMLX_M5_AFFINE_Q8_ZRAM_BM16(omlx_m5_affine_nax_q8_zram_bm16_bns16_sk4_fwht64, 16u, 4u, true, 768u)
+OMLX_M5_AFFINE_Q8_ZRAM_BM16(omlx_m5_affine_nax_q8_zram_bm16_bns16_sk8_fwht64, 16u, 8u, true, 1792u)
+OMLX_M5_AFFINE_Q8_ZRAM_BM16(omlx_m5_affine_nax_q8_zram_bm16_bns32_sk2_fwht64, 32u, 2u, true, 256u)
+OMLX_M5_AFFINE_Q8_ZRAM_BM16(omlx_m5_affine_nax_q8_zram_bm16_bns32_sk4_fwht64, 32u, 4u, true, 768u)
+OMLX_M5_AFFINE_Q8_ZRAM_BM16(omlx_m5_affine_nax_q8_zram_bm16_bns32_sk8_fwht64, 32u, 8u, true, 1792u)
+#undef OMLX_M5_AFFINE_Q8_ZRAM_BM16
+
+// [MODEL:Qwen3.8-27B] Zero-SRAM BN=32 Q4 NAX core (no xsum dispatch, no tg_a, no inner barriers).
+__attribute__((always_inline))
+inline bfloat4 affine_zram_q4_unpack4(uint w16) {
+  return bfloat4(float4(float(w16 & 0xFu),
+                        float((w16 >> 4u) & 0xFu),
+                        float((w16 >> 8u) & 0xFu),
+                        float((w16 >> 12u) & 0xFu)));
+}
+
+template <uint SK>
+inline void affine_nax_q4_zram_bm8_n32_core(
+    device const bfloat *x,
+    device const uchar *codes,
+    device const uint *sb_buf,
+    device bfloat *y,
+    constant AffineNaxParams &p,
+    threadgroup float *parts,
+    uint lane,
+    uint sg,
+    uint3 tg) {
+  constexpr uint kBK = 64u;
+  const uint rb = tg.y * 8u;
+  const uint local_n0 = tg.x * 32u;
+  if (rb >= p.rows || local_n0 >= p.n) return;
+
+  const uint groups = p.k / kBK;
+  const uint g0 = (sg * groups) / SK;
+  const uint g1 = ((sg + 1u) * groups) / SK;
+
+  const uint qid = lane >> 2u;
+  const uint fm = ((qid & 4u) | ((lane >> 1u) & 3u)); // 0..7
+  const uint q = ((qid & 2u) | (lane & 1u));           // 0..3
+  const uint fn = q * 4u;                              // 0, 4, 8, 12
+
+  const ulong tbase = ulong(tg.x) * ulong(groups);
+  const ulong g_sb_stride = (p.padded_n != 0u) ? ulong(p.padded_n) : 32ul;
+  const bool has_w0 = (local_n0 + fm < p.n);
+  const bool has_w1 = (local_n0 + fm + 8u < p.n);
+  const bool has_w2 = (local_n0 + fm + 16u < p.n);
+  const bool has_w3 = (local_n0 + fm + 24u < p.n);
+
+  device const uint2 *wc0_u2 =
+      reinterpret_cast<device const uint2 *>(codes + tbase * 1024ul) +
+      ulong(fm) * 4ul + ulong(q) + ulong(g0) * 128ul;
+  device const uint *wsb_p =
+      ((p.padded_n != 0u) ? (sb_buf + ulong(local_n0) + ulong(fn))
+                          : (sb_buf + tbase * 32ul + ulong(fn))) +
+      ulong(g0) * g_sb_stride;
+
+  const uint row0 = rb + fm;
+  const bool has_r0 = (row0 < p.rows);
+  device const bfloat *x_p = x + ulong(row0) * p.k + ulong(g0) * kBK + fn;
+
+  float4 D0(0.0f), D1(0.0f);
+  #pragma clang loop unroll(disable)
+  for (uint rem = g1 - g0; rem > 0u;
+       --rem, x_p += kBK, wc0_u2 += 128ul, wsb_p += g_sb_stride) {
+    const bfloat4 a00 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 0u) : bfloat4(0.0bf);
+    const bfloat4 a01 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 16u) : bfloat4(0.0bf);
+    const bfloat4 a02 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 32u) : bfloat4(0.0bf);
+    const bfloat4 a03 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 48u) : bfloat4(0.0bf);
+
+    const float4 sx = float4(a00) + float4(a01) + float4(a02) + float4(a03);
+    float xsum_r = (sx.x + sx.y) + (sx.z + sx.w);
+    xsum_r += simd_shuffle_xor(xsum_r, ushort(1u));
+    xsum_r += simd_shuffle_xor(xsum_r, ushort(8u));
+
+    {
+      float4 P0(0.0f);
+      const uint2 u0 = has_w0 ? wc0_u2[0ul] : uint2(0u);
+      const uint2 u1 = has_w1 ? wc0_u2[32ul] : uint2(0u);
+      affine_nax_mma_bm8_bf16<false>(
+          P0, a00, a01,
+          affine_zram_q4_unpack4(u0.x),
+          affine_zram_q4_unpack4(u1.x),
+          affine_zram_q4_unpack4(u0.x >> 16u),
+          affine_zram_q4_unpack4(u1.x >> 16u));
+      affine_nax_mma_bm8_bf16<true>(
+          P0, a02, a03,
+          affine_zram_q4_unpack4(u0.y),
+          affine_zram_q4_unpack4(u1.y),
+          affine_zram_q4_unpack4(u0.y >> 16u),
+          affine_zram_q4_unpack4(u1.y >> 16u));
+      const uint4 sb0 = *reinterpret_cast<device const uint4 *>(wsb_p);
+      #pragma clang loop unroll(full)
+      for (uint j = 0u; j < 4u; ++j) {
+        const vec<bfloat, 2> sbp = as_type<vec<bfloat, 2>>(sb0[j]);
+        D0[j] = fma(float(sbp[0]), P0[j], fma(float(sbp[1]), xsum_r, D0[j]));
+      }
+    }
+    {
+      float4 P1(0.0f);
+      const uint2 u0 = has_w2 ? wc0_u2[64ul] : uint2(0u);
+      const uint2 u1 = has_w3 ? wc0_u2[96ul] : uint2(0u);
+      affine_nax_mma_bm8_bf16<false>(
+          P1, a00, a01,
+          affine_zram_q4_unpack4(u0.x),
+          affine_zram_q4_unpack4(u1.x),
+          affine_zram_q4_unpack4(u0.x >> 16u),
+          affine_zram_q4_unpack4(u1.x >> 16u));
+      affine_nax_mma_bm8_bf16<true>(
+          P1, a02, a03,
+          affine_zram_q4_unpack4(u0.y),
+          affine_zram_q4_unpack4(u1.y),
+          affine_zram_q4_unpack4(u0.y >> 16u),
+          affine_zram_q4_unpack4(u1.y >> 16u));
+      const uint4 sb1 = *reinterpret_cast<device const uint4 *>(wsb_p + 16u);
+      #pragma clang loop unroll(full)
+      for (uint j = 0u; j < 4u; ++j) {
+        const vec<bfloat, 2> sbp = as_type<vec<bfloat, 2>>(sb1[j]);
+        D1[j] = fma(float(sbp[0]), P1[j], fma(float(sbp[1]), xsum_r, D1[j]));
+      }
+    }
+  }
+
+  if constexpr (SK > 1u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg > 0u) {
+      #pragma clang loop unroll(full)
+      for (uint i = 0u; i < 4u; ++i) {
+        parts[((sg - 1u) * 8u + i) * 32u + lane] = D0[i];
+        parts[((sg - 1u) * 8u + 4u + i) * 32u + lane] = D1[i];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      for (uint s = 1u; s < SK; ++s) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+          D0[i] += parts[((s - 1u) * 8u + i) * 32u + lane];
+          D1[i] += parts[((s - 1u) * 8u + 4u + i) * 32u + lane];
+        }
+      }
+    }
+  }
+
+  if (sg == 0u && has_r0) {
+    auto store4 = [&](uint col_off, float4 vals) {
+      const uint col = local_n0 + col_off + fn;
+      const bfloat4 out_b = bfloat4(vals);
+      if (((p.n & 3u) == 0u) && col + 3u < p.n) {
+        *reinterpret_cast<device bfloat4 *>(y + ulong(row0) * p.n + col) = out_b;
+      } else {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+          if (col + j < p.n) {
+            y[ulong(row0) * p.n + col + j] = out_b[j];
+          }
+        }
+      }
+    };
+    store4(0u, D0);
+    store4(16u, D1);
+  }
+}
+
+#define OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32(NAME, SK, BUF_FLOATS)                   \
+  [[max_total_threads_per_threadgroup((SK) * 32u)]]                             \
+  kernel void NAME(                                                             \
+      device const bfloat *x [[buffer(0)]],                                     \
+      device const uchar *codes [[buffer(1)]],                                  \
+      device const uint *sb_buf [[buffer(2)]],                                  \
+      device bfloat *y [[buffer(3)]],                                           \
+      constant AffineNaxParams &p [[buffer(4)]],                                \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup float parts[BUF_FLOATS];                                        \
+    affine_nax_q4_zram_bm8_n32_core<SK>(                                        \
+        x, codes, sb_buf, y, p, parts, lane, sg, tg);                           \
+  }
+
+OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32(omlx_m5_affine_nax_q4_zram_bm8_n32_sk2, 2u, 256u)
+OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32(omlx_m5_affine_nax_q4_zram_bm8_n32_sk4, 4u, 768u)
+
+template <uint SK>
+inline void affine_nax_q4_zram_bm16_n32_core(
+    device const bfloat *x,
+    device const uchar *codes,
+    device const uint *sb_buf,
+    device bfloat *y,
+    constant AffineNaxParams &p,
+    threadgroup float *parts,
+    uint lane,
+    uint sg,
+    uint3 tg) {
+  constexpr uint kBK = 64u;
+  const uint rb = tg.y * 16u;
+  const uint local_n0 = tg.x * 32u;
+  if (rb >= p.rows || local_n0 >= p.n) return;
+
+  const uint groups = p.k / kBK;
+  const uint g0 = (sg * groups) / SK;
+  const uint g1 = ((sg + 1u) * groups) / SK;
+
+  const uint qid = lane >> 2u;
+  const uint fm = ((qid & 4u) | ((lane >> 1u) & 3u)); // 0..7
+  const uint q = ((qid & 2u) | (lane & 1u));           // 0..3
+  const uint fn = q * 4u;                              // 0, 4, 8, 12
+
+  const ulong tbase = ulong(tg.x) * ulong(groups);
+  const ulong g_sb_stride = (p.padded_n != 0u) ? ulong(p.padded_n) : 32ul;
+  const bool has_w0 = (local_n0 + fm < p.n);
+  const bool has_w1 = (local_n0 + fm + 8u < p.n);
+  const bool has_w2 = (local_n0 + fm + 16u < p.n);
+  const bool has_w3 = (local_n0 + fm + 24u < p.n);
+
+  device const uint2 *wc0_u2 =
+      reinterpret_cast<device const uint2 *>(codes + tbase * 1024ul) +
+      ulong(fm) * 4ul + ulong(q) + ulong(g0) * 128ul;
+  device const uint *wsb_p =
+      ((p.padded_n != 0u) ? (sb_buf + ulong(local_n0) + ulong(fn))
+                          : (sb_buf + tbase * 32ul + ulong(fn))) +
+      ulong(g0) * g_sb_stride;
+
+  const uint row0 = rb + fm;
+  const bool has_r0 = (row0 < p.rows);
+  const bool has_r1 = (row0 + 8u < p.rows);
+  device const bfloat *x_p = x + ulong(row0) * p.k + ulong(g0) * kBK + fn;
+  const ulong x_r8 = ulong(8u) * ulong(p.k);
+
+  vec<float, 8> D0(0.0f), D1(0.0f);
+  #pragma clang loop unroll(disable)
+  for (uint rem = g1 - g0; rem > 0u;
+       --rem, x_p += kBK, wc0_u2 += 128ul, wsb_p += g_sb_stride) {
+    const bfloat4 a00 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 0u) : bfloat4(0.0bf);
+    const bfloat4 a01 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 16u) : bfloat4(0.0bf);
+    const bfloat4 a02 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 32u) : bfloat4(0.0bf);
+    const bfloat4 a03 = has_r0 ? *reinterpret_cast<device const bfloat4 *>(x_p + 48u) : bfloat4(0.0bf);
+    const bfloat4 a10 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 0u) : bfloat4(0.0bf);
+    const bfloat4 a11 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 16u) : bfloat4(0.0bf);
+    const bfloat4 a12 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 32u) : bfloat4(0.0bf);
+    const bfloat4 a13 = has_r1 ? *reinterpret_cast<device const bfloat4 *>(x_p + x_r8 + 48u) : bfloat4(0.0bf);
+
+    const float4 sx0 = float4(a00) + float4(a01) + float4(a02) + float4(a03);
+    float xsum0 = (sx0.x + sx0.y) + (sx0.z + sx0.w);
+    xsum0 += simd_shuffle_xor(xsum0, ushort(1u));
+    xsum0 += simd_shuffle_xor(xsum0, ushort(8u));
+
+    const float4 sx1 = float4(a10) + float4(a11) + float4(a12) + float4(a13);
+    float xsum1 = (sx1.x + sx1.y) + (sx1.z + sx1.w);
+    xsum1 += simd_shuffle_xor(xsum1, ushort(1u));
+    xsum1 += simd_shuffle_xor(xsum1, ushort(8u));
+
+    {
+      vec<float, 8> P0(0.0f);
+      const uint2 u0 = has_w0 ? wc0_u2[0ul] : uint2(0u);
+      const uint2 u1 = has_w1 ? wc0_u2[32ul] : uint2(0u);
+      affine_nax_mma_bm16_bf16<false>(
+          P0, a00, a10, a01, a11,
+          affine_zram_q4_unpack4(u0.x),
+          affine_zram_q4_unpack4(u1.x),
+          affine_zram_q4_unpack4(u0.x >> 16u),
+          affine_zram_q4_unpack4(u1.x >> 16u));
+      affine_nax_mma_bm16_bf16<true>(
+          P0, a02, a12, a03, a13,
+          affine_zram_q4_unpack4(u0.y),
+          affine_zram_q4_unpack4(u1.y),
+          affine_zram_q4_unpack4(u0.y >> 16u),
+          affine_zram_q4_unpack4(u1.y >> 16u));
+      const uint4 sb0 = *reinterpret_cast<device const uint4 *>(wsb_p);
+      #pragma clang loop unroll(full)
+      for (uint j = 0u; j < 4u; ++j) {
+        const vec<bfloat, 2> sbp = as_type<vec<bfloat, 2>>(sb0[j]);
+        D0[j] = fma(float(sbp[0]), P0[j], fma(float(sbp[1]), xsum0, D0[j]));
+        D0[4u + j] = fma(float(sbp[0]), P0[4u + j], fma(float(sbp[1]), xsum1, D0[4u + j]));
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_none);
+    {
+      vec<float, 8> P1(0.0f);
+      const uint2 u0 = has_w2 ? wc0_u2[64ul] : uint2(0u);
+      const uint2 u1 = has_w3 ? wc0_u2[96ul] : uint2(0u);
+      affine_nax_mma_bm16_bf16<false>(
+          P1, a00, a10, a01, a11,
+          affine_zram_q4_unpack4(u0.x),
+          affine_zram_q4_unpack4(u1.x),
+          affine_zram_q4_unpack4(u0.x >> 16u),
+          affine_zram_q4_unpack4(u1.x >> 16u));
+      affine_nax_mma_bm16_bf16<true>(
+          P1, a02, a12, a03, a13,
+          affine_zram_q4_unpack4(u0.y),
+          affine_zram_q4_unpack4(u1.y),
+          affine_zram_q4_unpack4(u0.y >> 16u),
+          affine_zram_q4_unpack4(u1.y >> 16u));
+      const uint4 sb1 = *reinterpret_cast<device const uint4 *>(wsb_p + 16u);
+      #pragma clang loop unroll(full)
+      for (uint j = 0u; j < 4u; ++j) {
+        const vec<bfloat, 2> sbp = as_type<vec<bfloat, 2>>(sb1[j]);
+        D1[j] = fma(float(sbp[0]), P1[j], fma(float(sbp[1]), xsum0, D1[j]));
+        D1[4u + j] = fma(float(sbp[0]), P1[4u + j], fma(float(sbp[1]), xsum1, D1[4u + j]));
+      }
+    }
+  }
+
+  if constexpr (SK > 1u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg > 0u) {
+      #pragma clang loop unroll(full)
+      for (uint i = 0u; i < 8u; ++i) {
+        parts[((sg - 1u) * 16u + i) * 32u + lane] = D0[i];
+        parts[((sg - 1u) * 16u + 8u + i) * 32u + lane] = D1[i];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      for (uint s = 1u; s < SK; ++s) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+          D0[i] += parts[((s - 1u) * 16u + i) * 32u + lane];
+          D1[i] += parts[((s - 1u) * 16u + 8u + i) * 32u + lane];
+        }
+      }
+    }
+  }
+
+  if (sg == 0u) {
+    auto store4 = [&](uint row, uint col_off, float v0, float v1, float v2, float v3) {
+      const uint col = local_n0 + col_off + fn;
+      const bfloat4 out_b = bfloat4(float4(v0, v1, v2, v3));
+      if (((p.n & 3u) == 0u) && col + 3u < p.n) {
+        *reinterpret_cast<device bfloat4 *>(y + ulong(row) * p.n + col) = out_b;
+      } else {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+          if (col + j < p.n) {
+            y[ulong(row) * p.n + col + j] = out_b[j];
+          }
+        }
+      }
+    };
+    if (has_r0) {
+      store4(row0, 0u, D0[0], D0[1], D0[2], D0[3]);
+      store4(row0, 16u, D1[0], D1[1], D1[2], D1[3]);
+    }
+    if (has_r1) {
+      store4(row0 + 8u, 0u, D0[4], D0[5], D0[6], D0[7]);
+      store4(row0 + 8u, 16u, D1[4], D1[5], D1[6], D1[7]);
+    }
+  }
+}
+
+#define OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32(NAME, SK, BUF_FLOATS)                  \
+  [[max_total_threads_per_threadgroup((SK) * 32u)]]                             \
+  kernel void NAME(                                                             \
+      device const bfloat *x [[buffer(0)]],                                     \
+      device const uchar *codes [[buffer(1)]],                                  \
+      device const uint *sb_buf [[buffer(2)]],                                  \
+      device bfloat *y [[buffer(3)]],                                           \
+      constant AffineNaxParams &p [[buffer(4)]],                                \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup float parts[BUF_FLOATS];                                        \
+    affine_nax_q4_zram_bm16_n32_core<SK>(                                       \
+        x, codes, sb_buf, y, p, parts, lane, sg, tg);                           \
+  }
+
+OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32(omlx_m5_affine_nax_q4_zram_bm16_n32_sk2, 2u, 512u)
+OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32(omlx_m5_affine_nax_q4_zram_bm16_n32_sk4, 4u, 1536u)
+#undef OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32
 
 #define OMLX_M5_AFFINE_Q8_ZRAM_SWIGLU_BM8(NAME, SK, BUF_FLOATS)                 \
   [[max_total_threads_per_threadgroup((SK) * 32u)]]                             \

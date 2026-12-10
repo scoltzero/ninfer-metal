@@ -823,13 +823,13 @@ inline void a5_nax_2sg_batched_impl(
 // - 0 B acc_hi TG SRAM (each SG holds 1 32-dim V-quarter 100% in registers!)
 // - R_BLK=6 (T=1) & R_BLK=16 (T>=2) -> 4.2-4.5 KiB SRAM, 0 B spill!
 // ============================================================================
+// [MODEL:Qwen3.8-27B] Separate scores and p (total <= 8.7 KiB <= 10 KiB for R_BLK=16)
+// so phase2_softmax writes p directly without 8 half4 regs or middle barrier.
 template <uint R_BLK>
 struct A5Nax8SgTgStorage {
   static constexpr constant uint kRBlkPad = ((R_BLK + 15u) / 16u) * 16u;
-  union {
-    float scores[R_BLK * 64u];     // R_BLK=6: 1,536 B; R_BLK=16: 4,096 B
-    half  p[2u * kRBlkPad * 64u];  // 4,096 B
-  } sp;
+  float scores[R_BLK * 64u];     // R_BLK=6: 1,536 B; R_BLK=16: 4,096 B
+  half  p[2u * kRBlkPad * 64u];  // 4,096 B
   float q_sum[2u * R_BLK];
   uint  row_ctx[R_BLK];
   float m[R_BLK];
@@ -857,9 +857,11 @@ inline void a5_nax_8sg_phase2_softmax(
   const uint sub_lane = flat_tid & 3u;  // 0..3
   const uint c0 = sub_lane * 16u;
 
-  half4 p0_loc0(0.0h), p0_loc1(0.0h), p0_loc2(0.0h), p0_loc3(0.0h);
-  half4 p1_loc0(0.0h), p1_loc1(0.0h), p1_loc2(0.0h), p1_loc3(0.0h);
   if (sub_row < active_rows) {
+    threadgroup half4 *p0_dst =
+        reinterpret_cast<threadgroup half4 *>(tg_mem.p + sub_row * 64u + c0);
+    threadgroup half4 *p1_dst = reinterpret_cast<threadgroup half4 *>(
+        tg_mem.p + (kRBlkPad * 64u) + sub_row * 64u + c0);
     const uint row_ctx = HasCausalPos ? tg_mem.row_ctx[sub_row] : max_ctx;
     const uint row_valid =
         (row_ctx > p_start) ? min(64u, row_ctx - p_start) : 0u;
@@ -869,10 +871,15 @@ inline void a5_nax_8sg_phase2_softmax(
         tg_mem.vb[sub_row] = 0.0f;
         tg_mem.vb[R_BLK + sub_row] = 0.0f;
       }
+      #pragma clang loop unroll(full)
+      for (uint ch = 0u; ch < 4u; ++ch) {
+        p0_dst[ch] = half4(0.0h);
+        p1_dst[ch] = half4(0.0h);
+      }
     } else {
       const threadgroup float4 *sc_row =
           reinterpret_cast<const threadgroup float4 *>(
-              tg_mem.sp.scores + sub_row * 64u + c0);
+              tg_mem.scores + sub_row * 64u + c0);
       float lmax = kNegInf;
       #pragma clang loop unroll(disable)
       for (uint ch = 0u; ch < 4u; ++ch) {
@@ -896,38 +903,33 @@ inline void a5_nax_8sg_phase2_softmax(
       float4 psum4(0.0f);
       float lvb0 = 0.0f;
       float lvb1 = 0.0f;
-      #define A5_8SG_STAGE_P_CHUNK(CH, DST0, DST1)                             \
-        do {                                                                   \
-          const uint base_c = c0 + uint(CH) * 4u;                              \
-          float4 pv = fast::exp2(sc_row[CH] * scale2 - new_m);                 \
-          if (row_valid < 64u) {                                               \
-            const uint4 idx =                                                  \
-                uint4(base_c + 0u, base_c + 1u, base_c + 2u, base_c + 3u);     \
-            pv = select(float4(0.0f), pv, idx < row_valid);                    \
-          }                                                                    \
-          psum4 += pv;                                                         \
-          const KvAffine4VecMeta m0 = v_meta[base_c + 0u];                     \
-          const KvAffine4VecMeta m1 = v_meta[base_c + 1u];                     \
-          const KvAffine4VecMeta m2 = v_meta[base_c + 2u];                     \
-          const KvAffine4VecMeta m3 = v_meta[base_c + 3u];                     \
-          const float4 sv0(float(m0.scale[0]), float(m1.scale[0]),             \
-                           float(m2.scale[0]), float(m3.scale[0]));            \
-          const float4 zv0(float(m0.zero[0]), float(m1.zero[0]),               \
-                           float(m2.zero[0]), float(m3.zero[0]));              \
-          const float4 sv1(float(m0.scale[1]), float(m1.scale[1]),             \
-                           float(m2.scale[1]), float(m3.scale[1]));            \
-          const float4 zv1(float(m0.zero[1]), float(m1.zero[1]),               \
-                           float(m2.zero[1]), float(m3.zero[1]));              \
-          (DST0) = half4(pv * sv0);                                            \
-          (DST1) = half4(pv * sv1);                                            \
-          lvb0 += dot(pv, zv0);                                                \
-          lvb1 += dot(pv, zv1);                                                \
-        } while (false)
-      A5_8SG_STAGE_P_CHUNK(0u, p0_loc0, p1_loc0);
-      A5_8SG_STAGE_P_CHUNK(1u, p0_loc1, p1_loc1);
-      A5_8SG_STAGE_P_CHUNK(2u, p0_loc2, p1_loc2);
-      A5_8SG_STAGE_P_CHUNK(3u, p0_loc3, p1_loc3);
-      #undef A5_8SG_STAGE_P_CHUNK
+      #pragma clang loop unroll(full)
+      for (uint ch = 0u; ch < 4u; ++ch) {
+        const uint base_c = c0 + ch * 4u;
+        float4 pv = fast::exp2(sc_row[ch] * scale2 - new_m);
+        if (row_valid < 64u) {
+          const uint4 idx =
+              uint4(base_c + 0u, base_c + 1u, base_c + 2u, base_c + 3u);
+          pv = select(float4(0.0f), pv, idx < row_valid);
+        }
+        psum4 += pv;
+        const KvAffine4VecMeta m0 = v_meta[base_c + 0u];
+        const KvAffine4VecMeta m1 = v_meta[base_c + 1u];
+        const KvAffine4VecMeta m2 = v_meta[base_c + 2u];
+        const KvAffine4VecMeta m3 = v_meta[base_c + 3u];
+        const float4 sv0(float(m0.scale[0]), float(m1.scale[0]),
+                         float(m2.scale[0]), float(m3.scale[0]));
+        const float4 zv0(float(m0.zero[0]), float(m1.zero[0]),
+                         float(m2.zero[0]), float(m3.zero[0]));
+        const float4 sv1(float(m0.scale[1]), float(m1.scale[1]),
+                         float(m2.scale[1]), float(m3.scale[1]));
+        const float4 zv1(float(m0.zero[1]), float(m1.zero[1]),
+                         float(m2.zero[1]), float(m3.zero[1]));
+        p0_dst[ch] = half4(pv * sv0);
+        p1_dst[ch] = half4(pv * sv1);
+        lvb0 += dot(pv, zv0);
+        lvb1 += dot(pv, zv1);
+      }
 
       float lsum = (psum4.x + psum4.y) + (psum4.z + psum4.w);
       lsum += simd_shuffle_xor(lsum, ushort(1));
@@ -945,22 +947,16 @@ inline void a5_nax_8sg_phase2_softmax(
         tg_mem.vb[R_BLK + sub_row] = lvb1;
       }
     }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (sub_row < kRBlkPad) {
+  } else if (sub_row < kRBlkPad) {
     threadgroup half4 *p0_dst =
-        reinterpret_cast<threadgroup half4 *>(tg_mem.sp.p + sub_row * 64u + c0);
+        reinterpret_cast<threadgroup half4 *>(tg_mem.p + sub_row * 64u + c0);
     threadgroup half4 *p1_dst = reinterpret_cast<threadgroup half4 *>(
-        tg_mem.sp.p + (kRBlkPad * 64u) + sub_row * 64u + c0);
-    p0_dst[0] = p0_loc0;
-    p0_dst[1] = p0_loc1;
-    p0_dst[2] = p0_loc2;
-    p0_dst[3] = p0_loc3;
-    p1_dst[0] = p1_loc0;
-    p1_dst[1] = p1_loc1;
-    p1_dst[2] = p1_loc2;
-    p1_dst[3] = p1_loc3;
+        tg_mem.p + (kRBlkPad * 64u) + sub_row * 64u + c0);
+    #pragma clang loop unroll(full)
+    for (uint ch = 0u; ch < 4u; ++ch) {
+      p0_dst[ch] = half4(0.0h);
+      p1_dst[ch] = half4(0.0h);
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -1078,7 +1074,7 @@ inline void a5_nax_8sg_core(
   const uint v_g = sg >> 2u; // 0 or 1
   const uint v_q = sg & 3u;  // 0..3 (32 dims per SG)
   tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tp_init(
-      tg_mem.sp.p, dextents<int32_t, 2>(64, 16));
+      tg_mem.p, dextents<int32_t, 2>(64, 16));
   tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tv_init(
       (device uchar *)cache_value, dextents<int32_t, 2>(128, 64));
   auto tv_init_sl = tv_init.slice(0, 0);
@@ -1131,7 +1127,7 @@ inline void a5_nax_8sg_core(
             if (row < R_BLK) {
               const float sk = float(k_meta[col].scale[0]);
               const float zk = float(k_meta[col].zero[0]);
-              tg_mem.sp.scores[row * 64u + col] =
+              tg_mem.scores[row * 64u + col] =
                   fma(sk, c_qk[i], zk * tg_mem.q_sum[row]);
             }
           }
@@ -1148,7 +1144,7 @@ inline void a5_nax_8sg_core(
             if (row < R_BLK) {
               const float sk = float(k_meta[col].scale[1]);
               const float zk = float(k_meta[col].zero[1]);
-              tg_mem.sp.scores[row * 64u + col] +=
+              tg_mem.scores[row * 64u + col] +=
                   fma(sk, c_qk[i], zk * tg_mem.q_sum[R_BLK + row]);
             }
           }
@@ -1185,7 +1181,7 @@ inline void a5_nax_8sg_core(
       }
     }
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tp_rb(
-        tg_mem.sp.p + v_g * (kRBlkPad * 64u), dextents<int32_t, 2>(64, 16));
+        tg_mem.p + v_g * (kRBlkPad * 64u), dextents<int32_t, 2>(64, 16));
     op_pv.run(tp_rb, tv_sl, c_acc0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }

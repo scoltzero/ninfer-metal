@@ -2542,6 +2542,13 @@ public:
                "OMLX_M5_DISABLE_Q27B_SPLIT_ENV_512_16K"))) {
         envelopes.push_back(std::min(512U, max_active_env));
         envelopes.push_back(std::min(16384U, max_active_env));
+        // [MODEL:Qwen3.8-27B] Prevent 8K->16K jump on W1 (pt~8.7K) and 16K->32K jump on 16K prompts.
+        if (is_qwen38_27b_dense() &&
+            !detail::forward::env_flag_enabled(
+                "OMLX_M5_DISABLE_Q27B_SPLIT_ENV_20K")) {
+          envelopes.push_back(std::min(10240U, max_active_env));
+          envelopes.push_back(std::min(20480U, max_active_env));
+        }
       }
       std::ranges::sort(envelopes);
       envelopes.erase(std::unique(envelopes.begin(), envelopes.end()),
@@ -2600,6 +2607,12 @@ public:
                         std::min(32768U, max_active_env),
                         std::min(65536U, max_active_env),
                         max_active_env};
+        if (is_qwen38_27b_dense() &&
+            !detail::forward::env_flag_enabled(
+                "OMLX_M5_DISABLE_Q27B_SPLIT_ENV_20K")) {
+          ar_envelopes.push_back(std::min(10240U, max_active_env));
+          ar_envelopes.push_back(std::min(20480U, max_active_env));
+        }
         std::ranges::sort(ar_envelopes);
         ar_envelopes.erase(
             std::unique(ar_envelopes.begin(), ar_envelopes.end()),
@@ -7472,10 +7485,10 @@ public:
     const U32 hv = U32(config.linear_num_value_heads);
     const U32 kd = U32(config.linear_key_head_dim);
     auto align256 = [](U64 v) -> U64 { return (v + 255ULL) & ~255ULL; };
-    const U64 qkv_b = align256(8ULL * U64(conv) * 2ULL);
-    const U64 keys_b = align256(8ULL * U64(kh) * U64(kd) * 4ULL);
-    const U64 dec_b = align256(8ULL * U64(hv) * 4ULL);
-    const U64 del_b = align256(8ULL * U64(gv) * 4ULL);
+    const U64 qkv_b = align256(16ULL * U64(conv) * 2ULL);
+    const U64 keys_b = align256(16ULL * U64(kh) * U64(kd) * 4ULL);
+    const U64 dec_b = align256(16ULL * U64(hv) * 4ULL);
+    const U64 del_b = align256(16ULL * U64(gv) * 4ULL);
     const U64 total_b = qkv_b + keys_b + dec_b + del_b;
     auto buf = std::make_unique<MetalBuffer>(context.make_private_buffer(total_b));
     gdn_t8_nonverify_qkv_ = Ref{buf.get(), 0ULL, qkv_b};
@@ -7498,7 +7511,7 @@ public:
     }
     if (!gdn_t1_rec_scratch_buf_.buffer) {
       const U64 rec_scratch_bytes =
-          std::max<U64>(98304ULL, U64(hv) * 2048ULL);
+          std::max<U64>(196608ULL, U64(hv) * 4096ULL);
       auto rbuf =
           std::make_unique<MetalBuffer>(context.make_buffer(rec_scratch_bytes));
       rbuf->zero();
@@ -7947,6 +7960,9 @@ public:
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_SPEC_FUSION") &&
         !detail::forward::env_flag_enabled(
             "OMLX_M5_DISABLE_Q4_GDN_T8_NONVERIFY_MEGA");
+    const bool q27b_verify_mega_t16 =
+        q27b_verify_mega && t >= 9U && t <= 16U &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q27B_GDN_T16_MEGA");
     const bool q27b_nonverify_t8_mega =
         !verify && q27b_verify_mega && !compiling_verify_exact_t1_ &&
         !inspect_tensors_workspace && !eff_out_w4a4 && !eff_out_w4a8 &&
@@ -7956,22 +7972,29 @@ public:
         q4_nonverify_t8_mega || q27b_nonverify_t8_mega;
     if (((verify && fused_verify_conv) || nonverify_t8_mega) &&
         !inspect_tensors_workspace && (q4 || q27b_verify_mega) &&
-        t >= 2U && t <= 8U && kd == 128U && vd == 128U &&
+        t >= 2U && (t <= 8U || (q27b_verify_mega_t16 && t <= 16U)) &&
+        kd == 128U && vd == 128U &&
         c.linear_conv_kernel_dim == 4U && c.linear_num_key_heads > 0 &&
         c.linear_num_value_heads >= c.linear_num_key_heads &&
         (c.linear_num_value_heads % c.linear_num_key_heads) == 0 &&
         gv == U32(c.linear_num_value_heads) * 128U &&
         conv == 2U * U32(c.linear_num_key_heads) * 128U + gv &&
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_VERIFY_MEGA")) {
-      U32 slices = (silicon_tuning.gpu_cores >= 64U) ? 8U : 4U;
-      if (const char *env_s = std::getenv("OMLX_M5_GDN_VERIFY_SLICES")) {
-        const int v = std::atoi(env_s);
-        if (v == 4 || v == 8) {
-          slices = U32(v);
+      U32 slices = (t >= 9U || silicon_tuning.gpu_cores >= 64U) ? 8U : 4U;
+      if (t <= 8U) {
+        if (const char *env_s = std::getenv("OMLX_M5_GDN_VERIFY_SLICES")) {
+          const int v = std::atoi(env_s);
+          if (v == 4 || v == 8) {
+            slices = U32(v);
+          }
         }
       }
-      const std::string mega_fn = detail::forward::gdn_verify_t8_mega_kernel_name(
-          slices, q4, sig_gate, out_f16, st_f16);
+      const std::string mega_fn =
+          (t >= 9U)
+              ? (std::string("omlx_m5_gdn_verify_t16_s8_mega") +
+                 (out_f16 ? "_f16" : "") + (st_f16 ? "_f16state" : ""))
+              : detail::forward::gdn_verify_t8_mega_kernel_name(
+                    slices, q4, sig_gate, out_f16, st_f16);
       if (has_optional_kernel("gdn_layer", mega_fn)) {
         ensure_gdn_mega_scratch();
         if (nonverify_t8_mega) {
@@ -10760,6 +10783,24 @@ public:
              "OMLX_M5_DISABLE_MIVFP4_FWHT_BM16_HOIST")
              ? ".fwh0"
              : "") +
+        (is_qwen38_27b_dense()
+             ? (std::string(detail::forward::env_flag_enabled(
+                                "OMLX_M5_DISABLE_Q4_ZRAM_N32")
+                                ? ".q4zn0"
+                                : ".q4zn2") +
+                std::string(detail::forward::env_flag_enabled(
+                                "OMLX_M5_DISABLE_Q8_ZRAM_BM16")
+                                ? ".q8b16_0"
+                                : ".q8b16_1") +
+                std::string(detail::forward::env_flag_enabled(
+                                "OMLX_M5_DISABLE_Q27B_GDN_T16_MEGA")
+                                ? ".gdnt16_0"
+                                : ".gdnt16_1") +
+                std::string(detail::forward::env_flag_enabled(
+                                "OMLX_M5_DISABLE_Q27B_SPLIT_ENV_20K")
+                                ? ".e20k0"
+                                : ".e10_20k1"))
+             : std::string{}) +
         ".taps-" + taps_str + ".ws" +
         wsig.hex();
     if (diagnostic_override) {

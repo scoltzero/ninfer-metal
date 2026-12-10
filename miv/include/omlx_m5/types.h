@@ -27,7 +27,7 @@ inline constexpr std::uint8_t kHardAbort = 0x02;
 
 inline constexpr char kDefaultServingSamplingContract[] = "position_coupled_v1";
 inline constexpr std::uint32_t kMaxMtpDraftTokens = 5;
-inline constexpr std::uint32_t kMaxDFlash2DraftTokens = 7;
+inline constexpr std::uint32_t kMaxDFlash2DraftTokens = 15;
 inline constexpr std::int32_t kMaxRepetitionContextSize = 4096;
 
 enum class PrefillLinearMode : std::uint8_t {

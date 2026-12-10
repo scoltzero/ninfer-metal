@@ -1076,11 +1076,13 @@ kernel void omlx_m5_draft_attention_gqa_split(
   threadgroup bfloat4 tg_v[8][32];
 
   const uint split_id = group.x;
-  const uint t_pair = group.y & 3u;
+  const uint n_pairs = (p.g_tiles >> 16u) ? (p.g_tiles >> 16u) : 4u;
+  const uint g_tiles = p.g_tiles & 0xffffu;
+  const uint t_pair = group.y % n_pairs;
   const uint t_base = t_pair * 2u;
-  const uint qg = group.y >> 2u;
-  const uint kv = qg / p.g_tiles;
-  const uint g_tile = qg % p.g_tiles;
+  const uint qg = group.y / n_pairs;
+  const uint kv = qg / g_tiles;
+  const uint g_tile = qg % g_tiles;
   const uint gqa = p.query_heads / p.kv_heads;
   const uint g_idx = g_tile * 8u + sg_id;
   const bool head_active = (kv < p.kv_heads) && (g_idx < gqa);
@@ -1265,8 +1267,9 @@ kernel void omlx_m5_draft_attention_gqa4_t4_split(
   threadgroup bfloat4 tg_v[8][32];
 
   const uint split_id = group.x;
-  const uint t_quad = group.y & 1u;
-  const uint kv = group.y >> 1u;
+  const uint n_quads = (p.g_tiles >= 2u) ? p.g_tiles : 2u;
+  const uint t_quad = group.y % n_quads;
+  const uint kv = group.y / n_quads;
   const uint quad_t0 = t_quad * 4u;
 
   if (split_id >= p.num_splits || quad_t0 >= p.tokens || kv >= p.kv_heads) {
@@ -1570,7 +1573,7 @@ kernel void omlx_m5_draft_cache_append(device const bfloat *keys [[buffer(0)]],
 struct SelectorParams {
   uint vocab, hidden, rank, top_k, blocks, groups, width, anchor, position;
   float temperature;
-  float uniforms[7];
+  float uniforms[15];
 };
 __attribute__((always_inline)) inline bool selector_better(float score, uint id,
                                                            float other,

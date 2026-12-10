@@ -1134,6 +1134,132 @@ void test_qwen38_27b_dense_dflash2_priors_and_curve() {
           "OMLX_M5_DISABLE_Q27B_SPEC_PRIORS=1 must restore legacy 24.4 ms prior");
 }
 
+void test_qwen38_27b_stage6_dynamic_k_7_11_15() {
+  auto make_cfg = [&](std::uint32_t max_k) {
+    SpecControllerConfig cfg;
+    cfg.mode = SpecSearchMode::Auto;
+    cfg.max_draft_tokens = max_k;
+    cfg.max_slots = 4U;
+    cfg.hidden_size = 5120U;
+    cfg.num_layers = 64U;
+    cfg.full_attn_layers = 16U;
+    cfg.num_experts = 0U;
+    cfg.experts_per_token = 0U;
+    cfg.gpu_cores = 80U;
+    cfg.is_qwen4_exp = false;
+    cfg.draft_is_dflash2 = true;
+    cfg.draft_is_mivfp4 = true;
+    return cfg;
+  };
+  AdaptiveSpecController ctrl(make_cfg(15U));
+
+  // 1. M=1..16 verify_cost_multiplier calibration & monotonicity.
+  require(std::abs(ctrl.verify_cost_multiplier(8U, 1U) - 1.244) < 1e-9 &&
+              std::abs(ctrl.verify_cost_multiplier(12U, 1U) - 1.339) < 1e-9 &&
+              std::abs(ctrl.verify_cost_multiplier(16U, 1U) - 1.392) < 1e-9,
+          "Qwen3.8-27B Stage 6 verify_cost_multiplier mismatch at M=8/12/16");
+  for (std::uint32_t m = 2U; m <= 16U; ++m) {
+    require(ctrl.verify_cost_multiplier(m, 1U) >=
+                ctrl.verify_cost_multiplier(m - 1U, 1U),
+            "verify_cost_multiplier must remain monotonic across M=1..16");
+  }
+
+  // 2. T=0.6 max_k=15: warmup at K=7, stay K=7 at acc=2, rebound to K=15 on
+  //    </think> exit, upgrade to K>=11 under sustained acc=7.
+  ctrl.reset_slot(0U, 0.6F);
+  for (int r = 0; r < 4; ++r) {
+    const auto d = ctrl.select_single_depth(
+        {.slot = 0U, .max_k = 15U, .context_tokens = 16384U, .temperature = 0.6F});
+    require(d.k == 7U, "Q27B T=0.6 max_k=15 must warm up at K=7");
+    ctrl.observe_round(0U, d.k, 2U, true, 2.55, 22.87, 0.28);
+  }
+  const auto steady_t06 = ctrl.select_single_depth(
+      {.slot = 0U, .max_k = 15U, .context_tokens = 16384U, .temperature = 0.6F});
+  require(steady_t06.k == 7U,
+          "Q27B T=0.6 low-acceptance acc=2 must remain at K=7");
+
+  ctrl.on_thinking_phase_exit(0U, 0.6F);
+  const auto rebound = ctrl.select_single_depth(
+      {.slot = 0U, .max_k = 15U, .context_tokens = 16500U, .temperature = 0.6F});
+  require(rebound.k == 15U && !rebound.gated,
+          "Q27B on_thinking_phase_exit must rebound immediately to K=15");
+
+  ctrl.reset_slot(0U, 0.6F);
+  for (int r = 0; r < 4; ++r) {
+    const auto d = ctrl.select_single_depth(
+        {.slot = 0U, .max_k = 15U, .context_tokens = 16384U, .temperature = 0.6F});
+    ctrl.observe_round(0U, d.k, 7U, true, 2.55, 22.87, 0.28);
+  }
+  for (int r = 0; r < 30; ++r) {
+    const auto d = ctrl.select_single_depth(
+        {.slot = 0U, .max_k = 15U, .context_tokens = 16384U, .temperature = 0.6F});
+    ctrl.observe_round(0U, d.k, std::min(d.k, 11U), true, 2.55, 22.87, 0.28);
+  }
+  const auto up = ctrl.select_single_depth(
+      {.slot = 0U, .max_k = 15U, .context_tokens = 16384U, .temperature = 0.6F});
+  require(up.k >= 11U,
+          "Q27B T=0.6 sustained high acceptance must upgrade to K>=11");
+
+  // 3. T=0.2 max_k=11: warmup at K=11, hold K=11 at acc=6, downsize to K=7
+  //    at acc=1, and fire K=11 anti-lock probe after 24 rounds when S[0]>=0.76.
+  AdaptiveSpecController ctrl11(make_cfg(11U));
+  ctrl11.reset_slot(0U, 0.2F);
+  for (int r = 0; r < 4; ++r) {
+    const auto d = ctrl11.select_single_depth(
+        {.slot = 0U, .max_k = 11U, .context_tokens = 8192U, .temperature = 0.2F});
+    require(d.k == 11U, "Q27B T=0.2 max_k=11 must warm up at K=11");
+    ctrl11.observe_round(0U, d.k, 6U, true, 2.55, 22.87, 0.28);
+  }
+  const auto hold11 = ctrl11.select_single_depth(
+      {.slot = 0U, .max_k = 11U, .context_tokens = 8192U, .temperature = 0.2F});
+  require(hold11.k == 11U, "Q27B T=0.2 acc=6 must hold K=11");
+
+  for (int r = 0; r < 40; ++r) {
+    const auto d = ctrl11.select_single_depth(
+        {.slot = 0U, .max_k = 11U, .context_tokens = 8192U, .temperature = 0.2F});
+    ctrl11.observe_round(0U, d.k, 1U, true, 2.55, 22.87, 0.28);
+  }
+  const auto down7 = ctrl11.select_single_depth(
+      {.slot = 0U, .max_k = 11U, .context_tokens = 8192U, .temperature = 0.2F});
+  require(down7.k == 7U, "Q27B T=0.2 sustained acc=1 must downsize to K=7");
+
+  // While staying at K=7 with pos-0 hitting (acc=1 -> survival[0] -> 1.0),
+  // verify the 24-round K=11 anti-lock probe fires.
+  bool saw_k11_probe = false;
+  for (int r = 0; r < 26; ++r) {
+    const auto d = ctrl11.select_single_depth(
+        {.slot = 0U, .max_k = 11U, .context_tokens = 8192U, .temperature = 0.2F});
+    if (d.probe) {
+      require(d.k == 11U, "Q27B anti-lock probe from K=7 must probe K=11");
+      saw_k11_probe = true;
+      break;
+    }
+    ctrl11.observe_round(0U, d.k, 1U, true, 2.55, 22.87, 0.28);
+  }
+  require(saw_k11_probe,
+          "Q27B must fire K=11 anti-lock probe within 24 rounds when S[0]>=0.76");
+
+  // 4. B=4 keeps K=7, and OMLX_M5_DISABLE_Q27B_DYN_K=1 pins K=limit.
+  const std::array<SpecSlotQuery, 4> q_b4{{
+      {0U, 15U, 2048U, 0.0F},
+      {1U, 15U, 2048U, 0.0F},
+      {2U, 15U, 2048U, 0.0F},
+      {3U, 15U, 2048U, 0.0F},
+  }};
+  const auto d_b4 = ctrl.select_batch_depths(q_b4);
+  for (std::size_t i = 0; i < 4U; ++i) {
+    require(d_b4[i].k == 7U, "Q27B B=4 must keep K=7 even when max_k=15");
+  }
+
+  setenv("OMLX_M5_DISABLE_Q27B_DYN_K", "1", 1);
+  AdaptiveSpecController ctrl_pinned(make_cfg(11U));
+  const auto dp = ctrl_pinned.select_single_depth(
+      {.slot = 0U, .max_k = 11U, .context_tokens = 8192U, .temperature = 0.6F});
+  unsetenv("OMLX_M5_DISABLE_Q27B_DYN_K");
+  require(dp.k == 11U,
+          "OMLX_M5_DISABLE_Q27B_DYN_K=1 must pin K=limit without dynamic trim");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1147,6 +1273,7 @@ int main(int argc, char **argv) {
     test_qwen4_35b_stage5_b1_dynamic_k();
     test_qwen38_flash_next_stage4_dflash2_controller();
     test_qwen38_27b_dense_dflash2_priors_and_curve();
+    test_qwen38_27b_stage6_dynamic_k_7_11_15();
     test_option_a_gpu_lossless_rejection_verifier(argc > 0 ? argv[0] : nullptr);
     std::cout << "{\"passed\":true,\"suite\":\"qwen4_spec_controller\"}\n";
     return 0;

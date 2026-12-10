@@ -217,8 +217,8 @@ std::string prometheus_text() {
 struct RequestLedger {
   std::array<std::uint64_t, kCount> n{};
   std::array<double, kCount> sum_us{};
-  std::array<std::uint64_t, 8> k_hist{};
-  std::array<std::uint64_t, 8> accept_hist{};
+  std::array<std::uint64_t, 16> k_hist{};
+  std::array<std::uint64_t, 16> accept_hist{};
   std::uint64_t gated = 0, probe = 0, ar_async_steps = 0, ar_sync_steps = 0;
   std::uint64_t published = 0;
   // AR async-pipeline eligibility sampled at the first AR step (bitmask):
@@ -302,6 +302,16 @@ namespace {
 
 [[nodiscard]] bool q27b_auto_dflash_disabled() noexcept {
   const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_AUTO_DFLASH");
+  return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
+}
+
+[[nodiscard]] bool q27b_defer_commit_chain_enabled_flag() noexcept {
+  const char *env = std::getenv("OMLX_M5_ENABLE_Q27B_DEFER_COMMIT_CHAIN");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+[[nodiscard]] bool q27b_pld_gen6_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_PLD_GEN6");
   return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
 }
 
@@ -1633,16 +1643,37 @@ public:
       }
       draft_config =
           load_dflash2_model_config(effective_draft_dir / "config.json");
+      const bool q27b_k15_enabled = []() noexcept {
+        const char *env = std::getenv("OMLX_M5_ENABLE_Q27B_DFLASH_K15");
+        return env != nullptr && std::string_view(env) == "1";
+      }() && is_qwen38_27b_dense_config(config);
+      const std::uint32_t q27b_k15_target = []() noexcept {
+        if (const char *env = std::getenv("OMLX_M5_Q27B_DFLASH_K");
+            env != nullptr && *env != '\0') {
+          const auto v = std::uint32_t(std::strtoul(env, nullptr, 10));
+          return std::clamp<std::uint32_t>(v, 7U, 15U);
+        }
+        return 15U;
+      }();
       if (effective_dflash_draft_tokens == 0u) {
         const std::uint32_t block_cap =
             draft_config.block_size > 1u ? (draft_config.block_size - 1u) : 1u;
-        const std::uint32_t upper = std::min<std::uint32_t>(7u, block_cap);
+        const std::uint32_t upper =
+            q27b_k15_enabled ? 15u : std::min<std::uint32_t>(7u, block_cap);
         effective_dflash_draft_tokens =
-            std::clamp<std::uint32_t>(silicon_tuning.dflash_draft_tokens, 1u, upper);
+            q27b_k15_enabled
+                ? q27b_k15_target
+                : std::clamp<std::uint32_t>(
+                      silicon_tuning.dflash_draft_tokens, 1u, upper);
+      } else if (q27b_k15_enabled) {
+        effective_dflash_draft_tokens =
+            std::clamp<std::uint32_t>(effective_dflash_draft_tokens, 1u, 15u);
       }
       if (draft_config.hidden_size != std::uint32_t(config.hidden_size) ||
           draft_config.vocabulary_size != std::uint32_t(config.vocab_size) ||
-          effective_dflash_draft_tokens + 1 > draft_config.block_size ||
+          ((!q27b_k15_enabled &&
+            effective_dflash_draft_tokens + 1 > draft_config.block_size) ||
+           (q27b_k15_enabled && effective_dflash_draft_tokens > 15u)) ||
           std::ranges::any_of(draft_config.target_layer_ids, [&](auto id) {
             return id >= std::uint32_t(config.num_hidden_layers);
           }))
@@ -5203,6 +5234,17 @@ public:
   }
 
   [[nodiscard]] bool dflash_auto_pld_allowed() const noexcept {
+    // [MODEL:Qwen3.8-27B] Under lossless PositionCoupledV1 verify, allow
+    // high-confidence Auto-PLD alongside DFlash2 across T <= 1.0F.
+    const auto disable_q27b_t_pos_pld = []() noexcept {
+      const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_T_POS_AUTO_PLD");
+      return env != nullptr && std::string_view(env) == "1";
+    }();
+    if (is_qwen38_27b_dense() &&
+        owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
+        sampling_.temperature <= 1.0F && !disable_q27b_t_pos_pld) {
+      return true;
+    }
     // [MODEL:Qwen4-35B-A3B] Allow Auto PLD strictly at greedy (temperature <= 0.0F)
     // or lossless low-temp <tool_call> phase (in_tool_call && temperature <= 0.25F).
     return phase_temp_.tool_call_auto_pld_allowed(sampling_.temperature);
@@ -5429,7 +5471,7 @@ public:
         if (owner_.kv_accel_resolution.p1_actkv_enabled &&
             !pending_verify_ && !pending_mtp_verify_ &&
             !in_flight_ar_.has_value() && !in_flight_prefill_.has_value() &&
-            !in_flight_commit_.has_value()) {
+            !has_pending_commit()) {
           if (auto *pool = program().kv_page_pool(); pool != nullptr) {
             const std::uint32_t free_before = pool->free_pages();
             if (pool->l1_parked_pages() > 0U) {
@@ -6607,7 +6649,7 @@ public:
     apply_pinned_zone_to_pool(offset_);
     const bool no_gpu_in_flight =
         !in_flight_ar_.has_value() && !in_flight_prefill_.has_value() &&
-        !in_flight_mtp_prime_.has_value() && !in_flight_commit_.has_value();
+        !in_flight_mtp_prime_.has_value() && !has_pending_commit();
     if (is_last_chunk) {
       if (no_gpu_in_flight && !prefill_kv_boundary_done_ &&
           owner_.kv_accel_resolution.p1_actkv_enabled) {
@@ -6698,7 +6740,7 @@ public:
     }
     const bool no_gpu_in_flight =
         allow_sync_kv_boundary && !in_flight_ar_.has_value() &&
-        !in_flight_prefill_.has_value() && !in_flight_commit_.has_value();
+        !in_flight_prefill_.has_value() && !has_pending_commit();
     if (no_gpu_in_flight && kv_accel_eviction_due()) {
       maybe_run_kv_accel_boundary(KvEvictionBoundary::VerifyCommit);
     } else {
@@ -6726,7 +6768,7 @@ public:
     }
     // Never mutate GPU kv_page_table while async GPU work is in flight.
     if (in_flight_ar_.has_value() || in_flight_prefill_.has_value() ||
-        in_flight_commit_.has_value()) {
+        has_pending_commit()) {
       return;
     }
 
@@ -7732,7 +7774,8 @@ public:
       const std::size_t acc_n =
           std::min(count, std::size_t(pc.verified.accepted_proposals));
       stats.spec_accepted_tokens += acc_n;
-      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
+      ++stats.spec_accept_hist[std::min<std::size_t>(
+          acc_n, stats.spec_accept_hist.size() - 1U)];
       if (!async_committed)
         stats.spec_commit_gpu_ms += commit.timing.gpu_ms;
     }
@@ -7860,7 +7903,7 @@ public:
       std::scoped_lock payload_lock(owner_.prefix_payload_mutex);
       owner_.prefix_cache.drain_completed_archives();
     }
-    if (in_flight_commit_.has_value() && offset_ < prompt_.size()) {
+    if (has_pending_commit() && offset_ < prompt_.size()) {
       flush_in_flight_commit();
     }
     if (offset_ < prompt_.size()) {
@@ -8701,7 +8744,37 @@ private:
     bool other_phases_gpu_timed = false;
   };
 
+  [[nodiscard]] bool has_pending_commit() const noexcept {
+    return in_flight_commit_.has_value() || deferred_commit_icb_ != nullptr;
+  }
+
+  // [MODEL:Qwen3.8-27B] Optional (OFF by default per Phase 6B-1 A/B gate:
+  // 26.15ms == 26.15ms matched sp_interval, W1 211.86 vs 222.49 with async overlap):
+  // opt in with OMLX_M5_ENABLE_Q27B_DEFER_COMMIT_CHAIN=1.
+  [[nodiscard]] bool q27b_defer_commit_chain_enabled() const noexcept {
+    return is_qwen38_27b_dense() && owner_.active_occupied_count() == 1U &&
+           program().feature_epoch() != 0U &&
+           q27b_defer_commit_chain_enabled_flag();
+  }
+
   void flush_in_flight_commit() {
+    if (deferred_commit_icb_ != nullptr) {
+      auto *icb = std::exchange(deferred_commit_icb_, nullptr);
+      const bool other_timed =
+          std::exchange(deferred_commit_other_timed_, false);
+      auto done = owner_.context.replay_icb(*icb);
+      if (phase_timing::enabled())
+        pt_.add(phase_timing::sp_commit_gpu, done.timing.gpu_ms * 1000.0);
+      if (done.timing.gpu_ms > 0.0) {
+        last_commit_gpu_ms_ = done.timing.gpu_ms;
+      }
+      std::scoped_lock lock(backend_.stats_mutex_);
+      auto &stats = backend_.backend_stats_;
+      stats.spec_commit_gpu_ms += done.timing.gpu_ms;
+      if (other_timed && done.timing.gpu_ms > 0.0) {
+        ++stats.spec_gpu_timed_rounds;
+      }
+    }
     if (!in_flight_commit_.has_value())
       return;
     auto ic = std::move(*in_flight_commit_);
@@ -8721,11 +8794,13 @@ private:
   }
 
   void drain_in_flight_commit() noexcept {
-    if (in_flight_commit_.has_value()) {
+    if (has_pending_commit()) {
       try {
         flush_in_flight_commit();
       } catch (...) {
         in_flight_commit_.reset();
+        deferred_commit_icb_ = nullptr;
+        deferred_commit_other_timed_ = false;
       }
     }
   }
@@ -8941,11 +9016,30 @@ private:
     const bool qwen4_auto_bm8_cap =
         auto_companion_gate && owner_.config.is_qwen4_exp &&
         sampling_.temperature > 0.0F;
+    const bool q27b_auto_pos_pld =
+        auto_companion_gate && is_qwen38_27b_dense() && !for_mtp &&
+        draft() != nullptr &&
+        owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
+        ![]() noexcept {
+          const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_T_POS_AUTO_PLD");
+          return env != nullptr && std::string_view(env) == "1";
+        }();
+    const std::uint32_t q27b_pos_temp_cap = []() noexcept {
+      if (const char *env = std::getenv("OMLX_M5_Q27B_AUTO_PLD_CAP_K")) {
+        const auto v = std::uint32_t(std::strtoul(env, nullptr, 10));
+        if (v >= 7U && v <= PromptLookupDrafter::kMaxDraft) {
+          return v;
+        }
+      }
+      return 15U;
+    }();
     const std::uint32_t verify_cap_k =
         (!qwen4_auto_bm8_cap &&
          owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
          pld_controls_clean)
-            ? PromptLookupDrafter::kMaxDraft
+            ? ((q27b_auto_pos_pld && sampling_.temperature > 0.0F)
+                   ? q27b_pos_temp_cap
+                   : PromptLookupDrafter::kMaxDraft)
             : 7U;
     const std::uint32_t hw_cap_k =
         (ws_rows > 1U) ? std::min<std::uint32_t>(verify_cap_k, ws_rows - 1U)
@@ -8965,17 +9059,45 @@ private:
       return std::nullopt;
     }
     if (auto_companion_gate) {
+      // [MODEL:Qwen3.8-27B] Strict high-yield gate to beat DFlash2 while capturing
+      // generated code/think blocks & long prompt spans cleanly without k=1 noise.
       const bool strong_proposal =
           qwen4_auto_bm8_cap
               ? (proposal.count >= std::min<std::uint32_t>(6U, max_pld_k) &&
                  proposal.matched_order >= PromptLookupDrafter::kLongN &&
                  (proposal.from_generated || proposal.raw_count >= 16U))
-              : ((!for_mtp && draft() != nullptr)
-                     ? (proposal.count >= 8U && proposal.matched_order >= 6U &&
-                        proposal.raw_count >= 12U)
-                     : (proposal.count >= 4U &&
-                        (proposal.matched_order >= 5U ||
-                         proposal.from_generated || proposal.raw_count >= 8U)));
+              : (q27b_auto_pos_pld
+                     ? (!q27b_pld_gen6_disabled()
+                            ? ((sampling_.temperature <= 0.0F)
+                                   ? ((proposal.matched_order >= 6U &&
+                                       proposal.count >= 6U &&
+                                       proposal.raw_count >= 10U) ||
+                                      (proposal.from_generated &&
+                                       proposal.matched_order >= 5U &&
+                                       proposal.count >= 8U))
+                                   : (sampling_.temperature >= 0.40F &&
+                                      proposal.count >= 8U &&
+                                      (proposal.matched_order >=
+                                           PromptLookupDrafter::kLongN ||
+                                       (proposal.from_generated &&
+                                        proposal.matched_order >=
+                                            PromptLookupDrafter::kPrimaryN))))
+                            : ((sampling_.temperature <= 0.0F)
+                                   ? (proposal.count >= 8U &&
+                                      proposal.matched_order >= 6U &&
+                                      proposal.raw_count >= 12U)
+                                   : (sampling_.temperature >= 0.40F &&
+                                      proposal.matched_order >=
+                                          PromptLookupDrafter::kLongN &&
+                                      proposal.count >= 8U)))
+                     : ((!for_mtp && draft() != nullptr)
+                            ? (proposal.count >= 8U &&
+                               proposal.matched_order >= 6U &&
+                               proposal.raw_count >= 12U)
+                            : (proposal.count >= 4U &&
+                               (proposal.matched_order >= 5U ||
+                                proposal.from_generated ||
+                               proposal.raw_count >= 8U))));
       if (!strong_proposal) {
         return std::nullopt;
       }
@@ -9016,14 +9138,22 @@ private:
     input.push_back(anchor_);
     std::vector<SelectorStep> steps;
     steps.reserve(k);
+    const bool empty_1hot_for_coupled =
+        (owner_.sampling_contract == SamplingContract::PositionCoupledV1);
     for (std::uint32_t i = 0U; i < k; ++i) {
       const auto dtok = pld_draft_[i];
       input.push_back(dtok);
-      steps.push_back(SelectorStep{
-          .token = std::int32_t(dtok),
-          .candidate_ids = {std::int32_t(dtok)},
-          .probabilities = {1.0F},
-      });
+      if (empty_1hot_for_coupled) {
+        steps.push_back(SelectorStep{
+            .token = std::int32_t(dtok),
+        });
+      } else {
+        steps.push_back(SelectorStep{
+            .token = std::int32_t(dtok),
+            .candidate_ids = {std::int32_t(dtok)},
+            .probabilities = {1.0F},
+        });
+      }
     }
 
     TargetGpuVerifyDecision preselected{};
@@ -9121,14 +9251,22 @@ private:
       });
     }
     if (async_commit_icb != nullptr) {
-      auto pend_c = cost.measure(RoundCostRecorder::replay, [&] {
-        return owner_.context.replay_icb_async(*async_commit_icb);
-      });
-      (void)cost.measure(RoundCostRecorder::replay, [&] {
-        return program().finish_commit_prefix(std::uint32_t(count), true);
-      });
-      in_flight_commit_ = InFlightCommit{
-          .pending = std::move(pend_c), .other_phases_gpu_timed = other_timed};
+      if (q27b_defer_commit_chain_enabled() && count <= 16U) {
+        (void)cost.measure(RoundCostRecorder::replay, [&] {
+          return program().finish_commit_prefix(std::uint32_t(count), true);
+        });
+        deferred_commit_icb_ = async_commit_icb;
+        deferred_commit_other_timed_ = other_timed;
+      } else {
+        auto pend_c = cost.measure(RoundCostRecorder::replay, [&] {
+          return owner_.context.replay_icb_async(*async_commit_icb);
+        });
+        (void)cost.measure(RoundCostRecorder::replay, [&] {
+          return program().finish_commit_prefix(std::uint32_t(count), true);
+        });
+        in_flight_commit_ = InFlightCommit{
+            .pending = std::move(pend_c), .other_phases_gpu_timed = other_timed};
+      }
       cost.mark_committed(std::uint32_t(count));
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
@@ -9136,7 +9274,8 @@ private:
       const std::size_t acc_n =
           std::min(count, std::size_t(verified.accepted_proposals));
       stats.spec_accepted_tokens += acc_n;
-      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
+      ++stats.spec_accept_hist[std::min<std::size_t>(
+          acc_n, stats.spec_accept_hist.size() - 1U)];
     } else {
       auto commit = cost.measure(RoundCostRecorder::replay, [&] {
         return program().commit_prefix(std::uint32_t(count));
@@ -9153,7 +9292,8 @@ private:
       const std::size_t acc_n =
           std::min(count, std::size_t(verified.accepted_proposals));
       stats.spec_accepted_tokens += acc_n;
-      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
+      ++stats.spec_accept_hist[std::min<std::size_t>(
+          acc_n, stats.spec_accept_hist.size() - 1U)];
       stats.spec_commit_gpu_ms += commit.timing.gpu_ms;
     }
     if (for_mtp) {
@@ -9334,7 +9474,7 @@ private:
         return pld_out;
       }
     }
-    if (in_flight_commit_.has_value()) {
+    if (has_pending_commit()) {
       flush_in_flight_commit();
     }
     const auto ar_begin = RoundCostRecorder::Clock::now();
@@ -9520,7 +9660,7 @@ private:
     const auto k = decision.k;
     if (pt_on) {
       pt_.add(phase_timing::sp_controller, phase_timing::now_us() - pt_ctl0);
-      ++pt_.k_hist[std::min<std::uint32_t>(k, 7U)];
+      ++pt_.k_hist[std::min<std::uint32_t>(k, 15U)];
       pt_.gated += decision.gated;
       pt_.probe += decision.probe;
     }
@@ -9563,6 +9703,11 @@ private:
         bridge->profile.icb.has_value();
 
     if (can_chain_spec) {
+      if (deferred_commit_icb_ != nullptr &&
+          (pending_draft_common_end_ != 0U ||
+           !draft()->can_fuse_context_update(program().position(), false))) {
+        flush_in_flight_commit();
+      }
       const double pt_prep0 = pt_on ? phase_timing::now_us() : 0.0;
       prepare_draft_target();
       const double pt_draft0 = pt_on ? phase_timing::now_us() : 0.0;
@@ -9616,10 +9761,20 @@ private:
             width, sampling_, verify_pos, rejection, true);
       });
 
-      const std::array<MetalIcbProfile *, 4> chain_icbs{
-          draft_prep.icb, &(*bridge->profile.icb), verify_icb, select_prep.icb};
+      MetalIcbProfile *commit_icb = std::exchange(deferred_commit_icb_, nullptr);
+      const bool commit_other =
+          std::exchange(deferred_commit_other_timed_, false);
       const double pt_sub0 = pt_on ? phase_timing::now_us() : 0.0;
-      auto batch_sub = owner_.context.replay_icb_batch(chain_icbs);
+      auto batch_sub =
+          (commit_icb != nullptr)
+              ? owner_.context.replay_icb_batch(
+                    std::array<MetalIcbProfile *, 5>{
+                        commit_icb, draft_prep.icb, &(*bridge->profile.icb),
+                        verify_icb, select_prep.icb})
+              : owner_.context.replay_icb_batch(
+                    std::array<MetalIcbProfile *, 4>{
+                        draft_prep.icb, &(*bridge->profile.icb), verify_icb,
+                        select_prep.icb});
       const double pt_sub1 = pt_on ? phase_timing::now_us() : 0.0;
       flush_in_flight_commit();
       const double pt_flush1 = pt_on ? phase_timing::now_us() : 0.0;
@@ -9628,17 +9783,33 @@ private:
           owner_.spec_controller.ema_draft_base_ms() + 0.030 * double(k);
       const double est_draft_gpu_ms = std::max(0.10, est_draft_ms - 0.30);
       const double total_gpu_ms = batch_sub.timing.gpu_ms;
+      const double commit_gpu_share =
+          (commit_icb != nullptr && total_gpu_ms > 0.0)
+              ? std::min(last_commit_gpu_ms_, total_gpu_ms * 0.05)
+              : 0.0;
+      if (commit_icb != nullptr) {
+        if (pt_on) {
+          pt_.add(phase_timing::sp_commit_gpu, commit_gpu_share * 1000.0);
+        }
+        std::scoped_lock lock(backend_.stats_mutex_);
+        auto &stats = backend_.backend_stats_;
+        stats.spec_commit_gpu_ms += commit_gpu_share;
+        if (commit_other && total_gpu_ms > 0.0) {
+          ++stats.spec_gpu_timed_rounds;
+        }
+      }
       const double batch_wall_ms =
           pt_on ? ((pt_sub1 - pt_sub0) * 1e-3) : batch_sub.timing.wall_ms;
+      const double avail_gpu_ms = std::max(0.0, total_gpu_ms - commit_gpu_share);
       const double draft_gpu_share =
-          total_gpu_ms > 0.0 ? std::min(est_draft_gpu_ms, total_gpu_ms * 0.45)
+          avail_gpu_ms > 0.0 ? std::min(est_draft_gpu_ms, avail_gpu_ms * 0.45)
                              : 0.0;
       const double select_gpu_share =
-          total_gpu_ms > 0.0
-              ? std::min(0.14, (total_gpu_ms - draft_gpu_share) * 0.05)
+          avail_gpu_ms > 0.0
+              ? std::min(0.14, (avail_gpu_ms - draft_gpu_share) * 0.05)
               : 0.0;
       const double verify_gpu_share =
-          std::max(0.0, total_gpu_ms - draft_gpu_share - select_gpu_share);
+          std::max(0.0, avail_gpu_ms - draft_gpu_share - select_gpu_share);
 
       MetalSubmission draft_sub{};
       draft_sub.timing.gpu_ms = draft_gpu_share;
@@ -9651,8 +9822,9 @@ private:
       const double chained_wall_ms =
           RoundCostRecorder::milliseconds(chain_begin);
       const double subtracted_non_verify_ms =
-          total_gpu_ms > 0.0 ? (draft_gpu_share + select_gpu_share)
-                             : std::min(est_draft_gpu_ms, chained_wall_ms * 0.45);
+          avail_gpu_ms > 0.0
+              ? (commit_gpu_share + draft_gpu_share + select_gpu_share)
+              : std::min(est_draft_gpu_ms, chained_wall_ms * 0.45);
       chained_total_batch_ms =
           est_draft_ms + std::max(0.1, chained_wall_ms - subtracted_non_verify_ms);
       const double split_draft_ms = std::min(
@@ -9662,7 +9834,8 @@ private:
       if (added_draft_ms > 0.0) {
         cost.add_draft(added_draft_ms);
       }
-      cost.add_verify(std::max(0.0, batch_wall_ms - draft_gpu_share - select_gpu_share));
+      cost.add_verify(std::max(
+          0.0, batch_wall_ms - commit_gpu_share - draft_gpu_share - select_gpu_share));
 
       if (proposal.compact_cpu_fallback) {
         verify_guard.active = false;
@@ -9728,6 +9901,9 @@ private:
     }
 
     if (!chained_done && k && !have_proposal) {
+      if (deferred_commit_icb_ != nullptr) {
+        flush_in_flight_commit();
+      }
       const double pt_prep0 = pt_on ? phase_timing::now_us() : 0.0;
       prepare_draft_target();
       const double pt_draft0 = pt_on ? phase_timing::now_us() : 0.0;
@@ -9756,6 +9932,9 @@ private:
     input.insert(input.end(), proposal.selection.tokens.begin(),
                  proposal.selection.tokens.end());
     if (!chained_done) {
+      if (deferred_commit_icb_ != nullptr) {
+        flush_in_flight_commit();
+      }
       const double pt_ver0 = pt_on ? phase_timing::now_us() : 0.0;
       const double pt_sel_ms0 = cost.phase_ms(RoundCostRecorder::sampling);
       pipelined_vs = try_pipelined_verify_and_select(
@@ -9886,14 +10065,22 @@ private:
       });
     }
     if (async_commit_icb != nullptr) {
-      auto pend_c = cost.measure(RoundCostRecorder::replay, [&] {
-        return owner_.context.replay_icb_async(*async_commit_icb);
-      });
-      (void)cost.measure(RoundCostRecorder::replay, [&] {
-        return program().finish_commit_prefix(std::uint32_t(count), true);
-      });
-      in_flight_commit_ = InFlightCommit{
-          .pending = std::move(pend_c), .other_phases_gpu_timed = other_timed};
+      if (q27b_defer_commit_chain_enabled()) {
+        (void)cost.measure(RoundCostRecorder::replay, [&] {
+          return program().finish_commit_prefix(std::uint32_t(count), true);
+        });
+        deferred_commit_icb_ = async_commit_icb;
+        deferred_commit_other_timed_ = other_timed;
+      } else {
+        auto pend_c = cost.measure(RoundCostRecorder::replay, [&] {
+          return owner_.context.replay_icb_async(*async_commit_icb);
+        });
+        (void)cost.measure(RoundCostRecorder::replay, [&] {
+          return program().finish_commit_prefix(std::uint32_t(count), true);
+        });
+        in_flight_commit_ = InFlightCommit{
+            .pending = std::move(pend_c), .other_phases_gpu_timed = other_timed};
+      }
       cost.mark_committed(std::uint32_t(count));
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
@@ -9901,7 +10088,8 @@ private:
       const std::size_t acc_n =
           std::min(count, std::size_t(verified.accepted_proposals));
       stats.spec_accepted_tokens += acc_n;
-      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
+      ++stats.spec_accept_hist[std::min<std::size_t>(
+          acc_n, stats.spec_accept_hist.size() - 1U)];
     } else {
       auto commit = cost.measure(RoundCostRecorder::replay, [&] {
         return program().commit_prefix(std::uint32_t(count));
@@ -9918,14 +10106,15 @@ private:
       const std::size_t acc_n =
           std::min(count, std::size_t(verified.accepted_proposals));
       stats.spec_accepted_tokens += acc_n;
-      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
+      ++stats.spec_accept_hist[std::min<std::size_t>(
+          acc_n, stats.spec_accept_hist.size() - 1U)];
       stats.spec_commit_gpu_ms += commit.timing.gpu_ms;
       if (pt_on)
         pt_.add(phase_timing::sp_commit_gpu, commit.timing.gpu_ms * 1000.0);
     }
     if (pt_on) {
       ++pt_.accept_hist[std::min<std::size_t>(
-          std::min(count, std::size_t(verified.accepted_proposals)), 7U)];
+          std::min(count, std::size_t(verified.accepted_proposals)), 15U)];
       pt_.add(phase_timing::sp_commit,
               (cost.phase_ms(RoundCostRecorder::replay) - pt_commit_ms0) *
                   1000.0);
@@ -10337,7 +10526,8 @@ private:
       const std::size_t acc_n =
           std::min(count, std::size_t(verified.accepted_proposals));
       stats.spec_accepted_tokens += acc_n;
-      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
+      ++stats.spec_accept_hist[std::min<std::size_t>(
+          acc_n, stats.spec_accept_hist.size() - 1U)];
     } else {
       auto commit = cost.measure(RoundCostRecorder::replay, [&] {
         return program().commit_prefix(std::uint32_t(count));
@@ -10355,7 +10545,8 @@ private:
       const std::size_t acc_n =
           std::min(count, std::size_t(verified.accepted_proposals));
       stats.spec_accepted_tokens += acc_n;
-      ++stats.spec_accept_hist[std::min<std::size_t>(acc_n, 7U)];
+      ++stats.spec_accept_hist[std::min<std::size_t>(
+          acc_n, stats.spec_accept_hist.size() - 1U)];
       stats.spec_commit_gpu_ms += commit.timing.gpu_ms;
     }
     record_dflash_commit(proposal, verified, count, std::uint32_t(input.size()),
@@ -10506,6 +10697,8 @@ private:
   std::optional<MtpAsyncPrimeStep> in_flight_mtp_prime_;
   std::optional<QwenAsyncArStep> in_flight_ar_;
   std::optional<InFlightCommit> in_flight_commit_;
+  MetalIcbProfile *deferred_commit_icb_ = nullptr;
+  bool deferred_commit_other_timed_ = false;
 };
 
 NativeBackend::NativeBackend(const LoadOptions &options) : options_(options) {
@@ -10557,6 +10750,9 @@ NativeBackend::NativeBackend(const LoadOptions &options) : options_(options) {
   }
   if (options_.speculative.backend == SpeculativeBackend::dflash2) {
     options_.speculative.draft_tokens = ar_program_->slot_dflash_draft_tokens;
+    if (options_.speculative.draft_tokens > 7U) {
+      backend_stats_.spec_accept_hist.resize(16U, 0ULL);
+    }
   }
   backend_stats_.backend_kind = "native";
   backend_stats_.model_execution_kind =
@@ -11074,7 +11270,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       if (outcomes[k].has_value())
         continue;
       auto *t = static_cast<NativeTask *>(tasks[k]);
-      if (!t->in_flight_commit_.has_value())
+      if (!t->has_pending_commit())
         continue;
       try {
         t->flush_in_flight_commit();
@@ -11414,7 +11610,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
           task->is_soft_stopped() || task->in_flight_ar_.has_value() ||
           task->in_flight_prefill_.has_value() ||
           task->in_flight_mtp_prime_.has_value() ||
-          task->in_flight_commit_.has_value() ||
+          task->has_pending_commit() ||
           task->offset_ >= task->prompt_.size()) {
         continue;
       }
@@ -11766,7 +11962,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
               peer->is_soft_stopped() || peer->in_flight_ar_.has_value() ||
               peer->in_flight_prefill_.has_value() ||
               peer->in_flight_mtp_prime_.has_value() ||
-              peer->in_flight_commit_.has_value()) {
+              peer->has_pending_commit()) {
             continue;
           }
           peer->maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillChunk);

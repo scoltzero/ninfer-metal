@@ -96,6 +96,8 @@ public:
   // moved backwards).
   void align_after_target_kv_update(std::uint32_t logical_rope_tokens,
                                     std::uint64_t feature_epoch) noexcept;
+  [[nodiscard]] bool can_fuse_context_update(std::uint32_t context_tokens,
+                                             bool cpu_selector = false) const noexcept;
   void reset();
   [[nodiscard]] std::uint32_t cached_context() const;
   // Current local RoPE re-anchoring base (0 for <= native max_position_embeddings;
